@@ -15,7 +15,8 @@
 - [x] 34 个保留子块里，对手按每次机会的利润出价：毛利不超过 1 USD 的 20 个赢家，优先费占毛利中位数 0.595（0.434–0.909）。22 个回滚第二名的出价中位数是赢家的 0.809，同一子块内没有追加出价。66 笔回滚合计 0.19 USD。修正模型重跑 1,500 头只读窗口，78 次对账零差异，唯一一次 H 探测 3 跳与链上一致。[出价规律与影子重跑](../verification/BASE_BID_LADDERS_AND_BITMAP_SHADOW_20261129.md)
 - [x] 5 笔自转账实测：看到新块后约 610 ms 进入 H+3，与等待时长无关；赢家在 H+1。本机网络位置下抢不到同一个价差。[进块时延](../verification/BASE_INCLUSION_LATENCY_20261129.md)
 - [x] 东京四链实测：Base 最早 H+2，BSC 3/4 笔 H+1，Robinhood H+2–H+4，Ethereum 块后 11.2 秒仍进 H+1。Aleph 公网往返 300–400 ms，自建节点不放在那里。[四链进块时延](../verification/MULTICHAIN_INCLUSION_LATENCY_TOKYO_20261129.md)
-- [ ] 在东京跑 BSC 只读影子：日志推进状态，看直接子块的净正价差和对手出价。
+- [x] 东京四链只读影子：BSC 16 个高度有小额正候选，常被 `0xb585639f` 以 0 gas 价格吃掉，读状态慢于出块；Robinhood 零候选；Ethereum 候选与链上 Quoter 逐位一致但子块全负。[四链影子](../verification/MULTICHAIN_BLOCK_SHADOW_TOKYO_20261129.md)
+- [ ] 确认 BSC 上 0 gas 价格交易的进块方式；评估 BSC 低延迟节点和 Ethereum 私有 bundle 通道。
 - [ ] Base 和 Robinhood 需美国东部主机再测 H+1；Ethereum 需接私有 bundle 通道并补 ETH。H+1 可达之前不做套利实盘。
 
 ### 2026-11-28 · Base 同头优先与混合池整笔复算

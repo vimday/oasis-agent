@@ -1,0 +1,859 @@
+"""Read-only per-block cycle shadow for BSC, Ethereum and Robinhood Chain.
+
+On start, pools are discovered by asking each configured factory for every pair of the chain's
+anchor tokens at one block hash, and each pool's ``factory()``, tokens and the tokens'
+``decimals()`` are checked on chain; any disagreement stops the run. Robinhood uses its frozen,
+previously verified Uniswap V4 PoolKeys and reads them through StateView.
+
+For each new head from the WebSocket stream (older queued heads are skipped and counted), three
+Multicalls pinned by block hash read prices, the bitmap words around each active tick and every
+initialized tick in that window. The native Rust core then scans 2-3 hop cycles from the native
+and one stable anchor. For a positive candidate, the direct child block's header and receipts are
+read to see who traded the candidate pools and at what priority fee. Every ``AUDIT_EVERY``
+processed blocks the price Multicall is repeated on a second provider and compared byte for byte.
+
+Every request is reserved on a new ledger first; the first RPC error stops the run. Requests and
+responses are kept gzip-compressed. Nothing is signed or sent.
+"""
+
+import argparse
+import gzip
+import json
+import ssl
+import threading
+import time
+from dataclasses import dataclass, replace
+from itertools import combinations
+from pathlib import Path
+from queue import Empty, Queue
+
+import certifi
+import httpx
+from eth_abi.abi import decode, encode
+from websockets.sync.client import connect
+
+from oasis_agent.fastpath.base_log_state import ClDepth, LogStateError, depth_node, depth_window
+from oasis_agent.fastpath.bridge import FastpathCallError
+from oasis_agent.fastpath.multicall_universe import (
+    MULTICALL3,
+    _decode_aggregate3_results,
+    _encode_aggregate3_calldata,
+    _selector,
+)
+from oasis_agent.fastpath.pool_graph import PoolKind, PoolNode, quote_pool, scan_cycles
+from oasis_agent.models.common import canonical_json, sha256_hex
+from oasis_agent.models.v4 import PoolKey
+from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
+from oasis_agent.uniswap_v4.fees import calculate_swap_fee
+from oasis_agent.uniswap_v4.pool_id import pool_id_from_key
+
+ZERO = "0x0000000000000000000000000000000000000000"
+V3_TIERS_UNI = (100, 500, 3000, 10000)
+V3_TIERS_PANCAKE = (100, 500, 2500, 10000)
+# Gas envelope in units, an estimate scaled from the lean Base executor (two CL hops measured
+# 346k-425k whole-transaction). Not calibrated on these chains.
+BASE_GAS = 80_000
+CL_HOP_GAS = 140_000
+V2_HOP_GAS = 80_000
+HALF_WORDS = 1
+TICKS_PER_SIDE = 16
+AUDIT_EVERY = 25
+MAX_COMPETITION_CHECKS = 30
+FULL_SCAN_EVERY = 20
+MAX_RECONNECTS = 3
+# Delay between receiving a head and its pinned read. PublicNode Ethereum announced six heads
+# that were canonical but not yet queryable by hash on the first read (2026-11-29).
+SETTLE_MS = {"ethereum": 1_500}
+
+
+@dataclass(frozen=True)
+class Chain:
+    chain_id: int
+    http: str
+    ws: str
+    audit: str
+    native: str
+    stable: str
+    tokens: dict[str, int]  # address -> expected decimals (native 0x0 = 18)
+    v2: tuple[tuple[str, int, str], ...]  # factory, fee pips, venue
+    v3: tuple[tuple[str, tuple[int, ...], str], ...]  # factory, fee tiers, venue
+    tip_wei: int
+    state_view: str | None = None
+
+
+CHAINS = {
+    "bsc": Chain(
+        56,
+        "https://bsc-rpc.publicnode.com",
+        "wss://bsc-rpc.publicnode.com",
+        "https://bsc-dataseed.bnbchain.org",
+        native="0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c",
+        stable="0x55d398326f99059ff775485246999027b3197955",
+        tokens={
+            "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c": 18,  # WBNB
+            "0x55d398326f99059ff775485246999027b3197955": 18,  # USDT
+            "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d": 18,  # USDC
+            "0x7130d2a12b9bcbfae4f2634d864a1ee1ce3ead9c": 18,  # BTCB
+            "0x2170ed0880ac9a755fd29b2688956bd959f933f8": 18,  # ETH
+        },
+        v2=(("0xca143ce32fe78f1f7019d7d551a6402fc5350c73", 2500, "pancake_v2"),),
+        v3=(
+            ("0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865", V3_TIERS_PANCAKE, "pancake_v3"),
+            ("0xdb1d10011ad0ff90774d0c6bb92e5c5c8b4461f7", V3_TIERS_UNI, "uniswap_v3"),
+        ),
+        tip_wei=50_000_000,
+    ),
+    "ethereum": Chain(
+        1,
+        "https://ethereum-rpc.publicnode.com",
+        "wss://ethereum-rpc.publicnode.com",
+        "https://eth.drpc.org",
+        native="0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+        stable="0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        tokens={
+            "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2": 18,  # WETH
+            "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": 6,  # USDC
+            "0xdac17f958d2ee523a2206206994597c13d831ec7": 6,  # USDT
+            "0x6b175474e89094c44da98b954eedeac495271d0f": 18,  # DAI
+            "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599": 8,  # WBTC
+        },
+        v2=(
+            ("0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f", 3000, "uniswap_v2"),
+            ("0xc0aee478e3658e2610c5f7a4a2e1777ce9e4f2ac", 3000, "sushiswap_v2"),
+        ),
+        v3=(
+            ("0x1f98431c8ad98523631ae4a59f267346ea31f984", V3_TIERS_UNI, "uniswap_v3"),
+            ("0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865", V3_TIERS_PANCAKE, "pancake_v3"),
+        ),
+        tip_wei=100_000_000,
+    ),
+    "robinhood": Chain(
+        4663,
+        "https://robinhood-rpc.publicnode.com",
+        "wss://robinhood-rpc.publicnode.com",
+        "https://rpc.mainnet.chain.robinhood.com",
+        native=ZERO,
+        stable="",
+        tokens={},
+        v2=(),
+        v3=(),
+        tip_wei=0,
+        state_view="0xf3334192d15450cdd385c8b70e03f9a6bd9e673b",
+    ),
+}
+ROBINHOOD_ROUTES = Path("reports/research/robinhood-next-window-20261127/forward/routes.json")
+
+
+def sel(signature: str, types: list[str] | None = None, args: tuple = ()) -> bytes:
+    head = bytes.fromhex(_selector(signature)[2:])
+    return head + (encode(types, list(args)) if types else b"")
+
+
+def word_int(raw: bytes, index: int, *, signed: bool = False) -> int:
+    return int.from_bytes(raw[32 * index : 32 * index + 32], "big", signed=signed)
+
+
+def word_addr(raw: bytes) -> str:
+    if len(raw) != 32 or any(raw[:12]):
+        raise RuntimeError("malformed address word")
+    return "0x" + raw[12:].hex()
+
+
+class NonCanonicalError(RuntimeError):
+    """The pinned block hash is no longer canonical on this source."""
+
+
+class Lane:
+    """JSON-RPC to one source with ledger reservation first and gzip-retained wire bytes."""
+
+    def __init__(self, root: Path, key: str, url: str, policies, client: httpx.Client) -> None:
+        self.root, self.key, self.url, self.policies, self.client = root, key, url, policies, client
+        self.count = 0
+        self.wire = gzip.open(root / f"wire-{key}.jsonl.gz", "xt")  # noqa: SIM115 - closed in main
+
+    def call(self, method: str, params: list[object]) -> object:
+        self.count += 1
+        with RpcBudget(self.root / "original.sqlite3", self.policies, require_existing=True) as b:
+            while wait := b.reserve(self.key, now_ms=time.time_ns() // 1_000_000):
+                time.sleep(wait / 1000 + 0.001)
+        body = canonical_json(
+            {"jsonrpc": "2.0", "id": self.count, "method": method, "params": params}
+        )
+        sent = time.monotonic_ns()
+        reply = self.client.post(
+            self.url, content=body, headers={"Content-Type": "application/json"}
+        )
+        raw = reply.content
+        self.wire.write(
+            json.dumps(
+                {
+                    "n": self.count,
+                    "rtt_ms": round((time.monotonic_ns() - sent) / 1e6, 2),
+                    "status": reply.status_code,
+                    "request": body.decode(),
+                    "response_sha256": sha256_hex(raw),
+                    "response": raw.decode(errors="replace"),
+                }
+            )
+            + "\n"
+        )
+        if reply.status_code != 200:
+            raise RuntimeError(f"{self.key} HTTP {reply.status_code}")
+        env = json.loads(raw)
+        error = env.get("error")
+        if (
+            isinstance(error, dict)
+            and error.get("code") == -32001
+            and "canonical hash" in str(error.get("message"))
+        ):
+            raise NonCanonicalError(str(error.get("message")))
+        if env.get("id") != self.count or "error" in env or "result" not in env:
+            raise RuntimeError(f"{self.key} {method} error {env.get('error')}")
+        return env["result"]
+
+    def multicall(self, calls: list[tuple[str, bool, bytes]], block_hash: str):
+        pin = {"blockHash": block_hash, "requireCanonical": True}
+        raw = self.call(
+            "eth_call", [{"to": MULTICALL3, "data": _encode_aggregate3_calldata(calls)}, pin]
+        )
+        assert isinstance(raw, str)
+        return _decode_aggregate3_results(bytes.fromhex(raw[2:]), len(calls)), raw
+
+
+@dataclass(frozen=True)
+class Spec:
+    pool_id: str
+    kind: PoolKind
+    venue: str
+    token0: str
+    token1: str
+    fee_pips: int
+    spacing: int | None
+    v4_key: PoolKey | None = None
+
+
+def discover(lane: Lane, chain: Chain, block_hash: str) -> list[Spec]:
+    """Factory lookups for every anchor-token pair, then identity checks on each found pool."""
+    tokens = sorted(chain.tokens)
+    queries: list[tuple[str, int, str, str, str, bool]] = []
+    calls: list[tuple[str, bool, bytes]] = []
+    for a, b in combinations(tokens, 2):
+        t0, t1 = sorted((a, b))
+        for factory, fee, venue in chain.v2:
+            calls.append(
+                (factory, True, sel("getPair(address,address)", ["address", "address"], (t0, t1)))
+            )
+            queries.append((factory, fee, venue, t0, t1, False))
+        for factory, tiers, venue in chain.v3:
+            for tier in tiers:
+                calls.append(
+                    (
+                        factory,
+                        True,
+                        sel(
+                            "getPool(address,address,uint24)",
+                            ["address", "address", "uint24"],
+                            (t0, t1, tier),
+                        ),
+                    )
+                )
+                queries.append((factory, tier, venue, t0, t1, True))
+    calls.extend((token, False, sel("decimals()")) for token in tokens)
+    results, _ = lane.multicall(calls, block_hash)
+    for token, (ok, raw) in zip(tokens, results[len(queries) :], strict=True):
+        if not ok or word_int(raw, 0) != chain.tokens[token]:
+            raise RuntimeError(f"decimals of {token} disagree with the configured value")
+    found = []
+    for q, (ok, raw) in zip(queries, results[: len(queries)], strict=True):
+        if ok and len(raw) == 32 and any(raw):
+            found.append((q, word_addr(raw)))
+    checks: list[tuple[str, bool, bytes]] = []
+    for (_factory, _fee, _venue, _t0, _t1, cl), pool in found:
+        checks += [
+            (pool, False, sel("factory()")),
+            (pool, False, sel("token0()")),
+            (pool, False, sel("token1()")),
+        ]
+        checks.append((pool, False, sel("tickSpacing()") if cl else sel("getReserves()")))
+        checks.append((pool, False, sel("liquidity()") if cl else sel("getReserves()")))
+    results, _ = lane.multicall(checks, block_hash)
+    specs = []
+    for i, ((factory, fee, venue, t0, t1, cl), pool) in enumerate(found):
+        f, a, b, s, depth = (r for _, r in results[5 * i : 5 * i + 5])
+        if (word_addr(f), word_addr(a), word_addr(b)) != (factory, t0, t1):
+            raise RuntimeError(f"{pool} identity disagrees with its factory lookup")
+        if cl:
+            if word_int(depth, 0) == 0:
+                continue
+            specs.append(Spec(pool, PoolKind.V3, venue, t0, t1, fee, word_int(s, 0, signed=True)))
+        else:
+            if word_int(depth, 0) == 0 or word_int(depth, 1) == 0:
+                continue
+            specs.append(Spec(pool, PoolKind.V2, venue, t0, t1, fee, None))
+    return specs
+
+
+def robinhood_specs() -> list[Spec]:
+    routes = json.loads(ROBINHOOD_ROUTES.read_bytes())
+    keys = {tuple(k) for route in routes.values() for k in route["pools"]}
+    specs = []
+    for c0, c1, fee, spacing, hooks in sorted(keys):
+        if hooks != ZERO:
+            raise RuntimeError("hooked V4 pools are outside this model")
+        key = PoolKey(c0, c1, fee, spacing, hooks)
+        specs.append(
+            Spec(
+                pool_id_from_key(key),
+                PoolKind.V4,
+                "uniswap_v4",
+                key.currency0,
+                key.currency1,
+                fee,
+                spacing,
+                key,
+            )
+        )
+    return specs
+
+
+V3_TICKS_ABI = ["uint128", "int128", "uint256", "uint256", "int56", "uint160", "uint32", "bool"]
+
+
+def price_calls(chain: Chain, specs: list[Spec]) -> list[tuple[str, bool, bytes]]:
+    calls: list[tuple[str, bool, bytes]] = [(MULTICALL3, False, sel("getChainId()"))]
+    for s in specs:
+        if s.kind == PoolKind.V2:
+            calls.append((s.pool_id, False, sel("getReserves()")))
+        elif s.kind == PoolKind.V3:
+            calls += [(s.pool_id, False, sel("slot0()")), (s.pool_id, False, sel("liquidity()"))]
+        else:
+            args = (bytes.fromhex(s.pool_id[2:]),)
+            sv = chain.state_view
+            assert sv is not None
+            calls += [
+                (sv, False, sel("getSlot0(bytes32)", ["bytes32"], args)),
+                (sv, False, sel("getLiquidity(bytes32)", ["bytes32"], args)),
+            ]
+    return calls
+
+
+def bitmap_call(chain: Chain, s: Spec, word: int) -> tuple[str, bool, bytes]:
+    if s.kind == PoolKind.V4:
+        assert chain.state_view is not None
+        return (
+            chain.state_view,
+            False,
+            sel(
+                "getTickBitmap(bytes32,int16)",
+                ["bytes32", "int16"],
+                (bytes.fromhex(s.pool_id[2:]), word),
+            ),
+        )
+    return (s.pool_id, False, sel("tickBitmap(int16)", ["int16"], (word,)))
+
+
+def tick_call(chain: Chain, s: Spec, tick: int) -> tuple[str, bool, bytes]:
+    if s.kind == PoolKind.V4:
+        assert chain.state_view is not None
+        return (
+            chain.state_view,
+            False,
+            sel(
+                "getTickLiquidity(bytes32,int24)",
+                ["bytes32", "int24"],
+                (bytes.fromhex(s.pool_id[2:]), tick),
+            ),
+        )
+    return (s.pool_id, False, sel("ticks(int24)", ["int24"], (tick,)))
+
+
+def read_state(lane: Lane, chain: Chain, specs: list[Spec], block_hash: str, height: int):
+    """Three pinned Multicalls: prices, bitmap words around each tick, initialized ticks."""
+    results, price_raw = lane.multicall(price_calls(chain, specs), block_hash)
+    if not all(ok for ok, _ in results):
+        raise RuntimeError("price Multicall had a failed subcall")
+    if word_int(results[0][1], 0) != chain.chain_id:
+        raise RuntimeError("pinned read chain id mismatch")
+    nodes: dict[str, PoolNode] = {}
+    cl: dict[str, tuple[Spec, int, int, int, int]] = {}  # id -> spec, sqrtP, tick, liq, fee
+    i = 1
+    for s in specs:
+        dec0 = chain.tokens.get(s.token0, 18)
+        dec1 = chain.tokens.get(s.token1, 18)
+        base = PoolNode(
+            chain.chain_id, s.pool_id, s.kind, s.token0, s.token1, dec0, dec1, s.fee_pips, height
+        )
+        if s.kind == PoolKind.V2:
+            raw = results[i][1]
+            i += 1
+            r0, r1 = word_int(raw, 0), word_int(raw, 1)
+            if r0 and r1:
+                nodes[s.pool_id] = replace(base, reserve0=r0, reserve1=r1)
+            continue
+        slot, liq = results[i][1], results[i + 1][1]
+        i += 2
+        sqrt_p, tick = word_int(slot, 0), word_int(slot, 1, signed=True)
+        fee = s.fee_pips
+        if s.kind == PoolKind.V4:
+            fee = calculate_swap_fee(word_int(slot, 3), word_int(slot, 2) >> 12)
+        liquidity = word_int(liq, 0)
+        if sqrt_p and liquidity:
+            cl[s.pool_id] = (s, sqrt_p, tick, liquidity, fee)
+            nodes[s.pool_id] = replace(base, fee_pips=fee)
+    windows = {}
+    calls = []
+    for pid, (s, _, tick, _, _) in cl.items():
+        assert s.spacing is not None
+        lower, upper, words = depth_window(tick, s.spacing, HALF_WORDS)
+        windows[pid] = (lower, upper, words, len(calls))
+        calls += [bitmap_call(chain, s, w) for w in words]
+    bitmaps, _ = lane.multicall(calls, block_hash) if calls else ([], "")
+    tick_calls, owners, bounds = [], [], {}
+    for pid, (lower, upper, words, start) in windows.items():
+        s, _, tick, _, _ = cl[pid]
+        assert s.spacing is not None
+        initialized = []
+        for offset, w in enumerate(words):
+            ok, raw = bitmaps[start + offset]
+            if not ok:
+                raise RuntimeError(f"{pid} bitmap read failed")
+            bits = int.from_bytes(raw, "big")
+            while bits:
+                bit = (bits & -bits).bit_length() - 1
+                bits &= bits - 1
+                initialized.append((w * 256 + bit) * s.spacing)
+        below = [t for t in initialized if t <= tick][-(TICKS_PER_SIDE + 1) :]
+        above = [t for t in initialized if t > tick][: TICKS_PER_SIDE + 1]
+        low = below[0] if len(below) > TICKS_PER_SIDE else lower
+        high = above[-1] if len(above) > TICKS_PER_SIDE else upper
+        bounds[pid] = (low, high)
+        for t in initialized:
+            if low < t < high:
+                owners.append((pid, t))
+                tick_calls.append(tick_call(chain, s, t))
+    values, _ = lane.multicall(tick_calls, block_hash) if tick_calls else ([], "")
+    nets: dict[str, dict[int, int]] = {pid: {} for pid in windows}
+    for (pid, t), (ok, raw) in zip(owners, values, strict=True):
+        if not ok:
+            raise RuntimeError(f"{pid} tick read failed")
+        if cl[pid][0].kind == PoolKind.V4:
+            gross, net = decode(["uint128", "int128"], raw)
+            initialized_flag = gross > 0
+        else:
+            fields = decode(V3_TICKS_ABI, raw[: 32 * 8]) if len(raw) >= 256 else None
+            if fields is None:
+                raise RuntimeError(f"{pid} ticks() returned {len(raw)} bytes")
+            gross, net, initialized_flag = fields[0], fields[1], fields[-1]
+        if not initialized_flag or gross <= 0 or abs(net) > gross:
+            raise RuntimeError(f"{pid} bitmap marks an uninitialized or inconsistent tick")
+        nets[pid][t] = net
+    skipped = []
+    for pid, (s, sqrt_p, tick, liquidity, _) in cl.items():
+        assert s.spacing is not None
+        low, high = bounds[pid]
+        template = nodes[pid]
+        if s.kind == PoolKind.V4:
+            # depth_node sets legacy bitmap steps, which a V4 PoolNode rejects. Build from a
+            # V3-kind copy, then restore V4 with V4 word steps and rounding.
+            template = replace(template, kind=PoolKind.V3)
+        try:
+            node = depth_node(
+                template,
+                sqrt_price_x96=sqrt_p,
+                tick=tick,
+                liquidity=liquidity,
+                depth=ClDepth(s.spacing, low, high, nets[pid]),
+                height=height,
+            )
+        except LogStateError as exc:
+            skipped.append((pid, str(exc)))
+            nodes.pop(pid)
+            continue
+        if s.kind == PoolKind.V4:
+            node = replace(
+                node, kind=PoolKind.V4, bitmap_tick_spacing=None, v4_tick_spacing=s.spacing
+            )
+        nodes[pid] = node
+    return nodes, price_raw, skipped
+
+
+def native_price_in_stable(chain: Chain, nodes: dict[str, PoolNode]) -> int | None:
+    """Stable base units per 1e18 native units, the median over native/stable pools."""
+    prices = []
+    for n in nodes.values():
+        if {n.token0, n.token1} != {chain.native, chain.stable}:
+            continue
+        try:
+            q = quote_pool(n, chain.native, 10**15)
+        except RuntimeError, ValueError, FastpathCallError:
+            continue
+        prices.append(q.amount_out * 1000)
+    prices.sort()
+    return prices[len(prices) // 2] if prices else None
+
+
+def state_key(n: PoolNode) -> tuple[object, ...]:
+    return (n.fee_pips, n.reserve0, n.reserve1, n.sqrt_price_x96, n.tick, n.liquidity, n.ticks)
+
+
+def scan(
+    chain: Chain, nodes: dict[str, PoolNode], gas_wei: int, changed: list[str] | None = None
+) -> tuple[list[dict], int, int]:
+    pools = list(nodes.values())
+    price = native_price_in_stable(chain, nodes)
+    anchors = [(chain.native, 10**15, 10**19, lambda x: x)]
+    if chain.stable and price:
+        unit = 10 ** chain.tokens[chain.stable]
+        anchors.append((chain.stable, unit, unit * 10_000, lambda x: x * price // 10**18))
+    found, evaluated, elapsed = [], 0, 0
+    for token, low, high, conv in anchors:
+        report = scan_cycles(
+            pools,
+            [token],
+            max_hops=3,
+            min_amount_in=low,
+            max_amount_in=high,
+            gas_cost_in_base=conv(BASE_GAS * gas_wei),
+            cl_hop_gas_cost_in_base=conv(CL_HOP_GAS * gas_wei),
+            v2_hop_gas_cost_in_base=conv(V2_HOP_GAS * gas_wei),
+            deduplicate_cycles=True,
+            changed_pools=changed,
+        )
+        evaluated += report.cycles_evaluated
+        elapsed += report.elapsed_ns
+        found.extend(
+            {
+                "anchor": token,
+                "amount_in": str(c.optimal_amount_in),
+                "amount_out": str(c.amount_out),
+                "gas_cost_in_anchor": str(c.gas_cost_in_base),
+                "net": str(c.net_profit),
+                "net_native_wei": str(
+                    c.net_profit
+                    if token == chain.native
+                    else c.net_profit * 10**18 // price
+                    if price
+                    else 0
+                ),
+                "pools": [h.pool_id for h in c.hops],
+                "kinds": [h.kind.value for h in c.hops],
+            }
+            for c in report.candidates
+        )
+    return found, evaluated, elapsed
+
+
+def competition(lane: Lane, child: dict, pools: set[str], specs: dict[str, Spec]) -> dict:
+    receipts = lane.call("eth_getBlockReceipts", [child["hash"]])
+    if not isinstance(receipts, list) or not receipts:
+        return {"child": int(child["number"], 16), "unavailable": True, "touched": []}
+    base_fee = int(child.get("baseFeePerGas", "0x0"), 16)
+    touched = []
+    for r in receipts:
+        if r["blockHash"] != child["hash"]:
+            raise RuntimeError("receipt block hash differs from the child")
+        hit = sorted({log["address"].lower() for log in r["logs"]} & pools)
+        v4_hit = [
+            p
+            for p in pools
+            if specs[p].kind == PoolKind.V4
+            and any(len(log["topics"]) > 1 and log["topics"][1] == p for log in r["logs"])
+        ]
+        if hit or v4_hit:
+            touched.append(
+                {
+                    "index": int(r["transactionIndex"], 16),
+                    "from": r["from"],
+                    "to": r["to"],
+                    "status": r["status"],
+                    "gas_used": int(r["gasUsed"], 16),
+                    "priority_per_gas": int(r["effectiveGasPrice"], 16) - base_fee,
+                    "pools": hit + v4_hit,
+                }
+            )
+    return {"child": int(child["number"], 16), "transactions": len(receipts), "touched": touched}
+
+
+def stream(url: str, out: Queue, stop: threading.Event, frames) -> None:
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    with connect(
+        url,
+        ssl=ctx,
+        open_timeout=8,
+        close_timeout=1,
+        proxy=None,
+        max_size=1 << 20,
+        ping_interval=20,
+    ) as ws:
+        ws.send(
+            json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "method": "eth_subscribe", "params": ["newHeads"]}
+            )
+        )
+        ack = json.loads(ws.recv(timeout=8))
+        if "result" not in ack:
+            raise RuntimeError(f"subscription refused: {ack}")
+        while not stop.is_set():
+            try:
+                raw = ws.recv(timeout=30)
+            except TimeoutError:
+                out.put(("error", "no head for 30 s"))
+                return
+            received = time.monotonic_ns()
+            wall = time.time_ns()
+            frames.write(raw if isinstance(raw, str) else raw.decode())
+            frames.write("\n")
+            msg = json.loads(raw)
+            out.put(("head", (msg["params"]["result"], received, wall)))
+
+
+def head_ts_ms(h: dict) -> int:
+    for k in ("timestampMs", "milliTimestamp"):
+        if k in h:
+            return int(h[k], 16)
+    return int(h["timestamp"], 16) * 1000
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--chain", choices=sorted(CHAINS), required=True)
+    parser.add_argument("--heads", type=int, default=300, help="heads to process")
+    parser.add_argument("--min-gap-ms", type=int, default=0, help="skip heads arriving sooner")
+    args = parser.parse_args()
+    chain = CHAINS[args.chain]
+    root: Path = args.root
+    root.mkdir(parents=True)
+    policies = (
+        BudgetPolicy("main", args.heads * 4 + MAX_COMPETITION_CHECKS + 10, 0),
+        BudgetPolicy("audit", args.heads // AUDIT_EVERY + 4, 100),
+    )
+    with RpcBudget(root / "original.sqlite3", policies):
+        pass
+    rows, candidates, comps, audits, skipped_pools = [], [], [], [], []
+    by_id: dict[str, Spec] = {}
+    queued_skips = gap_skips = 0
+    noncanonical: list[dict[str, object]] = []
+    reconnects: list[dict[str, object]] = []
+    fault = None
+    q: Queue = Queue()
+    stop = threading.Event()
+    with (
+        httpx.Client(timeout=10, trust_env=False, follow_redirects=False, http2=False) as client,
+        gzip.open(root / "frames.jsonl.gz", "xt") as frames,
+    ):
+        main_lane = Lane(root, "main", chain.http, policies, client)
+        audit_lane = Lane(root, "audit", chain.audit, policies, client)
+        try:
+            latest = main_lane.call("eth_getBlockByNumber", ["latest", False])
+            assert isinstance(latest, dict)
+            if chain.state_view:
+                specs = robinhood_specs()
+            else:
+                specs = discover(main_lane, chain, latest["hash"])
+            by_id = {s.pool_id: s for s in specs}
+            (root / "pools.json").write_bytes(
+                canonical_json(
+                    {
+                        "block": latest["number"],
+                        "hash": latest["hash"],
+                        "pools": [
+                            {**s.__dict__, "kind": s.kind.value, "v4_key": None} for s in specs
+                        ],
+                    }
+                )
+            )
+            print(f"{args.chain}: {len(specs)} pools at {int(latest['number'], 16)}", flush=True)
+            thread = threading.Thread(
+                target=lambda: _guard(stream, chain.ws, q, stop, frames), daemon=True
+            )
+            thread.start()
+            pending: dict[str, list[dict]] = {}
+            due: list[tuple[list[dict], dict]] = []
+            max_pending_height = 0
+            previous: dict[str, tuple[object, ...]] = {}
+            last_processed_ns = 0
+            prev_hash = None
+            while len(rows) < args.heads:
+                kind, item = q.get(timeout=60)
+                if kind == "error":
+                    raise RuntimeError(item)
+                if kind == "reconnect":
+                    reconnects.append({"after_rows": len(rows), "reason": item})
+                    continue
+                drained = [item]
+                while True:  # newest head wins; count the ones skipped
+                    try:
+                        kind2, item2 = q.get_nowait()
+                    except Empty:
+                        break
+                    if kind2 == "error":
+                        raise RuntimeError(item2)
+                    if kind2 == "reconnect":
+                        reconnects.append({"after_rows": len(rows), "reason": item2})
+                        continue
+                    queued_skips += 1
+                    drained.append(item2)
+                head, received, wall = drained[-1]
+                # Children seen in an earlier iteration have had a block to settle receipts.
+                for cands, child_head in due:
+                    if len(comps) < MAX_COMPETITION_CHECKS:
+                        pools = {p for c in cands for p in c["pools"]}
+                        comps.append(
+                            {
+                                "parent": cands[0]["height"],
+                                **competition(main_lane, child_head, pools, by_id),
+                            }
+                        )
+                due = [
+                    (pending.pop(h["parentHash"]), h)
+                    for h, _, _ in drained
+                    if h["parentHash"] in pending
+                ]
+                if any(int(h["number"], 16) > max_pending_height + 1 for h, _, _ in drained):
+                    pending.clear()
+                if received - last_processed_ns < args.min_gap_ms * 1_000_000:
+                    gap_skips += 1
+                    continue
+                last_processed_ns = received
+                height = int(head["number"], 16)
+                # Some sources announce a head before its state is queryable by hash.
+                settle = received + SETTLE_MS.get(args.chain, 0) * 1_000_000
+                while (left := settle - time.monotonic_ns()) > 0:
+                    time.sleep(left / 1e9)
+                try:
+                    nodes, price_raw, skipped = read_state(
+                        main_lane, chain, specs, head["hash"], height
+                    )
+                except NonCanonicalError as exc:
+                    # Not queryable by hash after the settle delay. Not retried.
+                    noncanonical.append({"height": height, "hash": head["hash"], "error": str(exc)})
+                    if len(noncanonical) > max(5, len(rows) // 20):
+                        raise RuntimeError("too many replaced heads") from exc
+                    continue
+                read_done = time.monotonic_ns()
+                skipped_pools += [(height, *s) for s in skipped]
+                gas_wei = int(head.get("baseFeePerGas", "0x0"), 16) + chain.tip_wei
+                keys = {pid: state_key(n) for pid, n in nodes.items()}
+                full = len(rows) % FULL_SCAN_EVERY == 0 or set(keys) != set(previous)
+                changed = None if full else [pid for pid in keys if keys[pid] != previous[pid]]
+                previous = keys
+                found, evaluated, scan_ns = scan(chain, nodes, gas_wei, changed)
+                scan_done = time.monotonic_ns()
+                for c in found:
+                    c["height"] = height
+                candidates += found
+                if found:
+                    pending[head["hash"]] = found
+                    max_pending_height = height
+                rows.append(
+                    {
+                        "height": height,
+                        "hash": head["hash"],
+                        "continuous": prev_hash is None or head["parentHash"] == prev_hash,
+                        "head_after_block_ts_ms": round(wall / 1e6 - head_ts_ms(head), 1),
+                        "read_ms": round((read_done - received) / 1e6, 1),
+                        "scan_done_ms": round((scan_done - received) / 1e6, 1),
+                        "native_scan_ms": round(scan_ns / 1e6, 2),
+                        "pools": len(nodes),
+                        "cycles": evaluated,
+                        "positives": len(found),
+                        "changed_pools": None if changed is None else len(changed),
+                    }
+                )
+                prev_hash = head["hash"]
+                if len(rows) % AUDIT_EVERY == 0:
+                    _, audit_raw = audit_lane.multicall(price_calls(chain, specs), head["hash"])
+                    audits.append({"height": height, "match": audit_raw == price_raw})
+                    if audit_raw != price_raw:
+                        raise RuntimeError(f"audit source disagrees at {height}")
+                if len(rows) % 50 == 0:
+                    print(
+                        f"{args.chain}: {len(rows)} heads, {len(candidates)} positives", flush=True
+                    )
+        except (RuntimeError, ValueError, KeyError, OSError, httpx.HTTPError) as exc:
+            fault = f"{type(exc).__name__}: {exc}"
+            print("STOP", fault, flush=True)
+        finally:
+            stop.set()
+            main_lane.wire.close()
+            audit_lane.wire.close()
+    with RpcBudget(root / "original.sqlite3", policies, read_only=True) as budget:
+        counts = budget.counts()
+
+    def pct(key: str, p: float):
+        v = sorted(r[key] for r in rows)
+        return v[min(len(v) - 1, int(len(v) * p))] if v else None
+
+    out = {
+        "schema": "oasis.multichain-block-shadow.v1",
+        "chain": args.chain,
+        "chain_id": chain.chain_id,
+        "pools": len(by_id),
+        "heads_processed": len(rows),
+        "queued_skips": queued_skips,
+        "gap_skips": gap_skips,
+        "discontinuities": sum(not r["continuous"] for r in rows),
+        "noncanonical_heads": noncanonical,
+        "reconnects": reconnects,
+        "settle_ms": SETTLE_MS.get(args.chain, 0),
+        "timing_ms": {
+            k: {"p50": pct(k, 0.5), "p90": pct(k, 0.9), "p99": pct(k, 0.99)}
+            for k in ("head_after_block_ts_ms", "read_ms", "scan_done_ms", "native_scan_ms")
+        },
+        "positives": len(candidates),
+        "positive_heights": len({c["height"] for c in candidates}),
+        "candidates": candidates[:500],
+        "competition": comps,
+        "audits": audits,
+        "skipped_pools": skipped_pools[:200],
+        "rows": rows,
+        "fault": fault,
+        "ledger": counts,
+        "gas_model": {
+            "base": BASE_GAS,
+            "cl_hop": CL_HOP_GAS,
+            "v2_hop": V2_HOP_GAS,
+            "tip_wei": chain.tip_wei,
+            "calibrated": False,
+        },
+        "source_sha256": sha256_hex(Path(__file__).read_bytes()),
+    }
+    (root / "summary.json").write_bytes(canonical_json(out))
+    print(
+        json.dumps(
+            {
+                k: out[k]
+                for k in (
+                    "chain",
+                    "pools",
+                    "heads_processed",
+                    "positives",
+                    "positive_heights",
+                    "timing_ms",
+                    "fault",
+                    "ledger",
+                )
+            }
+        )
+    )
+
+
+def _guard(fn, *args) -> None:
+    """Run the head stream, reconnecting at most MAX_RECONNECTS times; each one is reported."""
+    q, stop = args[1], args[2]
+    for attempt in range(MAX_RECONNECTS + 1):
+        try:
+            fn(*args)
+            return
+        except Exception as exc:  # noqa: BLE001 - reported; the gap shows as a discontinuity
+            reason = f"stream {type(exc).__name__}: {exc}"
+            if stop.is_set() or attempt == MAX_RECONNECTS:
+                q.put(("error", reason))
+                return
+            q.put(("reconnect", reason))
+            time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()
