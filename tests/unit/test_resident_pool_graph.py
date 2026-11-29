@@ -77,6 +77,23 @@ def test_native_batch_matches_single_anchor_scans_across_updates_and_recovery() 
         graph.scan(first, anchors)
 
 
+def test_changed_pools_scan_only_cycles_touching_changed_pools() -> None:
+    block = GraphBlock(8453, 20, _hash(20), _hash(19))
+    pools = (_pool("pool-a", 200_000), _pool("pool-b", 100_000), _pool("pool-c", 150_000))
+    full_anchor = AnchorScan("token-a", 1, 32)
+    with ResidentPoolGraph(block, pools) as graph:
+        (full,) = graph.scan(block, (full_anchor,))
+        (only_b,) = graph.scan(block, (replace(full_anchor, changed_pools=("POOL-B",)),))
+        (none,) = graph.scan(block, (replace(full_anchor, changed_pools=()),))
+    touching = [c for c in full.candidates if any(h.pool_id == "pool-b" for h in c.hops)]
+    assert full.candidates and touching
+    assert list(only_b.candidates) == touching
+    assert 0 < only_b.cycles_evaluated < full.cycles_evaluated
+    assert none.cycles_evaluated == 0 and not none.candidates
+    with pytest.raises(ValueError, match="changed_pools"):
+        AnchorScan("token-a", 1, 32, changed_pools=("",)).to_wire()
+
+
 def test_bad_abi_rejected_before_open_and_bad_hash_rejected_before_io() -> None:
     class OldBridge(FastpathBridge):
         def __init__(self) -> None:

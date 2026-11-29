@@ -63,6 +63,7 @@ HTTP = {
     "seed": "https://base-rpc.publicnode.com",
     "fee": "https://base-rpc.publicnode.com",
     "audit": "https://mainnet.base.org",
+    "probe": "https://base-rpc.publicnode.com",
 }
 ROSTER = Path("reports/research/base-resident-forward-20261123/run/multihop_replay/manifest.json")
 WETH = "0x4200000000000000000000000000000000000006"
@@ -70,8 +71,22 @@ USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
 ORACLE = "0x420000000000000000000000000000000000000f"
 AUDIT_EVERY = 16
 FEE_EVERY = 4  # CL dynamic fees change without logs; re-read them off the critical path
-L2_GAS = 550_000  # same fixed envelope as the prior Base 58-pool scans
 TIP_WEI = 1_000_000
+# Gas envelope per route, calibrated on 24 probe hops at blocks 63,519,244/355: CL hops used
+# 279,646-349,854 gas including the output transfer. Each CL hop adds 70,000 for the callback's
+# input transfer and the pool's balance check, which the probe reverts before. The base covers
+# the transaction, calldata and the executor's final balance check. V2 hops are not probe
+# calibrated, so routes containing them are never probe-eligible.
+BASE_GAS = 80_000
+CL_HOP_GAS = 420_000
+V2_HOP_GAS = 160_000
+CALLBACK_GAS = 70_000  # per CL hop: input transfer and balance check skipped by the probe
+FULL_SCAN_EVERY = 20  # a full scan bounds what incremental scans miss through base-fee drift
+PROBE = "0x00000000000000000000000000000000000a5b3e"
+PROBE_RUNTIME = Path("/tmp/oasis-routeprobe/runtime.hex")
+PROBE_RUNTIME_SHA256 = "fccaa9897c658df448a2d44d19c7b4135897d1d7f3ce739cb220ed090d0bd443"
+QUOTE_SIG = "quote((address,address)[],uint256)"
+MAX_PROBES = 60
 SLOT0 = _selector("slot0()")
 LIQ = _selector("liquidity()")
 FEE = _selector("fee()")
@@ -119,6 +134,7 @@ def policies(heads: int) -> tuple[BudgetPolicy, ...]:
         BudgetPolicy("seed", 10, 250),
         BudgetPolicy("audit", 9 * audits, 250),
         BudgetPolicy("fee", heads // FEE_EVERY + 4, 250),
+        BudgetPolicy("probe", MAX_PROBES, 0),
     )
 
 
@@ -211,7 +227,10 @@ def pinned_read(
         )
         if spec.kind in (PoolKind.V3, PoolKind.SLIPSTREAM):
             sqrt_p, tick = decode_slot0_words(results[start][1])
-            liq = decode_liquidity_word(results[start + 1][1])
+            # A CL price can sit outside every position. Zero active liquidity is a valid
+            # state the log stream may also produce; the scan treats the pool as empty.
+            raw_liq = results[start + 1][1]
+            liq = 0 if len(raw_liq) == 32 and not any(raw_liq) else decode_liquidity_word(raw_liq)
             fee = decode_slipstream_fee_pips(results[start + 2][1])
             (spacing,) = decode(["int24"], results[start + 3][1])
             if spec.kind == PoolKind.V3:
@@ -366,19 +385,61 @@ def eth_price_micro_usdc(nodes: dict[str, PoolNode]) -> int:
     return prices[len(prices) // 2]
 
 
-def anchors(nodes: dict[str, PoolNode], head: StreamHead, l1_fee: int) -> tuple[AnchorScan, ...]:
-    gas = L2_GAS * (head.base_fee_per_gas + TIP_WEI)
+def anchors(
+    nodes: dict[str, PoolNode],
+    head: StreamHead,
+    l1_fee: int,
+    changed: tuple[str, ...] | None = None,
+) -> tuple[AnchorScan, ...]:
+    wei = head.base_fee_per_gas + TIP_WEI
     price = eth_price_micro_usdc(nodes)
 
     def usdc(x: int) -> int:
         return (x * price + 10**18 - 1) // 10**18
 
+    def anchor(token: str, low: int, high: int, conv) -> AnchorScan:
+        return AnchorScan(
+            token,
+            low,
+            high,
+            gas_cost_in_base=conv(BASE_GAS * wei),
+            l1_fee_in_base=conv(l1_fee),
+            cl_hop_gas_cost_in_base=conv(CL_HOP_GAS * wei),
+            v2_hop_gas_cost_in_base=conv(V2_HOP_GAS * wei),
+            changed_pools=changed,
+        )
+
     return (
-        AnchorScan(WETH, 10**15, 10**18, gas_cost_in_base=gas, l1_fee_in_base=l1_fee),
-        AnchorScan(
-            USDC, 5_000_000, 2_000_000_000, gas_cost_in_base=usdc(gas), l1_fee_in_base=usdc(l1_fee)
-        ),
+        anchor(WETH, 10**15, 10**18, lambda x: x),
+        anchor(USDC, 5_000_000, 2_000_000_000, usdc),
     )
+
+
+def route_cost(anchor: AnchorScan, nodes: dict[str, PoolNode], pool_ids) -> int:
+    """The same per-kind envelope the native scan charges a cycle."""
+    cost = anchor.gas_cost_in_base + anchor.l1_fee_in_base
+    for pool_id in pool_ids:
+        v2 = nodes[pool_id].kind in (PoolKind.V2, PoolKind.AERODROME_STABLE)
+        hop = anchor.v2_hop_gas_cost_in_base if v2 else anchor.cl_hop_gas_cost_in_base
+        assert hop is not None
+        cost += hop
+    return cost
+
+
+def probe_call(lane: Lane, runtime: str, hops, amount: int, block_hash: str):
+    """Real pool swaps per hop at one pinned hash; every hop reverts in its callback."""
+    data = _selector(QUOTE_SIG) + encode(["(address,address)[]", "uint256"], [hops, amount]).hex()
+    raw = lane.call(
+        "eth_call",
+        [
+            {"to": PROBE, "data": data, "gas": hex(6_000_000)},
+            {"blockHash": block_hash, "requireCanonical": True},
+            {PROBE: {"code": runtime}},
+        ],
+    )
+    assert isinstance(raw, str)
+    outputs, gas = decode(["uint256[]", "uint256[]"], bytes.fromhex(raw[2:]))
+    return [int(x) for x in outputs], [int(x) for x in gas]
 
 
 def stream(root: Path, pol, out: Queue, stop: threading.Event) -> None:
@@ -464,6 +525,8 @@ def main() -> None:
     parser.add_argument("--heads", type=int, default=300)
     parser.add_argument("--depth", action="store_true", help="model CL tick windows from logs")
     parser.add_argument("--roster", type=Path, default=ROSTER, help="frozen or verified roster")
+    parser.add_argument("--incremental", action="store_true", help="scan changed-pool cycles")
+    parser.add_argument("--probe", action="store_true", help="probe candidates at H and child")
     args = parser.parse_args()
     root: Path = args.root
     (root / "rpc").mkdir(parents=True)
@@ -519,7 +582,13 @@ def main() -> None:
             if args.depth
             else "CL exact within current tick-spacing interval; V2 exact reserves"
         ),
-        "cost": f"{L2_GAS} L2 gas x (baseFee + {TIP_WEI}) + pinned L1 upper bound (600 B)",
+        "cost": (
+            f"({BASE_GAS} + {CL_HOP_GAS}/CL hop + {V2_HOP_GAS}/V2 hop) gas x "
+            f"(baseFee + {TIP_WEI}) + pinned L1 upper bound (600 B)"
+        ),
+        "incremental": args.incremental,
+        "full_scan_every": FULL_SCAN_EVERY if args.incremental else 1,
+        "probe": {"enabled": args.probe, "max": MAX_PROBES, "runtime_sha256": PROBE_RUNTIME_SHA256},
     }
     (root / "plan.json").write_bytes(canonical_json(plan))
     events: Queue = Queue()
@@ -597,6 +666,96 @@ def main() -> None:
                 fee_height[0] = height
                 fee_events.append({"height": height, "moved": len(moved), "changes": moved})
 
+            # Candidate recheck off the receive thread. H probes the candidate's own block hash,
+            # which is the state a transaction first in the next block would meet. C probes the
+            # direct child's hash: the same route one block late.
+            runtime = PROBE_RUNTIME.read_text().strip() if args.probe else ""
+            if args.probe and sha256_hex(runtime.encode()) != PROBE_RUNTIME_SHA256:
+                raise RuntimeError("probe runtime differs from the reviewed build")
+            probe_lane = Lane(root, "probe", pol, client)
+            probe_jobs: Queue = Queue()
+            probe_results: list[dict[str, object]] = []
+            probe_pending: dict[int, dict[str, object]] = {}  # H jobs awaiting their child
+            last_full = [-(1 << 62)]
+
+            def probe_worker() -> None:
+                stopped: str | None = None
+                while (job := probe_jobs.get()) is not None:
+                    row = {k: v for k, v in job.items() if k != "anchor_scan"}
+                    if stopped or probe_lane.count >= MAX_PROBES:
+                        row["skipped"] = stopped or "probe budget reached"
+                        probe_results.append(row)
+                        continue
+                    began = time.monotonic_ns()
+                    try:
+                        outputs, gas = probe_call(
+                            probe_lane, runtime, job["hops"], int(job["amount_in"]), job["hash"]
+                        )
+                    except Exception as exc:  # noqa: BLE001 - one-shot: record, stop probing
+                        stopped = f"{type(exc).__name__}: {exc}"
+                        row["error"] = stopped
+                        probe_results.append(row)
+                        continue
+                    anchor: AnchorScan = job["anchor_scan"]
+                    gross = outputs[-1] - int(job["amount_in"])
+                    measured = BASE_GAS + sum(gas) + CALLBACK_GAS * len(gas)
+                    wei = int(job["gas_price_wei"])
+                    gas_wei = measured * wei
+                    if anchor.base_token != WETH:  # USDC anchor: same ceil conversion as scans
+                        price = int(job["eth_price_micro_usdc"])
+                        gas_wei = (gas_wei * price + 10**18 - 1) // 10**18
+                    row.update(
+                        {
+                            "onchain_outputs": [str(x) for x in outputs],
+                            "local_matches_onchain": [str(x) for x in outputs]
+                            == job["local_outputs"],
+                            "onchain_gas": gas,
+                            "onchain_gross": str(gross),
+                            "envelope_cost": str(job["cost"]),
+                            "net_after_envelope": str(gross - int(job["cost"])),
+                            "measured_gas_with_transfers": measured,
+                            "net_after_measured_gas": str(gross - gas_wei - anchor.l1_fee_in_base),
+                            "probe_ms": (time.monotonic_ns() - began) / 1e6,
+                        }
+                    )
+                    probe_results.append(row)
+
+            probe_thread = threading.Thread(target=probe_worker, daemon=True)
+            if args.probe:
+                probe_thread.start()
+
+            def queue_probe(head: StreamHead, reports, scan_anchors, view) -> None:
+                height, block_hash = head.height, head.block_hash
+                if not args.probe or height in probe_pending:
+                    return
+                best = None
+                for anchor, report in zip(scan_anchors, reports, strict=True):
+                    for c in report.candidates:
+                        cl_only = all(h.kind in (PoolKind.V3, PoolKind.SLIPSTREAM) for h in c.hops)
+                        if cl_only and (best is None or c.net_profit > best[1].net_profit):
+                            best = (anchor, c)
+                if best is None:
+                    return
+                anchor, c = best
+                job = {
+                    "stage": "H",
+                    "height": height,
+                    "hash": block_hash,
+                    "anchor": anchor.base_token,
+                    "anchor_scan": anchor,
+                    "gas_price_wei": str(head.base_fee_per_gas + TIP_WEI),
+                    "eth_price_micro_usdc": str(eth_price_micro_usdc(view)),
+                    "pools": [h.pool_id for h in c.hops],
+                    "hops": [(h.pool_id, h.token_in) for h in c.hops],
+                    "amount_in": str(c.optimal_amount_in),
+                    "local_outputs": [str(h.amount_out) for h in c.hops],
+                    "local_net": str(c.net_profit),
+                    "cost": str(route_cost(anchor, view, [h.pool_id for h in c.hops])),
+                    "queued_after_head_ns": time.monotonic_ns() - head.received_ns,
+                }
+                probe_pending[height] = job
+                probe_jobs.put(job)
+
             open_head: StreamHead | None = None
             scans_by_height: dict[int, list[dict[str, object]]] = {}
             child_ns: dict[int, int] = {}
@@ -630,16 +789,20 @@ def main() -> None:
                     graph.replace(block, tuple(view.values()))
                 graph_block, graph_nodes = block, view
                 applied = time.monotonic_ns()
-                scan_anchors = anchors(view, open_head, l1_fee)
+                # Only cycles through a changed pool can change gross output. Untouched cycles
+                # only drift with the base fee, which the periodic full scan bounds.
+                full = not args.incremental or open_head.height - last_full[0] >= FULL_SCAN_EVERY
+                if full:
+                    last_full[0] = open_head.height
+                touched = None if full else tuple(sorted(n.pool_id for n in changed))
+                scan_anchors = anchors(view, open_head, l1_fee, touched)
                 reports = graph.scan(block, scan_anchors)
                 done = time.monotonic_ns()
                 bounded = [0, 0, 0]  # falsified, open, no exact bound
                 best_open: list[object] | None = None
                 for anchor, report in zip(scan_anchors, reports, strict=True):
-                    hop = anchor.per_hop_gas_cost_in_base
                     for residual in report.sizing_residuals or ():
-                        cost = anchor.gas_cost_in_base + anchor.l1_fee_in_base
-                        cost += hop * len(residual.pool_ids)
+                        cost = route_cost(anchor, view, residual.pool_ids)
                         result = bound_residual(view, residual, cost, anchor.min_net_profit)
                         if result.rate is None:
                             bounded[2] += 1
@@ -663,11 +826,13 @@ def main() -> None:
                 )
                 found = candidate_rows(reports, open_head.height, label)
                 positives.extend(found)
+                queue_probe(open_head, reports, scan_anchors, view)
                 scans_by_height.setdefault(open_head.height, []).append(
                     {
                         "label": label,
                         "tracked_logs": logs_now,
                         "changed": len(changed),
+                        "full_scan": full,
                         "start_after_head_ns": start - open_head.received_ns,
                         "apply_ns": applied - start,
                         "scan_ns": done - applied,
@@ -784,9 +949,12 @@ def main() -> None:
                     backlog_cleared_ns[0] = time.monotonic_ns()
                 if kind == "log":
                     log = decode_stream_log(result, received)
+                    repair = state.height >= log.height > seed_head.height
                     if state.on_log(log):
                         tracked_census[topic_name(log.topics[0])] += 1
-                        if open_head is not None and log.height <= open_head.height:
+                        if repair and open_head is not None and scans:
+                            scan("confirmed_repair_rescan")
+                        elif open_head is not None and log.height <= open_head.height:
                             buffered = sum(
                                 state.buffered_logs(h)
                                 for h in range(state.height + 1, open_head.height + 1)
@@ -857,6 +1025,9 @@ def main() -> None:
                     fee_slot.append(worker)
                 if open_head is not None:
                     child_ns[open_head.height] = head.received_ns
+                    parent_job = probe_pending.get(open_head.height)
+                    if parent_job is not None and head.parent_hash == open_head.block_hash:
+                        probe_jobs.put({**parent_job, "stage": "C", "hash": head.block_hash})
                 open_head, scanned_logs = head, -1
                 scans = scans_by_height.setdefault(head.height, [])
                 if head.height <= state.height + CONFIRM_LAG and not state.pending(head.height):
@@ -878,6 +1049,10 @@ def main() -> None:
                 worker.join(timeout=10)
             for worker in locals().get("fee_slot", []):
                 worker.join(timeout=10)
+            if "probe_jobs" in locals():
+                probe_jobs.put(None)
+                if probe_thread.is_alive():
+                    probe_thread.join(timeout=30)
     with RpcBudget(root / "original.sqlite3", pol, read_only=True) as budget:
         counts = budget.counts()
     summary = {
@@ -887,7 +1062,9 @@ def main() -> None:
         "fault": fault,
         "ledger": counts,
         "fee_polls": locals().get("fee_events", []),
+        "probes": locals().get("probe_results", []),
         "seed_depth": locals().get("seed_depth"),
+        "confirmed_repairs": [list(x) for x in getattr(locals().get("state"), "repairs", [])],
         "depth_downgrades": [list(x) for x in getattr(locals().get("state"), "downgrades", [])],
         "blocks": rows,
         "audits": audits,
@@ -916,6 +1093,10 @@ def main() -> None:
                     (a.get("height"), len(a.get("mismatched", [])), a.get("error")) for a in audits
                 ],
                 "positives": len(positives),
+                "probes": [
+                    (p["stage"], p["height"], p.get("onchain_gross"), p.get("error"))
+                    for p in locals().get("probe_results", [])
+                ],
                 "ledger": counts,
             },
             indent=1,

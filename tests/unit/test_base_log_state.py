@@ -142,8 +142,12 @@ def test_ordering_violations_fail_closed(event: str) -> None:
     state.on_head(_head(101, (CL,)))
     with pytest.raises(LogStateError):
         if event == "late_log":
-            _close(state, 101)
-            state.on_log(_swap(101, 0, 6, 10**18))
+            short = BaseLogState(
+                100, _h(100), (_cl_node(), _v2_node()), {CL: 10, V2: None}, history=1
+            )
+            short.on_head(_head(101, (CL,)))
+            _close(short, 101)
+            short.on_log(_swap(101, 0, 6, 10**18))
         elif event == "gap":
             state.on_head(_head(103))
         elif event == "parent":
@@ -359,3 +363,35 @@ def test_position_ending_on_window_edge_leaves_the_sentinel_untouched() -> None:
     assert sum(nets.values()) == 0  # the edges still drain exactly what is active there
     with pytest.raises(LogStateError, match="strictly inside"):
         ClDepth(10, -2560, 2560, {2560: 1})
+
+
+def test_late_log_after_confirmation_replays_to_the_on_time_state() -> None:
+    on_time, late = _state(), _state()
+    for state in (on_time, late):
+        state.on_head(_head(101, (CL,)))
+        state.on_head(_head(102, (CL,)))
+        state.on_log(_swap(102, 0, 14, 8 * 10**17))
+    on_time.on_log(_swap(101, 0, 6, 9 * 10**17))
+    on_time.on_head(_head(103))
+    assert late.on_head(_head(103)) is not None  # 101 confirmed without its log
+    assert late.confirmed(101)[1][CL].tick == 5
+    assert late.on_log(_swap(101, 0, 6, 9 * 10**17))
+    assert late.repairs == [(101, 101)]
+    assert late.confirmed(101) == on_time.confirmed(101)
+    for state in (on_time, late):
+        state.on_head(_head(104))
+    assert late.confirmed(102) == on_time.confirmed(102)
+    assert late.confirmed(102)[1][CL].tick == 14
+    with pytest.raises(LogStateError, match="conflicts"):
+        late.on_log(_swap(101, 1, 7, 10**18, block_hash=_h(9999)))
+    with pytest.raises(LogStateError, match="Bloom"):
+        late.on_log(_sync(101, 2, 5, 6))  # V2 had no Bloom bits in block 101
+
+
+def test_reseed_blocks_replay_across_its_height() -> None:
+    state = _state()
+    state.on_head(_head(101, (CL,)))
+    _close(state, 101)
+    state.reseed_pool(101, _cl_node(tick=8))
+    with pytest.raises(LogStateError, match="older than retained"):
+        state.on_log(_swap(101, 0, 6, 10**18))

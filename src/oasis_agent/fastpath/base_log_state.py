@@ -15,7 +15,8 @@ Completeness for a block is decided from the head's ``logsBloom``. A tracked poo
 Bloom bits are present but which has delivered no log in that block is ``pending``. A head is
 ``provisional`` once no tracked pool is pending. A block is ``confirmed`` when the head
 ``CONFIRM_LAG`` blocks above it arrives: live PublicNode delivery has placed tracked logs for N
-up to 25 ms after head N+1, so the direct child alone does not close a block.
+up to 25 ms after head N+1, so the direct child alone does not close a block. During a stall
+logs for N have also arrived after head N+2; those replay retained confirmed blocks.
 This module does no I/O, signs nothing and has no execution authority.
 """
 
@@ -324,7 +325,8 @@ class _Block:
 class BaseLogState:
     """Block-ordered, fail-closed log state for a frozen Base roster seeded at one pinned block.
 
-    Any gap, parent mismatch, hash conflict, late log or decode error raises ``LogStateError``.
+    Any gap, parent mismatch, hash conflict or decode error raises ``LogStateError``. A late log
+    for a retained confirmed block replays the confirmed state from that block's parent.
     The caller must then discard the state and reseed from a new pinned full read.
     """
 
@@ -368,6 +370,10 @@ class BaseLogState:
         self._history: dict[int, tuple[str, dict[str, PoolNode]]] = {
             seed_height: (self.block_hash, dict(self._nodes))
         }
+        # Confirmed blocks keep their logs and post-block depths so a late log can be replayed.
+        self._settled: dict[int, _Block] = {}
+        self._depth_history: dict[int, dict[str, ClDepth]] = {seed_height: dict(self._depths)}
+        self.repairs: list[tuple[int, int]] = []  # (late log height, confirmed height)
 
     @property
     def pool_ids(self) -> tuple[str, ...]:
@@ -382,13 +388,16 @@ class BaseLogState:
         """Buffer a tracked pool log. Returns ``False`` for untracked or pre-seed logs."""
         if log.address not in self._nodes:
             return False
-        if log.height <= self.height:
-            # The pinned seed already reflects its own block and earlier ones. A log for a block
-            # this state confirmed from the stream arrived late, so the confirmation was wrong.
-            if log.height > self._seed_height:
-                raise LogStateError("log arrived after its block was confirmed")
-            return False
-        block = self._block(log.height)
+        if log.height <= self._seed_height:
+            return False  # the pinned seed already reflects its own block and earlier ones
+        late = log.height <= self.height
+        if late:
+            # Delivery stalled past the confirmation lag. Replay from the retained parent.
+            block = self._settled.get(log.height)
+            if block is None or log.height - 1 not in self._history:
+                raise LogStateError("late log is older than retained history")
+        else:
+            block = self._block(log.height)
         if block.head is not None and block.head.block_hash != log.block_hash:
             raise LogStateError("log block hash conflicts with its head")
         if block.logs and block.logs[0].block_hash != log.block_hash:
@@ -409,7 +418,32 @@ class BaseLogState:
             block.logs.sort(key=lambda item: item.log_index)
         else:
             block.logs.append(log)
+        if late:
+            self._replay(log.height)
         return True
+
+    def _replay(self, start: int) -> None:
+        """Recompute confirmed state from ``start`` after a late log; any error stops the state."""
+        nodes = dict(self._history[start - 1][1])
+        depths = dict(self._depth_history[start - 1])
+        for height in range(start, self.height + 1):
+            block = self._settled[height]
+            assert block.head is not None
+            nodes, depths, _, dropped = self._apply(nodes, depths, block.logs)
+            self._check_bloom(block)
+            self.downgrades.extend((height, key, reason) for key, reason in dropped)
+            self._history[height] = (block.head.block_hash, dict(nodes))
+            self._depth_history[height] = dict(depths)
+        self._nodes, self._depths = nodes, depths
+        self.repairs.append((start, self.height))
+
+    def _check_bloom(self, block: _Block) -> tuple[str, ...]:
+        assert block.head is not None
+        bloom = block.head.logs_bloom
+        flagged = tuple(k for k, m in self._masks.items() if bloom & m == m)
+        if not {log.address for log in block.logs} <= set(flagged):
+            raise LogStateError("a tracked pool logged without its Bloom bits")
+        return flagged
 
     def on_head(self, head: StreamHead) -> BlockReport | None:
         """Record a head; confirm and return the parent block once its child is known."""
@@ -506,17 +540,18 @@ class BaseLogState:
         nodes, depths, changed, dropped = self._apply(
             dict(self._nodes), dict(self._depths), block.logs
         )
-        bloom = block.head.logs_bloom
-        flagged = tuple(k for k, m in self._masks.items() if bloom & m == m)
+        flagged = self._check_bloom(block)
         seen = {log.address for log in block.logs}
-        if not seen <= set(flagged):
-            raise LogStateError("a tracked pool logged without its Bloom bits")
         self._nodes, self._depths = nodes, depths
         self.downgrades.extend((height, key, reason) for key, reason in dropped)
         self.height, self.block_hash = height, block.head.block_hash
         self._history[height] = (self.block_hash, dict(nodes))
+        self._depth_history[height] = dict(depths)
+        self._settled[height] = block
         while len(self._history) > self._history_limit:
-            del self._history[min(self._history)]
+            oldest = min(self._history)
+            del self._history[oldest], self._depth_history[oldest]
+            self._settled.pop(oldest, None)
         return BlockReport(
             height=height,
             block_hash=self.block_hash,
@@ -546,6 +581,8 @@ class BaseLogState:
             raise LogStateError("cannot reseed a pool with buffered logs ahead of the pin")
         self._nodes[key] = node
         self._history[height][1][key] = node
+        # A replay from before the reseed would drop it, so late logs at or below it now fail.
+        self._settled = {h: b for h, b in self._settled.items() if h > height}
 
 
 V3_FEE_SPACING: Final[Mapping[int, int]] = {100: 1, 500: 10, 3000: 60, 10_000: 200}

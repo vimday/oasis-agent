@@ -72,6 +72,8 @@ class AnchorScan:
     cl_hop_gas_cost_in_base: int | None = None
     deduplicate_cycles: bool = False
     max_hops: int = 3
+    # None scans every cycle; a tuple restricts the scan to cycles touching these pools.
+    changed_pools: tuple[str, ...] | None = None
 
     def to_wire(self) -> dict[str, object]:
         if (
@@ -110,6 +112,12 @@ class AnchorScan:
                 if amount >= 2**256:
                     raise ValueError(f"{name} exceeds uint256")
                 wire[name] = str(amount)
+        if self.changed_pools is not None:
+            if not isinstance(self.changed_pools, tuple) or not all(
+                isinstance(p, str) and p.isascii() and p.strip() for p in self.changed_pools
+            ):
+                raise ValueError("changed_pools must be a tuple of non-empty ASCII pool ids")
+            wire["changed_pools"] = sorted({p.strip().lower() for p in self.changed_pools})
         return wire
 
 
