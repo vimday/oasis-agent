@@ -14,7 +14,9 @@
 - [x] Slipstream 差 1 个最小单位的原因是 V3/Slipstream 的 `swap` 会在每个 `TickBitmap` 字边界停一步，本地模型原来只对 V4 这样做。Rust 新增按字分步并沿用 V3 取整，能力标记为 `legacy_bitmap_steps`，日志深度模型默认开启。34 个保留高度、73 跳在块哈希固定的状态上全部与链上一致，原算法为 32/34。[bitmap 分步](../verification/BASE_SLIPSTREAM_BITMAP_STEPS_20261129.md)
 - [x] 34 个保留子块里，对手按每次机会的利润出价：毛利不超过 1 USD 的 20 个赢家，优先费占毛利中位数 0.595（0.434–0.909）。22 个回滚第二名的出价中位数是赢家的 0.809，同一子块内没有追加出价。66 笔回滚合计 0.19 USD。修正模型重跑 1,500 头只读窗口，78 次对账零差异，唯一一次 H 探测 3 跳与链上一致。[出价规律与影子重跑](../verification/BASE_BID_LADDERS_AND_BITMAP_SHADOW_20261129.md)
 - [x] 5 笔自转账实测：看到新块后约 610 ms 进入 H+3，与等待时长无关；赢家在 H+1。本机网络位置下抢不到同一个价差。[进块时延](../verification/BASE_INCLUSION_LATENCY_20261129.md)
-- [ ] 在靠近排序器的主机（如美国东部）重复进块时延测量；H+1 可达之前不做套利实盘。继续积累修正模型的探测样本。
+- [x] 东京四链实测：Base 最早 H+2，BSC 3/4 笔 H+1，Robinhood H+2–H+4，Ethereum 块后 11.2 秒仍进 H+1。Aleph 公网往返 300–400 ms，自建节点不放在那里。[四链进块时延](../verification/MULTICHAIN_INCLUSION_LATENCY_TOKYO_20261129.md)
+- [ ] 在东京跑 BSC 只读影子：日志推进状态，看直接子块的净正价差和对手出价。
+- [ ] Base 和 Robinhood 需美国东部主机再测 H+1；Ethereum 需接私有 bundle 通道并补 ETH。H+1 可达之前不做套利实盘。
 
 ### 2026-11-28 · Base 同头优先与混合池整笔复算
 
