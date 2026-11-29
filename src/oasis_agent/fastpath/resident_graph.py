@@ -168,6 +168,7 @@ class ResidentPoolGraph:
         self._max_anchors: int = maximum
         self._build_id = build
         self._v4_bitmap_steps = "v4_bitmap_steps" in capabilities
+        self._legacy_bitmap_steps = "legacy_bitmap_steps" in capabilities
         self._chain_id = block.chain_id
         response = self._bridge.eval_json(
             {
@@ -196,6 +197,10 @@ class ResidentPoolGraph:
     def _wire_pools(self, pools: Sequence[PoolNode]) -> list[dict[str, object]]:
         if not self._v4_bitmap_steps and any(pool.v4_tick_spacing is not None for pool in pools):
             raise FastpathCallError("native resident graph lacks V4 bitmap-step support")
+        if not self._legacy_bitmap_steps and any(
+            pool.bitmap_tick_spacing is not None for pool in pools
+        ):
+            raise FastpathCallError("native resident graph lacks legacy bitmap-step support")
         return [pool.to_wire() for pool in pools]
 
     def _session_id(self) -> int:

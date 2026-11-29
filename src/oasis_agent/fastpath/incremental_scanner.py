@@ -188,6 +188,7 @@ def _pool_pricing_signature(pool: PoolNode) -> tuple[object, ...]:
         pool.tick,
         pool.liquidity,
         pool.v4_tick_spacing,
+        pool.bitmap_tick_spacing,
         sorted_ticks,
     )
 

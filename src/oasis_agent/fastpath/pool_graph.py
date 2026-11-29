@@ -47,6 +47,8 @@ class PoolNode:
     liquidity: int | None = None
     ticks: tuple[TickLiquidity, ...] = ()
     v4_tick_spacing: int | None = None
+    # V3/Slipstream spacing: the native walk then stops at TickBitmap word edges like the pool.
+    bitmap_tick_spacing: int | None = None
 
     def __post_init__(self) -> None:
         require_int(self.chain_id, "chain_id", non_negative=True)
@@ -73,6 +75,12 @@ class PoolNode:
             spacing = require_int(self.v4_tick_spacing, "v4_tick_spacing")
             if self.kind != PoolKind.V4 or not 1 <= spacing <= 32767:
                 raise ValueError("V4 tick spacing requires a V4 pool and a value in 1..32767")
+        if self.bitmap_tick_spacing is not None:
+            spacing = require_int(self.bitmap_tick_spacing, "bitmap_tick_spacing")
+            if self.kind not in (PoolKind.V3, PoolKind.SLIPSTREAM) or not 1 <= spacing <= 32767:
+                raise ValueError(
+                    "bitmap tick spacing requires a V3 or Slipstream pool and a value in 1..32767"
+                )
 
     def to_wire(self) -> dict[str, object]:
         wire: dict[str, object] = {
@@ -95,6 +103,8 @@ class PoolNode:
         }
         if self.v4_tick_spacing is not None:
             wire["v4_tick_spacing"] = self.v4_tick_spacing
+        if self.bitmap_tick_spacing is not None:
+            wire["bitmap_tick_spacing"] = self.bitmap_tick_spacing
         return wire
 
 
@@ -231,6 +241,8 @@ def quote_pool(
     active_bridge = bridge if bridge is not None else FastpathBridge()
     if pool.v4_tick_spacing is not None:
         active_bridge.require_v4_bitmap_steps()
+    if pool.bitmap_tick_spacing is not None:
+        active_bridge.require_legacy_bitmap_steps()
     result: dict[str, Any] = active_bridge.eval_json(
         {
             "cmd": "quote_pool",
@@ -309,6 +321,8 @@ def scan_cycles(
     active_bridge = bridge if bridge is not None else FastpathBridge()
     if any(pool.v4_tick_spacing is not None for pool in pools):
         active_bridge.require_v4_bitmap_steps()
+    if any(pool.bitmap_tick_spacing is not None for pool in pools):
+        active_bridge.require_legacy_bitmap_steps()
     result = active_bridge.eval_json(
         {
             "cmd": "scan_cycles",

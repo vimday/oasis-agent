@@ -93,6 +93,66 @@ def test_bitmap_pool_requires_native_support(bridge: FastpathBridge, monkeypatch
         quote_pool(pool, pool.token1, 5, bridge=bridge)
 
 
+def _slipstream_6b0f53cb(spacing: int | None) -> PoolNode:
+    """Pool state read at Base block 63,623,336 by hash; the pool returned 54,827,597."""
+    return PoolNode(
+        chain_id=8453,
+        pool_id="0x6b0f53cbd9272d8117e9535fe25371dedf39a1be",
+        kind=PoolKind.SLIPSTREAM,
+        token0="0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        token1="0xbf927b841994731c573bdf09ceb0c6b0aa887cdd",
+        decimals0=6,
+        decimals1=18,
+        fee_pips=100,
+        sqrt_price_x96=246214535973932938982488545979411657,
+        tick=299002,
+        liquidity=433206523933537961,
+        ticks=(
+            TickLiquidity(298496, 433206523933537961),
+            TickLiquidity(298622, 853851706735116590),
+            TickLiquidity(298625, -853851706735116590),
+            TickLiquidity(299169, -9252873619951),
+            TickLiquidity(299264, -433197271059918010),
+        ),
+        bitmap_tick_spacing=spacing,
+    )
+
+
+def test_slipstream_bitmap_steps_match_retained_pool_output(
+    bridge: FastpathBridge, monkeypatch
+) -> None:
+    token_in, amount = "0xbf927b841994731c573bdf09ceb0c6b0aa887cdd", 529763106401382252587
+    stepped = _slipstream_6b0f53cb(1)
+    assert stepped.to_wire()["bitmap_tick_spacing"] == 1
+    assert "bitmap_tick_spacing" not in _slipstream_6b0f53cb(None).to_wire()
+    assert quote_pool(stepped, token_in, amount, bridge=bridge).amount_out == 54827597
+    listed = quote_pool(_slipstream_6b0f53cb(None), token_in, amount, bridge=bridge)
+    assert listed.amount_out == 54827598
+    monkeypatch.setattr(bridge, "_legacy_bitmap_steps_confirmed", False)
+    monkeypatch.setattr(bridge, "eval_json", lambda _: {"capabilities": ["v4_bitmap_steps"]})
+    with pytest.raises(FastpathCallError, match="lacks legacy bitmap-step support"):
+        quote_pool(stepped, token_in, amount, bridge=bridge)
+
+
+@pytest.mark.parametrize(
+    ("kind", "spacing"),
+    [(PoolKind.V4, 1), (PoolKind.V2, 1), (PoolKind.SLIPSTREAM, 0), (PoolKind.V3, 32768)],
+)
+def test_bitmap_tick_spacing_requires_legacy_cl_pool(kind: PoolKind, spacing: int) -> None:
+    with pytest.raises(ValueError, match="bitmap tick spacing"):
+        PoolNode(
+            chain_id=8453,
+            pool_id="0x" + "12" * 20,
+            kind=kind,
+            token0=_addr("aa"),
+            token1=_addr("bb"),
+            decimals0=18,
+            decimals1=18,
+            fee_pips=100,
+            bitmap_tick_spacing=spacing,
+        )
+
+
 def test_differential_tick_and_liquidity_math_bit_exact(bridge: FastpathBridge) -> None:
     ping = bridge.ping()
     assert ping["service"] == "oasis-core"

@@ -696,6 +696,8 @@ def depth_node(
         liquidity=liquidity,
         ticks=tuple(ticks),
         block_number=height,
+        # Pools search one TickBitmap word per step, so swaps also stop at word edges.
+        bitmap_tick_spacing=depth.spacing,
     )
 
 

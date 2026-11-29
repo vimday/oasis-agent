@@ -580,7 +580,7 @@ pub fn cl_swap_exact_in(
         zero_for_one,
         amount_in,
         true,
-        None,
+        ClSteps::Listed,
     )
 }
 
@@ -593,7 +593,7 @@ pub(crate) fn cl_swap_exact_in_prevalidated(
     fee_pips: u32,
     zero_for_one: bool,
     amount_in: U256,
-    v4_tick_spacing: Option<i32>,
+    steps: ClSteps,
 ) -> Result<ClSwapResult, PoolMathError> {
     cl_swap_exact_in_inner(
         sqrt_price_x96,
@@ -604,8 +604,32 @@ pub(crate) fn cl_swap_exact_in_prevalidated(
         zero_for_one,
         amount_in,
         false,
-        v4_tick_spacing,
+        steps,
     )
+}
+
+/// How the CL walk chooses its next stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClSteps {
+    /// Jump straight to the next listed tick (legacy model; may differ from chain by rounding).
+    Listed,
+    /// V3/Slipstream `TickBitmap`: also stop at each 256-spacing word edge, legacy step rounding.
+    LegacyBitmap(i32),
+    /// V4 `TickBitmap` stops and V4 step rounding and limits.
+    V4Bitmap(i32),
+}
+
+impl ClSteps {
+    fn spacing(self) -> Option<i32> {
+        match self {
+            Self::Listed => None,
+            Self::LegacyBitmap(s) | Self::V4Bitmap(s) => Some(s),
+        }
+    }
+
+    fn v4(self) -> bool {
+        matches!(self, Self::V4Bitmap(_))
+    }
 }
 
 fn next_cl_tick(
@@ -655,15 +679,16 @@ fn cl_swap_exact_in_inner(
     zero_for_one: bool,
     amount_in: U256,
     compute_final_tick: bool,
-    v4_tick_spacing: Option<i32>,
+    steps: ClSteps,
 ) -> Result<ClSwapResult, PoolMathError> {
+    let v4 = steps.v4();
     if amount_in.is_zero() {
         return Err(PoolMathError::ZeroAmount);
     }
     if fee_pips >= FEE_PIPS_DENOM {
         return Err(PoolMathError::InvalidFeePips(fee_pips));
     }
-    if v4_tick_spacing.is_some() && amount_in > U256::from_u128(1 << 127) {
+    if v4 && amount_in > U256::from_u128(1 << 127) {
         return Err(PoolMathError::MathOverflow);
     }
 
@@ -681,7 +706,7 @@ fn cl_swap_exact_in_inner(
     let mut amount_out_total = U256::ZERO;
     let mut fee_total = U256::ZERO;
 
-    let v4_limit = v4_tick_spacing.map(|_| {
+    let v4_limit = v4.then(|| {
         if zero_for_one {
             MIN_SQRT_PRICE
                 .checked_add(U256::ONE)
@@ -703,7 +728,7 @@ fn cl_swap_exact_in_inner(
     }
     while !amount_remaining.is_zero() {
         // Crossing an empty liquidity range has zero amounts and fees.
-        let spacing = v4_tick_spacing.filter(|_| state_liq != 0);
+        let spacing = steps.spacing().filter(|_| state_liq != 0);
         let next_tick_opt = next_cl_tick(ticks, state_tick, zero_for_one, spacing);
 
         let next_tick_sqrt = match next_tick_opt {
@@ -733,7 +758,7 @@ fn cl_swap_exact_in_inner(
             state_liq,
             amount_remaining,
             fee_pips,
-            v4_tick_spacing.is_some(),
+            v4,
         )
         .map_err(|err| match err {
             PoolMathError::SqrtPriceOutOfBounds => PoolMathError::InsufficientLiquidity,
@@ -750,7 +775,7 @@ fn cl_swap_exact_in_inner(
         amount_out_total = amount_out_total
             .checked_add(step.amount_out)
             .ok_or(PoolMathError::MathOverflow)?;
-        if v4_tick_spacing.is_some() && amount_out_total >= U256::from_u128(1 << 127) {
+        if v4 && amount_out_total >= U256::from_u128(1 << 127) {
             return Err(PoolMathError::MathOverflow);
         }
         fee_total = fee_total

@@ -8,9 +8,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::pool_math::{
-    FEE_PIPS_DENOM, MAX_SQRT_PRICE, MAX_TICK, MAX_V4_TICK_SPACING, MIN_SQRT_PRICE, MIN_TICK,
-    PoolMathError, TickLiquidity, aerodrome_stable_swap_exact_in, cl_swap_exact_in_prevalidated,
-    serde_u128_str, sqrt_price_at_tick, v2_swap_exact_in, validate_sorted_ticks,
+    ClSteps, FEE_PIPS_DENOM, MAX_SQRT_PRICE, MAX_TICK, MAX_V4_TICK_SPACING, MIN_SQRT_PRICE,
+    MIN_TICK, PoolMathError, TickLiquidity, aerodrome_stable_swap_exact_in,
+    cl_swap_exact_in_prevalidated, serde_u128_str, sqrt_price_at_tick, v2_swap_exact_in,
+    validate_sorted_ticks,
 };
 use crate::u256_math::{U256, U512, div_rem_u256, div_rem_u512, mul_u256_to_u512};
 
@@ -118,6 +119,9 @@ pub struct PoolState {
     pub ticks: Vec<TickLiquidity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v4_tick_spacing: Option<i32>,
+    /// V3/Slipstream tick spacing. When set, swaps stop at `TickBitmap` word edges as on chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitmap_tick_spacing: Option<i32>,
     #[serde(default)]
     pub block_number: u64,
     #[serde(default)]
@@ -163,6 +167,14 @@ impl PoolState {
                 "V4 bitmap steps require a V4 pool and spacing-aligned ticks".into(),
             ));
         }
+        if self.bitmap_tick_spacing.is_some_and(|spacing| {
+            !matches!(self.kind, PoolKind::V3 | PoolKind::Slipstream)
+                || !(1..=MAX_V4_TICK_SPACING).contains(&spacing)
+        }) {
+            return Err(GraphArbError::InvalidPool(
+                "legacy bitmap steps require a V3 or Slipstream pool and spacing 1..32767".into(),
+            ));
+        }
         match self.kind {
             PoolKind::V2 | PoolKind::AerodromeStable => {
                 if self.reserve0.is_none() || self.reserve1.is_none() {
@@ -200,6 +212,14 @@ impl PoolState {
             }
         }
         Ok(self)
+    }
+
+    fn cl_steps(&self) -> ClSteps {
+        match (self.v4_tick_spacing, self.bitmap_tick_spacing) {
+            (Some(spacing), _) => ClSteps::V4Bitmap(spacing),
+            (None, Some(spacing)) => ClSteps::LegacyBitmap(spacing),
+            (None, None) => ClSteps::Listed,
+        }
     }
 
     fn quote_exact_in_direction(
@@ -247,7 +267,7 @@ impl PoolState {
                     self.fee_pips,
                     zero_for_one,
                     amount_in,
-                    self.v4_tick_spacing,
+                    self.cl_steps(),
                 )?;
                 Ok((res.amount_out, res.fee_paid))
             }
@@ -1661,6 +1681,7 @@ mod tests {
                     liquidity_net: if zero_for_one { 10_000 } else { -10_000 },
                 }],
                 v4_tick_spacing: Some(1),
+                bitmap_tick_spacing: None,
                 block_number: 100,
                 timestamp_ms: 1_000_000,
             }
@@ -1679,6 +1700,137 @@ mod tests {
                 .quote_exact_in(token, U256::from_u64(amount - 2))
                 .unwrap();
             assert_eq!(legacy.amount_out, U256::ONE);
+        }
+    }
+
+    /// Retained Base Slipstream states where the listed-tick walk was one unit above the pool.
+    /// Real `swap` stops at each `TickBitmap` word edge; legacy step rounding at that stop
+    /// removes the unit. Values are from eth_call reads pinned to the probed block hashes.
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn slipstream_bitmap_steps_match_retained_onchain_outputs() {
+        let cases: [(
+            &str,
+            &str,
+            &str,
+            &str,
+            i32,
+            &str,
+            u32,
+            &[(i32, &str)],
+            &str,
+            &str,
+            &str,
+        ); 2] = [
+            (
+                "0x4e392fbfe4d0557c82d2f97f02ec39daa31516dd",
+                "0x4200000000000000000000000000000000000006",
+                "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                "3241957204950610927963838",
+                -202_089,
+                "33021261954185",
+                80,
+                &[
+                    (-202_496, "2516827065681"),
+                    (-202_093, "30504434888504"),
+                    (-202_079, "-30504434888504"),
+                    (-201_728, "-2516827065681"),
+                ],
+                "0x4200000000000000000000000000000000000006",
+                "1000000000000000",
+                "1655907",
+            ),
+            (
+                "0x6b0f53cbd9272d8117e9535fe25371dedf39a1be",
+                "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                "0xbf927b841994731c573bdf09ceb0c6b0aa887cdd",
+                "246214535973932938982488545979411657",
+                299_002,
+                "433206523933537961",
+                100,
+                &[
+                    (298_496, "433206523933537961"),
+                    (298_622, "853851706735116590"),
+                    (298_625, "-853851706735116590"),
+                    (299_169, "-9252873619951"),
+                    (299_264, "-433197271059918010"),
+                ],
+                "0xbf927b841994731c573bdf09ceb0c6b0aa887cdd",
+                "529763106401382252587",
+                "54827597",
+            ),
+        ];
+        for (pool_id, t0, t1, sqrt_p, tick, liq, fee, ticks, token_in, amount, onchain) in cases {
+            let mut pool = PoolState {
+                chain_id: 8453,
+                pool_id: pool_id.into(),
+                kind: PoolKind::Slipstream,
+                token0: t0.into(),
+                token1: t1.into(),
+                decimals0: 18,
+                decimals1: 18,
+                fee_pips: fee,
+                reserve0: None,
+                reserve1: None,
+                sqrt_price_x96: Some(U256::from_dec_str(sqrt_p).unwrap()),
+                tick: Some(tick),
+                liquidity: Some(liq.parse().unwrap()),
+                ticks: ticks
+                    .iter()
+                    .map(|&(tick, net)| TickLiquidity {
+                        tick,
+                        liquidity_net: net.parse().unwrap(),
+                    })
+                    .collect(),
+                v4_tick_spacing: None,
+                bitmap_tick_spacing: Some(1),
+                block_number: 1,
+                timestamp_ms: 0,
+            }
+            .normalized_and_validated()
+            .unwrap();
+            let amount = U256::from_dec_str(amount).unwrap();
+            let onchain = U256::from_dec_str(onchain).unwrap();
+            assert_eq!(
+                pool.quote_exact_in(token_in, amount).unwrap().amount_out,
+                onchain
+            );
+            pool.bitmap_tick_spacing = None;
+            let listed = pool.quote_exact_in(token_in, amount).unwrap().amount_out;
+            assert_eq!(listed, onchain.checked_add(U256::ONE).unwrap());
+        }
+    }
+
+    #[test]
+    fn legacy_bitmap_steps_reject_non_legacy_pools_and_bad_spacing() {
+        let base = PoolState {
+            chain_id: 8453,
+            pool_id: "p".into(),
+            kind: PoolKind::V4,
+            token0: "token0".into(),
+            token1: "token1".into(),
+            decimals0: 18,
+            decimals1: 18,
+            fee_pips: 100,
+            reserve0: None,
+            reserve1: None,
+            sqrt_price_x96: Some(U256::Q96),
+            tick: Some(0),
+            liquidity: Some(1),
+            ticks: vec![],
+            v4_tick_spacing: None,
+            bitmap_tick_spacing: Some(1),
+            block_number: 1,
+            timestamp_ms: 0,
+        };
+        assert!(base.clone().normalized_and_validated().is_err());
+        for spacing in [0, -1, 32_768] {
+            let pool = PoolState {
+                kind: PoolKind::V3,
+                bitmap_tick_spacing: Some(spacing),
+                ..base.clone()
+            };
+            assert!(pool.normalized_and_validated().is_err());
         }
     }
 
@@ -1708,6 +1860,7 @@ mod tests {
                 ticks: vec![],
                 block_number: 100,
                 v4_tick_spacing: None,
+                bitmap_tick_spacing: None,
                 timestamp_ms: 1_000_000,
             })
             .unwrap();
@@ -1734,6 +1887,7 @@ mod tests {
                 ticks: vec![],
                 block_number: 100,
                 v4_tick_spacing: None,
+                bitmap_tick_spacing: None,
                 timestamp_ms: 1_000_000,
             })
             .unwrap();
@@ -1759,6 +1913,7 @@ mod tests {
                 ticks: vec![],
                 block_number: 100,
                 v4_tick_spacing: None,
+                bitmap_tick_spacing: None,
                 timestamp_ms: 1_000_000,
             })
             .unwrap();
@@ -1827,6 +1982,7 @@ mod tests {
                     ticks: vec![],
                     block_number: 1,
                     v4_tick_spacing: None,
+                    bitmap_tick_spacing: None,
                     timestamp_ms: 1,
                 })
                 .unwrap();
@@ -1959,6 +2115,7 @@ mod tests {
                     ticks,
                     block_number: 1,
                     v4_tick_spacing: None,
+                    bitmap_tick_spacing: None,
                     timestamp_ms: 1,
                 })
                 .unwrap();
@@ -2331,6 +2488,7 @@ mod tests {
                 ],
                 block_number: 21_000_000,
                 v4_tick_spacing: None,
+                bitmap_tick_spacing: None,
                 timestamp_ms: 1_760_000_000_000,
             })
             .unwrap();
@@ -2354,6 +2512,7 @@ mod tests {
                 ticks: vec![],
                 block_number: 21_000_000,
                 v4_tick_spacing: None,
+                bitmap_tick_spacing: None,
                 timestamp_ms: 1_760_000_000_000,
             })
             .unwrap();
@@ -2387,6 +2546,7 @@ mod tests {
                 ],
                 block_number: 21_000_000,
                 v4_tick_spacing: None,
+                bitmap_tick_spacing: None,
                 timestamp_ms: 1_760_000_000_000,
             })
             .unwrap();
@@ -2410,6 +2570,7 @@ mod tests {
                 ticks: vec![],
                 block_number: 21_000_000,
                 v4_tick_spacing: None,
+                bitmap_tick_spacing: None,
                 timestamp_ms: 1_760_000_000_000,
             })
             .unwrap();
@@ -2434,6 +2595,7 @@ mod tests {
                 ticks: vec![],
                 block_number: 21_000_000,
                 v4_tick_spacing: None,
+                bitmap_tick_spacing: None,
                 timestamp_ms: 1_760_000_000_000,
             })
             .unwrap();
@@ -2457,6 +2619,7 @@ mod tests {
                 ticks: vec![],
                 block_number: 21_000_000,
                 v4_tick_spacing: None,
+                bitmap_tick_spacing: None,
                 timestamp_ms: 1_760_000_000_000,
             })
             .unwrap();
@@ -2518,6 +2681,7 @@ mod tests {
                     ticks: vec![],
                     block_number: 21_000_000,
                     v4_tick_spacing: None,
+                    bitmap_tick_spacing: None,
                     timestamp_ms: 1_760_000_000_000,
                 })
                 .unwrap();
@@ -2550,6 +2714,7 @@ mod tests {
                     ticks: vec![],
                     block_number: 21_000_000,
                     v4_tick_spacing: None,
+                    bitmap_tick_spacing: None,
                     timestamp_ms: 1_760_000_000_000,
                 })
                 .unwrap();
@@ -2624,6 +2789,7 @@ mod tests {
                 ticks: vec![],
                 block_number: 21_000_000,
                 v4_tick_spacing: None,
+                bitmap_tick_spacing: None,
                 timestamp_ms: 1_760_000_000_000,
             })
             .unwrap();
@@ -2655,6 +2821,7 @@ mod tests {
                 ticks: vec![],
                 block_number: 21_000_000,
                 v4_tick_spacing: None,
+                bitmap_tick_spacing: None,
                 timestamp_ms: 1_760_000_000_000,
             })
             .unwrap();
@@ -2677,6 +2844,7 @@ mod tests {
                 ticks: vec![],
                 block_number: 21_000_000,
                 v4_tick_spacing: None,
+                bitmap_tick_spacing: None,
                 timestamp_ms: 1_760_000_000_000,
             })
             .unwrap();
@@ -2699,6 +2867,7 @@ mod tests {
                 ticks: vec![],
                 block_number: 21_000_000,
                 v4_tick_spacing: None,
+                bitmap_tick_spacing: None,
                 timestamp_ms: 1_760_000_000_000,
             })
             .unwrap();
@@ -2790,6 +2959,7 @@ mod tests {
                         ticks: vec![],
                         block_number: 22_000_000,
                         v4_tick_spacing: None,
+                        bitmap_tick_spacing: None,
                         timestamp_ms: 1_794_000_000_000,
                     })
                     .unwrap();
@@ -2818,6 +2988,7 @@ mod tests {
                         ticks: vec![],
                         block_number: 22_000_000,
                         v4_tick_spacing: None,
+                        bitmap_tick_spacing: None,
                         timestamp_ms: 1_794_000_000_000,
                     })
                     .unwrap();
@@ -2850,6 +3021,7 @@ mod tests {
                     ticks: vec![],
                     block_number: 22_000_000,
                     v4_tick_spacing: None,
+                    bitmap_tick_spacing: None,
                     timestamp_ms: 1_794_000_000_000,
                 })
                 .unwrap();
@@ -3177,6 +3349,7 @@ mod tests {
             ticks: Vec::new(),
             block_number: 1,
             v4_tick_spacing: None,
+            bitmap_tick_spacing: None,
             timestamp_ms: 1,
         };
         let initial = make_pool("a1", 615, 1497);

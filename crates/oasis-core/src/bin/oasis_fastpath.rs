@@ -51,6 +51,7 @@ fn build_benchmark_graph() -> anyhow::Result<(PoolGraph, String)> {
         ],
         block_number: 20_000_000,
         v4_tick_spacing: None,
+        bitmap_tick_spacing: None,
         timestamp_ms: 1_760_000_000_000,
     })?;
 
@@ -72,6 +73,7 @@ fn build_benchmark_graph() -> anyhow::Result<(PoolGraph, String)> {
         ticks: vec![],
         block_number: 20_000_000,
         v4_tick_spacing: None,
+        bitmap_tick_spacing: None,
         timestamp_ms: 1_760_000_000_000,
     })?;
 
@@ -94,6 +96,7 @@ fn build_benchmark_graph() -> anyhow::Result<(PoolGraph, String)> {
         ticks: vec![],
         block_number: 20_000_000,
         v4_tick_spacing: None,
+        bitmap_tick_spacing: None,
         timestamp_ms: 1_760_000_000_000,
     })?;
 
@@ -115,6 +118,7 @@ fn build_benchmark_graph() -> anyhow::Result<(PoolGraph, String)> {
         ticks: vec![],
         block_number: 20_000_000,
         v4_tick_spacing: None,
+        bitmap_tick_spacing: None,
         timestamp_ms: 1_760_000_000_000,
     })?;
 

@@ -287,6 +287,7 @@ def test_depth_node_carries_window_ticks_and_draining_edges() -> None:
         (2560, -700),
     ]
     assert sum(t.liquidity_net for t in node.ticks) == 0
+    assert node.bitmap_tick_spacing == 10
     assert depth_window(5, 10, 1) == (-2560, 5120, (-1, 0, 1))
 
 
