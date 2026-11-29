@@ -86,7 +86,7 @@ PROBE = "0x00000000000000000000000000000000000a5b3e"
 PROBE_RUNTIME = Path("/tmp/oasis-routeprobe/runtime.hex")
 PROBE_RUNTIME_SHA256 = "fccaa9897c658df448a2d44d19c7b4135897d1d7f3ce739cb220ed090d0bd443"
 QUOTE_SIG = "quote((address,address)[],uint256)"
-MAX_PROBES = 60
+MAX_PROBES = 200  # H and C per probed height
 SLOT0 = _selector("slot0()")
 LIQ = _selector("liquidity()")
 FEE = _selector("fee()")
@@ -675,7 +675,10 @@ def main() -> None:
             probe_lane = Lane(root, "probe", pol, client)
             probe_jobs: Queue = Queue()
             probe_results: list[dict[str, object]] = []
-            probe_pending: dict[int, dict[str, object]] = {}  # H jobs awaiting their child
+            # Latest scan's best route per open height. A rescan replaces or clears it, and the
+            # H and C jobs are queued only when the direct child arrives, after the last scan.
+            probe_latest: dict[int, dict[str, object] | None] = {}
+            probe_skipped: list[dict[str, object]] = []
             last_full = [-(1 << 62)]
 
             def probe_worker() -> None:
@@ -724,10 +727,11 @@ def main() -> None:
             if args.probe:
                 probe_thread.start()
 
-            def queue_probe(head: StreamHead, reports, scan_anchors, view) -> None:
+            def note_probe(head: StreamHead, reports, scan_anchors, view, label: str) -> None:
                 height, block_hash = head.height, head.block_hash
-                if not args.probe or height in probe_pending:
+                if not args.probe:
                     return
+                probe_latest[height] = None
                 best = None
                 for anchor, report in zip(scan_anchors, reports, strict=True):
                     for c in report.candidates:
@@ -751,10 +755,11 @@ def main() -> None:
                     "local_outputs": [str(h.amount_out) for h in c.hops],
                     "local_net": str(c.net_profit),
                     "cost": str(route_cost(anchor, view, [h.pool_id for h in c.hops])),
-                    "queued_after_head_ns": time.monotonic_ns() - head.received_ns,
+                    "scan_label": label,
+                    "scan_logs": state.buffered_logs(height),
+                    "scanned_after_head_ns": time.monotonic_ns() - head.received_ns,
                 }
-                probe_pending[height] = job
-                probe_jobs.put(job)
+                probe_latest[height] = job
 
             open_head: StreamHead | None = None
             scans_by_height: dict[int, list[dict[str, object]]] = {}
@@ -826,7 +831,7 @@ def main() -> None:
                 )
                 found = candidate_rows(reports, open_head.height, label)
                 positives.extend(found)
-                queue_probe(open_head, reports, scan_anchors, view)
+                note_probe(open_head, reports, scan_anchors, view, label)
                 scans_by_height.setdefault(open_head.height, []).append(
                     {
                         "label": label,
@@ -1025,9 +1030,20 @@ def main() -> None:
                     fee_slot.append(worker)
                 if open_head is not None:
                     child_ns[open_head.height] = head.received_ns
-                    parent_job = probe_pending.get(open_head.height)
-                    if parent_job is not None and head.parent_hash == open_head.block_hash:
-                        probe_jobs.put({**parent_job, "stage": "C", "hash": head.block_hash})
+                    parent_job = probe_latest.pop(open_head.height, None)
+                    if parent_job is not None and head.parent_hash != open_head.block_hash:
+                        probe_skipped.append({"height": open_head.height, "reason": "reorg"})
+                    elif parent_job is not None:
+                        queued = time.monotonic_ns() - open_head.received_ns
+                        probe_jobs.put({**parent_job, "queued_after_head_ns": queued})
+                        probe_jobs.put(
+                            {
+                                **parent_job,
+                                "stage": "C",
+                                "hash": head.block_hash,
+                                "queued_after_head_ns": queued,
+                            }
+                        )
                 open_head, scanned_logs = head, -1
                 scans = scans_by_height.setdefault(head.height, [])
                 if head.height <= state.height + CONFIRM_LAG and not state.pending(head.height):
@@ -1063,6 +1079,7 @@ def main() -> None:
         "ledger": counts,
         "fee_polls": locals().get("fee_events", []),
         "probes": locals().get("probe_results", []),
+        "probes_skipped": locals().get("probe_skipped", []),
         "seed_depth": locals().get("seed_depth"),
         "confirmed_repairs": [list(x) for x in getattr(locals().get("state"), "repairs", [])],
         "depth_downgrades": [list(x) for x in getattr(locals().get("state"), "downgrades", [])],
