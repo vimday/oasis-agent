@@ -37,5 +37,6 @@
 ## 下一步（需 owner 决定）
 
 1. **拿这条免费提前量，验证 backrun 的经济性。** 下一步可做的只读实验：用 PublicNode 的 pending 流，对每笔看到的 swap 立即在本地 Rust 核心算 backrun 价差，记录"如果此刻发 bundle 能赚多少（扣 gas、按 0.05 gwei 免费层要求）"。全程只读、不发，USD 0。这能直接回答"免费层够不够赚"。
+   - 已完成（同日）：锚币池上扣 gas 后 0 个正环，见 [backrun 经济性](BSC_BACKRUN_ECONOMICS_20261130.md)。
 2. **注册免费 token 仍需 owner 操作。** BlockRazor／bloXroute 的 bundle 接入要邮箱注册；但这次发现它们不提供免费 pending 流，所以注册的价值主要在"发 bundle"那一端，而发 bundle 是上线动作，要另行授权。
 3. **是否买付费内存池流，留到第 1 步算出经济性之后再定。**
