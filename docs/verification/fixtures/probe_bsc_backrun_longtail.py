@@ -34,14 +34,13 @@ from probe_bsc_backrun_economics import (
     MAX_TRACKED,
     ROUTERS,
     _guard,
-    matched_swaps,
-    pct,
     stream,
 )
 from run_multichain_block_shadow import (
     BASE_GAS,
     CHAINS,
     CL_HOP_GAS,
+    SETTLE_MS,
     V2_HOP_GAS,
     Chain,
     Lane,
@@ -192,10 +191,69 @@ class ChunkedLane(Lane):
                 "eth_call",
                 [{"to": MULTICALL3, "data": _encode_aggregate3_calldata(part)}, pin],
             )
-            assert isinstance(raw, str)
+            if not isinstance(raw, str):
+                raise RuntimeError("multicall chunk returned no data")
             results.extend(_decode_aggregate3_results(bytes.fromhex(raw[2:]), len(part)))
             raws.append(raw)
         return tuple(results), "|".join(raws)
+
+
+# Router contracts whose transactions are backrun targets, per chain. Lowercased. Ethereum entries:
+# the V2 router and both V3 routers answered factory()/WETH on 2026-12-02 (Uniswap V2 factory
+# 0x5c69..., V3 factory 0x1f98...); the Universal Router entries only have deployed code checked,
+# so a wrong label there changes sampling only. Pool trust never depends on the router: every pool
+# still has to pass the factory lookup and identity checks in discover_for_pairs().
+ROUTERS_BY_CHAIN: dict[str, dict[str, str]] = {
+    "bsc": ROUTERS,
+    "ethereum": {
+        "0x7a250d5630b4cf539739df2c5dacb4c659f2488d": "uniswap_v2_router02",
+        "0xe592427a0aece92de3edee1f18e0157c05861564": "uniswap_v3_swap_router",
+        "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45": "uniswap_v3_swap_router02",
+        "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad": "uniswap_universal_router_code_only",
+        "0x66a9893cc07d91d95644aedd05d03f95e1dba8af": "uniswap_universal_router_v2_code_only",
+    },
+}
+
+
+def router_swaps(block: dict, routers: dict[str, str], first_seen: dict[str, int]) -> list[dict]:
+    """Transactions sent to a known router, flagged with whether they were seen pending first."""
+    out = []
+    for tx in block.get("transactions", []):
+        if not isinstance(tx, dict):
+            continue
+        to = (tx.get("to") or "").lower()
+        if to in routers:
+            h = tx["hash"]
+            out.append(
+                {
+                    "hash": h,
+                    "router": routers[to],
+                    "seen_pending": h in first_seen,
+                    "first_seen": first_seen.get(h),
+                }
+            )
+    return out
+
+
+def pct4(xs: list[float], p: float) -> float | None:
+    """Percentile kept to 4 decimals; break-even prices sit well below 0.1 gwei."""
+    if not xs:
+        return None
+    s = sorted(xs)
+    return round(s[max(0, min(len(s) - 1, round((len(s) - 1) * p)))], 4)
+
+
+def hop_path(c: dict, spec_by_id: dict[str, Spec]) -> tuple[list[str], list[str]] | None:
+    """Token spent by each hop and each hop's venue, walking the cycle from its anchor."""
+    token, spent, venues = c["anchor"], [], []
+    for pid in c["pools"]:
+        spec = spec_by_id.get(pid)
+        if spec is None or token not in (spec.token0, spec.token1):
+            return None
+        spent.append(token)
+        venues.append(spec.venue)
+        token = spec.token1 if token == spec.token0 else spec.token0
+    return (spent, venues) if token == c["anchor"] else None
 
 
 MAX_TAIL_TOKENS = 150  # each tail token adds up to 5 anchor pairings, bounding the graph and RPC
@@ -281,6 +339,7 @@ def classify(c: dict, anchor_ids: set[str]) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
+    parser.add_argument("--chain", choices=sorted(ROUTERS_BY_CHAIN), default="bsc")
     parser.add_argument("--blocks", type=int, default=300)
     parser.add_argument("--max-swaps", type=int, default=400)
     parser.add_argument(
@@ -290,7 +349,9 @@ def main() -> None:
         help="wall-clock stop so the summary is always written; an outer kill loses it",
     )
     args = parser.parse_args()
-    chain = CHAINS["bsc"]
+    chain = CHAINS[args.chain]
+    routers = ROUTERS_BY_CHAIN[args.chain]
+    tag = args.chain
     root: Path = args.root
     root.mkdir(parents=True)
     # Per router block: 1 block + 1 receipts + discovery and 3 state multicalls, each split into
@@ -304,6 +365,7 @@ def main() -> None:
     blocks: list[dict] = []
     positives: list[dict] = []
     noncanonical: list[dict] = []
+    receipts_missing: list[int] = []
     pending_seen = 0
     fault = None
     q: Queue = Queue()
@@ -315,10 +377,11 @@ def main() -> None:
         lane = ChunkedLane(root, "main", chain.http, policies, client)
         try:
             latest = lane.call("eth_getBlockByNumber", ["latest", False])
-            assert isinstance(latest, dict)
+            if not isinstance(latest, dict):
+                raise RuntimeError("latest block missing")
             anchor_specs = discover(lane, chain, latest["hash"])
             reg = Registry(dict(chain.tokens), {s.pool_id for s in anchor_specs})
-            print(f"bsc: {len(anchor_specs)} anchor pools", flush=True)
+            print(f"{tag}: {len(anchor_specs)} anchor pools", flush=True)
             threading.Thread(
                 target=lambda: _guard(stream, q, stop, chain.ws, q, stop, frames), daemon=True
             ).start()
@@ -343,12 +406,25 @@ def main() -> None:
                 head, received = item
                 done += 1
                 height = int(head["number"], 16)
+                # Ethereum PublicNode announces some heads before they are readable by hash.
+                if settle := SETTLE_MS.get(args.chain, 0):
+                    time.sleep(max(0, received + settle * 1_000_000 - time.monotonic_ns()) / 1e9)
                 block = lane.call("eth_getBlockByHash", [head["hash"], True])
-                matches = matched_swaps(block, first_seen) if isinstance(block, dict) else []
+                matches = (
+                    router_swaps(block, routers, first_seen) if isinstance(block, dict) else []
+                )
                 if not matches:
                     continue
                 receipts = lane.call("eth_getBlockReceipts", [head["hash"]])
-                assert isinstance(receipts, list)
+                if receipts is None:
+                    # Ethereum PublicNode can serve the block before its receipts (2026-12-02).
+                    # Skip and count it; no retry, so the ledger stays one request per read.
+                    receipts_missing.append(height)
+                    if len(receipts_missing) > max(5, done // 5):
+                        raise RuntimeError("receipts unavailable for too many heads")
+                    continue
+                if not isinstance(receipts, list):
+                    raise RuntimeError(f"receipts at {height} are not a list")
                 emitted = swap_emitters(receipts, {m["hash"] for m in matches})
                 try:
                     added = learn_emitters(
@@ -368,9 +444,16 @@ def main() -> None:
                 gross, _, _ = scan(tail_chain(chain, reg), nodes, 0)
                 by_pools = {tuple(sorted(c["pools"])): c for c in at_gas}
                 price = native_price_in_stable(tail_chain(chain, reg), nodes)
+                spec_by_id = {s.pool_id: s for s in specs}
+                # price is stable base units per 1e18 native; USDC is 6 decimals on Ethereum.
+                usd_dec = chain.tokens[chain.stable]
                 for c in gross:
+                    path = hop_path(c, spec_by_id)
+                    c["token_in"], c["venues"] = path or (None, None)
                     c["net_usd"] = (
-                        round(int(c["net_native_wei"]) * price / 10**36, 4) if price else None
+                        round(int(c["net_native_wei"]) * price / 10 ** (18 + usd_dec), 4)
+                        if price
+                        else None
                     )
                     c["breakeven_gwei"] = round(breakeven_gwei(c), 4)
                     c["scope"] = classify(c, reg.anchor_ids)
@@ -410,19 +493,30 @@ def main() -> None:
                     }
                 )
                 print(
-                    f"bsc: {height} swaps={len(matches)} graph={len(nodes)} "
+                    f"{tag}: {height} swaps={len(matches)} graph={len(nodes)} "
                     f"+{len(added)} tail pos@gas={len(at_gas)} pos@0={len(gross)} "
                     f"total={len(swaps)}",
                     flush=True,
                 )
-        except (RuntimeError, ValueError, KeyError, OSError, httpx.HTTPError) as exc:
+        except (RuntimeError, ValueError, KeyError, TypeError, OSError, httpx.HTTPError) as exc:
             fault = f"{type(exc).__name__}: {exc}"
             print("STOP", fault, flush=True)
         finally:
             stop.set()
             lane.wire.close()
     write_summary(
-        root, policies, args, reg, swaps, blocks, positives, noncanonical, pending_seen, fault
+        root,
+        policies,
+        args,
+        reg,
+        swaps,
+        blocks,
+        positives,
+        noncanonical,
+        pending_seen,
+        fault,
+        routers,
+        receipts_missing,
     )
 
 
@@ -451,6 +545,10 @@ def cycle_table(positives: list[dict], blocks: list[dict]) -> list[dict]:
                 # Hop order, so each kind lines up with its pool. The grouping key is sorted.
                 "pools": list(best["pools"]),
                 "kinds": best["kinds"],
+                "venues": best.get("venues"),
+                "token_in": best.get("token_in"),
+                "anchor": best["anchor"],
+                "best_height": best["height"],
                 "scope": best["scope"],
                 "blocks_positive": len(heights),
                 "longest_run": longest_run(heights, all_heights),
@@ -467,8 +565,20 @@ def cycle_table(positives: list[dict], blocks: list[dict]) -> list[dict]:
 
 
 def write_summary(
-    root, policies, args, reg, swaps, blocks, positives, noncanonical, pending_seen, fault
+    root,
+    policies,
+    args,
+    reg,
+    swaps,
+    blocks,
+    positives,
+    noncanonical,
+    pending_seen,
+    fault,
+    routers,
+    receipts_missing,
 ):
+    chain = CHAINS[args.chain]
     with RpcBudget(root / "original.sqlite3", policies, read_only=True) as b:
         counts = b.counts()
     at_gas = [c for c in positives if c["positive_at_gas"]]
@@ -480,6 +590,7 @@ def write_summary(
     out = {
         "schema": "oasis.bsc-backrun-longtail.v1",
         "note": "read-only; post-inclusion state; tail-token tax and honeypot not modelled; USD 0",
+        "chain": args.chain,
         "blocks_with_router_swaps": len(blocks),
         "router_swaps": len(swaps),
         "swaps_with_pool_in_graph": sum(
@@ -494,14 +605,15 @@ def write_summary(
         "swaps_without_swap_event": sum(1 for s in swaps if not s["emitters"]),
         "tail_pools_in_graph": len(reg.specs),
         "tail_pools_skipped": dict(Counter(reg.skipped.values())),
-        "tail_tokens": len([t for t in reg.tokens if t not in CHAINS["bsc"].tokens]),
+        "tail_tokens": len([t for t in reg.tokens if t not in chain.tokens]),
         "tail_token_cap_hits": reg.cap_hits,
         "bad_tail_tokens": len(reg.bad_tokens),
         "zero_gas_positive_cycles": len(positives),
         "zero_gas_positive_anchor_only": len(anchor_pos),
         "zero_gas_positive_touching_tail": len(tail_pos),
         "positive_at_free_floor_gas": len(at_gas),
-        "breakeven_gwei_p50": pct(breakevens, 0.5),
+        "breakeven_gwei_p50": pct4(breakevens, 0.5),
+        "breakeven_gwei_p90": pct4(breakevens, 0.9),
         "breakeven_gwei_max": max(breakevens) if breakevens else None,
         "pending_seen": pending_seen,
         "distinct_cycles": len(table),
@@ -517,14 +629,15 @@ def write_summary(
         "swaps": swaps[:1000],
         "blocks": blocks,
         "noncanonical_heads": noncanonical,
+        "receipts_unavailable_heights": receipts_missing,
         "fault": fault,
         "ledger": counts,
-        "routers": ROUTERS,
+        "routers": routers,
         "gas_model": {
             "base": BASE_GAS,
             "cl_hop": CL_HOP_GAS,
             "v2_hop": V2_HOP_GAS,
-            "tip_wei": CHAINS["bsc"].tip_wei,
+            "tip_wei": chain.tip_wei,
             "calibrated": False,
         },
         "source_sha256": sha256_hex(Path(__file__).read_bytes()),
