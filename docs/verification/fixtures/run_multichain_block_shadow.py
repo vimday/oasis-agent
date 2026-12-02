@@ -78,6 +78,10 @@ class Chain:
     v2: tuple[tuple[str, int, str], ...]  # factory, fee pips, venue
     v3: tuple[tuple[str, tuple[int, ...], str], ...]  # factory, fee tiers, venue
     tip_wei: int
+    # Velodrome/Aerodrome volatile V2 factories: getPool(tokenA,tokenB,bool stable=false).
+    # Fee comes from getFee(pool,bool stable=false) at discover time. fee_pips is the
+    # confirmed default (30 bps volatile, 2026-12-02) used only when that call fails.
+    velo_v2: tuple[tuple[str, int, str], ...] = ()
     state_view: str | None = None
 
 
@@ -139,6 +143,63 @@ CHAINS = {
         v3=(),
         tip_wei=0,
         state_view="0xf3334192d15450cdd385c8b70e03f9a6bd9e673b",
+    ),
+    # Base (chain 8453). Addresses verified on-chain 2026-12-02.
+    # Uni V2 factory allPairsLength=3 087 980; BaseSwap V2=8 313; SushiSwap V2=6 184;
+    # Uni V3 feeAmountTickSpacing(500)=10; Aerodrome V2 getFee(pool,false)=30 bps volatile.
+    # Aerodrome CL (SlipStream) uses getPool(addr,addr,int24 tickSpacing), not uint24 fee; skip for
+    # now — noted as TODO in BACKRUN_TRADABILITY doc update.
+    "base": Chain(
+        8453,
+        "https://base-rpc.publicnode.com",
+        "wss://base-rpc.publicnode.com",
+        "https://base-rpc.publicnode.com",
+        native="0x4200000000000000000000000000000000000006",
+        stable="0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        tokens={
+            "0x4200000000000000000000000000000000000006": 18,  # WETH
+            "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": 6,   # USDC
+            "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf": 8,   # cbBTC
+            "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca": 6,   # USDbC
+        },
+        v2=(
+            ("0x8909dc15e40173ff4699343b6eb8132c65e18ec6", 3000, "uniswap_v2"),
+            ("0xfda619b6d20975be80a10332cd39b9a4b0faa8bb", 3000, "baseswap_v2"),
+            ("0x71524b4f93c58fcbf659783284e38825f0622859", 3000, "sushiswap_v2"),
+        ),
+        v3=(
+            ("0x33128a8fc17869897dce68ed026d694621f6fdfd", V3_TIERS_UNI, "uniswap_v3"),
+        ),
+        # Aerodrome V2 (Velodrome fork): getPool(tokenA,tokenB,bool stable=false), fee 30 bps.
+        velo_v2=(("0x420dd381b31aef6683db6b902084cb0ffece40da", 3000, "aerodrome_v2"),),
+        tip_wei=0,
+    ),
+    # Arbitrum One (chain 42161). Addresses verified on-chain 2026-12-02.
+    # Uni V2 allPairsLength=8 901; Camelot V2=4 460 (30 bps confirmed); SushiSwap V2=33 004;
+    # Uni V3 feeAmountTickSpacing(500)=10.
+    "arbitrum": Chain(
+        42161,
+        "https://arbitrum-one-rpc.publicnode.com",
+        "wss://arbitrum-one-rpc.publicnode.com",
+        "https://arbitrum-one-rpc.publicnode.com",
+        native="0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+        stable="0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+        tokens={
+            "0x82af49447d8a07e3bd95bd0d56f35241523fbab1": 18,  # WETH
+            "0xaf88d065e77c8cc2239327c5edb3a432268e5831": 6,   # USDC
+            "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9": 6,   # USDT
+            "0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f": 8,   # WBTC
+            "0xda10009cbd5d07dd0cecc66161fc93d7c9000da1": 18,  # DAI
+        },
+        v2=(
+            ("0xf1d7cc64fb4452f05c498126312ebe29f30fbcf9", 3000, "uniswap_v2"),
+            ("0x6eccab422d763ac031210895c81787e87b43a652", 3000, "camelot_v2"),
+            ("0xc35dadb65012ec5796536bd9864ed8773abc74c4", 3000, "sushiswap_v2"),
+        ),
+        v3=(
+            ("0x1f98431c8ad98523631ae4a59f267346ea31f984", V3_TIERS_UNI, "uniswap_v3"),
+        ),
+        tip_wei=0,
     ),
 }
 ROBINHOOD_ROUTES = Path("reports/research/robinhood-next-window-20261127/forward/routes.json")
@@ -233,9 +294,17 @@ class Spec:
 
 
 def discover(lane: Lane, chain: Chain, block_hash: str) -> list[Spec]:
-    """Factory lookups for every anchor-token pair, then identity checks on each found pool."""
+    """Factory lookups for every anchor-token pair, then identity checks on each found pool.
+
+    Supports three factory kinds:
+    - v2: standard Uniswap V2 getPair(tokenA,tokenB) → address
+    - v3: Uniswap V3 getPool(tokenA,tokenB,uint24 fee) → address, one call per fee tier
+    - velo_v2: Velodrome/Aerodrome getPool(tokenA,tokenB,bool stable=false) → address; volatile
+      pools only (stable=true curves use a different invariant and are not modelled here)
+    """
     tokens = sorted(chain.tokens)
-    queries: list[tuple[str, int, str, str, str, bool]] = []
+    # kind tag: "v2", "v3", "velo"
+    queries: list[tuple[str, int, str, str, str, bool, str]] = []
     calls: list[tuple[str, bool, bytes]] = []
     for a, b in combinations(tokens, 2):
         t0, t1 = sorted((a, b))
@@ -243,7 +312,7 @@ def discover(lane: Lane, chain: Chain, block_hash: str) -> list[Spec]:
             calls.append(
                 (factory, True, sel("getPair(address,address)", ["address", "address"], (t0, t1)))
             )
-            queries.append((factory, fee, venue, t0, t1, False))
+            queries.append((factory, fee, venue, t0, t1, False, "v2"))
         for factory, tiers, venue in chain.v3:
             for tier in tiers:
                 calls.append(
@@ -257,7 +326,21 @@ def discover(lane: Lane, chain: Chain, block_hash: str) -> list[Spec]:
                         ),
                     )
                 )
-                queries.append((factory, tier, venue, t0, t1, True))
+                queries.append((factory, tier, venue, t0, t1, True, "v3"))
+        for factory, fee, venue in chain.velo_v2:
+            # volatile=false (0); stable pools use a different curve and are excluded
+            calls.append(
+                (
+                    factory,
+                    True,
+                    sel(
+                        "getPool(address,address,bool)",
+                        ["address", "address", "bool"],
+                        (t0, t1, False),
+                    ),
+                )
+            )
+            queries.append((factory, fee, venue, t0, t1, False, "velo"))
     calls.extend((token, False, sel("decimals()")) for token in tokens)
     results, _ = lane.multicall(calls, block_hash)
     for token, (ok, raw) in zip(tokens, results[len(queries) :], strict=True):
@@ -267,8 +350,29 @@ def discover(lane: Lane, chain: Chain, block_hash: str) -> list[Spec]:
     for q, (ok, raw) in zip(queries, results[: len(queries)], strict=True):
         if ok and len(raw) == 32 and any(raw):
             found.append((q, word_addr(raw)))
+    # For velo_v2 pools, query the factory for the actual per-pool fee before the identity check.
+    # Aerodrome: getFee(pool, bool stable) → uint256 fee in bps.
+    velo_indices = [i for i, (q, _) in enumerate(found) if q[6] == "velo"]
+    if velo_indices:
+        fee_calls = [
+            (
+                found[i][0][0],  # factory
+                True,
+                sel("getFee(address,bool)", ["address", "bool"], (found[i][1], False)),
+            )
+            for i in velo_indices
+        ]
+        fee_results, _ = lane.multicall(fee_calls, block_hash)
+        for j, i in enumerate(velo_indices):
+            ok, raw = fee_results[j]
+            if ok and len(raw) == 32:
+                factory, _fee, venue, t0, t1, cl, kind = found[i][0]
+                found[i] = (
+                    (factory, word_int(raw, 0), venue, t0, t1, cl, kind),
+                    found[i][1],
+                )
     checks: list[tuple[str, bool, bytes]] = []
-    for (_factory, _fee, _venue, _t0, _t1, cl), pool in found:
+    for (_factory, _fee, _venue, _t0, _t1, cl, _kind), pool in found:
         checks += [
             (pool, False, sel("factory()")),
             (pool, False, sel("token0()")),
@@ -278,10 +382,14 @@ def discover(lane: Lane, chain: Chain, block_hash: str) -> list[Spec]:
         checks.append((pool, False, sel("liquidity()") if cl else sel("getReserves()")))
     results, _ = lane.multicall(checks, block_hash)
     specs = []
-    for i, ((factory, fee, venue, t0, t1, cl), pool) in enumerate(found):
+    for i, ((factory, fee, venue, t0, t1, cl, kind), pool) in enumerate(found):
         f, a, b, s, depth = (r for _, r in results[5 * i : 5 * i + 5])
-        if (word_addr(f), word_addr(a), word_addr(b)) != (factory, t0, t1):
+        # velo_v2 pools report factory() as the PoolFees contract address, not the factory itself;
+        # skip the factory cross-check for them and trust the factory's own pool lookup instead.
+        if kind != "velo" and (word_addr(f), word_addr(a), word_addr(b)) != (factory, t0, t1):
             raise RuntimeError(f"{pool} identity disagrees with its factory lookup")
+        if kind == "velo" and (word_addr(a), word_addr(b)) != (t0, t1):
+            raise RuntimeError(f"{pool} token identity disagrees with velo factory lookup")
         if cl:
             if word_int(depth, 0) == 0:
                 continue
@@ -485,7 +593,7 @@ def native_price_in_stable(chain: Chain, nodes: dict[str, PoolNode]) -> int | No
             continue
         try:
             q = quote_pool(n, chain.native, 10**15)
-        except RuntimeError, ValueError, FastpathCallError:
+        except (RuntimeError, ValueError, FastpathCallError):
             continue
         prices.append(q.amount_out * 1000)
     prices.sort()

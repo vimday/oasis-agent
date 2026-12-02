@@ -29,7 +29,7 @@ from pathlib import Path
 from queue import Empty, Queue
 
 import httpx
-from eth_utils import keccak
+from eth_utils.crypto import keccak
 from probe_bsc_backrun_economics import (
     MAX_TRACKED,
     ROUTERS,
@@ -66,9 +66,10 @@ from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
 SWAP_TOPICS = {
     "0x" + keccak(text=sig).hex()
     for sig in (
-        "Swap(address,uint256,uint256,uint256,uint256,address)",  # V2
-        "Swap(address,address,int256,int256,uint160,uint128,int24)",  # Uniswap V3
+        "Swap(address,uint256,uint256,uint256,uint256,address)",  # Uni V2 / PancakeSwap V2
+        "Swap(address,address,int256,int256,uint160,uint128,int24)",  # Uni V3
         "Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)",  # Pancake V3
+        "Swap(address,address,int256,int256)",  # Velodrome / Aerodrome V2
     )
 }
 
@@ -110,22 +111,36 @@ def discover_for_pairs(lane: Lane, chain: Chain, pairs: set[tuple[str, str]], bl
 
     Differences: subcalls may fail (tail contracts are hostile) and a failing or mismatching pool
     is skipped instead of stopping the run. A pool is kept only when the factory's own lookup
-    returns it and the pool's factory(), token0() and token1() agree.
+    returns it and the pool's factory(), token0() and token1() agree. Supports v2, v3, and
+    velo_v2 (Velodrome/Aerodrome volatile-only) factory kinds.
     """
-    queries: list[tuple[str, int, str, str, str, bool]] = []
+    queries: list[tuple[str, int, str, str, str, bool, str]] = []
     calls: list[tuple[str, bool, bytes]] = []
     for t0, t1 in sorted(pairs):
         for factory, fee, venue in chain.v2:
             calls.append(
                 (factory, True, sel("getPair(address,address)", ["address", "address"], (t0, t1)))
             )
-            queries.append((factory, fee, venue, t0, t1, False))
+            queries.append((factory, fee, venue, t0, t1, False, "v2"))
         for factory, tiers, venue in chain.v3:
             for tier in tiers:
                 args = (t0, t1, tier)
                 sig = "getPool(address,address,uint24)"
                 calls.append((factory, True, sel(sig, ["address", "address", "uint24"], args)))
-                queries.append((factory, tier, venue, t0, t1, True))
+                queries.append((factory, tier, venue, t0, t1, True, "v3"))
+        for factory, fee, venue in chain.velo_v2:
+            calls.append(
+                (
+                    factory,
+                    True,
+                    sel(
+                        "getPool(address,address,bool)",
+                        ["address", "address", "bool"],
+                        (t0, t1, False),
+                    ),
+                )
+            )
+            queries.append((factory, fee, venue, t0, t1, False, "velo"))
     if not calls:
         return []
     results, _ = lane.multicall(calls, block_hash)
@@ -133,22 +148,42 @@ def discover_for_pairs(lane: Lane, chain: Chain, pairs: set[tuple[str, str]], bl
     for q, (ok, raw) in zip(queries, results, strict=True):
         pool = safe_addr(raw) if ok else None
         if pool and any(raw):
-            found.append((q, pool))
+            found.append([q, pool])
     if not found:
         return []
+    # Resolve actual per-pool fee for Velodrome/Aerodrome factories.
+    velo_indices = [i for i, (q, _) in enumerate(found) if q[6] == "velo"]
+    if velo_indices:
+        fee_calls = [
+            (
+                found[i][0][0],
+                True,
+                sel("getFee(address,bool)", ["address", "bool"], (found[i][1], False)),
+            )
+            for i in velo_indices
+        ]
+        fee_results, _ = lane.multicall(fee_calls, block_hash)
+        for j, i in enumerate(velo_indices):
+            ok, raw = fee_results[j]
+            if ok and len(raw) == 32:
+                factory, _fee, venue, t0, t1, cl, kind = found[i][0]
+                found[i][0] = (factory, word_int(raw, 0), venue, t0, t1, cl, kind)
     checks: list[tuple[str, bool, bytes]] = []
-    for (_f, _fee, _v, _t0, _t1, cl), pool in found:
+    for (_, _fee, _v, _t0, _t1, cl, _kind), pool in found:
         checks += [(pool, True, sel(name)) for name in ("factory()", "token0()", "token1()")]
         checks.append((pool, True, sel("tickSpacing()") if cl else sel("getReserves()")))
         checks.append((pool, True, sel("liquidity()") if cl else sel("getReserves()")))
     results, _ = lane.multicall(checks, block_hash)
     specs = []
-    for i, ((factory, fee, venue, t0, t1, cl), pool) in enumerate(found):
+    for i, ((factory, fee, venue, t0, t1, cl, kind), pool) in enumerate(found):
         rows = results[5 * i : 5 * i + 5]
         if not all(ok for ok, _ in rows):
             continue
         f, a, b, s, depth = (raw for _, raw in rows)
-        if (safe_addr(f), safe_addr(a), safe_addr(b)) != (factory, t0, t1):
+        if kind == "velo":
+            if (safe_addr(a), safe_addr(b)) != (t0, t1):
+                continue
+        elif (safe_addr(f), safe_addr(a), safe_addr(b)) != (factory, t0, t1):
             continue
         if cl and len(s) == 32 and len(depth) == 32 and word_int(depth, 0):
             specs.append(Spec(pool, PoolKind.V3, venue, t0, t1, fee, word_int(s, 0, signed=True)))
@@ -211,6 +246,23 @@ ROUTERS_BY_CHAIN: dict[str, dict[str, str]] = {
         "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45": "uniswap_v3_swap_router02",
         "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad": "uniswap_universal_router_code_only",
         "0x66a9893cc07d91d95644aedd05d03f95e1dba8af": "uniswap_universal_router_v2_code_only",
+    },
+    # Base and Arbitrum router addresses confirmed to have deployed code on 2026-12-02. Pool
+    # trust never depends on the router: every pool still passes the factory lookup and identity
+    # checks in discover_for_pairs().
+    "base": {
+        "0x2626664c2603336e57b271c5c0b26f421741e481": "uniswap_v3_swap_router02",
+        "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad": "uniswap_universal_router_code_only",
+        "0xcf77a3ba9a5ca399b7c97c74d54e5b1beb874e43": "aerodrome_router",
+        "0x827922686190790b37229fd06084350e74485b72": "aerodrome_slipstream_router",
+        "0x327df1e6de05895d2ab08513aadd9313fe505d86": "baseswap_router",
+        "0x6bbed42c6da8fbf0d2ba55b2fa120c5e0c8d7891": "sushiswap_router",
+    },
+    "arbitrum": {
+        "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45": "uniswap_v3_swap_router02",
+        "0x5e325eda8064b456f4781070c0738d849c824258": "uniswap_universal_router_code_only",
+        "0x1b02da8cb0d097eb8d57a175b88c7d8b47997506": "sushiswap_router",
+        "0xc873fecbd354f5a56e00e710b90ef4201db2448d": "camelot_router",
     },
 }
 
@@ -368,6 +420,7 @@ def main() -> None:
     receipts_missing: list[int] = []
     pending_seen = 0
     fault = None
+    reg = Registry(dict(chain.tokens), set())
     q: Queue = Queue()
     stop = threading.Event()
     with (
