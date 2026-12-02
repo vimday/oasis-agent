@@ -28,7 +28,7 @@ from pathlib import Path
 
 import httpx
 from eth_abi.abi import decode, encode
-from eth_utils import keccak
+from eth_utils.crypto import keccak
 from run_multichain_block_shadow import CHAINS, Lane
 
 from oasis_agent.models.common import canonical_json
@@ -37,8 +37,16 @@ from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
 RUNTIME_HEX = (Path(__file__).parent / "CycleSim.runtime.hex").read_text().strip()
 SCRATCH = "0x00000000000000000000000000000000000c0ffe"
 RUN_SELECTOR = "0x" + keccak(text="run(uint256,address[],uint8[],uint256[],address[])")[:4].hex()
-# Pancake V2 charges 25 bps, Uniswap V2 and SushiSwap V2 30 bps. V3 hops ignore this field.
-V2_FEE_BPS = {"pancake_v2": 25, "uniswap_v2": 30, "sushiswap_v2": 30}
+# Pancake V2 charges 25 bps, Uniswap V2 and SushiSwap V2 30 bps, Aerodrome V2 (Velodrome fork)
+# 30 bps volatile (confirmed via factory getFee on 2026-12-02). V3 hops ignore this field.
+V2_FEE_BPS = {
+    "pancake_v2": 25,
+    "uniswap_v2": 30,
+    "sushiswap_v2": 30,
+    "baseswap_v2": 30,
+    "aerodrome_v2": 30,
+    "camelot_v2": 30,
+}
 MAX_BALANCE_SLOT = 12
 SENTINEL = int("5a" * 32, 16)
 
@@ -106,6 +114,7 @@ def simulate(lane: Lane, row: dict, slot: int, pin: dict) -> dict:
         if "execution reverted" not in text:
             raise
         return {"outcome": "reverted", "amount_in": str(amount_in), **revert_reason(text)}
+    assert isinstance(raw, str)
     outs = list(decode(["uint256[]"], bytes.fromhex(raw[2:]))[0])
     received, gas_used = outs[:-1], outs[-1]
     final = received[-1]
