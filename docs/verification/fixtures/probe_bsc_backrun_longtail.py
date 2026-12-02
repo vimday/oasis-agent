@@ -141,6 +141,21 @@ def discover_for_pairs(lane: Lane, chain: Chain, pairs: set[tuple[str, str]], bl
                 )
             )
             queries.append((factory, fee, venue, t0, t1, False, "velo"))
+        for factory, ts_fees, venue in chain.aero_cl:
+            # Aerodrome CL (SlipStream): getPool(tokenA,tokenB,int24 tickSpacing)
+            for spacing, fee in ts_fees:
+                calls.append(
+                    (
+                        factory,
+                        True,
+                        sel(
+                            "getPool(address,address,int24)",
+                            ["address", "address", "int24"],
+                            (t0, t1, spacing),
+                        ),
+                    )
+                )
+                queries.append((factory, fee, venue, t0, t1, True, "aero_cl"))
     if not calls:
         return []
     results, _ = lane.multicall(calls, block_hash)

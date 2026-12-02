@@ -82,6 +82,10 @@ class Chain:
     # Fee comes from getFee(pool,bool stable=false) at discover time. fee_pips is the
     # confirmed default (30 bps volatile, 2026-12-02) used only when that call fails.
     velo_v2: tuple[tuple[str, int, str], ...] = ()
+    # Aerodrome CL (SlipStream) factories: getPool(tokenA,tokenB,int24 tickSpacing) → address.
+    # Each entry is (factory, ((tickSpacing, fee_pips), ...), venue). tickSpacingToFee values
+    # verified on-chain via factory.tickSpacingToFee(int24) on 2026-12-03.
+    aero_cl: tuple[tuple[str, tuple[tuple[int, int], ...], str], ...] = ()
     state_view: str | None = None
 
 
@@ -147,8 +151,9 @@ CHAINS = {
     # Base (chain 8453). Addresses verified on-chain 2026-12-02.
     # Uni V2 factory allPairsLength=3 087 980; BaseSwap V2=8 313; SushiSwap V2=6 184;
     # Uni V3 feeAmountTickSpacing(500)=10; Aerodrome V2 getFee(pool,false)=30 bps volatile.
-    # Aerodrome CL (SlipStream) uses getPool(addr,addr,int24 tickSpacing), not uint24 fee; skip for
-    # now — noted as TODO in BACKRUN_TRADABILITY doc update.
+    # Aerodrome CL (SlipStream) factory 0x5e7bb1…6809a, 3 703 pools; getPool(addr,addr,int24
+    # tickSpacing); tickSpacingToFee on-chain 2026-12-03: 1→100, 50→500, 100→500, 200→3000,
+    # 2000→10000. Pool fee() readable; factory() returns factory (not PoolFees).
     "base": Chain(
         8453,
         "https://base-rpc.publicnode.com",
@@ -158,20 +163,27 @@ CHAINS = {
         stable="0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
         tokens={
             "0x4200000000000000000000000000000000000006": 18,  # WETH
-            "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": 6,   # USDC
-            "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf": 8,   # cbBTC
-            "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca": 6,   # USDbC
+            "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": 6,  # USDC
+            "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf": 8,  # cbBTC
+            "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca": 6,  # USDbC
         },
         v2=(
             ("0x8909dc15e40173ff4699343b6eb8132c65e18ec6", 3000, "uniswap_v2"),
             ("0xfda619b6d20975be80a10332cd39b9a4b0faa8bb", 3000, "baseswap_v2"),
             ("0x71524b4f93c58fcbf659783284e38825f0622859", 3000, "sushiswap_v2"),
         ),
-        v3=(
-            ("0x33128a8fc17869897dce68ed026d694621f6fdfd", V3_TIERS_UNI, "uniswap_v3"),
-        ),
+        v3=(("0x33128a8fc17869897dce68ed026d694621f6fdfd", V3_TIERS_UNI, "uniswap_v3"),),
         # Aerodrome V2 (Velodrome fork): getPool(tokenA,tokenB,bool stable=false), fee 30 bps.
         velo_v2=(("0x420dd381b31aef6683db6b902084cb0ffece40da", 3000, "aerodrome_v2"),),
+        # Aerodrome CL (SlipStream): getPool(tokenA,tokenB,int24 tickSpacing). factory() returns
+        # the factory itself (not a PoolFees proxy). tickSpacingToFee verified 2026-12-03.
+        aero_cl=(
+            (
+                "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a",
+                ((1, 100), (50, 500), (100, 500), (200, 3000), (2000, 10000)),
+                "aerodrome_cl",
+            ),
+        ),
         tip_wei=0,
     ),
     # Arbitrum One (chain 42161). Addresses verified on-chain 2026-12-02.
@@ -186,9 +198,9 @@ CHAINS = {
         stable="0xaf88d065e77c8cc2239327c5edb3a432268e5831",
         tokens={
             "0x82af49447d8a07e3bd95bd0d56f35241523fbab1": 18,  # WETH
-            "0xaf88d065e77c8cc2239327c5edb3a432268e5831": 6,   # USDC
-            "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9": 6,   # USDT
-            "0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f": 8,   # WBTC
+            "0xaf88d065e77c8cc2239327c5edb3a432268e5831": 6,  # USDC
+            "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9": 6,  # USDT
+            "0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f": 8,  # WBTC
             "0xda10009cbd5d07dd0cecc66161fc93d7c9000da1": 18,  # DAI
         },
         v2=(
@@ -196,9 +208,7 @@ CHAINS = {
             ("0x6eccab422d763ac031210895c81787e87b43a652", 3000, "camelot_v2"),
             ("0xc35dadb65012ec5796536bd9864ed8773abc74c4", 3000, "sushiswap_v2"),
         ),
-        v3=(
-            ("0x1f98431c8ad98523631ae4a59f267346ea31f984", V3_TIERS_UNI, "uniswap_v3"),
-        ),
+        v3=(("0x1f98431c8ad98523631ae4a59f267346ea31f984", V3_TIERS_UNI, "uniswap_v3"),),
         tip_wei=0,
     ),
 }
@@ -341,6 +351,21 @@ def discover(lane: Lane, chain: Chain, block_hash: str) -> list[Spec]:
                 )
             )
             queries.append((factory, fee, venue, t0, t1, False, "velo"))
+        for factory, ts_fees, venue in chain.aero_cl:
+            # Aerodrome CL (SlipStream): getPool(tokenA,tokenB,int24 tickSpacing)
+            for spacing, fee in ts_fees:
+                calls.append(
+                    (
+                        factory,
+                        True,
+                        sel(
+                            "getPool(address,address,int24)",
+                            ["address", "address", "int24"],
+                            (t0, t1, spacing),
+                        ),
+                    )
+                )
+                queries.append((factory, fee, venue, t0, t1, True, "aero_cl"))
     calls.extend((token, False, sel("decimals()")) for token in tokens)
     results, _ = lane.multicall(calls, block_hash)
     for token, (ok, raw) in zip(tokens, results[len(queries) :], strict=True):
@@ -593,7 +618,7 @@ def native_price_in_stable(chain: Chain, nodes: dict[str, PoolNode]) -> int | No
             continue
         try:
             q = quote_pool(n, chain.native, 10**15)
-        except (RuntimeError, ValueError, FastpathCallError):
+        except RuntimeError, ValueError, FastpathCallError:
             continue
         prices.append(q.amount_out * 1000)
     prices.sort()

@@ -46,6 +46,9 @@ V2_FEE_BPS = {
     "baseswap_v2": 30,
     "aerodrome_v2": 30,
     "camelot_v2": 30,
+    # aerodrome_cl pools are CL (kind=1); fee is passed from the cycle row, not this table.
+    # Entry kept here so venue lookups don't silently return 0 for mixed cycles.
+    "aerodrome_cl": 0,
 }
 MAX_BALANCE_SLOT = 12
 SENTINEL = int("5a" * 32, 16)
