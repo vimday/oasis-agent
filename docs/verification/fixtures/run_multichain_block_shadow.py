@@ -450,6 +450,21 @@ def robinhood_specs() -> list[Spec]:
 
 
 V3_TICKS_ABI = ["uint128", "int128", "uint256", "uint256", "int56", "uint160", "uint32", "bool"]
+# SlipStream (Aerodrome CL) inserts two staking/gauge fields after feeGrowthOutside1X128,
+# shifting tickCumulativeOutside..initialized to words 6-9. Layout verified on-chain 2026-12-03
+# against WETH/USDC tickSpacing=200 pool 0x148bc4...74746f tick -200800.
+CL_TICKS_ABI_10 = [
+    "uint128",  # liquidityGross
+    "int128",  # liquidityNet
+    "uint256",  # feeGrowthOutside0X128
+    "uint256",  # feeGrowthOutside1X128
+    "uint256",  # stakedLiquidityNet (SlipStream-specific)
+    "uint256",  # secondsPerBoostedLiquidityPeriodX128 (SlipStream-specific)
+    "int56",  # tickCumulativeOutside
+    "uint160",  # secondsPerLiquidityOutsideX128
+    "uint32",  # secondsOutside
+    "bool",  # initialized
+]
 
 
 def price_calls(chain: Chain, specs: list[Spec]) -> list[tuple[str, bool, bytes]]:
@@ -573,7 +588,12 @@ def read_state(lane: Lane, chain: Chain, specs: list[Spec], block_hash: str, hei
             gross, net = decode(["uint128", "int128"], raw)
             initialized_flag = gross > 0
         else:
-            fields = decode(V3_TICKS_ABI, raw[: 32 * 8]) if len(raw) >= 256 else None
+            if len(raw) >= 320:
+                fields = decode(CL_TICKS_ABI_10, raw[: 32 * 10])
+            elif len(raw) >= 256:
+                fields = decode(V3_TICKS_ABI, raw[: 32 * 8])
+            else:
+                fields = None
             if fields is None:
                 raise RuntimeError(f"{pid} ticks() returned {len(raw)} bytes")
             gross, net, initialized_flag = fields[0], fields[1], fields[-1]
