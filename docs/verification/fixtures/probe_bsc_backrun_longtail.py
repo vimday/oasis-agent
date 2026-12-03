@@ -47,6 +47,7 @@ from run_multichain_block_shadow import (
     NonCanonicalError,
     Spec,
     discover,
+    head_ts_ms,
     native_price_in_stable,
     read_state,
     scan,
@@ -69,7 +70,7 @@ SWAP_TOPICS = {
         "Swap(address,uint256,uint256,uint256,uint256,address)",  # Uni V2 / PancakeSwap V2
         "Swap(address,address,int256,int256,uint160,uint128,int24)",  # Uni V3
         "Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)",  # Pancake V3
-        "Swap(address,address,int256,int256)",  # Velodrome / Aerodrome V2
+        "Swap(address,address,uint256,uint256,uint256,uint256)",  # Aerodrome V2
     )
 }
 
@@ -166,23 +167,6 @@ def discover_for_pairs(lane: Lane, chain: Chain, pairs: set[tuple[str, str]], bl
             found.append([q, pool])
     if not found:
         return []
-    # Resolve actual per-pool fee for Velodrome/Aerodrome factories.
-    velo_indices = [i for i, (q, _) in enumerate(found) if q[6] == "velo"]
-    if velo_indices:
-        fee_calls = [
-            (
-                found[i][0][0],
-                True,
-                sel("getFee(address,bool)", ["address", "bool"], (found[i][1], False)),
-            )
-            for i in velo_indices
-        ]
-        fee_results, _ = lane.multicall(fee_calls, block_hash)
-        for j, i in enumerate(velo_indices):
-            ok, raw = fee_results[j]
-            if ok and len(raw) == 32:
-                factory, _fee, venue, t0, t1, cl, kind = found[i][0]
-                found[i][0] = (factory, word_int(raw, 0), venue, t0, t1, cl, kind)
     checks: list[tuple[str, bool, bytes]] = []
     for (_, _fee, _v, _t0, _t1, cl, _kind), pool in found:
         checks += [(pool, True, sel(name)) for name in ("factory()", "token0()", "token1()")]
@@ -203,7 +187,18 @@ def discover_for_pairs(lane: Lane, chain: Chain, pairs: set[tuple[str, str]], bl
         if cl and len(s) == 32 and len(depth) == 32 and word_int(depth, 0):
             specs.append(Spec(pool, PoolKind.V3, venue, t0, t1, fee, word_int(s, 0, signed=True)))
         elif not cl and len(depth) >= 64 and word_int(depth, 0) and word_int(depth, 1):
-            specs.append(Spec(pool, PoolKind.V2, venue, t0, t1, fee, None))
+            specs.append(
+                Spec(
+                    pool,
+                    PoolKind.V2,
+                    venue,
+                    t0,
+                    t1,
+                    fee,
+                    None,
+                    volatile_fee_factory=factory if kind == "velo" else None,
+                )
+            )
     return specs
 
 
@@ -409,6 +404,8 @@ def main() -> None:
     parser.add_argument("--chain", choices=sorted(ROUTERS_BY_CHAIN), default="bsc")
     parser.add_argument("--blocks", type=int, default=300)
     parser.add_argument("--max-swaps", type=int, default=400)
+    parser.add_argument("--max-requests", type=int)
+    parser.add_argument("--min-interval-ms", type=int, default=0)
     parser.add_argument(
         "--max-seconds",
         type=int,
@@ -420,10 +417,11 @@ def main() -> None:
     routers = ROUTERS_BY_CHAIN[args.chain]
     tag = args.chain
     root: Path = args.root
-    root.mkdir(parents=True)
+    root.mkdir(parents=True, exist_ok=False)
     # Per router block: 1 block + 1 receipts + discovery and 3 state multicalls, each split into
     # several eth_calls once the graph grows.
-    policies = (BudgetPolicy("main", args.blocks * 24 + 40, 0),)
+    max_requests = args.max_requests if args.max_requests is not None else args.blocks * 24 + 40
+    policies = (BudgetPolicy("main", max_requests, args.min_interval_ms),)
     with RpcBudget(root / "original.sqlite3", policies):
         pass
 
@@ -434,6 +432,7 @@ def main() -> None:
     noncanonical: list[dict] = []
     receipts_missing: list[int] = []
     pending_seen = 0
+    sampled_heads = []
     fault = None
     reg = Registry(dict(chain.tokens), set())
     q: Queue = Queue()
@@ -474,6 +473,13 @@ def main() -> None:
                 head, received = item
                 done += 1
                 height = int(head["number"], 16)
+                sampled_heads.append(
+                    {
+                        "height": height,
+                        "hash": head["hash"],
+                        "time_ms": head_ts_ms(head),
+                    }
+                )
                 # Ethereum PublicNode announces some heads before they are readable by hash.
                 if settle := SETTLE_MS.get(args.chain, 0):
                     time.sleep(max(0, received + settle * 1_000_000 - time.monotonic_ns()) / 1e9)
@@ -510,7 +516,7 @@ def main() -> None:
                 gas_wei = int(head.get("baseFeePerGas", "0x0"), 16) + chain.tip_wei
                 at_gas, evaluated, _ = scan(tail_chain(chain, reg), nodes, gas_wei)
                 gross, _, _ = scan(tail_chain(chain, reg), nodes, 0)
-                by_pools = {tuple(sorted(c["pools"])): c for c in at_gas}
+                at_gas_routes = {(c["anchor"], tuple(c["pools"])) for c in at_gas}
                 price = native_price_in_stable(tail_chain(chain, reg), nodes)
                 spec_by_id = {s.pool_id: s for s in specs}
                 # price is stable base units per 1e18 native; USDC is 6 decimals on Ethereum.
@@ -526,7 +532,9 @@ def main() -> None:
                     c["breakeven_gwei"] = round(breakeven_gwei(c), 4)
                     c["scope"] = classify(c, reg.anchor_ids)
                     c["height"] = height
-                    c["positive_at_gas"] = tuple(sorted(c["pools"])) in by_pools
+                    c["block_hash"] = head["hash"]
+                    c["hop_fee_pips"] = [nodes[p].fee_pips for p in c["pools"]]
+                    c["positive_at_gas"] = (c["anchor"], tuple(c["pools"])) in at_gas_routes
                     positives.append(c)
                 for m in matches:
                     pools = emitted.get(m["hash"], set())
@@ -585,7 +593,10 @@ def main() -> None:
         fault,
         routers,
         receipts_missing,
+        sampled_heads,
     )
+    if fault:
+        raise SystemExit(1)
 
 
 def longest_run(heights: list[int], all_heights: list[int]) -> int:
@@ -617,12 +628,16 @@ def cycle_table(positives: list[dict], blocks: list[dict]) -> list[dict]:
                 "token_in": best.get("token_in"),
                 "anchor": best["anchor"],
                 "best_height": best["height"],
+                "best_block_hash": best.get("block_hash"),
                 "scope": best["scope"],
                 "blocks_positive": len(heights),
                 "longest_run": longest_run(heights, all_heights),
                 "distinct_states": len({(c["amount_in"], c["amount_out"]) for c in cs}),
                 "best_net_usd": best["net_usd"],
                 "best_amount_in": best["amount_in"],
+                "best_amount_out": best["amount_out"],
+                "best_hop_outputs": best["hop_outputs"],
+                "best_hop_fee_pips": best["hop_fee_pips"],
                 "best_breakeven_gwei": best["breakeven_gwei"],
                 "positive_at_gas_in_blocks": sum(c["positive_at_gas"] for c in cs),
                 "first_height": heights[0],
@@ -645,6 +660,7 @@ def write_summary(
     fault,
     routers,
     receipts_missing,
+    sampled_heads,
 ):
     chain = CHAINS[args.chain]
     with RpcBudget(root / "original.sqlite3", policies, read_only=True) as b:
@@ -659,6 +675,9 @@ def write_summary(
         "schema": "oasis.bsc-backrun-longtail.v1",
         "note": "read-only; post-inclusion state; tail-token tax and honeypot not modelled; USD 0",
         "chain": args.chain,
+        "chain_id": chain.chain_id,
+        "source": chain.http,
+        "sampled_heads": sampled_heads,
         "blocks_with_router_swaps": len(blocks),
         "router_swaps": len(swaps),
         "swaps_with_pool_in_graph": sum(

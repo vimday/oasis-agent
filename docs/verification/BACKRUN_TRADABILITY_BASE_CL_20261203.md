@@ -1,5 +1,7 @@
 # Base Aerodrome CL（SlipStream）加入后的 backrun 复扫：图更大，执行结果不变（只读）
 
+> 12 月 3 日晚的逐跳回放修正了本文的报价归因。[费率溯源与新证据](L2_BACKRUN_FEE_RECONCILIATION_20261203.md)
+
 北京时间 2026-12-03。承接 [Base/Arbitrum 记录](BACKRUN_TRADABILITY_BASE_ARB_20261202.md)。
 上一轮 Base 探针未纳入 Aerodrome CL（SlipStream），本轮将其加入 `discover()` 管道后重新
 扫描 100 个块并对前 15 个环做逐跳模拟。只读，不签名、不广播、不发 bundle，USD 0。

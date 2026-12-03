@@ -34,6 +34,10 @@ from websockets.sync.client import connect
 
 from oasis_agent.fastpath.base_log_state import ClDepth, LogStateError, depth_node, depth_window
 from oasis_agent.fastpath.bridge import FastpathCallError
+from oasis_agent.fastpath.live_shadow_runner import (
+    decode_aero_factory_fee_pips,
+    decode_slipstream_fee_pips,
+)
 from oasis_agent.fastpath.multicall_universe import (
     MULTICALL3,
     _decode_aggregate3_results,
@@ -79,12 +83,11 @@ class Chain:
     v3: tuple[tuple[str, tuple[int, ...], str], ...]  # factory, fee tiers, venue
     tip_wei: int
     # Velodrome/Aerodrome volatile V2 factories: getPool(tokenA,tokenB,bool stable=false).
-    # Fee comes from getFee(pool,bool stable=false) at discover time. fee_pips is the
-    # confirmed default (30 bps volatile, 2026-12-02) used only when that call fails.
+    # The discovery fee is descriptive. Pricing reads getFee(pool, false) at the quote block.
     velo_v2: tuple[tuple[str, int, str], ...] = ()
     # Aerodrome CL (SlipStream) factories: getPool(tokenA,tokenB,int24 tickSpacing) → address.
     # Each entry is (factory, ((tickSpacing, fee_pips), ...), venue). tickSpacingToFee values
-    # verified on-chain via factory.tickSpacingToFee(int24) on 2026-12-03.
+    # verified on-chain via factory.tickSpacingToFee(int24) on 2026-12-03; pricing reads pool fee().
     aero_cl: tuple[tuple[str, tuple[tuple[int, int], ...], str], ...] = ()
     state_view: str | None = None
 
@@ -251,17 +254,35 @@ class Lane:
             {"jsonrpc": "2.0", "id": self.count, "method": method, "params": params}
         )
         sent = time.monotonic_ns()
-        reply = self.client.post(
-            self.url, content=body, headers={"Content-Type": "application/json"}
-        )
+        try:
+            reply = self.client.post(
+                self.url, content=body, headers={"Content-Type": "application/json"}
+            )
+        except httpx.HTTPError as exc:
+            self.wire.write(
+                json.dumps(
+                    {
+                        "n": self.count,
+                        "received_at_unix_ns": time.time_ns(),
+                        "status": None,
+                        "request": body.decode(),
+                        "request_sha256": sha256_hex(body),
+                        "transport_error": type(exc).__name__,
+                    }
+                )
+                + "\n"
+            )
+            raise
         raw = reply.content
         self.wire.write(
             json.dumps(
                 {
                     "n": self.count,
                     "rtt_ms": round((time.monotonic_ns() - sent) / 1e6, 2),
+                    "received_at_unix_ns": time.time_ns(),
                     "status": reply.status_code,
                     "request": body.decode(),
+                    "request_sha256": sha256_hex(body),
                     "response_sha256": sha256_hex(raw),
                     "response": raw.decode(errors="replace"),
                 }
@@ -301,6 +322,7 @@ class Spec:
     fee_pips: int
     spacing: int | None
     v4_key: PoolKey | None = None
+    volatile_fee_factory: str | None = None
 
 
 def discover(lane: Lane, chain: Chain, block_hash: str) -> list[Spec]:
@@ -375,27 +397,6 @@ def discover(lane: Lane, chain: Chain, block_hash: str) -> list[Spec]:
     for q, (ok, raw) in zip(queries, results[: len(queries)], strict=True):
         if ok and len(raw) == 32 and any(raw):
             found.append((q, word_addr(raw)))
-    # For velo_v2 pools, query the factory for the actual per-pool fee before the identity check.
-    # Aerodrome: getFee(pool, bool stable) → uint256 fee in bps.
-    velo_indices = [i for i, (q, _) in enumerate(found) if q[6] == "velo"]
-    if velo_indices:
-        fee_calls = [
-            (
-                found[i][0][0],  # factory
-                True,
-                sel("getFee(address,bool)", ["address", "bool"], (found[i][1], False)),
-            )
-            for i in velo_indices
-        ]
-        fee_results, _ = lane.multicall(fee_calls, block_hash)
-        for j, i in enumerate(velo_indices):
-            ok, raw = fee_results[j]
-            if ok and len(raw) == 32:
-                factory, _fee, venue, t0, t1, cl, kind = found[i][0]
-                found[i] = (
-                    (factory, word_int(raw, 0), venue, t0, t1, cl, kind),
-                    found[i][1],
-                )
     checks: list[tuple[str, bool, bytes]] = []
     for (_factory, _fee, _venue, _t0, _t1, cl, _kind), pool in found:
         checks += [
@@ -422,7 +423,18 @@ def discover(lane: Lane, chain: Chain, block_hash: str) -> list[Spec]:
         else:
             if word_int(depth, 0) == 0 or word_int(depth, 1) == 0:
                 continue
-            specs.append(Spec(pool, PoolKind.V2, venue, t0, t1, fee, None))
+            specs.append(
+                Spec(
+                    pool,
+                    PoolKind.V2,
+                    venue,
+                    t0,
+                    t1,
+                    fee,
+                    None,
+                    volatile_fee_factory=factory if kind == "velo" else None,
+                )
+            )
     return specs
 
 
@@ -472,8 +484,18 @@ def price_calls(chain: Chain, specs: list[Spec]) -> list[tuple[str, bool, bytes]
     for s in specs:
         if s.kind == PoolKind.V2:
             calls.append((s.pool_id, False, sel("getReserves()")))
+            if s.volatile_fee_factory:
+                calls.append(
+                    (
+                        s.volatile_fee_factory,
+                        False,
+                        sel("getFee(address,bool)", ["address", "bool"], (s.pool_id, False)),
+                    )
+                )
         elif s.kind == PoolKind.V3:
             calls += [(s.pool_id, False, sel("slot0()")), (s.pool_id, False, sel("liquidity()"))]
+            if s.venue == "aerodrome_cl":
+                calls.append((s.pool_id, False, sel("fee()")))
         else:
             args = (bytes.fromhex(s.pool_id[2:]),)
             sv = chain.state_view
@@ -534,9 +556,13 @@ def read_state(lane: Lane, chain: Chain, specs: list[Spec], block_hash: str, hei
         if s.kind == PoolKind.V2:
             raw = results[i][1]
             i += 1
+            fee = s.fee_pips
+            if s.volatile_fee_factory:
+                fee = decode_aero_factory_fee_pips(results[i][1])
+                i += 1
             r0, r1 = word_int(raw, 0), word_int(raw, 1)
             if r0 and r1:
-                nodes[s.pool_id] = replace(base, reserve0=r0, reserve1=r1)
+                nodes[s.pool_id] = replace(base, reserve0=r0, reserve1=r1, fee_pips=fee)
             continue
         slot, liq = results[i][1], results[i + 1][1]
         i += 2
@@ -544,6 +570,9 @@ def read_state(lane: Lane, chain: Chain, specs: list[Spec], block_hash: str, hei
         fee = s.fee_pips
         if s.kind == PoolKind.V4:
             fee = calculate_swap_fee(word_int(slot, 3), word_int(slot, 2) >> 12)
+        elif s.venue == "aerodrome_cl":
+            fee = decode_slipstream_fee_pips(results[i][1])
+            i += 1
         liquidity = word_int(liq, 0)
         if sqrt_p and liquidity:
             cl[s.pool_id] = (s, sqrt_p, tick, liquidity, fee)
@@ -657,7 +686,7 @@ def scan(
     anchors = [(chain.native, 10**15, 10**19, lambda x: x)]
     if chain.stable and price:
         unit = 10 ** chain.tokens[chain.stable]
-        anchors.append((chain.stable, unit, unit * 10_000, lambda x: x * price // 10**18))
+        anchors.append((chain.stable, unit, unit * 10_000, lambda x: -(-x * price // 10**18)))
     found, evaluated, elapsed = [], 0, 0
     for token, low, high, conv in anchors:
         report = scan_cycles(
@@ -690,6 +719,7 @@ def scan(
                 ),
                 "pools": [h.pool_id for h in c.hops],
                 "kinds": [h.kind.value for h in c.hops],
+                "hop_outputs": [str(h.amount_out) for h in c.hops],
             }
             for c in report.candidates
         )

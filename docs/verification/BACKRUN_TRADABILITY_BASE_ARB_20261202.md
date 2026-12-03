@@ -1,5 +1,7 @@
 # Base 与 Arbitrum backrun 长尾复扫：Base 有真环但付不起 gas，Arbitrum 样本内无环（只读）
 
+> 12 月 3 日晚的逐跳回放修正了本文的报价归因。[费率溯源与新证据](L2_BACKRUN_FEE_RECONCILIATION_20261203.md)
+
 北京时间 2026-12-02。承接 [BSC/Ethereum 逐跳模拟](BACKRUN_TRADABILITY_BSC_ETH_20261202.md) 的结论：免费层在两条链上都没有可做的环。该文档建议测 gas 更低的 L2。本次把长尾扫描和逐跳模拟流水线搬到 Base（8453）和 Arbitrum One（42161）。只读，不签名、不广播、不发 bundle，USD 0。
 
 **结论：**
