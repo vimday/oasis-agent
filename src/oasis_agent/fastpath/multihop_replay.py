@@ -20,6 +20,7 @@ from ..evidence.rpc_validation import (
 from ..models.common import canonical_json, normalize_address, normalize_hash32, sha256_hex
 from ..rpc.protocol import response_envelope
 from ..sniping.venues import USDC, WETH
+from .block_snapshot import BlockIdentity, SnapshotChain, SnapshotCoverage
 from .incremental_scanner import BlockPoolSnapshot
 from .pool_graph import PoolNode
 
@@ -94,6 +95,15 @@ def _uint256(value: object, name: str) -> int:
 class _RetainedCall:
     request: bytes
     response: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _ExchangeEvidence:
+    """The digests and receive clock of one snapshot's pinned exchange set."""
+
+    request_digests: tuple[str, ...]
+    response_digests: tuple[str, ...]
+    received_unix_ns: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,12 +312,15 @@ class MultihopReplayCapture:
 
 def _call_pair(
     directory: Path, attempts: list[object], attempt: int, *, allow_failed: bool = False
-) -> tuple[_RetainedCall, ...]:
+) -> tuple[tuple[_RetainedCall, ...], _ExchangeEvidence]:
     if not 1 <= attempt <= len(attempts):
         raise ValueError("replay snapshot references a missing RPC attempt")
     refs = strict_list(attempts[attempt - 1], "RPC attempt")
     calls = []
+    request_digests: list[str] = []
+    response_digests: list[str] = []
     last_receive = 0
+    last_utc = 0
     for ordinal, value in enumerate(refs, 1):
         ref = strict_object(value, "RPC artifact reference")
         prefix = f"rpc-{attempt:08d}-{ordinal:03d}"
@@ -327,13 +340,21 @@ def _call_pair(
         if receive <= 0 or receive < last_receive:
             raise ValueError("invalid monotonic receive clock order")
         last_receive = receive
+        last_utc = strict_integer(ref.get("received_unix_ns"), "receive UTC")
+        request_digests.append(str(ref["request_sha256"]))
+        response_digests.append(str(ref["response_sha256"]))
         calls.append(
             _RetainedCall(
                 request,
                 _read_verified(directory, f"{prefix}.response.json", ref.get("response_sha256")),
             )
         )
-    return tuple(calls)
+    evidence = _ExchangeEvidence(
+        request_digests=tuple(request_digests),
+        response_digests=tuple(response_digests),
+        received_unix_ns=last_utc,
+    )
+    return tuple(calls), evidence
 
 
 def _decode_original(
@@ -388,6 +409,7 @@ class ReplayDataset:
     snapshots: tuple[BlockPoolSnapshot, ...]
     max_hops: int
     metadata: dict[str, object]
+    identities: tuple[BlockIdentity, ...] = ()
 
 
 def load_multihop_replay(
@@ -434,6 +456,7 @@ def load_multihop_replay(
     if body.get("canonical_conflict") is not False:
         raise ValueError("replay capture contains a canonical conflict")
     snapshots: list[BlockPoolSnapshot] = []
+    chain = SnapshotChain()
     prior: _ReplayBlock | None = None
     prior_pools: list[dict[str, object]] | None = None
     gap_blocks = duplicate_ticks = 0
@@ -447,7 +470,7 @@ def load_multihop_replay(
         if attempt <= last_attempt:
             raise ValueError("replay snapshot RPC attempts must strictly increase")
         last_attempt = attempt
-        calls = _call_pair(manifest_path.parent, attempts, attempt)
+        calls, evidence = _call_pair(manifest_path.parent, attempts, attempt)
         checked_attempts.add(attempt)
         block, tag = _snapshot_wire_header(calls)
         if any(frame.get(k) != v for k, v in block.to_wire().items()):
@@ -494,6 +517,18 @@ def load_multihop_replay(
             raise ValueError("missing recorded headroom state")
         headroom_blocked_ticks += blocked
         anchor = matching[0]
+        identity = BlockIdentity.from_exchange(
+            chain_id=BASE_CHAIN_ID,
+            block_number=block.number,
+            block_hash=block.block_hash,
+            parent_hash=block.parent_hash,
+            state_root=block.state_root,
+            source=source,
+            received_unix_ns=evidence.received_unix_ns,
+            request_digests=evidence.request_digests,
+            response_digests=evidence.response_digests,
+        )
+        chain.append(identity)
         snapshots.append(
             BlockPoolSnapshot(
                 block_number=block.number,
@@ -507,6 +542,20 @@ def load_multihop_replay(
                 min_net_profit=anchor.min_net_profit,
                 force_full_scan=gap,
                 headroom_blocked=blocked,
+                identity=identity,
+                coverage=SnapshotCoverage(
+                    pages_expected=len(calls),
+                    pages_read=len(calls),
+                    ticks_expected=1,
+                    ticks_read=0,
+                    fee_read=True,
+                    source_conflict=False,
+                    note=(
+                        "one pinned header and Multicall3 exchange per snapshot; concentrated "
+                        "liquidity depth is a synthetic bracket, so exact tick coverage is "
+                        "unavailable"
+                    ),
+                ),
             )
         )
         prior, prior_pools = block, pool_wire
@@ -517,6 +566,7 @@ def load_multihop_replay(
     return ReplayDataset(
         snapshots=tuple(snapshots),
         max_hops=max_hops,
+        identities=chain.identities(),
         metadata={
             "schema": REPLAY_SCHEMA,
             "manifest_sha256": manifest_sha256,

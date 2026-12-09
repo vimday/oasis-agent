@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any, Final, Literal
 
+from .block_snapshot import BlockIdentity, SnapshotCoverage
 from .bridge import FastpathBridge, require_int
 from .pool_graph import (
     CycleCandidate,
@@ -47,7 +48,12 @@ class IncrementalCycleScanResult:
 
 @dataclass(frozen=True, slots=True)
 class BlockPoolSnapshot:
-    """Per-block pool universe and gas inputs for offline A/B comparison."""
+    """Per-block pool universe and gas inputs for offline A/B comparison.
+
+    ``identity`` and ``coverage`` are optional so existing callers keep working, but a snapshot
+    without them cannot be replayed or defended: it states a height and a timestamp, not which
+    block state it came from or what its reads did not cover.
+    """
 
     block_number: int
     timestamp_ms: int
@@ -64,6 +70,14 @@ class BlockPoolSnapshot:
     min_net_profit: int | None = None
     force_full_scan: bool = False
     headroom_blocked: bool = False
+    identity: BlockIdentity | None = None
+    coverage: SnapshotCoverage | None = None
+
+    def __post_init__(self) -> None:
+        if self.identity is not None and self.identity.block_number != self.block_number:
+            raise ValueError("snapshot identity belongs to a different block height")
+        if (self.identity is None) != (self.coverage is None):
+            raise ValueError("identity and coverage are declared together or not at all")
 
 
 @dataclass(frozen=True, slots=True)
