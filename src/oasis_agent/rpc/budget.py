@@ -32,6 +32,14 @@ def _reject_json_constant(_: str) -> NoReturn:
     raise ValueError("nonstandard RPC JSON number")
 
 
+class BudgetClockRegressed(ValueError):
+    """The caller's wall clock is behind this source's last recorded stamp."""
+
+
+def _wall_clock_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
 @dataclass(frozen=True, slots=True)
 class BudgetPolicy:
     source: str
@@ -220,7 +228,7 @@ class RpcBudget:
             if counts[source] >= policy.max_requests:
                 raise ValueError("RPC request budget exhausted")
             if source in last and now_ms < last[source]:
-                raise ValueError("RPC budget clock regressed")
+                raise BudgetClockRegressed("RPC budget clock regressed")
             wait = max(0, last[source] + policy.min_interval_ms - now_ms) if source in last else 0
             if not wait:
                 raw = canonical_json(
@@ -245,6 +253,32 @@ class RpcBudget:
 
     def counts(self) -> dict[str, int]:
         return self._read()[0]
+
+    def reserve_now(
+        self,
+        source: str,
+        *,
+        clock: Callable[[], int] = _wall_clock_ms,
+        admission: Callable[[], None] | None = None,
+        attempts: int = 3,
+    ) -> int:
+        """Reserve with a clock read inside the retry loop.
+
+        Two workers can read the wall clock before either takes the write lock, so the second
+        reservation can legitimately carry an earlier stamp than the first and the strict
+        regression guard refuses it. That is a race, not a rollback: re-read the clock and try
+        again. A quota, policy or admission refusal is never retried, a refused attempt spends
+        nothing, and a real rollback still refuses once the attempts run out.
+        """
+        if type(attempts) is not int or attempts < 1:
+            raise ValueError("attempts must be a positive integer")
+        for remaining in range(attempts, 0, -1):
+            try:
+                return self.reserve(source, now_ms=clock(), admission=admission)
+            except BudgetClockRegressed:
+                if remaining == 1:
+                    raise
+        raise AssertionError("the reservation loop always returns or raises")
 
     def __enter__(self) -> Self:
         return self
@@ -335,7 +369,7 @@ class BudgetedPoster:
                 require_existing=self.require_existing,
                 usage_limit=self.usage_limit,
             ) as budget:
-                wait = budget.reserve(self.source, now_ms=self.clock())
+                wait = budget.reserve_now(self.source, clock=self.clock)
             if not wait:
                 return
             self.sleep(wait / 1000)

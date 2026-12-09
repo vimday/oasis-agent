@@ -35,6 +35,8 @@ RPC 请求，未触碰任何账本，USD 0，未签名、未广播、未发 bund
 | 研究台四件套 | `src/oasis_agent/research/{trial_ledger,input_manifest,plan_registry,review_package}.py` | 新增 |
 | 研究台 CLI | `scripts/{check_trial_ledger,build_review_package,verify_research_package}.py` | 新增 |
 | 金额求解器差分真值 | `tests/unit/test_fastpath_differential.py` | 扩展（+4 测试） |
+| 保留件报价一致性审计 | `scripts/audit_retained_quote_exactness.py` | 新增（含 3 项 lane 测试） |
+| 审计报告 | `docs/verification/fixtures/l2_state_audit_20261209.json` | 新增 |
 
 ### 费率来源不再靠推断
 
@@ -91,7 +93,7 @@ Rust 侧未发现缺陷，`crates/` 未改动。变异测试（残差上界换�
 
 | 检查 | 退出码 | 结果 |
 | --- | --- | --- |
-| `make check` | 0 | lint/format（1,005 文件）/mypy（401 文件）/pytest **7,087 passed + 138 subtests**/frontend/合约 **132 passed** |
+| `make check` | 0 | lint/format（1,005 文件）/mypy（401 文件）/pytest **7,094 passed + 138 subtests**/frontend/合约 **132 passed**（含本轮全部修正后的最终全量门禁） |
 | `make rust-check` | 0 | fmt、clippy `-D warnings`、**32 passed** |
 | `make contract-security-check` | 0 | slither `--fail-low` 通过 |
 | `bandit -r src scripts -ll` | 0 | 0 Medium / 0 High（202 Low） |
@@ -112,13 +114,24 @@ make 在 `pip_audit` 处停止，因此 bandit 与 secret gate 单独执行并�
 - 语料测试原先只检查 `wire_path` 里没有 `http`，等于没检查；改为逐行扫描 URL 是否带
   key/token/secret/auth 片段，以及整行是否出现密钥或鉴权头字样。
 - 符号使用面分析未发现其他死代码；`crates/` 未改动；未新增或删除仓库文档。
+- **修掉一个真实的并发缺陷。** 全量回归中 `test_base_mixed_snapshot` 以
+  `RPC budget clock regressed` 失败：调用方在获取账本写锁**之前**读时钟，两个 worker 交错时，
+  后提交者的时钟戳会早于先提交者，被账本的严格回退保护拒绝——这是竞争，不是时钟回滚。
+  新增 `RpcBudget.reserve_now`：在重试循环内读时钟，只对回退这一类拒绝重试，配额、策略与准入
+  拒绝永不重试，被拒尝试不花费任何额度；`BudgetedPoster` 与迁移后的 `Lane` 改用它。
+  原有"时钟回退必须拒绝"的测试保持不变，新增三项测试覆盖重试、不重试配额拒绝、真实回退仍拒绝。
 
 ## 未决阻塞与下一安全动作
 
 - **误差界未注册（OWNER DECISION）。** 在 owner 为每个场所类注册 `error_bound_pips` 之前，
   筛选一律 `not_estimable`，本轮不产生任何正例或收益口径。
-- **CL 类残差未界定。** 下一步的离线动作：用保留的 `wire-*.jsonl.gz` 与修正后的费率来源重跑
-  12 月 3 日审计，看 13 个 CL 跳是否变为一致；这不需要新 RPC。
+- **CL 类残差无法用现有保留证据界定。** 已新增
+  [audit_retained_quote_exactness.py](../../scripts/audit_retained_quote_exactness.py) 并对 12 月 3 日
+  保留件实际运行：重建 53 个池（12 个 CL）后，15 条验证结果中有 14 条因保留调用缺失而无法重建
+  状态，缺失的选择器是 `ddca3f43`（池 `fee()`）与 `cc56b2c5`（工厂 `getFee`）。整份 wire 的
+  `fee()` 响应数为 **0**——产生它的代码早于逐池费率读取。结论：修正费率来源后的 CL 一致性需要
+  一次包含 `fee()` 的新采集，属 RPC 预算决定；语料里 3 条修正后重新报价的 CL 跳仍是唯一的修正后
+  CL 证据。报告见 [l2_state_audit_20261209.json](fixtures/l2_state_audit_20261209.json)。
 - **逐候选精确报价仍需预算。** `eth_call quoteExactInputSingle` 的账本预算提升属 owner 决定。
 - **`filelock` 漏洞。** 需要 owner 批准后经 `pyproject.toml` + `make lock` 升级依赖；本轮不擅自改锁。
 - 保留脚本若手工构造 per-pool 费率池而未声明来源，现在会拒绝；重跑前需按注册表补齐声明。

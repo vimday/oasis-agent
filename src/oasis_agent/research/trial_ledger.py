@@ -308,7 +308,12 @@ def append_chained_entry[EntryT: ChainedEntry](
         line = canonical_json(record) + b"\n"
         written = 0
         while written < len(line):
-            written += os.write(fd, line[written:])
+            count = os.write(fd, line[written:])
+            if count <= 0:
+                # A zero-length write would spin here forever; a truncated line is refused on
+                # the next read instead.
+                raise ChainRefused("ledger_unwritable")
+            written += count
     except OSError as error:
         raise ChainRefused("ledger_unwritable") from error
     finally:
@@ -406,6 +411,7 @@ def multiple_testing_gate(
         "trials_by_class": {name: counts.get(name, 0) for name in TRIAL_CLASSES},
         "final_holdout_trials": len(holdouts),
         "independent_final_holdout_windows": windows,
+        "independent_windows_basis": "sum_of_declared_windows_not_verified_distinct",
         "preregistered_minimum_independent_holdout_windows": minimum,
         "preregistered_minimum_status": (
             "owner_decision_unset" if minimum is None else "caller_supplied"

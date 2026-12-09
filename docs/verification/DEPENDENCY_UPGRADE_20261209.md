@@ -57,6 +57,12 @@
 | `uv lock --check` | 0 | 锁文件与 `pyproject.toml` 一致 |
 | `git diff --check` | 0 | 无空白或冲突标记 |
 
+## 后续修正后的最终门禁
+
+本记录之后又完成两轮修正（研究台层收紧、预算并发缺陷修复与保留件报价审计），最终一次全量门禁为
+`make check` 退出 0（**7,094 passed + 138 subtests**、合约 132 passed）、`make security-check` 0、
+`make rust-check` 0、`make contract-security-check` 0、`git diff --check` 0。
+
 ## 未决与下一安全动作
 
 - `filelock 4.4.1` 是升级当日发布的版本（漏洞修复版本为 4.3.0）。若要更保守，可在

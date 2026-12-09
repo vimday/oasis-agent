@@ -303,7 +303,7 @@ class Lane:
     def call(self, method: str, params: list[object]) -> object:
         self.count += 1
         with RpcBudget(self.root / "original.sqlite3", self.policies, require_existing=True) as b:
-            while wait := b.reserve(self.key, now_ms=time.time_ns() // 1_000_000):
+            while wait := b.reserve_now(self.key):
                 time.sleep(wait / 1000 + 0.001)
         body = canonical_json(
             {"jsonrpc": "2.0", "id": self.count, "method": method, "params": params}
@@ -912,8 +912,11 @@ def scan_outcome(
             missed[asset] = max(missed.get(asset, 0), residual.net_profit_upper)
         for c in report.candidates:
             pool_ids = [h.pool_id for h in c.hops]
+            # A hop whose venue is absent from the map is as unmodelled as one on a venue with
+            # no fee model: a partial map must not silently assert a fee for it.
             fee_model_known = venues is not None and all(
-                venues.get(pool_id) not in UNMODELLED_FEE_VENUES for pool_id in pool_ids
+                venues.get(pool_id) is not None and venues.get(pool_id) not in UNMODELLED_FEE_VENUES
+                for pool_id in pool_ids
             )
             if token == chain.native:
                 native_net = str(c.net_profit)

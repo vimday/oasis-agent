@@ -129,6 +129,16 @@ def test_without_a_venue_map_no_fee_model_is_asserted(monkeypatch) -> None:
     assert outcome.candidates[0]["disposition"] == scanner.Disposition.UNKNOWN_COST.value
 
 
+def test_a_partial_venue_map_does_not_assert_a_fee_for_the_missing_pool(monkeypatch) -> None:
+    outcome = _run(
+        monkeypatch,
+        [_report((_candidate((POOL_A, POOL_B), 5),)), _report(())],
+        price=PRICE,
+        venues={POOL_A: "aerodrome_v2"},
+    )
+    assert outcome.candidates[0]["disposition"] == scanner.Disposition.UNKNOWN_COST.value
+
+
 def test_unresolved_sizing_intervals_are_counted_and_bounded_per_asset(monkeypatch) -> None:
     outcome = _run(
         monkeypatch,

@@ -71,6 +71,40 @@ def test_changed_policy_or_backwards_clock_fails(tmp_path):
         RpcBudget(path, (BudgetPolicy("paid", 200, 0),))
 
 
+def test_reserve_now_rereads_the_clock_after_a_concurrent_stamp(tmp_path):
+    """Two workers can stamp out of order; that race must not stop the run."""
+    path = tmp_path / "budget.db"
+    with RpcBudget(path, policies()) as budget:
+        assert budget.reserve("paid", now_ms=10_000) == 0
+        stamps = iter([9_000, 14_000])
+        assert budget.reserve_now("paid", clock=lambda: next(stamps)) == 0
+        assert budget.counts()["paid"] == 2
+
+
+def test_reserve_now_never_retries_a_quota_refusal(tmp_path):
+    path = tmp_path / "budget.db"
+    with RpcBudget(path, (BudgetPolicy("paid", 1, 0),)) as budget:
+        budget.reserve("paid", now_ms=1_000)
+        reads = []
+
+        def clock() -> int:
+            reads.append(1)
+            return 2_000
+
+        with pytest.raises(ValueError, match="exhausted"):
+            budget.reserve_now("paid", clock=clock)
+        assert len(reads) == 1
+
+
+def test_reserve_now_refuses_a_real_rollback_once_the_attempts_run_out(tmp_path):
+    path = tmp_path / "budget.db"
+    with RpcBudget(path, policies()) as budget:
+        budget.reserve("paid", now_ms=10_000)
+        with pytest.raises(ValueError, match="clock"):
+            budget.reserve_now("paid", clock=lambda: 9_000, attempts=2)
+        assert budget.counts()["paid"] == 1
+
+
 def test_two_connections_cannot_overspend(tmp_path):
     path = tmp_path / "budget.db"
     frozen = (BudgetPolicy("paid", 1, 0),)
