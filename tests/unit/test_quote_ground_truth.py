@@ -1,6 +1,7 @@
 """The retained quote ground truth, its provenance and the screening it can and cannot support."""
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -62,7 +63,14 @@ def test_every_row_binds_its_origin_and_never_carries_a_secret(corpus) -> None:
         origin = REPO / row["origin_path"]
         if origin.exists():
             assert sha256_hex(origin.read_bytes()) == row["origin_sha256"]
-        assert "http" not in json.dumps(row.get("wire_path") or "")
+        serialized = json.dumps(row)
+        # A public endpoint may be named; a credentialed one, an auth header or key material
+        # may not appear anywhere in a row.
+        for url in re.findall(r"https?://[^\s\"']+", serialized):
+            assert not re.search(r"(?i)(key|token|secret|auth|@)", url), url
+        assert not re.search(
+            r"(?i)(private_key|mnemonic|seed_phrase|authorization|bearer )", serialized
+        )
 
 
 def test_the_retained_hop_counts_match_the_reconciliation_record(corpus, table_payload) -> None:

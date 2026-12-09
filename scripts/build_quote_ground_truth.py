@@ -82,6 +82,9 @@ def _quoter_rows(root: Path, venues: dict[int, dict[str, str]]) -> list[dict[str
             "heads_sha256": payload.get("heads_sha256"),
         }
         chain_venues = venues.get(int(payload["chain_id"]), {})
+        source = payload.get("source")
+        if not isinstance(source, str) or not source:
+            raise SystemExit(f"{quote_path} does not name the source that served the quotes")
         for result in payload["results"]:
             if result.get("outcome") != "quoted" or not result.get("hops"):
                 continue
@@ -99,7 +102,7 @@ def _quoter_rows(root: Path, venues: dict[int, dict[str, str]]) -> list[dict[str
                         "chain_id": int(payload["chain_id"]),
                         "block_number": int(result["block_number"]),
                         "block_hash": result["block_hash"],
-                        "source": payload.get("source") or origin["origin_path"],
+                        "source": source,
                         "retrieved_utc": result.get("retrieved_utc"),
                         "request_index_range": [
                             result.get("first_request"),

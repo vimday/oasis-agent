@@ -7,7 +7,6 @@ from oasis_agent.fastpath import multichain_shadow as scanner
 from oasis_agent.fastpath.live_shadow_runner import ShadowRunnerError
 from oasis_agent.fastpath.pool_graph import PoolKind
 from oasis_agent.fastpath.venue_fees import (
-    PIPS_PER_BPS,
     UNMODELLED_FEE_VENUES,
     VenueFeeSpec,
     decode_venue_fee,
@@ -39,7 +38,7 @@ def test_factory_fee_word_is_basis_points_and_converted() -> None:
         venue="aerodrome_v2", pool_kind=PoolKind.V2, fee_source="factory_get_fee_bps", unit="bps"
     )
     # 30 bps is 3_000 pips; reading it as pips would price a 0.30% pool as 0.003%.
-    assert decode_venue_fee(spec, (30).to_bytes(32, "big")) == 30 * PIPS_PER_BPS
+    assert decode_venue_fee(spec, (30).to_bytes(32, "big")) == 3_000
 
 
 @pytest.mark.parametrize("raw", [b"", (2_500).to_bytes(31, "big"), (0).to_bytes(32, "big")])

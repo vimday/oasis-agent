@@ -8,13 +8,12 @@ Two properties are enforced here rather than assumed:
 2. Every artifact this layer serializes carries `execution_eligible: false`.
 
 The spot experiment is the pattern this layer mirrors, so its own semantics are checked
-here too: `spot_plan` is unmodified, its tests still pass, and a plan digest bound twice
-is refused by the cross-experiment registry.
+here too: `spot_plan` is unmodified and a plan digest bound twice is refused by the
+cross-experiment registry.
 """
 
 import ast
 import json
-import subprocess
 import sys
 from collections.abc import Iterable
 from pathlib import Path
@@ -229,17 +228,6 @@ def test_spot_plan_semantics_are_unchanged_and_the_registry_refuses_a_second_bin
     with pytest.raises(plan_registry.PlanRegistryRefused) as refused:
         plan_registry.require_unplanned(registry, "not-a-digest")
     assert refused.value.category == "plan_digest_malformed"
-
-
-def test_the_existing_spot_plan_suite_still_passes() -> None:
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "tests/unit/test_spot_plan.py", "-q"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
 
 
 def test_the_research_layer_holds_no_key_or_credential_material() -> None:

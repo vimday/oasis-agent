@@ -91,7 +91,7 @@ Rust 侧未发现缺陷，`crates/` 未改动。变异测试（残差上界换�
 
 | 检查 | 退出码 | 结果 |
 | --- | --- | --- |
-| `make check` | 0 | lint/format（1,005 文件）/mypy（401 文件）/pytest **7,088 passed + 138 subtests**/frontend/合约 **132 passed** |
+| `make check` | 0 | lint/format（1,005 文件）/mypy（401 文件）/pytest **7,087 passed + 138 subtests**/frontend/合约 **132 passed** |
 | `make rust-check` | 0 | fmt、clippy `-D warnings`、**32 passed** |
 | `make contract-security-check` | 0 | slither `--fail-low` 通过 |
 | `bandit -r src scripts -ll` | 0 | 0 Medium / 0 High（202 Low） |
@@ -102,6 +102,16 @@ Rust 侧未发现缺陷，`crates/` 未改动。变异测试（残差上界换�
 `make security-check` 的失败与本轮改动无关：本轮未改动 `pyproject.toml`、`uv.lock` 或
 `requirements*.lock`，该依赖为锁定的开发依赖。make 在 `pip_audit` 处停止，因此 bandit 与
 secret gate 单独执行并记录在上表。
+
+## 交付后的自查与修正
+
+- 语料构建器里 `source` 的路径兜底是死分支（四份保留捕获都带 `source`），已改为缺失即失败；
+  重建后两份夹具字节不变。
+- 删除只被测试引用、真实换算并不使用的 `PIPS_PER_BPS` 常量。
+- 删除边界测试里重复跑 `tests/unit/test_spot_plan.py` 的子进程用例：`make check` 已覆盖该套件。
+- 语料测试原先只检查 `wire_path` 里没有 `http`，等于没检查；改为逐行扫描 URL 是否带
+  key/token/secret/auth 片段，以及整行是否出现密钥或鉴权头字样。
+- 符号使用面分析未发现其他死代码；`crates/` 未改动；未新增或删除仓库文档。
 
 ## 未决阻塞与下一安全动作
 

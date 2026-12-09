@@ -26,8 +26,6 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .live_shadow_runner import decode_aero_factory_fee_pips, decode_slipstream_fee_pips
 from .pool_graph import PoolKind
 
-# Parts per million over basis points: 30 bps is 3_000 pips.
-PIPS_PER_BPS = 100
 FeeSource = Literal[
     "pool_fee_uint24",
     "factory_get_fee_bps",
