@@ -80,6 +80,7 @@
 
 ## 证据导航
 
+- 12 月 9 日，按 owner 批准把 Python 依赖升到最新稳定版本：`filelock 4.2.12 → 4.4.1` 消除 `pip_audit` 报的 30 个漏洞，安全下限同步提到 `>=4.3.0`；`pip_audit` 改为按锁文件解析所用的索引审计，避免本机镜像滞后造成的误报。`make security-check` 退出 0。全程离线，USD 0。[依赖升级](verification/DEPENDENCY_UPGRADE_20261209.md)
 - 12 月 9 日，把多链块级 shadow 的费率来源、候选漏斗与拓扑/经济分离迁入受门禁的 `src` 模块，并建立研究台可复算层（试验账本、类型化输入清单、评审包与校验）。费率来源改为显式声明，声明了动态来源却缺调用结果即失败；每类模型误差界留为 `OWNER DECISION`，未注册时筛选返回 `not_estimable`。金额求解器门槛漏报经四项差分测试证明为零（Rust 未改动）。全程离线，未发 RPC、未触碰账本，USD 0。[报价模型与研究台](verification/QUOTE_MODEL_AND_RESEARCH_DESK_20261209.md)
 - 12 月 3 日，修复 Aerodrome V2 的费率单位和 Slipstream 的同块动态费率读取。Base 历史的 Uniswap V3 39 跳原本就精确一致。新样本 4 条路线、12 跳与独立 Quoter 精确一致，最佳整环模拟毛利 0.000947 USDC，低于当时的 L2 gas。Arbitrum 免费历史状态读取受限。全程只读，USD 0。[L2 费率溯源与免费复核](verification/L2_BACKRUN_FEE_RECONCILIATION_20261203.md)
 - 11 月 29 日，Base 候选在出现的同一块哈希上用真实池 `swap` 只读复核：12 次中 11 次逐跳一致，扣掉实测 gas 后为正，下一块全部为负。吃掉价差的交易手续费占毛利 64–95%，其中九成以上是优先费。增量扫描让 856/887 块的首扫先于子头，53 次对账零差异。[同块探针与竞争交易](verification/BASE_SAME_BLOCK_PROBE_20261129.md)

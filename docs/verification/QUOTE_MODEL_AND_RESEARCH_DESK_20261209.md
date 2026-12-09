@@ -97,11 +97,11 @@ Rust 侧未发现缺陷，`crates/` 未改动。变异测试（残差上界换�
 | `bandit -r src scripts -ll` | 0 | 0 Medium / 0 High（202 Low） |
 | `python -m scripts.check_secrets` | 0 | 通过 |
 | `git diff --check` | 0 | 无空白或冲突标记 |
-| `make security-check` | **2** | `pip_audit` 报 `filelock 4.2.12` 的 30 个已知漏洞（修复版本 4.3.0） |
+| `make security-check` | **2**（当时） | `pip_audit` 报 `filelock 4.2.12` 的 30 个已知漏洞（修复版本 4.3.0） |
 
-`make security-check` 的失败与本轮改动无关：本轮未改动 `pyproject.toml`、`uv.lock` 或
-`requirements*.lock`，该依赖为锁定的开发依赖。make 在 `pip_audit` 处停止，因此 bandit 与
-secret gate 单独执行并记录在上表。
+`make security-check` 当时的失败与本轮改动无关：本轮未改动依赖或锁文件，该依赖为锁定的开发依赖。
+make 在 `pip_audit` 处停止，因此 bandit 与 secret gate 单独执行并记录在上表。该阻塞已由随后的
+[依赖升级](DEPENDENCY_UPGRADE_20261209.md)解决，`make security-check` 现为退出 0。
 
 ## 交付后的自查与修正
 

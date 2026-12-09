@@ -55,7 +55,10 @@ run-server:
 	$(PYTHON) scripts/run_server.py --config configs/server.local.toml
 
 security-check:
-	$(PYTHON) -m pip_audit --require-hashes -r requirements-dev.lock
+	# Audit against the index the lock was resolved from. A developer's pip mirror can lag a
+	# release and fail this gate on a version PyPI already serves, which is not a finding.
+	$(PYTHON) -m pip_audit --require-hashes --index-url https://pypi.org/simple \
+		-r requirements-dev.lock
 	$(PYTHON) -m bandit -r src scripts -ll
 	$(PYTHON) -m scripts.check_secrets
 

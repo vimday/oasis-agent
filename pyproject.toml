@@ -30,8 +30,9 @@ dev = [
     "bandit>=1.9.4",
     "detect-secrets==1.5.0",
     "pip-audit>=2.10.1",
-    # Security floors: CVE-2026-112907 (filelock), GHSA-xmj3-9gf7-h52w (setuptools).
-    "filelock>=4.2.1",
+    # Security floors: the 2026-12 filelock advisories are fixed in 4.3.0 (CVE-2026-112907 and
+    # the batch pip-audit reported against 4.2.12), GHSA-xmj3-9gf7-h52w (setuptools).
+    "filelock>=4.3.0",
     "slither-analyzer>=0.10",
     "setuptools>=84.1.0",
     "wheel>=0.46",
@@ -51,11 +52,9 @@ where = ["src"]
 testpaths = ["tests"]
 addopts = "-q"
 filterwarnings = [
-    # starlette's TestClient still routes through httpx; the httpx2 migration
-    # warning is noise for these tests.
+    # fastapi's testclient imports starlette's TestClient, which warns about httpx2 at import
+    # time; the tests themselves do not depend on which client the shim uses.
     "ignore:Using `httpx` with `starlette.testclient` is deprecated",
-    # starlette 1.x internal anyio alias deprecation.
-    "ignore:The anyio.abc.BlockingPortal alias is deprecated",
 ]
 
 [tool.ruff]
