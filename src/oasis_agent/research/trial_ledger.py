@@ -40,6 +40,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from pydantic_core import PydanticCustomError
 
 from ..models.common import canonical_json, sha256_hex
+from .statistics import (
+    StatsEvidenceInput,
+    deflated_sharpe_ratio,
+    paired_cluster_ci,
+    probability_of_backtest_overfitting,
+    stats_input_digest,
+)
 
 Record = dict[str, Any]
 TRIAL_LEDGER_SCHEMA = "oasis.trial-ledger.v1"
@@ -381,14 +388,25 @@ def append_trial(path: Path, record: TrialRecord) -> TrialEntry:
 
 
 def multiple_testing_gate(
-    ledger: VerifiedLedger, *, minimum_independent_holdout_windows: int | None
+    ledger: VerifiedLedger,
+    *,
+    minimum_independent_holdout_windows: int | None,
+    stats_input: StatsEvidenceInput | None = None,
 ) -> Record:
-    """Refuse to compute Deflated Sharpe Ratio or probability of backtest overfitting.
+    """Evaluate the cross-experiment multiple-testing gate against the verified ledger.
 
     The gate counts the independent final-holdout windows the ledger declares and compares
-    them with a pre-registered minimum. An unset minimum is an `OWNER DECISION` and stays
-    unset; a shortfall is refused; and neither estimator is implemented here, so the
-    answer is always `not_estimable` with its reasons, never a fabricated number.
+    them with a pre-registered minimum supplied by the caller. An unset minimum stays unset
+    (``OWNER DECISION``), and a shortfall forces ``not_estimable``.
+
+    When ``stats_input`` is omitted, no return series or strategy matrix is available from
+    the ledger alone, so the gate answers ``not_estimable`` with ``estimator_not_implemented``
+    and never fabricates a number. When a validated ``StatsEvidenceInput`` is supplied, the
+    deterministic DSR, CSCV PBO, and optional paired cluster CI estimators are evaluated;
+    the gate still refuses any under-reported ``n_trials`` (below ``ledger.trials_total``)
+    and returns ``not_estimable`` unless every prerequisite and estimator succeeds. Even an
+    ``estimated`` gate always carries ``execution_eligible: false`` and
+    ``edge_claim: "not_supported"``.
     """
     minimum = minimum_independent_holdout_windows
     if minimum is not None and (type(minimum) is not int or minimum < 1):
@@ -401,12 +419,81 @@ def multiple_testing_gate(
         reasons.append(GATE_REASONS[0])
     elif windows < minimum:
         reasons.append(GATE_REASONS[1])
-    reasons.append(GATE_REASONS[2])
-    document: Record = {
+
+    if stats_input is None:
+        reasons.append(GATE_REASONS[2])
+        document: Record = {
+            "schema": GATE_SCHEMA,
+            "execution_eligible": False,
+            "status": "not_estimable",
+            "ledger_head_sha256": ledger.head_sha256,
+            "trials_total": len(ledger.entries),
+            "trials_by_class": {name: counts.get(name, 0) for name in TRIAL_CLASSES},
+            "final_holdout_trials": len(holdouts),
+            "independent_final_holdout_windows": windows,
+            "independent_windows_basis": "sum_of_declared_windows_not_verified_distinct",
+            "preregistered_minimum_independent_holdout_windows": minimum,
+            "preregistered_minimum_status": (
+                "owner_decision_unset" if minimum is None else "caller_supplied"
+            ),
+            "deflated_sharpe_ratio": None,
+            "probability_of_backtest_overfitting": None,
+            "estimators": "not_implemented",
+            "reasons": reasons,
+            "limits": {
+                "economic_thresholds": "OWNER DECISION",
+                "edge_claim": "not_supported",
+                "promotion": "not_claimed",
+            },
+        }
+        document["gate_sha256"] = sha256_hex(canonical_json(document))
+        return document
+
+    if not isinstance(stats_input, StatsEvidenceInput):
+        raise TrialLedgerRefused("stats_input_malformed")
+    if stats_input.n_trials < len(ledger.entries):
+        raise TrialLedgerRefused("stats_n_trials_below_ledger_total")
+    if (
+        stats_input.ledger_head_sha256 is not None
+        and stats_input.ledger_head_sha256 != ledger.head_sha256
+    ):
+        raise TrialLedgerRefused("stats_ledger_head_mismatch")
+
+    dsr_doc = deflated_sharpe_ratio(
+        stats_input.returns_bps,
+        n_trials=stats_input.n_trials,
+        trial_sharpes_milli=stats_input.trial_sharpes_milli,
+        min_observations=stats_input.min_observations,
+        benchmark_sharpe_milli=stats_input.benchmark_sharpe_milli,
+    )
+    pbo_doc = probability_of_backtest_overfitting(
+        stats_input.strategy_matrix_bps,
+        partitions=stats_input.cscv_partitions,
+    )
+    ci_doc: Record | None = None
+    if stats_input.paired_clusters is not None:
+        ci_doc = paired_cluster_ci(
+            stats_input.paired_clusters,
+            min_clusters=stats_input.min_clusters,
+            confidence_bps=stats_input.confidence_bps,
+            bootstrap_resamples=stats_input.bootstrap_resamples,
+            seed=stats_input.bootstrap_seed,
+        )
+
+    if dsr_doc["status"] != "estimated":
+        reasons.extend(f"dsr:{reason}" for reason in dsr_doc["reasons"])
+    if pbo_doc["status"] != "estimated":
+        reasons.extend(f"pbo:{reason}" for reason in pbo_doc["reasons"])
+    if ci_doc is not None and ci_doc["status"] != "estimated":
+        reasons.extend(f"cluster_ci:{reason}" for reason in ci_doc["reasons"])
+
+    estimated = not reasons
+    document = {
         "schema": GATE_SCHEMA,
         "execution_eligible": False,
-        "status": "not_estimable",
+        "status": "estimated" if estimated else "not_estimable",
         "ledger_head_sha256": ledger.head_sha256,
+        "stats_input_sha256": stats_input_digest(stats_input),
         "trials_total": len(ledger.entries),
         "trials_by_class": {name: counts.get(name, 0) for name in TRIAL_CLASSES},
         "final_holdout_trials": len(holdouts),
@@ -416,9 +503,10 @@ def multiple_testing_gate(
         "preregistered_minimum_status": (
             "owner_decision_unset" if minimum is None else "caller_supplied"
         ),
-        "deflated_sharpe_ratio": None,
-        "probability_of_backtest_overfitting": None,
-        "estimators": "not_implemented",
+        "deflated_sharpe_ratio": dsr_doc if estimated else None,
+        "probability_of_backtest_overfitting": pbo_doc if estimated else None,
+        "paired_cluster_ci": ci_doc if estimated else None,
+        "estimators": "deterministic_dsr_pbo_cluster_ci",
         "reasons": reasons,
         "limits": {
             "economic_thresholds": "OWNER DECISION",

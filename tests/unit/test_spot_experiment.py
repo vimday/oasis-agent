@@ -25,10 +25,13 @@ from oasis_agent.launch.outcomes import HORIZONS, MAX_LATENESS_SECONDS
 from oasis_agent.launch.spot_agent import AgentConfig, decision_policy
 from oasis_agent.launch.spot_capture import replay_session
 from oasis_agent.launch.spot_experiment import (
+    GMGN_COMPARATOR,
     HORIZON,
     ExperimentRefused,
     baseline,
+    baseline_without_gmgn,
     run_experiment,
+    summarize_executable_book,
 )
 
 from .test_spot_agent import NOW, TOKEN, FakeCli, hot_row
@@ -357,3 +360,126 @@ def test_cli_runs_offline_and_refuses_a_prefix(
     prefix = json.loads((tmp_path / "prefix.json").read_bytes())
     assert prefix["manifest"]["inputs"]["session_complete"] is False
     assert HORIZONS[1] == HORIZON
+
+
+def test_executable_book_accounts_costs_exits_and_stress_to_zero() -> None:
+    records = [
+        {
+            "kind": "skip_entry",
+            "at": NOW + 10,
+            "token": QUIET,
+            "reason": "round_trip_too_expensive",
+            "round_trip_cost_bps": 650,
+        },
+        {
+            "kind": "paper_buy",
+            "at": NOW + 20,
+            "token": TOKEN,
+            "cost_usd_micros": 100_000_000,
+            "immediate_exit_usd_micros": 98_000_000,
+            "round_trip_cost_bps": 200,
+        },
+        {
+            "kind": "mark_missed",
+            "at": NOW + 100,
+            "token": TOKEN,
+            "reason": "exit_quote_unavailable",
+            "missed_marks": 1,
+        },
+        {
+            "kind": "paper_sell",
+            "at": NOW + 200,
+            "token": TOKEN,
+            "reason": "take_profit",
+            "proceeds_usd_micros": 110_000_000,
+            "pnl_usd_micros": 10_000_000,
+        },
+        # Second token opened and still open at label_cutoff
+        {
+            "kind": "paper_buy",
+            "at": NOW + 300,
+            "token": EXITING,
+            "cost_usd_micros": 50_000_000,
+            "immediate_exit_usd_micros": 49_000_000,
+            "round_trip_cost_bps": 200,
+        },
+        {
+            "kind": "hold",
+            "at": NOW + 400,
+            "token": EXITING,
+            "value_usd_micros": 48_000_000,
+        },
+    ]
+    book = summarize_executable_book(records, start=NOW, end=END, label_cutoff=CUTOFF)
+    assert book["execution_eligible"] is False
+    assert book["funnel"]["skip_entries_by_reason"] == {"round_trip_too_expensive": 1}
+    assert book["funnel"]["skipped_expensive_round_trip_bps_max"] == 650
+    assert book["funnel"]["paper_buys"] == 2
+    assert book["funnel"]["closed_trades"] == 1
+    assert book["funnel"]["open_at_cutoff"] == 1
+    assert book["funnel"]["exit_reasons"] == {"take_profit": 1}
+    assert book["costs_and_pnl_usd_micros"]["implied_round_trip_friction"] == 3_000_000
+    assert book["costs_and_pnl_usd_micros"]["realized_pnl"] == 10_000_000
+    assert book["costs_and_pnl_usd_micros"]["unrealized_pnl_at_cutoff"] == -2_000_000
+    assert book["exit_quote_gaps"] == {
+        "mark_missed_events": 1,
+        "halt_review_events": 0,
+        "tokens_with_missed_marks": 1,
+    }
+    # Stressing open position ($50) to zero -> 10M - 50M = -40M
+    assert book["stress_scenarios_usd_micros"]["open_positions_stressed_to_zero_pnl"] == -40_000_000
+    # Stressing both open ($50) and missed-mark closed trade ($100 cost, $10 pnl) to zero -> -150M
+    assert (
+        book["stress_scenarios_usd_micros"]["open_and_missed_mark_positions_stressed_to_zero_pnl"]
+        == -150_000_000
+    )
+
+
+def test_gmgn_ablation_identifies_flips_blocked_by_provider_disagreement(tmp_path: Path) -> None:
+    replay = frozen(tmp_path)
+    # Build a synthetic assessment record where GMGN flagged a liquidity disagreement on TOKEN.
+    base_assessments = [r for r in replay["records"] if r.get("kind") == "assessment"]
+    token_rec = next(r for r in base_assessments if r["token"] == TOKEN)
+    disagreed_market = replace(
+        market_from_json(token_rec["market"]),
+        gmgn_listed=True,
+        provider_disagreement=("liquidity",),
+    )
+    disagreed_assess = assess(disagreed_market, POLICY)
+    assert disagreed_assess.action == "skip"
+    without_assess = baseline_without_gmgn(disagreed_market, POLICY)
+    assert without_assess.action == "flip"
+
+    modified_record = {
+        **token_rec,
+        "market": market_to_json(disagreed_market),
+        "action": disagreed_assess.action,
+        "score_bps": disagreed_assess.score_bps,
+        "reasons": list(disagreed_assess.reasons),
+        "label_registration": "registered",
+    }
+    outcome = {
+        "kind": "outcome",
+        "token": TOKEN,
+        "assessed_at": disagreed_market.observed_at,
+        "action": disagreed_assess.action,
+        "score_bps": disagreed_assess.score_bps,
+        "horizon_seconds": HORIZON,
+        "status": "observed",
+        "observed_at": disagreed_market.observed_at + HORIZON,
+        "forward_return_bps": -2_500,
+    }
+    report = experiment([modified_record, outcome])
+    ablation = report["gmgn_ablation"]
+    assert ablation["comparator"] == GMGN_COMPARATOR
+    assert ablation["execution_eligible"] is False
+    assert ablation["gmgn_coverage"] == {
+        "primary_samples": 1,
+        "gmgn_listed": 1,
+        "gmgn_unavailable": 0,
+        "disagreement_samples": 1,
+        "disagreements_by_field": {"liquidity": 1},
+    }
+    assert ablation["blocked_by_gmgn_flip_count"] == 1
+    assert ablation["agreement_matrix"] == {"skip->flip": 1}
+    assert ablation["groups"]["blocked_by_gmgn_flip"]["forward_return_bps"]["median_bps"] == -2_500

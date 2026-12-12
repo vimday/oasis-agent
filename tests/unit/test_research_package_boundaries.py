@@ -35,7 +35,18 @@ from oasis_agent.launch.spot_plan import (
     validate_plan,
 )
 from oasis_agent.models.common import canonical_json, sha256_hex
-from oasis_agent.research import input_manifest, plan_registry, review_package, trial_ledger
+from oasis_agent.research import (
+    desk as research_desk,
+)
+from oasis_agent.research import (
+    input_manifest,
+    plan_registry,
+    review_package,
+    trial_ledger,
+)
+from oasis_agent.research import (
+    statistics as research_statistics,
+)
 
 from .test_research_review_package import build, build_argv, manifest_data, workspace, write_inputs
 from .test_research_trial_ledger import record
@@ -122,12 +133,14 @@ def test_no_research_module_imports_an_execution_or_signing_path() -> None:
     modules = _modules()
     graph = _graph(modules)
     seeds = sorted(name for name in modules if name.startswith(RESEARCH_PACKAGE))
-    # The package itself and its four modules; a missing module would hide a check.
+    # The package itself and its six modules; a missing module would hide a check.
     assert seeds == [
         "oasis_agent.research",
+        "oasis_agent.research.desk",
         "oasis_agent.research.input_manifest",
         "oasis_agent.research.plan_registry",
         "oasis_agent.research.review_package",
+        "oasis_agent.research.statistics",
         "oasis_agent.research.trial_ledger",
     ]
     closure = _closure(graph, seeds)
@@ -184,6 +197,38 @@ def test_every_serialized_artifact_carries_execution_eligible_false(
     )
     assert verify_cli.main() == 0
     assert json.loads(record_path.read_bytes())["execution_eligible"] is False
+    # Desk snapshot and detail also carry execution_eligible: False.
+    desk_view = tmp_path / "desk-view"
+    (desk_view / research_desk.PACKAGES_DIRNAME).mkdir(parents=True)
+    (desk_view / research_desk.PACKAGES_DIRNAME / "pkg-001.json").write_bytes(
+        package_path.read_bytes()
+    )
+    snap = research_desk.load_desk_snapshot(desk_view, raw_root=desk, code_root=desk)
+    assert snap["execution_eligible"] is False
+    assert all(row["execution_eligible"] is False for row in snap["packages"])
+    detail = research_desk.load_desk_package_detail(
+        desk_view, "pkg-001", raw_root=desk, code_root=desk
+    )
+    assert detail["execution_eligible"] is False
+    # Statistical estimator outputs carry execution_eligible: False and edge_claim: not_supported.
+    dsr_doc = research_statistics.deflated_sharpe_ratio(
+        [10, 20, -5, 15], n_trials=1, min_observations=4
+    )
+    pbo_doc = research_statistics.probability_of_backtest_overfitting(
+        [[10, 20, 30, 40, 15, 25, 35, 45], [-10, -5, 0, 5, -15, -10, -5, 0]], partitions=4
+    )
+    ci_doc = research_statistics.paired_cluster_ci(
+        [
+            {"cluster_id": "c1", "strategy_bps": 20, "baseline_bps": 0},
+            {"cluster_id": "c2", "strategy_bps": 30, "baseline_bps": 10},
+        ],
+        min_clusters=2,
+        bootstrap_resamples=200,
+        seed=1,
+    )
+    for stat_doc in (dsr_doc, pbo_doc, ci_doc):
+        assert stat_doc["execution_eligible"] is False
+        assert stat_doc["edge_claim"] == "not_supported"
 
 
 def test_spot_plan_semantics_are_unchanged_and_the_registry_refuses_a_second_binding(
@@ -258,6 +303,7 @@ def test_the_layer_declares_execution_eligible_only_as_the_literal_false() -> No
         input_manifest.ResearchInputManifest,
         plan_registry.PlanRegistryEntry,
         review_package.ReviewPackage,
+        research_statistics.StatsEvidenceInput,
     ]
     for model in models:
         field = model.model_fields["execution_eligible"]

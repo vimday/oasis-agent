@@ -7,6 +7,8 @@ retain responsibility for enforcing their own capabilities.
 CONSOLE_VIEWS: dict[str, str] = {
     "/api/v1/research/token-score": "research",
     "/api/v1/research/batch-score": "research",
+    "/api/v1/research/desk": "research",
+    "/api/v1/research/desk/packages/{package_id}": "research",
     "/api/v1/meta": "system",
     "/api/v1/metrics": "system",
     "/api/v1/health": "system",

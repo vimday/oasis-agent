@@ -57,6 +57,21 @@
     </section>
   </div>
   <div id="tab-research" role="tabpanel" aria-labelledby="tab-btn-research" class="tab">
+    <section class="card" aria-labelledby="research-desk-title">
+      <div class="section-heading">
+        <h2 id="research-desk-title">研究台只读核验（试验账本 / 计划注册 / 评审包）</h2>
+        <button type="button" class="action" data-action="refresh-research-desk">刷新研究台</button>
+      </div>
+      <p class="muted">此处只读重算本地研究台的哈希链与评审包摘要，不包含任何交易、签名、广播或晋级权限（execution_eligible 恒为 false）。</p>
+      <p id="research-desk-status" role="status" aria-live="polite">正在读取研究台状态…</p>
+      <div id="research-desk-stats" class="stats"></div>
+      <p id="research-desk-gate" class="muted" role="status"></p>
+      <p id="research-desk-conflicts" class="muted" role="status"></p>
+      <h3>评审包核验</h3>
+      <div class="table-wrap"><table id="research-desk-packages" aria-label="Research review packages"></table></div>
+      <h3>试验账本</h3>
+      <div class="table-wrap"><table id="research-desk-trials" aria-label="Research trial ledger"></table></div>
+    </section>
     <section class="card"><h2>代币评分研究</h2>
       <p>导入候选与研究策略，查看热度、买方比例、深度、持仓分散和估值分项，以及安全否决原因和退出提案。这里不会获取实时行情或下单。</p>
       <p class="muted">输入是未经原始证据认证的归一化数据。示例文件为合成数据，评分不代表盈利概率。请勿上传密钥、凭据或 .env 文件。</p>

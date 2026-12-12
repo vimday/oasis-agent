@@ -14,6 +14,9 @@ A zero-positive window leaves every rate that depends on positives unmeasurable;
 as ``not_estimable`` rather than as zero.
 """
 
+import json
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -132,6 +135,73 @@ def screen(
         venue=venue,
         model_gross=model_gross,
         error_bound_pips=entry.error_bound_pips,
+        lower_gross=lower_gross,
+        full_cost=full_cost,
+        reason=(
+            "conservative gross covers the full cost"
+            if positive
+            else "conservative gross does not cover the full cost"
+        ),
+    )
+
+
+def load_error_table(path: Path) -> ModelErrorTable:
+    """Load and strictly validate one registered model-error table JSON file."""
+    return ModelErrorTable.model_validate(json.loads(path.read_bytes()))
+
+
+def screen_route(
+    table: ModelErrorTable,
+    venues: Sequence[str],
+    model_gross: int,
+    full_cost: int,
+) -> ScreeningDecision:
+    """Screen a multi-hop route conservatively across every hop's venue class.
+
+    For one hop this matches :func:`screen` identically. Across multiple hops, the route
+    stays ``not_estimable`` if any hop's venue is unregistered or lacks an owner-registered
+    bound; when every hop is bounded, the conservative combined allowance is the additive
+    upper bound ``min(PIPS, sum(error_bound_pips))``.
+    """
+    if type(model_gross) is not int or type(full_cost) is not int:
+        raise TypeError("model_gross and full_cost must be integers in base units")
+    if model_gross < 0 or full_cost < 0:
+        raise ValueError("model_gross and full_cost must be non-negative")
+    if not venues:
+        raise ValueError("a route needs at least one venue")
+    label = "+".join(venues)
+    total_bound = 0
+    for venue in venues:
+        entry = table.classes.get(venue)
+        if entry is None:
+            return ScreeningDecision(
+                status="not_estimable",
+                venue=label,
+                model_gross=model_gross,
+                error_bound_pips=None,
+                lower_gross=None,
+                full_cost=full_cost,
+                reason=f"no registered error class for venue {venue}",
+            )
+        if entry.error_bound_pips is None:
+            return ScreeningDecision(
+                status="not_estimable",
+                venue=label,
+                model_gross=model_gross,
+                error_bound_pips=None,
+                lower_gross=None,
+                full_cost=full_cost,
+                reason=f"no registered error bound for {venue}: {entry.error_bound_status}",
+            )
+        total_bound += entry.error_bound_pips
+    combined = min(PIPS, total_bound)
+    lower_gross = model_gross * (PIPS - combined) // PIPS
+    positive = lower_gross - full_cost > 0
+    return ScreeningDecision(
+        status="positive" if positive else "rejected",
+        venue=label,
+        model_gross=model_gross,
+        error_bound_pips=combined,
         lower_gross=lower_gross,
         full_cost=full_cost,
         reason=(

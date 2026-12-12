@@ -11,7 +11,9 @@ from oasis_agent.fastpath.quote_error import (
     ModelErrorTable,
     ScreeningDecision,
     VenueErrorClass,
+    load_error_table,
     screen,
+    screen_route,
     summarize,
 )
 from oasis_agent.models.common import canonical_json, sha256_hex
@@ -219,3 +221,31 @@ def test_the_committed_table_parses_as_the_registered_model(table_payload) -> No
     assert set(table.classes) == set(table_payload["classes"])
     assert all(not entry.bounded for entry in table.classes.values())
     assert isinstance(screen(table, "aerodrome_cl", 10, 1), ScreeningDecision)
+
+
+def test_screen_route_matches_single_hop_and_compounds_conservatively(table_payload) -> None:
+    # Unbounded committed table stays not_estimable across multi-hop routes.
+    unbounded = load_error_table(TABLE)
+    decision = screen_route(unbounded, ["uniswap_v3", "aerodrome_cl"], 10_000, 10)
+    assert decision.status == "not_estimable"
+    assert decision.lower_gross is None
+
+    # Register explicit test bounds on two venues: single-hop equals screen(), multi-hop adds.
+    payload = json.loads(json.dumps(table_payload))
+    payload["classes"]["uniswap_v3"]["error_bound_pips"] = 10_000  # 1%
+    payload["classes"]["aerodrome_v2"]["error_bound_pips"] = 20_000  # 2%
+    bounded = ModelErrorTable(**payload)
+    assert screen_route(bounded, ["uniswap_v3"], 10_000, 100) == screen(
+        bounded, "uniswap_v3", 10_000, 100
+    )
+    two_hop = screen_route(bounded, ["uniswap_v3", "aerodrome_v2"], 10_000, 9_700)
+    assert two_hop.error_bound_pips == 30_000
+    assert two_hop.lower_gross == 9_700
+    assert two_hop.status == "rejected"
+    two_hop_ok = screen_route(bounded, ["uniswap_v3", "aerodrome_v2"], 10_000, 9_699)
+    assert two_hop_ok.status == "positive"
+
+    # Unregistered venue stays not_estimable instead of crashing or assuming zero error.
+    unknown = screen_route(bounded, ["uniswap_v3", "camelot_v2"], 10_000, 1)
+    assert unknown.status == "not_estimable"
+    assert "camelot_v2" in unknown.reason

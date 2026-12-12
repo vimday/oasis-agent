@@ -1,6 +1,6 @@
 # 当前实现与验证边界
 
-更新：2026-12-09。这里记录已实现能力、已验证结果和待解决问题。发布资格以具体代码、
+更新：2026-12-12。这里记录已实现能力、已验证结果和待解决问题。发布资格以具体代码、
 配置、当前证据和授权为准。历史验收记录适用于其原始范围。
 
 ## 当前工作
@@ -10,7 +10,7 @@
 | Base ETH/USDC v4 LP canary | 本机 Docker 一键有界入口，独立策略与签名服务，1–3 轮上限，完整配置范围内的 NAV、双源模拟、收据对账、双 STOP 恢复及只读仪表盘 | 已记录两轮真实持有验收。签名路径自 2026-11-29 起停用：owner 把钱包 `0xE653…e97d` 改为多用途，测试交易已把 Base nonce 推进到超出金丝雀结算日志，签名服务会拒绝启动。LP 头寸 3183370 仍在该钱包中。恢复需要先补登这些外部交易，并另行授权。 |
 | Base 自主现货 | OKX 热榜、信号、风险与报价，GMGN 可选交叉检查，FOMO 提名接口，回调入场及止损、止盈、跟踪和时间退出的纸面账簿，输入回放及历史收据复核 | 影子模式。原 OKX 组单与广播路径已移除。FOMO 未接入已授权数据。独立 NAV 与风险、交易绑定、双源模拟和结算闭环仍是发布前置条件。 |
 | Robinhood v4 LP | 固定区块头寸和报价验证、费用与库存特征、范围决策、现金归因、v4 合约生命周期与原子执行器 | Phase 1 经济研究基准。PONS/USDG 的外部 LP 权限、目标池真实路由与样本外净超额收益仍需证明。 |
-| 证据、账本和控制台 | 区块绑定、原始 RPC 回放、SQLite 请求预算和持久风险状态、只读财务状态和受鉴权的观察任务 | 控制台无法授权交易。日志匹配、显示估值和链上资金对账分别呈现，缺失证据保持未知。 |
+| 证据、账本和控制台 | 区块绑定、原始 RPC 回放、SQLite 请求预算和持久风险状态、只读财务状态、研究台只读核验视图（`/api/v1/research/desk` 与评审包原文）和受鉴权的观察任务 | 控制台无法授权交易。日志匹配、显示估值、研究台哈希核验和链上资金对账分别呈现，缺失证据保持未知。 |
 | 同链闭环套利 | 固定块末报价、真实收据与块末整笔调用离线复核、V4 新池发现与事件触发的定向报价回放 | Elysium 两块全部 50 笔交易与收据通过[根承诺核验](verification/ELYSIUM_NITRO_COMMITMENTS_20261114.md)，单源块末调用见[案例](verification/ELYSIUM_CYCLE_RESEARCH_20261111.md)。赢家精确 prestate、真实前瞻报价和结算仍缺。 |
 | Metric 事件型套利研究 | 有界公开 metadata/depth 采集、哈希绑定的离线回放、整数深度与双池闭环筛选 | 单提供者估算，不是链上报价或执行准入。本轮真实两池六个候选因空深度全部拒绝；成本和资本保持未知。见[本轮验证](verification/METRIC_RESEARCH_20261114.md)和[下一阶段目标](strategies/METRIC_EVENT_RESEARCH.md)。 |
 | 多链发现与借贷压力研究 | 按 chain ID 隔离的 Metric 目录；合成抵押/借款循环、HF、cap、深度、利息与先偿还再撤款核算 | Ethereum/Robinhood 目录有响应；Base/Elysium 公开 API 报未知 chain ID，各采集保留为失败。没有部署/收益证明；Binance 事件已纠错。见[后续验证](verification/MULTICHAIN_LENDING_20261114.md)。 |
@@ -80,6 +80,7 @@
 
 ## 证据导航
 
+- 12 月 12 日，完成研究台端到端升级与三项后续升级闭环：（1）新增策略无关只读研究台与原子记账层（`research/desk.py`、`bind_research_plan.py`、`record_trial.py`），将 `quote_error.screen_route` 与 `block_snapshot.SnapshotChain` 接入 `multichain_shadow.py`，将预注册现货采集（`spot_research_package.py`）与 Base 保留报价审计（`shadow_review_package.py`、`run_research_desk_iteration1.py`）接入评审包、计划注册与试验账本，并在控制台新增只读 `/api/v1/research/desk` 与 `research-desk.js` 视图；（2）完成 Base 块 `69254495` 双源免费只读精确度标定（43 次免费 HTTP 200，USD 0，离线 wire 复算：`aerodrome_cl` 12/12 双源 `fee()` 核实、覆盖内 35/35 逐 wei 零误差含 27 笔跨 tick，`uniswap_v3` 45/45 零误差，`aerodrome_v2` 24/24 零误差；16 笔浅池受有界窗口 `truncated_ticks` 限制诚实报 `model_failed`，`error_bound_pips` 保持 `OWNER DECISION`）；（3）升级 `spot_experiment.py` 增加可执行入/退报价账本、缺失退出归零压力情景与 GMGN 分歧消融对照并接入现货评审包；（4）新增 `research/statistics.py` 实现全整数确定性 `paired_cluster_ci`、Deflated Sharpe Ratio（DSR）与精确 CSCV 回测过拟合概率（PBO）并接入 `multiple_testing_gate`、`check_trial_ledger.py --stats-input`、`desk.py` 与控制台（低报 `n_trials` 或未注册门槛均 fail-closed）。全量门禁通过（`pytest` 7,126 passed + 138 subtests、10 前端模块、132 合约、32 Rust、`security-check`、`contract-security-check`、`profit-deployment-check` 全退出 0）。USD 0，`execution_eligible: false`。[研究台与全链升级核验](verification/RESEARCH_DESK_ITERATION1_20261212.md)
 - 12 月 9 日，按 owner 批准把 Python 依赖升到最新稳定版本：`filelock 4.2.12 → 4.4.1` 消除 `pip_audit` 报的 30 个漏洞，安全下限同步提到 `>=4.3.0`；`pip_audit` 改为按锁文件解析所用的索引审计，避免本机镜像滞后造成的误报。`make security-check` 退出 0。全程离线，USD 0。[依赖升级](verification/DEPENDENCY_UPGRADE_20261209.md)
 - 12 月 9 日，把多链块级 shadow 的费率来源、候选漏斗与拓扑/经济分离迁入受门禁的 `src` 模块，并建立研究台可复算层（试验账本、类型化输入清单、评审包与校验）。费率来源改为显式声明，声明了动态来源却缺调用结果即失败；每类模型误差界留为 `OWNER DECISION`，未注册时筛选返回 `not_estimable`。金额求解器门槛漏报经四项差分测试证明为零（Rust 未改动）。全程离线，未发 RPC、未触碰账本，USD 0。[报价模型与研究台](verification/QUOTE_MODEL_AND_RESEARCH_DESK_20261209.md)
 - 12 月 3 日，修复 Aerodrome V2 的费率单位和 Slipstream 的同块动态费率读取。Base 历史的 Uniswap V3 39 跳原本就精确一致。新样本 4 条路线、12 跳与独立 Quoter 精确一致，最佳整环模拟毛利 0.000947 USDC，低于当时的 L2 gas。Arbitrum 免费历史状态读取受限。全程只读，USD 0。[L2 费率溯源与免费复核](verification/L2_BACKRUN_FEE_RECONCILIATION_20261203.md)

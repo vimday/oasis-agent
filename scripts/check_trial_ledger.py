@@ -26,6 +26,7 @@ import sys
 from pathlib import Path
 
 from oasis_agent.models.common import canonical_json
+from oasis_agent.research.statistics import StatisticsRefused, read_stats_input
 from oasis_agent.research.trial_ledger import (
     ChainRefused,
     TrialLedgerRefused,
@@ -46,16 +47,24 @@ def main() -> int:
         help="pre-registered minimum of independent final-holdout windows; unset is an "
         "OWNER DECISION and stays unset",
     )
+    parser.add_argument(
+        "--stats-input",
+        type=Path,
+        default=None,
+        help="optional oasis.multiple-testing-stats-input.v1 JSON file for DSR/PBO/cluster CI",
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.out.resolve().is_relative_to(args.ledger.resolve().parent):
         parser.error("--out must be outside the ledger directory (it holds original evidence)")
     try:
+        stats_input = None if args.stats_input is None else read_stats_input(args.stats_input)
         document = multiple_testing_gate(
             read_ledger(args.ledger),
             minimum_independent_holdout_windows=args.minimum_independent_holdout_windows,
+            stats_input=stats_input,
         )
-    except (ChainRefused, TrialLedgerRefused) as refused:
+    except (ChainRefused, TrialLedgerRefused, StatisticsRefused) as refused:
         print(f"trial ledger refused: {refused.category}", file=sys.stderr)
         return REFUSED
     try:
@@ -69,6 +78,7 @@ def main() -> int:
             {
                 "gate_sha256": document["gate_sha256"],
                 "status": document["status"],
+                "estimators": document["estimators"],
                 "reasons": document["reasons"],
                 "trials_total": document["trials_total"],
                 "independent_final_holdout_windows": document["independent_final_holdout_windows"],

@@ -1,8 +1,11 @@
 """The candidate funnel and the topology/economics split of the multichain block shadow."""
 
+from pathlib import Path
+
 import pytest
 
 from oasis_agent.fastpath import multichain_shadow as scanner
+from oasis_agent.fastpath.block_snapshot import SnapshotCoverage
 from oasis_agent.fastpath.pool_graph import (
     CycleCandidate,
     CycleHop,
@@ -11,6 +14,7 @@ from oasis_agent.fastpath.pool_graph import (
     PoolKind,
     PoolNode,
 )
+from oasis_agent.fastpath.quote_error import ModelErrorTable, load_error_table
 
 CHAIN = scanner.CHAINS["base"]
 NATIVE = CHAIN.native
@@ -64,7 +68,14 @@ def _residual(base_token: str, upper: int) -> CycleSizingResidual:
     )
 
 
-def _run(monkeypatch, reports, *, price: int | None, venues: dict[str, str] | None):
+def _run(
+    monkeypatch,
+    reports,
+    *,
+    price: int | None,
+    venues: dict[str, str] | None,
+    error_table: ModelErrorTable | None = None,
+):
     """Scan with one report per anchor; a shorter list repeats its last report."""
     queue = list(reports)
     last: list[CycleScanReport] = []
@@ -77,7 +88,7 @@ def _run(monkeypatch, reports, *, price: int | None, venues: dict[str, str] | No
     monkeypatch.setattr(scanner, "scan_cycles", fake_scan)
     monkeypatch.setattr(scanner, "native_price_in_stable", lambda chain, nodes: price)
     nodes = {POOL_A: _node(POOL_A), POOL_B: _node(POOL_B)}
-    return scanner.scan_outcome(CHAIN, nodes, 0, None, venues=venues)
+    return scanner.scan_outcome(CHAIN, nodes, 0, None, venues=venues, error_table=error_table)
 
 
 def test_every_candidate_carries_a_disposition_and_a_verification_level(monkeypatch) -> None:
@@ -203,3 +214,99 @@ def test_the_retained_scan_entry_point_keeps_its_shape(monkeypatch) -> None:
 
 def test_every_disposition_names_the_path_that_produces_it() -> None:
     assert set(scanner.DISPOSITION_PRODUCERS) == set(scanner.Disposition)
+
+
+def test_scan_outcome_wires_quote_error_screening(monkeypatch) -> None:
+    table_path = (
+        Path(__file__).parents[2] / "docs/verification/fixtures/l2_model_error_bound_20261203.json"
+    )
+    unbounded = load_error_table(table_path)
+    outcome = _run(
+        monkeypatch,
+        [_report((_candidate((POOL_A, POOL_B), 100),)), _report(())],
+        price=PRICE,
+        venues=KNOWN_VENUES,
+        error_table=unbounded,
+    )
+    assert outcome.screening_summary is not None
+    assert outcome.screening_summary.not_estimable == 1
+    assert outcome.screening_summary.timely_rate == "not_estimable"
+    assert outcome.candidates[0]["screening"]["status"] == "not_estimable"
+
+    # With an owner-registered bound, conservative screening separates positive vs rejected.
+    raw = unbounded.model_dump(mode="json")
+    raw["classes"]["aerodrome_v2"]["error_bound_pips"] = 100_000  # 10% per hop -> 20% for 2 hops
+    bounded = ModelErrorTable.model_validate(raw)
+    outcome_bounded = _run(
+        monkeypatch,
+        [_report((_candidate((POOL_A, POOL_B), 100),)), _report(())],
+        price=PRICE,
+        venues=KNOWN_VENUES,
+        error_table=bounded,
+    )
+    # model_gross = 100, combined bound = 200_000 pips (20%) -> lower_gross = 80 > cost 1
+    assert outcome_bounded.candidates[0]["screening"]["status"] == "positive"
+    assert outcome_bounded.candidates[0]["screening"]["lower_gross"] == "80"
+    assert outcome_bounded.screening_summary is not None
+    assert outcome_bounded.screening_summary.positives == 1
+
+
+def test_head_snapshot_tracker_records_gaps_and_supersedes_on_reorg() -> None:
+    tracker = scanner.HeadSnapshotTracker(CHAIN.chain_id, "base_main")
+    cov_ok = SnapshotCoverage(
+        pages_expected=2,
+        pages_read=2,
+        ticks_expected=4,
+        ticks_read=4,
+        fee_read=True,
+        source_conflict=False,
+        note="complete",
+    )
+    cov_trunc = SnapshotCoverage(
+        pages_expected=2,
+        pages_read=2,
+        ticks_expected=20,
+        ticks_read=16,
+        fee_read=True,
+        source_conflict=False,
+        note="truncated",
+    )
+    h10 = "0x" + "10" * 32
+    h11a = "0x" + "11" * 32
+    h11b = "0x" + "1b" * 32
+    root = "0x" + "aa" * 32
+    req = ("a" * 64,)
+    resp = ("b" * 64,)
+
+    _, sup1 = tracker.record_head(
+        head={"number": hex(10), "hash": h10, "parentHash": "0x" + "09" * 32, "stateRoot": root},
+        received_unix_ns=1_000,
+        request_digests=req,
+        response_digests=resp,
+        coverage=cov_ok,
+    )
+    assert sup1 == ()
+
+    _, sup2 = tracker.record_head(
+        head={"number": hex(11), "hash": h11a, "parentHash": h10, "stateRoot": root},
+        received_unix_ns=2_000,
+        request_digests=req,
+        response_digests=resp,
+        coverage=cov_trunc,
+    )
+    assert sup2 == ()
+
+    # Conflicting hash at height 11 triggers reorg detection and supersedes h11a.
+    _, sup3 = tracker.record_head(
+        head={"number": hex(11), "hash": h11b, "parentHash": h10, "stateRoot": root},
+        received_unix_ns=3_000,
+        request_digests=req,
+        response_digests=resp,
+        coverage=cov_ok,
+    )
+    assert [item.block_hash for item in sup3] == [h11a]
+    summary = tracker.summary()
+    assert summary["reorg_count"] == 1
+    assert summary["head_height"] == 11
+    assert summary["head_hash"] == h11b
+    assert summary["snapshot_statuses"] == {"complete": 2, "truncated_ticks": 1}

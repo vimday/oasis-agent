@@ -34,6 +34,9 @@ class ServerDatabaseConfig:
     # settlement.json) checked against `spot_run`'s journal; read-only.
     spot_proof: Path | None = None
     radar_run: Path | None = None
+    # One local Research Desk directory (trial_ledger.jsonl, plan_registry.jsonl,
+    # packages/*.json, optional raw/) verified on every read; strictly read-only.
+    research_desk: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +164,7 @@ _DATABASE_KEYS = frozenset(
         "spot_run",
         "spot_proof",
         "radar_run",
+        "research_desk",
     }
 )
 _RUNNER_KEYS = frozenset({"command", "timeout_seconds", "max_concurrent"})
@@ -231,6 +235,7 @@ def load_server_config(path: Path | None, environ: Mapping[str, str] | None = No
         spot_run=_strict_path(databases_raw.get("spot_run"), "databases.spot_run"),
         spot_proof=_strict_path(databases_raw.get("spot_proof"), "databases.spot_proof"),
         radar_run=_strict_path(databases_raw.get("radar_run"), "databases.radar_run"),
+        research_desk=_strict_path(databases_raw.get("research_desk"), "databases.research_desk"),
     )
     if databases.spot_proof is not None and databases.spot_run is None:
         # A proof bundle is checked against one journal; without it there is nothing to bind.

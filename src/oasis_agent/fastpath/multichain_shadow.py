@@ -54,6 +54,7 @@ from ..rpc.budget import BudgetPolicy, RpcBudget
 from ..uniswap_v4.fees import calculate_swap_fee
 from ..uniswap_v4.pool_id import pool_id_from_key
 from .base_log_state import ClDepth, LogStateError, depth_node, depth_window
+from .block_snapshot import BlockIdentity, SnapshotChain, SnapshotCoverage
 from .bridge import FastpathCallError
 from .multicall_universe import (
     MULTICALL3,
@@ -62,6 +63,15 @@ from .multicall_universe import (
     _selector,
 )
 from .pool_graph import PoolKind, PoolNode, quote_pool, scan_cycles
+from .quote_error import (
+    ModelErrorTable,
+    ScreeningDecision,
+    ScreeningSummary,
+    load_error_table,
+    screen_route,
+    summarize,
+)
+from .state_sync import ReorgDetectedError
 from .venue_fees import UNMODELLED_FEE_VENUES, VenueFeeSpec, decode_venue_fee
 
 ZERO = "0x0000000000000000000000000000000000000000"
@@ -298,6 +308,7 @@ class Lane:
     ) -> None:
         self.root, self.key, self.url, self.policies, self.client = root, key, url, policies, client
         self.count = 0
+        self.exchanges: list[tuple[str, str]] = []
         self.wire = gzip.open(root / f"wire-{key}.jsonl.gz", "xt")  # noqa: SIM115 - closed in main
 
     def call(self, method: str, params: list[object]) -> object:
@@ -329,6 +340,9 @@ class Lane:
             )
             raise
         raw = reply.content
+        req_digest = sha256_hex(body)
+        resp_digest = sha256_hex(raw)
+        self.exchanges.append((req_digest, resp_digest))
         self.wire.write(
             json.dumps(
                 {
@@ -337,8 +351,8 @@ class Lane:
                     "received_at_unix_ns": time.time_ns(),
                     "status": reply.status_code,
                     "request": body.decode(),
-                    "request_sha256": sha256_hex(body),
-                    "response_sha256": sha256_hex(raw),
+                    "request_sha256": req_digest,
+                    "response_sha256": resp_digest,
                     "response": raw.decode(errors="replace"),
                 }
             )
@@ -678,10 +692,10 @@ def tick_call(chain: Chain, s: Spec, tick: int) -> tuple[str, bool, bytes]:
     return (s.pool_id, False, sel("ticks(int24)", ["int24"], (tick,)))
 
 
-def read_state(
+def read_state_with_coverage(
     lane: Lane, chain: Chain, specs: list[Spec], block_hash: str, height: int
-) -> tuple[dict[str, PoolNode], str, list[tuple[str, str]]]:
-    """Three pinned Multicalls: prices, bitmap words around each tick, initialized ticks."""
+) -> tuple[dict[str, PoolNode], str, list[tuple[str, str]], SnapshotCoverage]:
+    """Three pinned Multicalls plus derived coverage (pages, ticks, fee completeness)."""
     results, price_raw = lane.multicall(price_calls(chain, specs), block_hash)
     if not all(ok for ok, _ in results):
         raise RuntimeError("price Multicall had a failed subcall")
@@ -737,6 +751,7 @@ def read_state(
     tick_calls: list[tuple[str, bool, bytes]] = []
     owners: list[tuple[str, int]] = []
     bounds: dict[str, tuple[int, int]] = {}
+    ticks_expected = 0
     for pid, (lower, upper, words, start) in windows.items():
         s, _, tick, _, _ = cl[pid]
         assert s.spacing is not None
@@ -750,6 +765,7 @@ def read_state(
                 bit = (bits & -bits).bit_length() - 1
                 bits &= bits - 1
                 initialized.append((w * 256 + bit) * s.spacing)
+        ticks_expected += len(initialized)
         below = [t for t in initialized if t <= tick][-(TICKS_PER_SIDE + 1) :]
         above = [t for t in initialized if t > tick][: TICKS_PER_SIDE + 1]
         low = below[0] if len(below) > TICKS_PER_SIDE else lower
@@ -807,6 +823,28 @@ def read_state(
                 node, kind=PoolKind.V4, bitmap_tick_spacing=None, v4_tick_spacing=s.spacing
             )
         nodes[pid] = node
+    coverage = SnapshotCoverage(
+        pages_expected=len(calls),
+        pages_read=len(bitmaps),
+        ticks_expected=ticks_expected,
+        ticks_read=len(owners),
+        fee_read=True,
+        source_conflict=False,
+        note=(
+            f"{len(cl)} CL pools across {len(calls)} bitmap words "
+            f"(TICKS_PER_SIDE={TICKS_PER_SIDE}); {len(skipped)} skipped"
+        ),
+    )
+    return nodes, price_raw, skipped, coverage
+
+
+def read_state(
+    lane: Lane, chain: Chain, specs: list[Spec], block_hash: str, height: int
+) -> tuple[dict[str, PoolNode], str, list[tuple[str, str]]]:
+    """Three pinned Multicalls: prices, bitmap words around each tick, initialized ticks."""
+    nodes, price_raw, skipped, _coverage = read_state_with_coverage(
+        lane, chain, specs, block_hash, height
+    )
     return nodes, price_raw, skipped
 
 
@@ -853,6 +891,92 @@ class ScanOutcome:
     missed_net_upper_by_asset: dict[str, int]
     unpriced_anchors: list[str]
     topology_groups: int
+    screening_decisions: tuple[ScreeningDecision, ...] = ()
+    screening_summary: ScreeningSummary | None = None
+
+
+class HeadSnapshotTracker:
+    """Track canonical block identities and surface superseded snapshots on reorgs."""
+
+    def __init__(self, chain_id: int, source: str) -> None:
+        self.chain_id = chain_id
+        self.source = source
+        self.chain = SnapshotChain()
+        self.reorg_events: list[dict[str, Any]] = []
+        self.status_counts: dict[str, int] = {}
+        self.superseded_candidates: int = 0
+
+    def record_head(
+        self,
+        *,
+        head: Mapping[str, Any],
+        received_unix_ns: int,
+        request_digests: tuple[str, ...],
+        response_digests: tuple[str, ...],
+        coverage: SnapshotCoverage,
+    ) -> tuple[BlockIdentity, tuple[BlockIdentity, ...]]:
+        """Append one verified head snapshot; on conflict/reorg return superseded snapshots."""
+        height = int(head["number"], 16)
+        identity = BlockIdentity.from_exchange(
+            chain_id=self.chain_id,
+            block_number=height,
+            block_hash=str(head["hash"]).lower(),
+            parent_hash=str(head["parentHash"]).lower(),
+            state_root=str(head["stateRoot"]).lower(),
+            source=self.source,
+            received_unix_ns=received_unix_ns,
+            request_digests=request_digests,
+            response_digests=response_digests,
+        )
+        status_key = coverage.status.value
+        self.status_counts[status_key] = self.status_counts.get(status_key, 0) + 1
+        superseded: tuple[BlockIdentity, ...] = ()
+        try:
+            self.chain.append(identity)
+        except ReorgDetectedError as exc:
+            # Find the deepest retained ancestor below the incoming height so rollback_to
+            # explicitly names every superseded snapshot before accepting the replacement.
+            identities = self.chain.identities()
+            ancestor = next(
+                (item for item in reversed(identities) if item.block_number < height), None
+            )
+            if ancestor is not None:
+                superseded = self.chain.rollback_to(ancestor.block_number, ancestor.block_hash)
+                # If the incoming block still disagrees with the retained ancestor (deeper reorg),
+                # drop the ancestor too by starting a fresh chain segment while keeping the record.
+                try:
+                    self.chain.append(identity)
+                except ReorgDetectedError:
+                    superseded = (*superseded, *reversed(self.chain.identities()))
+                    self.chain = SnapshotChain()
+                    self.chain.append(identity)
+            else:
+                superseded = tuple(reversed(identities))
+                self.chain = SnapshotChain()
+                self.chain.append(identity)
+            self.reorg_events.append(
+                {
+                    "height": height,
+                    "block_hash": identity.block_hash,
+                    "parent_hash": identity.parent_hash,
+                    "reason": str(exc),
+                    "superseded_heights": [item.block_number for item in superseded],
+                    "superseded_hashes": [item.block_hash for item in superseded],
+                }
+            )
+        return identity, superseded
+
+    def summary(self) -> dict[str, Any]:
+        head = self.chain.head
+        return {
+            "missing_heights": self.chain.missing_heights,
+            "reorg_count": len(self.reorg_events),
+            "reorg_events": self.reorg_events,
+            "superseded_candidates": self.superseded_candidates,
+            "snapshot_statuses": dict(sorted(self.status_counts.items())),
+            "head_height": None if head is None else head.block_number,
+            "head_hash": None if head is None else head.block_hash,
+        }
 
 
 def scan_outcome(
@@ -862,11 +986,15 @@ def scan_outcome(
     changed: list[str] | None = None,
     *,
     venues: Mapping[str, str] | None,
+    error_table: ModelErrorTable | None = None,
 ) -> ScanOutcome:
     """Scan both anchors and keep topology, economics and every funnel count apart.
 
     `venues` maps pool id to venue. Without it no hop's fee model can be asserted, so every
-    candidate is `unknown_cost` rather than priced on an unverified assumption.
+    candidate is `unknown_cost` rather than priced on an unverified assumption. When
+    `error_table` is supplied, every quoted candidate is screened through
+    :func:`~oasis_agent.fastpath.quote_error.screen_route`; unregistered bounds stay
+    `not_estimable`.
     """
     pools = list(nodes.values())
     price = native_price_in_stable(chain, nodes)
@@ -886,6 +1014,7 @@ def scan_outcome(
                 (chain.stable, unit, unit * 10_000, lambda x: -(-x * native_price // 10**18))
             )
     found: list[dict[str, Any]] = []
+    decisions: list[ScreeningDecision] = []
     evaluated, elapsed, residuals = 0, 0, 0
     missed: dict[str, int] = {}
     for token, low, high, conv in anchors:
@@ -924,6 +1053,43 @@ def scan_outcome(
                 raise RuntimeError("a non-native anchor requires the native price")
             else:
                 native_net = str(c.net_profit * 10**18 // price)
+            model_gross = max(0, c.amount_out - c.optimal_amount_in)
+            full_cost = c.gas_cost_in_base + c.l1_fee_in_base
+            if not fee_model_known:
+                hop_label = (
+                    "+".join(venues.get(pid, "unknown") for pid in pool_ids)
+                    if venues is not None
+                    else "unknown"
+                )
+                decision = ScreeningDecision(
+                    status="not_estimable",
+                    venue=hop_label,
+                    model_gross=model_gross,
+                    error_bound_pips=None,
+                    lower_gross=None,
+                    full_cost=full_cost,
+                    reason="fee model unknown for at least one hop",
+                )
+            elif error_table is None:
+                assert venues is not None
+                decision = ScreeningDecision(
+                    status="not_estimable",
+                    venue="+".join(venues[pid] for pid in pool_ids),
+                    model_gross=model_gross,
+                    error_bound_pips=None,
+                    lower_gross=None,
+                    full_cost=full_cost,
+                    reason="no registered model-error table supplied",
+                )
+            else:
+                assert venues is not None
+                decision = screen_route(
+                    error_table,
+                    [venues[pid] for pid in pool_ids],
+                    model_gross,
+                    full_cost,
+                )
+            decisions.append(decision)
             found.append(
                 {
                     "anchor": token,
@@ -940,6 +1106,15 @@ def scan_outcome(
                         Disposition.QUOTED if fee_model_known else Disposition.UNKNOWN_COST
                     ).value,
                     "verification": Disposition.MODEL_ONLY.value,
+                    "screening": {
+                        "status": decision.status,
+                        "venue": decision.venue,
+                        "error_bound_pips": decision.error_bound_pips,
+                        "lower_gross": (
+                            None if decision.lower_gross is None else str(decision.lower_gross)
+                        ),
+                        "reason": decision.reason,
+                    },
                 }
             )
     return ScanOutcome(
@@ -950,6 +1125,8 @@ def scan_outcome(
         missed_net_upper_by_asset=missed,
         unpriced_anchors=unpriced,
         topology_groups=len({c["topology_key"] for c in found}),
+        screening_decisions=tuple(decisions),
+        screening_summary=summarize(decisions),
     )
 
 
@@ -1044,7 +1221,16 @@ def main() -> None:
     parser.add_argument("--chain", choices=sorted(CHAINS), required=True)
     parser.add_argument("--heads", type=int, default=300, help="heads to process")
     parser.add_argument("--min-gap-ms", type=int, default=0, help="skip heads arriving sooner")
+    parser.add_argument(
+        "--error-table",
+        type=Path,
+        help="optional registered model-error table JSON for conservative quote screening",
+    )
     args = parser.parse_args()
+    error_table = load_error_table(args.error_table) if args.error_table is not None else None
+    error_table_sha256 = (
+        sha256_hex(args.error_table.read_bytes()) if args.error_table is not None else None
+    )
     chain = CHAINS[args.chain]
     root: Path = args.root
     root.mkdir(parents=True)
@@ -1056,6 +1242,7 @@ def main() -> None:
         pass
     rows: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
+    screening_decisions: list[ScreeningDecision] = []
     comps: list[dict[str, Any]] = []
     audits: list[dict[str, Any]] = []
     skipped_pools: list[tuple[int, str, str]] = []
@@ -1068,6 +1255,7 @@ def main() -> None:
     topology_groups = 0
     noncanonical: list[dict[str, object]] = []
     reconnects: list[dict[str, object]] = []
+    tracker = HeadSnapshotTracker(chain.chain_id, f"{args.chain}_main")
     fault = None
     q: Queue[tuple[str, Any]] = Queue()
     stop = threading.Event()
@@ -1155,9 +1343,9 @@ def main() -> None:
                     else:
                         competition_dropped += 1
                 due = [
-                    (pending.pop(h["parentHash"]), h)
+                    (pending.pop(h["parentHash"].lower()), h)
                     for h, _, _ in drained
-                    if h["parentHash"] in pending
+                    if h["parentHash"].lower() in pending
                 ]
                 if any(int(h["number"], 16) > max_pending_height + 1 for h, _, _ in drained):
                     pending.clear()
@@ -1170,8 +1358,9 @@ def main() -> None:
                 settle = received + SETTLE_MS.get(args.chain, 0) * 1_000_000
                 while (left := settle - time.monotonic_ns()) > 0:
                     time.sleep(left / 1e9)
+                exchanges_before = len(main_lane.exchanges)
                 try:
-                    nodes, price_raw, skipped = read_state(
+                    nodes, price_raw, skipped, coverage = read_state_with_coverage(
                         main_lane, chain, specs, head["hash"], height
                     )
                 except NonCanonicalError as exc:
@@ -1181,30 +1370,50 @@ def main() -> None:
                         raise RuntimeError("too many replaced heads") from exc
                     continue
                 read_done = time.monotonic_ns()
+                head_exchanges = main_lane.exchanges[exchanges_before:]
+                _identity, superseded = tracker.record_head(
+                    head=head,
+                    received_unix_ns=wall,
+                    request_digests=tuple(req for req, _ in head_exchanges),
+                    response_digests=tuple(resp for _, resp in head_exchanges),
+                    coverage=coverage,
+                )
+                for dropped in superseded:
+                    superseded_cands = pending.pop(dropped.block_hash, [])
+                    tracker.superseded_candidates += len(superseded_cands)
                 skipped_pools += [(height, *s) for s in skipped]
                 gas_wei = int(head.get("baseFeePerGas", "0x0"), 16) + chain.tip_wei
                 keys = {pid: state_key(n) for pid, n in nodes.items()}
                 full = len(rows) % FULL_SCAN_EVERY == 0 or set(keys) != set(previous)
                 changed = None if full else [pid for pid in keys if keys[pid] != previous[pid]]
                 previous = keys
-                outcome = scan_outcome(chain, nodes, gas_wei, changed, venues=venues)
+                outcome = scan_outcome(
+                    chain,
+                    nodes,
+                    gas_wei,
+                    changed,
+                    venues=venues,
+                    error_table=error_table,
+                )
                 scan_done = time.monotonic_ns()
                 for c in outcome.candidates:
                     c["height"] = height
                 candidates += outcome.candidates
+                screening_decisions.extend(outcome.screening_decisions)
                 residuals_total += outcome.sizing_residuals
                 topology_groups = max(topology_groups, outcome.topology_groups)
                 unpriced_anchors.update(outcome.unpriced_anchors)
                 for asset, upper in outcome.missed_net_upper_by_asset.items():
                     missed_net[asset] = max(missed_net.get(asset, 0), upper)
                 if outcome.candidates:
-                    pending[head["hash"]] = outcome.candidates
+                    pending[head["hash"].lower()] = outcome.candidates
                     max_pending_height = height
                 rows.append(
                     {
                         "height": height,
                         "hash": head["hash"],
                         "continuous": prev_hash is None or head["parentHash"] == prev_hash,
+                        "coverage_status": coverage.status.value,
                         "head_after_block_ts_ms": round(wall / 1e6 - head_ts_ms(head), 1),
                         "read_ms": round((read_done - received) / 1e6, 1),
                         "scan_done_ms": round((scan_done - received) / 1e6, 1),
@@ -1244,8 +1453,10 @@ def main() -> None:
         disposition.value: sum(1 for c in candidates if c["disposition"] == disposition.value)
         for disposition in (Disposition.QUOTED, Disposition.UNKNOWN_COST)
     }
+    screening_summary = summarize(screening_decisions)
     out = {
         "schema": "oasis.multichain-block-shadow.v1",
+        "execution_eligible": False,
         "chain": args.chain,
         "chain_id": chain.chain_id,
         "pools": len(by_id),
@@ -1262,12 +1473,17 @@ def main() -> None:
         },
         "positives": len(candidates),
         "positive_heights": len({c["height"] for c in candidates}),
+        "snapshot_chain": tracker.summary(),
         "funnel": {
             "candidates_total": len(candidates),
             "candidates_recorded": min(len(candidates), CANDIDATE_CAP),
             "candidates_dropped_by_cap": max(0, len(candidates) - CANDIDATE_CAP),
             "dispositions": dispositions,
             "verification": Disposition.MODEL_ONLY.value,
+            "screening": {
+                **screening_summary.model_dump(mode="json"),
+                "error_table_sha256": error_table_sha256,
+            },
             "sizing_residuals_count": residuals_total,
             "missed_net_upper_by_asset": missed_net,
             "unpriced_anchors": sorted(unpriced_anchors),
@@ -1276,6 +1492,7 @@ def main() -> None:
             "skipped_pools_dropped_by_cap": max(0, len(skipped_pools) - SKIPPED_POOL_CAP),
             "competition_checks_dropped_by_budget": competition_dropped,
             "expired_state_heads": len(noncanonical),
+            "superseded_candidates": tracker.superseded_candidates,
         },
         "candidates": candidates[:CANDIDATE_CAP],
         "competition": comps,

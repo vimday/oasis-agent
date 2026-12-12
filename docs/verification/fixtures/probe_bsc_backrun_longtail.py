@@ -61,6 +61,7 @@ from oasis_agent.fastpath.multicall_universe import (
     _encode_aggregate3_calldata,
 )
 from oasis_agent.fastpath.pool_graph import PoolKind
+from oasis_agent.fastpath.venue_fees import VenueFeeSpec
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
 
@@ -185,8 +186,37 @@ def discover_for_pairs(lane: Lane, chain: Chain, pairs: set[tuple[str, str]], bl
         elif (safe_addr(f), safe_addr(a), safe_addr(b)) != (factory, t0, t1):
             continue
         if cl and len(s) == 32 and len(depth) == 32 and word_int(depth, 0):
-            specs.append(Spec(pool, PoolKind.V3, venue, t0, t1, fee, word_int(s, 0, signed=True)))
+            fee_spec = VenueFeeSpec(
+                chain_id=chain.chain_id,
+                venue=venue,
+                pool_kind=PoolKind.V3,
+                fee_source="pool_fee_uint24" if kind == "aero_cl" else "v3_static_tier",
+                unit="pips",
+            )
+            specs.append(
+                Spec(
+                    pool,
+                    PoolKind.V3,
+                    venue,
+                    t0,
+                    t1,
+                    fee,
+                    word_int(s, 0, signed=True),
+                    fee_spec=fee_spec,
+                )
+            )
         elif not cl and len(depth) >= 64 and word_int(depth, 0) and word_int(depth, 1):
+            v2_fee_spec = (
+                VenueFeeSpec(
+                    chain_id=chain.chain_id,
+                    venue=venue,
+                    pool_kind=PoolKind.V2,
+                    fee_source="factory_get_fee_bps",
+                    unit="bps",
+                )
+                if kind == "velo"
+                else None
+            )
             specs.append(
                 Spec(
                     pool,
@@ -197,6 +227,7 @@ def discover_for_pairs(lane: Lane, chain: Chain, pairs: set[tuple[str, str]], bl
                     fee,
                     None,
                     volatile_fee_factory=factory if kind == "velo" else None,
+                    fee_spec=v2_fee_spec,
                 )
             )
     return specs

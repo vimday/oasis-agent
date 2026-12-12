@@ -1,5 +1,6 @@
 import { wireBatchResearch } from "./batch-research.js";
 import { loadLiveStatus } from "./live-status.js";
+import { loadResearchDesk } from "./research-desk.js";
 import { loadSpot } from "./spot.js";
 import { wireResearch } from "./research.js";
 import { readinessModel, renderReadinessPath } from "./readiness.js";
@@ -411,7 +412,7 @@ async function loadLaunch() {
 }
 registerView("observations", () => observationsPage.load());
 registerView("system", loadSystem, true);
-registerView("research", async () => {});
+registerView("research", loadResearchDesk, true);
 registerView("launch", loadLaunch, true);
 registerView("spot", loadSpot, true);
 registerView("overview", async () => { await Promise.all([loadStatus(), loadGates()]); }, true);
@@ -568,6 +569,8 @@ function registerAction(name, handler) {
 
 $("launch-legacy").addEventListener("change", () => { loadLaunch(); });
 registerAction("refresh-launch", () => { loadLaunch(); });
+registerAction("refresh-research-desk", () => { loadResearchDesk(); });
+registerAction("research-package-detail", button => showDetail("研究评审包（只读规范 JSON）", "/api/v1/research/desk/packages/" + encodeURIComponent(button.dataset.packageId)));
 registerAction("refresh-decisions", () => decisionPage.load({reset: true}));
 registerAction("refresh-system", loadSystem);
 registerAction("navigate", button => switchTab(button.dataset.view));

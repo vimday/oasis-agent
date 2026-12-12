@@ -48,6 +48,7 @@ Record = dict[str, Any]
 EXPERIMENT_SCHEMA = "oasis.spot-experiment.v3"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 COMPARATOR = "assess_without_smart_wallet_bonus.v1"
+GMGN_COMPARATOR = "assess_without_gmgn_disagreement.v1"
 HORIZON = 3_600
 EvidenceSource = Literal["synthetic", "provider_claims", "unknown"]
 WindowBasis = Literal["analysis_time_arguments", "pre_registered_plan"]
@@ -72,6 +73,16 @@ class ExperimentRefused(Exception):
 def baseline(m: Market, policy: DecisionPolicy) -> Assessment:
     """The fixed comparator: the same rule with no smart-wallet confluence points."""
     return assess(replace(m, smart_wallets=0), policy)
+
+
+def baseline_without_gmgn(m: Market, policy: DecisionPolicy) -> Assessment:
+    """Fixed GMGN ablation comparator: removes GMGN listing and disagreement blockers.
+
+    Note: if GMGN tightened `first_trade_at` before the market snapshot was frozen, that
+    earlier timestamp cannot be reversed from the snapshot alone; this limitation stays
+    visible in the ablation report's `limits`.
+    """
+    return assess(replace(m, gmgn_listed=False, provider_disagreement=()), policy)
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +266,233 @@ def _distribution(values: list[int]) -> dict[str, Any]:
     }
 
 
+def summarize_executable_book(
+    records: list[Record],
+    *,
+    start: int,
+    end: int,
+    label_cutoff: int,
+) -> dict[str, Any]:
+    """Summarize paper entry/exit quotes, costs, exit gaps and stress losses from replay records.
+
+    All amounts stay exact integer USD micros or bps. Entries are restricted to `[start, end)`,
+    while exits, holds and missed exit marks for those window-opened positions are tracked
+    through `label_cutoff` (inclusive). Paper quotes are provider claims, never chain fills.
+    """
+    skip_reasons: Counter[str] = Counter()
+    skipped_expensive_bps: list[int] = []
+    exit_reasons: Counter[str] = Counter()
+    round_trip_bps_opened: list[int] = []
+    realized_return_bps: list[int] = []
+    entry_cost_total = 0
+    immediate_exit_total = 0
+    realized_pnl_total = 0
+    closed_trades = 0
+    mark_missed_events = 0
+    halt_review_events = 0
+    tokens_with_missed_marks: set[str] = set()
+    # Track window-opened positions: token -> {cost, immediate_exit, last_value, missed_ever}
+    open_positions: dict[str, dict[str, Any]] = {}
+    closed_missed_pnl_penalty = 0
+
+    for rec in records:
+        kind = rec.get("kind")
+        at = _int(rec.get("at"))
+        if at is None:
+            continue
+        token = rec.get("token")
+        if kind == "skip_entry" and start <= at < end:
+            reason = rec.get("reason")
+            if not isinstance(reason, str):
+                raise ExperimentRefused("execution_record_malformed", "skip_entry.reason")
+            skip_reasons[reason] += 1
+            rt_bps = rec.get("round_trip_cost_bps")
+            if rt_bps is not None:
+                val = _int(rt_bps)
+                if val is None:
+                    raise ExperimentRefused("execution_record_malformed", "skip_entry.rt_bps")
+                skipped_expensive_bps.append(val)
+        elif kind == "paper_buy" and start <= at < end:
+            if not isinstance(token, str):
+                raise ExperimentRefused("execution_record_malformed", "paper_buy.token")
+            cost = _int(rec.get("cost_usd_micros"))
+            imm_exit = _int(rec.get("immediate_exit_usd_micros"))
+            rt = _int(rec.get("round_trip_cost_bps"))
+            if cost is None or imm_exit is None or rt is None or cost <= 0 or imm_exit < 0:
+                raise ExperimentRefused("execution_record_malformed", token)
+            entry_cost_total += cost
+            immediate_exit_total += imm_exit
+            round_trip_bps_opened.append(rt)
+            open_positions[token] = {
+                "cost_usd_micros": cost,
+                "last_value_usd_micros": imm_exit,
+                "missed_ever": False,
+            }
+        elif (
+            kind == "hold"
+            and start <= at <= label_cutoff
+            and isinstance(token, str)
+            and token in open_positions
+        ):
+            val = _int(rec.get("value_usd_micros"))
+            if val is None or val < 0:
+                raise ExperimentRefused("execution_record_malformed", token)
+            open_positions[token]["last_value_usd_micros"] = val
+        elif (
+            kind in ("mark_missed", "halt_review")
+            and start <= at <= label_cutoff
+            and isinstance(token, str)
+            and token in open_positions
+        ):
+            if kind == "mark_missed":
+                mark_missed_events += 1
+            else:
+                halt_review_events += 1
+            tokens_with_missed_marks.add(token)
+            open_positions[token]["missed_ever"] = True
+        elif (
+            kind == "paper_sell"
+            and start <= at <= label_cutoff
+            and isinstance(token, str)
+            and token in open_positions
+        ):
+            pos = open_positions.pop(token)
+            proceeds = _int(rec.get("proceeds_usd_micros"))
+            pnl = _int(rec.get("pnl_usd_micros"))
+            reason = rec.get("reason")
+            if proceeds is None or pnl is None or not isinstance(reason, str):
+                raise ExperimentRefused("execution_record_malformed", token)
+            closed_trades += 1
+            exit_reasons[reason] += 1
+            realized_pnl_total += pnl
+            cost = int(pos["cost_usd_micros"])
+            realized_return_bps.append(pnl * 10_000 // cost)
+            if pos["missed_ever"]:
+                # Under the missed-exit stress scenario, any trade that lost its exit
+                # quote is stressed to zero proceeds (loss = -cost instead of pnl).
+                closed_missed_pnl_penalty += pnl + cost
+
+    open_cost_total = sum(int(p["cost_usd_micros"]) for p in open_positions.values())
+    open_last_value_total = sum(int(p["last_value_usd_micros"]) for p in open_positions.values())
+    unrealized_pnl = open_last_value_total - open_cost_total
+    return {
+        "evidence_basis": "paper_provider_quotes_not_chain_fills",
+        "execution_eligible": False,
+        "funnel": {
+            "skip_entries_total": sum(skip_reasons.values()),
+            "skip_entries_by_reason": dict(sorted(skip_reasons.items())),
+            "skipped_expensive_round_trip_bps_max": max(skipped_expensive_bps, default=None),
+            "paper_buys": len(round_trip_bps_opened),
+            "closed_trades": closed_trades,
+            "open_at_cutoff": len(open_positions),
+            "exit_reasons": dict(sorted(exit_reasons.items())),
+        },
+        "costs_and_pnl_usd_micros": {
+            "entry_cost_total": entry_cost_total,
+            "immediate_exit_total": immediate_exit_total,
+            "implied_round_trip_friction": entry_cost_total - immediate_exit_total,
+            "realized_pnl": realized_pnl_total,
+            "open_cost_basis": open_cost_total,
+            "open_last_marked_value": open_last_value_total,
+            "unrealized_pnl_at_cutoff": unrealized_pnl,
+            "total_paper_pnl_at_cutoff": realized_pnl_total + unrealized_pnl,
+        },
+        "round_trip_cost_bps": _distribution(round_trip_bps_opened),
+        "realized_return_bps": _distribution(realized_return_bps),
+        "exit_quote_gaps": {
+            "mark_missed_events": mark_missed_events,
+            "halt_review_events": halt_review_events,
+            "tokens_with_missed_marks": len(tokens_with_missed_marks),
+        },
+        "stress_scenarios_usd_micros": {
+            "open_positions_stressed_to_zero_pnl": realized_pnl_total - open_cost_total,
+            "open_and_missed_mark_positions_stressed_to_zero_pnl": (
+                realized_pnl_total - open_cost_total - closed_missed_pnl_penalty
+            ),
+        },
+    }
+
+
+def run_gmgn_ablation(
+    primary: dict[str, Sample],
+    row_by_token: dict[str, Record],
+    policy: DecisionPolicy,
+) -> dict[str, Any]:
+    """Compare production decisions (with GMGN cross-check) vs removing GMGN disagreements."""
+    matrix: Counter[str] = Counter()
+    field_counts: Counter[str] = Counter()
+    gmgn_listed_count = 0
+    disagreement_samples = 0
+    rows: list[Record] = []
+
+    for token, sample in primary.items():
+        base_row = row_by_token[token]
+        if sample.market.gmgn_listed:
+            gmgn_listed_count += 1
+        if sample.market.provider_disagreement:
+            disagreement_samples += 1
+            for field in sample.market.provider_disagreement:
+                field_counts[field] += 1
+        without = baseline_without_gmgn(sample.market, policy)
+        matrix[f"{sample.original.action}->{without.action}"] += 1
+        rows.append(
+            {
+                "token": token,
+                "assessed_at": sample.at,
+                "gmgn_listed": sample.market.gmgn_listed,
+                "provider_disagreement": list(sample.market.provider_disagreement),
+                "with_gmgn": {
+                    "action": sample.original.action,
+                    "score_bps": sample.original.score_bps,
+                },
+                "without_gmgn": {"action": without.action, "score_bps": without.score_bps},
+                "label": base_row["label"],
+                "forward_return_bps": base_row["forward_return_bps"],
+            }
+        )
+
+    def _group(selected: list[Record]) -> dict[str, Any]:
+        states = Counter(r["label"] for r in selected)
+        returns = [r["forward_return_bps"] for r in selected if r["label"] == "observed"]
+        return {
+            "samples": len(selected),
+            "labels": {k: states[k] for k in LABEL_STATES},
+            "forward_return_bps": _distribution(returns),
+        }
+
+    with_flip = [r for r in rows if r["with_gmgn"]["action"] == "flip"]
+    without_flip = [r for r in rows if r["without_gmgn"]["action"] == "flip"]
+    blocked_by_gmgn = [
+        r
+        for r in rows
+        if r["without_gmgn"]["action"] == "flip" and r["with_gmgn"]["action"] != "flip"
+    ]
+    disagreements = [r for r in rows if r["with_gmgn"]["action"] != r["without_gmgn"]["action"]]
+    return {
+        "comparator": GMGN_COMPARATOR,
+        "execution_eligible": False,
+        "gmgn_coverage": {
+            "primary_samples": len(rows),
+            "gmgn_listed": gmgn_listed_count,
+            "gmgn_unavailable": len(rows) - gmgn_listed_count,
+            "disagreement_samples": disagreement_samples,
+            "disagreements_by_field": dict(sorted(field_counts.items())),
+        },
+        "agreement_matrix": dict(sorted(matrix.items())),
+        "blocked_by_gmgn_flip_count": len(blocked_by_gmgn),
+        "disagreements": disagreements,
+        "groups": {
+            "with_gmgn_flip": _group(with_flip),
+            "without_gmgn_flip": _group(without_flip),
+            "blocked_by_gmgn_flip": _group(blocked_by_gmgn),
+        },
+        "limits": {
+            "scope": "provider_disagreement_blocker_ablation_only_age_tightening_not_reversible",
+            "net_return": "not_measured",
+        },
+    }
+
+
 def run_experiment(
     records: list[Record],
     config: DecisionPolicy,
@@ -364,6 +602,11 @@ def run_experiment(
     both = [r for r in original_flip if r["baseline"]["action"] == "flip"]
     only_original = [r for r in original_flip if r["baseline"]["action"] != "flip"]
     only_baseline = [r for r in baseline_flip if r["original"]["action"] != "flip"]
+    row_by_token = {r["token"]: r for r in rows}
+    executable_book = summarize_executable_book(
+        records, start=start, end=end, label_cutoff=label_cutoff
+    )
+    gmgn_ablation = run_gmgn_ablation(primary, row_by_token, policy)
     report = {
         "schema": EXPERIMENT_SCHEMA,
         "execution_eligible": False,
@@ -408,13 +651,15 @@ def run_experiment(
             "baseline_only_flip": group(only_baseline),
             "all_primary": group(rows),
         },
+        "executable_book": executable_book,
+        "gmgn_ablation": gmgn_ablation,
         "limits": {
             "label_basis": "provider_spot_mid_forward_return_not_fill",
-            "fees_gas_slippage_exit_capacity": "unknown",
+            "fees_gas_slippage_exit_capacity": "paper_provider_quotes_only_no_chain_fills",
             "net_return": "not_measured",
             "comparison": "descriptive_selected_subsets_not_causal_or_randomized",
             "out_of_sample": "not_claimed_single_fixed_comparison_no_fit",
-            "scope": "smart_wallet_score_term_only_not_signal_source_ablation",
+            "scope": "smart_wallet_score_term_and_gmgn_disagreement_ablation",
         },
     }
     report["report_sha256"] = sha256_hex(canonical_json(report))
