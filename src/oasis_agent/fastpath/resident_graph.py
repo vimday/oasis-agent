@@ -6,13 +6,22 @@ from dataclasses import dataclass
 from re import fullmatch
 from threading import RLock
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Literal, Self
 
-from .bridge import FastpathBridge, FastpathCallError, require_int
+from .bridge import FastpathBridge, FastpathCallError, parse_int_str, require_int
+from .combo_optimizer import (
+    ComboBatchReport,
+    ComboOptimizeOptions,
+    ComboRouteInput,
+    ComboRouteOutcome,
+    MegaPackResult,
+)
 from .pool_graph import (
     CycleCandidate,
+    CycleHop,
     CycleScanReport,
     CycleSizingResidual,
+    PoolKind,
     PoolNode,
     _parse_scan_report,
 )
@@ -25,6 +34,152 @@ _ABI_CAPABILITIES = {
     "shadow_only",
 }
 _ZERO_HASH = "0x" + "0" * 64
+_VALID_ROUTE_STATUSES = frozenset({"executed", "reverted", "below_min_net"})
+
+
+def _require_nonneg_int(value: object, name: str) -> int:
+    if type(value) is not int or value < 0:
+        raise FastpathCallError(
+            f"native resident graph expected non-negative int for {name}, got {value!r}"
+        )
+    return value
+
+
+def _parse_route_outcome(raw: object) -> ComboRouteOutcome:
+    if not isinstance(raw, Mapping):
+        raise FastpathCallError("native resident graph route outcome must be an object")
+    status_raw = raw.get("status")
+    if not isinstance(status_raw, str) or status_raw not in _VALID_ROUTE_STATUSES:
+        raise FastpathCallError(f"native resident graph invalid route status: {status_raw!r}")
+    typed_status: Literal["executed", "reverted", "below_min_net"]
+    if status_raw == "executed":
+        typed_status = "executed"
+    elif status_raw == "reverted":
+        typed_status = "reverted"
+    else:
+        typed_status = "below_min_net"
+
+    route_id = raw.get("route_id")
+    if not isinstance(route_id, str) or not route_id:
+        raise FastpathCallError("native resident graph route_id must be a non-empty string")
+
+    raw_hops = raw.get("hops")
+    if not isinstance(raw_hops, list):
+        raise FastpathCallError("native resident graph route hops must be a list")
+    hops: list[CycleHop] = []
+    for hop in raw_hops:
+        if not isinstance(hop, Mapping):
+            raise FastpathCallError("native resident graph route hop must be an object")
+        pool_id = hop.get("pool_id")
+        kind_raw = hop.get("kind")
+        token_in = hop.get("token_in")
+        token_out = hop.get("token_out")
+        if (
+            not isinstance(pool_id, str)
+            or not isinstance(kind_raw, str)
+            or not isinstance(token_in, str)
+            or not isinstance(token_out, str)
+        ):
+            raise FastpathCallError("native resident graph route hop fields must be strings")
+        try:
+            kind = PoolKind(kind_raw)
+        except ValueError as exc:
+            raise FastpathCallError(
+                f"native resident graph invalid hop pool kind: {kind_raw!r}"
+            ) from exc
+        hops.append(
+            CycleHop(
+                pool_id=pool_id,
+                kind=kind,
+                token_in=token_in,
+                token_out=token_out,
+                amount_in=parse_int_str(hop.get("amount_in"), "amount_in"),
+                amount_out=parse_int_str(hop.get("amount_out"), "amount_out"),
+            )
+        )
+
+    failure_hop_raw = raw.get("failure_hop")
+    failure_hop = (
+        None if failure_hop_raw is None else _require_nonneg_int(failure_hop_raw, "failure_hop")
+    )
+    return ComboRouteOutcome(
+        route_id=route_id,
+        status=typed_status,
+        hops=tuple(hops),
+        amount_in=parse_int_str(raw.get("amount_in"), "amount_in"),
+        amount_out=parse_int_str(raw.get("amount_out"), "amount_out"),
+        gross_profit_signed=parse_int_str(raw.get("gross_profit_signed"), "gross_profit_signed"),
+        effective_cost=parse_int_str(raw.get("effective_cost"), "effective_cost"),
+        net_profit_signed=parse_int_str(raw.get("net_profit_signed"), "net_profit_signed"),
+        failure_hop=failure_hop,
+        cold_pools_touched=_require_nonneg_int(raw.get("cold_pools_touched"), "cold_pools_touched"),
+        warm_pools_reused=_require_nonneg_int(raw.get("warm_pools_reused"), "warm_pools_reused"),
+    )
+
+
+def _parse_batch_report(raw: object) -> ComboBatchReport:
+    if not isinstance(raw, Mapping):
+        raise FastpathCallError("native resident graph batch report must be an object")
+    ordered_raw = raw.get("ordered_outcomes")
+    independent_raw = raw.get("independent_outcomes")
+    if not isinstance(ordered_raw, list) or not isinstance(independent_raw, list):
+        raise FastpathCallError("native resident graph batch outcomes must be lists")
+    return ComboBatchReport(
+        ordered_outcomes=tuple(_parse_route_outcome(item) for item in ordered_raw),
+        independent_outcomes=tuple(_parse_route_outcome(item) for item in independent_raw),
+        ordered_total_net_signed=parse_int_str(
+            raw.get("ordered_total_net_signed"), "ordered_total_net_signed"
+        ),
+        independent_total_net_signed=parse_int_str(
+            raw.get("independent_total_net_signed"), "independent_total_net_signed"
+        ),
+        ordered_executed_count=_require_nonneg_int(
+            raw.get("ordered_executed_count"), "ordered_executed_count"
+        ),
+        warm_pools_reused_total=_require_nonneg_int(
+            raw.get("warm_pools_reused_total"), "warm_pools_reused_total"
+        ),
+        elapsed_ns=_require_nonneg_int(raw.get("elapsed_ns"), "elapsed_ns"),
+    )
+
+
+def _parse_combo_report(raw: object, candidates: Sequence[ComboRouteInput]) -> MegaPackResult:
+    if not isinstance(raw, Mapping):
+        raise FastpathCallError("native resident graph combo report must be an object")
+    raw_selected = raw.get("selected_route_ids")
+    if not isinstance(raw_selected, list) or any(not isinstance(r, str) for r in raw_selected):
+        raise FastpathCallError(
+            "native resident graph selected_route_ids must be a list of strings"
+        )
+    selected_ids = tuple(raw_selected)
+    ordered_report = _parse_batch_report(raw.get("ordered_report"))
+    best_id_raw = raw.get("best_standalone_route_id")
+    if best_id_raw is not None and not isinstance(best_id_raw, str):
+        raise FastpathCallError(
+            "native resident graph best_standalone_route_id must be a string or null"
+        )
+    by_id = {candidate.route_id: candidate for candidate in candidates}
+    total_hops = sum(len(by_id[rid].steps) for rid in selected_ids if rid in by_id)
+    total_gas = sum(by_id[rid].estimated_gas_limit for rid in selected_ids if rid in by_id)
+    return MegaPackResult(
+        selected_route_ids=selected_ids,
+        ordered_report=ordered_report,
+        best_standalone_route_id=best_id_raw,
+        best_standalone_net_signed=parse_int_str(
+            raw.get("best_standalone_net_signed"), "best_standalone_net_signed"
+        ),
+        incremental_net_over_best_standalone=parse_int_str(
+            raw.get("incremental_net_signed"), "incremental_net_signed"
+        ),
+        conflict_component_count=_require_nonneg_int(
+            raw.get("conflict_component_count"), "conflict_component_count"
+        ),
+        evals_used=_require_nonneg_int(raw.get("evals_used"), "evals_used"),
+        total_hops=total_hops,
+        total_gas_limit=total_gas,
+        cancelled=False,
+        elapsed_ns=_require_nonneg_int(raw.get("elapsed_ns"), "elapsed_ns"),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +324,8 @@ class ResidentPoolGraph:
         self._build_id = build
         self._v4_bitmap_steps = "v4_bitmap_steps" in capabilities
         self._legacy_bitmap_steps = "legacy_bitmap_steps" in capabilities
+        self._stateful_batch = "stateful_batch_simulation" in capabilities
+        self._combo_optimize = "combo_route_optimization" in capabilities
         self._chain_id = block.chain_id
         response = self._bridge.eval_json(
             {
@@ -276,6 +433,63 @@ class ResidentPoolGraph:
             )
             self._block = block
             return reports
+
+    def simulate_batch(
+        self, block: GraphBlock, routes: Sequence[ComboRouteInput]
+    ) -> ComboBatchReport:
+        """Simulate an ordered multi-route batch against the resident block-bound graph."""
+        if not self._stateful_batch:
+            raise FastpathCallError("native resident graph lacks stateful_batch_simulation support")
+        if not routes:
+            raise ValueError("routes must be non-empty")
+        wire_routes = [route.to_wire() for route in routes]
+        with self._lock:
+            session = self._session_id()
+            self._require_block()
+            self._block = None
+            response = self._bridge.eval_json(
+                {
+                    "cmd": "graph_session_simulate_batch",
+                    "session_id": session,
+                    "block": block.to_wire(),
+                    "routes": wire_routes,
+                }
+            )
+            _validate_binding(response, session, block, self._pool_count)
+            report = _parse_batch_report(response.get("report"))
+            self._block = block
+            return report
+
+    def optimize_combo(
+        self,
+        block: GraphBlock,
+        candidates: Sequence[ComboRouteInput],
+        options: ComboOptimizeOptions,
+    ) -> MegaPackResult:
+        """Optimize multi-route combos against the resident block-bound graph."""
+        if not self._combo_optimize:
+            raise FastpathCallError("native resident graph lacks combo_route_optimization support")
+        if not candidates:
+            raise ValueError("candidates must be non-empty")
+        wire_candidates = [candidate.to_wire() for candidate in candidates]
+        wire_options = options.to_wire()
+        with self._lock:
+            session = self._session_id()
+            self._require_block()
+            self._block = None
+            response = self._bridge.eval_json(
+                {
+                    "cmd": "graph_session_optimize_combo",
+                    "session_id": session,
+                    "block": block.to_wire(),
+                    "candidates": wire_candidates,
+                    "options": wire_options,
+                }
+            )
+            _validate_binding(response, session, block, self._pool_count)
+            result = _parse_combo_report(response.get("report"), candidates)
+            self._block = block
+            return result
 
     @staticmethod
     def _parse_anchor_report(row: object, chain_id: int, token: object) -> CycleScanReport:
