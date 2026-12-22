@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::aleph_shm::{AlephShmReader, SyntheticBboUpdate, write_synthetic_shm_v12};
 use crate::audit_ring::{AuditHeaderSnapshot, OasisAuditRing};
 use crate::graph_arb::{
+    BatchRouteInput, BatchSimulationReport, ComboOptimizeOptions, ComboOptimizeReport,
     CycleCandidate, CycleScanReport, CycleScanRequest, PoolGraph, PoolState, ScanCyclesOptions,
 };
 use crate::pool_math::{
@@ -32,6 +33,8 @@ const GRAPH_SESSION_CAPABILITIES: &[&str] = &[
     "shadow_only",
     "v4_bitmap_steps",
     "legacy_bitmap_steps",
+    "stateful_batch_simulation",
+    "combo_route_optimization",
 ];
 
 static GRAPH_SESSION_BUILD_ID: LazyLock<String> = LazyLock::new(|| {
@@ -136,6 +139,38 @@ struct GraphSessionScanRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SimulateRouteBatchRequest {
+    pools: Vec<PoolState>,
+    routes: Vec<BatchRouteInput>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptimizeComboRoutesRequest {
+    pools: Vec<PoolState>,
+    candidates: Vec<BatchRouteInput>,
+    options: ComboOptimizeOptions,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphSessionSimulateBatchRequest {
+    session_id: u64,
+    block: GraphSessionBlock,
+    routes: Vec<BatchRouteInput>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphSessionOptimizeComboRequest {
+    session_id: u64,
+    block: GraphSessionBlock,
+    candidates: Vec<BatchRouteInput>,
+    options: ComboOptimizeOptions,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GraphSessionAnchor {
     base_token: String,
     max_hops: usize,
@@ -191,6 +226,20 @@ struct GraphSessionScanResult {
     status: GraphSessionStatus,
     base_tokens: Vec<String>,
     reports: Vec<CycleScanReport>,
+}
+
+#[derive(Serialize)]
+struct GraphSessionSimulateBatchResult {
+    #[serde(flatten)]
+    status: GraphSessionStatus,
+    report: BatchSimulationReport,
+}
+
+#[derive(Serialize)]
+struct GraphSessionOptimizeComboResult {
+    #[serde(flatten)]
+    status: GraphSessionStatus,
+    report: ComboOptimizeReport,
 }
 
 struct GraphSession {
@@ -345,6 +394,46 @@ impl GraphSession {
             reports,
         })
     }
+
+    fn simulate_batch(
+        &mut self,
+        input: GraphSessionSimulateBatchRequest,
+    ) -> anyhow::Result<GraphSessionSimulateBatchResult> {
+        ensure!(
+            self.valid,
+            "graph session invalid; replace with a full snapshot"
+        );
+        if input.block != self.block {
+            self.valid = false;
+            anyhow::bail!("graph batch expectation does not match the current block");
+        }
+        let report = self.graph.simulate_route_batch(&input.routes)?;
+        Ok(GraphSessionSimulateBatchResult {
+            status: self.status(input.session_id),
+            report,
+        })
+    }
+
+    fn optimize_combo(
+        &mut self,
+        input: GraphSessionOptimizeComboRequest,
+    ) -> anyhow::Result<GraphSessionOptimizeComboResult> {
+        ensure!(
+            self.valid,
+            "graph session invalid; replace with a full snapshot"
+        );
+        if input.block != self.block {
+            self.valid = false;
+            anyhow::bail!("graph combo expectation does not match the current block");
+        }
+        let report = self
+            .graph
+            .optimize_combo_routes(&input.candidates, &input.options)?;
+        Ok(GraphSessionOptimizeComboResult {
+            status: self.status(input.session_id),
+            report,
+        })
+    }
 }
 
 fn canonical_graph_id(id: &str) -> String {
@@ -486,7 +575,11 @@ enum FfiRequest {
     GraphSessionReplace(GraphSessionUpdateRequest),
     GraphSessionStatus(GraphSessionHandle),
     GraphSessionScan(GraphSessionScanRequest),
+    GraphSessionSimulateBatch(GraphSessionSimulateBatchRequest),
+    GraphSessionOptimizeCombo(GraphSessionOptimizeComboRequest),
     GraphSessionClose(GraphSessionHandle),
+    SimulateRouteBatch(SimulateRouteBatchRequest),
+    OptimizeComboRoutes(OptimizeComboRoutesRequest),
     SqrtPriceAtTick {
         tick: i32,
     },
@@ -671,9 +764,29 @@ fn eval_json_inner(raw: &str) -> anyhow::Result<String> {
                 session.scan(input)
             })?)
         }
+        FfiRequest::GraphSessionSimulateBatch(input) => {
+            serialize_ok(with_graph_session(input.session_id, |session| {
+                session.simulate_batch(input)
+            })?)
+        }
+        FfiRequest::GraphSessionOptimizeCombo(input) => {
+            serialize_ok(with_graph_session(input.session_id, |session| {
+                session.optimize_combo(input)
+            })?)
+        }
         FfiRequest::GraphSessionClose(input) => {
             close_graph_session(input.session_id)?;
             serialize_ok(serde_json::json!({ "session_id": input.session_id, "closed": true }))
+        }
+        FfiRequest::SimulateRouteBatch(input) => {
+            let mut graph = PoolGraph::new();
+            graph.upsert_pools(input.pools)?;
+            serialize_ok(graph.simulate_route_batch(&input.routes)?)
+        }
+        FfiRequest::OptimizeComboRoutes(input) => {
+            let mut graph = PoolGraph::new();
+            graph.upsert_pools(input.pools)?;
+            serialize_ok(graph.optimize_combo_routes(&input.candidates, &input.options)?)
         }
         FfiRequest::SqrtPriceAtTick { tick } => {
             let sqrt_price_x96 = sqrt_price_at_tick(tick)?;
@@ -1071,6 +1184,145 @@ mod tests {
             json!({"cmd": "graph_session_advance", "session_id": id, "block": test_block(4, 304, 302),
             "pools": []}),
             "not the current direct successor",
+        );
+        assert_eq!(
+            ok(json!({"cmd": "graph_session_status", "session_id": id}))["valid"],
+            false
+        );
+        ok(json!({"cmd": "graph_session_close", "session_id": id}));
+    }
+
+    #[test]
+    fn ffi_batch_simulation_and_combo_optimize_roundtrip_and_deny_unknown() {
+        let info = ok(json!({"cmd": "graph_session_capabilities"}));
+        assert_eq!(info["abi_version"], 1);
+        let caps = info["capabilities"].as_array().unwrap();
+        assert!(caps.contains(&json!("stateful_batch_simulation")));
+        assert!(caps.contains(&json!("combo_route_optimization")));
+
+        let block = test_block(2, 402, 401);
+        let pools = vec![test_pool("p1", 2, "2200"), test_pool("p2", 2, "1000")];
+        let routes = json!([
+            {
+                "route_id": "r1",
+                "anchor_token": "a",
+                "steps": [
+                    {"chain_id": 8453, "pool_id": "p1", "token_in": "a"},
+                    {"chain_id": 8453, "pool_id": "p2", "token_in": "b"}
+                ],
+                "amount_in": "100",
+                "gas_cost_in_anchor": "5",
+                "failure_cost_in_anchor": "2",
+                "min_net_in_anchor": "0",
+                "warm_pool_discount_in_anchor": "1",
+                "base_tx_amortization_in_anchor": "1"
+            },
+            {
+                "route_id": "r2",
+                "anchor_token": "a",
+                "steps": [
+                    {"chain_id": 8453, "pool_id": "p1", "token_in": "a"},
+                    {"chain_id": 8453, "pool_id": "p2", "token_in": "b"}
+                ],
+                "amount_in": "40",
+                "gas_cost_in_anchor": "5",
+                "failure_cost_in_anchor": "2",
+                "min_net_in_anchor": "0",
+                "warm_pool_discount_in_anchor": "2",
+                "base_tx_amortization_in_anchor": "1"
+            }
+        ]);
+        let options = json!({
+            "max_bundle_size": 2,
+            "beam_width": 8,
+            "max_evals": 100,
+            "allow_conditional_negative_standalone": true,
+            "min_marginal_net": "0"
+        });
+
+        // Unknown field rejection on stateless commands and nested structs
+        rejected(
+            json!({"cmd": "simulate_route_batch", "pools": pools, "routes": routes, "extra": 1}),
+            "unknown field",
+        );
+        let mut bad_routes = routes.clone();
+        bad_routes[0]["extra_route_field"] = json!(true);
+        rejected(
+            json!({"cmd": "simulate_route_batch", "pools": pools, "routes": bad_routes}),
+            "unknown field",
+        );
+        let mut bad_step_routes = routes.clone();
+        bad_step_routes[0]["steps"][0]["extra_step_field"] = json!(true);
+        rejected(
+            json!({"cmd": "simulate_route_batch", "pools": pools, "routes": bad_step_routes}),
+            "unknown field",
+        );
+        let mut bad_opts = options.clone();
+        bad_opts["unknown_opt"] = json!(true);
+        rejected(
+            json!({"cmd": "optimize_combo_routes", "pools": pools, "candidates": routes, "options": bad_opts}),
+            "unknown field",
+        );
+
+        let stateless_batch = ok(json!({
+            "cmd": "simulate_route_batch",
+            "pools": pools,
+            "routes": routes,
+        }));
+        assert_eq!(stateless_batch["ordered_executed_count"], 2);
+        assert_eq!(stateless_batch["warm_pools_reused_total"], 2);
+
+        let stateless_combo = ok(json!({
+            "cmd": "optimize_combo_routes",
+            "pools": pools,
+            "candidates": routes,
+            "options": options,
+        }));
+        assert_eq!(stateless_combo["conflict_component_count"], 1);
+        assert!(
+            !stateless_combo["selected_route_ids"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Session round-trips match stateless
+        let opened = ok(json!({"cmd": "graph_session_open", "block": block, "pools": pools}));
+        let id = opened["session_id"].as_u64().unwrap();
+        let sess_batch = ok(json!({
+            "cmd": "graph_session_simulate_batch",
+            "session_id": id,
+            "block": block,
+            "routes": routes,
+        }));
+        assert_eq!(sess_batch["block"], block);
+        assert_eq!(
+            without_time(sess_batch["report"].clone()),
+            without_time(stateless_batch)
+        );
+        let sess_combo = ok(json!({
+            "cmd": "graph_session_optimize_combo",
+            "session_id": id,
+            "block": block,
+            "candidates": routes,
+            "options": options,
+        }));
+        assert_eq!(sess_combo["block"], block);
+        let mut s_rep = without_time(sess_combo["report"].clone());
+        let mut st_rep = without_time(stateless_combo);
+        s_rep["ordered_report"] = without_time(s_rep["ordered_report"].clone());
+        st_rep["ordered_report"] = without_time(st_rep["ordered_report"].clone());
+        assert_eq!(s_rep, st_rep);
+
+        // Mismatched block invalidates session
+        rejected(
+            json!({
+                "cmd": "graph_session_simulate_batch",
+                "session_id": id,
+                "block": test_block(2, 402, 499),
+                "routes": routes,
+            }),
+            "expectation does not match",
         );
         assert_eq!(
             ok(json!({"cmd": "graph_session_status", "session_id": id}))["valid"],

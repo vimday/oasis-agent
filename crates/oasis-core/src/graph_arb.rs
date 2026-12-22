@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -41,6 +41,12 @@ pub enum GraphArbError {
     InvalidMaxHops(usize),
     #[error("invalid search bounds: min_amount_in must be > 0 and <= max_amount_in")]
     InvalidAmountBounds,
+    #[error("batch simulation validation failed: {0}")]
+    InvalidBatch(String),
+    #[error("invalid signed integer: {0}")]
+    InvalidSignedInt(String),
+    #[error("math overflow")]
+    Overflow,
     #[error("pool math error: {0}")]
     Math(#[from] PoolMathError),
 }
@@ -274,23 +280,124 @@ impl PoolState {
         }
     }
 
+    fn resolve_token_direction(
+        &self,
+        token_in: &str,
+    ) -> Result<(bool, String, String), GraphArbError> {
+        let token_in_norm = normalize_id(token_in);
+        if token_in_norm == self.token0 {
+            Ok((true, token_in_norm, self.token1.clone()))
+        } else if token_in_norm == self.token1 {
+            Ok((false, token_in_norm, self.token0.clone()))
+        } else {
+            Err(GraphArbError::TokenNotInPool {
+                pool_id: self.pool_id.clone(),
+                token: token_in.to_string(),
+            })
+        }
+    }
+
+    pub fn apply_exact_in_direction(
+        &self,
+        zero_for_one: bool,
+        amount_in: U256,
+    ) -> Result<(PoolState, U256, U256), GraphArbError> {
+        match self.kind {
+            PoolKind::V2 | PoolKind::AerodromeStable => {
+                let r0 = self.reserve0.ok_or(PoolMathError::InsufficientLiquidity)?;
+                let r1 = self.reserve1.ok_or(PoolMathError::InsufficientLiquidity)?;
+                let (rin, rout) = if zero_for_one { (r0, r1) } else { (r1, r0) };
+                let res = match self.kind {
+                    PoolKind::V2 => v2_swap_exact_in(rin, rout, self.fee_pips, amount_in)?,
+                    PoolKind::AerodromeStable => {
+                        let (dec_in, dec_out) = if zero_for_one {
+                            (self.decimals0, self.decimals1)
+                        } else {
+                            (self.decimals1, self.decimals0)
+                        };
+                        aerodrome_stable_swap_exact_in(
+                            rin,
+                            rout,
+                            dec_in,
+                            dec_out,
+                            self.fee_pips,
+                            amount_in,
+                        )?
+                    }
+                    _ => unreachable!("matched V2 or AerodromeStable"),
+                };
+                let new_in = rin
+                    .checked_add(amount_in)
+                    .ok_or(PoolMathError::MathOverflow)?;
+                let new_out = rout
+                    .checked_sub(res.amount_out)
+                    .ok_or(PoolMathError::InsufficientLiquidity)?;
+                if new_out.is_zero() {
+                    return Err(PoolMathError::InsufficientLiquidity.into());
+                }
+                let mut next = self.clone();
+                if zero_for_one {
+                    next.reserve0 = Some(new_in);
+                    next.reserve1 = Some(new_out);
+                } else {
+                    next.reserve1 = Some(new_in);
+                    next.reserve0 = Some(new_out);
+                }
+                Ok((next, res.amount_out, res.fee_paid))
+            }
+            PoolKind::V3 | PoolKind::Slipstream | PoolKind::V4 => {
+                let sqrt_p = self
+                    .sqrt_price_x96
+                    .ok_or(PoolMathError::InsufficientLiquidity)?;
+                let tick = self.tick.ok_or(PoolMathError::InsufficientLiquidity)?;
+                let liq = self.liquidity.ok_or(PoolMathError::InsufficientLiquidity)?;
+                let res = cl_swap_exact_in_prevalidated(
+                    sqrt_p,
+                    tick,
+                    liq,
+                    &self.ticks,
+                    self.fee_pips,
+                    zero_for_one,
+                    amount_in,
+                    self.cl_steps(),
+                )?;
+                let mut next = self.clone();
+                next.sqrt_price_x96 = Some(res.sqrt_price_after_x96);
+                next.tick = Some(res.tick_after);
+                next.liquidity = Some(res.liquidity_after);
+                Ok((next, res.amount_out, res.fee_paid))
+            }
+        }
+    }
+
+    pub fn apply_exact_in(
+        &self,
+        token_in: &str,
+        amount_in: U256,
+    ) -> Result<(PoolState, PoolQuoteOutput), GraphArbError> {
+        let (zero_for_one, token_in_norm, token_out) = self.resolve_token_direction(token_in)?;
+        let (next, amount_out, fee_paid) =
+            self.apply_exact_in_direction(zero_for_one, amount_in)?;
+        Ok((
+            next,
+            PoolQuoteOutput {
+                pool_id: self.pool_id.clone(),
+                kind: self.kind,
+                token_in: token_in_norm,
+                token_out,
+                amount_in,
+                amount_out,
+                fee_paid,
+            },
+        ))
+    }
+
     pub fn quote_exact_in(
         &self,
         token_in: &str,
         amount_in: U256,
     ) -> Result<PoolQuoteOutput, GraphArbError> {
-        let token_in_norm = normalize_id(token_in);
-        let (zero_for_one, token_out) = if token_in_norm == self.token0 {
-            (true, self.token1.clone())
-        } else if token_in_norm == self.token1 {
-            (false, self.token0.clone())
-        } else {
-            return Err(GraphArbError::TokenNotInPool {
-                pool_id: self.pool_id.clone(),
-                token: token_in.to_string(),
-            });
-        };
-
+        let (zero_for_one, token_in_norm, token_out) = self.resolve_token_direction(token_in)?;
         let (amount_out, fee_paid) = self.quote_exact_in_direction(zero_for_one, amount_in)?;
 
         Ok(PoolQuoteOutput {
@@ -376,11 +483,145 @@ pub struct CycleSizingResidual {
     pub net_profit_upper: U256,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteStep {
     pub chain_id: u64,
     pub pool_id: String,
     pub token_in: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchRouteInput {
+    pub route_id: String,
+    pub anchor_token: String,
+    pub steps: Vec<RouteStep>,
+    pub amount_in: U256,
+    pub gas_cost_in_anchor: U256,
+    pub failure_cost_in_anchor: U256,
+    pub min_net_in_anchor: String,
+    #[serde(default)]
+    pub warm_pool_discount_in_anchor: U256,
+    #[serde(default)]
+    pub base_tx_amortization_in_anchor: U256,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchRouteOutcome {
+    pub route_id: String,
+    pub status: String,
+    pub hops: Vec<CycleHop>,
+    pub amount_in: U256,
+    pub amount_out: U256,
+    pub gross_profit_signed: String,
+    pub effective_cost: U256,
+    pub net_profit_signed: String,
+    pub failure_hop: Option<usize>,
+    pub cold_pools_touched: usize,
+    pub warm_pools_reused: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchSimulationReport {
+    pub ordered_outcomes: Vec<BatchRouteOutcome>,
+    pub independent_outcomes: Vec<BatchRouteOutcome>,
+    pub ordered_total_net_signed: String,
+    pub independent_total_net_signed: String,
+    pub ordered_executed_count: usize,
+    pub warm_pools_reused_total: usize,
+    pub elapsed_ns: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComboOptimizeOptions {
+    pub max_bundle_size: usize,
+    pub beam_width: usize,
+    pub max_evals: usize,
+    #[serde(default)]
+    pub allow_conditional_negative_standalone: bool,
+    #[serde(default)]
+    pub min_marginal_net: U256,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComboOptimizeReport {
+    pub selected_route_ids: Vec<String>,
+    pub ordered_report: BatchSimulationReport,
+    pub best_standalone_route_id: Option<String>,
+    pub best_standalone_net_signed: String,
+    pub incremental_net_signed: String,
+    pub conflict_component_count: usize,
+    pub evals_used: usize,
+    pub elapsed_ns: u64,
+}
+
+const STATUS_EXECUTED: &str = "executed";
+const STATUS_REVERTED: &str = "reverted";
+const STATUS_BELOW_MIN_NET: &str = "below_min_net";
+const MAX_COMBO_BUNDLE_SIZE: usize = 8;
+const MAX_COMBO_BEAM_WIDTH: usize = 64;
+const MAX_COMBO_EVALS: usize = 10_000;
+
+struct PreparedRouteStep {
+    key: (u64, String),
+    token_in: String,
+}
+
+struct PreparedBatchRoute<'a> {
+    input: &'a BatchRouteInput,
+    steps: Vec<PreparedRouteStep>,
+    distinct_pools: Vec<(u64, String)>,
+    min_net: SignedU512,
+}
+
+struct EvaluatedRouteStep {
+    outcome: BatchRouteOutcome,
+    net: SignedU512,
+    staged: HashMap<(u64, String), PoolState>,
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+    rank: Vec<u8>,
+}
+
+impl UnionFind {
+    fn new(len: usize) -> Self {
+        Self {
+            parent: (0..len).collect(),
+            rank: vec![0; len],
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let p = self.parent[x];
+            self.parent[x] = self.parent[p];
+            x = p;
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return;
+        }
+        match self.rank[ra].cmp(&self.rank[rb]) {
+            Ordering::Less => self.parent[ra] = rb,
+            Ordering::Greater => self.parent[rb] = ra,
+            Ordering::Equal => {
+                self.parent[rb] = ra;
+                self.rank[ra] = self.rank[ra].saturating_add(1);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -397,20 +638,126 @@ struct SignedU512 {
 }
 
 impl SignedU512 {
+    const ZERO: Self = Self {
+        negative: false,
+        mag: U512::ZERO,
+    };
+
+    fn from_u256(val: U256) -> Self {
+        Self {
+            negative: false,
+            mag: val.to_u512(),
+        }
+    }
+
+    fn canonical(negative: bool, mag: U512) -> Self {
+        if mag.is_zero() {
+            Self::ZERO
+        } else {
+            Self { negative, mag }
+        }
+    }
+
+    fn is_positive(self) -> bool {
+        !self.negative && !self.mag.is_zero()
+    }
+
     fn diff(positive: U512, subtract: U512) -> Self {
         if positive >= subtract {
-            Self {
-                negative: false,
-                mag: positive
+            Self::canonical(
+                false,
+                positive
                     .checked_sub(subtract)
                     .expect("positive >= subtract"),
-            }
+            )
         } else {
-            Self {
-                negative: true,
-                mag: subtract.checked_sub(positive).expect("subtract > positive"),
-            }
+            Self::canonical(
+                true,
+                subtract.checked_sub(positive).expect("subtract > positive"),
+            )
         }
+    }
+
+    fn checked_add(self, rhs: Self) -> Option<Self> {
+        if self.negative == rhs.negative {
+            let mag = self.mag.checked_add(rhs.mag)?;
+            Some(Self::canonical(self.negative, mag))
+        } else if self.mag >= rhs.mag {
+            let mag = self.mag.checked_sub(rhs.mag)?;
+            Some(Self::canonical(self.negative, mag))
+        } else {
+            let mag = rhs.mag.checked_sub(self.mag)?;
+            Some(Self::canonical(rhs.negative, mag))
+        }
+    }
+
+    fn checked_sub(self, rhs: Self) -> Option<Self> {
+        self.checked_add(Self::canonical(!rhs.negative, rhs.mag))
+    }
+
+    fn from_dec_str(s: &str) -> Result<Self, GraphArbError> {
+        if s.is_empty() {
+            return Err(GraphArbError::InvalidSignedInt("empty string".into()));
+        }
+        let (negative, digits) = if let Some(rest) = s.strip_prefix('-') {
+            (true, rest)
+        } else if let Some(rest) = s.strip_prefix('+') {
+            (false, rest)
+        } else {
+            (false, s)
+        };
+        if digits.is_empty() {
+            return Err(GraphArbError::InvalidSignedInt(format!(
+                "missing digits in '{s}'"
+            )));
+        }
+        let mut mag = U512::ZERO;
+        for &byte in digits.as_bytes() {
+            if !byte.is_ascii_digit() {
+                return Err(GraphArbError::InvalidSignedInt(format!(
+                    "non-digit character in '{s}'"
+                )));
+            }
+            let x8 = mag
+                .checked_shl(3)
+                .ok_or_else(|| GraphArbError::InvalidSignedInt(format!("overflow in '{s}'")))?;
+            let x2 = mag
+                .checked_shl(1)
+                .ok_or_else(|| GraphArbError::InvalidSignedInt(format!("overflow in '{s}'")))?;
+            let x10 = x8
+                .checked_add(x2)
+                .ok_or_else(|| GraphArbError::InvalidSignedInt(format!("overflow in '{s}'")))?;
+            mag = x10
+                .checked_add(U512::from_u64(u64::from(byte - b'0')))
+                .ok_or_else(|| GraphArbError::InvalidSignedInt(format!("overflow in '{s}'")))?;
+        }
+        Ok(Self::canonical(negative, mag))
+    }
+
+    fn to_dec_string(self) -> String {
+        if self.mag.is_zero() {
+            return String::from("0");
+        }
+        let mut cur = self.mag;
+        let mut chunks: Vec<u64> = Vec::new();
+        let base = U512::from_u64(1_000_000_000_000_000_000);
+        while !cur.is_zero() {
+            let (q, r) = div_rem_u512(cur, base).expect("base is non-zero");
+            chunks.push(r.0[0]);
+            cur = q;
+        }
+        let mut out = String::new();
+        if self.negative {
+            out.push('-');
+        }
+        if let Some(&top) = chunks.last() {
+            out.push_str(&top.to_string());
+        }
+        for &chunk in chunks.iter().rev().skip(1) {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{chunk:018}");
+        }
+        out
     }
 }
 
@@ -801,6 +1148,585 @@ impl PoolGraph {
             hops,
             amount_in,
             amount_out: cur_amount,
+        })
+    }
+
+    fn prepare_batch_routes<'a>(
+        &self,
+        routes: &'a [BatchRouteInput],
+    ) -> Result<Vec<PreparedBatchRoute<'a>>, GraphArbError> {
+        if routes.is_empty() {
+            return Err(GraphArbError::InvalidBatch("routes cannot be empty".into()));
+        }
+        let mut seen_ids = HashSet::with_capacity(routes.len());
+        let mut prepared = Vec::with_capacity(routes.len());
+        for route in routes {
+            let route_id_key = route.route_id.trim();
+            if route_id_key.is_empty() {
+                return Err(GraphArbError::InvalidBatch(
+                    "route_id cannot be empty".into(),
+                ));
+            }
+            if !seen_ids.insert(route_id_key.to_owned()) {
+                return Err(GraphArbError::InvalidBatch(format!(
+                    "duplicate route_id: {}",
+                    route.route_id
+                )));
+            }
+            let anchor_token = normalize_id(&route.anchor_token);
+            if anchor_token.is_empty() {
+                return Err(GraphArbError::InvalidBatch(format!(
+                    "anchor_token cannot be empty for route {}",
+                    route.route_id
+                )));
+            }
+            if route.steps.is_empty() {
+                return Err(GraphArbError::EmptyRoute);
+            }
+            if route.amount_in.is_zero() {
+                return Err(GraphArbError::InvalidBatch(format!(
+                    "amount_in must be > 0 for route {}",
+                    route.route_id
+                )));
+            }
+            let min_net = SignedU512::from_dec_str(&route.min_net_in_anchor)?;
+            let mut expected_token = anchor_token.clone();
+            let mut steps = Vec::with_capacity(route.steps.len());
+            let mut seen_pools = HashSet::with_capacity(route.steps.len());
+            let mut distinct_pools = Vec::with_capacity(route.steps.len());
+            for step in &route.steps {
+                if step.chain_id == 0 {
+                    return Err(GraphArbError::InvalidBatch(format!(
+                        "chain_id must be > 0 for route {}",
+                        route.route_id
+                    )));
+                }
+                let pool_id = normalize_id(&step.pool_id);
+                let token_in = normalize_id(&step.token_in);
+                if pool_id.is_empty() || token_in.is_empty() {
+                    return Err(GraphArbError::InvalidBatch(format!(
+                        "pool_id and token_in must be non-empty for route {}",
+                        route.route_id
+                    )));
+                }
+                if token_in != expected_token {
+                    return Err(GraphArbError::RouteTokenMismatch {
+                        expected: expected_token,
+                        actual: token_in,
+                    });
+                }
+                let key = (step.chain_id, pool_id.clone());
+                let pool = self.pools.get(&key).ok_or(GraphArbError::PoolNotFound {
+                    chain_id: step.chain_id,
+                    pool_id,
+                })?;
+                let (_, _, token_out) = pool.resolve_token_direction(&token_in)?;
+                expected_token = token_out;
+                if seen_pools.insert(key.clone()) {
+                    distinct_pools.push(key.clone());
+                }
+                steps.push(PreparedRouteStep { key, token_in });
+            }
+            if expected_token != anchor_token {
+                return Err(GraphArbError::RouteTokenMismatch {
+                    expected: anchor_token,
+                    actual: expected_token,
+                });
+            }
+            prepared.push(PreparedBatchRoute {
+                input: route,
+                steps,
+                distinct_pools,
+                min_net,
+            });
+        }
+        Ok(prepared)
+    }
+
+    fn eval_prepared_route(
+        &self,
+        route: &PreparedBatchRoute<'_>,
+        working_pools: &HashMap<(u64, String), PoolState>,
+        warm_set: &HashSet<(u64, String)>,
+        executed_so_far: usize,
+    ) -> Result<EvaluatedRouteStep, GraphArbError> {
+        let mut warm_pools_reused = 0usize;
+        let mut cold_pools_touched = 0usize;
+        for pool_key in &route.distinct_pools {
+            if warm_set.contains(pool_key) {
+                warm_pools_reused += 1;
+            } else {
+                cold_pools_touched += 1;
+            }
+        }
+        let warm_discount = mul_u256_to_u512(
+            U256::from_u64(warm_pools_reused as u64),
+            route.input.warm_pool_discount_in_anchor,
+        );
+        let amortization = if executed_so_far > 0 {
+            route.input.base_tx_amortization_in_anchor.to_u512()
+        } else {
+            U512::ZERO
+        };
+        let total_discount = warm_discount
+            .checked_add(amortization)
+            .ok_or(GraphArbError::Overflow)?;
+        let effective_cost = route
+            .input
+            .gas_cost_in_anchor
+            .to_u512()
+            .checked_sub(total_discount)
+            .unwrap_or(U512::ZERO)
+            .to_u256()
+            .expect("effective_cost <= gas_cost_in_anchor fits U256");
+
+        let mut staged: HashMap<(u64, String), PoolState> = HashMap::new();
+        let mut hops = Vec::with_capacity(route.steps.len());
+        let mut cur_amount = route.input.amount_in;
+        for (hop_idx, step) in route.steps.iter().enumerate() {
+            let pool = staged
+                .get(&step.key)
+                .or_else(|| working_pools.get(&step.key))
+                .or_else(|| self.pools.get(&step.key))
+                .expect("validated pool exists in graph");
+            match pool.apply_exact_in(&step.token_in, cur_amount) {
+                Ok((updated_pool, quote_out)) => {
+                    staged.insert(step.key.clone(), updated_pool);
+                    cur_amount = quote_out.amount_out;
+                    hops.push(CycleHop {
+                        pool_id: quote_out.pool_id,
+                        kind: quote_out.kind,
+                        token_in: quote_out.token_in,
+                        token_out: quote_out.token_out,
+                        amount_in: quote_out.amount_in,
+                        amount_out: quote_out.amount_out,
+                    });
+                }
+                Err(_) => {
+                    let net =
+                        SignedU512::diff(U512::ZERO, route.input.failure_cost_in_anchor.to_u512());
+                    return Ok(EvaluatedRouteStep {
+                        outcome: BatchRouteOutcome {
+                            route_id: route.input.route_id.clone(),
+                            status: STATUS_REVERTED.to_string(),
+                            hops,
+                            amount_in: route.input.amount_in,
+                            amount_out: U256::ZERO,
+                            gross_profit_signed: "0".to_string(),
+                            effective_cost: route.input.failure_cost_in_anchor,
+                            net_profit_signed: net.to_dec_string(),
+                            failure_hop: Some(hop_idx),
+                            cold_pools_touched,
+                            warm_pools_reused,
+                        },
+                        net,
+                        staged: HashMap::new(),
+                    });
+                }
+            }
+        }
+
+        let gross = SignedU512::diff(cur_amount.to_u512(), route.input.amount_in.to_u512());
+        let net = gross
+            .checked_sub(SignedU512::from_u256(effective_cost))
+            .ok_or(GraphArbError::Overflow)?;
+        let status = if net >= route.min_net {
+            STATUS_EXECUTED
+        } else {
+            STATUS_BELOW_MIN_NET
+        };
+        let keep_staged = if status == STATUS_EXECUTED {
+            staged
+        } else {
+            HashMap::new()
+        };
+        Ok(EvaluatedRouteStep {
+            outcome: BatchRouteOutcome {
+                route_id: route.input.route_id.clone(),
+                status: status.to_string(),
+                hops,
+                amount_in: route.input.amount_in,
+                amount_out: cur_amount,
+                gross_profit_signed: gross.to_dec_string(),
+                effective_cost,
+                net_profit_signed: net.to_dec_string(),
+                failure_hop: None,
+                cold_pools_touched,
+                warm_pools_reused,
+            },
+            net,
+            staged: keep_staged,
+        })
+    }
+
+    pub fn simulate_route_batch(
+        &self,
+        routes: &[BatchRouteInput],
+    ) -> Result<BatchSimulationReport, GraphArbError> {
+        let start = Instant::now();
+        let prepared = self.prepare_batch_routes(routes)?;
+        let empty_pools: HashMap<(u64, String), PoolState> = HashMap::new();
+        let empty_warm: HashSet<(u64, String)> = HashSet::new();
+
+        let mut working_pools: HashMap<(u64, String), PoolState> = HashMap::new();
+        let mut warm_set: HashSet<(u64, String)> = HashSet::new();
+        let mut ordered_outcomes = Vec::with_capacity(prepared.len());
+        let mut independent_outcomes = Vec::with_capacity(prepared.len());
+        let mut ordered_total_net = SignedU512::ZERO;
+        let mut independent_total_net = SignedU512::ZERO;
+        let mut ordered_executed_count = 0usize;
+        let mut warm_pools_reused_total = 0usize;
+
+        for route in &prepared {
+            let ord_step =
+                self.eval_prepared_route(route, &working_pools, &warm_set, ordered_executed_count)?;
+            match ord_step.outcome.status.as_str() {
+                STATUS_EXECUTED => {
+                    for (k, v) in ord_step.staged {
+                        working_pools.insert(k, v);
+                    }
+                    for pool_key in &route.distinct_pools {
+                        warm_set.insert(pool_key.clone());
+                    }
+                    ordered_executed_count += 1;
+                    warm_pools_reused_total += ord_step.outcome.warm_pools_reused;
+                    ordered_total_net = ordered_total_net
+                        .checked_add(ord_step.net)
+                        .ok_or(GraphArbError::Overflow)?;
+                }
+                STATUS_REVERTED => {
+                    ordered_total_net = ordered_total_net
+                        .checked_add(ord_step.net)
+                        .ok_or(GraphArbError::Overflow)?;
+                }
+                STATUS_BELOW_MIN_NET => {}
+                _ => unreachable!("status is one of executed/reverted/below_min_net"),
+            }
+            ordered_outcomes.push(ord_step.outcome);
+
+            let ind_step = self.eval_prepared_route(route, &empty_pools, &empty_warm, 0)?;
+            if matches!(
+                ind_step.outcome.status.as_str(),
+                STATUS_EXECUTED | STATUS_REVERTED
+            ) {
+                independent_total_net = independent_total_net
+                    .checked_add(ind_step.net)
+                    .ok_or(GraphArbError::Overflow)?;
+            }
+            independent_outcomes.push(ind_step.outcome);
+        }
+
+        let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        Ok(BatchSimulationReport {
+            ordered_outcomes,
+            independent_outcomes,
+            ordered_total_net_signed: ordered_total_net.to_dec_string(),
+            independent_total_net_signed: independent_total_net.to_dec_string(),
+            ordered_executed_count,
+            warm_pools_reused_total,
+            elapsed_ns,
+        })
+    }
+
+    pub fn optimize_combo_routes(
+        &self,
+        candidates: &[BatchRouteInput],
+        options: &ComboOptimizeOptions,
+    ) -> Result<ComboOptimizeReport, GraphArbError> {
+        let start = Instant::now();
+        if !(1..=MAX_COMBO_BUNDLE_SIZE).contains(&options.max_bundle_size) {
+            return Err(GraphArbError::InvalidBatch(format!(
+                "max_bundle_size must be in 1..={MAX_COMBO_BUNDLE_SIZE}, got {}",
+                options.max_bundle_size
+            )));
+        }
+        if !(1..=MAX_COMBO_BEAM_WIDTH).contains(&options.beam_width) {
+            return Err(GraphArbError::InvalidBatch(format!(
+                "beam_width must be in 1..={MAX_COMBO_BEAM_WIDTH}, got {}",
+                options.beam_width
+            )));
+        }
+        if !(1..=MAX_COMBO_EVALS).contains(&options.max_evals) {
+            return Err(GraphArbError::InvalidBatch(format!(
+                "max_evals must be in 1..={MAX_COMBO_EVALS}, got {}",
+                options.max_evals
+            )));
+        }
+
+        let prepared = self.prepare_batch_routes(candidates)?;
+        let empty_pools: HashMap<(u64, String), PoolState> = HashMap::new();
+        let empty_warm: HashSet<(u64, String)> = HashSet::new();
+        let min_marginal_u512 = options.min_marginal_net.to_u512();
+
+        let mut standalone = Vec::with_capacity(prepared.len());
+        let mut best_standalone_idx: Option<usize> = None;
+        let mut best_standalone_net = SignedU512::ZERO;
+        for (idx, route) in prepared.iter().enumerate() {
+            let eval = self.eval_prepared_route(route, &empty_pools, &empty_warm, 0)?;
+            if eval.outcome.status == STATUS_EXECUTED
+                && eval.net.is_positive()
+                && (best_standalone_idx.is_none() || eval.net > best_standalone_net)
+            {
+                best_standalone_idx = Some(idx);
+                best_standalone_net = eval.net;
+            }
+            standalone.push(eval);
+        }
+
+        let mut dsu = UnionFind::new(prepared.len());
+        let mut pool_owner: HashMap<(u64, String), usize> = HashMap::new();
+        for (idx, route) in prepared.iter().enumerate() {
+            for pool_key in &route.distinct_pools {
+                if let Some(&owner) = pool_owner.get(pool_key) {
+                    dsu.union(owner, idx);
+                } else {
+                    pool_owner.insert(pool_key.clone(), idx);
+                }
+            }
+        }
+        let mut component_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for idx in 0..prepared.len() {
+            let root = dsu.find(idx);
+            component_map.entry(root).or_default().push(idx);
+        }
+        let conflict_component_count = component_map.len();
+
+        let mut evals_used = 0usize;
+        let mut selected_indices: Vec<usize> = Vec::new();
+
+        #[derive(Clone)]
+        struct BeamState {
+            route_indices: Vec<usize>,
+            working_pools: HashMap<(u64, String), PoolState>,
+            warm_set: HashSet<(u64, String)>,
+            total_net: SignedU512,
+        }
+
+        for mut comp_routes in component_map.into_values() {
+            comp_routes.sort_by(|&a, &b| standalone[b].net.cmp(&standalone[a].net).then(a.cmp(&b)));
+
+            let mut best_bundle: Vec<usize> = Vec::new();
+            let mut best_bundle_net = SignedU512::ZERO;
+            for &idx in &comp_routes {
+                if standalone[idx].outcome.status == STATUS_EXECUTED
+                    && standalone[idx].net.is_positive()
+                    && (best_bundle.is_empty() || standalone[idx].net > best_bundle_net)
+                {
+                    best_bundle = vec![idx];
+                    best_bundle_net = standalone[idx].net;
+                }
+            }
+
+            if options.max_bundle_size == 2 {
+                for &i in &comp_routes {
+                    if standalone[i].outcome.status != STATUS_EXECUTED {
+                        continue;
+                    }
+                    if !options.allow_conditional_negative_standalone
+                        && !standalone[i].net.is_positive()
+                    {
+                        continue;
+                    }
+                    let mut warm_after_i: HashSet<(u64, String)> = HashSet::new();
+                    for pool_key in &prepared[i].distinct_pools {
+                        warm_after_i.insert(pool_key.clone());
+                    }
+                    for &j in &comp_routes {
+                        if i == j {
+                            continue;
+                        }
+                        if evals_used >= options.max_evals {
+                            break;
+                        }
+                        let j_standalone_positive = standalone[j].outcome.status == STATUS_EXECUTED
+                            && standalone[j].net.is_positive();
+                        if !j_standalone_positive && !options.allow_conditional_negative_standalone
+                        {
+                            continue;
+                        }
+                        evals_used += 1;
+                        let step_j = self.eval_prepared_route(
+                            &prepared[j],
+                            &standalone[i].staged,
+                            &warm_after_i,
+                            1,
+                        )?;
+                        if step_j.outcome.status != STATUS_EXECUTED {
+                            continue;
+                        }
+                        let marginal = step_j.net;
+                        if !marginal.is_positive() || marginal.mag < min_marginal_u512 {
+                            continue;
+                        }
+                        let total_net = standalone[i]
+                            .net
+                            .checked_add(marginal)
+                            .ok_or(GraphArbError::Overflow)?;
+                        if total_net.is_positive()
+                            && (best_bundle.is_empty()
+                                || total_net > best_bundle_net
+                                || (total_net == best_bundle_net
+                                    && [i, j].as_slice() < best_bundle.as_slice()))
+                        {
+                            best_bundle = vec![i, j];
+                            best_bundle_net = total_net;
+                        }
+                    }
+                    if evals_used >= options.max_evals {
+                        break;
+                    }
+                }
+            } else if options.max_bundle_size > 2 {
+                let mut beam: Vec<BeamState> = Vec::new();
+                for &idx in &comp_routes {
+                    if standalone[idx].outcome.status != STATUS_EXECUTED {
+                        continue;
+                    }
+                    if !options.allow_conditional_negative_standalone
+                        && !standalone[idx].net.is_positive()
+                    {
+                        continue;
+                    }
+                    let mut warm_set: HashSet<(u64, String)> = HashSet::new();
+                    for pool_key in &prepared[idx].distinct_pools {
+                        warm_set.insert(pool_key.clone());
+                    }
+                    beam.push(BeamState {
+                        route_indices: vec![idx],
+                        working_pools: standalone[idx].staged.clone(),
+                        warm_set,
+                        total_net: standalone[idx].net,
+                    });
+                    if beam.len() >= options.beam_width {
+                        break;
+                    }
+                }
+
+                for _depth in 2..=options.max_bundle_size {
+                    if evals_used >= options.max_evals || beam.is_empty() {
+                        break;
+                    }
+                    let mut next_beam: Vec<BeamState> = Vec::new();
+                    for state in &beam {
+                        for &cand_idx in &comp_routes {
+                            if evals_used >= options.max_evals {
+                                break;
+                            }
+                            if state.route_indices.contains(&cand_idx) {
+                                continue;
+                            }
+                            let standalone_pos = standalone[cand_idx].outcome.status
+                                == STATUS_EXECUTED
+                                && standalone[cand_idx].net.is_positive();
+                            if !standalone_pos {
+                                if !options.allow_conditional_negative_standalone {
+                                    continue;
+                                }
+                                let shares_pool = prepared[cand_idx]
+                                    .distinct_pools
+                                    .iter()
+                                    .any(|p| state.warm_set.contains(p));
+                                if !shares_pool {
+                                    continue;
+                                }
+                            }
+                            evals_used += 1;
+                            let step = self.eval_prepared_route(
+                                &prepared[cand_idx],
+                                &state.working_pools,
+                                &state.warm_set,
+                                state.route_indices.len(),
+                            )?;
+                            if step.outcome.status != STATUS_EXECUTED {
+                                continue;
+                            }
+                            let marginal = step.net;
+                            if !marginal.is_positive() || marginal.mag < min_marginal_u512 {
+                                continue;
+                            }
+                            let total_net = state
+                                .total_net
+                                .checked_add(marginal)
+                                .ok_or(GraphArbError::Overflow)?;
+                            let mut next_indices = state.route_indices.clone();
+                            next_indices.push(cand_idx);
+                            let mut next_pools = state.working_pools.clone();
+                            for (k, v) in step.staged {
+                                next_pools.insert(k, v);
+                            }
+                            let mut next_warm = state.warm_set.clone();
+                            for pool_key in &prepared[cand_idx].distinct_pools {
+                                next_warm.insert(pool_key.clone());
+                            }
+                            if total_net.is_positive()
+                                && (best_bundle.is_empty()
+                                    || total_net > best_bundle_net
+                                    || (total_net == best_bundle_net
+                                        && next_indices.as_slice() < best_bundle.as_slice()))
+                            {
+                                best_bundle = next_indices.clone();
+                                best_bundle_net = total_net;
+                            }
+                            next_beam.push(BeamState {
+                                route_indices: next_indices,
+                                working_pools: next_pools,
+                                warm_set: next_warm,
+                                total_net,
+                            });
+                        }
+                        if evals_used >= options.max_evals {
+                            break;
+                        }
+                    }
+                    next_beam.sort_by(|a, b| {
+                        b.total_net
+                            .cmp(&a.total_net)
+                            .then_with(|| a.route_indices.cmp(&b.route_indices))
+                    });
+                    next_beam.truncate(options.beam_width);
+                    beam = next_beam;
+                }
+            }
+
+            selected_indices.extend(best_bundle);
+        }
+
+        let selected_inputs: Vec<BatchRouteInput> = selected_indices
+            .iter()
+            .map(|&idx| candidates[idx].clone())
+            .collect();
+        let selected_route_ids: Vec<String> =
+            selected_inputs.iter().map(|r| r.route_id.clone()).collect();
+        let ordered_report = if selected_inputs.is_empty() {
+            BatchSimulationReport {
+                ordered_outcomes: Vec::new(),
+                independent_outcomes: Vec::new(),
+                ordered_total_net_signed: "0".to_string(),
+                independent_total_net_signed: "0".to_string(),
+                ordered_executed_count: 0,
+                warm_pools_reused_total: 0,
+                elapsed_ns: 0,
+            }
+        } else {
+            self.simulate_route_batch(&selected_inputs)?
+        };
+        let ordered_total_net = SignedU512::from_dec_str(&ordered_report.ordered_total_net_signed)?;
+        let incremental_net = ordered_total_net
+            .checked_sub(best_standalone_net)
+            .ok_or(GraphArbError::Overflow)?;
+        let best_standalone_route_id =
+            best_standalone_idx.map(|idx| candidates[idx].route_id.clone());
+        let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        Ok(ComboOptimizeReport {
+            selected_route_ids,
+            ordered_report,
+            best_standalone_route_id,
+            best_standalone_net_signed: best_standalone_net.to_dec_string(),
+            incremental_net_signed: incremental_net.to_dec_string(),
+            conflict_component_count,
+            evals_used,
+            elapsed_ns,
         })
     }
 
@@ -3410,5 +4336,584 @@ mod tests {
         graph.upsert_pool(make_pool("a0", 615, 1497)).unwrap();
         assert!(graph.topology.get().is_none());
         assert_eq!(scan(&graph).cycles_evaluated, 6);
+    }
+
+    fn make_v2_pool_named(id: &str, token0: &str, token1: &str, r0: u128, r1: u128) -> PoolState {
+        PoolState {
+            chain_id: 8453,
+            pool_id: id.into(),
+            kind: PoolKind::V2,
+            token0: token0.into(),
+            token1: token1.into(),
+            decimals0: 18,
+            decimals1: 18,
+            fee_pips: 3000,
+            reserve0: Some(U256::from_u128(r0)),
+            reserve1: Some(U256::from_u128(r1)),
+            sqrt_price_x96: None,
+            tick: None,
+            liquidity: None,
+            ticks: Vec::new(),
+            v4_tick_spacing: None,
+            bitmap_tick_spacing: None,
+            block_number: 100,
+            timestamp_ms: 1_000_000,
+        }
+    }
+
+    fn make_cl_pool(id: &str, kind: PoolKind, tick: i32, liquidity: u128) -> PoolState {
+        PoolState {
+            chain_id: 8453,
+            pool_id: id.into(),
+            kind,
+            token0: "t0".into(),
+            token1: "t1".into(),
+            decimals0: 18,
+            decimals1: 18,
+            fee_pips: 3000,
+            reserve0: None,
+            reserve1: None,
+            sqrt_price_x96: Some(sqrt_price_at_tick(tick).unwrap()),
+            tick: Some(tick),
+            liquidity: Some(liquidity),
+            ticks: Vec::new(),
+            v4_tick_spacing: None,
+            bitmap_tick_spacing: None,
+            block_number: 100,
+            timestamp_ms: 1_000_000,
+        }
+        .normalized_and_validated()
+        .unwrap()
+    }
+
+    fn make_route(
+        id: &str,
+        anchor: &str,
+        steps: Vec<(&str, &str)>,
+        amount_in: u128,
+        gas_cost: u128,
+        failure_cost: u128,
+        min_net: &str,
+    ) -> BatchRouteInput {
+        BatchRouteInput {
+            route_id: id.into(),
+            anchor_token: anchor.into(),
+            steps: steps
+                .into_iter()
+                .map(|(pool_id, token_in)| RouteStep {
+                    chain_id: 8453,
+                    pool_id: pool_id.into(),
+                    token_in: token_in.into(),
+                })
+                .collect(),
+            amount_in: U256::from_u128(amount_in),
+            gas_cost_in_anchor: U256::from_u128(gas_cost),
+            failure_cost_in_anchor: U256::from_u128(failure_cost),
+            min_net_in_anchor: min_net.into(),
+            warm_pool_discount_in_anchor: U256::ZERO,
+            base_tx_amortization_in_anchor: U256::ZERO,
+        }
+    }
+
+    #[test]
+    fn signed_u512_handles_beyond_i128_and_invalid_inputs() {
+        let big = U256::MAX;
+        let doubled = SignedU512::from_u256(big)
+            .checked_add(SignedU512::from_u256(big))
+            .unwrap();
+        let dec = doubled.to_dec_string();
+        assert_eq!(SignedU512::from_dec_str(&dec).unwrap(), doubled);
+        let neg_doubled = SignedU512::ZERO.checked_sub(doubled).unwrap();
+        let neg_dec = neg_doubled.to_dec_string();
+        assert!(neg_dec.starts_with('-'));
+        assert_eq!(SignedU512::from_dec_str(&neg_dec).unwrap(), neg_doubled);
+        assert!(neg_doubled < SignedU512::ZERO);
+        assert!(SignedU512::ZERO < doubled);
+        assert_eq!(SignedU512::from_dec_str("-0").unwrap(), SignedU512::ZERO);
+        assert_eq!(SignedU512::from_dec_str("+0").unwrap(), SignedU512::ZERO);
+        assert_eq!(SignedU512::ZERO.to_dec_string(), "0");
+        for bad in ["", "-", "+", "abc", " 1", "1 ", "--1"] {
+            assert!(
+                matches!(
+                    SignedU512::from_dec_str(bad),
+                    Err(GraphArbError::InvalidSignedInt(_))
+                ),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_exact_in_mutates_state_for_all_pool_kinds() {
+        // V2
+        let v2 = make_v2_pool_named("v2", "t0", "t1", 1_000_000, 2_000_000);
+        let q0 = v2.quote_exact_in("t0", U256::from_u64(100_000)).unwrap();
+        let (v2_after, q1) = v2.apply_exact_in("t0", U256::from_u64(100_000)).unwrap();
+        assert_eq!(q0, q1);
+        assert_eq!(v2_after.reserve0, Some(U256::from_u64(1_100_000)));
+        assert_eq!(
+            v2_after.reserve1,
+            Some(
+                U256::from_u64(2_000_000)
+                    .checked_sub(q1.amount_out)
+                    .unwrap()
+            )
+        );
+        let q_next = v2_after
+            .quote_exact_in("t0", U256::from_u64(100_000))
+            .unwrap();
+        assert!(q_next.amount_out < q1.amount_out);
+        let q_rev_before = v2.quote_exact_in("t1", U256::from_u64(100_000)).unwrap();
+        let q_rev_after = v2_after
+            .quote_exact_in("t1", U256::from_u64(100_000))
+            .unwrap();
+        assert!(q_rev_after.amount_out > q_rev_before.amount_out);
+
+        // AerodromeStable
+        let mut stable = make_v2_pool_named(
+            "st",
+            "t0",
+            "t1",
+            1_000_000_000_000_000_000_000,
+            1_000_000_000_000_000_000_000,
+        );
+        stable.kind = PoolKind::AerodromeStable;
+        stable.fee_pips = 400;
+        let stable_in = U256::from_u128(200_000_000_000_000_000_000);
+        let sq0 = stable.quote_exact_in("t0", stable_in).unwrap();
+        let (stable_after, sq1) = stable.apply_exact_in("t0", stable_in).unwrap();
+        assert_eq!(sq0, sq1);
+        assert_eq!(
+            stable_after.reserve0,
+            Some(U256::from_u128(1_200_000_000_000_000_000_000))
+        );
+        assert_eq!(
+            stable_after.reserve1,
+            Some(
+                U256::from_u128(1_000_000_000_000_000_000_000)
+                    .checked_sub(sq1.amount_out)
+                    .unwrap()
+            )
+        );
+        let sq_next = stable_after.quote_exact_in("t0", stable_in).unwrap();
+        assert!(sq_next.amount_out < sq1.amount_out);
+
+        // V3, Slipstream, V4
+        for kind in [PoolKind::V3, PoolKind::Slipstream, PoolKind::V4] {
+            let pool = make_cl_pool("cl", kind, 0, 10_000_000);
+            let before_p = pool.sqrt_price_x96.unwrap();
+            let cq0 = pool.quote_exact_in("t0", U256::from_u64(500_000)).unwrap();
+            let (after_zfo, cq1) = pool.apply_exact_in("t0", U256::from_u64(500_000)).unwrap();
+            assert_eq!(cq0, cq1);
+            assert!(after_zfo.sqrt_price_x96.unwrap() < before_p);
+            assert!(after_zfo.tick.unwrap() <= pool.tick.unwrap());
+            assert_eq!(after_zfo.liquidity, pool.liquidity);
+            let cq_next = after_zfo
+                .quote_exact_in("t0", U256::from_u64(500_000))
+                .unwrap();
+            assert!(cq_next.amount_out < cq1.amount_out);
+
+            let (after_ofz, _) = pool.apply_exact_in("t1", U256::from_u64(500_000)).unwrap();
+            assert!(after_ofz.sqrt_price_x96.unwrap() > before_p);
+        }
+    }
+
+    #[test]
+    fn batch_sim_validation_rejects_malformed_inputs() {
+        let mut graph = PoolGraph::new();
+        graph
+            .upsert_pools(vec![
+                make_v2_pool_named("p1", "a", "b", 10_000, 20_000),
+                make_v2_pool_named("p2", "a", "b", 10_000, 10_000),
+            ])
+            .unwrap();
+        assert!(matches!(
+            graph.simulate_route_batch(&[]),
+            Err(GraphArbError::InvalidBatch(_))
+        ));
+        let good = make_route("r1", "a", vec![("p1", "a"), ("p2", "b")], 100, 0, 5, "0");
+        assert!(matches!(
+            graph.simulate_route_batch(&[good.clone(), good.clone()]),
+            Err(GraphArbError::InvalidBatch(_))
+        ));
+        let mut empty_steps = good.clone();
+        empty_steps.steps.clear();
+        assert!(matches!(
+            graph.simulate_route_batch(&[empty_steps]),
+            Err(GraphArbError::EmptyRoute)
+        ));
+        let bad_anchor = make_route("r_anchor", "a", vec![("p1", "a")], 100, 0, 5, "0");
+        assert!(matches!(
+            graph.simulate_route_batch(&[bad_anchor]),
+            Err(GraphArbError::RouteTokenMismatch { .. })
+        ));
+        let mut bad_signed = good;
+        bad_signed.min_net_in_anchor = "nope".into();
+        assert!(matches!(
+            graph.simulate_route_batch(&[bad_signed]),
+            Err(GraphArbError::InvalidSignedInt(_))
+        ));
+    }
+
+    #[test]
+    fn batch_sim_shared_pool_contention_and_order_dependence() {
+        let mut graph = PoolGraph::new();
+        graph
+            .upsert_pools(vec![
+                make_v2_pool_named("p_rich", "a", "b", 1_000, 2_200),
+                make_v2_pool_named("p_ref", "a", "b", 1_000, 1_000),
+            ])
+            .unwrap();
+        let r_big = make_route(
+            "big",
+            "a",
+            vec![("p_rich", "a"), ("p_ref", "b")],
+            180,
+            10,
+            5,
+            "0",
+        );
+        let r_small = make_route(
+            "small",
+            "a",
+            vec![("p_rich", "a"), ("p_ref", "b")],
+            60,
+            10,
+            5,
+            "0",
+        );
+
+        let report_big_first = graph
+            .simulate_route_batch(&[r_big.clone(), r_small.clone()])
+            .unwrap();
+        let report_small_first = graph.simulate_route_batch(&[r_small, r_big]).unwrap();
+
+        assert_eq!(report_big_first.independent_outcomes[0].status, "executed");
+        assert_eq!(report_big_first.independent_outcomes[1].status, "executed");
+        let ord_tot_big =
+            SignedU512::from_dec_str(&report_big_first.ordered_total_net_signed).unwrap();
+        let ind_tot_big =
+            SignedU512::from_dec_str(&report_big_first.independent_total_net_signed).unwrap();
+        assert!(ord_tot_big < ind_tot_big);
+
+        let ord_tot_small =
+            SignedU512::from_dec_str(&report_small_first.ordered_total_net_signed).unwrap();
+        assert_ne!(ord_tot_big, ord_tot_small);
+        assert_ne!(
+            report_big_first.ordered_outcomes[0].amount_out,
+            report_small_first.ordered_outcomes[1].amount_out
+        );
+    }
+
+    #[test]
+    fn batch_sim_warm_pool_discount_and_base_tx_amortization() {
+        let mut graph = PoolGraph::new();
+        graph
+            .upsert_pools(vec![
+                make_v2_pool_named("p1", "a", "b", 10_000, 20_000),
+                make_v2_pool_named("p2", "a", "b", 10_000, 10_000),
+                make_v2_pool_named("p3", "a", "b", 10_000, 20_000),
+            ])
+            .unwrap();
+        let mut r1 = make_route("r1", "a", vec![("p1", "a"), ("p2", "b")], 100, 20, 5, "0");
+        r1.warm_pool_discount_in_anchor = U256::from_u64(7);
+        r1.base_tx_amortization_in_anchor = U256::from_u64(10);
+
+        let mut r2 = make_route("r2", "a", vec![("p3", "a"), ("p2", "b")], 100, 20, 5, "0");
+        r2.warm_pool_discount_in_anchor = U256::from_u64(7);
+        r2.base_tx_amortization_in_anchor = U256::from_u64(10);
+
+        // r3 exceeds gas cost with discounts -> effective_cost saturates to 0
+        let mut r3 = make_route("r3", "a", vec![("p1", "a"), ("p2", "b")], 50, 20, 5, "0");
+        r3.warm_pool_discount_in_anchor = U256::from_u64(15);
+        r3.base_tx_amortization_in_anchor = U256::from_u64(10);
+
+        let report = graph.simulate_route_batch(&[r1, r2, r3]).unwrap();
+        assert_eq!(report.ordered_executed_count, 3);
+        assert_eq!(report.ordered_outcomes[0].cold_pools_touched, 2);
+        assert_eq!(report.ordered_outcomes[0].warm_pools_reused, 0);
+        assert_eq!(
+            report.ordered_outcomes[0].effective_cost,
+            U256::from_u64(20)
+        );
+
+        assert_eq!(report.ordered_outcomes[1].cold_pools_touched, 1);
+        assert_eq!(report.ordered_outcomes[1].warm_pools_reused, 1);
+        // 20 - 1*7 - 10 = 3
+        assert_eq!(report.ordered_outcomes[1].effective_cost, U256::from_u64(3));
+
+        assert_eq!(report.ordered_outcomes[2].cold_pools_touched, 0);
+        assert_eq!(report.ordered_outcomes[2].warm_pools_reused, 2);
+        // 20 - 2*15 - 10 -> saturates at 0
+        assert_eq!(report.ordered_outcomes[2].effective_cost, U256::ZERO);
+        assert_eq!(report.warm_pools_reused_total, 3);
+    }
+
+    #[test]
+    fn batch_sim_reverted_and_below_min_net_preserve_state_and_warm_set() {
+        let mut graph = PoolGraph::new();
+        let cl_tiny = PoolState {
+            chain_id: 8453,
+            pool_id: "cl_tiny".into(),
+            kind: PoolKind::V4,
+            token0: "t0".into(),
+            token1: "t1".into(),
+            decimals0: 18,
+            decimals1: 18,
+            fee_pips: 3000,
+            reserve0: None,
+            reserve1: None,
+            sqrt_price_x96: Some(sqrt_price_at_tick(-254).unwrap()),
+            tick: Some(-254),
+            liquidity: Some(10_000),
+            ticks: vec![TickLiquidity {
+                tick: -258,
+                liquidity_net: 10_000,
+            }],
+            v4_tick_spacing: Some(1),
+            bitmap_tick_spacing: None,
+            block_number: 100,
+            timestamp_ms: 1_000_000,
+        }
+        .normalized_and_validated()
+        .unwrap();
+        graph
+            .upsert_pools(vec![
+                make_v2_pool_named("p1", "a", "b", 10_000, 20_000),
+                make_v2_pool_named("p2", "a", "b", 10_000, 10_000),
+                make_v2_pool_named("p_t0", "a", "t0", 10_000, 10_000),
+                make_v2_pool_named("p_t1", "t1", "a", 10_000, 10_000),
+                cl_tiny,
+            ])
+            .unwrap();
+
+        let r_revert = make_route(
+            "revert",
+            "a",
+            vec![("p_t0", "a"), ("cl_tiny", "t0"), ("p_t1", "t1")],
+            500,
+            10,
+            7,
+            "0",
+        );
+        let r_below = make_route(
+            "below",
+            "a",
+            vec![("p1", "a"), ("p2", "b")],
+            100,
+            10,
+            5,
+            "999999",
+        );
+        let mut r_after = make_route(
+            "after",
+            "a",
+            vec![("p1", "a"), ("p2", "b")],
+            100,
+            10,
+            5,
+            "0",
+        );
+        r_after.warm_pool_discount_in_anchor = U256::from_u64(5);
+        r_after.base_tx_amortization_in_anchor = U256::from_u64(5);
+
+        let report = graph
+            .simulate_route_batch(&[r_revert, r_below, r_after])
+            .unwrap();
+        assert_eq!(report.ordered_outcomes[0].status, "reverted");
+        assert_eq!(report.ordered_outcomes[0].failure_hop, Some(1));
+        assert_eq!(report.ordered_outcomes[0].gross_profit_signed, "0");
+        assert_eq!(report.ordered_outcomes[0].effective_cost, U256::from_u64(7));
+        assert_eq!(report.ordered_outcomes[0].net_profit_signed, "-7");
+
+        assert_eq!(report.ordered_outcomes[1].status, "below_min_net");
+        assert_eq!(report.ordered_outcomes[1].failure_hop, None);
+
+        // r_after must see unmutated pool state and cold pools (neither r_revert nor r_below executed).
+        assert_eq!(report.ordered_outcomes[2].status, "executed");
+        assert_eq!(report.ordered_outcomes[2].warm_pools_reused, 0);
+        assert_eq!(report.ordered_outcomes[2].cold_pools_touched, 2);
+        assert_eq!(
+            report.ordered_outcomes[2].effective_cost,
+            U256::from_u64(10)
+        );
+        assert_eq!(
+            report.ordered_outcomes[2].amount_out,
+            report.independent_outcomes[2].amount_out
+        );
+        assert_eq!(report.ordered_executed_count, 1);
+        assert_eq!(report.warm_pools_reused_total, 0);
+
+        let after_net =
+            SignedU512::from_dec_str(&report.ordered_outcomes[2].net_profit_signed).unwrap();
+        let expected_total = after_net
+            .checked_add(SignedU512::from_dec_str("-7").unwrap())
+            .unwrap();
+        assert_eq!(
+            report.ordered_total_net_signed,
+            expected_total.to_dec_string()
+        );
+    }
+
+    #[test]
+    fn combo_optimize_rescues_conditional_route_and_splits_components() {
+        let mut graph = PoolGraph::new();
+        graph
+            .upsert_pools(vec![
+                make_v2_pool_named("p1", "a", "b", 10_000, 22_000),
+                make_v2_pool_named("p2", "a", "b", 10_000, 10_000),
+                // Disjoint component
+                make_v2_pool_named("q1", "a", "c", 10_000, 22_000),
+                make_v2_pool_named("q2", "a", "c", 10_000, 10_000),
+            ])
+            .unwrap();
+
+        let r_a = make_route("A", "a", vec![("p1", "a"), ("p2", "b")], 200, 20, 5, "0");
+        // Standalone net of B is slightly negative because cold gas=60 exceeds gross (~50),
+        // but when executed after A it gets warm_pool_discount=25 per pool (2 pools = 50)
+        // + base_tx_amortization=10 -> effective_cost = 0 -> positive marginal net!
+        let mut r_b = make_route("B", "a", vec![("p1", "a"), ("p2", "b")], 50, 60, 5, "0");
+        r_b.warm_pool_discount_in_anchor = U256::from_u64(25);
+        r_b.base_tx_amortization_in_anchor = U256::from_u64(10);
+
+        let r_c = make_route("C", "a", vec![("q1", "a"), ("q2", "c")], 150, 15, 5, "0");
+
+        let candidates = vec![r_a, r_b, r_c];
+
+        // With allow_conditional_negative_standalone = false, B is skipped
+        let opts_strict = ComboOptimizeOptions {
+            max_bundle_size: 2,
+            beam_width: 8,
+            max_evals: 100,
+            allow_conditional_negative_standalone: false,
+            min_marginal_net: U256::ZERO,
+        };
+        let strict_rep = graph
+            .optimize_combo_routes(&candidates, &opts_strict)
+            .unwrap();
+        assert_eq!(strict_rep.conflict_component_count, 2);
+        assert!(!strict_rep.selected_route_ids.contains(&"B".to_string()));
+        assert!(strict_rep.selected_route_ids.contains(&"A".to_string()));
+        assert!(strict_rep.selected_route_ids.contains(&"C".to_string()));
+
+        // With allow_conditional_negative_standalone = true, B is rescued for BOTH size=2 and size=3
+        for max_bundle_size in [2, 3] {
+            let opts_rescue = ComboOptimizeOptions {
+                max_bundle_size,
+                beam_width: 8,
+                max_evals: 100,
+                allow_conditional_negative_standalone: true,
+                min_marginal_net: U256::ZERO,
+            };
+            let rescue_rep = graph
+                .optimize_combo_routes(&candidates, &opts_rescue)
+                .unwrap();
+            assert_eq!(rescue_rep.conflict_component_count, 2);
+            assert!(rescue_rep.selected_route_ids.contains(&"A".to_string()));
+            assert!(rescue_rep.selected_route_ids.contains(&"B".to_string()));
+            assert!(rescue_rep.selected_route_ids.contains(&"C".to_string()));
+            let a_pos = rescue_rep
+                .selected_route_ids
+                .iter()
+                .position(|id| id == "A")
+                .unwrap();
+            let b_pos = rescue_rep
+                .selected_route_ids
+                .iter()
+                .position(|id| id == "B")
+                .unwrap();
+            assert!(a_pos < b_pos);
+            let strict_tot =
+                SignedU512::from_dec_str(&strict_rep.ordered_report.ordered_total_net_signed)
+                    .unwrap();
+            let rescue_tot =
+                SignedU512::from_dec_str(&rescue_rep.ordered_report.ordered_total_net_signed)
+                    .unwrap();
+            assert!(rescue_tot > strict_tot);
+            let inc = SignedU512::from_dec_str(&rescue_rep.incremental_net_signed).unwrap();
+            let best_sa = SignedU512::from_dec_str(&rescue_rep.best_standalone_net_signed).unwrap();
+            assert_eq!(rescue_tot.checked_sub(best_sa).unwrap(), inc);
+        }
+
+        // High min_marginal_net blocks B rescue
+        let opts_high_min = ComboOptimizeOptions {
+            max_bundle_size: 2,
+            beam_width: 8,
+            max_evals: 100,
+            allow_conditional_negative_standalone: true,
+            min_marginal_net: U256::from_u64(10_000),
+        };
+        let high_min_rep = graph
+            .optimize_combo_routes(&candidates, &opts_high_min)
+            .unwrap();
+        assert!(!high_min_rep.selected_route_ids.contains(&"B".to_string()));
+    }
+
+    #[test]
+    fn combo_optimize_price_shift_rescue_without_gas_discounts() {
+        // Route A adds b and removes a on p_mid, shifting its price so route B
+        // (a -> b on p_mid, b -> a on p_exit) flips from negative standalone net
+        // to positive conditional net with zero gas discounts.
+        let mut graph = PoolGraph::new();
+        graph
+            .upsert_pools(vec![
+                make_v2_pool_named("p_rich_b", "a", "b", 1_000, 5_000),
+                make_v2_pool_named("p_mid", "a", "b", 1_000, 1_000),
+                make_v2_pool_named("p_exit", "a", "b", 1_000, 900),
+            ])
+            .unwrap();
+        // A: a -> b on p_rich_b, b -> a on p_mid (adds lots of b to p_mid!)
+        let r_a = make_route(
+            "shift_a",
+            "a",
+            vec![("p_rich_b", "a"), ("p_mid", "b")],
+            400,
+            10,
+            5,
+            "0",
+        );
+        // B: a -> b on p_mid, b -> a on p_exit.
+        // Standalone: p_mid (1000/1000) -> p_exit (1000/900) is borderline/negative after gas=10.
+        // After A pushes b into p_mid, p_mid has much more b per a -> B becomes strongly profitable!
+        let r_b = make_route(
+            "rescued_b",
+            "a",
+            vec![("p_mid", "a"), ("p_exit", "b")],
+            100,
+            10,
+            5,
+            "0",
+        );
+
+        let standalone = graph
+            .simulate_route_batch(&[r_a.clone(), r_b.clone()])
+            .unwrap();
+        assert_eq!(standalone.independent_outcomes[0].status, "executed");
+        assert_eq!(standalone.independent_outcomes[1].status, "below_min_net");
+        let b_standalone_net =
+            SignedU512::from_dec_str(&standalone.independent_outcomes[1].net_profit_signed)
+                .unwrap();
+        assert!(b_standalone_net < SignedU512::ZERO);
+        assert_eq!(standalone.ordered_outcomes[1].status, "executed");
+        let b_after_a_net =
+            SignedU512::from_dec_str(&standalone.ordered_outcomes[1].net_profit_signed).unwrap();
+        assert!(b_after_a_net > SignedU512::ZERO);
+
+        let report = graph
+            .optimize_combo_routes(
+                &[r_b, r_a],
+                &ComboOptimizeOptions {
+                    max_bundle_size: 2,
+                    beam_width: 8,
+                    max_evals: 100,
+                    allow_conditional_negative_standalone: true,
+                    min_marginal_net: U256::ZERO,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.selected_route_ids, vec!["shift_a", "rescued_b"]);
+        assert_eq!(report.best_standalone_route_id.as_deref(), Some("shift_a"));
+        let inc = SignedU512::from_dec_str(&report.incremental_net_signed).unwrap();
+        assert_eq!(inc, b_after_a_net);
     }
 }
