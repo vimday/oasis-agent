@@ -327,10 +327,6 @@ def _run_ffi_differential_and_benchmark(iterations: int) -> dict[str, Any]:
         "pool_count": len(pools),
         "max_bundle_size": options.max_bundle_size,
         "zero_wei_batch_diff": batch_zero_wei_diff,
-        "below_min_net_total_sum_diff_note": (
-            "Rust graph_arb.rs excludes below_min_net from total_net_signed; "
-            "Python combo_optimizer.py sums all outcomes."
-        ),
         "ordered_total_net_diff_wei": str(ord_total_diff),
         "independent_total_net_diff_wei": str(ind_total_diff),
         "combo_exact_parity": combo_parity,

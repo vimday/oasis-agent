@@ -87,28 +87,10 @@ _TX_DIGEST = "22" * 32
 def _assert_batch_reports_equal(
     native: ComboBatchReport,
     ref: ComboBatchReport,
-    *,
-    allow_below_min_net_total_diff: bool = False,
 ) -> None:
     """Assert strict 0-wei parity between Rust FFI and Python reference simulation."""
-    if allow_below_min_net_total_diff:
-        # Rust sums executed + reverted (graph_arb.rs:1383-1416); Python sums all outcomes
-        # including below_min_net (combo_optimizer.py:617-618).
-        expected_ord = sum(
-            o.net_profit_signed
-            for o in ref.ordered_outcomes
-            if o.status in ("executed", "reverted")
-        )
-        expected_ind = sum(
-            o.net_profit_signed
-            for o in ref.independent_outcomes
-            if o.status in ("executed", "reverted")
-        )
-        assert native.ordered_total_net_signed == expected_ord
-        assert native.independent_total_net_signed == expected_ind
-    else:
-        assert native.ordered_total_net_signed == ref.ordered_total_net_signed
-        assert native.independent_total_net_signed == ref.independent_total_net_signed
+    assert native.ordered_total_net_signed == ref.ordered_total_net_signed
+    assert native.independent_total_net_signed == ref.independent_total_net_signed
     assert native.ordered_executed_count == ref.ordered_executed_count
     assert native.warm_pools_reused_total == ref.warm_pools_reused_total
     assert native.execution_eligible is False
@@ -403,7 +385,7 @@ def test_rust_vs_python_batch_simulation_zero_wei_diff(bridge: FastpathBridge) -
 
     native = simulate_route_batch_native(bridge, pools, routes)
     ref = simulate_route_batch_reference(pools, routes)
-    _assert_batch_reports_equal(native, ref, allow_below_min_net_total_diff=True)
+    _assert_batch_reports_equal(native, ref)
 
     # Confirm contention (ordered != independent), status preservation, and warm amortization.
     assert native.ordered_total_net_signed != native.independent_total_net_signed
@@ -483,9 +465,7 @@ def test_rust_vs_python_combo_two_route_and_megapack_parity(bridge: FastpathBrid
     assert native2.incremental_net_over_best_standalone == ref2.incremental_net_over_best_standalone
     assert native2.incremental_net_over_best_standalone > 0
     assert native2.conflict_component_count == ref2.conflict_component_count == 1
-    _assert_batch_reports_equal(
-        native2.ordered_report, ref2.ordered_report, allow_below_min_net_total_diff=True
-    )
+    _assert_batch_reports_equal(native2.ordered_report, ref2.ordered_report)
 
     # Disabling conditional rescue must keep only the standalone route in both Rust and Python.
     opts2_no_rescue = ComboOptimizeOptions(
@@ -520,19 +500,10 @@ def test_rust_vs_python_combo_two_route_and_megapack_parity(bridge: FastpathBrid
     assert native3.selected_route_ids == ref3.selected_route_ids
     assert native3.best_standalone_net_signed == ref3.best_standalone_net_signed
     assert native3.incremental_net_over_best_standalone == ref3.incremental_net_over_best_standalone
-    _assert_batch_reports_equal(
-        native3.ordered_report, ref3.ordered_report, allow_below_min_net_total_diff=True
-    )
+    _assert_batch_reports_equal(native3.ordered_report, ref3.ordered_report)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Known differential discrepancy: Rust graph_arb.rs:1402 excludes below_min_net "
-        "from total_net_signed, whereas Python combo_optimizer.py:617-618 sums all outcomes."
-    ),
-)
-def test_known_below_min_net_total_sum_parity(bridge: FastpathBridge) -> None:
+def test_below_min_net_total_sum_parity(bridge: FastpathBridge) -> None:
     e18 = 10**18
     pools = _rescue_pools()
     route = ComboRouteInput(

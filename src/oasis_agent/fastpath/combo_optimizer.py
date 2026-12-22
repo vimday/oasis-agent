@@ -614,8 +614,16 @@ def simulate_route_batch_reference(
     return ComboBatchReport(
         ordered_outcomes=tuple(ordered_outcomes),
         independent_outcomes=tuple(independent_outcomes),
-        ordered_total_net_signed=sum(o.net_profit_signed for o in ordered_outcomes),
-        independent_total_net_signed=sum(o.net_profit_signed for o in independent_outcomes),
+        # Unexecuted ``below_min_net`` routes do not mutate state or realize PnL; sum executed +
+        # reverted only to match Rust ``graph_arb.rs`` identically.
+        ordered_total_net_signed=sum(
+            o.net_profit_signed for o in ordered_outcomes if o.status in ("executed", "reverted")
+        ),
+        independent_total_net_signed=sum(
+            o.net_profit_signed
+            for o in independent_outcomes
+            if o.status in ("executed", "reverted")
+        ),
         ordered_executed_count=ordered_executed,
         warm_pools_reused_total=warm_reused_total,
         elapsed_ns=elapsed_ns,
