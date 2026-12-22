@@ -412,39 +412,46 @@ contract OasisBatchCycleExecutor is Ownable2Step {
         // Bounded validation loop (`1..8` cycles, `<= 16` total legs); reverts abort malformed batches.
         // forge-lint: disable-start(require-revert-in-loop)
         for (uint256 i = 0; i < cycleCount;) {
-            CycleSpec calldata cycle = params.cycles[i];
-            if (cycle.initialAmount == 0) revert ZeroAmount();
-
-            uint256 legCount = cycle.legs.length;
-            if (legCount < _MIN_LEGS_PER_CYCLE || legCount > _MAX_LEGS_PER_CYCLE) {
-                revert InvalidLegCount(legCount);
-            }
-            totalLegs += legCount;
+            totalLegs += _validateCycle(params.cycles[i], profitToken);
             if (totalLegs > _MAX_TOTAL_LEGS) {
                 revert TooManyTotalLegs(totalLegs);
             }
-
-            if (
-                cycle.legs[0].tokenIn != profitToken
-                    || cycle.legs[legCount - 1].tokenOut != profitToken
-            ) {
-                revert InvalidCyclePath();
-            }
-
-            uint256 lastIdx = legCount - 1;
-            for (uint256 j = 0; j < legCount;) {
-                SwapLeg calldata leg = cycle.legs[j];
-                _validateLegPoolOnly(leg);
-                if (j < lastIdx) {
-                    if (!approvedTokens[leg.tokenOut]) revert UnapprovedToken(leg.tokenOut);
-                    if (leg.tokenOut != cycle.legs[j + 1].tokenIn) revert InvalidCyclePath();
-                }
-                unchecked {
-                    ++j;
-                }
-            }
             unchecked {
                 ++i;
+            }
+        }
+        // forge-lint: disable-end(require-revert-in-loop)
+    }
+
+    function _validateCycle(CycleSpec calldata cycle, address profitToken)
+        private
+        view
+        returns (uint256 legCount)
+    {
+        // Called only from bounded `_validateBatch` loop (`1..8` cycles, `<= 16` total legs).
+        // forge-lint: disable-start(require-revert-in-loop)
+        if (cycle.initialAmount == 0) revert ZeroAmount();
+
+        legCount = cycle.legs.length;
+        if (legCount < _MIN_LEGS_PER_CYCLE || legCount > _MAX_LEGS_PER_CYCLE) {
+            revert InvalidLegCount(legCount);
+        }
+        if (
+            cycle.legs[0].tokenIn != profitToken || cycle.legs[legCount - 1].tokenOut != profitToken
+        ) {
+            revert InvalidCyclePath();
+        }
+
+        uint256 lastIdx = legCount - 1;
+        for (uint256 j = 0; j < legCount;) {
+            SwapLeg calldata leg = cycle.legs[j];
+            _validateLegPoolOnly(leg);
+            if (j < lastIdx) {
+                if (!approvedTokens[leg.tokenOut]) revert UnapprovedToken(leg.tokenOut);
+                if (leg.tokenOut != cycle.legs[j + 1].tokenIn) revert InvalidCyclePath();
+            }
+            unchecked {
+                ++j;
             }
         }
         // forge-lint: disable-end(require-revert-in-loop)

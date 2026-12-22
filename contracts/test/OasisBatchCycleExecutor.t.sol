@@ -651,6 +651,120 @@ contract OasisBatchCycleExecutorTest is Test {
         executor.executeBatch(pBadTok);
     }
 
+    function _repeatTwoHopLegs(uint256 pairs)
+        private
+        view
+        returns (OasisBatchCycleExecutor.SwapLeg[] memory legs)
+    {
+        OasisBatchCycleExecutor.SwapLeg[] memory base =
+            _twoHopLegs(address(v3PoolAB), address(v2PoolAB), 30);
+        legs = new OasisBatchCycleExecutor.SwapLeg[](pairs * 2);
+        for (uint256 i = 0; i < pairs * 2; i++) {
+            legs[i] = base[i % 2];
+        }
+    }
+
+    function _threeHopTriangleLegs()
+        private
+        view
+        returns (OasisBatchCycleExecutor.SwapLeg[] memory legs)
+    {
+        legs = new OasisBatchCycleExecutor.SwapLeg[](3);
+        legs[0] = OasisBatchCycleExecutor.SwapLeg({
+            pool: address(v3PoolAB),
+            tokenIn: address(tokenA),
+            tokenOut: address(tokenB),
+            zeroForOne: true,
+            sqrtPriceLimitX96: INITIAL_SQRT_PRICE - 1,
+            v2FeeBps: 0
+        });
+        legs[1] = OasisBatchCycleExecutor.SwapLeg({
+            pool: address(slipPoolBC),
+            tokenIn: address(tokenB),
+            tokenOut: address(tokenC),
+            zeroForOne: true,
+            sqrtPriceLimitX96: INITIAL_SQRT_PRICE - 1,
+            v2FeeBps: 0
+        });
+        legs[2] = OasisBatchCycleExecutor.SwapLeg({
+            pool: address(v2PoolCA),
+            tokenIn: address(tokenC),
+            tokenOut: address(tokenA),
+            zeroForOne: true,
+            sqrtPriceLimitX96: 0,
+            v2FeeBps: 30
+        });
+    }
+
+    function test_sixLegCycleAndSixteenTotalLegBoundary() public {
+        OasisBatchCycleExecutor.PrecheckGuard memory noGuard = OasisBatchCycleExecutor.PrecheckGuard({
+            pool: address(0), minSqrtPriceX96: 0, maxSqrtPriceX96: 0
+        });
+        OasisBatchCycleExecutor.SwapLeg[] memory sixLegs = _repeatTwoHopLegs(3);
+        OasisBatchCycleExecutor.SwapLeg[] memory fourLegs = _repeatTwoHopLegs(2);
+
+        // Single valid 6-leg cycle executes cleanly.
+        vm.prank(OPERATOR);
+        (bool executed, uint256 netProfit) =
+            executor.executeBatch(_singleBatchParams(1, 0.1 ether, 1, noGuard, sixLegs));
+        assertTrue(executed);
+        assertGt(netProfit, 0);
+        assertEq(executor.lastNonce(), 1);
+
+        // Exact 16-total-leg boundary (6 + 6 + 4 = 16) executes cleanly.
+        OasisBatchCycleExecutor.CycleSpec[] memory sixteenCycles =
+            new OasisBatchCycleExecutor.CycleSpec[](3);
+        sixteenCycles[0] =
+            OasisBatchCycleExecutor.CycleSpec({ initialAmount: 0.1 ether, legs: sixLegs });
+        sixteenCycles[1] =
+            OasisBatchCycleExecutor.CycleSpec({ initialAmount: 0.1 ether, legs: sixLegs });
+        sixteenCycles[2] =
+            OasisBatchCycleExecutor.CycleSpec({ initialAmount: 0.1 ether, legs: fourLegs });
+        OasisBatchCycleExecutor.BatchParams memory atBoundary = OasisBatchCycleExecutor.BatchParams({
+            nonce: 2,
+            // forge-lint: disable-next-line(unsafe-typecast)
+            deadline: uint64(vm.getBlockTimestamp() + 60),
+            profitToken: address(tokenA),
+            minNetProfit: 1,
+            guard: noGuard,
+            cycles: sixteenCycles
+        });
+        vm.prank(OPERATOR);
+        (executed, netProfit) = executor.executeBatch(atBoundary);
+        assertTrue(executed);
+        assertGt(netProfit, 0);
+        assertEq(executor.lastNonce(), 2);
+
+        // 17 total legs (6 + 6 + 3 + 2 = 17) reverts with TooManyTotalLegs(17).
+        OasisBatchCycleExecutor.CycleSpec[] memory seventeenCycles =
+            new OasisBatchCycleExecutor.CycleSpec[](4);
+        seventeenCycles[0] =
+            OasisBatchCycleExecutor.CycleSpec({ initialAmount: 0.1 ether, legs: sixLegs });
+        seventeenCycles[1] =
+            OasisBatchCycleExecutor.CycleSpec({ initialAmount: 0.1 ether, legs: sixLegs });
+        seventeenCycles[2] = OasisBatchCycleExecutor.CycleSpec({
+            initialAmount: 0.1 ether, legs: _threeHopTriangleLegs()
+        });
+        seventeenCycles[3] = OasisBatchCycleExecutor.CycleSpec({
+            initialAmount: 0.1 ether, legs: _twoHopLegs(address(v3PoolAB), address(v2PoolAB), 30)
+        });
+        OasisBatchCycleExecutor.BatchParams memory overBoundary = OasisBatchCycleExecutor.BatchParams({
+            nonce: 3,
+            // forge-lint: disable-next-line(unsafe-typecast)
+            deadline: uint64(vm.getBlockTimestamp() + 60),
+            profitToken: address(tokenA),
+            minNetProfit: 0,
+            guard: noGuard,
+            cycles: seventeenCycles
+        });
+        vm.prank(OPERATOR);
+        vm.expectRevert(
+            abi.encodeWithSelector(OasisBatchCycleExecutor.TooManyTotalLegs.selector, 17)
+        );
+        executor.executeBatch(overBoundary);
+        assertEq(executor.lastNonce(), 2);
+    }
+
     function test_callbackSecurityRejectsSpoofDuplicateOverpayAndFlippedDelta() public {
         // Direct spoofed call when unlocked.
         vm.prank(ATTACKER);
