@@ -1,7 +1,5 @@
 """Integration and differential tests for the Oasis-Agent MEV P0-P6 upgrade."""
 
-from __future__ import annotations
-
 import hashlib
 import threading
 import time

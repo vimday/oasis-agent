@@ -1,7 +1,5 @@
 """Shared-pool conflict graph and maximum-weight independent set (MWIS) selection."""
 
-from __future__ import annotations
-
 import json
 from collections import deque
 from collections.abc import Mapping, Sequence

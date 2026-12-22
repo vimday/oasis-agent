@@ -1,7 +1,5 @@
 """Unit tests for integer numeraire valuation and cross-anchor candidate ranking."""
 
-from __future__ import annotations
-
 import json
 from pathlib import Path
 

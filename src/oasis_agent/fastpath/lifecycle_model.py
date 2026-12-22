@@ -1,7 +1,5 @@
 """Integer-only opportunity lifecycle modeling, survival curves, and route tiering."""
 
-from __future__ import annotations
-
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass

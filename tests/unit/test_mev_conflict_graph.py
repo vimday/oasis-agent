@@ -1,7 +1,5 @@
 """Unit tests for shared-pool conflict graphs and MWIS selection."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest

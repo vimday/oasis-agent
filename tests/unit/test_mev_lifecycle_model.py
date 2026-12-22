@@ -1,7 +1,5 @@
 """Unit tests for integer opportunity lifecycle modeling, survival curves, and EV."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest

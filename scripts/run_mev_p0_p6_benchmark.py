@@ -5,8 +5,6 @@ Zero mainnet RPC requests, zero .env / wallet key access, USD 0 spend.
 Every report strictly carries `execution_eligible = False` and `release_permitted = False`.
 """
 
-from __future__ import annotations
-
 import argparse
 import hashlib
 import json
