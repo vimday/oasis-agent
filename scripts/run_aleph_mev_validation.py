@@ -979,7 +979,7 @@ def _encode_shadow_intent(
         min_net_profit=max(0, cand.net_profit),
         guard=PrecheckGuardSpec(pool="0x" + "00" * 20),
         cycles=(CycleSpec(initial_amount=cand.optimal_amount_in, legs=tuple(legs)),),
-        validity_predicate=BaseValidityPredicate(block_number_max=block_number + 1),
+        validity=BaseValidityPredicate(block_number_max=block_number + 1),
     )
     _, digest = encode_execute_batch_calldata(intent)
     return digest
@@ -1326,14 +1326,14 @@ def run_live_base_shadow(
                                         nonce=nonce_counter,
                                     )
                                     shadow_intents_encoded += 1
+        except Exception as exc:  # noqa: BLE001
+            fault = f"{type(exc).__name__}: {exc}"
+        finally:
             for h, done_ns in first_scan_done_ns.items():
                 if h in child_ns:
                     first_scan_total += 1
                     if done_ns < child_ns[h]:
                         first_scan_before_child += 1
-        except Exception as exc:  # noqa: BLE001
-            fault = f"{type(exc).__name__}: {exc}"
-        finally:
             stop.set()
             ws_thread.join(timeout=3)
             if graph is not None:
