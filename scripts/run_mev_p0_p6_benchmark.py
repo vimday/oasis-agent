@@ -12,6 +12,7 @@ import socket
 import subprocess
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -43,9 +44,22 @@ from oasis_agent.fastpath.combo_optimizer import (
     simulate_route_batch_reference,
 )
 from oasis_agent.fastpath.conflict_graph import analyze_retained_base_w3000_conflicts
+from oasis_agent.fastpath.dual_path_engine import MarketStateSnapshot
 from oasis_agent.fastpath.lifecycle_model import analyze_retained_base_w3000_lifecycle
-from oasis_agent.fastpath.numeraire import BASE_CHAIN_ID, audit_w3000_numeraire_inversions
-from oasis_agent.fastpath.pool_graph import PoolKind, PoolNode
+from oasis_agent.fastpath.mev_pipeline import MevPipelineConfig, MevShadowPipeline
+from oasis_agent.fastpath.numeraire import (
+    BASE_CHAIN_ID,
+    NumerairePriceBook,
+    NumeraireRate,
+    audit_w3000_numeraire_inversions,
+)
+from oasis_agent.fastpath.pga_bidder import (
+    PgaBidPolicy,
+    calibrate_pga_ladder_from_w3000,
+    select_optimal_pga_bid,
+)
+from oasis_agent.fastpath.pool_graph import CycleCandidate, CycleHop, PoolKind, PoolNode
+from oasis_agent.fastpath.resident_graph import GraphBlock, ResidentPoolGraph
 from oasis_agent.risk.revert_budget import (
     AttemptOutcome,
     ReceiptClassificationInput,
@@ -303,6 +317,39 @@ def _run_ffi_differential_and_benchmark(iterations: int) -> dict[str, Any]:
             f"ref={ref_combo.selected_route_ids}"
         )
 
+    # Resident zero-copy FFI parity & latency benchmark (50 iters).
+    block = GraphBlock(
+        chain_id=BASE_CHAIN_ID,
+        block_number=63_623_165,
+        block_hash="0x" + "11" * 32,
+        parent_hash="0x" + "00" * 31 + "01",
+    )
+    resident_wall_ns: list[int] = []
+    resident_inner_ns: list[int] = []
+    resident_pools = tuple(replace(p, block_number=block.block_number) for p in pools)
+    with ResidentPoolGraph(block, resident_pools, bridge=bridge) as rg:
+        res_batch = rg.simulate_batch(block, routes)
+        resident_batch_parity = _batch_outcomes_exact_equal(res_batch, native_batch)
+        res_combo_check = rg.optimize_combo(block, routes, options)
+        resident_combo_parity = (
+            res_combo_check.selected_route_ids == native_combo.selected_route_ids
+            and res_combo_check.best_standalone_net_signed
+            == native_combo.best_standalone_net_signed
+            and res_combo_check.incremental_net_over_best_standalone
+            == native_combo.incremental_net_over_best_standalone
+            and _batch_outcomes_exact_equal(
+                res_combo_check.ordered_report, native_combo.ordered_report
+            )
+        )
+        if not resident_batch_parity or not resident_combo_parity:
+            raise RuntimeError("ResidentPoolGraph batch/combo diverged from stateless native FFI!")
+        # Warm up once, then measure.
+        for _ in range(iterations):
+            t2 = time.monotonic_ns()
+            res_r = rg.optimize_combo(block, routes, options)
+            resident_wall_ns.append(time.monotonic_ns() - t2)
+            resident_inner_ns.append(res_r.elapsed_ns)
+
     # Warm up once, then measure iterations.
     rust_wall_ns: list[int] = []
     rust_inner_ns: list[int] = []
@@ -325,6 +372,8 @@ def _run_ffi_differential_and_benchmark(iterations: int) -> dict[str, Any]:
         "pool_count": len(pools),
         "max_bundle_size": options.max_bundle_size,
         "zero_wei_batch_diff": batch_zero_wei_diff,
+        "resident_batch_exact_parity": resident_batch_parity,
+        "resident_combo_exact_parity": resident_combo_parity,
         "ordered_total_net_diff_wei": str(ord_total_diff),
         "independent_total_net_diff_wei": str(ind_total_diff),
         "combo_exact_parity": combo_parity,
@@ -335,6 +384,20 @@ def _run_ffi_differential_and_benchmark(iterations: int) -> dict[str, Any]:
         "incremental_net_signed": str(native_combo.incremental_net_over_best_standalone),
         "evals_used_rust": native_combo.evals_used,
         "evals_used_python": ref_combo.evals_used,
+        "resident_ffi_wall_latency_us": {
+            "min_us": min(resident_wall_ns) // 1_000,
+            "p50_us": _nearest_rank_us(resident_wall_ns, 50),
+            "p95_us": _nearest_rank_us(resident_wall_ns, 95),
+            "p99_us": _nearest_rank_us(resident_wall_ns, 99),
+            "max_us": max(resident_wall_ns) // 1_000,
+        },
+        "resident_inner_latency_us": {
+            "min_us": min(resident_inner_ns) // 1_000,
+            "p50_us": _nearest_rank_us(resident_inner_ns, 50),
+            "p95_us": _nearest_rank_us(resident_inner_ns, 95),
+            "p99_us": _nearest_rank_us(resident_inner_ns, 99),
+            "max_us": max(resident_inner_ns) // 1_000,
+        },
         "rust_ffi_wall_latency_us": {
             "min_us": min(rust_wall_ns) // 1_000,
             "p50_us": _nearest_rank_us(rust_wall_ns, 50),
@@ -805,6 +868,144 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _run_pga_bidder_calibration(fills_path: Path) -> dict[str, Any]:
+    ladder = calibrate_pga_ladder_from_w3000(fills_path)
+    policy = PgaBidPolicy(
+        max_bid_share_ppm=500_000,
+        max_priority_fee_wei=50_000_000,
+        min_priority_fee_wei=1_000_000,
+        min_ev_usd_micros=1,
+        early_abort_gas=63_111,
+        deep_revert_gas=374_448,
+        early_abort_guard_enabled=True,
+    )
+    quote = select_optimal_pga_bid(
+        gross_edge_usd_micros=120_000,
+        base_fee_per_gas_wei=5_000_000,
+        l1_fee_wei=100_000_000_000,
+        win_gas=249_363,
+        eth_price_micro_usdc=1_640_179_363,
+        survival_ppm=850_000,
+        ladder=ladder,
+        policy=policy,
+    )
+    return {
+        "ladder_points": len(ladder),
+        "ladder_min_wei": ladder[0].priority_fee_wei if ladder else 0,
+        "ladder_max_wei": ladder[-1].priority_fee_wei if ladder else 0,
+        "sample_quote": {
+            "should_bid": quote.should_bid,
+            "optimal_priority_fee_wei": quote.optimal_priority_fee_wei,
+            "expected_ev_usd_micros": quote.expected_ev_usd_micros,
+            "win_prob_ppm": quote.win_prob_ppm,
+            "revert_prob_ppm": quote.revert_prob_ppm,
+            "win_net_usd_micros": quote.win_net_usd_micros,
+            "revert_cost_usd_micros": quote.revert_cost_usd_micros,
+            "bid_share_of_edge_ppm": quote.bid_share_of_edge_ppm,
+            "capped_by": quote.capped_by,
+            "guarded_ev_gain_usd_micros": quote.guarded_ev_gain_usd_micros,
+            "execution_eligible": quote.execution_eligible,
+        },
+    }
+
+
+def _run_shadow_pipeline_replay() -> dict[str, Any]:
+    pools, routes = _build_benchmark_fixture()
+    ts_ms = 1_700_000_000_000
+    price_book = NumerairePriceBook(
+        (
+            NumeraireRate(
+                chain_id=BASE_CHAIN_ID,
+                token=_TOK_A,
+                decimals=18,
+                rate_numerator=2_000_000_000,
+                rate_denominator=_E18,
+                source="offline_fixture",
+                block_number=63_623_165,
+                timestamp_ms=ts_ms,
+                max_staleness_ms=60_000,
+            ),
+        )
+    )
+    bridge = FastpathBridge()
+    config = MevPipelineConfig(
+        chain_id=BASE_CHAIN_ID,
+        executor_address="0x" + "aa" * 20,
+        executor_code_hash="0x" + "bb" * 32,
+        fast_account="0x" + "11" * 20,
+        slow_account="0x" + "22" * 20,
+    )
+    # Realistic USD 200 principal under the default USD 500 arbiter cap ($2,000/token).
+    amt_in = _E18 // 10
+    amt_out = amt_in + 5 * 10**15  # +0.005 token ($10 gross)
+    fast_cand = CycleCandidate(
+        chain_id=BASE_CHAIN_ID,
+        base_token=_TOK_A,
+        hops=(
+            CycleHop(_POOL_1, PoolKind.V2, _TOK_A, _TOK_B, amt_in, 140_000_000_000_000_000),
+            CycleHop(_POOL_2, PoolKind.V2, _TOK_B, _TOK_A, 140_000_000_000_000_000, amt_out),
+        ),
+        optimal_amount_in=amt_in,
+        amount_out=amt_out,
+        gas_cost_in_base=10**15,
+        l1_fee_in_base=10**14,
+        net_profit=5 * 10**15 - 10**15 - 10**14,
+    )
+    small_routes = tuple(
+        ComboRouteInput(
+            route_id=r.route_id,
+            anchor_token=r.anchor_token,
+            steps=r.steps,
+            amount_in=amt_in,
+            gas_cost_in_anchor=10**14,
+            failure_cost_in_anchor=10**13,
+            min_net_in_anchor=1,
+            warm_pool_discount_in_anchor=2 * 10**13,
+            base_tx_amortization_in_anchor=5 * 10**13,
+        )
+        for r in routes[:3]
+    )
+    # Build snapshot and confirm fast execution + background slow lane under USD 500 cap.
+    with MevShadowPipeline(config, bridge=bridge) as pipe:
+        snap1 = MarketStateSnapshot(
+            chain_id=BASE_CHAIN_ID,
+            block_number=63_623_165,
+            block_hash="0x" + "11" * 32,
+            parent_hash="0x" + "00" * 31 + "01",
+            timestamp_ms=ts_ms,
+            observed_ns=1_000_000,
+            epoch_id=1,
+            pools=pools,
+            changed_pools=(_POOL_1,),
+            base_fee_per_gas=5_000_000,
+            l1_fee_wei=100_000_000_000,
+        )
+        s1 = pipe.process_snapshot(
+            snap1,
+            price_book=price_book,
+            fast_candidates=(fast_cand,),
+            slow_routes=small_routes,
+            survival_ppm=850_000,
+            revert_cost_usd_micros=50_000,
+        )
+        # Allow background slow lane to complete before shutting down.
+        time.sleep(0.05)
+        tel = pipe.telemetry()
+        arb = pipe.arbiter_metrics()
+        intents = pipe.accepted_intents()
+    return {
+        "fast_publish_dropped_deadline": s1.fast_publish_result.fast_dropped_deadline,
+        "fast_p50_us": tel.fast_p50_ns // 1_000,
+        "fast_p99_us": tel.fast_p99_ns // 1_000,
+        "slow_completed": tel.slow_completed,
+        "slow_promoted_over_fast": tel.slow_promoted_over_fast,
+        "duplicate_bids_prevented": arb.duplicate_bids_prevented,
+        "accepted_intent_count": len(intents),
+        "all_execution_eligible_false": all(not i.execution_eligible for i in intents),
+        "intent_lanes": [i.lane.value for i in intents],
+    }
+
+
 def main() -> int:
     args = _parse_args()
     if args.benchmark_iters <= 0:
@@ -822,6 +1023,8 @@ def main() -> int:
     p1_report = analyze_retained_base_w3000_lifecycle(probe_path, fills_path)
     p2_report = analyze_retained_base_w3000_conflicts(probe_path)
     ffi_bench = _run_ffi_differential_and_benchmark(args.benchmark_iters)
+    pga_report = _run_pga_bidder_calibration(fills_path)
+    pipeline_report = _run_shadow_pipeline_replay()
 
     anvil_report: dict[str, Any] | None = None
     if args.anvil_e2e:
@@ -871,6 +1074,8 @@ def main() -> int:
             "highlights": p2_report["highlights"],
         },
         "ffi_differential_and_benchmark": ffi_bench,
+        "pga_bidder_calibration": pga_report,
+        "shadow_pipeline_replay": pipeline_report,
         "anvil_e2e": anvil_report,
     }
 
