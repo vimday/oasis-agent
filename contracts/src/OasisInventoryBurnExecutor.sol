@@ -52,9 +52,33 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         address[] minipools;
     }
 
+    /// @notice Gas-golfed exact-amount rETH burn intent for bundle-targeted execution.
+    struct ExactBurnParams {
+        uint64 deadline;
+        uint256 rethBurnAmount;
+        uint256 minEthOut;
+        uint256 bribeWei;
+        uint256 minNetEthAfterBribe;
+        address[] minipools;
+    }
+
     uint256 private constant _MAX_MINIPOOLS = 8;
     uint256 private constant _DEFAULT_MAX_BRIBE_WEI = 0.05 ether;
     uint256 private constant _DEFAULT_MIN_DUST_SENTINEL_WEI = 1;
+
+    // Bit layout of single-slot `_hotConfig` (256 bits total — one cold SLOAD for all guards):
+    //   [0..159]   fastOperator             (address, 160 bits)
+    //   [160]      paused                   (bool, 1 bit)
+    //   [161]      enforceMinipoolAllowlist (bool, 1 bit)
+    //   [162..225] maxBribeWei              (uint64, 64 bits; <= ~18.44 ETH per tx)
+    //   [226..255] minDustSentinelWei       (uint30, 30 bits; <= ~1.07 Gwei sentinel)
+    uint256 private constant _OPERATOR_MASK = type(uint160).max;
+    uint256 private constant _PAUSED_BIT = uint256(1) << 160;
+    uint256 private constant _ALLOWLIST_BIT = uint256(1) << 161;
+    uint256 private constant _MAX_BRIBE_SHIFT = 162;
+    uint256 private constant _MAX_BRIBE_MASK = type(uint64).max;
+    uint256 private constant _SENTINEL_SHIFT = 226;
+    uint256 private constant _MAX_SENTINEL_WEI = (uint256(1) << 30) - 1;
 
     uint256 private constant _UNLOCKED = 0;
     uint256 private constant _LOCKED = 1;
@@ -66,6 +90,7 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
     error ZeroAddress();
     error ZeroAmount();
     error NoStateChange();
+    error ConfigValueOutOfBounds(uint256 value, uint256 maxAllowed);
     error ExecutorPaused();
     error ReentrantCall();
     error UnauthorizedOperator(address caller);
@@ -82,6 +107,9 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         uint256 ethReceived, uint256 bribeWei, uint256 minNetEthAfterBribe
     );
     error InsufficientEthForSentinel(
+        uint256 balance, uint256 requestedAmount, uint256 minDustSentinelWei
+    );
+    error InsufficientRethForSentinel(
         uint256 balance, uint256 requestedAmount, uint256 minDustSentinelWei
     );
     error InsufficientRethReceived(uint256 rethReceived, uint256 minRethOut);
@@ -123,14 +151,14 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
     // slither-disable-next-line naming-convention
     address public immutable REVENUE_SINK;
 
-    // Single storage slot packs persistent control state (20 + 1 + 1 + 8 = 30 bytes).
-    address public guardian;
-    bool public paused;
-    bool public enforceMinipoolAllowlist;
-    uint64 public lastNonce;
+    // Single hot-path storage slot packs active operator + paused + allowlist + bribe cap +
+    // dust sentinel into 256 bits so `executeInventoryBurnExact` pays ONE cold SLOAD for all five.
+    uint256 private _hotConfig;
 
-    uint256 public maxBribeWei;
-    uint256 public minDustSentinelWei;
+    // Cold-path control slot (20 + 8 = 28 bytes); untouched by `executeInventoryBurnExact`.
+    // Packing `lastNonce` alongside nonzero `guardian` avoids a 0->nonzero SSTORE on first nonce.
+    address public guardian;
+    uint64 public lastNonce;
 
     mapping(address operator => bool allowed) public isOperator;
     mapping(address minipool => bool allowed) public approvedMinipools;
@@ -163,13 +191,32 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         TREASURY = treasury_;
         REVENUE_SINK = revenueSink_;
         guardian = guardian_;
-        enforceMinipoolAllowlist = true;
-        maxBribeWei = _DEFAULT_MAX_BRIBE_WEI;
-        minDustSentinelWei = _DEFAULT_MIN_DUST_SENTINEL_WEI;
+        _hotConfig = _ALLOWLIST_BIT | (_DEFAULT_MAX_BRIBE_WEI << _MAX_BRIBE_SHIFT)
+            | (_DEFAULT_MIN_DUST_SENTINEL_WEI << _SENTINEL_SHIFT);
     }
 
     /// @notice Accept ETH returned from `RETH_TOKEN.burn` or direct inventory funding.
     receive() external payable { }
+
+    /// @notice Whether execution, rebalancing, and profit sweeps are currently paused.
+    function paused() external view returns (bool) {
+        return (_hotConfig & _PAUSED_BIT) != 0;
+    }
+
+    /// @notice Whether pre-burn minipool distribution requires explicit allowlisting.
+    function enforceMinipoolAllowlist() external view returns (bool) {
+        return (_hotConfig & _ALLOWLIST_BIT) != 0;
+    }
+
+    /// @notice Maximum per-transaction builder bribe ceiling in wei.
+    function maxBribeWei() external view returns (uint256) {
+        return (_hotConfig >> _MAX_BRIBE_SHIFT) & _MAX_BRIBE_MASK;
+    }
+
+    /// @notice Warm-slot dust sentinel retained on rETH burns and ETH rebalances.
+    function minDustSentinelWei() external view returns (uint256) {
+        return _hotConfig >> _SENTINEL_SHIFT;
+    }
 
     /// @notice Rotate the emergency guardian address.
     function setGuardian(address newGuardian) external onlyOwner {
@@ -186,8 +233,10 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         if (!callerIsOwner && !(msg.sender == guardian && paused_)) {
             revert UnauthorizedPauseCaller(msg.sender);
         }
-        if (paused == paused_) revert NoStateChange();
-        paused = paused_;
+        uint256 cfg = _hotConfig;
+        bool currentlyPaused = (cfg & _PAUSED_BIT) != 0;
+        if (currentlyPaused == paused_) revert NoStateChange();
+        _hotConfig = paused_ ? (cfg | _PAUSED_BIT) : (cfg & ~_PAUSED_BIT);
         emit PausedSet(paused_, msg.sender);
     }
 
@@ -198,6 +247,12 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         // Event `OperatorSet` is emitted immediately below.
         // forge-lint: disable-next-line(missing-events-access-control)
         isOperator[operator] = allowed;
+        uint256 cfg = _hotConfig;
+        if (allowed) {
+            _hotConfig = (cfg & ~_OPERATOR_MASK) | uint256(uint160(operator));
+        } else if ((cfg & _OPERATOR_MASK) == uint256(uint160(operator))) {
+            _hotConfig = cfg & ~_OPERATOR_MASK;
+        }
         emit OperatorSet(operator, allowed, msg.sender);
     }
 
@@ -219,24 +274,36 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
 
     /// @notice Toggle whether pre-burn minipool distribution requires explicit allowlisting.
     function setEnforceMinipoolAllowlist(bool enforced) external onlyOwner {
-        if (enforceMinipoolAllowlist == enforced) revert NoStateChange();
-        enforceMinipoolAllowlist = enforced;
+        uint256 cfg = _hotConfig;
+        bool currentlyEnforced = (cfg & _ALLOWLIST_BIT) != 0;
+        if (currentlyEnforced == enforced) revert NoStateChange();
+        _hotConfig = enforced ? (cfg | _ALLOWLIST_BIT) : (cfg & ~_ALLOWLIST_BIT);
         emit MinipoolAllowlistEnforcedSet(enforced, msg.sender);
     }
 
     /// @notice Update the per-transaction builder bribe ceiling in wei.
     function setMaxBribeWei(uint256 newMaxBribeWei) external onlyOwner {
-        uint256 oldMaxBribeWei = maxBribeWei;
+        if (newMaxBribeWei > _MAX_BRIBE_MASK) {
+            revert ConfigValueOutOfBounds(newMaxBribeWei, _MAX_BRIBE_MASK);
+        }
+        uint256 cfg = _hotConfig;
+        uint256 oldMaxBribeWei = (cfg >> _MAX_BRIBE_SHIFT) & _MAX_BRIBE_MASK;
         if (oldMaxBribeWei == newMaxBribeWei) revert NoStateChange();
-        maxBribeWei = newMaxBribeWei;
+        _hotConfig =
+            (cfg & ~(_MAX_BRIBE_MASK << _MAX_BRIBE_SHIFT)) | (newMaxBribeWei << _MAX_BRIBE_SHIFT);
         emit MaxBribeSet(oldMaxBribeWei, newMaxBribeWei, msg.sender);
     }
 
     /// @notice Update the warm-slot dust sentinel retained on rETH burns and ETH rebalances.
     function setMinDustSentinelWei(uint256 newSentinelWei) external onlyOwner {
-        uint256 oldSentinelWei = minDustSentinelWei;
+        if (newSentinelWei > _MAX_SENTINEL_WEI) {
+            revert ConfigValueOutOfBounds(newSentinelWei, _MAX_SENTINEL_WEI);
+        }
+        uint256 cfg = _hotConfig;
+        uint256 oldSentinelWei = cfg >> _SENTINEL_SHIFT;
         if (oldSentinelWei == newSentinelWei) revert NoStateChange();
-        minDustSentinelWei = newSentinelWei;
+        _hotConfig =
+            (cfg & ~(_MAX_SENTINEL_WEI << _SENTINEL_SHIFT)) | (newSentinelWei << _SENTINEL_SHIFT);
         emit MinDustSentinelSet(oldSentinelWei, newSentinelWei, msg.sender);
     }
 
@@ -249,7 +316,7 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         onlyOwnerOrOperator
         returns (bool executed, uint256 rethBurned, uint256 ethReceived)
     {
-        _validateBurnParams(params);
+        uint256 sentinel = _validateBurnParams(params);
 
         // Strict CEI and replay defense: consume nonce prior to any external call.
         lastNonce = params.nonce;
@@ -257,7 +324,6 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         _distributeMinipools(params.minipools);
 
         uint256 rethBal = RETH_TOKEN.balanceOf(address(this));
-        uint256 sentinel = minDustSentinelWei;
         uint256 usableReth = rethBal > sentinel ? rethBal - sentinel : 0;
         uint256 candidateReth = usableReth > params.maxRethBurn ? params.maxRethBurn : usableReth;
 
@@ -273,6 +339,53 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         return (true, burnAmount, ethReceived);
     }
 
+    /// @notice Gas-golfed exact-amount rETH burn hot path with zero persistent storage writes.
+    /// @dev Uses `block.timestamp <= params.deadline` and bundle-targeted exact
+    ///      `params.rethBurnAmount` instead of a persistent `lastNonce` SSTORE. Reads `_hotConfig`
+    ///      in ONE cold SLOAD for operator fast-path auth, pause, allowlist flag, bribe cap, and
+    ///      dust sentinel. Skips redundant pre-burn `getTotalCollateral()` / `getEthValue()` calls
+    ///      (already executed inside Rocket Pool `rETH.burn`) and omits event emission (Rocket Pool
+    ///      emits canonical `TokensBurned`). Preserves all Two-Zone custody, pause, EIP-1153
+    ///      reentrancy, minipool allowlist, bribe cap, principal protection, and sentinel guards.
+    function executeInventoryBurnExact(ExactBurnParams calldata params)
+        external
+        nonReentrant
+        returns (uint256 ethReceived)
+    {
+        // Single packed SLOAD verifies active operator + all hot-path execution invariants.
+        uint256 cfg = _hotConfig;
+        if ((cfg & _OPERATOR_MASK) != uint256(uint160(msg.sender))) {
+            _checkOwnerOrOperator();
+        }
+        if ((cfg & _PAUSED_BIT) != 0) revert ExecutorPaused();
+
+        // Short-lived bundle expiry deadline against bounded block timestamps.
+        // forge-lint: disable-start(block-timestamp)
+        // slither-disable-start timestamp
+        if (block.timestamp > params.deadline) revert DeadlinePassed(params.deadline);
+        // slither-disable-end timestamp
+        // forge-lint: disable-end(block-timestamp)
+
+        uint256 rethBurnAmount = params.rethBurnAmount;
+        if (rethBurnAmount == 0) revert ZeroAmount();
+
+        uint256 bribeWei = params.bribeWei;
+        uint256 bribeCap = (cfg >> _MAX_BRIBE_SHIFT) & _MAX_BRIBE_MASK;
+        if (bribeWei > bribeCap) revert BribeExceedsCap(bribeWei, bribeCap);
+
+        uint256 sentinel = cfg >> _SENTINEL_SHIFT;
+        uint256 rethBal = RETH_TOKEN.balanceOf(address(this));
+        if (rethBal <= sentinel || rethBurnAmount > rethBal - sentinel) {
+            revert InsufficientRethForSentinel(rethBal, rethBurnAmount, sentinel);
+        }
+
+        _validateAndDistributeMinipools(params.minipools, (cfg & _ALLOWLIST_BIT) != 0);
+
+        ethReceived = _burnAndPayBribe(
+            rethBurnAmount, params.minEthOut, bribeWei, params.minNetEthAfterBribe
+        );
+    }
+
     /// @notice Replenish rETH inventory via an allowlisted adapter while keeping ETH sentinel.
     function rebalanceEthToReth(
         address adapter,
@@ -280,7 +393,8 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         uint256 minRethOut,
         uint64 deadline
     ) external nonReentrant onlyOwnerOrOperator returns (uint256 rethReceived) {
-        if (paused) revert ExecutorPaused();
+        uint256 cfg = _hotConfig;
+        if ((cfg & _PAUSED_BIT) != 0) revert ExecutorPaused();
         // Short-lived bundle expiry deadline against bounded block timestamps.
         // forge-lint: disable-start(block-timestamp)
         // slither-disable-start timestamp
@@ -291,7 +405,7 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         if (ethAmount == 0) revert ZeroAmount();
 
         uint256 ethBalance = address(this).balance;
-        uint256 sentinel = minDustSentinelWei;
+        uint256 sentinel = cfg >> _SENTINEL_SHIFT;
         if (ethBalance < ethAmount || ethBalance - ethAmount < sentinel) {
             revert InsufficientEthForSentinel(ethBalance, ethAmount, sentinel);
         }
@@ -327,7 +441,7 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         nonReentrant
         onlyOwnerOrOperator
     {
-        if (paused) revert ExecutorPaused();
+        if ((_hotConfig & _PAUSED_BIT) != 0) revert ExecutorPaused();
         if (token == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
         emit ProfitSwept(token, REVENUE_SINK, amount, msg.sender);
@@ -336,7 +450,7 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
 
     /// @notice Sweep ETH profit exclusively to immutable `REVENUE_SINK`.
     function sweepEthToRevenueSink(uint256 amount) external nonReentrant onlyOwnerOrOperator {
-        if (paused) revert ExecutorPaused();
+        if ((_hotConfig & _PAUSED_BIT) != 0) revert ExecutorPaused();
         if (amount == 0) revert ZeroAmount();
         emit ProfitSwept(address(0), REVENUE_SINK, amount, msg.sender);
         _sendEth(REVENUE_SINK, amount, false);
@@ -363,8 +477,16 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         }
     }
 
-    function _validateBurnParams(BurnParams calldata params) private view {
-        if (paused) revert ExecutorPaused();
+    function _validateBurnParams(BurnParams calldata params)
+        private
+        view
+        returns (uint256 sentinel)
+    {
+        uint256 cfg = _hotConfig;
+        if ((cfg & _PAUSED_BIT) != 0) revert ExecutorPaused();
+        bool checkAllowlist = (cfg & _ALLOWLIST_BIT) != 0;
+        uint256 bribeCap = (cfg >> _MAX_BRIBE_SHIFT) & _MAX_BRIBE_MASK;
+        sentinel = cfg >> _SENTINEL_SHIFT;
         if (params.nonce <= lastNonce) revert StaleNonce(params.nonce, lastNonce);
         // Short-lived bundle expiry deadline against bounded block timestamps.
         // forge-lint: disable-start(block-timestamp)
@@ -376,16 +498,15 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         if (params.minRethBurn > params.maxRethBurn) {
             revert InvalidBurnBounds(params.minRethBurn, params.maxRethBurn);
         }
-        if (params.bribeWei > 0 && params.bribeWei > maxBribeWei) {
-            revert BribeExceedsCap(params.bribeWei, maxBribeWei);
+        if (params.bribeWei > bribeCap) {
+            revert BribeExceedsCap(params.bribeWei, bribeCap);
         }
-        _validateMinipools(params.minipools);
+        _validateMinipools(params.minipools, checkAllowlist);
     }
 
-    function _validateMinipools(address[] calldata minipools) private view {
+    function _validateMinipools(address[] calldata minipools, bool checkAllowlist) private view {
         uint256 count = minipools.length;
         if (count > _MAX_MINIPOOLS) revert TooManyMinipools(count);
-        bool checkAllowlist = enforceMinipoolAllowlist;
         // Bounded loop (`<= 8` minipools); atomic pre-validation precedes any external call.
         // forge-lint: disable-start(require-revert-in-loop)
         for (uint256 i = 0; i < count;) {
@@ -411,6 +532,25 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
             }
         }
         // forge-lint: disable-end(calls-loop)
+    }
+
+    function _validateAndDistributeMinipools(address[] calldata minipools, bool checkAllowlist)
+        private
+    {
+        uint256 count = minipools.length;
+        if (count > _MAX_MINIPOOLS) revert TooManyMinipools(count);
+        // Bounded single-pass loop (`<= 8` minipools); any revert rolls back the entire tx.
+        // forge-lint: disable-start(calls-loop,require-revert-in-loop)
+        for (uint256 i = 0; i < count;) {
+            address mp = minipools[i];
+            if (mp == address(0)) revert ZeroAddress();
+            if (checkAllowlist && !approvedMinipools[mp]) revert UnapprovedMinipool(mp);
+            IRocketMinipool(mp).distributeBalance(true);
+            unchecked {
+                ++i;
+            }
+        }
+        // forge-lint: disable-end(calls-loop,require-revert-in-loop)
     }
 
     function _resolveBurnAmount(uint256 candidateReth, uint256 collateralEth, uint256 minRethBurn)
@@ -446,30 +586,9 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         private
         returns (uint256 ethReceived)
     {
-        // `nonReentrant` guards the full burn and bribe settlement; balance delta measures ETH out.
-        // forge-lint: disable-start(reentrancy-balance)
-        // slither-disable-start reentrancy-balance
-        uint256 ethBefore = address(this).balance;
-        RETH_TOKEN.burn(burnAmount);
-        uint256 ethAfter = address(this).balance;
-        // slither-disable-end reentrancy-balance
-        // forge-lint: disable-end(reentrancy-balance)
-
-        ethReceived = ethAfter > ethBefore ? ethAfter - ethBefore : 0;
-        if (ethReceived < params.minEthOut) {
-            revert InsufficientEthOut(ethReceived, params.minEthOut);
-        }
-        if (
-            ethReceived < params.bribeWei
-                || ethReceived - params.bribeWei < params.minNetEthAfterBribe
-        ) {
-            revert InsufficientNetEthAfterBribe(
-                ethReceived, params.bribeWei, params.minNetEthAfterBribe
-            );
-        }
-        if (params.bribeWei > 0) {
-            _sendEth(block.coinbase, params.bribeWei, true);
-        }
+        ethReceived = _burnAndPayBribe(
+            burnAmount, params.minEthOut, params.bribeWei, params.minNetEthAfterBribe
+        );
         // `nonReentrant` guards execution; event reports settled post-burn proceeds and bribe.
         // forge-lint: disable-start(reentrancy-events)
         emit InventoryBurnExecuted(
@@ -483,6 +602,33 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
             msg.sender
         );
         // forge-lint: disable-end(reentrancy-events)
+    }
+
+    function _burnAndPayBribe(
+        uint256 burnAmount,
+        uint256 minEthOut,
+        uint256 bribeWei,
+        uint256 minNetEthAfterBribe
+    ) private returns (uint256 ethReceived) {
+        // `nonReentrant` guards the full burn and bribe settlement; balance delta measures ETH out.
+        // forge-lint: disable-start(reentrancy-balance)
+        // slither-disable-start reentrancy-balance
+        uint256 ethBefore = address(this).balance;
+        RETH_TOKEN.burn(burnAmount);
+        uint256 ethAfter = address(this).balance;
+        // slither-disable-end reentrancy-balance
+        // forge-lint: disable-end(reentrancy-balance)
+
+        ethReceived = ethAfter > ethBefore ? ethAfter - ethBefore : 0;
+        if (ethReceived < minEthOut) {
+            revert InsufficientEthOut(ethReceived, minEthOut);
+        }
+        if (ethReceived < bribeWei || ethReceived - bribeWei < minNetEthAfterBribe) {
+            revert InsufficientNetEthAfterBribe(ethReceived, bribeWei, minNetEthAfterBribe);
+        }
+        if (bribeWei > 0) {
+            _sendEth(block.coinbase, bribeWei, true);
+        }
     }
 
     function _sendEth(address recipient, uint256 amount, bool isBribe) private {

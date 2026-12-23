@@ -277,6 +277,40 @@ contract MockPureAtomicBurnComparator {
     }
 }
 
+/// @notice Malicious minipool mock that attempts reentrancy into `executeInventoryBurnExact`.
+contract ReentrantMinipoolMock is IRocketMinipool {
+    OasisInventoryBurnExecutor public immutable TARGET;
+
+    constructor(OasisInventoryBurnExecutor target_) {
+        TARGET = target_;
+    }
+
+    function distributeBalance(
+        bool /*_rewardsOnly*/
+    )
+        external
+    {
+        address[] memory none = new address[](0);
+        OasisInventoryBurnExecutor.ExactBurnParams memory nested =
+            OasisInventoryBurnExecutor.ExactBurnParams({
+                deadline: uint64(block.timestamp + 60),
+                rethBurnAmount: 1 ether,
+                minEthOut: 0,
+                bribeWei: 0,
+                minNetEthAfterBribe: 0,
+                minipools: none
+            });
+        TARGET.executeInventoryBurnExact(nested);
+    }
+}
+
+/// @notice Coinbase receiver mock that unconditionally rejects ETH bribes.
+contract RevertingCoinbaseMock {
+    receive() external payable {
+        revert("NO_BRIBE");
+    }
+}
+
 contract OasisInventoryBurnExecutorTest is Test {
     uint256 private constant _INITIAL_RATE_WAD = 1.12 ether;
     uint256 private constant _SWAP_DISCOUNT_PRICE_WAD = 1.1 ether;
@@ -352,6 +386,22 @@ contract OasisInventoryBurnExecutorTest is Test {
             deadline: uint64(vm.getBlockTimestamp() + 60),
             maxRethBurn: burnAmount,
             minRethBurn: burnAmount,
+            minEthOut: expectedEth,
+            bribeWei: _BRIBE_WEI,
+            minNetEthAfterBribe: expectedEth - _BRIBE_WEI,
+            minipools: minipools
+        });
+    }
+
+    function _defaultExactParams(uint256 burnAmount, address[] memory minipools)
+        private
+        view
+        returns (OasisInventoryBurnExecutor.ExactBurnParams memory)
+    {
+        uint256 expectedEth = reth.getEthValue(burnAmount);
+        return OasisInventoryBurnExecutor.ExactBurnParams({
+            deadline: uint64(vm.getBlockTimestamp() + 60),
+            rethBurnAmount: burnAmount,
             minEthOut: expectedEth,
             bribeWei: _BRIBE_WEI,
             minNetEthAfterBribe: expectedEth - _BRIBE_WEI,
@@ -633,5 +683,336 @@ contract OasisInventoryBurnExecutorTest is Test {
         assertFalse(executor.approvedMinipools(address(mp1)));
         assertFalse(executor.approvedRebalanceAdapters(address(adapter)));
         assertFalse(executor.isOperator(operator));
+    }
+
+    function test_configValueOutOfBounds_reverts() public {
+        uint256 badBribe = uint256(type(uint64).max) + 1;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.ConfigValueOutOfBounds.selector,
+                badBribe,
+                uint256(type(uint64).max)
+            )
+        );
+        vm.prank(owner);
+        executor.setMaxBribeWei(badBribe);
+
+        uint256 maxSentinel = (uint256(1) << 30) - 1;
+        uint256 badSentinel = maxSentinel + 1;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.ConfigValueOutOfBounds.selector, badSentinel, maxSentinel
+            )
+        );
+        vm.prank(owner);
+        executor.setMinDustSentinelWei(badSentinel);
+    }
+
+    function test_exactBurn_multiOperatorAndRevocation() public {
+        address operator2 = makeAddr("operator2");
+        vm.prank(owner);
+        executor.setOperator(operator2, true);
+
+        address[] memory none = new address[](0);
+        OasisInventoryBurnExecutor.ExactBurnParams memory params =
+            _defaultExactParams(1 ether, none);
+
+        // First operator still succeeds via fallback to `isOperator` mapping.
+        vm.prank(operator);
+        uint256 out1 = executor.executeInventoryBurnExact(params);
+        assertEq(out1, reth.getEthValue(1 ether));
+
+        // Second (fast-path) operator succeeds.
+        vm.prank(operator2);
+        uint256 out2 = executor.executeInventoryBurnExact(params);
+        assertEq(out2, reth.getEthValue(1 ether));
+
+        // Owner also succeeds via fallback.
+        vm.prank(owner);
+        uint256 out3 = executor.executeInventoryBurnExact(params);
+        assertEq(out3, reth.getEthValue(1 ether));
+
+        // Revoking fast-path operator clears `_hotConfig` fast slot and blocks immediately.
+        vm.prank(owner);
+        executor.setOperator(operator2, false);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.UnauthorizedOperator.selector, operator2
+            )
+        );
+        vm.prank(operator2);
+        executor.executeInventoryBurnExact(params);
+    }
+
+    function _runExactBurnAndVerify(uint256 burnAmount, address[] memory minipools)
+        private
+        returns (uint256 exactGas)
+    {
+        OasisInventoryBurnExecutor.ExactBurnParams memory exactParams =
+            _defaultExactParams(burnAmount, minipools);
+        uint256 expectedEth = reth.getEthValue(burnAmount);
+        uint256 cbBefore = coinbase.balance;
+        uint256 execEthBefore = address(executor).balance;
+        uint256 execRethBefore = reth.balanceOf(address(executor));
+        uint64 nonceBefore = executor.lastNonce();
+
+        vm.prank(operator);
+        uint256 e0 = gasleft();
+        uint256 exactEthOut = executor.executeInventoryBurnExact(exactParams);
+        exactGas = e0 - gasleft();
+
+        assertEq(exactEthOut, expectedEth);
+        assertEq(coinbase.balance - cbBefore, _BRIBE_WEI);
+        assertEq(address(executor).balance - execEthBefore, expectedEth - _BRIBE_WEI);
+        assertEq(execRethBefore - reth.balanceOf(address(executor)), burnAmount);
+        assertEq(executor.lastNonce(), nonceBefore, "exact path must not write lastNonce");
+    }
+
+    function test_exactBurn_0d_1d_2d_gasSavingsVsGuardedAndAtomic() public {
+        uint256 burnAmount = 5 ether;
+        uint256 flashWeth = (burnAmount * _SWAP_DISCOUNT_PRICE_WAD) / 1e18;
+
+        // Prime steady-state warm dust sentinel & nonzero nonce (matches live steady state).
+        address[] memory none = new address[](0);
+        OasisInventoryBurnExecutor.BurnParams memory primeParams = _defaultParams(1, 1 ether, none);
+        vm.prank(operator);
+        executor.executeInventoryBurn(primeParams);
+
+        uint256 baseSnapshot = vm.snapshotState();
+
+        for (uint256 d = 0; d <= 2; d++) {
+            vm.revertToState(baseSnapshot);
+            address[] memory minipools = new address[](d);
+            if (d >= 1) minipools[0] = address(mp1);
+            if (d >= 2) minipools[1] = address(mp2);
+
+            OasisInventoryBurnExecutor.BurnParams memory guardedParams =
+                _defaultParams(2, burnAmount, minipools);
+            uint256 expectedEth = reth.getEthValue(burnAmount);
+
+            vm.prank(operator);
+            uint256 g0 = gasleft();
+            (bool executed,, uint256 guardedEthOut) = executor.executeInventoryBurn(guardedParams);
+            uint256 guardedGas = g0 - gasleft();
+            assertTrue(executed);
+            assertEq(guardedEthOut, expectedEth);
+
+            vm.revertToState(baseSnapshot);
+            uint256 exactGas = _runExactBurnAndVerify(burnAmount, minipools);
+
+            vm.revertToState(baseSnapshot);
+            uint256 a0 = gasleft();
+            atomicComparator.executeAtomicBurn(flashWeth, expectedEth, _BRIBE_WEI, minipools);
+            uint256 atomicGas = a0 - gasleft();
+
+            assertGt(guardedGas, exactGas + 8_000, "exact path must save > 8k gas on mocks");
+            assertGt(atomicGas, exactGas + 110_000, "exact path must crush pure atomic");
+            console2.log(
+                string.concat(
+                    vm.toString(d),
+                    "d guardedGas=",
+                    vm.toString(guardedGas),
+                    " exactGas=",
+                    vm.toString(exactGas),
+                    " savedVsGuarded=",
+                    vm.toString(guardedGas - exactGas),
+                    " atomicGas=",
+                    vm.toString(atomicGas)
+                )
+            );
+        }
+    }
+
+    function test_exactBurn_preservesOneWeiDustSentinel() public {
+        uint256 initialBal = reth.balanceOf(address(executor));
+        address[] memory none = new address[](0);
+
+        // Attempting to burn full balance (breaching 1 wei sentinel) must revert.
+        OasisInventoryBurnExecutor.ExactBurnParams memory fullParams =
+            OasisInventoryBurnExecutor.ExactBurnParams({
+                deadline: uint64(block.timestamp + 60),
+                rethBurnAmount: initialBal,
+                minEthOut: reth.getEthValue(initialBal),
+                bribeWei: 0,
+                minNetEthAfterBribe: reth.getEthValue(initialBal),
+                minipools: none
+            });
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.InsufficientRethForSentinel.selector,
+                initialBal,
+                initialBal,
+                1
+            )
+        );
+        vm.prank(operator);
+        executor.executeInventoryBurnExact(fullParams);
+
+        // Burning `initialBal - 1` succeeds and leaves exact 1 wei sentinel.
+        uint256 maxSafeBurn = initialBal - 1;
+        uint256 expectedEth = reth.getEthValue(maxSafeBurn);
+        OasisInventoryBurnExecutor.ExactBurnParams memory safeParams =
+            OasisInventoryBurnExecutor.ExactBurnParams({
+                deadline: uint64(block.timestamp + 60),
+                rethBurnAmount: maxSafeBurn,
+                minEthOut: expectedEth,
+                bribeWei: 0,
+                minNetEthAfterBribe: expectedEth,
+                minipools: none
+            });
+        vm.prank(operator);
+        uint256 ethOut = executor.executeInventoryBurnExact(safeParams);
+        assertEq(ethOut, expectedEth);
+        assertEq(reth.balanceOf(address(executor)), 1);
+
+        // Subsequent 1 wei burn must revert because balance == sentinel.
+        OasisInventoryBurnExecutor.ExactBurnParams memory drainParams =
+            OasisInventoryBurnExecutor.ExactBurnParams({
+                deadline: uint64(block.timestamp + 60),
+                rethBurnAmount: 1,
+                minEthOut: 0,
+                bribeWei: 0,
+                minNetEthAfterBribe: 0,
+                minipools: none
+            });
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.InsufficientRethForSentinel.selector, 1, 1, 1
+            )
+        );
+        vm.prank(operator);
+        executor.executeInventoryBurnExact(drainParams);
+    }
+
+    function test_exactBurn_enforcesAllGuardsAndReentrancy() public {
+        address[] memory none = new address[](0);
+        OasisInventoryBurnExecutor.ExactBurnParams memory params =
+            _defaultExactParams(2 ether, none);
+
+        // Unauthorized caller rejected.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.UnauthorizedOperator.selector, attacker
+            )
+        );
+        vm.prank(attacker);
+        executor.executeInventoryBurnExact(params);
+
+        // Guardian pause blocks exact burn.
+        vm.prank(guardian);
+        executor.setPaused(true);
+        vm.expectRevert(OasisInventoryBurnExecutor.ExecutorPaused.selector);
+        vm.prank(operator);
+        executor.executeInventoryBurnExact(params);
+        vm.prank(owner);
+        executor.setPaused(false);
+
+        // Expired deadline rejected.
+        OasisInventoryBurnExecutor.ExactBurnParams memory expired =
+            _defaultExactParams(2 ether, none);
+        expired.deadline = uint64(block.timestamp - 1);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.DeadlinePassed.selector, expired.deadline
+            )
+        );
+        vm.prank(operator);
+        executor.executeInventoryBurnExact(expired);
+
+        // Zero amount rejected.
+        OasisInventoryBurnExecutor.ExactBurnParams memory zeroAmt =
+            _defaultExactParams(2 ether, none);
+        zeroAmt.rethBurnAmount = 0;
+        vm.expectRevert(OasisInventoryBurnExecutor.ZeroAmount.selector);
+        vm.prank(operator);
+        executor.executeInventoryBurnExact(zeroAmt);
+
+        // Bribe cap enforced.
+        OasisInventoryBurnExecutor.ExactBurnParams memory bigBribe =
+            _defaultExactParams(2 ether, none);
+        bigBribe.bribeWei = 0.05 ether + 1;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.BribeExceedsCap.selector, 0.05 ether + 1, 0.05 ether
+            )
+        );
+        vm.prank(operator);
+        executor.executeInventoryBurnExact(bigBribe);
+
+        // Slippage floor enforced.
+        OasisInventoryBurnExecutor.ExactBurnParams memory badMinEth =
+            _defaultExactParams(2 ether, none);
+        badMinEth.minEthOut = reth.getEthValue(2 ether) + 1;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.InsufficientEthOut.selector,
+                reth.getEthValue(2 ether),
+                badMinEth.minEthOut
+            )
+        );
+        vm.prank(operator);
+        executor.executeInventoryBurnExact(badMinEth);
+
+        // Principal protection enforced.
+        OasisInventoryBurnExecutor.ExactBurnParams memory badNet =
+            _defaultExactParams(2 ether, none);
+        badNet.minNetEthAfterBribe = reth.getEthValue(2 ether) - _BRIBE_WEI + 1;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.InsufficientNetEthAfterBribe.selector,
+                reth.getEthValue(2 ether),
+                _BRIBE_WEI,
+                badNet.minNetEthAfterBribe
+            )
+        );
+        vm.prank(operator);
+        executor.executeInventoryBurnExact(badNet);
+
+        // Too many minipools (> 8) rejected.
+        address[] memory tooMany = new address[](9);
+        for (uint256 i = 0; i < 9; i++) {
+            tooMany[i] = address(mp1);
+        }
+        OasisInventoryBurnExecutor.ExactBurnParams memory manyParams =
+            _defaultExactParams(1 ether, tooMany);
+        vm.expectRevert(
+            abi.encodeWithSelector(OasisInventoryBurnExecutor.TooManyMinipools.selector, 9)
+        );
+        vm.prank(operator);
+        executor.executeInventoryBurnExact(manyParams);
+
+        // Unapproved minipool rejected while allowlist enabled.
+        address fakeMp = makeAddr("fakeMpExact");
+        address[] memory badMp = new address[](1);
+        badMp[0] = fakeMp;
+        OasisInventoryBurnExecutor.ExactBurnParams memory badMpParams =
+            _defaultExactParams(1 ether, badMp);
+        vm.expectRevert(
+            abi.encodeWithSelector(OasisInventoryBurnExecutor.UnapprovedMinipool.selector, fakeMp)
+        );
+        vm.prank(operator);
+        executor.executeInventoryBurnExact(badMpParams);
+
+        // Reverting coinbase triggers BribeTransferFailed.
+        RevertingCoinbaseMock badCoinbase = new RevertingCoinbaseMock();
+        vm.coinbase(address(badCoinbase));
+        vm.expectRevert(OasisInventoryBurnExecutor.BribeTransferFailed.selector);
+        vm.prank(operator);
+        executor.executeInventoryBurnExact(params);
+        vm.coinbase(coinbase);
+
+        // EIP-1153 transient lock blocks reentrancy from minipool callback.
+        ReentrantMinipoolMock evilMp = new ReentrantMinipoolMock(executor);
+        vm.startPrank(owner);
+        executor.setApprovedMinipool(address(evilMp), true);
+        executor.setOperator(address(evilMp), true);
+        vm.stopPrank();
+        address[] memory evilList = new address[](1);
+        evilList[0] = address(evilMp);
+        OasisInventoryBurnExecutor.ExactBurnParams memory evilParams =
+            _defaultExactParams(1 ether, evilList);
+        vm.expectRevert(OasisInventoryBurnExecutor.ReentrantCall.selector);
+        vm.prank(operator);
+        executor.executeInventoryBurnExact(evilParams);
     }
 }
