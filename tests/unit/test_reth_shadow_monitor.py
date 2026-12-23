@@ -12,6 +12,10 @@ import pytest
 from eth_abi.abi import decode as abi_decode
 from eth_abi.abi import encode as abi_encode
 
+from oasis_agent.fastpath.bridge import (
+    FastpathBridge,
+    FastpathUnavailableError,
+)
 from oasis_agent.fastpath.burn_bribe_model import (
     BRIBE_TRACES_SCHEMA,
     BribeModel,
@@ -40,6 +44,17 @@ from oasis_agent.fastpath.burn_win_model import (
     BurnWinModel,
     fit_win_model,
 )
+from oasis_agent.fastpath.ekubo_math import (
+    EKUBO_CORE,
+    EKUBO_ETH_RETH_FEE_U64,
+    EKUBO_ETH_RETH_POOL_ID,
+    EKUBO_ETH_RETH_VENUE,
+    EKUBO_POOLS,
+    EKUBO_SLOAD_SELECTOR,
+    Q256,
+    encode_ekubo_pool_state_word,
+    encode_ekubo_sload_calldata,
+)
 from oasis_agent.fastpath.inventory_regime import (
     WAD,
     ExecutionMode,
@@ -55,6 +70,8 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
     DEFAULT_REBALANCE_TRIGGER_RETH_WEI,
     DEFAULT_RETH_BALANCE_WEI,
     NOT_APPLIED_FILL_STATUS,
+    RUST_PARITY_SCOPE_FULL_EV,
+    RUST_PARITY_SCOPE_REGIME_ONLY,
     SHADOW_ONLY_FILL_STATUS,
     SHADOW_REPORT_SCHEMA,
     TRACKED_BURNER_ADDRESS,
@@ -75,6 +92,7 @@ from scripts.run_reth_burn_live_shadow import (
     SEL_AGGREGATE3,
     SOURCE_ALIAS,
     STOP_FILE_NAME,
+    TOTAL_SUBCALLS,
     UNIV3_POOLS,
     UNIV4_POOLS,
     UNIV4_STATE_VIEW,
@@ -138,6 +156,12 @@ def _sqrt_for_wad(rate_wad: int, *, invert: bool = False) -> int:
     if invert:
         return math.isqrt((Q192 * WAD) // rate_wad)
     return math.isqrt((rate_wad * Q192) // WAD)
+
+
+def _ekubo_sqrt_raw_for_wad(rate_wad: int) -> int:
+    """Return Ekubo uint96 compact float SqrtRatio (bits=1, shift=34) closest to ``rate_wad``."""
+    fixed_x128 = math.isqrt((Q256 * WAD) // rate_wad)
+    return (1 << 94) | (fixed_x128 >> 34)
 
 
 # --------------------------------------------------------------------------- synthetic panel
@@ -621,6 +645,11 @@ def _build_multicall_returns(
     v4_2_sqrt: int | None = None,
     v4_2_lp_fee: int = 100,
     v4_2_liq: int = 10**22,
+    ekubo_ok: bool = True,
+    ekubo_sqrt_raw: int | None = None,
+    ekubo_tick: int = -163_000,
+    ekubo_liq: int = 3_149_251_304_998_771_085_901,
+    ekubo_raw_bytes: bytes | None = None,
     override_block: int | None = None,
     override_token0: str = RETH_TOKEN,
     override_fee_100: int = 100,
@@ -641,6 +670,18 @@ def _build_multicall_returns(
         if v4_2_sqrt is None
         else v4_2_sqrt
     )
+    if ekubo_raw_bytes is not None:
+        ekubo_data = ekubo_raw_bytes
+    elif ekubo_ok:
+        ekubo_raw = (
+            _ekubo_sqrt_raw_for_wad(EXCHANGE_RATE * 9_972 // 10_000)
+            if ekubo_sqrt_raw is None
+            else ekubo_sqrt_raw
+        )
+        ekubo_data = encode_ekubo_pool_state_word(ekubo_raw, ekubo_tick, ekubo_liq)
+    else:
+        ekubo_data = b""
+
     items: list[tuple[bool, bytes]] = [
         (True, _word(pricing_block if override_block is None else override_block)),
         (True, _word(exchange_rate)),
@@ -671,6 +712,8 @@ def _build_multicall_returns(
             else b"",
         ),
         (second_v4_ok, _word(v4_2_liq) if second_v4_ok else b""),
+        # Ekubo Core sload(poolId) (direct ETH/rETH 0x964a1828...)
+        (ekubo_ok, ekubo_data),
     ]
     if fail_index is not None:
         items[fail_index] = (False, b"")
@@ -690,27 +733,35 @@ def test_multicall_subcalls_allow_failure_and_v4_graceful_handling() -> None:
     assert all(not pool_id.startswith("0xf24af07c") for _, pool_id in UNIV4_POOLS)
 
     calls = build_block_subcalls()
+    assert len(calls) == TOTAL_SUBCALLS == 18
     encoded = encode_aggregate3(calls)
     assert encoded.startswith("0x" + SEL_AGGREGATE3.hex())
     (decoded_calls,) = abi_decode(["(address,bool,bytes)[]"], bytes.fromhex(encoded[2:])[4:])
-    # Last 4 subcalls are the 2 direct ETH/rETH UniV4 StateView pools with allowFailure=True.
-    assert len(decoded_calls) == 17
-    assert all(item[1] is False for item in decoded_calls[:-4])
+    # 13 mandatory + 4 UniV4 StateView (allowFailure=True) + 1 Ekubo sload (allowFailure=True).
+    assert len(decoded_calls) == 18
+    assert all(item[1] is False for item in decoded_calls[:13])
     assert all(
-        item[0].lower() == UNIV4_STATE_VIEW and item[1] is True for item in decoded_calls[-4:]
+        item[0].lower() == UNIV4_STATE_VIEW and item[1] is True for item in decoded_calls[13:17]
     )
-    encoded_pool_ids = {"0x" + item[2][4:].hex() for item in decoded_calls[-4:]}
+    encoded_pool_ids = {"0x" + item[2][4:].hex() for item in decoded_calls[13:17]}
     assert encoded_pool_ids == expected_v4_ids
+    ekubo_call = decoded_calls[17]
+    assert ekubo_call[0].lower() == EKUBO_CORE
+    assert ekubo_call[1] is True
+    assert bytes(ekubo_call[2]) == encode_ekubo_sload_calldata(EKUBO_ETH_RETH_POOL_ID)
+    assert bytes(ekubo_call[2])[:4] == EKUBO_SLOAD_SELECTOR
 
-    # 1. Direct ETH/rETH V4 pool 1 beats V3 and pool 2 when valid & cheaper.
+    # 1. Direct ETH/rETH V4 pool 1 beats V3, V4 pool 2, and pricier Ekubo when cheapest.
     ret_v4_best = _build_multicall_returns(100, v4_ok=True, v4_2_ok=True)
     parsed = parse_multicall_state(
         100, decode_aggregate3_raw(_encode_aggregate3_return(ret_v4_best), len(calls))
     )
     assert parsed["best_dex_venue"] == "univ4_eth_reth_c1acf514"
-    assert [p["pool_id"] for p in parsed["pools"][-2:]] == [pid for _, pid in UNIV4_POOLS]
+    assert [p["pool_id"] for p in parsed["pools"][2:4]] == [pid for _, pid in UNIV4_POOLS]
+    assert parsed["pools"][4]["venue"] == EKUBO_ETH_RETH_VENUE
+    assert parsed["pools"][4]["status"] == "ok"
 
-    # 2. Direct ETH/rETH V4 pool 2 wins when cheaper than pool 1 & V3.
+    # 2. Direct ETH/rETH V4 pool 2 wins when cheaper than pool 1, V3, & Ekubo.
     ret_v4_2_best = _build_multicall_returns(
         100,
         v4_sqrt=_sqrt_for_wad(EXCHANGE_RATE * 9_975 // 10_000, invert=True),
@@ -731,33 +782,35 @@ def test_multicall_subcalls_allow_failure_and_v4_graceful_handling() -> None:
     parsed_partial = parse_multicall_state(
         100, decode_aggregate3_raw(_encode_aggregate3_return(ret_v4_partial_fail), len(calls))
     )
-    assert parsed_partial["pools"][-2]["status"] == "subcall_failed"
-    assert parsed_partial["pools"][-2]["usable"] is False
-    assert parsed_partial["pools"][-1]["status"] == "ok"
+    assert parsed_partial["pools"][2]["status"] == "subcall_failed"
+    assert parsed_partial["pools"][2]["usable"] is False
+    assert parsed_partial["pools"][3]["status"] == "ok"
     assert parsed_partial["best_dex_venue"] == "univ4_eth_reth_e8cd99d0"
 
-    # 4. Both V4 pools fail (allowFailure=True) -> block succeeds, UniV3 selected!
-    ret_v4_fail = _build_multicall_returns(100, v4_ok=False, v4_2_ok=False)
+    # 4. Both V4 pools & Ekubo fail (allowFailure=True) -> block succeeds, UniV3 selected!
+    ret_v4_fail = _build_multicall_returns(100, v4_ok=False, v4_2_ok=False, ekubo_ok=False)
     parsed_fallback = parse_multicall_state(
         100, decode_aggregate3_raw(_encode_aggregate3_return(ret_v4_fail), len(calls))
     )
     assert parsed_fallback["best_dex_venue"] == "univ3_100"
-    assert parsed_fallback["pools"][-2]["status"] == "subcall_failed"
-    assert parsed_fallback["pools"][-1]["status"] == "subcall_failed"
+    assert parsed_fallback["pools"][2]["status"] == "subcall_failed"
+    assert parsed_fallback["pools"][3]["status"] == "subcall_failed"
+    assert parsed_fallback["pools"][4]["status"] == "subcall_failed"
 
     # 5. V4 orientation mismatch (price inverted -> ~0.85 instead of ~1.18) -> rejected safely!
     ret_v4_wrong_orient = _build_multicall_returns(
         100,
         v4_sqrt=_sqrt_for_wad(EXCHANGE_RATE, invert=False),
         v4_2_sqrt=_sqrt_for_wad(EXCHANGE_RATE, invert=False),
+        ekubo_ok=False,
     )
     parsed_sanity = parse_multicall_state(
         100, decode_aggregate3_raw(_encode_aggregate3_return(ret_v4_wrong_orient), len(calls))
     )
-    assert parsed_sanity["pools"][-2]["status"] == "orientation_or_price_sanity_mismatch"
-    assert parsed_sanity["pools"][-1]["status"] == "orientation_or_price_sanity_mismatch"
-    assert parsed_sanity["pools"][-2]["usable"] is False
-    assert parsed_sanity["pools"][-1]["usable"] is False
+    assert parsed_sanity["pools"][2]["status"] == "orientation_or_price_sanity_mismatch"
+    assert parsed_sanity["pools"][3]["status"] == "orientation_or_price_sanity_mismatch"
+    assert parsed_sanity["pools"][2]["usable"] is False
+    assert parsed_sanity["pools"][3]["usable"] is False
     assert parsed_sanity["best_dex_venue"] == "univ3_100"
 
     # 6. Mandatory subcall failure faults one-shot.
@@ -780,6 +833,95 @@ def test_multicall_subcalls_allow_failure_and_v4_graceful_handling() -> None:
     with pytest.raises(ShadowMonitorFault) as exc_info4:
         parse_multicall_state(100, _build_multicall_returns(100, override_fee_100=3000))
     assert exc_info4.value.error_type == "PoolFeeMismatch"
+
+
+def test_ekubo_live_venue_selection_beats_v3_v4_and_allow_failure_fallbacks() -> None:
+    calls = build_block_subcalls()
+
+    # 1. Ekubo beats BOTH UniV3 (100/500) and UniV4 (c1acf514/e8cd99d0) when cheapest!
+    ekubo_cheap_raw = _ekubo_sqrt_raw_for_wad(EXCHANGE_RATE * 9_945 // 10_000)
+    ret_ekubo_wins = _build_multicall_returns(
+        200,
+        ekubo_ok=True,
+        ekubo_sqrt_raw=ekubo_cheap_raw,
+        ekubo_tick=-160_000,
+        ekubo_liq=3_149_251_304_998_771_085_901,
+    )
+    parsed_win = parse_multicall_state(
+        200, decode_aggregate3_raw(_encode_aggregate3_return(ret_ekubo_wins), len(calls))
+    )
+    ekubo_pool = parsed_win["pools"][4]
+    assert parsed_win["best_dex_venue"] == EKUBO_ETH_RETH_VENUE
+    assert parsed_win["best_dex_effective_cost_wad"] == ekubo_pool["effective_cost_wad"]
+    assert parsed_win["best_dex_liquidity"] == 3_149_251_304_998_771_085_901
+    assert ekubo_pool["status"] == "ok"
+    assert ekubo_pool["usable"] is True
+    assert ekubo_pool["tick"] == -160_000
+    assert ekubo_pool["fee_u64"] == EKUBO_ETH_RETH_FEE_U64
+
+    # 2. Real mainnet tx 0x582d7584... Ekubo PoolState word decoded inside aggregate3!
+    anchor_sqrt_raw = 0x7B6B_618E_9CDF_50D1_826D_63AC
+    anchor_exchange_rate = 1_165_000_000_000_000_000
+    ret_anchor = _build_multicall_returns(
+        201,
+        exchange_rate=anchor_exchange_rate,
+        v3_sqrt_100=_sqrt_for_wad(1_163_000_000_000_000_000),
+        v3_sqrt_500=_sqrt_for_wad(1_163_500_000_000_000_000),
+        v4_sqrt=_sqrt_for_wad(1_162_500_000_000_000_000, invert=True),
+        v4_2_sqrt=_sqrt_for_wad(1_162_800_000_000_000_000, invert=True),
+        ekubo_sqrt_raw=anchor_sqrt_raw,
+        ekubo_tick=-148_523,
+        ekubo_liq=3_149_251_304_998_771_085_901,
+    )
+    parsed_anchor = parse_multicall_state(
+        201, decode_aggregate3_raw(_encode_aggregate3_return(ret_anchor), len(calls))
+    )
+    assert parsed_anchor["best_dex_venue"] == EKUBO_ETH_RETH_VENUE
+    assert parsed_anchor["best_dex_effective_cost_wad"] == 1_160_699_472_088_972_784
+    assert parsed_anchor["pools"][4]["tick"] == -148_523
+
+    # 3. Ekubo allowFailure=True graceful fallback cases (never fault the block):
+    #    (a) subcall failed
+    p_fail = parse_multicall_state(202, _build_multicall_returns(202, ekubo_ok=False))
+    assert p_fail["pools"][4]["status"] == "subcall_failed"
+    assert p_fail["pools"][4]["usable"] is False
+    assert p_fail["best_dex_venue"] == "univ4_eth_reth_c1acf514"
+
+    #    (b) empty return bytes
+    p_empty = parse_multicall_state(
+        203, _build_multicall_returns(203, ekubo_ok=True, ekubo_raw_bytes=b"")
+    )
+    assert p_empty["pools"][4]["status"] == "unexpected_return_size"
+    assert p_empty["pools"][4]["usable"] is False
+    assert p_empty["best_dex_venue"] == "univ4_eth_reth_c1acf514"
+
+    #    (c) all-zero 32-byte word (uninitialized slot)
+    p_zero = parse_multicall_state(
+        204, _build_multicall_returns(204, ekubo_ok=True, ekubo_raw_bytes=bytes(32))
+    )
+    assert p_zero["pools"][4]["status"] == "uninitialized"
+    assert p_zero["pools"][4]["usable"] is False
+    assert p_zero["best_dex_venue"] == "univ4_eth_reth_c1acf514"
+
+    #    (d) zero liquidity
+    p_noliq = parse_multicall_state(
+        205,
+        _build_multicall_returns(205, ekubo_sqrt_raw=ekubo_cheap_raw, ekubo_liq=0),
+    )
+    assert p_noliq["pools"][4]["status"] == "zero_liquidity"
+    assert p_noliq["pools"][4]["usable"] is False
+    assert p_noliq["best_dex_venue"] == "univ4_eth_reth_c1acf514"
+
+    #    (e) out-of-band / inverted price sanity mismatch (~0.85 instead of ~1.18)
+    p_bad_price = parse_multicall_state(
+        206,
+        _build_multicall_returns(
+            206, ekubo_sqrt_raw=_ekubo_sqrt_raw_for_wad(850_000_000_000_000_000)
+        ),
+    )
+    assert p_bad_price["pools"][4]["status"] == "orientation_or_price_sanity_mismatch"
+    assert p_bad_price["pools"][4]["usable"] is False
+    assert p_bad_price["best_dex_venue"] == "univ4_eth_reth_c1acf514"
 
 
 def test_decode_tokens_burned_log_validation_and_reorg_detection() -> None:
@@ -1603,3 +1745,273 @@ def test_run_live_shadow_cli_with_bribe_traces_and_gas_override(tmp_path: Path) 
     )
     assert rc_bad == 2
     assert not bad_dir.exists()
+
+
+# --------------------------------------------------------------------------- Rust kernel audit
+
+
+def _try_native_bridge() -> FastpathBridge | None:
+    try:
+        bridge = FastpathBridge()
+    except FastpathUnavailableError:
+        return None
+    if getattr(bridge._cdll, "oasis_evaluate_reth_burn_json", None) is None:
+        return None
+    return bridge
+
+
+class _DriftingRustBridge:
+    """Synthetic bridge injecting a 1-wei drift to prove mismatch detection catches it."""
+
+    def __init__(self, inner: FastpathBridge) -> None:
+        self._inner = inner
+
+    def evaluate_reth_burn(self, payload: Any) -> dict[str, Any]:
+        result = self._inner.evaluate_reth_burn(payload)
+        result["expected_net_profit_wei"] = result["expected_net_profit_wei"] + 1
+        result["regime"]["gross_spread_wei"] = result["regime"]["gross_spread_wei"] + 1
+        return result
+
+
+def test_evaluate_live_block_rust_kernel_zero_wei_parity_and_drift_detection() -> None:
+    bridge = _try_native_bridge()
+    if bridge is None:
+        pytest.skip("liboasis_core shared library with oasis_evaluate_reth_burn_json not built")
+
+    model = _default_win_model()
+    policy = InventoryRiskPolicy(max_inventory_eth_wei=5 * 10**18)
+    start_ledger = VirtualInventoryLedger(
+        reth_balance_wei=550_000_000_000_000_001,
+        eth_balance_wei=DEFAULT_ETH_BALANCE_WEI,
+    )
+
+    burn_small = ObservedBurn(
+        burner=TRACKED,
+        reth_wei=80_000_000_000_000_000,
+        eth_wei=(80_000_000_000_000_000 * EXCHANGE_RATE) // WAD,
+        tx_hash=_tx(801),
+        tx_index=1,
+        log_index=2,
+    )
+    burn_large = ObservedBurn(
+        burner=ATOMIC,
+        reth_wei=LARGE_BURN,
+        eth_wei=(LARGE_BURN * EXCHANGE_RATE) // WAD,
+        tx_hash=_tx(802),
+        tx_index=2,
+        log_index=3,
+    )
+    obs = BlockObservation(
+        block_number=26_700_800,
+        block_hash=_bhash(800),
+        timestamp=1_766_500_800,
+        base_fee_wei=FEE_HIGH,
+        exchange_rate_wad=EXCHANGE_RATE,
+        reth_total_collateral_wei=3 * 10**18,
+        best_dex_effective_cost_wad=DEX_COST_40BPS,
+        best_dex_liquidity=3_149_251_304_998_771_085_901,
+        observed_burns=(burn_small, burn_large),
+        best_dex_venue=EKUBO_ETH_RETH_VENUE,
+        pricing_block_number=26_700_799,
+    )
+    ev = evaluate_live_block(
+        obs,
+        start_ledger,
+        policy,
+        model,
+        use_rust_kernel=True,
+        rust_bridge=bridge,
+    )
+    # 2 observed burns + 1 idle collateral = 3 Rust evaluations, 0 mismatches.
+    assert ev.rust_kernel_evaluated_count == 3
+    assert ev.rust_parity_mismatches == 0
+    assert ev.rust_max_latency_us is not None and ev.rust_max_latency_us >= 0
+    for comp in ev.burn_comparisons:
+        assert comp.rust_mode == comp.engine_mode.value
+        assert comp.rust_parity_ok is True
+        assert comp.rust_parity_scope == RUST_PARITY_SCOPE_FULL_EV
+        assert comp.rust_parity_diffs == ()
+        assert comp.rust_latency_us is not None and comp.rust_latency_us >= 0
+    assert ev.idle_collateral is not None
+    assert ev.idle_collateral.rust_mode == ev.idle_collateral.engine_mode.value
+    assert ev.idle_collateral.rust_parity_ok is True
+    assert ev.idle_collateral.rust_parity_scope == RUST_PARITY_SCOPE_FULL_EV
+
+    # Hybrid split + regime REJECT (zero spread) also maintain 0-wei full-EV parity.
+    thin_ledger = VirtualInventoryLedger(reth_balance_wei=30_000_000_000_000_001)
+    ev_hybrid = evaluate_live_block(
+        obs, thin_ledger, policy, model, use_rust_kernel=True, rust_bridge=bridge
+    )
+    assert ev_hybrid.burn_comparisons[0].engine_mode is ExecutionMode.HYBRID_SPLIT
+    assert ev_hybrid.burn_comparisons[0].rust_mode == "hybrid_split"
+    assert ev_hybrid.rust_parity_mismatches == 0
+
+    obs_reject = BlockObservation(
+        block_number=26_700_801,
+        block_hash=_bhash(801),
+        timestamp=1_766_500_812,
+        base_fee_wei=FEE_HIGH,
+        exchange_rate_wad=EXCHANGE_RATE,
+        reth_total_collateral_wei=10**18,
+        best_dex_effective_cost_wad=EXCHANGE_RATE,  # 0 spread -> regime REJECT
+        best_dex_liquidity=10**22,
+        observed_burns=(burn_small,),
+        best_dex_venue=EKUBO_ETH_RETH_VENUE,
+    )
+    ev_reject = evaluate_live_block(
+        obs_reject, start_ledger, policy, model, use_rust_kernel=True, rust_bridge=bridge
+    )
+    assert ev_reject.burn_comparisons[0].engine_mode is ExecutionMode.REJECT
+    assert ev_reject.burn_comparisons[0].rust_mode == "reject"
+    assert ev_reject.rust_parity_mismatches == 0
+
+    # With empirical bribe model, regime-level 0-wei parity still holds with 0 mismatches.
+    raw_traces = _make_bribe_traces(
+        [
+            ("inventory_like", FEE_HIGH, 5 * 10**15, 15),
+            ("atomic_like", FEE_HIGH, SMALL_BURN, 60),
+        ]
+    )
+    bribe_model = fit_bribe_model(load_bribe_traces(raw_traces))
+    ev_bribe = evaluate_live_block(
+        obs,
+        start_ledger,
+        policy,
+        model,
+        bribe_model=bribe_model,
+        use_rust_kernel=True,
+        rust_bridge=bridge,
+    )
+    assert ev_bribe.rust_kernel_evaluated_count == 3
+    assert ev_bribe.rust_parity_mismatches == 0
+    assert ev_bribe.burn_comparisons[0].rust_parity_scope == RUST_PARITY_SCOPE_REGIME_ONLY
+    assert ev_bribe.burn_comparisons[0].rust_parity_ok is True
+
+    # 1-wei drift injected into bridge MUST be flagged in rust_parity_mismatches.
+    ev_drift = evaluate_live_block(
+        obs,
+        start_ledger,
+        policy,
+        model,
+        use_rust_kernel=True,
+        rust_bridge=_DriftingRustBridge(bridge),
+    )
+    assert ev_drift.rust_kernel_evaluated_count == 3
+    assert ev_drift.rust_parity_mismatches == 3
+    assert "expected_net_profit_wei" in ev_drift.burn_comparisons[0].rust_parity_diffs
+    assert "regime.gross_spread_wei" in ev_drift.burn_comparisons[0].rust_parity_diffs
+
+    # Summary aggregates rust counts cleanly across blocks.
+    summary = summarize_shadow_evaluations(
+        [ev, ev_hybrid, ev_reject],
+        start_ledger=start_ledger,
+        end_ledger=ev_reject.ledger_after,
+    )
+    assert summary["rust_kernel_evaluated_count"] == 8
+    assert summary["rust_parity_mismatches"] == 0
+    assert summary["rust_max_latency_us"] is not None
+    assert summary["rust_mean_latency_us"] is not None
+
+
+def test_run_live_shadow_cli_ekubo_winner_and_use_rust_kernel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    panel_path = _write_panel(tmp_path)
+    b1 = 26_700_900
+    ekubo_cheap_raw = _ekubo_sqrt_raw_for_wad(EXCHANGE_RATE * 9_945 // 10_000)
+
+    # 1. Fail-closed CLI exit 2 when --use-rust-kernel is passed but native library is unavailable.
+    def _raise_unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise FastpathUnavailableError("native library missing in test")
+
+    monkeypatch.setattr("scripts.run_reth_burn_live_shadow.FastpathBridge", _raise_unavailable)
+    bad_rust_dir = tmp_path / "rust_missing_dir"
+    node_unused = FakeLiveNode(out_dir=bad_rust_dir, heads=[_header(b1, FEE_HIGH)], max_requests=10)
+    rc_missing = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(bad_rust_dir),
+            "--rpc-url",
+            RPC_URL,
+            "--use-rust-kernel",
+        ],
+        http_post=node_unused,
+        clock=lambda: 1_766_500_000_000,
+    )
+    assert rc_missing == 2
+    assert not bad_rust_dir.exists()
+    monkeypatch.undo()
+
+    # 2. End-to-end CLI with Ekubo beating UniV3 & UniV4 + compiled Rust kernel 0-wei parity!
+    bridge = _try_native_bridge()
+    if bridge is None:
+        pytest.skip("liboasis_core shared library with oasis_evaluate_reth_burn_json not built")
+
+    out_dir = tmp_path / "shadow_ekubo_rust"
+    node = FakeLiveNode(
+        out_dir,
+        heads=[_header(b1, FEE_HIGH)],
+        logs_by_block={b1: [_raw_burn_log(b1, _bhash(b1), TRACKED, SMALL_BURN, 901)]},
+        multicall_over={
+            b1 - 1: {
+                "ekubo_ok": True,
+                "ekubo_sqrt_raw": ekubo_cheap_raw,
+                "ekubo_tick": -160_000,
+                "ekubo_liq": 3_149_251_304_998_771_085_901,
+            }
+        },
+        max_requests=10,
+    )
+    rc = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(out_dir),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "1",
+            "--max-requests",
+            "10",
+            "--min-interval-ms",
+            "0",
+            "--use-rust-kernel",
+        ],
+        http_post=node,
+        clock=lambda: 1_766_500_000_000,
+        rust_bridge=bridge,
+    )
+    assert rc == 0
+    on_disk = strict_json_loads((out_dir / REPORT_NAME).read_bytes())
+    assert isinstance(on_disk, dict)
+    assert on_disk["execution_eligible"] is False
+    assert on_disk["release_permitted"] is False
+    cfg = on_disk["config"]
+    assert cfg["ekubo_core"] == EKUBO_CORE
+    assert cfg["ekubo_pools"] == [
+        {"venue": v, "pool_id": pid, "fee_u64": str(fee)} for v, pid, fee in EKUBO_POOLS
+    ]
+    assert cfg["use_rust_kernel"] is True
+
+    summary = on_disk["summary"]
+    assert summary["rust_kernel_evaluated_count"] == 2  # 1 observed burn + 1 idle collateral
+    assert summary["rust_parity_mismatches"] == 0
+    assert isinstance(summary["rust_max_latency_us"], int)
+    assert isinstance(summary["rust_mean_latency_us"], int)
+
+    blk = on_disk["blocks"][0]
+    assert blk["best_dex_venue"] == EKUBO_ETH_RETH_VENUE
+    assert blk["rust_kernel_evaluated_count"] == 2
+    assert blk["rust_parity_mismatches"] == 0
+    assert blk["burn_comparisons"][0]["rust_mode"] == blk["burn_comparisons"][0]["engine_mode"]
+    assert blk["burn_comparisons"][0]["rust_parity_ok"] is True
+    ekubo_entry = next(p for p in blk["pools"] if p["venue"] == EKUBO_ETH_RETH_VENUE)
+    assert ekubo_entry["status"] == "ok"
+    assert ekubo_entry["usable"] is True
+    assert ekubo_entry["fee_u64"] == str(EKUBO_ETH_RETH_FEE_U64)
+
+    body = {k: v for k, v in on_disk.items() if k != "report_sha256"}
+    assert on_disk["report_sha256"] == sha256_hex(canonical_json(body))

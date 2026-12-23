@@ -36,6 +36,11 @@ from eth_abi.abi import encode as abi_encode
 from eth_abi.exceptions import DecodingError
 from eth_hash.auto import keccak
 
+from oasis_agent.fastpath.bridge import (
+    FastpathBridge,
+    FastpathCallError,
+    FastpathUnavailableError,
+)
 from oasis_agent.fastpath.burn_bribe_model import (
     BribeModel,
     BribeQuantile,
@@ -50,6 +55,16 @@ from oasis_agent.fastpath.burn_competition import (
     load_burn_panel,
 )
 from oasis_agent.fastpath.burn_win_model import fit_win_model
+from oasis_agent.fastpath.ekubo_math import (
+    EKUBO_CORE,
+    EKUBO_ETH_RETH_FEE_U64,
+    EKUBO_ETH_RETH_POOL_ID,
+    EKUBO_ETH_RETH_VENUE,
+    EKUBO_SLOAD_SELECTOR,
+    UINT96_MAX,
+    decode_ekubo_pool_state,
+    encode_ekubo_sload_calldata,
+)
 from oasis_agent.fastpath.inventory_regime import (
     MAX_MINIPOOL_COUNT,
     WAD,
@@ -64,6 +79,7 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
     BlockObservation,
     BlockShadowEvaluation,
     ObservedBurn,
+    RethBurnKernelBridge,
     VirtualInventoryLedger,
     build_shadow_report,
     evaluate_live_block,
@@ -93,6 +109,10 @@ UNIV4_POOLS: Final[tuple[tuple[str, str], ...]] = (
         "univ4_eth_reth_e8cd99d0",
         "0xe8cd99d03f69ff1b14b27c1974d2665693d2d8cf3f4b0e3f9133241e02c00d23",
     ),
+)
+# Empirically verified Ethereum Mainnet direct Ekubo Core ETH/rETH pool (0.05% fee over 2**64).
+EKUBO_POOLS: Final[tuple[tuple[str, str, int], ...]] = (
+    (EKUBO_ETH_RETH_VENUE, EKUBO_ETH_RETH_POOL_ID, EKUBO_ETH_RETH_FEE_U64),
 )
 
 FEE_DENOMINATOR: Final[int] = 1_000_000
@@ -129,11 +149,14 @@ SEL_V4_GET_LIQUIDITY: Final[bytes] = _selector("getLiquidity(bytes32)")
 HEADER_SUBCALLS: Final[int] = 3
 UNIV3_POOL_SUBCALLS: Final[int] = 5
 UNIV4_POOL_SUBCALLS: Final[int] = 2
+EKUBO_POOL_SUBCALLS: Final[int] = 1
 TOTAL_SUBCALLS: Final[int] = (
     HEADER_SUBCALLS
     + UNIV3_POOL_SUBCALLS * len(UNIV3_POOLS)
     + UNIV4_POOL_SUBCALLS * len(UNIV4_POOLS)
+    + EKUBO_POOL_SUBCALLS * len(EKUBO_POOLS)
 )
+SEL_EKUBO_SLOAD: Final[bytes] = EKUBO_SLOAD_SELECTOR
 
 _QTY_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{1,64}")
 _HASH32_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{64}")
@@ -291,14 +314,16 @@ def select_best_venue(pools: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] |
 
 
 def build_block_subcalls(
-    *, v4_pools: Sequence[tuple[str, str]] = UNIV4_POOLS
+    *,
+    v4_pools: Sequence[tuple[str, str]] = UNIV4_POOLS,
+    ekubo_pools: Sequence[tuple[str, str, int]] = EKUBO_POOLS,
 ) -> list[tuple[str, bool, bytes]]:
     """Ordered ``(target, allowFailure, calldata)`` subcalls for one live block snapshot.
 
     Mandatory reads (Multicall3 block number, rETH exchange rate & total collateral, and both
-    UniV3 rETH/WETH pools) set ``allowFailure=False``. Uniswap v4 StateView subcalls for each
-    direct ETH/rETH pool set ``allowFailure=True`` so an uninitialized or mismatched v4 pool
-    never faults the block.
+    UniV3 rETH/WETH pools) set ``allowFailure=False``. Uniswap v4 StateView subcalls and Ekubo
+    Core ``sload(bytes32)`` subcalls for direct ETH/rETH pools set ``allowFailure=True`` so an
+    uninitialized or mismatched v4/Ekubo pool never faults the block.
     """
     calls: list[tuple[str, bool, bytes]] = [
         (MULTICALL3, False, SEL_GET_BLOCK_NUMBER),
@@ -315,6 +340,8 @@ def build_block_subcalls(
         pool_id_bytes = bytes.fromhex(pool_id_hex[2:])
         calls.append((UNIV4_STATE_VIEW, True, SEL_V4_GET_SLOT0 + pool_id_bytes))
         calls.append((UNIV4_STATE_VIEW, True, SEL_V4_GET_LIQUIDITY + pool_id_bytes))
+    for _, pool_id, _ in ekubo_pools:
+        calls.append((EKUBO_CORE, True, encode_ekubo_sload_calldata(pool_id)))
     return calls
 
 
@@ -436,16 +463,78 @@ def _parse_v4_stateview(
     return base
 
 
+def _parse_ekubo_pool_state(
+    item: tuple[bool, bytes],
+    *,
+    exchange_rate_wad: int,
+    venue: str,
+    pool_id: str,
+    fee_u64: int,
+) -> dict[str, Any]:
+    """Decode optional Ekubo Core ``sload(poolId)`` subcall without faulting the block."""
+    base: dict[str, Any] = {
+        "venue": venue,
+        "address": EKUBO_CORE,
+        "pool_id": pool_id.lower(),
+        "orientation": "eth_reth",
+        "usable": False,
+        "status": "subcall_failed",
+        "fee_u64": fee_u64,
+        "sqrt_ratio_raw": 0,
+        "fixed_sqrt_ratio_x128": 0,
+        "tick": None,
+        "liquidity": 0,
+        "spot_rate_wad": None,
+        "effective_cost_wad": None,
+    }
+    ok, raw = item
+    if not ok:
+        return base
+    if len(raw) != 32:
+        base["status"] = "unexpected_return_size"
+        return base
+    state_int = int.from_bytes(raw, "big")
+    if ((state_int >> 160) & UINT96_MAX) == 0:
+        base["status"] = "uninitialized"
+        return base
+    try:
+        decoded = decode_ekubo_pool_state(raw, pool_id, fee_u64)
+    except TypeError, ValueError:
+        base["status"] = "malformed_return"
+        return base
+
+    base["sqrt_ratio_raw"] = decoded.sqrt_ratio_raw
+    base["fixed_sqrt_ratio_x128"] = decoded.fixed_sqrt_ratio_x128
+    base["tick"] = decoded.tick
+    base["liquidity"] = decoded.liquidity
+    base["spot_rate_wad"] = decoded.spot_eth_per_reth_wad
+    base["effective_cost_wad"] = decoded.effective_cost_wad
+
+    low = (exchange_rate_wad * (10_000 - V4_SANITY_BAND_BPS)) // 10_000
+    high = _ceil_div(exchange_rate_wad * (10_000 + V4_SANITY_BAND_BPS), 10_000)
+    if not low <= decoded.spot_eth_per_reth_wad <= high:
+        base["status"] = "orientation_or_price_sanity_mismatch"
+        return base
+    if decoded.liquidity <= 0:
+        base["status"] = "zero_liquidity"
+        return base
+    base["usable"] = True
+    base["status"] = "ok"
+    return base
+
+
 def parse_multicall_state(
     expected_block: int,
     results: Sequence[tuple[bool, bytes]],
     *,
     v4_pools: Sequence[tuple[str, str]] = UNIV4_POOLS,
     v4_orientation: str = "eth_reth",
+    ekubo_pools: Sequence[tuple[str, str, int]] = EKUBO_POOLS,
 ) -> dict[str, Any]:
     """Validate Multicall3 ``aggregate3`` returns and derive best DEX effective cost."""
     mandatory_count = HEADER_SUBCALLS + UNIV3_POOL_SUBCALLS * len(UNIV3_POOLS)
-    expected_total = mandatory_count + UNIV4_POOL_SUBCALLS * len(v4_pools)
+    v4_count = UNIV4_POOL_SUBCALLS * len(v4_pools)
+    expected_total = mandatory_count + v4_count + EKUBO_POOL_SUBCALLS * len(ekubo_pools)
     if len(results) != expected_total:
         _malformed(f"expected {expected_total} subcall results, got {len(results)}")
     failed = [idx for idx in range(mandatory_count) if not results[idx][0]]
@@ -515,6 +604,17 @@ def parse_multicall_state(
             v4_orientation=v4_orientation,
         )
         pools.append(v4_pool)
+
+    ekubo_base = mandatory_count + v4_count
+    for index, (venue, pool_id, fee_u64) in enumerate(ekubo_pools):
+        ekubo_pool = _parse_ekubo_pool_state(
+            results[ekubo_base + index],
+            exchange_rate_wad=exchange_rate_wad,
+            venue=venue,
+            pool_id=pool_id,
+            fee_u64=fee_u64,
+        )
+        pools.append(ekubo_pool)
 
     best = select_best_venue(pools)
     return {
@@ -721,15 +821,19 @@ def _load_valid_panel(panel_path: Path) -> BurnPanel:
 
 
 def _pool_json(pool: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        **pool,
-        "sqrt_price_x96": str(pool["sqrt_price_x96"]),
-        "liquidity": str(pool["liquidity"]),
-        "spot_rate_wad": None if pool["spot_rate_wad"] is None else str(pool["spot_rate_wad"]),
-        "effective_cost_wad": (
-            None if pool["effective_cost_wad"] is None else str(pool["effective_cost_wad"])
-        ),
-    }
+    out = dict(pool)
+    for key in (
+        "sqrt_price_x96",
+        "sqrt_ratio_raw",
+        "fixed_sqrt_ratio_x128",
+        "fee_u64",
+        "liquidity",
+        "spot_rate_wad",
+        "effective_cost_wad",
+    ):
+        if key in out and out[key] is not None:
+            out[key] = str(out[key])
+    return out
 
 
 def _write_report(out_dir: Path, report: Mapping[str, Any]) -> None:
@@ -756,6 +860,8 @@ def run_live_shadow(
     bribe_quantile: str = "p50",
     inventory_gas_override: int | None = None,
     atomic_gas_override: int | None = None,
+    use_rust_kernel: bool = False,
+    rust_bridge: RethBurnKernelBridge | None = None,
     initial_ledger: VirtualInventoryLedger | None = None,
     policy: InventoryRiskPolicy | None = None,
     http_post: HttpPost | None = None,
@@ -780,11 +886,19 @@ def run_live_shadow(
         raise ValueError("pricing_mode must be 'pre_state' or 'block'")
     if v4_orientation not in ("eth_reth", "reth_weth"):
         raise ValueError("v4_orientation must be 'eth_reth' or 'reth_weth'")
+    if not isinstance(use_rust_kernel, bool):
+        raise TypeError("use_rust_kernel must be a bool")
+    if rust_bridge is not None and not callable(getattr(rust_bridge, "evaluate_reth_burn", None)):
+        raise TypeError("rust_bridge must provide a callable evaluate_reth_burn method")
     checked_bribe_quantile = BribeQuantile(bribe_quantile)
 
     eth_price_usd_micros = parse_decimal_units(eth_price_usd, 6, "--eth-price-usd")
     if eth_price_usd_micros <= 0:
         raise ValueError("--eth-price-usd must be positive")
+
+    active_rust_bridge: RethBurnKernelBridge | None = None
+    if use_rust_kernel:
+        active_rust_bridge = FastpathBridge() if rust_bridge is None else rust_bridge
 
     budget_policy = BudgetPolicy(SOURCE_ALIAS, max_requests, min_interval_ms)
     panel = _load_valid_panel(panel_path)
@@ -910,6 +1024,17 @@ def run_live_shadow(
                     "univ4_pools": [
                         {"venue": venue, "pool_id": pool_id} for venue, pool_id in UNIV4_POOLS
                     ],
+                    "ekubo_core": EKUBO_CORE,
+                    "ekubo_pools": [
+                        {"venue": venue, "pool_id": pool_id, "fee_u64": str(fee_u64)}
+                        for venue, pool_id, fee_u64 in EKUBO_POOLS
+                    ],
+                    "use_rust_kernel": use_rust_kernel,
+                    **(
+                        {"rust_kernel_lib_path": str(active_rust_bridge.lib_path)}
+                        if isinstance(active_rust_bridge, FastpathBridge)
+                        else {}
+                    ),
                     "tokens_burned_topic0": TOKENS_BURNED_TOPIC0,
                 },
                 "model": {
@@ -1000,7 +1125,7 @@ def run_live_shadow(
                     if pricing_mode == "pre_state" and block_number >= 1
                     else block_number
                 )
-                subcalls = build_block_subcalls(v4_pools=UNIV4_POOLS)
+                subcalls = build_block_subcalls(v4_pools=UNIV4_POOLS, ekubo_pools=EKUBO_POOLS)
                 stage_state = f"block_state:{block_number}"
                 call_raw = rpc.call(
                     stage_state,
@@ -1014,6 +1139,7 @@ def run_live_shadow(
                         decoded_subcalls,
                         v4_pools=UNIV4_POOLS,
                         v4_orientation=v4_orientation,
+                        ekubo_pools=EKUBO_POOLS,
                     )
                 except ShadowMonitorFault as exc:
                     raise ShadowMonitorFault(stage_state, exc.error_type, exc.detail) from exc
@@ -1075,6 +1201,8 @@ def run_live_shadow(
                     use_lower_bound=use_lower_bound,
                     bribe_model=bribe_model,
                     bribe_quantile=checked_bribe_quantile,
+                    use_rust_kernel=use_rust_kernel,
+                    rust_bridge=active_rust_bridge,
                 )
                 current_ledger = evaluation.ledger_after
                 evaluations.append(evaluation)
@@ -1149,6 +1277,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="override atomic burn gas units (e.g. 227000 Ekubo or 342091 panel median)",
     )
+    parser.add_argument(
+        "--use-rust-kernel",
+        action="store_true",
+        help=(
+            "cross-check every opportunity against compiled Rust FastpathBridge.evaluate_reth_burn"
+        ),
+    )
     return parser
 
 
@@ -1158,6 +1293,7 @@ def main(
     http_post: HttpPost | None = None,
     clock: Callable[[], int] = _wall_ms,
     sleep: Callable[[float], None] | None = None,
+    rust_bridge: RethBurnKernelBridge | None = None,
 ) -> int:
     args = build_arg_parser().parse_args(argv)
     try:
@@ -1178,14 +1314,24 @@ def main(
             bribe_quantile=args.bribe_quantile,
             inventory_gas_override=args.inventory_gas_override,
             atomic_gas_override=args.atomic_gas_override,
+            use_rust_kernel=args.use_rust_kernel,
+            rust_bridge=rust_bridge,
             http_post=http_post,
             clock=clock,
             sleep=sleep,
         )
-    except (FileExistsError, FileNotFoundError, OSError, TypeError, ValueError) as exc:
+    except (
+        FastpathUnavailableError,
+        FastpathCallError,
+        FileExistsError,
+        FileNotFoundError,
+        OSError,
+        TypeError,
+        ValueError,
+    ) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
-    final = {
+    final: dict[str, Any] = {
         "report": str(args.out_dir / REPORT_NAME),
         "report_sha256": report["report_sha256"],
         "blocks_observed": report["summary"]["blocks_observed"],
@@ -1196,6 +1342,9 @@ def main(
         "execution_eligible": False,
         "release_permitted": False,
     }
+    if args.use_rust_kernel:
+        final["rust_kernel_evaluated_count"] = report["summary"]["rust_kernel_evaluated_count"]
+        final["rust_parity_mismatches"] = report["summary"]["rust_parity_mismatches"]
     print(json.dumps(final, sort_keys=True, separators=(",", ":")))
     return 1 if report["fault"] is not None else 0
 

@@ -15,10 +15,12 @@ are strictly counterfactual ``shadow_only`` bookkeeping, never executed trades.
 """
 
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
+from oasis_agent.fastpath.bridge import FastpathBridge
 from oasis_agent.fastpath.burn_bribe_model import BribeModel, BribeQuantile
 from oasis_agent.fastpath.burn_competition import (
     BASE_FEE_BAND_LABELS,
@@ -33,9 +35,16 @@ from oasis_agent.fastpath.burn_competition import (
 from oasis_agent.fastpath.burn_win_model import (
     BurnWinModel,
     ExpectedValueDecision,
+    WinClass,
     WinLevel,
     decide_with_win_model,
     ev_decision_to_dict,
+)
+from oasis_agent.fastpath.ekubo_math import (
+    EKUBO_CORE,
+    EKUBO_ETH_RETH_FEE_U64,
+    EKUBO_ETH_RETH_POOL_ID,
+    EKUBO_ETH_RETH_VENUE,
 )
 from oasis_agent.fastpath.inventory_regime import (
     WAD,
@@ -43,6 +52,7 @@ from oasis_agent.fastpath.inventory_regime import (
     GasProfile,
     InventoryRiskPolicy,
     InventoryState,
+    RegimeDecision,
     RethBurnOpportunity,
     calibrated_reth_gas_profile,
 )
@@ -63,13 +73,48 @@ DEFAULT_ETH_PRICE_USD_MICROS: Final[int] = 3_000_000_000
 
 SHADOW_ONLY_FILL_STATUS: Final[str] = "shadow_only"
 NOT_APPLIED_FILL_STATUS: Final[str] = "not_applied"
+RUST_PARITY_SCOPE_FULL_EV: Final[str] = "full_ev"
+RUST_PARITY_SCOPE_REGIME_ONLY: Final[str] = "regime_only"
 SHADOW_ONLY_DISCLAIMER: Final[str] = (
     "All virtual ledger fills and rebalances are counterfactual shadow_only simulations; "
     "no transactions were signed, broadcast, or executed."
 )
 
+# Re-exported canonical Ekubo EVM ETH/rETH venue constants for shadow monitor consumers.
+EKUBO_MONITOR_CONSTANTS: Final[tuple[str, str, int, str]] = (
+    EKUBO_CORE,
+    EKUBO_ETH_RETH_POOL_ID,
+    EKUBO_ETH_RETH_FEE_U64,
+    EKUBO_ETH_RETH_VENUE,
+)
+
 _ADDRESS_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{40}")
 _HASH32_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{64}")
+
+
+class RethBurnKernelBridge(Protocol):
+    """Minimal FFI protocol implemented by :class:`FastpathBridge` for rETH burn audit."""
+
+    def evaluate_reth_burn(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class RustKernelAudit:
+    """Deterministic audit summary for one compiled Rust ``evaluate_reth_burn`` cross-check."""
+
+    rust_mode: str
+    rust_regime_mode: str
+    rust_latency_us: int
+    parity_scope: str
+    parity_ok: bool
+    parity_diffs: tuple[str, ...] = ()
+    execution_eligible: bool = False
+    release_permitted: bool = False
+
+    def __post_init__(self) -> None:
+        _check_strict_int(self.rust_latency_us, "rust_latency_us", non_negative=True)
+        if self.execution_eligible is not False or self.release_permitted is not False:
+            raise ValueError("RustKernelAudit is shadow-only")
 
 
 def _check_strict_int(value: object, name: str, *, non_negative: bool = False) -> int:
@@ -458,10 +503,17 @@ class BurnShadowComparison:
     virtual_fill_profit_wei: int
     decision: ExpectedValueDecision | None
     execution_eligible: bool = False
+    rust_mode: str | None = None
+    rust_latency_us: int | None = None
+    rust_parity_ok: bool | None = None
+    rust_parity_scope: str | None = None
+    rust_parity_diffs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.execution_eligible is not False:
             raise ValueError("BurnShadowComparison is shadow-only; execution_eligible=False")
+        if self.rust_latency_us is not None:
+            _check_strict_int(self.rust_latency_us, "rust_latency_us", non_negative=True)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe counterfactual comparison record."""
@@ -498,6 +550,11 @@ class BurnShadowComparison:
             "virtual_fill_bribe_wei": str(self.virtual_fill_bribe_wei),
             "virtual_fill_profit_wei": str(self.virtual_fill_profit_wei),
             "decision": None if self.decision is None else ev_decision_to_dict(self.decision),
+            "rust_mode": self.rust_mode,
+            "rust_latency_us": self.rust_latency_us,
+            "rust_parity_ok": self.rust_parity_ok,
+            "rust_parity_scope": self.rust_parity_scope,
+            "rust_parity_diffs": list(self.rust_parity_diffs),
             "execution_eligible": False,
         }
 
@@ -518,12 +575,19 @@ class IdleCollateralEvaluation:
     decision: ExpectedValueDecision | None
     applied_to_virtual_ledger: bool = False
     execution_eligible: bool = False
+    rust_mode: str | None = None
+    rust_latency_us: int | None = None
+    rust_parity_ok: bool | None = None
+    rust_parity_scope: str | None = None
+    rust_parity_diffs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.applied_to_virtual_ledger is not False:
             raise ValueError("idle collateral evaluation never mutates the virtual ledger")
         if self.execution_eligible is not False:
             raise ValueError("IdleCollateralEvaluation is shadow-only; execution_eligible=False")
+        if self.rust_latency_us is not None:
+            _check_strict_int(self.rust_latency_us, "rust_latency_us", non_negative=True)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -537,6 +601,11 @@ class IdleCollateralEvaluation:
             "recommended_bribe_wei": str(self.recommended_bribe_wei),
             "reasons": list(self.reasons),
             "decision": None if self.decision is None else ev_decision_to_dict(self.decision),
+            "rust_mode": self.rust_mode,
+            "rust_latency_us": self.rust_latency_us,
+            "rust_parity_ok": self.rust_parity_ok,
+            "rust_parity_scope": self.rust_parity_scope,
+            "rust_parity_diffs": list(self.rust_parity_diffs),
             "applied_to_virtual_ledger": False,
             "execution_eligible": False,
         }
@@ -585,10 +654,35 @@ class BlockShadowEvaluation:
     ledger_after: VirtualInventoryLedger
     execution_eligible: bool = False
     release_permitted: bool = False
+    rust_kernel_evaluated_count: int = 0
+    rust_parity_mismatches: int = 0
+    rust_max_latency_us: int | None = None
+    rust_total_latency_us: int = 0
 
     def __post_init__(self) -> None:
         if self.execution_eligible is not False or self.release_permitted is not False:
             raise ValueError("BlockShadowEvaluation is shadow-only")
+        _check_strict_int(
+            self.rust_kernel_evaluated_count,
+            "rust_kernel_evaluated_count",
+            non_negative=True,
+        )
+        _check_strict_int(
+            self.rust_parity_mismatches,
+            "rust_parity_mismatches",
+            non_negative=True,
+        )
+        if self.rust_max_latency_us is not None:
+            _check_strict_int(
+                self.rust_max_latency_us,
+                "rust_max_latency_us",
+                non_negative=True,
+            )
+        _check_strict_int(
+            self.rust_total_latency_us,
+            "rust_total_latency_us",
+            non_negative=True,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -615,6 +709,10 @@ class BlockShadowEvaluation:
             ),
             "rebalance": self.rebalance.to_dict(),
             "ledger_after": self.ledger_after.to_dict(),
+            "rust_kernel_evaluated_count": self.rust_kernel_evaluated_count,
+            "rust_parity_mismatches": self.rust_parity_mismatches,
+            "rust_max_latency_us": self.rust_max_latency_us,
+            "rust_total_latency_us": self.rust_total_latency_us,
             "execution_eligible": False,
             "release_permitted": False,
         }
@@ -625,7 +723,7 @@ class BlockShadowEvaluation:
             1 for item in self.burn_comparisons if item.actual_winner_kind == "tracked_burner"
         )
         modes = [item.engine_mode.value for item in self.burn_comparisons]
-        return {
+        out: dict[str, Any] = {
             "block_number": self.block_number,
             "base_fee_wei": str(self.base_fee_wei),
             "spread_bps": self.spread_bps,
@@ -642,6 +740,11 @@ class BlockShadowEvaluation:
             "virtual_profit_wei": str(self.ledger_after.cumulative_realized_virtual_profit_wei),
             "execution_eligible": False,
         }
+        if self.rust_kernel_evaluated_count > 0:
+            out["rust_evals"] = self.rust_kernel_evaluated_count
+            out["rust_mismatches"] = self.rust_parity_mismatches
+            out["rust_max_latency_us"] = self.rust_max_latency_us
+        return out
 
 
 def select_shadow_gas_profile(
@@ -695,6 +798,188 @@ def _compute_spread_bps(exchange_rate_wad: int, dex_cost_wad: int | None) -> int
     return -_ceil_div((-diff) * BPS_SCALE, exchange_rate_wad)
 
 
+def build_rust_reth_burn_payload(
+    opp: RethBurnOpportunity,
+    state: InventoryState,
+    policy: InventoryRiskPolicy,
+    win_model: BurnWinModel,
+    *,
+    gas_profile: GasProfile,
+    revert_cost_wei: int,
+    use_lower_bound: bool,
+) -> dict[str, Any]:
+    """Build the canonical strict-integer ``RethBurnRequest`` payload for ``FastpathBridge``."""
+    payload: dict[str, Any] = {
+        "opportunity": {
+            "chain_id": opp.chain_id,
+            "block_number": opp.block_number,
+            "base_fee_wei": opp.base_fee_wei,
+            "minipool_count": opp.minipool_count,
+            "reth_burn_amount_wei": opp.reth_burn_amount_wei,
+            "protocol_exchange_rate_wad": opp.protocol_exchange_rate_wad,
+            "secondary_dex_rate_wad": opp.secondary_dex_rate_wad,
+            "eth_price_usd_micros": opp.eth_price_usd_micros,
+            "expected_fills_per_rebalance": opp.expected_fills_per_rebalance,
+            "expected_hold_seconds": opp.expected_hold_seconds,
+            "competitor_bribe_share_bps": opp.competitor_bribe_share_bps,
+        },
+        "state": {
+            "reth_balance_wei": state.reth_balance_wei,
+            "eth_balance_wei": state.eth_balance_wei,
+            "cumulative_burned_reth_wei": state.cumulative_burned_reth_wei,
+            "unrebalanced_fill_count": state.unrebalanced_fill_count,
+            "last_rebal_timestamp_s": state.last_rebal_timestamp_s,
+        },
+        "policy": {
+            "max_inventory_eth_wei": policy.max_inventory_eth_wei,
+            "min_dust_sentinel_wei": policy.min_dust_sentinel_wei,
+            "max_basis_stress_bps": policy.max_basis_stress_bps,
+            "max_unrebalanced_fills": policy.max_unrebalanced_fills,
+            "target_rebal_base_fee_wei": policy.target_rebal_base_fee_wei,
+            "annual_staking_carry_bps": policy.annual_staking_carry_bps,
+            "annual_capital_cost_bps": policy.annual_capital_cost_bps,
+            "min_net_profit_wei": policy.min_net_profit_wei,
+            "max_bribe_share_bps": policy.max_bribe_share_bps,
+        },
+        "gas_profile": {
+            "atomic_gas": gas_profile.atomic_gas,
+            "inventory_gas": gas_profile.inventory_gas,
+            "replenish_swap_gas": gas_profile.replenish_swap_gas,
+            "dust_sentinel_saved_gas": gas_profile.dust_sentinel_saved_gas,
+        },
+        "revert_cost_wei": revert_cost_wei,
+        "opportunity_cost_wei": 0,
+    }
+    if opp.reth_burn_amount_wei >= 0:
+        inv_p, inv_lo, inv_hi, inv_lvl = win_model.win_probability_ppm(
+            opp.reth_burn_amount_wei, opp.base_fee_wei, WinClass.INVENTORY_LIKE
+        )
+        atm_p, atm_lo, atm_hi, atm_lvl = win_model.win_probability_ppm(
+            opp.reth_burn_amount_wei, opp.base_fee_wei, WinClass.NON_INVENTORY
+        )
+        payload["win_override"] = {
+            "inventory_win_ppm": inv_p,
+            "inventory_lower_ppm": inv_lo,
+            "inventory_upper_ppm": inv_hi,
+            "inventory_win_level": inv_lvl.value,
+            "atomic_win_ppm": atm_p,
+            "atomic_lower_ppm": atm_lo,
+            "atomic_upper_ppm": atm_hi,
+            "atomic_win_level": atm_lvl.value,
+            "use_lower_bound": use_lower_bound,
+        }
+    return payload
+
+
+def _diff_regime_parity(rust_regime: Mapping[str, Any], py_regime: RegimeDecision) -> list[str]:
+    expected_pairs: tuple[tuple[str, object], ...] = (
+        ("mode", py_regime.mode.value),
+        ("recommended_inventory_reth_wei", py_regime.recommended_inventory_reth_wei),
+        ("recommended_atomic_reth_wei", py_regime.recommended_atomic_reth_wei),
+        ("gross_spread_wei", py_regime.gross_spread_wei),
+        ("atomic_gas_cost_wei", py_regime.atomic_gas_cost_wei),
+        ("inventory_gas_cost_wei", py_regime.inventory_gas_cost_wei),
+        ("gas_advantage_wei", py_regime.gas_advantage_wei),
+        ("amortized_rebal_cost_wei", py_regime.amortized_rebal_cost_wei),
+        ("net_carry_and_risk_wei", py_regime.net_carry_and_risk_wei),
+        ("atomic_max_bribe_wei", py_regime.atomic_max_bribe_wei),
+        ("inventory_max_bribe_wei", py_regime.inventory_max_bribe_wei),
+        ("bid_advantage_wei", py_regime.bid_advantage_wei),
+        ("base_fee_flip_wei", py_regime.base_fee_flip_wei),
+        ("recommended_bribe_wei", py_regime.recommended_bribe_wei),
+        ("expected_net_profit_wei", py_regime.expected_net_profit_wei),
+        ("rejection_reasons", list(py_regime.rejection_reasons)),
+    )
+    return [f"regime.{key}" for key, expected in expected_pairs if rust_regime.get(key) != expected]
+
+
+def _diff_rust_vs_python(
+    rust: Mapping[str, Any],
+    py_decision: ExpectedValueDecision,
+    *,
+    check_full_ev: bool,
+) -> tuple[str, ...]:
+    diffs: list[str] = []
+    if rust.get("execution_eligible") is not False:
+        diffs.append("execution_eligible")
+    if rust.get("release_permitted") is not False:
+        diffs.append("release_permitted")
+    raw_regime = rust.get("regime")
+    if not isinstance(raw_regime, Mapping):
+        diffs.append("regime")
+    else:
+        diffs.extend(_diff_regime_parity(raw_regime, py_decision.regime))
+    if check_full_ev:
+        ev_pairs: tuple[tuple[str, object], ...] = (
+            ("mode", py_decision.mode.value),
+            ("regime_mode", py_decision.regime_mode.value),
+            ("inventory_ev_wei", py_decision.inventory_ev_wei),
+            ("atomic_ev_wei", py_decision.atomic_ev_wei),
+            ("inventory_net_wei", py_decision.inventory_net_wei),
+            ("atomic_net_wei", py_decision.atomic_net_wei),
+            ("inventory_win_ppm", py_decision.inventory_win_ppm),
+            ("inventory_lower_ppm", py_decision.inventory_lower_ppm),
+            ("inventory_upper_ppm", py_decision.inventory_upper_ppm),
+            ("inventory_win_used_ppm", py_decision.inventory_win_used_ppm),
+            ("inventory_win_level", py_decision.inventory_win_level.value),
+            ("atomic_win_ppm", py_decision.atomic_win_ppm),
+            ("atomic_lower_ppm", py_decision.atomic_lower_ppm),
+            ("atomic_upper_ppm", py_decision.atomic_upper_ppm),
+            ("atomic_win_level", py_decision.atomic_win_level.value),
+            ("revert_cost_wei", py_decision.revert_cost_wei),
+            ("opportunity_cost_wei", py_decision.opportunity_cost_wei),
+            ("recommended_inventory_reth_wei", py_decision.recommended_inventory_reth_wei),
+            ("recommended_atomic_reth_wei", py_decision.recommended_atomic_reth_wei),
+            ("recommended_bribe_wei", py_decision.recommended_bribe_wei),
+            ("expected_net_profit_wei", py_decision.expected_net_profit_wei),
+            ("reasons", list(py_decision.reasons)),
+        )
+        diffs.extend(key for key, expected in ev_pairs if rust.get(key) != expected)
+    return tuple(diffs)
+
+
+def _cross_check_rust_kernel(
+    bridge: RethBurnKernelBridge,
+    opp: RethBurnOpportunity,
+    state: InventoryState,
+    policy: InventoryRiskPolicy,
+    win_model: BurnWinModel,
+    *,
+    gas_profile: GasProfile,
+    revert_cost_wei: int,
+    use_lower_bound: bool,
+    py_decision: ExpectedValueDecision,
+    has_bribe_model: bool,
+) -> RustKernelAudit:
+    payload = build_rust_reth_burn_payload(
+        opp,
+        state,
+        policy,
+        win_model,
+        gas_profile=gas_profile,
+        revert_cost_wei=revert_cost_wei,
+        use_lower_bound=use_lower_bound,
+    )
+    t0 = time.perf_counter_ns()
+    rust = bridge.evaluate_reth_burn(payload)
+    elapsed_ns = max(0, time.perf_counter_ns() - t0)
+    latency_us = elapsed_ns // 1_000
+
+    check_full_ev = not has_bribe_model
+    parity_scope = RUST_PARITY_SCOPE_FULL_EV if check_full_ev else RUST_PARITY_SCOPE_REGIME_ONLY
+    diffs = _diff_rust_vs_python(rust, py_decision, check_full_ev=check_full_ev)
+    rust_mode = str(rust.get("mode", "unknown"))
+    rust_regime_mode = str(rust.get("regime_mode", "unknown"))
+    return RustKernelAudit(
+        rust_mode=rust_mode,
+        rust_regime_mode=rust_regime_mode,
+        rust_latency_us=latency_us,
+        parity_scope=parity_scope,
+        parity_ok=len(diffs) == 0,
+        parity_diffs=diffs,
+    )
+
+
 def _evaluate_idle_collateral(
     observation: BlockObservation,
     ledger: VirtualInventoryLedger,
@@ -708,37 +993,44 @@ def _evaluate_idle_collateral(
     use_lower_bound: bool,
     bribe_model: BribeModel | None = None,
     bribe_quantile: BribeQuantile | str = BribeQuantile.P50,
-) -> IdleCollateralEvaluation | None:
+    rust_bridge: RethBurnKernelBridge | None = None,
+) -> tuple[IdleCollateralEvaluation | None, RustKernelAudit | None]:
     if observation.reth_total_collateral_wei <= 0:
-        return None
+        return None, None
     burnable_reth_wei = (observation.reth_total_collateral_wei * WAD) // (
         observation.exchange_rate_wad
     )
     if burnable_reth_wei <= 0:
-        return IdleCollateralEvaluation(
-            reth_total_collateral_wei=observation.reth_total_collateral_wei,
-            burnable_reth_wei=0,
-            engine_mode=ExecutionMode.REJECT,
-            inventory_ev_wei=0,
-            atomic_ev_wei=0,
-            recommended_inventory_reth_wei=0,
-            recommended_atomic_reth_wei=0,
-            recommended_bribe_wei=0,
-            reasons=("zero_burnable_reth",),
-            decision=None,
+        return (
+            IdleCollateralEvaluation(
+                reth_total_collateral_wei=observation.reth_total_collateral_wei,
+                burnable_reth_wei=0,
+                engine_mode=ExecutionMode.REJECT,
+                inventory_ev_wei=0,
+                atomic_ev_wei=0,
+                recommended_inventory_reth_wei=0,
+                recommended_atomic_reth_wei=0,
+                recommended_bribe_wei=0,
+                reasons=("zero_burnable_reth",),
+                decision=None,
+            ),
+            None,
         )
     if observation.best_dex_effective_cost_wad is None or observation.best_dex_liquidity <= 0:
-        return IdleCollateralEvaluation(
-            reth_total_collateral_wei=observation.reth_total_collateral_wei,
-            burnable_reth_wei=burnable_reth_wei,
-            engine_mode=ExecutionMode.REJECT,
-            inventory_ev_wei=0,
-            atomic_ev_wei=0,
-            recommended_inventory_reth_wei=0,
-            recommended_atomic_reth_wei=0,
-            recommended_bribe_wei=0,
-            reasons=("no_liquid_dex_pool",),
-            decision=None,
+        return (
+            IdleCollateralEvaluation(
+                reth_total_collateral_wei=observation.reth_total_collateral_wei,
+                burnable_reth_wei=burnable_reth_wei,
+                engine_mode=ExecutionMode.REJECT,
+                inventory_ev_wei=0,
+                atomic_ev_wei=0,
+                recommended_inventory_reth_wei=0,
+                recommended_atomic_reth_wei=0,
+                recommended_bribe_wei=0,
+                reasons=("no_liquid_dex_pool",),
+                decision=None,
+            ),
+            None,
         )
     opp = RethBurnOpportunity(
         chain_id=observation.chain_id,
@@ -750,9 +1042,10 @@ def _evaluate_idle_collateral(
         secondary_dex_rate_wad=observation.best_dex_effective_cost_wad,
         eth_price_usd_micros=eth_price_usd_micros,
     )
+    inv_state = ledger.to_inventory_state()
     decision = decide_with_win_model(
         opp,
-        ledger.to_inventory_state(),
+        inv_state,
         policy,
         win_model,
         gas_profile=gas_profile,
@@ -761,17 +1054,39 @@ def _evaluate_idle_collateral(
         bribe_model=bribe_model,
         bribe_quantile=bribe_quantile,
     )
-    return IdleCollateralEvaluation(
-        reth_total_collateral_wei=observation.reth_total_collateral_wei,
-        burnable_reth_wei=burnable_reth_wei,
-        engine_mode=decision.mode,
-        inventory_ev_wei=decision.inventory_ev_wei,
-        atomic_ev_wei=decision.atomic_ev_wei,
-        recommended_inventory_reth_wei=decision.recommended_inventory_reth_wei,
-        recommended_atomic_reth_wei=decision.recommended_atomic_reth_wei,
-        recommended_bribe_wei=decision.recommended_bribe_wei,
-        reasons=decision.reasons,
-        decision=decision,
+    audit: RustKernelAudit | None = None
+    if rust_bridge is not None:
+        audit = _cross_check_rust_kernel(
+            rust_bridge,
+            opp,
+            inv_state,
+            policy,
+            win_model,
+            gas_profile=gas_profile,
+            revert_cost_wei=revert_cost_wei,
+            use_lower_bound=use_lower_bound,
+            py_decision=decision,
+            has_bribe_model=bribe_model is not None,
+        )
+    return (
+        IdleCollateralEvaluation(
+            reth_total_collateral_wei=observation.reth_total_collateral_wei,
+            burnable_reth_wei=burnable_reth_wei,
+            engine_mode=decision.mode,
+            inventory_ev_wei=decision.inventory_ev_wei,
+            atomic_ev_wei=decision.atomic_ev_wei,
+            recommended_inventory_reth_wei=decision.recommended_inventory_reth_wei,
+            recommended_atomic_reth_wei=decision.recommended_atomic_reth_wei,
+            recommended_bribe_wei=decision.recommended_bribe_wei,
+            reasons=decision.reasons,
+            decision=decision,
+            rust_mode=None if audit is None else audit.rust_mode,
+            rust_latency_us=None if audit is None else audit.rust_latency_us,
+            rust_parity_ok=None if audit is None else audit.parity_ok,
+            rust_parity_scope=None if audit is None else audit.parity_scope,
+            rust_parity_diffs=() if audit is None else audit.parity_diffs,
+        ),
+        audit,
     )
 
 
@@ -791,6 +1106,8 @@ def evaluate_live_block(
     use_lower_bound: bool = True,
     bribe_model: BribeModel | None = None,
     bribe_quantile: BribeQuantile | str = BribeQuantile.P50,
+    use_rust_kernel: bool = False,
+    rust_bridge: RethBurnKernelBridge | None = None,
 ) -> BlockShadowEvaluation:
     """Evaluate one observed live block against the win-model + inventory engine.
 
@@ -827,6 +1144,13 @@ def evaluate_live_block(
     _check_strict_int(revert_cost_wei, "revert_cost_wei", non_negative=True)
     if not isinstance(use_lower_bound, bool):
         raise TypeError("use_lower_bound must be a bool")
+    if not isinstance(use_rust_kernel, bool):
+        raise TypeError("use_rust_kernel must be a bool")
+    if rust_bridge is not None and not callable(getattr(rust_bridge, "evaluate_reth_burn", None)):
+        raise TypeError("rust_bridge must provide a callable evaluate_reth_burn method")
+    active_bridge: RethBurnKernelBridge | None = None
+    if use_rust_kernel:
+        active_bridge = FastpathBridge() if rust_bridge is None else rust_bridge
     tracked = _normalize_address(tracked_burner, "tracked_burner")
     gp = calibrated_reth_gas_profile(minipool_count) if gas_profile is None else gas_profile
     if not isinstance(gp, GasProfile):
@@ -839,6 +1163,10 @@ def evaluate_live_block(
     comparisons: list[BurnShadowComparison] = []
     dex_cost = observation.best_dex_effective_cost_wad
     dex_liquid = dex_cost is not None and observation.best_dex_liquidity > 0
+    rust_eval_count = 0
+    rust_mismatch_count = 0
+    rust_max_latency_us: int | None = None
+    rust_total_latency_us = 0
 
     for burn in ordered_burns:
         size_bucket = SIZE_BUCKET_LABELS[assign_size_bucket(burn.reth_wei)]
@@ -894,9 +1222,10 @@ def evaluate_live_block(
             secondary_dex_rate_wad=dex_cost,
             eth_price_usd_micros=eth_price_usd_micros,
         )
+        inv_state = current_ledger.to_inventory_state()
         decision = decide_with_win_model(
             opp,
-            current_ledger.to_inventory_state(),
+            inv_state,
             policy,
             win_model,
             gas_profile=gp,
@@ -905,6 +1234,29 @@ def evaluate_live_block(
             bribe_model=bribe_model,
             bribe_quantile=checked_quantile,
         )
+        burn_audit: RustKernelAudit | None = None
+        if active_bridge is not None:
+            burn_audit = _cross_check_rust_kernel(
+                active_bridge,
+                opp,
+                inv_state,
+                policy,
+                win_model,
+                gas_profile=gp,
+                revert_cost_wei=revert_cost_wei,
+                use_lower_bound=use_lower_bound,
+                py_decision=decision,
+                has_bribe_model=bribe_model is not None,
+            )
+            rust_eval_count += 1
+            if not burn_audit.parity_ok:
+                rust_mismatch_count += 1
+            rust_total_latency_us += burn_audit.rust_latency_us
+            rust_max_latency_us = (
+                burn_audit.rust_latency_us
+                if rust_max_latency_us is None
+                else max(rust_max_latency_us, burn_audit.rust_latency_us)
+            )
 
         fill_applied = False
         fill_status = NOT_APPLIED_FILL_STATUS
@@ -992,10 +1344,15 @@ def evaluate_live_block(
                 virtual_fill_bribe_wei=fill_bribe,
                 virtual_fill_profit_wei=fill_profit,
                 decision=decision,
+                rust_mode=None if burn_audit is None else burn_audit.rust_mode,
+                rust_latency_us=None if burn_audit is None else burn_audit.rust_latency_us,
+                rust_parity_ok=None if burn_audit is None else burn_audit.parity_ok,
+                rust_parity_scope=None if burn_audit is None else burn_audit.parity_scope,
+                rust_parity_diffs=() if burn_audit is None else burn_audit.parity_diffs,
             )
         )
 
-    idle_eval = _evaluate_idle_collateral(
+    idle_eval, idle_audit = _evaluate_idle_collateral(
         observation,
         current_ledger,
         policy,
@@ -1007,7 +1364,18 @@ def evaluate_live_block(
         use_lower_bound=use_lower_bound,
         bribe_model=bribe_model,
         bribe_quantile=checked_quantile,
+        rust_bridge=active_bridge,
     )
+    if idle_audit is not None:
+        rust_eval_count += 1
+        if not idle_audit.parity_ok:
+            rust_mismatch_count += 1
+        rust_total_latency_us += idle_audit.rust_latency_us
+        rust_max_latency_us = (
+            idle_audit.rust_latency_us
+            if rust_max_latency_us is None
+            else max(rust_max_latency_us, idle_audit.rust_latency_us)
+        )
 
     pre_rebal = current_ledger
     if dex_liquid and dex_cost is not None:
@@ -1053,6 +1421,10 @@ def evaluate_live_block(
         rebalance=rebalance,
         ledger_before=ledger,
         ledger_after=current_ledger,
+        rust_kernel_evaluated_count=rust_eval_count,
+        rust_parity_mismatches=rust_mismatch_count,
+        rust_max_latency_us=rust_max_latency_us,
+        rust_total_latency_us=rust_total_latency_us,
     )
 
 
@@ -1092,10 +1464,23 @@ def summarize_shadow_evaluations(
     tracked_small_agreed = 0
     directional_small_agreed = 0
     virtual_fills_applied = 0
+    rust_kernel_evaluated_count = 0
+    rust_parity_mismatches = 0
+    rust_max_latency_us: int | None = None
+    rust_total_latency_us = 0
 
     for block_eval in evaluations:
         if not isinstance(block_eval, BlockShadowEvaluation):
             raise TypeError("every evaluation must be a BlockShadowEvaluation")
+        rust_kernel_evaluated_count += block_eval.rust_kernel_evaluated_count
+        rust_parity_mismatches += block_eval.rust_parity_mismatches
+        rust_total_latency_us += block_eval.rust_total_latency_us
+        if block_eval.rust_max_latency_us is not None:
+            rust_max_latency_us = (
+                block_eval.rust_max_latency_us
+                if rust_max_latency_us is None
+                else max(rust_max_latency_us, block_eval.rust_max_latency_us)
+            )
         if block_eval.idle_collateral is not None:
             idle_mode_counts[block_eval.idle_collateral.engine_mode.value] += 1
         for comp in block_eval.burn_comparisons:
@@ -1170,6 +1555,14 @@ def summarize_shadow_evaluations(
         ),
         "counterfactual_nav_delta_vs_hodl_wei": nav_delta_vs_hodl,
         "virtual_rebalances_count": end_ledger.virtual_rebalances_count,
+        "rust_kernel_evaluated_count": rust_kernel_evaluated_count,
+        "rust_parity_mismatches": rust_parity_mismatches,
+        "rust_max_latency_us": rust_max_latency_us,
+        "rust_mean_latency_us": (
+            rust_total_latency_us // rust_kernel_evaluated_count
+            if rust_kernel_evaluated_count > 0
+            else None
+        ),
         "shadow_only_disclaimer": SHADOW_ONLY_DISCLAIMER,
     }
 
