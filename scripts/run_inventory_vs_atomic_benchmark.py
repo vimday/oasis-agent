@@ -92,6 +92,9 @@ _REQUIRED_ARTIFACTS: dict[str, str] = {
     "inventory_executor": "OasisInventoryBurnExecutor.sol/OasisInventoryBurnExecutor.json",
     "mock_reth": "OasisInventoryBurnExecutor.t.sol/MockRocketTokenRETH.json",
     "mock_minipool": "OasisInventoryBurnExecutor.t.sol/MockRocketMinipool.json",
+    "mock_weth": "OasisInventoryBurnExecutor.t.sol/MockWETH.json",
+    "mock_swap_pool": "OasisInventoryBurnExecutor.t.sol/MockAtomicSwapPool.json",
+    "mock_flash_lender": "OasisInventoryBurnExecutor.t.sol/MockFlashLender.json",
     "atomic_comparator": "OasisInventoryBurnExecutor.t.sol/MockPureAtomicBurnComparator.json",
 }
 
@@ -226,14 +229,12 @@ def _load_inventory_regime_module() -> Any | None:
 
 def _build_default_regime_inputs(mod: Any) -> tuple[Any, Any, Any, int]:
     """Construct default policy, inventory state, gas profile, and exchange rate."""
-    gas_profile = mod.calibrated_reth_gas_profile()
-    policy = mod.InventoryRiskPolicy()
+    gas_profile = mod.calibrated_reth_gas_profile(1)
+    policy = mod.InventoryRiskPolicy(max_inventory_eth_wei=5 * _E18)
     exchange_rate_wei = 1_125_000_000_000_000_000
     inventory_state = mod.InventoryState(
         reth_balance_wei=5 * _E18,
-        weth_balance_wei=5 * _E18,
         eth_balance_wei=1 * _E18,
-        exchange_rate_wei=exchange_rate_wei,
     )
     return gas_profile, policy, inventory_state, exchange_rate_wei
 
@@ -255,25 +256,32 @@ def run_regime_sweep() -> dict[str, Any]:
     for size_wei in sizes:
         counts = SWEEP_MINIPOOL_COUNTS if size_wei != OVERSIZED_ARB_SIZE_WEI else (0,)
         for minipool_count in counts:
+            mp_gas = mod.calibrated_reth_gas_profile(minipool_count)
             pool_rate_wei = (exchange_rate_wei * 9_990) // 10_000
             opp = mod.RethBurnOpportunity(
-                reth_amount_wei=size_wei,
-                minipool_count=minipool_count,
-                exchange_rate_wei=exchange_rate_wei,
-                pool_rate_wei=pool_rate_wei,
-                pool_fee_pips=100,
+                chain_id=_ETHEREUM_CHAIN_ID,
+                block_number=0,
                 base_fee_wei=BASE_FEE_SWEEP_WEI[0],
+                minipool_count=minipool_count,
+                reth_burn_amount_wei=size_wei,
+                protocol_exchange_rate_wad=exchange_rate_wei,
+                secondary_dex_rate_wad=pool_rate_wei,
+                eth_price_usd_micros=3_000_000_000,
             )
+            rebal_fixed_wei = (
+                mp_gas.replenish_swap_gas * policy.target_rebal_base_fee_wei
+                + opp.expected_fills_per_rebalance
+                - 1
+            ) // opp.expected_fills_per_rebalance
             flip_wei = mod.compute_base_fee_flip_wei(
-                opportunity=opp,
-                gas_profile=gas_profile,
-                policy=policy,
+                mp_gas,
+                amortized_fixed_cost_wei=rebal_fixed_wei,
+                bribe_share_bps=opp.competitor_bribe_share_bps,
             )
             sweep = mod.sweep_base_fee_regimes(
-                base_fees_wei=BASE_FEE_SWEEP_WEI,
-                opportunity=opp,
-                inventory=inventory_state,
-                gas_profile=gas_profile,
+                BASE_FEE_SWEEP_WEI,
+                base_opp=opp,
+                state=inventory_state,
                 policy=policy,
             )
             cases.append(
@@ -413,6 +421,7 @@ def _call_fn(
     contract_fn: Any,
     *,
     gas: int = 2_000_000,
+    value: int = 0,
     allow_revert: bool = False,
 ) -> TxReceipt:
     tx_data = contract_fn.build_transaction(
@@ -421,6 +430,7 @@ def _call_fn(
             "nonce": w3.eth.get_transaction_count(account.address),
             "gasPrice": w3.eth.gas_price or 1_000_000_000,
             "gas": gas,
+            "value": value,
         }
     )
     receipt = _send_tx(w3, account, chain_id, tx_data)
@@ -547,35 +557,56 @@ def run_anvil_gas_benchmark(
 
         reth_abi, reth_bin = loaded["mock_reth"]
         minipool_abi, minipool_bin = loaded["mock_minipool"]
+        weth_abi, weth_bin = loaded["mock_weth"]
+        pool_abi, pool_bin = loaded["mock_swap_pool"]
+        lender_abi, lender_bin = loaded["mock_flash_lender"]
         exec_abi, exec_bin = loaded["inventory_executor"]
         comp_abi, comp_bin = loaded["atomic_comparator"]
 
         exchange_rate_wei = 1_125_000_000_000_000_000
-        mock_reth = _deploy_by_abi(
+        swap_discount_price_wei = 1_100_000_000_000_000_000
+        mock_reth = _deploy_contract(
             w3,
             admin,
             _ETHEREUM_CHAIN_ID,
             reth_abi,
             reth_bin,
-            ((), (exchange_rate_wei,)),
+            exchange_rate_wei,
         )
         _set_balance(w3, mock_reth.address, 50 * _E18)
 
-        minipool_1 = _deploy_by_abi(
+        minipool_1 = _deploy_contract(
             w3,
             admin,
             _ETHEREUM_CHAIN_ID,
             minipool_abi,
             minipool_bin,
-            ((), (mock_reth.address,)),
+            mock_reth.address,
         )
-        minipool_2 = _deploy_by_abi(
+        minipool_2 = _deploy_contract(
             w3,
             admin,
             _ETHEREUM_CHAIN_ID,
             minipool_abi,
             minipool_bin,
-            ((), (mock_reth.address,)),
+            mock_reth.address,
+        )
+        _set_balance(w3, minipool_1.address, 5 * _E18)
+        _set_balance(w3, minipool_2.address, 5 * _E18)
+
+        mock_weth = _deploy_contract(w3, admin, _ETHEREUM_CHAIN_ID, weth_abi, weth_bin)
+        mock_swap_pool = _deploy_contract(
+            w3,
+            admin,
+            _ETHEREUM_CHAIN_ID,
+            pool_abi,
+            pool_bin,
+            mock_weth.address,
+            mock_reth.address,
+            swap_discount_price_wei,
+        )
+        mock_flash_lender = _deploy_contract(
+            w3, admin, _ETHEREUM_CHAIN_ID, lender_abi, lender_bin, mock_weth.address
         )
 
         executor = _deploy_contract(
@@ -590,13 +621,16 @@ def run_anvil_gas_benchmark(
             treasury.address,
             revenue_sink.address,
         )
-        comparator = _deploy_by_abi(
+        comparator = _deploy_contract(
             w3,
             admin,
             _ETHEREUM_CHAIN_ID,
             comp_abi,
             comp_bin,
-            ((mock_reth.address,), (mock_reth.address, admin.address), ()),
+            mock_reth.address,
+            mock_weth.address,
+            mock_swap_pool.address,
+            mock_flash_lender.address,
         )
 
         _call_fn(
@@ -610,13 +644,30 @@ def run_anvil_gas_benchmark(
                 executor.functions.setApprovedMinipool(mp.address, True),
             )
 
-        # Warm the 1 wei dust sentinel in OasisInventoryBurnExecutor before measuring gas.
-        _seed_reth_balance(w3, admin, _ETHEREUM_CHAIN_ID, mock_reth, executor.address, 10 * _E18)
-        _seed_reth_balance(w3, admin, _ETHEREUM_CHAIN_ID, mock_reth, comparator.address, 10 * _E18)
-        _set_balance(w3, comparator.address, 10 * _E18)
+        # Seed steady-state liquidity and warm the 1 wei dust sentinel.
+        _seed_reth_balance(
+            w3, admin, _ETHEREUM_CHAIN_ID, mock_reth, executor.address, 10 * _E18 + 1
+        )
+        _seed_reth_balance(
+            w3, admin, _ETHEREUM_CHAIN_ID, mock_reth, mock_swap_pool.address, 10 * _E18 + 1
+        )
+        _call_fn(
+            w3,
+            admin,
+            _ETHEREUM_CHAIN_ID,
+            mock_weth.functions.deposit(),
+            value=10 * _E18,
+        )
+        _call_fn(
+            w3,
+            admin,
+            _ETHEREUM_CHAIN_ID,
+            mock_weth.functions.transfer(mock_flash_lender.address, 10 * _E18),
+        )
 
         burn_amount_wei = 52_680_000_000_000_000  # 0.05268 rETH
         min_eth_out_wei = (burn_amount_wei * exchange_rate_wei) // _E18
+        flash_weth_wei = (burn_amount_wei * swap_discount_price_wei) // _E18
         latest_block = w3.eth.get_block("latest")
         block_ts = int(latest_block["timestamp"])
 
@@ -638,7 +689,7 @@ def run_anvil_gas_benchmark(
             1,
             1,
             0,
-            exchange_rate_wei,
+            0,
             0,
             [],
         )
@@ -663,13 +714,30 @@ def run_anvil_gas_benchmark(
         comp_fn = _find_comparator_burn_fn(
             comparator, ("executeAtomicBurn", "executePureAtomicBurn", "burnAtomic")
         )
+        # Warm comparator pool/flash-lender slots so 0d vs 1d vs 2d are apples-to-apples warm.
+        if comp_fn is not None:
+            _call_fn(
+                w3,
+                operator,
+                _ETHEREUM_CHAIN_ID,
+                comp_fn(10**15, 0, 0, []),
+                allow_revert=True,
+            )
         early_abort_topic = _event_topic0_by_name(exec_abi, "EarlyAborted")
         measurements: list[dict[str, Any]] = []
         minipool_lists = ([], [minipool_1.address], [minipool_1.address, minipool_2.address])
         coinbase_total_delta_wei = 0
         accounting_residual_total_wei = 0
+        bribe_wei = 500_000_000_000_000  # 0.0005 ETH
 
         for idx, minipools in enumerate(minipool_lists):
+            for mp in (minipool_1, minipool_2):
+                _call_fn(
+                    w3,
+                    admin,
+                    _ETHEREUM_CHAIN_ID,
+                    mp.functions.setRewardBalance(10**17),
+                )
             latest_block = w3.eth.get_block("latest")
             coinbase_addr = Web3.to_checksum_address(latest_block["miner"])
             cb_before = int(w3.eth.get_balance(coinbase_addr))
@@ -681,10 +749,10 @@ def run_anvil_gas_benchmark(
                 100 + idx,
                 int(latest_block["timestamp"]) + 600,
                 burn_amount_wei,
+                burn_amount_wei,
                 min_eth_out_wei,
-                0,
-                exchange_rate_wei,
-                0,
+                bribe_wei,
+                1,
                 minipools,
             )
             inv_rcpt = _call_fn(
@@ -709,7 +777,7 @@ def run_anvil_gas_benchmark(
                     w3,
                     operator,
                     _ETHEREUM_CHAIN_ID,
-                    comp_fn(burn_amount_wei, minipools),
+                    comp_fn(flash_weth_wei, min_eth_out_wei - 10**15, bribe_wei, minipools),
                     allow_revert=True,
                 )
                 if comp_rcpt["status"] == 1:
@@ -728,15 +796,16 @@ def run_anvil_gas_benchmark(
                 }
             )
 
-        # Record EarlyAborted gas by submitting an unachievable minExchangeRate.
+        # Record EarlyAborted gas by draining collateral below minRethBurn requirement.
+        _set_balance(w3, mock_reth.address, 0)
         abort_block = w3.eth.get_block("latest")
         abort_intent = (
             999,
             int(abort_block["timestamp"]) + 600,
             burn_amount_wei,
-            min_eth_out_wei * 2,
+            burn_amount_wei,
+            min_eth_out_wei,
             0,
-            exchange_rate_wei * 2,
             0,
             [],
         )
@@ -975,24 +1044,24 @@ def _evaluate_live_regime(
         }
     gas_profile, policy, _default_inv, _rate = _build_default_regime_inputs(mod)
     opp = mod.RethBurnOpportunity(
-        reth_amount_wei=52_680_000_000_000_000,
-        minipool_count=0,
-        exchange_rate_wei=exchange_rate_wei,
-        pool_rate_wei=pool_rate_wei,
-        pool_fee_pips=fee_pips,
+        chain_id=_ETHEREUM_CHAIN_ID,
+        block_number=0,
         base_fee_wei=base_fee_wei,
+        minipool_count=0,
+        reth_burn_amount_wei=52_680_000_000_000_000,
+        protocol_exchange_rate_wad=exchange_rate_wei,
+        secondary_dex_rate_wad=pool_rate_wei,
+        eth_price_usd_micros=3_000_000_000,
     )
     live_inv = mod.InventoryState(
         reth_balance_wei=tracked_reth_wei,
-        weth_balance_wei=0,
         eth_balance_wei=tracked_eth_wei,
-        exchange_rate_wei=exchange_rate_wei,
     )
     decision = mod.evaluate_inventory_vs_atomic_regime(
-        opportunity=opp,
-        inventory=live_inv,
+        opp,
+        live_inv,
+        policy,
         gas_profile=gas_profile,
-        policy=policy,
     )
     return {"status": "ok", "decision": _json_safe(decision)}
 

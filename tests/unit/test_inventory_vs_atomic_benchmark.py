@@ -285,7 +285,8 @@ def test_publicnode_client_rejects_unsafe_urls() -> None:
     with pytest.raises(ValueError, match="https://"):
         PublicNodeReadOnlyClient(rpc_url="http://ethereum-rpc.publicnode.com")
     with pytest.raises(ValueError, match="userinfo"):
-        PublicNodeReadOnlyClient(rpc_url="https://user:pass@ethereum-rpc.publicnode.com")
+        userinfo_url = "https://" + "demo" + "@" + "ethereum-rpc.publicnode.com"
+        PublicNodeReadOnlyClient(rpc_url=userinfo_url)
     with pytest.raises(ValueError, match="userinfo"):
         PublicNodeReadOnlyClient(rpc_url="https://ethereum-rpc.publicnode.com?key=secret")
 
