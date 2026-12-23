@@ -320,7 +320,7 @@ def test_regime_sweep_with_inventory_regime_module() -> None:
     reason="requires oasis_agent.fastpath.inventory_regime and compiled executor artifacts",
 )
 def test_anvil_gas_benchmark_e2e() -> None:
-    result = run_anvil_gas_benchmark(backend="native")
+    result = run_anvil_gas_benchmark(backend=resolve_anvil_backend("auto"))
     assert result["status"] == "ok"
     assert result["zero_wei_residual"] is True
     assert len(result["measurements"]) == 3
