@@ -363,3 +363,94 @@ def test_cli_rejects_bad_url_without_creating_output(tmp_path: Path) -> None:
     out = tmp_path / "panel"
     assert main(["--out", str(out), "--rpc-url", "http://" + HOST]) == 2
     assert not out.exists()
+
+
+# --------------------------------------------------------------------------- floats and resume
+
+
+class FloatFeeNode(FakeNode):
+    """Provider that returns spec-standard float `gasUsedRatio` in eth_feeHistory."""
+
+    def result(self, method: str, params: list) -> object:
+        result = super().result(method, params)
+        if method == "eth_feeHistory":
+            assert isinstance(result, dict)
+            count = int(params[0], 16)
+            return {**result, "gasUsedRatio": [0.5] * count}
+        return result
+
+
+def test_fee_history_float_gas_used_ratio_is_accepted(tmp_path: Path) -> None:
+    panel, _ = _run(tmp_path, lambda out: FloatFeeNode(out, _chain_logs()))
+    assert panel["fault"] is None
+    assert all(b["base_fee_wei"] is not None for b in panel["burns"])
+
+
+def test_floats_outside_fee_history_still_fault(tmp_path: Path) -> None:
+    reply = (200, b'{"jsonrpc":"2.0","id":1,"result":{"number":0.5}}')
+    panel, _ = _run(
+        tmp_path, lambda out: FakeNode(out, [], fail={("eth_getBlockByNumber", 1): reply})
+    )
+    assert panel["fault"]["error_type"] == "MalformedResponse"
+
+
+def _faulted_at_fee_history(tmp_path: Path) -> tuple[Path, FakeNode, dict]:
+    error = (200, b'{"jsonrpc":"2.0","id":5,"error":{"code":-32000}}')
+    panel, node = _run(
+        tmp_path,
+        lambda out: FakeNode(out, _chain_logs(), fail={("eth_feeHistory", 1): error}),
+    )
+    assert panel["fault"]["stage"] == "fee_history"
+    return tmp_path / "panel", node, panel
+
+
+def test_resume_replays_retained_bytes_on_original_ledger(tmp_path: Path) -> None:
+    out, first_node, first = _faulted_at_fee_history(tmp_path)
+    resumed_node = FakeNode(out, _chain_logs())
+    resumed_node.calls = list(first_node.calls)  # ledger already holds these reservations
+    panel = collect(
+        out,
+        rpc_url=URL,
+        lookback_blocks=1_000,
+        logs_chunk_blocks=400,
+        min_interval_ms=0,
+        http_post=resumed_node,
+        sleep=lambda _: None,
+        resume=True,
+    )
+    new_calls = resumed_node.calls[len(first_node.calls) :]
+    assert "eth_getLogs" not in new_calls and new_calls[0] == "eth_feeHistory"
+    assert panel["fault"] is None
+    assert len(panel["burns"]) == 27 and len(panel["receipts"]) == 27
+    assert panel["requests_used"] == len(resumed_node.calls)
+    ids = [item["id"] for item in panel["evidence"]]
+    assert ids == list(range(1, len(ids) + 1))
+    assert len(ids) == panel["requests_used"]
+    archived = json.loads((out / "panel.attempt-1.json").read_bytes())
+    assert archived["panel_sha256"] == first["panel_sha256"]
+    resume_log = json.loads((out / "resume-1.json").read_bytes())
+    assert resume_log["previous_fault"]["stage"] == "fee_history"
+    assert resume_log["replayable_responses"] == 4  # head + 3 log chunks, not the error
+
+
+def test_resume_refuses_tampered_or_mismatched_runs(tmp_path: Path) -> None:
+    out, _, first = _faulted_at_fee_history(tmp_path)
+    common = {"min_interval_ms": 0, "sleep": lambda _: None, "resume": True}
+    with pytest.raises(ValueError, match="rpc-url"):
+        collect(
+            out, rpc_url="https://other" + ".invalid/rpc", http_post=FakeNode(out, []), **common
+        )
+    tampered = out / first["evidence"][1]["response_path"]
+    tampered.write_bytes(tampered.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="do not verify"):
+        collect(out, rpc_url=URL, http_post=FakeNode(out, []), **common)
+    with pytest.raises(FileNotFoundError):
+        collect(tmp_path / "missing", rpc_url=URL, http_post=FakeNode(out, []), **common)
+
+
+def test_resume_refuses_completed_run(tmp_path: Path) -> None:
+    panel, _ = _run(tmp_path, lambda out: FakeNode(out, _chain_logs()))
+    assert panel["fault"] is None
+    out = tmp_path / "panel"
+    with pytest.raises(ValueError, match="nothing to resume"):
+        collect(out, rpc_url=URL, http_post=FakeNode(out, []), resume=True, min_interval_ms=0)

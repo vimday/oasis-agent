@@ -118,13 +118,19 @@ def _reject_float(_: str) -> NoReturn:
     _malformed("floating-point JSON number")
 
 
-def _strict_json(raw: bytes) -> object:
+class JsonFloatToken(str):
+    """Opaque marker for a JSON float; never converted to a number or used in accounting."""
+
+    __slots__ = ()
+
+
+def _strict_json(raw: bytes, *, allow_float: bool = False) -> object:
     try:
         return json.loads(
             raw,
             object_pairs_hook=_unique_pairs,
             parse_constant=_reject_constant,
-            parse_float=_reject_float,
+            parse_float=JsonFloatToken if allow_float else _reject_float,
         )
     except MalformedResponse:
         raise
@@ -341,6 +347,10 @@ class _Rpc:
         self.http_post, self.clock, self.sleep = http_post, clock, sleep
         self.count = 0
         self.evidence: list[dict[str, Any]] = []
+        # Retained 200 responses from an earlier faulted run on this same ledger, keyed by
+        # (method, canonical params). Replays spend no budget and add no new evidence.
+        self.replay: dict[tuple[str, bytes], tuple[int, bytes]] = {}
+        self.replayed = 0
 
     def used(self) -> int:
         with RpcBudget(self.root / LEDGER_NAME, self.policies, read_only=True) as budget:
@@ -349,9 +359,15 @@ class _Rpc:
     def remaining(self) -> int:
         return self.policies[0].max_requests - self.used()
 
-    def call(self, stage: str, method: str, params: list[object]) -> object:
+    def call(
+        self, stage: str, method: str, params: list[object], *, allow_float: bool = False
+    ) -> object:
         if method not in ALLOWED_METHODS or _METHOD_SAFE.fullmatch(method) is None:
             raise CollectorFault(stage, "MethodNotAllowed", method)
+        cached = self.replay.pop((method, canonical_json(params)), None)
+        if cached is not None:
+            self.replayed += 1
+            return self._decode(stage, cached[1], cached[0], allow_float=allow_float)
         try:
             while True:
                 with RpcBudget(
@@ -393,8 +409,11 @@ class _Rpc:
             raise CollectorFault(stage, "RateLimited", "HTTP 429")
         if status != 200:
             raise CollectorFault(stage, "HttpStatus", f"HTTP {status}")
+        return self._decode(stage, raw, call_id, allow_float=allow_float)
+
+    def _decode(self, stage: str, raw: bytes, call_id: int, *, allow_float: bool) -> object:
         try:
-            envelope = _strict_json(raw)
+            envelope = _strict_json(raw, allow_float=allow_float)
         except MalformedResponse as exc:
             raise CollectorFault(stage, "MalformedResponse", str(exc)) from exc
         if not isinstance(envelope, dict) or envelope.get("jsonrpc") != "2.0":
@@ -428,6 +447,7 @@ def collect(
     max_requests: int = 260,
     min_interval_ms: int = 150,
     probe_trace: bool = False,
+    resume: bool = False,
     http_post: HttpPost | None = None,
     clock: Callable[[], int] = _wall_ms,
     sleep: Callable[[float], None] = time.sleep,
@@ -443,15 +463,20 @@ def collect(
         if type(value) is not int or not low <= value <= high:
             raise ValueError(f"{label} must be an integer in {low}..{high}")
     policy = BudgetPolicy(SOURCE_ALIAS, max_requests, min_interval_ms)
-    if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
-        raise FileExistsError(f"output directory must be new or empty: {out_dir}")
-    (out_dir / "rpc").mkdir(parents=True, exist_ok=True)
-    ledger = out_dir / LEDGER_NAME
-    if ledger.exists():
-        raise FileExistsError("refusing to reuse an existing RPC ledger")
-    with RpcBudget(ledger, (policy,)):
-        pass
-    rpc = _Rpc(out_dir, rpc_url, policy, http_post or make_http_post(), clock, sleep)
+    if resume:
+        rpc = _prepare_resume(
+            out_dir, rpc_url, policy, http_post or make_http_post(), clock, sleep, now
+        )
+    else:
+        if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
+            raise FileExistsError(f"output directory must be new or empty: {out_dir}")
+        (out_dir / "rpc").mkdir(parents=True, exist_ok=True)
+        ledger = out_dir / LEDGER_NAME
+        if ledger.exists():
+            raise FileExistsError("refusing to reuse an existing RPC ledger")
+        with RpcBudget(ledger, (policy,)):
+            pass
+        rpc = _Rpc(out_dir, rpc_url, policy, http_post or make_http_post(), clock, sleep)
 
     state: dict[str, Any] = {
         "head_block": None,
@@ -533,6 +558,102 @@ def _wrap(stage: str, func: Callable[[], Any]) -> Any:
         raise CollectorFault(stage, "MalformedResponse", str(exc)) from exc
 
 
+def _prepare_resume(
+    out_dir: Path,
+    rpc_url: str,
+    policy: BudgetPolicy,
+    http_post: HttpPost,
+    clock: Callable[[], int],
+    sleep: Callable[[float], None],
+    now: Callable[[], datetime],
+) -> _Rpc:
+    """Continue a faulted run on its original ledger, replaying retained 200 responses.
+
+    The ledger is never recreated or replaced. Every retained request/response file must match
+    its recorded SHA-256. Only responses with HTTP 200 are replayed; anything else is re-requested
+    (and re-reserved). The previous panel is archived next to the new one.
+    """
+    panel_path = out_dir / PANEL_NAME
+    ledger = out_dir / LEDGER_NAME
+    if out_dir.is_symlink() or panel_path.is_symlink() or ledger.is_symlink():
+        raise ValueError("resume refuses symlinked run paths")
+    if not panel_path.is_file() or not ledger.is_file():
+        raise FileNotFoundError("resume requires an existing panel.json and original ledger")
+    raw_panel = panel_path.read_bytes()
+    previous = json.loads(raw_panel)
+    if not isinstance(previous, dict) or previous.get("schema") != SCHEMA:
+        raise ValueError("resume: previous panel schema mismatch")
+    body = {k: v for k, v in previous.items() if k != "panel_sha256"}
+    if previous.get("panel_sha256") != sha256_hex(canonical_json(body)):
+        raise ValueError("resume: previous panel_sha256 integrity check failed")
+    if previous.get("source") != rpc_url:
+        raise ValueError("resume: --rpc-url differs from the original run")
+    if previous.get("fault") is None:
+        raise ValueError("resume: previous run completed without a fault; nothing to resume")
+    evidence = previous.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        raise ValueError("resume: previous panel has no evidence")
+
+    rpc = _Rpc(out_dir, rpc_url, policy, http_post, clock, sleep)
+    last_id = 0
+    for entry in evidence:
+        if not isinstance(entry, dict):
+            raise ValueError("resume: malformed evidence entry")
+        call_id = entry.get("id")
+        if type(call_id) is not int or call_id <= last_id:
+            raise ValueError("resume: evidence ids must be strictly increasing integers")
+        last_id = call_id
+        request = (out_dir / str(entry["request_path"])).read_bytes()
+        response = (out_dir / str(entry["response_path"])).read_bytes()
+        if sha256_hex(request) != entry.get("request_sha256") or sha256_hex(response) != entry.get(
+            "response_sha256"
+        ):
+            raise ValueError(f"resume: retained bytes for evidence id {call_id} do not verify")
+        if entry.get("status_code") != 200:
+            continue
+        decoded = json.loads(request)
+        if decoded.get("id") != call_id or decoded.get("method") != entry.get("method"):
+            raise ValueError(f"resume: retained request {call_id} does not match evidence")
+        try:
+            envelope = _strict_json(response, allow_float=True)
+        except MalformedResponse:
+            continue
+        if (
+            not isinstance(envelope, dict)
+            or envelope.get("id") != call_id
+            or "error" in envelope
+            or "result" not in envelope
+        ):
+            continue
+        rpc.replay[(str(decoded["method"]), canonical_json(decoded["params"]))] = (
+            call_id,
+            response,
+        )
+    rpc.count = last_id
+    rpc.evidence = list(evidence)
+
+    attempt = 1
+    while (out_dir / f"panel.attempt-{attempt}.json").exists():
+        attempt += 1
+    archived = out_dir / f"panel.attempt-{attempt}.json"
+    archived.write_bytes(raw_panel)
+    (out_dir / f"resume-{attempt}.json").write_bytes(
+        canonical_json(
+            {
+                "schema": "oasis.reth-burn-panel-resume.v1",
+                "resumed_at": now().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "previous_panel": archived.name,
+                "previous_panel_sha256": previous["panel_sha256"],
+                "previous_fault": previous["fault"],
+                "previous_requests_used": previous.get("requests_used"),
+                "replayable_responses": len(rpc.replay),
+                "ledger": LEDGER_NAME,
+            }
+        )
+    )
+    return rpc
+
+
 def _collect_steps(
     rpc: _Rpc,
     state: dict[str, Any],
@@ -607,7 +728,14 @@ def _collect_steps(
     # c. base fee per burn block
     for oldest, count in plan_fee_windows([b["block_number"] for b in burns], head_number):
         newest = oldest + count - 1
-        result = rpc.call("fee_history", "eth_feeHistory", [hex(count), hex(newest), []])
+        # eth_feeHistory carries spec-mandated float `gasUsedRatio` fields; they are parsed as
+        # opaque tokens and ignored. Only hex `baseFeePerGas` quantities are used.
+        result = rpc.call(
+            "fee_history",
+            "eth_feeHistory",
+            [hex(count), hex(newest), []],
+            allow_float=True,
+        )
         base_fees.update(
             _wrap(
                 "fee_history",
@@ -760,6 +888,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-requests", type=int, default=260)
     parser.add_argument("--min-interval-ms", type=int, default=150)
     parser.add_argument("--probe-trace", action="store_true")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="continue a faulted run in --out on its original ledger, replaying retained bytes",
+    )
     return parser
 
 
@@ -775,9 +908,10 @@ def main(argv: Sequence[str] | None = None, *, http_post: HttpPost | None = None
             max_requests=args.max_requests,
             min_interval_ms=args.min_interval_ms,
             probe_trace=args.probe_trace,
+            resume=args.resume,
             http_post=http_post,
         )
-    except (FileExistsError, ValueError) as exc:
+    except (FileExistsError, FileNotFoundError, ValueError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     summary = {
