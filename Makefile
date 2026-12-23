@@ -39,7 +39,8 @@ python-check: lint format typecheck test
 contract-check:
 	cd contracts && forge fmt --check
 	cd contracts && forge build
-	cd contracts && FOUNDRY_PROFILE=ci forge test
+	cd contracts && FOUNDRY_PROFILE=ci forge test --no-match-path "test/Deploy*.t.sol"
+	cd contracts && FOUNDRY_PROFILE=ci forge test --match-path "test/Deploy*.t.sol" --threads 1
 	cd contracts && forge lint
 
 frontend-check:
