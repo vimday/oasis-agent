@@ -55,7 +55,8 @@ def test_canonical_ekubo_constants_and_sload_calldata() -> None:
     assert EKUBO_ETH_RETH_VENUE == "ekubo_eth_reth_964a1828"
     assert EKUBO_ETH_RETH_FEE_U64 == 0x0020C49BA5E353F7
     assert EKUBO_ETH_RETH_FEE_U64 == 9_223_372_036_854_775
-    assert bytes.fromhex("ed832830") == EKUBO_SLOAD_SELECTOR
+    assert keccak(b"sload()")[:4] == bytes.fromhex("380eb4e0")
+    assert bytes.fromhex("380eb4e0") == EKUBO_SLOAD_SELECTOR
     assert EKUBO_POOLS == ((EKUBO_ETH_RETH_VENUE, EKUBO_ETH_RETH_POOL_ID, EKUBO_ETH_RETH_FEE_U64),)
 
     # Prove EKUBO_ETH_RETH_POOL_ID == keccak256(abi.encode(address(0), rETH, poolConfig)).
@@ -71,10 +72,10 @@ def test_canonical_ekubo_constants_and_sload_calldata() -> None:
     )
     assert derived_pool_id == EKUBO_ETH_RETH_POOL_ID
 
-    # ExposedStorageLib.sload(bytes32) selector + pool_id (36 bytes total).
+    # ExposedStorage.sload() selector (0x380eb4e0) + pool_id (36 bytes total).
     calldata = encode_ekubo_sload_calldata(EKUBO_ETH_RETH_POOL_ID)
     assert len(calldata) == 36
-    assert calldata[:4] == bytes.fromhex("ed832830")
+    assert calldata[:4] == bytes.fromhex("380eb4e0")
     assert calldata[4:] == bytes.fromhex(EKUBO_ETH_RETH_POOL_ID[2:])
     # Case-insensitive pool_id normalization.
     assert encode_ekubo_sload_calldata("0x" + EKUBO_ETH_RETH_POOL_ID[2:].upper()) == calldata

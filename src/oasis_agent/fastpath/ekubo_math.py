@@ -5,8 +5,9 @@ Mainnet Ekubo Core singleton (``0x00000000000014aa86c5d3c41765bb24e11bd701``) di
 pool (``token0 = address(0)``, ``token1 = rETH``, 0.05% fee over ``2**64``):
 
 - ``CoreStorageLayout.poolStateSlot(poolId) == poolId`` itself.
-- ``ExposedStorageLib.sload(bytes32 slot)`` uses 4-byte selector ``0xed832830`` (36-byte
-  calldata) and returns a single packed 32-byte ``PoolState`` word:
+- ``ExposedStorage.sload()`` (``keccak256("sload()")[:4] == 0x380eb4e0``, 36-byte
+  calldata ``selector || slot``; distinct from ``tload() == 0xed832830``) returns a
+  single packed 32-byte ``PoolState`` word:
   - bits ``[255..160]``: ``sqrt_ratio_raw`` (``uint96`` compact float ``SqrtRatio``)
   - bits ``[159..128]``: ``tick`` (signed two's-complement ``int32``)
   - bits ``[127..0]``: ``liquidity`` (``uint128`` active liquidity)
@@ -39,7 +40,8 @@ INT32_SIGN_BIT: Final[int] = 1 << 31
 
 EKUBO_CORE: Final[str] = "0x00000000000014aa86c5d3c41765bb24e11bd701"
 EKUBO_ETH_RETH_VENUE: Final[str] = "ekubo_eth_reth_964a1828"
-EKUBO_SLOAD_SELECTOR: Final[bytes] = bytes.fromhex("ed832830")
+# Canonical keccak256("sload()")[:4] from EkuboProtocol/evm-contracts ExposedStorageLib.
+EKUBO_SLOAD_SELECTOR: Final[bytes] = bytes.fromhex("380eb4e0")
 # Exact 0.05% fee over 2**64 (0x0020c49ba5e353f7).
 EKUBO_ETH_RETH_FEE_U64: Final[int] = 9_223_372_036_854_775
 
