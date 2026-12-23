@@ -18,8 +18,8 @@ import re
 import sys
 import time
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -33,9 +33,11 @@ from oasis_agent.fastpath.burn_competition import (
     BPS_SCALE,
     RETH_TOKEN,
     SIZE_BUCKET_LABELS,
+    TOKENS_BURNED_TOPIC0,
     BurnerClass,
     BurnPanel,
     BurnRecord,
+    ReceiptLog,
     ReceiptRecord,
     assign_base_fee_band,
     assign_size_bucket,
@@ -49,13 +51,16 @@ from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
 
 SCHEMA = "oasis.reth-burn-bribe-traces.v1"
 RESUME_SCHEMA = "oasis.reth-burn-bribe-traces-resume.v1"
+SELECTION_FILTERS_SCHEMA = "oasis.reth-burn-bribe-traces-filters.v1"
 CHAIN_ID = 1
 DEFAULT_RPC_URL = "https://eth.drpc.org"
 SOURCE_ALIAS = "drpc"
 LEDGER_NAME = "original.sqlite3"
 TRACES_NAME = "bribe_traces.json"
+SELECTION_FILTERS_NAME = "selection_filters.json"
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 ALLOWED_METHODS = frozenset({"eth_chainId", "eth_getBlockByNumber", "debug_traceTransaction"})
+ALLOWED_METHODS_WITH_RECEIPTS = ALLOWED_METHODS | frozenset({"eth_getTransactionReceipt"})
 TRACE_CONFIG: dict[str, object] = {
     "tracer": "callTracer",
     "tracerConfig": {"onlyTopCall": False},
@@ -175,9 +180,9 @@ def validate_rpc_url(url: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class SelectedReceipt:
-    """One panel receipt enriched with its matching burn aggregate and stratification labels."""
+    """One panel receipt (or unsampled panel burn) enriched with burn aggregate and labels."""
 
-    receipt: ReceiptRecord
+    receipt: ReceiptRecord | None
     tx_index: int
     burner: str
     burner_class: BurnerClass
@@ -188,6 +193,86 @@ class SelectedReceipt:
     base_fee_wei: int | None
     base_fee_band_index: int
     size_bucket_index: int
+    tx_hash: str = ""
+    block_number: int = 0
+
+    def __post_init__(self) -> None:
+        if self.receipt is not None:
+            if not self.tx_hash:
+                object.__setattr__(self, "tx_hash", self.receipt.tx_hash)
+            if self.block_number == 0:
+                object.__setattr__(self, "block_number", self.receipt.block_number)
+        elif not self.tx_hash:
+            raise ValueError("SelectedReceipt without a receipt requires tx_hash")
+
+
+def _normalize_exclude_hashes(exclude_tx_hashes: Collection[str] | None) -> set[str]:
+    if exclude_tx_hashes is None:
+        return set()
+    if isinstance(exclude_tx_hashes, (str, bytes)):
+        raise TypeError("exclude_tx_hashes must be a collection of tx hashes, not a string")
+    normalized: set[str] = set()
+    for item in exclude_tx_hashes:
+        if not isinstance(item, str):
+            raise ValueError(f"exclude_tx_hashes entry must be a 32-byte 0x hex hash: {item!r}")
+        lowered = item.lower()
+        if _HASH32.fullmatch(lowered) is None:
+            raise ValueError(f"exclude_tx_hashes entry must be a 32-byte 0x hex hash: {item!r}")
+        normalized.add(lowered)
+    return normalized
+
+
+def _validate_optional_nonneg_int(value: int | None, label: str) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{label} must be a non-negative integer")
+    return value
+
+
+def load_excluded_tx_hashes(
+    trace_paths: Sequence[Path],
+) -> tuple[set[str], list[dict[str, Any]]]:
+    """Validate each ``bribe_traces.json`` via ``trace_sha256`` and return its tx hashes."""
+    excluded: set[str] = set()
+    records: list[dict[str, Any]] = []
+    for path in trace_paths:
+        if path.is_symlink():
+            raise ValueError(f"exclude-traces refuses symlink path: {path}")
+        if not path.is_file():
+            raise FileNotFoundError(f"exclude-traces file not found: {path}")
+        raw = path.read_bytes()
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError(f"exclude-traces file exceeds bounded size cap: {path}")
+        parsed = _strict_json(raw)
+        if not isinstance(parsed, dict) or parsed.get("schema") != SCHEMA:
+            raise ValueError(f"exclude-traces schema mismatch: {path}")
+        if parsed.get("chain_id") != CHAIN_ID:
+            raise ValueError(f"exclude-traces chain_id mismatch: {path}")
+        declared = parsed.get("trace_sha256")
+        if not isinstance(declared, str) or re.fullmatch(r"[0-9a-f]{64}", declared) is None:
+            raise ValueError(f"exclude-traces missing valid trace_sha256: {path}")
+        body = {k: v for k, v in parsed.items() if k != "trace_sha256"}
+        if sha256_hex(canonical_json(body)) != declared:
+            raise ValueError(f"exclude-traces trace_sha256 integrity check failed: {path}")
+        raw_traces = parsed.get("traces")
+        if not isinstance(raw_traces, list):
+            raise ValueError(f"exclude-traces traces field must be a list: {path}")
+        file_hashes: set[str] = set()
+        for idx, row in enumerate(raw_traces):
+            if not isinstance(row, dict):
+                raise ValueError(f"exclude-traces {path} traces[{idx}] must be an object")
+            tx_hash = _hash32(row.get("tx_hash"), f"exclude-traces.traces[{idx}].tx_hash")
+            file_hashes.add(tx_hash)
+        excluded.update(file_hashes)
+        records.append(
+            {
+                "path": str(path),
+                "trace_sha256": declared,
+                "excluded_traces": len(file_hashes),
+            }
+        )
+    return excluded, records
 
 
 def _spread[T](items: Sequence[T], k: int) -> list[T]:
@@ -228,19 +313,119 @@ def _waterfill_strata(
     return chosen
 
 
-def select_trace_receipts(panel: BurnPanel, max_traces: int) -> list[SelectedReceipt]:
-    """Deterministic stratified receipt selection from ``panel.receipts``.
+def _pick_preferring_receipts(
+    items: Sequence[SelectedReceipt], quota: int, *, stratify: bool
+) -> list[SelectedReceipt]:
+    """Select up to ``quota`` items, preferring existing panel receipts before unsampled burns."""
+    if quota <= 0 or not items:
+        return []
+    if quota >= len(items):
+        return list(items)
+    with_receipt = [item for item in items if item.receipt is not None]
+    without_receipt = [item for item in items if item.receipt is None]
 
-    Prioritizes all ``inventory_like`` receipts first (up to half of ``max_traces``, evenly
+    def _take(pool: Sequence[SelectedReceipt], count: int) -> list[SelectedReceipt]:
+        if count <= 0 or not pool:
+            return []
+        if count >= len(pool):
+            return list(pool)
+        if not stratify:
+            return _spread(pool, count)
+        strata: dict[tuple[int, int], list[SelectedReceipt]] = defaultdict(list)
+        for item in pool:
+            strata[(item.base_fee_band_index, item.size_bucket_index)].append(item)
+        return _waterfill_strata(strata, count)
+
+    chosen = _take(with_receipt, min(quota, len(with_receipt)))
+    remaining = quota - len(chosen)
+    if remaining > 0:
+        chosen.extend(_take(without_receipt, remaining))
+    return chosen
+
+
+def _select_highest_bands_first(
+    inventory: Sequence[SelectedReceipt],
+    atomic: Sequence[SelectedReceipt],
+    max_traces: int,
+) -> list[SelectedReceipt]:
+    """Fill highest known base-fee bands first, balancing inventory and atomic per band."""
+    inv_by_band: dict[int, list[SelectedReceipt]] = defaultdict(list)
+    atm_by_band: dict[int, list[SelectedReceipt]] = defaultdict(list)
+    for item in inventory:
+        inv_by_band[item.base_fee_band_index].append(item)
+    for item in atomic:
+        atm_by_band[item.base_fee_band_index].append(item)
+
+    # Known bands descending (0.8gwei+ -> 0.4-0.8gwei -> ... -> 0-0.05gwei), unknown band last.
+    band_order = [
+        *range(len(BASE_FEE_BAND_LABELS) - 1, -1, -1),
+        len(BASE_FEE_BAND_LABELS),
+    ]
+    selected: list[SelectedReceipt] = []
+    remaining = max_traces
+    for band in band_order:
+        if remaining <= 0:
+            break
+        band_inv = inv_by_band.get(band, [])
+        band_atm = atm_by_band.get(band, [])
+        band_total = len(band_inv) + len(band_atm)
+        if band_total == 0:
+            continue
+        if band_total <= remaining:
+            selected.extend(band_inv)
+            selected.extend(band_atm)
+            remaining -= band_total
+            continue
+        inv_cap = max(1, remaining // 2)
+        inv_initial = min(len(band_inv), inv_cap)
+        atm_quota = remaining - inv_initial
+        atm_chosen = _pick_preferring_receipts(band_atm, atm_quota, stratify=True)
+        inv_final = min(len(band_inv), remaining - len(atm_chosen))
+        inv_chosen = _pick_preferring_receipts(band_inv, inv_final, stratify=True)
+        selected.extend(inv_chosen)
+        selected.extend(atm_chosen)
+        remaining -= len(inv_chosen) + len(atm_chosen)
+    return selected
+
+
+def select_trace_receipts(
+    panel: BurnPanel,
+    max_traces: int,
+    *,
+    min_base_fee_wei: int | None = None,
+    max_base_fee_wei: int | None = None,
+    exclude_tx_hashes: Collection[str] | None = None,
+    prioritize_highest_base_fee_bands: bool = False,
+    include_panel_burns: bool = False,
+) -> list[SelectedReceipt]:
+    """Deterministic stratified receipt selection from ``panel.receipts`` (and optional burns).
+
+    Default mode prioritizes ``inventory_like`` receipts (up to half of ``max_traces``, evenly
     spread by block), then fills remaining quota with ``atomic_like`` receipts stratified across
-    ``(base_fee_band, size_bucket)`` and evenly spread by block. If ``atomic_like`` receipts are
-    scarce, remaining quota refills from ``inventory_like`` receipts evenly spread by block.
+    ``(base_fee_band, size_bucket)`` and evenly spread by block. When
+    ``prioritize_highest_base_fee_bands=True``, scarce high bands (``0.8gwei+``, ``0.4-0.8gwei``)
+    are filled first before lower bands, balancing ``inventory_like`` and ``atomic_like`` cleanly.
+    When ``include_panel_burns=True``, unsampled ``panel.burns`` transactions not in
+    ``panel.receipts`` are also eligible candidates (with existing receipts preferred within any
+    band/class slice to minimize extra receipt RPC calls).
     """
     if not isinstance(panel, BurnPanel):
         raise TypeError("panel must be a BurnPanel")
     if type(max_traces) is not int or max_traces < 0:
         raise ValueError("max_traces must be a non-negative integer")
-    if max_traces == 0 or not panel.receipts:
+    min_fee = _validate_optional_nonneg_int(min_base_fee_wei, "min_base_fee_wei")
+    max_fee = _validate_optional_nonneg_int(max_base_fee_wei, "max_base_fee_wei")
+    if min_fee is not None and max_fee is not None and min_fee > max_fee:
+        raise ValueError("min_base_fee_wei must be <= max_base_fee_wei")
+    excluded = _normalize_exclude_hashes(exclude_tx_hashes)
+    if type(prioritize_highest_base_fee_bands) is not bool:
+        raise TypeError("prioritize_highest_base_fee_bands must be a bool")
+    if type(include_panel_burns) is not bool:
+        raise TypeError("include_panel_burns must be a bool")
+
+    if max_traces == 0:
+        return []
+    if not panel.receipts and not (include_panel_burns and panel.burns):
         return []
 
     classes = classify_burners(panel)
@@ -249,7 +434,9 @@ def select_trace_receipts(panel: BurnPanel, max_traces: int) -> list[SelectedRec
         burns_by_tx[burn.tx_hash].append(burn)
 
     candidates: list[SelectedReceipt] = []
+    seen_receipt_txs: set[str] = set()
     for receipt in panel.receipts:
+        seen_receipt_txs.add(receipt.tx_hash)
         tx_burns = burns_by_tx[receipt.tx_hash]
         primary = max(tx_burns, key=lambda b: (b.reth_wei, -b.log_index))
         reth_total = sum(b.reth_wei for b in tx_burns)
@@ -274,16 +461,61 @@ def select_trace_receipts(panel: BurnPanel, max_traces: int) -> list[SelectedRec
                 base_fee_wei=base_fee,
                 base_fee_band_index=band_index,
                 size_bucket_index=size_index,
+                tx_hash=receipt.tx_hash,
+                block_number=receipt.block_number,
             )
         )
 
-    candidates.sort(
-        key=lambda item: (item.receipt.block_number, item.tx_index, item.receipt.tx_hash)
-    )
+    if include_panel_burns:
+        for tx_hash, tx_burns in burns_by_tx.items():
+            if tx_hash in seen_receipt_txs:
+                continue
+            primary = max(tx_burns, key=lambda b: (b.reth_wei, -b.log_index))
+            reth_total = sum(b.reth_wei for b in tx_burns)
+            eth_total = sum(b.eth_wei for b in tx_burns)
+            base_fee = tx_burns[0].base_fee_wei
+            band_index = (
+                assign_base_fee_band(base_fee)
+                if base_fee is not None
+                else len(BASE_FEE_BAND_LABELS)
+            )
+            size_index = assign_size_bucket(reth_total)
+            candidates.append(
+                SelectedReceipt(
+                    receipt=None,
+                    tx_index=tx_burns[0].tx_index,
+                    burner=primary.burner,
+                    burner_class=classes.get(primary.burner, BurnerClass.UNKNOWN),
+                    receipt_class=BurnerClass.UNKNOWN,
+                    tx_burn_count=len(tx_burns),
+                    reth_burned_wei=reth_total,
+                    eth_redeemed_wei=eth_total,
+                    base_fee_wei=base_fee,
+                    base_fee_band_index=band_index,
+                    size_bucket_index=size_index,
+                    tx_hash=tx_hash,
+                    block_number=tx_burns[0].block_number,
+                )
+            )
+
+    filtered: list[SelectedReceipt] = []
+    for item in candidates:
+        if item.tx_hash in excluded:
+            continue
+        if min_fee is not None and (item.base_fee_wei is None or item.base_fee_wei < min_fee):
+            continue
+        if max_fee is not None and (item.base_fee_wei is None or item.base_fee_wei > max_fee):
+            continue
+        filtered.append(item)
+
+    if not filtered:
+        return []
+
+    filtered.sort(key=lambda item: (item.block_number, item.tx_index, item.tx_hash))
 
     inventory: list[SelectedReceipt] = []
     atomic: list[SelectedReceipt] = []
-    for item in candidates:
+    for item in filtered:
         effective = (
             item.burner_class
             if item.burner_class is not BurnerClass.UNKNOWN
@@ -294,20 +526,29 @@ def select_trace_receipts(panel: BurnPanel, max_traces: int) -> list[SelectedRec
         else:
             atomic.append(item)
 
-    inv_cap = max(1, max_traces // 2)
-    inv_initial_count = min(len(inventory), inv_cap)
-    atomic_quota = max_traces - inv_initial_count
+    if prioritize_highest_base_fee_bands:
+        selected = _select_highest_bands_first(inventory, atomic, max_traces)
+    else:
+        inv_cap = max(1, max_traces // 2)
+        inv_initial_count = min(len(inventory), inv_cap)
+        atomic_quota = max_traces - inv_initial_count
 
-    atomic_strata: dict[tuple[int, int], list[SelectedReceipt]] = defaultdict(list)
-    for item in atomic:
-        atomic_strata[(item.base_fee_band_index, item.size_bucket_index)].append(item)
-    atomic_chosen = _waterfill_strata(atomic_strata, atomic_quota)
+        if include_panel_burns:
+            atomic_chosen = _pick_preferring_receipts(atomic, atomic_quota, stratify=True)
+            inv_final_count = min(len(inventory), max_traces - len(atomic_chosen))
+            inv_chosen = _pick_preferring_receipts(inventory, inv_final_count, stratify=False)
+        else:
+            atomic_strata: dict[tuple[int, int], list[SelectedReceipt]] = defaultdict(list)
+            for item in atomic:
+                atomic_strata[(item.base_fee_band_index, item.size_bucket_index)].append(item)
+            atomic_chosen = _waterfill_strata(atomic_strata, atomic_quota)
 
-    inv_final_count = min(len(inventory), max_traces - len(atomic_chosen))
-    inv_chosen = _spread(inventory, inv_final_count)
+            inv_final_count = min(len(inventory), max_traces - len(atomic_chosen))
+            inv_chosen = _spread(inventory, inv_final_count)
 
-    selected = inv_chosen + atomic_chosen
-    selected.sort(key=lambda item: (item.receipt.block_number, item.tx_index, item.receipt.tx_hash))
+        selected = inv_chosen + atomic_chosen
+
+    selected.sort(key=lambda item: (item.block_number, item.tx_index, item.tx_hash))
     return selected
 
 
@@ -452,11 +693,95 @@ def parse_block_header(
     }
 
 
+def parse_fetched_receipt(
+    raw: object,
+    *,
+    expected_tx_hash: str,
+    expected_block: int,
+    expected_block_hash: str,
+    block_base_fee: int | None,
+) -> ReceiptRecord:
+    """Validate an ``eth_getTransactionReceipt`` response for an unsampled panel burn."""
+    stage = f"receipt:{expected_tx_hash}"
+    if not isinstance(raw, dict):
+        _malformed("receipt missing or not an object")
+    tx_hash = _hash32(raw.get("transactionHash"), "receipt.transactionHash")
+    if tx_hash != expected_tx_hash:
+        raise CollectorFault(
+            stage,
+            "ReceiptTxHashMismatch",
+            f"receipt tx_hash {tx_hash} != {expected_tx_hash}",
+        )
+    block_number = _qty(raw.get("blockNumber"), "receipt.blockNumber")
+    if block_number != expected_block:
+        raise CollectorFault(
+            stage,
+            "ReceiptBlockMismatch",
+            f"receipt blockNumber {block_number} != {expected_block}",
+        )
+    block_hash = _hash32(raw.get("blockHash"), "receipt.blockHash")
+    if block_hash != expected_block_hash:
+        raise CollectorFault(
+            stage,
+            "ReceiptBlockHashMismatch",
+            f"receipt blockHash {block_hash} != {expected_block_hash}",
+        )
+    status = _qty(raw.get("status"), "receipt.status")
+    if status != 1:
+        raise CollectorFault(
+            stage,
+            "ReceiptStatusNotSuccess",
+            f"receipt status {status} != 1",
+        )
+    from_addr = _address(raw.get("from"), "receipt.from")
+    to_raw = raw.get("to")
+    to_addr = None if to_raw is None else _address(to_raw, "receipt.to")
+    gas_used = _qty(raw.get("gasUsed"), "receipt.gasUsed")
+    if gas_used <= 0:
+        _malformed("receipt.gasUsed must be positive")
+    effective = _qty(raw.get("effectiveGasPrice"), "receipt.effectiveGasPrice")
+    priority: int | None = None
+    if block_base_fee is not None:
+        if effective < block_base_fee:
+            _malformed("receipt.effectiveGasPrice below block baseFeePerGas")
+        priority = effective - block_base_fee
+    raw_logs = raw.get("logs")
+    if not isinstance(raw_logs, list):
+        _malformed("receipt.logs must be a list")
+    logs: list[ReceiptLog] = []
+    for item in raw_logs:
+        if not isinstance(item, dict) or not isinstance(item.get("topics"), list):
+            _malformed("receipt log malformed")
+        topics = item["topics"]
+        logs.append(
+            ReceiptLog(
+                address=_address(item.get("address"), "receipt.log.address"),
+                topic0=_hash32(topics[0], "receipt.log.topic0") if topics else None,
+            )
+        )
+    if not any(log.address == RETH_TOKEN and log.topic0 == TOKENS_BURNED_TOPIC0 for log in logs):
+        _malformed("successful receipt lacks the rETH TokensBurned log")
+    return ReceiptRecord(
+        tx_hash=tx_hash,
+        block_number=block_number,
+        status=status,
+        from_address=from_addr,
+        to_address=to_addr,
+        gas_used=gas_used,
+        effective_gas_price_wei=effective,
+        base_fee_wei=block_base_fee,
+        priority_fee_wei=priority,
+        logs=tuple(logs),
+    )
+
+
 def build_trace_row(
     item: SelectedReceipt, block_info: Mapping[str, Any], tree: Mapping[str, Any]
 ) -> dict[str, Any]:
     """Assemble one pure-integer JSON-safe trace record for ``oasis.reth-burn-bribe-traces.v1``."""
     receipt = item.receipt
+    if receipt is None:
+        _malformed(f"missing receipt for tx {item.tx_hash}")
     block_base_fee = None if block_info["base_fee_wei"] is None else int(block_info["base_fee_wei"])
     base_fee_wei = item.base_fee_wei if item.base_fee_wei is not None else block_base_fee
     if base_fee_wei is None:
@@ -554,9 +879,12 @@ class _Rpc:
         http_post: HttpPost,
         clock: Callable[[], int],
         sleep: Callable[[float], None],
+        *,
+        allowed_methods: frozenset[str] = ALLOWED_METHODS,
     ) -> None:
         self.root, self.url, self.policies = root, url, (policy,)
         self.http_post, self.clock, self.sleep = http_post, clock, sleep
+        self.allowed_methods = allowed_methods
         self.count = 0
         self.evidence: list[dict[str, Any]] = []
         # Retained verified 200 responses from an earlier faulted run on this same ledger, keyed
@@ -569,7 +897,7 @@ class _Rpc:
             return int(budget.counts()[SOURCE_ALIAS])
 
     def call(self, stage: str, method: str, params: list[object]) -> object:
-        if method not in ALLOWED_METHODS or _METHOD_SAFE.fullmatch(method) is None:
+        if method not in self.allowed_methods or _METHOD_SAFE.fullmatch(method) is None:
             raise CollectorFault(stage, "MethodNotAllowed", method)
         cached = self.replay.pop((method, canonical_json(params)), None)
         if cached is not None:
@@ -647,11 +975,11 @@ def _wall_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
-def _load_panel(panel_path: Path) -> BurnPanel:
+def _load_panel(panel_path: Path, *, include_panel_burns: bool = False) -> BurnPanel:
     panel = load_burn_panel(panel_path)
     if panel.fault is not None:
         raise ValueError("panel carries a collector fault; refusing a partial panel")
-    if not panel.burns or not panel.receipts:
+    if not panel.burns or (not include_panel_burns and not panel.receipts):
         raise ValueError("panel has no receipts to trace")
     return panel
 
@@ -666,6 +994,8 @@ def _prepare_resume(
     clock: Callable[[], int],
     sleep: Callable[[float], None],
     now: Callable[[], datetime],
+    *,
+    allowed_methods: frozenset[str] = ALLOWED_METHODS,
 ) -> _Rpc:
     """Continue a faulted run on its original ledger, replaying retained verified 200 responses.
 
@@ -704,7 +1034,15 @@ def _prepare_resume(
     with RpcBudget(ledger, (policy,), read_only=True):
         pass
 
-    rpc = _Rpc(out_dir, rpc_url, policy, http_post, clock, sleep)
+    rpc = _Rpc(
+        out_dir,
+        rpc_url,
+        policy,
+        http_post,
+        clock,
+        sleep,
+        allowed_methods=allowed_methods,
+    )
     root = out_dir.resolve()
     last_id = 0
     # A fault other than BudgetRefused/MethodNotAllowed was caused by the final evidence entry
@@ -739,17 +1077,18 @@ def _prepare_resume(
             not isinstance(decoded, dict)
             or decoded.get("id") != call_id
             or decoded.get("method") != entry.get("method")
+            or decoded.get("method") not in allowed_methods
             or not isinstance(decoded.get("params"), list)
         ):
             raise ValueError(f"resume: retained request {call_id} does not match evidence")
-        key = (str(decoded["method"]), canonical_json(decoded["params"]))
+        replay_key = (str(decoded["method"]), canonical_json(decoded["params"]))
         if entry.get("status_code") != 200 or (skip_final_replay and idx == len(evidence) - 1):
-            rpc.replay.pop(key, None)
+            rpc.replay.pop(replay_key, None)
             continue
         try:
             envelope = _strict_json(response_bytes)
         except MalformedResponse:
-            rpc.replay.pop(key, None)
+            rpc.replay.pop(replay_key, None)
             continue
         if (
             not isinstance(envelope, dict)
@@ -757,9 +1096,9 @@ def _prepare_resume(
             or "error" in envelope
             or "result" not in envelope
         ):
-            rpc.replay.pop(key, None)
+            rpc.replay.pop(replay_key, None)
             continue
-        rpc.replay[key] = (call_id, response_bytes)
+        rpc.replay[replay_key] = (call_id, response_bytes)
     rpc.count = last_id
     rpc.evidence = list(evidence)
 
@@ -801,13 +1140,13 @@ def _fetch_traces(
     block_txs: dict[int, list[str]] = defaultdict(list)
     block_base_fees: dict[int, int | None] = {}
     for item in selected:
-        blk = item.receipt.block_number
-        block_txs[blk].append(item.receipt.tx_hash)
+        blk = item.block_number
+        block_txs[blk].append(item.tx_hash)
         if blk not in block_base_fees and item.base_fee_wei is not None:
             block_base_fees[blk] = item.base_fee_wei
 
     for item in selected:
-        blk = item.receipt.block_number
+        blk = item.block_number
         if blk not in blocks:
             stage = f"block:{blk}"
             raw_block = rpc.call(stage, "eth_getBlockByNumber", [hex(blk), False])
@@ -822,7 +1161,29 @@ def _fetch_traces(
             except MalformedResponse as exc:
                 raise CollectorFault(stage, "MalformedResponse", str(exc)) from exc
 
-        tx_hash = item.receipt.tx_hash
+        tx_hash = item.tx_hash
+        resolved_item = item
+        if resolved_item.receipt is None:
+            receipt_stage = f"receipt:{tx_hash}"
+            raw_receipt = rpc.call(receipt_stage, "eth_getTransactionReceipt", [tx_hash])
+            block_bf_raw = blocks[blk]["base_fee_wei"]
+            block_bf = None if block_bf_raw is None else int(block_bf_raw)
+            try:
+                fetched_receipt = parse_fetched_receipt(
+                    raw_receipt,
+                    expected_tx_hash=tx_hash,
+                    expected_block=blk,
+                    expected_block_hash=blocks[blk]["block_hash"],
+                    block_base_fee=block_bf,
+                )
+            except MalformedResponse as exc:
+                raise CollectorFault(receipt_stage, "MalformedResponse", str(exc)) from exc
+            resolved_item = replace(
+                resolved_item,
+                receipt=fetched_receipt,
+                receipt_class=classify_receipt(fetched_receipt),
+            )
+
         trace_stage = f"trace:{tx_hash}"
         raw_frame = rpc.call(trace_stage, "debug_traceTransaction", [tx_hash, TRACE_CONFIG])
         try:
@@ -831,7 +1192,7 @@ def _fetch_traces(
             if raw_frame.get("error") or raw_frame.get("revertReason"):
                 _malformed("root call frame reverted on a status=1 receipt")
             tree = walk_call_tree(raw_frame, blocks[blk]["miner"])
-            traces.append(build_trace_row(item, blocks[blk], tree))
+            traces.append(build_trace_row(resolved_item, blocks[blk], tree))
         except MalformedResponse as exc:
             raise CollectorFault(trace_stage, "MalformedResponse", str(exc)) from exc
 
@@ -845,6 +1206,12 @@ def collect_bribe_traces(
     max_requests: int = 120,
     min_interval_ms: int = 200,
     resume: bool = False,
+    min_base_fee_wei: int | None = None,
+    max_base_fee_wei: int | None = None,
+    exclude_tx_hashes: Collection[str] | None = None,
+    exclude_traces_paths: Sequence[Path] = (),
+    prioritize_highest_base_fee_bands: bool = False,
+    include_panel_burns: bool = False,
     http_post: HttpPost | None = None,
     clock: Callable[[], int] = _wall_ms,
     sleep: Callable[[float], None] = time.sleep,
@@ -854,17 +1221,47 @@ def collect_bribe_traces(
     validate_rpc_url(rpc_url)
     if type(max_traces) is not int or not 1 <= max_traces <= 10_000:
         raise ValueError("max_traces must be an integer in 1..10000")
+    min_fee = _validate_optional_nonneg_int(min_base_fee_wei, "min_base_fee_wei")
+    max_fee = _validate_optional_nonneg_int(max_base_fee_wei, "max_base_fee_wei")
+    if min_fee is not None and max_fee is not None and min_fee > max_fee:
+        raise ValueError("min_base_fee_wei must be <= max_base_fee_wei")
+    if type(prioritize_highest_base_fee_bands) is not bool:
+        raise TypeError("prioritize_highest_base_fee_bands must be a bool")
+    if type(include_panel_burns) is not bool:
+        raise TypeError("include_panel_burns must be a bool")
+
+    excluded_set = _normalize_exclude_hashes(exclude_tx_hashes)
+    exclude_files_meta: list[dict[str, Any]] = []
+    if exclude_traces_paths:
+        file_excluded, exclude_files_meta = load_excluded_tx_hashes(exclude_traces_paths)
+        excluded_set.update(file_excluded)
+
     policy = BudgetPolicy(SOURCE_ALIAS, max_requests, min_interval_ms)
-    panel = _load_panel(panel_path)
-    selected = select_trace_receipts(panel, max_traces)
-    unique_blocks = sorted({item.receipt.block_number for item in selected})
-    selected_tx_hashes = [item.receipt.tx_hash for item in selected]
-    planned_requests = 1 + len(unique_blocks) + len(selected)
+    panel = _load_panel(panel_path, include_panel_burns=include_panel_burns)
+    selected = select_trace_receipts(
+        panel,
+        max_traces,
+        min_base_fee_wei=min_fee,
+        max_base_fee_wei=max_fee,
+        exclude_tx_hashes=excluded_set,
+        prioritize_highest_base_fee_bands=prioritize_highest_base_fee_bands,
+        include_panel_burns=include_panel_burns,
+    )
+    if not selected:
+        raise ValueError("no matching receipts selected after applying filters")
+
+    unique_blocks = sorted({item.block_number for item in selected})
+    selected_tx_hashes = [item.tx_hash for item in selected]
+    receipts_to_fetch = sum(1 for item in selected if item.receipt is None)
+    planned_requests = 1 + len(unique_blocks) + receipts_to_fetch + len(selected)
     if not resume and planned_requests > max_requests:
+        receipt_part = f" + {receipts_to_fetch} receipts" if receipts_to_fetch > 0 else ""
         raise ValueError(
-            f"planned requests ({planned_requests} = 1 + {len(unique_blocks)} blocks "
-            f"+ {len(selected)} traces) exceeds max_requests ({max_requests})"
+            f"planned requests ({planned_requests} = 1 + {len(unique_blocks)} blocks"
+            f"{receipt_part} + {len(selected)} traces) exceeds max_requests ({max_requests})"
         )
+
+    allowed_methods = ALLOWED_METHODS_WITH_RECEIPTS if include_panel_burns else ALLOWED_METHODS
 
     if resume:
         rpc = _prepare_resume(
@@ -877,8 +1274,11 @@ def collect_bribe_traces(
             clock,
             sleep,
             now,
+            allowed_methods=allowed_methods,
         )
     else:
+        if out_dir.is_symlink():
+            raise ValueError(f"refusing symlink output directory: {out_dir}")
         if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
             raise FileExistsError(f"output directory must be new or empty: {out_dir}")
         (out_dir / "rpc").mkdir(parents=True, exist_ok=True)
@@ -887,7 +1287,15 @@ def collect_bribe_traces(
             raise FileExistsError("refusing to reuse an existing RPC ledger")
         with RpcBudget(ledger, (policy,)):
             pass
-        rpc = _Rpc(out_dir, rpc_url, policy, http_post or make_http_post(), clock, sleep)
+        rpc = _Rpc(
+            out_dir,
+            rpc_url,
+            policy,
+            http_post or make_http_post(),
+            clock,
+            sleep,
+            allowed_methods=allowed_methods,
+        )
 
     retrieved_at = now()
     blocks: dict[int, dict[str, Any]] = {}
@@ -933,6 +1341,31 @@ def collect_bribe_traces(
     tmp = out_dir / (TRACES_NAME + ".tmp")
     tmp.write_bytes(canonical_json(document))
     tmp.replace(out_dir / TRACES_NAME)
+
+    filters_body: dict[str, Any] = {
+        "schema": SELECTION_FILTERS_SCHEMA,
+        "trace_sha256": document["trace_sha256"],
+        "panel_sha256": panel.panel_sha256,
+        "min_base_fee_wei": None if min_fee is None else str(min_fee),
+        "max_base_fee_wei": None if max_fee is None else str(max_fee),
+        "prioritize_highest_base_fee_bands": prioritize_highest_base_fee_bands,
+        "include_panel_burns": include_panel_burns,
+        "exclude_traces_files": exclude_files_meta,
+        "excluded_tx_hash_count": len(excluded_set),
+        "selected_from_panel_receipts": len(selected) - receipts_to_fetch,
+        "selected_from_panel_burns": receipts_to_fetch,
+        "selected_traces": len(selected),
+        "fetched_traces": len(traces),
+        "execution_eligible": False,
+        "release_permitted": False,
+    }
+    filters_doc = {
+        **filters_body,
+        "report_sha256": sha256_hex(canonical_json(filters_body)),
+    }
+    filters_tmp = out_dir / (SELECTION_FILTERS_NAME + ".tmp")
+    filters_tmp.write_bytes(canonical_json(filters_doc))
+    filters_tmp.replace(out_dir / SELECTION_FILTERS_NAME)
     return document
 
 
@@ -947,6 +1380,37 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-traces", type=int, default=48)
     parser.add_argument("--max-requests", type=int, default=120)
     parser.add_argument("--min-interval-ms", type=int, default=200)
+    parser.add_argument(
+        "--min-base-fee-wei",
+        type=int,
+        default=None,
+        help="only select candidates with known base_fee_wei >= this integer threshold",
+    )
+    parser.add_argument(
+        "--max-base-fee-wei",
+        type=int,
+        default=None,
+        help="only select candidates with known base_fee_wei <= this integer threshold",
+    )
+    parser.add_argument(
+        "--exclude-traces",
+        type=Path,
+        action="append",
+        default=[],
+        help="existing bribe_traces.json whose verified tx_hashes are excluded (repeatable)",
+    )
+    parser.add_argument(
+        "--prioritize-highest-base-fee-bands",
+        action="store_true",
+        default=False,
+        help="fill scarce high base-fee bands (0.8gwei+, 0.4-0.8gwei) before lower bands",
+    )
+    parser.add_argument(
+        "--include-panel-burns",
+        action="store_true",
+        default=False,
+        help="also select panel.burns txs lacking panel receipts and fetch receipts via RPC",
+    )
     parser.add_argument(
         "--resume",
         action="store_true",
@@ -966,9 +1430,14 @@ def main(argv: Sequence[str] | None = None, *, http_post: HttpPost | None = None
             max_requests=args.max_requests,
             min_interval_ms=args.min_interval_ms,
             resume=args.resume,
+            min_base_fee_wei=args.min_base_fee_wei,
+            max_base_fee_wei=args.max_base_fee_wei,
+            exclude_traces_paths=args.exclude_traces,
+            prioritize_highest_base_fee_bands=args.prioritize_highest_base_fee_bands,
+            include_panel_burns=args.include_panel_burns,
             http_post=http_post,
         )
-    except (FileExistsError, FileNotFoundError, ValueError, TypeError) as exc:
+    except (FileExistsError, FileNotFoundError, OSError, ValueError, TypeError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     summary = {
