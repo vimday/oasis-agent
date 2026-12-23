@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NamedTuple, NoReturn
 from urllib.parse import urlsplit
 
 import httpx
@@ -39,6 +39,9 @@ TRACE_CONFIG: dict[str, object] = {
     "tracerConfig": {"onlyTopCall": False},
 }
 FEE_HISTORY_MAX_BLOCKS = 1024
+DEFAULT_LOOKBACK_BLOCKS = 50_400
+MAX_WINDOW_BLOCKS = 1_000_000
+MAX_CONFIRMATIONS = 10_000
 TRACKED_MIN_RECEIPTS = 20
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 LEDGER_NAME = "original.sqlite3"
@@ -441,7 +444,11 @@ def collect(
     out_dir: Path,
     *,
     rpc_url: str = DEFAULT_RPC_URL,
-    lookback_blocks: int = 50_400,
+    lookback_blocks: int | None = None,
+    from_block: int | None = None,
+    to_block: int | Literal["latest"] | None = None,
+    confirmations: int = 0,
+    max_window_blocks: int | None = None,
     logs_chunk_blocks: int = 2_000,
     max_receipts: int = 120,
     max_requests: int = 260,
@@ -453,15 +460,43 @@ def collect(
     sleep: Callable[[float], None] = time.sleep,
     now: Callable[[], datetime] = _utc_now,
 ) -> dict[str, Any]:
-    """Collect the panel into a fresh ``out_dir`` and return it (also written to disk)."""
+    """Collect the panel into a fresh ``out_dir`` and return it (also written to disk).
+
+    The block window is either ``lookback_blocks`` ending at the confirmed tip, or an explicit
+    ``[from_block, to_block]`` where ``to_block=None`` means the observed head minus
+    ``confirmations`` (the head is still pinned in the panel). ``max_window_blocks`` keeps only
+    the oldest slice of a larger window so a caller can continue it later without gaps.
+    """
     validate_rpc_url(rpc_url)
-    for label, value, low, high in (
-        ("lookback_blocks", lookback_blocks, 1, 1_000_000),
+    if from_block is None:
+        if to_block is not None:
+            raise ValueError("to_block requires from_block")
+        if lookback_blocks is None:
+            lookback_blocks = DEFAULT_LOOKBACK_BLOCKS
+    elif lookback_blocks is not None:
+        raise ValueError("lookback_blocks and from_block are mutually exclusive")
+    resolved_to_block: int | None = None if to_block == "latest" else to_block
+    checks: list[tuple[str, object, int, int]] = [
         ("logs_chunk_blocks", logs_chunk_blocks, 1, 100_000),
         ("max_receipts", max_receipts, 0, 10_000),
-    ):
+        ("confirmations", confirmations, 0, MAX_CONFIRMATIONS),
+    ]
+    if lookback_blocks is not None:
+        checks.append(("lookback_blocks", lookback_blocks, 1, MAX_WINDOW_BLOCKS))
+    if from_block is not None:
+        checks.append(("from_block", from_block, 0, 2**63 - 1))
+    if resolved_to_block is not None:
+        checks.append(("to_block", resolved_to_block, 0, 2**63 - 1))
+    if max_window_blocks is not None:
+        checks.append(("max_window_blocks", max_window_blocks, 1, MAX_WINDOW_BLOCKS))
+    for label, value, low, high in checks:
         if type(value) is not int or not low <= value <= high:
             raise ValueError(f"{label} must be an integer in {low}..{high}")
+    if from_block is not None and resolved_to_block is not None:
+        if resolved_to_block < from_block:
+            raise ValueError("to_block must be >= from_block")
+        if resolved_to_block - from_block + 1 > MAX_WINDOW_BLOCKS:
+            raise ValueError(f"block window exceeds {MAX_WINDOW_BLOCKS} blocks")
     policy = BudgetPolicy(SOURCE_ALIAS, max_requests, min_interval_ms)
     if resume:
         rpc = _prepare_resume(
@@ -503,7 +538,9 @@ def collect(
             base_fees,
             receipts,
             trace_probe,
-            lookback_blocks=lookback_blocks,
+            window=_Window(
+                lookback_blocks, from_block, resolved_to_block, confirmations, max_window_blocks
+            ),
             logs_chunk_blocks=logs_chunk_blocks,
             max_receipts=max_receipts,
             probe_trace=probe_trace,
@@ -654,6 +691,42 @@ def _prepare_resume(
     return rpc
 
 
+class _Window(NamedTuple):
+    lookback_blocks: int | None
+    from_block: int | None
+    to_block: int | None
+    confirmations: int
+    max_window_blocks: int | None
+
+
+def resolve_window(window: _Window, head: int) -> tuple[int, int]:
+    """Return ``(from_block, to_block)`` for an observed head or raise ``CollectorFault``."""
+    tip = head - window.confirmations
+    if tip < 0:
+        raise CollectorFault("window", "WindowAheadOfHead", f"head {head} below confirmations")
+    if window.from_block is None:
+        lookback = window.lookback_blocks or DEFAULT_LOOKBACK_BLOCKS
+        start, end = max(0, tip - lookback + 1), tip
+    else:
+        start = window.from_block
+        end = tip if window.to_block is None else window.to_block
+        if start > end:
+            raise CollectorFault(
+                "window",
+                "WindowAheadOfHead",
+                f"from_block {start} > window end {end} (head {head})",
+            )
+        if end > head:
+            raise CollectorFault("window", "WindowBeyondHead", f"to_block {end} > head {head}")
+    if window.max_window_blocks is not None:
+        end = min(end, start + window.max_window_blocks - 1)
+    if end - start + 1 > MAX_WINDOW_BLOCKS:
+        raise CollectorFault(
+            "window", "WindowTooLarge", f"{end - start + 1} > {MAX_WINDOW_BLOCKS} blocks"
+        )
+    return start, end
+
+
 def _collect_steps(
     rpc: _Rpc,
     state: dict[str, Any],
@@ -662,7 +735,7 @@ def _collect_steps(
     receipts: list[dict[str, Any]],
     trace_probe: dict[str, Any],
     *,
-    lookback_blocks: int,
+    window: _Window,
     logs_chunk_blocks: int,
     max_receipts: int,
     probe_trace: bool,
@@ -676,20 +749,16 @@ def _collect_steps(
         return _qty(head.get("number"), "head.number"), _hash32(head.get("hash"), "head.hash")
 
     head_number, head_hash = _wrap("head", parse_head)
-    from_block = max(0, head_number - lookback_blocks + 1)
-    state.update(
-        head_block=head_number,
-        head_block_hash=head_hash,
-        from_block=from_block,
-        to_block=head_number,
-    )
+    state.update(head_block=head_number, head_block_hash=head_hash)
+    from_block, to_block = resolve_window(window, head_number)
+    state.update(from_block=from_block, to_block=to_block)
 
     # b. logs
     block_hashes: dict[int, str] = {}
     seen_logs: set[tuple[str, int]] = set()
     start = from_block
-    while start <= head_number:
-        end = min(start + logs_chunk_blocks - 1, head_number)
+    while start <= to_block:
+        end = min(start + logs_chunk_blocks - 1, to_block)
         result = rpc.call(
             "logs",
             "eth_getLogs",
@@ -726,7 +795,7 @@ def _collect_steps(
         start = end + 1
 
     # c. base fee per burn block
-    for oldest, count in plan_fee_windows([b["block_number"] for b in burns], head_number):
+    for oldest, count in plan_fee_windows([b["block_number"] for b in burns], to_block):
         newest = oldest + count - 1
         # eth_feeHistory carries spec-mandated float `gasUsedRatio` fields; they are parsed as
         # opaque tokens and ignored. Only hex `baseFeePerGas` quantities are used.
@@ -882,7 +951,20 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--rpc-url", default=DEFAULT_RPC_URL)
-    parser.add_argument("--lookback-blocks", type=int, default=50_400)
+    window = parser.add_mutually_exclusive_group()
+    window.add_argument(
+        "--lookback-blocks",
+        type=int,
+        default=None,
+        help=f"window ending at the observed head (default {DEFAULT_LOOKBACK_BLOCKS})",
+    )
+    window.add_argument("--from-block", type=int, default=None, help="first block (<= head)")
+    parser.add_argument(
+        "--to-block",
+        type=_to_block_arg,
+        default=None,
+        help="last block or 'latest' (pins the observed head); requires --from-block",
+    )
     parser.add_argument("--logs-chunk-blocks", type=int, default=2_000)
     parser.add_argument("--max-receipts", type=int, default=120)
     parser.add_argument("--max-requests", type=int, default=260)
@@ -896,13 +978,26 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _to_block_arg(value: str) -> int | Literal["latest"]:
+    if value == "latest":
+        return "latest"
+    if re.fullmatch(r"[0-9]{1,19}", value) is None:
+        raise argparse.ArgumentTypeError("--to-block must be a block number or 'latest'")
+    return int(value)
+
+
 def main(argv: Sequence[str] | None = None, *, http_post: HttpPost | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.to_block is not None and args.from_block is None:
+        parser.error("--to-block requires --from-block")
     try:
         panel = collect(
             args.out,
             rpc_url=args.rpc_url,
             lookback_blocks=args.lookback_blocks,
+            from_block=args.from_block,
+            to_block=args.to_block,
             logs_chunk_blocks=args.logs_chunk_blocks,
             max_receipts=args.max_receipts,
             max_requests=args.max_requests,

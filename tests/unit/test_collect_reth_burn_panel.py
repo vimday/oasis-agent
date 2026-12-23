@@ -454,3 +454,134 @@ def test_resume_refuses_completed_run(tmp_path: Path) -> None:
     out = tmp_path / "panel"
     with pytest.raises(ValueError, match="nothing to resume"):
         collect(out, rpc_url=URL, http_post=FakeNode(out, []), resume=True, min_interval_ms=0)
+
+
+# --------------------------------------------------------------------------- explicit windows
+
+
+def _window_run(tmp_path: Path, **kwargs: Any) -> tuple[dict, FakeNode]:
+    options = {"lookback_blocks": None, **kwargs}
+    return _run(tmp_path, lambda out: FakeNode(out, _chain_logs()), **options)
+
+
+def test_explicit_window_to_latest_pins_head(tmp_path: Path) -> None:
+    panel, node = _window_run(tmp_path, from_block=9_400)
+    assert panel["fault"] is None
+    assert (panel["from_block"], panel["to_block"], panel["head_block"]) == (9_400, HEAD, HEAD)
+    assert node.calls.count("eth_getLogs") == 2  # 9400-9799, 9800-10000
+    assert {b["block_number"] for b in panel["burns"]} >= {9_500, 9_990}
+    assert all(b["block_number"] >= 9_400 for b in panel["burns"])
+
+
+def test_explicit_closed_window(tmp_path: Path) -> None:
+    panel, _ = _window_run(tmp_path, from_block=9_000, to_block=9_500)
+    assert panel["fault"] is None
+    assert (panel["from_block"], panel["to_block"], panel["head_block"]) == (9_000, 9_500, HEAD)
+    assert max(b["block_number"] for b in panel["burns"]) == 9_500
+    assert all(b["base_fee_wei"] is not None for b in panel["burns"])
+
+
+def test_confirmations_and_max_window_slice(tmp_path: Path) -> None:
+    panel, _ = _window_run(tmp_path, from_block=9_000, confirmations=12, max_window_blocks=300)
+    assert (panel["from_block"], panel["to_block"]) == (9_000, 9_299)
+    other, _ = _window_run(tmp_path / "b", from_block=9_900, confirmations=12)
+    assert (other["from_block"], other["to_block"], other["head_block"]) == (9_900, 9_988, HEAD)
+
+
+@pytest.mark.parametrize(
+    ("window", "error_type"),
+    [
+        ({"from_block": HEAD + 1}, "WindowAheadOfHead"),
+        ({"from_block": HEAD - 5, "confirmations": 10}, "WindowAheadOfHead"),
+        ({"from_block": 9_000, "to_block": HEAD + 1}, "WindowBeyondHead"),
+    ],
+)
+def test_window_beyond_head_faults_after_one_request(
+    tmp_path: Path, window: dict, error_type: str
+) -> None:
+    panel, node = _window_run(tmp_path, **window)
+    assert panel["fault"]["stage"] == "window"
+    assert panel["fault"]["error_type"] == error_type
+    assert node.calls == ["eth_getBlockByNumber"] and panel["head_block"] == HEAD
+    assert panel["from_block"] is None and panel["burns"] == []
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"lookback_blocks": 10, "from_block": 1},
+        {"lookback_blocks": None, "to_block": 5},
+        {"lookback_blocks": None, "from_block": 10, "to_block": 9},
+        {"lookback_blocks": None, "from_block": 0, "to_block": 1_000_000},
+        {"lookback_blocks": None, "from_block": -1},
+        {"lookback_blocks": None, "from_block": 1, "max_window_blocks": 0},
+    ],
+)
+def test_invalid_windows_refused_before_io(tmp_path: Path, kwargs: dict) -> None:
+    out = tmp_path / "panel"
+    with pytest.raises(ValueError):
+        collect(out, rpc_url=URL, http_post=FakeNode(out, []), **kwargs)
+    assert not out.exists()
+
+
+def test_cli_window_flags(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out = tmp_path / "panel"
+    argv = ["--out", str(out), "--rpc-url", URL, "--min-interval-ms", "0"]
+    code = main([*argv, "--from-block", "9000", "--to-block", "9500"], http_post=FakeNode(out, []))
+    assert code == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert json.loads((out / "panel.json").read_bytes())["to_block"] == 9_500
+    assert summary["fault"] is None
+    latest = tmp_path / "latest"
+    node = FakeNode(latest, [])
+    args = ["--out", str(latest), "--rpc-url", URL, "--min-interval-ms", "0"]
+    assert main([*args, "--from-block", "9990", "--to-block", "latest"], http_post=node) == 0
+    assert json.loads((latest / "panel.json").read_bytes())["to_block"] == HEAD
+    for bad in (
+        ["--lookback-blocks", "5", "--from-block", "1"],
+        ["--lookback-blocks", "5", "--to-block", "latest"],
+        ["--to-block", "9"],
+        ["--to-block", "latest"],
+        ["--from-block", "1", "--to-block", "soon"],
+    ):
+        with pytest.raises(SystemExit):
+            main(["--out", str(tmp_path / "bad"), "--rpc-url", URL, *bad])
+    assert not (tmp_path / "bad").exists()
+
+
+def test_latest_window_rejects_over_one_million_blocks_unless_sliced(tmp_path: Path) -> None:
+    huge_head = 1_500_000
+
+    class HugeHeadNode(FakeNode):
+        def result(self, method: str, params: list) -> object:
+            if method == "eth_getBlockByNumber" and params[0] == "latest":
+                return {"number": hex(huge_head), "hash": HEAD_HASH, "miner": MINER}
+            return super().result(method, params)
+
+    out_big = tmp_path / "too-big"
+    panel = collect(
+        out_big,
+        rpc_url=URL,
+        from_block=0,
+        to_block="latest",
+        min_interval_ms=0,
+        http_post=HugeHeadNode(out_big, []),
+        sleep=lambda _: None,
+    )
+    assert panel["fault"] is not None
+    assert (panel["fault"]["stage"], panel["fault"]["error_type"]) == ("window", "WindowTooLarge")
+
+    out_sliced = tmp_path / "sliced"
+    sliced = collect(
+        out_sliced,
+        rpc_url=URL,
+        from_block=0,
+        to_block="latest",
+        max_window_blocks=300,
+        logs_chunk_blocks=300,
+        min_interval_ms=0,
+        http_post=HugeHeadNode(out_sliced, []),
+        sleep=lambda _: None,
+    )
+    assert sliced["fault"] is None
+    assert (sliced["from_block"], sliced["to_block"], sliced["head_block"]) == (0, 299, huge_head)
