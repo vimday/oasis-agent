@@ -101,8 +101,6 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         0xb2555ab4e96ca585e4a8815eb4aa4c0979e72d597eb8028896fdcc37c10bec19;
     uint256 private constant _TSLOT_UNIV4_AMOUNT =
         0x3365eb401a3e1cea22abbd5e66ab381abdea02dc5c0ed1c3cc3a67ffcb584d3c;
-    uint256 private constant _TSLOT_MIN_RETH_OUT =
-        0x62e0bcecf81046afc51d35e55dff3f926672edf658012a0624628c68dff4ea6b;
     uint256 private constant _TSLOT_RES_PACKED =
         0x778346b692666293d973117b8c796998429786da69174f830146090ec923abd9;
     uint256 private constant _TSLOT_RES_REDEEMED =
@@ -331,7 +329,6 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
 
         _tstore(_TSLOT_EKUBO_CONFIG, uint256(params.poolConfig));
         _tstore(_TSLOT_EKUBO_SWAP, swapPacked);
-        _tstore(_TSLOT_MIN_RETH_OUT, params.minRethOut);
         _tstore(_TSLOT_CALLBACK, _CB_EKUBO);
 
         // `nonReentrant` guards execution; balance delta measures authoritative net ETH gain.
@@ -343,7 +340,9 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         // slither-disable-end reentrancy-balance
         // forge-lint: disable-end(reentrancy-balance)
 
-        return _finalizeSettlement(ethBefore, ethAfter, params.bribeWei, params.minNetEthAfterBribe);
+        return _finalizeSettlement(
+            ethBefore, ethAfter, params.minRethOut, params.bribeWei, params.minNetEthAfterBribe
+        );
     }
 
     /// @notice Ekubo Core lock callback (canonical selector `0x00000000`).
@@ -357,12 +356,10 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         if (_tload(_TSLOT_CALLBACK) != _CB_EKUBO) revert UnexpectedCallback();
         _tstore(_TSLOT_CALLBACK, _CB_NONE);
 
+        // Transient parameter slots are unconditionally overwritten before `_CB_EKUBO` is armed
+        // and auto-cleared by EIP-1153 at transaction end, so explicit zeroing is unnecessary.
         bytes32 poolConfig = bytes32(_tload(_TSLOT_EKUBO_CONFIG));
         uint256 swapPacked = _tload(_TSLOT_EKUBO_SWAP);
-        uint256 minRethOut = _tload(_TSLOT_MIN_RETH_OUT);
-        _tstore(_TSLOT_EKUBO_CONFIG, 0);
-        _tstore(_TSLOT_EKUBO_SWAP, 0);
-        _tstore(_TSLOT_MIN_RETH_OUT, 0);
 
         (int128 delta0, int128 delta1) = _ekuboSwap(poolConfig, swapPacked);
         if (delta0 <= 0 || delta1 >= 0) revert UnexpectedSwapDeltas(delta0, delta1);
@@ -372,7 +369,6 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         uint128 ethOwed = uint128(uint256(int256(delta0)));
         // forge-lint: disable-next-line(unsafe-typecast)
         uint128 rethOut = uint128(uint256(-int256(delta1)));
-        if (rethOut < minRethOut) revert InsufficientRethOut(rethOut, minRethOut);
 
         _ekuboWithdraw(rethOut);
         uint256 ethRedeemed = _burnRethForEth(rethOut, ethOwed);
@@ -423,7 +419,6 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         // Signed two's complement bit-pattern preserved identically across transient storage.
         // forge-lint: disable-next-line(unsafe-typecast)
         _tstore(_TSLOT_UNIV4_AMOUNT, uint256(params.amountSpecified));
-        _tstore(_TSLOT_MIN_RETH_OUT, params.minRethOut);
         _tstore(_TSLOT_CALLBACK, _CB_UNIV4);
 
         // `nonReentrant` guards execution; balance delta measures authoritative net ETH gain.
@@ -437,7 +432,9 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
 
         if (unlockResult.length != 0) revert UnexpectedCallbackData();
 
-        return _finalizeSettlement(ethBefore, ethAfter, params.bribeWei, params.minNetEthAfterBribe);
+        return _finalizeSettlement(
+            ethBefore, ethAfter, params.minRethOut, params.bribeWei, params.minNetEthAfterBribe
+        );
     }
 
     /// @notice Canonical Uniswap v4 `PoolManager` unlock callback (`0x91dd7346`).
@@ -451,14 +448,12 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         if (data.length != 0) revert UnexpectedCallbackData();
         _tstore(_TSLOT_CALLBACK, _CB_NONE);
 
+        // Transient parameter slots are unconditionally overwritten before `_CB_UNIV4` is armed
+        // and auto-cleared by EIP-1153 at transaction end, so explicit zeroing is unnecessary.
         uint256 keyPacked = _tload(_TSLOT_UNIV4_KEY);
         // Restore signed two's complement `int256` from transient storage.
         // forge-lint: disable-next-line(unsafe-typecast)
         int256 amountSpecified = int256(_tload(_TSLOT_UNIV4_AMOUNT));
-        uint256 minRethOut = _tload(_TSLOT_MIN_RETH_OUT);
-        _tstore(_TSLOT_UNIV4_KEY, 0);
-        _tstore(_TSLOT_UNIV4_AMOUNT, 0);
-        _tstore(_TSLOT_MIN_RETH_OUT, 0);
 
         PoolKey memory key = PoolKey({
             currency0: Currency.wrap(address(0)),
@@ -492,12 +487,14 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         uint128 ethOwed = uint128(uint256(-int256(amount0)));
         // forge-lint: disable-next-line(unsafe-typecast)
         uint128 rethOut = uint128(uint256(int256(amount1)));
-        if (rethOut < minRethOut) revert InsufficientRethOut(rethOut, minRethOut);
 
         UNIV4_POOL_MANAGER.take(Currency.wrap(address(RETH_TOKEN)), address(this), rethOut);
         uint256 ethRedeemed = _burnRethForEth(rethOut, ethOwed);
 
-        // Reset synced currency for native settlement defensively against composed multicalls.
+        // Canonical `@uniswap/v4-core@1.0.2` `PoolManager._settle` reads `CurrencyReserves` first
+        // and reverts `NonzeroNativeValue()` if any prior call in the same transaction (composed
+        // multicall or minipool withdrawal callback) left an ERC-20 synced. Resetting via
+        // `sync(address(0))` prevents that DoS vector per `PoolManager.sol` (`_settle`).
         UNIV4_POOL_MANAGER.sync(Currency.wrap(address(0)));
         // Destination is strictly immutable `UNIV4_POOL_MANAGER`.
         // forge-lint: disable-next-line(arbitrary-send-eth)
@@ -569,8 +566,10 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         // slither-disable-end timestamp
         // forge-lint: disable-end(block-timestamp)
 
-        uint256 bribeCap = (cfg >> _MAX_BRIBE_SHIFT) & _MAX_BRIBE_MASK;
-        if (bribeWei > bribeCap) revert BribeExceedsCap(bribeWei, bribeCap);
+        if (bribeWei != 0) {
+            uint256 bribeCap = (cfg >> _MAX_BRIBE_SHIFT) & _MAX_BRIBE_MASK;
+            if (bribeWei > bribeCap) revert BribeExceedsCap(bribeWei, bribeCap);
+        }
         checkAllowlist = (cfg & _ALLOWLIST_BIT) != 0;
     }
 
@@ -613,20 +612,13 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
             mstore(add(fmp, 68), poolConfig)
             mstore(add(fmp, 100), swapPacked)
 
-            let ok := call(gas(), ekuboCore, 0, fmp, 132, 0x00, 64)
+            let ok := call(gas(), ekuboCore, 0, fmp, 132, 0x00, 32)
             rdsize := returndatasize()
             if iszero(ok) {
                 returndatacopy(fmp, 0, rdsize)
                 revert(fmp, rdsize)
             }
             word0 := mload(0x00)
-
-            // Restore zero-initialized free memory invariant.
-            mstore(fmp, 0)
-            mstore(add(fmp, 32), 0)
-            mstore(add(fmp, 64), 0)
-            mstore(add(fmp, 96), 0)
-            mstore(add(fmp, 128), 0)
 
             delta0 := sar(128, word0)
             delta1 := signextend(15, word0)
@@ -670,7 +662,9 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         // slither-disable-end reentrancy-balance
         // forge-lint: disable-end(reentrancy-balance)
 
-        ethRedeemed = ethAfterBurn > ethBeforeBurn ? ethAfterBurn - ethBeforeBurn : 0;
+        unchecked {
+            ethRedeemed = ethAfterBurn > ethBeforeBurn ? ethAfterBurn - ethBeforeBurn : 0;
+        }
         if (ethRedeemed < minProceedsWei) {
             revert InsufficientBurnProceeds(ethRedeemed, minProceedsWei);
         }
@@ -689,6 +683,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
     function _finalizeSettlement(
         uint256 ethBefore,
         uint256 ethAfter,
+        uint256 minRethOut,
         uint256 bribeWei,
         uint256 minNetEthAfterBribe
     )
@@ -696,24 +691,35 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         returns (uint256 rethBurned, uint256 ethOwed, uint256 ethRedeemed, uint256 netEthProfit)
     {
         if (_tload(_TSLOT_CALLBACK) != _CB_NONE) revert CallbackNotInvoked();
-        if (ethAfter < ethBefore) {
-            revert InsufficientNetEthAfterBribe(0, bribeWei, minNetEthAfterBribe);
-        }
-        uint256 grossProfit = ethAfter - ethBefore;
-        if (grossProfit < bribeWei || grossProfit - bribeWei < minNetEthAfterBribe) {
-            revert InsufficientNetEthAfterBribe(grossProfit, bribeWei, minNetEthAfterBribe);
-        }
-        netEthProfit = grossProfit - bribeWei;
-        if (bribeWei > 0) {
-            _sendEth(block.coinbase, bribeWei, true);
-        }
 
         uint256 resPacked = _tload(_TSLOT_RES_PACKED);
         rethBurned = resPacked & type(uint128).max;
         ethOwed = resPacked >> 128;
+        if (rethBurned < minRethOut) revert InsufficientRethOut(rethBurned, minRethOut);
+
+        if (ethAfter < ethBefore) {
+            revert InsufficientNetEthAfterBribe(0, bribeWei, minNetEthAfterBribe);
+        }
+        uint256 grossProfit;
+        unchecked {
+            grossProfit = ethAfter - ethBefore;
+        }
+        if (grossProfit < bribeWei) {
+            revert InsufficientNetEthAfterBribe(grossProfit, bribeWei, minNetEthAfterBribe);
+        }
+        unchecked {
+            netEthProfit = grossProfit - bribeWei;
+        }
+        if (netEthProfit < minNetEthAfterBribe) {
+            revert InsufficientNetEthAfterBribe(grossProfit, bribeWei, minNetEthAfterBribe);
+        }
+        if (bribeWei != 0) {
+            _sendEth(block.coinbase, bribeWei, true);
+        }
+
+        // Result transient slots are guarded by `_TSLOT_CALLBACK == _CB_NONE` above and
+        // unconditionally overwritten inside each callback before returning.
         ethRedeemed = _tload(_TSLOT_RES_REDEEMED);
-        _tstore(_TSLOT_RES_PACKED, 0);
-        _tstore(_TSLOT_RES_REDEEMED, 0);
     }
 
     function _sendEth(address recipient, uint256 amount, bool isBribe) private {

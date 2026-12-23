@@ -400,6 +400,21 @@ contract ReentrantAtomicMinipoolMock is IRocketMinipool {
     }
 }
 
+/// @notice Minipool mock simulating a node withdrawal callback calling `PoolManager.sync(erc20)`.
+contract SyncGriefingMinipoolMock is IRocketMinipool {
+    IPoolManager public immutable MANAGER;
+    address public immutable STALE_ERC20;
+
+    constructor(IPoolManager manager_, address staleErc20_) {
+        MANAGER = manager_;
+        STALE_ERC20 = staleErc20_;
+    }
+
+    function distributeBalance(bool) external {
+        MANAGER.sync(Currency.wrap(STALE_ERC20));
+    }
+}
+
 /// @notice Coinbase receiver mock rejecting native ETH bribes.
 contract RevertingAtomicCoinbaseMock {
     receive() external payable {
@@ -769,6 +784,64 @@ contract OasisAtomicRethBurnExecutorTest is Test {
         (uint256 rethBurned,,, uint256 netEthProfit) = executor.executeAtomicBurnUniV4(params);
         assertGt(rethBurned, 0);
         assertGt(netEthProfit, 0);
+
+        // Also survive a minipool withdrawal callback calling permissionless `PoolManager.sync(rETH)`
+        // mid-transaction before `unlock("")` — proving `sync(address(0))` blocks this DoS vector.
+        SyncGriefingMinipoolMock griefMp = new SyncGriefingMinipoolMock(v4Manager, address(reth));
+        vm.prank(owner);
+        executor.setApprovedMinipool(address(griefMp), true);
+        address[] memory griefArr = new address[](1);
+        griefArr[0] = address(griefMp);
+
+        vm.prank(operator);
+        (uint256 rethBurned2,,, uint256 netEthProfit2) =
+            executor.executeAtomicBurnUniV4(_uniV4Params(-int256(0.5 ether), 0, griefArr));
+        assertGt(rethBurned2, 0);
+        assertGt(netEthProfit2, 0);
+    }
+
+    function test_consecutiveMultiVenueCallsInSameTxHaveNoTransientLeakage() public {
+        address[] memory none = new address[](0);
+        uint256 totalProfit;
+        vm.startPrank(operator);
+
+        {
+            (uint256 r1, uint256 o1, uint256 e1, uint256 p1) =
+                executor.executeAtomicBurnEkubo(_ekuboParams(0.5 ether, _DEFAULT_BRIBE_WEI, none));
+            assertEq(o1, 0.5 ether);
+            assertEq(e1, reth.getEthValue(r1));
+            assertEq(p1, e1 - o1 - _DEFAULT_BRIBE_WEI);
+            totalProfit += p1;
+        }
+        {
+            (uint256 r2, uint256 o2, uint256 e2, uint256 p2) =
+                executor.executeAtomicBurnUniV4(_uniV4Params(-int256(0.8 ether), 0, none));
+            assertEq(o2, 0.8 ether);
+            assertEq(e2, reth.getEthValue(r2));
+            assertEq(p2, e2 - o2);
+            totalProfit += p2;
+        }
+        {
+            (uint256 r3, uint256 o3, uint256 e3, uint256 p3) =
+                executor.executeAtomicBurnEkubo(_ekuboParams(-int128(0.3 ether), 0, none));
+            assertEq(r3, 0.3 ether);
+            assertEq(e3, reth.getEthValue(r3));
+            assertEq(p3, e3 - o3);
+            totalProfit += p3;
+        }
+        {
+            (uint256 r4, uint256 o4, uint256 e4, uint256 p4) = executor.executeAtomicBurnUniV4(
+                _uniV4Params(int256(0.25 ether), _DEFAULT_BRIBE_WEI, none)
+            );
+            assertEq(r4, 0.25 ether);
+            assertEq(e4, reth.getEthValue(r4));
+            assertEq(p4, e4 - o4 - _DEFAULT_BRIBE_WEI);
+            totalProfit += p4;
+        }
+        vm.stopPrank();
+
+        assertEq(address(executor).balance, totalProfit);
+        assertEq(reth.balanceOf(address(executor)), 0);
     }
 
     function test_ekuboValidationAndEconomicGuards() public {
@@ -857,9 +930,14 @@ contract OasisAtomicRethBurnExecutorTest is Test {
         executor.executeAtomicBurnEkubo(params);
         params.swapAmount = 1 ether;
 
-        // MinRethOut slippage guard.
+        // MinRethOut slippage guard (exact custom error).
+        uint256 expectedOut = (1 ether * 1e18) / _DEX_PRICE_WAD;
         params.minRethOut = 10 ether;
-        vm.expectRevert();
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.InsufficientRethOut.selector, expectedOut, 10 ether
+            )
+        );
         vm.prank(operator);
         executor.executeAtomicBurnEkubo(params);
         params.minRethOut = 1;
@@ -992,6 +1070,24 @@ contract OasisAtomicRethBurnExecutorTest is Test {
         );
         vm.prank(operator);
         executor.executeAtomicBurnUniV4(params);
+        params.sqrtPriceLimitX96 = TickMath.MIN_SQRT_PRICE + 1;
+
+        // UniV4 MinRethOut slippage guard reverts with InsufficientRethOut (no bribe paid).
+        params.minRethOut = 10 ether;
+        params.bribeWei = _DEFAULT_BRIBE_WEI;
+        uint256 cbBeforeRevert = coinbase.balance;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.InsufficientRethOut.selector,
+                865_380_921_126_353_054,
+                10 ether
+            )
+        );
+        vm.prank(operator);
+        executor.executeAtomicBurnUniV4(params);
+        assertEq(coinbase.balance, cbBeforeRevert);
+        params.minRethOut = 1;
+        params.bribeWei = 0;
 
         // Direct spoofed callbacks rejected.
         vm.expectRevert(

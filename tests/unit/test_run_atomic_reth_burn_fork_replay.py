@@ -12,6 +12,7 @@ import pytest
 from eth_abi.abi import encode
 from eth_account import Account
 from web3 import Web3
+from web3.types import RPCEndpoint
 
 from oasis_agent.models.common import canonical_json, sha256_hex
 from scripts.run_atomic_reth_burn_fork_replay import (
@@ -19,17 +20,22 @@ from scripts.run_atomic_reth_burn_fork_replay import (
     EKUBO_ETH_RETH_POOL_ID,
     ROCKET_TOKEN_RETH_ADDRESS,
     TOKENS_BURNED_TOPIC0,
+    UNIV4_ETH_RETH_POOL_ID,
     UNIV4_POOL_MANAGER_ADDRESS,
+    UNIV4_SWAP_TOPIC0,
     assemble_atomic_replay_report,
     build_anvil_command,
     build_arg_parser,
     compute_atomic_execution_accounting,
+    derive_univ4_pool_id,
     extract_ekubo_swap_event,
     extract_tokens_burned_event,
+    extract_univ4_swap_event,
     filter_optimal_access_list,
     load_atomic_executor_artifact,
     parse_minipools_arg,
     parse_pool_config,
+    parse_sqrt_price_limit_x96,
     parse_sqrt_ratio_limit,
     redact_url_for_log,
     resolve_anvil_backend,
@@ -59,6 +65,8 @@ def _has_local_anvil_and_artifacts() -> bool:
         root / "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketTokenRETH.json",
         root / "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketMinipool.json",
         root / "OasisAtomicRethBurnExecutor.t.sol/MockEkuboCore.json",
+        root / "OasisAtomicRethBurnExecutor.t.sol/TestV4LiquidityHelper.json",
+        root / "PoolManager.sol/PoolManager.json",
     )
     if not all(path.is_file() for path in required):
         return False
@@ -78,6 +86,7 @@ def _find_free_port() -> int:
 def test_cli_parser_defaults_and_overrides() -> None:
     parser = build_arg_parser()
     args = parser.parse_args(["--out", "reports/atomic_fork_replay.json"])
+    assert args.venue == "ekubo"
     assert args.anvil_backend == "local"
     assert args.hardfork == "osaka"
     assert args.docker_image == "ghcr.io/foundry-rs/foundry:latest"
@@ -90,9 +99,51 @@ def test_cli_parser_defaults_and_overrides() -> None:
     )
     assert args.eth_swap_in_wei == 20_970_089_299_116_378
     assert args.sqrt_ratio_limit == "0x00000000400065a8177fae27"
+    assert args.univ4_fee == 20_500
+    assert args.univ4_tick_spacing == 205
+    assert args.univ4_amount_specified == -871_200_000_000_000_000
+    assert args.univ4_sqrt_price_limit_x96 == "4295128740"
+    assert args.fund_reth_collateral_wei == 0
     assert args.bribe_wei == 100_000_000_000_000
     assert args.competitor_gas == 309_660
     assert args.out == Path("reports/atomic_fork_replay.json")
+
+    univ4_args = parser.parse_args(
+        [
+            "--venue",
+            "univ4",
+            "--fork-block",
+            "26688871",
+            "--minipools",
+            "",
+            "--univ4-fee",
+            "20500",
+            "--univ4-tick-spacing",
+            "205",
+            "--univ4-amount-specified",
+            "-871200000000000000",
+            "--univ4-sqrt-price-limit-x96",
+            "4295128740",
+            "--fund-reth-collateral-wei",
+            "882619898815903522",
+            "--bribe-wei",
+            "10971309276998870",
+            "--competitor-gas",
+            "245244",
+            "--out",
+            "/tmp/univ4_check.json",
+        ]
+    )
+    assert univ4_args.venue == "univ4"
+    assert univ4_args.fork_block == 26_688_871
+    assert univ4_args.minipools == ""
+    assert univ4_args.univ4_fee == 20_500
+    assert univ4_args.univ4_tick_spacing == 205
+    assert univ4_args.univ4_amount_specified == -871_200_000_000_000_000
+    assert univ4_args.univ4_sqrt_price_limit_x96 == "4295128740"
+    assert univ4_args.fund_reth_collateral_wei == 882_619_898_815_903_522
+    assert univ4_args.bribe_wei == 10_971_309_276_998_870
+    assert univ4_args.competitor_gas == 245_244
 
     explicit = parser.parse_args(
         [
@@ -163,11 +214,66 @@ def test_validation_runs_before_anvil_binary_check(
             anvil_backend="local",
             pool_config="0x00000000000000000000000000000000000000010020c49ba5e353f7800003e8",
         )
+    with pytest.raises(ValueError, match="unsupported venue"):
+        run_atomic_fork_replay(
+            out_path=tmp_path / "out.json",
+            venue="balancer",
+            anvil_backend="local",
+        )
+    with pytest.raises(ValueError, match="univ4_fee"):
+        run_atomic_fork_replay(
+            out_path=tmp_path / "out.json",
+            venue="univ4",
+            anvil_backend="local",
+            univ4_fee=1_000_001,
+        )
+    with pytest.raises(ValueError, match="univ4_tick_spacing"):
+        run_atomic_fork_replay(
+            out_path=tmp_path / "out.json",
+            venue="univ4",
+            anvil_backend="local",
+            univ4_tick_spacing=0,
+        )
+    with pytest.raises(ValueError, match="univ4_amount_specified"):
+        run_atomic_fork_replay(
+            out_path=tmp_path / "out.json",
+            venue="univ4",
+            anvil_backend="local",
+            univ4_amount_specified=0,
+        )
+    with pytest.raises(ValueError, match="univ4_amount_specified"):
+        run_atomic_fork_replay(
+            out_path=tmp_path / "out.json",
+            venue="univ4",
+            anvil_backend="local",
+            univ4_amount_specified=-(1 << 255),
+        )
+    with pytest.raises(ValueError, match="univ4_sqrt_price_limit_x96"):
+        run_atomic_fork_replay(
+            out_path=tmp_path / "out.json",
+            venue="univ4",
+            anvil_backend="local",
+            univ4_sqrt_price_limit_x96="4295128739",
+        )
+    with pytest.raises(ValueError, match="fund_reth_collateral_wei"):
+        run_atomic_fork_replay(
+            out_path=tmp_path / "out.json",
+            venue="univ4",
+            anvil_backend="local",
+            fund_reth_collateral_wei=-1,
+        )
     # Valid parameters then reach binary resolution and raise RuntimeError cleanly.
     with pytest.raises(RuntimeError, match="anvil"):
         run_atomic_fork_replay(
             out_path=tmp_path / "out.json",
             anvil_backend="local",
+        )
+    with pytest.raises(RuntimeError, match="anvil"):
+        run_atomic_fork_replay(
+            out_path=tmp_path / "out.json",
+            venue="univ4",
+            anvil_backend="local",
+            minipools=(),
         )
 
 
@@ -512,7 +618,9 @@ def test_run_atomic_fork_replay_on_w3_offline_local_cancun_anvil_e2e() -> None:
         assert w3.is_connected()
 
         deployer = Account.create()
-        w3.provider.make_request("anvil_setBalance", [deployer.address, hex(100 * 10**18)])
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [deployer.address, hex(100 * 10**18)]
+        )
 
         def _deploy_mock(rel: str, *ctor_args: Any) -> Any:
             data = json.loads((Path("contracts/out") / rel).read_text(encoding="utf-8"))
@@ -546,8 +654,12 @@ def test_run_atomic_fork_replay_on_w3_offline_local_cancun_anvil_e2e() -> None:
             mock_reth.address,
         )
 
-        w3.provider.make_request("anvil_setBalance", [mock_reth.address, hex(50 * 10**18)])
-        w3.provider.make_request("anvil_setBalance", [mock_mp.address, hex(5 * 10**18)])
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [mock_reth.address, hex(50 * 10**18)]
+        )
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [mock_mp.address, hex(5 * 10**18)]
+        )
 
         for fn_call in (
             mock_reth.functions.mint(mock_ekubo.address, 50 * 10**18),
@@ -590,9 +702,375 @@ def test_run_atomic_fork_replay_on_w3_offline_local_cancun_anvil_e2e() -> None:
         assert report["execution"]["zero_wei_residual"] is True
         assert report["execution"]["tokens_burned_event_verified"] is True
         assert report["execution"]["ekubo_swap_event_verified"] is True
+        assert report["real_state_only"] is True
+        assert report["synthetic_backrun_collateral_wei"] == "0"
         assert int(report["execution"]["eth_profit_wei"]) > 0
         assert report["comparison"]["invariants_passed"] is True
         _assert_no_floats(report)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def test_univ4_pool_id_event_extraction_and_honest_provenance() -> None:
+    derived_id = derive_univ4_pool_id(
+        reth_address=ROCKET_TOKEN_RETH_ADDRESS,
+        fee=20_500,
+        tick_spacing=205,
+    )
+    assert derived_id == UNIV4_ETH_RETH_POOL_ID
+    assert parse_sqrt_price_limit_x96("4295128740") == 4_295_128_740
+    assert parse_sqrt_price_limit_x96("0x1000276a4") == 4_295_128_740
+    with pytest.raises(ValueError, match="not bool"):
+        parse_sqrt_price_limit_x96(True)
+
+    executor_addr = "0x3333333333333333333333333333333333333333"
+    topic_sender = "0x" + ("0" * 24) + executor_addr[2:]
+    eth_in = 871_200_000_000_000_000
+    reth_out = 749_069_653_071_770_071
+    eth_redeemed = 882_619_898_815_903_522
+    bribe = 10_971_309_276_998_870
+    net_profit = eth_redeemed - eth_in - bribe
+
+    swap_data = (
+        "0x"
+        + encode(
+            ["int128", "int128", "uint160", "uint128", "int24", "uint24"],
+            [
+                -eth_in,
+                reth_out,
+                74_401_412_061_116_157_733_357_855_518,
+                500 * 10**18,
+                -1258,
+                20_500,
+            ],
+        ).hex()
+    )
+    logs = [
+        {
+            "address": UNIV4_POOL_MANAGER_ADDRESS,
+            "topics": [UNIV4_SWAP_TOPIC0, UNIV4_ETH_RETH_POOL_ID, topic_sender],
+            "data": swap_data,
+        },
+    ]
+    evt = extract_univ4_swap_event(
+        logs,
+        expected_pool_manager_address=UNIV4_POOL_MANAGER_ADDRESS,
+        expected_pool_id=UNIV4_ETH_RETH_POOL_ID,
+        expected_sender=executor_addr,
+    )
+    assert evt is not None
+    assert evt["amount0"] == -eth_in
+    assert evt["amount1"] == reth_out
+    assert evt["fee"] == 20_500
+    assert evt["tick"] == -1258
+    assert evt["pool_id_matches"] is True
+
+    # Non-matching poolId returns None.
+    assert (
+        extract_univ4_swap_event(
+            logs,
+            expected_pool_manager_address=UNIV4_POOL_MANAGER_ADDRESS,
+            expected_pool_id="0x" + "ff" * 32,
+            expected_sender=executor_addr,
+        )
+        is None
+    )
+
+    # Non-canonical sender padding raises ValueError.
+    bad_sender_logs = [
+        {
+            "address": UNIV4_POOL_MANAGER_ADDRESS,
+            "topics": [
+                UNIV4_SWAP_TOPIC0,
+                UNIV4_ETH_RETH_POOL_ID,
+                "0x000000000000000000000001" + executor_addr[2:],
+            ],
+            "data": swap_data,
+        }
+    ]
+    with pytest.raises(ValueError, match="sender"):
+        extract_univ4_swap_event(
+            bad_sender_logs,
+            expected_pool_manager_address=UNIV4_POOL_MANAGER_ADDRESS,
+            expected_pool_id=UNIV4_ETH_RETH_POOL_ID,
+            expected_sender=executor_addr,
+        )
+
+    # Non-canonical ABI word padding raises ValueError.
+    raw_bytes = bytearray.fromhex(swap_data[2:])
+    raw_bytes[64] = 0x01  # dirty high byte of uint160 sqrtPriceX96
+    bad_word_logs = [
+        {
+            "address": UNIV4_POOL_MANAGER_ADDRESS,
+            "topics": [UNIV4_SWAP_TOPIC0, UNIV4_ETH_RETH_POOL_ID, topic_sender],
+            "data": "0x" + raw_bytes.hex(),
+        }
+    ]
+    with pytest.raises(ValueError, match="sqrtPriceX96"):
+        extract_univ4_swap_event(
+            bad_word_logs,
+            expected_pool_manager_address=UNIV4_POOL_MANAGER_ADDRESS,
+            expected_pool_id=UNIV4_ETH_RETH_POOL_ID,
+            expected_sender=executor_addr,
+        )
+
+    base_fee = 436_939_465
+    gas_used = 212_000
+    op_start = 10 * 10**18
+    cb_start = 10 * 10**18
+    burn_evt = {
+        "reth_amount_wei": reth_out,
+        "eth_amount_wei": eth_redeemed,
+        "burn_timestamp": 1_760_000_000,
+    }
+    exec_acc = compute_atomic_execution_accounting(
+        venue="univ4",
+        tx_hash="0x" + "bb" * 32,
+        status=1,
+        gas_used=gas_used,
+        effective_gas_price_wei=base_fee,
+        block_base_fee_wei=base_fee,
+        competitor_gas=245_244,
+        bribe_wei=bribe,
+        executor_reth_before_wei=0,
+        executor_reth_after_wei=0,
+        executor_eth_before_wei=0,
+        executor_eth_after_wei=net_profit,
+        operator_eth_before_wei=op_start,
+        operator_eth_after_wei=op_start - gas_used * base_fee,
+        coinbase_eth_before_wei=cb_start,
+        coinbase_eth_after_wei=cb_start + bribe,
+        tokens_burned_event=burn_evt,
+        univ4_swap_event=evt,
+    )
+    assert exec_acc["venue"] == "univ4"
+    assert exec_acc["path"] == "executeAtomicBurnUniV4"
+    assert exec_acc["univ4_swap_event_verified"] is True
+    assert exec_acc["zero_inventory_start"] is True
+    assert exec_acc["zero_wei_residual"] is True
+    assert exec_acc["eth_profit_wei"] == str(net_profit)
+    assert exec_acc["delta_vs_competitor_gas"] == gas_used - 245_244
+
+    # Synthetic backrun collateral explicitly marks `real_state_only: False`.
+    synthetic_report = assemble_atomic_replay_report(
+        venue="univ4",
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        fork_block_number=26_688_871,
+        fork_block_hash="0x" + "34" * 32,
+        fork_block_timestamp=1_760_000_000,
+        fork_base_fee_wei=base_fee,
+        ekubo_core_address=EKUBO_CORE_ADDRESS,
+        ekubo_code_sha256="aa" * 32,
+        reth_address=ROCKET_TOKEN_RETH_ADDRESS,
+        reth_code_sha256="bb" * 32,
+        univ4_pool_manager_address=UNIV4_POOL_MANAGER_ADDRESS,
+        univ4_code_sha256="cc" * 32,
+        executor_address=executor_addr,
+        minipools=(),
+        univ4_fee=20_500,
+        univ4_tick_spacing=205,
+        univ4_amount_specified=-eth_in,
+        univ4_sqrt_price_limit_x96=4_295_128_740,
+        univ4_pool_id=UNIV4_ETH_RETH_POOL_ID,
+        synthetic_backrun_collateral_wei=eth_redeemed,
+        min_reth_out_wei=1,
+        bribe_wei=bribe,
+        min_net_eth_wei=1,
+        competitor_gas=245_244,
+        execution=exec_acc,
+        retrieved_at="2026-12-23T17:00:00+00:00",
+    )
+    assert synthetic_report["venue"] == "univ4"
+    assert synthetic_report["execution_eligible"] is False
+    assert synthetic_report["release_permitted"] is False
+    assert synthetic_report["real_state_only"] is False
+    assert synthetic_report["synthetic_backrun_collateral_wei"] == str(eth_redeemed)
+    assert synthetic_report["fork_provenance"]["real_state_only"] is False
+    assert synthetic_report["fork_provenance"]["synthetic_backrun_collateral_wei"] == str(
+        eth_redeemed
+    )
+    assert synthetic_report["comparison"]["matches_or_beats_competitor"] is True
+    assert synthetic_report["comparison"]["invariants_passed"] is True
+    _assert_no_floats(synthetic_report)
+    body = {k: v for k, v in synthetic_report.items() if k != "report_sha256"}
+    assert synthetic_report["report_sha256"] == sha256_hex(canonical_json(body))
+
+
+@pytest.mark.skipif(
+    not _has_local_anvil_and_artifacts(),
+    reason="requires local `anvil` binary and compiled Foundry artifacts",
+)
+def test_run_atomic_fork_replay_on_w3_offline_local_cancun_anvil_univ4_e2e() -> None:
+    """Exercise zero-inventory pure-atomic UniV4 against real canonical PoolManager on Anvil."""
+    port = _find_free_port()
+    rpc_url = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [
+            "anvil",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--hardfork",
+            "cancun",
+            "--chain-id",
+            "1",
+            "--silent",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 5}))
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not w3.is_connected():
+            time.sleep(0.05)
+        assert w3.is_connected()
+
+        deployer = Account.create()
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [deployer.address, hex(500 * 10**18)]
+        )
+
+        def _deploy(rel: str, *ctor_args: Any) -> Any:
+            data = json.loads((Path("contracts/out") / rel).read_text(encoding="utf-8"))
+            factory = w3.eth.contract(abi=data["abi"], bytecode=data["bytecode"]["object"])
+            tx = factory.constructor(*ctor_args).build_transaction(
+                {
+                    "chainId": 1,
+                    "nonce": w3.eth.get_transaction_count(deployer.address),
+                    "gas": 8_000_000,
+                    "gasPrice": w3.eth.gas_price or 1_000_000_000,
+                }
+            )
+            signed = deployer.sign_transaction(tx)
+            rcpt = w3.eth.wait_for_transaction_receipt(
+                w3.eth.send_raw_transaction(signed.raw_transaction), timeout=15
+            )
+            assert rcpt["status"] == 1
+            return w3.eth.contract(address=rcpt["contractAddress"], abi=data["abi"])
+
+        def _send(fn_call: Any, *, value: int = 0) -> None:
+            tx = fn_call.build_transaction(
+                {
+                    "chainId": 1,
+                    "nonce": w3.eth.get_transaction_count(deployer.address),
+                    "gas": 3_000_000,
+                    "gasPrice": w3.eth.gas_price or 1_000_000_000,
+                    "value": value,
+                }
+            )
+            signed = deployer.sign_transaction(tx)
+            rcpt = w3.eth.wait_for_transaction_receipt(
+                w3.eth.send_raw_transaction(signed.raw_transaction), timeout=15
+            )
+            assert rcpt["status"] == 1
+
+        mock_reth = _deploy(
+            "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketTokenRETH.json",
+            1_178_000_000_000_000_000,
+        )
+        v4_manager = _deploy("PoolManager.sol/PoolManager.json", deployer.address)
+        v4_helper = _deploy(
+            "OasisAtomicRethBurnExecutor.t.sol/TestV4LiquidityHelper.json",
+            v4_manager.address,
+            mock_reth.address,
+        )
+
+        # Initialize real Uniswap v4 20500/205 ETH/rETH pool & seed deep liquidity.
+        pool_key = (
+            "0x0000000000000000000000000000000000000000",
+            mock_reth.address,
+            20_500,
+            205,
+            "0x0000000000000000000000000000000000000000",
+        )
+        _send(v4_manager.functions.initialize(pool_key, 74_538_537_141_627_642_670_272_000_000))
+        _send(mock_reth.functions.mint(v4_helper.address, 200 * 10**18))
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [v4_helper.address, hex(200 * 10**18)]
+        )
+        _send(
+            v4_helper.functions.addLiquidity(
+                pool_key,
+                (-2050, 2050, 500 * 10**18, b"\x00" * 32),
+            )
+        )
+
+        # Scenario 1: Exact parent-block backrun mirror (1 wei pre-existing collateral + synthetic).
+        w3.provider.make_request(RPCEndpoint("anvil_setBalance"), [mock_reth.address, hex(1)])
+        synthetic_deposit = 1_000_000_000_000_000_000
+        report_synthetic = run_atomic_fork_replay_on_w3(
+            w3,
+            venue="univ4",
+            anvil_backend="local",
+            hardfork="cancun",
+            fork_url=rpc_url,
+            reth_address=mock_reth.address,
+            ekubo_core_address=EKUBO_CORE_ADDRESS,
+            univ4_pool_manager_address=v4_manager.address,
+            minipools=(),
+            univ4_fee=20_500,
+            univ4_tick_spacing=205,
+            univ4_amount_specified=-871_200_000_000_000_000,
+            univ4_sqrt_price_limit_x96="4295128740",
+            fund_reth_collateral_wei=synthetic_deposit,
+            bribe_wei=1_000_000_000_000_000,
+            competitor_gas=245_244,
+        )
+        assert report_synthetic["schema"] == "oasis.atomic-reth-burn-fork-replay.v1"
+        assert report_synthetic["venue"] == "univ4"
+        assert report_synthetic["execution_eligible"] is False
+        assert report_synthetic["release_permitted"] is False
+        assert report_synthetic["real_state_only"] is False
+        assert report_synthetic["synthetic_backrun_collateral_wei"] == str(synthetic_deposit)
+        assert report_synthetic["execution"]["path"] == "executeAtomicBurnUniV4"
+        assert report_synthetic["execution"]["status"] == 1
+        assert report_synthetic["execution"]["zero_inventory_start"] is True
+        assert report_synthetic["execution"]["zero_reth_residual"] is True
+        assert report_synthetic["execution"]["positive_net_eth_profit"] is True
+        assert report_synthetic["execution"]["zero_wei_residual"] is True
+        assert report_synthetic["execution"]["tokens_burned_event_verified"] is True
+        assert report_synthetic["execution"]["univ4_swap_event_verified"] is True
+        assert report_synthetic["execution"]["univ4_pool_id"] == derive_univ4_pool_id(
+            reth_address=mock_reth.address,
+            fee=20_500,
+            tick_spacing=205,
+        )
+        assert report_synthetic["comparison"]["invariants_passed"] is True
+        _assert_no_floats(report_synthetic)
+
+        # Scenario 2: Pure real-state (no synthetic funding) + exact-output UniV4 swap.
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [mock_reth.address, hex(50 * 10**18)]
+        )
+        report_real = run_atomic_fork_replay_on_w3(
+            w3,
+            venue="univ4",
+            anvil_backend="local",
+            hardfork="cancun",
+            fork_url=rpc_url,
+            reth_address=mock_reth.address,
+            ekubo_core_address=EKUBO_CORE_ADDRESS,
+            univ4_pool_manager_address=v4_manager.address,
+            minipools=(),
+            univ4_fee=20_500,
+            univ4_tick_spacing=205,
+            univ4_amount_specified=250_000_000_000_000_000,
+            univ4_sqrt_price_limit_x96="4295128740",
+            fund_reth_collateral_wei=0,
+            bribe_wei=0,
+            competitor_gas=245_244,
+        )
+        assert report_real["real_state_only"] is True
+        assert report_real["synthetic_backrun_collateral_wei"] == "0"
+        assert report_real["execution"]["reth_burned_wei"] == "250000000000000000"
+        assert report_real["execution"]["zero_wei_residual"] is True
+        assert report_real["comparison"]["invariants_passed"] is True
+        _assert_no_floats(report_real)
     finally:
         if proc.poll() is None:
             proc.terminate()

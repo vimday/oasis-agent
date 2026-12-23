@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
-"""Head-to-head Cancun Anvil Mainnet-Fork replay harness for OasisAtomicRethBurnExecutor.
+"""Head-to-head Cancun/Osaka Anvil Mainnet-Fork replay harness for OasisAtomicRethBurnExecutor.
 
-Deploys compiled `OasisAtomicRethBurnExecutor` onto a loopback Cancun Anvil Ethereum Mainnet fork
-pinned to a real mainnet block (default `26676074`, exact parent of real mainnet `ekubo_only` tx
-`0x582d7584...`, where 3 minipools distributed ~0.021285 ETH and burned ~0.018067 rETH in 309,660
-gas), leaves the executor with **ZERO ETH (`0 wei`) AND ZERO rETH (`0 wei`) INVENTORY**, and
-executes `executeAtomicBurnEkubo` with an optimal filtered EIP-2930 Access List against REAL
-Ethereum Mainnet Ekubo Core + REAL Rocket Pool `rETH` + REAL minipool bytecode.
+Deploys compiled `OasisAtomicRethBurnExecutor` onto a loopback Anvil Ethereum Mainnet fork pinned
+to a real mainnet block, leaves the executor with **ZERO ETH (`0 wei`) AND ZERO rETH (`0 wei`)
+INVENTORY**, and executes either:
+
+- `--venue ekubo` (`executeAtomicBurnEkubo`, default): pinned to block `26676074` (parent of real
+  mainnet `ekubo_only` tx `0x582d7584...`, 3 minipools, `309,660` gas benchmark) against REAL
+  Ethereum Mainnet Ekubo Core + REAL Rocket Pool `rETH` + REAL minipools.
+- `--venue univ4` (`executeAtomicBurnUniV4`): e.g. pinned to block `26688871` (parent of real
+  mainnet pure-Uniswap-v4 tx `0x87fdeb79...`, `245,244` gas benchmark) against REAL Ethereum
+  Mainnet Uniswap v4 `PoolManager` + REAL Rocket Pool `rETH`, with optional loopback-only
+  `--fund-reth-collateral-wei` to model an exact same-block backrun deposit arrival (honestly
+  recorded as `real_state_only: false` and `synthetic_backrun_collateral_wei: "<wei>"`).
 
 Uses ONLY ephemeral runtime-generated local test keys (`Account.create()`), never reads `.env`,
 binds Anvil strictly to `127.0.0.1`, never broadcasts on any external network, verifies
-`TokensBurned` + Ekubo anonymous `log0` swap events, `0 wei` residual, and strictly positive net
-ETH profit starting from `0 wei` balance, and writes a deterministic JSON report
-(`schema: "oasis.atomic-reth-burn-fork-replay.v1"`) with `report_sha256`,
-`execution_eligible: false`, and `release_permitted: false`.
+`TokensBurned` + venue swap logs (`log0` for Ekubo or `Swap(bytes32 indexed id, ...)` for UniV4),
+`0 wei` residual, and strictly positive net ETH profit starting from `0 wei` balance, and writes
+a deterministic JSON report (`schema: "oasis.atomic-reth-burn-fork-replay.v1"`) with
+`report_sha256`, `execution_eligible: false`, and `release_permitted: false`.
 """
 
 import argparse
@@ -29,7 +35,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from eth_abi.abi import decode
+from eth_abi.abi import decode, encode
 from eth_account import Account
 from eth_hash.auto import keccak
 from web3 import Web3
@@ -43,8 +49,18 @@ _ETHEREUM_CHAIN_ID = 1
 _MAX_MINIPOOLS = 8
 _MAX_UINT96 = (1 << 96) - 1
 _MAX_INT128 = (1 << 127) - 1
+_MIN_INT128 = -(1 << 127)
 _MAX_UINT32 = (1 << 32) - 1
+_MIN_INT256 = -(1 << 255)
+_MAX_INT256 = (1 << 255) - 1
 _ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
+
+_SUPPORTED_VENUES: tuple[str, ...] = ("ekubo", "univ4")
+_DEFAULT_VENUE: Literal["ekubo", "univ4"] = "ekubo"
+_UNIV4_MAX_LP_FEE = 1_000_000
+_UNIV4_MAX_TICK_SPACING = 32_767
+_UNIV4_MIN_SQRT_PRICE = 4_295_128_739
+_UNIV4_MAX_SQRT_PRICE = 1_461_446_703_485_210_103_287_273_052_203_988_822_378_723_970_342
 
 _DEFAULT_DOCKER_IMAGE = "ghcr.io/foundry-rs/foundry:latest"
 _DEFAULT_HARDFORK = "osaka"
@@ -61,6 +77,10 @@ _DEFAULT_MINIPOOLS = (
 _DEFAULT_ETH_SWAP_IN_WEI = 20_970_089_299_116_378
 _DEFAULT_SQRT_RATIO_LIMIT = "0x00000000400065a8177fae27"
 _DEFAULT_EKUBO_POOL_CONFIG = "0x00000000000000000000000000000000000000000020c49ba5e353f7800003e8"
+_DEFAULT_UNIV4_FEE = 20_500
+_DEFAULT_UNIV4_TICK_SPACING = 205
+_DEFAULT_UNIV4_AMOUNT_SPECIFIED = -871_200_000_000_000_000
+_DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96 = "4295128740"
 _DEFAULT_BRIBE_WEI = 100_000_000_000_000
 _DEFAULT_COMPETITOR_GAS = 309_660
 _DEFAULT_STARTUP_TIMEOUT_S = 45
@@ -70,8 +90,12 @@ ROCKET_TOKEN_RETH_ADDRESS = "0xae78736cd615f374d3085123a210448e74fc6393"
 EKUBO_CORE_ADDRESS = "0x00000000000014aa86c5d3c41765bb24e11bd701"
 UNIV4_POOL_MANAGER_ADDRESS = "0x000000000004444c5dc75cb358380d2e3de08a90"
 EKUBO_ETH_RETH_POOL_ID = "0x964a1828ae0e55c939c302b3647a65d77f93f950f14723c0ddbc9e7479758116"
+UNIV4_ETH_RETH_POOL_ID = "0xc1acf514a3d683d0ea55067995c26db8a8f1b87cb110bb24c1e30d3cd8387741"
 EKUBO_MIN_SWAP_LOG_BYTES = 84
 TOKENS_BURNED_TOPIC0 = "0x" + keccak(b"TokensBurned(address,uint256,uint256,uint256)").hex()
+UNIV4_SWAP_TOPIC0 = (
+    "0x" + keccak(b"Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)").hex()
+)
 
 # Minimal rETH ABI for balance verification on the local fork.
 _RETH_MINIMAL_ABI: list[dict[str, Any]] = [
@@ -195,17 +219,67 @@ def parse_pool_config(raw: str) -> bytes:
     return config_bytes
 
 
+def parse_sqrt_price_limit_x96(raw: str | int) -> int:
+    """Parse Uniswap v4 `uint160 sqrtPriceLimitX96` strictly within (MIN, MAX) bounds."""
+    if isinstance(raw, bool):
+        raise ValueError("univ4_sqrt_price_limit_x96 must be an integer or hex string, not bool")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            raise ValueError("univ4_sqrt_price_limit_x96 must be non-empty")
+        try:
+            value = int(cleaned, 16) if cleaned.lower().startswith("0x") else int(cleaned, 10)
+        except ValueError as exc:
+            raise ValueError(f"invalid univ4_sqrt_price_limit_x96: {raw!r}") from exc
+    else:
+        raise ValueError("univ4_sqrt_price_limit_x96 must be an integer or hex string")
+    return _require_int(
+        value,
+        "univ4_sqrt_price_limit_x96",
+        min_value=_UNIV4_MIN_SQRT_PRICE + 1,
+        max_value=_UNIV4_MAX_SQRT_PRICE - 1,
+    )
+
+
+def derive_univ4_pool_id(*, reth_address: str, fee: int, tick_spacing: int) -> str:
+    """Derive canonical v4-core `PoolId` = keccak256(abi.encode(0, rETH, fee, tickSpacing, 0))."""
+    reth_norm = normalize_address(reth_address)
+    if reth_norm == _ZERO_ADDRESS:
+        raise ValueError("reth_address must not be the zero address")
+    _require_int(fee, "univ4_fee", min_value=0, max_value=_UNIV4_MAX_LP_FEE)
+    _require_int(tick_spacing, "univ4_tick_spacing", min_value=1, max_value=_UNIV4_MAX_TICK_SPACING)
+    encoded = encode(
+        ["address", "address", "uint24", "int24", "address"],
+        [
+            _ZERO_ADDRESS,
+            Web3.to_checksum_address(reth_norm),
+            fee,
+            tick_spacing,
+            _ZERO_ADDRESS,
+        ],
+    )
+    return "0x" + keccak(encoded).hex()
+
+
 def validate_replay_params(
     *,
+    venue: str = _DEFAULT_VENUE,
     anvil_backend: str,
     hardfork: str = _DEFAULT_HARDFORK,
     fork_url: str,
     fork_block: int,
     minipools: tuple[str, ...],
-    eth_swap_in_wei: int,
-    sqrt_ratio_limit: str | int,
-    pool_config: str,
-    skip_ahead: int,
+    eth_swap_in_wei: int = _DEFAULT_ETH_SWAP_IN_WEI,
+    sqrt_ratio_limit: str | int = _DEFAULT_SQRT_RATIO_LIMIT,
+    pool_config: str = _DEFAULT_EKUBO_POOL_CONFIG,
+    skip_ahead: int = 0,
+    univ4_fee: int = _DEFAULT_UNIV4_FEE,
+    univ4_tick_spacing: int = _DEFAULT_UNIV4_TICK_SPACING,
+    univ4_amount_specified: int = _DEFAULT_UNIV4_AMOUNT_SPECIFIED,
+    univ4_sqrt_price_limit_x96: str | int = _DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96,
+    fund_reth_collateral_wei: int = 0,
     min_reth_out_wei: int,
     bribe_wei: int,
     min_net_eth_wei: int,
@@ -213,6 +287,8 @@ def validate_replay_params(
     startup_timeout_s: int,
 ) -> dict[str, Any]:
     """Validate every CLI / replay parameter strictly BEFORE checking local binaries."""
+    if venue not in _SUPPORTED_VENUES:
+        raise ValueError(f"unsupported venue: {venue!r}; expected one of {_SUPPORTED_VENUES}")
     if anvil_backend not in ("local", "docker"):
         raise ValueError(
             f"unsupported anvil backend: {anvil_backend!r}; expected 'local' or 'docker'"
@@ -231,16 +307,44 @@ def validate_replay_params(
         if addr == _ZERO_ADDRESS:
             raise ValueError("minipools list must not contain the zero address")
         normalized_minipools.append(addr)
-    _require_int(eth_swap_in_wei, "eth_swap_in_wei", min_value=1, max_value=_MAX_INT128)
-    parsed_sqrt_limit = parse_sqrt_ratio_limit(sqrt_ratio_limit)
-    parsed_pool_config = parse_pool_config(pool_config)
-    _require_int(skip_ahead, "skip_ahead", min_value=0, max_value=_MAX_UINT32)
+
+    _require_int(fund_reth_collateral_wei, "fund_reth_collateral_wei", min_value=0)
     _require_int(min_reth_out_wei, "min_reth_out_wei", min_value=0)
     _require_int(bribe_wei, "bribe_wei", min_value=0)
     _require_int(min_net_eth_wei, "min_net_eth_wei", min_value=1)
     _require_int(competitor_gas, "competitor_gas", min_value=1)
     _require_int(startup_timeout_s, "startup_timeout_s", min_value=1)
+
+    parsed_sqrt_limit = 0
+    parsed_pool_config = b""
+    parsed_univ4_sqrt_limit = 0
+    if venue == "ekubo":
+        _require_int(eth_swap_in_wei, "eth_swap_in_wei", min_value=1, max_value=_MAX_INT128)
+        parsed_sqrt_limit = parse_sqrt_ratio_limit(sqrt_ratio_limit)
+        parsed_pool_config = parse_pool_config(pool_config)
+        _require_int(skip_ahead, "skip_ahead", min_value=0, max_value=_MAX_UINT32)
+    else:
+        _require_int(univ4_fee, "univ4_fee", min_value=0, max_value=_UNIV4_MAX_LP_FEE)
+        _require_int(
+            univ4_tick_spacing,
+            "univ4_tick_spacing",
+            min_value=1,
+            max_value=_UNIV4_MAX_TICK_SPACING,
+        )
+        if isinstance(univ4_amount_specified, bool) or not isinstance(univ4_amount_specified, int):
+            raise ValueError("univ4_amount_specified must be a signed integer")
+        if (
+            univ4_amount_specified == 0
+            or univ4_amount_specified <= _MIN_INT256
+            or univ4_amount_specified > _MAX_INT256
+        ):
+            raise ValueError(
+                "univ4_amount_specified must be a non-zero int256 strictly greater than int256.min"
+            )
+        parsed_univ4_sqrt_limit = parse_sqrt_price_limit_x96(univ4_sqrt_price_limit_x96)
+
     return {
+        "venue": venue,
         "anvil_backend": anvil_backend,
         "hardfork": hardfork,
         "fork_url": safe_fork_url,
@@ -250,6 +354,11 @@ def validate_replay_params(
         "sqrt_ratio_limit": parsed_sqrt_limit,
         "pool_config": parsed_pool_config,
         "skip_ahead": skip_ahead,
+        "univ4_fee": univ4_fee,
+        "univ4_tick_spacing": univ4_tick_spacing,
+        "univ4_amount_specified": univ4_amount_specified,
+        "univ4_sqrt_price_limit_x96": parsed_univ4_sqrt_limit,
+        "fund_reth_collateral_wei": fund_reth_collateral_wei,
         "min_reth_out_wei": min_reth_out_wei,
         "bribe_wei": bribe_wei,
         "min_net_eth_wei": min_net_eth_wei,
@@ -479,8 +588,111 @@ def extract_ekubo_swap_event(
     return None
 
 
+def _check_signed_abi_word(word: bytes, *, byte_width: int, name: str) -> None:
+    """Verify canonical two's-complement sign extension in a 32-byte ABI word."""
+    pad_len = 32 - byte_width
+    sign_bit = word[pad_len] & 0x80
+    expected_pad = (b"\xff" if sign_bit else b"\x00") * pad_len
+    if word[:pad_len] != expected_pad:
+        raise ValueError(f"non-canonical signed ABI padding in {name}")
+
+
+def _check_unsigned_abi_word(word: bytes, *, byte_width: int, name: str) -> None:
+    """Verify canonical zero padding in a 32-byte unsigned ABI word."""
+    pad_len = 32 - byte_width
+    if word[:pad_len] != b"\x00" * pad_len:
+        raise ValueError(f"non-canonical unsigned ABI padding in {name}")
+
+
+def extract_univ4_swap_event(
+    logs: list[Any],
+    *,
+    expected_pool_manager_address: str,
+    expected_pool_id: str,
+    expected_sender: str,
+) -> dict[str, Any] | None:
+    """Decode canonical Uniswap v4 `PoolManager.Swap` log with strict topic and word validation."""
+    target_mgr = normalize_address(expected_pool_manager_address)
+    target_pool_id = expected_pool_id.lower()
+    target_sender = normalize_address(expected_sender)
+    for entry in logs:
+        addr = normalize_address(str(entry["address"]))
+        topics = entry.get("topics") or []
+        if addr != target_mgr or len(topics) != 3:
+            continue
+        topic0 = topics[0]
+        topic0_hex = topic0.lower() if isinstance(topic0, str) else ("0x" + bytes(topic0).hex())
+        if topic0_hex != UNIV4_SWAP_TOPIC0:
+            continue
+        topic1 = topics[1]
+        pool_id_bytes = (
+            bytes.fromhex(topic1.removeprefix("0x")) if isinstance(topic1, str) else bytes(topic1)
+        )
+        if len(pool_id_bytes) != 32:
+            raise ValueError("malformed indexed poolId topic in UniV4 Swap log")
+        pool_id = "0x" + pool_id_bytes.hex()
+        if pool_id != target_pool_id:
+            continue
+        topic2 = topics[2]
+        sender_bytes = (
+            bytes.fromhex(topic2.removeprefix("0x")) if isinstance(topic2, str) else bytes(topic2)
+        )
+        if len(sender_bytes) != 32 or sender_bytes[:12] != b"\x00" * 12:
+            raise ValueError("malformed indexed sender topic in UniV4 Swap log")
+        sender = "0x" + sender_bytes[12:].hex()
+        if sender != target_sender:
+            continue
+        raw_data = entry.get("data", b"")
+        data_bytes = (
+            bytes.fromhex(raw_data.removeprefix("0x"))
+            if isinstance(raw_data, str)
+            else bytes(raw_data)
+        )
+        if len(data_bytes) != 192:
+            raise ValueError(f"unexpected UniV4 Swap data length: {len(data_bytes)}")
+
+        _check_signed_abi_word(data_bytes[0:32], byte_width=16, name="amount0")
+        _check_signed_abi_word(data_bytes[32:64], byte_width=16, name="amount1")
+        _check_unsigned_abi_word(data_bytes[64:96], byte_width=20, name="sqrtPriceX96")
+        _check_unsigned_abi_word(data_bytes[96:128], byte_width=16, name="liquidity")
+        _check_signed_abi_word(data_bytes[128:160], byte_width=3, name="tick")
+        _check_unsigned_abi_word(data_bytes[160:192], byte_width=3, name="fee")
+
+        amount0, amount1, sqrt_price_x96, liquidity, tick, fee = decode(
+            ["int128", "int128", "uint160", "uint128", "int24", "uint24"],
+            data_bytes,
+        )
+        amount0_i = int(amount0)
+        amount1_i = int(amount1)
+        sqrt_price_i = int(sqrt_price_x96)
+        liquidity_i = int(liquidity)
+        tick_i = int(tick)
+        fee_i = int(fee)
+        if not (
+            _MIN_INT128 <= amount0_i <= _MAX_INT128 and _MIN_INT128 <= amount1_i <= _MAX_INT128
+        ):
+            raise ValueError("UniV4 Swap deltas out of int128 bounds")
+        if not (_UNIV4_MIN_SQRT_PRICE <= sqrt_price_i <= _UNIV4_MAX_SQRT_PRICE):
+            raise ValueError(f"UniV4 Swap sqrtPriceX96 out of bounds: {sqrt_price_i}")
+        if fee_i > _UNIV4_MAX_LP_FEE:
+            raise ValueError(f"UniV4 Swap fee exceeds MAX_LP_FEE: {fee_i}")
+        return {
+            "pool_id": pool_id,
+            "sender": sender,
+            "amount0": amount0_i,
+            "amount1": amount1_i,
+            "sqrt_price_x96": sqrt_price_i,
+            "liquidity": liquidity_i,
+            "tick": tick_i,
+            "fee": fee_i,
+            "pool_id_matches": True,
+        }
+    return None
+
+
 def compute_atomic_execution_accounting(
     *,
+    venue: Literal["ekubo", "univ4"] = _DEFAULT_VENUE,
     tx_hash: str,
     status: int,
     gas_used: int,
@@ -497,11 +709,14 @@ def compute_atomic_execution_accounting(
     coinbase_eth_before_wei: int,
     coinbase_eth_after_wei: int,
     tokens_burned_event: dict[str, int] | None,
-    ekubo_swap_event: dict[str, Any] | None,
+    ekubo_swap_event: dict[str, Any] | None = None,
+    univ4_swap_event: dict[str, Any] | None = None,
     access_list_entries: int = 0,
     access_list_storage_keys: int = 0,
 ) -> dict[str, Any]:
-    """Compute strict integer accounting and zero-inventory invariants for atomic Ekubo burn."""
+    """Compute strict integer accounting and zero-inventory invariants for atomic burn."""
+    if venue not in _SUPPORTED_VENUES:
+        raise ValueError(f"unsupported venue: {venue!r}")
     _require_int(status, "status", min_value=0)
     _require_int(gas_used, "gas_used", min_value=1)
     _require_int(effective_gas_price_wei, "effective_gas_price_wei", min_value=0)
@@ -529,18 +744,27 @@ def compute_atomic_execution_accounting(
 
     eth_owed_wei = 0
     reth_swapped_wei = 0
-    ekubo_deltas_valid = False
-    if ekubo_swap_event is not None:
-        delta0 = int(ekubo_swap_event["delta0"])
-        delta1 = int(ekubo_swap_event["delta1"])
-        if delta0 > 0 and delta1 < 0:
-            eth_owed_wei = delta0
-            reth_swapped_wei = -delta1
-            ekubo_deltas_valid = True
+    swap_deltas_valid = False
+    if venue == "ekubo":
+        if ekubo_swap_event is not None:
+            delta0 = int(ekubo_swap_event["delta0"])
+            delta1 = int(ekubo_swap_event["delta1"])
+            if delta0 > 0 and delta1 < 0:
+                eth_owed_wei = delta0
+                reth_swapped_wei = -delta1
+                swap_deltas_valid = True
+    else:
+        if univ4_swap_event is not None and bool(univ4_swap_event.get("pool_id_matches")):
+            amount0 = int(univ4_swap_event["amount0"])
+            amount1 = int(univ4_swap_event["amount1"])
+            if amount0 < 0 and amount1 > 0:
+                eth_owed_wei = -amount0
+                reth_swapped_wei = amount1
+                swap_deltas_valid = True
 
     log_eth_residual_wei = 0
     log_reth_residual_wei = 0
-    if tokens_burned_event is not None and ekubo_deltas_valid:
+    if tokens_burned_event is not None and swap_deltas_valid:
         log_eth_residual_wei = (eth_redeemed_wei - eth_owed_wei - bribe_wei) - eth_profit_wei
         log_reth_residual_wei = reth_burned_wei - reth_swapped_wei
 
@@ -555,11 +779,12 @@ def compute_atomic_execution_accounting(
         and log_reth_residual_wei == 0
         and zero_reth_residual
         and tokens_burned_event is not None
-        and ekubo_deltas_valid
+        and swap_deltas_valid
     )
 
-    return {
-        "path": "executeAtomicBurnEkubo",
+    result: dict[str, Any] = {
+        "venue": venue,
+        "path": "executeAtomicBurnEkubo" if venue == "ekubo" else "executeAtomicBurnUniV4",
         "tx_hash": tx_hash.lower(),
         "status": status,
         "gas_used": gas_used,
@@ -590,15 +815,35 @@ def compute_atomic_execution_accounting(
         "positive_net_eth_profit": eth_profit_wei > 0,
         "zero_wei_residual": zero_wei_residual,
         "tokens_burned_event_verified": tokens_burned_event is not None,
-        "ekubo_swap_event_verified": ekubo_deltas_valid,
-        "ekubo_pool_id": ekubo_swap_event["pool_id"] if ekubo_swap_event is not None else None,
+        "swap_event_verified": swap_deltas_valid,
         "access_list_entries": access_list_entries,
         "access_list_storage_keys": access_list_storage_keys,
     }
+    if venue == "ekubo":
+        result["ekubo_swap_event_verified"] = swap_deltas_valid
+        result["ekubo_pool_id"] = (
+            ekubo_swap_event["pool_id"] if ekubo_swap_event is not None else None
+        )
+    else:
+        result["univ4_swap_event_verified"] = swap_deltas_valid
+        result["univ4_pool_id"] = (
+            univ4_swap_event["pool_id"] if univ4_swap_event is not None else None
+        )
+        result["univ4_post_sqrt_price_x96"] = (
+            str(univ4_swap_event["sqrt_price_x96"]) if univ4_swap_event is not None else None
+        )
+        result["univ4_post_tick"] = (
+            int(univ4_swap_event["tick"]) if univ4_swap_event is not None else None
+        )
+        result["univ4_swap_fee"] = (
+            int(univ4_swap_event["fee"]) if univ4_swap_event is not None else None
+        )
+    return result
 
 
 def assemble_atomic_replay_report(
     *,
+    venue: Literal["ekubo", "univ4"] = _DEFAULT_VENUE,
     anvil_backend: Literal["local", "docker"],
     hardfork: str = _DEFAULT_HARDFORK,
     fork_url: str,
@@ -611,12 +856,19 @@ def assemble_atomic_replay_report(
     reth_address: str,
     reth_code_sha256: str,
     univ4_pool_manager_address: str,
+    univ4_code_sha256: str = "",
     executor_address: str,
     minipools: tuple[str, ...],
-    pool_config_hex: str,
-    sqrt_ratio_limit: int,
-    eth_swap_in_wei: int,
-    skip_ahead: int,
+    pool_config_hex: str = _DEFAULT_EKUBO_POOL_CONFIG,
+    sqrt_ratio_limit: int = 0,
+    eth_swap_in_wei: int = 0,
+    skip_ahead: int = 0,
+    univ4_fee: int = _DEFAULT_UNIV4_FEE,
+    univ4_tick_spacing: int = _DEFAULT_UNIV4_TICK_SPACING,
+    univ4_amount_specified: int = _DEFAULT_UNIV4_AMOUNT_SPECIFIED,
+    univ4_sqrt_price_limit_x96: int = int(_DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96),
+    univ4_pool_id: str | None = None,
+    synthetic_backrun_collateral_wei: int = 0,
     min_reth_out_wei: int,
     bribe_wei: int,
     min_net_eth_wei: int,
@@ -625,8 +877,21 @@ def assemble_atomic_replay_report(
     retrieved_at: str | None = None,
 ) -> dict[str, Any]:
     """Assemble deterministic `oasis.atomic-reth-burn-fork-replay.v1` report with SHA-256 hash."""
+    if venue not in _SUPPORTED_VENUES:
+        raise ValueError(f"unsupported venue: {venue!r}")
+    _require_int(
+        synthetic_backrun_collateral_wei,
+        "synthetic_backrun_collateral_wei",
+        min_value=0,
+    )
+    real_state_only = synthetic_backrun_collateral_wei == 0
     gas_used = int(execution["gas_used"])
     delta_vs_competitor_gas = int(execution["delta_vs_competitor_gas"])
+    swap_ok = bool(
+        execution.get("ekubo_swap_event_verified")
+        if venue == "ekubo"
+        else execution.get("univ4_swap_event_verified")
+    )
     invariants_ok = bool(
         execution["status"] == 1
         and execution["zero_inventory_start"]
@@ -634,30 +899,12 @@ def assemble_atomic_replay_report(
         and execution["positive_net_eth_profit"]
         and execution["zero_wei_residual"]
         and execution["tokens_burned_event_verified"]
-        and execution["ekubo_swap_event_verified"]
+        and swap_ok
     )
-    report: dict[str, Any] = {
-        "schema": _SCHEMA,
-        "execution_eligible": False,
-        "release_permitted": False,
-        "retrieved_at": retrieved_at or datetime.now(UTC).isoformat(),
-        "chain_id": _ETHEREUM_CHAIN_ID,
-        "hardfork": hardfork,
-        "anvil_backend": anvil_backend,
-        "fork_provenance": {
-            "fork_url": redact_url_for_log(fork_url),
-            "fork_block_number": fork_block_number,
-            "fork_block_hash": fork_block_hash.lower(),
-            "fork_block_timestamp": fork_block_timestamp,
-            "fork_base_fee_wei": str(fork_base_fee_wei),
-            "ekubo_core_address": normalize_address(ekubo_core_address),
-            "ekubo_code_sha256": ekubo_code_sha256,
-            "reth_address": normalize_address(reth_address),
-            "reth_code_sha256": reth_code_sha256,
-            "univ4_pool_manager_address": normalize_address(univ4_pool_manager_address),
-            "executor_address": normalize_address(executor_address),
-        },
-        "replay_inputs": {
+    replay_inputs: dict[str, Any]
+    if venue == "ekubo":
+        replay_inputs = {
+            "venue": "ekubo",
             "minipools": list(minipools),
             "minipool_count": len(minipools),
             "pool_config": pool_config_hex.lower(),
@@ -668,7 +915,53 @@ def assemble_atomic_replay_report(
             "bribe_wei": str(bribe_wei),
             "min_net_eth_wei": str(min_net_eth_wei),
             "competitor_gas": competitor_gas,
+            "fund_reth_collateral_wei": str(synthetic_backrun_collateral_wei),
+        }
+    else:
+        replay_inputs = {
+            "venue": "univ4",
+            "minipools": list(minipools),
+            "minipool_count": len(minipools),
+            "univ4_fee": univ4_fee,
+            "univ4_tick_spacing": univ4_tick_spacing,
+            "univ4_amount_specified": str(univ4_amount_specified),
+            "univ4_sqrt_price_limit_x96": str(univ4_sqrt_price_limit_x96),
+            "univ4_pool_id": univ4_pool_id.lower() if univ4_pool_id is not None else None,
+            "min_reth_out_wei": str(min_reth_out_wei),
+            "bribe_wei": str(bribe_wei),
+            "min_net_eth_wei": str(min_net_eth_wei),
+            "competitor_gas": competitor_gas,
+            "fund_reth_collateral_wei": str(synthetic_backrun_collateral_wei),
+        }
+
+    report: dict[str, Any] = {
+        "schema": _SCHEMA,
+        "venue": venue,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "real_state_only": real_state_only,
+        "synthetic_backrun_collateral_wei": str(synthetic_backrun_collateral_wei),
+        "retrieved_at": retrieved_at or datetime.now(UTC).isoformat(),
+        "chain_id": _ETHEREUM_CHAIN_ID,
+        "hardfork": hardfork,
+        "anvil_backend": anvil_backend,
+        "fork_provenance": {
+            "fork_url": redact_url_for_log(fork_url),
+            "fork_block_number": fork_block_number,
+            "fork_block_hash": fork_block_hash.lower(),
+            "fork_block_timestamp": fork_block_timestamp,
+            "fork_base_fee_wei": str(fork_base_fee_wei),
+            "real_state_only": real_state_only,
+            "synthetic_backrun_collateral_wei": str(synthetic_backrun_collateral_wei),
+            "ekubo_core_address": normalize_address(ekubo_core_address),
+            "ekubo_code_sha256": ekubo_code_sha256,
+            "reth_address": normalize_address(reth_address),
+            "reth_code_sha256": reth_code_sha256,
+            "univ4_pool_manager_address": normalize_address(univ4_pool_manager_address),
+            "univ4_code_sha256": univ4_code_sha256,
+            "executor_address": normalize_address(executor_address),
         },
+        "replay_inputs": replay_inputs,
         "execution": execution,
         "comparison": {
             "competitor_gas": competitor_gas,
@@ -833,9 +1126,20 @@ def _build_optimal_access_list(
     )
 
 
+def _assert_loopback_w3_provider(w3: Web3) -> None:
+    """Fail closed unless `w3` connects strictly to a local loopback Anvil RPC."""
+    endpoint = str(getattr(w3.provider, "endpoint_uri", "") or "").strip()
+    if not (endpoint.startswith("http://127.0.0.1:") or endpoint.startswith("http://localhost:")):
+        raise ValueError(
+            "synthetic collateral funding via anvil_setBalance is permitted ONLY on a local "
+            "loopback Anvil RPC (127.0.0.1 / localhost)"
+        )
+
+
 def run_atomic_fork_replay_on_w3(
     w3: Web3,
     *,
+    venue: Literal["ekubo", "univ4"] = _DEFAULT_VENUE,
     anvil_backend: Literal["local", "docker"],
     hardfork: str = _DEFAULT_HARDFORK,
     fork_url: str,
@@ -848,17 +1152,23 @@ def run_atomic_fork_replay_on_w3(
     sqrt_ratio_limit: str | int = _DEFAULT_SQRT_RATIO_LIMIT,
     eth_swap_in_wei: int = _DEFAULT_ETH_SWAP_IN_WEI,
     skip_ahead: int = 0,
+    univ4_fee: int = _DEFAULT_UNIV4_FEE,
+    univ4_tick_spacing: int = _DEFAULT_UNIV4_TICK_SPACING,
+    univ4_amount_specified: int = _DEFAULT_UNIV4_AMOUNT_SPECIFIED,
+    univ4_sqrt_price_limit_x96: str | int = _DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96,
+    fund_reth_collateral_wei: int = 0,
     min_reth_out_wei: int = 1,
     bribe_wei: int = _DEFAULT_BRIBE_WEI,
     min_net_eth_wei: int = 1,
     competitor_gas: int = _DEFAULT_COMPETITOR_GAS,
     use_access_list: bool = True,
 ) -> dict[str, Any]:
-    """Run zero-inventory pure-atomic Ekubo replay against a running Anvil fork."""
+    """Run zero-inventory pure-atomic Ekubo or UniV4 replay against a running Anvil fork."""
     resolved_minipools = (
         parse_minipools_arg(_DEFAULT_MINIPOOLS) if minipools is None else tuple(minipools)
     )
     validated = validate_replay_params(
+        venue=venue,
         anvil_backend=anvil_backend,
         hardfork=hardfork,
         fork_url=fork_url,
@@ -868,12 +1178,18 @@ def run_atomic_fork_replay_on_w3(
         sqrt_ratio_limit=sqrt_ratio_limit,
         pool_config=pool_config,
         skip_ahead=skip_ahead,
+        univ4_fee=univ4_fee,
+        univ4_tick_spacing=univ4_tick_spacing,
+        univ4_amount_specified=univ4_amount_specified,
+        univ4_sqrt_price_limit_x96=univ4_sqrt_price_limit_x96,
+        fund_reth_collateral_wei=fund_reth_collateral_wei,
         min_reth_out_wei=min_reth_out_wei,
         bribe_wei=bribe_wei,
         min_net_eth_wei=min_net_eth_wei,
         competitor_gas=competitor_gas,
         startup_timeout_s=1,
     )
+    resolved_venue: Literal["ekubo", "univ4"] = validated["venue"]
 
     chain_id = int(w3.eth.chain_id)
     if chain_id != _ETHEREUM_CHAIN_ID:
@@ -900,9 +1216,16 @@ def run_atomic_fork_replay_on_w3(
     reth_code_sha256 = sha256_hex(reth_code)
 
     ekubo_code = bytes(w3.eth.get_code(ekubo_cs))
-    if not ekubo_code:
+    if resolved_venue == "ekubo" and not ekubo_code:
         raise RuntimeError(f"Ekubo Core target {ekubo_cs} has empty runtime bytecode on fork")
-    ekubo_code_sha256 = sha256_hex(ekubo_code)
+    ekubo_code_sha256 = sha256_hex(ekubo_code) if ekubo_code else ""
+
+    univ4_code = bytes(w3.eth.get_code(univ4_cs))
+    if resolved_venue == "univ4" and not univ4_code:
+        raise RuntimeError(
+            f"Uniswap v4 PoolManager target {univ4_cs} has empty runtime bytecode on fork"
+        )
+    univ4_code_sha256 = sha256_hex(univ4_code) if univ4_code else ""
 
     resolved_artifacts = (
         artifacts_dir if artifacts_dir.is_absolute() else _REPO_ROOT / artifacts_dir
@@ -929,6 +1252,15 @@ def run_atomic_fork_replay_on_w3(
     coinbase_cs = Web3.to_checksum_address(coinbase_acct.address)
     _rpc_request(w3, "anvil_setCoinbase", [coinbase_cs])
     _rpc_request(w3, "anvil_setBalance", [coinbase_cs, hex(10 * 10**18)])
+
+    synthetic_collateral_wei = int(validated["fund_reth_collateral_wei"])
+    if synthetic_collateral_wei > 0:
+        _assert_loopback_w3_provider(w3)
+        reth_eth_before = int(w3.eth.get_balance(reth_cs))
+        target_reth_eth = reth_eth_before + synthetic_collateral_wei
+        _rpc_request(w3, "anvil_setBalance", [reth_cs, hex(target_reth_eth)])
+        if int(w3.eth.get_balance(reth_cs)) != target_reth_eth:
+            raise RuntimeError("anvil_setBalance failed to seed synthetic rETH collateral")
 
     executor = _deploy_atomic_executor(
         w3,
@@ -964,18 +1296,44 @@ def run_atomic_fork_replay_on_w3(
 
     latest_ts = int(w3.eth.get_block("latest")["timestamp"])
     deadline = latest_ts + 600
-    ekubo_params = (
-        deadline,
-        validated["pool_config"],
-        validated["sqrt_ratio_limit"],
-        validated["eth_swap_in_wei"],
-        validated["skip_ahead"],
-        validated["min_reth_out_wei"],
-        validated["bribe_wei"],
-        validated["min_net_eth_wei"],
-        checksum_minipools,
-    )
-    contract_fn = executor.functions.executeAtomicBurnEkubo(ekubo_params)
+    expected_univ4_pool_id: str | None = None
+    if resolved_venue == "ekubo":
+        ekubo_params = (
+            deadline,
+            validated["pool_config"],
+            validated["sqrt_ratio_limit"],
+            validated["eth_swap_in_wei"],
+            validated["skip_ahead"],
+            validated["min_reth_out_wei"],
+            validated["bribe_wei"],
+            validated["min_net_eth_wei"],
+            checksum_minipools,
+        )
+        contract_fn = executor.functions.executeAtomicBurnEkubo(ekubo_params)
+    else:
+        expected_univ4_pool_id = derive_univ4_pool_id(
+            reth_address=reth_cs,
+            fee=validated["univ4_fee"],
+            tick_spacing=validated["univ4_tick_spacing"],
+        )
+        pool_key = (
+            Web3.to_checksum_address(_ZERO_ADDRESS),
+            reth_cs,
+            validated["univ4_fee"],
+            validated["univ4_tick_spacing"],
+            Web3.to_checksum_address(_ZERO_ADDRESS),
+        )
+        univ4_params = (
+            deadline,
+            pool_key,
+            validated["univ4_amount_specified"],
+            validated["univ4_sqrt_price_limit_x96"],
+            validated["min_reth_out_wei"],
+            validated["bribe_wei"],
+            validated["min_net_eth_wei"],
+            checksum_minipools,
+        )
+        contract_fn = executor.functions.executeAtomicBurnUniV4(univ4_params)
 
     access_list: list[dict[str, Any]] = []
     if use_access_list:
@@ -1010,15 +1368,27 @@ def run_atomic_fork_replay_on_w3(
         expected_reth_address=reth_cs,
         expected_burner=executor.address,
     )
-    ekubo_swap_evt = extract_ekubo_swap_event(
-        logs,
-        expected_ekubo_address=ekubo_cs,
-        expected_sender=executor.address,
-    )
+    ekubo_swap_evt: dict[str, Any] | None = None
+    univ4_swap_evt: dict[str, Any] | None = None
+    if resolved_venue == "ekubo":
+        ekubo_swap_evt = extract_ekubo_swap_event(
+            logs,
+            expected_ekubo_address=ekubo_cs,
+            expected_sender=executor.address,
+        )
+    else:
+        assert expected_univ4_pool_id is not None
+        univ4_swap_evt = extract_univ4_swap_event(
+            logs,
+            expected_pool_manager_address=univ4_cs,
+            expected_pool_id=expected_univ4_pool_id,
+            expected_sender=executor.address,
+        )
     tx_hash_raw = receipt["transactionHash"]
     tx_hash_hex = tx_hash_raw if isinstance(tx_hash_raw, str) else ("0x" + bytes(tx_hash_raw).hex())
 
     execution = compute_atomic_execution_accounting(
+        venue=resolved_venue,
         tx_hash=tx_hash_hex,
         status=int(receipt["status"]),
         gas_used=int(receipt["gasUsed"]),
@@ -1036,11 +1406,13 @@ def run_atomic_fork_replay_on_w3(
         coinbase_eth_after_wei=cb_eth_after,
         tokens_burned_event=tokens_burned_evt,
         ekubo_swap_event=ekubo_swap_evt,
+        univ4_swap_event=univ4_swap_evt,
         access_list_entries=len(access_list),
         access_list_storage_keys=sum(len(e["storageKeys"]) for e in access_list),
     )
 
     return assemble_atomic_replay_report(
+        venue=resolved_venue,
         anvil_backend=anvil_backend,
         hardfork=validated["hardfork"],
         fork_url=validated["fork_url"],
@@ -1053,12 +1425,21 @@ def run_atomic_fork_replay_on_w3(
         reth_address=reth_cs,
         reth_code_sha256=reth_code_sha256,
         univ4_pool_manager_address=univ4_cs,
+        univ4_code_sha256=univ4_code_sha256,
         executor_address=executor.address,
         minipools=validated["minipools"],
-        pool_config_hex="0x" + validated["pool_config"].hex(),
+        pool_config_hex=("0x" + validated["pool_config"].hex())
+        if resolved_venue == "ekubo"
+        else _DEFAULT_EKUBO_POOL_CONFIG,
         sqrt_ratio_limit=validated["sqrt_ratio_limit"],
         eth_swap_in_wei=validated["eth_swap_in_wei"],
         skip_ahead=validated["skip_ahead"],
+        univ4_fee=validated["univ4_fee"],
+        univ4_tick_spacing=validated["univ4_tick_spacing"],
+        univ4_amount_specified=validated["univ4_amount_specified"],
+        univ4_sqrt_price_limit_x96=validated["univ4_sqrt_price_limit_x96"],
+        univ4_pool_id=expected_univ4_pool_id,
+        synthetic_backrun_collateral_wei=synthetic_collateral_wei,
         min_reth_out_wei=validated["min_reth_out_wei"],
         bribe_wei=validated["bribe_wei"],
         min_net_eth_wei=validated["min_net_eth_wei"],
@@ -1070,6 +1451,7 @@ def run_atomic_fork_replay_on_w3(
 def run_atomic_fork_replay(
     *,
     out_path: Path,
+    venue: str = _DEFAULT_VENUE,
     anvil_backend: str = "local",
     hardfork: str = _DEFAULT_HARDFORK,
     docker_image: str = _DEFAULT_DOCKER_IMAGE,
@@ -1080,6 +1462,11 @@ def run_atomic_fork_replay(
     sqrt_ratio_limit: str | int = _DEFAULT_SQRT_RATIO_LIMIT,
     pool_config: str = _DEFAULT_EKUBO_POOL_CONFIG,
     skip_ahead: int = 0,
+    univ4_fee: int = _DEFAULT_UNIV4_FEE,
+    univ4_tick_spacing: int = _DEFAULT_UNIV4_TICK_SPACING,
+    univ4_amount_specified: int = _DEFAULT_UNIV4_AMOUNT_SPECIFIED,
+    univ4_sqrt_price_limit_x96: str | int = _DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96,
+    fund_reth_collateral_wei: int = 0,
     min_reth_out_wei: int = 1,
     bribe_wei: int = _DEFAULT_BRIBE_WEI,
     min_net_eth_wei: int = 1,
@@ -1094,6 +1481,7 @@ def run_atomic_fork_replay(
     )
     # CRITICAL: Validate ALL arguments BEFORE checking local `anvil` / `docker` binaries.
     validated = validate_replay_params(
+        venue=venue,
         anvil_backend=anvil_backend,
         hardfork=hardfork,
         fork_url=fork_url,
@@ -1103,6 +1491,11 @@ def run_atomic_fork_replay(
         sqrt_ratio_limit=sqrt_ratio_limit,
         pool_config=pool_config,
         skip_ahead=skip_ahead,
+        univ4_fee=univ4_fee,
+        univ4_tick_spacing=univ4_tick_spacing,
+        univ4_amount_specified=univ4_amount_specified,
+        univ4_sqrt_price_limit_x96=univ4_sqrt_price_limit_x96,
+        fund_reth_collateral_wei=fund_reth_collateral_wei,
         min_reth_out_wei=min_reth_out_wei,
         bribe_wei=bribe_wei,
         min_net_eth_wei=min_net_eth_wei,
@@ -1110,6 +1503,7 @@ def run_atomic_fork_replay(
         startup_timeout_s=startup_timeout_s,
     )
     backend = resolve_anvil_backend(validated["anvil_backend"])
+    resolved_venue: Literal["ekubo", "univ4"] = validated["venue"]
 
     port = _find_free_port()
     rpc_url = f"http://127.0.0.1:{port}"
@@ -1139,15 +1533,27 @@ def run_atomic_fork_replay(
 
         report = run_atomic_fork_replay_on_w3(
             w3,
+            venue=resolved_venue,
             anvil_backend=backend,
             hardfork=validated["hardfork"],
             fork_url=validated["fork_url"],
             artifacts_dir=artifacts_dir,
             minipools=validated["minipools"],
-            pool_config="0x" + validated["pool_config"].hex(),
-            sqrt_ratio_limit=validated["sqrt_ratio_limit"],
+            pool_config=("0x" + validated["pool_config"].hex())
+            if resolved_venue == "ekubo"
+            else _DEFAULT_EKUBO_POOL_CONFIG,
+            sqrt_ratio_limit=validated["sqrt_ratio_limit"]
+            if resolved_venue == "ekubo"
+            else _DEFAULT_SQRT_RATIO_LIMIT,
             eth_swap_in_wei=validated["eth_swap_in_wei"],
             skip_ahead=validated["skip_ahead"],
+            univ4_fee=validated["univ4_fee"],
+            univ4_tick_spacing=validated["univ4_tick_spacing"],
+            univ4_amount_specified=validated["univ4_amount_specified"],
+            univ4_sqrt_price_limit_x96=validated["univ4_sqrt_price_limit_x96"]
+            if resolved_venue == "univ4"
+            else _DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96,
+            fund_reth_collateral_wei=validated["fund_reth_collateral_wei"],
             min_reth_out_wei=validated["min_reth_out_wei"],
             bribe_wei=validated["bribe_wei"],
             min_net_eth_wei=validated["min_net_eth_wei"],
@@ -1163,8 +1569,13 @@ def run_atomic_fork_replay(
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Build CLI argument parser for the atomic Ekubo rETH burn mainnet-fork replay harness."""
+    """Build CLI argument parser for the atomic Ekubo / UniV4 rETH burn fork replay harness."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--venue",
+        choices=_SUPPORTED_VENUES,
+        default=_DEFAULT_VENUE,
+    )
     parser.add_argument(
         "--anvil-backend",
         choices=("local", "docker"),
@@ -1183,6 +1594,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sqrt-ratio-limit", type=str, default=_DEFAULT_SQRT_RATIO_LIMIT)
     parser.add_argument("--pool-config", type=str, default=_DEFAULT_EKUBO_POOL_CONFIG)
     parser.add_argument("--skip-ahead", type=int, default=0)
+    parser.add_argument("--univ4-fee", type=int, default=_DEFAULT_UNIV4_FEE)
+    parser.add_argument("--univ4-tick-spacing", type=int, default=_DEFAULT_UNIV4_TICK_SPACING)
+    parser.add_argument(
+        "--univ4-amount-specified",
+        type=int,
+        default=_DEFAULT_UNIV4_AMOUNT_SPECIFIED,
+    )
+    parser.add_argument(
+        "--univ4-sqrt-price-limit-x96",
+        type=str,
+        default=_DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96,
+    )
+    parser.add_argument("--fund-reth-collateral-wei", type=int, default=0)
     parser.add_argument("--min-reth-out-wei", type=int, default=1)
     parser.add_argument("--bribe-wei", type=int, default=_DEFAULT_BRIBE_WEI)
     parser.add_argument("--min-net-eth-wei", type=int, default=1)
@@ -1201,6 +1625,7 @@ def main(argv: list[str] | None = None) -> int:
     out_path = args.out if args.out.is_absolute() else _REPO_ROOT / args.out
     report = run_atomic_fork_replay(
         out_path=out_path,
+        venue=args.venue,
         anvil_backend=args.anvil_backend,
         hardfork=args.hardfork,
         docker_image=args.docker_image,
@@ -1211,6 +1636,11 @@ def main(argv: list[str] | None = None) -> int:
         sqrt_ratio_limit=args.sqrt_ratio_limit,
         pool_config=args.pool_config,
         skip_ahead=args.skip_ahead,
+        univ4_fee=args.univ4_fee,
+        univ4_tick_spacing=args.univ4_tick_spacing,
+        univ4_amount_specified=args.univ4_amount_specified,
+        univ4_sqrt_price_limit_x96=args.univ4_sqrt_price_limit_x96,
+        fund_reth_collateral_wei=args.fund_reth_collateral_wei,
         min_reth_out_wei=args.min_reth_out_wei,
         bribe_wei=args.bribe_wei,
         min_net_eth_wei=args.min_net_eth_wei,
