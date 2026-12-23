@@ -52,7 +52,13 @@ def _has_local_anvil_and_artifacts() -> bool:
         root / "OasisInventoryBurnExecutor.t.sol/MockRocketTokenRETH.json",
         root / "OasisInventoryBurnExecutor.t.sol/MockRocketMinipool.json",
     )
-    return all(path.is_file() for path in required)
+    if not all(path.is_file() for path in required):
+        return False
+    try:
+        load_executor_artifact(root)
+    except FileNotFoundError, ValueError:
+        return False
+    return True
 
 
 def _find_free_port() -> int:
