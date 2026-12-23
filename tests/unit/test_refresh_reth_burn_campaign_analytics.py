@@ -1089,10 +1089,11 @@ def test_high_base_fee_exact_boundary_and_offline_static_invariants(tmp_path: Pa
         Path(__file__).resolve().parents[2] / "scripts" / "refresh_reth_burn_campaign_analytics.py"
     )
     source = script_path.read_text(encoding="utf-8")
-    assert "from __future__ import annotations" not in source
     tree = ast.parse(source)
     forbidden = {"urllib", "http", "httpx", "requests", "socket", "subprocess", "web3", "aiohttp"}
     for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            assert all(alias.name != "annotations" for alias in node.names)
         if isinstance(node, ast.Import):
             for alias in node.names:
                 assert alias.name.split(".")[0] not in forbidden
