@@ -64,6 +64,54 @@ def require_int(value: int, name: str, *, non_negative: bool = False) -> int:
     return value
 
 
+_I64_MIN: Final[int] = -(1 << 63)
+_U64_MAX: Final[int] = (1 << 64) - 1
+_RETH_BURN_BOOL_KEYS: Final[frozenset[str]] = frozenset({"use_lower_bound"})
+_RETH_BURN_REGIME_INT_STR_KEYS: Final[tuple[str, ...]] = (
+    "recommended_inventory_reth_wei",
+    "recommended_atomic_reth_wei",
+    "gross_spread_wei",
+    "atomic_gas_cost_wei",
+    "inventory_gas_cost_wei",
+    "gas_advantage_wei",
+    "amortized_rebal_cost_wei",
+    "net_carry_and_risk_wei",
+    "atomic_max_bribe_wei",
+    "inventory_max_bribe_wei",
+    "bid_advantage_wei",
+    "base_fee_flip_wei",
+    "recommended_bribe_wei",
+    "expected_net_profit_wei",
+)
+_RETH_BURN_DECISION_INT_STR_KEYS: Final[tuple[str, ...]] = (
+    "inventory_ev_wei",
+    "atomic_ev_wei",
+    "inventory_net_wei",
+    "atomic_net_wei",
+    "revert_cost_wei",
+    "opportunity_cost_wei",
+    "recommended_inventory_reth_wei",
+    "recommended_atomic_reth_wei",
+    "recommended_bribe_wei",
+    "expected_net_profit_wei",
+)
+_RETH_BURN_PPM_KEYS: Final[tuple[str, ...]] = (
+    "inventory_win_ppm",
+    "inventory_lower_ppm",
+    "inventory_upper_ppm",
+    "inventory_win_used_ppm",
+    "atomic_win_ppm",
+    "atomic_lower_ppm",
+    "atomic_upper_ppm",
+)
+_RETH_BURN_STR_KEYS: Final[tuple[str, ...]] = (
+    "mode",
+    "regime_mode",
+    "inventory_win_level",
+    "atomic_win_level",
+)
+
+
 def parse_int_str(value: object, name: str) -> int:
     """Parse an integer encoded strictly as a base-10 string in FFI responses."""
     if not isinstance(value, str):
@@ -72,6 +120,88 @@ def parse_int_str(value: object, name: str) -> int:
         return int(value, 10)
     except ValueError as exc:
         raise FastpathCallError(f"invalid integer string for {name}: {value!r}") from exc
+
+
+def _sanitize_reth_burn_value(value: object, path: str, *, key_name: str | None = None) -> object:
+    """Recursively validate strict non-float inputs and encode >u64/<i64 ints as base-10 strings."""
+    if isinstance(value, float):
+        raise TypeError(f"{path} contains float value; strict integers only")
+    if isinstance(value, bool):
+        if key_name in _RETH_BURN_BOOL_KEYS:
+            return value
+        raise TypeError(f"{path} must not be a boolean")
+    if isinstance(value, int):
+        if value < _I64_MIN or value > _U64_MAX:
+            return str(value)
+        return value
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, Mapping):
+        out: dict[str, object] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(f"{path} keys must be strings")
+            out[k] = _sanitize_reth_burn_value(v, f"{path}.{k}", key_name=k)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_reth_burn_value(item, f"{path}[{idx}]") for idx, item in enumerate(value)]
+    raise TypeError(f"{path} has unsupported value type {type(value).__name__}")
+
+
+def _parse_str_list(value: object, name: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise FastpathCallError(f"expected list of strings for {name}")
+    return list(value)
+
+
+def _decode_reth_burn_result(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate an `oasis_evaluate_reth_burn_json` result payload."""
+    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+        raise FastpathCallError(
+            "reth_burn FFI response violated fail-closed execution_eligible/release_permitted"
+        )
+
+    raw_regime = raw.get("regime")
+    if not isinstance(raw_regime, Mapping):
+        raise FastpathCallError("reth_burn FFI response missing regime object")
+    regime_mode = raw_regime.get("mode")
+    if not isinstance(regime_mode, str):
+        raise FastpathCallError("reth_burn FFI response regime.mode must be a string")
+    regime: dict[str, Any] = {
+        "mode": regime_mode,
+        "rejection_reasons": _parse_str_list(
+            raw_regime.get("rejection_reasons"), "regime.rejection_reasons"
+        ),
+    }
+    for key in _RETH_BURN_REGIME_INT_STR_KEYS:
+        regime[key] = parse_int_str(raw_regime.get(key), f"regime.{key}")
+
+    decoded: dict[str, Any] = {
+        "regime": regime,
+        "reasons": _parse_str_list(raw.get("reasons"), "reasons"),
+        "execution_eligible": False,
+        "release_permitted": False,
+    }
+    for key in _RETH_BURN_STR_KEYS:
+        val = raw.get(key)
+        if not isinstance(val, str):
+            raise FastpathCallError(f"reth_burn FFI response {key} must be a string")
+        decoded[key] = val
+    for key in _RETH_BURN_DECISION_INT_STR_KEYS:
+        decoded[key] = parse_int_str(raw.get(key), key)
+    for key in _RETH_BURN_PPM_KEYS:
+        ppm = raw.get(key)
+        if isinstance(ppm, bool) or not isinstance(ppm, int) or ppm < 0:
+            raise FastpathCallError(f"reth_burn FFI response {key} must be a non-negative int")
+        decoded[key] = ppm
+
+    raw_bribe_override = raw.get("bribe_override_wei")
+    decoded["bribe_override_wei"] = (
+        None
+        if raw_bribe_override is None
+        else parse_int_str(raw_bribe_override, "bribe_override_wei")
+    )
+    return decoded
 
 
 class FastpathBridge:
@@ -99,9 +229,15 @@ class FastpathBridge:
         free_fn.argtypes = [ctypes.c_void_p]
         free_fn.restype = None
 
+        eval_reth_burn_fn = getattr(cdll, "oasis_evaluate_reth_burn_json", None)
+        if eval_reth_burn_fn is not None:
+            eval_reth_burn_fn.argtypes = [ctypes.c_char_p]
+            eval_reth_burn_fn.restype = ctypes.c_void_p
+
         self._cdll = cdll
         self._eval_fn = eval_fn
         self._free_fn = free_fn
+        self._eval_reth_burn_fn = eval_reth_burn_fn
         self._v4_bitmap_steps_confirmed = False
         self._legacy_bitmap_steps_confirmed = False
 
@@ -293,3 +429,49 @@ class FastpathBridge:
 
     def audit_ring_init(self, path: Path) -> dict[str, Any]:
         return self.eval_json({"cmd": "audit_ring_init", "path": str(path)})
+
+    def evaluate_reth_burn(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Evaluate an rETH burn regime + EV request via `oasis_evaluate_reth_burn_json`."""
+        if self._eval_reth_burn_fn is None:
+            raise FastpathCallError(
+                f"native library {self._lib_path} lacks oasis_evaluate_reth_burn_json export"
+            )
+        if not isinstance(payload, Mapping):
+            raise TypeError("payload must be a mapping")
+
+        sanitized = _sanitize_reth_burn_value(payload, "payload")
+        try:
+            encoded = json.dumps(sanitized, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid rETH burn FFI request payload: {exc}") from exc
+        if b"\x00" in encoded:
+            raise FastpathCallError("rETH burn FFI request payload contains interior NUL byte")
+
+        ptr: int | None = self._eval_reth_burn_fn(encoded)
+        if not ptr:
+            raise FastpathCallError("oasis_evaluate_reth_burn_json returned null pointer")
+
+        try:
+            raw_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+        finally:
+            self._free_fn(ptr)
+
+        if raw_bytes is None:
+            raise FastpathCallError("oasis_evaluate_reth_burn_json returned empty C string")
+
+        try:
+            decoded: object = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise FastpathCallError(
+                f"invalid JSON from oasis_evaluate_reth_burn_json: {exc}"
+            ) from exc
+
+        if not isinstance(decoded, dict):
+            raise FastpathCallError("rETH burn FFI response must be a JSON object")
+        if decoded.get("ok") is not True:
+            raise FastpathCallError(str(decoded.get("error", "unknown rETH burn fastpath error")))
+
+        result = decoded.get("result")
+        if not isinstance(result, dict):
+            raise FastpathCallError("rETH burn FFI response result must be a JSON object")
+        return _decode_reth_burn_result(result)

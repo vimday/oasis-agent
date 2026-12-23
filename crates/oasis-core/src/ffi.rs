@@ -18,6 +18,7 @@ use crate::graph_arb::{
 use crate::pool_math::{
     amount0_delta, amount1_delta, amounts_for_liquidity, serde_u128_str, sqrt_price_at_tick,
 };
+use crate::reth_burn::{RethBurnRequest, evaluate_reth_burn_ev};
 use crate::u256_math::U256;
 
 const MAX_FFI_JSON_BYTES: usize = 64 * 1024 * 1024;
@@ -49,6 +50,7 @@ static GRAPH_SESSION_BUILD_ID: LazyLock<String> = LazyLock::new(|| {
         include_bytes!("graph_arb.rs"),
         include_bytes!("lib.rs"),
         include_bytes!("pool_math.rs"),
+        include_bytes!("reth_burn.rs"),
         include_bytes!("u256_math.rs"),
         std::env::consts::ARCH.as_bytes(),
         std::env::consts::OS.as_bytes(),
@@ -944,11 +946,49 @@ pub unsafe extern "C" fn oasis_core_eval_json(ptr: *const u8, len: usize) -> *mu
     }
 }
 
-/// Free a string previously returned by `oasis_core_eval_json`.
+fn evaluate_reth_burn_json_inner(raw: &str) -> anyhow::Result<String> {
+    let req: RethBurnRequest = serde_json::from_str(raw)?;
+    let decision = evaluate_reth_burn_ev(&req)?;
+    serialize_ok(decision)
+}
+
+/// Evaluate a Rocket Pool rETH burn regime + EV request from a NUL-terminated UTF-8 JSON string.
+/// Callers must free the returned pointer with `oasis_core_free_str`.
+///
+/// # Safety
+/// `request_json` must either be null or point to a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oasis_evaluate_reth_burn_json(request_json: *const c_char) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if request_json.is_null() {
+            return serialize_err("invalid_input: null request_json");
+        }
+        // SAFETY: Caller guarantees `request_json` points to a valid NUL-terminated C string.
+        let cstr = unsafe { std::ffi::CStr::from_ptr(request_json) };
+        let bytes = cstr.to_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_FFI_JSON_BYTES {
+            return serialize_err("invalid_input: empty or oversized buffer");
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => match evaluate_reth_burn_json_inner(text) {
+                Ok(json_out) => json_out,
+                Err(err) => serialize_err(&err.to_string()),
+            },
+            Err(err) => serialize_err(&format!("invalid_utf8: {err}")),
+        }
+    }));
+
+    match outcome {
+        Ok(json_out) => into_c_string_ptr(json_out),
+        Err(_) => into_c_string_ptr(String::from(r#"{"ok":false,"error":"internal_panic"}"#)),
+    }
+}
+
+/// Free a string previously returned by `oasis_core_eval_json` or `oasis_evaluate_reth_burn_json`.
 ///
 /// # Safety
 /// `ptr` must either be null or a pointer previously returned by `oasis_core_eval_json`
-/// that has not already been freed.
+/// or `oasis_evaluate_reth_burn_json` that has not already been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oasis_core_free_str(ptr: *mut c_char) {
     if ptr.is_null() {
@@ -1329,5 +1369,55 @@ mod tests {
             false
         );
         ok(json!({"cmd": "graph_session_close", "session_id": id}));
+    }
+
+    #[test]
+    fn ffi_evaluate_reth_burn_json_roundtrip_and_fail_closed() {
+        let null_ptr = unsafe { oasis_evaluate_reth_burn_json(std::ptr::null()) };
+        let null_resp: Value = serde_json::from_str(&read_and_free(null_ptr)).unwrap();
+        assert_eq!(null_resp["ok"], false);
+
+        let empty = CString::new("").unwrap();
+        let empty_ptr = unsafe { oasis_evaluate_reth_burn_json(empty.as_ptr()) };
+        let empty_resp: Value = serde_json::from_str(&read_and_free(empty_ptr)).unwrap();
+        assert_eq!(empty_resp["ok"], false);
+
+        let float_req = CString::new(
+            r#"{"opportunity":{"chain_id":1,"block_number":21500000,"base_fee_wei":1.5,"minipool_count":0,"reth_burn_amount_wei":"52680000000000000","protocol_exchange_rate_wad":"1130000000000000000","secondary_dex_rate_wad":"1127740000000000000","eth_price_usd_micros":"3200000000"},"state":{"reth_balance_wei":"1000000000000000001","eth_balance_wei":"2000000000000000000"},"policy":{"max_inventory_eth_wei":"5000000000000000000"}}"#,
+        )
+        .unwrap();
+        let float_ptr = unsafe { oasis_evaluate_reth_burn_json(float_req.as_ptr()) };
+        let float_resp: Value = serde_json::from_str(&read_and_free(float_ptr)).unwrap();
+        assert_eq!(float_resp["ok"], false);
+
+        let valid_req = CString::new(
+            serde_json::to_string(&json!({
+                "opportunity": {
+                    "chain_id": 1,
+                    "block_number": 21_500_000,
+                    "base_fee_wei": "300000000",
+                    "minipool_count": 0,
+                    "reth_burn_amount_wei": "52680000000000000",
+                    "protocol_exchange_rate_wad": "1130000000000000000",
+                    "secondary_dex_rate_wad": "1127740000000000000",
+                    "eth_price_usd_micros": "3200000000"
+                },
+                "state": {
+                    "reth_balance_wei": "1000000000000000001",
+                    "eth_balance_wei": "2000000000000000000"
+                },
+                "policy": {
+                    "max_inventory_eth_wei": "5000000000000000000"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let valid_ptr = unsafe { oasis_evaluate_reth_burn_json(valid_req.as_ptr()) };
+        let valid_resp: Value = serde_json::from_str(&read_and_free(valid_ptr)).unwrap();
+        assert_eq!(valid_resp["ok"], true, "{valid_resp}");
+        assert_eq!(valid_resp["result"]["mode"], "light_inventory");
+        assert_eq!(valid_resp["result"]["execution_eligible"], false);
+        assert_eq!(valid_resp["result"]["release_permitted"], false);
     }
 }
