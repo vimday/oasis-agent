@@ -1241,15 +1241,16 @@ def run_pbs_bundle_fork_drill(
     rpc_budget_db: Path | None = None,
 ) -> dict[str, Any]:
     """Launch loopback Cancun Anvil fork, execute all 3 PBS bundle scenarios, and write report."""
-    backend = resolve_anvil_backend(anvil_backend)
     safe_fork_url = validate_fork_url(fork_url)
     _require_int(fork_block, "fork_block", min_value=1)
     _require_int(startup_timeout_s, "startup_timeout_s", min_value=1)
+    if probe_builders and rpc_budget_db is None:
+        raise ValueError("--probe-builders requires --rpc-budget-db pointing to RpcBudget DB")
+    backend = resolve_anvil_backend(anvil_backend)
 
     builder_probes: tuple[BuilderProbeResult, ...] | None = None
     if probe_builders:
-        if rpc_budget_db is None:
-            raise ValueError("--probe-builders requires --rpc-budget-db pointing to RpcBudget DB")
+        assert rpc_budget_db is not None
         builder_probes = probe_builder_endpoints(
             DEFAULT_PBS_BUILDER_CATALOG,
             budget_path=rpc_budget_db,
