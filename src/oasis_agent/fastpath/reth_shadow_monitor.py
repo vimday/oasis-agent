@@ -1,0 +1,1128 @@
+"""Pure-integer real-time rETH burn shadow monitor and virtual two-zone inventory ledger.
+
+Evaluates live Ethereum Mainnet blocks against our empirically calibrated
+:mod:`oasis_agent.fastpath.burn_win_model` and :mod:`oasis_agent.fastpath.inventory_regime`
+decision engine, tracks a counterfactual resting inventory ledger (1.077 rETH + 1 wei dust
+sentinel, 0.652 ETH, low-baseFee virtual rebalance), and compares every shadow decision
+head-to-head against actual on-chain ``TokensBurned`` winners in the same block.
+
+All monetary, rate, gas, and fee values are strict Python ``int`` values (never ``bool`` or
+``float``). Profits are floored, costs are ceiled, and dust sentinels are enforced fail-closed.
+
+Zero network, RPC, key, signing, or broadcast authority: every output carries
+``execution_eligible = False`` and ``release_permitted = False``. Virtual fills and rebalances
+are strictly counterfactual ``shadow_only`` bookkeeping, never executed trades.
+"""
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, Final
+
+from oasis_agent.fastpath.burn_competition import (
+    BASE_FEE_BAND_LABELS,
+    BPS_SCALE,
+    MAINNET_CHAIN_ID,
+    SIZE_BUCKET_LABELS,
+    BurnPanel,
+    assign_base_fee_band,
+    assign_size_bucket,
+    calibrate_gas_profile_from_panel,
+)
+from oasis_agent.fastpath.burn_win_model import (
+    BurnWinModel,
+    ExpectedValueDecision,
+    WinLevel,
+    decide_with_win_model,
+    ev_decision_to_dict,
+)
+from oasis_agent.fastpath.inventory_regime import (
+    WAD,
+    ExecutionMode,
+    GasProfile,
+    InventoryRiskPolicy,
+    InventoryState,
+    RethBurnOpportunity,
+    calibrated_reth_gas_profile,
+)
+from oasis_agent.models.common import canonical_json, sha256_hex
+
+SHADOW_REPORT_SCHEMA: Final[str] = "oasis.reth-burn-live-shadow.v1"
+TRACKED_BURNER_ADDRESS: Final[str] = "0x000000003f645570b6f04a9db0f0623c96a2b081"
+
+DEFAULT_RETH_BALANCE_WEI: Final[int] = 1_077_000_000_000_000_001
+DEFAULT_ETH_BALANCE_WEI: Final[int] = 652_000_000_000_000_000
+DEFAULT_MIN_DUST_SENTINEL_WEI: Final[int] = 1
+DEFAULT_REBALANCE_BASE_FEE_CEILING_WEI: Final[int] = 100_000_000  # 0.10 Gwei
+DEFAULT_REBALANCE_TRIGGER_RETH_WEI: Final[int] = 500_000_000_000_000_000  # 0.50 rETH
+DEFAULT_REBALANCE_GAS: Final[int] = 180_000
+DEFAULT_MAX_INVENTORY_ETH_WEI: Final[int] = 5 * 10**18
+DEFAULT_SMALL_BURN_THRESHOLD_RETH_WEI: Final[int] = 10**17  # 0.10 rETH
+DEFAULT_ETH_PRICE_USD_MICROS: Final[int] = 3_000_000_000
+
+SHADOW_ONLY_FILL_STATUS: Final[str] = "shadow_only"
+NOT_APPLIED_FILL_STATUS: Final[str] = "not_applied"
+SHADOW_ONLY_DISCLAIMER: Final[str] = (
+    "All virtual ledger fills and rebalances are counterfactual shadow_only simulations; "
+    "no transactions were signed, broadcast, or executed."
+)
+
+_ADDRESS_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{40}")
+_HASH32_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{64}")
+
+
+def _check_strict_int(value: object, name: str, *, non_negative: bool = False) -> int:
+    if type(value) is not int:
+        raise TypeError(f"{name} must be a strict int, got {type(value).__name__}")
+    if non_negative and value < 0:
+        raise ValueError(f"{name} must be non-negative")
+    return value
+
+
+def _check_positive_int(value: object, name: str) -> int:
+    checked = _check_strict_int(value, name, non_negative=True)
+    if checked <= 0:
+        raise ValueError(f"{name} must be positive")
+    return checked
+
+
+def _ceil_div(numerator: int, denominator: int) -> int:
+    if denominator <= 0:
+        raise ValueError("denominator must be positive")
+    return -((-numerator) // denominator)
+
+
+def _normalize_address(value: object, name: str) -> str:
+    if not isinstance(value, str) or _ADDRESS_RE.fullmatch(value) is None:
+        raise ValueError(f"{name} must be a 20-byte 0x hex address")
+    return value.lower()
+
+
+def _normalize_hash32(value: object, name: str) -> str:
+    if not isinstance(value, str) or _HASH32_RE.fullmatch(value) is None:
+        raise ValueError(f"{name} must be a 32-byte 0x hex hash")
+    return value.lower()
+
+
+@dataclass(frozen=True, slots=True)
+class VirtualInventoryLedger:
+    """Immutable pure-integer virtual two-zone inventory ledger (shadow-only).
+
+    Tracks resting rETH and ETH balances with a ``min_dust_sentinel_wei`` floor,
+    counterfactual virtual burns, and low-baseFee virtual ETH -> rETH rebalances.
+    """
+
+    reth_balance_wei: int = DEFAULT_RETH_BALANCE_WEI
+    eth_balance_wei: int = DEFAULT_ETH_BALANCE_WEI
+    min_dust_sentinel_wei: int = DEFAULT_MIN_DUST_SENTINEL_WEI
+    rebalance_base_fee_ceiling_wei: int = DEFAULT_REBALANCE_BASE_FEE_CEILING_WEI
+    rebalance_trigger_reth_wei: int = DEFAULT_REBALANCE_TRIGGER_RETH_WEI
+    cumulative_realized_virtual_profit_wei: int = 0
+    total_burns: int = 0
+    virtual_wins: int = 0
+    cumulative_reth_burned_wei: int = 0
+    cumulative_eth_received_wei: int = 0
+    cumulative_gas_spent_wei: int = 0
+    cumulative_bribes_spent_wei: int = 0
+    virtual_rebalances_count: int = 0
+    cumulative_rebalance_eth_spent_wei: int = 0
+    cumulative_rebalance_reth_acquired_wei: int = 0
+    cumulative_rebalance_gas_spent_wei: int = 0
+    unrebalanced_fill_count: int = 0
+    last_rebal_timestamp_s: int = 0
+
+    def __post_init__(self) -> None:
+        _check_strict_int(self.reth_balance_wei, "reth_balance_wei", non_negative=True)
+        _check_strict_int(self.eth_balance_wei, "eth_balance_wei", non_negative=True)
+        _check_strict_int(self.min_dust_sentinel_wei, "min_dust_sentinel_wei", non_negative=True)
+        _check_strict_int(
+            self.rebalance_base_fee_ceiling_wei,
+            "rebalance_base_fee_ceiling_wei",
+            non_negative=True,
+        )
+        _check_strict_int(
+            self.rebalance_trigger_reth_wei, "rebalance_trigger_reth_wei", non_negative=True
+        )
+        _check_strict_int(
+            self.cumulative_realized_virtual_profit_wei,
+            "cumulative_realized_virtual_profit_wei",
+        )
+        _check_strict_int(self.total_burns, "total_burns", non_negative=True)
+        _check_strict_int(self.virtual_wins, "virtual_wins", non_negative=True)
+        _check_strict_int(
+            self.cumulative_reth_burned_wei, "cumulative_reth_burned_wei", non_negative=True
+        )
+        _check_strict_int(
+            self.cumulative_eth_received_wei, "cumulative_eth_received_wei", non_negative=True
+        )
+        _check_strict_int(
+            self.cumulative_gas_spent_wei, "cumulative_gas_spent_wei", non_negative=True
+        )
+        _check_strict_int(
+            self.cumulative_bribes_spent_wei, "cumulative_bribes_spent_wei", non_negative=True
+        )
+        _check_strict_int(
+            self.virtual_rebalances_count, "virtual_rebalances_count", non_negative=True
+        )
+        _check_strict_int(
+            self.cumulative_rebalance_eth_spent_wei,
+            "cumulative_rebalance_eth_spent_wei",
+            non_negative=True,
+        )
+        _check_strict_int(
+            self.cumulative_rebalance_reth_acquired_wei,
+            "cumulative_rebalance_reth_acquired_wei",
+            non_negative=True,
+        )
+        _check_strict_int(
+            self.cumulative_rebalance_gas_spent_wei,
+            "cumulative_rebalance_gas_spent_wei",
+            non_negative=True,
+        )
+        _check_strict_int(
+            self.unrebalanced_fill_count, "unrebalanced_fill_count", non_negative=True
+        )
+        _check_strict_int(self.last_rebal_timestamp_s, "last_rebal_timestamp_s", non_negative=True)
+
+    @property
+    def usable_reth_wei(self) -> int:
+        """Resting rETH above the dust sentinel available for counterfactual burns."""
+        return max(0, self.reth_balance_wei - self.min_dust_sentinel_wei)
+
+    @property
+    def usable_eth_wei(self) -> int:
+        """Resting ETH above the dust sentinel available for virtual rebalances."""
+        return max(0, self.eth_balance_wei - self.min_dust_sentinel_wei)
+
+    def to_inventory_state(self) -> InventoryState:
+        """Project this virtual ledger into the regime engine's :class:`InventoryState`."""
+        return InventoryState(
+            reth_balance_wei=self.reth_balance_wei,
+            eth_balance_wei=self.eth_balance_wei,
+            cumulative_burned_reth_wei=self.cumulative_reth_burned_wei,
+            unrebalanced_fill_count=self.unrebalanced_fill_count,
+            last_rebal_timestamp_s=self.last_rebal_timestamp_s,
+        )
+
+    def nav_eth_wei(self, reth_rate_wad: int) -> int:
+        """Floored total virtual portfolio value in ETH wei at ``reth_rate_wad``."""
+        rate = _check_positive_int(reth_rate_wad, "reth_rate_wad")
+        return self.eth_balance_wei + (self.reth_balance_wei * rate) // WAD
+
+    def apply_virtual_burn(
+        self,
+        reth_burned_wei: int,
+        eth_received_wei: int,
+        gas_cost_wei: int,
+        bribe_wei: int,
+        *,
+        replacement_cost_wei: int | None = None,
+    ) -> VirtualInventoryLedger:
+        """Return a new ledger after a counterfactual virtual inventory burn.
+
+        Enforces both ``reth_balance_wei - reth_burned_wei >= min_dust_sentinel_wei`` and
+        ``eth_balance_wei + eth_received_wei - gas_cost_wei - bribe_wei >= min_dust_sentinel_wei``.
+        When ``replacement_cost_wei`` is provided (ceiled DEX replacement cost of the burned
+        rETH), realized virtual profit accrues ``eth_received_wei - replacement_cost_wei -
+        gas_cost_wei - bribe_wei``; otherwise it conservatively records ``-(gas_cost_wei +
+        bribe_wei)`` without counting principal redemption as profit.
+        """
+        burned = _check_positive_int(reth_burned_wei, "reth_burned_wei")
+        received = _check_strict_int(eth_received_wei, "eth_received_wei", non_negative=True)
+        gas_cost = _check_strict_int(gas_cost_wei, "gas_cost_wei", non_negative=True)
+        bribe = _check_strict_int(bribe_wei, "bribe_wei", non_negative=True)
+        if replacement_cost_wei is not None:
+            replacement = _check_strict_int(
+                replacement_cost_wei, "replacement_cost_wei", non_negative=True
+            )
+            profit_delta = received - replacement - gas_cost - bribe
+        else:
+            profit_delta = -(gas_cost + bribe)
+
+        new_reth = self.reth_balance_wei - burned
+        if new_reth < self.min_dust_sentinel_wei:
+            raise ValueError(
+                f"virtual burn of {burned} wei would breach rETH min_dust_sentinel_wei "
+                f"({self.min_dust_sentinel_wei}) from balance {self.reth_balance_wei}"
+            )
+        new_eth = self.eth_balance_wei + received - gas_cost - bribe
+        if new_eth < self.min_dust_sentinel_wei:
+            raise ValueError(
+                f"virtual burn would breach ETH min_dust_sentinel_wei "
+                f"({self.min_dust_sentinel_wei}); resulting ETH balance {new_eth}"
+            )
+        return replace(
+            self,
+            reth_balance_wei=new_reth,
+            eth_balance_wei=new_eth,
+            cumulative_realized_virtual_profit_wei=(
+                self.cumulative_realized_virtual_profit_wei + profit_delta
+            ),
+            total_burns=self.total_burns + 1,
+            virtual_wins=self.virtual_wins + 1,
+            cumulative_reth_burned_wei=self.cumulative_reth_burned_wei + burned,
+            cumulative_eth_received_wei=self.cumulative_eth_received_wei + received,
+            cumulative_gas_spent_wei=self.cumulative_gas_spent_wei + gas_cost,
+            cumulative_bribes_spent_wei=self.cumulative_bribes_spent_wei + bribe,
+            unrebalanced_fill_count=self.unrebalanced_fill_count + 1,
+        )
+
+    def maybe_virtual_rebalance(
+        self,
+        base_fee_wei: int,
+        dex_effective_cost_wad: int,
+        rebalance_gas: int = DEFAULT_REBALANCE_GAS,
+        *,
+        timestamp_s: int | None = None,
+    ) -> VirtualInventoryLedger:
+        """Convert available ETH back to virtual rETH during low-baseFee windows.
+
+        Triggers only when ``reth_balance_wei < rebalance_trigger_reth_wei`` and
+        ``base_fee_wei <= rebalance_base_fee_ceiling_wei``. Preserves ``min_dust_sentinel_wei``
+        ETH and pays ``rebalance_gas * base_fee_wei`` in gas. Uses floored rETH output and
+        ceiled ETH cost so the ledger never overstates acquired rETH or understates spend.
+        """
+        fee = _check_strict_int(base_fee_wei, "base_fee_wei", non_negative=True)
+        cost_wad = _check_positive_int(dex_effective_cost_wad, "dex_effective_cost_wad")
+        gas_units = _check_strict_int(rebalance_gas, "rebalance_gas", non_negative=True)
+        new_ts = self.last_rebal_timestamp_s
+        if timestamp_s is not None:
+            checked_ts = _check_strict_int(timestamp_s, "timestamp_s", non_negative=True)
+            new_ts = max(new_ts, checked_ts)
+
+        if self.reth_balance_wei >= self.rebalance_trigger_reth_wei:
+            return self
+        if fee > self.rebalance_base_fee_ceiling_wei:
+            return self
+
+        gas_cost_wei = gas_units * fee
+        available_eth_wei = self.eth_balance_wei - self.min_dust_sentinel_wei - gas_cost_wei
+        if available_eth_wei <= 0:
+            return self
+
+        reth_out_wei = (available_eth_wei * WAD) // cost_wad
+        if reth_out_wei <= 0:
+            return self
+
+        # Since reth_out_wei * cost_wad <= available_eth_wei * WAD and available_eth_wei is an
+        # integer, ceil(reth_out_wei * cost_wad / WAD) <= available_eth_wei is guaranteed.
+        eth_spent_wei = _ceil_div(reth_out_wei * cost_wad, WAD)
+        new_eth = self.eth_balance_wei - eth_spent_wei - gas_cost_wei
+        if new_eth < self.min_dust_sentinel_wei:
+            return self
+
+        return replace(
+            self,
+            reth_balance_wei=self.reth_balance_wei + reth_out_wei,
+            eth_balance_wei=new_eth,
+            cumulative_realized_virtual_profit_wei=(
+                self.cumulative_realized_virtual_profit_wei - gas_cost_wei
+            ),
+            cumulative_gas_spent_wei=self.cumulative_gas_spent_wei + gas_cost_wei,
+            virtual_rebalances_count=self.virtual_rebalances_count + 1,
+            cumulative_rebalance_eth_spent_wei=(
+                self.cumulative_rebalance_eth_spent_wei + eth_spent_wei
+            ),
+            cumulative_rebalance_reth_acquired_wei=(
+                self.cumulative_rebalance_reth_acquired_wei + reth_out_wei
+            ),
+            cumulative_rebalance_gas_spent_wei=(
+                self.cumulative_rebalance_gas_spent_wei + gas_cost_wei
+            ),
+            unrebalanced_fill_count=0,
+            last_rebal_timestamp_s=new_ts,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe snapshot with wei quantities encoded as decimal strings."""
+        return {
+            "reth_balance_wei": str(self.reth_balance_wei),
+            "eth_balance_wei": str(self.eth_balance_wei),
+            "min_dust_sentinel_wei": str(self.min_dust_sentinel_wei),
+            "rebalance_base_fee_ceiling_wei": str(self.rebalance_base_fee_ceiling_wei),
+            "rebalance_trigger_reth_wei": str(self.rebalance_trigger_reth_wei),
+            "cumulative_realized_virtual_profit_wei": str(
+                self.cumulative_realized_virtual_profit_wei
+            ),
+            "total_burns": self.total_burns,
+            "virtual_wins": self.virtual_wins,
+            "cumulative_reth_burned_wei": str(self.cumulative_reth_burned_wei),
+            "cumulative_eth_received_wei": str(self.cumulative_eth_received_wei),
+            "cumulative_gas_spent_wei": str(self.cumulative_gas_spent_wei),
+            "cumulative_bribes_spent_wei": str(self.cumulative_bribes_spent_wei),
+            "virtual_rebalances_count": self.virtual_rebalances_count,
+            "cumulative_rebalance_eth_spent_wei": str(self.cumulative_rebalance_eth_spent_wei),
+            "cumulative_rebalance_reth_acquired_wei": str(
+                self.cumulative_rebalance_reth_acquired_wei
+            ),
+            "cumulative_rebalance_gas_spent_wei": str(self.cumulative_rebalance_gas_spent_wei),
+            "unrebalanced_fill_count": self.unrebalanced_fill_count,
+            "last_rebal_timestamp_s": self.last_rebal_timestamp_s,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedBurn:
+    """One actual on-chain rETH ``TokensBurned`` log observed in a live block."""
+
+    burner: str
+    reth_wei: int
+    eth_wei: int
+    tx_hash: str
+    tx_index: int = 0
+    log_index: int = 0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "burner", _normalize_address(self.burner, "burner"))
+        object.__setattr__(self, "tx_hash", _normalize_hash32(self.tx_hash, "tx_hash"))
+        _check_strict_int(self.reth_wei, "reth_wei", non_negative=True)
+        _check_strict_int(self.eth_wei, "eth_wei", non_negative=True)
+        _check_strict_int(self.tx_index, "tx_index", non_negative=True)
+        _check_strict_int(self.log_index, "log_index", non_negative=True)
+
+
+@dataclass(frozen=True, slots=True)
+class BlockObservation:
+    """Immutable pure-integer snapshot of one live Ethereum Mainnet block."""
+
+    block_number: int
+    block_hash: str
+    timestamp: int
+    base_fee_wei: int
+    exchange_rate_wad: int
+    reth_total_collateral_wei: int
+    best_dex_effective_cost_wad: int | None
+    best_dex_liquidity: int
+    observed_burns: tuple[ObservedBurn, ...] = ()
+    chain_id: int = MAINNET_CHAIN_ID
+    best_dex_venue: str | None = None
+    pricing_block_number: int | None = None
+
+    def __post_init__(self) -> None:
+        _check_strict_int(self.block_number, "block_number", non_negative=True)
+        object.__setattr__(self, "block_hash", _normalize_hash32(self.block_hash, "block_hash"))
+        _check_strict_int(self.timestamp, "timestamp", non_negative=True)
+        _check_strict_int(self.base_fee_wei, "base_fee_wei", non_negative=True)
+        _check_positive_int(self.exchange_rate_wad, "exchange_rate_wad")
+        _check_strict_int(
+            self.reth_total_collateral_wei, "reth_total_collateral_wei", non_negative=True
+        )
+        if self.best_dex_effective_cost_wad is not None:
+            _check_positive_int(self.best_dex_effective_cost_wad, "best_dex_effective_cost_wad")
+        _check_strict_int(self.best_dex_liquidity, "best_dex_liquidity", non_negative=True)
+        _check_positive_int(self.chain_id, "chain_id")
+        if self.pricing_block_number is not None:
+            _check_strict_int(self.pricing_block_number, "pricing_block_number", non_negative=True)
+        if not isinstance(self.observed_burns, tuple):
+            raise TypeError("observed_burns must be a tuple of ObservedBurn")
+        for burn in self.observed_burns:
+            if not isinstance(burn, ObservedBurn):
+                raise TypeError("every observed_burns entry must be an ObservedBurn")
+
+
+@dataclass(frozen=True, slots=True)
+class BurnShadowComparison:
+    """Head-to-head comparison of our shadow decision vs. an actual on-chain burn."""
+
+    block_number: int
+    tx_hash: str
+    tx_index: int
+    log_index: int
+    actual_burner: str
+    actual_winner_kind: str  # "tracked_burner" | "other"
+    reth_wei: int
+    eth_wei: int
+    size_bucket: str
+    base_fee_band: str
+    is_small_burn: bool
+    engine_mode: ExecutionMode
+    inventory_ev_wei: int
+    atomic_ev_wei: int
+    recommended_inventory_reth_wei: int
+    recommended_atomic_reth_wei: int
+    recommended_bribe_wei: int
+    expected_net_profit_wei: int
+    inventory_win_used_ppm: int
+    inventory_win_level: WinLevel
+    atomic_win_ppm: int
+    atomic_win_level: WinLevel
+    reasons: tuple[str, ...]
+    virtual_fill_applied: bool
+    virtual_fill_status: str
+    virtual_fill_reth_wei: int
+    virtual_fill_eth_received_wei: int
+    virtual_fill_replacement_cost_wei: int
+    virtual_fill_gas_cost_wei: int
+    virtual_fill_bribe_wei: int
+    virtual_fill_profit_wei: int
+    decision: ExpectedValueDecision | None
+    execution_eligible: bool = False
+
+    def __post_init__(self) -> None:
+        if self.execution_eligible is not False:
+            raise ValueError("BurnShadowComparison is shadow-only; execution_eligible=False")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe counterfactual comparison record."""
+        return {
+            "block_number": self.block_number,
+            "tx_hash": self.tx_hash,
+            "tx_index": self.tx_index,
+            "log_index": self.log_index,
+            "actual_burner": self.actual_burner,
+            "actual_winner_kind": self.actual_winner_kind,
+            "reth_wei": str(self.reth_wei),
+            "eth_wei": str(self.eth_wei),
+            "size_bucket": self.size_bucket,
+            "base_fee_band": self.base_fee_band,
+            "is_small_burn": self.is_small_burn,
+            "engine_mode": self.engine_mode.value,
+            "inventory_ev_wei": str(self.inventory_ev_wei),
+            "atomic_ev_wei": str(self.atomic_ev_wei),
+            "recommended_inventory_reth_wei": str(self.recommended_inventory_reth_wei),
+            "recommended_atomic_reth_wei": str(self.recommended_atomic_reth_wei),
+            "recommended_bribe_wei": str(self.recommended_bribe_wei),
+            "expected_net_profit_wei": str(self.expected_net_profit_wei),
+            "inventory_win_used_ppm": self.inventory_win_used_ppm,
+            "inventory_win_level": self.inventory_win_level.value,
+            "atomic_win_ppm": self.atomic_win_ppm,
+            "atomic_win_level": self.atomic_win_level.value,
+            "reasons": list(self.reasons),
+            "virtual_fill_applied": self.virtual_fill_applied,
+            "virtual_fill_status": self.virtual_fill_status,
+            "virtual_fill_reth_wei": str(self.virtual_fill_reth_wei),
+            "virtual_fill_eth_received_wei": str(self.virtual_fill_eth_received_wei),
+            "virtual_fill_replacement_cost_wei": str(self.virtual_fill_replacement_cost_wei),
+            "virtual_fill_gas_cost_wei": str(self.virtual_fill_gas_cost_wei),
+            "virtual_fill_bribe_wei": str(self.virtual_fill_bribe_wei),
+            "virtual_fill_profit_wei": str(self.virtual_fill_profit_wei),
+            "decision": None if self.decision is None else ev_decision_to_dict(self.decision),
+            "execution_eligible": False,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class IdleCollateralEvaluation:
+    """Shadow evaluation of a block's idle rETH protocol collateral (never applied to ledger)."""
+
+    reth_total_collateral_wei: int
+    burnable_reth_wei: int
+    engine_mode: ExecutionMode
+    inventory_ev_wei: int
+    atomic_ev_wei: int
+    recommended_inventory_reth_wei: int
+    recommended_atomic_reth_wei: int
+    recommended_bribe_wei: int
+    reasons: tuple[str, ...]
+    decision: ExpectedValueDecision | None
+    applied_to_virtual_ledger: bool = False
+    execution_eligible: bool = False
+
+    def __post_init__(self) -> None:
+        if self.applied_to_virtual_ledger is not False:
+            raise ValueError("idle collateral evaluation never mutates the virtual ledger")
+        if self.execution_eligible is not False:
+            raise ValueError("IdleCollateralEvaluation is shadow-only; execution_eligible=False")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "reth_total_collateral_wei": str(self.reth_total_collateral_wei),
+            "burnable_reth_wei": str(self.burnable_reth_wei),
+            "engine_mode": self.engine_mode.value,
+            "inventory_ev_wei": str(self.inventory_ev_wei),
+            "atomic_ev_wei": str(self.atomic_ev_wei),
+            "recommended_inventory_reth_wei": str(self.recommended_inventory_reth_wei),
+            "recommended_atomic_reth_wei": str(self.recommended_atomic_reth_wei),
+            "recommended_bribe_wei": str(self.recommended_bribe_wei),
+            "reasons": list(self.reasons),
+            "decision": None if self.decision is None else ev_decision_to_dict(self.decision),
+            "applied_to_virtual_ledger": False,
+            "execution_eligible": False,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class VirtualRebalanceDelta:
+    """Summary of whether a virtual ETH -> rETH rebalance executed at block end."""
+
+    executed: bool
+    eth_spent_wei: int
+    reth_acquired_wei: int
+    gas_cost_wei: int
+    status: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "executed": self.executed,
+            "eth_spent_wei": str(self.eth_spent_wei),
+            "reth_acquired_wei": str(self.reth_acquired_wei),
+            "gas_cost_wei": str(self.gas_cost_wei),
+            "status": self.status,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BlockShadowEvaluation:
+    """Complete deterministic shadow evaluation output for one observed block."""
+
+    block_number: int
+    block_hash: str
+    pricing_block_number: int | None
+    timestamp: int
+    base_fee_wei: int
+    base_fee_band: str
+    exchange_rate_wad: int
+    reth_total_collateral_wei: int
+    best_dex_venue: str | None
+    best_dex_effective_cost_wad: int | None
+    best_dex_liquidity: int
+    spread_bps: int | None
+    burn_comparisons: tuple[BurnShadowComparison, ...]
+    idle_collateral: IdleCollateralEvaluation | None
+    rebalance: VirtualRebalanceDelta
+    ledger_before: VirtualInventoryLedger
+    ledger_after: VirtualInventoryLedger
+    execution_eligible: bool = False
+    release_permitted: bool = False
+
+    def __post_init__(self) -> None:
+        if self.execution_eligible is not False or self.release_permitted is not False:
+            raise ValueError("BlockShadowEvaluation is shadow-only")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "block_number": self.block_number,
+            "block_hash": self.block_hash,
+            "pricing_block_number": self.pricing_block_number,
+            "timestamp": self.timestamp,
+            "base_fee_wei": str(self.base_fee_wei),
+            "base_fee_band": self.base_fee_band,
+            "exchange_rate_wad": str(self.exchange_rate_wad),
+            "reth_total_collateral_wei": str(self.reth_total_collateral_wei),
+            "best_dex_venue": self.best_dex_venue,
+            "best_dex_effective_cost_wad": (
+                None
+                if self.best_dex_effective_cost_wad is None
+                else str(self.best_dex_effective_cost_wad)
+            ),
+            "best_dex_liquidity": str(self.best_dex_liquidity),
+            "spread_bps": self.spread_bps,
+            "observed_burns_count": len(self.burn_comparisons),
+            "burn_comparisons": [item.to_dict() for item in self.burn_comparisons],
+            "idle_collateral": (
+                None if self.idle_collateral is None else self.idle_collateral.to_dict()
+            ),
+            "rebalance": self.rebalance.to_dict(),
+            "ledger_after": self.ledger_after.to_dict(),
+            "execution_eligible": False,
+            "release_permitted": False,
+        }
+
+    def compact_summary_dict(self) -> dict[str, Any]:
+        """Compact single-line JSON summary for live console output."""
+        tracked_wins = sum(
+            1 for item in self.burn_comparisons if item.actual_winner_kind == "tracked_burner"
+        )
+        modes = [item.engine_mode.value for item in self.burn_comparisons]
+        return {
+            "block_number": self.block_number,
+            "base_fee_wei": str(self.base_fee_wei),
+            "spread_bps": self.spread_bps,
+            "best_dex_venue": self.best_dex_venue,
+            "burns": len(self.burn_comparisons),
+            "tracked_wins": tracked_wins,
+            "modes": modes,
+            "idle_mode": (
+                None if self.idle_collateral is None else self.idle_collateral.engine_mode.value
+            ),
+            "rebalanced": self.rebalance.executed,
+            "reth_balance_wei": str(self.ledger_after.reth_balance_wei),
+            "eth_balance_wei": str(self.ledger_after.eth_balance_wei),
+            "virtual_profit_wei": str(self.ledger_after.cumulative_realized_virtual_profit_wei),
+            "execution_eligible": False,
+        }
+
+
+def select_shadow_gas_profile(panel: BurnPanel, minipool_count: int = 1) -> tuple[GasProfile, str]:
+    """Calibrate gas profile from panel receipts, falling back to forensic calibration."""
+    if not isinstance(panel, BurnPanel):
+        raise TypeError("panel must be a BurnPanel")
+    calibrated = calibrate_gas_profile_from_panel(panel, minipool_count)
+    if calibrated is not None:
+        return calibrated, "panel_receipts"
+    return calibrated_reth_gas_profile(minipool_count), "forensic_default"
+
+
+def _compute_spread_bps(exchange_rate_wad: int, dex_cost_wad: int | None) -> int | None:
+    if dex_cost_wad is None or dex_cost_wad <= 0:
+        return None
+    diff = exchange_rate_wad - dex_cost_wad
+    if diff >= 0:
+        return (diff * BPS_SCALE) // exchange_rate_wad
+    return -_ceil_div((-diff) * BPS_SCALE, exchange_rate_wad)
+
+
+def _evaluate_idle_collateral(
+    observation: BlockObservation,
+    ledger: VirtualInventoryLedger,
+    policy: InventoryRiskPolicy,
+    win_model: BurnWinModel,
+    *,
+    gas_profile: GasProfile,
+    minipool_count: int,
+    eth_price_usd_micros: int,
+    revert_cost_wei: int,
+    use_lower_bound: bool,
+) -> IdleCollateralEvaluation | None:
+    if observation.reth_total_collateral_wei <= 0:
+        return None
+    burnable_reth_wei = (observation.reth_total_collateral_wei * WAD) // (
+        observation.exchange_rate_wad
+    )
+    if burnable_reth_wei <= 0:
+        return IdleCollateralEvaluation(
+            reth_total_collateral_wei=observation.reth_total_collateral_wei,
+            burnable_reth_wei=0,
+            engine_mode=ExecutionMode.REJECT,
+            inventory_ev_wei=0,
+            atomic_ev_wei=0,
+            recommended_inventory_reth_wei=0,
+            recommended_atomic_reth_wei=0,
+            recommended_bribe_wei=0,
+            reasons=("zero_burnable_reth",),
+            decision=None,
+        )
+    if observation.best_dex_effective_cost_wad is None or observation.best_dex_liquidity <= 0:
+        return IdleCollateralEvaluation(
+            reth_total_collateral_wei=observation.reth_total_collateral_wei,
+            burnable_reth_wei=burnable_reth_wei,
+            engine_mode=ExecutionMode.REJECT,
+            inventory_ev_wei=0,
+            atomic_ev_wei=0,
+            recommended_inventory_reth_wei=0,
+            recommended_atomic_reth_wei=0,
+            recommended_bribe_wei=0,
+            reasons=("no_liquid_dex_pool",),
+            decision=None,
+        )
+    opp = RethBurnOpportunity(
+        chain_id=observation.chain_id,
+        block_number=observation.block_number,
+        base_fee_wei=observation.base_fee_wei,
+        minipool_count=minipool_count,
+        reth_burn_amount_wei=burnable_reth_wei,
+        protocol_exchange_rate_wad=observation.exchange_rate_wad,
+        secondary_dex_rate_wad=observation.best_dex_effective_cost_wad,
+        eth_price_usd_micros=eth_price_usd_micros,
+    )
+    decision = decide_with_win_model(
+        opp,
+        ledger.to_inventory_state(),
+        policy,
+        win_model,
+        gas_profile=gas_profile,
+        revert_cost_wei=revert_cost_wei,
+        use_lower_bound=use_lower_bound,
+    )
+    return IdleCollateralEvaluation(
+        reth_total_collateral_wei=observation.reth_total_collateral_wei,
+        burnable_reth_wei=burnable_reth_wei,
+        engine_mode=decision.mode,
+        inventory_ev_wei=decision.inventory_ev_wei,
+        atomic_ev_wei=decision.atomic_ev_wei,
+        recommended_inventory_reth_wei=decision.recommended_inventory_reth_wei,
+        recommended_atomic_reth_wei=decision.recommended_atomic_reth_wei,
+        recommended_bribe_wei=decision.recommended_bribe_wei,
+        reasons=decision.reasons,
+        decision=decision,
+    )
+
+
+def evaluate_live_block(
+    observation: BlockObservation,
+    ledger: VirtualInventoryLedger,
+    policy: InventoryRiskPolicy,
+    win_model: BurnWinModel,
+    *,
+    gas_profile: GasProfile | None = None,
+    minipool_count: int = 1,
+    eth_price_usd_micros: int = DEFAULT_ETH_PRICE_USD_MICROS,
+    tracked_burner: str = TRACKED_BURNER_ADDRESS,
+    small_burn_threshold_reth_wei: int = DEFAULT_SMALL_BURN_THRESHOLD_RETH_WEI,
+    rebalance_gas: int = DEFAULT_REBALANCE_GAS,
+    revert_cost_wei: int = 0,
+    use_lower_bound: bool = True,
+) -> BlockShadowEvaluation:
+    """Evaluate one observed live block against the win-model + inventory engine.
+
+    Processes all observed ``TokensBurned`` logs in ``(tx_index, log_index)`` order, applying
+    counterfactual ``shadow_only`` fills to the virtual ledger ONLY when the decision mode is
+    ``light_inventory`` or ``hybrid_split`` and ``recommended_inventory_reth_wei > 0``.
+    Also evaluates idle protocol collateral (read-only, without mutating the ledger) and checks
+    whether a low-baseFee virtual rebalance executes at block end.
+    """
+    if not isinstance(observation, BlockObservation):
+        raise TypeError("observation must be a BlockObservation")
+    if not isinstance(ledger, VirtualInventoryLedger):
+        raise TypeError("ledger must be a VirtualInventoryLedger")
+    if not isinstance(policy, InventoryRiskPolicy):
+        raise TypeError("policy must be an InventoryRiskPolicy")
+    if not isinstance(win_model, BurnWinModel):
+        raise TypeError("win_model must be a BurnWinModel")
+    _check_positive_int(eth_price_usd_micros, "eth_price_usd_micros")
+    _check_positive_int(small_burn_threshold_reth_wei, "small_burn_threshold_reth_wei")
+    _check_strict_int(rebalance_gas, "rebalance_gas", non_negative=True)
+    _check_strict_int(revert_cost_wei, "revert_cost_wei", non_negative=True)
+    if not isinstance(use_lower_bound, bool):
+        raise TypeError("use_lower_bound must be a bool")
+    tracked = _normalize_address(tracked_burner, "tracked_burner")
+    gp = calibrated_reth_gas_profile(minipool_count) if gas_profile is None else gas_profile
+    if not isinstance(gp, GasProfile):
+        raise TypeError("gas_profile must be a GasProfile or None")
+
+    base_fee_band = BASE_FEE_BAND_LABELS[assign_base_fee_band(observation.base_fee_wei)]
+    ordered_burns = sorted(observation.observed_burns, key=lambda b: (b.tx_index, b.log_index))
+
+    current_ledger = ledger
+    comparisons: list[BurnShadowComparison] = []
+    dex_cost = observation.best_dex_effective_cost_wad
+    dex_liquid = dex_cost is not None and observation.best_dex_liquidity > 0
+
+    for burn in ordered_burns:
+        size_bucket = SIZE_BUCKET_LABELS[assign_size_bucket(burn.reth_wei)]
+        winner_kind = "tracked_burner" if burn.burner == tracked else "other"
+        is_small = burn.reth_wei < small_burn_threshold_reth_wei
+
+        if not dex_liquid or dex_cost is None:
+            comparisons.append(
+                BurnShadowComparison(
+                    block_number=observation.block_number,
+                    tx_hash=burn.tx_hash,
+                    tx_index=burn.tx_index,
+                    log_index=burn.log_index,
+                    actual_burner=burn.burner,
+                    actual_winner_kind=winner_kind,
+                    reth_wei=burn.reth_wei,
+                    eth_wei=burn.eth_wei,
+                    size_bucket=size_bucket,
+                    base_fee_band=base_fee_band,
+                    is_small_burn=is_small,
+                    engine_mode=ExecutionMode.REJECT,
+                    inventory_ev_wei=0,
+                    atomic_ev_wei=0,
+                    recommended_inventory_reth_wei=0,
+                    recommended_atomic_reth_wei=0,
+                    recommended_bribe_wei=0,
+                    expected_net_profit_wei=0,
+                    inventory_win_used_ppm=0,
+                    inventory_win_level=WinLevel.NOT_EVALUATED,
+                    atomic_win_ppm=0,
+                    atomic_win_level=WinLevel.NOT_EVALUATED,
+                    reasons=("no_liquid_dex_pool",),
+                    virtual_fill_applied=False,
+                    virtual_fill_status=NOT_APPLIED_FILL_STATUS,
+                    virtual_fill_reth_wei=0,
+                    virtual_fill_eth_received_wei=0,
+                    virtual_fill_replacement_cost_wei=0,
+                    virtual_fill_gas_cost_wei=0,
+                    virtual_fill_bribe_wei=0,
+                    virtual_fill_profit_wei=0,
+                    decision=None,
+                )
+            )
+            continue
+
+        opp = RethBurnOpportunity(
+            chain_id=observation.chain_id,
+            block_number=observation.block_number,
+            base_fee_wei=observation.base_fee_wei,
+            minipool_count=minipool_count,
+            reth_burn_amount_wei=burn.reth_wei,
+            protocol_exchange_rate_wad=observation.exchange_rate_wad,
+            secondary_dex_rate_wad=dex_cost,
+            eth_price_usd_micros=eth_price_usd_micros,
+        )
+        decision = decide_with_win_model(
+            opp,
+            current_ledger.to_inventory_state(),
+            policy,
+            win_model,
+            gas_profile=gp,
+            revert_cost_wei=revert_cost_wei,
+            use_lower_bound=use_lower_bound,
+        )
+
+        fill_applied = False
+        fill_status = NOT_APPLIED_FILL_STATUS
+        fill_reth = 0
+        fill_eth = 0
+        fill_replacement = 0
+        fill_gas = 0
+        fill_bribe = 0
+        fill_profit = 0
+        reasons = list(decision.reasons)
+
+        if (
+            decision.mode in (ExecutionMode.LIGHT_INVENTORY, ExecutionMode.HYBRID_SPLIT)
+            and decision.recommended_inventory_reth_wei > 0
+            and burn.reth_wei > 0
+        ):
+            inv_reth = decision.recommended_inventory_reth_wei
+            if inv_reth == burn.reth_wei:
+                inv_eth = burn.eth_wei
+                inv_bribe = decision.recommended_bribe_wei
+            else:
+                inv_eth = (burn.eth_wei * inv_reth) // burn.reth_wei
+                inv_bribe = _ceil_div(decision.recommended_bribe_wei * inv_reth, burn.reth_wei)
+            inv_gas = decision.regime.inventory_gas_cost_wei
+            inv_replacement = _ceil_div(inv_reth * dex_cost, WAD)
+
+            reth_ok = current_ledger.reth_balance_wei - inv_reth >= (
+                current_ledger.min_dust_sentinel_wei
+            )
+            eth_ok = current_ledger.eth_balance_wei + inv_eth - inv_gas - inv_bribe >= (
+                current_ledger.min_dust_sentinel_wei
+            )
+            if reth_ok and eth_ok:
+                prev_profit = current_ledger.cumulative_realized_virtual_profit_wei
+                current_ledger = current_ledger.apply_virtual_burn(
+                    inv_reth,
+                    inv_eth,
+                    inv_gas,
+                    inv_bribe,
+                    replacement_cost_wei=inv_replacement,
+                )
+                fill_applied = True
+                fill_status = SHADOW_ONLY_FILL_STATUS
+                fill_reth = inv_reth
+                fill_eth = inv_eth
+                fill_replacement = inv_replacement
+                fill_gas = inv_gas
+                fill_bribe = inv_bribe
+                fill_profit = current_ledger.cumulative_realized_virtual_profit_wei - prev_profit
+            else:
+                fill_status = "skipped_dust_sentinel_guard"
+                reasons.append("virtual_ledger_dust_sentinel_guard")
+
+        comparisons.append(
+            BurnShadowComparison(
+                block_number=observation.block_number,
+                tx_hash=burn.tx_hash,
+                tx_index=burn.tx_index,
+                log_index=burn.log_index,
+                actual_burner=burn.burner,
+                actual_winner_kind=winner_kind,
+                reth_wei=burn.reth_wei,
+                eth_wei=burn.eth_wei,
+                size_bucket=size_bucket,
+                base_fee_band=base_fee_band,
+                is_small_burn=is_small,
+                engine_mode=decision.mode,
+                inventory_ev_wei=decision.inventory_ev_wei,
+                atomic_ev_wei=decision.atomic_ev_wei,
+                recommended_inventory_reth_wei=decision.recommended_inventory_reth_wei,
+                recommended_atomic_reth_wei=decision.recommended_atomic_reth_wei,
+                recommended_bribe_wei=decision.recommended_bribe_wei,
+                expected_net_profit_wei=decision.expected_net_profit_wei,
+                inventory_win_used_ppm=decision.inventory_win_used_ppm,
+                inventory_win_level=decision.inventory_win_level,
+                atomic_win_ppm=decision.atomic_win_ppm,
+                atomic_win_level=decision.atomic_win_level,
+                reasons=tuple(reasons),
+                virtual_fill_applied=fill_applied,
+                virtual_fill_status=fill_status,
+                virtual_fill_reth_wei=fill_reth,
+                virtual_fill_eth_received_wei=fill_eth,
+                virtual_fill_replacement_cost_wei=fill_replacement,
+                virtual_fill_gas_cost_wei=fill_gas,
+                virtual_fill_bribe_wei=fill_bribe,
+                virtual_fill_profit_wei=fill_profit,
+                decision=decision,
+            )
+        )
+
+    idle_eval = _evaluate_idle_collateral(
+        observation,
+        current_ledger,
+        policy,
+        win_model,
+        gas_profile=gp,
+        minipool_count=minipool_count,
+        eth_price_usd_micros=eth_price_usd_micros,
+        revert_cost_wei=revert_cost_wei,
+        use_lower_bound=use_lower_bound,
+    )
+
+    pre_rebal = current_ledger
+    if dex_liquid and dex_cost is not None:
+        current_ledger = current_ledger.maybe_virtual_rebalance(
+            observation.base_fee_wei,
+            dex_cost,
+            rebalance_gas=rebalance_gas,
+            timestamp_s=observation.timestamp,
+        )
+    rebal_executed = current_ledger.virtual_rebalances_count > pre_rebal.virtual_rebalances_count
+    rebalance = VirtualRebalanceDelta(
+        executed=rebal_executed,
+        eth_spent_wei=(
+            current_ledger.cumulative_rebalance_eth_spent_wei
+            - pre_rebal.cumulative_rebalance_eth_spent_wei
+        ),
+        reth_acquired_wei=(
+            current_ledger.cumulative_rebalance_reth_acquired_wei
+            - pre_rebal.cumulative_rebalance_reth_acquired_wei
+        ),
+        gas_cost_wei=(
+            current_ledger.cumulative_rebalance_gas_spent_wei
+            - pre_rebal.cumulative_rebalance_gas_spent_wei
+        ),
+        status=SHADOW_ONLY_FILL_STATUS if rebal_executed else NOT_APPLIED_FILL_STATUS,
+    )
+
+    return BlockShadowEvaluation(
+        block_number=observation.block_number,
+        block_hash=observation.block_hash,
+        pricing_block_number=observation.pricing_block_number,
+        timestamp=observation.timestamp,
+        base_fee_wei=observation.base_fee_wei,
+        base_fee_band=base_fee_band,
+        exchange_rate_wad=observation.exchange_rate_wad,
+        reth_total_collateral_wei=observation.reth_total_collateral_wei,
+        best_dex_venue=observation.best_dex_venue,
+        best_dex_effective_cost_wad=dex_cost,
+        best_dex_liquidity=observation.best_dex_liquidity,
+        spread_bps=_compute_spread_bps(observation.exchange_rate_wad, dex_cost),
+        burn_comparisons=tuple(comparisons),
+        idle_collateral=idle_eval,
+        rebalance=rebalance,
+        ledger_before=ledger,
+        ledger_after=current_ledger,
+    )
+
+
+def summarize_shadow_evaluations(
+    evaluations: Sequence[BlockShadowEvaluation],
+    *,
+    start_ledger: VirtualInventoryLedger,
+    end_ledger: VirtualInventoryLedger,
+    tracked_burner: str = TRACKED_BURNER_ADDRESS,
+    small_burn_threshold_reth_wei: int = DEFAULT_SMALL_BURN_THRESHOLD_RETH_WEI,
+) -> dict[str, Any]:
+    """Compute pure-integer aggregate summary metrics over evaluated shadow blocks."""
+    if not isinstance(start_ledger, VirtualInventoryLedger):
+        raise TypeError("start_ledger must be a VirtualInventoryLedger")
+    if not isinstance(end_ledger, VirtualInventoryLedger):
+        raise TypeError("end_ledger must be a VirtualInventoryLedger")
+    tracked = _normalize_address(tracked_burner, "tracked_burner")
+    _check_positive_int(small_burn_threshold_reth_wei, "small_burn_threshold_reth_wei")
+
+    mode_counts: dict[str, int] = {
+        ExecutionMode.LIGHT_INVENTORY.value: 0,
+        ExecutionMode.PURE_ATOMIC.value: 0,
+        ExecutionMode.HYBRID_SPLIT.value: 0,
+        ExecutionMode.REJECT.value: 0,
+    }
+    idle_mode_counts: dict[str, int] = {
+        ExecutionMode.LIGHT_INVENTORY.value: 0,
+        ExecutionMode.PURE_ATOMIC.value: 0,
+        ExecutionMode.HYBRID_SPLIT.value: 0,
+        ExecutionMode.REJECT.value: 0,
+    }
+    burns_observed = 0
+    tracked_wins = 0
+    other_wins = 0
+    small_burns_observed = 0
+    tracked_small_burns = 0
+    tracked_small_agreed = 0
+    directional_small_agreed = 0
+    virtual_fills_applied = 0
+
+    for block_eval in evaluations:
+        if not isinstance(block_eval, BlockShadowEvaluation):
+            raise TypeError("every evaluation must be a BlockShadowEvaluation")
+        if block_eval.idle_collateral is not None:
+            idle_mode_counts[block_eval.idle_collateral.engine_mode.value] += 1
+        for comp in block_eval.burn_comparisons:
+            burns_observed += 1
+            mode_counts[comp.engine_mode.value] += 1
+            if comp.virtual_fill_applied:
+                virtual_fills_applied += 1
+            is_tracked = comp.actual_burner == tracked
+            if is_tracked:
+                tracked_wins += 1
+            else:
+                other_wins += 1
+            if comp.reth_wei < small_burn_threshold_reth_wei:
+                small_burns_observed += 1
+                chose_inventory = comp.engine_mode in (
+                    ExecutionMode.LIGHT_INVENTORY,
+                    ExecutionMode.HYBRID_SPLIT,
+                )
+                if is_tracked:
+                    tracked_small_burns += 1
+                    if chose_inventory:
+                        tracked_small_agreed += 1
+                if chose_inventory == is_tracked:
+                    directional_small_agreed += 1
+
+    tracked_small_bps = (
+        (tracked_small_agreed * BPS_SCALE) // tracked_small_burns
+        if tracked_small_burns > 0
+        else None
+    )
+    directional_small_bps = (
+        (directional_small_agreed * BPS_SCALE) // small_burns_observed
+        if small_burns_observed > 0
+        else None
+    )
+
+    nav_delta_vs_hodl: str | None = None
+    if evaluations:
+        final_rate = evaluations[-1].exchange_rate_wad
+        nav_delta_vs_hodl = str(
+            end_ledger.nav_eth_wei(final_rate) - start_ledger.nav_eth_wei(final_rate)
+        )
+
+    return {
+        "blocks_observed": len(evaluations),
+        "burns_observed": burns_observed,
+        "tracked_burner": tracked,
+        "tracked_burner_wins_observed": tracked_wins,
+        "other_burner_wins_observed": other_wins,
+        "engine_mode_breakdown": mode_counts,
+        "idle_collateral_mode_breakdown": idle_mode_counts,
+        "virtual_fills_applied": virtual_fills_applied,
+        "agreement_with_tracked_on_small_burns": {
+            "small_burn_threshold_reth_wei": str(small_burn_threshold_reth_wei),
+            "small_burns_observed": small_burns_observed,
+            "tracked_small_burns_observed": tracked_small_burns,
+            "tracked_small_burns_engine_inventory": tracked_small_agreed,
+            "tracked_small_burn_agreement_bps": tracked_small_bps,
+            "directional_small_burn_agreements": directional_small_agreed,
+            "directional_small_burn_agreement_bps": directional_small_bps,
+        },
+        "virtual_ledger_start": start_ledger.to_dict(),
+        "virtual_ledger_end": end_ledger.to_dict(),
+        "counterfactual_net_eth_delta_wei": str(
+            end_ledger.eth_balance_wei - start_ledger.eth_balance_wei
+        ),
+        "counterfactual_net_reth_delta_wei": str(
+            end_ledger.reth_balance_wei - start_ledger.reth_balance_wei
+        ),
+        "counterfactual_realized_virtual_profit_wei": str(
+            end_ledger.cumulative_realized_virtual_profit_wei
+        ),
+        "counterfactual_nav_delta_vs_hodl_wei": nav_delta_vs_hodl,
+        "virtual_rebalances_count": end_ledger.virtual_rebalances_count,
+        "shadow_only_disclaimer": SHADOW_ONLY_DISCLAIMER,
+    }
+
+
+def build_shadow_report(fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a sealed shadow report with deterministic ``report_sha256``."""
+    report = {key: value for key, value in fields.items() if key != "report_sha256"}
+    report["schema"] = SHADOW_REPORT_SCHEMA
+    report["execution_eligible"] = False
+    report["release_permitted"] = False
+    report["report_sha256"] = sha256_hex(canonical_json(report))
+    return report

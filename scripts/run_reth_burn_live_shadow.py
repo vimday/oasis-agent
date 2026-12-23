@@ -1,0 +1,1114 @@
+#!/usr/bin/env python3
+"""Bounded, read-only Ethereum Mainnet rETH burn live shadow monitor CLI.
+
+Observes live blocks via JSON-RPC, evaluates our empirically calibrated ``burn_win_model`` +
+``inventory_regime`` decision engine in real time against a counterfactual
+``VirtualInventoryLedger``, and compares every decision head-to-head against actual on-chain
+``TokensBurned`` winners in the same block.
+
+Hard safety invariants:
+- Observation only: zero private keys, zero signing, zero broadcasts, never reads ``.env``.
+- Every JSON-RPC request is reserved BEFORE I/O on a fresh original SQLite ``RpcBudget`` ledger
+  and never refunded or reset.
+- First HTTP non-200, HTTP 429, JSON-RPC error, transport failure, or malformed payload stops
+  the run one-shot and writes a partial ``shadow_report.json`` with ``fault`` set.
+- Raw request and response bytes are retained under ``out_dir/rpc/`` with SHA-256 digests.
+- Optional ``out_dir/STOP`` sentinel file halts the polling loop cleanly before the next poll.
+- Output carries ``schema: "oasis.reth-burn-live-shadow.v1"``, deterministic ``report_sha256``,
+  ``execution_eligible: false``, and ``release_permitted: false``.
+"""
+
+import argparse
+import json
+import math
+import re
+import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Final, NoReturn
+from urllib.parse import urlsplit
+
+import httpx
+from eth_abi.abi import decode as abi_decode
+from eth_abi.abi import encode as abi_encode
+from eth_abi.exceptions import DecodingError
+from eth_hash.auto import keccak
+
+from oasis_agent.fastpath.burn_competition import (
+    RETH_TOKEN,
+    TOKENS_BURNED_TOPIC0,
+    WETH,
+    BurnPanel,
+    load_burn_panel,
+)
+from oasis_agent.fastpath.burn_win_model import fit_win_model
+from oasis_agent.fastpath.inventory_regime import (
+    MAX_MINIPOOL_COUNT,
+    WAD,
+    InventoryRiskPolicy,
+)
+from oasis_agent.fastpath.reth_shadow_monitor import (
+    DEFAULT_MAX_INVENTORY_ETH_WEI,
+    DEFAULT_REBALANCE_GAS,
+    DEFAULT_SMALL_BURN_THRESHOLD_RETH_WEI,
+    SHADOW_REPORT_SCHEMA,
+    TRACKED_BURNER_ADDRESS,
+    BlockObservation,
+    BlockShadowEvaluation,
+    ObservedBurn,
+    VirtualInventoryLedger,
+    build_shadow_report,
+    evaluate_live_block,
+    select_shadow_gas_profile,
+    summarize_shadow_evaluations,
+)
+from oasis_agent.models.common import canonical_json, sha256_hex
+from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
+
+CHAIN_ID: Final[int] = 1
+DEFAULT_RPC_URL: Final[str] = "https://eth.drpc.org"
+SOURCE_ALIAS: Final[str] = "drpc"
+MULTICALL3: Final[str] = "0xca11bde05977b3631167028862be2a173976ca11"
+UNIV3_POOLS: Final[tuple[tuple[str, str, int], ...]] = (
+    ("univ3_100", "0x553e9c493678d8606d6a5ba284643db2110df823", 100),
+    ("univ3_500", "0xa4e0faa58465a2d369aa21b3e42d43374c6f9613", 500),
+)
+UNIV4_STATE_VIEW: Final[str] = "0x7ffe42c4a5deea5b0fec41c94c136cf115597227"
+# Dominant Ethereum Mainnet Uniswap v4 rETH pool ID (public on-chain bytes32 identifier).
+UNIV4_DOMINANT_POOL_ID: Final[str] = (
+    "0xf24af07c4397096fc200645ae2f8b2676428fdea5e52bdef7772827b095b4f4d"
+)
+
+FEE_DENOMINATOR: Final[int] = 1_000_000
+Q192: Final[int] = 1 << 192
+MAX_RESPONSE_BYTES: Final[int] = 16 * 1024 * 1024
+LEDGER_NAME: Final[str] = "original.sqlite3"
+REPORT_NAME: Final[str] = "shadow_report.json"
+STOP_FILE_NAME: Final[str] = "STOP"
+V4_SANITY_BAND_BPS: Final[int] = 1_000  # +/- 10% sanity band vs rETH protocol rate
+
+ALLOWED_METHODS: Final[frozenset[str]] = frozenset(
+    {"eth_chainId", "eth_getBlockByNumber", "eth_call", "eth_getLogs"}
+)
+
+HttpPost = Callable[[str, bytes], tuple[int, bytes]]
+
+
+def _selector(signature: str) -> bytes:
+    return keccak(signature.encode())[:4]
+
+
+SEL_AGGREGATE3: Final[bytes] = _selector("aggregate3((address,bool,bytes)[])")
+SEL_GET_BLOCK_NUMBER: Final[bytes] = _selector("getBlockNumber()")
+SEL_GET_EXCHANGE_RATE: Final[bytes] = _selector("getExchangeRate()")
+SEL_GET_TOTAL_COLLATERAL: Final[bytes] = _selector("getTotalCollateral()")
+SEL_TOKEN0: Final[bytes] = _selector("token0()")
+SEL_TOKEN1: Final[bytes] = _selector("token1()")
+SEL_FEE: Final[bytes] = _selector("fee()")
+SEL_SLOT0: Final[bytes] = _selector("slot0()")
+SEL_LIQUIDITY: Final[bytes] = _selector("liquidity()")
+SEL_V4_GET_SLOT0: Final[bytes] = _selector("getSlot0(bytes32)")
+SEL_V4_GET_LIQUIDITY: Final[bytes] = _selector("getLiquidity(bytes32)")
+
+HEADER_SUBCALLS: Final[int] = 3
+UNIV3_POOL_SUBCALLS: Final[int] = 5
+UNIV4_SUBCALLS: Final[int] = 2
+TOTAL_SUBCALLS: Final[int] = (
+    HEADER_SUBCALLS + UNIV3_POOL_SUBCALLS * len(UNIV3_POOLS) + UNIV4_SUBCALLS
+)
+
+_QTY_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{1,64}")
+_HASH32_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{64}")
+_ADDR_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{40}")
+_HEX_DATA_RE: Final[re.Pattern[str]] = re.compile(r"0x(?:[0-9a-fA-F]{2})*")
+_METHOD_SAFE_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_]{1,48}")
+_DECIMAL_RE: Final[re.Pattern[str]] = re.compile(r"(0|[1-9][0-9]*)(?:\.([0-9]+))?")
+
+
+class MalformedResponse(ValueError):
+    """A provider response failed structural or semantic validation."""
+
+
+class ShadowMonitorFault(Exception):
+    """One-shot stop condition; carries the ``fault`` fields of ``shadow_report.json``."""
+
+    def __init__(self, stage: str, error_type: str, detail: str) -> None:
+        super().__init__(f"{stage}: {error_type}: {detail}")
+        self.stage = stage
+        self.error_type = error_type
+        self.detail = detail
+
+    def as_dict(self) -> dict[str, str]:
+        return {"stage": self.stage, "error_type": self.error_type, "detail": self.detail}
+
+
+def _malformed(message: str) -> NoReturn:
+    raise MalformedResponse(message)
+
+
+def _ceil_div(numerator: int, denominator: int) -> int:
+    if denominator <= 0:
+        raise ValueError("denominator must be positive")
+    return -((-numerator) // denominator)
+
+
+# --------------------------------------------------------------------------- strict parsing
+
+
+def parse_decimal_units(text: str, decimals: int, name: str) -> int:
+    """Parse a non-negative decimal string strictly into integer base units (no floats)."""
+    if not isinstance(text, str):
+        raise TypeError(f"{name} must be a string")
+    match = _DECIMAL_RE.fullmatch(text.strip())
+    if match is None:
+        raise ValueError(f"{name} must be a non-negative decimal, got {text!r}")
+    whole, frac = match.group(1), match.group(2) or ""
+    if len(frac) > decimals:
+        raise ValueError(f"{name} has more than {decimals} decimal places: {text!r}")
+    scale: int = pow(10, decimals)
+    return int(whole) * scale + int(frac.ljust(decimals, "0") or "0")
+
+
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            _malformed("duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def _reject_number(_: str) -> NoReturn:
+    _malformed("nonstandard or floating-point JSON number")
+
+
+def strict_json_loads(raw: bytes) -> object:
+    """Strictly parse JSON bytes rejecting floats, NaN/Infinity, and duplicate keys."""
+    try:
+        return json.loads(
+            raw,
+            object_pairs_hook=_unique_pairs,
+            parse_constant=_reject_number,
+            parse_float=_reject_number,
+        )
+    except MalformedResponse:
+        raise
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise MalformedResponse(f"invalid JSON: {type(exc).__name__}") from exc
+
+
+def validate_rpc_url(url: str) -> str:
+    """Accept only a plain https URL without credentials, query, or fragment."""
+    if not isinstance(url, str) or not url or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise ValueError("RPC URL must be a non-empty string without whitespace")
+    parts = urlsplit(url)
+    if parts.scheme != "https":
+        raise ValueError("RPC URL must use https")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError("RPC URL must not contain userinfo")
+    if parts.query or "?" in url:
+        raise ValueError("RPC URL must not contain a query")
+    if parts.fragment or "#" in url:
+        raise ValueError("RPC URL must not contain a fragment")
+    if not parts.hostname:
+        raise ValueError("RPC URL must contain a host")
+    _ = parts.port
+    return url
+
+
+def _qty(value: object, label: str) -> int:
+    if not isinstance(value, str) or _QTY_RE.fullmatch(value) is None:
+        _malformed(f"{label} must be a hex quantity")
+    return int(value, 16)
+
+
+def _hash32(value: object, label: str) -> str:
+    if not isinstance(value, str) or _HASH32_RE.fullmatch(value) is None:
+        _malformed(f"{label} must be a 32-byte hex string")
+    return value.lower()
+
+
+def _address(value: object, label: str) -> str:
+    if not isinstance(value, str) or _ADDR_RE.fullmatch(value) is None:
+        _malformed(f"{label} must be a 20-byte hex address")
+    return value.lower()
+
+
+# --------------------------------------------------------------------------- price math
+
+
+def spot_rate_wad(sqrt_price_x96: int, *, invert: bool = False) -> int:
+    """Floor of ETH/WETH per rETH (1e18 scale) from exact ``sqrtPriceX96``."""
+    if type(sqrt_price_x96) is not int or not 0 < sqrt_price_x96 < (1 << 160):
+        raise ValueError("sqrtPriceX96 must be a positive uint160")
+    sq = sqrt_price_x96 * sqrt_price_x96
+    if invert:
+        return (Q192 * WAD) // sq
+    return (sq * WAD) >> 192
+
+
+def effective_cost_wad(sqrt_price_x96: int, fee_pips: int, *, invert: bool = False) -> int:
+    """Ceil of the fee-inclusive ETH/WETH cost per rETH (1e18 scale) from ``sqrtPriceX96``."""
+    if type(fee_pips) is not int or not 0 <= fee_pips < FEE_DENOMINATOR:
+        raise ValueError("fee_pips must be in 0..999999")
+    spot_rate_wad(sqrt_price_x96, invert=invert)
+    sq = sqrt_price_x96 * sqrt_price_x96
+    if invert:
+        return _ceil_div(Q192 * WAD * FEE_DENOMINATOR, sq * (FEE_DENOMINATOR - fee_pips))
+    return _ceil_div(sq * WAD * FEE_DENOMINATOR, Q192 * (FEE_DENOMINATOR - fee_pips))
+
+
+def select_best_venue(pools: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    """Lowest effective cost among usable pools with nonzero liquidity."""
+    best: Mapping[str, Any] | None = None
+    for pool in pools:
+        if not pool.get("usable", False) or pool["liquidity"] <= 0:
+            continue
+        if best is None or pool["effective_cost_wad"] < best["effective_cost_wad"]:
+            best = pool
+    return best
+
+
+# --------------------------------------------------------------------------- multicall & log codec
+
+
+def build_block_subcalls(
+    *, v4_pool_id: str = UNIV4_DOMINANT_POOL_ID
+) -> list[tuple[str, bool, bytes]]:
+    """Ordered ``(target, allowFailure, calldata)`` subcalls for one live block snapshot.
+
+    Mandatory reads (Multicall3 block number, rETH exchange rate & total collateral, and both
+    UniV3 rETH/WETH pools) set ``allowFailure=False``. Uniswap v4 StateView subcalls set
+    ``allowFailure=True`` so a differing/uninitialized v4 pool never faults the block.
+    """
+    pool_id_hex = _hash32(v4_pool_id, "v4_pool_id")
+    pool_id_bytes = bytes.fromhex(pool_id_hex[2:])
+    calls: list[tuple[str, bool, bytes]] = [
+        (MULTICALL3, False, SEL_GET_BLOCK_NUMBER),
+        (RETH_TOKEN, False, SEL_GET_EXCHANGE_RATE),
+        (RETH_TOKEN, False, SEL_GET_TOTAL_COLLATERAL),
+    ]
+    for _, address, _ in UNIV3_POOLS:
+        calls.extend(
+            (address, False, selector)
+            for selector in (SEL_TOKEN0, SEL_TOKEN1, SEL_FEE, SEL_SLOT0, SEL_LIQUIDITY)
+        )
+    calls.append((UNIV4_STATE_VIEW, True, SEL_V4_GET_SLOT0 + pool_id_bytes))
+    calls.append((UNIV4_STATE_VIEW, True, SEL_V4_GET_LIQUIDITY + pool_id_bytes))
+    return calls
+
+
+def encode_aggregate3(calls: Sequence[tuple[str, bool, bytes]]) -> str:
+    """Encode Multicall3 ``aggregate3((address,bool,bytes)[])`` calldata."""
+    payload = abi_encode(["(address,bool,bytes)[]"], [list(calls)])
+    return "0x" + (SEL_AGGREGATE3 + payload).hex()
+
+
+def decode_aggregate3_raw(result: object, expected: int) -> list[tuple[bool, bytes]]:
+    """Strictly decode ``(bool success, bytes returnData)[]`` preserving per-call flags."""
+    if not isinstance(result, str) or _HEX_DATA_RE.fullmatch(result) is None:
+        _malformed("eth_call result must be 0x-prefixed even-length hex")
+    raw = bytes.fromhex(result[2:])
+    try:
+        (items,) = abi_decode(["(bool,bytes)[]"], raw)
+    except (DecodingError, ValueError, OverflowError) as exc:
+        raise MalformedResponse(f"aggregate3 return undecodable: {type(exc).__name__}") from exc
+    if abi_encode(["(bool,bytes)[]"], [list(items)]) != raw:
+        _malformed("aggregate3 return is not canonically encoded")
+    if len(items) != expected:
+        _malformed(f"aggregate3 returned {len(items)} results, expected {expected}")
+    return [(bool(success), bytes(data)) for success, data in items]
+
+
+def _word_uint(data: bytes, label: str, bits: int = 256) -> int:
+    if len(data) != 32:
+        _malformed(f"{label} must return exactly one 32-byte word")
+    value = int.from_bytes(data, "big")
+    if value >> bits:
+        _malformed(f"{label} exceeds uint{bits}")
+    return value
+
+
+def _word_address(data: bytes, label: str) -> str:
+    return "0x" + _word_uint(data, label, 160).to_bytes(20, "big").hex()
+
+
+def _word_int24(data: bytes, label: str) -> int:
+    if len(data) != 32:
+        _malformed(f"{label} must return exactly one 32-byte word")
+    value = int.from_bytes(data, "big", signed=True)
+    if not -(1 << 23) <= value < (1 << 23):
+        _malformed(f"{label} is not a sign-extended int24")
+    return value
+
+
+def _parse_v4_stateview(
+    slot0_item: tuple[bool, bytes],
+    liq_item: tuple[bool, bytes],
+    *,
+    exchange_rate_wad: int,
+    v4_pool_id: str,
+    v4_orientation: str,
+) -> dict[str, Any]:
+    """Decode optional UniV4 StateView subcalls without faulting the block on pool mismatch."""
+    invert = v4_orientation == "eth_reth"
+    base: dict[str, Any] = {
+        "venue": "univ4_stateview",
+        "address": UNIV4_STATE_VIEW,
+        "pool_id": v4_pool_id.lower(),
+        "orientation": v4_orientation,
+        "usable": False,
+        "status": "subcall_failed",
+        "fee_pips": None,
+        "protocol_fee": None,
+        "sqrt_price_x96": 0,
+        "tick": None,
+        "liquidity": 0,
+        "spot_rate_wad": None,
+        "effective_cost_wad": None,
+    }
+    slot0_ok, slot0_raw = slot0_item
+    liq_ok, liq_raw = liq_item
+    if not slot0_ok or not liq_ok:
+        return base
+    if len(slot0_raw) != 4 * 32 or len(liq_raw) != 32:
+        base["status"] = "unexpected_return_size"
+        return base
+    try:
+        sqrt_price = _word_uint(slot0_raw[0:32], "v4.sqrtPriceX96", 160)
+        tick = _word_int24(slot0_raw[32:64], "v4.tick")
+        protocol_fee = _word_uint(slot0_raw[64:96], "v4.protocolFee", 24)
+        lp_fee = _word_uint(slot0_raw[96:128], "v4.lpFee", 24)
+        liquidity = _word_uint(liq_raw, "v4.liquidity", 128)
+    except MalformedResponse:
+        base["status"] = "malformed_return"
+        return base
+
+    base["sqrt_price_x96"] = sqrt_price
+    base["tick"] = tick
+    base["protocol_fee"] = protocol_fee
+    base["fee_pips"] = lp_fee
+    base["liquidity"] = liquidity
+
+    if sqrt_price == 0:
+        base["status"] = "uninitialized"
+        return base
+    if lp_fee >= FEE_DENOMINATOR:
+        base["status"] = "invalid_lp_fee"
+        return base
+
+    spot = spot_rate_wad(sqrt_price, invert=invert)
+    cost = effective_cost_wad(sqrt_price, lp_fee, invert=invert)
+    base["spot_rate_wad"] = spot
+    base["effective_cost_wad"] = cost
+
+    low = (exchange_rate_wad * (10_000 - V4_SANITY_BAND_BPS)) // 10_000
+    high = _ceil_div(exchange_rate_wad * (10_000 + V4_SANITY_BAND_BPS), 10_000)
+    if not low <= spot <= high:
+        base["status"] = "orientation_or_price_sanity_mismatch"
+        return base
+    if liquidity <= 0:
+        base["status"] = "zero_liquidity"
+        return base
+    base["usable"] = True
+    base["status"] = "ok"
+    return base
+
+
+def parse_multicall_state(
+    expected_block: int,
+    results: Sequence[tuple[bool, bytes]],
+    *,
+    v4_pool_id: str = UNIV4_DOMINANT_POOL_ID,
+    v4_orientation: str = "eth_reth",
+) -> dict[str, Any]:
+    """Validate Multicall3 ``aggregate3`` returns and derive best DEX effective cost."""
+    if len(results) != TOTAL_SUBCALLS:
+        _malformed(f"expected {TOTAL_SUBCALLS} subcall results, got {len(results)}")
+    mandatory_count = HEADER_SUBCALLS + UNIV3_POOL_SUBCALLS * len(UNIV3_POOLS)
+    failed = [idx for idx in range(mandatory_count) if not results[idx][0]]
+    if failed:
+        raise ShadowMonitorFault("block_state", "SubcallFailed", f"mandatory subcalls {failed}")
+
+    reported_block = _word_uint(results[0][1], "getBlockNumber")
+    if reported_block != expected_block:
+        raise ShadowMonitorFault(
+            "block_state",
+            "BlockNumberMismatch",
+            f"eth_call at {expected_block} reported {reported_block}",
+        )
+    exchange_rate_wad = _word_uint(results[1][1], "getExchangeRate")
+    if exchange_rate_wad == 0:
+        _malformed("rETH getExchangeRate returned zero")
+    total_collateral_wei = _word_uint(results[2][1], "getTotalCollateral")
+
+    pools: list[dict[str, Any]] = []
+    for index, (venue, address, fee_pips) in enumerate(UNIV3_POOLS):
+        offset = HEADER_SUBCALLS + index * UNIV3_POOL_SUBCALLS
+        part = [results[offset + i][1] for i in range(UNIV3_POOL_SUBCALLS)]
+        token0 = _word_address(part[0], f"{venue}.token0")
+        token1 = _word_address(part[1], f"{venue}.token1")
+        if token0 != RETH_TOKEN or token1 != WETH:
+            raise ShadowMonitorFault(
+                "block_state", "PoolTokenMismatch", f"{address} token0={token0} token1={token1}"
+            )
+        fee_read = _word_uint(part[2], f"{venue}.fee", 24)
+        if fee_read != fee_pips:
+            raise ShadowMonitorFault(
+                "block_state", "PoolFeeMismatch", f"{address} fee {fee_read} != {fee_pips}"
+            )
+        slot0 = part[3]
+        if len(slot0) != 7 * 32:
+            _malformed(f"{venue}.slot0 must return seven 32-byte words")
+        sqrt_price = _word_uint(slot0[:32], f"{venue}.sqrtPriceX96", 160)
+        if sqrt_price == 0:
+            _malformed(f"{venue}.sqrtPriceX96 is zero")
+        tick = _word_int24(slot0[32:64], f"{venue}.tick")
+        liquidity = _word_uint(part[4], f"{venue}.liquidity", 128)
+        pools.append(
+            {
+                "venue": venue,
+                "address": address,
+                "fee_pips": fee_pips,
+                "token0": token0,
+                "token1": token1,
+                "sqrt_price_x96": sqrt_price,
+                "tick": tick,
+                "liquidity": liquidity,
+                "spot_rate_wad": spot_rate_wad(sqrt_price),
+                "effective_cost_wad": effective_cost_wad(sqrt_price, fee_pips),
+                "usable": liquidity > 0,
+                "status": "ok" if liquidity > 0 else "zero_liquidity",
+            }
+        )
+
+    v4_pool = _parse_v4_stateview(
+        results[mandatory_count],
+        results[mandatory_count + 1],
+        exchange_rate_wad=exchange_rate_wad,
+        v4_pool_id=v4_pool_id,
+        v4_orientation=v4_orientation,
+    )
+    pools.append(v4_pool)
+
+    best = select_best_venue(pools)
+    return {
+        "pricing_block_number": expected_block,
+        "exchange_rate_wad": exchange_rate_wad,
+        "reth_total_collateral_wei": total_collateral_wei,
+        "pools": pools,
+        "best_dex_venue": None if best is None else best["venue"],
+        "best_dex_effective_cost_wad": None if best is None else best["effective_cost_wad"],
+        "best_dex_liquidity": 0 if best is None else best["liquidity"],
+    }
+
+
+def decode_block_header(raw: object) -> dict[str, Any]:
+    """Strictly decode an ``eth_getBlockByNumber`` header."""
+    if not isinstance(raw, dict):
+        _malformed("block header must be an object")
+    return {
+        "block_number": _qty(raw.get("number"), "block.number"),
+        "block_hash": _hash32(raw.get("hash"), "block.hash"),
+        "parent_hash": _hash32(raw.get("parentHash"), "block.parentHash"),
+        "timestamp": _qty(raw.get("timestamp"), "block.timestamp"),
+        "base_fee_wei": _qty(raw.get("baseFeePerGas"), "block.baseFeePerGas"),
+    }
+
+
+def decode_tokens_burned_log(
+    log: object, *, expected_block_number: int, expected_block_hash: str
+) -> ObservedBurn:
+    """Decode one rETH ``TokensBurned`` log; reject removed, foreign, or reorged logs."""
+    if not isinstance(log, dict):
+        _malformed("log must be an object")
+    if "removed" in log and log["removed"] is not False:
+        _malformed("removed (reorged) log rejected")
+    if _address(log.get("address"), "log.address") != RETH_TOKEN:
+        _malformed("log address is not rETH")
+    block_number = _qty(log.get("blockNumber"), "log.blockNumber")
+    if block_number != expected_block_number:
+        _malformed(f"log blockNumber {block_number} != expected {expected_block_number}")
+    block_hash = _hash32(log.get("blockHash"), "log.blockHash")
+    if block_hash != expected_block_hash:
+        raise ShadowMonitorFault(
+            f"logs:{expected_block_number}",
+            "ReorgDetected",
+            f"log blockHash {block_hash} != header {expected_block_hash}",
+        )
+    topics = log.get("topics")
+    if not isinstance(topics, list) or len(topics) != 2:
+        _malformed("TokensBurned log must have exactly two topics")
+    if _hash32(topics[0], "log.topic0") != TOKENS_BURNED_TOPIC0:
+        _malformed("log topic0 is not TokensBurned")
+    topic1 = _hash32(topics[1], "log.topic1")
+    if topic1[2:26] != "0" * 24:
+        _malformed("burner topic has nonzero high bytes")
+    data = log.get("data")
+    if not isinstance(data, str) or re.fullmatch(r"0x[0-9a-fA-F]{192}", data) is None:
+        _malformed("TokensBurned data must be three 32-byte words")
+    reth_wei = int(data[2:66], 16)
+    eth_wei = int(data[66:130], 16)
+    return ObservedBurn(
+        burner="0x" + topic1[26:],
+        reth_wei=reth_wei,
+        eth_wei=eth_wei,
+        tx_hash=_hash32(log.get("transactionHash"), "log.transactionHash"),
+        tx_index=_qty(log.get("transactionIndex"), "log.transactionIndex"),
+        log_index=_qty(log.get("logIndex"), "log.logIndex"),
+    )
+
+
+# --------------------------------------------------------------------------- transport & ledger
+
+
+def make_http_post(client: httpx.Client) -> HttpPost:
+    """Return a bounded https poster backed by ``client`` with a hard response size cap."""
+
+    def http_post(url: str, body: bytes) -> tuple[int, bytes]:
+        with client.stream(
+            "POST", url, content=body, headers={"Content-Type": "application/json"}
+        ) as reply:
+            chunks: list[bytes] = []
+            size = 0
+            for chunk in reply.iter_bytes():
+                size += len(chunk)
+                if size > MAX_RESPONSE_BYTES:
+                    raise MalformedResponse("response exceeds size cap")
+                chunks.append(chunk)
+            return reply.status_code, b"".join(chunks)
+
+    return http_post
+
+
+class _ShadowRpc:
+    """Ledger-reserved JSON-RPC lane that retains raw request/response bytes per call."""
+
+    def __init__(
+        self,
+        root: Path,
+        url: str,
+        policy: BudgetPolicy,
+        http_post: HttpPost,
+        clock: Callable[[], int],
+        sleep: Callable[[float], None],
+    ) -> None:
+        self.root = root
+        self.url = url
+        self.policies = (policy,)
+        self.http_post = http_post
+        self.clock = clock
+        self.sleep = sleep
+        self.count = 0
+        self.evidence: list[dict[str, Any]] = []
+
+    def used(self) -> int:
+        with RpcBudget(self.root / LEDGER_NAME, self.policies, read_only=True) as budget:
+            return int(budget.counts()[SOURCE_ALIAS])
+
+    def remaining(self) -> int:
+        return self.policies[0].max_requests - self.used()
+
+    def call(self, stage: str, method: str, params: list[object]) -> object:
+        if method not in ALLOWED_METHODS or _METHOD_SAFE_RE.fullmatch(method) is None:
+            raise ShadowMonitorFault(stage, "MethodNotAllowed", method)
+        try:
+            while True:
+                with RpcBudget(
+                    self.root / LEDGER_NAME, self.policies, require_existing=True
+                ) as budget:
+                    wait = budget.reserve_now(SOURCE_ALIAS, clock=self.clock)
+                if not wait:
+                    break
+                self.sleep(wait / 1000 + 0.001)
+        except ValueError as exc:
+            raise ShadowMonitorFault(stage, "BudgetRefused", str(exc)) from exc
+
+        self.count += 1
+        call_id = self.count
+        name = f"{call_id:03d}-{method}"
+        body = canonical_json({"jsonrpc": "2.0", "id": call_id, "method": method, "params": params})
+        request_path = f"rpc/{name}.request"
+        response_path = f"rpc/{name}.response"
+        (self.root / request_path).write_bytes(body)
+        status, raw, transport_error = 0, b"", None
+        try:
+            status, raw = self.http_post(self.url, body)
+        except (httpx.HTTPError, OSError, MalformedResponse) as exc:
+            transport_error = exc
+        (self.root / response_path).write_bytes(raw)
+        self.evidence.append(
+            {
+                "id": call_id,
+                "method": method,
+                "status_code": status,
+                "request_sha256": sha256_hex(body),
+                "response_sha256": sha256_hex(raw),
+                "request_path": request_path,
+                "response_path": response_path,
+            }
+        )
+        if transport_error is not None:
+            raise ShadowMonitorFault(stage, "TransportError", type(transport_error).__name__)
+        if status == 429:
+            raise ShadowMonitorFault(stage, "RateLimited", "HTTP 429")
+        if status != 200:
+            raise ShadowMonitorFault(stage, "HttpStatus", f"HTTP {status}")
+        return self._decode(stage, raw, call_id)
+
+    def _decode(self, stage: str, raw: bytes, call_id: int) -> object:
+        try:
+            envelope = strict_json_loads(raw)
+        except MalformedResponse as exc:
+            raise ShadowMonitorFault(stage, "MalformedResponse", str(exc)) from exc
+        if not isinstance(envelope, dict) or envelope.get("jsonrpc") != "2.0":
+            raise ShadowMonitorFault(stage, "MalformedResponse", "not a JSON-RPC 2.0 object")
+        if envelope.get("id") != call_id:
+            raise ShadowMonitorFault(stage, "MalformedResponse", "JSON-RPC id mismatch")
+        if "error" in envelope:
+            error = envelope["error"]
+            code = error.get("code") if isinstance(error, dict) else None
+            raise ShadowMonitorFault(stage, "JsonRpcError", f"code {code!r}")
+        if "result" not in envelope:
+            raise ShadowMonitorFault(stage, "MalformedResponse", "missing result")
+        return envelope["result"]
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _wall_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def _noop_sleep(_: float) -> None:
+    return None
+
+
+def _load_valid_panel(panel_path: Path) -> BurnPanel:
+    panel = load_burn_panel(panel_path)
+    if panel.fault is not None:
+        raise ValueError("panel carries a collector fault; refusing a partial panel")
+    if not panel.burns:
+        raise ValueError("panel has no burns")
+    return panel
+
+
+def _pool_json(pool: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        **pool,
+        "sqrt_price_x96": str(pool["sqrt_price_x96"]),
+        "liquidity": str(pool["liquidity"]),
+        "spot_rate_wad": None if pool["spot_rate_wad"] is None else str(pool["spot_rate_wad"]),
+        "effective_cost_wad": (
+            None if pool["effective_cost_wad"] is None else str(pool["effective_cost_wad"])
+        ),
+    }
+
+
+def _write_report(out_dir: Path, report: Mapping[str, Any]) -> None:
+    tmp = out_dir / (REPORT_NAME + ".tmp")
+    tmp.write_bytes(canonical_json(report))
+    tmp.replace(out_dir / REPORT_NAME)
+
+
+def run_live_shadow(
+    panel_path: Path,
+    out_dir: Path,
+    *,
+    rpc_url: str = DEFAULT_RPC_URL,
+    max_blocks: int = 15,
+    max_requests: int = 60,
+    poll_interval_s: float = 6.0,
+    min_interval_ms: int = 200,
+    eth_price_usd: str = "3000",
+    minipool_count: int = 1,
+    pricing_mode: str = "pre_state",
+    v4_orientation: str = "eth_reth",
+    use_lower_bound: bool = True,
+    initial_ledger: VirtualInventoryLedger | None = None,
+    policy: InventoryRiskPolicy | None = None,
+    http_post: HttpPost | None = None,
+    clock: Callable[[], int] = _wall_ms,
+    sleep: Callable[[float], None] | None = None,
+    now: Callable[[], datetime] = _utc_now,
+    emit_line: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """Run the bounded read-only Ethereum Mainnet rETH burn shadow monitor."""
+    validate_rpc_url(rpc_url)
+    if type(max_blocks) is not int or not 1 <= max_blocks <= 10_000:
+        raise ValueError("max_blocks must be an integer in 1..10000")
+    if type(max_requests) is not int or not 1 <= max_requests <= 1_000_000:
+        raise ValueError("max_requests must be an integer in 1..1000000")
+    if not isinstance(poll_interval_s, (int, float)) or isinstance(poll_interval_s, bool):
+        raise TypeError("poll_interval_s must be a non-negative number")
+    if not math.isfinite(poll_interval_s) or poll_interval_s < 0:
+        raise ValueError("poll_interval_s must be finite and >= 0")
+    if type(minipool_count) is not int or not 0 <= minipool_count <= MAX_MINIPOOL_COUNT:
+        raise ValueError(f"minipool_count must be an integer in 0..{MAX_MINIPOOL_COUNT}")
+    if pricing_mode not in ("pre_state", "block"):
+        raise ValueError("pricing_mode must be 'pre_state' or 'block'")
+    if v4_orientation not in ("eth_reth", "reth_weth"):
+        raise ValueError("v4_orientation must be 'eth_reth' or 'reth_weth'")
+
+    eth_price_usd_micros = parse_decimal_units(eth_price_usd, 6, "--eth-price-usd")
+    if eth_price_usd_micros <= 0:
+        raise ValueError("--eth-price-usd must be positive")
+
+    budget_policy = BudgetPolicy(SOURCE_ALIAS, max_requests, min_interval_ms)
+    panel = _load_valid_panel(panel_path)
+    win_model = fit_win_model(panel)
+    gas_profile, gas_profile_source = select_shadow_gas_profile(panel, minipool_count)
+
+    start_ledger = VirtualInventoryLedger() if initial_ledger is None else initial_ledger
+    risk_policy = (
+        InventoryRiskPolicy(
+            max_inventory_eth_wei=DEFAULT_MAX_INVENTORY_ETH_WEI,
+            min_dust_sentinel_wei=start_ledger.min_dust_sentinel_wei,
+            target_rebal_base_fee_wei=start_ledger.rebalance_base_fee_ceiling_wei,
+        )
+        if policy is None
+        else policy
+    )
+
+    if out_dir.is_symlink():
+        raise ValueError(f"refusing symlink output directory: {out_dir}")
+    if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
+        raise FileExistsError(f"output directory must be new or empty: {out_dir}")
+    (out_dir / "rpc").mkdir(parents=True, exist_ok=True)
+    ledger_path = out_dir / LEDGER_NAME
+    if ledger_path.exists():
+        raise FileExistsError("refusing to reuse an existing RPC ledger")
+    with RpcBudget(ledger_path, (budget_policy,)):
+        pass
+
+    # Zero sleeps automatically when a synthetic transport is injected in tests.
+    effective_sleep: Callable[[float], None]
+    if sleep is not None:
+        effective_sleep = sleep
+    elif http_post is not None:
+        effective_sleep = _noop_sleep
+    else:
+        effective_sleep = time.sleep
+
+    started_at = now()
+    evaluations: list[BlockShadowEvaluation] = []
+    block_records: list[dict[str, Any]] = []
+    current_ledger = start_ledger
+    fault: dict[str, str] | None = None
+    stop_reason = "completed"
+    polls_made = 0
+    last_block_number: int | None = None
+    last_block_hash: str | None = None
+
+    def _assemble_report() -> dict[str, Any]:
+        finished_at = now()
+        summary = summarize_shadow_evaluations(
+            evaluations,
+            start_ledger=start_ledger,
+            end_ledger=current_ledger,
+            tracked_burner=TRACKED_BURNER_ADDRESS,
+            small_burn_threshold_reth_wei=DEFAULT_SMALL_BURN_THRESHOLD_RETH_WEI,
+        )
+        return build_shadow_report(
+            {
+                "schema": SHADOW_REPORT_SCHEMA,
+                "chain_id": CHAIN_ID,
+                "source": rpc_url,
+                "source_alias": SOURCE_ALIAS,
+                "panel_sha256": panel.panel_sha256,
+                "started_at": started_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "retrieved_at": finished_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "stop_reason": stop_reason,
+                "fault": fault,
+                "requests_used": rpc.used(),
+                "request_cap": max_requests,
+                "polls_made": polls_made,
+                "rpc_cost_usd": "0",
+                "config": {
+                    "max_blocks": max_blocks,
+                    "max_requests": max_requests,
+                    "min_interval_ms": min_interval_ms,
+                    "eth_price_usd": eth_price_usd,
+                    "eth_price_usd_micros": eth_price_usd_micros,
+                    "minipool_count": minipool_count,
+                    "pricing_mode": pricing_mode,
+                    "v4_orientation": v4_orientation,
+                    "use_lower_bound": use_lower_bound,
+                    "gas_profile_source": gas_profile_source,
+                    "atomic_gas": gas_profile.atomic_gas,
+                    "inventory_gas": gas_profile.inventory_gas,
+                    "rebalance_gas": DEFAULT_REBALANCE_GAS,
+                    "multicall3": MULTICALL3,
+                    "reth": RETH_TOKEN,
+                    "weth": WETH,
+                    "univ3_pools": [
+                        {"venue": v, "address": a, "fee_pips": f} for v, a, f in UNIV3_POOLS
+                    ],
+                    "univ4_state_view": UNIV4_STATE_VIEW,
+                    "univ4_pool_id": UNIV4_DOMINANT_POOL_ID,
+                    "tokens_burned_topic0": TOKENS_BURNED_TOPIC0,
+                },
+                "model": {
+                    "prior_wins_ppm": win_model.prior_wins_ppm,
+                    "prior_strength": win_model.prior_strength,
+                    "min_trials": win_model.min_trials,
+                    "burns_used": win_model.burns_used,
+                    "burns_missing_base_fee": win_model.burns_missing_base_fee,
+                },
+                "summary": summary,
+                "blocks": block_records,
+                "evidence": rpc.evidence,
+                "execution_eligible": False,
+                "release_permitted": False,
+            }
+        )
+
+    client: httpx.Client | None = None
+    try:
+        if http_post is None:
+            client = httpx.Client(timeout=30.0, follow_redirects=False)
+            poster = make_http_post(client)
+        else:
+            poster = http_post
+        rpc = _ShadowRpc(out_dir, rpc_url, budget_policy, poster, clock, effective_sleep)
+
+        try:
+            chain_raw = rpc.call("chain_id", "eth_chainId", [])
+            try:
+                chain_id = _qty(chain_raw, "eth_chainId")
+            except MalformedResponse as exc:
+                raise ShadowMonitorFault("chain_id", "MalformedResponse", str(exc)) from exc
+            if chain_id != CHAIN_ID:
+                raise ShadowMonitorFault("chain_id", "ChainIdMismatch", f"chain {chain_id}")
+
+            while len(evaluations) < max_blocks:
+                if (out_dir / STOP_FILE_NAME).exists():
+                    stop_reason = "stop_file"
+                    break
+                if rpc.remaining() < 1:
+                    stop_reason = "budget_exhausted"
+                    break
+
+                polls_made += 1
+                header_raw = rpc.call("poll_head", "eth_getBlockByNumber", ["latest", False])
+                try:
+                    header = decode_block_header(header_raw)
+                except MalformedResponse as exc:
+                    raise ShadowMonitorFault("poll_head", "MalformedResponse", str(exc)) from exc
+
+                block_number: int = header["block_number"]
+                block_hash: str = header["block_hash"]
+                parent_hash: str = header["parent_hash"]
+
+                if last_block_number is not None:
+                    if block_number < last_block_number:
+                        raise ShadowMonitorFault(
+                            "poll_head",
+                            "StaleHead",
+                            f"head regressed {block_number} < {last_block_number}",
+                        )
+                    if block_number == last_block_number:
+                        if block_hash != last_block_hash:
+                            raise ShadowMonitorFault(
+                                "poll_head",
+                                "ReorgDetected",
+                                f"block {block_number} hash changed",
+                            )
+                        if poll_interval_s > 0:
+                            effective_sleep(poll_interval_s)
+                        continue
+                    if block_number == last_block_number + 1 and parent_hash != last_block_hash:
+                        raise ShadowMonitorFault(
+                            "poll_head",
+                            "ReorgDetected",
+                            f"block {block_number} parentHash != previous head hash",
+                        )
+
+                if rpc.remaining() < 2:
+                    stop_reason = "budget_exhausted_before_block_reads"
+                    break
+
+                last_block_number = block_number
+                last_block_hash = block_hash
+
+                pricing_block = (
+                    block_number - 1
+                    if pricing_mode == "pre_state" and block_number >= 1
+                    else block_number
+                )
+                subcalls = build_block_subcalls(v4_pool_id=UNIV4_DOMINANT_POOL_ID)
+                stage_state = f"block_state:{block_number}"
+                call_raw = rpc.call(
+                    stage_state,
+                    "eth_call",
+                    [{"to": MULTICALL3, "data": encode_aggregate3(subcalls)}, hex(pricing_block)],
+                )
+                try:
+                    decoded_subcalls = decode_aggregate3_raw(call_raw, len(subcalls))
+                    state = parse_multicall_state(
+                        pricing_block,
+                        decoded_subcalls,
+                        v4_pool_id=UNIV4_DOMINANT_POOL_ID,
+                        v4_orientation=v4_orientation,
+                    )
+                except ShadowMonitorFault as exc:
+                    raise ShadowMonitorFault(stage_state, exc.error_type, exc.detail) from exc
+                except (MalformedResponse, ValueError) as exc:
+                    raise ShadowMonitorFault(stage_state, "MalformedResponse", str(exc)) from exc
+
+                stage_logs = f"logs:{block_number}"
+                logs_raw = rpc.call(
+                    stage_logs,
+                    "eth_getLogs",
+                    [
+                        {
+                            "fromBlock": hex(block_number),
+                            "toBlock": hex(block_number),
+                            "address": RETH_TOKEN,
+                            "topics": [TOKENS_BURNED_TOPIC0],
+                        }
+                    ],
+                )
+                if not isinstance(logs_raw, list):
+                    raise ShadowMonitorFault(stage_logs, "MalformedResponse", "logs must be a list")
+                try:
+                    observed_burns = tuple(
+                        decode_tokens_burned_log(
+                            entry,
+                            expected_block_number=block_number,
+                            expected_block_hash=block_hash,
+                        )
+                        for entry in logs_raw
+                    )
+                except MalformedResponse as exc:
+                    raise ShadowMonitorFault(stage_logs, "MalformedResponse", str(exc)) from exc
+
+                observation = BlockObservation(
+                    block_number=block_number,
+                    block_hash=block_hash,
+                    timestamp=header["timestamp"],
+                    base_fee_wei=header["base_fee_wei"],
+                    exchange_rate_wad=state["exchange_rate_wad"],
+                    reth_total_collateral_wei=state["reth_total_collateral_wei"],
+                    best_dex_effective_cost_wad=state["best_dex_effective_cost_wad"],
+                    best_dex_liquidity=state["best_dex_liquidity"],
+                    observed_burns=observed_burns,
+                    chain_id=CHAIN_ID,
+                    best_dex_venue=state["best_dex_venue"],
+                    pricing_block_number=pricing_block,
+                )
+                evaluation = evaluate_live_block(
+                    observation,
+                    current_ledger,
+                    risk_policy,
+                    win_model,
+                    gas_profile=gas_profile,
+                    minipool_count=minipool_count,
+                    eth_price_usd_micros=eth_price_usd_micros,
+                    tracked_burner=TRACKED_BURNER_ADDRESS,
+                    small_burn_threshold_reth_wei=DEFAULT_SMALL_BURN_THRESHOLD_RETH_WEI,
+                    rebalance_gas=DEFAULT_REBALANCE_GAS,
+                    use_lower_bound=use_lower_bound,
+                )
+                current_ledger = evaluation.ledger_after
+                evaluations.append(evaluation)
+                block_records.append(
+                    evaluation.to_dict() | {"pools": [_pool_json(pool) for pool in state["pools"]]}
+                )
+                emit_line(
+                    json.dumps(
+                        evaluation.compact_summary_dict(), sort_keys=True, separators=(",", ":")
+                    )
+                )
+                _write_report(out_dir, _assemble_report())
+
+                if len(evaluations) < max_blocks and poll_interval_s > 0:
+                    effective_sleep(poll_interval_s)
+            else:
+                stop_reason = "max_blocks_reached"
+        except ShadowMonitorFault as exc:
+            fault = exc.as_dict()
+            stop_reason = f"fault:{exc.error_type}"
+
+        report = _assemble_report()
+        _write_report(out_dir, report)
+        return report
+    finally:
+        if client is not None:
+            client.close()
+
+
+# --------------------------------------------------------------------------- CLI
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+    parser.add_argument("--panel", type=Path, required=True, help="retained panel.json path")
+    parser.add_argument("--out-dir", type=Path, required=True, help="new/empty output directory")
+    parser.add_argument("--rpc-url", default=DEFAULT_RPC_URL)
+    parser.add_argument("--max-blocks", type=int, default=15)
+    parser.add_argument("--max-requests", type=int, default=60)
+    parser.add_argument("--poll-interval-s", type=float, default=6.0)
+    parser.add_argument("--min-interval-ms", type=int, default=200)
+    parser.add_argument("--eth-price-usd", default="3000")
+    parser.add_argument("--minipool-count", type=int, default=1)
+    parser.add_argument("--pricing-mode", choices=("pre_state", "block"), default="pre_state")
+    parser.add_argument("--v4-orientation", choices=("eth_reth", "reth_weth"), default="eth_reth")
+    parser.add_argument(
+        "--use-point-win-prob",
+        action="store_true",
+        help="use point smoothed inventory win probability instead of 95%% Wilson lower bound",
+    )
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    http_post: HttpPost | None = None,
+    clock: Callable[[], int] = _wall_ms,
+    sleep: Callable[[float], None] | None = None,
+) -> int:
+    args = build_arg_parser().parse_args(argv)
+    try:
+        report = run_live_shadow(
+            args.panel,
+            args.out_dir,
+            rpc_url=args.rpc_url,
+            max_blocks=args.max_blocks,
+            max_requests=args.max_requests,
+            poll_interval_s=args.poll_interval_s,
+            min_interval_ms=args.min_interval_ms,
+            eth_price_usd=args.eth_price_usd,
+            minipool_count=args.minipool_count,
+            pricing_mode=args.pricing_mode,
+            v4_orientation=args.v4_orientation,
+            use_lower_bound=not args.use_point_win_prob,
+            http_post=http_post,
+            clock=clock,
+            sleep=sleep,
+        )
+    except (FileExistsError, FileNotFoundError, OSError, TypeError, ValueError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    final = {
+        "report": str(args.out_dir / REPORT_NAME),
+        "report_sha256": report["report_sha256"],
+        "blocks_observed": report["summary"]["blocks_observed"],
+        "burns_observed": report["summary"]["burns_observed"],
+        "requests_used": report["requests_used"],
+        "stop_reason": report["stop_reason"],
+        "fault": report["fault"],
+        "execution_eligible": False,
+        "release_permitted": False,
+    }
+    print(json.dumps(final, sort_keys=True, separators=(",", ":")))
+    return 1 if report["fault"] is not None else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
