@@ -22,10 +22,10 @@ import ssl
 import threading
 import time
 from collections import Counter
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 from typing import Any
 
 import certifi
@@ -605,19 +605,36 @@ def run_hardware_stress(
 
 class _LedgerLane:
     def __init__(
-        self, root: Path, key: str, pol: tuple[BudgetPolicy, ...], client: httpx.Client
+        self,
+        root: Path,
+        key: str,
+        pol: tuple[BudgetPolicy, ...],
+        client: httpx.Client,
+        *,
+        ledger_lock: threading.Lock | None = None,
     ) -> None:
         self.root, self.key, self.pol, self.client, self.count = root, key, pol, client, 0
+        self._ledger_lock = ledger_lock if ledger_lock is not None else threading.Lock()
+        self._count_lock = threading.Lock()
 
     def call(self, method: str, params: list[object]) -> object:
-        self.count += 1
-        prefix = self.root / "rpc" / f"{self.key}-{self.count:03d}-{method}"
-        with RpcBudget(self.root / "original.sqlite3", self.pol, require_existing=True) as budget:
-            while wait := budget.reserve(self.key, now_ms=time.time_ns() // 1_000_000):
-                time.sleep(wait / 1000 + 0.001)
-        body = canonical_json(
-            {"jsonrpc": "2.0", "id": self.count, "method": method, "params": params}
-        )
+        with self._count_lock:
+            self.count += 1
+            call_id = self.count
+        prefix = self.root / "rpc" / f"{self.key}-{call_id:03d}-{method}"
+        # Serialize SQLite RpcBudget reservations across threads so the original ledger is intact.
+        while True:
+            with (
+                self._ledger_lock,
+                RpcBudget(
+                    self.root / "original.sqlite3", self.pol, require_existing=True
+                ) as budget,
+            ):
+                wait = budget.reserve(self.key, now_ms=time.time_ns() // 1_000_000)
+            if not wait:
+                break
+            time.sleep(wait / 1000 + 0.001)
+        body = canonical_json({"jsonrpc": "2.0", "id": call_id, "method": method, "params": params})
         prefix.with_suffix(".request").write_bytes(body)
         sent = time.monotonic_ns()
         reply = self.client.post(
@@ -636,9 +653,200 @@ class _LedgerLane:
         if reply.status_code != 200:
             raise RuntimeError(f"{self.key} HTTP refusal {reply.status_code}")
         env = json.loads(raw)
-        if env.get("id") != self.count or "error" in env or "result" not in env:
+        if env.get("id") != call_id or "error" in env or "result" not in env:
             raise RuntimeError(f"{self.key} RPC refusal {env.get('error')}")
         return env["result"]
+
+
+@dataclass(frozen=True, slots=True)
+class _FeeSnapshot:
+    block_height: int
+    block_hash: str
+    pool_fees: dict[str, int]
+    l1_fee_wei: int
+    base_fee_per_gas: int
+
+
+@dataclass(frozen=True, slots=True)
+class _FeeJob:
+    height: int
+    block_hash: str
+    base_fee_per_gas: int
+
+
+@dataclass(frozen=True, slots=True)
+class _AuditJob:
+    height: int
+    block_hash: str
+    confirmed_nodes: dict[str, PoolNode]
+
+
+class _AsyncHttpLaneWorker:
+    """Off-critical-path HTTP worker with bounded Queue(maxsize=4) and fee coalescing.
+
+    - Coalesces/drops stale queued `fee` refresh jobs so slow HTTP never backs up the WS loop.
+    - Propagates HTTP 429, RPC refusals, and audit mismatches one-shot via a fatal Event + slot.
+    - Publishes refreshed pool fees, `l1_fee_wei`, and `base_fee_per_gas` atomically under lock.
+    """
+
+    def __init__(
+        self,
+        *,
+        fee_fn: Callable[[_FeeJob], _FeeSnapshot],
+        audit_fn: Callable[[_AuditJob], dict[str, Any]],
+        max_queue_size: int = 4,
+    ) -> None:
+        if type(max_queue_size) is not int or max_queue_size <= 0:
+            raise ValueError("max_queue_size must be a positive integer")
+        self._fee_fn = fee_fn
+        self._audit_fn = audit_fn
+        self._queue: Queue[tuple[str, _AuditJob | None]] = Queue(maxsize=max_queue_size)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._fatal_event = threading.Event()
+        self._fatal_error: str | None = None
+        self._closed = False
+
+        self._pending_fee_job: _FeeJob | None = None
+        self._fee_marker_queued = False
+        self._latest_fee_snapshot: _FeeSnapshot | None = None
+
+        self._fee_refreshes = 0
+        self._fee_coalesced = 0
+        self._audit_checks = 0
+        self._audit_mismatches = 0
+        self._audits: list[dict[str, Any]] = []
+
+        self._thread = threading.Thread(target=self._run, name="oasis-async-http-lane", daemon=True)
+        self._thread.start()
+
+    @property
+    def fatal_event(self) -> threading.Event:
+        return self._fatal_event
+
+    @property
+    def fault(self) -> str | None:
+        with self._lock:
+            return self._fatal_error
+
+    def check_fault(self) -> None:
+        """Fail closed immediately on the WS thread if any background job faulted."""
+        if self._fatal_event.is_set():
+            with self._lock:
+                msg = self._fatal_error or "async HTTP lane worker faulted"
+            raise RuntimeError(msg)
+
+    def _record_fatal(self, message: str) -> None:
+        with self._lock:
+            if self._fatal_error is None:
+                self._fatal_error = message
+            self._fatal_event.set()
+            self._stop.set()
+            self._pending_fee_job = None
+            self._fee_marker_queued = False
+
+    def submit_fee(self, height: int, block_hash: str, base_fee_per_gas: int) -> bool:
+        """Queue a fee/L1 refresh non-blockingly, coalescing any stale queued fee job."""
+        job = _FeeJob(height=height, block_hash=block_hash, base_fee_per_gas=base_fee_per_gas)
+        with self._lock:
+            if self._fatal_event.is_set() or self._closed:
+                return False
+            if self._fee_marker_queued:
+                self._pending_fee_job = job
+                self._fee_coalesced += 1
+                return True
+            self._pending_fee_job = job
+            try:
+                self._queue.put_nowait(("fee", None))
+                self._fee_marker_queued = True
+            except Full:
+                # Queue is full with audit/control work; coalesce cleanly without blocking WS.
+                self._fee_coalesced += 1
+            return True
+
+    def submit_audit(
+        self, height: int, block_hash: str, confirmed_nodes: dict[str, PoolNode]
+    ) -> bool:
+        """Queue a pinned state audit non-blockingly; overflow fails closed."""
+        with self._lock:
+            if self._fatal_event.is_set() or self._closed:
+                return False
+        job = _AuditJob(height=height, block_hash=block_hash, confirmed_nodes=dict(confirmed_nodes))
+        try:
+            self._queue.put_nowait(("audit", job))
+        except Full:
+            self._record_fatal("RuntimeError: async HTTP audit queue overflow")
+            return False
+        return True
+
+    def latest_fee_snapshot(self) -> _FeeSnapshot | None:
+        """Return the most recently published immutable fee snapshot without blocking."""
+        with self._lock:
+            return self._latest_fee_snapshot
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "background_fee_refreshes": self._fee_refreshes,
+                "background_fee_coalesced": self._fee_coalesced,
+                "background_audit_checks": self._audit_checks,
+                "audit_mismatches": self._audit_mismatches,
+                "audits": list(self._audits),
+                "async_http_worker_fault": self._fatal_error,
+            }
+
+    def _run_fee_if_pending(self) -> None:
+        with self._lock:
+            job = self._pending_fee_job
+            self._pending_fee_job = None
+            self._fee_marker_queued = False
+        if job is None or self._fatal_event.is_set():
+            return
+        snapshot = self._fee_fn(job)
+        with self._lock:
+            self._latest_fee_snapshot = snapshot
+            self._fee_refreshes += 1
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                kind, payload = self._queue.get(timeout=0.05)
+            except Empty:
+                # Pick up any fee job that was coalesced while queue was temporarily full.
+                try:
+                    self._run_fee_if_pending()
+                except Exception as exc:  # noqa: BLE001
+                    self._record_fatal(f"{type(exc).__name__}: {exc}")
+                    return
+                continue
+
+            if self._stop.is_set() or self._fatal_event.is_set():
+                return
+
+            try:
+                if kind == "fee":
+                    self._run_fee_if_pending()
+                elif kind == "audit" and payload is not None:
+                    record = self._audit_fn(payload)
+                    mismatched = record.get("mismatched", [])
+                    with self._lock:
+                        self._audits.append(record)
+                        self._audit_checks += 1
+                        self._audit_mismatches += len(mismatched)
+                    if mismatched:
+                        self._record_fatal(
+                            f"RuntimeError: audit mismatch at {payload.height}: {mismatched[:5]}"
+                        )
+                        return
+            except Exception as exc:  # noqa: BLE001
+                self._record_fatal(f"{type(exc).__name__}: {exc}")
+                return
+
+    def close(self, timeout: float = 3.0) -> None:
+        with self._lock:
+            self._closed = True
+            self._stop.set()
+        self._thread.join(timeout=timeout)
 
 
 def _fields(node: PoolNode) -> dict[str, object]:
@@ -839,6 +1047,24 @@ def _fee_read(
     }
 
 
+def _fee_and_l1_read(
+    lane: _LedgerLane, specs: tuple[DiscoveredPool, ...], block_hash: str
+) -> tuple[dict[str, int], int]:
+    """Fetch dynamic CL pool fees and L1 upper-bound fee in a single pinned Multicall3 call."""
+    cl = [spec for spec in specs if spec.kind in (PoolKind.V3, PoolKind.SLIPSTREAM)]
+    calls: list[tuple[str, bool, bytes]] = [
+        (_ORACLE, False, bytes.fromhex(_L1_FEE[2:]) + encode(["uint256"], [600])),
+    ]
+    calls.extend((spec.pool_id, False, bytes.fromhex(_FEE[2:])) for spec in cl)
+    results = _multicall(lane, calls, block_hash)
+    l1_fee = decode_l1_fee_wei(results[0])
+    pool_fees = {
+        spec.pool_id: decode_slipstream_fee_pips(data)
+        for spec, data in zip(cl, results[1:], strict=True)
+    }
+    return pool_fees, l1_fee
+
+
 def _price_key(node: PoolNode) -> tuple[object, ...]:
     return (node.reserve0, node.reserve1, node.sqrt_price_x96, node.tick, node.liquidity)
 
@@ -856,11 +1082,18 @@ def _model_key(node: PoolNode) -> tuple[object, ...]:
 
 
 def _stream_base(
-    root: Path, pol: tuple[BudgetPolicy, ...], out: Queue[Any], stop: threading.Event
+    root: Path,
+    pol: tuple[BudgetPolicy, ...],
+    out: Queue[Any],
+    stop: threading.Event,
+    ledger_lock: threading.Lock,
 ) -> None:
     frames = (root / "frames.jsonl").open("xb")
     try:
-        with RpcBudget(root / "original.sqlite3", pol, require_existing=True) as budget:
+        with (
+            ledger_lock,
+            RpcBudget(root / "original.sqlite3", pol, require_existing=True) as budget,
+        ):
             for _ in range(3):
                 if budget.reserve("ws", now_ms=time.time_ns() // 1_000_000):
                     raise RuntimeError("ws budget pacing")
@@ -952,6 +1185,7 @@ def _encode_shadow_intent(
     block_number: int,
     timestamp_ms: int,
     nonce: int,
+    validity_block_offset: int = 1,
 ) -> str:
     legs: list[SwapLegSpec] = []
     for hop in cand.hops:
@@ -979,10 +1213,112 @@ def _encode_shadow_intent(
         min_net_profit=max(0, cand.net_profit),
         guard=PrecheckGuardSpec(pool="0x" + "00" * 20),
         cycles=(CycleSpec(initial_amount=cand.optimal_amount_in, legs=tuple(legs)),),
-        validity=BaseValidityPredicate(block_number_max=block_number + 1),
+        validity=BaseValidityPredicate(block_number_max=block_number + validity_block_offset),
     )
     _, digest = encode_execute_batch_calldata(intent)
     return digest
+
+
+def _encode_megapack_shadow_intent(
+    *,
+    cycles: tuple[CycleSpec, ...],
+    profit_token: str,
+    min_net_profit: int,
+    block_number: int,
+    timestamp_ms: int,
+    nonce: int,
+    validity_block_offset: int = 2,
+) -> str:
+    intent = BatchCycleIntent(
+        chain_id=BASE_CHAIN_ID,
+        executor_address=_EXECUTOR_ADDR,
+        executor_code_hash=_EXECUTOR_CODE_HASH,
+        nonce=nonce,
+        deadline=(timestamp_ms // 1000) + 12,
+        profit_token=profit_token,
+        min_net_profit=max(0, min_net_profit),
+        guard=PrecheckGuardSpec(pool="0x" + "00" * 20),
+        cycles=cycles,
+        validity=BaseValidityPredicate(block_number_max=block_number + validity_block_offset),
+    )
+    _, digest = encode_execute_batch_calldata(intent)
+    return digest
+
+
+def _cycle_spec_from_hops(
+    amount_in: int,
+    hops: Sequence[Any],
+    pools_by_id: dict[str, PoolNode],
+) -> CycleSpec:
+    legs: list[SwapLegSpec] = []
+    for hop in hops:
+        pool = pools_by_id[hop.pool_id.lower()]
+        zfo = hop.token_in.lower() == pool.token0.lower()
+        legs.append(
+            SwapLegSpec(
+                pool=hop.pool_id,
+                token_in=hop.token_in,
+                token_out=hop.token_out,
+                zero_for_one=zfo,
+                sqrt_price_limit_x96=0,
+                v2_fee_bps=(pool.fee_pips // 100)
+                if pool.kind in (PoolKind.V2, PoolKind.AERODROME_STABLE)
+                else 0,
+            )
+        )
+    return CycleSpec(initial_amount=amount_in, legs=tuple(legs))
+
+
+class _ShadowObservingArbiter:
+    """Forwards to UnifiedCandidateArbiter and records encoded calldata on acceptance."""
+
+    def __init__(self, inner: UnifiedCandidateArbiter) -> None:
+        self._inner = inner
+        self._lock = threading.Lock()
+        self._pending: dict[str, tuple[tuple[CycleSpec, ...], str, int, int, int]] = {}
+        self._nonce = 0
+        self.shadow_intents_encoded = 0
+        self.encoded_digests: list[str] = []
+
+    def register_pending(
+        self,
+        candidate_id: str,
+        *,
+        cycles: tuple[CycleSpec, ...],
+        profit_token: str,
+        min_net_profit: int,
+        block_number: int,
+        timestamp_ms: int,
+    ) -> None:
+        with self._lock:
+            self._pending[candidate_id] = (
+                cycles,
+                profit_token,
+                min_net_profit,
+                block_number,
+                timestamp_ms,
+            )
+
+    def submit_candidate(self, candidate: ArbiterCandidate, *, current_epoch: int) -> Any:
+        decision = self._inner.submit_candidate(candidate, current_epoch=current_epoch)
+        with self._lock:
+            spec = self._pending.pop(candidate.candidate_id, None)
+            if decision.accepted and spec is not None:
+                cycles, profit_token, min_net_profit, block_number, timestamp_ms = spec
+                self._nonce += 1
+                nonce = self._nonce
+                digest = _encode_megapack_shadow_intent(
+                    cycles=cycles,
+                    profit_token=profit_token,
+                    min_net_profit=min_net_profit,
+                    block_number=block_number,
+                    timestamp_ms=timestamp_ms,
+                    nonce=nonce,
+                    validity_block_offset=2,
+                )
+                self.shadow_intents_encoded += 1
+                self.encoded_digests.append(digest)
+        return decision
 
 
 def run_live_base_shadow(
@@ -1042,38 +1378,53 @@ def run_live_base_shadow(
     }
     (out_dir / "plan.json").write_bytes(canonical_json(plan))
 
+    ledger_lock = threading.Lock()
     events: Queue[Any] = Queue()
     stop = threading.Event()
     ws_thread = threading.Thread(
-        target=_stream_base, args=(out_dir, pol, events, stop), daemon=True
+        target=_stream_base, args=(out_dir, pol, events, stop, ledger_lock), daemon=True
     )
     ws_thread.start()
 
     fault: str | None = None
-    audits: list[dict[str, Any]] = []
     first_scan_before_child = 0
     first_scan_total = 0
     fast_latencies_ns: list[int] = []
+    slow_latencies_ns: list[int] = []
     p0_candidates_valued = 0
     p0_winner_inversions = 0
     p2_components_total = 0
     p2_conflicts_total = 0
     pga_quotes_count = 0
-    shadow_intents_encoded = 0
     tracked_logs_topic: Counter[str] = Counter()
     confirmed_blocks = 0
     first_height: int | None = None
     last_height: int | None = None
     child_ns: dict[int, int] = {}
     first_scan_done_ns: dict[int, int] = {}
+    head_base_fees: dict[int, int] = {}
     epoch_counter = 0
-    nonce_counter = 0
+    metrics_lock = threading.Lock()
+    slow_fault_holder: list[str] = []
+    http_stats: dict[str, Any] = {
+        "background_fee_refreshes": 0,
+        "background_fee_coalesced": 0,
+        "background_audit_checks": 0,
+        "audit_mismatches": 0,
+        "audits": [],
+        "async_http_worker_fault": None,
+    }
+    slow_lane_completed = 0
+    slow_lane_cancelled_stale = 0
+    shadow_observer = _ShadowObservingArbiter(arbiter)
 
     with httpx.Client(timeout=15, trust_env=False, follow_redirects=False) as client:
-        seed_lane = _LedgerLane(out_dir, "seed", pol, client)
-        fee_lane = _LedgerLane(out_dir, "fee", pol, client)
-        audit_lane = _LedgerLane(out_dir, "audit", pol, client)
-        graph: ResidentPoolGraph | None = None
+        seed_lane = _LedgerLane(out_dir, "seed", pol, client, ledger_lock=ledger_lock)
+        fee_lane = _LedgerLane(out_dir, "fee", pol, client, ledger_lock=ledger_lock)
+        audit_lane = _LedgerLane(out_dir, "audit", pol, client, ledger_lock=ledger_lock)
+        fast_graph: ResidentPoolGraph | None = None
+        slow_graph: ResidentPoolGraph | None = None
+        http_worker: _AsyncHttpLaneWorker | None = None
         try:
             kind, first, received = events.get(timeout=15)
             while kind != "head":
@@ -1081,6 +1432,7 @@ def run_live_base_shadow(
                     raise RuntimeError(first)
                 kind, first, received = events.get(timeout=15)
             seed_head = decode_stream_head(first, received)
+            head_base_fees[seed_head.height] = seed_head.base_fee_per_gas
             nodes, spacings, l1_fee = _pinned_read(
                 seed_lane, specs, seed_head.block_hash, seed_head.height
             )
@@ -1106,31 +1458,410 @@ def run_live_base_shadow(
                 history=64,
                 depths=depths,
             )
-            graph_block = GraphBlock(
+            seed_block = GraphBlock(
                 BASE_CHAIN_ID, seed_head.height, seed_head.block_hash, seed_head.parent_hash
             )
-            graph = ResidentPoolGraph(graph_block, tuple(nodes.values()))
-            graph_nodes = dict(nodes)
-            fees = {k: n.fee_pips for k, n in nodes.items()}
+            # Dedicated ResidentPoolGraph per lane avoids RLock contention between fast and slow.
+            fast_graph = ResidentPoolGraph(seed_block, tuple(nodes.values()))
+            slow_graph = ResidentPoolGraph(seed_block, tuple(nodes.values()))
+            fast_state: dict[str, Any] = {
+                "block": seed_block,
+                "nodes": dict(nodes),
+                "last_full": -(1 << 62),
+            }
+            slow_state: dict[str, Any] = {
+                "block": seed_block,
+                "nodes": dict(nodes),
+            }
+            seed_fees = {k: n.fee_pips for k, n in nodes.items()}
+            current_fees = dict(seed_fees)
+            current_l1_fee = l1_fee
             first_height = seed_head.height
             last_height = seed_head.height
-            last_full = -(1 << 62)
 
-            # Build dual-path engine with real Linux CPU pinning on core 0.
-            def fast_noop(
-                snap: MarketStateSnapshot, _cancel: threading.Event
-            ) -> tuple[ArbiterCandidate, ...]:
-                return ()
+            def _do_fee_refresh(job: _FeeJob) -> _FeeSnapshot:
+                fresh_fees, fresh_l1 = _fee_and_l1_read(fee_lane, specs, job.block_hash)
+                return _FeeSnapshot(
+                    block_height=job.height,
+                    block_hash=job.block_hash,
+                    pool_fees=fresh_fees,
+                    l1_fee_wei=fresh_l1,
+                    base_fee_per_gas=job.base_fee_per_gas,
+                )
 
-            def slow_noop(
-                snap: MarketStateSnapshot, _cancel: threading.Event
+            def _do_audit(job: _AuditJob) -> dict[str, Any]:
+                aud_nodes, _, _ = _pinned_read(audit_lane, specs, job.block_hash, job.height)
+                mismatched = [
+                    k
+                    for k in aud_nodes
+                    if _price_key(aud_nodes[k]) != _price_key(job.confirmed_nodes[k])
+                ]
+                return {
+                    "height": job.height,
+                    "block_hash": job.block_hash,
+                    "pools": len(aud_nodes),
+                    "mismatched": mismatched,
+                }
+
+            http_worker = _AsyncHttpLaneWorker(
+                fee_fn=_do_fee_refresh,
+                audit_fn=_do_audit,
+                max_queue_size=4,
+            )
+
+            combo_options = ComboOptimizeOptions(
+                max_bundle_size=3,
+                beam_width=8,
+                max_evals=256,
+                allow_conditional_negative_standalone=True,
+                min_marginal_net=1,
+            )
+
+            def _sync_lane_graph(
+                lane_graph: ResidentPoolGraph,
+                lane_state: dict[str, Any],
+                snap: MarketStateSnapshot,
+            ) -> GraphBlock:
+                gblock = GraphBlock(
+                    BASE_CHAIN_ID, snap.block_number, snap.block_hash, snap.parent_hash
+                )
+                prev_block: GraphBlock = lane_state["block"]
+                view_map = {p.pool_id: p for p in snap.pools}
+                prev_nodes: dict[str, PoolNode] = lane_state["nodes"]
+                if (
+                    prev_block.block_number == gblock.block_number - 1
+                    and prev_block.block_hash == gblock.parent_hash
+                ):
+                    changed_nodes = [
+                        n for k, n in view_map.items() if _model_key(prev_nodes[k]) != _model_key(n)
+                    ]
+                    lane_graph.advance(gblock, changed_nodes)
+                else:
+                    lane_graph.replace(gblock, snap.pools)
+                lane_state["block"] = gblock
+                lane_state["nodes"] = view_map
+                return gblock
+
+            def fast_lane_fn(
+                snap: MarketStateSnapshot, cancel: threading.Event
             ) -> tuple[ArbiterCandidate, ...]:
-                return ()
+                nonlocal p0_candidates_valued, p0_winner_inversions
+                nonlocal p2_components_total, p2_conflicts_total, pga_quotes_count
+                assert fast_graph is not None
+                if cancel.is_set():
+                    return ()
+                t_scan0 = time.monotonic_ns()
+                gblock = _sync_lane_graph(fast_graph, fast_state, snap)
+                use_full = snap.block_number - fast_state["last_full"] >= _FULL_SCAN_EVERY
+                changed_ids = None if use_full else snap.changed_pools
+                if use_full:
+                    fast_state["last_full"] = snap.block_number
+
+                price_book = derive_base_weth_usdc_price_book(
+                    snap.pools,
+                    block_number=snap.block_number,
+                    timestamp_ms=snap.timestamp_ms,
+                )
+                eth_rate = price_book.get_rate(
+                    BASE_CHAIN_ID,
+                    DEFAULT_BASE_WETH_ADDRESS,
+                    as_of_ms=snap.timestamp_ms,
+                )
+                eth_micro = eth_rate.rate_numerator
+                pseudo_head = StreamHead(
+                    height=snap.block_number,
+                    block_hash=snap.block_hash,
+                    parent_hash=snap.parent_hash,
+                    timestamp_ms=snap.timestamp_ms,
+                    base_fee_per_gas=snap.base_fee_per_gas,
+                    logs_bloom=0,
+                    received_ns=snap.observed_ns,
+                )
+                fast_anchors = _make_anchors(
+                    eth_micro, pseudo_head, snap.l1_fee_wei, max_hops=2, changed=changed_ids
+                )
+                fast_reports = fast_graph.scan(gblock, fast_anchors)
+                scan_done = time.monotonic_ns()
+                with metrics_lock:
+                    fast_latencies_ns.append(scan_done - t_scan0)
+                    if snap.block_number not in first_scan_done_ns:
+                        first_scan_done_ns[snap.block_number] = scan_done
+
+                all_cands = tuple(
+                    c for rep in fast_reports for c in rep.candidates if c.net_profit > 0
+                )
+                if not all_cands:
+                    return ()
+
+                valued = rank_candidates_by_numeraire(
+                    all_cands, price_book, as_of_ms=snap.timestamp_ms
+                )
+                naive_top = max(all_cands, key=lambda c: c.net_profit)
+                inverted = valued[0].candidate.base_token != naive_top.base_token or tuple(
+                    h.pool_id for h in valued[0].candidate.hops
+                ) != tuple(h.pool_id for h in naive_top.hops)
+                c_nodes = tuple(
+                    ConflictNode(
+                        candidate_id=f"{snap.block_number}:{idx}",
+                        route_key=v.route_key,
+                        anchor_token=v.candidate.base_token,
+                        pool_ids=frozenset(h.pool_id for h in v.candidate.hops),
+                        hop_count=len(v.candidate.hops),
+                        net_profit_usd_micros=v.net_profit_usd_micros,
+                        ev_usd_micros=v.net_profit_usd_micros,
+                    )
+                    for idx, v in enumerate(valued)
+                )
+                cg = build_conflict_graph(c_nodes)
+                with metrics_lock:
+                    p0_candidates_valued += len(valued)
+                    if inverted:
+                        p0_winner_inversions += 1
+                    p2_components_total += cg.component_count
+                    p2_conflicts_total += cg.total_edges
+
+                top = valued[0]
+                ev_bd = lifecycle.compute_expected_value(
+                    p_win_ppm=500_000,
+                    p_revert_ppm=500_000,
+                    win_net_usd_micros=top.net_profit_usd_micros,
+                    revert_cost_usd_micros=5_000,
+                )
+                if ladder:
+                    quote = select_optimal_pga_bid(
+                        gross_edge_usd_micros=top.gross_profit_usd_micros,
+                        base_fee_per_gas_wei=snap.base_fee_per_gas,
+                        l1_fee_wei=snap.l1_fee_wei,
+                        win_gas=249_363,
+                        eth_price_micro_usdc=eth_micro,
+                        survival_ppm=500_000,
+                        ladder=ladder,
+                        policy=bid_policy,
+                    )
+                    with metrics_lock:
+                        pga_quotes_count += 1
+                    tip = quote.optimal_priority_fee_wei if quote.should_bid else 0
+                else:
+                    tip = _TIP_WEI
+
+                if not (
+                    ev_bd.estimable and ev_bd.ev_usd_micros is not None and ev_bd.ev_usd_micros > 0
+                ):
+                    return ()
+
+                view_by_id = {p.pool_id.lower(): p for p in snap.pools}
+                cid = f"fast-{snap.block_number}-{snap.epoch_id}"
+                cycle = _cycle_spec_from_hops(
+                    top.candidate.optimal_amount_in, top.candidate.hops, view_by_id
+                )
+                shadow_observer.register_pending(
+                    cid,
+                    cycles=(cycle,),
+                    profit_token=top.candidate.base_token,
+                    min_net_profit=max(0, top.candidate.net_profit),
+                    block_number=snap.block_number,
+                    timestamp_ms=snap.timestamp_ms,
+                )
+                return (
+                    ArbiterCandidate(
+                        candidate_id=cid,
+                        lane=ArbiterLane.FAST,
+                        chain_id=BASE_CHAIN_ID,
+                        account=_FAST_ACCOUNT,
+                        epoch_id=snap.epoch_id,
+                        block_number=snap.block_number,
+                        block_hash=snap.block_hash,
+                        pools=frozenset(h.pool_id for h in top.candidate.hops),
+                        route_ids=(top.route_key,),
+                        anchor_token=top.candidate.base_token,
+                        principal_base_units=top.candidate.optimal_amount_in,
+                        capital_usd_micros=max(1, top.principal_usd_micros),
+                        net_profit_usd_micros=top.net_profit_usd_micros,
+                        ev_usd_micros=ev_bd.ev_usd_micros,
+                        revert_cost_usd_micros=5_000,
+                        gas_limit=249_363,
+                        priority_fee_per_gas_wei=tip,
+                        compute_elapsed_ns=scan_done - t_scan0,
+                    ),
+                )
+
+            def slow_lane_fn(
+                snap: MarketStateSnapshot, cancel: threading.Event
+            ) -> tuple[ArbiterCandidate, ...]:
+                nonlocal pga_quotes_count
+                assert slow_graph is not None
+                if cancel.is_set():
+                    return ()
+                t_slow0 = time.monotonic_ns()
+                try:
+                    gblock = _sync_lane_graph(slow_graph, slow_state, snap)
+                    if cancel.is_set():
+                        return ()
+                    price_book = derive_base_weth_usdc_price_book(
+                        snap.pools,
+                        block_number=snap.block_number,
+                        timestamp_ms=snap.timestamp_ms,
+                    )
+                    eth_rate = price_book.get_rate(
+                        BASE_CHAIN_ID,
+                        DEFAULT_BASE_WETH_ADDRESS,
+                        as_of_ms=snap.timestamp_ms,
+                    )
+                    eth_micro = eth_rate.rate_numerator
+                    pseudo_head = StreamHead(
+                        height=snap.block_number,
+                        block_hash=snap.block_hash,
+                        parent_hash=snap.parent_hash,
+                        timestamp_ms=snap.timestamp_ms,
+                        base_fee_per_gas=snap.base_fee_per_gas,
+                        logs_bloom=0,
+                        received_ns=snap.observed_ns,
+                    )
+                    slow_anchors = _make_anchors(
+                        eth_micro, pseudo_head, snap.l1_fee_wei, max_hops=3, changed=None
+                    )
+                    slow_reports = slow_graph.scan(gblock, slow_anchors)
+                    if cancel.is_set():
+                        return ()
+                    all_cands = tuple(
+                        c for rep in slow_reports for c in rep.candidates if c.net_profit > 0
+                    )
+                    if not all_cands:
+                        return ()
+
+                    routes_by_anchor: dict[str, list[ComboRouteInput]] = {}
+                    for idx, cand in enumerate(all_cands):
+                        routes_by_anchor.setdefault(cand.base_token.lower(), []).append(
+                            ComboRouteInput(
+                                route_id=f"slow-{snap.epoch_id}-{idx}",
+                                anchor_token=cand.base_token,
+                                steps=tuple(
+                                    ComboRouteStep(
+                                        chain_id=BASE_CHAIN_ID,
+                                        pool_id=hop.pool_id,
+                                        token_in=hop.token_in,
+                                    )
+                                    for hop in cand.hops
+                                ),
+                                amount_in=cand.optimal_amount_in,
+                                gas_cost_in_anchor=cand.gas_cost_in_base + cand.l1_fee_in_base,
+                                failure_cost_in_anchor=0,
+                                min_net_in_anchor=1,
+                                warm_pool_discount_in_anchor=0,
+                                base_tx_amortization_in_anchor=0,
+                                estimated_gas_limit=_BASE_GAS + len(cand.hops) * 90_000,
+                            )
+                        )
+
+                    view_by_id = {p.pool_id.lower(): p for p in snap.pools}
+                    out_candidates: list[ArbiterCandidate] = []
+                    for anchor_token in sorted(routes_by_anchor):
+                        if cancel.is_set():
+                            return ()
+                        pack = slow_graph.optimize_combo(
+                            gblock, tuple(routes_by_anchor[anchor_token]), combo_options
+                        )
+                        if cancel.is_set():
+                            return ()
+                        executed = tuple(
+                            o
+                            for o in pack.ordered_report.ordered_outcomes
+                            if o.status == "executed"
+                        )
+                        if not executed:
+                            continue
+                        total_net_raw = sum(o.net_profit_signed for o in executed)
+                        total_principal_raw = sum(o.amount_in for o in executed)
+                        net_usd = price_book.value_profit_usd_micros(
+                            BASE_CHAIN_ID,
+                            anchor_token,
+                            total_net_raw,
+                            as_of_ms=snap.timestamp_ms,
+                        )
+                        principal_usd = price_book.value_cost_usd_micros(
+                            BASE_CHAIN_ID,
+                            anchor_token,
+                            total_principal_raw,
+                            as_of_ms=snap.timestamp_ms,
+                        )
+                        ev_bd = lifecycle.compute_expected_value(
+                            p_win_ppm=500_000,
+                            p_revert_ppm=500_000,
+                            win_net_usd_micros=net_usd,
+                            revert_cost_usd_micros=8_000,
+                        )
+                        if not (
+                            ev_bd.estimable
+                            and ev_bd.ev_usd_micros is not None
+                            and ev_bd.ev_usd_micros > 0
+                        ):
+                            continue
+                        gas_limit = max(249_363, pack.total_gas_limit)
+                        if ladder:
+                            quote = select_optimal_pga_bid(
+                                gross_edge_usd_micros=max(net_usd, 1),
+                                base_fee_per_gas_wei=snap.base_fee_per_gas,
+                                l1_fee_wei=snap.l1_fee_wei,
+                                win_gas=gas_limit,
+                                eth_price_micro_usdc=eth_micro,
+                                survival_ppm=500_000,
+                                ladder=ladder,
+                                policy=bid_policy,
+                            )
+                            with metrics_lock:
+                                pga_quotes_count += 1
+                            tip = quote.optimal_priority_fee_wei if quote.should_bid else 0
+                        else:
+                            tip = _TIP_WEI
+                        cycles = tuple(
+                            _cycle_spec_from_hops(o.amount_in, o.hops, view_by_id) for o in executed
+                        )
+                        cid = f"slow-{snap.block_number}-{snap.epoch_id}-{anchor_token[-6:]}"
+                        shadow_observer.register_pending(
+                            cid,
+                            cycles=cycles,
+                            profit_token=anchor_token,
+                            min_net_profit=max(0, total_net_raw),
+                            block_number=snap.block_number,
+                            timestamp_ms=snap.timestamp_ms,
+                        )
+                        out_candidates.append(
+                            ArbiterCandidate(
+                                candidate_id=cid,
+                                lane=ArbiterLane.SLOW,
+                                chain_id=BASE_CHAIN_ID,
+                                account=_SLOW_ACCOUNT,
+                                epoch_id=snap.epoch_id,
+                                block_number=snap.block_number,
+                                block_hash=snap.block_hash,
+                                pools=frozenset(h.pool_id for o in executed for h in o.hops),
+                                route_ids=tuple(o.route_id for o in executed),
+                                anchor_token=anchor_token,
+                                principal_base_units=total_principal_raw,
+                                capital_usd_micros=max(1, principal_usd),
+                                net_profit_usd_micros=net_usd,
+                                ev_usd_micros=ev_bd.ev_usd_micros,
+                                revert_cost_usd_micros=8_000,
+                                gas_limit=gas_limit,
+                                priority_fee_per_gas_wei=tip,
+                                compute_elapsed_ns=time.monotonic_ns() - t_slow0,
+                            )
+                        )
+                    return tuple(out_candidates)
+                except Exception as exc:  # noqa: BLE001
+                    with metrics_lock:
+                        if not slow_fault_holder:
+                            slow_fault_holder.append(f"{type(exc).__name__}: {exc}")
+                    return ()
+                finally:
+                    elapsed_slow = time.monotonic_ns() - t_slow0
+                    with metrics_lock:
+                        slow_latencies_ns.append(elapsed_slow)
 
             dp_cfg = DualPathConfig(
                 fast_budget_ms=40,
                 slow_budget_ms=160,
-                slow_max_workers=2,
+                slow_max_workers=1,
                 pin_fast_cpu_core=0,
                 drop_stale_fast=True,
                 cancel_slow_on_new_epoch=True,
@@ -1138,12 +1869,23 @@ def run_live_base_shadow(
             cpu_pin_ok = pin_current_thread_cpu(0)
             heads_seen = 1
             open_head: StreamHead | None = None
-            with DualPathArbitrageEngine(fast_noop, slow_noop, arbiter, config=dp_cfg):
+            prev_view_nodes: dict[str, PoolNode] = dict(nodes)
+            with DualPathArbitrageEngine(
+                fast_lane_fn,
+                slow_lane_fn,
+                shadow_observer,  # type: ignore[arg-type]
+                config=dp_cfg,
+            ) as engine:
                 while heads_seen < heads:
+                    http_worker.check_fault()
+                    with metrics_lock:
+                        if slow_fault_holder:
+                            raise RuntimeError(f"slow lane fault: {slow_fault_holder[0]}")
                     try:
                         kind, payload, recv_ns = events.get(timeout=10)
                     except Empty:
                         raise RuntimeError("event stream stalled") from None
+                    http_worker.check_fault()
                     if kind == "error":
                         raise RuntimeError(str(payload))
                     if kind == "log":
@@ -1152,6 +1894,7 @@ def run_live_base_shadow(
                             tracked_logs_topic[topic_name(log.topics[0])] += 1
                         continue
                     head = decode_stream_head(payload, recv_ns)
+                    head_base_fees[head.height] = head.base_fee_per_gas
                     heads_seen += 1
                     last_height = head.height
                     child_ns[head.height - 1] = recv_ns
@@ -1160,30 +1903,19 @@ def run_live_base_shadow(
                     if report is not None:
                         confirmed_blocks += 1
                         if report.height % _FEE_EVERY == 0:
-                            fresh_fees = _fee_read(fee_lane, specs, report.block_hash)
-                            fees.update(fresh_fees)
+                            conf_base_fee = head_base_fees.get(report.height, head.base_fee_per_gas)
+                            http_worker.submit_fee(report.height, report.block_hash, conf_base_fee)
                         if report.height % _AUDIT_EVERY == 0:
-                            aud_nodes, _, _ = _pinned_read(
-                                audit_lane, specs, report.block_hash, report.height
-                            )
                             _, conf_nodes = state.confirmed(report.height)
-                            mismatched = [
-                                k
-                                for k in aud_nodes
-                                if _price_key(aud_nodes[k]) != _price_key(conf_nodes[k])
-                            ]
-                            audits.append(
-                                {
-                                    "height": report.height,
-                                    "block_hash": report.block_hash,
-                                    "pools": len(aud_nodes),
-                                    "mismatched": mismatched,
-                                }
+                            http_worker.submit_audit(
+                                report.height, report.block_hash, dict(conf_nodes)
                             )
-                            if mismatched:
-                                raise RuntimeError(
-                                    f"audit mismatch at {report.height}: {mismatched[:5]}"
-                                )
+
+                    # Pull latest atomically published fee/L1 snapshot without ever blocking WS.
+                    fee_snap = http_worker.latest_fee_snapshot()
+                    if fee_snap is not None:
+                        current_fees.update(fee_snap.pool_fees)
+                        current_l1_fee = fee_snap.l1_fee_wei
 
                     if state.height < head.height <= state.height + CONFIRM_LAG:
                         open_head = head
@@ -1193,142 +1925,42 @@ def run_live_base_shadow(
                                 n,
                                 block_number=open_head.height,
                                 timestamp_ms=open_head.timestamp_ms,
-                                fee_pips=fees[k],
+                                fee_pips=current_fees[k],
                             )
                             for k, n in raw_view.items()
                         }
-                        gblock = GraphBlock(
-                            BASE_CHAIN_ID,
-                            open_head.height,
-                            open_head.block_hash,
-                            open_head.parent_hash,
-                        )
-                        changed = [
-                            n
+                        changed_ids = tuple(
+                            k
                             for k, n in view.items()
-                            if _model_key(graph_nodes[k]) != _model_key(n)
-                        ]
-                        t_scan0 = time.monotonic_ns()
-                        if graph_block.block_number == gblock.block_number - 1:
-                            graph.advance(gblock, changed)
-                        else:
-                            graph.replace(gblock, tuple(view.values()))
-                        graph_block, graph_nodes = gblock, view
-
-                        use_full = open_head.height - last_full >= _FULL_SCAN_EVERY
-                        changed_ids = None if use_full else tuple(n.pool_id for n in changed)
-                        if use_full:
-                            last_full = open_head.height
-
-                        price_book = derive_base_weth_usdc_price_book(
-                            tuple(view.values()),
+                            if _model_key(prev_view_nodes[k]) != _model_key(n)
+                        )
+                        prev_view_nodes = view
+                        epoch_counter += 1
+                        snap = MarketStateSnapshot(
+                            chain_id=BASE_CHAIN_ID,
                             block_number=open_head.height,
+                            block_hash=open_head.block_hash,
+                            parent_hash=open_head.parent_hash,
                             timestamp_ms=open_head.timestamp_ms,
+                            observed_ns=recv_ns,
+                            epoch_id=epoch_counter,
+                            pools=tuple(view.values()),
+                            changed_pools=changed_ids,
+                            base_fee_per_gas=open_head.base_fee_per_gas,
+                            l1_fee_wei=current_l1_fee,
                         )
-                        eth_rate = price_book.get_rate(
-                            BASE_CHAIN_ID,
-                            DEFAULT_BASE_WETH_ADDRESS,
-                            as_of_ms=open_head.timestamp_ms,
-                        )
-                        eth_micro = eth_rate.rate_numerator
-                        fast_anchors = _make_anchors(
-                            eth_micro, open_head, l1_fee, max_hops=2, changed=changed_ids
-                        )
-                        fast_reports = graph.scan(gblock, fast_anchors)
-                        scan_done = time.monotonic_ns()
-                        fast_latencies_ns.append(scan_done - t_scan0)
-                        if open_head.height not in first_scan_done_ns:
-                            first_scan_done_ns[open_head.height] = scan_done
-
-                        all_cands = tuple(
-                            c for rep in fast_reports for c in rep.candidates if c.net_profit > 0
-                        )
-                        if all_cands:
-                            valued = rank_candidates_by_numeraire(
-                                all_cands, price_book, as_of_ms=open_head.timestamp_ms
-                            )
-                            p0_candidates_valued += len(valued)
-                            naive_top = max(all_cands, key=lambda c: c.net_profit)
-                            if valued[0].candidate.base_token != naive_top.base_token or tuple(
-                                h.pool_id for h in valued[0].candidate.hops
-                            ) != tuple(h.pool_id for h in naive_top.hops):
-                                p0_winner_inversions += 1
-                            c_nodes = tuple(
-                                ConflictNode(
-                                    candidate_id=f"{open_head.height}:{idx}",
-                                    route_key=v.route_key,
-                                    anchor_token=v.candidate.base_token,
-                                    pool_ids=frozenset(h.pool_id for h in v.candidate.hops),
-                                    hop_count=len(v.candidate.hops),
-                                    net_profit_usd_micros=v.net_profit_usd_micros,
-                                    ev_usd_micros=v.net_profit_usd_micros,
-                                )
-                                for idx, v in enumerate(valued)
-                            )
-                            cg = build_conflict_graph(c_nodes)
-                            p2_components_total += cg.component_count
-                            p2_conflicts_total += cg.total_edges
-                            top = valued[0]
-                            ev_bd = lifecycle.compute_expected_value(
-                                p_win_ppm=500_000,
-                                p_revert_ppm=500_000,
-                                win_net_usd_micros=top.net_profit_usd_micros,
-                                revert_cost_usd_micros=5_000,
-                            )
-                            if ladder:
-                                quote = select_optimal_pga_bid(
-                                    gross_edge_usd_micros=top.gross_profit_usd_micros,
-                                    base_fee_per_gas_wei=open_head.base_fee_per_gas,
-                                    l1_fee_wei=l1_fee,
-                                    win_gas=249_363,
-                                    eth_price_micro_usdc=eth_micro,
-                                    survival_ppm=500_000,
-                                    ladder=ladder,
-                                    policy=bid_policy,
-                                )
-                                pga_quotes_count += 1
-                                tip = quote.optimal_priority_fee_wei if quote.should_bid else 0
-                            else:
-                                tip = _TIP_WEI
-                            if (
-                                ev_bd.estimable
-                                and ev_bd.ev_usd_micros is not None
-                                and ev_bd.ev_usd_micros > 0
-                            ):
-                                epoch_counter += 1
-                                ac = ArbiterCandidate(
-                                    candidate_id=f"live-{open_head.height}-{epoch_counter}",
-                                    lane=ArbiterLane.FAST,
-                                    chain_id=BASE_CHAIN_ID,
-                                    account=_FAST_ACCOUNT,
-                                    epoch_id=epoch_counter,
-                                    block_number=open_head.height,
-                                    block_hash=open_head.block_hash,
-                                    pools=frozenset(h.pool_id for h in top.candidate.hops),
-                                    route_ids=(top.route_key,),
-                                    anchor_token=top.candidate.base_token,
-                                    principal_base_units=top.candidate.optimal_amount_in,
-                                    capital_usd_micros=max(1, top.principal_usd_micros),
-                                    net_profit_usd_micros=top.net_profit_usd_micros,
-                                    ev_usd_micros=ev_bd.ev_usd_micros,
-                                    revert_cost_usd_micros=5_000,
-                                    gas_limit=249_363,
-                                    priority_fee_per_gas_wei=tip,
-                                )
-                                dec = arbiter.submit_candidate(ac, current_epoch=epoch_counter)
-                                if dec.accepted:
-                                    nonce_counter += 1
-                                    _encode_shadow_intent(
-                                        cand=top.candidate,
-                                        pools_by_id=view,
-                                        block_number=open_head.height,
-                                        timestamp_ms=open_head.timestamp_ms,
-                                        nonce=nonce_counter,
-                                    )
-                                    shadow_intents_encoded += 1
+                        engine.publish_snapshot(snap)
+                dp_tel = engine.telemetry()
+                slow_lane_completed = dp_tel.slow_completed
+                slow_lane_cancelled_stale = dp_tel.slow_cancelled_stale
         except Exception as exc:  # noqa: BLE001
             fault = f"{type(exc).__name__}: {exc}"
         finally:
+            if http_worker is not None:
+                http_worker.close(timeout=3.0)
+                http_stats = http_worker.stats()
+                if fault is None and http_stats["async_http_worker_fault"]:
+                    fault = str(http_stats["async_http_worker_fault"])
             for h, done_ns in first_scan_done_ns.items():
                 if h in child_ns:
                     first_scan_total += 1
@@ -1336,12 +1968,14 @@ def run_live_base_shadow(
                         first_scan_before_child += 1
             stop.set()
             ws_thread.join(timeout=3)
-            if graph is not None:
-                graph.close()
+            if fast_graph is not None:
+                fast_graph.close()
+            if slow_graph is not None:
+                slow_graph.close()
             arbiter_metrics = arbiter.metrics()
             arbiter.close()
 
-    with RpcBudget(out_dir / "original.sqlite3", pol, read_only=True) as budget:
+    with ledger_lock, RpcBudget(out_dir / "original.sqlite3", pol, read_only=True) as budget:
         ledger_counts = budget.counts()
 
     frames_sha = (
@@ -1349,6 +1983,8 @@ def run_live_base_shadow(
         if (out_dir / "frames.jsonl").exists()
         else ""
     )
+    fast_stats = _stats_us(fast_latencies_ns)
+    slow_stats = _stats_us(slow_latencies_ns)
     summary = {
         "schema": "oasis.aleph-mev-validation.v1",
         "mode": "live_base_shadow",
@@ -1356,6 +1992,13 @@ def run_live_base_shadow(
         "release_permitted": False,
         "usd": 0,
         "fault": fault,
+        "first_scan_before_child": first_scan_before_child,
+        "slow_lane_completed": slow_lane_completed,
+        "slow_lane_cancelled_stale": slow_lane_cancelled_stale,
+        "background_fee_refreshes": http_stats["background_fee_refreshes"],
+        "background_audit_checks": http_stats["background_audit_checks"],
+        "audit_mismatches": http_stats["audit_mismatches"],
+        "async_http_worker_fault": http_stats["async_http_worker_fault"],
         "host": {
             "platform": platform.platform(),
             "machine": platform.machine(),
@@ -1374,21 +2017,24 @@ def run_live_base_shadow(
             "first_scan_total": first_scan_total,
             "tracked_logs_by_topic": dict(tracked_logs_topic),
         },
-        "fast_scan_latency_us": _stats_us(fast_latencies_ns),
+        "fast_scan_latency_us": fast_stats,
+        "fast_lane_latency_us": fast_stats,
+        "slow_lane_latency_us": slow_stats,
         "mev_counters": {
             "p0_candidates_valued": p0_candidates_valued,
             "p0_winner_inversions": p0_winner_inversions,
             "p2_components_total": p2_components_total,
             "p2_conflicts_total": p2_conflicts_total,
             "pga_quotes_count": pga_quotes_count,
-            "shadow_intents_encoded": shadow_intents_encoded,
+            "shadow_intents_encoded": shadow_observer.shadow_intents_encoded,
             "arbiter_accepted": arbiter_metrics.accepted_count,
             "arbiter_duplicate_bids_prevented": arbiter_metrics.duplicate_bids_prevented,
+            "background_fee_coalesced": http_stats["background_fee_coalesced"],
         },
         "audits": {
-            "count": len(audits),
-            "total_mismatches": sum(len(a["mismatched"]) for a in audits),
-            "records": audits,
+            "count": len(http_stats["audits"]),
+            "total_mismatches": http_stats["audit_mismatches"],
+            "records": http_stats["audits"],
         },
         "ledger": ledger_counts,
     }
