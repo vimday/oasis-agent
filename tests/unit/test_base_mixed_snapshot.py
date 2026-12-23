@@ -1,6 +1,7 @@
 """Mixed Base shadow requires both origins and reproduces their retained bytes."""
 
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict, replace
@@ -722,12 +723,20 @@ def test_newheads_campaign_binds_before_state_and_replays(
         mixed.replay_mixed_snapshot(manifest)
 
 
-def test_newheads_gap_stops_without_retry(tmp_path: Path) -> None:
+def test_newheads_gap_stops_without_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     specs = _specs()
     header = json.loads(_address_mock(specs, {"method": "eth_getBlockByNumber", "id": 1}))["result"]
     future = header | {"number": hex(BLOCK + 2)}
     stopped = Event()
     folder = tmp_path / "stream"
+    real_write = newheads._write
+
+    def slow_stop_write(path: Path, raw: bytes) -> None:
+        if path.name == "STOP.json":
+            time.sleep(0.05)
+        real_write(path, raw)
+
+    monkeypatch.setattr(newheads, "_write", slow_stop_write)
     session = newheads.NewHeadsSession(
         folder,
         2,

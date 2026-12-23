@@ -200,20 +200,22 @@ class NewHeadsSession:
             if self._failure is not None or self._stop.is_set():
                 return
             self._failure = error
-            self.stop_state.set()
-            self._stop.set()
-            _write(
-                self.directory / "STOP.json",
-                canonical_json(
-                    {
-                        "reason": str(error),
-                        "canonical_conflict": error.canonical_conflict,
-                        "stopped_monotonic_ns": time.monotonic_ns(),
-                    }
-                ),
-            )
-            if not self._queue.full():
-                self._queue.put_nowait(None)
+            try:
+                _write(
+                    self.directory / "STOP.json",
+                    canonical_json(
+                        {
+                            "reason": str(error),
+                            "canonical_conflict": error.canonical_conflict,
+                            "stopped_monotonic_ns": time.monotonic_ns(),
+                        }
+                    ),
+                )
+            finally:
+                self._stop.set()
+                self.stop_state.set()
+                if not self._queue.full():
+                    self._queue.put_nowait(None)
 
     @property
     def failure(self) -> NewHeadsError | None:

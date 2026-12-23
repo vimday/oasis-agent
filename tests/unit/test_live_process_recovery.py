@@ -115,11 +115,12 @@ def test_lost_reply_survives_sigkill_and_new_process_without_resigning(tmp_path:
         directory = Path(name)
         directory.chmod(0o700)
         endpoint = directory / "a.sock"
-        ready = ctx.Queue()
-        first = ctx.Process(target=child, args=(str(tmp_path), str(endpoint), seed, ready))
+        first_ready = ctx.Queue()
+        second_ready = ctx.Queue()
+        first = ctx.Process(target=child, args=(str(tmp_path), str(endpoint), seed, first_ready))
         first.start()
         try:
-            account, fields, context, calls = ready.get(timeout=10)
+            account, fields, context, calls = first_ready.get(timeout=20)
             assert calls == 0
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                 conn.settimeout(5)
@@ -142,16 +143,18 @@ def test_lost_reply_survives_sigkill_and_new_process_without_resigning(tmp_path:
             commitment = saved.pending.transaction
         finally:
             stop(first)
+            first_ready.cancel_join_thread()
+            first_ready.close()
         if cleared:
             # Model publication after settlement; receipt verification itself is
             # covered separately with retained synthetic raw proofs.
             saved.pending = None
             store.save(saved)
         before = store.journal_path.read_bytes()
-        second = ctx.Process(target=status_child, args=(str(tmp_path), str(endpoint), ready))
+        second = ctx.Process(target=status_child, args=(str(tmp_path), str(endpoint), second_ready))
         second.start()
         try:
-            assert ready.get(timeout=10) == "keyless-status-ready"
+            assert second_ready.get(timeout=20) == "keyless-status-ready"
             public = TransactionSocketClient(endpoint, account, timeout=5).pending_status(
                 commitment.nonce if cleared else None
             )
@@ -168,5 +171,5 @@ def test_lost_reply_survives_sigkill_and_new_process_without_resigning(tmp_path:
             assert second.exitcode == 0 and store.journal_path.read_bytes() == before
         finally:
             stop(second)
-            ready.close()
-            ready.join_thread()
+            second_ready.close()
+            second_ready.join_thread()

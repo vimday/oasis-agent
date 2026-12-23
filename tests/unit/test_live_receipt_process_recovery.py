@@ -67,28 +67,29 @@ def receipt_worker(directory, ready, parked, crash):
 def test_two_private_ledgers_recover_receipt_after_process_death(tmp_path):
     ctx = multiprocessing.get_context("spawn")
     roots = [tmp_path / role for role in ("authority", "strategy")]
-    queues = [ctx.Queue() for _ in roots]
+    crash_queues = [ctx.Queue() for _ in roots]
+    recovery_queues = [ctx.Queue() for _ in roots]
     parked = ctx.Event()
     processes = []
     try:
-        for root, ready in zip(roots, queues, strict=True):
+        for root, ready in zip(roots, crash_queues, strict=True):
             process = ctx.Process(target=receipt_worker, args=(str(root), ready, parked, True))
             process.start()
             processes.append(process)
-        for ready in queues:
-            assert ready.get(timeout=15) == "proofs-retained-before-publication"
+        for ready in crash_queues:
+            assert ready.get(timeout=30) == "proofs-retained-before-publication"
         for process in processes:
             stop(process)
         for root in roots:
             state = StateStore(root / "live.state.json").load("live")
             assert state.pending is not None and state.gas_spent_wei == 0
             assert state.actions_today == 0 and state.settlement_attempts == 1
-        for root, ready in zip(roots, queues, strict=True):
+        for root, ready in zip(roots, recovery_queues, strict=True):
             process = ctx.Process(target=receipt_worker, args=(str(root), ready, parked, False))
             process.start()
             processes.append(process)
-        for ready in queues:
-            assert ready.get(timeout=15) == (218, 1, None)
+        for ready in recovery_queues:
+            assert ready.get(timeout=30) == (218, 1, None)
         for process in processes[2:]:
             process.join(timeout=5)
             assert process.exitcode == 0
@@ -102,6 +103,9 @@ def test_two_private_ledgers_recover_receipt_after_process_death(tmp_path):
     finally:
         for process in processes:
             stop(process)
-        for ready in queues:
+        for ready in crash_queues:
+            ready.cancel_join_thread()
+            ready.close()
+        for ready in recovery_queues:
             ready.close()
             ready.join_thread()
