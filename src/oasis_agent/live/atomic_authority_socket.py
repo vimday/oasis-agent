@@ -71,6 +71,8 @@ _POLICY_CONFIG_KEYS: Final[frozenset[str]] = frozenset(
         "operator_account",
         "executor_address",
         "executor_code_hash",
+        "batch_executor_address",
+        "batch_executor_code_hash",
         "intent_vault_address",
         "intent_vault_code_hash",
         "allowed_pools",
@@ -592,7 +594,7 @@ def _receipt_from_dict(raw: object, label: str) -> DualReceiptObservation:
 
 
 def _policy_digest(policy: AtomicExecutionPolicy) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "chain_id": policy.chain_id,
         "operator_account": policy.operator_account,
         "executor_address": policy.executor_address,
@@ -613,6 +615,9 @@ def _policy_digest(policy: AtomicExecutionPolicy) -> str:
         "release_gate_open": policy.release_gate_open,
         "rehearsal_only": policy.rehearsal_only,
     }
+    if policy.batch_executor_address is not None:
+        payload["batch_executor_address"] = policy.batch_executor_address
+        payload["batch_executor_code_hash"] = policy.batch_executor_code_hash
     return sha256_hex(canonical_json(payload))
 
 
@@ -666,7 +671,7 @@ def _decision_from_dict(data: object) -> AdmissionDecision:
     if not isinstance(reasons_raw, list) or any(not isinstance(r, str) for r in reasons_raw):
         raise ValueError("stored admission decision reasons malformed")
     raw_kind = data["target_kind"]
-    if raw_kind not in ("atomic_executor", "intent_vault", "rejected"):
+    if raw_kind not in ("atomic_executor", "batch_cycle_executor", "intent_vault", "rejected"):
         raise ValueError("stored admission decision target_kind malformed")
     target_kind: TargetKind = raw_kind
     return AdmissionDecision(
@@ -757,6 +762,23 @@ def load_atomic_execution_policy(path: Path) -> LoadedPolicyConfig:
         )
     if "rehearsal_only" in decoded:
         kwargs["rehearsal_only"] = _require_bool(decoded["rehearsal_only"], "rehearsal_only")
+    has_batch_addr = (
+        "batch_executor_address" in decoded and decoded["batch_executor_address"] is not None
+    )
+    has_batch_hash = (
+        "batch_executor_code_hash" in decoded and decoded["batch_executor_code_hash"] is not None
+    )
+    if has_batch_addr != has_batch_hash:
+        raise ValueError(
+            "batch_executor_address and batch_executor_code_hash must both be provided or omitted"
+        )
+    if has_batch_addr:
+        kwargs["batch_executor_address"] = _require_str(
+            decoded["batch_executor_address"], "batch_executor_address"
+        )
+        kwargs["batch_executor_code_hash"] = _require_str(
+            decoded["batch_executor_code_hash"], "batch_executor_code_hash"
+        )
     policy = AtomicExecutionPolicy(**kwargs)
 
     revert_policy = _DEFAULT_REVERT_POLICY

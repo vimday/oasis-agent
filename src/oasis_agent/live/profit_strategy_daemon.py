@@ -162,7 +162,7 @@ class _AccountBoundStatusClient:
 
 
 def _compute_policy_digest(policy: AtomicExecutionPolicy) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "chain_id": policy.chain_id,
         "operator_account": policy.operator_account,
         "executor_address": policy.executor_address,
@@ -183,6 +183,9 @@ def _compute_policy_digest(policy: AtomicExecutionPolicy) -> str:
         "release_gate_open": policy.release_gate_open,
         "rehearsal_only": policy.rehearsal_only,
     }
+    if policy.batch_executor_address is not None:
+        payload["batch_executor_address"] = policy.batch_executor_address
+        payload["batch_executor_code_hash"] = policy.batch_executor_code_hash
     return sha256_hex(canonical_json(payload))
 
 
@@ -1017,10 +1020,34 @@ def simulate_atomic_or_intent_envelope_dual(
     eth_usd_micros: int | None = None,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     transport: Callable[[str, bytes, float], bytes] | None = None,
+    policy: AtomicExecutionPolicy | None = None,
 ) -> DualSimulationProof:
-    """Dual-simulate an atomic executor or intent vault envelope at a pinned canonical block."""
+    """Dual-simulate an atomic, batch-cycle, or intent vault envelope at a pinned block.
+
+    Supports `OasisAtomicExecutor.executeCycle`, `OasisBatchCycleExecutor.executeBatch`, and
+    `OasisIntentVault.executeReactorFill` (all returning `(bool executed, uint256 netProfit)`).
+    Event log classification (`BATCH_EXECUTED_TOPIC0` / `EARLY_ABORTED_TOPIC0`) is performed on
+    receipts at settlement time in `atomic_authority._classify_receipt_for_decision`.
+    """
     if not isinstance(envelope, EnvelopeProposal):
         raise TypeError("envelope must be an EnvelopeProposal")
+    if policy is not None:
+        if not isinstance(policy, AtomicExecutionPolicy):
+            raise TypeError("policy must be an AtomicExecutionPolicy or None")
+        if envelope.target == policy.executor_address:
+            if envelope.target_observed_code_hash != policy.executor_code_hash:
+                raise DualRpcQuorumError("executor_code_hash disagrees with policy")
+        elif (
+            policy.batch_executor_address is not None
+            and envelope.target == policy.batch_executor_address
+        ):
+            if envelope.target_observed_code_hash != policy.batch_executor_code_hash:
+                raise DualRpcQuorumError("batch_executor_code_hash disagrees with policy")
+        elif envelope.target == policy.intent_vault_address:
+            if envelope.target_observed_code_hash != policy.intent_vault_code_hash:
+                raise DualRpcQuorumError("intent_vault_code_hash disagrees with policy")
+        else:
+            raise DualRpcQuorumError("envelope target is not allowlisted by policy")
     primary_label, secondary_label, timeout_val = _validate_simulator_args(
         primary_rpc_url=primary_rpc_url,
         primary_source=primary_source,
@@ -1207,8 +1234,11 @@ class DualRpcEnvelopeSimulator:
     eth_usd_micros: int | None = None
     timeout_s: float = DEFAULT_TIMEOUT_S
     transport: Callable[[str, bytes, float], bytes] | None = None
+    policy: AtomicExecutionPolicy | None = None
 
     def __post_init__(self) -> None:
+        if self.policy is not None and not isinstance(self.policy, AtomicExecutionPolicy):
+            raise TypeError("policy must be an AtomicExecutionPolicy or None")
         _validate_simulator_args(
             primary_rpc_url=self.primary_rpc_url,
             primary_source=self.primary_source,
@@ -1233,6 +1263,7 @@ class DualRpcEnvelopeSimulator:
             eth_usd_micros=self.eth_usd_micros,
             timeout_s=self.timeout_s,
             transport=self.transport,
+            policy=self.policy,
         )
 
 

@@ -19,6 +19,16 @@ from ..execution.atomic_bundle import (
     EXECUTE_CYCLE_TYPE,
     UINT64_MAX,
 )
+from ..execution.batch_bundle import (
+    BATCH_EXECUTED_TOPIC0,
+    EXECUTE_BATCH_SELECTOR,
+    EXECUTE_BATCH_SIGNATURE,
+    EXECUTE_BATCH_TYPE,
+    MAX_CYCLES,
+    MAX_LEGS_PER_CYCLE,
+    MAX_TOTAL_LEGS,
+    MIN_LEGS_PER_CYCLE,
+)
 from ..execution.lp_broadcast import decode_signed_transaction
 from ..models.common import (
     ZERO_ADDRESS,
@@ -73,7 +83,7 @@ INTENT_VAULT_EARLY_ABORTED_TOPIC0: str = (
 
 MAX_SWAP_STEPS = 3
 MAX_STEP_CALLDATA_BYTES = 4096
-TargetKind = Literal["atomic_executor", "intent_vault", "rejected"]
+TargetKind = Literal["atomic_executor", "batch_cycle_executor", "intent_vault", "rejected"]
 
 
 def _require_plain_int(
@@ -155,6 +165,8 @@ class AtomicExecutionPolicy:
     max_deadline_horizon_s: int = 24
     release_gate_open: bool = False
     rehearsal_only: bool = False
+    batch_executor_address: str | None = None
+    batch_executor_code_hash: str | None = None
 
     def __post_init__(self) -> None:
         _require_plain_int(self.chain_id, "chain_id", low=1, high=(1 << 256) - 1)
@@ -163,6 +175,26 @@ class AtomicExecutionPolicy:
         vault = _require_nonzero_address(self.intent_vault_address, "intent_vault_address")
         if executor == vault:
             raise ValueError("executor_address and intent_vault_address must differ")
+        has_batch_addr = self.batch_executor_address is not None
+        has_batch_hash = self.batch_executor_code_hash is not None
+        if has_batch_addr != has_batch_hash:
+            raise ValueError(
+                "batch_executor_address and batch_executor_code_hash must both be set or both None"
+            )
+        if has_batch_addr:
+            batch_executor = _require_nonzero_address(
+                self.batch_executor_address, "batch_executor_address"
+            )
+            if batch_executor in (executor, vault):
+                raise ValueError(
+                    "batch_executor_address must differ from executor_address and "
+                    "intent_vault_address"
+                )
+            batch_code_hash = _require_nonzero_hash32(
+                self.batch_executor_code_hash, "batch_executor_code_hash"
+            )
+            object.__setattr__(self, "batch_executor_address", batch_executor)
+            object.__setattr__(self, "batch_executor_code_hash", batch_code_hash)
         object.__setattr__(self, "operator_account", operator)
         object.__setattr__(self, "executor_address", executor)
         object.__setattr__(self, "intent_vault_address", vault)
@@ -343,7 +375,12 @@ class AdmissionDecision:
     def __post_init__(self) -> None:
         _require_plain_bool(self.admitted, "admitted")
         _require_plain_bool(self.execution_eligible, "execution_eligible")
-        if self.target_kind not in ("atomic_executor", "intent_vault", "rejected"):
+        if self.target_kind not in (
+            "atomic_executor",
+            "batch_cycle_executor",
+            "intent_vault",
+            "rejected",
+        ):
             raise ValueError("invalid target_kind")
         object.__setattr__(
             self, "calldata_sha256", _require_sha256_hex(self.calldata_sha256, "calldata_sha256")
@@ -562,6 +599,94 @@ def _validate_execute_cycle_calldata(
     return reasons
 
 
+def _validate_execute_batch_calldata(
+    policy: AtomicExecutionPolicy,
+    proposal: EnvelopeProposal,
+) -> list[str]:
+    reasons: list[str] = []
+    if len(proposal.calldata) < 4 or proposal.calldata[:4] != EXECUTE_BATCH_SELECTOR:
+        return ["invalid_batch_executor_selector"]
+    try:
+        decoded_items = decode([EXECUTE_BATCH_TYPE], proposal.calldata[4:])
+    except DecodingError, ValueError, TypeError, OverflowError:
+        return ["malformed_execute_batch_calldata"]
+    if len(decoded_items) != 1:
+        return ["malformed_execute_batch_calldata"]
+    decoded = decoded_items[0]
+    try:
+        reencoded = EXECUTE_BATCH_SELECTOR + encode([EXECUTE_BATCH_TYPE], [decoded])
+    except ValueError, TypeError, OverflowError:
+        return ["malformed_execute_batch_calldata"]
+    if reencoded != proposal.calldata:
+        return ["noncanonical_execute_batch_calldata"]
+
+    batch_nonce, batch_deadline, raw_profit_token, min_net_profit, guard, cycles = decoded
+    if type(batch_nonce) is not int or not 1 <= batch_nonce <= UINT64_MAX:
+        reasons.append("invalid_batch_nonce")
+    if batch_deadline != proposal.deadline_s:
+        reasons.append("calldata_deadline_mismatch")
+    profit_token = normalize_address(raw_profit_token)
+    if profit_token != proposal.profit_token:
+        reasons.append("calldata_profit_token_mismatch")
+    if min_net_profit != proposal.min_net_profit_raw:
+        reasons.append("calldata_min_net_profit_mismatch")
+
+    referenced_pools = frozenset(proposal.referenced_pools)
+    reasons.extend(
+        _validate_precheck_tuple(
+            guard,
+            allowed_pools=policy.allowed_pools,
+            referenced_pools=referenced_pools,
+            label="guard",
+        )
+    )
+    if not 1 <= len(cycles) <= MAX_CYCLES:
+        reasons.append("invalid_batch_cycle_count")
+        return reasons
+
+    total_legs = 0
+    for cycle in cycles:
+        if len(cycle) != 2:
+            reasons.append("malformed_batch_cycle")
+            return reasons
+        initial_amount, legs = cycle
+        if type(initial_amount) is not int or initial_amount <= 0:
+            reasons.append("nonpositive_initial_amount")
+        total_legs += len(legs)
+        if total_legs > MAX_TOTAL_LEGS:
+            reasons.append("batch_exceeds_max_total_legs")
+            return reasons
+        if not MIN_LEGS_PER_CYCLE <= len(legs) <= MAX_LEGS_PER_CYCLE:
+            reasons.append("invalid_batch_cycle_leg_count")
+            continue
+
+        leg_pairs: list[tuple[str, str]] = []
+        for raw_pool, raw_in, raw_out, _, _, v2_fee_bps in legs:
+            pool = normalize_address(raw_pool)
+            token_in = normalize_address(raw_in)
+            token_out = normalize_address(raw_out)
+            if pool == ZERO_ADDRESS or token_in == ZERO_ADDRESS or token_out == ZERO_ADDRESS:
+                reasons.append("zero_address_in_cycle_leg")
+            if token_in == token_out:
+                reasons.append("cycle_leg_same_token")
+            if type(v2_fee_bps) is not int or not 0 <= v2_fee_bps < BPS_DENOMINATOR:
+                reasons.append("invalid_cycle_v2_fee_bps")
+            if pool not in policy.allowed_pools:
+                reasons.append("calldata_pool_not_allowlisted")
+            if pool not in referenced_pools:
+                reasons.append("calldata_pool_missing_from_proposal")
+            leg_pairs.append((token_in, token_out))
+
+        contiguous = leg_pairs[0][0] == profit_token and leg_pairs[-1][1] == profit_token
+        for idx in range(len(leg_pairs) - 1):
+            if leg_pairs[idx][1] != leg_pairs[idx + 1][0]:
+                contiguous = False
+        if not contiguous:
+            reasons.append("discontiguous_cycle_path")
+
+    return reasons
+
+
 def _validate_execute_reactor_fill_calldata(
     policy: AtomicExecutionPolicy,
     proposal: EnvelopeProposal,
@@ -660,24 +785,28 @@ def _proposal_digest(
     calldata_sha256: str,
     rehearsal_loopback_anvil: bool,
 ) -> str:
+    policy_payload: dict[str, object] = {
+        "chain_id": policy.chain_id,
+        "operator_account": policy.operator_account,
+        "executor_address": policy.executor_address,
+        "executor_code_hash": policy.executor_code_hash,
+        "intent_vault_address": policy.intent_vault_address,
+        "intent_vault_code_hash": policy.intent_vault_code_hash,
+        "max_capital_usd_micros": policy.max_capital_usd_micros,
+        "max_daily_loss_usd_micros": policy.max_daily_loss_usd_micros,
+        "max_cumulative_loss_usd_micros": policy.max_cumulative_loss_usd_micros,
+        "max_gas_limit": policy.max_gas_limit,
+        "max_fee_per_gas_wei": policy.max_fee_per_gas_wei,
+        "max_priority_fee_wei": policy.max_priority_fee_wei,
+        "max_deadline_horizon_s": policy.max_deadline_horizon_s,
+        "release_gate_open": policy.release_gate_open,
+    }
+    if policy.batch_executor_address is not None:
+        policy_payload["batch_executor_address"] = policy.batch_executor_address
+        policy_payload["batch_executor_code_hash"] = policy.batch_executor_code_hash
     payload = {
         "schema": "oasis.atomic-intent-admission.v1",
-        "policy": {
-            "chain_id": policy.chain_id,
-            "operator_account": policy.operator_account,
-            "executor_address": policy.executor_address,
-            "executor_code_hash": policy.executor_code_hash,
-            "intent_vault_address": policy.intent_vault_address,
-            "intent_vault_code_hash": policy.intent_vault_code_hash,
-            "max_capital_usd_micros": policy.max_capital_usd_micros,
-            "max_daily_loss_usd_micros": policy.max_daily_loss_usd_micros,
-            "max_cumulative_loss_usd_micros": policy.max_cumulative_loss_usd_micros,
-            "max_gas_limit": policy.max_gas_limit,
-            "max_fee_per_gas_wei": policy.max_fee_per_gas_wei,
-            "max_priority_fee_wei": policy.max_priority_fee_wei,
-            "max_deadline_horizon_s": policy.max_deadline_horizon_s,
-            "release_gate_open": policy.release_gate_open,
-        },
+        "policy": policy_payload,
         "proposal": {
             "chain_id": proposal.chain_id,
             "account": proposal.account,
@@ -788,6 +917,16 @@ def admit_atomic_or_intent_proposal(
         if proposal.referenced_reactor is not None:
             reasons.append("unexpected_reactor_for_atomic_executor")
         reasons.extend(_validate_execute_cycle_calldata(policy, proposal))
+    elif (
+        policy.batch_executor_address is not None
+        and proposal.target == policy.batch_executor_address
+    ):
+        candidate_kind = "batch_cycle_executor"
+        if proposal.target_observed_code_hash != policy.batch_executor_code_hash:
+            reasons.append("batch_executor_code_hash_mismatch")
+        if proposal.referenced_reactor is not None:
+            reasons.append("unexpected_reactor_for_batch_cycle_executor")
+        reasons.extend(_validate_execute_batch_calldata(policy, proposal))
     elif proposal.target == policy.intent_vault_address:
         candidate_kind = "intent_vault"
         if proposal.target_observed_code_hash != policy.intent_vault_code_hash:
@@ -910,6 +1049,29 @@ def _classify_receipt_for_decision(
 ) -> AttemptOutcome:
     if decision.target_kind == "atomic_executor":
         logs = receipt.logs
+    elif decision.target_kind == "batch_cycle_executor":
+        normalized_batch: list[ReceiptLog] = []
+        for entry in receipt.logs:
+            if entry.address != decision.target:
+                normalized_batch.append(entry)
+                continue
+            topic0 = entry.topics[0]
+            if topic0 == BATCH_EXECUTED_TOPIC0 and len(entry.topics) in (1, 4):
+                normalized_batch.append(
+                    ReceiptLog(
+                        address=entry.address,
+                        topics=(CYCLE_EXECUTED_TOPIC0, *entry.topics[1:]),
+                        data=entry.data,
+                    )
+                )
+            elif topic0 == EARLY_ABORTED_TOPIC0:
+                normalized_batch.append(entry)
+            elif topic0 == CYCLE_EXECUTED_TOPIC0:
+                # Ignore legacy CycleExecuted signatures when reconciling the batch executor.
+                continue
+            else:
+                normalized_batch.append(entry)
+        logs = tuple(normalized_batch)
     else:
         normalized: list[ReceiptLog] = []
         for entry in receipt.logs:
@@ -1072,8 +1234,12 @@ def reconcile_atomic_or_intent_receipt(
 
 
 __all__ = [
+    "BATCH_EXECUTED_TOPIC0",
     "CYCLE_EXECUTED_TOPIC0",
     "EARLY_ABORTED_TOPIC0",
+    "EXECUTE_BATCH_SELECTOR",
+    "EXECUTE_BATCH_SIGNATURE",
+    "EXECUTE_BATCH_TYPE",
     "EXECUTE_BATCH_WITH_CALLBACK_SELECTOR",
     "EXECUTE_CYCLE_SELECTOR",
     "EXECUTE_CYCLE_SIGNATURE",
