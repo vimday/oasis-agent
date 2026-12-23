@@ -19,6 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Final
 
+from oasis_agent.fastpath.burn_bribe_model import BribeModel, BribeQuantile
 from oasis_agent.fastpath.burn_competition import (
     BASE_FEE_BAND_LABELS,
     BPS_SCALE,
@@ -643,14 +644,46 @@ class BlockShadowEvaluation:
         }
 
 
-def select_shadow_gas_profile(panel: BurnPanel, minipool_count: int = 1) -> tuple[GasProfile, str]:
-    """Calibrate gas profile from panel receipts, falling back to forensic calibration."""
+def select_shadow_gas_profile(
+    panel: BurnPanel,
+    minipool_count: int = 1,
+    *,
+    inventory_gas_override: int | None = None,
+    atomic_gas_override: int | None = None,
+) -> tuple[GasProfile, str]:
+    """Calibrate gas profile from panel receipts, falling back to forensic calibration.
+
+    Optional positive integer ``inventory_gas_override`` / ``atomic_gas_override`` replace the
+    respective gas count while preserving replenishment and dust-sentinel parameters.
+    """
     if not isinstance(panel, BurnPanel):
         raise TypeError("panel must be a BurnPanel")
     calibrated = calibrate_gas_profile_from_panel(panel, minipool_count)
     if calibrated is not None:
-        return calibrated, "panel_receipts"
-    return calibrated_reth_gas_profile(minipool_count), "forensic_default"
+        base_profile, base_source = calibrated, "panel_receipts"
+    else:
+        base_profile, base_source = calibrated_reth_gas_profile(minipool_count), "forensic_default"
+    if inventory_gas_override is None and atomic_gas_override is None:
+        return base_profile, base_source
+    inv_gas = (
+        base_profile.inventory_gas
+        if inventory_gas_override is None
+        else _check_positive_int(inventory_gas_override, "inventory_gas_override")
+    )
+    atm_gas = (
+        base_profile.atomic_gas
+        if atomic_gas_override is None
+        else _check_positive_int(atomic_gas_override, "atomic_gas_override")
+    )
+    return (
+        GasProfile(
+            atomic_gas=atm_gas,
+            inventory_gas=inv_gas,
+            replenish_swap_gas=base_profile.replenish_swap_gas,
+            dust_sentinel_saved_gas=base_profile.dust_sentinel_saved_gas,
+        ),
+        f"{base_source}+override",
+    )
 
 
 def _compute_spread_bps(exchange_rate_wad: int, dex_cost_wad: int | None) -> int | None:
@@ -673,6 +706,8 @@ def _evaluate_idle_collateral(
     eth_price_usd_micros: int,
     revert_cost_wei: int,
     use_lower_bound: bool,
+    bribe_model: BribeModel | None = None,
+    bribe_quantile: BribeQuantile | str = BribeQuantile.P50,
 ) -> IdleCollateralEvaluation | None:
     if observation.reth_total_collateral_wei <= 0:
         return None
@@ -723,6 +758,8 @@ def _evaluate_idle_collateral(
         gas_profile=gas_profile,
         revert_cost_wei=revert_cost_wei,
         use_lower_bound=use_lower_bound,
+        bribe_model=bribe_model,
+        bribe_quantile=bribe_quantile,
     )
     return IdleCollateralEvaluation(
         reth_total_collateral_wei=observation.reth_total_collateral_wei,
@@ -752,6 +789,8 @@ def evaluate_live_block(
     rebalance_gas: int = DEFAULT_REBALANCE_GAS,
     revert_cost_wei: int = 0,
     use_lower_bound: bool = True,
+    bribe_model: BribeModel | None = None,
+    bribe_quantile: BribeQuantile | str = BribeQuantile.P50,
 ) -> BlockShadowEvaluation:
     """Evaluate one observed live block against the win-model + inventory engine.
 
@@ -769,6 +808,19 @@ def evaluate_live_block(
         raise TypeError("policy must be an InventoryRiskPolicy")
     if not isinstance(win_model, BurnWinModel):
         raise TypeError("win_model must be a BurnWinModel")
+    if bribe_model is not None and not isinstance(bribe_model, BribeModel):
+        raise TypeError("bribe_model must be a BribeModel or None")
+    if isinstance(bribe_quantile, BribeQuantile):
+        checked_quantile = bribe_quantile
+    elif isinstance(bribe_quantile, str):
+        try:
+            checked_quantile = BribeQuantile(bribe_quantile)
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid bribe_quantile {bribe_quantile!r}; expected p25/p50/p75/p90"
+            ) from exc
+    else:
+        raise TypeError("bribe_quantile must be a BribeQuantile or string")
     _check_positive_int(eth_price_usd_micros, "eth_price_usd_micros")
     _check_positive_int(small_burn_threshold_reth_wei, "small_burn_threshold_reth_wei")
     _check_strict_int(rebalance_gas, "rebalance_gas", non_negative=True)
@@ -850,6 +902,8 @@ def evaluate_live_block(
             gas_profile=gp,
             revert_cost_wei=revert_cost_wei,
             use_lower_bound=use_lower_bound,
+            bribe_model=bribe_model,
+            bribe_quantile=checked_quantile,
         )
 
         fill_applied = False
@@ -951,6 +1005,8 @@ def evaluate_live_block(
         eth_price_usd_micros=eth_price_usd_micros,
         revert_cost_wei=revert_cost_wei,
         use_lower_bound=use_lower_bound,
+        bribe_model=bribe_model,
+        bribe_quantile=checked_quantile,
     )
 
     pre_rebal = current_ledger

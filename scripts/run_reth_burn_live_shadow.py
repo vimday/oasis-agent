@@ -36,6 +36,12 @@ from eth_abi.abi import encode as abi_encode
 from eth_abi.exceptions import DecodingError
 from eth_hash.auto import keccak
 
+from oasis_agent.fastpath.burn_bribe_model import (
+    BribeModel,
+    BribeQuantile,
+    fit_bribe_model,
+    load_bribe_traces,
+)
 from oasis_agent.fastpath.burn_competition import (
     RETH_TOKEN,
     TOKENS_BURNED_TOPIC0,
@@ -76,9 +82,17 @@ UNIV3_POOLS: Final[tuple[tuple[str, str, int], ...]] = (
     ("univ3_500", "0xa4e0faa58465a2d369aa21b3e42d43374c6f9613", 500),
 )
 UNIV4_STATE_VIEW: Final[str] = "0x7ffe42c4a5deea5b0fec41c94c136cf115597227"
-# Dominant Ethereum Mainnet Uniswap v4 rETH pool ID (public on-chain bytes32 identifier).
-UNIV4_DOMINANT_POOL_ID: Final[str] = (
-    "0xf24af07c4397096fc200645ae2f8b2676428fdea5e52bdef7772827b095b4f4d"
+# Empirically verified Ethereum Mainnet direct Uniswap v4 ETH/rETH pools
+# (token0=ETH, token1=rETH; replaces wstETH/rETH pool 0xf24af07c...).
+UNIV4_POOLS: Final[tuple[tuple[str, str], ...]] = (
+    (
+        "univ4_eth_reth_c1acf514",
+        "0xc1acf514a3d683d0ea55067995c26db8a8f1b87cb110bb24c1e30d3cd8387741",
+    ),
+    (
+        "univ4_eth_reth_e8cd99d0",
+        "0xe8cd99d03f69ff1b14b27c1974d2665693d2d8cf3f4b0e3f9133241e02c00d23",
+    ),
 )
 
 FEE_DENOMINATOR: Final[int] = 1_000_000
@@ -114,9 +128,11 @@ SEL_V4_GET_LIQUIDITY: Final[bytes] = _selector("getLiquidity(bytes32)")
 
 HEADER_SUBCALLS: Final[int] = 3
 UNIV3_POOL_SUBCALLS: Final[int] = 5
-UNIV4_SUBCALLS: Final[int] = 2
+UNIV4_POOL_SUBCALLS: Final[int] = 2
 TOTAL_SUBCALLS: Final[int] = (
-    HEADER_SUBCALLS + UNIV3_POOL_SUBCALLS * len(UNIV3_POOLS) + UNIV4_SUBCALLS
+    HEADER_SUBCALLS
+    + UNIV3_POOL_SUBCALLS * len(UNIV3_POOLS)
+    + UNIV4_POOL_SUBCALLS * len(UNIV4_POOLS)
 )
 
 _QTY_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{1,64}")
@@ -275,16 +291,15 @@ def select_best_venue(pools: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] |
 
 
 def build_block_subcalls(
-    *, v4_pool_id: str = UNIV4_DOMINANT_POOL_ID
+    *, v4_pools: Sequence[tuple[str, str]] = UNIV4_POOLS
 ) -> list[tuple[str, bool, bytes]]:
     """Ordered ``(target, allowFailure, calldata)`` subcalls for one live block snapshot.
 
     Mandatory reads (Multicall3 block number, rETH exchange rate & total collateral, and both
-    UniV3 rETH/WETH pools) set ``allowFailure=False``. Uniswap v4 StateView subcalls set
-    ``allowFailure=True`` so a differing/uninitialized v4 pool never faults the block.
+    UniV3 rETH/WETH pools) set ``allowFailure=False``. Uniswap v4 StateView subcalls for each
+    direct ETH/rETH pool set ``allowFailure=True`` so an uninitialized or mismatched v4 pool
+    never faults the block.
     """
-    pool_id_hex = _hash32(v4_pool_id, "v4_pool_id")
-    pool_id_bytes = bytes.fromhex(pool_id_hex[2:])
     calls: list[tuple[str, bool, bytes]] = [
         (MULTICALL3, False, SEL_GET_BLOCK_NUMBER),
         (RETH_TOKEN, False, SEL_GET_EXCHANGE_RATE),
@@ -295,8 +310,11 @@ def build_block_subcalls(
             (address, False, selector)
             for selector in (SEL_TOKEN0, SEL_TOKEN1, SEL_FEE, SEL_SLOT0, SEL_LIQUIDITY)
         )
-    calls.append((UNIV4_STATE_VIEW, True, SEL_V4_GET_SLOT0 + pool_id_bytes))
-    calls.append((UNIV4_STATE_VIEW, True, SEL_V4_GET_LIQUIDITY + pool_id_bytes))
+    for _, pool_id in v4_pools:
+        pool_id_hex = _hash32(pool_id, "v4_pool_id")
+        pool_id_bytes = bytes.fromhex(pool_id_hex[2:])
+        calls.append((UNIV4_STATE_VIEW, True, SEL_V4_GET_SLOT0 + pool_id_bytes))
+        calls.append((UNIV4_STATE_VIEW, True, SEL_V4_GET_LIQUIDITY + pool_id_bytes))
     return calls
 
 
@@ -349,13 +367,14 @@ def _parse_v4_stateview(
     liq_item: tuple[bool, bytes],
     *,
     exchange_rate_wad: int,
+    venue: str,
     v4_pool_id: str,
     v4_orientation: str,
 ) -> dict[str, Any]:
     """Decode optional UniV4 StateView subcalls without faulting the block on pool mismatch."""
     invert = v4_orientation == "eth_reth"
     base: dict[str, Any] = {
-        "venue": "univ4_stateview",
+        "venue": venue,
         "address": UNIV4_STATE_VIEW,
         "pool_id": v4_pool_id.lower(),
         "orientation": v4_orientation,
@@ -421,13 +440,14 @@ def parse_multicall_state(
     expected_block: int,
     results: Sequence[tuple[bool, bytes]],
     *,
-    v4_pool_id: str = UNIV4_DOMINANT_POOL_ID,
+    v4_pools: Sequence[tuple[str, str]] = UNIV4_POOLS,
     v4_orientation: str = "eth_reth",
 ) -> dict[str, Any]:
     """Validate Multicall3 ``aggregate3`` returns and derive best DEX effective cost."""
-    if len(results) != TOTAL_SUBCALLS:
-        _malformed(f"expected {TOTAL_SUBCALLS} subcall results, got {len(results)}")
     mandatory_count = HEADER_SUBCALLS + UNIV3_POOL_SUBCALLS * len(UNIV3_POOLS)
+    expected_total = mandatory_count + UNIV4_POOL_SUBCALLS * len(v4_pools)
+    if len(results) != expected_total:
+        _malformed(f"expected {expected_total} subcall results, got {len(results)}")
     failed = [idx for idx in range(mandatory_count) if not results[idx][0]]
     if failed:
         raise ShadowMonitorFault("block_state", "SubcallFailed", f"mandatory subcalls {failed}")
@@ -484,14 +504,17 @@ def parse_multicall_state(
             }
         )
 
-    v4_pool = _parse_v4_stateview(
-        results[mandatory_count],
-        results[mandatory_count + 1],
-        exchange_rate_wad=exchange_rate_wad,
-        v4_pool_id=v4_pool_id,
-        v4_orientation=v4_orientation,
-    )
-    pools.append(v4_pool)
+    for index, (venue, pool_id) in enumerate(v4_pools):
+        offset = mandatory_count + index * UNIV4_POOL_SUBCALLS
+        v4_pool = _parse_v4_stateview(
+            results[offset],
+            results[offset + 1],
+            exchange_rate_wad=exchange_rate_wad,
+            venue=venue,
+            v4_pool_id=pool_id,
+            v4_orientation=v4_orientation,
+        )
+        pools.append(v4_pool)
 
     best = select_best_venue(pools)
     return {
@@ -729,6 +752,10 @@ def run_live_shadow(
     pricing_mode: str = "pre_state",
     v4_orientation: str = "eth_reth",
     use_lower_bound: bool = True,
+    bribe_traces_path: Path | None = None,
+    bribe_quantile: str = "p50",
+    inventory_gas_override: int | None = None,
+    atomic_gas_override: int | None = None,
     initial_ledger: VirtualInventoryLedger | None = None,
     policy: InventoryRiskPolicy | None = None,
     http_post: HttpPost | None = None,
@@ -753,6 +780,7 @@ def run_live_shadow(
         raise ValueError("pricing_mode must be 'pre_state' or 'block'")
     if v4_orientation not in ("eth_reth", "reth_weth"):
         raise ValueError("v4_orientation must be 'eth_reth' or 'reth_weth'")
+    checked_bribe_quantile = BribeQuantile(bribe_quantile)
 
     eth_price_usd_micros = parse_decimal_units(eth_price_usd, 6, "--eth-price-usd")
     if eth_price_usd_micros <= 0:
@@ -761,7 +789,15 @@ def run_live_shadow(
     budget_policy = BudgetPolicy(SOURCE_ALIAS, max_requests, min_interval_ms)
     panel = _load_valid_panel(panel_path)
     win_model = fit_win_model(panel)
-    gas_profile, gas_profile_source = select_shadow_gas_profile(panel, minipool_count)
+    bribe_model: BribeModel | None = (
+        None if bribe_traces_path is None else fit_bribe_model(load_bribe_traces(bribe_traces_path))
+    )
+    gas_profile, gas_profile_source = select_shadow_gas_profile(
+        panel,
+        minipool_count,
+        inventory_gas_override=inventory_gas_override,
+        atomic_gas_override=atomic_gas_override,
+    )
 
     start_ledger = VirtualInventoryLedger() if initial_ledger is None else initial_ledger
     risk_policy = (
@@ -841,6 +877,28 @@ def run_live_shadow(
                     "gas_profile_source": gas_profile_source,
                     "atomic_gas": gas_profile.atomic_gas,
                     "inventory_gas": gas_profile.inventory_gas,
+                    **(
+                        {"inventory_gas_override": inventory_gas_override}
+                        if inventory_gas_override is not None
+                        else {}
+                    ),
+                    **(
+                        {"atomic_gas_override": atomic_gas_override}
+                        if atomic_gas_override is not None
+                        else {}
+                    ),
+                    "bribe_source": (
+                        "empirical_traces" if bribe_model is not None else "static_share"
+                    ),
+                    **(
+                        {
+                            "bribe_trace_sha256": bribe_model.trace_sha256,
+                            "bribe_quantile": checked_bribe_quantile.value,
+                            "bribe_traces_used": bribe_model.traces_used,
+                        }
+                        if bribe_model is not None
+                        else {}
+                    ),
                     "rebalance_gas": DEFAULT_REBALANCE_GAS,
                     "multicall3": MULTICALL3,
                     "reth": RETH_TOKEN,
@@ -849,7 +907,9 @@ def run_live_shadow(
                         {"venue": v, "address": a, "fee_pips": f} for v, a, f in UNIV3_POOLS
                     ],
                     "univ4_state_view": UNIV4_STATE_VIEW,
-                    "univ4_pool_id": UNIV4_DOMINANT_POOL_ID,
+                    "univ4_pools": [
+                        {"venue": venue, "pool_id": pool_id} for venue, pool_id in UNIV4_POOLS
+                    ],
                     "tokens_burned_topic0": TOKENS_BURNED_TOPIC0,
                 },
                 "model": {
@@ -940,7 +1000,7 @@ def run_live_shadow(
                     if pricing_mode == "pre_state" and block_number >= 1
                     else block_number
                 )
-                subcalls = build_block_subcalls(v4_pool_id=UNIV4_DOMINANT_POOL_ID)
+                subcalls = build_block_subcalls(v4_pools=UNIV4_POOLS)
                 stage_state = f"block_state:{block_number}"
                 call_raw = rpc.call(
                     stage_state,
@@ -952,7 +1012,7 @@ def run_live_shadow(
                     state = parse_multicall_state(
                         pricing_block,
                         decoded_subcalls,
-                        v4_pool_id=UNIV4_DOMINANT_POOL_ID,
+                        v4_pools=UNIV4_POOLS,
                         v4_orientation=v4_orientation,
                     )
                 except ShadowMonitorFault as exc:
@@ -1013,6 +1073,8 @@ def run_live_shadow(
                     small_burn_threshold_reth_wei=DEFAULT_SMALL_BURN_THRESHOLD_RETH_WEI,
                     rebalance_gas=DEFAULT_REBALANCE_GAS,
                     use_lower_bound=use_lower_bound,
+                    bribe_model=bribe_model,
+                    bribe_quantile=checked_bribe_quantile,
                 )
                 current_ledger = evaluation.ledger_after
                 evaluations.append(evaluation)
@@ -1063,6 +1125,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="use point smoothed inventory win probability instead of 95%% Wilson lower bound",
     )
+    parser.add_argument(
+        "--bribe-traces",
+        type=Path,
+        default=None,
+        help="optional oasis.reth-burn-bribe-traces.v1 JSON path for empirical builder bribes",
+    )
+    parser.add_argument(
+        "--bribe-quantile",
+        choices=("p25", "p50", "p75", "p90"),
+        default="p50",
+        help="empirical builder-bribe quantile when --bribe-traces is supplied",
+    )
+    parser.add_argument(
+        "--inventory-gas-override",
+        type=int,
+        default=None,
+        help="override inventory burn gas units (e.g. 201968 from mainnet-fork exact hot path)",
+    )
+    parser.add_argument(
+        "--atomic-gas-override",
+        type=int,
+        default=None,
+        help="override atomic burn gas units (e.g. 227000 Ekubo or 342091 panel median)",
+    )
     return parser
 
 
@@ -1088,6 +1174,10 @@ def main(
             pricing_mode=args.pricing_mode,
             v4_orientation=args.v4_orientation,
             use_lower_bound=not args.use_point_win_prob,
+            bribe_traces_path=args.bribe_traces,
+            bribe_quantile=args.bribe_quantile,
+            inventory_gas_override=args.inventory_gas_override,
+            atomic_gas_override=args.atomic_gas_override,
             http_post=http_post,
             clock=clock,
             sleep=sleep,

@@ -22,6 +22,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
 
+from oasis_agent.fastpath.burn_bribe_model import (
+    BribeModel,
+    BribeQuantile,
+    fit_bribe_model,
+    load_bribe_traces,
+)
 from oasis_agent.fastpath.burn_competition import calibrate_gas_profile_from_panel, load_burn_panel
 from oasis_agent.fastpath.burn_win_model import (
     decide_with_win_model,
@@ -32,6 +38,7 @@ from oasis_agent.fastpath.burn_win_model import (
 from oasis_agent.fastpath.inventory_regime import (
     BPS_SCALE,
     MAX_MINIPOOL_COUNT,
+    GasProfile,
     InventoryRiskPolicy,
     InventoryState,
     RethBurnOpportunity,
@@ -82,7 +89,36 @@ def build_win_model_output(args: argparse.Namespace) -> dict[str, Any]:
     panel = load_burn_panel(args.panel)
     model = fit_win_model(panel)
     calibrated = calibrate_gas_profile_from_panel(panel, args.minipool_count)
-    gas_profile = calibrated or calibrated_reth_gas_profile(args.minipool_count)
+    base_gas_profile = calibrated or calibrated_reth_gas_profile(args.minipool_count)
+    base_gas_source = "panel_receipts" if calibrated else "forensic_default"
+
+    inv_override: int | None = getattr(args, "inventory_gas_override", None)
+    atm_override: int | None = getattr(args, "atomic_gas_override", None)
+    if inv_override is not None and (type(inv_override) is not int or inv_override <= 0):
+        raise ValueError("--inventory-gas-override must be a positive integer")
+    if atm_override is not None and (type(atm_override) is not int or atm_override <= 0):
+        raise ValueError("--atomic-gas-override must be a positive integer")
+    if inv_override is not None or atm_override is not None:
+        gas_profile = GasProfile(
+            atomic_gas=base_gas_profile.atomic_gas if atm_override is None else atm_override,
+            inventory_gas=(
+                base_gas_profile.inventory_gas if inv_override is None else inv_override
+            ),
+            replenish_swap_gas=base_gas_profile.replenish_swap_gas,
+            dust_sentinel_saved_gas=base_gas_profile.dust_sentinel_saved_gas,
+        )
+        gas_profile_source = f"{base_gas_source}+override"
+    else:
+        gas_profile = base_gas_profile
+        gas_profile_source = base_gas_source
+
+    bribe_traces_path: Path | None = getattr(args, "bribe_traces", None)
+    raw_quantile: str = getattr(args, "bribe_quantile", "p50")
+    bribe_quantile = BribeQuantile(raw_quantile)
+    bribe_model: BribeModel | None = None
+    if bribe_traces_path is not None:
+        bribe_model = fit_bribe_model(load_bribe_traces(bribe_traces_path))
+
     protocol_rate = args.protocol_rate_wad
     dex_rate = protocol_rate * (BPS_SCALE - args.spread_bps) // BPS_SCALE
     policy = InventoryRiskPolicy(max_inventory_eth_wei=DEFAULT_MAX_INVENTORY_ETH_WEI)
@@ -102,12 +138,46 @@ def build_win_model_output(args: argparse.Namespace) -> dict[str, Any]:
                 eth_price_usd_micros=eth_price_micros,
             )
             decision = decide_with_win_model(
-                opp, state, policy, model, gas_profile=gas_profile, revert_cost_wei=revert_cost_wei
+                opp,
+                state,
+                policy,
+                model,
+                gas_profile=gas_profile,
+                revert_cost_wei=revert_cost_wei,
+                bribe_model=bribe_model,
+                bribe_quantile=bribe_quantile,
             )
             decisions.append(
                 {"size_reth_wei": str(size_wei), "base_fee_wei": str(base_fee_wei)}
                 | ev_decision_to_dict(decision)
             )
+
+    inputs: dict[str, Any] = {
+        "protocol_rate_wad": str(protocol_rate),
+        "dex_rate_wad": str(dex_rate),
+        "spread_bps": args.spread_bps,
+        "minipool_count": args.minipool_count,
+        "gas_profile_source": gas_profile_source,
+        "atomic_gas": gas_profile.atomic_gas,
+        "inventory_gas": gas_profile.inventory_gas,
+        "eth_price_usd_micros": eth_price_micros,
+        "revert_cost_wei": str(revert_cost_wei),
+        "max_inventory_eth_wei": str(policy.max_inventory_eth_wei),
+        "inventory_reth_wei": str(state.reth_balance_wei),
+        "inventory_eth_wei": str(state.eth_balance_wei),
+        "use_lower_bound": True,
+    }
+    if inv_override is not None or atm_override is not None:
+        inputs["gas_profile_base_source"] = base_gas_source
+        if inv_override is not None:
+            inputs["inventory_gas_override"] = inv_override
+        if atm_override is not None:
+            inputs["atomic_gas_override"] = atm_override
+    if bribe_model is not None:
+        inputs["bribe_source"] = "empirical_traces"
+        inputs["bribe_trace_sha256"] = bribe_model.trace_sha256
+        inputs["bribe_quantile"] = bribe_quantile.value
+        inputs["bribe_traces_used"] = bribe_model.traces_used
 
     body: dict[str, Any] = {
         "schema": WIN_MODEL_SCHEMA,
@@ -120,21 +190,7 @@ def build_win_model_output(args: argparse.Namespace) -> dict[str, Any]:
             "burns_missing_base_fee": model.burns_missing_base_fee,
             "bounds_method": "wilson_95_outward_rounded",
         },
-        "inputs": {
-            "protocol_rate_wad": str(protocol_rate),
-            "dex_rate_wad": str(dex_rate),
-            "spread_bps": args.spread_bps,
-            "minipool_count": args.minipool_count,
-            "gas_profile_source": "panel_receipts" if calibrated else "forensic_default",
-            "atomic_gas": gas_profile.atomic_gas,
-            "inventory_gas": gas_profile.inventory_gas,
-            "eth_price_usd_micros": eth_price_micros,
-            "revert_cost_wei": str(revert_cost_wei),
-            "max_inventory_eth_wei": str(policy.max_inventory_eth_wei),
-            "inventory_reth_wei": str(state.reth_balance_wei),
-            "inventory_eth_wei": str(state.eth_balance_wei),
-            "use_lower_bound": True,
-        },
+        "inputs": inputs,
         "table": win_model_table(model),
         "decisions": decisions,
         "execution_eligible": False,
@@ -164,6 +220,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--spread-bps", type=int, default=40)
     parser.add_argument("--minipool-count", type=int, default=1)
     parser.add_argument("--revert-cost-wei", default="0")
+    parser.add_argument(
+        "--bribe-traces",
+        type=Path,
+        default=None,
+        help="optional oasis.reth-burn-bribe-traces.v1 JSON path for empirical builder bribes",
+    )
+    parser.add_argument(
+        "--bribe-quantile",
+        choices=("p25", "p50", "p75", "p90"),
+        default="p50",
+        help="empirical builder-bribe quantile when --bribe-traces is supplied",
+    )
+    parser.add_argument(
+        "--inventory-gas-override",
+        type=int,
+        default=None,
+        help="override inventory burn gas units (e.g. 201968 from mainnet-fork exact hot path)",
+    )
+    parser.add_argument(
+        "--atomic-gas-override",
+        type=int,
+        default=None,
+        help="override atomic burn gas units (e.g. 227000 Ekubo or 342091 panel median)",
+    )
     return parser
 
 
@@ -179,6 +259,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(f"panel_sha256={output['panel_sha256']}")
+    if "bribe_trace_sha256" in output["inputs"]:
+        print(f"bribe_trace_sha256={output['inputs']['bribe_trace_sha256']}")
     print(f"report_sha256={output['report_sha256']}")
     for row in output["decisions"]:
         print(

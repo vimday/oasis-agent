@@ -12,19 +12,38 @@ import pytest
 from eth_abi.abi import decode as abi_decode
 from eth_abi.abi import encode as abi_encode
 
+from oasis_agent.fastpath.burn_bribe_model import (
+    BRIBE_TRACES_SCHEMA,
+    BribeModel,
+    compute_trace_sha256,
+    estimate_required_builder_payment_wei,
+    fit_bribe_model,
+    load_bribe_traces,
+)
 from oasis_agent.fastpath.burn_competition import (
+    BASE_FEE_BAND_LABELS,
     BURN_PANEL_SCHEMA,
     ETHER_DEPOSITED_TOPIC0,
     RETH_TOKEN,
+    SIZE_BUCKET_LABELS,
     TOKENS_BURNED_TOPIC0,
     WETH,
+    BurnerClass,
+    assign_base_fee_band,
+    assign_size_bucket,
     compute_panel_sha256,
     load_burn_panel,
 )
-from oasis_agent.fastpath.burn_win_model import BurnWinModel, fit_win_model
+from oasis_agent.fastpath.burn_win_model import (
+    BRIBE_SOURCE_EMPIRICAL,
+    BRIBE_SOURCE_STATIC,
+    BurnWinModel,
+    fit_win_model,
+)
 from oasis_agent.fastpath.inventory_regime import (
     WAD,
     ExecutionMode,
+    GasProfile,
     InventoryRiskPolicy,
     calibrated_reth_gas_profile,
 )
@@ -57,7 +76,7 @@ from scripts.run_reth_burn_live_shadow import (
     SOURCE_ALIAS,
     STOP_FILE_NAME,
     UNIV3_POOLS,
-    UNIV4_DOMINANT_POOL_ID,
+    UNIV4_POOLS,
     UNIV4_STATE_VIEW,
     MalformedResponse,
     ShadowMonitorFault,
@@ -598,6 +617,10 @@ def _build_multicall_returns(
     v4_sqrt: int | None = None,
     v4_lp_fee: int = 100,
     v4_liq: int = 10**22,
+    v4_2_ok: bool | None = None,
+    v4_2_sqrt: int | None = None,
+    v4_2_lp_fee: int = 100,
+    v4_2_liq: int = 10**22,
     override_block: int | None = None,
     override_token0: str = RETH_TOKEN,
     override_fee_100: int = 100,
@@ -611,6 +634,12 @@ def _build_multicall_returns(
     )
     sqrt_v4 = (
         _sqrt_for_wad(EXCHANGE_RATE * 9_960 // 10_000, invert=True) if v4_sqrt is None else v4_sqrt
+    )
+    second_v4_ok = v4_ok if v4_2_ok is None else v4_2_ok
+    sqrt_v4_2 = (
+        _sqrt_for_wad(EXCHANGE_RATE * 9_970 // 10_000, invert=True)
+        if v4_2_sqrt is None
+        else v4_2_sqrt
     )
     items: list[tuple[bool, bytes]] = [
         (True, _word(pricing_block if override_block is None else override_block)),
@@ -628,12 +657,20 @@ def _build_multicall_returns(
         (True, _word(500)),
         (True, _word(sqrt_500) + _int_word(-12) + _word(0) * 5),
         (True, _word(v3_liq_500)),
-        # UniV4 StateView
+        # UniV4 StateView pool 1 (direct ETH/rETH 0xc1acf514...)
         (
             v4_ok,
             (_word(sqrt_v4) + _int_word(-1600) + _word(0) + _word(v4_lp_fee)) if v4_ok else b"",
         ),
         (v4_ok, _word(v4_liq) if v4_ok else b""),
+        # UniV4 StateView pool 2 (direct ETH/rETH 0xe8cd99d0...)
+        (
+            second_v4_ok,
+            (_word(sqrt_v4_2) + _int_word(-1600) + _word(0) + _word(v4_2_lp_fee))
+            if second_v4_ok
+            else b"",
+        ),
+        (second_v4_ok, _word(v4_2_liq) if second_v4_ok else b""),
     ]
     if fail_index is not None:
         items[fail_index] = (False, b"")
@@ -645,61 +682,101 @@ def _encode_aggregate3_return(items: list[tuple[bool, bytes]]) -> str:
 
 
 def test_multicall_subcalls_allow_failure_and_v4_graceful_handling() -> None:
+    expected_v4_ids = {
+        "0xc1acf514a3d683d0ea55067995c26db8a8f1b87cb110bb24c1e30d3cd8387741",
+        "0xe8cd99d03f69ff1b14b27c1974d2665693d2d8cf3f4b0e3f9133241e02c00d23",
+    }
+    assert {pool_id for _, pool_id in UNIV4_POOLS} == expected_v4_ids
+    assert all(not pool_id.startswith("0xf24af07c") for _, pool_id in UNIV4_POOLS)
+
     calls = build_block_subcalls()
     encoded = encode_aggregate3(calls)
     assert encoded.startswith("0x" + SEL_AGGREGATE3.hex())
     (decoded_calls,) = abi_decode(["(address,bool,bytes)[]"], bytes.fromhex(encoded[2:])[4:])
-    # Last 2 subcalls are UniV4 StateView with allowFailure=True; all earlier are False.
-    assert len(decoded_calls) == 15
-    assert all(item[1] is False for item in decoded_calls[:-2])
+    # Last 4 subcalls are the 2 direct ETH/rETH UniV4 StateView pools with allowFailure=True.
+    assert len(decoded_calls) == 17
+    assert all(item[1] is False for item in decoded_calls[:-4])
     assert all(
-        item[0].lower() == UNIV4_STATE_VIEW and item[1] is True for item in decoded_calls[-2:]
+        item[0].lower() == UNIV4_STATE_VIEW and item[1] is True for item in decoded_calls[-4:]
     )
+    encoded_pool_ids = {"0x" + item[2][4:].hex() for item in decoded_calls[-4:]}
+    assert encoded_pool_ids == expected_v4_ids
 
-    # 1. V4 beats V3 when valid & cheaper.
-    ret_v4_best = _build_multicall_returns(100, v4_ok=True)
+    # 1. Direct ETH/rETH V4 pool 1 beats V3 and pool 2 when valid & cheaper.
+    ret_v4_best = _build_multicall_returns(100, v4_ok=True, v4_2_ok=True)
     parsed = parse_multicall_state(
         100, decode_aggregate3_raw(_encode_aggregate3_return(ret_v4_best), len(calls))
     )
-    assert parsed["best_dex_venue"] == "univ4_stateview"
+    assert parsed["best_dex_venue"] == "univ4_eth_reth_c1acf514"
+    assert [p["pool_id"] for p in parsed["pools"][-2:]] == [pid for _, pid in UNIV4_POOLS]
 
-    # 2. V4 subcall fails (allowFailure=True) -> block succeeds, UniV3 selected!
-    ret_v4_fail = _build_multicall_returns(100, v4_ok=False)
+    # 2. Direct ETH/rETH V4 pool 2 wins when cheaper than pool 1 & V3.
+    ret_v4_2_best = _build_multicall_returns(
+        100,
+        v4_sqrt=_sqrt_for_wad(EXCHANGE_RATE * 9_975 // 10_000, invert=True),
+        v4_2_sqrt=_sqrt_for_wad(EXCHANGE_RATE * 9_955 // 10_000, invert=True),
+    )
+    parsed_v4_2 = parse_multicall_state(
+        100, decode_aggregate3_raw(_encode_aggregate3_return(ret_v4_2_best), len(calls))
+    )
+    assert parsed_v4_2["best_dex_venue"] == "univ4_eth_reth_e8cd99d0"
+
+    # 3. Pool 1 fails (allowFailure=True) while pool 2 succeeds -> pool 2 selected without fault!
+    ret_v4_partial_fail = _build_multicall_returns(
+        100,
+        v4_ok=False,
+        v4_2_ok=True,
+        v4_2_sqrt=_sqrt_for_wad(EXCHANGE_RATE * 9_960 // 10_000, invert=True),
+    )
+    parsed_partial = parse_multicall_state(
+        100, decode_aggregate3_raw(_encode_aggregate3_return(ret_v4_partial_fail), len(calls))
+    )
+    assert parsed_partial["pools"][-2]["status"] == "subcall_failed"
+    assert parsed_partial["pools"][-2]["usable"] is False
+    assert parsed_partial["pools"][-1]["status"] == "ok"
+    assert parsed_partial["best_dex_venue"] == "univ4_eth_reth_e8cd99d0"
+
+    # 4. Both V4 pools fail (allowFailure=True) -> block succeeds, UniV3 selected!
+    ret_v4_fail = _build_multicall_returns(100, v4_ok=False, v4_2_ok=False)
     parsed_fallback = parse_multicall_state(
         100, decode_aggregate3_raw(_encode_aggregate3_return(ret_v4_fail), len(calls))
     )
     assert parsed_fallback["best_dex_venue"] == "univ3_100"
+    assert parsed_fallback["pools"][-2]["status"] == "subcall_failed"
     assert parsed_fallback["pools"][-1]["status"] == "subcall_failed"
-    assert parsed_fallback["pools"][-1]["usable"] is False
 
-    # 3. V4 orientation mismatch (price inverted -> ~0.85 instead of ~1.18) -> rejected safely!
+    # 5. V4 orientation mismatch (price inverted -> ~0.85 instead of ~1.18) -> rejected safely!
     ret_v4_wrong_orient = _build_multicall_returns(
-        100, v4_sqrt=_sqrt_for_wad(EXCHANGE_RATE, invert=False)
+        100,
+        v4_sqrt=_sqrt_for_wad(EXCHANGE_RATE, invert=False),
+        v4_2_sqrt=_sqrt_for_wad(EXCHANGE_RATE, invert=False),
     )
     parsed_sanity = parse_multicall_state(
         100, decode_aggregate3_raw(_encode_aggregate3_return(ret_v4_wrong_orient), len(calls))
     )
+    assert parsed_sanity["pools"][-2]["status"] == "orientation_or_price_sanity_mismatch"
     assert parsed_sanity["pools"][-1]["status"] == "orientation_or_price_sanity_mismatch"
+    assert parsed_sanity["pools"][-2]["usable"] is False
     assert parsed_sanity["pools"][-1]["usable"] is False
     assert parsed_sanity["best_dex_venue"] == "univ3_100"
 
-    # 4. Mandatory subcall failure faults one-shot.
+    # 6. Mandatory subcall failure faults one-shot.
     ret_mandatory_fail = _build_multicall_returns(100, fail_index=1)
     with pytest.raises(ShadowMonitorFault) as exc_info:
         parse_multicall_state(100, ret_mandatory_fail)
     assert exc_info.value.error_type == "SubcallFailed"
 
-    # 5. Block number mismatch faults one-shot.
+    # 7. Block number mismatch faults one-shot.
     with pytest.raises(ShadowMonitorFault) as exc_info2:
         parse_multicall_state(100, _build_multicall_returns(100, override_block=99))
     assert exc_info2.value.error_type == "BlockNumberMismatch"
 
-    # 6. Token mismatch faults one-shot.
+    # 8. Token mismatch faults one-shot.
     with pytest.raises(ShadowMonitorFault) as exc_info3:
         parse_multicall_state(100, _build_multicall_returns(100, override_token0=WETH))
     assert exc_info3.value.error_type == "PoolTokenMismatch"
 
-    # 7. Fee mismatch faults one-shot.
+    # 9. Fee mismatch faults one-shot.
     with pytest.raises(ShadowMonitorFault) as exc_info4:
         parse_multicall_state(100, _build_multicall_returns(100, override_fee_100=3000))
     assert exc_info4.value.error_type == "PoolFeeMismatch"
@@ -916,7 +993,10 @@ def test_run_live_shadow_end_to_end_dedup_poll_and_evidence_integrity(
     assert report["summary"]["burns_observed"] == 1
     assert report["summary"]["tracked_burner_wins_observed"] == 1
     assert report["summary"]["virtual_rebalances_count"] == 1
-    assert report["config"]["univ4_pool_id"] == UNIV4_DOMINANT_POOL_ID
+    assert report["config"]["univ4_pools"] == [
+        {"venue": venue, "pool_id": pool_id} for venue, pool_id in UNIV4_POOLS
+    ]
+    assert report["config"]["bribe_source"] == BRIBE_SOURCE_STATIC
 
     # Verify self-SHA256, strict float-free JSON, and every retained RPC artifact under rpc/.
     report_bytes = (out_dir / REPORT_NAME).read_bytes()
@@ -1210,3 +1290,316 @@ def test_run_live_shadow_budget_cap_and_cli_exit_codes(tmp_path: Path) -> None:
         clock=lambda: 1_766_500_000_000,
     )
     assert rc_fault == 1
+
+
+# --------------------------------------------------------------------------- empirical bribe & gas
+
+
+def _make_bribe_traces(
+    specs: list[tuple[str, int, int, int]],
+) -> dict[str, Any]:
+    miner = "0x" + "95" * 20
+    mp1 = "0x" + "11" * 20
+    blocks: list[dict[str, Any]] = []
+    traces: list[dict[str, Any]] = []
+    for idx, (burner_class, base_fee_wei, reth_wei, bribe_bps) in enumerate(specs, start=1):
+        blk = 26_680_000 + idx
+        bhash = _bhash(blk)
+        eth_redeemed = (reth_wei * EXCHANGE_RATE) // WAD
+        total_payment = (eth_redeemed * bribe_bps + 9_999) // 10_000
+        gas_used = 193_686 if burner_class == "inventory_like" else 342_091
+        if burner_class == "inventory_like":
+            priority_paid = 0
+            coinbase = total_payment
+            effective = base_fee_wei
+            venues = ["inventory_only"]
+            burner = TRACKED
+        else:
+            prio_gas = total_payment // gas_used
+            priority_paid = prio_gas * gas_used
+            coinbase = total_payment - priority_paid
+            effective = base_fee_wei + prio_gas
+            venues = ["ekubo"]
+            burner = ATOMIC
+        builder_bps = (total_payment * 10_000) // eth_redeemed if eth_redeemed > 0 else None
+        coinbase_bps = (coinbase * 10_000) // total_payment if total_payment > 0 else None
+        blocks.append(
+            {
+                "block_number": blk,
+                "block_hash": bhash,
+                "miner": miner,
+                "base_fee_wei": str(base_fee_wei),
+            }
+        )
+        traces.append(
+            {
+                "tx_hash": _tx(500 + idx),
+                "block_number": blk,
+                "block_hash": bhash,
+                "tx_index": 0,
+                "miner": miner,
+                "burner": burner,
+                "burner_class": burner_class,
+                "receipt_class": burner_class,
+                "base_fee_band": BASE_FEE_BAND_LABELS[assign_base_fee_band(base_fee_wei)],
+                "size_bucket": SIZE_BUCKET_LABELS[assign_size_bucket(reth_wei)],
+                "tx_burn_count": 1,
+                "reth_burned_wei": str(reth_wei),
+                "eth_redeemed_wei": str(eth_redeemed),
+                "gas_used": gas_used,
+                "effective_gas_price_wei": str(effective),
+                "base_fee_wei": str(base_fee_wei),
+                "priority_fee_paid_wei": str(priority_paid),
+                "base_fee_burned_wei": str(base_fee_wei * gas_used),
+                "coinbase_transfer_wei": str(coinbase),
+                "total_builder_payment_wei": str(total_payment),
+                "builder_payment_bps_of_eth_redeemed": builder_bps,
+                "coinbase_share_of_builder_bps": coinbase_bps,
+                "traced_minipool_calls": 1,
+                "traced_minipool_targets": [mp1],
+                "receipt_minipool_logs": 1,
+                "burn_call_gas_used": 52_397,
+                "distribute_calls_gas_used": 18_478,
+                "venues": venues,
+            }
+        )
+    doc: dict[str, Any] = {
+        "schema": BRIBE_TRACES_SCHEMA,
+        "chain_id": 1,
+        "source": RPC_URL,
+        "source_alias": SOURCE_ALIAS,
+        "panel_sha256": "a" * 64,
+        "window": {
+            "from_block": 26_680_000,
+            "to_block": 26_690_000,
+            "panel_receipts": len(traces),
+            "max_traces": 48,
+            "selected_traces": len(traces),
+            "selected_blocks": len(blocks),
+            "fetched_blocks": len(blocks),
+            "fetched_traces": len(traces),
+        },
+        "retrieved_at": "2026-12-23T06:00:00Z",
+        "requests_used": 1 + len(blocks) + len(traces),
+        "request_cap": 120,
+        "replayed_responses": 0,
+        "rpc_cost_usd": "0",
+        "fault": None,
+        "tracer_config": {"tracer": "callTracer", "tracerConfig": {"onlyTopCall": False}},
+        "selected_tx_hashes": [t["tx_hash"] for t in traces],
+        "blocks": blocks,
+        "traces": traces,
+        "evidence": [],
+        "execution_eligible": False,
+        "release_permitted": False,
+        "trace_sha256": "",
+    }
+    doc["trace_sha256"] = compute_trace_sha256(doc)
+    return doc
+
+
+def test_select_shadow_gas_profile_overrides_and_validation() -> None:
+    panel = load_burn_panel(_make_panel_dict(_default_spec(), extra_receipts=False))
+    gp, src = select_shadow_gas_profile(
+        panel,
+        minipool_count=1,
+        inventory_gas_override=201_968,
+        atomic_gas_override=227_000,
+    )
+    assert src == "forensic_default+override"
+    assert gp.inventory_gas == 201_968
+    assert gp.atomic_gas == 227_000
+
+    with pytest.raises(ValueError, match="positive"):
+        select_shadow_gas_profile(panel, inventory_gas_override=0)
+    with pytest.raises(ValueError, match="atomic_gas must be >= inventory_gas"):
+        select_shadow_gas_profile(
+            panel, inventory_gas_override=300_000, atomic_gas_override=227_000
+        )
+
+
+def test_evaluate_live_block_with_empirical_bribe_model_rent_expansion_and_rejection() -> None:
+    fee_mid_high = 300_000_000  # 0.2-0.4gwei
+    panel_spec = [
+        (TRACKED, SMALL_BURN, fee_mid_high, 25),
+        (ATOMIC, SMALL_BURN, fee_mid_high, 5),
+    ]
+    win_model = fit_win_model(load_burn_panel(_make_panel_dict(panel_spec)))
+    raw_traces = _make_bribe_traces(
+        [
+            ("inventory_like", fee_mid_high, 5 * 10**15, 55),
+            ("atomic_like", fee_mid_high, SMALL_BURN, 131),
+        ]
+    )
+    bribe_model: BribeModel = fit_bribe_model(load_bribe_traces(raw_traces))
+    fork_gas = GasProfile(atomic_gas=342_091, inventory_gas=201_968, replenish_swap_gas=130_000)
+    dex_136bps = EXCHANGE_RATE * (10_000 - 136) // 10_000
+    policy = InventoryRiskPolicy(max_inventory_eth_wei=5 * 10**18, max_basis_stress_bps=200)
+    ledger = VirtualInventoryLedger()
+
+    burn = ObservedBurn(
+        burner=TRACKED,
+        reth_wei=SMALL_BURN,
+        eth_wei=(SMALL_BURN * EXCHANGE_RATE) // WAD,
+        tx_hash=_tx(701),
+    )
+    obs = BlockObservation(
+        block_number=26_700_500,
+        block_hash=_bhash(500),
+        timestamp=1_766_500_500,
+        base_fee_wei=fee_mid_high,
+        exchange_rate_wad=EXCHANGE_RATE,
+        reth_total_collateral_wei=5 * 10**16,
+        best_dex_effective_cost_wad=dex_136bps,
+        best_dex_liquidity=10**22,
+        observed_burns=(burn,),
+        best_dex_venue="univ4_eth_reth_c1acf514",
+        pricing_block_number=26_700_499,
+    )
+    static_ev = evaluate_live_block(obs, ledger, policy, win_model, gas_profile=fork_gas)
+    emp_ev = evaluate_live_block(
+        obs,
+        ledger,
+        policy,
+        win_model,
+        gas_profile=fork_gas,
+        bribe_model=bribe_model,
+        bribe_quantile="p50",
+    )
+    static_comp = static_ev.burn_comparisons[0]
+    emp_comp = emp_ev.burn_comparisons[0]
+    expected_bribe = estimate_required_builder_payment_wei(
+        bribe_model, BurnerClass.INVENTORY_LIKE, "0.2-0.4gwei", burn.eth_wei, quantile="p50"
+    )
+    assert emp_comp.decision is not None
+    assert emp_comp.decision.bribe_source == BRIBE_SOURCE_EMPIRICAL
+    assert emp_comp.decision.empirical_inventory_bribe_wei == expected_bribe
+    assert emp_comp.virtual_fill_applied is True
+    assert emp_comp.virtual_fill_bribe_wei == expected_bribe
+    assert emp_comp.virtual_fill_profit_wei > static_comp.virtual_fill_profit_wei
+    assert emp_ev.idle_collateral is not None
+    assert emp_ev.idle_collateral.decision is not None
+    assert emp_ev.idle_collateral.decision.bribe_source == BRIBE_SOURCE_EMPIRICAL
+
+    # Tight 40 bps spread cannot clear empirical 55 bps / 131 bps bribes -> rejected cleanly!
+    obs_tight = BlockObservation(
+        block_number=26_700_501,
+        block_hash=_bhash(501),
+        timestamp=1_766_500_512,
+        base_fee_wei=fee_mid_high,
+        exchange_rate_wad=EXCHANGE_RATE,
+        reth_total_collateral_wei=5 * 10**16,
+        best_dex_effective_cost_wad=DEX_COST_40BPS,
+        best_dex_liquidity=10**22,
+        observed_burns=(burn,),
+        best_dex_venue="univ4_eth_reth_e8cd99d0",
+    )
+    rej_ev = evaluate_live_block(
+        obs_tight,
+        ledger,
+        InventoryRiskPolicy(max_inventory_eth_wei=5 * 10**18),
+        win_model,
+        gas_profile=fork_gas,
+        bribe_model=bribe_model,
+    )
+    assert rej_ev.burn_comparisons[0].engine_mode is ExecutionMode.REJECT
+    assert rej_ev.burn_comparisons[0].virtual_fill_applied is False
+    assert rej_ev.ledger_after == ledger
+
+    with pytest.raises(TypeError, match="BribeModel"):
+        evaluate_live_block(obs, ledger, policy, win_model, bribe_model="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="bribe_quantile"):
+        evaluate_live_block(
+            obs, ledger, policy, win_model, bribe_model=bribe_model, bribe_quantile="p99"
+        )
+
+
+def test_run_live_shadow_cli_with_bribe_traces_and_gas_override(tmp_path: Path) -> None:
+    panel_path = _write_panel(tmp_path)
+    raw_traces = _make_bribe_traces(
+        [
+            ("inventory_like", FEE_HIGH, 5 * 10**15, 15),  # clears 40 bps spread cleanly
+            ("atomic_like", FEE_HIGH, SMALL_BURN, 60),
+        ]
+    )
+    traces_path = tmp_path / "bribe_traces.json"
+    traces_path.write_bytes(canonical_json(raw_traces))
+
+    out_dir = tmp_path / "shadow_bribe_run"
+    b1 = 26_700_600
+    node = FakeLiveNode(
+        out_dir,
+        heads=[_header(b1, FEE_HIGH)],
+        logs_by_block={b1: [_raw_burn_log(b1, _bhash(b1), TRACKED, SMALL_BURN, 77)]},
+        max_requests=10,
+    )
+    rc = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(out_dir),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "1",
+            "--max-requests",
+            "10",
+            "--min-interval-ms",
+            "0",
+            "--bribe-traces",
+            str(traces_path),
+            "--bribe-quantile",
+            "p75",
+            "--inventory-gas-override",
+            "201968",
+            "--atomic-gas-override",
+            "227000",
+        ],
+        http_post=node,
+        clock=lambda: 1_766_500_000_000,
+    )
+    assert rc == 0
+    on_disk = strict_json_loads((out_dir / REPORT_NAME).read_bytes())
+    assert isinstance(on_disk, dict)
+    cfg = on_disk["config"]
+    assert cfg["bribe_source"] == BRIBE_SOURCE_EMPIRICAL
+    assert cfg["bribe_trace_sha256"] == raw_traces["trace_sha256"]
+    assert cfg["bribe_quantile"] == "p75"
+    assert cfg["bribe_traces_used"] == len(raw_traces["traces"])
+    assert cfg["inventory_gas"] == 201_968
+    assert cfg["atomic_gas"] == 227_000
+    assert cfg["inventory_gas_override"] == 201_968
+    assert cfg["atomic_gas_override"] == 227_000
+    assert cfg["gas_profile_source"] == "forensic_default+override"
+    assert cfg["univ4_pools"] == [
+        {"venue": venue, "pool_id": pool_id} for venue, pool_id in UNIV4_POOLS
+    ]
+    comp = on_disk["blocks"][0]["burn_comparisons"][0]
+    assert comp["engine_mode"] == "light_inventory"
+    assert comp["decision"]["bribe_source"] == BRIBE_SOURCE_EMPIRICAL
+    assert comp["decision"]["empirical_inventory_bribe_wei"] is not None
+    assert on_disk["blocks"][0]["best_dex_venue"] == "univ4_eth_reth_c1acf514"
+    body = {k: v for k, v in on_disk.items() if k != "report_sha256"}
+    assert on_disk["report_sha256"] == sha256_hex(canonical_json(body))
+
+    # Bad gas override fails closed with exit code 2 before creating out_dir.
+    bad_dir = tmp_path / "bad_override_dir"
+    rc_bad = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(bad_dir),
+            "--rpc-url",
+            RPC_URL,
+            "--inventory-gas-override",
+            "300000",
+            "--atomic-gas-override",
+            "227000",
+        ],
+        http_post=node,
+        clock=lambda: 1_766_500_000_000,
+    )
+    assert rc_bad == 2
+    assert not bad_dir.exists()

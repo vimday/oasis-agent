@@ -35,6 +35,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final
 
+from oasis_agent.fastpath.burn_bribe_model import (
+    BribeModel,
+    BribeQuantile,
+    estimate_required_builder_payment_wei,
+)
 from oasis_agent.fastpath.burn_competition import (
     BASE_FEE_BAND_LABELS,
     SIZE_BUCKET_LABELS,
@@ -46,6 +51,7 @@ from oasis_agent.fastpath.burn_competition import (
 )
 from oasis_agent.fastpath.inventory_regime import (
     BPS_SCALE,
+    WAD,
     ExecutionMode,
     GasProfile,
     InventoryRiskPolicy,
@@ -57,6 +63,8 @@ from oasis_agent.fastpath.inventory_regime import (
 
 WIN_PPM_SCALE: Final[int] = 1_000_000
 ALL_LABEL: Final[str] = "all"
+BRIBE_SOURCE_STATIC: Final[str] = "static_share"
+BRIBE_SOURCE_EMPIRICAL: Final[str] = "empirical_traces"
 
 # Wilson score constants for z = 1.96: z^2 = 38416 / 10_000.
 _Z_SQUARED_NUM: Final[int] = 38_416
@@ -114,6 +122,17 @@ def _coerce_class(cls: object) -> WinClass:
     if isinstance(cls, BurnerClass):
         return WinClass(cls.value)
     raise TypeError("cls must be a WinClass or BurnerClass")
+
+
+def _coerce_bribe_quantile(value: BribeQuantile | str) -> BribeQuantile:
+    if isinstance(value, BribeQuantile):
+        return value
+    if isinstance(value, str):
+        try:
+            return BribeQuantile(value)
+        except ValueError as exc:
+            raise ValueError(f"invalid bribe_quantile {value!r}; expected p25/p50/p75/p90") from exc
+    raise TypeError("bribe_quantile must be a BribeQuantile or string")
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,11 +369,22 @@ class ExpectedValueDecision:
     expected_net_profit_wei: int
     reasons: tuple[str, ...]
     regime: RegimeDecision
+    bribe_source: str = BRIBE_SOURCE_STATIC
+    empirical_inventory_bribe_wei: int | None = None
+    empirical_atomic_bribe_wei: int | None = None
     execution_eligible: bool = False
 
     def __post_init__(self) -> None:
         if self.execution_eligible is not False:
             raise ValueError("ExpectedValueDecision is research-only; execution_eligible=False")
+        if self.bribe_source not in (BRIBE_SOURCE_STATIC, BRIBE_SOURCE_EMPIRICAL):
+            raise ValueError(
+                f"bribe_source must be {BRIBE_SOURCE_STATIC!r} or {BRIBE_SOURCE_EMPIRICAL!r}"
+            )
+        if self.empirical_inventory_bribe_wei is not None:
+            _check_int(self.empirical_inventory_bribe_wei, "empirical_inventory_bribe_wei")
+        if self.empirical_atomic_bribe_wei is not None:
+            _check_int(self.empirical_atomic_bribe_wei, "empirical_atomic_bribe_wei")
 
 
 def _expected_value_wei(win_ppm: int, net_wei: int, revert_cost_wei: int, opp_cost: int) -> int:
@@ -366,8 +396,9 @@ def _expected_value_wei(win_ppm: int, net_wei: int, revert_cost_wei: int, opp_co
 
 def _regime_nets(
     regime: RegimeDecision, opp: RethBurnOpportunity, policy: InventoryRiskPolicy
-) -> tuple[int, int, int, int, int]:
-    """Re-derive ``(atomic_surplus, atomic_net, atomic_bribe, inventory_net, inventory_bribe)``.
+) -> tuple[int, int, int, int, int, int]:
+    """Re-derive ``(atomic_surplus, atomic_net, atomic_bribe, inventory_surplus,
+    inventory_net, inventory_bribe)``.
 
     Mirrors ``evaluate_inventory_vs_atomic_regime`` exactly: surplus is gross spread minus
     route gas (inventory also minus amortized rebalance cost plus signed carry); the bribe is
@@ -388,6 +419,7 @@ def _regime_nets(
         atomic_surplus,
         atomic_surplus - atomic_bribe,
         atomic_bribe,
+        inventory_surplus,
         inventory_surplus - inventory_bribe,
         inventory_bribe,
     )
@@ -402,6 +434,9 @@ def _reject(
     inventory: tuple[int, int, int, int, WinLevel] = (0, 0, 0, 0, WinLevel.NOT_EVALUATED),
     atomic: tuple[int, int, int, WinLevel] = (0, 0, 0, WinLevel.NOT_EVALUATED),
     evs: tuple[int, int, int, int] = (0, 0, 0, 0),
+    bribe_source: str = BRIBE_SOURCE_STATIC,
+    empirical_inventory_bribe_wei: int | None = None,
+    empirical_atomic_bribe_wei: int | None = None,
 ) -> ExpectedValueDecision:
     inv_ev, atm_ev, inv_net, atm_net = evs
     return ExpectedValueDecision(
@@ -428,6 +463,9 @@ def _reject(
         expected_net_profit_wei=0,
         reasons=tuple(reasons),
         regime=regime,
+        bribe_source=bribe_source,
+        empirical_inventory_bribe_wei=empirical_inventory_bribe_wei,
+        empirical_atomic_bribe_wei=empirical_atomic_bribe_wei,
     )
 
 
@@ -441,13 +479,23 @@ def decide_with_win_model(
     revert_cost_wei: int = 0,
     opportunity_cost_wei: int = 0,
     use_lower_bound: bool = True,
+    bribe_model: BribeModel | None = None,
+    bribe_quantile: BribeQuantile | str = BribeQuantile.P50,
 ) -> ExpectedValueDecision:
     """Combine the regime engine with empirical win probabilities into an EV decision.
 
     - ``EV_inventory = p_inv * net_inventory - (1 - p_inv) * revert_cost - opportunity_cost``
       where ``p_inv`` is the inventory-like share (its Wilson lower bound when
-      ``use_lower_bound``) and ``net_inventory`` is the engine's post-bribe inventory net.
-    - ``EV_atomic`` uses the non-inventory point share and the engine's post-bribe atomic net.
+      ``use_lower_bound``) and ``net_inventory`` is the post-bribe inventory net.
+    - ``EV_atomic`` uses the non-inventory point share and the post-bribe atomic net.
+    - When ``bribe_model`` is ``None`` (default), post-bribe nets come directly from the
+      regime engine's static bribe share (``bribe_source = "static_share"``). When
+      ``bribe_model`` is provided, required builder payments for ``inventory_like`` and
+      ``atomic_like`` are looked up at ``(base_fee_band, eth_redeemed_wei)`` at
+      ``bribe_quantile`` (``bribe_source = "empirical_traces"``): each leg pays its
+      empirical required builder payment, retains the full remaining surplus when that
+      payment is below the static share, and is rejected whenever the required payment
+      exceeds the leg's pre-bribe surplus or ``policy.max_bribe_share_bps``.
     - Opportunity cost of held inventory is already inside the engine's carry term; the
       ``opportunity_cost_wei`` argument is any additional per-attempt cost applied to both.
     - A regime ``REJECT`` stays rejected. Inventory is a candidate only with usable inventory,
@@ -464,6 +512,11 @@ def decide_with_win_model(
     opp_cost = _check_int(opportunity_cost_wei, "opportunity_cost_wei")
     if not isinstance(use_lower_bound, bool):
         raise TypeError("use_lower_bound must be a bool")
+    if bribe_model is not None and not isinstance(bribe_model, BribeModel):
+        raise TypeError("bribe_model must be a BribeModel or None")
+    quantile = _coerce_bribe_quantile(bribe_quantile)
+    bribe_source = BRIBE_SOURCE_EMPIRICAL if bribe_model is not None else BRIBE_SOURCE_STATIC
+
     regime = evaluate_inventory_vs_atomic_regime(opp, state, policy, gas_profile)
     if regime.mode is ExecutionMode.REJECT:
         return _reject(
@@ -471,6 +524,7 @@ def decide_with_win_model(
             [*regime.rejection_reasons, "regime_reject"],
             revert_cost_wei=revert,
             opportunity_cost_wei=opp_cost,
+            bribe_source=bribe_source,
         )
 
     amount = opp.reth_burn_amount_wei
@@ -484,9 +538,14 @@ def decide_with_win_model(
     inventory = (inv_p, inv_lo, inv_hi, inv_used, inv_level)
     atomic = (atm_p, atm_lo, atm_hi, atm_level)
 
-    atomic_surplus, atomic_net, atomic_bribe, inventory_net, inventory_bribe = _regime_nets(
-        regime, opp, policy
-    )
+    (
+        atomic_surplus,
+        atomic_net,
+        atomic_bribe,
+        inventory_surplus,
+        inventory_net,
+        inventory_bribe,
+    ) = _regime_nets(regime, opp, policy)
     expected_regime_net = atomic_net if regime.mode is ExecutionMode.PURE_ATOMIC else inventory_net
     if regime.expected_net_profit_wei != expected_regime_net:
         return _reject(
@@ -496,7 +555,32 @@ def decide_with_win_model(
             atomic=atomic,
             revert_cost_wei=revert,
             opportunity_cost_wei=opp_cost,
+            bribe_source=bribe_source,
         )
+
+    emp_inv_bribe: int | None = None
+    emp_atm_bribe: int | None = None
+    if bribe_model is not None:
+        base_fee_band = BASE_FEE_BAND_LABELS[assign_base_fee_band(opp.base_fee_wei)]
+        eth_redeemed_wei = (amount * opp.protocol_exchange_rate_wad) // WAD
+        emp_inv_bribe = estimate_required_builder_payment_wei(
+            bribe_model,
+            BurnerClass.INVENTORY_LIKE,
+            base_fee_band,
+            eth_redeemed_wei,
+            quantile=quantile,
+        )
+        emp_atm_bribe = estimate_required_builder_payment_wei(
+            bribe_model,
+            BurnerClass.ATOMIC_LIKE,
+            base_fee_band,
+            eth_redeemed_wei,
+            quantile=quantile,
+        )
+        inventory_bribe = emp_inv_bribe
+        inventory_net = inventory_surplus - emp_inv_bribe
+        atomic_bribe = emp_atm_bribe
+        atomic_net = atomic_surplus - emp_atm_bribe
 
     inventory_ev = _expected_value_wei(inv_used, inventory_net, revert, opp_cost)
     atomic_ev = _expected_value_wei(atm_p, atomic_net, revert, opp_cost)
@@ -512,12 +596,23 @@ def decide_with_win_model(
         reasons.append("inventory_basis_stress")
     if inventory_net < policy.min_net_profit_wei:
         reasons.append("inventory_below_min_net_profit")
+    if emp_inv_bribe is not None:
+        if inventory_surplus <= 0 or emp_inv_bribe > inventory_surplus:
+            reasons.append("inventory_empirical_bribe_unprofitable")
+        elif emp_inv_bribe > regime.inventory_max_bribe_wei:
+            reasons.append("inventory_bribe_exceeds_max_share")
     if inv_level is WinLevel.PRIOR:
         reasons.append("inventory_win_prior_only")
     inventory_feasible = not reasons
+
     atomic_reasons: list[str] = []
     if atomic_surplus <= 0 or atomic_net < policy.min_net_profit_wei:
         atomic_reasons.append("atomic_below_min_net_profit")
+    if emp_atm_bribe is not None:
+        if atomic_surplus <= 0 or emp_atm_bribe > atomic_surplus:
+            atomic_reasons.append("atomic_empirical_bribe_unprofitable")
+        elif emp_atm_bribe > regime.atomic_max_bribe_wei:
+            atomic_reasons.append("atomic_bribe_exceeds_max_share")
     if atm_level is WinLevel.PRIOR:
         atomic_reasons.append("atomic_win_prior_only")
     atomic_feasible = not atomic_reasons
@@ -551,6 +646,9 @@ def decide_with_win_model(
             evs=evs,
             revert_cost_wei=revert,
             opportunity_cost_wei=opp_cost,
+            bribe_source=bribe_source,
+            empirical_inventory_bribe_wei=emp_inv_bribe,
+            empirical_atomic_bribe_wei=emp_atm_bribe,
         )
     if mode is not regime.mode:
         reasons.append(f"regime_{regime.mode.value}_overridden")
@@ -585,6 +683,9 @@ def decide_with_win_model(
         expected_net_profit_wei=net,
         reasons=tuple(reasons),
         regime=regime,
+        bribe_source=bribe_source,
+        empirical_inventory_bribe_wei=emp_inv_bribe,
+        empirical_atomic_bribe_wei=emp_atm_bribe,
     )
 
 
@@ -624,6 +725,17 @@ def ev_decision_to_dict(decision: ExpectedValueDecision) -> dict[str, Any]:
         "recommended_atomic_reth_wei": str(decision.recommended_atomic_reth_wei),
         "recommended_bribe_wei": str(decision.recommended_bribe_wei),
         "expected_net_profit_wei": str(decision.expected_net_profit_wei),
+        "bribe_source": decision.bribe_source,
+        "empirical_inventory_bribe_wei": (
+            None
+            if decision.empirical_inventory_bribe_wei is None
+            else str(decision.empirical_inventory_bribe_wei)
+        ),
+        "empirical_atomic_bribe_wei": (
+            None
+            if decision.empirical_atomic_bribe_wei is None
+            else str(decision.empirical_atomic_bribe_wei)
+        ),
         "reasons": list(decision.reasons),
         "regime": dict(regime),
         "execution_eligible": False,
