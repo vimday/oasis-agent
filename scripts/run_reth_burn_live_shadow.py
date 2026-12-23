@@ -55,6 +55,12 @@ from oasis_agent.fastpath.burn_competition import (
     load_burn_panel,
 )
 from oasis_agent.fastpath.burn_win_model import fit_win_model
+from oasis_agent.fastpath.cl_depth_quote import (
+    DEFAULT_LADDER_PROBE_SIZES_RETH_WEI,
+    DEFAULT_PROBE_SIZE_RETH_WEI,
+    DEFAULT_VENUE_TICK_SPACINGS,
+    build_venue_size_ladder,
+)
 from oasis_agent.fastpath.ekubo_math import (
     EKUBO_CORE,
     EKUBO_ETH_RETH_FEE_U64,
@@ -405,6 +411,7 @@ def _parse_v4_stateview(
         "address": UNIV4_STATE_VIEW,
         "pool_id": v4_pool_id.lower(),
         "orientation": v4_orientation,
+        "tick_spacing": DEFAULT_VENUE_TICK_SPACINGS.get(venue),
         "usable": False,
         "status": "subcall_failed",
         "fee_pips": None,
@@ -477,6 +484,7 @@ def _parse_ekubo_pool_state(
         "address": EKUBO_CORE,
         "pool_id": pool_id.lower(),
         "orientation": "eth_reth",
+        "tick_spacing": DEFAULT_VENUE_TICK_SPACINGS.get(venue),
         "usable": False,
         "status": "subcall_failed",
         "fee_u64": fee_u64,
@@ -530,6 +538,7 @@ def parse_multicall_state(
     v4_pools: Sequence[tuple[str, str]] = UNIV4_POOLS,
     v4_orientation: str = "eth_reth",
     ekubo_pools: Sequence[tuple[str, str, int]] = EKUBO_POOLS,
+    probe_size_reth_wei: int = DEFAULT_PROBE_SIZE_RETH_WEI,
 ) -> dict[str, Any]:
     """Validate Multicall3 ``aggregate3`` returns and derive best DEX effective cost."""
     mandatory_count = HEADER_SUBCALLS + UNIV3_POOL_SUBCALLS * len(UNIV3_POOLS)
@@ -580,6 +589,8 @@ def parse_multicall_state(
             {
                 "venue": venue,
                 "address": address,
+                "orientation": "reth_weth",
+                "tick_spacing": DEFAULT_VENUE_TICK_SPACINGS[venue],
                 "fee_pips": fee_pips,
                 "token0": token0,
                 "token1": token1,
@@ -617,14 +628,45 @@ def parse_multicall_state(
         pools.append(ekubo_pool)
 
     best = select_best_venue(pools)
+    marginal_venue = None if best is None else best["venue"]
+    marginal_cost = None if best is None else best["effective_cost_wad"]
+    marginal_liq = 0 if best is None else best["liquidity"]
+    if marginal_cost is None:
+        marginal_spread_bps = None
+    elif exchange_rate_wad >= marginal_cost:
+        marginal_spread_bps = ((exchange_rate_wad - marginal_cost) * 10_000) // exchange_rate_wad
+    else:
+        marginal_spread_bps = -_ceil_div(
+            (marginal_cost - exchange_rate_wad) * 10_000, exchange_rate_wad
+        )
+    if type(probe_size_reth_wei) is not int or probe_size_reth_wei <= 0:
+        raise ValueError("probe_size_reth_wei must be a positive integer")
+    ladder_sizes = tuple(sorted({*DEFAULT_LADDER_PROBE_SIZES_RETH_WEI, probe_size_reth_wei}))
+    usable_depth_pools = [p for p in pools if p.get("usable", False) and p.get("tick_spacing")]
+    ladder = build_venue_size_ladder(usable_depth_pools, exchange_rate_wad, ladder_sizes)
+    probe_sel = next(entry for entry in ladder if entry.reth_out_wei == probe_size_reth_wei)
     return {
         "pricing_block_number": expected_block,
         "exchange_rate_wad": exchange_rate_wad,
         "reth_total_collateral_wei": total_collateral_wei,
         "pools": pools,
-        "best_dex_venue": None if best is None else best["venue"],
-        "best_dex_effective_cost_wad": None if best is None else best["effective_cost_wad"],
-        "best_dex_liquidity": 0 if best is None else best["liquidity"],
+        "best_dex_venue": marginal_venue,
+        "best_dex_effective_cost_wad": marginal_cost,
+        "best_dex_liquidity": marginal_liq,
+        "marginal_best_dex_venue": marginal_venue,
+        "marginal_best_dex_effective_cost_wad": marginal_cost,
+        "marginal_spread_bps": marginal_spread_bps,
+        "depth_best_dex_venue": probe_sel.selected_venue,
+        "depth_best_dex_effective_cost_wad": probe_sel.effective_cost_wad,
+        "depth_best_dex_liquidity": probe_sel.liquidity,
+        "depth_spread_bps": probe_sel.spread_bps,
+        "depth_all_venues_cross_tick": probe_sel.all_venues_cross_tick,
+        "depth_venue_overrode_marginal": (
+            marginal_venue is not None
+            and probe_sel.selected_venue is not None
+            and probe_sel.selected_venue != marginal_venue
+        ),
+        "venue_size_ladder": [entry.to_dict() for entry in ladder],
     }
 
 
@@ -862,6 +904,8 @@ def run_live_shadow(
     atomic_gas_override: int | None = None,
     use_rust_kernel: bool = False,
     rust_bridge: RethBurnKernelBridge | None = None,
+    size_aware_pricing: bool = True,
+    probe_size_reth_wei: int = DEFAULT_PROBE_SIZE_RETH_WEI,
     initial_ledger: VirtualInventoryLedger | None = None,
     policy: InventoryRiskPolicy | None = None,
     http_post: HttpPost | None = None,
@@ -888,6 +932,10 @@ def run_live_shadow(
         raise ValueError("v4_orientation must be 'eth_reth' or 'reth_weth'")
     if not isinstance(use_rust_kernel, bool):
         raise TypeError("use_rust_kernel must be a bool")
+    if not isinstance(size_aware_pricing, bool):
+        raise TypeError("size_aware_pricing must be a bool")
+    if type(probe_size_reth_wei) is not int or probe_size_reth_wei <= 0:
+        raise ValueError("probe_size_reth_wei must be a positive integer")
     if rust_bridge is not None and not callable(getattr(rust_bridge, "evaluate_reth_burn", None)):
         raise TypeError("rust_bridge must provide a callable evaluate_reth_burn method")
     checked_bribe_quantile = BribeQuantile(bribe_quantile)
@@ -1030,6 +1078,8 @@ def run_live_shadow(
                         for venue, pool_id, fee_u64 in EKUBO_POOLS
                     ],
                     "use_rust_kernel": use_rust_kernel,
+                    "size_aware_pricing": size_aware_pricing,
+                    "probe_size_reth_wei": str(probe_size_reth_wei),
                     **(
                         {"rust_kernel_lib_path": str(active_rust_bridge.lib_path)}
                         if isinstance(active_rust_bridge, FastpathBridge)
@@ -1140,6 +1190,7 @@ def run_live_shadow(
                         v4_pools=UNIV4_POOLS,
                         v4_orientation=v4_orientation,
                         ekubo_pools=EKUBO_POOLS,
+                        probe_size_reth_wei=probe_size_reth_wei,
                     )
                 except ShadowMonitorFault as exc:
                     raise ShadowMonitorFault(stage_state, exc.error_type, exc.detail) from exc
@@ -1186,6 +1237,7 @@ def run_live_shadow(
                     chain_id=CHAIN_ID,
                     best_dex_venue=state["best_dex_venue"],
                     pricing_block_number=pricing_block,
+                    pools=tuple(state["pools"]),
                 )
                 evaluation = evaluate_live_block(
                     observation,
@@ -1203,6 +1255,8 @@ def run_live_shadow(
                     bribe_quantile=checked_bribe_quantile,
                     use_rust_kernel=use_rust_kernel,
                     rust_bridge=active_rust_bridge,
+                    size_aware_pricing=size_aware_pricing,
+                    probe_size_reth_wei=probe_size_reth_wei,
                 )
                 current_ledger = evaluation.ledger_after
                 evaluations.append(evaluation)
@@ -1284,6 +1338,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "cross-check every opportunity against compiled Rust FastpathBridge.evaluate_reth_burn"
         ),
     )
+    parser.add_argument(
+        "--size-aware-pricing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "use single-tick concentrated-liquidity depth quoting per burn/idle size "
+            "(pass --no-size-aware-pricing to fall back to 0-size marginal pricing)"
+        ),
+    )
+    parser.add_argument(
+        "--probe-size-reth-wei",
+        type=int,
+        default=DEFAULT_PROBE_SIZE_RETH_WEI,
+        help=(
+            "rETH output size in wei for block-level depth-aware venue comparison "
+            "(default: 100000000000000000 = 0.1 rETH)"
+        ),
+    )
     return parser
 
 
@@ -1316,6 +1388,8 @@ def main(
             atomic_gas_override=args.atomic_gas_override,
             use_rust_kernel=args.use_rust_kernel,
             rust_bridge=rust_bridge,
+            size_aware_pricing=args.size_aware_pricing,
+            probe_size_reth_wei=args.probe_size_reth_wei,
             http_post=http_post,
             clock=clock,
             sleep=sleep,
@@ -1339,6 +1413,11 @@ def main(
         "requests_used": report["requests_used"],
         "stop_reason": report["stop_reason"],
         "fault": report["fault"],
+        "size_aware_pricing": args.size_aware_pricing,
+        "probe_size_reth_wei": str(args.probe_size_reth_wei),
+        "depth_venue_override_count": report["summary"]["depth_venue_override_count"],
+        "latest_marginal_best_dex_venue": report["summary"]["latest_marginal_best_dex_venue"],
+        "latest_depth_best_dex_venue": report["summary"]["latest_depth_best_dex_venue"],
         "execution_eligible": False,
         "release_permitted": False,
     }

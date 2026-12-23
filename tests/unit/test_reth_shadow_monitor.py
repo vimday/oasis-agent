@@ -44,6 +44,10 @@ from oasis_agent.fastpath.burn_win_model import (
     BurnWinModel,
     fit_win_model,
 )
+from oasis_agent.fastpath.cl_depth_quote import (
+    DEFAULT_PROBE_SIZE_RETH_WEI,
+    uniswap_tick_to_sqrt_price_x96,
+)
 from oasis_agent.fastpath.ekubo_math import (
     EKUBO_CORE,
     EKUBO_ETH_RETH_FEE_U64,
@@ -70,6 +74,8 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
     DEFAULT_REBALANCE_TRIGGER_RETH_WEI,
     DEFAULT_RETH_BALANCE_WEI,
     NOT_APPLIED_FILL_STATUS,
+    PRICING_MODE_MARGINAL,
+    PRICING_MODE_SIZE_AWARE,
     RUST_PARITY_SCOPE_FULL_EV,
     RUST_PARITY_SCOPE_REGIME_ONLY,
     SHADOW_ONLY_FILL_STATUS,
@@ -162,6 +168,18 @@ def _ekubo_sqrt_raw_for_wad(rate_wad: int) -> int:
     """Return Ekubo uint96 compact float SqrtRatio (bits=1, shift=34) closest to ``rate_wad``."""
     fixed_x128 = math.isqrt((Q256 * WAD) // rate_wad)
     return (1 << 94) | (fixed_x128 >> 34)
+
+
+def _uniswap_tick_for_sqrt_x96(sqrt_price_x96: int) -> int:
+    """Return exact Uniswap active tick such that ``sqrt(t) <= sqrt_price_x96 < sqrt(t + 1)``."""
+    lo, hi = -887_272, 887_272
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if uniswap_tick_to_sqrt_price_x96(mid) <= sqrt_price_x96:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
 
 
 # --------------------------------------------------------------------------- synthetic panel
@@ -635,14 +653,18 @@ def _build_multicall_returns(
     total_collateral: int = 2 * 10**18,
     v3_sqrt_100: int | None = None,
     v3_sqrt_500: int | None = None,
+    v3_tick_100: int | None = None,
+    v3_tick_500: int | None = None,
     v3_liq_100: int = 10**22,
     v3_liq_500: int = 10**21,
     v4_ok: bool = True,
     v4_sqrt: int | None = None,
+    v4_tick: int | None = None,
     v4_lp_fee: int = 100,
     v4_liq: int = 10**22,
     v4_2_ok: bool | None = None,
     v4_2_sqrt: int | None = None,
+    v4_2_tick: int | None = None,
     v4_2_lp_fee: int = 100,
     v4_2_liq: int = 10**22,
     ekubo_ok: bool = True,
@@ -670,6 +692,10 @@ def _build_multicall_returns(
         if v4_2_sqrt is None
         else v4_2_sqrt
     )
+    tick_100 = _uniswap_tick_for_sqrt_x96(sqrt_100) if v3_tick_100 is None else v3_tick_100
+    tick_500 = _uniswap_tick_for_sqrt_x96(sqrt_500) if v3_tick_500 is None else v3_tick_500
+    tick_v4 = _uniswap_tick_for_sqrt_x96(sqrt_v4) if v4_tick is None else v4_tick
+    tick_v4_2 = _uniswap_tick_for_sqrt_x96(sqrt_v4_2) if v4_2_tick is None else v4_2_tick
     if ekubo_raw_bytes is not None:
         ekubo_data = ekubo_raw_bytes
     elif ekubo_ok:
@@ -690,24 +716,24 @@ def _build_multicall_returns(
         (True, _addr_word(override_token0)),
         (True, _addr_word(WETH)),
         (True, _word(override_fee_100)),
-        (True, _word(sqrt_100) + _int_word(-10) + _word(0) * 5),
+        (True, _word(sqrt_100) + _int_word(tick_100) + _word(0) * 5),
         (True, _word(v3_liq_100)),
         # UniV3 500 bps pool
         (True, _addr_word(RETH_TOKEN)),
         (True, _addr_word(WETH)),
         (True, _word(500)),
-        (True, _word(sqrt_500) + _int_word(-12) + _word(0) * 5),
+        (True, _word(sqrt_500) + _int_word(tick_500) + _word(0) * 5),
         (True, _word(v3_liq_500)),
         # UniV4 StateView pool 1 (direct ETH/rETH 0xc1acf514...)
         (
             v4_ok,
-            (_word(sqrt_v4) + _int_word(-1600) + _word(0) + _word(v4_lp_fee)) if v4_ok else b"",
+            (_word(sqrt_v4) + _int_word(tick_v4) + _word(0) + _word(v4_lp_fee)) if v4_ok else b"",
         ),
         (v4_ok, _word(v4_liq) if v4_ok else b""),
         # UniV4 StateView pool 2 (direct ETH/rETH 0xe8cd99d0...)
         (
             second_v4_ok,
-            (_word(sqrt_v4_2) + _int_word(-1600) + _word(0) + _word(v4_2_lp_fee))
+            (_word(sqrt_v4_2) + _int_word(tick_v4_2) + _word(0) + _word(v4_2_lp_fee))
             if second_v4_ok
             else b"",
         ),
@@ -2015,3 +2041,272 @@ def test_run_live_shadow_cli_ekubo_winner_and_use_rust_kernel(
 
     body = {k: v for k, v in on_disk.items() if k != "report_sha256"}
     assert on_disk["report_sha256"] == sha256_hex(canonical_json(body))
+
+
+# --------------------------------------------------------------------------- size-aware CL depth
+
+
+def _block_26694373_multicall_kwargs(*, v4_c1_ok: bool = True) -> dict[str, Any]:
+    """Exact Ethereum Mainnet block 26,694,373 5-venue state for synthetic Multicall3."""
+    return {
+        "exchange_rate": 1_178_355_175_113_986_108,
+        "total_collateral": 19,
+        "v3_sqrt_100": 85_637_899_232_427_994_812_340_728_318,
+        "v3_tick_100": 1556,
+        "v3_liq_100": 32_424_063_113_306_559_001_106,
+        "v3_sqrt_500": 85_529_003_553_096_462_658_773_784_012,
+        "v3_tick_500": 1530,
+        "v3_liq_500": 37_547_080_933_288_728_225,
+        "v4_ok": v4_c1_ok,
+        "v4_sqrt": 74_167_827_843_546_299_488_755_410_891,
+        "v4_tick": -1321,
+        "v4_lp_fee": 20_500,
+        "v4_liq": 3_644_117_579_514_972_831_030,
+        "v4_2_ok": True,
+        "v4_2_sqrt": 73_426_683_810_339_818_845_197_973_707,
+        "v4_2_tick": -1521,
+        "v4_2_lp_fee": 500,
+        "v4_2_liq": 31_192_864_407_995_508_831,
+        "ekubo_ok": True,
+        "ekubo_sqrt_raw": 38_151_038_918_317_983_575_705_441_693,
+        "ekubo_tick": -153_471,
+        "ekubo_liq": 3_366_815_367_523_331_029_232,
+    }
+
+
+def test_evaluate_live_block_block_26694373_depth_override_and_cross_tick_reject() -> None:
+    """Real block 26,694,373 state: thin e8cd99d0 loses to deep c1acf514 / Ekubo / UniV3-100."""
+    model = _default_win_model()
+    policy = InventoryRiskPolicy(max_inventory_eth_wei=5 * 10**18, max_basis_stress_bps=200)
+    start_ledger = VirtualInventoryLedger()
+
+    # Decode exact 5-venue state via parse_multicall_state.
+    ret_5 = _build_multicall_returns(26_694_372, **_block_26694373_multicall_kwargs(v4_c1_ok=True))
+    state_5 = parse_multicall_state(26_694_372, ret_5)
+    assert state_5["best_dex_venue"] == "univ4_eth_reth_e8cd99d0"  # marginal backward-compat
+    assert state_5["marginal_best_dex_venue"] == "univ4_eth_reth_e8cd99d0"
+    assert state_5["marginal_spread_bps"] == 114
+    assert state_5["depth_best_dex_venue"] == "univ4_eth_reth_c1acf514"
+    assert state_5["depth_spread_bps"] == 113
+    assert state_5["depth_venue_overrode_marginal"] is True
+    assert len(state_5["venue_size_ladder"]) == 4
+
+    # Evaluate block with 4 venues (c1acf514 offline) so 0.08 rETH -> Ekubo, 1.2 rETH -> UniV3-100,
+    # and 5.0 rETH -> all_venues_cross_active_tick fail-closed REJECT!
+    ret_4 = _build_multicall_returns(26_694_372, **_block_26694373_multicall_kwargs(v4_c1_ok=False))
+    state_4 = parse_multicall_state(26_694_372, ret_4)
+    rate_4 = state_4["exchange_rate_wad"]
+    burn_ekubo = ObservedBurn(
+        burner=TRACKED,
+        reth_wei=8 * 10**16,  # 0.08 rETH > e8cd99d0 cap (0.013 rETH) -> Ekubo wins!
+        eth_wei=(8 * 10**16 * rate_4) // WAD,
+        tx_hash=_tx(951),
+        tx_index=1,
+        log_index=1,
+    )
+    burn_v3 = ObservedBurn(
+        burner=ATOMIC,
+        reth_wei=12 * 10**17,  # 1.2 rETH > Ekubo cap (0.826 rETH) -> UniV3-100 wins!
+        eth_wei=(12 * 10**17 * rate_4) // WAD,
+        tx_hash=_tx(952),
+        tx_index=2,
+        log_index=2,
+    )
+    burn_huge = ObservedBurn(
+        burner=ATOMIC,
+        reth_wei=5 * 10**18,  # 5.0 rETH > all 4 active ticks -> fail-closed REJECT!
+        eth_wei=(5 * 10**18 * rate_4) // WAD,
+        tx_hash=_tx(953),
+        tx_index=3,
+        log_index=3,
+    )
+    obs = BlockObservation(
+        block_number=26_694_373,
+        block_hash=_bhash(94373),
+        timestamp=1_798_044_443,
+        base_fee_wei=FEE_HIGH,
+        exchange_rate_wad=rate_4,
+        reth_total_collateral_wei=10**17,
+        best_dex_effective_cost_wad=state_4["best_dex_effective_cost_wad"],
+        best_dex_liquidity=state_4["best_dex_liquidity"],
+        observed_burns=(burn_ekubo, burn_v3, burn_huge),
+        best_dex_venue=state_4["best_dex_venue"],
+        pricing_block_number=26_694_372,
+        pools=tuple(state_4["pools"]),
+    )
+
+    ev_depth = evaluate_live_block(
+        obs,
+        start_ledger,
+        policy,
+        model,
+        size_aware_pricing=True,
+        probe_size_reth_wei=DEFAULT_PROBE_SIZE_RETH_WEI,
+    )
+    assert ev_depth.marginal_best_dex_venue == "univ4_eth_reth_e8cd99d0"
+    assert ev_depth.marginal_spread_bps == 114
+    assert ev_depth.depth_best_dex_venue == EKUBO_ETH_RETH_VENUE
+    assert ev_depth.best_dex_venue == EKUBO_ETH_RETH_VENUE
+    assert ev_depth.depth_venue_overrode_marginal is True
+    assert len(ev_depth.venue_size_ladder) == 4
+
+    c_ekubo, c_v3, c_huge = ev_depth.burn_comparisons
+    assert c_ekubo.pricing_mode_used == PRICING_MODE_SIZE_AWARE
+    assert c_ekubo.quoted_dex_venue == EKUBO_ETH_RETH_VENUE
+    assert c_ekubo.depth_overrode_marginal is True
+    assert c_ekubo.quoted_crosses_active_tick is False
+    assert c_ekubo.engine_mode is ExecutionMode.LIGHT_INVENTORY
+
+    assert c_v3.pricing_mode_used == PRICING_MODE_SIZE_AWARE
+    assert c_v3.quoted_dex_venue == "univ3_100"
+    assert c_v3.depth_overrode_marginal is True
+    assert c_v3.quoted_crosses_active_tick is False
+    assert c_v3.engine_mode is ExecutionMode.PURE_ATOMIC
+
+    assert c_huge.pricing_mode_used == PRICING_MODE_SIZE_AWARE
+    assert c_huge.engine_mode is ExecutionMode.REJECT
+    assert c_huge.reasons == ("all_venues_cross_active_tick",)
+    assert c_huge.quoted_dex_venue == "univ3_100"  # deepest fallback, never dust e8cd99d0
+    assert c_huge.quoted_dex_effective_cost_wad is None
+    assert c_huge.quoted_all_venues_cross_tick is True
+    assert c_huge.virtual_fill_applied is False
+
+    # Opt-out (--no-size-aware-pricing): decisions use thin marginal e8cd99d0 while depth metrics
+    # remain visible for audit comparison.
+    ev_marginal = evaluate_live_block(
+        obs,
+        start_ledger,
+        policy,
+        model,
+        size_aware_pricing=False,
+        probe_size_reth_wei=DEFAULT_PROBE_SIZE_RETH_WEI,
+    )
+    assert ev_marginal.best_dex_venue == "univ4_eth_reth_e8cd99d0"
+    assert ev_marginal.marginal_best_dex_venue == "univ4_eth_reth_e8cd99d0"
+    assert ev_marginal.depth_best_dex_venue == EKUBO_ETH_RETH_VENUE
+    assert ev_marginal.depth_venue_overrode_marginal is True
+    assert ev_marginal.burn_comparisons[0].pricing_mode_used == PRICING_MODE_MARGINAL
+    assert ev_marginal.burn_comparisons[0].quoted_dex_venue == "univ4_eth_reth_e8cd99d0"
+
+    summary = summarize_shadow_evaluations(
+        [ev_depth], start_ledger=start_ledger, end_ledger=ev_depth.ledger_after
+    )
+    assert summary["depth_venue_override_count"] == 1
+    assert summary["burn_depth_venue_override_count"] == 3
+    assert summary["marginal_venue_counts"] == {"univ4_eth_reth_e8cd99d0": 1}
+    assert summary["depth_venue_counts"] == {EKUBO_ETH_RETH_VENUE: 1}
+    assert summary["latest_marginal_best_dex_venue"] == "univ4_eth_reth_e8cd99d0"
+    assert summary["latest_depth_best_dex_venue"] == EKUBO_ETH_RETH_VENUE
+    assert summary["latest_probe_size_reth_wei"] == str(DEFAULT_PROBE_SIZE_RETH_WEI)
+
+
+def test_run_live_shadow_cli_block_26694373_size_aware_and_opt_out_flags(tmp_path: Path) -> None:
+    panel_path = _write_panel(tmp_path)
+    b1 = 26_694_373
+    m_over = {b1 - 1: _block_26694373_multicall_kwargs(v4_c1_ok=True)}
+
+    # 1. Default --size-aware-pricing (True) with --probe-size-reth-wei 100000000000000000:
+    #    stdout & shadow_report.json show marginal e8cd99d0 overridden by deep c1acf514!
+    out_depth = tmp_path / "shadow_depth_26694373"
+    node_depth = FakeLiveNode(
+        out_depth,
+        heads=[_header(b1, FEE_HIGH)],
+        multicall_over=m_over,
+        max_requests=10,
+    )
+    emitted_lines: list[str] = []
+    rep_depth = run_live_shadow(
+        panel_path,
+        out_depth,
+        rpc_url=RPC_URL,
+        max_blocks=1,
+        max_requests=10,
+        min_interval_ms=0,
+        http_post=node_depth,
+        clock=lambda: 1_798_044_443_000,
+        now=_fixed_now,
+        emit_line=emitted_lines.append,
+    )
+    assert rep_depth["fault"] is None
+    assert rep_depth["execution_eligible"] is False
+    assert rep_depth["release_permitted"] is False
+    assert rep_depth["config"]["size_aware_pricing"] is True
+    assert rep_depth["config"]["probe_size_reth_wei"] == str(DEFAULT_PROBE_SIZE_RETH_WEI)
+    assert rep_depth["summary"]["depth_venue_override_count"] == 1
+    assert rep_depth["summary"]["latest_marginal_best_dex_venue"] == "univ4_eth_reth_e8cd99d0"
+    assert rep_depth["summary"]["latest_depth_best_dex_venue"] == "univ4_eth_reth_c1acf514"
+
+    compact = strict_json_loads(emitted_lines[0].encode())
+    assert isinstance(compact, dict)
+    assert compact["marginal_best_dex_venue"] == "univ4_eth_reth_e8cd99d0"
+    assert compact["marginal_spread_bps"] == 114
+    assert compact["depth_best_dex_venue"] == "univ4_eth_reth_c1acf514"
+    assert compact["depth_spread_bps"] == 113
+    assert compact["best_dex_venue"] == "univ4_eth_reth_c1acf514"
+    assert compact["depth_venue_overrode_marginal"] is True
+
+    # Strict float-free JSON and deterministic report_sha256 on disk.
+    on_disk = strict_json_loads((out_depth / REPORT_NAME).read_bytes())
+    assert isinstance(on_disk, dict)
+    assert len(on_disk["blocks"][0]["venue_size_ladder"]) == 4
+    body = {k: v for k, v in on_disk.items() if k != "report_sha256"}
+    assert on_disk["report_sha256"] == sha256_hex(canonical_json(body))
+
+    # 2. CLI --no-size-aware-pricing + custom --probe-size-reth-wei (1.0 rETH).
+    out_marginal = tmp_path / "shadow_no_size_aware"
+    node_marginal = FakeLiveNode(
+        out_marginal,
+        heads=[_header(b1, FEE_HIGH)],
+        multicall_over=m_over,
+        max_requests=10,
+    )
+    rc = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(out_marginal),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "1",
+            "--max-requests",
+            "10",
+            "--min-interval-ms",
+            "0",
+            "--no-size-aware-pricing",
+            "--probe-size-reth-wei",
+            "1000000000000000000",
+        ],
+        http_post=node_marginal,
+        clock=lambda: 1_798_044_443_000,
+    )
+    assert rc == 0
+    on_disk_m = strict_json_loads((out_marginal / REPORT_NAME).read_bytes())
+    assert isinstance(on_disk_m, dict)
+    assert on_disk_m["config"]["size_aware_pricing"] is False
+    assert on_disk_m["config"]["probe_size_reth_wei"] == "1000000000000000000"
+    blk_m = on_disk_m["blocks"][0]
+    assert blk_m["best_dex_venue"] == "univ4_eth_reth_e8cd99d0"
+    assert blk_m["marginal_best_dex_venue"] == "univ4_eth_reth_e8cd99d0"
+    assert blk_m["depth_best_dex_venue"] == "univ4_eth_reth_c1acf514"
+    assert blk_m["depth_venue_overrode_marginal"] is True
+
+    # 3. Non-positive --probe-size-reth-wei fails closed with exit code 2.
+    bad_probe_dir = tmp_path / "bad_probe_size"
+    rc_bad = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(bad_probe_dir),
+            "--rpc-url",
+            RPC_URL,
+            "--probe-size-reth-wei",
+            "0",
+        ],
+        http_post=node_marginal,
+        clock=lambda: 1_798_044_443_000,
+    )
+    assert rc_bad == 2
+    assert not bad_probe_dir.exists()

@@ -40,6 +40,13 @@ from oasis_agent.fastpath.burn_win_model import (
     decide_with_win_model,
     ev_decision_to_dict,
 )
+from oasis_agent.fastpath.cl_depth_quote import (
+    DEFAULT_LADDER_PROBE_SIZES_RETH_WEI,
+    DEFAULT_PROBE_SIZE_RETH_WEI,
+    VenueSelectionForSize,
+    build_venue_size_ladder,
+    select_best_venue_for_size,
+)
 from oasis_agent.fastpath.ekubo_math import (
     EKUBO_CORE,
     EKUBO_ETH_RETH_FEE_U64,
@@ -73,6 +80,8 @@ DEFAULT_ETH_PRICE_USD_MICROS: Final[int] = 3_000_000_000
 
 SHADOW_ONLY_FILL_STATUS: Final[str] = "shadow_only"
 NOT_APPLIED_FILL_STATUS: Final[str] = "not_applied"
+PRICING_MODE_SIZE_AWARE: Final[str] = "size_aware"
+PRICING_MODE_MARGINAL: Final[str] = "marginal"
 RUST_PARITY_SCOPE_FULL_EV: Final[str] = "full_ev"
 RUST_PARITY_SCOPE_REGIME_ONLY: Final[str] = "regime_only"
 SHADOW_ONLY_DISCLAIMER: Final[str] = (
@@ -443,6 +452,7 @@ class BlockObservation:
     chain_id: int = MAINNET_CHAIN_ID
     best_dex_venue: str | None = None
     pricing_block_number: int | None = None
+    pools: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         _check_strict_int(self.block_number, "block_number", non_negative=True)
@@ -464,6 +474,11 @@ class BlockObservation:
         for burn in self.observed_burns:
             if not isinstance(burn, ObservedBurn):
                 raise TypeError("every observed_burns entry must be an ObservedBurn")
+        if not isinstance(self.pools, tuple):
+            raise TypeError("pools must be a tuple of pool mappings")
+        for pool in self.pools:
+            if not isinstance(pool, Mapping):
+                raise TypeError("every pools entry must be a Mapping")
 
 
 @dataclass(frozen=True, slots=True)
@@ -508,12 +523,37 @@ class BurnShadowComparison:
     rust_parity_ok: bool | None = None
     rust_parity_scope: str | None = None
     rust_parity_diffs: tuple[str, ...] = ()
+    pricing_mode_used: str = PRICING_MODE_MARGINAL
+    quoted_dex_venue: str | None = None
+    quoted_dex_effective_cost_wad: int | None = None
+    quoted_price_impact_bps: int | None = None
+    quoted_max_in_tick_reth_wei: int | None = None
+    quoted_active_tick_fill_bps: int | None = None
+    quoted_crosses_active_tick: bool = False
+    quoted_all_venues_cross_tick: bool = False
+    depth_overrode_marginal: bool = False
 
     def __post_init__(self) -> None:
         if self.execution_eligible is not False:
             raise ValueError("BurnShadowComparison is shadow-only; execution_eligible=False")
         if self.rust_latency_us is not None:
             _check_strict_int(self.rust_latency_us, "rust_latency_us", non_negative=True)
+        if self.pricing_mode_used not in (PRICING_MODE_MARGINAL, PRICING_MODE_SIZE_AWARE):
+            raise ValueError("pricing_mode_used must be 'marginal' or 'size_aware'")
+        if self.quoted_dex_effective_cost_wad is not None:
+            _check_positive_int(self.quoted_dex_effective_cost_wad, "quoted_dex_effective_cost_wad")
+        if self.quoted_price_impact_bps is not None:
+            _check_strict_int(
+                self.quoted_price_impact_bps, "quoted_price_impact_bps", non_negative=True
+            )
+        if self.quoted_max_in_tick_reth_wei is not None:
+            _check_strict_int(
+                self.quoted_max_in_tick_reth_wei, "quoted_max_in_tick_reth_wei", non_negative=True
+            )
+        if self.quoted_active_tick_fill_bps is not None:
+            _check_strict_int(
+                self.quoted_active_tick_fill_bps, "quoted_active_tick_fill_bps", non_negative=True
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe counterfactual comparison record."""
@@ -555,6 +595,23 @@ class BurnShadowComparison:
             "rust_parity_ok": self.rust_parity_ok,
             "rust_parity_scope": self.rust_parity_scope,
             "rust_parity_diffs": list(self.rust_parity_diffs),
+            "pricing_mode_used": self.pricing_mode_used,
+            "quoted_dex_venue": self.quoted_dex_venue,
+            "quoted_dex_effective_cost_wad": (
+                None
+                if self.quoted_dex_effective_cost_wad is None
+                else str(self.quoted_dex_effective_cost_wad)
+            ),
+            "quoted_price_impact_bps": self.quoted_price_impact_bps,
+            "quoted_max_in_tick_reth_wei": (
+                None
+                if self.quoted_max_in_tick_reth_wei is None
+                else str(self.quoted_max_in_tick_reth_wei)
+            ),
+            "quoted_active_tick_fill_bps": self.quoted_active_tick_fill_bps,
+            "quoted_crosses_active_tick": self.quoted_crosses_active_tick,
+            "quoted_all_venues_cross_tick": self.quoted_all_venues_cross_tick,
+            "depth_overrode_marginal": self.depth_overrode_marginal,
             "execution_eligible": False,
         }
 
@@ -580,6 +637,15 @@ class IdleCollateralEvaluation:
     rust_parity_ok: bool | None = None
     rust_parity_scope: str | None = None
     rust_parity_diffs: tuple[str, ...] = ()
+    pricing_mode_used: str = PRICING_MODE_MARGINAL
+    quoted_dex_venue: str | None = None
+    quoted_dex_effective_cost_wad: int | None = None
+    quoted_price_impact_bps: int | None = None
+    quoted_max_in_tick_reth_wei: int | None = None
+    quoted_active_tick_fill_bps: int | None = None
+    quoted_crosses_active_tick: bool = False
+    quoted_all_venues_cross_tick: bool = False
+    depth_overrode_marginal: bool = False
 
     def __post_init__(self) -> None:
         if self.applied_to_virtual_ledger is not False:
@@ -588,6 +654,22 @@ class IdleCollateralEvaluation:
             raise ValueError("IdleCollateralEvaluation is shadow-only; execution_eligible=False")
         if self.rust_latency_us is not None:
             _check_strict_int(self.rust_latency_us, "rust_latency_us", non_negative=True)
+        if self.pricing_mode_used not in (PRICING_MODE_MARGINAL, PRICING_MODE_SIZE_AWARE):
+            raise ValueError("pricing_mode_used must be 'marginal' or 'size_aware'")
+        if self.quoted_dex_effective_cost_wad is not None:
+            _check_positive_int(self.quoted_dex_effective_cost_wad, "quoted_dex_effective_cost_wad")
+        if self.quoted_price_impact_bps is not None:
+            _check_strict_int(
+                self.quoted_price_impact_bps, "quoted_price_impact_bps", non_negative=True
+            )
+        if self.quoted_max_in_tick_reth_wei is not None:
+            _check_strict_int(
+                self.quoted_max_in_tick_reth_wei, "quoted_max_in_tick_reth_wei", non_negative=True
+            )
+        if self.quoted_active_tick_fill_bps is not None:
+            _check_strict_int(
+                self.quoted_active_tick_fill_bps, "quoted_active_tick_fill_bps", non_negative=True
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -606,6 +688,23 @@ class IdleCollateralEvaluation:
             "rust_parity_ok": self.rust_parity_ok,
             "rust_parity_scope": self.rust_parity_scope,
             "rust_parity_diffs": list(self.rust_parity_diffs),
+            "pricing_mode_used": self.pricing_mode_used,
+            "quoted_dex_venue": self.quoted_dex_venue,
+            "quoted_dex_effective_cost_wad": (
+                None
+                if self.quoted_dex_effective_cost_wad is None
+                else str(self.quoted_dex_effective_cost_wad)
+            ),
+            "quoted_price_impact_bps": self.quoted_price_impact_bps,
+            "quoted_max_in_tick_reth_wei": (
+                None
+                if self.quoted_max_in_tick_reth_wei is None
+                else str(self.quoted_max_in_tick_reth_wei)
+            ),
+            "quoted_active_tick_fill_bps": self.quoted_active_tick_fill_bps,
+            "quoted_crosses_active_tick": self.quoted_crosses_active_tick,
+            "quoted_all_venues_cross_tick": self.quoted_all_venues_cross_tick,
+            "depth_overrode_marginal": self.depth_overrode_marginal,
             "applied_to_virtual_ledger": False,
             "execution_eligible": False,
         }
@@ -658,6 +757,19 @@ class BlockShadowEvaluation:
     rust_parity_mismatches: int = 0
     rust_max_latency_us: int | None = None
     rust_total_latency_us: int = 0
+    size_aware_pricing: bool = False
+    probe_size_reth_wei: int = DEFAULT_PROBE_SIZE_RETH_WEI
+    marginal_best_dex_venue: str | None = None
+    marginal_best_dex_effective_cost_wad: int | None = None
+    marginal_spread_bps: int | None = None
+    depth_best_dex_venue: str | None = None
+    depth_best_dex_effective_cost_wad: int | None = None
+    depth_best_dex_liquidity: int = 0
+    depth_spread_bps: int | None = None
+    depth_price_impact_bps: int | None = None
+    depth_all_venues_cross_tick: bool = False
+    depth_venue_overrode_marginal: bool = False
+    venue_size_ladder: tuple[VenueSelectionForSize, ...] = ()
 
     def __post_init__(self) -> None:
         if self.execution_eligible is not False or self.release_permitted is not False:
@@ -683,6 +795,22 @@ class BlockShadowEvaluation:
             "rust_total_latency_us",
             non_negative=True,
         )
+        _check_positive_int(self.probe_size_reth_wei, "probe_size_reth_wei")
+        if self.marginal_best_dex_effective_cost_wad is not None:
+            _check_positive_int(
+                self.marginal_best_dex_effective_cost_wad, "marginal_best_dex_effective_cost_wad"
+            )
+        if self.depth_best_dex_effective_cost_wad is not None:
+            _check_positive_int(
+                self.depth_best_dex_effective_cost_wad, "depth_best_dex_effective_cost_wad"
+            )
+        _check_strict_int(
+            self.depth_best_dex_liquidity, "depth_best_dex_liquidity", non_negative=True
+        )
+        if self.depth_price_impact_bps is not None:
+            _check_strict_int(
+                self.depth_price_impact_bps, "depth_price_impact_bps", non_negative=True
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -702,6 +830,27 @@ class BlockShadowEvaluation:
             ),
             "best_dex_liquidity": str(self.best_dex_liquidity),
             "spread_bps": self.spread_bps,
+            "size_aware_pricing": self.size_aware_pricing,
+            "probe_size_reth_wei": str(self.probe_size_reth_wei),
+            "marginal_best_dex_venue": self.marginal_best_dex_venue,
+            "marginal_best_dex_effective_cost_wad": (
+                None
+                if self.marginal_best_dex_effective_cost_wad is None
+                else str(self.marginal_best_dex_effective_cost_wad)
+            ),
+            "marginal_spread_bps": self.marginal_spread_bps,
+            "depth_best_dex_venue": self.depth_best_dex_venue,
+            "depth_best_dex_effective_cost_wad": (
+                None
+                if self.depth_best_dex_effective_cost_wad is None
+                else str(self.depth_best_dex_effective_cost_wad)
+            ),
+            "depth_best_dex_liquidity": str(self.depth_best_dex_liquidity),
+            "depth_spread_bps": self.depth_spread_bps,
+            "depth_price_impact_bps": self.depth_price_impact_bps,
+            "depth_all_venues_cross_tick": self.depth_all_venues_cross_tick,
+            "depth_venue_overrode_marginal": self.depth_venue_overrode_marginal,
+            "venue_size_ladder": [entry.to_dict() for entry in self.venue_size_ladder],
             "observed_burns_count": len(self.burn_comparisons),
             "burn_comparisons": [item.to_dict() for item in self.burn_comparisons],
             "idle_collateral": (
@@ -728,6 +877,15 @@ class BlockShadowEvaluation:
             "base_fee_wei": str(self.base_fee_wei),
             "spread_bps": self.spread_bps,
             "best_dex_venue": self.best_dex_venue,
+            "marginal_best_dex_venue": self.marginal_best_dex_venue,
+            "marginal_spread_bps": self.marginal_spread_bps,
+            "probe_size_reth_wei": str(self.probe_size_reth_wei),
+            "depth_best_dex_venue": self.depth_best_dex_venue,
+            "depth_spread_bps": self.depth_spread_bps,
+            "depth_price_impact_bps": self.depth_price_impact_bps,
+            "depth_all_venues_cross_tick": self.depth_all_venues_cross_tick,
+            "depth_venue_overrode_marginal": self.depth_venue_overrode_marginal,
+            "size_aware_pricing": self.size_aware_pricing,
             "burns": len(self.burn_comparisons),
             "tracked_wins": tracked_wins,
             "modes": modes,
@@ -980,6 +1138,107 @@ def _cross_check_rust_kernel(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _OpportunityDexQuote:
+    pricing_mode_used: str
+    dex_venue: str | None
+    dex_cost_wad: int | None
+    price_impact_bps: int | None
+    max_in_tick_reth_wei: int | None
+    active_tick_fill_bps: int | None
+    crosses_active_tick: bool
+    all_venues_cross_tick: bool
+    depth_overrode_marginal: bool
+    reject_reason: str | None
+
+
+def _resolve_opportunity_dex_quote(
+    observation: BlockObservation,
+    size_reth_wei: int,
+    *,
+    size_aware_pricing: bool,
+) -> _OpportunityDexQuote:
+    if size_aware_pricing and observation.pools and size_reth_wei > 0:
+        selection = select_best_venue_for_size(
+            observation.pools, size_reth_wei, observation.exchange_rate_wad
+        )
+        if selection.usable_venues_count == 0 or selection.selected_quote is None:
+            return _OpportunityDexQuote(
+                pricing_mode_used=PRICING_MODE_SIZE_AWARE,
+                dex_venue=None,
+                dex_cost_wad=None,
+                price_impact_bps=None,
+                max_in_tick_reth_wei=None,
+                active_tick_fill_bps=None,
+                crosses_active_tick=False,
+                all_venues_cross_tick=False,
+                depth_overrode_marginal=False,
+                reject_reason="no_liquid_dex_pool",
+            )
+        selected = selection.selected_quote
+        marginal_venue = (
+            observation.best_dex_venue
+            if observation.best_dex_venue is not None
+            else selection.marginal_best_venue
+        )
+        overrode = (
+            marginal_venue is not None
+            and selection.selected_venue is not None
+            and selection.selected_venue != marginal_venue
+        )
+        if selection.all_venues_cross_tick or selection.effective_cost_wad is None:
+            return _OpportunityDexQuote(
+                pricing_mode_used=PRICING_MODE_SIZE_AWARE,
+                dex_venue=selection.selected_venue,
+                dex_cost_wad=None,
+                price_impact_bps=None,
+                max_in_tick_reth_wei=selected.max_in_tick_reth_wei,
+                active_tick_fill_bps=selected.active_tick_fill_bps,
+                crosses_active_tick=True,
+                all_venues_cross_tick=True,
+                depth_overrode_marginal=overrode,
+                reject_reason="all_venues_cross_active_tick",
+            )
+        return _OpportunityDexQuote(
+            pricing_mode_used=PRICING_MODE_SIZE_AWARE,
+            dex_venue=selection.selected_venue,
+            dex_cost_wad=selection.effective_cost_wad,
+            price_impact_bps=selected.price_impact_bps,
+            max_in_tick_reth_wei=selected.max_in_tick_reth_wei,
+            active_tick_fill_bps=selected.active_tick_fill_bps,
+            crosses_active_tick=False,
+            all_venues_cross_tick=False,
+            depth_overrode_marginal=overrode,
+            reject_reason=None,
+        )
+
+    if observation.best_dex_effective_cost_wad is None or observation.best_dex_liquidity <= 0:
+        return _OpportunityDexQuote(
+            pricing_mode_used=PRICING_MODE_MARGINAL,
+            dex_venue=observation.best_dex_venue,
+            dex_cost_wad=None,
+            price_impact_bps=None,
+            max_in_tick_reth_wei=None,
+            active_tick_fill_bps=None,
+            crosses_active_tick=False,
+            all_venues_cross_tick=False,
+            depth_overrode_marginal=False,
+            reject_reason="no_liquid_dex_pool",
+        )
+    return _OpportunityDexQuote(
+        pricing_mode_used=PRICING_MODE_MARGINAL,
+        dex_venue=observation.best_dex_venue,
+        dex_cost_wad=observation.best_dex_effective_cost_wad,
+        price_impact_bps=None,
+        max_in_tick_reth_wei=None,
+        active_tick_fill_bps=None,
+        crosses_active_tick=False,
+        all_venues_cross_tick=False,
+        depth_overrode_marginal=False,
+        reject_reason=None,
+    )
+
+
 def _evaluate_idle_collateral(
     observation: BlockObservation,
     ledger: VirtualInventoryLedger,
@@ -991,6 +1250,7 @@ def _evaluate_idle_collateral(
     eth_price_usd_micros: int,
     revert_cost_wei: int,
     use_lower_bound: bool,
+    size_aware_pricing: bool = True,
     bribe_model: BribeModel | None = None,
     bribe_quantile: BribeQuantile | str = BribeQuantile.P50,
     rust_bridge: RethBurnKernelBridge | None = None,
@@ -1016,7 +1276,12 @@ def _evaluate_idle_collateral(
             ),
             None,
         )
-    if observation.best_dex_effective_cost_wad is None or observation.best_dex_liquidity <= 0:
+    dex_quote = _resolve_opportunity_dex_quote(
+        observation,
+        burnable_reth_wei,
+        size_aware_pricing=size_aware_pricing,
+    )
+    if dex_quote.dex_cost_wad is None:
         return (
             IdleCollateralEvaluation(
                 reth_total_collateral_wei=observation.reth_total_collateral_wei,
@@ -1027,8 +1292,17 @@ def _evaluate_idle_collateral(
                 recommended_inventory_reth_wei=0,
                 recommended_atomic_reth_wei=0,
                 recommended_bribe_wei=0,
-                reasons=("no_liquid_dex_pool",),
+                reasons=(dex_quote.reject_reason or "no_liquid_dex_pool",),
                 decision=None,
+                pricing_mode_used=dex_quote.pricing_mode_used,
+                quoted_dex_venue=dex_quote.dex_venue,
+                quoted_dex_effective_cost_wad=None,
+                quoted_price_impact_bps=None,
+                quoted_max_in_tick_reth_wei=dex_quote.max_in_tick_reth_wei,
+                quoted_active_tick_fill_bps=dex_quote.active_tick_fill_bps,
+                quoted_crosses_active_tick=dex_quote.crosses_active_tick,
+                quoted_all_venues_cross_tick=dex_quote.all_venues_cross_tick,
+                depth_overrode_marginal=dex_quote.depth_overrode_marginal,
             ),
             None,
         )
@@ -1039,7 +1313,7 @@ def _evaluate_idle_collateral(
         minipool_count=minipool_count,
         reth_burn_amount_wei=burnable_reth_wei,
         protocol_exchange_rate_wad=observation.exchange_rate_wad,
-        secondary_dex_rate_wad=observation.best_dex_effective_cost_wad,
+        secondary_dex_rate_wad=dex_quote.dex_cost_wad,
         eth_price_usd_micros=eth_price_usd_micros,
     )
     inv_state = ledger.to_inventory_state()
@@ -1085,6 +1359,15 @@ def _evaluate_idle_collateral(
             rust_parity_ok=None if audit is None else audit.parity_ok,
             rust_parity_scope=None if audit is None else audit.parity_scope,
             rust_parity_diffs=() if audit is None else audit.parity_diffs,
+            pricing_mode_used=dex_quote.pricing_mode_used,
+            quoted_dex_venue=dex_quote.dex_venue,
+            quoted_dex_effective_cost_wad=dex_quote.dex_cost_wad,
+            quoted_price_impact_bps=dex_quote.price_impact_bps,
+            quoted_max_in_tick_reth_wei=dex_quote.max_in_tick_reth_wei,
+            quoted_active_tick_fill_bps=dex_quote.active_tick_fill_bps,
+            quoted_crosses_active_tick=dex_quote.crosses_active_tick,
+            quoted_all_venues_cross_tick=dex_quote.all_venues_cross_tick,
+            depth_overrode_marginal=dex_quote.depth_overrode_marginal,
         ),
         audit,
     )
@@ -1108,6 +1391,8 @@ def evaluate_live_block(
     bribe_quantile: BribeQuantile | str = BribeQuantile.P50,
     use_rust_kernel: bool = False,
     rust_bridge: RethBurnKernelBridge | None = None,
+    size_aware_pricing: bool = True,
+    probe_size_reth_wei: int = DEFAULT_PROBE_SIZE_RETH_WEI,
 ) -> BlockShadowEvaluation:
     """Evaluate one observed live block against the win-model + inventory engine.
 
@@ -1146,6 +1431,9 @@ def evaluate_live_block(
         raise TypeError("use_lower_bound must be a bool")
     if not isinstance(use_rust_kernel, bool):
         raise TypeError("use_rust_kernel must be a bool")
+    if not isinstance(size_aware_pricing, bool):
+        raise TypeError("size_aware_pricing must be a bool")
+    checked_probe_size = _check_positive_int(probe_size_reth_wei, "probe_size_reth_wei")
     if rust_bridge is not None and not callable(getattr(rust_bridge, "evaluate_reth_burn", None)):
         raise TypeError("rust_bridge must provide a callable evaluate_reth_burn method")
     active_bridge: RethBurnKernelBridge | None = None
@@ -1159,10 +1447,54 @@ def evaluate_live_block(
     base_fee_band = BASE_FEE_BAND_LABELS[assign_base_fee_band(observation.base_fee_wei)]
     ordered_burns = sorted(observation.observed_burns, key=lambda b: (b.tx_index, b.log_index))
 
+    venue_size_ladder: tuple[VenueSelectionForSize, ...] = ()
+    probe_selection: VenueSelectionForSize | None = None
+    if observation.pools:
+        ladder_sizes = tuple(sorted({*DEFAULT_LADDER_PROBE_SIZES_RETH_WEI, checked_probe_size}))
+        venue_size_ladder = build_venue_size_ladder(
+            observation.pools, observation.exchange_rate_wad, ladder_sizes
+        )
+        probe_selection = next(
+            entry for entry in venue_size_ladder if entry.reth_out_wei == checked_probe_size
+        )
+
+    marginal_venue = (
+        observation.best_dex_venue
+        if observation.best_dex_venue is not None
+        else (None if probe_selection is None else probe_selection.marginal_best_venue)
+    )
+    marginal_cost = (
+        observation.best_dex_effective_cost_wad
+        if observation.best_dex_effective_cost_wad is not None
+        else (None if probe_selection is None else probe_selection.marginal_best_effective_cost_wad)
+    )
+    marginal_spread = _compute_spread_bps(observation.exchange_rate_wad, marginal_cost)
+
+    depth_venue = None if probe_selection is None else probe_selection.selected_venue
+    depth_cost = None if probe_selection is None else probe_selection.effective_cost_wad
+    depth_liquidity = 0 if probe_selection is None else probe_selection.liquidity
+    depth_spread = None if probe_selection is None else probe_selection.spread_bps
+    depth_impact = (
+        None
+        if (probe_selection is None or probe_selection.selected_quote is None)
+        else probe_selection.selected_quote.price_impact_bps
+    )
+    depth_all_cross = False if probe_selection is None else probe_selection.all_venues_cross_tick
+    depth_overrode_marginal = (
+        marginal_venue is not None and depth_venue is not None and depth_venue != marginal_venue
+    )
+
+    use_depth_block_summary = size_aware_pricing and probe_selection is not None
+    block_best_venue = depth_venue if use_depth_block_summary else marginal_venue
+    block_best_cost = depth_cost if use_depth_block_summary else marginal_cost
+    block_best_liquidity = (
+        depth_liquidity if use_depth_block_summary else observation.best_dex_liquidity
+    )
+    block_spread_bps = depth_spread if use_depth_block_summary else marginal_spread
+
     current_ledger = ledger
     comparisons: list[BurnShadowComparison] = []
-    dex_cost = observation.best_dex_effective_cost_wad
-    dex_liquid = dex_cost is not None and observation.best_dex_liquidity > 0
+    marginal_liquid = marginal_cost is not None and observation.best_dex_liquidity > 0
     rust_eval_count = 0
     rust_mismatch_count = 0
     rust_max_latency_us: int | None = None
@@ -1173,7 +1505,12 @@ def evaluate_live_block(
         winner_kind = "tracked_burner" if burn.burner == tracked else "other"
         is_small = burn.reth_wei < small_burn_threshold_reth_wei
 
-        if not dex_liquid or dex_cost is None:
+        burn_quote = _resolve_opportunity_dex_quote(
+            observation,
+            burn.reth_wei,
+            size_aware_pricing=size_aware_pricing,
+        )
+        if burn_quote.dex_cost_wad is None:
             comparisons.append(
                 BurnShadowComparison(
                     block_number=observation.block_number,
@@ -1198,7 +1535,7 @@ def evaluate_live_block(
                     inventory_win_level=WinLevel.NOT_EVALUATED,
                     atomic_win_ppm=0,
                     atomic_win_level=WinLevel.NOT_EVALUATED,
-                    reasons=("no_liquid_dex_pool",),
+                    reasons=(burn_quote.reject_reason or "no_liquid_dex_pool",),
                     virtual_fill_applied=False,
                     virtual_fill_status=NOT_APPLIED_FILL_STATUS,
                     virtual_fill_reth_wei=0,
@@ -1208,10 +1545,20 @@ def evaluate_live_block(
                     virtual_fill_bribe_wei=0,
                     virtual_fill_profit_wei=0,
                     decision=None,
+                    pricing_mode_used=burn_quote.pricing_mode_used,
+                    quoted_dex_venue=burn_quote.dex_venue,
+                    quoted_dex_effective_cost_wad=None,
+                    quoted_price_impact_bps=None,
+                    quoted_max_in_tick_reth_wei=burn_quote.max_in_tick_reth_wei,
+                    quoted_active_tick_fill_bps=burn_quote.active_tick_fill_bps,
+                    quoted_crosses_active_tick=burn_quote.crosses_active_tick,
+                    quoted_all_venues_cross_tick=burn_quote.all_venues_cross_tick,
+                    depth_overrode_marginal=burn_quote.depth_overrode_marginal,
                 )
             )
             continue
 
+        burn_dex_cost = burn_quote.dex_cost_wad
         opp = RethBurnOpportunity(
             chain_id=observation.chain_id,
             block_number=observation.block_number,
@@ -1219,7 +1566,7 @@ def evaluate_live_block(
             minipool_count=minipool_count,
             reth_burn_amount_wei=burn.reth_wei,
             protocol_exchange_rate_wad=observation.exchange_rate_wad,
-            secondary_dex_rate_wad=dex_cost,
+            secondary_dex_rate_wad=burn_dex_cost,
             eth_price_usd_micros=eth_price_usd_micros,
         )
         inv_state = current_ledger.to_inventory_state()
@@ -1281,7 +1628,7 @@ def evaluate_live_block(
                 inv_eth = (burn.eth_wei * inv_reth) // burn.reth_wei
                 inv_bribe = _ceil_div(decision.recommended_bribe_wei * inv_reth, burn.reth_wei)
             inv_gas = decision.regime.inventory_gas_cost_wei
-            inv_replacement = _ceil_div(inv_reth * dex_cost, WAD)
+            inv_replacement = _ceil_div(inv_reth * burn_dex_cost, WAD)
 
             reth_ok = current_ledger.reth_balance_wei - inv_reth >= (
                 current_ledger.min_dust_sentinel_wei
@@ -1349,6 +1696,15 @@ def evaluate_live_block(
                 rust_parity_ok=None if burn_audit is None else burn_audit.parity_ok,
                 rust_parity_scope=None if burn_audit is None else burn_audit.parity_scope,
                 rust_parity_diffs=() if burn_audit is None else burn_audit.parity_diffs,
+                pricing_mode_used=burn_quote.pricing_mode_used,
+                quoted_dex_venue=burn_quote.dex_venue,
+                quoted_dex_effective_cost_wad=burn_dex_cost,
+                quoted_price_impact_bps=burn_quote.price_impact_bps,
+                quoted_max_in_tick_reth_wei=burn_quote.max_in_tick_reth_wei,
+                quoted_active_tick_fill_bps=burn_quote.active_tick_fill_bps,
+                quoted_crosses_active_tick=burn_quote.crosses_active_tick,
+                quoted_all_venues_cross_tick=burn_quote.all_venues_cross_tick,
+                depth_overrode_marginal=burn_quote.depth_overrode_marginal,
             )
         )
 
@@ -1362,6 +1718,7 @@ def evaluate_live_block(
         eth_price_usd_micros=eth_price_usd_micros,
         revert_cost_wei=revert_cost_wei,
         use_lower_bound=use_lower_bound,
+        size_aware_pricing=size_aware_pricing,
         bribe_model=bribe_model,
         bribe_quantile=checked_quantile,
         rust_bridge=active_bridge,
@@ -1378,10 +1735,32 @@ def evaluate_live_block(
         )
 
     pre_rebal = current_ledger
-    if dex_liquid and dex_cost is not None:
+    rebal_cost: int | None = None
+    if marginal_liquid and marginal_cost is not None:
+        if size_aware_pricing and observation.pools:
+            rebal_gas_cost = rebalance_gas * observation.base_fee_wei
+            avail_eth = (
+                current_ledger.eth_balance_wei
+                - current_ledger.min_dust_sentinel_wei
+                - rebal_gas_cost
+            )
+            if (
+                current_ledger.reth_balance_wei < current_ledger.rebalance_trigger_reth_wei
+                and observation.base_fee_wei <= current_ledger.rebalance_base_fee_ceiling_wei
+                and avail_eth > 0
+            ):
+                est_reth = (avail_eth * WAD) // marginal_cost
+                if est_reth > 0:
+                    rebal_sel = select_best_venue_for_size(
+                        observation.pools, est_reth, observation.exchange_rate_wad
+                    )
+                    rebal_cost = rebal_sel.effective_cost_wad
+        else:
+            rebal_cost = marginal_cost
+    if rebal_cost is not None:
         current_ledger = current_ledger.maybe_virtual_rebalance(
             observation.base_fee_wei,
-            dex_cost,
+            rebal_cost,
             rebalance_gas=rebalance_gas,
             timestamp_s=observation.timestamp,
         )
@@ -1412,10 +1791,10 @@ def evaluate_live_block(
         base_fee_band=base_fee_band,
         exchange_rate_wad=observation.exchange_rate_wad,
         reth_total_collateral_wei=observation.reth_total_collateral_wei,
-        best_dex_venue=observation.best_dex_venue,
-        best_dex_effective_cost_wad=dex_cost,
-        best_dex_liquidity=observation.best_dex_liquidity,
-        spread_bps=_compute_spread_bps(observation.exchange_rate_wad, dex_cost),
+        best_dex_venue=block_best_venue,
+        best_dex_effective_cost_wad=block_best_cost,
+        best_dex_liquidity=block_best_liquidity,
+        spread_bps=block_spread_bps,
         burn_comparisons=tuple(comparisons),
         idle_collateral=idle_eval,
         rebalance=rebalance,
@@ -1425,6 +1804,19 @@ def evaluate_live_block(
         rust_parity_mismatches=rust_mismatch_count,
         rust_max_latency_us=rust_max_latency_us,
         rust_total_latency_us=rust_total_latency_us,
+        size_aware_pricing=size_aware_pricing,
+        probe_size_reth_wei=checked_probe_size,
+        marginal_best_dex_venue=marginal_venue,
+        marginal_best_dex_effective_cost_wad=marginal_cost,
+        marginal_spread_bps=marginal_spread,
+        depth_best_dex_venue=depth_venue,
+        depth_best_dex_effective_cost_wad=depth_cost,
+        depth_best_dex_liquidity=depth_liquidity,
+        depth_spread_bps=depth_spread,
+        depth_price_impact_bps=depth_impact,
+        depth_all_venues_cross_tick=depth_all_cross,
+        depth_venue_overrode_marginal=depth_overrode_marginal,
+        venue_size_ladder=venue_size_ladder,
     )
 
 
@@ -1468,6 +1860,11 @@ def summarize_shadow_evaluations(
     rust_parity_mismatches = 0
     rust_max_latency_us: int | None = None
     rust_total_latency_us = 0
+    depth_venue_override_count = 0
+    burn_depth_venue_override_count = 0
+    blocks_all_venues_cross_tick_at_probe = 0
+    marginal_venue_counts: dict[str, int] = {}
+    depth_venue_counts: dict[str, int] = {}
 
     for block_eval in evaluations:
         if not isinstance(block_eval, BlockShadowEvaluation):
@@ -1481,6 +1878,18 @@ def summarize_shadow_evaluations(
                 if rust_max_latency_us is None
                 else max(rust_max_latency_us, block_eval.rust_max_latency_us)
             )
+        if block_eval.depth_venue_overrode_marginal:
+            depth_venue_override_count += 1
+        if block_eval.depth_all_venues_cross_tick:
+            blocks_all_venues_cross_tick_at_probe += 1
+        if block_eval.marginal_best_dex_venue is not None:
+            marginal_venue_counts[block_eval.marginal_best_dex_venue] = (
+                marginal_venue_counts.get(block_eval.marginal_best_dex_venue, 0) + 1
+            )
+        if block_eval.depth_best_dex_venue is not None:
+            depth_venue_counts[block_eval.depth_best_dex_venue] = (
+                depth_venue_counts.get(block_eval.depth_best_dex_venue, 0) + 1
+            )
         if block_eval.idle_collateral is not None:
             idle_mode_counts[block_eval.idle_collateral.engine_mode.value] += 1
         for comp in block_eval.burn_comparisons:
@@ -1488,6 +1897,8 @@ def summarize_shadow_evaluations(
             mode_counts[comp.engine_mode.value] += 1
             if comp.virtual_fill_applied:
                 virtual_fills_applied += 1
+            if comp.depth_overrode_marginal:
+                burn_depth_venue_override_count += 1
             is_tracked = comp.actual_burner == tracked
             if is_tracked:
                 tracked_wins += 1
@@ -1562,6 +1973,20 @@ def summarize_shadow_evaluations(
             rust_total_latency_us // rust_kernel_evaluated_count
             if rust_kernel_evaluated_count > 0
             else None
+        ),
+        "depth_venue_override_count": depth_venue_override_count,
+        "burn_depth_venue_override_count": burn_depth_venue_override_count,
+        "blocks_all_venues_cross_tick_at_probe": blocks_all_venues_cross_tick_at_probe,
+        "marginal_venue_counts": dict(sorted(marginal_venue_counts.items())),
+        "depth_venue_counts": dict(sorted(depth_venue_counts.items())),
+        "latest_marginal_best_dex_venue": (
+            evaluations[-1].marginal_best_dex_venue if evaluations else None
+        ),
+        "latest_depth_best_dex_venue": (
+            evaluations[-1].depth_best_dex_venue if evaluations else None
+        ),
+        "latest_probe_size_reth_wei": (
+            str(evaluations[-1].probe_size_reth_wei) if evaluations else None
         ),
         "shadow_only_disclaimer": SHADOW_ONLY_DISCLAIMER,
     }
