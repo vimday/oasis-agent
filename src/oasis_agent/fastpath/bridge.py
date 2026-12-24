@@ -142,6 +142,28 @@ _CL_DEPTH_QUOTE_BOOL_KEYS: Final[tuple[str, ...]] = (
     "executable_in_active_tick",
     "crosses_active_tick",
 )
+_CL_SPLIT_PROTOCOLS: Final[frozenset[str]] = frozenset({"ekubo", "univ4", "univ3"})
+_CL_SPLIT_LEG_INT_STR_KEYS: Final[tuple[str, ...]] = (
+    "reth_out_wei",
+    "eth_in_wei",
+    "effective_cost_wad",
+    "marginal_gas_wei",
+)
+_CL_SPLIT_PLAN_INT_STR_KEYS: Final[tuple[str, ...]] = (
+    "total_reth_out_wei",
+    "total_extra_gas_wei",
+    "savings_vs_best_single_wei",
+)
+_CL_SPLIT_PLAN_OPT_INT_STR_KEYS: Final[tuple[str, ...]] = (
+    "total_eth_in_wei",
+    "total_all_in_cost_wei",
+    "effective_cost_wad",
+    "best_single_all_in_cost_wei",
+)
+_CL_SPLIT_PLAN_BOOL_KEYS: Final[tuple[str, ...]] = (
+    "is_split",
+    "feasible",
+)
 
 
 def parse_int_str(value: object, name: str) -> int:
@@ -411,6 +433,92 @@ def _decode_cl_depth_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _decode_cl_split_leg(raw: object, prefix: str) -> dict[str, Any]:
+    """Decode and strictly validate one `VenueSplitLeg` payload from Rust FFI."""
+    if not isinstance(raw, Mapping):
+        raise FastpathCallError(f"cl_split FFI response {prefix} must be a JSON object")
+
+    venue = raw.get("venue")
+    if not isinstance(venue, str) or not venue:
+        raise FastpathCallError(f"cl_split FFI response {prefix}.venue must be a non-empty string")
+    protocol = raw.get("protocol")
+    if not isinstance(protocol, str) or protocol not in _CL_SPLIT_PROTOCOLS:
+        raise FastpathCallError(
+            f"cl_split FFI response {prefix}.protocol must be ekubo, univ4, or univ3"
+        )
+
+    decoded: dict[str, Any] = {
+        "venue": venue,
+        "protocol": protocol,
+        "ticks_crossed": _require_strict_int_field(raw, "ticks_crossed", prefix, non_negative=True),
+    }
+    for key in _CL_SPLIT_LEG_INT_STR_KEYS:
+        decoded[key] = parse_int_str(raw.get(key), f"{prefix}.{key}")
+    return decoded
+
+
+def _decode_cl_split_plan(raw: object, idx: int) -> dict[str, Any]:
+    """Decode and strictly validate one `MultiVenueSplitPlan` entry from Rust FFI."""
+    prefix = f"ladder[{idx}]"
+    if not isinstance(raw, Mapping):
+        raise FastpathCallError(f"cl_split FFI response {prefix} must be a JSON object")
+    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+        raise FastpathCallError(f"cl_split FFI response {prefix} violated fail-closed safety flags")
+
+    best_single_venue = raw.get("best_single_venue")
+    if best_single_venue is not None and (
+        not isinstance(best_single_venue, str) or not best_single_venue
+    ):
+        raise FastpathCallError(
+            f"cl_split FFI response {prefix}.best_single_venue must be a non-empty string or null"
+        )
+
+    raw_legs = raw.get("legs")
+    if not isinstance(raw_legs, list):
+        raise FastpathCallError(f"cl_split FFI response {prefix}.legs must be a list")
+
+    raw_spread = raw.get("spread_bps")
+    decoded: dict[str, Any] = {
+        "spread_bps": (
+            None if raw_spread is None else _require_strict_int_field(raw, "spread_bps", prefix)
+        ),
+        "legs": [
+            _decode_cl_split_leg(leg, f"{prefix}.legs[{leg_idx}]")
+            for leg_idx, leg in enumerate(raw_legs)
+        ],
+        "best_single_venue": best_single_venue,
+        "reasons": _parse_str_list(raw.get("reasons"), f"{prefix}.reasons"),
+        "execution_eligible": False,
+        "release_permitted": False,
+    }
+    for key in _CL_SPLIT_PLAN_INT_STR_KEYS:
+        decoded[key] = parse_int_str(raw.get(key), f"{prefix}.{key}")
+    for key in _CL_SPLIT_PLAN_OPT_INT_STR_KEYS:
+        opt_val = raw.get(key)
+        decoded[key] = None if opt_val is None else parse_int_str(opt_val, f"{prefix}.{key}")
+    for key in _CL_SPLIT_PLAN_BOOL_KEYS:
+        decoded[key] = _require_strict_bool_field(raw, key, prefix)
+    return decoded
+
+
+def _decode_cl_split_result(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate an `oasis_optimize_cl_split_json` result payload."""
+    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+        raise FastpathCallError(
+            "cl_split FFI response violated fail-closed execution_eligible/release_permitted"
+        )
+    raw_ladder = raw.get("ladder")
+    if not isinstance(raw_ladder, list):
+        raise FastpathCallError("cl_split FFI response missing ladder list")
+    return {
+        "exchange_rate_wad": parse_int_str(raw.get("exchange_rate_wad"), "exchange_rate_wad"),
+        "base_fee_wei": parse_int_str(raw.get("base_fee_wei"), "base_fee_wei"),
+        "ladder": [_decode_cl_split_plan(entry, idx) for idx, entry in enumerate(raw_ladder)],
+        "execution_eligible": False,
+        "release_permitted": False,
+    }
+
+
 class FastpathBridge:
     """Thread-safe ctypes JSON FFI bridge to the Rust `oasis_core` shared library."""
 
@@ -446,11 +554,17 @@ class FastpathBridge:
             eval_cl_depth_fn.argtypes = [ctypes.c_char_p]
             eval_cl_depth_fn.restype = ctypes.c_void_p
 
+        optimize_cl_split_fn = getattr(cdll, "oasis_optimize_cl_split_json", None)
+        if optimize_cl_split_fn is not None:
+            optimize_cl_split_fn.argtypes = [ctypes.c_char_p]
+            optimize_cl_split_fn.restype = ctypes.c_void_p
+
         self._cdll = cdll
         self._eval_fn = eval_fn
         self._free_fn = free_fn
         self._eval_reth_burn_fn = eval_reth_burn_fn
         self._eval_cl_depth_fn = eval_cl_depth_fn
+        self._optimize_cl_split_fn = optimize_cl_split_fn
         self._v4_bitmap_steps_confirmed = False
         self._legacy_bitmap_steps_confirmed = False
 
@@ -734,3 +848,49 @@ class FastpathBridge:
         if not isinstance(result, dict):
             raise FastpathCallError("CL depth FFI response result must be a JSON object")
         return _decode_cl_depth_result(result)
+
+    def optimize_cl_split(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Evaluate a multi-tick CL gas-aware split ladder via `oasis_optimize_cl_split_json`."""
+        if self._optimize_cl_split_fn is None:
+            raise FastpathCallError(
+                f"native library {self._lib_path} lacks oasis_optimize_cl_split_json export"
+            )
+        if not isinstance(request, Mapping):
+            raise TypeError("request must be a mapping")
+
+        sanitized = _sanitize_cl_depth_value(request, "request")
+        try:
+            encoded = json.dumps(sanitized, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid CL split FFI request payload: {exc}") from exc
+        if b"\x00" in encoded:
+            raise FastpathCallError("CL split FFI request payload contains interior NUL byte")
+
+        ptr: int | None = self._optimize_cl_split_fn(encoded)
+        if not ptr:
+            raise FastpathCallError("oasis_optimize_cl_split_json returned null pointer")
+
+        try:
+            raw_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+        finally:
+            self._free_fn(ptr)
+
+        if raw_bytes is None:
+            raise FastpathCallError("oasis_optimize_cl_split_json returned empty C string")
+
+        try:
+            decoded: object = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise FastpathCallError(
+                f"invalid JSON from oasis_optimize_cl_split_json: {exc}"
+            ) from exc
+
+        if not isinstance(decoded, dict):
+            raise FastpathCallError("CL split FFI response must be a JSON object")
+        if decoded.get("ok") is not True:
+            raise FastpathCallError(str(decoded.get("error", "unknown CL split fastpath error")))
+
+        result = decoded.get("result")
+        if not isinstance(result, dict):
+            raise FastpathCallError("CL split FFI response result must be a JSON object")
+        return _decode_cl_split_result(result)

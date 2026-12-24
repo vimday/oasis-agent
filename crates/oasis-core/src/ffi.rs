@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::aleph_shm::{AlephShmReader, SyntheticBboUpdate, write_synthetic_shm_v12};
 use crate::audit_ring::{AuditHeaderSnapshot, OasisAuditRing};
 use crate::cl_depth::{ClDepthRequest, build_venue_size_ladder};
+use crate::cl_multitick::{ClSplitLadderRequest, build_multivenue_split_ladder};
 use crate::graph_arb::{
     BatchRouteInput, BatchSimulationReport, ComboOptimizeOptions, ComboOptimizeReport,
     CycleCandidate, CycleScanReport, CycleScanRequest, PoolGraph, PoolState, ScanCyclesOptions,
@@ -48,6 +49,7 @@ static GRAPH_SESSION_BUILD_ID: LazyLock<String> = LazyLock::new(|| {
         include_bytes!("aleph_shm.rs"),
         include_bytes!("audit_ring.rs"),
         include_bytes!("cl_depth.rs"),
+        include_bytes!("cl_multitick.rs"),
         include_bytes!("ffi.rs"),
         include_bytes!("graph_arb.rs"),
         include_bytes!("lib.rs"),
@@ -1025,13 +1027,53 @@ pub unsafe extern "C" fn oasis_evaluate_cl_depth_json(request_json: *const c_cha
     }
 }
 
+fn optimize_cl_split_json_inner(raw: &str) -> anyhow::Result<String> {
+    let req: ClSplitLadderRequest = serde_json::from_str(raw)?;
+    let report = build_multivenue_split_ladder(&req)?;
+    serialize_ok(report)
+}
+
+/// Evaluate a multi-tick concentrated-liquidity gas-aware cross-venue split-order ladder
+/// from a NUL-terminated UTF-8 JSON string.
+/// Callers must free the returned pointer with `oasis_core_free_str`.
+///
+/// # Safety
+/// `request_json` must either be null or point to a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oasis_optimize_cl_split_json(request_json: *const c_char) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if request_json.is_null() {
+            return serialize_err("invalid_input: null request_json");
+        }
+        // SAFETY: Caller guarantees `request_json` points to a valid NUL-terminated C string.
+        let cstr = unsafe { std::ffi::CStr::from_ptr(request_json) };
+        let bytes = cstr.to_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_FFI_JSON_BYTES {
+            return serialize_err("invalid_input: empty or oversized buffer");
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => match optimize_cl_split_json_inner(text) {
+                Ok(json_out) => json_out,
+                Err(err) => serialize_err(&err.to_string()),
+            },
+            Err(err) => serialize_err(&format!("invalid_utf8: {err}")),
+        }
+    }));
+
+    match outcome {
+        Ok(json_out) => into_c_string_ptr(json_out),
+        Err(_) => into_c_string_ptr(String::from(r#"{"ok":false,"error":"internal_panic"}"#)),
+    }
+}
+
 /// Free a string previously returned by `oasis_core_eval_json`,
-/// `oasis_evaluate_reth_burn_json`, or `oasis_evaluate_cl_depth_json`.
+/// `oasis_evaluate_reth_burn_json`, `oasis_evaluate_cl_depth_json`,
+/// or `oasis_optimize_cl_split_json`.
 ///
 /// # Safety
 /// `ptr` must either be null or a pointer previously returned by `oasis_core_eval_json`,
-/// `oasis_evaluate_reth_burn_json`, or `oasis_evaluate_cl_depth_json` that has not already
-/// been freed.
+/// `oasis_evaluate_reth_burn_json`, `oasis_evaluate_cl_depth_json`,
+/// or `oasis_optimize_cl_split_json` that has not already been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oasis_core_free_str(ptr: *mut c_char) {
     if ptr.is_null() {
@@ -1537,5 +1579,114 @@ mod tests {
         assert_eq!(ladder[0]["selected_venue"], "univ4_eth_reth_c1acf514");
         assert_eq!(ladder[0]["executable_venues_count"], 2);
         assert_eq!(ladder[1]["executable_venues_count"], 1);
+    }
+
+    #[test]
+    fn ffi_optimize_cl_split_json_roundtrip_and_fail_closed() {
+        let null_ptr = unsafe { oasis_optimize_cl_split_json(std::ptr::null()) };
+        let null_resp: Value = serde_json::from_str(&read_and_free(null_ptr)).unwrap();
+        assert_eq!(null_resp["ok"], false);
+
+        let empty = CString::new("").unwrap();
+        let empty_ptr = unsafe { oasis_optimize_cl_split_json(empty.as_ptr()) };
+        let empty_resp: Value = serde_json::from_str(&read_and_free(empty_ptr)).unwrap();
+        assert_eq!(empty_resp["ok"], false);
+
+        let float_req = CString::new(
+            r#"{"exchange_rate_wad":1.5,"base_fee_wei":"1","pools":[],"probe_sizes_reth_wei":["1"]}"#,
+        )
+        .unwrap();
+        let float_ptr = unsafe { oasis_optimize_cl_split_json(float_req.as_ptr()) };
+        let float_resp: Value = serde_json::from_str(&read_and_free(float_ptr)).unwrap();
+        assert_eq!(float_resp["ok"], false);
+
+        let unknown_req = CString::new(
+            r#"{"exchange_rate_wad":"1178355175113986108","base_fee_wei":"77582936","pools":[],"rogue":true}"#,
+        )
+        .unwrap();
+        let unknown_ptr = unsafe { oasis_optimize_cl_split_json(unknown_req.as_ptr()) };
+        let unknown_resp: Value = serde_json::from_str(&read_and_free(unknown_ptr)).unwrap();
+        assert_eq!(unknown_resp["ok"], false);
+        assert!(
+            unknown_resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown field")
+        );
+
+        let valid_req = CString::new(
+            serde_json::to_string(&json!({
+                "exchange_rate_wad": "1178355175113986108",
+                "base_fee_wei": "77582936",
+                "pools": [
+                    {
+                        "venue": "univ3_100",
+                        "usable": true,
+                        "orientation": "reth_weth",
+                        "tick": 1556,
+                        "tick_spacing": 1,
+                        "liquidity": "32424063113306559001106",
+                        "sqrt_price_x96": "85637899232427994812340728318",
+                        "fee_pips": 100
+                    },
+                    {
+                        "venue": "univ3_500",
+                        "usable": true,
+                        "orientation": "reth_weth",
+                        "tick": 1531,
+                        "tick_spacing": 10,
+                        "liquidity": "37547080933288728225",
+                        "sqrt_price_x96": "85531887928628282335259110219",
+                        "fee_pips": 500
+                    },
+                    {
+                        "venue": "univ4_eth_reth_c1acf514",
+                        "usable": true,
+                        "orientation": "eth_reth",
+                        "tick": -1323,
+                        "tick_spacing": 205,
+                        "liquidity": "3644117579514972831030",
+                        "sqrt_price_x96": "74158673277967533755567048507",
+                        "fee_pips": 20500
+                    },
+                    {
+                        "venue": "univ4_eth_reth_e8cd99d0",
+                        "usable": true,
+                        "orientation": "eth_reth",
+                        "tick": -1533,
+                        "tick_spacing": 10,
+                        "liquidity": "31192864407995508831",
+                        "sqrt_price_x96": "73384767977960210892943286471",
+                        "fee_pips": 500
+                    },
+                    {
+                        "venue": "ekubo_eth_reth_964a1828",
+                        "usable": true,
+                        "orientation": "eth_reth",
+                        "tick": -153467,
+                        "tick_spacing": 1000,
+                        "liquidity": "3312280389726018400965",
+                        "fixed_sqrt_ratio_x128": "315147980928863361557753503771493662720",
+                        "fee_u64": "9223372036854775"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let valid_ptr = unsafe { oasis_optimize_cl_split_json(valid_req.as_ptr()) };
+        let valid_resp: Value = serde_json::from_str(&read_and_free(valid_ptr)).unwrap();
+        assert_eq!(valid_resp["ok"], true, "{valid_resp}");
+        assert_eq!(valid_resp["result"]["execution_eligible"], false);
+        assert_eq!(valid_resp["result"]["release_permitted"], false);
+        let ladder = valid_resp["result"]["ladder"].as_array().unwrap();
+        assert_eq!(ladder.len(), 5);
+        assert_eq!(ladder[2]["is_split"], true);
+        assert_eq!(ladder[2]["savings_vs_best_single_wei"], "9123289213506");
+        assert_eq!(ladder[3]["is_split"], true);
+        assert_eq!(ladder[3]["savings_vs_best_single_wei"], "1373810844820164");
+        assert_eq!(ladder[4]["feasible"], true);
+        assert_eq!(ladder[4]["is_split"], true);
+        assert_eq!(ladder[4]["best_single_venue"], Value::Null);
     }
 }
