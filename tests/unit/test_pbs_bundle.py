@@ -25,6 +25,7 @@ from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_PBS_BUILDERS_BY_NAME,
     FORBIDDEN_SUBMISSION_METHODS,
     SPLIT_EXECUTOR_MODE,
+    TRI_SPLIT_EXECUTOR_MODE,
     BuilderProbeResult,
     BundleSimulationResult,
     PbsBuilderEndpoint,
@@ -49,9 +50,12 @@ from scripts.run_pbs_bundle_fork_drill import (
     EKUBO_ETH_RETH_POOL_ID,
     ROCKET_TOKEN_RETH_ADDRESS,
     TOKENS_BURNED_TOPIC0,
+    UNIV3_100_POOL_ADDRESS,
+    UNIV3_SWAP_TOPIC0,
     UNIV4_ETH_RETH_POOL_ID,
     UNIV4_POOL_MANAGER_ADDRESS,
     UNIV4_SWAP_TOPIC0,
+    WETH_ADDRESS,
     _build_atomic_contract_fn,
     _encode_calldata,
     assemble_drill_report,
@@ -61,6 +65,7 @@ from scripts.run_pbs_bundle_fork_drill import (
     extract_all_tokens_burned_events,
     extract_ekubo_swap_event,
     extract_tokens_burned_event,
+    extract_univ3_swap_event,
     extract_univ4_swap_event,
     filter_optimal_access_list,
     load_atomic_executor_artifact,
@@ -151,6 +156,22 @@ def _has_local_anvil_and_atomic_artifacts(artifacts_dir: Path = Path("contracts/
         return False
     try:
         load_atomic_executor_artifact(artifacts_dir)
+    except FileNotFoundError, ValueError:
+        return False
+    return True
+
+
+def _has_local_anvil_and_tri_split_artifacts(artifacts_dir: Path = Path("contracts/out")) -> bool:
+    if not _has_local_anvil_and_atomic_artifacts(artifacts_dir):
+        return False
+    tri_required = (
+        artifacts_dir / "OasisAtomicRethBurnExecutor.t.sol/MockWETH9.json",
+        artifacts_dir / "OasisAtomicRethBurnExecutor.t.sol/MockUniswapV3Pool.json",
+    )
+    if not all(path.is_file() for path in tri_required):
+        return False
+    try:
+        load_atomic_executor_artifact(artifacts_dir, require_tri_split=True)
     except FileNotFoundError, ValueError:
         return False
     return True
@@ -1054,11 +1075,26 @@ def test_run_pbs_bundle_drill_on_w3_offline_local_cancun_anvil_e2e() -> None:
 def test_atomic_executor_mode_validation_and_reconciliation() -> None:
     """Verify dual-executor atomic zero-inventory, exact profit, and bribe policy guards."""
     assert (
-        frozenset({"inventory", "atomic_ekubo", "atomic_univ4", "atomic_split_ekubo_univ4"})
+        frozenset(
+            {
+                "inventory",
+                "atomic_ekubo",
+                "atomic_univ4",
+                "atomic_split_ekubo_univ4",
+                "atomic_tri_split",
+            }
+        )
         == ALLOWED_EXECUTOR_MODES
     )
     assert (
-        frozenset({"atomic_ekubo", "atomic_univ4", "atomic_split_ekubo_univ4"})
+        frozenset(
+            {
+                "atomic_ekubo",
+                "atomic_univ4",
+                "atomic_split_ekubo_univ4",
+                "atomic_tri_split",
+            }
+        )
         == ATOMIC_EXECUTOR_MODES
     )
 
@@ -2619,6 +2655,1073 @@ def test_run_pbs_bundle_drill_on_w3_offline_local_anvil_atomic_split_e2e() -> No
             ex["univ4_eth_owed_wei"]
         )
         assert int(ex["gross_profit_wei"]) > split_bribe
+        for proto in ("eth_callBundle", "mev_simBundle"):
+            payload = s1["simulation_payloads"][proto]
+            assert payload["raw_txs_redacted"] is True
+            assert len(payload["payload_sha256"]) == 64
+
+        s2 = report["scenarios"]["negative_control_a_bid_explosion"]
+        assert s2["validation"]["admitted"] is False
+        assert "fee_cap_exceeds_multiplier" in s2["validation"]["rejection_reasons"]
+        assert s2["executed_on_fork"] is False
+        assert s2["state_block_unchanged"] is True
+
+        s3 = report["scenarios"]["negative_control_b_zero_revert"]
+        assert s3["fault_injected"] == "impossible_min_net_eth_after_bribe"
+        assert s3["execution"]["status"] == 0
+        assert s3["execution"]["coinbase_diff_wei"] == "0"
+        assert s3["execution"]["executor_reth_unchanged"] is True
+        assert s3["execution"]["executor_eth_unchanged"] is True
+        assert s3["simulation_verdict"]["admitted"] is False
+        assert "tx_reverted" in s3["simulation_verdict"]["rejection_reasons"]
+
+        s4 = report["scenarios"]["negative_control_c_bribe_cap"]
+        assert s4["validation"]["admitted"] is False
+        assert "bribe_exceeds_cap" in s4["validation"]["rejection_reasons"]
+        assert s4["executed_on_fork"] is False
+        assert s4["blocked_before_simulation"] is True
+        assert s4["state_block_unchanged"] is True
+
+        _assert_no_floats(report)
+        body = {k: v for k, v in report.items() if k != "report_sha256"}
+        assert report["report_sha256"] == sha256_hex(canonical_json(body))
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# 3-venue nested Ekubo+UniV4+UniV3 tri-split executor (`atomic_tri_split`)
+# ---------------------------------------------------------------------------
+
+# Wave 15 Aleph Osaka Anvil block 26,701,700 20.0 rETH verified proof shape.
+_TRI_SPLIT_NEXT_BASE_FEE = 121_289_361
+_TRI_SPLIT_MAX_FEE = (_TRI_SPLIT_NEXT_BASE_FEE * 11_250) // 10_000
+_TRI_SPLIT_ETH_REDEEMED = 23_568_421_859_200_992_427
+_TRI_SPLIT_ETH_OWED = 23_476_853_345_008_147_883
+_TRI_SPLIT_GROSS = _TRI_SPLIT_ETH_REDEEMED - _TRI_SPLIT_ETH_OWED
+_TRI_SPLIT_EKUBO_RETH = 2_596_041_760_873_495_138
+_TRI_SPLIT_UNIV4_RETH = 5_084_749_900_694_520_684
+_TRI_SPLIT_UNIV3_RETH = 12_319_208_338_431_984_180
+_TRI_SPLIT_UNIV3_WETH_OWED = 14_464_216_787_606_925_099
+_TRI_SPLIT_BRIBE = 10_000_000_000_000_000
+_TRI_SPLIT_GAS_USED = 406_678
+_TRI_SPLIT_TX_GAS_FEE = _TRI_SPLIT_GAS_USED * _TRI_SPLIT_NEXT_BASE_FEE
+
+_TRI_SPLIT_FN_SIGNATURE = (
+    "executeAtomicBurnTriSplit((uint64,bytes32,uint96,int128,uint32,"
+    "(address,address,uint24,int24,address),int256,uint160,"
+    "address,uint128,uint160,uint256,uint256,uint256,uint256,address[]))"
+)
+_TRI_SPLIT_TUPLE_TYPE = (
+    "(uint64,bytes32,uint96,int128,uint32,(address,address,uint24,int24,address),"
+    "int256,uint160,address,uint128,uint160,uint256,uint256,uint256,uint256,address[])"
+)
+_TRI_SPLIT_FN_ABI: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "executeAtomicBurnTriSplit",
+        "stateMutability": "nonpayable",
+        "inputs": [
+            {
+                "name": "params",
+                "type": "tuple",
+                "components": [
+                    {"name": "deadline", "type": "uint64"},
+                    {"name": "ekuboPoolConfig", "type": "bytes32"},
+                    {"name": "ekuboSqrtRatioLimit", "type": "uint96"},
+                    {"name": "ekuboSwapAmount", "type": "int128"},
+                    {"name": "ekuboSkipAhead", "type": "uint32"},
+                    {
+                        "name": "uniV4PoolKey",
+                        "type": "tuple",
+                        "components": [
+                            {"name": "currency0", "type": "address"},
+                            {"name": "currency1", "type": "address"},
+                            {"name": "fee", "type": "uint24"},
+                            {"name": "tickSpacing", "type": "int24"},
+                            {"name": "hooks", "type": "address"},
+                        ],
+                    },
+                    {"name": "uniV4AmountSpecified", "type": "int256"},
+                    {"name": "uniV4SqrtPriceLimitX96", "type": "uint160"},
+                    {"name": "uniV3Pool", "type": "address"},
+                    {"name": "uniV3RethOut", "type": "uint128"},
+                    {"name": "uniV3SqrtPriceLimitX96", "type": "uint160"},
+                    {"name": "maxUniV3WethIn", "type": "uint256"},
+                    {"name": "minTotalRethOut", "type": "uint256"},
+                    {"name": "bribeWei", "type": "uint256"},
+                    {"name": "minNetEthAfterBribe", "type": "uint256"},
+                    {"name": "minipools", "type": "address[]"},
+                ],
+            }
+        ],
+        "outputs": [
+            {"name": "rethBurned", "type": "uint256"},
+            {"name": "ethOwed", "type": "uint256"},
+            {"name": "ethRedeemed", "type": "uint256"},
+            {"name": "netEthProfit", "type": "uint256"},
+        ],
+    }
+]
+
+
+def _tri_split_envelope(**overrides: Any) -> PbsBundleEnvelope:
+    params: dict[str, Any] = {
+        "executor_mode": "atomic_tri_split",
+        "target_block": 26_701_701,
+        "state_block_number": 26_701_700,
+        "expected_gross_wei": _TRI_SPLIT_GROSS,
+        "expected_bribe_wei": _TRI_SPLIT_BRIBE,
+        "max_fee_per_gas_wei": _TRI_SPLIT_MAX_FEE,
+    }
+    params.update(overrides)
+    return _sample_envelope(**params)
+
+
+def _tri_split_sim_fields(**overrides: Any) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "status": 1,
+        "reverting": False,
+        "coinbase_diff_wei": _TRI_SPLIT_BRIBE,
+        "gas_used": _TRI_SPLIT_GAS_USED,
+        "eth_received_wei": _TRI_SPLIT_GROSS,
+        "bribe_wei": _TRI_SPLIT_BRIBE,
+        "tx_gas_fee_wei": _TRI_SPLIT_TX_GAS_FEE,
+        "tx_hash": _SYNTHETIC_HASH_2,
+        "executor_eth_before_wei": 0,
+        "executor_reth_before_wei": 0,
+        "executor_eth_after_wei": _TRI_SPLIT_GROSS - _TRI_SPLIT_BRIBE,
+        "executor_reth_after_wei": 0,
+        "eth_redeemed_wei": _TRI_SPLIT_ETH_REDEEMED,
+        "eth_owed_wei": _TRI_SPLIT_ETH_OWED,
+        "gross_profit_wei": _TRI_SPLIT_GROSS,
+        "tokens_burned_event_count": 1,
+        "ekubo_reth_swapped_wei": _TRI_SPLIT_EKUBO_RETH,
+        "univ4_reth_swapped_wei": _TRI_SPLIT_UNIV4_RETH,
+        "ekubo_swap_event_verified": True,
+        "univ4_swap_event_verified": True,
+        "single_burn_verified": True,
+        "univ3_reth_swapped_wei": _TRI_SPLIT_UNIV3_RETH,
+        "univ3_weth_owed_wei": _TRI_SPLIT_UNIV3_WETH_OWED,
+        "univ3_swap_event_verified": True,
+        "tri_venue_swap_events_verified": True,
+    }
+    fields.update(overrides)
+    return fields
+
+
+def _reconcile_tri_split(**overrides: Any) -> tuple[str, ...]:
+    verdict = reconcile_bundle_simulation(
+        _tri_split_envelope(),
+        BundleSimulationResult(**_tri_split_sim_fields(**overrides)),
+        policy=PbsBundlePolicy(),
+        executor_mode="atomic_tri_split",
+    )
+    assert verdict.execution_eligible is False
+    assert verdict.release_permitted is False
+    return verdict.rejection_reasons
+
+
+def test_atomic_tri_split_executor_mode_constants_and_envelope_validation() -> None:
+    """Tri-split mode is atomic, preserves all 4 prior modes, and is gated pre-simulation."""
+    assert TRI_SPLIT_EXECUTOR_MODE == "atomic_tri_split"
+    assert TRI_SPLIT_EXECUTOR_MODE in ALLOWED_EXECUTOR_MODES
+    assert TRI_SPLIT_EXECUTOR_MODE in ATOMIC_EXECUTOR_MODES
+    assert {
+        "inventory",
+        "atomic_ekubo",
+        "atomic_univ4",
+        "atomic_split_ekubo_univ4",
+        "atomic_tri_split",
+    } == ALLOWED_EXECUTOR_MODES
+    assert "inventory" not in ATOMIC_EXECUTOR_MODES
+
+    policy = PbsBundlePolicy()
+    env = _tri_split_envelope()
+    assert env.executor_mode == "atomic_tri_split"
+    ok = validate_pbs_bundle_envelope(
+        env,
+        _TRI_SPLIT_NEXT_BASE_FEE,
+        policy,
+        executor_mode="atomic_tri_split",
+        executor_eth_before_wei=0,
+        executor_reth_before_wei=0,
+    )
+    assert ok.admitted is True
+    assert ok.rejection_reasons == ()
+    assert ok.max_allowed_bribe_wei == DEFAULT_MAX_BRIBE_WEI
+
+    # Zero-inventory start is enforced before simulation.
+    nonzero = validate_pbs_bundle_envelope(
+        env,
+        _TRI_SPLIT_NEXT_BASE_FEE,
+        policy,
+        executor_mode="atomic_tri_split",
+        executor_eth_before_wei=1,
+        executor_reth_before_wei=1,
+    )
+    assert nonzero.admitted is False
+    assert {"non_zero_atomic_eth_inventory", "non_zero_atomic_reth_inventory"}.issubset(
+        set(nonzero.rejection_reasons)
+    )
+
+    # Neg A: 10x fee-cap bid explosion guard.
+    exploded = validate_pbs_bundle_envelope(
+        _tri_split_envelope(max_fee_per_gas_wei=10 * _TRI_SPLIT_NEXT_BASE_FEE),
+        _TRI_SPLIT_NEXT_BASE_FEE,
+        policy,
+        executor_mode="atomic_tri_split",
+        executor_eth_before_wei=0,
+        executor_reth_before_wei=0,
+    )
+    assert exploded.admitted is False
+    assert "fee_cap_exceeds_multiplier" in exploded.rejection_reasons
+
+    # Neg C: excess bribe cap guard.
+    over_cap = validate_pbs_bundle_envelope(
+        _tri_split_envelope(expected_bribe_wei=policy.max_bribe_wei + 1),
+        _TRI_SPLIT_NEXT_BASE_FEE,
+        policy,
+        executor_mode="atomic_tri_split",
+        executor_eth_before_wei=0,
+        executor_reth_before_wei=0,
+    )
+    assert over_cap.admitted is False
+    assert "bribe_exceeds_cap" in over_cap.rejection_reasons
+
+    # Mode mismatch between envelope and caller fails closed both ways.
+    mismatch = validate_pbs_bundle_envelope(
+        env, _TRI_SPLIT_NEXT_BASE_FEE, policy, executor_mode="atomic_split_ekubo_univ4"
+    )
+    assert "executor_mode_mismatch" in mismatch.rejection_reasons
+    mismatch_rev = validate_pbs_bundle_envelope(
+        _split_envelope(),
+        _TRI_SPLIT_NEXT_BASE_FEE,
+        policy,
+        executor_mode="atomic_tri_split",
+    )
+    assert "executor_mode_mismatch" in mismatch_rev.rejection_reasons
+
+    # Authority invariants are structurally immutable.
+    with pytest.raises(ValueError, match="shadow_only"):
+        _tri_split_envelope(shadow_only=False)
+    with pytest.raises(ValueError, match="execution_eligible"):
+        _tri_split_envelope(execution_eligible=True)
+    with pytest.raises(ValueError, match="release_permitted"):
+        _tri_split_envelope(release_permitted=True)
+
+
+def test_atomic_tri_split_reconciliation_admitted_and_fail_closed_violations() -> None:
+    """Tri-split reconciliation admits a clean 3-venue single-burn run and rejects violations."""
+    sim = parse_bundle_simulation_result(json.dumps(_tri_split_sim_fields()))
+    assert sim.tokens_burned_event_count == 1
+    assert sim.single_burn_verified is True
+    assert sim.ekubo_swap_event_verified is True
+    assert sim.univ4_swap_event_verified is True
+    assert sim.univ3_swap_event_verified is True
+    assert sim.tri_venue_swap_events_verified is True
+    assert sim.ekubo_reth_swapped_wei == _TRI_SPLIT_EKUBO_RETH
+    assert sim.univ4_reth_swapped_wei == _TRI_SPLIT_UNIV4_RETH
+    assert sim.univ3_reth_swapped_wei == _TRI_SPLIT_UNIV3_RETH
+    assert sim.univ3_weth_owed_wei == _TRI_SPLIT_UNIV3_WETH_OWED
+
+    verdict = reconcile_bundle_simulation(
+        _tri_split_envelope(),
+        sim,
+        policy=PbsBundlePolicy(),
+        executor_mode="atomic_tri_split",
+    )
+    assert verdict.admitted is True
+    assert verdict.rejection_reasons == ()
+    assert verdict.coinbase_residual_wei == 0
+    expected_net = _TRI_SPLIT_GROSS - _TRI_SPLIT_BRIBE - _TRI_SPLIT_TX_GAS_FEE
+    assert verdict.net_profit_wei == expected_net
+    assert expected_net > 81_000_000_000_000_000
+    # Envelope mode alone (no explicit executor_mode) is honored too.
+    assert reconcile_bundle_simulation(_tri_split_envelope(), sim).admitted is True
+
+    # Single-burn violations (missing, None, >1, unverified).
+    assert "split_multiple_burns_detected" in _reconcile_tri_split(tokens_burned_event_count=2)
+    assert "split_burn_event_missing" in _reconcile_tri_split(tokens_burned_event_count=0)
+    assert "split_burn_event_missing" in _reconcile_tri_split(tokens_burned_event_count=None)
+    assert "split_single_burn_unverified" in _reconcile_tri_split(single_burn_verified=False)
+    assert "split_single_burn_unverified" in _reconcile_tri_split(single_burn_verified=None)
+
+    # All three venue Swap event violations (explicit False OR omitted None fail closed).
+    assert "split_ekubo_swap_event_unverified" in _reconcile_tri_split(
+        ekubo_swap_event_verified=False
+    )
+    assert "split_ekubo_swap_event_unverified" in _reconcile_tri_split(
+        ekubo_swap_event_verified=None
+    )
+    assert "split_univ4_swap_event_unverified" in _reconcile_tri_split(
+        univ4_swap_event_verified=False
+    )
+    assert "split_univ4_swap_event_unverified" in _reconcile_tri_split(
+        univ4_swap_event_verified=None
+    )
+    assert "tri_split_univ3_swap_event_unverified" in _reconcile_tri_split(
+        univ3_swap_event_verified=False
+    )
+    assert "tri_split_univ3_swap_event_unverified" in _reconcile_tri_split(
+        univ3_swap_event_verified=None
+    )
+    assert "tri_split_swap_events_unverified" in _reconcile_tri_split(
+        tri_venue_swap_events_verified=False
+    )
+    assert "tri_split_swap_events_unverified" in _reconcile_tri_split(
+        tri_venue_swap_events_verified=None
+    )
+
+    # Empty leg and UniV3 WETH owed sanity checks.
+    assert "split_ekubo_leg_empty" in _reconcile_tri_split(ekubo_reth_swapped_wei=0)
+    assert "split_ekubo_leg_empty" in _reconcile_tri_split(ekubo_reth_swapped_wei=None)
+    assert "split_univ4_leg_empty" in _reconcile_tri_split(univ4_reth_swapped_wei=0)
+    assert "split_univ4_leg_empty" in _reconcile_tri_split(univ4_reth_swapped_wei=None)
+    assert "tri_split_univ3_leg_empty" in _reconcile_tri_split(univ3_reth_swapped_wei=0)
+    assert "tri_split_univ3_leg_empty" in _reconcile_tri_split(univ3_reth_swapped_wei=None)
+    assert "tri_split_univ3_weth_owed_non_positive" in _reconcile_tri_split(univ3_weth_owed_wei=0)
+    assert "tri_split_univ3_weth_exceeds_total_owed" in _reconcile_tri_split(
+        univ3_weth_owed_wei=_TRI_SPLIT_ETH_OWED + 1
+    )
+
+    # Non-zero residuals and starting inventory fail closed.
+    reth_residual = _reconcile_tri_split(executor_reth_after_wei=1)
+    assert {"non_zero_atomic_reth_residual", "split_non_zero_reth_residual"}.issubset(reth_residual)
+    inv_start = _reconcile_tri_split(executor_eth_before_wei=1)
+    assert {"non_zero_atomic_eth_inventory", "split_non_zero_inventory_start"}.issubset(inv_start)
+    reth_start = _reconcile_tri_split(executor_reth_before_wei=1)
+    assert {"non_zero_atomic_reth_inventory", "split_non_zero_inventory_start"}.issubset(reth_start)
+    assert "coinbase_diff_mismatch" in _reconcile_tri_split(coinbase_diff_wei=_TRI_SPLIT_BRIBE + 1)
+    assert "atomic_executor_eth_residual" in _reconcile_tri_split(
+        executor_eth_after_wei=_TRI_SPLIT_GROSS - _TRI_SPLIT_BRIBE + 1
+    )
+
+    # Revert: zero-revert gate rejects with tx_reverted; tri-split event checks are skipped.
+    reverted = _reconcile_tri_split(
+        status=0,
+        reverting=True,
+        coinbase_diff_wei=0,
+        eth_received_wei=0,
+        bribe_wei=0,
+        executor_eth_after_wei=0,
+        eth_redeemed_wei=0,
+        eth_owed_wei=0,
+        gross_profit_wei=0,
+        tokens_burned_event_count=0,
+        ekubo_reth_swapped_wei=0,
+        univ4_reth_swapped_wei=0,
+        univ3_reth_swapped_wei=0,
+        univ3_weth_owed_wei=0,
+        ekubo_swap_event_verified=False,
+        univ4_swap_event_verified=False,
+        univ3_swap_event_verified=False,
+        tri_venue_swap_events_verified=False,
+        single_burn_verified=False,
+    )
+    assert "tx_reverted" in reverted
+    assert "bundle_reverting" in reverted
+    assert not any(reason.startswith(("split_", "tri_split_")) for reason in reverted)
+
+    # Excess bribe: post-simulation cap & mismatch guards.
+    v_over = reconcile_bundle_simulation(
+        _tri_split_envelope(),
+        BundleSimulationResult(**_tri_split_sim_fields()),
+        policy=PbsBundlePolicy(max_bribe_wei=_TRI_SPLIT_BRIBE - 1),
+        executor_mode="atomic_tri_split",
+    )
+    assert v_over.admitted is False
+    assert "bribe_exceeds_cap" in v_over.rejection_reasons
+    excess_cap = DEFAULT_MAX_BRIBE_WEI + 1
+    excess = _reconcile_tri_split(
+        bribe_wei=excess_cap,
+        coinbase_diff_wei=excess_cap,
+        executor_eth_after_wei=_TRI_SPLIT_GROSS - excess_cap,
+    )
+    assert "bribe_exceeds_cap" in excess
+    assert "bribe_mismatch" in excess
+
+    # Tri-split-only fields leaking into ANY non-tri-split mode fail closed cleanly.
+    for other_mode in ("inventory", "atomic_ekubo", "atomic_univ4", "atomic_split_ekubo_univ4"):
+        leak_fields = (
+            _split_sim_fields(univ3_swap_event_verified=True)
+            if other_mode == "atomic_split_ekubo_univ4"
+            else _tri_split_sim_fields()
+        )
+        leak = reconcile_bundle_simulation(
+            _tri_split_envelope(executor_mode=other_mode),
+            BundleSimulationResult(**leak_fields),
+            policy=PbsBundlePolicy(),
+            executor_mode=other_mode,
+        )
+        assert leak.admitted is False, other_mode
+        assert "tri_split_fields_unexpected" in leak.rejection_reasons, other_mode
+
+    # Strict typing: bool ints, int/str bools, negative ints, floats, and unknown keys fail.
+    with pytest.raises(TypeError, match="univ3_reth_swapped_wei"):
+        BundleSimulationResult(**_tri_split_sim_fields(univ3_reth_swapped_wei=True))
+    with pytest.raises(TypeError, match="univ3_weth_owed_wei"):
+        BundleSimulationResult(**_tri_split_sim_fields(univ3_weth_owed_wei=False))
+    with pytest.raises(TypeError, match="univ3_swap_event_verified"):
+        BundleSimulationResult(**_tri_split_sim_fields(univ3_swap_event_verified=1))
+    with pytest.raises(TypeError, match="tri_venue_swap_events_verified"):
+        BundleSimulationResult(**_tri_split_sim_fields(tri_venue_swap_events_verified="true"))
+    with pytest.raises(ValueError, match="univ3_reth_swapped_wei"):
+        BundleSimulationResult(**_tri_split_sim_fields(univ3_reth_swapped_wei=-1))
+    with pytest.raises(ValueError, match="univ3_weth_owed_wei"):
+        BundleSimulationResult(**_tri_split_sim_fields(univ3_weth_owed_wei=-1))
+    float_json = json.dumps(_tri_split_sim_fields()).replace(
+        f'"univ3_reth_swapped_wei": {_TRI_SPLIT_UNIV3_RETH}', '"univ3_reth_swapped_wei": 1.25'
+    )
+    with pytest.raises(ValueError):
+        parse_bundle_simulation_result(float_json)
+    with pytest.raises(ValueError, match="unknown simulation result keys"):
+        parse_bundle_simulation_result({**_tri_split_sim_fields(), "univ3_fee": 100})
+
+
+def test_atomic_tri_split_calldata_encoding_matches_canonical_abi() -> None:
+    """`_build_atomic_contract_fn` encodes `TriSplitParams` exactly per Solidity ABI."""
+    parser = build_arg_parser()
+    tri_args = parser.parse_args(["--executor", "atomic_tri_split", "--out", "tri.json"])
+    pool_config_bytes = parse_pool_config(tri_args.pool_config)
+    sqrt_ratio_limit = parse_sqrt_ratio_limit(tri_args.sqrt_ratio_limit)
+    univ4_sqrt_limit = parse_sqrt_price_limit_x96(tri_args.univ4_sqrt_price_limit_x96)
+    univ3_sqrt_limit = parse_sqrt_price_limit_x96(
+        tri_args.univ3_sqrt_price_limit_x96, name="univ3_sqrt_price_limit_x96"
+    )
+    executor_cs = Web3.to_checksum_address("0x" + "33" * 20)
+    reth_cs = Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS)
+    univ3_pool_cs = Web3.to_checksum_address(tri_args.univ3_pool)
+    weth_cs = Web3.to_checksum_address(tri_args.weth_address)
+    minipool_cs = Web3.to_checksum_address("0x" + "44" * 20)
+    w3 = Web3(Web3.HTTPProvider("http://127.0.0.1:9"))
+    contract = w3.eth.contract(address=executor_cs, abi=_TRI_SPLIT_FN_ABI)
+
+    fn = _build_atomic_contract_fn(
+        contract,
+        executor_mode="atomic_tri_split",
+        deadline=1_760_000_600,
+        reth_cs=reth_cs,
+        checksum_minipools=[minipool_cs],
+        bribe_wei=_TRI_SPLIT_BRIBE,
+        min_reth_out_wei=1,
+        min_net_eth_wei=1,
+        pool_config_bytes=pool_config_bytes,
+        sqrt_ratio_limit=sqrt_ratio_limit,
+        eth_swap_in_wei=tri_args.eth_swap_in_wei,
+        skip_ahead=0,
+        univ4_fee=tri_args.univ4_fee,
+        univ4_tick_spacing=tri_args.univ4_tick_spacing,
+        univ4_amount_specified=tri_args.univ4_amount_specified,
+        univ4_sqrt_price_limit_x96=univ4_sqrt_limit,
+        univ3_pool_cs=univ3_pool_cs,
+        univ3_reth_out_wei=tri_args.univ3_reth_out_wei,
+        univ3_sqrt_price_limit_x96=univ3_sqrt_limit,
+        max_univ3_weth_in_wei=tri_args.max_univ3_weth_in_wei,
+    )
+    calldata = _encode_calldata(fn)
+    zero = "0x" + "00" * 20
+    expected_args = encode(
+        [_TRI_SPLIT_TUPLE_TYPE],
+        [
+            (
+                1_760_000_600,
+                pool_config_bytes,
+                sqrt_ratio_limit,
+                3_045_300_235_002_381_235,
+                0,
+                (zero, reth_cs, 20_500, 205, zero),
+                5_084_749_900_694_520_684,
+                univ4_sqrt_limit,
+                univ3_pool_cs,
+                12_319_208_338_431_984_180,
+                univ3_sqrt_limit,
+                14_600_000_000_000_000_000,
+                1,
+                _TRI_SPLIT_BRIBE,
+                1,
+                [minipool_cs],
+            )
+        ],
+    )
+    selector = keccak(_TRI_SPLIT_FN_SIGNATURE.encode("ascii"))[:4]
+    assert calldata == "0x" + (selector + expected_args).hex()
+
+    # Impossible minNetEthAfterBribe (Neg B) changes ONLY the minNetEthAfterBribe word.
+    neg_b_fn = _build_atomic_contract_fn(
+        contract,
+        executor_mode="atomic_tri_split",
+        deadline=1_760_000_600,
+        reth_cs=reth_cs,
+        checksum_minipools=[minipool_cs],
+        bribe_wei=_TRI_SPLIT_BRIBE,
+        min_reth_out_wei=1,
+        min_net_eth_wei=_TRI_SPLIT_GROSS + 10**18,
+        pool_config_bytes=pool_config_bytes,
+        sqrt_ratio_limit=sqrt_ratio_limit,
+        eth_swap_in_wei=tri_args.eth_swap_in_wei,
+        skip_ahead=0,
+        univ4_fee=tri_args.univ4_fee,
+        univ4_tick_spacing=tri_args.univ4_tick_spacing,
+        univ4_amount_specified=tri_args.univ4_amount_specified,
+        univ4_sqrt_price_limit_x96=univ4_sqrt_limit,
+        univ3_pool_cs=univ3_pool_cs,
+        univ3_reth_out_wei=tri_args.univ3_reth_out_wei,
+        univ3_sqrt_price_limit_x96=univ3_sqrt_limit,
+        max_univ3_weth_in_wei=tri_args.max_univ3_weth_in_wei,
+    )
+    neg_b_bytes = bytes.fromhex(_encode_calldata(neg_b_fn)[2:])
+    base_bytes = bytes.fromhex(calldata[2:])
+    assert len(neg_b_bytes) == len(base_bytes)
+    diff_words = {
+        (idx - 4) // 32 for idx in range(4, len(base_bytes)) if base_bytes[idx] != neg_b_bytes[idx]
+    }
+    assert len(diff_words) == 1
+
+    # Selector and encoding must match compiled OasisAtomicRethBurnExecutor.json when present.
+    artifacts_dir = Path("contracts/out")
+    try:
+        abi, _bytecode = load_atomic_executor_artifact(artifacts_dir, require_tri_split=True)
+    except FileNotFoundError:
+        return
+    artifact_contract = w3.eth.contract(address=executor_cs, abi=abi)
+    artifact_fn = _build_atomic_contract_fn(
+        artifact_contract,
+        executor_mode="atomic_tri_split",
+        deadline=1_760_000_600,
+        reth_cs=reth_cs,
+        checksum_minipools=[minipool_cs],
+        bribe_wei=_TRI_SPLIT_BRIBE,
+        min_reth_out_wei=1,
+        min_net_eth_wei=1,
+        pool_config_bytes=pool_config_bytes,
+        sqrt_ratio_limit=sqrt_ratio_limit,
+        eth_swap_in_wei=tri_args.eth_swap_in_wei,
+        skip_ahead=0,
+        univ4_fee=tri_args.univ4_fee,
+        univ4_tick_spacing=tri_args.univ4_tick_spacing,
+        univ4_amount_specified=tri_args.univ4_amount_specified,
+        univ4_sqrt_price_limit_x96=univ4_sqrt_limit,
+        univ3_pool_cs=univ3_pool_cs,
+        univ3_reth_out_wei=tri_args.univ3_reth_out_wei,
+        univ3_sqrt_price_limit_x96=univ3_sqrt_limit,
+        max_univ3_weth_in_wei=tri_args.max_univ3_weth_in_wei,
+    )
+    assert _encode_calldata(artifact_fn) == calldata
+    approve_calldata = _encode_calldata(
+        artifact_contract.functions.setApprovedUniV3Pool(univ3_pool_cs, weth_cs)
+    )
+    approve_sel = keccak(b"setApprovedUniV3Pool(address,address)")[:4]
+    approve_expected = (
+        "0x" + (approve_sel + encode(["address", "address"], [univ3_pool_cs, weth_cs])).hex()
+    )
+    assert approve_calldata == approve_expected
+
+
+def test_atomic_tri_split_cli_defaults_flags_and_pre_anvil_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tri-split Wave 15 CLI defaults, overrides, and fail-closed pre-Anvil validation."""
+    parser = build_arg_parser()
+    args = parser.parse_args(["--executor", "atomic_tri_split", "--out", "tri.json"])
+    assert args.executor == "atomic_tri_split"
+    assert args.hardfork is None
+    assert resolve_hardfork(args.executor, args.hardfork) == "osaka"
+    assert args.fork_block == 26_701_700
+    assert args.minipools == ""
+    assert args.eth_swap_in_wei == 3_045_300_235_002_381_235
+    assert args.univ4_fee == 20_500
+    assert args.univ4_tick_spacing == 205
+    assert args.univ4_amount_specified == 5_084_749_900_694_520_684
+    assert args.univ4_sqrt_price_limit_x96 == "4295128740"
+    assert args.univ3_pool.lower() == UNIV3_100_POOL_ADDRESS.lower()
+    assert args.weth_address.lower() == WETH_ADDRESS.lower()
+    assert args.univ3_reth_out_wei == 12_319_208_338_431_984_180
+    assert args.max_univ3_weth_in_wei == 14_600_000_000_000_000_000
+    assert args.fund_reth_collateral_wei == 24_000_000_000_000_000_000
+    assert args.bribe_wei == 10_000_000_000_000_000
+    assert args.min_net_eth_wei == 1
+    assert args.min_reth_out_wei == 1
+
+    # Default bribe fits under the 0.05 ETH cap and 95% share cap, leaving ~0.0815 ETH net.
+    defaults = resolve_executor_defaults("atomic_tri_split")
+    assert defaults["hardfork"] == "osaka"
+    assert defaults["fork_block"] == 26_701_700
+    assert defaults["max_bribe_share_bps"] == DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS
+    bribe = int(defaults["bribe_wei"])
+    assert 0 < bribe <= DEFAULT_MAX_BRIBE_WEI
+    assert bribe * 10_000 <= _TRI_SPLIT_GROSS * DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS
+    assert _TRI_SPLIT_GROSS - bribe - _TRI_SPLIT_TX_GAS_FEE > 81_000_000_000_000_000
+
+    # Explicit overrides win over executor defaults (including explicit zeros and custom addresses).
+    custom_pool = "0x" + "33" * 20
+    custom_weth = "0x" + "44" * 20
+    explicit = parser.parse_args(
+        [
+            "--executor",
+            "atomic_tri_split",
+            "--hardfork",
+            "prague",
+            "--fork-block",
+            "26701999",
+            "--eth-swap-in-wei",
+            "500000000000000000",
+            "--univ4-amount-specified",
+            "-871200000000000000",
+            "--univ3-pool",
+            custom_pool,
+            "--weth-address",
+            custom_weth,
+            "--univ3-reth-out-wei",
+            "2000000000000000000",
+            "--univ3-sqrt-price-limit-x96",
+            "100000000000000000000000000000",
+            "--max-univ3-weth-in-wei",
+            "3000000000000000000",
+            "--fund-reth-collateral-wei",
+            "0",
+            "--bribe-wei",
+            "0",
+            "--out",
+            "tri_custom.json",
+        ]
+    )
+    assert explicit.hardfork == "prague"
+    assert explicit.fork_block == 26_701_999
+    assert explicit.eth_swap_in_wei == 500_000_000_000_000_000
+    assert explicit.univ4_amount_specified == -871_200_000_000_000_000
+    assert explicit.univ3_pool == custom_pool
+    assert explicit.weth_address == custom_weth
+    assert explicit.univ3_reth_out_wei == 2_000_000_000_000_000_000
+    assert explicit.univ3_sqrt_price_limit_x96 == "100000000000000000000000000000"
+    assert explicit.max_univ3_weth_in_wei == 3_000_000_000_000_000_000
+    assert explicit.fund_reth_collateral_wei == 0
+    assert explicit.bribe_wei == 0
+
+    validated = validate_drill_params(executor="atomic_tri_split")
+    assert validated["executor"] == "atomic_tri_split"
+    assert validated["hardfork"] == "osaka"
+    assert validated["fork_block"] == 26_701_700
+    assert validated["minipools"] == ()
+    assert validated["eth_swap_in_wei"] == 3_045_300_235_002_381_235
+    assert validated["univ4_amount_specified"] == 5_084_749_900_694_520_684
+    assert validated["univ3_pool"] == UNIV3_100_POOL_ADDRESS.lower()
+    assert validated["weth_address"] == WETH_ADDRESS.lower()
+    assert validated["univ3_reth_out_wei"] == 12_319_208_338_431_984_180
+    assert validated["max_univ3_weth_in_wei"] == 14_600_000_000_000_000_000
+    assert validated["fund_reth_collateral_wei"] == 24_000_000_000_000_000_000
+    assert validated["bribe_wei"] == 10_000_000_000_000_000
+    assert validated["policy"].max_bribe_wei == DEFAULT_MAX_BRIBE_WEI
+
+    # Artifact loader enforces tri-split functions when require_tri_split=True.
+    bad_art_dir = tmp_path / "bad_out"
+    bad_art_path = bad_art_dir / "OasisAtomicRethBurnExecutor.sol/OasisAtomicRethBurnExecutor.json"
+    bad_art_path.parent.mkdir(parents=True, exist_ok=True)
+    bad_art_path.write_text(
+        json.dumps(
+            {
+                "abi": [
+                    {"type": "function", "name": "executeAtomicBurnEkubo"},
+                    {"type": "function", "name": "executeAtomicBurnUniV4"},
+                    {"type": "function", "name": "locked_6416899205"},
+                    {"type": "function", "name": "unlockCallback"},
+                ],
+                "bytecode": {"object": "0x6000"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="executeAtomicBurnTriSplit"):
+        load_atomic_executor_artifact(bad_art_dir, require_tri_split=True)
+    with pytest.raises(ValueError, match="require_tri_split"):
+        load_atomic_executor_artifact(bad_art_dir, require_tri_split=1)  # type: ignore[arg-type]
+
+    # CRITICAL: invalid tri-split args raise BEFORE checking for local `anvil` / `docker`.
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    out = tmp_path / "tri.json"
+    tri = "atomic_tri_split"
+    zero = "0x" + "00" * 20
+    with pytest.raises(ValueError, match="univ3_pool"):
+        run_pbs_bundle_fork_drill(out_path=out, executor=tri, univ3_pool=zero)
+    with pytest.raises(ValueError, match="weth_address"):
+        run_pbs_bundle_fork_drill(out_path=out, executor=tri, weth_address=zero)
+    with pytest.raises(ValueError, match="univ3_reth_out_wei"):
+        run_pbs_bundle_fork_drill(out_path=out, executor=tri, univ3_reth_out_wei=0)
+    with pytest.raises(ValueError, match="univ3_reth_out_wei"):
+        run_pbs_bundle_fork_drill(out_path=out, executor=tri, univ3_reth_out_wei=(1 << 128))
+    with pytest.raises(ValueError, match="max_univ3_weth_in_wei"):
+        run_pbs_bundle_fork_drill(out_path=out, executor=tri, max_univ3_weth_in_wei=0)
+    with pytest.raises(ValueError, match="max_univ3_weth_in_wei"):
+        run_pbs_bundle_fork_drill(out_path=out, executor=tri, max_univ3_weth_in_wei=(1 << 128))
+    with pytest.raises(ValueError, match="univ3_sqrt_price_limit_x96"):
+        run_pbs_bundle_fork_drill(
+            out_path=out, executor=tri, univ3_sqrt_price_limit_x96="4295128739"
+        )
+    with pytest.raises(ValueError, match="eth_swap_in_wei"):
+        run_pbs_bundle_fork_drill(out_path=out, executor=tri, eth_swap_in_wei=0)
+    with pytest.raises(ValueError, match="univ4_amount_specified"):
+        run_pbs_bundle_fork_drill(out_path=out, executor=tri, univ4_amount_specified=0)
+    with pytest.raises(ValueError, match="fund_reth_collateral_wei"):
+        run_pbs_bundle_fork_drill(out_path=out, executor=tri, fund_reth_collateral_wei=-1)
+    with pytest.raises(ValueError, match="bribe_wei"):
+        run_pbs_bundle_fork_drill(out_path=out, executor=tri, bribe_wei=-1)
+    with pytest.raises(ValueError, match="rpc-budget-db"):
+        run_pbs_bundle_fork_drill(out_path=out, executor=tri, probe_builders=True)
+    assert not out.exists()
+
+
+def test_extract_univ3_swap_event_and_tri_split_report_gating() -> None:
+    """UniV3 Swap decoder strictly validates topics/ABI, and tri-split report gates all 3 legs."""
+    expected_topic0 = (
+        "0x" + keccak(b"Swap(address,address,int256,int256,uint160,uint128,int24)").hex()
+    )
+    assert expected_topic0 == UNIV3_SWAP_TOPIC0
+
+    pool = UNIV3_100_POOL_ADDRESS
+    sender = "0x" + "44" * 20
+    topic_sender = "0x" + ("0" * 24) + sender[2:]
+    sqrt_price = 85_954_662_104_822_141_606_741_301_929
+    valid_data = (
+        "0x"
+        + encode(
+            ["int256", "int256", "uint160", "uint128", "int24"],
+            [-_TRI_SPLIT_UNIV3_RETH, _TRI_SPLIT_UNIV3_WETH_OWED, sqrt_price, 10**20, 1630],
+        ).hex()
+    )
+    valid_log: dict[str, Any] = {
+        "address": pool,
+        "topics": [UNIV3_SWAP_TOPIC0, topic_sender, topic_sender],
+        "data": valid_data,
+    }
+    wrong_pool_log = {**valid_log, "address": "0x" + "55" * 20}
+    decoded = extract_univ3_swap_event(
+        [wrong_pool_log, valid_log],
+        expected_pool_address=pool,
+        expected_sender=sender,
+        expected_recipient=sender,
+    )
+    assert decoded is not None
+    assert decoded["pool"] == pool.lower()
+    assert decoded["amount0"] == -_TRI_SPLIT_UNIV3_RETH
+    assert decoded["amount1"] == _TRI_SPLIT_UNIV3_WETH_OWED
+    assert decoded["sqrt_price_x96"] == sqrt_price
+    assert decoded["tick"] == 1630
+
+    assert (
+        extract_univ3_swap_event(
+            [wrong_pool_log],
+            expected_pool_address=pool,
+            expected_sender=sender,
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="UniV3 Swap data length"):
+        extract_univ3_swap_event(
+            [{**valid_log, "data": "0x" + "00" * 128}],
+            expected_pool_address=pool,
+            expected_sender=sender,
+        )
+    with pytest.raises(ValueError, match="sender topic"):
+        extract_univ3_swap_event(
+            [{**valid_log, "topics": [UNIV3_SWAP_TOPIC0, "0x" + "ff" * 32, topic_sender]}],
+            expected_pool_address=pool,
+            expected_sender=sender,
+        )
+
+    def _tri_execution(**overrides: Any) -> dict[str, Any]:
+        execution: dict[str, Any] = {
+            "status": 1,
+            "coinbase_residual_wei": "0",
+            "zero_wei_coinbase_residual": True,
+            "zero_inventory_start": True,
+            "zero_reth_residual": True,
+            "zero_wei_atomic_residual": True,
+            "zero_wei_residual": True,
+            "tokens_burned_event_verified": True,
+            "swap_event_verified": True,
+            "tokens_burned_event_count": 1,
+            "single_burn_verified": True,
+            "ekubo_swap_event_verified": True,
+            "univ4_swap_event_verified": True,
+            "univ3_swap_event_verified": True,
+            "tri_venue_swap_events_verified": True,
+        }
+        execution.update(overrides)
+        return execution
+
+    def _report(execution: dict[str, Any], collateral: int) -> dict[str, Any]:
+        return assemble_drill_report(
+            anvil_backend="local",
+            fork_url="https://eth.drpc.org",
+            fork_block_number=26_701_700,
+            fork_block_hash=_SYNTHETIC_HASH_1,
+            fork_block_timestamp=1_760_000_000,
+            fork_base_fee_wei=_TRI_SPLIT_NEXT_BASE_FEE,
+            state_block_number=26_701_705,
+            target_block=26_701_706,
+            next_base_fee_wei=_TRI_SPLIT_NEXT_BASE_FEE,
+            reth_address=ROCKET_TOKEN_RETH_ADDRESS,
+            reth_code_sha256="ab" * 32,
+            reth_donor=None,
+            executor_address=sender,
+            minipools=(),
+            reth_burn_wei=0,
+            bribe_wei=_TRI_SPLIT_BRIBE,
+            policy=PbsBundlePolicy(),
+            admitted_scenario={
+                "pre_sim_validation": {"admitted": True, "rejection_reasons": []},
+                "simulation_verdict": {"admitted": True, "rejection_reasons": []},
+                "execution": execution,
+            },
+            negative_control_a={
+                "validation": {
+                    "admitted": False,
+                    "rejection_reasons": ["fee_cap_exceeds_multiplier"],
+                },
+                "executed_on_fork": False,
+                "blocked_before_simulation": True,
+            },
+            negative_control_b={
+                "execution": {
+                    "status": 0,
+                    "coinbase_diff_wei": "0",
+                    "executor_reth_unchanged": True,
+                    "executor_eth_unchanged": True,
+                },
+                "simulation_verdict": {"admitted": False, "rejection_reasons": ["tx_reverted"]},
+            },
+            negative_control_c={
+                "validation": {"admitted": False, "rejection_reasons": ["bribe_exceeds_cap"]},
+                "executed_on_fork": False,
+                "blocked_before_simulation": True,
+            },
+            executor="atomic_tri_split",
+            hardfork="osaka",
+            synthetic_backrun_collateral_wei=collateral,
+            univ3_pool_address=pool,
+            univ3_pool_code_sha256="cd" * 32,
+            weth_address=WETH_ADDRESS,
+            weth_code_sha256="ef" * 32,
+            atomic_inputs={"univ3_pool": pool.lower()},
+            redacted_raw_txs=(_SYNTHETIC_TX_1,),
+            retrieved_at="2026-12-25T00:00:00+00:00",
+        )
+
+    ok = _report(_tri_execution(), 24_000_000_000_000_000_000)
+    assert ok["executor"] == "atomic_tri_split"
+    assert ok["schema"] == "oasis.pbs-bundle-fork-drill.v1"
+    assert ok["shadow_only"] is True
+    assert ok["execution_eligible"] is False
+    assert ok["release_permitted"] is False
+    assert ok["real_state_only"] is False
+    assert ok["synthetic_backrun_collateral_wei"] == "24000000000000000000"
+    assert ok["fork_provenance"]["real_state_only"] is False
+    assert ok["fork_provenance"]["univ3_pool_address"] == pool.lower()
+    assert ok["fork_provenance"]["weth_address"] == WETH_ADDRESS.lower()
+    assert ok["drill_inputs"]["fund_reth_collateral_wei"] == "24000000000000000000"
+    assert ok["summary"]["all_invariants_passed"] is True
+    assert ok["summary"]["single_burn_verified"] is True
+    assert ok["summary"]["tri_venue_swap_events_verified"] is True
+    assert ok["summary"]["negative_control_c_blocked"] is True
+    _assert_no_floats(ok)
+
+    real = _report(_tri_execution(), 0)
+    assert real["real_state_only"] is True
+
+    for bad in (
+        {"tokens_burned_event_count": 2},
+        {"tokens_burned_event_count": 0},
+        {"single_burn_verified": False},
+        {"ekubo_swap_event_verified": False},
+        {"univ4_swap_event_verified": False},
+        {"univ3_swap_event_verified": False},
+        {"tri_venue_swap_events_verified": False},
+        {"zero_wei_residual": False},
+    ):
+        bad_report = _report(_tri_execution(**bad), 0)
+        assert bad_report["summary"]["admitted_scenario_passed"] is False, bad
+        assert bad_report["summary"]["all_invariants_passed"] is False, bad
+
+
+@pytest.mark.skipif(
+    not _has_local_anvil_and_tri_split_artifacts(),
+    reason="requires local `anvil` binary and compiled OasisAtomicRethBurnExecutor + MockWETH9/V3",
+)
+def test_run_pbs_bundle_drill_on_w3_offline_local_anvil_atomic_tri_split_e2e() -> None:
+    """Exercise all 4 PBS scenarios for 3-venue tri-split offline on loopback Osaka Anvil."""
+    artifacts_dir = Path("contracts/out")
+    proc, rpc_url = _start_offline_local_anvil(hardfork="osaka")
+    try:
+        w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 5}))
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not w3.is_connected():
+            time.sleep(0.05)
+        assert w3.is_connected()
+
+        deployer = Account.create()
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [deployer.address, hex(500 * 10**18)]
+        )
+        mock_reth = _deploy_test_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketTokenRETH.json",
+            1_178_000_000_000_000_000,
+        )
+        mock_ekubo = _deploy_test_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockEkuboCore.json",
+            mock_reth.address,
+            1_160_000_000_000_000_000,
+        )
+        v4_manager = _deploy_test_contract(
+            w3, deployer, artifacts_dir, "PoolManager.sol/PoolManager.json", deployer.address
+        )
+        v4_helper = _deploy_test_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/TestV4LiquidityHelper.json",
+            v4_manager.address,
+            mock_reth.address,
+        )
+        mock_weth = _deploy_test_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockWETH9.json",
+        )
+        mock_v3_pool = _deploy_test_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockUniswapV3Pool.json",
+            mock_reth.address,
+            mock_weth.address,
+            1_160_000_000_000_000_000,
+        )
+        pool_key = (
+            "0x0000000000000000000000000000000000000000",
+            mock_reth.address,
+            20_500,
+            205,
+            "0x0000000000000000000000000000000000000000",
+        )
+        _send_test_call(
+            w3,
+            deployer,
+            v4_manager.functions.initialize(pool_key, 74_538_537_141_627_642_670_272_000_000),
+        )
+        _send_test_call(w3, deployer, mock_reth.functions.mint(mock_ekubo.address, 50 * 10**18))
+        _send_test_call(w3, deployer, mock_reth.functions.mint(v4_helper.address, 200 * 10**18))
+        _send_test_call(w3, deployer, mock_reth.functions.mint(mock_v3_pool.address, 100 * 10**18))
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [v4_helper.address, hex(200 * 10**18)]
+        )
+        _send_test_call(
+            w3,
+            deployer,
+            v4_helper.functions.addLiquidity(
+                pool_key,
+                (-2050, 2050, 500 * 10**18, b"\x00" * 32),
+            ),
+        )
+        # rETH holds 1 wei; synthetic loopback collateral must be labeled non-real-state.
+        w3.provider.make_request(RPCEndpoint("anvil_setBalance"), [mock_reth.address, hex(1)])
+        synthetic_deposit = 5_000_000_000_000_000_000
+        tri_bribe = 10_000_000_000_000_000
+
+        report = run_pbs_bundle_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            executor="atomic_tri_split",
+            artifacts_dir=artifacts_dir,
+            reth_address=mock_reth.address,
+            ekubo_core_address=mock_ekubo.address,
+            univ4_pool_manager_address=v4_manager.address,
+            univ3_pool=mock_v3_pool.address,
+            weth_address=mock_weth.address,
+            minipools=(),
+            eth_swap_in_wei=500_000_000_000_000_000,
+            univ4_fee=20_500,
+            univ4_tick_spacing=205,
+            univ4_amount_specified=-1_000_000_000_000_000_000,
+            univ4_sqrt_price_limit_x96="4295128740",
+            univ3_reth_out_wei=2_000_000_000_000_000_000,
+            max_univ3_weth_in_wei=3_000_000_000_000_000_000,
+            fund_reth_collateral_wei=synthetic_deposit,
+            bribe_wei=tri_bribe,
+        )
+        assert report["schema"] == "oasis.pbs-bundle-fork-drill.v1"
+        assert report["executor"] == "atomic_tri_split"
+        assert report["hardfork"] == "osaka"
+        assert report["shadow_only"] is True
+        assert report["execution_eligible"] is False
+        assert report["release_permitted"] is False
+        assert report["real_state_only"] is False
+        assert report["synthetic_backrun_collateral_wei"] == str(synthetic_deposit)
+        assert report["fork_provenance"]["univ3_pool_address"] == mock_v3_pool.address.lower()
+        assert report["fork_provenance"]["weth_address"] == mock_weth.address.lower()
+        assert len(report["fork_provenance"]["univ3_pool_code_sha256"]) == 64
+        assert len(report["fork_provenance"]["weth_code_sha256"]) == 64
+        summary = report["summary"]
+        assert summary["all_invariants_passed"] is True
+        assert summary["zero_inventory_atomic_start"] is True
+        assert summary["zero_wei_atomic_residual"] is True
+        assert summary["single_burn_verified"] is True
+        assert summary["tri_venue_swap_events_verified"] is True
+        assert summary["negative_control_c_blocked"] is True
+        assert report["drill_inputs"]["univ3_reth_out_wei"] == "2000000000000000000"
+        assert report["drill_inputs"]["max_univ3_weth_in_wei"] == "3000000000000000000"
+
+        s1 = report["scenarios"]["admitted_pbs_bundle"]
+        ex = s1["execution"]
+        assert s1["path"] == "executeAtomicBurnTriSplit"
+        assert s1["pre_sim_validation"]["admitted"] is True
+        assert s1["simulation_verdict"]["admitted"] is True
+        assert s1["simulation_verdict"]["rejection_reasons"] == []
+        assert ex["status"] == 1
+        assert ex["max_priority_fee_per_gas_wei"] == "0"
+        assert ex["executor_eth_before_wei"] == "0"
+        assert ex["executor_reth_before_wei"] == "0"
+        assert ex["executor_reth_after_wei"] == "0"
+        assert ex["coinbase_residual_wei"] == "0"
+        assert ex["bribe_paid_wei"] == str(tri_bribe)
+        assert ex["tokens_burned_event_count"] == 1
+        assert ex["single_burn_verified"] is True
+        assert ex["ekubo_swap_event_verified"] is True
+        assert ex["univ4_swap_event_verified"] is True
+        assert ex["univ3_swap_event_verified"] is True
+        assert ex["tri_venue_swap_events_verified"] is True
+        assert ex["univ3_pool"] == mock_v3_pool.address.lower()
+        assert ex["univ3_reth_swapped_wei"] == "2000000000000000000"
+        assert ex["zero_inventory_start"] is True
+        assert ex["zero_reth_residual"] is True
+        assert ex["zero_wei_residual"] is True
+        assert ex["zero_wei_atomic_residual"] is True
+        assert ex["log_eth_residual_wei"] == "0"
+        assert ex["log_reth_residual_wei"] == "0"
+        assert int(ex["ekubo_reth_swapped_wei"]) > 0
+        assert int(ex["univ4_reth_swapped_wei"]) > 0
+        assert int(ex["univ3_weth_owed_wei"]) > 0
+        assert int(ex["reth_burned_wei"]) == (
+            int(ex["ekubo_reth_swapped_wei"])
+            + int(ex["univ4_reth_swapped_wei"])
+            + int(ex["univ3_reth_swapped_wei"])
+        )
+        assert int(ex["eth_owed_wei"]) == (
+            int(ex["ekubo_eth_owed_wei"])
+            + int(ex["univ4_eth_owed_wei"])
+            + int(ex["univ3_weth_owed_wei"])
+        )
+        assert int(ex["gross_profit_wei"]) > tri_bribe
         for proto in ("eth_callBundle", "mev_simBundle"):
             payload = s1["simulation_payloads"][proto]
             assert payload["raw_txs_redacted"] is True
