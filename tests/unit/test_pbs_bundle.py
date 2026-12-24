@@ -1,4 +1,4 @@
-"""Offline unit and loopback Cancun Anvil tests for PBS bundle simulation & fork drill."""
+"""Offline unit and loopback Anvil tests for dual-executor PBS bundle simulation & fork drill."""
 
 import json
 import shutil
@@ -12,9 +12,12 @@ import pytest
 from eth_abi.abi import encode
 from eth_account import Account
 from web3 import Web3
+from web3.types import RPCEndpoint
 
 from oasis_agent.fastpath.pbs_bundle import (
+    ALLOWED_EXECUTOR_MODES,
     ALLOWED_SIMULATION_METHODS,
+    ATOMIC_EXECUTOR_MODES,
     DEFAULT_PBS_BUILDER_CATALOG,
     DEFAULT_PBS_BUILDERS_BY_NAME,
     FORBIDDEN_SUBMISSION_METHODS,
@@ -38,19 +41,34 @@ from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
 from scripts.run_pbs_bundle_fork_drill import (
     COMPETITOR_RETH_HOLDER_ADDRESS,
     DEFAULT_RETH_DONOR_CANDIDATES,
+    EKUBO_CORE_ADDRESS,
+    EKUBO_ETH_RETH_POOL_ID,
     ROCKET_TOKEN_RETH_ADDRESS,
     TOKENS_BURNED_TOPIC0,
+    UNIV4_ETH_RETH_POOL_ID,
+    UNIV4_POOL_MANAGER_ADDRESS,
+    UNIV4_SWAP_TOPIC0,
     assemble_drill_report,
     build_anvil_command,
     build_arg_parser,
+    derive_univ4_pool_id,
+    extract_ekubo_swap_event,
     extract_tokens_burned_event,
+    extract_univ4_swap_event,
     filter_optimal_access_list,
+    load_atomic_executor_artifact,
     load_executor_artifact,
     parse_minipools_arg,
+    parse_pool_config,
+    parse_sqrt_price_limit_x96,
+    parse_sqrt_ratio_limit,
     predict_next_base_fee_wei,
     resolve_anvil_backend,
+    resolve_executor_defaults,
+    resolve_hardfork,
     run_pbs_bundle_drill_on_w3,
     run_pbs_bundle_fork_drill,
+    validate_drill_params,
     validate_fork_url,
 )
 
@@ -106,6 +124,26 @@ def _has_local_anvil_and_artifacts(artifacts_dir: Path = Path("contracts/out")) 
         return False
     try:
         load_executor_artifact(artifacts_dir)
+    except FileNotFoundError, ValueError:
+        return False
+    return True
+
+
+def _has_local_anvil_and_atomic_artifacts(artifacts_dir: Path = Path("contracts/out")) -> bool:
+    if shutil.which("anvil") is None:
+        return False
+    required = (
+        artifacts_dir / "OasisAtomicRethBurnExecutor.sol/OasisAtomicRethBurnExecutor.json",
+        artifacts_dir / "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketTokenRETH.json",
+        artifacts_dir / "OasisAtomicRethBurnExecutor.t.sol/MockEkuboCore.json",
+        artifacts_dir / "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketMinipool.json",
+        artifacts_dir / "PoolManager.sol/PoolManager.json",
+        artifacts_dir / "OasisAtomicRethBurnExecutor.t.sol/TestV4LiquidityHelper.json",
+    )
+    if not all(path.is_file() for path in required):
+        return False
+    try:
+        load_atomic_executor_artifact(artifacts_dir)
     except FileNotFoundError, ValueError:
         return False
     return True
@@ -986,6 +1024,727 @@ def test_run_pbs_bundle_drill_on_w3_offline_local_cancun_anvil_e2e() -> None:
     assert s3["simulation_verdict"]["admitted"] is False
     assert "tx_reverted" in s3["simulation_verdict"]["rejection_reasons"]
 
+    # Scenario 4: Negative Control C - Excess bribe cap guard blocked pre-simulation.
+    s4 = report["scenarios"]["negative_control_c_bribe_cap"]
+    assert s4["validation"]["admitted"] is False
+    assert "bribe_exceeds_cap" in s4["validation"]["rejection_reasons"]
+    assert s4["executed_on_fork"] is False
+    assert s4["blocked_before_simulation"] is True
+    assert s4["state_block_unchanged"] is True
+    assert report["summary"]["negative_control_c_blocked"] is True
+
     _assert_no_floats(report)
     body_without_hash = {k: v for k, v in report.items() if k != "report_sha256"}
     assert report["report_sha256"] == sha256_hex(canonical_json(body_without_hash))
+
+
+def test_atomic_executor_mode_validation_and_reconciliation() -> None:
+    """Verify dual-executor atomic zero-inventory, exact profit, and bribe policy guards."""
+    assert frozenset({"inventory", "atomic_ekubo", "atomic_univ4"}) == ALLOWED_EXECUTOR_MODES
+    assert frozenset({"atomic_ekubo", "atomic_univ4"}) == ATOMIC_EXECUTOR_MODES
+
+    with pytest.raises(ValueError, match="executor_mode"):
+        _sample_envelope(executor_mode="invalid_mode")
+
+    policy = PbsBundlePolicy()
+    next_base_fee = 200_000_000
+    eth_owed = 20_970_089_299_116_378
+    eth_redeemed = 21_285_588_449_271_062
+    gross_profit = eth_redeemed - eth_owed  # 315,499,150,154,684 wei
+    bribe = 100_000_000_000_000
+    gas_used = 327_091
+    tx_gas_fee = gas_used * next_base_fee  # 65,418,200,000,000 wei
+
+    ekubo_env = _sample_envelope(
+        executor_mode="atomic_ekubo",
+        expected_gross_wei=gross_profit,
+        expected_bribe_wei=bribe,
+        max_fee_per_gas_wei=225_000_000,
+    )
+    ok_pre = validate_pbs_bundle_envelope(
+        ekubo_env,
+        next_base_fee,
+        policy,
+        executor_mode="atomic_ekubo",
+        executor_eth_before_wei=0,
+        executor_reth_before_wei=0,
+    )
+    assert ok_pre.admitted is True
+
+    # Non-zero starting inventory in atomic mode fails closed pre-simulation.
+    nonzero_pre = validate_pbs_bundle_envelope(
+        ekubo_env,
+        next_base_fee,
+        policy,
+        executor_mode="atomic_ekubo",
+        executor_eth_before_wei=1,
+        executor_reth_before_wei=2,
+    )
+    assert nonzero_pre.admitted is False
+    assert "non_zero_atomic_eth_inventory" in nonzero_pre.rejection_reasons
+    assert "non_zero_atomic_reth_inventory" in nonzero_pre.rejection_reasons
+
+    # Partial balance snapshot raises ValueError.
+    with pytest.raises(ValueError, match="both be set or both None"):
+        validate_pbs_bundle_envelope(
+            ekubo_env,
+            next_base_fee,
+            policy,
+            executor_eth_before_wei=0,
+        )
+
+    # Executor mode mismatch fails closed.
+    mismatch_pre = validate_pbs_bundle_envelope(
+        ekubo_env,
+        next_base_fee,
+        policy,
+        executor_mode="atomic_univ4",
+    )
+    assert mismatch_pre.admitted is False
+    assert "executor_mode_mismatch" in mismatch_pre.rejection_reasons
+
+    # Bribe cap & bribe share pre-simulation negative controls on atomic envelopes.
+    over_bribe_env = _sample_envelope(
+        executor_mode="atomic_ekubo",
+        expected_gross_wei=100_000_000_000_000_000,
+        expected_bribe_wei=policy.max_bribe_wei + 1,
+    )
+    v_bribe_cap = validate_pbs_bundle_envelope(over_bribe_env, next_base_fee, policy)
+    assert v_bribe_cap.admitted is False
+    assert "bribe_exceeds_cap" in v_bribe_cap.rejection_reasons
+
+    over_share_env = _sample_envelope(
+        executor_mode="atomic_univ4",
+        expected_gross_wei=11_419_898_815_903_522,
+        expected_bribe_wei=10_971_309_276_998_870,
+    )
+    # 96.07% > default 95.00% policy cap -> rejected!
+    v_share_95 = validate_pbs_bundle_envelope(over_share_env, next_base_fee, policy)
+    assert v_share_95.admitted is False
+    assert "bribe_share_exceeds_cap" in v_share_95.rejection_reasons
+    # Under explicit 97.00% policy cap -> admitted!
+    v_share_97 = validate_pbs_bundle_envelope(
+        over_share_env,
+        next_base_fee,
+        PbsBundlePolicy(max_bribe_share_of_gross_bps=9_700),
+    )
+    assert v_share_97.admitted is True
+
+    # Strict JSON parser accepts optional atomic fields and reconciles exact 0-wei invariants.
+    atomic_sim_json = json.dumps(
+        {
+            "status": 1,
+            "reverting": False,
+            "coinbase_diff_wei": bribe,
+            "gas_used": gas_used,
+            "eth_received_wei": gross_profit,
+            "bribe_wei": bribe,
+            "tx_gas_fee_wei": tx_gas_fee,
+            "tx_hash": _SYNTHETIC_HASH_1,
+            "executor_eth_before_wei": 0,
+            "executor_reth_before_wei": 0,
+            "executor_eth_after_wei": gross_profit - bribe,
+            "executor_reth_after_wei": 0,
+            "eth_redeemed_wei": eth_redeemed,
+            "eth_owed_wei": eth_owed,
+            "gross_profit_wei": gross_profit,
+        }
+    )
+    atomic_sim = parse_bundle_simulation_result(atomic_sim_json)
+    verdict_ok = reconcile_bundle_simulation(
+        ekubo_env,
+        atomic_sim,
+        policy=policy,
+        executor_mode="atomic_ekubo",
+    )
+    assert verdict_ok.admitted is True
+    assert verdict_ok.coinbase_residual_wei == 0
+    assert verdict_ok.net_profit_wei == gross_profit - bribe - tx_gas_fee
+
+    # Missing atomic fields fail closed.
+    incomplete_sim = BundleSimulationResult(
+        status=1,
+        reverting=False,
+        coinbase_diff_wei=bribe,
+        gas_used=gas_used,
+        eth_received_wei=gross_profit,
+        bribe_wei=bribe,
+        tx_gas_fee_wei=tx_gas_fee,
+    )
+    v_missing = reconcile_bundle_simulation(ekubo_env, incomplete_sim, policy=policy)
+    assert v_missing.admitted is False
+    assert {
+        "missing_atomic_inventory_balances",
+        "missing_atomic_post_balances",
+        "missing_atomic_accounting",
+    }.issubset(set(v_missing.rejection_reasons))
+
+    # 1-wei start inventory, 1-wei rETH residual, 1-wei gross mismatch, 1-wei ETH residual.
+    bad_atomic_sim = BundleSimulationResult(
+        status=1,
+        reverting=False,
+        coinbase_diff_wei=bribe,
+        gas_used=gas_used,
+        eth_received_wei=gross_profit + 1,
+        bribe_wei=bribe,
+        tx_gas_fee_wei=tx_gas_fee,
+        executor_eth_before_wei=1,
+        executor_reth_before_wei=1,
+        executor_eth_after_wei=gross_profit - bribe + 2,
+        executor_reth_after_wei=1,
+        eth_redeemed_wei=eth_redeemed,
+        eth_owed_wei=eth_owed,
+        gross_profit_wei=gross_profit - 1,
+    )
+    v_bad = reconcile_bundle_simulation(ekubo_env, bad_atomic_sim, policy=policy)
+    assert v_bad.admitted is False
+    assert {
+        "non_zero_atomic_eth_inventory",
+        "non_zero_atomic_reth_inventory",
+        "non_zero_atomic_reth_residual",
+        "atomic_gross_profit_mismatch",
+        "atomic_eth_received_mismatch",
+        "atomic_executor_eth_residual",
+    }.issubset(set(v_bad.rejection_reasons))
+
+    # Post-simulation bribe-cap & bribe-share rejection under tighter policy.
+    tight_policy = PbsBundlePolicy(
+        max_bribe_wei=bribe - 1,
+        max_bribe_share_of_gross_bps=1_000,
+    )
+    v_tight = reconcile_bundle_simulation(ekubo_env, atomic_sim, policy=tight_policy)
+    assert v_tight.admitted is False
+    assert "bribe_exceeds_cap" in v_tight.rejection_reasons
+    assert "bribe_share_exceeds_cap" in v_tight.rejection_reasons
+
+
+def test_unified_drill_cli_defaults_validation_before_anvil_and_atomic_decoders(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify mode-specific CLI defaults, Osaka auto-hardfork, and pre-anvil validation."""
+    parser = build_arg_parser()
+
+    inv_args = parser.parse_args(["--out", "inv.json"])
+    assert inv_args.executor == "inventory"
+    assert inv_args.hardfork is None
+    assert resolve_hardfork(inv_args.executor, inv_args.hardfork) == "cancun"
+    assert inv_args.fork_block == 26_676_034
+    assert inv_args.minipools == "0x3c1441be074932d187f6691bc196232d11b1f764"
+    assert inv_args.bribe_wei == 91_675_000_000_000
+
+    ekubo_args = parser.parse_args(["--executor", "atomic_ekubo", "--out", "ekubo.json"])
+    assert ekubo_args.executor == "atomic_ekubo"
+    assert ekubo_args.hardfork is None
+    assert resolve_hardfork(ekubo_args.executor, ekubo_args.hardfork) == "osaka"
+    assert ekubo_args.fork_block == 26_676_074
+    assert len(parse_minipools_arg(ekubo_args.minipools)) == 3
+    assert ekubo_args.bribe_wei == 100_000_000_000_000
+    assert ekubo_args.eth_swap_in_wei == 20_970_089_299_116_378
+    assert ekubo_args.skip_ahead == 0
+
+    univ4_args = parser.parse_args(["--executor", "atomic_univ4", "--out", "univ4.json"])
+    assert univ4_args.executor == "atomic_univ4"
+    assert univ4_args.hardfork is None
+    assert resolve_hardfork(univ4_args.executor, univ4_args.hardfork) == "osaka"
+    assert univ4_args.fork_block == 26_688_871
+    assert univ4_args.minipools == ""
+    assert univ4_args.bribe_wei == 10_971_309_276_998_870
+    assert univ4_args.univ4_fee == 20_500
+    assert univ4_args.univ4_tick_spacing == 205
+    assert univ4_args.univ4_amount_specified == -871_200_000_000_000_000
+    assert univ4_args.univ4_sqrt_price_limit_x96 == "4295128740"
+    assert univ4_args.fund_reth_collateral_wei == 0
+
+    # Explicit override of 0 bribe and cancun hardfork is preserved.
+    explicit_args = parser.parse_args(
+        [
+            "--executor",
+            "atomic_univ4",
+            "--hardfork",
+            "cancun",
+            "--bribe-wei",
+            "0",
+            "--out",
+            "u.json",
+        ]
+    )
+    assert explicit_args.hardfork == "cancun"
+    assert resolve_hardfork(explicit_args.executor, explicit_args.hardfork) == "cancun"
+    assert explicit_args.bribe_wei == 0
+
+    # Anvil command honors hardfork flag for both local and docker backends.
+    osaka_cmd, _ = build_anvil_command(
+        backend="local",
+        port=18557,
+        fork_url="https://eth.drpc.org",
+        fork_block=26_676_074,
+        hardfork="osaka",
+    )
+    assert osaka_cmd[osaka_cmd.index("--hardfork") + 1] == "osaka"
+    docker_osaka, _ = build_anvil_command(
+        backend="docker",
+        port=18558,
+        fork_url="https://eth.drpc.org",
+        fork_block=26_688_871,
+        hardfork="osaka",
+        container_name="pbs-osaka-test",
+    )
+    assert docker_osaka[docker_osaka.index("--hardfork") + 1] == "osaka"
+
+    # CRITICAL: Even on Docker-only hosts (no `anvil` on PATH), invalid CLI args raise ValueError
+    # BEFORE checking local `anvil` binary!
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    with pytest.raises(ValueError, match="unsupported executor"):
+        run_pbs_bundle_fork_drill(out_path=tmp_path / "x.json", executor="unknown")
+    with pytest.raises(ValueError, match="unsupported hardfork"):
+        run_pbs_bundle_fork_drill(out_path=tmp_path / "x.json", hardfork="shanghai")
+    with pytest.raises(ValueError, match="fund_reth_collateral_wei"):
+        run_pbs_bundle_fork_drill(
+            out_path=tmp_path / "x.json",
+            executor="inventory",
+            fund_reth_collateral_wei=1,
+        )
+    with pytest.raises(ValueError, match="extension address"):
+        run_pbs_bundle_fork_drill(
+            out_path=tmp_path / "x.json",
+            executor="atomic_ekubo",
+            pool_config="0x" + "11" * 32,
+        )
+    with pytest.raises(ValueError, match="univ4_amount_specified"):
+        run_pbs_bundle_fork_drill(
+            out_path=tmp_path / "x.json",
+            executor="atomic_univ4",
+            univ4_amount_specified=0,
+        )
+    with pytest.raises(ValueError, match="rpc-budget-db"):
+        run_pbs_bundle_fork_drill(
+            out_path=tmp_path / "x.json",
+            executor="atomic_ekubo",
+            probe_builders=True,
+            rpc_budget_db=None,
+        )
+
+    # Canonical parsers and event decoders match run_atomic_reth_burn_fork_replay.py.
+    assert resolve_executor_defaults("atomic_ekubo")["hardfork"] == "osaka"
+    assert parse_sqrt_ratio_limit("0x00000000400065a8177fae27") == 0x400065A8177FAE27
+    assert len(parse_pool_config(ekubo_args.pool_config)) == 32
+    assert len(parse_pool_config("0x" + "00" * 30 + "03e8")) == 32
+    assert parse_sqrt_price_limit_x96("4295128740") == 4_295_128_740
+    assert (
+        derive_univ4_pool_id(
+            reth_address=ROCKET_TOKEN_RETH_ADDRESS,
+            fee=20_500,
+            tick_spacing=205,
+        )
+        == UNIV4_ETH_RETH_POOL_ID
+    )
+    validated_u4 = validate_drill_params(executor="atomic_univ4", fund_reth_collateral_wei=123)
+    assert validated_u4["hardfork"] == "osaka"
+    assert validated_u4["fund_reth_collateral_wei"] == 123
+
+    executor_addr = "0x3333333333333333333333333333333333333333"
+    ekubo_data = (
+        bytes.fromhex(executor_addr[2:])
+        + bytes.fromhex(EKUBO_ETH_RETH_POOL_ID[2:])
+        + (20_970_089_299_116_378).to_bytes(16, "big", signed=True)
+        + (-18_067_000_000_000_000).to_bytes(16, "big", signed=True)
+        + b"\x00" * 32
+    )
+    ekubo_evt = extract_ekubo_swap_event(
+        [{"address": EKUBO_CORE_ADDRESS, "topics": [], "data": "0x" + ekubo_data.hex()}],
+        expected_ekubo_address=EKUBO_CORE_ADDRESS,
+        expected_sender=executor_addr,
+    )
+    assert ekubo_evt is not None
+    assert ekubo_evt["delta0"] == 20_970_089_299_116_378
+    assert ekubo_evt["delta1"] == -18_067_000_000_000_000
+
+    topic_sender = "0x" + ("0" * 24) + executor_addr[2:]
+    swap_data = (
+        "0x"
+        + encode(
+            ["int128", "int128", "uint160", "uint128", "int24", "uint24"],
+            [
+                -871_200_000_000_000_000,
+                749_069_653_071_770_071,
+                74_401_412_061_116_157_733_357_855_518,
+                500 * 10**18,
+                -1258,
+                20_500,
+            ],
+        ).hex()
+    )
+    univ4_evt = extract_univ4_swap_event(
+        [
+            {
+                "address": UNIV4_POOL_MANAGER_ADDRESS,
+                "topics": [UNIV4_SWAP_TOPIC0, UNIV4_ETH_RETH_POOL_ID, topic_sender],
+                "data": swap_data,
+            }
+        ],
+        expected_pool_manager_address=UNIV4_POOL_MANAGER_ADDRESS,
+        expected_pool_id=UNIV4_ETH_RETH_POOL_ID,
+        expected_sender=executor_addr,
+    )
+    assert univ4_evt is not None
+    assert univ4_evt["amount0"] == -871_200_000_000_000_000
+    assert univ4_evt["amount1"] == 749_069_653_071_770_071
+
+
+def _start_offline_local_anvil(*, hardfork: str = "osaka") -> tuple[subprocess.Popen[bytes], str]:
+    port = _find_free_port()
+    rpc_url = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [
+            "anvil",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--hardfork",
+            hardfork,
+            "--chain-id",
+            "1",
+            "--base-fee",
+            "100000000",
+            "--silent",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    return proc, rpc_url
+
+
+def _deploy_test_contract(
+    w3: Web3,
+    deployer: Any,
+    artifacts_dir: Path,
+    rel: str,
+    *ctor_args: Any,
+) -> Any:
+    data = json.loads((artifacts_dir / rel).read_text(encoding="utf-8"))
+    factory = w3.eth.contract(abi=data["abi"], bytecode=data["bytecode"]["object"])
+    tx = factory.constructor(*ctor_args).build_transaction(
+        {
+            "chainId": 1,
+            "nonce": w3.eth.get_transaction_count(deployer.address),
+            "gas": 8_000_000,
+            "gasPrice": max(w3.eth.gas_price or 0, 1_000_000_000),
+        }
+    )
+    signed = deployer.sign_transaction(tx)
+    rcpt = w3.eth.wait_for_transaction_receipt(
+        w3.eth.send_raw_transaction(signed.raw_transaction), timeout=15
+    )
+    assert rcpt["status"] == 1
+    return w3.eth.contract(address=rcpt["contractAddress"], abi=data["abi"])
+
+
+def _send_test_call(w3: Web3, deployer: Any, fn_call: Any, *, value: int = 0) -> None:
+    tx = fn_call.build_transaction(
+        {
+            "chainId": 1,
+            "nonce": w3.eth.get_transaction_count(deployer.address),
+            "gas": 3_000_000,
+            "gasPrice": max(w3.eth.gas_price or 0, 1_000_000_000),
+            "value": value,
+        }
+    )
+    signed = deployer.sign_transaction(tx)
+    rcpt = w3.eth.wait_for_transaction_receipt(
+        w3.eth.send_raw_transaction(signed.raw_transaction), timeout=15
+    )
+    assert rcpt["status"] == 1
+
+
+@pytest.mark.skipif(
+    not _has_local_anvil_and_atomic_artifacts(),
+    reason="requires local `anvil` binary and compiled OasisAtomicRethBurnExecutor artifacts",
+)
+def test_run_pbs_bundle_drill_on_w3_offline_local_anvil_atomic_ekubo_e2e() -> None:
+    """Exercise all 4 PBS bundle scenarios for `atomic_ekubo` offline on loopback Osaka Anvil."""
+    artifacts_dir = Path("contracts/out")
+    proc, rpc_url = _start_offline_local_anvil(hardfork="osaka")
+    try:
+        w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 5}))
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not w3.is_connected():
+            time.sleep(0.05)
+        assert w3.is_connected()
+
+        deployer = Account.create()
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [deployer.address, hex(100 * 10**18)]
+        )
+
+        mock_reth = _deploy_test_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketTokenRETH.json",
+            1_178_000_000_000_000_000,
+        )
+        mock_ekubo = _deploy_test_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockEkuboCore.json",
+            mock_reth.address,
+            1_160_000_000_000_000_000,
+        )
+        mock_mp = _deploy_test_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketMinipool.json",
+            mock_reth.address,
+        )
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [mock_reth.address, hex(50 * 10**18)]
+        )
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [mock_mp.address, hex(5 * 10**18)]
+        )
+        _send_test_call(w3, deployer, mock_reth.functions.mint(mock_ekubo.address, 50 * 10**18))
+        _send_test_call(w3, deployer, mock_mp.functions.setRewardBalance(10**16))
+
+        report = run_pbs_bundle_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            executor="atomic_ekubo",
+            hardfork="osaka",
+            artifacts_dir=artifacts_dir,
+            reth_address=mock_reth.address,
+            ekubo_core_address=mock_ekubo.address,
+            univ4_pool_manager_address=UNIV4_POOL_MANAGER_ADDRESS,
+            minipools=(mock_mp.address.lower(),),
+            eth_swap_in_wei=20_970_089_299_116_378,
+            bribe_wei=100_000_000_000_000,
+        )
+        assert report["schema"] == "oasis.pbs-bundle-fork-drill.v1"
+        assert report["executor"] == "atomic_ekubo"
+        assert report["hardfork"] == "osaka"
+        assert report["shadow_only"] is True
+        assert report["execution_eligible"] is False
+        assert report["release_permitted"] is False
+        assert report["real_state_only"] is True
+        assert report["synthetic_backrun_collateral_wei"] == "0"
+        assert report["summary"]["all_invariants_passed"] is True
+        assert report["summary"]["zero_inventory_atomic_start"] is True
+        assert report["summary"]["zero_wei_atomic_residual"] is True
+        assert report["summary"]["negative_control_c_blocked"] is True
+
+        s1 = report["scenarios"]["admitted_pbs_bundle"]
+        assert s1["path"] == "executeAtomicBurnEkubo"
+        assert s1["pre_sim_validation"]["admitted"] is True
+        assert s1["simulation_verdict"]["admitted"] is True
+        assert s1["execution"]["status"] == 1
+        assert s1["execution"]["executor_eth_before_wei"] == "0"
+        assert s1["execution"]["executor_reth_before_wei"] == "0"
+        assert s1["execution"]["executor_reth_after_wei"] == "0"
+        assert s1["execution"]["coinbase_residual_wei"] == "0"
+        assert s1["execution"]["zero_wei_atomic_residual"] is True
+        assert s1["execution"]["ekubo_swap_event_verified"] is True
+        assert s1["execution"]["tokens_burned_event_verified"] is True
+        assert s1["simulation_payloads"]["eth_callBundle"]["raw_txs_redacted"] is True
+        assert s1["simulation_payloads"]["mev_simBundle"]["raw_txs_redacted"] is True
+
+        s2 = report["scenarios"]["negative_control_a_bid_explosion"]
+        assert s2["validation"]["admitted"] is False
+        assert "fee_cap_exceeds_multiplier" in s2["validation"]["rejection_reasons"]
+        assert s2["executed_on_fork"] is False
+        assert s2["state_block_unchanged"] is True
+
+        s3 = report["scenarios"]["negative_control_b_zero_revert"]
+        assert s3["fault_injected"] == "impossible_min_net_eth_after_bribe"
+        assert s3["execution"]["status"] == 0
+        assert s3["execution"]["coinbase_diff_wei"] == "0"
+        assert s3["execution"]["executor_reth_unchanged"] is True
+        assert s3["execution"]["executor_eth_unchanged"] is True
+        assert s3["simulation_verdict"]["admitted"] is False
+        assert "tx_reverted" in s3["simulation_verdict"]["rejection_reasons"]
+
+        s4 = report["scenarios"]["negative_control_c_bribe_cap"]
+        assert s4["validation"]["admitted"] is False
+        assert "bribe_exceeds_cap" in s4["validation"]["rejection_reasons"]
+        assert s4["executed_on_fork"] is False
+        assert s4["blocked_before_simulation"] is True
+        assert s4["state_block_unchanged"] is True
+
+        _assert_no_floats(report)
+        body = {k: v for k, v in report.items() if k != "report_sha256"}
+        assert report["report_sha256"] == sha256_hex(canonical_json(body))
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+@pytest.mark.skipif(
+    not _has_local_anvil_and_atomic_artifacts(),
+    reason="requires local `anvil` binary and compiled OasisAtomicRethBurnExecutor artifacts",
+)
+def test_run_pbs_bundle_drill_on_w3_offline_local_anvil_atomic_univ4_e2e() -> None:
+    """Exercise all 4 PBS bundle scenarios for `atomic_univ4` offline on loopback Osaka Anvil."""
+    artifacts_dir = Path("contracts/out")
+    proc, rpc_url = _start_offline_local_anvil(hardfork="osaka")
+    try:
+        w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 5}))
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not w3.is_connected():
+            time.sleep(0.05)
+        assert w3.is_connected()
+
+        deployer = Account.create()
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [deployer.address, hex(500 * 10**18)]
+        )
+
+        mock_reth = _deploy_test_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketTokenRETH.json",
+            1_178_000_000_000_000_000,
+        )
+        v4_manager = _deploy_test_contract(
+            w3, deployer, artifacts_dir, "PoolManager.sol/PoolManager.json", deployer.address
+        )
+        v4_helper = _deploy_test_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/TestV4LiquidityHelper.json",
+            v4_manager.address,
+            mock_reth.address,
+        )
+
+        pool_key = (
+            "0x0000000000000000000000000000000000000000",
+            mock_reth.address,
+            20_500,
+            205,
+            "0x0000000000000000000000000000000000000000",
+        )
+        _send_test_call(
+            w3,
+            deployer,
+            v4_manager.functions.initialize(pool_key, 74_538_537_141_627_642_670_272_000_000),
+        )
+        _send_test_call(w3, deployer, mock_reth.functions.mint(v4_helper.address, 200 * 10**18))
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [v4_helper.address, hex(200 * 10**18)]
+        )
+        _send_test_call(
+            w3,
+            deployer,
+            v4_helper.functions.addLiquidity(
+                pool_key,
+                (-2050, 2050, 500 * 10**18, b"\x00" * 32),
+            ),
+        )
+
+        # Case 1: Synthetic backrun collateral explicitly labeled `real_state_only: False`.
+        w3.provider.make_request(RPCEndpoint("anvil_setBalance"), [mock_reth.address, hex(1)])
+        synthetic_deposit = 1_000_000_000_000_000_000
+        report_syn = run_pbs_bundle_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            executor="atomic_univ4",
+            hardfork="osaka",
+            artifacts_dir=artifacts_dir,
+            reth_address=mock_reth.address,
+            ekubo_core_address=EKUBO_CORE_ADDRESS,
+            univ4_pool_manager_address=v4_manager.address,
+            minipools=(),
+            univ4_fee=20_500,
+            univ4_tick_spacing=205,
+            univ4_amount_specified=-871_200_000_000_000_000,
+            univ4_sqrt_price_limit_x96="4295128740",
+            fund_reth_collateral_wei=synthetic_deposit,
+            bribe_wei=1_000_000_000_000_000,
+        )
+        assert report_syn["schema"] == "oasis.pbs-bundle-fork-drill.v1"
+        assert report_syn["executor"] == "atomic_univ4"
+        assert report_syn["hardfork"] == "osaka"
+        assert report_syn["shadow_only"] is True
+        assert report_syn["execution_eligible"] is False
+        assert report_syn["release_permitted"] is False
+        assert report_syn["real_state_only"] is False
+        assert report_syn["synthetic_backrun_collateral_wei"] == str(synthetic_deposit)
+        assert report_syn["fork_provenance"]["real_state_only"] is False
+        assert report_syn["summary"]["all_invariants_passed"] is True
+        assert report_syn["summary"]["zero_inventory_atomic_start"] is True
+        assert report_syn["summary"]["zero_wei_atomic_residual"] is True
+        assert report_syn["summary"]["negative_control_c_blocked"] is True
+
+        s1 = report_syn["scenarios"]["admitted_pbs_bundle"]
+        assert s1["path"] == "executeAtomicBurnUniV4"
+        assert s1["pre_sim_validation"]["admitted"] is True
+        assert s1["simulation_verdict"]["admitted"] is True
+        assert s1["execution"]["status"] == 1
+        assert s1["execution"]["executor_eth_before_wei"] == "0"
+        assert s1["execution"]["executor_reth_before_wei"] == "0"
+        assert s1["execution"]["executor_reth_after_wei"] == "0"
+        assert s1["execution"]["coinbase_residual_wei"] == "0"
+        assert s1["execution"]["zero_wei_atomic_residual"] is True
+        assert s1["execution"]["univ4_swap_event_verified"] is True
+        assert s1["execution"]["tokens_burned_event_verified"] is True
+        assert s1["execution"]["univ4_pool_id"] == derive_univ4_pool_id(
+            reth_address=mock_reth.address,
+            fee=20_500,
+            tick_spacing=205,
+        )
+
+        s3 = report_syn["scenarios"]["negative_control_b_zero_revert"]
+        assert s3["execution"]["status"] == 0
+        assert s3["execution"]["coinbase_diff_wei"] == "0"
+        assert "tx_reverted" in s3["simulation_verdict"]["rejection_reasons"]
+
+        s4 = report_syn["scenarios"]["negative_control_c_bribe_cap"]
+        assert s4["validation"]["admitted"] is False
+        assert "bribe_exceeds_cap" in s4["validation"]["rejection_reasons"]
+        assert s4["executed_on_fork"] is False
+        assert s4["state_block_unchanged"] is True
+
+        _assert_no_floats(report_syn)
+        body_syn = {k: v for k, v in report_syn.items() if k != "report_sha256"}
+        assert report_syn["report_sha256"] == sha256_hex(canonical_json(body_syn))
+
+        # Case 2: Pure real-state (no synthetic funding) + exact-output UniV4 swap.
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [mock_reth.address, hex(50 * 10**18)]
+        )
+        report_real = run_pbs_bundle_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            executor="atomic_univ4",
+            hardfork="osaka",
+            artifacts_dir=artifacts_dir,
+            reth_address=mock_reth.address,
+            ekubo_core_address=EKUBO_CORE_ADDRESS,
+            univ4_pool_manager_address=v4_manager.address,
+            minipools=(),
+            univ4_fee=20_500,
+            univ4_tick_spacing=205,
+            univ4_amount_specified=250_000_000_000_000_000,
+            univ4_sqrt_price_limit_x96="4295128740",
+            fund_reth_collateral_wei=0,
+            bribe_wei=0,
+        )
+        assert report_real["real_state_only"] is True
+        assert report_real["synthetic_backrun_collateral_wei"] == "0"
+        assert report_real["summary"]["all_invariants_passed"] is True
+        assert (
+            report_real["scenarios"]["admitted_pbs_bundle"]["execution"]["reth_burned_wei"]
+            == "250000000000000000"
+        )
+        _assert_no_floats(report_real)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)

@@ -1,27 +1,43 @@
 #!/usr/bin/env python3
-"""Cancun Anvil Ethereum Mainnet-Fork PBS bundle simulation drill for OasisInventoryBurnExecutor.
+"""Unified Dual-Executor Ethereum Mainnet-Fork PBS bundle simulation drill.
 
 Rehearses end-to-end PBS bundle construction, fee-cap bid-explosion gating, zero-revert
-reconciliation, and exact ``block.coinbase`` balance-diff accounting against REAL Rocket Pool
-mainnet bytecode on a pinned loopback Cancun Anvil fork (`evm_snapshot` / `evm_revert`):
+reconciliation, bribe-cap policy gating, and exact ``block.coinbase`` balance-diff accounting
+against REAL Ethereum Mainnet bytecode on a pinned loopback Anvil fork (`evm_snapshot` /
+`evm_revert`) across BOTH executors:
 
-1. **Admitted PBS Bundle (`executeInventoryBurnExact` + optimal EIP-2930 AL + zero priority fee):**
-   constructs a ``PbsBundleEnvelope``, validates it against ``PbsBundlePolicy``, produces BOTH
-   canonical ``eth_callBundle`` and ``mev_simBundle`` payloads (SHA-256 hashed with all raw signed
-   tx bytes redacted from the report), executes on the local fork, and verifies 0-wei
-   ``block.coinbase`` residual and ``admitted: true``.
-2. **Negative Control A - 10x Bid Explosion Guard:** constructs an envelope with
-   ``max_fee_per_gas = 10 * next_base_fee`` and verifies pre-simulation rejection with
-   ``fee_cap_exceeds_multiplier`` (zero transactions submitted to the fork).
-3. **Negative Control B - Zero-Revert / Under-Margined Bundle Gate:** submits an
-   ``executeInventoryBurnExact`` bundle with an impossible ``minEthOut`` floor onto the same
-   restored snapshot, observes on-chain revert (`status == 0`) with ``0 wei`` paid to
-   ``block.coinbase``, and verifies ``reconcile_bundle_simulation`` rejects with ``tx_reverted``.
+- ``--executor inventory`` (default, Cancun): ``OasisInventoryBurnExecutor``
+  (``executeInventoryBurnExact`` + filtered EIP-2930 access list + light-inventory sentinel).
+- ``--executor atomic_ekubo`` (Osaka default for EIP-7939 ``CLZ``):
+  ``OasisAtomicRethBurnExecutor`` (``executeAtomicBurnEkubo``, `0 wei` ETH & `0 wei` rETH
+  starting inventory, `real_state_only: true`, default block `26,676,074`).
+- ``--executor atomic_univ4`` (Osaka default):
+  ``OasisAtomicRethBurnExecutor`` (``executeAtomicBurnUniV4``, `0 wei` ETH & `0 wei` rETH
+  starting inventory, default block `26,688,871`, optional loopback-only
+  ``--fund-reth-collateral-wei`` explicitly recorded as ``real_state_only: false`` and
+  ``synthetic_backrun_collateral_wei`` when `> 0`).
 
-Uses ONLY ephemeral runtime-generated local keys (`Account.create()`), never reads `.env`,
-binds Anvil strictly to `127.0.0.1`, never submits bundles externally, never writes raw signed
+Every drill executes 4 scenarios from the identical restored snapshot:
+1. **Admitted PBS Bundle:** ``max_priority_fee_per_gas = 0``, ``max_fee_per_gas = 1.125x
+   next_base_fee``, BOTH canonical ``eth_callBundle`` and ``mev_simBundle`` payloads built and
+   SHA-256 hashed (with all raw signed tx hex strictly redacted), executed on fork, verifying
+   ``admitted: true``, ``coinbase_residual_wei == "0"``, `0 wei` start & residual in atomic
+   modes, and ``status == 1``.
+2. **Negative Control A - 10x Bid Explosion Guard:** rejected pre-simulation with
+   ``fee_cap_exceeds_multiplier`` (0 transactions submitted to fork).
+3. **Negative Control B - Zero-Revert Gate:** submits impossible ``minEthOut`` (inventory) or
+   impossible ``minNetEthAfterBribe`` (atomic) onto restored snapshot, observes ``status == 0``
+   and ``0 wei`` paid to ``block.coinbase``, and verifies ``reconcile_bundle_simulation`` rejects
+   with ``tx_reverted``.
+4. **Negative Control C - Excess Bribe Cap Guard:** builds an envelope with
+   ``expected_bribe_wei = policy.max_bribe_wei + 1`` and verifies pre-simulation rejection with
+   ``bribe_exceeds_cap`` (0 transactions submitted to fork).
+
+Uses ONLY ephemeral runtime-generated local keys (``Account.create()``), never reads ``.env``,
+binds Anvil strictly to ``127.0.0.1``, never submits bundles externally, never writes raw signed
 transaction hex to logs or JSON reports, and outputs ``schema: "oasis.pbs-bundle-fork-drill.v1"``
-with ``report_sha256``, ``execution_eligible: false``, and ``release_permitted: false``.
+with ``report_sha256``, ``shadow_only: true``, ``execution_eligible: false``, and
+``release_permitted: false``.
 """
 
 import argparse
@@ -31,19 +47,24 @@ import socket
 import subprocess
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
-from eth_abi.abi import decode
+from eth_abi.abi import decode, encode
 from eth_account import Account
 from eth_hash.auto import keccak
 from web3 import Web3
 from web3.types import RPCEndpoint, TxReceipt
 
 from oasis_agent.fastpath.pbs_bundle import (
+    ALLOWED_EXECUTOR_MODES,
+    ATOMIC_EXECUTOR_MODES,
+    DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS,
+    DEFAULT_MAX_BRIBE_WEI,
     DEFAULT_PBS_BUILDER_CATALOG,
     ETHEREUM_MAINNET_CHAIN_ID,
     BuilderProbeMethod,
@@ -51,6 +72,7 @@ from oasis_agent.fastpath.pbs_bundle import (
     BundleSimulationResult,
     PbsBundleEnvelope,
     PbsBundlePolicy,
+    PbsExecutorMode,
     build_eth_call_bundle_payload,
     build_mev_sim_bundle_payload,
     probe_builder_endpoints,
@@ -63,25 +85,74 @@ from oasis_agent.models.common import canonical_json, normalize_address, sha256_
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCHEMA = "oasis.pbs-bundle-fork-drill.v1"
 _MAX_MINIPOOLS = 8
+_MAX_UINT96 = (1 << 96) - 1
+_MAX_INT128 = (1 << 127) - 1
+_MIN_INT128 = -(1 << 127)
+_MAX_UINT32 = (1 << 32) - 1
+_MIN_INT256 = -(1 << 255)
+_MAX_INT256 = (1 << 255) - 1
 _ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
+
+_SUPPORTED_EXECUTORS: tuple[PbsExecutorMode, ...] = (
+    "inventory",
+    "atomic_ekubo",
+    "atomic_univ4",
+)
+_SUPPORTED_HARDFORKS: tuple[str, ...] = ("osaka", "prague", "cancun")
+_UNIV4_MAX_LP_FEE = 1_000_000
+_UNIV4_MAX_TICK_SPACING = 32_767
+_UNIV4_MIN_SQRT_PRICE = 4_295_128_739
+_UNIV4_MAX_SQRT_PRICE = 1_461_446_703_485_210_103_287_273_052_203_988_822_378_723_970_342
 
 _DEFAULT_DOCKER_IMAGE = "ghcr.io/foundry-rs/foundry:latest"
 _DEFAULT_ARTIFACTS_DIR = Path("contracts/out")
 _EXECUTOR_ARTIFACT_REL = "OasisInventoryBurnExecutor.sol/OasisInventoryBurnExecutor.json"
+_ATOMIC_EXECUTOR_ARTIFACT_REL = "OasisAtomicRethBurnExecutor.sol/OasisAtomicRethBurnExecutor.json"
 _DEFAULT_FORK_URL = "https://eth.drpc.org"
+
+# Inventory executor defaults (backward-compatible).
 _DEFAULT_FORK_BLOCK = 26_676_034
 _DEFAULT_MINIPOOLS = "0x3c1441be074932d187f6691bc196232d11b1f764"
 _DEFAULT_RETH_BURN_WEI = 6_026_358_438_978_224
 _DEFAULT_BRIBE_WEI = 91_675_000_000_000
 _DEFAULT_EXECUTOR_RETH_WEI = 1_077_280_000_000_000_000
 _DEFAULT_EXECUTOR_ETH_WEI = 652_420_000_000_000_000
+
+# Atomic Ekubo executor defaults (matches run_atomic_reth_burn_fork_replay.py).
+_DEFAULT_ATOMIC_EKUBO_FORK_BLOCK = 26_676_074
+_DEFAULT_ATOMIC_EKUBO_MINIPOOLS = (
+    "0xda672d8cdfca3a7ade09cf5aa525376def265b24,"
+    "0x58f281001012fbfaacff977ad4f950d50c97eea2,"
+    "0x7ceabf13281b1bb6a35b2b4f01c80a40c801e18f"
+)
+_DEFAULT_ETH_SWAP_IN_WEI = 20_970_089_299_116_378
+_DEFAULT_SQRT_RATIO_LIMIT = "0x00000000400065a8177fae27"
+_DEFAULT_EKUBO_POOL_CONFIG = "0x00000000000000000000000000000000000000000020c49ba5e353f7800003e8"
+_DEFAULT_ATOMIC_EKUBO_BRIBE_WEI = 100_000_000_000_000
+
+# Atomic UniV4 executor defaults (matches Wave 11 block 26,688,871 winner 0x87fdeb79).
+_DEFAULT_ATOMIC_UNIV4_FORK_BLOCK = 26_688_871
+_DEFAULT_ATOMIC_UNIV4_MINIPOOLS = ""
+_DEFAULT_UNIV4_FEE = 20_500
+_DEFAULT_UNIV4_TICK_SPACING = 205
+_DEFAULT_UNIV4_AMOUNT_SPECIFIED = -871_200_000_000_000_000
+_DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96 = "4295128740"
+_DEFAULT_ATOMIC_UNIV4_BRIBE_WEI = 10_971_309_276_998_870
+# Real mainnet winner 0x87fdeb79 bid 96.07% of gross arb profit; bounded < 100% in drill policy.
+_DEFAULT_ATOMIC_UNIV4_MAX_BRIBE_SHARE_BPS = 9_700
+
 _DEFAULT_STARTUP_TIMEOUT_S = 45
 _DEFAULT_BUNDLE_GAS_LIMIT = 1_000_000
 _ADMITTED_FEE_MULTIPLIER_BPS = 11_250  # 1.125x next baseFee (within 1.25x policy cap)
 _BID_EXPLOSION_MULTIPLIER = 10  # 10x next baseFee (reproduces accidental fee-bug spike)
 
-# Canonical Ethereum Mainnet Rocket Pool rETH and prioritized rETH holder donors on fork.
+# Canonical Ethereum Mainnet Rocket Pool rETH, Ekubo Core, Uniswap v4 PoolManager, & donors.
 ROCKET_TOKEN_RETH_ADDRESS = "0xae78736cd615f374d3085123a210448e74fc6393"
+EKUBO_CORE_ADDRESS = "0x00000000000014aa86c5d3c41765bb24e11bd701"
+UNIV4_POOL_MANAGER_ADDRESS = "0x000000000004444c5dc75cb358380d2e3de08a90"
+EKUBO_ETH_RETH_POOL_ID = "0x964a1828ae0e55c939c302b3647a65d77f93f950f14723c0ddbc9e7479758116"
+UNIV4_ETH_RETH_POOL_ID = "0xc1acf514a3d683d0ea55067995c26db8a8f1b87cb110bb24c1e30d3cd8387741"
+EKUBO_MIN_SWAP_LOG_BYTES = 84
 COMPETITOR_RETH_HOLDER_ADDRESS = "0x000000003f645570b6f04a9db0f0623c96a2b081"
 DEFAULT_RETH_DONOR_CANDIDATES: tuple[str, ...] = (
     COMPETITOR_RETH_HOLDER_ADDRESS,
@@ -90,6 +161,9 @@ DEFAULT_RETH_DONOR_CANDIDATES: tuple[str, ...] = (
     "0xba12222222228d8ba445958a75a0704d566bf2c8",  # Balancer Vault
 )
 TOKENS_BURNED_TOPIC0 = "0x" + keccak(b"TokensBurned(address,uint256,uint256,uint256)").hex()
+UNIV4_SWAP_TOPIC0 = (
+    "0x" + keccak(b"Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)").hex()
+)
 
 _RETH_MINIMAL_ABI: list[dict[str, Any]] = [
     {
@@ -126,10 +200,61 @@ _RETH_MINIMAL_ABI: list[dict[str, Any]] = [
 ]
 
 
-def _require_int(value: Any, name: str, *, min_value: int = 0) -> int:
+def _require_int(
+    value: Any,
+    name: str,
+    *,
+    min_value: int = 0,
+    max_value: int | None = None,
+) -> int:
     if type(value) is not int or value < min_value:
         raise ValueError(f"{name} must be an integer >= {min_value}")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{name} must be <= {max_value}")
     return value
+
+
+def resolve_executor_defaults(executor: str) -> dict[str, Any]:
+    """Return canonical fork block, minipools, bribe, hardfork, and share cap for an executor."""
+    if type(executor) is not str or executor not in ALLOWED_EXECUTOR_MODES:
+        raise ValueError(
+            f"unsupported executor: {executor!r}; expected one of {_SUPPORTED_EXECUTORS}"
+        )
+    if executor == "inventory":
+        return {
+            "hardfork": "cancun",
+            "fork_block": _DEFAULT_FORK_BLOCK,
+            "minipools": _DEFAULT_MINIPOOLS,
+            "bribe_wei": _DEFAULT_BRIBE_WEI,
+            "max_bribe_share_bps": DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS,
+        }
+    if executor == "atomic_ekubo":
+        return {
+            "hardfork": "osaka",
+            "fork_block": _DEFAULT_ATOMIC_EKUBO_FORK_BLOCK,
+            "minipools": _DEFAULT_ATOMIC_EKUBO_MINIPOOLS,
+            "bribe_wei": _DEFAULT_ATOMIC_EKUBO_BRIBE_WEI,
+            "max_bribe_share_bps": DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS,
+        }
+    return {
+        "hardfork": "osaka",
+        "fork_block": _DEFAULT_ATOMIC_UNIV4_FORK_BLOCK,
+        "minipools": _DEFAULT_ATOMIC_UNIV4_MINIPOOLS,
+        "bribe_wei": _DEFAULT_ATOMIC_UNIV4_BRIBE_WEI,
+        "max_bribe_share_bps": _DEFAULT_ATOMIC_UNIV4_MAX_BRIBE_SHARE_BPS,
+    }
+
+
+def resolve_hardfork(executor: str, requested: str | None) -> str:
+    """Resolve hardfork: explicit value if provided, else Cancun (inventory) or Osaka (atomic)."""
+    defaults = resolve_executor_defaults(executor)
+    if requested is None:
+        return str(defaults["hardfork"])
+    if type(requested) is not str or requested not in _SUPPORTED_HARDFORKS:
+        raise ValueError(
+            f"unsupported hardfork: {requested!r}; expected one of {_SUPPORTED_HARDFORKS}"
+        )
+    return requested
 
 
 def validate_fork_url(url: str) -> str:
@@ -146,6 +271,23 @@ def validate_fork_url(url: str) -> str:
     if "@" in cleaned or "?" in cleaned or "#" in cleaned:
         raise ValueError("fork URL must not contain userinfo, query string, or fragment")
     return cleaned
+
+
+def redact_url_for_log(url: str) -> str:
+    """Return scheme + host (+ port) with userinfo, path, query, and fragment redacted."""
+    if not isinstance(url, str) or not url.strip():
+        return "<empty-url>"
+    parsed = urlsplit(url.strip())
+    if not parsed.scheme or not parsed.hostname:
+        return "<redacted-url>"
+    host = parsed.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    redacted = f"{parsed.scheme}://{host}{port}"
+    if parsed.path and parsed.path != "/":
+        redacted += "/<redacted>"
+    return redacted
 
 
 def parse_minipools_arg(raw: str) -> tuple[str, ...]:
@@ -167,6 +309,237 @@ def parse_minipools_arg(raw: str) -> tuple[str, ...]:
             raise ValueError("minipools list must not contain the zero address")
         normalized.append(addr)
     return tuple(normalized)
+
+
+def parse_sqrt_ratio_limit(raw: str | int) -> int:
+    """Parse Ekubo `uint96 sqrtRatioLimit` from hex (`0x...`) or decimal integer (> 0)."""
+    if isinstance(raw, bool):
+        raise ValueError("sqrt_ratio_limit must be an integer or hex string, not bool")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            raise ValueError("sqrt_ratio_limit must be non-empty")
+        try:
+            value = int(cleaned, 16) if cleaned.lower().startswith("0x") else int(cleaned, 10)
+        except ValueError as exc:
+            raise ValueError(f"invalid sqrt_ratio_limit: {raw!r}") from exc
+    else:
+        raise ValueError("sqrt_ratio_limit must be an integer or hex string")
+    return _require_int(value, "sqrt_ratio_limit", min_value=1, max_value=_MAX_UINT96)
+
+
+def parse_pool_config(raw: str) -> bytes:
+    """Parse and validate a 32-byte Ekubo `PoolConfig` enforcing zero extension address."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("pool_config must be a non-empty 32-byte hex string")
+    cleaned = raw.strip()
+    if not cleaned.lower().startswith("0x"):
+        raise ValueError("pool_config must be 0x-prefixed hex")
+    hex_body = cleaned[2:]
+    if len(hex_body) != 64:
+        raise ValueError(
+            f"pool_config must be exactly 32 bytes (64 hex chars), got {len(hex_body)}"
+        )
+    try:
+        config_bytes = bytes.fromhex(hex_body)
+    except ValueError as exc:
+        raise ValueError("pool_config contains invalid hex characters") from exc
+    if config_bytes == b"\x00" * 32:
+        raise ValueError("pool_config must not be all-zero")
+    if config_bytes[:20] != b"\x00" * 20:
+        raise ValueError("pool_config top 20 bytes (extension address) must be zero")
+    return config_bytes
+
+
+def parse_sqrt_price_limit_x96(raw: str | int) -> int:
+    """Parse Uniswap v4 `uint160 sqrtPriceLimitX96` strictly within (MIN, MAX) bounds."""
+    if isinstance(raw, bool):
+        raise ValueError("univ4_sqrt_price_limit_x96 must be an integer or hex string, not bool")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            raise ValueError("univ4_sqrt_price_limit_x96 must be non-empty")
+        try:
+            value = int(cleaned, 16) if cleaned.lower().startswith("0x") else int(cleaned, 10)
+        except ValueError as exc:
+            raise ValueError(f"invalid univ4_sqrt_price_limit_x96: {raw!r}") from exc
+    else:
+        raise ValueError("univ4_sqrt_price_limit_x96 must be an integer or hex string")
+    return _require_int(
+        value,
+        "univ4_sqrt_price_limit_x96",
+        min_value=_UNIV4_MIN_SQRT_PRICE + 1,
+        max_value=_UNIV4_MAX_SQRT_PRICE - 1,
+    )
+
+
+def derive_univ4_pool_id(*, reth_address: str, fee: int, tick_spacing: int) -> str:
+    """Derive canonical v4-core `PoolId` = keccak256(abi.encode(0, rETH, fee, tickSpacing, 0))."""
+    reth_norm = normalize_address(reth_address)
+    if reth_norm == _ZERO_ADDRESS:
+        raise ValueError("reth_address must not be the zero address")
+    _require_int(fee, "univ4_fee", min_value=0, max_value=_UNIV4_MAX_LP_FEE)
+    _require_int(tick_spacing, "univ4_tick_spacing", min_value=1, max_value=_UNIV4_MAX_TICK_SPACING)
+    encoded = encode(
+        ["address", "address", "uint24", "int24", "address"],
+        [
+            _ZERO_ADDRESS,
+            Web3.to_checksum_address(reth_norm),
+            fee,
+            tick_spacing,
+            _ZERO_ADDRESS,
+        ],
+    )
+    return "0x" + keccak(encoded).hex()
+
+
+def validate_drill_params(
+    *,
+    executor: str = "inventory",
+    anvil_backend: str = "local",
+    hardfork: str | None = None,
+    fork_url: str = _DEFAULT_FORK_URL,
+    fork_block: int | None = None,
+    minipools: tuple[str, ...] | None = None,
+    reth_burn_wei: int = _DEFAULT_RETH_BURN_WEI,
+    bribe_wei: int | None = None,
+    executor_reth_funding_wei: int = _DEFAULT_EXECUTOR_RETH_WEI,
+    executor_eth_funding_wei: int = _DEFAULT_EXECUTOR_ETH_WEI,
+    eth_swap_in_wei: int = _DEFAULT_ETH_SWAP_IN_WEI,
+    pool_config: str = _DEFAULT_EKUBO_POOL_CONFIG,
+    sqrt_ratio_limit: str | int = _DEFAULT_SQRT_RATIO_LIMIT,
+    skip_ahead: int = 0,
+    univ4_fee: int = _DEFAULT_UNIV4_FEE,
+    univ4_tick_spacing: int = _DEFAULT_UNIV4_TICK_SPACING,
+    univ4_amount_specified: int = _DEFAULT_UNIV4_AMOUNT_SPECIFIED,
+    univ4_sqrt_price_limit_x96: str | int = _DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96,
+    fund_reth_collateral_wei: int = 0,
+    min_reth_out_wei: int = 1,
+    min_net_eth_wei: int = 1,
+    max_bribe_wei: int | None = None,
+    max_bribe_share_bps: int | None = None,
+    startup_timeout_s: int = _DEFAULT_STARTUP_TIMEOUT_S,
+    probe_builders: bool = False,
+    probe_method: BuilderProbeMethod = "HEAD",
+    rpc_budget_db: Path | None = None,
+) -> dict[str, Any]:
+    """Validate every CLI and drill parameter strictly BEFORE checking local binaries."""
+    defaults = resolve_executor_defaults(executor)
+    resolved_executor = cast(PbsExecutorMode, executor)
+    if anvil_backend not in ("local", "docker"):
+        raise ValueError(
+            f"unsupported anvil backend: {anvil_backend!r}; expected 'local' or 'docker'"
+        )
+    resolved_hardfork = resolve_hardfork(resolved_executor, hardfork)
+    safe_fork_url = validate_fork_url(fork_url)
+    resolved_fork_block = int(defaults["fork_block"]) if fork_block is None else fork_block
+    _require_int(resolved_fork_block, "fork_block", min_value=1)
+    _require_int(startup_timeout_s, "startup_timeout_s", min_value=1)
+
+    if type(probe_builders) is not bool:
+        raise ValueError("probe_builders must be a strict bool")
+    if probe_method not in ("HEAD", "eth_chainId"):
+        raise ValueError(f"unsupported probe_method: {probe_method!r}")
+    if probe_builders and rpc_budget_db is None:
+        raise ValueError("--probe-builders requires --rpc-budget-db pointing to RpcBudget DB")
+
+    resolved_minipools = (
+        parse_minipools_arg(str(defaults["minipools"])) if minipools is None else tuple(minipools)
+    )
+    if len(resolved_minipools) > _MAX_MINIPOOLS:
+        raise ValueError(
+            f"minipools count {len(resolved_minipools)} exceeds maximum {_MAX_MINIPOOLS}"
+        )
+    normalized_minipools: list[str] = []
+    for mp in resolved_minipools:
+        addr = normalize_address(mp)
+        if addr == _ZERO_ADDRESS:
+            raise ValueError("minipools list must not contain the zero address")
+        normalized_minipools.append(addr)
+
+    resolved_bribe_wei = int(defaults["bribe_wei"]) if bribe_wei is None else bribe_wei
+    _require_int(resolved_bribe_wei, "bribe_wei", min_value=0)
+    _require_int(fund_reth_collateral_wei, "fund_reth_collateral_wei", min_value=0)
+
+    resolved_max_bribe_wei = DEFAULT_MAX_BRIBE_WEI if max_bribe_wei is None else max_bribe_wei
+    resolved_max_share_bps = (
+        int(defaults["max_bribe_share_bps"]) if max_bribe_share_bps is None else max_bribe_share_bps
+    )
+    validated_policy = PbsBundlePolicy(
+        max_bribe_wei=resolved_max_bribe_wei,
+        max_bribe_share_of_gross_bps=resolved_max_share_bps,
+    )
+
+    parsed_sqrt_limit = 0
+    parsed_pool_config = b""
+    parsed_univ4_sqrt_limit = 0
+
+    if resolved_executor == "inventory":
+        _require_int(reth_burn_wei, "reth_burn_wei", min_value=1)
+        _require_int(executor_reth_funding_wei, "executor_reth_funding_wei", min_value=2)
+        _require_int(executor_eth_funding_wei, "executor_eth_funding_wei", min_value=0)
+        if executor_reth_funding_wei <= reth_burn_wei:
+            raise ValueError("executor_reth_funding_wei must strictly exceed reth_burn_wei")
+        if fund_reth_collateral_wei > 0:
+            raise ValueError("fund_reth_collateral_wei is only supported for atomic executor modes")
+    elif resolved_executor == "atomic_ekubo":
+        _require_int(eth_swap_in_wei, "eth_swap_in_wei", min_value=1, max_value=_MAX_INT128)
+        parsed_sqrt_limit = parse_sqrt_ratio_limit(sqrt_ratio_limit)
+        parsed_pool_config = parse_pool_config(pool_config)
+        _require_int(skip_ahead, "skip_ahead", min_value=0, max_value=_MAX_UINT32)
+        _require_int(min_reth_out_wei, "min_reth_out_wei", min_value=0)
+        _require_int(min_net_eth_wei, "min_net_eth_wei", min_value=1)
+    else:
+        _require_int(univ4_fee, "univ4_fee", min_value=0, max_value=_UNIV4_MAX_LP_FEE)
+        _require_int(
+            univ4_tick_spacing,
+            "univ4_tick_spacing",
+            min_value=1,
+            max_value=_UNIV4_MAX_TICK_SPACING,
+        )
+        if type(univ4_amount_specified) is not int:
+            raise ValueError("univ4_amount_specified must be a signed integer")
+        if (
+            univ4_amount_specified == 0
+            or univ4_amount_specified <= _MIN_INT256
+            or univ4_amount_specified > _MAX_INT256
+        ):
+            raise ValueError(
+                "univ4_amount_specified must be a non-zero int256 strictly greater than int256.min"
+            )
+        parsed_univ4_sqrt_limit = parse_sqrt_price_limit_x96(univ4_sqrt_price_limit_x96)
+        _require_int(min_reth_out_wei, "min_reth_out_wei", min_value=0)
+        _require_int(min_net_eth_wei, "min_net_eth_wei", min_value=1)
+
+    return {
+        "executor": resolved_executor,
+        "anvil_backend": anvil_backend,
+        "hardfork": resolved_hardfork,
+        "fork_url": safe_fork_url,
+        "fork_block": resolved_fork_block,
+        "minipools": tuple(normalized_minipools),
+        "reth_burn_wei": reth_burn_wei,
+        "bribe_wei": resolved_bribe_wei,
+        "executor_reth_funding_wei": executor_reth_funding_wei,
+        "executor_eth_funding_wei": executor_eth_funding_wei,
+        "eth_swap_in_wei": eth_swap_in_wei,
+        "pool_config": parsed_pool_config,
+        "sqrt_ratio_limit": parsed_sqrt_limit,
+        "skip_ahead": skip_ahead,
+        "univ4_fee": univ4_fee,
+        "univ4_tick_spacing": univ4_tick_spacing,
+        "univ4_amount_specified": univ4_amount_specified,
+        "univ4_sqrt_price_limit_x96": parsed_univ4_sqrt_limit,
+        "fund_reth_collateral_wei": fund_reth_collateral_wei,
+        "min_reth_out_wei": min_reth_out_wei,
+        "min_net_eth_wei": min_net_eth_wei,
+        "policy": validated_policy,
+        "startup_timeout_s": startup_timeout_s,
+    }
 
 
 def resolve_anvil_backend(
@@ -192,12 +565,17 @@ def build_anvil_command(
     port: int,
     fork_url: str,
     fork_block: int,
+    hardfork: str = "cancun",
     docker_image: str = _DEFAULT_DOCKER_IMAGE,
     container_name: str | None = None,
 ) -> tuple[list[str], str | None]:
-    """Construct loopback-bound Cancun Anvil mainnet-fork command for local or docker backend."""
-    _require_int(port, "port", min_value=1)
+    """Construct loopback-bound Anvil mainnet-fork command for local or docker backend."""
+    _require_int(port, "port", min_value=1, max_value=65535)
     _require_int(fork_block, "fork_block", min_value=1)
+    if hardfork not in _SUPPORTED_HARDFORKS:
+        raise ValueError(
+            f"unsupported hardfork: {hardfork!r}; expected one of {_SUPPORTED_HARDFORKS}"
+        )
     safe_url = validate_fork_url(fork_url)
     if backend == "local":
         cmd = [
@@ -207,7 +585,7 @@ def build_anvil_command(
             "--port",
             str(port),
             "--hardfork",
-            "cancun",
+            hardfork,
             "--chain-id",
             str(ETHEREUM_MAINNET_CHAIN_ID),
             "--fork-url",
@@ -230,7 +608,7 @@ def build_anvil_command(
         "anvil",
         docker_image,
         "--hardfork",
-        "cancun",
+        hardfork,
         "--chain-id",
         str(ETHEREUM_MAINNET_CHAIN_ID),
         "--fork-url",
@@ -264,6 +642,35 @@ def load_executor_artifact(artifacts_dir: Path) -> tuple[list[dict[str, Any]], s
         raise ValueError(f"malformed artifact ABI or bytecode at {artifact_path}")
     fn_names = {item.get("name") for item in abi if item.get("type") == "function"}
     required_fns = {"executeInventoryBurn", "executeInventoryBurnExact"}
+    missing_fns = sorted(required_fns - fn_names)
+    if missing_fns:
+        raise ValueError(f"artifact missing required functions {missing_fns}; rebuild contracts")
+    return abi, bytecode
+
+
+def load_atomic_executor_artifact(artifacts_dir: Path) -> tuple[list[dict[str, Any]], str]:
+    """Load ABI and 0x-prefixed deployment bytecode for `OasisAtomicRethBurnExecutor`."""
+    artifact_path = artifacts_dir / _ATOMIC_EXECUTOR_ARTIFACT_REL
+    if not artifact_path.is_file():
+        raise FileNotFoundError(
+            f"Foundry artifact missing at {artifact_path}; "
+            "run `cd contracts && forge build` before running atomic drill"
+        )
+    data = json.loads(artifact_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"malformed artifact root at {artifact_path}")
+    abi = data.get("abi")
+    bytecode_obj = data.get("bytecode")
+    bytecode = bytecode_obj.get("object") if isinstance(bytecode_obj, dict) else None
+    if not isinstance(abi, list) or not isinstance(bytecode, str) or not bytecode.startswith("0x"):
+        raise ValueError(f"malformed artifact ABI or bytecode at {artifact_path}")
+    fn_names = {item.get("name") for item in abi if item.get("type") == "function"}
+    required_fns = {
+        "executeAtomicBurnEkubo",
+        "executeAtomicBurnUniV4",
+        "locked_6416899205",
+        "unlockCallback",
+    }
     missing_fns = sorted(required_fns - fn_names)
     if missing_fns:
         raise ValueError(f"artifact missing required functions {missing_fns}; rebuild contracts")
@@ -357,6 +764,145 @@ def extract_tokens_burned_event(
     return None
 
 
+def extract_ekubo_swap_event(
+    logs: list[Any],
+    *,
+    expected_ekubo_address: str,
+    expected_sender: str,
+) -> dict[str, Any] | None:
+    """Decode Ekubo Core anonymous `log0` swap event (`topics == []`, `len(data) >= 84` bytes)."""
+    target_ekubo = normalize_address(expected_ekubo_address)
+    target_sender = normalize_address(expected_sender)
+    for entry in logs:
+        addr = normalize_address(str(entry["address"]))
+        topics = entry.get("topics") or []
+        if addr != target_ekubo or len(topics) != 0:
+            continue
+        raw_data = entry.get("data", b"")
+        data_bytes = (
+            bytes.fromhex(raw_data.removeprefix("0x"))
+            if isinstance(raw_data, str)
+            else bytes(raw_data)
+        )
+        if len(data_bytes) < EKUBO_MIN_SWAP_LOG_BYTES:
+            continue
+        sender = "0x" + data_bytes[0:20].hex()
+        if sender != target_sender:
+            continue
+        pool_id = "0x" + data_bytes[20:52].hex()
+        delta0 = int.from_bytes(data_bytes[52:68], "big", signed=True)
+        delta1 = int.from_bytes(data_bytes[68:84], "big", signed=True)
+        return {
+            "sender": sender,
+            "pool_id": pool_id,
+            "delta0": delta0,
+            "delta1": delta1,
+            "data_bytes": len(data_bytes),
+            "is_known_eth_reth_pool": pool_id == EKUBO_ETH_RETH_POOL_ID,
+        }
+    return None
+
+
+def _check_signed_abi_word(word: bytes, *, byte_width: int, name: str) -> None:
+    pad_len = 32 - byte_width
+    sign_bit = word[pad_len] & 0x80
+    expected_pad = (b"\xff" if sign_bit else b"\x00") * pad_len
+    if word[:pad_len] != expected_pad:
+        raise ValueError(f"non-canonical signed ABI padding in {name}")
+
+
+def _check_unsigned_abi_word(word: bytes, *, byte_width: int, name: str) -> None:
+    pad_len = 32 - byte_width
+    if word[:pad_len] != b"\x00" * pad_len:
+        raise ValueError(f"non-canonical unsigned ABI padding in {name}")
+
+
+def extract_univ4_swap_event(
+    logs: list[Any],
+    *,
+    expected_pool_manager_address: str,
+    expected_pool_id: str,
+    expected_sender: str,
+) -> dict[str, Any] | None:
+    """Decode canonical Uniswap v4 `PoolManager.Swap` log with strict topic and word validation."""
+    target_mgr = normalize_address(expected_pool_manager_address)
+    target_pool_id = expected_pool_id.lower()
+    target_sender = normalize_address(expected_sender)
+    for entry in logs:
+        addr = normalize_address(str(entry["address"]))
+        topics = entry.get("topics") or []
+        if addr != target_mgr or len(topics) != 3:
+            continue
+        topic0 = topics[0]
+        topic0_hex = topic0.lower() if isinstance(topic0, str) else ("0x" + bytes(topic0).hex())
+        if topic0_hex != UNIV4_SWAP_TOPIC0:
+            continue
+        topic1 = topics[1]
+        pool_id_bytes = (
+            bytes.fromhex(topic1.removeprefix("0x")) if isinstance(topic1, str) else bytes(topic1)
+        )
+        if len(pool_id_bytes) != 32:
+            raise ValueError("malformed indexed poolId topic in UniV4 Swap log")
+        pool_id = "0x" + pool_id_bytes.hex()
+        if pool_id != target_pool_id:
+            continue
+        topic2 = topics[2]
+        sender_bytes = (
+            bytes.fromhex(topic2.removeprefix("0x")) if isinstance(topic2, str) else bytes(topic2)
+        )
+        if len(sender_bytes) != 32 or sender_bytes[:12] != b"\x00" * 12:
+            raise ValueError("malformed indexed sender topic in UniV4 Swap log")
+        sender = "0x" + sender_bytes[12:].hex()
+        if sender != target_sender:
+            continue
+        raw_data = entry.get("data", b"")
+        data_bytes = (
+            bytes.fromhex(raw_data.removeprefix("0x"))
+            if isinstance(raw_data, str)
+            else bytes(raw_data)
+        )
+        if len(data_bytes) != 192:
+            raise ValueError(f"unexpected UniV4 Swap data length: {len(data_bytes)}")
+
+        _check_signed_abi_word(data_bytes[0:32], byte_width=16, name="amount0")
+        _check_signed_abi_word(data_bytes[32:64], byte_width=16, name="amount1")
+        _check_unsigned_abi_word(data_bytes[64:96], byte_width=20, name="sqrtPriceX96")
+        _check_unsigned_abi_word(data_bytes[96:128], byte_width=16, name="liquidity")
+        _check_signed_abi_word(data_bytes[128:160], byte_width=3, name="tick")
+        _check_unsigned_abi_word(data_bytes[160:192], byte_width=3, name="fee")
+
+        amount0, amount1, sqrt_price_x96, liquidity, tick, fee = decode(
+            ["int128", "int128", "uint160", "uint128", "int24", "uint24"],
+            data_bytes,
+        )
+        amount0_i = int(amount0)
+        amount1_i = int(amount1)
+        sqrt_price_i = int(sqrt_price_x96)
+        liquidity_i = int(liquidity)
+        tick_i = int(tick)
+        fee_i = int(fee)
+        if not (
+            _MIN_INT128 <= amount0_i <= _MAX_INT128 and _MIN_INT128 <= amount1_i <= _MAX_INT128
+        ):
+            raise ValueError("UniV4 Swap deltas out of int128 bounds")
+        if not (_UNIV4_MIN_SQRT_PRICE <= sqrt_price_i <= _UNIV4_MAX_SQRT_PRICE):
+            raise ValueError(f"UniV4 Swap sqrtPriceX96 out of bounds: {sqrt_price_i}")
+        if fee_i > _UNIV4_MAX_LP_FEE:
+            raise ValueError(f"UniV4 Swap fee exceeds MAX_LP_FEE: {fee_i}")
+        return {
+            "pool_id": pool_id,
+            "sender": sender,
+            "amount0": amount0_i,
+            "amount1": amount1_i,
+            "sqrt_price_x96": sqrt_price_i,
+            "liquidity": liquidity_i,
+            "tick": tick_i,
+            "fee": fee_i,
+            "pool_id_matches": True,
+        }
+    return None
+
+
 def _assert_no_raw_tx_leak(report_bytes: bytes, raw_txs: tuple[str, ...]) -> None:
     lower_bytes = report_bytes.lower()
     for tx_hex in raw_txs:
@@ -389,7 +935,7 @@ def assemble_drill_report(
     next_base_fee_wei: int,
     reth_address: str,
     reth_code_sha256: str,
-    reth_donor: str,
+    reth_donor: str | None,
     executor_address: str,
     minipools: tuple[str, ...],
     reth_burn_wei: int,
@@ -398,19 +944,53 @@ def assemble_drill_report(
     admitted_scenario: dict[str, Any],
     negative_control_a: dict[str, Any],
     negative_control_b: dict[str, Any],
+    negative_control_c: dict[str, Any] | None = None,
+    executor: PbsExecutorMode = "inventory",
+    hardfork: str = "cancun",
+    synthetic_backrun_collateral_wei: int = 0,
+    ekubo_core_address: str | None = None,
+    ekubo_code_sha256: str = "",
+    univ4_pool_manager_address: str | None = None,
+    univ4_code_sha256: str = "",
+    atomic_inputs: dict[str, Any] | None = None,
     builder_probes: tuple[BuilderProbeResult, ...] | None = None,
     redacted_raw_txs: tuple[str, ...] = (),
     retrieved_at: str | None = None,
 ) -> dict[str, Any]:
     """Assemble deterministic `oasis.pbs-bundle-fork-drill.v1` report with SHA-256 hash."""
-    admitted_passed = bool(
-        admitted_scenario["pre_sim_validation"]["admitted"] is True
-        and admitted_scenario["simulation_verdict"]["admitted"] is True
-        and admitted_scenario["execution"]["status"] == 1
-        and admitted_scenario["execution"]["coinbase_residual_wei"] == "0"
-        and admitted_scenario["execution"]["zero_wei_coinbase_residual"] is True
-        and admitted_scenario["execution"]["sentinel_preserved"] is True
+    if executor not in ALLOWED_EXECUTOR_MODES:
+        raise ValueError(f"unsupported executor: {executor!r}")
+    _require_int(
+        synthetic_backrun_collateral_wei,
+        "synthetic_backrun_collateral_wei",
+        min_value=0,
     )
+    is_atomic = executor in ATOMIC_EXECUTOR_MODES
+    real_state_only = (synthetic_backrun_collateral_wei == 0) if is_atomic else False
+
+    if is_atomic:
+        admitted_passed = bool(
+            admitted_scenario["pre_sim_validation"]["admitted"] is True
+            and admitted_scenario["simulation_verdict"]["admitted"] is True
+            and admitted_scenario["execution"]["status"] == 1
+            and admitted_scenario["execution"]["coinbase_residual_wei"] == "0"
+            and admitted_scenario["execution"]["zero_wei_coinbase_residual"] is True
+            and admitted_scenario["execution"]["zero_inventory_start"] is True
+            and admitted_scenario["execution"]["zero_reth_residual"] is True
+            and admitted_scenario["execution"]["zero_wei_atomic_residual"] is True
+            and admitted_scenario["execution"]["tokens_burned_event_verified"] is True
+            and admitted_scenario["execution"]["swap_event_verified"] is True
+        )
+    else:
+        admitted_passed = bool(
+            admitted_scenario["pre_sim_validation"]["admitted"] is True
+            and admitted_scenario["simulation_verdict"]["admitted"] is True
+            and admitted_scenario["execution"]["status"] == 1
+            and admitted_scenario["execution"]["coinbase_residual_wei"] == "0"
+            and admitted_scenario["execution"]["zero_wei_coinbase_residual"] is True
+            and admitted_scenario["execution"]["sentinel_preserved"] is True
+        )
+
     neg_a_blocked = bool(
         negative_control_a["validation"]["admitted"] is False
         and "fee_cap_exceeds_multiplier" in negative_control_a["validation"]["rejection_reasons"]
@@ -425,37 +1005,107 @@ def assemble_drill_report(
         and negative_control_b["execution"]["executor_reth_unchanged"] is True
         and negative_control_b["execution"]["executor_eth_unchanged"] is True
     )
-    all_passed = admitted_passed and neg_a_blocked and neg_b_rejected
+    neg_c_blocked: bool | None = None
+    if negative_control_c is not None:
+        neg_c_blocked = bool(
+            negative_control_c["validation"]["admitted"] is False
+            and "bribe_exceeds_cap" in negative_control_c["validation"]["rejection_reasons"]
+            and negative_control_c["executed_on_fork"] is False
+            and negative_control_c["blocked_before_simulation"] is True
+        )
+    all_passed = (
+        admitted_passed
+        and neg_a_blocked
+        and neg_b_rejected
+        and (True if neg_c_blocked is None else neg_c_blocked)
+    )
+
+    fork_provenance: dict[str, Any] = {
+        "fork_url": redact_url_for_log(fork_url),
+        "fork_block_number": fork_block_number,
+        "fork_block_hash": fork_block_hash.lower(),
+        "fork_block_timestamp": fork_block_timestamp,
+        "fork_base_fee_wei": str(fork_base_fee_wei),
+        "state_block_number": state_block_number,
+        "target_block": target_block,
+        "next_base_fee_wei": str(next_base_fee_wei),
+        "real_state_only": real_state_only,
+        "synthetic_backrun_collateral_wei": str(synthetic_backrun_collateral_wei),
+        "reth_address": normalize_address(reth_address),
+        "reth_code_sha256": reth_code_sha256,
+        "reth_donor": normalize_address(reth_donor) if reth_donor is not None else None,
+        "executor_address": normalize_address(executor_address),
+    }
+    if is_atomic:
+        fork_provenance["ekubo_core_address"] = (
+            normalize_address(ekubo_core_address)
+            if ekubo_core_address is not None
+            else EKUBO_CORE_ADDRESS
+        )
+        fork_provenance["ekubo_code_sha256"] = ekubo_code_sha256
+        fork_provenance["univ4_pool_manager_address"] = (
+            normalize_address(univ4_pool_manager_address)
+            if univ4_pool_manager_address is not None
+            else UNIV4_POOL_MANAGER_ADDRESS
+        )
+        fork_provenance["univ4_code_sha256"] = univ4_code_sha256
+
+    drill_inputs: dict[str, Any] = {
+        "executor": executor,
+        "minipools": list(minipools),
+        "minipool_count": len(minipools),
+        "bribe_wei": str(bribe_wei),
+        "fund_reth_collateral_wei": str(synthetic_backrun_collateral_wei),
+    }
+    if is_atomic:
+        if atomic_inputs is not None:
+            drill_inputs.update(atomic_inputs)
+    else:
+        drill_inputs["reth_burn_wei"] = str(reth_burn_wei)
+
+    scenarios: dict[str, Any] = {
+        "admitted_pbs_bundle": admitted_scenario,
+        "negative_control_a_bid_explosion": negative_control_a,
+        "negative_control_b_zero_revert": negative_control_b,
+    }
+    if negative_control_c is not None:
+        scenarios["negative_control_c_bribe_cap"] = negative_control_c
+
+    summary: dict[str, Any] = {
+        "admitted_scenario_passed": admitted_passed,
+        "negative_control_a_blocked": neg_a_blocked,
+        "negative_control_b_rejected": neg_b_rejected,
+        "zero_wei_coinbase_residual": admitted_scenario["execution"]["coinbase_residual_wei"]
+        == "0",
+        "zero_wei_revert_coinbase_paid": negative_control_b["execution"]["coinbase_diff_wei"]
+        == "0",
+        "raw_signed_tx_redacted": True,
+        "all_invariants_passed": all_passed,
+    }
+    if neg_c_blocked is not None:
+        summary["negative_control_c_blocked"] = neg_c_blocked
+    if is_atomic:
+        summary["zero_inventory_atomic_start"] = bool(
+            admitted_scenario["execution"]["zero_inventory_start"]
+        )
+        summary["zero_wei_atomic_residual"] = bool(
+            admitted_scenario["execution"]["zero_wei_atomic_residual"]
+        )
 
     report: dict[str, Any] = {
         "schema": _SCHEMA,
+        "executor": executor,
         "shadow_only": True,
         "execution_eligible": False,
         "release_permitted": False,
+        "real_state_only": real_state_only,
+        "synthetic_backrun_collateral_wei": str(synthetic_backrun_collateral_wei),
         "retrieved_at": retrieved_at or datetime.now(UTC).isoformat(),
         "chain_id": ETHEREUM_MAINNET_CHAIN_ID,
-        "hardfork": "cancun",
+        "hardfork": hardfork,
         "anvil_backend": anvil_backend,
-        "fork_provenance": {
-            "fork_url": fork_url,
-            "fork_block_number": fork_block_number,
-            "fork_block_hash": fork_block_hash.lower(),
-            "fork_block_timestamp": fork_block_timestamp,
-            "fork_base_fee_wei": str(fork_base_fee_wei),
-            "state_block_number": state_block_number,
-            "target_block": target_block,
-            "next_base_fee_wei": str(next_base_fee_wei),
-            "reth_address": normalize_address(reth_address),
-            "reth_code_sha256": reth_code_sha256,
-            "reth_donor": normalize_address(reth_donor),
-            "executor_address": normalize_address(executor_address),
-        },
-        "drill_inputs": {
-            "minipools": list(minipools),
-            "minipool_count": len(minipools),
-            "reth_burn_wei": str(reth_burn_wei),
-            "bribe_wei": str(bribe_wei),
-        },
+        "fork_provenance": fork_provenance,
+        "drill_inputs": drill_inputs,
         "policy": {
             "max_bribe_wei": str(policy.max_bribe_wei),
             "max_bribe_share_of_gross_bps": policy.max_bribe_share_of_gross_bps,
@@ -466,22 +1116,8 @@ def assemble_drill_report(
         },
         "builder_catalog": [asdict(ep) for ep in DEFAULT_PBS_BUILDER_CATALOG],
         "builder_probes": None if builder_probes is None else [asdict(p) for p in builder_probes],
-        "scenarios": {
-            "admitted_pbs_bundle": admitted_scenario,
-            "negative_control_a_bid_explosion": negative_control_a,
-            "negative_control_b_zero_revert": negative_control_b,
-        },
-        "summary": {
-            "admitted_scenario_passed": admitted_passed,
-            "negative_control_a_blocked": neg_a_blocked,
-            "negative_control_b_rejected": neg_b_rejected,
-            "zero_wei_coinbase_residual": admitted_scenario["execution"]["coinbase_residual_wei"]
-            == "0",
-            "zero_wei_revert_coinbase_paid": negative_control_b["execution"]["coinbase_diff_wei"]
-            == "0",
-            "raw_signed_tx_redacted": True,
-            "all_invariants_passed": all_passed,
-        },
+        "scenarios": scenarios,
+        "summary": summary,
     }
     _assert_no_floats(report)
     canonical_body = canonical_json(report)
@@ -520,6 +1156,16 @@ def _rpc_request(w3: Web3, method: str, params: list[Any]) -> Any:
     if not isinstance(resp, dict) or "result" not in resp:
         raise RuntimeError(f"malformed Anvil JSON-RPC response for {method}: {resp!r}")
     return resp["result"]
+
+
+def _assert_loopback_w3_provider(w3: Web3) -> None:
+    """Fail closed unless `w3` connects strictly to a local loopback Anvil RPC."""
+    endpoint = str(getattr(w3.provider, "endpoint_uri", "") or "").strip()
+    if not (endpoint.startswith("http://127.0.0.1:") or endpoint.startswith("http://localhost:")):
+        raise ValueError(
+            "synthetic collateral funding via anvil_setBalance is permitted ONLY on a local "
+            "loopback Anvil RPC (127.0.0.1 / localhost)"
+        )
 
 
 def _sign_eip1559_tx(
@@ -598,6 +1244,41 @@ def _deploy_executor(
     receipt = _send_setup_tx(w3, owner, tx_data)
     if receipt["status"] != 1 or not receipt.get("contractAddress"):
         raise RuntimeError(f"OasisInventoryBurnExecutor deployment failed: {receipt['status']}")
+    return w3.eth.contract(address=receipt["contractAddress"], abi=abi)
+
+
+def _deploy_atomic_executor(
+    w3: Web3,
+    owner: Any,
+    abi: list[dict[str, Any]],
+    bytecode: str,
+    *,
+    reth_address: str,
+    ekubo_core_address: str,
+    univ4_pool_manager_address: str,
+    guardian_address: str,
+    treasury_address: str,
+    revenue_sink_address: str,
+) -> Any:
+    factory = w3.eth.contract(abi=abi, bytecode=bytecode)
+    tx_data = factory.constructor(
+        Web3.to_checksum_address(reth_address),
+        Web3.to_checksum_address(ekubo_core_address),
+        Web3.to_checksum_address(univ4_pool_manager_address),
+        Web3.to_checksum_address(owner.address),
+        Web3.to_checksum_address(guardian_address),
+        Web3.to_checksum_address(treasury_address),
+        Web3.to_checksum_address(revenue_sink_address),
+    ).build_transaction(
+        {
+            "chainId": ETHEREUM_MAINNET_CHAIN_ID,
+            "nonce": w3.eth.get_transaction_count(owner.address),
+            "gas": 5_000_000,
+        }
+    )
+    receipt = _send_setup_tx(w3, owner, tx_data)
+    if receipt["status"] != 1 or not receipt.get("contractAddress"):
+        raise RuntimeError(f"OasisAtomicRethBurnExecutor deployment failed: {receipt['status']}")
     return w3.eth.contract(address=receipt["contractAddress"], abi=abi)
 
 
@@ -704,31 +1385,125 @@ def _receipt_tx_hash_hex(receipt: TxReceipt) -> str:
     return raw.lower() if isinstance(raw, str) else ("0x" + bytes(raw).hex())
 
 
+def _build_atomic_contract_fn(
+    executor_contract: Any,
+    *,
+    executor_mode: Literal["atomic_ekubo", "atomic_univ4"],
+    deadline: int,
+    reth_cs: str,
+    checksum_minipools: Sequence[str],
+    bribe_wei: int,
+    min_reth_out_wei: int,
+    min_net_eth_wei: int,
+    pool_config_bytes: bytes,
+    sqrt_ratio_limit: int,
+    eth_swap_in_wei: int,
+    skip_ahead: int,
+    univ4_fee: int,
+    univ4_tick_spacing: int,
+    univ4_amount_specified: int,
+    univ4_sqrt_price_limit_x96: int,
+) -> Any:
+    minipools_list = list(checksum_minipools)
+    if executor_mode == "atomic_ekubo":
+        ekubo_params = (
+            deadline,
+            pool_config_bytes,
+            sqrt_ratio_limit,
+            eth_swap_in_wei,
+            skip_ahead,
+            min_reth_out_wei,
+            bribe_wei,
+            min_net_eth_wei,
+            minipools_list,
+        )
+        return executor_contract.functions.executeAtomicBurnEkubo(ekubo_params)
+    pool_key = (
+        Web3.to_checksum_address(_ZERO_ADDRESS),
+        reth_cs,
+        univ4_fee,
+        univ4_tick_spacing,
+        Web3.to_checksum_address(_ZERO_ADDRESS),
+    )
+    univ4_params = (
+        deadline,
+        pool_key,
+        univ4_amount_specified,
+        univ4_sqrt_price_limit_x96,
+        min_reth_out_wei,
+        bribe_wei,
+        min_net_eth_wei,
+        minipools_list,
+    )
+    return executor_contract.functions.executeAtomicBurnUniV4(univ4_params)
+
+
 def run_pbs_bundle_drill_on_w3(
     w3: Web3,
     *,
     anvil_backend: Literal["local", "docker"],
     fork_url: str,
+    executor: PbsExecutorMode = "inventory",
+    hardfork: str | None = None,
     artifacts_dir: Path = _DEFAULT_ARTIFACTS_DIR,
     reth_address: str = ROCKET_TOKEN_RETH_ADDRESS,
+    ekubo_core_address: str = EKUBO_CORE_ADDRESS,
+    univ4_pool_manager_address: str = UNIV4_POOL_MANAGER_ADDRESS,
     reth_donor: str | None = None,
-    minipools: tuple[str, ...] = (_DEFAULT_MINIPOOLS,),
+    minipools: tuple[str, ...] | None = None,
     reth_burn_wei: int = _DEFAULT_RETH_BURN_WEI,
-    bribe_wei: int = _DEFAULT_BRIBE_WEI,
+    bribe_wei: int | None = None,
     executor_reth_funding_wei: int = _DEFAULT_EXECUTOR_RETH_WEI,
     executor_eth_funding_wei: int = _DEFAULT_EXECUTOR_ETH_WEI,
+    eth_swap_in_wei: int = _DEFAULT_ETH_SWAP_IN_WEI,
+    pool_config: str = _DEFAULT_EKUBO_POOL_CONFIG,
+    sqrt_ratio_limit: str | int = _DEFAULT_SQRT_RATIO_LIMIT,
+    skip_ahead: int = 0,
+    univ4_fee: int = _DEFAULT_UNIV4_FEE,
+    univ4_tick_spacing: int = _DEFAULT_UNIV4_TICK_SPACING,
+    univ4_amount_specified: int = _DEFAULT_UNIV4_AMOUNT_SPECIFIED,
+    univ4_sqrt_price_limit_x96: str | int = _DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96,
+    fund_reth_collateral_wei: int = 0,
+    min_reth_out_wei: int = 1,
+    min_net_eth_wei: int = 1,
     policy: PbsBundlePolicy | None = None,
     use_access_list: bool = True,
     builder_probes: tuple[BuilderProbeResult, ...] | None = None,
 ) -> dict[str, Any]:
-    """Rehearse all 3 PBS bundle scenarios against an already-running Cancun Anvil fork."""
-    _require_int(reth_burn_wei, "reth_burn_wei", min_value=1)
-    _require_int(bribe_wei, "bribe_wei", min_value=0)
-    _require_int(executor_reth_funding_wei, "executor_reth_funding_wei", min_value=2)
-    _require_int(executor_eth_funding_wei, "executor_eth_funding_wei", min_value=0)
-    if executor_reth_funding_wei <= reth_burn_wei:
-        raise ValueError("executor_reth_funding_wei must strictly exceed reth_burn_wei (sentinel)")
-    active_policy = policy or PbsBundlePolicy()
+    """Rehearse all 4 PBS bundle scenarios against an already-running Anvil fork."""
+    validated = validate_drill_params(
+        executor=executor,
+        anvil_backend=anvil_backend,
+        hardfork=hardfork,
+        fork_url=fork_url,
+        fork_block=1,
+        minipools=minipools,
+        reth_burn_wei=reth_burn_wei,
+        bribe_wei=bribe_wei,
+        executor_reth_funding_wei=executor_reth_funding_wei,
+        executor_eth_funding_wei=executor_eth_funding_wei,
+        eth_swap_in_wei=eth_swap_in_wei,
+        pool_config=pool_config,
+        sqrt_ratio_limit=sqrt_ratio_limit,
+        skip_ahead=skip_ahead,
+        univ4_fee=univ4_fee,
+        univ4_tick_spacing=univ4_tick_spacing,
+        univ4_amount_specified=univ4_amount_specified,
+        univ4_sqrt_price_limit_x96=univ4_sqrt_price_limit_x96,
+        fund_reth_collateral_wei=fund_reth_collateral_wei,
+        min_reth_out_wei=min_reth_out_wei,
+        min_net_eth_wei=min_net_eth_wei,
+        max_bribe_wei=policy.max_bribe_wei if policy is not None else None,
+        max_bribe_share_bps=(policy.max_bribe_share_of_gross_bps if policy is not None else None),
+        startup_timeout_s=1,
+    )
+    resolved_executor: PbsExecutorMode = validated["executor"]
+    resolved_hardfork: str = validated["hardfork"]
+    resolved_minipools: tuple[str, ...] = validated["minipools"]
+    resolved_bribe_wei: int = validated["bribe_wei"]
+    synthetic_collateral_wei: int = validated["fund_reth_collateral_wei"]
+    active_policy: PbsBundlePolicy = policy if policy is not None else validated["policy"]
+    is_atomic = resolved_executor in ATOMIC_EXECUTOR_MODES
 
     chain_id = int(w3.eth.chain_id)
     if chain_id != ETHEREUM_MAINNET_CHAIN_ID:
@@ -751,10 +1526,25 @@ def run_pbs_bundle_drill_on_w3(
         raise RuntimeError(f"rETH target {reth_cs} has empty runtime bytecode on fork")
     reth_code_sha256 = sha256_hex(reth_code)
 
+    ekubo_cs = Web3.to_checksum_address(normalize_address(ekubo_core_address))
+    univ4_cs = Web3.to_checksum_address(normalize_address(univ4_pool_manager_address))
+    ekubo_code_sha256 = ""
+    univ4_code_sha256 = ""
+    if is_atomic:
+        ekubo_code = bytes(w3.eth.get_code(ekubo_cs))
+        if resolved_executor == "atomic_ekubo" and not ekubo_code:
+            raise RuntimeError(f"Ekubo Core target {ekubo_cs} has empty runtime bytecode on fork")
+        ekubo_code_sha256 = sha256_hex(ekubo_code) if ekubo_code else ""
+        univ4_code = bytes(w3.eth.get_code(univ4_cs))
+        if resolved_executor == "atomic_univ4" and not univ4_code:
+            raise RuntimeError(
+                f"Uniswap v4 PoolManager target {univ4_cs} has empty runtime bytecode on fork"
+            )
+        univ4_code_sha256 = sha256_hex(univ4_code) if univ4_code else ""
+
     resolved_artifacts = (
         artifacts_dir if artifacts_dir.is_absolute() else _REPO_ROOT / artifacts_dir
     )
-    exec_abi, exec_bin = load_executor_artifact(resolved_artifacts)
 
     owner = Account.create()
     operator = Account.create()
@@ -779,44 +1569,75 @@ def run_pbs_bundle_drill_on_w3(
     _rpc_request(w3, "anvil_setCoinbase", [coinbase_cs])
     _rpc_request(w3, "anvil_setBalance", [coinbase_cs, hex(10 * 10**18)])
 
-    executor = _deploy_executor(
-        w3,
-        owner,
-        exec_abi,
-        exec_bin,
-        reth_address=reth_cs,
-        guardian_address=guardian.address,
-        treasury_address=treasury.address,
-        revenue_sink_address=revenue_sink.address,
-    )
-    _call_setup_fn(w3, owner, executor.functions.setOperator(operator.address, True))
-    checksum_minipools = [Web3.to_checksum_address(mp) for mp in minipools]
-    for mp in checksum_minipools:
-        _call_setup_fn(w3, owner, executor.functions.setApprovedMinipool(mp, True))
+    if is_atomic and synthetic_collateral_wei > 0:
+        _assert_loopback_w3_provider(w3)
+        reth_eth_before = int(w3.eth.get_balance(reth_cs))
+        target_reth_eth = reth_eth_before + synthetic_collateral_wei
+        _rpc_request(w3, "anvil_setBalance", [reth_cs, hex(target_reth_eth)])
+        if int(w3.eth.get_balance(reth_cs)) != target_reth_eth:
+            raise RuntimeError("anvil_setBalance failed to seed synthetic rETH collateral")
 
-    default_max_bribe = int(executor.functions.maxBribeWei().call())
-    if bribe_wei > default_max_bribe:
-        _call_setup_fn(w3, owner, executor.functions.setMaxBribeWei(bribe_wei))
-
+    checksum_minipools = [Web3.to_checksum_address(mp) for mp in resolved_minipools]
     reth_contract = w3.eth.contract(address=reth_cs, abi=_RETH_MINIMAL_ABI)
-    chosen_donor = _fund_executor_reth_via_impersonation(
-        w3,
-        reth_contract=reth_contract,
-        donor_address=reth_donor,
-        executor_address=executor.address,
-        amount_wei=executor_reth_funding_wei,
-    )
-    _rpc_request(w3, "anvil_setBalance", [executor.address, hex(executor_eth_funding_wei)])
 
-    min_dust_sentinel_wei = int(executor.functions.minDustSentinelWei().call())
-    expected_eth_out_wei = int(reth_contract.functions.getEthValue(reth_burn_wei).call())
-    if expected_eth_out_wei <= bribe_wei:
-        raise RuntimeError(
-            f"expected ETH out ({expected_eth_out_wei} wei) must exceed bribe ({bribe_wei} wei)"
+    chosen_donor: str | None = None
+    min_dust_sentinel_wei = 0
+    if is_atomic:
+        atomic_abi, atomic_bin = load_atomic_executor_artifact(resolved_artifacts)
+        exec_contract = _deploy_atomic_executor(
+            w3,
+            owner,
+            atomic_abi,
+            atomic_bin,
+            reth_address=reth_cs,
+            ekubo_core_address=ekubo_cs,
+            univ4_pool_manager_address=univ4_cs,
+            guardian_address=guardian.address,
+            treasury_address=treasury.address,
+            revenue_sink_address=revenue_sink.address,
         )
-    min_net_eth_after_bribe_wei = expected_eth_out_wei - bribe_wei
+    else:
+        exec_abi, exec_bin = load_executor_artifact(resolved_artifacts)
+        exec_contract = _deploy_executor(
+            w3,
+            owner,
+            exec_abi,
+            exec_bin,
+            reth_address=reth_cs,
+            guardian_address=guardian.address,
+            treasury_address=treasury.address,
+            revenue_sink_address=revenue_sink.address,
+        )
 
-    # Capture canonical parent snapshot shared by all 3 drill scenarios.
+    _call_setup_fn(w3, owner, exec_contract.functions.setOperator(operator.address, True))
+    for mp in checksum_minipools:
+        _call_setup_fn(w3, owner, exec_contract.functions.setApprovedMinipool(mp, True))
+
+    default_max_bribe = int(exec_contract.functions.maxBribeWei().call())
+    if resolved_bribe_wei > default_max_bribe:
+        _call_setup_fn(w3, owner, exec_contract.functions.setMaxBribeWei(resolved_bribe_wei))
+
+    if is_atomic:
+        # ZERO-INVENTORY invariant: never seed ETH or rETH into `exec_contract`.
+        pre_eth = int(w3.eth.get_balance(exec_contract.address))
+        pre_reth = int(reth_contract.functions.balanceOf(exec_contract.address).call())
+        if pre_eth != 0 or pre_reth != 0:
+            raise RuntimeError(
+                f"atomic executor must start with 0 wei ETH and 0 wei rETH; "
+                f"got eth={pre_eth}, reth={pre_reth}"
+            )
+    else:
+        chosen_donor = _fund_executor_reth_via_impersonation(
+            w3,
+            reth_contract=reth_contract,
+            donor_address=reth_donor,
+            executor_address=exec_contract.address,
+            amount_wei=executor_reth_funding_wei,
+        )
+        _rpc_request(w3, "anvil_setBalance", [exec_contract.address, hex(executor_eth_funding_wei)])
+        min_dust_sentinel_wei = int(exec_contract.functions.minDustSentinelWei().call())
+
+    # Capture canonical parent snapshot shared by all 4 drill scenarios.
     snapshot_1 = _rpc_request(w3, "evm_snapshot", [])
     state_block = w3.eth.get_block("latest")
     state_block_number = int(state_block["number"])
@@ -837,38 +1658,121 @@ def run_pbs_bundle_drill_on_w3(
     builder_targets = tuple(ep.name for ep in DEFAULT_PBS_BUILDER_CATALOG)
     operator_nonce = w3.eth.get_transaction_count(operator.address)
     operator_cs = Web3.to_checksum_address(operator.address)
-    executor_cs = Web3.to_checksum_address(executor.address)
+    executor_cs = Web3.to_checksum_address(exec_contract.address)
     deadline = state_timestamp + 600
     all_raw_txs: list[str] = []
 
-    # ------------------------------------------------------------------
-    # Scenario 1: Admitted PBS Bundle (executeInventoryBurnExact + AL)
-    # ------------------------------------------------------------------
-    exact_params = (
-        deadline,
-        reth_burn_wei,
-        expected_eth_out_wei,
-        bribe_wei,
-        min_net_eth_after_bribe_wei,
-        checksum_minipools,
-    )
-    exact_calldata = _encode_calldata(executor.functions.executeInventoryBurnExact(exact_params))
+    expected_univ4_pool_id: str | None = None
+    atomic_inputs: dict[str, Any] | None = None
+    expected_eth_out_wei = 0
+    min_net_eth_after_bribe_wei = 0
+
+    if not is_atomic:
+        expected_eth_out_wei = int(reth_contract.functions.getEthValue(reth_burn_wei).call())
+        if expected_eth_out_wei <= resolved_bribe_wei:
+            raise RuntimeError(
+                f"expected ETH out ({expected_eth_out_wei} wei) must exceed bribe "
+                f"({resolved_bribe_wei} wei)"
+            )
+        min_net_eth_after_bribe_wei = expected_eth_out_wei - resolved_bribe_wei
+        expected_gross_wei = expected_eth_out_wei
+        exact_params = (
+            deadline,
+            reth_burn_wei,
+            expected_eth_out_wei,
+            resolved_bribe_wei,
+            min_net_eth_after_bribe_wei,
+            checksum_minipools,
+        )
+        admitted_fn = exec_contract.functions.executeInventoryBurnExact(exact_params)
+        admitted_path = "executeInventoryBurnExact"
+    else:
+        atomic_mode = cast(Literal["atomic_ekubo", "atomic_univ4"], resolved_executor)
+        if atomic_mode == "atomic_univ4":
+            expected_univ4_pool_id = derive_univ4_pool_id(
+                reth_address=reth_cs,
+                fee=validated["univ4_fee"],
+                tick_spacing=validated["univ4_tick_spacing"],
+            )
+            atomic_inputs = {
+                "univ4_fee": validated["univ4_fee"],
+                "univ4_tick_spacing": validated["univ4_tick_spacing"],
+                "univ4_amount_specified": str(validated["univ4_amount_specified"]),
+                "univ4_sqrt_price_limit_x96": str(validated["univ4_sqrt_price_limit_x96"]),
+                "univ4_pool_id": expected_univ4_pool_id,
+                "min_reth_out_wei": str(validated["min_reth_out_wei"]),
+                "min_net_eth_wei": str(validated["min_net_eth_wei"]),
+            }
+            admitted_path = "executeAtomicBurnUniV4"
+        else:
+            atomic_inputs = {
+                "pool_config": "0x" + validated["pool_config"].hex(),
+                "sqrt_ratio_limit": f"0x{validated['sqrt_ratio_limit']:024x}",
+                "eth_swap_in_wei": str(validated["eth_swap_in_wei"]),
+                "skip_ahead": validated["skip_ahead"],
+                "min_reth_out_wei": str(validated["min_reth_out_wei"]),
+                "min_net_eth_wei": str(validated["min_net_eth_wei"]),
+            }
+            admitted_path = "executeAtomicBurnEkubo"
+
+        admitted_fn = _build_atomic_contract_fn(
+            exec_contract,
+            executor_mode=atomic_mode,
+            deadline=deadline,
+            reth_cs=reth_cs,
+            checksum_minipools=checksum_minipools,
+            bribe_wei=resolved_bribe_wei,
+            min_reth_out_wei=validated["min_reth_out_wei"],
+            min_net_eth_wei=validated["min_net_eth_wei"],
+            pool_config_bytes=validated["pool_config"],
+            sqrt_ratio_limit=validated["sqrt_ratio_limit"],
+            eth_swap_in_wei=validated["eth_swap_in_wei"],
+            skip_ahead=validated["skip_ahead"],
+            univ4_fee=validated["univ4_fee"],
+            univ4_tick_spacing=validated["univ4_tick_spacing"],
+            univ4_amount_specified=validated["univ4_amount_specified"],
+            univ4_sqrt_price_limit_x96=validated["univ4_sqrt_price_limit_x96"],
+        )
+        # Pure read-only eth_call preview computes exact expected gross profit before signing.
+        _prev_reth, prev_eth_owed, prev_eth_redeemed, prev_net_eth = admitted_fn.call(
+            {"from": operator_cs}
+        )
+        expected_gross_wei = int(prev_eth_redeemed) - int(prev_eth_owed)
+        preview_gross_from_net = int(prev_net_eth) + resolved_bribe_wei
+        if expected_gross_wei != preview_gross_from_net:
+            raise RuntimeError(
+                "atomic eth_call preview accounting mismatch: "
+                f"redeemed-owed={expected_gross_wei}, net+bribe={preview_gross_from_net}"
+            )
+        if expected_gross_wei <= resolved_bribe_wei:
+            raise RuntimeError(
+                f"expected atomic gross profit ({expected_gross_wei} wei) must exceed bribe "
+                f"({resolved_bribe_wei} wei)"
+            )
+
+    admitted_calldata = _encode_calldata(admitted_fn)
     access_list: list[dict[str, Any]] = []
     if use_access_list:
         access_list = _build_optimal_access_list(
             w3,
             sender_cs=operator_cs,
             target_cs=executor_cs,
-            calldata=exact_calldata,
+            calldata=admitted_calldata,
             coinbase_cs=coinbase_cs,
         )
+
+    # ------------------------------------------------------------------
+    # Scenario 1: Admitted PBS Bundle (0 priority fee, 1.125x baseFee)
+    # ------------------------------------------------------------------
+    exec_reth_before = int(reth_contract.functions.balanceOf(executor_cs).call())
+    exec_eth_before = int(w3.eth.get_balance(executor_cs))
 
     admitted_raw_bytes, admitted_raw_hex = _sign_eip1559_tx(
         operator,
         chain_id=ETHEREUM_MAINNET_CHAIN_ID,
         nonce=operator_nonce,
         to_address=executor_cs,
-        data=exact_calldata,
+        data=admitted_calldata,
         gas_limit=_DEFAULT_BUNDLE_GAS_LIMIT,
         max_fee_per_gas_wei=admitted_max_fee_wei,
         max_priority_fee_per_gas_wei=0,
@@ -884,8 +1788,8 @@ def run_pbs_bundle_drill_on_w3(
         max_timestamp=state_timestamp + active_policy.max_slot_window_s,
         raw_txs=(admitted_raw_hex,),
         reverting_tx_hashes=(),
-        expected_bribe_wei=bribe_wei,
-        expected_gross_wei=expected_eth_out_wei,
+        expected_bribe_wei=resolved_bribe_wei,
+        expected_gross_wei=expected_gross_wei,
         max_fee_per_gas_wei=admitted_max_fee_wei,
         max_priority_fee_per_gas_wei=0,
         gas_limit=_DEFAULT_BUNDLE_GAS_LIMIT,
@@ -893,9 +1797,15 @@ def run_pbs_bundle_drill_on_w3(
         shadow_only=True,
         execution_eligible=False,
         release_permitted=False,
+        executor_mode=resolved_executor,
     )
     admitted_validation = validate_pbs_bundle_envelope(
-        admitted_envelope, next_base_fee_wei, active_policy
+        admitted_envelope,
+        next_base_fee_wei,
+        active_policy,
+        executor_mode=resolved_executor,
+        executor_eth_before_wei=exec_eth_before,
+        executor_reth_before_wei=exec_reth_before,
     )
     if not admitted_validation.admitted:
         raise RuntimeError(
@@ -910,8 +1820,6 @@ def run_pbs_bundle_drill_on_w3(
         build_mev_sim_bundle_payload(admitted_envelope, request_id=2)
     )
 
-    exec_reth_before = int(reth_contract.functions.balanceOf(executor_cs).call())
-    exec_eth_before = int(w3.eth.get_balance(executor_cs))
     op_eth_before = int(w3.eth.get_balance(operator_cs))
     cb_eth_before = int(w3.eth.get_balance(coinbase_cs))
 
@@ -930,40 +1838,213 @@ def run_pbs_bundle_drill_on_w3(
     admitted_block_base_fee = int(admitted_block.get("baseFeePerGas", 0))
     admitted_tx_gas_fee = admitted_gas_used * admitted_eff_gas_price
     admitted_coinbase_diff = cb_eth_after - cb_eth_before
-    admitted_reth_burned = exec_reth_before - exec_reth_after
-    admitted_bribe_paid = bribe_wei if admitted_status == 1 else 0
-    admitted_eth_received = (
-        (exec_eth_after - exec_eth_before) + admitted_bribe_paid if admitted_status == 1 else 0
-    )
+    admitted_bribe_paid = resolved_bribe_wei if admitted_status == 1 else 0
     admitted_op_residual = (op_eth_before - op_eth_after) - admitted_tx_gas_fee
 
+    admitted_logs = list(admitted_receipt["logs"])
     burned_event = extract_tokens_burned_event(
-        list(admitted_receipt["logs"]),
+        admitted_logs,
         expected_reth_address=reth_cs,
         expected_burner=executor_cs,
     )
-    log_eth_residual = (
-        admitted_eth_received - burned_event["eth_amount_wei"] if burned_event is not None else 0
-    )
-    sentinel_preserved = (
-        exec_reth_after >= min_dust_sentinel_wei and admitted_reth_burned == reth_burn_wei
-    )
 
-    admitted_sim_result = BundleSimulationResult(
-        status=admitted_status,
-        reverting=admitted_status != 1,
-        coinbase_diff_wei=admitted_coinbase_diff,
-        gas_used=admitted_gas_used,
-        eth_received_wei=admitted_eth_received,
-        bribe_wei=admitted_bribe_paid,
-        tx_gas_fee_wei=admitted_tx_gas_fee,
-        tx_hash=_receipt_tx_hash_hex(admitted_receipt),
-    )
-    admitted_sim_verdict = reconcile_bundle_simulation(admitted_envelope, admitted_sim_result)
+    if not is_atomic:
+        admitted_reth_burned = exec_reth_before - exec_reth_after
+        admitted_eth_received = (
+            (exec_eth_after - exec_eth_before) + admitted_bribe_paid if admitted_status == 1 else 0
+        )
+        log_eth_residual = (
+            admitted_eth_received - burned_event["eth_amount_wei"]
+            if burned_event is not None
+            else 0
+        )
+        sentinel_preserved = (
+            exec_reth_after >= min_dust_sentinel_wei and admitted_reth_burned == reth_burn_wei
+        )
+        admitted_sim_result = BundleSimulationResult(
+            status=admitted_status,
+            reverting=admitted_status != 1,
+            coinbase_diff_wei=admitted_coinbase_diff,
+            gas_used=admitted_gas_used,
+            eth_received_wei=admitted_eth_received,
+            bribe_wei=admitted_bribe_paid,
+            tx_gas_fee_wei=admitted_tx_gas_fee,
+            tx_hash=_receipt_tx_hash_hex(admitted_receipt),
+        )
+        admitted_sim_verdict = reconcile_bundle_simulation(
+            admitted_envelope,
+            admitted_sim_result,
+            policy=active_policy,
+            executor_mode=resolved_executor,
+        )
+        admitted_execution: dict[str, Any] = {
+            "tx_hash": _receipt_tx_hash_hex(admitted_receipt),
+            "block_number": int(admitted_receipt["blockNumber"]),
+            "status": admitted_status,
+            "gas_used": admitted_gas_used,
+            "max_fee_per_gas_wei": str(admitted_max_fee_wei),
+            "max_priority_fee_per_gas_wei": "0",
+            "effective_gas_price_wei": str(admitted_eff_gas_price),
+            "block_base_fee_wei": str(admitted_block_base_fee),
+            "tx_gas_fee_wei": str(admitted_tx_gas_fee),
+            "reth_burned_wei": str(admitted_reth_burned),
+            "eth_received_wei": str(admitted_eth_received),
+            "bribe_paid_wei": str(admitted_bribe_paid),
+            "coinbase_diff_wei": str(admitted_coinbase_diff),
+            "coinbase_residual_wei": str(admitted_sim_verdict.coinbase_residual_wei),
+            "operator_residual_wei": str(admitted_op_residual),
+            "log_eth_residual_wei": str(log_eth_residual),
+            "zero_wei_coinbase_residual": admitted_sim_verdict.coinbase_residual_wei == 0,
+            "sentinel_preserved": sentinel_preserved,
+            "tokens_burned_event_verified": burned_event is not None,
+            "access_list_entries": len(access_list),
+            "access_list_storage_keys": sum(len(entry["storageKeys"]) for entry in access_list),
+        }
+    else:
+        ekubo_swap_evt: dict[str, Any] | None = None
+        univ4_swap_evt: dict[str, Any] | None = None
+        eth_owed_wei = 0
+        reth_swapped_wei = 0
+        swap_event_verified = False
+        if resolved_executor == "atomic_ekubo":
+            ekubo_swap_evt = extract_ekubo_swap_event(
+                admitted_logs,
+                expected_ekubo_address=ekubo_cs,
+                expected_sender=executor_cs,
+            )
+            if ekubo_swap_evt is not None:
+                delta0 = int(ekubo_swap_evt["delta0"])
+                delta1 = int(ekubo_swap_evt["delta1"])
+                if delta0 > 0 and delta1 < 0:
+                    eth_owed_wei = delta0
+                    reth_swapped_wei = -delta1
+                    swap_event_verified = True
+        else:
+            assert expected_univ4_pool_id is not None
+            univ4_swap_evt = extract_univ4_swap_event(
+                admitted_logs,
+                expected_pool_manager_address=univ4_cs,
+                expected_pool_id=expected_univ4_pool_id,
+                expected_sender=executor_cs,
+            )
+            if univ4_swap_evt is not None and bool(univ4_swap_evt.get("pool_id_matches")):
+                amount0 = int(univ4_swap_evt["amount0"])
+                amount1 = int(univ4_swap_evt["amount1"])
+                if amount0 < 0 and amount1 > 0:
+                    eth_owed_wei = -amount0
+                    reth_swapped_wei = amount1
+                    swap_event_verified = True
+
+        admitted_reth_burned = burned_event["reth_amount_wei"] if burned_event is not None else 0
+        eth_redeemed_wei = burned_event["eth_amount_wei"] if burned_event is not None else 0
+        eth_profit_wei = exec_eth_after - exec_eth_before
+        gross_profit_wei = (eth_profit_wei + admitted_bribe_paid) if admitted_status == 1 else 0
+        log_eth_residual = (
+            (eth_redeemed_wei - eth_owed_wei - admitted_bribe_paid) - eth_profit_wei
+            if (burned_event is not None and swap_event_verified)
+            else 0
+        )
+        log_reth_residual = (
+            admitted_reth_burned - reth_swapped_wei
+            if (burned_event is not None and swap_event_verified)
+            else 0
+        )
+        zero_inventory_start = exec_eth_before == 0 and exec_reth_before == 0
+        zero_reth_residual = exec_reth_after == 0
+
+        admitted_sim_result = BundleSimulationResult(
+            status=admitted_status,
+            reverting=admitted_status != 1,
+            coinbase_diff_wei=admitted_coinbase_diff,
+            gas_used=admitted_gas_used,
+            eth_received_wei=max(0, gross_profit_wei),
+            bribe_wei=admitted_bribe_paid,
+            tx_gas_fee_wei=admitted_tx_gas_fee,
+            tx_hash=_receipt_tx_hash_hex(admitted_receipt),
+            executor_eth_before_wei=exec_eth_before,
+            executor_reth_before_wei=exec_reth_before,
+            executor_eth_after_wei=exec_eth_after,
+            executor_reth_after_wei=exec_reth_after,
+            eth_redeemed_wei=eth_redeemed_wei,
+            eth_owed_wei=eth_owed_wei,
+            gross_profit_wei=gross_profit_wei,
+        )
+        admitted_sim_verdict = reconcile_bundle_simulation(
+            admitted_envelope,
+            admitted_sim_result,
+            policy=active_policy,
+            executor_mode=resolved_executor,
+        )
+        zero_wei_atomic_residual = bool(
+            admitted_status == 1
+            and zero_inventory_start
+            and zero_reth_residual
+            and admitted_op_residual == 0
+            and admitted_sim_verdict.coinbase_residual_wei == 0
+            and log_eth_residual == 0
+            and log_reth_residual == 0
+            and burned_event is not None
+            and swap_event_verified
+        )
+        admitted_execution = {
+            "tx_hash": _receipt_tx_hash_hex(admitted_receipt),
+            "block_number": int(admitted_receipt["blockNumber"]),
+            "status": admitted_status,
+            "gas_used": admitted_gas_used,
+            "max_fee_per_gas_wei": str(admitted_max_fee_wei),
+            "max_priority_fee_per_gas_wei": "0",
+            "effective_gas_price_wei": str(admitted_eff_gas_price),
+            "block_base_fee_wei": str(admitted_block_base_fee),
+            "tx_gas_fee_wei": str(admitted_tx_gas_fee),
+            "executor_eth_before_wei": str(exec_eth_before),
+            "executor_reth_before_wei": str(exec_reth_before),
+            "executor_eth_after_wei": str(exec_eth_after),
+            "executor_reth_after_wei": str(exec_reth_after),
+            "eth_owed_wei": str(eth_owed_wei),
+            "reth_swapped_wei": str(reth_swapped_wei),
+            "reth_burned_wei": str(admitted_reth_burned),
+            "eth_redeemed_wei": str(eth_redeemed_wei),
+            "gross_profit_wei": str(gross_profit_wei),
+            "eth_profit_wei": str(eth_profit_wei),
+            "bribe_paid_wei": str(admitted_bribe_paid),
+            "coinbase_diff_wei": str(admitted_coinbase_diff),
+            "coinbase_residual_wei": str(admitted_sim_verdict.coinbase_residual_wei),
+            "operator_residual_wei": str(admitted_op_residual),
+            "log_eth_residual_wei": str(log_eth_residual),
+            "log_reth_residual_wei": str(log_reth_residual),
+            "zero_inventory_start": zero_inventory_start,
+            "zero_reth_residual": zero_reth_residual,
+            "zero_wei_coinbase_residual": admitted_sim_verdict.coinbase_residual_wei == 0,
+            "zero_wei_atomic_residual": zero_wei_atomic_residual,
+            "tokens_burned_event_verified": burned_event is not None,
+            "swap_event_verified": swap_event_verified,
+            "access_list_entries": len(access_list),
+            "access_list_storage_keys": sum(len(entry["storageKeys"]) for entry in access_list),
+        }
+        if resolved_executor == "atomic_ekubo":
+            admitted_execution["ekubo_swap_event_verified"] = swap_event_verified
+            admitted_execution["ekubo_pool_id"] = (
+                ekubo_swap_evt["pool_id"] if ekubo_swap_evt is not None else None
+            )
+        else:
+            admitted_execution["univ4_swap_event_verified"] = swap_event_verified
+            admitted_execution["univ4_pool_id"] = (
+                univ4_swap_evt["pool_id"] if univ4_swap_evt is not None else None
+            )
+            admitted_execution["univ4_post_sqrt_price_x96"] = (
+                str(univ4_swap_evt["sqrt_price_x96"]) if univ4_swap_evt is not None else None
+            )
+            admitted_execution["univ4_post_tick"] = (
+                int(univ4_swap_evt["tick"]) if univ4_swap_evt is not None else None
+            )
+            admitted_execution["univ4_swap_fee"] = (
+                int(univ4_swap_evt["fee"]) if univ4_swap_evt is not None else None
+            )
 
     admitted_scenario: dict[str, Any] = {
         "scenario": "admitted_pbs_bundle",
-        "path": "executeInventoryBurnExact",
+        "executor_mode": resolved_executor,
+        "path": admitted_path,
         "pre_sim_validation": {
             "admitted": admitted_validation.admitted,
             "rejection_reasons": list(admitted_validation.rejection_reasons),
@@ -974,29 +2055,7 @@ def run_pbs_bundle_drill_on_w3(
             "eth_callBundle": call_bundle_summary,
             "mev_simBundle": sim_bundle_summary,
         },
-        "execution": {
-            "tx_hash": _receipt_tx_hash_hex(admitted_receipt),
-            "block_number": int(admitted_receipt["blockNumber"]),
-            "status": int(admitted_receipt["status"]),
-            "gas_used": admitted_gas_used,
-            "max_fee_per_gas_wei": str(admitted_max_fee_wei),
-            "max_priority_fee_per_gas_wei": "0",
-            "effective_gas_price_wei": str(admitted_eff_gas_price),
-            "block_base_fee_wei": str(admitted_block_base_fee),
-            "tx_gas_fee_wei": str(admitted_tx_gas_fee),
-            "reth_burned_wei": str(admitted_reth_burned),
-            "eth_received_wei": str(admitted_eth_received),
-            "bribe_paid_wei": str(bribe_wei),
-            "coinbase_diff_wei": str(admitted_coinbase_diff),
-            "coinbase_residual_wei": str(admitted_sim_verdict.coinbase_residual_wei),
-            "operator_residual_wei": str(admitted_op_residual),
-            "log_eth_residual_wei": str(log_eth_residual),
-            "zero_wei_coinbase_residual": admitted_sim_verdict.coinbase_residual_wei == 0,
-            "sentinel_preserved": sentinel_preserved,
-            "tokens_burned_event_verified": burned_event is not None,
-            "access_list_entries": len(access_list),
-            "access_list_storage_keys": sum(len(entry["storageKeys"]) for entry in access_list),
-        },
+        "execution": admitted_execution,
         "simulation_verdict": {
             "admitted": admitted_sim_verdict.admitted,
             "rejection_reasons": list(admitted_sim_verdict.rejection_reasons),
@@ -1008,7 +2067,7 @@ def run_pbs_bundle_drill_on_w3(
     }
 
     # ------------------------------------------------------------------
-    # Restore pinned snapshot for Negative Controls A & B
+    # Restore pinned snapshot for Negative Control A
     # ------------------------------------------------------------------
     reverted = _rpc_request(w3, "evm_revert", [snapshot_1])
     if reverted is not True:
@@ -1024,7 +2083,7 @@ def run_pbs_bundle_drill_on_w3(
         chain_id=ETHEREUM_MAINNET_CHAIN_ID,
         nonce=operator_nonce,
         to_address=executor_cs,
-        data=exact_calldata,
+        data=admitted_calldata,
         gas_limit=_DEFAULT_BUNDLE_GAS_LIMIT,
         max_fee_per_gas_wei=exploded_max_fee_wei,
         max_priority_fee_per_gas_wei=0,
@@ -1039,8 +2098,8 @@ def run_pbs_bundle_drill_on_w3(
         max_timestamp=state_timestamp + active_policy.max_slot_window_s,
         raw_txs=(exploded_raw_hex,),
         reverting_tx_hashes=(),
-        expected_bribe_wei=bribe_wei,
-        expected_gross_wei=expected_eth_out_wei,
+        expected_bribe_wei=resolved_bribe_wei,
+        expected_gross_wei=expected_gross_wei,
         max_fee_per_gas_wei=exploded_max_fee_wei,
         max_priority_fee_per_gas_wei=0,
         gas_limit=_DEFAULT_BUNDLE_GAS_LIMIT,
@@ -1048,14 +2107,21 @@ def run_pbs_bundle_drill_on_w3(
         shadow_only=True,
         execution_eligible=False,
         release_permitted=False,
+        executor_mode=resolved_executor,
     )
     exploded_validation = validate_pbs_bundle_envelope(
-        exploded_envelope, next_base_fee_wei, active_policy
+        exploded_envelope,
+        next_base_fee_wei,
+        active_policy,
+        executor_mode=resolved_executor,
+        executor_eth_before_wei=exec_eth_before,
+        executor_reth_before_wei=exec_reth_before,
     )
     block_after_neg_a = int(w3.eth.get_block("latest")["number"])
 
     negative_control_a: dict[str, Any] = {
         "scenario": "negative_control_a_bid_explosion",
+        "executor_mode": resolved_executor,
         "bid_multiplier_x": _BID_EXPLOSION_MULTIPLIER,
         "next_base_fee_wei": str(next_base_fee_wei),
         "attempted_max_fee_per_gas_wei": str(exploded_max_fee_wei),
@@ -1071,26 +2137,56 @@ def run_pbs_bundle_drill_on_w3(
         "state_block_unchanged": block_after_neg_a == state_block_number,
     }
 
-    # Ensure pristine snapshot state before Negative Control B.
+    # Ensure pristine snapshot state before Negative Control B, and keep snapshot_3 for C.
     reverted_2 = _rpc_request(w3, "evm_revert", [snapshot_2])
     if reverted_2 is not True:
         raise RuntimeError(f"evm_revert({snapshot_2}) failed: {reverted_2!r}")
+    snapshot_3 = _rpc_request(w3, "evm_snapshot", [])
 
     # ------------------------------------------------------------------
     # Scenario 3: Negative Control B - Zero-Revert / Under-Margined Gate
     # ------------------------------------------------------------------
-    impossible_min_eth_out_wei = expected_eth_out_wei + 10**18
-    reverting_params = (
-        deadline,
-        reth_burn_wei,
-        impossible_min_eth_out_wei,
-        bribe_wei,
-        min_net_eth_after_bribe_wei,
-        checksum_minipools,
-    )
-    reverting_calldata = _encode_calldata(
-        executor.functions.executeInventoryBurnExact(reverting_params)
-    )
+    if not is_atomic:
+        impossible_floor_wei = expected_eth_out_wei + 10**18
+        reverting_fn = exec_contract.functions.executeInventoryBurnExact(
+            (
+                deadline,
+                reth_burn_wei,
+                impossible_floor_wei,
+                resolved_bribe_wei,
+                min_net_eth_after_bribe_wei,
+                checksum_minipools,
+            )
+        )
+        fault_injected = "impossible_min_eth_out"
+        fault_floor_key = "impossible_min_eth_out_wei"
+        expected_revert_reason = "InsufficientEthOut"
+    else:
+        atomic_mode = cast(Literal["atomic_ekubo", "atomic_univ4"], resolved_executor)
+        impossible_floor_wei = expected_gross_wei + 10**18
+        reverting_fn = _build_atomic_contract_fn(
+            exec_contract,
+            executor_mode=atomic_mode,
+            deadline=deadline,
+            reth_cs=reth_cs,
+            checksum_minipools=checksum_minipools,
+            bribe_wei=resolved_bribe_wei,
+            min_reth_out_wei=validated["min_reth_out_wei"],
+            min_net_eth_wei=impossible_floor_wei,
+            pool_config_bytes=validated["pool_config"],
+            sqrt_ratio_limit=validated["sqrt_ratio_limit"],
+            eth_swap_in_wei=validated["eth_swap_in_wei"],
+            skip_ahead=validated["skip_ahead"],
+            univ4_fee=validated["univ4_fee"],
+            univ4_tick_spacing=validated["univ4_tick_spacing"],
+            univ4_amount_specified=validated["univ4_amount_specified"],
+            univ4_sqrt_price_limit_x96=validated["univ4_sqrt_price_limit_x96"],
+        )
+        fault_injected = "impossible_min_net_eth_after_bribe"
+        fault_floor_key = "impossible_min_net_eth_after_bribe_wei"
+        expected_revert_reason = "InsufficientNetEthAfterBribe"
+
+    reverting_calldata = _encode_calldata(reverting_fn)
     neg_b_raw_bytes, neg_b_raw_hex = _sign_eip1559_tx(
         operator,
         chain_id=ETHEREUM_MAINNET_CHAIN_ID,
@@ -1111,8 +2207,8 @@ def run_pbs_bundle_drill_on_w3(
         max_timestamp=state_timestamp + active_policy.max_slot_window_s,
         raw_txs=(neg_b_raw_hex,),
         reverting_tx_hashes=(),
-        expected_bribe_wei=bribe_wei,
-        expected_gross_wei=expected_eth_out_wei,
+        expected_bribe_wei=resolved_bribe_wei,
+        expected_gross_wei=expected_gross_wei,
         max_fee_per_gas_wei=admitted_max_fee_wei,
         max_priority_fee_per_gas_wei=0,
         gas_limit=_DEFAULT_BUNDLE_GAS_LIMIT,
@@ -1120,9 +2216,15 @@ def run_pbs_bundle_drill_on_w3(
         shadow_only=True,
         execution_eligible=False,
         release_permitted=False,
+        executor_mode=resolved_executor,
     )
     neg_b_validation = validate_pbs_bundle_envelope(
-        neg_b_envelope, next_base_fee_wei, active_policy
+        neg_b_envelope,
+        next_base_fee_wei,
+        active_policy,
+        executor_mode=resolved_executor,
+        executor_eth_before_wei=exec_eth_before,
+        executor_reth_before_wei=exec_reth_before,
     )
     neg_b_call_summary = summarize_simulation_payload_redacted(
         build_eth_call_bundle_payload(neg_b_envelope, request_id=3)
@@ -1148,23 +2250,49 @@ def run_pbs_bundle_drill_on_w3(
     neg_b_tx_gas_fee = neg_b_gas_used * neg_b_eff_gas_price
     neg_b_coinbase_diff = neg_b_cb_eth_after - neg_b_cb_eth_before
 
-    neg_b_sim_result = BundleSimulationResult(
-        status=neg_b_status,
-        reverting=neg_b_status != 1,
-        coinbase_diff_wei=neg_b_coinbase_diff,
-        gas_used=neg_b_gas_used,
-        eth_received_wei=0,
-        bribe_wei=0,
-        tx_gas_fee_wei=neg_b_tx_gas_fee,
-        tx_hash=_receipt_tx_hash_hex(neg_b_receipt),
-        revert_reason="InsufficientEthOut" if neg_b_status == 0 else "",
+    if is_atomic:
+        neg_b_sim_result = BundleSimulationResult(
+            status=neg_b_status,
+            reverting=neg_b_status != 1,
+            coinbase_diff_wei=neg_b_coinbase_diff,
+            gas_used=neg_b_gas_used,
+            eth_received_wei=0,
+            bribe_wei=0,
+            tx_gas_fee_wei=neg_b_tx_gas_fee,
+            tx_hash=_receipt_tx_hash_hex(neg_b_receipt),
+            revert_reason=expected_revert_reason if neg_b_status == 0 else "",
+            executor_eth_before_wei=neg_b_exec_eth_before,
+            executor_reth_before_wei=neg_b_exec_reth_before,
+            executor_eth_after_wei=neg_b_exec_eth_after,
+            executor_reth_after_wei=neg_b_exec_reth_after,
+            eth_redeemed_wei=0,
+            eth_owed_wei=0,
+            gross_profit_wei=0,
+        )
+    else:
+        neg_b_sim_result = BundleSimulationResult(
+            status=neg_b_status,
+            reverting=neg_b_status != 1,
+            coinbase_diff_wei=neg_b_coinbase_diff,
+            gas_used=neg_b_gas_used,
+            eth_received_wei=0,
+            bribe_wei=0,
+            tx_gas_fee_wei=neg_b_tx_gas_fee,
+            tx_hash=_receipt_tx_hash_hex(neg_b_receipt),
+            revert_reason=expected_revert_reason if neg_b_status == 0 else "",
+        )
+    neg_b_verdict = reconcile_bundle_simulation(
+        neg_b_envelope,
+        neg_b_sim_result,
+        policy=active_policy,
+        executor_mode=resolved_executor,
     )
-    neg_b_verdict = reconcile_bundle_simulation(neg_b_envelope, neg_b_sim_result)
 
     negative_control_b: dict[str, Any] = {
         "scenario": "negative_control_b_zero_revert",
-        "fault_injected": "impossible_min_eth_out",
-        "impossible_min_eth_out_wei": str(impossible_min_eth_out_wei),
+        "executor_mode": resolved_executor,
+        "fault_injected": fault_injected,
+        fault_floor_key: str(impossible_floor_wei),
         "pre_sim_validation": {
             "admitted": neg_b_validation.admitted,
             "rejection_reasons": list(neg_b_validation.rejection_reasons),
@@ -1194,6 +2322,107 @@ def run_pbs_bundle_drill_on_w3(
         },
     }
 
+    # ------------------------------------------------------------------
+    # Restore pinned snapshot for Negative Control C
+    # ------------------------------------------------------------------
+    reverted_3 = _rpc_request(w3, "evm_revert", [snapshot_3])
+    if reverted_3 is not True:
+        raise RuntimeError(f"evm_revert({snapshot_3}) failed: {reverted_3!r}")
+
+    # ------------------------------------------------------------------
+    # Scenario 4: Negative Control C - Excess Bribe Cap Guard
+    # ------------------------------------------------------------------
+    excess_bribe_wei = active_policy.max_bribe_wei + 1
+    if not is_atomic:
+        neg_c_fn = exec_contract.functions.executeInventoryBurnExact(
+            (
+                deadline,
+                reth_burn_wei,
+                expected_eth_out_wei,
+                excess_bribe_wei,
+                0,
+                checksum_minipools,
+            )
+        )
+    else:
+        atomic_mode = cast(Literal["atomic_ekubo", "atomic_univ4"], resolved_executor)
+        neg_c_fn = _build_atomic_contract_fn(
+            exec_contract,
+            executor_mode=atomic_mode,
+            deadline=deadline,
+            reth_cs=reth_cs,
+            checksum_minipools=checksum_minipools,
+            bribe_wei=excess_bribe_wei,
+            min_reth_out_wei=validated["min_reth_out_wei"],
+            min_net_eth_wei=validated["min_net_eth_wei"],
+            pool_config_bytes=validated["pool_config"],
+            sqrt_ratio_limit=validated["sqrt_ratio_limit"],
+            eth_swap_in_wei=validated["eth_swap_in_wei"],
+            skip_ahead=validated["skip_ahead"],
+            univ4_fee=validated["univ4_fee"],
+            univ4_tick_spacing=validated["univ4_tick_spacing"],
+            univ4_amount_specified=validated["univ4_amount_specified"],
+            univ4_sqrt_price_limit_x96=validated["univ4_sqrt_price_limit_x96"],
+        )
+
+    _, neg_c_raw_hex = _sign_eip1559_tx(
+        operator,
+        chain_id=ETHEREUM_MAINNET_CHAIN_ID,
+        nonce=operator_nonce,
+        to_address=executor_cs,
+        data=_encode_calldata(neg_c_fn),
+        gas_limit=_DEFAULT_BUNDLE_GAS_LIMIT,
+        max_fee_per_gas_wei=admitted_max_fee_wei,
+        max_priority_fee_per_gas_wei=0,
+    )
+    all_raw_txs.append(neg_c_raw_hex)
+
+    neg_c_envelope = PbsBundleEnvelope(
+        chain_id=ETHEREUM_MAINNET_CHAIN_ID,
+        target_block=target_block,
+        state_block_number=state_block_number,
+        min_timestamp=state_timestamp,
+        max_timestamp=state_timestamp + active_policy.max_slot_window_s,
+        raw_txs=(neg_c_raw_hex,),
+        reverting_tx_hashes=(),
+        expected_bribe_wei=excess_bribe_wei,
+        expected_gross_wei=expected_gross_wei,
+        max_fee_per_gas_wei=admitted_max_fee_wei,
+        max_priority_fee_per_gas_wei=0,
+        gas_limit=_DEFAULT_BUNDLE_GAS_LIMIT,
+        builder_targets=builder_targets,
+        shadow_only=True,
+        execution_eligible=False,
+        release_permitted=False,
+        executor_mode=resolved_executor,
+    )
+    neg_c_validation = validate_pbs_bundle_envelope(
+        neg_c_envelope,
+        next_base_fee_wei,
+        active_policy,
+        executor_mode=resolved_executor,
+        executor_eth_before_wei=exec_eth_before,
+        executor_reth_before_wei=exec_reth_before,
+    )
+    block_after_neg_c = int(w3.eth.get_block("latest")["number"])
+
+    negative_control_c: dict[str, Any] = {
+        "scenario": "negative_control_c_bribe_cap",
+        "executor_mode": resolved_executor,
+        "attempted_bribe_wei": str(excess_bribe_wei),
+        "policy_max_bribe_wei": str(active_policy.max_bribe_wei),
+        "max_allowed_bribe_wei": str(neg_c_validation.max_allowed_bribe_wei),
+        "validation": {
+            "admitted": neg_c_validation.admitted,
+            "rejection_reasons": list(neg_c_validation.rejection_reasons),
+            "execution_eligible": neg_c_validation.execution_eligible,
+            "release_permitted": neg_c_validation.release_permitted,
+        },
+        "executed_on_fork": False,
+        "blocked_before_simulation": not neg_c_validation.admitted,
+        "state_block_unchanged": block_after_neg_c == state_block_number,
+    }
+
     return assemble_drill_report(
         anvil_backend=anvil_backend,
         fork_url=fork_url,
@@ -1208,13 +2437,22 @@ def run_pbs_bundle_drill_on_w3(
         reth_code_sha256=reth_code_sha256,
         reth_donor=chosen_donor,
         executor_address=executor_cs,
-        minipools=minipools,
-        reth_burn_wei=reth_burn_wei,
-        bribe_wei=bribe_wei,
+        minipools=resolved_minipools,
+        reth_burn_wei=reth_burn_wei if not is_atomic else 0,
+        bribe_wei=resolved_bribe_wei,
         policy=active_policy,
         admitted_scenario=admitted_scenario,
         negative_control_a=negative_control_a,
         negative_control_b=negative_control_b,
+        negative_control_c=negative_control_c,
+        executor=resolved_executor,
+        hardfork=resolved_hardfork,
+        synthetic_backrun_collateral_wei=synthetic_collateral_wei,
+        ekubo_core_address=ekubo_cs if is_atomic else None,
+        ekubo_code_sha256=ekubo_code_sha256,
+        univ4_pool_manager_address=univ4_cs if is_atomic else None,
+        univ4_code_sha256=univ4_code_sha256,
+        atomic_inputs=atomic_inputs,
         builder_probes=builder_probes,
         redacted_raw_txs=tuple(all_raw_txs),
     )
@@ -1223,30 +2461,71 @@ def run_pbs_bundle_drill_on_w3(
 def run_pbs_bundle_fork_drill(
     *,
     out_path: Path,
+    executor: str = "inventory",
     anvil_backend: str = "local",
+    hardfork: str | None = None,
     docker_image: str = _DEFAULT_DOCKER_IMAGE,
     fork_url: str = _DEFAULT_FORK_URL,
-    fork_block: int = _DEFAULT_FORK_BLOCK,
-    minipools: tuple[str, ...] = (_DEFAULT_MINIPOOLS,),
+    fork_block: int | None = None,
+    minipools: tuple[str, ...] | None = None,
     reth_burn_wei: int = _DEFAULT_RETH_BURN_WEI,
-    bribe_wei: int = _DEFAULT_BRIBE_WEI,
+    bribe_wei: int | None = None,
     artifacts_dir: Path = _DEFAULT_ARTIFACTS_DIR,
     reth_donor: str | None = None,
     executor_reth_funding_wei: int = _DEFAULT_EXECUTOR_RETH_WEI,
     executor_eth_funding_wei: int = _DEFAULT_EXECUTOR_ETH_WEI,
+    eth_swap_in_wei: int = _DEFAULT_ETH_SWAP_IN_WEI,
+    pool_config: str = _DEFAULT_EKUBO_POOL_CONFIG,
+    sqrt_ratio_limit: str | int = _DEFAULT_SQRT_RATIO_LIMIT,
+    skip_ahead: int = 0,
+    univ4_fee: int = _DEFAULT_UNIV4_FEE,
+    univ4_tick_spacing: int = _DEFAULT_UNIV4_TICK_SPACING,
+    univ4_amount_specified: int = _DEFAULT_UNIV4_AMOUNT_SPECIFIED,
+    univ4_sqrt_price_limit_x96: str | int = _DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96,
+    fund_reth_collateral_wei: int = 0,
+    min_reth_out_wei: int = 1,
+    min_net_eth_wei: int = 1,
+    max_bribe_wei: int | None = None,
+    max_bribe_share_bps: int | None = None,
     startup_timeout_s: int = _DEFAULT_STARTUP_TIMEOUT_S,
     use_access_list: bool = True,
     probe_builders: bool = False,
     probe_method: BuilderProbeMethod = "HEAD",
     rpc_budget_db: Path | None = None,
 ) -> dict[str, Any]:
-    """Launch loopback Cancun Anvil fork, execute all 3 PBS bundle scenarios, and write report."""
-    safe_fork_url = validate_fork_url(fork_url)
-    _require_int(fork_block, "fork_block", min_value=1)
-    _require_int(startup_timeout_s, "startup_timeout_s", min_value=1)
-    if probe_builders and rpc_budget_db is None:
-        raise ValueError("--probe-builders requires --rpc-budget-db pointing to RpcBudget DB")
-    backend = resolve_anvil_backend(anvil_backend)
+    """Validate all params first, launch loopback Anvil fork, execute 4 scenarios, write JSON."""
+    # CRITICAL: Validate ALL arguments BEFORE checking local `anvil` / `docker` binaries.
+    validated = validate_drill_params(
+        executor=executor,
+        anvil_backend=anvil_backend,
+        hardfork=hardfork,
+        fork_url=fork_url,
+        fork_block=fork_block,
+        minipools=minipools,
+        reth_burn_wei=reth_burn_wei,
+        bribe_wei=bribe_wei,
+        executor_reth_funding_wei=executor_reth_funding_wei,
+        executor_eth_funding_wei=executor_eth_funding_wei,
+        eth_swap_in_wei=eth_swap_in_wei,
+        pool_config=pool_config,
+        sqrt_ratio_limit=sqrt_ratio_limit,
+        skip_ahead=skip_ahead,
+        univ4_fee=univ4_fee,
+        univ4_tick_spacing=univ4_tick_spacing,
+        univ4_amount_specified=univ4_amount_specified,
+        univ4_sqrt_price_limit_x96=univ4_sqrt_price_limit_x96,
+        fund_reth_collateral_wei=fund_reth_collateral_wei,
+        min_reth_out_wei=min_reth_out_wei,
+        min_net_eth_wei=min_net_eth_wei,
+        max_bribe_wei=max_bribe_wei,
+        max_bribe_share_bps=max_bribe_share_bps,
+        startup_timeout_s=startup_timeout_s,
+        probe_builders=probe_builders,
+        probe_method=probe_method,
+        rpc_budget_db=rpc_budget_db,
+    )
+    backend = resolve_anvil_backend(validated["anvil_backend"])
+    resolved_executor: PbsExecutorMode = validated["executor"]
 
     builder_probes: tuple[BuilderProbeResult, ...] | None = None
     if probe_builders:
@@ -1262,14 +2541,15 @@ def run_pbs_bundle_fork_drill(
     cmd, container_name = build_anvil_command(
         backend=backend,
         port=port,
-        fork_url=safe_fork_url,
-        fork_block=fork_block,
+        fork_url=validated["fork_url"],
+        fork_block=validated["fork_block"],
+        hardfork=validated["hardfork"],
         docker_image=docker_image,
     )
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 15}))
-        deadline = time.monotonic() + startup_timeout_s
+        deadline = time.monotonic() + validated["startup_timeout_s"]
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
@@ -1278,19 +2558,41 @@ def run_pbs_bundle_fork_drill(
                 break
             time.sleep(0.1)
         if not w3.is_connected():
-            raise RuntimeError(f"timed out waiting {startup_timeout_s}s for Anvil fork RPC")
+            raise RuntimeError(
+                f"timed out waiting {validated['startup_timeout_s']}s for Anvil fork RPC"
+            )
 
         report = run_pbs_bundle_drill_on_w3(
             w3,
             anvil_backend=backend,
-            fork_url=safe_fork_url,
+            fork_url=validated["fork_url"],
+            executor=resolved_executor,
+            hardfork=validated["hardfork"],
             artifacts_dir=artifacts_dir,
             reth_donor=reth_donor,
-            minipools=minipools,
-            reth_burn_wei=reth_burn_wei,
-            bribe_wei=bribe_wei,
-            executor_reth_funding_wei=executor_reth_funding_wei,
-            executor_eth_funding_wei=executor_eth_funding_wei,
+            minipools=validated["minipools"],
+            reth_burn_wei=validated["reth_burn_wei"],
+            bribe_wei=validated["bribe_wei"],
+            executor_reth_funding_wei=validated["executor_reth_funding_wei"],
+            executor_eth_funding_wei=validated["executor_eth_funding_wei"],
+            eth_swap_in_wei=validated["eth_swap_in_wei"],
+            pool_config=("0x" + validated["pool_config"].hex())
+            if resolved_executor == "atomic_ekubo"
+            else _DEFAULT_EKUBO_POOL_CONFIG,
+            sqrt_ratio_limit=validated["sqrt_ratio_limit"]
+            if resolved_executor == "atomic_ekubo"
+            else _DEFAULT_SQRT_RATIO_LIMIT,
+            skip_ahead=validated["skip_ahead"],
+            univ4_fee=validated["univ4_fee"],
+            univ4_tick_spacing=validated["univ4_tick_spacing"],
+            univ4_amount_specified=validated["univ4_amount_specified"],
+            univ4_sqrt_price_limit_x96=validated["univ4_sqrt_price_limit_x96"]
+            if resolved_executor == "atomic_univ4"
+            else _DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96,
+            fund_reth_collateral_wei=validated["fund_reth_collateral_wei"],
+            min_reth_out_wei=validated["min_reth_out_wei"],
+            min_net_eth_wei=validated["min_net_eth_wei"],
+            policy=validated["policy"],
             use_access_list=use_access_list,
             builder_probes=builder_probes,
         )
@@ -1302,9 +2604,38 @@ def run_pbs_bundle_fork_drill(
     return report
 
 
+class _DrillArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser subclass applying executor-aware defaults when flags are omitted."""
+
+    def parse_known_args(  # type: ignore[override]
+        self,
+        args: Sequence[str] | None = None,
+        namespace: argparse.Namespace | None = None,
+    ) -> tuple[argparse.Namespace, list[str]]:
+        parsed, remainder = super().parse_known_args(args, namespace)
+        defaults = resolve_executor_defaults(parsed.executor)
+        if parsed.fork_block is None:
+            parsed.fork_block = int(defaults["fork_block"])
+        if parsed.minipools is None:
+            parsed.minipools = str(defaults["minipools"])
+        if parsed.bribe_wei is None:
+            parsed.bribe_wei = int(defaults["bribe_wei"])
+        return parsed, remainder
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Build CLI argument parser for the Cancun Anvil PBS bundle fork drill."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    """Build CLI argument parser for the unified dual-executor PBS bundle fork drill."""
+    parser = _DrillArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--executor",
+        choices=_SUPPORTED_EXECUTORS,
+        default="inventory",
+    )
+    parser.add_argument(
+        "--hardfork",
+        choices=_SUPPORTED_HARDFORKS,
+        default=None,
+    )
     parser.add_argument(
         "--anvil-backend",
         choices=("local", "docker"),
@@ -1312,10 +2643,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--docker-image", type=str, default=_DEFAULT_DOCKER_IMAGE)
     parser.add_argument("--fork-url", type=str, default=_DEFAULT_FORK_URL)
-    parser.add_argument("--fork-block", type=int, default=_DEFAULT_FORK_BLOCK)
-    parser.add_argument("--minipools", type=str, default=_DEFAULT_MINIPOOLS)
+    parser.add_argument("--fork-block", type=int, default=None)
+    parser.add_argument("--minipools", type=str, default=None)
     parser.add_argument("--reth-burn-wei", type=int, default=_DEFAULT_RETH_BURN_WEI)
-    parser.add_argument("--bribe-wei", type=int, default=_DEFAULT_BRIBE_WEI)
+    parser.add_argument("--bribe-wei", type=int, default=None)
+    parser.add_argument("--eth-swap-in-wei", type=int, default=_DEFAULT_ETH_SWAP_IN_WEI)
+    parser.add_argument("--pool-config", type=str, default=_DEFAULT_EKUBO_POOL_CONFIG)
+    parser.add_argument("--sqrt-ratio-limit", type=str, default=_DEFAULT_SQRT_RATIO_LIMIT)
+    parser.add_argument("--skip-ahead", type=int, default=0)
+    parser.add_argument("--univ4-fee", type=int, default=_DEFAULT_UNIV4_FEE)
+    parser.add_argument("--univ4-tick-spacing", type=int, default=_DEFAULT_UNIV4_TICK_SPACING)
+    parser.add_argument(
+        "--univ4-amount-specified",
+        type=int,
+        default=_DEFAULT_UNIV4_AMOUNT_SPECIFIED,
+    )
+    parser.add_argument(
+        "--univ4-sqrt-price-limit-x96",
+        type=str,
+        default=_DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96,
+    )
+    parser.add_argument("--fund-reth-collateral-wei", type=int, default=0)
+    parser.add_argument("--min-reth-out-wei", type=int, default=1)
+    parser.add_argument("--min-net-eth-wei", type=int, default=1)
+    parser.add_argument("--max-bribe-wei", type=int, default=None)
+    parser.add_argument("--max-bribe-share-bps", type=int, default=None)
     parser.add_argument("--artifacts-dir", type=Path, default=_DEFAULT_ARTIFACTS_DIR)
     parser.add_argument("--reth-donor", type=str, default=None)
     parser.add_argument("--executor-reth-wei", type=int, default=_DEFAULT_EXECUTOR_RETH_WEI)
@@ -1349,7 +2701,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     report = run_pbs_bundle_fork_drill(
         out_path=out_path,
+        executor=args.executor,
         anvil_backend=args.anvil_backend,
+        hardfork=args.hardfork,
         docker_image=args.docker_image,
         fork_url=args.fork_url,
         fork_block=args.fork_block,
@@ -1360,6 +2714,19 @@ def main(argv: list[str] | None = None) -> int:
         reth_donor=args.reth_donor,
         executor_reth_funding_wei=args.executor_reth_wei,
         executor_eth_funding_wei=args.executor_eth_wei,
+        eth_swap_in_wei=args.eth_swap_in_wei,
+        pool_config=args.pool_config,
+        sqrt_ratio_limit=args.sqrt_ratio_limit,
+        skip_ahead=args.skip_ahead,
+        univ4_fee=args.univ4_fee,
+        univ4_tick_spacing=args.univ4_tick_spacing,
+        univ4_amount_specified=args.univ4_amount_specified,
+        univ4_sqrt_price_limit_x96=args.univ4_sqrt_price_limit_x96,
+        fund_reth_collateral_wei=args.fund_reth_collateral_wei,
+        min_reth_out_wei=args.min_reth_out_wei,
+        min_net_eth_wei=args.min_net_eth_wei,
+        max_bribe_wei=args.max_bribe_wei,
+        max_bribe_share_bps=args.max_bribe_share_bps,
         startup_timeout_s=args.startup_timeout_s,
         use_access_list=not args.no_access_list,
         probe_builders=args.probe_builders,

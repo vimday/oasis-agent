@@ -50,8 +50,13 @@ DEFAULT_MAX_SLOT_WINDOW_S: Final[int] = 24
 
 PbsSimulationProtocol = Literal["eth_callBundle", "mev_simBundle"]
 BuilderProbeMethod = Literal["HEAD", "eth_chainId"]
+PbsExecutorMode = Literal["inventory", "atomic_ekubo", "atomic_univ4"]
 
 ALLOWED_SIMULATION_METHODS: Final[frozenset[str]] = frozenset({"eth_callBundle", "mev_simBundle"})
+ALLOWED_EXECUTOR_MODES: Final[frozenset[str]] = frozenset(
+    {"inventory", "atomic_ekubo", "atomic_univ4"}
+)
+ATOMIC_EXECUTOR_MODES: Final[frozenset[str]] = frozenset({"atomic_ekubo", "atomic_univ4"})
 FORBIDDEN_SUBMISSION_METHODS: Final[frozenset[str]] = frozenset(
     {
         "eth_sendBundle",
@@ -81,7 +86,19 @@ _SIM_RESULT_REQUIRED_KEYS: Final[frozenset[str]] = frozenset(
         "tx_gas_fee_wei",
     }
 )
-_SIM_RESULT_OPTIONAL_KEYS: Final[frozenset[str]] = frozenset({"tx_hash", "revert_reason"})
+_SIM_RESULT_OPTIONAL_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "tx_hash",
+        "revert_reason",
+        "executor_eth_before_wei",
+        "executor_reth_before_wei",
+        "executor_eth_after_wei",
+        "executor_reth_after_wei",
+        "eth_redeemed_wei",
+        "eth_owed_wei",
+        "gross_profit_wei",
+    }
+)
 _SIM_RESULT_ALLOWED_KEYS: Final[frozenset[str]] = (
     _SIM_RESULT_REQUIRED_KEYS | _SIM_RESULT_OPTIONAL_KEYS
 )
@@ -113,6 +130,12 @@ def _validate_builder_name(value: object, name: str = "builder name") -> str:
     if type(value) is not str or _BUILDER_NAME_RE.fullmatch(value) is None:
         raise ValueError(f"{name} must match [a-z0-9][a-z0-9_-]{{0,63}}, got {value!r}")
     return value
+
+
+def _validate_executor_mode(value: object, name: str = "executor_mode") -> PbsExecutorMode:
+    if type(value) is not str or value not in ALLOWED_EXECUTOR_MODES:
+        raise ValueError(f"{name} must be one of {sorted(ALLOWED_EXECUTOR_MODES)}, got {value!r}")
+    return cast(PbsExecutorMode, value)
 
 
 def validate_builder_rpc_url(url: object) -> str:
@@ -281,6 +304,7 @@ class PbsBundleEnvelope:
     shadow_only: bool = True
     execution_eligible: bool = False
     release_permitted: bool = False
+    executor_mode: PbsExecutorMode = "inventory"
 
     def __post_init__(self) -> None:
         chain_id = _check_strict_int(self.chain_id, "chain_id", positive=True)
@@ -335,6 +359,7 @@ class PbsBundleEnvelope:
             raise ValueError("execution_eligible must be False")
         if release_permitted is not False:
             raise ValueError("release_permitted must be False")
+        _validate_executor_mode(self.executor_mode, "executor_mode")
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,6 +410,13 @@ class BundleSimulationResult:
     tx_gas_fee_wei: int
     tx_hash: str = ""
     revert_reason: str = ""
+    executor_eth_before_wei: int | None = None
+    executor_reth_before_wei: int | None = None
+    executor_eth_after_wei: int | None = None
+    executor_reth_after_wei: int | None = None
+    eth_redeemed_wei: int | None = None
+    eth_owed_wei: int | None = None
+    gross_profit_wei: int | None = None
 
     def __post_init__(self) -> None:
         status = _check_strict_int(self.status, "status", non_negative=True)
@@ -402,6 +434,19 @@ class BundleSimulationResult:
             object.__setattr__(self, "tx_hash", _validate_hash32(self.tx_hash, "tx_hash"))
         if type(self.revert_reason) is not str:
             raise TypeError("revert_reason must be a string")
+        for field_name in (
+            "executor_eth_before_wei",
+            "executor_reth_before_wei",
+            "executor_eth_after_wei",
+            "executor_reth_after_wei",
+            "eth_redeemed_wei",
+            "eth_owed_wei",
+        ):
+            opt_val = getattr(self, field_name)
+            if opt_val is not None:
+                _check_strict_int(opt_val, field_name, non_negative=True)
+        if self.gross_profit_wei is not None:
+            _check_strict_int(self.gross_profit_wei, "gross_profit_wei")
 
 
 @dataclass(frozen=True, slots=True)
@@ -484,6 +529,13 @@ def parse_bundle_simulation_result(raw: str | bytes | Mapping[str, Any]) -> Bund
         tx_gas_fee_wei=parsed["tx_gas_fee_wei"],
         tx_hash=parsed.get("tx_hash", ""),
         revert_reason=parsed.get("revert_reason", ""),
+        executor_eth_before_wei=parsed.get("executor_eth_before_wei"),
+        executor_reth_before_wei=parsed.get("executor_reth_before_wei"),
+        executor_eth_after_wei=parsed.get("executor_eth_after_wei"),
+        executor_reth_after_wei=parsed.get("executor_reth_after_wei"),
+        eth_redeemed_wei=parsed.get("eth_redeemed_wei"),
+        eth_owed_wei=parsed.get("eth_owed_wei"),
+        gross_profit_wei=parsed.get("gross_profit_wei"),
     )
 
 
@@ -514,6 +566,8 @@ def _assert_envelope_strict_types(envelope: PbsBundleEnvelope) -> None:
         raise TypeError("reverting_tx_hashes must be a tuple")
     if type(envelope.builder_targets) is not tuple or len(envelope.builder_targets) == 0:
         raise ValueError("builder_targets must be a non-empty tuple")
+    if hasattr(envelope, "executor_mode") and type(envelope.executor_mode) is not str:
+        raise TypeError(f"executor_mode must be a str, got {type(envelope.executor_mode).__name__}")
 
 
 def validate_pbs_bundle_envelope(
@@ -522,6 +576,9 @@ def validate_pbs_bundle_envelope(
     policy: PbsBundlePolicy,
     *,
     builder_catalog: Sequence[PbsBuilderEndpoint] | None = DEFAULT_PBS_BUILDER_CATALOG,
+    executor_mode: PbsExecutorMode | None = None,
+    executor_eth_before_wei: int | None = None,
+    executor_reth_before_wei: int | None = None,
 ) -> BundleValidationVerdict:
     """Fail-closed pre-simulation validation of a PBS bundle envelope against policy.
 
@@ -551,8 +608,25 @@ def validate_pbs_bundle_envelope(
     )
     _check_strict_int(policy.max_slot_window_s, "policy.max_slot_window_s", positive=True)
     _check_strict_bool(policy.allow_reverting_txs, "policy.allow_reverting_txs")
+    if executor_mode is not None:
+        _validate_executor_mode(executor_mode, "executor_mode")
+    if (executor_eth_before_wei is None) != (executor_reth_before_wei is None):
+        raise ValueError(
+            "executor_eth_before_wei and executor_reth_before_wei must both be set or both None"
+        )
+    if executor_eth_before_wei is not None:
+        _check_strict_int(executor_eth_before_wei, "executor_eth_before_wei", non_negative=True)
+    if executor_reth_before_wei is not None:
+        _check_strict_int(executor_reth_before_wei, "executor_reth_before_wei", non_negative=True)
 
     reasons: list[str] = []
+
+    env_mode: str = getattr(envelope, "executor_mode", "inventory")
+    if env_mode not in ALLOWED_EXECUTOR_MODES:
+        reasons.append("invalid_executor_mode")
+    if executor_mode is not None and env_mode != executor_mode:
+        reasons.append("executor_mode_mismatch")
+    active_mode = executor_mode if executor_mode is not None else env_mode
 
     if envelope.chain_id != ETHEREUM_MAINNET_CHAIN_ID:
         reasons.append("invalid_chain_id")
@@ -566,6 +640,13 @@ def validate_pbs_bundle_envelope(
         reasons.append("policy_allows_reverting_txs")
     if len(envelope.reverting_tx_hashes) > 0:
         reasons.append("reverting_txs_forbidden")
+
+    if active_mode in ATOMIC_EXECUTOR_MODES and executor_eth_before_wei is not None:
+        assert executor_reth_before_wei is not None
+        if executor_eth_before_wei != 0:
+            reasons.append("non_zero_atomic_eth_inventory")
+        if executor_reth_before_wei != 0:
+            reasons.append("non_zero_atomic_reth_inventory")
 
     if envelope.target_block != envelope.state_block_number + 1:
         reasons.append("target_block_not_next")
@@ -769,6 +850,9 @@ def summarize_simulation_payload_redacted(payload: Mapping[str, Any]) -> dict[st
 def reconcile_bundle_simulation(
     envelope: PbsBundleEnvelope,
     sim_result: BundleSimulationResult,
+    *,
+    policy: PbsBundlePolicy | None = None,
+    executor_mode: PbsExecutorMode | None = None,
 ) -> BundleSimulationVerdict:
     """Reconcile a bundle simulation result against its envelope with 0-wei residual checks."""
     _assert_envelope_strict_types(envelope)
@@ -776,6 +860,17 @@ def reconcile_bundle_simulation(
         raise TypeError(
             f"sim_result must be a BundleSimulationResult, got {type(sim_result).__name__}"
         )
+    if policy is not None:
+        if not isinstance(policy, PbsBundlePolicy):
+            raise TypeError(f"policy must be a PbsBundlePolicy, got {type(policy).__name__}")
+        _check_strict_int(policy.max_bribe_wei, "policy.max_bribe_wei", non_negative=True)
+        _check_strict_int(
+            policy.max_bribe_share_of_gross_bps,
+            "policy.max_bribe_share_of_gross_bps",
+            non_negative=True,
+        )
+    if executor_mode is not None:
+        _validate_executor_mode(executor_mode, "executor_mode")
     _check_strict_int(sim_result.status, "sim_result.status", non_negative=True)
     _check_strict_bool(sim_result.reverting, "sim_result.reverting")
     _check_strict_int(sim_result.coinbase_diff_wei, "sim_result.coinbase_diff_wei")
@@ -785,6 +880,13 @@ def reconcile_bundle_simulation(
     _check_strict_int(sim_result.tx_gas_fee_wei, "sim_result.tx_gas_fee_wei", non_negative=True)
 
     reasons: list[str] = []
+
+    env_mode: str = getattr(envelope, "executor_mode", "inventory")
+    if env_mode not in ALLOWED_EXECUTOR_MODES:
+        reasons.append("invalid_executor_mode")
+    if executor_mode is not None and env_mode != executor_mode:
+        reasons.append("executor_mode_mismatch")
+    active_mode = executor_mode if executor_mode is not None else env_mode
 
     if envelope.chain_id != ETHEREUM_MAINNET_CHAIN_ID:
         reasons.append("invalid_chain_id")
@@ -817,9 +919,71 @@ def reconcile_bundle_simulation(
     if sim_result.tx_gas_fee_wei > max_allowed_tx_gas_fee_wei:
         reasons.append("tx_gas_fee_exceeds_envelope_cap")
 
-    effective_net_wei = (
-        sim_result.eth_received_wei - sim_result.bribe_wei - sim_result.tx_gas_fee_wei
+    if active_mode in ATOMIC_EXECUTOR_MODES:
+        eth_before = sim_result.executor_eth_before_wei
+        reth_before = sim_result.executor_reth_before_wei
+        if eth_before is None or reth_before is None:
+            reasons.append("missing_atomic_inventory_balances")
+        else:
+            _check_strict_int(eth_before, "sim_result.executor_eth_before_wei", non_negative=True)
+            _check_strict_int(reth_before, "sim_result.executor_reth_before_wei", non_negative=True)
+            if eth_before != 0:
+                reasons.append("non_zero_atomic_eth_inventory")
+            if reth_before != 0:
+                reasons.append("non_zero_atomic_reth_inventory")
+
+        eth_after = sim_result.executor_eth_after_wei
+        reth_after = sim_result.executor_reth_after_wei
+        if eth_after is None or reth_after is None:
+            reasons.append("missing_atomic_post_balances")
+        else:
+            _check_strict_int(eth_after, "sim_result.executor_eth_after_wei", non_negative=True)
+            _check_strict_int(reth_after, "sim_result.executor_reth_after_wei", non_negative=True)
+            if reth_after != 0:
+                reasons.append("non_zero_atomic_reth_residual")
+
+        eth_redeemed = sim_result.eth_redeemed_wei
+        eth_owed = sim_result.eth_owed_wei
+        gross_profit = sim_result.gross_profit_wei
+        if eth_redeemed is None or eth_owed is None or gross_profit is None:
+            reasons.append("missing_atomic_accounting")
+        else:
+            _check_strict_int(eth_redeemed, "sim_result.eth_redeemed_wei", non_negative=True)
+            _check_strict_int(eth_owed, "sim_result.eth_owed_wei", non_negative=True)
+            _check_strict_int(gross_profit, "sim_result.gross_profit_wei")
+            if eth_redeemed - eth_owed != gross_profit:
+                reasons.append("atomic_gross_profit_mismatch")
+            if sim_result.eth_received_wei != gross_profit:
+                reasons.append("atomic_eth_received_mismatch")
+            if sim_result.status == 1:
+                if eth_redeemed <= 0 or eth_owed <= 0:
+                    reasons.append("non_positive_atomic_flow")
+                if gross_profit <= 0:
+                    reasons.append("non_positive_atomic_gross_profit")
+                if (
+                    eth_before is not None
+                    and eth_after is not None
+                    and (eth_after - eth_before) != (gross_profit - sim_result.bribe_wei)
+                ):
+                    reasons.append("atomic_executor_eth_residual")
+
+    gross_basis_wei = (
+        sim_result.gross_profit_wei
+        if (active_mode in ATOMIC_EXECUTOR_MODES and sim_result.gross_profit_wei is not None)
+        else sim_result.eth_received_wei
     )
+
+    if policy is not None:
+        if sim_result.bribe_wei > policy.max_bribe_wei:
+            reasons.append("bribe_exceeds_cap")
+        if sim_result.bribe_wei > 0 and (
+            gross_basis_wei <= 0
+            or sim_result.bribe_wei * BPS_SCALE
+            > gross_basis_wei * policy.max_bribe_share_of_gross_bps
+        ):
+            reasons.append("bribe_share_exceeds_cap")
+
+    effective_net_wei = gross_basis_wei - sim_result.bribe_wei - sim_result.tx_gas_fee_wei
     if effective_net_wei <= 0:
         reasons.append("non_positive_net_profit")
 
@@ -1040,8 +1204,10 @@ def probe_builder_endpoints(
 
 
 __all__ = [
+    "ALLOWED_EXECUTOR_MODES",
     "ALLOWED_PROBE_METHODS",
     "ALLOWED_SIMULATION_METHODS",
+    "ATOMIC_EXECUTOR_MODES",
     "BPS_SCALE",
     "DEFAULT_MAX_BASE_FEE_MULTIPLIER_BPS",
     "DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS",
@@ -1061,6 +1227,7 @@ __all__ = [
     "PbsBuilderEndpoint",
     "PbsBundleEnvelope",
     "PbsBundlePolicy",
+    "PbsExecutorMode",
     "PbsSimulationProtocol",
     "build_eth_call_bundle_payload",
     "build_mev_sim_bundle_payload",
