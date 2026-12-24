@@ -164,6 +164,7 @@ _CL_SPLIT_PLAN_BOOL_KEYS: Final[tuple[str, ...]] = (
     "is_split",
     "feasible",
 )
+_CL_BITMAP_ORIENTATIONS: Final[frozenset[str]] = frozenset({"eth_reth", "reth_weth"})
 
 
 def parse_int_str(value: object, name: str) -> int:
@@ -519,6 +520,125 @@ def _decode_cl_split_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sanitize_cl_bitmap_value(value: object, path: str) -> object:
+    """Recursively validate strict non-float, non-bool bitmap inputs and stringify large ints."""
+    if isinstance(value, float):
+        raise TypeError(f"{path} contains float value; strict integers only")
+    if isinstance(value, bool):
+        raise TypeError(f"{path} must not be a boolean")
+    if isinstance(value, int):
+        if value < _I64_MIN or value > _U64_MAX:
+            return str(value)
+        return value
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, Mapping):
+        out: dict[str, object] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(f"{path} keys must be strings")
+            out[k] = _sanitize_cl_bitmap_value(v, f"{path}.{k}")
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_cl_bitmap_value(item, f"{path}[{idx}]") for idx, item in enumerate(value)]
+    raise TypeError(f"{path} has unsupported value type {type(value).__name__}")
+
+
+def _decode_cl_bitmap_venue_result(raw: object, idx: int) -> dict[str, Any]:
+    """Decode and strictly validate one `VenueBitmapScanResult` entry from Rust FFI."""
+    prefix = f"results[{idx}]"
+    if not isinstance(raw, Mapping):
+        raise FastpathCallError(f"cl_bitmap FFI response {prefix} must be a JSON object")
+    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+        raise FastpathCallError(
+            f"cl_bitmap FFI response {prefix} violated fail-closed safety flags"
+        )
+
+    venue = raw.get("venue")
+    if not isinstance(venue, str) or not venue:
+        raise FastpathCallError(f"cl_bitmap FFI response {prefix}.venue must be a non-empty string")
+    orientation = raw.get("orientation")
+    if not isinstance(orientation, str) or orientation not in _CL_BITMAP_ORIENTATIONS:
+        raise FastpathCallError(
+            f"cl_bitmap FFI response {prefix}.orientation must be eth_reth or reth_weth"
+        )
+
+    raw_ticks = raw.get("initialized_ticks")
+    if not isinstance(raw_ticks, list):
+        raise FastpathCallError(f"cl_bitmap FFI response {prefix}.initialized_ticks must be a list")
+    initialized_ticks: list[int] = []
+    for tick_idx, tick_val in enumerate(raw_ticks):
+        if isinstance(tick_val, bool) or not isinstance(tick_val, int):
+            raise FastpathCallError(
+                f"cl_bitmap FFI response {prefix}.initialized_ticks[{tick_idx}] must be an int"
+            )
+        initialized_ticks.append(tick_val)
+
+    raw_end = raw.get("window_end_tick")
+    window_end_tick = (
+        None if raw_end is None else _require_strict_int_field(raw, "window_end_tick", prefix)
+    )
+
+    raw_liq_path = raw.get("liquidity_path")
+    liquidity_path: list[int] | None
+    if raw_liq_path is None:
+        liquidity_path = None
+    elif isinstance(raw_liq_path, list):
+        liquidity_path = [
+            parse_int_str(item, f"{prefix}.liquidity_path[{liq_idx}]")
+            for liq_idx, item in enumerate(raw_liq_path)
+        ]
+    else:
+        raise FastpathCallError(
+            f"cl_bitmap FFI response {prefix}.liquidity_path must be a list or null"
+        )
+
+    raw_cliff = raw.get("liquidity_cliff_tick")
+    liquidity_cliff_tick = (
+        None
+        if raw_cliff is None
+        else _require_strict_int_field(raw, "liquidity_cliff_tick", prefix)
+    )
+
+    return {
+        "venue": venue,
+        "orientation": orientation,
+        "tick": _require_strict_int_field(raw, "tick", prefix),
+        "tick_spacing": _require_strict_int_field(raw, "tick_spacing", prefix, non_negative=True),
+        "start_word_pos": _require_strict_int_field(raw, "start_word_pos", prefix),
+        "start_bit_pos": _require_strict_int_field(raw, "start_bit_pos", prefix, non_negative=True),
+        "words_scanned": _require_strict_int_field(raw, "words_scanned", prefix, non_negative=True),
+        "total_initialized_ticks_in_window": _require_strict_int_field(
+            raw, "total_initialized_ticks_in_window", prefix, non_negative=True
+        ),
+        "initialized_ticks": initialized_ticks,
+        "window_start_tick": _require_strict_int_field(raw, "window_start_tick", prefix),
+        "window_end_tick": window_end_tick,
+        "liquidity_path": liquidity_path,
+        "liquidity_cliff_tick": liquidity_cliff_tick,
+        "execution_eligible": False,
+        "release_permitted": False,
+    }
+
+
+def _decode_cl_bitmap_result(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate an `oasis_scan_tick_bitmaps_json` result payload."""
+    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+        raise FastpathCallError(
+            "cl_bitmap FFI response violated fail-closed execution_eligible/release_permitted"
+        )
+    raw_results = raw.get("results")
+    if not isinstance(raw_results, list):
+        raise FastpathCallError("cl_bitmap FFI response missing results list")
+    return {
+        "results": [
+            _decode_cl_bitmap_venue_result(entry, idx) for idx, entry in enumerate(raw_results)
+        ],
+        "execution_eligible": False,
+        "release_permitted": False,
+    }
+
+
 class FastpathBridge:
     """Thread-safe ctypes JSON FFI bridge to the Rust `oasis_core` shared library."""
 
@@ -559,12 +679,24 @@ class FastpathBridge:
             optimize_cl_split_fn.argtypes = [ctypes.c_char_p]
             optimize_cl_split_fn.restype = ctypes.c_void_p
 
+        optimize_cl_split_ladder_fn = getattr(cdll, "oasis_optimize_cl_split_ladder_json", None)
+        if optimize_cl_split_ladder_fn is not None:
+            optimize_cl_split_ladder_fn.argtypes = [ctypes.c_char_p]
+            optimize_cl_split_ladder_fn.restype = ctypes.c_void_p
+
+        scan_tick_bitmaps_fn = getattr(cdll, "oasis_scan_tick_bitmaps_json", None)
+        if scan_tick_bitmaps_fn is not None:
+            scan_tick_bitmaps_fn.argtypes = [ctypes.c_char_p]
+            scan_tick_bitmaps_fn.restype = ctypes.c_void_p
+
         self._cdll = cdll
         self._eval_fn = eval_fn
         self._free_fn = free_fn
         self._eval_reth_burn_fn = eval_reth_burn_fn
         self._eval_cl_depth_fn = eval_cl_depth_fn
         self._optimize_cl_split_fn = optimize_cl_split_fn
+        self._optimize_cl_split_ladder_fn = optimize_cl_split_ladder_fn
+        self._scan_tick_bitmaps_fn = scan_tick_bitmaps_fn
         self._v4_bitmap_steps_confirmed = False
         self._legacy_bitmap_steps_confirmed = False
 
@@ -894,3 +1026,69 @@ class FastpathBridge:
         if not isinstance(result, dict):
             raise FastpathCallError("CL split FFI response result must be a JSON object")
         return _decode_cl_split_result(result)
+
+    def _call_json_c_abi(self, fn: Any, symbol: str, encoded: bytes) -> dict[str, Any]:
+        """Invoke a single-arg C-string JSON FFI export, freeing the returned pointer safely."""
+        if b"\x00" in encoded:
+            raise FastpathCallError(f"{symbol} request payload contains interior NUL byte")
+
+        ptr: int | None = fn(encoded)
+        if not ptr:
+            raise FastpathCallError(f"{symbol} returned null pointer")
+
+        try:
+            raw_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+        finally:
+            self._free_fn(ptr)
+
+        if raw_bytes is None:
+            raise FastpathCallError(f"{symbol} returned empty C string")
+
+        try:
+            decoded: object = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise FastpathCallError(f"invalid JSON from {symbol}: {exc}") from exc
+
+        if not isinstance(decoded, dict):
+            raise FastpathCallError(f"{symbol} response must be a JSON object")
+        if decoded.get("ok") is not True:
+            raise FastpathCallError(str(decoded.get("error", f"unknown {symbol} error")))
+
+        result = decoded.get("result")
+        if not isinstance(result, dict):
+            raise FastpathCallError(f"{symbol} response result must be a JSON object")
+        return result
+
+    def optimize_cl_split_ladder(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Solve a batched multi-size CL split ladder in ONE C-ABI call via Rust."""
+        symbol = "oasis_optimize_cl_split_ladder_json"
+        if self._optimize_cl_split_ladder_fn is None:
+            raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
+        if not isinstance(request, Mapping):
+            raise TypeError("request must be a mapping")
+
+        sanitized = _sanitize_cl_depth_value(request, "request")
+        try:
+            encoded = json.dumps(sanitized, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid CL split ladder FFI request payload: {exc}") from exc
+
+        result = self._call_json_c_abi(self._optimize_cl_split_ladder_fn, symbol, encoded)
+        return _decode_cl_split_result(result)
+
+    def scan_tick_bitmaps(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Scan Uniswap v3/v4 tickBitmap words into exact aligned ticks via Rust."""
+        symbol = "oasis_scan_tick_bitmaps_json"
+        if self._scan_tick_bitmaps_fn is None:
+            raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
+        if not isinstance(request, Mapping):
+            raise TypeError("request must be a mapping")
+
+        sanitized = _sanitize_cl_bitmap_value(request, "request")
+        try:
+            encoded = json.dumps(sanitized, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid tick bitmap FFI request payload: {exc}") from exc
+
+        result = self._call_json_c_abi(self._scan_tick_bitmaps_fn, symbol, encoded)
+        return _decode_cl_bitmap_result(result)

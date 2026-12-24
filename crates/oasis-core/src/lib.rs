@@ -1,5 +1,6 @@
 pub mod aleph_shm;
 pub mod audit_ring;
+pub mod cl_bitmap;
 pub mod cl_depth;
 pub mod cl_multitick;
 pub mod ffi;

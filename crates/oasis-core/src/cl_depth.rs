@@ -30,6 +30,10 @@ pub const Q384: U512 = U512([0, 0, 0, 0, 0, 0, 1, 0]);
 pub const UINT96_MAX: u128 = (1u128 << 96) - 1;
 pub const MANTISSA_MASK: u128 = (1u128 << 94) - 1;
 pub const FEE_PIPS_DENOMINATOR: u128 = 1_000_000;
+/// Canonical `@uniswap/v4-core` `ProtocolFeeLibrary.MAX_PROTOCOL_FEE` (1,000 pips = 0.10% per side).
+pub const UNIV4_MAX_PROTOCOL_FEE_PIPS: u32 = 1_000;
+/// Maximum packed `uint24` Uniswap v4 `protocolFee` (`(oneForZero << 12) | zeroForOne`).
+pub const UNIV4_MAX_PACKED_PROTOCOL_FEE: u32 = 0x00FF_FFFF;
 
 pub const UNISWAP_MIN_TICK: i32 = -887_272;
 pub const UNISWAP_MAX_TICK: i32 = 887_272;
@@ -275,6 +279,13 @@ fn parse_strict_i32_str(s: &str) -> Result<i32, &'static str> {
     s.parse::<i32>().map_err(|_| "i32 overflow")
 }
 
+fn parse_strict_u32_str(s: &str) -> Result<u32, &'static str> {
+    if !is_canonical_unsigned_decimal(s) {
+        return Err("expected canonical unsigned base-10 integer string");
+    }
+    s.parse::<u32>().map_err(|_| "u32 overflow")
+}
+
 fn parse_strict_u64_str(s: &str) -> Result<u64, &'static str> {
     if !is_canonical_unsigned_decimal(s) {
         return Err("expected canonical unsigned base-10 integer string");
@@ -354,6 +365,67 @@ mod serde_strict_opt_i32 {
         deserializer: D,
     ) -> Result<Option<i32>, D::Error> {
         Option::<StrictI32>::deserialize(deserializer).map(|opt| opt.map(|v| v.0))
+    }
+}
+
+mod serde_strict_u32 {
+    use super::*;
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+        struct Visitor;
+        impl de::Visitor<'_> for Visitor {
+            type Value = u32;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a non-negative u32 integer or canonical base-10 decimal string")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                u32::try_from(v).map_err(|_| E::custom("u32 overflow"))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u32::try_from(v).map_err(|_| E::custom("negative or out-of-range integer for u32"))
+            }
+
+            fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+                u32::try_from(v).map_err(|_| E::custom("u32 overflow"))
+            }
+
+            fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+                u32::try_from(v).map_err(|_| E::custom("negative or out-of-range integer for u32"))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                parse_strict_u32_str(v).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+struct StrictU32(u32);
+
+impl<'de> Deserialize<'de> for StrictU32 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde_strict_u32::deserialize(deserializer).map(Self)
+    }
+}
+
+mod serde_strict_opt_u32 {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(val: &Option<u32>, serializer: S) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(v) => serializer.serialize_u32(*v),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u32>, D::Error> {
+        Option::<StrictU32>::deserialize(deserializer).map(|opt| opt.map(|v| v.0))
     }
 }
 
@@ -1113,6 +1185,54 @@ pub struct VenueSelectionForSize {
     pub release_permitted: bool,
 }
 
+/// Compute canonical Uniswap v4 `ProtocolFeeLibrary.calculateSwapFee` in checked integer math.
+///
+/// Extracts the directional 12-bit protocol fee from packed `uint24` `protocol_fee`
+/// (`zero_for_one` = lower 12 bits, `one_for_zero` = upper 12 bits), enforces
+/// `proto_dir <= UNIV4_MAX_PROTOCOL_FEE_PIPS` (`1_000`), and computes:
+/// `proto_dir + lp_fee_pips - floor((proto_dir * lp_fee_pips) / 1_000_000)`.
+pub fn calculate_univ4_swap_fee(
+    lp_fee_pips: u32,
+    protocol_fee: u32,
+    zero_for_one: bool,
+) -> Result<u32, ClDepthError> {
+    if u128::from(lp_fee_pips) > FEE_PIPS_DENOMINATOR {
+        return Err(ClDepthError::InvalidInput(format!(
+            "lp_fee_pips must be <= {FEE_PIPS_DENOMINATOR}, got {lp_fee_pips}"
+        )));
+    }
+    if protocol_fee > UNIV4_MAX_PACKED_PROTOCOL_FEE {
+        return Err(ClDepthError::InvalidInput(format!(
+            "protocol_fee must be <= 0x{UNIV4_MAX_PACKED_PROTOCOL_FEE:06x}, got {protocol_fee}"
+        )));
+    }
+    let proto_dir = if zero_for_one {
+        protocol_fee & 0xFFF
+    } else {
+        (protocol_fee >> 12) & 0xFFF
+    };
+    if proto_dir > UNIV4_MAX_PROTOCOL_FEE_PIPS {
+        return Err(ClDepthError::InvalidInput(format!(
+            "directional protocol_fee {proto_dir} exceeds MAX_PROTOCOL_FEE ({UNIV4_MAX_PROTOCOL_FEE_PIPS})"
+        )));
+    }
+    if proto_dir == 0 {
+        return Ok(lp_fee_pips);
+    }
+    let prod = u64::from(proto_dir) * u64::from(lp_fee_pips);
+    let overlap = (prod / (FEE_PIPS_DENOMINATOR as u64)) as u32;
+    let swap_fee = proto_dir
+        .checked_add(lp_fee_pips)
+        .and_then(|v| v.checked_sub(overlap))
+        .ok_or(ClDepthError::Overflow("calculate_univ4_swap_fee"))?;
+    if u128::from(swap_fee) > FEE_PIPS_DENOMINATOR {
+        return Err(ClDepthError::InvalidInput(format!(
+            "combined swap_fee {swap_fee} exceeds {FEE_PIPS_DENOMINATOR}"
+        )));
+    }
+    Ok(swap_fee)
+}
+
 /// Strict JSON pool snapshot input for `select_best_venue_for_size` / `build_venue_size_ladder`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1134,6 +1254,8 @@ pub struct ClDepthPoolInput {
     pub sqrt_price_x96: Option<U256>,
     #[serde(default, with = "serde_strict_opt_u64")]
     pub fee_pips: Option<u64>,
+    #[serde(default, with = "serde_strict_opt_u32")]
+    pub protocol_fee: Option<u32>,
     #[serde(default, with = "serde_strict_opt_u256")]
     pub fixed_sqrt_ratio_x128: Option<U256>,
     #[serde(default, with = "serde_strict_opt_u128")]
@@ -1673,7 +1795,34 @@ pub fn quote_pool_exact_out_eth_for_reth(
                 Protocol::Univ4
             }
         });
-        (sqrt_p, u128::from(fee_pips), FEE_PIPS_DENOMINATOR, proto)
+        let effective_fee_pips = if proto == Protocol::Univ4
+            && let Some(pf) = pool.protocol_fee
+            && pf > 0
+        {
+            let lp_fee_u32 = u32::try_from(fee_pips).map_err(|_| {
+                ClDepthError::InvalidInput(format!(
+                    "{}.fee_pips must be < {FEE_PIPS_DENOMINATOR}",
+                    pool.venue
+                ))
+            })?;
+            let swap_fee =
+                calculate_univ4_swap_fee(lp_fee_u32, pf, orientation == Orientation::EthReth)?;
+            if u128::from(swap_fee) >= FEE_PIPS_DENOMINATOR {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "{} effective swap_fee {swap_fee} must be < {FEE_PIPS_DENOMINATOR}",
+                    pool.venue
+                )));
+            }
+            u64::from(swap_fee)
+        } else {
+            fee_pips
+        };
+        (
+            sqrt_p,
+            u128::from(effective_fee_pips),
+            FEE_PIPS_DENOMINATOR,
+            proto,
+        )
     };
 
     let quote = quote_cl_exact_out_eth_for_reth(ClQuoteParams {
@@ -1912,6 +2061,7 @@ mod tests {
                 liquidity: Some(32_424_063_113_306_559_001_106),
                 sqrt_price_x96: Some(U256::from_u128(85_637_899_232_427_994_812_340_728_318)),
                 fee_pips: Some(100),
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: None,
                 sqrt_ratio_raw: None,
                 fee_u64: None,
@@ -1928,6 +2078,7 @@ mod tests {
                 liquidity: Some(37_547_080_933_288_728_225),
                 sqrt_price_x96: Some(U256::from_u128(85_529_003_553_096_462_658_773_784_012)),
                 fee_pips: Some(500),
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: None,
                 sqrt_ratio_raw: None,
                 fee_u64: None,
@@ -1944,6 +2095,7 @@ mod tests {
                 liquidity: Some(3_644_117_579_514_972_831_030),
                 sqrt_price_x96: Some(U256::from_u128(74_167_827_843_546_299_488_755_410_891)),
                 fee_pips: Some(20_500),
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: None,
                 sqrt_ratio_raw: None,
                 fee_u64: None,
@@ -1960,6 +2112,7 @@ mod tests {
                 liquidity: Some(31_192_864_407_995_508_831),
                 sqrt_price_x96: Some(U256::from_u128(73_426_683_810_339_818_845_197_973_707)),
                 fee_pips: Some(500),
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: None,
                 sqrt_ratio_raw: None,
                 fee_u64: None,
@@ -1976,6 +2129,7 @@ mod tests {
                 liquidity: Some(3_366_815_367_523_331_029_232),
                 sqrt_price_x96: None,
                 fee_pips: None,
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: Some(
                     U256::from_dec_str(BLOCK_26694373_EKUBO_FIXED_DEC).unwrap(),
                 ),
@@ -2218,5 +2372,119 @@ mod tests {
         )
         .unwrap();
         assert!(build_venue_size_ladder(&bad_hex_req).is_err());
+
+        // Strict serde on optional protocol_fee rejects floats, negatives, and leading zeros.
+        let pf_float = r#"{"exchange_rate_wad":"1","pools":[{"venue":"univ4_eth_reth_c1acf514","usable":false,"protocol_fee":1.5}],"probe_sizes_reth_wei":["1"]}"#;
+        assert!(serde_json::from_str::<ClDepthRequest>(pf_float).is_err());
+        let pf_neg = r#"{"exchange_rate_wad":"1","pools":[{"venue":"univ4_eth_reth_c1acf514","usable":false,"protocol_fee":-1}],"probe_sizes_reth_wei":["1"]}"#;
+        assert!(serde_json::from_str::<ClDepthRequest>(pf_neg).is_err());
+        let pf_lz = r#"{"exchange_rate_wad":"1","pools":[{"venue":"univ4_eth_reth_c1acf514","usable":false,"protocol_fee":"04097000"}],"probe_sizes_reth_wei":["1"]}"#;
+        assert!(serde_json::from_str::<ClDepthRequest>(pf_lz).is_err());
+    }
+
+    #[test]
+    fn univ4_protocol_fee_block_26701700_exact_zero_wei_evm_match_and_fail_closed() {
+        // Real Ethereum Mainnet block 26,701,700 UniV4 c1acf514:
+        // slot0.lpFee = 20,500, slot0.protocolFee = 4,097,000 = (1000 << 12) | 1000.
+        assert_eq!(
+            calculate_univ4_swap_fee(20_500, 4_097_000, true),
+            Ok(21_480)
+        );
+        // Real Ethereum Mainnet block 26,701,700 UniV4 e8cd99d0:
+        // slot0.lpFee = 500, slot0.protocolFee = 512,125 = (125 << 12) | 125.
+        assert_eq!(calculate_univ4_swap_fee(500, 512_125, true), Ok(625));
+        // Asymmetric packed protocol fee: zeroForOne = lower 12 bits, oneForZero = upper 12 bits.
+        let asym = (750u32 << 12) | 250u32;
+        assert_eq!(calculate_univ4_swap_fee(10_000, asym, true), Ok(10_248));
+        assert_eq!(calculate_univ4_swap_fee(10_000, asym, false), Ok(10_743));
+        // Zero protocol fee is a 100% backward-compatible no-op.
+        assert_eq!(calculate_univ4_swap_fee(20_500, 0, true), Ok(20_500));
+        assert_eq!(calculate_univ4_swap_fee(0, 0, false), Ok(0));
+        assert_eq!(
+            calculate_univ4_swap_fee(1_000_000, 4_097_000, true),
+            Ok(1_000_000)
+        );
+
+        // Fail-closed bounds: directional proto fee > 1,000, > uint24, or lp_fee > 1,000,000.
+        assert!(calculate_univ4_swap_fee(20_500, 1_001, true).is_err());
+        assert!(calculate_univ4_swap_fee(20_500, 1_001 << 12, false).is_err());
+        assert!(calculate_univ4_swap_fee(20_500, 0x0100_0000, true).is_err());
+        assert!(calculate_univ4_swap_fee(1_000_001, 0, true).is_err());
+
+        // Exact 0-wei match against real Ethereum Mainnet UniV4 EVM at block 26,701,700!
+        let c1_pool = ClDepthPoolInput {
+            venue: String::from("univ4_eth_reth_c1acf514"),
+            usable: true,
+            orientation: Some(String::from("eth_reth")),
+            protocol: Some(String::from("univ4")),
+            tick: Some(-1_369),
+            tick_spacing: Some(205),
+            liquidity: Some(3_644_117_579_514_972_831_030),
+            sqrt_price_x96: Some(U256::from_u128(73_988_455_748_230_334_615_423_663_893)),
+            fee_pips: Some(20_500),
+            protocol_fee: Some(4_097_000),
+            fixed_sqrt_ratio_x128: None,
+            sqrt_ratio_raw: None,
+            fee_u64: None,
+            ekubo_state_word_hex: None,
+            pool_id: None,
+        };
+        let quote = quote_pool_exact_out_eth_for_reth(
+            &c1_pool,
+            U256::from_u128(5_084_749_900_694_520_684),
+            Some(U256::from_u128(1_178_421_092_960_049_621)),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(quote.executable_in_active_tick);
+        assert_eq!(
+            quote.eth_in_wei,
+            Some(U256::from_u128(5_967_336_322_398_841_549))
+        );
+
+        // Equivalent to passing pre-combined fee_pips=21480 with protocol_fee=None/Some(0).
+        let precombined = ClDepthPoolInput {
+            fee_pips: Some(21_480),
+            protocol_fee: None,
+            ..c1_pool.clone()
+        };
+        let q_pre = quote_pool_exact_out_eth_for_reth(
+            &precombined,
+            U256::from_u128(5_084_749_900_694_520_684),
+            Some(U256::from_u128(1_178_421_092_960_049_621)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(quote, q_pre);
+
+        // Fail-closed on invalid directional protocol_fee > 1,000 in pool quote.
+        let bad_proto = ClDepthPoolInput {
+            protocol_fee: Some(1_001),
+            ..c1_pool.clone()
+        };
+        assert!(
+            quote_pool_exact_out_eth_for_reth(&bad_proto, U256::from_u64(1_000), None).is_err()
+        );
+
+        // Fail-closed if combined swap_fee reaches 1,000,000 (100% fee).
+        let full_fee = ClDepthPoolInput {
+            fee_pips: Some(999_999),
+            protocol_fee: Some(4_097_000),
+            ..c1_pool.clone()
+        };
+        assert!(quote_pool_exact_out_eth_for_reth(&full_fee, U256::from_u64(1_000), None).is_err());
+
+        // UniV3 is unaffected by protocol_fee (v4 protocol fee formula only applies to Protocol::Univ4).
+        let v3_no_pf = block_26694373_pools()[0].clone();
+        let v3_with_pf = ClDepthPoolInput {
+            protocol_fee: Some(4_097_000),
+            ..v3_no_pf.clone()
+        };
+        assert_eq!(
+            quote_pool_exact_out_eth_for_reth(&v3_no_pf, U256::from_u128(10u128.pow(16)), None)
+                .unwrap(),
+            quote_pool_exact_out_eth_for_reth(&v3_with_pf, U256::from_u128(10u128.pow(16)), None)
+                .unwrap(),
+        );
     }
 }

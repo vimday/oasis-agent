@@ -11,8 +11,11 @@ use sha2::{Digest, Sha256};
 
 use crate::aleph_shm::{AlephShmReader, SyntheticBboUpdate, write_synthetic_shm_v12};
 use crate::audit_ring::{AuditHeaderSnapshot, OasisAuditRing};
+use crate::cl_bitmap::{TickBitmapScanRequest, scan_tick_bitmaps};
 use crate::cl_depth::{ClDepthRequest, build_venue_size_ladder};
-use crate::cl_multitick::{ClSplitLadderRequest, build_multivenue_split_ladder};
+use crate::cl_multitick::{
+    ClSplitLadderRequest, build_multivenue_split_ladder, optimize_cl_split_ladder,
+};
 use crate::graph_arb::{
     BatchRouteInput, BatchSimulationReport, ComboOptimizeOptions, ComboOptimizeReport,
     CycleCandidate, CycleScanReport, CycleScanRequest, PoolGraph, PoolState, ScanCyclesOptions,
@@ -48,6 +51,7 @@ static GRAPH_SESSION_BUILD_ID: LazyLock<String> = LazyLock::new(|| {
         include_bytes!("../Cargo.toml"),
         include_bytes!("aleph_shm.rs"),
         include_bytes!("audit_ring.rs"),
+        include_bytes!("cl_bitmap.rs"),
         include_bytes!("cl_depth.rs"),
         include_bytes!("cl_multitick.rs"),
         include_bytes!("ffi.rs"),
@@ -1066,14 +1070,96 @@ pub unsafe extern "C" fn oasis_optimize_cl_split_json(request_json: *const c_cha
     }
 }
 
+fn optimize_cl_split_ladder_json_inner(raw: &str) -> anyhow::Result<String> {
+    let req: ClSplitLadderRequest = serde_json::from_str(raw)?;
+    let report = optimize_cl_split_ladder(&req)?;
+    serialize_ok(report)
+}
+
+/// Evaluate a batched multi-size concentrated-liquidity split ladder in ONE C-ABI call,
+/// pre-parsing pools and multi-tick schedules once across up to 32 probe sizes.
+/// Callers must free the returned pointer with `oasis_core_free_str`.
+///
+/// # Safety
+/// `request_json` must either be null or point to a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oasis_optimize_cl_split_ladder_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if request_json.is_null() {
+            return serialize_err("invalid_input: null request_json");
+        }
+        // SAFETY: Caller guarantees `request_json` points to a valid NUL-terminated C string.
+        let cstr = unsafe { std::ffi::CStr::from_ptr(request_json) };
+        let bytes = cstr.to_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_FFI_JSON_BYTES {
+            return serialize_err("invalid_input: empty or oversized buffer");
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => match optimize_cl_split_ladder_json_inner(text) {
+                Ok(json_out) => json_out,
+                Err(err) => serialize_err(&err.to_string()),
+            },
+            Err(err) => serialize_err(&format!("invalid_utf8: {err}")),
+        }
+    }));
+
+    match outcome {
+        Ok(json_out) => into_c_string_ptr(json_out),
+        Err(_) => into_c_string_ptr(String::from(r#"{"ok":false,"error":"internal_panic"}"#)),
+    }
+}
+
+fn scan_tick_bitmaps_json_inner(raw: &str) -> anyhow::Result<String> {
+    let req: TickBitmapScanRequest = serde_json::from_str(raw)?;
+    let report = scan_tick_bitmaps(&req)?;
+    serialize_ok(report)
+}
+
+/// Scan Uniswap v3/v4 `tickBitmap` words into exact aligned initialized ticks in trade-traversal
+/// order from a NUL-terminated UTF-8 JSON string.
+/// Callers must free the returned pointer with `oasis_core_free_str`.
+///
+/// # Safety
+/// `input_json` must either be null or point to a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oasis_scan_tick_bitmaps_json(input_json: *const c_char) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if input_json.is_null() {
+            return serialize_err("invalid_input: null input_json");
+        }
+        // SAFETY: Caller guarantees `input_json` points to a valid NUL-terminated C string.
+        let cstr = unsafe { std::ffi::CStr::from_ptr(input_json) };
+        let bytes = cstr.to_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_FFI_JSON_BYTES {
+            return serialize_err("invalid_input: empty or oversized buffer");
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => match scan_tick_bitmaps_json_inner(text) {
+                Ok(json_out) => json_out,
+                Err(err) => serialize_err(&err.to_string()),
+            },
+            Err(err) => serialize_err(&format!("invalid_utf8: {err}")),
+        }
+    }));
+
+    match outcome {
+        Ok(json_out) => into_c_string_ptr(json_out),
+        Err(_) => into_c_string_ptr(String::from(r#"{"ok":false,"error":"internal_panic"}"#)),
+    }
+}
+
 /// Free a string previously returned by `oasis_core_eval_json`,
 /// `oasis_evaluate_reth_burn_json`, `oasis_evaluate_cl_depth_json`,
-/// or `oasis_optimize_cl_split_json`.
+/// `oasis_optimize_cl_split_json`, `oasis_optimize_cl_split_ladder_json`,
+/// or `oasis_scan_tick_bitmaps_json`.
 ///
 /// # Safety
 /// `ptr` must either be null or a pointer previously returned by `oasis_core_eval_json`,
 /// `oasis_evaluate_reth_burn_json`, `oasis_evaluate_cl_depth_json`,
-/// or `oasis_optimize_cl_split_json` that has not already been freed.
+/// `oasis_optimize_cl_split_json`, `oasis_optimize_cl_split_ladder_json`,
+/// or `oasis_scan_tick_bitmaps_json` that has not already been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oasis_core_free_str(ptr: *mut c_char) {
     if ptr.is_null() {
@@ -1688,5 +1774,126 @@ mod tests {
         assert_eq!(ladder[4]["feasible"], true);
         assert_eq!(ladder[4]["is_split"], true);
         assert_eq!(ladder[4]["best_single_venue"], Value::Null);
+    }
+
+    #[test]
+    fn ffi_scan_tick_bitmaps_and_optimize_cl_split_ladder_roundtrip_and_fail_closed() {
+        // 1. oasis_scan_tick_bitmaps_json null / empty / float / unknown field fail-closed.
+        let null_ptr = unsafe { oasis_scan_tick_bitmaps_json(std::ptr::null()) };
+        let null_resp: Value = serde_json::from_str(&read_and_free(null_ptr)).unwrap();
+        assert_eq!(null_resp["ok"], false);
+
+        let empty = CString::new("").unwrap();
+        let empty_ptr = unsafe { oasis_scan_tick_bitmaps_json(empty.as_ptr()) };
+        let empty_resp: Value = serde_json::from_str(&read_and_free(empty_ptr)).unwrap();
+        assert_eq!(empty_resp["ok"], false);
+
+        let float_bm = CString::new(r#"{"venues":[],"max_ticks_per_venue":1.5}"#).unwrap();
+        let float_ptr = unsafe { oasis_scan_tick_bitmaps_json(float_bm.as_ptr()) };
+        let float_resp: Value = serde_json::from_str(&read_and_free(float_ptr)).unwrap();
+        assert_eq!(float_resp["ok"], false);
+
+        let unknown_bm = CString::new(r#"{"venues":[],"rogue":1}"#).unwrap();
+        let unknown_ptr = unsafe { oasis_scan_tick_bitmaps_json(unknown_bm.as_ptr()) };
+        let unknown_resp: Value = serde_json::from_str(&read_and_free(unknown_ptr)).unwrap();
+        assert_eq!(unknown_resp["ok"], false);
+        assert!(
+            unknown_resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown field")
+        );
+
+        let bm_req = CString::new(
+            serde_json::to_string(&json!({
+                "max_ticks_per_venue": 8,
+                "venues": [
+                    {
+                        "venue": "univ4_eth_reth_c1acf514",
+                        "orientation": "eth_reth",
+                        "tick": -1369,
+                        "tick_spacing": 205,
+                        "words": [
+                            {
+                                "word_pos": -1,
+                                "word": "0x0200000000000000000000000000000000000000000000000000000000000000"
+                            },
+                            {
+                                "word_pos": -2,
+                                "word": "0"
+                            }
+                        ],
+                        "initial_liquidity": "3644117579514972831030",
+                        "tick_liquidity_deltas": [
+                            {"tick": -1435, "liquidity_net": "3644117579514972831030"}
+                        ]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bm_ptr = unsafe { oasis_scan_tick_bitmaps_json(bm_req.as_ptr()) };
+        let bm_resp: Value = serde_json::from_str(&read_and_free(bm_ptr)).unwrap();
+        assert_eq!(bm_resp["ok"], true, "{bm_resp}");
+        assert_eq!(bm_resp["result"]["execution_eligible"], false);
+        assert_eq!(bm_resp["result"]["release_permitted"], false);
+        let r0 = &bm_resp["result"]["results"][0];
+        assert_eq!(r0["initialized_ticks"], json!([-1435]));
+        assert_eq!(r0["total_initialized_ticks_in_window"], 1);
+        assert_eq!(r0["liquidity_cliff_tick"], -1435);
+        assert_eq!(r0["liquidity_path"], json!(["0"]));
+
+        // 2. oasis_optimize_cl_split_ladder_json null / >32 sizes / valid block 26,701,700 w/ protocol_fee.
+        let null_lad = unsafe { oasis_optimize_cl_split_ladder_json(std::ptr::null()) };
+        let null_lad_resp: Value = serde_json::from_str(&read_and_free(null_lad)).unwrap();
+        assert_eq!(null_lad_resp["ok"], false);
+
+        let too_many = CString::new(
+            serde_json::to_string(&json!({
+                "exchange_rate_wad": "1178421092960049621",
+                "base_fee_wei": "180903106",
+                "pools": [],
+                "probe_sizes_reth_wei": vec!["1000"; 33]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let too_many_ptr = unsafe { oasis_optimize_cl_split_ladder_json(too_many.as_ptr()) };
+        let too_many_resp: Value = serde_json::from_str(&read_and_free(too_many_ptr)).unwrap();
+        assert_eq!(too_many_resp["ok"], false);
+
+        let c1_req = CString::new(
+            serde_json::to_string(&json!({
+                "exchange_rate_wad": "1178421092960049621",
+                "base_fee_wei": "180903106",
+                "pools": [
+                    {
+                        "venue": "univ4_eth_reth_c1acf514",
+                        "usable": true,
+                        "orientation": "eth_reth",
+                        "protocol": "univ4",
+                        "tick": -1369,
+                        "tick_spacing": 205,
+                        "liquidity": "3644117579514972831030",
+                        "sqrt_price_x96": "73988455748230334615423663893",
+                        "fee_pips": 20500,
+                        "protocol_fee": 4097000
+                    }
+                ],
+                "probe_sizes_reth_wei": ["5084749900694520684"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let lad_ptr = unsafe { oasis_optimize_cl_split_ladder_json(c1_req.as_ptr()) };
+        let lad_resp: Value = serde_json::from_str(&read_and_free(lad_ptr)).unwrap();
+        assert_eq!(lad_resp["ok"], true, "{lad_resp}");
+        assert_eq!(lad_resp["result"]["execution_eligible"], false);
+        assert_eq!(lad_resp["result"]["release_permitted"], false);
+        assert_eq!(
+            lad_resp["result"]["ladder"][0]["total_eth_in_wei"],
+            "5967336322398841549"
+        );
     }
 }

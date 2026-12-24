@@ -19,9 +19,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use crate::cl_depth::{
     BPS_SCALE, ClDepthError, ClDepthPoolInput, EKUBO_ETH_RETH_FEE_U64, EKUBO_MAX_TICK,
     EKUBO_MIN_TICK, FEE_PIPS_DENOMINATOR, Orientation, Protocol, Q64, UNISWAP_MAX_TICK,
-    UNISWAP_MIN_TICK, WAD, decode_ekubo_pool_state_word, default_venue_orientation,
-    default_venue_tick_spacing, ekubo_tick_to_fixed_sqrt_ratio_x128, ekubo_to_fixed_x128,
-    uniswap_tick_to_sqrt_price_x96,
+    UNISWAP_MIN_TICK, WAD, calculate_univ4_swap_fee, decode_ekubo_pool_state_word,
+    default_venue_orientation, default_venue_tick_spacing, ekubo_tick_to_fixed_sqrt_ratio_x128,
+    ekubo_to_fixed_x128, uniswap_tick_to_sqrt_price_x96,
 };
 use crate::u256_math::{U256, U512, mul_u256_to_u512};
 
@@ -29,6 +29,7 @@ pub const DEFAULT_MAX_TICK_STEPS: usize = 64;
 pub const DEFAULT_INCREMENTAL_LEG_GAS: u64 = 55_000;
 pub const DEFAULT_MAX_LEGS: usize = 3;
 pub const DEFAULT_GRID_CHUNKS: usize = 20;
+pub const MAX_SPLIT_LADDER_PROBE_SIZES: usize = 32;
 pub const DEFAULT_SPLIT_LADDER_PROBE_SIZES_RETH_WEI: [u128; 5] = [
     100_000_000_000_000_000,    // 0.1 rETH
     1_000_000_000_000_000_000,  // 1.0 rETH
@@ -1780,12 +1781,34 @@ fn parse_usable_pool(
                 Protocol::Univ4
             }
         });
+        let effective_fee_pips = if proto == Protocol::Univ4
+            && let Some(pf) = pool.protocol_fee
+            && pf > 0
+        {
+            let lp_fee_u32 = u32::try_from(fee_pips).map_err(|_| {
+                ClDepthError::InvalidInput(format!(
+                    "{}.fee_pips must be < {FEE_PIPS_DENOMINATOR}",
+                    pool.venue
+                ))
+            })?;
+            let swap_fee =
+                calculate_univ4_swap_fee(lp_fee_u32, pf, orientation == Orientation::EthReth)?;
+            if u128::from(swap_fee) >= FEE_PIPS_DENOMINATOR {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "{} effective swap_fee {swap_fee} must be < {FEE_PIPS_DENOMINATOR}",
+                    pool.venue
+                )));
+            }
+            u64::from(swap_fee)
+        } else {
+            fee_pips
+        };
         (
             UNISWAP_MIN_TICK,
             UNISWAP_MAX_TICK,
             160u32,
             sqrt_p,
-            u128::from(fee_pips),
+            u128::from(effective_fee_pips),
             FEE_PIPS_DENOMINATOR,
             proto,
         )
@@ -1884,24 +1907,39 @@ pub fn quote_pool_multitick_exact_out(
 
 // --------------------------------------------------------------------------- split optimizer
 
-struct VenueCostOracle {
-    pool: ParsedPool,
+struct VenueCostOracle<'a> {
+    pool: &'a ParsedPool,
     max_tick_steps: usize,
-    full_walk: WalkResult,
+    can_fill_total: bool,
+    full_eth_in_wei: U256,
     cap_reth_wei: U256,
-    cache: HashMap<U256, (U256, usize)>,
+    cache: &'a mut HashMap<U256, (U256, usize)>,
 }
 
-impl VenueCostOracle {
+impl<'a> VenueCostOracle<'a> {
     fn new(
-        pool: ParsedPool,
+        pool: &'a ParsedPool,
         total_reth_out_wei: U256,
         max_tick_steps: usize,
+        cache: &'a mut HashMap<U256, (U256, usize)>,
     ) -> Result<Self, ClDepthError> {
-        let full_walk = walk_cl_ticks_exact_out(&pool, total_reth_out_wei, max_tick_steps)?;
+        if !pool.directional_deltas.is_empty()
+            && let Some(&(eth_in_wei, _ticks)) = cache.get(&total_reth_out_wei)
+        {
+            return Ok(Self {
+                pool,
+                max_tick_steps,
+                can_fill_total: true,
+                full_eth_in_wei: eth_in_wei,
+                cap_reth_wei: total_reth_out_wei,
+                cache,
+            });
+        }
+        let full_walk = walk_cl_ticks_exact_out(pool, total_reth_out_wei, max_tick_steps)?;
         let cap_reth_wei = full_walk.filled_reth_wei;
-        let mut cache = HashMap::new();
-        if full_walk.remaining_reth_wei.is_zero() {
+        let can_fill_total = full_walk.remaining_reth_wei.is_zero();
+        let full_eth_in_wei = full_walk.eth_in_wei;
+        if can_fill_total && !pool.directional_deltas.is_empty() {
             cache.insert(
                 total_reth_out_wei,
                 (full_walk.eth_in_wei, full_walk.ticks_crossed),
@@ -1910,7 +1948,8 @@ impl VenueCostOracle {
         Ok(Self {
             pool,
             max_tick_steps,
-            full_walk,
+            can_fill_total,
+            full_eth_in_wei,
             cap_reth_wei,
             cache,
         })
@@ -1922,7 +1961,7 @@ impl VenueCostOracle {
         }
         // Single-tick pools evaluate directly in O(1) without HashMap SipHash/rehash overhead.
         if self.pool.directional_deltas.is_empty() {
-            let walk = walk_cl_ticks_exact_out(&self.pool, reth_out_wei, self.max_tick_steps)?;
+            let walk = walk_cl_ticks_exact_out(self.pool, reth_out_wei, self.max_tick_steps)?;
             if !walk.remaining_reth_wei.is_zero() {
                 return Err(ClDepthError::InvalidInput(format!(
                     "venue '{}' could not fill {} wei (cap={})",
@@ -1934,7 +1973,7 @@ impl VenueCostOracle {
         if let Some(&cached) = self.cache.get(&reth_out_wei) {
             return Ok(cached);
         }
-        let walk = walk_cl_ticks_exact_out(&self.pool, reth_out_wei, self.max_tick_steps)?;
+        let walk = walk_cl_ticks_exact_out(self.pool, reth_out_wei, self.max_tick_steps)?;
         if !walk.remaining_reth_wei.is_zero() {
             return Err(ClDepthError::InvalidInput(format!(
                 "venue '{}' could not fill {} wei (cap={})",
@@ -1952,8 +1991,8 @@ impl VenueCostOracle {
 }
 
 fn optimize_pair_exact_integer(
-    oracle_a: &mut VenueCostOracle,
-    oracle_b: &mut VenueCostOracle,
+    oracle_a: &mut VenueCostOracle<'_>,
+    oracle_b: &mut VenueCostOracle<'_>,
     pair_total_wei: U256,
     lo: U256,
     hi: U256,
@@ -1972,8 +2011,8 @@ fn optimize_pair_exact_integer(
         return Ok((best_x, best_cost));
     }
 
-    let eval_pt = |oa: &mut VenueCostOracle,
-                   ob: &mut VenueCostOracle,
+    let eval_pt = |oa: &mut VenueCostOracle<'_>,
+                   ob: &mut VenueCostOracle<'_>,
                    x: U256,
                    best_x: &mut U256,
                    best_cost: &mut U256|
@@ -2105,7 +2144,7 @@ fn optimize_pair_exact_integer(
     Ok((best_x, best_cost))
 }
 
-fn sum_caps_u512(oracles: &[VenueCostOracle], indices: &[usize]) -> Result<U512, ClDepthError> {
+fn sum_caps_u512(oracles: &[VenueCostOracle<'_>], indices: &[usize]) -> Result<U512, ClDepthError> {
     let mut total = U512::ZERO;
     for &idx in indices {
         total = total
@@ -2116,7 +2155,7 @@ fn sum_caps_u512(oracles: &[VenueCostOracle], indices: &[usize]) -> Result<U512,
 }
 
 fn optimize_subset_greedy_and_refine(
-    oracles: &mut [VenueCostOracle],
+    oracles: &mut [VenueCostOracle<'_>],
     subset: &[usize],
     total_reth_out_wei: U256,
     grid_chunks: usize,
@@ -2280,7 +2319,7 @@ fn optimize_subset_greedy_and_refine(
 }
 
 fn build_legs_from_allocations(
-    oracles: &mut [VenueCostOracle],
+    oracles: &mut [VenueCostOracle<'_>],
     allocations: &[(usize, U256)],
     extra_leg_gas_wei: U256,
 ) -> Result<Vec<VenueSplitLeg>, ClDepthError> {
@@ -2319,39 +2358,13 @@ struct SplitCandidateKey {
     venues: Vec<String>,
 }
 
-/// Find the gas-aware optimal single- or multi-venue exact-output route for rETH.
-///
-/// Bit-exact match with `cl_multitick_router.optimize_multivenue_split_exact_out`.
-pub fn optimize_multivenue_split_exact_out(
+fn prepare_parsed_pools(
     pools: &[ClDepthPoolInput],
-    total_reth_out_wei: U256,
-    exchange_rate_wad: U256,
-    options: &ClSplitOptimizeOptions<'_>,
-) -> Result<MultiVenueSplitPlan, ClDepthError> {
-    if total_reth_out_wei.is_zero() {
-        return Err(ClDepthError::InvalidInput(String::from(
-            "total_reth_out_wei must be >= 1",
-        )));
-    }
-    if exchange_rate_wad.is_zero() {
-        return Err(ClDepthError::InvalidInput(String::from(
-            "exchange_rate_wad must be >= 1",
-        )));
-    }
-    if options.max_legs < 1 {
-        return Err(ClDepthError::InvalidInput(String::from(
-            "max_legs must be >= 1",
-        )));
-    }
-    if options.grid_chunks < 2 {
-        return Err(ClDepthError::InvalidInput(String::from(
-            "grid_chunks must be >= 2",
-        )));
-    }
-
+    tick_deltas_by_venue: Option<&BTreeMap<String, Vec<TickLiquidityDelta>>>,
+) -> Result<Vec<ParsedPool>, ClDepthError> {
     // Validate global tick bounds on all entries in tick_deltas_by_venue (matching Python's
     // TickLiquidityDelta.__post_init__ even for venues not present or not usable in pools).
-    if let Some(deltas_map) = options.tick_deltas_by_venue {
+    if let Some(deltas_map) = tick_deltas_by_venue {
         for (venue, entries) in deltas_map {
             for (idx, entry) in entries.iter().enumerate() {
                 if !(EKUBO_MIN_TICK..=EKUBO_MAX_TICK).contains(&entry.tick) {
@@ -2364,16 +2377,10 @@ pub fn optimize_multivenue_split_exact_out(
         }
     }
 
-    let extra_leg_gas_wei = options
-        .incremental_leg_gas
-        .checked_mul(options.base_fee_wei)
-        .ok_or(ClDepthError::Overflow("extra_leg_gas_wei"))?;
-
     let mut parsed_pools = Vec::with_capacity(pools.len());
     let mut seen_venues = HashSet::with_capacity(pools.len());
     for pool in pools {
-        let deltas: &[TickLiquidityDelta] = options
-            .tick_deltas_by_venue
+        let deltas: &[TickLiquidityDelta] = tick_deltas_by_venue
             .and_then(|map| map.get(&pool.venue))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
@@ -2390,9 +2397,23 @@ pub fn optimize_multivenue_split_exact_out(
     }
 
     parsed_pools.sort_by(|a, b| a.venue.cmp(&b.venue));
+    Ok(parsed_pools)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn optimize_multivenue_split_from_parsed(
+    parsed_pools: &[ParsedPool],
+    shared_caches: &mut [HashMap<U256, (U256, usize)>],
+    total_reth_out_wei: U256,
+    exchange_rate_wad: U256,
+    extra_leg_gas_wei: U256,
+    max_legs: usize,
+    grid_chunks: usize,
+    max_tick_steps: usize,
+) -> Result<MultiVenueSplitPlan, ClDepthError> {
     let mut oracles = Vec::with_capacity(parsed_pools.len());
-    for parsed in parsed_pools {
-        let oracle = VenueCostOracle::new(parsed, total_reth_out_wei, options.max_tick_steps)?;
+    for (parsed, cache) in parsed_pools.iter().zip(shared_caches.iter_mut()) {
+        let oracle = VenueCostOracle::new(parsed, total_reth_out_wei, max_tick_steps, cache)?;
         if !oracle.cap_reth_wei.is_zero() {
             oracles.push(oracle);
         }
@@ -2420,24 +2441,23 @@ pub fn optimize_multivenue_split_exact_out(
 
     // 1. Every feasible single-venue candidate.
     let best_single_idx = (0..oracles.len())
-        .filter(|&i| oracles[i].full_walk.remaining_reth_wei.is_zero())
+        .filter(|&i| oracles[i].can_fill_total)
         .min_by(|&ia, &ib| {
             let a = &oracles[ia];
             let b = &oracles[ib];
-            a.full_walk
-                .eth_in_wei
-                .cmp(&b.full_walk.eth_in_wei)
+            a.full_eth_in_wei
+                .cmp(&b.full_eth_in_wei)
                 .then_with(|| b.cap_reth_wei.cmp(&a.cap_reth_wei))
                 .then_with(|| a.pool.venue.cmp(&b.pool.venue))
         });
-    let best_single_cost = best_single_idx.map(|idx| oracles[idx].full_walk.eth_in_wei);
+    let best_single_cost = best_single_idx.map(|idx| oracles[idx].full_eth_in_wei);
 
     // Track best multi-leg split candidate: (all_in_cost, num_legs, venue_names, allocations).
     let mut best_split_key: Option<SplitCandidateKey> = None;
     let mut best_split_allocs: Option<Vec<(usize, U256)>> = None;
 
     let mut consider_split =
-        |oracles_ref: &[VenueCostOracle], allocs: Vec<(usize, U256)>, all_in_cost: U256| {
+        |oracles_ref: &[VenueCostOracle<'_>], allocs: Vec<(usize, U256)>, all_in_cost: U256| {
             let mut ordered = allocs;
             ordered.sort_by(|a, b| {
                 b.1.cmp(&a.1).then_with(|| {
@@ -2466,7 +2486,7 @@ pub fn optimize_multivenue_split_exact_out(
 
     // 2. Every feasible 2-venue split via exact convex integer search.
     let two = U256::from_u64(2);
-    if options.max_legs >= 2 && oracles.len() >= 2 && total_reth_out_wei >= two {
+    if max_legs >= 2 && oracles.len() >= 2 && total_reth_out_wei >= two {
         let out_minus_one = total_reth_out_wei
             .checked_sub(U256::ONE)
             .ok_or(ClDepthError::Overflow("pair_out_minus_one"))?;
@@ -2497,7 +2517,7 @@ pub fn optimize_multivenue_split_exact_out(
                     total_reth_out_wei,
                     lo,
                     hi,
-                    options.grid_chunks,
+                    grid_chunks,
                 )?;
                 let other_x = total_reth_out_wei
                     .checked_sub(best_x)
@@ -2511,7 +2531,7 @@ pub fn optimize_multivenue_split_exact_out(
     }
 
     // 3. Up to max_legs >= 3 via discrete marginal-cost allocation + pairwise refinement.
-    if options.max_legs >= 3 && oracles.len() >= 3 {
+    if max_legs >= 3 && oracles.len() >= 3 {
         let n = oracles.len();
         let mut cap_sorted: Vec<usize> = (0..n).collect();
         cap_sorted.sort_by(|&ia, &ib| {
@@ -2521,7 +2541,7 @@ pub fn optimize_multivenue_split_exact_out(
                 .then_with(|| oracles[ia].pool.venue.cmp(&oracles[ib].pool.venue))
         });
 
-        let max_k = options.max_legs.min(n);
+        let max_k = max_legs.min(n);
         let mut marginal_sorted_cache: Option<Vec<usize>> = None;
         for k in 3..=max_k {
             if total_reth_out_wei < U256::from_u64(k as u64) {
@@ -2576,7 +2596,7 @@ pub fn optimize_multivenue_split_exact_out(
                     &mut oracles,
                     &subset,
                     total_reth_out_wei,
-                    options.grid_chunks,
+                    grid_chunks,
                     extra_leg_gas_wei,
                 )? {
                     consider_split(&oracles, active, all_in);
@@ -2715,10 +2735,62 @@ pub fn optimize_multivenue_split_exact_out(
     })
 }
 
-/// Evaluate gas-aware cross-venue split routing across an ordered ladder of rETH burn sizes.
+/// Find the gas-aware optimal single- or multi-venue exact-output route for rETH.
 ///
-/// Bit-exact match with `cl_multitick_router.build_multivenue_split_ladder`.
-pub fn build_multivenue_split_ladder(
+/// Bit-exact match with `cl_multitick_router.optimize_multivenue_split_exact_out`.
+pub fn optimize_multivenue_split_exact_out(
+    pools: &[ClDepthPoolInput],
+    total_reth_out_wei: U256,
+    exchange_rate_wad: U256,
+    options: &ClSplitOptimizeOptions<'_>,
+) -> Result<MultiVenueSplitPlan, ClDepthError> {
+    if total_reth_out_wei.is_zero() {
+        return Err(ClDepthError::InvalidInput(String::from(
+            "total_reth_out_wei must be >= 1",
+        )));
+    }
+    if exchange_rate_wad.is_zero() {
+        return Err(ClDepthError::InvalidInput(String::from(
+            "exchange_rate_wad must be >= 1",
+        )));
+    }
+    if options.max_legs < 1 {
+        return Err(ClDepthError::InvalidInput(String::from(
+            "max_legs must be >= 1",
+        )));
+    }
+    if options.grid_chunks < 2 {
+        return Err(ClDepthError::InvalidInput(String::from(
+            "grid_chunks must be >= 2",
+        )));
+    }
+
+    let extra_leg_gas_wei = options
+        .incremental_leg_gas
+        .checked_mul(options.base_fee_wei)
+        .ok_or(ClDepthError::Overflow("extra_leg_gas_wei"))?;
+    let parsed_pools = prepare_parsed_pools(pools, options.tick_deltas_by_venue)?;
+    let mut caches = vec![HashMap::new(); parsed_pools.len()];
+
+    optimize_multivenue_split_from_parsed(
+        &parsed_pools,
+        &mut caches,
+        total_reth_out_wei,
+        exchange_rate_wad,
+        extra_leg_gas_wei,
+        options.max_legs,
+        options.grid_chunks,
+        options.max_tick_steps,
+    )
+}
+
+/// Single-parse batched multi-size split ladder optimizer.
+///
+/// Pre-parses and validates all pools and multi-tick schedules ONCE, shares pure per-venue
+/// exact-out walk caches across sizes, and solves up to `MAX_SPLIT_LADDER_PROBE_SIZES` (`32`)
+/// probe sizes with 0-wei / 0-bps bit-for-bit parity against `optimize_multivenue_split_exact_out`
+/// and Python `cl_multitick_router.build_multivenue_split_ladder`.
+pub fn optimize_cl_split_ladder(
     request: &ClSplitLadderRequest,
 ) -> Result<ClSplitLadderResponse, ClDepthError> {
     if request.exchange_rate_wad.is_zero() {
@@ -2731,6 +2803,12 @@ pub fn build_multivenue_split_ladder(
             "probe_sizes_reth_wei must be non-empty",
         )));
     }
+    if request.probe_sizes_reth_wei.len() > MAX_SPLIT_LADDER_PROBE_SIZES {
+        return Err(ClDepthError::InvalidInput(format!(
+            "probe_sizes_reth_wei length {} exceeds maximum {MAX_SPLIT_LADDER_PROBE_SIZES}",
+            request.probe_sizes_reth_wei.len()
+        )));
+    }
     for (idx, &size) in request.probe_sizes_reth_wei.iter().enumerate() {
         if size.is_zero() {
             return Err(ClDepthError::InvalidInput(format!(
@@ -2738,23 +2816,35 @@ pub fn build_multivenue_split_ladder(
             )));
         }
     }
+    if request.max_legs < 1 {
+        return Err(ClDepthError::InvalidInput(String::from(
+            "max_legs must be >= 1",
+        )));
+    }
+    if request.grid_chunks < 2 {
+        return Err(ClDepthError::InvalidInput(String::from(
+            "grid_chunks must be >= 2",
+        )));
+    }
 
-    let options = ClSplitOptimizeOptions {
-        base_fee_wei: request.base_fee_wei,
-        incremental_leg_gas: request.incremental_leg_gas,
-        max_legs: request.max_legs,
-        tick_deltas_by_venue: request.tick_deltas_by_venue.as_ref(),
-        grid_chunks: request.grid_chunks,
-        max_tick_steps: request.max_tick_steps,
-    };
+    let extra_leg_gas_wei = request
+        .incremental_leg_gas
+        .checked_mul(request.base_fee_wei)
+        .ok_or(ClDepthError::Overflow("extra_leg_gas_wei"))?;
+    let parsed_pools = prepare_parsed_pools(&request.pools, request.tick_deltas_by_venue.as_ref())?;
+    let mut shared_caches = vec![HashMap::new(); parsed_pools.len()];
 
     let mut ladder = Vec::with_capacity(request.probe_sizes_reth_wei.len());
     for &size in &request.probe_sizes_reth_wei {
-        ladder.push(optimize_multivenue_split_exact_out(
-            &request.pools,
+        ladder.push(optimize_multivenue_split_from_parsed(
+            &parsed_pools,
+            &mut shared_caches,
             size,
             request.exchange_rate_wad,
-            &options,
+            extra_leg_gas_wei,
+            request.max_legs,
+            request.grid_chunks,
+            request.max_tick_steps,
         )?);
     }
 
@@ -2765,6 +2855,15 @@ pub fn build_multivenue_split_ladder(
         execution_eligible: false,
         release_permitted: false,
     })
+}
+
+/// Evaluate gas-aware cross-venue split routing across an ordered ladder of rETH burn sizes.
+///
+/// Bit-exact match with `cl_multitick_router.build_multivenue_split_ladder`.
+pub fn build_multivenue_split_ladder(
+    request: &ClSplitLadderRequest,
+) -> Result<ClSplitLadderResponse, ClDepthError> {
+    optimize_cl_split_ladder(request)
 }
 
 // --------------------------------------------------------------------------- unit tests
@@ -2795,6 +2894,7 @@ mod tests {
                 liquidity: Some(32_424_063_113_306_559_001_106),
                 sqrt_price_x96: Some(U256::from_u128(85_637_899_232_427_994_812_340_728_318)),
                 fee_pips: Some(100),
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: None,
                 sqrt_ratio_raw: None,
                 fee_u64: None,
@@ -2811,6 +2911,7 @@ mod tests {
                 liquidity: Some(37_547_080_933_288_728_225),
                 sqrt_price_x96: Some(U256::from_u128(85_531_887_928_628_282_335_259_110_219)),
                 fee_pips: Some(500),
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: None,
                 sqrt_ratio_raw: None,
                 fee_u64: None,
@@ -2827,6 +2928,7 @@ mod tests {
                 liquidity: Some(3_644_117_579_514_972_831_030),
                 sqrt_price_x96: Some(U256::from_u128(74_158_673_277_967_533_755_567_048_507)),
                 fee_pips: Some(20_500),
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: None,
                 sqrt_ratio_raw: None,
                 fee_u64: None,
@@ -2843,6 +2945,7 @@ mod tests {
                 liquidity: Some(31_192_864_407_995_508_831),
                 sqrt_price_x96: Some(U256::from_u128(73_384_767_977_960_210_892_943_286_471)),
                 fee_pips: Some(500),
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: None,
                 sqrt_ratio_raw: None,
                 fee_u64: None,
@@ -2859,6 +2962,7 @@ mod tests {
                 liquidity: Some(3_312_280_389_726_018_400_965),
                 sqrt_price_x96: None,
                 fee_pips: None,
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: Some(
                     U256::from_dec_str(BLOCK_26698188_EKUBO_FIXED_DEC).unwrap(),
                 ),
@@ -2882,6 +2986,7 @@ mod tests {
                 liquidity: Some(32_424_063_113_306_559_001_106),
                 sqrt_price_x96: Some(U256::from_u128(85_637_899_232_427_994_812_340_728_318)),
                 fee_pips: Some(100),
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: None,
                 sqrt_ratio_raw: None,
                 fee_u64: None,
@@ -2898,6 +3003,7 @@ mod tests {
                 liquidity: Some(37_547_080_933_288_728_225),
                 sqrt_price_x96: Some(U256::from_u128(85_529_003_553_096_462_658_773_784_012)),
                 fee_pips: Some(500),
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: None,
                 sqrt_ratio_raw: None,
                 fee_u64: None,
@@ -2914,6 +3020,7 @@ mod tests {
                 liquidity: Some(3_644_117_579_514_972_831_030),
                 sqrt_price_x96: Some(U256::from_u128(74_167_827_843_546_299_488_755_410_891)),
                 fee_pips: Some(20_500),
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: None,
                 sqrt_ratio_raw: None,
                 fee_u64: None,
@@ -2930,6 +3037,7 @@ mod tests {
                 liquidity: Some(31_192_864_407_995_508_831),
                 sqrt_price_x96: Some(U256::from_u128(73_426_683_810_339_818_845_197_973_707)),
                 fee_pips: Some(500),
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: None,
                 sqrt_ratio_raw: None,
                 fee_u64: None,
@@ -2946,6 +3054,7 @@ mod tests {
                 liquidity: Some(3_366_815_367_523_331_029_232),
                 sqrt_price_x96: None,
                 fee_pips: None,
+                protocol_fee: None,
                 fixed_sqrt_ratio_x128: Some(
                     U256::from_dec_str(BLOCK_26694373_EKUBO_FIXED_DEC).unwrap(),
                 ),
@@ -3306,5 +3415,263 @@ mod tests {
             let den = U512(b);
             assert_eq!(u512_div_rem_fast(num, den), div_rem_u512(num, den));
         }
+    }
+
+    fn block_26701700_pools(with_protocol_fee: bool) -> Vec<ClDepthPoolInput> {
+        vec![
+            ClDepthPoolInput {
+                venue: String::from("univ3_100"),
+                usable: true,
+                orientation: Some(String::from("reth_weth")),
+                protocol: Some(String::from("univ3")),
+                tick: Some(1_571),
+                tick_spacing: Some(1),
+                liquidity: Some(207_231_076_146_990_996_711),
+                sqrt_price_x96: Some(U256::from_u128(85_702_342_881_059_841_580_779_280_873)),
+                fee_pips: Some(100),
+                protocol_fee: None,
+                fixed_sqrt_ratio_x128: None,
+                sqrt_ratio_raw: None,
+                fee_u64: None,
+                ekubo_state_word_hex: None,
+                pool_id: None,
+            },
+            ClDepthPoolInput {
+                venue: String::from("univ3_500"),
+                usable: true,
+                orientation: Some(String::from("reth_weth")),
+                protocol: Some(String::from("univ3")),
+                tick: Some(1_565),
+                tick_spacing: Some(10),
+                liquidity: Some(37_547_080_933_288_728_225),
+                sqrt_price_x96: Some(U256::from_u128(85_676_865_908_652_619_632_824_780_235)),
+                fee_pips: Some(500),
+                protocol_fee: None,
+                fixed_sqrt_ratio_x128: None,
+                sqrt_ratio_raw: None,
+                fee_u64: None,
+                ekubo_state_word_hex: None,
+                pool_id: None,
+            },
+            ClDepthPoolInput {
+                venue: String::from("univ4_eth_reth_c1acf514"),
+                usable: true,
+                orientation: Some(String::from("eth_reth")),
+                protocol: Some(String::from("univ4")),
+                tick: Some(-1_369),
+                tick_spacing: Some(205),
+                liquidity: Some(3_644_117_579_514_972_831_030),
+                sqrt_price_x96: Some(U256::from_u128(73_988_455_748_230_334_615_423_663_893)),
+                fee_pips: Some(20_500),
+                protocol_fee: if with_protocol_fee {
+                    Some(4_097_000)
+                } else {
+                    None
+                },
+                fixed_sqrt_ratio_x128: None,
+                sqrt_ratio_raw: None,
+                fee_u64: None,
+                ekubo_state_word_hex: None,
+                pool_id: None,
+            },
+            ClDepthPoolInput {
+                venue: String::from("univ4_eth_reth_e8cd99d0"),
+                usable: true,
+                orientation: Some(String::from("eth_reth")),
+                protocol: Some(String::from("univ4")),
+                tick: Some(-1_563),
+                tick_spacing: Some(10),
+                liquidity: Some(12_664_809_691_715_895_223),
+                sqrt_price_x96: Some(U256::from_u128(73_273_101_186_649_378_996_118_074_412)),
+                fee_pips: Some(500),
+                protocol_fee: if with_protocol_fee {
+                    Some(512_125)
+                } else {
+                    None
+                },
+                fixed_sqrt_ratio_x128: None,
+                sqrt_ratio_raw: None,
+                fee_u64: None,
+                ekubo_state_word_hex: None,
+                pool_id: None,
+            },
+            ClDepthPoolInput {
+                venue: String::from(EKUBO_ETH_RETH_VENUE),
+                usable: true,
+                orientation: Some(String::from("eth_reth")),
+                protocol: Some(String::from("ekubo")),
+                tick: Some(-158_175),
+                tick_spacing: Some(1_000),
+                liquidity: Some(2_998_579_885_061_731_080_014),
+                sqrt_price_x96: None,
+                fee_pips: None,
+                protocol_fee: None,
+                fixed_sqrt_ratio_x128: Some(
+                    U256::from_dec_str("314407131969620132676481290300135833600").unwrap(),
+                ),
+                sqrt_ratio_raw: Some(38_107_944_355_029_531_064_202_071_734),
+                fee_u64: Some(EKUBO_ETH_RETH_FEE_U64),
+                ekubo_state_word_hex: None,
+                pool_id: None,
+            },
+        ]
+    }
+
+    fn block_26701700_tick_deltas() -> BTreeMap<String, Vec<TickLiquidityDelta>> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            String::from(EKUBO_ETH_RETH_VENUE),
+            vec![
+                TickLiquidityDelta::new(-166_000, 0),
+                TickLiquidityDelta::new(-165_000, 663_471_091_074_101_103_983),
+                TickLiquidityDelta::new(-164_000, 1_231_518_171_624_183_143_352),
+                TickLiquidityDelta::new(-163_000, 44_800_224_225_427_293_606),
+                TickLiquidityDelta::new(-162_000, 107_122_770_778_636_906_343),
+                TickLiquidityDelta::new(-161_000, 0),
+                TickLiquidityDelta::new(-160_000, 0),
+                TickLiquidityDelta::new(-159_000, 0),
+            ],
+        );
+        map.insert(
+            String::from("univ3_100"),
+            vec![
+                TickLiquidityDelta::new(1_572, -207_230_842_049_758_324_360),
+                TickLiquidityDelta::new(1_604, 467_414_764_884_382_081_086_822),
+                TickLiquidityDelta::new(1_609, -467_414_764_884_382_081_086_822),
+                TickLiquidityDelta::new(1_612, 41_018_424_576_100_028_816_951),
+                TickLiquidityDelta::new(1_616, 43_326_871_069_278_439_063_297),
+                TickLiquidityDelta::new(1_618, 46_140_120_558_218_580_558_699),
+                TickLiquidityDelta::new(1_619, 897_680_878_300_143_488_732_965),
+                TickLiquidityDelta::new(1_620, 20_818_451_687_712_353_092_153),
+            ],
+        );
+        map.insert(
+            String::from("univ3_500"),
+            vec![
+                TickLiquidityDelta::new(1_590, 145_184_812_197_075_760_684),
+                TickLiquidityDelta::new(1_690, -145_184_812_197_075_760_684),
+                TickLiquidityDelta::new(1_930, -30_746_583_760_054_322_625),
+                TickLiquidityDelta::new(2_870, -6_787_419_675_110_510_402),
+            ],
+        );
+        map.insert(
+            String::from("univ4_eth_reth_c1acf514"),
+            vec![TickLiquidityDelta::new(
+                -1_435,
+                3_644_117_579_514_972_831_030,
+            )],
+        );
+        map.insert(
+            String::from("univ4_eth_reth_e8cd99d0"),
+            vec![
+                TickLiquidityDelta::new(-3_570, 12_090_889_806_664_868_265),
+                TickLiquidityDelta::new(-1_830, 410_327_087_092_509_836),
+                TickLiquidityDelta::new(-1_660, 163_592_797_958_517_122),
+            ],
+        );
+        map
+    }
+
+    #[test]
+    fn block_26701700_protocol_fee_multitick_and_batched_ladder_exact_parity() {
+        let rate = U256::from_u128(1_178_421_092_960_049_621);
+        let base_fee = U256::from_u64(180_903_106);
+        let pools_pf = block_26701700_pools(true);
+        let deltas = block_26701700_tick_deltas();
+
+        // Exact 0-wei EVM match on UniV4 c1acf514 with lp_fee=20500, protocol_fee=4097000 -> 21480.
+        let c1_quote = quote_pool_multitick_exact_out(
+            &pools_pf[2],
+            U256::from_u128(5_084_749_900_694_520_684),
+            &deltas["univ4_eth_reth_c1acf514"],
+            DEFAULT_MAX_TICK_STEPS,
+            Some(rate),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(c1_quote.fully_filled);
+        assert_eq!(c1_quote.ticks_crossed, 0);
+        assert_eq!(
+            c1_quote.eth_in_wei,
+            U256::from_u128(5_967_336_322_398_841_549)
+        );
+
+        // 7-size batched ladder matches per-size optimize_multivenue_split_exact_out bit-for-bit!
+        let probe_sizes = vec![
+            U256::from_u128(100_000_000_000_000_000),
+            U256::from_u128(1_000_000_000_000_000_000),
+            U256::from_u128(2_000_000_000_000_000_000),
+            U256::from_u128(5_000_000_000_000_000_000),
+            U256::from_u128(10_000_000_000_000_000_000),
+            U256::from_u128(20_000_000_000_000_000_000),
+            U256::from_u128(50_000_000_000_000_000_000),
+        ];
+        for with_pf in [false, true] {
+            let pools = block_26701700_pools(with_pf);
+            let req = ClSplitLadderRequest {
+                exchange_rate_wad: rate,
+                base_fee_wei: base_fee,
+                pools: pools.clone(),
+                probe_sizes_reth_wei: probe_sizes.clone(),
+                incremental_leg_gas: U256::from_u64(48_500),
+                max_legs: DEFAULT_MAX_LEGS,
+                grid_chunks: DEFAULT_GRID_CHUNKS,
+                max_tick_steps: DEFAULT_MAX_TICK_STEPS,
+                tick_deltas_by_venue: Some(deltas.clone()),
+            };
+            let batched = optimize_cl_split_ladder(&req).unwrap();
+            assert!(!batched.execution_eligible);
+            assert!(!batched.release_permitted);
+            assert_eq!(batched.ladder.len(), 7);
+
+            let opts = ClSplitOptimizeOptions {
+                base_fee_wei: base_fee,
+                incremental_leg_gas: U256::from_u64(48_500),
+                max_legs: DEFAULT_MAX_LEGS,
+                tick_deltas_by_venue: Some(&deltas),
+                grid_chunks: DEFAULT_GRID_CHUNKS,
+                max_tick_steps: DEFAULT_MAX_TICK_STEPS,
+            };
+            for (idx, &size) in probe_sizes.iter().enumerate() {
+                let single =
+                    optimize_multivenue_split_exact_out(&pools, size, rate, &opts).unwrap();
+                assert_eq!(batched.ladder[idx], single, "mismatch at size index {idx}");
+            }
+            // 20 rETH and 50 rETH are rescued via 3-leg splits across the 24-tick orderbook!
+            assert!(batched.ladder[5].feasible && batched.ladder[5].is_split);
+            assert_eq!(batched.ladder[5].legs.len(), 3);
+            assert!(batched.ladder[6].feasible && batched.ladder[6].is_split);
+            assert_eq!(batched.ladder[6].legs.len(), 3);
+        }
+
+        // Fail-closed: > 32 probe sizes rejected.
+        let too_many_req = ClSplitLadderRequest {
+            exchange_rate_wad: rate,
+            base_fee_wei: base_fee,
+            pools: pools_pf.clone(),
+            probe_sizes_reth_wei: vec![U256::from_u64(1_000); MAX_SPLIT_LADDER_PROBE_SIZES + 1],
+            incremental_leg_gas: default_incremental_leg_gas(),
+            max_legs: DEFAULT_MAX_LEGS,
+            grid_chunks: DEFAULT_GRID_CHUNKS,
+            max_tick_steps: DEFAULT_MAX_TICK_STEPS,
+            tick_deltas_by_venue: None,
+        };
+        assert!(optimize_cl_split_ladder(&too_many_req).is_err());
+
+        // Fail-closed: directional protocol_fee > 1000 rejected in multi-tick ladder.
+        let mut bad_pf_pools = pools_pf;
+        bad_pf_pools[2].protocol_fee = Some(1_001);
+        let bad_pf_req = ClSplitLadderRequest {
+            exchange_rate_wad: rate,
+            base_fee_wei: base_fee,
+            pools: bad_pf_pools,
+            probe_sizes_reth_wei: vec![U256::from_u128(100_000_000_000_000_000)],
+            incremental_leg_gas: default_incremental_leg_gas(),
+            max_legs: DEFAULT_MAX_LEGS,
+            grid_chunks: DEFAULT_GRID_CHUNKS,
+            max_tick_steps: DEFAULT_MAX_TICK_STEPS,
+            tick_deltas_by_venue: None,
+        };
+        assert!(optimize_cl_split_ladder(&bad_pf_req).is_err());
     }
 }
