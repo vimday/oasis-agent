@@ -110,6 +110,38 @@ _RETH_BURN_STR_KEYS: Final[tuple[str, ...]] = (
     "inventory_win_level",
     "atomic_win_level",
 )
+_CL_DEPTH_BOOL_KEYS: Final[frozenset[str]] = frozenset({"usable"})
+_CL_DEPTH_QUOTE_INT_STR_KEYS: Final[tuple[str, ...]] = (
+    "reth_out_wei",
+    "liquidity",
+    "max_in_tick_reth_wei",
+    "marginal_effective_cost_wad",
+)
+_CL_DEPTH_QUOTE_OPT_INT_STR_KEYS: Final[tuple[str, ...]] = (
+    "eth_in_no_fee_wei",
+    "eth_in_wei",
+    "effective_cost_wad",
+    "sqrt_price_next",
+)
+_CL_DEPTH_QUOTE_INT_KEYS: Final[tuple[str, ...]] = (
+    "tick",
+    "tick_spacing",
+    "active_tick_bound",
+    "active_tick_fill_bps",
+)
+_CL_DEPTH_QUOTE_OPT_INT_KEYS: Final[tuple[str, ...]] = (
+    "price_impact_bps",
+    "spread_bps",
+)
+_CL_DEPTH_QUOTE_STR_KEYS: Final[tuple[str, ...]] = (
+    "venue",
+    "orientation",
+    "protocol",
+)
+_CL_DEPTH_QUOTE_BOOL_KEYS: Final[tuple[str, ...]] = (
+    "executable_in_active_tick",
+    "crosses_active_tick",
+)
 
 
 def parse_int_str(value: object, name: str) -> int:
@@ -204,6 +236,181 @@ def _decode_reth_burn_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     return decoded
 
 
+def _sanitize_cl_depth_value(value: object, path: str, *, key_name: str | None = None) -> object:
+    """Recursively validate strict non-float CL depth inputs and encode large ints as strings."""
+    if isinstance(value, float):
+        raise TypeError(f"{path} contains float value; strict integers only")
+    if isinstance(value, bool):
+        if key_name in _CL_DEPTH_BOOL_KEYS:
+            return value
+        raise TypeError(f"{path} must not be a boolean")
+    if isinstance(value, int):
+        if value < _I64_MIN or value > _U64_MAX:
+            return str(value)
+        return value
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, Mapping):
+        out: dict[str, object] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(f"{path} keys must be strings")
+            out[k] = _sanitize_cl_depth_value(v, f"{path}.{k}", key_name=k)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_cl_depth_value(item, f"{path}[{idx}]") for idx, item in enumerate(value)]
+    raise TypeError(f"{path} has unsupported value type {type(value).__name__}")
+
+
+def _require_strict_int_field(
+    raw: Mapping[str, Any],
+    key: str,
+    prefix: str,
+    *,
+    non_negative: bool = False,
+) -> int:
+    val = raw.get(key)
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise FastpathCallError(f"cl_depth FFI response {prefix}.{key} must be an int")
+    if non_negative and val < 0:
+        raise FastpathCallError(f"cl_depth FFI response {prefix}.{key} must be non-negative")
+    return val
+
+
+def _require_strict_bool_field(raw: Mapping[str, Any], key: str, prefix: str) -> bool:
+    val = raw.get(key)
+    if not isinstance(val, bool):
+        raise FastpathCallError(f"cl_depth FFI response {prefix}.{key} must be a bool")
+    return val
+
+
+def _decode_cl_depth_quote(raw: object, prefix: str) -> dict[str, Any]:
+    """Decode and strictly validate one `ClDepthQuote` payload from Rust FFI."""
+    if not isinstance(raw, Mapping):
+        raise FastpathCallError(f"cl_depth FFI response {prefix} must be a JSON object")
+    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+        raise FastpathCallError(f"cl_depth FFI response {prefix} violated fail-closed safety flags")
+
+    decoded: dict[str, Any] = {
+        "execution_eligible": False,
+        "release_permitted": False,
+    }
+    for key in _CL_DEPTH_QUOTE_STR_KEYS:
+        val = raw.get(key)
+        if not isinstance(val, str) or not val:
+            raise FastpathCallError(
+                f"cl_depth FFI response {prefix}.{key} must be a non-empty string"
+            )
+        decoded[key] = val
+    for key in _CL_DEPTH_QUOTE_INT_STR_KEYS:
+        decoded[key] = parse_int_str(raw.get(key), f"{prefix}.{key}")
+    for key in _CL_DEPTH_QUOTE_OPT_INT_STR_KEYS:
+        opt_val = raw.get(key)
+        decoded[key] = None if opt_val is None else parse_int_str(opt_val, f"{prefix}.{key}")
+    for key in _CL_DEPTH_QUOTE_INT_KEYS:
+        decoded[key] = _require_strict_int_field(
+            raw, key, prefix, non_negative=(key in {"tick_spacing", "active_tick_fill_bps"})
+        )
+    for key in _CL_DEPTH_QUOTE_OPT_INT_KEYS:
+        opt_int = raw.get(key)
+        if opt_int is None:
+            decoded[key] = None
+        else:
+            decoded[key] = _require_strict_int_field(
+                raw, key, prefix, non_negative=(key == "price_impact_bps")
+            )
+    for key in _CL_DEPTH_QUOTE_BOOL_KEYS:
+        decoded[key] = _require_strict_bool_field(raw, key, prefix)
+    return decoded
+
+
+def _decode_cl_depth_selection(raw: object, idx: int) -> dict[str, Any]:
+    """Decode and strictly validate one `VenueSelectionForSize` entry from Rust FFI."""
+    prefix = f"ladder[{idx}]"
+    if not isinstance(raw, Mapping):
+        raise FastpathCallError(f"cl_depth FFI response {prefix} must be a JSON object")
+    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+        raise FastpathCallError(f"cl_depth FFI response {prefix} violated fail-closed safety flags")
+
+    selected_venue = raw.get("selected_venue")
+    if selected_venue is not None and not isinstance(selected_venue, str):
+        raise FastpathCallError(
+            f"cl_depth FFI response {prefix}.selected_venue must be str or null"
+        )
+    marginal_best_venue = raw.get("marginal_best_venue")
+    if marginal_best_venue is not None and not isinstance(marginal_best_venue, str):
+        raise FastpathCallError(
+            f"cl_depth FFI response {prefix}.marginal_best_venue must be str or null"
+        )
+
+    raw_eff = raw.get("effective_cost_wad")
+    raw_marg_eff = raw.get("marginal_best_effective_cost_wad")
+    raw_spread = raw.get("spread_bps")
+    raw_selected_quote = raw.get("selected_quote")
+    raw_quotes = raw.get("quotes")
+    if not isinstance(raw_quotes, list):
+        raise FastpathCallError(f"cl_depth FFI response {prefix}.quotes must be a list")
+
+    return {
+        "reth_out_wei": parse_int_str(raw.get("reth_out_wei"), f"{prefix}.reth_out_wei"),
+        "exchange_rate_wad": parse_int_str(
+            raw.get("exchange_rate_wad"), f"{prefix}.exchange_rate_wad"
+        ),
+        "selected_venue": selected_venue,
+        "effective_cost_wad": (
+            None if raw_eff is None else parse_int_str(raw_eff, f"{prefix}.effective_cost_wad")
+        ),
+        "spread_bps": (
+            None if raw_spread is None else _require_strict_int_field(raw, "spread_bps", prefix)
+        ),
+        "liquidity": parse_int_str(raw.get("liquidity"), f"{prefix}.liquidity"),
+        "all_venues_cross_tick": _require_strict_bool_field(raw, "all_venues_cross_tick", prefix),
+        "executable_venues_count": _require_strict_int_field(
+            raw, "executable_venues_count", prefix, non_negative=True
+        ),
+        "usable_venues_count": _require_strict_int_field(
+            raw, "usable_venues_count", prefix, non_negative=True
+        ),
+        "marginal_best_venue": marginal_best_venue,
+        "marginal_best_effective_cost_wad": (
+            None
+            if raw_marg_eff is None
+            else parse_int_str(raw_marg_eff, f"{prefix}.marginal_best_effective_cost_wad")
+        ),
+        "depth_overrode_marginal": _require_strict_bool_field(
+            raw, "depth_overrode_marginal", prefix
+        ),
+        "selected_quote": (
+            None
+            if raw_selected_quote is None
+            else _decode_cl_depth_quote(raw_selected_quote, f"{prefix}.selected_quote")
+        ),
+        "quotes": [
+            _decode_cl_depth_quote(quote, f"{prefix}.quotes[{q_idx}]")
+            for q_idx, quote in enumerate(raw_quotes)
+        ],
+        "execution_eligible": False,
+        "release_permitted": False,
+    }
+
+
+def _decode_cl_depth_result(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate an `oasis_evaluate_cl_depth_json` result payload."""
+    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+        raise FastpathCallError(
+            "cl_depth FFI response violated fail-closed execution_eligible/release_permitted"
+        )
+    raw_ladder = raw.get("ladder")
+    if not isinstance(raw_ladder, list):
+        raise FastpathCallError("cl_depth FFI response missing ladder list")
+    return {
+        "exchange_rate_wad": parse_int_str(raw.get("exchange_rate_wad"), "exchange_rate_wad"),
+        "ladder": [_decode_cl_depth_selection(entry, idx) for idx, entry in enumerate(raw_ladder)],
+        "execution_eligible": False,
+        "release_permitted": False,
+    }
+
+
 class FastpathBridge:
     """Thread-safe ctypes JSON FFI bridge to the Rust `oasis_core` shared library."""
 
@@ -234,10 +441,16 @@ class FastpathBridge:
             eval_reth_burn_fn.argtypes = [ctypes.c_char_p]
             eval_reth_burn_fn.restype = ctypes.c_void_p
 
+        eval_cl_depth_fn = getattr(cdll, "oasis_evaluate_cl_depth_json", None)
+        if eval_cl_depth_fn is not None:
+            eval_cl_depth_fn.argtypes = [ctypes.c_char_p]
+            eval_cl_depth_fn.restype = ctypes.c_void_p
+
         self._cdll = cdll
         self._eval_fn = eval_fn
         self._free_fn = free_fn
         self._eval_reth_burn_fn = eval_reth_burn_fn
+        self._eval_cl_depth_fn = eval_cl_depth_fn
         self._v4_bitmap_steps_confirmed = False
         self._legacy_bitmap_steps_confirmed = False
 
@@ -475,3 +688,49 @@ class FastpathBridge:
         if not isinstance(result, dict):
             raise FastpathCallError("rETH burn FFI response result must be a JSON object")
         return _decode_reth_burn_result(result)
+
+    def evaluate_cl_depth(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Evaluate a CL depth & venue size-ladder request via `oasis_evaluate_cl_depth_json`."""
+        if self._eval_cl_depth_fn is None:
+            raise FastpathCallError(
+                f"native library {self._lib_path} lacks oasis_evaluate_cl_depth_json export"
+            )
+        if not isinstance(request, Mapping):
+            raise TypeError("request must be a mapping")
+
+        sanitized = _sanitize_cl_depth_value(request, "request")
+        try:
+            encoded = json.dumps(sanitized, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid CL depth FFI request payload: {exc}") from exc
+        if b"\x00" in encoded:
+            raise FastpathCallError("CL depth FFI request payload contains interior NUL byte")
+
+        ptr: int | None = self._eval_cl_depth_fn(encoded)
+        if not ptr:
+            raise FastpathCallError("oasis_evaluate_cl_depth_json returned null pointer")
+
+        try:
+            raw_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+        finally:
+            self._free_fn(ptr)
+
+        if raw_bytes is None:
+            raise FastpathCallError("oasis_evaluate_cl_depth_json returned empty C string")
+
+        try:
+            decoded: object = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise FastpathCallError(
+                f"invalid JSON from oasis_evaluate_cl_depth_json: {exc}"
+            ) from exc
+
+        if not isinstance(decoded, dict):
+            raise FastpathCallError("CL depth FFI response must be a JSON object")
+        if decoded.get("ok") is not True:
+            raise FastpathCallError(str(decoded.get("error", "unknown CL depth fastpath error")))
+
+        result = decoded.get("result")
+        if not isinstance(result, dict):
+            raise FastpathCallError("CL depth FFI response result must be a JSON object")
+        return _decode_cl_depth_result(result)
