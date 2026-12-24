@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity 0.8.26;
 
-import { Test, console2 } from "forge-std/Test.sol";
+import { Test, Vm, console2 } from "forge-std/Test.sol";
 import { PoolManager } from "@uniswap/v4-core/src/PoolManager.sol";
 import { IHooks } from "@uniswap/v4-core/src/interfaces/IHooks.sol";
 import { IPoolManager } from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
@@ -170,6 +170,10 @@ contract MockEkuboCore is IEkuboCore {
         doubleCallback = doubleCallback_;
         shortReturnData = shortReturnData_;
         flipDeltaSigns = flipDeltaSigns_;
+    }
+
+    function spoofReenterLocked(address target) external {
+        OasisAtomicRethBurnExecutor(payable(target)).locked_6416899205(99);
     }
 
     /// @notice Canonical 0-byte calldata native ETH settlement (`pay`).
@@ -341,12 +345,15 @@ contract TestV4LiquidityHelper is IUnlockCallback {
     }
 }
 
-/// @notice Adversarial Uniswap v4 PoolManager mock for testing double-callback / non-empty data.
+/// @notice Adversarial Uniswap v4 PoolManager mock for testing double-callback / non-empty data
+///         and out-of-order nested split callback spoofing.
 contract AdversarialPoolManagerMock {
     bool public skipCallback;
     bool public doubleCallback;
     bool public nonEmptyCallbackData;
     bool public nonEmptyReturn;
+    bool public reenterEkubo;
+    MockEkuboCore public ekuboTarget;
 
     function setFlags(
         bool skipCallback_,
@@ -358,9 +365,22 @@ contract AdversarialPoolManagerMock {
         doubleCallback = doubleCallback_;
         nonEmptyCallbackData = nonEmptyCallbackData_;
         nonEmptyReturn = nonEmptyReturn_;
+        reenterEkubo = false;
+    }
+
+    function setReenterEkubo(MockEkuboCore ekuboTarget_) external {
+        ekuboTarget = ekuboTarget_;
+        reenterEkubo = true;
+    }
+
+    function spoofUnlockCallback(address target) external {
+        IUnlockCallback(target).unlockCallback("");
     }
 
     function unlock(bytes calldata) external returns (bytes memory) {
+        if (reenterEkubo) {
+            ekuboTarget.spoofReenterLocked(msg.sender);
+        }
         if (!skipCallback) {
             bytes memory payload = nonEmptyCallbackData ? bytes(hex"01") : bytes("");
             IUnlockCallback(msg.sender).unlockCallback(payload);
@@ -369,6 +389,19 @@ contract AdversarialPoolManagerMock {
             }
         }
         return nonEmptyReturn ? bytes(hex"dead") : bytes("");
+    }
+}
+
+/// @notice Adversarial Ekubo mock invoking UniV4 `unlockCallback` while `_CB_SPLIT_EKUBO` is armed.
+contract SpoofUnlockDuringEkuboLockMock is IEkuboCore {
+    AdversarialPoolManagerMock public immutable BAD_MGR;
+
+    constructor(AdversarialPoolManagerMock badMgr_) {
+        BAD_MGR = badMgr_;
+    }
+
+    function lock() external {
+        BAD_MGR.spoofUnlockCallback(msg.sender);
     }
 }
 
@@ -556,6 +589,100 @@ contract OasisAtomicRethBurnExecutorTest is Test {
             minNetEthAfterBribe: 1,
             minipools: minipools
         });
+    }
+
+    function _splitParams(
+        int128 ekuboSwapAmount,
+        int256 uniV4AmountSpecified,
+        uint256 bribeWei,
+        address[] memory minipools
+    ) private view returns (OasisAtomicRethBurnExecutor.EkuboUniV4SplitParams memory) {
+        return OasisAtomicRethBurnExecutor.EkuboUniV4SplitParams({
+            deadline: uint64(vm.getBlockTimestamp() + 60),
+            ekuboPoolConfig: _EKUBO_ETH_RETH_CONFIG,
+            ekuboSqrtRatioLimit: _EKUBO_SQRT_RATIO_LIMIT,
+            ekuboSwapAmount: ekuboSwapAmount,
+            ekuboSkipAhead: 0,
+            uniV4PoolKey: v4PoolKey,
+            uniV4AmountSpecified: uniV4AmountSpecified,
+            uniV4SqrtPriceLimitX96: TickMath.MIN_SQRT_PRICE + 1,
+            minTotalRethOut: 1,
+            bribeWei: bribeWei,
+            minNetEthAfterBribe: 1,
+            minipools: minipools
+        });
+    }
+
+    struct SplitLogSummary {
+        uint256 burnCount;
+        uint256 ekuboCount;
+        uint256 uniV4Count;
+        uint256 ekuboEthOwed;
+        uint256 ekuboRethOut;
+        uint256 uniV4EthOwed;
+        uint256 uniV4RethOut;
+        uint256 burnedReth;
+        uint256 burnedEth;
+    }
+
+    function _assertSingleBurnSplitLogs(
+        Vm.Log[] memory logs,
+        uint256 expectedRethBurned,
+        uint256 expectedEthOwed,
+        uint256 expectedEthRedeemed
+    ) private view {
+        bytes32 tokensBurnedTopic = keccak256("TokensBurned(address,uint256,uint256,uint256)");
+        bytes32 uniV4SwapTopic =
+            keccak256("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)");
+        SplitLogSummary memory s;
+
+        for (uint256 i = 0; i < logs.length; i++) {
+            Vm.Log memory entry = logs[i];
+            if (
+                entry.emitter == address(reth) && entry.topics.length == 2
+                    && entry.topics[0] == tokensBurnedTopic
+                    && address(uint160(uint256(entry.topics[1]))) == address(executor)
+            ) {
+                ++s.burnCount;
+                (s.burnedReth, s.burnedEth,) = abi.decode(entry.data, (uint256, uint256, uint256));
+            } else if (
+                entry.emitter == address(ekuboCore) && entry.topics.length == 0
+                    && entry.data.length >= 84
+            ) {
+                ++s.ekuboCount;
+                bytes memory d = entry.data;
+                int128 d0;
+                int128 d1;
+                assembly ("memory-safe") {
+                    d0 := sar(128, mload(add(d, 84)))
+                    d1 := sar(128, mload(add(d, 100)))
+                }
+                assertGt(d0, 0);
+                assertLt(d1, 0);
+                s.ekuboEthOwed = uint256(int256(d0));
+                s.ekuboRethOut = uint256(-int256(d1));
+            } else if (
+                entry.emitter == address(v4Manager) && entry.topics.length == 3
+                    && entry.topics[0] == uniV4SwapTopic
+                    && address(uint160(uint256(entry.topics[2]))) == address(executor)
+            ) {
+                ++s.uniV4Count;
+                (int128 a0, int128 a1,,,,) =
+                    abi.decode(entry.data, (int128, int128, uint160, uint128, int24, uint24));
+                assertLt(a0, 0);
+                assertGt(a1, 0);
+                s.uniV4EthOwed = uint256(-int256(a0));
+                s.uniV4RethOut = uint256(int256(a1));
+            }
+        }
+
+        assertEq(s.burnCount, 1, "expected exactly ONE TokensBurned event");
+        assertEq(s.ekuboCount, 1, "expected exactly ONE Ekubo log0 swap event");
+        assertEq(s.uniV4Count, 1, "expected exactly ONE UniV4 Swap event");
+        assertEq(s.burnedReth, s.ekuboRethOut + s.uniV4RethOut);
+        assertEq(s.burnedReth, expectedRethBurned);
+        assertEq(s.ekuboEthOwed + s.uniV4EthOwed, expectedEthOwed);
+        assertEq(s.burnedEth, expectedEthRedeemed);
     }
 
     function test_constructorDefaultsAndZeroAddressReverts() public {
@@ -1331,5 +1458,484 @@ contract OasisAtomicRethBurnExecutorTest is Test {
         assertEq(address(executor).balance, preBalance + netEthProfit);
         assertEq(reth.balanceOf(address(executor)), 0);
         assertEq(coinbase.balance - cbBefore, bribeWei);
+    }
+
+    function test_executeAtomicBurnEkuboUniV4Split_realPoolManager_zeroInventory_singleBurn()
+        public
+    {
+        uint256 snap = vm.snapshotState();
+
+        // Exact-in Ekubo (1.0 ETH) + exact-in UniV4 (-1.5 ETH) across 0d / 1d / 3d minipools.
+        for (uint256 d = 0; d <= 3; d++) {
+            if (d == 2) continue;
+            vm.revertToState(snap);
+            assertEq(address(executor).balance, 0);
+            assertEq(reth.balanceOf(address(executor)), 0);
+
+            address[] memory mps = new address[](d);
+            if (d >= 1) mps[0] = address(mp1);
+            if (d >= 2) mps[1] = address(mp2);
+            if (d >= 3) mps[2] = address(mp3);
+
+            uint256 cbBefore = coinbase.balance;
+            OasisAtomicRethBurnExecutor.EkuboUniV4SplitParams memory params =
+                _splitParams(int128(1 ether), -int256(1.5 ether), _DEFAULT_BRIBE_WEI, mps);
+
+            vm.recordLogs();
+            vm.prank(operator);
+            uint256 g0 = gasleft();
+            (uint256 rethBurned, uint256 ethOwed, uint256 ethRedeemed, uint256 netEthProfit) =
+                executor.executeAtomicBurnEkuboUniV4Split(params);
+            uint256 gasUsed = g0 - gasleft();
+            Vm.Log[] memory logs = vm.getRecordedLogs();
+
+            assertEq(ethOwed, 2.5 ether);
+            assertGt(rethBurned, 0);
+            assertEq(ethRedeemed, reth.getEthValue(rethBurned));
+            assertEq(netEthProfit, ethRedeemed - ethOwed - _DEFAULT_BRIBE_WEI);
+            assertGt(netEthProfit, 0);
+            assertEq(address(executor).balance, netEthProfit);
+            assertEq(reth.balanceOf(address(executor)), 0);
+            assertEq(coinbase.balance - cbBefore, _DEFAULT_BRIBE_WEI);
+            _assertSingleBurnSplitLogs(logs, rethBurned, ethOwed, ethRedeemed);
+
+            console2.log(
+                string.concat(
+                    "Split Ekubo+UniV4 ",
+                    vm.toString(d),
+                    "d callGas=",
+                    vm.toString(gasUsed),
+                    " netEthProfit=",
+                    vm.toString(netEthProfit)
+                )
+            );
+        }
+
+        // Exact-out Ekubo (-0.4 rETH) + exact-out UniV4 (+0.6 rETH) = exact 1.0 rETH single burn.
+        vm.revertToState(snap);
+        address[] memory none = new address[](0);
+        uint256 cbBefore2 = coinbase.balance;
+        vm.recordLogs();
+        vm.prank(operator);
+        (uint256 burned2, uint256 owed2, uint256 redeemed2, uint256 profit2) = executor.executeAtomicBurnEkuboUniV4Split(
+            _splitParams(-int128(0.4 ether), int256(0.6 ether), _DEFAULT_BRIBE_WEI, none)
+        );
+        Vm.Log[] memory logs2 = vm.getRecordedLogs();
+
+        assertEq(burned2, 1 ether);
+        assertEq(redeemed2, reth.getEthValue(1 ether));
+        assertEq(profit2, redeemed2 - owed2 - _DEFAULT_BRIBE_WEI);
+        assertGt(profit2, 0);
+        assertEq(address(executor).balance, profit2);
+        assertEq(reth.balanceOf(address(executor)), 0);
+        assertEq(coinbase.balance - cbBefore2, _DEFAULT_BRIBE_WEI);
+        _assertSingleBurnSplitLogs(logs2, burned2, owed2, redeemed2);
+    }
+
+    function test_executeAtomicBurnEkuboUniV4Split_survivesStaleErc20Sync() public {
+        // Pre-tx stale ERC-20 sync on canonical PoolManager.
+        v4Manager.sync(Currency.wrap(address(reth)));
+
+        address[] memory none = new address[](0);
+        vm.prank(operator);
+        (uint256 burned1,,, uint256 profit1) = executor.executeAtomicBurnEkuboUniV4Split(
+            _splitParams(int128(0.5 ether), -int256(0.5 ether), 0, none)
+        );
+        assertGt(burned1, 0);
+        assertGt(profit1, 0);
+
+        // Minipool withdrawal callback calling `PoolManager.sync(rETH)` mid-tx during split.
+        SyncGriefingMinipoolMock griefMp = new SyncGriefingMinipoolMock(v4Manager, address(reth));
+        vm.prank(owner);
+        executor.setApprovedMinipool(address(griefMp), true);
+        address[] memory griefArr = new address[](1);
+        griefArr[0] = address(griefMp);
+
+        vm.prank(operator);
+        (uint256 burned2,,, uint256 profit2) = executor.executeAtomicBurnEkuboUniV4Split(
+            _splitParams(int128(0.5 ether), -int256(0.5 ether), 0, griefArr)
+        );
+        assertGt(burned2, 0);
+        assertGt(profit2, 0);
+        assertEq(reth.balanceOf(address(executor)), 0);
+    }
+
+    function test_executeAtomicBurnEkuboUniV4Split_consecutiveMixedCallsNoTransientLeakage()
+        public
+    {
+        address[] memory none = new address[](0);
+        uint256 totalProfit;
+        vm.startPrank(operator);
+
+        {
+            (,,, uint256 p1) = executor.executeAtomicBurnEkubo(_ekuboParams(0.4 ether, 0, none));
+            totalProfit += p1;
+        }
+        {
+            (uint256 r2, uint256 o2, uint256 e2, uint256 p2) = executor.executeAtomicBurnEkuboUniV4Split(
+                _splitParams(int128(0.5 ether), -int256(0.5 ether), _DEFAULT_BRIBE_WEI, none)
+            );
+            assertEq(o2, 1 ether);
+            assertEq(e2, reth.getEthValue(r2));
+            assertEq(p2, e2 - o2 - _DEFAULT_BRIBE_WEI);
+            totalProfit += p2;
+        }
+        {
+            (,,, uint256 p3) =
+                executor.executeAtomicBurnUniV4(_uniV4Params(-int256(0.4 ether), 0, none));
+            totalProfit += p3;
+        }
+        {
+            (uint256 r4, uint256 o4, uint256 e4, uint256 p4) = executor.executeAtomicBurnEkuboUniV4Split(
+                _splitParams(-int128(0.2 ether), int256(0.3 ether), 0, none)
+            );
+            assertEq(r4, 0.5 ether);
+            assertEq(e4, reth.getEthValue(r4));
+            assertEq(p4, e4 - o4);
+            totalProfit += p4;
+        }
+
+        vm.stopPrank();
+        assertEq(address(executor).balance, totalProfit);
+        assertEq(reth.balanceOf(address(executor)), 0);
+    }
+
+    function test_executeAtomicBurnEkuboUniV4Split_validationAndEconomicGuards() public {
+        address[] memory none = new address[](0);
+        OasisAtomicRethBurnExecutor.EkuboUniV4SplitParams memory params =
+            _splitParams(int128(0.5 ether), -int256(0.5 ether), _DEFAULT_BRIBE_WEI, none);
+
+        // Unauthorized caller.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.UnauthorizedOperator.selector, attacker
+            )
+        );
+        vm.prank(attacker);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+
+        // Paused executor.
+        vm.prank(guardian);
+        executor.setPaused(true);
+        vm.expectRevert(OasisAtomicRethBurnExecutor.ExecutorPaused.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        vm.prank(owner);
+        executor.setPaused(false);
+
+        // Expired deadline.
+        params.deadline = uint64(block.timestamp - 1);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.DeadlinePassed.selector, params.deadline
+            )
+        );
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        params.deadline = uint64(block.timestamp + 60);
+
+        // Bribe exceeds cap.
+        params.bribeWei = 0.05 ether + 1;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.BribeExceedsCap.selector, 0.05 ether + 1, 0.05 ether
+            )
+        );
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        params.bribeWei = _DEFAULT_BRIBE_WEI;
+
+        // Disallowed Ekubo extension & invalid Ekubo params.
+        params.ekuboPoolConfig = bytes32(0);
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidPoolConfig.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+
+        address badExt = address(0x1234567890AbcdEF1234567890aBcdef12345678);
+        params.ekuboPoolConfig = bytes32(uint256(uint160(badExt)) << 96) | _EKUBO_ETH_RETH_CONFIG;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.DisallowedEkuboExtension.selector, badExt
+            )
+        );
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        params.ekuboPoolConfig = _EKUBO_ETH_RETH_CONFIG;
+
+        params.ekuboSqrtRatioLimit = 0;
+        vm.expectRevert(OasisAtomicRethBurnExecutor.ZeroSqrtRatioLimit.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        params.ekuboSqrtRatioLimit = _EKUBO_SQRT_RATIO_LIMIT;
+
+        params.ekuboSwapAmount = 0;
+        vm.expectRevert(OasisAtomicRethBurnExecutor.ZeroAmount.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+
+        params.ekuboSwapAmount = type(int128).min;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.InvalidSwapAmount.selector, type(int128).min
+            )
+        );
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        params.ekuboSwapAmount = int128(0.5 ether);
+
+        // Non-zero UniV4 hook & invalid UniV4 params.
+        params.uniV4PoolKey.hooks = IHooks(address(0x1111));
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidUniV4PoolKey.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        params.uniV4PoolKey.hooks = IHooks(address(0));
+
+        params.uniV4PoolKey.currency0 = Currency.wrap(address(0x2222));
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidUniV4PoolKey.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        params.uniV4PoolKey.currency0 = Currency.wrap(address(0));
+
+        params.uniV4PoolKey.currency1 = Currency.wrap(address(0x3333));
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidUniV4PoolKey.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        params.uniV4PoolKey.currency1 = Currency.wrap(address(reth));
+
+        params.uniV4PoolKey.tickSpacing = 0;
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidUniV4PoolKey.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        params.uniV4PoolKey.tickSpacing = _UNIV4_TICK_SPACING;
+
+        params.uniV4PoolKey.fee = 1_000_001;
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidUniV4PoolKey.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        params.uniV4PoolKey.fee = _UNIV4_FEE;
+
+        params.uniV4AmountSpecified = 0;
+        vm.expectRevert(OasisAtomicRethBurnExecutor.ZeroAmount.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+
+        params.uniV4AmountSpecified = type(int256).min;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.InvalidUniV4AmountSpecified.selector, type(int256).min
+            )
+        );
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        params.uniV4AmountSpecified = -int256(0.5 ether);
+
+        params.uniV4SqrtPriceLimitX96 = TickMath.MIN_SQRT_PRICE;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.InvalidSqrtPriceLimit.selector, TickMath.MIN_SQRT_PRICE
+            )
+        );
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        params.uniV4SqrtPriceLimitX96 = TickMath.MIN_SQRT_PRICE + 1;
+
+        // Exact quote via snapshot for precise custom-error revert assertions.
+        OasisAtomicRethBurnExecutor.EkuboUniV4SplitParams memory zeroBribeProbe =
+            _splitParams(int128(0.5 ether), -int256(0.5 ether), 0, none);
+        SplitQuote memory q = _probeSplitQuote(zeroBribeProbe);
+
+        // `minTotalRethOut` shortfall reverts `InsufficientRethOut` with 0 bribe paid.
+        uint256 cbBeforeRevert = coinbase.balance;
+        params.minTotalRethOut = 10 ether;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.InsufficientRethOut.selector, q.rethOut, 10 ether
+            )
+        );
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        assertEq(coinbase.balance, cbBeforeRevert);
+        params.minTotalRethOut = 1;
+
+        // `InsufficientNetEthAfterBribe` when net profit floor exceeds achievable gain.
+        params.minNetEthAfterBribe = 1 ether;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.InsufficientNetEthAfterBribe.selector,
+                q.grossProfit,
+                _DEFAULT_BRIBE_WEI,
+                1 ether
+            )
+        );
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        params.minNetEthAfterBribe = 1;
+
+        // Principal protection: unprofitable split reverts even with pre-existing ETH balance.
+        vm.deal(address(executor), 5 ether);
+        ekuboCore.setRethPriceWad(_RETH_BURN_RATE_WAD + 0.5 ether);
+        vm.expectRevert();
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        ekuboCore.setRethPriceWad(_DEX_PRICE_WAD);
+
+        // Reverting coinbase reverts `BribeTransferFailed`.
+        RevertingAtomicCoinbaseMock badCoinbase = new RevertingAtomicCoinbaseMock();
+        vm.coinbase(address(badCoinbase));
+        vm.expectRevert(OasisAtomicRethBurnExecutor.BribeTransferFailed.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        vm.coinbase(coinbase);
+    }
+
+    function test_executeAtomicBurnEkuboUniV4Split_adversarialCallbacksAndOutOfOrderSpoofing()
+        public
+    {
+        address[] memory none = new address[](0);
+        OasisAtomicRethBurnExecutor.EkuboUniV4SplitParams memory params =
+            _splitParams(int128(0.5 ether), -int256(0.5 ether), 0, none);
+
+        // 1. Outer `EKUBO_CORE.lock()` skips `locked_6416899205` -> `CallbackNotInvoked`.
+        ekuboCore.setAdversarialFlags(true, false, false, false);
+        vm.expectRevert(OasisAtomicRethBurnExecutor.CallbackNotInvoked.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+
+        // 2. Outer `EKUBO_CORE.lock()` calls `locked_6416899205` twice -> `UnexpectedCallback`.
+        ekuboCore.setAdversarialFlags(false, true, false, false);
+        vm.expectRevert(OasisAtomicRethBurnExecutor.UnexpectedCallback.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        ekuboCore.setAdversarialFlags(false, false, false, false);
+
+        // 3. Out-of-order spoofing A: `unlockCallback` called while `_CB_SPLIT_EKUBO` is armed.
+        AdversarialPoolManagerMock badMgr = new AdversarialPoolManagerMock();
+        SpoofUnlockDuringEkuboLockMock spoofEkubo = new SpoofUnlockDuringEkuboLockMock(badMgr);
+        OasisAtomicRethBurnExecutor execSpoof1 = new OasisAtomicRethBurnExecutor(
+            address(reth),
+            address(spoofEkubo),
+            address(badMgr),
+            owner,
+            guardian,
+            treasury,
+            revenueSink
+        );
+        vm.prank(owner);
+        execSpoof1.setOperator(operator, true);
+
+        vm.expectRevert(OasisAtomicRethBurnExecutor.UnexpectedCallback.selector);
+        vm.prank(operator);
+        execSpoof1.executeAtomicBurnEkuboUniV4Split(params);
+
+        // 4. Out-of-order spoofing B: `locked_6416899205` re-entered while `_CB_SPLIT_UNIV4` armed.
+        OasisAtomicRethBurnExecutor execSpoof2 = new OasisAtomicRethBurnExecutor(
+            address(reth),
+            address(ekuboCore),
+            address(badMgr),
+            owner,
+            guardian,
+            treasury,
+            revenueSink
+        );
+        vm.prank(owner);
+        execSpoof2.setOperator(operator, true);
+
+        badMgr.setFlags(true, false, false, false);
+        badMgr.setReenterEkubo(ekuboCore);
+        vm.expectRevert(OasisAtomicRethBurnExecutor.UnexpectedCallback.selector);
+        vm.prank(operator);
+        execSpoof2.executeAtomicBurnEkuboUniV4Split(params);
+
+        // 5. Inner `UNIV4_POOL_MANAGER.unlock("")` skips `unlockCallback` -> `CallbackNotInvoked`.
+        badMgr.setFlags(true, false, false, false);
+        vm.expectRevert(OasisAtomicRethBurnExecutor.CallbackNotInvoked.selector);
+        vm.prank(operator);
+        execSpoof2.executeAtomicBurnEkuboUniV4Split(params);
+
+        // 6. Inner `UNIV4_POOL_MANAGER.unlock("")` returns non-empty bytes -> `UnexpectedCallbackData`.
+        badMgr.setFlags(true, false, false, true);
+        vm.expectRevert(OasisAtomicRethBurnExecutor.UnexpectedCallbackData.selector);
+        vm.prank(operator);
+        execSpoof2.executeAtomicBurnEkuboUniV4Split(params);
+
+        // 7. Inner `UNIV4_POOL_MANAGER.unlock("")` sends non-empty data -> `UnexpectedCallbackData`.
+        badMgr.setFlags(false, false, true, false);
+        vm.expectRevert(OasisAtomicRethBurnExecutor.UnexpectedCallbackData.selector);
+        vm.prank(operator);
+        execSpoof2.executeAtomicBurnEkuboUniV4Split(params);
+
+        // 8. Reentrant minipool blocked during split execution.
+        ReentrantAtomicMinipoolMock evilMp =
+            new ReentrantAtomicMinipoolMock(executor, _EKUBO_ETH_RETH_CONFIG);
+        vm.prank(owner);
+        executor.setApprovedMinipool(address(evilMp), true);
+        address[] memory evilArr = new address[](1);
+        evilArr[0] = address(evilMp);
+        vm.expectRevert(OasisAtomicRethBurnExecutor.ReentrantCall.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(
+            _splitParams(int128(0.5 ether), -int256(0.5 ether), 0, evilArr)
+        );
+    }
+
+    struct SplitQuote {
+        uint256 rethOut;
+        uint256 ethOwed;
+        uint256 ethRedeemed;
+        uint256 grossProfit;
+    }
+
+    function _probeSplitQuote(OasisAtomicRethBurnExecutor.EkuboUniV4SplitParams memory params)
+        private
+        returns (SplitQuote memory q)
+    {
+        uint256 snap = vm.snapshotState();
+        vm.prank(operator);
+        (q.rethOut, q.ethOwed, q.ethRedeemed, q.grossProfit) =
+            executor.executeAtomicBurnEkuboUniV4Split(params);
+        vm.revertToState(snap);
+    }
+
+    function testFuzz_splitEkuboUniV4ProfitConservationAndPrincipalProtection(
+        uint96 rawEkuboIn,
+        uint96 rawUniV4In,
+        uint64 rawPreBalance,
+        uint48 rawBribe
+    ) public {
+        uint256 ekuboIn = bound(uint256(rawEkuboIn), 0.01 ether, 5 ether);
+        uint256 uniV4In = bound(uint256(rawUniV4In), 0.01 ether, 5 ether);
+
+        // Bounded to [0.01 ether, 5 ether] << type(int128).max.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        OasisAtomicRethBurnExecutor.EkuboUniV4SplitParams memory params =
+            _splitParams(int128(int256(ekuboIn)), -int256(uniV4In), 0, new address[](0));
+
+        SplitQuote memory q = _probeSplitQuote(params);
+        assertEq(q.ethOwed, ekuboIn + uniV4In);
+
+        uint256 bribeWei =
+            bound(uint256(rawBribe), 0, q.grossProfit < 0.05 ether ? q.grossProfit : 0.05 ether);
+        params.minTotalRethOut = q.rethOut;
+        params.bribeWei = bribeWei;
+        params.minNetEthAfterBribe = q.grossProfit - bribeWei;
+
+        if (rawPreBalance > 0) {
+            vm.deal(address(executor), uint256(rawPreBalance));
+        }
+        uint256 cbBefore = coinbase.balance;
+
+        vm.recordLogs();
+        vm.prank(operator);
+        (uint256 rethBurned, uint256 ethOwed, uint256 ethRedeemed, uint256 netEthProfit) =
+            executor.executeAtomicBurnEkuboUniV4Split(params);
+
+        assertEq(rethBurned, q.rethOut);
+        assertEq(ethOwed, q.ethOwed);
+        assertEq(ethRedeemed, q.ethRedeemed);
+        assertEq(netEthProfit, q.grossProfit - bribeWei);
+        assertEq(address(executor).balance, uint256(rawPreBalance) + netEthProfit);
+        assertEq(reth.balanceOf(address(executor)), 0);
+        assertEq(coinbase.balance - cbBefore, bribeWei);
+        _assertSingleBurnSplitLogs(vm.getRecordedLogs(), rethBurned, ethOwed, ethRedeemed);
     }
 }
