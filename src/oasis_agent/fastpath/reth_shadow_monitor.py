@@ -17,7 +17,7 @@ are strictly counterfactual ``shadow_only`` bookkeeping, never executed trades.
 import re
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal, Protocol, cast
 
 from oasis_agent.fastpath.bridge import FastpathBridge, FastpathCallError
@@ -57,6 +57,14 @@ from oasis_agent.fastpath.cl_multitick_router import (
     TickLiquidityDelta,
     VenueSplitLeg,
     build_multivenue_split_ladder,
+)
+from oasis_agent.fastpath.cl_tick_bitmap import (
+    BITMAP_VENUES,
+    DISCOVERY_TICK_BITMAP,
+    ExactTickLiquidityDecode,
+    ExactTickLiquidityPlan,
+    VenueBitmapDiscovery,
+    build_exact_tick_liquidity_plan,
 )
 from oasis_agent.fastpath.ekubo_math import (
     EKUBO_CORE,
@@ -129,6 +137,50 @@ _RUST_SPLIT_POOL_KEYS: Final[tuple[str, ...]] = (
 )
 _NS_PER_US: Final[int] = 1_000
 _SPEEDUP_BPS_SCALE: Final[int] = 10_000
+
+# Wave 14 exact ``tickBitmap`` discovery wiring. ``bitmap_refresh_blocks == 0`` disables it so
+# the live shadow monitor keeps its legacy behavior byte-for-byte.
+DEFAULT_BITMAP_REFRESH_BLOCKS: Final[int] = 0
+DEFAULT_BITMAP_WORDS_PER_VENUE: Final[int] = 2
+MIN_BITMAP_WORDS_PER_VENUE: Final[int] = 1
+MAX_BITMAP_WORDS_PER_VENUE: Final[int] = 4
+DEFAULT_BITMAP_MAX_TICKS_PER_VENUE: Final[int] = 8
+MIN_BITMAP_MAX_TICKS_PER_VENUE: Final[int] = 1
+MAX_BITMAP_MAX_TICKS_PER_VENUE: Final[int] = 16
+DEFAULT_BITMAP_EKUBO_STEPS: Final[int] = 8
+MIN_BITMAP_EKUBO_STEPS: Final[int] = 1
+MAX_BITMAP_EKUBO_STEPS: Final[int] = 16
+# Pass-2 bitmap words + Pass-3 exact ticks: the only extra eth_calls a refresh block may spend.
+BITMAP_REFRESH_RPC_CALLS: Final[int] = 2
+BITMAP_REFRESH_REASON_INITIAL: Final[str] = "initial"
+BITMAP_REFRESH_REASON_PERIODIC: Final[str] = "periodic"
+BITMAP_REFRESH_REASON_BRACKET_EXIT: Final[str] = "bracket_exit"
+BITMAP_REFRESH_REASON_STALE_CACHE: Final[str] = "stale_cache"
+BITMAP_REFRESH_REASONS: Final[tuple[str, ...]] = (
+    BITMAP_REFRESH_REASON_INITIAL,
+    BITMAP_REFRESH_REASON_PERIODIC,
+    BITMAP_REFRESH_REASON_BRACKET_EXIT,
+    BITMAP_REFRESH_REASON_STALE_CACHE,
+)
+_BITMAP_VENUE_NAMES: Final[frozenset[str]] = frozenset(item[0] for item in BITMAP_VENUES)
+# Bitmap discovery statuses that mean the venue's on-chain bitmap data was inconsistent.
+_BITMAP_DISCOVERY_DROP_STATUSES: Final[frozenset[str]] = frozenset(
+    {
+        "invalid_bitmap_tick",
+        "bitmap_tick_not_initialized",
+        "inconsistent_liquidity",
+        "inconsistent_tick_order",
+    }
+)
+# Exact-tick profile statuses proving a cached bitmap venue no longer matches chain state.
+_BITMAP_STALE_PROFILE_STATUSES: Final[frozenset[str]] = frozenset(
+    {
+        "anchor_mismatch",
+        "bitmap_tick_not_initialized",
+        "inconsistent_liquidity",
+        "inconsistent_tick_order",
+    }
+)
 SHADOW_ONLY_DISCLAIMER: Final[str] = (
     "All virtual ledger fills and rebalances are counterfactual shadow_only simulations; "
     "no transactions were signed, broadcast, or executed."
@@ -192,6 +244,13 @@ def _check_positive_int(value: object, name: str) -> int:
     return checked
 
 
+def _check_bounded_int(value: object, name: str, low: int, high: int) -> int:
+    checked = _check_strict_int(value, name)
+    if not low <= checked <= high:
+        raise ValueError(f"{name} must be an integer in {low}..{high}, got {checked}")
+    return checked
+
+
 def _ceil_div(numerator: int, denominator: int) -> int:
     if denominator <= 0:
         raise ValueError("denominator must be positive")
@@ -233,6 +292,10 @@ class RethShadowConfig:
     rust_split_mode: RustSplitMode = RUST_SPLIT_MODE_OFF
     use_rust_kernel: bool = False
     enable_split_routing: bool = True
+    bitmap_refresh_blocks: int = DEFAULT_BITMAP_REFRESH_BLOCKS
+    bitmap_words_per_venue: int = DEFAULT_BITMAP_WORDS_PER_VENUE
+    bitmap_max_ticks_per_venue: int = DEFAULT_BITMAP_MAX_TICKS_PER_VENUE
+    bitmap_ekubo_steps: int = DEFAULT_BITMAP_EKUBO_STEPS
     execution_eligible: bool = False
     release_permitted: bool = False
 
@@ -240,6 +303,25 @@ class RethShadowConfig:
         if self.execution_eligible is not False or self.release_permitted is not False:
             raise ValueError("RethShadowConfig is shadow-only")
         _check_strict_int(self.split_extra_leg_gas, "split_extra_leg_gas", non_negative=True)
+        _check_strict_int(self.bitmap_refresh_blocks, "bitmap_refresh_blocks", non_negative=True)
+        _check_bounded_int(
+            self.bitmap_words_per_venue,
+            "bitmap_words_per_venue",
+            MIN_BITMAP_WORDS_PER_VENUE,
+            MAX_BITMAP_WORDS_PER_VENUE,
+        )
+        _check_bounded_int(
+            self.bitmap_max_ticks_per_venue,
+            "bitmap_max_ticks_per_venue",
+            MIN_BITMAP_MAX_TICKS_PER_VENUE,
+            MAX_BITMAP_MAX_TICKS_PER_VENUE,
+        )
+        _check_bounded_int(
+            self.bitmap_ekubo_steps,
+            "bitmap_ekubo_steps",
+            MIN_BITMAP_EKUBO_STEPS,
+            MAX_BITMAP_EKUBO_STEPS,
+        )
         mode = parse_rust_split_mode(self.rust_split_mode)
         if not isinstance(self.use_rust_kernel, bool):
             raise TypeError("use_rust_kernel must be a bool")
@@ -263,6 +345,10 @@ class RethShadowConfig:
         enable_split_routing: bool,
         split_extra_leg_gas: int = DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS,
         rust_split_mode: str | None = None,
+        bitmap_refresh_blocks: int = DEFAULT_BITMAP_REFRESH_BLOCKS,
+        bitmap_words_per_venue: int = DEFAULT_BITMAP_WORDS_PER_VENUE,
+        bitmap_max_ticks_per_venue: int = DEFAULT_BITMAP_MAX_TICKS_PER_VENUE,
+        bitmap_ekubo_steps: int = DEFAULT_BITMAP_EKUBO_STEPS,
     ) -> RethShadowConfig:
         """Resolve CLI-style flags: unset ``rust_split_mode`` defaults to ``parity`` only when
         both ``use_rust_kernel`` and ``enable_split_routing`` are enabled, otherwise ``off``."""
@@ -283,7 +369,16 @@ class RethShadowConfig:
             rust_split_mode=resolved,
             use_rust_kernel=use_rust_kernel,
             enable_split_routing=enable_split_routing,
+            bitmap_refresh_blocks=bitmap_refresh_blocks,
+            bitmap_words_per_venue=bitmap_words_per_venue,
+            bitmap_max_ticks_per_venue=bitmap_max_ticks_per_venue,
+            bitmap_ekubo_steps=bitmap_ekubo_steps,
         )
+
+    @property
+    def bitmap_enabled(self) -> bool:
+        """Whether live exact ``tickBitmap`` discovery and caching is enabled."""
+        return self.bitmap_refresh_blocks > 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -291,9 +386,240 @@ class RethShadowConfig:
             "rust_split_mode": self.rust_split_mode,
             "use_rust_kernel": self.use_rust_kernel,
             "enable_split_routing": self.enable_split_routing,
+            "bitmap_refresh_blocks": self.bitmap_refresh_blocks,
+            "bitmap_words_per_venue": self.bitmap_words_per_venue,
+            "bitmap_max_ticks_per_venue": self.bitmap_max_ticks_per_venue,
+            "bitmap_ekubo_steps": self.bitmap_ekubo_steps,
             "execution_eligible": False,
             "release_permitted": False,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class BitmapVenueBracket:
+    """Live-tick bracket in which one venue's cached bitmap tick set is still exact.
+
+    A live tick ``t`` is inside the bracket when ``min_live_compressed <= t // tick_spacing <=
+    max_live_compressed``. Inside it, no initialized tick lies between the live tick and the
+    nearest cached tick in the buy-rETH traversal direction, and none was skipped behind the
+    discovery anchor, so the cached ticks are still the exact nearest-``K`` prefix of the
+    traversal. Crossing past the nearest cached tick (ahead) or past the nearest initialized tick
+    behind the anchor (or the edge of the decoded behind-word) exits the bracket.
+    """
+
+    venue: str
+    orientation: str
+    tick_spacing: int
+    anchor_tick: int
+    initialized_ticks: tuple[int, ...]
+    min_live_compressed: int
+    max_live_compressed: int
+
+    def __post_init__(self) -> None:
+        if self.venue not in _BITMAP_VENUE_NAMES:
+            raise ValueError(f"unknown bitmap venue {self.venue!r}")
+        if self.orientation not in ("eth_reth", "reth_weth"):
+            raise ValueError("orientation must be 'eth_reth' or 'reth_weth'")
+        _check_positive_int(self.tick_spacing, "tick_spacing")
+        _check_strict_int(self.anchor_tick, "anchor_tick")
+        if not isinstance(self.initialized_ticks, tuple):
+            raise TypeError("initialized_ticks must be a tuple")
+        for idx, tick in enumerate(self.initialized_ticks):
+            _check_strict_int(tick, f"initialized_ticks[{idx}]")
+        _check_strict_int(self.min_live_compressed, "min_live_compressed")
+        _check_strict_int(self.max_live_compressed, "max_live_compressed")
+        anchor_compressed = self.anchor_tick // self.tick_spacing
+        if not self.min_live_compressed <= anchor_compressed <= self.max_live_compressed:
+            raise ValueError("bitmap bracket must contain its discovery anchor tick")
+
+    def contains(self, live_tick: object) -> bool:
+        """Return whether ``live_tick`` (strict int) is still inside the exact cached bracket."""
+        if type(live_tick) is not int:
+            return False
+        compressed = live_tick // self.tick_spacing
+        return self.min_live_compressed <= compressed <= self.max_live_compressed
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "venue": self.venue,
+            "orientation": self.orientation,
+            "tick_spacing": self.tick_spacing,
+            "anchor_tick": self.anchor_tick,
+            "initialized_ticks": list(self.initialized_ticks),
+            "min_live_tick": self.min_live_compressed * self.tick_spacing,
+            "max_live_tick": self.max_live_compressed * self.tick_spacing + self.tick_spacing - 1,
+        }
+
+
+def build_bitmap_venue_bracket(discovery: VenueBitmapDiscovery) -> BitmapVenueBracket | None:
+    """Derive the exact live-tick bracket of one venue's bitmap discovery (``None`` = unusable).
+
+    Returns ``None`` (fail closed: the venue is not cached) when bitmap data was internally
+    inconsistent or no bitmap word was decoded at all.
+    """
+    if not isinstance(discovery, VenueBitmapDiscovery):
+        raise TypeError("discovery must be a VenueBitmapDiscovery")
+    if discovery.status in _BITMAP_DISCOVERY_DROP_STATUSES or not discovery.bitmap_words:
+        return None
+    spacing = discovery.tick_spacing
+    is_down = discovery.orientation == "eth_reth"
+    anchor_compressed = discovery.active_tick // spacing
+    start = anchor_compressed if is_down else anchor_compressed + 1
+    first_word_pos = discovery.word_positions[0]
+    if start >> 8 != first_word_pos:
+        return None
+    first_word = discovery.bitmap_words[0]
+    start_bit = start & 0xFF
+    ticks = discovery.initialized_ticks
+    last_word_pos = discovery.word_positions[len(discovery.bitmap_words) - 1]
+    if is_down:
+        min_c = ticks[0] // spacing if ticks else last_word_pos << 8
+        behind = first_word >> (start_bit + 1)
+        if behind:
+            behind_bit = (behind & -behind).bit_length() - 1 + start_bit + 1
+            max_c = ((first_word_pos << 8) | behind_bit) - 1
+        else:
+            max_c = (first_word_pos << 8) | 0xFF
+    else:
+        max_c = ticks[0] // spacing - 1 if ticks else ((last_word_pos << 8) | 0xFF) - 1
+        behind = first_word & ((1 << start_bit) - 1)
+        if behind:
+            min_c = (first_word_pos << 8) | (behind.bit_length() - 1)
+        else:
+            min_c = (first_word_pos << 8) - 1
+    return BitmapVenueBracket(
+        venue=discovery.venue,
+        orientation=discovery.orientation,
+        tick_spacing=spacing,
+        anchor_tick=discovery.active_tick,
+        initialized_ticks=ticks,
+        min_live_compressed=min_c,
+        max_live_compressed=max_c,
+    )
+
+
+def bitmap_verified_ticks(decoded: ExactTickLiquidityDecode) -> int:
+    """Total exact initialized ticks verified across ``tickBitmap``-discovered venues."""
+    return sum(
+        profile.ticks_verified
+        for profile in decoded.depth_profiles.values()
+        if profile.discovery == DISCOVERY_TICK_BITMAP
+    )
+
+
+def bitmap_liquidity_cliffs(decoded: ExactTickLiquidityDecode) -> dict[str, int | None]:
+    """Per-venue exact liquidity-cliff tick (``None`` when no cliff was reached)."""
+    return {
+        venue: profile.liquidity_cliff_tick
+        for venue, profile in sorted(decoded.depth_profiles.items())
+    }
+
+
+@dataclass(slots=True)
+class BitmapTickCache:
+    """In-memory exact ``tickBitmap`` cache carried across observed live shadow blocks.
+
+    ``cached_initialized_ticks_by_venue`` holds the exact nearest initialized ticks discovered
+    for each UniV3/UniV4 venue at ``last_bitmap_refresh_block``; non-refresh blocks re-read only
+    those ticks (plus adjacent Ekubo slots) inside the existing per-block Multicall3 while every
+    venue's live tick stays inside its :class:`BitmapVenueBracket`. A tick newly initialized
+    between refreshes is only seen at the next periodic or event-driven refresh; a cached tick
+    that is no longer initialized fails closed (venue dropped, refresh forced).
+    """
+
+    cached_initialized_ticks_by_venue: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    cached_liquidity_cliffs: dict[str, int | None] = field(default_factory=dict)
+    last_bitmap_refresh_block: int | None = None
+    brackets: dict[str, BitmapVenueBracket] = field(default_factory=dict)
+    scanned_venues: frozenset[str] = frozenset()
+
+    @property
+    def populated(self) -> bool:
+        return self.last_bitmap_refresh_block is not None
+
+    def scheduled_refresh_reason(self, blocks_observed: int, refresh_blocks: int) -> str | None:
+        """Refresh on the first observed block and every ``refresh_blocks`` observed blocks."""
+        observed = _check_strict_int(blocks_observed, "blocks_observed", non_negative=True)
+        period = _check_positive_int(refresh_blocks, "refresh_blocks")
+        if not self.populated:
+            return BITMAP_REFRESH_REASON_INITIAL
+        if observed % period == 0:
+            return BITMAP_REFRESH_REASON_PERIODIC
+        return None
+
+    def bracket_exits(self, live_pools: Mapping[str, Mapping[str, Any]]) -> tuple[str, ...]:
+        """Venues whose usable live tick left the cached bracket (or newly became usable)."""
+        if not isinstance(live_pools, Mapping):
+            raise TypeError("live_pools must be a Mapping of venue -> pool state")
+        exits: list[str] = []
+        for venue, _protocol, _target, _pool_id in BITMAP_VENUES:
+            pool = live_pools.get(venue)
+            if not isinstance(pool, Mapping) or pool.get("usable") is not True:
+                continue
+            bracket = self.brackets.get(venue)
+            if bracket is not None:
+                if not bracket.contains(pool.get("tick")):
+                    exits.append(venue)
+            elif venue not in self.scanned_venues:
+                exits.append(venue)
+        return tuple(exits)
+
+    def build_piggyback_plan(
+        self, *, ekubo_tick: int | None, ekubo_steps: int
+    ) -> ExactTickLiquidityPlan:
+        """Exact cached-tick subcalls to append to the block's existing Multicall3 batch."""
+        return build_exact_tick_liquidity_plan(
+            self.cached_initialized_ticks_by_venue,
+            ekubo_tick=ekubo_tick,
+            ekubo_steps=ekubo_steps,
+        )
+
+    def stale_venues(self, decoded: ExactTickLiquidityDecode) -> tuple[str, ...]:
+        """Venues whose exact piggybacked re-read contradicts the cache (forces a refresh)."""
+        return tuple(
+            venue
+            for venue, profile in sorted(decoded.depth_profiles.items())
+            if profile.status in _BITMAP_STALE_PROFILE_STATUSES
+        )
+
+    def select_refresh_ticks(
+        self, discovery: Mapping[str, VenueBitmapDiscovery]
+    ) -> tuple[dict[str, BitmapVenueBracket], dict[str, tuple[int, ...]]]:
+        """Return ``(brackets, ticks)`` for every venue with a usable verified bitmap window."""
+        brackets: dict[str, BitmapVenueBracket] = {}
+        for venue, item in sorted(discovery.items()):
+            bracket = build_bitmap_venue_bracket(item)
+            if bracket is not None:
+                brackets[venue] = bracket
+        return brackets, {venue: b.initialized_ticks for venue, b in brackets.items()}
+
+    def apply_refresh(
+        self,
+        block_number: int,
+        *,
+        discovery: Mapping[str, VenueBitmapDiscovery],
+        brackets: Mapping[str, BitmapVenueBracket],
+        decoded: ExactTickLiquidityDecode,
+    ) -> None:
+        """Replace the cache with a freshly verified Pass-2/Pass-3 discovery."""
+        checked_block = _check_strict_int(block_number, "block_number", non_negative=True)
+        kept = {
+            venue: bracket
+            for venue, bracket in brackets.items()
+            if (profile := decoded.depth_profiles.get(venue)) is None
+            or profile.status not in _BITMAP_STALE_PROFILE_STATUSES
+        }
+        self.brackets = dict(sorted(kept.items()))
+        self.cached_initialized_ticks_by_venue = {
+            venue: bracket.initialized_ticks for venue, bracket in self.brackets.items()
+        }
+        self.cached_liquidity_cliffs = bitmap_liquidity_cliffs(decoded)
+        self.scanned_venues = frozenset(discovery)
+        self.last_bitmap_refresh_block = checked_block
+
+    def observe_cache_hit(self, decoded: ExactTickLiquidityDecode) -> None:
+        """Record the latest liquidity cliffs observed on a piggybacked cache-hit block."""
+        self.cached_liquidity_cliffs = bitmap_liquidity_cliffs(decoded)
 
 
 @dataclass(frozen=True, slots=True)
@@ -921,11 +1247,53 @@ class BlockShadowEvaluation:
     rust_split_parity_diffs: tuple[str, ...] = ()
     rust_split_latency_ns: int | None = None
     python_split_latency_ns: int | None = None
+    bitmap_refresh_blocks: int = DEFAULT_BITMAP_REFRESH_BLOCKS
+    bitmap_refresh_count: int = 0
+    bitmap_cached_hit_blocks: int = 0
+    bitmap_refresh_reason: str | None = None
+    bitmap_extra_rpc_calls: int = 0
+    bitmap_initialized_ticks_discovered: int = 0
+    bitmap_liquidity_cliffs: tuple[tuple[str, int | None], ...] = ()
+    bitmap_initialized_ticks_by_venue: tuple[tuple[str, tuple[int, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         if self.execution_eligible is not False or self.release_permitted is not False:
             raise ValueError("BlockShadowEvaluation is shadow-only")
         _check_strict_int(self.split_extra_leg_gas, "split_extra_leg_gas", non_negative=True)
+        _check_strict_int(self.bitmap_refresh_blocks, "bitmap_refresh_blocks", non_negative=True)
+        _check_bounded_int(self.bitmap_refresh_count, "bitmap_refresh_count", 0, 1)
+        _check_bounded_int(self.bitmap_cached_hit_blocks, "bitmap_cached_hit_blocks", 0, 1)
+        if self.bitmap_refresh_count + self.bitmap_cached_hit_blocks > 1:
+            raise ValueError("a block cannot be both a bitmap refresh and a bitmap cache hit")
+        if (self.bitmap_refresh_reason is None) != (self.bitmap_refresh_count == 0):
+            raise ValueError("bitmap_refresh_reason must be set exactly on bitmap refresh blocks")
+        if (
+            self.bitmap_refresh_reason is not None
+            and self.bitmap_refresh_reason not in BITMAP_REFRESH_REASONS
+        ):
+            raise ValueError(f"unknown bitmap_refresh_reason {self.bitmap_refresh_reason!r}")
+        _check_bounded_int(
+            self.bitmap_extra_rpc_calls, "bitmap_extra_rpc_calls", 0, BITMAP_REFRESH_RPC_CALLS
+        )
+        _check_strict_int(
+            self.bitmap_initialized_ticks_discovered,
+            "bitmap_initialized_ticks_discovered",
+            non_negative=True,
+        )
+        if not isinstance(self.bitmap_liquidity_cliffs, tuple):
+            raise TypeError("bitmap_liquidity_cliffs must be a tuple of (venue, tick) pairs")
+        for venue, cliff in self.bitmap_liquidity_cliffs:
+            if not isinstance(venue, str) or not venue:
+                raise ValueError("bitmap_liquidity_cliffs venue must be a non-empty str")
+            if cliff is not None:
+                _check_strict_int(cliff, f"bitmap_liquidity_cliffs[{venue!r}]")
+        if not isinstance(self.bitmap_initialized_ticks_by_venue, tuple):
+            raise TypeError("bitmap_initialized_ticks_by_venue must be a tuple of pairs")
+        for venue, ticks in self.bitmap_initialized_ticks_by_venue:
+            if not isinstance(venue, str) or not venue or not isinstance(ticks, tuple):
+                raise TypeError("bitmap_initialized_ticks_by_venue entries must be (str, tuple)")
+            for tick in ticks:
+                _check_strict_int(tick, f"bitmap_initialized_ticks_by_venue[{venue!r}]")
         parse_rust_split_mode(self.rust_split_mode)
         _check_strict_int(
             self.rust_split_evaluated_count, "rust_split_evaluated_count", non_negative=True
@@ -1053,6 +1421,21 @@ class BlockShadowEvaluation:
             "rust_split_speedup_bps": self.rust_split_speedup_bps,
         }
 
+    def bitmap_telemetry_dict(self) -> dict[str, Any]:
+        """Pure-integer per-block exact ``tickBitmap`` discovery and cache telemetry."""
+        return {
+            "bitmap_refresh_blocks": self.bitmap_refresh_blocks,
+            "bitmap_refresh_count": self.bitmap_refresh_count,
+            "bitmap_cached_hit_blocks": self.bitmap_cached_hit_blocks,
+            "bitmap_refresh_reason": self.bitmap_refresh_reason,
+            "bitmap_extra_rpc_calls": self.bitmap_extra_rpc_calls,
+            "bitmap_initialized_ticks_discovered": self.bitmap_initialized_ticks_discovered,
+            "bitmap_liquidity_cliffs": dict(self.bitmap_liquidity_cliffs),
+            "bitmap_initialized_ticks_by_venue": {
+                venue: list(ticks) for venue, ticks in self.bitmap_initialized_ticks_by_venue
+            },
+        }
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "block_number": self.block_number,
@@ -1103,6 +1486,7 @@ class BlockShadowEvaluation:
                 for venue, deltas in self.multitick_deltas_by_venue
             },
             **self.split_kernel_telemetry_dict(),
+            **self.bitmap_telemetry_dict(),
             "observed_burns_count": len(self.burn_comparisons),
             "burn_comparisons": [item.to_dict() for item in self.burn_comparisons],
             "idle_collateral": (
@@ -1168,6 +1552,11 @@ class BlockShadowEvaluation:
             out["rust_split_mismatches"] = self.rust_split_parity_mismatches
             out["rust_split_latency_us"] = self.rust_split_latency_us
             out["rust_split_speedup_bps"] = self.rust_split_speedup_bps
+        if self.bitmap_refresh_blocks > 0:
+            out["bitmap_refresh_reason"] = self.bitmap_refresh_reason
+            out["bitmap_cache_hit"] = self.bitmap_cached_hit_blocks == 1
+            out["bitmap_extra_rpc_calls"] = self.bitmap_extra_rpc_calls
+            out["bitmap_initialized_ticks_discovered"] = self.bitmap_initialized_ticks_discovered
         return out
 
 
@@ -1972,6 +2361,14 @@ def evaluate_live_block(
     split_extra_leg_gas: int | None = None,
     rust_split_mode: str = RUST_SPLIT_MODE_OFF,
     rust_split_bridge: ClSplitKernelBridge | None = None,
+    bitmap_refresh_blocks: int = DEFAULT_BITMAP_REFRESH_BLOCKS,
+    bitmap_refresh_count: int = 0,
+    bitmap_cached_hit_blocks: int = 0,
+    bitmap_refresh_reason: str | None = None,
+    bitmap_extra_rpc_calls: int = 0,
+    bitmap_initialized_ticks_discovered: int = 0,
+    bitmap_liquidity_cliffs: Mapping[str, int | None] | None = None,
+    bitmap_initialized_ticks_by_venue: Mapping[str, Sequence[int]] | None = None,
 ) -> BlockShadowEvaluation:
     """Evaluate one observed live block against the win-model + inventory engine.
 
@@ -2042,6 +2439,55 @@ def evaluate_live_block(
         getattr(rust_split_bridge, "optimize_cl_split", None)
     ):
         raise TypeError("rust_split_bridge must provide a callable optimize_cl_split method")
+    checked_bitmap_refresh_blocks = _check_strict_int(
+        bitmap_refresh_blocks, "bitmap_refresh_blocks", non_negative=True
+    )
+    checked_bitmap_refresh_count = _check_bounded_int(
+        bitmap_refresh_count, "bitmap_refresh_count", 0, 1
+    )
+    checked_bitmap_cached_hit_blocks = _check_bounded_int(
+        bitmap_cached_hit_blocks, "bitmap_cached_hit_blocks", 0, 1
+    )
+    checked_bitmap_extra_rpc_calls = _check_bounded_int(
+        bitmap_extra_rpc_calls, "bitmap_extra_rpc_calls", 0, BITMAP_REFRESH_RPC_CALLS
+    )
+    checked_bitmap_ticks_discovered = _check_strict_int(
+        bitmap_initialized_ticks_discovered,
+        "bitmap_initialized_ticks_discovered",
+        non_negative=True,
+    )
+    bitmap_cliffs_items: tuple[tuple[str, int | None], ...] = ()
+    if bitmap_liquidity_cliffs is not None:
+        if not isinstance(bitmap_liquidity_cliffs, Mapping):
+            raise TypeError("bitmap_liquidity_cliffs must be a Mapping or None")
+        clean_cliffs: list[tuple[str, int | None]] = []
+        for venue_key, cliff in sorted(bitmap_liquidity_cliffs.items()):
+            if not isinstance(venue_key, str) or not venue_key:
+                raise ValueError("bitmap_liquidity_cliffs keys must be non-empty strings")
+            if cliff is not None:
+                _check_strict_int(cliff, f"bitmap_liquidity_cliffs[{venue_key!r}]")
+            clean_cliffs.append((venue_key, cliff))
+        bitmap_cliffs_items = tuple(clean_cliffs)
+    bitmap_ticks_items: tuple[tuple[str, tuple[int, ...]], ...] = ()
+    if bitmap_initialized_ticks_by_venue is not None:
+        if not isinstance(bitmap_initialized_ticks_by_venue, Mapping):
+            raise TypeError("bitmap_initialized_ticks_by_venue must be a Mapping or None")
+        clean_ticks: list[tuple[str, tuple[int, ...]]] = []
+        for venue_key, raw_ticks in sorted(bitmap_initialized_ticks_by_venue.items()):
+            if not isinstance(venue_key, str) or not venue_key:
+                raise ValueError("bitmap_initialized_ticks_by_venue keys must be non-empty strings")
+            if isinstance(raw_ticks, (str, bytes, bytearray)) or not isinstance(
+                raw_ticks, Sequence
+            ):
+                raise TypeError(
+                    f"bitmap_initialized_ticks_by_venue[{venue_key!r}] must be a Sequence of ints"
+                )
+            checked_ticks = tuple(
+                _check_strict_int(tick, f"bitmap_initialized_ticks_by_venue[{venue_key!r}][{idx}]")
+                for idx, tick in enumerate(raw_ticks)
+            )
+            clean_ticks.append((venue_key, checked_ticks))
+        bitmap_ticks_items = tuple(clean_ticks)
     normalized_tick_deltas: dict[str, tuple[TickLiquidityDelta, ...]] | None = None
     multitick_loaded_venues: tuple[str, ...] = ()
     multitick_ticks_loaded = 0
@@ -2551,6 +2997,14 @@ def evaluate_live_block(
         rust_split_parity_diffs=rust_split_parity_diffs,
         rust_split_latency_ns=rust_split_latency_ns,
         python_split_latency_ns=python_split_latency_ns,
+        bitmap_refresh_blocks=checked_bitmap_refresh_blocks,
+        bitmap_refresh_count=checked_bitmap_refresh_count,
+        bitmap_cached_hit_blocks=checked_bitmap_cached_hit_blocks,
+        bitmap_refresh_reason=bitmap_refresh_reason,
+        bitmap_extra_rpc_calls=checked_bitmap_extra_rpc_calls,
+        bitmap_initialized_ticks_discovered=checked_bitmap_ticks_discovered,
+        bitmap_liquidity_cliffs=bitmap_cliffs_items,
+        bitmap_initialized_ticks_by_venue=bitmap_ticks_items,
     )
 
 
@@ -2563,6 +3017,7 @@ def summarize_shadow_evaluations(
     small_burn_threshold_reth_wei: int = DEFAULT_SMALL_BURN_THRESHOLD_RETH_WEI,
     split_extra_leg_gas: int | None = None,
     rust_split_mode: str | None = None,
+    bitmap_refresh_blocks: int | None = None,
 ) -> dict[str, Any]:
     """Compute pure-integer aggregate summary metrics over evaluated shadow blocks.
 
@@ -2580,6 +3035,13 @@ def summarize_shadow_evaluations(
     summary_rust_split_mode: RustSplitMode | None = (
         None if rust_split_mode is None else parse_rust_split_mode(rust_split_mode)
     )
+    if bitmap_refresh_blocks is not None:
+        _check_strict_int(bitmap_refresh_blocks, "bitmap_refresh_blocks", non_negative=True)
+    bitmap_refresh_count = 0
+    bitmap_cached_hit_blocks = 0
+    bitmap_extra_rpc_calls = 0
+    bitmap_initialized_ticks_discovered = 0
+    latest_bitmap_cliffs: dict[str, int | None] = {}
     rust_split_evaluated_count = 0
     rust_split_parity_mismatches = 0
     rust_split_calls = 0
@@ -2645,6 +3107,11 @@ def summarize_shadow_evaluations(
             blocks_all_venues_cross_tick_at_probe += 1
         split_beats_single_blocks += block_eval.split_beats_single_blocks
         split_rescued_unfillable_count += block_eval.split_rescued_unfillable_count
+        bitmap_refresh_count += block_eval.bitmap_refresh_count
+        bitmap_cached_hit_blocks += block_eval.bitmap_cached_hit_blocks
+        bitmap_extra_rpc_calls += block_eval.bitmap_extra_rpc_calls
+        bitmap_initialized_ticks_discovered = block_eval.bitmap_initialized_ticks_discovered
+        latest_bitmap_cliffs.update(block_eval.bitmap_liquidity_cliffs)
         rust_split_evaluated_count += block_eval.rust_split_evaluated_count
         rust_split_parity_mismatches += block_eval.rust_split_parity_mismatches
         block_rust_ns = block_eval.rust_split_latency_ns
@@ -2802,6 +3269,20 @@ def summarize_shadow_evaluations(
             else None
         ),
         "rust_split_speedup_bps": _speedup_bps(paired_python_ns, paired_rust_ns),
+        "bitmap_refresh_blocks": (
+            bitmap_refresh_blocks
+            if bitmap_refresh_blocks is not None
+            else (
+                evaluations[-1].bitmap_refresh_blocks
+                if evaluations
+                else DEFAULT_BITMAP_REFRESH_BLOCKS
+            )
+        ),
+        "bitmap_refresh_count": bitmap_refresh_count,
+        "bitmap_cached_hit_blocks": bitmap_cached_hit_blocks,
+        "bitmap_extra_rpc_calls": bitmap_extra_rpc_calls,
+        "bitmap_initialized_ticks_discovered": bitmap_initialized_ticks_discovered,
+        "bitmap_liquidity_cliffs": dict(sorted(latest_bitmap_cliffs.items())),
         "multitick_depth_loaded_venues": sorted(multitick_venues_seen),
         "multitick_ticks_loaded": multitick_ticks_loaded_total,
         "multitick_blocks_with_depth": multitick_blocks_with_depth,

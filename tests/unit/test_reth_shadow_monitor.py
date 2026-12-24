@@ -47,12 +47,19 @@ from oasis_agent.fastpath.burn_win_model import (
 )
 from oasis_agent.fastpath.cl_depth_quote import (
     DEFAULT_PROBE_SIZE_RETH_WEI,
+    DEFAULT_VENUE_TICK_SPACINGS,
     uniswap_tick_to_sqrt_price_x96,
 )
 from oasis_agent.fastpath.cl_multitick_router import (
     MultiVenueSplitPlan,
     TickLiquidityDelta,
     build_multivenue_split_ladder,
+)
+from oasis_agent.fastpath.cl_tick_bitmap import (
+    UNIV3_TICK_BITMAP_SELECTOR,
+    UNIV4_GET_TICK_BITMAP_SELECTOR,
+    VenueBitmapDiscovery,
+    build_exact_tick_liquidity_plan,
 )
 from oasis_agent.fastpath.cl_tick_probe import (
     UNIV3_TICKS_SELECTOR,
@@ -81,6 +88,10 @@ from oasis_agent.fastpath.inventory_regime import (
     calibrated_reth_gas_profile,
 )
 from oasis_agent.fastpath.reth_shadow_monitor import (
+    DEFAULT_BITMAP_EKUBO_STEPS,
+    DEFAULT_BITMAP_MAX_TICKS_PER_VENUE,
+    DEFAULT_BITMAP_REFRESH_BLOCKS,
+    DEFAULT_BITMAP_WORDS_PER_VENUE,
     DEFAULT_ETH_BALANCE_WEI,
     DEFAULT_MIN_DUST_SENTINEL_WEI,
     DEFAULT_REBALANCE_BASE_FEE_CEILING_WEI,
@@ -98,10 +109,12 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
     SHADOW_ONLY_FILL_STATUS,
     SHADOW_REPORT_SCHEMA,
     TRACKED_BURNER_ADDRESS,
+    BitmapTickCache,
     BlockObservation,
     ObservedBurn,
     RethShadowConfig,
     VirtualInventoryLedger,
+    build_bitmap_venue_bracket,
     build_rust_cl_split_request,
     build_shadow_report,
     diff_rust_split_ladder,
@@ -119,6 +132,8 @@ from scripts.run_reth_burn_live_shadow import (
     MULTICALL3,
     REPORT_NAME,
     SEL_AGGREGATE3,
+    SEL_GET_BLOCK_NUMBER,
+    SEL_GET_EXCHANGE_RATE,
     SOURCE_ALIAS,
     STOP_FILE_NAME,
     TOTAL_SUBCALLS,
@@ -1086,6 +1101,39 @@ class FakeLiveNode:
 
         addr = target.lower()
         selector = calldata[:4]
+        if selector == UNIV3_TICK_BITMAP_SELECTOR and len(calldata) == 36:
+            word_pos = int.from_bytes(calldata[4:36], "big", signed=True)
+            venue = next((v for v, a, _ in UNIV3_POOLS if a == addr), None)
+            if venue is None or venue not in table:
+                return (False, b"")
+            spacing = DEFAULT_VENUE_TICK_SPACINGS[venue]
+            word = 0
+            for tick, (gross, _net) in table[venue].items():
+                if gross > 0 and tick % spacing == 0:
+                    compressed = tick // spacing
+                    if (compressed >> 8) == word_pos:
+                        word |= 1 << (compressed & 0xFF)
+            return (True, _word(word))
+
+        if (
+            addr == UNIV4_STATE_VIEW
+            and selector == UNIV4_GET_TICK_BITMAP_SELECTOR
+            and len(calldata) == 68
+        ):
+            pool_id = "0x" + calldata[4:36].hex()
+            word_pos = int.from_bytes(calldata[36:68], "big", signed=True)
+            venue = next((v for v, pid in UNIV4_POOLS if pid == pool_id), None)
+            if venue is None or venue not in table:
+                return (False, b"")
+            spacing = DEFAULT_VENUE_TICK_SPACINGS[venue]
+            word = 0
+            for tick, (gross, _net) in table[venue].items():
+                if gross > 0 and tick % spacing == 0:
+                    compressed = tick // spacing
+                    if (compressed >> 8) == word_pos:
+                        word |= 1 << (compressed & 0xFF)
+            return (True, _word(word))
+
         if selector == UNIV3_TICKS_SELECTOR and len(calldata) == 36:
             tick = int.from_bytes(calldata[4:36], "big", signed=True)
             venue = next((v for v, a, _ in UNIV3_POOLS if a == addr), None)
@@ -1176,9 +1224,33 @@ class FakeLiveNode:
             assert raw_calldata[:4] == SEL_AGGREGATE3
             (decoded_calls,) = abi_decode(["(address,bool,bytes)[]"], raw_calldata[4:])
             self.multicall_subcall_counts.append(len(decoded_calls))
-            items = _build_multicall_returns(pricing_block, **over)
-            if len(decoded_calls) > len(items):
-                for target, allow_failure, sub_data in decoded_calls[len(items) :]:
+            is_state_pass = (
+                len(decoded_calls) >= TOTAL_SUBCALLS
+                and bytes(decoded_calls[1][2])[:4] == SEL_GET_EXCHANGE_RATE
+            )
+            if is_state_pass:
+                items = _build_multicall_returns(pricing_block, **over)
+                if len(decoded_calls) > len(items):
+                    for target, allow_failure, sub_data in decoded_calls[len(items) :]:
+                        assert allow_failure is True
+                        items.append(
+                            self._serve_tick_probe_subcall(
+                                pricing_block, str(target), bytes(sub_data)
+                            )
+                        )
+            else:
+                assert len(decoded_calls) >= 1
+                assert str(decoded_calls[0][0]).lower() == MULTICALL3
+                assert decoded_calls[0][1] is False
+                assert bytes(decoded_calls[0][2]) == SEL_GET_BLOCK_NUMBER
+                override_block = over.get("override_block")
+                items = [
+                    (
+                        True,
+                        _word(pricing_block if override_block is None else override_block),
+                    )
+                ]
+                for target, allow_failure, sub_data in decoded_calls[1:]:
                     assert allow_failure is True
                     items.append(
                         self._serve_tick_probe_subcall(pricing_block, str(target), bytes(sub_data))
@@ -3738,3 +3810,649 @@ def test_run_live_shadow_cli_rust_split_parity_primary_and_off_end_to_end(
     assert "rust_split_lib_path" not in off["config"]
     assert off_final["rust_split_mode"] == "off"
     assert "rust_split_evaluated_count" not in off_final
+
+
+# --------------------------------------------------------------------------- Wave 14 tickBitmap
+
+
+def _assert_bitmap_telemetry_is_pure_int(record: dict[str, Any]) -> None:
+    for key in (
+        "bitmap_refresh_blocks",
+        "bitmap_refresh_count",
+        "bitmap_cached_hit_blocks",
+        "bitmap_initialized_ticks_discovered",
+    ):
+        assert type(record[key]) is int, key
+    cliffs = record["bitmap_liquidity_cliffs"]
+    assert isinstance(cliffs, dict)
+    for venue, cliff in cliffs.items():
+        assert isinstance(venue, str) and venue
+        assert cliff is None or type(cliff) is int
+    _assert_no_float_values(record)
+
+
+def _bitmap_mega_burn_scenario() -> tuple[
+    dict[int, dict[str, Any]],
+    dict[int, dict[str, dict[int, tuple[int, int]]]],
+]:
+    """4-block synthetic Mainnet fixture where bitmap discovery rescues 20 rETH mega-burns.
+
+    - ``univ3_100`` has thin active liquidity (``2e21``) at tick 1556, and a deep initialized
+      range starting at tick ``1565`` (9 ticks away — completely invisible to blind ``+/-3``
+      probes!) adding ``+45e21`` liquidity up to a cliff at ``1572`` (and a deeper tick ``1580``
+      after Block 3's tick jump).
+    - ``univ4_eth_reth_c1acf514`` has ``2.2e21`` active liquidity (~11.8 rETH) before its exact
+      ``-1435`` cliff; ``univ4_eth_reth_e8cd99d0`` reaches its exact ``-3570`` cliff; Ekubo has
+      ``1.5e21`` (~0.37 rETH).
+    - Result: no single venue can fill 20 rETH, and blind ``+/-3`` probes leave 20 rETH
+      UNFILLABLE, while bitmap discovery unlocks a 3-way split rescue!
+    """
+    b1, b2, b3, b4 = 26_694_373, 26_694_374, 26_694_375, 26_694_376
+    base_v3_liq = 2_000_000_000_000_000_000_000
+    v3_step_add = 45_000_000_000_000_000_000_000
+    v3_post_1565_liq = base_v3_liq + v3_step_add
+    v4_c1_liq = 2_200_000_000_000_000_000_000
+    ekubo_liq = 1_500_000_000_000_000_000_000
+
+    blk1 = _block_26694373_multicall_kwargs(v4_c1_ok=True)
+    blk1["v3_liq_100"] = base_v3_liq
+    blk1["v4_liq"] = v4_c1_liq
+    blk1["ekubo_liq"] = ekubo_liq
+
+    # Block 2: minor move INSIDE cached bracket (1556 -> 1560, still < 1565!).
+    blk2 = dict(blk1)
+    blk2["v3_tick_100"] = 1_560
+    blk2["v3_sqrt_100"] = uniswap_tick_to_sqrt_price_x96(1_560) + 10**23
+
+    # Block 3: tick jump PAST cached nearest tick 1565 (1560 -> 1566), triggering bracket exit!
+    blk3 = dict(blk1)
+    blk3["v3_tick_100"] = 1_566
+    blk3["v3_sqrt_100"] = uniswap_tick_to_sqrt_price_x96(1_566) + 10**23
+    blk3["v3_liq_100"] = v3_post_1565_liq
+
+    # Block 4: stays at 1566; triggers periodic refresh at blocks_observed == 3 (% 3 == 0).
+    blk4 = dict(blk3)
+
+    v3_500_liq = blk1["v3_liq_500"]
+    v4_e8_liq = blk1["v4_2_liq"]
+    ticks_common: dict[str, dict[int, tuple[int, int]]] = {
+        "univ3_100": {
+            1_565: (v3_step_add, v3_step_add),
+            1_572: (v3_post_1565_liq, -v3_post_1565_liq),
+            1_580: (base_v3_liq, 0),
+        },
+        "univ3_500": {
+            1_560: (v3_500_liq, -v3_500_liq),
+        },
+        "univ4_eth_reth_c1acf514": {
+            -1_435: (v4_c1_liq, v4_c1_liq),
+        },
+        "univ4_eth_reth_e8cd99d0": {
+            -3_570: (v4_e8_liq, v4_e8_liq),
+        },
+        EKUBO_ETH_RETH_VENUE: {
+            -154_000: (ekubo_liq, ekubo_liq),
+        },
+    }
+    ticks_after_jump = dict(ticks_common)
+    ticks_after_jump["univ3_100"] = {
+        1_565: (v3_step_add, v3_step_add),
+        1_572: (v3_post_1565_liq, -v3_post_1565_liq),
+        1_580: (base_v3_liq, 0),
+    }
+
+    multicall_over = {
+        b1 - 1: blk1,
+        b2 - 1: blk2,
+        b3 - 1: blk3,
+        b4 - 1: blk4,
+    }
+    ticks_by_block = {
+        b1 - 1: ticks_common,
+        b2 - 1: ticks_common,
+        b3 - 1: ticks_after_jump,
+        b4 - 1: ticks_after_jump,
+    }
+    return multicall_over, ticks_by_block
+
+
+def test_bitmap_config_and_cli_fail_closed_validation(tmp_path: Path) -> None:
+    """RethShadowConfig, CLI parser, and run_live_shadow fail closed on invalid bitmap options."""
+    cfg = RethShadowConfig()
+    assert cfg.bitmap_refresh_blocks == DEFAULT_BITMAP_REFRESH_BLOCKS == 0
+    assert cfg.bitmap_words_per_venue == DEFAULT_BITMAP_WORDS_PER_VENUE == 2
+    assert cfg.bitmap_max_ticks_per_venue == DEFAULT_BITMAP_MAX_TICKS_PER_VENUE == 8
+    assert cfg.bitmap_ekubo_steps == DEFAULT_BITMAP_EKUBO_STEPS == 8
+    assert cfg.bitmap_enabled is False
+    assert cfg.to_dict()["bitmap_refresh_blocks"] == 0
+    assert cfg.to_dict()["execution_eligible"] is False
+    assert cfg.to_dict()["release_permitted"] is False
+
+    enabled = RethShadowConfig.from_flags(
+        use_rust_kernel=False,
+        enable_split_routing=True,
+        bitmap_refresh_blocks=3,
+        bitmap_words_per_venue=4,
+        bitmap_max_ticks_per_venue=16,
+        bitmap_ekubo_steps=16,
+    )
+    assert enabled.bitmap_enabled is True
+    assert enabled.bitmap_refresh_blocks == 3
+    assert enabled.bitmap_words_per_venue == 4
+    assert enabled.bitmap_max_ticks_per_venue == 16
+    assert enabled.bitmap_ekubo_steps == 16
+
+    # Reject bools, floats, negatives, and out-of-range ints on RethShadowConfig.
+    bad_type_cases: tuple[dict[str, Any], ...] = (
+        {"bitmap_refresh_blocks": True},
+        {"bitmap_refresh_blocks": 3.0},
+        {"bitmap_words_per_venue": True},
+        {"bitmap_words_per_venue": 2.0},
+        {"bitmap_max_ticks_per_venue": False},
+        {"bitmap_ekubo_steps": 8.0},
+    )
+    for bad_type_kwargs in bad_type_cases:
+        with pytest.raises(TypeError):
+            RethShadowConfig(**bad_type_kwargs)
+
+    bad_range_cases: tuple[dict[str, Any], ...] = (
+        {"bitmap_refresh_blocks": -1},
+        {"bitmap_words_per_venue": 0},
+        {"bitmap_words_per_venue": 5},
+        {"bitmap_max_ticks_per_venue": 0},
+        {"bitmap_max_ticks_per_venue": 17},
+        {"bitmap_ekubo_steps": 0},
+        {"bitmap_ekubo_steps": 17},
+    )
+    for bad_range_kwargs in bad_range_cases:
+        with pytest.raises(ValueError):
+            RethShadowConfig(**bad_range_kwargs)
+
+    # CLI parser: defaults and strict base-10 digit parsing (SystemExit(2) on bad values).
+    parser = build_arg_parser()
+    base = ["--panel", "p.json", "--out-dir", "out"]
+    defaults = parser.parse_args(base)
+    assert defaults.bitmap_refresh_blocks == 0
+    assert defaults.bitmap_words_per_venue == 2
+    assert defaults.bitmap_max_ticks_per_venue == 8
+    assert defaults.bitmap_ekubo_steps == 8
+    parsed = parser.parse_args(
+        [
+            *base,
+            "--bitmap-refresh-blocks",
+            "3",
+            "--bitmap-words-per-venue",
+            "4",
+            "--bitmap-max-ticks-per-venue",
+            "12",
+            "--bitmap-ekubo-steps",
+            "6",
+        ]
+    )
+    assert parsed.bitmap_refresh_blocks == 3
+    assert parsed.bitmap_words_per_venue == 4
+    assert parsed.bitmap_max_ticks_per_venue == 12
+    assert parsed.bitmap_ekubo_steps == 6
+
+    for flag, bad_values in (
+        ("--bitmap-refresh-blocks", ("-1", "1e2", "3.0", "+3", "1_0", " 1", "", "true")),
+        ("--bitmap-words-per-venue", ("0", "5", "-1", "2.0", "+2", "true")),
+        ("--bitmap-max-ticks-per-venue", ("0", "17", "-1", "8.0", "1_2", "false")),
+        ("--bitmap-ekubo-steps", ("0", "17", "-2", "4.5", "+4", "")),
+    ):
+        for bad in bad_values:
+            with pytest.raises(SystemExit) as exc_info:
+                parser.parse_args([*base, flag, bad])
+            assert exc_info.value.code == 2
+
+    # run_live_shadow refuses invalid bitmap args and non-canonical v4_orientation before any RPC.
+    panel_path = _write_panel(tmp_path)
+    node = FakeLiveNode(out_dir=tmp_path / "unused", heads=[_header(1, FEE_HIGH)], max_requests=10)
+    bad_dir = tmp_path / "bad_bitmap_v4_orient"
+    rc = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(bad_dir),
+            "--rpc-url",
+            RPC_URL,
+            "--v4-orientation",
+            "reth_weth",
+            "--bitmap-refresh-blocks",
+            "3",
+        ],
+        http_post=node,
+        clock=lambda: 1_798_044_443_000,
+    )
+    assert rc == 2
+    assert not bad_dir.exists()
+    assert node.calls == []
+
+    # Mutually exclusive tick_probe_plan and exact_tick_plan in build_block_subcalls / parse.
+    adj = build_adjacent_tick_probe_plan({"univ3_100": 1_556}, steps_per_venue=1)
+    exact = build_exact_tick_liquidity_plan({"univ3_100": (1_565,)})
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        build_block_subcalls(tick_probe_plan=adj, exact_tick_plan=exact)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        parse_multicall_state(
+            100, _build_multicall_returns(100), tick_probe_plan=adj, exact_tick_plan=exact
+        )
+
+
+def test_bitmap_venue_bracket_and_cache_lifecycle() -> None:
+    """Bracket math detects both ahead and behind tick-boundary exits in both orientations."""
+    # Upward venue (univ3_100, spacing=1, active=1556, start=1557 in word 6, bit 21):
+    # bit 15 (tick 1551) set behind, bit 29 (tick 1565) set ahead.
+    word_up = (1 << 15) | (1 << 29)
+    disc_up = VenueBitmapDiscovery(
+        venue="univ3_100",
+        protocol="univ3",
+        orientation="reth_weth",
+        tick_spacing=1,
+        active_tick=1_556,
+        word_positions=(6, 7),
+        bitmap_words=(word_up, 0),
+        total_initialized_ticks_in_window=1,
+        initialized_ticks=(1_565,),
+        window_start_tick=1_557,
+        window_end_tick=2_047,
+        complete=True,
+        status="ok",
+    )
+    br_up = build_bitmap_venue_bracket(disc_up)
+    assert br_up is not None
+    assert br_up.contains(1_556) is True
+    assert br_up.contains(1_564) is True  # _active_bound=1565 -> exact!
+    assert br_up.contains(1_565) is False  # crossed past 1565 -> exit!
+    assert br_up.contains(1_551) is True  # _active_bound=1552, no set bit in 1552..1564!
+    assert br_up.contains(1_550) is False  # _active_bound=1551, missed behind bit 1551 -> exit!
+    assert br_up.contains(True) is False
+
+    # Downward venue (univ4 c1acf514, spacing=205, active=-1321, compressed=-7, word=-1, bit=249):
+    # bit 249 (tick -1435) set ahead, bit 251 (compressed -5, tick -1025) set behind.
+    word_down = (1 << 249) | (1 << 251)
+    disc_down = VenueBitmapDiscovery(
+        venue="univ4_eth_reth_c1acf514",
+        protocol="univ4",
+        orientation="eth_reth",
+        tick_spacing=205,
+        active_tick=-1_321,
+        word_positions=(-1, -2),
+        bitmap_words=(word_down, 0),
+        total_initialized_ticks_in_window=1,
+        initialized_ticks=(-1_435,),
+        window_start_tick=-1_435,
+        window_end_tick=-104_960,
+        complete=True,
+        status="ok",
+    )
+    br_down = build_bitmap_venue_bracket(disc_down)
+    assert br_down is not None
+    assert br_down.contains(-1_321) is True
+    assert br_down.contains(-1_435) is True  # compressed=-7 -> exact!
+    assert br_down.contains(-1_436) is False  # compressed=-8, crossed past -1435 -> exit!
+    assert br_down.contains(-1_230) is True  # compressed=-6, below behind bit -5 -> exact!
+    assert br_down.contains(-1_025) is False  # compressed=-5, missed behind bit -1025 -> exit!
+
+    cache = BitmapTickCache()
+    assert cache.scheduled_refresh_reason(0, 3) == "initial"
+    cache.last_bitmap_refresh_block = 100
+    assert cache.scheduled_refresh_reason(1, 3) is None
+    assert cache.scheduled_refresh_reason(2, 3) is None
+    assert cache.scheduled_refresh_reason(3, 3) == "periodic"
+
+
+def test_run_live_shadow_bitmap_refresh_cache_hit_bracket_exit_and_budget_cap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Multi-block live shadow run with --bitmap-refresh-blocks 3 (0 extra RPC on cache hit)."""
+    panel_path = _write_panel(tmp_path)
+    b1, b2, b3, b4 = 26_694_373, 26_694_374, 26_694_375, 26_694_376
+    multicall_over, ticks_by_block = _bitmap_mega_burn_scenario()
+
+    # Baseline comparison: blind +/-3 adjacent ticks on Block 1 CANNOT rescue 20 rETH!
+    out_blind = tmp_path / "shadow_blind_adj"
+    node_blind = FakeLiveNode(
+        out_blind,
+        heads=[_header(b1, SPLIT_BASE_FEE)],
+        multicall_over={b1 - 1: multicall_over[b1 - 1]},
+        tick_liquidity_by_block={b1 - 1: ticks_by_block[b1 - 1]},
+        max_requests=20,
+    )
+    rc_blind = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(out_blind),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "1",
+            "--max-requests",
+            "20",
+            "--min-interval-ms",
+            "0",
+            "--adjacent-tick-steps",
+            "3",
+        ],
+        http_post=node_blind,
+        clock=lambda: 1_798_044_443_000,
+    )
+    assert rc_blind == 0
+    capsys.readouterr()
+    blind_disk = strict_json_loads((out_blind / REPORT_NAME).read_bytes())
+    assert isinstance(blind_disk, dict)
+    assert blind_disk["summary"]["bitmap_refresh_blocks"] == 0
+    assert blind_disk["summary"]["bitmap_refresh_count"] == 0
+    assert blind_disk["summary"]["bitmap_cached_hit_blocks"] == 0
+    assert blind_disk["summary"]["bitmap_initialized_ticks_discovered"] == 0
+    assert blind_disk["summary"]["bitmap_liquidity_cliffs"] == {}
+    assert blind_disk["blocks"][0]["split_routing_ladder"][-1]["feasible"] is False
+    assert blind_disk["summary"]["split_rescued_unfillable_count"] == 0
+
+    # Bitmap-wired 4-block run with --bitmap-refresh-blocks 3 (alongside --read-adjacent-ticks):
+    # - Block 1: initial refresh (Pass 1 base + Pass 2 bitmap + Pass 3 exact) = 6 RPCs
+    # - Block 2: CACHE HIT with 0 extra RPCs (poll + 1 piggybacked eth_call + logs = 3 RPCs -> 9)
+    # - Block 3: tick jump 1560->1566 exits cached bracket -> bracket_exit refresh (+5 -> 14)
+    # - Block 4: blocks_observed == 3 (% 3 == 0) -> automatic periodic refresh (+5 -> 19)
+    out_bm = tmp_path / "shadow_bitmap_4blocks"
+    node_bm = FakeLiveNode(
+        out_bm,
+        heads=[
+            _header(b1, SPLIT_BASE_FEE),
+            _header(b2, SPLIT_BASE_FEE),
+            _header(b3, SPLIT_BASE_FEE),
+            _header(b4, SPLIT_BASE_FEE),
+        ],
+        multicall_over=multicall_over,
+        tick_liquidity_by_block=ticks_by_block,
+        max_requests=30,
+    )
+    rc_bm = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(out_bm),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "4",
+            "--max-requests",
+            "30",
+            "--min-interval-ms",
+            "0",
+            "--read-adjacent-ticks",
+            "--bitmap-refresh-blocks",
+            "3",
+            "--bitmap-words-per-venue",
+            "2",
+            "--bitmap-max-ticks-per-venue",
+            "8",
+            "--bitmap-ekubo-steps",
+            "8",
+        ],
+        http_post=node_bm,
+        clock=lambda: 1_798_044_443_000,
+    )
+    assert rc_bm == 0
+    cli_final = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    bm_disk = strict_json_loads((out_bm / REPORT_NAME).read_bytes())
+    assert isinstance(bm_disk, dict)
+    assert bm_disk["fault"] is None
+    assert bm_disk["stop_reason"] == "max_blocks_reached"
+    assert bm_disk["execution_eligible"] is False
+    assert bm_disk["release_permitted"] is False
+    # Exact RPC budget proof:
+    # 1 chainId + B1(1 poll + 3 eth_call + 1 logs) + B2(1 poll + 1 eth_call + 1 logs)
+    # + B3(1 poll + 3 eth_call + 1 logs) + B4(1 poll + 3 eth_call + 1 logs) = 19 RPCs!
+    assert bm_disk["requests_used"] == 19
+    assert [m for m, _ in node_bm.calls].count("eth_call") == 10
+    # Pass 1 on scheduled refresh Block 1 sent ONLY the 18 base subcalls (superseding blind +/-3!).
+    assert node_bm.multicall_subcall_counts[0] == TOTAL_SUBCALLS
+    # Block 1 Pass 2 = 1 guard + 4 * 2 words = 9 subcalls; Pass 3 = 1 guard + 6 + 1 Ekubo = 8.
+    assert node_bm.multicall_subcall_counts[1] == 9
+    assert node_bm.multicall_subcall_counts[2] == 8
+    # Block 2 piggybacked Pass 1 = 18 base + 6 exact + 1 Ekubo = 25 subcalls in ONE eth_call!
+    assert node_bm.multicall_subcall_counts[3] == TOTAL_SUBCALLS + 7
+    # Block 4 scheduled periodic refresh Pass 1 also sent ONLY the 18 base subcalls.
+    assert node_bm.multicall_subcall_counts[7] == TOTAL_SUBCALLS
+
+    blk1, blk2, blk3, blk4 = bm_disk["blocks"]
+    # Block 1: initial refresh discovers deep tick 1565 + cliffs -1435/-3570, rescues 20 rETH!
+    assert blk1["bitmap_refresh_count"] == 1
+    assert blk1["bitmap_cached_hit_blocks"] == 0
+    assert blk1["bitmap_refresh_reason"] == "initial"
+    assert blk1["bitmap_extra_rpc_calls"] == 2
+    assert blk1["bitmap_initialized_ticks_discovered"] == 6
+    assert blk1["bitmap_initialized_ticks_by_venue"]["univ3_100"] == [1_565, 1_572, 1_580]
+    assert blk1["bitmap_liquidity_cliffs"]["univ4_eth_reth_c1acf514"] == -1_435
+    assert blk1["bitmap_liquidity_cliffs"]["univ4_eth_reth_e8cd99d0"] == -3_570
+    assert blk1["bitmap_liquidity_cliffs"]["univ3_100"] == 1_572
+    assert blk1["split_routing_ladder"][-1]["total_reth_out_wei"] == str(20 * 10**18)
+    assert blk1["split_routing_ladder"][-1]["feasible"] is True
+    assert blk1["split_routing_ladder"][-1]["is_split"] is True
+    assert blk1["split_routing_ladder"][-1]["best_single_venue"] is None
+    assert blk1["split_rescued_unfillable_count"] >= 1
+    _assert_bitmap_telemetry_is_pure_int(blk1)
+
+    # Block 2: CACHE HIT with ZERO extra RPC calls, piggybacked exact ticks still rescue 20 rETH!
+    assert blk2["bitmap_refresh_count"] == 0
+    assert blk2["bitmap_cached_hit_blocks"] == 1
+    assert blk2["bitmap_refresh_reason"] is None
+    assert blk2["bitmap_extra_rpc_calls"] == 0
+    assert blk2["bitmap_initialized_ticks_discovered"] == 6
+    assert blk2["bitmap_liquidity_cliffs"]["univ4_eth_reth_c1acf514"] == -1_435
+    assert blk2["bitmap_liquidity_cliffs"]["univ4_eth_reth_e8cd99d0"] == -3_570
+    assert blk2["split_routing_ladder"][-1]["feasible"] is True
+    assert blk2["split_rescued_unfillable_count"] >= 1
+    _assert_bitmap_telemetry_is_pure_int(blk2)
+
+    # Block 3: tick jumped past cached boundary 1565 -> automatic bracket_exit refresh!
+    assert blk3["bitmap_refresh_count"] == 1
+    assert blk3["bitmap_cached_hit_blocks"] == 0
+    assert blk3["bitmap_refresh_reason"] == "bracket_exit"
+    assert blk3["bitmap_extra_rpc_calls"] == 2
+    assert blk3["bitmap_initialized_ticks_by_venue"]["univ3_100"] == [1_572, 1_580]
+    assert blk3["bitmap_initialized_ticks_discovered"] == 5
+    assert blk3["bitmap_liquidity_cliffs"]["univ4_eth_reth_c1acf514"] == -1_435
+    _assert_bitmap_telemetry_is_pure_int(blk3)
+
+    # Block 4: periodic refresh at blocks_observed == 3 (% 3 == 0).
+    assert blk4["bitmap_refresh_count"] == 1
+    assert blk4["bitmap_cached_hit_blocks"] == 0
+    assert blk4["bitmap_refresh_reason"] == "periodic"
+    assert blk4["bitmap_extra_rpc_calls"] == 2
+    _assert_bitmap_telemetry_is_pure_int(blk4)
+
+    summary = bm_disk["summary"]
+    assert summary["bitmap_refresh_blocks"] == 3
+    assert summary["bitmap_refresh_count"] == 3
+    assert summary["bitmap_cached_hit_blocks"] == 1
+    assert summary["bitmap_extra_rpc_calls"] == 6
+    assert summary["bitmap_initialized_ticks_discovered"] == 5
+    assert summary["bitmap_liquidity_cliffs"]["univ4_eth_reth_c1acf514"] == -1_435
+    assert summary["bitmap_liquidity_cliffs"]["univ4_eth_reth_e8cd99d0"] == -3_570
+    assert summary["split_rescued_unfillable_count"] >= 2
+    _assert_bitmap_telemetry_is_pure_int(summary)
+
+    # CLI final JSON carries all pure-integer bitmap telemetry and shadow safety flags.
+    assert cli_final["bitmap_refresh_blocks"] == 3
+    assert cli_final["bitmap_refresh_count"] == 3
+    assert cli_final["bitmap_cached_hit_blocks"] == 1
+    assert cli_final["bitmap_initialized_ticks_discovered"] == 5
+    assert cli_final["bitmap_liquidity_cliffs"]["univ4_eth_reth_c1acf514"] == -1_435
+    assert cli_final["bitmap_liquidity_cliffs"]["univ4_eth_reth_e8cd99d0"] == -3_570
+    assert cli_final["split_rescued_unfillable_count"] >= 2
+    assert cli_final["execution_eligible"] is False
+    assert cli_final["release_permitted"] is False
+    _assert_bitmap_telemetry_is_pure_int(cli_final)
+
+    body = {k: v for k, v in bm_disk.items() if k != "report_sha256"}
+    assert bm_disk["report_sha256"] == sha256_hex(canonical_json(body))
+
+    # Fail-closed RpcBudget test: max_requests=12 completes Block 1 (6) + Block 2 cache hit (9),
+    # polls Block 3 (10) + Pass 1 (11), detects bracket exit (needs 3 more, only 1 left), and
+    # stops cleanly before Pass 2 without ever exceeding cap!
+    out_cap = tmp_path / "shadow_bitmap_budget_cap"
+    node_cap = FakeLiveNode(
+        out_cap,
+        heads=[
+            _header(b1, SPLIT_BASE_FEE),
+            _header(b2, SPLIT_BASE_FEE),
+            _header(b3, SPLIT_BASE_FEE),
+        ],
+        multicall_over=multicall_over,
+        tick_liquidity_by_block=ticks_by_block,
+        max_requests=12,
+    )
+    rc_cap = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(out_cap),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "12",
+            "--min-interval-ms",
+            "0",
+            "--bitmap-refresh-blocks",
+            "3",
+        ],
+        http_post=node_cap,
+        clock=lambda: 1_798_044_443_000,
+    )
+    assert rc_cap == 0
+    capsys.readouterr()
+    cap_disk = strict_json_loads((out_cap / REPORT_NAME).read_bytes())
+    assert isinstance(cap_disk, dict)
+    assert cap_disk["fault"] is None
+    assert cap_disk["stop_reason"] == "budget_exhausted_before_bitmap_refresh"
+    assert cap_disk["requests_used"] == 11
+    assert cap_disk["requests_used"] <= 12
+    assert cap_disk["summary"]["blocks_observed"] == 2
+    assert cap_disk["summary"]["bitmap_refresh_count"] == 1
+    assert cap_disk["summary"]["bitmap_cached_hit_blocks"] == 1
+
+
+def test_run_live_shadow_bitmap_real_rust_bridge_parity_and_primary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real compiled FastpathBridge parity & primary on bitmap-discovered multi-tick ladders."""
+    bridge = _try_split_bridge(require_reth_burn=True)
+    if bridge is None:
+        pytest.skip("liboasis_core with split + reth-burn exports not built")
+    panel_path = _write_panel(tmp_path)
+    b1, b2, b3 = 26_694_373, 26_694_374, 26_694_375
+    multicall_over, ticks_by_block = _bitmap_mega_burn_scenario()
+
+    def _run_mode(name: str, mode: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        out_dir = tmp_path / name
+        node = FakeLiveNode(
+            out_dir,
+            heads=[
+                _header(b1, SPLIT_BASE_FEE),
+                _header(b2, SPLIT_BASE_FEE),
+                _header(b3, SPLIT_BASE_FEE),
+            ],
+            multicall_over=multicall_over,
+            tick_liquidity_by_block=ticks_by_block,
+            max_requests=25,
+        )
+        rc = main(
+            [
+                "--panel",
+                str(panel_path),
+                "--out-dir",
+                str(out_dir),
+                "--rpc-url",
+                RPC_URL,
+                "--max-blocks",
+                "3",
+                "--max-requests",
+                "25",
+                "--min-interval-ms",
+                "0",
+                "--use-rust-kernel",
+                "--rust-split-mode",
+                mode,
+                "--bitmap-refresh-blocks",
+                "3",
+                "--bitmap-words-per-venue",
+                "2",
+                "--bitmap-max-ticks-per-venue",
+                "8",
+                "--bitmap-ekubo-steps",
+                "8",
+            ],
+            http_post=node,
+            clock=lambda: 1_798_044_443_000,
+            rust_bridge=bridge,
+        )
+        assert rc == 0
+        final = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        on_disk = strict_json_loads((out_dir / REPORT_NAME).read_bytes())
+        assert isinstance(on_disk, dict)
+        assert on_disk["fault"] is None
+        assert on_disk["requests_used"] == 14
+        assert on_disk["execution_eligible"] is False
+        assert on_disk["release_permitted"] is False
+        return on_disk, final
+
+    parity, parity_final = _run_mode("bitmap_rust_parity", "parity")
+    p_sum = parity["summary"]
+    assert p_sum["rust_split_mode"] == "parity"
+    assert p_sum["rust_split_evaluated_count"] == 15
+    assert p_sum["rust_split_parity_mismatches"] == 0
+    assert type(p_sum["rust_split_speedup_bps"]) is int and p_sum["rust_split_speedup_bps"] > 0
+    assert p_sum["bitmap_refresh_count"] == 2
+    assert p_sum["bitmap_cached_hit_blocks"] == 1
+    assert p_sum["split_rescued_unfillable_count"] >= 2
+    _assert_split_telemetry_is_pure_int(p_sum)
+    _assert_bitmap_telemetry_is_pure_int(p_sum)
+    assert parity_final["rust_split_parity_mismatches"] == 0
+    assert parity_final["rust_split_evaluated_count"] == 15
+    assert type(parity_final["rust_split_speedup_bps"]) is int
+    assert parity_final["bitmap_cached_hit_blocks"] == 1
+    assert parity_final["execution_eligible"] is False
+    assert parity_final["release_permitted"] is False
+
+    # 20 rETH is feasible on Block 1 (initial refresh) AND Block 2 (0-extra-RPC cache hit)!
+    for blk in parity["blocks"][:2]:
+        mega = blk["split_routing_ladder"][-1]
+        assert mega["total_reth_out_wei"] == str(20 * 10**18)
+        assert mega["feasible"] is True
+        assert mega["is_split"] is True
+        assert mega["best_single_venue"] is None
+        assert blk["rust_split_parity_mismatches"] == 0
+
+    primary, primary_final = _run_mode("bitmap_rust_primary", "primary")
+    pr_sum = primary["summary"]
+    assert pr_sum["rust_split_mode"] == "primary"
+    assert pr_sum["rust_split_evaluated_count"] == 15
+    assert pr_sum["rust_split_parity_mismatches"] == 0
+    assert pr_sum["bitmap_refresh_count"] == 2
+    assert pr_sum["bitmap_cached_hit_blocks"] == 1
+    assert pr_sum["split_rescued_unfillable_count"] == p_sum["split_rescued_unfillable_count"]
+    assert pr_sum["bitmap_liquidity_cliffs"] == p_sum["bitmap_liquidity_cliffs"]
+    _assert_split_telemetry_is_pure_int(pr_sum)
+    _assert_bitmap_telemetry_is_pure_int(pr_sum)
+    assert primary_final["rust_split_mode"] == "primary"
+    assert (
+        primary_final["split_rescued_unfillable_count"] == p_sum["split_rescued_unfillable_count"]
+    )
+
+    # Byte-for-byte identical split ladders between Python (parity) & Rust (primary) across blocks!
+    for blk_pr, blk_pa in zip(primary["blocks"], parity["blocks"], strict=True):
+        assert blk_pr["split_routing_ladder"] == blk_pa["split_routing_ladder"]
+        assert blk_pr["split_rescued_unfillable_count"] == blk_pa["split_rescued_unfillable_count"]
+        assert blk_pr["bitmap_liquidity_cliffs"] == blk_pa["bitmap_liquidity_cliffs"]
+        assert (
+            blk_pr["split_routing_ladder"][-1]["feasible"] is True or blk_pr is primary["blocks"][2]
+        )

@@ -62,6 +62,14 @@ from oasis_agent.fastpath.cl_depth_quote import (
     build_venue_size_ladder,
 )
 from oasis_agent.fastpath.cl_multitick_router import TickLiquidityDelta
+from oasis_agent.fastpath.cl_tick_bitmap import (
+    ExactTickLiquidityDecode,
+    ExactTickLiquidityPlan,
+    build_bitmap_word_plan,
+    build_exact_tick_liquidity_plan,
+    decode_exact_tick_liquidity_with_profiles,
+    extract_tick_bitmap_discovery,
+)
 from oasis_agent.fastpath.cl_tick_probe import (
     DEFAULT_ADJACENT_TICK_STEPS,
     MAX_ADJACENT_TICK_STEPS,
@@ -87,14 +95,28 @@ from oasis_agent.fastpath.inventory_regime import (
     InventoryRiskPolicy,
 )
 from oasis_agent.fastpath.reth_shadow_monitor import (
+    BITMAP_REFRESH_REASON_BRACKET_EXIT,
+    BITMAP_REFRESH_REASON_STALE_CACHE,
+    BITMAP_REFRESH_RPC_CALLS,
+    DEFAULT_BITMAP_EKUBO_STEPS,
+    DEFAULT_BITMAP_MAX_TICKS_PER_VENUE,
+    DEFAULT_BITMAP_REFRESH_BLOCKS,
+    DEFAULT_BITMAP_WORDS_PER_VENUE,
     DEFAULT_MAX_INVENTORY_ETH_WEI,
     DEFAULT_REBALANCE_GAS,
     DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS,
     DEFAULT_SMALL_BURN_THRESHOLD_RETH_WEI,
+    MAX_BITMAP_EKUBO_STEPS,
+    MAX_BITMAP_MAX_TICKS_PER_VENUE,
+    MAX_BITMAP_WORDS_PER_VENUE,
+    MIN_BITMAP_EKUBO_STEPS,
+    MIN_BITMAP_MAX_TICKS_PER_VENUE,
+    MIN_BITMAP_WORDS_PER_VENUE,
     RUST_SPLIT_MODE_OFF,
     RUST_SPLIT_MODES,
     SHADOW_REPORT_SCHEMA,
     TRACKED_BURNER_ADDRESS,
+    BitmapTickCache,
     BlockObservation,
     BlockShadowEvaluation,
     ClSplitKernelBridge,
@@ -102,6 +124,8 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
     RethBurnKernelBridge,
     RethShadowConfig,
     VirtualInventoryLedger,
+    bitmap_liquidity_cliffs,
+    bitmap_verified_ticks,
     build_shadow_report,
     evaluate_live_block,
     preflight_rust_split_bridge,
@@ -340,14 +364,17 @@ def build_block_subcalls(
     v4_pools: Sequence[tuple[str, str]] = UNIV4_POOLS,
     ekubo_pools: Sequence[tuple[str, str, int]] = EKUBO_POOLS,
     tick_probe_plan: AdjacentTickProbePlan | None = None,
+    exact_tick_plan: ExactTickLiquidityPlan | None = None,
 ) -> list[tuple[str, bool, bytes]]:
     """Ordered ``(target, allowFailure, calldata)`` subcalls for one live block snapshot.
 
     Mandatory reads (Multicall3 block number, rETH exchange rate & total collateral, and both
     UniV3 rETH/WETH pools) set ``allowFailure=False``. Uniswap v4 StateView subcalls, Ekubo
-    Core ``sload(bytes32)`` subcalls, and optional adjacent-tick probe subcalls set
-    ``allowFailure=True`` so an uninitialized or mismatched pool/tick never faults the block.
+    Core ``sload(bytes32)`` subcalls, and optional adjacent-tick or exact-bitmap tick subcalls
+    set ``allowFailure=True`` so an uninitialized or mismatched pool/tick never faults the block.
     """
+    if tick_probe_plan is not None and exact_tick_plan is not None:
+        raise ValueError("tick_probe_plan and exact_tick_plan are mutually exclusive")
     calls: list[tuple[str, bool, bytes]] = [
         (MULTICALL3, False, SEL_GET_BLOCK_NUMBER),
         (RETH_TOKEN, False, SEL_GET_EXCHANGE_RATE),
@@ -367,6 +394,8 @@ def build_block_subcalls(
         calls.append((EKUBO_CORE, True, encode_ekubo_sload_calldata(pool_id)))
     if tick_probe_plan is not None:
         calls.extend(tick_probe_plan.subcalls)
+    elif exact_tick_plan is not None:
+        calls.extend(exact_tick_plan.subcalls)
     return calls
 
 
@@ -559,12 +588,20 @@ def parse_multicall_state(
     ekubo_pools: Sequence[tuple[str, str, int]] = EKUBO_POOLS,
     probe_size_reth_wei: int = DEFAULT_PROBE_SIZE_RETH_WEI,
     tick_probe_plan: AdjacentTickProbePlan | None = None,
+    exact_tick_plan: ExactTickLiquidityPlan | None = None,
 ) -> dict[str, Any]:
     """Validate Multicall3 ``aggregate3`` returns and derive best DEX effective cost."""
+    if tick_probe_plan is not None and exact_tick_plan is not None:
+        raise ValueError("tick_probe_plan and exact_tick_plan are mutually exclusive")
     mandatory_count = HEADER_SUBCALLS + UNIV3_POOL_SUBCALLS * len(UNIV3_POOLS)
     v4_count = UNIV4_POOL_SUBCALLS * len(v4_pools)
     base_total = mandatory_count + v4_count + EKUBO_POOL_SUBCALLS * len(ekubo_pools)
-    extra_tick_count = 0 if tick_probe_plan is None else len(tick_probe_plan.subcalls)
+    if exact_tick_plan is not None:
+        extra_tick_count = len(exact_tick_plan.subcalls)
+    elif tick_probe_plan is not None:
+        extra_tick_count = len(tick_probe_plan.subcalls)
+    else:
+        extra_tick_count = 0
     expected_total = base_total + extra_tick_count
     if len(results) != expected_total:
         _malformed(f"expected {expected_total} subcall results, got {len(results)}")
@@ -667,11 +704,21 @@ def parse_multicall_state(
     usable_depth_pools = [p for p in pools if p.get("usable", False) and p.get("tick_spacing")]
     ladder = build_venue_size_ladder(usable_depth_pools, exchange_rate_wad, ladder_sizes)
     probe_sel = next(entry for entry in ladder if entry.reth_out_wei == probe_size_reth_wei)
-    tick_deltas_by_venue: dict[str, tuple[TickLiquidityDelta, ...]] = (
-        decode_adjacent_tick_probe_results(tick_probe_plan, results[base_total:], pools)
-        if tick_probe_plan is not None
-        else {}
-    )
+    exact_tick_decode: ExactTickLiquidityDecode | None = None
+    if exact_tick_plan is not None:
+        live_pools_map = {pool["venue"]: pool for pool in pools}
+        exact_tick_decode = decode_exact_tick_liquidity_with_profiles(
+            exact_tick_plan, results[base_total:], live_pools=live_pools_map
+        )
+        tick_deltas_by_venue: dict[str, tuple[TickLiquidityDelta, ...]] = (
+            exact_tick_decode.tick_deltas_by_venue
+        )
+    elif tick_probe_plan is not None:
+        tick_deltas_by_venue = decode_adjacent_tick_probe_results(
+            tick_probe_plan, results[base_total:], pools
+        )
+    else:
+        tick_deltas_by_venue = {}
     return {
         "pricing_block_number": expected_block,
         "exchange_rate_wad": exchange_rate_wad,
@@ -695,6 +742,7 @@ def parse_multicall_state(
         ),
         "venue_size_ladder": [entry.to_dict() for entry in ladder],
         "tick_deltas_by_venue": tick_deltas_by_venue,
+        "exact_tick_decode": exact_tick_decode,
         "multitick_depth_loaded_venues": sorted(tick_deltas_by_venue.keys()),
         "multitick_ticks_loaded": sum(len(deltas) for deltas in tick_deltas_by_venue.values()),
     }
@@ -914,6 +962,39 @@ def _write_report(out_dir: Path, report: Mapping[str, Any]) -> None:
     tmp.replace(out_dir / REPORT_NAME)
 
 
+def _run_guarded_multicall(
+    rpc: _ShadowRpc,
+    stage: str,
+    subcalls: Sequence[tuple[str, bool, bytes]],
+    pricing_block: int,
+) -> list[tuple[bool, bytes]]:
+    """Issue one block-pinned Multicall3 batch prefixed with ``getBlockNumber()`` verification."""
+    guarded = [(MULTICALL3, False, SEL_GET_BLOCK_NUMBER), *subcalls]
+    raw = rpc.call(
+        stage,
+        "eth_call",
+        [{"to": MULTICALL3, "data": encode_aggregate3(guarded)}, hex(pricing_block)],
+    )
+    try:
+        decoded = decode_aggregate3_raw(raw, len(guarded))
+    except MalformedResponse as exc:
+        raise ShadowMonitorFault(stage, "MalformedResponse", str(exc)) from exc
+    ok_block, raw_block = decoded[0]
+    if not ok_block:
+        raise ShadowMonitorFault(stage, "SubcallFailed", "getBlockNumber guard subcall failed")
+    try:
+        reported_block = _word_uint(raw_block, "getBlockNumber")
+    except MalformedResponse as exc:
+        raise ShadowMonitorFault(stage, "MalformedResponse", str(exc)) from exc
+    if reported_block != pricing_block:
+        raise ShadowMonitorFault(
+            stage,
+            "BlockNumberMismatch",
+            f"eth_call at {pricing_block} reported {reported_block}",
+        )
+    return decoded[1:]
+
+
 def run_live_shadow(
     panel_path: Path,
     out_dir: Path,
@@ -942,6 +1023,10 @@ def run_live_shadow(
     split_extra_leg_gas: int = DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS,
     rust_split_mode: str | None = None,
     rust_split_bridge: ClSplitKernelBridge | None = None,
+    bitmap_refresh_blocks: int = DEFAULT_BITMAP_REFRESH_BLOCKS,
+    bitmap_words_per_venue: int = DEFAULT_BITMAP_WORDS_PER_VENUE,
+    bitmap_max_ticks_per_venue: int = DEFAULT_BITMAP_MAX_TICKS_PER_VENUE,
+    bitmap_ekubo_steps: int = DEFAULT_BITMAP_EKUBO_STEPS,
     initial_ledger: VirtualInventoryLedger | None = None,
     policy: InventoryRiskPolicy | None = None,
     http_post: HttpPost | None = None,
@@ -1000,7 +1085,13 @@ def run_live_shadow(
         enable_split_routing=enable_split_routing,
         split_extra_leg_gas=split_extra_leg_gas,
         rust_split_mode=rust_split_mode,
+        bitmap_refresh_blocks=bitmap_refresh_blocks,
+        bitmap_words_per_venue=bitmap_words_per_venue,
+        bitmap_max_ticks_per_venue=bitmap_max_ticks_per_venue,
+        bitmap_ekubo_steps=bitmap_ekubo_steps,
     )
+    if shadow_config.bitmap_enabled and v4_orientation != "eth_reth":
+        raise ValueError("bitmap discovery requires v4_orientation='eth_reth'")
     checked_bribe_quantile = BribeQuantile(bribe_quantile)
 
     eth_price_usd_micros = parse_decimal_units(eth_price_usd, 6, "--eth-price-usd")
@@ -1077,6 +1168,8 @@ def run_live_shadow(
     last_block_number: int | None = None
     last_block_hash: str | None = None
     last_anchor_ticks: dict[str, int] = {}
+    last_ekubo_tick: int | None = None
+    bitmap_cache = BitmapTickCache()
 
     def _assemble_report() -> dict[str, Any]:
         finished_at = now()
@@ -1088,6 +1181,7 @@ def run_live_shadow(
             small_burn_threshold_reth_wei=DEFAULT_SMALL_BURN_THRESHOLD_RETH_WEI,
             split_extra_leg_gas=shadow_config.split_extra_leg_gas,
             rust_split_mode=shadow_config.rust_split_mode,
+            bitmap_refresh_blocks=shadow_config.bitmap_refresh_blocks,
         )
         return build_shadow_report(
             {
@@ -1164,6 +1258,10 @@ def run_live_shadow(
                     "split_extra_leg_gas": shadow_config.split_extra_leg_gas,
                     "rust_split_mode": shadow_config.rust_split_mode,
                     "rust_split_mode_requested": rust_split_mode,
+                    "bitmap_refresh_blocks": shadow_config.bitmap_refresh_blocks,
+                    "bitmap_words_per_venue": shadow_config.bitmap_words_per_venue,
+                    "bitmap_max_ticks_per_venue": shadow_config.bitmap_max_ticks_per_venue,
+                    "bitmap_ekubo_steps": shadow_config.bitmap_ekubo_steps,
                     **(
                         {"rust_kernel_lib_path": str(active_rust_bridge.lib_path)}
                         if isinstance(active_rust_bridge, FastpathBridge)
@@ -1252,7 +1350,17 @@ def run_live_shadow(
                             f"block {block_number} parentHash != previous head hash",
                         )
 
-                if rpc.remaining() < 2:
+                scheduled_bitmap_reason: str | None = (
+                    bitmap_cache.scheduled_refresh_reason(
+                        len(evaluations), shadow_config.bitmap_refresh_blocks
+                    )
+                    if shadow_config.bitmap_enabled
+                    else None
+                )
+                min_block_calls = (
+                    2 + BITMAP_REFRESH_RPC_CALLS if scheduled_bitmap_reason is not None else 2
+                )
+                if rpc.remaining() < min_block_calls:
                     stop_reason = "budget_exhausted_before_block_reads"
                     break
 
@@ -1264,19 +1372,26 @@ def run_live_shadow(
                     if pricing_mode == "pre_state" and block_number >= 1
                     else block_number
                 )
-                tick_probe_plan: AdjacentTickProbePlan | None = (
-                    build_adjacent_tick_probe_plan(
+                tick_probe_plan: AdjacentTickProbePlan | None = None
+                piggyback_exact_plan: ExactTickLiquidityPlan | None = None
+                if shadow_config.bitmap_enabled:
+                    # Exact tickBitmap caching supersedes blind +/-K probes on bitmap blocks.
+                    if scheduled_bitmap_reason is None and bitmap_cache.populated:
+                        piggyback_exact_plan = bitmap_cache.build_piggyback_plan(
+                            ekubo_tick=last_ekubo_tick,
+                            ekubo_steps=shadow_config.bitmap_ekubo_steps,
+                        )
+                elif read_adjacent_ticks:
+                    tick_probe_plan = build_adjacent_tick_probe_plan(
                         last_anchor_ticks or None,
                         steps_per_venue=adjacent_tick_steps,
                         v4_orientation=v4_orientation,
                     )
-                    if read_adjacent_ticks
-                    else None
-                )
                 subcalls = build_block_subcalls(
                     v4_pools=UNIV4_POOLS,
                     ekubo_pools=EKUBO_POOLS,
                     tick_probe_plan=tick_probe_plan,
+                    exact_tick_plan=piggyback_exact_plan,
                 )
                 stage_state = f"block_state:{block_number}"
                 call_raw = rpc.call(
@@ -1294,6 +1409,7 @@ def run_live_shadow(
                         ekubo_pools=EKUBO_POOLS,
                         probe_size_reth_wei=probe_size_reth_wei,
                         tick_probe_plan=tick_probe_plan,
+                        exact_tick_plan=piggyback_exact_plan,
                     )
                 except ShadowMonitorFault as exc:
                     raise ShadowMonitorFault(stage_state, exc.error_type, exc.detail) from exc
@@ -1302,6 +1418,128 @@ def run_live_shadow(
                 live_anchors = extract_anchor_ticks_from_pools(state["pools"])
                 if live_anchors:
                     last_anchor_ticks.update(live_anchors)
+
+                block_tick_deltas: dict[str, tuple[TickLiquidityDelta, ...]] = dict(
+                    state["tick_deltas_by_venue"]
+                )
+                block_bitmap_refresh_count = 0
+                block_bitmap_cached_hit = 0
+                block_bitmap_reason: str | None = None
+                block_bitmap_extra_rpc_calls = 0
+                block_bitmap_ticks_discovered = 0
+                block_bitmap_cliffs: dict[str, int | None] = {}
+                block_bitmap_ticks_by_venue: dict[str, tuple[int, ...]] = {}
+
+                if shadow_config.bitmap_enabled:
+                    live_pools = {pool["venue"]: pool for pool in state["pools"]}
+                    ekubo_pool = live_pools.get(EKUBO_ETH_RETH_VENUE)
+                    live_ekubo_tick: int | None = (
+                        ekubo_pool["tick"]
+                        if ekubo_pool is not None
+                        and ekubo_pool.get("usable") is True
+                        and type(ekubo_pool.get("tick")) is int
+                        else None
+                    )
+                    refresh_reason = scheduled_bitmap_reason
+                    piggyback_decode: ExactTickLiquidityDecode | None = state["exact_tick_decode"]
+                    if refresh_reason is None:
+                        if bitmap_cache.bracket_exits(live_pools):
+                            refresh_reason = BITMAP_REFRESH_REASON_BRACKET_EXIT
+                        elif (
+                            piggyback_decode is None
+                            or bitmap_cache.stale_venues(piggyback_decode)
+                            or (
+                                live_ekubo_tick is not None
+                                and EKUBO_ETH_RETH_VENUE not in piggyback_decode.depth_profiles
+                            )
+                        ):
+                            refresh_reason = BITMAP_REFRESH_REASON_STALE_CACHE
+
+                    if refresh_reason is not None:
+                        try:
+                            bitmap_plan = build_bitmap_word_plan(
+                                live_pools,
+                                words_per_venue=shadow_config.bitmap_words_per_venue,
+                            )
+                        except (TypeError, ValueError) as exc:
+                            raise ShadowMonitorFault(
+                                f"bitmap_words:{block_number}", "MalformedState", str(exc)
+                            ) from exc
+                        needed_for_refresh = (1 if bitmap_plan.subcalls else 0) + 2
+                        if rpc.remaining() < needed_for_refresh:
+                            stop_reason = "budget_exhausted_before_bitmap_refresh"
+                            break
+                        if bitmap_plan.subcalls:
+                            pass2_results = _run_guarded_multicall(
+                                rpc,
+                                f"bitmap_words:{block_number}",
+                                bitmap_plan.subcalls,
+                                pricing_block,
+                            )
+                            block_bitmap_extra_rpc_calls += 1
+                            discovery = extract_tick_bitmap_discovery(
+                                bitmap_plan,
+                                pass2_results,
+                                max_ticks_per_venue=shadow_config.bitmap_max_ticks_per_venue,
+                            )
+                        else:
+                            discovery = {}
+                        brackets, discovered_ticks = bitmap_cache.select_refresh_ticks(discovery)
+                        try:
+                            exact_plan = build_exact_tick_liquidity_plan(
+                                discovered_ticks,
+                                ekubo_tick=live_ekubo_tick,
+                                ekubo_steps=shadow_config.bitmap_ekubo_steps,
+                                anchor_ticks_by_venue={
+                                    v: d.active_tick for v, d in discovery.items()
+                                },
+                            )
+                        except (TypeError, ValueError) as exc:
+                            raise ShadowMonitorFault(
+                                f"bitmap_ticks:{block_number}", "MalformedState", str(exc)
+                            ) from exc
+                        if exact_plan.subcalls:
+                            if rpc.remaining() < 2:
+                                stop_reason = "budget_exhausted_before_bitmap_refresh"
+                                break
+                            pass3_results = _run_guarded_multicall(
+                                rpc,
+                                f"bitmap_ticks:{block_number}",
+                                exact_plan.subcalls,
+                                pricing_block,
+                            )
+                            block_bitmap_extra_rpc_calls += 1
+                        else:
+                            pass3_results = []
+                        refreshed_decode = decode_exact_tick_liquidity_with_profiles(
+                            exact_plan, pass3_results, live_pools=live_pools
+                        )
+                        bitmap_cache.apply_refresh(
+                            block_number,
+                            discovery=discovery,
+                            brackets=brackets,
+                            decoded=refreshed_decode,
+                        )
+                        block_tick_deltas = dict(refreshed_decode.tick_deltas_by_venue)
+                        block_bitmap_refresh_count = 1
+                        block_bitmap_reason = refresh_reason
+                        block_bitmap_ticks_discovered = bitmap_verified_ticks(refreshed_decode)
+                        block_bitmap_cliffs = bitmap_liquidity_cliffs(refreshed_decode)
+                        block_bitmap_ticks_by_venue = dict(
+                            bitmap_cache.cached_initialized_ticks_by_venue
+                        )
+                    else:
+                        assert piggyback_decode is not None
+                        bitmap_cache.observe_cache_hit(piggyback_decode)
+                        block_tick_deltas = dict(piggyback_decode.tick_deltas_by_venue)
+                        block_bitmap_cached_hit = 1
+                        block_bitmap_ticks_discovered = bitmap_verified_ticks(piggyback_decode)
+                        block_bitmap_cliffs = bitmap_liquidity_cliffs(piggyback_decode)
+                        block_bitmap_ticks_by_venue = dict(
+                            bitmap_cache.cached_initialized_ticks_by_venue
+                        )
+                    if live_ekubo_tick is not None:
+                        last_ekubo_tick = live_ekubo_tick
 
                 stage_logs = f"logs:{block_number}"
                 logs_raw = rpc.call(
@@ -1364,10 +1602,18 @@ def run_live_shadow(
                     size_aware_pricing=size_aware_pricing,
                     probe_size_reth_wei=probe_size_reth_wei,
                     enable_split_routing=enable_split_routing,
-                    tick_deltas_by_venue=state["tick_deltas_by_venue"] or None,
+                    tick_deltas_by_venue=block_tick_deltas or None,
                     split_extra_leg_gas=shadow_config.split_extra_leg_gas,
                     rust_split_mode=shadow_config.rust_split_mode,
                     rust_split_bridge=active_split_bridge,
+                    bitmap_refresh_blocks=shadow_config.bitmap_refresh_blocks,
+                    bitmap_refresh_count=block_bitmap_refresh_count,
+                    bitmap_cached_hit_blocks=block_bitmap_cached_hit,
+                    bitmap_refresh_reason=block_bitmap_reason,
+                    bitmap_extra_rpc_calls=block_bitmap_extra_rpc_calls,
+                    bitmap_initialized_ticks_discovered=block_bitmap_ticks_discovered,
+                    bitmap_liquidity_cliffs=block_bitmap_cliffs or None,
+                    bitmap_initialized_ticks_by_venue=block_bitmap_ticks_by_venue or None,
                 )
                 current_ledger = evaluation.ledger_after
                 evaluations.append(evaluation)
@@ -1405,6 +1651,18 @@ def _non_negative_int_arg(text: str) -> int:
     if re.fullmatch(r"[0-9]+", text) is None:
         raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {text!r}")
     return int(text, 10)
+
+
+def _strict_int_range_arg(low: int, high: int) -> Callable[[str], int]:
+    """Return an argparse converter enforcing strict base-10 digits within ``[low, high]``."""
+
+    def _parse(text: str) -> int:
+        value = _non_negative_int_arg(text)
+        if not low <= value <= high:
+            raise argparse.ArgumentTypeError(f"expected an integer in {low}..{high}, got {value}")
+        return value
+
+    return _parse
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1532,6 +1790,46 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "otherwise off"
         ),
     )
+    parser.add_argument(
+        "--bitmap-refresh-blocks",
+        type=_non_negative_int_arg,
+        default=DEFAULT_BITMAP_REFRESH_BLOCKS,
+        help=(
+            "refresh exact UniV3/UniV4 tickBitmap discovery on block 0, every N observed blocks, "
+            "and whenever any venue crosses past its cached initialized-tick bracket (strict "
+            f"integer >= 0; default: {DEFAULT_BITMAP_REFRESH_BLOCKS} = disabled)"
+        ),
+    )
+    parser.add_argument(
+        "--bitmap-words-per-venue",
+        type=_strict_int_range_arg(MIN_BITMAP_WORDS_PER_VENUE, MAX_BITMAP_WORDS_PER_VENUE),
+        default=DEFAULT_BITMAP_WORDS_PER_VENUE,
+        help=(
+            "contiguous 256-bit tickBitmap words to scan per UniV3/UniV4 venue in "
+            f"{MIN_BITMAP_WORDS_PER_VENUE}..{MAX_BITMAP_WORDS_PER_VENUE} "
+            f"(default: {DEFAULT_BITMAP_WORDS_PER_VENUE})"
+        ),
+    )
+    parser.add_argument(
+        "--bitmap-max-ticks-per-venue",
+        type=_strict_int_range_arg(MIN_BITMAP_MAX_TICKS_PER_VENUE, MAX_BITMAP_MAX_TICKS_PER_VENUE),
+        default=DEFAULT_BITMAP_MAX_TICKS_PER_VENUE,
+        help=(
+            "maximum nearest initialized ticks to cache per UniV3/UniV4 venue in "
+            f"{MIN_BITMAP_MAX_TICKS_PER_VENUE}..{MAX_BITMAP_MAX_TICKS_PER_VENUE} "
+            f"(default: {DEFAULT_BITMAP_MAX_TICKS_PER_VENUE})"
+        ),
+    )
+    parser.add_argument(
+        "--bitmap-ekubo-steps",
+        type=_strict_int_range_arg(MIN_BITMAP_EKUBO_STEPS, MAX_BITMAP_EKUBO_STEPS),
+        default=DEFAULT_BITMAP_EKUBO_STEPS,
+        help=(
+            "adjacent Ekubo tick slots packed into exact-tick batches in "
+            f"{MIN_BITMAP_EKUBO_STEPS}..{MAX_BITMAP_EKUBO_STEPS} "
+            f"(default: {DEFAULT_BITMAP_EKUBO_STEPS})"
+        ),
+    )
     return parser
 
 
@@ -1571,6 +1869,10 @@ def main(
             adjacent_tick_steps=args.adjacent_tick_steps,
             split_extra_leg_gas=args.split_extra_leg_gas,
             rust_split_mode=args.rust_split_mode,
+            bitmap_refresh_blocks=args.bitmap_refresh_blocks,
+            bitmap_words_per_venue=args.bitmap_words_per_venue,
+            bitmap_max_ticks_per_venue=args.bitmap_max_ticks_per_venue,
+            bitmap_ekubo_steps=args.bitmap_ekubo_steps,
             http_post=http_post,
             clock=clock,
             sleep=sleep,
@@ -1609,6 +1911,13 @@ def main(
         "split_extra_leg_gas": report["summary"]["split_extra_leg_gas"],
         "rust_split_mode": report["summary"]["rust_split_mode"],
         "python_split_mean_latency_us": report["summary"]["python_split_mean_latency_us"],
+        "bitmap_refresh_blocks": report["summary"]["bitmap_refresh_blocks"],
+        "bitmap_refresh_count": report["summary"]["bitmap_refresh_count"],
+        "bitmap_cached_hit_blocks": report["summary"]["bitmap_cached_hit_blocks"],
+        "bitmap_initialized_ticks_discovered": report["summary"][
+            "bitmap_initialized_ticks_discovered"
+        ],
+        "bitmap_liquidity_cliffs": report["summary"]["bitmap_liquidity_cliffs"],
         "execution_eligible": False,
         "release_permitted": False,
     }
