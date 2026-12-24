@@ -906,6 +906,7 @@ def run_live_shadow(
     rust_bridge: RethBurnKernelBridge | None = None,
     size_aware_pricing: bool = True,
     probe_size_reth_wei: int = DEFAULT_PROBE_SIZE_RETH_WEI,
+    enable_split_routing: bool = True,
     initial_ledger: VirtualInventoryLedger | None = None,
     policy: InventoryRiskPolicy | None = None,
     http_post: HttpPost | None = None,
@@ -934,6 +935,8 @@ def run_live_shadow(
         raise TypeError("use_rust_kernel must be a bool")
     if not isinstance(size_aware_pricing, bool):
         raise TypeError("size_aware_pricing must be a bool")
+    if not isinstance(enable_split_routing, bool):
+        raise TypeError("enable_split_routing must be a bool")
     if type(probe_size_reth_wei) is not int or probe_size_reth_wei <= 0:
         raise ValueError("probe_size_reth_wei must be a positive integer")
     if rust_bridge is not None and not callable(getattr(rust_bridge, "evaluate_reth_burn", None)):
@@ -1079,6 +1082,7 @@ def run_live_shadow(
                     ],
                     "use_rust_kernel": use_rust_kernel,
                     "size_aware_pricing": size_aware_pricing,
+                    "enable_split_routing": enable_split_routing,
                     "probe_size_reth_wei": str(probe_size_reth_wei),
                     **(
                         {"rust_kernel_lib_path": str(active_rust_bridge.lib_path)}
@@ -1257,6 +1261,7 @@ def run_live_shadow(
                     rust_bridge=active_rust_bridge,
                     size_aware_pricing=size_aware_pricing,
                     probe_size_reth_wei=probe_size_reth_wei,
+                    enable_split_routing=enable_split_routing,
                 )
                 current_ledger = evaluation.ledger_after
                 evaluations.append(evaluation)
@@ -1356,6 +1361,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "(default: 100000000000000000 = 0.1 rETH)"
         ),
     )
+    parser.add_argument(
+        "--enable-split-routing",
+        dest="enable_split_routing",
+        action="store_true",
+        default=True,
+        help=(
+            "evaluate gas-aware cross-venue split-order routing ladder per block "
+            "(default: enabled; pass --no-split-routing to disable)"
+        ),
+    )
+    parser.add_argument(
+        "--no-split-routing",
+        "--no-enable-split-routing",
+        dest="enable_split_routing",
+        action="store_false",
+        help="disable gas-aware cross-venue split-order routing ladder evaluation",
+    )
     return parser
 
 
@@ -1390,6 +1412,7 @@ def main(
             rust_bridge=rust_bridge,
             size_aware_pricing=args.size_aware_pricing,
             probe_size_reth_wei=args.probe_size_reth_wei,
+            enable_split_routing=args.enable_split_routing,
             http_post=http_post,
             clock=clock,
             sleep=sleep,
@@ -1414,8 +1437,11 @@ def main(
         "stop_reason": report["stop_reason"],
         "fault": report["fault"],
         "size_aware_pricing": args.size_aware_pricing,
+        "enable_split_routing": args.enable_split_routing,
         "probe_size_reth_wei": str(args.probe_size_reth_wei),
         "depth_venue_override_count": report["summary"]["depth_venue_override_count"],
+        "split_beats_single_blocks": report["summary"]["split_beats_single_blocks"],
+        "split_rescued_unfillable_count": report["summary"]["split_rescued_unfillable_count"],
         "latest_marginal_best_dex_venue": report["summary"]["latest_marginal_best_dex_venue"],
         "latest_depth_best_dex_venue": report["summary"]["latest_depth_best_dex_venue"],
         "execution_eligible": False,

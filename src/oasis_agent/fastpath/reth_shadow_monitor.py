@@ -47,6 +47,12 @@ from oasis_agent.fastpath.cl_depth_quote import (
     build_venue_size_ladder,
     select_best_venue_for_size,
 )
+from oasis_agent.fastpath.cl_multitick_router import (
+    DEFAULT_INCREMENTAL_LEG_GAS,
+    DEFAULT_SPLIT_LADDER_PROBE_SIZES_RETH_WEI,
+    MultiVenueSplitPlan,
+    build_multivenue_split_ladder,
+)
 from oasis_agent.fastpath.ekubo_math import (
     EKUBO_CORE,
     EKUBO_ETH_RETH_FEE_U64,
@@ -770,6 +776,10 @@ class BlockShadowEvaluation:
     depth_all_venues_cross_tick: bool = False
     depth_venue_overrode_marginal: bool = False
     venue_size_ladder: tuple[VenueSelectionForSize, ...] = ()
+    enable_split_routing: bool = True
+    split_routing_ladder: tuple[MultiVenueSplitPlan, ...] = ()
+    split_beats_single_blocks: int = 0
+    split_rescued_unfillable_count: int = 0
 
     def __post_init__(self) -> None:
         if self.execution_eligible is not False or self.release_permitted is not False:
@@ -811,6 +821,21 @@ class BlockShadowEvaluation:
             _check_strict_int(
                 self.depth_price_impact_bps, "depth_price_impact_bps", non_negative=True
             )
+        if not isinstance(self.enable_split_routing, bool):
+            raise TypeError("enable_split_routing must be a bool")
+        if not isinstance(self.split_routing_ladder, tuple):
+            raise TypeError("split_routing_ladder must be a tuple of MultiVenueSplitPlan")
+        for plan in self.split_routing_ladder:
+            if not isinstance(plan, MultiVenueSplitPlan):
+                raise TypeError("every split_routing_ladder entry must be a MultiVenueSplitPlan")
+        _check_strict_int(
+            self.split_beats_single_blocks, "split_beats_single_blocks", non_negative=True
+        )
+        _check_strict_int(
+            self.split_rescued_unfillable_count,
+            "split_rescued_unfillable_count",
+            non_negative=True,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -851,6 +876,10 @@ class BlockShadowEvaluation:
             "depth_all_venues_cross_tick": self.depth_all_venues_cross_tick,
             "depth_venue_overrode_marginal": self.depth_venue_overrode_marginal,
             "venue_size_ladder": [entry.to_dict() for entry in self.venue_size_ladder],
+            "enable_split_routing": self.enable_split_routing,
+            "split_routing_ladder": [plan.to_dict() for plan in self.split_routing_ladder],
+            "split_beats_single_blocks": self.split_beats_single_blocks,
+            "split_rescued_unfillable_count": self.split_rescued_unfillable_count,
             "observed_burns_count": len(self.burn_comparisons),
             "burn_comparisons": [item.to_dict() for item in self.burn_comparisons],
             "idle_collateral": (
@@ -886,6 +915,9 @@ class BlockShadowEvaluation:
             "depth_all_venues_cross_tick": self.depth_all_venues_cross_tick,
             "depth_venue_overrode_marginal": self.depth_venue_overrode_marginal,
             "size_aware_pricing": self.size_aware_pricing,
+            "enable_split_routing": self.enable_split_routing,
+            "split_beats_single_blocks": self.split_beats_single_blocks,
+            "split_rescued_unfillable_count": self.split_rescued_unfillable_count,
             "burns": len(self.burn_comparisons),
             "tracked_wins": tracked_wins,
             "modes": modes,
@@ -1393,6 +1425,8 @@ def evaluate_live_block(
     rust_bridge: RethBurnKernelBridge | None = None,
     size_aware_pricing: bool = True,
     probe_size_reth_wei: int = DEFAULT_PROBE_SIZE_RETH_WEI,
+    enable_split_routing: bool = True,
+    incremental_leg_gas: int = DEFAULT_INCREMENTAL_LEG_GAS,
 ) -> BlockShadowEvaluation:
     """Evaluate one observed live block against the win-model + inventory engine.
 
@@ -1434,6 +1468,11 @@ def evaluate_live_block(
     if not isinstance(size_aware_pricing, bool):
         raise TypeError("size_aware_pricing must be a bool")
     checked_probe_size = _check_positive_int(probe_size_reth_wei, "probe_size_reth_wei")
+    if not isinstance(enable_split_routing, bool):
+        raise TypeError("enable_split_routing must be a bool")
+    checked_incremental_leg_gas = _check_strict_int(
+        incremental_leg_gas, "incremental_leg_gas", non_negative=True
+    )
     if rust_bridge is not None and not callable(getattr(rust_bridge, "evaluate_reth_burn", None)):
         raise TypeError("rust_bridge must provide a callable evaluate_reth_burn method")
     active_bridge: RethBurnKernelBridge | None = None
@@ -1456,6 +1495,34 @@ def evaluate_live_block(
         )
         probe_selection = next(
             entry for entry in venue_size_ladder if entry.reth_out_wei == checked_probe_size
+        )
+
+    split_routing_ladder: tuple[MultiVenueSplitPlan, ...] = ()
+    split_beats_single_blocks = 0
+    split_rescued_unfillable_count = 0
+    if enable_split_routing and observation.pools:
+        split_ladder_sizes = tuple(
+            sorted({*DEFAULT_SPLIT_LADDER_PROBE_SIZES_RETH_WEI, checked_probe_size})
+        )
+        split_routing_ladder = build_multivenue_split_ladder(
+            observation.pools,
+            observation.exchange_rate_wad,
+            observation.base_fee_wei,
+            probe_sizes_reth_wei=split_ladder_sizes,
+            incremental_leg_gas=checked_incremental_leg_gas,
+        )
+        if any(
+            plan.feasible
+            and plan.is_split
+            and plan.best_single_all_in_cost_wei is not None
+            and plan.savings_vs_best_single_wei > 0
+            for plan in split_routing_ladder
+        ):
+            split_beats_single_blocks = 1
+        split_rescued_unfillable_count = sum(
+            1
+            for plan in split_routing_ladder
+            if plan.feasible and plan.is_split and plan.best_single_venue is None
         )
 
     marginal_venue = (
@@ -1817,6 +1884,10 @@ def evaluate_live_block(
         depth_all_venues_cross_tick=depth_all_cross,
         depth_venue_overrode_marginal=depth_overrode_marginal,
         venue_size_ladder=venue_size_ladder,
+        enable_split_routing=enable_split_routing,
+        split_routing_ladder=split_routing_ladder,
+        split_beats_single_blocks=split_beats_single_blocks,
+        split_rescued_unfillable_count=split_rescued_unfillable_count,
     )
 
 
@@ -1863,6 +1934,9 @@ def summarize_shadow_evaluations(
     depth_venue_override_count = 0
     burn_depth_venue_override_count = 0
     blocks_all_venues_cross_tick_at_probe = 0
+    split_beats_single_blocks = 0
+    split_rescued_unfillable_count = 0
+    split_max_savings_vs_single_wei = 0
     marginal_venue_counts: dict[str, int] = {}
     depth_venue_counts: dict[str, int] = {}
 
@@ -1882,6 +1956,11 @@ def summarize_shadow_evaluations(
             depth_venue_override_count += 1
         if block_eval.depth_all_venues_cross_tick:
             blocks_all_venues_cross_tick_at_probe += 1
+        split_beats_single_blocks += block_eval.split_beats_single_blocks
+        split_rescued_unfillable_count += block_eval.split_rescued_unfillable_count
+        for plan in block_eval.split_routing_ladder:
+            if plan.savings_vs_best_single_wei > split_max_savings_vs_single_wei:
+                split_max_savings_vs_single_wei = plan.savings_vs_best_single_wei
         if block_eval.marginal_best_dex_venue is not None:
             marginal_venue_counts[block_eval.marginal_best_dex_venue] = (
                 marginal_venue_counts.get(block_eval.marginal_best_dex_venue, 0) + 1
@@ -1977,6 +2056,9 @@ def summarize_shadow_evaluations(
         "depth_venue_override_count": depth_venue_override_count,
         "burn_depth_venue_override_count": burn_depth_venue_override_count,
         "blocks_all_venues_cross_tick_at_probe": blocks_all_venues_cross_tick_at_probe,
+        "split_beats_single_blocks": split_beats_single_blocks,
+        "split_rescued_unfillable_count": split_rescued_unfillable_count,
+        "split_max_savings_vs_single_wei": str(split_max_savings_vs_single_wei),
         "marginal_venue_counts": dict(sorted(marginal_venue_counts.items())),
         "depth_venue_counts": dict(sorted(depth_venue_counts.items())),
         "latest_marginal_best_dex_venue": (

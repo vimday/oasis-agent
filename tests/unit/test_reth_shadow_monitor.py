@@ -2310,3 +2310,141 @@ def test_run_live_shadow_cli_block_26694373_size_aware_and_opt_out_flags(tmp_pat
     )
     assert rc_bad == 2
     assert not bad_probe_dir.exists()
+
+
+def test_evaluate_live_block_and_cli_split_routing_ladder_and_opt_out(tmp_path: Path) -> None:
+    """Block 26,694,373 split routing beats single at 5 rETH, rescues 20 rETH, & allows opt-out."""
+    model = _default_win_model()
+    policy = InventoryRiskPolicy(max_inventory_eth_wei=5 * 10**18, max_basis_stress_bps=200)
+    start_ledger = VirtualInventoryLedger()
+
+    ret_5 = _build_multicall_returns(26_694_372, **_block_26694373_multicall_kwargs(v4_c1_ok=True))
+    state_5 = parse_multicall_state(26_694_372, ret_5)
+    obs = BlockObservation(
+        block_number=26_694_373,
+        block_hash=_bhash(94373),
+        timestamp=1_798_044_443,
+        base_fee_wei=100_000_000,  # 0.1 Gwei
+        exchange_rate_wad=state_5["exchange_rate_wad"],
+        reth_total_collateral_wei=10**17,
+        best_dex_effective_cost_wad=state_5["best_dex_effective_cost_wad"],
+        best_dex_liquidity=state_5["best_dex_liquidity"],
+        observed_burns=(),
+        best_dex_venue=state_5["best_dex_venue"],
+        pricing_block_number=26_694_372,
+        pools=tuple(state_5["pools"]),
+    )
+
+    # 1. Default enable_split_routing=True: 5-size split ladder beats single at 2/5 rETH and
+    #    rescues 20 rETH across c1acf514 + univ3_100 + ekubo!
+    ev_split = evaluate_live_block(obs, start_ledger, policy, model, enable_split_routing=True)
+    assert ev_split.enable_split_routing is True
+    assert len(ev_split.split_routing_ladder) == 5
+    assert ev_split.split_beats_single_blocks == 1
+    assert ev_split.split_rescued_unfillable_count == 1
+    by_size = {plan.total_reth_out_wei: plan for plan in ev_split.split_routing_ladder}
+    assert by_size[5 * 10**18].is_split is True
+    assert by_size[5 * 10**18].savings_vs_best_single_wei > 0
+    assert by_size[20 * 10**18].feasible is True
+    assert by_size[20 * 10**18].is_split is True
+    assert by_size[20 * 10**18].best_single_venue is None
+
+    compact = ev_split.compact_summary_dict()
+    assert compact["enable_split_routing"] is True
+    assert compact["split_beats_single_blocks"] == 1
+    assert compact["split_rescued_unfillable_count"] == 1
+
+    # 2. enable_split_routing=False disables ladder cleanly.
+    ev_no_split = evaluate_live_block(obs, start_ledger, policy, model, enable_split_routing=False)
+    assert ev_no_split.enable_split_routing is False
+    assert ev_no_split.split_routing_ladder == ()
+    assert ev_no_split.split_beats_single_blocks == 0
+    assert ev_no_split.split_rescued_unfillable_count == 0
+
+    summary = summarize_shadow_evaluations(
+        [ev_split, ev_no_split], start_ledger=start_ledger, end_ledger=ev_no_split.ledger_after
+    )
+    assert summary["split_beats_single_blocks"] == 1
+    assert summary["split_rescued_unfillable_count"] == 1
+    assert int(summary["split_max_savings_vs_single_wei"]) > 0
+
+    # 3. End-to-end CLI with --enable-split-routing and --no-split-routing.
+    panel_path = _write_panel(tmp_path)
+    b1 = 26_694_373
+    m_over = {b1 - 1: _block_26694373_multicall_kwargs(v4_c1_ok=True)}
+
+    out_enabled = tmp_path / "shadow_split_enabled"
+    node_enabled = FakeLiveNode(
+        out_enabled,
+        heads=[_header(b1, 100_000_000)],
+        multicall_over=m_over,
+        max_requests=10,
+    )
+    rc_en = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(out_enabled),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "1",
+            "--max-requests",
+            "10",
+            "--min-interval-ms",
+            "0",
+            "--enable-split-routing",
+        ],
+        http_post=node_enabled,
+        clock=lambda: 1_798_044_443_000,
+    )
+    assert rc_en == 0
+    on_disk_en = strict_json_loads((out_enabled / REPORT_NAME).read_bytes())
+    assert isinstance(on_disk_en, dict)
+    assert on_disk_en["execution_eligible"] is False
+    assert on_disk_en["release_permitted"] is False
+    assert on_disk_en["config"]["enable_split_routing"] is True
+    assert on_disk_en["summary"]["split_beats_single_blocks"] == 1
+    assert on_disk_en["summary"]["split_rescued_unfillable_count"] == 1
+    assert len(on_disk_en["blocks"][0]["split_routing_ladder"]) == 5
+    assert on_disk_en["blocks"][0]["split_beats_single_blocks"] == 1
+    assert on_disk_en["blocks"][0]["split_rescued_unfillable_count"] == 1
+    body_en = {k: v for k, v in on_disk_en.items() if k != "report_sha256"}
+    assert on_disk_en["report_sha256"] == sha256_hex(canonical_json(body_en))
+
+    out_disabled = tmp_path / "shadow_split_disabled"
+    node_disabled = FakeLiveNode(
+        out_disabled,
+        heads=[_header(b1, 100_000_000)],
+        multicall_over=m_over,
+        max_requests=10,
+    )
+    rc_dis = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(out_disabled),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "1",
+            "--max-requests",
+            "10",
+            "--min-interval-ms",
+            "0",
+            "--no-split-routing",
+        ],
+        http_post=node_disabled,
+        clock=lambda: 1_798_044_443_000,
+    )
+    assert rc_dis == 0
+    on_disk_dis = strict_json_loads((out_disabled / REPORT_NAME).read_bytes())
+    assert isinstance(on_disk_dis, dict)
+    assert on_disk_dis["config"]["enable_split_routing"] is False
+    assert on_disk_dis["summary"]["split_beats_single_blocks"] == 0
+    assert on_disk_dis["summary"]["split_rescued_unfillable_count"] == 0
+    assert on_disk_dis["blocks"][0]["split_routing_ladder"] == []
+    body_dis = {k: v for k, v in on_disk_dis.items() if k != "report_sha256"}
+    assert on_disk_dis["report_sha256"] == sha256_hex(canonical_json(body_dis))
