@@ -46,6 +46,11 @@ from oasis_agent.fastpath.bridge import (
     FastpathCallError,
     FastpathUnavailableError,
 )
+from oasis_agent.fastpath.cl_depth_quote import (
+    DEFAULT_VENUE_ORIENTATIONS,
+    parse_optional_univ4_protocol_fee,
+    resolve_univ4_pool_swap_fee_pips,
+)
 from oasis_agent.fastpath.cl_multitick_router import (
     MultiVenueSplitPlan,
     TickLiquidityDelta,
@@ -236,7 +241,50 @@ def _multicall(
 
 
 def _rust_pool(pool: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: pool[key] for key in RUST_POOL_KEYS if key in pool and pool[key] is not None}
+    projected = {key: pool[key] for key in RUST_POOL_KEYS if key in pool and pool[key] is not None}
+    if projected.get("usable") is not True:
+        return projected
+    venue = projected.get("venue")
+    if not isinstance(venue, str) or not venue:
+        return projected
+    is_ekubo = (
+        "fixed_sqrt_ratio_x128" in projected
+        or "fee_u64" in projected
+        or "sqrt_ratio_raw" in projected
+        or venue.startswith("ekubo")
+    )
+    raw_protocol = pool.get("protocol")
+    if raw_protocol is not None:
+        if not isinstance(raw_protocol, str) or raw_protocol not in ("ekubo", "univ4", "univ3"):
+            raise ValueError(f"invalid protocol {raw_protocol!r} for venue {venue!r}")
+        protocol = raw_protocol
+    elif is_ekubo:
+        protocol = "ekubo"
+    elif venue.startswith("univ3"):
+        protocol = "univ3"
+    else:
+        protocol = "univ4"
+    protocol_fee = parse_optional_univ4_protocol_fee(
+        pool.get("protocol_fee"), f"{venue}.protocol_fee"
+    )
+    if protocol_fee == 0:
+        return projected
+    if protocol != "univ4":
+        raise ValueError(f"{venue}.protocol_fee is only supported for univ4 pools")
+    lp_fee = projected.get("fee_pips")
+    if type(lp_fee) is not int:
+        return projected
+    raw_orientation = projected.get("orientation", DEFAULT_VENUE_ORIENTATIONS.get(venue))
+    if not isinstance(raw_orientation, str) or raw_orientation not in ("eth_reth", "reth_weth"):
+        raise ValueError(f"invalid orientation {raw_orientation!r} for venue {venue!r}")
+    projected["fee_pips"] = resolve_univ4_pool_swap_fee_pips(
+        venue=venue,
+        protocol=protocol,
+        orientation=raw_orientation,
+        lp_fee_pips=lp_fee,
+        protocol_fee=protocol_fee,
+    )
+    return projected
 
 
 def _as_int(value: object) -> int | None:

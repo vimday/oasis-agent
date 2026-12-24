@@ -22,13 +22,18 @@ from oasis_agent.fastpath.cl_depth_quote import (
     Q256,
     UNISWAP_MAX_TICK,
     UNISWAP_MIN_TICK,
+    UNIV4_MAX_PROTOCOL_FEE,
+    UNIV4_PROTOCOL_FEE_UINT24_MAX,
     WAD,
     ClDepthQuote,
     VenueSelectionForSize,
     build_venue_size_ladder,
+    calculate_univ4_swap_fee,
     ekubo_tick_to_fixed_sqrt_ratio_x128,
+    parse_optional_univ4_protocol_fee,
     quote_cl_exact_out_eth_for_reth,
     quote_pool_exact_out_eth_for_reth,
+    resolve_univ4_pool_swap_fee_pips,
     select_best_venue_for_size,
     uniswap_tick_to_sqrt_price_x96,
 )
@@ -266,6 +271,7 @@ def test_quote_cl_exact_out_both_orientations_exact_math_and_tick_boundaries() -
         EKUBO_ETH_RETH_FEE_U64,
         10**17,
     )
+    assert q_ekubo.eth_in_wei is not None
     assert q_ekubo.eth_in_wei == ref_eth_in
     assert q_ekubo.marginal_effective_cost_wad == ekubo["effective_cost_wad"]
     assert q_ekubo.effective_cost_wad == math.ceil(Fraction(q_ekubo.eth_in_wei * WAD, 10**17))
@@ -544,3 +550,223 @@ def test_select_best_venue_tie_breaking_unusable_and_strict_validation() -> None
     assert Q64 == 1 << 64
     assert Q192 == 1 << 192
     assert Q256 == 1 << 256
+
+
+# Exact Ethereum Mainnet block 26,701,700 live StateView.getSlot0() UniV4 anchors
+# verified against real Ethereum Mainnet EVM bytecode (tri_split_20reth.json).
+BLOCK_26701700_EXCHANGE_RATE_WAD = 1_178_421_092_960_049_621
+BLOCK_26701700_C1_SQRT_X96 = 73_988_455_748_230_334_615_423_663_893
+BLOCK_26701700_C1_TICK = -1_369
+BLOCK_26701700_C1_LIQ = 3_644_117_579_514_972_831_030
+BLOCK_26701700_C1_LP_FEE = 20_500
+BLOCK_26701700_C1_PROTOCOL_FEE = 4_097_000  # (1000 << 12) | 1000
+BLOCK_26701700_C1_RETH_OUT = 5_084_749_900_694_520_684
+BLOCK_26701700_C1_EVM_ETH_IN = 5_967_336_322_398_841_549
+BLOCK_26701700_C1_EVM_POST_SQRT_X96 = 73_877_906_244_081_175_287_309_362_793
+
+BLOCK_26701700_E8_SQRT_X96 = 73_273_101_186_649_378_996_118_074_412
+BLOCK_26701700_E8_TICK = -1_563
+BLOCK_26701700_E8_LIQ = 12_664_809_691_715_895_223
+BLOCK_26701700_E8_LP_FEE = 500
+BLOCK_26701700_E8_PROTOCOL_FEE = 512_125  # (125 << 12) | 125
+
+
+def test_calculate_univ4_swap_fee_canonical_mainnet_and_fail_closed() -> None:
+    """Canonical @uniswap/v4-core ProtocolFeeLibrary.calculateSwapFee + strict bounds."""
+    assert UNIV4_MAX_PROTOCOL_FEE == 1_000
+    assert UNIV4_PROTOCOL_FEE_UINT24_MAX == 0xFFFFFF
+
+    # Real Mainnet block 26,701,700 direct ETH/rETH pools (zero_for_one=True).
+    assert (
+        calculate_univ4_swap_fee(
+            BLOCK_26701700_C1_LP_FEE, BLOCK_26701700_C1_PROTOCOL_FEE, zero_for_one=True
+        )
+        == 21_480
+    )
+    assert (
+        calculate_univ4_swap_fee(
+            BLOCK_26701700_E8_LP_FEE, BLOCK_26701700_E8_PROTOCOL_FEE, zero_for_one=True
+        )
+        == 625
+    )
+
+    # Asymmetric packed uint24: lower 12 bits = zeroForOne, upper 12 bits = oneForZero.
+    asymmetric = (750 << 12) | 250
+    assert calculate_univ4_swap_fee(20_500, asymmetric, zero_for_one=True) == (
+        250 + 20_500 - (250 * 20_500) // FEE_PIPS_DENOMINATOR
+    )
+    assert calculate_univ4_swap_fee(20_500, asymmetric, zero_for_one=False) == (
+        750 + 20_500 - (750 * 20_500) // FEE_PIPS_DENOMINATOR
+    )
+    assert calculate_univ4_swap_fee(20_500, asymmetric, zero_for_one=False) == 21_235
+
+    # protocol_fee == 0 (or active-direction == 0) is 100% backward compatible.
+    for lp_fee in (0, 100, 500, 3_000, 20_500, 999_999, 1_000_000):
+        assert calculate_univ4_swap_fee(lp_fee, 0, zero_for_one=True) == lp_fee
+        assert calculate_univ4_swap_fee(lp_fee, 0, zero_for_one=False) == lp_fee
+    only_one_for_zero = 1_000 << 12
+    assert calculate_univ4_swap_fee(20_500, only_one_for_zero, zero_for_one=True) == 20_500
+    assert calculate_univ4_swap_fee(20_500, only_one_for_zero, zero_for_one=False) == 21_480
+
+    # Saturation at 100% swap fee matches ProtocolFeeLibrary.calculateSwapFee.
+    assert calculate_univ4_swap_fee(999_999, 1_000, zero_for_one=True) == 1_000_000
+    assert calculate_univ4_swap_fee(1_000_000, 4_097_000, zero_for_one=True) == 1_000_000
+
+    # Fail-closed ValueError on directional proto_dir > 1000 or out-of-range ints.
+    for bad_proto, zfo in (
+        (1_001, True),
+        ((500 << 12) | 1_001, True),
+        (1_001 << 12, False),
+        ((1_001 << 12) | 500, False),
+        (0xFFF, True),
+        (0xFFFFFF, False),
+        (-1, True),
+        (0x1_000_000, True),
+    ):
+        with pytest.raises(ValueError):
+            calculate_univ4_swap_fee(500, bad_proto, zero_for_one=zfo)
+    for bad_lp in (-1, FEE_PIPS_DENOMINATOR + 1):
+        with pytest.raises(ValueError, match="lp_fee_pips"):
+            calculate_univ4_swap_fee(bad_lp, 0, zero_for_one=True)
+
+    # Fail-closed TypeError on bool, float, str, or non-bool zero_for_one.
+    for bad_lp_type in (True, False, 500.0, "500"):
+        with pytest.raises(TypeError, match="strict int"):
+            calculate_univ4_swap_fee(bad_lp_type, 0, zero_for_one=True)  # type: ignore[arg-type]
+    for bad_proto_type in (True, False, 4_097_000.0, "4097000"):
+        with pytest.raises(TypeError, match="strict int"):
+            calculate_univ4_swap_fee(500, bad_proto_type, zero_for_one=True)  # type: ignore[arg-type]
+    for bad_zfo in (1, 0, "true", None):
+        with pytest.raises(TypeError, match="bool"):
+            calculate_univ4_swap_fee(500, 0, zero_for_one=bad_zfo)  # type: ignore[arg-type]
+
+
+def test_block_26701700_univ4_c1acf514_zero_wei_evm_match_and_e8cd99d0() -> None:
+    """Exact 0-wei match against real Mainnet block 26,701,700 UniV4 EVM bytecode."""
+    # 1. Direct quote_cl_exact_out_eth_for_reth with protocol_fee=4_097_000 -> 0 wei EVM diff!
+    q_direct = quote_cl_exact_out_eth_for_reth(
+        venue="univ4_eth_reth_c1acf514",
+        orientation="eth_reth",
+        reth_out_wei=BLOCK_26701700_C1_RETH_OUT,
+        tick=BLOCK_26701700_C1_TICK,
+        tick_spacing=205,
+        liquidity=BLOCK_26701700_C1_LIQ,
+        sqrt_price=BLOCK_26701700_C1_SQRT_X96,
+        fee_num=BLOCK_26701700_C1_LP_FEE,
+        fee_denom=FEE_PIPS_DENOMINATOR,
+        exchange_rate_wad=BLOCK_26701700_EXCHANGE_RATE_WAD,
+        protocol="univ4",
+        protocol_fee=BLOCK_26701700_C1_PROTOCOL_FEE,
+    )
+    assert q_direct.executable_in_active_tick is True
+    assert q_direct.eth_in_wei == BLOCK_26701700_C1_EVM_ETH_IN
+    assert q_direct.sqrt_price_next == BLOCK_26701700_C1_EVM_POST_SQRT_X96
+
+    # Verify protocol_fee=0 reproduces the prior ~10-bps (0.00597 ETH) underestimate.
+    q_no_proto = quote_cl_exact_out_eth_for_reth(
+        venue="univ4_eth_reth_c1acf514",
+        orientation="eth_reth",
+        reth_out_wei=BLOCK_26701700_C1_RETH_OUT,
+        tick=BLOCK_26701700_C1_TICK,
+        tick_spacing=205,
+        liquidity=BLOCK_26701700_C1_LIQ,
+        sqrt_price=BLOCK_26701700_C1_SQRT_X96,
+        fee_num=BLOCK_26701700_C1_LP_FEE,
+        fee_denom=FEE_PIPS_DENOMINATOR,
+        exchange_rate_wad=BLOCK_26701700_EXCHANGE_RATE_WAD,
+        protocol="univ4",
+    )
+    assert q_no_proto.eth_in_wei == 5_961_365_939_962_955_010
+    assert q_direct.eth_in_wei - q_no_proto.eth_in_wei == 5_970_382_435_886_539
+
+    # 2. Pool dict with int or canonical decimal str protocol_fee (+ informational swap_fee_pips)
+    #    computes exact 0-wei EVM match with ZERO double-counting.
+    c1_pool: dict[str, Any] = {
+        "venue": "univ4_eth_reth_c1acf514",
+        "orientation": "eth_reth",
+        "tick_spacing": 205,
+        "fee_pips": BLOCK_26701700_C1_LP_FEE,
+        "lp_fee_pips": BLOCK_26701700_C1_LP_FEE,
+        "protocol_fee": BLOCK_26701700_C1_PROTOCOL_FEE,
+        "swap_fee_pips": 21_480,
+        "tick": BLOCK_26701700_C1_TICK,
+        "sqrt_price_x96": BLOCK_26701700_C1_SQRT_X96,
+        "liquidity": BLOCK_26701700_C1_LIQ,
+        "usable": True,
+    }
+    q_pool_int = quote_pool_exact_out_eth_for_reth(
+        c1_pool, BLOCK_26701700_C1_RETH_OUT, exchange_rate_wad=BLOCK_26701700_EXCHANGE_RATE_WAD
+    )
+    q_pool_str = quote_pool_exact_out_eth_for_reth(
+        c1_pool | {"protocol_fee": str(BLOCK_26701700_C1_PROTOCOL_FEE)},
+        BLOCK_26701700_C1_RETH_OUT,
+        exchange_rate_wad=BLOCK_26701700_EXCHANGE_RATE_WAD,
+    )
+    assert q_pool_int == q_direct
+    assert q_pool_str == q_direct
+
+    # 3. Real Mainnet block 26,701,700 UniV4 e8cd99d0 (lp_fee=500, proto=512125 -> swap_fee=625).
+    e8_pool: dict[str, Any] = {
+        "venue": "univ4_eth_reth_e8cd99d0",
+        "orientation": "eth_reth",
+        "tick_spacing": 10,
+        "fee_pips": BLOCK_26701700_E8_LP_FEE,
+        "protocol_fee": BLOCK_26701700_E8_PROTOCOL_FEE,
+        "tick": BLOCK_26701700_E8_TICK,
+        "sqrt_price_x96": BLOCK_26701700_E8_SQRT_X96,
+        "liquidity": BLOCK_26701700_E8_LIQ,
+        "usable": True,
+    }
+    q_e8_proto = quote_pool_exact_out_eth_for_reth(
+        e8_pool, 10**15, exchange_rate_wad=BLOCK_26701700_EXCHANGE_RATE_WAD
+    )
+    q_e8_explicit = quote_cl_exact_out_eth_for_reth(
+        venue="univ4_eth_reth_e8cd99d0",
+        orientation="eth_reth",
+        reth_out_wei=10**15,
+        tick=BLOCK_26701700_E8_TICK,
+        tick_spacing=10,
+        liquidity=BLOCK_26701700_E8_LIQ,
+        sqrt_price=BLOCK_26701700_E8_SQRT_X96,
+        fee_num=625,
+        fee_denom=FEE_PIPS_DENOMINATOR,
+        exchange_rate_wad=BLOCK_26701700_EXCHANGE_RATE_WAD,
+        protocol="univ4",
+    )
+    assert q_e8_proto == q_e8_explicit
+
+    # 4. Venue selection & ladder honor protocol_fee when comparing pools.
+    sel = select_best_venue_for_size([c1_pool, e8_pool], 10**15, BLOCK_26701700_EXCHANGE_RATE_WAD)
+    assert sel.selected_venue == "univ4_eth_reth_e8cd99d0"
+    assert sel.effective_cost_wad == q_e8_explicit.effective_cost_wad
+    assert sel.marginal_best_effective_cost_wad == q_e8_explicit.marginal_effective_cost_wad
+
+    # 5. Parser & fail-closed checks (malformed strings, non-univ4 protocol_fee, 100% swap fee).
+    assert parse_optional_univ4_protocol_fee(None) == 0
+    assert parse_optional_univ4_protocol_fee("0") == 0
+    assert parse_optional_univ4_protocol_fee("4097000") == 4_097_000
+    for bad_str in ("", "-1", "+1", "0125", " 125", "125.0", "0x10", "16777216"):
+        with pytest.raises(ValueError):
+            parse_optional_univ4_protocol_fee(bad_str)
+    for bad_obj in (True, False, 1.5, [1]):
+        with pytest.raises(TypeError):
+            parse_optional_univ4_protocol_fee(bad_obj)
+    with pytest.raises(ValueError, match="only supported for univ4"):
+        resolve_univ4_pool_swap_fee_pips(
+            venue="univ3_100",
+            protocol="univ3",
+            orientation="reth_weth",
+            lp_fee_pips=100,
+            protocol_fee=512_125,
+        )
+    with pytest.raises(ValueError, match="only supported for univ4"):
+        quote_pool_exact_out_eth_for_reth(
+            _block_26694373_pools()[0] | {"protocol_fee": 100}, 10**16
+        )
+    with pytest.raises(ValueError, match="only supported for univ4"):
+        quote_pool_exact_out_eth_for_reth(
+            _block_26694373_pools()[4] | {"protocol_fee": 100}, 10**16
+        )
+    # 999_999 lp_fee + 1_000 proto -> 1_000_000 swap fee fails closed for exact-out!
+    with pytest.raises(ValueError, match="swap_fee_pips"):
+        quote_pool_exact_out_eth_for_reth(c1_pool | {"fee_pips": 999_999}, 10**15)

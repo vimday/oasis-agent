@@ -43,8 +43,11 @@ from oasis_agent.fastpath.burn_win_model import (
 from oasis_agent.fastpath.cl_depth_quote import (
     DEFAULT_LADDER_PROBE_SIZES_RETH_WEI,
     DEFAULT_PROBE_SIZE_RETH_WEI,
+    DEFAULT_VENUE_ORIENTATIONS,
     VenueSelectionForSize,
     build_venue_size_ladder,
+    parse_optional_univ4_protocol_fee,
+    resolve_univ4_pool_swap_fee_pips,
     select_best_venue_for_size,
 )
 from oasis_agent.fastpath.cl_multitick_router import (
@@ -2060,6 +2063,60 @@ _RUST_SPLIT_LEG_PARITY_FIELDS: Final[tuple[str, ...]] = (
 _RUST_SPLIT_ERROR_DETAIL_MAX_CHARS: Final[int] = 200
 
 
+def _fold_univ4_protocol_fee_into_rust_pool(
+    pool: Mapping[str, Any],
+    projected: dict[str, Any],
+) -> None:
+    """Fold active UniV4 ``protocol_fee`` into ``projected['fee_pips']`` without double-counting.
+
+    ``_RUST_SPLIT_POOL_KEYS`` intentionally omits ``protocol_fee`` so passing the effective swap
+    fee in ``fee_pips`` achieves exact 0-wei Rust/Python parity both with the existing compiled
+    ``liboasis_core`` binary and after Rust adds optional ``protocol_fee`` support.
+    """
+    venue = projected.get("venue")
+    if not isinstance(venue, str) or not venue:
+        return
+    is_ekubo = (
+        "fixed_sqrt_ratio_x128" in projected
+        or "fee_u64" in projected
+        or "sqrt_ratio_raw" in projected
+        or "ekubo_state_word_hex" in projected
+        or venue.startswith("ekubo")
+    )
+    raw_protocol = projected.get("protocol")
+    if raw_protocol is not None:
+        if not isinstance(raw_protocol, str) or raw_protocol not in ("ekubo", "univ4", "univ3"):
+            raise ValueError(f"invalid protocol {raw_protocol!r} for venue {venue!r}")
+        protocol = raw_protocol
+    elif is_ekubo:
+        protocol = "ekubo"
+    elif venue.startswith("univ3"):
+        protocol = "univ3"
+    else:
+        protocol = "univ4"
+
+    protocol_fee = parse_optional_univ4_protocol_fee(
+        pool.get("protocol_fee"), f"{venue}.protocol_fee"
+    )
+    if protocol_fee == 0:
+        return
+    if protocol != "univ4":
+        raise ValueError(f"{venue}.protocol_fee is only supported for univ4 pools")
+    lp_fee = projected.get("fee_pips")
+    if type(lp_fee) is not int:
+        return
+    raw_orientation = projected.get("orientation", DEFAULT_VENUE_ORIENTATIONS.get(venue))
+    if not isinstance(raw_orientation, str) or raw_orientation not in ("eth_reth", "reth_weth"):
+        raise ValueError(f"invalid orientation {raw_orientation!r} for venue {venue!r}")
+    projected["fee_pips"] = resolve_univ4_pool_swap_fee_pips(
+        venue=venue,
+        protocol=protocol,
+        orientation=raw_orientation,
+        lp_fee_pips=lp_fee,
+        protocol_fee=protocol_fee,
+    )
+
+
 def build_rust_cl_split_request(
     pools: Sequence[Mapping[str, Any]],
     exchange_rate_wad: int,
@@ -2105,6 +2162,8 @@ def build_rust_cl_split_request(
             value = pool.get(key)
             if value is not None:
                 projected[key] = value
+        if usable:
+            _fold_univ4_protocol_fee_into_rust_pool(pool, projected)
         rust_pools.append(projected)
     request: dict[str, Any] = {
         "exchange_rate_wad": rate,

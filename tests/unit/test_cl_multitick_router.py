@@ -20,6 +20,7 @@ from oasis_agent.fastpath.cl_depth_quote import (
     UNISWAP_MAX_TICK,
     UNISWAP_MIN_TICK,
     WAD,
+    calculate_univ4_swap_fee,
     ekubo_tick_to_fixed_sqrt_ratio_x128,
     quote_cl_exact_out_eth_for_reth,
     quote_pool_exact_out_eth_for_reth,
@@ -427,7 +428,7 @@ def test_multitick_fail_closed_validation_on_hostile_tick_deltas_and_types() -> 
     with pytest.raises(TypeError, match="strict int"):
         TickLiquidityDelta(1.0, 0)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="strict int"):
-        TickLiquidityDelta(0, True)  # type: ignore[arg-type]
+        TickLiquidityDelta(0, True)
     with pytest.raises(ValueError, match="shadow-only"):
         ClMultiTickQuote(
             venue="univ3_100",
@@ -738,9 +739,9 @@ def test_split_router_with_multitick_deltas_unlocks_25_reth_and_fails_closed_whe
     with pytest.raises(TypeError, match="strict int"):
         optimize_multivenue_split_exact_out(
             pools_5,
-            1.5,
+            1.5,  # type: ignore[arg-type]
             BLOCK_26694373_EXCHANGE_RATE_WAD,
-            base_fee_wei=0,  # type: ignore[arg-type]
+            base_fee_wei=0,
         )
     with pytest.raises(ValueError, match="non-empty"):
         build_multivenue_split_ladder(
@@ -811,3 +812,283 @@ def test_split_router_with_multitick_deltas_unlocks_25_reth_and_fails_closed_whe
     )
     assert q_direct.eth_in_wei == q_single_direct.eth_in_wei
     assert BPS_SCALE == 10_000
+
+
+def _block_26701700_pools(*, with_protocol_fee: bool = True) -> list[dict[str, Any]]:
+    """Return exact Ethereum Mainnet block 26,701,700 5-venue state (Wave 14/15 probe.json)."""
+    c1_proto = 4_097_000 if with_protocol_fee else 0
+    e8_proto = 512_125 if with_protocol_fee else 0
+    return [
+        {
+            "venue": "univ3_100",
+            "orientation": "reth_weth",
+            "tick_spacing": 1,
+            "fee_pips": 100,
+            "tick": 1_571,
+            "sqrt_price_x96": 85_702_342_881_059_841_580_779_280_873,
+            "liquidity": 207_231_076_146_990_996_711,
+            "usable": True,
+        },
+        {
+            "venue": "univ3_500",
+            "orientation": "reth_weth",
+            "tick_spacing": 10,
+            "fee_pips": 500,
+            "tick": 1_565,
+            "sqrt_price_x96": 85_676_865_908_652_619_632_824_780_235,
+            "liquidity": 37_547_080_933_288_728_225,
+            "usable": True,
+        },
+        {
+            "venue": "univ4_eth_reth_c1acf514",
+            "orientation": "eth_reth",
+            "tick_spacing": 205,
+            "fee_pips": 20_500,
+            "protocol_fee": c1_proto,
+            "tick": -1_369,
+            "sqrt_price_x96": 73_988_455_748_230_334_615_423_663_893,
+            "liquidity": 3_644_117_579_514_972_831_030,
+            "usable": True,
+        },
+        {
+            "venue": "univ4_eth_reth_e8cd99d0",
+            "orientation": "eth_reth",
+            "tick_spacing": 10,
+            "fee_pips": 500,
+            "protocol_fee": e8_proto,
+            "tick": -1_563,
+            "sqrt_price_x96": 73_273_101_186_649_378_996_118_074_412,
+            "liquidity": 12_664_809_691_715_895_223,
+            "usable": True,
+        },
+        {
+            "venue": EKUBO_ETH_RETH_VENUE,
+            "orientation": "eth_reth",
+            "tick_spacing": 1_000,
+            "fee_u64": EKUBO_ETH_RETH_FEE_U64,
+            "tick": -158_175,
+            "sqrt_ratio_raw": 38_107_944_355_029_531_064_202_071_734,
+            "fixed_sqrt_ratio_x128": 314_407_131_969_620_132_676_481_290_300_135_833_600,
+            "liquidity": 2_998_579_885_061_731_080_014,
+            "usable": True,
+        },
+    ]
+
+
+def _block_26701700_tick_deltas() -> dict[str, tuple[TickLiquidityDelta, ...]]:
+    """Exact 24 bitmap-discovered tick deltas on Ethereum Mainnet block 26,701,700."""
+    return {
+        "univ3_100": (
+            TickLiquidityDelta(1_572, -207_230_842_049_758_324_360),
+            TickLiquidityDelta(1_604, 467_414_764_884_382_081_086_822),
+            TickLiquidityDelta(1_609, -467_414_764_884_382_081_086_822),
+            TickLiquidityDelta(1_612, 41_018_424_576_100_028_816_951),
+            TickLiquidityDelta(1_616, 43_326_871_069_278_439_063_297),
+            TickLiquidityDelta(1_618, 46_140_120_558_218_580_558_699),
+            TickLiquidityDelta(1_619, 897_680_878_300_143_488_732_965),
+            TickLiquidityDelta(1_620, 20_818_451_687_712_353_092_153),
+        ),
+        "univ3_500": (
+            TickLiquidityDelta(1_590, 145_184_812_197_075_760_684),
+            TickLiquidityDelta(1_690, -145_184_812_197_075_760_684),
+            TickLiquidityDelta(1_930, -30_746_583_760_054_322_625),
+            TickLiquidityDelta(2_870, -6_787_419_675_110_510_402),
+        ),
+        "univ4_eth_reth_c1acf514": (TickLiquidityDelta(-1_435, 3_644_117_579_514_972_831_030),),
+        "univ4_eth_reth_e8cd99d0": (
+            TickLiquidityDelta(-3_570, 12_090_889_806_664_868_265),
+            TickLiquidityDelta(-1_830, 410_327_087_092_509_836),
+            TickLiquidityDelta(-1_660, 163_592_797_958_517_122),
+        ),
+        EKUBO_ETH_RETH_VENUE: (
+            TickLiquidityDelta(-166_000, 0),
+            TickLiquidityDelta(-165_000, 663_471_091_074_101_103_983),
+            TickLiquidityDelta(-164_000, 1_231_518_171_624_183_143_352),
+            TickLiquidityDelta(-163_000, 44_800_224_225_427_293_606),
+            TickLiquidityDelta(-162_000, 107_122_770_778_636_906_343),
+            TickLiquidityDelta(-161_000, 0),
+            TickLiquidityDelta(-160_000, 0),
+            TickLiquidityDelta(-159_000, 0),
+        ),
+    }
+
+
+def test_multitick_router_univ4_protocol_fee_block_26701700_zero_wei_evm_match_and_parity() -> None:
+    """Multi-tick quoter and split router honor UniV4 protocol_fee with 0-wei EVM parity."""
+    rate_wad = 1_178_421_092_960_049_621
+    base_fee_wei = 180_903_106
+    pools_proto = _block_26701700_pools(with_protocol_fee=True)
+    deltas = _block_26701700_tick_deltas()
+    c1 = next(p for p in pools_proto if p["venue"] == "univ4_eth_reth_c1acf514")
+    e8 = next(p for p in pools_proto if p["venue"] == "univ4_eth_reth_e8cd99d0")
+    reth_out_c1 = 5_084_749_900_694_520_684
+
+    # 1. Exact 0-wei match vs real Ethereum Mainnet EVM (tri_split_20reth.json) and single-tick!
+    q_direct = quote_cl_multitick_exact_out(
+        venue="univ4_eth_reth_c1acf514",
+        orientation="eth_reth",
+        reth_out_wei=reth_out_c1,
+        tick=c1["tick"],
+        tick_spacing=205,
+        liquidity=c1["liquidity"],
+        sqrt_price=c1["sqrt_price_x96"],
+        fee_num=20_500,
+        fee_denom=FEE_PIPS_DENOMINATOR,
+        tick_deltas=deltas["univ4_eth_reth_c1acf514"],
+        exchange_rate_wad=rate_wad,
+        protocol="univ4",
+        protocol_fee=4_097_000,
+    )
+    q_pool = quote_pool_multitick_exact_out(
+        c1,
+        reth_out_c1,
+        tick_deltas=deltas["univ4_eth_reth_c1acf514"],
+        exchange_rate_wad=rate_wad,
+    )
+    q_pool_str = quote_pool_multitick_exact_out(
+        c1 | {"protocol_fee": "4097000"},
+        reth_out_c1,
+        tick_deltas=deltas["univ4_eth_reth_c1acf514"],
+        exchange_rate_wad=rate_wad,
+    )
+    q_single = quote_pool_exact_out_eth_for_reth(c1, reth_out_c1, exchange_rate_wad=rate_wad)
+    assert q_pool == q_direct
+    assert q_pool_str == q_direct
+    assert q_direct.fully_filled is True
+    assert q_direct.ticks_crossed == 0
+    assert q_direct.eth_in_wei == 5_967_336_322_398_841_549
+    assert q_direct.final_sqrt_price == 73_877_906_244_081_175_287_309_362_793
+    assert q_direct.final_tick == -1_399
+    assert q_single is not None
+    assert q_direct.eth_in_wei == q_single.eth_in_wei
+    assert q_direct.final_sqrt_price == q_single.sqrt_price_next
+
+    # 2. Multi-tick crossing on e8cd99d0 (2 ticks crossed: -1660 & -1830) with protocol_fee=512125.
+    e8_folded = e8 | {"fee_pips": 625, "protocol_fee": 0}
+    e8_no_proto = e8 | {"protocol_fee": 0}
+    q_e8_proto = quote_pool_multitick_exact_out(
+        e8, 5 * 10**17, tick_deltas=deltas["univ4_eth_reth_e8cd99d0"], exchange_rate_wad=rate_wad
+    )
+    q_e8_folded = quote_pool_multitick_exact_out(
+        e8_folded,
+        5 * 10**17,
+        tick_deltas=deltas["univ4_eth_reth_e8cd99d0"],
+        exchange_rate_wad=rate_wad,
+    )
+    q_e8_no_proto = quote_pool_multitick_exact_out(
+        e8_no_proto,
+        5 * 10**17,
+        tick_deltas=deltas["univ4_eth_reth_e8cd99d0"],
+        exchange_rate_wad=rate_wad,
+    )
+    assert q_e8_proto is not None and q_e8_folded is not None and q_e8_no_proto is not None
+    assert q_e8_proto.fully_filled is True and q_e8_proto.ticks_crossed >= 2
+    assert q_e8_proto == q_e8_folded
+    assert q_e8_proto.eth_in_wei > q_e8_no_proto.eth_in_wei
+
+    # 3. Full 5-venue block 26,701,700 split ladder: (lp_fee + protocol_fee) == folded swap_fee!
+    pools_folded = []
+    for p in pools_proto:
+        if p["venue"].startswith("univ4"):
+            swap_fee = calculate_univ4_swap_fee(
+                p["fee_pips"], p["protocol_fee"], zero_for_one=(p["orientation"] == "eth_reth")
+            )
+            pools_folded.append(p | {"fee_pips": swap_fee, "protocol_fee": 0})
+        else:
+            pools_folded.append(dict(p))
+
+    ladder_proto = build_multivenue_split_ladder(
+        pools_proto,
+        rate_wad,
+        base_fee_wei,
+        probe_sizes_reth_wei=DEFAULT_SPLIT_LADDER_PROBE_SIZES_RETH_WEI,
+        incremental_leg_gas=48_500,
+        tick_deltas_by_venue=deltas,
+    )
+    ladder_folded = build_multivenue_split_ladder(
+        pools_folded,
+        rate_wad,
+        base_fee_wei,
+        probe_sizes_reth_wei=DEFAULT_SPLIT_LADDER_PROBE_SIZES_RETH_WEI,
+        incremental_leg_gas=48_500,
+        tick_deltas_by_venue=deltas,
+    )
+    assert ladder_proto == ladder_folded
+    # 20 rETH tri-split remains feasible and strictly reflects the +10 bps UniV4 protocol fee.
+    ladder_no_proto = build_multivenue_split_ladder(
+        _block_26701700_pools(with_protocol_fee=False),
+        rate_wad,
+        base_fee_wei,
+        probe_sizes_reth_wei=(20 * 10**18,),
+        incremental_leg_gas=48_500,
+        tick_deltas_by_venue=deltas,
+    )
+    plan_20_proto = ladder_proto[-1]
+    plan_20_no_proto = ladder_no_proto[0]
+    assert plan_20_proto.feasible is True and plan_20_proto.is_split is True
+    assert plan_20_proto.total_all_in_cost_wei is not None
+    assert plan_20_no_proto.total_all_in_cost_wei is not None
+    assert plan_20_proto.total_all_in_cost_wei > plan_20_no_proto.total_all_in_cost_wei
+
+    # 4. Upper-12-bit oneForZero extraction for reth_weth orientation on UniV4.
+    asym = (750 << 12) | 125
+    q_up_proto = quote_cl_multitick_exact_out(
+        venue="univ4_reth_weth_custom",
+        orientation="reth_weth",
+        reth_out_wei=10**16,
+        tick=1_571,
+        tick_spacing=1,
+        liquidity=207_231_076_146_990_996_711,
+        sqrt_price=85_702_342_881_059_841_580_779_280_873,
+        fee_num=500,
+        fee_denom=FEE_PIPS_DENOMINATOR,
+        protocol="univ4",
+        protocol_fee=asym,
+    )
+    q_up_expected = quote_cl_multitick_exact_out(
+        venue="univ4_reth_weth_custom",
+        orientation="reth_weth",
+        reth_out_wei=10**16,
+        tick=1_571,
+        tick_spacing=1,
+        liquidity=207_231_076_146_990_996_711,
+        sqrt_price=85_702_342_881_059_841_580_779_280_873,
+        fee_num=calculate_univ4_swap_fee(500, asym, zero_for_one=False),
+        fee_denom=FEE_PIPS_DENOMINATOR,
+        protocol="univ4",
+    )
+    assert q_up_proto == q_up_expected
+
+    # 5. Fail-closed checks: proto_dir > 1000, non-univ4 protocol_fee, bool/float types.
+    with pytest.raises(ValueError, match="MAX_PROTOCOL_FEE"):
+        quote_pool_multitick_exact_out(c1 | {"protocol_fee": 1_001}, 10**16)
+    with pytest.raises(ValueError, match="only supported for univ4"):
+        quote_pool_multitick_exact_out(pools_proto[0] | {"protocol_fee": 125}, 10**16)
+    with pytest.raises(TypeError, match="strict int"):
+        quote_cl_multitick_exact_out(
+            venue="univ4_eth_reth_c1acf514",
+            orientation="eth_reth",
+            reth_out_wei=10**16,
+            tick=c1["tick"],
+            tick_spacing=205,
+            liquidity=c1["liquidity"],
+            sqrt_price=c1["sqrt_price_x96"],
+            fee_num=20_500,
+            fee_denom=FEE_PIPS_DENOMINATOR,
+            protocol="univ4",
+            protocol_fee=True,
+        )
+    with pytest.raises(TypeError, match="strict int"):
+        quote_cl_multitick_exact_out(
+            venue="univ4_eth_reth_c1acf514",
+            orientation="eth_reth",
+            reth_out_wei=10**16,
+            tick=c1["tick"],
+            tick_spacing=205,
+            liquidity=c1["liquidity"],
+            sqrt_price=c1["sqrt_price_x96"],
+            fee_num=20_500,
+            fee_denom=FEE_PIPS_DENOMINATOR,
+            protocol="univ4",
+            protocol_fee=4_097_000.0,  # type: ignore[arg-type]
+        )

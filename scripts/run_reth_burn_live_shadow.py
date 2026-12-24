@@ -60,6 +60,7 @@ from oasis_agent.fastpath.cl_depth_quote import (
     DEFAULT_PROBE_SIZE_RETH_WEI,
     DEFAULT_VENUE_TICK_SPACINGS,
     build_venue_size_ladder,
+    calculate_univ4_swap_fee,
 )
 from oasis_agent.fastpath.cl_multitick_router import TickLiquidityDelta
 from oasis_agent.fastpath.cl_tick_bitmap import (
@@ -463,7 +464,9 @@ def _parse_v4_stateview(
         "usable": False,
         "status": "subcall_failed",
         "fee_pips": None,
+        "lp_fee_pips": None,
         "protocol_fee": None,
+        "swap_fee_pips": None,
         "sqrt_price_x96": 0,
         "tick": None,
         "liquidity": 0,
@@ -491,6 +494,7 @@ def _parse_v4_stateview(
     base["tick"] = tick
     base["protocol_fee"] = protocol_fee
     base["fee_pips"] = lp_fee
+    base["lp_fee_pips"] = lp_fee
     base["liquidity"] = liquidity
 
     if sqrt_price == 0:
@@ -499,9 +503,20 @@ def _parse_v4_stateview(
     if lp_fee >= FEE_DENOMINATOR:
         base["status"] = "invalid_lp_fee"
         return base
+    try:
+        effective_swap_fee_pips = calculate_univ4_swap_fee(
+            lp_fee, protocol_fee, zero_for_one=invert
+        )
+    except ValueError:
+        base["status"] = "invalid_protocol_fee"
+        return base
+    if effective_swap_fee_pips >= FEE_DENOMINATOR:
+        base["status"] = "invalid_swap_fee"
+        return base
+    base["swap_fee_pips"] = effective_swap_fee_pips
 
     spot = spot_rate_wad(sqrt_price, invert=invert)
-    cost = effective_cost_wad(sqrt_price, lp_fee, invert=invert)
+    cost = effective_cost_wad(sqrt_price, effective_swap_fee_pips, invert=invert)
     base["spot_rate_wad"] = spot
     base["effective_cost_wad"] = cost
 

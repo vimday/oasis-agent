@@ -48,6 +48,7 @@ from oasis_agent.fastpath.burn_win_model import (
 from oasis_agent.fastpath.cl_depth_quote import (
     DEFAULT_PROBE_SIZE_RETH_WEI,
     DEFAULT_VENUE_TICK_SPACINGS,
+    calculate_univ4_swap_fee,
     uniswap_tick_to_sqrt_price_x96,
 )
 from oasis_agent.fastpath.cl_multitick_router import (
@@ -127,6 +128,7 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
 )
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
+from scripts import probe_reth_cl_tick_bitmaps
 from scripts.run_reth_burn_live_shadow import (
     LEDGER_NAME,
     MULTICALL3,
@@ -700,11 +702,13 @@ def _build_multicall_returns(
     v4_sqrt: int | None = None,
     v4_tick: int | None = None,
     v4_lp_fee: int = 100,
+    v4_protocol_fee: int = 0,
     v4_liq: int = 10**22,
     v4_2_ok: bool | None = None,
     v4_2_sqrt: int | None = None,
     v4_2_tick: int | None = None,
     v4_2_lp_fee: int = 100,
+    v4_2_protocol_fee: int = 0,
     v4_2_liq: int = 10**22,
     ekubo_ok: bool = True,
     ekubo_sqrt_raw: int | None = None,
@@ -766,13 +770,20 @@ def _build_multicall_returns(
         # UniV4 StateView pool 1 (direct ETH/rETH 0xc1acf514...)
         (
             v4_ok,
-            (_word(sqrt_v4) + _int_word(tick_v4) + _word(0) + _word(v4_lp_fee)) if v4_ok else b"",
+            (_word(sqrt_v4) + _int_word(tick_v4) + _word(v4_protocol_fee) + _word(v4_lp_fee))
+            if v4_ok
+            else b"",
         ),
         (v4_ok, _word(v4_liq) if v4_ok else b""),
         # UniV4 StateView pool 2 (direct ETH/rETH 0xe8cd99d0...)
         (
             second_v4_ok,
-            (_word(sqrt_v4_2) + _int_word(tick_v4_2) + _word(0) + _word(v4_2_lp_fee))
+            (
+                _word(sqrt_v4_2)
+                + _int_word(tick_v4_2)
+                + _word(v4_2_protocol_fee)
+                + _word(v4_2_lp_fee)
+            )
             if second_v4_ok
             else b"",
         ),
@@ -4456,3 +4467,345 @@ def test_run_live_shadow_bitmap_real_rust_bridge_parity_and_primary(
         assert (
             blk_pr["split_routing_ladder"][-1]["feasible"] is True or blk_pr is primary["blocks"][2]
         )
+
+
+def test_live_v4_slot0_protocol_fee_propagation_and_zero_wei_rust_parity() -> None:
+    """Live StateView.getSlot0() protocolFee propagates to spot, depth, split, and Rust parity."""
+    # Exact Ethereum Mainnet block 26,701,700 5-venue state (both UniV4 pools have protocolFee!).
+    b_block = 26_701_700
+    rate_wad = 1_178_421_092_960_049_621
+    base_fee_wei = 180_903_106
+    c1_sqrt = 73_988_455_748_230_334_615_423_663_893
+    e8_sqrt = 73_273_101_186_649_378_996_118_074_412
+    kwargs_26701700: dict[str, Any] = {
+        "exchange_rate": rate_wad,
+        "total_collateral": 10**18,
+        "v3_sqrt_100": 85_702_342_881_059_841_580_779_280_873,
+        "v3_tick_100": 1_571,
+        "v3_liq_100": 207_231_076_146_990_996_711,
+        "v3_sqrt_500": 85_676_865_908_652_619_632_824_780_235,
+        "v3_tick_500": 1_565,
+        "v3_liq_500": 37_547_080_933_288_728_225,
+        "v4_ok": True,
+        "v4_sqrt": c1_sqrt,
+        "v4_tick": -1_369,
+        "v4_lp_fee": 20_500,
+        "v4_protocol_fee": 4_097_000,  # (1000 << 12) | 1000 -> swap_fee = 21_480
+        "v4_liq": 3_644_117_579_514_972_831_030,
+        "v4_2_ok": True,
+        "v4_2_sqrt": e8_sqrt,
+        "v4_2_tick": -1_563,
+        "v4_2_lp_fee": 500,
+        "v4_2_protocol_fee": 512_125,  # (125 << 12) | 125 -> swap_fee = 625
+        "v4_2_liq": 12_664_809_691_715_895_223,
+        "ekubo_ok": True,
+        "ekubo_sqrt_raw": 38_107_944_355_029_531_064_202_071_734,
+        "ekubo_tick": -158_175,
+        "ekubo_liq": 2_998_579_885_061_731_080_014,
+    }
+
+    # 1. parse_multicall_state records lp_fee_pips, protocol_fee, swap_fee_pips, and spot cost.
+    state = parse_multicall_state(b_block, _build_multicall_returns(b_block, **kwargs_26701700))
+    by_venue = {p["venue"]: p for p in state["pools"]}
+    c1 = by_venue["univ4_eth_reth_c1acf514"]
+    e8 = by_venue["univ4_eth_reth_e8cd99d0"]
+    assert c1["usable"] is True and c1["status"] == "ok"
+    assert c1["fee_pips"] == 20_500
+    assert c1["lp_fee_pips"] == 20_500
+    assert c1["protocol_fee"] == 4_097_000
+    assert c1["swap_fee_pips"] == calculate_univ4_swap_fee(20_500, 4_097_000, zero_for_one=True)
+    assert c1["swap_fee_pips"] == 21_480
+    assert c1["effective_cost_wad"] == effective_cost_wad(c1_sqrt, 21_480, invert=True)
+    assert c1["effective_cost_wad"] > effective_cost_wad(c1_sqrt, 20_500, invert=True)
+
+    assert e8["usable"] is True and e8["status"] == "ok"
+    assert e8["fee_pips"] == 500
+    assert e8["lp_fee_pips"] == 500
+    assert e8["protocol_fee"] == 512_125
+    assert e8["swap_fee_pips"] == 625
+    assert e8["effective_cost_wad"] == effective_cost_wad(e8_sqrt, 625, invert=True)
+    assert e8["effective_cost_wad"] > effective_cost_wad(e8_sqrt, 500, invert=True)
+
+    # Marginal cost reflects real swap_fee_pips (no 10-bps phantom spread!).
+    assert state["marginal_best_dex_venue"] == "univ4_eth_reth_e8cd99d0"
+    assert state["marginal_best_dex_effective_cost_wad"] == e8["effective_cost_wad"]
+
+    # 2. Fail-closed graceful handling of invalid protocol_fee (>1000) or 100% swap_fee.
+    bad_proto_state = parse_multicall_state(
+        b_block,
+        _build_multicall_returns(
+            b_block,
+            **(kwargs_26701700 | {"v4_protocol_fee": (1_000 << 12) | 1_001}),
+        ),
+    )
+    bad_c1 = next(p for p in bad_proto_state["pools"] if p["venue"] == "univ4_eth_reth_c1acf514")
+    assert bad_c1["usable"] is False
+    assert bad_c1["status"] == "invalid_protocol_fee"
+    assert bad_c1["swap_fee_pips"] is None
+
+    sat_swap_state = parse_multicall_state(
+        b_block,
+        _build_multicall_returns(
+            b_block,
+            **(kwargs_26701700 | {"v4_lp_fee": 999_999, "v4_protocol_fee": 1_000}),
+        ),
+    )
+    sat_c1 = next(p for p in sat_swap_state["pools"] if p["venue"] == "univ4_eth_reth_c1acf514")
+    assert sat_c1["usable"] is False
+    assert sat_c1["status"] == "invalid_swap_fee"
+
+    # 3. Rust projection in both reth_shadow_monitor & probe_reth_cl_tick_bitmaps folds
+    #    protocol_fee into fee_pips and omits protocol_fee (ZERO double-counting!).
+    rust_req = build_rust_cl_split_request(
+        state["pools"],
+        rate_wad,
+        base_fee_wei,
+        probe_sizes_reth_wei=(10**17, 10**18, 5 * 10**18),
+        incremental_leg_gas=48_500,
+    )
+    rust_by_venue = {p["venue"]: p for p in rust_req["pools"]}
+    assert rust_by_venue["univ4_eth_reth_c1acf514"]["fee_pips"] == 21_480
+    assert "protocol_fee" not in rust_by_venue["univ4_eth_reth_c1acf514"]
+    assert "swap_fee_pips" not in rust_by_venue["univ4_eth_reth_c1acf514"]
+    assert rust_by_venue["univ4_eth_reth_e8cd99d0"]["fee_pips"] == 625
+    assert "protocol_fee" not in rust_by_venue["univ4_eth_reth_e8cd99d0"]
+    assert rust_by_venue["univ3_100"]["fee_pips"] == 100
+    assert rust_by_venue["univ3_500"]["fee_pips"] == 500
+
+    # Unusable pool with invalid_protocol_fee does not crash build_rust_cl_split_request.
+    bad_rust_req = build_rust_cl_split_request(
+        bad_proto_state["pools"],
+        rate_wad,
+        base_fee_wei,
+        probe_sizes_reth_wei=(10**17,),
+        incremental_leg_gas=48_500,
+    )
+    bad_rust_c1 = next(p for p in bad_rust_req["pools"] if p["venue"] == "univ4_eth_reth_c1acf514")
+    assert bad_rust_c1["usable"] is False
+
+    probe_c1 = probe_reth_cl_tick_bitmaps._rust_pool(c1)
+    probe_e8 = probe_reth_cl_tick_bitmaps._rust_pool(e8)
+    assert probe_c1["fee_pips"] == 21_480 and "protocol_fee" not in probe_c1
+    assert probe_e8["fee_pips"] == 625 and "protocol_fee" not in probe_e8
+    assert set(probe_c1) <= set(probe_reth_cl_tick_bitmaps.RUST_POOL_KEYS)
+    assert probe_reth_cl_tick_bitmaps._rust_pool(bad_c1)["usable"] is False
+
+    # 4. evaluate_live_block parity mode: 0-wei parity with _PythonSplitBridge AND real Rust!
+    deltas_26701700: dict[str, tuple[TickLiquidityDelta, ...]] = {
+        "univ3_100": (
+            TickLiquidityDelta(1_572, -207_230_842_049_758_324_360),
+            TickLiquidityDelta(1_604, 467_414_764_884_382_081_086_822),
+            TickLiquidityDelta(1_609, -467_414_764_884_382_081_086_822),
+            TickLiquidityDelta(1_612, 41_018_424_576_100_028_816_951),
+            TickLiquidityDelta(1_616, 43_326_871_069_278_439_063_297),
+            TickLiquidityDelta(1_618, 46_140_120_558_218_580_558_699),
+            TickLiquidityDelta(1_619, 897_680_878_300_143_488_732_965),
+            TickLiquidityDelta(1_620, 20_818_451_687_712_353_092_153),
+        ),
+        "univ3_500": (
+            TickLiquidityDelta(1_590, 145_184_812_197_075_760_684),
+            TickLiquidityDelta(1_690, -145_184_812_197_075_760_684),
+            TickLiquidityDelta(1_930, -30_746_583_760_054_322_625),
+            TickLiquidityDelta(2_870, -6_787_419_675_110_510_402),
+        ),
+        "univ4_eth_reth_c1acf514": (TickLiquidityDelta(-1_435, 3_644_117_579_514_972_831_030),),
+        "univ4_eth_reth_e8cd99d0": (
+            TickLiquidityDelta(-3_570, 12_090_889_806_664_868_265),
+            TickLiquidityDelta(-1_830, 410_327_087_092_509_836),
+            TickLiquidityDelta(-1_660, 163_592_797_958_517_122),
+        ),
+        EKUBO_ETH_RETH_VENUE: (
+            TickLiquidityDelta(-166_000, 0),
+            TickLiquidityDelta(-165_000, 663_471_091_074_101_103_983),
+            TickLiquidityDelta(-164_000, 1_231_518_171_624_183_143_352),
+            TickLiquidityDelta(-163_000, 44_800_224_225_427_293_606),
+            TickLiquidityDelta(-162_000, 107_122_770_778_636_906_343),
+            TickLiquidityDelta(-161_000, 0),
+            TickLiquidityDelta(-160_000, 0),
+            TickLiquidityDelta(-159_000, 0),
+        ),
+    }
+    obs = BlockObservation(
+        block_number=b_block + 1,
+        block_hash=_bhash(701701),
+        timestamp=1_798_133_027,
+        base_fee_wei=base_fee_wei,
+        exchange_rate_wad=rate_wad,
+        reth_total_collateral_wei=10**18,
+        best_dex_effective_cost_wad=state["best_dex_effective_cost_wad"],
+        best_dex_liquidity=state["best_dex_liquidity"],
+        observed_burns=(),
+        best_dex_venue=state["best_dex_venue"],
+        pricing_block_number=b_block,
+        pools=tuple(state["pools"]),
+    )
+    ev_py_bridge = _split_eval(
+        obs,
+        tick_deltas_by_venue=deltas_26701700,
+        rust_split_mode="parity",
+        rust_split_bridge=_PythonSplitBridge(),
+    )
+    assert ev_py_bridge.rust_split_evaluated_count == 5
+    assert ev_py_bridge.rust_split_parity_mismatches == 0
+    assert ev_py_bridge.rust_split_parity_diffs == ()
+    assert ev_py_bridge.split_routing_ladder[-1].feasible is True
+
+    real_bridge = _try_split_bridge()
+    if real_bridge is not None:
+        ev_real = _split_eval(
+            obs,
+            tick_deltas_by_venue=deltas_26701700,
+            rust_split_mode="parity",
+            rust_split_bridge=real_bridge,
+        )
+        assert ev_real.rust_split_evaluated_count == 5
+        assert ev_real.rust_split_parity_mismatches == 0
+        assert ev_real.rust_split_parity_diffs == ()
+        assert ev_real.split_routing_ladder == ev_py_bridge.split_routing_ladder
+        # Verify real Rust primary mode is byte-for-byte identical to Python parity mode!
+        ev_primary = _split_eval(
+            obs,
+            tick_deltas_by_venue=deltas_26701700,
+            rust_split_mode="primary",
+            rust_split_bridge=real_bridge,
+        )
+        assert ev_primary.split_routing_ladder == ev_real.split_routing_ladder
+
+
+def test_probe_reth_cl_tick_bitmaps_protocol_fee_end_to_end_rust_parity(tmp_path: Path) -> None:
+    """End-to-end 4-RPC bitmap probe with live block 26,701,700 UniV4 protocolFee + 0-wei Rust."""
+    b_block = 26_701_700
+    block_hash = _bhash(701700)
+    parent_hash = _bhash(701699)
+    rate_wad = 1_178_421_092_960_049_621
+    base_fee_wei = 180_903_106
+    c1_sqrt = 73_988_455_748_230_334_615_423_663_893
+    e8_sqrt = 73_273_101_186_649_378_996_118_074_412
+    c1_liq = 3_644_117_579_514_972_831_030
+    e8_liq = 12_664_809_691_715_895_223
+    pass1_base = _build_multicall_returns(
+        b_block,
+        exchange_rate=rate_wad,
+        total_collateral=10**18,
+        v3_sqrt_100=85_702_342_881_059_841_580_779_280_873,
+        v3_tick_100=1_571,
+        v3_liq_100=207_231_076_146_990_996_711,
+        v3_sqrt_500=85_676_865_908_652_619_632_824_780_235,
+        v3_tick_500=1_565,
+        v3_liq_500=37_547_080_933_288_728_225,
+        v4_ok=True,
+        v4_sqrt=c1_sqrt,
+        v4_tick=-1_369,
+        v4_lp_fee=20_500,
+        v4_protocol_fee=4_097_000,
+        v4_liq=c1_liq,
+        v4_2_ok=True,
+        v4_2_sqrt=e8_sqrt,
+        v4_2_tick=-1_563,
+        v4_2_lp_fee=500,
+        v4_2_protocol_fee=512_125,
+        v4_2_liq=e8_liq,
+        ekubo_ok=True,
+        ekubo_sqrt_raw=38_107_944_355_029_531_064_202_071_734,
+        ekubo_tick=-158_175,
+        ekubo_liq=2_998_579_885_061_731_080_014,
+    )
+    v4_c1_id = UNIV4_POOLS[0][1]
+    ekubo_slots = {
+        compute_ekubo_tick_info_slot(EKUBO_ETH_RETH_POOL_ID, -159_000 - 1_000 * k): (0, 0)
+        for k in range(16)
+    }
+
+    def _http_post(_url: str, body: bytes) -> tuple[int, bytes]:
+        req = json.loads(body)
+        if req["method"] == "eth_getBlockByNumber":
+            result: object = {
+                "number": hex(b_block),
+                "hash": block_hash,
+                "parentHash": parent_hash,
+                "timestamp": hex(1_798_133_015),
+                "baseFeePerGas": hex(base_fee_wei),
+            }
+            return 200, json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}).encode()
+        data = bytes.fromhex(req["params"][0]["data"][2:])
+        (calls,) = abi_decode(["(address,bool,bytes)[]"], data[4:])
+        if len(calls) == TOTAL_SUBCALLS + 2:
+            items = [
+                *pass1_base,
+                (True, _word(1)),
+                (True, bytes.fromhex(parent_hash[2:])),
+            ]
+        else:
+            items = []
+            for target, _allow, raw_cd in calls:
+                tgt = target.lower()
+                sel = bytes(raw_cd[:4])
+                args = bytes(raw_cd[4:])
+                if tgt == MULTICALL3 and sel == SEL_GET_BLOCK_NUMBER:
+                    items.append((True, _word(b_block)))
+                elif (
+                    tgt == MULTICALL3 and sel == probe_reth_cl_tick_bitmaps.SEL_GET_LAST_BLOCK_HASH
+                ):
+                    items.append((True, bytes.fromhex(parent_hash[2:])))
+                elif sel == UNIV3_TICK_BITMAP_SELECTOR:
+                    items.append((True, _word(0)))
+                elif sel == UNIV4_GET_TICK_BITMAP_SELECTOR:
+                    pid = "0x" + args[:32].hex()
+                    wpos = int.from_bytes(args[32:], "big", signed=True)
+                    # Bit 249 in word -1 for c1acf514 = tick -1435 (exact mainnet cliff!).
+                    word_val = (1 << 249) if (pid == v4_c1_id and wpos == -1) else 0
+                    items.append((True, _word(word_val)))
+                elif sel == UNIV4_GET_TICK_LIQUIDITY_SELECTOR:
+                    pid = "0x" + args[:32].hex()
+                    t = int.from_bytes(args[32:], "big", signed=True)
+                    if pid == v4_c1_id and t == -1_435:
+                        items.append((True, _word(c1_liq) + _int_word(c1_liq)))
+                    else:
+                        items.append((True, _word(0) + _word(0)))
+                elif tgt == EKUBO_CORE and sel == EKUBO_SLOAD_SELECTOR:
+                    slots = [
+                        int.from_bytes(args[i : i + 32], "big") for i in range(0, len(args), 32)
+                    ]
+                    words = [
+                        encode_ekubo_tick_info_word(*ekubo_slots.get(slot, (0, 0)))
+                        for slot in slots
+                    ]
+                    items.append((True, b"".join(words)))
+                else:
+                    items.append((False, b""))
+        encoded = "0x" + abi_encode(["(bool,bytes)[]"], [items]).hex()
+        return 200, json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": encoded}).encode()
+
+    real_bridge = _try_split_bridge()
+    kernel: Any = real_bridge if real_bridge is not None else _PythonSplitBridge()
+    report = probe_reth_cl_tick_bitmaps.run_tick_bitmap_probe(
+        tmp_path / "probe_proto.json",
+        rpc_url=RPC_URL,
+        min_interval_ms=0,
+        probe_sizes_reth_wei=(10**17, 10**18, 5 * 10**18),
+        use_rust_kernel=True,
+        rust_kernel=kernel,
+        block=b_block,
+        http_post=_http_post,
+        clock=lambda: 1_798_133_015_000,
+    )
+    assert report["fault"] is None
+    assert report["rpc"]["requests_used"] == 4
+    pools_by_venue = {p["venue"]: p for p in report["pools"]}
+    assert pools_by_venue["univ4_eth_reth_c1acf514"]["lp_fee_pips"] == 20_500
+    assert pools_by_venue["univ4_eth_reth_c1acf514"]["protocol_fee"] == 4_097_000
+    assert pools_by_venue["univ4_eth_reth_c1acf514"]["swap_fee_pips"] == 21_480
+    assert pools_by_venue["univ4_eth_reth_c1acf514"]["effective_cost_wad"] == str(
+        effective_cost_wad(c1_sqrt, 21_480, invert=True)
+    )
+    assert pools_by_venue["univ4_eth_reth_e8cd99d0"]["lp_fee_pips"] == 500
+    assert pools_by_venue["univ4_eth_reth_e8cd99d0"]["protocol_fee"] == 512_125
+    assert pools_by_venue["univ4_eth_reth_e8cd99d0"]["swap_fee_pips"] == 625
+    assert pools_by_venue["univ4_eth_reth_e8cd99d0"]["effective_cost_wad"] == str(
+        effective_cost_wad(e8_sqrt, 625, invert=True)
+    )
+    assert report["rust_kernel"]["status"] == "ok"
+    assert report["rust_kernel"]["parity_ok"] is True
+    assert report["rust_kernel"]["mismatches"] == []
+    assert report["rust_kernel"]["max_abs_diff_wei"] == "0"
+    _assert_no_float_values(report)

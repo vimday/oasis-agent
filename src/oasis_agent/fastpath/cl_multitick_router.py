@@ -46,8 +46,12 @@ from oasis_agent.fastpath.cl_depth_quote import (
     Q256,
     UNISWAP_MAX_TICK,
     UNISWAP_MIN_TICK,
+    UNIV4_PROTOCOL_FEE_UINT24_MAX,
     WAD,
+    calculate_univ4_swap_fee,
     ekubo_tick_to_fixed_sqrt_ratio_x128,
+    parse_optional_univ4_protocol_fee,
+    resolve_univ4_pool_swap_fee_pips,
     uniswap_tick_to_sqrt_price_x96,
 )
 from oasis_agent.fastpath.ekubo_math import UINT128_MAX
@@ -659,6 +663,7 @@ def quote_cl_multitick_exact_out(
     is_ekubo: bool = False,
     exchange_rate_wad: int | None = None,
     protocol: str | None = None,
+    protocol_fee: int = 0,
 ) -> ClMultiTickQuote:
     """Compute an exact pure-integer multi-tick ETH-in quote for ``reth_out_wei`` rETH out.
 
@@ -682,6 +687,9 @@ def quote_cl_multitick_exact_out(
     liq = _check_strict_int(liquidity, "liquidity", low=0, high=UINT128_MAX)
     f_denom = _check_strict_int(fee_denom, "fee_denom", low=1)
     f_num = _check_strict_int(fee_num, "fee_num", low=0, high=f_denom - 1)
+    checked_proto = _check_strict_int(
+        protocol_fee, "protocol_fee", low=0, high=UNIV4_PROTOCOL_FEE_UINT24_MAX
+    )
     checked_max_steps = _check_strict_int(max_tick_steps, "max_tick_steps", low=0)
     if exchange_rate_wad is not None:
         _check_strict_int(exchange_rate_wad, "exchange_rate_wad", low=1)
@@ -703,6 +711,22 @@ def quote_cl_multitick_exact_out(
             resolved_protocol = "univ3"
         else:
             resolved_protocol = "univ4"
+
+    if checked_proto != 0:
+        if resolved_protocol != "univ4":
+            raise ValueError(
+                f"protocol_fee is only supported for univ4 pools, got {resolved_protocol!r}"
+            )
+        if f_denom != FEE_PIPS_DENOMINATOR:
+            raise ValueError(
+                f"univ4 protocol_fee requires fee_denom == {FEE_PIPS_DENOMINATOR}, got {f_denom}"
+            )
+        f_num = calculate_univ4_swap_fee(
+            f_num,
+            checked_proto,
+            zero_for_one=(orientation == "eth_reth"),
+        )
+        f_num = _check_strict_int(f_num, "effective_swap_fee_pips", low=0, high=f_denom - 1)
 
     validated_deltas = _validate_tick_deltas(
         tick_deltas,
@@ -827,8 +851,19 @@ def _parse_usable_pool(
     if type(tick) is not int:
         raise TypeError(f"{venue}.tick must be a strict int")
 
+    explicit_protocol = pool.get("protocol")
+    if explicit_protocol is not None and explicit_protocol not in ("ekubo", "univ4", "univ3"):
+        raise ValueError(f"invalid protocol {explicit_protocol!r} for venue {venue!r}")
+
     is_ekubo = "fixed_sqrt_ratio_x128" in pool or "fee_u64" in pool or venue.startswith("ekubo")
     if is_ekubo:
+        if explicit_protocol in ("univ3", "univ4"):
+            raise ValueError(f"{venue}.protocol mismatch for Ekubo pool: {explicit_protocol!r}")
+        if (
+            parse_optional_univ4_protocol_fee(pool.get("protocol_fee"), f"{venue}.protocol_fee")
+            != 0
+        ):
+            raise ValueError(f"{venue}.protocol_fee is only supported for univ4 pools")
         min_tick, max_tick = EKUBO_MIN_TICK, EKUBO_MAX_TICK
         checked_tick = _check_strict_int(tick, f"{venue}.tick", low=min_tick, high=max_tick)
         sqrt_price = _check_strict_int(
@@ -841,6 +876,8 @@ def _parse_usable_pool(
         fee_denom = Q64
         protocol = "ekubo"
     else:
+        if explicit_protocol == "ekubo":
+            raise ValueError(f"{venue}.protocol mismatch for Uniswap pool: 'ekubo'")
         min_tick, max_tick = UNISWAP_MIN_TICK, UNISWAP_MAX_TICK
         checked_tick = _check_strict_int(tick, f"{venue}.tick", low=min_tick, high=max_tick)
         sqrt_price = _check_strict_int(
@@ -849,14 +886,25 @@ def _parse_usable_pool(
             low=1,
             high=UINT160_MAX,
         )
-        fee_num = _check_strict_int(
+        raw_fee_pips = _check_strict_int(
             pool.get("fee_pips"),
             f"{venue}.fee_pips",
             low=0,
             high=FEE_PIPS_DENOMINATOR - 1,
         )
         fee_denom = FEE_PIPS_DENOMINATOR
-        protocol = "univ3" if venue.startswith("univ3") else "univ4"
+        protocol = (
+            explicit_protocol
+            if isinstance(explicit_protocol, str)
+            else ("univ3" if venue.startswith("univ3") else "univ4")
+        )
+        fee_num = resolve_univ4_pool_swap_fee_pips(
+            venue=venue,
+            protocol=protocol,
+            orientation=raw_orientation,
+            lp_fee_pips=raw_fee_pips,
+            protocol_fee=pool.get("protocol_fee"),
+        )
 
     validated_deltas = _validate_tick_deltas(
         tick_deltas,
