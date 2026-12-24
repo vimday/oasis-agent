@@ -598,8 +598,7 @@ contract MockUniswapV3Pool is IUniswapV3Pool {
             "SPL"
         );
 
-        uint256 rethOut =
-            partialFillRethOut > 0 ? partialFillRethOut : uint256(-amountSpecified);
+        uint256 rethOut = partialFillRethOut > 0 ? partialFillRethOut : uint256(-amountSpecified);
         uint256 wethOwed = (rethOut * rethPriceWad) / 1e18;
         require(wethOwed > 0, "ZERO_WETH");
 
@@ -619,25 +618,25 @@ contract MockUniswapV3Pool is IUniswapV3Pool {
                 tickSpacing: 205,
                 hooks: IHooks(address(0))
             });
-            OasisAtomicRethBurnExecutor.TriSplitParams memory nested = OasisAtomicRethBurnExecutor
-                .TriSplitParams({
-                deadline: uint64(block.timestamp + 60),
-                ekuboPoolConfig: 0x00000000000000000000000000000000000000000020c49ba5e353f7800003e8,
-                ekuboSqrtRatioLimit: 0x00000000400065a8177fae27,
-                ekuboSwapAmount: int128(0.1 ether),
-                ekuboSkipAhead: 0,
-                uniV4PoolKey: dummyKey,
-                uniV4AmountSpecified: -int256(0.1 ether),
-                uniV4SqrtPriceLimitX96: TickMath.MIN_SQRT_PRICE + 1,
-                uniV3Pool: address(this),
-                uniV3RethOut: uint128(0.1 ether),
-                uniV3SqrtPriceLimitX96: TickMath.MAX_SQRT_PRICE - 1,
-                maxUniV3WethIn: 1 ether,
-                minTotalRethOut: 1,
-                bribeWei: 0,
-                minNetEthAfterBribe: 1,
-                minipools: none
-            });
+            OasisAtomicRethBurnExecutor.TriSplitParams memory nested =
+                OasisAtomicRethBurnExecutor.TriSplitParams({
+                    deadline: uint64(block.timestamp + 60),
+                    ekuboPoolConfig: 0x00000000000000000000000000000000000000000020c49ba5e353f7800003e8,
+                    ekuboSqrtRatioLimit: 0x00000000400065a8177fae27,
+                    ekuboSwapAmount: int128(0.1 ether),
+                    ekuboSkipAhead: 0,
+                    uniV4PoolKey: dummyKey,
+                    uniV4AmountSpecified: -int256(0.1 ether),
+                    uniV4SqrtPriceLimitX96: TickMath.MIN_SQRT_PRICE + 1,
+                    uniV3Pool: address(this),
+                    uniV3RethOut: uint128(0.1 ether),
+                    uniV3SqrtPriceLimitX96: TickMath.MAX_SQRT_PRICE - 1,
+                    maxUniV3WethIn: 1 ether,
+                    minTotalRethOut: 1,
+                    bribeWei: 0,
+                    minNetEthAfterBribe: 1,
+                    minipools: none
+                });
             OasisAtomicRethBurnExecutor(payable(msg.sender)).executeAtomicBurnTriSplit(nested);
         }
 
@@ -2295,7 +2294,8 @@ contract OasisAtomicRethBurnExecutorTest is Test {
     }
 
     function test_setApprovedUniV3Pool_allowlistValidationAndRevoke() public {
-        MockUniswapV3Pool altPool = new MockUniswapV3Pool(address(reth), address(weth), _DEX_PRICE_WAD);
+        MockUniswapV3Pool altPool =
+            new MockUniswapV3Pool(address(reth), address(weth), _DEX_PRICE_WAD);
         MockUniswapV3Pool badToken0 =
             new MockUniswapV3Pool(address(weth), address(weth), _DEX_PRICE_WAD);
         MockUniswapV3Pool badToken1 =
@@ -2343,7 +2343,9 @@ contract OasisAtomicRethBurnExecutorTest is Test {
 
         // Approving valid pool stores WETH and emits ApprovedUniV3PoolSet.
         vm.expectEmit(true, true, true, true, address(executor));
-        emit OasisAtomicRethBurnExecutor.ApprovedUniV3PoolSet(address(altPool), address(weth), owner);
+        emit OasisAtomicRethBurnExecutor.ApprovedUniV3PoolSet(
+            address(altPool), address(weth), owner
+        );
         vm.prank(owner);
         executor.setApprovedUniV3Pool(address(altPool), address(weth));
         assertEq(executor.approvedUniV3Pools(address(altPool)), address(weth));
@@ -2439,8 +2441,7 @@ contract OasisAtomicRethBurnExecutorTest is Test {
             uint256 cbBefore2 = coinbase.balance;
             vm.recordLogs();
             vm.prank(operator);
-            (uint256 burned2, uint256 owed2, uint256 redeemed2, uint256 profit2) = executor
-                .executeAtomicBurnTriSplit(
+            (uint256 burned2, uint256 owed2, uint256 redeemed2, uint256 profit2) = executor.executeAtomicBurnTriSplit(
                 _triSplitParams(
                     -int128(0.3 ether),
                     int256(0.4 ether),
@@ -2467,8 +2468,7 @@ contract OasisAtomicRethBurnExecutorTest is Test {
             vm.deal(address(reth), 100 ether);
             vm.recordLogs();
             vm.prank(operator);
-            (uint256 burned3, uint256 owed3, uint256 redeemed3, uint256 profit3) = executor
-                .executeAtomicBurnTriSplit(
+            (uint256 burned3, uint256 owed3, uint256 redeemed3, uint256 profit3) = executor.executeAtomicBurnTriSplit(
                 _triSplitParams(
                     -int128(5 ether),
                     int256(5 ether),
@@ -2526,12 +2526,7 @@ contract OasisAtomicRethBurnExecutorTest is Test {
         {
             (uint256 r5, uint256 o5, uint256 e5, uint256 p5) = executor.executeAtomicBurnTriSplit(
                 _triSplitParams(
-                    -int128(0.2 ether),
-                    int256(0.3 ether),
-                    uint128(0.5 ether),
-                    1 ether,
-                    0,
-                    none
+                    -int128(0.2 ether), int256(0.3 ether), uint128(0.5 ether), 1 ether, 0, none
                 )
             );
             assertEq(r5, 1 ether);
@@ -2587,7 +2582,9 @@ contract OasisAtomicRethBurnExecutorTest is Test {
         // Unapproved UniV3 pool.
         params.uniV3Pool = attacker;
         vm.expectRevert(
-            abi.encodeWithSelector(OasisAtomicRethBurnExecutor.UnapprovedUniV3Pool.selector, attacker)
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.UnapprovedUniV3Pool.selector, attacker
+            )
         );
         vm.prank(operator);
         executor.executeAtomicBurnTriSplit(params);

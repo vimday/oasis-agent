@@ -956,7 +956,9 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         uint160 sqrtPriceLimitX96,
         uint256 maxUniV3WethIn
     ) private {
-        if (approvedUniV3Pools[pool] == address(0)) revert UnapprovedUniV3Pool(pool);
+        if (approvedUniV3Pools[pool] == address(0)) {
+            revert UnapprovedUniV3Pool(pool);
+        }
         if (uniV3RethOut == 0) revert InvalidUniV3Amount(uniV3RethOut);
         if (maxUniV3WethIn == 0 || maxUniV3WethIn > type(uint128).max) {
             revert InvalidUniV3Amount(maxUniV3WethIn);
