@@ -50,13 +50,23 @@ DEFAULT_MAX_SLOT_WINDOW_S: Final[int] = 24
 
 PbsSimulationProtocol = Literal["eth_callBundle", "mev_simBundle"]
 BuilderProbeMethod = Literal["HEAD", "eth_chainId"]
-PbsExecutorMode = Literal["inventory", "atomic_ekubo", "atomic_univ4"]
+PbsExecutorMode = Literal["inventory", "atomic_ekubo", "atomic_univ4", "atomic_split_ekubo_univ4"]
 
 ALLOWED_SIMULATION_METHODS: Final[frozenset[str]] = frozenset({"eth_callBundle", "mev_simBundle"})
 ALLOWED_EXECUTOR_MODES: Final[frozenset[str]] = frozenset(
-    {"inventory", "atomic_ekubo", "atomic_univ4"}
+    {"inventory", "atomic_ekubo", "atomic_univ4", "atomic_split_ekubo_univ4"}
 )
-ATOMIC_EXECUTOR_MODES: Final[frozenset[str]] = frozenset({"atomic_ekubo", "atomic_univ4"})
+ATOMIC_EXECUTOR_MODES: Final[frozenset[str]] = frozenset(
+    {"atomic_ekubo", "atomic_univ4", "atomic_split_ekubo_univ4"}
+)
+# Nested Ekubo.lock() -> UniV4.unlock() -> single rETH.burn() split executor mode.
+SPLIT_EXECUTOR_MODE: Final[str] = "atomic_split_ekubo_univ4"
+# Optional simulation fields that only the nested split executor may report.
+_SPLIT_ONLY_SIM_FIELDS: Final[tuple[str, ...]] = (
+    "ekubo_reth_swapped_wei",
+    "univ4_reth_swapped_wei",
+    "single_burn_verified",
+)
 FORBIDDEN_SUBMISSION_METHODS: Final[frozenset[str]] = frozenset(
     {
         "eth_sendBundle",
@@ -97,6 +107,12 @@ _SIM_RESULT_OPTIONAL_KEYS: Final[frozenset[str]] = frozenset(
         "eth_redeemed_wei",
         "eth_owed_wei",
         "gross_profit_wei",
+        "tokens_burned_event_count",
+        "ekubo_reth_swapped_wei",
+        "univ4_reth_swapped_wei",
+        "ekubo_swap_event_verified",
+        "univ4_swap_event_verified",
+        "single_burn_verified",
     }
 )
 _SIM_RESULT_ALLOWED_KEYS: Final[frozenset[str]] = (
@@ -417,6 +433,12 @@ class BundleSimulationResult:
     eth_redeemed_wei: int | None = None
     eth_owed_wei: int | None = None
     gross_profit_wei: int | None = None
+    tokens_burned_event_count: int | None = None
+    ekubo_reth_swapped_wei: int | None = None
+    univ4_reth_swapped_wei: int | None = None
+    ekubo_swap_event_verified: bool | None = None
+    univ4_swap_event_verified: bool | None = None
+    single_burn_verified: bool | None = None
 
     def __post_init__(self) -> None:
         status = _check_strict_int(self.status, "status", non_negative=True)
@@ -441,12 +463,23 @@ class BundleSimulationResult:
             "executor_reth_after_wei",
             "eth_redeemed_wei",
             "eth_owed_wei",
+            "tokens_burned_event_count",
+            "ekubo_reth_swapped_wei",
+            "univ4_reth_swapped_wei",
         ):
             opt_val = getattr(self, field_name)
             if opt_val is not None:
                 _check_strict_int(opt_val, field_name, non_negative=True)
         if self.gross_profit_wei is not None:
             _check_strict_int(self.gross_profit_wei, "gross_profit_wei")
+        for bool_field in (
+            "ekubo_swap_event_verified",
+            "univ4_swap_event_verified",
+            "single_burn_verified",
+        ):
+            opt_flag = getattr(self, bool_field)
+            if opt_flag is not None:
+                _check_strict_bool(opt_flag, bool_field)
 
 
 @dataclass(frozen=True, slots=True)
@@ -536,6 +569,12 @@ def parse_bundle_simulation_result(raw: str | bytes | Mapping[str, Any]) -> Bund
         eth_redeemed_wei=parsed.get("eth_redeemed_wei"),
         eth_owed_wei=parsed.get("eth_owed_wei"),
         gross_profit_wei=parsed.get("gross_profit_wei"),
+        tokens_burned_event_count=parsed.get("tokens_burned_event_count"),
+        ekubo_reth_swapped_wei=parsed.get("ekubo_reth_swapped_wei"),
+        univ4_reth_swapped_wei=parsed.get("univ4_reth_swapped_wei"),
+        ekubo_swap_event_verified=parsed.get("ekubo_swap_event_verified"),
+        univ4_swap_event_verified=parsed.get("univ4_swap_event_verified"),
+        single_burn_verified=parsed.get("single_burn_verified"),
     )
 
 
@@ -847,6 +886,54 @@ def summarize_simulation_payload_redacted(payload: Mapping[str, Any]) -> dict[st
     }
 
 
+def _split_simulation_reasons(sim_result: BundleSimulationResult) -> list[str]:
+    """Fail-closed nested split checks (single burn, both venue swaps, zero inventory).
+
+    The generic atomic checks already enforce `0 wei` ETH/rETH start, `0 wei` rETH residual,
+    and `0 wei` coinbase residual. These add the split-only invariants for non-reverting runs:
+    exactly ONE ``TokensBurned`` event, BOTH Ekubo and UniV4 ``Swap`` events verified, and
+    strictly positive rETH on each venue leg when the per-leg amounts are reported.
+    """
+    reasons: list[str] = []
+    if sim_result.status != 1 or sim_result.reverting is not False:
+        return reasons
+    for field_name in ("executor_eth_before_wei", "executor_reth_before_wei"):
+        value = getattr(sim_result, field_name)
+        if value is not None and value != 0:
+            reasons.append("split_non_zero_inventory_start")
+            break
+    if sim_result.executor_reth_after_wei is not None and sim_result.executor_reth_after_wei != 0:
+        reasons.append("split_non_zero_reth_residual")
+
+    burn_count = sim_result.tokens_burned_event_count
+    if burn_count is not None:
+        _check_strict_int(burn_count, "sim_result.tokens_burned_event_count", non_negative=True)
+        if burn_count == 0:
+            reasons.append("split_burn_event_missing")
+        elif burn_count > 1:
+            reasons.append("split_multiple_burns_detected")
+    single_burn = sim_result.single_burn_verified
+    if single_burn is not None and _check_strict_bool(single_burn, "single_burn_verified") is False:
+        reasons.append("split_single_burn_unverified")
+
+    ekubo_ok = sim_result.ekubo_swap_event_verified
+    univ4_ok = sim_result.univ4_swap_event_verified
+    if ekubo_ok is not None and _check_strict_bool(ekubo_ok, "ekubo_swap_event_verified") is False:
+        reasons.append("split_ekubo_swap_event_unverified")
+    if univ4_ok is not None and _check_strict_bool(univ4_ok, "univ4_swap_event_verified") is False:
+        reasons.append("split_univ4_swap_event_unverified")
+    if (ekubo_ok is None) != (univ4_ok is None):
+        reasons.append("split_swap_event_flags_incomplete")
+
+    ekubo_leg = sim_result.ekubo_reth_swapped_wei
+    univ4_leg = sim_result.univ4_reth_swapped_wei
+    if ekubo_leg is not None and ekubo_leg <= 0:
+        reasons.append("split_ekubo_leg_empty")
+    if univ4_leg is not None and univ4_leg <= 0:
+        reasons.append("split_univ4_leg_empty")
+    return reasons
+
+
 def reconcile_bundle_simulation(
     envelope: PbsBundleEnvelope,
     sim_result: BundleSimulationResult,
@@ -966,6 +1053,11 @@ def reconcile_bundle_simulation(
                     and (eth_after - eth_before) != (gross_profit - sim_result.bribe_wei)
                 ):
                     reasons.append("atomic_executor_eth_residual")
+
+    if active_mode == SPLIT_EXECUTOR_MODE:
+        reasons.extend(_split_simulation_reasons(sim_result))
+    elif any(getattr(sim_result, name) is not None for name in _SPLIT_ONLY_SIM_FIELDS):
+        reasons.append("split_fields_unexpected")
 
     gross_basis_wei = (
         sim_result.gross_profit_wei
@@ -1219,6 +1311,7 @@ __all__ = [
     "ETHEREUM_MAINNET_CHAIN_ID",
     "FORBIDDEN_SUBMISSION_METHODS",
     "PPM_SCALE",
+    "SPLIT_EXECUTOR_MODE",
     "BuilderProbeMethod",
     "BuilderProbeResult",
     "BundleSimulationResult",
