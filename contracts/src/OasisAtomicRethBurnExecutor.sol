@@ -20,6 +20,30 @@ interface IEkuboCore {
     function lock() external;
 }
 
+/// @notice Minimal canonical Uniswap v3 pool interface (token identity + flash-swap entry).
+interface IUniswapV3Pool {
+    function token0() external view returns (address);
+    function token1() external view returns (address);
+    function swap(
+        address recipient,
+        bool zeroForOne,
+        int256 amountSpecified,
+        uint160 sqrtPriceLimitX96,
+        bytes calldata data
+    ) external returns (int256 amount0, int256 amount1);
+}
+
+/// @notice Canonical Uniswap v3 swap callback (`0xfa461e33`).
+interface IUniswapV3SwapCallback {
+    function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data)
+        external;
+}
+
+/// @notice Minimal canonical WETH9 interface (native ETH wrap).
+interface IWETH9 is IERC20 {
+    function deposit() external payable;
+}
+
 /// @notice Zero-inventory, zero-flash-loan-fee pure-atomic rETH burn executor with Two-Zone
 ///         custody supporting both Ekubo Core and Uniswap v4 PoolManager flash accounting.
 /// @dev Custody invariant: operator-triggered profit sweeps route exclusively to immutable
@@ -34,7 +58,7 @@ interface IEkuboCore {
 ///      singleton flash accounting, burns rETH directly on Rocket Pool for native ETH, settles the
 ///      exact ETH debt back to the singleton, enforces `ethAfter >= ethBefore + minNetEthAfterBribe
 ///      + bribeWei`, pays the capped builder bribe to `block.coinbase`, and retains net ETH profit.
-contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
+contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV3SwapCallback {
     using SafeERC20 for IERC20;
 
     /// @notice Bounded pure-atomic Ekubo Core ETH/rETH swap-and-burn intent.
@@ -78,6 +102,27 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         address[] minipools;
     }
 
+    /// @notice Bounded pure-atomic nested Ekubo Core + Uniswap v4 + Uniswap v3 tri-venue split
+    ///         swap-and-burn intent sharing ONE single `rETH.burn`.
+    struct TriSplitParams {
+        uint64 deadline;
+        bytes32 ekuboPoolConfig;
+        uint96 ekuboSqrtRatioLimit;
+        int128 ekuboSwapAmount;
+        uint32 ekuboSkipAhead;
+        PoolKey uniV4PoolKey;
+        int256 uniV4AmountSpecified;
+        uint160 uniV4SqrtPriceLimitX96;
+        address uniV3Pool;
+        uint128 uniV3RethOut;
+        uint160 uniV3SqrtPriceLimitX96;
+        uint256 maxUniV3WethIn;
+        uint256 minTotalRethOut;
+        uint256 bribeWei;
+        uint256 minNetEthAfterBribe;
+        address[] minipools;
+    }
+
     uint256 private constant _MAX_MINIPOOLS = 8;
     uint256 private constant _DEFAULT_MAX_BRIBE_WEI = 0.05 ether;
     uint24 private constant _UNIV4_MAX_LP_FEE = 1_000_000;
@@ -105,6 +150,10 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
     uint256 private constant _CB_UNIV4 = 2;
     uint256 private constant _CB_SPLIT_EKUBO = 3;
     uint256 private constant _CB_SPLIT_UNIV4 = 4;
+    // Tri-venue stages; each `_CB_*_EKUBO + 1 == _CB_*_UNIV4` (advanced inside `locked`).
+    uint256 private constant _CB_TRI_EKUBO = 5;
+    uint256 private constant _CB_TRI_UNIV4 = 6;
+    uint256 private constant _CB_TRI_UNIV3 = 7;
 
     // EIP-1153 transient storage slots: uint256(keccak256(label)) - 1.
     uint256 private constant _TSLOT_LOCK =
@@ -125,6 +174,18 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         0x778346b692666293d973117b8c796998429786da69174f830146090ec923abd9;
     uint256 private constant _TSLOT_RES_REDEEMED =
         0x11d32e57a75778dc3a3e28a50faec92c82167825278b562a30e0e27c5624f25a;
+    // keccak256("oasis.atomic-reth-burn.tri.univ4-leg") - 1
+    uint256 private constant _TSLOT_TRI_UNIV4_LEG =
+        0x22c468b9cb023ca890d76bd9721a26a93a017388961b86ecc2f1adf7d9e896c0;
+    // keccak256("oasis.atomic-reth-burn.univ3.pool") - 1
+    uint256 private constant _TSLOT_UNIV3_POOL =
+        0x12ebed59c0a5aff8c48ae6ab5f95737858fa54aca71359b71ea590376b952fbe;
+    // keccak256("oasis.atomic-reth-burn.univ3.limit") - 1
+    uint256 private constant _TSLOT_UNIV3_LIMIT =
+        0xc98217d50429a6a69a5319449e367edc83dd6818da7e7e6d0581683c8f0c98a5;
+    // keccak256("oasis.atomic-reth-burn.univ3.amounts") - 1
+    uint256 private constant _TSLOT_UNIV3_AMOUNTS =
+        0xccc6cb37bbb14773245955f1bf2ba53d7ea2a778d6ed9efa0af2525a882c3dec;
 
     error ZeroAddress();
     error ZeroAmount();
@@ -160,6 +221,11 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
     );
     error BribeTransferFailed();
     error EthTransferFailed();
+    error UnapprovedUniV3Pool(address pool);
+    error InvalidUniV3PoolTokens(address pool);
+    error InvalidUniV3Amount(uint256 amount);
+    error UniV3WethExceedsMax(uint256 wethOwed, uint256 maxWethIn);
+    error UnexpectedUniV3Deltas(int256 amount0, int256 amount1);
 
     event ProfitSwept(
         address indexed token, address indexed revenueSink, uint256 amount, address indexed actor
@@ -173,6 +239,9 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
     event MinipoolAllowlistEnforcedSet(bool enforced, address indexed actor);
     event MaxBribeSet(uint256 oldMaxBribeWei, uint256 newMaxBribeWei, address indexed actor);
     event PausedSet(bool paused, address indexed actor);
+    event ApprovedUniV3PoolSet(
+        address indexed pool, address indexed wethToken, address indexed actor
+    );
 
     // Immutable references use SCREAMING_SNAKE per Solidity convention.
     // slither-disable-next-line naming-convention
@@ -195,6 +264,9 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
 
     mapping(address operator => bool allowed) public isOperator;
     mapping(address minipool => bool allowed) public approvedMinipools;
+    // Owner-only explicit Uniswap v3 rETH/WETH pool allowlist (`token0 == RETH_TOKEN`,
+    // `token1 == wethToken`); `address(0)` means not approved.
+    mapping(address pool => address wethToken) public approvedUniV3Pools;
 
     modifier onlyOwnerOrOperator() {
         _checkOwnerOrOperator();
@@ -293,6 +365,26 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         if (approvedMinipools[minipool] == allowed) revert NoStateChange();
         approvedMinipools[minipool] = allowed;
         emit ApprovedMinipoolSet(minipool, allowed, msg.sender);
+    }
+
+    /// @notice Allowlist (non-zero `wethToken`) or revoke (`wethToken == address(0)`) a Uniswap v3
+    ///         rETH/WETH pool for the tri-venue split. Approval verifies on-chain pool identity
+    ///         `token0() == RETH_TOKEN` and `token1() == wethToken`.
+    function setApprovedUniV3Pool(address pool, address wethToken) external onlyOwner {
+        if (pool == address(0)) revert ZeroAddress();
+        address current = approvedUniV3Pools[pool];
+        if (wethToken == address(0)) {
+            if (current == address(0)) revert NoStateChange();
+            delete approvedUniV3Pools[pool];
+        } else {
+            if (current == wethToken) revert NoStateChange();
+            if (
+                IUniswapV3Pool(pool).token0() != address(RETH_TOKEN)
+                    || IUniswapV3Pool(pool).token1() != wethToken
+            ) revert InvalidUniV3PoolTokens(pool);
+            approvedUniV3Pools[pool] = wethToken;
+        }
+        emit ApprovedUniV3PoolSet(pool, wethToken, msg.sender);
     }
 
     /// @notice Toggle whether pre-burn minipool distribution requires explicit allowlisting.
@@ -400,21 +492,79 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         );
     }
 
+    /// @notice Execute a zero-inventory, zero-flash-loan-fee pure-atomic tri-venue split rETH burn
+    ///         across Ekubo Core, Uniswap v4, AND an allowlisted Uniswap v3 rETH/WETH pool via
+    ///         nested flash accounting (`Ekubo.lock()` -> `UniV4.unlock()` -> `UniV3.swap()` ->
+    ///         single `rETH.burn(ekubo + univ4 + univ3)` -> pay UniV3 WETH -> settle UniV4 ->
+    ///         settle Ekubo).
+    /// @dev Zero persistent SSTOREs on the hot path. UniV3 leg is exact-output
+    ///      (`zeroForOne == false`, `amountSpecified == -uniV3RethOut`) and its WETH debt is capped
+    ///      by `maxUniV3WethIn`. Every stage is gated by a single-use transient callback flag plus
+    ///      strict caller authentication.
+    function executeAtomicBurnTriSplit(TriSplitParams calldata params)
+        external
+        nonReentrant
+        returns (uint256 rethBurned, uint256 ethOwed, uint256 ethRedeemed, uint256 netEthProfit)
+    {
+        bool checkAllowlist = _validateHotPath(params.deadline, params.bribeWei);
+
+        uint256 swapPacked = _validateAndPackEkuboSwap(
+            params.ekuboPoolConfig,
+            params.ekuboSqrtRatioLimit,
+            params.ekuboSwapAmount,
+            params.ekuboSkipAhead
+        );
+        uint256 keyPacked = _validateAndPackUniV4Key(
+            params.uniV4PoolKey, params.uniV4AmountSpecified, params.uniV4SqrtPriceLimitX96
+        );
+        _validateAndArmUniV3Leg(
+            params.uniV3Pool,
+            params.uniV3RethOut,
+            params.uniV3SqrtPriceLimitX96,
+            params.maxUniV3WethIn
+        );
+
+        _validateAndDistributeMinipools(params.minipools, checkAllowlist);
+
+        _tstore(_TSLOT_EKUBO_CONFIG, uint256(params.ekuboPoolConfig));
+        _tstore(_TSLOT_EKUBO_SWAP, swapPacked);
+        _tstore(_TSLOT_UNIV4_KEY, keyPacked);
+        // Signed two's complement bit-pattern preserved identically across transient storage.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        _tstore(_TSLOT_UNIV4_AMOUNT, uint256(params.uniV4AmountSpecified));
+        _tstore(_TSLOT_CALLBACK, _CB_TRI_EKUBO);
+
+        // `nonReentrant` guards execution; balance delta measures authoritative net ETH gain.
+        // forge-lint: disable-start(reentrancy-balance)
+        // slither-disable-start reentrancy-balance
+        uint256 ethBefore = address(this).balance;
+        IEkuboCore(EKUBO_CORE).lock();
+        uint256 ethAfter = address(this).balance;
+        // slither-disable-end reentrancy-balance
+        // forge-lint: disable-end(reentrancy-balance)
+
+        return _finalizeSettlement(
+            ethBefore, ethAfter, params.minTotalRethOut, params.bribeWei, params.minNetEthAfterBribe
+        );
+    }
+
     /// @notice Ekubo Core lock callback (canonical selector `0x00000000`).
     /// @dev Authenticated strictly by `msg.sender == EKUBO_CORE` and single-use transient flag
-    ///      `_TSLOT_CALLBACK` (`_CB_EKUBO` or `_CB_SPLIT_EKUBO`), cleared prior to any external
-    ///      call.
+    ///      `_TSLOT_CALLBACK` (`_CB_EKUBO`, `_CB_SPLIT_EKUBO`, or `_CB_TRI_EKUBO`), cleared prior
+    ///      to any external call.
     // Canonical Ekubo Core callback name whose 4-byte selector hashes to `0x00000000`.
     // forge-lint: disable-next-line(mixed-case-function)
     // slither-disable-next-line naming-convention
     function locked_6416899205(uint256) external {
         if (msg.sender != EKUBO_CORE) revert UnauthorizedCallbackCaller(msg.sender);
         uint256 cb = _tload(_TSLOT_CALLBACK);
-        if (cb != _CB_EKUBO && cb != _CB_SPLIT_EKUBO) revert UnexpectedCallback();
+        if (cb != _CB_EKUBO && cb != _CB_SPLIT_EKUBO && cb != _CB_TRI_EKUBO) {
+            revert UnexpectedCallback();
+        }
         _tstore(_TSLOT_CALLBACK, _CB_NONE);
 
         // Transient parameter slots are unconditionally overwritten before `_CB_EKUBO` /
-        // `_CB_SPLIT_EKUBO` is armed and auto-cleared by EIP-1153 at transaction end.
+        // `_CB_SPLIT_EKUBO` / `_CB_TRI_EKUBO` is armed and auto-cleared by EIP-1153 at tx end.
         bytes32 poolConfig = bytes32(_tload(_TSLOT_EKUBO_CONFIG));
         uint256 swapPacked = _tload(_TSLOT_EKUBO_SWAP);
 
@@ -439,10 +589,11 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         }
 
         // Nested split stage 2: hand Ekubo leg amounts to UniV4 `unlockCallback`, execute the
-        // nested UniV4 leg + combined single `rETH.burn`, verify callback execution, then pay
-        // Ekubo native ETH debt.
+        // nested UniV4 (+ UniV3) leg(s) + combined single `rETH.burn`, verify callback execution,
+        // then pay Ekubo native ETH debt. `cb + 1` advances `_CB_SPLIT_EKUBO -> _CB_SPLIT_UNIV4`
+        // or `_CB_TRI_EKUBO -> _CB_TRI_UNIV4`.
         _tstore(_TSLOT_SPLIT_EKUBO_LEG, uint256(rethOut) | (uint256(ethOwed) << 128));
-        _tstore(_TSLOT_CALLBACK, _CB_SPLIT_UNIV4);
+        _tstore(_TSLOT_CALLBACK, cb + 1);
 
         bytes memory unlockResult = UNIV4_POOL_MANAGER.unlock("");
         if (unlockResult.length != 0) revert UnexpectedCallbackData();
@@ -491,19 +642,110 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
 
     /// @notice Canonical Uniswap v4 `PoolManager` unlock callback (`0x91dd7346`).
     /// @dev Authenticated strictly by `msg.sender == address(UNIV4_POOL_MANAGER)`, empty callback
-    ///      data, and single-use transient flag `_TSLOT_CALLBACK` (`_CB_UNIV4` or
-    ///      `_CB_SPLIT_UNIV4`).
+    ///      data, and single-use transient flag `_TSLOT_CALLBACK` (`_CB_UNIV4`, `_CB_SPLIT_UNIV4`,
+    ///      or `_CB_TRI_UNIV4`).
     function unlockCallback(bytes calldata data) external override returns (bytes memory) {
         if (msg.sender != address(UNIV4_POOL_MANAGER)) {
             revert UnauthorizedCallbackCaller(msg.sender);
         }
         uint256 cb = _tload(_TSLOT_CALLBACK);
-        if (cb != _CB_UNIV4 && cb != _CB_SPLIT_UNIV4) revert UnexpectedCallback();
+        if (cb != _CB_UNIV4 && cb != _CB_SPLIT_UNIV4 && cb != _CB_TRI_UNIV4) {
+            revert UnexpectedCallback();
+        }
         if (data.length != 0) revert UnexpectedCallbackData();
         _tstore(_TSLOT_CALLBACK, _CB_NONE);
 
+        (uint128 uniV4EthOwed, uint128 uniV4RethOut) = _uniV4SwapAndTake();
+
+        if (cb == _CB_TRI_UNIV4) {
+            // Nested tri stage 3: hand UniV4 leg amounts to `uniswapV3SwapCallback`, which
+            // performs the single combined `rETH.burn` and pays the UniV3 WETH debt.
+            _tstore(_TSLOT_TRI_UNIV4_LEG, uint256(uniV4RethOut) | (uint256(uniV4EthOwed) << 128));
+            _executeUniV3Leg();
+        } else {
+            uint128 totalRethOut = uniV4RethOut;
+            uint128 totalEthOwed = uniV4EthOwed;
+            if (cb == _CB_SPLIT_UNIV4) {
+                uint256 ekuboLeg = _tload(_TSLOT_SPLIT_EKUBO_LEG);
+                // Checked `uint128` addition guarantees clean packing into `_TSLOT_RES_PACKED`;
+                // mathematically bounded by `2^127 + (2^127 - 1) == type(uint128).max`.
+                // forge-lint: disable-next-line(unsafe-typecast)
+                totalRethOut += uint128(ekuboLeg);
+                // forge-lint: disable-next-line(unsafe-typecast)
+                totalEthOwed += uint128(ekuboLeg >> 128);
+            }
+
+            uint256 ethRedeemed = _burnRethForEth(totalRethOut, totalEthOwed);
+            _tstore(_TSLOT_RES_PACKED, uint256(totalRethOut) | (uint256(totalEthOwed) << 128));
+            _tstore(_TSLOT_RES_REDEEMED, ethRedeemed);
+        }
+
+        _settleUniV4(uniV4EthOwed);
+        return "";
+    }
+
+    /// @notice Canonical Uniswap v3 pool swap callback (`0xfa461e33`) for the tri-venue split.
+    /// @dev Authenticated strictly by single-use transient flag `_CB_TRI_UNIV3`, `msg.sender ==`
+    ///      the allowlisted pool armed for this execution, and empty callback data. Performs the
+    ///      ONE combined `rETH.burn(ekuboRethOut + uniV4RethOut + uniV3RethOut)` and repays ONLY
+    ///      the UniV3 WETH debt; UniV4 and Ekubo native ETH debts settle as the stack unwinds.
+    function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data)
+        external
+        override
+    {
+        if (_tload(_TSLOT_CALLBACK) != _CB_TRI_UNIV3) revert UnexpectedCallback();
+        // Slot holds a clean 160-bit pool address written in `_validateAndArmUniV3Leg`.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        if (msg.sender != address(uint160(_tload(_TSLOT_UNIV3_POOL)))) {
+            revert UnauthorizedCallbackCaller(msg.sender);
+        }
+        if (data.length != 0) revert UnexpectedCallbackData();
+        _tstore(_TSLOT_CALLBACK, _CB_NONE);
+
+        // Transient parameter slots are unconditionally overwritten before `_CB_TRI_EKUBO` is
+        // armed and auto-cleared by EIP-1153 at transaction end.
+        uint256 amounts = _tload(_TSLOT_UNIV3_AMOUNTS);
+        // Low 128 bits: exact `uniV3RethOut`; high 128 bits: `maxUniV3WethIn` (both validated).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint128 uniV3RethOut = uint128(amounts);
+        uint256 maxWethIn = amounts >> 128;
+        if (amount0Delta != -int256(uint256(uniV3RethOut)) || amount1Delta <= 0) {
+            revert UnexpectedUniV3Deltas(amount0Delta, amount1Delta);
+        }
+        // `amount1Delta > 0` checked above.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint256 uniV3WethOwed = uint256(amount1Delta);
+        if (uniV3WethOwed > maxWethIn) revert UniV3WethExceedsMax(uniV3WethOwed, maxWethIn);
+
+        uint256 ekuboLeg = _tload(_TSLOT_SPLIT_EKUBO_LEG);
+        uint256 uniV4Leg = _tload(_TSLOT_TRI_UNIV4_LEG);
+        // Checked `uint128` additions revert on overflow, guaranteeing clean result packing.
+        // `uniV3WethOwed <= maxWethIn <= type(uint128).max` validated above.
+        // forge-lint: disable-start(unsafe-typecast)
+        uint128 totalRethOut = uint128(ekuboLeg) + uint128(uniV4Leg) + uniV3RethOut;
+        uint128 totalEthOwed =
+            uint128(ekuboLeg >> 128) + uint128(uniV4Leg >> 128) + uint128(uniV3WethOwed);
+        // forge-lint: disable-end(unsafe-typecast)
+
+        uint256 ethRedeemed = _burnRethForEth(totalRethOut, totalEthOwed);
+
+        // Wrap and repay ONLY the UniV3 WETH debt to the authenticated allowlisted pool. WETH
+        // token is the owner-approved, on-chain-verified `token1` bound to `msg.sender`.
+        IWETH9 weth = IWETH9(approvedUniV3Pools[msg.sender]);
+        // Destination is the owner-allowlisted WETH9 bound to the authenticated pool's `token1`.
+        // forge-lint: disable-start(arbitrary-send-eth)
+        // slither-disable-next-line arbitrary-send-eth
+        weth.deposit{ value: uniV3WethOwed }();
+        // forge-lint: disable-end(arbitrary-send-eth)
+        IERC20(weth).safeTransfer(msg.sender, uniV3WethOwed);
+
+        _tstore(_TSLOT_RES_PACKED, uint256(totalRethOut) | (uint256(totalEthOwed) << 128));
+        _tstore(_TSLOT_RES_REDEEMED, ethRedeemed);
+    }
+
+    function _uniV4SwapAndTake() private returns (uint128 uniV4EthOwed, uint128 uniV4RethOut) {
         // Transient parameter slots are unconditionally overwritten before `_CB_UNIV4` /
-        // `_CB_SPLIT_UNIV4` is armed and auto-cleared by EIP-1153 at transaction end.
+        // `_CB_SPLIT_UNIV4` / `_CB_TRI_UNIV4` is armed and auto-cleared by EIP-1153 at tx end.
         uint256 keyPacked = _tload(_TSLOT_UNIV4_KEY);
         // Restore signed two's complement `int256` from transient storage.
         // forge-lint: disable-next-line(unsafe-typecast)
@@ -538,39 +780,55 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
 
         // `amount0 < 0` gives `-int256(amount0)` in [1, 2^127]; `amount1 > 0` in [1, 2^127-1].
         // forge-lint: disable-next-line(unsafe-typecast)
-        uint128 uniV4EthOwed = uint128(uint256(-int256(amount0)));
+        uniV4EthOwed = uint128(uint256(-int256(amount0)));
         // forge-lint: disable-next-line(unsafe-typecast)
-        uint128 uniV4RethOut = uint128(uint256(int256(amount1)));
+        uniV4RethOut = uint128(uint256(int256(amount1)));
 
         UNIV4_POOL_MANAGER.take(Currency.wrap(address(RETH_TOKEN)), address(this), uniV4RethOut);
+    }
 
-        uint128 totalRethOut = uniV4RethOut;
-        uint128 totalEthOwed = uniV4EthOwed;
-        if (cb == _CB_SPLIT_UNIV4) {
-            uint256 ekuboLeg = _tload(_TSLOT_SPLIT_EKUBO_LEG);
-            // Checked `uint128` addition guarantees clean packing into `_TSLOT_RES_PACKED`;
-            // mathematically bounded by `2^127 + (2^127 - 1) == type(uint128).max`.
-            // forge-lint: disable-next-line(unsafe-typecast)
-            totalRethOut += uint128(ekuboLeg);
-            // forge-lint: disable-next-line(unsafe-typecast)
-            totalEthOwed += uint128(ekuboLeg >> 128);
+    function _executeUniV3Leg() private {
+        // Slot holds a clean 160-bit pool address written in `_validateAndArmUniV3Leg`.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        address pool = address(uint160(_tload(_TSLOT_UNIV3_POOL)));
+        uint256 amounts = _tload(_TSLOT_UNIV3_AMOUNTS);
+        // Low 128 bits hold validated exact `uniV3RethOut` (<= 2^128 - 1 << int256.max).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        int256 exactOut = -int256(uint256(uint128(amounts)));
+        // Bounded 160-bit `sqrtPriceLimitX96` validated in `_validateAndArmUniV3Leg`.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint160 sqrtPriceLimitX96 = uint160(_tload(_TSLOT_UNIV3_LIMIT));
+
+        _tstore(_TSLOT_CALLBACK, _CB_TRI_UNIV3);
+        // Exact-output WETH(token1) -> rETH(token0) flash swap on the allowlisted pool.
+        (int256 amount0, int256 amount1) =
+            IUniswapV3Pool(pool).swap(address(this), false, exactOut, sqrtPriceLimitX96, "");
+        if (_tload(_TSLOT_CALLBACK) != _CB_NONE) revert CallbackNotInvoked();
+        // Cross-check pool return values against the strictly validated callback deltas.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        if (amount0 != exactOut || amount1 <= 0 || uint256(amount1) > (amounts >> 128)) {
+            revert UnexpectedUniV3Deltas(amount0, amount1);
         }
+        // Clear tri-split transient slots immediately after use.
+        _tstore(_TSLOT_UNIV3_POOL, 0);
+        _tstore(_TSLOT_UNIV3_LIMIT, 0);
+        _tstore(_TSLOT_UNIV3_AMOUNTS, 0);
+        _tstore(_TSLOT_TRI_UNIV4_LEG, 0);
+    }
 
-        uint256 ethRedeemed = _burnRethForEth(totalRethOut, totalEthOwed);
-
+    function _settleUniV4(uint128 uniV4EthOwed) private {
         // Canonical `@uniswap/v4-core@1.0.2` `PoolManager._settle` reads `CurrencyReserves` first
         // and reverts `NonzeroNativeValue()` if any prior call in the same transaction (composed
         // multicall or minipool withdrawal callback) left an ERC-20 synced. Resetting via
         // `sync(address(0))` prevents that DoS vector per `PoolManager.sol` (`_settle`).
         UNIV4_POOL_MANAGER.sync(Currency.wrap(address(0)));
-        // Destination is strictly immutable `UNIV4_POOL_MANAGER`.
-        // forge-lint: disable-next-line(arbitrary-send-eth)
+        // Destination is strictly immutable `UNIV4_POOL_MANAGER`; reachable only from the
+        // authenticated `unlockCallback`.
+        // forge-lint: disable-start(arbitrary-send-eth)
+        // slither-disable-next-line arbitrary-send-eth
         uint256 settled = UNIV4_POOL_MANAGER.settle{ value: uniV4EthOwed }();
+        // forge-lint: disable-end(arbitrary-send-eth)
         if (settled != uniV4EthOwed) revert UnexpectedSettlementAmount(settled, uniV4EthOwed);
-
-        _tstore(_TSLOT_RES_PACKED, uint256(totalRethOut) | (uint256(totalEthOwed) << 128));
-        _tstore(_TSLOT_RES_REDEEMED, ethRedeemed);
-        return "";
     }
 
     /// @notice Sweep ERC-20 profit exclusively to immutable `REVENUE_SINK`.
@@ -690,6 +948,28 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback {
         uint256 tickSpacingBits = uint256(uint24(poolKey.tickSpacing));
         keyPacked =
             uint256(poolKey.fee) | (tickSpacingBits << 24) | (uint256(sqrtPriceLimitX96) << 48);
+    }
+
+    function _validateAndArmUniV3Leg(
+        address pool,
+        uint128 uniV3RethOut,
+        uint160 sqrtPriceLimitX96,
+        uint256 maxUniV3WethIn
+    ) private {
+        if (approvedUniV3Pools[pool] == address(0)) revert UnapprovedUniV3Pool(pool);
+        if (uniV3RethOut == 0) revert InvalidUniV3Amount(uniV3RethOut);
+        if (maxUniV3WethIn == 0 || maxUniV3WethIn > type(uint128).max) {
+            revert InvalidUniV3Amount(maxUniV3WethIn);
+        }
+        // Uniswap v3 `TickMath` shares the exact v4 `[MIN_SQRT_RATIO, MAX_SQRT_RATIO]` bounds.
+        if (
+            sqrtPriceLimitX96 <= _UNIV4_MIN_SQRT_PRICE || sqrtPriceLimitX96 >= _UNIV4_MAX_SQRT_PRICE
+        ) {
+            revert InvalidSqrtPriceLimit(sqrtPriceLimitX96);
+        }
+        _tstore(_TSLOT_UNIV3_POOL, uint256(uint160(pool)));
+        _tstore(_TSLOT_UNIV3_LIMIT, uint256(sqrtPriceLimitX96));
+        _tstore(_TSLOT_UNIV3_AMOUNTS, uint256(uniV3RethOut) | (maxUniV3WethIn << 128));
     }
 
     function _validateAndDistributeMinipools(address[] calldata minipools, bool checkAllowlist)
