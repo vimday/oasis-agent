@@ -48,6 +48,15 @@ from oasis_agent.fastpath.cl_depth_quote import (
     DEFAULT_PROBE_SIZE_RETH_WEI,
     uniswap_tick_to_sqrt_price_x96,
 )
+from oasis_agent.fastpath.cl_multitick_router import TickLiquidityDelta
+from oasis_agent.fastpath.cl_tick_probe import (
+    UNIV3_TICKS_SELECTOR,
+    UNIV4_GET_TICK_LIQUIDITY_SELECTOR,
+    build_adjacent_tick_probe_plan,
+    compute_ekubo_tick_info_slot,
+    encode_ekubo_tick_info_word,
+    extract_anchor_ticks_from_pools,
+)
 from oasis_agent.fastpath.ekubo_math import (
     EKUBO_CORE,
     EKUBO_ETH_RETH_FEE_U64,
@@ -1024,6 +1033,8 @@ class FakeLiveNode:
         heads: list[dict[str, Any]],
         logs_by_block: dict[int, list[dict[str, Any]]] | None = None,
         multicall_over: dict[int, dict[str, Any]] | None = None,
+        tick_liquidity_by_venue: dict[str, dict[int, tuple[int, int]]] | None = None,
+        tick_liquidity_by_block: dict[int, dict[str, dict[int, tuple[int, int]]]] | None = None,
         chain_id_hex: str = "0x1",
         max_requests: int = 60,
         min_interval_ms: int = 0,
@@ -1035,11 +1046,85 @@ class FakeLiveNode:
         self.head_idx = 0
         self.logs_by_block = logs_by_block or {}
         self.multicall_over = multicall_over or {}
+        self.tick_liquidity_by_venue = tick_liquidity_by_venue
+        self.tick_liquidity_by_block = tick_liquidity_by_block
         self.chain_id_hex = chain_id_hex
         self.policy = (BudgetPolicy(SOURCE_ALIAS, max_requests, min_interval_ms),)
         self.fail_on_call = fail_on_call or {}
         self.on_call = on_call
         self.calls: list[tuple[str, list[Any]]] = []
+        self.multicall_subcall_counts: list[int] = []
+
+    def _serve_tick_probe_subcall(
+        self,
+        pricing_block: int,
+        target: str,
+        calldata: bytes,
+    ) -> tuple[bool, bytes]:
+        table = (
+            self.tick_liquidity_by_block.get(pricing_block)
+            if self.tick_liquidity_by_block is not None
+            else self.tick_liquidity_by_venue
+        )
+        if table is None:
+            return (False, b"")
+
+        addr = target.lower()
+        selector = calldata[:4]
+        if selector == UNIV3_TICKS_SELECTOR and len(calldata) == 36:
+            tick = int.from_bytes(calldata[4:36], "big", signed=True)
+            venue = next((v for v, a, _ in UNIV3_POOLS if a == addr), None)
+            if venue is None or venue not in table:
+                return (False, b"")
+            gross, net = table[venue].get(tick, (0, 0))
+            return (
+                True,
+                abi_encode(
+                    [
+                        "uint128",
+                        "int128",
+                        "uint256",
+                        "uint256",
+                        "int56",
+                        "uint160",
+                        "uint32",
+                        "bool",
+                    ],
+                    [gross, net, 0, 0, 0, 0, 0, gross > 0],
+                ),
+            )
+
+        if (
+            addr == UNIV4_STATE_VIEW
+            and selector == UNIV4_GET_TICK_LIQUIDITY_SELECTOR
+            and len(calldata) == 68
+        ):
+            pool_id = "0x" + calldata[4:36].hex()
+            tick = int.from_bytes(calldata[36:68], "big", signed=True)
+            venue = next((v for v, pid in UNIV4_POOLS if pid == pool_id), None)
+            if venue is None or venue not in table:
+                return (False, b"")
+            gross, net = table[venue].get(tick, (0, 0))
+            return (True, abi_encode(["uint128", "int128"], [gross, net]))
+
+        if addr == EKUBO_CORE and selector == EKUBO_SLOAD_SELECTOR and len(calldata) >= 36:
+            ekubo_table = table.get(EKUBO_ETH_RETH_VENUE)
+            if ekubo_table is None:
+                return (False, b"")
+            slot_to_pair = {
+                compute_ekubo_tick_info_slot(EKUBO_ETH_RETH_POOL_ID, t): pair
+                for t, pair in ekubo_table.items()
+            }
+            payload = calldata[4:]
+            assert len(payload) % 32 == 0
+            words: list[bytes] = []
+            for offset in range(0, len(payload), 32):
+                slot_int = int.from_bytes(payload[offset : offset + 32], "big")
+                gross, net = slot_to_pair.get(slot_int, (0, 0))
+                words.append(encode_ekubo_tick_info_word(gross, net))
+            return (True, b"".join(words))
+
+        return (False, b"")
 
     def __call__(self, url: str, body: bytes) -> tuple[int, bytes]:
         assert url == RPC_URL
@@ -1072,7 +1157,18 @@ class FakeLiveNode:
             assert params[0]["to"] == MULTICALL3
             pricing_block = int(params[1], 16)
             over = self.multicall_over.get(pricing_block, {})
-            result = _encode_aggregate3_return(_build_multicall_returns(pricing_block, **over))
+            raw_calldata = bytes.fromhex(params[0]["data"][2:])
+            assert raw_calldata[:4] == SEL_AGGREGATE3
+            (decoded_calls,) = abi_decode(["(address,bool,bytes)[]"], raw_calldata[4:])
+            self.multicall_subcall_counts.append(len(decoded_calls))
+            items = _build_multicall_returns(pricing_block, **over)
+            if len(decoded_calls) > len(items):
+                for target, allow_failure, sub_data in decoded_calls[len(items) :]:
+                    assert allow_failure is True
+                    items.append(
+                        self._serve_tick_probe_subcall(pricing_block, str(target), bytes(sub_data))
+                    )
+            result = _encode_aggregate3_return(items)
         elif method == "eth_getLogs":
             block_num = int(params[0]["fromBlock"], 16)
             assert int(params[0]["toBlock"], 16) == block_num
@@ -2448,3 +2544,275 @@ def test_evaluate_live_block_and_cli_split_routing_ladder_and_opt_out(tmp_path: 
     assert on_disk_dis["blocks"][0]["split_routing_ladder"] == []
     body_dis = {k: v for k, v in on_disk_dis.items() if k != "report_sha256"}
     assert on_disk_dis["report_sha256"] == sha256_hex(canonical_json(body_dis))
+
+
+# --------------------------------------------------------------------------- live adjacent ticks
+
+
+def test_evaluate_live_block_accepts_tick_deltas_and_emits_multitick_metadata() -> None:
+    model = _default_win_model()
+    policy = InventoryRiskPolicy(max_inventory_eth_wei=5 * 10**18, max_basis_stress_bps=200)
+    start_ledger = VirtualInventoryLedger()
+
+    ret_5 = _build_multicall_returns(26_694_372, **_block_26694373_multicall_kwargs(v4_c1_ok=True))
+    state_5 = parse_multicall_state(26_694_372, ret_5)
+    v3_100_liq = next(p["liquidity"] for p in state_5["pools"] if p["venue"] == "univ3_100")
+    ekubo_liq = next(p["liquidity"] for p in state_5["pools"] if p["venue"] == EKUBO_ETH_RETH_VENUE)
+    tick_deltas_by_venue = {
+        EKUBO_ETH_RETH_VENUE: (
+            TickLiquidityDelta(-156_000, ekubo_liq),
+            TickLiquidityDelta(-155_000, 0),
+            TickLiquidityDelta(-154_000, 0),
+        ),
+        "univ3_100": (
+            TickLiquidityDelta(1_557, 0),
+            TickLiquidityDelta(1_558, 0),
+            TickLiquidityDelta(1_559, -v3_100_liq),
+        ),
+    }
+    obs = BlockObservation(
+        block_number=26_694_373,
+        block_hash=_bhash(94373),
+        timestamp=1_798_044_443,
+        base_fee_wei=100_000_000,
+        exchange_rate_wad=state_5["exchange_rate_wad"],
+        reth_total_collateral_wei=10**17,
+        best_dex_effective_cost_wad=state_5["best_dex_effective_cost_wad"],
+        best_dex_liquidity=state_5["best_dex_liquidity"],
+        observed_burns=(),
+        best_dex_venue=state_5["best_dex_venue"],
+        pricing_block_number=26_694_372,
+        pools=tuple(state_5["pools"]),
+    )
+
+    ev = evaluate_live_block(
+        obs,
+        start_ledger,
+        policy,
+        model,
+        enable_split_routing=True,
+        tick_deltas_by_venue=tick_deltas_by_venue,
+    )
+    assert ev.multitick_depth_loaded_venues == (EKUBO_ETH_RETH_VENUE, "univ3_100")
+    assert ev.multitick_ticks_loaded == 6
+    as_dict = ev.to_dict()
+    assert as_dict["multitick_depth_loaded_venues"] == [EKUBO_ETH_RETH_VENUE, "univ3_100"]
+    assert as_dict["multitick_ticks_loaded"] == 6
+    assert sorted(as_dict["multitick_deltas_by_venue"].keys()) == [
+        EKUBO_ETH_RETH_VENUE,
+        "univ3_100",
+    ]
+    assert len(as_dict["multitick_deltas_by_venue"]["univ3_100"]) == 3
+
+    # Verify strict validation on malformed tick_deltas_by_venue.
+    with pytest.raises(TypeError, match="Mapping"):
+        evaluate_live_block(
+            obs,
+            start_ledger,
+            policy,
+            model,
+            tick_deltas_by_venue=[],  # type: ignore[arg-type]
+        )
+
+    summary = summarize_shadow_evaluations(
+        [ev], start_ledger=start_ledger, end_ledger=ev.ledger_after
+    )
+    assert summary["multitick_depth_loaded_venues"] == [EKUBO_ETH_RETH_VENUE, "univ3_100"]
+    assert summary["multitick_ticks_loaded"] == 6
+    assert summary["multitick_blocks_with_depth"] == 1
+    assert sorted(summary["multitick_deltas_by_venue"].keys()) == [
+        EKUBO_ETH_RETH_VENUE,
+        "univ3_100",
+    ]
+
+
+def test_run_live_shadow_cli_adjacent_ticks_zero_extra_rpc_and_anchor_tracking(
+    tmp_path: Path,
+) -> None:
+    """Piggybacked adjacent tick reads consume 0 extra RPC calls & track block-to-block ticks."""
+    panel_path = _write_panel(tmp_path)
+    b1, b2 = 26_694_373, 26_694_374
+    block1_kwargs = _block_26694373_multicall_kwargs(v4_c1_ok=True)
+    # Block 2 shifts univ3_100 up 2 ticks (1556 -> 1558) and ekubo down 1000 ticks (-154471).
+    block2_kwargs = dict(block1_kwargs)
+    block2_kwargs["v3_tick_100"] = 1_558
+    block2_kwargs["v3_sqrt_100"] = uniswap_tick_to_sqrt_price_x96(1_558) + 10**23
+    block2_kwargs["ekubo_tick"] = -154_471
+
+    c1_liq = block1_kwargs["v4_liq"]
+    e8_liq = block1_kwargs["v4_2_liq"]
+    v3_100_liq = block1_kwargs["v3_liq_100"]
+    ekubo_liq = block1_kwargs["ekubo_liq"]
+
+    # Real ABI-encoded synthetic on-chain tick tables across all 5 Ethereum Mainnet venues.
+    tick_table: dict[str, dict[int, tuple[int, int]]] = {
+        "univ3_100": {
+            1_557: (0, 0),
+            1_558: (0, 0),
+            1_559: (v3_100_liq, -v3_100_liq),
+            1_560: (0, 0),
+            1_561: (0, 0),
+        },
+        "univ3_500": {1_540: (0, 0), 1_550: (0, 0), 1_560: (0, 0)},
+        "univ4_eth_reth_c1acf514": {
+            -1_435: (c1_liq, c1_liq),
+            -1_640: (0, 0),
+            -1_845: (0, 0),
+        },
+        "univ4_eth_reth_e8cd99d0": {
+            -1_530: (e8_liq, e8_liq),
+            -1_540: (0, 0),
+            -1_550: (0, 0),
+        },
+        EKUBO_ETH_RETH_VENUE: {
+            -154_000: (0, 0),
+            -155_000: (ekubo_liq, 0),
+            -156_000: (ekubo_liq, ekubo_liq),
+            -157_000: (0, 0),
+        },
+    }
+
+    # 1. Default --read-adjacent-ticks (True) with --adjacent-tick-steps 3 over 2 blocks:
+    #    ZERO extra RPC requests: 1 chainId + 2 * (poll_head + eth_call + eth_getLogs) = 7 calls!
+    out_on = tmp_path / "shadow_multitick_on"
+    node_on = FakeLiveNode(
+        out_on,
+        heads=[_header(b1, 100_000_000), _header(b2, 100_000_000)],
+        multicall_over={b1 - 1: block1_kwargs, b2 - 1: block2_kwargs},
+        tick_liquidity_by_venue=tick_table,
+        max_requests=20,
+    )
+    rc_on = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(out_on),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "2",
+            "--max-requests",
+            "20",
+            "--min-interval-ms",
+            "0",
+            "--adjacent-tick-steps",
+            "3",
+        ],
+        http_post=node_on,
+        clock=lambda: 1_798_044_443_000,
+    )
+    assert rc_on == 0
+    on_disk = strict_json_loads((out_on / REPORT_NAME).read_bytes())
+    assert isinstance(on_disk, dict)
+    assert on_disk["fault"] is None
+    assert on_disk["execution_eligible"] is False
+    assert on_disk["release_permitted"] is False
+    # Exact 7 JSON-RPC requests (0 extra RPC calls vs single-tick mode!).
+    assert on_disk["requests_used"] == 7
+    # Every eth_call packed 18 base + 13 tick subcalls = 31 subcalls in ONE aggregate3!
+    assert node_on.multicall_subcall_counts == [TOTAL_SUBCALLS + 13, TOTAL_SUBCALLS + 13]
+    assert on_disk["config"]["read_adjacent_ticks"] is True
+    assert on_disk["config"]["adjacent_tick_steps"] == 3
+
+    # Block 1: all 5 venues match initial anchors -> 5 venues, 15 ticks loaded!
+    blk1 = on_disk["blocks"][0]
+    assert len(blk1["multitick_depth_loaded_venues"]) == 5
+    assert blk1["multitick_ticks_loaded"] == 15
+    assert [d["tick"] for d in blk1["multitick_deltas_by_venue"]["univ3_100"]] == [
+        1_557,
+        1_558,
+        1_559,
+    ]
+    assert [d["tick"] for d in blk1["multitick_deltas_by_venue"][EKUBO_ETH_RETH_VENUE]] == [
+        -156_000,
+        -155_000,
+        -154_000,
+    ]
+
+    # Block 2: probed from block 1 anchors (1556 -> [1557, 1558, 1559];
+    # -153471 -> [-154k, -155k, -156k]).
+    # Live ticks shifted to 1558 (live_bound=1559 -> trims 1557, 1558, keeps [1559]!) and
+    # -154471 (live_bound=-155000 -> trims -154000, keeps [-156000, -155000]!).
+    blk2 = on_disk["blocks"][1]
+    assert len(blk2["multitick_depth_loaded_venues"]) == 5
+    assert [d["tick"] for d in blk2["multitick_deltas_by_venue"]["univ3_100"]] == [1_559]
+    assert [d["tick"] for d in blk2["multitick_deltas_by_venue"][EKUBO_ETH_RETH_VENUE]] == [
+        -156_000,
+        -155_000,
+    ]
+    assert blk2["multitick_ticks_loaded"] == 1 + 3 + 3 + 3 + 2 == 12
+
+    summary = on_disk["summary"]
+    assert len(summary["multitick_depth_loaded_venues"]) == 5
+    assert summary["multitick_ticks_loaded"] == 27
+    assert summary["multitick_blocks_with_depth"] == 2
+    assert set(summary["multitick_deltas_by_venue"].keys()) == set(
+        blk2["multitick_deltas_by_venue"].keys()
+    )
+    body_on = {k: v for k, v in on_disk.items() if k != "report_sha256"}
+    assert on_disk["report_sha256"] == sha256_hex(canonical_json(body_on))
+
+    # 2. --no-read-adjacent-ticks disables adjacent tick subcalls (only 18 base subcalls).
+    out_off = tmp_path / "shadow_multitick_off"
+    node_off = FakeLiveNode(
+        out_off,
+        heads=[_header(b1, 100_000_000)],
+        multicall_over={b1 - 1: block1_kwargs},
+        tick_liquidity_by_venue=tick_table,
+        max_requests=10,
+    )
+    rc_off = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(out_off),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "1",
+            "--max-requests",
+            "10",
+            "--min-interval-ms",
+            "0",
+            "--no-read-adjacent-ticks",
+        ],
+        http_post=node_off,
+        clock=lambda: 1_798_044_443_000,
+    )
+    assert rc_off == 0
+    assert node_off.multicall_subcall_counts == [TOTAL_SUBCALLS]
+    off_disk = strict_json_loads((out_off / REPORT_NAME).read_bytes())
+    assert isinstance(off_disk, dict)
+    assert off_disk["config"]["read_adjacent_ticks"] is False
+    assert off_disk["blocks"][0]["multitick_depth_loaded_venues"] == []
+    assert off_disk["blocks"][0]["multitick_ticks_loaded"] == 0
+    assert off_disk["blocks"][0]["multitick_deltas_by_venue"] == {}
+    assert off_disk["summary"]["multitick_ticks_loaded"] == 0
+
+    # 3. Direct build_block_subcalls / parse_multicall_state with tick_probe_plan & bad steps guard.
+    base_state = parse_multicall_state(b1 - 1, _build_multicall_returns(b1 - 1, **block1_kwargs))
+    probe_plan = build_adjacent_tick_probe_plan(
+        extract_anchor_ticks_from_pools(base_state["pools"]), steps_per_venue=2
+    )
+    packed_calls = build_block_subcalls(tick_probe_plan=probe_plan)
+    assert len(packed_calls) == TOTAL_SUBCALLS + len(probe_plan.subcalls) == 18 + 9
+
+    bad_steps_dir = tmp_path / "bad_tick_steps"
+    rc_bad = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(bad_steps_dir),
+            "--rpc-url",
+            RPC_URL,
+            "--adjacent-tick-steps",
+            "9",
+        ],
+        http_post=node_off,
+        clock=lambda: 1_798_044_443_000,
+    )
+    assert rc_bad == 2
+    assert not bad_steps_dir.exists()

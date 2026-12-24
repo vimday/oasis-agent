@@ -51,6 +51,7 @@ from oasis_agent.fastpath.cl_multitick_router import (
     DEFAULT_INCREMENTAL_LEG_GAS,
     DEFAULT_SPLIT_LADDER_PROBE_SIZES_RETH_WEI,
     MultiVenueSplitPlan,
+    TickLiquidityDelta,
     build_multivenue_split_ladder,
 )
 from oasis_agent.fastpath.ekubo_math import (
@@ -780,6 +781,9 @@ class BlockShadowEvaluation:
     split_routing_ladder: tuple[MultiVenueSplitPlan, ...] = ()
     split_beats_single_blocks: int = 0
     split_rescued_unfillable_count: int = 0
+    multitick_depth_loaded_venues: tuple[str, ...] = ()
+    multitick_ticks_loaded: int = 0
+    multitick_deltas_by_venue: tuple[tuple[str, tuple[TickLiquidityDelta, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         if self.execution_eligible is not False or self.release_permitted is not False:
@@ -836,6 +840,28 @@ class BlockShadowEvaluation:
             "split_rescued_unfillable_count",
             non_negative=True,
         )
+        if not isinstance(self.multitick_depth_loaded_venues, tuple):
+            raise TypeError("multitick_depth_loaded_venues must be a tuple of venue names")
+        for venue in self.multitick_depth_loaded_venues:
+            if not isinstance(venue, str) or not venue:
+                raise ValueError(
+                    "every multitick_depth_loaded_venues entry must be a non-empty str"
+                )
+        _check_strict_int(
+            self.multitick_ticks_loaded,
+            "multitick_ticks_loaded",
+            non_negative=True,
+        )
+        if not isinstance(self.multitick_deltas_by_venue, tuple):
+            raise TypeError("multitick_deltas_by_venue must be a tuple of (venue, deltas) pairs")
+        for venue, deltas in self.multitick_deltas_by_venue:
+            if not isinstance(venue, str) or not venue:
+                raise ValueError("multitick_deltas_by_venue venue key must be a non-empty str")
+            if not isinstance(deltas, tuple):
+                raise TypeError("multitick_deltas_by_venue values must be tuples")
+            for delta in deltas:
+                if not isinstance(delta, TickLiquidityDelta):
+                    raise TypeError("every multitick delta must be a TickLiquidityDelta")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -880,6 +906,12 @@ class BlockShadowEvaluation:
             "split_routing_ladder": [plan.to_dict() for plan in self.split_routing_ladder],
             "split_beats_single_blocks": self.split_beats_single_blocks,
             "split_rescued_unfillable_count": self.split_rescued_unfillable_count,
+            "multitick_depth_loaded_venues": list(self.multitick_depth_loaded_venues),
+            "multitick_ticks_loaded": self.multitick_ticks_loaded,
+            "multitick_deltas_by_venue": {
+                venue: [delta.to_dict() for delta in deltas]
+                for venue, deltas in self.multitick_deltas_by_venue
+            },
             "observed_burns_count": len(self.burn_comparisons),
             "burn_comparisons": [item.to_dict() for item in self.burn_comparisons],
             "idle_collateral": (
@@ -918,6 +950,8 @@ class BlockShadowEvaluation:
             "enable_split_routing": self.enable_split_routing,
             "split_beats_single_blocks": self.split_beats_single_blocks,
             "split_rescued_unfillable_count": self.split_rescued_unfillable_count,
+            "multitick_depth_loaded_venues": list(self.multitick_depth_loaded_venues),
+            "multitick_ticks_loaded": self.multitick_ticks_loaded,
             "burns": len(self.burn_comparisons),
             "tracked_wins": tracked_wins,
             "modes": modes,
@@ -1427,6 +1461,7 @@ def evaluate_live_block(
     probe_size_reth_wei: int = DEFAULT_PROBE_SIZE_RETH_WEI,
     enable_split_routing: bool = True,
     incremental_leg_gas: int = DEFAULT_INCREMENTAL_LEG_GAS,
+    tick_deltas_by_venue: Mapping[str, Sequence[TickLiquidityDelta]] | None = None,
 ) -> BlockShadowEvaluation:
     """Evaluate one observed live block against the win-model + inventory engine.
 
@@ -1473,6 +1508,37 @@ def evaluate_live_block(
     checked_incremental_leg_gas = _check_strict_int(
         incremental_leg_gas, "incremental_leg_gas", non_negative=True
     )
+    normalized_tick_deltas: dict[str, tuple[TickLiquidityDelta, ...]] | None = None
+    multitick_loaded_venues: tuple[str, ...] = ()
+    multitick_ticks_loaded = 0
+    multitick_deltas_items: tuple[tuple[str, tuple[TickLiquidityDelta, ...]], ...] = ()
+    if tick_deltas_by_venue is not None:
+        if not isinstance(tick_deltas_by_venue, Mapping):
+            raise TypeError("tick_deltas_by_venue must be a Mapping or None")
+        clean_map: dict[str, tuple[TickLiquidityDelta, ...]] = {}
+        for venue_key, raw_deltas in sorted(tick_deltas_by_venue.items()):
+            if not isinstance(venue_key, str) or not venue_key:
+                raise ValueError("tick_deltas_by_venue keys must be non-empty strings")
+            if isinstance(raw_deltas, (str, bytes, bytearray)) or not isinstance(
+                raw_deltas, Sequence
+            ):
+                raise TypeError(
+                    f"tick_deltas_by_venue[{venue_key!r}] must be a Sequence of TickLiquidityDelta"
+                )
+            checked_deltas: list[TickLiquidityDelta] = []
+            for idx, entry in enumerate(raw_deltas):
+                if not isinstance(entry, TickLiquidityDelta):
+                    raise TypeError(
+                        f"tick_deltas_by_venue[{venue_key!r}][{idx}] must be a TickLiquidityDelta"
+                    )
+                checked_deltas.append(entry)
+            if checked_deltas:
+                clean_map[venue_key] = tuple(checked_deltas)
+        if clean_map:
+            normalized_tick_deltas = clean_map
+            multitick_loaded_venues = tuple(clean_map.keys())
+            multitick_ticks_loaded = sum(len(deltas) for deltas in clean_map.values())
+            multitick_deltas_items = tuple(clean_map.items())
     if rust_bridge is not None and not callable(getattr(rust_bridge, "evaluate_reth_burn", None)):
         raise TypeError("rust_bridge must provide a callable evaluate_reth_burn method")
     active_bridge: RethBurnKernelBridge | None = None
@@ -1510,6 +1576,7 @@ def evaluate_live_block(
             observation.base_fee_wei,
             probe_sizes_reth_wei=split_ladder_sizes,
             incremental_leg_gas=checked_incremental_leg_gas,
+            tick_deltas_by_venue=normalized_tick_deltas,
         )
         if any(
             plan.feasible
@@ -1888,6 +1955,9 @@ def evaluate_live_block(
         split_routing_ladder=split_routing_ladder,
         split_beats_single_blocks=split_beats_single_blocks,
         split_rescued_unfillable_count=split_rescued_unfillable_count,
+        multitick_depth_loaded_venues=multitick_loaded_venues,
+        multitick_ticks_loaded=multitick_ticks_loaded,
+        multitick_deltas_by_venue=multitick_deltas_items,
     )
 
 
@@ -1937,6 +2007,10 @@ def summarize_shadow_evaluations(
     split_beats_single_blocks = 0
     split_rescued_unfillable_count = 0
     split_max_savings_vs_single_wei = 0
+    multitick_venues_seen: set[str] = set()
+    multitick_ticks_loaded_total = 0
+    multitick_blocks_with_depth = 0
+    multitick_venue_block_counts: dict[str, int] = {}
     marginal_venue_counts: dict[str, int] = {}
     depth_venue_counts: dict[str, int] = {}
 
@@ -1958,6 +2032,12 @@ def summarize_shadow_evaluations(
             blocks_all_venues_cross_tick_at_probe += 1
         split_beats_single_blocks += block_eval.split_beats_single_blocks
         split_rescued_unfillable_count += block_eval.split_rescued_unfillable_count
+        multitick_ticks_loaded_total += block_eval.multitick_ticks_loaded
+        if block_eval.multitick_ticks_loaded > 0:
+            multitick_blocks_with_depth += 1
+        for venue in block_eval.multitick_depth_loaded_venues:
+            multitick_venues_seen.add(venue)
+            multitick_venue_block_counts[venue] = multitick_venue_block_counts.get(venue, 0) + 1
         for plan in block_eval.split_routing_ladder:
             if plan.savings_vs_best_single_wei > split_max_savings_vs_single_wei:
                 split_max_savings_vs_single_wei = plan.savings_vs_best_single_wei
@@ -2059,6 +2139,18 @@ def summarize_shadow_evaluations(
         "split_beats_single_blocks": split_beats_single_blocks,
         "split_rescued_unfillable_count": split_rescued_unfillable_count,
         "split_max_savings_vs_single_wei": str(split_max_savings_vs_single_wei),
+        "multitick_depth_loaded_venues": sorted(multitick_venues_seen),
+        "multitick_ticks_loaded": multitick_ticks_loaded_total,
+        "multitick_blocks_with_depth": multitick_blocks_with_depth,
+        "multitick_venue_block_counts": dict(sorted(multitick_venue_block_counts.items())),
+        "multitick_deltas_by_venue": (
+            {
+                venue: [delta.to_dict() for delta in deltas]
+                for venue, deltas in evaluations[-1].multitick_deltas_by_venue
+            }
+            if evaluations
+            else {}
+        ),
         "marginal_venue_counts": dict(sorted(marginal_venue_counts.items())),
         "depth_venue_counts": dict(sorted(depth_venue_counts.items())),
         "latest_marginal_best_dex_venue": (

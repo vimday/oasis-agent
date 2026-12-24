@@ -61,6 +61,16 @@ from oasis_agent.fastpath.cl_depth_quote import (
     DEFAULT_VENUE_TICK_SPACINGS,
     build_venue_size_ladder,
 )
+from oasis_agent.fastpath.cl_multitick_router import TickLiquidityDelta
+from oasis_agent.fastpath.cl_tick_probe import (
+    DEFAULT_ADJACENT_TICK_STEPS,
+    MAX_ADJACENT_TICK_STEPS,
+    MIN_ADJACENT_TICK_STEPS,
+    AdjacentTickProbePlan,
+    build_adjacent_tick_probe_plan,
+    decode_adjacent_tick_probe_results,
+    extract_anchor_ticks_from_pools,
+)
 from oasis_agent.fastpath.ekubo_math import (
     EKUBO_CORE,
     EKUBO_ETH_RETH_FEE_U64,
@@ -323,13 +333,14 @@ def build_block_subcalls(
     *,
     v4_pools: Sequence[tuple[str, str]] = UNIV4_POOLS,
     ekubo_pools: Sequence[tuple[str, str, int]] = EKUBO_POOLS,
+    tick_probe_plan: AdjacentTickProbePlan | None = None,
 ) -> list[tuple[str, bool, bytes]]:
     """Ordered ``(target, allowFailure, calldata)`` subcalls for one live block snapshot.
 
     Mandatory reads (Multicall3 block number, rETH exchange rate & total collateral, and both
-    UniV3 rETH/WETH pools) set ``allowFailure=False``. Uniswap v4 StateView subcalls and Ekubo
-    Core ``sload(bytes32)`` subcalls for direct ETH/rETH pools set ``allowFailure=True`` so an
-    uninitialized or mismatched v4/Ekubo pool never faults the block.
+    UniV3 rETH/WETH pools) set ``allowFailure=False``. Uniswap v4 StateView subcalls, Ekubo
+    Core ``sload(bytes32)`` subcalls, and optional adjacent-tick probe subcalls set
+    ``allowFailure=True`` so an uninitialized or mismatched pool/tick never faults the block.
     """
     calls: list[tuple[str, bool, bytes]] = [
         (MULTICALL3, False, SEL_GET_BLOCK_NUMBER),
@@ -348,6 +359,8 @@ def build_block_subcalls(
         calls.append((UNIV4_STATE_VIEW, True, SEL_V4_GET_LIQUIDITY + pool_id_bytes))
     for _, pool_id, _ in ekubo_pools:
         calls.append((EKUBO_CORE, True, encode_ekubo_sload_calldata(pool_id)))
+    if tick_probe_plan is not None:
+        calls.extend(tick_probe_plan.subcalls)
     return calls
 
 
@@ -539,11 +552,14 @@ def parse_multicall_state(
     v4_orientation: str = "eth_reth",
     ekubo_pools: Sequence[tuple[str, str, int]] = EKUBO_POOLS,
     probe_size_reth_wei: int = DEFAULT_PROBE_SIZE_RETH_WEI,
+    tick_probe_plan: AdjacentTickProbePlan | None = None,
 ) -> dict[str, Any]:
     """Validate Multicall3 ``aggregate3`` returns and derive best DEX effective cost."""
     mandatory_count = HEADER_SUBCALLS + UNIV3_POOL_SUBCALLS * len(UNIV3_POOLS)
     v4_count = UNIV4_POOL_SUBCALLS * len(v4_pools)
-    expected_total = mandatory_count + v4_count + EKUBO_POOL_SUBCALLS * len(ekubo_pools)
+    base_total = mandatory_count + v4_count + EKUBO_POOL_SUBCALLS * len(ekubo_pools)
+    extra_tick_count = 0 if tick_probe_plan is None else len(tick_probe_plan.subcalls)
+    expected_total = base_total + extra_tick_count
     if len(results) != expected_total:
         _malformed(f"expected {expected_total} subcall results, got {len(results)}")
     failed = [idx for idx in range(mandatory_count) if not results[idx][0]]
@@ -645,6 +661,11 @@ def parse_multicall_state(
     usable_depth_pools = [p for p in pools if p.get("usable", False) and p.get("tick_spacing")]
     ladder = build_venue_size_ladder(usable_depth_pools, exchange_rate_wad, ladder_sizes)
     probe_sel = next(entry for entry in ladder if entry.reth_out_wei == probe_size_reth_wei)
+    tick_deltas_by_venue: dict[str, tuple[TickLiquidityDelta, ...]] = (
+        decode_adjacent_tick_probe_results(tick_probe_plan, results[base_total:], pools)
+        if tick_probe_plan is not None
+        else {}
+    )
     return {
         "pricing_block_number": expected_block,
         "exchange_rate_wad": exchange_rate_wad,
@@ -667,6 +688,9 @@ def parse_multicall_state(
             and probe_sel.selected_venue != marginal_venue
         ),
         "venue_size_ladder": [entry.to_dict() for entry in ladder],
+        "tick_deltas_by_venue": tick_deltas_by_venue,
+        "multitick_depth_loaded_venues": sorted(tick_deltas_by_venue.keys()),
+        "multitick_ticks_loaded": sum(len(deltas) for deltas in tick_deltas_by_venue.values()),
     }
 
 
@@ -907,6 +931,8 @@ def run_live_shadow(
     size_aware_pricing: bool = True,
     probe_size_reth_wei: int = DEFAULT_PROBE_SIZE_RETH_WEI,
     enable_split_routing: bool = True,
+    read_adjacent_ticks: bool = True,
+    adjacent_tick_steps: int = DEFAULT_ADJACENT_TICK_STEPS,
     initial_ledger: VirtualInventoryLedger | None = None,
     policy: InventoryRiskPolicy | None = None,
     http_post: HttpPost | None = None,
@@ -937,6 +963,16 @@ def run_live_shadow(
         raise TypeError("size_aware_pricing must be a bool")
     if not isinstance(enable_split_routing, bool):
         raise TypeError("enable_split_routing must be a bool")
+    if not isinstance(read_adjacent_ticks, bool):
+        raise TypeError("read_adjacent_ticks must be a bool")
+    if (
+        type(adjacent_tick_steps) is not int
+        or not MIN_ADJACENT_TICK_STEPS <= adjacent_tick_steps <= MAX_ADJACENT_TICK_STEPS
+    ):
+        raise ValueError(
+            f"adjacent_tick_steps must be an integer in "
+            f"{MIN_ADJACENT_TICK_STEPS}..{MAX_ADJACENT_TICK_STEPS}"
+        )
     if type(probe_size_reth_wei) is not int or probe_size_reth_wei <= 0:
         raise ValueError("probe_size_reth_wei must be a positive integer")
     if rust_bridge is not None and not callable(getattr(rust_bridge, "evaluate_reth_burn", None)):
@@ -1004,6 +1040,7 @@ def run_live_shadow(
     polls_made = 0
     last_block_number: int | None = None
     last_block_hash: str | None = None
+    last_anchor_ticks: dict[str, int] = {}
 
     def _assemble_report() -> dict[str, Any]:
         finished_at = now()
@@ -1083,6 +1120,8 @@ def run_live_shadow(
                     "use_rust_kernel": use_rust_kernel,
                     "size_aware_pricing": size_aware_pricing,
                     "enable_split_routing": enable_split_routing,
+                    "read_adjacent_ticks": read_adjacent_ticks,
+                    "adjacent_tick_steps": adjacent_tick_steps,
                     "probe_size_reth_wei": str(probe_size_reth_wei),
                     **(
                         {"rust_kernel_lib_path": str(active_rust_bridge.lib_path)}
@@ -1179,7 +1218,20 @@ def run_live_shadow(
                     if pricing_mode == "pre_state" and block_number >= 1
                     else block_number
                 )
-                subcalls = build_block_subcalls(v4_pools=UNIV4_POOLS, ekubo_pools=EKUBO_POOLS)
+                tick_probe_plan: AdjacentTickProbePlan | None = (
+                    build_adjacent_tick_probe_plan(
+                        last_anchor_ticks or None,
+                        steps_per_venue=adjacent_tick_steps,
+                        v4_orientation=v4_orientation,
+                    )
+                    if read_adjacent_ticks
+                    else None
+                )
+                subcalls = build_block_subcalls(
+                    v4_pools=UNIV4_POOLS,
+                    ekubo_pools=EKUBO_POOLS,
+                    tick_probe_plan=tick_probe_plan,
+                )
                 stage_state = f"block_state:{block_number}"
                 call_raw = rpc.call(
                     stage_state,
@@ -1195,11 +1247,15 @@ def run_live_shadow(
                         v4_orientation=v4_orientation,
                         ekubo_pools=EKUBO_POOLS,
                         probe_size_reth_wei=probe_size_reth_wei,
+                        tick_probe_plan=tick_probe_plan,
                     )
                 except ShadowMonitorFault as exc:
                     raise ShadowMonitorFault(stage_state, exc.error_type, exc.detail) from exc
                 except (MalformedResponse, ValueError) as exc:
                     raise ShadowMonitorFault(stage_state, "MalformedResponse", str(exc)) from exc
+                live_anchors = extract_anchor_ticks_from_pools(state["pools"])
+                if live_anchors:
+                    last_anchor_ticks.update(live_anchors)
 
                 stage_logs = f"logs:{block_number}"
                 logs_raw = rpc.call(
@@ -1262,6 +1318,7 @@ def run_live_shadow(
                     size_aware_pricing=size_aware_pricing,
                     probe_size_reth_wei=probe_size_reth_wei,
                     enable_split_routing=enable_split_routing,
+                    tick_deltas_by_venue=state["tick_deltas_by_venue"] or None,
                 )
                 current_ledger = evaluation.ledger_after
                 evaluations.append(evaluation)
@@ -1378,6 +1435,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="disable gas-aware cross-venue split-order routing ladder evaluation",
     )
+    parser.add_argument(
+        "--read-adjacent-ticks",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "pack adjacent tick-liquidity probes for UniV3/UniV4/Ekubo into the existing "
+            "per-block Multicall3 eth_call (0 extra RPC calls; pass --no-read-adjacent-ticks "
+            "to disable)"
+        ),
+    )
+    parser.add_argument(
+        "--adjacent-tick-steps",
+        type=int,
+        default=DEFAULT_ADJACENT_TICK_STEPS,
+        help=(
+            "number of adjacent tick boundaries to probe per venue in "
+            f"{MIN_ADJACENT_TICK_STEPS}..{MAX_ADJACENT_TICK_STEPS} "
+            f"(default: {DEFAULT_ADJACENT_TICK_STEPS})"
+        ),
+    )
     return parser
 
 
@@ -1413,6 +1490,8 @@ def main(
             size_aware_pricing=args.size_aware_pricing,
             probe_size_reth_wei=args.probe_size_reth_wei,
             enable_split_routing=args.enable_split_routing,
+            read_adjacent_ticks=args.read_adjacent_ticks,
+            adjacent_tick_steps=args.adjacent_tick_steps,
             http_post=http_post,
             clock=clock,
             sleep=sleep,
@@ -1438,10 +1517,14 @@ def main(
         "fault": report["fault"],
         "size_aware_pricing": args.size_aware_pricing,
         "enable_split_routing": args.enable_split_routing,
+        "read_adjacent_ticks": args.read_adjacent_ticks,
+        "adjacent_tick_steps": args.adjacent_tick_steps,
         "probe_size_reth_wei": str(args.probe_size_reth_wei),
         "depth_venue_override_count": report["summary"]["depth_venue_override_count"],
         "split_beats_single_blocks": report["summary"]["split_beats_single_blocks"],
         "split_rescued_unfillable_count": report["summary"]["split_rescued_unfillable_count"],
+        "multitick_depth_loaded_venues": report["summary"]["multitick_depth_loaded_venues"],
+        "multitick_ticks_loaded": report["summary"]["multitick_ticks_loaded"],
         "latest_marginal_best_dex_venue": report["summary"]["latest_marginal_best_dex_venue"],
         "latest_depth_best_dex_venue": report["summary"]["latest_depth_best_dex_venue"],
         "execution_eligible": False,
