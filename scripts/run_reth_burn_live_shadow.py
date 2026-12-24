@@ -27,7 +27,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, NoReturn
+from typing import Any, Final, NoReturn, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -89,16 +89,22 @@ from oasis_agent.fastpath.inventory_regime import (
 from oasis_agent.fastpath.reth_shadow_monitor import (
     DEFAULT_MAX_INVENTORY_ETH_WEI,
     DEFAULT_REBALANCE_GAS,
+    DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS,
     DEFAULT_SMALL_BURN_THRESHOLD_RETH_WEI,
+    RUST_SPLIT_MODE_OFF,
+    RUST_SPLIT_MODES,
     SHADOW_REPORT_SCHEMA,
     TRACKED_BURNER_ADDRESS,
     BlockObservation,
     BlockShadowEvaluation,
+    ClSplitKernelBridge,
     ObservedBurn,
     RethBurnKernelBridge,
+    RethShadowConfig,
     VirtualInventoryLedger,
     build_shadow_report,
     evaluate_live_block,
+    preflight_rust_split_bridge,
     select_shadow_gas_profile,
     summarize_shadow_evaluations,
 )
@@ -933,6 +939,9 @@ def run_live_shadow(
     enable_split_routing: bool = True,
     read_adjacent_ticks: bool = True,
     adjacent_tick_steps: int = DEFAULT_ADJACENT_TICK_STEPS,
+    split_extra_leg_gas: int = DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS,
+    rust_split_mode: str | None = None,
+    rust_split_bridge: ClSplitKernelBridge | None = None,
     initial_ledger: VirtualInventoryLedger | None = None,
     policy: InventoryRiskPolicy | None = None,
     http_post: HttpPost | None = None,
@@ -977,6 +986,21 @@ def run_live_shadow(
         raise ValueError("probe_size_reth_wei must be a positive integer")
     if rust_bridge is not None and not callable(getattr(rust_bridge, "evaluate_reth_burn", None)):
         raise TypeError("rust_bridge must provide a callable evaluate_reth_burn method")
+    if rust_split_bridge is not None and not callable(
+        getattr(rust_split_bridge, "optimize_cl_split", None)
+    ):
+        raise TypeError("rust_split_bridge must provide a callable optimize_cl_split method")
+    if type(split_extra_leg_gas) is not int or split_extra_leg_gas < 0:
+        raise ValueError("split_extra_leg_gas must be a strict integer >= 0")
+    if rust_split_mode is not None and rust_split_mode not in RUST_SPLIT_MODES:
+        raise ValueError(f"rust_split_mode must be one of {', '.join(RUST_SPLIT_MODES)}")
+    # Fail closed before any I/O: parity/primary require --use-rust-kernel and split routing.
+    shadow_config = RethShadowConfig.from_flags(
+        use_rust_kernel=use_rust_kernel,
+        enable_split_routing=enable_split_routing,
+        split_extra_leg_gas=split_extra_leg_gas,
+        rust_split_mode=rust_split_mode,
+    )
     checked_bribe_quantile = BribeQuantile(bribe_quantile)
 
     eth_price_usd_micros = parse_decimal_units(eth_price_usd, 6, "--eth-price-usd")
@@ -986,6 +1010,18 @@ def run_live_shadow(
     active_rust_bridge: RethBurnKernelBridge | None = None
     if use_rust_kernel:
         active_rust_bridge = FastpathBridge() if rust_bridge is None else rust_bridge
+    active_split_bridge: ClSplitKernelBridge | None = None
+    if shadow_config.rust_split_mode != RUST_SPLIT_MODE_OFF:
+        if rust_split_bridge is not None:
+            active_split_bridge = rust_split_bridge
+        elif active_rust_bridge is not None and callable(
+            getattr(active_rust_bridge, "optimize_cl_split", None)
+        ):
+            active_split_bridge = cast(ClSplitKernelBridge, active_rust_bridge)
+        else:
+            active_split_bridge = FastpathBridge()
+        # Raises FastpathCallError when the library lacks oasis_optimize_cl_split_json.
+        preflight_rust_split_bridge(active_split_bridge)
 
     budget_policy = BudgetPolicy(SOURCE_ALIAS, max_requests, min_interval_ms)
     panel = _load_valid_panel(panel_path)
@@ -1050,6 +1086,8 @@ def run_live_shadow(
             end_ledger=current_ledger,
             tracked_burner=TRACKED_BURNER_ADDRESS,
             small_burn_threshold_reth_wei=DEFAULT_SMALL_BURN_THRESHOLD_RETH_WEI,
+            split_extra_leg_gas=shadow_config.split_extra_leg_gas,
+            rust_split_mode=shadow_config.rust_split_mode,
         )
         return build_shadow_report(
             {
@@ -1123,9 +1161,17 @@ def run_live_shadow(
                     "read_adjacent_ticks": read_adjacent_ticks,
                     "adjacent_tick_steps": adjacent_tick_steps,
                     "probe_size_reth_wei": str(probe_size_reth_wei),
+                    "split_extra_leg_gas": shadow_config.split_extra_leg_gas,
+                    "rust_split_mode": shadow_config.rust_split_mode,
+                    "rust_split_mode_requested": rust_split_mode,
                     **(
                         {"rust_kernel_lib_path": str(active_rust_bridge.lib_path)}
                         if isinstance(active_rust_bridge, FastpathBridge)
+                        else {}
+                    ),
+                    **(
+                        {"rust_split_lib_path": str(active_split_bridge.lib_path)}
+                        if isinstance(active_split_bridge, FastpathBridge)
                         else {}
                     ),
                     "tokens_burned_topic0": TOKENS_BURNED_TOPIC0,
@@ -1319,6 +1365,9 @@ def run_live_shadow(
                     probe_size_reth_wei=probe_size_reth_wei,
                     enable_split_routing=enable_split_routing,
                     tick_deltas_by_venue=state["tick_deltas_by_venue"] or None,
+                    split_extra_leg_gas=shadow_config.split_extra_leg_gas,
+                    rust_split_mode=shadow_config.rust_split_mode,
+                    rust_split_bridge=active_split_bridge,
                 )
                 current_ledger = evaluation.ledger_after
                 evaluations.append(evaluation)
@@ -1349,6 +1398,13 @@ def run_live_shadow(
 
 
 # --------------------------------------------------------------------------- CLI
+
+
+def _non_negative_int_arg(text: str) -> int:
+    """Parse a strict base-10 non-negative integer CLI value (no sign, underscore, or exponent)."""
+    if re.fullmatch(r"[0-9]+", text) is None:
+        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {text!r}")
+    return int(text, 10)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1455,6 +1511,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"(default: {DEFAULT_ADJACENT_TICK_STEPS})"
         ),
     )
+    parser.add_argument(
+        "--split-extra-leg-gas",
+        type=_non_negative_int_arg,
+        default=DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS,
+        help=(
+            "gas charged per additional split-routing leg, strict integer >= 0 "
+            f"(default: {DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS}, Wave 13 Aleph Osaka empirical "
+            "48,326 incremental gas rounded up)"
+        ),
+    )
+    parser.add_argument(
+        "--rust-split-mode",
+        choices=RUST_SPLIT_MODES,
+        default=None,
+        help=(
+            "compiled Rust multi-tick split optimizer: off, parity (Python ladder + strict "
+            "0-wei Rust cross-check), or primary (Rust builds the ladder). Requires "
+            "--use-rust-kernel; default parity with --use-rust-kernel and split routing, "
+            "otherwise off"
+        ),
+    )
     return parser
 
 
@@ -1492,6 +1569,8 @@ def main(
             enable_split_routing=args.enable_split_routing,
             read_adjacent_ticks=args.read_adjacent_ticks,
             adjacent_tick_steps=args.adjacent_tick_steps,
+            split_extra_leg_gas=args.split_extra_leg_gas,
+            rust_split_mode=args.rust_split_mode,
             http_post=http_post,
             clock=clock,
             sleep=sleep,
@@ -1527,12 +1606,24 @@ def main(
         "multitick_ticks_loaded": report["summary"]["multitick_ticks_loaded"],
         "latest_marginal_best_dex_venue": report["summary"]["latest_marginal_best_dex_venue"],
         "latest_depth_best_dex_venue": report["summary"]["latest_depth_best_dex_venue"],
+        "split_extra_leg_gas": report["summary"]["split_extra_leg_gas"],
+        "rust_split_mode": report["summary"]["rust_split_mode"],
+        "python_split_mean_latency_us": report["summary"]["python_split_mean_latency_us"],
         "execution_eligible": False,
         "release_permitted": False,
     }
     if args.use_rust_kernel:
         final["rust_kernel_evaluated_count"] = report["summary"]["rust_kernel_evaluated_count"]
         final["rust_parity_mismatches"] = report["summary"]["rust_parity_mismatches"]
+    if report["summary"]["rust_split_mode"] != RUST_SPLIT_MODE_OFF:
+        for key in (
+            "rust_split_evaluated_count",
+            "rust_split_parity_mismatches",
+            "rust_split_mean_latency_us",
+            "rust_split_max_latency_us",
+            "rust_split_speedup_bps",
+        ):
+            final[key] = report["summary"][key]
     print(json.dumps(final, sort_keys=True, separators=(",", ":")))
     return 1 if report["fault"] is not None else 0
 

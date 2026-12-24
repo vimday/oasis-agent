@@ -18,9 +18,9 @@ import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Final, Protocol
+from typing import Any, Final, Literal, Protocol, cast
 
-from oasis_agent.fastpath.bridge import FastpathBridge
+from oasis_agent.fastpath.bridge import FastpathBridge, FastpathCallError
 from oasis_agent.fastpath.burn_bribe_model import BribeModel, BribeQuantile
 from oasis_agent.fastpath.burn_competition import (
     BASE_FEE_BAND_LABELS,
@@ -48,10 +48,14 @@ from oasis_agent.fastpath.cl_depth_quote import (
     select_best_venue_for_size,
 )
 from oasis_agent.fastpath.cl_multitick_router import (
+    DEFAULT_GRID_CHUNKS,
     DEFAULT_INCREMENTAL_LEG_GAS,
+    DEFAULT_MAX_LEGS,
+    DEFAULT_MAX_TICK_STEPS,
     DEFAULT_SPLIT_LADDER_PROBE_SIZES_RETH_WEI,
     MultiVenueSplitPlan,
     TickLiquidityDelta,
+    VenueSplitLeg,
     build_multivenue_split_ladder,
 )
 from oasis_agent.fastpath.ekubo_math import (
@@ -91,6 +95,40 @@ PRICING_MODE_SIZE_AWARE: Final[str] = "size_aware"
 PRICING_MODE_MARGINAL: Final[str] = "marginal"
 RUST_PARITY_SCOPE_FULL_EV: Final[str] = "full_ev"
 RUST_PARITY_SCOPE_REGIME_ONLY: Final[str] = "regime_only"
+
+# Wave 13 Aleph Docker Osaka Anvil `executeAtomicBurnEkuboUniV4Split` measured an empirical
+# incremental gas of 48,326 per extra split leg; 48,500 keeps a small conservative margin over
+# that measurement while replacing the prior uncalibrated 55,000 router default.
+DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS: Final[int] = 48_500
+LEGACY_SHADOW_SPLIT_EXTRA_LEG_GAS: Final[int] = DEFAULT_INCREMENTAL_LEG_GAS
+
+type RustSplitMode = Literal["off", "parity", "primary"]
+RUST_SPLIT_MODE_OFF: Final[RustSplitMode] = "off"
+RUST_SPLIT_MODE_PARITY: Final[RustSplitMode] = "parity"
+RUST_SPLIT_MODE_PRIMARY: Final[RustSplitMode] = "primary"
+RUST_SPLIT_MODES: Final[tuple[RustSplitMode, ...]] = (
+    RUST_SPLIT_MODE_OFF,
+    RUST_SPLIT_MODE_PARITY,
+    RUST_SPLIT_MODE_PRIMARY,
+)
+# Exact `ClDepthPoolInput` field set accepted by the Rust `#[serde(deny_unknown_fields)]` schema.
+_RUST_SPLIT_POOL_KEYS: Final[tuple[str, ...]] = (
+    "venue",
+    "orientation",
+    "protocol",
+    "tick",
+    "tick_spacing",
+    "liquidity",
+    "sqrt_price_x96",
+    "fee_pips",
+    "fixed_sqrt_ratio_x128",
+    "sqrt_ratio_raw",
+    "fee_u64",
+    "ekubo_state_word_hex",
+    "pool_id",
+)
+_NS_PER_US: Final[int] = 1_000
+_SPEEDUP_BPS_SCALE: Final[int] = 10_000
 SHADOW_ONLY_DISCLAIMER: Final[str] = (
     "All virtual ledger fills and rebalances are counterfactual shadow_only simulations; "
     "no transactions were signed, broadcast, or executed."
@@ -112,6 +150,12 @@ class RethBurnKernelBridge(Protocol):
     """Minimal FFI protocol implemented by :class:`FastpathBridge` for rETH burn audit."""
 
     def evaluate_reth_burn(self, payload: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
+class ClSplitKernelBridge(Protocol):
+    """Minimal FFI protocol implemented by :class:`FastpathBridge` for multi-tick split routing."""
+
+    def optimize_cl_split(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +208,92 @@ def _normalize_hash32(value: object, name: str) -> str:
     if not isinstance(value, str) or _HASH32_RE.fullmatch(value) is None:
         raise ValueError(f"{name} must be a 32-byte 0x hex hash")
     return value.lower()
+
+
+def parse_rust_split_mode(value: object, name: str = "rust_split_mode") -> RustSplitMode:
+    """Return the canonical :data:`RustSplitMode` literal or raise ``ValueError`` fail-closed."""
+    for mode in RUST_SPLIT_MODES:
+        if type(value) is str and value == mode:
+            return mode
+    raise ValueError(f"{name} must be one of {', '.join(RUST_SPLIT_MODES)}; got {value!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class RethShadowConfig:
+    """Validated split-routing gas calibration and Rust split-kernel mode for the shadow monitor.
+
+    ``split_extra_leg_gas`` is charged once per additional split leg (Wave 13 Aleph Osaka
+    empirical ``48,326`` gas, rounded up to ``48,500``). ``rust_split_mode`` ``parity`` and
+    ``primary`` require both ``use_rust_kernel`` and ``enable_split_routing``: the compiled split
+    optimizer never runs without the explicit native-kernel opt-in, and a Rust mode is never
+    configured against a disabled split ladder.
+    """
+
+    split_extra_leg_gas: int = DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS
+    rust_split_mode: RustSplitMode = RUST_SPLIT_MODE_OFF
+    use_rust_kernel: bool = False
+    enable_split_routing: bool = True
+    execution_eligible: bool = False
+    release_permitted: bool = False
+
+    def __post_init__(self) -> None:
+        if self.execution_eligible is not False or self.release_permitted is not False:
+            raise ValueError("RethShadowConfig is shadow-only")
+        _check_strict_int(self.split_extra_leg_gas, "split_extra_leg_gas", non_negative=True)
+        mode = parse_rust_split_mode(self.rust_split_mode)
+        if not isinstance(self.use_rust_kernel, bool):
+            raise TypeError("use_rust_kernel must be a bool")
+        if not isinstance(self.enable_split_routing, bool):
+            raise TypeError("enable_split_routing must be a bool")
+        if mode != RUST_SPLIT_MODE_OFF and not self.use_rust_kernel:
+            raise ValueError(
+                f"rust_split_mode={mode!r} requires use_rust_kernel=True (--use-rust-kernel)"
+            )
+        if mode != RUST_SPLIT_MODE_OFF and not self.enable_split_routing:
+            raise ValueError(
+                f"rust_split_mode={mode!r} requires enable_split_routing=True "
+                "(drop --no-split-routing)"
+            )
+
+    @classmethod
+    def from_flags(
+        cls,
+        *,
+        use_rust_kernel: bool,
+        enable_split_routing: bool,
+        split_extra_leg_gas: int = DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS,
+        rust_split_mode: str | None = None,
+    ) -> RethShadowConfig:
+        """Resolve CLI-style flags: unset ``rust_split_mode`` defaults to ``parity`` only when
+        both ``use_rust_kernel`` and ``enable_split_routing`` are enabled, otherwise ``off``."""
+        if not isinstance(use_rust_kernel, bool):
+            raise TypeError("use_rust_kernel must be a bool")
+        if not isinstance(enable_split_routing, bool):
+            raise TypeError("enable_split_routing must be a bool")
+        if rust_split_mode is None:
+            resolved = (
+                RUST_SPLIT_MODE_PARITY
+                if use_rust_kernel and enable_split_routing
+                else RUST_SPLIT_MODE_OFF
+            )
+        else:
+            resolved = parse_rust_split_mode(rust_split_mode)
+        return cls(
+            split_extra_leg_gas=split_extra_leg_gas,
+            rust_split_mode=resolved,
+            use_rust_kernel=use_rust_kernel,
+            enable_split_routing=enable_split_routing,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "split_extra_leg_gas": self.split_extra_leg_gas,
+            "rust_split_mode": self.rust_split_mode,
+            "use_rust_kernel": self.use_rust_kernel,
+            "enable_split_routing": self.enable_split_routing,
+            "execution_eligible": False,
+            "release_permitted": False,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -784,10 +914,37 @@ class BlockShadowEvaluation:
     multitick_depth_loaded_venues: tuple[str, ...] = ()
     multitick_ticks_loaded: int = 0
     multitick_deltas_by_venue: tuple[tuple[str, tuple[TickLiquidityDelta, ...]], ...] = ()
+    split_extra_leg_gas: int = DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS
+    rust_split_mode: RustSplitMode = RUST_SPLIT_MODE_OFF
+    rust_split_evaluated_count: int = 0
+    rust_split_parity_mismatches: int = 0
+    rust_split_parity_diffs: tuple[str, ...] = ()
+    rust_split_latency_ns: int | None = None
+    python_split_latency_ns: int | None = None
 
     def __post_init__(self) -> None:
         if self.execution_eligible is not False or self.release_permitted is not False:
             raise ValueError("BlockShadowEvaluation is shadow-only")
+        _check_strict_int(self.split_extra_leg_gas, "split_extra_leg_gas", non_negative=True)
+        parse_rust_split_mode(self.rust_split_mode)
+        _check_strict_int(
+            self.rust_split_evaluated_count, "rust_split_evaluated_count", non_negative=True
+        )
+        _check_strict_int(
+            self.rust_split_parity_mismatches, "rust_split_parity_mismatches", non_negative=True
+        )
+        if not isinstance(self.rust_split_parity_diffs, tuple) or not all(
+            isinstance(item, str) for item in self.rust_split_parity_diffs
+        ):
+            raise TypeError("rust_split_parity_diffs must be a tuple of str")
+        if self.rust_split_latency_ns is not None:
+            _check_strict_int(
+                self.rust_split_latency_ns, "rust_split_latency_ns", non_negative=True
+            )
+        if self.python_split_latency_ns is not None:
+            _check_strict_int(
+                self.python_split_latency_ns, "python_split_latency_ns", non_negative=True
+            )
         _check_strict_int(
             self.rust_kernel_evaluated_count,
             "rust_kernel_evaluated_count",
@@ -863,6 +1020,39 @@ class BlockShadowEvaluation:
                 if not isinstance(delta, TickLiquidityDelta):
                     raise TypeError("every multitick delta must be a TickLiquidityDelta")
 
+    @property
+    def rust_split_latency_us(self) -> int | None:
+        """Floored integer microseconds of this block's Rust split call (``None`` if not run)."""
+        ns = self.rust_split_latency_ns
+        return None if ns is None else ns // _NS_PER_US
+
+    @property
+    def python_split_latency_us(self) -> int | None:
+        """Floored integer microseconds of this block's Python split ladder (or ``None``)."""
+        ns = self.python_split_latency_ns
+        return None if ns is None else ns // _NS_PER_US
+
+    @property
+    def rust_split_speedup_bps(self) -> int | None:
+        """Pure-integer Python/Rust speedup in bps (``108300`` = 10.83x) when both ran."""
+        return _speedup_bps(self.python_split_latency_ns, self.rust_split_latency_ns)
+
+    def split_kernel_telemetry_dict(self) -> dict[str, Any]:
+        """Pure-integer per-block split calibration, Rust parity, and latency telemetry."""
+        return {
+            "split_extra_leg_gas": self.split_extra_leg_gas,
+            "rust_split_mode": self.rust_split_mode,
+            "rust_split_evaluated_count": self.rust_split_evaluated_count,
+            "rust_split_parity_mismatches": self.rust_split_parity_mismatches,
+            "rust_split_parity_diffs": list(self.rust_split_parity_diffs),
+            "rust_split_latency_ns": self.rust_split_latency_ns,
+            "python_split_latency_ns": self.python_split_latency_ns,
+            "rust_split_mean_latency_us": self.rust_split_latency_us,
+            "rust_split_max_latency_us": self.rust_split_latency_us,
+            "python_split_mean_latency_us": self.python_split_latency_us,
+            "rust_split_speedup_bps": self.rust_split_speedup_bps,
+        }
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "block_number": self.block_number,
@@ -912,6 +1102,7 @@ class BlockShadowEvaluation:
                 venue: [delta.to_dict() for delta in deltas]
                 for venue, deltas in self.multitick_deltas_by_venue
             },
+            **self.split_kernel_telemetry_dict(),
             "observed_burns_count": len(self.burn_comparisons),
             "burn_comparisons": [item.to_dict() for item in self.burn_comparisons],
             "idle_collateral": (
@@ -968,6 +1159,15 @@ class BlockShadowEvaluation:
             out["rust_evals"] = self.rust_kernel_evaluated_count
             out["rust_mismatches"] = self.rust_parity_mismatches
             out["rust_max_latency_us"] = self.rust_max_latency_us
+        if self.enable_split_routing:
+            out["split_extra_leg_gas"] = self.split_extra_leg_gas
+            out["rust_split_mode"] = self.rust_split_mode
+            out["python_split_latency_us"] = self.python_split_latency_us
+        if self.rust_split_mode != RUST_SPLIT_MODE_OFF:
+            out["rust_split_evals"] = self.rust_split_evaluated_count
+            out["rust_split_mismatches"] = self.rust_split_parity_mismatches
+            out["rust_split_latency_us"] = self.rust_split_latency_us
+            out["rust_split_speedup_bps"] = self.rust_split_speedup_bps
         return out
 
 
@@ -1439,6 +1639,313 @@ def _evaluate_idle_collateral(
     )
 
 
+def _speedup_bps(python_ns: int | None, rust_ns: int | None) -> int | None:
+    """Return ``python_ns * 10_000 // rust_ns`` (pure integer bps) when both are positive."""
+    if python_ns is None or rust_ns is None or python_ns <= 0 or rust_ns <= 0:
+        return None
+    return (python_ns * _SPEEDUP_BPS_SCALE) // rust_ns
+
+
+_RUST_SPLIT_PLAN_PARITY_FIELDS: Final[tuple[str, ...]] = (
+    "feasible",
+    "is_split",
+    "best_single_venue",
+    "best_single_all_in_cost_wei",
+    "total_reth_out_wei",
+    "total_eth_in_wei",
+    "total_extra_gas_wei",
+    "total_all_in_cost_wei",
+    "savings_vs_best_single_wei",
+    "effective_cost_wad",
+    "spread_bps",
+)
+_RUST_SPLIT_LEG_PARITY_FIELDS: Final[tuple[str, ...]] = (
+    "venue",
+    "protocol",
+    "reth_out_wei",
+    "eth_in_wei",
+    "effective_cost_wad",
+    "marginal_gas_wei",
+    "ticks_crossed",
+)
+_RUST_SPLIT_ERROR_DETAIL_MAX_CHARS: Final[int] = 200
+
+
+def build_rust_cl_split_request(
+    pools: Sequence[Mapping[str, Any]],
+    exchange_rate_wad: int,
+    base_fee_wei: int,
+    *,
+    probe_sizes_reth_wei: Sequence[int],
+    incremental_leg_gas: int,
+    tick_deltas_by_venue: Mapping[str, Sequence[TickLiquidityDelta]] | None = None,
+    max_legs: int = DEFAULT_MAX_LEGS,
+    grid_chunks: int = DEFAULT_GRID_CHUNKS,
+    max_tick_steps: int = DEFAULT_MAX_TICK_STEPS,
+) -> dict[str, Any]:
+    """Project live pool snapshots onto the strict Rust ``oasis_optimize_cl_split_json`` request.
+
+    Monitor-only metadata (``address``, ``status``, ``token0``, ``spot_rate_wad``, ...) is dropped
+    because the Rust schema is ``deny_unknown_fields``; ``None`` values are omitted so optional
+    Rust fields take the same defaults the Python router applies to missing keys. The request
+    carries identical pools, tick deltas, base fee, exchange rate, probe sizes, and
+    ``incremental_leg_gas`` as the Python :func:`build_multivenue_split_ladder` call.
+    """
+    rate = _check_positive_int(exchange_rate_wad, "exchange_rate_wad")
+    fee = _check_strict_int(base_fee_wei, "base_fee_wei", non_negative=True)
+    leg_gas = _check_strict_int(incremental_leg_gas, "incremental_leg_gas", non_negative=True)
+    if isinstance(probe_sizes_reth_wei, (str, bytes)) or not isinstance(
+        probe_sizes_reth_wei, Sequence
+    ):
+        raise TypeError("probe_sizes_reth_wei must be a sequence of strict ints")
+    sizes = [
+        _check_positive_int(size, f"probe_sizes_reth_wei[{idx}]")
+        for idx, size in enumerate(probe_sizes_reth_wei)
+    ]
+    if not sizes:
+        raise ValueError("probe_sizes_reth_wei must be non-empty")
+    rust_pools: list[dict[str, Any]] = []
+    for idx, pool in enumerate(pools):
+        if not isinstance(pool, Mapping):
+            raise TypeError(f"pools[{idx}] must be a Mapping")
+        usable = pool.get("usable", False)
+        if not isinstance(usable, bool):
+            raise TypeError(f"pools[{idx}].usable must be a bool")
+        projected: dict[str, Any] = {"usable": usable}
+        for key in _RUST_SPLIT_POOL_KEYS:
+            value = pool.get(key)
+            if value is not None:
+                projected[key] = value
+        rust_pools.append(projected)
+    request: dict[str, Any] = {
+        "exchange_rate_wad": rate,
+        "base_fee_wei": fee,
+        "pools": rust_pools,
+        "probe_sizes_reth_wei": sizes,
+        "incremental_leg_gas": leg_gas,
+        "max_legs": _check_positive_int(max_legs, "max_legs"),
+        "grid_chunks": _check_positive_int(grid_chunks, "grid_chunks"),
+        "max_tick_steps": _check_strict_int(max_tick_steps, "max_tick_steps", non_negative=True),
+    }
+    if tick_deltas_by_venue:
+        deltas_json: dict[str, list[dict[str, Any]]] = {}
+        for venue, deltas in sorted(tick_deltas_by_venue.items()):
+            if not isinstance(venue, str) or not venue:
+                raise ValueError("tick_deltas_by_venue keys must be non-empty strings")
+            entries: list[dict[str, Any]] = []
+            for delta in deltas:
+                if not isinstance(delta, TickLiquidityDelta):
+                    raise TypeError(f"tick_deltas_by_venue[{venue!r}] must hold TickLiquidityDelta")
+                entries.append(delta.to_dict())
+            deltas_json[venue] = entries
+        request["tick_deltas_by_venue"] = deltas_json
+    return request
+
+
+def _rust_strict_int(raw: Mapping[str, Any], key: str, prefix: str) -> int:
+    value = raw.get(key)
+    if type(value) is not int:
+        raise ValueError(f"rust split {prefix}.{key} must be a strict int")
+    return value
+
+
+def _rust_opt_int(raw: Mapping[str, Any], key: str, prefix: str) -> int | None:
+    if raw.get(key) is None:
+        return None
+    return _rust_strict_int(raw, key, prefix)
+
+
+def _rust_strict_bool(raw: Mapping[str, Any], key: str, prefix: str) -> bool:
+    value = raw.get(key)
+    if type(value) is not bool:
+        raise ValueError(f"rust split {prefix}.{key} must be a strict bool")
+    return value
+
+
+def _rust_strict_str(raw: Mapping[str, Any], key: str, prefix: str) -> str:
+    value = raw.get(key)
+    if type(value) is not str or not value:
+        raise ValueError(f"rust split {prefix}.{key} must be a non-empty str")
+    return value
+
+
+def rust_split_plan_from_dict(raw: object, *, idx: int = 0) -> MultiVenueSplitPlan:
+    """Convert one decoded Rust ``MultiVenueSplitPlan`` dict into the canonical Python plan.
+
+    Every integer must be a strict ``int`` (never ``bool``/``float``/``str``), the shadow-only
+    flags must be ``False``, and :class:`MultiVenueSplitPlan` re-validates the accounting
+    invariants (leg sums, ``all_in = eth_in + extra_gas``, positive split savings) fail-closed.
+    """
+    prefix = f"ladder[{idx}]"
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"rust split {prefix} must be a mapping")
+    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+        raise ValueError(f"rust split {prefix} violated shadow-only safety flags")
+    raw_legs = raw.get("legs")
+    if not isinstance(raw_legs, list):
+        raise ValueError(f"rust split {prefix}.legs must be a list")
+    legs: list[VenueSplitLeg] = []
+    for leg_idx, raw_leg in enumerate(raw_legs):
+        leg_prefix = f"{prefix}.legs[{leg_idx}]"
+        if not isinstance(raw_leg, Mapping):
+            raise ValueError(f"rust split {leg_prefix} must be a mapping")
+        legs.append(
+            VenueSplitLeg(
+                venue=_rust_strict_str(raw_leg, "venue", leg_prefix),
+                protocol=_rust_strict_str(raw_leg, "protocol", leg_prefix),
+                reth_out_wei=_rust_strict_int(raw_leg, "reth_out_wei", leg_prefix),
+                eth_in_wei=_rust_strict_int(raw_leg, "eth_in_wei", leg_prefix),
+                effective_cost_wad=_rust_strict_int(raw_leg, "effective_cost_wad", leg_prefix),
+                marginal_gas_wei=_rust_strict_int(raw_leg, "marginal_gas_wei", leg_prefix),
+                ticks_crossed=_rust_strict_int(raw_leg, "ticks_crossed", leg_prefix),
+            )
+        )
+    raw_reasons = raw.get("reasons")
+    if not isinstance(raw_reasons, list) or not all(type(r) is str for r in raw_reasons):
+        raise ValueError(f"rust split {prefix}.reasons must be a list of str")
+    best_single_venue = (
+        None
+        if raw.get("best_single_venue") is None
+        else _rust_strict_str(raw, "best_single_venue", prefix)
+    )
+    return MultiVenueSplitPlan(
+        total_reth_out_wei=_rust_strict_int(raw, "total_reth_out_wei", prefix),
+        total_eth_in_wei=_rust_opt_int(raw, "total_eth_in_wei", prefix),
+        total_extra_gas_wei=_rust_strict_int(raw, "total_extra_gas_wei", prefix),
+        total_all_in_cost_wei=_rust_opt_int(raw, "total_all_in_cost_wei", prefix),
+        effective_cost_wad=_rust_opt_int(raw, "effective_cost_wad", prefix),
+        spread_bps=_rust_opt_int(raw, "spread_bps", prefix),
+        legs=tuple(legs),
+        best_single_venue=best_single_venue,
+        best_single_all_in_cost_wei=_rust_opt_int(raw, "best_single_all_in_cost_wei", prefix),
+        savings_vs_best_single_wei=_rust_strict_int(raw, "savings_vs_best_single_wei", prefix),
+        is_split=_rust_strict_bool(raw, "is_split", prefix),
+        feasible=_rust_strict_bool(raw, "feasible", prefix),
+        reasons=tuple(raw_reasons),
+    )
+
+
+def _rust_split_ladder_entries(response: object) -> list[object]:
+    if not isinstance(response, Mapping):
+        raise ValueError("rust split response must be a mapping")
+    if (
+        response.get("execution_eligible") is not False
+        or response.get("release_permitted") is not False
+    ):
+        raise ValueError("rust split response violated shadow-only safety flags")
+    ladder = response.get("ladder")
+    if not isinstance(ladder, list):
+        raise ValueError("rust split response ladder must be a list")
+    return ladder
+
+
+def rust_split_ladder_from_response(
+    response: object, probe_sizes_reth_wei: Sequence[int]
+) -> tuple[MultiVenueSplitPlan, ...]:
+    """Convert a Rust ``optimize_cl_split`` response into the canonical ``split_routing_ladder``.
+
+    The ladder must contain exactly one plan per requested probe size, in request order.
+    """
+    entries = _rust_split_ladder_entries(response)
+    if len(entries) != len(probe_sizes_reth_wei):
+        raise ValueError(
+            f"rust split ladder length {len(entries)} != probe sizes {len(probe_sizes_reth_wei)}"
+        )
+    plans: list[MultiVenueSplitPlan] = []
+    for idx, (entry, size) in enumerate(zip(entries, probe_sizes_reth_wei, strict=True)):
+        plan = rust_split_plan_from_dict(entry, idx=idx)
+        if plan.total_reth_out_wei != size:
+            raise ValueError(f"rust split ladder[{idx}].total_reth_out_wei != probe size {size}")
+        plans.append(plan)
+    return tuple(plans)
+
+
+def preflight_rust_split_bridge(bridge: ClSplitKernelBridge) -> None:
+    """Fail closed before any RPC I/O unless the split kernel evaluates a canonical no-pool probe.
+
+    Raises ``FastpathCallError`` when the native library lacks ``oasis_optimize_cl_split_json``
+    or returns anything other than the exact infeasible ``no_liquid_dex_pool`` plan.
+    """
+    if not callable(getattr(bridge, "optimize_cl_split", None)):
+        raise TypeError("rust split bridge must provide a callable optimize_cl_split method")
+    probe_sizes = (1,)
+    request = build_rust_cl_split_request(
+        ({"venue": "preflight_unusable", "usable": False},),
+        WAD,
+        0,
+        probe_sizes_reth_wei=probe_sizes,
+        incremental_leg_gas=0,
+    )
+    try:
+        ladder = rust_split_ladder_from_response(bridge.optimize_cl_split(request), probe_sizes)
+    except (TypeError, ValueError) as exc:
+        raise FastpathCallError(f"rust split preflight returned malformed output: {exc}") from exc
+    if ladder[0].feasible or ladder[0].reasons != ("no_liquid_dex_pool",):
+        raise FastpathCallError("rust split preflight did not return no_liquid_dex_pool")
+
+
+def _strict_equal(left: object, right: object) -> bool:
+    return type(left) is type(right) and left == right
+
+
+def _diff_rust_split_plan(rust_plan: object, py_plan: MultiVenueSplitPlan, idx: int) -> list[str]:
+    prefix = f"ladder[{idx}]"
+    if not isinstance(rust_plan, Mapping):
+        return [f"{prefix}:not_a_mapping"]
+    diffs = [
+        f"{prefix}.{key}"
+        for key in _RUST_SPLIT_PLAN_PARITY_FIELDS
+        if not _strict_equal(rust_plan.get(key), getattr(py_plan, key))
+    ]
+    if not _strict_equal(rust_plan.get("reasons"), list(py_plan.reasons)):
+        diffs.append(f"{prefix}.reasons")
+    if rust_plan.get("execution_eligible") is not False:
+        diffs.append(f"{prefix}.execution_eligible")
+    if rust_plan.get("release_permitted") is not False:
+        diffs.append(f"{prefix}.release_permitted")
+    rust_legs = rust_plan.get("legs")
+    if not isinstance(rust_legs, list) or len(rust_legs) != len(py_plan.legs):
+        diffs.append(f"{prefix}.legs.length")
+        return diffs
+    for leg_idx, (rust_leg, py_leg) in enumerate(zip(rust_legs, py_plan.legs, strict=True)):
+        leg_prefix = f"{prefix}.legs[{leg_idx}]"
+        if not isinstance(rust_leg, Mapping):
+            diffs.append(f"{leg_prefix}:not_a_mapping")
+            continue
+        diffs.extend(
+            f"{leg_prefix}.{key}"
+            for key in _RUST_SPLIT_LEG_PARITY_FIELDS
+            if not _strict_equal(rust_leg.get(key), getattr(py_leg, key))
+        )
+    return diffs
+
+
+def diff_rust_split_ladder(
+    response: object, py_ladder: Sequence[MultiVenueSplitPlan]
+) -> tuple[int, tuple[str, ...]]:
+    """Strict 0-wei comparison of a Rust split response against the Python split ladder.
+
+    Returns ``(mismatched_plan_count, diff_paths)``. Every plan field and every leg field is
+    compared with exact type and value equality; a malformed response or a ladder-length
+    divergence counts every unmatched plan as a mismatch.
+    """
+    try:
+        entries = _rust_split_ladder_entries(response)
+    except ValueError as exc:
+        return max(1, len(py_ladder)), (f"response:{exc}",)
+    diffs: list[str] = []
+    mismatched = 0
+    for idx, (rust_plan, py_plan) in enumerate(zip(entries, py_ladder, strict=False)):
+        plan_diffs = _diff_rust_split_plan(rust_plan, py_plan, idx)
+        if plan_diffs:
+            mismatched += 1
+            diffs.extend(plan_diffs)
+    if len(entries) != len(py_ladder):
+        mismatched += abs(len(entries) - len(py_ladder))
+        diffs.append("ladder.length")
+    return mismatched, tuple(diffs)
+
+
 def evaluate_live_block(
     observation: BlockObservation,
     ledger: VirtualInventoryLedger,
@@ -1460,8 +1967,11 @@ def evaluate_live_block(
     size_aware_pricing: bool = True,
     probe_size_reth_wei: int = DEFAULT_PROBE_SIZE_RETH_WEI,
     enable_split_routing: bool = True,
-    incremental_leg_gas: int = DEFAULT_INCREMENTAL_LEG_GAS,
+    incremental_leg_gas: int | None = None,
     tick_deltas_by_venue: Mapping[str, Sequence[TickLiquidityDelta]] | None = None,
+    split_extra_leg_gas: int | None = None,
+    rust_split_mode: str = RUST_SPLIT_MODE_OFF,
+    rust_split_bridge: ClSplitKernelBridge | None = None,
 ) -> BlockShadowEvaluation:
     """Evaluate one observed live block against the win-model + inventory engine.
 
@@ -1470,6 +1980,12 @@ def evaluate_live_block(
     ``light_inventory`` or ``hybrid_split`` and ``recommended_inventory_reth_wei > 0``.
     Also evaluates idle protocol collateral (read-only, without mutating the ledger) and checks
     whether a low-baseFee virtual rebalance executes at block end.
+
+    ``split_extra_leg_gas`` (legacy alias ``incremental_leg_gas``) is the per-extra-leg gas
+    charged by split routing (default :data:`DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS`).
+    ``rust_split_mode`` selects the compiled Rust split optimizer: ``off`` (Python only),
+    ``parity`` (Python ladder plus strict 0-wei Rust cross-check on identical inputs), or
+    ``primary`` (Rust builds the ladder; Python optimization is skipped).
     """
     if not isinstance(observation, BlockObservation):
         raise TypeError("observation must be a BlockObservation")
@@ -1505,9 +2021,27 @@ def evaluate_live_block(
     checked_probe_size = _check_positive_int(probe_size_reth_wei, "probe_size_reth_wei")
     if not isinstance(enable_split_routing, bool):
         raise TypeError("enable_split_routing must be a bool")
-    checked_incremental_leg_gas = _check_strict_int(
-        incremental_leg_gas, "incremental_leg_gas", non_negative=True
-    )
+    checked_incremental_leg_gas = DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS
+    if split_extra_leg_gas is not None:
+        checked_incremental_leg_gas = _check_strict_int(
+            split_extra_leg_gas, "split_extra_leg_gas", non_negative=True
+        )
+    if incremental_leg_gas is not None:
+        legacy_leg_gas = _check_strict_int(
+            incremental_leg_gas, "incremental_leg_gas", non_negative=True
+        )
+        if split_extra_leg_gas is not None and legacy_leg_gas != checked_incremental_leg_gas:
+            raise ValueError("conflicting split_extra_leg_gas and incremental_leg_gas values")
+        checked_incremental_leg_gas = legacy_leg_gas
+    checked_rust_split_mode = parse_rust_split_mode(rust_split_mode)
+    if checked_rust_split_mode != RUST_SPLIT_MODE_OFF and not enable_split_routing:
+        raise ValueError(
+            f"rust_split_mode={checked_rust_split_mode!r} requires enable_split_routing=True"
+        )
+    if rust_split_bridge is not None and not callable(
+        getattr(rust_split_bridge, "optimize_cl_split", None)
+    ):
+        raise TypeError("rust_split_bridge must provide a callable optimize_cl_split method")
     normalized_tick_deltas: dict[str, tuple[TickLiquidityDelta, ...]] | None = None
     multitick_loaded_venues: tuple[str, ...] = ()
     multitick_ticks_loaded = 0
@@ -1544,6 +2078,17 @@ def evaluate_live_block(
     active_bridge: RethBurnKernelBridge | None = None
     if use_rust_kernel:
         active_bridge = FastpathBridge() if rust_bridge is None else rust_bridge
+    active_split_bridge: ClSplitKernelBridge | None = None
+    if checked_rust_split_mode != RUST_SPLIT_MODE_OFF:
+        if rust_split_bridge is not None:
+            active_split_bridge = rust_split_bridge
+        elif active_bridge is not None and callable(
+            getattr(active_bridge, "optimize_cl_split", None)
+        ):
+            active_split_bridge = cast(ClSplitKernelBridge, active_bridge)
+        else:
+            # Fail closed: raises FastpathUnavailableError when the native library is absent.
+            active_split_bridge = FastpathBridge()
     tracked = _normalize_address(tracked_burner, "tracked_burner")
     gp = calibrated_reth_gas_profile(minipool_count) if gas_profile is None else gas_profile
     if not isinstance(gp, GasProfile):
@@ -1566,18 +2111,59 @@ def evaluate_live_block(
     split_routing_ladder: tuple[MultiVenueSplitPlan, ...] = ()
     split_beats_single_blocks = 0
     split_rescued_unfillable_count = 0
+    rust_split_evaluated_count = 0
+    rust_split_parity_mismatches = 0
+    rust_split_parity_diffs: tuple[str, ...] = ()
+    rust_split_latency_ns: int | None = None
+    python_split_latency_ns: int | None = None
     if enable_split_routing and observation.pools:
         split_ladder_sizes = tuple(
             sorted({*DEFAULT_SPLIT_LADDER_PROBE_SIZES_RETH_WEI, checked_probe_size})
         )
-        split_routing_ladder = build_multivenue_split_ladder(
-            observation.pools,
-            observation.exchange_rate_wad,
-            observation.base_fee_wei,
-            probe_sizes_reth_wei=split_ladder_sizes,
-            incremental_leg_gas=checked_incremental_leg_gas,
-            tick_deltas_by_venue=normalized_tick_deltas,
-        )
+        if checked_rust_split_mode != RUST_SPLIT_MODE_PRIMARY:
+            python_start_ns = time.perf_counter_ns()
+            split_routing_ladder = build_multivenue_split_ladder(
+                observation.pools,
+                observation.exchange_rate_wad,
+                observation.base_fee_wei,
+                probe_sizes_reth_wei=split_ladder_sizes,
+                incremental_leg_gas=checked_incremental_leg_gas,
+                tick_deltas_by_venue=normalized_tick_deltas,
+            )
+            python_split_latency_ns = time.perf_counter_ns() - python_start_ns
+        if active_split_bridge is not None:
+            rust_start_ns = time.perf_counter_ns()
+            rust_request = build_rust_cl_split_request(
+                observation.pools,
+                observation.exchange_rate_wad,
+                observation.base_fee_wei,
+                probe_sizes_reth_wei=split_ladder_sizes,
+                incremental_leg_gas=checked_incremental_leg_gas,
+                tick_deltas_by_venue=normalized_tick_deltas,
+            )
+            if checked_rust_split_mode == RUST_SPLIT_MODE_PRIMARY:
+                # Primary: Rust output is the ladder; any FFI or schema failure fails closed.
+                rust_response = active_split_bridge.optimize_cl_split(rust_request)
+                rust_split_latency_ns = time.perf_counter_ns() - rust_start_ns
+                split_routing_ladder = rust_split_ladder_from_response(
+                    rust_response, split_ladder_sizes
+                )
+                rust_split_evaluated_count = len(split_routing_ladder)
+            else:
+                # Parity: a Rust rejection of inputs Python accepted is a recorded divergence.
+                rust_split_evaluated_count = len(split_routing_ladder)
+                try:
+                    rust_response = active_split_bridge.optimize_cl_split(rust_request)
+                except (FastpathCallError, ValueError, TypeError) as exc:
+                    rust_split_latency_ns = time.perf_counter_ns() - rust_start_ns
+                    rust_split_parity_mismatches = max(1, len(split_routing_ladder))
+                    detail = f"{type(exc).__name__}: {exc}"[:_RUST_SPLIT_ERROR_DETAIL_MAX_CHARS]
+                    rust_split_parity_diffs = (f"rust_error:{detail}",)
+                else:
+                    rust_split_latency_ns = time.perf_counter_ns() - rust_start_ns
+                    rust_split_parity_mismatches, rust_split_parity_diffs = diff_rust_split_ladder(
+                        rust_response, split_routing_ladder
+                    )
         if any(
             plan.feasible
             and plan.is_split
@@ -1958,6 +2544,13 @@ def evaluate_live_block(
         multitick_depth_loaded_venues=multitick_loaded_venues,
         multitick_ticks_loaded=multitick_ticks_loaded,
         multitick_deltas_by_venue=multitick_deltas_items,
+        split_extra_leg_gas=checked_incremental_leg_gas,
+        rust_split_mode=checked_rust_split_mode,
+        rust_split_evaluated_count=rust_split_evaluated_count,
+        rust_split_parity_mismatches=rust_split_parity_mismatches,
+        rust_split_parity_diffs=rust_split_parity_diffs,
+        rust_split_latency_ns=rust_split_latency_ns,
+        python_split_latency_ns=python_split_latency_ns,
     )
 
 
@@ -1968,14 +2561,34 @@ def summarize_shadow_evaluations(
     end_ledger: VirtualInventoryLedger,
     tracked_burner: str = TRACKED_BURNER_ADDRESS,
     small_burn_threshold_reth_wei: int = DEFAULT_SMALL_BURN_THRESHOLD_RETH_WEI,
+    split_extra_leg_gas: int | None = None,
+    rust_split_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Compute pure-integer aggregate summary metrics over evaluated shadow blocks."""
+    """Compute pure-integer aggregate summary metrics over evaluated shadow blocks.
+
+    ``split_extra_leg_gas`` / ``rust_split_mode`` record the run configuration; when omitted
+    they are taken from the latest evaluated block (or the shadow defaults without blocks).
+    """
     if not isinstance(start_ledger, VirtualInventoryLedger):
         raise TypeError("start_ledger must be a VirtualInventoryLedger")
     if not isinstance(end_ledger, VirtualInventoryLedger):
         raise TypeError("end_ledger must be a VirtualInventoryLedger")
     tracked = _normalize_address(tracked_burner, "tracked_burner")
     _check_positive_int(small_burn_threshold_reth_wei, "small_burn_threshold_reth_wei")
+    if split_extra_leg_gas is not None:
+        _check_strict_int(split_extra_leg_gas, "split_extra_leg_gas", non_negative=True)
+    summary_rust_split_mode: RustSplitMode | None = (
+        None if rust_split_mode is None else parse_rust_split_mode(rust_split_mode)
+    )
+    rust_split_evaluated_count = 0
+    rust_split_parity_mismatches = 0
+    rust_split_calls = 0
+    rust_split_total_ns = 0
+    rust_split_max_ns: int | None = None
+    python_split_calls = 0
+    python_split_total_ns = 0
+    paired_python_ns = 0
+    paired_rust_ns = 0
 
     mode_counts: dict[str, int] = {
         ExecutionMode.LIGHT_INVENTORY.value: 0,
@@ -2032,6 +2645,24 @@ def summarize_shadow_evaluations(
             blocks_all_venues_cross_tick_at_probe += 1
         split_beats_single_blocks += block_eval.split_beats_single_blocks
         split_rescued_unfillable_count += block_eval.split_rescued_unfillable_count
+        rust_split_evaluated_count += block_eval.rust_split_evaluated_count
+        rust_split_parity_mismatches += block_eval.rust_split_parity_mismatches
+        block_rust_ns = block_eval.rust_split_latency_ns
+        block_python_ns = block_eval.python_split_latency_ns
+        if block_rust_ns is not None:
+            rust_split_calls += 1
+            rust_split_total_ns += block_rust_ns
+            rust_split_max_ns = (
+                block_rust_ns
+                if rust_split_max_ns is None
+                else max(rust_split_max_ns, block_rust_ns)
+            )
+        if block_python_ns is not None:
+            python_split_calls += 1
+            python_split_total_ns += block_python_ns
+        if block_rust_ns is not None and block_python_ns is not None:
+            paired_rust_ns += block_rust_ns
+            paired_python_ns += block_python_ns
         multitick_ticks_loaded_total += block_eval.multitick_ticks_loaded
         if block_eval.multitick_ticks_loaded > 0:
             multitick_blocks_with_depth += 1
@@ -2139,6 +2770,38 @@ def summarize_shadow_evaluations(
         "split_beats_single_blocks": split_beats_single_blocks,
         "split_rescued_unfillable_count": split_rescued_unfillable_count,
         "split_max_savings_vs_single_wei": str(split_max_savings_vs_single_wei),
+        "split_extra_leg_gas": (
+            split_extra_leg_gas
+            if split_extra_leg_gas is not None
+            else (
+                evaluations[-1].split_extra_leg_gas
+                if evaluations
+                else DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS
+            )
+        ),
+        "rust_split_mode": (
+            summary_rust_split_mode
+            if summary_rust_split_mode is not None
+            else (evaluations[-1].rust_split_mode if evaluations else RUST_SPLIT_MODE_OFF)
+        ),
+        "rust_split_evaluated_count": rust_split_evaluated_count,
+        "rust_split_parity_mismatches": rust_split_parity_mismatches,
+        "rust_split_calls": rust_split_calls,
+        "rust_split_total_latency_ns": rust_split_total_ns,
+        "rust_split_mean_latency_us": (
+            rust_split_total_ns // rust_split_calls // _NS_PER_US if rust_split_calls > 0 else None
+        ),
+        "rust_split_max_latency_us": (
+            None if rust_split_max_ns is None else rust_split_max_ns // _NS_PER_US
+        ),
+        "python_split_calls": python_split_calls,
+        "python_split_total_latency_ns": python_split_total_ns,
+        "python_split_mean_latency_us": (
+            python_split_total_ns // python_split_calls // _NS_PER_US
+            if python_split_calls > 0
+            else None
+        ),
+        "rust_split_speedup_bps": _speedup_bps(paired_python_ns, paired_rust_ns),
         "multitick_depth_loaded_venues": sorted(multitick_venues_seen),
         "multitick_ticks_loaded": multitick_ticks_loaded_total,
         "multitick_blocks_with_depth": multitick_blocks_with_depth,

@@ -14,6 +14,7 @@ from eth_abi.abi import encode as abi_encode
 
 from oasis_agent.fastpath.bridge import (
     FastpathBridge,
+    FastpathCallError,
     FastpathUnavailableError,
 )
 from oasis_agent.fastpath.burn_bribe_model import (
@@ -48,7 +49,11 @@ from oasis_agent.fastpath.cl_depth_quote import (
     DEFAULT_PROBE_SIZE_RETH_WEI,
     uniswap_tick_to_sqrt_price_x96,
 )
-from oasis_agent.fastpath.cl_multitick_router import TickLiquidityDelta
+from oasis_agent.fastpath.cl_multitick_router import (
+    MultiVenueSplitPlan,
+    TickLiquidityDelta,
+    build_multivenue_split_ladder,
+)
 from oasis_agent.fastpath.cl_tick_probe import (
     UNIV3_TICKS_SELECTOR,
     UNIV4_GET_TICK_LIQUIDITY_SELECTOR,
@@ -82,19 +87,28 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
     DEFAULT_REBALANCE_GAS,
     DEFAULT_REBALANCE_TRIGGER_RETH_WEI,
     DEFAULT_RETH_BALANCE_WEI,
+    DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS,
+    LEGACY_SHADOW_SPLIT_EXTRA_LEG_GAS,
     NOT_APPLIED_FILL_STATUS,
     PRICING_MODE_MARGINAL,
     PRICING_MODE_SIZE_AWARE,
     RUST_PARITY_SCOPE_FULL_EV,
     RUST_PARITY_SCOPE_REGIME_ONLY,
+    RUST_SPLIT_MODES,
     SHADOW_ONLY_FILL_STATUS,
     SHADOW_REPORT_SCHEMA,
     TRACKED_BURNER_ADDRESS,
     BlockObservation,
     ObservedBurn,
+    RethShadowConfig,
     VirtualInventoryLedger,
+    build_rust_cl_split_request,
     build_shadow_report,
+    diff_rust_split_ladder,
     evaluate_live_block,
+    parse_rust_split_mode,
+    preflight_rust_split_bridge,
+    rust_split_ladder_from_response,
     select_shadow_gas_profile,
     summarize_shadow_evaluations,
 )
@@ -113,6 +127,7 @@ from scripts.run_reth_burn_live_shadow import (
     UNIV4_STATE_VIEW,
     MalformedResponse,
     ShadowMonitorFault,
+    build_arg_parser,
     build_block_subcalls,
     decode_aggregate3_raw,
     decode_tokens_burned_log,
@@ -312,7 +327,7 @@ def test_virtual_inventory_ledger_defaults_and_strict_types() -> None:
     assert ledger.usable_reth_wei == 1_077_000_000_000_000_000
 
     with pytest.raises(TypeError):
-        VirtualInventoryLedger(reth_balance_wei=True)  # type: ignore[arg-type]
+        VirtualInventoryLedger(reth_balance_wei=True)
     with pytest.raises(TypeError):
         VirtualInventoryLedger(eth_balance_wei=1.5)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
@@ -2816,3 +2831,910 @@ def test_run_live_shadow_cli_adjacent_ticks_zero_extra_rpc_and_anchor_tracking(
     )
     assert rc_bad == 2
     assert not bad_steps_dir.exists()
+
+
+# --------------------------------------------------------------------------- Rust split routing
+
+_RUST_SPLIT_REQUEST_KEYS = frozenset(
+    {
+        "exchange_rate_wad",
+        "base_fee_wei",
+        "pools",
+        "probe_sizes_reth_wei",
+        "incremental_leg_gas",
+        "max_legs",
+        "grid_chunks",
+        "max_tick_steps",
+        "tick_deltas_by_venue",
+    }
+)
+# Mirrors the Rust `ClDepthPoolInput` `#[serde(deny_unknown_fields)]` struct field-for-field.
+_RUST_POOL_INPUT_KEYS = frozenset(
+    {
+        "venue",
+        "usable",
+        "orientation",
+        "protocol",
+        "tick",
+        "tick_spacing",
+        "liquidity",
+        "sqrt_price_x96",
+        "fee_pips",
+        "fixed_sqrt_ratio_x128",
+        "sqrt_ratio_raw",
+        "fee_u64",
+        "ekubo_state_word_hex",
+        "pool_id",
+    }
+)
+SPLIT_BASE_FEE = 100_000_000  # 0.1 Gwei
+
+
+def _assert_no_float_values(obj: object) -> None:
+    assert not isinstance(obj, float), f"float leaked: {obj!r}"
+    if isinstance(obj, dict):
+        for val in obj.values():
+            _assert_no_float_values(val)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _assert_no_float_values(item)
+
+
+def _plan_to_decoded_dict(plan: MultiVenueSplitPlan) -> dict[str, Any]:
+    """Return the exact decoded-int dict schema `FastpathBridge.optimize_cl_split` produces."""
+    return {
+        "total_reth_out_wei": plan.total_reth_out_wei,
+        "total_eth_in_wei": plan.total_eth_in_wei,
+        "total_extra_gas_wei": plan.total_extra_gas_wei,
+        "total_all_in_cost_wei": plan.total_all_in_cost_wei,
+        "effective_cost_wad": plan.effective_cost_wad,
+        "spread_bps": plan.spread_bps,
+        "legs": [
+            {
+                "venue": leg.venue,
+                "protocol": leg.protocol,
+                "reth_out_wei": leg.reth_out_wei,
+                "eth_in_wei": leg.eth_in_wei,
+                "effective_cost_wad": leg.effective_cost_wad,
+                "marginal_gas_wei": leg.marginal_gas_wei,
+                "ticks_crossed": leg.ticks_crossed,
+            }
+            for leg in plan.legs
+        ],
+        "best_single_venue": plan.best_single_venue,
+        "best_single_all_in_cost_wei": plan.best_single_all_in_cost_wei,
+        "savings_vs_best_single_wei": plan.savings_vs_best_single_wei,
+        "is_split": plan.is_split,
+        "feasible": plan.feasible,
+        "reasons": list(plan.reasons),
+        "execution_eligible": False,
+        "release_permitted": False,
+    }
+
+
+class _PythonSplitBridge:
+    """Pure-Python `optimize_cl_split` stand-in enforcing the strict Rust request schema.
+
+    An optional ``mutate`` hook drifts the decoded response to prove mismatch detection.
+    """
+
+    def __init__(self, mutate: Any = None, *, raise_exc: Exception | None = None) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self._mutate = mutate
+        self._raise_exc = raise_exc
+
+    def optimize_cl_split(self, request: Any) -> dict[str, Any]:
+        assert set(request) <= _RUST_SPLIT_REQUEST_KEYS
+        for pool in request["pools"]:
+            assert set(pool) <= _RUST_POOL_INPUT_KEYS
+            assert all(value is not None for value in pool.values())
+        _assert_no_float_values(request)
+        self.requests.append(dict(request))
+        if self._raise_exc is not None:
+            raise self._raise_exc
+        raw_deltas = request.get("tick_deltas_by_venue")
+        deltas = (
+            None
+            if raw_deltas is None
+            else {
+                venue: tuple(
+                    TickLiquidityDelta(entry["tick"], int(entry["liquidity_net"]))
+                    for entry in entries
+                )
+                for venue, entries in raw_deltas.items()
+            }
+        )
+        ladder = build_multivenue_split_ladder(
+            request["pools"],
+            request["exchange_rate_wad"],
+            request["base_fee_wei"],
+            probe_sizes_reth_wei=tuple(request["probe_sizes_reth_wei"]),
+            incremental_leg_gas=request["incremental_leg_gas"],
+            max_legs=request["max_legs"],
+            tick_deltas_by_venue=deltas,
+            grid_chunks=request["grid_chunks"],
+            max_tick_steps=request["max_tick_steps"],
+        )
+        response: dict[str, Any] = {
+            "exchange_rate_wad": request["exchange_rate_wad"],
+            "base_fee_wei": request["base_fee_wei"],
+            "ladder": [_plan_to_decoded_dict(plan) for plan in ladder],
+            "execution_eligible": False,
+            "release_permitted": False,
+        }
+        if self._mutate is not None:
+            self._mutate(response)
+        return response
+
+
+def _try_split_bridge(*, require_reth_burn: bool = False) -> FastpathBridge | None:
+    try:
+        bridge = FastpathBridge()
+    except FastpathUnavailableError:
+        return None
+    if getattr(bridge._cdll, "oasis_optimize_cl_split_json", None) is None:
+        return None
+    if require_reth_burn and getattr(bridge._cdll, "oasis_evaluate_reth_burn_json", None) is None:
+        return None
+    return bridge
+
+
+def _split_obs_26694373(*, base_fee_wei: int = SPLIT_BASE_FEE) -> BlockObservation:
+    ret_5 = _build_multicall_returns(26_694_372, **_block_26694373_multicall_kwargs(v4_c1_ok=True))
+    state_5 = parse_multicall_state(26_694_372, ret_5)
+    return BlockObservation(
+        block_number=26_694_373,
+        block_hash=_bhash(94373),
+        timestamp=1_798_044_443,
+        base_fee_wei=base_fee_wei,
+        exchange_rate_wad=state_5["exchange_rate_wad"],
+        reth_total_collateral_wei=10**17,
+        best_dex_effective_cost_wad=state_5["best_dex_effective_cost_wad"],
+        best_dex_liquidity=state_5["best_dex_liquidity"],
+        observed_burns=(),
+        best_dex_venue=state_5["best_dex_venue"],
+        pricing_block_number=26_694_372,
+        pools=tuple(state_5["pools"]),
+    )
+
+
+def _split_tick_deltas_5_venue() -> dict[str, tuple[TickLiquidityDelta, ...]]:
+    """Adjacent initialized ticks across all 5 venues (same shape as live --read-adjacent-ticks)."""
+    kw = _block_26694373_multicall_kwargs(v4_c1_ok=True)
+    return {
+        "univ3_100": (
+            TickLiquidityDelta(1_557, 0),
+            TickLiquidityDelta(1_558, 0),
+            TickLiquidityDelta(1_559, -kw["v3_liq_100"]),
+        ),
+        "univ3_500": (
+            TickLiquidityDelta(1_540, 0),
+            TickLiquidityDelta(1_550, 0),
+            TickLiquidityDelta(1_560, 0),
+        ),
+        "univ4_eth_reth_c1acf514": (
+            TickLiquidityDelta(-1_845, 0),
+            TickLiquidityDelta(-1_640, 0),
+            TickLiquidityDelta(-1_435, kw["v4_liq"]),
+        ),
+        "univ4_eth_reth_e8cd99d0": (
+            TickLiquidityDelta(-1_550, 0),
+            TickLiquidityDelta(-1_540, 0),
+            TickLiquidityDelta(-1_530, kw["v4_2_liq"]),
+        ),
+        EKUBO_ETH_RETH_VENUE: (
+            TickLiquidityDelta(-156_000, kw["ekubo_liq"]),
+            TickLiquidityDelta(-155_000, 0),
+            TickLiquidityDelta(-154_000, 0),
+        ),
+    }
+
+
+def _split_eval(obs: BlockObservation, **kwargs: Any) -> Any:
+    return evaluate_live_block(
+        obs,
+        VirtualInventoryLedger(),
+        InventoryRiskPolicy(max_inventory_eth_wei=5 * 10**18, max_basis_stress_bps=200),
+        _default_win_model(),
+        **kwargs,
+    )
+
+
+def _assert_split_telemetry_is_pure_int(record: dict[str, Any]) -> None:
+    for key in (
+        "split_extra_leg_gas",
+        "rust_split_evaluated_count",
+        "rust_split_parity_mismatches",
+    ):
+        assert type(record[key]) is int, key
+    for key in (
+        "rust_split_mean_latency_us",
+        "rust_split_max_latency_us",
+        "python_split_mean_latency_us",
+        "rust_split_speedup_bps",
+    ):
+        assert record[key] is None or type(record[key]) is int, key
+    assert record["rust_split_mode"] in RUST_SPLIT_MODES
+    _assert_no_float_values(record)
+
+
+def test_split_extra_leg_gas_default_calibration_and_override_propagation() -> None:
+    """Wave 13 Aleph Osaka 48,500-gas calibration is the default and overrides propagate."""
+    assert DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS == 48_500
+    assert LEGACY_SHADOW_SPLIT_EXTRA_LEG_GAS == 55_000
+    assert RethShadowConfig().split_extra_leg_gas == 48_500
+    assert RethShadowConfig().rust_split_mode == "off"
+    assert RethShadowConfig().to_dict()["execution_eligible"] is False
+
+    obs = _split_obs_26694373()
+    sizes = tuple(sorted({*(10**17, 10**18, 2 * 10**18, 5 * 10**18, 20 * 10**18)}))
+
+    ev_default = _split_eval(obs)
+    assert ev_default.split_extra_leg_gas == 48_500
+    assert ev_default.rust_split_mode == "off"
+    assert ev_default.python_split_latency_ns is not None
+    assert ev_default.rust_split_latency_ns is None
+    expected_default = build_multivenue_split_ladder(
+        obs.pools,
+        obs.exchange_rate_wad,
+        obs.base_fee_wei,
+        probe_sizes_reth_wei=sizes,
+        incremental_leg_gas=48_500,
+    )
+    assert ev_default.split_routing_ladder == expected_default
+    split_plans = [p for p in ev_default.split_routing_ladder if p.feasible and p.is_split]
+    assert split_plans
+    for plan in split_plans:
+        assert plan.total_extra_gas_wei == (len(plan.legs) - 1) * 48_500 * SPLIT_BASE_FEE
+
+    # Explicit override and the legacy incremental_leg_gas alias both propagate exactly.
+    ev_55k = _split_eval(obs, split_extra_leg_gas=55_000)
+    ev_alias = _split_eval(obs, incremental_leg_gas=55_000)
+    expected_55k = build_multivenue_split_ladder(
+        obs.pools,
+        obs.exchange_rate_wad,
+        obs.base_fee_wei,
+        probe_sizes_reth_wei=sizes,
+        incremental_leg_gas=55_000,
+    )
+    assert ev_55k.split_extra_leg_gas == ev_alias.split_extra_leg_gas == 55_000
+    assert ev_55k.split_routing_ladder == ev_alias.split_routing_ladder == expected_55k
+    assert ev_55k.split_routing_ladder != ev_default.split_routing_ladder
+    assert _split_eval(obs, split_extra_leg_gas=0).split_extra_leg_gas == 0
+
+    with pytest.raises(ValueError, match="conflicting"):
+        _split_eval(obs, split_extra_leg_gas=48_500, incremental_leg_gas=55_000)
+    with pytest.raises(TypeError, match="split_extra_leg_gas"):
+        _split_eval(obs, split_extra_leg_gas=True)
+    with pytest.raises(ValueError, match="split_extra_leg_gas"):
+        _split_eval(obs, split_extra_leg_gas=-1)
+    with pytest.raises(TypeError, match="split_extra_leg_gas"):
+        RethShadowConfig(split_extra_leg_gas=48_500.0)  # type: ignore[arg-type]
+
+    record = ev_default.to_dict()
+    assert record["split_extra_leg_gas"] == 48_500
+    assert record["rust_split_mode"] == "off"
+    assert record["rust_split_evaluated_count"] == 0
+    assert record["rust_split_mean_latency_us"] is None
+    assert type(record["python_split_mean_latency_us"]) is int
+    _assert_split_telemetry_is_pure_int(record)
+    assert ev_default.compact_summary_dict()["split_extra_leg_gas"] == 48_500
+
+    summary = summarize_shadow_evaluations(
+        [ev_default, ev_55k], start_ledger=VirtualInventoryLedger(), end_ledger=ev_55k.ledger_after
+    )
+    assert summary["split_extra_leg_gas"] == 55_000  # latest block when not supplied
+    assert summary["rust_split_mode"] == "off"
+    assert summary["python_split_calls"] == 2
+    assert type(summary["python_split_mean_latency_us"]) is int
+    assert summary["rust_split_mean_latency_us"] is None
+    assert summary["rust_split_speedup_bps"] is None
+    _assert_split_telemetry_is_pure_int(summary)
+    explicit = summarize_shadow_evaluations(
+        [],
+        start_ledger=VirtualInventoryLedger(),
+        end_ledger=VirtualInventoryLedger(),
+        split_extra_leg_gas=48_500,
+        rust_split_mode="parity",
+    )
+    assert explicit["split_extra_leg_gas"] == 48_500
+    assert explicit["rust_split_mode"] == "parity"
+    assert explicit["rust_split_evaluated_count"] == 0
+
+
+def test_rust_split_config_mode_resolution_and_fail_closed_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolve = RethShadowConfig.from_flags
+    assert resolve(use_rust_kernel=True, enable_split_routing=True).rust_split_mode == "parity"
+    assert resolve(use_rust_kernel=False, enable_split_routing=True).rust_split_mode == "off"
+    assert resolve(use_rust_kernel=True, enable_split_routing=False).rust_split_mode == "off"
+    for mode in RUST_SPLIT_MODES:
+        cfg = resolve(use_rust_kernel=True, enable_split_routing=True, rust_split_mode=mode)
+        assert cfg.rust_split_mode == mode
+    assert (
+        resolve(
+            use_rust_kernel=False, enable_split_routing=True, rust_split_mode="off"
+        ).rust_split_mode
+        == "off"
+    )
+    for mode in ("parity", "primary"):
+        with pytest.raises(ValueError, match="use-rust-kernel"):
+            resolve(use_rust_kernel=False, enable_split_routing=True, rust_split_mode=mode)
+        with pytest.raises(ValueError, match="enable_split_routing"):
+            resolve(use_rust_kernel=True, enable_split_routing=False, rust_split_mode=mode)
+    with pytest.raises(ValueError, match="rust_split_mode"):
+        resolve(use_rust_kernel=True, enable_split_routing=True, rust_split_mode="fast")
+    with pytest.raises(ValueError, match="rust_split_mode"):
+        parse_rust_split_mode("PARITY")
+    with pytest.raises(TypeError, match="use_rust_kernel"):
+        resolve(use_rust_kernel=1, enable_split_routing=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="shadow-only"):
+        RethShadowConfig(execution_eligible=True)
+
+    obs = _split_obs_26694373()
+    with pytest.raises(ValueError, match="enable_split_routing"):
+        _split_eval(
+            obs,
+            enable_split_routing=False,
+            rust_split_mode="parity",
+            rust_split_bridge=_PythonSplitBridge(),
+        )
+    with pytest.raises(ValueError, match="rust_split_mode"):
+        _split_eval(obs, rust_split_mode="turbo")
+    with pytest.raises(TypeError, match="optimize_cl_split"):
+        _split_eval(obs, rust_split_mode="parity", rust_split_bridge=object())
+
+    # Fail closed when no split bridge is injected and the native library cannot load.
+    def _raise_unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise FastpathUnavailableError("native library missing in test")
+
+    monkeypatch.setattr(
+        "oasis_agent.fastpath.reth_shadow_monitor.FastpathBridge", _raise_unavailable
+    )
+    for mode in ("parity", "primary"):
+        with pytest.raises(FastpathUnavailableError):
+            _split_eval(obs, rust_split_mode=mode)
+    # "off" never touches the native library.
+    assert _split_eval(obs, rust_split_mode="off").rust_split_mode == "off"
+
+
+def test_build_rust_cl_split_request_projects_strict_schema() -> None:
+    obs = _split_obs_26694373()
+    deltas = _split_tick_deltas_5_venue()
+    request = build_rust_cl_split_request(
+        obs.pools,
+        obs.exchange_rate_wad,
+        obs.base_fee_wei,
+        probe_sizes_reth_wei=(10**17, 5 * 10**18),
+        incremental_leg_gas=48_500,
+        tick_deltas_by_venue=deltas,
+    )
+    assert set(request) == _RUST_SPLIT_REQUEST_KEYS
+    assert request["incremental_leg_gas"] == 48_500
+    assert request["probe_sizes_reth_wei"] == [10**17, 5 * 10**18]
+    assert len(request["pools"]) == len(obs.pools) == 5
+    for projected, original in zip(request["pools"], obs.pools, strict=True):
+        assert set(projected) <= _RUST_POOL_INPUT_KEYS
+        assert "address" not in projected and "status" not in projected
+        assert projected["usable"] is original["usable"]
+        for key, value in projected.items():
+            assert original.get(key) == value
+    assert request["tick_deltas_by_venue"]["univ3_100"][2] == {
+        "tick": 1_559,
+        "liquidity_net": str(-_block_26694373_multicall_kwargs()["v3_liq_100"]),
+    }
+    _assert_no_float_values(request)
+    no_deltas = build_rust_cl_split_request(
+        obs.pools,
+        obs.exchange_rate_wad,
+        obs.base_fee_wei,
+        probe_sizes_reth_wei=(10**17,),
+        incremental_leg_gas=0,
+    )
+    assert "tick_deltas_by_venue" not in no_deltas
+
+    with pytest.raises(TypeError, match="usable"):
+        build_rust_cl_split_request(
+            [{"venue": "univ3_100", "usable": 1}],
+            obs.exchange_rate_wad,
+            0,
+            probe_sizes_reth_wei=(1,),
+            incremental_leg_gas=0,
+        )
+    with pytest.raises(TypeError, match="incremental_leg_gas"):
+        build_rust_cl_split_request(
+            obs.pools,
+            obs.exchange_rate_wad,
+            0,
+            probe_sizes_reth_wei=(1,),
+            incremental_leg_gas=1.0,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="non-empty"):
+        build_rust_cl_split_request(
+            obs.pools, obs.exchange_rate_wad, 0, probe_sizes_reth_wei=(), incremental_leg_gas=0
+        )
+    with pytest.raises(TypeError, match="TickLiquidityDelta"):
+        build_rust_cl_split_request(
+            obs.pools,
+            obs.exchange_rate_wad,
+            0,
+            probe_sizes_reth_wei=(1,),
+            incremental_leg_gas=0,
+            tick_deltas_by_venue={"univ3_100": [(1_557, 0)]},  # type: ignore[list-item]
+        )
+
+
+def test_rust_split_parity_mode_zero_mismatch_and_one_wei_drift_detection() -> None:
+    """Parity mode keeps the Python ladder, cross-checks Rust, and flags any 1-wei drift."""
+    obs = _split_obs_26694373()
+    deltas = _split_tick_deltas_5_venue()
+    ev_python = _split_eval(obs, tick_deltas_by_venue=deltas)
+
+    exact = _PythonSplitBridge()
+    ev_parity = _split_eval(
+        obs, tick_deltas_by_venue=deltas, rust_split_mode="parity", rust_split_bridge=exact
+    )
+    assert len(exact.requests) == 1
+    assert exact.requests[0]["incremental_leg_gas"] == 48_500
+    assert exact.requests[0]["base_fee_wei"] == obs.base_fee_wei
+    assert exact.requests[0]["exchange_rate_wad"] == obs.exchange_rate_wad
+    assert set(exact.requests[0]["tick_deltas_by_venue"]) == set(deltas)
+    assert ev_parity.rust_split_mode == "parity"
+    assert ev_parity.split_routing_ladder == ev_python.split_routing_ladder
+    assert ev_parity.rust_split_evaluated_count == len(ev_python.split_routing_ladder) == 5
+    assert ev_parity.rust_split_parity_mismatches == 0
+    assert ev_parity.rust_split_parity_diffs == ()
+    assert type(ev_parity.rust_split_latency_ns) is int
+    assert type(ev_parity.python_split_latency_ns) is int
+    assert ev_parity.rust_split_speedup_bps == _expected_speedup_bps(ev_parity)
+    record = ev_parity.to_dict()
+    _assert_split_telemetry_is_pure_int(record)
+    assert record["rust_split_mean_latency_us"] == ev_parity.rust_split_latency_ns // 1_000
+    assert record["rust_split_max_latency_us"] == record["rust_split_mean_latency_us"]
+    compact = ev_parity.compact_summary_dict()
+    assert compact["rust_split_evals"] == 5
+    assert compact["rust_split_mismatches"] == 0
+
+    # 1-wei drift in a plan total.
+    def _drift_total(resp: dict[str, Any]) -> None:
+        resp["ladder"][3]["total_eth_in_wei"] += 1
+
+    ev_drift = _split_eval(
+        obs,
+        tick_deltas_by_venue=deltas,
+        rust_split_mode="parity",
+        rust_split_bridge=_PythonSplitBridge(_drift_total),
+    )
+    assert ev_drift.rust_split_parity_mismatches == 1
+    assert ev_drift.rust_split_parity_diffs == ("ladder[3].total_eth_in_wei",)
+    assert ev_drift.split_routing_ladder == ev_python.split_routing_ladder  # Python stays primary
+
+    # 1-wei drift inside a leg plus bool->int type drift on another plan.
+    def _drift_leg_and_type(resp: dict[str, Any]) -> None:
+        resp["ladder"][4]["legs"][0]["eth_in_wei"] -= 1
+        resp["ladder"][0]["feasible"] = int(resp["ladder"][0]["feasible"])
+
+    ev_leg = _split_eval(
+        obs,
+        tick_deltas_by_venue=deltas,
+        rust_split_mode="parity",
+        rust_split_bridge=_PythonSplitBridge(_drift_leg_and_type),
+    )
+    assert ev_leg.rust_split_parity_mismatches == 2
+    assert "ladder[4].legs[0].eth_in_wei" in ev_leg.rust_split_parity_diffs
+    assert "ladder[0].feasible" in ev_leg.rust_split_parity_diffs
+
+    # Dropped plan / unsafe flags / Rust rejection are all counted divergences.
+    ev_short = _split_eval(
+        obs,
+        rust_split_mode="parity",
+        rust_split_bridge=_PythonSplitBridge(lambda resp: resp["ladder"].pop()),
+    )
+    assert ev_short.rust_split_parity_mismatches == 1
+    assert "ladder.length" in ev_short.rust_split_parity_diffs
+    ev_unsafe = _split_eval(
+        obs,
+        rust_split_mode="parity",
+        rust_split_bridge=_PythonSplitBridge(
+            lambda resp: resp.__setitem__("execution_eligible", True)
+        ),
+    )
+    assert ev_unsafe.rust_split_parity_mismatches == 5
+    ev_error = _split_eval(
+        obs,
+        tick_deltas_by_venue=deltas,
+        rust_split_mode="parity",
+        rust_split_bridge=_PythonSplitBridge(raise_exc=FastpathCallError("boom")),
+    )
+    assert ev_error.rust_split_parity_mismatches == 5
+    assert ev_error.rust_split_parity_diffs == ("rust_error:FastpathCallError: boom",)
+    assert ev_error.split_routing_ladder == ev_python.split_routing_ladder
+
+    summary = summarize_shadow_evaluations(
+        [ev_parity, ev_drift, ev_leg],
+        start_ledger=VirtualInventoryLedger(),
+        end_ledger=ev_leg.ledger_after,
+    )
+    assert summary["rust_split_mode"] == "parity"
+    assert summary["rust_split_evaluated_count"] == 15
+    assert summary["rust_split_parity_mismatches"] == 3
+    assert summary["rust_split_calls"] == summary["python_split_calls"] == 3
+    rust_ns = sum(ev.rust_split_latency_ns for ev in (ev_parity, ev_drift, ev_leg))
+    py_ns = sum(ev.python_split_latency_ns for ev in (ev_parity, ev_drift, ev_leg))
+    assert summary["rust_split_mean_latency_us"] == rust_ns // 3 // 1_000
+    assert summary["python_split_mean_latency_us"] == py_ns // 3 // 1_000
+    assert summary["rust_split_speedup_bps"] == py_ns * 10_000 // rust_ns
+    _assert_split_telemetry_is_pure_int(summary)
+
+    # Direct diff helper is strict on types and values.
+    response = _PythonSplitBridge().optimize_cl_split(
+        build_rust_cl_split_request(
+            obs.pools,
+            obs.exchange_rate_wad,
+            obs.base_fee_wei,
+            probe_sizes_reth_wei=(10**17, 5 * 10**18, 20 * 10**18),
+            incremental_leg_gas=48_500,
+        )
+    )
+    py_ladder = build_multivenue_split_ladder(
+        obs.pools,
+        obs.exchange_rate_wad,
+        obs.base_fee_wei,
+        probe_sizes_reth_wei=(10**17, 5 * 10**18, 20 * 10**18),
+        incremental_leg_gas=48_500,
+    )
+    assert diff_rust_split_ladder(response, py_ladder) == (0, ())
+    response["ladder"][1]["spread_bps"] = str(response["ladder"][1]["spread_bps"])
+    assert diff_rust_split_ladder(response, py_ladder) == (1, ("ladder[1].spread_bps",))
+    assert diff_rust_split_ladder(["bad"], py_ladder)[0] == 3
+
+
+def _expected_speedup_bps(ev: Any) -> int | None:
+    if not ev.python_split_latency_ns or not ev.rust_split_latency_ns:
+        return None
+    return int(ev.python_split_latency_ns * 10_000 // ev.rust_split_latency_ns)
+
+
+def test_rust_split_primary_mode_identical_ladder_and_summary_metrics() -> None:
+    """Primary mode builds the ladder from Rust output with identical downstream metrics."""
+    obs = _split_obs_26694373()
+    deltas = _split_tick_deltas_5_venue()
+    probe = 25 * 10**18  # adds a 6th multi-tick 25 rETH rung to the ladder
+    ev_python = _split_eval(obs, tick_deltas_by_venue=deltas, probe_size_reth_wei=probe)
+    ev_primary = _split_eval(
+        obs,
+        tick_deltas_by_venue=deltas,
+        probe_size_reth_wei=probe,
+        rust_split_mode="primary",
+        rust_split_bridge=_PythonSplitBridge(),
+    )
+    assert ev_primary.rust_split_mode == "primary"
+    assert len(ev_primary.split_routing_ladder) == 6
+    assert ev_primary.split_routing_ladder == ev_python.split_routing_ladder
+    assert ev_primary.python_split_latency_ns is None  # Python optimizer skipped
+    assert type(ev_primary.rust_split_latency_ns) is int
+    assert ev_primary.rust_split_speedup_bps is None
+    assert ev_primary.rust_split_evaluated_count == 6
+    assert ev_primary.rust_split_parity_mismatches == 0
+    assert ev_primary.split_beats_single_blocks == ev_python.split_beats_single_blocks == 1
+    assert ev_primary.split_rescued_unfillable_count == ev_python.split_rescued_unfillable_count
+    py_record = ev_python.to_dict()
+    primary_record = ev_primary.to_dict()
+    assert primary_record["split_routing_ladder"] == py_record["split_routing_ladder"]
+    _assert_split_telemetry_is_pure_int(primary_record)
+
+    def _summ(ev: Any) -> dict[str, Any]:
+        return summarize_shadow_evaluations(
+            [ev], start_ledger=VirtualInventoryLedger(), end_ledger=ev.ledger_after
+        )
+
+    py_summary, primary_summary = _summ(ev_python), _summ(ev_primary)
+    for key in (
+        "split_beats_single_blocks",
+        "split_max_savings_vs_single_wei",
+        "split_rescued_unfillable_count",
+    ):
+        assert primary_summary[key] == py_summary[key]
+    assert int(primary_summary["split_max_savings_vs_single_wei"]) > 0
+    assert primary_summary["rust_split_mode"] == "primary"
+    assert primary_summary["python_split_mean_latency_us"] is None
+    assert type(primary_summary["rust_split_mean_latency_us"]) is int
+
+    # Primary fails closed on any malformed, unsafe, inconsistent, or misordered Rust output.
+    def _bad(mutate: Any) -> None:
+        with pytest.raises(ValueError):
+            _split_eval(
+                obs, rust_split_mode="primary", rust_split_bridge=_PythonSplitBridge(mutate)
+            )
+
+    _bad(lambda resp: resp["ladder"][3].__setitem__("execution_eligible", True))
+    _bad(lambda resp: resp["ladder"].pop())
+    _bad(lambda resp: resp["ladder"].reverse())
+    _bad(lambda resp: resp["ladder"][3].__setitem__("total_eth_in_wei", True))
+    _bad(lambda resp: resp["ladder"][3]["legs"][0].__setitem__("eth_in_wei", 1))
+    _bad(lambda resp: resp.__setitem__("release_permitted", True))
+    with pytest.raises(FastpathCallError):
+        _split_eval(
+            obs,
+            rust_split_mode="primary",
+            rust_split_bridge=_PythonSplitBridge(raise_exc=FastpathCallError("boom")),
+        )
+
+    # Preflight accepts a healthy bridge and rejects broken ones fail-closed.
+    preflight_rust_split_bridge(_PythonSplitBridge())
+    with pytest.raises(FastpathCallError):
+        preflight_rust_split_bridge(_PythonSplitBridge(raise_exc=FastpathCallError("no export")))
+    with pytest.raises(FastpathCallError, match="malformed"):
+        preflight_rust_split_bridge(_PythonSplitBridge(lambda resp: resp["ladder"].clear()))
+
+
+def test_rust_split_real_bridge_zero_wei_parity_5_venue_adjacent_ticks() -> None:
+    """Compiled Rust optimizer: 0-wei parity on block 26,694,373 5-venue + adjacent ticks."""
+    bridge = _try_split_bridge()
+    if bridge is None:
+        pytest.skip("liboasis_core with oasis_optimize_cl_split_json not built")
+    preflight_rust_split_bridge(bridge)
+    deltas = _split_tick_deltas_5_venue()
+    for base_fee in (SPLIT_BASE_FEE, 450_000_000, 3_000_000_000):
+        obs = _split_obs_26694373(base_fee_wei=base_fee)
+        for leg_gas in (48_500, 55_000, 0):
+            for tick_deltas in (deltas, None):
+                kwargs: dict[str, Any] = {
+                    "tick_deltas_by_venue": tick_deltas,
+                    "split_extra_leg_gas": leg_gas,
+                    "probe_size_reth_wei": 25 * 10**18,
+                }
+                ev_parity = _split_eval(
+                    obs, rust_split_mode="parity", rust_split_bridge=bridge, **kwargs
+                )
+                assert ev_parity.rust_split_parity_diffs == ()
+                assert ev_parity.rust_split_parity_mismatches == 0
+                assert ev_parity.rust_split_evaluated_count == 6
+                ev_primary = _split_eval(
+                    obs, rust_split_mode="primary", rust_split_bridge=bridge, **kwargs
+                )
+                assert ev_primary.split_routing_ladder == ev_parity.split_routing_ladder
+                assert ev_primary.split_beats_single_blocks == ev_parity.split_beats_single_blocks
+
+    # Bridge fallback: use_rust_kernel's FastpathBridge also serves optimize_cl_split.
+    obs = _split_obs_26694373()
+    ev_fallback = _split_eval(
+        obs,
+        tick_deltas_by_venue=deltas,
+        use_rust_kernel=True,
+        rust_bridge=bridge,
+        rust_split_mode="parity",
+    )
+    assert ev_fallback.rust_split_parity_mismatches == 0
+    assert ev_fallback.rust_split_speedup_bps == _expected_speedup_bps(ev_fallback)
+    assert type(ev_fallback.rust_split_speedup_bps) is int
+    assert ev_fallback.rust_split_speedup_bps > 0
+    _assert_split_telemetry_is_pure_int(ev_fallback.to_dict())
+
+    # Rust multi-tick traversal is exercised (ticks crossed on at least one rung).
+    sizes = (10**17, 5 * 10**18, 20 * 10**18, 25 * 10**18)
+    response = bridge.optimize_cl_split(
+        build_rust_cl_split_request(
+            obs.pools,
+            obs.exchange_rate_wad,
+            obs.base_fee_wei,
+            probe_sizes_reth_wei=sizes,
+            incremental_leg_gas=48_500,
+            tick_deltas_by_venue=deltas,
+        )
+    )
+    rust_ladder = rust_split_ladder_from_response(response, sizes)
+    py_ladder = build_multivenue_split_ladder(
+        obs.pools,
+        obs.exchange_rate_wad,
+        obs.base_fee_wei,
+        probe_sizes_reth_wei=sizes,
+        incremental_leg_gas=48_500,
+        tick_deltas_by_venue=deltas,
+    )
+    assert rust_ladder == py_ladder
+    assert any(leg.ticks_crossed > 0 for plan in rust_ladder for leg in plan.legs)
+
+
+def test_cli_split_extra_leg_gas_and_rust_split_mode_parsing(tmp_path: Path) -> None:
+    parser = build_arg_parser()
+    base = ["--panel", "p.json", "--out-dir", "out"]
+    defaults = parser.parse_args(base)
+    assert defaults.split_extra_leg_gas == 48_500
+    assert type(defaults.split_extra_leg_gas) is int
+    assert defaults.rust_split_mode is None
+    parsed = parser.parse_args(
+        [*base, "--split-extra-leg-gas", "55000", "--rust-split-mode", "primary"]
+    )
+    assert parsed.split_extra_leg_gas == 55_000
+    assert parsed.rust_split_mode == "primary"
+    assert parser.parse_args([*base, "--split-extra-leg-gas", "0"]).split_extra_leg_gas == 0
+    for bad in ("-1", "1e3", "4.5", "+5", "48_500", " 1", ""):
+        with pytest.raises(SystemExit):
+            parser.parse_args([*base, "--split-extra-leg-gas", bad])
+    with pytest.raises(SystemExit):
+        parser.parse_args([*base, "--rust-split-mode", "turbo"])
+
+    # Fail closed before creating the output directory when the mode cannot be honored.
+    panel_path = _write_panel(tmp_path)
+    node = FakeLiveNode(out_dir=tmp_path / "unused", heads=[_header(1, FEE_HIGH)], max_requests=10)
+    for extra in (
+        ["--rust-split-mode", "parity"],
+        ["--rust-split-mode", "primary"],
+        ["--use-rust-kernel", "--no-split-routing", "--rust-split-mode", "parity"],
+    ):
+        out_dir = tmp_path / ("refused_" + "_".join(extra).replace("-", ""))
+        rc = main(
+            ["--panel", str(panel_path), "--out-dir", str(out_dir), "--rpc-url", RPC_URL, *extra],
+            http_post=node,
+            clock=lambda: 1_798_044_443_000,
+        )
+        assert rc == 2
+        assert not out_dir.exists()
+
+    # run_live_shadow refuses a broken split bridge at preflight, before any output or RPC.
+    class _NeverCalledBurnBridge:
+        def evaluate_reth_burn(self, payload: Any) -> dict[str, Any]:
+            raise AssertionError("must not be reached")
+
+    broken_dir = tmp_path / "broken_split_bridge"
+    with pytest.raises(FastpathCallError):
+        run_live_shadow(
+            panel_path,
+            broken_dir,
+            rpc_url=RPC_URL,
+            use_rust_kernel=True,
+            rust_bridge=_NeverCalledBurnBridge(),
+            rust_split_bridge=_PythonSplitBridge(raise_exc=FastpathCallError("no export")),
+            http_post=node,
+        )
+    assert not broken_dir.exists()
+    with pytest.raises(ValueError, match="split_extra_leg_gas"):
+        run_live_shadow(panel_path, tmp_path / "neg_gas", rpc_url=RPC_URL, split_extra_leg_gas=-1)
+    with pytest.raises(TypeError, match="optimize_cl_split"):
+        run_live_shadow(
+            panel_path,
+            tmp_path / "bad_bridge",
+            rpc_url=RPC_URL,
+            rust_split_bridge=object(),  # type: ignore[arg-type]
+        )
+
+
+def test_run_live_shadow_cli_rust_split_parity_primary_and_off_end_to_end(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Live CLI: default parity (0-wei), primary (identical ladder), and explicit off."""
+    bridge = _try_split_bridge(require_reth_burn=True)
+    if bridge is None:
+        pytest.skip("liboasis_core with split + reth-burn exports not built")
+    panel_path = _write_panel(tmp_path)
+    b1, b2 = 26_694_373, 26_694_374
+    kw = _block_26694373_multicall_kwargs(v4_c1_ok=True)
+    block2_kwargs = dict(kw)
+    block2_kwargs["ekubo_tick"] = -154_471
+    tick_table: dict[str, dict[int, tuple[int, int]]] = {
+        "univ3_100": {
+            1_557: (0, 0),
+            1_558: (0, 0),
+            1_559: (kw["v3_liq_100"], -kw["v3_liq_100"]),
+        },
+        "univ3_500": {1_540: (0, 0), 1_550: (0, 0), 1_560: (0, 0)},
+        "univ4_eth_reth_c1acf514": {
+            -1_435: (kw["v4_liq"], kw["v4_liq"]),
+            -1_640: (0, 0),
+            -1_845: (0, 0),
+        },
+        "univ4_eth_reth_e8cd99d0": {
+            -1_530: (kw["v4_2_liq"], kw["v4_2_liq"]),
+            -1_540: (0, 0),
+            -1_550: (0, 0),
+        },
+        EKUBO_ETH_RETH_VENUE: {
+            -154_000: (0, 0),
+            -155_000: (kw["ekubo_liq"], 0),
+            -156_000: (kw["ekubo_liq"], kw["ekubo_liq"]),
+        },
+    }
+
+    def _run(name: str, extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
+        out_dir = tmp_path / name
+        node = FakeLiveNode(
+            out_dir,
+            heads=[_header(b1, SPLIT_BASE_FEE), _header(b2, SPLIT_BASE_FEE)],
+            multicall_over={b1 - 1: kw, b2 - 1: block2_kwargs},
+            tick_liquidity_by_venue=tick_table,
+            max_requests=20,
+        )
+        rc = main(
+            [
+                "--panel",
+                str(panel_path),
+                "--out-dir",
+                str(out_dir),
+                "--rpc-url",
+                RPC_URL,
+                "--max-blocks",
+                "2",
+                "--max-requests",
+                "20",
+                "--min-interval-ms",
+                "0",
+                "--adjacent-tick-steps",
+                "3",
+                "--use-rust-kernel",
+                *extra,
+            ],
+            http_post=node,
+            clock=lambda: 1_798_044_443_000,
+            rust_bridge=bridge,
+        )
+        assert rc == 0
+        final = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        on_disk = strict_json_loads((out_dir / REPORT_NAME).read_bytes())
+        assert isinstance(on_disk, dict)
+        assert on_disk["fault"] is None
+        assert on_disk["execution_eligible"] is False
+        assert on_disk["release_permitted"] is False
+        body = {k: v for k, v in on_disk.items() if k != "report_sha256"}
+        assert on_disk["report_sha256"] == sha256_hex(canonical_json(body))
+        return on_disk, final
+
+    parity, parity_final = _run("split_parity_default", [])
+    assert parity["config"]["rust_split_mode"] == "parity"
+    assert parity["config"]["rust_split_mode_requested"] is None
+    assert parity["config"]["split_extra_leg_gas"] == 48_500
+    assert "rust_split_lib_path" in parity["config"]
+    p_sum = parity["summary"]
+    assert p_sum["rust_split_mode"] == "parity"
+    assert p_sum["split_extra_leg_gas"] == 48_500
+    assert p_sum["rust_split_evaluated_count"] == 10
+    assert p_sum["rust_split_parity_mismatches"] == 0
+    assert p_sum["rust_split_calls"] == p_sum["python_split_calls"] == 2
+    assert type(p_sum["rust_split_speedup_bps"]) is int and p_sum["rust_split_speedup_bps"] > 0
+    assert p_sum["rust_split_speedup_bps"] == (
+        p_sum["python_split_total_latency_ns"] * 10_000 // p_sum["rust_split_total_latency_ns"]
+    )
+    _assert_split_telemetry_is_pure_int(p_sum)
+    for blk in parity["blocks"]:
+        assert blk["multitick_ticks_loaded"] > 0
+        assert blk["rust_split_parity_mismatches"] == 0
+        assert blk["rust_split_parity_diffs"] == []
+        _assert_split_telemetry_is_pure_int(blk)
+    assert parity_final["rust_split_mode"] == "parity"
+    assert parity_final["split_extra_leg_gas"] == 48_500
+    assert parity_final["rust_split_parity_mismatches"] == 0
+    assert parity_final["rust_split_evaluated_count"] == 10
+    assert type(parity_final["rust_split_speedup_bps"]) is int
+
+    primary, primary_final = _run(
+        "split_primary", ["--rust-split-mode", "primary", "--split-extra-leg-gas", "48500"]
+    )
+    assert primary["config"]["rust_split_mode_requested"] == "primary"
+    pr_sum = primary["summary"]
+    assert pr_sum["rust_split_mode"] == "primary"
+    assert pr_sum["python_split_mean_latency_us"] is None
+    assert pr_sum["rust_split_speedup_bps"] is None
+    for key in (
+        "split_beats_single_blocks",
+        "split_rescued_unfillable_count",
+        "split_max_savings_vs_single_wei",
+    ):
+        assert pr_sum[key] == p_sum[key]
+    for blk_primary, blk_parity in zip(primary["blocks"], parity["blocks"], strict=True):
+        assert blk_primary["split_routing_ladder"] == blk_parity["split_routing_ladder"]
+        assert blk_primary["split_beats_single_blocks"] == blk_parity["split_beats_single_blocks"]
+    assert primary_final["rust_split_mode"] == "primary"
+    assert primary_final["rust_split_speedup_bps"] is None
+
+    off, off_final = _run(
+        "split_off", ["--rust-split-mode", "off", "--split-extra-leg-gas", "55000"]
+    )
+    assert off["summary"]["rust_split_mode"] == "off"
+    assert off["summary"]["split_extra_leg_gas"] == 55_000
+    assert off["summary"]["rust_split_evaluated_count"] == 0
+    assert off["summary"]["rust_split_mean_latency_us"] is None
+    assert type(off["summary"]["python_split_mean_latency_us"]) is int
+    assert "rust_split_lib_path" not in off["config"]
+    assert off_final["rust_split_mode"] == "off"
+    assert "rust_split_evaluated_count" not in off_final
