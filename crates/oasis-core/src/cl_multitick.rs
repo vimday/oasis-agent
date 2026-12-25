@@ -284,6 +284,758 @@ mod serde_strict_vec_u256 {
 
 // --------------------------------------------------------------------------- checked math helpers
 
+/// Exact `floor((2^128 - 1) / d) - 2^64` for normalized `d` (`d >= 1 << 63`).
+///
+/// Pure integer Newton-Raphson with 1 hardware 64-bit division and zero floats.
+#[inline(always)]
+const fn reciprocal_2by1(d: u64) -> u64 {
+    debug_assert!(d >= (1u64 << 63));
+    let d32 = (d >> 32) + 1;
+    let v0 = u64::MAX / d32;
+    let d128 = d as u128;
+    let x0 = (v0 as u128) << 32;
+    let r0 = u128::MAX - x0 * d128;
+    let corr1 = ((r0 >> 64) * (v0 as u128)) >> 32;
+    let x1 = x0 + corr1;
+    let r1 = u128::MAX - x1 * d128;
+    let corr2 = ((r1 >> 62) * (v0 as u128)) >> 34;
+    let mut x = x1 + corr2;
+    let r2 = u128::MAX - x * d128;
+    if r2 >= d128 {
+        x += 1;
+    }
+    debug_assert!(u128::MAX - x * d128 < d128);
+    (x - (1u128 << 64)) as u64
+}
+
+/// Möller-Granlund Algorithm 4: exact `(q, r)` for `((u1 << 64) | u0) / d`
+/// where `u1 < d`, `d >= 1 << 63`, and `v = reciprocal_2by1(d)`. Zero divisions.
+#[inline(always)]
+const fn div2by1(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    debug_assert!(d >= (1u64 << 63) && u1 < d);
+    let q_wide = (v as u128) * (u1 as u128) + (((u1 as u128) << 64) | (u0 as u128));
+    let mut q1 = ((q_wide >> 64) as u64).wrapping_add(1);
+    let q0 = q_wide as u64;
+    let mut r = u0.wrapping_sub(q1.wrapping_mul(d));
+    if r > q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(d);
+    }
+    if r >= d {
+        q1 = q1.wrapping_add(1);
+        r = r.wrapping_sub(d);
+    }
+    (q1, r)
+}
+
+/// Möller-Granlund Algorithm 6: exact `floor((2^192 - 1) / ((d1 << 64) | d0)) - 2^64`
+/// for normalized `(d1, d0)` (`d1 >= 1 << 63`).
+#[inline(always)]
+const fn reciprocal_3by2(d1: u64, d0: u64) -> u64 {
+    debug_assert!(d1 >= (1u64 << 63));
+    let mut v = reciprocal_2by1(d1);
+    let (mut p, c1) = d1.wrapping_mul(v).overflowing_add(d0);
+    if c1 {
+        v = v.wrapping_sub(1);
+        if p >= d1 {
+            v = v.wrapping_sub(1);
+            p = p.wrapping_sub(d1);
+        }
+        p = p.wrapping_sub(d1);
+    }
+    let t = (v as u128) * (d0 as u128);
+    let (p_sum, c2) = ((p as u128) << 64).overflowing_add(t);
+    if c2 {
+        v = v.wrapping_sub(1);
+        let d_wide = ((d1 as u128) << 64) | (d0 as u128);
+        if p_sum >= d_wide {
+            v = v.wrapping_sub(1);
+        }
+    }
+    v
+}
+
+/// Möller-Granlund Algorithm 5: exact `(q, r1, r0)` for `((u2 << 128) | (u1 << 64) | u0) / ((d1 << 64) | d0)`
+/// where `(u2, u1) < (d1, d0)`, `d1 >= 1 << 63`, and `v = reciprocal_3by2(d1, d0)`. Zero divisions.
+#[inline(always)]
+const fn div3by2(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u64, u64) {
+    debug_assert!(d1 >= (1u64 << 63) && (u2 < d1 || (u2 == d1 && u1 < d0)));
+    let q_wide = (v as u128) * (u2 as u128) + (((u2 as u128) << 64) | (u1 as u128));
+    let mut q1 = (q_wide >> 64) as u64;
+    let q0 = q_wide as u64;
+    let mut r1 = u1.wrapping_sub(q1.wrapping_mul(d1));
+    let t = (d0 as u128) * (q1 as u128);
+    let r_pair = (((r1 as u128) << 64) | (u0 as u128)).wrapping_sub(t);
+    let d_pair = ((d1 as u128) << 64) | (d0 as u128);
+    let mut r = r_pair.wrapping_sub(d_pair);
+    q1 = q1.wrapping_add(1);
+    r1 = (r >> 64) as u64;
+    if r1 >= q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(d_pair);
+    }
+    if r >= d_pair {
+        q1 = q1.wrapping_add(1);
+        r = r.wrapping_sub(d_pair);
+    }
+    (q1, (r >> 64) as u64, r as u64)
+}
+
+/// Exact widening 128x128 -> 256-bit multiplication (4 `u64` multiplies instead of 16).
+#[inline(always)]
+const fn mul_u128_limbs_to_u256(a0: u64, a1: u64, b0: u64, b1: u64) -> U256 {
+    let p00 = (a0 as u128) * (b0 as u128);
+    let p01 = (a0 as u128) * (b1 as u128);
+    let p10 = (a1 as u128) * (b0 as u128);
+    let p11 = (a1 as u128) * (b1 as u128);
+    let mid1 = (p00 >> 64) + ((p01 as u64) as u128) + ((p10 as u64) as u128);
+    let mid2 = (mid1 >> 64) + (p01 >> 64) + (p10 >> 64) + ((p11 as u64) as u128);
+    let hi = (mid2 >> 64) + (p11 >> 64);
+    U256([p00 as u64, mid1 as u64, mid2 as u64, hi as u64])
+}
+
+/// Exact widening 256x256 -> 512-bit multiplication with 128x128 fast path.
+#[inline(always)]
+const fn mul_u256_to_u512_fast(a: U256, b: U256) -> U512 {
+    if a.0[2] == 0 && a.0[3] == 0 && b.0[2] == 0 && b.0[3] == 0 {
+        return mul_u128_limbs_to_u256(a.0[0], a.0[1], b.0[0], b.0[1]).to_u512();
+    }
+    mul_u256_to_u512(a, b)
+}
+
+/// Inlined `U256::checked_add` (avoids cross-module out-of-line calls in hot loops).
+#[inline(always)]
+const fn u256_checked_add(a: U256, b: U256) -> Option<U256> {
+    if (a.0[2] | a.0[3] | b.0[2] | b.0[3]) == 0 {
+        let a128 = (a.0[0] as u128) | ((a.0[1] as u128) << 64);
+        let b128 = (b.0[0] as u128) | ((b.0[1] as u128) << 64);
+        let (sum, carry) = a128.overflowing_add(b128);
+        return Some(U256([sum as u64, (sum >> 64) as u64, carry as u64, 0]));
+    }
+    let (s0, c0) = a.0[0].overflowing_add(b.0[0]);
+    let (s1a, c1a) = a.0[1].overflowing_add(b.0[1]);
+    let (s1, c1b) = s1a.overflowing_add(c0 as u64);
+    let c1 = c1a || c1b;
+    let (s2a, c2a) = a.0[2].overflowing_add(b.0[2]);
+    let (s2, c2b) = s2a.overflowing_add(c1 as u64);
+    let c2 = c2a || c2b;
+    let (s3a, c3a) = a.0[3].overflowing_add(b.0[3]);
+    let (s3, c3b) = s3a.overflowing_add(c2 as u64);
+    if c3a || c3b {
+        None
+    } else {
+        Some(U256([s0, s1, s2, s3]))
+    }
+}
+
+/// Inlined `U256::checked_sub` (avoids cross-module out-of-line calls in hot loops).
+#[inline(always)]
+const fn u256_checked_sub(a: U256, b: U256) -> Option<U256> {
+    if (a.0[2] | a.0[3] | b.0[2] | b.0[3]) == 0 {
+        let a128 = (a.0[0] as u128) | ((a.0[1] as u128) << 64);
+        let b128 = (b.0[0] as u128) | ((b.0[1] as u128) << 64);
+        let (diff, borrow) = a128.overflowing_sub(b128);
+        if borrow {
+            return None;
+        }
+        return Some(U256([diff as u64, (diff >> 64) as u64, 0, 0]));
+    }
+    let (d0, b0) = a.0[0].overflowing_sub(b.0[0]);
+    let (d1a, b1a) = a.0[1].overflowing_sub(b.0[1]);
+    let (d1, b1b) = d1a.overflowing_sub(b0 as u64);
+    let b1 = b1a || b1b;
+    let (d2a, b2a) = a.0[2].overflowing_sub(b.0[2]);
+    let (d2, b2b) = d2a.overflowing_sub(b1 as u64);
+    let b2 = b2a || b2b;
+    let (d3a, b3a) = a.0[3].overflowing_sub(b.0[3]);
+    let (d3, b3b) = d3a.overflowing_sub(b2 as u64);
+    if b3a || b3b {
+        None
+    } else {
+        Some(U256([d0, d1, d2, d3]))
+    }
+}
+
+#[inline(always)]
+const fn u256_lt(a: U256, b: U256) -> bool {
+    if a.0[3] != b.0[3] {
+        return a.0[3] < b.0[3];
+    }
+    if a.0[2] != b.0[2] {
+        return a.0[2] < b.0[2];
+    }
+    if a.0[1] != b.0[1] {
+        return a.0[1] < b.0[1];
+    }
+    a.0[0] < b.0[0]
+}
+
+#[inline(always)]
+const fn u256_le(a: U256, b: U256) -> bool {
+    !u256_lt(b, a)
+}
+
+#[inline(always)]
+const fn u256_gt(a: U256, b: U256) -> bool {
+    u256_lt(b, a)
+}
+
+/// Register-only exact `ceil((r0 << 192 | r1 << 256) / [d0, d1, d2])` when `d2 != 0`
+/// and quotient fits in `u64` (UniV4 hot path: zero arrays, zero `bzero`, zero bounds checks).
+#[inline(always)]
+fn ceil_div_shl192_by_3limb(r0: u64, r1: u64, d0: u64, d1: u64, d2: u64) -> Option<U256> {
+    debug_assert!(d2 != 0);
+    let shift = d2.leading_zeros();
+    let (v0, v1, v2, u3, u4, u5) = if shift == 0 {
+        (d0, d1, d2, r0, r1, 0u64)
+    } else {
+        let rshift = 64 - shift;
+        (
+            d0 << shift,
+            (d1 << shift) | (d0 >> rshift),
+            (d2 << shift) | (d1 >> rshift),
+            r0 << shift,
+            (r1 << shift) | (r0 >> rshift),
+            r1 >> rshift,
+        )
+    };
+    if u5 == 0 && u4 == 0 && u3 < v2 {
+        let v_recip = reciprocal_2by1(v2);
+        let (mut qhat, rhat_u64) = div2by1(u3, 0, v2, v_recip);
+        let mut rhat = u128::from(rhat_u64);
+        while rhat < (1u128 << 64) && u128::from(qhat) * u128::from(v1) > (rhat << 64) {
+            qhat -= 1;
+            rhat += u128::from(v2);
+        }
+        let q128 = u128::from(qhat);
+        let m0 = q128 * u128::from(v0);
+        let m1 = q128 * u128::from(v1) + (m0 >> 64);
+        let m2 = q128 * u128::from(v2) + (m1 >> 64);
+        let p0 = m0 as u64;
+        let p1 = m1 as u64;
+        let p2 = m2 as u64;
+        let p3 = (m2 >> 64) as u64;
+        if p3 > u3 || (p3 == u3 && (p2 | p1 | p0) != 0) {
+            let exact = p0 == v0 && p1 == v1 && p2 == v2 && p3 == u3;
+            return Some(U256::from_u64(if exact { qhat - 1 } else { qhat }));
+        }
+        let exact = p3 == u3 && (p2 | p1 | p0) == 0;
+        return if exact {
+            Some(U256::from_u64(qhat))
+        } else {
+            u256_checked_add(U256::from_u64(qhat), U256::ONE)
+        };
+    }
+    u512_ceil_div_u256(
+        U512([0, 0, 0, r0, r1, 0, 0, 0]),
+        U512([d0, d1, d2, 0, 0, 0, 0, 0]),
+    )
+}
+
+/// Register-only exact `ceil((r0 << 256 | r1 << 320) / [d0, d1, d2, d3])` when `d3 != 0`
+/// and quotient fits in `u64` (Ekubo hot path: zero arrays, zero `bzero`, zero bounds checks).
+#[inline(always)]
+fn ceil_div_shl256_by_4limb(r0: u64, r1: u64, d0: u64, d1: u64, d2: u64, d3: u64) -> Option<U256> {
+    debug_assert!(d3 != 0);
+    let shift = d3.leading_zeros();
+    let (v0, v1, v2, v3, u4, u5, u6) = if shift == 0 {
+        (d0, d1, d2, d3, r0, r1, 0u64)
+    } else {
+        let rshift = 64 - shift;
+        (
+            d0 << shift,
+            (d1 << shift) | (d0 >> rshift),
+            (d2 << shift) | (d1 >> rshift),
+            (d3 << shift) | (d2 >> rshift),
+            r0 << shift,
+            (r1 << shift) | (r0 >> rshift),
+            r1 >> rshift,
+        )
+    };
+    if u6 == 0 && u5 == 0 && u4 < v3 {
+        let v_recip = reciprocal_2by1(v3);
+        let (mut qhat, rhat_u64) = div2by1(u4, 0, v3, v_recip);
+        let mut rhat = u128::from(rhat_u64);
+        while rhat < (1u128 << 64) && u128::from(qhat) * u128::from(v2) > (rhat << 64) {
+            qhat -= 1;
+            rhat += u128::from(v3);
+        }
+        let q128 = u128::from(qhat);
+        let m0 = q128 * u128::from(v0);
+        let m1 = q128 * u128::from(v1) + (m0 >> 64);
+        let m2 = q128 * u128::from(v2) + (m1 >> 64);
+        let m3 = q128 * u128::from(v3) + (m2 >> 64);
+        let p0 = m0 as u64;
+        let p1 = m1 as u64;
+        let p2 = m2 as u64;
+        let p3 = m3 as u64;
+        let p4 = (m3 >> 64) as u64;
+        if p4 > u4 || (p4 == u4 && (p3 | p2 | p1 | p0) != 0) {
+            let exact = p0 == v0 && p1 == v1 && p2 == v2 && p3 == v3 && p4 == u4;
+            return Some(U256::from_u64(if exact { qhat - 1 } else { qhat }));
+        }
+        let exact = p4 == u4 && (p3 | p2 | p1 | p0) == 0;
+        return if exact {
+            Some(U256::from_u64(qhat))
+        } else {
+            u256_checked_add(U256::from_u64(qhat), U256::ONE)
+        };
+    }
+    u512_ceil_div_u256(
+        U512([0, 0, 0, 0, r0, r1, 0, 0]),
+        U512([d0, d1, d2, d3, 0, 0, 0, 0]),
+    )
+}
+
+/// Register-only exact `ceil(a[0..5] / d[0..3])` for UniV3 `!is_down` `next_p` (5-limb / 3-limb -> 2-limb quotient).
+/// Zero stack arrays, zero `bzero`, zero bounds checks!
+#[inline(always)]
+fn ceil_div_5limb_by_3limb_u256(a: [u64; 5], d: [u64; 3]) -> Option<U256> {
+    debug_assert!(d[2] != 0);
+    let shift = d[2].leading_zeros();
+    let (v0, v1, v2, mut u0, mut u1, mut u2, mut u3, mut u4, mut u5) = if shift == 0 {
+        (d[0], d[1], d[2], a[0], a[1], a[2], a[3], a[4], 0u64)
+    } else {
+        let rs = 64 - shift;
+        (
+            d[0] << shift,
+            (d[1] << shift) | (d[0] >> rs),
+            (d[2] << shift) | (d[1] >> rs),
+            a[0] << shift,
+            (a[1] << shift) | (a[0] >> rs),
+            (a[2] << shift) | (a[1] >> rs),
+            (a[3] << shift) | (a[2] >> rs),
+            (a[4] << shift) | (a[3] >> rs),
+            a[4] >> rs,
+        )
+    };
+    let v_recip = reciprocal_2by1(v2);
+
+    // Helper step for one Knuth D digit over 4 registers (w0, w1, w2, w3) -= qhat * v.
+    #[inline(always)]
+    fn knuth_step_3(
+        w0: &mut u64,
+        w1: &mut u64,
+        w2: &mut u64,
+        w3: &mut u64,
+        v: [u64; 3],
+        v_recip: u64,
+    ) -> u64 {
+        let [v0, v1, v2] = v;
+        let (mut qhat, mut rhat) = if *w3 >= v2 {
+            (u64::MAX, u128::from(*w2) + u128::from(v2))
+        } else {
+            let (qh, rh) = div2by1(*w3, *w2, v2, v_recip);
+            (qh, u128::from(rh))
+        };
+        let u_n2 = u128::from(*w1);
+        while rhat < (1u128 << 64) && u128::from(qhat) * u128::from(v1) > ((rhat << 64) | u_n2) {
+            qhat -= 1;
+            rhat += u128::from(v2);
+        }
+        let q128 = u128::from(qhat);
+        let p0 = q128 * u128::from(v0);
+        let (d0, b0) = w0.overflowing_sub(p0 as u64);
+        *w0 = d0;
+        let p1 = q128 * u128::from(v1) + (p0 >> 64) + u128::from(b0);
+        let (d1, b1) = w1.overflowing_sub(p1 as u64);
+        *w1 = d1;
+        let p2 = q128 * u128::from(v2) + (p1 >> 64) + u128::from(b1);
+        let (d2, b2) = w2.overflowing_sub(p2 as u64);
+        *w2 = d2;
+        let borrow = ((p2 >> 64) + u128::from(b2)) as u64;
+        let (d3, neg) = w3.overflowing_sub(borrow);
+        *w3 = d3;
+        if neg {
+            qhat -= 1;
+            let s0 = u128::from(*w0) + u128::from(v0);
+            *w0 = s0 as u64;
+            let s1 = u128::from(*w1) + u128::from(v1) + (s0 >> 64);
+            *w1 = s1 as u64;
+            let s2 = u128::from(*w2) + u128::from(v2) + (s1 >> 64);
+            *w2 = s2 as u64;
+            *w3 = w3.wrapping_add((s2 >> 64) as u64);
+        }
+        qhat
+    }
+
+    let v = [v0, v1, v2];
+    let q2 = if u5 != 0 || u4 >= v2 {
+        knuth_step_3(&mut u2, &mut u3, &mut u4, &mut u5, v, v_recip)
+    } else {
+        0
+    };
+    let q1 = knuth_step_3(&mut u1, &mut u2, &mut u3, &mut u4, v, v_recip);
+    let q0 = knuth_step_3(&mut u0, &mut u1, &mut u2, &mut u3, v, v_recip);
+    let q_u256 = U256([q0, q1, q2, 0]);
+    if (u0 | u1 | u2) == 0 {
+        Some(q_u256)
+    } else {
+        u256_checked_add(q_u256, U256::ONE)
+    }
+}
+
+/// Exact `floor(x / 3)` for `U256` with fast `u128` path.
+#[inline(always)]
+const fn div_u256_by_3(x: U256) -> U256 {
+    if x.0[2] == 0 && x.0[3] == 0 {
+        let v = (x.0[0] as u128) | ((x.0[1] as u128) << 64);
+        return U256::from_u128(v / 3);
+    }
+    let mut q = [0u64; 4];
+    let mut rem: u128 = 0;
+    let mut i = 4;
+    while i > 0 {
+        i -= 1;
+        let cur = (rem << 64) | (x.0[i] as u128);
+        q[i] = (cur / 3) as u64;
+        rem = cur % 3;
+    }
+    U256(q)
+}
+
+/// Precomputed reciprocal divisor for a segment's constant `cur_liq: u128` (`> 0`).
+#[derive(Clone, Copy, Debug)]
+enum PrecompLiqDiv {
+    U64 {
+        shift: u32,
+        d_norm: u64,
+        v_recip: u64,
+    },
+    U128 {
+        shift: u32,
+        d1: u64,
+        d0: u64,
+        v_recip: u64,
+    },
+}
+
+impl PrecompLiqDiv {
+    #[inline]
+    const fn new(cur_liq: u128) -> Self {
+        debug_assert!(cur_liq > 0);
+        let hi = (cur_liq >> 64) as u64;
+        let lo = cur_liq as u64;
+        if hi == 0 {
+            let shift = lo.leading_zeros();
+            let d_norm = lo << shift;
+            Self::U64 {
+                shift,
+                d_norm,
+                v_recip: reciprocal_2by1(d_norm),
+            }
+        } else {
+            let shift = hi.leading_zeros();
+            let (d1, d0) = if shift == 0 {
+                (hi, lo)
+            } else {
+                ((hi << shift) | (lo >> (64 - shift)), lo << shift)
+            };
+            Self::U128 {
+                shift,
+                d1,
+                d0,
+                v_recip: reciprocal_3by2(d1, d0),
+            }
+        }
+    }
+
+    /// Exact `ceil((rem << q_shift) / cur_liq)` as `Option<U256>` (returns `None` on overflow).
+    #[inline]
+    fn ceil_div_shl(self, rem: U256, q_shift: u32) -> Option<U256> {
+        if rem.is_zero() {
+            return Some(U256::ZERO);
+        }
+        // Build shifted numerator `rem << q_shift` in up to 6 active u64 limbs (q_shift is 96 or 128).
+        let num = if q_shift == 96 && rem.0[2] == 0 && rem.0[3] == 0 {
+            let r0 = rem.0[0];
+            let r1 = rem.0[1];
+            U512([0, r0 << 32, (r0 >> 32) | (r1 << 32), r1 >> 32, 0, 0, 0, 0])
+        } else if q_shift == 128 && rem.0[2] == 0 && rem.0[3] == 0 {
+            U512([0, 0, rem.0[0], rem.0[1], 0, 0, 0, 0])
+        } else {
+            rem.to_u512().checked_shl(q_shift)?
+        };
+
+        let mut top = 8usize;
+        while top > 0 && num.0[top - 1] == 0 {
+            top -= 1;
+        }
+        debug_assert!(top >= 1);
+
+        match self {
+            Self::U64 {
+                shift,
+                d_norm,
+                v_recip,
+            } => {
+                let mut u = [0u64; 9];
+                if shift == 0 {
+                    u[..top].copy_from_slice(&num.0[..top]);
+                } else {
+                    let rshift = 64 - shift;
+                    u[top] = num.0[top - 1] >> rshift;
+                    for i in (1..top).rev() {
+                        u[i] = (num.0[i] << shift) | (num.0[i - 1] >> rshift);
+                    }
+                    u[0] = num.0[0] << shift;
+                }
+                let mut r = u[top];
+                let mut q = [0u64; 8];
+                for i in (0..top).rev() {
+                    let (qi, ri) = div2by1(r, u[i], d_norm, v_recip);
+                    q[i] = qi;
+                    r = ri;
+                }
+                if q[4] != 0 || q[5] != 0 || q[6] != 0 || q[7] != 0 {
+                    return None;
+                }
+                let q_u256 = U256([q[0], q[1], q[2], q[3]]);
+                if r == 0 {
+                    Some(q_u256)
+                } else {
+                    q_u256.checked_add(U256::ONE)
+                }
+            }
+            Self::U128 {
+                shift,
+                d1,
+                d0,
+                v_recip,
+            } => {
+                let mut u = [0u64; 9];
+                let u_len = if shift == 0 {
+                    u[..top].copy_from_slice(&num.0[..top]);
+                    top
+                } else {
+                    let rshift = 64 - shift;
+                    let carry = num.0[top - 1] >> rshift;
+                    u[top] = carry;
+                    for i in (1..top).rev() {
+                        u[i] = (num.0[i] << shift) | (num.0[i - 1] >> rshift);
+                    }
+                    u[0] = num.0[0] << shift;
+                    if carry != 0 { top + 1 } else { top }
+                };
+                if u_len < 2 {
+                    return Some(U256::ONE);
+                }
+                let mut r1: u64 = 0;
+                let mut r0: u64 = u[u_len - 1];
+                let mut q = [0u64; 8];
+                for i in (0..(u_len - 1)).rev() {
+                    let (qi, nr1, nr0) = if r1 < d1 || (r1 == d1 && r0 < d0) {
+                        div3by2(r1, r0, u[i], d1, d0, v_recip)
+                    } else {
+                        // Since r0 was < 2^64 and initial r1 == 0, after loop invariants
+                        // (r1, r0) < (d1, d0) always holds; keep defensive fallback.
+                        let (q_fb, rem_fb) = u512_div_rem_fast(
+                            num,
+                            U512::from_u128((u128::from(d1) << 64 | u128::from(d0)) >> shift),
+                        )?;
+                        let q_u = q_fb.to_u256()?;
+                        return if rem_fb.is_zero() {
+                            Some(q_u)
+                        } else {
+                            q_u.checked_add(U256::ONE)
+                        };
+                    };
+                    q[i] = qi;
+                    r1 = nr1;
+                    r0 = nr0;
+                }
+                if q[4] != 0 || q[5] != 0 || q[6] != 0 || q[7] != 0 {
+                    return None;
+                }
+                let q_u256 = U256([q[0], q[1], q[2], q[3]]);
+                if r1 == 0 && r0 == 0 {
+                    Some(q_u256)
+                } else {
+                    q_u256.checked_add(U256::ONE)
+                }
+            }
+        }
+    }
+}
+
+/// Precomputed exact fee ceiling divider `ceil(no_fee * fee_denom / (fee_denom - fee_num))`.
+#[derive(Clone, Copy, Debug)]
+enum PrecompFeeDiv {
+    ZeroFee,
+    /// Ekubo: `fee_denom == 2^64`, `1 <= fee_comp <= u64::MAX`.
+    Shift64ByU64 {
+        shift: u32,
+        d_norm: u64,
+        v_recip: u64,
+    },
+    /// UniV3/UniV4: `fee_denom <= u64::MAX`, `1 <= fee_comp <= u64::MAX`.
+    MulU64ByU64 {
+        fee_denom: u64,
+        shift: u32,
+        d_norm: u64,
+        v_recip: u64,
+    },
+    General {
+        fee_denom: u128,
+        fee_comp: u128,
+    },
+}
+
+impl PrecompFeeDiv {
+    #[inline]
+    const fn new(fee_num: u128, fee_denom: u128) -> Self {
+        let fee_comp = fee_denom - fee_num;
+        if fee_num == 0 {
+            return Self::ZeroFee;
+        }
+        if fee_denom == Q64 && fee_comp <= u64::MAX as u128 {
+            let d = fee_comp as u64;
+            let shift = d.leading_zeros();
+            let d_norm = d << shift;
+            return Self::Shift64ByU64 {
+                shift,
+                d_norm,
+                v_recip: reciprocal_2by1(d_norm),
+            };
+        }
+        if fee_denom <= u64::MAX as u128 && fee_comp <= u64::MAX as u128 {
+            let d = fee_comp as u64;
+            let shift = d.leading_zeros();
+            let d_norm = d << shift;
+            return Self::MulU64ByU64 {
+                fee_denom: fee_denom as u64,
+                shift,
+                d_norm,
+                v_recip: reciprocal_2by1(d_norm),
+            };
+        }
+        Self::General {
+            fee_denom,
+            fee_comp,
+        }
+    }
+
+    #[inline(always)]
+    fn ceil_div(self, no_fee: U256) -> Option<U256> {
+        if no_fee.is_zero() {
+            return Some(U256::ZERO);
+        }
+        match self {
+            Self::ZeroFee => Some(no_fee),
+            Self::Shift64ByU64 {
+                shift,
+                d_norm,
+                v_recip,
+            } => {
+                // Numerator is `no_fee << 64`, divided by `d_norm >> shift` (i.e. `(no_fee << (64 + shift)) / d_norm`).
+                if no_fee.0[2] == 0 && no_fee.0[3] == 0 {
+                    let a0 = no_fee.0[0];
+                    let a1 = no_fee.0[1];
+                    if shift == 0 {
+                        if a1 == 0 {
+                            if a0 < d_norm {
+                                let (q0, r) = div2by1(a0, 0, d_norm, v_recip);
+                                let res = U256::from_u64(q0);
+                                return if r == 0 {
+                                    Some(res)
+                                } else {
+                                    res.checked_add(U256::ONE)
+                                };
+                            }
+                            let (q1, r1) = div2by1(0, a0, d_norm, v_recip);
+                            let (q0, r0) = div2by1(r1, 0, d_norm, v_recip);
+                            let res = U256([q0, q1, 0, 0]);
+                            return if r0 == 0 {
+                                Some(res)
+                            } else {
+                                res.checked_add(U256::ONE)
+                            };
+                        }
+                        let (q2, r2) = div2by1(0, a1, d_norm, v_recip);
+                        let (q1, r1) = div2by1(r2, a0, d_norm, v_recip);
+                        let (q0, r0) = div2by1(r1, 0, d_norm, v_recip);
+                        let res = U256([q0, q1, q2, 0]);
+                        return if r0 == 0 {
+                            Some(res)
+                        } else {
+                            res.checked_add(U256::ONE)
+                        };
+                    }
+                    let rshift = 64 - shift;
+                    let u3 = a1 >> rshift;
+                    let u2 = (a1 << shift) | (a0 >> rshift);
+                    let u1 = a0 << shift;
+                    let (q2, r2) = div2by1(u3, u2, d_norm, v_recip);
+                    let (q1, r1) = div2by1(r2, u1, d_norm, v_recip);
+                    let (q0, r0) = div2by1(r1, 0, d_norm, v_recip);
+                    let res = U256([q0, q1, q2, 0]);
+                    return if r0 == 0 {
+                        Some(res)
+                    } else {
+                        res.checked_add(U256::ONE)
+                    };
+                }
+                let fee_comp = u128::from(d_norm >> shift);
+                mul_div_up_fast(no_fee, U256::from_u128(Q64), U256::from_u128(fee_comp))
+            }
+            Self::MulU64ByU64 {
+                fee_denom,
+                shift,
+                d_norm,
+                v_recip,
+            } => {
+                if no_fee.0[2] == 0 && no_fee.0[3] == 0 {
+                    let fd = u128::from(fee_denom);
+                    let p0 = u128::from(no_fee.0[0]) * fd;
+                    let p1 = u128::from(no_fee.0[1]) * fd + (p0 >> 64);
+                    let l0 = p0 as u64;
+                    let l1 = p1 as u64;
+                    let l2 = (p1 >> 64) as u64;
+                    if shift == 0 {
+                        let (q2, r2) = if l2 == 0 {
+                            (0, 0)
+                        } else {
+                            div2by1(0, l2, d_norm, v_recip)
+                        };
+                        let (q1, r1) = div2by1(r2, l1, d_norm, v_recip);
+                        let (q0, r0) = div2by1(r1, l0, d_norm, v_recip);
+                        let res = U256([q0, q1, q2, 0]);
+                        return if r0 == 0 {
+                            Some(res)
+                        } else {
+                            res.checked_add(U256::ONE)
+                        };
+                    }
+                    let rshift = 64 - shift;
+                    let u3 = l2 >> rshift;
+                    let u2 = (l2 << shift) | (l1 >> rshift);
+                    let u1 = (l1 << shift) | (l0 >> rshift);
+                    let u0 = l0 << shift;
+                    let (q2, r2) = if u3 == 0 && u2 < d_norm {
+                        (0, u2)
+                    } else {
+                        div2by1(u3, u2, d_norm, v_recip)
+                    };
+                    let (q1, r1) = div2by1(r2, u1, d_norm, v_recip);
+                    let (q0, r0) = div2by1(r1, u0, d_norm, v_recip);
+                    let res = U256([q0, q1, q2, 0]);
+                    return if r0 == 0 {
+                        Some(res)
+                    } else {
+                        res.checked_add(U256::ONE)
+                    };
+                }
+                let fee_comp = u128::from(d_norm >> shift);
+                mul_div_up_fast(no_fee, U256::from_u64(fee_denom), U256::from_u128(fee_comp))
+            }
+            Self::General {
+                fee_denom,
+                fee_comp,
+            } => fee_ceil_div_fast(no_fee, fee_denom, fee_comp),
+        }
+    }
+}
+
 #[must_use]
 fn u512_checked_mul_u128(a: U512, b: u128) -> Option<U512> {
     let b_lo = b as u64;
@@ -315,180 +1067,179 @@ fn u512_checked_mul_u128(a: U512, b: u128) -> Option<U512> {
     Some(U512(out))
 }
 
-/// Exact 512-bit Euclidean division using fast `u128` / `u64` paths and Knuth Algorithm D
-/// (base `2^32`, pure checked integer arithmetic). Bit-for-bit identical to `div_rem_u512`.
-#[must_use]
-fn u512_div_rem_fast(numerator: U512, divisor: U512) -> Option<(U512, U512)> {
-    if divisor.is_zero() {
-        return None;
-    }
-    if numerator < divisor {
-        return Some((U512::ZERO, numerator));
-    }
-    // Fast path 1: both fit in u128.
-    if numerator.0[2..].iter().all(|&x| x == 0) && divisor.0[2..].iter().all(|&x| x == 0) {
-        let n = u128::from(numerator.0[0]) | (u128::from(numerator.0[1]) << 64);
-        let d = u128::from(divisor.0[0]) | (u128::from(divisor.0[1]) << 64);
-        return Some((U512::from_u128(n / d), U512::from_u128(n % d)));
-    }
-    // Fast path 2: divisor fits in u64 (single-limb short division over active limbs only).
-    if divisor.0[1..].iter().all(|&x| x == 0) {
-        let d = u128::from(divisor.0[0]);
-        let mut top = 8usize;
-        while top > 0 && numerator.0[top - 1] == 0 {
-            top -= 1;
-        }
-        let mut q = [0u64; 8];
-        let mut rem: u128 = 0;
-        for i in (0..top).rev() {
-            let cur = (rem << 64) | u128::from(numerator.0[i]);
-            q[i] = (cur / d) as u64;
-            rem = cur % d;
-        }
-        return Some((U512(q), U512::from_u64(rem as u64)));
-    }
-
-    // General case: Knuth Algorithm D in base 2^32 (zero 128-bit divisions).
-    let mut u_top_64 = 8usize;
-    while u_top_64 > 0 && numerator.0[u_top_64 - 1] == 0 {
-        u_top_64 -= 1;
-    }
-    let mut v_top_64 = 8usize;
-    while v_top_64 > 0 && divisor.0[v_top_64 - 1] == 0 {
-        v_top_64 -= 1;
-    }
-
-    let mut u_raw = [0u32; 16];
-    for i in 0..u_top_64 {
-        u_raw[2 * i] = numerator.0[i] as u32;
-        u_raw[2 * i + 1] = (numerator.0[i] >> 32) as u32;
-    }
-    let mut v_raw = [0u32; 16];
-    for i in 0..v_top_64 {
-        v_raw[2 * i] = divisor.0[i] as u32;
-        v_raw[2 * i + 1] = (divisor.0[i] >> 32) as u32;
-    }
-
-    let mut n = v_top_64 * 2;
-    while n > 0 && v_raw[n - 1] == 0 {
+/// Core base-`2^64` Knuth Algorithm D with Möller-Granlund `reciprocal_2by1` + `div2by1`.
+///
+/// Returns `(quotient, remainder_is_nonzero)` without unnormalizing the remainder when
+/// `compute_remainder == false`, or full `(quotient, remainder)` when `compute_remainder == true`.
+/// Bit-for-bit identical to `crate::u256_math::div_rem_u512`.
+#[inline]
+fn u512_div_core(
+    numerator: U512,
+    divisor: U512,
+    compute_remainder: bool,
+) -> Option<(U512, U512, bool)> {
+    let mut n = 8usize;
+    while n > 0 && divisor.0[n - 1] == 0 {
         n -= 1;
     }
-    let mut m_plus_n = u_top_64 * 2;
-    while m_plus_n > 0 && u_raw[m_plus_n - 1] == 0 {
+    if n == 0 {
+        return None;
+    }
+    let mut m_plus_n = 8usize;
+    while m_plus_n > 0 && numerator.0[m_plus_n - 1] == 0 {
         m_plus_n -= 1;
     }
-    debug_assert!(n >= 2 && m_plus_n >= n);
-    let m = m_plus_n - n;
-
-    // D1: Normalize so v[n - 1] >= 2^31.
-    let shift = v_raw[n - 1].leading_zeros();
-    let mut v = [0u32; 16];
-    let mut u = [0u32; 17];
-    if shift == 0 {
-        v[..n].copy_from_slice(&v_raw[..n]);
-        u[..m_plus_n].copy_from_slice(&u_raw[..m_plus_n]);
-    } else {
-        let rshift = 32 - shift;
-        for i in (1..n).rev() {
-            v[i] = (v_raw[i] << shift) | (v_raw[i - 1] >> rshift);
-        }
-        v[0] = v_raw[0] << shift;
-
-        u[m_plus_n] = u_raw[m_plus_n - 1] >> rshift;
-        for i in (1..m_plus_n).rev() {
-            u[i] = (u_raw[i] << shift) | (u_raw[i - 1] >> rshift);
-        }
-        u[0] = u_raw[0] << shift;
+    if m_plus_n == 0 {
+        return Some((U512::ZERO, U512::ZERO, false));
+    }
+    if m_plus_n < n || (m_plus_n == n && numerator < divisor) {
+        return Some((U512::ZERO, numerator, true));
     }
 
-    let v_top = u64::from(v[n - 1]);
-    let v_next = u64::from(v[n - 2]);
-    let mut q_limbs = [0u32; 16];
-
-    // D2..D7: Compute quotient digits from most significant to least significant.
-    for j in (0..=m).rev() {
-        let u_top = (u64::from(u[j + n]) << 32) | u64::from(u[j + n - 1]);
-        let mut qhat = u_top / v_top;
-        let mut rhat = u_top % v_top;
-        if qhat >= (1u64 << 32) {
-            qhat = (1u64 << 32) - 1;
-            rhat = u_top - qhat * v_top;
+    // Fast path 1: single u64 divisor (uses reciprocal_2by1 + div2by1, zero inner-loop divisions).
+    if n == 1 {
+        let d0 = divisor.0[0];
+        if m_plus_n == 1 {
+            let q0 = numerator.0[0] / d0;
+            let r0 = numerator.0[0] % d0;
+            return Some((U512::from_u64(q0), U512::from_u64(r0), r0 != 0));
         }
-        let u_n2 = u64::from(u[j + n - 2]);
-        while rhat < (1u64 << 32) && qhat * v_next > ((rhat << 32) | u_n2) {
+        let shift = d0.leading_zeros();
+        let d_norm = d0 << shift;
+        let v_recip = reciprocal_2by1(d_norm);
+        let mut u = [0u64; 9];
+        if shift == 0 {
+            u[..m_plus_n].copy_from_slice(&numerator.0[..m_plus_n]);
+        } else {
+            let rshift = 64 - shift;
+            u[m_plus_n] = numerator.0[m_plus_n - 1] >> rshift;
+            for i in (1..m_plus_n).rev() {
+                u[i] = (numerator.0[i] << shift) | (numerator.0[i - 1] >> rshift);
+            }
+            u[0] = numerator.0[0] << shift;
+        }
+        let mut r = u[m_plus_n];
+        let mut q = [0u64; 8];
+        for i in (0..m_plus_n).rev() {
+            let (qi, ri) = div2by1(r, u[i], d_norm, v_recip);
+            q[i] = qi;
+            r = ri;
+        }
+        let rem_val = if compute_remainder {
+            U512::from_u64(r >> shift)
+        } else {
+            U512::ZERO
+        };
+        return Some((U512(q), rem_val, r != 0));
+    }
+
+    // General case: base-2^64 Knuth Algorithm D (n >= 2, m = m_plus_n - n).
+    let m = m_plus_n - n;
+    let shift = divisor.0[n - 1].leading_zeros();
+    let mut v = [0u64; 8];
+    let mut u = [0u64; 9];
+    if shift == 0 {
+        v[..n].copy_from_slice(&divisor.0[..n]);
+        u[..m_plus_n].copy_from_slice(&numerator.0[..m_plus_n]);
+    } else {
+        let rshift = 64 - shift;
+        for i in (1..n).rev() {
+            v[i] = (divisor.0[i] << shift) | (divisor.0[i - 1] >> rshift);
+        }
+        v[0] = divisor.0[0] << shift;
+
+        u[m_plus_n] = numerator.0[m_plus_n - 1] >> rshift;
+        for i in (1..m_plus_n).rev() {
+            u[i] = (numerator.0[i] << shift) | (numerator.0[i - 1] >> rshift);
+        }
+        u[0] = numerator.0[0] << shift;
+    }
+
+    let v_top = v[n - 1];
+    let v_next = v[n - 2];
+    let v_recip = reciprocal_2by1(v_top);
+    let mut q = [0u64; 8];
+
+    for j in (0..=m).rev() {
+        let u_hi = u[j + n];
+        let u_lo = u[j + n - 1];
+        let (mut qhat, mut rhat) = if u_hi >= v_top {
+            (u64::MAX, u128::from(u_lo) + u128::from(v_top))
+        } else {
+            let (qh, rh) = div2by1(u_hi, u_lo, v_top, v_recip);
+            (qh, u128::from(rh))
+        };
+
+        let u_n2 = u128::from(u[j + n - 2]);
+        while rhat < (1u128 << 64) && u128::from(qhat) * u128::from(v_next) > ((rhat << 64) | u_n2)
+        {
             qhat -= 1;
-            rhat += v_top;
+            rhat += u128::from(v_top);
         }
 
         // D4: Multiply and subtract u[j..=j+n] -= qhat * v[0..n].
-        let mut carry: u64 = 0;
-        let mut borrow: u64 = 0;
+        let qhat_128 = u128::from(qhat);
+        let mut borrow: u128 = 0;
         for i in 0..n {
-            let prod = qhat * u64::from(v[i]) + carry;
-            let prod_lo = prod & 0xFFFF_FFFF;
-            carry = prod >> 32;
-            let sub = prod_lo + borrow;
-            let cur = u64::from(u[j + i]);
-            if cur >= sub {
-                u[j + i] = (cur - sub) as u32;
-                borrow = 0;
-            } else {
-                u[j + i] = ((1u64 << 32) + cur - sub) as u32;
-                borrow = 1;
+            let prod = qhat_128 * u128::from(v[i]) + borrow;
+            let prod_lo = prod as u64;
+            let mut next_borrow = prod >> 64;
+            let (diff, underflow) = u[j + i].overflowing_sub(prod_lo);
+            u[j + i] = diff;
+            if underflow {
+                next_borrow += 1;
             }
+            borrow = next_borrow;
         }
-        let final_sub = carry + borrow;
-        let cur_top = u64::from(u[j + n]);
-        let negative = cur_top < final_sub;
-        if negative {
-            u[j + n] = ((1u64 << 32) + cur_top - final_sub) as u32;
-        } else {
-            u[j + n] = (cur_top - final_sub) as u32;
-        }
+        let (top_diff, negative) = u[j + n].overflowing_sub(borrow as u64);
+        u[j + n] = top_diff;
 
-        // D5/D6: Add back if subtraction went negative.
+        // D5/D6: Add back if subtraction went negative (probability < 2 / 2^64).
         if negative {
             qhat -= 1;
-            let mut add_carry: u64 = 0;
+            let mut carry: u128 = 0;
             for i in 0..n {
-                let sum = u64::from(u[j + i]) + u64::from(v[i]) + add_carry;
-                u[j + i] = (sum & 0xFFFF_FFFF) as u32;
-                add_carry = sum >> 32;
+                let sum = u128::from(u[j + i]) + u128::from(v[i]) + carry;
+                u[j + i] = sum as u64;
+                carry = sum >> 64;
             }
-            u[j + n] = u[j + n].wrapping_add(add_carry as u32);
+            u[j + n] = u[j + n].wrapping_add(carry as u64);
         }
 
-        q_limbs[j] = qhat as u32;
+        q[j] = qhat;
     }
 
-    // D8: Unnormalize remainder.
-    let mut r_limbs = [0u32; 16];
-    if shift == 0 {
-        r_limbs[..n].copy_from_slice(&u[..n]);
+    let rem_nonzero = u[..n].iter().any(|&x| x != 0);
+    let r_out = if compute_remainder && rem_nonzero {
+        let mut r_limbs = [0u64; 8];
+        if shift == 0 {
+            r_limbs[..n].copy_from_slice(&u[..n]);
+        } else {
+            let lshift = 64 - shift;
+            for i in 0..(n - 1) {
+                r_limbs[i] = (u[i] >> shift) | (u[i + 1] << lshift);
+            }
+            r_limbs[n - 1] = u[n - 1] >> shift;
+        }
+        U512(r_limbs)
     } else {
-        let lshift = 32 - shift;
-        for i in 0..(n - 1) {
-            r_limbs[i] = (u[i] >> shift) | (u[i + 1] << lshift);
-        }
-        r_limbs[n - 1] = u[n - 1] >> shift;
-    }
+        U512::ZERO
+    };
 
-    let mut q_out = [0u64; 8];
-    let q_words = (m + 1).div_ceil(2);
-    for i in 0..q_words {
-        q_out[i] = u64::from(q_limbs[2 * i]) | (u64::from(q_limbs[2 * i + 1]) << 32);
-    }
-    let mut r_out = [0u64; 8];
-    let r_words = n.div_ceil(2);
-    for i in 0..r_words {
-        r_out[i] = u64::from(r_limbs[2 * i]) | (u64::from(r_limbs[2 * i + 1]) << 32);
-    }
-    Some((U512(q_out), U512(r_out)))
+    Some((U512(q), r_out, rem_nonzero))
+}
+
+/// Exact 512-bit Euclidean division using base-`2^64` Knuth Algorithm D with Möller-Granlund
+/// reciprocal division. Bit-for-bit identical to `crate::u256_math::div_rem_u512`.
+#[must_use]
+fn u512_div_rem_fast(numerator: U512, divisor: U512) -> Option<(U512, U512)> {
+    let (q, r, _) = u512_div_core(numerator, divisor, true)?;
+    Some((q, r))
 }
 
 #[must_use]
 fn u256_div_rem_fast(numerator: U256, divisor: U256) -> Option<(U256, U256)> {
-    let (q, r) = u512_div_rem_fast(numerator.to_u512(), divisor.to_u512())?;
+    let (q, r, _) = u512_div_core(numerator.to_u512(), divisor.to_u512(), true)?;
     Some((
         q.to_u256()?,
         r.to_u256()
@@ -496,44 +1247,64 @@ fn u256_div_rem_fast(numerator: U256, divisor: U256) -> Option<(U256, U256)> {
     ))
 }
 
+#[inline]
 #[must_use]
 fn u512_ceil_div(num: U512, den: U512) -> Option<U512> {
-    let (q, r) = u512_div_rem_fast(num, den)?;
-    if r.is_zero() {
-        Some(q)
-    } else {
+    let (q, _, rem_nonzero) = u512_div_core(num, den, false)?;
+    if rem_nonzero {
         q.checked_add(U512::ONE)
+    } else {
+        Some(q)
     }
 }
 
+#[inline]
 #[must_use]
-fn u512_floor_div(num: U512, den: U512) -> Option<U512> {
-    u512_div_rem_fast(num, den).map(|(q, _)| q)
+fn u512_ceil_div_u256(num: U512, den: U512) -> Option<U256> {
+    let (q, _, rem_nonzero) = u512_div_core(num, den, false)?;
+    let q_u256 = q.to_u256()?;
+    if rem_nonzero {
+        q_u256.checked_add(U256::ONE)
+    } else {
+        Some(q_u256)
+    }
 }
 
+#[inline]
+#[must_use]
+fn u512_floor_div(num: U512, den: U512) -> Option<U512> {
+    u512_div_core(num, den, false).map(|(q, _, _)| q)
+}
+
+#[inline]
 #[must_use]
 fn mul_div_down_fast(a: U256, b: U256, denom: U256) -> Option<U256> {
     if denom.is_zero() {
         return None;
     }
-    let product = mul_u256_to_u512(a, b);
-    let (q, _) = u512_div_rem_fast(product, denom.to_u512())?;
+    if let (Some(a128), Some(b128), Some(d128)) = (a.to_u128(), b.to_u128(), denom.to_u128())
+        && let Some(prod) = a128.checked_mul(b128)
+    {
+        return Some(U256::from_u128(prod / d128));
+    }
+    let product = mul_u256_to_u512_fast(a, b);
+    let (q, _, _) = u512_div_core(product, denom.to_u512(), false)?;
     q.to_u256()
 }
 
+#[inline]
 #[must_use]
 fn mul_div_up_fast(a: U256, b: U256, denom: U256) -> Option<U256> {
     if denom.is_zero() {
         return None;
     }
-    let product = mul_u256_to_u512(a, b);
-    let (q, r) = u512_div_rem_fast(product, denom.to_u512())?;
-    let q_u256 = q.to_u256()?;
-    if r.is_zero() {
-        Some(q_u256)
-    } else {
-        q_u256.checked_add(U256::ONE)
+    if let (Some(a128), Some(b128), Some(d128)) = (a.to_u128(), b.to_u128(), denom.to_u128())
+        && let Some(prod) = a128.checked_mul(b128)
+    {
+        return Some(U256::from_u128(prod.div_ceil(d128)));
     }
+    let product = mul_u256_to_u512_fast(a, b);
+    u512_ceil_div_u256(product, denom.to_u512())
 }
 
 #[must_use]
@@ -553,18 +1324,41 @@ fn fee_ceil_div_fast(no_fee: U256, fee_denom: u128, fee_comp: u128) -> Option<U2
     )
 }
 
+#[inline(always)]
 #[must_use]
 fn u512_ceil_shr(num: U512, shift: u32) -> Option<U256> {
-    let q = num.checked_shr(shift)?.to_u256()?;
-    let has_rem = match shift {
-        96 => num.0[0] != 0 || (num.0[1] & 0xFFFF_FFFF) != 0,
-        128 => num.0[0] != 0 || num.0[1] != 0,
-        _ => {
-            let shifted_back = q.to_u512().checked_shl(shift)?;
-            shifted_back != num
+    if shift == 96 {
+        if num.0[5] != 0 || num.0[6] != 0 || num.0[7] != 0 || (num.0[4] >> 32) != 0 {
+            return None;
         }
-    };
-    if has_rem {
+        let q = U256([
+            (num.0[1] >> 32) | (num.0[2] << 32),
+            (num.0[2] >> 32) | (num.0[3] << 32),
+            (num.0[3] >> 32) | (num.0[4] << 32),
+            num.0[4] >> 32,
+        ]);
+        let has_rem = num.0[0] != 0 || (num.0[1] & 0xFFFF_FFFF) != 0;
+        return if has_rem {
+            q.checked_add(U256::ONE)
+        } else {
+            Some(q)
+        };
+    }
+    if shift == 128 {
+        if num.0[6] != 0 || num.0[7] != 0 {
+            return None;
+        }
+        let q = U256([num.0[2], num.0[3], num.0[4], num.0[5]]);
+        let has_rem = num.0[0] != 0 || num.0[1] != 0;
+        return if has_rem {
+            q.checked_add(U256::ONE)
+        } else {
+            Some(q)
+        };
+    }
+    let q = num.checked_shr(shift)?.to_u256()?;
+    let shifted_back = q.to_u512().checked_shl(shift)?;
+    if shifted_back != num {
         q.checked_add(U256::ONE)
     } else {
         Some(q)
@@ -723,17 +1517,6 @@ fn generate_combinations(items: &[usize], k: usize) -> Vec<Vec<usize>> {
                 return out;
             }
         }
-    }
-}
-
-fn borrow_two_mut<T>(slice: &mut [T], a: usize, b: usize) -> (&mut T, &mut T) {
-    assert_ne!(a, b, "cannot mutably borrow the same index twice");
-    if a < b {
-        let (left, right) = slice.split_at_mut(b);
-        (&mut left[a], &mut right[0])
-    } else {
-        let (left, right) = slice.split_at_mut(a);
-        (&mut right[0], &mut left[b])
     }
 }
 
@@ -1017,7 +1800,7 @@ struct DirectionalDelta {
     sqrt_price: U256,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WalkResult {
     filled_reth_wei: U256,
     remaining_reth_wei: U256,
@@ -1030,6 +1813,61 @@ struct WalkResult {
     ended_on_tick: Option<i32>,
 }
 
+/// Precomputed exact prefix segment for O(1) / O(log T) multi-tick quoting.
+///
+/// Only fillable segments (`liquidity > 0 && step_cap > 0`) are stored, so `cum_reth_after`
+/// is strictly increasing across the table.
+#[derive(Clone, Copy, Debug)]
+struct TickSegmentPrefix {
+    sqrt_start: U256,
+    #[allow(dead_code)]
+    sqrt_end: U256,
+    liquidity: u128,
+    liq_div: PrecompLiqDiv,
+    liq_q: U256,
+    liq_q_times_sqrt: U512,
+    cum_reth_before: U256,
+    cum_reth_after: U256,
+    cum_no_fee_before: U256,
+    cum_eth_in_before: U256,
+    ticks_crossed: usize,
+    final_tick_lo: i32,
+    final_tick_hi: i32,
+    /// Cached exact `(total_no_fee, total_eth_in, final_sqrt_price)` when
+    /// `reth_out_wei == cum_reth_after` (matches the `remaining <= step_cap` branch bit-for-bit!).
+    exact_cap: Option<(U256, U256, U256)>,
+    /// Exact pure-integer AM-GM Lagrangian dual bounds (precomputed ONCE per segment).
+    spot_start_floor_wad: Option<U256>,
+    spot_end_ceil_wad: Option<U256>,
+    full_cont_eth_floor: Option<U256>,
+    amgm_const_ceil: Option<U256>,
+    four_liq_sq_u256: Option<U256>,
+    liq_times_sqrt_u512: U512,
+}
+
+/// Per-venue precomputed tick-segment prefix table (built ONCE per `ParsedPool`!).
+#[derive(Clone, Debug)]
+struct TickPrefixTable {
+    is_down: bool,
+    q_shift: u32,
+    q_sq_shift: u32,
+    fee_num: u128,
+    fee_denom: u128,
+    fee_div: PrecompFeeDiv,
+    segments: Vec<TickSegmentPrefix>,
+    total_max_reth_out: U256,
+    exhausted_no_fee: U256,
+    exhausted_eth_in: U256,
+    exhausted_ticks_crossed: usize,
+    exhausted_sqrt_price: U256,
+    exhausted_final_tick_lo: i32,
+    exhausted_final_tick_hi: i32,
+    exhausted_ended_on_tick: Option<i32>,
+    terminal_error: Option<ClDepthError>,
+    init_tick: i32,
+    init_sqrt_price: U256,
+}
+
 #[derive(Clone, Debug)]
 struct ParsedPool {
     venue: String,
@@ -1037,16 +1875,22 @@ struct ParsedPool {
     protocol: Protocol,
     tick: i32,
     tick_spacing: i32,
+    #[cfg(test)]
     active_bound: i32,
+    #[cfg(test)]
     active_bound_sqrt: U256,
     liquidity: u128,
     sqrt_price: U256,
     fee_num: u128,
     fee_denom: u128,
     is_ekubo: bool,
+    #[cfg(test)]
     directional_deltas: Vec<DirectionalDelta>,
+    #[cfg(test)]
     tail_target: Option<(i32, U256)>,
+    #[cfg(test)]
     first_seg_cap: U256,
+    prefix: TickPrefixTable,
 }
 
 fn compute_segment_cap(
@@ -1063,7 +1907,7 @@ fn compute_segment_cap(
             let delta_p = sqrt_curr
                 .checked_sub(sqrt_target)
                 .ok_or(ClDepthError::Overflow("multitick_eth_reth_cap_delta"))?;
-            mul_u256_to_u512(U256::from_u128(cur_liq), delta_p)
+            mul_u256_to_u512_fast(U256::from_u128(cur_liq), delta_p)
                 .checked_shr(q_shift)
                 .and_then(|v| v.to_u256())
                 .ok_or(ClDepthError::Overflow("multitick_eth_reth_cap"))
@@ -1077,8 +1921,8 @@ fn compute_segment_cap(
         let liq_q = U256::from_u128(cur_liq)
             .checked_shl(q_shift)
             .ok_or(ClDepthError::Overflow("multitick_reth_weth_cap_liq_q"))?;
-        let cap_num = mul_u256_to_u512(liq_q, delta_p);
-        let cap_den = mul_u256_to_u512(sqrt_curr, sqrt_target);
+        let cap_num = mul_u256_to_u512_fast(liq_q, delta_p);
+        let cap_den = mul_u256_to_u512_fast(sqrt_curr, sqrt_target);
         u512_floor_div(cap_num, cap_den)
             .ok_or(ClDepthError::DivisionByZero("multitick_reth_weth_cap"))?
             .to_u256()
@@ -1086,8 +1930,736 @@ fn compute_segment_cap(
     }
 }
 
+#[inline(always)]
+fn eval_partial_segment(
+    is_down: bool,
+    q_shift: u32,
+    q_sq_shift: u32,
+    seg: &TickSegmentPrefix,
+    residual: U256,
+) -> Result<Option<(U256, U256)>, ClDepthError> {
+    let sqrt_curr = seg.sqrt_start;
+    if is_down {
+        let Some(delta_sqrt) = seg.liq_div.ceil_div_shl(residual, q_shift) else {
+            return Ok(None);
+        };
+        if !u256_lt(delta_sqrt, sqrt_curr) {
+            return Ok(None);
+        }
+        let next_p = u256_checked_sub(sqrt_curr, delta_sqrt)
+            .ok_or(ClDepthError::Overflow("multitick_eth_reth_sqrt_next"))?;
+        let no_fee = if (sqrt_curr.0[2] | sqrt_curr.0[3] | next_p.0[2] | next_p.0[3]) == 0
+            && (residual.0[2] | residual.0[3]) == 0
+        {
+            let den =
+                mul_u128_limbs_to_u256(sqrt_curr.0[0], sqrt_curr.0[1], next_p.0[0], next_p.0[1]);
+            if q_sq_shift == 192 && den.0[3] == 0 && den.0[2] != 0 {
+                ceil_div_shl192_by_3limb(residual.0[0], residual.0[1], den.0[0], den.0[1], den.0[2])
+            } else if q_sq_shift == 256 && den.0[3] != 0 {
+                ceil_div_shl256_by_4limb(
+                    residual.0[0],
+                    residual.0[1],
+                    den.0[0],
+                    den.0[1],
+                    den.0[2],
+                    den.0[3],
+                )
+            } else {
+                let no_fee_num = if q_sq_shift == 192 {
+                    U512([0, 0, 0, residual.0[0], residual.0[1], 0, 0, 0])
+                } else {
+                    U512([0, 0, 0, 0, residual.0[0], residual.0[1], 0, 0])
+                };
+                u512_ceil_div_u256(no_fee_num, den.to_u512())
+            }
+        } else {
+            let no_fee_num = residual
+                .to_u512()
+                .checked_shl(q_sq_shift)
+                .ok_or(ClDepthError::Overflow("multitick_eth_reth_no_fee_num"))?;
+            let no_fee_den = mul_u256_to_u512_fast(sqrt_curr, next_p);
+            u512_ceil_div_u256(no_fee_num, no_fee_den)
+        }
+        .ok_or(ClDepthError::Overflow("multitick_eth_reth_no_fee_u256"))?;
+        Ok(Some((next_p, no_fee)))
+    } else {
+        let rem_sqrt = mul_u256_to_u512_fast(residual, sqrt_curr);
+        let liq_q_u512 = seg.liq_q.to_u512();
+        if rem_sqrt >= liq_q_u512 {
+            return Ok(None);
+        }
+        let denom = liq_q_u512
+            .checked_sub(rem_sqrt)
+            .ok_or(ClDepthError::Overflow("multitick_reth_weth_denom"))?;
+        let mut next_p = if (seg.liq_q_times_sqrt.0[5]
+            | seg.liq_q_times_sqrt.0[6]
+            | seg.liq_q_times_sqrt.0[7]
+            | denom.0[3]
+            | denom.0[4]
+            | denom.0[5]
+            | denom.0[6]
+            | denom.0[7])
+            == 0
+            && denom.0[2] != 0
+        {
+            ceil_div_5limb_by_3limb_u256(
+                [
+                    seg.liq_q_times_sqrt.0[0],
+                    seg.liq_q_times_sqrt.0[1],
+                    seg.liq_q_times_sqrt.0[2],
+                    seg.liq_q_times_sqrt.0[3],
+                    seg.liq_q_times_sqrt.0[4],
+                ],
+                [denom.0[0], denom.0[1], denom.0[2]],
+            )
+        } else {
+            u512_ceil_div_u256(seg.liq_q_times_sqrt, denom)
+        }
+        .ok_or(ClDepthError::Overflow("multitick_reth_weth_sqrt_next_u256"))?;
+        if u256_le(next_p, sqrt_curr) {
+            next_p = u256_checked_add(sqrt_curr, U256::ONE)
+                .ok_or(ClDepthError::Overflow("multitick_reth_weth_sqrt_next_inc"))?;
+        }
+        let delta_p = u256_checked_sub(next_p, sqrt_curr)
+            .ok_or(ClDepthError::Overflow("multitick_reth_weth_delta_p"))?;
+        let no_fee_num = mul_u256_to_u512_fast(U256::from_u128(seg.liquidity), delta_p);
+        let no_fee = u512_ceil_shr(no_fee_num, q_shift)
+            .ok_or(ClDepthError::Overflow("multitick_reth_weth_no_fee"))?;
+        Ok(Some((next_p, no_fee)))
+    }
+}
+
+/// Exact spot price in `WAD` at `sqrt_price`, returning `(floor_wad, ceil_wad)`.
+#[inline]
+fn spot_price_wad_bounds(
+    is_down: bool,
+    q_sq_shift: u32,
+    sqrt_price: U256,
+    fee_denom: u128,
+    fee_comp: u128,
+) -> Option<(U256, U256)> {
+    if sqrt_price.is_zero() || fee_comp == 0 {
+        return None;
+    }
+    let sqrt_sq = mul_u256_to_u512_fast(sqrt_price, sqrt_price);
+    let (num, den) = if is_down {
+        let wad_fd = mul_u256_to_u512_fast(U256::from_u128(WAD), U256::from_u128(fee_denom));
+        let num = wad_fd.checked_shl(q_sq_shift)?;
+        let den = u512_checked_mul_u128(sqrt_sq, fee_comp)?;
+        (num, den)
+    } else {
+        let num_wad = u512_checked_mul_u128(sqrt_sq, WAD)?;
+        let num = u512_checked_mul_u128(num_wad, fee_denom)?;
+        let den = U512::from_u128(fee_comp).checked_shl(q_sq_shift)?;
+        (num, den)
+    };
+    let (q, _, rem_nonzero) = u512_div_core(num, den, false)?;
+    let floor_wad = q.to_u256()?;
+    let ceil_wad = if rem_nonzero {
+        u256_checked_add(floor_wad, U256::ONE)?
+    } else {
+        floor_wad
+    };
+    Some((floor_wad, ceil_wad))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tick_prefix_table(
+    orientation: Orientation,
+    tick: i32,
+    active_bound: i32,
+    active_bound_sqrt: U256,
+    liquidity: u128,
+    sqrt_price: U256,
+    fee_num: u128,
+    fee_denom: u128,
+    is_ekubo: bool,
+    directional_deltas: &[DirectionalDelta],
+    tail_target: Option<(i32, U256)>,
+    first_seg_cap: U256,
+    max_tick_steps: usize,
+) -> TickPrefixTable {
+    let (q_shift, q_sq_shift, min_tick) = if is_ekubo {
+        (128u32, 256u32, EKUBO_MIN_TICK)
+    } else {
+        (96u32, 192u32, UNISWAP_MIN_TICK)
+    };
+    let is_down = orientation == Orientation::EthReth;
+    let fee_div = PrecompFeeDiv::new(fee_num, fee_denom);
+
+    let init_lo = if is_down { active_bound } else { tick };
+    let init_hi = if is_down { tick } else { active_bound };
+
+    let mut cur_liq = liquidity;
+    let mut sqrt_curr = sqrt_price;
+    let mut cur_tick_hint = tick;
+    let mut cum_reth = U256::ZERO;
+    let mut total_no_fee = U256::ZERO;
+    let mut total_eth_in = U256::ZERO;
+    let mut ticks_crossed: usize = 0;
+    let mut delta_idx: usize = 0;
+    let num_deltas = directional_deltas.len();
+    let mut ended_on_tick: Option<i32> = None;
+    let mut segments = Vec::with_capacity(num_deltas.min(max_tick_steps) + 2);
+    let mut terminal_error: Option<ClDepthError> = None;
+
+    loop {
+        let (next_delta, target_tick, sqrt_target, has_boundary_delta) = if delta_idx < num_deltas {
+            let entry = directional_deltas[delta_idx];
+            (Some(entry.delta), entry.delta.tick, entry.sqrt_price, true)
+        } else if ticks_crossed == 0 {
+            (None, active_bound, active_bound_sqrt, false)
+        } else {
+            if cur_liq == 0 {
+                break;
+            }
+            let Some((tail_tick, tail_sqrt)) = tail_target else {
+                break;
+            };
+            (None, tail_tick, tail_sqrt, false)
+        };
+
+        let step_cap = if delta_idx == 0 && ticks_crossed == 0 {
+            first_seg_cap
+        } else {
+            match compute_segment_cap(is_down, cur_liq, sqrt_curr, sqrt_target, q_shift) {
+                Ok(cap) => cap,
+                Err(err) => {
+                    terminal_error = Some(err);
+                    break;
+                }
+            }
+        };
+
+        if cur_liq > 0 && !step_cap.is_zero() {
+            let Some(cum_reth_after) = cum_reth.checked_add(step_cap) else {
+                terminal_error = Some(ClDepthError::Overflow("multitick_prefix_cum_reth"));
+                break;
+            };
+            let (seg_lo, seg_hi) = if is_down {
+                (target_tick, cur_tick_hint)
+            } else {
+                (cur_tick_hint, target_tick)
+            };
+            let liq_div = PrecompLiqDiv::new(cur_liq);
+            let liq_q = U256::from_u128(cur_liq)
+                .checked_shl(q_shift)
+                .expect("u128 << q_shift always fits U256");
+            let liq_q_times_sqrt = if is_down {
+                U512::ZERO
+            } else {
+                mul_u256_to_u512_fast(liq_q, sqrt_curr)
+            };
+            let fee_comp = fee_denom - fee_num;
+            let spot_start_floor_wad =
+                spot_price_wad_bounds(is_down, q_sq_shift, sqrt_curr, fee_denom, fee_comp)
+                    .map(|(fl, _)| fl);
+            let spot_end_ceil_wad =
+                spot_price_wad_bounds(is_down, q_sq_shift, sqrt_target, fee_denom, fee_comp)
+                    .map(|(_, ce)| ce);
+            let full_cont_eth_floor = if is_down && sqrt_curr > sqrt_target {
+                sqrt_curr.checked_sub(sqrt_target).and_then(|delta_p| {
+                    let nf_floor = u512_floor_div(
+                        mul_u256_to_u512_fast(liq_q, delta_p),
+                        mul_u256_to_u512_fast(sqrt_curr, sqrt_target),
+                    )?
+                    .to_u256()?;
+                    mul_div_down_fast(
+                        nf_floor,
+                        U256::from_u128(fee_denom),
+                        U256::from_u128(fee_comp),
+                    )
+                })
+            } else if !is_down && sqrt_target > sqrt_curr {
+                sqrt_target.checked_sub(sqrt_curr).and_then(|delta_p| {
+                    let nf_floor = mul_u256_to_u512_fast(U256::from_u128(cur_liq), delta_p)
+                        .checked_shr(q_shift)?
+                        .to_u256()?;
+                    mul_div_down_fast(
+                        nf_floor,
+                        U256::from_u128(fee_denom),
+                        U256::from_u128(fee_comp),
+                    )
+                })
+            } else {
+                None
+            };
+            let liq_times_sqrt_u512 = mul_u256_to_u512_fast(U256::from_u128(cur_liq), sqrt_curr);
+            let amgm_const_ceil = if is_down {
+                // ceil((L * 2^q * F_d) / (P_0 * F_c))
+                let num = mul_u256_to_u512_fast(liq_q, U256::from_u128(fee_denom));
+                let den = mul_u256_to_u512_fast(sqrt_curr, U256::from_u128(fee_comp));
+                u512_ceil_div_u256(num, den)
+            } else {
+                // ceil((L * P_0 * F_d) / (2^q * F_c))
+                u512_checked_mul_u128(liq_times_sqrt_u512, fee_denom).and_then(|num| {
+                    let den = U512::from_u128(fee_comp).checked_shl(q_shift)?;
+                    u512_ceil_div_u256(num, den)
+                })
+            };
+            let four_liq_sq_u256 =
+                mul_u256_to_u512_fast(U256::from_u128(cur_liq), U256::from_u128(cur_liq))
+                    .checked_shl(2)
+                    .and_then(|v| v.to_u256());
+
+            let mut seg = TickSegmentPrefix {
+                sqrt_start: sqrt_curr,
+                sqrt_end: sqrt_target,
+                liquidity: cur_liq,
+                liq_div,
+                liq_q,
+                liq_q_times_sqrt,
+                cum_reth_before: cum_reth,
+                cum_reth_after,
+                cum_no_fee_before: total_no_fee,
+                cum_eth_in_before: total_eth_in,
+                ticks_crossed,
+                final_tick_lo: seg_lo,
+                final_tick_hi: seg_hi,
+                exact_cap: None,
+                spot_start_floor_wad,
+                spot_end_ceil_wad,
+                full_cont_eth_floor,
+                amgm_const_ceil,
+                four_liq_sq_u256,
+                liq_times_sqrt_u512,
+            };
+            // Precompute exact boundary result for `reth_out_wei == cum_reth_after` (matches
+            // the `remaining <= step_cap` completing branch bit-for-bit, O(1) zero-division lookup!).
+            if let Ok(Some((cap_next_p, cap_step_no_fee))) =
+                eval_partial_segment(is_down, q_shift, q_sq_shift, &seg, step_cap)
+                && let Some(cap_step_eth_in) = fee_div.ceil_div(cap_step_no_fee)
+                && let Some(cap_total_no_fee) = total_no_fee.checked_add(cap_step_no_fee)
+                && let Some(cap_total_eth_in) = total_eth_in.checked_add(cap_step_eth_in)
+            {
+                seg.exact_cap = Some((cap_total_no_fee, cap_total_eth_in, cap_next_p));
+            }
+            segments.push(seg);
+        }
+
+        // Now simulate full-segment exhaustion + crossing to prepare cumulative state for next segment.
+        let can_cross =
+            has_boundary_delta && next_delta.is_some() && ticks_crossed < max_tick_steps;
+        if step_cap.is_zero() && !can_cross {
+            break;
+        }
+        if cur_liq > 0 {
+            if is_down && sqrt_curr > sqrt_target {
+                let exhaust_res = (|| -> Result<(), ClDepthError> {
+                    let liq_q = U256::from_u128(cur_liq)
+                        .checked_shl(q_shift)
+                        .ok_or(ClDepthError::Overflow("multitick_seg_eth_reth_liq_q"))?;
+                    let delta_p = sqrt_curr
+                        .checked_sub(sqrt_target)
+                        .ok_or(ClDepthError::Overflow("multitick_seg_eth_reth_delta_p"))?;
+                    let num = mul_u256_to_u512_fast(liq_q, delta_p);
+                    let den = mul_u256_to_u512_fast(sqrt_curr, sqrt_target);
+                    let step_no_fee = u512_ceil_div_u256(num, den)
+                        .ok_or(ClDepthError::Overflow("multitick_seg_eth_reth_u256"))?;
+                    let step_eth_in = fee_div
+                        .ceil_div(step_no_fee)
+                        .ok_or(ClDepthError::Overflow("multitick_seg_eth_in"))?;
+                    total_no_fee = total_no_fee
+                        .checked_add(step_no_fee)
+                        .ok_or(ClDepthError::Overflow("multitick_total_no_fee"))?;
+                    total_eth_in = total_eth_in
+                        .checked_add(step_eth_in)
+                        .ok_or(ClDepthError::Overflow("multitick_total_eth_in"))?;
+                    cum_reth = cum_reth
+                        .checked_add(step_cap)
+                        .ok_or(ClDepthError::Overflow("multitick_prefix_cum_reth"))?;
+                    sqrt_curr = sqrt_target;
+                    ended_on_tick = Some(target_tick);
+                    Ok(())
+                })();
+                if let Err(err) = exhaust_res {
+                    terminal_error = Some(err);
+                    break;
+                }
+            } else if !is_down && sqrt_target > sqrt_curr {
+                let exhaust_res = (|| -> Result<(), ClDepthError> {
+                    let delta_p = sqrt_target
+                        .checked_sub(sqrt_curr)
+                        .ok_or(ClDepthError::Overflow("multitick_seg_reth_weth_delta_p"))?;
+                    let num = mul_u256_to_u512_fast(U256::from_u128(cur_liq), delta_p);
+                    let step_no_fee = u512_ceil_shr(num, q_shift)
+                        .ok_or(ClDepthError::Overflow("multitick_seg_reth_weth"))?;
+                    let step_eth_in = fee_div
+                        .ceil_div(step_no_fee)
+                        .ok_or(ClDepthError::Overflow("multitick_seg_eth_in"))?;
+                    total_no_fee = total_no_fee
+                        .checked_add(step_no_fee)
+                        .ok_or(ClDepthError::Overflow("multitick_total_no_fee"))?;
+                    total_eth_in = total_eth_in
+                        .checked_add(step_eth_in)
+                        .ok_or(ClDepthError::Overflow("multitick_total_eth_in"))?;
+                    cum_reth = cum_reth
+                        .checked_add(step_cap)
+                        .ok_or(ClDepthError::Overflow("multitick_prefix_cum_reth"))?;
+                    sqrt_curr = sqrt_target;
+                    ended_on_tick = Some(target_tick);
+                    Ok(())
+                })();
+                if let Err(err) = exhaust_res {
+                    terminal_error = Some(err);
+                    break;
+                }
+            } else if sqrt_curr == sqrt_target {
+                ended_on_tick = Some(target_tick);
+            }
+        } else if can_cross
+            && ((is_down && sqrt_curr > sqrt_target) || (!is_down && sqrt_target > sqrt_curr))
+        {
+            sqrt_curr = sqrt_target;
+            ended_on_tick = Some(target_tick);
+        }
+
+        let Some(delta_entry) = next_delta else {
+            break;
+        };
+        if !can_cross {
+            break;
+        }
+
+        match apply_liquidity_net(
+            cur_liq,
+            delta_entry.liquidity_net,
+            is_down,
+            target_tick,
+            orientation,
+        ) {
+            Ok(next_liq) => cur_liq = next_liq,
+            Err(err) => {
+                terminal_error = Some(err);
+                break;
+            }
+        }
+        ticks_crossed += 1;
+        delta_idx += 1;
+        cur_tick_hint = if is_down {
+            target_tick.saturating_sub(1).max(min_tick)
+        } else {
+            target_tick
+        };
+        ended_on_tick = Some(cur_tick_hint);
+    }
+
+    let total_max_reth_out = segments.last().map_or(U256::ZERO, |s| s.cum_reth_after);
+    if total_max_reth_out.is_zero() {
+        total_no_fee = U256::ZERO;
+        total_eth_in = U256::ZERO;
+        sqrt_curr = sqrt_price;
+        ended_on_tick = Some(tick);
+    }
+
+    TickPrefixTable {
+        is_down,
+        q_shift,
+        q_sq_shift,
+        fee_num,
+        fee_denom,
+        fee_div,
+        segments,
+        total_max_reth_out,
+        exhausted_no_fee: total_no_fee,
+        exhausted_eth_in: total_eth_in,
+        exhausted_ticks_crossed: ticks_crossed,
+        exhausted_sqrt_price: sqrt_curr,
+        exhausted_final_tick_lo: init_lo,
+        exhausted_final_tick_hi: init_hi,
+        exhausted_ended_on_tick: ended_on_tick,
+        terminal_error,
+        init_tick: tick,
+        init_sqrt_price: sqrt_price,
+    }
+}
+
+impl TickPrefixTable {
+    #[inline(always)]
+    fn locate_segment(&self, reth_out_wei: U256) -> &TickSegmentPrefix {
+        debug_assert!(!self.segments.is_empty() && u256_le(reth_out_wei, self.total_max_reth_out));
+        if self.segments.len() == 1 || u256_le(reth_out_wei, self.segments[0].cum_reth_after) {
+            &self.segments[0]
+        } else {
+            let idx = self
+                .segments
+                .partition_point(|s| u256_lt(s.cum_reth_after, reth_out_wei));
+            &self.segments[idx]
+        }
+    }
+
+    /// Hot-path O(1) / O(log T) exact ETH cost + ticks_crossed query.
+    /// Returns `Ok(None)` in O(1) if `reth_out_wei > total_max_reth_out` (unfillable).
+    #[inline(always)]
+    fn quote_cost_and_ticks(
+        &self,
+        reth_out_wei: U256,
+    ) -> Result<Option<(U256, usize)>, ClDepthError> {
+        if reth_out_wei.is_zero() {
+            return Ok(Some((U256::ZERO, 0)));
+        }
+        if u256_gt(reth_out_wei, self.total_max_reth_out) {
+            if let Some(ref err) = self.terminal_error {
+                return Err(err.clone());
+            }
+            return Ok(None);
+        }
+        let seg = self.locate_segment(reth_out_wei);
+        if reth_out_wei == seg.cum_reth_after
+            && let Some((_, exact_eth_in, _)) = seg.exact_cap
+        {
+            return Ok(Some((exact_eth_in, seg.ticks_crossed)));
+        }
+        let residual = u256_checked_sub(reth_out_wei, seg.cum_reth_before)
+            .ok_or(ClDepthError::Overflow("multitick_prefix_residual"))?;
+        let Some((_, step_no_fee)) =
+            eval_partial_segment(self.is_down, self.q_shift, self.q_sq_shift, seg, residual)?
+        else {
+            return Ok(None);
+        };
+        let step_eth_in = self
+            .fee_div
+            .ceil_div(step_no_fee)
+            .ok_or(ClDepthError::Overflow("multitick_step_eth_in"))?;
+        let total_eth_in = u256_checked_add(seg.cum_eth_in_before, step_eth_in)
+            .ok_or(ClDepthError::Overflow("multitick_total_eth_in"))?;
+        Ok(Some((total_eth_in, seg.ticks_crossed)))
+    }
+
+    /// Instantaneous post-swap spot price (floored to `WAD`) after filling `reth_out_wei`.
+    /// Used ONLY to choose a sharp Lagrange multiplier `lam_wad` for provable dual bounds.
+    fn spot_price_at_reth_wad(&self, reth_out_wei: U256) -> Option<U256> {
+        let fee_comp = self.fee_denom - self.fee_num;
+        let sqrt_p = if reth_out_wei.is_zero() {
+            self.init_sqrt_price
+        } else if u256_gt(reth_out_wei, self.total_max_reth_out) {
+            self.exhausted_sqrt_price
+        } else {
+            let seg = self.locate_segment(reth_out_wei);
+            if reth_out_wei == seg.cum_reth_after
+                && let Some((_, _, cap_sqrt)) = seg.exact_cap
+            {
+                cap_sqrt
+            } else {
+                let residual = u256_checked_sub(reth_out_wei, seg.cum_reth_before)?;
+                let (next_p, _) = eval_partial_segment(
+                    self.is_down,
+                    self.q_shift,
+                    self.q_sq_shift,
+                    seg,
+                    residual,
+                )
+                .ok()??;
+                next_p
+            }
+        };
+        spot_price_wad_bounds(
+            self.is_down,
+            self.q_sq_shift,
+            sqrt_p,
+            self.fee_denom,
+            fee_comp,
+        )
+        .map(|(fl, _)| fl)
+    }
+
+    /// Exact pure-integer AM-GM Lagrangian dual deficit `D_p(lam_wad) >= 0` provably satisfying:
+    ///
+    /// `C_p(y) - (lam_wad * y) / WAD >= -D_p(lam_wad)` for EVERY `y in [0, cap_limit]`.
+    ///
+    /// Uses zero floats and zero heuristic tolerances: every positive term is ceiled and every
+    /// subtracted term is floored. Returns `None` on intermediate overflow (fail-safe: never prunes).
+    fn dual_deficit_exact(&self, cap_limit: U256, lam_wad: U256) -> Option<U256> {
+        if lam_wad.is_zero() || cap_limit.is_zero() {
+            return Some(U256::ZERO);
+        }
+        let wad_u256 = U256::from_u128(WAD);
+        let fee_comp = self.fee_denom - self.fee_num;
+        let fd_lam = mul_u256_to_u512_fast(U256::from_u128(self.fee_denom), lam_wad).to_u256()?;
+        let fc_wad = mul_u256_to_u512_fast(U256::from_u128(fee_comp), wad_u256);
+        let wad_shl_q = U512::from_u128(WAD).checked_shl(self.q_shift)?;
+        let lam_u128 = lam_wad.to_u128();
+
+        let mut max_deficit = U256::ZERO;
+        for seg in &self.segments {
+            if !u256_lt(seg.cum_reth_before, cap_limit) {
+                break;
+            }
+            let eff_end = if u256_lt(seg.cum_reth_after, cap_limit) {
+                seg.cum_reth_after
+            } else {
+                cap_limit
+            };
+            let u_max = u256_checked_sub(eff_end, seg.cum_reth_before)?;
+            let step_cap = u256_checked_sub(seg.cum_reth_after, seg.cum_reth_before)?;
+
+            let lam_c0_ceil = if seg.cum_reth_before.is_zero() {
+                U256::ZERO
+            } else {
+                mul_div_up_fast(lam_wad, seg.cum_reth_before, wad_u256)?
+            };
+
+            let (seg_pos_ceil, seg_neg_floor) = if let Some(s_start) = seg.spot_start_floor_wad
+                && u256_le(lam_wad, s_start)
+            {
+                // Entire segment has spot_price >= lam -> max(lam*u - C_s(u)) <= 0.
+                (U256::ZERO, U256::ZERO)
+            } else if u_max == step_cap
+                && let Some(s_end) = seg.spot_end_ceil_wad
+                && u256_le(s_end, lam_wad)
+                && let Some(f_end_floor) = seg.full_cont_eth_floor
+            {
+                // Entire segment has spot_price <= lam -> max occurs at dy_max < u_max + 1.
+                let u_plus_1 = u256_checked_add(u_max, U256::ONE)?;
+                let pos = mul_div_up_fast(lam_wad, u_plus_1, wad_u256)?;
+                (pos, f_end_floor)
+            } else {
+                // Exact AM-GM upper bound on `lam*u - C_s^cont(u)` (valid for ALL u >= 0 in segment!).
+                let neg1_ceil = seg.amgm_const_ceil?;
+                let neg2_ceil = if self.is_down {
+                    // ceil((L * P_0 * lam_wad) / (WAD * 2^q))
+                    let l128 = lam_u128?;
+                    let num = u512_checked_mul_u128(seg.liq_times_sqrt_u512, l128)?;
+                    u512_ceil_div_u256(num, wad_shl_q)?
+                } else {
+                    // ceil((L * 2^q * lam_wad) / (WAD * P_0))
+                    let num = mul_u256_to_u512_fast(seg.liq_q, lam_wad);
+                    let den = mul_u256_to_u512_fast(wad_u256, seg.sqrt_start);
+                    u512_ceil_div_u256(num, den)?
+                };
+                let four_l_sq = seg.four_liq_sq_u256?;
+                let rad_num = mul_u256_to_u512_fast(four_l_sq, fd_lam);
+                let rad = u512_floor_div(rad_num, fc_wad)?.to_u256()?;
+                let pos_floor = rad.isqrt();
+                (u256_checked_add(neg1_ceil, neg2_ceil)?, pos_floor)
+            };
+
+            let total_add = u256_checked_add(lam_c0_ceil, seg_pos_ceil)?;
+            let total_sub = u256_checked_add(seg.cum_eth_in_before, seg_neg_floor)?;
+            if let Some(deficit) = u256_checked_sub(total_add, total_sub)
+                && u256_gt(deficit, max_deficit)
+            {
+                max_deficit = deficit;
+            }
+        }
+        Some(max_deficit)
+    }
+
+    /// Full `WalkResult` query via the precomputed prefix table (bit-for-bit identical to
+    /// `walk_cl_ticks_exact_out_reference` across fillable, exact-cap, and partial/unfilled inputs).
+    fn walk_exact_out(&self, reth_out_wei: U256) -> Result<WalkResult, ClDepthError> {
+        if reth_out_wei.is_zero() {
+            return Ok(WalkResult {
+                filled_reth_wei: U256::ZERO,
+                remaining_reth_wei: U256::ZERO,
+                eth_in_no_fee_wei: U256::ZERO,
+                eth_in_wei: U256::ZERO,
+                ticks_crossed: 0,
+                final_sqrt_price: self.init_sqrt_price,
+                final_tick_lo: self.exhausted_final_tick_lo,
+                final_tick_hi: self.exhausted_final_tick_hi,
+                ended_on_tick: Some(self.init_tick),
+            });
+        }
+        if reth_out_wei > self.total_max_reth_out {
+            if let Some(ref err) = self.terminal_error {
+                return Err(err.clone());
+            }
+            let remaining = reth_out_wei
+                .checked_sub(self.total_max_reth_out)
+                .ok_or(ClDepthError::Overflow("multitick_remaining"))?;
+            return Ok(WalkResult {
+                filled_reth_wei: self.total_max_reth_out,
+                remaining_reth_wei: remaining,
+                eth_in_no_fee_wei: self.exhausted_no_fee,
+                eth_in_wei: self.exhausted_eth_in,
+                ticks_crossed: self.exhausted_ticks_crossed,
+                final_sqrt_price: self.exhausted_sqrt_price,
+                final_tick_lo: self.exhausted_final_tick_lo,
+                final_tick_hi: self.exhausted_final_tick_hi,
+                ended_on_tick: self.exhausted_ended_on_tick,
+            });
+        }
+        let seg = self.locate_segment(reth_out_wei);
+        if reth_out_wei == seg.cum_reth_after
+            && let Some((total_no_fee, total_eth_in, next_p)) = seg.exact_cap
+        {
+            return Ok(WalkResult {
+                filled_reth_wei: reth_out_wei,
+                remaining_reth_wei: U256::ZERO,
+                eth_in_no_fee_wei: total_no_fee,
+                eth_in_wei: total_eth_in,
+                ticks_crossed: seg.ticks_crossed,
+                final_sqrt_price: next_p,
+                final_tick_lo: seg.final_tick_lo,
+                final_tick_hi: seg.final_tick_hi,
+                ended_on_tick: None,
+            });
+        }
+        let residual = reth_out_wei
+            .checked_sub(seg.cum_reth_before)
+            .ok_or(ClDepthError::Overflow("multitick_prefix_residual"))?;
+        let Some((next_p, step_no_fee)) =
+            eval_partial_segment(self.is_down, self.q_shift, self.q_sq_shift, seg, residual)?
+        else {
+            let filled = seg.cum_reth_before;
+            let remaining = reth_out_wei
+                .checked_sub(filled)
+                .ok_or(ClDepthError::Overflow("multitick_remaining"))?;
+            return Ok(WalkResult {
+                filled_reth_wei: filled,
+                remaining_reth_wei: remaining,
+                eth_in_no_fee_wei: if filled.is_zero() {
+                    U256::ZERO
+                } else {
+                    seg.cum_no_fee_before
+                },
+                eth_in_wei: if filled.is_zero() {
+                    U256::ZERO
+                } else {
+                    seg.cum_eth_in_before
+                },
+                ticks_crossed: seg.ticks_crossed,
+                final_sqrt_price: if filled.is_zero() {
+                    self.init_sqrt_price
+                } else {
+                    seg.sqrt_start
+                },
+                final_tick_lo: self.exhausted_final_tick_lo,
+                final_tick_hi: self.exhausted_final_tick_hi,
+                ended_on_tick: Some(self.init_tick),
+            });
+        };
+        let step_eth_in = self
+            .fee_div
+            .ceil_div(step_no_fee)
+            .ok_or(ClDepthError::Overflow("multitick_step_eth_in"))?;
+        let total_no_fee = seg
+            .cum_no_fee_before
+            .checked_add(step_no_fee)
+            .ok_or(ClDepthError::Overflow("multitick_total_no_fee"))?;
+        let total_eth_in = seg
+            .cum_eth_in_before
+            .checked_add(step_eth_in)
+            .ok_or(ClDepthError::Overflow("multitick_total_eth_in"))?;
+        Ok(WalkResult {
+            filled_reth_wei: reth_out_wei,
+            remaining_reth_wei: U256::ZERO,
+            eth_in_no_fee_wei: total_no_fee,
+            eth_in_wei: total_eth_in,
+            ticks_crossed: seg.ticks_crossed,
+            final_sqrt_price: next_p,
+            final_tick_lo: seg.final_tick_lo,
+            final_tick_hi: seg.final_tick_hi,
+            ended_on_tick: None,
+        })
+    }
+}
+
 type DirectionalBook = (Vec<DirectionalDelta>, Option<(i32, U256)>);
 type SubsetAllocation = (Vec<(usize, U256)>, U256);
+type PairMemoKey = (usize, usize, U256, U256, U256);
+type PairMemo = HashMap<PairMemoKey, (U256, U256)>;
 
 fn build_directional_deltas(
     tick_deltas: &[TickLiquidityDelta],
@@ -1139,7 +2711,10 @@ fn build_directional_deltas(
     Ok((directional, tail_target))
 }
 
-fn walk_cl_ticks_exact_out(
+/// Unmodified step-by-step reference walker retained for exhaustive differential tests
+/// proving 0-wei / exact `ticks_crossed` / exact `final_sqrt_price` parity of `TickPrefixTable`.
+#[cfg(test)]
+fn walk_cl_ticks_exact_out_reference(
     pool: &ParsedPool,
     reth_out_wei: U256,
     max_tick_steps: usize,
@@ -1522,25 +3097,22 @@ pub fn quote_cl_multitick_exact_out(
         if params.is_ekubo { 128 } else { 96 },
     )?;
 
-    let parsed = ParsedPool {
-        venue: params.venue.to_string(),
-        orientation: params.orientation,
-        protocol: resolved_protocol,
-        tick: params.tick,
-        tick_spacing: params.tick_spacing,
-        active_bound: bound,
+    let prefix = build_tick_prefix_table(
+        params.orientation,
+        params.tick,
+        bound,
         active_bound_sqrt,
-        liquidity: params.liquidity,
-        sqrt_price: params.sqrt_price,
-        fee_num: params.fee_num,
-        fee_denom: params.fee_denom,
-        is_ekubo: params.is_ekubo,
-        directional_deltas,
+        params.liquidity,
+        params.sqrt_price,
+        params.fee_num,
+        params.fee_denom,
+        params.is_ekubo,
+        &directional_deltas,
         tail_target,
         first_seg_cap,
-    };
-
-    let walk = walk_cl_ticks_exact_out(&parsed, params.reth_out_wei, params.max_tick_steps)?;
+        params.max_tick_steps,
+    );
+    let walk = prefix.walk_exact_out(params.reth_out_wei)?;
     let fully_filled = walk.remaining_reth_wei.is_zero();
     let final_tick = if let Some(ended) = walk.ended_on_tick {
         ended
@@ -1578,7 +3150,7 @@ pub fn quote_cl_multitick_exact_out(
     };
 
     Ok(ClMultiTickQuote {
-        venue: parsed.venue,
+        venue: params.venue.to_string(),
         orientation: params.orientation,
         protocol: resolved_protocol,
         reth_out_wei: params.reth_out_wei,
@@ -1602,6 +3174,7 @@ pub fn quote_cl_multitick_exact_out(
 fn parse_usable_pool(
     pool: &ClDepthPoolInput,
     tick_deltas: &[TickLiquidityDelta],
+    max_tick_steps: usize,
 ) -> Result<Option<ParsedPool>, ClDepthError> {
     // Always validate optional hex fields first so malformed hex fails closed even if unusable.
     let validated_pool_id = match pool.pool_id.as_deref() {
@@ -1855,6 +3428,21 @@ fn parse_usable_pool(
         first_target_sqrt,
         if is_ekubo { 128 } else { 96 },
     )?;
+    let prefix = build_tick_prefix_table(
+        orientation,
+        tick,
+        bound,
+        active_bound_sqrt,
+        liq,
+        sqrt_price,
+        fee_num,
+        fee_denom,
+        is_ekubo,
+        &directional_deltas,
+        tail_target,
+        first_seg_cap,
+        max_tick_steps,
+    );
 
     Ok(Some(ParsedPool {
         venue: pool.venue.clone(),
@@ -1862,16 +3450,22 @@ fn parse_usable_pool(
         protocol,
         tick,
         tick_spacing,
+        #[cfg(test)]
         active_bound: bound,
+        #[cfg(test)]
         active_bound_sqrt,
         liquidity: liq,
         sqrt_price,
         fee_num,
         fee_denom,
         is_ekubo,
+        #[cfg(test)]
         directional_deltas,
+        #[cfg(test)]
         tail_target,
+        #[cfg(test)]
         first_seg_cap,
+        prefix,
     }))
 }
 
@@ -1883,7 +3477,7 @@ pub fn quote_pool_multitick_exact_out(
     max_tick_steps: usize,
     exchange_rate_wad: Option<U256>,
 ) -> Result<Option<ClMultiTickQuote>, ClDepthError> {
-    let Some(parsed) = parse_usable_pool(pool, tick_deltas)? else {
+    let Some(parsed) = parse_usable_pool(pool, tick_deltas, max_tick_steps)? else {
         return Ok(None);
     };
     let quote = quote_cl_multitick_exact_out(ClMultiTickQuoteParams {
@@ -1908,220 +3502,230 @@ pub fn quote_pool_multitick_exact_out(
 // --------------------------------------------------------------------------- split optimizer
 
 struct VenueCostOracle<'a> {
+    pool_idx: usize,
     pool: &'a ParsedPool,
-    max_tick_steps: usize,
     can_fill_total: bool,
     full_eth_in_wei: U256,
     cap_reth_wei: U256,
-    cache: &'a mut HashMap<U256, (U256, usize)>,
 }
 
 impl<'a> VenueCostOracle<'a> {
     fn new(
+        pool_idx: usize,
         pool: &'a ParsedPool,
         total_reth_out_wei: U256,
-        max_tick_steps: usize,
-        cache: &'a mut HashMap<U256, (U256, usize)>,
     ) -> Result<Self, ClDepthError> {
-        if !pool.directional_deltas.is_empty()
-            && let Some(&(eth_in_wei, _ticks)) = cache.get(&total_reth_out_wei)
-        {
+        if let Some((full_eth_in_wei, _)) = pool.prefix.quote_cost_and_ticks(total_reth_out_wei)? {
             return Ok(Self {
+                pool_idx,
                 pool,
-                max_tick_steps,
                 can_fill_total: true,
-                full_eth_in_wei: eth_in_wei,
+                full_eth_in_wei,
                 cap_reth_wei: total_reth_out_wei,
-                cache,
             });
         }
-        let full_walk = walk_cl_ticks_exact_out(pool, total_reth_out_wei, max_tick_steps)?;
-        let cap_reth_wei = full_walk.filled_reth_wei;
-        let can_fill_total = full_walk.remaining_reth_wei.is_zero();
-        let full_eth_in_wei = full_walk.eth_in_wei;
-        if can_fill_total && !pool.directional_deltas.is_empty() {
-            cache.insert(
-                total_reth_out_wei,
-                (full_walk.eth_in_wei, full_walk.ticks_crossed),
-            );
-        }
         Ok(Self {
+            pool_idx,
             pool,
-            max_tick_steps,
-            can_fill_total,
-            full_eth_in_wei,
-            cap_reth_wei,
-            cache,
+            can_fill_total: false,
+            full_eth_in_wei: pool.prefix.exhausted_eth_in,
+            cap_reth_wei: pool.prefix.total_max_reth_out,
         })
     }
 
-    fn quote_cost_and_ticks(&mut self, reth_out_wei: U256) -> Result<(U256, usize), ClDepthError> {
-        if reth_out_wei.is_zero() {
-            return Ok((U256::ZERO, 0));
-        }
-        // Single-tick pools evaluate directly in O(1) without HashMap SipHash/rehash overhead.
-        if self.pool.directional_deltas.is_empty() {
-            let walk = walk_cl_ticks_exact_out(self.pool, reth_out_wei, self.max_tick_steps)?;
-            if !walk.remaining_reth_wei.is_zero() {
-                return Err(ClDepthError::InvalidInput(format!(
-                    "venue '{}' could not fill {} wei (cap={})",
-                    self.pool.venue, reth_out_wei, self.cap_reth_wei
-                )));
-            }
-            return Ok((walk.eth_in_wei, walk.ticks_crossed));
-        }
-        if let Some(&cached) = self.cache.get(&reth_out_wei) {
-            return Ok(cached);
-        }
-        let walk = walk_cl_ticks_exact_out(self.pool, reth_out_wei, self.max_tick_steps)?;
-        if !walk.remaining_reth_wei.is_zero() {
-            return Err(ClDepthError::InvalidInput(format!(
+    #[inline(always)]
+    fn quote_cost_and_ticks(&self, reth_out_wei: U256) -> Result<(U256, usize), ClDepthError> {
+        match self.pool.prefix.quote_cost_and_ticks(reth_out_wei)? {
+            Some(pair) => Ok(pair),
+            None => Err(ClDepthError::InvalidInput(format!(
                 "venue '{}' could not fill {} wei (cap={})",
                 self.pool.venue, reth_out_wei, self.cap_reth_wei
-            )));
+            ))),
         }
-        let pair = (walk.eth_in_wei, walk.ticks_crossed);
-        self.cache.insert(reth_out_wei, pair);
-        Ok(pair)
     }
 
-    fn cost_wei(&mut self, reth_out_wei: U256) -> Result<U256, ClDepthError> {
+    #[inline(always)]
+    fn cost_wei(&self, reth_out_wei: U256) -> Result<U256, ClDepthError> {
         Ok(self.quote_cost_and_ticks(reth_out_wei)?.0)
     }
 }
 
+#[inline(always)]
+fn eval_pair_point(
+    oracle_a: &VenueCostOracle<'_>,
+    oracle_b: &VenueCostOracle<'_>,
+    pair_total_wei: U256,
+    x: U256,
+    best_x: &mut U256,
+    best_cost: &mut U256,
+) -> Result<U256, ClDepthError> {
+    let other =
+        u256_checked_sub(pair_total_wei, x).ok_or(ClDepthError::Overflow("pair_eval_sub"))?;
+    let val = u256_checked_add(oracle_a.cost_wei(x)?, oracle_b.cost_wei(other)?)
+        .ok_or(ClDepthError::Overflow("pair_eval_cost"))?;
+    if u256_lt(val, *best_cost) || (val == *best_cost && u256_gt(x, *best_x)) {
+        *best_cost = val;
+        *best_x = x;
+    }
+    Ok(val)
+}
+
 fn optimize_pair_exact_integer(
-    oracle_a: &mut VenueCostOracle<'_>,
-    oracle_b: &mut VenueCostOracle<'_>,
+    oracle_a: &VenueCostOracle<'_>,
+    oracle_b: &VenueCostOracle<'_>,
     pair_total_wei: U256,
     lo: U256,
     hi: U256,
     grid_chunks: usize,
+    pair_memo: &mut PairMemo,
 ) -> Result<(U256, U256), ClDepthError> {
+    let span = u256_checked_sub(hi, lo).ok_or(ClDepthError::Overflow("pair_span"))?;
+    let memo_key = (oracle_a.pool_idx, oracle_b.pool_idx, pair_total_wei, lo, hi);
+    if u256_gt(span, TERNARY_BRUTE_THRESHOLD)
+        && let Some(&cached) = pair_memo.get(&memo_key)
+    {
+        return Ok(cached);
+    }
+
     let mut best_x = lo;
-    let lo_b = pair_total_wei
-        .checked_sub(lo)
-        .ok_or(ClDepthError::Overflow("pair_lo_sub"))?;
-    let lo_cost = oracle_a
-        .cost_wei(lo)?
-        .checked_add(oracle_b.cost_wei(lo_b)?)
+    let lo_b = u256_checked_sub(pair_total_wei, lo).ok_or(ClDepthError::Overflow("pair_lo_sub"))?;
+    let lo_cost = u256_checked_add(oracle_a.cost_wei(lo)?, oracle_b.cost_wei(lo_b)?)
         .ok_or(ClDepthError::Overflow("pair_lo_cost"))?;
     let mut best_cost = lo_cost;
     if lo == hi {
         return Ok((best_x, best_cost));
     }
 
-    let eval_pt = |oa: &mut VenueCostOracle<'_>,
-                   ob: &mut VenueCostOracle<'_>,
-                   x: U256,
-                   best_x: &mut U256,
-                   best_cost: &mut U256|
-     -> Result<U256, ClDepthError> {
-        let other = pair_total_wei
-            .checked_sub(x)
-            .ok_or(ClDepthError::Overflow("pair_eval_sub"))?;
-        let val = oa
-            .cost_wei(x)?
-            .checked_add(ob.cost_wei(other)?)
-            .ok_or(ClDepthError::Overflow("pair_eval_cost"))?;
-        if val < *best_cost || (val == *best_cost && x > *best_x) {
-            *best_cost = val;
-            *best_x = x;
-        }
-        Ok(val)
-    };
-
-    let span = hi
-        .checked_sub(lo)
-        .ok_or(ClDepthError::Overflow("pair_span"))?;
-    if span <= TERNARY_BRUTE_THRESHOLD {
-        let mut x = lo
-            .checked_add(U256::ONE)
-            .ok_or(ClDepthError::Overflow("pair_brute_start"))?;
+    if u256_le(span, TERNARY_BRUTE_THRESHOLD) {
+        let mut x =
+            u256_checked_add(lo, U256::ONE).ok_or(ClDepthError::Overflow("pair_brute_start"))?;
         loop {
-            eval_pt(oracle_a, oracle_b, x, &mut best_x, &mut best_cost)?;
+            eval_pair_point(
+                oracle_a,
+                oracle_b,
+                pair_total_wei,
+                x,
+                &mut best_x,
+                &mut best_cost,
+            )?;
             if x == hi {
                 break;
             }
-            x = x
-                .checked_add(U256::ONE)
-                .ok_or(ClDepthError::Overflow("pair_brute_step"))?;
+            x = u256_checked_add(x, U256::ONE).ok_or(ClDepthError::Overflow("pair_brute_step"))?;
         }
         return Ok((best_x, best_cost));
     }
 
-    // 1. Coarse grid scan across [lo, hi] (including both endpoints).
+    // 1. Coarse grid scan across [lo, hi] in a single zero-allocation streaming pass.
+    //    Tracks `left = grid_pts[first_best.saturating_sub(1)]` and
+    //    `right = grid_pts[(last_best + 1).min(last_idx)]` bit-for-bit identically to Vec scan.
     let chunks_u256 = U256::from_u64(grid_chunks as u64);
-    let steps_u64 = if chunks_u256 <= span {
+    let steps_u64 = if u256_le(chunks_u256, span) {
         grid_chunks as u64
     } else {
         span.to_u64()
             .ok_or(ClDepthError::Overflow("pair_grid_steps"))?
     };
     let steps_u256 = U256::from_u64(steps_u64);
-    let mut grid_pts = Vec::with_capacity((steps_u64 as usize) + 1);
-    grid_pts.push(lo);
-    for idx in 1..steps_u64 {
-        let offset = mul_div_down_fast(span, U256::from_u64(idx), steps_u256)
-            .ok_or(ClDepthError::Overflow("pair_grid_offset"))?;
-        let pt = lo
-            .checked_add(offset)
-            .ok_or(ClDepthError::Overflow("pair_grid_pt"))?;
-        if pt > *grid_pts.last().expect("grid_pts is non-empty") {
-            grid_pts.push(pt);
-        }
-    }
-    if hi > *grid_pts.last().expect("grid_pts is non-empty") {
-        grid_pts.push(hi);
-    }
+    let span_u128 = span.to_u128();
+    let steps_shift = steps_u64.leading_zeros();
+    let steps_d_norm = steps_u64 << steps_shift;
+    let steps_v_recip = reciprocal_2by1(steps_d_norm);
 
-    let mut grid_vals = Vec::with_capacity(grid_pts.len());
-    let mut min_val = U256::MAX;
-    for &pt in &grid_pts {
-        let val = if pt == lo {
-            lo_cost
+    let mut prev_pt = lo;
+    let mut min_val = lo_cost;
+    let mut left = lo;
+    let mut right = lo;
+    let mut need_right = true;
+
+    for idx in 1..=steps_u64 {
+        let pt = if idx == steps_u64 {
+            hi
         } else {
-            eval_pt(oracle_a, oracle_b, pt, &mut best_x, &mut best_cost)?
+            let offset = if let Some(s) = span_u128
+                && let Some(prod) = s.checked_mul(u128::from(idx))
+            {
+                let p_lo = prod as u64;
+                let p_hi = (prod >> 64) as u64;
+                if steps_shift == 0 {
+                    let (q1, r1) = if p_hi < steps_d_norm {
+                        (0, p_hi)
+                    } else {
+                        div2by1(0, p_hi, steps_d_norm, steps_v_recip)
+                    };
+                    let (q0, _) = div2by1(r1, p_lo, steps_d_norm, steps_v_recip);
+                    U256([q0, q1, 0, 0])
+                } else {
+                    let rs = 64 - steps_shift;
+                    let u2 = p_hi >> rs;
+                    let u1 = (p_hi << steps_shift) | (p_lo >> rs);
+                    let u0 = p_lo << steps_shift;
+                    let (q1, r1) = if u2 == 0 && u1 < steps_d_norm {
+                        (0, u1)
+                    } else {
+                        div2by1(u2, u1, steps_d_norm, steps_v_recip)
+                    };
+                    let (q0, _) = div2by1(r1, u0, steps_d_norm, steps_v_recip);
+                    U256([q0, q1, 0, 0])
+                }
+            } else {
+                mul_div_down_fast(span, U256::from_u64(idx), steps_u256)
+                    .ok_or(ClDepthError::Overflow("pair_grid_offset"))?
+            };
+            u256_checked_add(lo, offset).ok_or(ClDepthError::Overflow("pair_grid_pt"))?
         };
-        if val < min_val {
-            min_val = val;
+        if u256_le(pt, prev_pt) {
+            continue;
         }
-        grid_vals.push(val);
+        let val = eval_pair_point(
+            oracle_a,
+            oracle_b,
+            pair_total_wei,
+            pt,
+            &mut best_x,
+            &mut best_cost,
+        )?;
+        if u256_lt(val, min_val) {
+            min_val = val;
+            left = prev_pt;
+            right = pt;
+            need_right = true;
+        } else if val == min_val {
+            right = pt;
+            need_right = true;
+        } else if need_right {
+            right = pt;
+            need_right = false;
+        }
+        prev_pt = pt;
     }
-
-    let first_best = grid_vals
-        .iter()
-        .position(|&v| v == min_val)
-        .expect("grid_vals is non-empty");
-    let last_best = grid_vals
-        .iter()
-        .rposition(|&v| v == min_val)
-        .expect("grid_vals is non-empty");
-    let mut left = grid_pts[first_best.saturating_sub(1)];
-    let mut right = grid_pts[(last_best + 1).min(grid_pts.len() - 1)];
 
     // 2. Convex integer ternary search narrowing to <= TERNARY_BRUTE_THRESHOLD.
-    let three = U256::from_u64(3);
-    while right
-        .checked_sub(left)
-        .is_some_and(|d| d > TERNARY_BRUTE_THRESHOLD)
+    while let Some(diff) = u256_checked_sub(right, left)
+        && u256_gt(diff, TERNARY_BRUTE_THRESHOLD)
     {
-        let diff = right
-            .checked_sub(left)
-            .ok_or(ClDepthError::Overflow("ternary_diff"))?;
-        let (third, _) =
-            u256_div_rem_fast(diff, three).ok_or(ClDepthError::DivisionByZero("ternary_third"))?;
-        let m1 = left
-            .checked_add(third)
-            .ok_or(ClDepthError::Overflow("ternary_m1"))?;
-        let m2 = right
-            .checked_sub(third)
-            .ok_or(ClDepthError::Overflow("ternary_m2"))?;
-        let v1 = eval_pt(oracle_a, oracle_b, m1, &mut best_x, &mut best_cost)?;
-        let v2 = eval_pt(oracle_a, oracle_b, m2, &mut best_x, &mut best_cost)?;
-        if v1 < v2 {
+        let third = div_u256_by_3(diff);
+        let m1 = u256_checked_add(left, third).ok_or(ClDepthError::Overflow("ternary_m1"))?;
+        let m2 = u256_checked_sub(right, third).ok_or(ClDepthError::Overflow("ternary_m2"))?;
+        let v1 = eval_pair_point(
+            oracle_a,
+            oracle_b,
+            pair_total_wei,
+            m1,
+            &mut best_x,
+            &mut best_cost,
+        )?;
+        let v2 = eval_pair_point(
+            oracle_a,
+            oracle_b,
+            pair_total_wei,
+            m2,
+            &mut best_x,
+            &mut best_cost,
+        )?;
+        if u256_lt(v1, v2) {
             right = m2;
-        } else if v1 > v2 {
+        } else if u256_gt(v1, v2) {
             left = m1;
         } else {
             left = m1;
@@ -2132,16 +3736,23 @@ fn optimize_pair_exact_integer(
     // 3. Exact brute-force finish over the final narrow integer interval.
     let mut x = left;
     loop {
-        eval_pt(oracle_a, oracle_b, x, &mut best_x, &mut best_cost)?;
+        eval_pair_point(
+            oracle_a,
+            oracle_b,
+            pair_total_wei,
+            x,
+            &mut best_x,
+            &mut best_cost,
+        )?;
         if x == right {
             break;
         }
-        x = x
-            .checked_add(U256::ONE)
-            .ok_or(ClDepthError::Overflow("ternary_brute_step"))?;
+        x = u256_checked_add(x, U256::ONE).ok_or(ClDepthError::Overflow("ternary_brute_step"))?;
     }
 
-    Ok((best_x, best_cost))
+    let result = (best_x, best_cost);
+    pair_memo.insert(memo_key, result);
+    Ok(result)
 }
 
 fn sum_caps_u512(oracles: &[VenueCostOracle<'_>], indices: &[usize]) -> Result<U512, ClDepthError> {
@@ -2154,44 +3765,107 @@ fn sum_caps_u512(oracles: &[VenueCostOracle<'_>], indices: &[usize]) -> Result<U
     Ok(total)
 }
 
-fn optimize_subset_greedy_and_refine(
-    oracles: &mut [VenueCostOracle<'_>],
+/// Exact provable lower bound on `swap_cost + extra_leg_gas_wei` for ANY multi-leg split (>= 2 legs)
+/// on `subset`, using precomputed `lam_total_floor = floor(lam_wad * total / WAD)` and per-oracle
+/// `deficits[i] = dual_deficit_exact(oracles[i], lam_wad)`.
+#[inline]
+fn dual_subset_all_in_lb(
+    lam_total_floor: U256,
+    deficits: &[Option<U256>],
     subset: &[usize],
+    extra_leg_gas_wei: U256,
+) -> Option<U256> {
+    let mut sum_def = U256::ZERO;
+    for &idx in subset {
+        let d = deficits[idx]?;
+        sum_def = u256_checked_add(sum_def, d)?;
+    }
+    let swap_lb = u256_checked_sub(lam_total_floor, sum_def).unwrap_or(U256::ZERO);
+    u256_checked_add(swap_lb, extra_leg_gas_wei)
+}
+
+fn dual_subset_all_in_lb_at_lam(
+    oracles: &[VenueCostOracle<'_>],
+    subset: &[usize],
+    total_reth_out_wei: U256,
+    lam_wad: U256,
+    extra_leg_gas_wei: U256,
+) -> Option<U256> {
+    if lam_wad.is_zero() {
+        return None;
+    }
+    let lam_total_floor = mul_div_down_fast(lam_wad, total_reth_out_wei, U256::from_u128(WAD))?;
+    let mut sum_def = U256::ZERO;
+    for &idx in subset {
+        let d = oracles[idx]
+            .pool
+            .prefix
+            .dual_deficit_exact(oracles[idx].cap_reth_wei, lam_wad)?;
+        sum_def = u256_checked_add(sum_def, d)?;
+    }
+    let swap_lb = u256_checked_sub(lam_total_floor, sum_def).unwrap_or(U256::ZERO);
+    u256_checked_add(swap_lb, extra_leg_gas_wei)
+}
+
+struct GreedySubsetState {
+    subset: Vec<usize>,
+    alloc: Vec<U256>,
+    cur_costs: Vec<U256>,
+    greedy_all_in: U256,
+}
+
+fn greedy_subset_phase1(
+    oracles: &[VenueCostOracle<'_>],
+    subset: Vec<usize>,
     total_reth_out_wei: U256,
     grid_chunks: usize,
     extra_leg_gas_wei: U256,
-) -> Result<Option<SubsetAllocation>, ClDepthError> {
+) -> Result<Option<GreedySubsetState>, ClDepthError> {
     let k = subset.len();
-    if k < 2 || total_reth_out_wei < U256::from_u64(k as u64) {
+    if k < 2 || u256_lt(total_reth_out_wei, U256::from_u64(k as u64)) {
         return Ok(None);
     }
-    if sum_caps_u512(oracles, subset)? < total_reth_out_wei.to_u512() {
+    if sum_caps_u512(oracles, &subset)? < total_reth_out_wei.to_u512() {
         return Ok(None);
     }
 
-    // Phase 1: discrete marginal-cost chunk allocation.
+    // Phase 1: discrete marginal-cost chunk allocation (bit-for-bit identical to Python).
     let mut num_chunks = grid_chunks.max(k * 4);
     let num_chunks_u256 = U256::from_u64(num_chunks as u64);
-    if num_chunks_u256 > total_reth_out_wei {
+    if u256_gt(num_chunks_u256, total_reth_out_wei) {
         num_chunks = total_reth_out_wei
             .to_u64()
             .ok_or(ClDepthError::Overflow("num_chunks_u64"))? as usize;
     }
-    let (base_chunk, rem_u256) =
-        u256_div_rem_fast(total_reth_out_wei, U256::from_u64(num_chunks as u64))
-            .ok_or(ClDepthError::DivisionByZero("chunk_split"))?;
-    let rem = rem_u256
-        .to_u64()
-        .ok_or(ClDepthError::Overflow("chunk_rem"))? as usize;
+    let (base_chunk, rem) = if let Some(tot128) = total_reth_out_wei.to_u128() {
+        let nc = num_chunks as u128;
+        (U256::from_u128(tot128 / nc), (tot128 % nc) as usize)
+    } else {
+        let (bc, rem_u256) =
+            u256_div_rem_fast(total_reth_out_wei, U256::from_u64(num_chunks as u64))
+                .ok_or(ClDepthError::DivisionByZero("chunk_split"))?;
+        let r = rem_u256
+            .to_u64()
+            .ok_or(ClDepthError::Overflow("chunk_rem"))? as usize;
+        (bc, r)
+    };
 
     let mut alloc = vec![U256::ZERO; k];
     let mut cur_costs = vec![U256::ZERO; k];
+    let mut cached_step_stack = [(U256::ZERO, U256::ZERO, U256::ZERO, U256::ZERO); 8];
+    let mut cached_step_heap: Vec<(U256, U256, U256, U256)>;
+    let cached_step: &mut [(U256, U256, U256, U256)] = if k <= 8 {
+        &mut cached_step_stack[..k]
+    } else {
+        cached_step_heap = vec![(U256::ZERO, U256::ZERO, U256::ZERO, U256::ZERO); k];
+        cached_step_heap.as_mut_slice()
+    };
+
     let wad_u256 = U256::from_u128(WAD);
 
     for chunk_idx in 0..num_chunks {
         let mut chunk_rem = if chunk_idx < rem {
-            base_chunk
-                .checked_add(U256::ONE)
+            u256_checked_add(base_chunk, U256::ONE)
                 .ok_or(ClDepthError::Overflow("chunk_rem_inc"))?
         } else {
             base_chunk
@@ -2203,29 +3877,37 @@ fn optimize_subset_greedy_and_refine(
             let mut best_new_cost = U256::ZERO;
 
             for (pos, &o_idx) in subset.iter().enumerate() {
-                let headroom = oracles[o_idx]
-                    .cap_reth_wei
-                    .checked_sub(alloc[pos])
-                    .unwrap_or(U256::ZERO);
+                let headroom =
+                    u256_checked_sub(oracles[o_idx].cap_reth_wei, alloc[pos]).unwrap_or(U256::ZERO);
                 if headroom.is_zero() {
                     continue;
                 }
-                let step = chunk_rem.min(headroom);
-                let next_alloc = alloc[pos]
-                    .checked_add(step)
-                    .ok_or(ClDepthError::Overflow("greedy_next_alloc"))?;
-                let new_cost = oracles[o_idx].cost_wei(next_alloc)?;
-                let delta_cost = new_cost
-                    .checked_sub(cur_costs[pos])
-                    .ok_or(ClDepthError::Overflow("greedy_delta_cost"))?;
-                let marginal_wad = mul_div_up_fast(delta_cost, wad_u256, step)
-                    .ok_or(ClDepthError::Overflow("greedy_marginal_wad"))?;
+                let step = if u256_lt(chunk_rem, headroom) {
+                    chunk_rem
+                } else {
+                    headroom
+                };
+                let (new_cost, marginal_wad) = if cached_step[pos].0 == alloc[pos]
+                    && cached_step[pos].1 == step
+                    && !cached_step[pos].1.is_zero()
+                {
+                    (cached_step[pos].2, cached_step[pos].3)
+                } else {
+                    let next_alloc = u256_checked_add(alloc[pos], step)
+                        .ok_or(ClDepthError::Overflow("greedy_next_alloc"))?;
+                    let nc = oracles[o_idx].cost_wei(next_alloc)?;
+                    let delta_cost = u256_checked_sub(nc, cur_costs[pos])
+                        .ok_or(ClDepthError::Overflow("greedy_delta_cost"))?;
+                    let mw = mul_div_up_fast(delta_cost, wad_u256, step)
+                        .ok_or(ClDepthError::Overflow("greedy_marginal_wad"))?;
+                    cached_step[pos] = (alloc[pos], step, nc, mw);
+                    (nc, mw)
+                };
 
-                let is_better = marginal_wad < best_marginal_wad
+                // `oracles` is strictly sorted ascending by venue name, so index order == venue order.
+                let is_better = u256_lt(marginal_wad, best_marginal_wad)
                     || (marginal_wad == best_marginal_wad
-                        && best_i.is_some_and(|bi| {
-                            oracles[o_idx].pool.venue < oracles[subset[bi]].pool.venue
-                        }));
+                        && best_i.is_some_and(|bi| o_idx < subset[bi]));
                 if is_better {
                     best_marginal_wad = marginal_wad;
                     best_i = Some(pos);
@@ -2237,40 +3919,73 @@ fn optimize_subset_greedy_and_refine(
             let Some(chosen) = best_i else {
                 return Ok(None);
             };
-            alloc[chosen] = alloc[chosen]
-                .checked_add(best_step)
+            alloc[chosen] = u256_checked_add(alloc[chosen], best_step)
                 .ok_or(ClDepthError::Overflow("greedy_alloc_add"))?;
             cur_costs[chosen] = best_new_cost;
-            chunk_rem = chunk_rem
-                .checked_sub(best_step)
+            cached_step[chosen].1 = U256::ZERO;
+            chunk_rem = u256_checked_sub(chunk_rem, best_step)
                 .ok_or(ClDepthError::Overflow("greedy_chunk_sub"))?;
         }
     }
 
+    let mut swap_cost = U256::ZERO;
+    let mut active_cnt: u64 = 0;
+    for pos in 0..k {
+        if !alloc[pos].is_zero() {
+            active_cnt += 1;
+            swap_cost = u256_checked_add(swap_cost, cur_costs[pos])
+                .ok_or(ClDepthError::Overflow("greedy_swap_cost"))?;
+        }
+    }
+    let extra = extra_leg_gas_wei
+        .checked_mul(U256::from_u64(active_cnt.saturating_sub(1)))
+        .ok_or(ClDepthError::Overflow("greedy_extra_gas"))?;
+    let greedy_all_in =
+        u256_checked_add(swap_cost, extra).ok_or(ClDepthError::Overflow("greedy_all_in"))?;
+
+    Ok(Some(GreedySubsetState {
+        subset,
+        alloc,
+        cur_costs,
+        greedy_all_in,
+    }))
+}
+
+fn refine_subset_phase2(
+    oracles: &[VenueCostOracle<'_>],
+    mut state: GreedySubsetState,
+    grid_chunks: usize,
+    extra_leg_gas_wei: U256,
+    pair_memo: &mut PairMemo,
+) -> Result<Option<SubsetAllocation>, ClDepthError> {
+    let k = state.subset.len();
     // Phase 2: pairwise exact integer coordinate-descent refinement (strictly convex polish).
     for _ in 0..3 {
         let mut improved = false;
         for i in 0..k {
             for j in (i + 1)..k {
-                let pair_total = alloc[i]
-                    .checked_add(alloc[j])
+                let pair_total = u256_checked_add(state.alloc[i], state.alloc[j])
                     .ok_or(ClDepthError::Overflow("refine_pair_total"))?;
                 if pair_total.is_zero() {
                     continue;
                 }
-                let idx_i = subset[i];
-                let idx_j = subset[j];
+                let idx_i = state.subset[i];
+                let idx_j = state.subset[j];
                 let cap_i = oracles[idx_i].cap_reth_wei;
                 let cap_j = oracles[idx_j].cap_reth_wei;
-                let lo = pair_total.checked_sub(cap_j).unwrap_or(U256::ZERO);
-                let hi = cap_i.min(pair_total);
-                if lo >= hi {
+                let lo = u256_checked_sub(pair_total, cap_j).unwrap_or(U256::ZERO);
+                let hi = if u256_lt(cap_i, pair_total) {
+                    cap_i
+                } else {
+                    pair_total
+                };
+                if !u256_lt(lo, hi) {
                     continue;
                 }
-                let old_pair_cost = cur_costs[i]
-                    .checked_add(cur_costs[j])
+                let old_pair_cost = u256_checked_add(state.cur_costs[i], state.cur_costs[j])
                     .ok_or(ClDepthError::Overflow("refine_old_cost"))?;
-                let (oracle_i, oracle_j) = borrow_two_mut(oracles, idx_i, idx_j);
+                let oracle_i = &oracles[idx_i];
+                let oracle_j = &oracles[idx_j];
                 let (new_x, new_pair_cost) = optimize_pair_exact_integer(
                     oracle_i,
                     oracle_j,
@@ -2278,14 +3993,14 @@ fn optimize_subset_greedy_and_refine(
                     lo,
                     hi,
                     grid_chunks,
+                    pair_memo,
                 )?;
-                if new_pair_cost < old_pair_cost {
-                    alloc[i] = new_x;
-                    alloc[j] = pair_total
-                        .checked_sub(new_x)
+                if u256_lt(new_pair_cost, old_pair_cost) {
+                    state.alloc[i] = new_x;
+                    state.alloc[j] = u256_checked_sub(pair_total, new_x)
                         .ok_or(ClDepthError::Overflow("refine_new_j"))?;
-                    cur_costs[i] = oracle_i.cost_wei(alloc[i])?;
-                    cur_costs[j] = oracle_j.cost_wei(alloc[j])?;
+                    state.cur_costs[i] = oracle_i.cost_wei(state.alloc[i])?;
+                    state.cur_costs[j] = oracle_j.cost_wei(state.alloc[j])?;
                     improved = true;
                 }
             }
@@ -2297,11 +4012,10 @@ fn optimize_subset_greedy_and_refine(
 
     let mut active = Vec::with_capacity(k);
     let mut swap_cost = U256::ZERO;
-    for (pos, &o_idx) in subset.iter().enumerate() {
-        if !alloc[pos].is_zero() {
-            active.push((o_idx, alloc[pos]));
-            swap_cost = swap_cost
-                .checked_add(cur_costs[pos])
+    for (pos, &o_idx) in state.subset.iter().enumerate() {
+        if !state.alloc[pos].is_zero() {
+            active.push((o_idx, state.alloc[pos]));
+            swap_cost = u256_checked_add(swap_cost, state.cur_costs[pos])
                 .ok_or(ClDepthError::Overflow("subset_swap_cost"))?;
         }
     }
@@ -2312,22 +4026,19 @@ fn optimize_subset_greedy_and_refine(
     let gas_cost = extra_legs
         .checked_mul(extra_leg_gas_wei)
         .ok_or(ClDepthError::Overflow("subset_extra_gas"))?;
-    let all_in_cost = swap_cost
-        .checked_add(gas_cost)
+    let all_in_cost = u256_checked_add(swap_cost, gas_cost)
         .ok_or(ClDepthError::Overflow("subset_all_in_cost"))?;
     Ok(Some((active, all_in_cost)))
 }
 
 fn build_legs_from_allocations(
-    oracles: &mut [VenueCostOracle<'_>],
+    oracles: &[VenueCostOracle<'_>],
     allocations: &[(usize, U256)],
     extra_leg_gas_wei: U256,
 ) -> Result<Vec<VenueSplitLeg>, ClDepthError> {
     let mut ordered = allocations.to_vec();
-    ordered.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| oracles[a.0].pool.venue.cmp(&oracles[b.0].pool.venue))
-    });
+    // `oracles` is strictly sorted ascending by venue name, so index order == venue order.
+    ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let wad_u256 = U256::from_u128(WAD);
     let mut legs = Vec::with_capacity(ordered.len());
     for (idx, &(o_idx, reth_out)) in ordered.iter().enumerate() {
@@ -2355,12 +4066,14 @@ fn build_legs_from_allocations(
 struct SplitCandidateKey {
     all_in_cost: U256,
     num_legs: usize,
-    venues: Vec<String>,
+    /// Oracle indices in sorted-leg order (strictly isomorphic to lexicographic venue names).
+    venue_indices: Vec<usize>,
 }
 
 fn prepare_parsed_pools(
     pools: &[ClDepthPoolInput],
     tick_deltas_by_venue: Option<&BTreeMap<String, Vec<TickLiquidityDelta>>>,
+    max_tick_steps: usize,
 ) -> Result<Vec<ParsedPool>, ClDepthError> {
     // Validate global tick bounds on all entries in tick_deltas_by_venue (matching Python's
     // TickLiquidityDelta.__post_init__ even for venues not present or not usable in pools).
@@ -2384,7 +4097,7 @@ fn prepare_parsed_pools(
             .and_then(|map| map.get(&pool.venue))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let Some(parsed) = parse_usable_pool(pool, deltas)? else {
+        let Some(parsed) = parse_usable_pool(pool, deltas, max_tick_steps)? else {
             continue;
         };
         if !seen_venues.insert(parsed.venue.clone()) {
@@ -2403,17 +4116,16 @@ fn prepare_parsed_pools(
 #[allow(clippy::too_many_arguments)]
 fn optimize_multivenue_split_from_parsed(
     parsed_pools: &[ParsedPool],
-    shared_caches: &mut [HashMap<U256, (U256, usize)>],
+    pair_memo: &mut PairMemo,
     total_reth_out_wei: U256,
     exchange_rate_wad: U256,
     extra_leg_gas_wei: U256,
     max_legs: usize,
     grid_chunks: usize,
-    max_tick_steps: usize,
 ) -> Result<MultiVenueSplitPlan, ClDepthError> {
     let mut oracles = Vec::with_capacity(parsed_pools.len());
-    for (parsed, cache) in parsed_pools.iter().zip(shared_caches.iter_mut()) {
-        let oracle = VenueCostOracle::new(parsed, total_reth_out_wei, max_tick_steps, cache)?;
+    for (pool_idx, parsed) in parsed_pools.iter().enumerate() {
+        let oracle = VenueCostOracle::new(pool_idx, parsed, total_reth_out_wei)?;
         if !oracle.cap_reth_wei.is_zero() {
             oracles.push(oracle);
         }
@@ -2440,6 +4152,7 @@ fn optimize_multivenue_split_from_parsed(
     }
 
     // 1. Every feasible single-venue candidate.
+    // `oracles` is strictly sorted ascending by venue name, so index order == venue order.
     let best_single_idx = (0..oracles.len())
         .filter(|&i| oracles[i].can_fill_total)
         .min_by(|&ia, &ib| {
@@ -2448,49 +4161,78 @@ fn optimize_multivenue_split_from_parsed(
             a.full_eth_in_wei
                 .cmp(&b.full_eth_in_wei)
                 .then_with(|| b.cap_reth_wei.cmp(&a.cap_reth_wei))
-                .then_with(|| a.pool.venue.cmp(&b.pool.venue))
+                .then_with(|| ia.cmp(&ib))
         });
     let best_single_cost = best_single_idx.map(|idx| oracles[idx].full_eth_in_wei);
 
-    // Track best multi-leg split candidate: (all_in_cost, num_legs, venue_names, allocations).
+    // Track best multi-leg split candidate with zero String clones inside inner loops.
     let mut best_split_key: Option<SplitCandidateKey> = None;
     let mut best_split_allocs: Option<Vec<(usize, U256)>> = None;
 
-    let mut consider_split =
-        |oracles_ref: &[VenueCostOracle<'_>], allocs: Vec<(usize, U256)>, all_in_cost: U256| {
-            let mut ordered = allocs;
-            ordered.sort_by(|a, b| {
-                b.1.cmp(&a.1).then_with(|| {
-                    oracles_ref[a.0]
-                        .pool
-                        .venue
-                        .cmp(&oracles_ref[b.0].pool.venue)
-                })
-            });
-            let key = SplitCandidateKey {
-                all_in_cost,
-                num_legs: ordered.len(),
-                venues: ordered
-                    .iter()
-                    .map(|&(idx, _)| oracles_ref[idx].pool.venue.clone())
-                    .collect(),
-            };
-            if best_split_key
-                .as_ref()
-                .is_none_or(|existing| key < *existing)
-            {
-                best_split_key = Some(key);
-                best_split_allocs = Some(ordered);
-            }
-        };
+    // Exact sound cutoff: any multi-leg candidate with provable `all_in_lb > cutoff` cannot win.
+    let compute_cutoff = |split_key: &Option<SplitCandidateKey>| -> Option<U256> {
+        let single_max_win = best_single_cost.and_then(|sc| u256_checked_sub(sc, U256::ONE));
+        match (single_max_win, split_key.as_ref().map(|k| k.all_in_cost)) {
+            (Some(s), Some(sp)) => Some(if u256_lt(s, sp) { s } else { sp }),
+            (Some(s), None) => Some(s),
+            (None, Some(sp)) => Some(sp),
+            (None, None) => None,
+        }
+    };
 
-    // 2. Every feasible 2-venue split via exact convex integer search.
+    let consider_split = |best_split_key: &mut Option<SplitCandidateKey>,
+                          best_split_allocs: &mut Option<Vec<(usize, U256)>>,
+                          allocs: &[(usize, U256)],
+                          all_in_cost: U256| {
+        if let Some(existing) = best_split_key.as_ref()
+            && (u256_gt(all_in_cost, existing.all_in_cost)
+                || (all_in_cost == existing.all_in_cost && allocs.len() > existing.num_legs))
+        {
+            return;
+        }
+        let mut ordered = allocs.to_vec();
+        ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let key = SplitCandidateKey {
+            all_in_cost,
+            num_legs: ordered.len(),
+            venue_indices: ordered.iter().map(|&(idx, _)| idx).collect(),
+        };
+        if best_split_key
+            .as_ref()
+            .is_none_or(|existing| key < *existing)
+        {
+            *best_split_key = Some(key);
+            *best_split_allocs = Some(ordered);
+        }
+    };
+
+    let wad_u256 = U256::from_u128(WAD);
+    let mut best_2leg_ref_lam: Option<U256> = best_single_idx.and_then(|idx| {
+        oracles[idx]
+            .pool
+            .prefix
+            .spot_price_at_reth_wad(total_reth_out_wei)
+    });
+
+    // Precompute O(1) AM-GM dual deficits at the best-single spot price to prune dominated 2-leg pairs.
+    let single_dual_precomp: Option<(U256, Vec<Option<U256>>)> =
+        best_2leg_ref_lam.and_then(|lam| {
+            let lam_total_floor = mul_div_down_fast(lam, total_reth_out_wei, wad_u256)?;
+            let defs = oracles
+                .iter()
+                .map(|o| o.pool.prefix.dual_deficit_exact(o.cap_reth_wei, lam))
+                .collect();
+            Some((lam_total_floor, defs))
+        });
+
+    // 2. Every feasible 2-venue split via exact convex integer search (with exact AM-GM pruning).
     let two = U256::from_u64(2);
     if max_legs >= 2 && oracles.len() >= 2 && total_reth_out_wei >= two {
         let out_minus_one = total_reth_out_wei
             .checked_sub(U256::ONE)
             .ok_or(ClDepthError::Overflow("pair_out_minus_one"))?;
         let n = oracles.len();
+        let mut best_2leg_cost: Option<U256> = None;
         for i in 0..n {
             for j in (i + 1)..n {
                 let cap_a = oracles[i].cap_reth_wei;
@@ -2510,14 +4252,23 @@ fn optimize_multivenue_split_from_parsed(
                 if lo > hi {
                     continue;
                 }
-                let (oracle_a, oracle_b) = borrow_two_mut(&mut oracles, i, j);
+                if let (Some(cut), Some((lam_tot, defs))) = (
+                    compute_cutoff(&best_split_key),
+                    single_dual_precomp.as_ref(),
+                ) && let Some(lb) =
+                    dual_subset_all_in_lb(*lam_tot, defs, &[i, j], extra_leg_gas_wei)
+                    && u256_gt(lb, cut)
+                {
+                    continue;
+                }
                 let (best_x, swap_cost) = optimize_pair_exact_integer(
-                    oracle_a,
-                    oracle_b,
+                    &oracles[i],
+                    &oracles[j],
                     total_reth_out_wei,
                     lo,
                     hi,
                     grid_chunks,
+                    pair_memo,
                 )?;
                 let other_x = total_reth_out_wei
                     .checked_sub(best_x)
@@ -2525,12 +4276,24 @@ fn optimize_multivenue_split_from_parsed(
                 let all_in_cost = swap_cost
                     .checked_add(extra_leg_gas_wei)
                     .ok_or(ClDepthError::Overflow("pair_all_in_cost"))?;
-                consider_split(&oracles, vec![(i, best_x), (j, other_x)], all_in_cost);
+                if best_2leg_cost.is_none_or(|c| u256_lt(all_in_cost, c)) {
+                    best_2leg_cost = Some(all_in_cost);
+                    if let Some(lam) = oracles[i].pool.prefix.spot_price_at_reth_wad(best_x) {
+                        best_2leg_ref_lam = Some(lam);
+                    }
+                }
+                consider_split(
+                    &mut best_split_key,
+                    &mut best_split_allocs,
+                    &[(i, best_x), (j, other_x)],
+                    all_in_cost,
+                );
             }
         }
     }
 
-    // 3. Up to max_legs >= 3 via discrete marginal-cost allocation + pairwise refinement.
+    // 3. Up to max_legs >= 3 via discrete marginal-cost allocation + pairwise refinement
+    //    with 100% mathematically sound AM-GM Lagrangian dual pruning.
     if max_legs >= 3 && oracles.len() >= 3 {
         let n = oracles.len();
         let mut cap_sorted: Vec<usize> = (0..n).collect();
@@ -2538,8 +4301,19 @@ fn optimize_multivenue_split_from_parsed(
             oracles[ib]
                 .cap_reth_wei
                 .cmp(&oracles[ia].cap_reth_wei)
-                .then_with(|| oracles[ia].pool.venue.cmp(&oracles[ib].pool.venue))
+                .then_with(|| ia.cmp(&ib))
         });
+
+        // Precompute O(1) AM-GM dual deficits at `best_2leg_ref_lam` ONCE per pool for all subsets!
+        let ref_dual_precomp: Option<(U256, Vec<Option<U256>>)> =
+            best_2leg_ref_lam.and_then(|lam| {
+                let lam_total_floor = mul_div_down_fast(lam, total_reth_out_wei, wad_u256)?;
+                let defs = oracles
+                    .iter()
+                    .map(|o| o.pool.prefix.dual_deficit_exact(o.cap_reth_wei, lam))
+                    .collect();
+                Some((lam_total_floor, defs))
+            });
 
         let max_k = max_legs.min(n);
         let mut marginal_sorted_cache: Option<Vec<usize>> = None;
@@ -2558,7 +4332,7 @@ fn optimize_multivenue_split_from_parsed(
                     Some(cached) => cached.clone(),
                     None => {
                         let mut costs_one = Vec::with_capacity(n);
-                        for oracle in &mut oracles {
+                        for oracle in &oracles {
                             costs_one.push(oracle.cost_wei(U256::ONE)?);
                         }
                         let mut sorted: Vec<usize> = (0..n).collect();
@@ -2568,7 +4342,7 @@ fn optimize_multivenue_split_from_parsed(
                                 .then_with(|| {
                                     oracles[ib].cap_reth_wei.cmp(&oracles[ia].cap_reth_wei)
                                 })
-                                .then_with(|| oracles[ia].pool.venue.cmp(&oracles[ib].pool.venue))
+                                .then_with(|| ia.cmp(&ib))
                         });
                         marginal_sorted_cache = Some(sorted.clone());
                         sorted
@@ -2588,18 +4362,84 @@ fn optimize_multivenue_split_from_parsed(
                 generate_combinations(&shortlist, k)
             };
 
+            let mut survivors = Vec::with_capacity(subsets.len());
             for subset in subsets {
                 if sum_caps_u512(&oracles, &subset)? < total_reth_out_wei.to_u512() {
                     continue;
                 }
-                if let Some((active, all_in)) = optimize_subset_greedy_and_refine(
-                    &mut oracles,
-                    &subset,
+                // O(1) pre-greedy sound dual pruning!
+                if let (Some(cut), Some((lam_tot, defs))) =
+                    (compute_cutoff(&best_split_key), ref_dual_precomp.as_ref())
+                    && let Some(lb0) =
+                        dual_subset_all_in_lb(*lam_tot, defs, &subset, extra_leg_gas_wei)
+                    && u256_gt(lb0, cut)
+                {
+                    continue;
+                }
+                if let Some(greedy_state) = greedy_subset_phase1(
+                    &oracles,
+                    subset,
                     total_reth_out_wei,
                     grid_chunks,
                     extra_leg_gas_wei,
                 )? {
-                    consider_split(&oracles, active, all_in);
+                    survivors.push(greedy_state);
+                }
+            }
+
+            // Evaluate most promising subsets FIRST so `best_split_key` tightens `cutoff` immediately!
+            // Tie-breaking in `consider_split` is a total order independent of evaluation order.
+            survivors.sort_by_key(|a| a.greedy_all_in);
+
+            for state in survivors {
+                // Re-check O(1) ref-lambda dual bound against updated cutoff.
+                if let (Some(cut), Some((lam_tot, defs))) =
+                    (compute_cutoff(&best_split_key), ref_dual_precomp.as_ref())
+                    && let Some(lb0) =
+                        dual_subset_all_in_lb(*lam_tot, defs, &state.subset, extra_leg_gas_wei)
+                    && u256_gt(lb0, cut)
+                {
+                    continue;
+                }
+                // Check subset's own greedy-midpoint dual bound before running expensive Phase 2!
+                if let Some(cut) = compute_cutoff(&best_split_key) {
+                    let mut spot_sum = U512::ZERO;
+                    let mut spot_cnt: u64 = 0;
+                    for (pos, &o_idx) in state.subset.iter().enumerate() {
+                        if !state.alloc[pos].is_zero()
+                            && let Some(sp) = oracles[o_idx]
+                                .pool
+                                .prefix
+                                .spot_price_at_reth_wad(state.alloc[pos])
+                            && let Some(next_sum) = spot_sum.checked_add(sp.to_u512())
+                        {
+                            spot_sum = next_sum;
+                            spot_cnt += 1;
+                        }
+                    }
+                    if spot_cnt > 0
+                        && let Some(lam_sub) = u512_floor_div(spot_sum, U512::from_u64(spot_cnt))
+                            .and_then(|v| v.to_u256())
+                        && let Some(lb1) = dual_subset_all_in_lb_at_lam(
+                            &oracles,
+                            &state.subset,
+                            total_reth_out_wei,
+                            lam_sub,
+                            extra_leg_gas_wei,
+                        )
+                        && u256_gt(lb1, cut)
+                    {
+                        continue;
+                    }
+                }
+                if let Some((active, all_in)) = refine_subset_phase2(
+                    &oracles,
+                    state,
+                    grid_chunks,
+                    extra_leg_gas_wei,
+                    pair_memo,
+                )? {
+                    consider_split(&mut best_split_key, &mut best_split_allocs, &active, all_in);
                 }
             }
         }
@@ -2607,13 +4447,12 @@ fn optimize_multivenue_split_from_parsed(
 
     // 4. Enforce hard economic invariant: split ONLY if strictly cheaper after extra gas,
     //    OR if no single venue can fill total_reth_out_wei while a split CAN fill 100%.
-    let wad_u256 = U256::from_u128(WAD);
     if let (Some(single_idx), Some(single_cost)) = (best_single_idx, best_single_cost) {
         let single_venue = oracles[single_idx].pool.venue.clone();
         if let (Some(split_key), Some(split_allocs)) = (best_split_key, best_split_allocs)
             && split_key.all_in_cost < single_cost
         {
-            let legs = build_legs_from_allocations(&mut oracles, &split_allocs, extra_leg_gas_wei)?;
+            let legs = build_legs_from_allocations(&oracles, &split_allocs, extra_leg_gas_wei)?;
             let mut total_eth_in = U256::ZERO;
             let mut total_extra_gas = U256::ZERO;
             for leg in &legs {
@@ -2653,7 +4492,7 @@ fn optimize_multivenue_split_from_parsed(
         }
 
         let legs = build_legs_from_allocations(
-            &mut oracles,
+            &oracles,
             &[(single_idx, total_reth_out_wei)],
             extra_leg_gas_wei,
         )?;
@@ -2680,7 +4519,7 @@ fn optimize_multivenue_split_from_parsed(
     }
 
     if let Some(split_allocs) = best_split_allocs {
-        let legs = build_legs_from_allocations(&mut oracles, &split_allocs, extra_leg_gas_wei)?;
+        let legs = build_legs_from_allocations(&oracles, &split_allocs, extra_leg_gas_wei)?;
         let mut total_eth_in = U256::ZERO;
         let mut total_extra_gas = U256::ZERO;
         for leg in &legs {
@@ -2769,27 +4608,28 @@ pub fn optimize_multivenue_split_exact_out(
         .incremental_leg_gas
         .checked_mul(options.base_fee_wei)
         .ok_or(ClDepthError::Overflow("extra_leg_gas_wei"))?;
-    let parsed_pools = prepare_parsed_pools(pools, options.tick_deltas_by_venue)?;
-    let mut caches = vec![HashMap::new(); parsed_pools.len()];
+    let parsed_pools =
+        prepare_parsed_pools(pools, options.tick_deltas_by_venue, options.max_tick_steps)?;
+    let mut pair_memo = PairMemo::with_capacity(64);
 
     optimize_multivenue_split_from_parsed(
         &parsed_pools,
-        &mut caches,
+        &mut pair_memo,
         total_reth_out_wei,
         exchange_rate_wad,
         extra_leg_gas_wei,
         options.max_legs,
         options.grid_chunks,
-        options.max_tick_steps,
     )
 }
 
 /// Single-parse batched multi-size split ladder optimizer.
 ///
-/// Pre-parses and validates all pools and multi-tick schedules ONCE, shares pure per-venue
-/// exact-out walk caches across sizes, and solves up to `MAX_SPLIT_LADDER_PROBE_SIZES` (`32`)
-/// probe sizes with 0-wei / 0-bps bit-for-bit parity against `optimize_multivenue_split_exact_out`
-/// and Python `cl_multitick_router.build_multivenue_split_ladder`.
+/// Pre-parses and validates all pools and multi-tick schedules ONCE, builds per-venue
+/// `TickPrefixTable` schedules ONCE for O(1)/O(log T) exact-out lookups across all probe sizes,
+/// and solves up to `MAX_SPLIT_LADDER_PROBE_SIZES` (`32`) probe sizes with 0-wei / 0-bps
+/// bit-for-bit parity against `optimize_multivenue_split_exact_out` and Python
+/// `cl_multitick_router.build_multivenue_split_ladder`.
 pub fn optimize_cl_split_ladder(
     request: &ClSplitLadderRequest,
 ) -> Result<ClSplitLadderResponse, ClDepthError> {
@@ -2831,20 +4671,23 @@ pub fn optimize_cl_split_ladder(
         .incremental_leg_gas
         .checked_mul(request.base_fee_wei)
         .ok_or(ClDepthError::Overflow("extra_leg_gas_wei"))?;
-    let parsed_pools = prepare_parsed_pools(&request.pools, request.tick_deltas_by_venue.as_ref())?;
-    let mut shared_caches = vec![HashMap::new(); parsed_pools.len()];
+    let parsed_pools = prepare_parsed_pools(
+        &request.pools,
+        request.tick_deltas_by_venue.as_ref(),
+        request.max_tick_steps,
+    )?;
+    let mut pair_memo = PairMemo::with_capacity(256);
 
     let mut ladder = Vec::with_capacity(request.probe_sizes_reth_wei.len());
     for &size in &request.probe_sizes_reth_wei {
         ladder.push(optimize_multivenue_split_from_parsed(
             &parsed_pools,
-            &mut shared_caches,
+            &mut pair_memo,
             size,
             request.exchange_rate_wad,
             extra_leg_gas_wei,
             request.max_legs,
             request.grid_chunks,
-            request.max_tick_steps,
         )?);
     }
 
@@ -3673,5 +5516,478 @@ mod tests {
             tick_deltas_by_venue: None,
         };
         assert!(optimize_cl_split_ladder(&bad_pf_req).is_err());
+    }
+
+    #[test]
+    fn moller_granlund_reciprocals_and_specialized_dividers_exact_parity() {
+        use crate::u256_math::div_rem_u512;
+
+        let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u64 = || -> u64 {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        // 1. reciprocal_2by1 & div2by1 across boundary + random divisors.
+        let mut d_cases = vec![
+            1u64 << 63,
+            (1u64 << 63) + 1,
+            (1u64 << 63) + 2,
+            0x8000_0000_FFFF_FFFF,
+            0x8000_0001_0000_0000,
+            0xC000_0000_0000_0000,
+            0xFFFF_FFFF_0000_0000,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for _ in 0..1_000 {
+            d_cases.push(next_u64() | (1u64 << 63));
+        }
+        for &d in &d_cases {
+            let v = reciprocal_2by1(d);
+            let expected_v = (u128::MAX / u128::from(d) - (1u128 << 64)) as u64;
+            assert_eq!(v, expected_v, "reciprocal_2by1 mismatch for d={d:#x}");
+
+            for (u1, u0) in [
+                (0u64, 0u64),
+                (0, u64::MAX),
+                (d - 1, 0),
+                (d - 1, u64::MAX),
+                (next_u64() % d, next_u64()),
+            ] {
+                let (q, r) = div2by1(u1, u0, d, v);
+                let num = (u128::from(u1) << 64) | u128::from(u0);
+                assert_eq!(u128::from(q), num / u128::from(d));
+                assert_eq!(u128::from(r), num % u128::from(d));
+            }
+        }
+
+        // 2. reciprocal_3by2 & div3by2 across extremes + random 128-bit normalized divisors.
+        let two_192_minus_1 = U512([u64::MAX, u64::MAX, u64::MAX, 0, 0, 0, 0, 0]);
+        let mut d128_cases = vec![
+            (1u64 << 63, 0u64),
+            (1u64 << 63, 1u64),
+            (1u64 << 63, 1u64 << 63),
+            (1u64 << 63, (1u64 << 63) + 1),
+            (1u64 << 63, u64::MAX),
+            (u64::MAX, 0),
+            (u64::MAX, u64::MAX),
+        ];
+        for _ in 0..500 {
+            d128_cases.push((next_u64() | (1u64 << 63), next_u64()));
+        }
+        for &(d1, d0) in &d128_cases {
+            let v = reciprocal_3by2(d1, d0);
+            let (q_ref, _) =
+                div_rem_u512(two_192_minus_1, U512([d0, d1, 0, 0, 0, 0, 0, 0])).unwrap();
+            assert_eq!(
+                v, q_ref.0[0],
+                "reciprocal_3by2 mismatch for ({d1:#x}, {d0:#x})"
+            );
+
+            let pairs = [
+                (0u64, 0u64, 0u64),
+                (d1 - 1, u64::MAX, u64::MAX),
+                (d1, d0.saturating_sub(1), u64::MAX),
+                (next_u64() % d1, next_u64(), next_u64()),
+            ];
+            for (u2, u1, u0) in pairs {
+                if u2 > d1 || (u2 == d1 && u1 >= d0) {
+                    continue;
+                }
+                let (q, r1, r0) = div3by2(u2, u1, u0, d1, d0, v);
+                let (qr, rr) = div_rem_u512(
+                    U512([u0, u1, u2, 0, 0, 0, 0, 0]),
+                    U512([d0, d1, 0, 0, 0, 0, 0, 0]),
+                )
+                .unwrap();
+                assert_eq!(qr, U512::from_u64(q));
+                assert_eq!(rr, U512([r0, r1, 0, 0, 0, 0, 0, 0]));
+            }
+        }
+
+        // 3. PrecompLiqDiv, PrecompFeeDiv, register-specialized dividers, and inline U256 ops.
+        for _ in 0..500 {
+            let rem = U256([next_u64(), next_u64() & 0xFFFF, 0, 0]);
+            let liq_small = (next_u64() | 1) as u128;
+            let liq_big = ((u128::from(next_u64() | 1)) << 64) | u128::from(next_u64());
+            for (liq, q_shift) in [
+                (liq_small, 96u32),
+                (liq_small, 128u32),
+                (liq_big, 96u32),
+                (liq_big, 128u32),
+            ] {
+                let fast = PrecompLiqDiv::new(liq).ceil_div_shl(rem, q_shift);
+                let num = rem.to_u512().checked_shl(q_shift).unwrap();
+                let (q_ref, r_ref) = div_rem_u512(num, U512::from_u128(liq)).unwrap();
+                let expected = q_ref.to_u256().and_then(|q| {
+                    if r_ref.is_zero() {
+                        Some(q)
+                    } else {
+                        q.checked_add(U256::ONE)
+                    }
+                });
+                assert_eq!(fast, expected);
+            }
+
+            // PrecompFeeDiv: zero fee, UniV3/UniV4 pips, Ekubo Q64 (small & large fee_u64), >u128 no_fee.
+            let nf = U256([next_u64(), next_u64(), 0, 0]);
+            for (f_num, f_denom) in [
+                (0u128, FEE_PIPS_DENOMINATOR),
+                (100, FEE_PIPS_DENOMINATOR),
+                (21_480, FEE_PIPS_DENOMINATOR),
+                (999_999, FEE_PIPS_DENOMINATOR),
+                (u128::from(EKUBO_ETH_RETH_FEE_U64), Q64),
+                (Q64 - 1, Q64),
+            ] {
+                let fast = PrecompFeeDiv::new(f_num, f_denom).ceil_div(nf);
+                let (q_ref, r_ref) = div_rem_u512(
+                    mul_u256_to_u512(nf, U256::from_u128(f_denom)),
+                    U512::from_u128(f_denom - f_num),
+                )
+                .unwrap();
+                let expected = q_ref.to_u256().and_then(|q| {
+                    if r_ref.is_zero() {
+                        Some(q)
+                    } else {
+                        q.checked_add(U256::ONE)
+                    }
+                });
+                assert_eq!(fast, expected);
+            }
+
+            // Register-specialized dividers vs div_rem_u512.
+            let r0 = next_u64();
+            let r1 = next_u64() & 0x3;
+            let d0 = next_u64();
+            let d1 = next_u64();
+            let d2 = next_u64() | 1;
+            let d3 = next_u64() | 1;
+
+            let fast192 = ceil_div_shl192_by_3limb(r0, r1, d0, d1, d2);
+            let (q192, rem192) = div_rem_u512(
+                U512([0, 0, 0, r0, r1, 0, 0, 0]),
+                U512([d0, d1, d2, 0, 0, 0, 0, 0]),
+            )
+            .unwrap();
+            let exp192 = q192.to_u256().and_then(|q| {
+                if rem192.is_zero() {
+                    Some(q)
+                } else {
+                    q.checked_add(U256::ONE)
+                }
+            });
+            assert_eq!(fast192, exp192);
+
+            let fast256 = ceil_div_shl256_by_4limb(r0, r1, d0, d1, d2, d3);
+            let (q256, rem256) = div_rem_u512(
+                U512([0, 0, 0, 0, r0, r1, 0, 0]),
+                U512([d0, d1, d2, d3, 0, 0, 0, 0]),
+            )
+            .unwrap();
+            let exp256 = q256.to_u256().and_then(|q| {
+                if rem256.is_zero() {
+                    Some(q)
+                } else {
+                    q.checked_add(U256::ONE)
+                }
+            });
+            assert_eq!(fast256, exp256);
+
+            let a5 = [next_u64(), next_u64(), next_u64(), next_u64(), next_u64()];
+            let fast5by3 = ceil_div_5limb_by_3limb_u256(a5, [d0, d1, d2]);
+            let (q53, rem53) = div_rem_u512(
+                U512([a5[0], a5[1], a5[2], a5[3], a5[4], 0, 0, 0]),
+                U512([d0, d1, d2, 0, 0, 0, 0, 0]),
+            )
+            .unwrap();
+            let exp53 = q53.to_u256().and_then(|q| {
+                if rem53.is_zero() {
+                    Some(q)
+                } else {
+                    q.checked_add(U256::ONE)
+                }
+            });
+            assert_eq!(fast5by3, exp53);
+
+            let x = U256([next_u64(), next_u64(), next_u64(), next_u64()]);
+            let y = U256([next_u64(), next_u64(), next_u64(), next_u64()]);
+            assert_eq!(u256_checked_add(x, y), x.checked_add(y));
+            assert_eq!(u256_checked_sub(x, y), x.checked_sub(y));
+            assert_eq!(u256_lt(x, y), x < y);
+            assert_eq!(u256_le(x, y), x <= y);
+            assert_eq!(u256_gt(x, y), x > y);
+            assert_eq!(
+                div_u256_by_3(x),
+                div_rem_u512(x.to_u512(), U512::from_u64(3))
+                    .unwrap()
+                    .0
+                    .to_u256()
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn tick_prefix_table_exhaustive_differential_proof_vs_reference() {
+        let mut seed: u64 = 0x243f_6a88_85a3_08d3;
+        let mut next_u64 = || -> u64 {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let assert_pool_matches_reference =
+            |pool_in: &ClDepthPoolInput,
+             deltas: &[TickLiquidityDelta],
+             max_steps: usize,
+             extra_sizes: &[U256],
+             prng_samples: usize,
+             next_u64: &mut dyn FnMut() -> u64| {
+                let parsed = parse_usable_pool(pool_in, deltas, max_steps)
+                    .unwrap()
+                    .expect("usable pool");
+                let mut probe_sizes: Vec<U256> =
+                    vec![U256::ZERO, U256::ONE, U256::from_u64(2), U256::from_u64(17)];
+                probe_sizes.extend_from_slice(extra_sizes);
+
+                // Exact boundary sweep around every tick segment (`before + 1`, `mid`, `after - 1`, `after`, `after + 1`).
+                for seg in &parsed.prefix.segments {
+                    if let Some(p) = seg.cum_reth_before.checked_add(U256::ONE) {
+                        probe_sizes.push(p);
+                    }
+                    if let Some(span) = seg.cum_reth_after.checked_sub(seg.cum_reth_before)
+                        && let Some(half) = span.checked_shr(1)
+                        && let Some(mid) = seg.cum_reth_before.checked_add(half)
+                    {
+                        probe_sizes.push(mid);
+                    }
+                    if let Some(m1) = seg.cum_reth_after.checked_sub(U256::ONE) {
+                        probe_sizes.push(m1);
+                    }
+                    probe_sizes.push(seg.cum_reth_after);
+                    if let Some(p1) = seg.cum_reth_after.checked_add(U256::ONE) {
+                        probe_sizes.push(p1);
+                    }
+                }
+                let max_cap = parsed.prefix.total_max_reth_out;
+                if let Some(over) = max_cap.checked_add(U256::from_u128(1_000_000_000_000_000_000))
+                {
+                    probe_sizes.push(over);
+                }
+
+                // Deterministic PRNG sweep across [1, max_cap + 10%].
+                if let Some(cap128) = max_cap.to_u128()
+                    && cap128 > 0
+                {
+                    let upper = cap128.saturating_add(cap128 / 10).max(2);
+                    for _ in 0..prng_samples {
+                        let r = ((u128::from(next_u64()) << 64) | u128::from(next_u64())) % upper;
+                        probe_sizes.push(U256::from_u128(r.max(1)));
+                    }
+                }
+
+                for &size in &probe_sizes {
+                    let prefix_res = parsed.prefix.walk_exact_out(size);
+                    let ref_res = walk_cl_ticks_exact_out_reference(&parsed, size, max_steps);
+                    assert_eq!(
+                        prefix_res, ref_res,
+                        "prefix vs reference mismatch on venue={} max_steps={} size={}",
+                        parsed.venue, max_steps, size
+                    );
+                    if let Ok(walk) = prefix_res {
+                        let fast_pair = parsed.prefix.quote_cost_and_ticks(size).unwrap();
+                        if walk.remaining_reth_wei.is_zero() {
+                            assert_eq!(fast_pair, Some((walk.eth_in_wei, walk.ticks_crossed)));
+                        } else {
+                            assert_eq!(fast_pair, None);
+                        }
+                    } else {
+                        assert!(parsed.prefix.quote_cost_and_ticks(size).is_err());
+                    }
+                }
+            };
+
+        // 1. All 5 mainnet block 26,701,700 venues WITH protocol_fee & full 24-tick orderbook
+        //    (including UniV4 c1acf514 protocol_fee=4,097,000 cliff at -1435 & e8cd99d0 protocol_fee=512,125 cliff at -3570).
+        let pools_pf = block_26701700_pools(true);
+        let deltas_26701700 = block_26701700_tick_deltas();
+        for max_steps in [0usize, 1, 2, DEFAULT_MAX_TICK_STEPS] {
+            for pool in &pools_pf {
+                let venue_deltas = deltas_26701700
+                    .get(&pool.venue)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                assert_pool_matches_reference(
+                    pool,
+                    venue_deltas,
+                    max_steps,
+                    &[],
+                    150,
+                    &mut next_u64,
+                );
+            }
+        }
+
+        // 2. Zero-liquidity mid-walk gap (L -> 0 -> L) and zero-start (0 -> L -> 0) on both orientations!
+        let ekubo = &pools_pf[4];
+        let ekubo_liq = ekubo.liquidity.unwrap() as i128;
+        let gap_deltas = [
+            TickLiquidityDelta::new(-161_000, ekubo_liq),
+            TickLiquidityDelta::new(-160_000, -ekubo_liq),
+            TickLiquidityDelta::new(-159_000, ekubo_liq),
+        ];
+        assert_pool_matches_reference(
+            ekubo,
+            &gap_deltas,
+            DEFAULT_MAX_TICK_STEPS,
+            &[],
+            100,
+            &mut next_u64,
+        );
+
+        let mut zero_start_ekubo = ekubo.clone();
+        zero_start_ekubo.liquidity = Some(0);
+        let zstart_deltas = [
+            TickLiquidityDelta::new(-160_000, ekubo_liq),
+            TickLiquidityDelta::new(-159_000, -ekubo_liq),
+        ];
+        assert_pool_matches_reference(
+            &zero_start_ekubo,
+            &zstart_deltas,
+            DEFAULT_MAX_TICK_STEPS,
+            &[],
+            100,
+            &mut next_u64,
+        );
+
+        let v3_100 = &pools_pf[0];
+        let v3_liq = v3_100.liquidity.unwrap() as i128;
+        let v3_gap = [
+            TickLiquidityDelta::new(1_572, -v3_liq),
+            TickLiquidityDelta::new(1_575, v3_liq),
+            TickLiquidityDelta::new(1_578, -v3_liq),
+        ];
+        assert_pool_matches_reference(
+            v3_100,
+            &v3_gap,
+            DEFAULT_MAX_TICK_STEPS,
+            &[],
+            100,
+            &mut next_u64,
+        );
+
+        // 3. Tiny positive-liquidity segment with step_cap == 0 followed by positive-cap segment!
+        let mut tiny_v3 = v3_100.clone();
+        tiny_v3.liquidity = Some(10);
+        let tiny_deltas = [
+            TickLiquidityDelta::new(1_572, 100_000_000_000_000_000_000),
+            TickLiquidityDelta::new(1_573, -100_000_000_000_000_000_010),
+        ];
+        assert_pool_matches_reference(
+            &tiny_v3,
+            &tiny_deltas,
+            DEFAULT_MAX_TICK_STEPS,
+            &[],
+            50,
+            &mut next_u64,
+        );
+
+        // 4. Deferred terminal_error: invalid liquidity_net at tick #1 fails ONLY when size > seg0 cap!
+        let bad_second_tick = [
+            TickLiquidityDelta::new(-160_000, ekubo_liq + 1),
+            TickLiquidityDelta::new(-159_000, 0),
+        ];
+        assert_pool_matches_reference(
+            ekubo,
+            &bad_second_tick,
+            DEFAULT_MAX_TICK_STEPS,
+            &[U256::from_u128(100_000_000_000_000_000)],
+            40,
+            &mut next_u64,
+        );
+    }
+
+    #[test]
+    fn amgm_dual_lower_bound_soundness_proof() {
+        let pools_pf = block_26701700_pools(true);
+        let deltas = block_26701700_tick_deltas();
+        let wad_u512 = U512::from_u128(WAD);
+
+        for pool in &pools_pf {
+            let venue_deltas = deltas.get(&pool.venue).map(Vec::as_slice).unwrap_or(&[]);
+            let parsed = parse_usable_pool(pool, venue_deltas, DEFAULT_MAX_TICK_STEPS)
+                .unwrap()
+                .unwrap();
+            let cap = parsed.prefix.total_max_reth_out;
+            let spot0 = parsed.prefix.spot_price_at_reth_wad(U256::ZERO).unwrap();
+            let spot_end = parsed.prefix.spot_price_at_reth_wad(cap).unwrap();
+            let spot_mid = parsed
+                .prefix
+                .spot_price_at_reth_wad(cap.checked_shr(1).unwrap())
+                .unwrap();
+
+            // Test lambdas below spot0, at spot0, across interior, at spot_end, and above spot_end!
+            let test_lams = [
+                U256::ONE,
+                spot0
+                    .checked_sub(U256::from_u128(10_000_000_000_000_000))
+                    .unwrap_or(U256::ONE),
+                spot0,
+                spot_mid,
+                spot_end,
+                spot_end
+                    .checked_add(U256::from_u128(50_000_000_000_000_000))
+                    .unwrap(),
+            ];
+
+            // Collect test y points across every segment + boundaries.
+            let mut ys = vec![U256::ZERO, U256::ONE, cap];
+            for seg in &parsed.prefix.segments {
+                if let Some(p1) = seg.cum_reth_before.checked_add(U256::ONE) {
+                    ys.push(p1);
+                }
+                if let Some(m1) = seg.cum_reth_after.checked_sub(U256::ONE) {
+                    ys.push(m1);
+                }
+                ys.push(seg.cum_reth_after);
+                if let Some(span) = seg.cum_reth_after.checked_sub(seg.cum_reth_before)
+                    && let Some(mid) = seg
+                        .cum_reth_before
+                        .checked_add(span.checked_shr(1).unwrap())
+                {
+                    ys.push(mid);
+                }
+            }
+
+            for &lam in &test_lams {
+                let deficit = parsed
+                    .prefix
+                    .dual_deficit_exact(cap, lam)
+                    .expect("dual_deficit_exact must succeed on mainnet pools");
+                for &y in &ys {
+                    let (cost, _) = parsed.prefix.quote_cost_and_ticks(y).unwrap().unwrap();
+                    // Exact soundness inequality with ZERO slack:
+                    //   C_p(y) + D_p(lam) >= lam * y / WAD
+                    //   <=> (C_p(y) + D_p(lam)) * WAD >= lam * y
+                    let lhs =
+                        mul_u256_to_u512(cost.checked_add(deficit).unwrap(), U256::from_u128(WAD));
+                    let rhs = mul_u256_to_u512(lam, y);
+                    assert!(
+                        lhs >= rhs,
+                        "AM-GM dual soundness violation on venue={} lam={} y={}: lhs < rhs (wad={:?})",
+                        parsed.venue,
+                        lam,
+                        y,
+                        wad_u512
+                    );
+                }
+            }
+        }
     }
 }

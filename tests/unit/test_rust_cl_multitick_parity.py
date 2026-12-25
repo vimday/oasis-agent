@@ -4,6 +4,7 @@ import ctypes
 import json
 import statistics
 import time
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from typing import Any
 
@@ -216,7 +217,7 @@ def _assert_plan_exact_parity(rust_plan: dict[str, Any], py_plan: MultiVenueSpli
 
 
 def _deltas_to_json(
-    deltas_by_venue: dict[str, tuple[TickLiquidityDelta, ...]],
+    deltas_by_venue: Mapping[str, Sequence[TickLiquidityDelta]],
 ) -> dict[str, list[dict[str, Any]]]:
     return {
         venue: [delta.to_dict() for delta in entries] for venue, entries in deltas_by_venue.items()
@@ -883,3 +884,170 @@ def test_multitick_split_latency_sanity(bridge: FastpathBridge) -> None:
 
     median_us = statistics.median(samples_ns) / 1_000.0
     assert median_us < 20_000.0, f"unexpectedly slow median latency: {median_us:.1f} us"
+
+
+def test_block_26701700_24tick_protocol_fee_five_and_seven_size_parity_and_latency(
+    bridge: FastpathBridge,
+) -> None:
+    """0-wei / 0-bps parity and release p50 latency check on block 26,701,700 24-tick ladders.
+
+    Verifies both 5-size (0.1/1/2/5/20 rETH) and 7-size (0.1/1/2/5/10/20/50 rETH) ladders
+    with live UniV4 `protocol_fee` (`4,097,000` on `c1acf514` and `512,125` on `e8cd99d0`)
+    against pure-Python `build_multivenue_split_ladder` and measures end-to-end Rust FFI p50.
+    """
+    if getattr(bridge._cdll, "oasis_optimize_cl_split_ladder_json", None) is None:
+        pytest.skip("liboasis_core is missing oasis_optimize_cl_split_ladder_json export")
+
+    exchange_rate_wad = 1_178_421_092_960_049_621
+    base_fee_wei = 180_903_106
+    extra_leg_gas = 48_500
+    pools_pf: list[dict[str, Any]] = [
+        {
+            "venue": "univ3_100",
+            "orientation": "reth_weth",
+            "protocol": "univ3",
+            "tick_spacing": 1,
+            "fee_pips": 100,
+            "tick": 1_571,
+            "sqrt_price_x96": 85_702_342_881_059_841_580_779_280_873,
+            "liquidity": 207_231_076_146_990_996_711,
+            "usable": True,
+        },
+        {
+            "venue": "univ3_500",
+            "orientation": "reth_weth",
+            "protocol": "univ3",
+            "tick_spacing": 10,
+            "fee_pips": 500,
+            "tick": 1_565,
+            "sqrt_price_x96": 85_676_865_908_652_619_632_824_780_235,
+            "liquidity": 37_547_080_933_288_728_225,
+            "usable": True,
+        },
+        {
+            "venue": "univ4_eth_reth_c1acf514",
+            "orientation": "eth_reth",
+            "protocol": "univ4",
+            "tick_spacing": 205,
+            "fee_pips": 20_500,
+            "protocol_fee": 4_097_000,
+            "tick": -1_369,
+            "sqrt_price_x96": 73_988_455_748_230_334_615_423_663_893,
+            "liquidity": 3_644_117_579_514_972_831_030,
+            "usable": True,
+        },
+        {
+            "venue": "univ4_eth_reth_e8cd99d0",
+            "orientation": "eth_reth",
+            "protocol": "univ4",
+            "tick_spacing": 10,
+            "fee_pips": 500,
+            "protocol_fee": 512_125,
+            "tick": -1_563,
+            "sqrt_price_x96": 73_273_101_186_649_378_996_118_074_412,
+            "liquidity": 12_664_809_691_715_895_223,
+            "usable": True,
+        },
+        {
+            "venue": EKUBO_ETH_RETH_VENUE,
+            "orientation": "eth_reth",
+            "protocol": "ekubo",
+            "tick_spacing": 1_000,
+            "fee_u64": EKUBO_ETH_RETH_FEE_U64,
+            "tick": -158_175,
+            "sqrt_ratio_raw": 38_107_944_355_029_531_064_202_071_734,
+            "fixed_sqrt_ratio_x128": 314_407_131_969_620_132_676_481_290_300_135_833_600,
+            "liquidity": 2_998_579_885_061_731_080_014,
+            "usable": True,
+        },
+    ]
+    tick_deltas: dict[str, tuple[TickLiquidityDelta, ...]] = {
+        EKUBO_ETH_RETH_VENUE: (
+            TickLiquidityDelta(-166_000, 0),
+            TickLiquidityDelta(-165_000, 663_471_091_074_101_103_983),
+            TickLiquidityDelta(-164_000, 1_231_518_171_624_183_143_352),
+            TickLiquidityDelta(-163_000, 44_800_224_225_427_293_606),
+            TickLiquidityDelta(-162_000, 107_122_770_778_636_906_343),
+            TickLiquidityDelta(-161_000, 0),
+            TickLiquidityDelta(-160_000, 0),
+            TickLiquidityDelta(-159_000, 0),
+        ),
+        "univ3_100": (
+            TickLiquidityDelta(1_572, -207_230_842_049_758_324_360),
+            TickLiquidityDelta(1_604, 467_414_764_884_382_081_086_822),
+            TickLiquidityDelta(1_609, -467_414_764_884_382_081_086_822),
+            TickLiquidityDelta(1_612, 41_018_424_576_100_028_816_951),
+            TickLiquidityDelta(1_616, 43_326_871_069_278_439_063_297),
+            TickLiquidityDelta(1_618, 46_140_120_558_218_580_558_699),
+            TickLiquidityDelta(1_619, 897_680_878_300_143_488_732_965),
+            TickLiquidityDelta(1_620, 20_818_451_687_712_353_092_153),
+        ),
+        "univ3_500": (
+            TickLiquidityDelta(1_590, 145_184_812_197_075_760_684),
+            TickLiquidityDelta(1_690, -145_184_812_197_075_760_684),
+            TickLiquidityDelta(1_930, -30_746_583_760_054_322_625),
+            TickLiquidityDelta(2_870, -6_787_419_675_110_510_402),
+        ),
+        "univ4_eth_reth_c1acf514": (TickLiquidityDelta(-1_435, 3_644_117_579_514_972_831_030),),
+        "univ4_eth_reth_e8cd99d0": (
+            TickLiquidityDelta(-3_570, 12_090_889_806_664_868_265),
+            TickLiquidityDelta(-1_830, 410_327_087_092_509_836),
+            TickLiquidityDelta(-1_660, 163_592_797_958_517_122),
+        ),
+    }
+    tick_deltas_json = _deltas_to_json(tick_deltas)
+    seven_sizes: tuple[int, ...] = (
+        10**17,
+        10**18,
+        2 * 10**18,
+        5 * 10**18,
+        10 * 10**18,
+        20 * 10**18,
+        50 * 10**18,
+    )
+
+    for label, probe_sizes, max_p50_us in (
+        ("5-size", DEFAULT_SPLIT_LADDER_PROBE_SIZES_RETH_WEI, 20_000),
+        ("7-size", seven_sizes, 30_000),
+    ):
+        py_ladder = build_multivenue_split_ladder(
+            pools_pf,
+            exchange_rate_wad,
+            base_fee_wei,
+            probe_sizes_reth_wei=probe_sizes,
+            incremental_leg_gas=extra_leg_gas,
+            tick_deltas_by_venue=tick_deltas,
+        )
+        req: dict[str, Any] = {
+            "exchange_rate_wad": exchange_rate_wad,
+            "base_fee_wei": base_fee_wei,
+            "pools": pools_pf,
+            "probe_sizes_reth_wei": list(probe_sizes),
+            "incremental_leg_gas": extra_leg_gas,
+            "tick_deltas_by_venue": tick_deltas_json,
+        }
+        rust_resp = bridge.optimize_cl_split_ladder(req)
+        _assert_no_floats(rust_resp)
+        assert rust_resp["execution_eligible"] is False
+        assert rust_resp["release_permitted"] is False
+        assert len(rust_resp["ladder"]) == len(py_ladder)
+        for rust_plan, py_plan in zip(rust_resp["ladder"], py_ladder, strict=True):
+            _assert_plan_exact_parity(rust_plan, py_plan)
+
+        # Warm up and measure pure-integer release p50 latency in microseconds.
+        for _ in range(5):
+            bridge.optimize_cl_split_ladder(req)
+        samples_ns: list[int] = []
+        for _ in range(31):
+            t0 = time.perf_counter_ns()
+            res = bridge.optimize_cl_split_ladder(req)
+            t1 = time.perf_counter_ns()
+            samples_ns.append(t1 - t0)
+            assert res["ladder"][-1]["feasible"] is True
+        ordered_ns = sorted(samples_ns)
+        p50_us = ordered_ns[len(ordered_ns) // 2] // 1_000
+        min_us = ordered_ns[0] // 1_000
+        print(f"block_26701700_24tick_pf_{label}: p50={p50_us} us, min={min_us} us")
+        assert p50_us < max_p50_us, (
+            f"unexpectedly slow {label} 24-tick ladder p50: {p50_us} us (limit {max_p50_us} us)"
+        )
