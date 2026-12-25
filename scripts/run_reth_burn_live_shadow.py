@@ -124,14 +124,17 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
     ObservedBurn,
     RethBurnKernelBridge,
     RethShadowConfig,
+    TickBitmapKernelBridge,
     VirtualInventoryLedger,
     bitmap_liquidity_cliffs,
     bitmap_verified_ticks,
     build_shadow_report,
+    cross_check_rust_tick_bitmaps,
     evaluate_live_block,
     preflight_rust_split_bridge,
     select_shadow_gas_profile,
     summarize_shadow_evaluations,
+    supports_rust_bitmap_scan,
 )
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
@@ -1038,6 +1041,7 @@ def run_live_shadow(
     split_extra_leg_gas: int = DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS,
     rust_split_mode: str | None = None,
     rust_split_bridge: ClSplitKernelBridge | None = None,
+    rust_bitmap_bridge: TickBitmapKernelBridge | None = None,
     bitmap_refresh_blocks: int = DEFAULT_BITMAP_REFRESH_BLOCKS,
     bitmap_words_per_venue: int = DEFAULT_BITMAP_WORDS_PER_VENUE,
     bitmap_max_ticks_per_venue: int = DEFAULT_BITMAP_MAX_TICKS_PER_VENUE,
@@ -1090,6 +1094,10 @@ def run_live_shadow(
         getattr(rust_split_bridge, "optimize_cl_split", None)
     ):
         raise TypeError("rust_split_bridge must provide a callable optimize_cl_split method")
+    if rust_bitmap_bridge is not None and not callable(
+        getattr(rust_bitmap_bridge, "scan_tick_bitmaps", None)
+    ):
+        raise TypeError("rust_bitmap_bridge must provide a callable scan_tick_bitmaps method")
     if type(split_extra_leg_gas) is not int or split_extra_leg_gas < 0:
         raise ValueError("split_extra_leg_gas must be a strict integer >= 0")
     if rust_split_mode is not None and rust_split_mode not in RUST_SPLIT_MODES:
@@ -1126,8 +1134,18 @@ def run_live_shadow(
             active_split_bridge = cast(ClSplitKernelBridge, active_rust_bridge)
         else:
             active_split_bridge = FastpathBridge()
-        # Raises FastpathCallError when the library lacks oasis_optimize_cl_split_json.
+        # Raises FastpathCallError when the library lacks oasis_optimize_cl_split_json
+        # (and preflights oasis_optimize_cl_split_ladder_json when exposed).
         preflight_rust_split_bridge(active_split_bridge)
+
+    active_bitmap_bridge: TickBitmapKernelBridge | None = None
+    if shadow_config.bitmap_enabled and use_rust_kernel:
+        if rust_bitmap_bridge is not None:
+            active_bitmap_bridge = rust_bitmap_bridge
+        elif active_rust_bridge is not None and supports_rust_bitmap_scan(active_rust_bridge):
+            active_bitmap_bridge = cast(TickBitmapKernelBridge, active_rust_bridge)
+        elif active_split_bridge is not None and supports_rust_bitmap_scan(active_split_bridge):
+            active_bitmap_bridge = cast(TickBitmapKernelBridge, active_split_bridge)
 
     budget_policy = BudgetPolicy(SOURCE_ALIAS, max_requests, min_interval_ms)
     panel = _load_valid_panel(panel_path)
@@ -1287,6 +1305,11 @@ def run_live_shadow(
                         if isinstance(active_split_bridge, FastpathBridge)
                         else {}
                     ),
+                    **(
+                        {"rust_bitmap_lib_path": str(active_bitmap_bridge.lib_path)}
+                        if isinstance(active_bitmap_bridge, FastpathBridge)
+                        else {}
+                    ),
                     "tokens_burned_topic0": TOKENS_BURNED_TOPIC0,
                 },
                 "model": {
@@ -1444,6 +1467,10 @@ def run_live_shadow(
                 block_bitmap_ticks_discovered = 0
                 block_bitmap_cliffs: dict[str, int | None] = {}
                 block_bitmap_ticks_by_venue: dict[str, tuple[int, ...]] = {}
+                block_rust_bitmap_scans = 0
+                block_rust_bitmap_parity_mismatches = 0
+                block_rust_bitmap_parity_diffs: tuple[str, ...] = ()
+                block_rust_bitmap_latency_ns: int | None = None
 
                 if shadow_config.bitmap_enabled:
                     live_pools = {pool["venue"]: pool for pool in state["pools"]}
@@ -1497,6 +1524,25 @@ def run_live_shadow(
                                 pass2_results,
                                 max_ticks_per_venue=shadow_config.bitmap_max_ticks_per_venue,
                             )
+                            if active_bitmap_bridge is not None:
+                                bitmap_audit = cross_check_rust_tick_bitmaps(
+                                    active_bitmap_bridge,
+                                    bitmap_plan,
+                                    pass2_results,
+                                    max_ticks_per_venue=shadow_config.bitmap_max_ticks_per_venue,
+                                    discovery=discovery,
+                                )
+                                if bitmap_audit is not None:
+                                    block_rust_bitmap_scans = bitmap_audit.rust_bitmap_scans
+                                    block_rust_bitmap_parity_mismatches = (
+                                        bitmap_audit.rust_bitmap_parity_mismatches
+                                    )
+                                    block_rust_bitmap_parity_diffs = (
+                                        bitmap_audit.rust_bitmap_parity_diffs
+                                    )
+                                    block_rust_bitmap_latency_ns = (
+                                        bitmap_audit.rust_bitmap_latency_ns
+                                    )
                         else:
                             discovery = {}
                         brackets, discovered_ticks = bitmap_cache.select_refresh_ticks(discovery)
@@ -1629,6 +1675,10 @@ def run_live_shadow(
                     bitmap_initialized_ticks_discovered=block_bitmap_ticks_discovered,
                     bitmap_liquidity_cliffs=block_bitmap_cliffs or None,
                     bitmap_initialized_ticks_by_venue=block_bitmap_ticks_by_venue or None,
+                    rust_bitmap_scans=block_rust_bitmap_scans,
+                    rust_bitmap_parity_mismatches=block_rust_bitmap_parity_mismatches,
+                    rust_bitmap_parity_diffs=block_rust_bitmap_parity_diffs,
+                    rust_bitmap_latency_ns=block_rust_bitmap_latency_ns,
                 )
                 current_ledger = evaluation.ledger_after
                 evaluations.append(evaluation)
@@ -1942,10 +1992,19 @@ def main(
     if report["summary"]["rust_split_mode"] != RUST_SPLIT_MODE_OFF:
         for key in (
             "rust_split_evaluated_count",
+            "rust_split_batched_calls",
             "rust_split_parity_mismatches",
             "rust_split_mean_latency_us",
             "rust_split_max_latency_us",
             "rust_split_speedup_bps",
+        ):
+            final[key] = report["summary"][key]
+    if args.use_rust_kernel and report["summary"]["bitmap_refresh_blocks"] > 0:
+        for key in (
+            "rust_bitmap_scans",
+            "rust_bitmap_parity_mismatches",
+            "rust_bitmap_mean_latency_us",
+            "rust_bitmap_max_latency_us",
         ):
             final[key] = report["summary"][key]
     print(json.dumps(final, sort_keys=True, separators=(",", ":")))

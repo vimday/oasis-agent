@@ -60,7 +60,9 @@ from oasis_agent.fastpath.cl_tick_bitmap import (
     UNIV3_TICK_BITMAP_SELECTOR,
     UNIV4_GET_TICK_BITMAP_SELECTOR,
     VenueBitmapDiscovery,
+    build_bitmap_word_plan,
     build_exact_tick_liquidity_plan,
+    compute_tick_word_and_bit,
 )
 from oasis_agent.fastpath.cl_tick_probe import (
     UNIV3_TICKS_SELECTOR,
@@ -117,14 +119,19 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
     VirtualInventoryLedger,
     build_bitmap_venue_bracket,
     build_rust_cl_split_request,
+    build_rust_tick_bitmap_scan_request,
     build_shadow_report,
+    cross_check_rust_tick_bitmaps,
     diff_rust_split_ladder,
+    diff_rust_tick_bitmap_scan,
     evaluate_live_block,
     parse_rust_split_mode,
     preflight_rust_split_bridge,
     rust_split_ladder_from_response,
     select_shadow_gas_profile,
     summarize_shadow_evaluations,
+    supports_batched_split_ladder,
+    supports_rust_bitmap_scan,
 )
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
@@ -3127,6 +3134,7 @@ def _assert_split_telemetry_is_pure_int(record: dict[str, Any]) -> None:
     for key in (
         "split_extra_leg_gas",
         "rust_split_evaluated_count",
+        "rust_split_batched_calls",
         "rust_split_parity_mismatches",
     ):
         assert type(record[key]) is int, key
@@ -3834,6 +3842,17 @@ def _assert_bitmap_telemetry_is_pure_int(record: dict[str, Any]) -> None:
         "bitmap_initialized_ticks_discovered",
     ):
         assert type(record[key]) is int, key
+    if "rust_bitmap_scans" in record:
+        assert type(record["rust_bitmap_scans"]) is int
+        assert type(record["rust_bitmap_parity_mismatches"]) is int
+        assert (
+            record["rust_bitmap_mean_latency_us"] is None
+            or type(record["rust_bitmap_mean_latency_us"]) is int
+        )
+        assert (
+            record["rust_bitmap_max_latency_us"] is None
+            or type(record["rust_bitmap_max_latency_us"]) is int
+        )
     cliffs = record["bitmap_liquidity_cliffs"]
     assert isinstance(cliffs, dict)
     for venue, cliff in cliffs.items():
@@ -4809,3 +4828,721 @@ def test_probe_reth_cl_tick_bitmaps_protocol_fee_end_to_end_rust_parity(tmp_path
     assert report["rust_kernel"]["mismatches"] == []
     assert report["rust_kernel"]["max_abs_diff_wei"] == "0"
     _assert_no_float_values(report)
+
+
+# --------------------------------------------------------------------------- Wave 16 batched FFI
+
+
+def _try_wave16_bridge() -> FastpathBridge | None:
+    bridge = _try_split_bridge(require_reth_burn=True)
+    if bridge is None:
+        return None
+    if not supports_batched_split_ladder(bridge) or not supports_rust_bitmap_scan(bridge):
+        return None
+    return bridge
+
+
+def _block_26701700_protocol_fee_observation() -> tuple[
+    BlockObservation,
+    dict[str, tuple[TickLiquidityDelta, ...]],
+]:
+    """Exact Ethereum Mainnet block 26,701,700 state with live UniV4 protocolFee values."""
+    b_block = 26_701_700
+    rate_wad = 1_178_421_092_960_049_621
+    base_fee_wei = 180_903_106
+    kwargs_26701700: dict[str, Any] = {
+        "exchange_rate": rate_wad,
+        "total_collateral": 10**18,
+        "v3_sqrt_100": 85_702_342_881_059_841_580_779_280_873,
+        "v3_tick_100": 1_571,
+        "v3_liq_100": 207_231_076_146_990_996_711,
+        "v3_sqrt_500": 85_676_865_908_652_619_632_824_780_235,
+        "v3_tick_500": 1_565,
+        "v3_liq_500": 37_547_080_933_288_728_225,
+        "v4_ok": True,
+        "v4_sqrt": 73_988_455_748_230_334_615_423_663_893,
+        "v4_tick": -1_369,
+        "v4_lp_fee": 20_500,
+        "v4_protocol_fee": 4_097_000,  # (1000 << 12) | 1000 -> swap_fee = 21_480
+        "v4_liq": 3_644_117_579_514_972_831_030,
+        "v4_2_ok": True,
+        "v4_2_sqrt": 73_273_101_186_649_378_996_118_074_412,
+        "v4_2_tick": -1_563,
+        "v4_2_lp_fee": 500,
+        "v4_2_protocol_fee": 512_125,  # (125 << 12) | 125 -> swap_fee = 625
+        "v4_2_liq": 12_664_809_691_715_895_223,
+        "ekubo_ok": True,
+        "ekubo_sqrt_raw": 38_107_944_355_029_531_064_202_071_734,
+        "ekubo_tick": -158_175,
+        "ekubo_liq": 2_998_579_885_061_731_080_014,
+    }
+    state = parse_multicall_state(b_block, _build_multicall_returns(b_block, **kwargs_26701700))
+    deltas: dict[str, tuple[TickLiquidityDelta, ...]] = {
+        "univ3_100": (
+            TickLiquidityDelta(1_572, -207_230_842_049_758_324_360),
+            TickLiquidityDelta(1_604, 467_414_764_884_382_081_086_822),
+            TickLiquidityDelta(1_609, -467_414_764_884_382_081_086_822),
+            TickLiquidityDelta(1_612, 41_018_424_576_100_028_816_951),
+            TickLiquidityDelta(1_616, 43_326_871_069_278_439_063_297),
+            TickLiquidityDelta(1_618, 46_140_120_558_218_580_558_699),
+            TickLiquidityDelta(1_619, 897_680_878_300_143_488_732_965),
+            TickLiquidityDelta(1_620, 20_818_451_687_712_353_092_153),
+        ),
+        "univ3_500": (
+            TickLiquidityDelta(1_590, 145_184_812_197_075_760_684),
+            TickLiquidityDelta(1_690, -145_184_812_197_075_760_684),
+            TickLiquidityDelta(1_930, -30_746_583_760_054_322_625),
+            TickLiquidityDelta(2_870, -6_787_419_675_110_510_402),
+        ),
+        "univ4_eth_reth_c1acf514": (TickLiquidityDelta(-1_435, 3_644_117_579_514_972_831_030),),
+        "univ4_eth_reth_e8cd99d0": (
+            TickLiquidityDelta(-3_570, 12_090_889_806_664_868_265),
+            TickLiquidityDelta(-1_830, 410_327_087_092_509_836),
+            TickLiquidityDelta(-1_660, 163_592_797_958_517_122),
+        ),
+        EKUBO_ETH_RETH_VENUE: (
+            TickLiquidityDelta(-166_000, 0),
+            TickLiquidityDelta(-165_000, 663_471_091_074_101_103_983),
+            TickLiquidityDelta(-164_000, 1_231_518_171_624_183_143_352),
+            TickLiquidityDelta(-163_000, 44_800_224_225_427_293_606),
+            TickLiquidityDelta(-162_000, 107_122_770_778_636_906_343),
+            TickLiquidityDelta(-161_000, 0),
+            TickLiquidityDelta(-160_000, 0),
+            TickLiquidityDelta(-159_000, 0),
+        ),
+    }
+    obs = BlockObservation(
+        block_number=b_block + 1,
+        block_hash=_bhash(701701),
+        timestamp=1_798_133_027,
+        base_fee_wei=base_fee_wei,
+        exchange_rate_wad=rate_wad,
+        reth_total_collateral_wei=10**18,
+        best_dex_effective_cost_wad=state["best_dex_effective_cost_wad"],
+        best_dex_liquidity=state["best_dex_liquidity"],
+        observed_burns=(),
+        best_dex_venue=state["best_dex_venue"],
+        pricing_block_number=b_block,
+        pools=tuple(state["pools"]),
+    )
+    return obs, deltas
+
+
+def test_real_rust_batched_split_ladder_parity_primary_and_protocol_fee(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real FastpathBridge single-FFI batched optimize_cl_split_ladder in parity & primary modes."""
+    bridge = _try_wave16_bridge()
+    if bridge is None:
+        pytest.skip("liboasis_core without Wave 16 batched split ladder + bitmap exports")
+
+    assert supports_batched_split_ladder(bridge) is True
+    assert supports_rust_bitmap_scan(bridge) is True
+
+    # Spy on both C-ABI entry points to prove preflight hits both and evaluate hits ONLY batched!
+    single_calls: list[dict[str, Any]] = []
+    batched_calls: list[dict[str, Any]] = []
+    orig_single = bridge.optimize_cl_split
+    orig_batched = bridge.optimize_cl_split_ladder
+
+    def _spy_single(req: Any) -> dict[str, Any]:
+        single_calls.append(dict(req))
+        return orig_single(req)
+
+    def _spy_batched(req: Any) -> dict[str, Any]:
+        batched_calls.append(dict(req))
+        return orig_batched(req)
+
+    monkeypatch.setattr(bridge, "optimize_cl_split", _spy_single)
+    monkeypatch.setattr(bridge, "optimize_cl_split_ladder", _spy_batched)
+
+    preflight_rust_split_bridge(bridge)
+    assert len(single_calls) == 1
+    assert len(batched_calls) == 1
+    assert batched_calls[0]["probe_sizes_reth_wei"] == [1, 2]
+    single_calls.clear()
+    batched_calls.clear()
+
+    obs, deltas = _block_26701700_protocol_fee_observation()
+
+    # 1. Parity mode: ONE single batched FFI call solves all 5 probe sizes with 0 mismatches!
+    ev_parity = _split_eval(
+        obs,
+        tick_deltas_by_venue=deltas,
+        rust_split_mode="parity",
+        rust_split_bridge=bridge,
+    )
+    assert len(batched_calls) == 1
+    assert len(single_calls) == 0
+    assert batched_calls[0]["probe_sizes_reth_wei"] == [
+        10**17,
+        10**18,
+        2 * 10**18,
+        5 * 10**18,
+        20 * 10**18,
+    ]
+    assert ev_parity.rust_split_batched_calls == 1
+    assert ev_parity.rust_split_evaluated_count == 5
+    assert ev_parity.rust_split_parity_mismatches == 0
+    assert ev_parity.rust_split_parity_diffs == ()
+    assert type(ev_parity.rust_split_latency_us) is int
+    assert type(ev_parity.rust_split_speedup_bps) is int
+    parity_record = ev_parity.to_dict()
+    assert parity_record["rust_split_batched_calls"] == 1
+    assert ev_parity.compact_summary_dict()["rust_split_batched_calls"] == 1
+    _assert_split_telemetry_is_pure_int(parity_record)
+
+    # 2. Primary mode: ONE single batched FFI call produces the identical 5-size ladder!
+    ev_primary = _split_eval(
+        obs,
+        tick_deltas_by_venue=deltas,
+        rust_split_mode="primary",
+        rust_split_bridge=bridge,
+    )
+    assert len(batched_calls) == 2
+    assert len(single_calls) == 0
+    assert ev_primary.rust_split_batched_calls == 1
+    assert ev_primary.rust_split_evaluated_count == 5
+    assert ev_primary.rust_split_parity_mismatches == 0
+    assert ev_primary.split_routing_ladder == ev_parity.split_routing_ladder
+    primary_record = ev_primary.to_dict()
+    assert primary_record["rust_split_batched_calls"] == 1
+    _assert_split_telemetry_is_pure_int(primary_record)
+
+    # 3. Verify 0-wei zero-double-counting parity against raw lp_fee + protocol_fee in Rust!
+    raw_pools: list[dict[str, Any]] = []
+    for pool in obs.pools:
+        entry: dict[str, Any] = {"usable": pool["usable"]}
+        for key in (
+            "venue",
+            "orientation",
+            "protocol",
+            "tick",
+            "tick_spacing",
+            "liquidity",
+            "sqrt_price_x96",
+            "fee_pips",
+            "protocol_fee",
+            "fixed_sqrt_ratio_x128",
+            "sqrt_ratio_raw",
+            "fee_u64",
+            "pool_id",
+        ):
+            if pool.get(key) is not None:
+                entry[key] = pool[key]
+        raw_pools.append(entry)
+    c1_raw = next(p for p in raw_pools if p["venue"] == "univ4_eth_reth_c1acf514")
+    assert c1_raw["fee_pips"] == 20_500
+    assert c1_raw["protocol_fee"] == 4_097_000
+    raw_resp = orig_batched(
+        {
+            "exchange_rate_wad": obs.exchange_rate_wad,
+            "base_fee_wei": obs.base_fee_wei,
+            "pools": raw_pools,
+            "probe_sizes_reth_wei": [10**17, 10**18, 2 * 10**18, 5 * 10**18, 20 * 10**18],
+            "incremental_leg_gas": DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS,
+            "tick_deltas_by_venue": {
+                venue: [delta.to_dict() for delta in venue_deltas]
+                for venue, venue_deltas in sorted(deltas.items())
+            },
+        }
+    )
+    raw_ladder = rust_split_ladder_from_response(
+        raw_resp, (10**17, 10**18, 2 * 10**18, 5 * 10**18, 20 * 10**18)
+    )
+    assert raw_ladder == ev_parity.split_routing_ladder == ev_primary.split_routing_ladder
+
+    summary = summarize_shadow_evaluations(
+        [ev_parity, ev_primary],
+        start_ledger=VirtualInventoryLedger(),
+        end_ledger=ev_primary.ledger_after,
+    )
+    assert summary["rust_split_batched_calls"] == 2
+    assert summary["rust_split_evaluated_count"] == 10
+    assert summary["rust_split_parity_mismatches"] == 0
+    _assert_split_telemetry_is_pure_int(summary)
+
+    # 4. Preflight fails closed if optimize_cl_split_ladder returns malformed or errored output.
+    class _BrokenBatchedBridge(_PythonSplitBridge):
+        def optimize_cl_split_ladder(self, request: Any) -> dict[str, Any]:
+            raise FastpathCallError("broken batched ladder")
+
+    with pytest.raises(FastpathCallError, match="broken batched ladder"):
+        preflight_rust_split_bridge(_BrokenBatchedBridge())
+
+    class _MalformedBatchedBridge(_PythonSplitBridge):
+        def optimize_cl_split_ladder(self, request: Any) -> dict[str, Any]:
+            resp = self.optimize_cl_split(request)
+            resp["ladder"].pop()
+            return resp
+
+    with pytest.raises(FastpathCallError, match="malformed"):
+        preflight_rust_split_bridge(_MalformedBatchedBridge())
+
+
+def test_real_rust_scan_tick_bitmaps_live_refresh_and_wave14_2word_parity(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real FastpathBridge scan_tick_bitmaps parity on Wave 14 2-word bitmaps and live shadow."""
+    bridge = _try_wave16_bridge()
+    if bridge is None:
+        pytest.skip("liboasis_core without Wave 16 batched split ladder + bitmap exports")
+
+    # 1. Direct 2-word Wave 14 bitmap parity: c1acf514 -1435 cliff + univ3_100 15-tick bitmap!
+    obs_26701700, _ = _block_26701700_protocol_fee_observation()
+    pools_by_venue = {p["venue"]: p for p in obs_26701700.pools}
+    bm_plan = build_bitmap_word_plan(pools_by_venue, words_per_venue=2)
+
+    def _pack_words(ticks: tuple[int, ...], spacing: int) -> dict[int, int]:
+        words: dict[int, int] = {}
+        for tick in ticks:
+            wpos, bpos = compute_tick_word_and_bit(tick, spacing)
+            words[wpos] = words.get(wpos, 0) | (1 << bpos)
+        return words
+
+    # Include behind-active bits (1556, 1571 on univ3_100; -1230 on c1acf514) that MUST be masked!
+    venue_words: dict[str, dict[int, int]] = {
+        "univ3_100": _pack_words(
+            (
+                1_556,
+                1_571,
+                1_572,
+                1_604,
+                1_609,
+                1_612,
+                1_616,
+                1_618,
+                1_619,
+                1_620,
+                1_650,
+                1_700,
+                1_750,
+                1_792,
+                1_800,
+                1_850,
+                1_900,
+            ),
+            1,
+        ),
+        "univ3_500": _pack_words((1_560, 1_590, 1_690, 1_930, 2_870), 10),
+        "univ4_eth_reth_c1acf514": _pack_words((-1_230, -1_435), 205),
+        "univ4_eth_reth_e8cd99d0": _pack_words((-1_550, -1_660, -1_830, -3_570), 10),
+    }
+    pass2_raw = [
+        (True, _word(venue_words[spec.venue].get(wp, 0)))
+        for spec in bm_plan.venue_specs
+        for wp in spec.word_positions
+    ]
+    audit = cross_check_rust_tick_bitmaps(bridge, bm_plan, pass2_raw, max_ticks_per_venue=8)
+    assert audit is not None
+    assert audit.rust_bitmap_scans == 1
+    assert audit.rust_bitmap_parity_mismatches == 0
+    assert audit.rust_bitmap_parity_diffs == ()
+    assert type(audit.rust_bitmap_latency_ns) is int and audit.rust_bitmap_latency_ns >= 0
+    assert audit.execution_eligible is False
+    assert audit.release_permitted is False
+
+    # 2. Full live shadow CLI run: --use-rust-kernel + --bitmap-refresh-blocks 3 (parity & primary)
+    #    PLUS --rust-split-mode off (verifying bitmap scan runs whenever --use-rust-kernel is on!).
+    panel_path = _write_panel(tmp_path)
+    b1, b2, b3 = 26_694_373, 26_694_374, 26_694_375
+    multicall_over, ticks_by_block = _bitmap_mega_burn_scenario()
+
+    for mode in ("parity", "primary", "off"):
+        out_dir = tmp_path / f"wave16_live_{mode}"
+        node = FakeLiveNode(
+            out_dir,
+            heads=[
+                _header(b1, SPLIT_BASE_FEE),
+                _header(b2, SPLIT_BASE_FEE),
+                _header(b3, SPLIT_BASE_FEE),
+            ],
+            multicall_over=multicall_over,
+            tick_liquidity_by_block=ticks_by_block,
+            max_requests=25,
+        )
+        rc = main(
+            [
+                "--panel",
+                str(panel_path),
+                "--out-dir",
+                str(out_dir),
+                "--rpc-url",
+                RPC_URL,
+                "--max-blocks",
+                "3",
+                "--max-requests",
+                "25",
+                "--min-interval-ms",
+                "0",
+                "--use-rust-kernel",
+                "--rust-split-mode",
+                mode,
+                "--bitmap-refresh-blocks",
+                "3",
+                "--bitmap-words-per-venue",
+                "2",
+                "--bitmap-max-ticks-per-venue",
+                "8",
+                "--bitmap-ekubo-steps",
+                "8",
+            ],
+            http_post=node,
+            clock=lambda: 1_798_044_443_000,
+            rust_bridge=bridge,
+        )
+        assert rc == 0
+        cli_final = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        report = strict_json_loads((out_dir / REPORT_NAME).read_bytes())
+        assert isinstance(report, dict)
+        assert report["fault"] is None
+        assert report["execution_eligible"] is False
+        assert report["release_permitted"] is False
+        assert "rust_bitmap_lib_path" in report["config"]
+
+        blk1, blk2, blk3 = report["blocks"]
+        # Block 1 (initial refresh) & Block 3 (bracket exit refresh): Rust bitmap scan ran!
+        for refresh_blk in (blk1, blk3):
+            assert refresh_blk["bitmap_refresh_count"] == 1
+            assert refresh_blk["rust_bitmap_scans"] == 1
+            assert refresh_blk["rust_bitmap_parity_mismatches"] == 0
+            assert refresh_blk["rust_bitmap_parity_diffs"] == []
+            assert type(refresh_blk["rust_bitmap_mean_latency_us"]) is int
+            assert type(refresh_blk["rust_bitmap_max_latency_us"]) is int
+            assert refresh_blk["bitmap_liquidity_cliffs"]["univ4_eth_reth_c1acf514"] == -1_435
+            _assert_bitmap_telemetry_is_pure_int(refresh_blk)
+            _assert_split_telemetry_is_pure_int(refresh_blk)
+        # Block 2 (cache hit): 0 extra RPCs, 0 Rust bitmap scans!
+        assert blk2["bitmap_cached_hit_blocks"] == 1
+        assert blk2["rust_bitmap_scans"] == 0
+        assert blk2["rust_bitmap_parity_mismatches"] == 0
+        assert blk2["rust_bitmap_mean_latency_us"] is None
+        assert blk2["rust_bitmap_max_latency_us"] is None
+
+        summary = report["summary"]
+        assert summary["rust_bitmap_scans"] == 2
+        assert summary["rust_bitmap_parity_mismatches"] == 0
+        assert type(summary["rust_bitmap_mean_latency_us"]) is int
+        assert type(summary["rust_bitmap_max_latency_us"]) is int
+        assert summary["rust_bitmap_max_latency_us"] >= summary["rust_bitmap_mean_latency_us"]
+        expected_batched = 0 if mode == "off" else 3
+        assert summary["rust_split_batched_calls"] == expected_batched
+        assert summary["rust_split_parity_mismatches"] == 0
+        _assert_bitmap_telemetry_is_pure_int(summary)
+        _assert_split_telemetry_is_pure_int(summary)
+
+        assert cli_final["rust_bitmap_scans"] == 2
+        assert cli_final["rust_bitmap_parity_mismatches"] == 0
+        assert type(cli_final["rust_bitmap_mean_latency_us"]) is int
+        assert type(cli_final["rust_bitmap_max_latency_us"]) is int
+        if mode != "off":
+            assert cli_final["rust_split_batched_calls"] == 3
+        _assert_bitmap_telemetry_is_pure_int(cli_final)
+
+
+def test_rust_bitmap_mismatch_detection_when_fake_bridge_drops_one_tick(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fake Rust bridge dropping 1 initialized tick records rust_bitmap_parity_mismatches == 1."""
+    real_bridge = _try_wave16_bridge()
+    if real_bridge is None:
+        pytest.skip("liboasis_core without Wave 16 batched split ladder + bitmap exports")
+
+    class _DroppingTickBitmapBridge:
+        """Delegates to real FastpathBridge except drops 1 initialized tick on univ3_100."""
+
+        def __init__(self, inner: FastpathBridge, *, also_drop_total: bool = False) -> None:
+            self._inner = inner
+            self._also_drop_total = also_drop_total
+            self.scan_calls: int = 0
+
+        def evaluate_reth_burn(self, payload: Any) -> dict[str, Any]:
+            return self._inner.evaluate_reth_burn(payload)
+
+        def optimize_cl_split(self, request: Any) -> dict[str, Any]:
+            return self._inner.optimize_cl_split(request)
+
+        def optimize_cl_split_ladder(self, request: Any) -> dict[str, Any]:
+            return self._inner.optimize_cl_split_ladder(request)
+
+        def scan_tick_bitmaps(self, request: Any) -> dict[str, Any]:
+            self.scan_calls += 1
+            resp = self._inner.scan_tick_bitmaps(request)
+            for item in resp["results"]:
+                if item["venue"] == "univ3_100" and item["initialized_ticks"]:
+                    item["initialized_ticks"] = item["initialized_ticks"][:-1]
+                    if self._also_drop_total:
+                        item["total_initialized_ticks_in_window"] -= 1
+            return resp
+
+    # 1. Direct cross-check catches 1 dropped tick (both with and without total count drift).
+    obs_26701700, _ = _block_26701700_protocol_fee_observation()
+    pools_by_venue = {p["venue"]: p for p in obs_26701700.pools}
+    bm_plan = build_bitmap_word_plan(pools_by_venue, words_per_venue=2)
+    wpos_100, bpos_100 = compute_tick_word_and_bit(1_572, 1)
+    wpos_c1, bpos_c1 = compute_tick_word_and_bit(-1_435, 205)
+    pass2_raw = [
+        (
+            True,
+            _word(
+                (1 << bpos_100)
+                if (spec.venue == "univ3_100" and wp == wpos_100)
+                else (
+                    (1 << bpos_c1)
+                    if (spec.venue == "univ4_eth_reth_c1acf514" and wp == wpos_c1)
+                    else 0
+                )
+            ),
+        )
+        for spec in bm_plan.venue_specs
+        for wp in spec.word_positions
+    ]
+    for also_drop_total in (False, True):
+        fake = _DroppingTickBitmapBridge(real_bridge, also_drop_total=also_drop_total)
+        audit = cross_check_rust_tick_bitmaps(fake, bm_plan, pass2_raw, max_ticks_per_venue=8)
+        assert audit is not None
+        assert audit.rust_bitmap_scans == 1
+        assert audit.rust_bitmap_parity_mismatches == 1
+        assert "univ3_100.initialized_ticks" in audit.rust_bitmap_parity_diffs
+        if also_drop_total:
+            assert "univ3_100.total_initialized_ticks_in_window" in audit.rust_bitmap_parity_diffs
+
+    # Error / unsafe-flag resilience on parity scan.
+    class _ErrorBitmapBridge:
+        def scan_tick_bitmaps(self, request: Any) -> dict[str, Any]:
+            raise FastpathCallError("bitmap scan boom")
+
+    err_audit = cross_check_rust_tick_bitmaps(
+        _ErrorBitmapBridge(), bm_plan, pass2_raw, max_ticks_per_venue=8
+    )
+    assert err_audit is not None
+    assert err_audit.rust_bitmap_scans == 1
+    assert err_audit.rust_bitmap_parity_mismatches == 4
+    assert err_audit.rust_bitmap_parity_diffs == ("rust_error:FastpathCallError: bitmap scan boom",)
+
+    req_dict = build_rust_tick_bitmap_scan_request(
+        {
+            spec.venue: VenueBitmapDiscovery(
+                venue=spec.venue,
+                protocol=spec.protocol,
+                orientation=spec.orientation,
+                tick_spacing=spec.tick_spacing,
+                active_tick=spec.active_tick,
+                word_positions=spec.word_positions,
+                bitmap_words=(0,) * len(spec.word_positions),
+                total_initialized_ticks_in_window=0,
+                initialized_ticks=(),
+                window_start_tick=spec.active_tick,
+                window_end_tick=spec.active_tick,
+                complete=True,
+                status="ok",
+            )
+            for spec in bm_plan.venue_specs
+        },
+        max_ticks_per_venue=8,
+    )
+    assert len(req_dict["venues"]) == 4
+    mismatches_unsafe, diffs_unsafe = diff_rust_tick_bitmap_scan(
+        {"results": [], "execution_eligible": True, "release_permitted": False},
+        {},
+        {},
+    )
+    assert mismatches_unsafe == 1
+    assert diffs_unsafe == ("response:unsafe_flags",)
+
+    # 2. Live shadow monitor end-to-end (2 blocks: Block 1 refresh + Block 2 cache hit):
+    #    rust_bitmap_scans == 1 and rust_bitmap_parity_mismatches == 1!
+    panel_path = _write_panel(tmp_path)
+    b1, b2 = 26_694_373, 26_694_374
+    multicall_over, ticks_by_block = _bitmap_mega_burn_scenario()
+    out_dir = tmp_path / "bitmap_mismatch_live"
+    node = FakeLiveNode(
+        out_dir,
+        heads=[_header(b1, SPLIT_BASE_FEE), _header(b2, SPLIT_BASE_FEE)],
+        multicall_over={b1 - 1: multicall_over[b1 - 1], b2 - 1: multicall_over[b2 - 1]},
+        tick_liquidity_by_block={b1 - 1: ticks_by_block[b1 - 1], b2 - 1: ticks_by_block[b2 - 1]},
+        max_requests=20,
+    )
+    dropping_bridge = _DroppingTickBitmapBridge(real_bridge, also_drop_total=True)
+    rc = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(out_dir),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "2",
+            "--max-requests",
+            "20",
+            "--min-interval-ms",
+            "0",
+            "--use-rust-kernel",
+            "--bitmap-refresh-blocks",
+            "3",
+            "--bitmap-words-per-venue",
+            "2",
+            "--bitmap-max-ticks-per-venue",
+            "8",
+            "--bitmap-ekubo-steps",
+            "8",
+        ],
+        http_post=node,
+        clock=lambda: 1_798_044_443_000,
+        rust_bridge=dropping_bridge,
+    )
+    assert rc == 0
+    cli_final = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    report = strict_json_loads((out_dir / REPORT_NAME).read_bytes())
+    assert isinstance(report, dict)
+    assert report["fault"] is None
+    assert dropping_bridge.scan_calls == 1
+    blk1, blk2 = report["blocks"]
+    assert blk1["rust_bitmap_scans"] == 1
+    assert blk1["rust_bitmap_parity_mismatches"] == 1
+    assert "univ3_100.initialized_ticks" in blk1["rust_bitmap_parity_diffs"]
+    assert blk2["rust_bitmap_scans"] == 0
+    assert blk2["rust_bitmap_parity_mismatches"] == 0
+    assert report["summary"]["rust_bitmap_scans"] == 1
+    assert report["summary"]["rust_bitmap_parity_mismatches"] == 1
+    assert type(report["summary"]["rust_bitmap_mean_latency_us"]) is int
+    assert type(report["summary"]["rust_bitmap_max_latency_us"]) is int
+    assert cli_final["rust_bitmap_scans"] == 1
+    assert cli_final["rust_bitmap_parity_mismatches"] == 1
+    # Python discovery remained authoritative and still rescued the 20 rETH mega-burn!
+    assert blk1["split_routing_ladder"][-1]["feasible"] is True
+    assert blk1["split_routing_ladder"][-1]["is_split"] is True
+
+
+def test_legacy_bridge_fallback_without_batched_ladder_or_bitmap_scan(
+    tmp_path: Path,
+) -> None:
+    """Mock/legacy bridges lacking optimize_cl_split_ladder or scan_tick_bitmaps degrade cleanly."""
+    obs = _split_obs_26694373()
+    deltas = _split_tick_deltas_5_venue()
+
+    # 1. Pure-Python legacy mock exposing ONLY optimize_cl_split (no batched ladder/bitmap scan).
+    legacy_split = _PythonSplitBridge()
+    assert not hasattr(legacy_split, "optimize_cl_split_ladder")
+    assert not hasattr(legacy_split, "scan_tick_bitmaps")
+    assert supports_batched_split_ladder(legacy_split) is False
+    assert supports_rust_bitmap_scan(legacy_split) is False
+
+    preflight_rust_split_bridge(legacy_split)
+    assert len(legacy_split.requests) == 1
+    legacy_split.requests.clear()
+
+    ev_parity = _split_eval(
+        obs,
+        tick_deltas_by_venue=deltas,
+        rust_split_mode="parity",
+        rust_split_bridge=legacy_split,
+    )
+    assert len(legacy_split.requests) == 1
+    assert ev_parity.rust_split_batched_calls == 0
+    assert ev_parity.rust_split_evaluated_count == 5
+    assert ev_parity.rust_split_parity_mismatches == 0
+
+    ev_primary = _split_eval(
+        obs,
+        tick_deltas_by_venue=deltas,
+        rust_split_mode="primary",
+        rust_split_bridge=legacy_split,
+    )
+    assert len(legacy_split.requests) == 2
+    assert ev_primary.rust_split_batched_calls == 0
+    assert ev_primary.rust_split_evaluated_count == 5
+    assert ev_primary.split_routing_ladder == ev_parity.split_routing_ladder
+
+    summary = summarize_shadow_evaluations(
+        [ev_parity, ev_primary],
+        start_ledger=VirtualInventoryLedger(),
+        end_ledger=ev_primary.ledger_after,
+    )
+    assert summary["rust_split_batched_calls"] == 0
+    assert summary["rust_bitmap_scans"] == 0
+    assert summary["rust_bitmap_parity_mismatches"] == 0
+    assert summary["rust_bitmap_mean_latency_us"] is None
+    assert summary["rust_bitmap_max_latency_us"] is None
+    _assert_split_telemetry_is_pure_int(summary)
+
+    # 2. Live shadow monitor with custom mock burn + split bridges lacking scan_tick_bitmaps
+    #    handles bitmap refresh blocks cleanly without raising!
+    class _LegacyBurnAndSplitBridge(_PythonSplitBridge):
+        def evaluate_reth_burn(self, payload: Any) -> dict[str, Any]:
+            # Not triggered when observed_burns is empty and idle collateral is evaluated only
+            # with a valid bridge: return minimal fail-closed regime response if invoked.
+            real = _try_split_bridge(require_reth_burn=True)
+            if real is not None:
+                return real.evaluate_reth_burn(payload)
+            raise FastpathCallError("no native reth_burn")
+
+    real_bridge = _try_split_bridge(require_reth_burn=True)
+    if real_bridge is not None:
+        panel_path = _write_panel(tmp_path)
+        b1 = 26_694_373
+        multicall_over, ticks_by_block = _bitmap_mega_burn_scenario()
+        out_dir = tmp_path / "legacy_bridge_bitmap_run"
+        node = FakeLiveNode(
+            out_dir,
+            heads=[_header(b1, SPLIT_BASE_FEE)],
+            multicall_over={b1 - 1: multicall_over[b1 - 1]},
+            tick_liquidity_by_block={b1 - 1: ticks_by_block[b1 - 1]},
+            max_requests=15,
+        )
+        legacy_combined = _LegacyBurnAndSplitBridge()
+        report = run_live_shadow(
+            panel_path,
+            out_dir,
+            rpc_url=RPC_URL,
+            max_blocks=1,
+            max_requests=15,
+            min_interval_ms=0,
+            use_rust_kernel=True,
+            rust_bridge=legacy_combined,
+            rust_split_mode="parity",
+            rust_split_bridge=legacy_combined,
+            bitmap_refresh_blocks=3,
+            http_post=node,
+            clock=lambda: 1_798_044_443_000,
+            emit_line=lambda _: None,
+        )
+        assert report["fault"] is None
+        assert report["summary"]["rust_split_batched_calls"] == 0
+        assert report["summary"]["rust_split_parity_mismatches"] == 0
+        assert report["summary"]["rust_bitmap_scans"] == 0
+        assert report["summary"]["rust_bitmap_parity_mismatches"] == 0
+        assert report["summary"]["rust_bitmap_mean_latency_us"] is None
+        assert report["summary"]["rust_bitmap_max_latency_us"] is None
+
+        # 3. Simulated pre-Wave-16 FastpathBridge (missing new C symbols) degrades cleanly!
+        saved_lad = real_bridge._optimize_cl_split_ladder_fn
+        saved_bm = real_bridge._scan_tick_bitmaps_fn
+        try:
+            real_bridge._optimize_cl_split_ladder_fn = None
+            real_bridge._scan_tick_bitmaps_fn = None
+            assert supports_batched_split_ladder(real_bridge) is False
+            assert supports_rust_bitmap_scan(real_bridge) is False
+            preflight_rust_split_bridge(real_bridge)
+            ev_fb = _split_eval(
+                obs,
+                tick_deltas_by_venue=deltas,
+                rust_split_mode="parity",
+                rust_split_bridge=real_bridge,
+            )
+            assert ev_fb.rust_split_batched_calls == 0
+            assert ev_fb.rust_split_parity_mismatches == 0
+            assert ev_fb.rust_split_evaluated_count == 5
+        finally:
+            real_bridge._optimize_cl_split_ladder_fn = saved_lad
+            real_bridge._scan_tick_bitmaps_fn = saved_bm
+
+        # Invalid rust_bitmap_bridge fails closed before any I/O.
+        with pytest.raises(TypeError, match="scan_tick_bitmaps"):
+            run_live_shadow(
+                panel_path,
+                tmp_path / "bad_bm_bridge",
+                rpc_url=RPC_URL,
+                rust_bitmap_bridge=object(),  # type: ignore[arg-type]
+            )
