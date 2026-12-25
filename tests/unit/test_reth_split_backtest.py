@@ -19,12 +19,17 @@ from oasis_agent.fastpath.burn_competition import (
 from oasis_agent.fastpath.burn_competition import (
     SIZE_BUCKET_LABELS as COMP_SIZE_LABELS,
 )
+from oasis_agent.fastpath.cl_multitick_router import (
+    TickLiquidityDelta,
+    build_multivenue_split_ladder,
+)
 from oasis_agent.fastpath.reth_split_backtest import (
     DEFAULT_EKUBO_ATOMIC_GAS,
     DEFAULT_INCREMENTAL_LEG_GAS,
     DEFAULT_INVENTORY_1D_GAS,
     DEFAULT_INVENTORY_CAP_RETH_WEI,
     DEFAULT_SINGLE_ATOMIC_GAS,
+    MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS,
     PROBE_SCHEMA,
     REGIME_DUAL_SPLIT,
     REGIME_LIGHT_INVENTORY,
@@ -52,6 +57,10 @@ PROBE_BLOCK = 26_701_700
 PROBE_BLOCK_HASH = "0x" + "ab" * 32
 TRACKED_BURNER = "0x000000003f645570b6f04a9db0f0623c96a2b081"
 ATOMIC_BURNER = "0x" + "44" * 20
+C1_PROTOCOL_FEE = 4_097_000
+E8_PROTOCOL_FEE = 512_125
+C1_EVM_RETH_OUT_WEI = 5_084_749_900_694_520_684
+C1_EVM_EXACT_ETH_IN_WEI = 5_967_336_322_398_841_549
 
 
 def _tx_hash(idx: int) -> str:
@@ -68,6 +77,7 @@ def _make_probe(
     pools: list[dict[str, Any]] | None = None,
     tick_deltas_by_venue: dict[str, list[dict[str, Any]]] | None = None,
     fault: dict[str, Any] | None = None,
+    with_univ4_protocol_fees: bool = False,
 ) -> dict[str, Any]:
     """Build a Wave-14-calibrated synthetic probe matching real mainnet pool geometry.
 
@@ -151,6 +161,19 @@ def _make_probe(
             "venue": "ekubo_eth_reth_964a1828",
         },
     ]
+    if with_univ4_protocol_fees:
+        default_pools[2] = {
+            **default_pools[2],
+            "lp_fee_pips": 20500,
+            "protocol_fee": C1_PROTOCOL_FEE,
+            "swap_fee_pips": 21480,
+        }
+        default_pools[3] = {
+            **default_pools[3],
+            "lp_fee_pips": 500,
+            "protocol_fee": E8_PROTOCOL_FEE,
+            "swap_fee_pips": 625,
+        }
     default_deltas: dict[str, list[dict[str, Any]]] = {
         "ekubo_eth_reth_964a1828": [
             {"tick": -166000, "liquidity_net": "0"},
@@ -838,3 +861,493 @@ def test_cli_end_to_end_and_overwrite_guard(
     )
     assert rc_float == 2
     assert not (tmp_path / "never.json").exists()
+
+
+# --------------------------------------------------------------------------- Wave 17 upgrades
+
+
+class _RecordingBatchedKernel:
+    """Pure-Python mock exposing both ``optimize_cl_split_ladder`` and ``optimize_cl_split``."""
+
+    def __init__(self, *, support_batched: bool = True) -> None:
+        self.batched_requests: list[dict[str, Any]] = []
+        self.single_requests: list[dict[str, Any]] = []
+        if not support_batched:
+            # Remove attribute dynamically via a subclass/instance trick handled below.
+            pass
+
+    @staticmethod
+    def _eval(request: Mapping[str, Any]) -> dict[str, Any]:
+        raw_deltas = request.get("tick_deltas_by_venue") or {}
+        deltas = {
+            venue: tuple(TickLiquidityDelta(e["tick"], int(e["liquidity_net"])) for e in entries)
+            for venue, entries in raw_deltas.items()
+        }
+        plans = build_multivenue_split_ladder(
+            request["pools"],
+            request["exchange_rate_wad"],
+            request["base_fee_wei"],
+            probe_sizes_reth_wei=tuple(request["probe_sizes_reth_wei"]),
+            incremental_leg_gas=request["incremental_leg_gas"],
+            max_legs=request.get("max_legs", 3),
+            tick_deltas_by_venue=deltas or None,
+        )
+        return {
+            "exchange_rate_wad": request["exchange_rate_wad"],
+            "base_fee_wei": request["base_fee_wei"],
+            "ladder": [plan.to_dict() for plan in plans],
+            "execution_eligible": False,
+            "release_permitted": False,
+        }
+
+    def optimize_cl_split_ladder(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        self.batched_requests.append(dict(request))
+        return self._eval(request)
+
+    def optimize_cl_split(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        self.single_requests.append(dict(request))
+        return self._eval(request)
+
+
+class _SingleOnlyKernel:
+    """Mock exposing ONLY ``optimize_cl_split`` (no ``optimize_cl_split_ladder``)."""
+
+    def __init__(self) -> None:
+        self.single_requests: list[dict[str, Any]] = []
+
+    def optimize_cl_split(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        self.single_requests.append(dict(request))
+        return _RecordingBatchedKernel._eval(request)
+
+
+def test_univ4_protocol_fee_parsing_zero_double_count_and_fail_closed() -> None:
+    legacy_probe = _make_probe(with_univ4_protocol_fees=False)
+    proto_probe = _make_probe(with_univ4_protocol_fees=True)
+
+    legacy_book = parse_probe_orderbook(legacy_probe)
+    assert legacy_book.has_active_protocol_fee is False
+    assert legacy_book.univ4_protocol_fees["univ4_eth_reth_c1acf514"].protocol_fee == 0
+    assert legacy_book.univ4_protocol_fees["univ4_eth_reth_c1acf514"].swap_fee_pips == 20_500
+
+    proto_book = parse_probe_orderbook(proto_probe)
+    assert proto_book.has_active_protocol_fee is True
+    c1_info = proto_book.univ4_protocol_fees["univ4_eth_reth_c1acf514"]
+    e8_info = proto_book.univ4_protocol_fees["univ4_eth_reth_e8cd99d0"]
+    assert c1_info.lp_fee_pips == 20_500
+    assert c1_info.protocol_fee == C1_PROTOCOL_FEE
+    assert c1_info.directional_protocol_fee_pips == 1_000
+    assert c1_info.swap_fee_pips == 21_480
+    assert e8_info.lp_fee_pips == 500
+    assert e8_info.protocol_fee == E8_PROTOCOL_FEE
+    assert e8_info.directional_protocol_fee_pips == 125
+    assert e8_info.swap_fee_pips == 625
+
+    # Pool dict preserves raw LP fee_pips alongside protocol_fee (zero pre-folding/double-count).
+    by_venue = {pool["venue"]: pool for pool in proto_book.pools}
+    assert by_venue["univ4_eth_reth_c1acf514"]["fee_pips"] == 20_500
+    assert by_venue["univ4_eth_reth_c1acf514"]["protocol_fee"] == C1_PROTOCOL_FEE
+    assert by_venue["univ4_eth_reth_e8cd99d0"]["fee_pips"] == 500
+    assert by_venue["univ4_eth_reth_e8cd99d0"]["protocol_fee"] == E8_PROTOCOL_FEE
+    assert "protocol_fee" not in by_venue["univ3_100"]
+
+    # Exact 0-wei EVM match on block 26,701,700 UniV4 c1acf514 swap (5.084749... rETH out).
+    c1_only = _make_probe(
+        pools=[proto_probe["pools"][2]],
+        tick_deltas_by_venue={
+            "univ4_eth_reth_c1acf514": proto_probe["tick_deltas_by_venue"][
+                "univ4_eth_reth_c1acf514"
+            ]
+        },
+    )
+    c1_panel = _make_panel([(26_701_700, C1_EVM_RETH_OUT_WEI, 180_903_106)])
+    c1_rep = run_split_backtest(
+        c1_panel,
+        c1_only,
+        bribe_share_bps=0,
+        include_burn_rows=True,
+    )
+    assert c1_rep["burns"][0]["bitmap_all_in_cost_wei"] == str(C1_EVM_EXACT_ETH_IN_WEI)
+
+    # Explicit protocol_fee=0 and protocol_fee=None match omitted protocol_fee.
+    zero_pools = [dict(p) for p in legacy_probe["pools"]]
+    zero_pools[2]["protocol_fee"] = 0
+    zero_pools[3]["protocol_fee"] = None
+    zero_probe = _make_probe(pools=zero_pools)
+    p = _make_panel([(26_680_007, 5 * WAD, 150_000_000)])
+    assert (
+        run_split_backtest(p, legacy_probe, bribe_share_bps=10)["totals"]
+        == run_split_backtest(p, zero_probe, bribe_share_bps=10)["totals"]
+    )
+
+    # Fail-closed negative controls on invalid / inconsistent protocol_fee fields.
+    bad_cases: list[tuple[int, dict[str, Any]]] = [
+        (2, {"protocol_fee": 1_001}),  # directional > MAX_PROTOCOL_FEE
+        (2, {"protocol_fee": 0x0100_0000}),  # > uint24
+        (2, {"protocol_fee": -1}),
+        (2, {"protocol_fee": True}),
+        (0, {"protocol_fee": 125}),  # UniV3 cannot carry protocol_fee
+        (4, {"protocol_fee": 125}),  # Ekubo cannot carry protocol_fee
+        (2, {"lp_fee_pips": 21_480, "protocol_fee": C1_PROTOCOL_FEE}),  # lp_fee_pips != fee_pips
+        (2, {"protocol_fee": C1_PROTOCOL_FEE, "swap_fee_pips": 20_500}),  # wrong swap_fee_pips
+    ]
+    for pool_idx, overrides in bad_cases:
+        pools_copy = [dict(pool) for pool in legacy_probe["pools"]]
+        pools_copy[pool_idx].update(overrides)
+        bad_probe = _make_probe(pools=pools_copy)
+        with pytest.raises((TypeError, ValueError)):
+            parse_probe_orderbook(bad_probe)
+
+
+def test_compare_legacy_lp_fee_counterfactual_impact_attribution() -> None:
+    proto_probe = _make_probe(with_univ4_protocol_fees=True)
+    legacy_probe = _make_probe(with_univ4_protocol_fees=False)
+    # Include a burn whose spread sits right between legacy (~66 bps) and protocol_fee (~56 bps),
+    # plus multi-bucket burns touching UniV4 c1acf514 so both route & regime changes are observed.
+    panel = _make_panel(
+        [
+            (26_680_001, 5 * 10**16, 25_000_000),  # 0.05 rETH
+            (26_680_002, 5 * 10**17, 150_000_000),  # 0.5 rETH
+            (26_680_003, 2 * WAD, 150_000_000),  # 2 rETH
+            (26_680_004, 5 * WAD, 150_000_000),  # 5 rETH (touches c1acf514 heavily!)
+            (26_680_005, 10 * WAD, 80_000_000),  # 10 rETH
+            (26_680_006, 25 * WAD, 150_000_000),  # 25 rETH mega-burn
+            # At 60 bps bribe, a 5 rETH burn is profitable under legacy lp_fee_only (~65 bps
+            # spread) but flips unprofitable once the ~10 bps c1acf514 protocolFee is charged!
+            (26_680_007, 5 * WAD, 500_000_000),
+        ]
+    )
+
+    rep_default = run_split_backtest(panel, proto_probe, bribe_share_bps=60)
+    assert "protocol_fee_impact" not in rep_default
+    assert rep_default["parameters"]["compare_legacy_lp_fee"] is False
+
+    rep_cmp = run_split_backtest(panel, proto_probe, bribe_share_bps=60, compare_legacy_lp_fee=True)
+    rep_legacy = run_split_backtest(panel, legacy_probe, bribe_share_bps=60)
+    _assert_no_floats_anywhere(rep_cmp)
+
+    impact = rep_cmp["protocol_fee_impact"]
+    assert impact["burns_compared"] == 7
+    assert impact["univ4_protocol_fee_pips_by_venue"] == {
+        "univ4_eth_reth_c1acf514": {
+            "lp_fee_pips": 20_500,
+            "protocol_fee": C1_PROTOCOL_FEE,
+            "directional_protocol_fee_pips": 1_000,
+            "swap_fee_pips": 21_480,
+            "protocol_fee_delta_pips": 980,
+        },
+        "univ4_eth_reth_e8cd99d0": {
+            "lp_fee_pips": 500,
+            "protocol_fee": E8_PROTOCOL_FEE,
+            "directional_protocol_fee_pips": 125,
+            "swap_fee_pips": 625,
+            "protocol_fee_delta_pips": 125,
+        },
+    }
+    assert impact["burns_with_route_change"] > 0
+    assert impact["burns_with_regime_change"] > 0
+    assert impact["burns_with_cost_increase"] > 0
+    assert int(impact["total_cost_increase_wei"]) > 0
+    assert int(impact["max_single_burn_cost_increase_wei"]) > 0
+    assert (
+        impact["legacy_lp_fee_only_selected_net_profit_wei"]
+        == rep_legacy["totals"]["total_selected_net_profit_wei"]
+    )
+    assert (
+        impact["with_protocol_fee_selected_net_profit_wei"]
+        == rep_cmp["totals"]["total_selected_net_profit_wei"]
+    )
+    delta_profit = int(impact["selected_net_profit_delta_wei"])
+    assert delta_profit < 0
+    assert int(impact["phantom_profit_removed_wei"]) == -delta_profit
+    assert int(rep_legacy["totals"]["total_selected_net_profit_wei"]) + delta_profit == int(
+        rep_cmp["totals"]["total_selected_net_profit_wei"]
+    )
+    assert impact["legacy_lp_fee_only_regime_counts"] == rep_legacy["totals"]["regime_counts"]
+    assert impact["with_protocol_fee_regime_counts"] == rep_cmp["totals"]["regime_counts"]
+
+    # Comparing on an older probe with protocol_fee=0 reports exact zero deltas.
+    rep_legacy_cmp = run_split_backtest(
+        panel, legacy_probe, bribe_share_bps=60, compare_legacy_lp_fee=True
+    )
+    zero_impact = rep_legacy_cmp["protocol_fee_impact"]
+    assert zero_impact["burns_with_route_change"] == 0
+    assert zero_impact["burns_with_regime_change"] == 0
+    assert zero_impact["total_cost_increase_wei"] == "0"
+    assert zero_impact["selected_net_profit_delta_wei"] == "0"
+    assert zero_impact["phantom_profit_removed_wei"] == "0"
+
+
+def test_tri_split_3leg_gas_calibrated_osaka_evm_accounting() -> None:
+    probe = _make_probe(with_univ4_protocol_fees=True)
+    # 0.05 rETH at 0.9 gwei -> 1-leg single_atomic (unaffected by tri_split_3leg_gas)
+    # 25 rETH at 0.15 gwei -> 3-leg tri_split (profitable under both)
+    # 25 rETH at 250 gwei -> 3-leg tri_split penalized by exact calibrated Osaka delta
+    panel = _make_panel(
+        [
+            (26_680_001, 5 * 10**16, 900_000_000),
+            (26_680_002, 25 * WAD, 150_000_000),
+            (26_680_003, 25 * WAD, 250 * GWEI),
+        ]
+    )
+    ideal_3leg_gas = DEFAULT_SINGLE_ATOMIC_GAS + 2 * DEFAULT_INCREMENTAL_LEG_GAS
+    rep_default = run_split_backtest(panel, probe, bribe_share_bps=15, include_burn_rows=True)
+    rep_ideal = run_split_backtest(
+        panel,
+        probe,
+        bribe_share_bps=15,
+        tri_split_3leg_gas=ideal_3leg_gas,
+        include_burn_rows=True,
+    )
+    assert rep_default["totals"] == rep_ideal["totals"]
+    assert [r["bitmap_net_wei"] for r in rep_default["burns"]] == [
+        r["bitmap_net_wei"] for r in rep_ideal["burns"]
+    ]
+    assert [r["selected_regime"] for r in rep_default["burns"]] == [
+        r["selected_regime"] for r in rep_ideal["burns"]
+    ]
+
+    rep_osaka = run_split_backtest(
+        panel,
+        probe,
+        bribe_share_bps=15,
+        tri_split_3leg_gas=MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS,
+        include_burn_rows=True,
+    )
+    assert rep_osaka["parameters"]["tri_split_3leg_gas"] == MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS
+    _assert_no_floats_anywhere(rep_osaka)
+
+    # 1-leg burn is completely unaffected by tri_split_3leg_gas.
+    assert rep_osaka["burns"][0]["bitmap_legs"] == 1
+    assert rep_osaka["burns"][0]["bitmap_net_wei"] == rep_default["burns"][0]["bitmap_net_wei"]
+    assert rep_osaka["burns"][0]["bitmap_atomic_gas"] == DEFAULT_SINGLE_ATOMIC_GAS
+
+    # 3-leg burn at 0.15 gwei drops by EXACTLY (406,678 - 312,320) * base_fee_wei.
+    extra_gas_units = MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS - ideal_3leg_gas
+    assert extra_gas_units == 94_358
+    row_def = rep_default["burns"][1]
+    row_osaka = rep_osaka["burns"][1]
+    assert row_osaka["bitmap_legs"] == 3
+    assert row_osaka["bitmap_atomic_gas"] == MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS
+    assert (
+        int(row_def["bitmap_net_wei"]) - int(row_osaka["bitmap_net_wei"])
+        == extra_gas_units * 150_000_000
+    )
+
+    # Confirm high-fee 3-leg burn is penalized by exact calibrated gas delta.
+    row_hi_def = rep_default["burns"][2]
+    row_hi_osaka = rep_osaka["burns"][2]
+    if row_hi_osaka["bitmap_legs"] == 3:
+        assert (
+            int(row_hi_def["bitmap_net_wei"]) - int(row_hi_osaka["bitmap_net_wei"])
+            == extra_gas_units * 250 * GWEI
+        )
+
+    # Explicit regime flip test: at 5 gwei and 38 bps bribe, 25 rETH routes as a 3-leg split
+    # that is profitable at ideal 312,320 gas (+0.000265 ETH) but flips unprofitable at
+    # measured Osaka 406,678 gas (-0.000207 ETH, exact delta = 94,358 * 5 gwei).
+    flip_fee = 5 * GWEI
+    flip_panel = _make_panel([(26_680_010, 25 * WAD, flip_fee)])
+    flip_def = run_split_backtest(flip_panel, probe, bribe_share_bps=38, include_burn_rows=True)
+    flip_osaka = run_split_backtest(
+        flip_panel,
+        probe,
+        bribe_share_bps=38,
+        tri_split_3leg_gas=MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS,
+        include_burn_rows=True,
+    )
+    assert flip_def["burns"][0]["bitmap_legs"] == 3
+    assert flip_def["burns"][0]["selected_regime"] == REGIME_TRI_SPLIT
+    assert flip_osaka["burns"][0]["selected_regime"] == REGIME_UNPROFITABLE
+    assert (
+        int(flip_def["burns"][0]["bitmap_net_wei"]) - int(flip_osaka["burns"][0]["bitmap_net_wei"])
+        == extra_gas_units * flip_fee
+    )
+
+    # Negative controls on tri_split_3leg_gas and compare_legacy_lp_fee.
+    for bad_gas in (-1, True, 406678.0, "406678"):
+        with pytest.raises((TypeError, ValueError)):
+            run_split_backtest(
+                flip_panel,
+                probe,
+                bribe_share_bps=15,
+                tri_split_3leg_gas=bad_gas,  # type: ignore[arg-type]
+            )
+    with pytest.raises(TypeError):
+        run_split_backtest(
+            flip_panel,
+            probe,
+            bribe_share_bps=15,
+            compare_legacy_lp_fee=1,  # type: ignore[arg-type]
+        )
+
+
+def test_rust_batched_ladder_chunking_and_single_size_fallback() -> None:
+    full_probe = _make_probe(with_univ4_protocol_fees=True)
+    # Keep 2 venues (univ3_100 + univ4 c1acf514 with protocol_fee) so 69 unique sizes
+    # exercise 32-size chunking, single-size fallback, and multi-leg routing quickly.
+    two_pools = [full_probe["pools"][0], full_probe["pools"][2]]
+    probe = _make_probe(
+        pools=two_pools,
+        tick_deltas_by_venue={
+            "univ3_100": full_probe["tick_deltas_by_venue"]["univ3_100"],
+            "univ4_eth_reth_c1acf514": full_probe["tick_deltas_by_venue"][
+                "univ4_eth_reth_c1acf514"
+            ],
+        },
+    )
+    # 35 unique sizes at fee 100M -> 2 batched calls (32 + 3) per mode = 4 batched calls.
+    # 33 unique sizes at fee 200M -> 1 batched (32) + 1 single (1) per mode = 2 batched + 2 single.
+    # 1 unique size at fee 300M -> 1 single (1) per mode = 2 single calls.
+    specs: list[tuple[int, int, int | None]] = []
+    blk = 26_681_000
+    for i in range(1, 36):
+        specs.append((blk, i * 10**16, 100_000_000))
+        blk += 1
+    for i in range(1, 34):
+        specs.append((blk, i * 10**16, 200_000_000))
+        blk += 1
+    specs.append((blk, 5 * WAD, 300_000_000))
+    panel = _make_panel(specs)
+
+    batched_kernel = _RecordingBatchedKernel()
+    py_rep = run_split_backtest(panel, probe, bribe_share_bps=15, max_legs=2)
+    rust_rep = run_split_backtest(
+        panel,
+        probe,
+        bribe_share_bps=15,
+        max_legs=2,
+        bridge=batched_kernel,
+        perf_counter_ns=lambda: 10_000,
+    )
+    assert rust_rep["route_engine"]["primary"] == "rust"
+    rk = rust_rep["route_engine"]["rust_kernel"]
+    assert rk["status"] == "ok"
+    assert rk["parity_ok"] is True
+    assert rk["rust_parity_mismatches"] == 0
+    assert rk["rust_batched_ladder_calls"] == 6
+    assert rk["rust_requests"] == 10
+    assert len(batched_kernel.batched_requests) == 6
+    assert len(batched_kernel.single_requests) == 4
+    assert all(
+        2 <= len(req["probe_sizes_reth_wei"]) <= 32 for req in batched_kernel.batched_requests
+    )
+    assert all(len(req["probe_sizes_reth_wei"]) == 1 for req in batched_kernel.single_requests)
+    assert rust_rep["totals"] == py_rep["totals"]
+
+    # Mock lacking optimize_cl_split_ladder falls back cleanly to optimize_cl_split.
+    single_only = _SingleOnlyKernel()
+    fb_rep = run_split_backtest(
+        panel,
+        probe,
+        bribe_share_bps=15,
+        max_legs=2,
+        bridge=single_only,
+        perf_counter_ns=lambda: 10_000,
+    )
+    assert fb_rep["route_engine"]["primary"] == "rust"
+    fb_rk = fb_rep["route_engine"]["rust_kernel"]
+    assert fb_rk["rust_batched_ladder_calls"] == 0
+    assert fb_rk["rust_requests"] == 10
+    assert fb_rk["rust_parity_mismatches"] == 0
+    assert all(len(req["probe_sizes_reth_wei"]) <= 32 for req in single_only.single_requests)
+    assert fb_rep["totals"] == py_rep["totals"]
+
+
+def test_real_rust_bridge_protocol_fee_batched_ladder_and_compare_legacy_zero_wei_parity() -> None:
+    try:
+        bridge = FastpathBridge()
+    except FastpathUnavailableError as exc:
+        pytest.skip(f"liboasis_core not built: {exc}")
+    if getattr(bridge, "_optimize_cl_split_ladder_fn", None) is None:
+        pytest.skip("liboasis_core lacks oasis_optimize_cl_split_ladder_json")
+
+    panel = _multi_bucket_panel()
+    probe = _make_probe(with_univ4_protocol_fees=True)
+    bribes = _six_band_bribe_fixture()
+
+    py_rep = run_split_backtest(
+        panel,
+        probe,
+        bribes,
+        tri_split_3leg_gas=MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS,
+        compare_legacy_lp_fee=True,
+        include_burn_rows=True,
+    )
+    rust_rep = run_split_backtest(
+        panel,
+        probe,
+        bribes,
+        tri_split_3leg_gas=MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS,
+        bridge=bridge,
+        rust_parity_all=True,
+        compare_legacy_lp_fee=True,
+        include_burn_rows=True,
+    )
+    assert rust_rep["route_engine"]["primary"] == "rust"
+    rk = rust_rep["route_engine"]["rust_kernel"]
+    assert rk["status"] == "ok"
+    assert rk["parity_ok"] is True
+    assert rk["rust_parity_mismatches"] == 0
+    # _multi_bucket_panel has 3 sizes at 150M and 2 sizes at 80M -> 2 batched groups * 2 modes = 4.
+    assert rk["rust_batched_ladder_calls"] == 4
+    assert rust_rep["totals"] == py_rep["totals"]
+    assert rust_rep["protocol_fee_impact"] == py_rep["protocol_fee_impact"]
+    assert rust_rep["by_size_bucket"] == py_rep["by_size_bucket"]
+    assert rust_rep["by_base_fee_band"] == py_rep["by_base_fee_band"]
+    assert rust_rep["top_largest_burns"] == py_rep["top_largest_burns"]
+    assert rust_rep["burns"] == py_rep["burns"]
+    assert int(rust_rep["protocol_fee_impact"]["total_cost_increase_wei"]) > 0
+    _assert_no_floats_anywhere(rust_rep)
+
+
+def test_cli_compare_legacy_lp_fee_and_tri_split_3leg_gas_flags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    panel_path = tmp_path / "panel.json"
+    probe_path = tmp_path / "probe.json"
+    out_path = tmp_path / "out_wave17.json"
+
+    panel_path.write_bytes(canonical_json(_multi_bucket_panel()))
+    probe_path.write_bytes(canonical_json(_make_probe(with_univ4_protocol_fees=True)))
+
+    rc = cli.main(
+        [
+            "--panel",
+            str(panel_path),
+            "--probe",
+            str(probe_path),
+            "--out",
+            str(out_path),
+            "--bribe-share-bps",
+            "20",
+            "--tri-split-3leg-gas",
+            str(MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS),
+            "--compare-legacy-lp-fee",
+        ]
+    )
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert "protocol_fee_impact" in summary
+    assert int(summary["protocol_fee_impact"]["total_cost_increase_wei"]) > 0
+
+    loaded = loads_strict_json(out_path.read_bytes())
+    assert loaded["parameters"]["tri_split_3leg_gas"] == MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS
+    assert loaded["parameters"]["compare_legacy_lp_fee"] is True
+    assert loaded["protocol_fee_impact"] == summary["protocol_fee_impact"]
+    _assert_no_floats_anywhere(loaded)
+
+    # Reject non-integer --tri-split-3leg-gas cleanly.
+    with pytest.raises(SystemExit) as exc_info:
+        cli.build_arg_parser().parse_args(
+            [
+                "--panel",
+                str(panel_path),
+                "--probe",
+                str(probe_path),
+                "--out",
+                str(tmp_path / "bad.json"),
+                "--tri-split-3leg-gas",
+                "-10",
+            ]
+        )
+    assert exc_info.value.code == 2

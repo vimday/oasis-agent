@@ -16,8 +16,9 @@ Passes 2 and 3 are prefixed with ``getBlockNumber()`` + ``getLastBlockHash()`` g
 match the pinned header, so all four reads provably observe the same block.
 
 Then compares on the exact same block: (A) single-active-tick split ladder, (B) bitmap-discovered
-exact multi-tick split ladder, and optionally (C) compiled Rust ``FastpathBridge.optimize_cl_split``
-0-wei parity with integer latency.
+exact multi-tick split ladder, and optionally (C) compiled Rust single-FFI batched
+``FastpathBridge.optimize_cl_split_ladder`` + ``FastpathBridge.scan_tick_bitmaps`` 0-wei / 0-tick
+parity with integer latency.
 
 Hard safety invariants:
 - Observation only: zero keys, zero signing, zero broadcasts, never reads ``.env``.
@@ -36,7 +37,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, Final, Protocol, runtime_checkable
 
 import httpx
 from eth_hash.auto import keccak
@@ -66,9 +67,12 @@ from oasis_agent.fastpath.cl_tick_bitmap import (
     MIN_EKUBO_STEPS,
     MIN_MAX_TICKS_PER_VENUE,
     MIN_WORDS_PER_VENUE,
+    TickBitmapPlan,
+    VenueBitmapDiscovery,
     build_bitmap_word_plan,
     build_exact_tick_liquidity_plan,
     decode_exact_tick_liquidity_with_profiles,
+    extract_initialized_ticks_from_bitmaps,
     extract_tick_bitmap_discovery,
     tick_deltas_to_json,
 )
@@ -105,6 +109,9 @@ DEFAULT_SPLIT_EXTRA_LEG_GAS: Final[int] = 48_500
 DEFAULT_PROBE_SIZES: Final[str] = "0.1,1,2,5,10,20,50"
 BLIND_ADJACENT_TICK_STEPS: Final[int] = 3
 BPS: Final[int] = 10_000
+MAX_RUST_LADDER_BATCH_SIZE: Final[int] = 32
+RUST_LADDER_MODE_BATCHED: Final[str] = "batched_single_ffi"
+RUST_LADDER_MODE_PER_SIZE: Final[str] = "per_size_ffi"
 
 SEL_GET_CHAIN_ID: Final[bytes] = keccak(b"getChainId()")[:4]
 SEL_GET_LAST_BLOCK_HASH: Final[bytes] = keccak(b"getLastBlockHash()")[:4]
@@ -145,6 +152,38 @@ class ClSplitKernel(Protocol):
     """Subset of :class:`FastpathBridge` used for the optional Rust parity check."""
 
     def optimize_cl_split(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class _BatchedClSplitKernel(Protocol):
+    """Optional single-FFI batched ladder optimizer on :class:`FastpathBridge`."""
+
+    def optimize_cl_split_ladder(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class _BitmapScanKernel(Protocol):
+    """Optional compiled tickBitmap scanner on :class:`FastpathBridge`."""
+
+    def scan_tick_bitmaps(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
+def _supports_batched_ladder(kernel: ClSplitKernel) -> bool:
+    if not isinstance(kernel, _BatchedClSplitKernel):
+        return False
+    return not (
+        isinstance(kernel, FastpathBridge)
+        and getattr(kernel, "_optimize_cl_split_ladder_fn", None) is None
+    )
+
+
+def _supports_bitmap_scan(kernel: ClSplitKernel) -> bool:
+    if not isinstance(kernel, _BitmapScanKernel):
+        return False
+    return not (
+        isinstance(kernel, FastpathBridge)
+        and getattr(kernel, "_scan_tick_bitmaps_fn", None) is None
+    )
 
 
 def _utc_now() -> datetime:
@@ -369,6 +408,155 @@ def build_ladder_comparison(
     return rows
 
 
+def build_rust_tick_bitmap_request(
+    bitmap_plan: TickBitmapPlan,
+    discovery: Mapping[str, VenueBitmapDiscovery],
+    *,
+    max_ticks_per_venue: int,
+) -> dict[str, Any]:
+    """Build a strict-int request for compiled Rust ``FastpathBridge.scan_tick_bitmaps``."""
+    venues_req: list[dict[str, Any]] = []
+    for spec in bitmap_plan.venue_specs:
+        disc = discovery.get(spec.venue)
+        if disc is None or disc.status == "invalid_bitmap_tick":
+            continue
+        words = [
+            {"word_pos": word_pos, "word": word_val}
+            for word_pos, word_val in zip(spec.word_positions, disc.bitmap_words, strict=False)
+        ]
+        venues_req.append(
+            {
+                "venue": spec.venue,
+                "orientation": spec.orientation,
+                "tick": spec.active_tick,
+                "tick_spacing": spec.tick_spacing,
+                "words": words,
+            }
+        )
+    return {
+        "max_ticks_per_venue": max_ticks_per_venue,
+        "venues": venues_req,
+    }
+
+
+def compare_rust_tick_bitmaps(
+    rust_results: Sequence[Mapping[str, Any]],
+    py_ticks_by_venue: Mapping[str, tuple[int, ...]],
+    discovery: Mapping[str, VenueBitmapDiscovery],
+) -> list[str]:
+    """Return mismatch identifiers between Rust ``scan_tick_bitmaps`` and Python discovery."""
+    mismatches: list[str] = []
+    rust_by_venue: dict[str, Mapping[str, Any]] = {}
+    for idx, entry in enumerate(rust_results):
+        if not isinstance(entry, Mapping):
+            mismatches.append(f"results[{idx}].not_mapping")
+            continue
+        venue = entry.get("venue")
+        if not isinstance(venue, str) or not venue:
+            mismatches.append(f"results[{idx}].venue")
+            continue
+        if venue in rust_by_venue:
+            mismatches.append(f"{venue}.duplicate")
+            continue
+        rust_by_venue[venue] = entry
+
+    expected_venues = set(py_ticks_by_venue)
+    mismatches.extend(
+        f"{venue}.missing_in_rust" for venue in sorted(expected_venues - set(rust_by_venue))
+    )
+    mismatches.extend(
+        f"{venue}.unexpected_in_rust" for venue in sorted(set(rust_by_venue) - expected_venues)
+    )
+
+    for venue in sorted(expected_venues & set(rust_by_venue)):
+        r_item = rust_by_venue[venue]
+        if r_item.get("execution_eligible") is not False or (
+            r_item.get("release_permitted") is not False
+        ):
+            mismatches.append(f"{venue}.safety_flags")
+        raw_ticks = r_item.get("initialized_ticks")
+        if (
+            not isinstance(raw_ticks, list)
+            or any(type(t) is not int for t in raw_ticks)
+            or tuple(raw_ticks) != py_ticks_by_venue[venue]
+        ):
+            mismatches.append(f"{venue}.initialized_ticks")
+        disc = discovery.get(venue)
+        if disc is not None:
+            if (
+                r_item.get("total_initialized_ticks_in_window")
+                != disc.total_initialized_ticks_in_window
+            ):
+                mismatches.append(f"{venue}.total_initialized_ticks_in_window")
+            if r_item.get("window_start_tick") != disc.window_start_tick:
+                mismatches.append(f"{venue}.window_start_tick")
+            if r_item.get("window_end_tick") != disc.window_end_tick:
+                mismatches.append(f"{venue}.window_end_tick")
+            if r_item.get("words_scanned") != disc.words_decoded:
+                mismatches.append(f"{venue}.words_scanned")
+    return mismatches
+
+
+def _run_rust_bitmap_parity(
+    kernel: ClSplitKernel,
+    bitmap_plan: TickBitmapPlan,
+    pass2_bitmap_results: Sequence[tuple[bool, bytes]],
+    discovery: Mapping[str, VenueBitmapDiscovery],
+    *,
+    max_ticks_per_venue: int,
+    perf_counter_ns: Callable[[], int],
+) -> dict[str, Any]:
+    if not _supports_bitmap_scan(kernel) or not isinstance(kernel, _BitmapScanKernel):
+        return {
+            "rust_bitmap_status": "unsupported",
+            "rust_bitmap_parity_ok": None,
+            "rust_bitmap_mismatches": 0,
+            "rust_bitmap_mismatch_details": [],
+            "rust_bitmap_scan_ns": None,
+        }
+    py_ticks_by_venue = extract_initialized_ticks_from_bitmaps(
+        bitmap_plan, pass2_bitmap_results, max_ticks_per_venue=max_ticks_per_venue
+    )
+    bm_request = build_rust_tick_bitmap_request(
+        bitmap_plan, discovery, max_ticks_per_venue=max_ticks_per_venue
+    )
+    started = perf_counter_ns()
+    try:
+        response = kernel.scan_tick_bitmaps(bm_request)
+    except (FastpathCallError, FastpathUnavailableError, TypeError, ValueError) as exc:
+        scan_ns = max(1, perf_counter_ns() - started)
+        return {
+            "rust_bitmap_status": "kernel_error",
+            "rust_bitmap_error_type": type(exc).__name__,
+            "rust_bitmap_parity_ok": False,
+            "rust_bitmap_mismatches": 1,
+            "rust_bitmap_mismatch_details": [f"kernel_error:{type(exc).__name__}"],
+            "rust_bitmap_scan_ns": scan_ns,
+        }
+    scan_ns = max(1, perf_counter_ns() - started)
+    if (
+        not isinstance(response, Mapping)
+        or response.get("execution_eligible") is not False
+        or response.get("release_permitted") is not False
+        or not isinstance(response.get("results"), list)
+    ):
+        return {
+            "rust_bitmap_status": "malformed_response",
+            "rust_bitmap_parity_ok": False,
+            "rust_bitmap_mismatches": 1,
+            "rust_bitmap_mismatch_details": ["malformed_response"],
+            "rust_bitmap_scan_ns": scan_ns,
+        }
+    bm_mismatches = compare_rust_tick_bitmaps(response["results"], py_ticks_by_venue, discovery)
+    return {
+        "rust_bitmap_status": "ok",
+        "rust_bitmap_parity_ok": not bm_mismatches,
+        "rust_bitmap_mismatches": len(bm_mismatches),
+        "rust_bitmap_mismatch_details": bm_mismatches,
+        "rust_bitmap_scan_ns": scan_ns,
+    }
+
+
 def _run_rust_parity(
     kernel: ClSplitKernel,
     request: Mapping[str, Any],
@@ -376,25 +564,50 @@ def _run_rust_parity(
     py_ns: int,
     perf_counter_ns: Callable[[], int],
 ) -> dict[str, Any]:
+    use_batched = _supports_batched_ladder(kernel) and isinstance(kernel, _BatchedClSplitKernel)
+    ladder_mode = RUST_LADDER_MODE_BATCHED if use_batched else RUST_LADDER_MODE_PER_SIZE
+    sizes = list(request["probe_sizes_reth_wei"])
     started = perf_counter_ns()
     try:
-        response = kernel.optimize_cl_split(request)
+        ladder: list[Any] = []
+        for offset in range(0, len(sizes), MAX_RUST_LADDER_BATCH_SIZE):
+            chunk = sizes[offset : offset + MAX_RUST_LADDER_BATCH_SIZE]
+            chunk_req = (
+                request if len(chunk) == len(sizes) else {**request, "probe_sizes_reth_wei": chunk}
+            )
+            if use_batched:
+                assert isinstance(kernel, _BatchedClSplitKernel)
+                response = kernel.optimize_cl_split_ladder(chunk_req)
+            else:
+                response = kernel.optimize_cl_split(chunk_req)
+            chunk_ladder = response.get("ladder") if isinstance(response, Mapping) else None
+            if not isinstance(chunk_ladder, list):
+                return {
+                    "status": "malformed_response",
+                    "rust_ladder_mode": ladder_mode,
+                    "parity_ok": False,
+                }
+            ladder.extend(chunk_ladder)
     except (FastpathCallError, FastpathUnavailableError, TypeError, ValueError) as exc:
-        return {"status": "kernel_error", "error_type": type(exc).__name__, "parity_ok": False}
+        return {
+            "status": "kernel_error",
+            "rust_ladder_mode": ladder_mode,
+            "error_type": type(exc).__name__,
+            "parity_ok": False,
+        }
     rust_ns = max(1, perf_counter_ns() - started)
-    ladder = response.get("ladder")
-    if not isinstance(ladder, list):
-        return {"status": "malformed_response", "parity_ok": False}
     try:
         mismatches, max_diff = compare_rust_ladder(ladder, py_ladder)
     except (TypeError, ValueError, AttributeError) as exc:
         return {
             "status": "malformed_response",
+            "rust_ladder_mode": ladder_mode,
             "error_type": type(exc).__name__,
             "parity_ok": False,
         }
     return {
         "status": "ok",
+        "rust_ladder_mode": ladder_mode,
         "parity_ok": not mismatches,
         "mismatches": mismatches,
         "max_abs_diff_wei": str(max_diff),
@@ -711,9 +924,21 @@ def run_tick_bitmap_probe(
                     "incremental_leg_gas": split_extra_leg_gas,
                     "tick_deltas_by_venue": tick_deltas_to_json(deltas),
                 }
-                fields["rust_kernel"] = _run_rust_parity(
+                ladder_res = _run_rust_parity(
                     kernel, request, bitmap_ladder, py_ns, perf_counter_ns
                 )
+                bitmap_res = _run_rust_bitmap_parity(
+                    kernel,
+                    bitmap_plan,
+                    pass2[2:],
+                    discovery,
+                    max_ticks_per_venue=max_ticks_per_venue,
+                    perf_counter_ns=perf_counter_ns,
+                )
+                combined_rust = {**ladder_res, **bitmap_res}
+                if bitmap_res["rust_bitmap_parity_ok"] is False:
+                    combined_rust["parity_ok"] = False
+                fields["rust_kernel"] = combined_rust
         else:
             fields["rust_kernel"] = {"status": "not_requested"}
     except ShadowMonitorFault as exc:

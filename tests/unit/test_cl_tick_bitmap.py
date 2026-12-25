@@ -12,7 +12,11 @@ from eth_abi.abi import decode as abi_decode
 from eth_abi.abi import encode as abi_encode
 from eth_hash.auto import keccak
 
-from oasis_agent.fastpath.bridge import FastpathBridge, FastpathUnavailableError
+from oasis_agent.fastpath.bridge import (
+    FastpathBridge,
+    FastpathCallError,
+    FastpathUnavailableError,
+)
 from oasis_agent.fastpath.burn_competition import RETH_TOKEN, WETH
 from oasis_agent.fastpath.cl_depth_quote import UNISWAP_MAX_TICK, UNISWAP_MIN_TICK
 from oasis_agent.fastpath.cl_multitick_router import (
@@ -906,9 +910,14 @@ def test_end_to_end_mocked_probe_four_requests_deterministic(tmp_path: Path) -> 
     assert rows[6]["bitmap_multitick"]["feasible"] is True
     rust = report["rust_kernel"]
     assert rust["status"] == "ok"
+    assert rust["rust_ladder_mode"] == "per_size_ffi"
     assert rust["parity_ok"] is True
     assert rust["mismatches"] == []
     assert rust["max_abs_diff_wei"] == "0"
+    assert rust["rust_bitmap_status"] == "unsupported"
+    assert rust["rust_bitmap_parity_ok"] is None
+    assert rust["rust_bitmap_mismatches"] == 0
+    assert rust["rust_bitmap_scan_ns"] is None
     assert type(rust["rust_speedup_bps"]) is int
     request = kernel.requests[0]
     assert request["incremental_leg_gas"] == 48_500
@@ -1022,3 +1031,208 @@ def test_real_rust_kernel_zero_wei_parity_on_bitmap_deltas() -> None:
     mismatches, max_diff = probe.compare_rust_ladder(rust["ladder"], py_ladder)
     assert mismatches == []
     assert max_diff == 0
+
+
+class _BatchedAndBitmapEchoKernel(_PythonEchoKernel):
+    """Mock kernel implementing batched ``optimize_cl_split_ladder`` and ``scan_tick_bitmaps``."""
+
+    def __init__(
+        self,
+        *,
+        tweak_wei: int = 0,
+        tweak_bitmap_tick: bool = False,
+        bitmap_error: Exception | None = None,
+    ) -> None:
+        super().__init__(tweak_wei=tweak_wei)
+        self.tweak_bitmap_tick = tweak_bitmap_tick
+        self.bitmap_error = bitmap_error
+        self.batched_requests: list[Mapping[str, Any]] = []
+        self.bitmap_requests: list[Mapping[str, Any]] = []
+
+    def optimize_cl_split_ladder(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        self.batched_requests.append(request)
+        deltas = {
+            venue: tuple(TickLiquidityDelta(e["tick"], int(e["liquidity_net"])) for e in entries)
+            for venue, entries in request["tick_deltas_by_venue"].items()
+        }
+        ladder = build_multivenue_split_ladder(
+            request["pools"],
+            request["exchange_rate_wad"],
+            request["base_fee_wei"],
+            probe_sizes_reth_wei=request["probe_sizes_reth_wei"],
+            incremental_leg_gas=request["incremental_leg_gas"],
+            tick_deltas_by_venue=deltas,
+        )
+        out = [plan.to_dict() for plan in ladder]
+        if self.tweak_wei and out[0]["total_eth_in_wei"] is not None:
+            out[0]["total_eth_in_wei"] = str(int(out[0]["total_eth_in_wei"]) + self.tweak_wei)
+        return {"ladder": out, "execution_eligible": False, "release_permitted": False}
+
+    def scan_tick_bitmaps(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        self.bitmap_requests.append(request)
+        if self.bitmap_error is not None:
+            raise self.bitmap_error
+        max_ticks = int(request["max_ticks_per_venue"])
+        results: list[dict[str, Any]] = []
+        for idx, v_in in enumerate(request["venues"]):
+            is_down = v_in["orientation"] == "eth_reth"
+            tick = int(v_in["tick"])
+            spacing = int(v_in["tick_spacing"])
+            start_comp = tick // spacing if is_down else (tick // spacing) + 1
+            start_word = start_comp >> 8
+            start_bit = start_comp & 0xFF
+            window_start = max(UNISWAP_MIN_TICK, min(UNISWAP_MAX_TICK, start_comp * spacing))
+            all_ticks: list[int] = []
+            for w_idx, w_entry in enumerate(v_in["words"]):
+                w_pos = int(w_entry["word_pos"])
+                w_val = int(w_entry["word"])
+                masked = w_val
+                if w_idx == 0:
+                    if is_down:
+                        masked &= (1 << (start_bit + 1)) - 1
+                    else:
+                        masked &= ((1 << 256) - 1) ^ ((1 << start_bit) - 1)
+                bit_range = range(255, -1, -1) if is_down else range(256)
+                all_ticks.extend(
+                    tick_from_word_and_bit(w_pos, bit, spacing)
+                    for bit in bit_range
+                    if (masked >> bit) & 1
+                )
+            window_end: int | None = None
+            if v_in["words"]:
+                last_word = int(v_in["words"][-1]["word_pos"])
+                edge = (last_word << 8) if is_down else ((last_word << 8) | 0xFF)
+                window_end = max(UNISWAP_MIN_TICK, min(UNISWAP_MAX_TICK, edge * spacing))
+            emitted = list(all_ticks[:max_ticks])
+            if self.tweak_bitmap_tick and idx == 0 and emitted:
+                emitted[0] += spacing
+            results.append(
+                {
+                    "venue": v_in["venue"],
+                    "orientation": v_in["orientation"],
+                    "tick": tick,
+                    "tick_spacing": spacing,
+                    "start_word_pos": start_word,
+                    "start_bit_pos": start_bit,
+                    "words_scanned": len(v_in["words"]),
+                    "total_initialized_ticks_in_window": len(all_ticks),
+                    "initialized_ticks": emitted,
+                    "window_start_tick": window_start,
+                    "window_end_tick": window_end,
+                    "liquidity_path": None,
+                    "liquidity_cliff_tick": None,
+                    "execution_eligible": False,
+                    "release_permitted": False,
+                }
+            )
+        return {"results": results, "execution_eligible": False, "release_permitted": False}
+
+
+def test_end_to_end_mocked_batched_ladder_and_bitmap_scan_parity(tmp_path: Path) -> None:
+    kernel = _BatchedAndBitmapEchoKernel()
+    report, methods = _run(tmp_path / "a", FakeChain(), use_rust_kernel=True, rust_kernel=kernel)
+    assert methods == ["eth_getBlockByNumber", "eth_call", "eth_call", "eth_call"]
+    assert report["fault"] is None
+    assert len(kernel.batched_requests) == 1
+    assert len(kernel.requests) == 0  # single-FFI batched path used, not legacy optimize_cl_split
+    assert len(kernel.batched_requests[0]["probe_sizes_reth_wei"]) == 7
+    assert len(kernel.bitmap_requests) == 1
+    assert len(kernel.bitmap_requests[0]["venues"]) == 4
+
+    rust = report["rust_kernel"]
+    assert rust["status"] == "ok"
+    assert rust["rust_ladder_mode"] == "batched_single_ffi"
+    assert rust["parity_ok"] is True
+    assert rust["mismatches"] == []
+    assert rust["max_abs_diff_wei"] == "0"
+    assert rust["rust_bitmap_status"] == "ok"
+    assert rust["rust_bitmap_parity_ok"] is True
+    assert rust["rust_bitmap_mismatches"] == 0
+    assert rust["rust_bitmap_mismatch_details"] == []
+    assert type(rust["rust_bitmap_scan_ns"]) is int and rust["rust_bitmap_scan_ns"] >= 1
+    _assert_no_floats(report)
+
+    # Deterministic report_sha256 across repeated runs.
+    again, _ = _run(
+        tmp_path / "b",
+        FakeChain(),
+        use_rust_kernel=True,
+        rust_kernel=_BatchedAndBitmapEchoKernel(),
+    )
+    assert again["report_sha256"] == report["report_sha256"]
+
+
+def test_end_to_end_rust_bitmap_scan_mismatch_error_and_truncated_word(tmp_path: Path) -> None:
+    # 1. Tick mismatch in scan_tick_bitmaps fails closed overall parity_ok.
+    mismatch_rep, _ = _run(
+        tmp_path / "mismatch",
+        FakeChain(),
+        use_rust_kernel=True,
+        rust_kernel=_BatchedAndBitmapEchoKernel(tweak_bitmap_tick=True),
+    )
+    rk_mis = mismatch_rep["rust_kernel"]
+    assert rk_mis["rust_ladder_mode"] == "batched_single_ffi"
+    assert rk_mis["rust_bitmap_status"] == "ok"
+    assert rk_mis["rust_bitmap_parity_ok"] is False
+    assert rk_mis["rust_bitmap_mismatches"] >= 1
+    assert rk_mis["parity_ok"] is False
+
+    # 2. Kernel error in scan_tick_bitmaps fails closed cleanly.
+    err_rep, _ = _run(
+        tmp_path / "err",
+        FakeChain(),
+        use_rust_kernel=True,
+        rust_kernel=_BatchedAndBitmapEchoKernel(bitmap_error=FastpathCallError("boom")),
+    )
+    rk_err = err_rep["rust_kernel"]
+    assert rk_err["rust_bitmap_status"] == "kernel_error"
+    assert rk_err["rust_bitmap_parity_ok"] is False
+    assert rk_err["rust_bitmap_mismatches"] == 1
+    assert rk_err["parity_ok"] is False
+
+    # 3. Partial Pass-2 word failure (word 1 fails on univ3_100) still holds 0-mismatch parity!
+    chain_partial = FakeChain()
+    chain_partial.fail.add(("univ3_100", 7))
+    part_rep, _ = _run(
+        tmp_path / "partial",
+        chain_partial,
+        use_rust_kernel=True,
+        rust_kernel=_BatchedAndBitmapEchoKernel(),
+    )
+    assert part_rep["bitmap_discovery"]["univ3_100"]["status"] == "bitmap_subcall_failed"
+    assert part_rep["rust_kernel"]["rust_bitmap_parity_ok"] is True
+    assert part_rep["rust_kernel"]["rust_bitmap_mismatches"] == 0
+    assert part_rep["rust_kernel"]["parity_ok"] is True
+
+
+def test_real_rust_kernel_end_to_end_batched_ladder_and_bitmap_parity(tmp_path: Path) -> None:
+    try:
+        bridge = FastpathBridge()
+    except FastpathUnavailableError as exc:
+        pytest.skip(f"liboasis_core not built: {exc}")
+    if getattr(bridge, "_optimize_cl_split_ladder_fn", None) is None:
+        pytest.skip("liboasis_core lacks oasis_optimize_cl_split_ladder_json")
+    if getattr(bridge, "_scan_tick_bitmaps_fn", None) is None:
+        pytest.skip("liboasis_core lacks oasis_scan_tick_bitmaps_json")
+
+    report, methods = _run(tmp_path / "real", FakeChain(), use_rust_kernel=True, rust_kernel=bridge)
+    assert methods == ["eth_getBlockByNumber", "eth_call", "eth_call", "eth_call"]
+    assert report["fault"] is None
+    assert report["schema"] == "oasis.reth-cl-tick-bitmap-probe.v1"
+    assert report["shadow_only"] is True
+    assert report["execution_eligible"] is False
+    assert report["release_permitted"] is False
+    assert report["rpc"]["rpc_cost_usd"] == "0"
+
+    rk = report["rust_kernel"]
+    assert rk["status"] == "ok"
+    assert rk["rust_ladder_mode"] == "batched_single_ffi"
+    assert rk["parity_ok"] is True
+    assert rk["mismatches"] == []
+    assert rk["max_abs_diff_wei"] == "0"
+    assert rk["rust_bitmap_status"] == "ok"
+    assert rk["rust_bitmap_parity_ok"] is True
+    assert rk["rust_bitmap_mismatches"] == 0
+    assert rk["rust_bitmap_mismatch_details"] == []
+    assert type(rk["rust_bitmap_scan_ns"]) is int and rk["rust_bitmap_scan_ns"] >= 1
+    _assert_no_floats(report)

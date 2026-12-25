@@ -32,6 +32,7 @@ from oasis_agent.fastpath.reth_split_backtest import (
     DEFAULT_INVENTORY_CAP_RETH_WEI,
     DEFAULT_MAX_BASIS_STRESS_BPS,
     DEFAULT_SINGLE_ATOMIC_GAS,
+    MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS,
     ClSplitKernel,
     StrictJsonError,
     load_strict_json_file,
@@ -106,6 +107,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Single-venue Ekubo atomic gas (default: {DEFAULT_EKUBO_ATOMIC_GAS})",
     )
     parser.add_argument(
+        "--tri-split-3leg-gas",
+        type=_nonneg_int_arg,
+        default=None,
+        help=(
+            "Optional calibrated total EVM gas for 3-leg atomic splits "
+            "(default: None, keeps single_atomic_gas + 2 * split_extra_leg_gas; "
+            f"measured Osaka Anvil 3-leg EVM gas is {MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS})"
+        ),
+    )
+    parser.add_argument(
         "--inventory-1d-gas",
         type=_nonneg_int_arg,
         default=DEFAULT_INVENTORY_1D_GAS,
@@ -148,13 +159,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--use-rust-kernel",
         action="store_true",
         default=False,
-        help="Run compiled Rust FastpathBridge.optimize_cl_split with 0-wei parity check",
+        help=(
+            "Run compiled Rust FastpathBridge.optimize_cl_split_ladder / "
+            "optimize_cl_split with 0-wei parity check"
+        ),
     )
     parser.add_argument(
         "--rust-parity-all",
         action="store_true",
         default=False,
         help="Verify 0-wei Rust/Python parity on every unique route key (needs --use-rust-kernel)",
+    )
+    parser.add_argument(
+        "--compare-legacy-lp-fee",
+        action="store_true",
+        default=False,
+        help=(
+            "Also evaluate with UniV4 protocol_fee=0 (lp_fee_only) and emit "
+            "protocol_fee_impact counterfactual delta attribution"
+        ),
     )
     parser.add_argument(
         "--include-burn-rows",
@@ -216,12 +239,14 @@ def execute_backtest_cli(
         incremental_leg_gas=args.split_extra_leg_gas,
         single_atomic_gas=args.single_atomic_gas,
         ekubo_atomic_gas=args.ekubo_atomic_gas,
+        tri_split_3leg_gas=args.tri_split_3leg_gas,
         inventory_1d_gas=args.inventory_1d_gas,
         inventory_cap_reth_wei=args.inventory_cap_reth_wei,
         max_basis_stress_bps=args.max_basis_stress_bps,
         max_legs=args.max_legs,
         bridge=bridge,
         rust_parity_all=args.rust_parity_all,
+        compare_legacy_lp_fee=args.compare_legacy_lp_fee,
         include_burn_rows=args.include_burn_rows,
         panel_file_sha256=panel_file_sha,
         probe_file_sha256=probe_file_sha,
@@ -248,7 +273,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    summary = {
+    summary: dict[str, Any] = {
         "out": str(args.out),
         "schema": report["schema"],
         "report_sha256": report["report_sha256"],
@@ -261,6 +286,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "totals": report["totals"],
         "route_engine": report["route_engine"],
     }
+    if "protocol_fee_impact" in report:
+        summary["protocol_fee_impact"] = report["protocol_fee_impact"]
     print(canonical_json(summary).decode("utf-8"))
     return 0
 
