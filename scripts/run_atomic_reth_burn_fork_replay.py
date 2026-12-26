@@ -18,6 +18,10 @@ INVENTORY**, and executes either:
   zero-inventory transaction, verifying ALL THREE on-chain events in one receipt (Ekubo anonymous
   `log0` swap, Uniswap v4 canonical `PoolManager.Swap`, and ONE SINGLE `TokensBurned` equal to
   `ekubo_reth_swapped + univ4_reth_swapped`) with `0 wei` start and `0 wei` residuals.
+- `--venue split_univ4_univ3` (`executeAtomicBurnUniV4UniV3Split`): 2-venue nested flash accounting
+  (`UniV4.unlock() -> UniV3.swap() -> single rETH.burn(univ4 + univ3) -> pay UniV3 WETH -> settle
+  UniV4 ETH`) with zero Ekubo Core interaction, verifying UniV4 `Swap`, UniV3 `Swap`, and ONE
+  SINGLE `TokensBurned` equal to `univ4_reth_swapped + univ3_reth_swapped`.
 - `--venue tri_split_ekubo_univ4_univ3` (`executeAtomicBurnTriSplit`): 3-venue nested flash
   accounting (`Ekubo.lock() -> UniV4.unlock() -> UniV3.swap() -> single rETH.burn(ekubo + univ4 +
   univ3) -> pay UniV3 WETH -> settle UniV4 -> settle Ekubo`) in ONE zero-inventory transaction,
@@ -73,11 +77,29 @@ _SUPPORTED_VENUES: tuple[str, ...] = (
     "ekubo",
     "univ4",
     "split_ekubo_univ4",
+    "split_univ4_univ3",
     "tri_split_ekubo_univ4_univ3",
 )
-type VenueName = Literal["ekubo", "univ4", "split_ekubo_univ4", "tri_split_ekubo_univ4_univ3"]
+type VenueName = Literal[
+    "ekubo",
+    "univ4",
+    "split_ekubo_univ4",
+    "split_univ4_univ3",
+    "tri_split_ekubo_univ4_univ3",
+]
 _EKUBO_VENUES: tuple[str, ...] = ("ekubo", "split_ekubo_univ4", "tri_split_ekubo_univ4_univ3")
-_UNIV4_VENUES: tuple[str, ...] = ("univ4", "split_ekubo_univ4", "tri_split_ekubo_univ4_univ3")
+_UNIV4_VENUES: tuple[str, ...] = (
+    "univ4",
+    "split_ekubo_univ4",
+    "split_univ4_univ3",
+    "tri_split_ekubo_univ4_univ3",
+)
+_UNIV3_VENUES: tuple[str, ...] = ("split_univ4_univ3", "tri_split_ekubo_univ4_univ3")
+_MULTI_LEG_VENUES: tuple[str, ...] = (
+    "split_ekubo_univ4",
+    "split_univ4_univ3",
+    "tri_split_ekubo_univ4_univ3",
+)
 _DEFAULT_VENUE: VenueName = "ekubo"
 _UNIV4_MAX_LP_FEE = 1_000_000
 _UNIV4_MAX_TICK_SPACING = 32_767
@@ -379,7 +401,7 @@ def validate_replay_params(
                 "univ4_amount_specified must be a non-zero int256 strictly greater than int256.min"
             )
         parsed_univ4_sqrt_limit = parse_sqrt_price_limit_x96(univ4_sqrt_price_limit_x96)
-    if venue == "tri_split_ekubo_univ4_univ3":
+    if venue in _UNIV3_VENUES:
         parsed_univ3_pool = normalize_address(univ3_pool)
         if parsed_univ3_pool == _ZERO_ADDRESS:
             raise ValueError("univ3_pool must not be the zero address")
@@ -524,6 +546,7 @@ def load_atomic_executor_artifact(artifacts_dir: Path) -> tuple[list[dict[str, A
         "executeAtomicBurnEkubo",
         "executeAtomicBurnUniV4",
         "executeAtomicBurnEkuboUniV4Split",
+        "executeAtomicBurnUniV4UniV3Split",
         "executeAtomicBurnTriSplit",
         "setApprovedUniV3Pool",
         "locked_6416899205",
@@ -959,6 +982,12 @@ def compute_atomic_execution_accounting(
             reth_swapped_wei = ekubo_reth_swapped_wei + univ4_reth_swapped_wei
             swap_deltas_valid = True
         path_name = "executeAtomicBurnEkuboUniV4Split"
+    elif venue == "split_univ4_univ3":
+        if univ4_swap_valid and univ3_swap_valid:
+            eth_owed_wei = univ4_eth_owed_wei + univ3_weth_owed_wei
+            reth_swapped_wei = univ4_reth_swapped_wei + univ3_reth_swapped_wei
+            swap_deltas_valid = True
+        path_name = "executeAtomicBurnUniV4UniV3Split"
     else:
         if ekubo_swap_valid and univ4_swap_valid and univ3_swap_valid:
             eth_owed_wei = ekubo_eth_owed_wei + univ4_eth_owed_wei + univ3_weth_owed_wei
@@ -1045,13 +1074,14 @@ def compute_atomic_execution_accounting(
         result["univ4_swap_fee"] = (
             int(univ4_swap_event["fee"]) if univ4_swap_event is not None else None
         )
-    if venue in ("split_ekubo_univ4", "tri_split_ekubo_univ4_univ3"):
-        result["ekubo_eth_owed_wei"] = str(ekubo_eth_owed_wei)
-        result["ekubo_reth_swapped_wei"] = str(ekubo_reth_swapped_wei)
+    if venue in _MULTI_LEG_VENUES:
+        if venue in _EKUBO_VENUES:
+            result["ekubo_eth_owed_wei"] = str(ekubo_eth_owed_wei)
+            result["ekubo_reth_swapped_wei"] = str(ekubo_reth_swapped_wei)
         result["univ4_eth_owed_wei"] = str(univ4_eth_owed_wei)
         result["univ4_reth_swapped_wei"] = str(univ4_reth_swapped_wei)
         result["single_burn_verified"] = single_burn_verified
-    if venue == "tri_split_ekubo_univ4_univ3":
+    if venue in _UNIV3_VENUES:
         result["univ3_swap_event_verified"] = univ3_swap_valid
         result["univ3_pool"] = univ3_swap_event["pool"] if univ3_swap_event is not None else None
         result["univ3_weth_owed_wei"] = str(univ3_weth_owed_wei)
@@ -1062,6 +1092,9 @@ def compute_atomic_execution_accounting(
         result["univ3_post_tick"] = (
             int(univ3_swap_event["tick"]) if univ3_swap_event is not None else None
         )
+    if venue == "split_univ4_univ3":
+        result["dual_venue_swap_events_verified"] = univ4_swap_valid and univ3_swap_valid
+    if venue == "tri_split_ekubo_univ4_univ3":
         result["tri_venue_swap_events_verified"] = (
             ekubo_swap_valid and univ4_swap_valid and univ3_swap_valid
         )
@@ -1130,6 +1163,11 @@ def assemble_atomic_replay_report(
             execution.get("ekubo_swap_event_verified")
             and execution.get("univ4_swap_event_verified")
         )
+    elif venue == "split_univ4_univ3":
+        swap_ok = bool(
+            execution.get("univ4_swap_event_verified")
+            and execution.get("univ3_swap_event_verified")
+        )
     else:
         swap_ok = bool(execution.get("tri_venue_swap_events_verified"))
     invariants_ok = bool(
@@ -1193,6 +1231,27 @@ def assemble_atomic_replay_report(
             "competitor_gas": competitor_gas,
             "fund_reth_collateral_wei": str(synthetic_backrun_collateral_wei),
         }
+    elif venue == "split_univ4_univ3":
+        replay_inputs = {
+            "venue": "split_univ4_univ3",
+            "minipools": list(minipools),
+            "minipool_count": len(minipools),
+            "univ4_fee": univ4_fee,
+            "univ4_tick_spacing": univ4_tick_spacing,
+            "univ4_amount_specified": str(univ4_amount_specified),
+            "univ4_sqrt_price_limit_x96": str(univ4_sqrt_price_limit_x96),
+            "univ4_pool_id": univ4_pool_id.lower() if univ4_pool_id is not None else None,
+            "univ3_pool": normalize_address(univ3_pool_address),
+            "weth_address": normalize_address(weth_address),
+            "univ3_reth_out_wei": str(univ3_reth_out_wei),
+            "univ3_sqrt_price_limit_x96": str(univ3_sqrt_price_limit_x96),
+            "max_univ3_weth_in_wei": str(max_univ3_weth_in_wei),
+            "min_reth_out_wei": str(min_reth_out_wei),
+            "bribe_wei": str(bribe_wei),
+            "min_net_eth_wei": str(min_net_eth_wei),
+            "competitor_gas": competitor_gas,
+            "fund_reth_collateral_wei": str(synthetic_backrun_collateral_wei),
+        }
     else:
         replay_inputs = {
             "venue": "tri_split_ekubo_univ4_univ3",
@@ -1235,7 +1294,7 @@ def assemble_atomic_replay_report(
         "univ4_code_sha256": univ4_code_sha256,
         "executor_address": normalize_address(executor_address),
     }
-    if venue == "tri_split_ekubo_univ4_univ3":
+    if venue in _UNIV3_VENUES:
         fork_provenance["univ3_pool_address"] = normalize_address(univ3_pool_address)
         fork_provenance["univ3_pool_code_sha256"] = univ3_pool_code_sha256
         fork_provenance["weth_address"] = normalize_address(weth_address)
@@ -1516,7 +1575,7 @@ def run_atomic_fork_replay_on_w3(
     weth_cs = Web3.to_checksum_address(validated["weth_address"])
     univ3_pool_code_sha256 = ""
     weth_code_sha256 = ""
-    if resolved_venue == "tri_split_ekubo_univ4_univ3":
+    if resolved_venue in _UNIV3_VENUES:
         univ3_pool_code = bytes(w3.eth.get_code(univ3_pool_cs))
         if not univ3_pool_code:
             raise RuntimeError(
@@ -1579,7 +1638,7 @@ def run_atomic_fork_replay_on_w3(
     checksum_minipools = [Web3.to_checksum_address(mp) for mp in validated["minipools"]]
     for mp in checksum_minipools:
         _call_executor_fn(w3, owner, executor.functions.setApprovedMinipool(mp, True))
-    if resolved_venue == "tri_split_ekubo_univ4_univ3":
+    if resolved_venue in _UNIV3_VENUES:
         _call_executor_fn(
             w3,
             owner,
@@ -1669,6 +1728,34 @@ def run_atomic_fork_replay_on_w3(
             checksum_minipools,
         )
         contract_fn = executor.functions.executeAtomicBurnEkuboUniV4Split(split_params)
+    elif resolved_venue == "split_univ4_univ3":
+        expected_univ4_pool_id = derive_univ4_pool_id(
+            reth_address=reth_cs,
+            fee=validated["univ4_fee"],
+            tick_spacing=validated["univ4_tick_spacing"],
+        )
+        pool_key = (
+            Web3.to_checksum_address(_ZERO_ADDRESS),
+            reth_cs,
+            validated["univ4_fee"],
+            validated["univ4_tick_spacing"],
+            Web3.to_checksum_address(_ZERO_ADDRESS),
+        )
+        v4v3_split_params = (
+            deadline,
+            pool_key,
+            validated["univ4_amount_specified"],
+            validated["univ4_sqrt_price_limit_x96"],
+            univ3_pool_cs,
+            validated["univ3_reth_out_wei"],
+            validated["univ3_sqrt_price_limit_x96"],
+            validated["max_univ3_weth_in_wei"],
+            validated["min_reth_out_wei"],
+            validated["bribe_wei"],
+            validated["min_net_eth_wei"],
+            checksum_minipools,
+        )
+        contract_fn = executor.functions.executeAtomicBurnUniV4UniV3Split(v4v3_split_params)
     else:
         expected_univ4_pool_id = derive_univ4_pool_id(
             reth_address=reth_cs,
@@ -1754,7 +1841,7 @@ def run_atomic_fork_replay_on_w3(
             expected_pool_id=expected_univ4_pool_id,
             expected_sender=executor.address,
         )
-    if resolved_venue == "tri_split_ekubo_univ4_univ3":
+    if resolved_venue in _UNIV3_VENUES:
         univ3_swap_evt = extract_univ3_swap_event(
             logs,
             expected_pool_address=univ3_pool_cs,
@@ -1952,7 +2039,7 @@ def run_atomic_fork_replay(
             weth_address=validated["weth_address"],
             univ3_reth_out_wei=validated["univ3_reth_out_wei"],
             univ3_sqrt_price_limit_x96=validated["univ3_sqrt_price_limit_x96"]
-            if resolved_venue == "tri_split_ekubo_univ4_univ3"
+            if resolved_venue in _UNIV3_VENUES
             else _DEFAULT_UNIV3_SQRT_PRICE_LIMIT_X96,
             max_univ3_weth_in_wei=validated["max_univ3_weth_in_wei"],
             fund_reth_collateral_wei=validated["fund_reth_collateral_wei"],

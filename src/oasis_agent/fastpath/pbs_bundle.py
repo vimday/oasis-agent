@@ -55,6 +55,7 @@ PbsExecutorMode = Literal[
     "atomic_ekubo",
     "atomic_univ4",
     "atomic_split_ekubo_univ4",
+    "atomic_split_univ4_univ3",
     "atomic_tri_split",
 ]
 
@@ -65,6 +66,7 @@ ALLOWED_EXECUTOR_MODES: Final[frozenset[str]] = frozenset(
         "atomic_ekubo",
         "atomic_univ4",
         "atomic_split_ekubo_univ4",
+        "atomic_split_univ4_univ3",
         "atomic_tri_split",
     }
 )
@@ -73,11 +75,14 @@ ATOMIC_EXECUTOR_MODES: Final[frozenset[str]] = frozenset(
         "atomic_ekubo",
         "atomic_univ4",
         "atomic_split_ekubo_univ4",
+        "atomic_split_univ4_univ3",
         "atomic_tri_split",
     }
 )
 # Nested Ekubo.lock() -> UniV4.unlock() -> single rETH.burn() split executor mode.
 SPLIT_EXECUTOR_MODE: Final[str] = "atomic_split_ekubo_univ4"
+# Nested UniV4.unlock() -> UniV3.swap() -> single rETH.burn() 2-venue split executor mode.
+SPLIT_UNIV4_UNIV3_EXECUTOR_MODE: Final[str] = "atomic_split_univ4_univ3"
 # Nested Ekubo.lock() -> UniV4.unlock() -> UniV3.swap() -> single rETH.burn() tri-split mode.
 TRI_SPLIT_EXECUTOR_MODE: Final[str] = "atomic_tri_split"
 # Optional simulation fields that only nested split/tri-split executors may report.
@@ -86,7 +91,12 @@ _SPLIT_ONLY_SIM_FIELDS: Final[tuple[str, ...]] = (
     "univ4_reth_swapped_wei",
     "single_burn_verified",
 )
-# Optional simulation fields that only the 3-venue tri-split executor may report.
+# Optional Ekubo-only split fields that UniV4+UniV3 split must never report.
+_EKUBO_SPLIT_SIM_FIELDS: Final[tuple[str, ...]] = (
+    "ekubo_reth_swapped_wei",
+    "ekubo_swap_event_verified",
+)
+# Optional simulation fields that only UniV3-bearing split/tri-split executors may report.
 _TRI_SPLIT_ONLY_SIM_FIELDS: Final[tuple[str, ...]] = (
     "univ3_reth_swapped_wei",
     "univ3_weth_owed_wei",
@@ -979,6 +989,73 @@ def _split_simulation_reasons(sim_result: BundleSimulationResult) -> list[str]:
     return reasons
 
 
+def _split_univ4_univ3_simulation_reasons(sim_result: BundleSimulationResult) -> list[str]:
+    """Fail-closed 2-venue UniV4+UniV3 split checks (single burn, 2 swaps, zero Ekubo).
+
+    Extends the generic atomic checks (`0 wei` ETH/rETH start, `0 wei` rETH residual, and
+    `0 wei` coinbase residual) for non-reverting ``atomic_split_univ4_univ3`` runs by enforcing:
+    exactly ONE ``TokensBurned`` event, verified UniV4 + UniV3 ``Swap`` events, and strictly
+    positive rETH swapped on both UniV4 and UniV3 legs.
+    """
+    reasons: list[str] = []
+    if sim_result.status != 1 or sim_result.reverting is not False:
+        return reasons
+    for field_name in ("executor_eth_before_wei", "executor_reth_before_wei"):
+        value = getattr(sim_result, field_name)
+        if value is not None and value != 0:
+            reasons.append("split_non_zero_inventory_start")
+            break
+    if sim_result.executor_reth_after_wei is not None and sim_result.executor_reth_after_wei != 0:
+        reasons.append("split_non_zero_reth_residual")
+
+    burn_count = sim_result.tokens_burned_event_count
+    if burn_count is None:
+        reasons.append("split_burn_event_missing")
+    else:
+        _check_strict_int(burn_count, "sim_result.tokens_burned_event_count", non_negative=True)
+        if burn_count == 0:
+            reasons.append("split_burn_event_missing")
+        elif burn_count > 1:
+            reasons.append("split_multiple_burns_detected")
+
+    single_burn = sim_result.single_burn_verified
+    if single_burn is None or _check_strict_bool(single_burn, "single_burn_verified") is False:
+        reasons.append("split_single_burn_unverified")
+
+    univ4_ok = sim_result.univ4_swap_event_verified
+    if univ4_ok is None or _check_strict_bool(univ4_ok, "univ4_swap_event_verified") is False:
+        reasons.append("split_univ4_swap_event_unverified")
+
+    univ3_ok = sim_result.univ3_swap_event_verified
+    if univ3_ok is None or _check_strict_bool(univ3_ok, "univ3_swap_event_verified") is False:
+        reasons.append("split_univ3_swap_event_unverified")
+
+    univ4_leg = sim_result.univ4_reth_swapped_wei
+    if univ4_leg is None:
+        reasons.append("split_univ4_leg_empty")
+    else:
+        _check_strict_int(univ4_leg, "sim_result.univ4_reth_swapped_wei", non_negative=True)
+        if univ4_leg <= 0:
+            reasons.append("split_univ4_leg_empty")
+
+    univ3_leg = sim_result.univ3_reth_swapped_wei
+    if univ3_leg is None:
+        reasons.append("split_univ3_leg_empty")
+    else:
+        _check_strict_int(univ3_leg, "sim_result.univ3_reth_swapped_wei", non_negative=True)
+        if univ3_leg <= 0:
+            reasons.append("split_univ3_leg_empty")
+
+    univ3_weth_owed = sim_result.univ3_weth_owed_wei
+    if univ3_weth_owed is not None:
+        _check_strict_int(univ3_weth_owed, "sim_result.univ3_weth_owed_wei", non_negative=True)
+        if univ3_weth_owed <= 0:
+            reasons.append("split_univ3_weth_owed_non_positive")
+        elif sim_result.eth_owed_wei is not None and univ3_weth_owed > sim_result.eth_owed_wei:
+            reasons.append("split_univ3_weth_exceeds_total_owed")
+    return reasons
+
+
 def _tri_split_simulation_reasons(sim_result: BundleSimulationResult) -> list[str]:
     """Fail-closed 3-venue tri-split checks (single burn, all 3 venue swaps, zero inventory).
 
@@ -1185,12 +1262,19 @@ def reconcile_bundle_simulation(
 
     if active_mode == SPLIT_EXECUTOR_MODE:
         reasons.extend(_split_simulation_reasons(sim_result))
+    elif active_mode == SPLIT_UNIV4_UNIV3_EXECUTOR_MODE:
+        reasons.extend(_split_univ4_univ3_simulation_reasons(sim_result))
     elif active_mode == TRI_SPLIT_EXECUTOR_MODE:
         reasons.extend(_tri_split_simulation_reasons(sim_result))
     elif any(getattr(sim_result, name) is not None for name in _SPLIT_ONLY_SIM_FIELDS):
         reasons.append("split_fields_unexpected")
 
-    if active_mode != TRI_SPLIT_EXECUTOR_MODE and any(
+    if active_mode == SPLIT_UNIV4_UNIV3_EXECUTOR_MODE:
+        if any(getattr(sim_result, name) is not None for name in _EKUBO_SPLIT_SIM_FIELDS):
+            reasons.append("v4v3_ekubo_fields_unexpected")
+        if sim_result.tri_venue_swap_events_verified is not None:
+            reasons.append("tri_split_fields_unexpected")
+    elif active_mode != TRI_SPLIT_EXECUTOR_MODE and any(
         getattr(sim_result, name) is not None for name in _TRI_SPLIT_ONLY_SIM_FIELDS
     ):
         reasons.append("tri_split_fields_unexpected")
@@ -1448,6 +1532,7 @@ __all__ = [
     "FORBIDDEN_SUBMISSION_METHODS",
     "PPM_SCALE",
     "SPLIT_EXECUTOR_MODE",
+    "SPLIT_UNIV4_UNIV3_EXECUTOR_MODE",
     "TRI_SPLIT_EXECUTOR_MODE",
     "BuilderProbeMethod",
     "BuilderProbeResult",

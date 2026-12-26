@@ -4,7 +4,7 @@
 Rehearses end-to-end PBS bundle construction, fee-cap bid-explosion gating, zero-revert
 reconciliation, bribe-cap policy gating, and exact ``block.coinbase`` balance-diff accounting
 against REAL Ethereum Mainnet bytecode on a pinned loopback Anvil fork (`evm_snapshot` /
-`evm_revert`) across all 5 executor modes:
+`evm_revert`) across all 6 executor modes:
 
 - ``--executor inventory`` (default, Cancun): ``OasisInventoryBurnExecutor``
   (``executeInventoryBurnExact`` + filtered EIP-2930 access list + light-inventory sentinel).
@@ -23,6 +23,13 @@ against REAL Ethereum Mainnet bytecode on a pinned loopback Anvil fork (`evm_sna
   UniV4 `4.1836 rETH` exact-out leg, default loopback-only `6 ETH` synthetic rETH collateral
   explicitly recorded as ``real_state_only: false``; verifies exactly ONE ``TokensBurned`` event
   and BOTH Ekubo and UniV4 ``Swap`` events).
+- ``--executor atomic_split_univ4_univ3`` (Osaka default):
+  ``OasisAtomicRethBurnExecutor`` (``executeAtomicBurnUniV4UniV3Split``, 2-venue nested
+  ``UniV4.unlock() -> UniV3.swap() -> SINGLE rETH.burn() -> pay UniV3 WETH -> settle UniV4 ETH``,
+  zero Ekubo Core interaction, `0 wei` ETH & `0 wei` rETH starting inventory, owner calls
+  ``setApprovedUniV3Pool(univ3_pool, weth)`` before snapshot, default block `26,701,700`, default
+  loopback-only `21 ETH` synthetic rETH collateral (recorded as ``real_state_only: false``);
+  verifies exactly ONE ``TokensBurned`` event and BOTH UniV4 and UniV3 ``Swap`` events).
 - ``--executor atomic_tri_split`` (Osaka default):
   ``OasisAtomicRethBurnExecutor`` (``executeAtomicBurnTriSplit``, 3-venue nested
   ``Ekubo.lock() -> UniV4.unlock() -> UniV3.swap() -> SINGLE rETH.burn() -> pay UniV3 WETH ->
@@ -86,6 +93,7 @@ from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_PBS_BUILDER_CATALOG,
     ETHEREUM_MAINNET_CHAIN_ID,
     SPLIT_EXECUTOR_MODE,
+    SPLIT_UNIV4_UNIV3_EXECUTOR_MODE,
     TRI_SPLIT_EXECUTOR_MODE,
     BuilderProbeMethod,
     BuilderProbeResult,
@@ -119,12 +127,14 @@ _SUPPORTED_EXECUTORS: tuple[PbsExecutorMode, ...] = (
     "atomic_ekubo",
     "atomic_univ4",
     "atomic_split_ekubo_univ4",
+    "atomic_split_univ4_univ3",
     "atomic_tri_split",
 )
 AtomicExecutorMode = Literal[
     "atomic_ekubo",
     "atomic_univ4",
     "atomic_split_ekubo_univ4",
+    "atomic_split_univ4_univ3",
     "atomic_tri_split",
 ]
 # Atomic modes that route an Ekubo leg, a Uniswap v4 leg, and/or a Uniswap v3 leg.
@@ -132,14 +142,22 @@ _EKUBO_LEG_EXECUTORS: frozenset[str] = frozenset(
     {"atomic_ekubo", "atomic_split_ekubo_univ4", "atomic_tri_split"}
 )
 _UNIV4_LEG_EXECUTORS: frozenset[str] = frozenset(
-    {"atomic_univ4", "atomic_split_ekubo_univ4", "atomic_tri_split"}
+    {
+        "atomic_univ4",
+        "atomic_split_ekubo_univ4",
+        "atomic_split_univ4_univ3",
+        "atomic_tri_split",
+    }
 )
-_UNIV3_LEG_EXECUTORS: frozenset[str] = frozenset({"atomic_tri_split"})
-_MULTI_LEG_EXECUTORS: frozenset[str] = frozenset({"atomic_split_ekubo_univ4", "atomic_tri_split"})
+_UNIV3_LEG_EXECUTORS: frozenset[str] = frozenset({"atomic_split_univ4_univ3", "atomic_tri_split"})
+_MULTI_LEG_EXECUTORS: frozenset[str] = frozenset(
+    {"atomic_split_ekubo_univ4", "atomic_split_univ4_univ3", "atomic_tri_split"}
+)
 _ATOMIC_PATH_BY_MODE: dict[str, str] = {
     "atomic_ekubo": "executeAtomicBurnEkubo",
     "atomic_univ4": "executeAtomicBurnUniV4",
     "atomic_split_ekubo_univ4": "executeAtomicBurnEkuboUniV4Split",
+    "atomic_split_univ4_univ3": "executeAtomicBurnUniV4UniV3Split",
     "atomic_tri_split": "executeAtomicBurnTriSplit",
 }
 _SUPPORTED_HARDFORKS: tuple[str, ...] = ("osaka", "prague", "cancun")
@@ -210,6 +228,13 @@ _DEFAULT_TRI_SPLIT_MAX_UNIV3_WETH_IN_WEI = 14_600_000_000_000_000_000
 _DEFAULT_TRI_SPLIT_FUND_RETH_COLLATERAL_WEI = 24_000_000_000_000_000_000
 # 0.01 ETH bribe: <= 0.05 ETH cap, ~10.9% of ~0.09157 ETH gross, leaves ~0.0815 ETH net.
 _DEFAULT_ATOMIC_TRI_SPLIT_BRIBE_WEI = 10_000_000_000_000_000
+
+# Atomic nested UniV4+UniV3 2-venue split defaults (block 26,701,700 UniV4 + UniV3 0.01%,
+# zero Ekubo touch: 5.085 rETH UniV4 + 12.319 rETH UniV3 = ~17.404 rETH single burn).
+_DEFAULT_ATOMIC_V4V3_SPLIT_FORK_BLOCK = 26_701_700
+_DEFAULT_ATOMIC_V4V3_SPLIT_MINIPOOLS = ""
+_DEFAULT_V4V3_SPLIT_FUND_RETH_COLLATERAL_WEI = 21_000_000_000_000_000_000
+_DEFAULT_ATOMIC_V4V3_SPLIT_BRIBE_WEI = 10_000_000_000_000_000
 
 _DEFAULT_STARTUP_TIMEOUT_S = 45
 _DEFAULT_BUNDLE_GAS_LIMIT = 1_000_000
@@ -333,6 +358,17 @@ def resolve_executor_defaults(executor: str) -> dict[str, Any]:
             "eth_swap_in_wei": _DEFAULT_SPLIT_ETH_SWAP_IN_WEI,
             "univ4_amount_specified": _DEFAULT_SPLIT_UNIV4_AMOUNT_SPECIFIED,
             "fund_reth_collateral_wei": _DEFAULT_SPLIT_FUND_RETH_COLLATERAL_WEI,
+        }
+    if executor == SPLIT_UNIV4_UNIV3_EXECUTOR_MODE:
+        return {
+            "hardfork": "osaka",
+            "fork_block": _DEFAULT_ATOMIC_V4V3_SPLIT_FORK_BLOCK,
+            "minipools": _DEFAULT_ATOMIC_V4V3_SPLIT_MINIPOOLS,
+            "bribe_wei": _DEFAULT_ATOMIC_V4V3_SPLIT_BRIBE_WEI,
+            "max_bribe_share_bps": DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS,
+            **leg_defaults,
+            "univ4_amount_specified": _DEFAULT_TRI_SPLIT_UNIV4_AMOUNT_SPECIFIED,
+            "fund_reth_collateral_wei": _DEFAULT_V4V3_SPLIT_FUND_RETH_COLLATERAL_WEI,
         }
     if executor == TRI_SPLIT_EXECUTOR_MODE:
         return {
@@ -801,16 +837,21 @@ def load_atomic_executor_artifact(
     artifacts_dir: Path,
     *,
     require_split: bool = False,
+    require_v4v3_split: bool = False,
     require_tri_split: bool = False,
 ) -> tuple[list[dict[str, Any]], str]:
     """Load ABI and 0x-prefixed deployment bytecode for `OasisAtomicRethBurnExecutor`.
 
     ``require_split=True`` additionally requires ``executeAtomicBurnEkuboUniV4Split``.
+    ``require_v4v3_split=True`` additionally requires ``executeAtomicBurnUniV4UniV3Split``,
+    ``setApprovedUniV3Pool``, and ``uniswapV3SwapCallback``.
     ``require_tri_split=True`` additionally requires ``executeAtomicBurnTriSplit``,
     ``setApprovedUniV3Pool``, and ``uniswapV3SwapCallback``.
     """
     if type(require_split) is not bool:
         raise ValueError("require_split must be a strict bool")
+    if type(require_v4v3_split) is not bool:
+        raise ValueError("require_v4v3_split must be a strict bool")
     if type(require_tri_split) is not bool:
         raise ValueError("require_tri_split must be a strict bool")
     artifact_path = artifacts_dir / _ATOMIC_EXECUTOR_ARTIFACT_REL
@@ -836,6 +877,14 @@ def load_atomic_executor_artifact(
     }
     if require_split:
         required_fns.add("executeAtomicBurnEkuboUniV4Split")
+    if require_v4v3_split:
+        required_fns.update(
+            {
+                "executeAtomicBurnUniV4UniV3Split",
+                "setApprovedUniV3Pool",
+                "uniswapV3SwapCallback",
+            }
+        )
     if require_tri_split:
         required_fns.update(
             {
@@ -1271,6 +1320,16 @@ def assemble_drill_report(
                 and split_exec.get("univ4_swap_event_verified") is True
                 and split_exec.get("zero_wei_residual") is True
             )
+        elif executor == SPLIT_UNIV4_UNIV3_EXECUTOR_MODE:
+            v4v3_exec = admitted_scenario["execution"]
+            admitted_passed = bool(
+                admitted_passed
+                and v4v3_exec.get("tokens_burned_event_count") == 1
+                and v4v3_exec.get("single_burn_verified") is True
+                and v4v3_exec.get("univ4_swap_event_verified") is True
+                and v4v3_exec.get("univ3_swap_event_verified") is True
+                and v4v3_exec.get("zero_wei_residual") is True
+            )
         elif executor == TRI_SPLIT_EXECUTOR_MODE:
             tri_exec = admitted_scenario["execution"]
             admitted_passed = bool(
@@ -1351,7 +1410,7 @@ def assemble_drill_report(
             else UNIV4_POOL_MANAGER_ADDRESS
         )
         fork_provenance["univ4_code_sha256"] = univ4_code_sha256
-    if executor == TRI_SPLIT_EXECUTOR_MODE:
+    if executor in _UNIV3_LEG_EXECUTORS:
         fork_provenance["univ3_pool_address"] = (
             normalize_address(univ3_pool_address)
             if univ3_pool_address is not None
@@ -1413,6 +1472,16 @@ def assemble_drill_report(
         summary["dual_venue_swap_events_verified"] = bool(
             split_exec_summary.get("ekubo_swap_event_verified") is True
             and split_exec_summary.get("univ4_swap_event_verified") is True
+        )
+    elif executor == SPLIT_UNIV4_UNIV3_EXECUTOR_MODE:
+        v4v3_exec_summary = admitted_scenario["execution"]
+        summary["single_burn_verified"] = bool(
+            v4v3_exec_summary.get("tokens_burned_event_count") == 1
+            and v4v3_exec_summary.get("single_burn_verified") is True
+        )
+        summary["dual_venue_swap_events_verified"] = bool(
+            v4v3_exec_summary.get("univ4_swap_event_verified") is True
+            and v4v3_exec_summary.get("univ3_swap_event_verified") is True
         )
     elif executor == TRI_SPLIT_EXECUTOR_MODE:
         tri_exec_summary = admitted_scenario["execution"]
@@ -1763,6 +1832,22 @@ def _build_atomic_contract_fn(
             minipools_list,
         )
         return executor_contract.functions.executeAtomicBurnEkuboUniV4Split(split_params)
+    if executor_mode == SPLIT_UNIV4_UNIV3_EXECUTOR_MODE:
+        v4v3_split_params = (
+            deadline,
+            pool_key,
+            univ4_amount_specified,
+            univ4_sqrt_price_limit_x96,
+            univ3_pool_cs,
+            univ3_reth_out_wei,
+            univ3_sqrt_price_limit_x96,
+            max_univ3_weth_in_wei,
+            min_reth_out_wei,
+            bribe_wei,
+            min_net_eth_wei,
+            minipools_list,
+        )
+        return executor_contract.functions.executeAtomicBurnUniV4UniV3Split(v4v3_split_params)
     if executor_mode == TRI_SPLIT_EXECUTOR_MODE:
         tri_split_params = (
             deadline,
@@ -1969,6 +2054,7 @@ def run_pbs_bundle_drill_on_w3(
         atomic_abi, atomic_bin = load_atomic_executor_artifact(
             resolved_artifacts,
             require_split=resolved_executor == SPLIT_EXECUTOR_MODE,
+            require_v4v3_split=resolved_executor == SPLIT_UNIV4_UNIV3_EXECUTOR_MODE,
             require_tri_split=resolved_executor == TRI_SPLIT_EXECUTOR_MODE,
         )
         exec_contract = _deploy_atomic_executor(
@@ -1999,7 +2085,7 @@ def run_pbs_bundle_drill_on_w3(
     _call_setup_fn(w3, owner, exec_contract.functions.setOperator(operator.address, True))
     for mp in checksum_minipools:
         _call_setup_fn(w3, owner, exec_contract.functions.setApprovedMinipool(mp, True))
-    if resolved_executor == TRI_SPLIT_EXECUTOR_MODE:
+    if resolved_executor in _UNIV3_LEG_EXECUTORS:
         _call_setup_fn(
             w3,
             owner,
@@ -2311,8 +2397,11 @@ def run_pbs_bundle_drill_on_w3(
         }
     else:
         is_split = resolved_executor == SPLIT_EXECUTOR_MODE
+        is_v4v3_split = resolved_executor == SPLIT_UNIV4_UNIV3_EXECUTOR_MODE
         is_tri_split = resolved_executor == TRI_SPLIT_EXECUTOR_MODE
         is_multi_leg = resolved_executor in _MULTI_LEG_EXECUTORS
+        has_ekubo_leg = resolved_executor in _EKUBO_LEG_EXECUTORS
+        has_univ3_leg = resolved_executor in _UNIV3_LEG_EXECUTORS
         ekubo_swap_evt: dict[str, Any] | None = None
         univ4_swap_evt: dict[str, Any] | None = None
         univ3_swap_evt: dict[str, Any] | None = None
@@ -2377,6 +2466,8 @@ def run_pbs_bundle_drill_on_w3(
             swap_event_verified = univ4_swap_ok
         elif is_split:
             swap_event_verified = ekubo_swap_ok and univ4_swap_ok
+        elif is_v4v3_split:
+            swap_event_verified = univ4_swap_ok and univ3_swap_ok
         else:
             swap_event_verified = ekubo_swap_ok and univ4_swap_ok and univ3_swap_ok
         tri_venue_swap_events_verified = ekubo_swap_ok and univ4_swap_ok and univ3_swap_ok
@@ -2432,14 +2523,16 @@ def run_pbs_bundle_drill_on_w3(
             eth_owed_wei=eth_owed_wei,
             gross_profit_wei=gross_profit_wei,
             tokens_burned_event_count=tokens_burned_event_count if is_multi_leg else None,
-            ekubo_reth_swapped_wei=ekubo_reth_swapped_wei if is_multi_leg else None,
+            ekubo_reth_swapped_wei=(
+                ekubo_reth_swapped_wei if (is_multi_leg and has_ekubo_leg) else None
+            ),
             univ4_reth_swapped_wei=univ4_reth_swapped_wei if is_multi_leg else None,
-            ekubo_swap_event_verified=ekubo_swap_ok if is_multi_leg else None,
+            ekubo_swap_event_verified=(ekubo_swap_ok if (is_multi_leg and has_ekubo_leg) else None),
             univ4_swap_event_verified=univ4_swap_ok if is_multi_leg else None,
             single_burn_verified=single_burn_verified if is_multi_leg else None,
-            univ3_reth_swapped_wei=univ3_reth_swapped_wei if is_tri_split else None,
-            univ3_weth_owed_wei=univ3_weth_owed_wei if is_tri_split else None,
-            univ3_swap_event_verified=univ3_swap_ok if is_tri_split else None,
+            univ3_reth_swapped_wei=univ3_reth_swapped_wei if has_univ3_leg else None,
+            univ3_weth_owed_wei=univ3_weth_owed_wei if has_univ3_leg else None,
+            univ3_swap_event_verified=univ3_swap_ok if has_univ3_leg else None,
             tri_venue_swap_events_verified=(
                 tri_venue_swap_events_verified if is_tri_split else None
             ),
@@ -2517,14 +2610,15 @@ def run_pbs_bundle_drill_on_w3(
                 int(univ4_swap_evt["fee"]) if univ4_swap_evt is not None else None
             )
         if is_multi_leg:
-            admitted_execution["ekubo_eth_owed_wei"] = str(ekubo_eth_owed_wei)
-            admitted_execution["ekubo_reth_swapped_wei"] = str(ekubo_reth_swapped_wei)
+            if has_ekubo_leg:
+                admitted_execution["ekubo_eth_owed_wei"] = str(ekubo_eth_owed_wei)
+                admitted_execution["ekubo_reth_swapped_wei"] = str(ekubo_reth_swapped_wei)
             admitted_execution["univ4_eth_owed_wei"] = str(univ4_eth_owed_wei)
             admitted_execution["univ4_reth_swapped_wei"] = str(univ4_reth_swapped_wei)
             admitted_execution["tokens_burned_event_count"] = tokens_burned_event_count
             admitted_execution["single_burn_verified"] = single_burn_verified
             admitted_execution["zero_wei_residual"] = zero_wei_atomic_residual
-        if is_tri_split:
+        if has_univ3_leg:
             admitted_execution["univ3_swap_event_verified"] = univ3_swap_ok
             admitted_execution["univ3_pool"] = (
                 univ3_swap_evt["pool"] if univ3_swap_evt is not None else None
@@ -2537,6 +2631,9 @@ def run_pbs_bundle_drill_on_w3(
             admitted_execution["univ3_post_tick"] = (
                 int(univ3_swap_evt["tick"]) if univ3_swap_evt is not None else None
             )
+        if is_v4v3_split:
+            admitted_execution["dual_venue_swap_events_verified"] = univ4_swap_ok and univ3_swap_ok
+        if is_tri_split:
             admitted_execution["tri_venue_swap_events_verified"] = tri_venue_swap_events_verified
 
     admitted_scenario: dict[str, Any] = {
