@@ -55,7 +55,12 @@ def _ledger(evidence: _Evidence, frames: Sequence[Frame]) -> dict[str, Any]:
     ):
         raise ValueError("reservation outside shadow clock interval")
     for frame in frames:
-        if not stamps[frame.state_id - 1] <= frame.quoted_at_ms <= stamps[frame.state_id]:
+        if not (
+            stamps[frame.state_id - 1]
+            <= stamps[frame.tick_id - 1]
+            <= frame.quoted_at_ms
+            <= stamps[frame.logs_id - 1]
+        ):
             raise ValueError("quote clock outside state and logs reservations")
     return {
         "ledger_tail_sha256": digest,
@@ -119,7 +124,7 @@ def _check_projection(block: dict[str, Any], frame: Frame) -> None:
 
 def _window(
     path: Path, pin: str, seen_blocks: set[str], seen_transactions: set[str], previous: Frame | None
-) -> tuple[dict[str, Any], list[dict[str, Any]], Frame]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], Frame, bool]:
     evidence = _Evidence(path, pin)
     raw = SynchronousReceipts()
     frames = list(evidence.frames({}, synchronous=raw))
@@ -212,6 +217,7 @@ def _window(
         },
         rows,
         frames[-1],
+        evidence.multitick,
     )
 
 
@@ -225,9 +231,10 @@ def replay_forward(paths: Sequence[Path], expected_plan_sha256: str) -> dict[str
     seen_transactions: set[str] = set()
     gaps = 0
     previous: Frame | None = None
+    is_multitick: bool | None = None
     for path in paths:
         try:
-            window, rows, previous = _window(
+            window, rows, previous, window_multitick = _window(
                 path, expected_plan_sha256, seen_blocks, seen_transactions, previous
             )
         except (
@@ -239,6 +246,10 @@ def replay_forward(paths: Sequence[Path], expected_plan_sha256: str) -> dict[str
             sqlite3.Error,
         ) as exc:
             raise ValueError("invalid forward evidence or ledger") from exc
+        if is_multitick is None:
+            is_multitick = window_multitick
+        elif window_multitick != is_multitick:
+            raise ValueError("mixed single-tick and multitick windows")
         if windows:
             last = windows[-1]
             gap = window["from_block"] - last["to_block"] - 1
@@ -263,6 +274,11 @@ def replay_forward(paths: Sequence[Path], expected_plan_sha256: str) -> dict[str
     coverage = _coverage(
         int(windows[0]["probe_size_reth_wei"]), set(by_tx), set(), by_tx, comparisons
     )
+    scope = (
+        "preissued_ladder_exact_output_multitick"
+        if is_multitick
+        else "preissued_ladder_exact_output_single_tick"
+    )
     data = {
         "schema": "oasis.reth-forward-replay.v1",
         "chain_id": shadow.CHAIN_ID,
@@ -274,7 +290,7 @@ def replay_forward(paths: Sequence[Path], expected_plan_sha256: str) -> dict[str
         "requests_used": 0,
         "direct_quote_validation": {
             **gate,
-            "scope": "preissued_ladder_exact_output_single_tick",
+            "scope": scope,
             "comparisons": comparisons,
             "coverage": coverage,
             "plan_pin_matched": True,
@@ -284,6 +300,8 @@ def replay_forward(paths: Sequence[Path], expected_plan_sha256: str) -> dict[str
                 ],
                 "transactions_without_level_match": gate["blockers"],
             },
+            "execution_eligible": False,
+            "release_permitted": False,
             "promotion_evaluated": False,
         },
         "denominator": "realized_eth_in_wei",

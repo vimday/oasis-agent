@@ -90,8 +90,13 @@ from oasis_agent.fastpath.inventory_regime import (
     InventoryRiskPolicy,
     calibrated_reth_gas_profile,
 )
+from oasis_agent.fastpath.reth_direct_multitick import (
+    MULTITICK_LADDER_SCHEMA,
+    MULTITICK_PLAN_SCHEMA,
+    multitick_ladder_plan,
+)
 from oasis_agent.fastpath.reth_direct_quotes import direct_quotes_for_size
-from oasis_agent.fastpath.reth_quote_ladder import build_ladder
+from oasis_agent.fastpath.reth_quote_ladder import STANDARD_SIZES_WEI, build_ladder
 from oasis_agent.fastpath.reth_shadow_monitor import (
     DEFAULT_BITMAP_EKUBO_STEPS,
     DEFAULT_BITMAP_MAX_TICKS_PER_VENUE,
@@ -3630,10 +3635,10 @@ class _PythonSplitBridge:
             request["base_fee_wei"],
             probe_sizes_reth_wei=tuple(request["probe_sizes_reth_wei"]),
             incremental_leg_gas=request["incremental_leg_gas"],
-            max_legs=request["max_legs"],
+            max_legs=request.get("max_legs", 3),
             tick_deltas_by_venue=deltas,
-            grid_chunks=request["grid_chunks"],
-            max_tick_steps=request["max_tick_steps"],
+            grid_chunks=request.get("grid_chunks", 20),
+            max_tick_steps=request.get("max_tick_steps", 64),
         )
         response: dict[str, Any] = {
             "exchange_rate_wad": request["exchange_rate_wad"],
@@ -6136,3 +6141,276 @@ def test_legacy_bridge_fallback_without_batched_ladder_or_bitmap_scan(
                 rpc_url=RPC_URL,
                 rust_bitmap_bridge=object(),  # type: ignore[arg-type]
             )
+
+
+# --------------------------------------------------------------------------- Wave 23 multitick
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"direct_quote_mode": "bogus"},
+        {"direct_quote_mode": 123},
+        {"direct_quote_max_ticks_per_pool": 0},
+        {"direct_quote_max_ticks_per_pool": 65},
+        {"direct_quote_max_ticks_per_pool": True},
+        {
+            "direct_quote_mode": "multitick",
+            "capture_direct_quotes": False,
+            "direct_quote_sizes_wei": (10**15, 10**17),
+            "pricing_mode": "block",
+            "read_adjacent_ticks": True,
+        },
+        {
+            "direct_quote_mode": "multitick",
+            "capture_direct_quotes": True,
+            "direct_quote_sizes_wei": None,
+            "pricing_mode": "block",
+            "read_adjacent_ticks": True,
+        },
+        {
+            "direct_quote_mode": "multitick",
+            "capture_direct_quotes": True,
+            "direct_quote_sizes_wei": (10**15, 10**17),
+            "pricing_mode": "block",
+            "read_adjacent_ticks": False,
+            "bitmap_refresh_blocks": 0,
+        },
+        {
+            "direct_quote_mode": "multitick",
+            "capture_direct_quotes": True,
+            "direct_quote_sizes_wei": (10**15, 10**17),
+            "pricing_mode": "pre_state",
+            "read_adjacent_ticks": True,
+        },
+        {
+            "direct_quote_mode": "multitick",
+            "capture_direct_quotes": True,
+            "direct_quote_sizes_wei": (10**15, 10**17),
+            "pricing_mode": "block",
+            "v4_orientation": "reth_weth",
+            "read_adjacent_ticks": True,
+        },
+    ],
+)
+def test_direct_quote_mode_multitick_refuses_invalid_config_before_io(
+    tmp_path: Path, kwargs: dict[str, Any]
+) -> None:
+    out_dir = tmp_path / "bad_multitick"
+    with pytest.raises(ValueError):
+        run_live_shadow(tmp_path / "no-panel", out_dir, **kwargs)
+    assert not out_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        [
+            "--capture-direct-quotes",
+            "--pricing-mode",
+            "block",
+            "--direct-quote-sizes-wei",
+            "standard",
+            "--direct-quote-mode",
+            "multitick",
+            "--no-read-adjacent-ticks",
+            "--bitmap-refresh-blocks",
+            "0",
+        ],
+        [
+            "--capture-direct-quotes",
+            "--pricing-mode",
+            "block",
+            "--direct-quote-mode",
+            "multitick",
+            "--read-adjacent-ticks",
+        ],
+    ],
+)
+def test_direct_quote_mode_multitick_cli_refuses_invalid_combos_before_io(
+    tmp_path: Path, extra_args: list[str]
+) -> None:
+    out_dir = tmp_path / "cli_bad_multitick"
+    rc = main(
+        [
+            "--panel",
+            str(tmp_path / "no-panel"),
+            "--out-dir",
+            str(out_dir),
+            "--rpc-url",
+            RPC_URL,
+            *extra_args,
+        ]
+    )
+    assert rc == 2
+    assert not out_dir.exists()
+
+
+def test_direct_quote_mode_multitick_cli_adjacent_and_bitmap_unlock_e8_and_order_io(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI multitick capture writes plan before chainId and frame after ticks / before logs."""
+    panel_path = _write_panel(tmp_path)
+    e8_liq = 12_664_809_691_715_895_223
+    e8_sqrt = uniswap_tick_to_sqrt_price_x96(-1_530) + (
+        -((-(2_515_809_146_609_446 << 96)) // e8_liq)
+    )
+    base = _block_26694373_multicall_kwargs()
+    base.update(v4_2_liq=e8_liq, v4_2_tick=-1_526, v4_2_sqrt=e8_sqrt)
+    e8_l1 = 260_000_000_000_000_000_000
+    e8_l2 = 1_400_000_000_000_000_000_000
+    ek_l0 = int(base["ekubo_liq"])
+    ek_l1 = ek_l0 + 1_200_000_000_000_000_000_000
+    ticks = {
+        "univ3_100": {},
+        "univ3_500": {},
+        "univ4_eth_reth_e8cd99d0": {
+            -1_530: (abs(e8_liq - e8_l1), e8_liq - e8_l1),
+            -1_540: (abs(e8_l1 - e8_l2), e8_l1 - e8_l2),
+            -1_560: (e8_l2, e8_l2),
+        },
+        "univ4_eth_reth_c1acf514": {
+            -1_435: (int(base["v4_liq"]), int(base["v4_liq"])),
+        },
+        EKUBO_ETH_RETH_VENUE: {
+            -154_000: (abs(ek_l0 - ek_l1), ek_l0 - ek_l1),
+            -156_000: (ek_l1, ek_l1),
+        },
+    }
+    expected_plan = multitick_ladder_plan(10**17, STANDARD_SIZES_WEI, max_ticks_per_pool=6)
+    b1, b2 = 26_700_300, 26_700_301
+
+    # 1. Adjacent-tick multitick mode (0 extra RPC calls).
+    out_adj = tmp_path / "mt_adj"
+    plan_adj = out_adj / "direct_quote_plan.json"
+    saved_adj: dict[str, bytes] = {}
+
+    def observe_adj(call_id: int, method: str, _params: list[Any]) -> None:
+        if method == "eth_chainId":
+            saved_adj["plan"] = plan_adj.read_bytes()
+        elif method == "eth_getLogs":
+            name = f"{call_id - 1:03d}.json"
+            saved_adj[name] = (out_adj / "direct-quotes" / name).read_bytes()
+
+    node_adj = FakeLiveNode(
+        out_adj,
+        heads=[_header(b1, FEE_LOW), _header(b2, FEE_LOW)],
+        multicall_over={b1: dict(base), b2: dict(base)},
+        tick_liquidity_by_venue=ticks,
+        max_requests=10,
+        on_call=observe_adj,
+    )
+    rc_adj = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(out_adj),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "2",
+            "--max-requests",
+            "10",
+            "--min-interval-ms",
+            "0",
+            "--pricing-mode",
+            "block",
+            "--capture-direct-quotes",
+            "--direct-quote-sizes-wei",
+            "standard",
+            "--direct-quote-mode",
+            "multitick",
+            "--direct-quote-max-ticks-per-pool",
+            "6",
+            "--read-adjacent-ticks",
+            "--adjacent-tick-steps",
+            "8",
+            "--no-split-routing",
+        ],
+        http_post=node_adj,
+    )
+    assert rc_adj == 0
+    cli_adj = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert cli_adj["direct_quote_mode"] == "multitick"
+    assert cli_adj["direct_quote_max_ticks_per_pool"] == 6
+    assert saved_adj["plan"] == canonical_json(expected_plan)
+    assert sorted(saved_adj) == ["003.json", "006.json", "plan"]
+    rep_adj = json.loads((out_adj / REPORT_NAME).read_bytes())
+    assert rep_adj["config"]["direct_quote_plan"]["schema"] == MULTITICK_PLAN_SCHEMA
+    assert rep_adj["config"]["direct_quote_plan"]["plan_sha256"] == expected_plan["plan_sha256"]
+    dc0 = rep_adj["blocks"][0]["direct_quote_capture"]
+    assert dc0["ladder"]["schema"] == MULTITICK_LADDER_SCHEMA
+    assert dc0["state_evidence_id"] == dc0["tick_evidence_id"] == 3
+    assert dc0["logs_evidence_id"] == 4
+    # 0.05 rETH fixed rung on 0xe8cd99d0 is quoted across ticks!
+    lvl_005 = next(lv for lv in dc0["ladder"]["levels"] if lv["reth_out_wei"] == str(5 * 10**16))
+    e8_005 = next(
+        q_row for q_row in lvl_005["quotes"] if q_row["venue"] == "univ4_eth_reth_e8cd99d0"
+    )
+    assert e8_005["status"] == "quoted"
+    assert e8_005["ticks_crossed"] >= 1
+
+    # 2. Bitmap-refresh multitick mode (Block 0 refreshes Pass 2+3 pinned to blockHash; B1 hit).
+    out_bm = tmp_path / "mt_bm"
+    saved_bm: dict[str, bytes] = {}
+
+    def observe_bm(call_id: int, method: str, _params: list[Any]) -> None:
+        if method == "eth_getLogs":
+            name = f"{call_id - 1:03d}.json"
+            saved_bm[name] = (out_bm / "direct-quotes" / name).read_bytes()
+
+    node_bm = FakeLiveNode(
+        out_bm,
+        heads=[_header(b1, FEE_LOW), _header(b2, FEE_LOW)],
+        multicall_over={b1: dict(base), b2: dict(base)},
+        tick_liquidity_by_venue=ticks,
+        max_requests=15,
+        on_call=observe_bm,
+    )
+    rc_bm = main(
+        [
+            "--panel",
+            str(panel_path),
+            "--out-dir",
+            str(out_bm),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "2",
+            "--max-requests",
+            "15",
+            "--min-interval-ms",
+            "0",
+            "--pricing-mode",
+            "block",
+            "--capture-direct-quotes",
+            "--direct-quote-sizes-wei",
+            "standard",
+            "--direct-quote-mode",
+            "multitick",
+            "--direct-quote-max-ticks-per-pool",
+            "6",
+            "--bitmap-refresh-blocks",
+            "3",
+            "--no-split-routing",
+        ],
+        http_post=node_bm,
+    )
+    assert rc_bm == 0
+    capsys.readouterr()
+    assert sorted(saved_bm) == ["005.json", "008.json"]
+    rep_bm = json.loads((out_bm / REPORT_NAME).read_bytes())
+    assert rep_bm["blocks"][0]["direct_quote_capture"]["state_evidence_id"] == 3
+    assert rep_bm["blocks"][0]["direct_quote_capture"]["tick_evidence_id"] == 5
+    assert rep_bm["blocks"][0]["direct_quote_capture"]["logs_evidence_id"] == 6
+    assert rep_bm["blocks"][1]["direct_quote_capture"]["state_evidence_id"] == 8
+    assert rep_bm["blocks"][1]["direct_quote_capture"]["tick_evidence_id"] == 8
+    assert rep_bm["blocks"][1]["direct_quote_capture"]["logs_evidence_id"] == 9
+    # Every eth_call (including Pass 2 bitmap words and Pass 3 exact ticks) is blockHash-pinned!
+    eth_calls = [params for method, params in node_bm.calls if method == "eth_call"]
+    assert len(eth_calls) == 4
+    assert all(
+        isinstance(params[1], dict) and params[1].get("requireCanonical") is True
+        for params in eth_calls
+    )

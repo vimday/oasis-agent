@@ -61,6 +61,10 @@ from oasis_agent.fastpath.cl_depth_quote import (
     DEFAULT_LADDER_PROBE_SIZES_RETH_WEI,
     DEFAULT_PROBE_SIZE_RETH_WEI,
     DEFAULT_VENUE_TICK_SPACINGS,
+    EKUBO_MAX_TICK,
+    EKUBO_MIN_TICK,
+    UNISWAP_MAX_TICK,
+    UNISWAP_MIN_TICK,
     build_venue_size_ladder,
     calculate_univ4_swap_fee,
 )
@@ -74,12 +78,17 @@ from oasis_agent.fastpath.cl_tick_bitmap import (
     extract_tick_bitmap_discovery,
 )
 from oasis_agent.fastpath.cl_tick_probe import (
+    CANONICAL_RETH_VENUES,
     DEFAULT_ADJACENT_TICK_STEPS,
     MAX_ADJACENT_TICK_STEPS,
     MIN_ADJACENT_TICK_STEPS,
     AdjacentTickProbePlan,
+    DecodedTickLiquidity,
     build_adjacent_tick_probe_plan,
     decode_adjacent_tick_probe_results,
+    decode_ekubo_multi_sload_return,
+    decode_ekubo_tick_info_word,
+    decode_univ4_get_tick_liquidity_return,
     extract_anchor_ticks_from_pools,
 )
 from oasis_agent.fastpath.ekubo_math import (
@@ -89,6 +98,7 @@ from oasis_agent.fastpath.ekubo_math import (
     EKUBO_ETH_RETH_VENUE,
     EKUBO_SLOAD_SELECTOR,
     UINT96_MAX,
+    UINT128_MAX,
     decode_ekubo_pool_state,
     encode_ekubo_sload_calldata,
 )
@@ -96,6 +106,13 @@ from oasis_agent.fastpath.inventory_regime import (
     MAX_MINIPOOL_COUNT,
     WAD,
     InventoryRiskPolicy,
+)
+from oasis_agent.fastpath.reth_direct_multitick import (
+    DEFAULT_MAX_TICKS_PER_POOL,
+    MAX_TICKS_PER_POOL,
+    MIN_TICKS_PER_POOL,
+    build_multitick_pool_ladder,
+    multitick_ladder_plan,
 )
 from oasis_agent.fastpath.reth_direct_quotes import direct_quotes_for_size
 from oasis_agent.fastpath.reth_quote_ladder import build_ladder, ladder_plan, parse_ladder_sizes
@@ -187,6 +204,18 @@ LEDGER_NAME: Final[str] = "original.sqlite3"
 REPORT_NAME: Final[str] = "shadow_report.json"
 DIRECT_PLAN_NAME: Final[str] = "direct_quote_plan.json"
 DIRECT_QUOTES_DIR: Final[str] = "direct-quotes"
+DIRECT_QUOTE_MODE_SINGLE_TICK: Final[str] = "single_tick"
+DIRECT_QUOTE_MODE_MULTITICK: Final[str] = "multitick"
+DIRECT_QUOTE_MODES: Final[tuple[str, ...]] = (
+    DIRECT_QUOTE_MODE_SINGLE_TICK,
+    DIRECT_QUOTE_MODE_MULTITICK,
+)
+DIRECT_POOL_IDS: Final[tuple[str, ...]] = tuple(
+    sorted(pool_id for _, _, _, pool_id, _ in CANONICAL_RETH_VENUES if pool_id is not None)
+)
+_DIRECT_VENUE_TO_POOL_ID: Final[dict[str, str]] = {
+    venue: pool_id for venue, _, _, pool_id, _ in CANONICAL_RETH_VENUES if pool_id is not None
+}
 STOP_FILE_NAME: Final[str] = "STOP"
 V4_SANITY_BAND_BPS: Final[int] = 1_000  # +/- 10% sanity band vs rETH protocol rate
 
@@ -1072,18 +1101,202 @@ def _retain_direct_quote(path: Path, record: Mapping[str, Any]) -> None:
         os.link(staged.name, path)
 
 
+def extract_direct_ticks_from_probe(
+    plan: AdjacentTickProbePlan,
+    subcall_results: Sequence[tuple[bool, bytes]],
+    live_pools: Sequence[Mapping[str, Any]],
+    *,
+    max_ticks_per_pool: int = DEFAULT_MAX_TICKS_PER_POOL,
+) -> dict[str, tuple[dict[str, Any], ...]]:
+    """Decode descending verified tick entries per direct pool from an adjacent-tick probe."""
+    if (
+        type(max_ticks_per_pool) is not int
+        or not MIN_TICKS_PER_POOL <= max_ticks_per_pool <= MAX_TICKS_PER_POOL
+    ):
+        raise ValueError(
+            f"max_ticks_per_pool must be an integer in {MIN_TICKS_PER_POOL}..{MAX_TICKS_PER_POOL}"
+        )
+    if len(subcall_results) != len(plan.subcalls):
+        raise ValueError(
+            f"subcall_results length {len(subcall_results)} != plan subcalls {len(plan.subcalls)}"
+        )
+    live_by_venue: dict[str, Mapping[str, Any]] = {
+        pool["venue"]: pool
+        for pool in live_pools
+        if isinstance(pool, Mapping)
+        and pool.get("usable") is True
+        and isinstance(pool.get("venue"), str)
+    }
+    result: dict[str, tuple[dict[str, Any], ...]] = dict.fromkeys(DIRECT_POOL_IDS, ())
+    for spec in plan.venue_specs:
+        if spec.pool_id is None or spec.pool_id not in result:
+            continue
+        live_pool = live_by_venue.get(spec.venue)
+        if live_pool is None:
+            continue
+        live_spacing = live_pool.get("tick_spacing", spec.tick_spacing)
+        live_orientation = live_pool.get("orientation", spec.orientation)
+        if (
+            type(live_spacing) is not int
+            or live_spacing != spec.tick_spacing
+            or live_orientation != "eth_reth"
+            or spec.orientation != "eth_reth"
+        ):
+            continue
+        min_tick, max_tick = (
+            (EKUBO_MIN_TICK, EKUBO_MAX_TICK)
+            if spec.protocol == "ekubo"
+            else (UNISWAP_MIN_TICK, UNISWAP_MAX_TICK)
+        )
+        live_tick = live_pool.get("tick")
+        live_liq = live_pool.get("liquidity")
+        if (
+            type(live_tick) is not int
+            or not min_tick <= live_tick <= max_tick
+            or type(live_liq) is not int
+            or not 0 <= live_liq <= UINT128_MAX
+        ):
+            continue
+
+        venue_slice = subcall_results[spec.subcall_start : spec.subcall_start + spec.subcall_count]
+        decoded_by_tick: dict[int, DecodedTickLiquidity] = {}
+        if spec.protocol == "univ4":
+            for tick, (ok, raw) in zip(spec.probed_ticks, venue_slice, strict=True):
+                if not ok:
+                    continue
+                try:
+                    decoded_by_tick[tick] = decode_univ4_get_tick_liquidity_return(raw)
+                except TypeError, ValueError:
+                    continue
+        elif spec.protocol == "ekubo" and spec.probed_ticks and venue_slice:
+            ok, raw = venue_slice[0]
+            if ok:
+                try:
+                    words = decode_ekubo_multi_sload_return(raw, len(spec.probed_ticks))
+                except TypeError, ValueError:
+                    words = ()
+                for tick, word in zip(spec.probed_ticks, words, strict=True):
+                    try:
+                        decoded_by_tick[tick] = decode_ekubo_tick_info_word(word)
+                    except TypeError, ValueError:
+                        continue
+        if not decoded_by_tick:
+            continue
+
+        live_bound = (live_tick // spec.tick_spacing) * spec.tick_spacing
+        cur_liq = live_liq
+        entries: list[dict[str, Any]] = []
+        inconsistent = False
+        for k in range(len(spec.probed_ticks)):
+            expected_tick = live_bound - k * spec.tick_spacing
+            if expected_tick < min_tick or expected_tick > max_tick:
+                break
+            decoded = decoded_by_tick.get(expected_tick)
+            if decoded is None:
+                break
+            next_liq = cur_liq - decoded.liquidity_net
+            if next_liq < 0 or next_liq > UINT128_MAX:
+                inconsistent = True
+                break
+            cur_liq = next_liq
+            if spec.protocol == "ekubo":
+                entries.append(
+                    {
+                        "tick": expected_tick,
+                        "liquidity_net": decoded.liquidity_net,
+                        "initialized": decoded.initialized,
+                    }
+                )
+            elif decoded.initialized:
+                entries.append(
+                    {
+                        "tick": expected_tick,
+                        "liquidity_net": decoded.liquidity_net,
+                        "initialized": True,
+                    }
+                )
+        if not inconsistent and entries:
+            result[spec.pool_id] = tuple(entries[:max_ticks_per_pool])
+    return result
+
+
+def extract_direct_ticks_from_exact_decode(
+    decoded: ExactTickLiquidityDecode,
+    *,
+    max_ticks_per_pool: int = DEFAULT_MAX_TICKS_PER_POOL,
+) -> dict[str, tuple[dict[str, Any], ...]]:
+    """Convert an ``ExactTickLiquidityDecode`` into descending per-direct-pool tick entries."""
+    if (
+        type(max_ticks_per_pool) is not int
+        or not MIN_TICKS_PER_POOL <= max_ticks_per_pool <= MAX_TICKS_PER_POOL
+    ):
+        raise ValueError(
+            f"max_ticks_per_pool must be an integer in {MIN_TICKS_PER_POOL}..{MAX_TICKS_PER_POOL}"
+        )
+    result: dict[str, tuple[dict[str, Any], ...]] = dict.fromkeys(DIRECT_POOL_IDS, ())
+    for venue, pool_id in _DIRECT_VENUE_TO_POOL_ID.items():
+        profile = decoded.depth_profiles.get(venue)
+        if profile is None or not profile.tick_deltas:
+            continue
+        init_ticks = frozenset(profile.initialized_ticks)
+        entries: list[dict[str, Any]] = []
+        for delta in reversed(profile.tick_deltas):
+            is_init = delta.tick in init_ticks
+            if profile.protocol == "ekubo":
+                entries.append(
+                    {
+                        "tick": delta.tick,
+                        "liquidity_net": delta.liquidity_net,
+                        "initialized": is_init,
+                    }
+                )
+            elif is_init:
+                entries.append(
+                    {
+                        "tick": delta.tick,
+                        "liquidity_net": delta.liquidity_net,
+                        "initialized": True,
+                    }
+                )
+        if entries:
+            result[pool_id] = tuple(entries[:max_ticks_per_pool])
+    return result
+
+
+def serialize_direct_ticks_by_pool(
+    initialized_ticks_by_pool: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Serialize descending per-pool tick entries with decimal-string ``liquidity_net``."""
+    return {
+        pool_id: [
+            {
+                "tick": entry["tick"],
+                "liquidity_net": str(entry["liquidity_net"]),
+                "initialized": bool(entry["initialized"]),
+            }
+            for entry in initialized_ticks_by_pool.get(pool_id, ())
+        ]
+        for pool_id in DIRECT_POOL_IDS
+    }
+
+
 def _run_guarded_multicall(
     rpc: _ShadowRpc,
     stage: str,
     subcalls: Sequence[tuple[str, bool, bytes]],
     pricing_block: int,
+    *,
+    block_tag: object | None = None,
 ) -> list[tuple[bool, bytes]]:
     """Issue one block-pinned Multicall3 batch prefixed with ``getBlockNumber()`` verification."""
     guarded = [(MULTICALL3, False, SEL_GET_BLOCK_NUMBER), *subcalls]
     raw = rpc.call(
         stage,
         "eth_call",
-        [{"to": MULTICALL3, "data": encode_aggregate3(guarded)}, hex(pricing_block)],
+        [
+            {"to": MULTICALL3, "data": encode_aggregate3(guarded)},
+            hex(pricing_block) if block_tag is None else block_tag,
+        ],
     )
     try:
         decoded = decode_aggregate3_raw(raw, len(guarded))
@@ -1120,6 +1333,8 @@ def run_live_shadow(
     v4_orientation: str = "eth_reth",
     capture_direct_quotes: bool = False,
     direct_quote_sizes_wei: tuple[int, ...] | None = None,
+    direct_quote_mode: str = DIRECT_QUOTE_MODE_SINGLE_TICK,
+    direct_quote_max_ticks_per_pool: int = DEFAULT_MAX_TICKS_PER_POOL,
     capture_burn_receipts: bool = False,
     use_lower_bound: bool = True,
     bribe_traces_path: Path | None = None,
@@ -1167,13 +1382,33 @@ def run_live_shadow(
         raise ValueError("v4_orientation must be 'eth_reth' or 'reth_weth'")
     if not isinstance(capture_direct_quotes, bool):
         raise TypeError("capture_direct_quotes must be a bool")
-    if capture_direct_quotes and (
-        pricing_mode != "block" or v4_orientation != "eth_reth" or bitmap_refresh_blocks != 0
+    if type(direct_quote_mode) is not str or direct_quote_mode not in DIRECT_QUOTE_MODES:
+        raise ValueError(f"direct_quote_mode must be one of {', '.join(DIRECT_QUOTE_MODES)}")
+    if (
+        type(direct_quote_max_ticks_per_pool) is not int
+        or not MIN_TICKS_PER_POOL <= direct_quote_max_ticks_per_pool <= MAX_TICKS_PER_POOL
     ):
         raise ValueError(
-            "capture_direct_quotes requires pricing_mode='block', v4_orientation='eth_reth' "
-            "and bitmap_refresh_blocks=0"
+            f"direct_quote_max_ticks_per_pool must be an integer in "
+            f"{MIN_TICKS_PER_POOL}..{MAX_TICKS_PER_POOL}"
         )
+    if direct_quote_mode == DIRECT_QUOTE_MODE_SINGLE_TICK:
+        if capture_direct_quotes and (
+            pricing_mode != "block" or v4_orientation != "eth_reth" or bitmap_refresh_blocks != 0
+        ):
+            raise ValueError(
+                "capture_direct_quotes requires pricing_mode='block', v4_orientation='eth_reth' "
+                "and bitmap_refresh_blocks=0"
+            )
+    else:
+        if not capture_direct_quotes:
+            raise ValueError("direct_quote_mode='multitick' requires capture_direct_quotes=True")
+        if pricing_mode != "block" or v4_orientation != "eth_reth":
+            raise ValueError(
+                "capture_direct_quotes requires pricing_mode='block' and v4_orientation='eth_reth'"
+            )
+        if direct_quote_sizes_wei is None:
+            raise ValueError("direct_quote_mode='multitick' requires direct_quote_sizes_wei")
     if not isinstance(use_rust_kernel, bool):
         raise TypeError("use_rust_kernel must be a bool")
     if not isinstance(size_aware_pricing, bool):
@@ -1182,6 +1417,13 @@ def run_live_shadow(
         raise TypeError("enable_split_routing must be a bool")
     if not isinstance(read_adjacent_ticks, bool):
         raise TypeError("read_adjacent_ticks must be a bool")
+    if direct_quote_mode == DIRECT_QUOTE_MODE_MULTITICK and not (
+        read_adjacent_ticks or (type(bitmap_refresh_blocks) is int and bitmap_refresh_blocks > 0)
+    ):
+        raise ValueError(
+            "direct_quote_mode='multitick' requires read_adjacent_ticks=True or "
+            "bitmap_refresh_blocks > 0"
+        )
     if (
         type(adjacent_tick_steps) is not int
         or not MIN_ADJACENT_TICK_STEPS <= adjacent_tick_steps <= MAX_ADJACENT_TICK_STEPS
@@ -1198,7 +1440,14 @@ def run_live_shadow(
     if direct_quote_sizes_wei is not None:
         if not capture_direct_quotes:
             raise ValueError("direct_quote_sizes_wei requires capture_direct_quotes")
-        direct_plan = ladder_plan(probe_size_reth_wei, direct_quote_sizes_wei)
+        if direct_quote_mode == DIRECT_QUOTE_MODE_MULTITICK:
+            direct_plan = multitick_ladder_plan(
+                probe_size_reth_wei,
+                direct_quote_sizes_wei,
+                max_ticks_per_pool=direct_quote_max_ticks_per_pool,
+            )
+        else:
+            direct_plan = ladder_plan(probe_size_reth_wei, direct_quote_sizes_wei)
     if not isinstance(capture_burn_receipts, bool):
         raise TypeError("capture_burn_receipts must be a bool")
     if capture_burn_receipts and direct_plan is None:
@@ -1367,6 +1616,14 @@ def run_live_shadow(
                     "v4_orientation": v4_orientation,
                     **({"capture_direct_quotes": True} if capture_direct_quotes else {}),
                     **({"direct_quote_plan": direct_plan} if direct_plan is not None else {}),
+                    **(
+                        {
+                            "direct_quote_mode": DIRECT_QUOTE_MODE_MULTITICK,
+                            "direct_quote_max_ticks_per_pool": direct_quote_max_ticks_per_pool,
+                        }
+                        if direct_quote_mode == DIRECT_QUOTE_MODE_MULTITICK
+                        else {}
+                    ),
                     **({"capture_burn_receipts": True} if capture_burn_receipts else {}),
                     "use_lower_bound": use_lower_bound,
                     "gas_profile_source": gas_profile_source,
@@ -1622,6 +1879,7 @@ def run_live_shadow(
                     "eth_call",
                     [{"to": MULTICALL3, "data": encode_aggregate3(subcalls)}, block_tag],
                 )
+                state_evidence_id = rpc.count
                 direct_capture: dict[str, Any] | None = None
                 try:
                     decoded_subcalls = decode_aggregate3_raw(call_raw, len(subcalls))
@@ -1635,11 +1893,11 @@ def run_live_shadow(
                         tick_probe_plan=tick_probe_plan,
                         exact_tick_plan=piggyback_exact_plan,
                     )
-                    if capture_direct_quotes:
+                    if capture_direct_quotes and direct_quote_mode == DIRECT_QUOTE_MODE_SINGLE_TICK:
                         # Finish pricing every predeclared size before timestamping the capture.
                         direct_capture = {
                             "header_evidence_id": header_evidence_id,
-                            "state_evidence_id": rpc.count,
+                            "state_evidence_id": state_evidence_id,
                             "quotes": direct_quotes_for_size(state["pools"], probe_size_reth_wei),
                         }
                         if direct_plan is not None:
@@ -1649,10 +1907,14 @@ def run_live_shadow(
                     raise ShadowMonitorFault(stage_state, exc.error_type, exc.detail) from exc
                 except (MalformedResponse, ValueError) as exc:
                     raise ShadowMonitorFault(stage_state, "MalformedResponse", str(exc)) from exc
-                if direct_capture is not None and direct_plan is not None:
+                if (
+                    direct_capture is not None
+                    and direct_plan is not None
+                    and direct_quote_mode == DIRECT_QUOTE_MODE_SINGLE_TICK
+                ):
                     try:
                         _retain_direct_quote(
-                            out_dir / DIRECT_QUOTES_DIR / f"{rpc.count:03d}.json",
+                            out_dir / DIRECT_QUOTES_DIR / f"{state_evidence_id:03d}.json",
                             {
                                 "block_number": block_number,
                                 "block_hash": block_hash,
@@ -1670,6 +1932,9 @@ def run_live_shadow(
                 block_tick_deltas: dict[str, tuple[TickLiquidityDelta, ...]] = dict(
                     state["tick_deltas_by_venue"]
                 )
+                block_exact_tick_decode: ExactTickLiquidityDecode | None = state[
+                    "exact_tick_decode"
+                ]
                 block_bitmap_refresh_count = 0
                 block_bitmap_cached_hit = 0
                 block_bitmap_reason: str | None = None
@@ -1719,6 +1984,12 @@ def run_live_shadow(
                             ) from exc
                         needed_for_refresh = (1 if bitmap_plan.subcalls else 0) + 2
                         if rpc.remaining() < needed_for_refresh:
+                            if capture_burn_receipts:
+                                raise ShadowMonitorFault(
+                                    f"bitmap_words:{block_number}",
+                                    "BudgetRefused",
+                                    "insufficient bitmap refresh budget",
+                                )
                             stop_reason = "budget_exhausted_before_bitmap_refresh"
                             break
                         if bitmap_plan.subcalls:
@@ -1727,6 +1998,7 @@ def run_live_shadow(
                                 f"bitmap_words:{block_number}",
                                 bitmap_plan.subcalls,
                                 pricing_block,
+                                block_tag=block_tag if capture_direct_quotes else None,
                             )
                             block_bitmap_extra_rpc_calls += 1
                             discovery = extract_tick_bitmap_discovery(
@@ -1771,6 +2043,12 @@ def run_live_shadow(
                             ) from exc
                         if exact_plan.subcalls:
                             if rpc.remaining() < 2:
+                                if capture_burn_receipts:
+                                    raise ShadowMonitorFault(
+                                        f"bitmap_ticks:{block_number}",
+                                        "BudgetRefused",
+                                        "insufficient bitmap refresh budget",
+                                    )
                                 stop_reason = "budget_exhausted_before_bitmap_refresh"
                                 break
                             pass3_results = _run_guarded_multicall(
@@ -1778,6 +2056,7 @@ def run_live_shadow(
                                 f"bitmap_ticks:{block_number}",
                                 exact_plan.subcalls,
                                 pricing_block,
+                                block_tag=block_tag if capture_direct_quotes else None,
                             )
                             block_bitmap_extra_rpc_calls += 1
                         else:
@@ -1791,6 +2070,7 @@ def run_live_shadow(
                             brackets=brackets,
                             decoded=refreshed_decode,
                         )
+                        block_exact_tick_decode = refreshed_decode
                         block_tick_deltas = dict(refreshed_decode.tick_deltas_by_venue)
                         block_bitmap_refresh_count = 1
                         block_bitmap_reason = refresh_reason
@@ -1803,6 +2083,7 @@ def run_live_shadow(
                         if piggyback_decode is None:
                             raise ValueError("bitmap cache hit requires a decoded observation")
                         bitmap_cache.observe_cache_hit(piggyback_decode)
+                        block_exact_tick_decode = piggyback_decode
                         block_tick_deltas = dict(piggyback_decode.tick_deltas_by_venue)
                         block_bitmap_cached_hit = 1
                         block_bitmap_ticks_discovered = bitmap_verified_ticks(piggyback_decode)
@@ -1812,6 +2093,63 @@ def run_live_shadow(
                         )
                     if live_ekubo_tick is not None:
                         last_ekubo_tick = live_ekubo_tick
+
+                if capture_direct_quotes and direct_quote_mode == DIRECT_QUOTE_MODE_MULTITICK:
+                    if direct_plan is None:
+                        raise ShadowMonitorFault(
+                            stage_state, "MalformedResponse", "missing multitick direct plan"
+                        )
+                    tick_evidence_id = rpc.count
+                    try:
+                        if shadow_config.bitmap_enabled:
+                            if block_exact_tick_decode is None:
+                                raise ValueError("missing exact bitmap tick decode for multitick")
+                            direct_ticks_by_pool = extract_direct_ticks_from_exact_decode(
+                                block_exact_tick_decode,
+                                max_ticks_per_pool=direct_quote_max_ticks_per_pool,
+                            )
+                        elif tick_probe_plan is not None:
+                            tick_offset = len(decoded_subcalls) - len(tick_probe_plan.subcalls)
+                            direct_ticks_by_pool = extract_direct_ticks_from_probe(
+                                tick_probe_plan,
+                                decoded_subcalls[tick_offset:],
+                                state["pools"],
+                                max_ticks_per_pool=direct_quote_max_ticks_per_pool,
+                            )
+                        else:
+                            raise ValueError("missing tick discovery source for multitick")
+                        # Finish pricing every predeclared size before timestamping the capture.
+                        direct_capture = {
+                            "direct_quote_mode": DIRECT_QUOTE_MODE_MULTITICK,
+                            "header_evidence_id": header_evidence_id,
+                            "state_evidence_id": state_evidence_id,
+                            "tick_evidence_id": tick_evidence_id,
+                            "quotes": direct_quotes_for_size(state["pools"], probe_size_reth_wei),
+                            "initialized_ticks_by_pool": serialize_direct_ticks_by_pool(
+                                direct_ticks_by_pool
+                            ),
+                            "ladder": build_multitick_pool_ladder(
+                                state["pools"], direct_ticks_by_pool, direct_plan
+                            ),
+                        }
+                        direct_capture["quoted_at_ms"] = _quote_time_ms(now())
+                    except (MalformedResponse, ValueError) as exc:
+                        raise ShadowMonitorFault(
+                            stage_state, "MalformedResponse", str(exc)
+                        ) from exc
+                    try:
+                        _retain_direct_quote(
+                            out_dir / DIRECT_QUOTES_DIR / f"{tick_evidence_id:03d}.json",
+                            {
+                                "block_number": block_number,
+                                "block_hash": block_hash,
+                                "capture": direct_capture,
+                            },
+                        )
+                    except OSError as exc:
+                        raise ShadowMonitorFault(
+                            stage_state, "CaptureWriteError", type(exc).__name__
+                        ) from exc
 
                 stage_logs = f"logs:{block_number}"
                 logs_raw = rpc.call(
@@ -1987,6 +2325,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "rETH output amounts in integer wei. The probe is included (32 sizes total "
             "maximum). Retain the plan and per-block quotes before reading logs. "
             "Use short windows to keep the replay report within 64 MiB."
+        ),
+    )
+    parser.add_argument(
+        "--direct-quote-mode",
+        choices=DIRECT_QUOTE_MODES,
+        default=DIRECT_QUOTE_MODE_SINGLE_TICK,
+        help=(
+            "direct ETH/rETH quote ladder mode: single_tick (default, Wave 21) or multitick "
+            "(cross-tick exact output across verified adjacent or tickBitmap ticks; requires "
+            "--capture-direct-quotes, --direct-quote-sizes-wei, and either "
+            "--read-adjacent-ticks or --bitmap-refresh-blocks > 0)"
+        ),
+    )
+    parser.add_argument(
+        "--direct-quote-max-ticks-per-pool",
+        type=_strict_int_range_arg(MIN_TICKS_PER_POOL, MAX_TICKS_PER_POOL),
+        default=DEFAULT_MAX_TICKS_PER_POOL,
+        help=(
+            "maximum verified ticks per direct pool in multitick direct quote ladders in "
+            f"{MIN_TICKS_PER_POOL}..{MAX_TICKS_PER_POOL} "
+            f"(default: {DEFAULT_MAX_TICKS_PER_POOL})"
         ),
     )
     parser.add_argument(
@@ -2177,6 +2536,8 @@ def main(
             v4_orientation=args.v4_orientation,
             capture_direct_quotes=args.capture_direct_quotes,
             direct_quote_sizes_wei=args.direct_quote_sizes_wei,
+            direct_quote_mode=args.direct_quote_mode,
+            direct_quote_max_ticks_per_pool=args.direct_quote_max_ticks_per_pool,
             capture_burn_receipts=args.capture_burn_receipts,
             use_lower_bound=not args.use_point_win_prob,
             bribe_traces_path=args.bribe_traces,
@@ -2244,6 +2605,9 @@ def main(
         "execution_eligible": False,
         "release_permitted": False,
     }
+    if args.direct_quote_mode == DIRECT_QUOTE_MODE_MULTITICK:
+        final["direct_quote_mode"] = DIRECT_QUOTE_MODE_MULTITICK
+        final["direct_quote_max_ticks_per_pool"] = args.direct_quote_max_ticks_per_pool
     if args.use_rust_kernel:
         final["rust_kernel_evaluated_count"] = report["summary"]["rust_kernel_evaluated_count"]
         final["rust_parity_mismatches"] = report["summary"]["rust_parity_mismatches"]

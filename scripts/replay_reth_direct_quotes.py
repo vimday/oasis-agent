@@ -5,6 +5,7 @@ between two valid levels and a post-hoc reprice are separate diagnostic cohorts.
 """
 
 import re
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -21,11 +22,33 @@ from oasis_agent.fastpath.burn_competition import (
     BurnPanel,
     BurnRecord,
 )
+from oasis_agent.fastpath.cl_tick_bitmap import (
+    ExactTickLiquidityDecode,
+    ExactTickLiquidityPlan,
+    build_bitmap_word_plan,
+    build_exact_tick_liquidity_plan,
+    decode_exact_tick_liquidity_with_profiles,
+    extract_tick_bitmap_discovery,
+)
 from oasis_agent.fastpath.cl_tick_probe import (
     build_adjacent_tick_probe_plan,
     extract_anchor_ticks_from_pools,
 )
-from oasis_agent.fastpath.ekubo_math import EKUBO_CORE, EKUBO_ETH_RETH_POOL_ID
+from oasis_agent.fastpath.ekubo_math import (
+    EKUBO_CORE,
+    EKUBO_ETH_RETH_POOL_ID,
+    EKUBO_ETH_RETH_VENUE,
+)
+from oasis_agent.fastpath.reth_direct_multitick import (
+    MAX_TICKS_PER_POOL,
+    MIN_TICKS_PER_POOL,
+    MULTITICK_BOUNDARY_STATUS,
+    MULTITICK_LADDER_SCHEMA,
+    MULTITICK_PLAN_SCHEMA,
+    build_multitick_pool_ladder,
+    evaluate_frozen_multitick_curve,
+    multitick_ladder_plan,
+)
 from oasis_agent.fastpath.reth_direct_quotes import direct_quotes_for_size, valid_direct_swap_state
 from oasis_agent.fastpath.reth_quote_ladder import (
     build_ladder,
@@ -33,13 +56,26 @@ from oasis_agent.fastpath.reth_quote_ladder import (
     ladder_plan,
     parse_ladder_sizes,
 )
-from oasis_agent.fastpath.reth_shadow_monitor import SHADOW_REPORT_SCHEMA, build_shadow_report
+from oasis_agent.fastpath.reth_shadow_monitor import (
+    BITMAP_REFRESH_REASON_BRACKET_EXIT,
+    BITMAP_REFRESH_REASON_STALE_CACHE,
+    MAX_BITMAP_EKUBO_STEPS,
+    MAX_BITMAP_MAX_TICKS_PER_VENUE,
+    MAX_BITMAP_WORDS_PER_VENUE,
+    MIN_BITMAP_EKUBO_STEPS,
+    MIN_BITMAP_MAX_TICKS_PER_VENUE,
+    MIN_BITMAP_WORDS_PER_VENUE,
+    SHADOW_REPORT_SCHEMA,
+    BitmapTickCache,
+    build_shadow_report,
+)
 from oasis_agent.models.common import canonical_json, sha256_hex
 from scripts import run_reth_burn_live_shadow as shadow
 from scripts.collect_reth_burn_panel import decode_tokens_burned_log
 from scripts.reth_forward_receipts import ordered_forward_transactions
 
 THRESHOLD_BPS = 5
+SINGLE_TICK_PLAN_SCHEMA = "reth_direct_ladder_plan.v2"
 POOL_IDS = (EKUBO_ETH_RETH_POOL_ID, *(pid for _, pid in shadow.UNIV4_POOLS))
 _TRANSFER = "0x" + keccak(b"Transfer(address,address,uint256)").hex()
 _ZERO = "0x" + "00" * 20
@@ -88,6 +124,17 @@ class Frame:
     report_hash: str
     header_digests: dict[str, str]
     state_digests: dict[str, str]
+    header_id: int = 0
+    tick_id: int = 0
+    logs_id: int = 0
+
+    def __post_init__(self) -> None:
+        if self.header_id == 0:
+            object.__setattr__(self, "header_id", self.state_id - 1)
+        if self.tick_id == 0:
+            object.__setattr__(self, "tick_id", self.state_id)
+        if self.logs_id == 0:
+            object.__setattr__(self, "logs_id", self.tick_id + 1)
 
 
 @dataclass
@@ -131,7 +178,6 @@ class _Evidence:
             or self.config.get("capture_direct_quotes") is not True
             or self.config.get("pricing_mode") != "block"
             or self.config.get("v4_orientation") != "eth_reth"
-            or _int(self.config.get("bitmap_refresh_blocks"), "bitmap interval") != 0
             or type(self.config.get("read_adjacent_ticks")) is not bool
             or _int(report["requests_used"], "request count") != len(self.entries)
             or len(self.entries) > _int(report["request_cap"], "request cap", 1_000_000)
@@ -139,8 +185,56 @@ class _Evidence:
         ):
             raise ValueError("shadow evidence or capture configuration mismatch")
         self.index = 0
+        self.multitick = False
+        self.max_ticks_per_pool = 0
+        self.bitmap_refresh_blocks = _int(
+            self.config.get("bitmap_refresh_blocks"), "bitmap interval"
+        )
         self.plan = self._plan(expected_plan_sha256)
         self.plan_pinned = expected_plan_sha256 is not None
+        if self.multitick:
+            if not (self.config["read_adjacent_ticks"] or self.bitmap_refresh_blocks > 0):
+                raise ValueError("multitick shadow capture requires tick discovery")
+            if self.bitmap_refresh_blocks > 0:
+                words = _int(
+                    self.config.get("bitmap_words_per_venue"),
+                    "bitmap words",
+                    MAX_BITMAP_WORDS_PER_VENUE,
+                )
+                max_bm_ticks = _int(
+                    self.config.get("bitmap_max_ticks_per_venue"),
+                    "bitmap max ticks",
+                    MAX_BITMAP_MAX_TICKS_PER_VENUE,
+                )
+                ekubo_steps = _int(
+                    self.config.get("bitmap_ekubo_steps"),
+                    "bitmap ekubo steps",
+                    MAX_BITMAP_EKUBO_STEPS,
+                )
+                if (
+                    words < MIN_BITMAP_WORDS_PER_VENUE
+                    or max_bm_ticks < MIN_BITMAP_MAX_TICKS_PER_VENUE
+                    or ekubo_steps < MIN_BITMAP_EKUBO_STEPS
+                ):
+                    raise ValueError("invalid bitmap discovery configuration")
+                self.bitmap_words_per_venue = words
+                self.bitmap_max_ticks_per_venue = max_bm_ticks
+                self.bitmap_ekubo_steps = ekubo_steps
+            else:
+                self.bitmap_words_per_venue = 0
+                self.bitmap_max_ticks_per_venue = 0
+                self.bitmap_ekubo_steps = 0
+        else:
+            if self.bitmap_refresh_blocks != 0:
+                raise ValueError("shadow evidence or capture configuration mismatch")
+            if (
+                "direct_quote_mode" in self.config
+                or "direct_quote_max_ticks_per_pool" in self.config
+            ):
+                raise ValueError("unexpected multitick config fields for single-tick capture")
+            self.bitmap_words_per_venue = 0
+            self.bitmap_max_ticks_per_venue = 0
+            self.bitmap_ekubo_steps = 0
 
     def _plan(self, expected: str | None) -> dict[str, Any] | None:
         manifest = self.root / shadow.DIRECT_PLAN_NAME
@@ -162,7 +256,31 @@ class _Evidence:
         ):
             raise ValueError("invalid direct quote plan or frame directory")
         sizes = parse_ladder_sizes(",".join(raw["sizes_wei"]))
-        plan = ladder_plan(self.probe, sizes)
+        schema = raw.get("schema")
+        if schema == SINGLE_TICK_PLAN_SCHEMA:
+            plan = ladder_plan(self.probe, sizes)
+            self.multitick = False
+        elif schema == MULTITICK_PLAN_SCHEMA:
+            max_ticks = _int(
+                raw.get("max_ticks_per_pool"), "max_ticks_per_pool", MAX_TICKS_PER_POOL
+            )
+            if max_ticks < MIN_TICKS_PER_POOL:
+                raise ValueError("invalid multitick max_ticks_per_pool")
+            if (
+                self.config.get("direct_quote_mode") != shadow.DIRECT_QUOTE_MODE_MULTITICK
+                or _int(
+                    self.config.get("direct_quote_max_ticks_per_pool"),
+                    "direct_quote_max_ticks_per_pool",
+                    MAX_TICKS_PER_POOL,
+                )
+                != max_ticks
+            ):
+                raise ValueError("multitick plan disagrees with shadow config")
+            plan = multitick_ladder_plan(self.probe, sizes, max_ticks_per_pool=max_ticks)
+            self.multitick = True
+            self.max_ticks_per_pool = max_ticks
+        else:
+            raise ValueError("unsupported direct quote plan schema")
         if (
             canonical_json(plan) != canonical_json(raw)
             or _file(manifest, 16_384) != canonical_json(plan)
@@ -178,11 +296,40 @@ class _Evidence:
             raise ValueError("invalid fixed output size")
         return _int(int(value), "fixed output", 2**127 - 1)
 
+    def _take_guarded_multicall(
+        self,
+        subcalls: Sequence[tuple[str, bool, bytes]],
+        block_number: int,
+        block_hash: str,
+    ) -> list[tuple[bool, bytes]]:
+        guarded = [(shadow.MULTICALL3, False, shadow.SEL_GET_BLOCK_NUMBER), *subcalls]
+        encoded = self.take(
+            "eth_call",
+            [
+                {"to": shadow.MULTICALL3, "data": shadow.encode_aggregate3(guarded)},
+                {"blockHash": block_hash, "requireCanonical": True},
+            ],
+        )
+        decoded = shadow.decode_aggregate3_raw(encoded, len(guarded))
+        ok_block, raw_block = decoded[0]
+        if not ok_block or shadow._word_uint(raw_block, "getBlockNumber") != block_number:
+            raise ValueError("guarded multicall block number mismatch")
+        return decoded[1:]
+
     def _ladder(
-        self, capture: dict[str, Any], pools: list[dict[str, Any]], number: int, block_hash: str
+        self,
+        capture: dict[str, Any],
+        pools: list[dict[str, Any]],
+        number: int,
+        block_hash: str,
+        *,
+        initialized_ticks_by_pool: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     ) -> dict[str, Any] | None:
         if self.plan is None:
-            if "ladder" in capture:
+            if "ladder" in capture or any(
+                key in capture
+                for key in ("direct_quote_mode", "tick_evidence_id", "initialized_ticks_by_pool")
+            ):
                 raise ValueError("unexpected quote ladder without a plan")
             return None
         # These independent files are written before the collector reads the block's logs.
@@ -193,9 +340,27 @@ class _Evidence:
             "block_hash": block_hash,
             "capture": {k: v for k, v in capture.items() if k != "logs_evidence_id"},
         }
-        if _file(frame, 256 * 1024) != canonical_json(committed):
+        frame_limit = 512 * 1024 if self.multitick else 256 * 1024
+        if _file(frame, frame_limit) != canonical_json(committed):
             raise ValueError("quote frame commitment mismatch")
-        expected = build_ladder(pools, self.plan)
+        if self.multitick:
+            if initialized_ticks_by_pool is None:
+                raise ValueError("missing reconstructed ticks for multitick ladder")
+            if capture.get("direct_quote_mode") != shadow.DIRECT_QUOTE_MODE_MULTITICK:
+                raise ValueError("missing multitick direct_quote_mode")
+            expected_ticks = shadow.serialize_direct_ticks_by_pool(initialized_ticks_by_pool)
+            if canonical_json(capture.get("initialized_ticks_by_pool")) != canonical_json(
+                expected_ticks
+            ):
+                raise ValueError("capture initialized_ticks_by_pool disagrees with raw RPC bytes")
+            expected = build_multitick_pool_ladder(pools, initialized_ticks_by_pool, self.plan)
+        else:
+            if any(
+                key in capture
+                for key in ("direct_quote_mode", "tick_evidence_id", "initialized_ticks_by_pool")
+            ):
+                raise ValueError("unexpected multitick capture fields in single-tick session")
+            expected = build_ladder(pools, self.plan)
         if canonical_json(capture.get("ladder")) != canonical_json(expected):
             raise ValueError("quote ladder disagrees with plan or raw pool state")
         return expected
@@ -262,12 +427,14 @@ class _Evidence:
         start = _utc_ms(self.report["started_at"])
         end = _utc_ms(self.report["retrieved_at"]) + 999
         anchors: dict[str, int] = {}
+        bitmap_cache = BitmapTickCache()
+        last_ekubo_tick: int | None = None
         prior: Frame | None = None
         polls = 0
         seen_hashes: set[str] = set()
         seen_txs: set[str] = set()
         previous_txs: tuple[str, ...] = ()
-        for block in blocks:
+        for block_idx, block in enumerate(blocks):
             if not isinstance(block, dict) or not isinstance(
                 block.get("direct_quote_capture"), dict
             ):
@@ -338,20 +505,30 @@ class _Evidence:
                 )
             ):
                 raise ValueError("panel and shadow header conflict")
-            if [_int(capture[k + "_evidence_id"], k) for k in ("header", "state", "logs")] != [
-                self.index,
-                self.index + 1,
-                self.index + 2,
-            ]:
-                raise ValueError("capture evidence id mismatch")
+            header_id = self.index
+            scheduled_bitmap_reason: str | None = (
+                bitmap_cache.scheduled_refresh_reason(block_idx, self.bitmap_refresh_blocks)
+                if self.bitmap_refresh_blocks > 0
+                else None
+            )
             plan = None
-            if self.config["read_adjacent_ticks"]:
+            piggyback_exact_plan: ExactTickLiquidityPlan | None = None
+            if self.bitmap_refresh_blocks > 0:
+                if scheduled_bitmap_reason is None and bitmap_cache.populated:
+                    piggyback_exact_plan = bitmap_cache.build_piggyback_plan(
+                        ekubo_tick=last_ekubo_tick,
+                        ekubo_steps=self.bitmap_ekubo_steps,
+                    )
+            elif self.config["read_adjacent_ticks"]:
                 plan = build_adjacent_tick_probe_plan(
                     anchors or None,
                     steps_per_venue=_int(self.config["adjacent_tick_steps"], "steps"),
                     v4_orientation="eth_reth",
                 )
-            subcalls = shadow.build_block_subcalls(tick_probe_plan=plan)
+            subcalls = shadow.build_block_subcalls(
+                tick_probe_plan=plan,
+                exact_tick_plan=piggyback_exact_plan,
+            )
             encoded = self.take(
                 "eth_call",
                 [
@@ -359,10 +536,13 @@ class _Evidence:
                     {"blockHash": block_hash, "requireCanonical": True},
                 ],
             )
+            state_id = self.index
+            decoded_subcalls = shadow.decode_aggregate3_raw(encoded, len(subcalls))
             state = shadow.parse_multicall_state(
                 number,
-                shadow.decode_aggregate3_raw(encoded, len(subcalls)),
+                decoded_subcalls,
                 tick_probe_plan=plan,
+                exact_tick_plan=piggyback_exact_plan,
                 probe_size_reth_wei=size,
             )
             pools = state["pools"]
@@ -371,12 +551,112 @@ class _Evidence:
             ):
                 raise ValueError("shadow pools disagree with retained Multicall3 response")
             anchors.update(extract_anchor_ticks_from_pools(pools))
+
+            rebuilt_ticks_by_pool: dict[str, tuple[dict[str, Any], ...]] | None = None
+            if self.bitmap_refresh_blocks > 0:
+                live_pools = {pool["venue"]: pool for pool in pools}
+                ekubo_pool = live_pools.get(EKUBO_ETH_RETH_VENUE)
+                live_ekubo_tick: int | None = (
+                    ekubo_pool["tick"]
+                    if ekubo_pool is not None
+                    and ekubo_pool.get("usable") is True
+                    and type(ekubo_pool.get("tick")) is int
+                    else None
+                )
+                refresh_reason = scheduled_bitmap_reason
+                piggyback_decode: ExactTickLiquidityDecode | None = state["exact_tick_decode"]
+                if refresh_reason is None:
+                    if bitmap_cache.bracket_exits(live_pools):
+                        refresh_reason = BITMAP_REFRESH_REASON_BRACKET_EXIT
+                    elif (
+                        piggyback_decode is None
+                        or bitmap_cache.stale_venues(piggyback_decode)
+                        or (
+                            live_ekubo_tick is not None
+                            and EKUBO_ETH_RETH_VENUE not in piggyback_decode.depth_profiles
+                        )
+                    ):
+                        refresh_reason = BITMAP_REFRESH_REASON_STALE_CACHE
+                if refresh_reason is not None:
+                    bitmap_plan = build_bitmap_word_plan(
+                        live_pools,
+                        words_per_venue=self.bitmap_words_per_venue,
+                    )
+                    if bitmap_plan.subcalls:
+                        pass2_results = self._take_guarded_multicall(
+                            bitmap_plan.subcalls, number, block_hash
+                        )
+                        discovery = extract_tick_bitmap_discovery(
+                            bitmap_plan,
+                            pass2_results,
+                            max_ticks_per_venue=self.bitmap_max_ticks_per_venue,
+                        )
+                    else:
+                        discovery = {}
+                    brackets, discovered_ticks = bitmap_cache.select_refresh_ticks(discovery)
+                    exact_plan = build_exact_tick_liquidity_plan(
+                        discovered_ticks,
+                        ekubo_tick=live_ekubo_tick,
+                        ekubo_steps=self.bitmap_ekubo_steps,
+                        anchor_ticks_by_venue={v: d.active_tick for v, d in discovery.items()},
+                    )
+                    pass3_results = (
+                        self._take_guarded_multicall(exact_plan.subcalls, number, block_hash)
+                        if exact_plan.subcalls
+                        else []
+                    )
+                    final_exact_decode = decode_exact_tick_liquidity_with_profiles(
+                        exact_plan, pass3_results, live_pools=live_pools
+                    )
+                    bitmap_cache.apply_refresh(
+                        number,
+                        discovery=discovery,
+                        brackets=brackets,
+                        decoded=final_exact_decode,
+                    )
+                else:
+                    if piggyback_decode is None:
+                        raise ValueError("missing piggybacked bitmap tick decode")
+                    bitmap_cache.observe_cache_hit(piggyback_decode)
+                    final_exact_decode = piggyback_decode
+                if live_ekubo_tick is not None:
+                    last_ekubo_tick = live_ekubo_tick
+                rebuilt_ticks_by_pool = shadow.extract_direct_ticks_from_exact_decode(
+                    final_exact_decode,
+                    max_ticks_per_pool=self.max_ticks_per_pool,
+                )
+            elif self.multitick:
+                if plan is None:
+                    raise ValueError("missing adjacent tick probe plan for multitick replay")
+                tick_offset = len(decoded_subcalls) - len(plan.subcalls)
+                rebuilt_ticks_by_pool = shadow.extract_direct_ticks_from_probe(
+                    plan,
+                    decoded_subcalls[tick_offset:],
+                    pools,
+                    max_ticks_per_pool=self.max_ticks_per_pool,
+                )
+
+            tick_id = self.index
+            if (
+                _int(capture.get("header_evidence_id"), "header") != header_id
+                or _int(capture.get("state_evidence_id"), "state") != state_id
+            ):
+                raise ValueError("capture evidence id mismatch")
+            if self.multitick and _int(capture.get("tick_evidence_id"), "tick") != tick_id:
+                raise ValueError("capture evidence id mismatch")
+
             quotes = direct_quotes_for_size(pools, size)
             if canonical_json(capture["quotes"]) != canonical_json(quotes):
                 raise ValueError("direct quotes disagree with raw pool state")
-            ladder = self._ladder(capture, pools, number, block_hash)
+            ladder = self._ladder(
+                capture,
+                pools,
+                number,
+                block_hash,
+                initialized_ticks_by_pool=rebuilt_ticks_by_pool,
+            )
             if ladder is not None:
-                frame_names.add(f"{self.index:03d}.json")
+                frame_names.add(f"{tick_id:03d}.json")
             instant = _int(capture["quoted_at_ms"], "quote timestamp")
             if (
                 not start <= instant <= end
@@ -399,6 +679,9 @@ class _Evidence:
                     }
                 ],
             )
+            logs_id = self.index
+            if _int(capture.get("logs_evidence_id"), "logs") != logs_id:
+                raise ValueError("capture evidence id mismatch")
             if not isinstance(logs, list):
                 raise ValueError("missing burn logs or transaction positions")
             burns = {}
@@ -416,7 +699,6 @@ class _Evidence:
                     raise ValueError("shadow event conflicts with its header")
                 indices.add(b["log_index"])
                 burns[b["tx_hash"], b["log_index"]] = b
-            state_id = self.index - 1
             if synchronous is not None:
                 synchronous.headers[number] = raw
                 synchronous.logs.extend(
@@ -443,8 +725,11 @@ class _Evidence:
                 state_id,
                 burns,
                 self.report["report_sha256"],
-                self.digest_pair(state_id - 1),
+                self.digest_pair(header_id),
                 self.digest_pair(state_id),
+                header_id=header_id,
+                tick_id=tick_id,
+                logs_id=logs_id,
             )
             yield prior
         if self.plan is not None:
@@ -556,6 +841,73 @@ def summarize_errors(errors: Sequence[Fraction]) -> dict[str, Any]:
     }
 
 
+def _multitick_curve_quote(
+    ladder: Mapping[str, Any], pool_id: str, reth_out_wei: int
+) -> dict[str, Any]:
+    """Evaluate an off-rung fill strictly inside ``(lower_reth_wei, upper_bound]``."""
+    levels = ladder["levels"]
+    sizes = [int(level["reth_out_wei"]) for level in levels]
+    right = bisect_left(sizes, reth_out_wei)
+    base: dict[str, Any] = {
+        "status": "outside_ladder",
+        "eth_in_wei": None,
+        "lower_reth_wei": None,
+        "upper_reth_wei": None,
+        "upper_kind": None,
+    }
+    if not 0 < right < len(sizes):
+        return base
+    pool_rows = [next(q for q in level["quotes"] if q["pool_id"] == pool_id) for level in levels]
+    quoted_count = 0
+    for pos, item in enumerate(pool_rows):
+        if item["status"] == "quoted":
+            if pos != quoted_count:
+                raise ValueError("quoted multitick levels must form a contiguous prefix")
+            quoted_count += 1
+    lo = sizes[right - 1]
+    curve = ladder["curves"][pool_id]
+    if curve is None or right > quoted_count:
+        return {
+            **base,
+            "status": MULTITICK_BOUNDARY_STATUS,
+            "lower_reth_wei": str(lo),
+            "upper_reth_wei": str(sizes[right]),
+        }
+    if right == quoted_count:
+        depth_limit = curve.get("multi_tick_depth_limit")
+        if depth_limit is None or any(
+            item["status"] != MULTITICK_BOUNDARY_STATUS for item in pool_rows[right:]
+        ):
+            return {
+                **base,
+                "status": MULTITICK_BOUNDARY_STATUS,
+                "lower_reth_wei": str(lo),
+                "upper_reth_wei": str(sizes[right]),
+            }
+        limit = int(depth_limit["reth_out_wei"])
+        if not lo < limit < sizes[right]:
+            raise ValueError("inconsistent multi_tick_depth_limit bracket")
+        if reth_out_wei > limit:
+            return {
+                **base,
+                "status": MULTITICK_BOUNDARY_STATUS,
+                "lower_reth_wei": str(lo),
+                "upper_reth_wei": str(limit),
+                "upper_kind": "depth_limit",
+            }
+        hi, upper_kind = limit, "depth_limit"
+    else:
+        hi, upper_kind = sizes[right], "level"
+    cost = evaluate_frozen_multitick_curve(pool_id, curve, reth_out_wei)
+    return {
+        "status": "quoted",
+        "eth_in_wei": str(cost),
+        "lower_reth_wei": str(lo),
+        "upper_reth_wei": str(hi),
+        "upper_kind": upper_kind,
+    }
+
+
 def _match_row(
     evidence: _Evidence,
     b: BurnRecord,
@@ -573,10 +925,10 @@ def _match_row(
         "burner": b.burner,
         "reth_out_wei": str(b.reth_wei),
         "parent_hash": frame.parent_hash,
-        "child_header_evidence_id": frame.state_id - 1,
-        "child_logs_evidence_id": frame.state_id + 1,
-        "child_header": evidence.digest_pair(frame.state_id - 1),
-        "child_logs": evidence.digest_pair(frame.state_id + 1),
+        "child_header_evidence_id": frame.header_id,
+        "child_logs_evidence_id": frame.logs_id,
+        "child_header": evidence.digest_pair(frame.header_id),
+        "child_logs": evidence.digest_pair(frame.logs_id),
     }
     if fill is None:
         return {**row, "status": "missing_receipt"}, None
@@ -598,12 +950,14 @@ def _match_row(
         quote_block_number=prior.number,
         quoted_at_ms=prior.quoted_at_ms,
         state_evidence_id=prior.state_id,
-        parent_header_evidence_id=prior.state_id - 1,
+        parent_header_evidence_id=prior.header_id,
         parent_header=prior.header_digests,
         state=prior.state_digests,
         child_timestamp=frame.timestamp,
         predeclared_reth_out_wei=str(prior.size),
     )
+    if evidence.multitick:
+        row["tick_evidence_id"] = prior.tick_id
     if evidence.config.get("capture_burn_receipts") is True:
         row["quote_shadow_report_sha256"] = prior.report_hash
     if prior.quoted_at_ms >= frame.timestamp * 1000:
@@ -611,7 +965,33 @@ def _match_row(
     pid = fill["fill_pool_id_or_address"]
     if b.reth_wei > 2**127 - 1:
         return {**row, "status": "unsupported_amount"}, None
-    if prior.ladder is not None:
+    if prior.ladder is not None and prior.ladder.get("schema") == MULTITICK_LADDER_SCHEMA:
+        row.update(ladder_sha256=prior.ladder["ladder_sha256"], probe_size_reth_wei=str(prior.size))
+        level = next(
+            (v for v in prior.ladder["levels"] if v["reth_out_wei"] == str(b.reth_wei)), None
+        )
+        if level is not None:
+            quote = next(q for q in level["quotes"] if q["pool_id"] == pid)
+            row.update(
+                quote_kind="preissued",
+                predeclared_reth_out_wei=str(b.reth_wei),
+                counts_toward_threshold=quote["status"] == "quoted",
+            )
+            if quote["status"] == "quoted":
+                row["ticks_crossed"] = quote["ticks_crossed"]
+            status = "matched"
+        else:
+            quote = _multitick_curve_quote(prior.ladder, pid, b.reth_wei)
+            row.update(
+                quote_kind="frozen_curve",
+                predeclared_reth_out_wei=None,
+                counts_toward_threshold=False,
+                lower_reth_wei=quote["lower_reth_wei"],
+                upper_reth_wei=quote["upper_reth_wei"],
+                upper_kind=quote["upper_kind"],
+            )
+            status = "curve_paired"
+    elif prior.ladder is not None:
         row.update(ladder_sha256=prior.ladder["ladder_sha256"], probe_size_reth_wei=str(prior.size))
         level = next(
             (v for v in prior.ladder["levels"] if v["reth_out_wei"] == str(b.reth_wei)), None
@@ -834,9 +1214,15 @@ def _compare(
         else "missing_pool_or_unmatched_observation",
         "threshold_bps": THRESHOLD_BPS,
         "by_pool": per_pool,
-        "scope": "preissued_fixed_exact_output_single_tick"
-        if evidence.plan is None
-        else "preissued_ladder_exact_output_single_tick",
+        "scope": (
+            "preissued_fixed_exact_output_single_tick"
+            if evidence.plan is None
+            else (
+                "preissued_ladder_exact_output_multitick"
+                if evidence.multitick
+                else "preissued_ladder_exact_output_single_tick"
+            )
+        ),
         "direct_quote_plan": evidence.plan,
         "plan_pin_matched": True if evidence.plan_pinned else None,
         "coverage": coverage,
@@ -846,6 +1232,8 @@ def _compare(
             "by_pool": {pid: summarize_errors(group) for pid, group in curves.items()},
             "counts_toward_threshold": False,
         },
+        "execution_eligible": False,
+        "release_permitted": False,
         "promotion_evaluated": False,
         "retrospective_only": summarize_errors(retrospective),
         "median_rounding": "ceiling_for_display_only",
