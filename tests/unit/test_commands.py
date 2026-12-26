@@ -173,3 +173,91 @@ def test_relative_artifact_dir_is_pinned_before_invoking_forge(tmp_path, monkeyp
     with pytest.raises(RuntimeError, match="missing compiled artifact after forge build"):
         verify_atomic_vault_anvil._load_or_build_artifacts(Path("contracts/out"))
     assert (tmp_path / "build-args").read_text() == f"build --root {tmp_path.resolve()}/contracts"
+
+
+def test_resolve_accepts_sys_executable_symlink_into_world_writable_toolcache(
+    tmp_path, monkeypatch
+):
+    toolcache_bin = tmp_path / "hostedtoolcache" / "bin"
+    toolcache_bin.mkdir(parents=True)
+    runtime = toolcache_bin / "python3.15"
+    runtime.write_text("#!/bin/sh\nexit 0\n")
+    runtime.chmod(0o777)
+    toolcache_bin.chmod(0o777)
+
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_bin.chmod(0o700)
+    venv_python = venv_bin / "python"
+    venv_python.symlink_to(runtime)
+    venv_python3 = venv_bin / "python3"
+    venv_python3.symlink_to("python")
+
+    for candidate in (venv_python, venv_python3):
+        monkeypatch.setattr(commands.sys, "executable", str(candidate))
+        assert commands._resolve([str(candidate), "-m", "bandit", "--version"], None) == (
+            str(candidate),
+            "-m",
+            "bandit",
+            "--version",
+        )
+
+
+def test_resolve_rejects_world_writable_venv_bin_even_for_sys_executable(tmp_path, monkeypatch):
+    toolcache_bin = tmp_path / "hostedtoolcache" / "bin"
+    toolcache_bin.mkdir(parents=True)
+    toolcache_bin.chmod(0o700)
+    runtime = toolcache_bin / "python3.15"
+    runtime.write_text("#!/bin/sh\nexit 0\n")
+    runtime.chmod(0o700)
+
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_python = venv_bin / "python"
+    venv_python.symlink_to(runtime)
+    venv_bin.chmod(0o777)
+
+    monkeypatch.setattr(commands.sys, "executable", str(venv_python))
+    with pytest.raises(commands.CommandError, match="unsafe"):
+        commands._resolve([str(venv_python), "-m", "bandit", "--version"], None)
+
+
+def test_resolve_rejects_world_writable_non_symlink_sys_executable(tmp_path, monkeypatch):
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_bin.chmod(0o700)
+    direct_python = venv_bin / "python"
+    direct_python.write_text("#!/bin/sh\nexit 0\n")
+    direct_python.chmod(0o777)
+
+    monkeypatch.setattr(commands.sys, "executable", str(direct_python))
+    with pytest.raises(commands.CommandError, match="unsafe"):
+        commands._resolve([str(direct_python), "-m", "bandit", "--version"], None)
+
+
+def test_resolve_rejects_non_python_world_writable_executable_and_symlink_target_dir(tmp_path):
+    safe_bin = tmp_path / "safe"
+    safe_bin.mkdir()
+    safe_bin.chmod(0o700)
+    unsafe_target_dir = tmp_path / "unsafe-target"
+    unsafe_target_dir.mkdir()
+    unsafe_target_dir.chmod(0o777)
+
+    direct_tool = install_tool(safe_bin, "print('ok')")
+    direct_tool.chmod(0o777)
+    with pytest.raises(commands.CommandError, match="unsafe"):
+        commands._resolve(["gmgn-cli", "--version"], {"PATH": str(safe_bin)})
+
+    direct_tool.unlink()
+    for target_name in ("gmgn-cli", "gmgn-real"):
+        target = unsafe_target_dir / target_name
+        target.write_text(f"#!{sys.executable}\nprint('ok')\n")
+        target.chmod(0o700)
+        link = safe_bin / "gmgn-cli"
+        link.symlink_to(target)
+        try:
+            with pytest.raises(commands.CommandError, match="unsafe"):
+                commands._resolve(["gmgn-cli", "--version"], {"PATH": str(safe_bin)})
+        finally:
+            link.unlink()
+            target.unlink()

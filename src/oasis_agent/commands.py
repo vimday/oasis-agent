@@ -170,17 +170,35 @@ def _resolve(command: Sequence[str], env: Mapping[str, str] | None) -> tuple[str
     path_obj = Path(executable)
     if not path_obj.is_absolute() or not path_obj.is_file() or not os.access(path_obj, os.X_OK):
         raise CommandError("executable file required")
+    resolved = path_obj.resolve(strict=True)
+    if not resolved.is_file():
+        raise CommandError("executable file required")
+    allowed_uids = (0, os.geteuid())
+    if tool == "python":
+        # sys.executable is already the active process interpreter. Validate the
+        # venv entry and its bin/ directory, but when it is a symlink (e.g.
+        # .venv/bin/python -> /opt/hostedtoolcache/.../python3.15 on CI runners)
+        # do not reject the resolved runtime's ownership or permissions.
+        parent_info = path_obj.parent.stat()
+        entry_info = path_obj.lstat()
+        if (
+            parent_info.st_uid not in allowed_uids
+            or parent_info.st_mode & stat.S_IWOTH
+            or entry_info.st_uid not in allowed_uids
+            or (not stat.S_ISLNK(entry_info.st_mode) and entry_info.st_mode & stat.S_IWOTH)
+        ):
+            raise CommandError("unsafe local executable ownership or permissions")
+        return str(path_obj), *args
     # Pin the real binary when the launcher is a same-name symlink. Homebrew's
     # bin directory may be shared. Executing the link after validation would
-    # permit replacing it. Preserve venv and rustup argv[0] semantics.
-    resolved = path_obj.resolve(strict=True)
-    if tool != "python" and resolved.name == tool:
-        if path_obj.lstat().st_uid not in (0, os.geteuid()):
+    # permit replacing it. Preserve rustup argv[0] semantics.
+    if resolved.name == tool:
+        if path_obj.lstat().st_uid not in allowed_uids:
             raise CommandError("untrusted local tool link")
         path_obj = resolved
-    for item in {path_obj, path_obj.parent, resolved.parent}:
+    for item in {path_obj, path_obj.parent, resolved, resolved.parent}:
         info = item.stat()
-        if info.st_uid not in (0, os.geteuid()) or info.st_mode & stat.S_IWOTH:
+        if info.st_uid not in allowed_uids or info.st_mode & stat.S_IWOTH:
             raise CommandError("unsafe local executable ownership or permissions")
     return str(path_obj), *args
 
