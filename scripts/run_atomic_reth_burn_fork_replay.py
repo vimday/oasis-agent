@@ -26,6 +26,13 @@ INVENTORY**, and executes either:
   accounting (`Ekubo.lock() -> UniV4.unlock() -> UniV3.swap() -> single rETH.burn(ekubo + univ4 +
   univ3) -> pay UniV3 WETH -> settle UniV4 -> settle Ekubo`) in ONE zero-inventory transaction,
   verifying Ekubo `log0`, UniV4 `Swap`, UniV3 `Swap`, and ONE SINGLE `TokensBurned`.
+- `--venue wsteth_two_hop` (`executeAtomicBurnWstethTwoHop`): sequential 2-hop nested flash
+  accounting (`Ekubo.lock() -> UniV4.unlock() -> UniV4.swap(wstETH->rETH exactOut) ->
+  UniV4.sync(wstETH) -> Ekubo.swap(ETH->wstETH exactOut) -> Ekubo.withdraw(wstETH->PoolManager) ->
+  UniV4.settle() -> UniV4.take(rETH) -> rETH.burn() -> Ekubo.pay(ETH)`) in ONE zero-inventory
+  transaction, verifying Ekubo `log0` (`0xb89fdd4f...31a1`), direct `wstETH`
+  `Transfer(EKUBO_CORE -> UNIV4_POOL_MANAGER)` with 0-wei intermediate conservation, UniV4 `Swap`
+  (`0xf24af07c...4f4d`), ONE SINGLE `TokensBurned`, and `0 wei` ETH/rETH/wstETH residuals.
 
 Uses ONLY ephemeral runtime-generated local test keys (`Account.create()`), never reads `.env`,
 binds Anvil strictly to `127.0.0.1`, never broadcasts on any external network, verifies
@@ -58,6 +65,16 @@ from oasis_agent import commands
 from oasis_agent.fastpath.burn_competition import RETH_TOKEN as ROCKET_TOKEN_RETH_ADDRESS
 from oasis_agent.fastpath.burn_competition import WETH as _CANONICAL_WETH_ADDRESS
 from oasis_agent.fastpath.cl_tick_probe import UNIV3_100_ADDRESS as _CANONICAL_UNIV3_100_ADDRESS
+from oasis_agent.fastpath.reth_wsteth_hop import (
+    ERC20_TRANSFER_TOPIC0,
+    WSTETH_AMOUNT_UNIT,
+)
+from oasis_agent.fastpath.reth_wsteth_hop import (
+    UNIV4_WSTETH_RETH_POOL_ID as _CANONICAL_UNIV4_WSTETH_RETH_POOL_ID,
+)
+from oasis_agent.fastpath.reth_wsteth_hop import (
+    WSTETH_TOKEN as _CANONICAL_WSTETH_ADDRESS,
+)
 from oasis_agent.models.common import canonical_json, normalize_address, sha256_hex
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +86,7 @@ _MAX_UINT128 = (1 << 128) - 1
 _MAX_INT128 = (1 << 127) - 1
 _MIN_INT128 = -(1 << 127)
 _MAX_UINT32 = (1 << 32) - 1
+_EKUBO_MAX_SKIP_AHEAD = 0x7FFF_FFFF
 _MIN_INT256 = -(1 << 255)
 _MAX_INT256 = (1 << 255) - 1
 _ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
@@ -79,6 +97,7 @@ _SUPPORTED_VENUES: tuple[str, ...] = (
     "split_ekubo_univ4",
     "split_univ4_univ3",
     "tri_split_ekubo_univ4_univ3",
+    "wsteth_two_hop",
 )
 type VenueName = Literal[
     "ekubo",
@@ -86,13 +105,31 @@ type VenueName = Literal[
     "split_ekubo_univ4",
     "split_univ4_univ3",
     "tri_split_ekubo_univ4_univ3",
+    "wsteth_two_hop",
 ]
-_EKUBO_VENUES: tuple[str, ...] = ("ekubo", "split_ekubo_univ4", "tri_split_ekubo_univ4_univ3")
+_DIRECT_EKUBO_VENUES: tuple[str, ...] = (
+    "ekubo",
+    "split_ekubo_univ4",
+    "tri_split_ekubo_univ4_univ3",
+)
+_EKUBO_VENUES: tuple[str, ...] = (
+    "ekubo",
+    "split_ekubo_univ4",
+    "tri_split_ekubo_univ4_univ3",
+    "wsteth_two_hop",
+)
+_DIRECT_UNIV4_VENUES: tuple[str, ...] = (
+    "univ4",
+    "split_ekubo_univ4",
+    "split_univ4_univ3",
+    "tri_split_ekubo_univ4_univ3",
+)
 _UNIV4_VENUES: tuple[str, ...] = (
     "univ4",
     "split_ekubo_univ4",
     "split_univ4_univ3",
     "tri_split_ekubo_univ4_univ3",
+    "wsteth_two_hop",
 )
 _UNIV3_VENUES: tuple[str, ...] = ("split_univ4_univ3", "tri_split_ekubo_univ4_univ3")
 _MULTI_LEG_VENUES: tuple[str, ...] = (
@@ -128,6 +165,13 @@ _DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96 = "4295128740"
 _DEFAULT_UNIV3_RETH_OUT_WEI = 1_000_000_000_000_000_000
 _DEFAULT_UNIV3_SQRT_PRICE_LIMIT_X96 = str(_UNIV4_MAX_SQRT_PRICE - 1)
 _DEFAULT_MAX_UNIV3_WETH_IN_WEI = 2_000_000_000_000_000_000
+_DEFAULT_TWOHOP_EKUBO_POOL_CONFIG = (
+    "0x0000000000000000000000000000000000000000000346dc5d63886680000064"
+)
+_DEFAULT_TWOHOP_UNIV4_FEE = 100
+_DEFAULT_TWOHOP_UNIV4_TICK_SPACING = 1
+_DEFAULT_TWOHOP_RETH_OUT_WEI = 1_000_000_000_000_000_000
+_DEFAULT_TWOHOP_MAX_ETH_OWED_WEI = 2_000_000_000_000_000_000
 _DEFAULT_BRIBE_WEI = 100_000_000_000_000
 _DEFAULT_COMPETITOR_GAS = 309_660
 _DEFAULT_STARTUP_TIMEOUT_S = 45
@@ -137,8 +181,23 @@ EKUBO_CORE_ADDRESS = "0x00000000000014aa86c5d3c41765bb24e11bd701"
 UNIV4_POOL_MANAGER_ADDRESS = "0x000000000004444c5dc75cb358380d2e3de08a90"
 UNIV3_100_POOL_ADDRESS = _CANONICAL_UNIV3_100_ADDRESS
 WETH_ADDRESS = _CANONICAL_WETH_ADDRESS
+WSTETH_ADDRESS = _CANONICAL_WSTETH_ADDRESS
 EKUBO_ETH_RETH_POOL_ID = "0x964a1828ae0e55c939c302b3647a65d77f93f950f14723c0ddbc9e7479758116"
+EKUBO_ETH_WSTETH_POOL_ID = (
+    "0x"
+    + keccak(
+        encode(
+            ["address", "address", "bytes32"],
+            [
+                _ZERO_ADDRESS,
+                Web3.to_checksum_address(WSTETH_ADDRESS),
+                bytes.fromhex(_DEFAULT_TWOHOP_EKUBO_POOL_CONFIG[2:]),
+            ],
+        )
+    ).hex()
+)
 UNIV4_ETH_RETH_POOL_ID = "0xc1acf514a3d683d0ea55067995c26db8a8f1b87cb110bb24c1e30d3cd8387741"
+UNIV4_WSTETH_RETH_POOL_ID = _CANONICAL_UNIV4_WSTETH_RETH_POOL_ID
 EKUBO_MIN_SWAP_LOG_BYTES = 84
 TOKENS_BURNED_TOPIC0 = "0x" + keccak(b"TokensBurned(address,uint256,uint256,uint256)").hex()
 UNIV4_SWAP_TOPIC0 = (
@@ -294,17 +353,55 @@ def parse_sqrt_price_limit_x96(raw: str | int, *, name: str = "univ4_sqrt_price_
     )
 
 
-def derive_univ4_pool_id(*, reth_address: str, fee: int, tick_spacing: int) -> str:
-    """Derive canonical v4-core `PoolId` = keccak256(abi.encode(0, rETH, fee, tickSpacing, 0))."""
+def derive_ekubo_pool_id(
+    *,
+    token1: str,
+    pool_config: bytes | str,
+    token0: str = _ZERO_ADDRESS,
+) -> str:
+    """Derive canonical Ekubo Core `PoolId` = keccak256(abi.encode(token0, token1, poolConfig))."""
+    token0_norm = normalize_address(token0)
+    token1_norm = normalize_address(token1)
+    if token1_norm == _ZERO_ADDRESS:
+        raise ValueError("token1 must not be the zero address")
+    if int(token0_norm, 16) >= int(token1_norm, 16):
+        raise ValueError("Ekubo pool tokens must satisfy token0 < token1")
+    cfg_bytes = (
+        parse_pool_config(pool_config)
+        if isinstance(pool_config, str)
+        else parse_pool_config("0x" + pool_config.hex())
+    )
+    encoded = encode(
+        ["address", "address", "bytes32"],
+        [
+            Web3.to_checksum_address(token0_norm),
+            Web3.to_checksum_address(token1_norm),
+            cfg_bytes,
+        ],
+    )
+    return "0x" + keccak(encoded).hex()
+
+
+def derive_univ4_pool_id(
+    *,
+    reth_address: str,
+    fee: int,
+    tick_spacing: int,
+    currency0: str = _ZERO_ADDRESS,
+) -> str:
+    """Derive canonical v4-core `PoolId` = keccak256(abi.encode(c0, rETH, fee, tickSpacing, 0))."""
+    c0_norm = normalize_address(currency0)
     reth_norm = normalize_address(reth_address)
     if reth_norm == _ZERO_ADDRESS:
         raise ValueError("reth_address must not be the zero address")
+    if c0_norm != _ZERO_ADDRESS and int(c0_norm, 16) >= int(reth_norm, 16):
+        raise ValueError("UniV4 PoolKey currencies must satisfy currency0 < currency1")
     _require_int(fee, "univ4_fee", min_value=0, max_value=_UNIV4_MAX_LP_FEE)
     _require_int(tick_spacing, "univ4_tick_spacing", min_value=1, max_value=_UNIV4_MAX_TICK_SPACING)
     encoded = encode(
         ["address", "address", "uint24", "int24", "address"],
         [
-            _ZERO_ADDRESS,
+            Web3.to_checksum_address(c0_norm),
             Web3.to_checksum_address(reth_norm),
             fee,
             tick_spacing,
@@ -335,6 +432,12 @@ def validate_replay_params(
     univ3_reth_out_wei: int = _DEFAULT_UNIV3_RETH_OUT_WEI,
     univ3_sqrt_price_limit_x96: str | int = _DEFAULT_UNIV3_SQRT_PRICE_LIMIT_X96,
     max_univ3_weth_in_wei: int = _DEFAULT_MAX_UNIV3_WETH_IN_WEI,
+    wsteth_address: str = WSTETH_ADDRESS,
+    twohop_ekubo_pool_config: str = _DEFAULT_TWOHOP_EKUBO_POOL_CONFIG,
+    twohop_univ4_fee: int = _DEFAULT_TWOHOP_UNIV4_FEE,
+    twohop_univ4_tick_spacing: int = _DEFAULT_TWOHOP_UNIV4_TICK_SPACING,
+    twohop_reth_out_wei: int = _DEFAULT_TWOHOP_RETH_OUT_WEI,
+    twohop_max_eth_owed_wei: int = _DEFAULT_TWOHOP_MAX_ETH_OWED_WEI,
     fund_reth_collateral_wei: int = 0,
     min_reth_out_wei: int,
     bribe_wei: int,
@@ -377,12 +480,14 @@ def validate_replay_params(
     parsed_univ3_pool = UNIV3_100_POOL_ADDRESS
     parsed_weth_address = WETH_ADDRESS
     parsed_univ3_sqrt_limit = 0
-    if venue in _EKUBO_VENUES:
+    parsed_wsteth_address = WSTETH_ADDRESS
+    parsed_twohop_ekubo_pool_config = b""
+    if venue in _DIRECT_EKUBO_VENUES:
         _require_int(eth_swap_in_wei, "eth_swap_in_wei", min_value=1, max_value=_MAX_INT128)
         parsed_sqrt_limit = parse_sqrt_ratio_limit(sqrt_ratio_limit)
         parsed_pool_config = parse_pool_config(pool_config)
         _require_int(skip_ahead, "skip_ahead", min_value=0, max_value=_MAX_UINT32)
-    if venue in _UNIV4_VENUES:
+    if venue in _DIRECT_UNIV4_VENUES:
         _require_int(univ4_fee, "univ4_fee", min_value=0, max_value=_UNIV4_MAX_LP_FEE)
         _require_int(
             univ4_tick_spacing,
@@ -424,6 +529,33 @@ def validate_replay_params(
             min_value=1,
             max_value=_MAX_UINT128,
         )
+    if venue == "wsteth_two_hop":
+        parsed_wsteth_address = normalize_address(wsteth_address)
+        if parsed_wsteth_address == _ZERO_ADDRESS:
+            raise ValueError("wsteth_address must not be the zero address")
+        parsed_twohop_ekubo_pool_config = parse_pool_config(twohop_ekubo_pool_config)
+        parsed_sqrt_limit = parse_sqrt_ratio_limit(sqrt_ratio_limit)
+        _require_int(skip_ahead, "skip_ahead", min_value=0, max_value=_EKUBO_MAX_SKIP_AHEAD)
+        _require_int(twohop_univ4_fee, "twohop_univ4_fee", min_value=0, max_value=_UNIV4_MAX_LP_FEE)
+        _require_int(
+            twohop_univ4_tick_spacing,
+            "twohop_univ4_tick_spacing",
+            min_value=1,
+            max_value=_UNIV4_MAX_TICK_SPACING,
+        )
+        _require_int(
+            twohop_reth_out_wei,
+            "twohop_reth_out_wei",
+            min_value=1,
+            max_value=_MAX_INT128,
+        )
+        parsed_univ4_sqrt_limit = parse_sqrt_price_limit_x96(univ4_sqrt_price_limit_x96)
+        _require_int(
+            twohop_max_eth_owed_wei,
+            "twohop_max_eth_owed_wei",
+            min_value=1,
+            max_value=_MAX_UINT128,
+        )
 
     return {
         "venue": venue,
@@ -445,6 +577,12 @@ def validate_replay_params(
         "univ3_reth_out_wei": univ3_reth_out_wei,
         "univ3_sqrt_price_limit_x96": parsed_univ3_sqrt_limit,
         "max_univ3_weth_in_wei": max_univ3_weth_in_wei,
+        "wsteth_address": parsed_wsteth_address,
+        "twohop_ekubo_pool_config": parsed_twohop_ekubo_pool_config,
+        "twohop_univ4_fee": twohop_univ4_fee,
+        "twohop_univ4_tick_spacing": twohop_univ4_tick_spacing,
+        "twohop_reth_out_wei": twohop_reth_out_wei,
+        "twohop_max_eth_owed_wei": twohop_max_eth_owed_wei,
         "fund_reth_collateral_wei": fund_reth_collateral_wei,
         "min_reth_out_wei": min_reth_out_wei,
         "bribe_wei": bribe_wei,
@@ -548,7 +686,10 @@ def load_atomic_executor_artifact(artifacts_dir: Path) -> tuple[list[dict[str, A
         "executeAtomicBurnEkuboUniV4Split",
         "executeAtomicBurnUniV4UniV3Split",
         "executeAtomicBurnTriSplit",
+        "executeAtomicBurnWstethTwoHop",
         "setApprovedUniV3Pool",
+        "setApprovedEkuboTwoHopPool",
+        "setApprovedUniV4Pool",
         "locked_6416899205",
         "unlockCallback",
         "uniswapV3SwapCallback",
@@ -652,10 +793,12 @@ def extract_ekubo_swap_event(
     *,
     expected_ekubo_address: str,
     expected_sender: str,
+    expected_pool_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Decode Ekubo Core anonymous `log0` swap event (`topics == []`, `len(data) >= 84` bytes)."""
     target_ekubo = normalize_address(expected_ekubo_address)
     target_sender = normalize_address(expected_sender)
+    target_pool_id = expected_pool_id.lower() if expected_pool_id is not None else None
     for entry in logs:
         addr = normalize_address(str(entry["address"]))
         topics = entry.get("topics") or []
@@ -673,15 +816,75 @@ def extract_ekubo_swap_event(
         if sender != target_sender:
             continue
         pool_id = "0x" + data_bytes[20:52].hex()
+        if target_pool_id is not None and pool_id != target_pool_id:
+            continue
         delta0 = int.from_bytes(data_bytes[52:68], "big", signed=True)
         delta1 = int.from_bytes(data_bytes[68:84], "big", signed=True)
-        return {
+        result: dict[str, Any] = {
             "sender": sender,
             "pool_id": pool_id,
             "delta0": delta0,
             "delta1": delta1,
             "data_bytes": len(data_bytes),
             "is_known_eth_reth_pool": pool_id == EKUBO_ETH_RETH_POOL_ID,
+        }
+        if target_pool_id is not None:
+            result["pool_id_matches"] = True
+            result["is_known_eth_wsteth_pool"] = pool_id == EKUBO_ETH_WSTETH_POOL_ID
+        return result
+    return None
+
+
+def extract_erc20_transfer_event(
+    logs: list[Any],
+    *,
+    expected_token_address: str,
+    expected_from: str,
+    expected_to: str,
+) -> dict[str, Any] | None:
+    """Decode canonical ERC-20 `Transfer(from, to, value)` matching exact token and endpoints."""
+    target_token = normalize_address(expected_token_address)
+    target_from = normalize_address(expected_from)
+    target_to = normalize_address(expected_to)
+    for entry in logs:
+        addr = normalize_address(str(entry["address"]))
+        topics = entry.get("topics") or []
+        if addr != target_token or len(topics) != 3:
+            continue
+        topic0 = topics[0]
+        topic0_hex = topic0.lower() if isinstance(topic0, str) else ("0x" + bytes(topic0).hex())
+        if topic0_hex != ERC20_TRANSFER_TOPIC0:
+            continue
+        topic1 = topics[1]
+        from_bytes = (
+            bytes.fromhex(topic1.removeprefix("0x")) if isinstance(topic1, str) else bytes(topic1)
+        )
+        if len(from_bytes) != 32 or from_bytes[:12] != b"\x00" * 12:
+            raise ValueError("malformed indexed from topic in ERC-20 Transfer log")
+        from_addr = "0x" + from_bytes[12:].hex()
+        topic2 = topics[2]
+        to_bytes = (
+            bytes.fromhex(topic2.removeprefix("0x")) if isinstance(topic2, str) else bytes(topic2)
+        )
+        if len(to_bytes) != 32 or to_bytes[:12] != b"\x00" * 12:
+            raise ValueError("malformed indexed to topic in ERC-20 Transfer log")
+        to_addr = "0x" + to_bytes[12:].hex()
+        if from_addr != target_from or to_addr != target_to:
+            continue
+        raw_data = entry.get("data", b"")
+        data_bytes = (
+            bytes.fromhex(raw_data.removeprefix("0x"))
+            if isinstance(raw_data, str)
+            else bytes(raw_data)
+        )
+        if len(data_bytes) != 32:
+            raise ValueError(f"unexpected ERC-20 Transfer data length: {len(data_bytes)}")
+        (amount_wei,) = decode(["uint256"], data_bytes)
+        return {
+            "token": target_token,
+            "from": from_addr,
+            "to": to_addr,
+            "amount_wei": int(amount_wei),
         }
     return None
 
@@ -884,6 +1087,9 @@ def compute_atomic_execution_accounting(
     ekubo_swap_event: dict[str, Any] | None = None,
     univ4_swap_event: dict[str, Any] | None = None,
     univ3_swap_event: dict[str, Any] | None = None,
+    wsteth_transfer_event: dict[str, Any] | None = None,
+    executor_wsteth_before_wei: int = 0,
+    executor_wsteth_after_wei: int = 0,
     access_list_entries: int = 0,
     access_list_storage_keys: int = 0,
 ) -> dict[str, Any]:
@@ -900,6 +1106,8 @@ def compute_atomic_execution_accounting(
     _require_int(executor_reth_after_wei, "executor_reth_after_wei", min_value=0)
     _require_int(executor_eth_before_wei, "executor_eth_before_wei", min_value=0)
     _require_int(executor_eth_after_wei, "executor_eth_after_wei", min_value=0)
+    _require_int(executor_wsteth_before_wei, "executor_wsteth_before_wei", min_value=0)
+    _require_int(executor_wsteth_after_wei, "executor_wsteth_after_wei", min_value=0)
 
     resolved_burn_count = (
         (1 if tokens_burned_event is not None else 0)
@@ -930,23 +1138,32 @@ def compute_atomic_execution_accounting(
 
     ekubo_eth_owed_wei = 0
     ekubo_reth_swapped_wei = 0
+    ekubo_wsteth_out_wei = 0
     ekubo_swap_valid = False
     if ekubo_swap_event is not None:
         delta0 = int(ekubo_swap_event["delta0"])
         delta1 = int(ekubo_swap_event["delta1"])
-        if delta0 > 0 and delta1 < 0:
+        pool_ok = bool(ekubo_swap_event.get("pool_id_matches", True))
+        if delta0 > 0 and delta1 < 0 and pool_ok:
             ekubo_eth_owed_wei = delta0
-            ekubo_reth_swapped_wei = -delta1
+            if venue == "wsteth_two_hop":
+                ekubo_wsteth_out_wei = -delta1
+            else:
+                ekubo_reth_swapped_wei = -delta1
             ekubo_swap_valid = True
 
     univ4_eth_owed_wei = 0
+    univ4_wsteth_in_wei = 0
     univ4_reth_swapped_wei = 0
     univ4_swap_valid = False
     if univ4_swap_event is not None and bool(univ4_swap_event.get("pool_id_matches")):
         amount0 = int(univ4_swap_event["amount0"])
         amount1 = int(univ4_swap_event["amount1"])
         if amount0 < 0 and amount1 > 0:
-            univ4_eth_owed_wei = -amount0
+            if venue == "wsteth_two_hop":
+                univ4_wsteth_in_wei = -amount0
+            else:
+                univ4_eth_owed_wei = -amount0
             univ4_reth_swapped_wei = amount1
             univ4_swap_valid = True
 
@@ -961,6 +1178,15 @@ def compute_atomic_execution_accounting(
             univ3_weth_owed_wei = v3_amount1
             univ3_swap_valid = True
 
+    wsteth_transfer_wei = 0
+    wsteth_transfer_valid = False
+    if wsteth_transfer_event is not None:
+        amt = int(wsteth_transfer_event["amount_wei"])
+        if amt > 0:
+            wsteth_transfer_wei = amt
+            wsteth_transfer_valid = True
+
+    wsteth_conservation_verified = False
     eth_owed_wei = 0
     reth_swapped_wei = 0
     swap_deltas_valid = False
@@ -988,6 +1214,19 @@ def compute_atomic_execution_accounting(
             reth_swapped_wei = univ4_reth_swapped_wei + univ3_reth_swapped_wei
             swap_deltas_valid = True
         path_name = "executeAtomicBurnUniV4UniV3Split"
+    elif venue == "wsteth_two_hop":
+        wsteth_conservation_verified = (
+            ekubo_swap_valid
+            and univ4_swap_valid
+            and wsteth_transfer_valid
+            and (ekubo_wsteth_out_wei == wsteth_transfer_wei == univ4_wsteth_in_wei)
+        )
+        if wsteth_conservation_verified:
+            # Strict asset-unit isolation: eth_owed_wei is strictly ETH_wei from Ekubo leg 1.
+            eth_owed_wei = ekubo_eth_owed_wei
+            reth_swapped_wei = univ4_reth_swapped_wei
+            swap_deltas_valid = True
+        path_name = "executeAtomicBurnWstethTwoHop"
     else:
         if ekubo_swap_valid and univ4_swap_valid and univ3_swap_valid:
             eth_owed_wei = ekubo_eth_owed_wei + univ4_eth_owed_wei + univ3_weth_owed_wei
@@ -1006,13 +1245,19 @@ def compute_atomic_execution_accounting(
     native_residual_wei = (
         abs(operator_residual_wei) + abs(coinbase_residual_wei) + abs(log_eth_residual_wei)
     )
-    zero_inventory_start = executor_eth_before_wei == 0 and executor_reth_before_wei == 0
+    zero_inventory_start = (
+        executor_eth_before_wei == 0
+        and executor_reth_before_wei == 0
+        and (venue != "wsteth_two_hop" or executor_wsteth_before_wei == 0)
+    )
     zero_reth_residual = executor_reth_after_wei == 0
+    zero_wsteth_residual = executor_wsteth_after_wei == 0
     zero_wei_residual = (
         status == 1
         and native_residual_wei == 0
         and log_reth_residual_wei == 0
         and zero_reth_residual
+        and (venue != "wsteth_two_hop" or (zero_wsteth_residual and wsteth_conservation_verified))
         and single_burn_verified
         and swap_deltas_valid
     )
@@ -1098,6 +1343,25 @@ def compute_atomic_execution_accounting(
         result["tri_venue_swap_events_verified"] = (
             ekubo_swap_valid and univ4_swap_valid and univ3_swap_valid
         )
+    if venue == "wsteth_two_hop":
+        result["single_burn_verified"] = single_burn_verified
+        result["wsteth_amount_unit"] = WSTETH_AMOUNT_UNIT
+        result["ekubo_eth_owed_wei"] = str(ekubo_eth_owed_wei)
+        result["ekubo_wsteth_out_wei"] = str(ekubo_wsteth_out_wei)
+        result["univ4_wsteth_in_wei"] = str(univ4_wsteth_in_wei)
+        result["univ4_reth_swapped_wei"] = str(univ4_reth_swapped_wei)
+        result["wsteth_transfer_event_verified"] = wsteth_transfer_valid
+        result["wsteth_transfer_from"] = (
+            wsteth_transfer_event["from"] if wsteth_transfer_event is not None else None
+        )
+        result["wsteth_transfer_to"] = (
+            wsteth_transfer_event["to"] if wsteth_transfer_event is not None else None
+        )
+        result["wsteth_transfer_wei"] = str(wsteth_transfer_wei)
+        result["wsteth_conservation_verified"] = wsteth_conservation_verified
+        result["executor_wsteth_before_wei"] = str(executor_wsteth_before_wei)
+        result["executor_wsteth_after_wei"] = str(executor_wsteth_after_wei)
+        result["zero_wsteth_residual"] = zero_wsteth_residual
     return result
 
 
@@ -1121,9 +1385,12 @@ def assemble_atomic_replay_report(
     univ3_pool_code_sha256: str = "",
     weth_address: str = WETH_ADDRESS,
     weth_code_sha256: str = "",
+    wsteth_address: str = WSTETH_ADDRESS,
+    wsteth_code_sha256: str = "",
     executor_address: str,
     minipools: tuple[str, ...],
     pool_config_hex: str = _DEFAULT_EKUBO_POOL_CONFIG,
+    ekubo_pool_id: str | None = None,
     sqrt_ratio_limit: int = 0,
     eth_swap_in_wei: int = 0,
     skip_ahead: int = 0,
@@ -1135,6 +1402,8 @@ def assemble_atomic_replay_report(
     univ3_reth_out_wei: int = _DEFAULT_UNIV3_RETH_OUT_WEI,
     univ3_sqrt_price_limit_x96: int = int(_DEFAULT_UNIV3_SQRT_PRICE_LIMIT_X96),
     max_univ3_weth_in_wei: int = _DEFAULT_MAX_UNIV3_WETH_IN_WEI,
+    twohop_reth_out_wei: int = _DEFAULT_TWOHOP_RETH_OUT_WEI,
+    twohop_max_eth_owed_wei: int = _DEFAULT_TWOHOP_MAX_ETH_OWED_WEI,
     synthetic_backrun_collateral_wei: int = 0,
     min_reth_out_wei: int,
     bribe_wei: int,
@@ -1167,6 +1436,14 @@ def assemble_atomic_replay_report(
         swap_ok = bool(
             execution.get("univ4_swap_event_verified")
             and execution.get("univ3_swap_event_verified")
+        )
+    elif venue == "wsteth_two_hop":
+        swap_ok = bool(
+            execution.get("ekubo_swap_event_verified")
+            and execution.get("univ4_swap_event_verified")
+            and execution.get("wsteth_transfer_event_verified")
+            and execution.get("wsteth_conservation_verified")
+            and execution.get("zero_wsteth_residual")
         )
     else:
         swap_ok = bool(execution.get("tri_venue_swap_events_verified"))
@@ -1252,6 +1529,28 @@ def assemble_atomic_replay_report(
             "competitor_gas": competitor_gas,
             "fund_reth_collateral_wei": str(synthetic_backrun_collateral_wei),
         }
+    elif venue == "wsteth_two_hop":
+        replay_inputs = {
+            "venue": "wsteth_two_hop",
+            "minipools": list(minipools),
+            "minipool_count": len(minipools),
+            "wsteth_address": normalize_address(wsteth_address),
+            "ekubo_pool_config": pool_config_hex.lower(),
+            "ekubo_pool_id": ekubo_pool_id.lower() if ekubo_pool_id is not None else None,
+            "sqrt_ratio_limit": f"0x{sqrt_ratio_limit:024x}",
+            "skip_ahead": skip_ahead,
+            "univ4_fee": univ4_fee,
+            "univ4_tick_spacing": univ4_tick_spacing,
+            "univ4_pool_id": univ4_pool_id.lower() if univ4_pool_id is not None else None,
+            "twohop_reth_out_wei": str(twohop_reth_out_wei),
+            "univ4_sqrt_price_limit_x96": str(univ4_sqrt_price_limit_x96),
+            "twohop_max_eth_owed_wei": str(twohop_max_eth_owed_wei),
+            "min_reth_out_wei": str(min_reth_out_wei),
+            "bribe_wei": str(bribe_wei),
+            "min_net_eth_wei": str(min_net_eth_wei),
+            "competitor_gas": competitor_gas,
+            "fund_reth_collateral_wei": str(synthetic_backrun_collateral_wei),
+        }
     else:
         replay_inputs = {
             "venue": "tri_split_ekubo_univ4_univ3",
@@ -1299,6 +1598,9 @@ def assemble_atomic_replay_report(
         fork_provenance["univ3_pool_code_sha256"] = univ3_pool_code_sha256
         fork_provenance["weth_address"] = normalize_address(weth_address)
         fork_provenance["weth_code_sha256"] = weth_code_sha256
+    if venue == "wsteth_two_hop":
+        fork_provenance["wsteth_address"] = normalize_address(wsteth_address)
+        fork_provenance["wsteth_code_sha256"] = wsteth_code_sha256
 
     report: dict[str, Any] = {
         "schema": _SCHEMA,
@@ -1495,6 +1797,12 @@ def run_atomic_fork_replay_on_w3(
     univ3_reth_out_wei: int = _DEFAULT_UNIV3_RETH_OUT_WEI,
     univ3_sqrt_price_limit_x96: str | int = _DEFAULT_UNIV3_SQRT_PRICE_LIMIT_X96,
     max_univ3_weth_in_wei: int = _DEFAULT_MAX_UNIV3_WETH_IN_WEI,
+    wsteth_address: str = WSTETH_ADDRESS,
+    twohop_ekubo_pool_config: str = _DEFAULT_TWOHOP_EKUBO_POOL_CONFIG,
+    twohop_univ4_fee: int = _DEFAULT_TWOHOP_UNIV4_FEE,
+    twohop_univ4_tick_spacing: int = _DEFAULT_TWOHOP_UNIV4_TICK_SPACING,
+    twohop_reth_out_wei: int = _DEFAULT_TWOHOP_RETH_OUT_WEI,
+    twohop_max_eth_owed_wei: int = _DEFAULT_TWOHOP_MAX_ETH_OWED_WEI,
     fund_reth_collateral_wei: int = 0,
     min_reth_out_wei: int = 1,
     bribe_wei: int = _DEFAULT_BRIBE_WEI,
@@ -1502,7 +1810,7 @@ def run_atomic_fork_replay_on_w3(
     competitor_gas: int = _DEFAULT_COMPETITOR_GAS,
     use_access_list: bool = True,
 ) -> dict[str, Any]:
-    """Run zero-inventory pure-atomic Ekubo, UniV4, split, or tri-split replay on Anvil."""
+    """Run zero-inventory pure-atomic Ekubo, UniV4, split, tri-split, or two-hop replay."""
     resolved_minipools = (
         parse_minipools_arg(_DEFAULT_MINIPOOLS) if minipools is None else tuple(minipools)
     )
@@ -1526,6 +1834,12 @@ def run_atomic_fork_replay_on_w3(
         univ3_reth_out_wei=univ3_reth_out_wei,
         univ3_sqrt_price_limit_x96=univ3_sqrt_price_limit_x96,
         max_univ3_weth_in_wei=max_univ3_weth_in_wei,
+        wsteth_address=wsteth_address,
+        twohop_ekubo_pool_config=twohop_ekubo_pool_config,
+        twohop_univ4_fee=twohop_univ4_fee,
+        twohop_univ4_tick_spacing=twohop_univ4_tick_spacing,
+        twohop_reth_out_wei=twohop_reth_out_wei,
+        twohop_max_eth_owed_wei=twohop_max_eth_owed_wei,
         fund_reth_collateral_wei=fund_reth_collateral_wei,
         min_reth_out_wei=min_reth_out_wei,
         bribe_wei=bribe_wei,
@@ -1587,6 +1901,16 @@ def run_atomic_fork_replay_on_w3(
             raise RuntimeError(f"WETH target {weth_cs} has empty runtime bytecode on fork")
         weth_code_sha256 = sha256_hex(weth_code)
 
+    wsteth_cs = Web3.to_checksum_address(validated["wsteth_address"])
+    wsteth_code_sha256 = ""
+    if resolved_venue == "wsteth_two_hop":
+        if int(normalize_address(wsteth_cs), 16) >= int(normalize_address(reth_cs), 16):
+            raise ValueError("wsteth_address must be strictly less than reth_address for UniV4")
+        wsteth_code = bytes(w3.eth.get_code(wsteth_cs))
+        if not wsteth_code:
+            raise RuntimeError(f"wstETH target {wsteth_cs} has empty runtime bytecode on fork")
+        wsteth_code_sha256 = sha256_hex(wsteth_code)
+
     resolved_artifacts = (
         artifacts_dir if artifacts_dir.is_absolute() else _REPO_ROOT / artifacts_dir
     )
@@ -1644,24 +1968,58 @@ def run_atomic_fork_replay_on_w3(
             owner,
             executor.functions.setApprovedUniV3Pool(univ3_pool_cs, weth_cs),
         )
+    twohop_pool_key: tuple[str, str, int, int, str] | None = None
+    if resolved_venue == "wsteth_two_hop":
+        twohop_pool_key = (
+            wsteth_cs,
+            reth_cs,
+            validated["twohop_univ4_fee"],
+            validated["twohop_univ4_tick_spacing"],
+            Web3.to_checksum_address(_ZERO_ADDRESS),
+        )
+        _call_executor_fn(
+            w3,
+            owner,
+            executor.functions.setApprovedEkuboTwoHopPool(
+                wsteth_cs,
+                validated["twohop_ekubo_pool_config"],
+                True,
+            ),
+        )
+        _call_executor_fn(
+            w3,
+            owner,
+            executor.functions.setApprovedUniV4Pool(twohop_pool_key, True),
+        )
 
     default_max_bribe = int(executor.functions.maxBribeWei().call())
     if validated["bribe_wei"] > default_max_bribe:
         _call_executor_fn(w3, owner, executor.functions.setMaxBribeWei(validated["bribe_wei"]))
 
     reth_contract = w3.eth.contract(address=reth_cs, abi=_RETH_MINIMAL_ABI)
+    wsteth_contract = (
+        w3.eth.contract(address=wsteth_cs, abi=_RETH_MINIMAL_ABI)
+        if resolved_venue == "wsteth_two_hop"
+        else None
+    )
 
-    # ZERO-INVENTORY invariant: never seed ETH or rETH into `executor`.
+    # ZERO-INVENTORY invariant: never seed ETH, rETH, or wstETH into `executor`.
     exec_eth_before = int(w3.eth.get_balance(executor.address))
     exec_reth_before = int(reth_contract.functions.balanceOf(executor.address).call())
-    if exec_eth_before != 0 or exec_reth_before != 0:
+    exec_wsteth_before = (
+        int(wsteth_contract.functions.balanceOf(executor.address).call())
+        if wsteth_contract is not None
+        else 0
+    )
+    if exec_eth_before != 0 or exec_reth_before != 0 or exec_wsteth_before != 0:
         raise RuntimeError(
-            f"atomic executor must start with 0 wei ETH and 0 wei rETH; "
-            f"got eth={exec_eth_before}, reth={exec_reth_before}"
+            f"atomic executor must start with 0 wei ETH, rETH, and wstETH; "
+            f"got eth={exec_eth_before}, reth={exec_reth_before}, wsteth={exec_wsteth_before}"
         )
 
     latest_ts = int(w3.eth.get_block("latest")["timestamp"])
     deadline = latest_ts + 600
+    expected_ekubo_pool_id: str | None = None
     expected_univ4_pool_id: str | None = None
     if resolved_venue == "ekubo":
         ekubo_params = (
@@ -1756,6 +2114,35 @@ def run_atomic_fork_replay_on_w3(
             checksum_minipools,
         )
         contract_fn = executor.functions.executeAtomicBurnUniV4UniV3Split(v4v3_split_params)
+    elif resolved_venue == "wsteth_two_hop":
+        if twohop_pool_key is None:
+            raise ValueError("two-hop UniV4 PoolKey missing")
+        expected_ekubo_pool_id = derive_ekubo_pool_id(
+            token0=_ZERO_ADDRESS,
+            token1=wsteth_cs,
+            pool_config=validated["twohop_ekubo_pool_config"],
+        )
+        expected_univ4_pool_id = derive_univ4_pool_id(
+            currency0=wsteth_cs,
+            reth_address=reth_cs,
+            fee=validated["twohop_univ4_fee"],
+            tick_spacing=validated["twohop_univ4_tick_spacing"],
+        )
+        twohop_params = (
+            deadline,
+            validated["twohop_ekubo_pool_config"],
+            validated["sqrt_ratio_limit"],
+            validated["skip_ahead"],
+            twohop_pool_key,
+            validated["twohop_reth_out_wei"],
+            validated["univ4_sqrt_price_limit_x96"],
+            validated["twohop_max_eth_owed_wei"],
+            validated["min_reth_out_wei"],
+            validated["bribe_wei"],
+            validated["min_net_eth_wei"],
+            checksum_minipools,
+        )
+        contract_fn = executor.functions.executeAtomicBurnWstethTwoHop(twohop_params)
     else:
         expected_univ4_pool_id = derive_univ4_pool_id(
             reth_address=reth_cs,
@@ -1813,6 +2200,11 @@ def run_atomic_fork_replay_on_w3(
 
     exec_eth_after = int(w3.eth.get_balance(executor.address))
     exec_reth_after = int(reth_contract.functions.balanceOf(executor.address).call())
+    exec_wsteth_after = (
+        int(wsteth_contract.functions.balanceOf(executor.address).call())
+        if wsteth_contract is not None
+        else 0
+    )
     op_eth_after = int(w3.eth.get_balance(operator.address))
     cb_eth_after = int(w3.eth.get_balance(coinbase_cs))
 
@@ -1826,11 +2218,13 @@ def run_atomic_fork_replay_on_w3(
     ekubo_swap_evt: dict[str, Any] | None = None
     univ4_swap_evt: dict[str, Any] | None = None
     univ3_swap_evt: dict[str, Any] | None = None
+    wsteth_transfer_evt: dict[str, Any] | None = None
     if resolved_venue in _EKUBO_VENUES:
         ekubo_swap_evt = extract_ekubo_swap_event(
             logs,
             expected_ekubo_address=ekubo_cs,
             expected_sender=executor.address,
+            expected_pool_id=expected_ekubo_pool_id,
         )
     if resolved_venue in _UNIV4_VENUES:
         if expected_univ4_pool_id is None:
@@ -1847,6 +2241,13 @@ def run_atomic_fork_replay_on_w3(
             expected_pool_address=univ3_pool_cs,
             expected_sender=executor.address,
             expected_recipient=executor.address,
+        )
+    if resolved_venue == "wsteth_two_hop":
+        wsteth_transfer_evt = extract_erc20_transfer_event(
+            logs,
+            expected_token_address=wsteth_cs,
+            expected_from=ekubo_cs,
+            expected_to=univ4_cs,
         )
     tx_hash_raw = receipt["transactionHash"]
     tx_hash_hex = tx_hash_raw if isinstance(tx_hash_raw, str) else ("0x" + bytes(tx_hash_raw).hex())
@@ -1873,9 +2274,18 @@ def run_atomic_fork_replay_on_w3(
         ekubo_swap_event=ekubo_swap_evt,
         univ4_swap_event=univ4_swap_evt,
         univ3_swap_event=univ3_swap_evt,
+        wsteth_transfer_event=wsteth_transfer_evt,
+        executor_wsteth_before_wei=exec_wsteth_before,
+        executor_wsteth_after_wei=exec_wsteth_after,
         access_list_entries=len(access_list),
         access_list_storage_keys=sum(len(e["storageKeys"]) for e in access_list),
     )
+
+    resolved_pool_config_hex = _DEFAULT_EKUBO_POOL_CONFIG
+    if resolved_venue in _DIRECT_EKUBO_VENUES:
+        resolved_pool_config_hex = "0x" + validated["pool_config"].hex()
+    elif resolved_venue == "wsteth_two_hop":
+        resolved_pool_config_hex = "0x" + validated["twohop_ekubo_pool_config"].hex()
 
     return assemble_atomic_replay_report(
         venue=resolved_venue,
@@ -1896,22 +2306,33 @@ def run_atomic_fork_replay_on_w3(
         univ3_pool_code_sha256=univ3_pool_code_sha256,
         weth_address=weth_cs,
         weth_code_sha256=weth_code_sha256,
+        wsteth_address=wsteth_cs,
+        wsteth_code_sha256=wsteth_code_sha256,
         executor_address=executor.address,
         minipools=validated["minipools"],
-        pool_config_hex=("0x" + validated["pool_config"].hex())
-        if resolved_venue in _EKUBO_VENUES
-        else _DEFAULT_EKUBO_POOL_CONFIG,
+        pool_config_hex=resolved_pool_config_hex,
+        ekubo_pool_id=expected_ekubo_pool_id,
         sqrt_ratio_limit=validated["sqrt_ratio_limit"],
         eth_swap_in_wei=validated["eth_swap_in_wei"],
         skip_ahead=validated["skip_ahead"],
-        univ4_fee=validated["univ4_fee"],
-        univ4_tick_spacing=validated["univ4_tick_spacing"],
+        univ4_fee=(
+            validated["twohop_univ4_fee"]
+            if resolved_venue == "wsteth_two_hop"
+            else validated["univ4_fee"]
+        ),
+        univ4_tick_spacing=(
+            validated["twohop_univ4_tick_spacing"]
+            if resolved_venue == "wsteth_two_hop"
+            else validated["univ4_tick_spacing"]
+        ),
         univ4_amount_specified=validated["univ4_amount_specified"],
         univ4_sqrt_price_limit_x96=validated["univ4_sqrt_price_limit_x96"],
         univ4_pool_id=expected_univ4_pool_id,
         univ3_reth_out_wei=validated["univ3_reth_out_wei"],
         univ3_sqrt_price_limit_x96=validated["univ3_sqrt_price_limit_x96"],
         max_univ3_weth_in_wei=validated["max_univ3_weth_in_wei"],
+        twohop_reth_out_wei=validated["twohop_reth_out_wei"],
+        twohop_max_eth_owed_wei=validated["twohop_max_eth_owed_wei"],
         synthetic_backrun_collateral_wei=synthetic_collateral_wei,
         min_reth_out_wei=validated["min_reth_out_wei"],
         bribe_wei=validated["bribe_wei"],
@@ -1944,6 +2365,12 @@ def run_atomic_fork_replay(
     univ3_reth_out_wei: int = _DEFAULT_UNIV3_RETH_OUT_WEI,
     univ3_sqrt_price_limit_x96: str | int = _DEFAULT_UNIV3_SQRT_PRICE_LIMIT_X96,
     max_univ3_weth_in_wei: int = _DEFAULT_MAX_UNIV3_WETH_IN_WEI,
+    wsteth_address: str = WSTETH_ADDRESS,
+    twohop_ekubo_pool_config: str = _DEFAULT_TWOHOP_EKUBO_POOL_CONFIG,
+    twohop_univ4_fee: int = _DEFAULT_TWOHOP_UNIV4_FEE,
+    twohop_univ4_tick_spacing: int = _DEFAULT_TWOHOP_UNIV4_TICK_SPACING,
+    twohop_reth_out_wei: int = _DEFAULT_TWOHOP_RETH_OUT_WEI,
+    twohop_max_eth_owed_wei: int = _DEFAULT_TWOHOP_MAX_ETH_OWED_WEI,
     fund_reth_collateral_wei: int = 0,
     min_reth_out_wei: int = 1,
     bribe_wei: int = _DEFAULT_BRIBE_WEI,
@@ -1978,6 +2405,12 @@ def run_atomic_fork_replay(
         univ3_reth_out_wei=univ3_reth_out_wei,
         univ3_sqrt_price_limit_x96=univ3_sqrt_price_limit_x96,
         max_univ3_weth_in_wei=max_univ3_weth_in_wei,
+        wsteth_address=wsteth_address,
+        twohop_ekubo_pool_config=twohop_ekubo_pool_config,
+        twohop_univ4_fee=twohop_univ4_fee,
+        twohop_univ4_tick_spacing=twohop_univ4_tick_spacing,
+        twohop_reth_out_wei=twohop_reth_out_wei,
+        twohop_max_eth_owed_wei=twohop_max_eth_owed_wei,
         fund_reth_collateral_wei=fund_reth_collateral_wei,
         min_reth_out_wei=min_reth_out_wei,
         bribe_wei=bribe_wei,
@@ -2022,7 +2455,7 @@ def run_atomic_fork_replay(
             artifacts_dir=artifacts_dir,
             minipools=validated["minipools"],
             pool_config=("0x" + validated["pool_config"].hex())
-            if resolved_venue in _EKUBO_VENUES
+            if resolved_venue in _DIRECT_EKUBO_VENUES
             else _DEFAULT_EKUBO_POOL_CONFIG,
             sqrt_ratio_limit=validated["sqrt_ratio_limit"]
             if resolved_venue in _EKUBO_VENUES
@@ -2042,6 +2475,14 @@ def run_atomic_fork_replay(
             if resolved_venue in _UNIV3_VENUES
             else _DEFAULT_UNIV3_SQRT_PRICE_LIMIT_X96,
             max_univ3_weth_in_wei=validated["max_univ3_weth_in_wei"],
+            wsteth_address=validated["wsteth_address"],
+            twohop_ekubo_pool_config=("0x" + validated["twohop_ekubo_pool_config"].hex())
+            if resolved_venue == "wsteth_two_hop"
+            else _DEFAULT_TWOHOP_EKUBO_POOL_CONFIG,
+            twohop_univ4_fee=validated["twohop_univ4_fee"],
+            twohop_univ4_tick_spacing=validated["twohop_univ4_tick_spacing"],
+            twohop_reth_out_wei=validated["twohop_reth_out_wei"],
+            twohop_max_eth_owed_wei=validated["twohop_max_eth_owed_wei"],
             fund_reth_collateral_wei=validated["fund_reth_collateral_wei"],
             min_reth_out_wei=validated["min_reth_out_wei"],
             bribe_wei=validated["bribe_wei"],
@@ -2112,6 +2553,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=_DEFAULT_MAX_UNIV3_WETH_IN_WEI,
     )
+    parser.add_argument("--wsteth-address", type=str, default=WSTETH_ADDRESS)
+    parser.add_argument(
+        "--twohop-ekubo-pool-config",
+        type=str,
+        default=_DEFAULT_TWOHOP_EKUBO_POOL_CONFIG,
+    )
+    parser.add_argument("--twohop-univ4-fee", type=int, default=_DEFAULT_TWOHOP_UNIV4_FEE)
+    parser.add_argument(
+        "--twohop-univ4-tick-spacing",
+        type=int,
+        default=_DEFAULT_TWOHOP_UNIV4_TICK_SPACING,
+    )
+    parser.add_argument(
+        "--twohop-reth-out-wei",
+        type=int,
+        default=_DEFAULT_TWOHOP_RETH_OUT_WEI,
+    )
+    parser.add_argument(
+        "--twohop-max-eth-owed-wei",
+        type=int,
+        default=_DEFAULT_TWOHOP_MAX_ETH_OWED_WEI,
+    )
     parser.add_argument("--fund-reth-collateral-wei", type=int, default=0)
     parser.add_argument("--min-reth-out-wei", type=int, default=1)
     parser.add_argument("--bribe-wei", type=int, default=_DEFAULT_BRIBE_WEI)
@@ -2151,6 +2614,12 @@ def main(argv: list[str] | None = None) -> int:
         univ3_reth_out_wei=args.univ3_reth_out_wei,
         univ3_sqrt_price_limit_x96=args.univ3_sqrt_price_limit_x96,
         max_univ3_weth_in_wei=args.max_univ3_weth_in_wei,
+        wsteth_address=args.wsteth_address,
+        twohop_ekubo_pool_config=args.twohop_ekubo_pool_config,
+        twohop_univ4_fee=args.twohop_univ4_fee,
+        twohop_univ4_tick_spacing=args.twohop_univ4_tick_spacing,
+        twohop_reth_out_wei=args.twohop_reth_out_wei,
+        twohop_max_eth_owed_wei=args.twohop_max_eth_owed_wei,
         fund_reth_collateral_wei=args.fund_reth_collateral_wei,
         min_reth_out_wei=args.min_reth_out_wei,
         bribe_wei=args.bribe_wei,

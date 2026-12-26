@@ -18,6 +18,8 @@ from oasis_agent.models.common import canonical_json, sha256_hex
 from scripts.run_atomic_reth_burn_fork_replay import (
     EKUBO_CORE_ADDRESS,
     EKUBO_ETH_RETH_POOL_ID,
+    EKUBO_ETH_WSTETH_POOL_ID,
+    ERC20_TRANSFER_TOPIC0,
     ROCKET_TOKEN_RETH_ADDRESS,
     TOKENS_BURNED_TOPIC0,
     UNIV3_100_POOL_ADDRESS,
@@ -25,14 +27,18 @@ from scripts.run_atomic_reth_burn_fork_replay import (
     UNIV4_ETH_RETH_POOL_ID,
     UNIV4_POOL_MANAGER_ADDRESS,
     UNIV4_SWAP_TOPIC0,
+    UNIV4_WSTETH_RETH_POOL_ID,
     WETH_ADDRESS,
+    WSTETH_ADDRESS,
     assemble_atomic_replay_report,
     build_anvil_command,
     build_arg_parser,
     compute_atomic_execution_accounting,
+    derive_ekubo_pool_id,
     derive_univ4_pool_id,
     extract_all_tokens_burned_events,
     extract_ekubo_swap_event,
+    extract_erc20_transfer_event,
     extract_tokens_burned_event,
     extract_univ3_swap_event,
     extract_univ4_swap_event,
@@ -72,6 +78,7 @@ def _has_local_anvil_and_artifacts() -> bool:
         root / "OasisAtomicRethBurnExecutor.t.sol/MockEkuboCore.json",
         root / "OasisAtomicRethBurnExecutor.t.sol/TestV4LiquidityHelper.json",
         root / "OasisAtomicRethBurnExecutor.t.sol/MockWETH9.json",
+        root / "OasisAtomicRethBurnExecutor.t.sol/MockWstETH.json",
         root / "OasisAtomicRethBurnExecutor.t.sol/MockUniswapV3Pool.json",
         root / "PoolManager.sol/PoolManager.json",
     )
@@ -499,7 +506,10 @@ def test_load_atomic_executor_artifact_valid_missing_and_stale(tmp_path: Path) -
                         "inputs": [],
                     },
                     {"type": "function", "name": "executeAtomicBurnTriSplit", "inputs": []},
+                    {"type": "function", "name": "executeAtomicBurnWstethTwoHop", "inputs": []},
                     {"type": "function", "name": "setApprovedUniV3Pool", "inputs": []},
+                    {"type": "function", "name": "setApprovedEkuboTwoHopPool", "inputs": []},
+                    {"type": "function", "name": "setApprovedUniV4Pool", "inputs": []},
                     {"type": "function", "name": "locked_6416899205", "inputs": []},
                     {"type": "function", "name": "unlockCallback", "inputs": []},
                     {"type": "function", "name": "uniswapV3SwapCallback", "inputs": []},
@@ -510,7 +520,7 @@ def test_load_atomic_executor_artifact_valid_missing_and_stale(tmp_path: Path) -
         encoding="utf-8",
     )
     abi, bytecode = load_atomic_executor_artifact(tmp_path)
-    assert len(abi) == 9
+    assert len(abi) == 12
     assert bytecode == "0x6000"
 
     with pytest.raises(FileNotFoundError, match="forge build"):
@@ -2519,6 +2529,628 @@ def test_run_atomic_fork_replay_on_w3_offline_local_cancun_anvil_split_univ4_uni
             int(ex["univ4_eth_owed_wei"]) + int(ex["univ3_weth_owed_wei"])
         )
         assert ex["univ3_reth_swapped_wei"] == "2000000000000000000"
+        assert report["comparison"]["invariants_passed"] is True
+        _assert_no_floats(report)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def test_wsteth_two_hop_cli_validation_pool_ids_and_abi_encoding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    twohop_ekubo_cfg = "0x0000000000000000000000000000000000000000000346dc5d63886680000064"
+    # Verify cryptographic keccak256 mainnet pool IDs match canonical constants.
+    derived_ekubo_id = derive_ekubo_pool_id(
+        token1=WSTETH_ADDRESS,
+        pool_config=twohop_ekubo_cfg,
+    )
+    assert derived_ekubo_id == EKUBO_ETH_WSTETH_POOL_ID
+    assert derived_ekubo_id.startswith("0xb89fdd4f")
+    assert derived_ekubo_id.endswith("441f31a1")
+
+    derived_v4_id = derive_univ4_pool_id(
+        currency0=WSTETH_ADDRESS,
+        reth_address=ROCKET_TOKEN_RETH_ADDRESS,
+        fee=100,
+        tick_spacing=1,
+    )
+    assert derived_v4_id == UNIV4_WSTETH_RETH_POOL_ID
+    assert derived_v4_id.startswith("0xf24af07c")
+    assert derived_v4_id.endswith("095b4f4d")
+
+    # Reject out-of-order currency0 >= reth_address.
+    with pytest.raises(ValueError, match="currency0 < currency1"):
+        derive_univ4_pool_id(
+            currency0=ROCKET_TOKEN_RETH_ADDRESS,
+            reth_address=ROCKET_TOKEN_RETH_ADDRESS,
+            fee=100,
+            tick_spacing=1,
+        )
+
+    parser = build_arg_parser()
+    args = parser.parse_args(
+        [
+            "--venue",
+            "wsteth_two_hop",
+            "--out",
+            "reports/wsteth_two_hop.json",
+        ]
+    )
+    assert args.venue == "wsteth_two_hop"
+    assert args.wsteth_address.lower() == WSTETH_ADDRESS.lower()
+    assert args.twohop_ekubo_pool_config == twohop_ekubo_cfg
+    assert args.twohop_univ4_fee == 100
+    assert args.twohop_univ4_tick_spacing == 1
+    assert args.twohop_reth_out_wei == 1_000_000_000_000_000_000
+    assert args.twohop_max_eth_owed_wei == 2_000_000_000_000_000_000
+
+    # Fail-closed validation runs BEFORE checking anvil binary.
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    base_kwargs: dict[str, Any] = {
+        "out_path": tmp_path / "out.json",
+        "venue": "wsteth_two_hop",
+        "anvil_backend": "local",
+        "fork_url": "https://eth.drpc.org",
+        "fork_block": 26_701_700,
+        "minipools": (),
+    }
+    with pytest.raises(ValueError, match="wsteth_address"):
+        run_atomic_fork_replay(
+            **base_kwargs,
+            wsteth_address="0x0000000000000000000000000000000000000000",
+        )
+    with pytest.raises(ValueError, match="extension"):
+        run_atomic_fork_replay(
+            **base_kwargs,
+            twohop_ekubo_pool_config=(
+                "0x0000000000000000000000000000000000000001000346dc5d63886680000064"
+            ),
+        )
+    with pytest.raises(ValueError, match="skip_ahead"):
+        run_atomic_fork_replay(**base_kwargs, skip_ahead=(1 << 31))
+    with pytest.raises(ValueError, match="twohop_univ4_fee"):
+        run_atomic_fork_replay(**base_kwargs, twohop_univ4_fee=1_000_001)
+    with pytest.raises(ValueError, match="twohop_univ4_tick_spacing"):
+        run_atomic_fork_replay(**base_kwargs, twohop_univ4_tick_spacing=0)
+    with pytest.raises(ValueError, match="twohop_reth_out_wei"):
+        run_atomic_fork_replay(**base_kwargs, twohop_reth_out_wei=0)
+    with pytest.raises(ValueError, match="twohop_reth_out_wei"):
+        run_atomic_fork_replay(**base_kwargs, twohop_reth_out_wei=(1 << 127))
+    with pytest.raises(ValueError, match="twohop_max_eth_owed_wei"):
+        run_atomic_fork_replay(**base_kwargs, twohop_max_eth_owed_wei=0)
+    with pytest.raises(ValueError, match="univ4_sqrt_price_limit_x96"):
+        run_atomic_fork_replay(**base_kwargs, univ4_sqrt_price_limit_x96="4295128739")
+
+    # Direct-only fields are ignored for wsteth_two_hop validation.
+    validated = validate_replay_params(
+        venue="wsteth_two_hop",
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        fork_block=26_701_700,
+        minipools=(),
+        eth_swap_in_wei=0,
+        univ4_amount_specified=0,
+        min_reth_out_wei=1,
+        bribe_wei=0,
+        min_net_eth_wei=1,
+        competitor_gas=455_000,
+        startup_timeout_s=10,
+    )
+    assert validated["venue"] == "wsteth_two_hop"
+    assert validated["twohop_univ4_fee"] == 100
+    assert validated["twohop_univ4_tick_spacing"] == 1
+
+    # Verify ABI encoding against compiled Foundry artifact when present.
+    artifacts_dir = Path("contracts/out")
+    if (
+        artifacts_dir / "OasisAtomicRethBurnExecutor.sol/OasisAtomicRethBurnExecutor.json"
+    ).is_file():
+        abi, _bytecode = load_atomic_executor_artifact(artifacts_dir)
+        w3 = Web3()
+        contract = w3.eth.contract(
+            address=Web3.to_checksum_address("0x5555555555555555555555555555555555555555"),
+            abi=abi,
+        )
+        twohop_pool_key = (
+            Web3.to_checksum_address(WSTETH_ADDRESS),
+            Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS),
+            100,
+            1,
+            Web3.to_checksum_address("0x0000000000000000000000000000000000000000"),
+        )
+        twohop_params: tuple[Any, ...] = (
+            1_800_000_000,
+            bytes.fromhex(twohop_ekubo_cfg[2:]),
+            0x400065A8177FAE27,
+            0,
+            twohop_pool_key,
+            1_000_000_000_000_000_000,
+            4_295_128_740,
+            2_000_000_000_000_000_000,
+            1,
+            100_000_000_000_000,
+            1,
+            [],
+        )
+        calldata = contract.functions.executeAtomicBurnWstethTwoHop(
+            twohop_params
+        )._encode_transaction_data()
+        assert isinstance(calldata, str) and calldata.startswith("0x") and len(calldata) > 10
+        ekubo_approve = contract.functions.setApprovedEkuboTwoHopPool(
+            Web3.to_checksum_address(WSTETH_ADDRESS),
+            bytes.fromhex(twohop_ekubo_cfg[2:]),
+            True,
+        )._encode_transaction_data()
+        assert isinstance(ekubo_approve, str) and ekubo_approve.startswith("0x")
+        v4_approve = contract.functions.setApprovedUniV4Pool(
+            twohop_pool_key,
+            True,
+        )._encode_transaction_data()
+        assert isinstance(v4_approve, str) and v4_approve.startswith("0x")
+
+
+def test_wsteth_two_hop_event_extraction_conservation_accounting_and_report() -> None:
+    executor_addr = "0x5555555555555555555555555555555555555555"
+    topic_ekubo = "0x" + ("0" * 24) + EKUBO_CORE_ADDRESS[2:]
+    topic_v4 = "0x" + ("0" * 24) + UNIV4_POOL_MANAGER_ADDRESS[2:]
+    topic_exec = "0x" + ("0" * 24) + executor_addr[2:]
+
+    eth_owed = 1_160_343_308_147_836_843
+    wsteth_amt = 951_101_072_252_325_281
+    reth_out = 1_000_000_000_000_000_000
+    eth_redeemed = 1_178_000_000_000_000_000
+    bribe = 100_000_000_000_000
+    net_profit = eth_redeemed - eth_owed - bribe
+    base_fee = 200_000_000
+    gas_used = 250_000
+    op_start = 10 * 10**18
+    cb_start = 10 * 10**18
+
+    ekubo_data = (
+        bytes.fromhex(executor_addr[2:])
+        + bytes.fromhex(EKUBO_ETH_WSTETH_POOL_ID[2:])
+        + eth_owed.to_bytes(16, "big", signed=True)
+        + (-wsteth_amt).to_bytes(16, "big", signed=True)
+        + b"\x00" * 32
+    )
+    transfer_log = {
+        "address": WSTETH_ADDRESS,
+        "topics": [ERC20_TRANSFER_TOPIC0, topic_ekubo, topic_v4],
+        "data": "0x" + encode(["uint256"], [wsteth_amt]).hex(),
+    }
+    v4_swap_log = {
+        "address": UNIV4_POOL_MANAGER_ADDRESS,
+        "topics": [UNIV4_SWAP_TOPIC0, UNIV4_WSTETH_RETH_POOL_ID, topic_exec],
+        "data": "0x"
+        + encode(
+            ["int128", "int128", "uint160", "uint128", "int24", "uint24"],
+            [
+                -wsteth_amt,
+                reth_out,
+                81_251_299_587_635_446_393_474_000_000,
+                5_000 * 10**18,
+                504,
+                100,
+            ],
+        ).hex(),
+    }
+    logs = [
+        {"address": EKUBO_CORE_ADDRESS, "topics": [], "data": "0x" + ekubo_data.hex()},
+        transfer_log,
+        v4_swap_log,
+    ]
+
+    ekubo_evt = extract_ekubo_swap_event(
+        logs,
+        expected_ekubo_address=EKUBO_CORE_ADDRESS,
+        expected_sender=executor_addr,
+        expected_pool_id=EKUBO_ETH_WSTETH_POOL_ID,
+    )
+    assert ekubo_evt is not None
+    assert ekubo_evt["pool_id"] == EKUBO_ETH_WSTETH_POOL_ID
+    assert ekubo_evt["pool_id_matches"] is True
+    assert ekubo_evt["is_known_eth_wsteth_pool"] is True
+    assert ekubo_evt["delta0"] == eth_owed
+    assert ekubo_evt["delta1"] == -wsteth_amt
+
+    # Wrong expected_pool_id returns None.
+    assert (
+        extract_ekubo_swap_event(
+            logs,
+            expected_ekubo_address=EKUBO_CORE_ADDRESS,
+            expected_sender=executor_addr,
+            expected_pool_id=EKUBO_ETH_RETH_POOL_ID,
+        )
+        is None
+    )
+
+    transfer_evt = extract_erc20_transfer_event(
+        logs,
+        expected_token_address=WSTETH_ADDRESS,
+        expected_from=EKUBO_CORE_ADDRESS,
+        expected_to=UNIV4_POOL_MANAGER_ADDRESS,
+    )
+    assert transfer_evt == {
+        "token": WSTETH_ADDRESS.lower(),
+        "from": EKUBO_CORE_ADDRESS.lower(),
+        "to": UNIV4_POOL_MANAGER_ADDRESS.lower(),
+        "amount_wei": wsteth_amt,
+    }
+
+    # Malformed Transfer topics/data fail closed.
+    bad_from_log = {
+        **transfer_log,
+        "topics": [
+            ERC20_TRANSFER_TOPIC0,
+            "0x000000000000000000000001" + EKUBO_CORE_ADDRESS[2:],
+            topic_v4,
+        ],
+    }
+    with pytest.raises(ValueError, match="from topic"):
+        extract_erc20_transfer_event(
+            [bad_from_log],
+            expected_token_address=WSTETH_ADDRESS,
+            expected_from=EKUBO_CORE_ADDRESS,
+            expected_to=UNIV4_POOL_MANAGER_ADDRESS,
+        )
+    bad_data_log = {**transfer_log, "data": "0x" + "00" * 64}
+    with pytest.raises(ValueError, match="Transfer data length"):
+        extract_erc20_transfer_event(
+            [bad_data_log],
+            expected_token_address=WSTETH_ADDRESS,
+            expected_from=EKUBO_CORE_ADDRESS,
+            expected_to=UNIV4_POOL_MANAGER_ADDRESS,
+        )
+
+    univ4_evt = extract_univ4_swap_event(
+        logs,
+        expected_pool_manager_address=UNIV4_POOL_MANAGER_ADDRESS,
+        expected_pool_id=UNIV4_WSTETH_RETH_POOL_ID,
+        expected_sender=executor_addr,
+    )
+    assert univ4_evt is not None
+    assert univ4_evt["amount0"] == -wsteth_amt
+    assert univ4_evt["amount1"] == reth_out
+
+    burn_evt = {
+        "reth_amount_wei": reth_out,
+        "eth_amount_wei": eth_redeemed,
+        "burn_timestamp": 1_760_000_000,
+    }
+
+    execution = compute_atomic_execution_accounting(
+        venue="wsteth_two_hop",
+        tx_hash="0x" + "de" * 32,
+        status=1,
+        gas_used=gas_used,
+        effective_gas_price_wei=base_fee,
+        block_base_fee_wei=base_fee,
+        competitor_gas=455_000,
+        bribe_wei=bribe,
+        executor_reth_before_wei=0,
+        executor_reth_after_wei=0,
+        executor_eth_before_wei=0,
+        executor_eth_after_wei=net_profit,
+        executor_wsteth_before_wei=0,
+        executor_wsteth_after_wei=0,
+        operator_eth_before_wei=op_start,
+        operator_eth_after_wei=op_start - (gas_used * base_fee),
+        coinbase_eth_before_wei=cb_start,
+        coinbase_eth_after_wei=cb_start + bribe,
+        tokens_burned_event=burn_evt,
+        tokens_burned_event_count=1,
+        ekubo_swap_event=ekubo_evt,
+        univ4_swap_event=univ4_evt,
+        wsteth_transfer_event=transfer_evt,
+    )
+    assert execution["venue"] == "wsteth_two_hop"
+    assert execution["path"] == "executeAtomicBurnWstethTwoHop"
+    assert execution["wsteth_amount_unit"] == "wstETH_wei"
+    assert execution["ekubo_eth_owed_wei"] == str(eth_owed)
+    assert execution["eth_owed_wei"] == str(eth_owed)
+    assert execution["ekubo_wsteth_out_wei"] == str(wsteth_amt)
+    assert execution["wsteth_transfer_wei"] == str(wsteth_amt)
+    assert execution["univ4_wsteth_in_wei"] == str(wsteth_amt)
+    assert execution["univ4_reth_swapped_wei"] == str(reth_out)
+    assert execution["wsteth_transfer_event_verified"] is True
+    assert execution["wsteth_conservation_verified"] is True
+    assert execution["single_burn_verified"] is True
+    assert execution["zero_inventory_start"] is True
+    assert execution["zero_reth_residual"] is True
+    assert execution["zero_wsteth_residual"] is True
+    assert execution["zero_wei_residual"] is True
+    assert execution["positive_net_eth_profit"] is True
+
+    report = assemble_atomic_replay_report(
+        venue="wsteth_two_hop",
+        anvil_backend="local",
+        hardfork="osaka",
+        fork_url="https://eth.drpc.org",
+        fork_block_number=26_701_700,
+        fork_block_hash="0x" + "22" * 32,
+        fork_block_timestamp=1_760_000_000,
+        fork_base_fee_wei=base_fee,
+        ekubo_core_address=EKUBO_CORE_ADDRESS,
+        ekubo_code_sha256="aa" * 32,
+        reth_address=ROCKET_TOKEN_RETH_ADDRESS,
+        reth_code_sha256="bb" * 32,
+        univ4_pool_manager_address=UNIV4_POOL_MANAGER_ADDRESS,
+        univ4_code_sha256="cc" * 32,
+        wsteth_address=WSTETH_ADDRESS,
+        wsteth_code_sha256="dd" * 32,
+        executor_address=executor_addr,
+        minipools=(),
+        pool_config_hex="0x0000000000000000000000000000000000000000000346dc5d63886680000064",
+        ekubo_pool_id=EKUBO_ETH_WSTETH_POOL_ID,
+        sqrt_ratio_limit=0x400065A8177FAE27,
+        skip_ahead=0,
+        univ4_fee=100,
+        univ4_tick_spacing=1,
+        univ4_pool_id=UNIV4_WSTETH_RETH_POOL_ID,
+        twohop_reth_out_wei=reth_out,
+        twohop_max_eth_owed_wei=2 * 10**18,
+        min_reth_out_wei=1,
+        bribe_wei=bribe,
+        min_net_eth_wei=1,
+        competitor_gas=455_000,
+        execution=execution,
+        retrieved_at="2026-12-26T14:00:00+00:00",
+    )
+    assert report["venue"] == "wsteth_two_hop"
+    assert report["execution_eligible"] is False
+    assert report["release_permitted"] is False
+    assert report["fork_provenance"]["wsteth_address"] == WSTETH_ADDRESS.lower()
+    assert report["replay_inputs"]["ekubo_pool_id"] == EKUBO_ETH_WSTETH_POOL_ID
+    assert report["replay_inputs"]["univ4_pool_id"] == UNIV4_WSTETH_RETH_POOL_ID
+    assert report["comparison"]["invariants_passed"] is True
+    assert report["comparison"]["matches_or_beats_competitor"] is True
+    _assert_no_floats(report)
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    assert report["report_sha256"] == sha256_hex(canonical_json(body))
+
+    # 1-wei wstETH conservation mismatch fails closed.
+    bad_transfer = {**transfer_evt, "amount_wei": wsteth_amt - 1}
+    mismatch_exec = compute_atomic_execution_accounting(
+        venue="wsteth_two_hop",
+        tx_hash="0x" + "df" * 32,
+        status=1,
+        gas_used=gas_used,
+        effective_gas_price_wei=base_fee,
+        block_base_fee_wei=base_fee,
+        competitor_gas=455_000,
+        bribe_wei=bribe,
+        executor_reth_before_wei=0,
+        executor_reth_after_wei=0,
+        executor_eth_before_wei=0,
+        executor_eth_after_wei=net_profit,
+        executor_wsteth_before_wei=0,
+        executor_wsteth_after_wei=0,
+        operator_eth_before_wei=op_start,
+        operator_eth_after_wei=op_start - (gas_used * base_fee),
+        coinbase_eth_before_wei=cb_start,
+        coinbase_eth_after_wei=cb_start + bribe,
+        tokens_burned_event=burn_evt,
+        tokens_burned_event_count=1,
+        ekubo_swap_event=ekubo_evt,
+        univ4_swap_event=univ4_evt,
+        wsteth_transfer_event=bad_transfer,
+    )
+    assert mismatch_exec["wsteth_conservation_verified"] is False
+    assert mismatch_exec["zero_wei_residual"] is False
+
+    # Non-zero wstETH residual on executor fails closed.
+    residual_exec = compute_atomic_execution_accounting(
+        venue="wsteth_two_hop",
+        tx_hash="0x" + "e0" * 32,
+        status=1,
+        gas_used=gas_used,
+        effective_gas_price_wei=base_fee,
+        block_base_fee_wei=base_fee,
+        competitor_gas=455_000,
+        bribe_wei=bribe,
+        executor_reth_before_wei=0,
+        executor_reth_after_wei=0,
+        executor_eth_before_wei=0,
+        executor_eth_after_wei=net_profit,
+        executor_wsteth_before_wei=0,
+        executor_wsteth_after_wei=1,
+        operator_eth_before_wei=op_start,
+        operator_eth_after_wei=op_start - (gas_used * base_fee),
+        coinbase_eth_before_wei=cb_start,
+        coinbase_eth_after_wei=cb_start + bribe,
+        tokens_burned_event=burn_evt,
+        tokens_burned_event_count=1,
+        ekubo_swap_event=ekubo_evt,
+        univ4_swap_event=univ4_evt,
+        wsteth_transfer_event=transfer_evt,
+    )
+    assert residual_exec["zero_wsteth_residual"] is False
+    assert residual_exec["zero_wei_residual"] is False
+
+
+@pytest.mark.skipif(
+    not _has_local_anvil_and_artifacts(),
+    reason="requires local `anvil` binary and compiled Foundry artifacts",
+)
+def test_run_atomic_fork_replay_on_w3_offline_local_cancun_anvil_wsteth_two_hop_e2e() -> None:
+    """Exercise zero-inventory ETH->wstETH->rETH 2-hop burn offline on Cancun Anvil."""
+    port = _find_free_port()
+    rpc_url = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [
+            "anvil",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--hardfork",
+            "cancun",
+            "--chain-id",
+            "1",
+            "--silent",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 5}))
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not w3.is_connected():
+            time.sleep(0.05)
+        assert w3.is_connected()
+
+        deployer = Account.create()
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [deployer.address, hex(500 * 10**18)]
+        )
+
+        def _deploy(rel: str, *ctor_args: Any) -> Any:
+            data = json.loads((Path("contracts/out") / rel).read_text(encoding="utf-8"))
+            factory = w3.eth.contract(abi=data["abi"], bytecode=data["bytecode"]["object"])
+            tx = factory.constructor(*ctor_args).build_transaction(
+                {
+                    "chainId": 1,
+                    "nonce": w3.eth.get_transaction_count(deployer.address),
+                    "gas": 8_000_000,
+                    "gasPrice": w3.eth.gas_price or 1_000_000_000,
+                }
+            )
+            signed = deployer.sign_transaction(tx)
+            rcpt = w3.eth.wait_for_transaction_receipt(
+                w3.eth.send_raw_transaction(signed.raw_transaction), timeout=15
+            )
+            assert rcpt["status"] == 1
+            return w3.eth.contract(address=rcpt["contractAddress"], abi=data["abi"])
+
+        def _send(fn_call: Any, *, value: int = 0) -> None:
+            tx = fn_call.build_transaction(
+                {
+                    "chainId": 1,
+                    "nonce": w3.eth.get_transaction_count(deployer.address),
+                    "gas": 3_000_000,
+                    "gasPrice": w3.eth.gas_price or 1_000_000_000,
+                    "value": value,
+                }
+            )
+            signed = deployer.sign_transaction(tx)
+            rcpt = w3.eth.wait_for_transaction_receipt(
+                w3.eth.send_raw_transaction(signed.raw_transaction), timeout=15
+            )
+            assert rcpt["status"] == 1
+
+        # Etch MockAtomicRocketTokenRETH and MockWstETH onto canonical Ethereum Mainnet
+        # addresses so pool IDs match `0xb89fdd4f...31a1` and `0xf24af07c...4f4d` bit-for-bit!
+        reth_impl = _deploy(
+            "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketTokenRETH.json",
+            1_178_000_000_000_000_000,
+        )
+        wsteth_impl = _deploy("OasisAtomicRethBurnExecutor.t.sol/MockWstETH.json")
+
+        reth_cs = Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS)
+        wsteth_cs = Web3.to_checksum_address(WSTETH_ADDRESS)
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setCode"),
+            [reth_cs, "0x" + bytes(w3.eth.get_code(reth_impl.address)).hex()],
+        )
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setCode"),
+            [wsteth_cs, "0x" + bytes(w3.eth.get_code(wsteth_impl.address)).hex()],
+        )
+        mock_reth = w3.eth.contract(address=reth_cs, abi=reth_impl.abi)
+        mock_wsteth = w3.eth.contract(address=wsteth_cs, abi=wsteth_impl.abi)
+        _send(mock_reth.functions.setExchangeRateWad(1_178_000_000_000_000_000))
+
+        mock_ekubo = _deploy(
+            "OasisAtomicRethBurnExecutor.t.sol/MockEkuboCore.json",
+            reth_cs,
+            1_160_000_000_000_000_000,
+        )
+        _send(mock_ekubo.functions.setTwoHopToken(wsteth_cs, 1_220_000_000_000_000_000))
+        mock_mp = _deploy(
+            "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketMinipool.json",
+            reth_cs,
+        )
+        v4_manager = _deploy("PoolManager.sol/PoolManager.json", deployer.address)
+        v4_helper = _deploy(
+            "OasisAtomicRethBurnExecutor.t.sol/TestV4LiquidityHelper.json",
+            v4_manager.address,
+            reth_cs,
+        )
+
+        # Initialize real canonical UniV4 wstETH/rETH pool (fee=100, tickSpacing=1, hooks=0x0).
+        twohop_pool_key = (
+            wsteth_cs,
+            reth_cs,
+            100,
+            1,
+            "0x0000000000000000000000000000000000000000",
+        )
+        _send(
+            v4_manager.functions.initialize(
+                twohop_pool_key,
+                81_251_299_587_635_446_393_474_000_000,
+            )
+        )
+        _send(mock_wsteth.functions.mint(v4_helper.address, 400 * 10**18))
+        _send(mock_reth.functions.mint(v4_helper.address, 400 * 10**18))
+        _send(mock_wsteth.functions.mint(mock_ekubo.address, 200 * 10**18))
+        _send(
+            v4_helper.functions.addLiquidity(
+                twohop_pool_key,
+                (0, 1000, 5_000 * 10**18, b"\x00" * 32),
+            )
+        )
+        w3.provider.make_request(RPCEndpoint("anvil_setBalance"), [reth_cs, hex(100 * 10**18)])
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [mock_mp.address, hex(5 * 10**18)]
+        )
+        _send(mock_mp.functions.setRewardBalance(10**16))
+
+        report = run_atomic_fork_replay_on_w3(
+            w3,
+            venue="wsteth_two_hop",
+            anvil_backend="local",
+            hardfork="cancun",
+            fork_url=rpc_url,
+            reth_address=reth_cs,
+            ekubo_core_address=mock_ekubo.address,
+            univ4_pool_manager_address=v4_manager.address,
+            wsteth_address=wsteth_cs,
+            minipools=(mock_mp.address.lower(),),
+            twohop_reth_out_wei=1_000_000_000_000_000_000,
+            twohop_max_eth_owed_wei=2_000_000_000_000_000_000,
+            bribe_wei=100_000_000_000_000,
+            competitor_gas=455_000,
+        )
+        assert report["schema"] == "oasis.atomic-reth-burn-fork-replay.v1"
+        assert report["venue"] == "wsteth_two_hop"
+        assert report["execution_eligible"] is False
+        assert report["release_permitted"] is False
+        assert report["real_state_only"] is True
+        ex = report["execution"]
+        assert ex["path"] == "executeAtomicBurnWstethTwoHop"
+        assert ex["status"] == 1
+        assert ex["tokens_burned_event_count"] == 1
+        assert ex["single_burn_verified"] is True
+        assert ex["ekubo_swap_event_verified"] is True
+        assert ex["ekubo_pool_id"] == EKUBO_ETH_WSTETH_POOL_ID
+        assert ex["univ4_swap_event_verified"] is True
+        assert ex["univ4_pool_id"] == UNIV4_WSTETH_RETH_POOL_ID
+        assert ex["wsteth_transfer_event_verified"] is True
+        assert ex["wsteth_transfer_from"] == mock_ekubo.address.lower()
+        assert ex["wsteth_transfer_to"] == v4_manager.address.lower()
+        assert ex["wsteth_conservation_verified"] is True
+        assert ex["ekubo_wsteth_out_wei"] == ex["wsteth_transfer_wei"] == ex["univ4_wsteth_in_wei"]
+        assert ex["reth_burned_wei"] == "1000000000000000000"
+        assert ex["univ4_reth_swapped_wei"] == "1000000000000000000"
+        assert ex["eth_owed_wei"] == ex["ekubo_eth_owed_wei"]
+        assert ex["zero_inventory_start"] is True
+        assert ex["zero_reth_residual"] is True
+        assert ex["zero_wsteth_residual"] is True
+        assert ex["zero_wei_residual"] is True
+        assert ex["positive_net_eth_profit"] is True
         assert report["comparison"]["invariants_passed"] is True
         _assert_no_floats(report)
     finally:
