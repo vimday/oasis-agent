@@ -143,6 +143,17 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
 
+# Preserve the file entry point when launched from outside the repository.
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts import collect_reth_burn_panel as panel_codec
+from scripts.reth_forward_receipts import (
+    _receipt_range,
+    build_forward_panel,
+    ordered_forward_transactions,
+)
+
 CHAIN_ID: Final[int] = 1
 DEFAULT_RPC_URL: Final[str] = "https://eth.drpc.org"
 SOURCE_ALIAS: Final[str] = "drpc"
@@ -861,6 +872,8 @@ class _ShadowRpc:
         http_post: HttpPost,
         clock: Callable[[], int],
         sleep: Callable[[float], None],
+        *,
+        capture_burn_receipts: bool = False,
     ) -> None:
         self.root = root
         self.url = url
@@ -868,6 +881,11 @@ class _ShadowRpc:
         self.http_post = http_post
         self.clock = clock
         self.sleep = sleep
+        self.allowed_methods = (
+            ALLOWED_METHODS | {"eth_getTransactionReceipt"}
+            if capture_burn_receipts
+            else ALLOWED_METHODS
+        )
         self.count = 0
         self.evidence: list[dict[str, Any]] = []
 
@@ -879,7 +897,7 @@ class _ShadowRpc:
         return self.policies[0].max_requests - self.used()
 
     def call(self, stage: str, method: str, params: list[object]) -> object:
-        if method not in ALLOWED_METHODS or _METHOD_SAFE_RE.fullmatch(method) is None:
+        if method not in self.allowed_methods or _METHOD_SAFE_RE.fullmatch(method) is None:
             raise ShadowMonitorFault(stage, "MethodNotAllowed", method)
         try:
             while True:
@@ -932,7 +950,7 @@ class _ShadowRpc:
             raise ShadowMonitorFault(stage, "MalformedResponse", str(exc)) from exc
         if not isinstance(envelope, dict) or envelope.get("jsonrpc") != "2.0":
             raise ShadowMonitorFault(stage, "MalformedResponse", "not a JSON-RPC 2.0 object")
-        if envelope.get("id") != call_id:
+        if type(envelope.get("id")) is not int or envelope["id"] != call_id:
             raise ShadowMonitorFault(stage, "MalformedResponse", "JSON-RPC id mismatch")
         if "error" in envelope:
             error = envelope["error"]
@@ -941,6 +959,56 @@ class _ShadowRpc:
         if "result" not in envelope:
             raise ShadowMonitorFault(stage, "MalformedResponse", "missing result")
         return envelope["result"]
+
+
+def _capture_burn_receipts(
+    rpc: _ShadowRpc,
+    header: Mapping[str, Any],
+    header_raw: Mapping[str, Any],
+    logs: list[dict[str, Any]],
+    now: Callable[[], datetime],
+) -> None:
+    """Fetch in first-log order, checking each receipt before the next request."""
+    number = header["block_number"]
+    stage = f"burn_receipts:{number}"
+    headers = {number: header_raw}
+    hashes = {number: header["block_hash"]}
+    fees = {number: header["base_fee_wei"]}
+    receipts: dict[str, dict[str, Any]] = {}
+    try:
+        groups = ordered_forward_transactions(headers=headers, logs=logs)
+        if rpc.remaining() < len(groups):
+            raise ShadowMonitorFault(stage, "BudgetRefused", "insufficient budget for all receipts")
+        previous_index = previous_end = -1
+        for tx_hash, burns in groups.items():
+            if (rpc.root / STOP_FILE_NAME).exists():
+                raise ShadowMonitorFault(
+                    stage, "StopRequested", "stopped before receipt collection"
+                )
+            raw = rpc.call(stage, "eth_getTransactionReceipt", [tx_hash])
+            if not isinstance(raw, dict):
+                _malformed("missing receipt result")
+            receipts[tx_hash] = raw
+            # The last receipt goes directly to the complete block check below.
+            if len(receipts) < len(groups):
+                index = burns[0]["tx_index"]
+                panel_codec._parse_receipt(raw, tx_hash, number, hashes, fees)
+                start, end = _receipt_range(raw, tx_hash, index, burns)
+                if previous_index >= 0 and (
+                    start <= previous_end
+                    or (index == previous_index + 1 and start != previous_end + 1)
+                ):
+                    _malformed("conflicting receipt log ranges")
+                previous_index, previous_end = index, end
+        build_forward_panel(
+            source=rpc.url,
+            retrieved_at=now().astimezone(UTC).isoformat(),
+            headers=headers,
+            logs=logs,
+            receipts=receipts,
+        )
+    except (TypeError, ValueError) as exc:
+        raise ShadowMonitorFault(stage, "MalformedResponse", str(exc)) from exc
 
 
 def _utc_now() -> datetime:
@@ -1052,6 +1120,7 @@ def run_live_shadow(
     v4_orientation: str = "eth_reth",
     capture_direct_quotes: bool = False,
     direct_quote_sizes_wei: tuple[int, ...] | None = None,
+    capture_burn_receipts: bool = False,
     use_lower_bound: bool = True,
     bribe_traces_path: Path | None = None,
     bribe_quantile: str = "p50",
@@ -1130,6 +1199,12 @@ def run_live_shadow(
         if not capture_direct_quotes:
             raise ValueError("direct_quote_sizes_wei requires capture_direct_quotes")
         direct_plan = ladder_plan(probe_size_reth_wei, direct_quote_sizes_wei)
+    if not isinstance(capture_burn_receipts, bool):
+        raise TypeError("capture_burn_receipts must be a bool")
+    if capture_burn_receipts and direct_plan is None:
+        raise ValueError(
+            "capture_burn_receipts requires direct_quote_sizes_wei and capture_direct_quotes"
+        )
     if rust_bridge is not None and not callable(getattr(rust_bridge, "evaluate_reth_burn", None)):
         raise TypeError("rust_bridge must provide a callable evaluate_reth_burn method")
     if rust_split_bridge is not None and not callable(
@@ -1247,6 +1322,9 @@ def run_live_shadow(
     polls_made = 0
     last_block_number: int | None = None
     last_block_hash: str | None = None
+    last_header: dict[str, Any] | None = None
+    seen_block_hashes: set[str] = set()
+    seen_transactions: set[str] = set()
     last_anchor_ticks: dict[str, int] = {}
     last_ekubo_tick: int | None = None
     bitmap_cache = BitmapTickCache()
@@ -1289,6 +1367,7 @@ def run_live_shadow(
                     "v4_orientation": v4_orientation,
                     **({"capture_direct_quotes": True} if capture_direct_quotes else {}),
                     **({"direct_quote_plan": direct_plan} if direct_plan is not None else {}),
+                    **({"capture_burn_receipts": True} if capture_burn_receipts else {}),
                     "use_lower_bound": use_lower_bound,
                     "gas_profile_source": gas_profile_source,
                     "atomic_gas": gas_profile.atomic_gas,
@@ -1383,7 +1462,15 @@ def run_live_shadow(
             poster = make_http_post(client)
         else:
             poster = http_post
-        rpc = _ShadowRpc(out_dir, rpc_url, budget_policy, poster, clock, effective_sleep)
+        rpc = _ShadowRpc(
+            out_dir,
+            rpc_url,
+            budget_policy,
+            poster,
+            clock,
+            effective_sleep,
+            capture_burn_receipts=capture_burn_receipts,
+        )
 
         try:
             chain_raw = rpc.call("chain_id", "eth_chainId", [])
@@ -1399,6 +1486,8 @@ def run_live_shadow(
                     stop_reason = "stop_file"
                     break
                 if rpc.remaining() < 1:
+                    if capture_burn_receipts:
+                        raise ShadowMonitorFault("poll_head", "BudgetRefused", "budget exhausted")
                     stop_reason = "budget_exhausted"
                     break
 
@@ -1407,7 +1496,16 @@ def run_live_shadow(
                 header_evidence_id = rpc.count
                 try:
                     header = decode_block_header(header_raw)
-                except MalformedResponse as exc:
+                    if capture_burn_receipts:
+                        if not isinstance(header_raw, dict):
+                            _malformed("missing block header")
+                        ordered_forward_transactions(
+                            headers={header["block_number"]: header_raw}, logs=[]
+                        )
+                        header["transactions"] = tuple(
+                            tx.lower() for tx in header_raw["transactions"]
+                        )
+                except (TypeError, ValueError) as exc:
                     raise ShadowMonitorFault("poll_head", "MalformedResponse", str(exc)) from exc
 
                 block_number: int = header["block_number"]
@@ -1422,21 +1520,47 @@ def run_live_shadow(
                             f"head regressed {block_number} < {last_block_number}",
                         )
                     if block_number == last_block_number:
-                        if block_hash != last_block_hash:
+                        if block_hash != last_block_hash or (
+                            capture_burn_receipts and header != last_header
+                        ):
                             raise ShadowMonitorFault(
                                 "poll_head",
                                 "ReorgDetected",
-                                f"block {block_number} hash changed",
+                                f"block {block_number} hash changed"
+                                if block_hash != last_block_hash
+                                else f"block {block_number} header changed",
                             )
                         if poll_interval_s > 0:
                             effective_sleep(poll_interval_s)
                         continue
+                    if capture_burn_receipts and block_number != last_block_number + 1:
+                        raise ShadowMonitorFault(
+                            "poll_head", "BlockGap", "nonconsecutive receipt window"
+                        )
+                    if last_header is not None and header["timestamp"] <= last_header["timestamp"]:
+                        raise ShadowMonitorFault(
+                            "poll_head", "StaleHead", "nonincreasing timestamp"
+                        )
                     if block_number == last_block_number + 1 and parent_hash != last_block_hash:
                         raise ShadowMonitorFault(
                             "poll_head",
                             "ReorgDetected",
                             f"block {block_number} parentHash != previous head hash",
                         )
+
+                if capture_burn_receipts:
+                    # Identical head polls have already been skipped. A new height must
+                    # not reuse any earlier block (including the first parent) or tx.
+                    if last_header is None:
+                        seen_block_hashes.add(parent_hash)
+                    if block_hash in seen_block_hashes or not seen_transactions.isdisjoint(
+                        header["transactions"]
+                    ):
+                        raise ShadowMonitorFault(
+                            "poll_head", "ReorgDetected", "repeated block or transaction hash"
+                        )
+                    seen_block_hashes.add(block_hash)
+                    seen_transactions.update(header["transactions"])
 
                 scheduled_bitmap_reason: str | None = (
                     bitmap_cache.scheduled_refresh_reason(
@@ -1449,11 +1573,17 @@ def run_live_shadow(
                     2 + BITMAP_REFRESH_RPC_CALLS if scheduled_bitmap_reason is not None else 2
                 )
                 if rpc.remaining() < min_block_calls:
+                    if capture_burn_receipts:
+                        raise ShadowMonitorFault(
+                            "poll_head", "BudgetRefused", "insufficient block read budget"
+                        )
                     stop_reason = "budget_exhausted_before_block_reads"
                     break
 
                 last_block_number = block_number
                 last_block_hash = block_hash
+                if capture_burn_receipts:
+                    last_header = header
 
                 pricing_block = (
                     block_number - 1
@@ -1689,8 +1819,11 @@ def run_live_shadow(
                     "eth_getLogs",
                     [
                         {
-                            "fromBlock": hex(block_number),
-                            "toBlock": hex(block_number),
+                            **(
+                                {"blockHash": block_hash}
+                                if capture_burn_receipts
+                                else {"fromBlock": hex(block_number), "toBlock": hex(block_number)}
+                            ),
                             "address": RETH_TOKEN,
                             "topics": [TOKENS_BURNED_TOPIC0],
                         }
@@ -1701,6 +1834,10 @@ def run_live_shadow(
                 if direct_capture is not None:
                     direct_capture["logs_evidence_id"] = rpc.count
                 try:
+                    if capture_burn_receipts:
+                        if not all(isinstance(entry, dict) for entry in logs_raw):
+                            _malformed("log must be an object")
+                        logs_raw.sort(key=lambda entry: _qty(entry.get("logIndex"), "log.logIndex"))
                     observed_burns = tuple(
                         decode_tokens_burned_log(
                             entry,
@@ -1711,6 +1848,10 @@ def run_live_shadow(
                     )
                 except MalformedResponse as exc:
                     raise ShadowMonitorFault(stage_logs, "MalformedResponse", str(exc)) from exc
+                if capture_burn_receipts and logs_raw:
+                    _capture_burn_receipts(
+                        rpc, header, cast(dict[str, Any], header_raw), logs_raw, now
+                    )
 
                 observation = BlockObservation(
                     block_number=block_number,
@@ -1846,6 +1987,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "rETH output amounts in integer wei. The probe is included (32 sizes total "
             "maximum). Retain the plan and per-block quotes before reading logs. "
             "Use short windows to keep the replay report within 64 MiB."
+        ),
+    )
+    parser.add_argument(
+        "--capture-burn-receipts",
+        action="store_true",
+        help=(
+            "with --capture-direct-quotes and --direct-quote-sizes-wei, require consecutive "
+            "heads, query logs by block hash and reserve one additional RPC per distinct burn "
+            "transaction on the same ledger. Stops on gaps, missing receipts or budget shortfall."
         ),
     )
     parser.add_argument(
@@ -2027,6 +2177,7 @@ def main(
             v4_orientation=args.v4_orientation,
             capture_direct_quotes=args.capture_direct_quotes,
             direct_quote_sizes_wei=args.direct_quote_sizes_wei,
+            capture_burn_receipts=args.capture_burn_receipts,
             use_lower_bound=not args.use_point_win_prob,
             bribe_traces_path=args.bribe_traces,
             bribe_quantile=args.bribe_quantile,

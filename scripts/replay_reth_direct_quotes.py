@@ -6,8 +6,8 @@ between two valid levels and a post-hoc reprice are separate diagnostic cohorts.
 
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
@@ -37,6 +37,7 @@ from oasis_agent.fastpath.reth_shadow_monitor import SHADOW_REPORT_SCHEMA, build
 from oasis_agent.models.common import canonical_json, sha256_hex
 from scripts import run_reth_burn_live_shadow as shadow
 from scripts.collect_reth_burn_panel import decode_tokens_burned_log
+from scripts.reth_forward_receipts import ordered_forward_transactions
 
 THRESHOLD_BPS = 5
 POOL_IDS = (EKUBO_ETH_RETH_POOL_ID, *(pid for _, pid in shadow.UNIV4_POOLS))
@@ -84,6 +85,19 @@ class Frame:
     ladder: dict[str, Any] | None
     state_id: int
     burns: dict[tuple[str, int], dict[str, Any]]
+    report_hash: str
+    header_digests: dict[str, str]
+    state_digests: dict[str, str]
+
+
+@dataclass
+class SynchronousReceipts:
+    """Raw results from the same ordered RPC stream, before receipt validation."""
+
+    headers: dict[int, dict[str, Any]] = field(default_factory=dict)
+    logs: list[dict[str, Any]] = field(default_factory=list)
+    receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    evidence_ids: dict[str, int] = field(default_factory=dict)
 
 
 class _Evidence:
@@ -224,7 +238,16 @@ class _Evidence:
     def digest_pair(self, ident: int) -> dict[str, str]:
         return {key: self.entries[ident - 1][key] for key in ("request_sha256", "response_sha256")}
 
-    def frames(self, panel_headers: Mapping[int, Mapping[str, Any]]) -> Iterator[Frame]:
+    def frames(
+        self,
+        panel_headers: Mapping[int, Mapping[str, Any]],
+        *,
+        synchronous: SynchronousReceipts | None = None,
+    ) -> Iterator[Frame]:
+        if self.config.get("capture_burn_receipts", False) is not (synchronous is not None):
+            raise ValueError("receipt capture mode mismatch, use the matching offline replay")
+        if synchronous is not None and (not self.plan_pinned or self.plan is None):
+            raise ValueError("synchronous receipts require a pinned quote ladder")
         if self.take("eth_chainId", []) != "0x1":
             raise ValueError("shadow chain mismatch")
         blocks = self.report["blocks"]
@@ -255,6 +278,8 @@ class _Evidence:
                 polls += 1
                 header = shadow.decode_block_header(raw)
                 number, block_hash = header["block_number"], header["block_hash"]
+                if synchronous is not None:
+                    ordered_forward_transactions(headers={number: raw}, logs=[])
                 if not isinstance(raw.get("transactions"), list):
                     raise ValueError("missing transaction positions")
                 txs = tuple(shadow._hash32(tx, "header transaction") for tx in raw["transactions"])
@@ -359,14 +384,18 @@ class _Evidence:
                 or (prior and instant <= prior.quoted_at_ms)
             ):
                 raise ValueError("inconsistent shadow quote clock")
+            block_filter = (
+                {"blockHash": block_hash}
+                if synchronous is not None
+                else {"fromBlock": hex(number), "toBlock": hex(number)}
+            )
             logs = self.take(
                 "eth_getLogs",
                 [
                     {
                         "address": RETH_TOKEN,
                         "topics": [TOKENS_BURNED_TOPIC0],
-                        "fromBlock": hex(number),
-                        "toBlock": hex(number),
+                        **block_filter,
                     }
                 ],
             )
@@ -387,6 +416,19 @@ class _Evidence:
                     raise ValueError("shadow event conflicts with its header")
                 indices.add(b["log_index"])
                 burns[b["tx_hash"], b["log_index"]] = b
+            state_id = self.index - 1
+            if synchronous is not None:
+                synchronous.headers[number] = raw
+                synchronous.logs.extend(
+                    sorted(logs, key=lambda log: shadow._qty(log["logIndex"], "log index"))
+                )
+                tx_order = dict.fromkeys(tx for tx, _ in sorted(burns, key=lambda k: k[1]))
+                for tx in tx_order:
+                    receipt = self.take("eth_getTransactionReceipt", [tx])
+                    if not isinstance(receipt, dict) or tx in synchronous.receipts:
+                        raise ValueError("missing or repeated synchronous receipt")
+                    synchronous.receipts[tx] = receipt
+                    synchronous.evidence_ids[tx] = self.index
             prior = Frame(
                 number,
                 block_hash,
@@ -398,8 +440,11 @@ class _Evidence:
                 pools,
                 {q["pool_id"]: q for q in quotes},
                 ladder,
-                self.index - 1,
+                state_id,
                 burns,
+                self.report["report_sha256"],
+                self.digest_pair(state_id - 1),
+                self.digest_pair(state_id),
             )
             yield prior
         if self.plan is not None:
@@ -554,11 +599,13 @@ def _match_row(
         quoted_at_ms=prior.quoted_at_ms,
         state_evidence_id=prior.state_id,
         parent_header_evidence_id=prior.state_id - 1,
-        parent_header=evidence.digest_pair(prior.state_id - 1),
-        state=evidence.digest_pair(prior.state_id),
+        parent_header=prior.header_digests,
+        state=prior.state_digests,
         child_timestamp=frame.timestamp,
         predeclared_reth_out_wei=str(prior.size),
     )
+    if evidence.config.get("capture_burn_receipts") is True:
+        row["quote_shadow_report_sha256"] = prior.report_hash
     if prior.quoted_at_ms >= frame.timestamp * 1000:
         return {**row, "status": "late_quote"}, None
     pid = fill["fill_pool_id_or_address"]
@@ -696,13 +743,15 @@ def _compare(
     panel: BurnPanel,
     fills: Sequence[Mapping[str, Any]],
     receipts: Mapping[str, Mapping[str, Any]],
-    panel_headers: Mapping[int, Mapping[str, Any]],
+    frames: Iterable[Frame],
+    *,
+    preceding: Frame | None = None,
 ) -> dict[str, Any]:
     by_block: dict[int, list[BurnRecord]] = defaultdict(list)
     for b in panel.burns:
         by_block[b.block_number].append(b)
     by_tx = {f["tx_hash"]: f for f in fills}
-    prior = None
+    prior = preceding
     checked = 0
     seen: set[str] = set()
     rows = []
@@ -713,9 +762,15 @@ def _compare(
     first = None
     uncovered = 0
     outside_txs: set[str] = set()
-    for frame in evidence.frames(panel_headers):
+    for frame in frames:
         if first is None:
             first = frame.number
+            if prior is not None and (
+                prior.number + 1 != first
+                or frame.parent_hash != prior.block_hash
+                or frame.timestamp <= prior.timestamp
+            ):
+                raise ValueError("conflicting parent across forward windows")
         if panel.from_block <= frame.number <= panel.to_block:
             overlaps += 1
             burns = by_block.get(frame.number, [])
@@ -838,9 +893,8 @@ def validate_direct_quotes(
             "exact_receipts_by_pool": counts,
         }
     try:
-        result = _compare(
-            _Evidence(path, expected_plan_sha256), panel, fills, receipts, panel_headers
-        )
+        evidence = _Evidence(path, expected_plan_sha256)
+        result = _compare(evidence, panel, fills, receipts, evidence.frames(panel_headers))
     except (
         IndexError,
         KeyError,

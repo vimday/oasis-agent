@@ -1082,6 +1082,7 @@ class FakeLiveNode:
         *,
         heads: list[dict[str, Any]],
         logs_by_block: dict[int, list[dict[str, Any]]] | None = None,
+        receipts_by_tx: dict[str, dict[str, Any]] | None = None,
         multicall_over: dict[int, dict[str, Any]] | None = None,
         tick_liquidity_by_venue: dict[str, dict[int, tuple[int, int]]] | None = None,
         tick_liquidity_by_block: dict[int, dict[str, dict[int, tuple[int, int]]]] | None = None,
@@ -1095,6 +1096,7 @@ class FakeLiveNode:
         self.heads = list(heads)
         self.head_idx = 0
         self.logs_by_block = logs_by_block or {}
+        self.receipts_by_tx = receipts_by_tx or {}
         self.multicall_over = multicall_over or {}
         self.tick_liquidity_by_venue = tick_liquidity_by_venue
         self.tick_liquidity_by_block = tick_liquidity_by_block
@@ -1283,9 +1285,23 @@ class FakeLiveNode:
                     )
             result = _encode_aggregate3_return(items)
         elif method == "eth_getLogs":
-            block_num = int(params[0]["fromBlock"], 16)
-            assert int(params[0]["toBlock"], 16) == block_num
+            if "blockHash" in params[0]:
+                head = self.heads[min(self.head_idx, len(self.heads)) - 1]
+                assert params == [
+                    {
+                        "blockHash": head["hash"],
+                        "address": RETH_TOKEN,
+                        "topics": [TOKENS_BURNED_TOPIC0],
+                    }
+                ]
+                block_num = int(head["number"], 16)
+            else:
+                block_num = int(params[0]["fromBlock"], 16)
+                assert int(params[0]["toBlock"], 16) == block_num
             result = self.logs_by_block.get(block_num, [])
+        elif method == "eth_getTransactionReceipt":
+            assert len(params) == 1
+            result = self.receipts_by_tx.get(params[0])
         else:
             raise AssertionError(f"unexpected method: {method}")
 
@@ -1497,6 +1513,243 @@ def test_capture_direct_quotes_pins_each_observed_block_without_extra_calls(
     assert report["execution_eligible"] is report["release_permitted"] is False
 
 
+def test_capture_burn_receipts_requires_ladder_before_io(tmp_path: Path) -> None:
+    out = tmp_path / "shadow"
+    with pytest.raises(ValueError, match="capture_burn_receipts"):
+        run_live_shadow(
+            tmp_path / "no-panel",
+            out,
+            pricing_mode="block",
+            capture_direct_quotes=True,
+            capture_burn_receipts=True,
+        )
+    assert not out.exists()
+
+
+def _receipt_node(tmp_path: Path, *, max_requests: int = 10) -> FakeLiveNode:
+    number = 26_700_000
+    hashes = [_tx(21), _tx(12)]
+    logs = [
+        _raw_burn_log(
+            number, _bhash(number), TRACKED, SMALL_BURN, tx_n, tx_index=tx_index, log_index=i
+        )
+        for i, (tx_n, tx_index) in enumerate(((21, 0), (21, 0), (12, 1)))
+    ]
+    receipts = {
+        tx_hash: {
+            "transactionHash": tx_hash,
+            "transactionIndex": hex(index),
+            "blockNumber": hex(number),
+            "blockHash": _bhash(number),
+            "from": TRACKED,
+            "to": RETH_TOKEN,
+            "status": "0x1",
+            "gasUsed": hex(120_000),
+            "effectiveGasPrice": hex(FEE_LOW + 1),
+            "logs": [log.copy() for log in logs if log["transactionHash"] == tx_hash],
+        }
+        for index, tx_hash in enumerate(hashes)
+    }
+    head = _header(number, FEE_LOW) | {"transactions": hashes}
+    return FakeLiveNode(
+        tmp_path / "shadow",
+        heads=[head, head.copy(), _header(number + 1, FEE_LOW) | {"transactions": []}],
+        max_requests=max_requests,
+        logs_by_block={number: logs[::-1]},
+        receipts_by_tx=receipts,
+        multicall_over={n: _block_26694373_multicall_kwargs() for n in (number, number + 1)},
+    )
+
+
+def test_capture_burn_receipts_cli_hash_pins_logs_and_fetches_once_per_tx(tmp_path: Path) -> None:
+    node = _receipt_node(tmp_path)
+    exit_code = main(
+        [
+            "--panel",
+            str(_write_panel(tmp_path)),
+            "--out-dir",
+            str(node.out_dir),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "2",
+            "--max-requests",
+            "10",
+            "--min-interval-ms",
+            "0",
+            "--pricing-mode",
+            "block",
+            "--capture-direct-quotes",
+            "--direct-quote-sizes-wei",
+            "standard",
+            "--capture-burn-receipts",
+        ],
+        http_post=node,
+    )
+    report = json.loads((node.out_dir / REPORT_NAME).read_bytes())
+    assert report["fault"] is None
+    assert exit_code == 0
+    assert report["config"]["capture_burn_receipts"] is True
+    assert report["requests_used"] == len(node.calls) == 10
+    assert node.calls[4:6] == [
+        ("eth_getTransactionReceipt", [_tx(21)]),
+        ("eth_getTransactionReceipt", [_tx(12)]),
+    ]
+    assert [row["direct_quote_capture"]["logs_evidence_id"] for row in report["blocks"]] == [4, 10]
+    for entry, tx_hash in zip(report["evidence"][4:6], (_tx(21), _tx(12)), strict=True):
+        raw = (node.out_dir / entry["response_path"]).read_bytes()
+        assert json.loads(raw)["result"] == node.receipts_by_tx[tx_hash]
+        assert entry["response_sha256"] == sha256_hex(raw)
+    assert report["execution_eligible"] is report["release_permitted"] is False
+
+
+def _run_receipt_window(
+    tmp_path: Path, node: FakeLiveNode, *, max_blocks: int = 2
+) -> dict[str, Any]:
+    return run_live_shadow(
+        _write_panel(tmp_path),
+        node.out_dir,
+        rpc_url=RPC_URL,
+        pricing_mode="block",
+        capture_direct_quotes=True,
+        direct_quote_sizes_wei=(10**15, 10**17),
+        capture_burn_receipts=True,
+        max_blocks=max_blocks,
+        max_requests=node.policy[0].max_requests,
+        min_interval_ms=0,
+        http_post=node,
+        now=_fixed_now,
+        emit_line=lambda _: None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "calls", "error"),
+    [
+        ("duplicate_log", 4, "MalformedResponse"),
+        ("no_removed_flag", 4, "MalformedResponse"),
+        ("zero_burn", 4, "MalformedResponse"),
+        ("noncanonical_index", 4, "MalformedResponse"),
+        ("tx_position", 4, "MalformedResponse"),
+        ("budget", 4, "BudgetRefused"),
+        ("missing", 5, "MalformedResponse"),
+        ("wrong_block", 5, "MalformedResponse"),
+        ("wrong_tx", 5, "MalformedResponse"),
+        ("reverted", 5, "MalformedResponse"),
+        ("missing_log", 5, "MalformedResponse"),
+        ("changed_log", 5, "MalformedResponse"),
+        ("foreign_receipt_log", 5, "MalformedResponse"),
+        ("missing_to", 5, "MalformedResponse"),
+        ("stop", 5, "StopRequested"),
+        ("rate_limit", 6, "RateLimited"),
+    ],
+)
+def test_capture_burn_receipts_fails_closed_without_partial_block(
+    tmp_path: Path, case: str, calls: int, error: str
+) -> None:
+    node = _receipt_node(tmp_path, max_requests=5 if case == "budget" else 10)
+    receipt = node.receipts_by_tx[_tx(21)]
+    logs = node.logs_by_block[26_700_000]
+    if case == "duplicate_log":
+        logs.append(logs[0].copy())
+    elif case == "no_removed_flag":
+        del logs[0]["removed"]
+    elif case == "zero_burn":
+        logs[0]["data"] = "0x" + "00" * 32 + logs[0]["data"][66:]
+    elif case == "noncanonical_index":
+        logs[0]["logIndex"] = "0x02"
+    elif case == "tx_position":
+        logs[0]["transactionIndex"] = "0x0"
+    elif case == "missing":
+        del node.receipts_by_tx[_tx(21)]
+    elif case == "wrong_block":
+        receipt["blockHash"] = _bhash(26_700_001)
+    elif case == "wrong_tx":
+        receipt["transactionHash"] = _tx(12)
+    elif case == "reverted":
+        receipt["status"] = "0x0"
+    elif case == "missing_log":
+        receipt["logs"].pop()
+    elif case == "changed_log":
+        receipt["logs"][0]["data"] = "0x" + "00" * 96
+    elif case == "foreign_receipt_log":
+        receipt["logs"].append(
+            receipt["logs"][0] | {"transactionHash": _tx(99), "topics": [], "logIndex": "0x2"}
+        )
+    elif case == "missing_to":
+        del receipt["to"]
+    elif case == "stop":
+
+        def stop_after_first_receipt(call_id: int, _method: str, _params: list[Any]) -> None:
+            if call_id == 5:
+                (node.out_dir / STOP_FILE_NAME).touch()
+
+        node.on_call = stop_after_first_receipt
+    elif case == "rate_limit":
+        node.fail_on_call[6] = (429, b"too many requests")
+    report = _run_receipt_window(tmp_path, node)
+    assert report["fault"]["error_type"] == error
+    assert report["requests_used"] == len(node.calls) == len(report["evidence"]) == calls
+    assert report["blocks"] == []
+    assert (node.out_dir / "direct-quotes" / "003.json").is_file()
+    assert json.loads((node.out_dir / REPORT_NAME).read_bytes()) == report
+
+
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("gap", "BlockGap"),
+        ("parent", "ReorgDetected"),
+        ("head_change", "ReorgDetected"),
+        ("regressed_time", "StaleHead"),
+    ],
+)
+def test_capture_burn_receipts_stops_at_noncontiguous_header(
+    tmp_path: Path, case: str, error: str
+) -> None:
+    node = _receipt_node(tmp_path)
+    if case == "gap":
+        node.heads[1] = _header(26_700_002, FEE_LOW) | {"transactions": []}
+    elif case == "parent":
+        node.heads[1] = node.heads[2] | {"parentHash": _bhash(123)}
+    elif case == "head_change":
+        node.heads[1]["transactions"] = []
+    else:
+        node.heads[1] = node.heads[2] | {"timestamp": node.heads[0]["timestamp"]}
+    report = _run_receipt_window(tmp_path, node)
+    assert report["fault"]["error_type"] == error
+    assert report["requests_used"] == len(node.calls) == 7
+    assert node.calls[-1] == ("eth_getBlockByNumber", ["latest", False])
+    assert len(report["blocks"]) == 1
+
+
+@pytest.mark.parametrize("case", ["repeated_transaction", "repeated_block", "first_parent"])
+def test_capture_burn_receipts_rejects_nonadjacent_reuse_before_state(
+    tmp_path: Path, case: str
+) -> None:
+    node = _receipt_node(tmp_path, max_requests=12)
+    third = _header(26_700_002, FEE_LOW) | {"transactions": []}
+    if case == "repeated_transaction":
+        third["transactions"] = [_tx(21)]
+    else:
+        third["hash"] = node.heads[0]["hash" if case == "repeated_block" else "parentHash"]
+    node.heads = [node.heads[0], node.heads[2], third]
+    report = _run_receipt_window(tmp_path, node, max_blocks=3)
+    assert report["fault"]["error_type"] == "ReorgDetected"
+    assert report["requests_used"] == len(node.calls) == 10
+    assert node.calls[-1] == ("eth_getBlockByNumber", ["latest", False])
+    assert len(report["blocks"]) == 2
+
+
+def test_live_shadow_rejects_boolean_rpc_id_on_first_request(tmp_path: Path) -> None:
+    node = _receipt_node(tmp_path)
+    node.fail_on_call[1] = (200, canonical_json({"jsonrpc": "2.0", "id": True, "result": "0x1"}))
+    report = _run_receipt_window(tmp_path, node)
+    assert report["fault"]["error_type"] == "MalformedResponse"
+    assert report["requests_used"] == len(node.calls) == 1
+    assert report["blocks"] == []
+
+
 def test_direct_quote_sizes_require_capture_before_io(tmp_path: Path) -> None:
     out = tmp_path / "shadow"
     with pytest.raises(ValueError, match="capture_direct_quotes"):
@@ -1642,6 +1895,12 @@ def test_direct_quote_sizes_cli_persists_plan_and_quotes_before_logs(
     report = json.loads((out / REPORT_NAME).read_bytes())
     assert report["requests_used"] == len(node.calls) == 8
     assert report["execution_eligible"] is report["release_permitted"] is False
+    assert "capture_burn_receipts" not in report["config"]
+    assert all(
+        "fromBlock" in params[0] and "blockHash" not in params[0]
+        for method, params in node.calls
+        if method == "eth_getLogs"
+    )
     plan = report["config"]["direct_quote_plan"]
     assert saved["plan"] == plan_path.read_bytes() == canonical_json(plan)
     assert str(SMALL_BURN) in plan["sizes_wei"]
