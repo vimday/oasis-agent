@@ -113,12 +113,17 @@ CLI 契约（`scripts/run_deploy_checklist.py`）：
 
 ## 8. 服务器 API 契约
 
-通过 `GET /api/v1/meta` 获取当前 HTTP 路径、方法、用途、页面、响应标识与分页上限。
+通过 `GET /api/v1/meta` 获取当前全部 56 条 HTTP 路径、方法、用途、页面、响应标识与分页上限。
 具体参数见服务的 `/openapi.json`，跨页面的数据语义见[控制台读模型](CONSOLE_READ_MODEL.md)。
 路由处理器独立鉴权，页面映射只用于导航。
 
-- `read` 为本地只读查询，含运行记录与操作审计。`rpc_probe` 为链与池的外部探测。
-  两类 GET 都不要求操作令牌。外部探测可能消耗配额，使用前须确认当前范围和预算。
+- `read` 为本地只读查询，含运行记录、操作审计与六条机会雷达端点
+  （`/api/v1/radar/{summary,catalysts,engines,portfolio,capacity,reth-burn}`）。
+  `rpc_probe` 为链与池的外部探测。两类 GET 都不要求操作令牌。外部探测可能消耗配额，使用前须确认当前范围和预算。
+- `GET /api/v1/radar/reth-burn` 为只读、SHA-256 校验、失败关闭（异常返回 HTTP 503）的 rETH Burn
+  研究遥测接口，映射至 `research` 视图；`execution_eligible`、`release_permitted`、
+  `promotion_evaluated` 恒为 `false`，所有计数/wei/bps 字段均为严格整数。缺少 `reth_burn_research`
+  的旧版 v1/v2 雷达包返回 `available: false` 与空计数，不推断缺失指标。
 - `analysis` 只包含 `POST /api/v1/research/token-score` 与 `POST /api/v1/research/batch-score`，
   仅对传入数据做本地研究计算。
 - `operation` 包含观察任务、配置校验和审批等操作，需要有效的 Bearer 令牌。

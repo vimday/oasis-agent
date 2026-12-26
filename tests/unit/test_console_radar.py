@@ -1,4 +1,4 @@
-"""Drive the radar view with the exact JSON bytes returned by its five GET endpoints."""
+"""Drive the radar view with the exact JSON bytes returned by its six GET endpoints."""
 
 import json
 import shutil
@@ -135,6 +135,59 @@ def test_radar_view_uses_consistent_exact_responses_and_clears_failed_reads(tmp_
         "oos_telemetry": {"oos_trades_count": 17, "oos_lcb_net_edge_bps": -3},
         "headroom": {"deployable_notional_usd_micros": 0},
     }
+    report["reth_burn_research"] = {
+        "available": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "campaign": {
+            "available": True,
+            "dashboard_sha256": sha256_hex(b"reth-ui-dash"),
+            "from_block": 21_500_000,
+            "to_block": 21_549_999,
+            "block_span": 50_000,
+            "input_slices": 14,
+            "burns": 1581,
+            "receipts": 1581,
+            "requests_used": 412,
+            "phase1_gates_passed": 1,
+            "phase1_gates_total": 2,
+            "gates": {
+                "<img>gate": {"passed": True, "detail": "<script>ok</script>", "value": 1581},
+                "high_base_fee_traces_30": {
+                    "passed": False,
+                    "detail": "IN_PROGRESS (12/30)",
+                    "value": 12,
+                },
+            },
+            "promotion_evaluated": False,
+        },
+        "direct_quote_validation": {
+            "available": True,
+            "report_sha256": sha256_hex(b"reth-ui-direct"),
+            "status": "insufficient_evidence",
+            "plan_pin_matched": True,
+            "level_matches": 11,
+            "curve_pairs": 7,
+            "paired_transactions": 18,
+            "known_direct_transactions": 20,
+            "paired_share_of_known_direct_bps": 9000,
+            "pooled_median_abs_error_bps": 2,
+            "fixed_size_blockers": ["burns_in_capture_gaps:2"],
+        },
+        "split_routing": {
+            "available": True,
+            "report_sha256": sha256_hex(b"reth-ui-split"),
+            "burns_evaluated": 1581,
+            "multitick_feasible": 1520,
+            "single_tick_feasible": 1390,
+            "mega_burns_rescued": 130,
+            "split_wins_count": 412,
+            "tri_split_3leg_gas": 385_000,
+            "savings_vs_best_single_wei": 18_446_744_073_709_551_617,
+            "rust_parity_mismatches": 0,
+        },
+    }
     news = report["eqn_intelligence_and_launchpad_gate"]["eqn_news"]
     news["top_items"][0]["symbols"] = ["<img>", "ETH"]
     # Stress both truncations: 94 source items, 64 retained, 50 displayed.
@@ -153,6 +206,7 @@ import {loadRadar} from './radar.js';
 const {current, previous} = JSON.parse(readFileSync(0, 'utf8'));
 const summary = '/api/v1/radar/summary';
 const engines = '/api/v1/radar/engines';
+const rethBurn = '/api/v1/radar/reth-burn';
 const capacity = JSON.parse(current['/api/v1/radar/capacity']);
 Date.now = () => capacity.observed_at_ms + 1000;
 class Node {
@@ -173,8 +227,10 @@ globalThis.document = {
   },
 };
 const text = id => document.getElementById('radar-' + id).text();
-const details = () => ['stats', 'capacity', 'catalysts', 'portfolio', 'engines',
-  'catalyst-status'].map(text).join(' ');
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
 const calls = [];
 let bundle = current;
 globalThis.fetch = async (path, opts) => {
@@ -195,6 +251,15 @@ assert.match(text('stats').replaceAll(',', ''), /9007199254740993/);
 assert.match(text('capacity'), /名义额 0 微美元/);
 assert.match(text('capacity'), /17/);
 assert.match(text('capacity'), /-3/);
+assert.match(text('reth-status'), /execution_eligible=false/);
+assert.match(text('reth-status'), /promotion_evaluated=false/);
+assert.match(text('reth-stats').replaceAll(',', ''), /18446744073709551617/);
+assert.match(text('reth-detail').replaceAll(',', ''), /18446744073709551617/);
+assert.match(text('reth-detail'), /insufficient_evidence/);
+assert.match(text('reth-detail'), /burns_in_capture_gaps:2/);
+assert.match(text('reth-gates'), /&lt;img&gt;gate/);
+assert.match(text('reth-gates'), /&lt;script&gt;ok&lt;\/script&gt;/);
+assert.doesNotMatch(text('reth-gates'), /<img>|<script>/);
 assert.match(text('catalyst-status'), /50.*64/);
 assert.match(text('catalysts'), /&lt;img&gt;/);
 assert.doesNotMatch(text('catalysts'), /<img>/);
@@ -204,9 +269,14 @@ assert.match(text('portfolio'), /9007199254740993/);
 for (const [bad, status] of [
   [{}, /未配置/],
   [{...current, [engines]:false}, /校验/],
+  [{...current, [rethBurn]:false}, /校验/],
   [{...current, [engines]:previous[engines]}, /校验/],
+  [{...current, [rethBurn]:previous[rethBurn]}, /校验/],
   [patch('portfolio', {execution_eligible:true}), /校验/],
   [patch('capacity', {release_permitted:true}), /校验/],
+  [patch('reth-burn', {execution_eligible:true}), /校验/],
+  [patch('reth-burn', {release_permitted:true}), /校验/],
+  [patch('reth-burn', {promotion_evaluated:true}), /校验/],
   [patch('capacity', {freshness:{...capacity.freshness, stale:true}}), /过期/],
   [patch('capacity', {freshness:{...capacity.freshness, max_age_seconds:1}}), /过期/],
 ]) {
@@ -215,17 +285,21 @@ for (const [bad, status] of [
   bundle = bad;
   await loadRadar();
   assert.match(text('status'), status);
-  assert.doesNotMatch(details(), /9007|VIRTUAL|rust_fastpath|&lt;img|合成/);
+  assert.doesNotMatch(
+    details().replaceAll(',', ''),
+    /9007199254740993|18446744073709551617|VIRTUAL|rust_fastpath|&lt;img|burns_in_capture_gaps|合成/
+  );
 }
 assert.ok(!nodes.has('toast'));
 bundle = previous;
 await loadRadar();
 assert.match(text('status'), /公开影子/);
-assert.doesNotMatch(details(), /9007|VIRTUAL/);
+assert.match(text('reth-status'), /未包含 rETH Burn 研究遥测/);
+assert.doesNotMatch(details().replaceAll(',', ''), /9007199254740993|18446744073709551617|VIRTUAL/);
 assert.match(text('engines'), /rust_fastpath/);
 
-// A pending summary or detail must not overwrite a newer failure or success.
-for (const path of [summary, engines]) {
+// A pending summary, engines, or rETH detail must not overwrite a newer failure or success.
+for (const path of [summary, engines, rethBurn]) {
   const delayed = Promise.withResolvers();
   bundle = {...current, [path]:delayed.promise};
   const first = loadRadar();
@@ -235,7 +309,10 @@ for (const path of [summary, engines]) {
   delayed.resolve(current[path]);
   await first;
   assert.match(text('status'), path === summary ? /公开影子/ : /未配置/);
-  assert.doesNotMatch(details(), /9007|VIRTUAL/);
+  assert.doesNotMatch(
+    details().replaceAll(',', ''),
+    /9007199254740993|18446744073709551617|VIRTUAL/
+  );
 }
 
 // The view must expire even if no refresh is triggered at the boundary.
@@ -244,10 +321,14 @@ globalThis.setTimeout = callback => { expire = callback; };
 bundle = patch('capacity', {freshness:{...capacity.freshness, max_age_seconds:2}});
 await loadRadar();
 assert.match(text('catalysts'), /VIRTUAL/);
+assert.match(text('reth-stats').replaceAll(',', ''), /18446744073709551617/);
 Date.now = () => capacity.observed_at_ms + 2000;
 expire();
 assert.match(text('status'), /过期/);
-assert.doesNotMatch(details(), /9007|VIRTUAL|rust_fastpath/);
+assert.doesNotMatch(
+  details().replaceAll(',', ''),
+  /9007199254740993|18446744073709551617|VIRTUAL|rust_fastpath|burns_in_capture_gaps/
+);
 """
     result = subprocess.run(
         [node, "--input-type=module", "-e", program],

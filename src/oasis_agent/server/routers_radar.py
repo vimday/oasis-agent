@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 import stat
 from collections import Counter
 from pathlib import Path
@@ -21,6 +22,10 @@ _RADAR_JSON_LIMIT = 2 * 1024 * 1024
 _METADATA_KEYS = frozenset({"schema_version", "mode", "observed_at_ms", "execution_eligible"})
 _UNCONFIGURED_DETAIL = "opportunity radar run not configured"
 _CORRUPT_DETAIL = "opportunity radar bundle unavailable or corrupt"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_DIRECT_QUOTE_STATUSES = frozenset(
+    {"within_threshold", "outside_threshold", "insufficient_evidence"}
+)
 
 
 def _finite_float(token: str) -> float:
@@ -84,6 +89,8 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
         legacy = _opt_int(allocator, "allocated_usd_micros", nonneg=True)
         if total is not None and legacy is not None and total != legacy:
             raise ValueError("conflicting radar portfolio allocation")
+    if "reth_burn_research" in engines:
+        _build_reth_burn_sections(engines["reth_burn_research"])
     return engines
 
 
@@ -160,6 +167,312 @@ def _opt_bool(section: dict[str, Any], key: str) -> bool | None:
     if type(value) is not bool:
         raise ValueError(f"{key} must be a boolean")
     return value
+
+
+def _opt_sha256(section: dict[str, Any], key: str) -> str | None:
+    value = _opt_str(section, key)
+    if value is not None and _SHA256_RE.fullmatch(value) is None:
+        raise ValueError(f"{key} must be a lowercase 64-hex SHA-256 digest")
+    return value
+
+
+def _empty_reth_campaign() -> dict[str, Any]:
+    return {
+        "available": False,
+        "dashboard_sha256": None,
+        "from_block": None,
+        "to_block": None,
+        "block_span": None,
+        "input_slices": None,
+        "burns": None,
+        "receipts": None,
+        "requests_used": None,
+        "phase1_gates_passed": None,
+        "phase1_gates_total": None,
+        "gates": {},
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_direct_quote() -> dict[str, Any]:
+    return {
+        "available": False,
+        "report_sha256": None,
+        "status": None,
+        "plan_pin_matched": None,
+        "level_matches": None,
+        "curve_pairs": None,
+        "paired_transactions": None,
+        "known_direct_transactions": None,
+        "paired_share_of_known_direct_bps": None,
+        "pooled_median_abs_error_bps": None,
+        "fixed_size_blockers": [],
+    }
+
+
+def _empty_reth_split_routing() -> dict[str, Any]:
+    return {
+        "available": False,
+        "report_sha256": None,
+        "burns_evaluated": None,
+        "multitick_feasible": None,
+        "single_tick_feasible": None,
+        "mega_burns_rescued": None,
+        "split_wins_count": None,
+        "tri_split_3leg_gas": None,
+        "savings_vs_best_single_wei": None,
+        "rust_parity_mismatches": None,
+    }
+
+
+def _require_reth_subsection(raw: dict[str, Any], key: str) -> tuple[dict[str, Any] | None, bool]:
+    """Validate a rETH subsection; return (active_dict_or_none, explicit_available_true)."""
+    sub = raw.get(key)
+    if sub is None:
+        return None, False
+    if not isinstance(sub, dict):
+        raise ValueError(f"reth_burn_research.{key} must be a JSON object")
+    if "promotion_evaluated" in sub and sub["promotion_evaluated"] is not False:
+        raise ValueError(f"reth_burn_research.{key}.promotion_evaluated must be false")
+    sub_available = _opt_bool(sub, "available")
+    if sub_available is False:
+        return None, False
+    return sub, sub_available is True
+
+
+def _build_reth_campaign(raw: dict[str, Any] | None) -> dict[str, Any]:
+    if raw is None:
+        return _empty_reth_campaign()
+    dashboard_sha256 = _opt_sha256(raw, "dashboard_sha256")
+    from_block = _opt_int(raw, "from_block", nonneg=True)
+    to_block = _opt_int(raw, "to_block", nonneg=True)
+    block_span = _opt_int(raw, "block_span", nonneg=True)
+    if from_block is not None and to_block is not None:
+        if to_block < from_block:
+            raise ValueError("campaign to_block precedes from_block")
+        if block_span is not None and block_span != to_block - from_block + 1:
+            raise ValueError("campaign block_span conflicts with block range")
+    input_slices = _opt_int(raw, "input_slices", nonneg=True)
+    burns = _opt_int(raw, "burns", nonneg=True)
+    receipts = _opt_int(raw, "receipts", nonneg=True)
+    requests_used = _opt_int(raw, "requests_used", nonneg=True)
+    gates_passed = _opt_int(raw, "phase1_gates_passed", nonneg=True)
+    gates_total = _opt_int(raw, "phase1_gates_total", nonneg=True)
+    if gates_passed is not None and gates_total is not None and gates_passed > gates_total:
+        raise ValueError("campaign phase1_gates_passed exceeds total")
+    raw_gates = raw.get("gates")
+    gates: dict[str, dict[str, Any]] = {}
+    if raw_gates is not None:
+        if not isinstance(raw_gates, dict):
+            raise ValueError("campaign gates must be a JSON object")
+        for gate_name, gate_obj in raw_gates.items():
+            if not isinstance(gate_name, str) or not gate_name.strip():
+                raise ValueError("campaign gate name must be a non-empty string")
+            if not isinstance(gate_obj, dict):
+                raise ValueError("campaign gate entry must be a JSON object")
+            passed = gate_obj.get("passed")
+            if type(passed) is not bool:
+                raise ValueError("campaign gate passed must be a boolean")
+            detail = _opt_str(gate_obj, "detail")
+            status = _opt_str(gate_obj, "status")
+            val = gate_obj.get("value")
+            if val is not None and type(val) is not int and not isinstance(val, str):
+                raise ValueError("campaign gate value must be a strict int, string, or null")
+            entry: dict[str, Any] = {"passed": passed}
+            if status is not None:
+                entry["status"] = status
+            if detail is not None:
+                entry["detail"] = detail
+            if val is not None:
+                entry["value"] = val
+            gates[gate_name] = entry
+        if gates:
+            counted_total = len(gates)
+            counted_passed = sum(1 for item in gates.values() if item["passed"] is True)
+            if gates_total is not None and gates_total != counted_total:
+                raise ValueError("campaign phase1_gates_total conflicts with gates")
+            if gates_passed is not None and gates_passed != counted_passed:
+                raise ValueError("campaign phase1_gates_passed conflicts with gates")
+    return {
+        "available": True,
+        "dashboard_sha256": dashboard_sha256,
+        "from_block": from_block,
+        "to_block": to_block,
+        "block_span": block_span,
+        "input_slices": input_slices,
+        "burns": burns,
+        "receipts": receipts,
+        "requests_used": requests_used,
+        "phase1_gates_passed": gates_passed,
+        "phase1_gates_total": gates_total,
+        "gates": gates,
+        "promotion_evaluated": False,
+    }
+
+
+def _build_reth_direct_quote(raw: dict[str, Any] | None) -> dict[str, Any]:
+    if raw is None:
+        return _empty_reth_direct_quote()
+    report_sha256 = _opt_sha256(raw, "report_sha256")
+    status = _opt_str(raw, "status")
+    if status not in _DIRECT_QUOTE_STATUSES:
+        raise ValueError("direct_quote_validation status invalid")
+    plan_pin_matched = _opt_bool(raw, "plan_pin_matched")
+    level_matches = _opt_int(raw, "level_matches", nonneg=True)
+    curve_pairs = _opt_int(raw, "curve_pairs", nonneg=True)
+    paired_transactions = _opt_int(raw, "paired_transactions", nonneg=True)
+    known_direct = _opt_int(raw, "known_direct_transactions", nonneg=True)
+    paired_share_bps = _opt_int(raw, "paired_share_of_known_direct_bps", nonneg=True)
+    pooled_median_bps = _opt_int(raw, "pooled_median_abs_error_bps", nonneg=True)
+    raw_blockers = raw.get("fixed_size_blockers")
+    blockers: list[str] = []
+    if raw_blockers is not None:
+        if not isinstance(raw_blockers, list) or not all(
+            isinstance(item, str) and item.strip() for item in raw_blockers
+        ):
+            raise ValueError("fixed_size_blockers must be a list of non-empty strings")
+        blockers = list(raw_blockers)
+    if (
+        level_matches is not None
+        and curve_pairs is not None
+        and paired_transactions is not None
+        and level_matches + curve_pairs != paired_transactions
+    ):
+        raise ValueError("direct_quote_validation paired_transactions mismatch")
+    if (
+        paired_transactions is not None
+        and known_direct is not None
+        and paired_transactions > known_direct
+    ):
+        raise ValueError("direct_quote_validation paired_transactions exceeds known direct")
+    if paired_share_bps is not None and paired_share_bps > 10_000:
+        raise ValueError("direct_quote_validation paired_share_of_known_direct_bps exceeds 10000")
+    if status == "within_threshold" and blockers:
+        raise ValueError("direct_quote_validation within_threshold cannot have blockers")
+    return {
+        "available": True,
+        "report_sha256": report_sha256,
+        "status": status,
+        "plan_pin_matched": plan_pin_matched,
+        "level_matches": level_matches,
+        "curve_pairs": curve_pairs,
+        "paired_transactions": paired_transactions,
+        "known_direct_transactions": known_direct,
+        "paired_share_of_known_direct_bps": paired_share_bps,
+        "pooled_median_abs_error_bps": pooled_median_bps,
+        "fixed_size_blockers": blockers,
+    }
+
+
+def _build_reth_split_routing(raw: dict[str, Any] | None) -> dict[str, Any]:
+    if raw is None:
+        return _empty_reth_split_routing()
+    report_sha256 = _opt_sha256(raw, "report_sha256")
+    burns_evaluated = _opt_int(raw, "burns_evaluated", nonneg=True)
+    multitick_feasible = _opt_int(raw, "multitick_feasible", nonneg=True)
+    single_tick_feasible = _opt_int(raw, "single_tick_feasible", nonneg=True)
+    mega_burns_rescued = _opt_int(raw, "mega_burns_rescued", nonneg=True)
+    split_wins_count = _opt_int(raw, "split_wins_count", nonneg=True)
+    tri_split_3leg_gas = _opt_int(raw, "tri_split_3leg_gas", nonneg=True)
+    savings_wei = _opt_int(raw, "savings_vs_best_single_wei", nonneg=True)
+    rust_parity_mismatches = _opt_int(raw, "rust_parity_mismatches", nonneg=True)
+    if burns_evaluated is not None:
+        for count in (
+            multitick_feasible,
+            single_tick_feasible,
+            mega_burns_rescued,
+            split_wins_count,
+        ):
+            if count is not None and count > burns_evaluated:
+                raise ValueError("split_routing count exceeds burns_evaluated")
+    if multitick_feasible is not None:
+        if mega_burns_rescued is not None and mega_burns_rescued > multitick_feasible:
+            raise ValueError("split_routing mega_burns_rescued exceeds multitick_feasible")
+        if split_wins_count is not None and split_wins_count > multitick_feasible:
+            raise ValueError("split_routing split_wins_count exceeds multitick_feasible")
+    if (
+        burns_evaluated is not None
+        and single_tick_feasible is not None
+        and mega_burns_rescued is not None
+        and single_tick_feasible + mega_burns_rescued > burns_evaluated
+    ):
+        raise ValueError(
+            "split_routing single_tick_feasible + mega_burns_rescued exceeds burns_evaluated"
+        )
+    return {
+        "available": True,
+        "report_sha256": report_sha256,
+        "burns_evaluated": burns_evaluated,
+        "multitick_feasible": multitick_feasible,
+        "single_tick_feasible": single_tick_feasible,
+        "mega_burns_rescued": mega_burns_rescued,
+        "split_wins_count": split_wins_count,
+        "tri_split_3leg_gas": tri_split_3leg_gas,
+        "savings_vs_best_single_wei": savings_wei,
+        "rust_parity_mismatches": rust_parity_mismatches,
+    }
+
+
+def _build_reth_burn_sections(
+    raw: dict[str, Any] | None,
+) -> tuple[bool, dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Validate and normalize ``reth_burn_research`` fail-closed."""
+    if raw is None:
+        return (
+            False,
+            _empty_reth_campaign(),
+            _empty_reth_direct_quote(),
+            _empty_reth_split_routing(),
+        )
+    if raw.get("execution_eligible") is not False:
+        raise ValueError("reth_burn_research execution_eligible must be false")
+    if raw.get("release_permitted") is not False:
+        raise ValueError("reth_burn_research release_permitted must be false")
+    if "promotion_evaluated" in raw and raw["promotion_evaluated"] is not False:
+        raise ValueError("reth_burn_research promotion_evaluated must be false")
+    raw_available = _opt_bool(raw, "available")
+    campaign_raw, campaign_explicit = _require_reth_subsection(raw, "campaign")
+    direct_raw, direct_explicit = _require_reth_subsection(raw, "direct_quote_validation")
+    split_raw, split_explicit = _require_reth_subsection(raw, "split_routing")
+    if raw_available is False:
+        if campaign_explicit or direct_explicit or split_explicit:
+            raise ValueError("conflicting reth_burn_research availability")
+        return (
+            False,
+            _empty_reth_campaign(),
+            _empty_reth_direct_quote(),
+            _empty_reth_split_routing(),
+        )
+    campaign = _build_reth_campaign(campaign_raw)
+    direct_quote = _build_reth_direct_quote(direct_raw)
+    split_routing = _build_reth_split_routing(split_raw)
+    any_available = campaign["available"] or direct_quote["available"] or split_routing["available"]
+    if raw_available is True and not any_available:
+        raise ValueError("reth_burn_research marked available without any available subsection")
+    return any_available, campaign, direct_quote, split_routing
+
+
+def _extract_reth_burn_payload(
+    report: dict[str, Any],
+    engine_sections: dict[str, dict[str, Any]],
+    digest: str,
+) -> dict[str, Any]:
+    available, campaign, direct_quote, split_routing = _build_reth_burn_sections(
+        engine_sections.get("reth_burn_research")
+    )
+    return {
+        "available": available,
+        "schema_version": report.get("schema_version"),
+        "mode": report.get("mode"),
+        "observed_at_ms": report.get("observed_at_ms"),
+        "radar_report_sha256": digest,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "campaign": campaign,
+        "direct_quote_validation": direct_quote,
+        "split_routing": split_routing,
+    }
 
 
 def _validate_catalysts(engine: dict[str, Any]) -> None:
@@ -513,5 +826,15 @@ def capacity(state: State) -> dict[str, Any]:
     report, engine_sections, digest = _load_verified_radar(state)
     try:
         return _extract_capacity_payload(report, engine_sections, digest)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise HTTPException(status_code=503, detail=_CORRUPT_DETAIL) from exc
+
+
+@router.get("/reth-burn")
+def reth_burn(state: State) -> dict[str, Any]:
+    """Return verified read-only rETH burn campaign, direct-quote, and split-routing telemetry."""
+    report, engine_sections, digest = _load_verified_radar(state)
+    try:
+        return _extract_reth_burn_payload(report, engine_sections, digest)
     except (ValueError, TypeError, KeyError) as exc:
         raise HTTPException(status_code=503, detail=_CORRUPT_DETAIL) from exc

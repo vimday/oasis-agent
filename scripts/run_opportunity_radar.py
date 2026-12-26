@@ -20,6 +20,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import stat
 import sys
 import time
 from collections import Counter
@@ -126,6 +128,20 @@ from oasis_agent.uniswap_v4 import liquidity_math
 
 RADAR_SCHEMA_VERSION = "oasis-opportunity-radar-v2"
 DEFAULT_BASE_RPC_URL = "https://base-rpc.publicnode.com"
+_RETH_ARTIFACT_JSON_LIMIT = 32 * 1024 * 1024
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_CANONICAL_UINT_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+_DIRECT_QUOTE_STATUSES = frozenset(
+    {"within_threshold", "outside_threshold", "insufficient_evidence"}
+)
+_DIRECT_BLOCKER_KEYS = frozenset(
+    {
+        "pools_without_level_matches",
+        "burns_in_capture_gaps",
+        "burns_outside_panel",
+        "transactions_without_level_match",
+    }
+)
 
 
 def _addr(byte_hex: str) -> str:
@@ -1448,6 +1464,475 @@ def _run_stage7_portfolio_allocator_engine() -> dict[str, Any]:
     }
 
 
+def _strict_reth_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key in rETH research JSON")
+    for key in ("execution_eligible", "release_permitted"):
+        if key in obj and obj[key] is not False:
+            raise ValueError(f"rETH research {key} must be false")
+    return obj
+
+
+def _reject_reth_float(token: str) -> Any:
+    raise ValueError(f"floating-point literal forbidden in rETH research JSON: {token!r}")
+
+
+def _read_verified_reth_artifact(path: Path, *, hash_key: str, label: str) -> dict[str, Any]:
+    """Read a non-symlink bounded rETH JSON artifact and verify non-authority + self-hash."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _RETH_ARTIFACT_JSON_LIMIT:
+            raise ValueError(f"{label} must be a bounded regular JSON file")
+        raw = handle.read(_RETH_ARTIFACT_JSON_LIMIT + 1)
+    if len(raw) > _RETH_ARTIFACT_JSON_LIMIT:
+        raise ValueError(f"{label} exceeds bounded size limit")
+    parsed = json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_strict_reth_object,
+        parse_constant=_reject_reth_float,
+        parse_float=_reject_reth_float,
+    )
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    if parsed.get("execution_eligible") is not False:
+        raise ValueError(f"{label} execution_eligible must be false")
+    if parsed.get("release_permitted") is not False:
+        raise ValueError(f"{label} release_permitted must be false")
+    if "promotion_evaluated" in parsed and parsed["promotion_evaluated"] is not False:
+        raise ValueError(f"{label} promotion_evaluated must be false")
+    declared_hash = parsed.get(hash_key)
+    if not isinstance(declared_hash, str) or _SHA256_RE.fullmatch(declared_hash) is None:
+        raise ValueError(f"{label} missing valid {hash_key}")
+    body = {k: v for k, v in parsed.items() if k != hash_key}
+    expected_hash = sha256_hex(canonical_json(body))
+    if declared_hash != expected_hash:
+        raise ValueError(f"{label} {hash_key} mismatch")
+    return parsed
+
+
+def _reth_opt_nonneg_int(section: dict[str, Any], key: str, label: str) -> int | None:
+    if key not in section or section[key] is None:
+        return None
+    val = section[key]
+    if type(val) is not int or val < 0:
+        raise ValueError(f"{label}.{key} must be a non-negative strict integer")
+    return val
+
+
+def _reth_opt_nonneg_uint_or_str(section: dict[str, Any], key: str, label: str) -> int | None:
+    if key not in section or section[key] is None:
+        return None
+    val = section[key]
+    if type(val) is int:
+        if val < 0:
+            raise ValueError(f"{label}.{key} must be non-negative")
+        return val
+    if isinstance(val, str) and _CANONICAL_UINT_STR_RE.fullmatch(val) is not None:
+        return int(val)
+    raise ValueError(f"{label}.{key} must be a non-negative integer or canonical decimal string")
+
+
+def _reth_opt_bool(section: dict[str, Any], key: str, label: str) -> bool | None:
+    if key not in section or section[key] is None:
+        return None
+    val = section[key]
+    if type(val) is not bool:
+        raise ValueError(f"{label}.{key} must be a boolean")
+    return val
+
+
+def _empty_reth_campaign_summary() -> dict[str, Any]:
+    return {
+        "available": False,
+        "dashboard_sha256": None,
+        "from_block": None,
+        "to_block": None,
+        "block_span": None,
+        "input_slices": None,
+        "burns": None,
+        "receipts": None,
+        "requests_used": None,
+        "phase1_gates_passed": None,
+        "phase1_gates_total": None,
+        "gates": {},
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_direct_quote_summary() -> dict[str, Any]:
+    return {
+        "available": False,
+        "report_sha256": None,
+        "status": None,
+        "plan_pin_matched": None,
+        "level_matches": None,
+        "curve_pairs": None,
+        "paired_transactions": None,
+        "known_direct_transactions": None,
+        "paired_share_of_known_direct_bps": None,
+        "pooled_median_abs_error_bps": None,
+        "fixed_size_blockers": [],
+    }
+
+
+def _empty_reth_split_routing_summary() -> dict[str, Any]:
+    return {
+        "available": False,
+        "report_sha256": None,
+        "burns_evaluated": None,
+        "multitick_feasible": None,
+        "single_tick_feasible": None,
+        "mega_burns_rescued": None,
+        "split_wins_count": None,
+        "tri_split_3leg_gas": None,
+        "savings_vs_best_single_wei": None,
+        "rust_parity_mismatches": None,
+    }
+
+
+def _normalize_reth_gate_entry(gate_name: str, gate_obj: Any) -> dict[str, Any]:
+    if not isinstance(gate_name, str) or not gate_name.strip():
+        raise ValueError("campaign gate name must be a non-empty string")
+    if not isinstance(gate_obj, dict):
+        raise ValueError(f"campaign gate {gate_name!r} must be a JSON object")
+    passed = gate_obj.get("passed")
+    if type(passed) is not bool:
+        raise ValueError(f"campaign gate {gate_name!r} passed must be a boolean")
+    status = gate_obj.get("status")
+    if status is not None and not isinstance(status, str):
+        raise ValueError(f"campaign gate {gate_name!r} status must be a string")
+    detail = gate_obj.get("detail")
+    if detail is not None and not isinstance(detail, str):
+        raise ValueError(f"campaign gate {gate_name!r} detail must be a string")
+    value: int | str | None = None
+    if "value" in gate_obj and gate_obj["value"] is not None:
+        raw_val = gate_obj["value"]
+        if type(raw_val) is not int and not isinstance(raw_val, str):
+            raise ValueError(f"campaign gate {gate_name!r} value must be int or str")
+        value = raw_val
+    elif "current" in gate_obj and gate_obj["current"] is not None:
+        value = _reth_opt_nonneg_int(gate_obj, "current", f"campaign.gates.{gate_name}")
+    elif "gap_count" in gate_obj and gate_obj["gap_count"] is not None:
+        value = _reth_opt_nonneg_int(gate_obj, "gap_count", f"campaign.gates.{gate_name}")
+
+    if detail is None:
+        prefix = status or ("PASS" if passed else "FAIL")
+        current = _reth_opt_nonneg_int(gate_obj, "current", f"campaign.gates.{gate_name}")
+        target = _reth_opt_nonneg_int(gate_obj, "target", f"campaign.gates.{gate_name}")
+        gap_count = _reth_opt_nonneg_int(gate_obj, "gap_count", f"campaign.gates.{gate_name}")
+        missing_blocks = _reth_opt_nonneg_int(
+            gate_obj, "missing_blocks", f"campaign.gates.{gate_name}"
+        )
+        if current is not None and target is not None:
+            detail = f"{prefix} ({current}/{target})"
+        elif gap_count is not None:
+            if missing_blocks is not None:
+                detail = f"{prefix} (gaps={gap_count}, missing_blocks={missing_blocks})"
+            else:
+                detail = f"{prefix} (gaps={gap_count})"
+        else:
+            detail = prefix
+
+    entry: dict[str, Any] = {"passed": passed, "detail": detail}
+    if status is not None:
+        entry["status"] = status
+    if value is not None:
+        entry["value"] = value
+    return entry
+
+
+def _ingest_reth_dashboard(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(path, hash_key="dashboard_sha256", label="reth dashboard")
+    panel = doc.get("panel_summary")
+    phase1 = doc.get("phase1_gates")
+    if not isinstance(panel, dict) or not isinstance(phase1, dict):
+        raise ValueError("reth dashboard missing panel_summary or phase1_gates objects")
+    if "promotion_evaluated" in phase1 and phase1["promotion_evaluated"] is not False:
+        raise ValueError("reth dashboard phase1_gates.promotion_evaluated must be false")
+    from_block = _reth_opt_nonneg_int(panel, "from_block", "panel_summary")
+    to_block = _reth_opt_nonneg_int(panel, "to_block", "panel_summary")
+    block_span = _reth_opt_nonneg_int(panel, "block_span", "panel_summary")
+    if from_block is not None and to_block is not None:
+        if to_block < from_block:
+            raise ValueError("reth dashboard to_block precedes from_block")
+        if block_span is not None and block_span != to_block - from_block + 1:
+            raise ValueError("reth dashboard block_span conflicts with block range")
+    raw_gates = phase1.get("gates")
+    if not isinstance(raw_gates, dict):
+        raise ValueError("reth dashboard phase1_gates.gates must be a JSON object")
+    gates = {name: _normalize_reth_gate_entry(name, obj) for name, obj in raw_gates.items()}
+    passed_count = _reth_opt_nonneg_int(phase1, "passed_count", "phase1_gates")
+    total_count = _reth_opt_nonneg_int(phase1, "total_count", "phase1_gates")
+    if gates:
+        counted_passed = sum(1 for item in gates.values() if item["passed"] is True)
+        counted_total = len(gates)
+        if total_count is not None and total_count != counted_total:
+            raise ValueError("reth dashboard phase1_gates.total_count conflicts with gates")
+        if passed_count is not None and passed_count != counted_passed:
+            raise ValueError("reth dashboard phase1_gates.passed_count conflicts with gates")
+    return {
+        "available": True,
+        "dashboard_sha256": doc["dashboard_sha256"],
+        "from_block": from_block,
+        "to_block": to_block,
+        "block_span": block_span,
+        "input_slices": _reth_opt_nonneg_int(panel, "input_slices", "panel_summary"),
+        "burns": _reth_opt_nonneg_int(panel, "burns", "panel_summary"),
+        "receipts": _reth_opt_nonneg_int(panel, "receipts", "panel_summary"),
+        "requests_used": _reth_opt_nonneg_int(panel, "requests_used", "panel_summary"),
+        "phase1_gates_passed": passed_count,
+        "phase1_gates_total": total_count,
+        "gates": gates,
+        "promotion_evaluated": False,
+    }
+
+
+def _normalize_direct_blockers(raw_blockers: Any, reason: Any) -> list[str]:
+    if raw_blockers is None:
+        if isinstance(reason, str) and reason.strip():
+            return [reason]
+        return []
+    if isinstance(raw_blockers, list):
+        if not all(isinstance(item, str) and item.strip() for item in raw_blockers):
+            raise ValueError("direct replay fixed_size_blockers list must contain strings")
+        return list(raw_blockers)
+    if isinstance(raw_blockers, dict):
+        unknown = set(raw_blockers) - _DIRECT_BLOCKER_KEYS
+        if unknown:
+            raise ValueError(f"unknown direct replay fixed_size_blockers keys: {sorted(unknown)}")
+        out: list[str] = []
+        pools = raw_blockers.get("pools_without_level_matches", [])
+        if not isinstance(pools, list) or not all(isinstance(p, str) and p.strip() for p in pools):
+            raise ValueError("pools_without_level_matches must be a list of strings")
+        if pools:
+            out.append(f"pools_without_level_matches:{len(pools)}")
+        gaps = _reth_opt_nonneg_int(raw_blockers, "burns_in_capture_gaps", "fixed_size_blockers")
+        if gaps:
+            out.append(f"burns_in_capture_gaps:{gaps}")
+        outside = _reth_opt_nonneg_int(raw_blockers, "burns_outside_panel", "fixed_size_blockers")
+        if outside:
+            out.append(f"burns_outside_panel:{outside}")
+        unmatched = raw_blockers.get("transactions_without_level_match", {})
+        if not isinstance(unmatched, dict):
+            raise ValueError("transactions_without_level_match must be a JSON object")
+        for kind, count in sorted(unmatched.items()):
+            if not isinstance(kind, str) or not kind.strip():
+                raise ValueError("transactions_without_level_match key must be non-empty string")
+            if type(count) is not int or count < 0:
+                raise ValueError("transactions_without_level_match count must be non-negative int")
+            if count > 0:
+                out.append(f"transactions_without_level_match:{kind}={count}")
+        return out
+    raise ValueError("direct replay fixed_size_blockers must be a list or object")
+
+
+def _pick_consistent_int(
+    primary: dict[str, Any],
+    primary_key: str,
+    secondary: dict[str, Any],
+    secondary_key: str,
+    label: str,
+) -> int | None:
+    a = _reth_opt_nonneg_int(primary, primary_key, label)
+    b = _reth_opt_nonneg_int(secondary, secondary_key, label)
+    if a is not None and b is not None and a != b:
+        raise ValueError(f"conflicting {label} values for {primary_key}/{secondary_key}")
+    return a if a is not None else b
+
+
+def _ingest_reth_direct_replay(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(path, hash_key="report_sha256", label="reth direct replay")
+    dqv = doc.get("direct_quote_validation")
+    if dqv is None:
+        dqv = doc
+    if not isinstance(dqv, dict):
+        raise ValueError("reth direct replay direct_quote_validation must be a JSON object")
+    if "promotion_evaluated" in dqv and dqv["promotion_evaluated"] is not False:
+        raise ValueError("reth direct replay promotion_evaluated must be false")
+    status = dqv.get("status")
+    if not isinstance(status, str) or status not in _DIRECT_QUOTE_STATUSES:
+        raise ValueError("reth direct replay status invalid")
+    coverage_raw = dqv.get("coverage")
+    if coverage_raw is not None and not isinstance(coverage_raw, dict):
+        raise ValueError("reth direct replay coverage must be a JSON object")
+    coverage: dict[str, Any] = coverage_raw or {}
+    level_matches = _pick_consistent_int(
+        coverage, "level_matches", dqv, "level_matches", "direct_quote_validation"
+    )
+    curve_pairs = _pick_consistent_int(
+        coverage, "curve_pairs", dqv, "curve_pairs", "direct_quote_validation"
+    )
+    paired_tx = _pick_consistent_int(
+        coverage, "paired_transactions", dqv, "paired_transactions", "direct_quote_validation"
+    )
+    known_direct = _pick_consistent_int(
+        coverage,
+        "known_direct_transactions",
+        dqv,
+        "known_direct_transactions",
+        "direct_quote_validation",
+    )
+    paired_share_bps = _pick_consistent_int(
+        coverage,
+        "paired_share_of_known_direct_bps",
+        dqv,
+        "paired_share_of_known_direct_bps",
+        "direct_quote_validation",
+    )
+    pooled_median_bps = _pick_consistent_int(
+        dqv,
+        "pooled_median_abs_error_bps",
+        dqv,
+        "median_absolute_error_bps",
+        "direct_quote_validation",
+    )
+    blockers = _normalize_direct_blockers(dqv.get("fixed_size_blockers"), dqv.get("reason"))
+    if (
+        level_matches is not None
+        and curve_pairs is not None
+        and paired_tx is not None
+        and level_matches + curve_pairs != paired_tx
+    ):
+        raise ValueError("reth direct replay paired_transactions mismatch")
+    if paired_tx is not None and known_direct is not None and paired_tx > known_direct:
+        raise ValueError("reth direct replay paired_transactions exceeds known_direct_transactions")
+    if paired_share_bps is not None and paired_share_bps > 10_000:
+        raise ValueError("reth direct replay paired_share_of_known_direct_bps exceeds 10000")
+    if status == "within_threshold" and blockers:
+        raise ValueError("reth direct replay within_threshold cannot have blockers")
+    return {
+        "available": True,
+        "report_sha256": doc["report_sha256"],
+        "status": status,
+        "plan_pin_matched": _reth_opt_bool(dqv, "plan_pin_matched", "direct_quote_validation"),
+        "level_matches": level_matches,
+        "curve_pairs": curve_pairs,
+        "paired_transactions": paired_tx,
+        "known_direct_transactions": known_direct,
+        "paired_share_of_known_direct_bps": paired_share_bps,
+        "pooled_median_abs_error_bps": pooled_median_bps,
+        "fixed_size_blockers": blockers,
+    }
+
+
+def _ingest_reth_split_backtest(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(path, hash_key="report_sha256", label="reth split backtest")
+    totals = doc.get("totals")
+    if not isinstance(totals, dict):
+        raise ValueError("reth split backtest totals must be a JSON object")
+    parameters_raw = doc.get("parameters")
+    if parameters_raw is not None and not isinstance(parameters_raw, dict):
+        raise ValueError("reth split backtest parameters must be a JSON object")
+    parameters: dict[str, Any] = parameters_raw or {}
+    route_gas_raw = parameters.get("route_gas_units")
+    if route_gas_raw is not None and not isinstance(route_gas_raw, dict):
+        raise ValueError("reth split backtest route_gas_units must be a JSON object")
+    route_gas: dict[str, Any] = route_gas_raw or {}
+    route_engine_raw = doc.get("route_engine")
+    if route_engine_raw is not None and not isinstance(route_engine_raw, dict):
+        raise ValueError("reth split backtest route_engine must be a JSON object")
+    route_engine: dict[str, Any] = route_engine_raw or {}
+    rust_kernel_raw = route_engine.get("rust_kernel")
+    if rust_kernel_raw is not None and not isinstance(rust_kernel_raw, dict):
+        raise ValueError("reth split backtest rust_kernel must be a JSON object")
+    rust_kernel: dict[str, Any] = rust_kernel_raw or {}
+
+    burns_evaluated = _pick_consistent_int(
+        totals, "total_burns_replayed", totals, "burns_evaluated", "split_routing"
+    )
+    multitick = _pick_consistent_int(
+        totals, "bitmap_feasible_burns", totals, "multitick_feasible", "split_routing"
+    )
+    single_tick = _pick_consistent_int(
+        totals, "single_tick_feasible_burns", totals, "single_tick_feasible", "split_routing"
+    )
+    mega_rescued = _pick_consistent_int(
+        totals, "bitmap_rescued_megaburns", totals, "mega_burns_rescued", "split_routing"
+    )
+    split_wins = _pick_consistent_int(
+        totals, "split_beats_single_burns", totals, "split_wins_count", "split_routing"
+    )
+    tri_gas = _pick_consistent_int(
+        parameters, "tri_split_3leg_gas", route_gas, "tri", "split_routing"
+    )
+    savings_a = _reth_opt_nonneg_uint_or_str(
+        totals, "total_split_vs_single_venue_savings_wei", "split_routing"
+    )
+    savings_b = _reth_opt_nonneg_uint_or_str(totals, "savings_vs_best_single_wei", "split_routing")
+    if savings_a is not None and savings_b is not None and savings_a != savings_b:
+        raise ValueError("conflicting split_routing savings_vs_best_single_wei values")
+    savings_wei = savings_a if savings_a is not None else savings_b
+    rust_mismatches = _pick_consistent_int(
+        rust_kernel, "rust_parity_mismatches", totals, "rust_parity_mismatches", "split_routing"
+    )
+
+    if burns_evaluated is not None:
+        for count in (multitick, single_tick, mega_rescued, split_wins):
+            if count is not None and count > burns_evaluated:
+                raise ValueError("reth split backtest count exceeds burns_evaluated")
+    if multitick is not None:
+        if mega_rescued is not None and mega_rescued > multitick:
+            raise ValueError("reth split backtest mega_burns_rescued exceeds multitick_feasible")
+        if split_wins is not None and split_wins > multitick:
+            raise ValueError("reth split backtest split_wins_count exceeds multitick_feasible")
+    if (
+        burns_evaluated is not None
+        and single_tick is not None
+        and mega_rescued is not None
+        and single_tick + mega_rescued > burns_evaluated
+    ):
+        raise ValueError("reth split backtest rescued + single_tick exceeds burns_evaluated")
+
+    return {
+        "available": True,
+        "report_sha256": doc["report_sha256"],
+        "burns_evaluated": burns_evaluated,
+        "multitick_feasible": multitick,
+        "single_tick_feasible": single_tick,
+        "mega_burns_rescued": mega_rescued,
+        "split_wins_count": split_wins,
+        "tri_split_3leg_gas": tri_gas,
+        "savings_vs_best_single_wei": savings_wei,
+        "rust_parity_mismatches": rust_mismatches,
+    }
+
+
+def _ingest_reth_burn_research(
+    *,
+    dashboard_json: Path | None,
+    direct_replay_json: Path | None,
+    split_backtest_json: Path | None,
+) -> dict[str, Any] | None:
+    if dashboard_json is None and direct_replay_json is None and split_backtest_json is None:
+        return None
+    campaign = (
+        _ingest_reth_dashboard(dashboard_json)
+        if dashboard_json is not None
+        else _empty_reth_campaign_summary()
+    )
+    direct_quote = (
+        _ingest_reth_direct_replay(direct_replay_json)
+        if direct_replay_json is not None
+        else _empty_reth_direct_quote_summary()
+    )
+    split_routing = (
+        _ingest_reth_split_backtest(split_backtest_json)
+        if split_backtest_json is not None
+        else _empty_reth_split_routing_summary()
+    )
+    return {
+        "available": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "campaign": campaign,
+        "direct_quote_validation": direct_quote,
+        "split_routing": split_routing,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -1462,6 +1947,9 @@ def run_radar(
     eqn_client: EqnClient | None = None,
     base_time_transport: Callable[[str, bytes, float], bytes] | None = None,
     uniswapx_client: UniswapXOrderbookClient | None = None,
+    reth_dashboard_json: Path | None = None,
+    reth_direct_replay_json: Path | None = None,
+    reth_split_backtest_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -1476,6 +1964,13 @@ def run_radar(
     obs_ms = int(time.time() * 1000) if now_ms is None else now_ms
     if type(obs_ms) is not int or obs_ms <= 0:
         raise ValueError("now_ms must be a positive integer")
+
+    # Verify optional offline rETH research artifacts fail-closed before running engines.
+    reth_burn_report = _ingest_reth_burn_research(
+        dashboard_json=reth_dashboard_json,
+        direct_replay_json=reth_direct_replay_json,
+        split_backtest_json=reth_split_backtest_json,
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -1524,11 +2019,13 @@ def run_radar(
         "aleph_cross_venue_and_saga": cross_venue_report,
         "stage7_portfolio_allocator": portfolio_report,
     }
+    if reth_burn_report is not None:
+        report["reth_burn_research"] = reth_burn_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
 
-    manifest = {
+    manifest: dict[str, Any] = {
         "schema_version": "oasis-opportunity-radar-manifest-v1",
         "mode": mode,
         "observed_at_ms": obs_ms,
@@ -1539,6 +2036,17 @@ def run_radar(
         "base_time_batch_response_sha256": base_time_report["batch_response_sha256"],
         "portfolio_allocation_sha256": portfolio_report["report_sha256"],
     }
+    if reth_burn_report is not None:
+        if reth_burn_report["campaign"]["available"]:
+            manifest["reth_dashboard_sha256"] = reth_burn_report["campaign"]["dashboard_sha256"]
+        if reth_burn_report["direct_quote_validation"]["available"]:
+            manifest["reth_direct_replay_sha256"] = reth_burn_report["direct_quote_validation"][
+                "report_sha256"
+            ]
+        if reth_burn_report["split_routing"]["available"]:
+            manifest["reth_split_backtest_sha256"] = reth_burn_report["split_routing"][
+                "report_sha256"
+            ]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -1567,6 +2075,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_BASE_RPC_URL,
         help="Read-only Base HTTPS JSON-RPC URL for bounded BaseTime predeploy verification.",
     )
+    parser.add_argument(
+        "--reth-dashboard-json",
+        type=Path,
+        default=None,
+        help="Optional offline rETH burn campaign dashboard JSON (self-hash verified).",
+    )
+    parser.add_argument(
+        "--reth-direct-replay-json",
+        type=Path,
+        default=None,
+        help="Optional offline rETH direct-quote replay JSON (self-hash verified).",
+    )
+    parser.add_argument(
+        "--reth-split-backtest-json",
+        type=Path,
+        default=None,
+        help="Optional offline rETH split-routing backtest JSON (self-hash verified).",
+    )
     return parser
 
 
@@ -1583,6 +2109,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             now_ms=args.now_ms,
             bench_iters=args.bench_iters,
             base_rpc_url=args.base_rpc_url,
+            reth_dashboard_json=args.reth_dashboard_json,
+            reth_direct_replay_json=args.reth_direct_replay_json,
+            reth_split_backtest_json=args.reth_split_backtest_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)

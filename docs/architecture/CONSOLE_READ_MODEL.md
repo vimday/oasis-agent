@@ -93,7 +93,9 @@ a request. Explicit replacement reads supersede earlier results. The shared clie
 transient network failures and HTTP 502/504 only on local reads. It never retries RPC probes,
 writes, HTTP 429 or integrity refusals. A failed integrity check clears the affected table,
 chart and related details. The radar only combines sections from the same report digest
-and clears expired data. Missing freshness limits remain visible.
+(all six `/api/v1/radar/*` routes, including `/api/v1/radar/reth-burn`) and clears expired or
+inconsistent data. Missing freshness limits and absent rETH burn telemetry remain visible rather
+than synthesized.
 
 The same-origin client rejects redirects and omits browser credentials. Only operation
 requests can carry the operator token. Local token and batch scoring send the original
@@ -167,3 +169,15 @@ The [research cockpit design](RESEARCH_COCKPIT.md) adds evidence-first navigatio
 WP0–WP8 presentation model in `static/readiness.js`, and inspection guidance for the first
 non-passing gate. It uses the existing read endpoints; no new authority or capital flow is added.
 The document records implemented UI boundaries and the next bounded product architecture increments.
+
+## rETH burn research telemetry extension (2026-12-26)
+
+`GET /api/v1/radar/reth-burn` adds a read-only, SHA-256 verified, fail-closed route (56 routes
+total across 12 console views, mapped to `research` in `server/console_contract.py`). It serves
+normalized rETH burn campaign Phase 1 gate counts, direct-quote replay validation, and split-routing
+backtest telemetry embedded under `reth_burn_research` in `radar_report.json`. Legacy v1/v2 bundles
+without `reth_burn_research` remain compatible and return `available: false` with null counters.
+Every count, wei, and bps field is validated as a strict integer, `execution_eligible` and
+`release_permitted` must be `false`, `promotion_evaluated` is `false`, and malformed sections fail
+closed with HTTP 503 across all radar routes. `static/radar.js` verifies the digest across all six
+radar responses and clears the rETH burn view on error, mismatch, expiry, or out-of-order responses.
