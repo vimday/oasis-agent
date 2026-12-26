@@ -262,7 +262,8 @@ def replay_position_datasets(
             opening.tick_upper,
         ):
             raise ValueError("core event conflicts with the target NFT pool/range")
-        assert log.transaction_index is not None
+        if log.transaction_index is None:
+            raise ValueError("position log requires a transaction index")
         entries.append(
             PositionLedgerEntry(
                 block_by_number[log.block_number],

@@ -1,11 +1,9 @@
 # Implemented console and read-model architecture
 
-Updated: 2026-09-11. Scope: observation/control-plane refactor, not production trading approval.
-
-The implementation preserves the Python domain packages and Solidity contract boundary. It removes
-the synchronous journal read path from the API event loop, makes console capabilities discoverable,
-and gives each frontend concern an explicit module. It deliberately avoids a new framework,
-microservice deployment or native execution engine without a measured requirement.
+The observation console reads local journals and evidence. Authorized operators can manage
+observation campaigns, validate configuration and record approvals. Strategy proposals, risk
+admission, signing, broadcast and settlement remain outside the console.
+See the [2026-12-26 verification record](../verification/CONSOLE_ALIGNMENT_20261226.md).
 
 ```mermaid
 flowchart LR
@@ -18,11 +16,6 @@ flowchart LR
   RW --> M[Bounded queue/read timing samples]
 ```
 
-This is an ownership diagram, not a claim of cross-database atomicity or a live market-data pipeline.
-The operations branch controls observation processes and reviewed configuration; it does not grant
-the console signing capability. Strategy proposals, risk policy, external custody and authoritative
-settlement remain separate concerns.
-
 ## Backend responsibilities
 
 | Module | Responsibility |
@@ -32,7 +25,7 @@ settlement remain separate concerns.
 | `server/read_worker.py` | Bounded admission, thread affinity, cancellation and draining |
 | `server/databases.py` | Query-only reads, source-specific validation caches, evidence access |
 | `reporting/lp_readiness.py` | Deterministic gate assessment at a supplied time |
-| `server/console_contract.py` | API route ownership by navigable console view |
+| `server/console_contract.py` | API route ownership, capability classification and JSON presentation limits |
 | `server/routers_*.py` | HTTP contracts, authorization and service coordination |
 
 The read worker creates and closes SQLite connections on the same dedicated thread. Full reads
@@ -45,15 +38,32 @@ The worker retains 256 timing samples. `/api/v1/metrics` exposes queue/read p50/
 sample count and scope. These bounded local samples include cold and warm reads and are not a live
 trading SLO. This does not yet instrument RPC, strategy or landing stages.
 
-Shadow and execution sources have independent version caches. A corrupt execution record cannot
-make the shadow source report corrupt, or vice versa. Shadow decisions must reference retained
-health evidence; sequence gaps are rejected. SQLite data versions detect commits through SQLite;
-they do not verify chain finality, immutable bytecode, two-provider agreement or reconciliation.
-Direct file replacement requires stopping the server first.
+Shadow and execution journals have independent validation caches. The server reads health
+and decision chains from one SQLite snapshot. It checks sequence, previous digest, canonical
+payload, HALT continuity and the exact block, observation time and evidence shared by each
+decision and its referenced observation. A recorded acquisition fault can repeat the last block
+without new evidence and must latch HALT. SQLite versions detect commits through SQLite.
+Stop the server before replacing a database file.
 
-Readiness caches parsing, not eligibility. Every assessment is rebuilt against the current UTC time
-(or an explicit test time). Expired evidence blocks eligibility even when the manifest bytes do not
-change. The health endpoint validates the manifest instead of treating a configured path as proof.
+| `/api/v1/status` shadow state | Counts | `halt_latched` |
+| --- | --- | --- |
+| `verified` with health records | Journal lengths | True for a health HALT or a strategy halt |
+| `verified` without observations | Zero | `null` |
+| `unconfigured` or `corrupt` | `null` | `null` |
+
+Readiness is assessed separately at the current UTC time, even when the cached manifest has
+unchanged bytes. Missing readiness leaves stage and eligibility unknown. A declaration cannot
+grant execution authority. Recovery views report the individual recorded facts, including
+remaining liquidity and reconciliation flags. They do not infer exposure closure.
+
+The evidence source in `/api/v1/health` reports `readable` for a successful schema probe.
+For each requested row, the server checks the evidence key, content, request, raw response
+and interpretation against their retained hashes. Only the payload and identifying metadata
+are projected. `payload_encoding` is `json` for representable values and `hex` for opaque bytes,
+ambiguous JSON, floating-point literals and excessive nesting. The canonical original bytes
+stay in the evidence store. Page count and rows share a read transaction, ordered by retrieval
+time descending and evidence key ascending. New commits can move offsets between requests.
+There is no cross-database snapshot, provider agreement or chain finality guarantee.
 
 ## Frontend responsibilities
 
@@ -63,28 +73,43 @@ change. The health endpoint validates the manifest instead of treating a configu
 | `static/console.css` | Shared appearance, layout and narrow-screen rules |
 | `static/core.js` | Transport, formatting, exact integer parsing and rendering |
 | `static/tables.js` | Bounded pages, stale-response suppression, evidence dialog |
+| `static/decisions.js` | Historical fee bands in pips and gated range proposals |
+| `static/readiness.js` | Gate order, evidence expiry and next inspection |
+| `static/live-status.js`, `static/spot.js` | Read-only LP and spot projections, including the scope of receipt checks |
+| `static/research.js`, `static/batch-research.js` | Local scoring of supplied documents |
+| `static/research-desk.js`, `static/radar.js` | Review packages and digest-matched radar snapshots |
 | `static/operations.js` | Campaign/configuration editors, run controls and approvals |
 | `static/console.js` | Read views, capability discovery, navigation and refresh wiring |
 
-Scripts load only from this origin; CSP no longer permits inline script execution. Styles still
-allow existing layout attributes. Setuptools package-data explicitly includes every console asset,
-so installing a wheel does not lose the UI.
+The wheel carries the static assets and the market template in `server/templates/`.
+The frontend gate links local static ES modules from the HTML entry and rejects missing
+exports, external dependencies and unreachable files. Scripts load from the same origin.
+Configuration export requires Web Crypto in a secure context such as loopback or HTTPS.
+The browser checks the server document digest and invalidates downloads after edits.
 
-GET requests share work only while pending, then expire immediately. Page loaders discard superseded
-responses, reset pagination when filters change, and clear old records on error. Page size is derived
-from backend metadata. Journal pages can request descending sequence order; the existing ascending
-default remains compatible. Offset pagination is a per-response view, not a retained snapshot across
-multiple requests while new records arrive.
+The console requests sequence notifications from `/api/v1/stream?notify_only=true` and
+rereads the visible page. The default stream still delivers records. Pending GETs can share
+a request. Explicit replacement reads supersede earlier results. The shared client retries
+transient network failures and HTTP 502/504 only on local reads. It never retries RPC probes,
+writes, HTTP 429 or integrity refusals. A failed integrity check clears the affected table,
+chart and related details. The radar only combines sections from the same report digest
+and clears expired data. Missing freshness limits remain visible.
 
-Unsafe JSON integer literals become decimal strings before JavaScript can round them. Canonical
-decision/evidence detail documents are also supplied as backend-generated strings, preserving
-integer literal text. Values are escaped before HTML rendering; dialog contents use textContent.
-Browser presentation must not be used as a settlement or authorization source.
+The same-origin client rejects redirects and omits browser credentials. Only operation
+requests can carry the operator token. Local token and batch scoring send the original
+JSON bytes without that token. The reader checks the declared size and counts decompressed
+bytes while streaming. The limits are 16 MiB for results and 64 KiB for errors. It cancels
+oversized responses and rejects invalid UTF-8. A malformed error response retains its HTTP
+status without echoing the body.
 
-Every API path is assigned to a real view in `console_contract.py`, checked against OpenAPI and
-rendered tabs. Related Launch endpoints share the aggregate dashboard; not every endpoint needs a
-duplicate screen. The system page exposes route ownership and distinguishes read-only queries from
-authorized operations. This mapping is navigation metadata, not an authorization policy.
+The JSON reviver reads the original integer token from `context.source` to recover values
+outside JavaScript's safe integer range as decimal strings. Browsers without source context
+reject unsafe numeric values to avoid displaying a rounded amount. Decision and
+evidence details include a backend-generated document to preserve the original integer literals.
+Rows and details must agree on identity. Renderers escape dynamic markup and use `textContent`
+for documents. Journal pages honor the maximum page size from `/api/v1/meta` and support both
+ascending and descending sequence order. See the [service interface](SERVICE_INTEGRATION_INTERFACES.md)
+for operation authorization and the distinction between local reads, RPC probes and analysis.
 
 ## Design report disposition
 

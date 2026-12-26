@@ -366,7 +366,6 @@ _INT_FIELDS = (
     "tax_bps",
     "dev_rug_count",
 )
-_REQUIRED_INTS = frozenset({"observed_at", "smart_wallets"})
 
 
 def market_to_json(m: Market) -> dict[str, Any]:
@@ -399,9 +398,7 @@ def market_from_json(raw: object) -> Market:
     ints: dict[str, int | None] = {}
     for name in _INT_FIELDS:
         value = raw[name]
-        if value is None and name not in _REQUIRED_INTS:
-            ints[name] = None
-        elif type(value) is int:
+        if value is None or type(value) is int:
             ints[name] = value
         else:
             raise ValueError(f"market snapshot {name} is not an integer")
@@ -424,7 +421,10 @@ def market_from_json(raw: object) -> Market:
         raise ValueError("market snapshot gmgn_listed is not a boolean")
     smart = ints.pop("smart_wallets")
     observed = ints.pop("observed_at")
-    assert smart is not None and observed is not None  # nosec B101 - required above
+    if smart is None:
+        raise ValueError("market snapshot smart_wallets is not an integer")
+    if observed is None:
+        raise ValueError("market snapshot observed_at is not an integer")
     return Market(
         token=raw["token"],
         symbol=raw["symbol"],

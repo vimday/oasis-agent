@@ -73,6 +73,7 @@ from scripts import run_profit_authority as authority_cli
 from scripts import run_profit_strategy as strategy_cli
 from scripts import verify_profit_compose as compose_cli
 from scripts import verify_profit_docker_confinement as docker_confinement_cli
+from tests.unit.vault_reactor_fixture import mock_reactor_call
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXECUTOR = f"0x{0x11:040x}"
@@ -243,7 +244,9 @@ def _sample_executor_proposal(
     )
 
 
-def _sample_vault_proposal(*, account: str, nonce: int = 2) -> AtomicOrIntentProposal:
+def _sample_vault_proposal(
+    *, account: str, nonce: int = 2, callback: bytes | None = None
+) -> AtomicOrIntentProposal:
     router_sel = keccak(
         b"exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))"
     )[:4]
@@ -251,8 +254,8 @@ def _sample_vault_proposal(*, account: str, nonce: int = 2) -> AtomicOrIntentPro
     precheck = (POOL_V3, UINT160_SQRT_1 - 50, UINT160_SQRT_1 + 50)
     steps = [(ROUTER, POOL_V3, TOKEN_A, TOKEN_B, 50_000_000, 49_000_000, step_calldata)]
     plan = (REACTOR, TOKEN_A, 10**6, precheck, steps)
-    reactor_calldata = EXECUTE_WITH_CALLBACK_SELECTOR + encode(
-        ["bytes", "bytes"], [b"order", b"callback"]
+    reactor_calldata = mock_reactor_call(
+        EXECUTE_WITH_CALLBACK_SELECTOR, REACTOR, TOKEN_A, NOW_S + 12, steps, callback=callback
     )
     calldata = EXECUTE_REACTOR_FILL_SELECTOR + encode(
         list(EXECUTE_REACTOR_FILL_PARAM_TYPES), [plan, reactor_calldata]
@@ -499,6 +502,10 @@ def test_fail_closed_refusals_negative_profit_codehash_nonzero_value_stop_budget
         with pytest.raises(ValueError, match="nonzero_transaction_value"):
             client.sign_admitted_proposal(nonzero_val, envelope_fields_from_proposal(nonzero_val))
 
+        bad_callback = _sample_vault_proposal(account=acct.address, callback=b"wrong")
+        with pytest.raises(ValueError, match="reactor_callback_mismatch"):
+            client.sign_admitted_proposal(bad_callback, envelope_fields_from_proposal(bad_callback))
+
         # 2. Direct socket checks against server for those same violations + STOP, budget, nonce.
         with ProfitSigningAuthorityServer(
             policy=policy,
@@ -509,13 +516,14 @@ def test_fail_closed_refusals_negative_profit_codehash_nonzero_value_stop_budget
             ttl_seconds=30,
             now_fn=lambda: NOW_S,
         ) as server:
-            worker = threading.Thread(target=lambda: server.serve(max_requests=8))
+            worker = threading.Thread(target=lambda: server.serve(max_requests=9))
             worker.start()
             try:
                 for bad_prop, expected_code in (
                     (bad_profit, "nonpositive_min_net_profit"),
                     (bad_codehash, "executor_code_hash_mismatch"),
                     (nonzero_val, "nonzero_transaction_value"),
+                    (bad_callback, "reactor_callback_mismatch"),
                 ):
                     reply = _raw_socket_exchange(
                         endpoint,
@@ -1819,7 +1827,7 @@ def test_verify_profit_docker_confinement_happy_path_and_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     harness = _MockDockerHarness()
-    monkeypatch.setattr(docker_confinement_cli.subprocess, "run", harness)
+    monkeypatch.setattr(docker_confinement_cli.commands, "run", harness)
 
     source = (REPO_ROOT / "scripts/verify_profit_docker_confinement.py").read_text(encoding="utf-8")
     tmp_marker = "/" + "tmp"
@@ -1913,7 +1921,7 @@ def test_verify_profit_docker_confinement_cleanup_on_strategy_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     harness = _MockDockerHarness(fail_strategy=True)
-    monkeypatch.setattr(docker_confinement_cli.subprocess, "run", harness)
+    monkeypatch.setattr(docker_confinement_cli.commands, "run", harness)
 
     out_report = tmp_path / "failed_report.json"
     out_proof = tmp_path / "failed_proof.json"

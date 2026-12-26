@@ -309,6 +309,27 @@ def test_incremental_scanner_fallback_triggers_and_checkpoint(bridge: FastpathBr
     assert r6.fallback_reason == "explicit_force_full_scan"
 
 
+def test_synthetic_inputs_are_versioned_and_prefix_stable(bridge: FastpathBridge) -> None:
+    generate = scanner_mod.generate_34pool_block_snapshots
+    start, first, second = generate(num_blocks=3, changed_pools_per_block=2, bridge=bridge)
+    # SHA-256 ranking v1, seed 20261122, blocks 22_000_001 and 22_000_002.
+    assert first.pools[8].reserve1 == 994_500_000_000_000_000_000
+    assert first.pools[19].tick == 4
+    assert second.pools[33].tick == -32
+    assert second.pools[16].reserve1 == 999_500_000_000_000_000_000
+    assert generate(num_blocks=4, changed_pools_per_block=2, bridge=bridge)[:3] == (
+        start,
+        first,
+        second,
+    )
+    one_change = generate(num_blocks=2, bridge=bridge)[1]
+    assert one_change.pools[8] == first.pools[8]
+    assert sum(a != b for a, b in zip(start.pools, one_change.pools, strict=True)) == 1
+    assert generate(num_blocks=2, seed=7, bridge=bridge)[1] != one_change
+    with pytest.raises(TypeError, match="seed"):
+        generate(num_blocks=2, seed=True, bridge=bridge)
+
+
 def test_multihop_ab_experiment_parity_and_cli_execution(
     tmp_path: Path, bridge: FastpathBridge, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -359,6 +380,8 @@ def test_multihop_ab_experiment_parity_and_cli_execution(
     assert rc_ok == 0
     payload = json.loads(out_json.read_text(encoding="utf-8"))
     assert payload["schema"] == AB_EXPERIMENT_SCHEMA
+    assert payload["synthetic_sampler"] == "oasis.34pool-sha256-rank.v1"
+    assert payload["seed"] == 20261122
     assert payload["exact_bit_for_bit_blocks"] == 6
     assert payload["recall"] == 1.0
     assert payload["execution_eligible"] is False
@@ -407,6 +430,8 @@ def test_multihop_ab_experiment_parity_and_cli_execution(
         bridge=bridge,
     )
     assert single_report.exact_bit_for_bit_blocks == 1
+    assert single_report.seed is None
+    assert single_report.to_dict()["synthetic_sampler"] is None
 
 
 def test_recall_empty_and_missed_amounts_keep_their_denominations(

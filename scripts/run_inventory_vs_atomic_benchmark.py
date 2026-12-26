@@ -24,7 +24,6 @@ import importlib
 import json
 import shutil
 import socket
-import subprocess
 import time
 import uuid
 from collections.abc import Callable
@@ -41,6 +40,8 @@ from eth_hash.auto import keccak
 from web3 import Web3
 from web3.types import TxReceipt
 
+from oasis_agent import commands
+from oasis_agent.fastpath.burn_competition import RETH_TOKEN as ROCKET_TOKEN_RETH_ADDRESS
 from oasis_agent.models.common import canonical_json, normalize_address, sha256_hex
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -55,7 +56,6 @@ _GWEI = 10**9
 _SCHEMA = "oasis.inventory-vs-atomic-benchmark.v1"
 
 # Canonical Ethereum mainnet addresses (lowercased for comparisons; checksummed when calling web3).
-ROCKET_TOKEN_RETH_ADDRESS = "0xae78736cd615f374d3085123a210448e74fc6393"
 UNIV3_RETH_WETH_POOL_A = "0x553e9c493678d8606d6a5ba284643db2110df823"
 UNIV3_RETH_WETH_POOL_B = "0xa4e0faa58465a2d369aa21b3e42d43374c6f9613"
 TRACKED_BURNER_ADDRESS = "0x000000003f645570b6f04a9db0f0623c96a2b081"
@@ -315,7 +315,7 @@ def _start_anvil(
     port: int,
     chain_id: int,
     docker_image: str,
-) -> tuple[subprocess.Popen[bytes], str | None]:
+) -> tuple[commands.Child, str | None]:
     container_name: str | None = None
     if backend == "native":
         cmd = [
@@ -334,48 +334,15 @@ def _start_anvil(
         ]
     else:
         container_name = f"oasis-inv-bench-{uuid.uuid4().hex[:12]}"
-        cmd = [
-            "docker",
-            "run",
-            "--rm",
-            "--name",
-            container_name,
-            "-p",
-            f"127.0.0.1:{port}:{port}",
-            "--entrypoint",
-            "anvil",
-            docker_image,
-            "--network",
-            "ethereum",
-            "--hardfork",
-            "cancun",
-            "--chain-id",
-            str(chain_id),
-            "--host",
-            # Container-internal bind only; host publish stays pinned to 127.0.0.1:{port}.
-            "0.0.0.0",  # nosec B104
-            "--port",
-            str(port),
-        ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    return proc, container_name
-
-
-def _stop_anvil(proc: subprocess.Popen[bytes], container_name: str | None) -> None:
-    if container_name is not None:
-        subprocess.run(
-            ["docker", "rm", "-f", container_name],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
+        cmd = commands.docker_anvil(
+            name=container_name,
+            image=docker_image,
+            port=port,
+            chain_id=chain_id,
+            hardfork="cancun",
         )
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+    proc = commands.Child(cmd)
+    return proc, container_name
 
 
 def _send_tx(w3: Web3, account: Any, chain_id: int, tx_dict: dict[str, Any]) -> TxReceipt:
@@ -544,8 +511,7 @@ def run_anvil_gas_benchmark(
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-                raise RuntimeError(f"anvil exited early: {stderr}")
+                raise RuntimeError(f"anvil exited early ({proc.returncode})")
             if w3.is_connected():
                 break
             time.sleep(0.05)
@@ -840,7 +806,7 @@ def run_anvil_gas_benchmark(
             "zero_wei_residual": accounting_residual_total_wei == 0,
         }
     finally:
-        _stop_anvil(proc, container_name)
+        commands.stop_anvil(proc, container_name)
 
 
 def _default_http_post(url: str, body: bytes) -> tuple[int, bytes]:

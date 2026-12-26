@@ -154,7 +154,7 @@ class EvidenceStore:
         )
 
     @staticmethod
-    def _key(reference: EvidenceRef) -> str:
+    def evidence_key(reference: EvidenceRef) -> str:
         block = reference.block
         identity = {
             "kind": reference.kind,
@@ -210,7 +210,7 @@ class EvidenceStore:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                self._key(reference),
+                self.evidence_key(reference),
                 content_hash,
                 kind,
                 payload,
@@ -276,10 +276,10 @@ class EvidenceStore:
 
     def get(self, reference: EvidenceRef) -> bytes:
         row = self._connection.execute(
-            "SELECT payload FROM evidence WHERE evidence_key = ?", (self._key(reference),)
+            "SELECT payload FROM evidence WHERE evidence_key = ?", (self.evidence_key(reference),)
         ).fetchone()
         if row is None:
-            raise KeyError(self._key(reference))
+            raise KeyError(self.evidence_key(reference))
         payload = bytes(row[0])
         if sha256_hex(payload) != reference.content_hash:
             raise ValueError("evidence payload hash mismatch")
@@ -289,14 +289,26 @@ class EvidenceStore:
         row = self._connection.execute(
             "SELECT payload, request_payload, raw_response_payload, interpretation_payload "
             "FROM evidence WHERE evidence_key = ?",
-            (self._key(reference),),
+            (self.evidence_key(reference),),
         ).fetchone()
         if row is None:
-            raise KeyError(self._key(reference))
-        payload = bytes(row[0])
-        request_payload = None if row[1] is None else bytes(row[1])
-        raw_response_payload = None if row[2] is None else bytes(row[2])
-        interpretation_payload = None if row[3] is None else bytes(row[3])
+            raise KeyError(self.evidence_key(reference))
+        return self.verify_record(reference, *row)
+
+    @staticmethod
+    def verify_record(
+        reference: EvidenceRef,
+        payload: bytes,
+        request_payload: bytes | None,
+        raw_response_payload: bytes | None,
+        interpretation_payload: bytes | None,
+    ) -> EvidenceRecord:
+        """Validate one retained row without a second query or a writable connection."""
+        if not isinstance(payload, bytes) or any(
+            part is not None and not isinstance(part, bytes)
+            for part in (request_payload, raw_response_payload, interpretation_payload)
+        ):
+            raise ValueError("evidence payloads must be bytes")
         if sha256_hex(payload) != reference.content_hash:
             raise ValueError("evidence payload hash mismatch")
         # `put` and the legacy migration both write an empty hash exactly when there is

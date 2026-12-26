@@ -30,3 +30,12 @@ def test_secret_gate_fails_new_candidate_even_in_previously_reviewed_file():
     current["version"] = "future"
     with pytest.raises(ValueError):
         unreviewed_candidates(current, baseline)
+
+
+@pytest.mark.parametrize("version", [None, "", 1])
+def test_secret_gate_rejects_two_equally_invalid_versions(version):
+    with pytest.raises(ValueError, match="scanner version"):
+        unreviewed_candidates(
+            {"version": version, "results": {}},
+            {"scanner_version": version, "reviewed_nonsecrets": []},
+        )

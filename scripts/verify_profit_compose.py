@@ -4,10 +4,10 @@ import argparse
 import json
 import os
 import re
-import subprocess
 from pathlib import Path
 from typing import Any
 
+from oasis_agent import commands
 from oasis_agent.models.common import canonical_json, sha256_hex
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -263,7 +263,7 @@ def inspect(compose_file: Path = COMPOSE) -> dict[str, Any]:
         env = environment | {k: v for k, v in expected.items() if v is not None}
         # Fixed non-shell `docker compose ... config --format json` invocation: parses local YAML
         # from stdin with stripped host env and `--env-file os.devnull`; starts no containers.
-        result = subprocess.run(
+        result = commands.run(
             [
                 "docker",
                 "compose",
@@ -281,7 +281,6 @@ def inspect(compose_file: Path = COMPOSE) -> dict[str, Any]:
             ],
             env=env,
             input=snapshot,
-            capture_output=True,
             timeout=20,
             check=True,
         )

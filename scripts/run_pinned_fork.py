@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 import os
-import subprocess
 from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -12,6 +11,7 @@ from pathlib import Path
 
 from eth_hash.auto import keccak
 
+from oasis_agent import commands
 from oasis_agent.evidence.rpc_capture import BoundedExchangeRecorder
 from oasis_agent.models.common import canonical_json
 from oasis_agent.rpc.client import RpcClient
@@ -48,6 +48,7 @@ class PublicPoster:
     def post(self, payload: bytes) -> bytes:
         command = [
             "/usr/bin/curl",
+            "-q",
             "--http1.1",
             "--fail",
             "--silent",
@@ -62,14 +63,13 @@ class PublicPoster:
             command += ["-A", self.user_agent]
         command += ["--data-binary", "@-"]
         try:
-            return subprocess.run(
+            return commands.run(
                 command,
                 input=payload,
-                capture_output=True,
                 check=True,
                 timeout=25,
             ).stdout
-        except subprocess.CalledProcessError, subprocess.TimeoutExpired:
+        except commands.Failed, commands.TimedOut:
             # Match JsonRpcTransport's bounded read-retry contract. Do not expose
             # command arguments, endpoint credentials or upstream diagnostics.
             raise OSError("public RPC transport failed") from None
@@ -180,12 +180,12 @@ def main() -> None:
     manifest["suite"] = args.suite
     command = ["forge", "test", "--match-contract", contract, "-vvv"]
     with (args.output / "forge.log").open("wb") as log:
-        result = subprocess.run(
+        result = commands.run(
             command,
             cwd=Path(__file__).resolve().parents[1] / "contracts",
             env=env,
             stdout=log,
-            stderr=subprocess.STDOUT,
+            merge_errors=True,
             timeout=900,
             check=False,
         )

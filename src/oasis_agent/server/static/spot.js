@@ -1,16 +1,23 @@
 import { esc, apiGet, renderTable, renderStats } from "./core.js";
 
-// Integer USD micros -> "12.345678" without binary-float rounding of money.
+// Preserve every nonzero micro-dollar digit, including amounts below one cent.
+// parseJsonExact supplies decimal strings for integers outside the safe range.
+function scaledAmount(value, places) {
+  const raw = units(value);
+  if (!/^-?(0|[1-9]\d*)$/.test(raw)) return "–";
+  const sign = raw.startsWith("-") ? "-" : "";
+  const digits = raw.slice(sign.length).padStart(places + 1, "0");
+  const fraction = digits.slice(-places).replace(/0+$/, "").padEnd(2, "0");
+  return sign + digits.slice(0, -places) + "." + fraction;
+}
+
 export function usd(micros) {
-  if (!Number.isSafeInteger(micros)) return "–";
-  const sign = micros < 0 ? "-" : "";
-  const abs = Math.abs(micros);
-  return sign + Math.floor(abs / 1e6) + "." + String(abs % 1e6).padStart(6, "0").slice(0, 2);
+  return scaledAmount(micros, 6);
 }
 
 export function bps(value) {
-  if (!Number.isSafeInteger(value)) return "–";
-  return (value / 100).toFixed(2) + "%";
+  const text = scaledAmount(value, 2);
+  return text === "–" ? text : text + "%";
 }
 
 function when(seconds) {
@@ -359,13 +366,14 @@ export async function loadSpot() {
     proofStatus.classList.toggle("danger", true);
   };
   // A separate, optional source: its failure clears only its own panel.
-  const proofRead = apiGet("/api/v1/spot/fill-proof").then(value => ({ value }), error => ({ error }));
+  const read = path => apiGet(path, {quiet: true});
+  const proofRead = read("/api/v1/spot/fill-proof").then(value => ({ value }), error => ({ error }));
   let report, decisions, flips;
   try {
     [report, decisions, flips] = await Promise.all([
-      apiGet("/api/v1/spot/report"),
-      apiGet("/api/v1/spot/decisions?limit=50"),
-      apiGet("/api/v1/spot/assessments?limit=30&action=flip"),
+      read("/api/v1/spot/report"),
+      read("/api/v1/spot/decisions?limit=50"),
+      read("/api/v1/spot/assessments?limit=30&action=flip"),
     ]);
   } catch (error) {
     if (generation !== spotGeneration) return;
@@ -379,6 +387,8 @@ export async function loadSpot() {
   if (report?.execution_eligible !== false || !["shadow", "live"].includes(report.mode)
       || !report.operations || !report.paper_book || !report.signal_quality?.by_horizon_seconds
       || !Array.isArray(report.open_positions)
+      || (report.mode === "live" && typeof report.accounting?.book_observed !== "boolean")
+      || (report.accounting?.book_observed === false && report.open_positions.length > 0)
       || ![decisions, flips].every(result => result?.mode === report.mode
         && result.execution_eligible === false && Array.isArray(result.items))) {
     unavailable("现货响应不符合只读报告约定，已拒绝显示。");
@@ -393,7 +403,7 @@ export async function loadSpot() {
   const unknown = run.unknown_live_orders || 0;
   const gap = (run.transient_unpriceable || []).length;
   // A live run that stopped before reading the wallet has no observed book: never show
-  // paper cash, a zero or "no positions" for it. Absent flag = observed (older servers).
+  // paper cash, a zero or "no positions" for it.
   const observed = (report.accounting || {}).book_observed !== false;
   const UNOBSERVED = "未观测（尚无持久化的钱包余额观测）";
   const money = v => observed ? usd(v) : UNOBSERVED;
@@ -420,7 +430,7 @@ export async function loadSpot() {
     // itself is still unverified (balance delta plus sender receipt), not proven here.
     ...(live ? [{ label: "收据执行 gas wei（日志内已匹配订单，仅执行分项，未入账，资金结算未验证）",
       value: receiptFees(report) }] : []),
-    { label: "已实现 PnL USD", value: usd(book.realized_pnl_usd_micros),
+    { label: "已实现 PnL USD", value: money(book.realized_pnl_usd_micros),
       tone: book.realized_pnl_usd_micros < 0 ? "danger" : "" },
     { label: "平仓 / 盈利", value: book.closed_trades + " / " + book.winning_trades },
     { label: "最大回撤 USD", value: money(book.max_drawdown_usd_micros) },

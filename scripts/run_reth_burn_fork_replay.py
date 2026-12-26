@@ -20,7 +20,6 @@ import argparse
 import json
 import shutil
 import socket
-import subprocess
 import time
 import uuid
 from collections.abc import Callable
@@ -34,6 +33,8 @@ from eth_hash.auto import keccak
 from web3 import Web3
 from web3.types import TxReceipt
 
+from oasis_agent import commands
+from oasis_agent.fastpath.burn_competition import RETH_TOKEN as ROCKET_TOKEN_RETH_ADDRESS
 from oasis_agent.models.common import canonical_json, normalize_address, sha256_hex
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -56,7 +57,6 @@ _DEFAULT_EXECUTOR_ETH_WEI = 652_420_000_000_000_000
 _DEFAULT_STARTUP_TIMEOUT_S = 45
 
 # Canonical Ethereum Mainnet Rocket Pool rETH and prioritized rETH holder donors on fork.
-ROCKET_TOKEN_RETH_ADDRESS = "0xae78736cd615f374d3085123a210448e74fc6393"
 COMPETITOR_RETH_HOLDER_ADDRESS = "0x000000003f645570b6f04a9db0f0623c96a2b081"
 DEFAULT_RETH_DONOR_CANDIDATES: tuple[str, ...] = (
     COMPETITOR_RETH_HOLDER_ADDRESS,
@@ -194,31 +194,15 @@ def build_anvil_command(
         ]
         return cmd, None
     name = container_name or f"oasis-reth-fork-{uuid.uuid4().hex[:12]}"
-    cmd = [
-        "docker",
-        "run",
-        "--rm",
-        "--name",
-        name,
-        "-p",
-        f"127.0.0.1:{port}:{port}",
-        "--entrypoint",
-        "anvil",
-        docker_image,
-        "--hardfork",
-        "cancun",
-        "--chain-id",
-        str(_ETHEREUM_CHAIN_ID),
-        "--fork-url",
-        safe_url,
-        "--fork-block-number",
-        str(fork_block),
-        "--host",
-        # Container-internal bind only; host publish stays pinned to 127.0.0.1:{port}.
-        "0.0.0.0",  # nosec B104
-        "--port",
-        str(port),
-    ]
+    cmd = commands.docker_anvil(
+        name=name,
+        image=docker_image,
+        port=port,
+        chain_id=_ETHEREUM_CHAIN_ID,
+        hardfork="cancun",
+        fork_url=safe_url,
+        block=fork_block,
+    )
     return cmd, name
 
 
@@ -500,23 +484,6 @@ def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
-
-
-def _stop_anvil(proc: subprocess.Popen[bytes], container_name: str | None) -> None:
-    if container_name is not None:
-        subprocess.run(
-            ["docker", "rm", "-f", container_name],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
 
 
 def _rpc_request(w3: Web3, method: str, params: list[Any]) -> Any:
@@ -992,14 +959,13 @@ def run_fork_replay(
         fork_block=fork_block,
         docker_image=docker_image,
     )
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    proc = commands.Child(cmd)
     try:
         w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 15}))
         deadline = time.monotonic() + startup_timeout_s
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-                raise RuntimeError(f"anvil exited early ({proc.returncode}): {stderr.strip()}")
+                raise RuntimeError(f"anvil exited early ({proc.returncode})")
             if w3.is_connected():
                 break
             time.sleep(0.1)
@@ -1021,7 +987,7 @@ def run_fork_replay(
             use_access_list_on_exact=use_access_list_on_exact,
         )
     finally:
-        _stop_anvil(proc, container_name)
+        commands.stop_anvil(proc, container_name)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(canonical_json(report))

@@ -1,6 +1,6 @@
 """Read-only, version-bound access to evidence and hash-linked journals.
 
-Connections are query-only and confined to the server event-loop thread.
+Connections are query-only and confined to the dedicated read worker.
 Each journal cache probe uses SQLite data_version on the same persistent
 connection inside a read transaction. Any external SQLite commit invalidates
 validation, including edits that preserve row count and tail digest. A cold
@@ -10,18 +10,26 @@ an atomic cross-database snapshot. Direct file mutation outside SQLite is not
 supported; operators must stop the server before replacing journal files.
 """
 
-import hashlib
-import json
+import re
 import sqlite3
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from ..models.common import canonical_json, sha256_hex
+from ..evidence.store import EvidenceStore
+from ..models.common import (
+    BlockRef,
+    EvidenceRef,
+    canonical_json,
+    evidence_ref_from_json,
+    sha256_hex,
+)
 from ..reporting.lp_readiness import LpReleaseAssessment, parse_assessment
+from ..rpc.protocol import strict_json_value
 from .config import ServerConfig
+from .console_contract import validate_projection
 
 SHADOW_HEALTH_SCHEMA = "oasis.shadow-health.v1"
 SHADOW_DECISION_SCHEMA = "oasis.shadow-lp-decision.v1"
@@ -46,11 +54,53 @@ EXECUTION_EVENT_FIELDS_V2 = EXECUTION_EVENT_FIELDS_V1 | {"recovery"}
 SHADOW_DECISION_VALUES = frozenset({"hold", "halt", "recenter", "remove", "reduce", "unwind"})
 ZERO_HASH = "0" * 64
 
-_EVIDENCE_COLUMNS = (
-    "evidence_key, content_hash, kind, payload, chain_id, block_number, block_hash, "
+_EVIDENCE_SELECT = (
+    "SELECT evidence_key, content_hash, kind, payload, chain_id, block_number, block_hash, "
     "source, retrieved_at, request_hash, raw_response_hash, interpretation_hash, "
-    "schema_version"
+    "schema_version, request_payload, raw_response_payload, interpretation_payload FROM evidence"
 )
+_EVIDENCE_ORDER = " ORDER BY retrieved_at DESC, evidence_key LIMIT :limit OFFSET :offset"
+# Keep plain equality predicates for index lookups. Both SQL statements for each
+# filter shape are fixed before any request, including the unfiltered page.
+_EVIDENCE_PAGES: dict[tuple[str, ...], tuple[str, str]] = {
+    (): (
+        "SELECT COUNT(*) FROM evidence",
+        _EVIDENCE_SELECT + _EVIDENCE_ORDER,
+    ),
+    ("kind",): (
+        "SELECT COUNT(*) FROM evidence WHERE kind = :kind",
+        _EVIDENCE_SELECT + " WHERE kind = :kind" + _EVIDENCE_ORDER,
+    ),
+    ("chain_id",): (
+        "SELECT COUNT(*) FROM evidence WHERE chain_id = :chain_id",
+        _EVIDENCE_SELECT + " WHERE chain_id = :chain_id" + _EVIDENCE_ORDER,
+    ),
+    ("source",): (
+        "SELECT COUNT(*) FROM evidence WHERE source = :source",
+        _EVIDENCE_SELECT + " WHERE source = :source" + _EVIDENCE_ORDER,
+    ),
+    ("kind", "chain_id"): (
+        "SELECT COUNT(*) FROM evidence WHERE kind = :kind AND chain_id = :chain_id",
+        _EVIDENCE_SELECT + " WHERE kind = :kind AND chain_id = :chain_id" + _EVIDENCE_ORDER,
+    ),
+    ("kind", "source"): (
+        "SELECT COUNT(*) FROM evidence WHERE kind = :kind AND source = :source",
+        _EVIDENCE_SELECT + " WHERE kind = :kind AND source = :source" + _EVIDENCE_ORDER,
+    ),
+    ("chain_id", "source"): (
+        "SELECT COUNT(*) FROM evidence WHERE chain_id = :chain_id AND source = :source",
+        _EVIDENCE_SELECT + " WHERE chain_id = :chain_id AND source = :source" + _EVIDENCE_ORDER,
+    ),
+    ("kind", "chain_id", "source"): (
+        (
+            "SELECT COUNT(*) FROM evidence "
+            "WHERE kind = :kind AND chain_id = :chain_id AND source = :source"
+        ),
+        _EVIDENCE_SELECT
+        + " WHERE kind = :kind AND chain_id = :chain_id AND source = :source"
+        + _EVIDENCE_ORDER,
+    ),
+}
 
 
 class ReadOnlyError(Exception):
@@ -91,15 +141,18 @@ class _ValidatedSnapshot:
 
 
 def _open_ro(path: Path) -> sqlite3.Connection:
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
     connection.execute("PRAGMA query_only=ON")
     return connection
 
 
 def _decode(payload: bytes, seq: int, previous: str, digest: str) -> dict[str, object]:
+    if not isinstance(payload, bytes):
+        raise ReadOnlyError("journal payload must be bytes")
     try:
-        data = json.loads(payload)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = strict_json_value(payload)
+        validate_projection(data)
+    except (ValueError, RecursionError) as exc:
         raise ReadOnlyError("journal record is not valid JSON") from exc
     if not isinstance(data, dict):
         raise ReadOnlyError("journal record is not a JSON object")
@@ -109,11 +162,59 @@ def _decode(payload: bytes, seq: int, previous: str, digest: str) -> dict[str, o
         or data.get("previous") != previous
     ):
         raise ReadOnlyError("journal record position mismatch")
-    if hashlib.sha256(payload).hexdigest() != digest:
+    if sha256_hex(payload) != digest:
         raise ReadOnlyError("journal record digest mismatch")
     if canonical_json(data) != payload:
         raise ReadOnlyError("journal record is not canonical JSON")
     return data
+
+
+def _validate_observation(data: dict[str, object], previous_block: object) -> None:
+    # Older projections use an offset timestamp. The current writer uses Unix seconds.
+    observed = data["observed_at"]
+    if isinstance(observed, str):
+        if datetime.fromisoformat(observed).utcoffset() is None:
+            raise ReadOnlyError("observation timestamp is missing its time zone")
+    elif type(observed) is not int or observed < 0:
+        raise ReadOnlyError("invalid observation timestamp")
+
+    reasons = data.get("reasons")
+    if (
+        not isinstance(reasons, list)
+        or not all(isinstance(reason, str) and reason for reason in reasons)
+        or bool(reasons) != (data["decision"] == "HALT")
+    ):
+        raise ReadOnlyError("observation reason mismatch")
+
+    # ShadowJournal.fault can only repeat the previous block, including None
+    # when acquisition failed before the first successful observation.
+    if data["evidence"] is None:
+        if reasons != ["acquisition_failure"] or canonical_json(data["block"]) != canonical_json(
+            previous_block
+        ):
+            raise ReadOnlyError("missing observation evidence")
+        return
+
+    ref = evidence_ref_from_json(data["evidence"])
+    if (
+        ref.block is None
+        or not isinstance(ref.kind, str)
+        or not isinstance(ref.source, str)
+        or type(ref.schema_version) is not int
+        or not re.fullmatch(r"0x[0-9a-f]{64}", ref.block.block_hash)
+        or not all(
+            re.fullmatch(r"[0-9a-f]{64}", digest)
+            for digest in (
+                ref.content_hash,
+                ref.request_hash,
+                ref.raw_response_hash,
+                ref.interpretation_hash,
+            )
+        )
+        or canonical_json(asdict(ref)) != canonical_json(data["evidence"])
+        or canonical_json(asdict(ref.block)) != canonical_json(data["block"])
+    ):
+        raise ReadOnlyError("invalid observation evidence binding")
 
 
 def _validate_observation_chain(connection: sqlite3.Connection) -> tuple[dict[str, object], ...]:
@@ -124,18 +225,26 @@ def _validate_observation_chain(connection: sqlite3.Connection) -> tuple[dict[st
     ):
         if seq != len(records) + 1:
             raise ReadOnlyError("observation journal sequence gap")
-        data = _decode(bytes(payload), int(seq), previous, str(digest))
+        data = _decode(payload, int(seq), previous, str(digest))
         if (
             data.get("schema") != SHADOW_HEALTH_SCHEMA
             or data.get("execution_eligible") is not False
+            or data.get("strategy_qualification") != "unresolved"
+            or data.get("decision") not in ("HOLD", "HALT")
+            or not {"block", "observed_at", "evidence"} <= data.keys()
+            or (records and records[-1]["decision"] == "HALT" and data["decision"] != "HALT")
         ):
             raise ReadOnlyError("shadow health record schema violated")
+        _validate_observation(data, records[-1]["block"] if records else None)
         records.append(data | {"digest": digest})
         previous = str(digest)
     return tuple(records)
 
 
-def _validate_decision_chain(connection: sqlite3.Connection) -> tuple[dict[str, object], ...]:
+def _validate_decision_chain(
+    connection: sqlite3.Connection, observations: tuple[dict[str, object], ...]
+) -> tuple[dict[str, object], ...]:
+    by_digest = {record["digest"]: record for record in observations}
     records: list[dict[str, object]] = []
     previous = ZERO_HASH
     for seq, payload, digest in connection.execute(
@@ -143,14 +252,31 @@ def _validate_decision_chain(connection: sqlite3.Connection) -> tuple[dict[str, 
     ):
         if seq != len(records) + 1:
             raise ReadOnlyError("decision journal sequence gap")
-        data = _decode(bytes(payload), int(seq), previous, str(digest))
+        data = _decode(payload, int(seq), previous, str(digest))
         if (
             data.get("schema") != SHADOW_DECISION_SCHEMA
             or data.get("execution_eligible") is not False
-            or data.get("decision") not in SHADOW_DECISION_VALUES
+            or data.get("strategy_qualification") != "unresolved"
+            or not isinstance(data.get("decision"), str)
+            or data["decision"] not in SHADOW_DECISION_VALUES
+            or (records and records[-1]["decision"] == "halt" and data["decision"] != "halt")
             or not isinstance(data.get("health_digest"), str)
         ):
             raise ReadOnlyError("shadow decision record schema violated")
+        health = by_digest.get(data["health_digest"])
+        if health is None:
+            raise ReadOnlyError("decision health evidence is missing")
+        # Match the writer's snapshot binding. Canonical bytes also distinguish
+        # booleans, integer base units and floating-point lookalikes.
+        if (
+            data.get("health") != health["decision"]
+            or (health["decision"] == "HALT" and data["decision"] != "halt")
+            or any(
+                field not in data or canonical_json(data[field]) != canonical_json(health[field])
+                for field in ("block", "observed_at", "evidence")
+            )
+        ):
+            raise ReadOnlyError("decision and health snapshot disagree")
         records.append(data | {"digest": digest})
         previous = str(digest)
     return tuple(records)
@@ -162,7 +288,9 @@ def _validate_execution_chain(
     policy_row = connection.execute("SELECT payload FROM policy WHERE id=1").fetchone()
     if policy_row is None:
         raise ReadOnlyError("execution journal policy missing")
-    policy_payload = bytes(policy_row[0])
+    policy_payload = policy_row[0]
+    if not isinstance(policy_payload, bytes):
+        raise ReadOnlyError("execution journal policy must be bytes")
     policy_hash = sha256_hex(policy_payload)
     records: list[dict[str, object]] = []
     previous = ZERO_HASH
@@ -172,7 +300,7 @@ def _validate_execution_chain(
     ):
         if int(seq) != sequence + 1:
             raise ReadOnlyError("execution journal sequence gap")
-        data = _decode(bytes(payload), int(seq), previous, str(digest))
+        data = _decode(payload, int(seq), previous, str(digest))
         schema = data.get("schema")
         allowed_fields = EXECUTION_EVENT_FIELDS_V1 if schema == EXECUTION_SCHEMA_V1 else None
         if schema in {EXECUTION_SCHEMA_V2, EXECUTION_SCHEMA_V3}:
@@ -182,7 +310,7 @@ def _validate_execution_chain(
         if data.get("policy_hash") != policy_hash:
             raise ReadOnlyError("execution journal policy mismatch")
         nonce = data.get("nonce")
-        if not isinstance(nonce, int) or nonce < 0:
+        if type(nonce) is not int or nonce < 0:
             raise ReadOnlyError("execution journal nonce violated")
         if not isinstance(data.get("state"), str):
             raise ReadOnlyError("execution journal state violated")
@@ -192,83 +320,101 @@ def _validate_execution_chain(
     return tuple(records), policy_hash
 
 
-def _evidence_filters(
-    kind: str | None, chain_id: int | None, source: str | None
-) -> tuple[list[str], list[object]]:
-    """Return allowlisted WHERE fragments and their bound parameters."""
-    clauses: list[str] = []
-    params: list[object] = []
-    if kind is not None:
-        clauses.append("kind = ?")
-        params.append(kind)
-    if chain_id is not None:
-        clauses.append("chain_id = ?")
-        params.append(chain_id)
-    if source is not None:
-        clauses.append("source = ?")
-        params.append(source)
-    return clauses, params
-
-
-def _row_to_record(row: sqlite3.Row | tuple[object, ...]) -> dict[str, object]:
-    # sqlite3.Row is not a plain tuple to the type checker, so normalize first;
-    # every column is then narrowed explicitly below and malformed storage fails
-    # closed instead of producing a half-typed record.
-    values: tuple[object, ...] = tuple(row)
+def _row_to_record(row: tuple[object, ...]) -> dict[str, object]:
     (
         key,
         content_hash,
-        kind_value,
+        kind,
         payload,
-        chain_id_value,
-        block_number,
+        chain_id,
+        number,
         block_hash,
-        source_value,
+        source,
         retrieved_at,
         request_hash,
-        raw_response_hash,
+        raw_hash,
         interpretation_hash,
-        schema_version,
-    ) = values
-    if not isinstance(payload, bytes):
-        raise ReadOnlyError("evidence payload not bytes")
-    if sha256_hex(payload) != str(content_hash):
-        raise ReadOnlyError("evidence payload hash mismatch")
-    block: dict[str, object] | None = None
-    chain_id: int | None = None
-    if chain_id_value is not None and block_number is not None:
-        if not isinstance(chain_id_value, int) or not isinstance(block_number, int):
-            raise ReadOnlyError("evidence block fields not integers")
-        chain_id = chain_id_value
-        block = {
-            "chain_id": chain_id,
-            "number": block_number,
-            "block_hash": str(block_hash),
-        }
-    if not isinstance(schema_version, int):
-        raise ReadOnlyError("evidence schema_version not integer")
-    return {
-        "evidence_key": str(key),
-        "content_hash": str(content_hash),
-        "kind": str(kind_value),
-        "chain_id": chain_id,
-        "block": block,
-        "source": str(source_value),
-        "retrieved_at": str(retrieved_at),
-        "request_hash": str(request_hash),
-        "raw_response_hash": str(raw_response_hash),
-        "interpretation_hash": str(interpretation_hash),
-        "schema_version": schema_version,
-        "payload": _maybe_decode_payload(payload),
-    }
-
-
-def _maybe_decode_payload(payload: bytes) -> object:
+        version,
+        request,
+        raw,
+        interpretation,
+    ) = row
+    block = None
+    if (chain_id, number, block_hash) != (None, None, None):
+        if (
+            type(chain_id) is not int
+            or type(number) is not int
+            or not isinstance(block_hash, str)
+            or not re.fullmatch(r"0x[0-9a-f]{64}", block_hash)
+        ):
+            raise ReadOnlyError("incomplete evidence block")
+        try:
+            block = BlockRef(chain_id, number, block_hash)
+        except ValueError as exc:
+            raise ReadOnlyError("invalid evidence block") from exc
+    if (
+        not isinstance(kind, str)
+        or not isinstance(source, str)
+        or not isinstance(retrieved_at, str)
+        or not retrieved_at
+        or not isinstance(content_hash, str)
+        or not isinstance(request_hash, str)
+        or not isinstance(raw_hash, str)
+        or not isinstance(interpretation_hash, str)
+        or type(version) is not int
+        or not isinstance(payload, bytes)
+        or not (request is None or isinstance(request, bytes))
+        or not (raw is None or isinstance(raw, bytes))
+        or not (interpretation is None or isinstance(interpretation, bytes))
+    ):
+        raise ReadOnlyError("invalid evidence row")
     try:
-        value = json.loads(payload)
-    except UnicodeDecodeError, json.JSONDecodeError:
-        return payload.hex()
-    return value
+        ref = EvidenceRef(
+            kind,
+            content_hash,
+            block,
+            source,
+            retrieved_at,
+            request_hash,
+            raw_hash,
+            interpretation_hash,
+            version,
+        )
+        EvidenceStore.verify_record(ref, payload, request, raw, interpretation)
+        if EvidenceStore.evidence_key(ref) != key:
+            raise ValueError("evidence identity mismatch")
+    except ValueError as exc:
+        raise ReadOnlyError("evidence identity or payload hash mismatch") from exc
+    # Retain opaque bytes, including ambiguous JSON, without inventing a
+    # decoded meaning. Verify the result can be serialized as UTF-8.
+    try:
+        decoded = strict_json_value(payload)
+        validate_projection(decoded, exact=True)
+        encoding = "json"
+    except ValueError, RecursionError:
+        decoded = payload.hex()
+        encoding = "hex"
+    return {
+        "evidence_key": key,
+        "content_hash": content_hash,
+        "kind": kind,
+        "chain_id": chain_id,
+        "block": None
+        if block is None
+        else {
+            "chain_id": block.chain_id,
+            "number": block.number,
+            "block_hash": block.block_hash,
+        },
+        "source": source,
+        "retrieved_at": retrieved_at,
+        "request_hash": request_hash,
+        "raw_response_hash": raw_hash,
+        "interpretation_hash": interpretation_hash,
+        "schema_version": version,
+        "payload": decoded,
+        "payload_encoding": encoding,
+    }
 
 
 class ReadOnlyDatabases:
@@ -322,10 +468,7 @@ class ReadOnlyDatabases:
                 self._snapshots.pop(source, None)
                 if source == "shadow":
                     observations = _validate_observation_chain(connection)
-                    decisions = _validate_decision_chain(connection)
-                    health_digests = {record["digest"] for record in observations}
-                    if any(record["health_digest"] not in health_digests for record in decisions):
-                        raise ReadOnlyError("decision health evidence is missing")
+                    decisions = _validate_decision_chain(connection, observations)
                     snapshot = _ValidatedSnapshot(probe, observations, decisions)
                 else:
                     snapshot = _ValidatedSnapshot(
@@ -333,18 +476,23 @@ class ReadOnlyDatabases:
                     )
             self._snapshots[source] = snapshot
             return snapshot
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, TypeError, ValueError, RecursionError) as exc:
             self._snapshots.pop(source, None)
             raise ReadOnlyError("journal database unreadable") from exc
 
     # ----- Shadow health chain -----
 
+    def shadow_chains(
+        self,
+    ) -> tuple[tuple[dict[str, object], ...], tuple[dict[str, object], ...]]:
+        """Return health and decisions from a single validated SQLite snapshot."""
+        snapshot = self._validated("shadow")
+        return snapshot.observations, snapshot.decisions
+
     def health_chain(self) -> tuple[dict[str, object], ...]:
-        self._require(self._shadow, "shadow")
         return self._validated("shadow").observations
 
     def decision_chain(self) -> tuple[dict[str, object], ...]:
-        self._require(self._shadow, "shadow")
         return self._validated("shadow").decisions
 
     # ----- Evidence -----
@@ -360,21 +508,17 @@ class ReadOnlyDatabases:
     ) -> Page:
         """Serve a validated evidence page with filtering pushed into SQL."""
         connection = self._require(self._evidence, "evidence")
-        clauses, params = _evidence_filters(kind, chain_id, source)
-        # WHERE fragments come only from the allowlist in _evidence_filters;
-        # every filter value is bound as a parameter, never interpolated.
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        filters = {"kind": kind, "chain_id": chain_id, "source": source}
+        params = {key: value for key, value in filters.items() if value is not None}
+        count_statement, page_statement = _EVIDENCE_PAGES[tuple(params)]
         try:
-            count_statement = "SELECT COUNT(*) FROM evidence" + where  # nosec B608
-            total = int(connection.execute(count_statement, params).fetchone()[0])
-            rows = connection.execute(
-                "SELECT "  # nosec B608 - fixed allowlisted columns and fragments
-                + _EVIDENCE_COLUMNS
-                + " FROM evidence"
-                + where
-                + " ORDER BY retrieved_at DESC LIMIT ? OFFSET ?",
-                (*params, limit, offset),
-            ).fetchall()
+            with connection:
+                connection.execute("BEGIN")
+                total = int(connection.execute(count_statement, params).fetchone()[0])
+                rows = connection.execute(
+                    page_statement,
+                    {**params, "limit": limit, "offset": offset},
+                ).fetchall()
         except sqlite3.Error as exc:
             raise ReadOnlyError("evidence database unreadable") from exc
         return Page(items=tuple(_row_to_record(row) for row in rows), total=total, next_seq=None)
@@ -383,9 +527,7 @@ class ReadOnlyDatabases:
         connection = self._require(self._evidence, "evidence")
         try:
             row = connection.execute(
-                "SELECT "  # nosec B608 - allowlisted columns, key bound as parameter
-                + _EVIDENCE_COLUMNS
-                + " FROM evidence WHERE evidence_key = ?",
+                _EVIDENCE_SELECT + " WHERE evidence_key = ?",
                 (evidence_key,),
             ).fetchone()
         except sqlite3.Error as exc:
@@ -395,7 +537,6 @@ class ReadOnlyDatabases:
     # ----- Execution journal -----
 
     def execution_events(self) -> tuple[tuple[dict[str, object], ...], str]:
-        self._require(self._execution, "execution")
         events, policy_hash = self._validated("execution").execution
         return events, policy_hash
 
@@ -415,7 +556,7 @@ class ReadOnlyDatabases:
             "total_events": len(events),
             "intent_count": len(by_intent),
             "open_intents": len(open_records),
-            "latest": events[-1] | {"digest": events[-1]["digest"]} if events else None,
+            "latest": events[-1] if events else None,
         }
 
     # ----- Readiness -----
@@ -461,7 +602,11 @@ class ReadOnlyDatabases:
                 if name == "shadow":
                     self._validated("shadow")
                 elif name == "evidence":
-                    connection.execute("SELECT 1 FROM evidence LIMIT 1").fetchone()
+                    # This is a schema/readability probe. Full provenance and
+                    # byte verification is scoped to each requested page or key.
+                    connection.execute(_EVIDENCE_SELECT + " LIMIT 0")
+                    statuses[name] = DataSourceStatus(True, "readable")
+                    continue
                 else:
                     self._validated("execution")
                 statuses[name] = DataSourceStatus(True, "verified")

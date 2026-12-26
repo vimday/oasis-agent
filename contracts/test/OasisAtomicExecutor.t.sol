@@ -4,12 +4,8 @@ pragma solidity 0.8.26;
 import { Test } from "forge-std/Test.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
+import { IUniswapV3SwapCallback } from "../src/interfaces/IUniswapV3SwapCallback.sol";
 import { OasisAtomicExecutor } from "../src/OasisAtomicExecutor.sol";
-
-interface IOasisV3CallbackReceiver {
-    function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data)
-        external;
-}
 
 /// @notice Lightweight ERC-20 test token with optional transfer fee and reentrancy hook.
 contract MockAtomicERC20 is IERC20 {
@@ -235,7 +231,7 @@ abstract contract BaseMockV3Pool {
         amount0 = zeroForOne ? int256(amountIn) : -int256(amountOut);
         // forge-lint: disable-next-line(unsafe-typecast)
         amount1 = zeroForOne ? -int256(amountOut) : int256(amountIn);
-        IOasisV3CallbackReceiver(msg.sender).uniswapV3SwapCallback(amount0, amount1, data);
+        IUniswapV3SwapCallback(msg.sender).uniswapV3SwapCallback(amount0, amount1, data);
 
         uint256 inBalAfter = IERC20(tokenIn).balanceOf(address(this));
         require(inBalAfter >= inBalBefore + amountIn, "IIA");

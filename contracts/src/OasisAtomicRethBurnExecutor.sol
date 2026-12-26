@@ -13,6 +13,7 @@ import { Currency } from "@uniswap/v4-core/src/types/Currency.sol";
 import { PoolKey } from "@uniswap/v4-core/src/types/PoolKey.sol";
 import { SwapParams } from "@uniswap/v4-core/src/types/PoolOperation.sol";
 
+import { IUniswapV3SwapCallback } from "./interfaces/IUniswapV3SwapCallback.sol";
 import { IRocketMinipool, IRocketTokenRETH } from "./OasisInventoryBurnExecutor.sol";
 
 /// @notice Minimal Ekubo Core singleton interface for flash-accounting locks.
@@ -31,12 +32,6 @@ interface IUniswapV3Pool {
         uint160 sqrtPriceLimitX96,
         bytes calldata data
     ) external returns (int256 amount0, int256 amount1);
-}
-
-/// @notice Canonical Uniswap v3 swap callback (`0xfa461e33`).
-interface IUniswapV3SwapCallback {
-    function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data)
-        external;
 }
 
 /// @notice Minimal canonical WETH9 interface (native ETH wrap).

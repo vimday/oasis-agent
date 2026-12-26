@@ -1,0 +1,269 @@
+序号,扫描器,规则,原始路径,原始行号,处置
+1,Bandit,B311,scripts/analyze_eth_v2_tail_depth.py,109,见证路径按版本化 SHA-256 排名取样，保留原历史结果。
+2,Bandit,B101,scripts/benchmark_server_reads.py,36,冷读行数必须等于配置的样本行数。
+3,Bandit,B105,scripts/build_quote_ground_truth.py,170,逐跳资产和精度缺失时统一保留 null，不推断资产。
+4,Bandit,B105,scripts/build_quote_ground_truth.py,171,逐跳资产和精度缺失时统一保留 null，不推断资产。
+5,Bandit,B404,scripts/capture_token_research.py,12,移除直接的 subprocess 依赖。GMGN 只读命令、临时目录、双管道合计限额和 35 秒期限。
+6,Bandit,B607,scripts/capture_token_research.py,73,按绝对目录查找并核验可执行文件。GMGN 只读命令、临时目录、双管道合计限额和 35 秒期限。
+7,Bandit,B603,scripts/capture_token_research.py,73,无 shell 参数向量执行。GMGN 只读命令、临时目录、双管道合计限额和 35 秒期限。
+8,Bandit,B101,scripts/capture_wallet_balances.py,85,用非负整数区块时间校验钱包观测年龄，缺失或异常时中止。
+9,Bandit,B404,scripts/check_dashboard.py,6,移除直接的 subprocess 依赖。固定 Node 模块链接器，输入由 stdin 传递，不执行页面。
+10,Bandit,B603,scripts/check_dashboard.py,71,无 shell 参数向量执行。固定 Node 模块链接器，输入由 stdin 传递，不执行页面。
+11,Bandit,B404,scripts/check_live_quality.py,11,移除直接的 subprocess 依赖。固定检查命令，组级超时回收并保留失败日志。
+12,Bandit,B404,scripts/check_secrets.py,4,移除直接的 subprocess 依赖。当前解释器固定 detect_secrets 模块，限定扫描范围和时限。
+13,Bandit,B603,scripts/check_secrets.py,40,无 shell 参数向量执行。当前解释器固定 detect_secrets 模块，限定扫描范围和时限。
+14,Bandit,B101,scripts/probe_base_cl_quote_exactness.py,110,先验证聚合 RPC 返回的十六进制整字节格式，再解码。
+15,Bandit,B101,scripts/probe_base_cl_quote_exactness.py,133,校验 Aerodrome tick spacing 是合法的正 int24。
+16,Bandit,B101,scripts/probe_reth_cl_tick_bitmaps.py,579,批量模式缺少匹配内核时先拒绝，再进入计算。
+17,Bandit,B404,scripts/probe_v4_testnet.py,5,移除直接的 subprocess 依赖。固定系统 curl，首参数 -q 禁用用户配置，保留原请求字节和超时限制。
+18,Bandit,B603,scripts/probe_v4_testnet.py,44,无 shell 参数向量执行。固定系统 curl，首参数 -q 禁用用户配置，保留原请求字节和超时限制。
+19,Bandit,B404,scripts/provision_live_key.py,11,移除直接的 subprocess 依赖。仅通过受检 Docker 客户端传入原有限权命令。
+20,Bandit,B404,scripts/resume_lp_action_discovery.py,13,移除直接的 subprocess 依赖。固定系统 curl，首参数 -q 禁用用户配置，保留原请求字节和超时限制。
+21,Bandit,B603,scripts/resume_lp_action_discovery.py,49,无 shell 参数向量执行。固定系统 curl，首参数 -q 禁用用户配置，保留原请求字节和超时限制。
+22,Bandit,B101,scripts/review_live_feed_transition.py,42,缺少原始服务日志时拒绝生成切换检查结果。
+23,Bandit,B404,scripts/run_account_risk_shadow.py,23,移除直接的 subprocess 依赖。固定观测脚本和参数，最长 900 秒，失败不更新状态。
+24,Bandit,B603,scripts/run_account_risk_shadow.py,347,无 shell 参数向量执行。固定观测脚本和参数，最长 900 秒，失败不更新状态。
+25,Bandit,B404,scripts/run_aleph_live_execution_drill.py,38,移除直接的 subprocess 依赖。受检 Anvil 会话，Docker 仅发布到主机回环端口，限制清理目标。
+26,Bandit,B603,scripts/run_aleph_live_execution_drill.py,400,无 shell 参数向量执行。受检 Anvil 会话，Docker 仅发布到主机回环端口，限制清理目标。
+27,Bandit,B607,scripts/run_aleph_live_execution_drill.py,406,按绝对目录查找并核验可执行文件。仅允许清理命名匹配的演练容器，始终回收本机子进程。
+28,Bandit,B603,scripts/run_aleph_live_execution_drill.py,406,无 shell 参数向量执行。仅允许清理命名匹配的演练容器，始终回收本机子进程。
+29,Bandit,B603,scripts/run_aleph_live_execution_drill.py,426,无 shell 参数向量执行。使用独立演练模块和有界 READY 握手，移除解释器内联源码。
+30,Bandit,B101,scripts/run_aleph_live_execution_drill.py,434,以有截止时间的 READY 整行握手替代依赖管道存在的断言。
+31,Bandit,B101,scripts/run_aleph_live_execution_drill.py,851,在提交本地演练前核对 executeBatch 选择器。
+32,Bandit,B101,scripts/run_aleph_mev_validation.py,890,拒绝非字符串或非规范的聚合 RPC 字节串。
+33,Bandit,B101,scripts/run_aleph_mev_validation.py,1011,没有当前 tick 时不进行覆盖分析。
+34,Bandit,B101,scripts/run_aleph_mev_validation.py,1442,集中流动性状态必须同时包含价格、tick 和流动性。
+35,Bandit,B101,scripts/run_aleph_mev_validation.py,1550,快速路径缺池图时拒绝处理。
+36,Bandit,B101,scripts/run_aleph_mev_validation.py,1692,慢速路径缺池图时拒绝处理。
+37,Bandit,B404,scripts/run_atomic_reth_burn_fork_replay.py,39,移除直接的 subprocess 依赖。受检 Anvil 会话，Docker 仅发布到主机回环端口，限制清理目标。
+38,Bandit,B105,scripts/run_atomic_reth_burn_fork_replay.py,113,复用 burn_competition.RETH_TOKEN 的主网公开合约地址，删除重复字面值。
+39,Bandit,B607,scripts/run_atomic_reth_burn_fork_replay.py,1296,按绝对目录查找并核验可执行文件。仅允许清理命名匹配的演练容器，始终回收本机子进程。
+40,Bandit,B603,scripts/run_atomic_reth_burn_fork_replay.py,1296,无 shell 参数向量执行。仅允许清理命名匹配的演练容器，始终回收本机子进程。
+41,Bandit,B101,scripts/run_atomic_reth_burn_fork_replay.py,1782,解析 v4 事件前核验预期池身份已存在。
+42,Bandit,B603,scripts/run_atomic_reth_burn_fork_replay.py,1946,无 shell 参数向量执行。受检 Anvil 会话，Docker 仅发布到主机回环端口，限制清理目标。
+43,Bandit,B404,scripts/run_deploy_checklist.py,25,移除直接的 subprocess 依赖。固定系统 curl，首参数 -q 禁用用户配置，保留原请求字节和超时限制。
+44,Bandit,B603,scripts/run_deploy_checklist.py,132,无 shell 参数向量执行。固定系统 curl，首参数 -q 禁用用户配置，保留原请求字节和超时限制。
+45,Bandit,B101,scripts/run_deploy_checklist.py,939,缺少钩子费率绑定时终止检查。
+46,Bandit,B404,scripts/run_eth_v2_forward_shadow.py,10,移除直接的 subprocess 依赖。固定系统 curl，首参数 -q 禁用用户配置，保留原请求字节和超时限制。
+47,Bandit,B603,scripts/run_eth_v2_forward_shadow.py,234,无 shell 参数向量执行。固定系统 curl，首参数 -q 禁用用户配置，保留原请求字节和超时限制。
+48,Bandit,B404,scripts/run_inventory_vs_atomic_benchmark.py,27,移除直接的 subprocess 依赖。受检 Anvil 会话，Docker 仅发布到主机回环端口，限制清理目标。
+49,Bandit,B105,scripts/run_inventory_vs_atomic_benchmark.py,58,复用 burn_competition.RETH_TOKEN 的主网公开合约地址，删除重复字面值。
+50,Bandit,B603,scripts/run_inventory_vs_atomic_benchmark.py,360,无 shell 参数向量执行。受检 Anvil 会话，Docker 仅发布到主机回环端口，限制清理目标。
+51,Bandit,B607,scripts/run_inventory_vs_atomic_benchmark.py,366,按绝对目录查找并核验可执行文件。仅允许清理命名匹配的演练容器，始终回收本机子进程。
+52,Bandit,B603,scripts/run_inventory_vs_atomic_benchmark.py,366,无 shell 参数向量执行。仅允许清理命名匹配的演练容器，始终回收本机子进程。
+53,Bandit,B404,scripts/run_live_shadow.py,13,移除直接的 subprocess 依赖。固定系统 curl，首参数 -q 禁用用户配置，保留原请求字节和超时限制。
+54,Bandit,B603,scripts/run_live_shadow.py,92,无 shell 参数向量执行。固定系统 curl，首参数 -q 禁用用户配置，保留原请求字节和超时限制。
+55,Bandit,B101,scripts/run_live_shadow.py,220,缺少 RPC 地址或为空字符串时中止。
+56,Bandit,B404,scripts/run_metric_local_probe.py,8,移除直接的 subprocess 依赖。固定 Anvil 路径并保留二进制指纹，隔离目录和环境。
+57,Bandit,B603,scripts/run_metric_local_probe.py,180,无 shell 参数向量执行。固定 Anvil 路径并保留二进制指纹，隔离目录和环境。
+58,Bandit,B404,scripts/run_mev_p0_p6_benchmark.py,12,移除直接的 subprocess 依赖。本机 Anvil 必须监听回环，退出后清理进程组。
+59,Bandit,B607,scripts/run_mev_p0_p6_benchmark.py,500,按绝对目录查找并核验可执行文件。本机 Anvil 必须监听回环，退出后清理进程组。
+60,Bandit,B603,scripts/run_mev_p0_p6_benchmark.py,500,无 shell 参数向量执行。本机 Anvil 必须监听回环，退出后清理进程组。
+61,Bandit,B101,scripts/run_mev_p0_p6_benchmark.py,662,本地基准调用前验证批处理选择器。
+62,Bandit,B101,scripts/run_multicall_100tick_campaign.py,2563,拒绝缺少采集对象或工作线程的混合采集。
+63,Bandit,B101,scripts/run_multicall_100tick_campaign.py,2564,缺少独立备用来源上限时不执行采集。
+64,Bandit,B101,scripts/run_multicall_100tick_campaign.py,2640,订阅 newHeads 前必须具备混合采集日志。
+65,Bandit,B105,scripts/run_multihop_toy_controls.py,8,从合成环路入口资产派生 CAPITAL_TOKEN，保持导入接口。
+66,Bandit,B404,scripts/run_pbs_bundle_fork_drill.py,62,移除直接的 subprocess 依赖。受检 Anvil 会话，Docker 仅发布到主机回环端口，限制清理目标。
+67,Bandit,B105,scripts/run_pbs_bundle_fork_drill.py,219,复用 burn_competition.RETH_TOKEN 的主网公开合约地址，删除重复字面值。
+68,Bandit,B607,scripts/run_pbs_bundle_fork_drill.py,1488,按绝对目录查找并核验可执行文件。仅允许清理命名匹配的演练容器，始终回收本机子进程。
+69,Bandit,B603,scripts/run_pbs_bundle_fork_drill.py,1488,无 shell 参数向量执行。仅允许清理命名匹配的演练容器，始终回收本机子进程。
+70,Bandit,B101,scripts/run_pbs_bundle_fork_drill.py,2375,解析 v4 交换事件前必须有预期池身份。
+71,Bandit,B101,scripts/run_pbs_bundle_fork_drill.py,3084,没有预算账本时拒绝构建者端点探测。
+72,Bandit,B603,scripts/run_pbs_bundle_fork_drill.py,3101,无 shell 参数向量执行。受检 Anvil 会话，Docker 仅发布到主机回环端口，限制清理目标。
+73,Bandit,B404,scripts/run_pinned_fork.py,7,移除直接的 subprocess 依赖。固定系统 curl，首参数 -q 禁用用户配置，保留原请求字节和超时限制。
+74,Bandit,B603,scripts/run_pinned_fork.py,65,无 shell 参数向量执行。固定系统 curl，首参数 -q 禁用用户配置，保留原请求字节和超时限制。
+75,Bandit,B603,scripts/run_pinned_fork.py,183,无 shell 参数向量执行。固定 forge test 命令，限制测试合约参数和执行时限。
+76,Bandit,B404,scripts/run_reth_burn_fork_replay.py,23,移除直接的 subprocess 依赖。受检 Anvil 会话，Docker 仅发布到主机回环端口，限制清理目标。
+77,Bandit,B105,scripts/run_reth_burn_fork_replay.py,59,复用 burn_competition.RETH_TOKEN 的主网公开合约地址，删除重复字面值。
+78,Bandit,B607,scripts/run_reth_burn_fork_replay.py,507,按绝对目录查找并核验可执行文件。仅允许清理命名匹配的演练容器，始终回收本机子进程。
+79,Bandit,B603,scripts/run_reth_burn_fork_replay.py,507,无 shell 参数向量执行。仅允许清理命名匹配的演练容器，始终回收本机子进程。
+80,Bandit,B603,scripts/run_reth_burn_fork_replay.py,995,无 shell 参数向量执行。受检 Anvil 会话，Docker 仅发布到主机回环端口，限制清理目标。
+81,Bandit,B101,scripts/run_reth_burn_live_shadow.py,1593,缓存命中必须包含解码结果。
+82,Bandit,B404,scripts/run_shadow_health.py,4,移除直接的 subprocess 依赖。受检工具传输失败统一经 OSError 进入健康拒绝路径。
+83,Bandit,B404,scripts/run_v4_route_probe.py,15,移除直接的 subprocess 依赖。固定系统 curl，首参数 -q 禁用用户配置，保留原请求字节和超时限制。
+84,Bandit,B603,scripts/run_v4_route_probe.py,70,无 shell 参数向量执行。固定系统 curl，首参数 -q 禁用用户配置，保留原请求字节和超时限制。
+85,Bandit,B101,scripts/run_v4_route_probe.py,474,比较来源哈希集合前必须存在固定区块。
+86,Bandit,B404,scripts/start_bounded_base.py,9,移除直接的 subprocess 依赖。限制 Docker 动词与时限，保存退出状态和脱敏清理证据。
+87,Bandit,B110,scripts/start_bounded_base.py,489,STOP 回读异常时记录失败阶段，保留恢复锁。
+88,Bandit,B110,scripts/start_bounded_base.py,496,最终容器检查失败时清空未验证投影并保留恢复锁。
+89,Bandit,B404,scripts/start_live_deployment.py,12,移除直接的 subprocess 依赖。保留 Docker 环境和输出限制，单次运行共用受限监督器。
+90,Bandit,B404,scripts/verify_live_action_fork.py,12,移除直接的 subprocess 依赖。本地回环 Anvil 会话，退出时回收整个子进程组。
+91,Bandit,B101,scripts/verify_live_action_fork.py,211,分叉行动回放要求结束区块证据。
+92,Bandit,B101,scripts/verify_live_action_fork.py,230,收集增减流动性结果前验证头寸存在。
+93,Bandit,B607,scripts/verify_live_action_fork.py,353,按绝对目录查找并核验可执行文件。本地回环 Anvil 会话，退出时回收整个子进程组。
+94,Bandit,B603,scripts/verify_live_action_fork.py,353,无 shell 参数向量执行。本地回环 Anvil 会话，退出时回收整个子进程组。
+95,Bandit,B404,scripts/verify_live_compose.py,6,移除直接的 subprocess 依赖。受检 Docker Compose 读取同一 stdin 快照，20 秒截止。
+96,Bandit,B404,scripts/verify_live_image_sources.py,9,移除直接的 subprocess 依赖。只读 Git 路径清单和已停容器归档，解析绝对程序路径。
+97,Bandit,B404,scripts/verify_live_isolation.py,9,移除直接的 subprocess 依赖。受限 Docker 操作和显式容器隔离校验。
+98,Bandit,B404,scripts/verify_profit_authority_rehearsal.py,8,移除直接的 subprocess 依赖。固定本机演练模块，限定环境，失败不回显原始诊断。
+99,Bandit,B105,scripts/verify_profit_authority_rehearsal.py,253,用同一原始单位余额表示提前终止前后代币库存不变。
+100,Bandit,B105,scripts/verify_profit_authority_rehearsal.py,254,用同一原始单位余额表示提前终止前后代币库存不变。
+101,Bandit,B603,scripts/verify_profit_authority_rehearsal.py,429,无 shell 参数向量执行。固定本机演练模块，限定环境，失败不回显原始诊断。
+102,Bandit,B603,scripts/verify_profit_authority_rehearsal.py,482,无 shell 参数向量执行。固定本机演练模块，限定环境，失败不回显原始诊断。
+103,Bandit,B603,scripts/verify_profit_authority_rehearsal.py,593,无 shell 参数向量执行。固定本机演练模块，限定环境，失败不回显原始诊断。
+104,Bandit,B603,scripts/verify_profit_authority_rehearsal.py,620,无 shell 参数向量执行。固定本机演练模块，限定环境，失败不回显原始诊断。
+105,Bandit,B603,scripts/verify_profit_authority_rehearsal.py,645,无 shell 参数向量执行。固定本机演练模块，限定环境，失败不回显原始诊断。
+106,Bandit,B603,scripts/verify_profit_authority_rehearsal.py,791,无 shell 参数向量执行。固定本机演练模块，限定环境，失败不回显原始诊断。
+107,Bandit,B404,scripts/verify_profit_compose.py,7,移除直接的 subprocess 依赖。固定 Docker Compose 配置解析，stdin 使用不可变快照。
+108,Bandit,B607,scripts/verify_profit_compose.py,266,按绝对目录查找并核验可执行文件。固定 Docker Compose 配置解析，stdin 使用不可变快照。
+109,Bandit,B603,scripts/verify_profit_compose.py,266,无 shell 参数向量执行。固定 Docker Compose 配置解析，stdin 使用不可变快照。
+110,Bandit,B404,scripts/verify_profit_docker_confinement.py,7,移除直接的 subprocess 依赖。限制 Docker 客户端与动词，错误只保留退出码和操作名。
+111,Bandit,B105,src/oasis_agent/arbitrage/aave_history.py,214,事件回执无法证明代币转账已对账，统一标记为未证明。
+112,Bandit,B101,src/oasis_agent/arbitrage/cycle_case.py,446,价格或费率缺失与越界均按 case_concentrated_swap_state_invalid 拒绝
+113,Bandit,B101,src/oasis_agent/arbitrage/cycle_protocols.py,173,储备时间比较前要求绑定区块及时间戳
+114,Bandit,B101,src/oasis_agent/arbitrage/cycle_protocols.py,193,在 v3/v4 的公共分支先拒绝无报价器的请求
+115,Bandit,B101,src/oasis_agent/arbitrage/cycle_protocols.py,205,复用请求构造时的 quoter_missing 校验，避免向空地址报价
+116,Bandit,B101,src/oasis_agent/arbitrage/cycle_protocols.py,229,Solidly 池报价解码前校验储备存在
+117,Bandit,B101,src/oasis_agent/arbitrage/cycle_queue.py,217,读取任务行时缺少列元数据即拒绝解析
+118,Bandit,B101,src/oasis_agent/arbitrage/cycle_research.py,93,区块未提供时间时不可检验截止时间
+119,Bandit,B101,src/oasis_agent/arbitrage/cycle_research.py,137,未绑定区块时拒绝生成路径证据 ID
+120,Bandit,B101,src/oasis_agent/arbitrage/cycle_research.py,168,直接检查库存、燃气储备、承诺款缺项并标明资金未知。仅完整时计算敞口
+121,Bandit,B101,src/oasis_agent/arbitrage/cycle_research.py,169,直接检查库存、燃气储备、承诺款缺项并标明资金未知。仅完整时计算敞口
+122,Bandit,B101,src/oasis_agent/arbitrage/cycle_shadow.py,73,拒绝无 pool ID 的 v4 日志过滤条件
+123,Bandit,B101,src/oasis_agent/arbitrage/cycle_shadow.py,142,重放窗口需要首、尾区块时间戳
+124,Bandit,B101,src/oasis_agent/arbitrage/cycle_shadow.py,150,先确认保留请求存在再统计重放请求额度
+125,Bandit,B101,src/oasis_agent/arbitrage/event_quote_capture.py,179,预检前确认两个报价合约地址存在
+126,Bandit,B101,src/oasis_agent/arbitrage/event_quote_capture.py,335,拒绝缺少锚定区块哈希的流式日志
+127,Bandit,B101,src/oasis_agent/arbitrage/event_quote_capture.py,442,见证核对前同时验证报价地址和预检代码摘要
+128,Bandit,B101,src/oasis_agent/arbitrage/metric.py,287,分别检查本金、承诺、预留，未知时不把缺项默认为零
+129,Bandit,B101,src/oasis_agent/arbitrage/metric.py,322,成本缺项时保留未知原因并禁止填入净收益
+130,Bandit,B101,src/oasis_agent/arbitrage/metric_oracle.py,83,诊断入口要求时间窗截止点，沿用计划拒绝原因
+131,Bandit,B101,src/oasis_agent/arbitrage/metric_pair.py,182,移除全表重复检查，逐资产校验地址
+132,Bandit,B101,src/oasis_agent/arbitrage/metric_pair.py,184,查询 ERC20 精度前要求代币地址
+133,Bandit,B101,src/oasis_agent/arbitrage/metric_probe.py,72,在原计划校验中直接验证两个资产地址并保留哈希及精度约束
+134,Bandit,B105,src/oasis_agent/arbitrage/metric_probe.py,269,元数据验证结果按证据边界统一输出未验证。
+135,Bandit,B101,src/oasis_agent/arbitrage/metric_v3.py,211,本金、承诺或预留缺失时沿用资金未知结果，仅完整时检查可用库存
+136,Bandit,B101,src/oasis_agent/arbitrage/metric_v3.py,212,本金、承诺或预留缺失时沿用资金未知结果，仅完整时检查可用库存
+137,Bandit,B101,src/oasis_agent/arbitrage/metric_v3.py,261,评估入口需要明确截止时间，沿用计划拒绝原因
+138,Bandit,B101,src/oasis_agent/arbitrage/titan_state.py,50,逐项校验键和值是严格的 32 字节十六进制字符串再转小写
+139,Bandit,B101,src/oasis_agent/cross_venue/hedge_group.py,799,直接用主腿、对冲腿和对账版本三者齐备作为使用权威数量的条件，继续冻结需要核验的未知状态。
+140,Bandit,B101,src/oasis_agent/cross_venue/hedge_group.py,800,直接用主腿、对冲腿和对账版本三者齐备作为使用权威数量的条件，继续冻结需要核验的未知状态。
+141,Bandit,B101,src/oasis_agent/cross_venue/hedge_group.py,801,直接用主腿、对冲腿和对账版本三者齐备作为使用权威数量的条件，继续冻结需要核验的未知状态。
+142,Bandit,B106,src/oasis_agent/cross_venue/live_cex_dex_shadow.py,95,从统一资产目录构造 WETH 产品规格，保持产品标识及精度。
+143,Bandit,B106,src/oasis_agent/cross_venue/live_cex_dex_shadow.py,96,从统一资产目录构造 cbBTC 产品规格，保持产品标识及精度。
+144,Bandit,B106,src/oasis_agent/cross_venue/live_cex_dex_shadow.py,97,从统一资产目录构造 AERO 产品规格，保持产品标识及精度。
+145,Bandit,B106,src/oasis_agent/cross_venue/live_cex_dex_shadow.py,99,从统一资产目录构造 VIRTUAL 产品规格，保持产品标识及精度。
+146,Bandit,B106,src/oasis_agent/cross_venue/live_cex_dex_shadow.py,101,从统一资产目录构造 VVV 产品规格，保持产品标识及精度。
+147,Bandit,B106,src/oasis_agent/cross_venue/live_cex_dex_shadow.py,103,从统一资产目录构造 MORPHO 产品规格，保持产品标识及精度。
+148,Bandit,B106,src/oasis_agent/cross_venue/live_cex_dex_shadow.py,106,从统一资产目录构造 DEGEN 产品规格，保持产品标识及精度。
+149,Bandit,B106,src/oasis_agent/cross_venue/live_cex_dex_shadow.py,108,从统一资产目录构造 WELL 产品规格，保持产品标识及精度。
+150,Bandit,B106,src/oasis_agent/cross_venue/live_cex_dex_shadow.py,110,从统一资产目录构造 cbETH 产品规格，保持产品标识及精度。
+151,Bandit,B101,src/oasis_agent/evidence/chain_store.py,191,记录重组前确保存在原链尖，缺失即在事务中回滚
+152,Bandit,B101,src/oasis_agent/evidence/chain_store.py,212,清理旧块前验证统计查询结果可读
+153,Bandit,B101,src/oasis_agent/evidence/chain_store.py,280,写入日志时同时校验区块哈希与交易序号，拒绝不完整的链位置
+154,Bandit,B101,src/oasis_agent/evidence/chain_store.py,281,写入日志时同时校验区块哈希与交易序号，拒绝不完整的链位置
+155,Bandit,B101,src/oasis_agent/evidence/chain_store.py,319,应用批次后读取不到链尖时回滚事务
+156,Bandit,B105,src/oasis_agent/evidence/pool_access.py,10,访问结果采用 StrEnum 自动映射，保留 pass 线值。
+157,Bandit,B101,src/oasis_agent/evidence/pyth_candidate.py,304,重放结束缺少接收器配置或程序数据则拒绝构造候选
+158,Bandit,B101,src/oasis_agent/evidence/robinhood_nitro.py,438,消息写入前从事务内获取必要游标，缺失即回滚
+159,Bandit,B101,src/oasis_agent/evidence/robinhood_nitro.py,447,合并锚点前从事务内获取必要游标，缺失即回滚
+160,Bandit,B101,src/oasis_agent/evidence/robinhood_nitro.py,453,推进序号前重新读取有效游标，避免丢失停机状态
+161,Bandit,B101,src/oasis_agent/evidence/rpc_validation.py,106,在解包后显式检查请求、响应列表类型，保留精确字节封套的拒绝条件
+162,Bandit,B101,src/oasis_agent/execution/candidate_arbiter.py,397,传递已打开的 SQLite 连接初始化表，关闭后的持久化任务不得回退到内存。
+163,Bandit,B101,src/oasis_agent/execution/candidate_arbiter.py,442,启动回放只使用初始化时已打开的同一连接。
+164,Bandit,B101,src/oasis_agent/execution/candidate_arbiter.py,512,预留记录由事务传入已检查的连接，关闭后拒绝写入。
+165,Bandit,B101,src/oasis_agent/execution/candidate_arbiter.py,561,HALT 与审计状态仅使用已检查的事务连接，关闭后拒绝写入。
+166,Bandit,B101,src/oasis_agent/execution/lp_broadcast.py,353,签名结果无交易哈希时拒绝生成广播预期。
+167,Bandit,B101,src/oasis_agent/execution/lp_signer_sidecar.py,590,签名提供者缺失直接走已审计拒绝分支，在 nonce 预留前返回。
+168,Bandit,B101,src/oasis_agent/farming/account_inventory.py,90,缺少库存区块时间戳则拒绝序列化
+169,Bandit,B101,src/oasis_agent/farming/account_inventory.py,195,ERC20 代码验证前检查锁定的运行码哈希
+170,Bandit,B101,src/oasis_agent/farming/accounting_replay.py,202,估值必须有完整结算量，未知金额不视为零
+171,Bandit,B101,src/oasis_agent/farming/accounting_replay.py,203,估值必须有完整结算量，未知金额不视为零
+172,Bandit,B101,src/oasis_agent/farming/backtest.py,309,实验锁校验需要首个观测的时间戳，缺失则拒绝回测
+173,Bandit,B105,src/oasis_agent/farming/current_pool_identity.py,211,池身份检查未证明代币权限，维持未验证状态。
+174,Bandit,B101,src/oasis_agent/farming/position_capture.py,94,先检查参数数量，解包后再验证调用对象类型
+175,Bandit,B101,src/oasis_agent/farming/position_dataset.py,265,重建持仓账本前拒绝缺少交易序号的日志
+176,Bandit,B101,src/oasis_agent/farming/position_ledger.py,307,仅在双方结算量完整时累加，单侧缺失报错，全部缺失保留未决
+177,Bandit,B101,src/oasis_agent/farming/position_ledger.py,308,仅在双方结算量完整时累加，单侧缺失报错，全部缺失保留未决
+178,Bandit,B101,src/oasis_agent/farming/strategy.py,181,费率与时间戳配对仍由状态校验拒绝缺一，限速计算同时取两项
+179,Bandit,B101,src/oasis_agent/farming/strategy.py,433,复用状态配对校验，仅在前一费率与时间戳齐备时执行费率变化限制
+180,Bandit,B101,src/oasis_agent/farming/token_identity.py,86,非原生代币身份校验要求明确运行码哈希
+181,Bandit,B101,src/oasis_agent/fastpath/base_log_state.py,275,增减仓日志更新前校验原 tick、流动性及价格齐全
+182,Bandit,B101,src/oasis_agent/fastpath/base_log_state.py,276,增减仓日志更新前校验原 tick、流动性及价格齐全
+183,Bandit,B101,src/oasis_agent/fastpath/base_log_state.py,431,重放时取已验证区块头，缺失即中止历史修订
+184,Bandit,B101,src/oasis_agent/fastpath/base_log_state.py,441,检查日志布隆位图时通过区块对象强制要求区块头
+185,Bandit,B101,src/oasis_agent/fastpath/base_log_state.py,539,确认区块前先验证区块头并保留待处理数据至检查完成
+186,Bandit,B101,src/oasis_agent/fastpath/base_log_state.py,712,深度窗口应用日志前要求完整集中流动性状态
+187,Bandit,B101,src/oasis_agent/fastpath/base_log_state.py,716,交换日志未生成完整新区间时拒绝沿用不可信深度
+188,Bandit,B101,src/oasis_agent/fastpath/base_log_state.py,717,交换日志未生成完整新区间时拒绝沿用不可信深度
+189,Bandit,B101,src/oasis_agent/fastpath/base_log_state.py,747,流动性更新后缺少有效数量时拒绝重建深度
+190,Bandit,B101,src/oasis_agent/fastpath/cl_tick_bitmap.py,417,构造 v4 位图读取前拒绝无 pool ID 的元数据
+191,Bandit,B101,src/oasis_agent/fastpath/cl_tick_bitmap.py,748,读取 v4 逐 tick 流动性前要求 pool ID
+192,Bandit,B101,src/oasis_agent/fastpath/cl_tick_probe.py,582,统一校验 v4 与 Ekubo 探针依赖的 pool ID
+193,Bandit,B101,src/oasis_agent/fastpath/cl_tick_probe.py,588,Ekubo 读取共用非 v3 分支的 pool ID 必填校验
+194,Bandit,B311,src/oasis_agent/fastpath/incremental_scanner.py,578,合成样本按版本化 SHA-256 排名取样，报告升级为 v3。
+195,Bandit,B101,src/oasis_agent/fastpath/multichain_shadow.py,382,仅解码有正确前缀和完整十六进制字节的多调用回复
+196,Bandit,B101,src/oasis_agent/fastpath/multichain_shadow.py,654,构建 v4 价格调用时显式要求 StateView 地址
+197,Bandit,B101,src/oasis_agent/fastpath/multichain_shadow.py,667,读取 v4 位图前校验 StateView 地址
+198,Bandit,B101,src/oasis_agent/fastpath/multichain_shadow.py,682,读取 v4 单 tick 前校验 StateView 地址
+199,Bandit,B101,src/oasis_agent/fastpath/multichain_shadow.py,720,v2 动态手续费解码严格要求来源定义，禁止退回发现值
+200,Bandit,B101,src/oasis_agent/fastpath/multichain_shadow.py,736,集中流动性池动态手续费解码复用来源校验
+201,Bandit,B101,src/oasis_agent/fastpath/multichain_shadow.py,746,构建深度区间时使用读取池状态后即校验的正整数间距
+202,Bandit,B101,src/oasis_agent/fastpath/multichain_shadow.py,757,位图反解使用同一经验证的 tick 间距
+203,Bandit,B101,src/oasis_agent/fastpath/multichain_shadow.py,801,深度构造复用已校验间距，避免重复读取可空字段
+204,Bandit,B101,src/oasis_agent/fastpath/multichain_shadow.py,1074,无场所映射统一归为不可估算，仅使用已确认映射构建标签
+205,Bandit,B101,src/oasis_agent/fastpath/multichain_shadow.py,1085,无场所映射由同一不可估算分支拦截后才执行路径评估
+206,Bandit,B101,src/oasis_agent/fastpath/multichain_shadow.py,1270,启动只读发现前校验最新区块对象、哈希及规范区块高度
+207,Bandit,B101,src/oasis_agent/fastpath/multihop_readiness.py,288,计划摘要缺失归为冻结计划绑定不匹配，不授予就绪状态
+208,Bandit,B101,src/oasis_agent/fastpath/pbs_bundle.py,726,复用前置 ETH/rETH 双字段成对校验，原子执行前明确检查两项库存
+209,Bandit,B101,src/oasis_agent/fastpath/pga_bidder.py,265,无可选报价时返回禁止竞价的决策，防止使用未经评估的报价
+210,Bandit,B101,src/oasis_agent/fastpath/v2_batch.py,441,批次优胜订单无成交报价时在修改资金及储备前拒绝
+211,Bandit,B101,src/oasis_agent/fastpath/v2_batch.py,564,重复路线订单无成交报价时在修改资金及储备前拒绝
+212,Bandit,B101,src/oasis_agent/fastpath/v2_sizing.py,291,可行区间未产出报价时拒绝计算利润上界
+213,Bandit,B101,src/oasis_agent/intelligence/catalyst_scorer.py,263,价格突变检测返回符合阈值的价格变动，数据缺失时不推断涨跌方向
+214,Bandit,B101,src/oasis_agent/intelligence/catalyst_scorer.py,278,持仓信号判断需要结构化数据，缺失则不产生信号
+215,Bandit,B101,src/oasis_agent/launch/holder_capture.py,188,在请求链上代码前确认代币运行码哈希已锁定
+216,Bandit,B101,src/oasis_agent/launch/launchpad_safety.py,152,线性衰减参数逐个显式判缺，保留不完整日程的拒绝条件
+217,Bandit,B101,src/oasis_agent/launch/launchpad_safety.py,185,阶梯竞拍参数逐个显式判缺，保留不完整日程的拒绝条件
+218,Bandit,B101,src/oasis_agent/launch/launchpad_safety.py,438,仅在线性费率计划及区块时间齐全时计算，缺项继续作为阻断原因
+219,Bandit,B101,src/oasis_agent/launch/launchpad_safety.py,457,仅在拍卖费率计划字段完备时计算，缺项继续作为阻断原因
+220,Bandit,B101,src/oasis_agent/launch/provider_normalization.py,81,持仓金额与占比不得使用布尔值作为数值
+221,Bandit,B105,src/oasis_agent/launch/spot_transfer_check.py,230,以枚举区分本次未发现和无法证明，保留回执限制。
+222,Bandit,B101,src/oasis_agent/live/authority.py,134,缺少收据成本读取器时拒绝签名，防止绕开 NAV 时效验证。
+223,Bandit,B101,src/oasis_agent/live/authority.py,169,使用密钥前复核钱包估值，缺失时拒绝签名。
+224,Bandit,B101,src/oasis_agent/live/authority.py,259,明确校验六个 EIP-1559 交易数值的整数类型和 uint256 边界，拒绝 bool。
+225,Bandit,B101,src/oasis_agent/live/authority.py,260,明确校验六个 EIP-1559 交易数值的整数类型和 uint256 边界，拒绝 bool。
+226,Bandit,B101,src/oasis_agent/live/exact_risk.py,53,首笔观测建立基线后仍缺少检查点则拒绝，早于现金流和日损记账。
+227,Bandit,B101,src/oasis_agent/live/feed_transition.py,106,缺少整数风控基线时立即返回带阻断原因的报告。
+228,Bandit,B101,src/oasis_agent/live/feed_transition.py,342,双服务迁移前必须持有已验证的日志版本。
+229,Bandit,B101,src/oasis_agent/live/feed_transition.py,344,构建迁移证明前检查服务日志，缺失拒绝。
+230,Bandit,B101,src/oasis_agent/live/feed_transition.py,373,附加数据库事务内检查日志，缺失触发双库回滚。
+231,Bandit,B101,src/oasis_agent/live/feed_transition.py,398,提交后更新投影时必须保留原服务日志，缺失明确提示已提交。
+232,Bandit,B101,src/oasis_agent/live/gas_oracle.py,56,在保留实现合约槽位前验证为规范非零地址并还原原始 32 字节字。
+233,Bandit,B101,src/oasis_agent/live/rearm.py,276,预览后缺少整数本金时阻止恢复和美元投影。
+234,Bandit,B101,src/oasis_agent/live/runner.py,1383,轮询前要求待结算交易，拒绝无上下文的计次和持久化。
+235,Bandit,B101,src/oasis_agent/live/runner.py,1408,结算前校验待处理交易，缺失时阻断收据访问。
+236,Bandit,B101,src/oasis_agent/live/runner.py,1552,核验 NFT 销毁收据必须有原头寸。
+237,Bandit,B101,src/oasis_agent/live/runner.py,1602,无纸面持仓时拒绝销毁及虚构余额变更。
+238,Bandit,B101,src/oasis_agent/live/state.py,151,初始或检查点 NAV 缺失时拒绝损失计算。
+239,Bandit,B101,src/oasis_agent/live/valuation.py,132,喂价轮次、价格及时间统一使用严格整数检查，拒绝布尔值。
+240,Bandit,B101,src/oasis_agent/live/valuation.py,244,NAV 重建明确拒绝非整数价格或 tick。
+241,Bandit,B101,src/oasis_agent/live/valuation.py,254,在费用增长差分前校验持仓流动性、两币种上次/当前增长均为整数。
+242,Bandit,B101,src/oasis_agent/live/valuation.py,255,在费用增长差分前校验持仓流动性、两币种上次/当前增长均为整数。
+243,Bandit,B101,src/oasis_agent/live/valuation.py,363,历史 NAV 缺少区块时间则拒绝推导有效期。
+244,Bandit,B101,src/oasis_agent/live/valuation.py,375,拒绝非整数喂价时间，避免错误扩大报价有效期。
+245,Bandit,B105,src/oasis_agent/reporting/lp_readiness.py,47,准入状态用 StrEnum 自动映射，保留 pass 线值。
+246,Bandit,B101,src/oasis_agent/risk/capital_journal.py,49,按时区结转日损前要求有效区块时间。
+247,Bandit,B101,src/oasis_agent/risk/capital_journal.py,153,逐项验证前后两个资本记录均有区块时间再比较是否倒退。
+248,Bandit,B105,src/oasis_agent/risk/lp_policy.py,29,风控动作枚举自动生成原有小写协议值。
+249,Bandit,B101,src/oasis_agent/rpc/collector.py,27,验证区间中相邻区块时间均存在后再比较顺序
+250,Bandit,B101,src/oasis_agent/rpc/collector.py,28,验证区间中相邻区块时间均存在后再比较顺序
+251,Bandit,B311,src/oasis_agent/rpc/transport.py,178,退避抖动从系统随机源取值，保留延迟边界。
+252,Bandit,B101,src/oasis_agent/shadow/market_archive.py,54,存档分段前要求市场配置提供池与块数
+253,Bandit,B101,src/oasis_agent/shadow/market_archive.py,205,合并存档时缺少市场时间窗配置即拒绝派生数据集
+254,Bandit,B110,src/oasis_agent/sniping/rpc.py,309,读取失败和冲突进入拒绝路径，只有明确的空回执可继续等待。
+255,Bandit,B101,src/oasis_agent/uniswap_v4/replay.py,216,验证回放区块的时间戳后再检查单调性
+256,Bandit,B101,src/oasis_agent/uniswap_v4/replay.py,217,验证回放区块的时间戳后再检查单调性
+257,Bandit,B101,src/oasis_agent/uniswap_v4/replay.py,307,无有效 LP 费率时拒绝合成交换后状态
+258,Slither,assembly,contracts/src/OasisIntentVault.sol,776-786,_revertWithData 改用固定版本 OpenZeppelin 的错误冒泡函数。
+259,Slither,cyclomatic-complexity,contracts/src/OasisIntentVault.sol,585-615,_validateFillPlan 分拆预检查与单步验证。
+260,Slither,cyclomatic-complexity,contracts/src/OasisIntentVault.sol,681-727,_approveReactorOutputs 把纯聚合与授权分离，保留原输出上限。
+261,Slither,cyclomatic-complexity,contracts/src/research/EthV2OrderedBatchProbe.sol,65-117,observe 提取路径校验和观测过程，保持原输入及输出顺序。
+262,Slither,low-level-calls,contracts/src/OasisIntentVault.sol,410-430,sweepNative 保留收款人限制，使用带成功检查的空数据原生币转账。
+263,Slither,low-level-calls,contracts/src/OasisIntentVault.sol,546-583,按两个固定 IReactor 方法分派，逐字节验证规范编码及计划回调。
+264,Slither,low-level-calls,contracts/src/research/EthV2OrderedBatchProbe.sol,161-212,SafeERC20.trySafeTransfer 同时核验返回长度及实际余额。
+265,Slither,missing-inheritance,contracts/src/OasisAtomicExecutor.sol,42-503,显式实现共享 IUniswapV3SwapCallback 接口，验证方法 ID 和运行字节。
+266,Slither,missing-inheritance,contracts/src/OasisBatchCycleExecutor.sol,20-588,批次执行器显式实现同一 V3 回调接口，验证方法 ID 和运行字节。
+267,Slither,missing-inheritance,contracts/src/research/MetricV3RevertingProbe.sol,39-329,探针显式实现同一 V3 回调接口，核对新构建并限制旧版只供离线回放。
+268,Slither,naming-convention,contracts/src/OasisIntentVault.sol,673-679,结构体改为 OutputAccumulator，保持原有字段和聚合边界。

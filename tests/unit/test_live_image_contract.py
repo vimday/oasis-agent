@@ -2,11 +2,11 @@
 
 import copy
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
 
+from oasis_agent import commands
 from oasis_agent.models.common import canonical_json, sha256_hex
 from scripts import verify_live_isolation as cli
 
@@ -188,7 +188,7 @@ def test_base_id_lookup_requires_exact_repository_digest(monkeypatch, fault):
         assert env == pinned_env
         calls.append(args)
         if args == ("image", "inspect", cli.BASE_IMAGE):
-            raise subprocess.CalledProcessError(1, ["docker", *args])
+            raise commands.Failed(1)
         if args[:2] == ("image", "ls"):
             assert args[-1] == "reference=python:3.15-slim"
             return (

@@ -45,6 +45,8 @@ jobs:
           version: v1.10.0
       - name: Install locked contract dependencies
         run: make contract-install
+      - name: Build Solidity fixtures for Python parity checks
+        run: cd contracts && forge build
       - name: Run Python gate
         run: make python-check frontend-check security-check
 

@@ -9,24 +9,22 @@ from typing import Any
 
 import pytest
 
-from oasis_agent.fastpath.burn_bribe_model import BRIBE_TRACES_SCHEMA, compute_trace_sha256
+from oasis_agent.fastpath.burn_bribe_model import compute_trace_sha256
 from oasis_agent.fastpath.burn_competition import (
-    BASE_FEE_BAND_LABELS,
     BURN_COMPETITION_SCHEMA,
     BURN_PANEL_SCHEMA,
     ETHER_DEPOSITED_TOPIC0,
     RETH_TOKEN,
-    SIZE_BUCKET_LABELS,
     TOKENS_BURNED_TOPIC0,
-    assign_base_fee_band,
-    assign_size_bucket,
     compute_panel_sha256,
     load_burn_panel,
 )
 from oasis_agent.fastpath.burn_win_model import BRIBE_SOURCE_EMPIRICAL, BRIBE_SOURCE_STATIC
 from oasis_agent.models.common import canonical_json, sha256_hex
+from scripts import refresh_reth_burn_campaign_analytics as analytics
 from scripts.apply_reth_burn_win_model import WIN_MODEL_SCHEMA
-from scripts.merge_reth_burn_panels import CAMPAIGN_STATE_SCHEMA, MANIFEST_NAME
+from scripts.collect_reth_burn_bribe_traces import collect_bribe_traces
+from scripts.merge_reth_burn_panels import CAMPAIGN_STATE_SCHEMA, MANIFEST_NAME, run_merge
 from scripts.refresh_reth_burn_campaign_analytics import (
     COMPETITION_NAME,
     DASHBOARD_NAME,
@@ -41,6 +39,12 @@ from scripts.refresh_reth_burn_campaign_analytics import (
     compute_dashboard_sha256,
     main,
     refresh_campaign_analytics,
+)
+from tests.unit.test_collect_reth_burn_bribe_traces import (
+    MINER_A,
+    MINER_B,
+    ExtendedFakeNode,
+    _call_frame,
 )
 from tests.unit.test_reth_burn_forward_campaign import ChainNode, _campaign
 
@@ -57,7 +61,7 @@ def _tx(num: int) -> str:
 
 
 def _bhash(block: int) -> str:
-    return "0x" + f"{block:062x}aa"
+    return "0x" + f"{block:064x}"
 
 
 def _strict_loads(raw: bytes) -> Any:
@@ -89,6 +93,67 @@ def _assert_no_floats(value: object) -> None:
             _assert_no_floats(item)
 
 
+def _write_log_evidence(
+    panel_dir: Path,
+    burns: list[dict[str, Any]],
+    from_block: int,
+    to_block: int,
+    requests_used: int,
+) -> list[dict[str, Any]]:
+    evidence = []
+    # Retain exact JSON-RPC log windows, including zero-burn windows. The event clock
+    # advances 12 s per synthetic block, independently of the fixture retrieval time.
+    for i in range(requests_used):
+        lo = from_block + (to_block - from_block + 1) * i // requests_used
+        hi = from_block + (to_block - from_block + 1) * (i + 1) // requests_used - 1
+        query = {
+            "address": RETH_TOKEN,
+            "topics": [TOKENS_BURNED_TOPIC0],
+            "fromBlock": hex(lo),
+            "toBlock": hex(hi),
+        }
+        event_logs: list[dict[str, Any]] = []
+        for burn in burns:
+            block = burn["block_number"]
+            if not lo <= block <= hi:
+                continue
+            event_time = 1_500_000_000 + 12 * block
+            event_logs.append(
+                {
+                    "address": RETH_TOKEN,
+                    "topics": [TOKENS_BURNED_TOPIC0, "0x" + burn["burner"][2:].zfill(64)],
+                    "data": "0x"
+                    f"{int(burn['reth_wei']):064x}{int(burn['eth_wei']):064x}{event_time:064x}",
+                    "blockNumber": hex(block),
+                    "blockHash": _bhash(block),
+                    "transactionHash": burn["tx_hash"],
+                    "transactionIndex": hex(burn["tx_index"]),
+                    "logIndex": hex(burn["log_index"]),
+                    "removed": False,
+                }
+            )
+        envelope = {"id": i + 1, "jsonrpc": "2.0"}
+        req_bytes = canonical_json({**envelope, "method": "eth_getLogs", "params": [query]})
+        resp_bytes = canonical_json({**envelope, "result": event_logs})
+        req_rel = f"evidence/{i + 1:04d}_req.json"
+        resp_rel = f"evidence/{i + 1:04d}_resp.json"
+        (panel_dir / req_rel).write_bytes(req_bytes)
+        (panel_dir / resp_rel).write_bytes(resp_bytes)
+        evidence.append(
+            {
+                "id": i + 1,
+                "method": "eth_getLogs",
+                "status_code": 200,
+                "request_sha256": sha256_hex(req_bytes),
+                "response_sha256": sha256_hex(resp_bytes),
+                "request_path": req_rel,
+                "response_path": resp_rel,
+            }
+        )
+
+    return evidence
+
+
 def _write_panel_dir(
     panel_dir: Path,
     *,
@@ -108,6 +173,7 @@ def _write_panel_dir(
     burns: list[dict[str, Any]] = []
     receipts: list[dict[str, Any]] = []
     seen_txs: set[str] = set()
+    tx_positions: dict[int, int] = {}
     for idx, (block, burner, reth_wei, base_fee_wei) in enumerate(burn_specs, start=1):
         tx_hash = _tx(block * 10_000 + idx)
         eth_wei = (reth_wei * 1_178_000_000_000_000_000) // 10**18
@@ -115,7 +181,7 @@ def _write_panel_dir(
             {
                 "block_number": block,
                 "tx_hash": tx_hash,
-                "tx_index": idx,
+                "tx_index": tx_positions.get(block, 0),
                 "log_index": idx,
                 "burner": burner,
                 "reth_wei": str(reth_wei),
@@ -123,6 +189,7 @@ def _write_panel_dir(
                 "base_fee_wei": None if base_fee_wei is None else str(base_fee_wei),
             }
         )
+        tx_positions[block] = tx_positions.get(block, 0) + 1
         if sample_receipts and tx_hash not in seen_txs:
             seen_txs.add(tx_hash)
             is_inv = burner == TRACKED
@@ -150,13 +217,7 @@ def _write_panel_dir(
                 }
             )
 
-    req_bytes = canonical_json({"method": "eth_getLogs", "from": from_block, "to": to_block})
-    resp_bytes = canonical_json({"result": len(burns)})
-    req_rel = "evidence/0001_req.json"
-    resp_rel = "evidence/0001_resp.json"
-    (panel_dir / req_rel).write_bytes(req_bytes)
-    (panel_dir / resp_rel).write_bytes(resp_bytes)
-
+    evidence = _write_log_evidence(panel_dir, burns, from_block, to_block, requests_used)
     body: dict[str, Any] = {
         "schema": BURN_PANEL_SCHEMA,
         "chain_id": 1,
@@ -178,17 +239,7 @@ def _write_panel_dir(
             "coinbase_transfer_wei": None,
             "detail": "synthetic offline fixture",
         },
-        "evidence": [
-            {
-                "id": 1,
-                "method": "eth_getLogs",
-                "status_code": 200,
-                "request_sha256": sha256_hex(req_bytes),
-                "response_sha256": sha256_hex(resp_bytes),
-                "request_path": req_rel,
-                "response_path": resp_rel,
-            }
-        ],
+        "evidence": evidence,
         "execution_eligible": False,
         "release_permitted": False,
     }
@@ -231,6 +282,7 @@ def _write_campaign(
                 "dir": rel_dir,
                 "status": "ok",
                 "attempts": 1,
+                "reserved_on_campaign_ledger": 40,
                 "from_block": lo,
                 "to_block": hi,
                 "head_block": hi + 12,
@@ -271,106 +323,53 @@ def _write_campaign(
 
 def _write_bribe_traces(
     path: Path,
-    rows: list[tuple[str, int, int, int]],
-    *,
-    panel_sha256: str = "b" * 64,
+    campaign: Path,
+    bps_by_block: dict[int, int],
+    base_panel: Path | None = None,
 ) -> dict[str, Any]:
-    """Write a valid ``oasis.reth-burn-bribe-traces.v1`` file from (class, fee, reth, bps)."""
-    blocks: list[dict[str, Any]] = []
-    traces: list[dict[str, Any]] = []
-    from_block = 20_000_000
-    for idx, (cls, base_fee_wei, reth_wei, target_bps) in enumerate(rows, start=1):
-        blk = from_block + idx
-        bhash = _bhash(blk)
-        eth_redeemed = (reth_wei * 1_178_000_000_000_000_000) // 10**18
-        total_payment = (eth_redeemed * target_bps + 9_999) // 10_000
-        gas_used = 193_686 if cls == "inventory_like" else 227_000
-        if cls == "inventory_like":
-            priority_paid = 0
-            coinbase = total_payment
-            effective = base_fee_wei
-            venues = ["inventory_only"]
-            burner = TRACKED
-        else:
-            priority_per_gas = total_payment // gas_used
-            priority_paid = priority_per_gas * gas_used
-            coinbase = total_payment - priority_paid
-            effective = base_fee_wei + priority_per_gas
-            venues = ["ekubo"]
-            burner = ATOMIC_A
-        builder_bps = (total_payment * 10_000) // eth_redeemed if eth_redeemed > 0 else None
-        coinbase_bps = (coinbase * 10_000) // total_payment if total_payment > 0 else None
-        blocks.append(
-            {
-                "block_number": blk,
-                "block_hash": bhash,
-                "miner": MINER,
-                "base_fee_wei": str(base_fee_wei),
-            }
+    """Produce retained RPC bytes via the real collector and a synthetic node."""
+    panel_path = path.parent / path.stem / "panel.json"
+    run_merge(
+        panel_path,
+        campaign_dir=campaign,
+        panel_paths=() if base_panel is None else (base_panel,),
+    )
+    panel = _strict_loads(panel_path.read_bytes())
+    receipts = {r["tx_hash"]: r for r in panel["receipts"]}
+    frames = {}
+    excluded = set()
+    for burn in panel["burns"]:
+        block, tx = burn["block_number"], burn["tx_hash"]
+        if block not in bps_by_block:
+            excluded.add(tx)
+            continue
+        payment = (int(burn["eth_wei"]) * bps_by_block[block] + 9_999) // 10_000
+        receipt = receipts[tx]
+        priority = int(receipt["priority_fee_wei"]) * receipt["gas_used"]
+        frames[tx] = _call_frame(
+            miner=MINER_A if block % 2 == 0 else MINER_B,
+            coinbase_wei=payment - priority,
+            minipools=[(MP1, 18_478)],
+            burn_gas=52_397,
+            venues=["ekubo"] if burn["burner"] == ATOMIC_A else None,
         )
-        traces.append(
-            {
-                "tx_hash": _tx(0x900000 + idx),
-                "block_number": blk,
-                "block_hash": bhash,
-                "tx_index": 0,
-                "miner": MINER,
-                "burner": burner,
-                "burner_class": cls,
-                "receipt_class": cls,
-                "base_fee_band": BASE_FEE_BAND_LABELS[assign_base_fee_band(base_fee_wei)],
-                "size_bucket": SIZE_BUCKET_LABELS[assign_size_bucket(reth_wei)],
-                "tx_burn_count": 1,
-                "reth_burned_wei": str(reth_wei),
-                "eth_redeemed_wei": str(eth_redeemed),
-                "gas_used": gas_used,
-                "effective_gas_price_wei": str(effective),
-                "base_fee_wei": str(base_fee_wei),
-                "priority_fee_paid_wei": str(priority_paid),
-                "base_fee_burned_wei": str(base_fee_wei * gas_used),
-                "coinbase_transfer_wei": str(coinbase),
-                "total_builder_payment_wei": str(total_payment),
-                "builder_payment_bps_of_eth_redeemed": builder_bps,
-                "coinbase_share_of_builder_bps": coinbase_bps,
-                "traced_minipool_calls": 1,
-                "traced_minipool_targets": [MP1],
-                "receipt_minipool_logs": 1,
-                "burn_call_gas_used": 52_397,
-                "distribute_calls_gas_used": 18_478,
-                "venues": venues,
-            }
-        )
-    doc: dict[str, Any] = {
-        "schema": BRIBE_TRACES_SCHEMA,
-        "chain_id": 1,
-        "source": SOURCE_URL,
-        "source_alias": "drpc",
-        "panel_sha256": panel_sha256,
-        "window": {
-            "from_block": from_block,
-            "to_block": from_block + len(rows) + 10,
-            "panel_receipts": len(traces),
-            "max_traces": max(48, len(traces)),
-            "selected_traces": len(traces),
-            "selected_blocks": len(blocks),
-            "fetched_blocks": len(blocks),
-            "fetched_traces": len(traces),
-        },
-        "retrieved_at": "2026-12-23T11:00:00Z",
-        "requests_used": 1 + len(blocks) + len(traces),
-        "request_cap": 200,
-        "replayed_responses": 0,
-        "rpc_cost_usd": "0",
-        "fault": None,
-        "tracer_config": {"tracer": "callTracer", "tracerConfig": {"onlyTopCall": False}},
-        "selected_tx_hashes": [t["tx_hash"] for t in traces],
-        "blocks": blocks,
-        "traces": traces,
-        "evidence": [],
-        "execution_eligible": False,
-        "release_permitted": False,
-        "trace_sha256": "",
-    }
+    out_dir = path.parent / f"{path.stem}-traces"
+    node = ExtendedFakeNode(out_dir, panel=panel, frames=frames, cap=200)
+    doc = collect_bribe_traces(
+        panel_path,
+        out_dir,
+        rpc_url=SOURCE_URL,
+        max_traces=48,
+        max_requests=200,
+        min_interval_ms=0,
+        http_post=node,
+        sleep=lambda _: None,
+        exclude_tx_hashes=excluded,
+    )
+    assert doc["fault"] is None
+    for entry in doc["evidence"]:
+        for key in ("request_path", "response_path"):
+            entry[key] = str(Path(out_dir.name) / entry[key])
     doc["trace_sha256"] = compute_trace_sha256(doc)
     path.write_bytes(canonical_json(doc))
     return doc
@@ -438,16 +437,9 @@ def _wave8_sample_fixture(tmp_path: Path) -> tuple[Path, Path, Path, dict[str, A
     bribe_path = tmp_path / "bribe_traces.json"
     bribe_doc = _write_bribe_traces(
         bribe_path,
-        [
-            ("inventory_like", 30_000_000, tiny, 119),
-            ("inventory_like", 70_000_000, tiny, 109),
-            ("inventory_like", 150_000_000, tiny, 93),
-            ("inventory_like", 250_000_000, small, 55),
-            ("inventory_like", 300_000_000, small, 55),
-            ("inventory_like", 450_000_000, small, 55),
-            ("atomic_like", 80_000_000, small, 131),
-            ("atomic_like", 300_000_000, small, 131),
-        ],
+        campaign_dir,
+        {1010: 119, 1550: 109, 1100: 93, 1400: 55, 2050: 55, 2750: 55, 1050: 131, 1450: 131},
+        base_panel,
     )
     return base_panel, campaign_dir, bribe_path, bribe_doc
 
@@ -704,12 +696,12 @@ def test_phase1_all_gates_pass_and_inventory_subtarget_and_budget_breach(tmp_pat
         for i in range(750)
     ]
     r2_specs = [
-        (1_500 + (i % 500), TRACKED if i % 2 == 0 else ATOMIC_A, small, 300_000_000)
+        (50_901 + (i % 500), TRACKED if i % 2 == 0 else ATOMIC_A, small, 300_000_000)
         for i in range(750)
     ]
     campaign_dir, _ = _write_campaign(
         tmp_path / "campaign_pass",
-        [(1_000, 1_499, r1_specs), (1_500, 1_999, r2_specs)],
+        [(1_000, 26_199, r1_specs), (26_200, 51_400, r2_specs)],
         status="completed",
         detail="max runs 2 reached",
         campaign_max_requests=200,
@@ -718,8 +710,8 @@ def test_phase1_all_gates_pass_and_inventory_subtarget_and_budget_breach(tmp_pat
     traces_pass = tmp_path / "traces_pass.json"
     _write_bribe_traces(
         traces_pass,
-        [("inventory_like", 250_000_000, small, 55)] * 10
-        + [("atomic_like", 300_000_000, small, 131)] * 20,
+        campaign_dir,
+        {1_300 + 2 * i: 55 for i in range(10)} | {51_202 + 2 * i: 131 for i in range(20)},
     )
     dash = refresh_campaign_analytics(
         campaign_dir=campaign_dir,
@@ -737,13 +729,16 @@ def test_phase1_all_gates_pass_and_inventory_subtarget_and_budget_breach(tmp_pat
     assert gates["gates"]["campaign_runs_completed"]["max_runs"] == 2
     assert gates["gates"]["campaign_runs_completed"]["max_runs_source"] == "campaign_state_detail"
     assert gates["gates"]["campaign_runs_completed"]["passed"] is True
+    assert gates["gates"]["campaign_runs_completed"]["forward_event_span_seconds"] == 604_800
+    assert gates["scope"] == "collection_only"
+    assert gates["promotion_evaluated"] is False
 
     # 30 high-baseFee traces with only 9 inventory_like (< 10) must NOT pass traces gate.
     traces_short_inv = tmp_path / "traces_short_inv.json"
     _write_bribe_traces(
         traces_short_inv,
-        [("inventory_like", 250_000_000, small, 55)] * 9
-        + [("atomic_like", 300_000_000, small, 131)] * 21,
+        campaign_dir,
+        {1_300 + 2 * i: 55 for i in range(9)} | {51_202 + 2 * i: 131 for i in range(21)},
     )
     dash_short = refresh_campaign_analytics(
         campaign_dir=campaign_dir,
@@ -756,7 +751,7 @@ def test_phase1_all_gates_pass_and_inventory_subtarget_and_budget_breach(tmp_pat
     # Budget breach (cumulative_requests > campaign_max_requests) blocks campaign gate.
     campaign_over, _ = _write_campaign(
         tmp_path / "campaign_over",
-        [(1_000, 1_499, r1_specs[:4]), (1_500, 1_999, r2_specs[:4])],
+        [(1_000, 26_199, r1_specs[:4]), (26_200, 51_400, r2_specs[:4])],
         max_runs_field=2,
         campaign_max_requests=100,
         cumulative_requests_override=105,
@@ -1038,7 +1033,10 @@ def test_real_forward_campaign_runner_compatibility(tmp_path: Path) -> None:
     assert runs_gate["max_runs_source"] == "campaign_state_detail"
     assert runs_gate["cumulative_requests"] == state["cumulative_requests"]
     assert runs_gate["campaign_max_requests"] == state["campaign_max_requests"]
-    assert runs_gate["passed"] is True
+    assert runs_gate["target_reached"] is True
+    assert runs_gate["passed"] is False
+    assert runs_gate["forward_event_span_seconds"] == 1_700
+    assert runs_gate["blockers"] == ["forward_event_span_under_7d"]
     assert dash["execution_eligible"] is False
     assert dash["release_permitted"] is False
 
@@ -1061,14 +1059,7 @@ def test_high_base_fee_exact_boundary_and_offline_static_invariants(tmp_path: Pa
         ],
     )
     traces_path = tmp_path / "boundary_traces.json"
-    _write_bribe_traces(
-        traces_path,
-        [
-            ("inventory_like", HIGH_BASE_FEE_THRESHOLD_WEI - 1, small, 93),
-            ("inventory_like", HIGH_BASE_FEE_THRESHOLD_WEI, small, 55),
-            ("atomic_like", HIGH_BASE_FEE_THRESHOLD_WEI, small, 131),
-        ],
-    )
+    _write_bribe_traces(traces_path, campaign_dir, {1010: 93, 1020: 55, 1030: 131})
     dash = refresh_campaign_analytics(
         campaign_dir=campaign_dir,
         out_dir=tmp_path / "out_boundary",
@@ -1099,3 +1090,196 @@ def test_high_base_fee_exact_boundary_and_offline_static_invariants(tmp_path: Pa
                 assert alias.name.split(".")[0] not in forbidden
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
             assert node.module.split(".")[0] not in forbidden
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("status", "running"),
+        ("status", "stopped_fault"),
+        ("status", "operator_required"),
+        ("pending_resume", 2),
+        ("runs_done", 3),
+        ("last_to_block", 49_999),
+        ("campaign_reserved", 0),
+        ("cumulative_requests", 1),
+    ],
+)
+def test_target_count_alone_cannot_close_inconsistent_campaign(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    campaign, state = _seven_day_campaign(tmp_path)
+    state[field] = value
+    (campaign / "campaign_state.json").write_bytes(canonical_json(state))
+    dash = refresh_campaign_analytics(campaign_dir=campaign, out_dir=tmp_path / "out", max_runs=2)
+    gate = dash["phase1_gates"]["gates"]["campaign_runs_completed"]
+    assert gate["passed"] is False
+    assert gate["target_reached"] is True
+    assert gate["blockers"]
+
+
+def _seven_day_campaign(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
+    return _write_campaign(
+        tmp_path / "campaign",
+        [
+            (1_000, 26_199, [(1_000, TRACKED, 10**16, 120_000_000)]),
+            (26_200, 51_400, [(51_400, ATOMIC_A, 10**16, 220_000_000)]),
+        ],
+        status="completed",
+        detail="max runs 2 reached",
+        max_runs_field=2,
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("index", 1), ("index", True), ("from_block", 1_000), ("fault", {"stage": "logs"})],
+)
+def test_run_identity_must_match_its_panel(tmp_path: Path, field: str, value: object) -> None:
+    campaign, state = _seven_day_campaign(tmp_path)
+    state["runs"][1][field] = value
+    (campaign / "campaign_state.json").write_bytes(canonical_json(state))
+    dash = refresh_campaign_analytics(campaign_dir=campaign, out_dir=tmp_path / "out")
+    gate = dash["phase1_gates"]["gates"]["campaign_runs_completed"]
+    assert gate["passed"] is False
+    assert "run_record_mismatch" in gate["blockers"]
+
+
+def test_window_excludes_history_and_post_run_wait(tmp_path: Path) -> None:
+    campaign, state = _write_campaign(
+        tmp_path / "campaign",
+        [
+            (51_400, 51_499, [(51_400, TRACKED, 10**16, 120_000_000)]),
+            (51_500, 51_599, [(51_500, ATOMIC_A, 10**16, 220_000_000)]),
+        ],
+        status="completed",
+        detail="max runs 2 reached",
+    )
+    state["updated_at"] = "2027-02-01T01:02:03Z"
+    (campaign / "campaign_state.json").write_bytes(canonical_json(state))
+    base_panel, _ = _write_panel_dir(
+        tmp_path / "history",
+        from_block=1_000,
+        to_block=51_399,
+        head_block=51_411,
+        burn_specs=[(1_000, TRACKED, 10**16, 120_000_000)],
+    )
+    dash = refresh_campaign_analytics(
+        campaign_dir=campaign, base_panel=base_panel, out_dir=tmp_path / "out"
+    )
+    gate = dash["phase1_gates"]["gates"]["campaign_runs_completed"]
+    assert gate["passed"] is False
+    assert gate["forward_event_span_seconds"] == 1_200
+    assert "forward_event_span_under_7d" in gate["blockers"]
+
+
+@pytest.mark.parametrize("defect", ["missing_evidence", "panel_fault", "unmatched_log"])
+def test_resealed_partial_campaign_cannot_pass(tmp_path: Path, defect: str) -> None:
+    campaign, state = _seven_day_campaign(tmp_path)
+    run = state["runs"][0]
+    panel = campaign / run["dir"] / "panel.json"
+    doc = _strict_loads(panel.read_bytes())
+    if defect == "missing_evidence":
+        doc["evidence"] = []
+    elif defect == "panel_fault":
+        doc["fault"] = {"stage": "logs", "error_type": "RateLimited", "detail": "429"}
+    else:
+        doc["burns"][0]["reth_wei"] = "1"
+    run["panel_sha256"] = doc["panel_sha256"] = compute_panel_sha256(doc)
+    panel.write_bytes(canonical_json(doc))
+    (campaign / "campaign_state.json").write_bytes(canonical_json(state))
+    dash = refresh_campaign_analytics(campaign_dir=campaign, out_dir=tmp_path / "out")
+    gates = dash["phase1_gates"]["gates"]
+    assert gates["campaign_runs_completed"]["passed"] is False
+    if defect == "missing_evidence":
+        assert gates["zero_gaps"]["evidence_sha256_verified"] is False
+
+
+@pytest.mark.parametrize(
+    "defect", ["missing", "partial", "tampered", "empty_frame", "wrong_fee", "foreign_panel"]
+)
+def test_trace_count_needs_complete_retained_evidence(tmp_path: Path, defect: str) -> None:
+    rows = [(1_000 + i, TRACKED, 10**16, 250_000_000) for i in range(30)]
+    campaign, _ = _write_campaign(tmp_path / "input", [(1_000, 1_499, rows)])
+    path = tmp_path / "traces.json"
+    doc = _write_bribe_traces(path, campaign, {1_000 + i: 55 for i in range(30)})
+    if defect == "tampered":
+        (tmp_path / doc["evidence"][0]["response_path"]).write_bytes(b"{}")
+        with pytest.raises(RefreshRefused, match="bytes do not verify"):
+            refresh_campaign_analytics(
+                campaign_dir=campaign, out_dir=tmp_path / "out", bribe_traces=path
+            )
+        assert not (tmp_path / "out").exists()
+        return
+    if defect == "missing":
+        doc["evidence"] = []
+    elif defect == "partial":
+        doc["fault"] = {"stage": "trace", "error_type": "RateLimited", "detail": "429"}
+    elif defect == "foreign_panel":
+        campaign, _ = _seven_day_campaign(tmp_path)
+    else:
+        method = "debug_traceTransaction" if defect == "empty_frame" else "eth_getBlockByNumber"
+        entry = next(item for item in doc["evidence"] if item["method"] == method)
+        response_path = tmp_path / entry["response_path"]
+        response = _strict_loads(response_path.read_bytes())
+        if defect == "empty_frame":
+            response["result"] = {}
+        else:
+            response["result"]["baseFeePerGas"] = "0x1"
+        response_path.write_bytes(canonical_json(response))
+        entry["response_sha256"] = sha256_hex(response_path.read_bytes())
+    doc["trace_sha256"] = compute_trace_sha256(doc)
+    path.write_bytes(canonical_json(doc))
+    dash = refresh_campaign_analytics(
+        campaign_dir=campaign, out_dir=tmp_path / "out", bribe_traces=path
+    )
+    traces = dash["phase1_gates"]["gates"]["high_base_fee_traces_30"]
+    assert traces["reported_high_base_fee_traces"] == 30
+    assert traces["current"] == 0 and traces["passed"] is False
+    assert dash["artifacts"]["bribe_traces"]["traces_used"] == 0
+    assert dash["bribe_calibration"] is None
+    assert traces["trace_evidence_complete"] is False
+    assert dash["phase1_gates"]["overall_status"] == "PHASE1_BLOCKED_EVIDENCE"
+
+
+def test_concurrent_state_change_refuses_mixed_dashboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    campaign, state = _seven_day_campaign(tmp_path)
+
+    def change_state(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        manifest = run_merge(*args, **kwargs)
+        state["status"] = "stopped_fault"
+        (campaign / "campaign_state.json").write_bytes(canonical_json(state))
+        return manifest
+
+    monkeypatch.setattr(analytics, "run_merge", change_state)
+    with pytest.raises(RefreshRefused, match="inputs changed"):
+        refresh_campaign_analytics(campaign_dir=campaign, out_dir=tmp_path / "out")
+    assert not (tmp_path / "out" / DASHBOARD_NAME).exists()
+
+
+def test_journal_completion_target_takes_priority_over_cli(tmp_path: Path) -> None:
+    campaign, state = _seven_day_campaign(tmp_path)
+    del state["max_runs"]
+    state["detail"] = "max runs 84 reached"
+    (campaign / "campaign_state.json").write_bytes(canonical_json(state))
+    dash = refresh_campaign_analytics(campaign_dir=campaign, out_dir=tmp_path / "out", max_runs=2)
+    runs = dash["phase1_gates"]["gates"]["campaign_runs_completed"]
+    assert runs["max_runs"] == 84
+    assert runs["passed"] is False
+    assert "completion_mismatch" in runs["blockers"]
+
+
+def test_base_panel_must_replay_logs_for_burn_count(tmp_path: Path) -> None:
+    base, campaign, _, _ = _wave8_sample_fixture(tmp_path)
+    doc = _strict_loads(base.read_bytes())
+    for entry in doc["evidence"]:
+        entry["method"] = "eth_feeHistory"
+    doc["panel_sha256"] = compute_panel_sha256(doc)
+    base.write_bytes(canonical_json(doc))
+    dash = refresh_campaign_analytics(
+        campaign_dir=campaign, base_panel=base, out_dir=tmp_path / "out"
+    )
+    assert dash["phase1_gates"]["gates"]["zero_gaps"]["passed"] is False
+    assert dash["phase1_gates"]["overall_status"] == "PHASE1_BLOCKED_EVIDENCE"

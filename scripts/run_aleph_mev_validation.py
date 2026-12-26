@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import ssl
 import threading
 import time
@@ -887,7 +888,8 @@ def _multicall(
     raw = lane.call(
         "eth_call", [{"to": MULTICALL3, "data": _encode_aggregate3_calldata(calls)}, pin]
     )
-    assert isinstance(raw, str)
+    if not isinstance(raw, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", raw):
+        raise ValueError("invalid aggregate3 RPC byte string")
     results = _decode_aggregate3_results(bytes.fromhex(raw[2:]), len(calls))
     if not all(ok for ok, _ in results):
         raise RuntimeError("pinned Multicall had a failed subcall")
@@ -1008,7 +1010,8 @@ def _depth_read(
                 bits &= bits - 1
                 initialized.append((word * 256 + bit) * spacing)
         tick = nodes[key].tick
-        assert tick is not None
+        if tick is None:
+            raise ValueError("initialized tick coverage requires a current tick")
         below = [t for t in initialized if t <= tick][-(_TICKS_PER_SIDE + 1) :]
         above = [t for t in initialized if t > tick][: _TICKS_PER_SIDE + 1]
         low = below[0] if len(below) > _TICKS_PER_SIDE else lower
@@ -1439,9 +1442,8 @@ def run_live_base_shadow(
             depths = _depth_read(seed_lane, nodes, spacings, seed_head.block_hash)
             for key, depth in depths.items():
                 n = nodes[key]
-                assert (
-                    n.sqrt_price_x96 is not None and n.tick is not None and n.liquidity is not None
-                )
+                if n.sqrt_price_x96 is None or n.tick is None or n.liquidity is None:
+                    raise ValueError("incomplete concentrated liquidity state")
                 nodes[key] = depth_node(
                     n,
                     sqrt_price_x96=n.sqrt_price_x96,
@@ -1547,7 +1549,8 @@ def run_live_base_shadow(
             ) -> tuple[ArbiterCandidate, ...]:
                 nonlocal p0_candidates_valued, p0_winner_inversions
                 nonlocal p2_components_total, p2_conflicts_total, pga_quotes_count
-                assert fast_graph is not None
+                if fast_graph is None:
+                    raise ValueError("fast pool graph is unavailable")
                 if cancel.is_set():
                     return ()
                 t_scan0 = time.monotonic_ns()
@@ -1689,7 +1692,8 @@ def run_live_base_shadow(
                 snap: MarketStateSnapshot, cancel: threading.Event
             ) -> tuple[ArbiterCandidate, ...]:
                 nonlocal pga_quotes_count
-                assert slow_graph is not None
+                if slow_graph is None:
+                    raise ValueError("slow pool graph is unavailable")
                 if cancel.is_set():
                     return ()
                 t_slow0 = time.monotonic_ns()

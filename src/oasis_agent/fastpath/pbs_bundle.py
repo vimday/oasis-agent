@@ -722,8 +722,11 @@ def validate_pbs_bundle_envelope(
     if len(envelope.reverting_tx_hashes) > 0:
         reasons.append("reverting_txs_forbidden")
 
-    if active_mode in ATOMIC_EXECUTOR_MODES and executor_eth_before_wei is not None:
-        assert executor_reth_before_wei is not None
+    if (
+        active_mode in ATOMIC_EXECUTOR_MODES
+        and executor_eth_before_wei is not None
+        and executor_reth_before_wei is not None
+    ):
         if executor_eth_before_wei != 0:
             reasons.append("non_zero_atomic_eth_inventory")
         if executor_reth_before_wei != 0:

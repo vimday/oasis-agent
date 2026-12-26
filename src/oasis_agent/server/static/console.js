@@ -1,12 +1,14 @@
 import { wireBatchResearch } from "./batch-research.js";
+import { decisionRow, drawFeeChart } from "./decisions.js";
+import { loadRadar } from "./radar.js";
 import { loadLiveStatus } from "./live-status.js";
 import { loadResearchDesk } from "./research-desk.js";
 import { loadSpot } from "./spot.js";
 import { wireResearch } from "./research.js";
-import { readinessModel, renderReadinessPath } from "./readiness.js";
+import { RELEASE_PATH, readinessModel, renderReadinessPath } from "./readiness.js";
 import { loadCampaigns, loadConfiguration, loadRuns, loadOps, loadApprovals, wireOperations } from "./operations.js";
-import { createPagedView, setPageLimit, showDetail } from "./tables.js";
-import { $, esc, short, sleep, debounce, fmtTime, fmtInt, parseJsonExact, gateState, state, toast, apiGet, apiPost, ApiError, badgeHtml, setBadge, renderTable, renderStats, POLL_SECONDS, WS_RECONNECT_SECONDS, TOKEN_STORAGE_KEY, CHART_MAX_POINTS, FETCH_TIMEOUT_MS } from "./core.js";
+import { createPagedView, loadHaltProofs, setPageLimit, showDetail } from "./tables.js";
+import { $, esc, short, debounce, fmtTime, fmtInt, parseJsonExact, gateState, state, toast, apiGet, ApiError, badgeHtml, setBadge, renderTable, renderStats, POLL_SECONDS, WS_RECONNECT_MS, TOKEN_STORAGE_KEY } from "./core.js";
 
 /* ---------- view registry ---------- */
 const views = new Map();
@@ -33,38 +35,56 @@ function decisionExplanation(decision) {
   return `<p>决策依据：${reasonText}</p><p class="muted">策略验证：${esc(decision.strategy_qualification || "unresolved")} · 此处展示影子决策，不构成执行授权。</p>`;
 }
 
-async function loadStatus() {
+function invalidateShadowViews() {
+  decisionPage.invalidate();
+  observationsPage.invalidate();
+}
+
+let statusGeneration = 0;
+function clearStatus() {
+  ++statusGeneration;
+  setBadge($("st-stage"), "stage 未知", "b-gray");
+  setBadge($("st-eligible"), "eligible 未验证", "b-amber");
+  setBadge($("st-halt"), "halt 未知", "b-amber");
+  $("st-decisions").textContent = "决策数量未知";
+  $("ov-stats").textContent = "状态读取失败，当前阶段、执行资格与 HALT 状态未验证。";
+  $("latest-decision").textContent = "决策暂不可用，请恢复连接后刷新。";
+}
+
+async function loadStatus({fresh = false} = {}) {
+  const request = ++statusGeneration;
   try {
-    const st = await apiGet("/api/v1/status");
-    setBadge($("st-stage"), "stage " + (st.stage || "–"),
-      st.stage === "bounded_production" ? "b-green" : st.stage ? "b-amber" : "b-gray");
-    setBadge($("st-eligible"), "eligible " + (st.execution_eligible === true ? "TRUE" : st.execution_eligible === false ? "false" : "未验证"),
-      st.execution_eligible === true ? "b-green" : "b-gray");
-    setBadge($("st-halt"), "halt " + (st.latest_health ? (st.halt_latched ? "LATCHED" : "clear") : "未知"),
-      !st.latest_health ? "b-amber" : st.halt_latched ? "b-red" : "b-green");
-    $("st-decisions").textContent = "decisions " + fmtInt(st.decision_count ?? 0);
+    const st = await apiGet("/api/v1/status", {fresh, quiet: true});
+    if (request !== statusGeneration) return;
+    const verified = st.shadow_integrity === "verified" &&
+      [st.decision_count, st.health_count].every(n => Number.isSafeInteger(n) && n >= 0);
+    const haltKnown = verified && st.latest_health && typeof st.halt_latched === "boolean";
+    const eligibility = st.execution_eligible === false ? "false" : "未验证";
+    setBadge($("st-stage"), "stage " + (st.stage || "–"), st.stage ? "b-amber" : "b-gray");
+    setBadge($("st-eligible"), "eligible " + eligibility, "b-gray");
+    setBadge($("st-halt"), "halt " + (!haltKnown ? "未知" : st.halt_latched ? "LATCHED" : "clear"),
+      !haltKnown ? "b-amber" : st.halt_latched ? "b-red" : "b-green");
+    $("st-decisions").textContent = verified ? "decisions " + fmtInt(st.decision_count) : "决策数量未知";
     renderStats("ov-stats", [
-      { label: "发布阶段", value: st.stage || "–", tone: st.stage === "bounded_production" ? "" : "warn" },
-      { label: "execution_eligible", value: st.execution_eligible === true ? "TRUE" : st.execution_eligible === false ? "false" : "未验证", tone: st.execution_eligible === true ? "" : "warn" },
-      { label: "决策 / 健康记录", value: fmtInt(st.decision_count ?? 0) + " / " + fmtInt(st.health_count ?? 0) },
-      { label: "HALT 锁存", value: !st.latest_health ? "未知" : st.halt_latched ? "已锁存" : "无", tone: !st.latest_health ? "warn" : st.halt_latched ? "danger" : "" },
+      { label: "发布阶段声明", value: st.stage || "–", tone: "warn" },
+      { label: "execution_eligible", value: eligibility, tone: "warn" },
+      { label: "决策 / 健康记录", value: verified ? fmtInt(st.decision_count) + " / " + fmtInt(st.health_count) : "未知" },
+      { label: "HALT 锁存", value: !haltKnown ? "未知" : st.halt_latched ? "已锁存" : "无", tone: !haltKnown ? "warn" : st.halt_latched ? "danger" : "" },
     ]);
     const ld = $("latest-decision");
-    if (st.latest_decision) {
+    if (!verified) {
+      invalidateShadowViews();
+      ld.textContent = st.shadow_integrity === "unconfigured" ? "影子日志未配置" : "影子日志校验失败，决策不可用";
+    } else if (st.latest_decision) {
       const d = st.latest_decision;
       const evidenceExpanded = ld.querySelector("details")?.open === true;
       ld.innerHTML = `<div class="row">${badgeHtml(d.decision)}<span class="mono muted">seq ${esc(d.seq)} · ${esc(fmtTime(d.observed_at))}</span><span class="digest mono">${esc(d.digest)}</span></div>` +
         decisionExplanation(d) + `<details${evidenceExpanded ? " open" : ""}><summary>查看完整证据记录</summary><pre class="raw">${esc(JSON.stringify(d, null, 2))}</pre></details>`;
     } else {
-      ld.innerHTML = `<div class="empty">尚无决策记录</div>`;
+      ld.textContent = st.decision_count === 0 ? "尚无决策记录" : "最新决策缺失";
     }
   } catch {
-    setBadge($("st-stage"), "stage 未知", "b-gray");
-    setBadge($("st-eligible"), "eligible 未验证", "b-amber");
-    setBadge($("st-halt"), "halt 未知", "b-amber");
-    $("st-decisions").textContent = "决策数量未知";
-    $("ov-stats").textContent = "状态读取失败；当前阶段、执行资格与 HALT 状态未验证。";
-    $("latest-decision").textContent = "决策暂不可用，请恢复连接后刷新。";
+    if (request === statusGeneration) clearStatus();
   }
 }
 
@@ -98,46 +118,6 @@ async function loadGates() {
   }
 }
 
-/* fee chart */
-function drawFeeChart(items) {
-  const canvas = $("fee-chart");
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  const dpr = window.devicePixelRatio || 1;
-  const rect = canvas.getBoundingClientRect();
-  canvas.width = Math.max(1, Math.round(rect.width * dpr));
-  canvas.height = Math.round(220 * dpr);
-  ctx.scale(dpr, dpr);
-  ctx.clearRect(0, 0, rect.width, 220);
-  const W = rect.width, H = 220, padL = 44, padR = 12, padT = 12, padB = 24;
-  const series = items.map((d) => {
-    const q = d.fee_quote || {};
-    return { seq: d.seq, eff: q.effective_fee_pips, min: q.min_fee_pips, max: q.max_fee_pips, ts: d.observed_at };
-  }).slice(-CHART_MAX_POINTS);
-  if (!series.length) { ctx.fillStyle = "#8b949e"; ctx.font = "12px monospace"; ctx.fillText("无决策数据", padL, H / 2); return; }
-  const all = series.flatMap((s) => [s.eff, s.min, s.max]).filter((v) => v != null);
-  const lo = Math.min(...all), hi = Math.max(...all);
-  const span = Math.max(hi - lo, 1);
-  const X = (i) => padL + (i / Math.max(series.length - 1, 1)) * (W - padL - padR);
-  const Y = (v) => padT + (1 - (v - lo) / span) * (H - padT - padB);
-  ctx.strokeStyle = "#30363d"; ctx.beginPath();
-  for (let g = 0; g <= 4; g++) { const y = padT + (g / 4) * (H - padT - padB); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); }
-  ctx.stroke();
-  const drawSeries = (key, color, dash) => {
-    ctx.strokeStyle = color; ctx.setLineDash(dash || []); ctx.beginPath();
-    series.forEach((s, i) => { const v = s[key]; if (v == null) return; const x = X(i), y = Y(v); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
-    ctx.stroke(); ctx.setLineDash([]);
-  };
-  drawSeries("eff", "#4fd1c5", []);
-  drawSeries("min", "#8b949e", [4, 4]);
-  drawSeries("max", "#e3b341", [4, 4]);
-  ctx.fillStyle = "#8b949e"; ctx.font = "10px monospace";
-  ctx.fillText(hi.toFixed(1), 4, padT + 8); ctx.fillText(lo.toFixed(1), 4, H - padB);
-  ctx.fillStyle = "#4fd1c5"; ctx.fillText("effective", W - 92, 12);
-  ctx.fillStyle = "#8b949e"; ctx.fillText("min", W - 92, 26);
-  ctx.fillStyle = "#e3b341"; ctx.fillText("max", W - 92, 40);
-}
-
 function scheduleChartRedraw() {
   if (state.chartPending) return;
   state.chartPending = true;
@@ -151,17 +131,15 @@ if (typeof ResizeObserver !== "undefined") {
 const pages = new Map();
 const decisionPage = createPagedView("decisions", "/api/v1/decisions", {
   query: () => ({order: "desc", ...($("decision-filter").value ? {decision: $("decision-filter").value} : {})}),
-  columns: ["序号", "决策", "费率 pips", "区间动作", "证据"],
-  row: d => [esc(d.seq), badgeHtml(d.decision), esc(d.fee_quote?.effective_fee_pips ?? "–"),
-    esc(d.range_action?.action ?? "–"),
-    `<button type="button" class="action" data-action="decision-detail" data-seq="${esc(d.seq)}">查看原因与证据</button>`],
+  columns: ["序号", "决策", "费率 pips", "区间提案", "证据"],
+  row: decisionRow,
   onData: items => { state.chartItems = [...items].reverse(); drawFeeChart(state.chartItems); },
 });
 const evidencePage = createPagedView("evidence", "/api/v1/evidence", {
   query: () => Object.fromEntries([["kind", $("ev-kind").value.trim()], ["chain_id", $("ev-chain").value.trim()], ["source", $("ev-source").value.trim()]].filter(([, value]) => value)),
   columns: ["类型", "链", "区块", "来源", "获取时间", "证据"],
   row: e => [esc(e.kind), esc(e.chain_id ?? "–"), esc(e.block?.number ?? "–"), esc(e.source),
-    esc(fmtTime(e.retrieved_at)), `<button type="button" class="action" data-action="evidence-detail" data-key="${esc(e.evidence_key)}">查看原始记录</button>`],
+    esc(fmtTime(e.retrieved_at)), `<button type="button" class="action" data-action="evidence-detail" data-key="${esc(e.evidence_key)}" data-digest="${esc(e.content_hash)}">查看原始记录</button>`],
 });
 const observationsPage = createPagedView("observations", "/api/v1/observations", {
   query: () => ({order: "desc"}),
@@ -178,8 +156,6 @@ pages.set("decisions", decisionPage);
 pages.set("evidence", evidencePage);
 pages.set("observations", observationsPage);
 pages.set("execution", executionPage);
-async function loadDecisions() { await decisionPage.load(); }
-async function loadEvidence() { await evidencePage.load(); }
 
 async function loadExecution() {
   try {
@@ -193,27 +169,8 @@ async function loadExecution() {
     await executionPage.load();
   } catch {
     $("ex-stats").textContent = "执行概览不可用";
-    renderTable("execution-table", [], [], "执行记录未验证");
-    $("execution-pager").replaceChildren();
-    $("execution-status").textContent = "读取失败";
+    executionPage.invalidate();
   }
-}
-
-async function loadHaltProofs() {
-  try {
-    const r = await apiGet("/api/v1/p2/halt-proofs");
-    const rows = r.items.map((p) => {
-      const rc = p.recovery || {};
-      return [
-        esc(short(p.intent_hash, 20)),
-        badgeHtml(p.state),
-        esc(short(rc.recovery_transaction_hash || "–", 20)),
-        rc.closes_exposure ? '<span class="ok">已关闭敞口</span>' : '<span class="bad">未关闭</span>',
-        esc(rc.finalized_block ? rc.finalized_block.number : "–"),
-      ];
-    });
-    renderTable("halt-table", ["intent", "state", "recovery tx", "敞口", "final block"], rows, "无恢复证明");
-  } catch { renderTable("halt-table", [], [], "读取失败，旧结果已清除"); }
 }
 
 async function loadChains() {
@@ -229,21 +186,34 @@ async function loadChains() {
     ]);
     renderTable("chains-table", ["chain_id", "name", "RPC origin", "RPC", "pool_manager", ""], rows, "未配置链");
     $("st-chain").textContent = "chains " + fmtInt(r.items.length);
-  } catch { renderTable("chains-table", [], [], "读取失败，旧结果已清除"); }
+  } catch {
+    $("st-chain").textContent = "链配置未知";
+    state.chainProbes.clear();
+    renderChainProbes();
+    renderTable("chains-table", [], [], "读取失败，旧结果已清除");
+  }
 }
 
 async function probeChain(chainId) {
   const key = String(chainId);
-  const label = "chain " + chainId;
+  const label = "chain " + key;
+  let matched = false;
   try {
-    const s = await apiGet(`/api/v1/chains/${chainId}/chain`);
-    const matched = s.rpc_chain_id === Number(chainId)
-      ? '<span class="ok">chainId 匹配</span>'
-      : `<span class="bad">chainId 不匹配: ${esc(s.rpc_chain_id)}</span>`;
-    state.chainProbes.set(key, {
+    if (!/^[1-9]\d*$/.test(key)) throw new Error("invalid chain id");
+    const s = await apiGet(`/api/v1/chains/${key}/chain`);
+    if (s.schema !== "oasis.server.chain-status.v1" || String(s.chain_id) !== key) {
+      throw new Error("inconsistent chain response");
+    }
+    matched = String(s.rpc_chain_id) === key;
+    state.chainProbes.set(key, matched ? {
       label,
       value: "block " + fmtInt(s.block_number),
-      extra: matched + " · balance " + esc(fmtInt(s.sample_balance_wei)) + " wei",
+      extra: '<span class="ok">chainId 匹配</span> · balance ' + esc(fmtInt(s.sample_balance_wei)) + " wei",
+    } : {
+      label,
+      value: "chainId 不匹配",
+      tone: "danger",
+      extra: "RPC 返回 " + esc(s.rpc_chain_id),
     });
   } catch (err) {
     state.chainProbes.set(key, {
@@ -254,13 +224,17 @@ async function probeChain(chainId) {
     });
   }
   renderChainProbes();
+  return matched;
 }
 
 async function probeAllChains() {
+  state.chainProbes.clear();
+  renderChainProbes();
   const r = await apiGet("/api/v1/chains");
+  if (r.schema !== "oasis.server.chains.v1") throw new Error("invalid chains");
   for (const c of r.items) {
-    if (!c.rpc_configured) continue;
-    await probeChain(c.chain_id);
+    if (c.rpc_configured !== true) continue;
+    if (!await probeChain(c.chain_id)) break;
   }
 }
 
@@ -356,23 +330,41 @@ function launchHolders(assessment) {
 }
 let launchLoading = false;
 let launchLastSuccess = 0;
-async function loadLaunch() {
-  if (launchLoading) return;
+let launchGeneration = 0;
+const launchSections = ["targets", "candidates", "quotes", "decisions", "approvals"];
+
+function clearLaunch(message) {
+  ++launchGeneration;
+  launchLoading = false;
+  launchLastSuccess = 0;
+  for (const section of launchSections) $("launch-" + section).textContent = "数据不可用";
+  $("launch-title").textContent = "Launch · 监控";
+  $("launch-description").textContent = "当前执行模式未验证";
+  $("launch-cleanup").textContent = "隐藏数量未知";
+  $("launch-status").textContent = message;
+}
+
+async function loadLaunch({fresh = false} = {}) {
+  if (launchLoading && !fresh) return;
+  const request = ++launchGeneration;
   launchLoading = true;
-  const sections = ["targets", "candidates", "quotes", "decisions", "approvals"];
   try {
     const includeLegacy = $("launch-legacy").checked;
-    const response = await fetch("/api/v1/launch/dashboard?include_legacy=" + includeLegacy, {
-      cache: "no-store",
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!response.ok) throw new Error("Launch HTTP " + response.status);
-    const snapshot = parseJsonExact(await response.text());
-    const results = sections.map(section => snapshot.sections[section]);
+    const snapshot = await apiGet("/api/v1/launch/dashboard?include_legacy=" + includeLegacy, {fresh, quiet: true});
+    if (request !== launchGeneration) return;
+    const results = launchSections.map(section => snapshot.sections[section]);
+    if (snapshot.audit_records_deleted !== false || results.some(section =>
+      section?.schema !== "oasis.launch-observation.v1" || section.execution_eligible !== false ||
+      section.dashboard_read_only !== true || !Array.isArray(section.items))) {
+      throw new Error("inconsistent launch snapshot");
+    }
+    if (results[0].status === "unconfigured") {
+      clearLaunch("Launch 日志未配置");
+      return;
+    }
     $("launch-cleanup").textContent = "已隐藏旧版错误 " + snapshot.hidden_legacy_count + " 条；审计及仓位恢复记录保留。"
       + (snapshot.last_legacy_error_at ? " 最后一次旧版错误：" + launchTime(snapshot.last_legacy_error_at) : "")
       + (snapshot.last_legacy_error_at && Date.now()/1000 - snapshot.last_legacy_error_at < 120 ? " · ⚠ 旧格式仍在产生，隐藏不代表错误已解决" : "");
-    launchLastSuccess = Date.now();
     renderTable("launch-targets", ["目标", "CA", "链", "最近日志时间", "日志状态", "停止"],
       results[0].items.map(t => [esc(t.symbol), esc(t.target_ca), esc(t.chain_id), esc(launchTime(t.last_observed_at)), esc(t.watcher_status === "recent_journal_activity" ? "近 120 秒有活动" : "日志陈旧或缺失，运行状态未知"), esc(t.stand_down)]), "未注册");
     renderTable("launch-candidates", ["池", "最近时间 ↓", "区块", "token0 / token1", "费率参数", "最近状态（非流动性证明）", "持币集中度（非安全证明）", "核验 / 失败原因"],
@@ -402,60 +394,80 @@ async function loadLaunch() {
         + (target.cycle_record_span_seconds > 120 ? " · ⚠ 扫描轮次耗时过长，各池状态可能明显落后" : "")
         + (target.watcher_status === "recent_journal_activity" ? " · 日志近期有活动，进程健康未独立验证" : " · ⚠ 日志超过 120 秒未更新或缺失，进程可能停止或卡住")
       : "数据状态: " + results[0].status + " · 面板无签名或广播能力";
+    launchLastSuccess = Date.now();
   } catch {
-    sections.forEach(s => { $("launch-" + s).textContent = "数据不可用"; });
-    $("launch-cleanup").textContent = "数据读取失败，隐藏数量不可用";
-    $("launch-status").textContent = "读取失败或超时，停止展示旧数据";
+    if (request === launchGeneration) clearLaunch("读取失败或超时，停止展示旧数据");
   } finally {
-    launchLoading = false;
+    if (request === launchGeneration) launchLoading = false;
   }
 }
-registerView("observations", () => observationsPage.load());
+registerView("observations", () => observationsPage.load(), true);
 registerView("system", loadSystem, true);
-registerView("research", loadResearchDesk, true);
+registerView("research", () => Promise.all([loadRadar(), loadResearchDesk()]), true);
 registerView("launch", loadLaunch, true);
 registerView("spot", loadSpot, true);
 registerView("overview", async () => { await Promise.all([loadStatus(), loadGates()]); }, true);
-registerView("decisions", loadDecisions);
-registerView("evidence", loadEvidence);
+registerView("decisions", () => decisionPage.load());
+registerView("evidence", () => evidencePage.load());
 registerView("execution", async () => { await Promise.all([loadLiveStatus(), loadExecution(), loadHaltProofs()]); }, true);
 registerView("ops", async () => { await Promise.all([loadCampaigns(), loadConfiguration(), loadRuns(), loadOps()]); }, true);
 registerView("gates", loadApprovals);
 registerView("chains", async () => { await Promise.all([loadChains(), loadAlerts()]); }, true);
 
+const capabilityLabels = new Map([
+  ["read", "只读查询"], ["rpc_probe", "外部 RPC 探测"],
+  ["analysis", "本地研究计算"], ["operation", "授权操作"],
+]);
+let systemGeneration = 0;
 async function loadSystem() {
-  const results = await Promise.allSettled([apiGet("/api/v1/health"), apiGet("/api/v1/meta"), apiGet("/api/v1/metrics")]);
-  if (results[0].status === "fulfilled") {
-    const health = results[0].value;
-    $("system-status").textContent = health.ok ? "已配置数据源检查通过（不代表策略可执行）" : "部分数据源未配置或校验失败";
+  const request = ++systemGeneration;
+  const [sources, discovery, metrics] = await Promise.allSettled(
+    ["health", "meta", "metrics"].map(name => apiGet("/api/v1/" + name, {quiet: true}))
+  );
+  if (request !== systemGeneration) return;
+  try {
+    const health = sources.value;
+    if (health.schema !== "oasis.server-health.v1") throw new Error("invalid health");
+    $("system-status").textContent = health.ok === true ? "数据源可读，证据按记录核验" : "部分数据源未配置或校验失败";
     renderTable("sources-table", ["数据源", "可用", "完整性"], Object.entries(health.sources).map(([name, source]) =>
-      [esc(name), source.available ? "是" : "否", esc(source.integrity)]), "无数据源");
-  } else {
+      [esc(name), source.available === true ? "是" : "否", source.integrity === "readable" ? "可读，逐条核验" : esc(source.integrity)]), "无数据源");
+  } catch {
     $("system-status").textContent = "数据源健康未知";
     renderTable("sources-table", [], [], "读取失败，旧结果已清除");
   }
-  if (results[2].status === "fulfilled") {
-    const measured = results[2].value;
+  try {
+    const measured = metrics.value;
+    if (measured.schema !== "oasis.server-reader-metrics.v1") throw new Error("invalid metrics");
+    const ms = ns => Number.isSafeInteger(ns) && ns >= 0 ? (ns / 1e6).toFixed(3) + " ms" : "未知";
     $("reader-metrics").textContent = "最近 " + measured.sample_count + "/" + measured.window + " 次读取 · 队列 p95 "
-      + (measured.queue.p95 == null ? "未知" : (measured.queue.p95 / 1e6).toFixed(3) + " ms")
-      + " · 读取 p95 " + (measured.read.p95 == null ? "未知" : (measured.read.p95 / 1e6).toFixed(3) + " ms")
+      + ms(measured.queue.p95) + " · 读取 p95 " + ms(measured.read.p95)
       + " · 有界容量 " + measured.capacity + "（仅观测读取，不代表交易延迟）";
-  } else $("reader-metrics").textContent = "读取计时不可用";
-  if (results[1].status === "fulfilled") {
-    const meta = results[1].value;
+  } catch {
+    $("reader-metrics").textContent = "读取计时不可用";
+  }
+  try {
+    const meta = discovery.value;
+    if (meta.schema !== "oasis.server-meta.v1") throw new Error("invalid metadata");
+    setPageLimit(meta.max_rows_per_page);
     $("system-version").textContent = meta.server + " · " + meta.version + " · 最大分页 " + meta.max_rows_per_page;
     renderTable("capabilities-table", ["接口", "方法", "类别", "页面"], meta.endpoints.map(endpoint => [
-      esc(endpoint.path), esc(endpoint.methods.join(" / ")),
-      endpoint.methods.some(method => method !== "GET") ? "授权操作" : "只读查询",
-      endpoint.console_view && views.has(endpoint.console_view) ? `<button type="button" class="action" data-action="navigate" data-view="${esc(endpoint.console_view)}">${esc(endpoint.console_view)}</button>` : "未映射",
+      esc(endpoint.path), esc(endpoint.methods.join(" / ")), capabilityLabels.get(endpoint.kind) ?? "未知",
+      views.has(endpoint.console_view) ? `<button type="button" class="action" data-action="navigate" data-view="${esc(endpoint.console_view)}">${esc(endpoint.console_view)}</button>` : "未映射",
     ]), "无接口");
-  } else {
+  } catch {
     $("system-version").textContent = "后端能力不可用";
     renderTable("capabilities-table", [], [], "能力映射未验证");
   }
 }
 
 /* ---------- navigation ---------- */
+const compactNav = window.matchMedia("(max-width: 760px)");
+function syncTabOrientation() {
+  document.querySelector("nav").setAttribute("aria-orientation", compactNav.matches ? "horizontal" : "vertical");
+}
+syncTabOrientation();
+compactNav.addEventListener("change", syncTabOrientation);
+
 function switchTab(name) {
   if (!views.has(name)) return;
   history.replaceState(null, "", "#" + name);
@@ -464,12 +476,13 @@ function switchTab(name) {
     btn.classList.toggle("active", isActive);
     btn.setAttribute("aria-selected", isActive ? "true" : "false");
     btn.tabIndex = isActive ? 0 : -1;
+    if (isActive) btn.scrollIntoView({block: "nearest", inline: "nearest"});
   });
   document.querySelectorAll(".tab").forEach((panel) => {
     panel.classList.toggle("active", panel.id === "tab-" + name);
   });
-  const view = views.get(name);
-  if (view) view.load();
+  window.scrollTo(0, 0);
+  views.get(name).load();
 }
 
 document.querySelectorAll("nav button[data-tab]").forEach((btn) => {
@@ -493,25 +506,27 @@ function setWsBadge(text, tone) {
 function connectWs() {
   if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/api/v1/stream`);
+  const ws = new WebSocket(`${proto}://${location.host}/api/v1/stream?notify_only=true`);
   state.ws = ws;
   ws.onopen = () => setWsBadge("事件流已连接", "b-green");
   ws.onmessage = (ev) => {
     try {
-      const msg = JSON.parse(ev.data);
+      const msg = parseJsonExact(ev.data);
+      if (msg.type === "error" && msg.source === "shadow") {
+        clearStatus();
+        invalidateShadowViews();
+      }
+      if (msg.type === "launch_error") clearLaunch("日志校验失败，已清除旧数据");
       if (msg.type === "launch_decisions" && currentTab() === "launch" && !document.hidden && Date.now() - launchLastSuccess >= 2000) loadLaunch();
-      if (msg.type === "decisions" && msg.items && msg.items.length) {
-        if (document.hidden) return;
-        toast("新决策流: " + msg.items.length + " 条");
-        loadStatus();
-        const view = views.get("decisions");
-        if (view && currentTab() === "decisions") view.load();
+      if (msg.type === "decisions" && !document.hidden) {
+        loadStatus({fresh: true});
+        if (currentTab() === "decisions") decisionPage.load({fresh: true});
       }
     } catch { /* ignore malformed frames */ }
   };
   ws.onclose = () => {
     setWsBadge("ws reconnecting", "b-amber");
-    setTimeout(connectWs, WS_RECONNECT_SECONDS);
+    setTimeout(connectWs, WS_RECONNECT_MS);
   };
   ws.onerror = () => ws.close();
 }
@@ -567,10 +582,14 @@ function registerAction(name, handler) {
   actions.set(name, handler);
 }
 
-$("launch-legacy").addEventListener("change", () => { loadLaunch(); });
-registerAction("refresh-launch", () => { loadLaunch(); });
-registerAction("refresh-research-desk", () => { loadResearchDesk(); });
-registerAction("research-package-detail", button => showDetail("研究评审包（只读规范 JSON）", "/api/v1/research/desk/packages/" + encodeURIComponent(button.dataset.packageId)));
+$("launch-legacy").addEventListener("change", () => {
+  clearLaunch("正在更新筛选结果…");
+  loadLaunch({fresh: true});
+});
+registerAction("refresh-launch", () => loadLaunch({fresh: true}));
+registerAction("refresh-research-desk", loadResearchDesk);
+registerAction("refresh-radar", loadRadar);
+registerAction("research-package-detail", button => showDetail("研究评审包（只读规范 JSON）", "/api/v1/research/desk/packages/" + encodeURIComponent(button.dataset.packageId), button.dataset.digest));
 registerAction("refresh-decisions", () => decisionPage.load({reset: true}));
 registerAction("refresh-system", loadSystem);
 registerAction("navigate", button => switchTab(button.dataset.view));
@@ -578,12 +597,12 @@ registerAction("refresh-live", loadLiveStatus);
 registerAction("page", button => pages.get(button.dataset.page)?.load({delta: Number(button.dataset.delta)}));
 registerAction("page-reset", button => pages.get(button.dataset.page)?.load({reset: true}));
 registerAction("close-detail", () => $("record-dialog").close());
-registerAction("decision-detail", button => showDetail("决策与关联健康证据", "/api/v1/decisions/" + encodeURIComponent(button.dataset.seq)));
-registerAction("evidence-detail", button => showDetail("证据原始记录", "/api/v1/evidence/" + encodeURIComponent(button.dataset.key)));
+registerAction("decision-detail", button => showDetail("决策与关联健康证据", "/api/v1/decisions/" + encodeURIComponent(button.dataset.seq), button.dataset.digest));
+registerAction("evidence-detail", button => showDetail("证据原始记录", "/api/v1/evidence/" + encodeURIComponent(button.dataset.key), button.dataset.digest));
 registerAction("run-detail", button => showDetail("运行结果与脱敏日志", "/api/v1/runs/" + encodeURIComponent(button.dataset.id)));
 registerAction("pool-detail", button => showDetail("池部署探测（非交易报价）", "/api/v1/chains/" + encodeURIComponent(button.dataset.chainId) + "/pool"));
-registerAction("probe-chain", (el) => { probeChain(Number(el.dataset.chainId)); });
-registerAction("probe-all-chains", () => { probeAllChains(); });
+registerAction("probe-chain", button => probeChain(button.dataset.chainId));
+registerAction("probe-all-chains", probeAllChains);
 
 document.addEventListener("click", (event) => {
   const trigger = event.target.closest("[data-action]");
@@ -600,6 +619,9 @@ function registerForm(name, handler) {
 }
 
 registerForm("query-evidence", () => evidencePage.load({reset: true}));
+for (const [gate, label] of RELEASE_PATH) {
+  $("approval-gate").add(new Option(gate + " · " + label, gate));
+}
 wireOperations(registerAction, registerForm);
 wireResearch();
 wireBatchResearch();
@@ -614,27 +636,19 @@ document.addEventListener("submit", (event) => {
 
 /* ---------- token (memory only; remove legacy session persistence) ---------- */
 sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-const syncToken = (value) => {
-  state.token = value;
-  loadConfiguration();
-};
-
-const tokenInput = $("ops-token");
-tokenInput.value = state.token;
-tokenInput.addEventListener("input", (event) => syncToken(event.target.value));
 
 /* decision filter: reload automatically with debounce */
 $("decision-filter").addEventListener("change", debounce(() => { decisionPage.load({reset: true}); }, 250));
 
 /* ---------- boot ---------- */
 async function boot() {
+  const requestedTab = window.location.hash.slice(1);
+  let initialTab = views.has(requestedTab) ? requestedTab : "overview";
   try {
     const meta = await apiGet("/api/v1/meta");
     setPageLimit(meta.max_rows_per_page);
   } catch {
-    $("system-status").textContent = "能力读取失败；请在系统页面重试";
-    switchTab("system");
-    return;
+    initialTab = "system";
   }
   // Every navigation button must have a registered view; a console section
   // that is rendered but not wired fails loudly at startup instead of
@@ -642,9 +656,8 @@ async function boot() {
   for (const btn of document.querySelectorAll("nav button[data-tab]")) {
     if (!views.has(btn.dataset.tab)) throw new Error("missing view for tab: " + btn.dataset.tab);
   }
-  const requestedTab = window.location.hash.slice(1);
-  const initialTab = views.has(requestedTab) ? requestedTab : "overview";
   switchTab(initialTab);
+  if (initialTab !== "chains") loadChains();
   if (initialTab !== "overview") loadStatus();
   connectWs();
   startPolling();

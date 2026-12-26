@@ -1,6 +1,6 @@
 """Offline Metric/V3 probe packets and strict return decoding; never execution authority."""
 
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Final, Literal, Self
 
 from eth_abi.abi import encode
 from eth_hash.auto import keccak
@@ -18,6 +18,17 @@ PROBE_SIGNATURE = f"probe({REQUEST_TYPE})"
 RESULT_SIGNATURE = "ProbeResult(bytes32,uint256,uint256,uint256,uint256,uint256)"
 RESULT_TYPES = ("bytes32",) + ("uint256",) * 5
 HexBytes = Annotated[str, StringConstraints(pattern=r"^0x(?:[0-9a-f]{2})*$")]
+# Even a fully bound revert payload leaves these checks outstanding.
+_UNVERIFIED_BY_REPLAY: Final = (
+    "original_transport_verified",
+    "build_source_equivalence_independently_verified",
+    "historical_state_and_overlay_verified",
+    "target_pool_configuration_verified",
+    "token_metadata_verified",
+    "simulation_gas_budget_verified",
+    "settlement_verified",
+    "independent_providers_verified",
+)
 
 
 class Request(Frozen):
@@ -67,9 +78,12 @@ class Plan(Frozen):
     @model_validator(mode="after")
     def scope(self) -> Self:
         a, b = self.assets
-        if any(x.address is None or x.runtime_hash is None or x.decimals > 36 for x in (a, b)):
+        if (
+            a.address is None
+            or b.address is None
+            or any(x.runtime_hash is None or x.decimals > 36 for x in (a, b))
+        ):
             raise ValueError("two_pinned_erc20_assets_required")
-        assert a.address is not None and b.address is not None
         addresses = (self.probe, self.observer, self.metric, self.v3, a.address, b.address)
         if ZERO_ADDRESS in addresses or len(set(addresses)) != 6 or a.address >= b.address:
             raise ValueError("distinct_addresses_and_canonical_asset_order_required")
@@ -262,14 +276,7 @@ def evaluate(plan: Plan, capture: Capture, runtime: bytes) -> dict[str, Any]:
         "build_artifact_sha256": plan.build_artifact_sha256,
         "probe_runtime_hash": plan.probe_runtime_hash,
         "retained_bytes_decoded": True,
-        "original_transport_verified": False,
-        "build_source_equivalence_independently_verified": False,
-        "historical_state_and_overlay_verified": False,
-        "target_pool_configuration_verified": False,
-        "token_metadata_verified": False,
-        "simulation_gas_budget_verified": False,
-        "settlement_verified": False,
-        "independent_providers_verified": False,
+        **dict.fromkeys(_UNVERIFIED_BY_REPLAY, False),
         "execution_eligible": False,
         "realized_pnl_raw": None,
     }

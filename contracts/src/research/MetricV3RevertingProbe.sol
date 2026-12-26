@@ -3,6 +3,8 @@ pragma solidity 0.8.26;
 
 import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 
+import { IUniswapV3SwapCallback } from "../interfaces/IUniswapV3SwapCallback.sol";
+
 interface IProbeToken {
     function balanceOf(address owner) external view returns (uint256);
     function transfer(address to, uint256 amount) external returns (bool);
@@ -36,7 +38,7 @@ interface IProbeV3Pool {
 /// @dev No approvals, transferFrom, arbitrary calls or signing; probe() cannot succeed.
 ///      First-pool output funds the second swap inside the first callback, then repays the first.
 ///      Runtime/config/proxy and source independence still require external evidence.
-contract MetricV3RevertingProbe {
+contract MetricV3RevertingProbe is IUniswapV3SwapCallback {
     using SafeCast for uint256;
     using SafeCast for int256;
 
@@ -186,7 +188,7 @@ contract MetricV3RevertingProbe {
         _callback(true, d0, d1, data);
     }
 
-    function uniswapV3SwapCallback(int256 d0, int256 d1, bytes calldata data) external {
+    function uniswapV3SwapCallback(int256 d0, int256 d1, bytes calldata data) external override {
         if (msg.sender != v3) revert Rejected(8);
         _callback(false, d0, d1, data);
     }

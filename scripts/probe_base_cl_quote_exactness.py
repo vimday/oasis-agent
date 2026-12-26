@@ -15,6 +15,7 @@ gzip-compressed, and the first RPC error or HTTP 429 stops the run immediately. 
 import argparse
 import gzip
 import json
+import re
 from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -107,7 +108,8 @@ class ReplayWireLane:
         raw = self.call(
             "eth_call", [{"to": MULTICALL3, "data": _encode_aggregate3_calldata(calls)}, pin]
         )
-        assert isinstance(raw, str)
+        if not isinstance(raw, str) or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", raw):
+            raise ValueError("invalid aggregate3 RPC byte string")
         return _decode_aggregate3_results(bytes.fromhex(raw[2:]), len(calls)), raw
 
     @property
@@ -130,7 +132,8 @@ def _quoter_call(
 ) -> tuple[str, str | None, bytes] | None:
     """Return `(target, quoter_address_or_none, calldata)` for one hop, or None if unsupported."""
     if spec.venue == "aerodrome_cl":
-        assert spec.spacing is not None
+        if type(spec.spacing) is not int or not 0 < spec.spacing < 2**23:
+            raise ValueError("invalid Aerodrome tick spacing")
         abi = "(address,address,uint256,int24,uint160)"
         data = shadow.sel(
             f"quoteExactInputSingle({abi})",

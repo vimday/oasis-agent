@@ -7,7 +7,7 @@ source of truth. Validation does not authorize execution or overwrite a policy.
 
 import asyncio
 import json
-from pathlib import Path
+from importlib.resources import files
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException
@@ -44,15 +44,13 @@ def _json_document(value: object) -> str:
     return json.dumps(value, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
 
 
-_MARKET_TEMPLATE = (
-    Path(__file__).resolve().parents[3] / "configs/research.base-eth-usdc.example.json"
-)
+_MARKET_TEMPLATE = files("oasis_agent.server") / "templates" / "research.base-eth-usdc.example.json"
 
 
 def _market_template() -> dict[str, object]:
     # The committed example is parsed by the same model the campaign runner
     # uses, so a stale template fails here rather than in the operator's editor.
-    observer = ObserverConfig.from_json(_MARKET_TEMPLATE.read_text())
+    observer = ObserverConfig.from_json(_MARKET_TEMPLATE.read_bytes())
     if observer.market is None:
         raise ValueError("market template requires a market window configuration")
     return observer.model_dump(mode="json")

@@ -6,6 +6,7 @@ import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
+import { IUniswapV3SwapCallback } from "./interfaces/IUniswapV3SwapCallback.sol";
 import { IV2Pair, IV3Pool, IV3PoolState } from "./OasisAtomicExecutor.sol";
 
 /// @notice Gas-lean EIP-1153 multi-cycle atomic arbitrage executor with dual-plane custody.
@@ -17,7 +18,7 @@ import { IV2Pair, IV3Pool, IV3PoolState } from "./OasisAtomicExecutor.sol";
 ///      EIP-1153 transient storage holds the reentrancy mutex and single-use V3/Slipstream
 ///      callback gate, eliminating persistent SSTORE churn across every swap leg while keeping
 ///      all persistent control fields (`guardian`, `paused`, `lastNonce`) packed in one slot.
-contract OasisBatchCycleExecutor is Ownable2Step {
+contract OasisBatchCycleExecutor is Ownable2Step, IUniswapV3SwapCallback {
     using SafeERC20 for IERC20;
 
     /// @notice Supported AMM pool adapters (`UNISWAP_V3` covers Uniswap V3 and Slipstream).
@@ -86,6 +87,9 @@ contract OasisBatchCycleExecutor is Ownable2Step {
     // "oasis.batch.cb.zeroForOne"
     uint256 private constant _TSLOT_CB_ZERO_FOR_ONE =
         0x4304b611e23184fe542781c0f372d4099b51e1e713023b4b7e755c3323748320;
+    // "oasis.batch.cb.deltaHash" (`uint256(keccak256("oasis.batch.cb.delta0")) - 1`)
+    uint256 private constant _TSLOT_CB_DELTA_HASH =
+        0xe897164003b5a6d2cdde622adad504341b6f1dcdc70ffa7d5e395dad065b6e38;
 
     error ZeroAddress();
     error ZeroAmount();
@@ -357,6 +361,7 @@ contract OasisBatchCycleExecutor is Ownable2Step {
     /// @notice Uniswap V3 and Aerodrome Slipstream swap callback, authenticated via EIP-1153.
     function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata)
         external
+        override
     {
         if (
             _tload(_TSLOT_LOCK) != _LOCKED || msg.sender == address(0)
@@ -390,6 +395,7 @@ contract OasisBatchCycleExecutor is Ownable2Step {
         address payToken = address(uint160(_tload(_TSLOT_CB_TOKEN)));
         // Clear all single-use callback transient slots strictly before token transfer.
         _clearCallbackSlots();
+        _tstore(_TSLOT_CB_DELTA_HASH, uint256(keccak256(abi.encode(amount0Delta, amount1Delta))));
 
         IERC20(payToken).safeTransfer(msg.sender, amountOwed);
     }
@@ -530,17 +536,16 @@ contract OasisBatchCycleExecutor is Ownable2Step {
         // `nonReentrant` and single-use transient callback slots guard this swap and its callback.
         // slither-disable-start reentrancy-balance
         // slither-disable-start reentrancy-benign
+        uint256 balInBefore = IERC20(leg.tokenIn).balanceOf(address(this));
         uint256 balOutBefore = IERC20(leg.tokenOut).balanceOf(address(this));
 
         _tstore(_TSLOT_CB_POOL, uint256(uint160(leg.pool)));
         _tstore(_TSLOT_CB_TOKEN, uint256(uint160(leg.tokenIn)));
         _tstore(_TSLOT_CB_AMOUNT, currentAmount);
         _tstore(_TSLOT_CB_ZERO_FOR_ONE, leg.zeroForOne ? 1 : 0);
+        _tstore(_TSLOT_CB_DELTA_HASH, 0);
 
-        // Authoritative received output is measured from contract token balance delta below.
-        // forge-lint: disable-start(unused-return)
-        // slither-disable-start unused-return
-        IV3Pool(leg.pool)
+        (int256 amount0, int256 amount1) = IV3Pool(leg.pool)
             .swap(
                 address(this),
                 leg.zeroForOne,
@@ -550,17 +555,52 @@ contract OasisBatchCycleExecutor is Ownable2Step {
                 leg.sqrtPriceLimitX96,
                 abi.encode(leg.tokenIn)
             );
-        // slither-disable-end unused-return
-        // forge-lint: disable-end(unused-return)
 
+        bool callbackPending = _tload(_TSLOT_CB_POOL) != 0;
+        bytes32 cbHash = bytes32(_tload(_TSLOT_CB_DELTA_HASH));
         _clearCallbackSlots();
 
         uint256 balOutAfter = IERC20(leg.tokenOut).balanceOf(address(this));
         if (balOutAfter <= balOutBefore) revert ZeroOutputReceived(leg.pool, leg.tokenOut);
+        receivedAmount = balOutAfter - balOutBefore;
+
+        uint256 balInAfter = IERC20(leg.tokenIn).balanceOf(address(this));
         // slither-disable-end reentrancy-benign
         // slither-disable-end reentrancy-balance
+
+        if (callbackPending || cbHash != keccak256(abi.encode(amount0, amount1))) {
+            revert InvalidSwapDelta(amount0, amount1);
+        }
+        uint256 spentIn = balInAfter < balInBefore ? balInBefore - balInAfter : 0;
+        _verifyV3Settlement(leg.zeroForOne, amount0, amount1, spentIn, receivedAmount);
         // forge-lint: disable-end(calls-loop,require-revert-in-loop)
-        return balOutAfter - balOutBefore;
+        return receivedAmount;
+    }
+
+    function _verifyV3Settlement(
+        bool zeroForOne,
+        int256 amount0,
+        int256 amount1,
+        uint256 spentIn,
+        uint256 receivedAmount
+    ) private pure {
+        // Called only from bounded `_executeSwaps` loop (`<= 16` total legs); mismatches abort atomically.
+        // forge-lint: disable-start(require-revert-in-loop)
+        (int256 inDelta, int256 outDelta) = zeroForOne ? (amount0, amount1) : (amount1, amount0);
+        // Reject non-positive input, non-negative output, and `type(int256).min` (unnegatable).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        if (inDelta <= 0 || outDelta >= 0 || outDelta < -int256(_MAX_INT256)) {
+            revert InvalidSwapDelta(amount0, amount1);
+        }
+        // Signs and `type(int256).min` exclusion are verified directly above.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint256 reportedIn = uint256(inDelta);
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint256 reportedOut = uint256(-outDelta);
+        if (spentIn != reportedIn || receivedAmount > reportedOut) {
+            revert InvalidSwapDelta(amount0, amount1);
+        }
+        // forge-lint: disable-end(require-revert-in-loop)
     }
 
     function _clearCallbackSlots() private {
@@ -568,6 +608,7 @@ contract OasisBatchCycleExecutor is Ownable2Step {
         _tstore(_TSLOT_CB_TOKEN, 0);
         _tstore(_TSLOT_CB_AMOUNT, 0);
         _tstore(_TSLOT_CB_ZERO_FOR_ONE, 0);
+        _tstore(_TSLOT_CB_DELTA_HASH, 0);
     }
 
     function _tload(uint256 slot) private view returns (uint256 value) {

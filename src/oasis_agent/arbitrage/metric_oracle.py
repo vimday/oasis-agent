@@ -80,7 +80,8 @@ def diagnose(plan: OraclePlan, records: tuple[Export, ...]) -> dict[str, Any]:
         {next(iter(v)) for v in endpoints.values()}
     ) != len(endpoints):
         raise ValueError("source_endpoint_alias_conflict")
-    assert plan.window.cutoff_utc is not None
+    if plan.window.cutoff_utc is None:
+        raise ValueError("pinned_block_and_cutoff_required")
     cutoff = utc(plan.window.cutoff_utc)
     reads = Reads(records, plan.sources, plan.max_queries, cutoff)
     block = None

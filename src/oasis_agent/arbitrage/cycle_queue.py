@@ -214,7 +214,8 @@ class CycleShadowQueue(CanonicalChainStore):
         row = cursor.fetchone()
         if row is None:
             raise ValueError("unknown queue session")
-        assert cursor.description is not None
+        if cursor.description is None:
+            raise ValueError("missing queue session column metadata")
         return dict(zip((v[0] for v in cursor.description), row, strict=True))
 
     def _invalidate(self, session: str, reason: str) -> None:

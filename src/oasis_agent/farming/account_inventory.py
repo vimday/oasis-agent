@@ -87,7 +87,8 @@ class FeedAnswer:
 
 def _header_json(header: BlockSnapshot) -> dict[str, object]:
     ref = header.ref
-    assert ref.timestamp is not None
+    if ref.timestamp is None:
+        raise ValueError("account inventory requires a timestamped header")
     return {
         "number": hex(ref.number),
         "hash": ref.block_hash,
@@ -192,7 +193,8 @@ class AccountInventoryCapture:
         units = [AssetUnits(entry.native.asset_id, rpc_quantity(results[cursor]))]
         cursor += 1
         for asset in entry.erc20_assets:
-            assert asset.runtime_keccak is not None
+            if asset.runtime_keccak is None:
+                raise ValueError("ERC20 inventory requires a pinned runtime hash")
             require_code_hash(results[cursor], asset.runtime_keccak)
             cursor += 1
             decimals = cast(int, _abi(["uint8"], _text(results[cursor]))[0])

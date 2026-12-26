@@ -18,7 +18,6 @@ from oasis_agent.fastpath.burn_bribe_model import (
 )
 from oasis_agent.fastpath.burn_competition import (
     BASE_FEE_BAND_LABELS,
-    BURN_PANEL_SCHEMA,
     ETHER_DEPOSITED_TOPIC0,
     RETH_TOKEN,
     TOKENS_BURNED_TOPIC0,
@@ -44,7 +43,6 @@ from scripts.refresh_reth_burn_campaign_analytics import refresh_campaign_analyt
 from tests.unit.test_collect_reth_burn_bribe_traces import (
     ATM,
     FROM_BLOCK,
-    HEAD_HASH,
     INV,
     MINER_A,
     MINER_B,
@@ -59,6 +57,7 @@ from tests.unit.test_collect_reth_burn_bribe_traces import (
     _tx,
     _write_panel,
 )
+from tests.unit.test_refresh_reth_burn_campaign_analytics import _write_log_evidence
 
 
 def _strict_parse_no_floats(raw: bytes) -> Any:
@@ -209,59 +208,18 @@ def _rewrite_traces(src: Path, dst_dir: Path, mutate: Callable[[dict[str, Any]],
     return target
 
 
-def _write_minimal_campaign(campaign_dir: Path) -> Path:
-    """Create a 1-run valid campaign_dir so refresh_reth_burn_campaign_analytics runs E2E."""
-    run_rel = "runs/0001-20000000-20000100"
+def _write_minimal_campaign(campaign_dir: Path, panel: dict[str, Any]) -> Path:
+    """Retain the same burn identities and log bytes as the trace campaign."""
+    lo, hi = panel["from_block"], panel["to_block"]
+    run_rel = f"runs/0001-{lo}-{hi}"
     run_dir = campaign_dir / run_rel
     (run_dir / "evidence").mkdir(parents=True, exist_ok=True)
-    req_bytes = canonical_json({"method": "eth_getLogs"})
-    resp_bytes = canonical_json({"result": []})
-    (run_dir / "evidence/001.req").write_bytes(req_bytes)
-    (run_dir / "evidence/001.resp").write_bytes(resp_bytes)
-    burns = [
-        _burn(20_000_010, 101, INV, 2 * 10**17, fee=250_000_000),
-        _burn(20_000_020, 102, ATM, 3 * 10**17, fee=500_000_000),
-    ]
-    receipts = [
-        _receipt(20_000_010, 101, INV, atomic=False, base_fee=250_000_000),
-        _receipt(20_000_020, 102, ATM, atomic=True, base_fee=500_000_000),
-    ]
-    panel_body: dict[str, Any] = {
-        "schema": BURN_PANEL_SCHEMA,
-        "chain_id": 1,
-        "source": URL,
-        "head_block": 20_000_112,
-        "head_block_hash": HEAD_HASH,
-        "from_block": 20_000_000,
-        "to_block": 20_000_100,
-        "retrieved_at": "2026-12-23T12:00:00Z",
+    panel_doc = {
+        **panel,
         "requests_used": 5,
-        "rpc_cost_usd": "0",
-        "fault": None,
-        "tracked_burner": INV,
-        "burns": burns,
-        "receipts": receipts,
-        "trace_probe": {
-            "status": "skipped",
-            "tx_hash": None,
-            "coinbase_transfer_wei": None,
-            "detail": "fixture",
-        },
-        "evidence": [
-            {
-                "id": 1,
-                "method": "eth_getLogs",
-                "status_code": 200,
-                "request_sha256": sha256_hex(req_bytes),
-                "response_sha256": sha256_hex(resp_bytes),
-                "request_path": "evidence/001.req",
-                "response_path": "evidence/001.resp",
-            }
-        ],
-        "execution_eligible": False,
-        "release_permitted": False,
+        "evidence": _write_log_evidence(run_dir, panel["burns"], lo, hi, 5),
     }
-    panel_doc = {**panel_body, "panel_sha256": compute_panel_sha256(panel_body)}
+    panel_doc["panel_sha256"] = compute_panel_sha256(panel_doc)
     (run_dir / "panel.json").write_bytes(canonical_json(panel_doc))
     state = {
         "schema": CAMPAIGN_STATE_SCHEMA,
@@ -274,7 +232,7 @@ def _write_minimal_campaign(campaign_dir: Path) -> Path:
         "status": "running",
         "detail": None,
         "runs_done": 1,
-        "last_to_block": 20_000_100,
+        "last_to_block": hi,
         "pending_resume": None,
         "cumulative_requests": 5,
         "campaign_reserved": 20,
@@ -284,9 +242,10 @@ def _write_minimal_campaign(campaign_dir: Path) -> Path:
                 "dir": run_rel,
                 "status": "ok",
                 "attempts": 1,
-                "from_block": 20_000_000,
-                "to_block": 20_000_100,
-                "head_block": 20_000_112,
+                "from_block": lo,
+                "to_block": hi,
+                "head_block": panel["head_block"],
+                "reserved_on_campaign_ledger": 20,
                 "requests_used": 5,
                 "panel_sha256": panel_doc["panel_sha256"],
                 "fault": None,
@@ -368,7 +327,9 @@ def test_merge_two_disjoint_runs_and_e2e_model_and_campaign_refresh(tmp_path: Pa
     assert model.find_cell(BurnerClass.ATOMIC_LIKE, "0.4-0.8gwei").n == 1
 
     # End-to-end 2: refresh_reth_burn_campaign_analytics.py consumes merged bribe_traces.json!
-    campaign_dir = _write_minimal_campaign(tmp_path / "campaign")
+    campaign_dir = _write_minimal_campaign(
+        tmp_path / "campaign", json.loads((tmp_path / "panel.json").read_bytes())
+    )
     dashboard = refresh_campaign_analytics(
         campaign_dir=campaign_dir,
         out_dir=tmp_path / "analytics_out",
@@ -434,7 +395,7 @@ def test_merge_closes_phase1_gate3_end_to_end_when_30_high_base_fee_reached(
     assert manifest["high_base_fee_traces"] == 30
     assert manifest["high_base_fee_inventory_traces"] == 15
 
-    campaign_dir = _write_minimal_campaign(tmp_path / "campaign_gate3")
+    campaign_dir = _write_minimal_campaign(tmp_path / "campaign_gate3", panel_dict)
     dashboard = refresh_campaign_analytics(
         campaign_dir=campaign_dir,
         out_dir=tmp_path / "dash_gate3",

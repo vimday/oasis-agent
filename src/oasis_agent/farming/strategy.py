@@ -176,9 +176,8 @@ class TransparentFeeStrategy:
         target = self.base_fee + int(score * Decimal(10_000))
         bounded = max(self.min_fee, min(self.max_fee, target))
         elapsed: int | None = None
-        if state.previous_fee is not None:
+        if state.previous_fee is not None and state.previous_fee_timestamp is not None:
             validate_lp_fee(state.previous_fee)
-            assert state.previous_fee_timestamp is not None
             elapsed = min(
                 state.observed_at_timestamp - state.previous_fee_timestamp,
                 self.max_rate_limit_elapsed_seconds,
@@ -428,9 +427,8 @@ class BandTableFeeStrategy:
         )
         bounded = max(self.min_fee, min(self.max_fee, total))
         elapsed: int | None = None
-        if state.previous_fee is not None:
+        if state.previous_fee is not None and state.previous_fee_timestamp is not None:
             validate_lp_fee(state.previous_fee)
-            assert state.previous_fee_timestamp is not None
             elapsed = min(
                 state.observed_at_timestamp - state.previous_fee_timestamp,
                 self.max_rate_limit_elapsed_seconds,

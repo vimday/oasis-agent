@@ -129,13 +129,12 @@ def _feed_answers(c: LiveConfig, block: BlockRef, vals: tuple[object, ...]) -> l
         round_id, answer, started, updated, answered = _abi(
             ["uint80", "int256", "uint256", "uint256", "uint80"], vals[i + 3]
         )
-        assert all(isinstance(v, int) for v in (round_id, answer, started, updated, answered))
-        if not (
-            isinstance(answer, int)
-            and isinstance(updated, int)
-            and isinstance(started, int)
-            and isinstance(round_id, int)
-            and isinstance(answered, int)
+        if (
+            type(answer) is not int
+            or type(updated) is not int
+            or type(started) is not int
+            or type(round_id) is not int
+            or type(answered) is not int
         ):
             raise NavRefusal("invalid feed integers")
         if (
@@ -241,7 +240,8 @@ class NavCapture:
             if count != int(self.position is not None):
                 raise NavRefusal("NAV position inventory differs from declared holding")
         sqrt, tick, _, _ = _abi(["uint160", "int24", "uint24", "uint24"], vals[3])
-        assert isinstance(sqrt, int) and isinstance(tick, int)
+        if type(sqrt) is not int or type(tick) is not int:
+            raise NavRefusal("NAV pool price and tick must be integers")
         if tick >= MAX_TICK or not sqrt_price_at_tick(tick) <= sqrt <= sqrt_price_at_tick(tick + 1):
             raise NavRefusal("NAV pool price/tick inconsistent")
         answers = self._prices(store, c, block, vals)
@@ -251,8 +251,14 @@ class NavCapture:
             growth0, growth1 = _abi(["uint256", "uint256"], vals[-2])
             if liquidity != self.position.liquidity:
                 raise NavRefusal("manager/core liquidity disagreement")
-            assert isinstance(liquidity, int) and isinstance(last0, int) and isinstance(last1, int)
-            assert isinstance(growth0, int) and isinstance(growth1, int)
+            if (
+                type(liquidity) is not int
+                or type(last0) is not int
+                or type(last1) is not int
+                or type(growth0) is not int
+                or type(growth1) is not int
+            ):
+                raise NavRefusal("NAV liquidity and fee growth must be integers")
             fee0 = ((growth0 - last0) % 2**256) * liquidity // 2**128
             fee1 = ((growth1 - last1) % 2**256) * liquidity // 2**128
             if max(fee0, fee1) >= 2**127:
@@ -360,7 +366,8 @@ def nav_fresh_until(
     """
     value = replay_nav_quorum(store, refs, c, sources=sources)
     block = value.wallet.header.ref
-    assert block.timestamp is not None
+    if block.timestamp is None:
+        raise NavRefusal("NAV block timestamp missing")
     capture = replay_nav(store, refs[0], c)
     if not capture.inventory_checked:
         raise NavRefusal("NAV historical proof lacks current position inventory")
@@ -372,7 +379,8 @@ def nav_fresh_until(
     deadlines = [block.timestamp + MAX_HEAD_AGE_SECONDS]
     for index, usdc in ((7, False), (11, True)):
         updated = _abi(["uint80", "int256", "uint256", "uint256", "uint80"], values[index])[3]
-        assert isinstance(updated, int)
+        if type(updated) is not int:
+            raise NavRefusal("NAV feed timestamp must be an integer")
         deadlines.append(updated + feed_max_age(c, usdc))
     return min(deadlines)
 

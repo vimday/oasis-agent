@@ -5,10 +5,10 @@ import { Test, console2 } from "forge-std/Test.sol";
 import { StdInvariant } from "forge-std/StdInvariant.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
+import { IUniswapV3SwapCallback } from "../src/interfaces/IUniswapV3SwapCallback.sol";
 import { OasisAtomicExecutor } from "../src/OasisAtomicExecutor.sol";
 import { OasisBatchCycleExecutor } from "../src/OasisBatchCycleExecutor.sol";
 import {
-    IOasisV3CallbackReceiver,
     MockAtomicERC20,
     MockSlipstreamPool,
     MockV2Pair,
@@ -28,6 +28,7 @@ contract MockStatefulV3Pool {
     bool public duplicateCallback;
     bool public overpayCallback;
     bool public flipDeltaSign;
+    bool public corruptReturn;
     uint256 public overpayExtra;
 
     constructor(
@@ -60,6 +61,10 @@ contract MockStatefulV3Pool {
         overpayCallback = overpay;
         overpayExtra = extra;
         flipDeltaSign = flipSign;
+    }
+
+    function corruptSwapReturn() external {
+        corruptReturn = true;
     }
 
     function slot0() external view returns (uint160, int24, uint16, uint16, uint16, uint8, bool) {
@@ -110,12 +115,13 @@ contract MockStatefulV3Pool {
         require(IERC20(zeroForOne ? token1 : token0).transfer(recipient, amountOut), "TRANSFER_OUT");
 
         (amount0, amount1) = _computeDeltas(zeroForOne, amountIn, amountOut);
-        IOasisV3CallbackReceiver(msg.sender).uniswapV3SwapCallback(amount0, amount1, data);
+        IUniswapV3SwapCallback(msg.sender).uniswapV3SwapCallback(amount0, amount1, data);
         if (duplicateCallback) {
-            IOasisV3CallbackReceiver(msg.sender).uniswapV3SwapCallback(amount0, amount1, data);
+            IUniswapV3SwapCallback(msg.sender).uniswapV3SwapCallback(amount0, amount1, data);
         }
 
         require(IERC20(tokenIn).balanceOf(address(this)) >= inBalBefore + amountIn, "IIA");
+        if (corruptReturn) amount1 += 1;
 
         if (zeroForOne) {
             reserve0 += amountIn;
@@ -767,11 +773,12 @@ contract OasisBatchCycleExecutorTest is Test {
 
     function test_callbackSecurityRejectsSpoofDuplicateOverpayAndFlippedDelta() public {
         // Direct spoofed call when unlocked.
+        IUniswapV3SwapCallback callback = executor;
         vm.prank(ATTACKER);
         vm.expectRevert(
             abi.encodeWithSelector(OasisBatchCycleExecutor.InvalidCallbackCaller.selector, ATTACKER)
         );
-        executor.uniswapV3SwapCallback(1 ether, -1 ether, "");
+        callback.uniswapV3SwapCallback(1 ether, -1 ether, "");
 
         OasisBatchCycleExecutor.PrecheckGuard memory noGuard = OasisBatchCycleExecutor.PrecheckGuard({
             pool: address(0), minSqrtPriceX96: 0, maxSqrtPriceX96: 0
@@ -814,6 +821,21 @@ contract OasisBatchCycleExecutorTest is Test {
         vm.prank(OPERATOR);
         executor.executeBatch(p);
         assertTrue(tokenA.lastReenterReverted());
+    }
+
+    function test_v3SettlementRevertsFirstLegIfSecondPoolChangesItsReturnedInput() public {
+        OasisBatchCycleExecutor.PrecheckGuard memory noGuard;
+        OasisBatchCycleExecutor.BatchParams memory p = _singleBatchParams(
+            1, 1 ether, 0, noGuard, _twoHopLegs(address(statefulPool1), address(statefulPool2), 0)
+        );
+        statefulPool2.corruptSwapReturn();
+        vm.expectPartialRevert(OasisBatchCycleExecutor.InvalidSwapDelta.selector);
+        vm.prank(OPERATOR);
+        executor.executeBatch(p);
+        assertEq(executor.lastNonce(), 0);
+        assertEq(tokenA.balanceOf(address(executor)), 50 ether);
+        assertEq(tokenA.balanceOf(address(statefulPool1)), 100 ether);
+        assertEq(tokenB.balanceOf(address(statefulPool2)), 120 ether);
     }
 
     function test_pauseGuardianAndDualPlaneCustody() public {

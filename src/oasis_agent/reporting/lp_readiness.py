@@ -7,7 +7,7 @@ not replay gate-specific raw evidence or authenticate an operator release.
 import json
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from enum import StrEnum
+from enum import StrEnum, auto
 
 from ..models.common import BlockRef, EvidenceRef, canonical_json, sha256_hex
 
@@ -44,9 +44,9 @@ class LpGate(StrEnum):
 
 
 class GateStatus(StrEnum):
-    PASS = "pass"
-    FAIL = "fail"
-    UNRESOLVED = "unresolved"
+    PASS = auto()
+    FAIL = auto()
+    UNRESOLVED = auto()
 
 
 class ReleaseStage(StrEnum):

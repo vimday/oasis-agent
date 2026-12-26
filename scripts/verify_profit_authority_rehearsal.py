@@ -5,16 +5,16 @@ import json
 import os
 import socket
 import stat
-import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Final
 
 from eth_account import Account
 
+from oasis_agent import commands
 from oasis_agent.execution.atomic_bundle import (
     AtomicCycleIntent,
     PrecheckGuardSpec,
@@ -66,12 +66,6 @@ UINT160_SQRT_1: Final[int] = 1 << 96
 def _short_ephemeral_dir() -> tempfile.TemporaryDirectory[str]:
     base = Path(tempfile.gettempdir()).resolve()
     return tempfile.TemporaryDirectory(prefix="oa-r-", dir=base)
-
-
-def _subprocess_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(REPO_ROOT / "src")
-    return env
 
 
 def _write_private_key_file(key_path: Path, key_hex: str) -> None:
@@ -224,6 +218,7 @@ def _early_abort_settlement_payload(
     expected_spend = gas_used * gas_price + l1_fee
     native_before = 1_000_000_000_000_000_000
     native_after = native_before - expected_spend
+    unchanged_profit_balance_raw = 100_000_000  # Early abort leaves token inventory intact.
 
     def _receipt(source: str) -> dict[str, Any]:
         return {
@@ -250,8 +245,8 @@ def _early_abort_settlement_payload(
         "secondary_receipt": _receipt("alchemy-base-archive"),
         "native_balance_before_wei": native_before,
         "native_balance_after_wei": native_after,
-        "profit_token_balance_before_raw": 100_000_000,
-        "profit_token_balance_after_raw": 100_000_000,
+        "profit_token_balance_before_raw": unchanged_profit_balance_raw,
+        "profit_token_balance_after_raw": unchanged_profit_balance_raw,
         "gas_cost_usd_micros": gas_cost_usd_micros,
         "realized_profit_usd_micros": 0,
         "timestamp_s": timestamp_s,
@@ -259,7 +254,7 @@ def _early_abort_settlement_payload(
 
 
 def _wait_for_socket_and_optional_proof(
-    proc: subprocess.Popen[bytes],
+    proc: commands.Child,
     endpoint: Path,
     proof_path: Path | None = None,
     timeout_s: float = 10.0,
@@ -268,33 +263,52 @@ def _wait_for_socket_and_optional_proof(
     while time.monotonic() < deadline:
         rc = proc.poll()
         if rc is not None:
-            _out, err = proc.communicate(timeout=2.0)
-            raise RuntimeError(
-                f"profit authority exited early (rc={rc}): {err.decode('utf-8', 'replace')}"
-            )
-        sock_ready = endpoint.exists() and stat.S_ISSOCK(endpoint.lstat().st_mode)
+            raise RuntimeError(f"profit authority exited early (rc={rc})")
+        sock_ready = False
+        try:
+            info = endpoint.lstat()
+        except FileNotFoundError:
+            info = None
+        if info is not None and stat.S_ISSOCK(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600:
+            sock_ready = True
         proof_ready = proof_path is None or proof_path.is_file()
         if sock_ready and proof_ready:
             return
         time.sleep(0.02)
-    proc.terminate()
-    proc.wait(timeout=5.0)
+    proc.close()
     raise TimeoutError(f"timed out waiting for authority socket: {endpoint}")
 
 
-def _finish_subprocess(proc: subprocess.Popen[bytes], *, expected_rc: int = 0) -> tuple[str, str]:
+def _call_until_listening[T](
+    proc: commands.Child,
+    action: Callable[[], T],
+    *,
+    timeout_s: float = 5.0,
+) -> T:
+    """Retry ONLY initial AF_UNIX ConnectionRefusedError while daemon finishes bind->listen."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            return action()
+        except ConnectionRefusedError:
+            rc = proc.poll()
+            if rc is not None:
+                raise RuntimeError(f"profit authority exited before listening (rc={rc})") from None
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
+def _finish_subprocess(proc: commands.Child, *, expected_rc: int = 0) -> tuple[str, str]:
     try:
         stdout_b, stderr_b = proc.communicate(timeout=10.0)
-    except subprocess.TimeoutExpired:
-        proc.terminate()
-        stdout_b, stderr_b = proc.communicate(timeout=5.0)
+    except commands.TimedOut:
+        proc.close()
         raise TimeoutError("profit authority daemon did not terminate cleanly") from None
     stdout_s = stdout_b.decode("utf-8", "replace")
     stderr_s = stderr_b.decode("utf-8", "replace")
     if proc.returncode != expected_rc:
-        raise RuntimeError(
-            f"profit authority exited with {proc.returncode} != {expected_rc}: {stderr_s}"
-        )
+        raise RuntimeError(f"profit authority exited with {proc.returncode} != {expected_rc}")
     return stdout_s, stderr_s
 
 
@@ -393,7 +407,7 @@ def _assert_over_daily_loss_refused(
 
 
 def _rehearse_charter_default() -> tuple[dict[str, Any], dict[str, Any]]:
-    env = _subprocess_env()
+    env = commands.rehearsal_environment()
     signed_hexes: list[str] = []
     acct = Account.create()
     key_hex = acct.key.hex()
@@ -426,7 +440,7 @@ def _rehearse_charter_default() -> tuple[dict[str, Any], dict[str, Any]]:
         # 1. --status-only --out-proof Gate 8 verification without touching any key.
         status_sock = sock_dir / "st.sock"
         proof_path = root / "infra_proof.json"
-        status_proc = subprocess.Popen(
+        status_proc = commands.Child(
             [
                 sys.executable,
                 "-m",
@@ -447,14 +461,12 @@ def _rehearse_charter_default() -> tuple[dict[str, Any], dict[str, Any]]:
             ],
             cwd=REPO_ROOT,
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
         )
         _wait_for_socket_and_optional_proof(status_proc, status_sock, proof_path=proof_path)
         status_client = ProfitAuthoritySocketClient(
             status_sock, acct.address, loaded.policy, timeout=5.0
         )
-        status_payload = status_client.status()
+        status_payload = _call_until_listening(status_proc, status_client.status)
         if status_payload["signing_enabled"] is not False:
             raise AssertionError("status-only authority unexpectedly enabled signing")
         st_out, st_err = _finish_subprocess(status_proc, expected_rc=0)
@@ -479,7 +491,7 @@ def _rehearse_charter_default() -> tuple[dict[str, Any], dict[str, Any]]:
 
         # 2. Signing rehearsal: in-limit signs cleanly (1), over daily loss refused (stays 1).
         sign_sock = sock_dir / "sg.sock"
-        sign_proc = subprocess.Popen(
+        sign_proc = commands.Child(
             [
                 sys.executable,
                 "-m",
@@ -502,8 +514,6 @@ def _rehearse_charter_default() -> tuple[dict[str, Any], dict[str, Any]]:
             ],
             cwd=REPO_ROOT,
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
         )
         _wait_for_socket_and_optional_proof(sign_proc, sign_sock)
         client = ProfitAuthoritySocketClient(sign_sock, acct.address, loaded.policy, timeout=5.0)
@@ -518,7 +528,10 @@ def _rehearse_charter_default() -> tuple[dict[str, Any], dict[str, Any]]:
             daily_loss_usd_micros=0,
             cumulative_loss_usd_micros=0,
         )
-        tx1_hash, tx1_hex = _sign_proposal_via_socket(client, loaded.policy, p1)
+        tx1_hash, tx1_hex = _call_until_listening(
+            sign_proc,
+            lambda: _sign_proposal_via_socket(client, loaded.policy, p1),
+        )
         signed_hexes.append(tx1_hex)
 
         # The authority permits one unsettled signature at a time; settle the first probe before
@@ -590,7 +603,7 @@ def _rehearse_charter_default() -> tuple[dict[str, Any], dict[str, Any]]:
             encoding="utf-8",
         )
 
-        rec2 = subprocess.run(
+        rec2 = commands.run(
             [
                 sys.executable,
                 "-m",
@@ -605,7 +618,6 @@ def _rehearse_charter_default() -> tuple[dict[str, Any], dict[str, Any]]:
             ],
             cwd=REPO_ROOT,
             env=env,
-            capture_output=True,
             text=True,
             timeout=10,
             check=False,
@@ -617,7 +629,7 @@ def _rehearse_charter_default() -> tuple[dict[str, Any], dict[str, Any]]:
             raise AssertionError("two consecutive failures failed to latch halt")
 
         # 4. Reload persisted state offline (--reconcile-only) and via restarted signing daemon.
-        reload_proc = subprocess.run(
+        reload_proc = commands.run(
             [
                 sys.executable,
                 "-m",
@@ -630,7 +642,6 @@ def _rehearse_charter_default() -> tuple[dict[str, Any], dict[str, Any]]:
             ],
             cwd=REPO_ROOT,
             env=env,
-            capture_output=True,
             text=True,
             timeout=10,
             check=False,
@@ -642,7 +653,7 @@ def _rehearse_charter_default() -> tuple[dict[str, Any], dict[str, Any]]:
             raise AssertionError("halted flag did not persist across --reconcile-only reload")
 
         halted_sock = sock_dir / "hl.sock"
-        halted_proc = subprocess.Popen(
+        halted_proc = commands.Child(
             [
                 sys.executable,
                 "-m",
@@ -665,8 +676,6 @@ def _rehearse_charter_default() -> tuple[dict[str, Any], dict[str, Any]]:
             ],
             cwd=REPO_ROOT,
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
         )
         _wait_for_socket_and_optional_proof(halted_proc, halted_sock)
         p3 = _build_proposal(
@@ -678,7 +687,10 @@ def _rehearse_charter_default() -> tuple[dict[str, Any], dict[str, Any]]:
             daily_loss_usd_micros=0,
             cumulative_loss_usd_micros=0,
         )
-        halted_reply = _raw_sign_over_socket(halted_sock, acct.address, p3)
+        halted_reply = _call_until_listening(
+            halted_proc,
+            lambda: _raw_sign_over_socket(halted_sock, acct.address, p3),
+        )
         if (
             halted_reply.get("refused") is not True
             or halted_reply.get("reason_code") != "authority_halted"
@@ -716,7 +728,7 @@ def _rehearse_charter_default() -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 def _rehearse_scaled_policy() -> tuple[dict[str, Any], dict[str, Any]]:
-    env = _subprocess_env()
+    env = commands.rehearsal_environment()
     signed_hexes: list[str] = []
     acct = Account.create()
     key_hex = acct.key.hex()
@@ -788,7 +800,7 @@ def _rehearse_scaled_policy() -> tuple[dict[str, Any], dict[str, Any]]:
         _write_private_key_file(key_path, key_hex)
 
         sign_sock = sock_dir / "sc.sock"
-        sign_proc = subprocess.Popen(
+        sign_proc = commands.Child(
             [
                 sys.executable,
                 "-m",
@@ -811,13 +823,14 @@ def _rehearse_scaled_policy() -> tuple[dict[str, Any], dict[str, Any]]:
             ],
             cwd=REPO_ROOT,
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
         )
         _wait_for_socket_and_optional_proof(sign_proc, sign_sock)
         client = ProfitAuthoritySocketClient(sign_sock, acct.address, loaded.policy, timeout=5.0)
 
-        scaled_tx_hash, tx_hex = _sign_proposal_via_socket(client, loaded.policy, scaled_in_limit)
+        scaled_tx_hash, tx_hex = _call_until_listening(
+            sign_proc,
+            lambda: _sign_proposal_via_socket(client, loaded.policy, scaled_in_limit),
+        )
         signed_hexes.append(tx_hex)
 
         # Settle the in-limit probe first: the authority allows one unsettled signature at a time.
@@ -947,7 +960,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         RuntimeError,
         TimeoutError,
         AssertionError,
-        subprocess.SubprocessError,
     ) as exc:
         print(f"Profit authority rehearsal failed: {exc}", file=sys.stderr)
         return 3

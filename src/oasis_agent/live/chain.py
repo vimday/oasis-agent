@@ -76,7 +76,10 @@ class Rpc:
         self._url, self._timeout, self._retries = url, timeout, retries
         self._context = ssl.create_default_context(cafile=certifi.where())
         self._opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=self._context), _NoRedirect()
+            # Never derive an intermediary for signed payloads from the host environment.
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=self._context),
+            _NoRedirect(),
         )
         self._id = 0
 

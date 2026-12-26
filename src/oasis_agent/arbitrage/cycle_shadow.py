@@ -70,7 +70,8 @@ def filters(plan: Plan, *, discover_v4_pools: bool = False) -> dict[str, Filter]
     for pool in plan.pools:
         watches: dict[str, tuple[str, ...]]
         if pool.protocol == "v4":
-            assert pool.pool_id is not None
+            if pool.pool_id is None:
+                raise ValueError("v4 pool ID required for shadow filters")
             watches = {
                 "swap": (SWAP_TOPIC, pool.pool_id),
                 "liquidity": (MODIFY_LIQUIDITY_TOPIC, pool.pool_id),
@@ -139,7 +140,8 @@ def replay_shadow(
         ):
             raise ValueError("shadow evidence differs from frozen scope or observed ancestry")
         first, last = dataset.blocks[0].ref.timestamp, dataset.blocks[-1].ref.timestamp
-        assert first is not None and last is not None
+        if first is None or last is None:
+            raise ValueError("missing shadow boundary timestamps")
         retrieved = utc(ref.retrieved_at)
         if not (
             _floor_epoch_second(locked) < first <= last <= _floor_epoch_second(retrieved)
@@ -147,7 +149,8 @@ def replay_shadow(
         ):
             raise ValueError("shadow capture lies outside the declared time window")
         wire = store.get_record(ref)
-        assert wire.request_payload is not None
+        if wire.request_payload is None:
+            raise ValueError("missing shadow request payload")
         used_calls += len(restore_exchanges(wire.request_payload, wire.raw_response_payload))
         if used_calls > window.max_requests:
             raise ValueError("shadow evidence exceeds total request allowance")

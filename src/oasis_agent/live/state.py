@@ -148,7 +148,8 @@ class LoopState:
         self.checkpoint_nav_usd, self.checkpoint_at = nav, timestamp
 
     def losses(self, nav: float) -> tuple[float, float]:
-        assert self.initial_nav_usd is not None and self.checkpoint_nav_usd is not None
+        if self.initial_nav_usd is None or self.checkpoint_nav_usd is None:
+            raise ValueError("loss calculation requires initial and checkpoint NAV")
         basis = self.initial_nav_usd + self.external_flow_usd
         drawdown = max(0.0, self.checkpoint_nav_usd - nav)
         return self.daily_loss_usd + drawdown, max(0.0, basis - nav)

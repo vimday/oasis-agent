@@ -167,10 +167,7 @@ def _classify_oi_direction(data: EqnStructuredData) -> CatalystDirection:
     return CatalystDirection.NEUTRAL_OBSERVE
 
 
-def _is_oi_crowding(item: EqnNewsItem) -> bool:
-    data = item.data
-    if data is None:
-        return False
+def _is_oi_crowding(item: EqnNewsItem, data: EqnStructuredData) -> bool:
     if item.kind != "oi" and "oi" not in item.channels and "oi" not in item.source_slug.lower():
         return False
     oi_pct = abs(data.oi_pct_bps) if data.oi_pct_bps is not None else 0
@@ -183,13 +180,15 @@ def _is_oi_crowding(item: EqnNewsItem) -> bool:
     )
 
 
-def _is_fast_price_shock(item: EqnNewsItem) -> bool:
+def _fast_price_shock_bps(item: EqnNewsItem) -> int | None:
     data = item.data
     if data is None or data.window_s is None or data.pct_bps is None:
-        return False
+        return None
     if item.kind != "price" and "pricechange" not in item.channels and "major" not in item.channels:
-        return False
-    return data.window_s <= FAST_SHOCK_MAX_WINDOW_S and abs(data.pct_bps) >= FAST_SHOCK_MIN_PCT_BPS
+        return None
+    if data.window_s > FAST_SHOCK_MAX_WINDOW_S or abs(data.pct_bps) < FAST_SHOCK_MIN_PCT_BPS:
+        return None
+    return data.pct_bps
 
 
 def classify_catalyst(item: EqnNewsItem) -> CatalystSignal:
@@ -259,12 +258,10 @@ def classify_catalyst(item: EqnNewsItem) -> CatalystSignal:
         )
 
     # 4. Fast price shock (<= 60s window and >= 3% move).
-    if _is_fast_price_shock(item):
-        assert item.data is not None and item.data.pct_bps is not None
+    shock_bps = _fast_price_shock_bps(item)
+    if shock_bps is not None:
         direction = (
-            CatalystDirection.BULLISH_CATALYST
-            if item.data.pct_bps > 0
-            else CatalystDirection.BEARISH_ALERT
+            CatalystDirection.BULLISH_CATALYST if shock_bps > 0 else CatalystDirection.BEARISH_ALERT
         )
         return make_signal(
             CatalystKind.FAST_PRICE_SHOCK,
@@ -274,8 +271,7 @@ def classify_catalyst(item: EqnNewsItem) -> CatalystSignal:
         )
 
     # 5. OI squeezing / crowding / extreme negative funding.
-    if _is_oi_crowding(item):
-        assert item.data is not None
+    if item.data is not None and _is_oi_crowding(item, item.data):
         return make_signal(
             CatalystKind.OI_FUNDING_CROWDING,
             _classify_oi_direction(item.data),

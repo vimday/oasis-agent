@@ -96,14 +96,11 @@ def restore_exchanges(request_payload: bytes, response_payload: bytes) -> tuple[
     request = _object(request_payload)
     response = _object(response_payload)
     for envelope in (request, response):
-        if (
-            set(envelope) != {"encoding", "exchanges"}
-            or envelope["encoding"] != "hex_exact_bytes"
-            or not isinstance(envelope["exchanges"], list)
-        ):
+        if set(envelope) != {"encoding", "exchanges"} or envelope["encoding"] != "hex_exact_bytes":
             raise ValueError("invalid retained RPC envelope")
     requests, responses = request["exchanges"], response["exchanges"]
-    assert isinstance(requests, list) and isinstance(responses, list)
+    if not isinstance(requests, list) or not isinstance(responses, list):
+        raise ValueError("invalid retained RPC envelope")
     if not requests or len(requests) != len(responses):
         raise ValueError("retained RPC request/response coverage mismatch")
     result = []

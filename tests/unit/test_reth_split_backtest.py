@@ -20,6 +20,7 @@ from oasis_agent.fastpath.burn_competition import (
     SIZE_BUCKET_LABELS as COMP_SIZE_LABELS,
 )
 from oasis_agent.fastpath.cl_multitick_router import (
+    SplitRouteGas,
     TickLiquidityDelta,
     build_multivenue_split_ladder,
 )
@@ -610,7 +611,9 @@ def test_dual_split_basis_stress_gate_and_ekubo_single_gas() -> None:
     )
     assert rep_dual["totals"]["dual_split_burns"] == 1
     assert rep_dual["burns"][1]["selected_regime"] == REGIME_DUAL_SPLIT
-    assert rep_dual["burns"][1]["bitmap_atomic_gas"] == DEFAULT_SINGLE_ATOMIC_GAS
+    assert rep_dual["burns"][1]["bitmap_atomic_gas"] == (
+        DEFAULT_SINGLE_ATOMIC_GAS + DEFAULT_INCREMENTAL_LEG_GAS
+    )
 
     # Tightening max_basis_stress_bps below the ~65 bps spread disqualifies light_inventory!
     rep_stress = run_split_backtest(
@@ -647,44 +650,12 @@ def test_dual_split_basis_stress_gate_and_ekubo_single_gas() -> None:
 
 
 class _TamperedKernel:
-    """Fake Rust kernel that perturbs one cost by +1 wei to verify mismatch fallback."""
-
-    def __init__(self, inner: FastpathBridge | None = None) -> None:
-        self.inner = inner
+    """Return a structurally valid result with a different explanation."""
 
     def optimize_cl_split(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        return {
-            "ladder": [
-                {
-                    "total_reth_out_wei": int(size),
-                    "total_eth_in_wei": 1,
-                    "total_extra_gas_wei": 0,
-                    "total_all_in_cost_wei": 1,
-                    "effective_cost_wad": 1,
-                    "spread_bps": 1,
-                    "legs": [
-                        {
-                            "venue": "univ4_eth_reth_c1acf514",
-                            "protocol": "univ4",
-                            "reth_out_wei": int(size),
-                            "eth_in_wei": 1,
-                            "effective_cost_wad": 1,
-                            "marginal_gas_wei": 0,
-                            "ticks_crossed": 0,
-                        }
-                    ],
-                    "best_single_venue": "univ4_eth_reth_c1acf514",
-                    "best_single_all_in_cost_wei": 1,
-                    "savings_vs_best_single_wei": 0,
-                    "is_split": False,
-                    "feasible": True,
-                    "reasons": ["single_venue_optimal"],
-                    "execution_eligible": False,
-                    "release_permitted": False,
-                }
-                for size in request["probe_sizes_reth_wei"]
-            ]
-        }
+        result = _RecordingBatchedKernel._eval(request)
+        result["ladder"][0]["reasons"] = ["different"]
+        return result
 
 
 class _BrokenKernel:
@@ -888,7 +859,7 @@ class _RecordingBatchedKernel:
             request["exchange_rate_wad"],
             request["base_fee_wei"],
             probe_sizes_reth_wei=tuple(request["probe_sizes_reth_wei"]),
-            incremental_leg_gas=request["incremental_leg_gas"],
+            route_gas=SplitRouteGas(**request["route_gas"]),
             max_legs=request.get("max_legs", 3),
             tick_deltas_by_venue=deltas or None,
         )
@@ -966,7 +937,10 @@ def test_univ4_protocol_fee_parsing_zero_double_count_and_fail_closed() -> None:
         bribe_share_bps=0,
         include_burn_rows=True,
     )
-    assert c1_rep["burns"][0]["bitmap_all_in_cost_wei"] == str(C1_EVM_EXACT_ETH_IN_WEI)
+    assert c1_rep["burns"][0]["bitmap_eth_in_wei"] == str(C1_EVM_EXACT_ETH_IN_WEI)
+    assert int(c1_rep["burns"][0]["bitmap_all_in_cost_wei"]) == (
+        C1_EVM_EXACT_ETH_IN_WEI + 180_903_106 * DEFAULT_SINGLE_ATOMIC_GAS
+    )
 
     # Explicit protocol_fee=0 and protocol_fee=None match omitted protocol_fee.
     zero_pools = [dict(p) for p in legacy_probe["pools"]]
@@ -1300,6 +1274,28 @@ def test_real_rust_bridge_protocol_fee_batched_ladder_and_compare_legacy_zero_we
     _assert_no_floats_anywhere(rust_rep)
 
 
+def test_native_dust_spread_preserves_whole_batch_and_exact_signed_bps() -> None:
+    try:
+        bridge = FastpathBridge()
+    except FastpathUnavailableError as exc:
+        pytest.skip(f"liboasis_core not built: {exc}")
+    report = run_split_backtest(
+        _make_panel([(26_680_001, size, 27 * GWEI) for size in (3, 4, 25 * WAD)]),
+        _make_probe(with_univ4_protocol_fees=True),
+        bridge=bridge,
+        bribe_share_bps=35,
+        tri_split_3leg_gas=MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS,
+        rust_parity_all=True,
+        include_burn_rows=True,
+    )
+    assert report["route_engine"]["primary"] == "rust"
+    assert report["route_engine"]["rust_kernel"]["rust_parity_checked"] == 6
+    first, second, normal = report["burns"]
+    assert first["bitmap_spread_bps"] < second["bitmap_spread_bps"] < -(2**63)
+    assert normal["selected_regime"] == REGIME_DUAL_SPLIT
+    assert normal["bitmap_net_wei"] == "572519047527912"
+
+
 def test_cli_compare_legacy_lp_fee_and_tri_split_3leg_gas_flags(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1351,3 +1347,224 @@ def test_cli_compare_legacy_lp_fee_and_tri_split_3leg_gas_flags(
             ]
         )
     assert exc_info.value.code == 2
+
+
+def test_measured_gas_is_priced_before_ranking_routes_and_counted_once() -> None:
+    probe = _make_probe(with_univ4_protocol_fees=True)
+    fee = 27 * GWEI
+    panel = _make_panel([(26_680_010, 25 * WAD, fee)])
+
+    def replay(limit: int) -> dict[str, Any]:
+        row = run_split_backtest(
+            panel,
+            probe,
+            bribe_share_bps=35,
+            tri_split_3leg_gas=MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS,
+            max_legs=limit,
+            include_burn_rows=True,
+        )["burns"][0]
+        assert isinstance(row, dict)
+        return row
+
+    single, dual, unrestricted = (replay(n) for n in (1, 2, 3))
+    assert int(dual["bitmap_net_wei"]) > 0
+    assert unrestricted["bitmap_net_wei"] == dual["bitmap_net_wei"]
+    assert unrestricted["selected_regime"] == REGIME_DUAL_SPLIT
+    assert unrestricted["legs_summary"] == dual["legs_summary"]
+    assert int(unrestricted["split_savings_vs_single_wei"]) == (
+        int(dual["bitmap_net_wei"]) - int(single["bitmap_net_wei"])
+    )
+    for row in (single, dual, unrestricted):
+        cost = int(row["bitmap_all_in_cost_wei"])
+        assert cost == int(row["bitmap_eth_in_wei"]) + row["bitmap_atomic_gas"] * fee
+        assert int(row["bitmap_net_wei"]) == (
+            int(row["frozen_redeem_eth_wei"]) - cost - int(row["bribe_wei"])
+        )
+
+
+def test_backtest_requires_sealed_complete_panels() -> None:
+    panel = _make_panel([(26_680_001, WAD, GWEI)])
+    del panel["panel_sha256"]
+    with pytest.raises(ValueError, match="panel_sha256"):
+        parse_burn_panel(panel)
+    panel["fault"] = {"stage": "logs", "error_type": "Timeout"}
+    panel["panel_sha256"] = compute_panel_sha256(panel)
+    with pytest.raises(ValueError, match="fault"):
+        parse_burn_panel(panel)
+
+
+def test_single_venue_reprices_ekubo_and_inventory_basis_excludes_atomic_gas() -> None:
+    panel = _make_panel([(26_680_001, WAD // 2, GWEI)])
+    probe = _make_probe(with_univ4_protocol_fees=True)
+
+    def run(ekubo_gas: int) -> dict[str, Any]:
+        row = run_split_backtest(
+            panel,
+            probe,
+            max_legs=1,
+            max_basis_stress_bps=55,
+            ekubo_atomic_gas=ekubo_gas,
+            include_burn_rows=True,
+        )["burns"][0]
+        assert isinstance(row, dict)
+        return row
+
+    cheap, normal = run(0), run(DEFAULT_EKUBO_ATOMIC_GAS)
+    assert cheap["legs_summary"][0].startswith("ekubo_")
+    assert normal["legs_summary"][0].startswith("univ4_")
+    assert int(cheap["bitmap_eth_in_wei"]) > int(normal["bitmap_eth_in_wei"])
+    assert cheap["bitmap_gas_cost_wei"] == "0"
+    assert normal["best_single_all_in_cost_wei"] == normal["bitmap_all_in_cost_wei"]
+    assert normal["inventory_basis_bps"] > normal["bitmap_spread_bps"]
+    assert normal["inventory_eligible"] == (normal["inventory_basis_bps"] <= 55)
+
+
+def test_frozen_scope_reports_time_and_calibration_overlap_without_claiming_oos() -> None:
+    traces = _make_bribe_traces([(GWEI, 35)])
+    panel = _make_panel([(26_680_001, 2 * WAD, GWEI), (PROBE_BLOCK + 1, WAD, GWEI)])
+    panel["burns"][0]["tx_hash"] = traces["traces"][0]["tx_hash"]
+    panel["panel_sha256"] = compute_panel_sha256(panel)
+    report = run_split_backtest(panel, _make_probe(), traces, max_legs=1)
+    scope = report["evaluation_scope"]
+    assert report["out_of_sample_eligible"] is False
+    assert scope["burns_at_or_before_probe"] == 1
+    assert scope["burns_with_parent_height_probe"] == 1
+    assert scope["bribe_trace_overlapping_transactions"] == 1
+    assert scope["burns_at_or_before_last_bribe_trace"] == 1
+    static = run_split_backtest(panel, _make_probe(), max_legs=1)
+    assert static["evaluation_scope"]["bribe_trace_overlapping_transactions"] is None
+    assert static["out_of_sample_eligible"] is False
+
+
+@pytest.mark.parametrize(
+    "corruption", ["base_fee", "gas", "swap", "authority", "venue", "benchmark"]
+)
+def test_invalid_native_envelope_or_cost_falls_back_to_python(corruption: str) -> None:
+    class BadKernel:
+        def optimize_cl_split(self, request: Mapping[str, Any]) -> dict[str, Any]:
+            result = _RecordingBatchedKernel._eval(request)
+            row = result["ladder"][0]
+            if corruption == "base_fee":
+                result["base_fee_wei"] += 1
+            elif corruption == "gas":
+                # Simulate an old kernel omitting the fixed cost, even when all sums balance.
+                row["legs"][0]["marginal_gas_wei"] = "0"
+                row["total_extra_gas_wei"] = "0"
+                row["total_all_in_cost_wei"] = row["total_eth_in_wei"]
+                row["best_single_all_in_cost_wei"] = row["total_eth_in_wei"]
+            elif corruption == "swap":
+                row["legs"][0]["eth_in_wei"] = "1"
+            elif corruption == "venue":
+                row["legs"][0]["venue"] = row["best_single_venue"] = "unknown"
+            elif corruption == "benchmark":
+                row["best_single_all_in_cost_wei"] = 2**256
+                row["savings_vs_best_single_wei"] = 2**256 - int(row["total_all_in_cost_wei"])
+            else:
+                result["execution_eligible"] = True
+            return result
+
+    panel = _make_panel([(26_680_001, WAD // 10, GWEI)])
+    report = run_split_backtest(panel, _make_probe(), bridge=BadKernel(), max_legs=1)
+    assert report["route_engine"]["primary"] == "python"
+    assert report["route_engine"]["rust_kernel"]["status"] == "kernel_error"
+    assert report["totals"] == run_split_backtest(panel, _make_probe(), max_legs=1)["totals"]
+
+
+def test_resealed_panel_rejects_conflicting_log_or_block_fees() -> None:
+    panel = _make_panel([(26_680_001, WAD, GWEI), (26_680_001, WAD, 2 * GWEI)])
+    with pytest.raises(ValueError, match="conflicting base_fee"):
+        parse_burn_panel(panel)
+    panel["burns"][1]["log_index"] = panel["burns"][0]["log_index"]
+    panel["panel_sha256"] = compute_panel_sha256(panel)
+    with pytest.raises(ValueError, match="duplicate block/log"):
+        parse_burn_panel(panel)
+
+
+@pytest.mark.parametrize(
+    ("index", "key", "value"),
+    [
+        (2, "pool_id", "0x" + "11" * 32),
+        (3, "orientation", "reth_weth"),
+        (2, "tick_spacing", 1),
+        (4, "address", "0x" + "11" * 20),
+        (0, "venue", "univ3_500"),
+        (0, "fee_pips", 500),
+    ],
+)
+def test_resealed_probe_cannot_spoof_direct_venue_identity(
+    index: int, key: str, value: object
+) -> None:
+    probe = _make_probe()
+    probe["pools"][index][key] = value
+    probe["report_sha256"] = compute_probe_report_sha256(probe)
+    with pytest.raises(ValueError, match="identity"):
+        parse_probe_orderbook(probe)
+
+
+def test_empty_replay_cannot_report_native_parity() -> None:
+    with pytest.raises(ValueError, match="no replayable"):
+        run_split_backtest(
+            _make_panel([(26_680_001, WAD, None)]), _make_probe(), bridge=_BrokenKernel()
+        )
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_split_spread_cannot_overflow_signed_i128_on_python_fallback(fallback: bool) -> None:
+    with pytest.raises(ValueError, match="spread_bps must be >="):
+        run_split_backtest(
+            _make_panel([(26_680_001, 1, 10**30)]),
+            _make_probe(),
+            max_legs=1,
+            bridge=_BrokenKernel() if fallback else None,
+        )
+
+
+@pytest.mark.parametrize(
+    ("rate", "size", "params"),
+    [
+        (2**256, WAD, {}),
+        (2**256 - 1, 2 * WAD, {}),
+        (EXCHANGE_RATE_WAD, WAD, {"inventory_1d_gas": 2**255}),
+        (EXCHANGE_RATE_WAD, WAD, {"inventory_cap_reth_wei": 2**256}),
+        (EXCHANGE_RATE_WAD, WAD, {"tri_split_3leg_gas": 2**255}),
+    ],
+)
+def test_uint256_overflow_cannot_create_a_replay(
+    rate: int, size: int, params: dict[str, Any]
+) -> None:
+    with pytest.raises(ValueError, match="must be <="):
+        run_split_backtest(
+            _make_panel([(26_680_001, size, GWEI)]),
+            _make_probe(exchange_rate_wad=rate),
+            max_legs=1,
+            **params,
+        )
+
+
+@pytest.mark.parametrize("size", [3, 900_000_000_000_000])
+def test_discounted_three_leg_route_preserves_positive_allocations(size: int) -> None:
+    report = run_split_backtest(
+        _make_panel([(26_680_001, size, GWEI)]),
+        _make_probe(with_univ4_protocol_fees=True),
+        tri_split_3leg_gas=190_000,
+        include_burn_rows=True,
+    )
+    row = report["burns"][0]
+    assert row["bitmap_legs"] == 3
+    assert all(int(item.split(":")[1]) >= 1 for item in row["legs_summary"])
+    assert int(row["bitmap_gas_cost_wei"]) == 190_000 * GWEI
+
+
+def test_inventory_basis_does_not_round_through_the_limit() -> None:
+    report = run_split_backtest(
+        _make_panel([(26_680_001, WAD // 2, GWEI)]),
+        _make_probe(with_univ4_protocol_fees=True),
+        bribe_share_bps=0,
+        max_legs=1,
+        max_basis_stress_bps=54,
+        include_burn_rows=True,
+    )
+    row = report["burns"][0]
+    assert row["inventory_eligible"] is False
+    assert row["inventory_basis_bps"] == 55
+    assert row["selected_regime"] == REGIME_SINGLE_ATOMIC

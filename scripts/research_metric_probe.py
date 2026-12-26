@@ -18,7 +18,9 @@ def run(plan_path: Path, artifact_path: Path, capture_path: Path | None) -> dict
     strict_json_object(raw)
     plan = metric_probe.Plan.model_validate_json(raw)
     artifact = read_bounded(artifact_path, 4 * 1024 * 1024)
-    runtime = metric_probe_build.materialize(plan, artifact)
+    runtime = metric_probe_build.materialize(
+        plan, artifact, offline_replay=capture_path is not None
+    )
     result: dict[str, Any]
     if capture_path is None:
         result = {

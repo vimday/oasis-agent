@@ -7,10 +7,10 @@ import json
 import math
 import os
 import re
-import subprocess
 import time
 from pathlib import Path
 
+from oasis_agent import commands
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
 
 ENDPOINT = "https://ethereum-rpc.publicnode.com"
@@ -231,7 +231,7 @@ class Reads:
         started_mono = time.monotonic_ns()
         if self.budget.reserve(SOURCE, now_ms=started):
             raise ValueError("frozen budget pacing")
-        process = subprocess.run(
+        process = commands.run(
             [
                 "/usr/bin/curl",
                 "-q",
@@ -256,7 +256,7 @@ class Reads:
                 ENDPOINT,
             ],
             input=raw,
-            capture_output=True,
+            timeout=10,
             check=False,
             env={"PATH": "/usr/bin:/bin"},
         )

@@ -1,16 +1,13 @@
 """Read-only OKX onchainos CLI adapter for live opportunity discovery.
 
-Only an allowlist of read-only subcommands can be built. Wallet, swap execution,
-strategy (limit orders), payment and any other state-changing command is refused
-before a process starts. Responses are provider claims, not chain attestations.
+The market query builder excludes wallet operations. The process runner also
+supports GMGN reads and the three fixed Base wallet diagnostic requests. It refuses
+swap execution, orders and payments before a process starts.
 """
 
 import json
 import os
-import random
-import selectors
-import signal
-import subprocess  # nosec B404 - fixed argv, no shell, allowlisted read-only commands
+import secrets
 import tempfile
 import time
 from collections.abc import Callable, Sequence
@@ -18,24 +15,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from oasis_agent import commands
+
 from ..models.common import normalize_address, sha256_hex
+from . import cli_policy
 
 MAX_BYTES = 4_000_000
 TIMEOUT_SECONDS = 30.0
-READ_ONLY = frozenset(
-    {
-        ("token", "hot-tokens"),
-        ("token", "price-info"),
-        ("token", "advanced-info"),
-        ("token", "liquidity"),
-        ("signal", "list"),
-        ("security", "token-scan"),
-        ("swap", "quote"),
-        ("market", "prices"),
-    }
-)
+READ_ONLY = cli_policy.READ_ONLY
 CHAINS = {8453: "base"}
-BASE_USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+BASE_USDC = cli_policy.BASE_USDC
 
 
 class SourceFailure(ValueError):
@@ -74,49 +63,26 @@ def run_cli(
         env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
         if interpreter_dir is not None:
             env["PATH"] = f"{interpreter_dir}{os.pathsep}{env.get('PATH', '')}"
-        with (
-            tempfile.TemporaryDirectory(prefix="oasis-onchainos-") as directory,
-            subprocess.Popen(  # nosec B603 - allowlisted argv validated by build_argv
-                [str(binary), *argv],
-                cwd=directory,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-            ) as process,
-        ):
-            out, size = bytearray(), 0
-            deadline = time.monotonic() + timeout
+        args = tuple(argv)
+        if not cli_policy.permits_read_only(binary.name, args):
+            raise SourceFailure("command_not_read_only")
+        with tempfile.TemporaryDirectory(prefix="oasis-onchainos-") as directory:
             try:
-                with selectors.DefaultSelector() as selector:
-                    assert process.stdout is not None and process.stderr is not None  # nosec B101
-                    selector.register(process.stdout, selectors.EVENT_READ, True)
-                    selector.register(process.stderr, selectors.EVENT_READ, False)
-                    while selector.get_map():
-                        if time.monotonic() >= deadline:
-                            raise SourceFailure("timeout")
-                        for key, _ in selector.select(timeout=0.2):
-                            chunk = os.read(key.fd, 65536)
-                            if not chunk:
-                                selector.unregister(key.fileobj)
-                                continue
-                            size += len(chunk)
-                            if key.data:
-                                out.extend(chunk)
-                            if size > MAX_BYTES:
-                                raise SourceFailure("response_too_large")
-                process.wait(timeout=max(0.01, deadline - time.monotonic()))
-                if process.returncode:
-                    raise SourceFailure("cli_exit")
-                return bytes(out)
-            finally:
-                if process.poll() is None:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError, PermissionError:
-                        process.kill()
-                process.wait(timeout=5)
+                result = commands.run(
+                    [str(binary), *args],
+                    cwd=directory,
+                    env=env,
+                    timeout=timeout,
+                    check=True,
+                    max_output=MAX_BYTES,
+                )
+            except commands.OutputLimit:
+                raise SourceFailure("response_too_large") from None
+            except commands.TimedOut:
+                raise SourceFailure("timeout") from None
+            except commands.Failed:
+                raise SourceFailure("cli_exit") from None
+            return result.stdout
 
     return run
 
@@ -231,7 +197,7 @@ def paced(
     an effect. Backoff is exponential with jitter and bounded by `attempts`; a
     non-transient category (oversized/invalid response) is never retried.
     """
-    draw = jitter or random.random  # nosec B311 - scheduling jitter, not cryptography
+    draw = jitter if jitter is not None else secrets.SystemRandom().random
     last = [-1e18]
 
     def run(argv: Sequence[str]) -> bytes:

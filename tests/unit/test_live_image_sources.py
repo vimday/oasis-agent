@@ -116,7 +116,7 @@ def test_stopped_immutable_container_cleanup_and_report(tmp_path, monkeypatch, f
         kwargs["stdout"].write(archive({} if fault == "content" else None).getvalue())
 
     monkeypatch.setattr(cli, "docker", docker)
-    monkeypatch.setattr(cli.subprocess, "run", run)
+    monkeypatch.setattr(cli.commands, "run", run)
     out = tmp_path / "report.json"
     if fault:
         with pytest.raises((OSError, ValueError)):
@@ -153,7 +153,7 @@ def test_local_manifest_reads_only_tracked_runtime_inputs(tmp_path, monkeypatch,
     elif fault == "missing_config":
         files.pop(cli.INPUTS[-1])
     monkeypatch.setattr(
-        cli.subprocess,
+        cli.commands,
         "run",
         lambda *_a, **_k: SimpleNamespace(stdout=("\0".join(files) + "\0").encode()),
     )

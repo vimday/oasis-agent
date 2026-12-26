@@ -6,14 +6,16 @@ import os
 import re
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Final, Protocol, TypeIs
 
 import httpx
+from pydantic import BaseModel
 
 from oasis_agent.arbitrage.cycle_evidence import header, read_bounded
 from oasis_agent.arbitrage.metric_pair import PairedCalls
@@ -25,8 +27,9 @@ from oasis_agent.evidence.nitro_block import (
     verify_receipt_root,
 )
 from oasis_agent.evidence.public_event_index import index_logs
-from oasis_agent.evidence.public_ranges import range_context
+from oasis_agent.evidence.public_ranges import RangeContext, range_context
 from oasis_agent.evidence.public_receipts import (
+    ReceiptBlockSnapshot,
     decode_receipt,
     decode_transaction,
     quantity,
@@ -54,8 +57,10 @@ from oasis_agent.evidence.rpc_validation import (
     strict_json_object,
     strict_list,
     strict_object,
+    strict_string,
 )
 from oasis_agent.evidence.state_trie import proof_context
+from oasis_agent.models.chain import BlockSnapshot
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
 from oasis_agent.rpc.protocol import response_envelope
@@ -64,6 +69,48 @@ from .research_metric import publish, write_new
 
 MAX_BODY = 2 * 1024 * 1024
 MAX_TOTAL = 32 * 1024 * 1024
+
+type _PublicPlan = (
+    PublicReadPlan
+    | PublicLatestReadPlan
+    | PublicHeadPlan
+    | PublicWatermarkPlan
+    | PublicTitanPlan
+    | PublicReceiptPlan
+    | PublicNitroReceiptPlan
+    | PublicTracePlan
+    | PublicRangePlan
+    | PublicProofPlan
+    | PublicNitroProofPlan
+    | PublicEventIndexPlan
+)
+type _CapturePlan = _PublicPlan | PairedCalls
+type _Context = BlockSnapshot | RangeContext | None
+_PLAN_MODELS: Final[Mapping[str, type[_PublicPlan]]] = MappingProxyType(
+    {
+        "oasis-public-rpc-head-plan-v1": PublicHeadPlan,
+        "oasis-public-rpc-watermark-plan-v1": PublicWatermarkPlan,
+        "oasis-public-rpc-read-plan-v1": PublicReadPlan,
+        "oasis-public-rpc-latest-read-plan-v1": PublicLatestReadPlan,
+        "oasis-titan-state-capture-plan-v1": PublicTitanPlan,
+        "oasis-public-receipt-plan-v1": PublicReceiptPlan,
+        "oasis-public-nitro-receipts-v1": PublicNitroReceiptPlan,
+        "oasis-public-call-trace-v1": PublicTracePlan,
+        "oasis-public-log-range-plan-v1": PublicRangePlan,
+        "oasis-public-state-proof-plan-v1": PublicProofPlan,
+        "oasis-public-nitro-state-proof-v1": PublicNitroProofPlan,
+        "oasis-public-event-index-plan-v1": PublicEventIndexPlan,
+    }
+)
+
+
+class _ReplayPlan(Protocol):
+    """Offline replay also accepts a local request sequence with its own validator."""
+
+    @property
+    def source(self) -> str: ...
+
+    def requests(self) -> tuple[tuple[str, list[object]], ...]: ...
 
 
 def sync_directory(path: Path) -> None:
@@ -79,29 +126,17 @@ def durable_new(path: Path, raw: bytes) -> None:
     sync_directory(path.parent)
 
 
-def load(path: Path, model):
+def load[T: BaseModel](path: Path, model: type[T]) -> tuple[T, bytes]:
     raw = read_bounded(path, 128 * 1024)
     strict_json_object(raw)
     return model.model_validate_json(raw), raw
 
 
-def load_plan(path: Path):
+def load_plan(path: Path) -> tuple[_PublicPlan, bytes]:
     raw = read_bounded(path, 128 * 1024)
     obj = strict_json_object(raw)
-    model = {
-        "oasis-public-rpc-head-plan-v1": PublicHeadPlan,
-        "oasis-public-rpc-watermark-plan-v1": PublicWatermarkPlan,
-        "oasis-public-rpc-read-plan-v1": PublicReadPlan,
-        "oasis-public-rpc-latest-read-plan-v1": PublicLatestReadPlan,
-        "oasis-titan-state-capture-plan-v1": PublicTitanPlan,
-        "oasis-public-receipt-plan-v1": PublicReceiptPlan,
-        "oasis-public-nitro-receipts-v1": PublicNitroReceiptPlan,
-        "oasis-public-call-trace-v1": PublicTracePlan,
-        "oasis-public-log-range-plan-v1": PublicRangePlan,
-        "oasis-public-state-proof-plan-v1": PublicProofPlan,
-        "oasis-public-nitro-state-proof-v1": PublicNitroProofPlan,
-        "oasis-public-event-index-plan-v1": PublicEventIndexPlan,
-    }.get(obj.get("schema"))
+    schema = obj.get("schema")
+    model = _PLAN_MODELS.get(schema) if isinstance(schema, str) else None
     if model is None:
         raise ValueError("unsupported_capture_schema")
     return model.model_validate_json(raw), raw
@@ -140,7 +175,7 @@ def initialize(scope_path: Path, root: Path) -> None:
 
 
 @contextmanager
-def locked(root: Path):
+def locked(root: Path) -> Iterator[None]:
     # No automatic replacement, resume or recovery of a missing lock/ledger/run marker.
     if root.is_symlink() or (root / "campaign.lock").is_symlink():
         raise ValueError("symlink_campaign")
@@ -152,22 +187,11 @@ def locked(root: Path):
 
 
 def validate_context(
-    plan: PublicReadPlan
-    | PublicLatestReadPlan
-    | PublicHeadPlan
-    | PublicWatermarkPlan
-    | PublicTitanPlan
-    | PublicReceiptPlan
-    | PublicNitroReceiptPlan
-    | PublicTracePlan
-    | PublicRangePlan
-    | PublicProofPlan
-    | PublicNitroProofPlan
-    | PublicEventIndexPlan,
+    plan: _PublicPlan,
     index: int,
     result: object,
-    first: object,
-) -> object:
+    first: _Context,
+) -> _Context:
     if isinstance(plan, PublicTitanPlan):
         decode_snapshot(result)
         return None
@@ -178,6 +202,8 @@ def validate_context(
         if rpc_quantity(result) >= 1 << 64:
             raise ValueError("watermark_overflow")
     elif isinstance(plan, PublicRangePlan):
+        if first is not None and not isinstance(first, RangeContext):
+            raise ValueError("range_headers_missing")
         return range_context(plan, index, result, first)
     elif isinstance(plan, PublicProofPlan):
         return proof_context(plan, index, result, first)
@@ -191,10 +217,10 @@ def validate_context(
                 raise ValueError("nitro_block_receipts_without_header")
             verify_receipt_root(first, result)
         else:
-            snap = nitro_header(result, plan.block_number, plan.block_hash)
-            if index == 3 and snap != first:
+            nitro = nitro_header(result, plan.block_number, plan.block_hash)
+            if index == 3 and nitro != first:
                 raise ValueError("nitro_closing_block_changed")
-            return snap
+            return nitro
     elif index in (1, len(plan.requests()) - 1):
         if isinstance(plan, PublicLatestReadPlan):
             number = rpc_quantity(strict_object(result, "head").get("number"))
@@ -209,22 +235,23 @@ def validate_context(
             if isinstance(plan.block_tag, int) and number != plan.block_tag:
                 raise ValueError("historical_observation_number_mismatch")
             return header(result, plan.chain_id, number)
-        snap = header(result, plan.chain_id, plan.block_number)
         if isinstance(plan, (PublicReceiptPlan, PublicTracePlan)):
             transactions = (
                 plan.transactions if isinstance(plan, PublicReceiptPlan) else (plan.transaction,)
             )
             snap = receipt_header(result, plan.chain_id, plan.block_number, transactions)
+        else:
+            snap = header(result, plan.chain_id, plan.block_number)
         if snap.ref.block_hash != plan.block_hash:
             raise ValueError("block_hash_mismatch")
         if index != 1 and snap != first:
             raise ValueError("closing_block_changed")
         return snap
     elif isinstance(plan, (PublicReceiptPlan, PublicTracePlan)):
-        if first is None:
+        if not isinstance(first, ReceiptBlockSnapshot):
             raise ValueError("receipt_without_opening_header")
         method, params = plan.requests()[index]
-        tx_hash = params[0]
+        tx_hash = strict_string(params[0], "receipt transaction hash")
         position = dict(first.receipt_positions)[tx_hash]
         if method == "eth_getTransactionByHash":
             decode_transaction(result, first.ref, tx_hash, position)
@@ -248,7 +275,7 @@ def capture(root: Path, plan_path: Path, name: str) -> int:
     return capture_loaded(root, plan, plan_raw, name)
 
 
-def capture_loaded(root: Path, plan, plan_raw: bytes, name: str) -> int:
+def capture_loaded(root: Path, plan: _CapturePlan, plan_raw: bytes, name: str) -> int:
     if re.fullmatch(r"[a-z0-9_-]{1,64}", name) is None:
         raise ValueError("capture_name")
     with locked(root):
@@ -305,24 +332,50 @@ def capture_loaded(root: Path, plan, plan_raw: bytes, name: str) -> int:
             budget.db.close()
 
 
-def checked_response(plan, index: int, response: dict[str, object], first: object) -> object:
+def _is_public_plan(plan: _ReplayPlan) -> TypeIs[_PublicPlan]:
+    return isinstance(plan, tuple(_PLAN_MODELS.values()))
+
+
+def checked_response(
+    plan: _ReplayPlan, index: int, response: dict[str, object], first: _Context
+) -> _Context:
     if isinstance(plan, PairedCalls):
-        return plan.check_response(index, response, first)
+        parent = plan.check_response(index, response, first)
+        if parent is not None and not isinstance(parent, BlockSnapshot):
+            raise ValueError("pair_parent_missing")
+        return parent
     if "error" in response:
         raise RpcReadError
+    if not _is_public_plan(plan):
+        raise ValueError("unsupported_capture_schema")
     return validate_context(plan, index, response["result"], first)
+
+
+def _valid_retrieval(context: _Context, received_ms: int) -> bool:
+    if context is None:
+        return True
+    timestamp = context.ref.timestamp
+    return timestamp is not None and timestamp * 1000 <= received_ms
 
 
 class RpcReadError(ValueError):
     pass
 
 
-def collect(scope, plan, plan_raw, scope_raw, out, budget, guard: Callable[[], None]) -> int:
+def collect(
+    scope: PublicScope,
+    plan: _CapturePlan,
+    plan_raw: bytes,
+    scope_raw: bytes,
+    out: Path,
+    budget: RpcBudget,
+    guard: Callable[[], None],
+) -> int:
     started = time.time_ns() // 1_000_000
     deadline = time.monotonic() + scope.max_capture_seconds
     prior = started
     used_bytes = 0
-    first = None
+    first: _Context = None
     manifest: dict[str, Any] = {
         "schema": "oasis-public-rpc-capture-v1",
         "scope_sha256": sha256_hex(scope_raw),
@@ -391,7 +444,7 @@ def collect(scope, plan, plan_raw, scope_raw, out, budget, guard: Callable[[], N
             except httpx.HTTPError, ValueError, TypeError, OSError:
                 row["error"] = "transport_context_or_resource_failure"
             row["received_ms"] = time.time_ns() // 1_000_000
-            if first is not None and first.ref.timestamp * 1000 > row["received_ms"]:
+            if not _valid_retrieval(first, row["received_ms"]):
                 row["error"] = "transport_context_or_resource_failure"
             if row["received_ms"] < row["started_ms"]:
                 row["error"] = "clock_regressed"
@@ -417,10 +470,10 @@ def replay(directory: Path) -> dict[str, Any]:
 
 def replay_loaded(
     directory: Path,
-    plan,
+    plan: _ReplayPlan,
     plan_raw: bytes,
     *,
-    validate: Callable[[int, dict[str, object], object], object] | None = None,
+    validate: Callable[[int, dict[str, object], _Context], _Context] | None = None,
 ) -> dict[str, Any]:
     scope, scope_raw = load(directory / "scope.json", PublicScope)
     if read_bounded(directory / "plan.json", 128 * 1024) != plan_raw:
@@ -455,10 +508,12 @@ def replay_loaded(
         and started / 1000 < datetime.fromisoformat(plan.locked_utc).timestamp()
     ):
         raise ValueError("capture_before_declared_lock")
-    first = None
+    first: _Context = None
     records = []
     reserved = 0
     total = 0
+    all_complete = True
+    failed = False
     for index, item in enumerate(rows):
         row = strict_object(item, "exchange")
         if set(row) != {
@@ -487,6 +542,7 @@ def replay_loaded(
         ):
             raise ValueError("wire_integrity_failure")
         reserved += row["reserved"]
+        all_complete = all_complete and row["body_complete"]
         begin = strict_integer(row["started_ms"], "started_ms")
         received = strict_integer(row["received_ms"], "received_ms")
         total += len(body)
@@ -534,7 +590,7 @@ def replay_loaded(
                 if validate is None
                 else validate(index, response, first)
             )
-            if first is not None and first.ref.timestamp * 1000 > received:
+            if not _valid_retrieval(first, received):
                 raise ValueError("retrieval_before_block")
         # A failed context/clock/resource read must never be exported as a usable result.
         # A complete, well-timed RPC error can retain its diagnostic in parsed replay.
@@ -558,7 +614,7 @@ def replay_loaded(
                     "response": response,
                 }
             )
-    if (m["status"] == "incomplete") != (rows[-1]["error"] is not None):
+    if (m["status"] == "incomplete") != failed:
         raise ValueError("incomplete_status_without_failure")
     before, after = (strict_object(m[k], k) for k in ("budget_before", "budget_after"))
     if (
@@ -576,7 +632,7 @@ def replay_loaded(
             reserved if limit.source == plan.source else 0
         ):
             raise ValueError("budget_count_mismatch")
-    block_verified = first is not None and (
+    block_verified = (
         not isinstance(plan, (PublicProofPlan, PublicNitroProofPlan)) or m["status"] == "complete"
     )
     return {
@@ -605,13 +661,13 @@ def replay_loaded(
         else "latest_screening_reads"
         if isinstance(plan, PublicLatestReadPlan)
         else "pinned_reads",
-        "block": asdict(first) if block_verified else None,
+        "block": asdict(first) if first is not None and block_verified else None,
         "finality_independently_verified": False,
         "plan_sha256": sha256_hex(plan_raw),
         "scope_sha256": sha256_hex(scope_raw),
         "capture_sha256": sha256_hex(manifest_raw),
         "retained_bytes_verified": True,
-        "original_http_bytes_verified": all(row["body_complete"] for row in rows),
+        "original_http_bytes_verified": all_complete,
         "independent_providers_verified": False,
         "clock_attestation": "local_only",
         "execution_eligible": False,
@@ -641,9 +697,9 @@ def main() -> int:
         if args.command == "init":
             initialize(args.scope, args.root)
         elif args.command == "capture":
-            result = capture(args.root, args.plan, args.name)
-            print("Capture complete" if result == 0 else "Capture incomplete; campaign stopped")
-            return result
+            status = capture(args.root, args.plan, args.name)
+            print("Capture complete" if status == 0 else "Capture incomplete; campaign stopped")
+            return status
         else:
             result = replay(args.capture)
             publish(args.output, result["exports"] if args.exports_only else result)

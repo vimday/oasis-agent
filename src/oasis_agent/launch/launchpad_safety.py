@@ -145,16 +145,14 @@ def earliest_safe_entry_ms(
         candidates.append(unlock_timestamp_ms)
 
     linear_decay_spec = (decay_start_fee_bps, decay_end_fee_bps, decay_duration_ms)
-    linear_fields = (genesis_timestamp_ms, *linear_decay_spec)
     if any(field is not None for field in linear_decay_spec):
-        if any(field is None for field in linear_fields):
+        if (
+            genesis_timestamp_ms is None
+            or decay_start_fee_bps is None
+            or decay_end_fee_bps is None
+            or decay_duration_ms is None
+        ):
             raise ValueError("incomplete linear decay parameters")
-        assert (
-            genesis_timestamp_ms is not None
-            and decay_start_fee_bps is not None
-            and decay_end_fee_bps is not None
-            and decay_duration_ms is not None
-        )
         _require_int(genesis_timestamp_ms, "genesis_timestamp_ms")
         _require_bps(decay_start_fee_bps, "decay_start_fee_bps")
         _require_bps(decay_end_fee_bps, "decay_end_fee_bps")
@@ -173,21 +171,14 @@ def earliest_safe_entry_ms(
             elapsed_ms = (needed * decay_duration_ms + delta - 1) // delta
             candidates.append(genesis_timestamp_ms + elapsed_ms)
 
-    auction_fields = (
-        genesis_timestamp_ms,
-        auction_fee_schedule_bps,
-        auction_round_blocks,
-        normal_fee_bps,
-    )
-    if any(field is not None for field in (auction_fee_schedule_bps, auction_round_blocks)):
-        if any(field is None for field in auction_fields):
+    if auction_fee_schedule_bps is not None or auction_round_blocks is not None:
+        if (
+            genesis_timestamp_ms is None
+            or auction_fee_schedule_bps is None
+            or auction_round_blocks is None
+            or normal_fee_bps is None
+        ):
             raise ValueError("incomplete stepped auction parameters")
-        assert (
-            genesis_timestamp_ms is not None
-            and auction_fee_schedule_bps is not None
-            and auction_round_blocks is not None
-            and normal_fee_bps is not None
-        )
         _require_int(genesis_timestamp_ms, "genesis_timestamp_ms")
         _require_int(auction_round_blocks, "auction_round_blocks")
         _require_bps(normal_fee_bps, "normal_fee_bps")
@@ -434,13 +425,13 @@ def _compute_schedule_fees(
         hard_blockers.append("missing_unlock_timestamp")
 
     schedule_fees: list[int] = []
-    if has_all_linear and block_ts_ms is not None:
-        assert (
-            evidence.decay_start_fee_bps is not None
-            and evidence.decay_end_fee_bps is not None
-            and evidence.genesis_timestamp_ms is not None
-            and evidence.decay_duration_ms is not None
-        )
+    if (
+        block_ts_ms is not None
+        and evidence.decay_start_fee_bps is not None
+        and evidence.decay_end_fee_bps is not None
+        and evidence.genesis_timestamp_ms is not None
+        and evidence.decay_duration_ms is not None
+    ):
         try:
             linear_fee = compute_linear_decay_fee_bps(
                 evidence.decay_start_fee_bps,
@@ -453,13 +444,12 @@ def _compute_schedule_fees(
         except ValueError:
             hard_blockers.append("invalid_linear_decay_schedule")
 
-    if has_all_auction:
-        assert (
-            evidence.auction_fee_schedule_bps is not None
-            and evidence.auction_round_blocks is not None
-            and evidence.genesis_block_number is not None
-            and evidence.normal_fee_bps is not None
-        )
+    if (
+        evidence.auction_fee_schedule_bps is not None
+        and evidence.auction_round_blocks is not None
+        and evidence.genesis_block_number is not None
+        and evidence.normal_fee_bps is not None
+    ):
         try:
             blocks_elapsed = evidence.block_number - evidence.genesis_block_number
             auction_fee = compute_stepped_auction_fee_bps(

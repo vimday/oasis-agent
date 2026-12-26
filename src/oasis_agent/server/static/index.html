@@ -13,14 +13,13 @@
 <header>
   <h1><span class="brand-mark" aria-hidden="true">O</span> Oasis Agent <span class="brand-caption">CRYPTO RESEARCH SYSTEM</span></h1>
   <div id="statusbar" role="status" aria-live="polite">
-    <span class="badge b-gray" id="st-chain">chains –</span>
+    <span class="badge b-gray" id="st-chain">chains 未读取</span>
     <span class="badge b-gray" id="st-stage">stage –</span>
     <span class="badge b-gray" id="st-eligible">eligible –</span>
     <span class="badge b-gray" id="st-halt">halt –</span>
     <span class="badge b-gray" id="st-decisions">decisions –</span>
     <span class="badge b-gray" id="st-ws">ws –</span>
   </div>
-  <div class="spacer"></div>
   <nav role="tablist" aria-label="控制台分区" aria-orientation="vertical">
     <button role="tab" id="tab-btn-overview" aria-controls="tab-overview" aria-selected="true" data-tab="overview" class="active">任务指挥台</button>
     <button role="tab" id="tab-btn-observations" aria-controls="tab-observations" aria-selected="false" data-tab="observations">健康观测</button>
@@ -32,7 +31,7 @@
     <button role="tab" id="tab-btn-chains" aria-controls="tab-chains" aria-selected="false" data-tab="chains">多链与警报</button>
     <button role="tab" id="tab-btn-launch" aria-controls="tab-launch" aria-selected="false" data-tab="launch">Launch 观测</button>
     <button role="tab" id="tab-btn-spot" aria-controls="tab-spot" aria-selected="false" data-tab="spot">自主交易 · 影子</button>
-    <button role="tab" id="tab-btn-research" aria-controls="tab-research" aria-selected="false" data-tab="research">代币评分研究</button>
+    <button role="tab" id="tab-btn-research" aria-controls="tab-research" aria-selected="false" data-tab="research">研究台与机会雷达</button>
     <button role="tab" id="tab-btn-system" aria-controls="tab-system" aria-selected="false" data-tab="system">系统与能力</button>
   </nav>
 </header>
@@ -46,7 +45,7 @@
       <div class="grid g4" id="spot-stats"></div>
       <h3>持仓</h3><div class="table-wrap"><table id="spot-positions" aria-label="Spot positions"></table></div>
       <h3>信号质量 · 前向收益（所有被评估代币，不止成交）</h3>
-      <p class="muted">现货中间价声明，衡量选股能力而非可成交收益；样本达到 30 才给出结论。</p>
+      <p class="muted">按提供方中间价统计。标签可能重叠，仅供描述，无法据此判断可成交收益或选股优势。</p>
       <div class="table-wrap"><table id="spot-quality" aria-label="Signal quality"></table></div>
       <h3>交易决策</h3><div class="table-wrap"><table id="spot-decisions" aria-label="Spot decisions"></table></div>
       <h3>单笔成交证明 · 只读证据包</h3>
@@ -57,6 +56,21 @@
     </section>
   </div>
   <div id="tab-research" role="tabpanel" aria-labelledby="tab-btn-research" class="tab">
+    <section class="card" aria-labelledby="radar-title">
+      <div class="section-heading">
+        <h2 id="radar-title">机会雷达 <span class="hint">/api/v1/radar</span></h2>
+        <button type="button" class="action" data-action="refresh-radar">刷新雷达</button>
+      </div>
+      <p class="muted">只读历史快照。模拟分配和容量仅供研究，不授予交易或发布权限。</p>
+      <p id="radar-status" class="live-detail" role="status">正在核验雷达快照…</p>
+      <div id="radar-stats" class="grid g4"></div>
+      <p id="radar-capacity" class="live-detail"></p>
+      <h3>重点事件</h3>
+      <p id="radar-catalyst-status" class="live-detail"></p>
+      <div class="table-wrap"><table id="radar-catalysts" aria-label="雷达重点事件"></table></div>
+      <details><summary>组合与容量明细</summary><pre id="radar-portfolio" class="raw"></pre></details>
+      <details><summary>引擎明细</summary><pre id="radar-engines" class="raw"></pre></details>
+    </section>
     <section class="card" aria-labelledby="research-desk-title">
       <div class="section-heading">
         <h2 id="research-desk-title">研究台只读核验（试验账本 / 计划注册 / 评审包）</h2>
@@ -64,7 +78,7 @@
       </div>
       <p class="muted">此处只读重算本地研究台的哈希链与评审包摘要，不包含任何交易、签名、广播或晋级权限（execution_eligible 恒为 false）。</p>
       <p id="research-desk-status" role="status" aria-live="polite">正在读取研究台状态…</p>
-      <div id="research-desk-stats" class="stats"></div>
+      <div id="research-desk-stats" class="grid g4"></div>
       <p id="research-desk-gate" class="muted" role="status"></p>
       <p id="research-desk-conflicts" class="muted" role="status"></p>
       <h3>评审包核验</h3>
@@ -101,7 +115,6 @@
 
     </section>
   </div>
-  <!-- ============ OVERVIEW ============ -->
   <div id="tab-launch" role="tabpanel" aria-labelledby="tab-btn-launch" class="tab">
     <div class="panel"><h2 id="launch-title">Launch · 监控</h2>
       <p id="launch-description">此页面只读。正在读取执行模式、日志活动与成交记录。</p>
@@ -241,7 +254,7 @@
       </div>
     </section>
     <section class="card">
-      <h2>独立任务管理 · LP / Launch</h2>
+      <h2>独立任务管理 · LP / Launch / 现货影子</h2>
       <p id="campaign-capabilities" role="status">正在读取运行管理能力…</p>
       <div class="table-wrap"><table id="campaign-table" aria-label="独立策略任务"></table></div>
       <div class="row" style="margin-top:16px">
@@ -256,13 +269,13 @@
       </div>
       <div class="row" id="campaign-lp-fields" hidden>
         <label id="campaign-source-label" for="campaign-source">已注册证据输入</label><select id="campaign-source"></select>
-        <label for="campaign-cycles">本次最多周期 / 片段</label><input type="text" id="campaign-cycles" value="100" inputmode="numeric" style="max-width:120px">
+        <label id="campaign-cycles-label" for="campaign-cycles">本次最多周期 / 片段</label><input type="text" id="campaign-cycles" value="100" inputmode="numeric" style="max-width:120px">
       </div>
       <div class="row">
         <label for="campaign-timeout">运行上限（秒）</label><input type="text" id="campaign-timeout" value="900" inputmode="numeric" style="max-width:120px">
         <span id="campaign-revision">新任务，尚未保存</span>
       </div>
-      <details><summary>Launch 发现选项</summary><div class="row">
+      <details id="campaign-discovery-options"><summary>Launch 发现选项</summary><div class="row">
         <label for="campaign-discovery">多场所扫描起始区块（留空仅 v3）</label><input type="text" id="campaign-discovery" inputmode="numeric" style="max-width:180px">
         <label><input type="checkbox" id="campaign-events">事件唤醒（RPC 支持时）</label>
       </div></details>
@@ -290,7 +303,7 @@
       <p id="configuration-capabilities" role="status">正在读取后端能力…</p>
       <p class="muted">编辑、服务端校验并导出配置。导出不会修改运行中的策略；重新启动前需绑定新配置与证据。RPC 仅填写环境变量名，完整端点在服务器配置。LP 的代币与池身份由输入证据绑定，不能用表单覆盖。</p>
       <label for="configuration-kind">配置类型</label>
-      <select id="configuration-kind"><option value="launch">Launch 代币合约、精度与策略（Base）</option><option value="lp">LP Shadow 费率与风险策略</option><option value="rpc">链与 RPC 环境变量引用</option><option value="market">LP 市场采集与分析</option><option value="archive">LP 历史采集（可恢复）</option></select>
+      <select id="configuration-kind"><option value="launch">Launch 代币合约、精度与策略（Base）</option><option value="lp">LP Shadow 费率与风险策略</option><option value="rpc">链与 RPC 环境变量引用</option><option value="market">LP 市场采集与分析</option><option value="archive">LP 历史采集（可恢复）</option><option value="spot">现货影子策略</option></select>
       <button type="button" class="action" data-action="configuration-template">加载示例</button>
       <label for="configuration-document" class="configuration-label">配置 JSON（金额保留整数字面量，估值 Decimal 使用字符串）</label>
       <textarea id="configuration-document" rows="12" spellcheck="false" maxlength="65536"></textarea>
@@ -317,19 +330,9 @@
       <h2>门禁审批流 <span class="hint">双人复核：请求人 ≠ 确认人</span></h2>
       <form class="row" data-action="request-approval">
         <label for="approval-gate">门禁</label>
-        <select id="approval-gate" aria-label="选择门禁">
-          <option value="wp0_correctness">wp0_correctness</option>
-          <option value="wp1_pool_access">wp1_pool_access</option>
-          <option value="wp2_replay_accounting">wp2_replay_accounting</option>
-          <option value="wp3_research">wp3_research</option>
-          <option value="wp4_hook_executor">wp4_hook_executor</option>
-          <option value="wp5_adversarial">wp5_adversarial</option>
-          <option value="wp6_shadow_routing">wp6_shadow_routing</option>
-          <option value="wp7_canary">wp7_canary</option>
-          <option value="wp8_production">wp8_production</option>
-        </select>
+        <select id="approval-gate" required aria-label="选择门禁"></select>
         <label for="approval-reason" class="visually-hidden">审批理由</label>
-        <input type="text" id="approval-reason" aria-label="审批理由" placeholder="审批理由（1-500 字符）" style="max-width:360px">
+        <input type="text" id="approval-reason" aria-label="审批理由" required maxlength="500" placeholder="审批理由（1-500 字符）" style="max-width:360px">
         <button type="submit" class="action">请求审批</button>
       </form>
       <div class="table-wrap"><table id="approvals-table" aria-label="门禁审批记录"></table></div>
@@ -342,7 +345,7 @@
       <h2>连接与配置 <span class="hint">只读展示 · 运行时不可修改</span></h2>
       <ul class="note-list">
         <li><b>私钥 / 助记词永不进入本控制台或服务器进程。</b>签名与广播由外部隔离签名者完成（docs/security/CUSTODY_AND_AGENT_KEY_MODEL.md），本服务器不导入任何签名能力。</li>
-        <li>链与 RPC 端点在本地 <code>configs/server.local.toml</code>（<code>rpc_url</code> 或 <code>rpc_url_env</code>）与 <code>.env</code> 中声明，启动时严格校验、缺失即 fail-closed，注册表只读。</li>
+        <li>链注册表来自 <code>configs/server.local.toml</code>。优先使用 <code>rpc_url_env</code> 指定环境变量名，启动时只注入服务所需的变量。</li>
         <li>修改方式：编辑上述本地配置文件后重启（<code>make run-server</code>）。控制台仅做只读展示与探测。</li>
       </ul>
     </section>
@@ -350,7 +353,7 @@
       <h2>多链注册表 <span class="hint">/api/v1/chains · 只读 RPC</span></h2>
       <div class="row">
         <button type="button" class="action" data-action="probe-all-chains">全部探测</button>
-        <span class="muted">对已配置链执行只读 chainId / 区块高度 / 示例余额探测</span>
+        <span class="muted">链与池探测会调用外部 RPC，可能消耗配额。仅在已核准预算内使用。</span>
       </div>
       <div class="table-wrap"><table id="chains-table" aria-label="多链注册表"></table></div>
       <div class="grid g4" id="chain-probes" style="margin-top:12px"></div>
@@ -366,14 +369,14 @@
       <button class="action" type="button" data-action="refresh-system">重新检查</button>
     </section>
     <section class="card"><h2>后端功能与页面映射</h2>
-      <p id="system-version"></p><p id="reader-metrics" role="status"></p><p class="muted">只读查询与授权操作分开标注。按钮仅导航到功能页面，不会调用操作接口。</p>
+      <p id="system-version"></p><p id="reader-metrics" role="status"></p><p class="muted">表中按钮仅导航至对应页面。RPC 探测须手动触发，可能消耗配额。</p>
       <a href="/docs" target="_blank" rel="noopener">查看 API 文档</a>
       <div class="table-wrap"><table id="capabilities-table" aria-label="后端能力映射"></table></div>
     </section>
   </div>
 </main>
 
-<dialog id="record-dialog" aria-labelledby="detail-title"><div class="row"><h2 id="detail-title">记录详情</h2><button type="button" class="action" data-action="close-detail">关闭</button></div><pre class="raw" id="detail-document"></pre></dialog>
+<dialog id="record-dialog" aria-labelledby="detail-title"><div class="row"><h2 id="detail-title">记录详情</h2><button type="button" class="action" data-action="close-detail">关闭</button></div><pre class="raw" id="detail-document" aria-live="polite"></pre></dialog>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 

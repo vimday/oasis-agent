@@ -6,6 +6,7 @@ import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import { IERC1271 } from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import { LowLevelCall } from "@openzeppelin/contracts/utils/LowLevelCall.sol";
 
 /// @notice Minimal Uniswap V3 / Aerodrome Slipstream state interface for slot0 prechecks.
 /// @dev Declaring only the leading `sqrtPriceX96` word decodes cleanly on both 7-word
@@ -422,11 +423,11 @@ contract OasisIntentVault is Ownable2Step, IERC1271, IReactorCallback {
         if (available < amount) revert InsufficientNativeBalance(available, amount);
         address target = recipient == TREASURY ? TREASURY : REVENUE_SINK;
         emit NativeSwept(target, amount, msg.sender);
-        // `nonReentrant` locks `_lockState = _LOCKED` prior to transfer, and `target` is restricted
-        // to immutable `TREASURY` or `REVENUE_SINK`.
-        // forge-lint: disable-next-line(reentrancy-eth)
-        (bool ok,) = payable(target).call{ value: amount }("");
-        if (!ok) revert NativeTransferFailed(target, amount);
+        // Both immutable destinations may be EOAs or contracts. Send only ETH under the lock.
+        // Ignore recipient-controlled return data and preserve the vault's error on failure.
+        if (!LowLevelCall.callNoReturn(target, amount, "")) {
+            revert NativeTransferFailed(target, amount);
+        }
     }
 
     /// @notice Compute the domain-separated digest expected from `quoteSigner`.
@@ -557,10 +558,7 @@ contract OasisIntentVault is Ownable2Step, IERC1271, IReactorCallback {
         _activeReactor = plan.reactor;
         _pendingStepsHash = keccak256(abi.encode(plan.steps));
 
-        (bool ok, bytes memory ret) = plan.reactor.call(reactorCalldata);
-        if (!ok) {
-            _revertWithData(ret, ReactorCallFailed.selector);
-        }
+        _callReactor(IReactor(plan.reactor), reactorCalldata);
         if (_activeReactor != address(0)) {
             revert ReactorCallbackNotInvoked();
         }
@@ -582,6 +580,49 @@ contract OasisIntentVault is Ownable2Step, IERC1271, IReactorCallback {
         return (true, netProfit);
     }
 
+    function _callReactor(IReactor reactor, bytes calldata data) private {
+        if (address(reactor).code.length == 0) revert ReactorCallbackNotInvoked();
+        if (bytes4(data[:4]) == IReactor.executeWithCallback.selector) {
+            (SignedOrder memory order, bytes memory callback) =
+                abi.decode(data[4:], (SignedOrder, bytes));
+            _validateReactorCall(
+                data, abi.encodeCall(IReactor.executeWithCallback, (order, callback)), callback
+            );
+            try reactor.executeWithCallback(order, callback) { }
+            catch (bytes memory reason) {
+                _revertReactor(reason);
+            }
+        } else {
+            (SignedOrder[] memory orders, bytes memory callback) =
+                abi.decode(data[4:], (SignedOrder[], bytes));
+            if (orders.length == 0) revert InvalidReactorCalldata();
+            _validateReactorCall(
+                data,
+                abi.encodeCall(IReactor.executeBatchWithCallback, (orders, callback)),
+                callback
+            );
+            try reactor.executeBatchWithCallback(orders, callback) { }
+            catch (bytes memory reason) {
+                _revertReactor(reason);
+            }
+        }
+    }
+
+    function _validateReactorCall(
+        bytes calldata data,
+        bytes memory canonical,
+        bytes memory callback
+    ) private view {
+        // Decoding alone accepts alternate offsets, nonzero padding and trailing bytes.
+        if (keccak256(data) != keccak256(canonical)) revert InvalidReactorCalldata();
+        if (keccak256(callback) != _pendingStepsHash) revert InvalidCallbackData();
+    }
+
+    function _revertReactor(bytes memory reason) private pure {
+        if (reason.length == 0) revert ReactorCallFailed();
+        LowLevelCall.bubbleRevert(reason);
+    }
+
     function _validateFillPlan(ReactorFillPlan calldata plan, bytes calldata reactorCalldata)
         private
         view
@@ -598,20 +639,20 @@ contract OasisIntentVault is Ownable2Step, IERC1271, IReactorCallback {
             revert InvalidReactorSelector(reactorSelector);
         }
 
-        if (plan.precheck.pool != address(0)) {
-            if (!allowedPools[plan.precheck.pool]) revert UnapprovedPool(plan.precheck.pool);
-            if (plan.precheck.minSqrtPriceX96 > plan.precheck.maxSqrtPriceX96) {
-                revert InvalidPrecheckBounds(
-                    plan.precheck.minSqrtPriceX96, plan.precheck.maxSqrtPriceX96
-                );
-            }
-        }
-
+        _validatePrecheck(plan.precheck);
         uint256 stepCount = plan.steps.length;
         if (stepCount > _MAX_SWAP_STEPS) revert InvalidStepCount(stepCount);
         if (stepCount >= 1) _validateSwapStep(plan.steps[0]);
         if (stepCount >= 2) _validateSwapStep(plan.steps[1]);
         if (stepCount == 3) _validateSwapStep(plan.steps[2]);
+    }
+
+    function _validatePrecheck(PrecheckSqrtPrice calldata precheck) private view {
+        if (precheck.pool == address(0)) return;
+        if (!allowedPools[precheck.pool]) revert UnapprovedPool(precheck.pool);
+        if (precheck.minSqrtPriceX96 > precheck.maxSqrtPriceX96) {
+            revert InvalidPrecheckBounds(precheck.minSqrtPriceX96, precheck.maxSqrtPriceX96);
+        }
     }
 
     function _validateSwapStep(SwapStep calldata step) private view {
@@ -670,7 +711,7 @@ contract OasisIntentVault is Ownable2Step, IERC1271, IReactorCallback {
         // slither-disable-end reentrancy-balance
     }
 
-    struct _OutputAccumulator {
+    struct OutputAccumulator {
         address[_MAX_OUTPUT_TOKENS] tokens;
         uint256[_MAX_OUTPUT_TOKENS] totals;
         uint256 count;
@@ -678,36 +719,40 @@ contract OasisIntentVault is Ownable2Step, IERC1271, IReactorCallback {
         uint256 overflowCount;
     }
 
-    function _approveReactorOutputs(address reactor, ResolvedOrder[] calldata resolvedOrders)
+    function _collectOutputs(ResolvedOrder[] calldata resolvedOrders)
         private
+        pure
+        returns (OutputAccumulator memory)
     {
-        _OutputAccumulator memory acc = _OutputAccumulator({
+        OutputAccumulator memory acc = OutputAccumulator({
             tokens: [address(0), address(0), address(0), address(0)],
             totals: [uint256(0), uint256(0), uint256(0), uint256(0)],
             count: 0,
             hasZeroAddress: false,
             overflowCount: 0
         });
-        uint256 orderCount = resolvedOrders.length;
-        for (uint256 i = 0; i < orderCount; ++i) {
+        for (uint256 i; i < resolvedOrders.length; ++i) {
             OutputToken[] calldata outputs = resolvedOrders[i].outputs;
-            uint256 outLen = outputs.length;
-            for (uint256 j = 0; j < outLen; ++j) {
+            for (uint256 j; j < outputs.length; ++j) {
                 OutputToken calldata output = outputs[j];
                 if (output.token == address(0) || output.recipient == address(0)) {
                     acc.hasZeroAddress = true;
-                    break;
+                    return acc;
                 }
                 if (output.amount == 0) continue;
                 _accumulateOutputToken(acc, output.token, output.amount);
-                if (acc.overflowCount > 0) break;
+                if (acc.overflowCount > 0) return acc;
             }
-            if (acc.hasZeroAddress || acc.overflowCount > 0) break;
         }
+        return acc;
+    }
 
+    function _approveReactorOutputs(address reactor, ResolvedOrder[] calldata resolvedOrders)
+        private
+    {
+        OutputAccumulator memory acc = _collectOutputs(resolvedOrders);
         if (acc.hasZeroAddress) revert ZeroAddress();
         if (acc.overflowCount > 0) revert TooManyOutputTokens(acc.overflowCount);
-        if (acc.count == 0) return;
         if (acc.count >= 1) {
             _pendingOutputToken0 = acc.tokens[0];
             IERC20(acc.tokens[0]).forceApprove(reactor, acc.totals[0]);
@@ -726,26 +771,16 @@ contract OasisIntentVault is Ownable2Step, IERC1271, IReactorCallback {
         }
     }
 
-    function _accumulateOutputToken(_OutputAccumulator memory acc, address token, uint256 amount)
+    function _accumulateOutputToken(OutputAccumulator memory acc, address token, uint256 amount)
         private
         pure
     {
         uint256 count = acc.count;
-        if (count >= 1 && acc.tokens[0] == token) {
-            acc.totals[0] += amount;
-            return;
-        }
-        if (count >= 2 && acc.tokens[1] == token) {
-            acc.totals[1] += amount;
-            return;
-        }
-        if (count >= 3 && acc.tokens[2] == token) {
-            acc.totals[2] += amount;
-            return;
-        }
-        if (count == 4 && acc.tokens[3] == token) {
-            acc.totals[3] += amount;
-            return;
+        for (uint256 i; i < count; ++i) {
+            if (acc.tokens[i] == token) {
+                acc.totals[i] += amount;
+                return;
+            }
         }
         if (count >= _MAX_OUTPUT_TOKENS) {
             acc.overflowCount = count + 1;
@@ -770,18 +805,6 @@ contract OasisIntentVault is Ownable2Step, IERC1271, IReactorCallback {
     function _clearSinglePendingApproval(address token, address reactor) private {
         if (token != address(0) && IERC20(token).allowance(address(this), reactor) > 0) {
             IERC20(token).forceApprove(reactor, 0);
-        }
-    }
-
-    function _revertWithData(bytes memory ret, bytes4 fallbackSelector) private pure {
-        if (ret.length > 0) {
-            assembly ("memory-safe") {
-                revert(add(ret, 32), mload(ret))
-            }
-        }
-        assembly ("memory-safe") {
-            mstore(0x00, fallbackSelector)
-            revert(0x00, 0x04)
         }
     }
 

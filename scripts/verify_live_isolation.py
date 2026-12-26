@@ -6,10 +6,10 @@ then removes only those generated resources. Never starts a trading service.
 
 import argparse
 import json
-import subprocess
 import uuid
 from pathlib import Path
 
+from oasis_agent import commands
 from oasis_agent.models.common import canonical_json, sha256_hex
 
 BASE_IMAGE = (
@@ -90,7 +90,7 @@ def inspect_image(image: str, *, env: dict[str, str] | None = None) -> dict:
 def inspect_base(*, env: dict[str, str] | None = None) -> dict:
     try:
         base = inspect_image(BASE_IMAGE, env=env)
-    except subprocess.CalledProcessError:
+    except commands.Failed:
         # Some local stores list tags/digests but resolve only image IDs. The
         # tag is a locator only: the inspected object's RepoDigests must still
         # contain the exact pinned digest. Never pull or accept a tag alone.
@@ -114,12 +114,11 @@ def inspect_base(*, env: dict[str, str] | None = None) -> dict:
 
 
 def docker(*args: str, env: dict[str, str] | None = None) -> str:
-    result = subprocess.run(  # nosec B603 B607 - fixed Docker CLI; no shell or credentials
-        ["docker", *args], env=env, check=True, capture_output=True, text=True, timeout=60
-    )
+    result = commands.run(["docker", *args], env=env, check=True, text=True, timeout=60)
     return result.stdout.strip()
 
 
+SERVICE_TMPFS = "--tmpfs=/tmp:rw,noexec,nosuid,size=16m,mode=1777"
 COMMON = [
     "--rm",
     "--network=none",
@@ -129,25 +128,29 @@ COMMON = [
     "--pids-limit=128",
     "--memory=512m",
     "--user=10001:10001",
-    "--tmpfs=/tmp:rw,noexec,nosuid,size=16m,mode=1777",
+    SERVICE_TMPFS,
 ]
 
 CHECK = """
 import json, os
 from pathlib import Path
-assert os.getuid() == 10001
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+require(os.getuid() == 10001, 'unexpected uid')
 status=Path('/proc/self/status').read_text()
-assert 'CapEff:\\t0000000000000000' in status and 'NoNewPrivs:\\t1' in status
+require('CapEff:\\t0000000000000000' in status and 'NoNewPrivs:\\t1' in status,
+        'unsafe capabilities')
 for forbidden in ['/app/.env','/var/run/docker.sock','/authority-state','/strategy-state']:
-    assert not Path(forbidden).exists(), forbidden
+    require(not Path(forbidden).exists(), forbidden)
 try:
     Path('/app/forbidden-write').write_text('x')
 except OSError:
     pass
 else:
     raise AssertionError('root filesystem is writable')
-assert Path('/state').stat().st_mode & 0o777 == 0o700
-assert Path('/run/oasis').stat().st_mode & 0o777 == 0o700
+require(Path('/state').stat().st_mode & 0o777 == 0o700, 'unsafe state mode')
+require(Path('/run/oasis').stat().st_mode & 0o777 == 0o700, 'unsafe socket mode')
 """
 
 
@@ -198,24 +201,25 @@ Path('/authority/private-journal-marker').write_text('authority-only')
         authority = (
             CHECK
             + """
-assert Path('/secrets/canary.key').read_text() == 'SYNTHETIC_MARKER_NOT_A_SIGNING_KEY'
-assert Path('/secrets/canary.key').stat().st_mode & 0o777 == 0o600
-assert Path('/secrets/canary.key').stat().st_uid == 10001
+require(Path('/secrets/canary.key').read_text() == 'SYNTHETIC_MARKER_NOT_A_SIGNING_KEY',
+        'unexpected key marker')
+require(Path('/secrets/canary.key').stat().st_mode & 0o777 == 0o600, 'unsafe key mode')
+require(Path('/secrets/canary.key').stat().st_uid == 10001, 'unexpected key owner')
 try:
     Path('/secrets/canary.key').write_text('forbidden')
 except OSError:
     pass
 else:
     raise AssertionError('secret volume is writable')
-assert Path('/state/private-journal-marker').exists()
+require(Path('/state/private-journal-marker').exists(), 'missing authority marker')
 print('authority-confined')
 """
         )
         strategy = (
             CHECK
             + """
-assert not Path('/secrets').exists()
-assert not Path('/state/private-journal-marker').exists()
+require(not Path('/secrets').exists(), 'strategy sees secrets')
+require(not Path('/state/private-journal-marker').exists(), 'strategy sees authority journal')
 print('strategy-confined')
 """
         )

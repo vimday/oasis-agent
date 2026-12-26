@@ -46,7 +46,8 @@ class CapitalObservation:
 
     @property
     def day(self) -> str:
-        assert self.block.timestamp is not None
+        if self.block.timestamp is None:
+            raise ValueError("timestamped valuation block required")
         return (
             datetime.fromtimestamp(self.block.timestamp, UTC)
             .astimezone(_DAY_ZONE)
@@ -150,7 +151,8 @@ class CapitalJournal:
             last = previous[-1]
             if item.block.number <= last.block.number or item.day < last.day:
                 raise ValueError("capital block/day regressed or reorged")
-            assert item.block.timestamp is not None and last.block.timestamp is not None
+            if item.block.timestamp is None or last.block.timestamp is None:
+                raise ValueError("capital history requires timestamped blocks")
             if item.block.timestamp < last.block.timestamp:
                 raise ValueError("capital timestamp regressed")
             delta = item.cumulative_loss_usd_micros - last.cumulative_loss_usd_micros

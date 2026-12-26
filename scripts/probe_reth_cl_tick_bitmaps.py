@@ -576,7 +576,8 @@ def _run_rust_parity(
                 request if len(chunk) == len(sizes) else {**request, "probe_sizes_reth_wei": chunk}
             )
             if use_batched:
-                assert isinstance(kernel, _BatchedClSplitKernel)
+                if not isinstance(kernel, _BatchedClSplitKernel):
+                    raise ValueError("batched split kernel missing")
                 response = kernel.optimize_cl_split_ladder(chunk_req)
             else:
                 response = kernel.optimize_cl_split(chunk_req)

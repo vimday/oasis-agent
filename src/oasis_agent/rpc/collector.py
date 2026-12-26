@@ -24,8 +24,8 @@ def _validate_blocks(blocks: tuple[BlockSnapshot, ...]) -> None:
             raise ValueError("block range must be contiguous")
         if current.parent_hash != previous.ref.block_hash:
             raise ValueError("block range parent hash mismatch")
-        assert current.ref.timestamp is not None
-        assert previous.ref.timestamp is not None
+        if current.ref.timestamp is None or previous.ref.timestamp is None:
+            raise ValueError("block range requires timestamped snapshots")
         if current.ref.timestamp < previous.ref.timestamp:
             raise ValueError("block range timestamps must be nondecreasing")
         previous = current

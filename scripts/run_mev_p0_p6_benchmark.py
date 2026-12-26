@@ -9,7 +9,6 @@ import argparse
 import hashlib
 import json
 import socket
-import subprocess
 import time
 from collections.abc import Sequence
 from dataclasses import replace
@@ -22,6 +21,7 @@ from eth_hash.auto import keccak
 from web3 import Web3
 from web3.types import TxReceipt
 
+from oasis_agent import commands
 from oasis_agent.execution.atomic_bundle import PrecheckGuardSpec, SwapLegSpec
 from oasis_agent.execution.batch_bundle import (
     BATCH_EXECUTED_TOPIC0,
@@ -497,7 +497,7 @@ def _call_fn(w3: Web3, account: Any, contract_fn: Any, gas: int = 1_500_000) -> 
 def _run_anvil_e2e() -> dict[str, Any]:
     port = _find_free_port()
     rpc_url = f"http://127.0.0.1:{port}"
-    proc = subprocess.Popen(
+    proc = commands.Child(
         [
             "anvil",
             "--host",
@@ -512,16 +512,13 @@ def _run_anvil_e2e() -> dict[str, Any]:
             str(BASE_CHAIN_ID),
             "--silent",
         ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
     )
     try:
         w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 5}))
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-                raise RuntimeError(f"anvil exited early: {stderr}")
+                raise RuntimeError(f"anvil exited early ({proc.returncode})")
             if w3.is_connected():
                 break
             time.sleep(0.05)
@@ -659,7 +656,8 @@ def _run_anvil_e2e() -> dict[str, Any]:
             validity=BaseValidityPredicate(block_number_max=block_num + 20),
         )
         cd1, cd1_sha = encode_execute_batch_calldata(intent_fast)
-        assert cd1[:4] == EXECUTE_BATCH_SELECTOR
+        if cd1[:4] != EXECUTE_BATCH_SELECTOR:
+            raise ValueError("unexpected batch execution selector")
         bal_before_1 = int(token_a.functions.balanceOf(executor.address).call())
         rcpt1 = _send_signed_tx(
             w3, operator, {"to": executor.address, "data": cd1, "gas": 1_000_000}
@@ -832,13 +830,7 @@ def _run_anvil_e2e() -> dict[str, Any]:
             ),
         }
     finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+        proc.close()
 
 
 def _extract_batch_executed(receipt: TxReceipt, executor_address: str) -> dict[str, int]:

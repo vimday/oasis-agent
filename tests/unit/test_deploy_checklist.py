@@ -1,5 +1,4 @@
 import json
-import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
@@ -8,6 +7,7 @@ from unittest.mock import patch
 
 from eth_abi.abi import encode
 
+from oasis_agent import commands
 from oasis_agent.deploy.checklist import (
     EXPECTED_HOOK_PERMISSION_BITS,
     REQUIRED_DEPLOY_CHECKS,
@@ -339,9 +339,9 @@ class IdentityConfigTests(unittest.TestCase):
 
     def test_rpc_transport_error_redacts_endpoint(self) -> None:
         endpoint = "https://provider.example/v2/sensitive-api-key"
-        error = subprocess.CalledProcessError(22, ["curl", endpoint])
+        error = commands.Failed(22)
         with (
-            patch("scripts.run_deploy_checklist.subprocess.run", side_effect=error),
+            patch("scripts.run_deploy_checklist.commands.run", side_effect=error),
             self.assertRaisesRegex(OSError, "RPC HTTPS request failed") as caught,
         ):
             PublicPoster(endpoint).post(b"{}")

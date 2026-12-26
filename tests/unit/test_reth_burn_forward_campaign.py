@@ -68,7 +68,7 @@ def _burn_log(block: int) -> dict[str, Any]:
 class ChainNode:
     """Synthetic chain with a movable head; one burn every ``BURN_EVERY`` blocks."""
 
-    def __init__(self, head: int, fail: dict[int, Any] | None = None) -> None:
+    def __init__(self, head: int, fail: dict[int, tuple[int, bytes]] | None = None) -> None:
         self.head, self.fail = head, fail or {}
         self.calls: list[str] = []
 

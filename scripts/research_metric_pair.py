@@ -10,13 +10,18 @@ from typing import Any
 
 from oasis_agent.arbitrage import metric_builder, metric_pair, titan_state
 from oasis_agent.arbitrage.cycle_evidence import read_bounded
+from oasis_agent.evidence.public_rpc_plan import SOURCES, PublicScope
+from oasis_agent.evidence.rpc_validation import strict_list, strict_object
 from oasis_agent.evidence.state_trie import account_proof, prague_header
 from oasis_agent.models.common import sha256_hex
 
 from . import capture_public_rpc as rpc
+from .research_metric import publish
 
 
-def prepare(args, cutoff: str) -> tuple[metric_pair.PairedCalls, bytes, dict[str, Any]]:
+def prepare(
+    args: argparse.Namespace, cutoff: str
+) -> tuple[metric_pair.PairedCalls, bytes, dict[str, Any]]:
     design, raw = rpc.load(args.design, metric_pair.Design)
 
     def capture(name: str, kind: str) -> list[dict[str, Any]]:
@@ -27,7 +32,8 @@ def prepare(args, cutoff: str) -> tuple[metric_pair.PairedCalls, bytes, dict[str
             or result["plan_kind"] != kind
         ):
             raise ValueError("pair_capture_binding:" + name)
-        return result["exports"]["records"]
+        records = strict_list(result["exports"]["records"], "pair records")
+        return [strict_object(row, "pair record") for row in records]
 
     parent_rows = capture("parent", "pinned_reads")
     target_rows = capture("target", "head_observation")
@@ -78,7 +84,8 @@ def prepare(args, cutoff: str) -> tuple[metric_pair.PairedCalls, bytes, dict[str
         primary[1],
         read_bounded(args.artifact, 4 * 1024 * 1024),
         cutoff,
-        rpc.SOURCES[design.source][1],
+        SOURCES[design.source][1],
+        offline_replay=args.command == "replay",
     )
     return (
         calls,
@@ -96,7 +103,9 @@ def prepare(args, cutoff: str) -> tuple[metric_pair.PairedCalls, bytes, dict[str
     )
 
 
-def review(calls, raw, context, directory: Path) -> dict[str, Any]:
+def review(
+    calls: metric_pair.PairedCalls, raw: bytes, context: dict[str, Any], directory: Path
+) -> dict[str, Any]:
     capture = rpc.replay_loaded(directory, calls, raw)
     arms = []
     for row in capture["exports"]["records"]:
@@ -163,7 +172,7 @@ def main() -> int:
     try:
         run = args.root / "paired"
         scope, _ = rpc.load(
-            (run if args.command == "replay" else args.root) / "scope.json", rpc.PublicScope
+            (run if args.command == "replay" else args.root) / "scope.json", PublicScope
         )
         calls, raw, context = prepare(args, scope.expires_utc)
         if args.command == "capture":
@@ -175,7 +184,7 @@ def main() -> int:
                 raise ValueError("pair_exact_scope_required")
             return rpc.capture_loaded(args.root, calls, raw, "paired")
         result = review(calls, raw, context, run)
-        rpc.publish(args.output, result)
+        publish(args.output, result)
         print(result["status"])
         return 0 if result["status"] == "complete" else 3
     except ValueError, TypeError, KeyError, IndexError, OSError, DatabaseError:

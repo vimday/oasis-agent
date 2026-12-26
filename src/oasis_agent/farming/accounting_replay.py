@@ -199,8 +199,8 @@ def replay_position_accounting(
     for item in valued_entries:
         amount0 = item.entry.owner_amount0
         amount1 = item.entry.owner_amount1
-        assert amount0 is not None
-        assert amount1 is not None
+        if amount0 is None or amount1 is None:
+            raise ValueError("accounting replay requires resolved settlement amounts")
         quote_value = value_in_currency1(amount0, amount1, item.valuation.price_x192)
         cumulative += quote_value
         flows.append(

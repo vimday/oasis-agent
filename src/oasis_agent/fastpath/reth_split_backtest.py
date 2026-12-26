@@ -8,8 +8,8 @@ compares, burn by burn:
 1. ``single_tick``: the gas-aware cross-venue split router restricted to each venue's active
    tick (the pre-bitmap baseline, ``tick_deltas_by_venue=None``).
 2. ``bitmap_multitick``: the same router over the exact ``tickBitmap``-discovered initialized
-   tick deltas (1-leg / 2-leg / 3-leg splits, extra legs charged
-   ``incremental_leg_gas * base_fee_wei`` each).
+   tick deltas. Both ladders rank every candidate by swap input plus total atomic gas,
+   including Ekubo single-venue and calibrated three-leg costs.
 3. ``light_inventory``: burning pre-held rETH (only when ``reth_wei <= inventory_cap_reth_wei``
    and the frozen DEX basis spread is within ``max_basis_stress_bps``), charged
    ``inventory_1d_gas * base_fee_wei`` plus the replacement DEX cost of the burned rETH.
@@ -61,20 +61,28 @@ from oasis_agent.fastpath.burn_competition import (
     BurnerClass,
     assign_base_fee_band,
     compute_panel_sha256,
+    load_burn_panel,
 )
 from oasis_agent.fastpath.cl_depth_quote import (
+    DEFAULT_VENUE_ORIENTATIONS,
     UNIV4_PROTOCOL_FEE_MASK,
     parse_optional_univ4_protocol_fee,
     resolve_univ4_pool_swap_fee_pips,
 )
 from oasis_agent.fastpath.cl_multitick_router import (
     DEFAULT_MAX_LEGS,
+    UINT256_MAX,
+    MultiVenueSplitPlan,
+    SplitRouteGas,
     TickLiquidityDelta,
+    VenueSplitLeg,
     build_multivenue_split_ladder,
 )
+from oasis_agent.fastpath.cl_tick_probe import CANONICAL_RETH_VENUES
+from oasis_agent.fastpath.ekubo_math import EKUBO_ETH_RETH_FEE_U64
 from oasis_agent.models.common import canonical_json, sha256_hex
 
-REPORT_SCHEMA: Final[str] = "oasis.reth-burn-split-backtest.v1"
+REPORT_SCHEMA: Final[str] = "oasis.reth-burn-split-backtest.v2"
 PROBE_SCHEMA: Final[str] = "oasis.reth-cl-tick-bitmap-probe.v1"
 
 WAD: Final[int] = 10**18
@@ -156,8 +164,10 @@ _POOL_INT_STR_KEYS: Final[frozenset[str]] = frozenset(
 )
 _POOL_STRICT_INT_KEYS: Final[frozenset[str]] = frozenset({"tick", "tick_spacing", "fee_pips"})
 _POOL_STR_KEYS: Final[frozenset[str]] = frozenset({"venue", "orientation", "pool_id", "protocol"})
-_VALID_PROTOCOLS: Final[frozenset[str]] = frozenset({"ekubo", "univ4", "univ3"})
-_VALID_ORIENTATIONS: Final[frozenset[str]] = frozenset({"eth_reth", "reth_weth"})
+_PROBE_IDENTITIES: Final = {
+    venue: (protocol, target, pool_id, spacing)
+    for venue, protocol, target, pool_id, spacing in CANONICAL_RETH_VENUES
+}
 _DECIMAL_RE: Final[re.Pattern[str]] = re.compile(r"0|[1-9][0-9]*")
 _SIGNED_DECIMAL_RE: Final[re.Pattern[str]] = re.compile(r"0|-?[1-9][0-9]*")
 _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
@@ -326,7 +336,7 @@ def _require_mapping(value: object, name: str) -> Mapping[str, Any]:
 
 
 def _require_false_flag(doc: Mapping[str, Any], key: str, name: str) -> None:
-    if key in doc and doc[key] is not False:
+    if doc.get(key) is not False:
         raise ValueError(f"{name}.{key} must be false")
 
 
@@ -365,87 +375,61 @@ def parse_burn_panel(panel: Mapping[str, Any], *, verify_panel_sha256: bool = Tr
     """Validate an ``oasis.reth-burn-panel.v1`` mapping and extract replayable burns."""
     doc = _require_mapping(panel, "panel")
     _assert_no_floats(doc, "panel")
-    if doc.get("schema") != BURN_PANEL_SCHEMA:
-        raise ValueError(f"panel.schema must be {BURN_PANEL_SCHEMA!r}")
-    if doc.get("chain_id") != MAINNET_CHAIN_ID or type(doc.get("chain_id")) is not int:
-        raise ValueError("panel.chain_id must be Ethereum Mainnet (1)")
-    _require_false_flag(doc, "execution_eligible", "panel")
-    _require_false_flag(doc, "release_permitted", "panel")
-    raw_burns = doc.get("burns")
-    if not isinstance(raw_burns, list):
-        raise TypeError("panel.burns must be a list")
+    if type(verify_panel_sha256) is not bool:
+        raise TypeError("verify_panel_sha256 must be a bool")
+    if doc.get("fault") is not None:
+        raise ValueError("panel carries a fault; refusing a partial replay")
     declared = doc.get("panel_sha256")
     if declared is not None and (
         not isinstance(declared, str) or _SHA256_RE.fullmatch(declared) is None
     ):
         raise ValueError("panel.panel_sha256 must be a lowercase 64-hex digest")
-    panel_verified = False
-    if declared is not None and verify_panel_sha256:
-        if compute_panel_sha256(doc) != declared:
-            raise ValueError("panel.panel_sha256 does not match canonical panel content")
-        panel_verified = True
-    from_block = doc.get("from_block")
-    to_block = doc.get("to_block")
-    if from_block is not None:
-        _strict_int(from_block, "panel.from_block", low=0)
-    if to_block is not None:
-        _strict_int(to_block, "panel.to_block", low=0)
-
+    # Keep the opt-out for in-memory fixtures. Never change the original or claim verification.
+    validated = load_burn_panel(
+        doc if verify_panel_sha256 else {**doc, "panel_sha256": compute_panel_sha256(doc)}
+    )
     burns: list[ObservedBurn] = []
-    seen: set[tuple[str, int]] = set()
     missing_base_fee = 0
     nonpositive = 0
-    for idx, item in enumerate(raw_burns):
-        name = f"panel.burns[{idx}]"
-        entry = _require_mapping(item, name)
-        block_number = _strict_int(entry.get("block_number"), f"{name}.block_number", low=0)
-        log_index = _strict_int(entry.get("log_index"), f"{name}.log_index", low=0)
-        tx_hash = entry.get("tx_hash")
-        if not isinstance(tx_hash, str) or _HASH32_RE.fullmatch(tx_hash) is None:
-            raise ValueError(f"{name}.tx_hash must be a lowercase 0x-prefixed 32-byte hash")
-        burner = entry.get("burner")
-        if not isinstance(burner, str) or not burner:
-            raise ValueError(f"{name}.burner must be a non-empty string")
-        reth_wei = _decimal_int(entry.get("reth_wei"), f"{name}.reth_wei")
-        eth_wei = _decimal_int(entry.get("eth_wei"), f"{name}.eth_wei")
-        key = (tx_hash, log_index)
-        if key in seen:
-            raise ValueError(f"{name} duplicates burn (tx_hash, log_index) {key}")
-        seen.add(key)
-        if from_block is not None and block_number < from_block:
-            raise ValueError(f"{name}.block_number below panel.from_block")
-        if to_block is not None and block_number > to_block:
-            raise ValueError(f"{name}.block_number above panel.to_block")
-        raw_fee = entry.get("base_fee_wei")
-        if raw_fee is None:
+    seen_logs: set[tuple[int, int]] = set()
+    fees: dict[int, int] = {}
+    for entry in validated.burns:
+        location = (entry.block_number, entry.log_index)
+        if location in seen_logs:
+            raise ValueError("duplicate block/log_index in burn panel")
+        seen_logs.add(location)
+        if entry.base_fee_wei is None:
             missing_base_fee += 1
             continue
-        base_fee_wei = _decimal_int(raw_fee, f"{name}.base_fee_wei")
-        if reth_wei <= 0:
+        if fees.setdefault(entry.block_number, entry.base_fee_wei) != entry.base_fee_wei:
+            raise ValueError("conflicting base_fee_wei within one block")
+        if max(entry.reth_wei, entry.eth_wei, entry.base_fee_wei) > UINT256_MAX:
+            raise ValueError("burn field exceeds uint256")
+        if entry.reth_wei <= 0:
             nonpositive += 1
             continue
         burns.append(
             ObservedBurn(
-                block_number=block_number,
-                log_index=log_index,
-                tx_hash=tx_hash,
-                burner=burner,
-                reth_wei=reth_wei,
-                eth_wei=eth_wei,
-                base_fee_wei=base_fee_wei,
+                block_number=entry.block_number,
+                log_index=entry.log_index,
+                tx_hash=entry.tx_hash,
+                burner=entry.burner,
+                reth_wei=entry.reth_wei,
+                eth_wei=entry.eth_wei,
+                base_fee_wei=entry.base_fee_wei,
             )
         )
     burns.sort(key=lambda b: (b.block_number, b.log_index, b.tx_hash))
     return ParsedPanel(
         burns=tuple(burns),
-        burns_in_panel=len(raw_burns),
+        burns_in_panel=len(validated.burns),
         burns_skipped_missing_base_fee=missing_base_fee,
         burns_skipped_nonpositive_reth=nonpositive,
         declared_panel_sha256=declared,
-        panel_sha256_verified=panel_verified,
+        panel_sha256_verified=verify_panel_sha256,
         canonical_sha256=sha256_hex(canonical_json(doc)),
-        from_block=from_block,
-        to_block=to_block,
+        from_block=validated.from_block,
+        to_block=validated.to_block,
     )
 
 
@@ -562,30 +546,23 @@ def _parse_probe_pool(
 
     venue = str(out["venue"])
     orientation = str(out["orientation"])
-    if orientation not in _VALID_ORIENTATIONS:
-        raise ValueError(f"{name}.orientation must be 'eth_reth' or 'reth_weth'")
-
-    explicit_protocol = out.get("protocol")
-    if explicit_protocol is not None and explicit_protocol not in _VALID_PROTOCOLS:
-        raise ValueError(f"{name}.protocol must be 'ekubo', 'univ4', or 'univ3'")
-    is_ekubo = (
-        "fixed_sqrt_ratio_x128" in out
-        or "fee_u64" in out
-        or "sqrt_ratio_raw" in out
-        or venue.startswith("ekubo")
-    )
-    if is_ekubo:
-        if explicit_protocol in ("univ3", "univ4"):
-            raise ValueError(f"{name}.protocol mismatch for Ekubo pool: {explicit_protocol!r}")
-        resolved_protocol = "ekubo"
-    else:
-        if explicit_protocol == "ekubo":
-            raise ValueError(f"{name}.protocol mismatch for Uniswap pool: 'ekubo'")
-        resolved_protocol = (
-            str(explicit_protocol)
-            if explicit_protocol is not None
-            else ("univ3" if venue.startswith("univ3") else "univ4")
+    if venue not in _PROBE_IDENTITIES:
+        raise ValueError(f"{name} unknown rETH venue identity")
+    resolved_protocol, address, pool_id, spacing = _PROBE_IDENTITIES[venue]
+    if (
+        pool.get("address") != address
+        or out.get("pool_id") != pool_id
+        or out.get("protocol", resolved_protocol) != resolved_protocol
+        or orientation != DEFAULT_VENUE_ORIENTATIONS[venue]
+        or out["tick_spacing"] != spacing
+        or (
+            resolved_protocol == "univ3"
+            and out.get("fee_pips") != int(venue.removeprefix("univ3_"))
         )
+        or (resolved_protocol == "ekubo" and out.get("fee_u64") != EKUBO_ETH_RETH_FEE_U64)
+    ):
+        raise ValueError(f"{name} mismatched rETH venue identity")
+    out["protocol"] = resolved_protocol
 
     protocol_fee = parse_optional_univ4_protocol_fee(
         pool.get("protocol_fee"), f"{name}.protocol_fee"
@@ -641,6 +618,8 @@ def parse_probe_orderbook(
     """Validate an ``oasis.reth-cl-tick-bitmap-probe.v1`` report and freeze its orderbook."""
     doc = _require_mapping(probe, "probe")
     _assert_no_floats(doc, "probe")
+    if type(verify_report_sha256) is not bool:
+        raise TypeError("verify_report_sha256 must be a bool")
     if doc.get("schema") != PROBE_SCHEMA:
         raise ValueError(f"probe.schema must be {PROBE_SCHEMA!r}")
     if doc.get("chain_id") != MAINNET_CHAIN_ID or type(doc.get("chain_id")) is not int:
@@ -665,8 +644,7 @@ def parse_probe_orderbook(
     raw_fee = block.get("base_fee_wei")
     probe_fee = None if raw_fee is None else _decimal_int(raw_fee, "probe.block.base_fee_wei")
     rate = _decimal_int(doc.get("exchange_rate_wad"), "probe.exchange_rate_wad")
-    if rate <= 0:
-        raise ValueError("probe.exchange_rate_wad must be positive")
+    _strict_int(rate, "probe.exchange_rate_wad", low=1, high=UINT256_MAX)
     raw_pools = doc.get("pools")
     if not isinstance(raw_pools, list):
         raise TypeError("probe.pools must be a list")
@@ -738,6 +716,8 @@ class BribeBands:
     levels_by_band: tuple[str, ...]
     trace_sha256: str | None
     traces_used: int
+    trace_tx_hashes: frozenset[str] = frozenset()
+    trace_last_block: int | None = None
 
     def __post_init__(self) -> None:
         count = len(BASE_FEE_BAND_LABELS)
@@ -823,6 +803,8 @@ def calibrate_bribe_bands(
         levels_by_band=tuple(levels),
         trace_sha256=dataset.trace_sha256,
         traces_used=len(dataset.traces),
+        trace_tx_hashes=frozenset(t.tx_hash for t in dataset.traces),
+        trace_last_block=max(t.block_number for t in dataset.traces),
     )
 
 
@@ -830,33 +812,8 @@ def calibrate_bribe_bands(
 
 
 @dataclass(frozen=True, slots=True)
-class RouteLeg:
-    venue: str
-    protocol: str
-    reth_out_wei: int
-    eth_in_wei: int
-    effective_cost_wad: int
-    marginal_gas_wei: int
-    ticks_crossed: int
-
-
-@dataclass(frozen=True, slots=True)
-class RouteOutcome:
-    """Engine-neutral normalized split plan (Python router or Rust kernel)."""
-
-    total_reth_out_wei: int
-    feasible: bool
-    legs: tuple[RouteLeg, ...]
-    total_eth_in_wei: int | None
-    total_extra_gas_wei: int
-    total_all_in_cost_wei: int | None
-    effective_cost_wad: int | None
-    spread_bps: int | None
-    best_single_venue: str | None
-    best_single_all_in_cost_wei: int | None
-    savings_vs_best_single_wei: int
-    is_split: bool
-    reasons: tuple[str, ...]
+class RouteOutcome(MultiVenueSplitPlan):
+    """Reuse the router's accounting invariants for every Python and Rust result."""
 
     def legs_summary(self) -> list[str]:
         return [f"{leg.venue}:{leg.reth_out_wei}" for leg in self.legs]
@@ -881,7 +838,7 @@ def outcome_from_plan_dict(raw: Mapping[str, Any], name: str = "plan") -> RouteO
     raw_legs = plan.get("legs")
     if not isinstance(raw_legs, list):
         raise TypeError(f"{name}.legs must be a list")
-    legs: list[RouteLeg] = []
+    legs: list[VenueSplitLeg] = []
     for idx, raw_leg in enumerate(raw_legs):
         leg = _require_mapping(raw_leg, f"{name}.legs[{idx}]")
         venue = leg.get("venue")
@@ -889,7 +846,7 @@ def outcome_from_plan_dict(raw: Mapping[str, Any], name: str = "plan") -> RouteO
         if not isinstance(venue, str) or not isinstance(protocol, str):
             raise TypeError(f"{name}.legs[{idx}] venue/protocol must be strings")
         legs.append(
-            RouteLeg(
+            VenueSplitLeg(
                 venue=venue,
                 protocol=protocol,
                 reth_out_wei=_required_int(leg.get("reth_out_wei"), "leg.reth_out_wei"),
@@ -929,12 +886,22 @@ def outcome_from_plan_dict(raw: Mapping[str, Any], name: str = "plan") -> RouteO
         is_split=is_split,
         reasons=tuple(reasons),
     )
-    if outcome.feasible and (outcome.total_all_in_cost_wei is None or not outcome.legs):
-        raise ValueError(f"{name} feasible plan lacks legs or all-in cost")
-    if outcome.feasible and sum(leg.reth_out_wei for leg in outcome.legs) != (
-        outcome.total_reth_out_wei
+    if (best_venue is None) != (outcome.best_single_all_in_cost_wei is None):
+        raise ValueError("incomplete single-venue benchmark")
+    if (
+        outcome.feasible
+        and not outcome.is_split
+        and (
+            best_venue != outcome.legs[0].venue
+            or outcome.best_single_all_in_cost_wei != outcome.total_all_in_cost_wei
+        )
     ):
-        raise ValueError(f"{name} legs do not sum to total_reth_out_wei")
+        raise ValueError("single-venue plan must equal its benchmark")
+    if not outcome.feasible and best_venue is not None:
+        raise ValueError("infeasible route has a single-venue benchmark")
+    for cost in (outcome.total_all_in_cost_wei, outcome.best_single_all_in_cost_wei):
+        if cost is not None:
+            _strict_int(cost, "route cost", high=UINT256_MAX)
     return outcome
 
 
@@ -954,12 +921,12 @@ class _RouteEngine:
         self,
         book: FrozenOrderbook,
         *,
-        incremental_leg_gas: int,
+        route_gas: SplitRouteGas,
         max_legs: int,
         perf_counter_ns: Callable[[], int],
     ) -> None:
         self.book = book
-        self.incremental_leg_gas = incremental_leg_gas
+        self.route_gas = route_gas
         self.max_legs = max_legs
         self.perf_counter_ns = perf_counter_ns
         self._pools = [dict(pool) for pool in book.pools]
@@ -981,7 +948,7 @@ class _RouteEngine:
             self.book.exchange_rate_wad,
             base_fee_wei,
             probe_sizes_reth_wei=tuple(sizes),
-            incremental_leg_gas=self.incremental_leg_gas,
+            route_gas=self.route_gas,
             max_legs=self.max_legs,
             tick_deltas_by_venue=deltas,
         )
@@ -1005,7 +972,7 @@ class _RouteEngine:
                 "base_fee_wei": base_fee_wei,
                 "pools": self._pools,
                 "probe_sizes_reth_wei": list(chunk),
-                "incremental_leg_gas": self.incremental_leg_gas,
+                "route_gas": dataclasses.asdict(self.route_gas),
                 "tick_deltas_by_venue": tick_deltas,
             }
             if self.max_legs != DEFAULT_MAX_LEGS:
@@ -1018,14 +985,41 @@ class _RouteEngine:
                 response = kernel.optimize_cl_split(request)
             self.rust_ns += max(0, self.perf_counter_ns() - started)
             self.rust_requests += 1
-            ladder = response.get("ladder") if isinstance(response, Mapping) else None
+            if (
+                response.get("execution_eligible") is not False
+                or response.get("release_permitted") is not False
+                or _required_int(response.get("base_fee_wei"), "base_fee_wei") != base_fee_wei
+                or _required_int(response.get("exchange_rate_wad"), "exchange_rate_wad")
+                != self.book.exchange_rate_wad
+            ):
+                raise ValueError("Rust ladder response disagrees with the request")
+            ladder = response.get("ladder")
             if not isinstance(ladder, list) or len(ladder) != len(chunk):
                 raise ValueError("Rust split kernel returned a malformed ladder")
             self.rust_routes += len(ladder)
-            outcomes.extend(
-                outcome_from_plan_dict(plan, f"rust.{mode}[{offset + idx}]")
-                for idx, plan in enumerate(ladder)
-            )
+            for idx, plan in enumerate(ladder):
+                outcome = outcome_from_plan_dict(plan, f"rust.{mode}[{offset + idx}]")
+                if outcome.feasible:
+                    legs = outcome.legs
+                    if len(legs) > self.max_legs or len({leg.venue for leg in legs}) != len(legs):
+                        raise ValueError("Rust ladder returned too many or duplicated legs")
+                    if (
+                        outcome.best_single_venue is not None
+                        and outcome.best_single_venue not in self.book.venues
+                    ):
+                        raise ValueError("Rust ladder returned a foreign single-venue benchmark")
+                    if any(
+                        leg.venue not in self.book.venues
+                        or leg.protocol != _PROBE_IDENTITIES[leg.venue][0]
+                        for leg in legs
+                    ):
+                        raise ValueError("Rust ladder returned a foreign venue or protocol")
+                    units = self.route_gas.leg_units(len(legs), legs[0].protocol)
+                    if tuple(leg.marginal_gas_wei for leg in legs) != tuple(
+                        u * base_fee_wei for u in units
+                    ):
+                        raise ValueError("Rust ladder returned inconsistent gas charges")
+                outcomes.append(outcome)
         return tuple(outcomes)
 
 
@@ -1047,6 +1041,7 @@ class BurnReplay:
     single_tick_net_wei: int | None
     bitmap_net_wei: int | None
     bitmap_atomic_gas: int | None
+    inventory_basis_bps: int | None
     inventory_eligible: bool
     inventory_net_wei: int | None
     selected_regime: str
@@ -1091,13 +1086,22 @@ class BurnReplay:
             "bribe_wei": str(self.bribe_wei),
             "single_tick_feasible": self.single_tick.feasible,
             "single_tick_legs": len(self.single_tick.legs),
+            "single_tick_eth_in_wei": _opt_str(self.single_tick.total_eth_in_wei),
+            "single_tick_gas_cost_wei": (
+                str(self.single_tick.total_extra_gas_wei) if self.single_tick.feasible else None
+            ),
             "single_tick_all_in_cost_wei": _opt_str(self.single_tick.total_all_in_cost_wei),
             "single_tick_net_wei": _opt_str(self.single_tick_net_wei),
             "bitmap_feasible": self.bitmap.feasible,
             "bitmap_legs": len(self.bitmap.legs),
             "legs_summary": self.bitmap.legs_summary(),
             "bitmap_all_in_cost_wei": _opt_str(self.bitmap.total_all_in_cost_wei),
-            "bitmap_extra_gas_wei": str(self.bitmap.total_extra_gas_wei),
+            "bitmap_eth_in_wei": _opt_str(self.bitmap.total_eth_in_wei),
+            "bitmap_gas_cost_wei": (
+                str(self.bitmap.total_extra_gas_wei) if self.bitmap.feasible else None
+            ),
+            "best_single_all_in_cost_wei": _opt_str(self.bitmap.best_single_all_in_cost_wei),
+            "inventory_basis_bps": self.inventory_basis_bps,
             "bitmap_spread_bps": self.bitmap.spread_bps,
             "bitmap_atomic_gas": self.bitmap_atomic_gas,
             "bitmap_net_wei": _opt_str(self.bitmap_net_wei),
@@ -1125,20 +1129,10 @@ def _regime_for_legs(legs: int) -> str:
 
 @dataclass(frozen=True, slots=True)
 class GasParams:
-    incremental_leg_gas: int
-    single_atomic_gas: int
-    ekubo_atomic_gas: int
+    route_gas: SplitRouteGas
     inventory_1d_gas: int
     inventory_cap_reth_wei: int
     max_basis_stress_bps: int
-    tri_split_3leg_gas: int | None = None
-
-
-def _atomic_base_gas(outcome: RouteOutcome, gas: GasParams) -> int:
-    """Base swap-and-burn gas; extra legs are already charged inside total_extra_gas_wei."""
-    if len(outcome.legs) == 1 and outcome.legs[0].protocol == "ekubo":
-        return gas.ekubo_atomic_gas
-    return gas.single_atomic_gas
 
 
 def replay_burn(
@@ -1152,39 +1146,40 @@ def replay_burn(
 ) -> BurnReplay:
     """Compute single-tick, bitmap multi-tick, and light-inventory nets and pick a regime."""
     fee = burn.base_fee_wei
-    redeem = (burn.reth_wei * exchange_rate_wad) // WAD
+    redeem = _strict_int(
+        (burn.reth_wei * exchange_rate_wad) // WAD, "redeem_eth_wei", low=0, high=UINT256_MAX
+    )
     band = assign_base_fee_band(fee)
     bribe_bps = bands.bps_by_band[band]
     bribe = _ceil_div(redeem * bribe_bps, BPS)
 
     def _atomic_net(outcome: RouteOutcome) -> tuple[int | None, int | None]:
-        if (
-            not outcome.feasible
-            or outcome.total_all_in_cost_wei is None
-            or outcome.total_eth_in_wei is None
-        ):
+        if not outcome.feasible or outcome.total_all_in_cost_wei is None:
             return None, None
-        if len(outcome.legs) >= 3 and gas.tri_split_3leg_gas is not None:
-            return (
-                redeem - outcome.total_eth_in_wei - gas.tri_split_3leg_gas * fee - bribe,
-                gas.tri_split_3leg_gas,
-            )
-        base_gas = _atomic_base_gas(outcome, gas)
-        return redeem - outcome.total_all_in_cost_wei - base_gas * fee - bribe, base_gas
+        units = gas.route_gas.units(len(outcome.legs), outcome.legs[0].protocol)
+        if outcome.total_extra_gas_wei != units * fee:
+            raise ValueError("atomic gas charge disagrees with the ranked route")
+        cost = _strict_int(outcome.total_all_in_cost_wei + bribe, "atomic cost", high=UINT256_MAX)
+        return redeem - cost, units
 
     single_net, _ = _atomic_net(single_tick)
     bitmap_net, bitmap_gas = _atomic_net(bitmap)
 
+    # The inventory stress limit measures the DEX basis. Atomic gas cannot relax it.
+    inventory_basis = None
+    if bitmap.feasible and bitmap.total_eth_in_wei is not None:
+        value = exchange_rate_wad * burn.reth_wei
+        # Ceiling preserves the exact rational comparison against an integer upper bound.
+        inventory_basis = _ceil_div((value - bitmap.total_eth_in_wei * WAD) * BPS, value)
     inventory_eligible = (
         burn.reth_wei <= gas.inventory_cap_reth_wei
-        and bitmap.feasible
-        and bitmap.total_eth_in_wei is not None
-        and bitmap.spread_bps is not None
-        and bitmap.spread_bps <= gas.max_basis_stress_bps
+        and inventory_basis is not None
+        and inventory_basis <= gas.max_basis_stress_bps
     )
     inventory_net: int | None = None
     if inventory_eligible and bitmap.total_eth_in_wei is not None:
-        inventory_net = redeem - bitmap.total_eth_in_wei - gas.inventory_1d_gas * fee - bribe
+        cost = bitmap.total_eth_in_wei + gas.inventory_1d_gas * fee + bribe
+        inventory_net = redeem - _strict_int(cost, "inventory cost", high=UINT256_MAX)
 
     candidates: list[tuple[int, int, str]] = []
     if bitmap_net is not None:
@@ -1213,6 +1208,7 @@ def replay_burn(
         single_tick_net_wei=single_net,
         bitmap_net_wei=bitmap_net,
         bitmap_atomic_gas=bitmap_gas,
+        inventory_basis_bps=inventory_basis,
         inventory_eligible=inventory_eligible,
         inventory_net_wei=inventory_net,
         selected_regime=selected_regime,
@@ -1371,6 +1367,7 @@ def seal_report(fields: Mapping[str, Any]) -> dict[str, Any]:
     report["schema"] = REPORT_SCHEMA
     report["frozen_orderbook_counterfactual"] = True
     report["shadow_only"] = True
+    report["out_of_sample_eligible"] = False
     report["execution_eligible"] = False
     report["release_permitted"] = False
     report["rpc_cost_usd"] = "0"
@@ -1441,7 +1438,7 @@ def _solve_orderbook_routes(
     keys: Sequence[tuple[int, int]],
     sizes_by_fee: Mapping[int, Sequence[int]],
     *,
-    incremental_leg_gas: int,
+    route_gas: SplitRouteGas,
     max_legs: int,
     bridge: ClSplitKernel | None,
     rust_parity_all: bool,
@@ -1449,7 +1446,7 @@ def _solve_orderbook_routes(
 ) -> tuple[dict[tuple[int, int, str], RouteOutcome], str, dict[str, Any]]:
     engine = _RouteEngine(
         book,
-        incremental_leg_gas=incremental_leg_gas,
+        route_gas=route_gas,
         max_legs=max_legs,
         perf_counter_ns=perf_counter_ns,
     )
@@ -1571,16 +1568,22 @@ def run_split_backtest(
         if tri_split_3leg_gas is None
         else _strict_int(tri_split_3leg_gas, "tri_split_3leg_gas", low=0)
     )
+    step = _strict_int(incremental_leg_gas, "incremental_leg_gas", low=0)
+    single = _strict_int(single_atomic_gas, "single_atomic_gas", low=0)
     gas = GasParams(
-        incremental_leg_gas=_strict_int(incremental_leg_gas, "incremental_leg_gas", low=0),
-        single_atomic_gas=_strict_int(single_atomic_gas, "single_atomic_gas", low=0),
-        ekubo_atomic_gas=_strict_int(ekubo_atomic_gas, "ekubo_atomic_gas", low=0),
-        inventory_1d_gas=_strict_int(inventory_1d_gas, "inventory_1d_gas", low=0),
-        inventory_cap_reth_wei=_strict_int(inventory_cap_reth_wei, "inventory_cap", low=0),
+        route_gas=SplitRouteGas(
+            single=single,
+            ekubo_single=_strict_int(ekubo_atomic_gas, "ekubo_atomic_gas", low=0),
+            dual=single + step,
+            tri=single + 2 * step if checked_tri_gas is None else checked_tri_gas,
+        ),
+        inventory_1d_gas=_strict_int(inventory_1d_gas, "inventory_1d_gas", low=0, high=UINT256_MAX),
+        inventory_cap_reth_wei=_strict_int(
+            inventory_cap_reth_wei, "inventory_cap", low=0, high=UINT256_MAX
+        ),
         max_basis_stress_bps=_strict_int(
             max_basis_stress_bps, "max_basis_stress_bps", low=-BPS, high=BPS
         ),
-        tri_split_3leg_gas=checked_tri_gas,
     )
     checked_max_legs = _strict_int(max_legs, "max_legs", low=1, high=DEFAULT_MAX_LEGS)
     if (
@@ -1595,6 +1598,8 @@ def run_split_backtest(
         raise ValueError("rust_parity_all requires a Rust bridge")
 
     parsed = parse_burn_panel(panel, verify_panel_sha256=verify_panel_sha256)
+    if not parsed.burns:
+        raise ValueError("panel has no replayable burns")
     book = parse_probe_orderbook(probe, verify_report_sha256=verify_probe_sha256)
     bands = calibrate_bribe_bands(
         bribe_traces, quantile=bribe_quantile, static_bribe_bps=bribe_share_bps
@@ -1610,7 +1615,7 @@ def run_split_backtest(
         book,
         keys,
         sizes_by_fee,
-        incremental_leg_gas=gas.incremental_leg_gas,
+        route_gas=gas.route_gas,
         max_legs=checked_max_legs,
         bridge=bridge,
         rust_parity_all=rust_parity_all,
@@ -1630,21 +1635,23 @@ def run_split_backtest(
     ]
     totals = _aggregate_totals(replays, parsed)
 
+    legacy_engine: dict[str, Any] | None = None
     protocol_fee_impact: dict[str, Any] | None = None
     if compare_legacy_lp_fee:
         if book.has_active_protocol_fee:
             legacy_book = book.without_protocol_fees()
             legacy_bridge = bridge if primary_engine == "rust" else None
-            legacy_memo, _, _ = _solve_orderbook_routes(
+            legacy_memo, legacy_primary, legacy_rust = _solve_orderbook_routes(
                 legacy_book,
                 keys,
                 sizes_by_fee,
-                incremental_leg_gas=gas.incremental_leg_gas,
+                route_gas=gas.route_gas,
                 max_legs=checked_max_legs,
                 bridge=legacy_bridge,
                 rust_parity_all=rust_parity_all and legacy_bridge is not None,
                 perf_counter_ns=perf_counter_ns,
             )
+            legacy_engine = {"primary": legacy_primary, "rust_kernel": legacy_rust}
             legacy_replays = [
                 replay_burn(
                     burn,
@@ -1664,8 +1671,33 @@ def run_split_backtest(
             book, replays, legacy_replays, totals, legacy_totals
         )
 
+    replay_txs = {burn.tx_hash for burn in parsed.burns}
     fields: dict[str, Any] = {
         "disclaimer": DISCLAIMER,
+        "evaluation_scope": {
+            "purpose": "frozen_route_comparison",
+            "replayed_transactions": len(replay_txs),
+            "burns_at_or_before_probe": sum(
+                burn.block_number <= book.block_number for burn in parsed.burns
+            ),
+            "burns_with_parent_height_probe": sum(
+                burn.block_number == book.block_number + 1 for burn in parsed.burns
+            ),
+            "bribe_trace_last_block": bands.trace_last_block,
+            "bribe_trace_overlapping_transactions": (
+                len(replay_txs & bands.trace_tx_hashes)
+                if bands.trace_last_block is not None
+                else None
+            ),
+            "burns_at_or_before_last_bribe_trace": (
+                sum(burn.block_number <= bands.trace_last_block for burn in parsed.burns)
+                if bands.trace_last_block is not None
+                else None
+            ),
+            "inventory_carry_modeled": False,
+            "replenishment_gas_modeled": False,
+            "raw_rpc_bytes_verified": False,
+        },
         "provenance": {
             "panel_schema": BURN_PANEL_SCHEMA,
             "panel_sha256": parsed.declared_panel_sha256 or parsed.canonical_sha256,
@@ -1694,10 +1726,12 @@ def run_split_backtest(
             "bribe_file_sha256": bribe_file_sha256,
         },
         "parameters": {
-            "incremental_leg_gas": gas.incremental_leg_gas,
-            "single_atomic_gas": gas.single_atomic_gas,
-            "ekubo_atomic_gas": gas.ekubo_atomic_gas,
-            "tri_split_3leg_gas": gas.tri_split_3leg_gas,
+            "incremental_leg_gas": step,
+            "single_atomic_gas": single,
+            "ekubo_atomic_gas": gas.route_gas.ekubo_single,
+            "tri_split_3leg_gas": checked_tri_gas,
+            "route_gas_units": dataclasses.asdict(gas.route_gas),
+            "all_in_cost_basis": "swap_eth_in_wei + route_gas_units * base_fee_wei",
             "inventory_1d_gas": gas.inventory_1d_gas,
             "inventory_cap_reth_wei": str(gas.inventory_cap_reth_wei),
             "max_basis_stress_bps": gas.max_basis_stress_bps,
@@ -1713,6 +1747,7 @@ def run_split_backtest(
             "unique_route_keys": len(keys),
             "unique_base_fees": len(sizes_by_fee),
             "rust_kernel": rust_block,
+            "legacy_lp_fee_only": legacy_engine,
         },
         "totals": totals,
         "by_size_bucket": _aggregate_by_size(replays),

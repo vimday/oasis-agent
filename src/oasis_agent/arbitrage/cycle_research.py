@@ -90,7 +90,8 @@ def _verify_window(
         raise Unavailable("planned_block_hash_mismatch")
     if window.cutoff_utc is not None:
         elapsed = utc(window.cutoff_utc) - EPOCH
-        assert current.ref.timestamp is not None
+        if current.ref.timestamp is None:
+            raise Unavailable("block_timestamp_missing")
         if current.ref.timestamp > elapsed.days * 86_400 + elapsed.seconds:
             raise Unavailable("block_timestamp_after_cutoff")
     if previous is not None and (
@@ -134,7 +135,8 @@ def _evaluate(
     states: dict[str, Reserves],
     issues: dict[str, str],
 ) -> dict[str, Any]:
-    assert reads.block is not None
+    if reads.block is None:
+        raise Unavailable("quote_block_missing")
     identity = [VERSION, config_id, asdict(reads.block), route.names, size]
     point: dict[str, Any] = {
         "id": "cycle-" + sha256_hex(canonical_json(identity)),
@@ -162,11 +164,9 @@ def _evaluate(
         reasons.append({"subject": "costs", "reason": "incremental_cost_unknown"})
     cost_total = sum(amount for amount in cost_values if amount is not None)
     gas = next(cost.raw for cost in plan.costs if cost.kind == "gas")
-    if None in (plan.inventory_raw, plan.gas_reserve_raw, plan.commitments_raw):
+    if plan.inventory_raw is None or plan.gas_reserve_raw is None or plan.commitments_raw is None:
         reasons.append({"subject": "capital", "reason": "funding_or_reservations_unknown"})
     else:
-        assert plan.inventory_raw is not None and plan.gas_reserve_raw is not None
-        assert plan.commitments_raw is not None
         if (
             size + plan.commitments_raw + cost_total + max(0, plan.gas_reserve_raw - (gas or 0))
             > plan.inventory_raw

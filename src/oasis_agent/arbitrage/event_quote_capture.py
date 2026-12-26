@@ -176,7 +176,8 @@ class Capture:
             await self.preflight_elysium(anchor)
             return anchor
         h = anchor.ref.block_hash
-        assert V3.quoter is not None and V4.quoter is not None
+        if V3.quoter is None or V4.quoter is None:
+            raise ValueError("quoter_missing")
         for target, expected in (
             (V3.address, V3.runtime_hash),
             (FACTORY, V3.factory_hash),
@@ -332,7 +333,8 @@ class Capture:
     def on_log(self, raw: object, received: int, *, quote_allowed: bool) -> None:
         log = swap(raw, self.chain, stream=True)
         height = log.block_number
-        assert log.block_hash is not None
+        if log.block_hash is None:
+            raise ValueError("log_block_hash_missing")
         expected = self.heads.get(height)
         if (expected is not None and expected.ref.block_hash != log.block_hash) or (
             self.log_blocks.setdefault(height, log.block_hash) != log.block_hash
@@ -439,7 +441,8 @@ class Capture:
         if quantity(await self.rpc("witness", "eth_chainId", []), 64) != self.chain.chain_id:
             raise ValueError("witness_chain_mismatch")
         if self.chain.quote_enabled and self.chain.chain_id == 8453:
-            assert V3.quoter is not None and self.quoter_hash is not None
+            if V3.quoter is None or self.quoter_hash is None:
+                raise ValueError("quoter_identity_missing")
             await self.check_code("witness", start.ref.block_hash, V3.quoter, self.quoter_hash)
         end = snap(await self.latest("primary"), self.chain)
         low, high = opening.ref.number, end.ref.number

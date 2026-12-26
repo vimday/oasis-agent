@@ -33,7 +33,8 @@ def main() -> int:
             started = time.perf_counter_ns()
             records = db.decision_chain()
             cold_ns = time.perf_counter_ns() - started
-            assert len(records) == args.rows
+            if len(records) != args.rows:
+                raise ValueError("benchmark row count mismatch")
             values = []
             for _ in range(args.samples):
                 started = time.perf_counter_ns()

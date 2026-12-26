@@ -52,11 +52,10 @@ def runtime_hash(value: object) -> str:
 
 
 def observed_gas_oracle_pins(proxy: object, word: object, implementation: object) -> dict[str, str]:
-    implementation_address(word)
-    assert isinstance(word, str)
+    address = implementation_address(word)
     return {
         "gas_oracle_proxy": runtime_hash(proxy),
-        "gas_oracle_implementation": word,
+        "gas_oracle_implementation": "0x" + "0" * 24 + address[2:],
         "gas_oracle_implementation_code": runtime_hash(implementation),
     }
 

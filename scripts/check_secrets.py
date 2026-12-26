@@ -1,9 +1,11 @@
 """Fail CI on new secret candidates; retain only reviewed non-secret fingerprints."""
 
 import json
-import subprocess
 import sys
 from pathlib import Path
+from typing import TypedDict
+
+from oasis_agent import commands
 
 SCAN_PATHS = (
     "src",
@@ -19,8 +21,34 @@ SCAN_PATHS = (
 )
 
 
-def unreviewed_candidates(current: dict, baseline: dict) -> list[tuple[str, int, str]]:
-    if current.get("version") != baseline.get("scanner_version"):
+class Fingerprint(TypedDict):
+    type: str
+    hashed_secret: str
+
+
+class Candidate(Fingerprint):
+    line_number: int
+
+
+class Reviewed(Fingerprint):
+    path: str
+    classification: str
+    reason: str
+
+
+class Scan(TypedDict):
+    version: str
+    results: dict[str, list[Candidate]]
+
+
+class Baseline(TypedDict):
+    scanner_version: str
+    reviewed_nonsecrets: list[Reviewed]
+
+
+def unreviewed_candidates(current: Scan, baseline: Baseline) -> list[tuple[str, int, str]]:
+    version = current.get("version")
+    if not isinstance(version, str) or not version or version != baseline.get("scanner_version"):
         raise ValueError("secret scanner version differs from reviewed baseline")
     approved = set()
     for item in baseline["reviewed_nonsecrets"]:
@@ -37,7 +65,7 @@ def unreviewed_candidates(current: dict, baseline: dict) -> list[tuple[str, int,
 
 def main() -> None:
     root = Path(__file__).resolve().parents[1]
-    output = subprocess.run(
+    output = commands.run(
         [
             sys.executable,
             "-m",
@@ -51,7 +79,6 @@ def main() -> None:
         ],
         cwd=root,
         check=True,
-        capture_output=True,
         timeout=120,
     )
     current = json.loads(output.stdout)

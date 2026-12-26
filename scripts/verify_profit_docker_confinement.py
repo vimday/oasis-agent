@@ -4,13 +4,13 @@ import argparse
 import json
 import os
 import secrets
-import subprocess
 import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
 
+from oasis_agent import commands
 from oasis_agent.live.atomic_authority_socket import (
     PROFIT_AUTHORITY_INFRA_SCHEMA,
     strict_json_loads,
@@ -91,20 +91,18 @@ def _run_docker(
     cwd: Path | None = None,
     timeout: float = 60.0,
     check: bool = True,
-) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(  # nosec B603 - fixed docker CLI argument vector without shell
+) -> commands.Result[str]:
+    proc = commands.run(
         [docker_bin, *args],
         cwd=cwd,
         env=_docker_env(),
-        capture_output=True,
         text=True,
         timeout=timeout,
         check=False,
     )
     if check and proc.returncode != 0:
         verb = args[0] if args else "docker"
-        detail = proc.stderr.strip()[:300] or proc.stdout.strip()[:300]
-        raise RuntimeError(f"docker {verb} failed (exit {proc.returncode}): {detail}")
+        raise RuntimeError(f"docker {verb} failed (exit {proc.returncode})")
     return proc
 
 

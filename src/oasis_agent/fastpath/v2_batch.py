@@ -438,7 +438,8 @@ def _greedy_switch_group(
             )
             break
         entry, updates, legs = winner
-        assert entry.quote is not None
+        if entry.quote is None:
+            raise RuntimeError("executed V2 batch entry has no quote")
         pools.update(updates)
         capital = entry.capital_after
         executed_legs += legs
@@ -561,7 +562,8 @@ def _repeat_route(
             stop, failed_hop = entry.status.value, entry.failure_hop
             rejected_next_input = attempt.amount_in
             break
-        assert entry.quote is not None
+        if entry.quote is None:
+            raise RuntimeError("executed V2 batch entry has no quote")
         capital = entry.capital_after
         pools.update(updates)
         amount_out = entry.quote.amount_out

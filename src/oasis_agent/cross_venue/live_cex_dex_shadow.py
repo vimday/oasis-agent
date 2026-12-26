@@ -41,17 +41,6 @@ COINBASE_BOOK_URL_TEMPLATE: Final[str] = (
 COINBASE_BOOK_LEVEL1_URL_TEMPLATE: Final[str] = (
     "https://api.exchange.coinbase.com/products/{product}/book?level={level}"
 )
-SUPPORTED_PRODUCTS: Final[tuple[str, ...]] = (
-    "ETH-USD",
-    "BTC-USD",
-    "AERO-USD",
-    "VIRTUAL-USD",
-    "VVV-USD",
-    "MORPHO-USD",
-    "DEGEN-USD",
-    "WELL-USD",
-    "CBETH-USD",
-)
 MAX_RESPONSE_BYTES: Final[int] = 1_000_000
 DEFAULT_CEX_TAKER_FEE_BPS: Final[Decimal] = Decimal("3.5")
 DEFAULT_LATENCY_HAIRCUT_BPS: Final[Decimal] = Decimal("1.5")
@@ -91,46 +80,28 @@ class CoinbaseProductSpec:
     token_decimals: int
 
 
+# Product ID, exact Base asset symbol, and ERC-20 decimals are one ordered allowlist.
 _PRODUCT_SPECS: Final[dict[str, CoinbaseProductSpec]] = {
-    "ETH-USD": CoinbaseProductSpec(product_id="ETH-USD", token_symbol="WETH", token_decimals=18),
-    "BTC-USD": CoinbaseProductSpec(product_id="BTC-USD", token_symbol="cbBTC", token_decimals=8),
-    "AERO-USD": CoinbaseProductSpec(product_id="AERO-USD", token_symbol="AERO", token_decimals=18),
-    "VIRTUAL-USD": CoinbaseProductSpec(
-        product_id="VIRTUAL-USD", token_symbol="VIRTUAL", token_decimals=18
-    ),
-    "VVV-USD": CoinbaseProductSpec(product_id="VVV-USD", token_symbol="VVV", token_decimals=18),
-    "MORPHO-USD": CoinbaseProductSpec(
-        product_id="MORPHO-USD", token_symbol="MORPHO", token_decimals=18
-    ),
-    "DEGEN-USD": CoinbaseProductSpec(
-        product_id="DEGEN-USD", token_symbol="DEGEN", token_decimals=18
-    ),
-    "WELL-USD": CoinbaseProductSpec(product_id="WELL-USD", token_symbol="WELL", token_decimals=18),
-    "CBETH-USD": CoinbaseProductSpec(
-        product_id="CBETH-USD", token_symbol="cbETH", token_decimals=18
-    ),
+    product_id: CoinbaseProductSpec(
+        product_id=product_id, token_symbol=symbol, token_decimals=decimals
+    )
+    for product_id, symbol, decimals in (
+        ("ETH-USD", "WETH", 18),
+        ("BTC-USD", "cbBTC", 8),
+        ("AERO-USD", "AERO", 18),
+        ("VIRTUAL-USD", "VIRTUAL", 18),
+        ("VVV-USD", "VVV", 18),
+        ("MORPHO-USD", "MORPHO", 18),
+        ("DEGEN-USD", "DEGEN", 18),
+        ("WELL-USD", "WELL", 18),
+        ("CBETH-USD", "cbETH", 18),
+    )
 }
+SUPPORTED_PRODUCTS: Final[tuple[str, ...]] = tuple(_PRODUCT_SPECS)
 _SYMBOL_ALIASES: Final[dict[str, str]] = {
-    "ETH-USD": "ETH-USD",
-    "ETH": "ETH-USD",
-    "WETH": "ETH-USD",
-    "BTC-USD": "BTC-USD",
-    "BTC": "BTC-USD",
-    "CBBTC": "BTC-USD",
-    "AERO-USD": "AERO-USD",
-    "AERO": "AERO-USD",
-    "VIRTUAL-USD": "VIRTUAL-USD",
-    "VIRTUAL": "VIRTUAL-USD",
-    "VVV-USD": "VVV-USD",
-    "VVV": "VVV-USD",
-    "MORPHO-USD": "MORPHO-USD",
-    "MORPHO": "MORPHO-USD",
-    "DEGEN-USD": "DEGEN-USD",
-    "DEGEN": "DEGEN-USD",
-    "WELL-USD": "WELL-USD",
-    "WELL": "WELL-USD",
-    "CBETH-USD": "CBETH-USD",
-    "CBETH": "CBETH-USD",
+    alias: product_id
+    for product_id, spec in _PRODUCT_SPECS.items()
+    for alias in (product_id, product_id.removesuffix("-USD"), spec.token_symbol.upper())
 }
 
 

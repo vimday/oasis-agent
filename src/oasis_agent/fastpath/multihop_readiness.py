@@ -282,10 +282,13 @@ def assess_multihop_shadow(
     plan_digest = plan.digest if plan is not None else None
     if plan is None or evidence is None:
         blockers.append("forward_shadow_evidence_missing")
-    elif plan_digest != expected_plan_sha256 or evidence.plan_sha256 != plan_digest:
+    elif (
+        plan_digest is None
+        or plan_digest != expected_plan_sha256
+        or evidence.plan_sha256 != plan_digest
+    ):
         blockers.append("frozen_plan_binding_mismatch")
     else:
-        assert plan_digest is not None
         if not contains(plan.strategy_sha256) or not contains(plan.cost_policy_sha256):
             blockers.append("frozen_strategy_or_cost_policy_capture_missing")
         if not plan.end_utc_ms <= evidence.closed_at_utc_ms <= now_utc_ms:

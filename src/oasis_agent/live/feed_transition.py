@@ -101,9 +101,9 @@ def review_service(
     risk = state.exact_risk
     if risk is None or risk.basis is None or risk.last_nav is None or state.last_units is None:
         report["blockers"].append("complete_integer_risk_baseline_required")
+        return report
     if report["blockers"]:
         return report
-    assert risk is not None
     # Reuse the production historical-proof verifier, with no acquisition capability.
     loop = object.__new__(LiveLoop)
     loop.mode, loop.c, loop.state = "live", previous, deepcopy(state)
@@ -339,9 +339,11 @@ def apply_pair(
         records = {}
         for name, store in stores.items():
             tip = tips[name]
-            assert tip is not None
+            if tip is None:
+                raise ValueError("retained service journal revision required")
             journal = store.journal
-            assert journal is not None
+            if journal is None:
+                raise ValueError("retained service journal required")
             raw = store.retained_payload(states[name])
             if journal.revision != tip:
                 raise ValueError("journal changed during paired proof review")
@@ -370,7 +372,8 @@ def apply_pair(
                 for name, schema in zip(stores, ("main", "peer"), strict=True):
                     verify_stopped()
                     journal = stores[name].journal
-                    assert journal is not None
+                    if journal is None:
+                        raise ValueError("service journal missing during paired migration")
                     staged[name] = journal._transition_in_transaction(
                         db, records[name], schema=schema
                     )
@@ -395,7 +398,8 @@ def apply_pair(
         result = {}
         for name, store in stores.items():
             binding, tip, payload = staged[name]
-            assert store.journal is not None
+            if store.journal is None:
+                raise ValueError("service journal missing after paired migration commit")
             store.journal.config_hash, store.journal.revision = binding, tip
             result[name] = {
                 "schema": "oasis.strict-feed-migration.v1",

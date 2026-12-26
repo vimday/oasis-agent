@@ -42,12 +42,13 @@ def storage(value: object) -> dict[str, str]:
         raise ValueError("storage_limit")
     result = {}
     for key, item in obj.items():
-        if any(
-            not isinstance(v, str) or re.fullmatch(r"0x[0-9a-fA-F]{64}", v) is None
-            for v in (key, item)
+        if (
+            not isinstance(key, str)
+            or not isinstance(item, str)
+            or re.fullmatch(r"0x[0-9a-fA-F]{64}", key) is None
+            or re.fullmatch(r"0x[0-9a-fA-F]{64}", item) is None
         ):
             raise ValueError("invalid_storage_word")
-        assert isinstance(item, str)
         if key.lower() in result:
             raise ValueError("aliased_storage_slot")
         result[key.lower()] = item.lower()

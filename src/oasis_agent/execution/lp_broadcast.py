@@ -348,9 +348,8 @@ def expectation_from_sidecar(
     raw_bytes_from_decision(decision)
     if decision.request_hash != sidecar_request_hash(request):
         raise ValueError("sidecar decision does not belong to this request")
-    # ``raw_bytes_from_decision`` already refused a decision without a
-    # transaction, so this narrowing is a documented invariant.
-    assert decision.transaction_hash is not None
+    if decision.transaction_hash is None:
+        raise ValueError("signed sidecar decision lacks a transaction hash")
     signing = request.signing
     return BroadcastExpectation(
         request_hash=decision.request_hash,

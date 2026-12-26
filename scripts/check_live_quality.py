@@ -6,31 +6,50 @@ It never starts production services or acquires chain data.
 
 import argparse
 import json
-import os
-import signal
-import subprocess
 import sys
 import time
-from contextlib import suppress
 from pathlib import Path
+from typing import Literal, NotRequired, TypedDict
 
+from oasis_agent import commands
 from oasis_agent.models.common import canonical_json, sha256_hex
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKS = (
     ("python_frontend", ("make", f"PYTHON={sys.executable}", "python-check", "frontend-check")),
     ("secrets", (sys.executable, "-m", "scripts.check_secrets")),
-    ("bandit", (sys.executable, "-m", "bandit", "-r", "src", "scripts", "-ll")),
+    ("bandit", (sys.executable, "-m", "bandit", "-r", "src", "scripts", "--ignore-nosec")),
     ("compose", (sys.executable, "-m", "scripts.verify_live_compose")),
 )
 
 
-def run_checks(directory: Path, *, timeout: int = 600) -> dict:
+class CheckResult(TypedDict):
+    name: str
+    command: list[str]
+    exit_code: int | None
+    timed_out: bool
+    launch_failed: bool
+    passed: bool
+    elapsed_ms: int
+    log: str
+    log_hash: str
+
+
+class QualityReport(TypedDict):
+    schema: Literal["oasis.live-development-quality.v1"]
+    passed: bool
+    execution_eligible: Literal[False]
+    planned_checks: list[str]
+    checks: list[CheckResult]
+    evidence_hash: NotRequired[str]
+
+
+def run_checks(directory: Path, *, timeout: int = 600) -> QualityReport:
     if type(timeout) is not int or not 1 <= timeout <= 600:
         raise ValueError("bounded check timeout required")
     directory.parent.mkdir(parents=True, exist_ok=True)
     directory.mkdir(mode=0o700)  # Exclusive: preserve previous pass/failure evidence.
-    report: dict = {
+    report: QualityReport = {
         "schema": "oasis.live-development-quality.v1",
         "passed": False,
         "execution_eligible": False,
@@ -45,25 +64,19 @@ def run_checks(directory: Path, *, timeout: int = 600) -> dict:
         code = None
         with log.open("xb") as handle:
             try:
-                process = subprocess.Popen(  # nosec B603 - fixed development checks, no shell
+                code = commands.run(
                     command,
                     cwd=ROOT,
                     stdout=handle,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
+                    merge_errors=True,
+                    timeout=timeout,
+                    check=False,
+                ).returncode
+            except commands.TimedOut:
+                timed_out = True
             except OSError:
                 launch_failed = True
-            else:
-                try:
-                    code = process.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    # Kill the entire check group, including make's test children.
-                    with suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
-                    code = process.wait(timeout=10)
-        result = {
+        result: CheckResult = {
             "name": name,
             "command": list(command),
             "exit_code": code,
@@ -94,7 +107,15 @@ def main() -> None:
         report = run_checks(args.out)
     except OSError, ValueError:
         parser.exit(3, "Quality check setup refused; previous evidence preserved.\n")
-    print(json.dumps({key: report[key] for key in ("passed", "execution_eligible", "checks")}))
+    print(
+        json.dumps(
+            {
+                "passed": report["passed"],
+                "execution_eligible": report["execution_eligible"],
+                "checks": report["checks"],
+            }
+        )
+    )
     raise SystemExit(0 if report["passed"] else 3)
 
 

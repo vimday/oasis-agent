@@ -27,7 +27,6 @@ import re
 import shutil
 import socket
 import ssl
-import subprocess  # nosec B404
 import sys
 import time
 from collections.abc import Sequence
@@ -36,6 +35,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
+from oasis_agent import commands
 from oasis_agent.models.common import canonical_json, sha256_hex
 
 SCHEMA_VERSION = "oasis.l1-mev-infra-readiness.v1"
@@ -755,14 +755,13 @@ def _detect_physical_cores(os_name: str) -> int | None:
         if sysctl_bin.is_file():
             try:
                 # Fixed local sysctl query; no shell or untrusted input.
-                proc = subprocess.run(  # nosec B603
+                proc = commands.run(
                     [str(sysctl_bin), "-n", "hw.physicalcpu"],
-                    capture_output=True,
                     text=True,
                     check=False,
                     timeout=SUBPROCESS_TIMEOUT_S,
                 )
-            except OSError, subprocess.SubprocessError:
+            except OSError:
                 return None
             if proc.returncode == 0 and proc.stdout.strip().isdigit():
                 return int(proc.stdout.strip())
@@ -796,14 +795,13 @@ def _detect_memory_mib(os_name: str) -> int:
         if sysctl_bin.is_file():
             try:
                 # Fixed local sysctl query; no shell or untrusted input.
-                proc = subprocess.run(  # nosec B603
+                proc = commands.run(
                     [str(sysctl_bin), "-n", "hw.memsize"],
-                    capture_output=True,
                     text=True,
                     check=False,
                     timeout=SUBPROCESS_TIMEOUT_S,
                 )
-            except OSError, subprocess.SubprocessError:
+            except OSError:
                 return 0
             if proc.returncode == 0 and proc.stdout.strip().isdigit():
                 return int(proc.stdout.strip()) // (1024 * 1024)
@@ -819,9 +817,8 @@ def _probe_binary_version(binary_name: str) -> ToolchainEntry:
     version_line: str | None = None
     try:
         # Fixed resolved binary with --version flag; no shell or user input.
-        proc = subprocess.run(  # nosec B603
+        proc = commands.run(
             [resolved, "--version"],
-            capture_output=True,
             text=True,
             check=False,
             timeout=SUBPROCESS_TIMEOUT_S,
@@ -830,7 +827,7 @@ def _probe_binary_version(binary_name: str) -> ToolchainEntry:
         if raw_output:
             first_line = raw_output.splitlines()[0].strip()
             version_line = first_line[:MAX_VERSION_LINE_LEN]
-    except OSError, subprocess.SubprocessError:
+    except OSError:
         version_line = None
 
     return ToolchainEntry(

@@ -16,6 +16,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, NoReturn
 from urllib.parse import urlsplit
@@ -805,14 +806,7 @@ def _collect_steps(
             [hex(count), hex(newest), []],
             allow_float=True,
         )
-        base_fees.update(
-            _wrap(
-                "fee_history",
-                lambda result=result, oldest=oldest, count=count: map_fee_history(
-                    result, oldest, count
-                ),
-            )
-        )
+        base_fees.update(_wrap("fee_history", partial(map_fee_history, result, oldest, count)))
 
     # d. receipts sample, capped to the remaining ledger allowance
     trace_reserve = min(2, rpc.remaining()) if probe_trace else 0
@@ -823,8 +817,8 @@ def _collect_steps(
         receipts.append(
             _wrap(
                 "receipts",
-                lambda result=result, tx_hash=tx_hash: _parse_receipt(
-                    result, tx_hash, burn_block[tx_hash], block_hashes, base_fees
+                partial(
+                    _parse_receipt, result, tx_hash, burn_block[tx_hash], block_hashes, base_fees
                 ),
             )
         )

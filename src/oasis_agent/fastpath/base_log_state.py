@@ -272,8 +272,8 @@ def apply_pool_log(node: PoolNode, spacing: int | None, log: StreamLog) -> PoolN
         if not MIN_TICK <= lower < upper <= MAX_TICK or lower % spacing or upper % spacing:
             raise LogStateError("position range is not spacing aligned")
         amount = _bounded(_word(data, 1 if mint else 0), _UINT128, "amount")
-        assert node.tick is not None and node.liquidity is not None
-        assert node.sqrt_price_x96 is not None
+        if node.tick is None or node.liquidity is None or node.sqrt_price_x96 is None:
+            raise LogStateError("Mint/Burn requires a complete CL snapshot")
         if not lower <= node.tick < upper or amount == 0:
             return None
         liquidity = node.liquidity + amount if mint else node.liquidity - amount
@@ -320,6 +320,11 @@ class _Block:
     keys: set[tuple[int, int]] = field(default_factory=set)
     early: int = 0
     out_of_order: int = 0
+
+    def require_head(self) -> StreamHead:
+        if self.head is None:
+            raise LogStateError("missing block head for log confirmation")
+        return self.head
 
 
 class BaseLogState:
@@ -428,18 +433,17 @@ class BaseLogState:
         depths = dict(self._depth_history[start - 1])
         for height in range(start, self.height + 1):
             block = self._settled[height]
-            assert block.head is not None
+            head = block.require_head()
             nodes, depths, _, dropped = self._apply(nodes, depths, block.logs)
             self._check_bloom(block)
             self.downgrades.extend((height, key, reason) for key, reason in dropped)
-            self._history[height] = (block.head.block_hash, dict(nodes))
+            self._history[height] = (head.block_hash, dict(nodes))
             self._depth_history[height] = dict(depths)
         self._nodes, self._depths = nodes, depths
         self.repairs.append((start, self.height))
 
     def _check_bloom(self, block: _Block) -> tuple[str, ...]:
-        assert block.head is not None
-        bloom = block.head.logs_bloom
+        bloom = block.require_head().logs_bloom
         flagged = tuple(k for k, m in self._masks.items() if bloom & m == m)
         if not {log.address for log in block.logs} <= set(flagged):
             raise LogStateError("a tracked pool logged without its Bloom bits")
@@ -535,16 +539,17 @@ class BaseLogState:
         return nodes, depths, tuple(changed), dropped
 
     def _confirm(self, height: int) -> BlockReport:
-        block = self._blocks.pop(height)
-        assert block.head is not None
+        block = self._blocks[height]
+        head = block.require_head()
         nodes, depths, changed, dropped = self._apply(
             dict(self._nodes), dict(self._depths), block.logs
         )
         flagged = self._check_bloom(block)
         seen = {log.address for log in block.logs}
+        del self._blocks[height]
         self._nodes, self._depths = nodes, depths
         self.downgrades.extend((height, key, reason) for key, reason in dropped)
-        self.height, self.block_hash = height, block.head.block_hash
+        self.height, self.block_hash = height, head.block_hash
         self._history[height] = (self.block_hash, dict(nodes))
         self._depth_history[height] = dict(depths)
         self._settled[height] = block
@@ -555,7 +560,7 @@ class BaseLogState:
         return BlockReport(
             height=height,
             block_hash=self.block_hash,
-            head_received_ns=block.head.received_ns,
+            head_received_ns=head.received_ns,
             last_log_received_ns=max((log.received_ns for log in block.logs), default=None),
             tracked_logs=len(block.logs),
             logs_before_head=block.early,
@@ -709,12 +714,18 @@ def apply_depth_log(
     Returns the new node and depth. A ``None`` depth with a reason means the window can no
     longer be trusted for this pool; the node is then rebuilt on the interval model.
     """
-    assert node.tick is not None and node.liquidity is not None and node.sqrt_price_x96 is not None
+    if node.tick is None or node.liquidity is None or (node.sqrt_price_x96 is None):
+        raise LogStateError("depth updates require a complete CL snapshot")
     topic0 = log.topics[0]
     if topic0 == V3_SWAP_TOPIC:
         interval = apply_pool_log(node, depth.spacing, log)
-        assert interval is not None and interval.tick is not None and interval.liquidity is not None
-        assert interval.sqrt_price_x96 is not None
+        if (
+            interval is None
+            or interval.tick is None
+            or (interval.liquidity is None)
+            or interval.sqrt_price_x96 is None
+        ):
+            raise LogStateError("Swap did not produce a complete CL interval")
         if not depth.lower <= interval.tick < depth.upper:
             return interval, None, "price_left_window"
         implied = _segment_liquidity(depth, node.tick, node.liquidity, interval.tick)
@@ -744,7 +755,8 @@ def apply_depth_log(
                 nets[t] = nets.get(t, 0) + delta
         new_depth = ClDepth(depth.spacing, depth.lower, depth.upper, nets)
         liquidity = node.liquidity if updated is None else updated.liquidity
-        assert liquidity is not None
+        if liquidity is None:
+            raise LogStateError("Mint/Burn produced no active liquidity value")
         rebuilt = depth_node(
             node,
             sqrt_price_x96=node.sqrt_price_x96,

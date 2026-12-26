@@ -1,0 +1,854 @@
+"""Replay one retained rETH shadow session against independently decoded panel receipts.
+
+Only an exact preissued level can satisfy the price test. A frozen curve evaluated
+between two valid levels and a post-hoc reprice are separate diagnostic cohorts.
+"""
+
+import re
+from collections import Counter, defaultdict
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+from eth_hash.auto import keccak
+
+from oasis_agent.fastpath.burn_competition import (
+    RETH_TOKEN,
+    TOKENS_BURNED_TOPIC0,
+    BurnPanel,
+    BurnRecord,
+)
+from oasis_agent.fastpath.cl_tick_probe import (
+    build_adjacent_tick_probe_plan,
+    extract_anchor_ticks_from_pools,
+)
+from oasis_agent.fastpath.ekubo_math import EKUBO_CORE, EKUBO_ETH_RETH_POOL_ID
+from oasis_agent.fastpath.reth_direct_quotes import direct_quotes_for_size, valid_direct_swap_state
+from oasis_agent.fastpath.reth_quote_ladder import (
+    build_ladder,
+    curve_quote,
+    ladder_plan,
+    parse_ladder_sizes,
+)
+from oasis_agent.fastpath.reth_shadow_monitor import SHADOW_REPORT_SCHEMA, build_shadow_report
+from oasis_agent.models.common import canonical_json, sha256_hex
+from scripts import run_reth_burn_live_shadow as shadow
+from scripts.collect_reth_burn_panel import decode_tokens_burned_log
+
+THRESHOLD_BPS = 5
+POOL_IDS = (EKUBO_ETH_RETH_POOL_ID, *(pid for _, pid in shadow.UNIV4_POOLS))
+_TRANSFER = "0x" + keccak(b"Transfer(address,address,uint256)").hex()
+_ZERO = "0x" + "00" * 20
+_MANAGER = "0x000000000004444c5dc75cb358380d2e3de08a90"
+_MAX_DOCUMENT = 64 * 1024 * 1024
+
+
+def _int(value: object, label: str, maximum: int = 2**64 - 1) -> int:
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise ValueError(f"invalid {label}")
+    return value
+
+
+def _utc_ms(text: str) -> int:
+    if not isinstance(text, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", text
+    ):
+        raise ValueError("expected UTC shadow timestamp")
+    return shadow._quote_time_ms(datetime.fromisoformat(text))
+
+
+def _file(path: Path, limit: int) -> bytes:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+        raise ValueError("missing, symlinked or oversized shadow evidence")
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("oversized evidence")
+    return data
+
+
+@dataclass(frozen=True)
+class Frame:
+    number: int
+    block_hash: str
+    parent_hash: str
+    timestamp: int
+    base_fee: int
+    quoted_at_ms: int
+    size: int
+    pools: list[dict[str, Any]]
+    quotes: dict[str, dict[str, Any]]
+    ladder: dict[str, Any] | None
+    state_id: int
+    burns: dict[tuple[str, int], dict[str, Any]]
+
+
+class _Evidence:
+    """Consume every exchange in the exact order of the capture loop."""
+
+    def __init__(self, path: Path, expected_plan_sha256: str | None) -> None:
+        self.root = path.parent
+        if self.root.is_symlink() or (self.root / "rpc").is_symlink():
+            raise ValueError("symlinked shadow directory")
+        raw = _file(path, _MAX_DOCUMENT)
+        report = shadow.strict_json_loads(raw)
+        if not isinstance(report, dict) or report.get("schema") != SHADOW_REPORT_SCHEMA:
+            raise ValueError("invalid shadow schema")
+        if (
+            report.get("execution_eligible") is not False
+            or report.get("release_permitted") is not False
+            or _int(report.get("chain_id"), "chain") != 1
+            or report.get("fault", True) is not None
+            or report.get("stop_reason") != "max_blocks_reached"
+            or build_shadow_report(report) != report
+        ):
+            raise ValueError("unsealed, incomplete or unsafe shadow session")
+        self.report = report
+        self.file_hash = sha256_hex(raw)
+        self.source_hash = sha256_hex(shadow.validate_rpc_url(report["source"]).encode())
+        self.entries = report["evidence"]
+        self.config = report["config"]
+        if (
+            not isinstance(self.entries, list)
+            or not isinstance(self.config, dict)
+            or self.config.get("capture_direct_quotes") is not True
+            or self.config.get("pricing_mode") != "block"
+            or self.config.get("v4_orientation") != "eth_reth"
+            or _int(self.config.get("bitmap_refresh_blocks"), "bitmap interval") != 0
+            or type(self.config.get("read_adjacent_ticks")) is not bool
+            or _int(report["requests_used"], "request count") != len(self.entries)
+            or len(self.entries) > _int(report["request_cap"], "request cap", 1_000_000)
+            or report["request_cap"] != _int(self.config["max_requests"], "max requests")
+        ):
+            raise ValueError("shadow evidence or capture configuration mismatch")
+        self.index = 0
+        self.plan = self._plan(expected_plan_sha256)
+        self.plan_pinned = expected_plan_sha256 is not None
+
+    def _plan(self, expected: str | None) -> dict[str, Any] | None:
+        manifest = self.root / shadow.DIRECT_PLAN_NAME
+        frames = self.root / shadow.DIRECT_QUOTES_DIR
+        if "direct_quote_plan" not in self.config:
+            if expected is not None or any(
+                p.is_symlink() or p.exists() for p in (manifest, frames)
+            ):
+                raise ValueError("missing direct quote plan")
+            return None
+        raw = self.config["direct_quote_plan"]
+        if (
+            not isinstance(raw, dict)
+            or not isinstance(raw.get("sizes_wei"), list)
+            or not 2 <= len(raw["sizes_wei"]) <= 32
+            or not all(isinstance(q, str) and len(q) <= 39 for q in raw["sizes_wei"])
+            or frames.is_symlink()
+            or not frames.is_dir()
+        ):
+            raise ValueError("invalid direct quote plan or frame directory")
+        sizes = parse_ladder_sizes(",".join(raw["sizes_wei"]))
+        plan = ladder_plan(self.probe, sizes)
+        if (
+            canonical_json(plan) != canonical_json(raw)
+            or _file(manifest, 16_384) != canonical_json(plan)
+            or (expected is not None and plan["plan_sha256"] != expected)
+        ):
+            raise ValueError("direct quote plan mismatch")
+        return plan
+
+    @property
+    def probe(self) -> int:
+        value = self.config["probe_size_reth_wei"]
+        if not isinstance(value, str) or not re.fullmatch("[1-9][0-9]{0,38}", value):
+            raise ValueError("invalid fixed output size")
+        return _int(int(value), "fixed output", 2**127 - 1)
+
+    def _ladder(
+        self, capture: dict[str, Any], pools: list[dict[str, Any]], number: int, block_hash: str
+    ) -> dict[str, Any] | None:
+        if self.plan is None:
+            if "ladder" in capture:
+                raise ValueError("unexpected quote ladder without a plan")
+            return None
+        # These independent files are written before the collector reads the block's logs.
+        # They are local integrity evidence, not a trusted timestamp or external witness.
+        frame = self.root / shadow.DIRECT_QUOTES_DIR / f"{self.index:03d}.json"
+        committed = {
+            "block_number": number,
+            "block_hash": block_hash,
+            "capture": {k: v for k, v in capture.items() if k != "logs_evidence_id"},
+        }
+        if _file(frame, 256 * 1024) != canonical_json(committed):
+            raise ValueError("quote frame commitment mismatch")
+        expected = build_ladder(pools, self.plan)
+        if canonical_json(capture.get("ladder")) != canonical_json(expected):
+            raise ValueError("quote ladder disagrees with plan or raw pool state")
+        return expected
+
+    def take(self, method: str, params: list[Any]) -> Any:
+        if self.index >= len(self.entries):
+            raise ValueError("truncated shadow evidence")
+        entry = self.entries[self.index]
+        self.index += 1
+        if (
+            not isinstance(entry, dict)
+            or _int(entry["id"], "evidence id") != self.index
+            or entry["method"] != method
+            or _int(entry["status_code"], "HTTP status") != 200
+        ):
+            raise ValueError("unexpected shadow evidence order or status")
+        raw = []
+        for kind in ("request", "response"):
+            relative = f"rpc/{self.index:03d}-{method}.{kind}"
+            if entry[f"{kind}_path"] != relative:
+                raise ValueError("invalid shadow evidence path")
+            data = _file(self.root / relative, shadow.MAX_RESPONSE_BYTES)
+            if sha256_hex(data) != entry[f"{kind}_sha256"]:
+                raise ValueError("shadow evidence digest mismatch")
+            raw.append(data)
+        expected = {"jsonrpc": "2.0", "id": self.index, "method": method, "params": params}
+        if raw[0] != canonical_json(expected):
+            raise ValueError(f"unexpected retained {method} request")
+        result = shadow.strict_json_loads(raw[1])
+        if (
+            not isinstance(result, dict)
+            or result.get("jsonrpc") != "2.0"
+            or _int(result.get("id"), "response id") != self.index
+            or "error" in result
+            or "result" not in result
+        ):
+            raise ValueError("invalid retained shadow response")
+        return result["result"]
+
+    def digest_pair(self, ident: int) -> dict[str, str]:
+        return {key: self.entries[ident - 1][key] for key in ("request_sha256", "response_sha256")}
+
+    def frames(self, panel_headers: Mapping[int, Mapping[str, Any]]) -> Iterator[Frame]:
+        if self.take("eth_chainId", []) != "0x1":
+            raise ValueError("shadow chain mismatch")
+        blocks = self.report["blocks"]
+        if (
+            not isinstance(blocks, list)
+            or not blocks
+            or len(blocks) != _int(self.config["max_blocks"], "block count", 10_000)
+        ):
+            raise ValueError("incomplete shadow blocks")
+        size = self.probe
+        frame_names: set[str] = set()
+        start = _utc_ms(self.report["started_at"])
+        end = _utc_ms(self.report["retrieved_at"]) + 999
+        anchors: dict[str, int] = {}
+        prior: Frame | None = None
+        polls = 0
+        seen_hashes: set[str] = set()
+        seen_txs: set[str] = set()
+        previous_txs: tuple[str, ...] = ()
+        for block in blocks:
+            if not isinstance(block, dict) or not isinstance(
+                block.get("direct_quote_capture"), dict
+            ):
+                raise ValueError("missing direct capture")
+            capture = block["direct_quote_capture"]
+            while True:
+                raw = self.take("eth_getBlockByNumber", ["latest", False])
+                polls += 1
+                header = shadow.decode_block_header(raw)
+                number, block_hash = header["block_number"], header["block_hash"]
+                if not isinstance(raw.get("transactions"), list):
+                    raise ValueError("missing transaction positions")
+                txs = tuple(shadow._hash32(tx, "header transaction") for tx in raw["transactions"])
+                if prior is None or number > prior.number:
+                    break
+                if (
+                    number,
+                    block_hash,
+                    header["timestamp"],
+                    header["parent_hash"],
+                    header["base_fee_wei"],
+                    txs,
+                ) != (
+                    prior.number,
+                    prior.block_hash,
+                    prior.timestamp,
+                    prior.parent_hash,
+                    prior.base_fee,
+                    previous_txs,
+                ):
+                    raise ValueError("regressed or conflicting shadow poll")
+            if (
+                block_hash in seen_hashes
+                or header["parent_hash"] == block_hash
+                or (
+                    prior
+                    and (
+                        header["timestamp"] <= prior.timestamp
+                        or (
+                            number == prior.number + 1 and header["parent_hash"] != prior.block_hash
+                        )
+                    )
+                )
+                or _int(block["block_number"], "block number") != number
+                or _int(block["pricing_block_number"], "pricing block") != number
+                or block["block_hash"] != block_hash
+                or _int(block["timestamp"], "block timestamp") != header["timestamp"]
+                or block["base_fee_wei"] != str(header["base_fee_wei"])
+            ):
+                raise ValueError("inconsistent shadow header or parent")
+            if len(set(txs)) != len(txs) or not seen_txs.isdisjoint(txs):
+                raise ValueError("duplicate shadow transaction")
+            seen_txs.update(txs)
+            previous_txs = txs
+            seen_hashes.add(block_hash)
+            retained = panel_headers.get(number)
+            if retained is not None and any(
+                key in retained and canonical_json(retained[key]) != canonical_json(raw.get(key))
+                for key in (
+                    "number",
+                    "hash",
+                    "timestamp",
+                    "parentHash",
+                    "baseFeePerGas",
+                    "transactions",
+                )
+            ):
+                raise ValueError("panel and shadow header conflict")
+            if [_int(capture[k + "_evidence_id"], k) for k in ("header", "state", "logs")] != [
+                self.index,
+                self.index + 1,
+                self.index + 2,
+            ]:
+                raise ValueError("capture evidence id mismatch")
+            plan = None
+            if self.config["read_adjacent_ticks"]:
+                plan = build_adjacent_tick_probe_plan(
+                    anchors or None,
+                    steps_per_venue=_int(self.config["adjacent_tick_steps"], "steps"),
+                    v4_orientation="eth_reth",
+                )
+            subcalls = shadow.build_block_subcalls(tick_probe_plan=plan)
+            encoded = self.take(
+                "eth_call",
+                [
+                    {"to": shadow.MULTICALL3, "data": shadow.encode_aggregate3(subcalls)},
+                    {"blockHash": block_hash, "requireCanonical": True},
+                ],
+            )
+            state = shadow.parse_multicall_state(
+                number,
+                shadow.decode_aggregate3_raw(encoded, len(subcalls)),
+                tick_probe_plan=plan,
+                probe_size_reth_wei=size,
+            )
+            pools = state["pools"]
+            if canonical_json(block["pools"]) != canonical_json(
+                [shadow._pool_json(pool) for pool in pools]
+            ):
+                raise ValueError("shadow pools disagree with retained Multicall3 response")
+            anchors.update(extract_anchor_ticks_from_pools(pools))
+            quotes = direct_quotes_for_size(pools, size)
+            if canonical_json(capture["quotes"]) != canonical_json(quotes):
+                raise ValueError("direct quotes disagree with raw pool state")
+            ladder = self._ladder(capture, pools, number, block_hash)
+            if ladder is not None:
+                frame_names.add(f"{self.index:03d}.json")
+            instant = _int(capture["quoted_at_ms"], "quote timestamp")
+            if (
+                not start <= instant <= end
+                or instant < header["timestamp"] * 1000
+                or (prior and instant <= prior.quoted_at_ms)
+            ):
+                raise ValueError("inconsistent shadow quote clock")
+            logs = self.take(
+                "eth_getLogs",
+                [
+                    {
+                        "address": RETH_TOKEN,
+                        "topics": [TOKENS_BURNED_TOPIC0],
+                        "fromBlock": hex(number),
+                        "toBlock": hex(number),
+                    }
+                ],
+            )
+            if not isinstance(logs, list):
+                raise ValueError("missing burn logs or transaction positions")
+            burns = {}
+            indices = set()
+            for log in logs:
+                b = decode_tokens_burned_log(log)
+                if (
+                    b["block_number"] != number
+                    or b["block_hash"] != block_hash
+                    or b["time"] != header["timestamp"]
+                    or b["log_index"] in indices
+                    or b["tx_index"] >= len(txs)
+                    or txs[b["tx_index"]] != b["tx_hash"]
+                ):
+                    raise ValueError("shadow event conflicts with its header")
+                indices.add(b["log_index"])
+                burns[b["tx_hash"], b["log_index"]] = b
+            prior = Frame(
+                number,
+                block_hash,
+                header["parent_hash"],
+                header["timestamp"],
+                header["base_fee_wei"],
+                instant,
+                size,
+                pools,
+                {q["pool_id"]: q for q in quotes},
+                ladder,
+                self.index - 1,
+                burns,
+            )
+            yield prior
+        if self.plan is not None:
+            for path in (self.root / shadow.DIRECT_QUOTES_DIR).iterdir():
+                if path.name not in frame_names:
+                    raise ValueError("unaccounted quote frame")
+        if self.index != len(self.entries) or _int(self.report["polls_made"], "polls") != polls:
+            raise ValueError("unaccounted shadow calls")
+
+
+def _verify_burn_set(frame: Frame, burns: Sequence[BurnRecord]) -> None:
+    if len(frame.burns) != len(burns):
+        raise ValueError("shadow and panel burn sets differ")
+    for b in burns:
+        raw = frame.burns.get((b.tx_hash, b.log_index))
+        if not raw or (
+            raw["tx_index"],
+            raw["burner"],
+            raw["reth_wei"],
+            raw["eth_wei"],
+            frame.base_fee,
+        ) != (b.tx_index, b.burner, b.reth_wei, b.eth_wei, b.base_fee_wei):
+            raise ValueError("shadow and panel burn identity or fee conflict")
+
+
+def _direct_transfer(
+    raw: Mapping[str, Any],
+    b: BurnRecord,
+    swap: Mapping[str, Any],
+    venue: str,
+) -> bool:
+    # A same-amount swap elsewhere in a receipt cannot fund this burn.
+    if swap["sender"] != b.burner or b.burner == _ZERO:
+        return False
+    pool = EKUBO_CORE if venue == "ekubo" else _MANAGER
+    moves = []
+    positions = []
+    for log in raw["logs"]:
+        topics = [s.lower() for s in log["topics"]]
+        if log["address"].lower() != RETH_TOKEN or not topics or topics[0] != _TRANSFER:
+            continue
+        if (
+            len(topics) != 3
+            or any(not t.startswith("0x" + "0" * 24) for t in topics[1:])
+            or len(log["data"]) != 66
+            or log.get("removed") is not False
+        ):
+            return False
+        moves.append(("0x" + topics[1][26:], "0x" + topics[2][26:], int(log["data"], 16)))
+        positions.append(int(log["logIndex"], 16))
+    return (
+        moves == [(pool, b.burner, b.reth_wei), (b.burner, _ZERO, b.reth_wei)]
+        and swap["log_index"] < positions[0] < positions[1] < b.log_index
+    )
+
+
+def _fill_reason(
+    fill: Mapping[str, Any], raw: Mapping[str, Any], b: BurnRecord, frame: Frame
+) -> str | None:
+    if fill["block_hash"] != frame.block_hash:
+        raise ValueError("receipt and shadow block hash mismatch")
+    if fill["tx_burn_count"] != 1:
+        return "multiple_burns"
+    venue = fill["fill_venue"]
+    if venue not in ("univ4", "ekubo") or fill["fill_match"] != "exact":
+        return "not_exact_direct_swap"
+    if fill["fill_pool_id_or_address"] not in POOL_IDS:
+        return "foreign_pool"
+    (swap,) = fill[venue + "_swaps"]
+    data = bytes.fromhex(raw["logs"][swap["receipt_log_position"]]["data"][2:])
+    if not valid_direct_swap_state(fill["fill_pool_id_or_address"], swap, data):
+        return "invalid_swap_state"
+    first_log = int(raw["logs"][0]["logIndex"], 16)
+    if (
+        int(raw["status"], 16) != 1
+        or int(raw["gasUsed"], 16) <= 0
+        or int(fill["eth_paid_wei"]) <= 0
+        or int(fill["reth_bought_wei"]) != b.reth_wei
+        or any(
+            log.get("removed") is not False or int(log["logIndex"], 16) != first_log + i
+            for i, log in enumerate(raw["logs"])
+        )
+    ):
+        return "unverified_receipt"
+    event = next(log for log in raw["logs"] if int(log["logIndex"], 16) == b.log_index)
+    if decode_tokens_burned_log(event) != frame.burns[b.tx_hash, b.log_index]:
+        raise ValueError("receipt and shadow burn logs disagree")
+    if not _direct_transfer(raw, b, swap, venue):
+        return "unverified_reth_flow"
+    return None
+
+
+def _ratio(value: Fraction) -> dict[str, str]:
+    return {"numerator": str(value.numerator), "denominator": str(value.denominator)}
+
+
+def summarize_errors(errors: Sequence[Fraction]) -> dict[str, Any]:
+    """Use the exact average of the middle pair. Round up only for the integer display."""
+    ordered = sorted(errors)
+    n = len(ordered)
+    middle = (ordered[(n - 1) // 2] + ordered[n // 2]) / 2 if n else None
+    return {
+        "matched_quotes": n,
+        "median_absolute_error_bps": None
+        if middle is None
+        else -(-middle.numerator // middle.denominator),
+        "median_exact_bps": None if middle is None else _ratio(middle),
+        "within_threshold": None if middle is None else middle <= THRESHOLD_BPS,
+    }
+
+
+def _match_row(
+    evidence: _Evidence,
+    b: BurnRecord,
+    frame: Frame,
+    prior: Frame | None,
+    fill: Mapping[str, Any] | None,
+    receipts: Mapping[str, Mapping[str, Any]],
+) -> tuple[dict[str, Any], Fraction | None]:
+    row: dict[str, Any] = {
+        "tx_hash": b.tx_hash,
+        "block_number": b.block_number,
+        "block_hash": frame.block_hash,
+        "tx_index": b.tx_index,
+        "log_index": b.log_index,
+        "burner": b.burner,
+        "reth_out_wei": str(b.reth_wei),
+        "parent_hash": frame.parent_hash,
+        "child_header_evidence_id": frame.state_id - 1,
+        "child_logs_evidence_id": frame.state_id + 1,
+        "child_header": evidence.digest_pair(frame.state_id - 1),
+        "child_logs": evidence.digest_pair(frame.state_id + 1),
+    }
+    if fill is None:
+        return {**row, "status": "missing_receipt"}, None
+    row.update(
+        receipt_request_sha256=receipts[b.tx_hash]["request_sha256"],
+        receipt_response_sha256=fill["receipt_response_sha256"],
+        receipt_evidence_id=fill["receipt_evidence_id"],
+        pool_id=fill["fill_pool_id_or_address"],
+        fill_match=fill["fill_match"],
+    )
+    reason = _fill_reason(fill, receipts[b.tx_hash]["raw_receipt"], b, frame)
+    if reason is not None:
+        return {**row, "status": reason}, None
+    paid = int(fill["eth_paid_wei"])
+    row["realized_eth_in_wei"] = str(paid)
+    if prior is None or prior.number + 1 != frame.number:
+        return {**row, "status": "missing_parent_capture"}, None
+    row.update(
+        quote_block_number=prior.number,
+        quoted_at_ms=prior.quoted_at_ms,
+        state_evidence_id=prior.state_id,
+        parent_header_evidence_id=prior.state_id - 1,
+        parent_header=evidence.digest_pair(prior.state_id - 1),
+        state=evidence.digest_pair(prior.state_id),
+        child_timestamp=frame.timestamp,
+        predeclared_reth_out_wei=str(prior.size),
+    )
+    if prior.quoted_at_ms >= frame.timestamp * 1000:
+        return {**row, "status": "late_quote"}, None
+    pid = fill["fill_pool_id_or_address"]
+    if b.reth_wei > 2**127 - 1:
+        return {**row, "status": "unsupported_amount"}, None
+    if prior.ladder is not None:
+        row.update(ladder_sha256=prior.ladder["ladder_sha256"], probe_size_reth_wei=str(prior.size))
+        level = next(
+            (v for v in prior.ladder["levels"] if v["reth_out_wei"] == str(b.reth_wei)), None
+        )
+        if level is not None:
+            quote = next(q for q in level["quotes"] if q["pool_id"] == pid)
+            row.update(quote_kind="preissued", predeclared_reth_out_wei=str(b.reth_wei))
+            status = "matched"
+        else:
+            quote = curve_quote(prior.ladder, pid, b.reth_wei)
+            row.update(
+                quote_kind="frozen_curve",
+                predeclared_reth_out_wei=None,
+                lower_reth_wei=quote["lower_reth_wei"],
+                upper_reth_wei=quote["upper_reth_wei"],
+                upper_kind=quote["upper_kind"],
+            )
+            status = "curve_paired"
+    elif prior.size == b.reth_wei:
+        quote = prior.quotes[pid]
+        row["quote_kind"] = "preissued"
+        status = "matched"
+    else:
+        quote = next(
+            q for q in direct_quotes_for_size(prior.pools, b.reth_wei) if q["pool_id"] == pid
+        )
+        row["quote_kind"] = "resized_after_fill"
+        status = "resized_after_fill"
+    row["depth_status"] = quote["status"]
+    if quote["status"] != "quoted":
+        return {**row, "status": "unpriced"}, None
+    quoted = int(quote["eth_in_wei"])
+    error = Fraction(abs(quoted - paid) * 10_000, paid)
+    return {
+        **row,
+        "status": status,
+        "quoted_eth_in_wei": str(quoted),
+        "difference_wei": str(quoted - paid),
+        "absolute_error_bps": _ratio(error),
+    }, error
+
+
+def _share_bps(count: int, total: int) -> int | None:
+    return count * 10_000 // total if total else None
+
+
+def _coverage(
+    probe: int,
+    in_window: set[str],
+    outside_txs: set[str],
+    by_tx: Mapping[str, Mapping[str, Any]],
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Keep missing receipts and missed blocks visible in the transaction census."""
+    # Use the panel as the denominator, including burns not captured by the monitor.
+    # A failed transfer check must not improve coverage by dropping a candidate.
+    known = {
+        tx: f["fill_pool_id_or_address"]
+        for tx, f in by_tx.items()
+        if tx in in_window
+        and f["fill_match"] == "exact"
+        and f["fill_pool_id_or_address"] in POOL_IDS
+    }
+    indexed = {r["tx_hash"]: r for r in rows}
+
+    def cohort(txs: set[str]) -> dict[str, Any]:
+        statuses = Counter(
+            indexed[tx]["status"] if tx in indexed else "missing_capture" for tx in txs
+        )
+        exact = statuses["matched"]
+        curve = statuses["curve_paired"]
+        observed = [indexed[tx] for tx in txs if tx in indexed]
+        levels = Counter(r["reth_out_wei"] for r in observed if r["status"] == "matched")
+        brackets = Counter(
+            (int(r["lower_reth_wei"]), int(r["upper_reth_wei"]), r["upper_kind"])
+            for r in observed
+            if r["status"] == "curve_paired"
+        )
+        base = levels[str(probe)]
+        return {
+            "known_direct_transactions": len(txs),
+            "baseline_probe_matches": base,
+            "level_matches": exact,
+            "additional_level_matches": exact - base,
+            "curve_pairs": curve,
+            "depth_limit_pairs": sum(
+                count for (_, _, kind), count in brackets.items() if kind == "depth_limit"
+            ),
+            "paired_transactions": exact + curve,
+            "unpaired_transactions": len(txs) - exact - curve,
+            "level_share_of_known_direct_bps": _share_bps(exact, len(txs)),
+            "paired_share_of_known_direct_bps": _share_bps(exact + curve, len(txs)),
+            "outcomes": dict(sorted(statuses.items())),
+            "level_hits_by_reth_wei": dict(sorted(levels.items(), key=lambda item: int(item[0]))),
+            "curve_intervals": [
+                {
+                    "lower_reth_wei": str(lo),
+                    "upper_reth_wei": str(hi),
+                    "upper_kind": kind,
+                    "pairs": count,
+                }
+                for (lo, hi, kind), count in sorted(brackets.items())
+            ],
+        }
+
+    all_direct = cohort(set(known))
+    total = len(in_window) + len(outside_txs)
+    sampled = len(in_window.intersection(by_tx))
+    return {
+        **all_direct,
+        "session_burn_transactions": total,
+        "in_panel_transactions": len(in_window),
+        "outside_panel_transactions": len(outside_txs),
+        "panel_transactions_in_capture_gaps": len(in_window.difference(indexed)),
+        "missing_receipt_transactions": len(in_window) - sampled,
+        "sampled_other_transactions": sampled - len(known),
+        "paired_share_of_session_bps": _share_bps(all_direct["paired_transactions"], total),
+        "depth_refusals": dict(
+            Counter(r["depth_status"] for r in rows if r["status"] == "unpriced")
+        ),
+        "by_pool": {
+            pid: cohort({tx for tx, pool in known.items() if pool == pid}) for pid in POOL_IDS
+        },
+    }
+
+
+def _compare(
+    evidence: _Evidence,
+    panel: BurnPanel,
+    fills: Sequence[Mapping[str, Any]],
+    receipts: Mapping[str, Mapping[str, Any]],
+    panel_headers: Mapping[int, Mapping[str, Any]],
+) -> dict[str, Any]:
+    by_block: dict[int, list[BurnRecord]] = defaultdict(list)
+    for b in panel.burns:
+        by_block[b.block_number].append(b)
+    by_tx = {f["tx_hash"]: f for f in fills}
+    prior = None
+    checked = 0
+    seen: set[str] = set()
+    rows = []
+    retrospective = []
+    curves: dict[str, list[Fraction]] = {pid: [] for pid in POOL_IDS}
+    errors: dict[str, list[Fraction]] = {pid: [] for pid in POOL_IDS}
+    overlaps = 0
+    first = None
+    uncovered = 0
+    outside_txs: set[str] = set()
+    for frame in evidence.frames(panel_headers):
+        if first is None:
+            first = frame.number
+        if panel.from_block <= frame.number <= panel.to_block:
+            overlaps += 1
+            burns = by_block.get(frame.number, [])
+            _verify_burn_set(frame, burns)
+            checked += len(burns)
+            for b in sorted(burns, key=lambda item: item.log_index):
+                if b.tx_hash in seen:
+                    continue
+                seen.add(b.tx_hash)
+                row, error = _match_row(evidence, b, frame, prior, by_tx.get(b.tx_hash), receipts)
+                rows.append(row)
+                if error is not None:
+                    if row["status"] == "matched":
+                        errors[row["pool_id"]].append(error)
+                    elif row["status"] == "curve_paired":
+                        curves[row["pool_id"]].append(error)
+                    else:
+                        retrospective.append(error)
+        else:
+            uncovered += len(frame.burns)
+            outside_txs.update(tx for tx, _ in frame.burns)
+        prior = frame
+    if first is None or prior is None:
+        raise ValueError("empty capture")
+    outside = sum(not first <= b.block_number <= prior.number for b in panel.burns)
+    gaps = len(panel.burns) - outside - checked
+    in_window = {b.tx_hash for b in panel.burns if first <= b.block_number <= prior.number}
+    if not in_window.isdisjoint(outside_txs):
+        raise ValueError("burn transaction conflicts across shadow and panel windows")
+    coverage = _coverage(evidence.probe, in_window, outside_txs, by_tx, rows)
+    counts = Counter(r["status"] for r in rows)
+    per_pool = {pid: summarize_errors(group) for pid, group in errors.items()}
+    combined = summarize_errors([x for group in errors.values() for x in group])
+    # An aggregate can hide a failed venue or a missing receipt. Report both.
+    # Record every blocker, including unsampled burns, without treating a curve
+    # evaluation or a retrospective resize as a published fixed-size quote.
+    blockers = {
+        "pools_without_level_matches": [pid for pid, group in errors.items() if not group],
+        "burns_in_capture_gaps": gaps,
+        "burns_outside_panel": uncovered,
+        "transactions_without_level_match": {k: v for k, v in counts.items() if k != "matched"},
+    }
+    incomplete = any(blockers.values())
+    curve_summary = summarize_errors([x for group in curves.values() for x in group])
+    curve_summary["pooled_within_threshold"] = curve_summary.pop("within_threshold")
+    if any(p["within_threshold"] is False for p in (combined, *per_pool.values())):
+        status = "outside_threshold"
+    elif incomplete:
+        status = "insufficient_evidence"
+    else:
+        status = "within_threshold"
+    return {
+        "pooled_within_threshold": combined.pop("within_threshold"),
+        **combined,
+        "within_threshold": None
+        if incomplete and status != "outside_threshold"
+        else status == "within_threshold",
+        "status": status,
+        "reason": None
+        if status != "insufficient_evidence"
+        else "missing_pool_or_unmatched_observation",
+        "threshold_bps": THRESHOLD_BPS,
+        "by_pool": per_pool,
+        "scope": "preissued_fixed_exact_output_single_tick"
+        if evidence.plan is None
+        else "preissued_ladder_exact_output_single_tick",
+        "direct_quote_plan": evidence.plan,
+        "plan_pin_matched": True if evidence.plan_pinned else None,
+        "coverage": coverage,
+        "fixed_size_blockers": blockers,
+        "frozen_curve": {
+            **curve_summary,
+            "by_pool": {pid: summarize_errors(group) for pid, group in curves.items()},
+            "counts_toward_threshold": False,
+        },
+        "promotion_evaluated": False,
+        "retrospective_only": summarize_errors(retrospective),
+        "median_rounding": "ceiling_for_display_only",
+        "denominator": "realized_eth_in_wei",
+        "source_clock_independently_verified": False,
+        "independent_chain_verification": False,
+        "shadow_report_sha256": evidence.report["report_sha256"],
+        "shadow_file_sha256": evidence.file_hash,
+        "shadow_source_sha256": evidence.source_hash,
+        "panel_source_sha256": sha256_hex(panel.source.encode()),
+        "panel_retrieved_at": panel.retrieved_at,
+        "shadow_retrieved_at": evidence.report["retrieved_at"],
+        "evidence_count": evidence.index,
+        "overlapping_blocks": overlaps,
+        "overlapping_burns": checked,
+        "panel_burns_outside_capture": outside,
+        "panel_burns_in_capture_gaps": gaps,
+        "shadow_burns_outside_panel": uncovered,
+        "comparison_counts": dict(counts),
+        "comparisons": rows,
+    }
+
+
+def validate_direct_quotes(
+    path: Path | None,
+    panel: BurnPanel,
+    fills: Sequence[Mapping[str, Any]],
+    receipts: Mapping[str, Mapping[str, Any]],
+    panel_headers: Mapping[int, Mapping[str, Any]],
+    expected_plan_sha256: str | None = None,
+) -> dict[str, Any]:
+    counts = {
+        pid: sum(f["fill_match"] == "exact" and f["fill_pool_id_or_address"] == pid for f in fills)
+        for pid in POOL_IDS
+    }
+    if path is None:
+        if expected_plan_sha256 is not None:
+            raise ValueError("expected plan requires direct quote shadow")
+        return {
+            "status": "insufficient_evidence",
+            "reason": "no_same_pool_executable_ekubo_or_univ4_quotes",
+            "threshold_bps": THRESHOLD_BPS,
+            "matched_quotes": 0,
+            "median_absolute_error_bps": None,
+            "exact_receipts_by_pool": counts,
+        }
+    try:
+        result = _compare(
+            _Evidence(path, expected_plan_sha256), panel, fills, receipts, panel_headers
+        )
+    except (
+        IndexError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        OSError,
+        OverflowError,
+        shadow.ShadowMonitorFault,
+    ) as exc:
+        raise ValueError("malformed or incomplete direct quote evidence") from exc
+    return {**result, "exact_receipts_by_pool": counts}

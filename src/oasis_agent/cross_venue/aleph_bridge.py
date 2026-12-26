@@ -4,12 +4,13 @@ import math
 import mmap
 import re
 import struct
-import subprocess  # nosec B404 - fixed argv, shell=False, validated ssh_host
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from pathlib import Path
 from typing import Final, Self
+
+from oasis_agent import commands
 
 NUM_SYMBOLS: Final[int] = 2048
 NUM_EXCHANGES: Final[int] = 12
@@ -36,7 +37,6 @@ EXCHANGE_SLOT_MAP: Final[dict[int, str]] = {
 
 _USD_MICRO_SCALE: Final[Decimal] = Decimal(1000000)
 _SSH_HOST_RE: Final[re.Pattern[str]] = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\Z")
-_LAKEHOUSE_PROBE_CMD: Final[str] = "find ~/aleph-tx-lakehouse -mindepth 1 -maxdepth 2"
 
 
 def _float_to_usd_micros(value: float, *, rounding: str) -> int:
@@ -337,27 +337,25 @@ def probe_remote_aleph_lakehouse(
         "-o",
         f"ConnectTimeout={timeout_s}",
         ssh_host,
-        _LAKEHOUSE_PROBE_CMD,
+        commands.LAKEHOUSE_PROBE,
     ]
     try:
-        proc = subprocess.run(  # nosec B603 - validated host alias, fixed read-only command
+        proc = commands.run(
             argv,
-            shell=False,
             check=False,
-            capture_output=True,
             text=True,
             timeout=timeout_s + 2,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except OSError as exc:
         return LakehouseProbeResult(
             ssh_host=ssh_host,
             reachable=False,
             subdirectories={},
-            error=type(exc).__name__,
+            error="TimeoutExpired" if isinstance(exc, commands.TimedOut) else type(exc).__name__,
         )
 
     if proc.returncode != 0:
-        err = (proc.stderr or "").strip()[:200] or f"ssh_exit_{proc.returncode}"
+        err = f"ssh_exit_{proc.returncode}"
         return LakehouseProbeResult(
             ssh_host=ssh_host,
             reachable=False,

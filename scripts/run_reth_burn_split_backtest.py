@@ -11,7 +11,7 @@ prints a compact JSON summary to stdout.
 Hard safety invariants:
 - Zero network, zero RPC, zero keys, zero signing, zero broadcasts, never reads ``.env``.
 - Refuses to overwrite an existing ``--out`` file unless ``--overwrite`` is explicitly passed.
-- Output carries ``schema: "oasis.reth-burn-split-backtest.v1"``,
+- Output carries ``schema: "oasis.reth-burn-split-backtest.v2"``,
   ``frozen_orderbook_counterfactual: true``, ``shadow_only: true``,
   ``execution_eligible: false``, ``release_permitted: false``, ``rpc_cost_usd: "0"``.
 """
@@ -111,7 +111,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=_nonneg_int_arg,
         default=None,
         help=(
-            "Optional calibrated total EVM gas for 3-leg atomic splits "
+            "Total EVM gas for 3-leg routing, savings and net accounting "
             "(default: None, keeps single_atomic_gas + 2 * split_extra_leg_gas; "
             f"measured Osaka Anvil 3-leg EVM gas is {MEASURED_OSAKA_TRI_SPLIT_3LEG_GAS})"
         ),
@@ -279,6 +279,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "report_sha256": report["report_sha256"],
         "frozen_orderbook_counterfactual": report["frozen_orderbook_counterfactual"],
         "shadow_only": report["shadow_only"],
+        "out_of_sample_eligible": report["out_of_sample_eligible"],
+        "evaluation_scope": report["evaluation_scope"],
         "execution_eligible": report["execution_eligible"],
         "release_permitted": report["release_permitted"],
         "rpc_cost_usd": report["rpc_cost_usd"],

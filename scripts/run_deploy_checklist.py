@@ -22,7 +22,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
@@ -32,6 +31,7 @@ from pathlib import Path
 from eth_abi.abi import decode, encode
 from eth_hash.auto import keccak
 
+from oasis_agent import commands
 from oasis_agent.deploy.checklist import (
     EXPECTED_HOOK_PERMISSION_BITS,
     CheckStatus,
@@ -116,6 +116,7 @@ class PublicPoster:
     def post(self, payload: bytes) -> bytes:
         command = [
             "/usr/bin/curl",
+            "-q",
             "--http1.1",
             "--fail",
             "--silent",
@@ -129,13 +130,9 @@ class PublicPoster:
             "@-",
         ]
         try:
-            return subprocess.run(
-                command, input=payload, capture_output=True, check=True, timeout=25
-            ).stdout
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            # CalledProcessError includes the full command, which can contain a
-            # provider credential in the endpoint path or query. Never let it
-            # reach evidence, logs, or the terminal.
+            return commands.run(command, input=payload, check=True, timeout=25).stdout
+        except (commands.Failed, commands.TimedOut) as exc:
+            # Only the numeric exit code may enter downstream evidence.
             code = getattr(exc, "returncode", None)
             suffix = "" if code is None else f" (exit {code})"
             raise OSError(f"RPC HTTPS request failed{suffix}") from None
@@ -936,7 +933,8 @@ def main() -> None:
                 configured_key.tick_spacing,
                 configured_key.hooks,
             )
-            assert identity.hook_fee is not None
+            if identity.hook_fee is None:
+                raise ValueError("hook verification requires the pinned fee")
             hook_calls: tuple[tuple[str, str, Callable[[object], object]], ...] = (
                 (
                     "pool_manager",

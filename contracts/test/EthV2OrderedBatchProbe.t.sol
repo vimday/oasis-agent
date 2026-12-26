@@ -2,6 +2,7 @@
 pragma solidity 0.8.26;
 
 import { Test } from "forge-std/Test.sol";
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { EthV2OrderedBatchProbe } from "../src/research/EthV2OrderedBatchProbe.sol";
 import { MockAtomicERC20, MockV2Pair } from "./OasisAtomicExecutor.t.sol";
 
@@ -22,6 +23,34 @@ contract MockBatchFactory {
 
     function getPair(address, address) external view returns (address) {
         return _pair;
+    }
+}
+
+/// @dev Move real balances and vary only the return bytes on the probe's outbound transfer.
+contract MockBatchTransferToken {
+    mapping(address => uint256) public balanceOf;
+    address private immutable _probe;
+    bytes private _reply;
+
+    constructor(address probe) {
+        _probe = probe;
+    }
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function setReply(bytes calldata reply) external {
+        _reply = reply;
+    }
+
+    fallback(bytes calldata input) external returns (bytes memory) {
+        require(msg.sig == IERC20.transfer.selector);
+        (address to, uint256 amount) = abi.decode(input[4:], (address, uint256));
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        if (msg.sender == _probe) return _reply;
+        return abi.encode(true);
     }
 }
 
@@ -84,6 +113,51 @@ contract EthV2OrderedBatchProbeTest is Test {
         assertTrue(bodyGas > 0);
         assertEq(MockAtomicERC20(WETH).balanceOf(PROBE), ends[0]);
         assertEq(MockAtomicERC20(USDC).balanceOf(PROBE), 0);
+    }
+
+    function _installTransferToken() private {
+        vm.etch(USDC, address(new MockBatchTransferToken(PROBE)).code);
+        MockBatchTransferToken(USDC).mint(address(_uni), 1_025 ether);
+        MockBatchTransferToken(USDC).mint(address(_sushi), 1_000 ether);
+    }
+
+    function testAcceptsEmptyTransferReturnWithExactBalances() external {
+        _installTransferToken();
+        vm.prank(CALLER);
+        (,, uint256[] memory ends,,) =
+            EthV2OrderedBatchProbe(PROBE).observe{ value: 6 ether }(_orders());
+        assertEq(ends[0], 6_093_896_198_039_943_761);
+        assertEq(ends[1], 0);
+    }
+
+    function testTransferFailureRollsBackEvenAfterTokenBalancesMoved() external {
+        _installTransferToken();
+        _expectTransferFailure(abi.encode(false));
+        _expectTransferFailure(hex"01");
+        _expectTransferFailure(abi.encode(true, true));
+        _expectTransferFailure(abi.encode(uint256(2)));
+        vm.mockCallRevert(
+            USDC,
+            abi.encodeCall(IERC20.transfer, (address(_sushi), 5_084_279_864_873_605_078)),
+            abi.encodeWithSelector(EthV2OrderedBatchProbe.UnexpectedBalance.selector)
+        );
+        _expectTransferFailure(abi.encode(true));
+    }
+
+    function _expectTransferFailure(bytes memory reply) private {
+        MockBatchTransferToken(USDC).setReply(reply);
+        vm.prank(CALLER);
+        try EthV2OrderedBatchProbe(PROBE).observe{ value: 6 ether }(_orders()) {
+            fail();
+        } catch (bytes memory reason) {
+            assertEq(reason, abi.encodeWithSelector(EthV2OrderedBatchProbe.TransferFailed.selector));
+        }
+        assertEq(CALLER.balance, 10 ether);
+        assertEq(IERC20(WETH).balanceOf(PROBE), 0);
+        assertEq(IERC20(USDC).balanceOf(PROBE), 0);
+        assertEq(IERC20(WETH).balanceOf(address(_uni)), 1_000 ether);
+        assertEq(IERC20(USDC).balanceOf(address(_uni)), 1_025 ether);
+        assertEq(IERC20(USDC).balanceOf(address(_sushi)), 1_000 ether);
     }
 
     // These calls assert a revert so return data must be absent.

@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..commands import CommandError
 from ..models.common import canonical_json, sha256_hex
 from ..sniping.journal import ExecutionJournal
 from .gmgn_source import GmgnSource
@@ -58,10 +59,13 @@ CODE_MODULES = (
     "outcomes.py",
     "onchainos_source.py",
     "gmgn_source.py",
+    "cli_policy.py",
+    "commands.py",
     "discovery_slot.py",
 )
-# Non-SourceFailure runner errors that can be replayed as the same builtin type.
+# Runner failures that can be reconstructed exactly without storing diagnostics.
 REPLAYABLE_ERRORS: dict[str, type[Exception]] = {
+    "CommandError": CommandError,
     "OSError": OSError,
     "FileNotFoundError": FileNotFoundError,
     "PermissionError": PermissionError,
@@ -74,9 +78,14 @@ STOP_REASONS = frozenset(
 )
 
 
+def module_path(name: str) -> Path:
+    """Resolve a captured module name relative to the oasis_agent package."""
+    return Path(name) if name == "commands.py" else Path("launch", name)
+
+
 def code_identity() -> dict[str, str]:
-    here = Path(__file__).resolve().parent
-    return {name: sha256_hex((here / name).read_bytes()) for name in CODE_MODULES}
+    package = Path(__file__).resolve().parents[1]
+    return {name: sha256_hex((package / module_path(name)).read_bytes()) for name in CODE_MODULES}
 
 
 def records_digest(records: list[Record] | None) -> str | None:
@@ -460,9 +469,9 @@ def replay_session(
         raise ReplayRefused("state_not_reproducible")
     out: list[Record] = []
     cycle_results: list[Record] = []
-    complete = [c for c in cycles if c.end is not None]
-    for cycle in complete:
-        assert cycle.end is not None  # nosec B101 - filtered above
+    for cycle in cycles:
+        if cycle.end is None:
+            continue
         frozen.load(cycle)
         before = copy.deepcopy(agent.state)
         produced: list[Record] | None = None

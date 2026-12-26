@@ -189,7 +189,7 @@ def test_http_400_rpc_error_body_is_retained(monkeypatch):
             b"sensitive stderr",
         )
 
-    monkeypatch.setattr(cli.subprocess, "run", run)
+    monkeypatch.setattr(cli.commands, "run", run)
     recorder = BoundedExchangeRecorder()
     poster = cli.RetainedErrorCurlPoster("https://fixture.invalid")
     rpc = JsonRpcTransport("https://fixture.invalid", http=poster, recorder=recorder, retries=0)

@@ -7,7 +7,7 @@ read is hash pinned; historical availability and economic acceptance are separat
 import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from typing import cast
+from typing import Final, cast
 
 from eth_abi.abi import decode, encode
 from eth_hash.auto import keccak
@@ -22,6 +22,9 @@ from ..rpc.transport import RpcExchange
 from ..uniswap_v4.pool_id import pool_id_from_key
 from ..uniswap_v4.state_rpc import Slot0State
 from .price_evidence import selector
+
+# A runtime and state quorum proves neither control of a token nor its source provenance.
+_UNVERIFIED_BY_QUORUM: Final = ("token_authority_verified", "deployed_source_reproduced")
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,8 +211,7 @@ def replay_current_identity(
         "token_decimals": dict(zip(plan.tokens, decimals, strict=True)),
         "pools": pools,
         "runtime_and_state_quorum": True,
-        "token_authority_verified": False,
-        "deployed_source_reproduced": False,
+        **dict.fromkeys(_UNVERIFIED_BY_QUORUM, False),
         "target_admitted": False,
         "net_pnl": None,
         "oos_accepted": False,

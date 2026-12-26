@@ -9,13 +9,12 @@ import argparse
 import json
 import os
 import re
-import subprocess
-import sys
 import uuid
 from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from oasis_agent import commands
 from oasis_agent.evidence.rpc_validation import strict_digest, strict_json_object, strict_object
 from oasis_agent.live.gas_oracle import require_gas_oracle_pins
 from oasis_agent.live.startup_state import (
@@ -35,6 +34,8 @@ from oasis_agent.reporting.live_startup import (
 )
 from scripts import verify_live_compose as compose
 from scripts.verify_live_image_sources import source_manifest, verify
+from scripts.verify_live_isolation import SERVICE_TMPFS
+lazy from scripts import start_bounded_base as bounded
 
 VOLUMES = {
     "authority-state": "oasis-live_authority-state",
@@ -78,8 +79,8 @@ def command(
 ) -> bytes:
     if type(timeout) is not int or timeout not in (60, 210):
         raise ValueError("fixed Docker command deadline required")
-    return subprocess.run(  # nosec B603 B607 - fixed local Docker commands; no shell
-        ["docker", *args], env=env, input=payload, capture_output=True, check=True, timeout=timeout
+    return commands.run(
+        ["docker", *args], env=env, input=payload, check=True, timeout=timeout
     ).stdout
 
 
@@ -117,7 +118,7 @@ def runtime_document(image: str, rpc: dict[str, str], *, once: bool = False) -> 
             "mem_limit": "512m",
             "restart": "no",
             # Container-private tmpfs specification, not a host temporary file.
-            "tmpfs": ["/tmp:rw,noexec,nosuid,size=16m,mode=1777"],  # nosec B108
+            "tmpfs": [SERVICE_TMPFS.removeprefix("--tmpfs=")],
             # Compose interpolates document values. Import the validated RPC
             # strings by name so dollar signs in credentials stay literal.
             "environment": list(compose.RPC_NAMES),
@@ -143,7 +144,7 @@ def runtime_document(image: str, rpc: dict[str, str], *, once: bool = False) -> 
     }
 
 
-def _state_refusal(error: subprocess.CalledProcessError) -> dict:
+def _state_refusal(error: commands.Failed) -> dict:
     if (
         error.returncode != 3
         or not isinstance(error.output, bytes)
@@ -210,7 +211,7 @@ def state_preflight(
             ],
             env,
         )
-    except subprocess.CalledProcessError as error:
+    except commands.Failed as error:
         return _state_refusal(error)
     if len(output) > MAX_STATE_REPORT_BYTES:
         raise ValueError("original runtime state report exceeds size limit")
@@ -510,17 +511,9 @@ def main() -> None:
         parser.error("--start requires a new --out directory for one retained attempt")
     try:
         if args.once:
-            # Replace this compatibility CLI with the bounded command so signal
-            # handling and exit status stay owned by the one-tick supervisor.
-            os.execv(  # nosec B606 - fixed Python module, no shell
-                sys.executable,
-                [
-                    sys.executable,
-                    "-m",
-                    "scripts.start_bounded_base",
-                    f"--image={args.image}",
-                    f"--out={args.out}",
-                ],
+            # Share the supervisor's signal handling, evidence and exact exit status.
+            return bounded.exit_report(
+                bounded.run_operator(args.image, args.out, ticks=1), args.out
             )
         result = start(args.image, args.out)
     except ValueError:

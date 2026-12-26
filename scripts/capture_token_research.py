@@ -6,10 +6,7 @@ import hashlib
 import hmac
 import os
 import re
-import selectors
-import signal
 import ssl
-import subprocess
 import tempfile
 import time
 import urllib.error
@@ -20,6 +17,7 @@ from pathlib import Path
 
 import certifi
 
+from oasis_agent import commands
 from oasis_agent.evidence.rpc_validation import strict_json_object
 from oasis_agent.launch.discovery import DiscoveryPolicy, DiscoveryRequest, discover
 from oasis_agent.launch.discovery_import import import_ranking_discovery
@@ -68,56 +66,32 @@ def credentials(path: Path, names: tuple[str, ...]) -> dict[str, str]:
 def cli(args: list[str]) -> bytes:
     """Drain bounded stdout/stderr together; kill the process group on timeout/overflow."""
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
-    with (
-        tempfile.TemporaryDirectory(prefix="oasis-query-") as directory,
-        subprocess.Popen(
-            ["gmgn-cli", *args],
-            cwd=directory,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        ) as process,
-    ):
-        chunks = {"stdout": bytearray(), "stderr": bytearray()}
-        deadline = time.monotonic() + 35
+    with tempfile.TemporaryDirectory(prefix="oasis-query-") as directory:
         try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(process.stdout, selectors.EVENT_READ, "stdout")
-                selector.register(process.stderr, selectors.EVENT_READ, "stderr")
-                while selector.get_map():
-                    if time.monotonic() >= deadline:
-                        raise QueryFailure("timeout")
-                    for key, _ in selector.select(timeout=0.2):
-                        raw = os.read(key.fd, 65536)
-                        if not raw:
-                            selector.unregister(key.fileobj)
-                        else:
-                            chunks[key.data].extend(raw)
-                        if sum(map(len, chunks.values())) > MAX_BYTES:
-                            raise QueryFailure("response_too_large")
-            process.wait(timeout=max(0.01, deadline - time.monotonic()))
-            if process.returncode or chunks["stderr"]:
-                # Do not silently ignore provider warnings, including neutralized metadata.
-                text = bytes(chunks["stderr"]).lower()
-                category = "cli_exit" if process.returncode else "cli_warning"
-                if b"429" in text or b"rate_limit" in text:
-                    category = "rate_limit"
-                elif b"401" in text or b"403" in text:
-                    category = "access_denied"
-                elif b"neutralized" in text:
-                    category = "suspicious_metadata"
-                raise QueryFailure(category)
-            return bytes(chunks["stdout"])
-        finally:
-            if process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    process.kill()
-            process.wait(timeout=5)
+            result = commands.run(
+                ["gmgn-cli", *args],
+                cwd=directory,
+                env=env,
+                max_output=MAX_BYTES,
+                timeout=35,
+                check=False,
+            )
+        except commands.OutputLimit:
+            raise QueryFailure("response_too_large") from None
+        except commands.TimedOut:
+            raise QueryFailure("timeout") from None
+    if result.returncode or result.stderr:
+        # Provider warnings can indicate neutralized metadata, even on exit zero.
+        text = result.stderr.lower()
+        category = "cli_exit" if result.returncode else "cli_warning"
+        if b"429" in text or b"rate_limit" in text:
+            category = "rate_limit"
+        elif b"401" in text or b"403" in text:
+            category = "access_denied"
+        elif b"neutralized" in text:
+            category = "suspicious_metadata"
+        raise QueryFailure(category)
+    return result.stdout
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

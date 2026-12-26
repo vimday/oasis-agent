@@ -82,7 +82,8 @@ def main() -> None:
                     header["hash"],
                     rpc_quantity(header.get("timestamp")),
                 )
-                assert block.timestamp is not None
+                if type(block.timestamp) is not int or block.timestamp < 0:
+                    raise ValueError("missing or invalid wallet block timestamp")
                 age = int(datetime.now(UTC).timestamp()) - block.timestamp
                 if not -30 <= age <= 180:
                     raise ValueError("stale or future block")

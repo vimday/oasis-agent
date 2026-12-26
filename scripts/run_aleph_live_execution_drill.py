@@ -32,10 +32,8 @@ import dataclasses
 import json
 import os
 import shutil
-import signal
 import socket
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -50,6 +48,7 @@ from eth_hash.auto import keccak
 from web3 import Web3
 from web3.types import TxReceipt
 
+from oasis_agent import commands
 from oasis_agent.execution.batch_bundle import (
     BATCH_EXECUTED_TOPIC0,
     EARLY_ABORTED_TOPIC0,
@@ -101,78 +100,6 @@ _REQUIRED_ARTIFACTS: dict[str, str] = {
 }
 
 _REQUIRED_POLICY_FIELDS = ("batch_executor_address", "batch_executor_code_hash")
-
-_AUTHORITY_SUBPROCESS_CODE = r"""
-import json
-import os
-import stat
-import sys
-from pathlib import Path
-
-from oasis_agent.live.atomic_authority import AtomicExecutionPolicy
-from oasis_agent.live.atomic_authority_socket import (
-    ProfitSigningAuthorityServer,
-    make_local_key_signer,
-)
-from oasis_agent.risk.revert_budget import (
-    RollingRevertBudgetPolicy,
-    RollingRevertBudgetTracker,
-)
-
-cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-key_path = Path(cfg["key_path"])
-info = key_path.lstat()
-if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
-    raise RuntimeError("ephemeral operator key file must be mode 0600")
-key_bytes = bytes.fromhex(key_path.read_text(encoding="ascii").strip())
-
-policy = AtomicExecutionPolicy(
-    chain_id=cfg["chain_id"],
-    operator_account=cfg["operator_account"],
-    executor_address=cfg["executor_address"],
-    executor_code_hash=cfg["executor_code_hash"],
-    intent_vault_address=cfg["intent_vault_address"],
-    intent_vault_code_hash=cfg["intent_vault_code_hash"],
-    batch_executor_address=cfg["batch_executor_address"],
-    batch_executor_code_hash=cfg["batch_executor_code_hash"],
-    allowed_pools=frozenset(cfg["allowed_pools"]),
-    allowed_routers=frozenset(),
-    allowed_reactors=frozenset(),
-    allowed_profit_tokens=frozenset(cfg["allowed_profit_tokens"]),
-    max_capital_usd_micros=500_000_000,
-    max_daily_loss_usd_micros=200_000_000,
-    max_cumulative_loss_usd_micros=500_000_000,
-    max_gas_limit=2_000_000,
-    max_fee_per_gas_wei=10_000_000_000,
-    max_priority_fee_wei=1_000_000_000,
-    max_deadline_horizon_s=600,
-    release_gate_open=False,
-    rehearsal_only=True,
-)
-rb_policy = RollingRevertBudgetPolicy(
-    max_hourly_gas_burn_usd_micros=5_000_000,
-    max_deep_reverts_per_hour=2,
-    max_early_abort_gas=65_000,
-    window_seconds=3_600,
-)
-signer = make_local_key_signer(key_bytes, cfg["operator_account"])
-server = ProfitSigningAuthorityServer(
-    policy=policy,
-    state_dir=Path(cfg["state_dir"]),
-    endpoint=Path(cfg["endpoint"]),
-    key_signer=signer,
-    revert_tracker=RollingRevertBudgetTracker(rb_policy),
-    max_signatures=12,
-    ttl_seconds=300,
-    allow_rehearsal_loopback_anvil=True,
-    require_existing_state=bool(cfg["require_existing_state"]),
-)
-with server:
-    server.bind()
-    sys.stdout.write("READY\n")
-    sys.stdout.flush()
-    server.serve(max_requests=200)
-"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,7 +278,7 @@ def _start_anvil(
     chain_id: int,
     docker_image: str,
     fork_url: str | None,
-) -> tuple[subprocess.Popen[bytes], str | None]:
+) -> tuple[commands.Child, str | None]:
     container_name: str | None = None
     if backend == "native":
         cmd = [
@@ -372,77 +299,30 @@ def _start_anvil(
             cmd.extend(["--fork-url", fork_url])
     else:
         container_name = f"oasis-drill-{uuid.uuid4().hex[:12]}"
-        cmd = [
-            "docker",
-            "run",
-            "--rm",
-            "--name",
-            container_name,
-            "-p",
-            f"127.0.0.1:{port}:{port}",
-            "--entrypoint",
-            "anvil",
-            docker_image,
-            "--network",
-            "ethereum",
-            "--hardfork",
-            "cancun",
-            "--chain-id",
-            str(chain_id),
-            "--host",
-            # Container-internal bind only; host publish stays pinned to 127.0.0.1:{port}.
-            "0.0.0.0",  # nosec B104
-            "--port",
-            str(port),
-        ]
-        if fork_url:
-            cmd.extend(["--fork-url", fork_url])
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    return proc, container_name
-
-
-def _stop_anvil(proc: subprocess.Popen[bytes], container_name: str | None) -> None:
-    if container_name is not None:
-        subprocess.run(
-            ["docker", "rm", "-f", container_name],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
+        cmd = commands.docker_anvil(
+            name=container_name,
+            image=docker_image,
+            port=port,
+            chain_id=chain_id,
+            hardfork="cancun",
+            fork_url=fork_url,
         )
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+    proc = commands.Child(cmd)
+    return proc, container_name
 
 
 def _start_authority_subprocess(
     *,
     cfg_path: Path,
     env: dict[str, str],
-) -> subprocess.Popen[str]:
-    proc = subprocess.Popen(
-        [sys.executable, "-c", _AUTHORITY_SUBPROCESS_CODE, str(cfg_path)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+) -> commands.Child:
+    proc = commands.Child(
+        [sys.executable, "-m", "scripts._aleph_rehearsal", str(cfg_path)],
+        cwd=_REPO_ROOT,
         env=env,
     )
-    deadline = time.monotonic() + 10.0
-    assert proc.stdout is not None
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            stderr = proc.stderr.read() if proc.stderr else ""
-            raise RuntimeError(f"authority subprocess exited early: {stderr}")
-        line = proc.stdout.readline()
-        if line.strip() == "READY":
-            return proc
-        time.sleep(0.02)
-    proc.kill()
-    proc.wait(timeout=5)
-    raise RuntimeError("timed out waiting for authority subprocess READY signal")
+    proc.wait_ready(timeout=10)
+    return proc
 
 
 def _receipt_to_observation(receipt: TxReceipt, *, source: str) -> DualReceiptObservation:
@@ -594,18 +474,13 @@ def run_live_execution_drill(
         docker_image=docker_image,
         fork_url=fork_url,
     )
-    server_proc: subprocess.Popen[str] | None = None
+    server_proc: commands.Child | None = None
     try:
         w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 5}))
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             if anvil_proc.poll() is not None:
-                stderr = (
-                    anvil_proc.stderr.read().decode("utf-8", errors="replace")
-                    if anvil_proc.stderr
-                    else ""
-                )
-                raise RuntimeError(f"anvil exited early: {stderr}")
+                raise RuntimeError(f"anvil exited early ({anvil_proc.returncode})")
             if w3.is_connected():
                 break
             time.sleep(0.05)
@@ -773,11 +648,7 @@ def run_live_execution_drill(
         cfg_path.write_text(json.dumps(sub_cfg), encoding="utf-8")
         os.chmod(cfg_path, 0o600)
 
-        sub_env = dict(os.environ)
-        src_path = str(_REPO_ROOT / "src")
-        sub_env["PYTHONPATH"] = (
-            f"{src_path}:{sub_env['PYTHONPATH']}" if sub_env.get("PYTHONPATH") else src_path
-        )
+        sub_env = commands.rehearsal_environment()
         server_proc = _start_authority_subprocess(cfg_path=cfg_path, env=sub_env)
         client = ProfitAuthoritySocketClient(endpoint, accounts.operator.address, policy)
 
@@ -848,7 +719,8 @@ def run_live_execution_drill(
             validity=BaseValidityPredicate(block_number_max=block_num + 20),
         )
         cd1, cd1_sha = encode_execute_batch_calldata(intent_mega)
-        assert cd1[:4] == EXECUTE_BATCH_SELECTOR
+        if cd1[:4] != EXECUTE_BATCH_SELECTOR:
+            raise ValueError("unexpected batch execution selector")
 
         sim_1 = _dual_simulate_eth_call(
             w3,
@@ -1096,7 +968,7 @@ def run_live_execution_drill(
 
         # --- Step 7: SIGKILL + restart persistence & replay-refusal check ---
         status_before = client.status()
-        os.kill(server_proc.pid, signal.SIGKILL)
+        server_proc.kill()
         server_proc.wait(timeout=5)
         server_proc = None
 
@@ -1180,14 +1052,9 @@ def run_live_execution_drill(
         out_path.write_bytes(canonical_json(report_body))
         return report_body
     finally:
-        if server_proc is not None and server_proc.poll() is None:
-            server_proc.terminate()
-            try:
-                server_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                server_proc.kill()
-                server_proc.wait(timeout=5)
-        _stop_anvil(anvil_proc, container_name)
+        if server_proc is not None:
+            server_proc.close()
+        commands.stop_anvil(anvil_proc, container_name)
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 

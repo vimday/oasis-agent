@@ -1,6 +1,7 @@
 """Tests for the read-only opportunity radar API (/api/v1/radar/*)."""
 
 import json
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -78,37 +79,45 @@ def _v2_report(*, now_ms: int = NOW_MS) -> dict[str, Any]:
     """Build a Wave 4 v2-shaped radar report with top_items and Stage 7 portfolio allocator."""
     report = _v1_report(now_ms=now_ms)
     report["schema_version"] = "oasis-opportunity-radar-v2"
-    report["eqn_intelligence_and_launchpad_gate"]["eqn_news"]["top_items"] = [
+    news = report["eqn_intelligence_and_launchpad_gate"]["eqn_news"]
+    items = [
         {
-            "item_id": "cat-1",
-            "symbol": "ETH",
+            "id": "cat-1",
+            "symbols": ["ETH"],
             "kind": "oi_funding_crowding",
+            "risk_freeze": False,
             "actionable": True,
-            "confidence_bps": 8500,
-        },
-        {
-            "item_id": "cat-2",
-            "symbol": "BAD",
-            "kind": "protocol_incident_freeze",
-            "actionable": False,
             "confidence_bps": 9500,
         },
         {
-            "item_id": "cat-3",
-            "symbol": "AERO",
-            "kind": "tier1_listing",
-            # Non-bool truthy value must NOT pass strict `is True` actionable filter.
-            "actionable": "yes",
-            "confidence_bps": 7200,
+            "id": "cat-2",
+            "symbols": ["BAD"],
+            "kind": "protocol_incident_freeze",
+            "risk_freeze": True,
+            "actionable": False,
+            "confidence_bps": 8500,
         },
         {
-            "item_id": "cat-4",
-            "symbol": "VIRTUAL",
-            "kind": "fast_price_shock",
+            "id": "cat-3",
+            "symbols": ["AERO"],
+            "kind": "tier1_listing",
+            "risk_freeze": False,
             "actionable": True,
             "confidence_bps": 7800,
         },
+        {
+            "id": "cat-4",
+            "symbols": ["VIRTUAL"],
+            "kind": "fast_price_shock",
+            "risk_freeze": False,
+            "actionable": False,
+            "confidence_bps": 5000,
+        },
     ]
+    news["top_items"] = items
+    news["item_count"] = len(items)
+    news["counts_by_kind"] = dict(Counter(item["kind"] for item in items))
+    news["risk_freeze_count"] = sum(item["risk_freeze"] is True for item in items)
     report["evm_log_state_sync_and_liquidation"] = {
         "chain_id": 8453,
         "synced_pools": 12,
@@ -286,7 +295,10 @@ def test_v1_bundle_serves_all_radar_endpoints_and_etag_304(tmp_path: Path) -> No
 
 
 def test_v2_bundle_filters_catalysts_and_serves_stage7_portfolio(tmp_path: Path) -> None:
-    run_dir, digest = _write_radar_bundle(tmp_path / "radar-v2", _v2_report())
+    report = _v2_report()
+    # Non-bool truthy values must not pass the strict actionable filter.
+    report["eqn_intelligence_and_launchpad_gate"]["eqn_news"]["top_items"][-1]["actionable"] = "yes"
+    run_dir, digest = _write_radar_bundle(tmp_path / "radar-v2", report)
     with _radar_client(tmp_path, run_dir) as client:
         summary = client.get("/api/v1/radar/summary").json()
         assert summary["schema_version"] == "oasis-opportunity-radar-v2"
@@ -294,20 +306,25 @@ def test_v2_bundle_filters_catalysts_and_serves_stage7_portfolio(tmp_path: Path)
         assert summary["portfolio_available"] is True
         assert summary["execution_eligible"] is False
 
-        all_items = client.get("/api/v1/radar/catalysts").json()["items"]
-        assert [item["item_id"] for item in all_items] == ["cat-1", "cat-2", "cat-3", "cat-4"]
+        all_items = client.get("/api/v1/radar/catalysts").json()
+        assert all_items["item_count"] == all_items["matching_count"] == 4
+        assert sum(all_items["counts_by_kind"].values()) == 4
+        assert [item["id"] for item in all_items["items"]] == ["cat-1", "cat-2", "cat-3", "cat-4"]
 
         actionable = client.get(
             "/api/v1/radar/catalysts",
             params={"actionable_only": True},
         ).json()["items"]
-        assert [item["item_id"] for item in actionable] == ["cat-1", "cat-4"]
+        assert [item["id"] for item in actionable] == ["cat-1", "cat-3"]
 
         bounded = client.get(
             "/api/v1/radar/catalysts",
             params={"actionable_only": True, "limit": 1},
-        ).json()["items"]
-        assert [item["item_id"] for item in bounded] == ["cat-1"]
+        ).json()
+        assert [item["id"] for item in bounded["items"]] == ["cat-1"]
+        assert bounded["item_count"] == 4
+        assert bounded["matching_count"] == 2
+        assert bounded["truncated"] is True
 
         assert client.get("/api/v1/radar/catalysts", params={"limit": 0}).status_code == 422
         assert client.get("/api/v1/radar/catalysts", params={"limit": 201}).status_code == 422
@@ -318,6 +335,25 @@ def test_v2_bundle_filters_catalysts_and_serves_stage7_portfolio(tmp_path: Path)
         assert portfolio["radar_report_sha256"] == digest
         assert portfolio["portfolio"]["selected_sleeve_count"] == 2
         assert portfolio["portfolio"]["allocated_usd_micros"] == 125_000_000
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"item_count": 2, "counts_by_kind": {"oi_funding_crowding": 1, "tier1_listing": 1}},
+        {"counts_by_kind": {"oi_funding_crowding": 4}},
+        {"counts_by_kind": {"oi_funding_crowding": 1}},
+        {"risk_freeze_count": 0},
+        {"risk_freeze_count": 2},
+    ],
+)
+def test_radar_rejects_conflicting_counts_before_filtering(tmp_path: Path, mutation: dict) -> None:
+    report = _v2_report()
+    report["eqn_intelligence_and_launchpad_gate"]["eqn_news"].update(mutation)
+    run, _ = _write_radar_bundle(tmp_path / "radar", report)
+    with _radar_client(tmp_path, run) as client:
+        for path in (*RADAR_ROUTES, "/api/v1/radar/catalysts?limit=1&actionable_only=true"):
+            assert client.get(path).status_code == 503
 
 
 def _damage_missing_dir(run_dir: Path) -> None:

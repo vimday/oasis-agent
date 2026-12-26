@@ -288,7 +288,8 @@ class V2Route:
                     if gross_bound > best.gross_profit:
                         heappush(pending, (-gross_bound, start, end))
 
-        assert best is not None
+        if best is None:
+            raise RuntimeError("feasible V2 sizing interval produced no quote")
         residuals = tuple(
             V2SizingResidual(low, high, -neg_upper - total_cost_in_anchor)
             for neg_upper, low, high in sorted(pending)

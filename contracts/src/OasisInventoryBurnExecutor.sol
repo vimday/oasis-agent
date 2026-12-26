@@ -113,6 +113,7 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         uint256 balance, uint256 requestedAmount, uint256 minDustSentinelWei
     );
     error InsufficientRethReceived(uint256 rethReceived, uint256 minRethOut);
+    error RethOutputMismatch(uint256 reported, uint256 received);
     error BribeTransferFailed();
     error EthTransferFailed();
 
@@ -387,6 +388,7 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
     }
 
     /// @notice Replenish rETH inventory via an allowlisted adapter while keeping ETH sentinel.
+    /// @dev The adapter must report the exact rETH delivered and meet a nonzero minimum.
     function rebalanceEthToReth(
         address adapter,
         uint256 ethAmount,
@@ -409,27 +411,26 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         if (ethBalance < ethAmount || ethBalance - ethAmount < sentinel) {
             revert InsufficientEthForSentinel(ethBalance, ethAmount, sentinel);
         }
+        if (minRethOut == 0) revert ZeroAmount();
 
         // `nonReentrant` blocks reentrancy; balance delta measures authoritative rETH received.
         // forge-lint: disable-start(reentrancy-balance)
         // slither-disable-start reentrancy-balance
         uint256 rethBefore = RETH_TOKEN.balanceOf(address(this));
-        // Authoritative received rETH is measured from token balance delta below.
         // Destination is strictly restricted to allowlisted `approvedRebalanceAdapters`.
-        // forge-lint: disable-start(unused-return,arbitrary-send-eth)
-        // slither-disable-start unused-return
-        IRebalanceAdapter(adapter).swapEthForReth{ value: ethAmount }(minRethOut, deadline);
-        // slither-disable-end unused-return
-        // forge-lint: disable-end(unused-return,arbitrary-send-eth)
+        // forge-lint: disable-start(arbitrary-send-eth)
+        uint256 reported =
+            IRebalanceAdapter(adapter).swapEthForReth{ value: ethAmount }(minRethOut, deadline);
+        // forge-lint: disable-end(arbitrary-send-eth)
         uint256 rethAfter = RETH_TOKEN.balanceOf(address(this));
         // slither-disable-end reentrancy-balance
         // forge-lint: disable-end(reentrancy-balance)
 
-        if (rethAfter < rethBefore || rethAfter - rethBefore < minRethOut) {
-            rethReceived = rethAfter > rethBefore ? rethAfter - rethBefore : 0;
+        rethReceived = rethAfter > rethBefore ? rethAfter - rethBefore : 0;
+        if (rethReceived < minRethOut) {
             revert InsufficientRethReceived(rethReceived, minRethOut);
         }
-        rethReceived = rethAfter - rethBefore;
+        if (reported != rethReceived) revert RethOutputMismatch(reported, rethReceived);
         // `nonReentrant` guards the full rebalance call; event reflects settled rETH delta.
         // forge-lint: disable-next-line(reentrancy-events)
         emit InventoryRebalanced(adapter, ethAmount, rethReceived, msg.sender);

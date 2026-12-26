@@ -1,8 +1,43 @@
-"""Explicit API-to-console ownership; checked against OpenAPI in tests.
+"""Response validation and API-to-console ownership, checked against OpenAPI in tests.
 
 This is navigation metadata, never authorization. Routes and signer policies
 retain responsibility for enforcing their own capabilities.
 """
+
+from typing import Literal
+
+
+def validate_projection(value: object, *, exact: bool = False, depth: int = 0) -> None:
+    """Keep retained values representable inside a UTF-8 response envelope.
+
+    Leave nesting headroom for response models and their serializers. Evidence
+    payloads with decimal literals require byte preservation to avoid rounding.
+    """
+    if depth > 64:
+        raise ValueError("console data nested too deeply")
+    if isinstance(value, dict):
+        for key, child in value.items():
+            key.encode("utf-8")
+            validate_projection(child, exact=exact, depth=depth + 1)
+    elif isinstance(value, list):
+        for child in value:
+            validate_projection(child, exact=exact, depth=depth + 1)
+    elif isinstance(value, str):
+        value.encode("utf-8")
+    elif exact and isinstance(value, float):
+        raise ValueError("evidence number needs its original representation")
+
+
+def endpoint_kind(
+    path: str, methods: tuple[str, ...]
+) -> Literal["read", "rpc_probe", "analysis", "operation"]:
+    """Describe what a request does independently of its navigation target."""
+    if path in {"/api/v1/chains/{chain_id}/chain", "/api/v1/chains/{chain_id}/pool"}:
+        return "rpc_probe"
+    if path in {"/api/v1/research/token-score", "/api/v1/research/batch-score"}:
+        return "analysis"
+    return "read" if methods == ("GET",) else "operation"
+
 
 CONSOLE_VIEWS: dict[str, str] = {
     "/api/v1/research/token-score": "research",

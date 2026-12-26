@@ -676,8 +676,9 @@ const RESPONSES = __RESPONSES__;
 globalThis.fetch = async path => {
   const answer = RESPONSES[path];
   if (!answer) throw new Error('unexpected request ' + path);
-  return {status: answer.status, ok: answer.status >= 200 && answer.status < 300,
-    text: async () => answer.body, json: async () => JSON.parse(answer.body)};
+  return new Response(answer.body, {
+    status: answer.status, headers: {'Content-Type': 'application/json'},
+  });
 };
 const {loadSpot} = await import('./spot.js');
 await loadSpot();

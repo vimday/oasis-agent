@@ -418,20 +418,21 @@ def test_select_trace_receipts_prioritizes_inventory_and_stratifies_atomic() -> 
     chosen = select_trace_receipts(panel, 16)
     assert chosen == select_trace_receipts(panel, 16)
     assert len(chosen) == 16
-    assert [c.receipt.block_number for c in chosen] == sorted(
-        c.receipt.block_number for c in chosen
-    )
+    for candidate in chosen:
+        assert candidate.receipt is not None
+        assert candidate.block_number == candidate.receipt.block_number
+    assert [c.block_number for c in chosen] == sorted(c.block_number for c in chosen)
     inv_picked = [c for c in chosen if c.burner_class is BurnerClass.INVENTORY_LIKE]
     atm_picked = [c for c in chosen if c.burner_class is BurnerClass.ATOMIC_LIKE]
     assert len(inv_picked) == 8 and len(atm_picked) == 8
     # Spread covers both first and last inventory block
-    assert inv_picked[0].receipt.block_number == FROM_BLOCK + 1
-    assert inv_picked[-1].receipt.block_number == FROM_BLOCK + 20
+    assert inv_picked[0].block_number == FROM_BLOCK + 1
+    assert inv_picked[-1].block_number == FROM_BLOCK + 20
     # Every atomic (band, size) stratum got exactly 2 receipts, including first & last block
     stratum_counts: dict[tuple[int, int], list[int]] = {}
     for item in atm_picked:
         stratum_counts.setdefault((item.base_fee_band_index, item.size_bucket_index), []).append(
-            item.receipt.block_number
+            item.block_number
         )
     assert len(stratum_counts) == 4
     assert all(len(blks) == 2 for blks in stratum_counts.values())
@@ -472,7 +473,7 @@ def test_walk_call_tree_skips_reverted_subtrees_and_counts_all_fields() -> None:
     assert SEL_RETH_BURN == "0x42966c68"
     miner_mixed = "0x" + "95" * 10 + "AB" * 10
     miner_lower = miner_mixed.lower()
-    reverted_with_nested_bribe = [
+    reverted_with_nested_bribe: list[dict[str, Any]] = [
         {
             "type": "CALL",
             "from": BOT,
@@ -1043,7 +1044,7 @@ def test_select_trace_receipts_base_fee_bounds_and_exclude_tx_hashes() -> None:
     with pytest.raises(ValueError, match="min_base_fee_wei"):
         select_trace_receipts(panel, 10, min_base_fee_wei=-1)
     with pytest.raises(ValueError, match="min_base_fee_wei"):
-        select_trace_receipts(panel, 10, min_base_fee_wei=True)  # type: ignore[arg-type]
+        select_trace_receipts(panel, 10, min_base_fee_wei=True)
     with pytest.raises(ValueError, match="<="):
         select_trace_receipts(panel, 10, min_base_fee_wei=500_000_000, max_base_fee_wei=200_000_000)
     with pytest.raises(ValueError, match="exclude_tx_hashes"):

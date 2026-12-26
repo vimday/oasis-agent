@@ -2,6 +2,7 @@
 
 import copy
 import json
+from pathlib import Path
 
 import pytest
 from eth_abi.abi import encode
@@ -70,7 +71,7 @@ def parse(obj):
     return p.Plan.model_validate_json(json.dumps(obj))
 
 
-def setup():
+def setup(*, legacy=False):
     obj = plan_data()
     values = p.immutable_values(parse(obj))
     artifact = {
@@ -110,6 +111,13 @@ def setup():
             "immutableReferences": {str(i): [{"start": i * 32, "length": 32}] for i in range(13)},
         },
     }
+    if legacy:
+        artifact["metadata"]["sources"] = {
+            build.SOURCE: {
+                "keccak256": "0xf2652275d024746e26902f90c4b6d113228dbee0374dcc180fa8cf776babfdd1"
+            },
+            build.SAFECAST_SOURCE: {"keccak256": build.SOURCE_HASHES[build.SAFECAST_SOURCE]},
+        }
     runtime = b"".join(encode((kind,), (value,)) for kind, value in values.values())
     obj["probe_runtime_hash"] = h(runtime)
     obj["build_artifact_sha256"] = sha256_hex(canonical_json(artifact))
@@ -367,8 +375,30 @@ def test_build_materialization_rejects_tampered_artifact_even_if_rehashed(mode):
         build.materialize(parse(obj), raw)
 
 
-def test_cli_replay_binding_exclusive_output_and_failure_status(tmp_path, monkeypatch):
-    obj, artifact, runtime = setup()
+def test_probe_and_shared_callback_are_pinned_to_local_sources():
+    contracts = Path(__file__).resolve().parents[2] / "contracts"
+    for source in (build.SOURCE, "src/interfaces/IUniswapV3SwapCallback.sol"):
+        assert h((contracts / source).read_bytes()) == build.SOURCE_HASHES[source]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_replay_rejects_mixed_source_sets(legacy):
+    obj, artifact, _ = setup(legacy=legacy)
+    callback = "src/interfaces/IUniswapV3SwapCallback.sol"
+    sources = artifact["metadata"]["sources"]
+    if legacy:
+        sources[callback] = {"keccak256": build.SOURCE_HASHES[callback]}
+    else:
+        del sources[callback]
+    raw = canonical_json(artifact)
+    obj["build_artifact_sha256"] = sha256_hex(raw)
+    with pytest.raises(ValueError, match="settings_or_sources_mismatch"):
+        build.materialize(parse(obj), raw, offline_replay=True)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_cli_replay_binding_exclusive_output_and_failure_status(tmp_path, monkeypatch, legacy):
+    obj, artifact, runtime = setup(legacy=legacy)
     plan = parse(obj)
     plan_path = tmp_path / "plan.json"
     plan_path.write_bytes(canonical_json(obj))
@@ -402,7 +432,11 @@ def test_cli_replay_binding_exclusive_output_and_failure_status(tmp_path, monkey
     cap["plan_file_sha256"] = "f" * 64
     cap_path.write_bytes(canonical_json(cap))
     assert cli.main() == 2
-    assert cli.run(plan_path, artifact_path, None)["network_requests_sent"] == 0
+    if legacy:
+        with pytest.raises(ValueError, match="settings_or_sources_mismatch"):
+            cli.run(plan_path, artifact_path, None)
+    else:
+        assert cli.run(plan_path, artifact_path, None)["network_requests_sent"] == 0
 
 
 @pytest.mark.parametrize(

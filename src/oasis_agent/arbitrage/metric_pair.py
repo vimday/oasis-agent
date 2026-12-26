@@ -18,7 +18,10 @@ from .metric_v3 import IMMUTABLE_TYPES
 
 PROBE = "0x7ea6bd0d34716015ff9674546daf291077febc22"
 OBSERVER = "0x9474348ddc6a4689fe885064cc20a0c976cf3084"
-REVIEWED_ARTIFACT = "e9717bbaf9ef385ba6e09b7f58d86ee94041c7b85f205c441a6ba090a1616def"
+# Use fresh output and cache directories under the contracts/ project.
+# forge build --offline --ast src/research/MetricV3RevertingProbe.sol
+REVIEWED_ARTIFACT = "4366e89a5c90a29ce68552e61b2661a5dda68650f2414ceb98594f761ba36cb7"
+RETAINED_ARTIFACT = "e9717bbaf9ef385ba6e09b7f58d86ee94041c7b85f205c441a6ba090a1616def"
 
 
 class Design(Frozen):
@@ -44,7 +47,7 @@ class Design(Frozen):
 
     @model_validator(mode="after")
     def scope(self) -> Self:
-        if self.build_artifact_sha256 != REVIEWED_ARTIFACT:
+        if self.build_artifact_sha256 not in (REVIEWED_ARTIFACT, RETAINED_ARTIFACT):
             raise ValueError("pair_unreviewed_build_artifact")
         a, b = self.assets
         if (
@@ -179,9 +182,9 @@ def check_identity(
         or imm[3:5] != tuple(10 ** (18 - by_asset[token]) for token in imm[1:3])
     ):
         raise ValueError("pair_metric_identity_mismatch")
-    assert all(a.address is not None for a in design.assets)
     for asset in design.assets:
-        assert asset.address is not None
+        if asset.address is None:
+            raise ValueError("pair_asset_address_missing")
         if getter(asset.address, "decimals()", "uint8") != (asset.decimals,):
             raise ValueError("pair_token_decimals")
     for signature, kind, expect in (
@@ -300,7 +303,11 @@ def build_calls(
     artifact: bytes,
     cutoff: str,
     endpoint: str,
+    *,
+    offline_replay: bool = False,
 ) -> PairedCalls:
+    if design.build_artifact_sha256 == RETAINED_ARTIFACT and offline_replay is not True:
+        raise ValueError("pair_retained_build_replay_only")
     plans = []
     for start_with_a, amount in zip((True, False), design.start_amounts, strict=True):
         for metric_first in (True, False):
@@ -340,7 +347,7 @@ def build_calls(
                 ),
             )
             plans.append(plan)
-    runtime = metric_probe_build.build_runtime(plans[0], artifact)
+    runtime = metric_probe_build.build_runtime(plans[0], artifact, offline_replay=offline_replay)
     digest = "0x" + keccak(runtime).hex()
     return PairedCalls(
         tuple(p.model_copy(update={"probe_runtime_hash": digest}) for p in plans),

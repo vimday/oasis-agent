@@ -303,11 +303,11 @@ def build_position_token_ledger(
         liquidity += observation.liquidity_delta
         if not 0 <= liquidity <= UINT128_MAX:
             raise ValueError("position liquidity underflow or overflow during replay")
-        if entry.settlement_resolved:
-            assert entry.owner_amount0 is not None
-            assert entry.owner_amount1 is not None
+        if entry.owner_amount0 is not None and entry.owner_amount1 is not None:
             amount0 += entry.owner_amount0
             amount1 += entry.owner_amount1
+        elif entry.owner_amount0 is not None or entry.owner_amount1 is not None:
+            raise ValueError("settlement amounts must be both present or both absent")
         else:
             unresolved += 1
 

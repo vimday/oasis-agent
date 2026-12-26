@@ -15,8 +15,8 @@ Extends :mod:`oasis_agent.fastpath.cl_depth_quote` from single-active-tick depth
 
 2. Gas-aware cross-venue split-order optimization for exact-output rETH burns across both
    single-tick-bounded pools (zero extra RPC bitmap calls) and multi-tick pools (when
-   ``tick_deltas_by_venue`` is provided). Explicitly charges
-   ``(len(legs) - 1) * incremental_leg_gas * base_fee_wei`` and chooses a multi-venue split
+   ``tick_deltas_by_venue`` is provided). Prices each candidate with a calibrated gas schedule
+   or the legacy linear extra-leg charge. Chooses a multi-venue split
    ONLY when ``split_all_in_cost_wei < best_single_all_in_cost_wei`` or when no single venue
    can fill ``total_reth_out_wei`` inside active/reachable ticks while a split can fill 100%.
 
@@ -105,6 +105,39 @@ def _compute_spread_bps(exchange_rate_wad: int, dex_cost_wad: int | None) -> int
     if diff >= 0:
         return (diff * BPS_SCALE) // exchange_rate_wad
     return -_ceil_div((-diff) * BPS_SCALE, exchange_rate_wad)
+
+
+@dataclass(frozen=True, slots=True)
+class SplitRouteGas:
+    """Total gas units for each supported route shape, shared with the Rust ladder."""
+
+    single: int
+    ekubo_single: int
+    dual: int
+    tri: int
+
+    def __post_init__(self) -> None:
+        for name in ("single", "ekubo_single", "dual", "tri"):
+            _check_strict_int(getattr(self, name), name, low=0, high=UINT256_MAX)
+
+    def units(self, count: int, protocol: str) -> int:
+        if count == 1:
+            return self.ekubo_single if protocol == "ekubo" else self.single
+        if count == 2:
+            return self.dual
+        if count == 3:
+            return self.tri
+        raise ValueError("route_gas requires one to three active legs")
+
+    def leg_units(self, count: int, protocol: str) -> tuple[int, ...]:
+        """Nonnegative accounting allocation, even for a discounted third leg."""
+        total = self.units(count, protocol)
+        if count == 1:
+            return (total,)
+        if count == 2:
+            return (0, total)
+        second = min(self.dual, total)
+        return (0, second, total - second)
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,7 +351,10 @@ class MultiVenueSplitPlan:
                 raise ValueError("total_all_in_cost_wei must equal total_eth_in_wei + extra_gas")
             _check_strict_int(self.effective_cost_wad, "effective_cost_wad", low=1)
             if self.spread_bps is not None:
-                _check_strict_int(self.spread_bps, "spread_bps")
+                # A native overflow must not become a valid plan on Python fallback.
+                _check_strict_int(
+                    self.spread_bps, "spread_bps", low=-(1 << 127), high=(1 << 127) - 1
+                )
             if self.is_split != (len(self.legs) > 1):
                 raise ValueError("is_split must equal (len(legs) > 1)")
             if self.best_single_all_in_cost_wei is not None:
@@ -1105,7 +1141,7 @@ def _optimize_subset_greedy_and_refine(
     total_reth_out_wei: int,
     *,
     grid_chunks: int,
-    extra_leg_gas_wei: int,
+    keep_all_legs: bool,
 ) -> tuple[dict[int, int], int] | None:
     """Allocate ``total_reth_out_wei`` across ``oracles`` via marginal chunks + pairwise polish."""
     k = len(oracles)
@@ -1115,14 +1151,15 @@ def _optimize_subset_greedy_and_refine(
         return None
 
     # Phase 1: discrete marginal-cost chunk allocation.
-    num_chunks = max(grid_chunks, k * 4)
-    if num_chunks > total_reth_out_wei:
-        num_chunks = total_reth_out_wei
-    base_chunk = total_reth_out_wei // num_chunks
-    rem = total_reth_out_wei % num_chunks
+    # A discounted third leg must stay active even if its final wei costs more
+    # than the other swaps. The unconstrained pair was already evaluated separately.
+    minimum = 1 if keep_all_legs else 0
+    remaining = total_reth_out_wei - k * minimum
+    num_chunks = min(max(grid_chunks, k * 4), remaining)
+    base_chunk, rem = divmod(remaining, max(1, num_chunks))
 
-    alloc = [0] * k
-    cur_costs = [0] * k
+    alloc = [minimum] * k
+    cur_costs = [o.cost_wei(1) for o in oracles] if keep_all_legs else [0] * k
 
     for chunk_idx in range(num_chunks):
         chunk_rem = base_chunk + (1 if chunk_idx < rem else 0)
@@ -1162,8 +1199,8 @@ def _optimize_subset_greedy_and_refine(
                 pair_total = alloc[i] + alloc[j]
                 if pair_total <= 0:
                     continue
-                lo = max(0, pair_total - oracles[j].cap_reth_wei)
-                hi = min(oracles[i].cap_reth_wei, pair_total)
+                lo = max(minimum, pair_total - oracles[j].cap_reth_wei)
+                hi = min(oracles[i].cap_reth_wei, pair_total - minimum)
                 if lo >= hi:
                     continue
                 old_pair_cost = cur_costs[i] + cur_costs[j]
@@ -1188,14 +1225,13 @@ def _optimize_subset_greedy_and_refine(
     if len(active) < 2:
         return None
     swap_cost = sum(cur_costs[idx] for idx in active)
-    all_in_cost = swap_cost + (len(active) - 1) * extra_leg_gas_wei
-    return active, all_in_cost
+    return active, swap_cost
 
 
 def _build_legs_from_allocations(
     allocations: Sequence[tuple[_VenueCostOracle, int]],
     *,
-    extra_leg_gas_wei: int,
+    leg_gas_wei: Sequence[int],
 ) -> tuple[VenueSplitLeg, ...]:
     ordered = sorted(allocations, key=lambda item: (-item[1], item[0].pool.venue))
     legs: list[VenueSplitLeg] = []
@@ -1209,7 +1245,7 @@ def _build_legs_from_allocations(
                 reth_out_wei=reth_out,
                 eth_in_wei=eth_in,
                 effective_cost_wad=eff_cost,
-                marginal_gas_wei=0 if idx == 0 else extra_leg_gas_wei,
+                marginal_gas_wei=leg_gas_wei[idx],
                 ticks_crossed=ticks_crossed,
             )
         )
@@ -1223,6 +1259,7 @@ def optimize_multivenue_split_exact_out(
     *,
     base_fee_wei: int,
     incremental_leg_gas: int = DEFAULT_INCREMENTAL_LEG_GAS,
+    route_gas: SplitRouteGas | None = None,
     max_legs: int = DEFAULT_MAX_LEGS,
     tick_deltas_by_venue: Mapping[str, Sequence[TickLiquidityDelta]] | None = None,
     grid_chunks: int = DEFAULT_GRID_CHUNKS,
@@ -1231,18 +1268,18 @@ def optimize_multivenue_split_exact_out(
     """Find the gas-aware optimal single- or multi-venue exact-output route for rETH.
 
     Evaluates:
-    1. Every feasible 1-venue candidate (0 extra leg gas).
+    1. Every feasible 1-venue candidate, including the Ekubo-specific gas charge.
     2. Every feasible 2-venue split via coarse grid + exact convex integer ternary search.
     3. Multi-venue splits up to ``max_legs`` via discrete marginal-cost allocation plus
        pairwise exact integer refinement.
 
-    Explicitly charges ``(len(legs) - 1) * incremental_leg_gas * base_fee_wei`` on multi-leg
-    routes and ONLY picks a split when ``split_all_in_cost_wei < best_single_all_in_cost_wei``
-    or when NO single venue can fill ``total_reth_out_wei`` while a multi-venue split can.
+    When provided, ``route_gas`` replaces the linear extra-leg charge everywhere, including
+    the single-venue benchmark. A split must beat the best single after gas or
+    fill the requested size when no single venue can.
     """
     out_wei = _check_strict_int(total_reth_out_wei, "total_reth_out_wei", low=1)
     rate_wad = _check_strict_int(exchange_rate_wad, "exchange_rate_wad", low=1)
-    fee_wei = _check_strict_int(base_fee_wei, "base_fee_wei", low=0)
+    fee_wei = _check_strict_int(base_fee_wei, "base_fee_wei", low=0, high=UINT256_MAX)
     leg_gas = _check_strict_int(incremental_leg_gas, "incremental_leg_gas", low=0)
     checked_max_legs = _check_strict_int(max_legs, "max_legs", low=1)
     checked_chunks = _check_strict_int(grid_chunks, "grid_chunks", low=2)
@@ -1250,7 +1287,17 @@ def optimize_multivenue_split_exact_out(
     if tick_deltas_by_venue is not None and not isinstance(tick_deltas_by_venue, Mapping):
         raise TypeError("tick_deltas_by_venue must be a Mapping or None")
 
-    extra_leg_gas_wei = leg_gas * fee_wei
+    if route_gas is not None:
+        if not isinstance(route_gas, SplitRouteGas):
+            raise TypeError("route_gas must be a SplitRouteGas")
+        if checked_max_legs > 3:
+            raise ValueError("route_gas supports at most three legs")
+        largest = max(route_gas.single, route_gas.ekubo_single, route_gas.dual, route_gas.tri)
+        _check_strict_int(largest * fee_wei, "route gas cost", high=UINT256_MAX)
+
+    def _all_in(swap_wei: int, count: int, protocol: str) -> int:
+        units = (count - 1) * leg_gas if route_gas is None else route_gas.units(count, protocol)
+        return _check_strict_int(swap_wei + units * fee_wei, "all-in cost", high=UINT256_MAX)
 
     parsed_pools: list[_ParsedPool] = []
     seen_venues: set[str] = set()
@@ -1304,17 +1351,22 @@ def optimize_multivenue_split_exact_out(
     if single_candidates:
         best_single = min(
             single_candidates,
-            key=lambda o: (o.full_walk.eth_in_wei, -o.cap_reth_wei, o.pool.venue),
+            key=lambda o: (
+                _all_in(o.full_walk.eth_in_wei, 1, o.pool.protocol),
+                -o.cap_reth_wei,
+                o.pool.venue,
+            ),
         )
-        best_single_cost = best_single.full_walk.eth_in_wei
+        best_single_cost = _all_in(best_single.full_walk.eth_in_wei, 1, best_single.pool.protocol)
 
     # Track the best multi-leg split candidate: (all_in_cost, num_legs, venue_key, allocations).
     best_split_key: tuple[int, int, tuple[str, ...]] | None = None
     best_split_allocs: tuple[tuple[_VenueCostOracle, int], ...] | None = None
 
-    def _consider_split(allocs: Sequence[tuple[_VenueCostOracle, int]], all_in_cost: int) -> None:
+    def _consider_split(allocs: Sequence[tuple[_VenueCostOracle, int]], swap_cost: int) -> None:
         nonlocal best_split_key, best_split_allocs
         ordered = tuple(sorted(allocs, key=lambda item: (-item[1], item[0].pool.venue)))
+        all_in_cost = _all_in(swap_cost, len(ordered), ordered[0][0].pool.protocol)
         key = (all_in_cost, len(ordered), tuple(o.pool.venue for o, _ in ordered))
         if best_split_key is None or key < best_split_key:
             best_split_key = key
@@ -1339,7 +1391,7 @@ def optimize_multivenue_split_exact_out(
             )
             _consider_split(
                 ((oracle_a, best_x), (oracle_b, out_wei - best_x)),
-                swap_cost + extra_leg_gas_wei,
+                swap_cost,
             )
 
     # 3. Up to max_legs >= 3 via discrete marginal-cost allocation + pairwise refinement.
@@ -1371,103 +1423,81 @@ def optimize_multivenue_split_exact_out(
                     subset,
                     out_wei,
                     grid_chunks=checked_chunks,
-                    extra_leg_gas_wei=extra_leg_gas_wei,
+                    keep_all_legs=(
+                        route_gas is not None and fee_wei > 0 and route_gas.tri < route_gas.dual
+                    ),
                 )
                 if res is None:
                     continue
-                active_map, all_in = res
+                active_map, swap_cost = res
                 _consider_split(
                     tuple((subset[idx], amt) for idx, amt in active_map.items()),
-                    all_in,
+                    swap_cost,
                 )
 
-    # 4. Enforce hard economic invariant: split ONLY if strictly cheaper after extra gas,
-    #    OR if no single venue can fill total_reth_out_wei while a split CAN fill 100%.
-    if best_single is not None and best_single_cost is not None:
-        if (
-            best_split_key is not None
-            and best_split_allocs is not None
-            and best_split_key[0] < best_single_cost
-        ):
-            legs = _build_legs_from_allocations(
-                best_split_allocs, extra_leg_gas_wei=extra_leg_gas_wei
-            )
-            total_eth_in = sum(leg.eth_in_wei for leg in legs)
-            total_extra_gas = sum(leg.marginal_gas_wei for leg in legs)
-            total_all_in = total_eth_in + total_extra_gas
-            eff_cost = _ceil_div(total_all_in * WAD, out_wei)
-            return MultiVenueSplitPlan(
-                total_reth_out_wei=out_wei,
-                total_eth_in_wei=total_eth_in,
-                total_extra_gas_wei=total_extra_gas,
-                total_all_in_cost_wei=total_all_in,
-                effective_cost_wad=eff_cost,
-                spread_bps=_compute_spread_bps(rate_wad, eff_cost),
-                legs=legs,
-                best_single_venue=best_single.pool.venue,
-                best_single_all_in_cost_wei=best_single_cost,
-                savings_vs_best_single_wei=best_single_cost - total_all_in,
-                is_split=True,
-                feasible=True,
-                reasons=("split_beats_single_after_gas",),
-            )
-
-        legs = _build_legs_from_allocations(
-            ((best_single, out_wei),), extra_leg_gas_wei=extra_leg_gas_wei
+    # 4. Select once and reconcile the itemized legs against the same objective.
+    if (
+        best_split_key is not None
+        and best_split_allocs is not None
+        and (best_single_cost is None or best_split_key[0] < best_single_cost)
+    ):
+        selected = best_split_allocs
+        ranked_cost = best_split_key[0]
+        reason = (
+            "split_rescued_unfillable_single_venue"
+            if best_single_cost is None
+            else "split_beats_single_after_gas"
         )
-        eff_cost = _ceil_div(best_single_cost * WAD, out_wei)
+    elif best_single is not None and best_single_cost is not None:
+        selected = ((best_single, out_wei),)
+        ranked_cost = best_single_cost
+        reason = "single_venue_optimal"
+    else:
         return MultiVenueSplitPlan(
             total_reth_out_wei=out_wei,
-            total_eth_in_wei=best_single_cost,
+            total_eth_in_wei=None,
             total_extra_gas_wei=0,
-            total_all_in_cost_wei=best_single_cost,
-            effective_cost_wad=eff_cost,
-            spread_bps=_compute_spread_bps(rate_wad, eff_cost),
-            legs=legs,
-            best_single_venue=best_single.pool.venue,
-            best_single_all_in_cost_wei=best_single_cost,
-            savings_vs_best_single_wei=0,
-            is_split=False,
-            feasible=True,
-            reasons=("single_venue_optimal",),
-        )
-
-    if best_split_key is not None and best_split_allocs is not None:
-        legs = _build_legs_from_allocations(best_split_allocs, extra_leg_gas_wei=extra_leg_gas_wei)
-        total_eth_in = sum(leg.eth_in_wei for leg in legs)
-        total_extra_gas = sum(leg.marginal_gas_wei for leg in legs)
-        total_all_in = total_eth_in + total_extra_gas
-        eff_cost = _ceil_div(total_all_in * WAD, out_wei)
-        return MultiVenueSplitPlan(
-            total_reth_out_wei=out_wei,
-            total_eth_in_wei=total_eth_in,
-            total_extra_gas_wei=total_extra_gas,
-            total_all_in_cost_wei=total_all_in,
-            effective_cost_wad=eff_cost,
-            spread_bps=_compute_spread_bps(rate_wad, eff_cost),
-            legs=legs,
+            total_all_in_cost_wei=None,
+            effective_cost_wad=None,
+            spread_bps=None,
+            legs=(),
             best_single_venue=None,
             best_single_all_in_cost_wei=None,
             savings_vs_best_single_wei=0,
-            is_split=True,
-            feasible=True,
-            reasons=("split_rescued_unfillable_single_venue",),
+            is_split=False,
+            feasible=False,
+            reasons=("insufficient_multivenue_capacity",),
         )
 
+    charges = (
+        (0,) + (leg_gas,) * (len(selected) - 1)
+        if route_gas is None
+        else route_gas.leg_units(len(selected), selected[0][0].pool.protocol)
+    )
+    legs = _build_legs_from_allocations(
+        selected, leg_gas_wei=tuple(charge * fee_wei for charge in charges)
+    )
+    total_eth_in = sum(leg.eth_in_wei for leg in legs)
+    total_extra_gas = sum(leg.marginal_gas_wei for leg in legs)
+    if total_eth_in + total_extra_gas != ranked_cost:
+        raise ValueError("ranked route cost does not reconcile to quoted legs and gas")
+    eff_cost = _ceil_div(ranked_cost * WAD, out_wei)
     return MultiVenueSplitPlan(
         total_reth_out_wei=out_wei,
-        total_eth_in_wei=None,
-        total_extra_gas_wei=0,
-        total_all_in_cost_wei=None,
-        effective_cost_wad=None,
-        spread_bps=None,
-        legs=(),
-        best_single_venue=None,
-        best_single_all_in_cost_wei=None,
-        savings_vs_best_single_wei=0,
-        is_split=False,
-        feasible=False,
-        reasons=("insufficient_multivenue_capacity",),
+        total_eth_in_wei=total_eth_in,
+        total_extra_gas_wei=total_extra_gas,
+        total_all_in_cost_wei=ranked_cost,
+        effective_cost_wad=eff_cost,
+        spread_bps=_compute_spread_bps(rate_wad, eff_cost),
+        legs=legs,
+        best_single_venue=None if best_single is None else best_single.pool.venue,
+        best_single_all_in_cost_wei=best_single_cost,
+        savings_vs_best_single_wei=(
+            0 if best_single_cost is None else best_single_cost - ranked_cost
+        ),
+        is_split=len(legs) > 1,
+        feasible=True,
+        reasons=(reason,),
     )
 
 
@@ -1478,6 +1508,7 @@ def build_multivenue_split_ladder(
     *,
     probe_sizes_reth_wei: Sequence[int] = DEFAULT_SPLIT_LADDER_PROBE_SIZES_RETH_WEI,
     incremental_leg_gas: int = DEFAULT_INCREMENTAL_LEG_GAS,
+    route_gas: SplitRouteGas | None = None,
     max_legs: int = DEFAULT_MAX_LEGS,
     tick_deltas_by_venue: Mapping[str, Sequence[TickLiquidityDelta]] | None = None,
     grid_chunks: int = DEFAULT_GRID_CHUNKS,
@@ -1485,7 +1516,7 @@ def build_multivenue_split_ladder(
 ) -> tuple[MultiVenueSplitPlan, ...]:
     """Evaluate gas-aware cross-venue split routing across an ordered ladder of rETH burn sizes."""
     rate_wad = _check_strict_int(exchange_rate_wad, "exchange_rate_wad", low=1)
-    fee_wei = _check_strict_int(base_fee_wei, "base_fee_wei", low=0)
+    fee_wei = _check_strict_int(base_fee_wei, "base_fee_wei", low=0, high=UINT256_MAX)
     if not probe_sizes_reth_wei:
         raise ValueError("probe_sizes_reth_wei must be non-empty")
     checked_sizes = tuple(
@@ -1499,6 +1530,7 @@ def build_multivenue_split_ladder(
             rate_wad,
             base_fee_wei=fee_wei,
             incremental_leg_gas=incremental_leg_gas,
+            route_gas=route_gas,
             max_legs=max_legs,
             tick_deltas_by_venue=tick_deltas_by_venue,
             grid_chunks=grid_chunks,
@@ -1516,6 +1548,7 @@ __all__ = [
     "DEFAULT_SPLIT_LADDER_PROBE_SIZES_RETH_WEI",
     "ClMultiTickQuote",
     "MultiVenueSplitPlan",
+    "SplitRouteGas",
     "TickLiquidityDelta",
     "VenueSplitLeg",
     "build_multivenue_split_ladder",

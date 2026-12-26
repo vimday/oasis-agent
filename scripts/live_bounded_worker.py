@@ -223,6 +223,9 @@ def _deadline(_signum, _frame):
     raise TimeoutError("startup capture deadline")
 
 
+PREFLIGHT_ROOT = Path("/run/oasis-preflight")
+
+
 def capture(config, profile, plan, out):
     result = {
         "schema": "oasis.base-bounded-fresh.v1",
@@ -461,7 +464,7 @@ def main() -> None:
             return
         if args.mode == "capture":
             signal.signal(signal.SIGALRM, _deadline)
-            out = Path("/tmp/base-preflight")  # nosec B108 - dedicated container tmpfs
+            out = PREFLIGHT_ROOT / "capture"
             out.mkdir(mode=0o700)
             raise SystemExit(capture(config, profile, plan, out))
         print(canonical_json(open_stops(config, profile, plan, data["fresh"])).decode())

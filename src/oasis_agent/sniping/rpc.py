@@ -5,6 +5,7 @@ id, block, wallet nonce/balance, token code hash, quotes and simulations.
 Disagreement raises instead of returning a permissive default.
 """
 
+import math
 import ssl
 import time
 import urllib.parse
@@ -251,7 +252,15 @@ class JsonRpc:
         self, tx_hash: str, provider: str = "primary"
     ) -> dict[str, Any] | None:
         result = self.call("eth_getTransactionReceipt", [tx_hash], provider)
-        return result if result is not None else None
+        if result is None:
+            return None
+        if (
+            not isinstance(result, dict)
+            or result.get("transactionHash") != tx_hash
+            or result.get("status") not in ("0x0", "0x1")
+        ):
+            raise RpcError(f"invalid transaction receipt from {provider}")
+        return result
 
     def get_logs(self, params: dict[str, Any], provider: str = "primary") -> list[dict[str, Any]]:
         result = self.call("eth_getLogs", [params], provider)
@@ -285,9 +294,10 @@ class JsonRpc:
         return str(self.call("eth_call", [payload, self._pinned(block)], provider))
 
     def wait_receipt(self, tx_hash: str, timeout_s: float | None = None) -> dict[str, Any]:
-        deadline = time.monotonic() + (
-            timeout_s if timeout_s is not None else self.config.receipt_timeout_ms / 1000
-        )
+        timeout = timeout_s if timeout_s is not None else self.config.receipt_timeout_ms / 1000
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise TimeoutError(f"receipt timeout for {tx_hash}")
+        deadline = time.monotonic() + timeout
         pending = {
             self._workers.submit(self.get_transaction_receipt, tx_hash, provider): provider
             for provider in ("primary", "secondary")
@@ -300,15 +310,20 @@ class JsonRpc:
                     return_when=FIRST_COMPLETED,
                 )
                 retry = []
+                receipt = None
                 for future in completed:
                     provider = pending.pop(future)
-                    try:
-                        receipt = future.result()
-                        if receipt is not None:
-                            return receipt
-                    except Exception:  # noqa: BLE001
-                        pass
-                    retry.append(provider)
+                    # _post already applied its retry policy. Propagate refusals and exhausted
+                    # reads to the caller's unresolved-submission latch. Only null means pending.
+                    result = future.result()
+                    if result is None:
+                        retry.append(provider)
+                    elif receipt is not None and result != receipt:
+                        raise RpcError("simultaneous receipt responses disagree")
+                    else:
+                        receipt = result
+                if receipt is not None:
+                    return receipt
                 if retry:
                     time.sleep(min(0.25, max(0, deadline - time.monotonic())))
                     for provider in retry:

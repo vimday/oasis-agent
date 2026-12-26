@@ -182,10 +182,16 @@ def test_check_batch_executor_policy_support_matches_branch_state() -> None:
     not _has_batch_policy_fields(),
     reason="requires batch_executor_* fields in AtomicExecutionPolicy",
 )
-def test_full_live_execution_drill_e2e(tmp_path: Path) -> None:
+def test_full_live_execution_drill_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     artifacts_dir = Path("contracts/out")
     if not (artifacts_dir / "OasisBatchCycleExecutor.sol/OasisBatchCycleExecutor.json").is_file():
         pytest.skip("contracts/out artifacts not built")
+    # Module startup must not import a same-named package from the operator's cwd.
+    shadow = tmp_path / "scripts"
+    shadow.mkdir()
+    (shadow / "__init__.py").write_text("raise RuntimeError('foreign package loaded')")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     out_file = tmp_path / "drill_report.json"
     report = run_live_execution_drill(out_path=out_file, artifacts_dir=artifacts_dir)
     assert report["execution_eligible"] is False

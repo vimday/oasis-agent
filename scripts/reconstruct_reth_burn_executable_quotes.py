@@ -8,9 +8,13 @@ Submodes:
    recorded SHA-256. Decodes raw receipt logs for Ekubo Core anonymous swaps, Uniswap v4
    ``PoolManager`` ``Swap`` events, and Uniswap v3 ``Swap`` events, classifies each receipt by
    venue (``ekubo_only``, ``univ4_only``, ``univ3_only``, ``multi_venue``, ``inventory_only``,
-   ``other``), empirically locks UniV4 sign/leg conventions against ``TokensBurned.reth_wei``,
+   ``other``), checks direct-pool identity, swap direction and the raw ``TokensBurned`` logs,
    and computes exact realized gross, net-before-bribe, spread bps, and gas share of gross bps
    for single-venue fills matching ``tx_reth_burned_wei`` (exact or within 1 wei dust tolerance).
+   With ``--direct-quote-shadow``, replays block-pinned, preissued exact-output quotes
+   against independently captured receipts. Multi-level sessions report separately
+   exact level matches, interior curve evaluations and unpriced transactions.
+   Dust, post-hoc resizing and curve evaluations do not qualify for the fixed-size test.
 2. Full mode (default): runs BOTH the offline receipt-fill decoder AND ledger-bounded archive
    pre-state ``N - 1`` reads via one ``Multicall3.aggregate3`` ``eth_call`` per selected burn
    block. Each call bundles ``getBlockNumber()``, ``getBlockHash(N - 2)``,
@@ -50,6 +54,7 @@ from oasis_agent.fastpath.burn_competition import (
     BPS_SCALE,
     RETH_TOKEN,
     SIZE_BUCKET_LABELS,
+    TOKENS_BURNED_TOPIC0,
     WETH,
     BurnerClass,
     BurnPanel,
@@ -63,8 +68,17 @@ from oasis_agent.fastpath.burn_competition import (
     load_burn_panel,
     nearest_rank,
 )
+from oasis_agent.fastpath.cl_tick_probe import UNIV4_C1ACF514_POOL_ID, UNIV4_E8CD99D0_POOL_ID
+from oasis_agent.fastpath.ekubo_math import EKUBO_CORE, EKUBO_ETH_RETH_POOL_ID
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
+
+# Keep the original file entry point usable outside the repository working directory.
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts import collect_reth_burn_panel as panel_codec
+from scripts.replay_reth_direct_quotes import validate_direct_quotes
 
 SCHEMA = "oasis.reth-burn-executable-quotes.v1"
 RESUME_SCHEMA = "oasis.reth-burn-executable-quotes-resume.v1"
@@ -73,7 +87,6 @@ DEFAULT_RPC_URL = "https://eth.drpc.org"
 SOURCE_ALIAS = "drpc"
 
 MULTICALL3 = "0xca11bde05977b3631167028862be2a173976ca11"
-EKUBO_CORE = "0x00000000000014aa86c5d3c41765bb24e11bd701"
 UNIV4_POOL_MANAGER = "0x000000000004444c5dc75cb358380d2e3de08a90"
 UNIV4_STATE_VIEW = "0x7ffe42c4a5deea5b0fec41c94c136cf115597227"
 UNIV3_QUOTER_V2 = "0x61ffe014ba17989e743c5f6cb21bf9697530b21e"
@@ -85,28 +98,10 @@ UNIV3_POOLS: tuple[tuple[str, int], ...] = (
 )
 KNOWN_UNIV3_POOL_FEES: dict[str, int] = dict(UNIV3_POOLS)
 
-
-def _hash32_from_u64s(w0: int, w1: int, w2: int, w3: int) -> str:
-    return f"0x{w0:016x}{w1:016x}{w2:016x}{w3:016x}"
-
-
-# Dominant Ethereum Mainnet ETH/rETH pool IDs (constructed from uint64 words to avoid
-# false-positive secret-scanner high-entropy hex alerts).
-# Ekubo Core ETH/rETH pool (prefix 0x964a...8116)
-EKUBO_ETH_RETH_POOL_ID = _hash32_from_u64s(
-    10829494816963712457,
-    4162173450128614871,
-    9192965390433985472,
-    15977819801094816022,
-)
-# Uniswap v4 ETH/rETH pool (prefix 0xf24a...4f4d)
-UNIV4_ETH_RETH_POOL_ID = _hash32_from_u64s(
-    17459031321955731823,
-    13979283584875803239,
-    7217297585907875311,
-    8607085302808006477,
-)
-DEFAULT_UNIV4_POOL_IDS: tuple[str, ...] = (UNIV4_ETH_RETH_POOL_ID,)
+# Mainnet direct pools from the shadow monitor. Both have native ETH as currency0.
+# A receipt, a nearby spot price or a CLI-supplied pool ID cannot extend this set.
+UNIV4_ETH_RETH_POOL_ID = UNIV4_C1ACF514_POOL_ID
+DEFAULT_UNIV4_POOL_IDS = (UNIV4_C1ACF514_POOL_ID, UNIV4_E8CD99D0_POOL_ID)
 
 UNIV4_SWAP_TOPIC0 = (
     "0x" + keccak(b"Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)").hex()
@@ -126,11 +121,9 @@ VENUE_CLASSES: tuple[str, ...] = (
 )
 EXACT_MATCH_KINDS = frozenset({"exact", "exact_multi_swap"})
 DUST_MATCH_KINDS = frozenset({"dust_1wei", "dust_1wei_multi_swap"})
-REALIZED_MATCH_KINDS = EXACT_MATCH_KINDS | DUST_MATCH_KINDS
 
-EKUBO_MIN_SWAP_DATA_BYTES = 84
+EKUBO_SWAP_DATA_BYTES = 116
 DUST_TOLERANCE_WEI = 1
-MAX_DISCOVERED_V4_POOLS = 8
 
 WAD = 10**18
 FEE_DENOMINATOR = 1_000_000
@@ -406,6 +399,8 @@ def _allocate_ceil(total: int, weight: int, weight_sum: int, count: int) -> int:
 def _safe_child_file(root: Path, rpc_dir: Path, rel_path: str, label: str) -> Path:
     if not isinstance(rel_path, str) or not rel_path or rel_path.startswith("/"):
         raise ValueError(f"{label} must be a relative path inside rpc/")
+    if Path(rel_path).parts[:1] != ("rpc",) or ".." in Path(rel_path).parts:
+        raise ValueError(f"{label} escapes rpc/")
     candidate = root / rel_path
     # Walk every path component under root to refuse symlinks anywhere along the path.
     cur = root
@@ -420,7 +415,7 @@ def _safe_child_file(root: Path, rpc_dir: Path, rel_path: str, label: str) -> Pa
 
 
 def _verify_raw_receipt_matches_panel(
-    receipt: ReceiptRecord, raw_receipt: Mapping[str, Any]
+    receipt: ReceiptRecord, raw_receipt: Mapping[str, Any], burns: Sequence[BurnRecord]
 ) -> None:
     tx_hash = _hash32(raw_receipt.get("transactionHash"), "raw_receipt.transactionHash")
     if tx_hash != receipt.tx_hash:
@@ -449,54 +444,243 @@ def _verify_raw_receipt_matches_panel(
             f"retained receipt {tx_hash} effectiveGasPrice {eff_price} != "
             f"{receipt.effective_gas_price_wei}"
         )
+    if receipt.base_fee_wei is None or receipt.priority_fee_wei != eff_price - receipt.base_fee_wei:
+        raise ValueError("receipt priority fee disagrees with effective gas price and base fee")
     raw_logs = raw_receipt.get("logs")
     if not isinstance(raw_logs, list) or len(raw_logs) != len(receipt.logs):
         raise ValueError(f"retained receipt {tx_hash} log count disagrees with panel")
+    block_hash = _hash32(raw_receipt.get("blockHash"), "raw_receipt.blockHash")
+    tx_index = _qty(raw_receipt.get("transactionIndex"), "raw_receipt.transactionIndex")
+    if any(b.tx_index != tx_index for b in burns):
+        raise ValueError(f"retained receipt {tx_hash} transactionIndex disagrees with panel")
+    pending = {b.log_index: b for b in burns}
+    last_index = -1
     for idx, (raw_log, panel_log) in enumerate(zip(raw_logs, receipt.logs, strict=True)):
         if not isinstance(raw_log, dict):
             raise ValueError(f"retained receipt {tx_hash} logs[{idx}] is not an object")
-        if "removed" in raw_log and raw_log["removed"] is not False:
-            raise ValueError(f"retained receipt {tx_hash} logs[{idx}] is removed")
-        addr = _address(raw_log.get("address"), f"raw_receipt.logs[{idx}].address")
-        topics = raw_log.get("topics")
-        if not isinstance(topics, list):
-            raise ValueError(f"retained receipt {tx_hash} logs[{idx}].topics is not a list")
-        topic0 = _hash32(topics[0], f"raw_receipt.logs[{idx}].topics[0]") if topics else None
+        addr, topics, data, log_index = _raw_log_fields(raw_log, idx)
+        if (
+            raw_log.get("logIndex") is None
+            or log_index <= last_index
+            or _hash32(raw_log.get("transactionHash"), "log.transactionHash") != tx_hash
+            or _qty(raw_log.get("transactionIndex"), "log.transactionIndex") != tx_index
+            or _qty(raw_log.get("blockNumber"), "log.blockNumber") != block_num
+            or _hash32(raw_log.get("blockHash"), "log.blockHash") != block_hash
+        ):
+            raise ValueError(f"retained receipt {tx_hash} logs[{idx}] has inconsistent identity")
+        last_index = log_index
+        topic0 = topics[0] if topics else None
         if addr != panel_log.address or topic0 != panel_log.topic0:
             raise ValueError(f"retained receipt {tx_hash} logs[{idx}] disagrees with panel")
+        if addr == RETH_TOKEN and topic0 == TOKENS_BURNED_TOPIC0:
+            burn = pending.pop(log_index, None)
+            if (
+                burn is None
+                or len(topics) != 2
+                or len(data) != 96
+                or _topic_address(topics[1], "TokensBurned.burner") != burn.burner
+                or _word_uint(data[:32], "TokensBurned.reth") != burn.reth_wei
+                or _word_uint(data[32:64], "TokensBurned.eth") != burn.eth_wei
+            ):
+                raise ValueError(f"retained receipt {tx_hash} TokensBurned disagrees with panel")
+    if pending:
+        raise ValueError(f"retained receipt {tx_hash} missing panel TokensBurned logs")
+
+
+def _replay_logs(
+    params: list[Any],
+    result: object,
+    cursor: int,
+    last_block: int,
+    events: dict[tuple[int, int], dict[str, Any]],
+) -> int:
+    """Require the collector's unfiltered burn query for each adjacent inclusive range."""
+    if len(params) != 1 or not isinstance(params[0], dict) or not isinstance(result, list):
+        raise ValueError("invalid retained eth_getLogs request or response")
+    end = _qty(params[0].get("toBlock"), "eth_getLogs.toBlock")
+    if not cursor <= end <= last_block or params[0] != {
+        "fromBlock": hex(cursor),
+        "toBlock": hex(end),
+        "address": RETH_TOKEN,
+        "topics": [TOKENS_BURNED_TOPIC0],
+    }:
+        raise ValueError("eth_getLogs range or burn filter differs from panel")
+    for raw in result:
+        event = panel_codec.decode_tokens_burned_log(raw)
+        key = event["block_number"], event["log_index"]
+        if not cursor <= key[0] <= end or key in events:
+            raise ValueError("duplicate or out-of-window TokensBurned position")
+        events[key] = event
+    return end + 1
+
+
+def _replay_fees(
+    params: list[Any], result: object, panel: BurnPanel, base_fees: dict[int, int]
+) -> None:
+    if len(params) != 3 or params[2] != [] or not isinstance(result, dict):
+        raise ValueError("invalid retained eth_feeHistory request or response")
+    count = _qty(params[0], "feeHistory.count")
+    newest = _qty(params[1], "feeHistory.newest")
+    oldest = newest - count + 1
+    if (
+        not 1 <= count <= panel_codec.FEE_HISTORY_MAX_BLOCKS
+        or not panel.from_block <= oldest <= newest <= panel.to_block
+    ):
+        raise ValueError("invalid feeHistory range")
+    # Ignore the trailing projection and the non-financial gasUsedRatio field.
+    fees = panel_codec.map_fee_history(result, oldest, count)
+    if base_fees.keys() & fees.keys():
+        raise ValueError("overlapping feeHistory ranges")
+    base_fees.update(fees)
+
+
+def _verify_block_positions(
+    panel: BurnPanel,
+    events: Mapping[tuple[int, int], Mapping[str, Any]],
+    base_fees: Mapping[int, int],
+    block_hashes: dict[int, str],
+    receipts: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Reconcile sampled and unsampled events at block-global transaction and log slots."""
+    if len(events) != len(panel.burns):
+        raise ValueError("retained TokensBurned count disagrees with panel")
+    tx_slots: dict[tuple[int, int], str] = {}
+    log_slots: dict[tuple[int, int], int] = {}
+    timestamps: dict[int, int] = {}
+    for burn in panel.burns:
+        block = burn.block_number
+        key = block, burn.log_index
+        item = events.get(key)
+        if item is None or any(
+            item[field] != getattr(burn, field)
+            for field in ("tx_hash", "tx_index", "burner", "reth_wei", "eth_wei")
+        ):
+            raise ValueError("retained TokensBurned disagrees with panel")
+        if block not in base_fees or base_fees[block] != burn.base_fee_wei:
+            raise ValueError("burn base_fee_wei disagrees with retained feeHistory")
+        if (
+            block_hashes.setdefault(block, item["block_hash"]) != item["block_hash"]
+            or timestamps.setdefault(block, item["time"]) != item["time"]
+            or tx_slots.setdefault((block, burn.tx_index), burn.tx_hash) != burn.tx_hash
+        ):
+            raise ValueError("inconsistent block hash, event time or transaction position")
+        log_slots[key] = burn.tx_index
+    if len(set(block_hashes.values())) != len(block_hashes):
+        raise ValueError("one block hash used at multiple heights")
+
+    for receipt in panel.receipts:
+        raw = receipts[receipt.tx_hash]["raw_receipt"]
+        block = receipt.block_number
+        if _hash32(raw["blockHash"], "receipt.blockHash") != block_hashes[block]:
+            raise ValueError("receipt block hash differs from retained eth_getLogs")
+        index = _qty(raw["transactionIndex"], "receipt.transactionIndex")
+        for log in raw["logs"]:
+            key = block, _qty(log["logIndex"], "receipt.logIndex")
+            if log_slots.setdefault(key, index) != index:
+                raise ValueError("conflicting log position across transactions")
+            if key in events and panel_codec.decode_tokens_burned_log(log) != events[key]:
+                raise ValueError("receipt TokensBurned differs from retained eth_getLogs")
+    # Filtering out unsampled transactions may leave holes but never reverse log order.
+    previous: dict[int, int] = {}
+    for (block, _), index in sorted(log_slots.items()):
+        if index < previous.get(block, 0):
+            raise ValueError("log order disagrees with transaction order")
+        previous[block] = index
+
+
+def _verify_retained_costs(
+    panel: BurnPanel,
+    base_fees: Mapping[int, int],
+    headers: Mapping[int, Mapping[str, Any]],
+    traces: Mapping[str, Any],
+    receipts: Mapping[str, Mapping[str, Any]],
+) -> None:
+    for block, header in headers.items():
+        if (
+            block in base_fees
+            and "baseFeePerGas" in header
+            and _qty(header["baseFeePerGas"], "header.baseFeePerGas") != base_fees[block]
+        ):
+            raise ValueError("retained block base fee conflicts with feeHistory")
+    probe = panel.trace_probe
+    if probe.coinbase_transfer_wei is None:
+        return
+    tx = probe.tx_hash
+    if probe.status != "supported" or tx is None or tx not in receipts:
+        raise ValueError("traced payment lacks a matching receipt")
+    raw = receipts[tx]["raw_receipt"]
+    trace_header = headers.get(_qty(raw["blockNumber"], "trace.blockNumber"))
+    frame = traces.get(tx)
+    if (
+        trace_header is None
+        or not isinstance(frame, dict)
+        or frame.get("type") != "CALL"
+        or frame.get("error")
+        or frame.get("revertReason")
+        or _address(frame.get("from"), "trace.from") != raw["from"].lower()
+        or _address(frame.get("to"), "trace.to") != (raw.get("to") or "").lower()
+    ):
+        raise ValueError("missing, reverted or unrelated retained payment trace")
+    miner = _address(trace_header.get("miner"), "header.miner")
+    if panel_codec.coinbase_transfer_wei(frame, miner) != probe.coinbase_transfer_wei:
+        raise ValueError("retained payment trace disagrees with panel")
 
 
 def load_verified_panel_receipts(
-    panel_path: Path,
+    panel_path: Path, *, retained_headers: dict[int, dict[str, Any]] | None = None
 ) -> tuple[BurnPanel, dict[str, dict[str, Any]], dict[str, Any]]:
     """Load panel and verify EVERY evidence file's SHA-256 + every receipt's retained raw bytes.
 
     Returns ``(panel, verified_receipts_by_tx, evidence_summary)``. Fails closed on any
     missing file, symlink, path escape, SHA-256 mismatch, malformed receipt JSON, conflicting
-    duplicate receipt, or panel-vs-retained-receipt disagreement.
+    duplicate receipt, or panel-vs-retained-receipt disagreement. On success, optionally
+    accumulate returned block headers by height, with a hash-only fallback for the head.
     """
-    panel = load_burn_panel(panel_path)
-    if panel.fault is not None:
-        raise ValueError("panel carries a collector fault; refusing a partial panel")
-    if not panel.burns:
-        raise ValueError("panel has no burns")
-    if panel_path.is_symlink():
-        raise ValueError(f"refusing symlink panel path: {panel_path}")
+    # macOS exposes /var and /tmp as system aliases for the corresponding /private paths.
+    for part in (panel_path, *panel_path.absolute().parents):
+        if part.is_symlink() and not (
+            sys.platform == "darwin"
+            and part.parent == Path("/")
+            and part.name in {"var", "tmp"}
+            and part.resolve() == Path("/private") / part.name
+        ):
+            raise ValueError("refusing symlink panel path")
+    if not panel_path.is_file():
+        raise ValueError(f"panel file not found: {panel_path}")
+    if panel_path.stat().st_size > MAX_PANEL_BYTES:
+        raise ValueError("panel exceeds bounded byte limit")
     raw_panel_bytes = panel_path.read_bytes()
     if len(raw_panel_bytes) > MAX_PANEL_BYTES:
         raise ValueError("panel exceeds bounded byte limit")
     raw_panel = _strict_json(raw_panel_bytes)
     if not isinstance(raw_panel, dict):
         raise ValueError("panel root must be an object")
+    # Validate exactly the bytes used to resolve the evidence manifest.
+    panel = load_burn_panel(raw_panel)
+    if panel.fault is not None:
+        raise ValueError("panel carries a collector fault; refusing a partial panel")
+    if not panel.burns:
+        raise ValueError("panel has no burns")
     evidence = raw_panel.get("evidence")
     if not isinstance(evidence, list):
         raise ValueError("panel evidence must be a list")
 
     panel_dir = panel_path.parent
-    if panel_dir.is_symlink():
-        raise ValueError(f"refusing symlink panel directory: {panel_dir}")
     panel_root = panel_dir.resolve()
-    rpc_dir = (panel_root / "rpc").resolve()
+    rpc_dir = panel_root / "rpc"
+    if rpc_dir.is_symlink():
+        raise ValueError("refusing symlink rpc/ directory")
+    events: dict[tuple[int, int], dict[str, Any]] = {}
+    base_fees: dict[int, int] = {}
+    block_hashes = {panel.head_block: panel.head_block_hash}
+    if retained_headers is not None:
+        for height, prior in retained_headers.items():
+            prior_hash = _hash32(prior.get("hash"), "retained header hash")
+            if block_hashes.setdefault(height, prior_hash) != prior_hash:
+                raise ValueError("conflicting retained head hash")
+    headers: dict[int, dict[str, Any]] = {}
+    traces: dict[str, Any] = {}
+    cursor = panel.from_block
 
     retained_receipts: dict[str, dict[str, Any]] = {}
     verified_entries = 0
@@ -517,6 +701,8 @@ def load_verified_panel_receipts(
             str(entry.get("response_path")),
             f"evidence[{call_id}].response_path",
         )
+        if max(req_path.stat().st_size, resp_path.stat().st_size) > MAX_PANEL_BYTES:
+            raise ValueError(f"evidence[{call_id}] exceeds bounded byte limit")
         req_bytes = req_path.read_bytes()
         resp_bytes = resp_path.read_bytes()
         if len(req_bytes) > MAX_PANEL_BYTES or len(resp_bytes) > MAX_PANEL_BYTES:
@@ -527,31 +713,66 @@ def load_verified_panel_receipts(
             raise ValueError(f"panel evidence[{call_id}] response_sha256 mismatch")
         verified_entries += 1
 
-        if method != "eth_getTransactionReceipt" or status_code != 200:
-            continue
         req_env = _strict_json(req_bytes)
         if (
             not isinstance(req_env, dict)
             or req_env.get("jsonrpc") != "2.0"
-            or req_env.get("id") != call_id
-            or req_env.get("method") != "eth_getTransactionReceipt"
+            or type(req_env.get("id")) is not int
+            or req_env["id"] != call_id
+            or req_env.get("method") != method
+            or method not in panel_codec.ALLOWED_METHODS
+            or not isinstance(req_env.get("params"), list)
         ):
             raise ValueError(f"panel evidence[{call_id}] retained request does not match metadata")
-        params = req_env.get("params")
-        if not isinstance(params, list) or len(params) != 1:
-            raise ValueError(f"panel evidence[{call_id}] receipt request params invalid")
-        req_tx = _hash32(params[0], f"evidence[{call_id}].params[0]")
-
-        resp_env = _strict_json(resp_bytes)
+        params = req_env["params"]
+        if status_code != 200:
+            continue  # Retain hashes of prior failed attempts, but never count them as coverage.
+        resp_env = panel_codec._strict_json(resp_bytes, allow_float=method == "eth_feeHistory")
         if (
             not isinstance(resp_env, dict)
             or resp_env.get("jsonrpc") != "2.0"
-            or resp_env.get("id") != call_id
+            or type(resp_env.get("id")) is not int
+            or resp_env["id"] != call_id
+            or ("error" in resp_env) == ("result" in resp_env)
         ):
             raise ValueError(f"panel evidence[{call_id}] retained response envelope invalid")
         if "error" in resp_env:
             continue
-        raw_receipt = resp_env.get("result")
+        result = resp_env["result"]
+        if method == "eth_getLogs":
+            cursor = _replay_logs(params, result, cursor, panel.to_block, events)
+            continue
+        if method == "eth_feeHistory":
+            _replay_fees(params, result, panel, base_fees)
+            continue
+        if method == "eth_getBlockByNumber":
+            if len(params) != 2 or params[1] is not False or not isinstance(result, dict):
+                raise ValueError("invalid retained header")
+            block = _qty(result.get("number"), "header.number")
+            digest = _hash32(result.get("hash"), "header.hash")
+            expected = panel.head_block if params[0] == "latest" else _qty(params[0], "header.tag")
+            if block != expected or block_hashes.setdefault(block, digest) != digest:
+                raise ValueError("conflicting retained header identity")
+            if block in headers and canonical_json(headers[block]) != canonical_json(result):
+                raise ValueError("conflicting retained headers")
+            headers[block] = result
+            continue
+        if method == "debug_traceTransaction":
+            if len(params) != 2 or canonical_json(params[1]) != canonical_json(
+                panel_codec.TRACE_CONFIG
+            ):
+                raise ValueError("unexpected trace probe configuration")
+            tx = _hash32(params[0], "trace.txHash")
+            if tx in traces:
+                raise ValueError("duplicate retained trace probe")
+            traces[tx] = result
+            continue
+        if method != "eth_getTransactionReceipt":
+            raise ValueError("unexpected retained RPC method")
+        if len(params) != 1:
+            raise ValueError(f"panel evidence[{call_id}] receipt request params invalid")
+        req_tx = _hash32(params[0], f"evidence[{call_id}].params[0]")
+        raw_receipt = result
         if not isinstance(raw_receipt, dict):
             raise ValueError(f"panel evidence[{call_id}] receipt result is not an object")
         resp_tx = _hash32(raw_receipt.get("transactionHash"), f"evidence[{call_id}].txHash")
@@ -563,11 +784,15 @@ def load_verified_panel_receipts(
             raise ValueError(f"conflicting retained receipts for tx {req_tx}")
         retained_receipts[req_tx] = {
             "evidence_id": call_id,
+            "request_sha256": entry["request_sha256"],
             "response_sha256": resp_sha,
             "raw_receipt": raw_receipt,
         }
         receipt_entries_verified += 1
 
+    burns_by_tx: dict[str, list[BurnRecord]] = defaultdict(list)
+    for burn in panel.burns:
+        burns_by_tx[burn.tx_hash].append(burn)
     verified_for_panel: dict[str, dict[str, Any]] = {}
     for receipt in panel.receipts:
         matched = retained_receipts.get(receipt.tx_hash)
@@ -575,8 +800,31 @@ def load_verified_panel_receipts(
             raise ValueError(
                 f"panel receipt {receipt.tx_hash} missing verified retained rpc/ response file"
             )
-        _verify_raw_receipt_matches_panel(receipt, matched["raw_receipt"])
+        _verify_raw_receipt_matches_panel(
+            receipt, matched["raw_receipt"], burns_by_tx[receipt.tx_hash]
+        )
         verified_for_panel[receipt.tx_hash] = matched
+
+    if len(verified_for_panel) != len(retained_receipts):
+        raise ValueError("retained receipt omitted from panel")
+    if verified_entries != panel.requests_used or cursor != panel.to_block + 1:
+        raise ValueError("incomplete panel evidence count or eth_getLogs coverage")
+    _verify_block_positions(panel, events, base_fees, block_hashes, verified_for_panel)
+    _verify_retained_costs(panel, base_fees, headers, traces, verified_for_panel)
+
+    if retained_headers is not None:
+        # Block hashes were reconciled above, including against prior panels. Never replace
+        # a complete header with a hash-only fallback or publish a partial merge on failure.
+        headers.setdefault(panel.head_block, {"hash": panel.head_block_hash})
+        for height in headers.keys() & retained_headers.keys():
+            prior = retained_headers[height]
+            if headers[height].keys() == {"hash"}:
+                headers[height] = prior
+            elif prior.keys() != {"hash"} and canonical_json(prior) != canonical_json(
+                headers[height]
+            ):
+                raise ValueError("conflicting retained headers across panels")
+        retained_headers.update(headers)
 
     summary = {
         "panel_evidence_entries_checked": verified_entries,
@@ -612,10 +860,12 @@ def _raw_log_fields(log: Mapping[str, Any], position: int) -> tuple[str, list[st
 def decode_ekubo_swap_log(
     log: Mapping[str, Any], receipt_log_position: int
 ) -> dict[str, Any] | None:
-    """Decode one Ekubo Core anonymous swap log (``topics == []``, ``len(data) >= 84`` bytes)."""
+    """Decode the 116-byte anonymous Core swap, including its 32-byte post-state suffix."""
     address, topics, data, log_index = _raw_log_fields(log, receipt_log_position)
-    if address != EKUBO_CORE or len(topics) != 0 or len(data) < EKUBO_MIN_SWAP_DATA_BYTES:
+    if address != EKUBO_CORE or topics:
         return None
+    if len(data) != EKUBO_SWAP_DATA_BYTES:
+        _malformed(f"expected 116 bytes in Ekubo Core anonymous swap, got {len(data)}")
     sender = "0x" + data[0:20].hex()
     pool_id = "0x" + data[20:52].hex()
     delta0 = int.from_bytes(data[52:68], "big", signed=True)
@@ -662,7 +912,7 @@ def decode_univ4_swap_log(
         "liquidity": liquidity,
         "tick": tick,
         "fee_pips": fee_pips,
-        "is_known_eth_reth_pool": pool_id == UNIV4_ETH_RETH_POOL_ID,
+        "is_known_eth_reth_pool": pool_id in DEFAULT_UNIV4_POOL_IDS,
     }
 
 
@@ -729,41 +979,20 @@ def _match_ekubo_fill(
 ) -> dict[str, Any]:
     if tx_reth_burned_wei <= 0:
         return {"fill_match": "zero_burn", "fill_venue": "ekubo"}
-    nonzero = [s for s in swaps if s["delta0"] != 0 or s["delta1"] != 0]
-    if not nonzero:
-        return {"fill_match": "direction_mismatch"}
-    if not all(s["delta0"] > 0 and s["delta1"] < 0 for s in nonzero):
-        return {"fill_match": "direction_mismatch"}
-    all_known = all(s["is_known_eth_reth_pool"] for s in nonzero)
-    if foreign_erc20 and not all_known:
-        return {"fill_match": "foreign_token_unverified"}
-    reth_bought = sum(-s["delta1"] for s in nonzero)
-    eth_paid = sum(s["delta0"] for s in nonzero)
-    diff = reth_bought - tx_reth_burned_wei
-    pool_ids = sorted({str(s["pool_id"]) for s in nonzero})
-    pool_label = pool_ids[0] if len(pool_ids) == 1 else None
-    if diff == 0:
-        kind = "exact" if len(nonzero) == 1 else "exact_multi_swap"
-    elif abs(diff) <= DUST_TOLERANCE_WEI:
-        kind = "dust_1wei" if len(nonzero) == 1 else "dust_1wei_multi_swap"
-    else:
-        return {
-            "fill_match": "partial",
-            "fill_venue": "ekubo",
-            "fill_pool_id_or_address": pool_label,
-            "reth_bought_wei": reth_bought,
-            "reth_diff_wei": diff,
-        }
-    return {
-        "fill_match": kind,
-        "fill_venue": "ekubo",
-        "fill_pool_id_or_address": pool_label,
-        "observed_sign_convention": "delta0_eth_in_delta1_reth_out",
-        "observed_pair_orientation": "token0_eth_token1_reth",
-        "reth_bought_wei": reth_bought,
-        "reth_diff_wei": diff,
-        "eth_paid_wei": eth_paid,
-    }
+    if foreign_erc20:
+        return {"fill_match": "foreign_token_unverified", "fill_venue": "ekubo"}
+    if any(s["pool_id"] != EKUBO_ETH_RETH_POOL_ID for s in swaps):
+        return {"fill_match": "unknown_ekubo_pool", "fill_venue": "ekubo"}
+    if not swaps or not all(s["delta0"] > 0 and s["delta1"] < 0 for s in swaps):
+        return {"fill_match": "direction_mismatch", "fill_venue": "ekubo"}
+    return _direct_fill(
+        swaps,
+        tx_reth_burned_wei,
+        venue="ekubo",
+        convention="delta0_eth_in_delta1_reth_out",
+        reth_bought=sum(-s["delta1"] for s in swaps),
+        eth_paid=sum(s["delta0"] for s in swaps),
+    )
 
 
 def _match_univ4_fill(
@@ -774,66 +1003,52 @@ def _match_univ4_fill(
 ) -> dict[str, Any]:
     if tx_reth_burned_wei <= 0:
         return {"fill_match": "zero_burn", "fill_venue": "univ4"}
-    nonzero = [s for s in swaps if s["amount0"] != 0 or s["amount1"] != 0]
-    if not nonzero:
-        return {"fill_match": "direction_mismatch"}
-    if not all(
-        s["amount0"] != 0 and s["amount1"] != 0 and (s["amount0"] > 0) != (s["amount1"] > 0)
-        for s in nonzero
-    ):
-        return {"fill_match": "direction_mismatch"}
-    pool_ids = sorted({str(s["pool_id"]) for s in nonzero})
-    if len(pool_ids) != 1:
-        return {"fill_match": "partial", "fill_venue": "univ4"}
-    sign0 = {s["amount0"] > 0 for s in nonzero}
-    sign1 = {s["amount1"] > 0 for s in nonzero}
-    if len(sign0) != 1 or len(sign1) != 1:
-        return {"fill_match": "direction_mismatch", "fill_venue": "univ4"}
-    all_known = all(s["is_known_eth_reth_pool"] for s in nonzero)
-    if foreign_erc20 and not all_known:
+    if foreign_erc20:
         return {"fill_match": "foreign_token_unverified", "fill_venue": "univ4"}
+    pool_ids = {s["pool_id"] for s in swaps}
+    if not pool_ids.issubset(DEFAULT_UNIV4_POOL_IDS):
+        return {"fill_match": "unknown_univ4_pool", "fill_venue": "univ4"}
+    if len(pool_ids) != 1:
+        return {"fill_match": "multiple_univ4_pools", "fill_venue": "univ4"}
+    # v4-core PoolManager._swap emits BalanceDelta from the caller's perspective.
+    # Only native ETH paid (negative) for rETH received (positive) funds this comparison.
+    if not all(s["amount0"] < 0 and s["amount1"] > 0 for s in swaps):
+        return {"fill_match": "direction_mismatch", "fill_venue": "univ4"}
+    return _direct_fill(
+        swaps,
+        tx_reth_burned_wei,
+        venue="univ4",
+        convention="reth_positive_eth_negative",
+        reth_bought=sum(s["amount1"] for s in swaps),
+        eth_paid=sum(-s["amount0"] for s in swaps),
+    )
 
-    sum_abs0 = sum(abs(s["amount0"]) for s in nonzero)
-    sum_abs1 = sum(abs(s["amount1"]) for s in nonzero)
-    diff1 = sum_abs1 - tx_reth_burned_wei
-    diff0 = sum_abs0 - tx_reth_burned_wei
-    match1 = abs(diff1) <= DUST_TOLERANCE_WEI
-    match0 = abs(diff0) <= DUST_TOLERANCE_WEI
 
-    if match1 and match0:
-        return {
-            "fill_match": "ambiguous_leg",
-            "fill_venue": "univ4",
-            "fill_pool_id_or_address": pool_ids[0],
-        }
-    if match1:
-        reth_bought, eth_paid, diff = sum_abs1, sum_abs0, diff1
-        reth_positive = nonzero[0]["amount1"] > 0
-        orientation = "token0_eth_token1_reth"
-    elif match0:
-        reth_bought, eth_paid, diff = sum_abs0, sum_abs1, diff0
-        reth_positive = nonzero[0]["amount0"] > 0
-        orientation = "token0_reth_token1_weth"
-    else:
-        return {
-            "fill_match": "partial",
-            "fill_venue": "univ4",
-            "fill_pool_id_or_address": pool_ids[0],
-        }
-
-    sign_conv = "reth_positive_eth_negative" if reth_positive else "reth_negative_eth_positive"
-    if diff == 0:
-        kind = "exact" if len(nonzero) == 1 else "exact_multi_swap"
-    else:
-        kind = "dust_1wei" if len(nonzero) == 1 else "dust_1wei_multi_swap"
-    return {
-        "fill_match": kind,
-        "fill_venue": "univ4",
-        "fill_pool_id_or_address": pool_ids[0],
-        "observed_sign_convention": sign_conv,
-        "observed_pair_orientation": orientation,
+def _direct_fill(
+    swaps: Sequence[Mapping[str, Any]],
+    tx_reth_burned_wei: int,
+    *,
+    venue: str,
+    convention: str,
+    reth_bought: int,
+    eth_paid: int,
+) -> dict[str, Any]:
+    """Compare a verified single-pool ETH to rETH route against the receipt's burns."""
+    diff = reth_bought - tx_reth_burned_wei
+    result: dict[str, Any] = {
+        "fill_venue": venue,
+        "fill_pool_id_or_address": swaps[0]["pool_id"],
         "reth_bought_wei": reth_bought,
         "reth_diff_wei": diff,
+    }
+    if abs(diff) > DUST_TOLERANCE_WEI:
+        return {**result, "fill_match": "partial"}
+    kind = "exact" if diff == 0 else "dust_1wei"
+    return {
+        **result,
+        "fill_match": kind if len(swaps) == 1 else f"{kind}_multi_swap",
+        "observed_sign_convention": convention,
+        "observed_pair_orientation": "token0_eth_token1_reth",
         "eth_paid_wei": eth_paid,
     }
 
@@ -1021,6 +1236,7 @@ def decode_receipt_fill(
     )
     return {
         "block_number": receipt.block_number,
+        "block_hash": _hash32(raw_receipt.get("blockHash"), "raw_receipt.blockHash"),
         "tx_hash": receipt.tx_hash,
         "tx_index": tx_burns[0].tx_index,
         "burners": sorted({b.burner for b in tx_burns}),
@@ -1216,7 +1432,7 @@ def compute_receipt_aggregates(receipt_fills: Sequence[Mapping[str, Any]]) -> di
                 "pool_id": pid,
                 "swap_count": count,
                 "receipt_count": len(v4_receipts_by_pool[pid]),
-                "is_known_eth_reth_pool": pid == UNIV4_ETH_RETH_POOL_ID,
+                "is_known_eth_reth_pool": pid in DEFAULT_UNIV4_POOL_IDS,
                 "observed_orientations": sorted(v4_orientations_by_pool.get(pid, set())),
                 "observed_sign_conventions": sorted(v4_signs_by_pool.get(pid, set())),
             }
@@ -1246,20 +1462,6 @@ def compute_receipt_aggregates(receipt_fills: Sequence[Mapping[str, Any]]) -> di
             "consistent": len(v4_sign_counts) <= 1,
         },
     }
-
-
-def _locked_v4_orientations(receipt_fills: Sequence[Mapping[str, Any]]) -> dict[str, str]:
-    """Return pool_id -> orientation only where receipt matches agree on one orientation."""
-    observed: dict[str, set[str]] = defaultdict(set)
-    for r in receipt_fills:
-        if (
-            r["fill_venue"] == "univ4"
-            and r["fill_match"] in REALIZED_MATCH_KINDS
-            and r["fill_pool_id_or_address"] is not None
-            and r["observed_pair_orientation"] is not None
-        ):
-            observed[str(r["fill_pool_id_or_address"])].add(str(r["observed_pair_orientation"]))
-    return {pid: next(iter(orients)) for pid, orients in observed.items() if len(orients) == 1}
 
 
 # --------------------------------------------------------------------------- block & v4 selection
@@ -1296,47 +1498,6 @@ def select_blocks(panel: BurnPanel, max_blocks: int) -> list[int]:
     chosen.update(_spread(tracked, k_tracked))
     chosen.update(_spread(rest, k_rest))
     return sorted(chosen)
-
-
-def select_v4_pool_ids(
-    receipt_fills: Sequence[Mapping[str, Any]], extra_pool_ids: Sequence[str] = ()
-) -> tuple[str, ...]:
-    """Deterministic bounded ordered list of UniV4 pool IDs for ``StateView`` pre-state reads."""
-    ordered: list[str] = []
-    seen: set[str] = set()
-
-    def add(pool_id: str) -> None:
-        normalized = _hash32(pool_id, "v4_pool_id")
-        if normalized not in seen:
-            seen.add(normalized)
-            ordered.append(normalized)
-
-    for pid in DEFAULT_UNIV4_POOL_IDS:
-        add(pid)
-    matched_counts: Counter[str] = Counter()
-    all_counts: Counter[str] = Counter()
-    for r in receipt_fills:
-        if (
-            r["fill_venue"] == "univ4"
-            and r["fill_match"] in REALIZED_MATCH_KINDS
-            and r["fill_pool_id_or_address"] is not None
-        ):
-            matched_counts[str(r["fill_pool_id_or_address"])] += 1
-        for s in r["univ4_swaps"]:
-            all_counts[str(s["pool_id"])] += 1
-    for pid, _ in sorted(matched_counts.items(), key=lambda kv: (-kv[1], kv[0])):
-        add(pid)
-    discovered_added = 0
-    for pid, _ in sorted(all_counts.items(), key=lambda kv: (-kv[1], kv[0])):
-        if pid in seen:
-            continue
-        if discovered_added >= MAX_DISCOVERED_V4_POOLS:
-            break
-        add(pid)
-        discovered_added += 1
-    for pid in extra_pool_ids:
-        add(pid)
-    return tuple(ordered)
 
 
 def block_quote_amounts(panel: BurnPanel, burn_block: int) -> tuple[int, ...]:
@@ -1435,32 +1596,11 @@ def decode_aggregate3_raw(result: object, expected: int) -> list[tuple[bool, byt
     return [(bool(success), bytes(data)) for success, data in items]
 
 
-def _resolve_v4_orientation(
-    pool_id: str,
-    sqrt_price: int,
-    exchange_rate_wad: int,
-    receipt_v4_orientations: Mapping[str, str] | None,
-) -> tuple[str, str]:
-    locked = None if receipt_v4_orientations is None else receipt_v4_orientations.get(pool_id)
-    if locked in ("token0_eth_token1_reth", "token0_reth_token1_weth"):
-        return locked, "receipt_matched"
-    p10 = spot_rate_wad(sqrt_price)
-    p01 = inverse_spot_rate_wad(sqrt_price)
-    lo = exchange_rate_wad * 85 // 100
-    hi = exchange_rate_wad * 115 // 100
-    if p01 > WAD and lo <= p01 <= hi:
-        return "token0_eth_token1_reth", "inferred_from_exchange_rate"
-    if p10 > WAD and lo <= p10 <= hi:
-        return "token0_reth_token1_weth", "inferred_from_exchange_rate"
-    return "non_reth_eth_or_unverified", "unverified"
-
-
 def _parse_v4_state_pair(
     pool_id: str,
     slot0_res: tuple[bool, bytes],
     liq_res: tuple[bool, bytes],
     exchange_rate_wad: int,
-    receipt_v4_orientations: Mapping[str, str] | None,
 ) -> dict[str, Any]:
     slot0_ok, slot0_data = slot0_res
     liq_ok, liq_data = liq_res
@@ -1496,24 +1636,28 @@ def _parse_v4_state_pair(
         liquidity = _word_uint(liq_data, "v4.liquidity", 128)
     p10 = spot_rate_wad(sqrt_price)
     p01 = inverse_spot_rate_wad(sqrt_price)
-    orientation, source = _resolve_v4_orientation(
-        pool_id, sqrt_price, exchange_rate_wad, receipt_v4_orientations
+    direct = pool_id in DEFAULT_UNIV4_POOL_IDS
+    swap_fee = (
+        v4_effective_swap_fee_pips(lp_fee, protocol_fee, zero_for_one=True) if direct else None
     )
-    eth_spot: int | None = None
-    eff_cost: int | None = None
-    swap_fee: int | None = None
-    if orientation == "token0_eth_token1_reth":
-        eth_spot = p01
-        swap_fee = v4_effective_swap_fee_pips(lp_fee, protocol_fee, zero_for_one=True)
-        if swap_fee is not None:
-            eff_cost = inverse_effective_cost_wad(sqrt_price, swap_fee)
-    elif orientation == "token0_reth_token1_weth":
-        eth_spot = p10
-        swap_fee = v4_effective_swap_fee_pips(lp_fee, protocol_fee, zero_for_one=False)
-        if swap_fee is not None:
-            eff_cost = effective_cost_wad(sqrt_price, swap_fee)
-
-    status = "ok" if liq_ok else "liquidity_call_reverted"
+    # Price proximity only rejects inconsistent data. It never establishes currency identity.
+    if not direct:
+        status = "unknown_univ4_pool"
+    elif not liq_ok:
+        status = "liquidity_call_reverted"
+    elif not liquidity:
+        status = "zero_liquidity"
+    elif swap_fee is None:
+        status = "invalid_swap_fee"
+    elif not exchange_rate_wad * 85 <= p01 * 100 <= exchange_rate_wad * 115:
+        status = "price_sanity_mismatch"
+    else:
+        status = "ok"
+    eff_cost = (
+        inverse_effective_cost_wad(sqrt_price, swap_fee)
+        if status == "ok" and swap_fee is not None
+        else None
+    )
     return {
         "pool_id": pool_id,
         "status": status,
@@ -1525,10 +1669,10 @@ def _parse_v4_state_pair(
         "liquidity": liquidity,
         "price_token1_per_token0_wad": p10,
         "price_token0_per_token1_wad": p01,
-        "pair_orientation": orientation,
-        "orientation_source": source,
-        "eth_per_reth_spot_wad": eth_spot,
-        "effective_cost_wad": eff_cost if liq_ok else None,
+        "pair_orientation": "token0_eth_token1_reth" if direct else "non_reth_eth_or_unverified",
+        "orientation_source": "mainnet_pool_allowlist" if direct else "unverified",
+        "eth_per_reth_spot_wad": p01 if direct else None,
+        "effective_cost_wad": eff_cost,
     }
 
 
@@ -1593,7 +1737,6 @@ def parse_block_state(
     *,
     v4_pool_ids: Sequence[str],
     quote_amounts: Sequence[int],
-    receipt_v4_orientations: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate one block's Multicall3 subcall returns across UniV3, UniV4, and QuoterV2."""
     pre_block = burn_block - 1
@@ -1669,7 +1812,6 @@ def parse_block_state(
                 results[cursor],
                 results[cursor + 1],
                 exchange_rate,
-                receipt_v4_orientations,
             )
         )
         cursor += 2
@@ -2457,7 +2599,6 @@ def _fetch_states(
     panel: BurnPanel,
     selected: Sequence[int],
     v4_pool_ids: Sequence[str],
-    receipt_v4_orientations: Mapping[str, str],
     states: dict[int, dict[str, Any]],
 ) -> None:
     chain = rpc.call("chain_id", "eth_chainId", [])
@@ -2481,7 +2622,6 @@ def _fetch_states(
                 raw_returns,
                 v4_pool_ids=v4_pool_ids,
                 quote_amounts=quote_amounts,
-                receipt_v4_orientations=receipt_v4_orientations,
             )
         except ReconstructionFault as exc:
             raise ReconstructionFault(stage, exc.error_type, exc.detail) from exc
@@ -2494,6 +2634,8 @@ def reconstruct(
     out_dir: Path,
     *,
     offline_receipts_only: bool = False,
+    direct_quote_shadow: Path | None = None,
+    expected_direct_plan_sha256: str | None = None,
     rpc_url: str = DEFAULT_RPC_URL,
     max_requests: int = 300,
     min_interval_ms: int = 150,
@@ -2506,6 +2648,16 @@ def reconstruct(
     now: Callable[[], datetime] = _utc_now,
 ) -> dict[str, Any]:
     """Run offline receipt-fill decoding and (unless offline-only) pre-state multi-venue quotes."""
+    if expected_direct_plan_sha256 is not None and (
+        direct_quote_shadow is None
+        or not isinstance(expected_direct_plan_sha256, str)
+        or not re.fullmatch("[0-9a-f]{64}", expected_direct_plan_sha256)
+    ):
+        raise ValueError(
+            "--expected-direct-plan-sha256 requires --direct-quote-shadow and a lowercase SHA-256"
+        )
+    if direct_quote_shadow is not None and offline_receipts_only is not True:
+        raise ValueError("--direct-quote-shadow requires --offline-receipts-only")
     if offline_receipts_only and resume:
         raise ValueError("--resume cannot be combined with --offline-receipts-only")
     extra_v4_ids = tuple(_hash32(pid, "v4_pool_id") for pid in v4_pool_ids)
@@ -2521,12 +2673,22 @@ def reconstruct(
         policy = None
 
     # Always verify panel + retained rpc/ receipt evidence fail-closed before any directory/RPC I/O.
-    panel, verified_receipts, panel_evidence_summary = load_verified_panel_receipts(panel_path)
+    retained_headers: dict[int, dict[str, Any]] = {}
+    panel, verified_receipts, panel_evidence_summary = load_verified_panel_receipts(
+        panel_path, retained_headers=retained_headers
+    )
     classes = classify_burners(panel)
     receipt_fills = decode_all_receipt_fills(panel, verified_receipts, classes)
     receipt_aggregates = compute_receipt_aggregates(receipt_fills)
-    locked_v4_orientations = _locked_v4_orientations(receipt_fills)
-    resolved_v4_ids = select_v4_pool_ids(receipt_fills, extra_v4_ids)
+    direct_validation = validate_direct_quotes(
+        direct_quote_shadow,
+        panel,
+        receipt_fills,
+        verified_receipts,
+        retained_headers,
+        expected_direct_plan_sha256,
+    )
+    resolved_v4_ids = tuple(dict.fromkeys((*DEFAULT_UNIV4_POOL_IDS, *extra_v4_ids)))
 
     retrieved_at = now()
     states: dict[int, dict[str, Any]] = {}
@@ -2571,7 +2733,7 @@ def reconstruct(
             rpc = _Rpc(out_dir, rpc_url, policy, http_post or make_http_post(), clock, sleep)
 
         try:
-            _fetch_states(rpc, panel, selected, resolved_v4_ids, locked_v4_orientations, states)
+            _fetch_states(rpc, panel, selected, resolved_v4_ids, states)
         except ReconstructionFault as exc:
             fault = exc.as_dict()
 
@@ -2607,7 +2769,7 @@ def reconstruct(
             "method": {
                 "offline_receipt_decoder": (
                     "re-hashes every panel evidence file against panel.json SHA-256 fail-closed; "
-                    "decodes Ekubo Core anonymous logs (>=84B), UniV4 PoolManager Swap, UniV3 Swap"
+                    "checks TokensBurned and decodes Ekubo swaps (116B), UniV4 and UniV3 Swap"
                 ),
                 "dust_tolerance_wei": DUST_TOLERANCE_WEI,
                 "pre_state": (
@@ -2636,6 +2798,8 @@ def reconstruct(
             "selected_blocks": selected,
             "receipt_fills": receipt_fills,
             "receipt_aggregates": receipt_aggregates,
+            "shadow_only": True,
+            "direct_quote_validation": direct_validation,
             "block_states": [_block_state_json(states[n]) for n in sorted(states)],
             "burns": burn_rows,
             "overlap_comparisons": overlap_comparisons,
@@ -2663,6 +2827,15 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="decode verified retained panel receipts only with zero RPC calls",
     )
+    parser.add_argument(
+        "--direct-quote-shadow",
+        type=Path,
+        help="retained hash-pinned shadow_report.json (requires --offline-receipts-only)",
+    )
+    parser.add_argument(
+        "--expected-direct-plan-sha256",
+        help="require the independently retained plan_sha256 of a multi-level capture",
+    )
     parser.add_argument("--rpc-url", default=DEFAULT_RPC_URL)
     parser.add_argument("--max-requests", type=int, default=300)
     parser.add_argument("--min-interval-ms", type=int, default=150)
@@ -2671,7 +2844,7 @@ def _parser() -> argparse.ArgumentParser:
         "--v4-pool-id",
         action="append",
         default=[],
-        help="additional 32-byte UniV4 poolId to query via StateView (repeatable)",
+        help="additional 32-byte UniV4 poolId for StateView diagnostics only (repeatable)",
     )
     parser.add_argument(
         "--resume",
@@ -2688,6 +2861,8 @@ def main(argv: Sequence[str] | None = None, *, http_post: HttpPost | None = None
             args.panel,
             args.out,
             offline_receipts_only=args.offline_receipts_only,
+            direct_quote_shadow=args.direct_quote_shadow,
+            expected_direct_plan_sha256=args.expected_direct_plan_sha256,
             rpc_url=args.rpc_url,
             max_requests=args.max_requests,
             min_interval_ms=args.min_interval_ms,
@@ -2705,6 +2880,9 @@ def main(argv: Sequence[str] | None = None, *, http_post: HttpPost | None = None
         "mode": report["mode"],
         "decoded_receipts": len(report["receipt_fills"]),
         "venue_counts": report["receipt_aggregates"]["venue_counts"],
+        "direct_quote_validation": {
+            k: v for k, v in report["direct_quote_validation"].items() if k != "comparisons"
+        },
         "selected_blocks": report["window"]["selected_blocks"],
         "fetched_blocks": report["window"]["fetched_blocks"],
         "burn_rows": len(report["burns"]),

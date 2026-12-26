@@ -382,9 +382,7 @@ globalThis.fetch = (path) => {
   assert.equal(path, '/api/v1/live/status');
   requests++;
   return new Promise(resolve => {
-    respond = payload => resolve({
-      status: 200, ok: true, text: async () => JSON.stringify(payload),
-    });
+    respond = payload => resolve(Response.json(payload));
   });
 };
 function advanceTo(ms) {

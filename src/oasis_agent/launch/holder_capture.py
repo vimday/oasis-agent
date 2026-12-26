@@ -185,7 +185,8 @@ def _collect_one(
     if header.ref.number != block_number:
         raise ValueError("holder RPC returned wrong block")
     pin: dict[str, object] = {"blockHash": header.ref.block_hash, "requireCanonical": True}
-    assert target.runtime_hash is not None
+    if target.runtime_hash is None:
+        raise ValueError("holder capture requires a pinned runtime hash")
     require_code_hash(request("eth_getCode", [target.target_ca, pin]), target.runtime_hash)
 
     def call(data: str) -> int:

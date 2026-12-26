@@ -306,7 +306,8 @@ def backtest_strategy(
     ):
         raise ValueError("experiment lock evidence belongs to another chain")
     first_timestamp = ordered[0].block.timestamp
-    assert first_timestamp is not None  # Every observation was validated above.
+    if first_timestamp is None:
+        raise ValueError("backtest requires timestamped observations")
     if any(
         reference.block is None
         or reference.block.timestamp is None

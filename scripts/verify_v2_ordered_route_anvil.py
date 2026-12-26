@@ -4,7 +4,6 @@ import argparse
 import json
 import shutil
 import socket
-import subprocess  # nosec B404 - fixed loopback Anvil invocation
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -13,6 +12,7 @@ from typing import Any
 from eth_abi import decode, encode
 from eth_utils import to_checksum_address
 
+from oasis_agent import commands
 from oasis_agent.fastpath.v2_batch import V2BatchComparison, V2BatchOrder, compare_v2_batch
 from oasis_agent.fastpath.v2_sizing import V2Leg, V2Pool, V2Route
 from scripts.verify_atomic_vault_anvil import (
@@ -295,7 +295,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-    process = subprocess.Popen(  # nosec B603 - fixed local arguments, no fork or external RPC
+    process = commands.Child(
         [
             str(anvil),
             "--host",
@@ -312,8 +312,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--gas-price",
             str(GAS_PRICE),
         ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
     )
     try:
         with _wait_for_anvil_ready(
@@ -321,8 +319,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ) as rpc:
             _write_immutable_json(args.out, _experiment(rpc))
     finally:
-        process.terminate()
-        process.wait(timeout=5)
+        process.close()
     return 0
 
 

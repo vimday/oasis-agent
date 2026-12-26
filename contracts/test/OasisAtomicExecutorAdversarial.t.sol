@@ -5,19 +5,15 @@ import { Test } from "forge-std/Test.sol";
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
+import { IUniswapV3SwapCallback } from "../src/interfaces/IUniswapV3SwapCallback.sol";
 import { OasisAtomicExecutor } from "../src/OasisAtomicExecutor.sol";
-import {
-    IOasisV3CallbackReceiver,
-    MockAtomicERC20,
-    MockV2Pair,
-    MockV3Pool
-} from "./OasisAtomicExecutor.t.sol";
+import { MockAtomicERC20, MockV2Pair, MockV3Pool } from "./OasisAtomicExecutor.t.sol";
 
 contract SpoofedCallbackCaller {
     function spoof(address target, int256 amount0Delta, int256 amount1Delta, bytes calldata data)
         external
     {
-        IOasisV3CallbackReceiver(target).uniswapV3SwapCallback(amount0Delta, amount1Delta, data);
+        IUniswapV3SwapCallback(target).uniswapV3SwapCallback(amount0Delta, amount1Delta, data);
     }
 }
 
@@ -32,7 +28,12 @@ contract MaliciousV3Pool {
         WRONG_SIDE_POSITIVE_DELTA,
         REENTER_EXECUTE_CYCLE,
         REENTER_SWEEP_PROFIT,
-        SKIP_CALLBACK_ZERO_OUT
+        SKIP_CALLBACK_ZERO_OUT,
+        SKIP_CALLBACK_WITH_OUTPUT,
+        CHANGE_RETURNED_OUTPUT,
+        REFUND_INPUT,
+        EXCESS_OUTPUT,
+        PARTIAL_FILL
     }
 
     address public immutable token0;
@@ -80,15 +81,27 @@ contract MaliciousV3Pool {
         // Send output tokens so only the callback / reentrancy defense is under test.
         require(IERC20(tokenOut).transfer(recipient, amountIn * 2), "TRANSFER_OUT");
 
+        if (mode >= Mode.SKIP_CALLBACK_WITH_OUTPUT) {
+            require(zeroForOne, "TEST_DIRECTION");
+            amount0 = mode == Mode.PARTIAL_FILL ? amountSpecified / 2 : amountSpecified;
+            amount1 = -2 * amountSpecified;
+            if (mode == Mode.SKIP_CALLBACK_WITH_OUTPUT) return (amount0, amount1);
+            if (mode == Mode.EXCESS_OUTPUT) amount1 += 1;
+            IUniswapV3SwapCallback(msg.sender).uniswapV3SwapCallback(amount0, amount1, data);
+            if (mode == Mode.CHANGE_RETURNED_OUTPUT) amount1 -= 1;
+            if (mode == Mode.REFUND_INPUT) require(IERC20(token0).transfer(recipient, 1));
+            return (amount0, amount1);
+        }
+
         if (mode == Mode.DOUBLE_CALLBACK) {
-            IOasisV3CallbackReceiver(msg.sender)
+            IUniswapV3SwapCallback(msg.sender)
                 .uniswapV3SwapCallback(
                     // forge-lint: disable-next-line(unsafe-typecast)
                     int256(amountIn),
                     0,
                     data
                 );
-            IOasisV3CallbackReceiver(msg.sender)
+            IUniswapV3SwapCallback(msg.sender)
                 .uniswapV3SwapCallback(
                     // forge-lint: disable-next-line(unsafe-typecast)
                     int256(amountIn),
@@ -104,7 +117,7 @@ contract MaliciousV3Pool {
                 data
             );
         } else if (mode == Mode.EXCESSIVE_PAYMENT) {
-            IOasisV3CallbackReceiver(msg.sender)
+            IUniswapV3SwapCallback(msg.sender)
                 .uniswapV3SwapCallback(
                     // forge-lint: disable-next-line(unsafe-typecast)
                     int256(amountIn + 1),
@@ -112,7 +125,7 @@ contract MaliciousV3Pool {
                     data
                 );
         } else if (mode == Mode.BOTH_POSITIVE_DELTAS) {
-            IOasisV3CallbackReceiver(msg.sender)
+            IUniswapV3SwapCallback(msg.sender)
                 .uniswapV3SwapCallback(
                     // forge-lint: disable-next-line(unsafe-typecast)
                     int256(amountIn),
@@ -121,7 +134,7 @@ contract MaliciousV3Pool {
                     data
                 );
         } else if (mode == Mode.BOTH_NEGATIVE_DELTAS) {
-            IOasisV3CallbackReceiver(msg.sender)
+            IUniswapV3SwapCallback(msg.sender)
                 .uniswapV3SwapCallback(
                     // forge-lint: disable-next-line(unsafe-typecast)
                     -int256(amountIn),
@@ -130,7 +143,7 @@ contract MaliciousV3Pool {
                     data
                 );
         } else if (mode == Mode.WRONG_SIDE_POSITIVE_DELTA) {
-            IOasisV3CallbackReceiver(msg.sender)
+            IUniswapV3SwapCallback(msg.sender)
                 .uniswapV3SwapCallback(
                     // forge-lint: disable-next-line(unsafe-typecast)
                     -int256(amountIn),
@@ -199,11 +212,12 @@ contract OasisAtomicExecutorAdversarialTest is Test {
     }
 
     function test_spoofedCallbackOutsideActiveSwapReverts() public {
+        IUniswapV3SwapCallback callback = executor;
         vm.prank(ATTACKER);
         vm.expectRevert(
             abi.encodeWithSelector(OasisAtomicExecutor.InvalidCallbackCaller.selector, ATTACKER)
         );
-        executor.uniswapV3SwapCallback(1 ether, -1 ether, "");
+        callback.uniswapV3SwapCallback(1 ether, -1 ether, "");
 
         vm.prank(address(v3PoolAB));
         vm.expectRevert(
@@ -211,7 +225,7 @@ contract OasisAtomicExecutorAdversarialTest is Test {
                 OasisAtomicExecutor.InvalidCallbackCaller.selector, address(v3PoolAB)
             )
         );
-        executor.uniswapV3SwapCallback(1 ether, -1 ether, "");
+        callback.uniswapV3SwapCallback(1 ether, -1 ether, "");
     }
 
     function test_callbackFromWrongPoolMidSwapReverts() public {
@@ -286,6 +300,36 @@ contract OasisAtomicExecutorAdversarialTest is Test {
             )
         );
         executor.executeCycle(_maliciousParams(1, 0));
+    }
+
+    function test_v3SettlementRejectsMissingOrInconsistentCallbackAndBalances() public {
+        _expectUnsettled(MaliciousV3Pool.Mode.SKIP_CALLBACK_WITH_OUTPUT, -20 ether);
+        _expectUnsettled(MaliciousV3Pool.Mode.CHANGE_RETURNED_OUTPUT, -20 ether - 1);
+        _expectUnsettled(MaliciousV3Pool.Mode.REFUND_INPUT, -20 ether);
+        _expectUnsettled(MaliciousV3Pool.Mode.EXCESS_OUTPUT, -20 ether + 1);
+    }
+
+    function _expectUnsettled(MaliciousV3Pool.Mode mode, int256 outputDelta) private {
+        maliciousV3.setMode(mode);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicExecutor.InvalidSwapDelta.selector, 10 ether, outputDelta
+            )
+        );
+        vm.prank(OPERATOR);
+        executor.executeCycle(_maliciousParams(1, 0));
+        assertEq(executor.lastNonce(), 0);
+        assertEq(tokenA.balanceOf(address(executor)), 100 ether);
+        assertEq(tokenB.balanceOf(address(maliciousV3)), 1_000 ether);
+    }
+
+    function test_v3SettlementAllowsAuthenticatedPartialFill() public {
+        maliciousV3.setMode(MaliciousV3Pool.Mode.PARTIAL_FILL);
+        vm.prank(OPERATOR);
+        (bool executed, uint256 profit) = executor.executeCycle(_maliciousParams(1, 1));
+        assertTrue(executed);
+        assertEq(tokenA.balanceOf(address(executor)), 100 ether + profit);
+        assertEq(tokenA.balanceOf(address(maliciousV3)), 1_005 ether);
     }
 
     function test_reentrancyFromPoolAndTokenReverts() public {

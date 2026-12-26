@@ -20,7 +20,6 @@ import argparse
 import hashlib
 import json
 import os
-import subprocess  # nosec B404 - bounded local oasis-fastpath benchmark invocation
 import sys
 import time
 from collections import Counter
@@ -29,6 +28,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from oasis_agent import commands
 from oasis_agent.cross_venue.aleph_bridge import (
     AlephShmReader,
     SyntheticBboSlot,
@@ -345,11 +345,9 @@ def _run_rust_and_executor_engine(
     )
     native_ns_per_scan: int | None = None
     if fastpath_bin.is_file():
-        proc = subprocess.run(  # nosec B603 - fixed local compiled binary path
+        proc = commands.run(
             [str(fastpath_bin), "benchmark", "--iterations", str(bench_iters), "--hops", "3"],
-            shell=False,
             check=True,
-            capture_output=True,
             text=True,
             timeout=30,
         )

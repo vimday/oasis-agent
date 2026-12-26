@@ -49,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--seed",
         type=int,
-        help="Deterministic RNG seed for snapshot generation (default: 20261122).",
+        help="Seed for deterministic SHA-256 pool ranking (default: 20261122).",
     )
     parser.add_argument(
         "--snapshot-manifest",
@@ -120,7 +120,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if dataset is not None:
         payload.update(
             replay=dataset.metadata,
-            seed=None,
             changed_pools_per_block=None,
         )
     rendered = json.dumps(payload, indent=2, sort_keys=True) + "\n"

@@ -1,6 +1,8 @@
 """A managed research start joins acquisition, raw replay and diagnostic refusal."""
 
 import json
+import tomllib
+from importlib.resources import files
 from pathlib import Path
 
 import pytest
@@ -82,9 +84,12 @@ def test_rpc_failure_retains_halt_without_zero_filled_economics(tmp_path):
 
 
 def test_example_is_a_bounded_market_config():
-    config = observer.Config.from_json(
-        Path("configs/research.base-eth-usdc.example.json").read_bytes()
-    )
+    # Editable installs expose files even when the wheel would omit them.
+    project = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    metadata = tomllib.loads(project.read_text(encoding="utf-8"))
+    template = "templates/research.base-eth-usdc.example.json"
+    assert template in metadata["tool"]["setuptools"]["package-data"]["oasis_agent.server"]
+    config = observer.Config.from_json(files("oasis_agent.server").joinpath(template).read_bytes())
     assert config.market is not None
     assert config.chain_id == 8453
     assert config.public_request_cap == 20 and config.paid_request_cap == 18

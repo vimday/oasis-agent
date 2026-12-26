@@ -49,7 +49,7 @@ from ..research.trial_ledger import (
     TrialEntry,
     validate_record,
 )
-from .spot_capture import CODE_MODULES, replay_session
+from .spot_capture import CODE_MODULES, module_path, replay_session
 from .spot_experiment import EvidenceSource
 from .spot_plan import (
     PLAN_SCHEMA,
@@ -106,7 +106,7 @@ def _collect_session_calls(archive: Path, session_id: str) -> list[Record]:
 def _load_code_modules(code_root: Path, expected_capture_code: dict[str, str]) -> dict[str, bytes]:
     modules: dict[str, bytes] = {}
     for filename in (*CODE_MODULES, *EXTRA_CODE_MODULES):
-        rel = f"{LAUNCH_REL_DIR}/{filename}"
+        rel = f"src/oasis_agent/{module_path(filename).as_posix()}"
         path = code_root / rel
         if not path.is_file():
             raise SpotPackageRefused("code_module_missing", rel)

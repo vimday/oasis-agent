@@ -10,13 +10,13 @@ import argparse
 import fcntl
 import json
 import os
-import subprocess
 from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter
 
+from oasis_agent import commands
 from oasis_agent.errors import RpcError
 from oasis_agent.evidence.exact_capture import wire_envelope
 from oasis_agent.evidence.rpc_capture import BoundedExchangeRecorder
@@ -46,9 +46,10 @@ class RetainedErrorCurlPoster:
     def post(self, payload):
         self.last_http = None
         try:
-            p = subprocess.run(
+            p = commands.run(
                 [
                     "/usr/bin/curl",
+                    "-q",
                     "--http1.1",
                     "--silent",
                     "--show-error",
@@ -65,11 +66,10 @@ class RetainedErrorCurlPoster:
                     "@-",
                 ],
                 input=payload,
-                capture_output=True,
                 timeout=25,
                 check=False,
             )
-        except subprocess.TimeoutExpired:
+        except commands.TimedOut:
             raise OSError("RPC process deadline exceeded") from None
         self.last_http = {"curl_exit": p.returncode, "http_status": 0}
         if p.returncode != 0:

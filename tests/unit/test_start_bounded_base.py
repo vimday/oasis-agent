@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from oasis_agent import commands
 from oasis_agent.live import base_acceptance_rpc as rpc_scope
 from oasis_agent.live.startup_state import StartupBlocker, refusal_report
 from oasis_agent.models.common import canonical_json, sha256_hex
@@ -171,7 +172,7 @@ def test_terminal_outcomes_stop_owned_services_and_restore_both_markers(
         if outcome == "failed":
             raise ValueError("fixture")
         if outcome == "timed_out":
-            raise subprocess.TimeoutExpired(["docker", "wait"], 210)
+            raise commands.TimedOut("synthetic timeout")
 
     def docker(_operation, name, args, **kw):
         actions.append(name)
@@ -426,3 +427,37 @@ def test_three_tick_budget_includes_bounded_cash_proofs_and_provider_capacity():
     ledgers["authority"]["counts"]["live_secondary"] = 4096 - 1671 + 1
     assert not rpc_scope.covers_requests(ledgers, full, 4096)
     assert rpc_scope.COST_UPPER_MICROS == 430_155 < rpc_scope.CEILING_MICROS == 3_000_000
+
+
+@pytest.mark.parametrize(
+    "failure", ["stop_readback", "invalid_stop_readback", "final_service_inspection"]
+)
+def test_missing_cleanup_evidence_preserves_guard_and_redacts_errors(
+    tmp_path, monkeypatch, failure
+):
+    operation = entry.Run("image", tmp_path)
+    operation.safety_scope_checked = True
+    operation.guard = "guard"
+    inspections = 0
+
+    def project():
+        nonlocal inspections
+        inspections += 1
+        if inspections == 2 and failure == "final_service_inspection":
+            raise OSError("private marker")
+        return {}
+
+    def restore(*args, **kwargs):
+        if failure == "stop_readback":
+            raise OSError("private marker")
+        markers = dict.fromkeys(worker.ROLES, True)
+        if failure == "invalid_stop_readback":
+            markers["authority"] = 1
+        return SimpleNamespace(stdout=canonical_json(markers), returncode=0)
+
+    monkeypatch.setattr(operation, "project", project)
+    monkeypatch.setattr(operation, "keyless", restore)
+    result = operation.cleanup()
+    assert inspections == 2 and result["verified"] is False
+    assert result["failures"] == [failure] and "private marker" not in str(result)
+    assert operation.guard == "guard"

@@ -1,5 +1,5 @@
 import json
-import random
+import secrets
 import ssl
 import time
 import urllib.error
@@ -53,7 +53,6 @@ MAX_RESPONSE_BYTES = 1_000_000
 class _UrlLibPoster:
     def __init__(self, url: str, timeout: float) -> None:
         parsed = urllib.parse.urlsplit(url)
-        # nosec B310
         # scheme is allowlisted to http/https and redirects are forbidden by
         # _NoRedirect, so file:/ and custom schemes cannot be opened.
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -63,6 +62,8 @@ class _UrlLibPoster:
         # Python.org builds do not always ship a system CA store; certifi's
         # Mozilla bundle keeps TLS verification deterministic across machines.
         self._opener = urllib.request.build_opener(
+            # The declared RPC source is the only destination for credentialed reads.
+            urllib.request.ProxyHandler({}),
             urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=certifi.where())),
             _NoRedirect(),
         )
@@ -175,7 +176,7 @@ class JsonRpcTransport:
     def _sleep(self, attempt: int, deadline: float) -> None:
         delay = self._backoff_seconds * (2**attempt)
         if self._jitter_seconds:
-            delay += random.uniform(0, self._jitter_seconds)
+            delay += secrets.SystemRandom().uniform(0, self._jitter_seconds)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise RpcError("RPC deadline exceeded during retry backoff")

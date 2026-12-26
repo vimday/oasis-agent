@@ -3,11 +3,13 @@
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 
 import pytest
 
-from oasis_agent.models.common import canonical_json
+from oasis_agent.evidence.store import EvidenceStore
+from oasis_agent.models.common import BlockRef, canonical_json
 from oasis_agent.server import databases as database_module
 from oasis_agent.server.databases import ReadOnlyDatabases, ReadOnlyError
 
@@ -80,9 +82,7 @@ def test_evidence_hash_mismatch_fails_closed(tmp_path):
     config = make_server_config(tmp_path)
     path = config.databases.evidence
     with sqlite3.connect(path) as connection:
-        connection.execute(
-            "UPDATE evidence SET content_hash = ? WHERE evidence_key='evidence-1'", ("0" * 64,)
-        )
+        connection.execute("UPDATE evidence SET content_hash = ?", ("0" * 64,))
     db = ReadOnlyDatabases(config)
     try:
         with pytest.raises(ReadOnlyError, match="hash mismatch"):
@@ -94,32 +94,16 @@ def test_evidence_hash_mismatch_fails_closed(tmp_path):
 def test_evidence_page_filters_and_paginates_in_sql(tmp_path):
     config = make_server_config(tmp_path)
     path = config.databases.evidence
-    with sqlite3.connect(path) as connection:
+    with closing(EvidenceStore(path)) as store:
         for index in (2, 3):
-            payload = canonical_json(
-                {"kind": "swap-observation", "chain_id": CHAIN_ID, "block": 200 + index}
-            )
-            content_hash = hashlib.sha256(payload).hexdigest()
-            connection.execute(
-                "INSERT INTO evidence (evidence_key, content_hash, kind, payload, chain_id, "
-                "block_number, block_hash, source, retrieved_at, request_hash, "
-                "raw_response_hash, interpretation_hash, request_payload, "
-                "raw_response_payload, interpretation_payload, schema_version) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 1)",
-                (
-                    f"evidence-{index}",
-                    content_hash,
-                    "swap-observation",
-                    payload,
-                    CHAIN_ID,
-                    200 + index,
-                    BLOCK_HASH,
-                    "rpc-a",
-                    f"2026-09-08T00:00:0{index}+00:00",
-                    "1" * 64,
-                    "2" * 64,
-                    "3" * 64,
+            store.put(
+                "swap-observation",
+                canonical_json(
+                    {"kind": "swap-observation", "chain_id": CHAIN_ID, "block": 200 + index}
                 ),
+                BlockRef(CHAIN_ID, 200 + index, BLOCK_HASH),
+                "rpc-a",
+                retrieved_at=f"2026-09-08T00:00:0{index}+00:00",
             )
     db = ReadOnlyDatabases(config)
     try:
@@ -130,7 +114,7 @@ def test_evidence_page_filters_and_paginates_in_sql(tmp_path):
         paged = db.evidence_page(limit=1, offset=0)
         assert paged.total == 3
         assert len(paged.items) == 1
-        by_key = db.evidence_by_key("evidence-1")
+        by_key = db.evidence_by_key(paged.items[0]["evidence_key"])
         assert by_key is not None and by_key["content_hash"]
         assert db.evidence_by_key("missing") is None
     finally:

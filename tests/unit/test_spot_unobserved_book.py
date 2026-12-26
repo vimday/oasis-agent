@@ -222,3 +222,31 @@ def test_console_clears_every_previous_panel_on_failed_refresh(tmp_path: Path, r
     out = render(build_report(run), fail_after=f"/api/v1/spot/{route}")
     assert out["stats"] is None and out["tables"] == {}
     assert "日志不可用" in out["status"]
+
+
+def test_console_preserves_subcent_and_wide_usd_amounts(tmp_path: Path) -> None:
+    run = tmp_path / "shadow"
+    shadow_run(run, [])
+    report = build_report(run)
+    report["paper_book"].update(
+        final_nav_usd_micros="9007199254740993",
+        realized_pnl_usd_micros=-1,
+        max_drawdown_usd_micros=12_345_600,
+    )
+    out = render(report)
+    stats = {s["label"]: s["value"] for s in out["stats"]}
+    assert stats["纸面净值 USD"] == "9007199254.740993"
+    assert stats["已实现 PnL USD"] == "-0.000001"
+    assert stats["最大回撤 USD"] == "12.3456"
+
+
+def test_console_requires_explicit_observation_for_historical_wallet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = tmp_path / "run"
+    assert start_live(run, monkeypatch, CountingWallet(), 1) is not None
+    report = build_report(run)
+    del report["accounting"]["book_observed"]
+    out = render(report)
+    assert out["stats"] is None and out["tables"] == {}
+    assert "只读报告约定" in out["status"]

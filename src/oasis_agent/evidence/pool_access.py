@@ -1,15 +1,15 @@
 """Evidence-backed v4 pool access and routing decision."""
 
 from dataclasses import dataclass, field
-from enum import StrEnum
+from enum import StrEnum, auto
 
 from ..models.common import EvidenceRef
 
 
 class CheckStatus(StrEnum):
-    PASS = "pass"
-    FAIL = "fail"
-    UNKNOWN = "unknown"
+    PASS = auto()
+    FAIL = auto()
+    UNKNOWN = auto()
 
 
 class PoolAccessDecision(StrEnum):

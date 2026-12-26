@@ -6,14 +6,12 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
-from urllib.parse import quote
 
 import pytest
 
 import scripts.run_research_desk_iteration1 as iter1_cli
 from oasis_agent.errors import ConfigurationError
 from oasis_agent.server.config import load_server_config
-from scripts.check_dashboard import dashboard_sources
 
 from .server_helpers import make_server_config
 from .test_server_api import client_for
@@ -154,11 +152,9 @@ def test_server_config_accepts_research_desk_and_rejects_unknown_keys(tmp_path: 
 def test_console_research_desk_behavior_errors_and_out_of_order_suppression() -> None:
     node = shutil.which("node")
     assert node, "Node.js is required"
-    sources = dashboard_sources()
-    core_url = "data:text/javascript," + quote(sources["core.js"], safe="")
-    desk_source = sources["research-desk.js"].replace('"./core.js"', json.dumps(core_url))
     program = r"""
-const assert = (await import('node:assert/strict')).default;
+import assert from 'node:assert/strict';
+import * as mod from './research-desk.js';
 const nodes = new Map();
 function makeNode() {
   return {
@@ -183,26 +179,20 @@ const pending = [];
 globalThis.fetch = (url) => new Promise(
   (resolve, reject) => pending.push({ url, resolve, reject })
 );
-const mod = await import('data:text/javascript,' + encodeURIComponent(SOURCE));
 
 function okJson(obj) {
-  return { ok: true, status: 200, text: async () => JSON.stringify(obj), json: async () => obj };
+  return Response.json(obj);
 }
 function errJson(status, code, detail) {
   const payload = { code, detail };
-  return {
-    ok: false,
-    status,
-    json: async () => payload,
-    text: async () => JSON.stringify(payload),
-  };
+  return Response.json(payload, {status});
 }
 
 // 1. Out-of-order response suppression: older slow response must not overwrite newer response.
 const slow = mod.loadResearchDesk();
 const fast = mod.loadResearchDesk();
-assert.equal(pending.length, 1); // apiGet deduplicates identical in-flight GETs
-pending.shift().resolve(okJson({
+assert.equal(pending.length, 2);
+pending.pop().resolve(okJson({
   schema: 'oasis.research-desk-snapshot.v1',
   execution_eligible: false,
   configured: false,
@@ -210,7 +200,9 @@ pending.shift().resolve(okJson({
   packages: [],
   cross_check_conflicts: [],
 }));
-await Promise.all([slow, fast]);
+await fast;
+pending.shift().resolve(errJson(503, 'corrupt', 'stale read'));
+await slow;
 assert.match(nodes.get('research-desk-status').textContent, /未配置/);
 
 // 2. Configured verified + blocked snapshot renders counts and gate cleanly.
@@ -324,16 +316,17 @@ assert.match(nodes.get('research-desk-status').textContent, /旧结果已清除/
 
 // 4. Backend 404/503 failure clears stale views and reports explicit message.
 const failedLoad = mod.loadResearchDesk();
-pending.shift().resolve(errJson(400, 'corrupt', 'broken chain'));
+pending.shift().resolve(errJson(503, 'corrupt', 'broken chain'));
 await failedLoad;
 assert.equal(nodes.get('research-desk-stats').children.length, 0);
 assert.match(nodes.get('research-desk-status').textContent, /哈希链校验失败/);
 assert.match(mod.deskFailureMessage({ code: 'corrupt' }), /哈希链校验失败/);
 assert.match(mod.deskFailureMessage({ code: 'missing' }), /目录不存在/);
 assert.match(mod.deskFailureMessage({ code: 'busy' }), /读取队列已满/);
-""".replace("SOURCE", json.dumps(desk_source))
+"""
     result = subprocess.run(
         [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         capture_output=True,
         text=True,
         timeout=10,

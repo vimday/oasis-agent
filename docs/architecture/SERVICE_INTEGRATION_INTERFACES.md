@@ -10,9 +10,9 @@ Scope: 底层数据/证据/影子/门禁/部署清单接口契约，供服务框
 
 | 约束 | 强制方式 |
 | --- | --- |
-| 观察优先 | 观察、shadow 与部署身份清单固定为 `execution_eligible=False`；只有 WP0–WP8 全部有效通过的发布评估才可为 `True` |
+| 观察优先 | 观察、shadow、部署身份清单和 LP 发布评估的 `execution_eligible` 均为 `false`。WP0–WP8 的声明不能授予执行权限 |
 | 服务进程不得导入签名/广播能力 | 静态测试 `test_server_package_never_imports_broadcast_capability` 强制 |
-| 日志只读 | SQLite 以 `mode=ro` + `PRAGMA query_only` 打开，篡改返回 503 而非部分数据 |
+| 日志只读 | 观测、执行和证据库使用 `mode=ro` 与 `PRAGMA query_only`。完整性失败时明细拒绝读取，汇总保留未知状态 |
 | 令牌只走环境变量 | 配置文件中出现任何凭证/密钥即被拒绝（`configs/server.example.toml` 为严格模式） |
 | 默认本机绑定 | 服务器默认 `127.0.0.1`，避免无授权网络暴露 |
 | 证据完备才放行 | PASS/确认态必须携带完整、区块钉扎的 `EvidenceRef`（请求/原始响应/解释三重哈希） |
@@ -68,7 +68,7 @@ class EvidenceRef:
 
 - 只读消费：通过服务器 API 读取观测/决策；不直接打开 `shadow.db`。
 - 触发新影子轮次：经 `POST /api/v1/runs/shadow`（需操作令牌），服务器以隔离子进程运行 `scripts/run_lp_shadow.py`（或 `run_live_shadow.py`），输出尾部脱敏后记入操作日志。默认子进程仅获得最小环境，不继承服务端密钥、操作令牌或 RPC 凭据；campaign 的 RPC 环境另行显式筛选。
-- 实时流：`/api/v1/stream` WebSocket 推送决策流，只读、无命令通道。
+- 控制台用 `/api/v1/stream?notify_only=true` 接收序号通知，再通过 HTTP 读取数据。默认 WebSocket 保留原有决策事件格式。两种模式都没有命令通道。
 
 ## 5. 就绪门禁
 
@@ -113,16 +113,19 @@ CLI 契约（`scripts/run_deploy_checklist.py`）：
 
 ## 8. 服务器 API 契约
 
-服务器已按 P0–P3 分层实现（详见 `docs/verification/2026-09-08-observation-server-delivery.md`）：
+通过 `GET /api/v1/meta` 获取当前 HTTP 路径、方法、用途、页面、响应标识与分页上限。
+具体参数见服务的 `/openapi.json`，跨页面的数据语义见[控制台读模型](CONSOLE_READ_MODEL.md)。
+路由处理器独立鉴权，页面映射只用于导航。
 
-| 层级 | 端点 | 说明 |
-| --- | --- | --- |
-| P0 只读 | `GET /api/v1/health`、`/status`、`/observations`、`/decisions`、`/decisions/{seq}`、`/evidence`、`/evidence/{key}`、`/readiness`、`/journal/lp`、`/chains/{chain_id}/pool`、WS `/api/v1/stream` | 无令牌可读；`/status` 固定含 `execution_eligible: false` |
-| P1 操作 | `POST /api/v1/runs/shadow`、`GET /api/v1/runs`、`/runs/{run_id}`、`GET /api/v1/ops` | 需 `OASIS_SERVER_OPS_TOKEN`；令牌比较恒定时间 |
-| P2 控制台 | `GET /api/v1/p2/halt-proofs`、`GET /api/v1/p2/gates`、`POST /api/v1/p2/gates/{gate}/approval`、`.../{approval_id}/confirm` | 双人门禁；请求者自我确认返回 409 |
-| P3 多链/告警 | `GET /api/v1/chains`、`/chains/{chain_id}/chain`、`/alerts` | 只读；告警只通知不触发任何自动化动作 |
-
-鉴权约定：令牌仅经环境变量注入（`ops_token_env` 指定变量名），`ops_token_required = true` 时缺令牌拒绝启动；所有安全响应头（CSP `default-src 'self'`、`frame-ancestors 'none'`、`nosniff`、`DENY`）由中间件统一输出；仪表盘 `Cache-Control: no-store`。
+- `read` 为本地只读查询，含运行记录与操作审计。`rpc_probe` 为链与池的外部探测。
+  两类 GET 都不要求操作令牌。外部探测可能消耗配额，使用前须确认当前范围和预算。
+- `analysis` 只包含 `POST /api/v1/research/token-score` 与 `POST /api/v1/research/batch-score`，
+  仅对传入数据做本地研究计算。
+- `operation` 包含观察任务、配置校验和审批等操作，需要有效的 Bearer 令牌。
+  服务从 `ops_token_env` 指定的环境变量读取令牌。`ops_token_required = true` 时缺失令牌会拒绝启动。
+  双人审批要求不同操作者，申请者自我确认返回 409。
+- `GET /api/v1/status` 在影子日志缺失或损坏时返回明确的 `shadow_integrity`，
+  计数与 HALT 状态可为空。发布评估不可用时 `execution_eligible` 也为空。
 
 ## 9. 对接约定
 

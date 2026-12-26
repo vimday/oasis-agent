@@ -19,7 +19,7 @@
 /* ---------- constants ---------- */
 const FETCH_TIMEOUT_MS = 15000;
 const POLL_SECONDS = 30;
-const WS_RECONNECT_SECONDS = 5000;
+const WS_RECONNECT_MS = 5000;
 const RETRY_BASE_MS = 400;
 const RETRY_MAX_MS = 3200;
 const RETRY_ATTEMPTS = 2;
@@ -68,16 +68,18 @@ function fmtInt(value) {
   return value != null && Number.isSafeInteger(n) ? numberFmt.format(n) : String(value ?? "–");
 }
 
-// JSON.parse rounds EVM-sized integers before a reviver can inspect them.
-// Quote unsafe integer tokens while leaving JSON strings untouched. Financial
-// values remain decimal strings in presentation; no browser arithmetic settles funds.
+// The reviver's source is the original JSON token, before IEEE-754 rounding.
+// Fail closed on unsafe numeric values in browsers without source context.
 function parseJsonExact(text) {
-  return JSON.parse(text.replace(/"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g, token => {
-    if (token.startsWith('"') || !/^-?(0|[1-9]\d*)$/.test(token)) return token;
-    const value = BigInt(token);
-    return value > BigInt(Number.MAX_SAFE_INTEGER) || value < BigInt(Number.MIN_SAFE_INTEGER)
-      ? JSON.stringify(token) : token;
-  }));
+  return JSON.parse(text, (_key, value, context) => {
+    if (typeof value !== "number") return value;
+    if (Number.isSafeInteger(value)) return value;
+    if (context?.source && /^-?\d+$/.test(context.source)) return context.source;
+    if (!Number.isFinite(value) || Number.isInteger(value)) {
+      throw new RangeError("inexact numeric response");
+    }
+    return value;
+  });
 }
 
 function gateState(gate, asOf) {
@@ -115,49 +117,89 @@ class ApiError extends Error {
   }
 }
 
-async function api(path, opts = {}, attempt = 0) {
-  const method = opts.method || "GET";
-  // Reads are idempotent and may be retried; writes never are, so a
-  // duplicate trigger/approval cannot be issued by the retry loop.
-  const retryable = method === "GET" && attempt < RETRY_ATTEMPTS;
+// Count decompressed bytes even when Content-Length is missing or misleading.
+async function readJson(response, limit) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new TypeError("missing response body");
+  const decoder = new TextDecoder("utf-8", {fatal: true});
+  const chunks = [];
+  let remaining = limit;
+  try {
+    if (Number(response.headers.get("Content-Length")) > limit) throw new RangeError("response too large");
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      remaining -= value.byteLength;
+      if (remaining < 0) throw new RangeError("response too large");
+      chunks.push(decoder.decode(value, {stream: true}));
+    }
+    chunks.push(decoder.decode());
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+  return parseJsonExact(chunks.join(""));
+}
+
+async function api(path, { method = "GET", body, quiet = false, authorize = false } = {}, attempt = 0) {
+  if (typeof path !== "string" || !path.startsWith("/api/v1/") ||
+      new URL(path, "https://console.invalid").pathname !== path.split("?")[0]) {
+    throw new TypeError("invalid console API path");
+  }
+  // A GET probe can spend provider quota. Only retry transient transport
+  // failures on local reads, never probes, writes or server integrity errors.
+  const retryable = method === "GET" && !path.startsWith("/api/v1/chains/") && attempt < RETRY_ATTEMPTS;
+  const retry = async () => {
+    await sleep(Math.min(RETRY_BASE_MS * 2 ** attempt, RETRY_MAX_MS));
+    return api(path, {method, body, quiet, authorize}, attempt + 1);
+  };
   const headers = { "Accept": "application/json" };
-  if (opts.body !== undefined) headers["Content-Type"] = "application/json";
-  if (state.token && method !== "GET") headers["Authorization"] = "Bearer " + state.token;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (authorize && state.token && method === "POST") headers["Authorization"] = "Bearer " + state.token;
   let res;
   try {
-    res = await fetch(path, { ...opts, headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    res = await fetch(path, {
+      method, body, headers, cache: "no-store", credentials: "omit", redirect: "error",
+      mode: "same-origin", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
   } catch (err) {
-    if (retryable) {
-      await sleep(Math.min(RETRY_BASE_MS * 2 ** attempt, RETRY_MAX_MS));
-      return api(path, opts, attempt + 1);
-    }
-    toast(err && err.name === "TimeoutError" ? "请求超时" : "网络错误", true);
+    if (retryable) return retry();
+    if (!quiet) toast(err?.name === "TimeoutError" ? "请求超时" : "网络错误", true);
     throw err;
   }
-  if (res.status === 401) { toast("未授权：请检查操作 Token", true); throw new Error("unauthorized"); }
-  if (res.status >= 500 && retryable) {
-    await sleep(Math.min(RETRY_BASE_MS * 2 ** attempt, RETRY_MAX_MS));
-    return api(path, opts, attempt + 1);
+  if (retryable && [502, 504].includes(res.status)) {
+    await res.body?.cancel().catch(() => {});
+    return retry();
   }
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    const detail = typeof body.detail === "string" ? body.detail : res.status;
-    toast("请求失败: " + detail, true);
-    throw new ApiError(res.status, typeof body.detail === "string" ? body.detail : "", typeof body.code === "string" ? body.code : "");
+    const error = await readJson(res, 64 * 1024).catch(() => ({}));
+    const detail = typeof error?.detail === "string" ? error.detail : "";
+    if (!quiet) toast(res.status === 401 ? "未授权，请检查操作 Token" : "请求失败 " + (detail || res.status), true);
+    throw new ApiError(res.status, detail, typeof error?.code === "string" ? error.code : "");
   }
-  return parseJsonExact(await res.text());
+  return readJson(res, 16 * 1024 * 1024);
 }
 
 // Share only in-flight reads. Settled values are never cached: the next read
 // must recheck server integrity and freshness. Writes always remain separate.
 const pendingReads = new Map();
-function apiGet(path) {
-  if (pendingReads.has(path)) return pendingReads.get(path);
-  const pending = api(path).finally(() => pendingReads.delete(path));
+function apiGet(path, {fresh = false, quiet = false} = {}) {
+  if (!fresh && pendingReads.has(path)) return pendingReads.get(path);
+  const pending = api(path, {quiet}).finally(() => {
+    if (pendingReads.get(path) === pending) pendingReads.delete(path);
+  });
   pendingReads.set(path, pending);
   return pending;
 }
-const apiPost = (path, body = {}) => api(path, { method: "POST", body: JSON.stringify(body) });
+const apiPost = (path, body = {}) => api(path, { method: "POST", authorize: true, body: JSON.stringify(body) });
+
+// Research imports retain the original decimal tokens and never receive the operator token.
+function scoreResearch(kind, body) {
+  if (kind !== "token" && kind !== "batch") throw new TypeError("unknown scoring endpoint");
+  return api(`/api/v1/research/${kind}-score`, {method: "POST", body, quiet: true});
+}
 
 /* ---------- status badges ---------- */
 const BADGE_MAP = {
@@ -170,7 +212,7 @@ const BADGE_MAP = {
 };
 
 function badgeHtml(status) {
-  const [cls, label] = BADGE_MAP[status] || ["b-gray", status];
+  const [cls, label] = Object.hasOwn(BADGE_MAP, status) ? BADGE_MAP[status] : ["b-gray", status];
   return `<span class="badge ${cls}">${esc(label)}</span>`;
 }
 
@@ -242,4 +284,4 @@ function renderStats(id, cards) {
 }
 
 
-export { $, esc, short, sleep, debounce, fmtTime, fmtInt, parseJsonExact, gateState, state, toast, apiGet, apiPost, ApiError, badgeHtml, setBadge, renderTable, renderStats, POLL_SECONDS, WS_RECONNECT_SECONDS, TOKEN_STORAGE_KEY, CHART_MAX_POINTS, FETCH_TIMEOUT_MS };
+export { $, esc, short, debounce, fmtTime, fmtInt, parseJsonExact, gateState, state, toast, apiGet, apiPost, ApiError, badgeHtml, setBadge, renderTable, renderStats, POLL_SECONDS, WS_RECONNECT_MS, TOKEN_STORAGE_KEY, CHART_MAX_POINTS, scoreResearch };

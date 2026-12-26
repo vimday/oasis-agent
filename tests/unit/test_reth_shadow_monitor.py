@@ -2,7 +2,7 @@
 
 import json
 import math
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -90,6 +90,8 @@ from oasis_agent.fastpath.inventory_regime import (
     InventoryRiskPolicy,
     calibrated_reth_gas_profile,
 )
+from oasis_agent.fastpath.reth_direct_quotes import direct_quotes_for_size
+from oasis_agent.fastpath.reth_quote_ladder import build_ladder
 from oasis_agent.fastpath.reth_shadow_monitor import (
     DEFAULT_BITMAP_EKUBO_STEPS,
     DEFAULT_BITMAP_MAX_TICKS_PER_VENUE,
@@ -135,7 +137,7 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
 )
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
-from scripts import probe_reth_cl_tick_bitmaps
+from scripts import probe_reth_cl_tick_bitmaps, run_reth_burn_live_shadow
 from scripts.run_reth_burn_live_shadow import (
     LEDGER_NAME,
     MULTICALL3,
@@ -1236,7 +1238,13 @@ class FakeLiveNode:
             result = head
         elif method == "eth_call":
             assert params[0]["to"] == MULTICALL3
-            pricing_block = int(params[1], 16)
+            if isinstance(params[1], dict):
+                head = self.heads[min(self.head_idx, len(self.heads)) - 1]
+                assert params[1] == {"blockHash": head["hash"], "requireCanonical": True}
+                assert params[1]["requireCanonical"] is True
+                pricing_block = int(head["number"], 16)
+            else:
+                pricing_block = int(params[1], 16)
             over = self.multicall_over.get(pricing_block, {})
             raw_calldata = bytes.fromhex(params[0]["data"][2:])
             assert raw_calldata[:4] == SEL_AGGREGATE3
@@ -1366,6 +1374,12 @@ def test_run_live_shadow_end_to_end_dedup_poll_and_evidence_integrity(
         {"venue": venue, "pool_id": pool_id} for venue, pool_id in UNIV4_POOLS
     ]
     assert report["config"]["bribe_source"] == BRIBE_SOURCE_STATIC
+    assert "capture_direct_quotes" not in report["config"]
+    assert all("direct_quote_capture" not in row for row in report["blocks"])
+    assert [args[1] for method, args in node.calls if method == "eth_call"] == [
+        hex(b1 - 1),
+        hex(b2 - 1),
+    ]
 
     # Verify self-SHA256, strict float-free JSON, and every retained RPC artifact under rpc/.
     report_bytes = (out_dir / REPORT_NAME).read_bytes()
@@ -1380,6 +1394,323 @@ def test_run_live_shadow_end_to_end_dedup_poll_and_evidence_integrity(
         resp_bytes = (out_dir / entry["response_path"]).read_bytes()
         assert sha256_hex(req_bytes) == entry["request_sha256"]
         assert sha256_hex(resp_bytes) == entry["response_sha256"]
+
+
+@pytest.mark.parametrize(
+    ("override", "error"),
+    [
+        ({"pricing_mode": "pre_state"}, ValueError),
+        ({"v4_orientation": "reth_weth"}, ValueError),
+        ({"bitmap_refresh_blocks": 1}, ValueError),
+        ({"capture_direct_quotes": 1}, TypeError),
+        ({"probe_size_reth_wei": 1 << 127}, ValueError),
+    ],
+)
+def test_capture_direct_quotes_refuses_invalid_mode_before_io(
+    tmp_path: Path, override: dict[str, Any], error: type[Exception]
+) -> None:
+    out_dir = tmp_path / "shadow"
+    flags = {"capture_direct_quotes": True, "pricing_mode": "block", **override}
+    with pytest.raises(error, match=r"capture_direct_quotes (requires|must be)"):
+        run_live_shadow(tmp_path / "no-panel", out_dir, **flags)
+    assert not out_dir.exists()
+
+
+@pytest.mark.parametrize("adjacent", [False, True])
+def test_capture_direct_quotes_pins_each_observed_block_without_extra_calls(
+    tmp_path: Path, adjacent: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out_dir = tmp_path / "shadow"
+    block = 26_700_100
+    heads = [_header(n, FEE_HIGH) for n in (block, block, block + 1)]
+    node = FakeLiveNode(
+        out_dir,
+        heads=heads,
+        max_requests=8,
+        multicall_over={n: _block_26694373_multicall_kwargs() for n in (block, block + 1)},
+    )
+    start = int(heads[0]["timestamp"], 16)
+    quoted_after: list[int] = []
+
+    def observe_quote(pools: list[dict[str, Any]], size: int) -> list[dict[str, Any]]:
+        rows = direct_quotes_for_size(pools, size)
+        quoted_after.append(len(node.calls))
+        return rows
+
+    monkeypatch.setattr(run_reth_burn_live_shadow, "direct_quotes_for_size", observe_quote)
+
+    def now() -> datetime:
+        if len(node.calls) in (3, 7):
+            assert quoted_after[-1] == len(node.calls)
+        return datetime.fromtimestamp(start, UTC) + timedelta(
+            seconds=12 if len(node.calls) >= 6 else 0, microseconds=100_999 * len(node.calls)
+        )
+
+    report = run_live_shadow(
+        _write_panel(tmp_path),
+        out_dir,
+        rpc_url=RPC_URL,
+        max_blocks=2,
+        max_requests=8,
+        min_interval_ms=0,
+        pricing_mode="block",
+        capture_direct_quotes=True,
+        probe_size_reth_wei=SMALL_BURN,
+        read_adjacent_ticks=adjacent,
+        http_post=node,
+        now=now,
+        emit_line=lambda _: None,
+    )
+    assert report["fault"] is None
+    assert report["requests_used"] == len(node.calls) == len(report["evidence"]) == 8
+    assert report["config"]["capture_direct_quotes"] is True
+    assert report["config"]["probe_size_reth_wei"] == str(SMALL_BURN)
+    assert "direct_quote_plan" not in report["config"]
+    assert not (out_dir / "direct_quote_plan.json").exists()
+    assert not (out_dir / "direct-quotes").exists()
+    assert quoted_after == [3, 7]
+    assert len(report["blocks"]) == 2
+    for index, (header_id, state_id, logs_id) in enumerate(((2, 3, 4), (6, 7, 8))):
+        row = report["blocks"][index]
+        assert row["pricing_block_number"] == row["block_number"] == block + index
+        capture = row["direct_quote_capture"]
+        assert "ladder" not in capture
+        assert capture["header_evidence_id"] == header_id
+        assert capture["state_evidence_id"] == state_id
+        assert capture["logs_evidence_id"] == logs_id
+        # Sample the UTC clock after state pricing, before fetching this block's logs.
+        assert capture["quoted_at_ms"] == (start + 12 * index) * 1000 + 100_999 * state_id // 1000
+        assert all(q["reth_out_wei"] == str(SMALL_BURN) for q in capture["quotes"])
+        assert sorted(q["status"] for q in capture["quotes"]) == [
+            "active_tick_boundary",  # e8cd99d0 has only ~0.0131 rETH in this tick.
+            "quoted",
+            "quoted",
+        ]
+        evidence = report["evidence"][state_id - 1]
+        request = json.loads((out_dir / evidence["request_path"]).read_bytes())
+        assert request["method"] == "eth_call"
+        assert request["params"][1] == {
+            "blockHash": _bhash(block + index),
+            "requireCanonical": True,
+        }
+    assert json.loads((out_dir / REPORT_NAME).read_bytes()) == report
+    assert report["execution_eligible"] is report["release_permitted"] is False
+
+
+def test_direct_quote_sizes_require_capture_before_io(tmp_path: Path) -> None:
+    out = tmp_path / "shadow"
+    with pytest.raises(ValueError, match="capture_direct_quotes"):
+        run_live_shadow(
+            tmp_path / "no-panel",
+            out,
+            pricing_mode="block",
+            direct_quote_sizes_wei=(10**15, 10**17),
+        )
+    assert not out.exists()
+
+
+def test_direct_quote_sizes_plan_sync_failure_precedes_ledger_and_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "shadow"
+    out.mkdir()
+    node = FakeLiveNode(out, heads=[_header(26_700_100, FEE_LOW)])
+
+    def refuse_sync(_fd: int) -> None:
+        raise OSError("simulated sync failure")
+
+    monkeypatch.setattr("os.fsync", refuse_sync)
+    with pytest.raises(OSError, match="simulated sync failure"):
+        run_live_shadow(
+            _write_panel(tmp_path),
+            out,
+            rpc_url=RPC_URL,
+            pricing_mode="block",
+            capture_direct_quotes=True,
+            direct_quote_sizes_wei=(10**15, 10**17),
+            http_post=node,
+        )
+    assert not (out / LEDGER_NAME).exists()
+    assert not any(out.iterdir())
+    assert not node.calls
+
+
+def test_direct_quote_sizes_conflicting_capture_keeps_original_and_stops_before_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "shadow"
+    block = 26_700_100
+    conflict = out / "direct-quotes" / "006.json"
+
+    def place_conflict(call_id: int, method: str, _params: list[Any]) -> None:
+        if call_id == 6:
+            assert method == "eth_call"
+            conflict.write_bytes(b"previous capture")
+
+    node = FakeLiveNode(
+        out,
+        heads=[_header(n, FEE_LOW) for n in (block, block + 1)],
+        multicall_over={n: _block_26694373_multicall_kwargs() for n in (block, block + 1)},
+        max_requests=7,
+        on_call=place_conflict,
+    )
+    completed: list[int] = []
+
+    def record_ladder(pools: list[dict[str, Any]], plan: dict[str, Any]) -> dict[str, Any]:
+        ladder = build_ladder(pools, plan)
+        completed.append(len(node.calls))
+        return ladder
+
+    def now() -> datetime:
+        if len(node.calls) in (3, 6):
+            assert completed[-1] == len(node.calls)
+        return _fixed_now() + timedelta(seconds=len(node.calls))
+
+    monkeypatch.setattr(run_reth_burn_live_shadow, "build_ladder", record_ladder)
+    report = run_live_shadow(
+        _write_panel(tmp_path),
+        out,
+        rpc_url=RPC_URL,
+        pricing_mode="block",
+        capture_direct_quotes=True,
+        direct_quote_sizes_wei=(10**15, 10**17),
+        http_post=node,
+        now=now,
+        max_blocks=2,
+        max_requests=7,
+        min_interval_ms=0,
+        emit_line=lambda _: None,
+    )
+    assert report["fault"]["error_type"] == "CaptureWriteError"
+    assert completed == [3, 6]
+    assert report["requests_used"] == len(node.calls) == 6
+    assert len(report["blocks"]) == 1
+    assert (out / "direct-quotes" / "003.json").is_file()
+    assert conflict.read_bytes() == b"previous capture"
+    assert json.loads((out / REPORT_NAME).read_bytes()) == report
+
+
+@pytest.mark.parametrize("sizes", ["standard", "1000000000000000,100000000000000000"])
+def test_direct_quote_sizes_cli_persists_plan_and_quotes_before_logs(
+    tmp_path: Path, sizes: str
+) -> None:
+    out = tmp_path / "shadow"
+    block = 26_700_100
+    plan_path = out / "direct_quote_plan.json"
+    captures = out / "direct-quotes"
+    saved: dict[str, bytes] = {}
+
+    def observe(call_id: int, method: str, params: list[Any]) -> None:
+        if method == "eth_chainId":
+            saved["plan"] = plan_path.read_bytes()
+        if method == "eth_getLogs":
+            name = f"{call_id - 1:03d}.json"
+            saved[name] = (captures / name).read_bytes()
+
+    node = FakeLiveNode(
+        out,
+        heads=[_header(n, FEE_LOW) for n in (block, block, block + 1)],
+        max_requests=8,
+        multicall_over={n: _block_26694373_multicall_kwargs() for n in (block, block + 1)},
+        on_call=observe,
+    )
+    result = main(
+        [
+            "--panel",
+            str(_write_panel(tmp_path)),
+            "--out-dir",
+            str(out),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "2",
+            "--max-requests",
+            "8",
+            "--min-interval-ms",
+            "0",
+            "--pricing-mode",
+            "block",
+            "--capture-direct-quotes",
+            "--probe-size-reth-wei",
+            str(SMALL_BURN),
+            "--direct-quote-sizes-wei",
+            sizes,
+        ],
+        http_post=node,
+    )
+    assert result == 0
+    report = json.loads((out / REPORT_NAME).read_bytes())
+    assert report["requests_used"] == len(node.calls) == 8
+    assert report["execution_eligible"] is report["release_permitted"] is False
+    plan = report["config"]["direct_quote_plan"]
+    assert saved["plan"] == plan_path.read_bytes() == canonical_json(plan)
+    assert str(SMALL_BURN) in plan["sizes_wei"]
+    if sizes != "standard":
+        assert plan["sizes_wei"] == [str(10**15), str(SMALL_BURN), str(10**17)]
+    assert sorted(p.name for p in captures.iterdir()) == ["003.json", "007.json"]
+    for row, state_id in zip(report["blocks"], (3, 7), strict=True):
+        capture = row["direct_quote_capture"]
+        name = f"{state_id:03d}.json"
+        assert (
+            saved[name]
+            == (captures / name).read_bytes()
+            == canonical_json(
+                {
+                    "block_number": row["block_number"],
+                    "block_hash": row["block_hash"],
+                    "capture": {k: v for k, v in capture.items() if k != "logs_evidence_id"},
+                }
+            )
+        )
+        ladder = capture["ladder"]
+        assert ladder["plan_sha256"] == plan["plan_sha256"]
+        assert [level["reth_out_wei"] for level in ladder["levels"]] == plan["sizes_wei"]
+        assert (
+            ladder["levels"][plan["sizes_wei"].index(str(SMALL_BURN))]["quotes"]
+            == capture["quotes"]
+        )
+        assert set(ladder["curves"]) == {q["pool_id"] for q in capture["quotes"]}
+
+
+def test_capture_direct_quotes_cli_refuses_unsupported_hash_pin_without_fallback(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "shadow"
+    block = 26_700_100
+    unsupported = canonical_json({"jsonrpc": "2.0", "id": 3, "error": {"code": -32602}})
+    node = FakeLiveNode(
+        out_dir,
+        heads=[_header(block, FEE_LOW)],
+        max_requests=4,
+        fail_on_call={3: (200, unsupported)},
+    )
+    result = main(
+        [
+            "--panel",
+            str(_write_panel(tmp_path)),
+            "--out-dir",
+            str(out_dir),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "1",
+            "--max-requests",
+            "4",
+            "--min-interval-ms",
+            "0",
+            "--pricing-mode",
+            "block",
+            "--capture-direct-quotes",
+        ],
+        http_post=node,
+    )
+    assert result == 1
+    report = json.loads((out_dir / REPORT_NAME).read_bytes())
+    assert report["fault"]["error_type"] == "JsonRpcError"
+    assert report["requests_used"] == len(node.calls) == 3
+    assert node.calls[-1][1][1] == {"blockHash": _bhash(block), "requireCanonical": True}
+    assert report["blocks"] == []
+    assert report["execution_eligible"] is report["release_permitted"] is False
 
 
 def test_run_live_shadow_stop_file_halts_before_next_poll(tmp_path: Path) -> None:

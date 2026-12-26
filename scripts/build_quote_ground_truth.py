@@ -167,10 +167,8 @@ def _simulation_rows(root: Path, venues: dict[int, dict[str, str]]) -> list[dict
                         "fee_pips": None,
                         "tick_spacing": None,
                         "ticks_crossed": None,
-                        "token_in": None,
-                        "token_out": None,
-                        "decimals_in": None,
-                        "decimals_out": None,
+                        # The retained route does not identify the individual hop assets.
+                        **dict.fromkeys(("token_in", "token_out", "decimals_in", "decimals_out")),
                         "amount_in": str(result["amount_in"]) if index == 0 else None,
                         "quote_amount_out": str(quote_out),
                         "model_amount_out": str(model),

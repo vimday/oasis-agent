@@ -1,4 +1,4 @@
-import { $, parseJsonExact, FETCH_TIMEOUT_MS } from "./core.js";
+import { $, parseJsonExact, scoreResearch } from "./core.js";
 
 // Send original JSON bytes: parsing/re-serializing financial integers in JS loses precision.
 export function scoreRequestBody(candidate, policy) {
@@ -21,12 +21,7 @@ export function wireResearch() {
       const candidate = $("score-candidate").files[0], policy = $("score-policy").files[0];
       if (!candidate || !policy || candidate.size > 1_000_000 || policy.size > 100_000) throw new Error("invalid input");
       const body = scoreRequestBody(await candidate.text(), await policy.text());
-      const response = await fetch("/api/v1/research/token-score", {
-        method: "POST", headers: {"Content-Type": "application/json"}, body,
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
-      if (!response.ok) throw new Error("score failed");
-      const value = parseJsonExact(await response.text());
+      const value = await scoreResearch("token", body);
       if (value.execution_eligible !== false || value.evidence_level !== "normalized_import_not_raw_attestation") throw new Error("unexpected authority");
       status.textContent = `研究评分 ${value.score_bps} / 10000 · ${value.action} · 不具备交易资格`;
       result.textContent = JSON.stringify(value, null, 2);

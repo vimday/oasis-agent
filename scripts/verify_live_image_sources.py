@@ -6,13 +6,13 @@ checks application bytes only, not installed packages or production readiness.
 
 import argparse
 import json
-import subprocess
 import tarfile
 import uuid
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryFile
 from typing import BinaryIO
 
+from oasis_agent import commands
 from oasis_agent.models.common import canonical_json, sha256_hex
 from scripts.verify_live_isolation import docker, inspect_base, inspect_image, runtime_contract
 
@@ -28,11 +28,10 @@ MAX_BYTES = 32_000_000
 
 
 def source_manifest(root: Path = ROOT) -> dict[str, str]:
-    raw = subprocess.run(  # nosec B603 B607 - fixed read-only git inventory
+    raw = commands.run(
         ["git", "ls-files", "-z", "--", *INPUTS],
         cwd=root,
         check=True,
-        capture_output=True,
         timeout=15,
     ).stdout
     names = raw.decode().split("\0")[:-1]
@@ -97,12 +96,11 @@ def verify(image: str, output: Path, *, env: dict[str, str] | None = None) -> di
         )
         created = True
         with TemporaryFile() as archive:
-            subprocess.run(  # nosec B603 B607 - fixed Docker copy from stopped temporary container
+            commands.run(
                 ["docker", "cp", name + ":/app/.", "-"],
                 env=env,
                 check=True,
                 stdout=archive,
-                stderr=subprocess.PIPE,
                 timeout=60,
             )
             if archive.tell() > MAX_BYTES:

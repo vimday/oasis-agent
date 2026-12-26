@@ -1,9 +1,11 @@
+import inspect
 import subprocess
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
+from oasis_agent import commands
 from oasis_agent.cross_venue.aleph_bridge import (
     HEADER_BYTES,
     NUM_EXCHANGES,
@@ -200,10 +202,9 @@ def test_probe_remote_aleph_lakehouse_readonly(monkeypatch: pytest.MonkeyPatch) 
     captured: dict[str, object] = {}
 
     def fake_run(
-        argv: list[str], *, shell: bool, check: bool, capture_output: bool, text: bool, timeout: int
+        argv: list[str], *, check: bool, text: bool, timeout: int
     ) -> subprocess.CompletedProcess[str]:
         captured["argv"] = argv
-        captured["shell"] = shell
         captured["check"] = check
         return subprocess.CompletedProcess(
             args=argv,
@@ -218,11 +219,11 @@ def test_probe_remote_aleph_lakehouse_readonly(monkeypatch: pytest.MonkeyPatch) 
             stderr="",
         )
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert "shell" not in inspect.signature(commands.run).parameters
+    monkeypatch.setattr(commands, "run", fake_run)
     res = probe_remote_aleph_lakehouse("aleph", timeout_s=5)
     assert res.reachable is True
     assert res.subdirectories == {"binance_usdm": 2, "hyperliquid": 1}
-    assert captured["shell"] is False
     assert captured["check"] is False
     argv = captured["argv"]
     assert isinstance(argv, list) and argv[:4] == ["ssh", "-o", "BatchMode=yes", "-o"]
@@ -231,11 +232,11 @@ def test_probe_remote_aleph_lakehouse_readonly(monkeypatch: pytest.MonkeyPatch) 
         probe_remote_aleph_lakehouse("aleph;rm -rf /")
 
     def fake_timeout(
-        argv: list[str], *, shell: bool, check: bool, capture_output: bool, text: bool, timeout: int
+        argv: list[str], *, check: bool, text: bool, timeout: int
     ) -> subprocess.CompletedProcess[str]:
-        raise subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
+        raise commands.TimedOut("deadline")
 
-    monkeypatch.setattr(subprocess, "run", fake_timeout)
+    monkeypatch.setattr(commands, "run", fake_timeout)
     timeout_res = probe_remote_aleph_lakehouse("aleph", timeout_s=5)
     assert timeout_res.reachable is False
     assert timeout_res.error == "TimeoutExpired"

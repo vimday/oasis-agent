@@ -11,21 +11,29 @@ from .metric_probe import PROBE_SIGNATURE, Plan, immutable_values
 SOURCE = "src/research/MetricV3RevertingProbe.sol"
 CONTRACT = "MetricV3RevertingProbe"
 SAFECAST_SOURCE = "node_modules/@openzeppelin/contracts/utils/math/SafeCast.sol"
-# Reviewed sources at 3983de1; these are provenance constraints, not a proof of compiler honesty.
+# Each entry is a complete compiler input set. Never mix sources across revisions.
 SOURCE_HASHES = {
-    SOURCE: "0xf2652275d024746e26902f90c4b6d113228dbee0374dcc180fa8cf776babfdd1",
+    SOURCE: "0xf1d3a1951d1117c89d5e475f2ec90851b1eca4b30fbe5f2e457aa0bd66d269d4",
+    "src/interfaces/IUniswapV3SwapCallback.sol": (
+        "0x61e0c0fe3908d1712f494935fb9066ddb8752181f2a91d905a7ae420b8de57c2"
+    ),
     SAFECAST_SOURCE: "0xc8cae21c9ae4a46e5162ff9bf5b351d6fa6a6eba72d515f3bc1bdfeda7fdf083",
+}
+# The reviewed 3983de1 artifact remains valid only for replaying retained captures.
+_RETAINED_SOURCE_HASHES = {
+    SOURCE: "0xf2652275d024746e26902f90c4b6d113228dbee0374dcc180fa8cf776babfdd1",
+    SAFECAST_SOURCE: SOURCE_HASHES[SAFECAST_SOURCE],
 }
 
 
-def materialize(plan: Plan, artifact_raw: bytes) -> bytes:
-    runtime = build_runtime(plan, artifact_raw)
+def materialize(plan: Plan, artifact_raw: bytes, *, offline_replay: bool = False) -> bytes:
+    runtime = build_runtime(plan, artifact_raw, offline_replay=offline_replay)
     if "0x" + keccak(runtime).hex() != plan.probe_runtime_hash:
         raise ValueError("probe_build_materialized_hash_mismatch")
     return runtime
 
 
-def build_runtime(plan: Plan, artifact_raw: bytes) -> bytes:
+def build_runtime(plan: Plan, artifact_raw: bytes, *, offline_replay: bool = False) -> bytes:
     """Build the immutable runtime before its digest is fixed in a research plan."""
     if sha256_hex(artifact_raw) != plan.build_artifact_sha256:
         raise ValueError("probe_build_artifact_hash_mismatch")
@@ -34,6 +42,9 @@ def build_runtime(plan: Plan, artifact_raw: bytes) -> bytes:
     compiler = strict_object(metadata.get("compiler"), "compiler")
     settings = strict_object(metadata.get("settings"), "settings")
     sources = strict_object(metadata.get("sources"), "sources")
+    hashes = {
+        name: strict_object(meta, "source").get("keccak256") for name, meta in sources.items()
+    }
     if (
         compiler.get("version") != "0.8.26+commit.8a97fa7a"
         or settings.get("compilationTarget") != {SOURCE: CONTRACT}
@@ -41,10 +52,9 @@ def build_runtime(plan: Plan, artifact_raw: bytes) -> bytes:
         or settings.get("evmVersion") != "cancun"
         or settings.get("metadata") != {"bytecodeHash": "none", "appendCBOR": False}
         or settings.get("libraries") != {}
-        or set(sources) != set(SOURCE_HASHES)
-        or any(
-            strict_object(sources[n], "source").get("keccak256") != h
-            for n, h in SOURCE_HASHES.items()
+        or (
+            hashes != SOURCE_HASHES
+            and not (offline_replay is True and hashes == _RETAINED_SOURCE_HASHES)
         )
     ):
         raise ValueError("probe_build_settings_or_sources_mismatch")

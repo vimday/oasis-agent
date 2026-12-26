@@ -1,6 +1,7 @@
 """Latency improvements retain snapshot, nonce and submission boundaries."""
 
 import time
+from concurrent.futures import wait
 from threading import Barrier, Event
 from unittest.mock import Mock
 
@@ -124,6 +125,82 @@ def test_slow_primary_does_not_delay_secondary_receipt():
     finally:
         release.set()
         rpc.close()
+
+
+def test_receipt_poll_does_not_retry_a_refused_request():
+    rpc = JsonRpc("https://primary.invalid", "https://secondary.invalid", ExecutionConfig())
+    response = httpx.Response(429, request=httpx.Request("POST", "https://primary.invalid"))
+    rpc._client.post = Mock(return_value=response)
+    try:
+        with pytest.raises(RpcError, match="HTTP=429"):
+            rpc.wait_receipt("0x" + "2" * 64, timeout_s=0.4)
+    finally:
+        rpc.close()
+    calls = [call.args[0] for call in rpc._client.post.call_args_list]
+    assert calls and len(calls) == len(set(calls))
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
+def test_expired_receipt_poll_never_dispatches(timeout):
+    rpc = JsonRpc("https://primary.invalid", "https://secondary.invalid", ExecutionConfig())
+    rpc.get_transaction_receipt = Mock(return_value=None)
+    try:
+        with pytest.raises(TimeoutError):
+            rpc.wait_receipt("0x" + "2" * 64, timeout_s=timeout)
+    finally:
+        rpc.close()
+    rpc.get_transaction_receipt.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        False,
+        [],
+        {"transactionHash": "0x" + "2" * 64},
+        {"transactionHash": "0x" + "7" * 64, "status": "0x1"},
+    ],
+)
+def test_invalid_receipt_is_neither_pending_nor_settled(result):
+    rpc = JsonRpc("https://primary.invalid", "https://secondary.invalid", ExecutionConfig())
+    rpc.call = Mock(return_value=result)
+    try:
+        with pytest.raises(RpcError, match="invalid transaction receipt"):
+            rpc.wait_receipt("0x" + "2" * 64, timeout_s=1)
+    finally:
+        rpc.close()
+
+
+def test_conflicting_receipts_in_same_poll_cannot_win_by_set_iteration(monkeypatch):
+    rpc = JsonRpc("https://primary.invalid", "https://secondary.invalid", ExecutionConfig())
+    tx_hash = "0x" + "4" * 64
+    rpc.call = Mock(
+        side_effect=[
+            {"transactionHash": tx_hash, "status": "0x0"},
+            {"transactionHash": tx_hash, "status": "0x1"},
+        ]
+    )
+    monkeypatch.setattr(
+        "oasis_agent.sniping.rpc.wait",
+        lambda pending, timeout, return_when: wait(pending, timeout=timeout),
+    )
+    try:
+        with pytest.raises(RpcError, match="receipt responses disagree"):
+            rpc.wait_receipt(tx_hash, timeout_s=1)
+    finally:
+        rpc.close()
+
+
+def test_receipt_poll_retries_explicit_pending_only():
+    rpc = JsonRpc("https://primary.invalid", "https://secondary.invalid", ExecutionConfig())
+    tx_hash = "0x" + "3" * 64
+    receipt = {"transactionHash": tx_hash, "status": "0x1"}
+    rpc.get_transaction_receipt = Mock(side_effect=[None, None, receipt, receipt])
+    try:
+        assert rpc.wait_receipt(tx_hash, timeout_s=2) == receipt
+    finally:
+        rpc.close()
+    assert 3 <= rpc.get_transaction_receipt.call_count <= 4
 
 
 @pytest.mark.parametrize("status", [401, 429])

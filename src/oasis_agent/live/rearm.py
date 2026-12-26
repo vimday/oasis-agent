@@ -273,7 +273,8 @@ def _service(
     )
     if any(loss >= limit for loss, limit in zip(losses, limits, strict=True)):
         raise ValueError("fresh loss budget exhausted")
-    assert preview.basis is not None
+    if preview.basis is None:
+        raise ValueError("rearm requires an observed risk basis")
     updated.initial_nav_usd = preview.basis / 1_000_000
     updated.external_flow_usd = preview.external / 1_000_000
     updated.daily_loss_usd = preview.daily_locked / 1_000_000

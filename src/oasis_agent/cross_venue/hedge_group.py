@@ -780,25 +780,11 @@ def _apply_request_unwind(
         advanced.halt_reason is not None
         and advanced.halt_reason.startswith(_MISMATCH_HALT_PREFIXES)
     )
-    has_verified = (
+    if (
         event.verified_authoritative_primary_base is not None
         and event.verified_authoritative_hedge_base is not None
         and event.reconciliation_version is not None
-    )
-
-    if requires_verified and not has_verified:
-        return advanced, (
-            EmitFreezeNotice(
-                group_id=advanced.group_id,
-                reason="unwind_requires_fresh_authoritative_verification",
-                target_state=advanced.state,
-            ),
-        )
-
-    if has_verified:
-        assert event.reconciliation_version is not None
-        assert event.verified_authoritative_primary_base is not None
-        assert event.verified_authoritative_hedge_base is not None
+    ):
         if event.reconciliation_version < advanced.reconciliation_version or (
             advanced.last_unwind_reconciliation_version is not None
             and event.reconciliation_version <= advanced.last_unwind_reconciliation_version
@@ -813,6 +799,14 @@ def _apply_request_unwind(
         unwind_primary = event.verified_authoritative_primary_base
         unwind_hedge = event.verified_authoritative_hedge_base
         unwind_ver = event.reconciliation_version
+    elif requires_verified:
+        return advanced, (
+            EmitFreezeNotice(
+                group_id=advanced.group_id,
+                reason="unwind_requires_fresh_authoritative_verification",
+                target_state=advanced.state,
+            ),
+        )
     else:
         unwind_primary = advanced.confirmed_primary_filled_base
         unwind_hedge = advanced.confirmed_hedge_filled_base

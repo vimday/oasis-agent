@@ -6,6 +6,7 @@ from dataclasses import asdict
 
 import pytest
 
+from oasis_agent import commands
 from oasis_agent.errors import RpcError
 from oasis_agent.evidence.rpc_capture import BoundedExchangeRecorder
 from oasis_agent.farming.router_activity import collect_router_activity
@@ -44,11 +45,11 @@ def test_real_shared_adapter_sanitization_preserves_only_bounded_fields(
     monkeypatch, code, category
 ):
     def failed(command, **kwargs):
-        raise subprocess.CalledProcessError(
-            code, command, output=b"sensitive-upstream-marker", stderr=b"sensitive-upstream-marker"
+        raise commands.Failed(
+            code, output=b"sensitive-upstream-marker", stderr=b"sensitive-upstream-marker"
         )
 
-    monkeypatch.setattr(subprocess, "run", failed)
+    monkeypatch.setattr(commands, "run", failed)
     wrapped = ClassifiedCurlPoster(CurlPoster("https://a.example"))
     with pytest.raises(ClassifiedCurlError) as result:
         wrapped.post(b"request")
@@ -85,7 +86,7 @@ def test_no_stringification_of_foreign_error_and_success_bytes_unchanged(monkeyp
         calls.append((command, kwargs))
         return subprocess.CompletedProcess(command, 0, stdout=response)
 
-    monkeypatch.setattr(subprocess, "run", success)
+    monkeypatch.setattr(commands, "run", success)
     payload = b"original request"
     assert ClassifiedCurlPoster(CurlPoster("https://a.example")).post(payload) == response
     assert len(calls) == 1 and calls[0][1]["input"] is payload
@@ -121,9 +122,9 @@ def test_scoped_collect_failure_charged_once_and_journaled_before_rpc_redaction(
 
     def failed(command, **kwargs):
         calls.append(command)
-        raise subprocess.CalledProcessError(code, command, stderr=b"sensitive-upstream-marker")
+        raise commands.Failed(code, stderr=b"sensitive-upstream-marker")
 
-    monkeypatch.setattr(subprocess, "run", failed)
+    monkeypatch.setattr(commands, "run", failed)
     adapter = DiagnosticRouterPoster(scope.sources[0], scope, config, raw, root)
     policies = tuple(BudgetPolicy(s.alias, 20, 3000) for s in scope.sources)
     poster = BudgetedPoster(adapter, root / "budget.db", policies, "rpc_a")

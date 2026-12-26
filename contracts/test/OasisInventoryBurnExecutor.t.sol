@@ -2,6 +2,7 @@
 pragma solidity 0.8.26;
 
 import { Test, console2 } from "forge-std/Test.sol";
+import { Vm } from "forge-std/Vm.sol";
 
 import {
     IRebalanceAdapter,
@@ -9,6 +10,11 @@ import {
     IRocketTokenRETH,
     OasisInventoryBurnExecutor
 } from "../src/OasisInventoryBurnExecutor.sol";
+
+// The vendored forge-std still exposes the deprecated lastCallGas name.
+interface IFrameGasVm {
+    function lastFrameGas() external view returns (Vm.Gas memory);
+}
 
 /// @notice Minimal ERC-20 Rocket Pool rETH mock for unit and gas comparison tests.
 contract MockRocketTokenRETH is IRocketTokenRETH {
@@ -148,6 +154,24 @@ contract MockRebalanceAdapter is IRebalanceAdapter {
         rethOut = (msg.value * 1e18) / rethPriceWad;
         require(rethOut >= minRethOut, "SLIPPAGE");
         RETH_TOKEN.mint(msg.sender, rethOut);
+    }
+}
+
+/// @notice Ignores slippage and can report an amount unrelated to what it delivers.
+contract UnreliableRebalanceAdapter is IRebalanceAdapter {
+    MockRocketTokenRETH private immutable _reth;
+    uint256 private immutable _delivered;
+    uint256 private immutable _reported;
+
+    constructor(MockRocketTokenRETH reth, uint256 delivered, uint256 reported) {
+        _reth = reth;
+        _delivered = delivered;
+        _reported = reported;
+    }
+
+    function swapEthForReth(uint256, uint64) external payable returns (uint256) {
+        _reth.mint(msg.sender, _delivered);
+        return _reported;
     }
 }
 
@@ -514,7 +538,7 @@ contract OasisInventoryBurnExecutorTest is Test {
 
         vm.prank(operator);
         (bool executed, uint256 burned, uint256 ethReceived) = executor.executeInventoryBurn(params);
-        uint256 callGas = vm.lastCallGas().gasTotalUsed;
+        uint256 callGas = IFrameGasVm(address(vm)).lastFrameGas().gasTotalUsed;
 
         assertFalse(executed);
         assertEq(burned, 0);
@@ -662,6 +686,74 @@ contract OasisInventoryBurnExecutorTest is Test {
 
         assertEq(received, expectedMinOut);
         assertEq(reth.balanceOf(address(executor)) - rethBefore, expectedMinOut);
+    }
+
+    function test_rebalanceRejectsZeroMinimumBeforeExternalCalls() public {
+        uint64 deadline = uint64(block.timestamp + 60);
+        vm.expectCall(
+            address(reth), abi.encodeCall(IRocketTokenRETH.balanceOf, (address(executor))), 0
+        );
+        vm.expectCall(
+            address(adapter), abi.encodeCall(IRebalanceAdapter.swapEthForReth, (0, deadline)), 0
+        );
+        vm.expectRevert(OasisInventoryBurnExecutor.ZeroAmount.selector);
+        vm.prank(operator);
+        executor.rebalanceEthToReth(address(adapter), 1 ether, 0, deadline);
+    }
+
+    function test_rebalanceRevertsMissingAndShortDeliveryDespiteReportedMinimum() public {
+        _expectRebalanceRollback(
+            0,
+            1 ether,
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.InsufficientRethReceived.selector, 0, 1 ether
+            )
+        );
+        _expectRebalanceRollback(
+            1 ether - 1,
+            1 ether,
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.InsufficientRethReceived.selector, 1 ether - 1, 1 ether
+            )
+        );
+    }
+
+    function test_rebalanceRevertsOverreportedDelivery() public {
+        _expectRebalanceRollback(
+            1 ether,
+            1 ether + 1,
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.RethOutputMismatch.selector, 1 ether + 1, 1 ether
+            )
+        );
+    }
+
+    function test_rebalanceRevertsUnderreportedDeliveryAboveMinimum() public {
+        _expectRebalanceRollback(
+            1 ether + 1,
+            1 ether,
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.RethOutputMismatch.selector, 1 ether, 1 ether + 1
+            )
+        );
+    }
+
+    function _expectRebalanceRollback(uint256 delivered, uint256 reported, bytes memory reason)
+        private
+    {
+        address unreliable = address(new UnreliableRebalanceAdapter(reth, delivered, reported));
+        vm.prank(owner);
+        executor.setApprovedRebalanceAdapter(unreliable, true);
+        uint256 ethBefore = address(executor).balance;
+        uint256 rethBefore = reth.balanceOf(address(executor));
+        uint256 supplyBefore = reth.totalSupply();
+        vm.expectRevert(reason);
+        vm.prank(operator);
+        executor.rebalanceEthToReth(unreliable, 2 ether, 1 ether, uint64(block.timestamp + 60));
+        assertEq(address(executor).balance, ethBefore);
+        assertEq(unreliable.balance, 0);
+        assertEq(reth.balanceOf(address(executor)), rethBefore);
+        assertEq(reth.totalSupply(), supplyBefore);
     }
 
     function test_adminSetters() public {

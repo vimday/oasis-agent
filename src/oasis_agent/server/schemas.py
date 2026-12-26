@@ -10,7 +10,7 @@ is the extensibility contract for adding new endpoints: model derived
 envelopes, pass canonical records through untouched.
 """
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -25,23 +25,30 @@ ENVELOPE_SCHEMAS: tuple[str, ...] = (
     "oasis.server-health.v1",
     "oasis.server-status.v1",
     "oasis.server-observations.v1",
-    "oasis.server-decisions.v1",
-    "oasis.server-decision-detail.v1",
-    "oasis.server-evidence.v1",
-    "oasis.server-evidence-detail.v1",
+    "oasis.server.decisions.v1",
+    "oasis.server.decision-detail.v1",
+    "oasis.server.evidence.v1",
+    "oasis.server.evidence-detail.v1",
     "oasis.lp-release-assessment.v1",
-    "oasis.server-execution-journal.v1",
-    "oasis.server-run.v1",
-    "oasis.server-runs.v1",
-    "oasis.server-run-detail.v1",
-    "oasis.server-ops.v1",
-    "oasis.server-halt-proofs.v1",
-    "oasis.server-gate-approvals.v1",
-    "oasis.server-gate-approval.v1",
-    "oasis.server-chains.v1",
-    "oasis.server-chain-status.v1",
-    "oasis.server-chain-pool.v1",
-    "oasis.server-alerts.v1",
+    "oasis.server.execution-journal.v1",
+    "oasis.server.run.v1",
+    "oasis.server.runs.v1",
+    "oasis.server.run-detail.v1",
+    "oasis.server.ops.v1",
+    "oasis.server.halt-proofs.v1",
+    "oasis.server.gate-approvals.v1",
+    "oasis.server.gate-approval.v1",
+    "oasis.server.chains.v1",
+    "oasis.server.chain-status.v1",
+    "oasis.server.chain-pool.v1",
+    "oasis.server.alerts.v1",
+    "oasis.server.configuration.v1",
+    "oasis.server.configuration-validation.v1",
+    "oasis.launch-observation.v1",
+    "oasis.research-desk-snapshot.v1",
+    "oasis.research-desk-package.v1",
+    "oasis.spot-agent-report.v1",
+    "oasis.spot-fill-proof.v1",
 )
 
 # Canonical journal schemas re-validated on every read; listed so consumers
@@ -86,9 +93,10 @@ class StatusResponse(Envelope):
     readiness: ReadinessPayload | None
     latest_decision: dict[str, Any] | None
     latest_health: dict[str, Any] | None
-    halt_latched: bool
-    decision_count: int
-    health_count: int
+    shadow_integrity: Literal["verified", "unconfigured", "corrupt"]
+    halt_latched: bool | None
+    decision_count: int | None
+    health_count: int | None
 
 
 class ChainItem(BaseModel):
@@ -126,6 +134,7 @@ class MetaEndpoint(BaseModel):
     path: str
     methods: list[str]
     console_view: str | None = None
+    kind: Literal["read", "rpc_probe", "analysis", "operation"]
 
 
 class MetaResponse(Envelope):

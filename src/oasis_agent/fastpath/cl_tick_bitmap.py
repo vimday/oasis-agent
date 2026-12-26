@@ -414,7 +414,8 @@ def build_bitmap_word_plan(
             if protocol == "univ3":
                 calldata = encode_univ3_tick_bitmap_call(word)
             else:
-                assert pool_id is not None
+                if pool_id is None:
+                    raise ValueError("v4 tick bitmap requires a pool ID")
                 calldata = encode_univ4_get_tick_bitmap_call(pool_id, word)
             subcalls.append((target, True, calldata))
         specs.append(
@@ -745,7 +746,8 @@ def build_exact_tick_liquidity_plan(
             if protocol == "univ3":
                 subcalls.append((target, True, encode_univ3_ticks_calldata(tick)))
             else:
-                assert pool_id is not None
+                if pool_id is None:
+                    raise ValueError("v4 tick liquidity requires a pool ID")
                 subcalls.append(
                     (target, True, encode_univ4_get_tick_liquidity_calldata(pool_id, tick))
                 )

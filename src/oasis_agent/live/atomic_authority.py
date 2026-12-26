@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from typing import Literal
 
 from eth_abi.abi import decode, encode
-from eth_abi.exceptions import DecodingError
+from eth_abi.exceptions import DecodingError, EncodingError
 from eth_hash.auto import keccak
 
 from ..execution.atomic_bundle import (
@@ -49,9 +49,9 @@ from ..risk.revert_budget import (
 )
 from .intent import SubmittedTransaction
 
+_SWAP_STEPS_TYPE = "(address,address,address,address,uint256,uint256,bytes)[]"
 EXECUTE_REACTOR_FILL_PLAN_TYPE = (
-    "(address,address,uint256,(address,uint160,uint160),"
-    "(address,address,address,address,uint256,uint256,bytes)[])"
+    f"(address,address,uint256,(address,uint160,uint160),{_SWAP_STEPS_TYPE})"
 )
 EXECUTE_REACTOR_FILL_PARAM_TYPES: tuple[str, str] = (EXECUTE_REACTOR_FILL_PLAN_TYPE, "bytes")
 EXECUTE_REACTOR_FILL_SIGNATURE = f"executeReactorFill({EXECUTE_REACTOR_FILL_PLAN_TYPE},bytes)"
@@ -687,6 +687,26 @@ def _validate_execute_batch_calldata(
     return reasons
 
 
+def _validate_reactor_call(calldata: bytes, steps: tuple[object, ...]) -> list[str]:
+    """Match the vault's typed dispatch and the exact abi.encode(plan.steps) commitment."""
+    if not isinstance(calldata, bytes) or calldata[:4] not in VALID_REACTOR_SELECTORS:
+        return ["invalid_reactor_calldata_selector"]
+    batch = calldata[:4] == EXECUTE_BATCH_WITH_CALLBACK_SELECTOR
+    types = ("(bytes,bytes)[]" if batch else "(bytes,bytes)", "bytes")
+    payload = calldata[4:]
+    try:
+        order_or_batch, callback = decode(types, payload, strict=True)
+        if encode(types, [order_or_batch, callback]) != payload:
+            return ["noncanonical_reactor_calldata"]
+        if batch and not order_or_batch:
+            return ["empty_reactor_batch"]
+        if callback != encode([_SWAP_STEPS_TYPE], [steps]):
+            return ["reactor_callback_mismatch"]
+    except DecodingError, EncodingError, ValueError, TypeError, OverflowError:
+        return ["malformed_reactor_calldata"]
+    return []
+
+
 def _validate_execute_reactor_fill_calldata(
     policy: AtomicExecutionPolicy,
     proposal: EnvelopeProposal,
@@ -722,12 +742,7 @@ def _validate_execute_reactor_fill_calldata(
         reasons.append("calldata_profit_token_mismatch")
     if min_net_profit != proposal.min_net_profit_raw:
         reasons.append("calldata_min_net_profit_mismatch")
-    if (
-        not isinstance(reactor_calldata, bytes)
-        or len(reactor_calldata) < 4
-        or reactor_calldata[:4] not in VALID_REACTOR_SELECTORS
-    ):
-        reasons.append("invalid_reactor_calldata_selector")
+    reasons.extend(_validate_reactor_call(reactor_calldata, steps))
 
     referenced_pools = frozenset(proposal.referenced_pools)
     referenced_routers = frozenset(proposal.referenced_routers)

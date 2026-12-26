@@ -83,7 +83,8 @@ class TokenIdentityCapture:
         if self.pin.address == ZERO_ADDRESS:
             closing_index = 2
         else:
-            assert self.pin.runtime_keccak is not None
+            if self.pin.runtime_keccak is None:
+                raise ValueError("ERC20 token identity requires a pinned runtime hash")
             require_code_hash(results[2], self.pin.runtime_keccak)
             raw = results[3]
             if not isinstance(raw, str):
@@ -95,7 +96,7 @@ class TokenIdentityCapture:
         if decode_header(results[closing_index], chain_id=self.header.ref.chain_id) != self.header:
             raise ValueError("token identity closing header mismatch")
         if pin_arg["blockHash"] != self.header.ref.block_hash:
-            raise AssertionError("unreachable token identity pin mismatch")
+            raise ValueError("token identity pin mismatch")
 
 
 @dataclass(frozen=True, slots=True)

@@ -12,8 +12,9 @@ Strictly offline (zero RPC, zero network, zero private keys, zero signing):
    - ``136 bps`` empirical realized Ekubo spread (empirical bribe traces when supplied, calibrated
      or mainnet-fork exact ``201,968`` vs Ekubo fastest 1d ``227,000`` gas).
 4. Computes a run-over-run Per-Slice Drift Table in ascending block order across every input slice.
-5. Evaluates Phase 1 Go/No-Go progress gates and writes an atomic, deterministic, hash-sealed
-   ``oasis.reth-burn-campaign-dashboard.v1`` report without overwriting existing outputs.
+5. Replays the forward TokensBurned log ranges and verifies retained trace bytes. Only
+   matched forward event times count toward the seven-day lower bound. The hash-sealed
+   dashboard evaluates collection progress only and never promotes a strategy.
 
 Output always carries ``execution_eligible: false`` and ``release_permitted: false``.
 """
@@ -27,10 +28,13 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Final
 
 from oasis_agent.fastpath.burn_bribe_model import (
+    MAX_TRACES_BYTES,
     BribeModel,
     BribeQuantile,
     BribeTraceDataset,
@@ -41,9 +45,12 @@ from oasis_agent.fastpath.burn_competition import (
     BASE_FEE_BAND_LABELS,
     BPS_SCALE,
     MAX_PANEL_BYTES,
+    RETH_TOKEN,
+    TOKENS_BURNED_TOPIC0,
     BurnerClass,
     BurnPanel,
     calibrate_gas_profile_from_panel,
+    classify_receipt,
     integer_stats,
     load_burn_panel,
 )
@@ -76,6 +83,16 @@ from scripts.apply_reth_burn_win_model import (
     WIN_MODEL_SCHEMA,
     parse_decimal_units,
 )
+from scripts.collect_reth_burn_bribe_traces import (
+    TRACE_CONFIG,
+    CollectorFault,
+    build_trace_row,
+    parse_block_header,
+    parse_fetched_receipt,
+    select_trace_receipts,
+    walk_call_tree,
+)
+from scripts.collect_reth_burn_panel import MAX_RESPONSE_BYTES, decode_tokens_burned_log
 from scripts.merge_reth_burn_panels import (
     CAMPAIGN_STATE_NAME,
     CAMPAIGN_STATE_SCHEMA,
@@ -107,6 +124,7 @@ TARGET_BURNS: Final[int] = 1_500
 TARGET_HIGH_BASE_FEE_TRACES: Final[int] = 30
 TARGET_HIGH_BASE_FEE_INVENTORY_TRACES: Final[int] = 10
 DEFAULT_CAMPAIGN_MAX_RUNS: Final[int] = 84
+TARGET_FORWARD_SECONDS: Final[int] = 7 * 24 * 60 * 60
 
 _MAX_RUNS_DETAIL_RE: Final[re.Pattern[str]] = re.compile(r"^max runs ([1-9][0-9]*) reached$")
 _OUTPUT_FILENAMES: Final[tuple[str, ...]] = (
@@ -257,7 +275,13 @@ def _load_campaign_state(campaign_dir: Path) -> dict[str, Any]:
             if not isinstance(rel, str) or not rel or not isinstance(digest, str):
                 raise RefreshRefused(f"campaign state runs[{idx}] missing dir or panel_sha256")
             rel_path = Path(rel)
-            if rel_path.is_absolute() or ".." in rel_path.parts:
+            run_dir = campaign_dir / rel_path
+            if (
+                rel_path.is_absolute()
+                or ".." in rel_path.parts
+                or run_dir.is_symlink()
+                or not run_dir.resolve().is_relative_to(campaign_dir.resolve())
+            ):
                 raise RefreshRefused(f"campaign run dir escapes campaign directory: {rel!r}")
     _require_strict_int(parsed.get("cumulative_requests"), "campaign_state.cumulative_requests")
     _require_strict_int(
@@ -286,16 +310,13 @@ def _resolve_max_runs(
             _require_strict_int(raw_state_max, "campaign_state.max_runs", positive=True),
             "campaign_state",
         )
-    if max_runs_override is not None:
-        return (
-            _require_strict_int(max_runs_override, "max_runs", positive=True),
-            "cli_override",
-        )
     detail = state.get("detail")
     if state.get("status") == "completed" and isinstance(detail, str):
         match = _MAX_RUNS_DETAIL_RE.fullmatch(detail.strip())
         if match is not None:
             return int(match.group(1)), "campaign_state_detail"
+    if max_runs_override is not None:
+        return _require_strict_int(max_runs_override, "max_runs", positive=True), "cli_override"
     return DEFAULT_CAMPAIGN_MAX_RUNS, "default_7d_84"
 
 
@@ -658,6 +679,235 @@ def _build_per_slice_drift(
 # --------------------------------------------------------------------------- Phase 1 gates
 
 
+def _read_document(path: Path, limit: int) -> dict[str, Any]:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+        raise RefreshRefused("invalid, symlinked or oversized campaign input")
+    doc = _strict_load_json(path.read_bytes(), path.name)
+    if not isinstance(doc, dict):
+        raise RefreshRefused("campaign input root must be an object")
+    return doc
+
+
+def _evidence_bytes(
+    root: Path, entry: Mapping[str, Any], kind: str, *, merged: bool = False
+) -> bytes:
+    # A merged trace manifest refers back to sibling input directories via ../.
+    relative = Path(entry[f"{kind}_path"])
+    path = root / relative
+    boundary = root.parent if merged else root
+    if (
+        relative.is_absolute()
+        or any(part.startswith(".") and part != ".." for part in relative.parts)
+        or (
+            ".." in relative.parts
+            and (relative.parent.name != "rpc" or relative.suffix != f".{kind}")
+        )
+        or not path.resolve().is_relative_to(boundary.resolve())
+        or path.is_symlink()
+        or not path.is_file()
+        or path.stat().st_size > MAX_RESPONSE_BYTES
+    ):
+        raise RefreshRefused(f"unsafe or missing evidence {entry['id']} {kind}")
+    raw = path.read_bytes()
+    if sha256_hex(raw) != entry[f"{kind}_sha256"]:
+        raise RefreshRefused(f"evidence {entry['id']} {kind} bytes do not verify")
+    return raw
+
+
+def _rpc_pair(request: bytes, response: bytes, method: str) -> tuple[list[Any], Any]:
+    req = _strict_load_json(request, "retained request")
+    res = _strict_load_json(response, "retained response")
+    if (
+        not isinstance(req, dict)
+        or not isinstance(res, dict)
+        or req.get("jsonrpc") != "2.0"
+        or res.get("jsonrpc") != "2.0"
+        or type(req.get("id")) is not int
+        or type(res.get("id")) is not int
+        or req["id"] != res["id"]
+        or req.get("method") != method
+        or not isinstance(req.get("params"), list)
+        or "error" in res
+        or "result" not in res
+    ):
+        raise RefreshRefused("invalid retained JSON-RPC pair")
+    return req["params"], res["result"]
+
+
+def _trace_calls(root: Path, evidence: Sequence[Mapping[str, Any]]) -> dict[tuple[str, bytes], Any]:
+    """Read only retained bytes. A merge can contain repeated, identical calls."""
+    calls: dict[tuple[str, bytes], Any] = {}
+    for entry in evidence:
+        request = _evidence_bytes(root, entry, "request", merged=True)
+        response = _evidence_bytes(root, entry, "response", merged=True)
+        if entry["status_code"] != 200:
+            continue
+        method = entry["method"]
+        params, result = _rpc_pair(request, response, method)
+        key = (method, canonical_json(params))
+        if key in calls and canonical_json(calls[key]) != canonical_json(result):
+            raise RefreshRefused("conflicting retained trace call results")
+        calls[key] = result
+    return calls
+
+
+def _trace_evidence_complete(
+    calls: Mapping[tuple[str, bytes], Any],
+    doc: Mapping[str, Any],
+    dataset: BribeTraceDataset,
+    panel: BurnPanel,
+    event_hashes: Mapping[int, str],
+) -> bool:
+    """Bind every selected row to panel burns, retained headers, receipts and call trees."""
+    if (
+        dataset.fault is not None
+        or not dataset.traces
+        or dataset.fetched_traces != dataset.selected_traces
+        or dataset.fetched_blocks != dataset.selected_blocks
+        or dataset.requests_used != dataset.evidence_count
+        or calls.get(("eth_chainId", b"[]")) != "0x1"
+        or doc["tracer_config"] != TRACE_CONFIG
+    ):
+        return False
+    selected = {
+        item.tx_hash: item
+        for item in select_trace_receipts(panel, len(panel.burns), include_panel_burns=True)
+    }
+    for row in doc["traces"]:
+        tx = row["tx_hash"]
+        item = selected.get(tx)
+        if item is None or item.base_fee_wei is None:
+            return False
+        block = item.block_number
+        raw = calls.get(("eth_getBlockByNumber", canonical_json([hex(block), False])))
+        frame = calls.get(("debug_traceTransaction", canonical_json([tx, TRACE_CONFIG])))
+        if (
+            not isinstance(raw, dict)
+            or not isinstance(raw.get("transactions"), list)
+            or item.tx_index >= len(raw["transactions"])
+            or raw["transactions"][item.tx_index] != tx
+            or raw.get("baseFeePerGas") is None
+            or not isinstance(frame, dict)
+            or frame.get("error")
+            or frame.get("revertReason")
+        ):
+            return False
+        try:
+            header = parse_block_header(
+                raw,
+                block,
+                panel=panel,
+                expected_tx_hashes=[tx],
+                expected_base_fee=item.base_fee_wei,
+            )
+            if header["block_hash"] != event_hashes.get(block):
+                return False
+            if item.receipt is None:
+                receipt = parse_fetched_receipt(
+                    calls.get(("eth_getTransactionReceipt", canonical_json([tx]))),
+                    expected_tx_hash=tx,
+                    expected_block=block,
+                    expected_block_hash=header["block_hash"],
+                    block_base_fee=item.base_fee_wei,
+                )
+                item = replace(item, receipt=receipt, receipt_class=classify_receipt(receipt))
+            if item.receipt is None or item.receipt.status != 1:
+                return False
+            tree = walk_call_tree(frame, header["miner"])
+            if build_trace_row(item, header, tree) != row:
+                return False
+        except CollectorFault, ValueError:
+            return False
+    return True
+
+
+def _replay_burn_times(
+    root: Path,
+    evidence: Sequence[Mapping[str, Any]],
+    panel: BurnPanel,
+    event_hashes: dict[int, str],
+    *,
+    merged: bool,
+) -> list[int] | None:
+    """Check the provider's whole log range and every event before using its clock."""
+    if panel.fault is not None or not evidence or len(evidence) != panel.requests_used:
+        return None
+    expected = {(b.tx_hash, b.log_index): b for b in panel.burns}
+    blocks: dict[int, tuple[str, int]] = {}
+    cursor = panel.from_block
+    for entry in evidence:
+        if entry["method"] != "eth_getLogs" or entry["status_code"] != 200:
+            continue
+        request = _evidence_bytes(root, entry, "request", merged=merged)
+        response = _evidence_bytes(root, entry, "response", merged=merged)
+        try:
+            params, logs = _rpc_pair(request, response, "eth_getLogs")
+            if len(params) != 1 or not isinstance(params[0], dict) or not isinstance(logs, list):
+                return None
+            query = params[0]
+            end = query.get("toBlock")
+            if not isinstance(end, str) or not re.fullmatch(r"0x[0-9a-f]{1,64}", end):
+                return None
+            hi = int(end, 16)
+            if not cursor <= hi <= panel.to_block or query != {
+                "address": RETH_TOKEN,
+                "topics": [TOKENS_BURNED_TOPIC0],
+                "fromBlock": hex(cursor),
+                "toBlock": hex(hi),
+            }:
+                return None
+            for raw in logs:
+                item = decode_tokens_burned_log(raw)
+                number, timestamp = item["block_number"], item["time"]
+                identity = (item["block_hash"], timestamp)
+                row = expected.pop((item["tx_hash"], item["log_index"]), None)
+                if (
+                    row is None
+                    or not cursor <= number <= hi
+                    or not 0 < timestamp < 2**64
+                    or blocks.setdefault(number, identity) != identity
+                    or number != row.block_number
+                    or item["tx_index"] != row.tx_index
+                    or item["burner"] != row.burner
+                    or item["reth_wei"] != row.reth_wei
+                    or item["eth_wei"] != row.eth_wei
+                ):
+                    return None
+        except ValueError:
+            return None
+        cursor = hi + 1
+    if cursor != panel.to_block + 1 or expected:
+        return None
+    event_hashes.update({number: identity[0] for number, identity in blocks.items()})
+    return [blocks[number][1] for number in sorted(blocks)]
+
+
+def _run_records_match(state: Mapping[str, Any], panels: Sequence[BurnPanel]) -> bool:
+    """Compare each completed journal entry in original order, before merge sorting."""
+    ok = [run for run in state["runs"] if run.get("status") == "ok"]
+    if not panels or len(ok) != len(panels):
+        return False
+    if (
+        type(state.get("chain_id")) is not int
+        or state["chain_id"] != panels[0].chain_id
+        or state.get("rpc_url") != panels[0].source
+        or type(state.get("last_to_block")) is not int
+        or state["last_to_block"] != panels[-1].to_block
+        or any(a.to_block + 1 != b.from_block for a, b in pairwise(panels))
+    ):
+        return False
+    for i, run in enumerate(state["runs"], start=1):
+        if type(run.get("index")) is not int or run["index"] != i:
+            return False
+    for run, panel in zip(ok, panels, strict=True):
+        for key in ("from_block", "to_block", "head_block", "requests_used"):
+            if type(run.get(key)) is not int or run[key] != getattr(panel, key):
+                return False
+        if "fault" not in run or run["fault"] is not None or panel.fault is not None:
+            return False
+    return True
+
+
 def _evaluate_phase1_gates(
     *,
     gaps: Sequence[Mapping[str, int]],
@@ -666,25 +916,31 @@ def _evaluate_phase1_gates(
     max_runs: int,
     max_runs_source: str,
     bribe_dataset: BribeTraceDataset | None,
+    forward_panels: Sequence[BurnPanel],
+    forward_times: Sequence[int] | None,
+    panel_evidence_complete: bool,
+    trace_evidence_complete: bool,
 ) -> dict[str, Any]:
     gap_list = [
         {"from_block": int(gap["from_block"]), "to_block": int(gap["to_block"])} for gap in gaps
     ]
     missing_blocks = sum(gap["to_block"] - gap["from_block"] + 1 for gap in gap_list)
-    zero_gaps_passed = len(gap_list) == 0
+    zero_gaps_passed = len(gap_list) == 0 and panel_evidence_complete
     zero_gaps_gate = {
         "passed": zero_gaps_passed,
         "status": "PASS" if zero_gaps_passed else "FAIL",
         "gap_count": len(gap_list),
         "gaps": gap_list,
         "missing_blocks": missing_blocks,
-        "evidence_sha256_verified": True,
+        "evidence_sha256_verified": panel_evidence_complete,
     }
 
-    burns_passed = total_burns >= TARGET_BURNS
+    burns_passed = panel_evidence_complete and total_burns >= TARGET_BURNS
     target_burns_gate = {
         "passed": burns_passed,
-        "status": "PASS" if burns_passed else "IN_PROGRESS",
+        "status": "PASS"
+        if burns_passed
+        else ("IN_PROGRESS" if panel_evidence_complete else "FAIL"),
         "current": total_burns,
         "target": TARGET_BURNS,
         "remaining": max(0, TARGET_BURNS - total_burns),
@@ -696,6 +952,7 @@ def _evaluate_phase1_gates(
             "passed": False,
             "status": "NOT_PROVIDED",
             "bribe_traces_provided": False,
+            "reported_high_base_fee_traces": None,
             "threshold_base_fee_wei": str(HIGH_BASE_FEE_THRESHOLD_WEI),
             "current": 0,
             "target": TARGET_HIGH_BASE_FEE_TRACES,
@@ -714,18 +971,24 @@ def _evaluate_phase1_gates(
             for trace in bribe_dataset.traces
             if trace.base_fee_wei >= HIGH_BASE_FEE_THRESHOLD_WEI
         ]
-        high_count = len(high_traces)
-        high_inv_count = sum(
-            1 for trace in high_traces if trace.burner_class is BurnerClass.INVENTORY_LIKE
+        high_count = len(high_traces) if trace_evidence_complete else 0
+        high_inv_count = (
+            sum(1 for trace in high_traces if trace.burner_class is BurnerClass.INVENTORY_LIKE)
+            if trace_evidence_complete
+            else 0
         )
         traces_passed = (
-            high_count >= TARGET_HIGH_BASE_FEE_TRACES
+            trace_evidence_complete
+            and high_count >= TARGET_HIGH_BASE_FEE_TRACES
             and high_inv_count >= TARGET_HIGH_BASE_FEE_INVENTORY_TRACES
         )
         high_traces_gate = {
             "passed": traces_passed,
-            "status": "PASS" if traces_passed else "IN_PROGRESS",
+            "status": "PASS"
+            if traces_passed
+            else ("IN_PROGRESS" if trace_evidence_complete else "FAIL"),
             "bribe_traces_provided": True,
+            "reported_high_base_fee_traces": len(high_traces),
             "threshold_base_fee_wei": str(HIGH_BASE_FEE_THRESHOLD_WEI),
             "current": high_count,
             "target": TARGET_HIGH_BASE_FEE_TRACES,
@@ -743,6 +1006,8 @@ def _evaluate_phase1_gates(
             "trace_sha256": bribe_dataset.trace_sha256,
         }
 
+    high_traces_gate["trace_evidence_complete"] = trace_evidence_complete
+
     runs_list: list[Mapping[str, Any]] = campaign_state["runs"]
     status_counts: Counter[str] = Counter(str(run.get("status", "")) for run in runs_list)
     ok_runs = status_counts["ok"]
@@ -753,19 +1018,79 @@ def _evaluate_phase1_gates(
     raw_runs_done = campaign_state.get("runs_done")
     runs_done = len(runs_list) if raw_runs_done is None else int(raw_runs_done)
     within_budget = (
-        cumulative_requests <= campaign_max_requests and campaign_reserved <= campaign_max_requests
+        raw_reserved is not None
+        and cumulative_requests <= campaign_reserved <= campaign_max_requests
     )
-    runs_passed = ok_runs >= max_runs and within_budget
+    target_reached = ok_runs >= max_runs
+    blockers = []
     if not within_budget:
-        runs_status = "FAIL"
-    elif runs_passed:
-        runs_status = "PASS"
-    else:
-        runs_status = "IN_PROGRESS"
+        blockers.append("invalid_request_budget")
+    if not _run_records_match(campaign_state, forward_panels):
+        blockers.append("run_record_mismatch")
+    if campaign_state.get("pending_resume", True) is not None:
+        blockers.append("pending_or_unknown_resume")
+    if ok_runs != len(runs_list):
+        blockers.append("non_ok_run")
+    if not panel_evidence_complete or forward_times is None:
+        blockers.append("incomplete_panel_evidence")
+    if any(
+        type(run.get("reserved_on_campaign_ledger")) is not int
+        or type(run.get("requests_used")) is not int
+        or not 0 <= run["requests_used"] <= run["reserved_on_campaign_ledger"]
+        for run in runs_list
+    ) or (
+        sum(run["requests_used"] for run in runs_list) != cumulative_requests
+        or sum(run["reserved_on_campaign_ledger"] for run in runs_list) != campaign_reserved
+    ):
+        blockers.append("request_accounting_mismatch")
+    if (
+        raw_runs_done is None
+        or any(
+            type(run.get("attempts")) is not int or run["attempts"] not in (1, 2)
+            for run in runs_list
+        )
+        or sum(run["attempts"] for run in runs_list) != runs_done
+        or runs_done > max_runs
+    ):
+        blockers.append("attempt_count_mismatch")
+    status = campaign_state["status"]
+    if status not in ("running", "once", "completed"):
+        blockers.append("campaign_stopped")
+    if status == "completed" and (
+        not target_reached or campaign_state.get("detail") != f"max runs {max_runs} reached"
+    ):
+        blockers.append("completion_mismatch")
+    # Measure only matched forward events. The base panel, local wall clock and the
+    # scheduler's terminal sleep must never enlarge this conservative lower bound.
+    event_span = None
+    if forward_times:
+        if any(a >= b for a, b in pairwise(forward_times)):
+            blockers.append("non_monotonic_event_clock")
+        else:
+            event_span = forward_times[-1] - forward_times[0]
+    blocked = bool(blockers)
+    if status != "completed":
+        blockers.append("campaign_not_completed")
+    if not target_reached:
+        blockers.append("target_not_reached")
+    if event_span is None or event_span < TARGET_FORWARD_SECONDS:
+        blockers.append("forward_event_span_under_7d")
+    runs_passed = not blockers
+    runs_status = (
+        "PASS" if runs_passed else ("FAIL" if blocked or status == "completed" else "IN_PROGRESS")
+    )
 
     campaign_runs_gate = {
         "passed": runs_passed,
         "status": runs_status,
+        "blockers": blockers,
+        "target_reached": target_reached,
+        "forward_event_span_seconds": event_span,
+        "target_forward_seconds": TARGET_FORWARD_SECONDS,
+        "forward_first_event_time": forward_times[0] if forward_times else None,
+        "forward_last_event_time": forward_times[-1] if forward_times else None,
+        "forward_time_source": "retained_tokens_burned_events",
+        "forward_burns": sum(len(panel.burns) for panel in forward_panels),
         "current": ok_runs,
         "target": max_runs,
         "remaining": max(0, max_runs - ok_runs),
@@ -773,17 +1098,21 @@ def _evaluate_phase1_gates(
         "ok_runs": ok_runs,
         "max_runs": max_runs,
         "max_runs_source": max_runs_source,
-        "runs_done": runs_done,
+        "runs_done": raw_runs_done,
         "total_run_records": len(runs_list),
         "faulted_runs": status_counts["faulted"],
         "behind_head_runs": status_counts["behind_head"],
         "in_progress_runs": status_counts["in_progress"],
         "campaign_status": campaign_state["status"],
         "cumulative_requests": cumulative_requests,
-        "campaign_reserved": campaign_reserved,
+        "campaign_reserved": raw_reserved,
+        "budget_source": "campaign_state",
+        "original_ledger_verified": False,
         "campaign_max_requests": campaign_max_requests,
         "requests_utilization_bps": (cumulative_requests * BPS_SCALE) // campaign_max_requests,
-        "reserved_utilization_bps": (campaign_reserved * BPS_SCALE) // campaign_max_requests,
+        "reserved_utilization_bps": None
+        if raw_reserved is None
+        else (campaign_reserved * BPS_SCALE) // campaign_max_requests,
         "within_request_budget": within_budget,
     }
 
@@ -798,14 +1127,20 @@ def _evaluate_phase1_gates(
     all_passed = passed_count == total_count
     if all_passed:
         overall_status = "PHASE1_COLLECTION_GATES_READY"
-    elif not zero_gaps_passed:
+    elif gap_list:
         overall_status = "PHASE1_BLOCKED_GAPS"
     elif not within_budget:
         overall_status = "PHASE1_BLOCKED_BUDGET"
+    elif not panel_evidence_complete or high_traces_gate["status"] == "FAIL":
+        overall_status = "PHASE1_BLOCKED_EVIDENCE"
+    elif runs_status == "FAIL":
+        overall_status = "PHASE1_BLOCKED_CAMPAIGN"
     else:
         overall_status = "PHASE1_IN_PROGRESS"
 
     return {
+        "scope": "collection_only",
+        "promotion_evaluated": False,
         "overall_status": overall_status,
         "all_passed": all_passed,
         "passed_count": passed_count,
@@ -889,18 +1224,40 @@ def refresh_campaign_analytics(
     # Preflight-validate optional bribe traces and every input slice before touching out_dir.
     bribe_dataset: BribeTraceDataset | None = None
     bribe_model: BribeModel | None = None
+    trace_evidence_complete = False
     if bribe_traces is not None:
-        bribe_dataset = load_bribe_traces(bribe_traces)
-        bribe_model = fit_bribe_model(bribe_dataset)
+        traces_doc = _read_document(bribe_traces, MAX_TRACES_BYTES)
+        bribe_dataset = load_bribe_traces(traces_doc)
+        calls = _trace_calls(bribe_traces.parent, traces_doc["evidence"])
 
     loaded_slices: list[tuple[str, str, BurnPanel]] = []
     any_known_base_fee = False
+    event_hashes: dict[int, str] = {}
+    forward_panels: list[BurnPanel] = []
+    forward_times: list[int] | None = []
+    panel_evidence_complete = True
     for label, kind, panel_path, expected_sha in slice_sources:
-        panel = load_burn_panel(panel_path)
+        panel_doc = _read_document(panel_path, MAX_PANEL_BYTES)
+        panel = load_burn_panel(panel_doc)
         if expected_sha is not None and panel.panel_sha256 != expected_sha:
             raise RefreshRefused(
                 f"{panel_path}: panel_sha256 differs from campaign_state.json record"
             )
+        times = _replay_burn_times(
+            panel_path.parent,
+            panel_doc["evidence"],
+            panel,
+            event_hashes,
+            merged=kind == "base_panel",
+        )
+        if times is None:
+            panel_evidence_complete = False
+        if kind == "campaign_run":
+            forward_panels.append(panel)
+            if times is None:
+                forward_times = None
+            elif forward_times is not None:
+                forward_times.extend(times)
         if any(burn.base_fee_wei is not None for burn in panel.burns):
             any_known_base_fee = True
         loaded_slices.append((label, kind, panel))
@@ -911,14 +1268,28 @@ def refresh_campaign_analytics(
     merged_panel_path = out_dir / MERGED_PANEL_NAME
     merge_manifest = run_merge(
         merged_panel_path,
-        campaign_dir=campaign_dir,
-        panel_paths=(base_panel,) if base_panel is not None else (),
+        panel_paths=tuple(source[2] for source in slice_sources),
         allow_gaps=allow_gaps,
     )
+    if sorted(item["panel_sha256"] for item in merge_manifest["inputs"]) != sorted(
+        panel.panel_sha256 for _, _, panel in loaded_slices
+    ) or canonical_json(_load_campaign_state(campaign_dir)) != canonical_json(campaign_state):
+        raise RefreshRefused("campaign inputs changed during refresh")
 
     # Step 2: Load merged panel and run full competition analytics.
     merged_panel = load_burn_panel(merged_panel_path)
     competition_doc = build_competition_output(merged_panel_path)
+    if (
+        merge_manifest["merged_panel_sha256"] != merged_panel.panel_sha256
+        or competition_doc["panel_sha256"] != merged_panel.panel_sha256
+    ):
+        raise RefreshRefused("merged panel changed during refresh")
+    if bribe_dataset is not None:
+        trace_evidence_complete = _trace_evidence_complete(
+            calls, traces_doc, bribe_dataset, merged_panel, event_hashes
+        )
+        if trace_evidence_complete:
+            bribe_model = fit_bribe_model(bribe_dataset, allow_partial=False)
 
     # Step 3: Fit win model (+ empirical bribe model if supplied) and evaluate 40 bps & 136 bps.
     win_model = fit_win_model(merged_panel)
@@ -957,17 +1328,22 @@ def refresh_campaign_analytics(
     # Step 5: Phase 1 Go/No-Go Progress Gates.
     phase1_gates = _evaluate_phase1_gates(
         gaps=merge_manifest["gaps"],
-        total_burns=len(merged_panel.burns),
+        total_burns=sum(burn.base_fee_wei is not None for burn in merged_panel.burns),
         campaign_state=campaign_state,
         max_runs=resolved_max_runs,
         max_runs_source=max_runs_source,
         bribe_dataset=bribe_dataset,
+        forward_panels=forward_panels,
+        forward_times=forward_times,
+        panel_evidence_complete=panel_evidence_complete,
+        trace_evidence_complete=trace_evidence_complete,
     )
 
     # Step 6: Assemble deterministic, hash-sealed dashboard and write all outputs atomically.
     competition_report = competition_doc["report"]
     dashboard_body: dict[str, Any] = {
         "schema": DASHBOARD_SCHEMA,
+        "campaign_state_sha256": sha256_hex(canonical_json(campaign_state)),
         "panel_summary": {
             "merged_panel_sha256": merged_panel.panel_sha256,
             "chain_id": merged_panel.chain_id,
@@ -1024,8 +1400,11 @@ def refresh_campaign_analytics(
                 else {
                     "schema": bribe_dataset.schema,
                     "trace_sha256": bribe_dataset.trace_sha256,
-                    "traces_used": len(bribe_dataset.traces),
-                    "partial_dataset": bribe_dataset.fault is not None,
+                    "traces_used": len(bribe_dataset.traces) if trace_evidence_complete else 0,
+                    "trace_evidence_complete": trace_evidence_complete,
+                    "partial_dataset": bribe_dataset.fault is not None
+                    or bribe_dataset.fetched_traces != bribe_dataset.selected_traces
+                    or bribe_dataset.fetched_blocks != bribe_dataset.selected_blocks,
                 }
             ),
         },
@@ -1122,7 +1501,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Optional target campaign runs fallback when campaign_state.json omits max_runs "
+            "Fallback when state omits both max_runs and a recorded completion target "
             f"(default fallback: {DEFAULT_CAMPAIGN_MAX_RUNS})"
         ),
     )
@@ -1147,6 +1526,10 @@ def _stdout_summary(dashboard: Mapping[str, Any]) -> dict[str, Any]:
         "slices": len(dashboard["per_slice_drift"]),
         "gaps": len(panel["gaps"]),
         "phase1_status": gates["overall_status"],
+        "phase1_scope": gates["scope"],
+        "promotion_evaluated": gates["promotion_evaluated"],
+        "campaign_blockers": runs_gate["blockers"],
+        "forward_event_span_seconds": runs_gate["forward_event_span_seconds"],
         "gates_passed": gates["passed_count"],
         "gates_total": gates["total_count"],
         "burns_progress_bps": burns_gate["progress_bps"],

@@ -10,7 +10,7 @@ import pytest
 
 from oasis_agent.errors import RpcError
 from oasis_agent.live.budget_rpc import BudgetedRpc
-from oasis_agent.live.chain import ChainError
+from oasis_agent.live.chain import ChainError, Rpc
 from oasis_agent.live.rpc_profile import LiveRpcProfile
 from oasis_agent.rpc.budget import RpcBudget
 from oasis_agent.rpc.transport import JsonRpcTransport
@@ -49,6 +49,20 @@ def memory_https(monkeypatch, body, *, status=200, headers=None):
 
     monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: build(Wire(), *handlers))
     return calls, streams
+
+
+@pytest.mark.parametrize("client", [JsonRpcTransport, Rpc])
+def test_rpc_uses_only_the_configured_endpoint(monkeypatch, client):
+    def unexpected_proxy_discovery():
+        pytest.fail("RPC transport consulted ambient proxies")
+
+    monkeypatch.setattr(urllib.request, "getproxies", unexpected_proxy_discovery)
+    calls, streams = memory_https(monkeypatch, ANSWER)
+    rpc = client(URL)
+    read = rpc.request if isinstance(rpc, JsonRpcTransport) else rpc.call
+    assert read("eth_chainId", []) == "0x1"
+    assert [request.full_url for request in calls] == [URL]
+    assert streams[0].closed
 
 
 @pytest.mark.parametrize("extra", [1, 500_000])

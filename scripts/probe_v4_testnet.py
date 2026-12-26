@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import subprocess
 from dataclasses import asdict
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -10,6 +9,7 @@ from pathlib import Path
 
 from eth_hash.auto import keccak
 
+from oasis_agent import commands
 from oasis_agent.evidence.rpc_capture import BoundedExchangeRecorder
 from oasis_agent.evidence.store import EvidenceStore
 from oasis_agent.farming.position_capture import (
@@ -41,9 +41,10 @@ class PublicTestnetPoster:
     """Use system curl/TLS for this public endpoint, with no credential material."""
 
     def post(self, payload: bytes) -> bytes:
-        return subprocess.run(
+        return commands.run(
             [
                 "/usr/bin/curl",
+                "-q",
                 "--http1.1",
                 "--fail",
                 "--silent",
@@ -57,7 +58,6 @@ class PublicTestnetPoster:
                 "@-",
             ],
             input=payload,
-            capture_output=True,
             check=True,
             timeout=25,
         ).stdout

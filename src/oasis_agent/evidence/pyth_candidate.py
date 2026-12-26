@@ -301,7 +301,8 @@ def replay_pyth_candidate(path: Path) -> CandidateCapture:
             snapshots.append(snapshot)
         if handle.read(1):
             raise ValueError("unexpected trailing wire rows")
-    assert receiver_config is not None and programdata_fields is not None
+    if receiver_config is None or programdata_fields is None:
+        raise ValueError("missing receiver config or program data in capture")
     return CandidateCapture(
         source=source,
         wire_sha256=wire_hash.hexdigest(),

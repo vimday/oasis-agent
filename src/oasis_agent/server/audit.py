@@ -166,6 +166,8 @@ class ServerOpsJournal:
         return OpsRun(run_id, now, command_digest, "queued", None, None, None, "", "")
 
     def _update_run(self, run_id: str, **fields: object) -> None:
+        if not fields:
+            raise ValueError("empty run update")
         allowed = {
             "status",
             "exit_code",
@@ -177,14 +179,24 @@ class ServerOpsJournal:
         unknown = set(fields) - allowed
         if unknown:
             raise ValueError(f"unknown run field(s): {sorted(unknown)}")
-        # Identifiers come only from the allowlist above; values are bound as
-        # parameters below, never interpolated into the statement text.
-        clauses = ", ".join(f"{name} = ?" for name in fields)
-        # nosec B608 - the SET identifiers are allowlisted and the only
-        # variable operand is a fixed fragment built from that allowlist.
-        statement = "UPDATE runs SET " + clauses + " WHERE run_id = ?"  # nosec B608
+        # Presence flags distinguish an omitted field from an explicit SQL NULL.
+        params = {name: fields.get(name) for name in allowed}
+        params.update({f"set_{name}": name in fields for name in allowed})
+        params["run_id"] = run_id
         with self.db:
-            self.db.execute(statement, (*fields.values(), run_id))
+            self.db.execute(
+                """
+                UPDATE runs SET
+                    status = CASE WHEN :set_status THEN :status ELSE status END,
+                    exit_code = CASE WHEN :set_exit_code THEN :exit_code ELSE exit_code END,
+                    started_at = CASE WHEN :set_started_at THEN :started_at ELSE started_at END,
+                    finished_at = CASE WHEN :set_finished_at THEN :finished_at ELSE finished_at END,
+                    stdout_tail = CASE WHEN :set_stdout_tail THEN :stdout_tail ELSE stdout_tail END,
+                    stderr_tail = CASE WHEN :set_stderr_tail THEN :stderr_tail ELSE stderr_tail END
+                WHERE run_id = :run_id
+                """,
+                params,
+            )
 
     def mark_started(self, run_id: str) -> None:
         self._update_run(run_id, status="running", started_at=self._now())

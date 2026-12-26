@@ -25,7 +25,8 @@ def _finite_float(value: str) -> float:
     return number
 
 
-def _strict_json(payload: bytes) -> object:
+def strict_json_value(payload: bytes) -> object:
+    """Decode one unambiguous JSON value from the wire or retained evidence."""
     try:
         return json.loads(
             payload,
@@ -39,7 +40,7 @@ def _strict_json(payload: bytes) -> object:
 
 def strict_json_object(payload: bytes) -> dict[str, object]:
     """Decode a JSON object, rejecting ambiguity and unparseable nesting."""
-    value = _strict_json(payload)
+    value = strict_json_value(payload)
     if not isinstance(value, dict):
         raise TypeError("RPC envelope must be an object")
     return cast(dict[str, object], value)
@@ -47,7 +48,7 @@ def strict_json_object(payload: bytes) -> dict[str, object]:
 
 def strict_json_array(payload: bytes) -> list[object]:
     """Decode a JSON array with the same wire checks as a single reply."""
-    value = _strict_json(payload)
+    value = strict_json_value(payload)
     if not isinstance(value, list):
         raise TypeError("RPC batch envelope must be an array")
     return cast(list[object], value)

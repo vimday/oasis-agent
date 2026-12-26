@@ -1,8 +1,19 @@
 """Off-grid sizing regression from Ethereum block 26,471,752, in native token units."""
 
-from scripts.analyze_eth_v2_tail_depth import USDC, WETH, model_route
+from scripts.analyze_eth_v2_tail_depth import USDC, WETH, build_graph, model_route, parity_witness
 from scripts.run_eth_v2_forward_shadow import bound_and_quote
 from scripts.run_eth_v2_wide_shadow import GRID, envelope, exact_on_integer_sizes
+
+
+def test_witness_ranking_is_reproducible_and_leaves_graph_unchanged():
+    pools, graph = build_graph(
+        [{"address": f"pool-{i}", "tokens": [WETH, USDC], "reserves": [100, 100]} for i in range(5)]
+    )
+    links = graph[WETH].copy()
+    # Five parallel edges need one removal. SHA-256 ranking v1 selects pool-4 first.
+    for _ in range(2):
+        assert parity_witness(graph, pools, set(pools)) == ("pool-0", "pool-1", "pool-2", "pool-3")
+        assert graph[WETH] == links
 
 
 def test_off_grid_optimum_still_fails_the_cost_floor():

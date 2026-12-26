@@ -13,7 +13,7 @@ matrix consciously (fail closed). Emergency responses may reduce exposure only.
 
 from dataclasses import dataclass
 from decimal import Decimal
-from enum import StrEnum
+from enum import StrEnum, auto
 
 BASIS_POINT = Decimal("0.0001")
 CANARY_NAV_FRACTION = BASIS_POINT * Decimal(5)
@@ -21,16 +21,16 @@ CANARY_DEPTH_FRACTION = BASIS_POINT
 
 
 class FailureResponse(StrEnum):
-    NO_NEW_EXPOSURE_RECONCILE = "no_new_exposure_reconcile"
-    HALT_SUBMISSIONS_PRESERVE_GAS = "halt_submissions_preserve_gas"
-    CONSERVATIVE_FEE_FALLBACK = "conservative_fee_fallback"
-    DISABLE_ROUTE_AND_RULE = "disable_route_and_rule"
-    HALT_EXECUTOR_NO_COMPENSATING_TRADE = "halt_executor_no_compensating_trade"
-    REJECT_TOKEN_PREPARE_REMOVAL = "reject_token_prepare_removal"
-    FAIL_CLOSED_NEW_AUDIT = "fail_closed_new_audit"
-    NO_REFLEXIVE_RECENTER_EVALUATE = "no_reflexive_recenter_evaluate"
-    INDEPENDENT_KILL_SWITCH = "independent_kill_switch"
-    FREEZE_PARAMETER_CHANGES = "freeze_parameter_changes"
+    NO_NEW_EXPOSURE_RECONCILE = auto()
+    HALT_SUBMISSIONS_PRESERVE_GAS = auto()
+    CONSERVATIVE_FEE_FALLBACK = auto()
+    DISABLE_ROUTE_AND_RULE = auto()
+    HALT_EXECUTOR_NO_COMPENSATING_TRADE = auto()
+    REJECT_TOKEN_PREPARE_REMOVAL = auto()
+    FAIL_CLOSED_NEW_AUDIT = auto()
+    NO_REFLEXIVE_RECENTER_EVALUATE = auto()
+    INDEPENDENT_KILL_SWITCH = auto()
+    FREEZE_PARAMETER_CHANGES = auto()
 
 
 # Verbatim blueprint 9.2 matrix: trigger, automatic response, runbook detail.

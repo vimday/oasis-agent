@@ -568,3 +568,31 @@ def test_verify_profit_authority_rehearsal_end_to_end_and_out_guards(tmp_path: P
     with pytest.raises(SystemExit) as exc_sym:
         rehearsal_cli.main(["--out", str(sym_file)])
     assert exc_sym.value.code == 2
+
+
+def test_call_until_listening_retries_transient_refusal_and_stops_on_exit() -> None:
+    class _AliveProc:
+        def poll(self) -> int | None:
+            return None
+
+    class _ExitedProc:
+        def poll(self) -> int | None:
+            return 3
+
+    attempts = 0
+
+    def _flaky_connect() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise ConnectionRefusedError(111, "Connection refused")
+        return "ok"
+
+    assert rehearsal_cli._call_until_listening(_AliveProc(), _flaky_connect, timeout_s=1.0) == "ok"  # type: ignore[arg-type]
+    assert attempts == 3
+
+    def _always_refused() -> str:
+        raise ConnectionRefusedError(111, "Connection refused")
+
+    with pytest.raises(RuntimeError, match="exited before listening"):
+        rehearsal_cli._call_until_listening(_ExitedProc(), _always_refused, timeout_s=1.0)  # type: ignore[arg-type]

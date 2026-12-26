@@ -2,11 +2,11 @@
 pragma solidity 0.8.26;
 
 import { Test } from "forge-std/Test.sol";
+import { IUniswapV3SwapCallback } from "../src/interfaces/IUniswapV3SwapCallback.sol";
 import { MetricV3RevertingProbe } from "../src/research/MetricV3RevertingProbe.sol";
 
-interface IProbeCallbacks {
+interface IProbeCallbacks is IUniswapV3SwapCallback {
     function metricOmmSwapCallback(int256 d0, int256 d1, bytes calldata data) external;
-    function uniswapV3SwapCallback(int256 d0, int256 d1, bytes calldata data) external;
 }
 
 contract ProbeTestToken {
@@ -451,6 +451,16 @@ contract MetricV3RevertingProbeTest is Test {
         assertEq(
             bytes4(_invoke(_request(true, true, 1000))), MetricV3RevertingProbe.Rejected.selector
         );
+    }
+
+    function test_v3CallbackRejectsWrongCallerAndIdlePool() public {
+        IUniswapV3SwapCallback callback = probe;
+        assertEq(callback.uniswapV3SwapCallback.selector, bytes4(0xfa461e33));
+        vm.expectRevert(abi.encodeWithSelector(MetricV3RevertingProbe.Rejected.selector, uint8(8)));
+        callback.uniswapV3SwapCallback(1, -1, hex"");
+        vm.prank(address(v3));
+        vm.expectRevert(abi.encodeWithSelector(MetricV3RevertingProbe.Rejected.selector, uint8(9)));
+        callback.uniswapV3SwapCallback(1, -1, hex"");
     }
 
     function test_direct_callbacks_wrong_caller_context_and_code_changes_fail() public {

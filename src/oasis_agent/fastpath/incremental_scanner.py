@@ -1,7 +1,7 @@
 """Incremental changed-pools cycle scanner and pre-registered Arm A vs Arm B evaluator."""
 
+import hashlib
 import math
-import random
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -19,7 +19,8 @@ from .pool_graph import (
     scan_cycles,
 )
 
-AB_EXPERIMENT_SCHEMA: Final[str] = "oasis.multihop-ab-experiment.v2"
+AB_EXPERIMENT_SCHEMA: Final[str] = "oasis.multihop-ab-experiment.v3"
+_SYNTHETIC_SAMPLER: Final[str] = "oasis.34pool-sha256-rank.v1"
 
 FallbackReason = Literal[
     "initial_scan",
@@ -139,7 +140,7 @@ class MultihopAbExperimentReport:
     full_scan_every_n_blocks: int
     max_hops: int
     deduplicate_cycles: bool
-    seed: int
+    seed: int | None
     arm_a: MultihopAbArmMetrics
     arm_b: MultihopAbArmMetrics
     schema: str = AB_EXPERIMENT_SCHEMA
@@ -180,6 +181,7 @@ class MultihopAbExperimentReport:
             "max_hops": self.max_hops,
             "deduplicate_cycles": self.deduplicate_cycles,
             "seed": self.seed,
+            "synthetic_sampler": _SYNTHETIC_SAMPLER if self.seed is not None else None,
             "arm_a": self.arm_a.to_dict(),
             "arm_b": self.arm_b.to_dict(),
         }
@@ -556,6 +558,21 @@ def build_benchmark_34pool_universe(
     return tuple(pools), (tokens[0],)
 
 
+def _pool_changes(seed: int, block: int, pool_count: int, count: int) -> list[tuple[int, int]]:
+    """Rank each pool independently so the selected prefix is stable across sample sizes.
+
+    Synthetic v3 inputs are distinct from the v2 Python PRNG sequence. The first 31 bytes
+    rank the pool, leaving the final byte for one of four equally sized mutation buckets.
+    """
+    ranks = []
+    for index in range(pool_count):
+        label = f"{_SYNTHETIC_SAMPLER}:{seed}:{block}:{index}".encode("ascii")
+        digest = hashlib.sha256(label).digest()
+        ranks.append((digest[:-1], index, digest[-1] % 4))
+    ranks.sort()
+    return [(index, bucket) for _, index, bucket in ranks[:count]]
+
+
 def generate_34pool_block_snapshots(
     *,
     num_blocks: int = 120,
@@ -570,12 +587,12 @@ def generate_34pool_block_snapshots(
     checked_changed = require_int(
         changed_pools_per_block, "changed_pools_per_block", non_negative=True
     )
+    checked_seed = require_int(seed, "seed")
     active_bridge = bridge if bridge is not None else FastpathBridge()
     base_pools, base_tokens = build_benchmark_34pool_universe(active_bridge)
     if checked_changed > len(base_pools):
         raise ValueError("changed_pools_per_block cannot exceed pool count")
 
-    rng = random.Random(seed)
     sqrt_cache: dict[int, int] = {}
 
     def _sqrt(t: int) -> int:
@@ -596,15 +613,15 @@ def generate_34pool_block_snapshots(
         block_num = 22_000_000 + offset
         ts_ms = 1_794_000_000_000 + offset * 200
         if offset > 0 and checked_changed > 0:
-            chosen = rng.sample(range(len(mutable)), checked_changed)
-            for idx in chosen:
+            chosen = _pool_changes(checked_seed, block_num, len(mutable), checked_changed)
+            for idx, bucket in chosen:
                 old = mutable[idx]
                 if (
                     old.kind is PoolKind.V2
                     and old.reserve0 is not None
                     and old.reserve1 is not None
                 ):
-                    delta = rng.choice((-3, -2, 2, 3)) * 10**18
+                    delta = (-3, -2, 2, 3)[bucket] * 10**18
                     mutable[idx] = PoolNode(
                         chain_id=old.chain_id,
                         pool_id=old.pool_id,
@@ -620,7 +637,7 @@ def generate_34pool_block_snapshots(
                         timestamp_ms=ts_ms,
                     )
                 elif old.tick is not None:
-                    new_tick = max(-60, min(60, old.tick + rng.choice((-4, -2, 2, 4))))
+                    new_tick = max(-60, min(60, old.tick + (-4, -2, 2, 4)[bucket]))
                     mutable[idx] = PoolNode(
                         chain_id=old.chain_id,
                         pool_id=old.pool_id,
@@ -879,7 +896,7 @@ def run_multihop_ab_experiment(
         full_scan_every_n_blocks=full_scan_every_n_blocks,
         max_hops=max_hops,
         deduplicate_cycles=deduplicate_cycles,
-        seed=seed,
+        seed=seed if snapshots is None else None,
         arm_a=arm_a_metrics,
         arm_b=arm_b_metrics,
     )

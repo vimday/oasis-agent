@@ -213,8 +213,8 @@ def validate_block_sequence(blocks: tuple[BlockSnapshot, ...]) -> None:
             raise ValueError("block sequence must be contiguous")
         if current.parent_hash != previous.ref.block_hash:
             raise ValueError("block parent hash does not match prior snapshot")
-        assert current.ref.timestamp is not None
-        assert previous.ref.timestamp is not None
+        if current.ref.timestamp is None or previous.ref.timestamp is None:
+            raise ValueError("block replay requires timestamped snapshots")
         if current.ref.timestamp < previous.ref.timestamp:
             raise ValueError("block timestamps must be nondecreasing")
         previous = current
@@ -304,7 +304,8 @@ def reduce_swap(
         raise ValueError("swap violates strict event order")
 
     observation = event.observation
-    assert observation.fee is not None
+    if observation.fee is None:
+        raise ValueError("swap replay requires an effective LP fee")
     no_fill = observation.amount0 == 0 and observation.amount1 == 0
     if not state.dynamic_fee and observation.fee != state.configured_pool_fee:
         raise ValueError("static-fee pool emitted a different effective LP fee")

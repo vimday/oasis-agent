@@ -221,3 +221,12 @@ def test_quote_display_uses_policy_and_exact_fdv_without_premature_rounding():
     assert item["fdv_usd_micros_numerator"] == str(10**9)
     assert item["fdv_below_cap"] is False
     assert _execution_items(records, "quotes", {}) == []
+
+
+def test_console_launch_notification_omits_event_history(tmp_path):
+    with (
+        api(tmp_path, dry_run=True, observed_at=1) as client,
+        client.websocket_connect("/api/v1/stream?notify_only=true") as websocket,
+    ):
+        assert websocket.receive_json()["type"] == "decisions"
+        assert websocket.receive_json() == {"type": "launch_decisions", "last_seq": 1}

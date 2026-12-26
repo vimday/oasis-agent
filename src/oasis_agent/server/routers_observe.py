@@ -35,7 +35,7 @@ from ..models.common import sha256_hex
 from ..reporting.live_status import LiveStatusResponse, read_live_status
 from . import __version__
 from .chains import RpcProtocolError, decode_rpc_quantity
-from .console_contract import CONSOLE_VIEWS
+from .console_contract import CONSOLE_VIEWS, endpoint_kind
 from .databases import Page, ReadOnlyDatabases, ReadOnlyError
 from .deps import State
 from .routers_launch import launch_data
@@ -78,23 +78,22 @@ async def metrics(state: State) -> dict[str, object]:
     }
 
 
-def _page(items: Sequence[dict[str, object]], offset: int, limit: int) -> Page:
+def _page(
+    items: Sequence[dict[str, object]], offset: int, limit: int, order: Literal["asc", "desc"]
+) -> Page:
     total = len(items)
-    start = min(offset, total)
-    end = min(offset + limit, total)
-    sliced = tuple(items[start:end])
-    next_value = items[end].get("seq") if end < total else None
-    next_seq = next_value if isinstance(next_value, int) else None
+    # Slice a range of positions to avoid copying the entire newest-first journal.
+    positions = range(total) if order == "asc" else range(total - 1, -1, -1)
+    end = offset + limit
+    sliced = tuple(items[index] for index in positions[offset:end])
+    next_value = items[positions[end]].get("seq") if end < total else None
+    next_seq = next_value if type(next_value) is int else None
     return Page(items=sliced, total=total, next_seq=next_seq)
 
 
-def _require_offset(offset: int, max_rows: int) -> int:
-    if offset < 0:
-        raise HTTPException(status_code=422, detail="offset must be nonnegative")
-    return offset
-
-
-def _require_limit(limit: int, max_rows: int) -> int:
+def _require_limit(limit: int | None, max_rows: int) -> int:
+    if limit is None:
+        return min(50, max_rows)
     if not 1 <= limit <= max_rows:
         raise HTTPException(status_code=422, detail=f"limit must be 1..{max_rows}")
     return limit
@@ -130,7 +129,12 @@ async def meta(request: Request, state: State) -> MetaResponse:
         envelope_schemas=list(ENVELOPE_SCHEMAS),
         max_rows_per_page=state.config.max_rows_per_page,
         endpoints=[
-            MetaEndpoint(path=path, methods=list(methods), console_view=CONSOLE_VIEWS.get(path))
+            MetaEndpoint(
+                path=path,
+                methods=list(methods),
+                console_view=CONSOLE_VIEWS.get(path),
+                kind=endpoint_kind(path, methods),
+            )
             for path, methods in sorted(endpoints.items())
         ],
     )
@@ -155,15 +159,14 @@ async def status(state: State) -> StatusResponse:
 
 
 def _status(databases: ReadOnlyDatabases) -> StatusResponse:
-    decisions: tuple[dict[str, object], ...] = ()
-    health: tuple[dict[str, object], ...] = ()
-    # The overview endpoint degrades gracefully: if one journal is unreadable
-    # the remaining verified state is still served, and health reflects it.
+    # Never combine the two halves of a shadow journal across SQLite commits.
+    # Readiness has a separate source and can still be assessed independently.
     try:
-        decisions = databases.decision_chain()
-        health = databases.health_chain()
-    except ReadOnlyError:
-        pass
+        health, decisions = databases.shadow_chains()
+        integrity: Literal["verified", "unconfigured", "corrupt"] = "verified"
+    except ReadOnlyError as exc:
+        health, decisions = (), ()
+        integrity = "unconfigured" if exc.code == "unconfigured" else "corrupt"
     readiness_payload: ReadinessPayload | None = None
     try:
         assessment = databases.readiness()
@@ -186,23 +189,30 @@ def _status(databases: ReadOnlyDatabases) -> StatusResponse:
         readiness=readiness_payload,
         latest_decision=latest_decision,
         latest_health=latest_health,
-        halt_latched=bool(latest_health and latest_health.get("decision") == "HALT"),
-        decision_count=len(decisions),
-        health_count=len(health),
+        shadow_integrity=integrity,
+        halt_latched=(
+            None
+            if latest_health is None
+            else (
+                latest_health["decision"] == "HALT"
+                or (latest_decision is not None and latest_decision["decision"] == "halt")
+            )
+        ),
+        decision_count=len(decisions) if integrity == "verified" else None,
+        health_count=len(health) if integrity == "verified" else None,
     )
 
 
 @router.get("/observations")
 async def observations(
     state: State,
-    limit: int = Query(default=50),
-    offset: int = Query(default=0),
+    limit: int | None = Query(default=None, ge=1),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
     order: Literal["asc", "desc"] = Query(default="asc"),
 ) -> dict[str, object]:
     limit = _require_limit(limit, state.config.max_rows_per_page)
-    offset = _require_offset(offset, state.config.max_rows_per_page)
     chain = await state.reader.run(lambda databases: databases.health_chain())
-    page = _page(chain if order == "asc" else chain[::-1], offset, limit)
+    page = _page(chain, offset, limit, order)
     return {
         "schema": "oasis.server-observations.v1",
         "integrity": "verified",
@@ -215,25 +225,29 @@ async def observations(
 @router.get("/decisions")
 async def decisions(
     state: State,
-    limit: int = Query(default=50),
-    offset: int = Query(default=0),
+    limit: int | None = Query(default=None, ge=1),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
     decision: str | None = Query(default=None),
     strategy: str = Query(default="lp", pattern="^(lp|launch)$"),
     order: Literal["asc", "desc"] = Query(default="asc"),
 ) -> dict[str, object]:
     limit = _require_limit(limit, state.config.max_rows_per_page)
-    offset = _require_offset(offset, state.config.max_rows_per_page)
-    chain = (
-        tuple((await asyncio.to_thread(launch_data, state.config.databases.launch))[1])
-        if strategy == "launch"
-        else await state.reader.run(lambda databases: databases.decision_chain())
-    )
+    integrity = "verified"
+    if strategy == "launch":
+        launch = state.config.databases.launch
+        if launch is None:
+            integrity = "unconfigured"
+            chain: tuple[dict[str, object], ...] = ()
+        else:
+            chain = tuple((await asyncio.to_thread(launch_data, launch))[1])
+    else:
+        chain = await state.reader.run(lambda databases: databases.decision_chain())
     if decision is not None:
         chain = tuple(item for item in chain if item.get("decision") == decision)
-    page = _page(chain if order == "asc" else chain[::-1], offset, limit)
+    page = _page(chain, offset, limit, order)
     return {
         "schema": "oasis.server.decisions.v1",
-        "integrity": "verified",
+        "integrity": integrity,
         "total": page.total,
         "next_seq": page.next_seq,
         "items": list(page.items),
@@ -246,17 +260,11 @@ async def decision_detail(state: State, seq: int) -> dict[str, object]:
 
 
 def _decision_detail(databases: ReadOnlyDatabases, seq: int) -> dict[str, object]:
-    chain = databases.decision_chain()
-    health = databases.health_chain()
-    match = next((item for item in chain if item.get("seq") == seq), None)
-    if match is None:
+    health, chain = databases.shadow_chains()
+    if not 1 <= seq <= len(chain):
         raise HTTPException(status_code=404, detail="decision not found")
-    health_digest = match.get("health_digest")
-    linked_health = (
-        next((item for item in health if item.get("digest") == health_digest), None)
-        if isinstance(health_digest, str)
-        else None
-    )
+    match = chain[seq - 1]  # Validated journal sequence numbers start at one.
+    linked_health = next(item for item in health if item["digest"] == match["health_digest"])
     return {
         "schema": "oasis.server.decision-detail.v1",
         "decision": match,
@@ -269,13 +277,12 @@ def _decision_detail(databases: ReadOnlyDatabases, seq: int) -> dict[str, object
 async def evidence(
     state: State,
     kind: str | None = Query(default=None),
-    chain_id: int | None = Query(default=None),
+    chain_id: int | None = Query(default=None, ge=1, le=2**63 - 1),
     source: str | None = Query(default=None),
-    limit: int = Query(default=50),
-    offset: int = Query(default=0),
+    limit: int | None = Query(default=None, ge=1),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
 ) -> dict[str, object]:
     limit = _require_limit(limit, state.config.max_rows_per_page)
-    offset = _require_offset(offset, state.config.max_rows_per_page)
     page = await state.reader.run(
         lambda databases: databases.evidence_page(
             kind=kind, chain_id=chain_id, source=source, limit=limit, offset=offset
@@ -325,14 +332,13 @@ async def execution_journal(state: State) -> dict[str, object]:
 @router.get("/journal/lp/events")
 async def execution_events(
     state: State,
-    limit: int = Query(default=50),
-    offset: int = Query(default=0),
+    limit: int | None = Query(default=None, ge=1),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
     order: Literal["asc", "desc"] = Query(default="asc"),
 ) -> dict[str, object]:
     limit = _require_limit(limit, state.config.max_rows_per_page)
-    offset = _require_offset(offset, state.config.max_rows_per_page)
     chain, policy_hash = await state.reader.run(lambda databases: databases.execution_events())
-    page = _page(chain if order == "asc" else chain[::-1], offset, limit)
+    page = _page(chain, offset, limit, order)
     return {
         "schema": "oasis.server.execution-events.v1",
         "integrity": "verified",
@@ -379,7 +385,8 @@ async def chain_pool(state: State, chain_id: int) -> dict[str, object]:
 
 
 @router.websocket("/stream")
-async def stream(websocket: WebSocket) -> None:
+async def stream(websocket: WebSocket, notify_only: bool = False) -> None:
+    """The console only needs an invalidation signal. Preserve the legacy record stream."""
     await websocket.accept()
     state = websocket.app.state
     last_decision_seq = 0
@@ -398,16 +405,18 @@ async def stream(websocket: WebSocket) -> None:
                     await websocket.close(code=1011)
                     return
                 chain = ()
-            latest_seq = max(
-                (int(item["seq"]) for item in chain if isinstance(item.get("seq"), int)),
-                default=0,
-            )
+            # Sequence numbers are contiguous and start at 1 in the validated chain.
+            latest_seq = len(chain)
             now = time.monotonic()
             if latest_seq > last_decision_seq:
-                new_records = tuple(item for item in chain if int(item["seq"]) > last_decision_seq)
+                if notify_only:
+                    await websocket.send_json({"type": "decisions", "last_seq": latest_seq})
+                else:
+                    await websocket.send_json(
+                        {"type": "decisions", "items": chain[last_decision_seq:]}
+                    )
                 last_decision_seq = latest_seq
                 sent_any = True
-                await websocket.send_json({"type": "decisions", "items": list(new_records)})
             elif not sent_any or now - last_heartbeat >= _WS_HEARTBEAT_SECONDS:
                 # Heartbeats are rate-limited so an idle stream costs one small
                 # frame per heartbeat window instead of one per poll cycle.
@@ -423,18 +432,17 @@ async def stream(websocket: WebSocket) -> None:
                     await websocket.send_json({"type": "launch_error", "status": "unavailable"})
                     await websocket.close(code=1011)
                     return
-                fresh = [item for item in launch_records if item["seq"] > last_launch_seq]
-                if fresh:
-                    last_launch_seq = fresh[-1]["seq"]
-                    await websocket.send_json(
-                        {
-                            "type": "launch_decisions",
-                            "items": fresh[-50:],
-                            "last_seq": last_launch_seq,
-                            "total_new_records": len(fresh),
-                            "history_truncated": len(fresh) > 50,
-                        }
-                    )
+                if launch_records and launch_records[-1]["seq"] > last_launch_seq:
+                    update = {"type": "launch_decisions", "last_seq": launch_records[-1]["seq"]}
+                    if not notify_only:
+                        fresh = [item for item in launch_records if item["seq"] > last_launch_seq]
+                        update.update(
+                            items=fresh[-50:],
+                            total_new_records=len(fresh),
+                            history_truncated=len(fresh) > 50,
+                        )
+                    await websocket.send_json(update)
+                    last_launch_seq = launch_records[-1]["seq"]
             await asyncio.sleep(_WS_POLL_SECONDS)
     except WebSocketDisconnect:
         return

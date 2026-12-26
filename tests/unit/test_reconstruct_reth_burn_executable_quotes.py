@@ -19,13 +19,14 @@ from oasis_agent.fastpath.burn_competition import (
     RETH_TOKEN,
     TOKENS_BURNED_TOPIC0,
     WETH,
+    compute_panel_sha256,
     load_burn_panel,
 )
+from oasis_agent.fastpath.ekubo_math import EKUBO_CORE, EKUBO_ETH_RETH_POOL_ID
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
+from scripts.collect_reth_burn_panel import TRACE_CONFIG
 from scripts.reconstruct_reth_burn_executable_quotes import (
-    EKUBO_CORE,
-    EKUBO_ETH_RETH_POOL_ID,
     ERC20_TRANSFER_TOPIC0,
     LEDGER_NAME,
     MULTICALL3,
@@ -57,6 +58,7 @@ from scripts.reconstruct_reth_burn_executable_quotes import (
     encode_quote_exact_output_single,
     inverse_effective_cost_wad,
     inverse_spot_rate_wad,
+    load_verified_panel_receipts,
     main,
     parse_block_state,
     reconstruct,
@@ -64,6 +66,7 @@ from scripts.reconstruct_reth_burn_executable_quotes import (
     spot_rate_wad,
     v4_effective_swap_fee_pips,
 )
+from scripts.run_reth_burn_live_shadow import UNIV4_POOLS
 
 TRACKED = "0x000000003f645570b6f04a9db0f0623c96a2b081"
 BOT_EKUBO = "0x" + "11" * 20
@@ -78,6 +81,9 @@ UNKNOWN_V3_POOL = "0x" + "99" * 20
 ALT_V4_POOL_ID = "0x" + "77" * 32
 FOREIGN_V4_POOL_ID = "0x" + "88" * 32
 ALT_EKUBO_POOL_ID = "0x" + "44" * 32
+DIRECT_V4_IDS = tuple(pool_id for _, pool_id in UNIV4_POOLS)
+# The Wave 8 StateView default was a wstETH/rETH market.
+WSTETH_V4_POOL_ID = "0xf24af07c4397096fc200645ae2f8b2676428fdea5e52bdef7772827b095b4f4d"
 
 HOST = "example" + ".invalid"
 URL = "https://" + HOST + "/rpc"
@@ -261,10 +267,9 @@ def _build_panel_on_disk(
     rpc_dir.mkdir(parents=True, exist_ok=True)
     evidence: list[dict[str, Any]] = []
     panel_receipts: list[dict[str, Any]] = []
-    call_id = 0
 
-    for method, req_bytes, status_code, resp_bytes in extra_evidence or ():
-        call_id += 1
+    def retain(method: str, req_bytes: bytes, status_code: int, resp_bytes: bytes) -> None:
+        call_id = len(evidence) + 1
         req_rel = f"rpc/{call_id:03d}-{method}.request"
         resp_rel = f"rpc/{call_id:03d}-{method}.response"
         (panel_dir / req_rel).write_bytes(req_bytes)
@@ -281,34 +286,22 @@ def _build_panel_on_disk(
             }
         )
 
+    def record(method: str, params: list[Any], result: object) -> None:
+        env = {"jsonrpc": "2.0", "id": len(evidence) + 1}
+        retain(
+            method,
+            canonical_json({**env, "method": method, "params": params}),
+            200,
+            json.dumps({**env, "result": result}).encode(),
+        )
+
+    for pair in extra_evidence or ():
+        retain(*pair)
+
     base_fee_by_tx = {b["tx_hash"]: b["base_fee_wei"] for b in burns}
     for raw_r in raw_receipts:
-        call_id += 1
         tx_hash = raw_r["transactionHash"].lower()
-        req_bytes = canonical_json(
-            {
-                "jsonrpc": "2.0",
-                "id": call_id,
-                "method": "eth_getTransactionReceipt",
-                "params": [tx_hash],
-            }
-        )
-        resp_bytes = canonical_json({"jsonrpc": "2.0", "id": call_id, "result": raw_r})
-        req_rel = f"rpc/{call_id:03d}-eth_getTransactionReceipt.request"
-        resp_rel = f"rpc/{call_id:03d}-eth_getTransactionReceipt.response"
-        (panel_dir / req_rel).write_bytes(req_bytes)
-        (panel_dir / resp_rel).write_bytes(resp_bytes)
-        evidence.append(
-            {
-                "id": call_id,
-                "method": "eth_getTransactionReceipt",
-                "status_code": 200,
-                "request_sha256": sha256_hex(req_bytes),
-                "response_sha256": sha256_hex(resp_bytes),
-                "request_path": req_rel,
-                "response_path": resp_rel,
-            }
-        )
+        record("eth_getTransactionReceipt", [tx_hash], raw_r)
         eff = int(raw_r["effectiveGasPrice"], 16)
         bf_str = base_fee_by_tx.get(tx_hash)
         priority_str = None if bf_str is None else str(eff - int(bf_str))
@@ -333,6 +326,70 @@ def _build_panel_on_disk(
             }
         )
 
+    # Replayable data for every burn, including transactions without sampled receipts.
+    txs = {receipt["transactionHash"] for receipt in raw_receipts}
+    logs = [
+        log
+        for receipt in raw_receipts
+        for log in receipt["logs"]
+        if log["address"] == RETH_TOKEN and log["topics"][:1] == [TOKENS_BURNED_TOPIC0]
+    ]
+    logs.extend(
+        {
+            **_burn_log(
+                burn["burner"], int(burn["reth_wei"]), int(burn["eth_wei"]), burn["log_index"]
+            ),
+            "blockNumber": hex(burn["block_number"]),
+            "blockHash": _tx(burn["block_number"]),
+            "transactionIndex": hex(burn["tx_index"]),
+            "transactionHash": burn["tx_hash"],
+        }
+        for burn in burns
+        if burn["tx_hash"] not in txs
+    )
+    query = {
+        "address": RETH_TOKEN,
+        "topics": [TOKENS_BURNED_TOPIC0],
+        "fromBlock": hex(FROM_BLOCK),
+        "toBlock": hex(TO_BLOCK),
+    }
+    fees = {burn["block_number"]: int(burn["base_fee_wei"]) for burn in burns}
+    count = TO_BLOCK - FROM_BLOCK + 1
+    fee_result = {
+        "oldestBlock": hex(FROM_BLOCK),
+        "baseFeePerGas": [hex(fees.get(b, 10**8)) for b in range(FROM_BLOCK, TO_BLOCK + 2)],
+        "gasUsedRatio": [0.512345] * count,
+    }
+    record("eth_getLogs", [query], logs)
+    record("eth_feeHistory", [hex(count), hex(TO_BLOCK), []], fee_result)
+    if trace and trace["coinbase_transfer_wei"] is not None:
+        tx = trace["tx_hash"]
+        target = next(raw for raw in raw_receipts if raw["transactionHash"] == tx)
+        miner = "0x" + "91" * 20
+        record(
+            "eth_getBlockByNumber",
+            [target["blockNumber"], False],
+            {
+                "hash": target["blockHash"],
+                "number": target["blockNumber"],
+                "miner": miner,
+                "baseFeePerGas": hex(int(base_fee_by_tx[tx])),
+                "transactions": [tx],
+            },
+        )
+        record(
+            "debug_traceTransaction",
+            [tx, TRACE_CONFIG],
+            {
+                "type": "CALL",
+                "from": target["from"],
+                "to": target["to"],
+                "calls": [
+                    {"type": "CALL", "to": miner, "value": hex(int(trace["coinbase_transfer_wei"]))}
+                ],
+            },
+        )
+
     body = {
         "schema": BURN_PANEL_SCHEMA,
         "chain_id": 1,
@@ -342,7 +399,7 @@ def _build_panel_on_disk(
         "from_block": FROM_BLOCK,
         "to_block": TO_BLOCK,
         "retrieved_at": "2026-12-23T00:00:00Z",
-        "requests_used": max(1, call_id),
+        "requests_used": len(evidence),
         "rpc_cost_usd": "0",
         "fault": fault,
         "tracked_burner": TRACKED,
@@ -370,15 +427,20 @@ def _raw_receipt(
     *,
     to_addr: str | None = ROUTER,
 ) -> dict[str, Any]:
-    return {
+    location = {
         "transactionHash": _tx(tx_n),
+        "transactionIndex": "0x0",
         "blockNumber": hex(block),
+        "blockHash": _tx(block),
+    }
+    return {
+        **location,
         "status": "0x1",
         "from": from_addr,
         "to": to_addr,
         "gasUsed": hex(gas_used),
         "effectiveGasPrice": hex(eff_price),
-        "logs": logs,
+        "logs": [{**location, **log} for log in logs],
     }
 
 
@@ -484,13 +546,15 @@ def _rich_panel(panel_dir: Path) -> Path:
     # Tx 7 (block 24_000_070): unsampled burn (no receipt)
     b7 = _burn_entry(24_000_070, 7, BOT_UNLISTED, 8 * 10**16, 92 * 10**15, base_fee=10**8)
 
-    # Include a non-receipt eth_feeHistory evidence file with float gasUsedRatio (like real panels!)
-    fee_req = canonical_json(
-        {"jsonrpc": "2.0", "id": 1, "method": "eth_feeHistory", "params": ["0x1", "0x1", []]}
+    head_req = canonical_json(
+        {"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": ["latest", False]}
     )
-    fee_resp = (
-        b'{"jsonrpc":"2.0","id":1,"result":{"oldestBlock":"0x1",'
-        b'"baseFeePerGas":["0x5f5e100","0x5f5e100"],"gasUsedRatio":[0.512345]}}'
+    head_resp = canonical_json(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"number": hex(TO_BLOCK), "hash": "0x" + "ab" * 32},
+        }
     )
     trace = {
         "status": "supported",
@@ -502,7 +566,7 @@ def _rich_panel(panel_dir: Path) -> Path:
         panel_dir,
         [b1, b2, b3a, b3b, b4, b5, b6, b7],
         [r1, r2, r3, r4, r5, r6],
-        extra_evidence=[("eth_feeHistory", fee_req, 200, fee_resp)],
+        extra_evidence=[("eth_getBlockByNumber", head_req, 200, head_resp)],
         trace=trace,
     )
 
@@ -676,9 +740,7 @@ def test_protocol_constants_and_selectors() -> None:
     assert EKUBO_ETH_RETH_POOL_ID.startswith("0x964a1828")
     assert EKUBO_ETH_RETH_POOL_ID.endswith("79758116")
     assert len(EKUBO_ETH_RETH_POOL_ID) == 66
-    assert UNIV4_ETH_RETH_POOL_ID.startswith("0xf24af07c")
-    assert UNIV4_ETH_RETH_POOL_ID.endswith("095b4f4d")
-    assert len(UNIV4_ETH_RETH_POOL_ID) == 66
+    assert DIRECT_V4_IDS[0] == UNIV4_ETH_RETH_POOL_ID
     expected_v4_topic = (
         "0x" + keccak(b"Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)").hex()
     )
@@ -750,17 +812,18 @@ def test_ekubo_swap_decoder_exact_real_tx_and_boundaries() -> None:
     assert dec["data_bytes"] == 116
     assert dec["is_known_eth_reth_pool"] is True
 
-    # Minimum 84 bytes also works; 83 bytes is ignored
-    log84 = _ekubo_log(
-        BOT_EKUBO, EKUBO_ETH_RETH_POOL_ID, (1 << 127) - 1, -(1 << 127), extra_bytes=0
-    )
-    dec84 = decode_ekubo_swap_log(log84, 1)
+    extreme = _ekubo_log(BOT_EKUBO, EKUBO_ETH_RETH_POOL_ID, (1 << 127) - 1, -(1 << 127))
+    decoded = decode_ekubo_swap_log(extreme, 1)
     assert (
-        dec84 is not None and dec84["delta0"] == (1 << 127) - 1 and dec84["delta1"] == -(1 << 127)
+        decoded is not None
+        and decoded["delta0"] == (1 << 127) - 1
+        and decoded["delta1"] == -(1 << 127)
     )
-    short = {**log84, "data": "0x" + "00" * 83}
-    assert decode_ekubo_swap_log(short, 2) is None
-    with_topic = {**log84, "topics": ["0x" + "aa" * 32]}
+    for extra_bytes in (0, 31, 33):
+        bad = _ekubo_log(BOT_EKUBO, EKUBO_ETH_RETH_POOL_ID, 10, -9, extra_bytes=extra_bytes)
+        with pytest.raises(MalformedResponse, match="116"):
+            decode_ekubo_swap_log(bad, 2)
+    with_topic = {**extreme, "topics": ["0x" + "aa" * 32]}
     assert decode_ekubo_swap_log(with_topic, 3) is None
 
 
@@ -840,7 +903,7 @@ def test_offline_receipts_only_real_ekubo_math_and_all_venues(tmp_path: Path) ->
     rich_out = tmp_path / "rich_out"
     rich = reconstruct(rich_path, rich_out, offline_receipts_only=True)
     assert rich["panel_evidence_verified"] == {
-        "panel_evidence_entries_checked": 7,
+        "panel_evidence_entries_checked": 11,
         "receipt_response_files_verified": 6,
         "panel_receipts_matched": 6,
         "sha256_all_verified": True,
@@ -914,7 +977,7 @@ def test_dust_partial_sign_locking_and_foreign_token_guards(tmp_path: Path) -> N
             _burn_log(BOT_EKUBO, 10**17, 115 * 10**15),
         ],
     )
-    # 4. UniV4 reversed signs (pool perspective: amount0 > 0, amount1 < 0) + negative gross!
+    # 4. UniV4 reverse swap sells rETH, even when abs(amount1) equals the burn.
     b4 = _burn_entry(24_000_040, 4, BOT_V4, 10**17, 115 * 10**15)
     r4 = _raw_receipt(
         24_000_040,
@@ -927,7 +990,7 @@ def test_dust_partial_sign_locking_and_foreign_token_guards(tmp_path: Path) -> N
             _burn_log(BOT_V4, 10**17, 115 * 10**15),
         ],
     )
-    # 5. UniV4 caller perspective on rETH/WETH orientation (token0=rETH, token1=WETH)
+    # 5. Matching the amount on a different pool proves neither leg identity nor direction.
     b5 = _burn_entry(24_000_050, 5, BOT_V4, 10**17, 115 * 10**15)
     r5 = _raw_receipt(
         24_000_050,
@@ -966,17 +1029,104 @@ def test_dust_partial_sign_locking_and_foreign_token_guards(tmp_path: Path) -> N
         by_tx[_tx(3)]["fill_match"] == "foreign_token_unverified"
         and by_tx[_tx(3)]["eth_paid_wei"] is None
     )
-    assert by_tx[_tx(4)]["fill_match"] == "exact"
-    assert by_tx[_tx(4)]["observed_sign_convention"] == "reth_negative_eth_positive"
-    assert by_tx[_tx(4)]["realized_gross_wei"] == str(-(10**15))
-    assert by_tx[_tx(4)]["gas_share_of_gross_bps"] is None  # negative gross -> no misleading share
-    assert by_tx[_tx(5)]["fill_match"] == "exact"
-    assert by_tx[_tx(5)]["observed_sign_convention"] == "reth_positive_eth_negative"
-    assert by_tx[_tx(5)]["observed_pair_orientation"] == "token0_reth_token1_weth"
+    assert by_tx[_tx(4)]["fill_match"] == "direction_mismatch"
+    assert by_tx[_tx(4)]["realized_gross_wei"] is None
+    assert by_tx[_tx(5)]["fill_match"] == "unknown_univ4_pool"
+    assert by_tx[_tx(5)]["observed_pair_orientation"] is None
     assert by_tx[_tx(6)]["fill_match"] == "unknown_univ3_pool"
-    # Mixed UniV4 sign conventions flagged honestly!
-    assert report["receipt_aggregates"]["univ4_sign_convention"]["consistent"] is False
+    assert report["receipt_aggregates"]["univ4_sign_convention"]["matched_receipts"] == 0
     assert report["receipt_aggregates"]["by_venue"]["ekubo_only"]["n_dust_1wei_fill"] == 1
+
+
+@pytest.mark.parametrize(
+    ("swaps", "expected"),
+    [
+        ([_ekubo_log(BOT_EKUBO, ALT_EKUBO_POOL_ID, 116, -100)], "unknown_ekubo_pool"),
+        ([_ekubo_log(BOT_EKUBO, EKUBO_ETH_RETH_POOL_ID, -116, 100)], "direction_mismatch"),
+        (
+            [
+                _ekubo_log(BOT_EKUBO, EKUBO_ETH_RETH_POOL_ID, 116, -100),
+                _ekubo_log(BOT_EKUBO, EKUBO_ETH_RETH_POOL_ID, 0, 0, log_index=2),
+            ],
+            "direction_mismatch",
+        ),
+        ([_univ4_log(WSTETH_V4_POOL_ID, BOT_V4, -116, 100)], "unknown_univ4_pool"),
+        ([_univ4_log(DIRECT_V4_IDS[0], BOT_V4, -100, 116)], "partial"),
+        (
+            [
+                _univ4_log(DIRECT_V4_IDS[0], BOT_V4, -60, 50),
+                _univ4_log(DIRECT_V4_IDS[1], BOT_V4, -56, 50, log_index=3),
+            ],
+            "multiple_univ4_pools",
+        ),
+        ([_univ4_log(DIRECT_V4_IDS[1], BOT_V4, -116, 100)], "exact"),
+        ([_univ4_log(DIRECT_V4_IDS[0], BOT_V4, -116, 100)], "exact"),
+    ],
+)
+def test_only_forward_direct_fills_are_priced(
+    tmp_path: Path, swaps: list[dict[str, Any]], expected: str
+) -> None:
+    burner = BOT_EKUBO if swaps[0]["address"] == EKUBO_CORE else BOT_V4
+    burn = _burn_entry(FROM_BLOCK, 1, burner, 100, 115)
+    receipt = _raw_receipt(
+        FROM_BLOCK, 1, burner, 230_000, 10**8, [*swaps, _burn_log(burner, 100, 115)]
+    )
+    panel = _build_panel_on_disk(tmp_path / "panel", [burn], [receipt])
+    report = reconstruct(panel, tmp_path / "out", offline_receipts_only=True)
+    row = report["receipt_fills"][0]
+    assert row["fill_match"] == expected
+    if expected == "exact":
+        assert row["realized_gross_wei"] == "-1"
+        assert row["gas_share_of_gross_bps"] is None
+        assert row["observed_pair_orientation"] == "token0_eth_token1_reth"
+        assert row["fill_pool_id_or_address"] in DIRECT_V4_IDS
+    else:
+        assert row["eth_paid_wei"] is None
+        assert row["realized_gross_wei"] is None
+        assert report["receipt_aggregates"]["all"]["n_exact_fill"] == 0
+
+
+@pytest.mark.parametrize(
+    "burn_log",
+    [
+        _burn_log(BOT_EKUBO, 100, 115),
+        _burn_log(BOT_V4, 101, 115),
+        _burn_log(BOT_V4, 100, 116),
+        _burn_log(BOT_V4, 100, 115, log_index=11),
+        {**_burn_log(BOT_V4, 100, 115), "data": "0x"},
+    ],
+)
+def test_receipt_burn_must_match_panel_before_pricing(
+    tmp_path: Path, burn_log: dict[str, Any]
+) -> None:
+    burn = _burn_entry(FROM_BLOCK, 1, BOT_V4, 100, 115)
+    logs = [_univ4_log(DIRECT_V4_IDS[0], BOT_V4, -110, 100), burn_log]
+    receipt = _raw_receipt(FROM_BLOCK, 1, BOT_V4, 230_000, 10**8, logs)
+    panel = _build_panel_on_disk(tmp_path / "panel", [burn], [receipt])
+    with pytest.raises(ValueError, match="TokensBurned"):
+        reconstruct(panel, tmp_path / "out", offline_receipts_only=True)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        {"transactionHash": _tx(2)},
+        {"transactionIndex": "0x1"},
+        {"blockNumber": hex(FROM_BLOCK + 1)},
+        {"blockHash": _tx(FROM_BLOCK + 1)},
+        {"logIndex": "0xa"},
+    ],
+)
+def test_out_of_receipt_swap_identity_rejected(tmp_path: Path, conflict: dict[str, str]) -> None:
+    burn = _burn_entry(FROM_BLOCK, 1, BOT_V4, 100, 115)
+    swap = {**_univ4_log(DIRECT_V4_IDS[0], BOT_V4, -110, 100), **conflict}
+    receipt = _raw_receipt(
+        FROM_BLOCK, 1, BOT_V4, 230_000, 10**8, [swap, _burn_log(BOT_V4, 100, 115)]
+    )
+    panel = _build_panel_on_disk(tmp_path / "panel", [burn], [receipt])
+    with pytest.raises(ValueError, match="inconsistent identity"):
+        reconstruct(panel, tmp_path / "out", offline_receipts_only=True)
 
 
 def test_offline_evidence_integrity_fails_closed(tmp_path: Path) -> None:
@@ -992,7 +1142,7 @@ def test_offline_evidence_integrity_fails_closed(tmp_path: Path) -> None:
     target.write_bytes(orig)
 
     # 2. Tampered non-receipt evidence byte (eth_feeHistory)
-    fee_resp = pdir / "rpc" / "001-eth_feeHistory.response"
+    fee_resp = pdir / "rpc" / "009-eth_feeHistory.response"
     fee_orig = fee_resp.read_bytes()
     fee_resp.write_bytes(fee_orig + b" ")
     with pytest.raises(ValueError, match="response_sha256 mismatch"):
@@ -1149,8 +1299,16 @@ def test_full_mode_end_to_end_overlap_and_quoterv2_impact(tmp_path: Path) -> Non
     assert report["requests_used"] == 8 and len(node.calls) == 8
     assert report["window"]["fetched_blocks"] == 7 and len(report["burns"]) == 8
     assert len(report["overlap_comparisons"]) == 6
-    # Discovered ALT_V4_POOL_ID was automatically added to v4_pool_ids!
-    assert report["v4_pool_ids"] == [UNIV4_ETH_RETH_POOL_ID, ALT_V4_POOL_ID]
+    assert report["v4_pool_ids"] == list(DIRECT_V4_IDS)
+    assert report["shadow_only"] is True
+    assert report["direct_quote_validation"]["status"] == "insufficient_evidence"
+    assert report["direct_quote_validation"]["matched_quotes"] == 0
+    assert report["direct_quote_validation"]["median_absolute_error_bps"] is None
+    assert report["direct_quote_validation"]["exact_receipts_by_pool"] == {
+        EKUBO_ETH_RETH_POOL_ID: 1,
+        DIRECT_V4_IDS[0]: 1,
+        DIRECT_V4_IDS[1]: 0,
+    }
 
     # Check Ekubo overlap comparison (tx 1): realized Ekubo cost vs UniV3 spot vs UniV3 QuoterV2
     ov = {r["tx_hash"]: r for r in report["overlap_comparisons"]}
@@ -1187,6 +1345,30 @@ def test_full_mode_end_to_end_overlap_and_quoterv2_impact(tmp_path: Path) -> Non
     # Check block_quote_amounts included multi-burn tx total
     panel_obj = load_burn_panel(panel_path)
     assert block_quote_amounts(panel_obj, 24_000_030) == (10**17, 3 * 10**17, 4 * 10**17)
+
+
+def test_unrelated_pool_near_exchange_rate_never_sets_eth_price(tmp_path: Path) -> None:
+    panel = _rich_panel(tmp_path / "panel")
+    out = tmp_path / "out"
+    node = FakeArchiveNode(
+        out,
+        v4_states={WSTETH_V4_POOL_ID: (True, Q96 * 93 // 100, -1451, 0, 500, True, 10**21)},
+    )
+    report = reconstruct(
+        panel,
+        out,
+        rpc_url=URL,
+        v4_pool_ids=(WSTETH_V4_POOL_ID,),
+        min_interval_ms=0,
+        http_post=node,
+    )
+    assert report["fault"] is None and report["requests_used"] == 8
+    for state in report["block_states"]:
+        assert state["best_univ4_spot_pool"] is None
+        unknown = next(p for p in state["univ4_pools"] if p["pool_id"] == WSTETH_V4_POOL_ID)
+        assert unknown["status"] == "unknown_univ4_pool"
+        assert unknown["effective_cost_wad"] is None
+    assert all(row["univ4_spot_buy_cost_wei"] is None for row in report["burns"])
 
 
 def test_direct_multicall_faults_and_panel_receipt_mismatch(tmp_path: Path) -> None:
@@ -1456,3 +1638,199 @@ def test_cli_offline_full_and_refusals(tmp_path: Path, capsys: pytest.CaptureFix
         http_post=FakeArchiveNode(fault_out, fail={2: (429, b"")}),
     )
     assert code == 1 and (fault_out / REPORT_NAME).is_file()
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "absent_logs",
+        "wrong_filter",
+        "gap",
+        "empty_logs",
+        "duplicate",
+        "removed",
+        "wrong_timestamp",
+        "conflicting_hash",
+        "missing_fee",
+        "wrong_base",
+        "wrong_priority",
+        "request_bool",
+        "response_bool",
+        "missing_receipt",
+        "count",
+        "symlink_parent",
+    ],
+)
+def test_resealed_evidence_must_reproduce_burn_and_fee(tmp_path: Path, defect: str) -> None:
+    burn = _burn_entry(FROM_BLOCK, 1, BOT_V4, 100, 115)
+    receipt = _raw_receipt(
+        FROM_BLOCK,
+        1,
+        BOT_V4,
+        230_000,
+        10**8,
+        [_univ4_log(DIRECT_V4_IDS[0], BOT_V4, -110, 100), _burn_log(BOT_V4, 100, 115)],
+    )
+    panel = _build_panel_on_disk(tmp_path / "real" / "input", [burn], [receipt])
+    doc = json.loads(panel.read_bytes())
+    records = doc["evidence"]
+    if defect in ("absent_logs", "missing_fee"):
+        del records[1 if defect == "absent_logs" else 2]
+        doc["requests_used"] = len(records)
+    elif defect == "count":
+        doc["requests_used"] += 1
+    elif defect == "wrong_priority":
+        doc["receipts"][0]["priority_fee_wei"] = "50000000"
+    elif defect == "missing_receipt":
+        doc["receipts"] = []
+    elif defect == "symlink_parent":
+        (tmp_path / "alias").symlink_to(tmp_path / "real", target_is_directory=True)
+        panel = tmp_path / "alias" / "input" / "panel.json"
+    else:
+        index = 2 if defect == "wrong_base" else (0 if defect.endswith("_bool") else 1)
+        entry = records[index]
+        kind = "request" if defect in ("wrong_filter", "gap", "request_bool") else "response"
+        path = panel.parent / entry[f"{kind}_path"]
+        obj = json.loads(path.read_bytes())
+        if defect.endswith("_bool"):
+            obj["id"] = True
+        elif defect == "wrong_filter":
+            obj["params"][0]["address"] = WETH
+        elif defect == "gap":
+            obj["params"][0]["toBlock"] = hex(TO_BLOCK - 1)
+        elif defect == "empty_logs":
+            obj["result"] = []
+        elif defect == "duplicate":
+            obj["result"].append(obj["result"][0])
+        elif defect == "removed":
+            obj["result"][0]["removed"] = True
+        elif defect == "wrong_timestamp":
+            log = obj["result"][0]
+            log["data"] = log["data"][:-64] + _word(1_700_000_001).hex()
+        elif defect == "conflicting_hash":
+            obj["result"][0]["blockHash"] = _tx(123)
+        elif defect == "wrong_base":
+            obj["result"]["baseFeePerGas"][0] = "0x1"
+        path.write_bytes(json.dumps(obj).encode())
+        entry[f"{kind}_sha256"] = sha256_hex(path.read_bytes())
+    doc["panel_sha256"] = compute_panel_sha256(doc)
+    panel.write_bytes(canonical_json(doc))
+    with pytest.raises(ValueError):
+        reconstruct(panel, tmp_path / "out", offline_receipts_only=True)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("defect", ["head", "height", "tx_slot", "log_slot", "out_of_order", "fee"])
+def test_receipts_share_one_block_identity_and_order(tmp_path: Path, defect: str) -> None:
+    block = TO_BLOCK if defect == "head" else FROM_BLOCK
+    burns, receipts = [], []
+    for i in range(2):
+        tx_index = 0 if defect == "tx_slot" else (1 - i if defect == "out_of_order" else i)
+        position = 2 * i
+        fee = 10**8 + (i if defect == "fee" else 0)
+        burn = _burn_entry(
+            block,
+            i + 1,
+            BOT_V4,
+            100,
+            115,
+            tx_index=tx_index,
+            log_index=position + 1,
+            base_fee=fee,
+        )
+        receipt = _raw_receipt(
+            block,
+            i + 1,
+            BOT_V4,
+            230_000,
+            2 * 10**8,
+            [
+                _univ4_log(
+                    DIRECT_V4_IDS[0],
+                    BOT_V4,
+                    -110,
+                    100,
+                    log_index=(0 if defect == "log_slot" else position),
+                ),
+                _burn_log(BOT_V4, 100, 115, position + 1),
+            ],
+        )
+        for item in (receipt, *receipt["logs"]):
+            item["transactionIndex"] = hex(tx_index)
+            if defect == "height" and i == 1:
+                item["blockHash"] = _tx(block + 1)
+        burns.append(burn)
+        receipts.append(receipt)
+    path = _build_panel_on_disk(tmp_path / "panel", burns, receipts)
+    with pytest.raises(ValueError):
+        load_verified_panel_receipts(path)
+
+
+@pytest.mark.parametrize("defect", ["payment", "reverted", "header_fee", "missing_trace"])
+def test_retained_header_and_traced_cost_agree_with_panel(tmp_path: Path, defect: str) -> None:
+    path = _rich_panel(tmp_path / "panel")
+    doc = json.loads(path.read_bytes())
+    if defect == "payment":
+        doc["trace_probe"]["coinbase_transfer_wei"] = "1"
+    elif defect == "missing_trace":
+        doc["evidence"].pop()
+        doc["requests_used"] -= 1
+    else:
+        entry = doc["evidence"][-1 if defect == "reverted" else -2]
+        source = path.parent / entry["response_path"]
+        response = json.loads(source.read_bytes())
+        if defect == "reverted":
+            response["result"]["error"] = "execution reverted"
+        else:
+            response["result"]["baseFeePerGas"] = "0x1"
+        source.write_bytes(canonical_json(response))
+        entry["response_sha256"] = sha256_hex(source.read_bytes())
+    doc["panel_sha256"] = compute_panel_sha256(doc)
+    path.write_bytes(canonical_json(doc))
+    with pytest.raises(ValueError):
+        load_verified_panel_receipts(path)
+
+
+def test_export_retained_headers_and_head_fallback(tmp_path: Path) -> None:
+    path = _rich_panel(tmp_path / "panel")
+    doc = json.loads(path.read_bytes())
+    headers: dict[int, dict[str, Any]] = {}
+    head_hash = doc["head_block_hash"]
+    payment = json.loads((path.parent / doc["evidence"][-2]["response_path"]).read_bytes())
+    payment_block = int(payment["result"]["number"], 16)
+    fallback = _build_panel_on_disk(tmp_path / "fallback", [doc["burns"][-1]], [])
+    load_verified_panel_receipts(fallback, retained_headers=headers)
+    assert headers == {TO_BLOCK: {"hash": head_hash}}
+    panel, _, _ = load_verified_panel_receipts(path, retained_headers=headers)
+    assert headers == {
+        panel.head_block: {"hash": head_hash, "number": hex(TO_BLOCK)},
+        payment_block: payment["result"],
+    }
+    load_verified_panel_receipts(fallback, retained_headers=headers)
+    assert headers[TO_BLOCK]["number"] == hex(TO_BLOCK)
+
+
+@pytest.mark.parametrize("defect", ["panel_head", "prior_hash", "prior_fee", "truncated"])
+def test_retained_headers_reject_conflicts_without_partial_export(
+    tmp_path: Path, defect: str
+) -> None:
+    path = _rich_panel(tmp_path / "panel")
+    doc = json.loads(path.read_bytes())
+    payment = json.loads((path.parent / doc["evidence"][-2]["response_path"]).read_bytes())
+    payment_block = int(payment["result"]["number"], 16)
+    headers: dict[int, dict[str, Any]] = {}
+    if defect == "panel_head":
+        doc["head_block_hash"] = _tx(101)
+    elif defect == "prior_hash":
+        headers[payment_block] = {"hash": _tx(101)}
+    elif defect == "prior_fee":
+        headers[payment_block] = {**payment["result"], "baseFeePerGas": "0x1"}
+    else:
+        doc["evidence"].pop()
+        doc["requests_used"] -= 1
+    doc["panel_sha256"] = compute_panel_sha256(doc)
+    path.write_bytes(canonical_json(doc))
+    before = repr(headers)
+    with pytest.raises(ValueError):
+        load_verified_panel_receipts(path, retained_headers=headers)
+    assert repr(headers) == before

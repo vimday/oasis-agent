@@ -46,7 +46,12 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"oasis_agent.server" = ["static/*.html", "static/*.css", "static/*.js"]
+"oasis_agent.server" = [
+    "static/*.html",
+    "static/*.css",
+    "static/*.js",
+    "templates/research.base-eth-usdc.example.json",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

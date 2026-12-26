@@ -6,13 +6,14 @@ import json
 import os
 import re
 import signal
-import subprocess
 import tarfile
 import time
 import uuid
 from contextlib import suppress
 from pathlib import Path
+from typing import Never
 
+from oasis_agent import commands
 from oasis_agent.evidence.rpc_validation import strict_json_object
 from oasis_agent.live import base_acceptance_rpc as rpc_scope
 from oasis_agent.live.base_run_limits import MAX_TICKS, authority_ttl, wait_seconds
@@ -117,17 +118,16 @@ class Run:
     def docker(self, name, args, *, payload=None, rpc=False, timeout=30, check=True):
         # No unvalidated Docker output enters the report (provider URLs may be present).
         try:
-            process = subprocess.run(  # nosec B603 B607 - fixed local Docker verbs, no shell
+            process = commands.run(
                 ["docker", *args],
                 env=self.env | (self.rpc if rpc else {}),
                 input=payload,
-                capture_output=True,
                 timeout=timeout,
                 check=False,
             )
-        except (subprocess.TimeoutExpired, Interrupted) as error:
+        except (commands.TimedOut, Interrupted) as error:
             self.calls[name] = {
-                "timed_out": isinstance(error, subprocess.TimeoutExpired),
+                "timed_out": isinstance(error, commands.TimedOut),
                 "interrupted": isinstance(error, Interrupted),
                 "exit_code": None,
             }
@@ -206,7 +206,10 @@ class Run:
             "--memory",
             "512m",
             "--tmpfs",
-            "/tmp:rw,noexec,nosuid,nodev,size=67108864",  # nosec B108 - private tmpfs
+            (
+                f"{worker.PREFLIGHT_ROOT}:rw,noexec,nosuid,nodev,size={MAX_ARCHIVE},"
+                "mode=0700,uid=10001,gid=10001"
+            ),
         ]
         for role in ROLES:
             readonly = (
@@ -460,11 +463,13 @@ class Run:
     def cleanup(self) -> dict:
         stopped, stops = False, dict.fromkeys(ROLES, False)
         final = {}
+        failures: list[str] = []
         if not self.safety_scope_checked:
             return {"verified": False, "services_stopped": False, "stop_present": stops}
         try:
             initial = self.project()
         except Exception:  # noqa: BLE001 - still try each known container and both STOPs
+            failures.append("initial_service_inspection")
             initial = {}
         for role in ROLES:
             row = initial.get(role, {})
@@ -473,8 +478,10 @@ class Run:
                 cid = row["id"]
             if cid is not None and (row.get("id") != cid or row.get("state") not in STOPPED):
                 # One role's stop error cannot prevent the other role or marker recovery.
-                with suppress(Exception):
+                try:
                     self.docker(f"stop_{role}", ["stop", "--timeout", "8", cid], timeout=20)
+                except Exception:  # noqa: BLE001 - continue to restore both STOP markers
+                    failures.append(f"stop_{role}")
         try:
             recovery = self.keyless(
                 "restore", {"attempt_id": self.attempt}, timeout=25, check=False
@@ -486,17 +493,22 @@ class Run:
                 and recovery.returncode == (0 if all(actual.values()) else 3)
             ):
                 stops = actual
+            else:
+                failures.append("invalid_stop_readback")
         except Exception:  # noqa: BLE001 - keep guard if STOP readback is missing
-            pass
+            failures.append("stop_readback")
         try:
             final = self.project()
             stopped = all(row["state"] in STOPPED for row in final.values()) and all(
                 final.get(role, {}).get("id") == cid for role, cid in self.service_ids.items()
             )
-        except Exception:  # noqa: BLE001 - absence of a verified read is not successful cleanup
-            pass
+        except Exception:  # noqa: BLE001 - unverified cleanup must retain the guard
+            failures.append("final_service_inspection")
+            stopped = False
+            final = {}
         return {
             "verified": stopped and all(stops.values()) and not self.keyless_unresolved,
+            "failures": failures,
             "services_stopped": stopped,
             "stop_present": stops,
             "services": final,
@@ -603,7 +615,7 @@ def run(image: str, output: Path, *, ticks: int = 1) -> dict:
     try:
         operation.execute(config_hash, rpc_max_requests, files, report)
         completed = True
-    except (subprocess.TimeoutExpired, TimeoutError, Interrupted) as error:
+    except (commands.TimedOut, TimeoutError, Interrupted) as error:
         report.update(
             result="interrupted" if isinstance(error, Interrupted) else "timed_out",
             failure_stage=operation.stage,
@@ -687,12 +699,16 @@ def main() -> None:
         report = run_operator(args.image, args.out, ticks=args.ticks)
     except Exception:  # noqa: BLE001 - never echo Docker or RPC internals
         parser.exit(3, "Bounded startup refused; preserve any existing run evidence.\n")
+    exit_report(report, args.out)
+
+
+def exit_report(report: dict, output: Path) -> Never:
     print(
         json.dumps(
             {
                 "result": report["result"],
                 "cleanup_verified": report["cleanup"]["verified"],
-                "evidence": str(args.out / "report.json"),
+                "evidence": str(output / "report.json"),
             }
         )
     )

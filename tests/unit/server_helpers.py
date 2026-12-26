@@ -7,10 +7,13 @@ server's canonical-JSON and hash-chain validation passes.
 """
 
 import sqlite3
+from contextlib import closing
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from oasis_agent.models.common import canonical_json, sha256_hex
+from oasis_agent.evidence.store import EvidenceStore
+from oasis_agent.models.common import BlockRef, EvidenceRef, canonical_json, sha256_hex
 from oasis_agent.reporting.lp_readiness import LpGate
 from oasis_agent.server.config import (
     ServerChainConfig,
@@ -23,6 +26,29 @@ ZERO_HASH = "0" * 64
 CHAIN_ID = 4663
 ACCOUNT = "0x" + "45" * 20
 BLOCK_HASH = "0x" + "ab" * 32
+
+
+_RETRIEVED_AT = "2026-09-07T00:00:00+00:00"
+
+
+def _header_payload(seq: int) -> bytes:
+    return canonical_json({"kind": "shadow_header", "chain_id": CHAIN_ID, "block": 100 + seq})
+
+
+def _snapshot(seq: int) -> dict[str, object]:
+    block = BlockRef(CHAIN_ID, 100 + seq, BLOCK_HASH, 1_000 + seq)
+    content_hash = sha256_hex(_header_payload(seq))
+    reference = EvidenceRef(
+        "shadow_header",
+        content_hash,
+        block,
+        "rpc-a",
+        _RETRIEVED_AT,
+        sha256_hex(canonical_json({"block": block.number})),
+        content_hash,
+        sha256_hex(canonical_json({"kind": "shadow_header"})),
+    )
+    return {"block": asdict(block), "observed_at": 2_000 + seq, "evidence": asdict(reference)}
 
 
 def build_shadow_db(path: Path, *, health_count: int = 1, decision_count: int = 1) -> Path:
@@ -44,14 +70,7 @@ def build_shadow_db(path: Path, *, health_count: int = 1, decision_count: int = 
             "schema": "oasis.shadow-health.v1",
             "seq": seq,
             "previous": previous,
-            "block": {
-                "chain_id": CHAIN_ID,
-                "number": 100 + seq,
-                "block_hash": BLOCK_HASH,
-                "timestamp": 1_000 + seq,
-            },
-            "observed_at": 2_000 + seq,
-            "evidence": None,
+            **_snapshot(seq),
             "decision": "HOLD",
             "reasons": [],
             "execution_eligible": False,
@@ -68,19 +87,12 @@ def build_shadow_db(path: Path, *, health_count: int = 1, decision_count: int = 
             "schema": "oasis.shadow-lp-decision.v1",
             "seq": seq,
             "previous": previous,
-            "block": {
-                "chain_id": CHAIN_ID,
-                "number": 100 + seq,
-                "block_hash": BLOCK_HASH,
-                "timestamp": 1_000 + seq,
-            },
-            "observed_at": 2_000 + seq,
-            "evidence": None,
+            **_snapshot(seq),
             "health": "HOLD",
             "decision": "hold",
             "execution_eligible": False,
             "strategy_qualification": "unresolved",
-            "health_digest": health_digests[-1],
+            "health_digest": health_digests[seq - 1],
         }
         payload = canonical_json(record)
         digest = sha256_hex(payload)
@@ -92,58 +104,18 @@ def build_shadow_db(path: Path, *, health_count: int = 1, decision_count: int = 
 
 
 def build_evidence_db(path: Path, *, rows: int = 1) -> Path:
-    db = sqlite3.connect(path)
-    db.execute("DROP TABLE IF EXISTS evidence")
-    db.execute(
-        """
-        CREATE TABLE evidence (
-            evidence_key TEXT PRIMARY KEY,
-            content_hash TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            payload BLOB NOT NULL,
-            chain_id INTEGER,
-            block_number INTEGER,
-            block_hash TEXT,
-            source TEXT NOT NULL,
-            retrieved_at TEXT NOT NULL,
-            request_hash TEXT NOT NULL,
-            raw_response_hash TEXT NOT NULL,
-            interpretation_hash TEXT NOT NULL,
-            request_payload BLOB,
-            raw_response_payload BLOB,
-            interpretation_payload BLOB,
-            schema_version INTEGER NOT NULL
-        )
-        """
-    )
-    for index in range(1, rows + 1):
-        payload = canonical_json(
-            {"kind": "shadow_header", "chain_id": CHAIN_ID, "block": 100 + index}
-        )
-        content_hash = sha256_hex(payload)
-        db.execute(
-            "INSERT INTO evidence (evidence_key, content_hash, kind, payload, chain_id, "
-            "block_number, block_hash, source, retrieved_at, request_hash, "
-            "raw_response_hash, interpretation_hash, request_payload, "
-            "raw_response_payload, interpretation_payload, schema_version) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 1)",
-            (
-                f"evidence-{index}",
-                content_hash,
+    # Exercise the real identity, envelopes and byte hashes used by the read model.
+    with closing(EvidenceStore(path)) as store:
+        for index in range(1, rows + 1):
+            store.put(
                 "shadow_header",
-                payload,
-                CHAIN_ID,
-                100 + index,
-                BLOCK_HASH,
+                _header_payload(index),
+                BlockRef(CHAIN_ID, 100 + index, BLOCK_HASH),
                 "rpc-a",
-                "2026-09-07T00:00:00+00:00",
-                "1" * 64,
-                "2" * 64,
-                "3" * 64,
-            ),
-        )
-    db.commit()
-    db.close()
+                request={"block": 100 + index},
+                interpretation={"kind": "shadow_header"},
+                retrieved_at=_RETRIEVED_AT,
+            )
     return path
 
 

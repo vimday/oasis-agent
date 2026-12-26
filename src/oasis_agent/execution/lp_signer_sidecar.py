@@ -572,7 +572,7 @@ class LpSignerSidecar:
             except Exception:  # noqa: BLE001 - trusted service failure denies; never echo its error
                 reasons.append("independent account risk admission failed")
 
-        if reasons:
+        if reasons or provider is None:
             decision = LpSidecarDecision("denied", tuple(dict.fromkeys(reasons)), request_hash)
             self.journal.append(
                 request_hash=request_hash,
@@ -584,10 +584,6 @@ class LpSignerSidecar:
                 account_nonce=signing.account_nonce,
             )
             return decision
-
-        # A missing provider always appends a reason above and returns, so the
-        # narrowed assertion below is a documented invariant, not a fallback path.
-        assert provider is not None
 
         try:
             self.journal.reserve_nonce(signing.account_nonce, request_hash)

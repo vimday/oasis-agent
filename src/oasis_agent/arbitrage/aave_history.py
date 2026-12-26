@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import asdict, dataclass
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Final, Literal, Self
 
 from pydantic import Field, model_validator
 
@@ -22,6 +22,15 @@ SIGNATURES = {
     "reserve_update": "ReserveDataUpdated(address,uint256,uint256,uint256,uint256,uint256)",
 }
 TOPICS = {topic(sig): name for name, sig in SIGNATURES.items()}
+# Decoding selected events cannot establish any of these account-level claims.
+_UNPROVEN_BY_RECEIPTS: Final = (
+    "protocol_implementation_verified",
+    "complete_lending_history",
+    "token_transfers_reconciled",
+    "native_cashflows_reconciled",
+    "initial_and_final_debt_verified",
+    "independent_providers_verified",
+)
 
 
 class AaveHistoryPlan(Frozen):
@@ -209,12 +218,7 @@ def summarize(plan: AaveHistoryPlan, receipts: tuple[ObservedReceipt, ...]) -> d
             for reserve, flows in sorted(totals.items())
         ],
         "coverage": "selected_receipts_only",
-        "protocol_implementation_verified": False,
-        "complete_lending_history": False,
-        "token_transfers_reconciled": False,
-        "native_cashflows_reconciled": False,
-        "initial_and_final_debt_verified": False,
-        "independent_providers_verified": False,
+        **dict.fromkeys(_UNPROVEN_BY_RECEIPTS, False),
         "execution_eligible": False,
         "net_profit": None,
     }

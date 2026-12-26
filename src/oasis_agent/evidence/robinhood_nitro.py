@@ -411,6 +411,12 @@ class NitroHintJournal:
     def _cursor(self) -> sqlite3.Row | None:
         return cast("sqlite3.Row | None", self._db.execute("SELECT * FROM nitro_cursor").fetchone())
 
+    def _active_cursor(self) -> sqlite3.Row:
+        cursor = self._cursor()
+        if cursor is None:
+            raise ValueError("persisted nitro cursor missing during ingestion")
+        return cursor
+
     def _ingest(
         self,
         replays: tuple[FeedReplay, ...],
@@ -434,8 +440,7 @@ class NitroHintJournal:
         counts = dict.fromkeys(("added", "duplicates", "before_start", "conflicts"), 0)
         for replay in replays:
             for message in replay.messages:
-                cursor = self._cursor()
-                assert cursor is not None
+                cursor = self._active_cursor()
                 if cursor["halt"] is not None:
                     break
                 if message.sequence < start:
@@ -443,14 +448,12 @@ class NitroHintJournal:
                     continue
                 counts[self._add_message(message, replay)] += 1
         for anchor in anchors:
-            cursor = self._cursor()
-            assert cursor is not None
+            cursor = self._active_cursor()
             if cursor["halt"] is not None:
                 break
             if anchor.sequence >= start and self._add_anchor(anchor):
                 counts["conflicts"] += 1
-        cursor = self._cursor()
-        assert cursor is not None
+        cursor = self._active_cursor()
         expected = cast(int, cursor["next_seq"])
         halt = cursor["halt"]
         if halt is None:

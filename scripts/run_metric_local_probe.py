@@ -5,13 +5,13 @@ import hashlib
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
+from oasis_agent import commands
 from oasis_agent.arbitrage import metric_local, metric_probe, metric_probe_build
 from oasis_agent.arbitrage.cycle_evidence import read_bounded
 from oasis_agent.evidence.rpc_validation import strict_digest, strict_integer, strict_json_object
@@ -96,7 +96,9 @@ class Journal:
         return response(bytes(body), identity)
 
 
-def inputs(directory: Path) -> tuple[metric_probe.Plan, metric_local.Image, bytes]:
+def inputs(
+    directory: Path, *, offline_replay: bool = False
+) -> tuple[metric_probe.Plan, metric_local.Image, bytes]:
     plan_raw = read_bounded(directory / "plan.json", 32 * 1024)
     image_raw = read_bounded(directory / "image.json", 4 * 1024 * 1024)
     strict_json_object(plan_raw)
@@ -105,7 +107,9 @@ def inputs(directory: Path) -> tuple[metric_probe.Plan, metric_local.Image, byte
     image = metric_local.Image.model_validate_json(image_raw)
     image.validate_plan(plan)
     runtime = metric_probe_build.materialize(
-        plan, read_bounded(directory / "artifact.json", 4 * 1024 * 1024)
+        plan,
+        read_bounded(directory / "artifact.json", 4 * 1024 * 1024),
+        offline_replay=offline_replay,
     )
     return plan, image, runtime
 
@@ -177,8 +181,10 @@ def run(plan_path: Path, image_path: Path, artifact_path: Path, directory: Path)
         ]
         env = {k: os.environ[k] for k in ("PATH", "TMPDIR", "LANG") if k in os.environ}
         deadline = time.monotonic() + 60
-        child = subprocess.Popen(
-            command, cwd=temp, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        child = commands.Child(
+            command,
+            cwd=temp,
+            env=env,
         )
         try:
             child_raw = canonical_json(
@@ -208,7 +214,7 @@ def run(plan_path: Path, image_path: Path, artifact_path: Path, directory: Path)
             child.terminate()
             try:
                 child_exit = child.wait(timeout=3)
-            except subprocess.TimeoutExpired:
+            except commands.TimedOut:
                 child.kill()
                 child_exit = child.wait(timeout=3)
                 reason = "local_child_required_kill"
@@ -329,7 +335,7 @@ def replay(directory: Path) -> dict[str, Any]:
     for name in ("plan.json", "image.json", "artifact.json"):
         if sha256_hex(read_bounded(directory / name, 4 * 1024 * 1024)) != record["inputs"][name]:
             raise ValueError("local_input_hash_changed")
-    plan, image, runtime = inputs(directory)
+    plan, image, runtime = inputs(directory, offline_replay=True)
     genesis = read_bounded(directory / "genesis.json", 4 * 1024 * 1024)
     if (
         genesis != canonical_json(image.genesis(plan))
@@ -393,13 +399,13 @@ def implementation() -> dict[str, str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    execute = commands.add_parser("run")
+    subcommands = parser.add_subparsers(dest="command", required=True)
+    execute = subcommands.add_parser("run")
     execute.add_argument("--plan", type=Path, required=True)
     execute.add_argument("--image", type=Path, required=True)
     execute.add_argument("--artifact", type=Path, required=True)
     execute.add_argument("--out", type=Path, required=True)
-    offline = commands.add_parser("replay")
+    offline = subcommands.add_parser("replay")
     offline.add_argument("--capture", type=Path, required=True)
     offline.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -416,7 +422,7 @@ def main() -> int:
             ok = result["outcome"]["status"] == "local_probe_observed"
         print("Local synthetic probe observed" if ok else "Local synthetic probe refused")
         return 0 if ok else 3
-    except ValueError, TypeError, KeyError, OSError, EOFError, subprocess.SubprocessError:
+    except ValueError, TypeError, KeyError, OSError, EOFError:
         print("Local probe refused; retain failed directory, no automatic retry", file=sys.stderr)
         return 2
 

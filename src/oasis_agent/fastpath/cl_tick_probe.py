@@ -141,7 +141,7 @@ DEFAULT_INITIAL_ANCHOR_TICKS: Final[Mapping[str, int]] = MappingProxyType(
     }
 )
 
-_CANONICAL_VENUES: Final[tuple[tuple[str, str, str, str | None, int], ...]] = (
+CANONICAL_RETH_VENUES: Final[tuple[tuple[str, str, str, str | None, int], ...]] = (
     ("univ3_100", "univ3", UNIV3_100_ADDRESS, None, DEFAULT_VENUE_TICK_SPACINGS["univ3_100"]),
     ("univ3_500", "univ3", UNIV3_500_ADDRESS, None, DEFAULT_VENUE_TICK_SPACINGS["univ3_500"]),
     (
@@ -541,7 +541,7 @@ def build_adjacent_tick_probe_plan(
     subcalls: list[tuple[str, bool, bytes]] = []
     venue_specs: list[VenueTickProbeSpec] = []
 
-    for venue, protocol, target, pool_id, tick_spacing in _CANONICAL_VENUES:
+    for venue, protocol, target, pool_id, tick_spacing in CANONICAL_RETH_VENUES:
         orientation = v4_orientation if protocol == "univ4" else DEFAULT_VENUE_ORIENTATIONS[venue]
         min_tick, max_tick = (
             (EKUBO_MIN_TICK, EKUBO_MAX_TICK)
@@ -578,14 +578,14 @@ def build_adjacent_tick_probe_plan(
             subcalls.extend(
                 (target, True, encode_univ3_ticks_calldata(tick)) for tick in probed_ticks
             )
+        elif pool_id is None:
+            raise ValueError(f"{venue} tick probes require a pool ID")
         elif protocol == "univ4":
-            assert pool_id is not None
             subcalls.extend(
                 (target, True, encode_univ4_get_tick_liquidity_calldata(pool_id, tick))
                 for tick in probed_ticks
             )
         else:
-            assert pool_id is not None
             if probed_ticks:
                 slots = [compute_ekubo_tick_info_slot(pool_id, tick) for tick in probed_ticks]
                 subcalls.append((target, True, encode_ekubo_multi_sload_calldata(slots)))
@@ -762,6 +762,7 @@ def decode_adjacent_tick_probe_results(
 
 
 __all__ = [
+    "CANONICAL_RETH_VENUES",
     "DEFAULT_ADJACENT_TICK_STEPS",
     "DEFAULT_INITIAL_ANCHOR_TICKS",
     "EKUBO_CORE",

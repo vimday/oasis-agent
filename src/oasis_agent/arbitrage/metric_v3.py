@@ -205,11 +205,9 @@ def _point(
     cost = sum(n for n in values if n is not None)
     if None in values:
         reasons.append("incremental_cost_unknown")
-    if None in (start.capital_raw, start.commitments_raw, start.reserve_raw):
+    if start.capital_raw is None or start.commitments_raw is None or start.reserve_raw is None:
         reasons.append("funding_or_reservations_unknown")
     else:
-        assert start.capital_raw is not None and start.commitments_raw is not None
-        assert start.reserve_raw is not None
         # Reserve is additional untouched inventory; every candidate is an alternative.
         if size + cost + start.commitments_raw + start.reserve_raw > start.capital_raw:
             reasons.append("insufficient_uncommitted_inventory")
@@ -258,7 +256,8 @@ def evaluate(plan: CrossVenuePlan, records: tuple[Export, ...]) -> dict[str, Any
         {next(iter(v)) for v in endpoints.values()}
     ) != len(endpoints):
         raise ValueError("source_aliases_must_have_distinct_endpoints")
-    assert plan.window.cutoff_utc is not None
+    if plan.window.cutoff_utc is None:
+        raise ValueError("explicit_block_hash_and_cutoff_required")
     cutoff = utc(plan.window.cutoff_utc)
     reads = Reads(records, plan.sources, plan.max_queries, cutoff)
     blocked = None

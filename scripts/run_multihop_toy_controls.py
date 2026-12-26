@@ -5,7 +5,6 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, replace
 
-CAPITAL_TOKEN = "A"
 FEE_BPS = 30
 COST_PER_SWAP = 3
 
@@ -107,6 +106,8 @@ RING_POOLS = (
     Pool("FA", "F", "A", 20_000, 30_000),
     Pool("AB-parallel", "A", "B", 20_000, 20_000),
 )
+# Both controls settle to the asset entering the first ring pool.
+CAPITAL_TOKEN = RING_POOLS[0].token0
 RING_MAX_INPUT = 1_200
 
 
@@ -165,11 +166,11 @@ def ring_control(hop_cap: int) -> dict[str, object]:
 
 
 MERGE_POOLS = (
-    Pool("AB", "A", "B", 4_000, 4_400),
+    Pool("AB", CAPITAL_TOKEN, "B", 4_000, 4_400),
     Pool("BM", "B", "M", 4_000, 4_400),
-    Pool("AC", "A", "C", 4_200, 4_550),
+    Pool("AC", CAPITAL_TOKEN, "C", 4_200, 4_550),
     Pool("CM", "C", "M", 4_100, 4_500),
-    Pool("MA-shared", "M", "A", 15_000, 18_500),
+    Pool("MA-shared", "M", CAPITAL_TOKEN, 15_000, 18_500),
 )
 MERGE_INPUT = 600
 EXIT = Step("MA-shared", "M")
@@ -177,9 +178,9 @@ EXIT = Step("MA-shared", "M")
 
 def branch_steps(left: int, right: int) -> Iterator[tuple[Step, ...]]:
     if left:
-        yield Step("AB", "A", left), Step("BM", "B")
+        yield Step("AB", CAPITAL_TOKEN, left), Step("BM", "B")
     if right:
-        yield Step("AC", "A", right), Step("CM", "C")
+        yield Step("AC", CAPITAL_TOKEN, right), Step("CM", "C")
 
 
 def merge_control() -> dict[str, object]:
@@ -238,7 +239,7 @@ def report() -> dict[str, object]:
         "evidence_kind": "synthetic_offline",
         "execution_eligible": False,
         "release_permitted": False,
-        "currency": "A",
+        "currency": CAPITAL_TOKEN,
         "all_assets_decimals": 6,
         "unit": "integer asset base unit",
         "fee_bps_per_swap": FEE_BPS,

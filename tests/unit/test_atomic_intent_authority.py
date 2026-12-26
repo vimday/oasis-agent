@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from eth_abi.abi import encode
+from eth_abi.abi import decode, encode
 from eth_account import Account
 from eth_hash.auto import keccak
 
@@ -48,6 +48,7 @@ from oasis_agent.risk.revert_budget import (
     RollingRevertBudgetPolicy,
     RollingRevertBudgetTracker,
 )
+from tests.unit.vault_reactor_fixture import mock_reactor_call
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXECUTOR_REL_ARTIFACT = Path("contracts/out/OasisAtomicExecutor.sol/OasisAtomicExecutor.json")
@@ -216,7 +217,7 @@ def _sample_vault_calldata(
         (step_router, step_pool, TOKEN_A, TOKEN_B, 50_000_000, 49_000_000, step_calldata),
     ]
     plan = (reactor, profit_token, min_net_profit, precheck, steps)
-    reactor_calldata = reactor_selector + encode(["bytes", "bytes"], [b"order", b"callback"])
+    reactor_calldata = mock_reactor_call(reactor_selector, reactor, profit_token, NOW_S + 12, steps)
     return EXECUTE_REACTOR_FILL_SELECTOR + encode(
         list(EXECUTE_REACTOR_FILL_PARAM_TYPES), [plan, reactor_calldata]
     )
@@ -350,6 +351,12 @@ def _sample_receipt(
 
 
 def test_compiled_intent_vault_and_executor_abi_match_selectors_and_topics() -> None:
+    reactor = _load_compiled_abi_or_build(VAULT_REL_ARTIFACT.with_name("IReactor.json"))
+    batch_id = EXECUTE_BATCH_WITH_CALLBACK_SELECTOR.hex()
+    assert reactor["methodIdentifiers"] == {
+        "executeWithCallback((bytes,bytes),bytes)": EXECUTE_WITH_CALLBACK_SELECTOR.hex(),
+        "executeBatchWithCallback((bytes,bytes)[],bytes)": batch_id,
+    }
     vault_artifact = _load_compiled_abi_or_build(VAULT_REL_ARTIFACT)
     vault_abi = vault_artifact["abi"]
     vault_ids: dict[str, str] = vault_artifact["methodIdentifiers"]
@@ -435,6 +442,50 @@ def test_admit_happy_paths_for_atomic_executor_and_intent_vault() -> None:
 
     with pytest.raises(FrozenInstanceError):
         vault_decision.admitted = False  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    "selector", [EXECUTE_WITH_CALLBACK_SELECTOR, EXECUTE_BATCH_WITH_CALLBACK_SELECTOR]
+)
+def test_reactor_arguments_must_be_canonical_and_bound_to_plan(selector: bytes) -> None:
+    account = "0x" + "42" * 20
+    policy = _make_policy(operator_account=account)
+    canonical = _sample_vault_calldata(reactor_selector=selector)
+    plan, inner = decode(EXECUTE_REACTOR_FILL_PARAM_TYPES, canonical[4:])
+    is_batch = selector == EXECUTE_BATCH_WITH_CALLBACK_SELECTOR
+    arg_types = ["(bytes,bytes)[]" if is_batch else "(bytes,bytes)", "bytes"]
+    orders, callback = decode(arg_types, inner[4:])
+    assert callback == encode(
+        ["(address,address,address,address,uint256,uint256,bytes)[]"], [plan[-1]]
+    )
+
+    cases = [
+        (selector, "malformed_reactor_calldata"),
+        (
+            selector + encode(["bytes", "bytes"], [b"order", b"callback"]),
+            "malformed_reactor_calldata",
+        ),
+        (inner + b"\x00", "noncanonical_reactor_calldata"),
+        (selector + encode(arg_types, [orders, callback + b"\x00"]), "reactor_callback_mismatch"),
+    ]
+    if is_batch:
+        cases.append((selector + encode(arg_types, [[], callback]), "empty_reactor_batch"))
+    for call, expected in cases:
+        # The outer vault call remains canonical and the two synthetic simulations both pass.
+        calldata = EXECUTE_REACTOR_FILL_SELECTOR + encode(
+            EXECUTE_REACTOR_FILL_PARAM_TYPES, [plan, call]
+        )
+        decision = admit_atomic_or_intent_proposal(
+            policy=policy,
+            proposal=_sample_vault_proposal(account=account, calldata=calldata),
+            simulation=_sample_simulation(),
+            now_s=NOW_S,
+            daily_loss_usd_micros=0,
+            cumulative_loss_usd_micros=0,
+            revert_budget_status=RevertBudgetStatus.ACTIVE,
+        )
+        assert decision.reasons == (expected,)
+        assert not decision.admitted and not decision.execution_eligible
 
 
 def test_loopback_anvil_rehearsal_flag_and_release_gate_enforcement() -> None:
@@ -1275,7 +1326,9 @@ def test_empty_steps_vault_fill_and_legacy_or_access_list_tx_rejection() -> None
         (POOL_V3, UINT160_SQRT_1 - 10, UINT160_SQRT_1 + 10),
         empty_steps,
     )
-    reactor_cd = EXECUTE_WITH_CALLBACK_SELECTOR + encode(["bytes", "bytes"], [b"order", b"cb"])
+    reactor_cd = mock_reactor_call(
+        EXECUTE_WITH_CALLBACK_SELECTOR, REACTOR, TOKEN_A, NOW_S + 10, empty_steps
+    )
     vault_cd = EXECUTE_REACTOR_FILL_SELECTOR + encode(
         list(EXECUTE_REACTOR_FILL_PARAM_TYPES), [plan, reactor_cd]
     )

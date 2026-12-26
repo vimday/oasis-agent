@@ -9,7 +9,6 @@ import argparse
 import json
 import shutil
 import socket
-import subprocess
 import tempfile
 import time
 from contextlib import closing
@@ -21,6 +20,7 @@ from eth_abi.abi import encode
 from eth_account import Account
 from eth_hash.auto import keccak
 
+from oasis_agent import commands
 from oasis_agent.evidence.rpc_capture import BoundedExchangeRecorder
 from oasis_agent.evidence.store import EvidenceStore
 from oasis_agent.live.action_cash import reconcile_action
@@ -208,7 +208,8 @@ def exercise(url: str, directory: Path) -> dict[str, Any]:
                     sessions=sessions,
                 )
             end = proof.evidence[0].block
-            assert end is not None
+            if end is None:
+                raise ValueError("live fork action requires the ending evidence block")
             if kind == "mint":
                 nft = [
                     log
@@ -227,7 +228,8 @@ def exercise(url: str, directory: Path) -> dict[str, Any]:
                     block.timestamp,
                 )
             if kind in {"mint", "burn"}:
-                assert position is not None
+                if position is None:
+                    raise ValueError("live fork action requires a position")
                 collect_position_outcome(
                     store,
                     c,
@@ -350,7 +352,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="oasis-fork-") as temp:
         directory = Path(temp)
         with (directory / "anvil.log").open("w") as log:
-            process = subprocess.Popen(
+            process = commands.Child(
                 [
                     "anvil",
                     "--host",
@@ -368,7 +370,7 @@ def main() -> None:
                     "--silent",
                 ],
                 stdout=log,
-                stderr=log,
+                merge_errors=True,
             )
             try:
                 url = f"http://127.0.0.1:{port}"
@@ -386,8 +388,7 @@ def main() -> None:
                     )
                 args.out.write_text(json.dumps(report, indent=2) + "\n")
             finally:
-                process.terminate()
-                process.wait(timeout=10)
+                process.close()
 
 
 if __name__ == "__main__":

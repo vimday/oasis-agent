@@ -6,16 +6,18 @@ import { PoolManager } from "@uniswap/v4-core/src/PoolManager.sol";
 import { IHooks } from "@uniswap/v4-core/src/interfaces/IHooks.sol";
 import { IPoolManager } from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import { IUnlockCallback } from "@uniswap/v4-core/src/interfaces/callback/IUnlockCallback.sol";
+import { StateLibrary } from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 import { TickMath } from "@uniswap/v4-core/src/libraries/TickMath.sol";
+import { TransientStateLibrary } from "@uniswap/v4-core/src/libraries/TransientStateLibrary.sol";
 import { BalanceDelta } from "@uniswap/v4-core/src/types/BalanceDelta.sol";
 import { Currency } from "@uniswap/v4-core/src/types/Currency.sol";
 import { PoolKey } from "@uniswap/v4-core/src/types/PoolKey.sol";
 import { ModifyLiquidityParams } from "@uniswap/v4-core/src/types/PoolOperation.sol";
 
+import { IUniswapV3SwapCallback } from "../src/interfaces/IUniswapV3SwapCallback.sol";
 import {
     IEkuboCore,
     IUniswapV3Pool,
-    IUniswapV3SwapCallback,
     IWETH9,
     OasisAtomicRethBurnExecutor
 } from "../src/OasisAtomicRethBurnExecutor.sol";
@@ -2140,6 +2142,74 @@ contract OasisAtomicRethBurnExecutorTest is Test {
         vm.prank(operator);
         executor.executeAtomicBurnEkuboUniV4Split(params);
         vm.coinbase(coinbase);
+    }
+
+    function test_splitSettlement_ekuboPaymentFailedRollsBackBothLegs() public {
+        // Reject only the native repayment after the inner v4 unlock has settled.
+        vm.mockCallRevert(address(ekuboCore), 1 ether, "", "");
+        _assertSplitSettlementRollback(
+            abi.encodeWithSelector(OasisAtomicRethBurnExecutor.EkuboPaymentFailed.selector)
+        );
+    }
+
+    function test_splitSettlement_unexpectedSettlementAmountRollsBackBothLegs() public {
+        uint256 reported = 1.5 ether - 1 wei;
+        vm.mockCall(
+            address(v4Manager),
+            1.5 ether,
+            abi.encodeCall(IPoolManager.settle, ()),
+            abi.encode(reported)
+        );
+        _assertSplitSettlementRollback(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.UnexpectedSettlementAmount.selector, reported, 1.5 ether
+            )
+        );
+    }
+
+    function _assertSplitSettlementRollback(bytes memory expectedError) private {
+        address[] memory minipools = new address[](1);
+        minipools[0] = address(mp1);
+        OasisAtomicRethBurnExecutor.EkuboUniV4SplitParams memory params =
+            _splitParams(1 ether, -1.5 ether, _DEFAULT_BRIBE_WEI, minipools);
+        vm.deal(address(executor), 5 ether);
+        uint256 supplyBefore = reth.totalSupply();
+        uint256 coinbaseBefore = coinbase.balance;
+        uint256 managerEthBefore = address(v4Manager).balance;
+        uint256 managerRethBefore = reth.balanceOf(address(v4Manager));
+        (uint160 priceBefore,,,) = StateLibrary.getSlot0(v4Manager, v4PoolKey.toId());
+
+        vm.expectRevert(expectedError);
+        vm.prank(operator);
+        executor.executeAtomicBurnEkuboUniV4Split(params);
+        vm.clearMockedCalls();
+
+        // A late settlement failure must unwind the reward distribution, swaps and burn.
+        assertEq(address(executor).balance, 5 ether);
+        assertEq(reth.balanceOf(address(executor)), 0);
+        assertEq(coinbase.balance, coinbaseBefore);
+        assertEq(address(mp1).balance, 5 ether);
+        assertEq(mp1.rewardBalance(), 0.01 ether);
+        assertEq(address(reth).balance, 100 ether);
+        assertEq(reth.totalSupply(), supplyBefore);
+        assertEq(address(ekuboCore).balance, 0);
+        assertEq(reth.balanceOf(address(ekuboCore)), 100 ether);
+        assertEq(ekuboCore.lockCallCount(), 0);
+        assertEq(address(v4Manager).balance, managerEthBefore);
+        assertEq(reth.balanceOf(address(v4Manager)), managerRethBefore);
+        (uint160 priceAfter,,,) = StateLibrary.getSlot0(v4Manager, v4PoolKey.toId());
+        assertEq(priceAfter, priceBefore);
+        assertFalse(TransientStateLibrary.isUnlocked(v4Manager));
+        assertEq(TransientStateLibrary.getNonzeroDeltaCount(v4Manager), 0);
+
+        // Reuse the same contracts in this transaction to expose any stale callback or lock.
+        vm.prank(operator);
+        (, uint256 owed,, uint256 profit) = executor.executeAtomicBurnEkuboUniV4Split(params);
+        assertEq(owed, 2.5 ether);
+        assertEq(address(ekuboCore).balance, 1 ether);
+        assertEq(address(v4Manager).balance, managerEthBefore + 1.5 ether);
+        assertEq(address(executor).balance, 5 ether + profit);
+        assertEq(coinbase.balance, coinbaseBefore + _DEFAULT_BRIBE_WEI);
     }
 
     function test_executeAtomicBurnEkuboUniV4Split_adversarialCallbacksAndOutOfOrderSpoofing()

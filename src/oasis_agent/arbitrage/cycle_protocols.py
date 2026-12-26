@@ -170,7 +170,8 @@ class Reserves:
 def reserves(reads: Reads, pool: Pool) -> Reserves:
     raw, refs = call(reads, pool.address, calldata("getReserves()"))
     reserve0, reserve1, last_update = abi(("uint256", "uint256", "uint256"), raw)
-    assert reads.block is not None and reads.block.timestamp is not None
+    if reads.block is None or reads.block.timestamp is None:
+        raise Unavailable("block_timestamp_missing")
     if not reserve0 or not reserve1 or last_update > reads.block.timestamp:
         raise Unavailable("invalid_solidly_reserves")
     return Reserves(reserve0, reserve1, last_update, refs)
@@ -189,8 +190,9 @@ def quote_request(
             raise Unavailable("solidly_reserves_unavailable")
         target = pool.address
         data = calldata("getAmountOut(uint256,address)", ("uint256", "address"), (amount, token_in))
+    elif pool.quoter is None:
+        raise Unavailable("quoter_missing")
     elif pool.protocol == "v3":
-        assert pool.quoter is not None
         target = pool.quoter
         token_out = pool.token1 if token_in == pool.token0 else pool.token0
         types = ("(address,address,uint256,uint24,uint160)",)
@@ -202,7 +204,6 @@ def quote_request(
     else:
         if amount >= INT128:
             raise Unavailable("v4_amount_outside_signed_range")
-        assert pool.quoter is not None
         target = pool.quoter
         direction = (
             QuoteDirection.ZERO_FOR_ONE if token_in == pool.token0 else QuoteDirection.ONE_FOR_ZERO
@@ -226,7 +227,8 @@ def quote_result(
             raise Unavailable("v3_partial_fill_possible")
         ceiling = 1 << 255
     else:
-        assert state is not None
+        if state is None:
+            raise Unavailable("solidly_reserves_unavailable")
         output = abi(("uint256",), raw)[0]
         gas = None
         ceiling = state.reserve1 if token_in == pool.token0 else state.reserve0

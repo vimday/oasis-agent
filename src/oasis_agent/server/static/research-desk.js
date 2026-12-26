@@ -1,4 +1,5 @@
 import { $, apiGet, esc, fmtInt, renderStats, renderTable, short } from "./core.js";
+import { reconcileDeskDetail } from "./tables.js";
 
 // Read-only Research Desk view (/api/v1/research/desk).
 // Re-displays backend-verified hash chains and package verdicts; never implies
@@ -49,6 +50,7 @@ export function deskFailureMessage(error) {
 }
 
 function clearDeskViews(emptyText) {
+  reconcileDeskDetail([]);
   renderStats("research-desk-stats", []);
   $("research-desk-gate").textContent = emptyText;
   $("research-desk-conflicts").textContent = "";
@@ -62,7 +64,7 @@ export async function loadResearchDesk() {
   const request = ++deskGeneration;
   $("research-desk-status").textContent = "正在读取并重算研究台哈希链与评审包…";
   try {
-    const data = await apiGet("/api/v1/research/desk");
+    const data = await apiGet("/api/v1/research/desk", {fresh: true, quiet: true});
     if (request !== deskGeneration) return;
     if (!data || data.schema !== DESK_SCHEMA || data.execution_eligible !== false) {
       throw new Error("unexpected desk payload or authority");
@@ -73,14 +75,21 @@ export async function loadResearchDesk() {
       return;
     }
 
+    const integrityInfo = own(INTEGRITY_LABEL, data.integrity);
+    const packages = data.packages;
+    if (data.configured !== true || !integrityInfo || data.integrity === "unconfigured" ||
+        typeof data.snapshot_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(data.snapshot_sha256) ||
+        !Array.isArray(packages) || new Set(packages.map(pkg => pkg.package_id)).size !== packages.length ||
+        packages.some(pkg => typeof pkg.package_id !== "string" || !own(PKG_STATUS, pkg.status))) {
+      throw new Error("invalid research desk snapshot");
+    }
+    reconcileDeskDetail(packages);
     const ledger = data.trial_ledger || {};
     const registry = data.plan_registry || {};
     const pkgSummary = data.packages_summary || {};
     const conflicts = Array.isArray(data.cross_check_conflicts) ? data.cross_check_conflicts : [];
-    const packages = Array.isArray(data.packages) ? data.packages : [];
     const entries = Array.isArray(ledger.entries) ? ledger.entries : [];
 
-    const integrityInfo = own(INTEGRITY_LABEL, data.integrity) || [String(data.integrity || "未知"), "b-gray"];
     $("research-desk-status").textContent =
       `${integrityInfo[0]} · 快照 ${short(data.snapshot_sha256 || "–", 16)}` +
       ` · 独立性 ${data.independence || "–"} · 时间证明 ${data.independent_time_proof || "–"}` +
@@ -139,9 +148,9 @@ export async function loadResearchDesk() {
           : `缺口 ${fmtInt(pkg.gaps_count)} / 未决 ${fmtInt(pkg.unresolved_count)}`;
         const bindLabel = own(BINDING_STATUS, pkg.binding_status) || String(pkg.binding_status || "–");
         const trialTag = pkg.ledger_trial_id || pkg.registry_trial_id || "–";
-        const detailBtn = pkg.status === "refused" && !pkg.package_sha256
+        const detailBtn = !pkg.package_sha256
           ? `<span class="muted">不可用</span>`
-          : `<button type="button" class="action" data-action="research-package-detail" data-package-id="${esc(pkg.package_id)}">查看原文</button>`;
+          : `<button type="button" class="action" data-action="research-package-detail" data-package-id="${esc(pkg.package_id)}" data-digest="${esc(pkg.package_sha256)}">查看原文</button>`;
         return [
           `<code>${esc(pkg.package_id)}</code>`,
           statusBadge(PKG_STATUS, pkg.status) + reasons,

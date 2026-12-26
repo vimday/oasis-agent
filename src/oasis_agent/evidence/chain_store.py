@@ -188,7 +188,8 @@ class CanonicalChainStore:
         elif existing_scope[0] != scope:
             raise ValueError("canonical stream query scope changed")
         if reorg_from is not None:
-            assert existing_tip is not None
+            if existing_tip is None:
+                raise ValueError("canonical reorg requires an existing tip")
             self._connection.execute(
                 "INSERT INTO canonical_reorgs (chain_id, record_json) VALUES (?, ?)",
                 (
@@ -209,7 +210,8 @@ class CanonicalChainStore:
                 "SELECT COUNT(*) FROM canonical_blocks WHERE chain_id = ? AND block_number >= ?",
                 (chain_id, reorg_from),
             ).fetchone()
-            assert row is not None
+            if row is None:
+                raise ValueError("unable to count displaced canonical blocks")
             removed_blocks = int(row[0])
             self._connection.execute(
                 "DELETE FROM canonical_logs WHERE chain_id = ? AND block_number >= ?",
@@ -277,8 +279,8 @@ class CanonicalChainStore:
             (stream_id, chain_id, dataset.start_block, dataset.end_block),
         )
         for log in dataset.logs:
-            assert log.block_hash is not None
-            assert log.transaction_index is not None
+            if log.block_hash is None or log.transaction_index is None:
+                raise ValueError("canonical logs require block hash and transaction index")
             self._connection.execute(
                 "INSERT INTO canonical_logs "
                 "(stream_id, chain_id, block_number, block_hash, transaction_hash, "
@@ -316,7 +318,8 @@ class CanonicalChainStore:
         )
 
         tip = self.tip(chain_id)
-        assert tip is not None
+        if tip is None:
+            raise ValueError("canonical tip missing after applying block range")
         return ChainApplyResult(
             chain_id,
             stream_id,

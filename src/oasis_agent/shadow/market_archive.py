@@ -51,7 +51,8 @@ class ArchiveConfig(StrictModel):
 
     @property
     def ranges(self) -> tuple[tuple[int, int], ...]:
-        assert self.observer.market is not None
+        if self.observer.market is None:
+            raise ValueError("archive requires a pool and chunk size")
         size = self.observer.market.blocks
         return tuple(
             (start, min(self.end_block, start + size - 1))
@@ -202,7 +203,8 @@ def build_archive_window(
         observations.extend((state, chunk.prices) for state in captures[0].slot0)
         references.extend((*chunk.swaps, *chunk.prices))
     observer = config.observer
-    assert observer.market is not None
+    if observer.market is None:
+        raise ValueError("archive requires a pool and chunk size")
     dataset = BlockRangeDataset(
         "verified-archive-composite",
         tuple(blocks),

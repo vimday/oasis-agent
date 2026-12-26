@@ -21,11 +21,13 @@ Hard safety invariants:
 import argparse
 import json
 import math
+import os
 import re
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, NoReturn, cast
 from urllib.parse import urlsplit
@@ -95,6 +97,8 @@ from oasis_agent.fastpath.inventory_regime import (
     WAD,
     InventoryRiskPolicy,
 )
+from oasis_agent.fastpath.reth_direct_quotes import direct_quotes_for_size
+from oasis_agent.fastpath.reth_quote_ladder import build_ladder, ladder_plan, parse_ladder_sizes
 from oasis_agent.fastpath.reth_shadow_monitor import (
     BITMAP_REFRESH_REASON_BRACKET_EXIT,
     BITMAP_REFRESH_REASON_STALE_CACHE,
@@ -170,6 +174,8 @@ Q192: Final[int] = 1 << 192
 MAX_RESPONSE_BYTES: Final[int] = 16 * 1024 * 1024
 LEDGER_NAME: Final[str] = "original.sqlite3"
 REPORT_NAME: Final[str] = "shadow_report.json"
+DIRECT_PLAN_NAME: Final[str] = "direct_quote_plan.json"
+DIRECT_QUOTES_DIR: Final[str] = "direct-quotes"
 STOP_FILE_NAME: Final[str] = "STOP"
 V4_SANITY_BAND_BPS: Final[int] = 1_000  # +/- 10% sanity band vs rETH protocol rate
 
@@ -941,6 +947,13 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _quote_time_ms(when: datetime) -> int:
+    if when.utcoffset() is None:
+        raise ValueError("direct quote capture requires a timezone-aware clock")
+    elapsed = when.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)
+    return elapsed // timedelta(milliseconds=1)
+
+
 def _wall_ms() -> int:
     return time.time_ns() // 1_000_000
 
@@ -978,6 +991,17 @@ def _write_report(out_dir: Path, report: Mapping[str, Any]) -> None:
     tmp = out_dir / (REPORT_NAME + ".tmp")
     tmp.write_bytes(canonical_json(report))
     tmp.replace(out_dir / REPORT_NAME)
+
+
+def _retain_direct_quote(path: Path, record: Mapping[str, Any]) -> None:
+    """Publish only complete, synced JSON and never replace a previous observation."""
+    if path.parent.is_symlink():
+        raise OSError("refusing symlink direct quote directory")
+    with tempfile.NamedTemporaryFile(dir=path.parent) as staged:
+        staged.write(canonical_json(record))
+        staged.flush()
+        os.fsync(staged.fileno())
+        os.link(staged.name, path)
 
 
 def _run_guarded_multicall(
@@ -1026,6 +1050,8 @@ def run_live_shadow(
     minipool_count: int = 1,
     pricing_mode: str = "pre_state",
     v4_orientation: str = "eth_reth",
+    capture_direct_quotes: bool = False,
+    direct_quote_sizes_wei: tuple[int, ...] | None = None,
     use_lower_bound: bool = True,
     bribe_traces_path: Path | None = None,
     bribe_quantile: str = "p50",
@@ -1070,6 +1096,15 @@ def run_live_shadow(
         raise ValueError("pricing_mode must be 'pre_state' or 'block'")
     if v4_orientation not in ("eth_reth", "reth_weth"):
         raise ValueError("v4_orientation must be 'eth_reth' or 'reth_weth'")
+    if not isinstance(capture_direct_quotes, bool):
+        raise TypeError("capture_direct_quotes must be a bool")
+    if capture_direct_quotes and (
+        pricing_mode != "block" or v4_orientation != "eth_reth" or bitmap_refresh_blocks != 0
+    ):
+        raise ValueError(
+            "capture_direct_quotes requires pricing_mode='block', v4_orientation='eth_reth' "
+            "and bitmap_refresh_blocks=0"
+        )
     if not isinstance(use_rust_kernel, bool):
         raise TypeError("use_rust_kernel must be a bool")
     if not isinstance(size_aware_pricing, bool):
@@ -1088,6 +1123,13 @@ def run_live_shadow(
         )
     if type(probe_size_reth_wei) is not int or probe_size_reth_wei <= 0:
         raise ValueError("probe_size_reth_wei must be a positive integer")
+    if capture_direct_quotes and probe_size_reth_wei >= 1 << 127:
+        raise ValueError("capture_direct_quotes requires probe_size_reth_wei below 2**127")
+    direct_plan = None
+    if direct_quote_sizes_wei is not None:
+        if not capture_direct_quotes:
+            raise ValueError("direct_quote_sizes_wei requires capture_direct_quotes")
+        direct_plan = ladder_plan(probe_size_reth_wei, direct_quote_sizes_wei)
     if rust_bridge is not None and not callable(getattr(rust_bridge, "evaluate_reth_burn", None)):
         raise TypeError("rust_bridge must provide a callable evaluate_reth_burn method")
     if rust_split_bridge is not None and not callable(
@@ -1175,6 +1217,11 @@ def run_live_shadow(
         raise ValueError(f"refusing symlink output directory: {out_dir}")
     if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
         raise FileExistsError(f"output directory must be new or empty: {out_dir}")
+    if direct_plan is not None:
+        # Commit the sizes and algorithm before opening the ledger or observing a head.
+        out_dir.mkdir(parents=True, exist_ok=True)
+        _retain_direct_quote(out_dir / DIRECT_PLAN_NAME, direct_plan)
+        (out_dir / DIRECT_QUOTES_DIR).mkdir()
     (out_dir / "rpc").mkdir(parents=True, exist_ok=True)
     ledger_path = out_dir / LEDGER_NAME
     if ledger_path.exists():
@@ -1240,6 +1287,8 @@ def run_live_shadow(
                     "minipool_count": minipool_count,
                     "pricing_mode": pricing_mode,
                     "v4_orientation": v4_orientation,
+                    **({"capture_direct_quotes": True} if capture_direct_quotes else {}),
+                    **({"direct_quote_plan": direct_plan} if direct_plan is not None else {}),
                     "use_lower_bound": use_lower_bound,
                     "gas_profile_source": gas_profile_source,
                     "atomic_gas": gas_profile.atomic_gas,
@@ -1355,6 +1404,7 @@ def run_live_shadow(
 
                 polls_made += 1
                 header_raw = rpc.call("poll_head", "eth_getBlockByNumber", ["latest", False])
+                header_evidence_id = rpc.count
                 try:
                     header = decode_block_header(header_raw)
                 except MalformedResponse as exc:
@@ -1432,11 +1482,17 @@ def run_live_shadow(
                     exact_tick_plan=piggyback_exact_plan,
                 )
                 stage_state = f"block_state:{block_number}"
+                block_tag = (
+                    {"blockHash": block_hash, "requireCanonical": True}
+                    if capture_direct_quotes
+                    else hex(pricing_block)
+                )
                 call_raw = rpc.call(
                     stage_state,
                     "eth_call",
-                    [{"to": MULTICALL3, "data": encode_aggregate3(subcalls)}, hex(pricing_block)],
+                    [{"to": MULTICALL3, "data": encode_aggregate3(subcalls)}, block_tag],
                 )
+                direct_capture: dict[str, Any] | None = None
                 try:
                     decoded_subcalls = decode_aggregate3_raw(call_raw, len(subcalls))
                     state = parse_multicall_state(
@@ -1449,10 +1505,34 @@ def run_live_shadow(
                         tick_probe_plan=tick_probe_plan,
                         exact_tick_plan=piggyback_exact_plan,
                     )
+                    if capture_direct_quotes:
+                        # Finish pricing every predeclared size before timestamping the capture.
+                        direct_capture = {
+                            "header_evidence_id": header_evidence_id,
+                            "state_evidence_id": rpc.count,
+                            "quotes": direct_quotes_for_size(state["pools"], probe_size_reth_wei),
+                        }
+                        if direct_plan is not None:
+                            direct_capture["ladder"] = build_ladder(state["pools"], direct_plan)
+                        direct_capture["quoted_at_ms"] = _quote_time_ms(now())
                 except ShadowMonitorFault as exc:
                     raise ShadowMonitorFault(stage_state, exc.error_type, exc.detail) from exc
                 except (MalformedResponse, ValueError) as exc:
                     raise ShadowMonitorFault(stage_state, "MalformedResponse", str(exc)) from exc
+                if direct_capture is not None and direct_plan is not None:
+                    try:
+                        _retain_direct_quote(
+                            out_dir / DIRECT_QUOTES_DIR / f"{rpc.count:03d}.json",
+                            {
+                                "block_number": block_number,
+                                "block_hash": block_hash,
+                                "capture": direct_capture,
+                            },
+                        )
+                    except OSError as exc:
+                        raise ShadowMonitorFault(
+                            stage_state, "CaptureWriteError", type(exc).__name__
+                        ) from exc
                 live_anchors = extract_anchor_ticks_from_pools(state["pools"])
                 if live_anchors:
                     last_anchor_ticks.update(live_anchors)
@@ -1590,7 +1670,8 @@ def run_live_shadow(
                             bitmap_cache.cached_initialized_ticks_by_venue
                         )
                     else:
-                        assert piggyback_decode is not None
+                        if piggyback_decode is None:
+                            raise ValueError("bitmap cache hit requires a decoded observation")
                         bitmap_cache.observe_cache_hit(piggyback_decode)
                         block_tick_deltas = dict(piggyback_decode.tick_deltas_by_venue)
                         block_bitmap_cached_hit = 1
@@ -1617,6 +1698,8 @@ def run_live_shadow(
                 )
                 if not isinstance(logs_raw, list):
                     raise ShadowMonitorFault(stage_logs, "MalformedResponse", "logs must be a list")
+                if direct_capture is not None:
+                    direct_capture["logs_evidence_id"] = rpc.count
                 try:
                     observed_burns = tuple(
                         decode_tokens_burned_log(
@@ -1682,9 +1765,11 @@ def run_live_shadow(
                 )
                 current_ledger = evaluation.ledger_after
                 evaluations.append(evaluation)
-                block_records.append(
-                    evaluation.to_dict() | {"pools": [_pool_json(pool) for pool in state["pools"]]}
-                )
+                record = evaluation.to_dict()
+                record["pools"] = [_pool_json(pool) for pool in state["pools"]]
+                if direct_capture is not None:
+                    record["direct_quote_capture"] = direct_capture
+                block_records.append(record)
                 emit_line(
                     json.dumps(
                         evaluation.compact_summary_dict(), sort_keys=True, separators=(",", ":")
@@ -1743,6 +1828,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--minipool-count", type=int, default=1)
     parser.add_argument("--pricing-mode", choices=("pre_state", "block"), default="pre_state")
     parser.add_argument("--v4-orientation", choices=("eth_reth", "reth_weth"), default="eth_reth")
+    parser.add_argument(
+        "--capture-direct-quotes",
+        action="store_true",
+        help=(
+            "capture per-pool ETH/rETH quotes at the canonical head hash for later comparison "
+            "with the next block. Requires --pricing-mode block, --v4-orientation eth_reth "
+            "and --bitmap-refresh-blocks 0. No extra RPC calls or block-number fallback."
+        ),
+    )
+    parser.add_argument(
+        "--direct-quote-sizes-wei",
+        type=parse_ladder_sizes,
+        metavar="standard|WEI,WEI,...",
+        help=(
+            "with --capture-direct-quotes, predeclare 'standard' or 2 to 32 increasing "
+            "rETH output amounts in integer wei. The probe is included (32 sizes total "
+            "maximum). Retain the plan and per-block quotes before reading logs. "
+            "Use short windows to keep the replay report within 64 MiB."
+        ),
+    )
     parser.add_argument(
         "--use-point-win-prob",
         action="store_true",
@@ -1920,6 +2025,8 @@ def main(
             minipool_count=args.minipool_count,
             pricing_mode=args.pricing_mode,
             v4_orientation=args.v4_orientation,
+            capture_direct_quotes=args.capture_direct_quotes,
+            direct_quote_sizes_wei=args.direct_quote_sizes_wei,
             use_lower_bound=not args.use_point_win_prob,
             bribe_traces_path=args.bribe_traces,
             bribe_quantile=args.bribe_quantile,

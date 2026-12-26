@@ -50,7 +50,8 @@ class ExactRisk:
                 raise ValueError("inception cannot contain an external flow")
             self.basis = self.checkpoint = nav
             self.checkpoint_at = at
-        assert self.checkpoint is not None
+        if self.checkpoint is None:
+            raise ValueError("integer risk checkpoint required")
         if new_day:
             self.day, self.daily_locked = day, 0
         self.external += flow

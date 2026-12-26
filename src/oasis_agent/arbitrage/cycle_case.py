@@ -443,9 +443,10 @@ def _winner(case: Case, route: Route, inclusion: Included) -> dict[str, Any]:
         ("int256", "int256", "uint160", "uint128", "int24"),
         data_bytes(v3_log.data),
     )
-    assert v4.sqrt_price_x96 is not None and v4.fee is not None
     if (
-        not MIN_SQRT_PRICE <= sqrt_price < MAX_SQRT_PRICE
+        v4.sqrt_price_x96 is None
+        or v4.fee is None
+        or not MIN_SQRT_PRICE <= sqrt_price < MAX_SQRT_PRICE
         or not MIN_TICK <= tick <= MAX_TICK
         or not MIN_SQRT_PRICE <= v4.sqrt_price_x96 < MAX_SQRT_PRICE
         or not MIN_TICK <= v4.tick <= MAX_TICK

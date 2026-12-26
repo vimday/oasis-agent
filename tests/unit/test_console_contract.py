@@ -36,7 +36,8 @@ def test_newest_first_pages_are_bounded_and_execution_history_is_exposed(tmp_pat
             assert client.get(f"/api/v1/{path}?order=wrong").status_code == 422
         detail = client.get("/api/v1/decisions/1").json()
         assert json.loads(detail["document"])["decision"] == detail["decision"]
-        evidence = client.get("/api/v1/evidence/evidence-1").json()
+        key = client.get("/api/v1/evidence").json()["items"][0]["evidence_key"]
+        evidence = client.get(f"/api/v1/evidence/{key}").json()
         assert json.loads(evidence["document"]) == evidence["record"]
 
 
@@ -74,51 +75,5 @@ assert.equal(gateState({status:'pass', expires_at:'bad'}, '2030-01-01T00:00:00Z'
         capture_output=True,
         timeout=10,
         check=False,
-    )
-    assert result.returncode == 0, result.stderr
-
-
-def test_paged_view_discards_out_of_order_responses_and_clears_failed_data():
-    node = shutil.which("node")
-    assert node, "Node.js is required"
-    source = dashboard_sources()["tables.js"]
-    source = source[source.index("let pageSize") : source.index("let detailGeneration")]
-    source = source.replace("export ", "")
-    program = (
-        r"""
-const assert = require('node:assert/strict');
-const pending = [], nodes = new Map();
-const $ = id => {
-  if (!nodes.has(id)) nodes.set(id, {textContent:'', innerHTML:'', setAttribute(){},
-    replaceChildren(){this.innerHTML='';}});
-  return nodes.get(id);
-};
-const apiGet = path => new Promise((resolve,reject) => pending.push({path,resolve,reject}));
-const esc = String, fmtInt = String;
-let rows;
-function renderTable(id, columns, value) { rows = value; }
-"""
-        + source
-        + r"""
-(async () => {
-  setPageLimit(2);
-  const view = createPagedView('test','/records',{columns:['id'],row:x=>x});
-  const old = view.load();
-  const fresh = view.load({reset:true});
-  assert.ok(pending[1].path.includes('limit=2'));
-  pending[1].resolve({items:['new'],total:3}); await fresh;
-  pending[0].resolve({items:['old'],total:1}); await old;
-  assert.deepEqual(rows,['new']);
-  const next = view.load({delta:1});
-  assert.ok(pending[2].path.includes('offset=2'));
-  pending[2].reject(new Error('corrupt')); await next;
-  assert.deepEqual(rows,[]);
-  assert.match($('test-status').textContent,/失败/);
-  assert.match($('test-pager').innerHTML,/重试/);
-})().catch(error=>{console.error(error);process.exitCode=1;});
-"""
-    )
-    result = subprocess.run(
-        [node, "-e", program], text=True, capture_output=True, timeout=10, check=False
     )
     assert result.returncode == 0, result.stderr

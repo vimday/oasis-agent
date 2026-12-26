@@ -3,9 +3,9 @@
 import argparse
 import json
 import os
-import subprocess
 from pathlib import Path
 
+from oasis_agent import commands
 from oasis_agent.models.common import canonical_json, sha256_hex
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -160,7 +160,7 @@ def inspect() -> dict:
             for i, name in enumerate(RPC_NAMES)
         }
         env = environment | {k: v for k, v in expected.items() if v is not None}
-        result = subprocess.run(  # nosec B603 B607 - fixed local config parser; no services started
+        result = commands.run(
             [
                 "docker",
                 "compose",
@@ -178,7 +178,6 @@ def inspect() -> dict:
             ],
             env=env,
             input=snapshot,
-            capture_output=True,
             timeout=20,
             check=True,
         )

@@ -39,7 +39,8 @@ def review(strategy, authority, evidence_paths, config, fresh, sources, now):
     for name, path in (("strategy", strategy), ("authority", authority)):
         store = StateStore(path)
         state = store.load("live", read_only=True)
-        assert store.journal is not None
+        if store.journal is None:
+            raise ValueError("live transition requires an existing journal")
         prior = baseline["services"][name]
         if (store.journal.revision, store.journal.config_hash) != (
             prior["journal_tip"],

@@ -3,8 +3,8 @@
 import argparse
 import itertools
 import json
-import random
 from collections import Counter, defaultdict, deque
+from functools import partial
 
 if __package__:
     from . import capture_eth_v2_tail_depth as capture
@@ -20,6 +20,9 @@ USDC = core.ASSETS["USDC"][0]
 TARGETS = (2, 4, 6, 10, 20, 50, 100, 200, 400)
 SIZES = tuple(wide.GRID)
 PREFIX_LIMIT = 1_000_000
+WITNESS_SAMPLER = "oasis.eth-v2-sha256-rank.v1"
+WITNESS_SEED = 20261123
+WITNESS_ATTEMPTS = 48
 
 
 def build_graph(pools):
@@ -100,19 +103,22 @@ def root_edges(graph, discarded):
     return tokens, pools
 
 
+def _edge_rank(attempt, token, edge):
+    # A vertex's ordering is independent of how many edges earlier vertices visited.
+    return core.digest(core.canonical([WITNESS_SAMPLER, WITNESS_SEED, attempt, token, edge]))
+
+
 def parity_witness(graph, by_pool, in_core):
     """Pick a deterministic Euler witness from several parity-corrected spanning trees."""
     remaining = defaultdict(list)
     for token, links in graph.items():
         remaining[token] = [(other, addr) for other, addr in links if addr in in_core]
     best_route = ()
-    rng = random.Random(20261123)
-    for _ in range(48):
+    for attempt in range(WITNESS_ATTEMPTS):
         tree_root = {WETH: (None, None)}
         fifo = [WETH]
         for token in fifo:
-            edges = remaining[token].copy()
-            rng.shuffle(edges)
+            edges = sorted(remaining[token], key=partial(_edge_rank, attempt, token))
             for other, addr in edges:
                 if other not in tree_root:
                     tree_root[other] = (token, addr)
@@ -385,6 +391,11 @@ def main():
         "simple_by_cap": {
             cap: sum(c["cycles"] for h, c in counts.items() if h <= cap) for cap in TARGETS
         },
+        "witness_sampling": {
+            "algorithm": WITNESS_SAMPLER,
+            "seed": WITNESS_SEED,
+            "attempts": WITNESS_ATTEMPTS,
+        },
         "pool_distinct_witness_path": parity_route,
         "pool_distinct_witness_grid": distinct,
         "known_asset_pool_distinct_witness_path": known_route,
@@ -393,7 +404,7 @@ def main():
         "repeated_pool_depth_runs": stateful,
     }
     if args.save:
-        core.write_new(capture.ROOT / "depth_with_funded_witness.json", core.canonical(data))
+        core.write_new(capture.ROOT / "depth_with_funded_witness.v2.json", core.canonical(data))
     else:
         print(core.canonical(data).decode())
 

@@ -8,16 +8,14 @@ import argparse
 import json
 import os
 import stat
-import subprocess
 from pathlib import Path
 
+from oasis_agent import commands
 from oasis_agent.live.config import LiveConfig
 
 
 def docker(*args: str) -> str:
-    result = subprocess.run(  # nosec B603 B607 - fixed CLI, no shell or key bytes
-        ["docker", *args], check=True, capture_output=True, text=True, timeout=60
-    )
+    result = commands.run(["docker", *args], check=True, text=True, timeout=60)
     return result.stdout.strip()
 
 

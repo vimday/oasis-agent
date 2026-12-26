@@ -10,12 +10,12 @@ import argparse
 import hashlib
 import json
 import os
-import subprocess
 import time
 from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 
+from oasis_agent import commands
 from oasis_agent.evidence.rpc_capture import BoundedExchangeRecorder
 from oasis_agent.evidence.store import EvidenceStore
 from oasis_agent.farming.strategy import OnchainAmountBandFeePolicy
@@ -89,9 +89,10 @@ class CurlPoster:
             if attempt:
                 time.sleep(self.base_delay * (2 ** (attempt - 1)))
             try:
-                return subprocess.run(
+                return commands.run(
                     [
                         "/usr/bin/curl",
+                        "-q",
                         "--http1.1",
                         "--fail",
                         "--silent",
@@ -105,11 +106,10 @@ class CurlPoster:
                         "@-",
                     ],
                     input=payload,
-                    capture_output=True,
                     check=True,
                     timeout=25,
                 ).stdout
-            except subprocess.CalledProcessError as exc:
+            except commands.Failed as exc:
                 if exc.returncode not in TRANSIENT_CURL_EXIT_CODES:
                     raise OSError(f"RPC HTTPS request failed (exit {exc.returncode})") from None
         raise OSError(f"RPC HTTPS request failed after {self.max_attempts} attempts") from None
@@ -217,7 +217,8 @@ def main() -> None:
         rpc_url = os.environ.get(args.rpc_url_env)
         if not rpc_url:
             parser.error(f"RPC URL environment variable is missing: {args.rpc_url_env}")
-    assert rpc_url is not None
+    if not rpc_url:
+        raise ValueError("an RPC endpoint is required")
 
     token0 = normalize_address(args.token0)
     token1 = normalize_address(args.token1)

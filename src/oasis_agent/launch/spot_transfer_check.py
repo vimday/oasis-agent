@@ -23,6 +23,7 @@ Nothing here reads RPC, a wallet or a key; refusals are statuses with fixed reas
 """
 
 import re
+from enum import StrEnum, auto
 from typing import Any, NamedTuple
 
 from eth_abi.exceptions import DecodingError
@@ -41,6 +42,11 @@ VIEW_SCHEMA = "oasis.spot-transfer-check.v2"
 Record = dict[str, Any]
 Key = tuple[str, int]  # (emitting token, log index)
 _UINT64 = 1 << 64
+
+
+class _ReceiptLimit(StrEnum):
+    NOT_PROVEN = auto()
+    NOT_DETECTED_HERE = auto()
 
 
 class _Leg(NamedTuple):
@@ -225,9 +231,9 @@ def check_order_transfers(records: list[Record], binding: object, store: Evidenc
         "schema": VIEW_SCHEMA,
         "scope": "this_receipt_erc20_transfers_of_usdc_and_order_token_touching_wallet",
         "unit": "token_base_units",
-        "whole_block_balance": "not_proven",
-        "fund_settlement": "not_proven",
-        "non_standard_token_behaviour": "not_detected_here",
+        "whole_block_balance": _ReceiptLimit.NOT_PROVEN.value,
+        "fund_settlement": _ReceiptLimit.NOT_PROVEN.value,
+        "non_standard_token_behaviour": _ReceiptLimit.NOT_DETECTED_HERE.value,
         "booked_in_strategy_pnl": False,
         "execution_eligible": False,
         **result,

@@ -6,6 +6,8 @@ import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
+import { IUniswapV3SwapCallback } from "./interfaces/IUniswapV3SwapCallback.sol";
+
 /// @notice Minimal Uniswap V2-compatible pair interface used for atomic legs.
 interface IV2Pair {
     function getReserves()
@@ -39,7 +41,7 @@ interface IV3Pool {
 ///      `REVENUE_SINK`, and owner-only emergency rescues route exclusively to immutable `TREASURY`.
 ///      There is no arbitrary recipient withdrawal surface, no ETH receive surface, and no
 ///      arbitrary call proxy.
-contract OasisAtomicExecutor is Ownable2Step {
+contract OasisAtomicExecutor is Ownable2Step, IUniswapV3SwapCallback {
     using SafeERC20 for IERC20;
 
     /// @notice Supported AMM pool adapters (`UNISWAP_V3` covers Uniswap V3 and Slipstream).
@@ -144,6 +146,7 @@ contract OasisAtomicExecutor is Ownable2Step {
     bool private _expectedZeroForOne;
     address private _expectedPayToken;
     uint256 private _expectedPayAmount;
+    bytes32 private _callbackDeltaHash;
 
     mapping(address operator => bool allowed) public isOperator;
     mapping(address pool => PoolKind kind) public approvedPools;
@@ -304,7 +307,7 @@ contract OasisAtomicExecutor is Ownable2Step {
         // prevents spoofed or duplicate callbacks; observing balance deltas is required to measure
         // actual swap proceeds across fee-on-transfer and partial-fill tokens.
         // slither-disable-start reentrancy-balance
-        // slither-disable-start reentrancy-benign
+        // slither-disable-start reentrancy-benign,reentrancy-no-eth
         uint256 currentAmount = _executeLeg(params.legs[0], params.initialAmount);
         currentAmount = _executeLeg(params.legs[1], currentAmount);
         if (params.legs.length == 3) {
@@ -315,7 +318,7 @@ contract OasisAtomicExecutor is Ownable2Step {
         if (balAfter < balBefore || balAfter - balBefore < params.minNetProfit) {
             revert InsufficientNetProfit(balBefore, balAfter, params.minNetProfit);
         }
-        // slither-disable-end reentrancy-benign
+        // slither-disable-end reentrancy-benign,reentrancy-no-eth
         // slither-disable-end reentrancy-balance
 
         netProfit = balAfter - balBefore;
@@ -331,6 +334,7 @@ contract OasisAtomicExecutor is Ownable2Step {
     /// @notice Uniswap V3 and Aerodrome Slipstream swap callback, strictly authenticated to the active leg.
     function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata)
         external
+        override
     {
         if (
             _lockState != _LOCKED || msg.sender == address(0) || msg.sender != _expectedCallbackPool
@@ -363,6 +367,7 @@ contract OasisAtomicExecutor is Ownable2Step {
         _expectedPayToken = address(0);
         _expectedPayAmount = 0;
         _expectedZeroForOne = false;
+        _callbackDeltaHash = keccak256(abi.encode(amount0Delta, amount1Delta));
 
         IERC20(payToken).safeTransfer(msg.sender, amountOwed);
     }
@@ -462,8 +467,10 @@ contract OasisAtomicExecutor is Ownable2Step {
         if (currentAmount > _MAX_INT256) revert AmountOverflow(currentAmount);
 
         // `nonReentrant` and single-use `_expectedCallbackPool` guard this swap and its callback.
+        // forge-lint: disable-start(reentrancy-no-eth)
         // slither-disable-start reentrancy-balance
         // slither-disable-start reentrancy-benign
+        uint256 balInBefore = IERC20(leg.tokenIn).balanceOf(address(this));
         uint256 balOutBefore = IERC20(leg.tokenOut).balanceOf(address(this));
         // Ephemeral single-leg callback gate armed strictly around this pool swap call.
         // forge-lint: disable-next-line(missing-events-access-control)
@@ -471,11 +478,9 @@ contract OasisAtomicExecutor is Ownable2Step {
         _expectedZeroForOne = leg.zeroForOne;
         _expectedPayToken = leg.tokenIn;
         _expectedPayAmount = currentAmount;
+        _callbackDeltaHash = bytes32(0);
 
-        // Authoritative received output is measured from contract token balance delta below.
-        // forge-lint: disable-start(unused-return)
-        // slither-disable-start unused-return
-        IV3Pool(leg.pool)
+        (int256 amount0, int256 amount1) = IV3Pool(leg.pool)
             .swap(
                 address(this),
                 leg.zeroForOne,
@@ -485,19 +490,48 @@ contract OasisAtomicExecutor is Ownable2Step {
                 leg.sqrtPriceLimitX96,
                 abi.encode(leg.tokenIn)
             );
-        // slither-disable-end unused-return
-        // forge-lint: disable-end(unused-return)
-
-        // forge-lint: disable-next-line(missing-events-access-control)
-        _expectedCallbackPool = address(0);
-        _expectedZeroForOne = false;
-        _expectedPayToken = address(0);
-        _expectedPayAmount = 0;
 
         uint256 balOutAfter = IERC20(leg.tokenOut).balanceOf(address(this));
         if (balOutAfter <= balOutBefore) revert ZeroOutputReceived(leg.pool, leg.tokenOut);
+        receivedAmount = balOutAfter - balOutBefore;
+
+        bool callbackPending = _expectedCallbackPool != address(0);
+        bytes32 cbHash = _callbackDeltaHash;
+        _callbackDeltaHash = bytes32(0);
+
+        uint256 balInAfter = IERC20(leg.tokenIn).balanceOf(address(this));
         // slither-disable-end reentrancy-benign
         // slither-disable-end reentrancy-balance
-        return balOutAfter - balOutBefore;
+        // forge-lint: disable-end(reentrancy-no-eth)
+
+        if (callbackPending || cbHash != keccak256(abi.encode(amount0, amount1))) {
+            revert InvalidSwapDelta(amount0, amount1);
+        }
+        uint256 spentIn = balInAfter < balInBefore ? balInBefore - balInAfter : 0;
+        _verifyV3Settlement(leg.zeroForOne, amount0, amount1, spentIn, receivedAmount);
+        return receivedAmount;
+    }
+
+    function _verifyV3Settlement(
+        bool zeroForOne,
+        int256 amount0,
+        int256 amount1,
+        uint256 spentIn,
+        uint256 receivedAmount
+    ) private pure {
+        (int256 inDelta, int256 outDelta) = zeroForOne ? (amount0, amount1) : (amount1, amount0);
+        // Reject non-positive input, non-negative output, and `type(int256).min` (unnegatable).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        if (inDelta <= 0 || outDelta >= 0 || outDelta < -int256(_MAX_INT256)) {
+            revert InvalidSwapDelta(amount0, amount1);
+        }
+        // Signs and `type(int256).min` exclusion are verified directly above.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint256 reportedIn = uint256(inDelta);
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint256 reportedOut = uint256(-outDelta);
+        if (spentIn != reportedIn || receivedAmount > reportedOut) {
+            revert InvalidSwapDelta(amount0, amount1);
+        }
     }
 }

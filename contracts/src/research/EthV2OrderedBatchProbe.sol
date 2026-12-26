@@ -2,6 +2,8 @@
 pragma solidity 0.8.26;
 
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import { LowLevelCall } from "@openzeppelin/contracts/utils/LowLevelCall.sol";
 import { IV2Pair } from "../OasisAtomicExecutor.sol";
 
 interface IBatchShadowPair is IV2Pair {
@@ -80,29 +82,13 @@ contract EthV2OrderedBatchProbe {
         ) revert InvalidShadowContext();
 
         assets = _validateAndListAssets(routes);
-        for (uint256 i; i < assets.length; ++i) {
-            if (IERC20(assets[i]).balanceOf(address(this)) != 0) revert UnexpectedBalance();
-        }
-        IBatchShadowWeth(WETH).deposit{ value: msg.value }();
-        startBalances = _balances(assets);
-        if (startBalances[0] != msg.value) revert UnexpectedBalance();
-        for (uint256 i = 1; i < assets.length; ++i) {
-            if (startBalances[i] != 0) revert UnexpectedBalance();
-        }
-
+        startBalances = _fundBatch(assets);
         routeAmounts = new uint256[][](routes.length);
         uint256 bankroll = msg.value;
         for (uint256 i; i < routes.length; ++i) {
             Route calldata route = routes[i];
             if (route.amountIn > bankroll) revert InsufficientCapital();
-            uint256[] memory amounts = new uint256[](route.assets.length);
-            amounts[0] = route.amountIn;
-            for (uint256 j; j < route.pools.length; ++j) {
-                address factory = (route.sushiMask & (1 << j)) == 0 ? UNI_FACTORY : SUSHI_FACTORY;
-                amounts[j + 1] = _hop(
-                    factory, route.pools[j], route.assets[j], route.assets[j + 1], amounts[j]
-                );
-            }
+            uint256[] memory amounts = _runRoute(route);
             bankroll = bankroll - route.amountIn + amounts[amounts.length - 1];
             if (IERC20(WETH).balanceOf(address(this)) != bankroll) revert UnexpectedBalance();
             routeAmounts[i] = amounts;
@@ -114,6 +100,28 @@ contract EthV2OrderedBatchProbe {
             if (endBalances[i] != startBalances[i]) revert UnexpectedBalance();
         }
         functionBodyGas = startGas - gasleft();
+    }
+
+    function _fundBatch(address[] memory assets) private returns (uint256[] memory startBalances) {
+        for (uint256 i; i < assets.length; ++i) {
+            if (IERC20(assets[i]).balanceOf(address(this)) != 0) revert UnexpectedBalance();
+        }
+        IBatchShadowWeth(WETH).deposit{ value: msg.value }();
+        startBalances = _balances(assets);
+        if (startBalances[0] != msg.value) revert UnexpectedBalance();
+        for (uint256 i = 1; i < assets.length; ++i) {
+            if (startBalances[i] != 0) revert UnexpectedBalance();
+        }
+    }
+
+    function _runRoute(Route calldata route) private returns (uint256[] memory amounts) {
+        amounts = new uint256[](route.assets.length);
+        amounts[0] = route.amountIn;
+        for (uint256 j; j < route.pools.length; ++j) {
+            address factory = (route.sushiMask & (1 << j)) == 0 ? UNI_FACTORY : SUSHI_FACTORY;
+            amounts[j + 1] =
+                _hop(factory, route.pools[j], route.assets[j], route.assets[j + 1], amounts[j]);
+        }
     }
 
     function _validateAndListAssets(Route[] calldata routes)
@@ -192,12 +200,13 @@ contract EthV2OrderedBatchProbe {
         ) revert UnexpectedBalance();
         initial.probeIn = IERC20(tokenIn).balanceOf(address(this));
         initial.probeOut = IERC20(tokenOut).balanceOf(address(this));
-        // The token, recipient and selector are all fixed by the validated V2 hop.
-        (bool success, bytes memory data) =
-            tokenIn.call(abi.encodeCall(IERC20.transfer, (pairAddress, amount)));
-        if (!success || (data.length != 0 && (data.length != 32 || !abi.decode(data, (bool))))) {
+        if (!SafeERC20.trySafeTransfer(IERC20(tokenIn), pairAddress, amount)) {
             revert TransferFailed();
         }
+        // OZ 5.6.1 reads at most one word. Before any other call, reject truncated or
+        // trailing data even if the first word looked true. Legacy tokens may return nothing.
+        uint256 returnSize = LowLevelCall.returnDataSize();
+        if (returnSize != 0 && returnSize != 32) revert TransferFailed();
         if (
             IERC20(tokenIn).balanceOf(pairAddress) != initial.reserveIn + amount
                 || IERC20(tokenIn).balanceOf(address(this)) + amount != initial.probeIn

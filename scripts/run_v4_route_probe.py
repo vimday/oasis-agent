@@ -12,7 +12,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import urllib.parse
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -21,6 +20,7 @@ from pathlib import Path
 from eth_abi.abi import decode
 from eth_hash.auto import keccak
 
+from oasis_agent import commands
 from oasis_agent.errors import RpcError
 from oasis_agent.evidence.rpc_capture import BoundedExchangeRecorder
 from oasis_agent.evidence.store import EvidenceStore
@@ -54,6 +54,7 @@ class CurlPoster:
     def post(self, payload: bytes) -> bytes:
         command = [
             "/usr/bin/curl",
+            "-q",
             "--http1.1",
             "--fail",
             "--silent",
@@ -67,10 +68,8 @@ class CurlPoster:
             "@-",
         ]
         try:
-            return subprocess.run(
-                command, input=payload, capture_output=True, check=True, timeout=25
-            ).stdout
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            return commands.run(command, input=payload, check=True, timeout=25).stdout
+        except (commands.Failed, commands.TimedOut) as exc:
             code = getattr(exc, "returncode", None)
             suffix = "" if code is None else f" (exit {code})"
             raise OSError(f"RPC HTTPS request failed{suffix}") from None
@@ -471,7 +470,8 @@ def run(config: ProbeConfig, block_number: int, output: Path) -> dict[str, objec
                 raise ValueError("pinned header changed during provider acquisition")
             provider_reports[endpoint.name] = report
 
-        assert pinned_block is not None
+        if pinned_block is None:
+            raise ValueError("no verified route probe block")
         hash_sets = {
             role: {str(report["runtime_hashes"][role]) for report in provider_reports.values()}  # type: ignore[index]
             for role in HASH_ROLES

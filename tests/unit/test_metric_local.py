@@ -17,8 +17,8 @@ from tests.unit import test_metric_probe as fixture
 ENDPOINT = sha256_hex(b"synthetic-unit-ipc")
 
 
-def setup():
-    obj, artifact, _ = fixture.setup()
+def setup(*, legacy=False):
+    obj, artifact, _ = fixture.setup(legacy=legacy)
     accounts = []
     for i, address in enumerate([obj["metric"], obj["v3"], *[a["address"] for a in obj["assets"]]]):
         code = "0x60" + f"{i:02x}" + "00"
@@ -219,8 +219,8 @@ def test_legitimate_probe_rejection_still_records_unchanged_poststate():
     assert len(rpc.records) == 11 and result["state_unchanged"]
 
 
-def retained_fixture(directory):
-    plan, image, artifact, runtime = setup()
+def retained_fixture(directory, *, legacy=False):
+    plan, image, artifact, runtime = setup(legacy=legacy)
     rpc = FakeRPC(plan, image)
     outcome = exercise(plan, image, runtime, rpc)
     initial = {
@@ -287,8 +287,12 @@ def retained_fixture(directory):
     return record
 
 
-def test_retained_replay_and_cli_exclusive_output(tmp_path, monkeypatch):
-    retained_fixture(tmp_path)
+@pytest.mark.parametrize("legacy", [False, True])
+def test_retained_replay_and_cli_exclusive_output(tmp_path, monkeypatch, legacy):
+    retained_fixture(tmp_path, legacy=legacy)
+    if legacy:
+        with pytest.raises(ValueError, match="settings_or_sources_mismatch"):
+            cli.inputs(tmp_path)
     result = cli.replay(tmp_path)
     assert result["retained_bytes_verified"] and not result["execution_eligible"]
     output = tmp_path / "replayed.json"
@@ -400,7 +404,7 @@ def test_existing_capture_and_forbidden_rpc_never_spawn_or_send(tmp_path, monkey
     def forbidden(*_, **__):
         raise AssertionError("must not spawn")
 
-    monkeypatch.setattr(cli.subprocess, "Popen", forbidden)
+    monkeypatch.setattr(cli.commands, "Child", forbidden)
     with pytest.raises(FileExistsError):
         cli.run(tmp_path / "p", tmp_path / "i", tmp_path / "a", tmp_path)
     journal = cli.Journal(tmp_path, tmp_path / "missing.ipc", time.monotonic() + 5)
@@ -445,7 +449,7 @@ def test_failed_child_is_reaped_and_parent_environment_is_filtered(tmp_path, mon
         def wait(self, timeout):
             self.waits += 1
             if kill and self.waits == 1:
-                raise cli.subprocess.TimeoutExpired("synthetic-child", timeout)
+                raise cli.commands.TimedOut("synthetic-child")
             return -9 if kill else 0
 
     child = Child()
@@ -456,7 +460,7 @@ def test_failed_child_is_reaped_and_parent_environment_is_filtered(tmp_path, mon
         assert "RPC_URL" not in kwargs["env"] and set(kwargs["env"]) <= {"PATH", "LANG", "TMPDIR"}
         return child
 
-    monkeypatch.setattr(cli.subprocess, "Popen", popen)
+    monkeypatch.setattr(cli.commands, "Child", popen)
     result = cli.run(
         source / "plan.json", source / "image.json", source / "artifact.json", tmp_path / "run"
     )

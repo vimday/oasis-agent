@@ -281,11 +281,10 @@ def screen(
                 reasons.append("incremental_cost_unknown")
             elif costs >= 1 << 256:
                 reasons.append("cost_overflow")
-            if None in (plan.capital_raw, plan.commitments_raw, plan.reserve_raw):
+            if plan.capital_raw is None or plan.commitments_raw is None or plan.reserve_raw is None:
                 reasons.append("funding_unknown")
             elif costs is not None:
-                assert plan.capital_raw is not None
-                required = size + costs + (plan.commitments_raw or 0) + (plan.reserve_raw or 0)
+                required = size + costs + plan.commitments_raw + plan.reserve_raw
                 if required > plan.capital_raw:
                     reasons.append("insufficient_uncommitted_capital")
             pool_issues = [f"{pool}:{issues[pool]}" for pool in (first, second) if issues[pool]]
@@ -318,8 +317,7 @@ def screen(
                             reasons.append("output_outside_signed_bounds")
                         else:
                             point.update(output_raw=amount, gross_raw=amount - size)
-                            if not reasons:
-                                assert costs is not None
+                            if not reasons and costs is not None:
                                 point["net_estimate_raw"] = amount - size - costs
             points.append(point)
     depth_complete = sum(p["gross_raw"] is not None for p in points)

@@ -1365,22 +1365,9 @@ fn u512_ceil_shr(num: U512, shift: u32) -> Option<U256> {
     }
 }
 
-fn u256_to_neg_i64(mag: U256, ctx: &'static str) -> Result<i64, ClDepthError> {
-    let mag_u64 = mag.to_u64().ok_or(ClDepthError::Overflow(ctx))?;
-    if mag_u64 == 0 {
-        return Ok(0);
-    }
-    let max_pos = i64::MAX as u64;
-    if mag_u64 <= max_pos {
-        return Ok(-(mag_u64 as i64));
-    }
-    if mag_u64 == max_pos + 1 {
-        return Ok(i64::MIN);
-    }
-    Err(ClDepthError::Overflow(ctx))
-}
-
-fn compute_spread_bps(exchange_rate_wad: U256, dex_cost_wad: U256) -> Result<i64, ClDepthError> {
+// A fixed transaction charge divided by a few wei can exceed i64 even with
+// an ordinary base fee. Keep the signed ratio exact at the split FFI boundary.
+fn compute_spread_bps(exchange_rate_wad: U256, dex_cost_wad: U256) -> Result<i128, ClDepthError> {
     if exchange_rate_wad.is_zero() {
         return Err(ClDepthError::DivisionByZero("spread_bps"));
     }
@@ -1390,17 +1377,21 @@ fn compute_spread_bps(exchange_rate_wad: U256, dex_cost_wad: U256) -> Result<i64
             .ok_or(ClDepthError::Overflow("spread_bps_diff"))?;
         let bps = mul_div_down_fast(diff, U256::from_u64(BPS_SCALE), exchange_rate_wad)
             .ok_or(ClDepthError::Overflow("spread_bps_pos"))?;
-        let bps_u64 = bps
-            .to_u64()
-            .ok_or(ClDepthError::Overflow("spread_bps_pos_u64"))?;
-        i64::try_from(bps_u64).map_err(|_| ClDepthError::Overflow("spread_bps_pos_i64"))
+        bps.to_u64()
+            .map(i128::from)
+            .ok_or(ClDepthError::Overflow("spread_bps_pos_u64"))
     } else {
         let neg_diff = dex_cost_wad
             .checked_sub(exchange_rate_wad)
             .ok_or(ClDepthError::Overflow("spread_bps_neg_diff"))?;
         let mag = mul_div_up_fast(neg_diff, U256::from_u64(BPS_SCALE), exchange_rate_wad)
             .ok_or(ClDepthError::Overflow("spread_bps_neg"))?;
-        u256_to_neg_i64(mag, "spread_bps_neg_i64")
+        let overflow = || ClDepthError::Overflow("spread_bps_neg_i128");
+        let magnitude = mag.to_u128().ok_or_else(overflow)?;
+        if magnitude == i128::MIN.unsigned_abs() {
+            return Ok(i128::MIN);
+        }
+        Ok(-i128::try_from(magnitude).map_err(|_| overflow())?)
     }
 }
 
@@ -1604,7 +1595,7 @@ pub struct MultiVenueSplitPlan {
     pub total_extra_gas_wei: U256,
     pub total_all_in_cost_wei: Option<U256>,
     pub effective_cost_wad: Option<U256>,
-    pub spread_bps: Option<i64>,
+    pub spread_bps: Option<i128>,
     pub legs: Vec<VenueSplitLeg>,
     pub best_single_venue: Option<String>,
     pub best_single_all_in_cost_wei: Option<U256>,
@@ -1663,6 +1654,41 @@ fn default_max_tick_steps() -> usize {
     DEFAULT_MAX_TICK_STEPS
 }
 
+/// Gas units per complete route. All four totals must use the same baseline
+/// (zero for full transaction gas, or a shared cost accounted for elsewhere).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClRouteGas {
+    #[serde(with = "serde_strict_u256")]
+    pub single: U256,
+    #[serde(with = "serde_strict_u256")]
+    pub ekubo_single: U256,
+    #[serde(with = "serde_strict_u256")]
+    pub dual: U256,
+    #[serde(with = "serde_strict_u256")]
+    pub tri: U256,
+}
+
+// Only omission selects legacy pricing. Reject null and positional arrays, which
+// serde would otherwise accept for an Option and a derived struct respectively.
+fn deserialize_route_gas<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ClRouteGas>, D::Error> {
+    struct Visitor;
+    impl<'de> de::Visitor<'de> for Visitor {
+        type Value = ClRouteGas;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a route_gas object")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            ClRouteGas::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(Visitor).map(Some)
+}
+
 /// Strict JSON request accepted by `oasis_optimize_cl_split_json` and `build_multivenue_split_ladder`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1676,6 +1702,13 @@ pub struct ClSplitLadderRequest {
     pub probe_sizes_reth_wei: Vec<U256>,
     #[serde(default = "default_incremental_leg_gas", with = "serde_strict_u256")]
     pub incremental_leg_gas: U256,
+    /// Overrides incremental_leg_gas when present. Supports up to three legs.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_route_gas",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub route_gas: Option<ClRouteGas>,
     #[serde(default = "default_max_legs", with = "serde_strict_usize")]
     pub max_legs: usize,
     #[serde(default = "default_grid_chunks", with = "serde_strict_usize")]
@@ -1694,6 +1727,102 @@ pub struct ClSplitLadderResponse {
     pub ladder: Vec<MultiVenueSplitPlan>,
     pub execution_eligible: bool,
     pub release_permitted: bool,
+}
+
+/// Precompute checked wei costs once per ladder. Legacy pricing charges the
+/// same incremental gas for every leg after the first and has no leg cap.
+struct RouteGasWei {
+    single: U256,
+    ekubo_single: U256,
+    dual: U256,
+    tri: Option<U256>,
+}
+
+impl RouteGasWei {
+    fn new(
+        base_fee_wei: U256,
+        incremental_leg_gas: U256,
+        route_gas: Option<ClRouteGas>,
+        max_legs: usize,
+    ) -> Result<Self, ClDepthError> {
+        let cost = |units: U256| {
+            units
+                .checked_mul(base_fee_wei)
+                .ok_or(ClDepthError::Overflow("route_gas_wei"))
+        };
+        let Some(gas) = route_gas else {
+            return Ok(Self {
+                single: U256::ZERO,
+                ekubo_single: U256::ZERO,
+                dual: incremental_leg_gas
+                    .checked_mul(base_fee_wei)
+                    .ok_or(ClDepthError::Overflow("extra_leg_gas_wei"))?,
+                tri: None,
+            });
+        };
+        if max_legs > 3 {
+            return Err(ClDepthError::InvalidInput(String::from(
+                "route_gas requires max_legs <= 3",
+            )));
+        }
+        Ok(Self {
+            single: cost(gas.single)?,
+            ekubo_single: cost(gas.ekubo_single)?,
+            dual: cost(gas.dual)?,
+            tri: Some(cost(gas.tri)?),
+        })
+    }
+
+    fn single_cost(&self, protocol: Protocol) -> U256 {
+        if protocol == Protocol::Ekubo {
+            self.ekubo_single
+        } else {
+            self.single
+        }
+    }
+
+    fn split_cost(&self, legs: usize) -> Result<U256, ClDepthError> {
+        debug_assert!(legs >= 2);
+        if let Some(tri) = self.tri {
+            return match legs {
+                2 => Ok(self.dual),
+                3 => Ok(tri),
+                _ => Err(ClDepthError::InvalidInput(String::from(
+                    "unsupported route_gas leg count",
+                ))),
+            };
+        }
+        self.dual
+            .checked_mul(U256::from_u64((legs - 1) as u64))
+            .ok_or(ClDepthError::Overflow("subset_extra_gas"))
+    }
+
+    // Refinement can drop a venue, and a three-leg route can be cheaper than
+    // a two-leg one. This bound must hold for either final active count.
+    fn split_floor(&self) -> U256 {
+        self.tri.map_or(self.dual, |tri| tri.min(self.dual))
+    }
+
+    fn marginal(&self, legs: usize, idx: usize, protocol: Protocol) -> Result<U256, ClDepthError> {
+        if legs == 1 {
+            return Ok(self.single_cost(protocol));
+        }
+        if idx == 0 {
+            return Ok(U256::ZERO);
+        }
+        if legs == 3
+            && let Some(tri) = self.tri
+        {
+            let second = self.split_floor();
+            return if idx == 1 {
+                Ok(second)
+            } else {
+                tri.checked_sub(second)
+                    .ok_or(ClDepthError::Overflow("tri_marginal_gas"))
+            };
+        }
+        Ok(self.dual)
+    }
 }
 
 // --------------------------------------------------------------------------- multi-tick stepper
@@ -3141,7 +3270,10 @@ pub fn quote_cl_multitick_exact_out(
             0
         };
         let spread = match params.exchange_rate_wad {
-            Some(rate) => Some(compute_spread_bps(rate, eff_cost)?),
+            Some(rate) => Some(
+                i64::try_from(compute_spread_bps(rate, eff_cost)?)
+                    .map_err(|_| ClDepthError::Overflow("spread_bps_neg_i64"))?,
+            ),
             None => None,
         };
         (Some(eff_cost), Some(impact), spread)
@@ -3765,7 +3897,7 @@ fn sum_caps_u512(oracles: &[VenueCostOracle<'_>], indices: &[usize]) -> Result<U
     Ok(total)
 }
 
-/// Exact provable lower bound on `swap_cost + extra_leg_gas_wei` for ANY multi-leg split (>= 2 legs)
+/// Exact provable lower bound on `swap_cost + gas_floor_wei` for ANY multi-leg split (>= 2 legs)
 /// on `subset`, using precomputed `lam_total_floor = floor(lam_wad * total / WAD)` and per-oracle
 /// `deficits[i] = dual_deficit_exact(oracles[i], lam_wad)`.
 #[inline]
@@ -3773,7 +3905,7 @@ fn dual_subset_all_in_lb(
     lam_total_floor: U256,
     deficits: &[Option<U256>],
     subset: &[usize],
-    extra_leg_gas_wei: U256,
+    gas_floor_wei: U256,
 ) -> Option<U256> {
     let mut sum_def = U256::ZERO;
     for &idx in subset {
@@ -3781,7 +3913,7 @@ fn dual_subset_all_in_lb(
         sum_def = u256_checked_add(sum_def, d)?;
     }
     let swap_lb = u256_checked_sub(lam_total_floor, sum_def).unwrap_or(U256::ZERO);
-    u256_checked_add(swap_lb, extra_leg_gas_wei)
+    u256_checked_add(swap_lb, gas_floor_wei)
 }
 
 fn dual_subset_all_in_lb_at_lam(
@@ -3789,7 +3921,7 @@ fn dual_subset_all_in_lb_at_lam(
     subset: &[usize],
     total_reth_out_wei: U256,
     lam_wad: U256,
-    extra_leg_gas_wei: U256,
+    gas_floor_wei: U256,
 ) -> Option<U256> {
     if lam_wad.is_zero() {
         return None;
@@ -3804,11 +3936,12 @@ fn dual_subset_all_in_lb_at_lam(
         sum_def = u256_checked_add(sum_def, d)?;
     }
     let swap_lb = u256_checked_sub(lam_total_floor, sum_def).unwrap_or(U256::ZERO);
-    u256_checked_add(swap_lb, extra_leg_gas_wei)
+    u256_checked_add(swap_lb, gas_floor_wei)
 }
 
 struct GreedySubsetState {
     subset: Vec<usize>,
+    min_per_leg: U256,
     alloc: Vec<U256>,
     cur_costs: Vec<U256>,
     greedy_all_in: U256,
@@ -3819,7 +3952,7 @@ fn greedy_subset_phase1(
     subset: Vec<usize>,
     total_reth_out_wei: U256,
     grid_chunks: usize,
-    extra_leg_gas_wei: U256,
+    gas: &RouteGasWei,
 ) -> Result<Option<GreedySubsetState>, ClDepthError> {
     let k = subset.len();
     if k < 2 || u256_lt(total_reth_out_wei, U256::from_u64(k as u64)) {
@@ -3829,29 +3962,45 @@ fn greedy_subset_phase1(
         return Ok(None);
     }
 
+    // A discounted triple loses the discount if swap-only refinement drops
+    // even one venue. Pairs and singles are already searched separately.
+    let discounted = k == 3 && gas.tri.is_some_and(|tri| tri < gas.dual);
+    let min_per_leg = if discounted { U256::ONE } else { U256::ZERO };
+    let mut alloc = vec![min_per_leg; k];
+    let mut cur_costs = vec![U256::ZERO; k];
+    let remaining = if discounted {
+        for (pos, &idx) in subset.iter().enumerate() {
+            cur_costs[pos] = oracles[idx].cost_wei(min_per_leg)?;
+        }
+        total_reth_out_wei
+            .checked_sub(U256::from_u64(k as u64))
+            .ok_or(ClDepthError::Overflow("seed_discounted_legs"))?
+    } else {
+        total_reth_out_wei
+    };
+
     // Phase 1: discrete marginal-cost chunk allocation (bit-for-bit identical to Python).
     let mut num_chunks = grid_chunks.max(k * 4);
     let num_chunks_u256 = U256::from_u64(num_chunks as u64);
-    if u256_gt(num_chunks_u256, total_reth_out_wei) {
-        num_chunks = total_reth_out_wei
+    if u256_gt(num_chunks_u256, remaining) {
+        num_chunks = remaining
             .to_u64()
             .ok_or(ClDepthError::Overflow("num_chunks_u64"))? as usize;
     }
-    let (base_chunk, rem) = if let Some(tot128) = total_reth_out_wei.to_u128() {
+    let (base_chunk, rem) = if num_chunks == 0 {
+        (U256::ZERO, 0)
+    } else if let Some(tot128) = remaining.to_u128() {
         let nc = num_chunks as u128;
         (U256::from_u128(tot128 / nc), (tot128 % nc) as usize)
     } else {
-        let (bc, rem_u256) =
-            u256_div_rem_fast(total_reth_out_wei, U256::from_u64(num_chunks as u64))
-                .ok_or(ClDepthError::DivisionByZero("chunk_split"))?;
+        let (bc, rem_u256) = u256_div_rem_fast(remaining, U256::from_u64(num_chunks as u64))
+            .ok_or(ClDepthError::DivisionByZero("chunk_split"))?;
         let r = rem_u256
             .to_u64()
             .ok_or(ClDepthError::Overflow("chunk_rem"))? as usize;
         (bc, r)
     };
 
-    let mut alloc = vec![U256::ZERO; k];
-    let mut cur_costs = vec![U256::ZERO; k];
     let mut cached_step_stack = [(U256::ZERO, U256::ZERO, U256::ZERO, U256::ZERO); 8];
     let mut cached_step_heap: Vec<(U256, U256, U256, U256)>;
     let cached_step: &mut [(U256, U256, U256, U256)] = if k <= 8 {
@@ -3929,22 +4078,27 @@ fn greedy_subset_phase1(
     }
 
     let mut swap_cost = U256::ZERO;
-    let mut active_cnt: u64 = 0;
+    let mut active_cnt = 0;
+    let mut last_active = 0;
     for pos in 0..k {
         if !alloc[pos].is_zero() {
             active_cnt += 1;
+            last_active = subset[pos];
             swap_cost = u256_checked_add(swap_cost, cur_costs[pos])
                 .ok_or(ClDepthError::Overflow("greedy_swap_cost"))?;
         }
     }
-    let extra = extra_leg_gas_wei
-        .checked_mul(U256::from_u64(active_cnt.saturating_sub(1)))
-        .ok_or(ClDepthError::Overflow("greedy_extra_gas"))?;
+    let extra = if active_cnt == 1 {
+        gas.single_cost(oracles[last_active].pool.protocol)
+    } else {
+        gas.split_cost(active_cnt)?
+    };
     let greedy_all_in =
         u256_checked_add(swap_cost, extra).ok_or(ClDepthError::Overflow("greedy_all_in"))?;
 
     Ok(Some(GreedySubsetState {
         subset,
+        min_per_leg,
         alloc,
         cur_costs,
         greedy_all_in,
@@ -3955,7 +4109,7 @@ fn refine_subset_phase2(
     oracles: &[VenueCostOracle<'_>],
     mut state: GreedySubsetState,
     grid_chunks: usize,
-    extra_leg_gas_wei: U256,
+    gas: &RouteGasWei,
     pair_memo: &mut PairMemo,
 ) -> Result<Option<SubsetAllocation>, ClDepthError> {
     let k = state.subset.len();
@@ -3973,12 +4127,13 @@ fn refine_subset_phase2(
                 let idx_j = state.subset[j];
                 let cap_i = oracles[idx_i].cap_reth_wei;
                 let cap_j = oracles[idx_j].cap_reth_wei;
-                let lo = u256_checked_sub(pair_total, cap_j).unwrap_or(U256::ZERO);
-                let hi = if u256_lt(cap_i, pair_total) {
-                    cap_i
-                } else {
-                    pair_total
-                };
+                let lo = u256_checked_sub(pair_total, cap_j)
+                    .unwrap_or(U256::ZERO)
+                    .max(state.min_per_leg);
+                let hi = pair_total
+                    .checked_sub(state.min_per_leg)
+                    .ok_or(ClDepthError::Overflow("refine_leg_minimum"))?
+                    .min(cap_i);
                 if !u256_lt(lo, hi) {
                     continue;
                 }
@@ -4022,10 +4177,7 @@ fn refine_subset_phase2(
     if active.len() < 2 {
         return Ok(None);
     }
-    let extra_legs = U256::from_u64((active.len() - 1) as u64);
-    let gas_cost = extra_legs
-        .checked_mul(extra_leg_gas_wei)
-        .ok_or(ClDepthError::Overflow("subset_extra_gas"))?;
+    let gas_cost = gas.split_cost(active.len())?;
     let all_in_cost = u256_checked_add(swap_cost, gas_cost)
         .ok_or(ClDepthError::Overflow("subset_all_in_cost"))?;
     Ok(Some((active, all_in_cost)))
@@ -4033,12 +4185,10 @@ fn refine_subset_phase2(
 
 fn build_legs_from_allocations(
     oracles: &[VenueCostOracle<'_>],
-    allocations: &[(usize, U256)],
-    extra_leg_gas_wei: U256,
+    ordered: &[(usize, U256)],
+    gas: &RouteGasWei,
 ) -> Result<Vec<VenueSplitLeg>, ClDepthError> {
-    let mut ordered = allocations.to_vec();
-    // `oracles` is strictly sorted ascending by venue name, so index order == venue order.
-    ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // consider_split has already sorted the legs by output, then venue.
     let wad_u256 = U256::from_u128(WAD);
     let mut legs = Vec::with_capacity(ordered.len());
     for (idx, &(o_idx, reth_out)) in ordered.iter().enumerate() {
@@ -4051,11 +4201,7 @@ fn build_legs_from_allocations(
             reth_out_wei: reth_out,
             eth_in_wei: eth_in,
             effective_cost_wad: eff_cost,
-            marginal_gas_wei: if idx == 0 {
-                U256::ZERO
-            } else {
-                extra_leg_gas_wei
-            },
+            marginal_gas_wei: gas.marginal(ordered.len(), idx, oracles[o_idx].pool.protocol)?,
             ticks_crossed,
         });
     }
@@ -4119,7 +4265,7 @@ fn optimize_multivenue_split_from_parsed(
     pair_memo: &mut PairMemo,
     total_reth_out_wei: U256,
     exchange_rate_wad: U256,
-    extra_leg_gas_wei: U256,
+    gas: &RouteGasWei,
     max_legs: usize,
     grid_chunks: usize,
 ) -> Result<MultiVenueSplitPlan, ClDepthError> {
@@ -4153,17 +4299,19 @@ fn optimize_multivenue_split_from_parsed(
 
     // 1. Every feasible single-venue candidate.
     // `oracles` is strictly sorted ascending by venue name, so index order == venue order.
-    let best_single_idx = (0..oracles.len())
-        .filter(|&i| oracles[i].can_fill_total)
-        .min_by(|&ia, &ib| {
-            let a = &oracles[ia];
-            let b = &oracles[ib];
-            a.full_eth_in_wei
-                .cmp(&b.full_eth_in_wei)
-                .then_with(|| b.cap_reth_wei.cmp(&a.cap_reth_wei))
-                .then_with(|| ia.cmp(&ib))
-        });
-    let best_single_cost = best_single_idx.map(|idx| oracles[idx].full_eth_in_wei);
+    let mut best_single = None;
+    for (idx, oracle) in oracles.iter().enumerate().filter(|(_, o)| o.can_fill_total) {
+        let all_in = oracle
+            .full_eth_in_wei
+            .checked_add(gas.single_cost(oracle.pool.protocol))
+            .ok_or(ClDepthError::Overflow("single_all_in_cost"))?;
+        let key = (all_in, std::cmp::Reverse(oracle.cap_reth_wei), idx);
+        if best_single.is_none_or(|best| key < best) {
+            best_single = Some(key);
+        }
+    }
+    let best_single_idx = best_single.map(|(_, _, idx)| idx);
+    let best_single_cost = best_single.map(|(cost, _, _)| cost);
 
     // Track best multi-leg split candidate with zero String clones inside inner loops.
     let mut best_split_key: Option<SplitCandidateKey> = None;
@@ -4255,8 +4403,7 @@ fn optimize_multivenue_split_from_parsed(
                 if let (Some(cut), Some((lam_tot, defs))) = (
                     compute_cutoff(&best_split_key),
                     single_dual_precomp.as_ref(),
-                ) && let Some(lb) =
-                    dual_subset_all_in_lb(*lam_tot, defs, &[i, j], extra_leg_gas_wei)
+                ) && let Some(lb) = dual_subset_all_in_lb(*lam_tot, defs, &[i, j], gas.dual)
                     && u256_gt(lb, cut)
                 {
                     continue;
@@ -4274,7 +4421,7 @@ fn optimize_multivenue_split_from_parsed(
                     .checked_sub(best_x)
                     .ok_or(ClDepthError::Overflow("pair_other_x"))?;
                 let all_in_cost = swap_cost
-                    .checked_add(extra_leg_gas_wei)
+                    .checked_add(gas.dual)
                     .ok_or(ClDepthError::Overflow("pair_all_in_cost"))?;
                 if best_2leg_cost.is_none_or(|c| u256_lt(all_in_cost, c)) {
                     best_2leg_cost = Some(all_in_cost);
@@ -4295,6 +4442,7 @@ fn optimize_multivenue_split_from_parsed(
     // 3. Up to max_legs >= 3 via discrete marginal-cost allocation + pairwise refinement
     //    with 100% mathematically sound AM-GM Lagrangian dual pruning.
     if max_legs >= 3 && oracles.len() >= 3 {
+        let gas_floor = gas.split_floor();
         let n = oracles.len();
         let mut cap_sorted: Vec<usize> = (0..n).collect();
         cap_sorted.sort_by(|&ia, &ib| {
@@ -4370,19 +4518,14 @@ fn optimize_multivenue_split_from_parsed(
                 // O(1) pre-greedy sound dual pruning!
                 if let (Some(cut), Some((lam_tot, defs))) =
                     (compute_cutoff(&best_split_key), ref_dual_precomp.as_ref())
-                    && let Some(lb0) =
-                        dual_subset_all_in_lb(*lam_tot, defs, &subset, extra_leg_gas_wei)
+                    && let Some(lb0) = dual_subset_all_in_lb(*lam_tot, defs, &subset, gas_floor)
                     && u256_gt(lb0, cut)
                 {
                     continue;
                 }
-                if let Some(greedy_state) = greedy_subset_phase1(
-                    &oracles,
-                    subset,
-                    total_reth_out_wei,
-                    grid_chunks,
-                    extra_leg_gas_wei,
-                )? {
+                if let Some(greedy_state) =
+                    greedy_subset_phase1(&oracles, subset, total_reth_out_wei, grid_chunks, gas)?
+                {
                     survivors.push(greedy_state);
                 }
             }
@@ -4396,7 +4539,7 @@ fn optimize_multivenue_split_from_parsed(
                 if let (Some(cut), Some((lam_tot, defs))) =
                     (compute_cutoff(&best_split_key), ref_dual_precomp.as_ref())
                     && let Some(lb0) =
-                        dual_subset_all_in_lb(*lam_tot, defs, &state.subset, extra_leg_gas_wei)
+                        dual_subset_all_in_lb(*lam_tot, defs, &state.subset, gas_floor)
                     && u256_gt(lb0, cut)
                 {
                     continue;
@@ -4425,150 +4568,106 @@ fn optimize_multivenue_split_from_parsed(
                             &state.subset,
                             total_reth_out_wei,
                             lam_sub,
-                            extra_leg_gas_wei,
+                            gas_floor,
                         )
                         && u256_gt(lb1, cut)
                     {
                         continue;
                     }
                 }
-                if let Some((active, all_in)) = refine_subset_phase2(
-                    &oracles,
-                    state,
-                    grid_chunks,
-                    extra_leg_gas_wei,
-                    pair_memo,
-                )? {
+                if let Some((active, all_in)) =
+                    refine_subset_phase2(&oracles, state, grid_chunks, gas, pair_memo)?
+                {
                     consider_split(&mut best_split_key, &mut best_split_allocs, &active, all_in);
                 }
             }
         }
     }
 
-    // 4. Enforce hard economic invariant: split ONLY if strictly cheaper after extra gas,
-    //    OR if no single venue can fill total_reth_out_wei while a split CAN fill 100%.
-    if let (Some(single_idx), Some(single_cost)) = (best_single_idx, best_single_cost) {
-        let single_venue = oracles[single_idx].pool.venue.clone();
-        if let (Some(split_key), Some(split_allocs)) = (best_split_key, best_split_allocs)
-            && split_key.all_in_cost < single_cost
-        {
-            let legs = build_legs_from_allocations(&oracles, &split_allocs, extra_leg_gas_wei)?;
-            let mut total_eth_in = U256::ZERO;
-            let mut total_extra_gas = U256::ZERO;
-            for leg in &legs {
-                total_eth_in = total_eth_in
-                    .checked_add(leg.eth_in_wei)
-                    .ok_or(ClDepthError::Overflow("plan_total_eth_in"))?;
-                total_extra_gas = total_extra_gas
-                    .checked_add(leg.marginal_gas_wei)
-                    .ok_or(ClDepthError::Overflow("plan_total_extra_gas"))?;
-            }
-            let total_all_in = total_eth_in
-                .checked_add(total_extra_gas)
-                .ok_or(ClDepthError::Overflow("plan_total_all_in"))?;
-            let eff_cost = mul_div_up_fast(total_all_in, wad_u256, total_reth_out_wei)
-                .ok_or(ClDepthError::Overflow("plan_effective_cost_wad"))?;
-            let savings = single_cost
-                .checked_sub(total_all_in)
-                .ok_or(ClDepthError::Overflow("plan_savings"))?;
-            let spread_bps = compute_spread_bps(exchange_rate_wad, eff_cost)?;
-            return Ok(MultiVenueSplitPlan {
-                total_reth_out_wei,
-                total_eth_in_wei: Some(total_eth_in),
-                total_extra_gas_wei: total_extra_gas,
-                total_all_in_cost_wei: Some(total_all_in),
-                effective_cost_wad: Some(eff_cost),
-                spread_bps: Some(spread_bps),
-                legs,
-                best_single_venue: Some(single_venue),
-                best_single_all_in_cost_wei: Some(single_cost),
-                savings_vs_best_single_wei: savings,
-                is_split: true,
-                feasible: true,
-                reasons: vec![String::from("split_beats_single_after_gas")],
-                execution_eligible: false,
-                release_permitted: false,
-            });
-        }
-
-        let legs = build_legs_from_allocations(
-            &oracles,
-            &[(single_idx, total_reth_out_wei)],
-            extra_leg_gas_wei,
-        )?;
-        let eff_cost = mul_div_up_fast(single_cost, wad_u256, total_reth_out_wei)
-            .ok_or(ClDepthError::Overflow("single_effective_cost_wad"))?;
-        let spread_bps = compute_spread_bps(exchange_rate_wad, eff_cost)?;
+    // 4. Prefer the single venue on ties. Reconcile every winner, including
+    // a rescue without a single-venue benchmark, to the same ranked cost.
+    let (legs, ranked_cost, reason) = if let (Some(key), Some(allocs)) =
+        (best_split_key, best_split_allocs)
+        && best_single_cost.is_none_or(|single| key.all_in_cost < single)
+    {
+        let reason = if best_single_cost.is_some() {
+            "split_beats_single_after_gas"
+        } else {
+            "split_rescued_unfillable_single_venue"
+        };
+        (
+            build_legs_from_allocations(&oracles, &allocs, gas)?,
+            key.all_in_cost,
+            reason,
+        )
+    } else if let Some((cost, _, idx)) = best_single {
+        (
+            build_legs_from_allocations(&oracles, &[(idx, total_reth_out_wei)], gas)?,
+            cost,
+            "single_venue_optimal",
+        )
+    } else {
         return Ok(MultiVenueSplitPlan {
             total_reth_out_wei,
-            total_eth_in_wei: Some(single_cost),
+            total_eth_in_wei: None,
             total_extra_gas_wei: U256::ZERO,
-            total_all_in_cost_wei: Some(single_cost),
-            effective_cost_wad: Some(eff_cost),
-            spread_bps: Some(spread_bps),
-            legs,
-            best_single_venue: Some(single_venue),
-            best_single_all_in_cost_wei: Some(single_cost),
-            savings_vs_best_single_wei: U256::ZERO,
-            is_split: false,
-            feasible: true,
-            reasons: vec![String::from("single_venue_optimal")],
-            execution_eligible: false,
-            release_permitted: false,
-        });
-    }
-
-    if let Some(split_allocs) = best_split_allocs {
-        let legs = build_legs_from_allocations(&oracles, &split_allocs, extra_leg_gas_wei)?;
-        let mut total_eth_in = U256::ZERO;
-        let mut total_extra_gas = U256::ZERO;
-        for leg in &legs {
-            total_eth_in = total_eth_in
-                .checked_add(leg.eth_in_wei)
-                .ok_or(ClDepthError::Overflow("rescue_total_eth_in"))?;
-            total_extra_gas = total_extra_gas
-                .checked_add(leg.marginal_gas_wei)
-                .ok_or(ClDepthError::Overflow("rescue_total_extra_gas"))?;
-        }
-        let total_all_in = total_eth_in
-            .checked_add(total_extra_gas)
-            .ok_or(ClDepthError::Overflow("rescue_total_all_in"))?;
-        let eff_cost = mul_div_up_fast(total_all_in, wad_u256, total_reth_out_wei)
-            .ok_or(ClDepthError::Overflow("rescue_effective_cost_wad"))?;
-        let spread_bps = compute_spread_bps(exchange_rate_wad, eff_cost)?;
-        return Ok(MultiVenueSplitPlan {
-            total_reth_out_wei,
-            total_eth_in_wei: Some(total_eth_in),
-            total_extra_gas_wei: total_extra_gas,
-            total_all_in_cost_wei: Some(total_all_in),
-            effective_cost_wad: Some(eff_cost),
-            spread_bps: Some(spread_bps),
-            legs,
+            total_all_in_cost_wei: None,
+            effective_cost_wad: None,
+            spread_bps: None,
+            legs: Vec::new(),
             best_single_venue: None,
             best_single_all_in_cost_wei: None,
             savings_vs_best_single_wei: U256::ZERO,
-            is_split: true,
-            feasible: true,
-            reasons: vec![String::from("split_rescued_unfillable_single_venue")],
+            is_split: false,
+            feasible: false,
+            reasons: vec![String::from("insufficient_multivenue_capacity")],
             execution_eligible: false,
             release_permitted: false,
         });
-    }
+    };
 
+    let mut total_eth_in = U256::ZERO;
+    let mut total_extra_gas = U256::ZERO;
+    let mut filled = U256::ZERO;
+    for leg in &legs {
+        total_eth_in = total_eth_in
+            .checked_add(leg.eth_in_wei)
+            .ok_or(ClDepthError::Overflow("plan_total_eth_in"))?;
+        total_extra_gas = total_extra_gas
+            .checked_add(leg.marginal_gas_wei)
+            .ok_or(ClDepthError::Overflow("plan_total_extra_gas"))?;
+        filled = filled
+            .checked_add(leg.reth_out_wei)
+            .ok_or(ClDepthError::Overflow("plan_total_reth_out"))?;
+    }
+    let all_in = total_eth_in
+        .checked_add(total_extra_gas)
+        .ok_or(ClDepthError::Overflow("plan_total_all_in"))?;
+    if all_in != ranked_cost || filled != total_reth_out_wei {
+        return Err(ClDepthError::InvalidInput(String::from(
+            "ranked route does not reconcile to quoted legs and gas",
+        )));
+    }
+    let eff_cost = mul_div_up_fast(all_in, wad_u256, total_reth_out_wei)
+        .ok_or(ClDepthError::Overflow("plan_effective_cost_wad"))?;
+    let savings = best_single_cost
+        .unwrap_or(all_in)
+        .checked_sub(all_in)
+        .ok_or(ClDepthError::Overflow("plan_savings"))?;
     Ok(MultiVenueSplitPlan {
         total_reth_out_wei,
-        total_eth_in_wei: None,
-        total_extra_gas_wei: U256::ZERO,
-        total_all_in_cost_wei: None,
-        effective_cost_wad: None,
-        spread_bps: None,
-        legs: Vec::new(),
-        best_single_venue: None,
-        best_single_all_in_cost_wei: None,
-        savings_vs_best_single_wei: U256::ZERO,
-        is_split: false,
-        feasible: false,
-        reasons: vec![String::from("insufficient_multivenue_capacity")],
+        total_eth_in_wei: Some(total_eth_in),
+        total_extra_gas_wei: total_extra_gas,
+        total_all_in_cost_wei: Some(all_in),
+        effective_cost_wad: Some(eff_cost),
+        spread_bps: Some(compute_spread_bps(exchange_rate_wad, eff_cost)?),
+        is_split: legs.len() > 1,
+        legs,
+        best_single_venue: best_single_idx.map(|idx| oracles[idx].pool.venue.clone()),
+        best_single_all_in_cost_wei: best_single_cost,
+        savings_vs_best_single_wei: savings,
+        feasible: true,
+        reasons: vec![String::from(reason)],
         execution_eligible: false,
         release_permitted: false,
     })
@@ -4604,10 +4703,12 @@ pub fn optimize_multivenue_split_exact_out(
         )));
     }
 
-    let extra_leg_gas_wei = options
-        .incremental_leg_gas
-        .checked_mul(options.base_fee_wei)
-        .ok_or(ClDepthError::Overflow("extra_leg_gas_wei"))?;
+    let gas = RouteGasWei::new(
+        options.base_fee_wei,
+        options.incremental_leg_gas,
+        None,
+        options.max_legs,
+    )?;
     let parsed_pools =
         prepare_parsed_pools(pools, options.tick_deltas_by_venue, options.max_tick_steps)?;
     let mut pair_memo = PairMemo::with_capacity(64);
@@ -4617,7 +4718,7 @@ pub fn optimize_multivenue_split_exact_out(
         &mut pair_memo,
         total_reth_out_wei,
         exchange_rate_wad,
-        extra_leg_gas_wei,
+        &gas,
         options.max_legs,
         options.grid_chunks,
     )
@@ -4667,10 +4768,12 @@ pub fn optimize_cl_split_ladder(
         )));
     }
 
-    let extra_leg_gas_wei = request
-        .incremental_leg_gas
-        .checked_mul(request.base_fee_wei)
-        .ok_or(ClDepthError::Overflow("extra_leg_gas_wei"))?;
+    let gas = RouteGasWei::new(
+        request.base_fee_wei,
+        request.incremental_leg_gas,
+        request.route_gas,
+        request.max_legs,
+    )?;
     let parsed_pools = prepare_parsed_pools(
         &request.pools,
         request.tick_deltas_by_venue.as_ref(),
@@ -4685,7 +4788,7 @@ pub fn optimize_cl_split_ladder(
             &mut pair_memo,
             size,
             request.exchange_rate_wad,
-            extra_leg_gas_wei,
+            &gas,
             request.max_legs,
             request.grid_chunks,
         )?);
@@ -4917,6 +5020,7 @@ mod tests {
             pools: block_26698188_pools(),
             probe_sizes_reth_wei: default_split_probe_sizes(),
             incremental_leg_gas: default_incremental_leg_gas(),
+            route_gas: None,
             max_legs: DEFAULT_MAX_LEGS,
             grid_chunks: DEFAULT_GRID_CHUNKS,
             max_tick_steps: DEFAULT_MAX_TICK_STEPS,
@@ -4981,6 +5085,182 @@ mod tests {
             Some(U256::from_u128(23_419_091_140_032_830_466))
         );
         assert_eq!(p20.spread_bps, Some(62));
+    }
+
+    fn route_gas_request(route_gas: &str) -> Result<ClSplitLadderRequest, serde_json::Error> {
+        let mut request = serde_json::from_str::<ClSplitLadderRequest>(&format!(
+            r#"{{"pools":[], "exchange_rate_wad":"{BLOCK_26698188_EXCHANGE_RATE_WAD}",
+                "base_fee_wei":1000000000, "route_gas":{route_gas}}}"#
+        ))?;
+        request.pools = block_26698188_pools();
+        Ok(request)
+    }
+
+    #[test]
+    fn route_gas_reprices_single_and_keeps_swap_input_separate() {
+        let mut req = route_gas_request(
+            r#"{"single":500000,"ekubo_single":"100000","dual":550000,"tri":650000}"#,
+        )
+        .unwrap();
+        req.probe_sizes_reth_wei.truncate(1);
+        req.max_legs = 1;
+        // The legacy swap-only winner at 0.1 rETH is UniV4. Ekubo wins after gas.
+        req.incremental_leg_gas = U256::MAX;
+        let plan = optimize_cl_split_ladder(&req).unwrap().ladder.remove(0);
+        assert_eq!(
+            plan.best_single_venue.as_deref(),
+            Some(EKUBO_ETH_RETH_VENUE)
+        );
+        let gas = U256::from_u64(100_000_000_000_000);
+        assert_eq!(plan.total_extra_gas_wei, gas);
+        assert_eq!(plan.legs[0].marginal_gas_wei, gas);
+        assert_eq!(plan.total_eth_in_wei, Some(plan.legs[0].eth_in_wei));
+        let total = plan.legs[0].eth_in_wei.checked_add(gas).unwrap();
+        assert_eq!(plan.total_all_in_cost_wei, Some(total));
+        assert_eq!(plan.best_single_all_in_cost_wei, Some(total));
+        let cost_wad = total.checked_mul(U256::from_u64(10)).unwrap();
+        assert_eq!(plan.effective_cost_wad, Some(cost_wad));
+        assert_eq!(
+            plan.spread_bps,
+            Some(compute_spread_bps(req.exchange_rate_wad, cost_wad).unwrap())
+        );
+        assert!(!plan.execution_eligible && !plan.release_permitted);
+    }
+
+    #[test]
+    fn route_gas_strict_object_and_checked_totals() {
+        for invalid in [
+            "null",
+            "[1,2,3,4]",
+            r#"{"single":1,"ekubo_single":2,"dual":3}"#,
+            r#"{"single":1,"ekubo_single":2,"dual":3,"tri":4,"other":5}"#,
+            r#"{"single":1,"ekubo_single":2,"dual":3,"tri":4,"tri":5}"#,
+            r#"{"single":-1,"ekubo_single":2,"dual":3,"tri":4}"#,
+            r#"{"single":1,"ekubo_single":true,"dual":3,"tri":4}"#,
+            r#"{"single":1,"ekubo_single":2,"dual":3.0,"tri":4}"#,
+            r#"{"single":1,"ekubo_single":2,"dual":3,"tri":"04"}"#,
+        ] {
+            assert!(route_gas_request(invalid).is_err(), "{invalid}");
+        }
+        let mut req =
+            route_gas_request(r#"{"single":1,"ekubo_single":0,"dual":2,"tri":3}"#).unwrap();
+        req.max_legs = 4;
+        assert!(optimize_cl_split_ladder(&req).is_err());
+        req.max_legs = 3;
+        req.base_fee_wei = U256::MAX;
+        assert!(matches!(
+            optimize_cl_split_ladder(&req),
+            Err(ClDepthError::Overflow(_))
+        ));
+
+        // A valid gas product can still overflow when adding the swap input.
+        let mut req =
+            route_gas_request(r#"{"single":1,"ekubo_single":0,"dual":0,"tri":0}"#).unwrap();
+        req.base_fee_wei = U256::MAX;
+        assert!(matches!(
+            optimize_cl_split_ladder(&req),
+            Err(ClDepthError::Overflow("single_all_in_cost"))
+        ));
+    }
+
+    #[test]
+    fn route_gas_requires_a_strict_one_wei_split_advantage() {
+        // Block 26,698,188: the 2 rETH split saves 13,390,350,693,506 wei before gas.
+        let mut req =
+            route_gas_request(r#"{"single":1,"ekubo_single":1,"dual":"13390350693507","tri":0}"#)
+                .unwrap();
+        req.base_fee_wei = U256::ONE;
+        req.max_legs = 2;
+        req.probe_sizes_reth_wei = vec![U256::from_u128(2 * WAD)];
+        let tie = optimize_cl_split_ladder(&req).unwrap().ladder.remove(0);
+        assert!(!tie.is_split);
+        assert_eq!(tie.total_extra_gas_wei, U256::ONE);
+        req.route_gas.as_mut().unwrap().dual = U256::from_u64(13_390_350_693_506);
+        let cheaper = optimize_cl_split_ladder(&req).unwrap().ladder.remove(0);
+        assert!(cheaper.is_split);
+        assert_eq!(cheaper.savings_vs_best_single_wei, U256::ONE);
+    }
+
+    #[test]
+    fn route_gas_dust_does_not_abort_the_ladder() {
+        let mut req = route_gas_request(
+            r#"{"single":215320,"ekubo_single":326836,"dual":263820,"tri":406678}"#,
+        )
+        .unwrap();
+        req.base_fee_wei = U256::from_u64(27_000_000_000);
+        req.probe_sizes_reth_wei =
+            vec![U256::from_u64(3), U256::from_u64(1_000_000_000_000_000_000)];
+        let plans = optimize_cl_split_ladder(&req).unwrap().ladder;
+        assert_eq!(plans.len(), 2);
+        let spread = plans[0].spread_bps.unwrap();
+        assert!(spread < i128::from(i64::MIN));
+        assert!(plans[1].feasible);
+        let rate = U256::from_u64(BPS_SCALE);
+        let limit = U256::from_u128(i128::MIN.unsigned_abs())
+            .checked_add(rate)
+            .unwrap();
+        assert_eq!(compute_spread_bps(rate, limit).unwrap(), i128::MIN);
+        assert!(compute_spread_bps(rate, limit.checked_add(U256::ONE).unwrap()).is_err());
+    }
+
+    #[test]
+    fn route_gas_preserves_discounted_three_leg_candidates() {
+        let mut req = route_gas_request(
+            r#"{"single":215320,"ekubo_single":215320,"dual":263820,"tri":190000}"#,
+        )
+        .unwrap();
+        req.pools.truncate(3);
+        req.probe_sizes_reth_wei = vec![U256::from_u64(3), U256::from_u64(4), U256::from_u64(37)];
+        for plan in optimize_cl_split_ladder(&req).unwrap().ladder {
+            assert_eq!(plan.legs.len(), 3);
+            assert!(plan.legs.iter().all(|leg| leg.reth_out_wei >= U256::ONE));
+            assert_eq!(
+                plan.total_extra_gas_wei,
+                U256::from_u64(190_000_000_000_000)
+            );
+            assert!(plan.savings_vs_best_single_wei > U256::ZERO);
+        }
+        // At zero gas price there is no discount. The legacy allocation must survive.
+        req.base_fee_wei = U256::ZERO;
+        let free = optimize_cl_split_ladder(&req).unwrap();
+        req.route_gas = None;
+        assert_eq!(free, optimize_cl_split_ladder(&req).unwrap());
+    }
+
+    #[test]
+    fn route_gas_uses_actual_leg_count_and_safe_pruning_floor() {
+        // With the old 2-leg gas floor this cheaper three-leg route would be pruned.
+        let mut req =
+            route_gas_request(r#"{"single":1,"ekubo_single":2,"dual":10000000,"tri":10000}"#)
+                .unwrap();
+        req.probe_sizes_reth_wei = vec![U256::from_u128(5 * WAD), U256::from_u128(20 * WAD)];
+        for plan in optimize_cl_split_ladder(&req).unwrap().ladder {
+            let gas = U256::from_u64(10_000_000_000_000);
+            assert_eq!(plan.legs.len(), 3);
+            assert_eq!(plan.legs[0].marginal_gas_wei, U256::ZERO);
+            assert_eq!(plan.legs[1].marginal_gas_wei, gas);
+            assert_eq!(plan.legs[2].marginal_gas_wei, U256::ZERO);
+            assert_eq!(plan.total_extra_gas_wei, gas);
+            assert_eq!(
+                plan.total_all_in_cost_wei,
+                plan.total_eth_in_wei.unwrap().checked_add(gas)
+            );
+        }
+        let mut req =
+            route_gas_request(r#"{"single":1000,"ekubo_single":1000,"dual":2000,"tri":10000000}"#)
+                .unwrap();
+        req.probe_sizes_reth_wei = vec![U256::from_u128(2 * WAD)];
+        let plan = optimize_cl_split_ladder(&req).unwrap().ladder.remove(0);
+        assert_eq!(plan.legs.len(), 2);
+        assert_eq!(plan.legs[0].marginal_gas_wei, U256::ZERO);
+        assert_eq!(
+            plan.legs[1].marginal_gas_wei,
+            U256::from_u64(2_000_000_000_000)
+        );
+        assert_eq!(
+            plan.savings_vs_best_single_wei,
+            U256::from_u64(12_390_350_693_506)
+        );
     }
 
     #[test]
@@ -5457,6 +5737,7 @@ mod tests {
                 pools: pools.clone(),
                 probe_sizes_reth_wei: probe_sizes.clone(),
                 incremental_leg_gas: U256::from_u64(48_500),
+                route_gas: None,
                 max_legs: DEFAULT_MAX_LEGS,
                 grid_chunks: DEFAULT_GRID_CHUNKS,
                 max_tick_steps: DEFAULT_MAX_TICK_STEPS,
@@ -5494,6 +5775,7 @@ mod tests {
             pools: pools_pf.clone(),
             probe_sizes_reth_wei: vec![U256::from_u64(1_000); MAX_SPLIT_LADDER_PROBE_SIZES + 1],
             incremental_leg_gas: default_incremental_leg_gas(),
+            route_gas: None,
             max_legs: DEFAULT_MAX_LEGS,
             grid_chunks: DEFAULT_GRID_CHUNKS,
             max_tick_steps: DEFAULT_MAX_TICK_STEPS,
@@ -5510,6 +5792,7 @@ mod tests {
             pools: bad_pf_pools,
             probe_sizes_reth_wei: vec![U256::from_u128(100_000_000_000_000_000)],
             incremental_leg_gas: default_incremental_leg_gas(),
+            route_gas: None,
             max_legs: DEFAULT_MAX_LEGS,
             grid_chunks: DEFAULT_GRID_CHUNKS,
             max_tick_steps: DEFAULT_MAX_TICK_STEPS,

@@ -46,13 +46,13 @@ nodes.get('score-candidate').files = [{size:raw.length, text:async()=>raw}];
 nodes.get('score-policy').files = [{size:2, text:async()=>'{}'}];
 globalThis.fetch = async (url, options) => {
   assert.equal(options.body, '{"candidate":'+raw+',"policy":{}}');
-  return {ok:true,text:async()=>JSON.stringify({score_bps:9000,action:'simulate_entry',
-    execution_eligible:false,evidence_level:'normalized_import_not_raw_attestation'})};
+  return Response.json({score_bps:9000,action:'simulate_entry',
+    execution_eligible:false,evidence_level:'normalized_import_not_raw_attestation'});
 };
 module.wireResearch();
 await nodes.get('score-form').handler({preventDefault(){}});
 assert.match(nodes.get('score-result').textContent, /simulate_entry/);
-globalThis.fetch = async () => ({ok:false});
+globalThis.fetch = async () => Response.json({}, {status:422});
 await nodes.get('score-form').handler({preventDefault(){}});
 assert.equal(nodes.get('score-result').textContent, '');
 assert.equal(nodes.get('score-submit').disabled, false);

@@ -1,4 +1,4 @@
-import { $, esc, parseJsonExact, fmtTime, renderTable, FETCH_TIMEOUT_MS } from "./core.js";
+import { $, esc, parseJsonExact, fmtTime, renderTable, scoreResearch } from "./core.js";
 
 export function batchRequestBody(raw) {
   if (raw.length > 10_000_000) throw new Error("input too large");
@@ -50,12 +50,8 @@ export function wireBatchResearch() {
     try {
       const file = $("batch-score-input").files[0];
       if (!file || file.size > 10_000_000) throw new Error("invalid file");
-      const response = await fetch("/api/v1/research/batch-score", {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: batchRequestBody(await file.text()), signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
-      if (!response.ok) throw new Error("batch failed");
-      const value = parseJsonExact(await response.text()), view = batchView(value);
+      const value = await scoreResearch("batch", batchRequestBody(await file.text()));
+      const view = batchView(value);
       renderTable("batch-score-table", ["链", "合约", "来源", "关注度", "研究分", "状态", "提案", "阻塞原因"],
         view.candidateRows, "此导入周期没有候选；不代表数据源可用或市场没有机会。");
       renderTable("batch-exit-table", ["链", "合约", "退出提案", "原因", "阻塞原因"],

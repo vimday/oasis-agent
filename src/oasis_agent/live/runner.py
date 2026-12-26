@@ -1380,7 +1380,8 @@ class LiveLoop:
         """Reserve one automatic attempt durably before reading a pending transaction."""
         s = self.state
         pending = s.pending
-        assert pending is not None
+        if pending is None:
+            raise ChainError("cannot poll without a pending transaction")
 
         def halt() -> str:
             s.halted = (
@@ -1405,7 +1406,8 @@ class LiveLoop:
 
     def _resolve_pending(self) -> str:
         s = self.state
-        assert s.pending is not None
+        if s.pending is None:
+            raise ChainError("cannot settle without a pending transaction")
         p = s.pending
         receipt = self._verified_receipt(p)
         if receipt is not None:
@@ -1549,7 +1551,8 @@ class LiveLoop:
             raise ChainError("position outcome unresolved (details redacted)") from None
 
     def _burned_in(self, receipt: dict[str, Any]) -> bool:
-        assert self.state.position is not None
+        if self.state.position is None:
+            raise ChainError("burn verification requires the original position")
         owner = "0x" + "0" * 24 + self.c.account[2:]
         token = "0x" + f"{self.state.position.token_id:064x}"
         return any(
@@ -1599,7 +1602,8 @@ class LiveLoop:
             s.paper_usdc -= used1 + 1
             s.position = Position(-m.block, a["lower"], a["upper"], a["liquidity"], m.timestamp)
         elif kind == "burn":
-            assert s.position is not None
+            if s.position is None:
+                raise ChainError("paper burn requires an open position")
             got0, got1 = position_amounts(
                 m.sqrt_price, s.position.lower, s.position.upper, s.position.liquidity
             )

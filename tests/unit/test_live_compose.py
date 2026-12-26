@@ -3,12 +3,12 @@
 import copy
 import json
 import os
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from oasis_agent import commands
 from oasis_agent.models.common import sha256_hex
 from scripts import verify_live_compose as cli
 
@@ -133,7 +133,7 @@ def test_parser_gets_no_host_credentials_or_compose_overrides(document, monkeypa
                 service["environment"] = {k: env.get(k) for k in cli.RPC_NAMES}
         return SimpleNamespace(stdout=json.dumps(result).encode())
 
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(commands, "run", run)
     report = cli.inspect()
     assert len(calls) == 2 and report["passed"] is True
     assert report["execution_eligible"] is False and report["network_calls"] == 0
@@ -160,7 +160,7 @@ def test_policy_refuses_file_replacement_during_expansion(document, monkeypatch,
             result["services"][name]["environment"] = {k: env.get(k) for k in cli.RPC_NAMES}
         return SimpleNamespace(stdout=json.dumps(result).encode())
 
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(commands, "run", run)
     with pytest.raises(ValueError, match="changed during verification"):
         cli.inspect()
     assert parsed == [original, original]

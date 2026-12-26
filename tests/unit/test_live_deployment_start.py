@@ -3,11 +3,11 @@
 import json
 import os
 import stat
-import subprocess
 from dataclasses import asdict, replace
 
 import pytest
 
+from oasis_agent import commands
 from oasis_agent.live.gas_oracle import LEGACY_PIN_NAMES
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.reporting import live_release as release_module
@@ -194,7 +194,7 @@ def setup(tmp_path, monkeypatch, fault=None, *, observed_envs=None, overlap=None
             )
         if args[:2] == ["volume", "inspect"]:
             if fault == "missing_volume":
-                raise subprocess.CalledProcessError(1, args, stderr=b"SECRET")
+                raise commands.Failed(1, stderr=b"SECRET")
             return canonical_json(
                 [
                     {
@@ -216,15 +216,15 @@ def setup(tmp_path, monkeypatch, fault=None, *, observed_envs=None, overlap=None
             assert {"--pull=never", "--network=none", "--read-only"} <= set(args)
             assert not {"--mount", "--volume", "--env", "--env-file"} & set(args)
             if guard_exists:
-                raise subprocess.CalledProcessError(1, args, stderr=b"SECRET conflict")
+                raise commands.Failed(1, stderr=b"SECRET conflict")
             guard_exists = True
             if fault == "guard_create_timeout":
-                raise subprocess.TimeoutExpired(args, 60, output=b"SECRET")
+                raise commands.TimedOut("synthetic timeout")
             return (GUARD_ID + "\n").encode()
         if args[0] == "rm":
             assert guard_exists and args == ["rm", GUARD_ID]
             if fault == "guard_cleanup":
-                raise subprocess.CalledProcessError(1, args, stderr=b"SECRET cleanup")
+                raise commands.Failed(1, stderr=b"SECRET cleanup")
             guard_exists = False
             return GUARD_ID.encode()
         if args[0] == "run":
@@ -240,14 +240,13 @@ def setup(tmp_path, monkeypatch, fault=None, *, observed_envs=None, overlap=None
                 x in " ".join(args) for x in ("canary-keys", "authority-socket", "SECRET")
             )
             if fault == "state_refused":
-                raise subprocess.CalledProcessError(3, args, output=b"SECRET")
+                raise commands.Failed(3, output=b"SECRET")
             if fault in {"state_stop", "state_generic", "state_extra", "state_wrong_exit"}:
                 refusal = dict(GENERIC_REFUSAL if fault == "state_generic" else STOP_REFUSAL)
                 if fault == "state_extra":
                     refusal["debug"] = "SECRET"
-                raise subprocess.CalledProcessError(
+                raise commands.Failed(
                     1 if fault == "state_wrong_exit" else 3,
-                    args,
                     output=canonical_json(refusal),
                     stderr=b"SECRET",
                 )
@@ -326,9 +325,9 @@ def setup(tmp_path, monkeypatch, fault=None, *, observed_envs=None, overlap=None
         if overlap is not None and sum(a[0] == "compose" for a, _ in calls) == 1:
             overlap()
         if fault == "timeout":
-            raise subprocess.TimeoutExpired(args, 60, output=b"SECRET")
+            raise commands.TimedOut("synthetic timeout")
         if fault == "partial_failure":
-            raise subprocess.CalledProcessError(1, args, stderr=b"SECRET")
+            raise commands.Failed(1, stderr=b"SECRET")
         return b"SECRET output must never be logged"
 
     monkeypatch.setattr(cli, "command", command)
@@ -607,7 +606,7 @@ def test_guard_creation_uncertainty_keeps_ownership_evidence(tmp_path, monkeypat
         result = original_command(args, env, **kwargs)
         if args[0] == "create":
             if failure == "timeout":
-                raise subprocess.TimeoutExpired(args, 60, output=b"SECRET")
+                raise commands.TimedOut("synthetic timeout")
             if failure == "crash":
                 raise ProcessDeath
             return b"SECRET invalid ID"

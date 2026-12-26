@@ -78,7 +78,8 @@ def normalize(
             share = claim(
                 item.get("amount_percentage" if provider == "gmgn" else "holdPercent"), unit
             )
-            assert not isinstance(amount, bool) and not isinstance(share, bool)
+            if isinstance(amount, bool) or isinstance(share, bool):
+                raise ValueError("boolean holder amount or share")
             holders.append(
                 HolderClaim(
                     address=address.lower(),

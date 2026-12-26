@@ -1774,6 +1774,23 @@ mod tests {
         assert_eq!(ladder[4]["feasible"], true);
         assert_eq!(ladder[4]["is_split"], true);
         assert_eq!(ladder[4]["best_single_venue"], Value::Null);
+
+        // Express the legacy schedule as explicit route totals, setting the
+        // fallback to zero so silently ignoring route_gas cannot pass.
+        let mut explicit: Value = serde_json::from_slice(valid_req.as_bytes()).unwrap();
+        explicit["incremental_leg_gas"] = json!(0);
+        explicit["route_gas"] = json!({
+            "single": 0, "ekubo_single": "0", "dual": 55_000, "tri": "110000"
+        });
+        let explicit = CString::new(explicit.to_string()).unwrap();
+        for entry in [
+            oasis_optimize_cl_split_json,
+            oasis_optimize_cl_split_ladder_json,
+        ] {
+            let ptr = unsafe { entry(explicit.as_ptr()) };
+            let response: Value = serde_json::from_str(&read_and_free(ptr)).unwrap();
+            assert_eq!(response, valid_resp);
+        }
     }
 
     #[test]

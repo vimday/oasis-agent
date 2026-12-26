@@ -11,7 +11,6 @@ import json
 import os
 import shutil
 import socket
-import subprocess  # nosec B404 - bounded local anvil/forge execution only
 import sys
 import time
 from collections.abc import Sequence
@@ -27,6 +26,7 @@ from eth_account.signers.local import LocalAccount
 from eth_hash.auto import keccak
 from eth_utils import to_checksum_address
 
+from oasis_agent import commands
 from oasis_agent.execution.atomic_bundle import (
     AtomicCycleIntent,
     PrecheckGuardSpec,
@@ -120,12 +120,10 @@ def _load_or_build_artifacts(contracts_out_dir: Path) -> dict[str, dict[str, Any
             raise RuntimeError(
                 f"compiled artifacts missing ({', '.join(missing)}) and forge binary not found"
             )
-        contracts_root = contracts_out_dir.parent
-        subprocess.run(  # nosec B603 - fixed local foundry build invocation
+        contracts_root = contracts_out_dir.parent.resolve()
+        commands.run(
             [forge_bin, "build", "--root", str(contracts_root)],
-            shell=False,
             check=True,
-            capture_output=True,
             text=True,
             timeout=180,
         )
@@ -1156,7 +1154,7 @@ def run_anvil_profit_e2e(
     url = f"http://127.0.0.1:{port}"
     _require(url.startswith("http://127.0.0.1:"), "Anvil URL must bind strictly to 127.0.0.1")
 
-    process = subprocess.Popen(  # nosec B603 - fixed local anvil binary on loopback port
+    process = commands.Child(
         [
             anvil_bin,
             "--host",
@@ -1173,9 +1171,6 @@ def run_anvil_profit_e2e(
             ANVIL_HARDFORK,
             "--silent",
         ],
-        shell=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
     )
     try:
         with _wait_for_anvil_ready(url, timeout_s=anvil_timeout_s) as rpc:
@@ -1239,13 +1234,7 @@ def run_anvil_profit_e2e(
                 _write_immutable_json(out_path, report)
             return report
     finally:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+        process.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1275,7 +1264,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_path=args.out,
             contracts_out_dir=args.contracts_out_dir,
         )
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"anvil E2E verification failed: {exc}", file=sys.stderr)
         return 2
 

@@ -262,7 +262,11 @@ def select_optimal_pga_bid(
             best_bid = bid_wei
             best_eval = result
 
-    assert best_eval is not None
+    if best_eval is None:
+        return _fail_closed_quote(
+            win_net_usd_micros=pre_tip_edge_usd,
+            capped_by=_NO_POSITIVE_EV_CAP,
+        )
     best_ev, best_win_prob, best_rev_prob, best_win_net, best_revert_cost = best_eval
     should_bid = best_ev >= policy.min_ev_usd_micros and best_win_net > 0
 

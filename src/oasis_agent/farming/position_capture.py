@@ -88,10 +88,11 @@ class _CapturedCalls:
             else:
                 if not header_positions:
                     raise ValueError("position call precedes opening header")
-                if len(params) != 2 or not isinstance(params[0], dict):
+                if len(params) != 2:
                     raise ValueError("invalid position call parameters")
                 call, pin = params
-                assert isinstance(call, dict)
+                if not isinstance(call, dict):
+                    raise ValueError("invalid position call parameters")
                 if set(call) != {"to", "data"}:
                     raise ValueError("position call cannot include overrides or ambient context")
                 if (

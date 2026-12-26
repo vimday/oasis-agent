@@ -355,6 +355,7 @@ class UnifiedCandidateArbiter:
         self._inventory_conflicts_prevented = 0
         self._stale_epoch_rejections = 0
 
+        self._durable = db_path is not None
         self._conn: sqlite3.Connection | None = None
         if db_path is not None:
             resolved = Path(db_path)
@@ -363,9 +364,13 @@ class UnifiedCandidateArbiter:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA synchronous=FULL")
             conn.execute("PRAGMA foreign_keys=ON")
+            try:
+                self._init_schema(conn)
+                self._load_and_verify(conn)
+            except BaseException:
+                conn.close()
+                raise
             self._conn = conn
-            self._init_schema()
-            self._load_and_verify()
 
     @property
     def policy(self) -> ArbiterPolicy:
@@ -393,9 +398,9 @@ class UnifiedCandidateArbiter:
     ) -> None:
         self.close()
 
-    def _init_schema(self) -> None:
-        assert self._conn is not None
-        self._conn.execute(
+    @staticmethod
+    def _init_schema(conn: sqlite3.Connection) -> None:
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS reservations (
                 candidate_id TEXT PRIMARY KEY,
@@ -425,7 +430,7 @@ class UnifiedCandidateArbiter:
             )
             """
         )
-        self._conn.execute(
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS arbiter_state (
                 state_key TEXT PRIMARY KEY,
@@ -438,9 +443,8 @@ class UnifiedCandidateArbiter:
     def _state_digest(self, key: str, value: str) -> str:
         return _canonical_digest({"state_key": key, "state_value": value})
 
-    def _load_and_verify(self) -> None:
-        assert self._conn is not None
-        state_rows = self._conn.execute(
+    def _load_and_verify(self, conn: sqlite3.Connection) -> None:
+        state_rows = conn.execute(
             "SELECT state_key, state_value, row_digest FROM arbiter_state"
         ).fetchall()
         for row in state_rows:
@@ -461,7 +465,7 @@ class UnifiedCandidateArbiter:
             elif key == "last_audit_digest":
                 self._last_audit_digest = value
 
-        rows = self._conn.execute("SELECT * FROM reservations").fetchall()
+        rows = conn.execute("SELECT * FROM reservations").fetchall()
         for row in rows:
             try:
                 pools_raw = json.loads(str(row["pools_json"]))
@@ -508,10 +512,10 @@ class UnifiedCandidateArbiter:
                 )
             self._records[record.candidate_id] = record
 
-    def _upsert_record_sql(self, record: _ReservationRecord) -> None:
-        assert self._conn is not None
+    @staticmethod
+    def _upsert_record_sql(conn: sqlite3.Connection, record: _ReservationRecord) -> None:
         digest = record.row_digest()
-        self._conn.execute(
+        conn.execute(
             """
             INSERT OR REPLACE INTO reservations (
                 candidate_id, lane, status, chain_id, account, epoch_id,
@@ -557,9 +561,8 @@ class UnifiedCandidateArbiter:
             ),
         )
 
-    def _upsert_state_sql(self, key: str, value: str) -> None:
-        assert self._conn is not None
-        self._conn.execute(
+    def _upsert_state_sql(self, conn: sqlite3.Connection, key: str, value: str) -> None:
+        conn.execute(
             """
             INSERT OR REPLACE INTO arbiter_state (state_key, state_value, row_digest)
             VALUES (?, ?, ?)
@@ -567,28 +570,35 @@ class UnifiedCandidateArbiter:
             (key, value, self._state_digest(key, value)),
         )
 
+    def _writer(self) -> sqlite3.Connection | None:
+        if self._durable and self._conn is None:
+            raise ArbiterError("durable reservation journal is closed")
+        return self._conn
+
     def _persist_records_tx(self, records: tuple[_ReservationRecord, ...]) -> None:
-        if self._conn is None:
+        conn = self._writer()
+        if conn is None:
             return
-        self._conn.execute("BEGIN IMMEDIATE")
+        conn.execute("BEGIN IMMEDIATE")
         try:
             for record in records:
-                self._upsert_record_sql(record)
-            self._conn.execute("COMMIT")
+                self._upsert_record_sql(conn, record)
+            conn.execute("COMMIT")
         except Exception:
-            self._conn.execute("ROLLBACK")
+            conn.execute("ROLLBACK")
             raise
 
     def _persist_state_tx(self, pairs: tuple[tuple[str, str], ...]) -> None:
-        if self._conn is None:
+        conn = self._writer()
+        if conn is None:
             return
-        self._conn.execute("BEGIN IMMEDIATE")
+        conn.execute("BEGIN IMMEDIATE")
         try:
             for key, value in pairs:
-                self._upsert_state_sql(key, value)
-            self._conn.execute("COMMIT")
+                self._upsert_state_sql(conn, key, value)
+            conn.execute("COMMIT")
         except Exception:
-            self._conn.execute("ROLLBACK")
+            conn.execute("ROLLBACK")
             raise
 
     def _reject(

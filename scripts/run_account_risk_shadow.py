@@ -20,7 +20,6 @@ configuration.
 
 import argparse
 import json
-import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -28,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from oasis_agent import commands
 from oasis_agent.errors import RpcError
 from oasis_agent.evidence.rpc_validation import rpc_quantity
 from oasis_agent.models.common import canonical_json, sha256_hex
@@ -344,7 +344,7 @@ def main() -> None:
             max_requests=args.max_requests,
         )
         try:
-            completed = subprocess.run(command, capture_output=True, check=False)
+            completed = commands.run(command, timeout=900, check=False)
         except OSError:
             return _INVALID_CONFIGURATION
         if completed.returncode == 0:

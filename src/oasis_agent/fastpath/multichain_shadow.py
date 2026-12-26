@@ -32,6 +32,7 @@ Three properties this module is responsible for:
 import argparse
 import gzip
 import json
+import re
 import ssl
 import threading
 import time
@@ -121,6 +122,11 @@ class Chain:
     # verified on-chain via factory.tickSpacingToFee(int24) on 2026-12-03; pricing reads pool fee().
     aero_cl: tuple[tuple[str, tuple[tuple[int, int], ...], str], ...] = ()
     state_view: str | None = None
+
+    def require_state_view(self) -> str:
+        if not self.state_view:
+            raise RuntimeError(f"chain {self.chain_id} lacks a V4 StateView")
+        return self.state_view
 
 
 CHAINS = {
@@ -379,7 +385,8 @@ class Lane:
         raw = self.call(
             "eth_call", [{"to": MULTICALL3, "data": _encode_aggregate3_calldata(calls)}, pin]
         )
-        assert isinstance(raw, str)
+        if not isinstance(raw, str) or len(raw) % 2 or re.fullmatch(r"0x[0-9a-fA-F]+", raw) is None:
+            raise RuntimeError("malformed multicall response")
         return _decode_aggregate3_results(bytes.fromhex(raw[2:]), len(calls)), raw
 
 
@@ -398,6 +405,11 @@ class Spec:
     # Declares how the priced fee is obtained. None means a configured constant that this module
     # never reads on chain (an immutable pair fee); the summary reports it as an unverified model.
     fee_spec: VenueFeeSpec | None = None
+
+    def decode_fee(self, raw: bytes) -> int:
+        if self.fee_spec is None:
+            raise RuntimeError(f"{self.pool_id} lacks a fee source for the quoted block")
+        return decode_venue_fee(self.fee_spec, raw)
 
 
 def _velo_fee_spec(chain: Chain, venue: str) -> VenueFeeSpec:
@@ -650,8 +662,7 @@ def price_calls(chain: Chain, specs: list[Spec]) -> list[tuple[str, bool, bytes]
             calls += [(s.pool_id, False, sel("slot0()")), (s.pool_id, False, sel("liquidity()"))]
         else:
             args = (bytes.fromhex(s.pool_id[2:]),)
-            sv = chain.state_view
-            assert sv is not None
+            sv = chain.require_state_view()
             calls += [
                 (sv, False, sel("getSlot0(bytes32)", ["bytes32"], args)),
                 (sv, False, sel("getLiquidity(bytes32)", ["bytes32"], args)),
@@ -664,9 +675,8 @@ def price_calls(chain: Chain, specs: list[Spec]) -> list[tuple[str, bool, bytes]
 
 def bitmap_call(chain: Chain, s: Spec, word: int) -> tuple[str, bool, bytes]:
     if s.kind == PoolKind.V4:
-        assert chain.state_view is not None
         return (
-            chain.state_view,
+            chain.require_state_view(),
             False,
             sel(
                 "getTickBitmap(bytes32,int16)",
@@ -679,9 +689,8 @@ def bitmap_call(chain: Chain, s: Spec, word: int) -> tuple[str, bool, bytes]:
 
 def tick_call(chain: Chain, s: Spec, tick: int) -> tuple[str, bool, bytes]:
     if s.kind == PoolKind.V4:
-        assert chain.state_view is not None
         return (
-            chain.state_view,
+            chain.require_state_view(),
             False,
             sel(
                 "getTickLiquidity(bytes32,int24)",
@@ -702,7 +711,7 @@ def read_state_with_coverage(
     if word_int(results[0][1], 0) != chain.chain_id:
         raise RuntimeError("pinned read chain id mismatch")
     nodes: dict[str, PoolNode] = {}
-    cl: dict[str, tuple[Spec, int, int, int, int]] = {}  # id -> spec, sqrtP, tick, liq, fee
+    cl: dict[str, tuple[Spec, int, int, int, int]] = {}  # id -> spec, sqrtP, tick, liq, spacing
     i = 1
     for s in specs:
         dec0 = chain.tokens.get(s.token0, 18)
@@ -717,8 +726,7 @@ def read_state_with_coverage(
             if _fee_call(s) is not None:
                 # A declared dynamic source is the only priced fee; the discovery value is never
                 # a fallback, so a missing or malformed word stops the read.
-                assert s.fee_spec is not None
-                fee = decode_venue_fee(s.fee_spec, results[i][1])
+                fee = s.decode_fee(results[i][1])
                 i += 1
             r0, r1 = word_int(raw, 0), word_int(raw, 1)
             if r0 and r1:
@@ -733,18 +741,18 @@ def read_state_with_coverage(
                 raise RuntimeError(f"{s.pool_id} is a V4 pool without a declared fee source")
             fee = calculate_swap_fee(word_int(slot, 3), word_int(slot, 2) >> 12)
         elif _fee_call(s) is not None:
-            assert s.fee_spec is not None
-            fee = decode_venue_fee(s.fee_spec, results[i][1])
+            fee = s.decode_fee(results[i][1])
             i += 1
         liquidity = word_int(liq, 0)
         if sqrt_p and liquidity:
-            cl[s.pool_id] = (s, sqrt_p, tick, liquidity, fee)
+            if type(s.spacing) is not int or s.spacing <= 0:
+                raise RuntimeError(f"{s.pool_id} requires positive tick spacing")
+            cl[s.pool_id] = (s, sqrt_p, tick, liquidity, s.spacing)
             nodes[s.pool_id] = replace(base, fee_pips=fee)
     windows = {}
     calls: list[tuple[str, bool, bytes]] = []
-    for pid, (s, _, tick, _, _) in cl.items():
-        assert s.spacing is not None
-        lower, upper, words = depth_window(tick, s.spacing, HALF_WORDS)
+    for pid, (s, _, tick, _, spacing) in cl.items():
+        lower, upper, words = depth_window(tick, spacing, HALF_WORDS)
         windows[pid] = (lower, upper, words, len(calls))
         calls += [bitmap_call(chain, s, w) for w in words]
     bitmaps, _ = lane.multicall(calls, block_hash) if calls else ([], "")
@@ -753,8 +761,7 @@ def read_state_with_coverage(
     bounds: dict[str, tuple[int, int]] = {}
     ticks_expected = 0
     for pid, (lower, upper, words, start) in windows.items():
-        s, _, tick, _, _ = cl[pid]
-        assert s.spacing is not None
+        s, _, tick, _, spacing = cl[pid]
         initialized = []
         for offset, w in enumerate(words):
             ok, raw = bitmaps[start + offset]
@@ -764,7 +771,7 @@ def read_state_with_coverage(
             while bits:
                 bit = (bits & -bits).bit_length() - 1
                 bits &= bits - 1
-                initialized.append((w * 256 + bit) * s.spacing)
+                initialized.append((w * 256 + bit) * spacing)
         ticks_expected += len(initialized)
         below = [t for t in initialized if t <= tick][-(TICKS_PER_SIDE + 1) :]
         above = [t for t in initialized if t > tick][: TICKS_PER_SIDE + 1]
@@ -797,8 +804,7 @@ def read_state_with_coverage(
             raise RuntimeError(f"{pid} bitmap marks an uninitialized or inconsistent tick")
         nets[pid][t] = net
     skipped = []
-    for pid, (s, sqrt_p, tick, liquidity, _) in cl.items():
-        assert s.spacing is not None
+    for pid, (s, sqrt_p, tick, liquidity, spacing) in cl.items():
         low, high = bounds[pid]
         template = nodes[pid]
         if s.kind == PoolKind.V4:
@@ -811,7 +817,7 @@ def read_state_with_coverage(
                 sqrt_price_x96=sqrt_p,
                 tick=tick,
                 liquidity=liquidity,
-                depth=ClDepth(s.spacing, low, high, nets[pid]),
+                depth=ClDepth(spacing, low, high, nets[pid]),
                 height=height,
             )
         except LogStateError as exc:
@@ -820,7 +826,7 @@ def read_state_with_coverage(
             continue
         if s.kind == PoolKind.V4:
             node = replace(
-                node, kind=PoolKind.V4, bitmap_tick_spacing=None, v4_tick_spacing=s.spacing
+                node, kind=PoolKind.V4, bitmap_tick_spacing=None, v4_tick_spacing=spacing
             )
         nodes[pid] = node
     coverage = SnapshotCoverage(
@@ -1055,7 +1061,7 @@ def scan_outcome(
                 native_net = str(c.net_profit * 10**18 // price)
             model_gross = max(0, c.amount_out - c.optimal_amount_in)
             full_cost = c.gas_cost_in_base + c.l1_fee_in_base
-            if not fee_model_known:
+            if venues is None or not fee_model_known:
                 hop_label = (
                     "+".join(venues.get(pid, "unknown") for pid in pool_ids)
                     if venues is not None
@@ -1071,7 +1077,6 @@ def scan_outcome(
                     reason="fee model unknown for at least one hop",
                 )
             elif error_table is None:
-                assert venues is not None
                 decision = ScreeningDecision(
                     status="not_estimable",
                     venue="+".join(venues[pid] for pid in pool_ids),
@@ -1082,7 +1087,6 @@ def scan_outcome(
                     reason="no registered model-error table supplied",
                 )
             else:
-                assert venues is not None
                 decision = screen_route(
                     error_table,
                     [venues[pid] for pid in pool_ids],
@@ -1267,7 +1271,14 @@ def main() -> None:
         audit_lane = Lane(root, "audit", chain.audit, policies, client)
         try:
             latest = main_lane.call("eth_getBlockByNumber", ["latest", False])
-            assert isinstance(latest, dict)
+            if (
+                not isinstance(latest, dict)
+                or not isinstance(latest.get("hash"), str)
+                or re.fullmatch(r"0x[0-9a-fA-F]{64}", latest["hash"]) is None
+                or not isinstance(latest.get("number"), str)
+                or re.fullmatch(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)", latest["number"]) is None
+            ):
+                raise RuntimeError("invalid latest block identity")
             specs = (
                 robinhood_specs(chain)
                 if chain.state_view

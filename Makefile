@@ -1,4 +1,5 @@
 .PHONY: install lock contract-install rust-check test lint format typecheck python-check frontend-check contract-check check report run-server
+.PHONY: security-check contract-security-check
 PYTHON ?= .venv/bin/python
 RUNNER ?= $(PYTHON)
 CARGO ?= cargo
@@ -32,7 +33,7 @@ format:
 	$(PYTHON) -m ruff format --check src tests scripts
 
 typecheck:
-	$(PYTHON) -m mypy src
+	MYPYPATH=src $(PYTHON) -m mypy --explicit-package-bases src scripts/check_*.py
 
 python-check: lint format typecheck test
 
@@ -46,7 +47,9 @@ contract-check:
 frontend-check:
 	$(PYTHON) -m scripts.check_dashboard
 
-check: python-check frontend-check contract-check
+# Slither cleans contracts/out and rebuilds without the mocks used by the Anvil drill.
+# Build and test the complete fixture set before Python consumes those artifacts.
+check: contract-check python-check frontend-check
 
 report:
 	PYTHONPATH=src $(PYTHON) scripts/analyze_benchmark.py --fixture --output reports/benchmark-hook-analysis.md
@@ -60,11 +63,11 @@ security-check:
 	# release and fail this gate on a version PyPI already serves, which is not a finding.
 	$(PYTHON) -m pip_audit --require-hashes --index-url https://pypi.org/simple \
 		-r requirements-dev.lock
-	$(PYTHON) -m bandit -r src scripts -ll
+	$(PYTHON) -m bandit -r src scripts --ignore-nosec
 	$(PYTHON) -m scripts.check_secrets
 
 contract-security-check:
-	cd contracts && VIRTUAL_ENV="$(abspath .venv)" ../.venv/bin/slither . --filter-paths node_modules --exclude-dependencies --fail-low
+	cd contracts && VIRTUAL_ENV="$(abspath .venv)" ../.venv/bin/slither . --filter-paths node_modules --exclude-dependencies --fail-pedantic
 
 # Offline fixed pipeline; exit 3 means retained inputs are incomplete, not trading approval.
 WORKFLOW ?= configs/workflow.current.json

@@ -32,6 +32,18 @@ Performance reports must record workload, environment, sample counts and the act
 `python -m scripts.benchmark_server_reads` creates temporary synthetic journals without RPC or keys.
 Its direct-call latency does not measure API throughput, market freshness or execution latency.
 
+## Security gates
+
+`make security-check` audits the locked dependency graph, runs Bandit over all of `src` and
+`scripts` at every severity and checks for new secret candidates. The `--ignore-nosec` option
+forces Bandit to inspect lines even when they carry a suppression comment. Keep the same
+threshold in the local development checks. Resolve new findings in the implementation.
+
+`make contract-security-check` runs Slither on first-party contracts with `--fail-pedantic`.
+The compiler rebuilds its output without test artifacts during that scan. Run the scan
+separately from `make check`. Use `cd contracts && forge build` to restore the complete
+test artifacts before invoking standalone Anvil tests.
+
 ## Working on the console
 
 The console ships as local ES modules and CSS inside the Python wheel; it does not need a bundler
@@ -46,7 +58,8 @@ or remote runtime assets. See [the implemented read-model architecture](docs/arc
 - Preserve unsubmitted editor state when refreshing runtime status.
 - Confirm keyboard navigation, narrow layouts and the full evidence-detail flow in a browser.
 
-`make frontend-check` checks every local JavaScript module and rejects missing or remote imports.
+`make frontend-check` links static ES modules from the HTML entrypoint without running the UI.
+It rejects unreachable modules, unresolved named imports and remote imports.
 The Python test gate also executes Node behavior tests and verifies every API has a console owner.
 
 ## Pull requests and disclosure

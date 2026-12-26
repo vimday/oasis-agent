@@ -131,7 +131,8 @@ class TransactionAuthority:
                 loop.store.save(s)
             raise
         reader = loop.receipt_costs
-        assert reader is not None
+        if reader is None:
+            raise ValueError("authority requires a receipt cost reader")
         deadline = nav_fresh_until(reader.store, market.nav_evidence, c, sources=reader.sources)
         try:
             self._admit(market, context)
@@ -166,7 +167,8 @@ class TransactionAuthority:
             raise ValueError("authority expired before key use")
         # Recheck after slow observation/simulation and reservation, bound to the nonce
         # the authority itself captured from both providers (enforced in _envelope).
-        assert market.valuation is not None
+        if market.valuation is None:
+            raise ValueError("authority requires a wallet valuation before signing")
         require_live_action(context["kind"], market.valuation.wallet.nonce)
         raw = sign_transaction(self.provider, fields)
         tx = SubmittedTransaction.from_signed(raw)
@@ -253,11 +255,18 @@ class TransactionAuthority:
         if len(fields) != 9 or fields[8] != []:
             raise ValueError("only canonical EIP-1559 without access list is supported")
         chain, nonce, priority, maximum, gas, target, value, data, _ = fields
-        for amount in (chain, nonce, priority, maximum, gas, value):
-            if type(amount) is not int or not 0 <= amount < 2**256:
-                raise ValueError("envelope integers must be canonical")
-        assert isinstance(nonce, int) and isinstance(priority, int) and isinstance(maximum, int)
-        assert isinstance(gas, int) and isinstance(value, int)
+        if (
+            type(chain) is not int
+            or type(nonce) is not int
+            or type(priority) is not int
+            or type(maximum) is not int
+            or type(gas) is not int
+            or type(value) is not int
+            or any(
+                not 0 <= amount < 2**256 for amount in (chain, nonce, priority, maximum, gas, value)
+            )
+        ):
+            raise ValueError("envelope integers must be canonical")
         if type(target) is not bytes or len(target) != 20 or type(data) is not bytes:
             raise ValueError("invalid transaction target/data")
         expected = action_call(

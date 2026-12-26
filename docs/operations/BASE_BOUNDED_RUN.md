@@ -16,6 +16,10 @@ range as a software limit. Each new attempt needs current authorization and fres
    volume. Use the selected local Docker Unix context. Export the existing
    `BASE_RPC_PRIMARY_ALT` (Alchemy) and `BASE_RPC_PRIMARY` (dRPC) from the secure
    operator environment; the command never sources a repository `.env`.
+   The built-in RPC readers and broadcaster connect directly to the configured
+   endpoints. They do not discover system proxies or use proxy environment
+   variables. If the network requires a proxy, leave both services stopped and
+   review the permitted route before any new run.
 2. Build and review the local image against the intended tracked source tree.
    Use `make live-docker LIVE_IMAGE=… LIVE_START_OUTPUT=reports/runs/<new-run> LIVE_TICKS=1`;
    create the parent directory if needed. The destination must be new and is

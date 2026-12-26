@@ -2560,8 +2560,10 @@ def run_multicall_campaign(
             nonlocal latest_mixed
             latest_mixed = None
             if mixed_capture is not None:
-                assert capture is not None and mixed_workers is not None
-                assert mixed_base_secondary_max_rpc_calls is not None
+                if capture is None or mixed_workers is None:
+                    raise ValueError("incomplete mixed campaign capture context")
+                if mixed_base_secondary_max_rpc_calls is None:
+                    raise ValueError("secondary RPC sublimit is required")
                 if (
                     mixed_capture.counts()[MIXED_OFFICIAL] + official_reads_per_head
                     > mixed_base_secondary_max_rpc_calls
@@ -2637,7 +2639,8 @@ def run_multicall_campaign(
             return read(active_rpc_transport)
 
         if base_newheads:
-            assert mixed_capture is not None
+            if mixed_capture is None:
+                raise ValueError("newHeads requires a mixed campaign journal")
             _reserve_rpc(3)
             head_session = NewHeadsSession(
                 out_dir / BASE_NEWHEADS_DIRECTORY,

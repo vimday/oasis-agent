@@ -64,11 +64,11 @@ module.wireBatchResearch();
 document.getElementById('batch-score-input').files=[{size:raw.length,text:async()=>raw}];
 globalThis.fetch=async(url,options)=>{
   assert.equal(url,'/api/v1/research/batch-score');assert.equal(options.body,raw);
-  return {ok:true,text:async()=>JSON.stringify(value)};
+  return Response.json(value);
 };
 await nodes.get('batch-score-form').submit({preventDefault(){}});
 assert.match(nodes.get('batch-score-result').textContent,/oasis.batch-score.v1/);
-globalThis.fetch=async()=>({ok:false});
+globalThis.fetch=async()=>Response.json({}, {status:422});
 await nodes.get('batch-score-form').submit({preventDefault(){}});
 assert.equal(nodes.get('batch-score-result').textContent,'');
 assert.equal(nodes.get('batch-score-table').children.length,0);
