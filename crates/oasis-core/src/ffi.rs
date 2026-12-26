@@ -23,6 +23,7 @@ use crate::graph_arb::{
 use crate::pool_math::{
     amount0_delta, amount1_delta, amounts_for_liquidity, serde_u128_str, sqrt_price_at_tick,
 };
+use crate::reth_block::{RethBlockEvalRequest, evaluate_reth_block};
 use crate::reth_burn::{RethBurnRequest, evaluate_reth_burn_ev};
 use crate::u256_math::U256;
 
@@ -1150,16 +1151,59 @@ pub unsafe extern "C" fn oasis_scan_tick_bitmaps_json(input_json: *const c_char)
     }
 }
 
+fn evaluate_reth_block_json_inner(raw: &str) -> anyhow::Result<String> {
+    let req: RethBlockEvalRequest = serde_json::from_str(raw)?;
+    let report = evaluate_reth_block(&req)?;
+    serialize_ok(report)
+}
+
+/// Evaluate a unified full-block Rocket Pool rETH decision (optional hardware `tickBitmap` scan,
+/// batched multi-tick split ladder with `ProtocolFee` + Wave 18 `route_gas`, and per-size EV +
+/// empirical bribe ranking) in ONE C-ABI JSON call.
+/// Callers must free the returned pointer with `oasis_core_free_str`.
+///
+/// # Safety
+/// `request_json` must either be null or point to a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oasis_evaluate_reth_block_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if request_json.is_null() {
+            return serialize_err("invalid_input: null request_json");
+        }
+        // SAFETY: Caller guarantees `request_json` points to a valid NUL-terminated C string.
+        let cstr = unsafe { std::ffi::CStr::from_ptr(request_json) };
+        let bytes = cstr.to_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_FFI_JSON_BYTES {
+            return serialize_err("invalid_input: empty or oversized buffer");
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => match evaluate_reth_block_json_inner(text) {
+                Ok(json_out) => json_out,
+                Err(err) => serialize_err(&err.to_string()),
+            },
+            Err(err) => serialize_err(&format!("invalid_utf8: {err}")),
+        }
+    }));
+
+    match outcome {
+        Ok(json_out) => into_c_string_ptr(json_out),
+        Err(_) => into_c_string_ptr(String::from(r#"{"ok":false,"error":"internal_panic"}"#)),
+    }
+}
+
 /// Free a string previously returned by `oasis_core_eval_json`,
 /// `oasis_evaluate_reth_burn_json`, `oasis_evaluate_cl_depth_json`,
 /// `oasis_optimize_cl_split_json`, `oasis_optimize_cl_split_ladder_json`,
-/// or `oasis_scan_tick_bitmaps_json`.
+/// `oasis_scan_tick_bitmaps_json`, or `oasis_evaluate_reth_block_json`.
 ///
 /// # Safety
 /// `ptr` must either be null or a pointer previously returned by `oasis_core_eval_json`,
 /// `oasis_evaluate_reth_burn_json`, `oasis_evaluate_cl_depth_json`,
 /// `oasis_optimize_cl_split_json`, `oasis_optimize_cl_split_ladder_json`,
-/// or `oasis_scan_tick_bitmaps_json` that has not already been freed.
+/// `oasis_scan_tick_bitmaps_json`, or `oasis_evaluate_reth_block_json` that has not already
+/// been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oasis_core_free_str(ptr: *mut c_char) {
     if ptr.is_null() {
@@ -1911,6 +1955,178 @@ mod tests {
         assert_eq!(
             lad_resp["result"]["ladder"][0]["total_eth_in_wei"],
             "5967336322398841549"
+        );
+    }
+
+    #[test]
+    fn ffi_evaluate_reth_block_json_roundtrip_and_fail_closed() {
+        // 1. Null, empty, malformed JSON, float, unknown field, and base_fee mismatch fail closed.
+        let null_ptr = unsafe { oasis_evaluate_reth_block_json(std::ptr::null()) };
+        let null_resp: Value = serde_json::from_str(&read_and_free(null_ptr)).unwrap();
+        assert_eq!(null_resp["ok"], false);
+
+        let empty = CString::new("").unwrap();
+        let empty_ptr = unsafe { oasis_evaluate_reth_block_json(empty.as_ptr()) };
+        let empty_resp: Value = serde_json::from_str(&read_and_free(empty_ptr)).unwrap();
+        assert_eq!(empty_resp["ok"], false);
+
+        let float_req = CString::new(
+            r#"{"block_number":26701700,"base_fee_wei":1.5,"protocol_rate_wad":"1178421092960049621","ladder":{"exchange_rate_wad":"1178421092960049621","base_fee_wei":"180903106","pools":[]}}"#,
+        )
+        .unwrap();
+        let float_ptr = unsafe { oasis_evaluate_reth_block_json(float_req.as_ptr()) };
+        let float_resp: Value = serde_json::from_str(&read_and_free(float_ptr)).unwrap();
+        assert_eq!(float_resp["ok"], false);
+
+        let unknown_req = CString::new(
+            r#"{"block_number":26701700,"base_fee_wei":"180903106","protocol_rate_wad":"1178421092960049621","rogue":1,"ladder":{"exchange_rate_wad":"1178421092960049621","base_fee_wei":"180903106","pools":[]}}"#,
+        )
+        .unwrap();
+        let unknown_ptr = unsafe { oasis_evaluate_reth_block_json(unknown_req.as_ptr()) };
+        let unknown_resp: Value = serde_json::from_str(&read_and_free(unknown_ptr)).unwrap();
+        assert_eq!(unknown_resp["ok"], false);
+        assert!(
+            unknown_resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown field")
+        );
+
+        let mismatch_req = CString::new(
+            serde_json::to_string(&json!({
+                "block_number": 26_701_700,
+                "base_fee_wei": "180903106",
+                "protocol_rate_wad": "1178421092960049621",
+                "ladder": {
+                    "exchange_rate_wad": "1178421092960049621",
+                    "base_fee_wei": "180903107",
+                    "pools": [],
+                    "probe_sizes_reth_wei": ["100000000000000000"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mismatch_ptr = unsafe { oasis_evaluate_reth_block_json(mismatch_req.as_ptr()) };
+        let mismatch_resp: Value = serde_json::from_str(&read_and_free(mismatch_ptr)).unwrap();
+        assert_eq!(mismatch_resp["ok"], false);
+        assert!(
+            mismatch_resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("base_fee_wei")
+        );
+
+        // 2. Full unified round-trip: bitmap scan + ladder (with protocol_fee & route_gas) + EV!
+        let valid_req = CString::new(
+            serde_json::to_string(&json!({
+                "block_number": 26_701_700,
+                "base_fee_wei": "180903106",
+                "protocol_rate_wad": "1178421092960049621",
+                "bitmap_scan": {
+                    "max_ticks_per_venue": 8,
+                    "venues": [
+                        {
+                            "venue": "univ4_eth_reth_c1acf514",
+                            "orientation": "eth_reth",
+                            "tick": -1369,
+                            "tick_spacing": 205,
+                            "words": [
+                                {
+                                    "word_pos": -1,
+                                    "word": "0x0200000000000000000000000000000000000000000000000000000000000000"
+                                }
+                            ]
+                        }
+                    ]
+                },
+                "ladder": {
+                    "exchange_rate_wad": "1178421092960049621",
+                    "base_fee_wei": "180903106",
+                    "pools": [
+                        {
+                            "venue": "univ4_eth_reth_c1acf514",
+                            "usable": true,
+                            "orientation": "eth_reth",
+                            "protocol": "univ4",
+                            "tick": -1369,
+                            "tick_spacing": 205,
+                            "liquidity": "3644117579514972831030",
+                            "sqrt_price_x96": "73988455748230334615423663893",
+                            "fee_pips": 20500,
+                            "protocol_fee": 4097000
+                        }
+                    ],
+                    "probe_sizes_reth_wei": ["100000000000000000", "5084749900694520684"],
+                    "route_gas": {
+                        "single": 215320,
+                        "ekubo_single": 326836,
+                        "dual": 263820,
+                        "tri": 406678
+                    }
+                },
+                "ev_config": {
+                    "inventory_state": {
+                        "reth_balance_wei": "1077000000000000001",
+                        "eth_balance_wei": "652000000000000000"
+                    },
+                    "risk_policy": {
+                        "max_inventory_eth_wei": "5000000000000000000",
+                        "max_basis_stress_bps": 200
+                    },
+                    "gas_profile": {
+                        "atomic_gas": 215320,
+                        "inventory_gas": 201968,
+                        "replenish_swap_gas": 130000,
+                        "dust_sentinel_saved_gas": 17100
+                    },
+                    "win_override": {
+                        "inventory_win_ppm": 800000,
+                        "inventory_lower_ppm": 600000,
+                        "inventory_upper_ppm": 950000,
+                        "inventory_win_level": "cell",
+                        "atomic_win_ppm": 500000,
+                        "atomic_lower_ppm": 300000,
+                        "atomic_upper_ppm": 700000,
+                        "atomic_win_level": "cell",
+                        "use_lower_bound": true
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let valid_ptr = unsafe { oasis_evaluate_reth_block_json(valid_req.as_ptr()) };
+        let valid_resp: Value = serde_json::from_str(&read_and_free(valid_ptr)).unwrap();
+        assert_eq!(valid_resp["ok"], true, "{valid_resp}");
+        let res = &valid_resp["result"];
+        assert_eq!(res["schema"], "oasis.rust-reth-block-eval.v1");
+        assert_eq!(res["block_number"], 26_701_700);
+        assert_eq!(res["base_fee_wei"], "180903106");
+        assert_eq!(res["protocol_rate_wad"], "1178421092960049621");
+        assert_eq!(res["execution_eligible"], false);
+        assert_eq!(res["release_permitted"], false);
+        assert_eq!(
+            res["bitmap_scan"]["results"][0]["initialized_ticks"],
+            json!([-1435])
+        );
+        assert_eq!(
+            res["ladder"]["ladder"][1]["total_eth_in_wei"],
+            "5967336322398841549"
+        );
+        let size_decisions = res["size_decisions"].as_array().unwrap();
+        assert_eq!(size_decisions.len(), 2);
+        assert_eq!(size_decisions[0]["atomic_gas"], 215320);
+        assert_eq!(size_decisions[1]["atomic_gas"], 215320);
+        assert!(res["best_size_reth_wei"].is_string());
+        assert_ne!(res["best_mode"], "skip");
+        assert!(
+            res["best_ev_wei"]
+                .as_str()
+                .unwrap()
+                .parse::<i128>()
+                .unwrap()
+                > 0
         );
     }
 }

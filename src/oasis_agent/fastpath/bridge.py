@@ -165,6 +165,9 @@ _CL_SPLIT_PLAN_BOOL_KEYS: Final[tuple[str, ...]] = (
     "feasible",
 )
 _CL_BITMAP_ORIENTATIONS: Final[frozenset[str]] = frozenset({"eth_reth", "reth_weth"})
+_RETH_BLOCK_SCHEMA: Final[str] = "oasis.rust-reth-block-eval.v1"
+_RETH_BLOCK_BOOL_KEYS: Final[frozenset[str]] = frozenset({"usable", "use_lower_bound"})
+_RETH_BLOCK_BRIBE_SOURCES: Final[frozenset[str]] = frozenset({"static_share", "empirical_traces"})
 
 
 def parse_int_str(value: object, name: str) -> int:
@@ -639,6 +642,157 @@ def _decode_cl_bitmap_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sanitize_reth_block_value(value: object, path: str, *, key_name: str | None = None) -> object:
+    """Recursively validate strict non-float unified block inputs and stringify large ints."""
+    if isinstance(value, float):
+        raise TypeError(f"{path} contains float value; strict integers only")
+    if isinstance(value, bool):
+        if key_name in _RETH_BLOCK_BOOL_KEYS:
+            return value
+        raise TypeError(f"{path} must not be a boolean")
+    if isinstance(value, int):
+        if value < _I64_MIN or value > _U64_MAX:
+            return str(value)
+        return value
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, Mapping):
+        out: dict[str, object] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(f"{path} keys must be strings")
+            out[k] = _sanitize_reth_block_value(v, f"{path}.{k}", key_name=k)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [
+            _sanitize_reth_block_value(item, f"{path}[{idx}]") for idx, item in enumerate(value)
+        ]
+    raise TypeError(f"{path} has unsupported value type {type(value).__name__}")
+
+
+def _decode_reth_block_decision(raw: object, prefix: str) -> dict[str, Any]:
+    """Decode and strictly validate one `RethBlockBurnDecision` from Rust FFI."""
+    if not isinstance(raw, Mapping):
+        raise FastpathCallError(f"reth_block FFI response {prefix} must be a JSON object")
+    decoded = _decode_reth_burn_result(raw)
+    bribe_source = raw.get("bribe_source")
+    if not isinstance(bribe_source, str) or bribe_source not in _RETH_BLOCK_BRIBE_SOURCES:
+        raise FastpathCallError(
+            f"reth_block FFI response {prefix}.bribe_source must be "
+            "static_share or empirical_traces"
+        )
+    raw_emp_inv = raw.get("empirical_inventory_bribe_wei")
+    raw_emp_atm = raw.get("empirical_atomic_bribe_wei")
+    decoded["bribe_source"] = bribe_source
+    decoded["empirical_inventory_bribe_wei"] = (
+        None
+        if raw_emp_inv is None
+        else parse_int_str(raw_emp_inv, f"{prefix}.empirical_inventory_bribe_wei")
+    )
+    decoded["empirical_atomic_bribe_wei"] = (
+        None
+        if raw_emp_atm is None
+        else parse_int_str(raw_emp_atm, f"{prefix}.empirical_atomic_bribe_wei")
+    )
+    return decoded
+
+
+def _decode_reth_block_size_decision(raw: object, idx: int) -> dict[str, Any]:
+    """Decode and strictly validate one `RethBlockSizeDecision` entry from Rust FFI."""
+    prefix = f"size_decisions[{idx}]"
+    if not isinstance(raw, Mapping):
+        raise FastpathCallError(f"reth_block FFI response {prefix} must be a JSON object")
+
+    raw_atomic_gas = raw.get("atomic_gas")
+    atomic_gas = (
+        None
+        if raw_atomic_gas is None
+        else _require_strict_int_field(raw, "atomic_gas", prefix, non_negative=True)
+    )
+    raw_dex_rate = raw.get("dex_rate_wad")
+    dex_rate_wad = (
+        None if raw_dex_rate is None else parse_int_str(raw_dex_rate, f"{prefix}.dex_rate_wad")
+    )
+    raw_spread = raw.get("spread_bps")
+    spread_bps = (
+        None if raw_spread is None else _require_strict_int_field(raw, "spread_bps", prefix)
+    )
+    raw_decision = raw.get("decision")
+    decision = (
+        None
+        if raw_decision is None
+        else _decode_reth_block_decision(raw_decision, f"{prefix}.decision")
+    )
+
+    return {
+        "reth_out_wei": parse_int_str(raw.get("reth_out_wei"), f"{prefix}.reth_out_wei"),
+        "feasible": _require_strict_bool_field(raw, "feasible", prefix),
+        "leg_count": _require_strict_int_field(raw, "leg_count", prefix, non_negative=True),
+        "atomic_gas": atomic_gas,
+        "dex_rate_wad": dex_rate_wad,
+        "spread_bps": spread_bps,
+        "selected_ev_wei": parse_int_str(raw.get("selected_ev_wei"), f"{prefix}.selected_ev_wei"),
+        "decision": decision,
+    }
+
+
+def _decode_reth_block_result(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate an `oasis_evaluate_reth_block_json` result payload."""
+    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+        raise FastpathCallError(
+            "reth_block FFI response violated fail-closed execution_eligible/release_permitted"
+        )
+    if raw.get("schema") != _RETH_BLOCK_SCHEMA:
+        raise FastpathCallError(
+            f"reth_block FFI response schema must be {_RETH_BLOCK_SCHEMA!r}, "
+            f"got {raw.get('schema')!r}"
+        )
+
+    raw_bitmap = raw.get("bitmap_scan")
+    bitmap_scan: dict[str, Any] | None
+    if raw_bitmap is None:
+        bitmap_scan = None
+    elif isinstance(raw_bitmap, Mapping):
+        bitmap_scan = _decode_cl_bitmap_result(raw_bitmap)
+    else:
+        raise FastpathCallError("reth_block FFI response bitmap_scan must be an object or null")
+
+    raw_ladder = raw.get("ladder")
+    if not isinstance(raw_ladder, Mapping):
+        raise FastpathCallError("reth_block FFI response missing ladder object")
+    ladder = _decode_cl_split_result(raw_ladder)
+
+    raw_size_decisions = raw.get("size_decisions")
+    if not isinstance(raw_size_decisions, list):
+        raise FastpathCallError("reth_block FFI response missing size_decisions list")
+    size_decisions = [
+        _decode_reth_block_size_decision(entry, idx) for idx, entry in enumerate(raw_size_decisions)
+    ]
+
+    raw_best_size = raw.get("best_size_reth_wei")
+    best_size_reth_wei = (
+        None if raw_best_size is None else parse_int_str(raw_best_size, "best_size_reth_wei")
+    )
+    best_mode = raw.get("best_mode")
+    if not isinstance(best_mode, str) or not best_mode:
+        raise FastpathCallError("reth_block FFI response best_mode must be a non-empty string")
+
+    return {
+        "schema": _RETH_BLOCK_SCHEMA,
+        "block_number": _require_strict_int_field(raw, "block_number", "root", non_negative=True),
+        "base_fee_wei": parse_int_str(raw.get("base_fee_wei"), "base_fee_wei"),
+        "protocol_rate_wad": parse_int_str(raw.get("protocol_rate_wad"), "protocol_rate_wad"),
+        "bitmap_scan": bitmap_scan,
+        "ladder": ladder,
+        "size_decisions": size_decisions,
+        "best_size_reth_wei": best_size_reth_wei,
+        "best_mode": best_mode,
+        "best_ev_wei": parse_int_str(raw.get("best_ev_wei"), "best_ev_wei"),
+        "execution_eligible": False,
+        "release_permitted": False,
+    }
+
+
 class FastpathBridge:
     """Thread-safe ctypes JSON FFI bridge to the Rust `oasis_core` shared library."""
 
@@ -689,6 +843,11 @@ class FastpathBridge:
             scan_tick_bitmaps_fn.argtypes = [ctypes.c_char_p]
             scan_tick_bitmaps_fn.restype = ctypes.c_void_p
 
+        eval_reth_block_fn = getattr(cdll, "oasis_evaluate_reth_block_json", None)
+        if eval_reth_block_fn is not None:
+            eval_reth_block_fn.argtypes = [ctypes.c_char_p]
+            eval_reth_block_fn.restype = ctypes.c_void_p
+
         self._cdll = cdll
         self._eval_fn = eval_fn
         self._free_fn = free_fn
@@ -697,6 +856,7 @@ class FastpathBridge:
         self._optimize_cl_split_fn = optimize_cl_split_fn
         self._optimize_cl_split_ladder_fn = optimize_cl_split_ladder_fn
         self._scan_tick_bitmaps_fn = scan_tick_bitmaps_fn
+        self._eval_reth_block_fn = eval_reth_block_fn
         self._v4_bitmap_steps_confirmed = False
         self._legacy_bitmap_steps_confirmed = False
 
@@ -1092,3 +1252,20 @@ class FastpathBridge:
 
         result = self._call_json_c_abi(self._scan_tick_bitmaps_fn, symbol, encoded)
         return _decode_cl_bitmap_result(result)
+
+    def evaluate_reth_block(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Evaluate full-block bitmap scan + split ladder + per-size EV in ONE C-ABI call."""
+        symbol = "oasis_evaluate_reth_block_json"
+        if self._eval_reth_block_fn is None:
+            raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
+        if not isinstance(request, Mapping):
+            raise TypeError("request must be a mapping")
+
+        sanitized = _sanitize_reth_block_value(request, "request")
+        try:
+            encoded = json.dumps(sanitized, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid rETH block FFI request payload: {exc}") from exc
+
+        result = self._call_json_c_abi(self._eval_reth_block_fn, symbol, encoded)
+        return _decode_reth_block_result(result)

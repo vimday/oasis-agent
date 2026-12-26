@@ -6,5 +6,6 @@ pub mod cl_multitick;
 pub mod ffi;
 pub mod graph_arb;
 pub mod pool_math;
+pub mod reth_block;
 pub mod reth_burn;
 pub mod u256_math;

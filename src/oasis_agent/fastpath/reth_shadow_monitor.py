@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal, Protocol, cast
 
 from oasis_agent.fastpath.bridge import FastpathBridge, FastpathCallError
-from oasis_agent.fastpath.burn_bribe_model import BribeModel, BribeQuantile
+from oasis_agent.fastpath.burn_bribe_model import BribeCell, BribeModel, BribeQuantile
 from oasis_agent.fastpath.burn_competition import (
     BASE_FEE_BAND_LABELS,
     BPS_SCALE,
@@ -57,6 +57,7 @@ from oasis_agent.fastpath.cl_multitick_router import (
     DEFAULT_MAX_TICK_STEPS,
     DEFAULT_SPLIT_LADDER_PROBE_SIZES_RETH_WEI,
     MultiVenueSplitPlan,
+    SplitRouteGas,
     TickLiquidityDelta,
     VenueSplitLeg,
     build_multivenue_split_ladder,
@@ -224,6 +225,63 @@ class TickBitmapKernelBridge(Protocol):
     def scan_tick_bitmaps(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
 
 
+class RethBlockKernelBridge(Protocol):
+    """Minimal FFI protocol implemented by :class:`FastpathBridge` for unified full-block eval."""
+
+    def evaluate_reth_block(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class RustUnifiedBlockAudit:
+    """Deterministic audit summary for one unified single-FFI ``evaluate_reth_block`` call."""
+
+    unified_calls: int
+    parity_mismatches: int
+    latency_ns: int
+    best_size_reth_wei: int | None
+    best_mode: str
+    best_ev_wei: int
+    parity_diffs: tuple[str, ...] = ()
+    execution_eligible: bool = False
+    release_permitted: bool = False
+
+    def __post_init__(self) -> None:
+        _check_strict_int(self.unified_calls, "unified_calls", non_negative=True)
+        _check_strict_int(self.parity_mismatches, "parity_mismatches", non_negative=True)
+        _check_strict_int(self.latency_ns, "latency_ns", non_negative=True)
+        if self.best_size_reth_wei is not None:
+            _check_positive_int(self.best_size_reth_wei, "best_size_reth_wei")
+        if not isinstance(self.best_mode, str) or not self.best_mode:
+            raise ValueError("best_mode must be a non-empty str")
+        _check_strict_int(self.best_ev_wei, "best_ev_wei")
+        if not isinstance(self.parity_diffs, tuple) or not all(
+            isinstance(item, str) for item in self.parity_diffs
+        ):
+            raise TypeError("parity_diffs must be a tuple of str")
+        if self.execution_eligible is not False or self.release_permitted is not False:
+            raise ValueError("RustUnifiedBlockAudit is shadow-only")
+
+    @property
+    def latency_us(self) -> int:
+        return self.latency_ns // _NS_PER_US
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "unified_calls": self.unified_calls,
+            "parity_mismatches": self.parity_mismatches,
+            "parity_diffs": list(self.parity_diffs),
+            "latency_ns": self.latency_ns,
+            "latency_us": self.latency_us,
+            "best_size_reth_wei": (
+                None if self.best_size_reth_wei is None else str(self.best_size_reth_wei)
+            ),
+            "best_mode": self.best_mode,
+            "best_ev_wei": str(self.best_ev_wei),
+            "execution_eligible": False,
+            "release_permitted": False,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class RustBitmapScanAudit:
     """Deterministic audit summary for one compiled Rust ``scan_tick_bitmaps`` parity check."""
@@ -337,6 +395,7 @@ class RethShadowConfig:
     bitmap_words_per_venue: int = DEFAULT_BITMAP_WORDS_PER_VENUE
     bitmap_max_ticks_per_venue: int = DEFAULT_BITMAP_MAX_TICKS_PER_VENUE
     bitmap_ekubo_steps: int = DEFAULT_BITMAP_EKUBO_STEPS
+    use_unified_rust_block: bool = False
     execution_eligible: bool = False
     release_permitted: bool = False
 
@@ -368,6 +427,8 @@ class RethShadowConfig:
             raise TypeError("use_rust_kernel must be a bool")
         if not isinstance(self.enable_split_routing, bool):
             raise TypeError("enable_split_routing must be a bool")
+        if not isinstance(self.use_unified_rust_block, bool):
+            raise TypeError("use_unified_rust_block must be a bool")
         if mode != RUST_SPLIT_MODE_OFF and not self.use_rust_kernel:
             raise ValueError(
                 f"rust_split_mode={mode!r} requires use_rust_kernel=True (--use-rust-kernel)"
@@ -377,6 +438,10 @@ class RethShadowConfig:
                 f"rust_split_mode={mode!r} requires enable_split_routing=True "
                 "(drop --no-split-routing)"
             )
+        if self.use_unified_rust_block and not self.use_rust_kernel:
+            raise ValueError("use_unified_rust_block=True requires use_rust_kernel=True")
+        if self.use_unified_rust_block and not self.enable_split_routing:
+            raise ValueError("use_unified_rust_block=True requires enable_split_routing=True")
 
     @classmethod
     def from_flags(
@@ -390,6 +455,7 @@ class RethShadowConfig:
         bitmap_words_per_venue: int = DEFAULT_BITMAP_WORDS_PER_VENUE,
         bitmap_max_ticks_per_venue: int = DEFAULT_BITMAP_MAX_TICKS_PER_VENUE,
         bitmap_ekubo_steps: int = DEFAULT_BITMAP_EKUBO_STEPS,
+        use_unified_rust_block: bool = False,
     ) -> RethShadowConfig:
         """Resolve CLI-style flags: unset ``rust_split_mode`` defaults to ``parity`` only when
         both ``use_rust_kernel`` and ``enable_split_routing`` are enabled, otherwise ``off``."""
@@ -397,6 +463,8 @@ class RethShadowConfig:
             raise TypeError("use_rust_kernel must be a bool")
         if not isinstance(enable_split_routing, bool):
             raise TypeError("enable_split_routing must be a bool")
+        if not isinstance(use_unified_rust_block, bool):
+            raise TypeError("use_unified_rust_block must be a bool")
         if rust_split_mode is None:
             resolved = (
                 RUST_SPLIT_MODE_PARITY
@@ -414,6 +482,7 @@ class RethShadowConfig:
             bitmap_words_per_venue=bitmap_words_per_venue,
             bitmap_max_ticks_per_venue=bitmap_max_ticks_per_venue,
             bitmap_ekubo_steps=bitmap_ekubo_steps,
+            use_unified_rust_block=use_unified_rust_block,
         )
 
     @property
@@ -431,6 +500,7 @@ class RethShadowConfig:
             "bitmap_words_per_venue": self.bitmap_words_per_venue,
             "bitmap_max_ticks_per_venue": self.bitmap_max_ticks_per_venue,
             "bitmap_ekubo_steps": self.bitmap_ekubo_steps,
+            "use_unified_rust_block": self.use_unified_rust_block,
             "execution_eligible": False,
             "release_permitted": False,
         }
@@ -1301,10 +1371,15 @@ class BlockShadowEvaluation:
     rust_bitmap_parity_mismatches: int = 0
     rust_bitmap_parity_diffs: tuple[str, ...] = ()
     rust_bitmap_latency_ns: int | None = None
+    unified_rust_block_audit: RustUnifiedBlockAudit | None = None
 
     def __post_init__(self) -> None:
         if self.execution_eligible is not False or self.release_permitted is not False:
             raise ValueError("BlockShadowEvaluation is shadow-only")
+        if self.unified_rust_block_audit is not None and not isinstance(
+            self.unified_rust_block_audit, RustUnifiedBlockAudit
+        ):
+            raise TypeError("unified_rust_block_audit must be a RustUnifiedBlockAudit or None")
         _check_strict_int(self.split_extra_leg_gas, "split_extra_leg_gas", non_negative=True)
         _check_strict_int(self.bitmap_refresh_blocks, "bitmap_refresh_blocks", non_negative=True)
         _check_bounded_int(self.bitmap_refresh_count, "bitmap_refresh_count", 0, 1)
@@ -1513,7 +1588,7 @@ class BlockShadowEvaluation:
         }
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "block_number": self.block_number,
             "block_hash": self.block_hash,
             "pricing_block_number": self.pricing_block_number,
@@ -1577,6 +1652,9 @@ class BlockShadowEvaluation:
             "execution_eligible": False,
             "release_permitted": False,
         }
+        if self.unified_rust_block_audit is not None:
+            out["unified_rust_block"] = self.unified_rust_block_audit.to_dict()
+        return out
 
     def compact_summary_dict(self) -> dict[str, Any]:
         """Compact single-line JSON summary for live console output."""
@@ -1638,6 +1716,11 @@ class BlockShadowEvaluation:
                 out["rust_bitmap_scans"] = self.rust_bitmap_scans
                 out["rust_bitmap_parity_mismatches"] = self.rust_bitmap_parity_mismatches
                 out["rust_bitmap_latency_us"] = self.rust_bitmap_latency_us
+        if self.unified_rust_block_audit is not None:
+            out["unified_rust_block_calls"] = self.unified_rust_block_audit.unified_calls
+            out["unified_rust_block_mismatches"] = self.unified_rust_block_audit.parity_mismatches
+            out["unified_rust_block_latency_us"] = self.unified_rust_block_audit.latency_us
+            out["unified_rust_block_best_mode"] = self.unified_rust_block_audit.best_mode
         return out
 
 
@@ -2202,6 +2285,8 @@ def build_rust_cl_split_request(
     *,
     probe_sizes_reth_wei: Sequence[int],
     incremental_leg_gas: int,
+    route_gas: SplitRouteGas | None = None,
+    preserve_protocol_fee: bool = False,
     tick_deltas_by_venue: Mapping[str, Sequence[TickLiquidityDelta]] | None = None,
     max_legs: int = DEFAULT_MAX_LEGS,
     grid_chunks: int = DEFAULT_GRID_CHUNKS,
@@ -2213,11 +2298,16 @@ def build_rust_cl_split_request(
     because the Rust schema is ``deny_unknown_fields``; ``None`` values are omitted so optional
     Rust fields take the same defaults the Python router applies to missing keys. The request
     carries identical pools, tick deltas, base fee, exchange rate, probe sizes, and
-    ``incremental_leg_gas`` as the Python :func:`build_multivenue_split_ladder` call.
+    ``incremental_leg_gas`` (or Wave 18 ``route_gas``) as the Python
+    :func:`build_multivenue_split_ladder` call.
     """
     rate = _check_positive_int(exchange_rate_wad, "exchange_rate_wad")
     fee = _check_strict_int(base_fee_wei, "base_fee_wei", non_negative=True)
     leg_gas = _check_strict_int(incremental_leg_gas, "incremental_leg_gas", non_negative=True)
+    if route_gas is not None and not isinstance(route_gas, SplitRouteGas):
+        raise TypeError("route_gas must be a SplitRouteGas or None")
+    if not isinstance(preserve_protocol_fee, bool):
+        raise TypeError("preserve_protocol_fee must be a bool")
     if isinstance(probe_sizes_reth_wei, (str, bytes)) or not isinstance(
         probe_sizes_reth_wei, Sequence
     ):
@@ -2241,7 +2331,12 @@ def build_rust_cl_split_request(
             if value is not None:
                 projected[key] = value
         if usable:
-            _fold_univ4_protocol_fee_into_rust_pool(pool, projected)
+            if preserve_protocol_fee:
+                raw_pf = pool.get("protocol_fee")
+                if raw_pf is not None:
+                    projected["protocol_fee"] = raw_pf
+            else:
+                _fold_univ4_protocol_fee_into_rust_pool(pool, projected)
         rust_pools.append(projected)
     request: dict[str, Any] = {
         "exchange_rate_wad": rate,
@@ -2253,6 +2348,13 @@ def build_rust_cl_split_request(
         "grid_chunks": _check_positive_int(grid_chunks, "grid_chunks"),
         "max_tick_steps": _check_strict_int(max_tick_steps, "max_tick_steps", non_negative=True),
     }
+    if route_gas is not None:
+        request["route_gas"] = {
+            "single": route_gas.single,
+            "ekubo_single": route_gas.ekubo_single,
+            "dual": route_gas.dual,
+            "tri": route_gas.tri,
+        }
     if tick_deltas_by_venue:
         deltas_json: dict[str, list[dict[str, Any]]] = {}
         for venue, deltas in sorted(tick_deltas_by_venue.items()):
@@ -2408,6 +2510,510 @@ def supports_rust_bitmap_scan(bridge: object) -> bool:
     return True
 
 
+def supports_unified_reth_block(bridge: object) -> bool:
+    """Return ``True`` when ``bridge`` exposes Wave 21 unified ``evaluate_reth_block``."""
+    if not hasattr(bridge, "evaluate_reth_block") or not callable(
+        getattr(bridge, "evaluate_reth_block", None)
+    ):
+        return False
+    if isinstance(bridge, FastpathBridge):
+        return getattr(bridge, "_eval_reth_block_fn", None) is not None
+    return True
+
+
+def _serialize_bribe_cell_for_rust(cell: BribeCell) -> dict[str, Any]:
+    return {
+        "burner_class": cell.burner_class,
+        "base_fee_band": cell.base_fee_band,
+        "n": cell.n,
+        "total_builder_payment_wei": {
+            "p25": cell.total_builder_payment_wei.p25,
+            "p50": cell.total_builder_payment_wei.p50,
+            "p75": cell.total_builder_payment_wei.p75,
+            "p90": cell.total_builder_payment_wei.p90,
+        },
+        "builder_payment_bps_of_eth_redeemed": {
+            "p25": cell.builder_payment_bps_of_eth_redeemed.p25,
+            "p50": cell.builder_payment_bps_of_eth_redeemed.p50,
+            "p75": cell.builder_payment_bps_of_eth_redeemed.p75,
+            "p90": cell.builder_payment_bps_of_eth_redeemed.p90,
+        },
+    }
+
+
+def serialize_win_model_for_rust(win_model: BurnWinModel) -> dict[str, Any]:
+    """Serialize :class:`BurnWinModel` to strict-integer JSON for ``RethBlockWinModel``."""
+    if not isinstance(win_model, BurnWinModel):
+        raise TypeError("win_model must be a BurnWinModel")
+    return {
+        "prior_wins_ppm": win_model.prior_wins_ppm,
+        "prior_strength": win_model.prior_strength,
+        "min_trials": win_model.min_trials,
+        "cells": [
+            {
+                "size_bucket": cell.size_bucket,
+                "base_fee_band": cell.base_fee_band,
+                "burner_class": cell.burner_class.value,
+                "wins": cell.wins,
+                "trials": cell.trials,
+            }
+            for cell in win_model.cells
+        ],
+        "size_marginals": [
+            {
+                "size_bucket": cell.size_bucket,
+                "base_fee_band": cell.base_fee_band,
+                "burner_class": cell.burner_class.value,
+                "wins": cell.wins,
+                "trials": cell.trials,
+            }
+            for cell in win_model.size_marginals
+        ],
+        "global_cells": [
+            {
+                "size_bucket": cell.size_bucket,
+                "base_fee_band": cell.base_fee_band,
+                "burner_class": cell.burner_class.value,
+                "wins": cell.wins,
+                "trials": cell.trials,
+            }
+            for cell in win_model.global_cells
+        ],
+    }
+
+
+def serialize_bribe_model_for_rust(
+    bribe_model: BribeModel,
+    *,
+    quantile: BribeQuantile | str = BribeQuantile.P50,
+) -> dict[str, Any]:
+    """Serialize 6-band :class:`BribeModel` to strict-integer JSON for ``RethBlockBribeModel``."""
+    if not isinstance(bribe_model, BribeModel):
+        raise TypeError("bribe_model must be a BribeModel")
+    if isinstance(quantile, BribeQuantile):
+        q_label = quantile.value
+    elif isinstance(quantile, str):
+        try:
+            q_label = BribeQuantile(quantile).value
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid bribe_quantile {quantile!r}; expected p25/p50/p75/p90"
+            ) from exc
+    else:
+        raise TypeError("quantile must be a BribeQuantile or str")
+    return {
+        "min_samples": bribe_model.min_samples,
+        "quantile": q_label,
+        "cells": [_serialize_bribe_cell_for_rust(cell) for cell in bribe_model.cells],
+        "class_marginals": [
+            _serialize_bribe_cell_for_rust(cell) for cell in bribe_model.class_marginals
+        ],
+        "global_cell": _serialize_bribe_cell_for_rust(bribe_model.global_cell),
+    }
+
+
+def build_rust_reth_block_request(
+    *,
+    block_number: int,
+    base_fee_wei: int,
+    protocol_rate_wad: int,
+    pools: Sequence[Mapping[str, Any]],
+    probe_sizes_reth_wei: Sequence[int],
+    incremental_leg_gas: int = DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS,
+    route_gas: SplitRouteGas | None = None,
+    preserve_protocol_fee: bool = True,
+    tick_deltas_by_venue: Mapping[str, Sequence[TickLiquidityDelta]] | None = None,
+    max_legs: int = DEFAULT_MAX_LEGS,
+    grid_chunks: int = DEFAULT_GRID_CHUNKS,
+    max_tick_steps: int = DEFAULT_MAX_TICK_STEPS,
+    bitmap_discovery: Mapping[str, VenueBitmapDiscovery] | None = None,
+    bitmap_max_ticks_per_venue: int = DEFAULT_BITMAP_MAX_TICKS_PER_VENUE,
+    inventory_state: InventoryState | None = None,
+    risk_policy: InventoryRiskPolicy | None = None,
+    win_model: BurnWinModel | None = None,
+    bribe_model: BribeModel | None = None,
+    bribe_quantile: BribeQuantile | str = BribeQuantile.P50,
+    gas_profile: GasProfile | None = None,
+    chain_id: int = MAINNET_CHAIN_ID,
+    minipool_count: int = 1,
+    eth_price_usd_micros: int = DEFAULT_ETH_PRICE_USD_MICROS,
+    expected_fills_per_rebalance: int = 8,
+    expected_hold_seconds: int = 3_600,
+    competitor_bribe_share_bps: int = 8_500,
+    use_lower_bound: bool = True,
+    revert_cost_wei: int = 0,
+    opportunity_cost_wei: int = 0,
+) -> dict[str, Any]:
+    """Build the strict-integer ``RethBlockEvalRequest`` for ONE unified Rust FFI call."""
+    checked_block = _check_strict_int(block_number, "block_number", non_negative=True)
+    checked_fee = _check_strict_int(base_fee_wei, "base_fee_wei", non_negative=True)
+    checked_rate = _check_positive_int(protocol_rate_wad, "protocol_rate_wad")
+
+    ladder_req = build_rust_cl_split_request(
+        pools,
+        checked_rate,
+        checked_fee,
+        probe_sizes_reth_wei=probe_sizes_reth_wei,
+        incremental_leg_gas=incremental_leg_gas,
+        route_gas=route_gas,
+        preserve_protocol_fee=preserve_protocol_fee,
+        tick_deltas_by_venue=tick_deltas_by_venue,
+        max_legs=max_legs,
+        grid_chunks=grid_chunks,
+        max_tick_steps=max_tick_steps,
+    )
+    request: dict[str, Any] = {
+        "block_number": checked_block,
+        "base_fee_wei": checked_fee,
+        "protocol_rate_wad": checked_rate,
+        "ladder": ladder_req,
+    }
+    if bitmap_discovery is not None:
+        bm_req = build_rust_tick_bitmap_scan_request(
+            bitmap_discovery, max_ticks_per_venue=bitmap_max_ticks_per_venue
+        )
+        if bm_req["venues"]:
+            request["bitmap_scan"] = bm_req
+
+    if inventory_state is not None or risk_policy is not None:
+        if not isinstance(inventory_state, InventoryState):
+            raise TypeError("inventory_state must be an InventoryState when ev_config is enabled")
+        if not isinstance(risk_policy, InventoryRiskPolicy):
+            raise TypeError("risk_policy must be an InventoryRiskPolicy when ev_config is enabled")
+        if not isinstance(use_lower_bound, bool):
+            raise TypeError("use_lower_bound must be a bool")
+        ev_cfg: dict[str, Any] = {
+            "inventory_state": {
+                "reth_balance_wei": inventory_state.reth_balance_wei,
+                "eth_balance_wei": inventory_state.eth_balance_wei,
+                "cumulative_burned_reth_wei": inventory_state.cumulative_burned_reth_wei,
+                "unrebalanced_fill_count": inventory_state.unrebalanced_fill_count,
+                "last_rebal_timestamp_s": inventory_state.last_rebal_timestamp_s,
+            },
+            "risk_policy": {
+                "max_inventory_eth_wei": risk_policy.max_inventory_eth_wei,
+                "min_dust_sentinel_wei": risk_policy.min_dust_sentinel_wei,
+                "max_basis_stress_bps": risk_policy.max_basis_stress_bps,
+                "max_unrebalanced_fills": risk_policy.max_unrebalanced_fills,
+                "target_rebal_base_fee_wei": risk_policy.target_rebal_base_fee_wei,
+                "annual_staking_carry_bps": risk_policy.annual_staking_carry_bps,
+                "annual_capital_cost_bps": risk_policy.annual_capital_cost_bps,
+                "min_net_profit_wei": risk_policy.min_net_profit_wei,
+                "max_bribe_share_bps": risk_policy.max_bribe_share_bps,
+            },
+            "chain_id": _check_positive_int(chain_id, "chain_id"),
+            "minipool_count": _check_strict_int(
+                minipool_count, "minipool_count", non_negative=True
+            ),
+            "eth_price_usd_micros": _check_positive_int(
+                eth_price_usd_micros, "eth_price_usd_micros"
+            ),
+            "expected_fills_per_rebalance": _check_positive_int(
+                expected_fills_per_rebalance, "expected_fills_per_rebalance"
+            ),
+            "expected_hold_seconds": _check_strict_int(
+                expected_hold_seconds, "expected_hold_seconds", non_negative=True
+            ),
+            "competitor_bribe_share_bps": _check_strict_int(
+                competitor_bribe_share_bps, "competitor_bribe_share_bps", non_negative=True
+            ),
+            "use_lower_bound": use_lower_bound,
+            "revert_cost_wei": _check_strict_int(
+                revert_cost_wei, "revert_cost_wei", non_negative=True
+            ),
+            "opportunity_cost_wei": _check_strict_int(
+                opportunity_cost_wei, "opportunity_cost_wei", non_negative=True
+            ),
+        }
+        if gas_profile is not None:
+            if not isinstance(gas_profile, GasProfile):
+                raise TypeError("gas_profile must be a GasProfile or None")
+            ev_cfg["gas_profile"] = {
+                "atomic_gas": gas_profile.atomic_gas,
+                "inventory_gas": gas_profile.inventory_gas,
+                "replenish_swap_gas": gas_profile.replenish_swap_gas,
+                "dust_sentinel_saved_gas": gas_profile.dust_sentinel_saved_gas,
+            }
+        if win_model is not None:
+            ev_cfg["win_model"] = serialize_win_model_for_rust(win_model)
+        if bribe_model is not None:
+            ev_cfg["bribe_model"] = serialize_bribe_model_for_rust(
+                bribe_model, quantile=bribe_quantile
+            )
+        request["ev_config"] = ev_cfg
+
+    return request
+
+
+def _selected_ev_from_py_decision(decision: ExpectedValueDecision) -> int:
+    if decision.mode is ExecutionMode.PURE_ATOMIC:
+        return decision.atomic_ev_wei
+    if decision.mode in (ExecutionMode.LIGHT_INVENTORY, ExecutionMode.HYBRID_SPLIT):
+        return decision.inventory_ev_wei
+    return 0
+
+
+def evaluate_reth_block_python_reference(
+    *,
+    block_number: int,
+    base_fee_wei: int,
+    protocol_rate_wad: int,
+    pools: Sequence[Mapping[str, Any]],
+    probe_sizes_reth_wei: Sequence[int],
+    incremental_leg_gas: int = DEFAULT_SHADOW_SPLIT_EXTRA_LEG_GAS,
+    route_gas: SplitRouteGas | None = None,
+    tick_deltas_by_venue: Mapping[str, Sequence[TickLiquidityDelta]] | None = None,
+    max_legs: int = DEFAULT_MAX_LEGS,
+    grid_chunks: int = DEFAULT_GRID_CHUNKS,
+    max_tick_steps: int = DEFAULT_MAX_TICK_STEPS,
+    py_ladder: Sequence[MultiVenueSplitPlan] | None = None,
+    inventory_state: InventoryState | None = None,
+    risk_policy: InventoryRiskPolicy | None = None,
+    win_model: BurnWinModel | None = None,
+    bribe_model: BribeModel | None = None,
+    bribe_quantile: BribeQuantile | str = BribeQuantile.P50,
+    gas_profile: GasProfile | None = None,
+    chain_id: int = MAINNET_CHAIN_ID,
+    minipool_count: int = 1,
+    eth_price_usd_micros: int = DEFAULT_ETH_PRICE_USD_MICROS,
+    expected_fills_per_rebalance: int = 8,
+    expected_hold_seconds: int = 3_600,
+    competitor_bribe_share_bps: int = 8_500,
+    use_lower_bound: bool = True,
+    revert_cost_wei: int = 0,
+    opportunity_cost_wei: int = 0,
+) -> dict[str, Any]:
+    """Independent pure-Python reference for unified full-block split ladder + EV evaluation."""
+    ladder = (
+        tuple(py_ladder)
+        if py_ladder is not None
+        else build_multivenue_split_ladder(
+            pools,
+            protocol_rate_wad,
+            base_fee_wei,
+            probe_sizes_reth_wei=probe_sizes_reth_wei,
+            incremental_leg_gas=incremental_leg_gas,
+            route_gas=route_gas,
+            max_legs=max_legs,
+            grid_chunks=grid_chunks,
+            max_tick_steps=max_tick_steps,
+            tick_deltas_by_venue=tick_deltas_by_venue,
+        )
+    )
+    has_ev = inventory_state is not None and risk_policy is not None and win_model is not None
+    base_gp = calibrated_reth_gas_profile(minipool_count) if gas_profile is None else gas_profile
+
+    size_decisions: list[dict[str, Any]] = []
+    best_size: int | None = None
+    best_mode = "skip"
+    best_ev = 0
+
+    for plan in ladder:
+        if not plan.feasible or plan.total_eth_in_wei is None or not plan.legs:
+            size_decisions.append(
+                {
+                    "reth_out_wei": plan.total_reth_out_wei,
+                    "feasible": plan.feasible,
+                    "leg_count": len(plan.legs),
+                    "atomic_gas": None,
+                    "dex_rate_wad": None,
+                    "spread_bps": None,
+                    "selected_ev_wei": 0,
+                    "decision": None,
+                }
+            )
+            continue
+
+        dex_rate_wad = _ceil_div(plan.total_eth_in_wei * WAD, plan.total_reth_out_wei)
+        spread_bps = _compute_spread_bps(protocol_rate_wad, dex_rate_wad)
+        if not has_ev or inventory_state is None or risk_policy is None or win_model is None:
+            size_decisions.append(
+                {
+                    "reth_out_wei": plan.total_reth_out_wei,
+                    "feasible": True,
+                    "leg_count": len(plan.legs),
+                    "atomic_gas": None,
+                    "dex_rate_wad": dex_rate_wad,
+                    "spread_bps": spread_bps,
+                    "selected_ev_wei": 0,
+                    "decision": None,
+                }
+            )
+            continue
+
+        plan_atomic_gas = (
+            route_gas.units(len(plan.legs), plan.legs[0].protocol)
+            if route_gas is not None
+            else base_gp.atomic_gas + (len(plan.legs) - 1) * incremental_leg_gas
+        )
+        plan_gp = GasProfile(
+            atomic_gas=plan_atomic_gas,
+            inventory_gas=base_gp.inventory_gas,
+            replenish_swap_gas=base_gp.replenish_swap_gas,
+            dust_sentinel_saved_gas=base_gp.dust_sentinel_saved_gas,
+        )
+        opp = RethBurnOpportunity(
+            chain_id=chain_id,
+            block_number=block_number,
+            base_fee_wei=base_fee_wei,
+            minipool_count=minipool_count,
+            reth_burn_amount_wei=plan.total_reth_out_wei,
+            protocol_exchange_rate_wad=protocol_rate_wad,
+            secondary_dex_rate_wad=dex_rate_wad,
+            eth_price_usd_micros=eth_price_usd_micros,
+            expected_fills_per_rebalance=expected_fills_per_rebalance,
+            expected_hold_seconds=expected_hold_seconds,
+            competitor_bribe_share_bps=competitor_bribe_share_bps,
+        )
+        decision = decide_with_win_model(
+            opp,
+            inventory_state,
+            risk_policy,
+            win_model,
+            gas_profile=plan_gp,
+            revert_cost_wei=revert_cost_wei,
+            opportunity_cost_wei=opportunity_cost_wei,
+            use_lower_bound=use_lower_bound,
+            bribe_model=bribe_model,
+            bribe_quantile=bribe_quantile,
+        )
+        selected_ev = _selected_ev_from_py_decision(decision)
+        if (
+            decision.mode is not ExecutionMode.REJECT
+            and selected_ev > 0
+            and (
+                best_size is None
+                or selected_ev > best_ev
+                or (selected_ev == best_ev and plan.total_reth_out_wei < best_size)
+            )
+        ):
+            best_size = plan.total_reth_out_wei
+            best_mode = decision.mode.value
+            best_ev = selected_ev
+
+        size_decisions.append(
+            {
+                "reth_out_wei": plan.total_reth_out_wei,
+                "feasible": True,
+                "leg_count": len(plan.legs),
+                "atomic_gas": plan_atomic_gas,
+                "dex_rate_wad": dex_rate_wad,
+                "spread_bps": spread_bps,
+                "selected_ev_wei": selected_ev,
+                "decision": decision,
+            }
+        )
+
+    return {
+        "block_number": block_number,
+        "base_fee_wei": base_fee_wei,
+        "protocol_rate_wad": protocol_rate_wad,
+        "ladder": ladder,
+        "size_decisions": size_decisions,
+        "best_size_reth_wei": best_size,
+        "best_mode": best_mode,
+        "best_ev_wei": best_ev,
+    }
+
+
+def _diff_rust_block_decision(
+    rust_dec: object, py_dec: ExpectedValueDecision, prefix: str
+) -> list[str]:
+    if not isinstance(rust_dec, Mapping):
+        return [f"{prefix}:not_a_mapping"]
+    diffs = [
+        f"{prefix}.{field_name}"
+        for field_name in _diff_rust_vs_python(rust_dec, py_dec, check_full_ev=True)
+    ]
+    if not _strict_equal(rust_dec.get("bribe_source"), py_dec.bribe_source):
+        diffs.append(f"{prefix}.bribe_source")
+    if not _strict_equal(
+        rust_dec.get("empirical_inventory_bribe_wei"), py_dec.empirical_inventory_bribe_wei
+    ):
+        diffs.append(f"{prefix}.empirical_inventory_bribe_wei")
+    if not _strict_equal(
+        rust_dec.get("empirical_atomic_bribe_wei"), py_dec.empirical_atomic_bribe_wei
+    ):
+        diffs.append(f"{prefix}.empirical_atomic_bribe_wei")
+    return diffs
+
+
+def diff_rust_reth_block_eval(
+    response: object,
+    py_reference: Mapping[str, Any],
+    *,
+    bitmap_discovery: Mapping[str, VenueBitmapDiscovery] | None = None,
+    bitmap_ticks: Mapping[str, Sequence[int]] | None = None,
+) -> tuple[int, tuple[str, ...]]:
+    """Strict 0-wei / 0-bps / 0-tick comparison of unified Rust block eval vs Python reference."""
+    if not isinstance(response, Mapping):
+        return 1, ("response:not_a_mapping",)
+    diffs: list[str] = []
+    if response.get("execution_eligible") is not False:
+        diffs.append("execution_eligible")
+    if response.get("release_permitted") is not False:
+        diffs.append("release_permitted")
+    if response.get("schema") != "oasis.rust-reth-block-eval.v1":
+        diffs.append("schema")
+    diffs.extend(
+        key
+        for key in (
+            "block_number",
+            "base_fee_wei",
+            "protocol_rate_wad",
+            "best_size_reth_wei",
+            "best_mode",
+            "best_ev_wei",
+        )
+        if not _strict_equal(response.get(key), py_reference.get(key))
+    )
+
+    if bitmap_discovery is not None and bitmap_ticks is not None:
+        bm_mismatches, bm_diffs = diff_rust_tick_bitmap_scan(
+            response.get("bitmap_scan"), bitmap_discovery, bitmap_ticks
+        )
+        if bm_mismatches > 0:
+            diffs.extend(f"bitmap_scan.{item}" for item in bm_diffs)
+
+    py_ladder = py_reference["ladder"]
+    lad_mismatches, lad_diffs = diff_rust_split_ladder(response.get("ladder"), py_ladder)
+    if lad_mismatches > 0:
+        diffs.extend(f"ladder.{item}" for item in lad_diffs)
+
+    raw_sd = response.get("size_decisions")
+    py_sd = py_reference["size_decisions"]
+    if not isinstance(raw_sd, list) or len(raw_sd) != len(py_sd):
+        diffs.append("size_decisions.length")
+    else:
+        for idx, (r_entry, p_entry) in enumerate(zip(raw_sd, py_sd, strict=True)):
+            prefix = f"size_decisions[{idx}]"
+            if not isinstance(r_entry, Mapping):
+                diffs.append(f"{prefix}:not_a_mapping")
+                continue
+            diffs.extend(
+                f"{prefix}.{key}"
+                for key in (
+                    "reth_out_wei",
+                    "feasible",
+                    "leg_count",
+                    "atomic_gas",
+                    "dex_rate_wad",
+                    "spread_bps",
+                    "selected_ev_wei",
+                )
+                if not _strict_equal(r_entry.get(key), p_entry.get(key))
+            )
+            p_dec = p_entry.get("decision")
+            r_dec = r_entry.get("decision")
+            if p_dec is None:
+                if r_dec is not None:
+                    diffs.append(f"{prefix}.decision")
+            else:
+                diffs.extend(_diff_rust_block_decision(r_dec, p_dec, f"{prefix}.decision"))
+
+    return len(diffs), tuple(diffs)
+
+
 def preflight_rust_split_bridge(bridge: ClSplitKernelBridge) -> None:
     """Fail closed before any RPC I/O unless the split kernel evaluates canonical no-pool probes.
 
@@ -2462,6 +3068,7 @@ def _evaluate_rust_split_ladder(
     *,
     probe_sizes_reth_wei: Sequence[int],
     incremental_leg_gas: int,
+    route_gas: SplitRouteGas | None = None,
     tick_deltas_by_venue: Mapping[str, Sequence[TickLiquidityDelta]] | None,
     mode: RustSplitMode,
     py_ladder: tuple[MultiVenueSplitPlan, ...],
@@ -2488,6 +3095,7 @@ def _evaluate_rust_split_ladder(
         base_fee_wei,
         probe_sizes_reth_wei=probe_sizes_reth_wei,
         incremental_leg_gas=incremental_leg_gas,
+        route_gas=route_gas,
         tick_deltas_by_venue=tick_deltas_by_venue,
     )
 
@@ -2814,6 +3422,12 @@ def evaluate_live_block(
     rust_bitmap_parity_mismatches: int = 0,
     rust_bitmap_parity_diffs: Sequence[str] | None = None,
     rust_bitmap_latency_ns: int | None = None,
+    use_unified_rust_block: bool = False,
+    rust_block_bridge: RethBlockKernelBridge | None = None,
+    route_gas: SplitRouteGas | None = None,
+    bitmap_plan: TickBitmapPlan | None = None,
+    bitmap_raw_results: Sequence[tuple[bool, bytes]] | None = None,
+    bitmap_max_ticks_per_venue: int = DEFAULT_BITMAP_MAX_TICKS_PER_VENUE,
 ) -> BlockShadowEvaluation:
     """Evaluate one observed live block against the win-model + inventory engine.
 
@@ -2884,6 +3498,24 @@ def evaluate_live_block(
         getattr(rust_split_bridge, "optimize_cl_split", None)
     ):
         raise TypeError("rust_split_bridge must provide a callable optimize_cl_split method")
+    if not isinstance(use_unified_rust_block, bool):
+        raise TypeError("use_unified_rust_block must be a bool")
+    if use_unified_rust_block and not enable_split_routing:
+        raise ValueError("use_unified_rust_block=True requires enable_split_routing=True")
+    if rust_block_bridge is not None and not callable(
+        getattr(rust_block_bridge, "evaluate_reth_block", None)
+    ):
+        raise TypeError("rust_block_bridge must provide a callable evaluate_reth_block method")
+    if route_gas is not None and not isinstance(route_gas, SplitRouteGas):
+        raise TypeError("route_gas must be a SplitRouteGas or None")
+    if (bitmap_plan is None) != (bitmap_raw_results is None):
+        raise ValueError("bitmap_plan and bitmap_raw_results must be provided together")
+    checked_bitmap_max_ticks = _check_bounded_int(
+        bitmap_max_ticks_per_venue,
+        "bitmap_max_ticks_per_venue",
+        MIN_MAX_TICKS_PER_VENUE,
+        MAX_MAX_TICKS_PER_VENUE,
+    )
     checked_bitmap_refresh_blocks = _check_strict_int(
         bitmap_refresh_blocks, "bitmap_refresh_blocks", non_negative=True
     )
@@ -2997,6 +3629,16 @@ def evaluate_live_block(
         else:
             # Fail closed: raises FastpathUnavailableError when the native library is absent.
             active_split_bridge = FastpathBridge()
+    active_block_bridge: RethBlockKernelBridge | None = None
+    if use_unified_rust_block:
+        if rust_block_bridge is not None:
+            active_block_bridge = rust_block_bridge
+        elif active_split_bridge is not None and supports_unified_reth_block(active_split_bridge):
+            active_block_bridge = cast(RethBlockKernelBridge, active_split_bridge)
+        elif active_bridge is not None and supports_unified_reth_block(active_bridge):
+            active_block_bridge = cast(RethBlockKernelBridge, active_bridge)
+        else:
+            active_block_bridge = FastpathBridge()
     tracked = _normalize_address(tracked_burner, "tracked_burner")
     gp = calibrated_reth_gas_profile(minipool_count) if gas_profile is None else gas_profile
     if not isinstance(gp, GasProfile):
@@ -3025,6 +3667,7 @@ def evaluate_live_block(
     rust_split_parity_diffs: tuple[str, ...] = ()
     rust_split_latency_ns: int | None = None
     python_split_latency_ns: int | None = None
+    unified_rust_block_audit: RustUnifiedBlockAudit | None = None
     if enable_split_routing and observation.pools:
         split_ladder_sizes = tuple(
             sorted({*DEFAULT_SPLIT_LADDER_PROBE_SIZES_RETH_WEI, checked_probe_size})
@@ -3037,10 +3680,152 @@ def evaluate_live_block(
                 observation.base_fee_wei,
                 probe_sizes_reth_wei=split_ladder_sizes,
                 incremental_leg_gas=checked_incremental_leg_gas,
+                route_gas=route_gas,
                 tick_deltas_by_venue=normalized_tick_deltas,
             )
             python_split_latency_ns = time.perf_counter_ns() - python_start_ns
-        if active_split_bridge is not None:
+        if active_block_bridge is not None:
+            py_bm_discovery: Mapping[str, VenueBitmapDiscovery] | None = None
+            py_bm_ticks: Mapping[str, Sequence[int]] | None = None
+            if bitmap_plan is not None and bitmap_raw_results is not None:
+                py_bm_discovery = extract_tick_bitmap_discovery(
+                    bitmap_plan,
+                    bitmap_raw_results,
+                    max_ticks_per_venue=checked_bitmap_max_ticks,
+                )
+                py_bm_ticks = extract_initialized_ticks_from_bitmaps(
+                    bitmap_plan,
+                    bitmap_raw_results,
+                    max_ticks_per_venue=checked_bitmap_max_ticks,
+                )
+            block_request = build_rust_reth_block_request(
+                block_number=observation.block_number,
+                base_fee_wei=observation.base_fee_wei,
+                protocol_rate_wad=observation.exchange_rate_wad,
+                pools=observation.pools,
+                probe_sizes_reth_wei=split_ladder_sizes,
+                incremental_leg_gas=checked_incremental_leg_gas,
+                route_gas=route_gas,
+                preserve_protocol_fee=True,
+                tick_deltas_by_venue=normalized_tick_deltas,
+                bitmap_discovery=py_bm_discovery,
+                bitmap_max_ticks_per_venue=checked_bitmap_max_ticks,
+                inventory_state=ledger.to_inventory_state(),
+                risk_policy=policy,
+                win_model=win_model,
+                bribe_model=bribe_model,
+                bribe_quantile=checked_quantile,
+                gas_profile=gp,
+                chain_id=observation.chain_id,
+                minipool_count=minipool_count,
+                eth_price_usd_micros=eth_price_usd_micros,
+                use_lower_bound=use_lower_bound,
+                revert_cost_wei=revert_cost_wei,
+            )
+            unified_start_ns = time.perf_counter_ns()
+            if checked_rust_split_mode == RUST_SPLIT_MODE_PRIMARY:
+                unified_resp = active_block_bridge.evaluate_reth_block(block_request)
+                unified_latency_ns = time.perf_counter_ns() - unified_start_ns
+                split_routing_ladder = rust_split_ladder_from_response(
+                    unified_resp["ladder"], split_ladder_sizes
+                )
+                rust_split_evaluated_count = len(split_routing_ladder)
+                rust_split_batched_calls = 1
+                rust_split_latency_ns = unified_latency_ns
+                if "bitmap_scan" in block_request:
+                    checked_rust_bitmap_scans += 1
+                    rust_bitmap_latency_ns = unified_latency_ns
+                unified_rust_block_audit = RustUnifiedBlockAudit(
+                    unified_calls=1,
+                    parity_mismatches=0,
+                    latency_ns=unified_latency_ns,
+                    best_size_reth_wei=unified_resp["best_size_reth_wei"],
+                    best_mode=str(unified_resp["best_mode"]),
+                    best_ev_wei=unified_resp["best_ev_wei"],
+                )
+            else:
+                try:
+                    unified_resp = active_block_bridge.evaluate_reth_block(block_request)
+                    unified_latency_ns = time.perf_counter_ns() - unified_start_ns
+                except (FastpathCallError, ValueError, TypeError) as exc:
+                    unified_latency_ns = time.perf_counter_ns() - unified_start_ns
+                    detail = f"{type(exc).__name__}: {exc}"[:_RUST_SPLIT_ERROR_DETAIL_MAX_CHARS]
+                    rust_split_evaluated_count = len(split_routing_ladder)
+                    rust_split_batched_calls = 1
+                    rust_split_parity_mismatches = max(1, len(split_routing_ladder))
+                    rust_split_parity_diffs = (f"rust_error:{detail}",)
+                    rust_split_latency_ns = unified_latency_ns
+                    unified_rust_block_audit = RustUnifiedBlockAudit(
+                        unified_calls=1,
+                        parity_mismatches=max(1, len(split_routing_ladder)),
+                        latency_ns=unified_latency_ns,
+                        best_size_reth_wei=None,
+                        best_mode="skip",
+                        best_ev_wei=0,
+                        parity_diffs=(f"rust_error:{detail}",),
+                    )
+                else:
+                    py_ref = evaluate_reth_block_python_reference(
+                        block_number=observation.block_number,
+                        base_fee_wei=observation.base_fee_wei,
+                        protocol_rate_wad=observation.exchange_rate_wad,
+                        pools=observation.pools,
+                        probe_sizes_reth_wei=split_ladder_sizes,
+                        incremental_leg_gas=checked_incremental_leg_gas,
+                        route_gas=route_gas,
+                        tick_deltas_by_venue=normalized_tick_deltas,
+                        py_ladder=split_routing_ladder,
+                        inventory_state=ledger.to_inventory_state(),
+                        risk_policy=policy,
+                        win_model=win_model,
+                        bribe_model=bribe_model,
+                        bribe_quantile=checked_quantile,
+                        gas_profile=gp,
+                        chain_id=observation.chain_id,
+                        minipool_count=minipool_count,
+                        eth_price_usd_micros=eth_price_usd_micros,
+                        use_lower_bound=use_lower_bound,
+                        revert_cost_wei=revert_cost_wei,
+                    )
+                    u_mismatches, u_diffs = diff_rust_reth_block_eval(
+                        unified_resp,
+                        py_ref,
+                        bitmap_discovery=py_bm_discovery,
+                        bitmap_ticks=py_bm_ticks,
+                    )
+                    lad_mm, lad_diffs = diff_rust_split_ladder(
+                        unified_resp.get("ladder"), split_routing_ladder
+                    )
+                    rust_split_evaluated_count = len(split_routing_ladder)
+                    rust_split_batched_calls = 1
+                    rust_split_parity_mismatches = lad_mm
+                    rust_split_parity_diffs = lad_diffs
+                    rust_split_latency_ns = unified_latency_ns
+                    if (
+                        "bitmap_scan" in block_request
+                        and py_bm_discovery is not None
+                        and py_bm_ticks is not None
+                    ):
+                        bm_mm, bm_diffs = diff_rust_tick_bitmap_scan(
+                            unified_resp.get("bitmap_scan"), py_bm_discovery, py_bm_ticks
+                        )
+                        checked_rust_bitmap_scans += 1
+                        checked_rust_bitmap_parity_mismatches += bm_mm
+                        checked_rust_bitmap_parity_diffs = (
+                            *checked_rust_bitmap_parity_diffs,
+                            *bm_diffs,
+                        )
+                        rust_bitmap_latency_ns = unified_latency_ns
+                    unified_rust_block_audit = RustUnifiedBlockAudit(
+                        unified_calls=1,
+                        parity_mismatches=u_mismatches,
+                        latency_ns=unified_latency_ns,
+                        best_size_reth_wei=unified_resp["best_size_reth_wei"],
+                        best_mode=str(unified_resp["best_mode"]),
+                        best_ev_wei=unified_resp["best_ev_wei"],
+                        parity_diffs=u_diffs,
+                    )
+        elif active_split_bridge is not None:
             (
                 split_routing_ladder,
                 rust_split_evaluated_count,
@@ -3055,6 +3840,7 @@ def evaluate_live_block(
                 observation.base_fee_wei,
                 probe_sizes_reth_wei=split_ladder_sizes,
                 incremental_leg_gas=checked_incremental_leg_gas,
+                route_gas=route_gas,
                 tick_deltas_by_venue=normalized_tick_deltas,
                 mode=checked_rust_split_mode,
                 py_ladder=split_routing_ladder,
@@ -3459,6 +4245,7 @@ def evaluate_live_block(
         rust_bitmap_parity_mismatches=checked_rust_bitmap_parity_mismatches,
         rust_bitmap_parity_diffs=checked_rust_bitmap_parity_diffs,
         rust_bitmap_latency_ns=rust_bitmap_latency_ns,
+        unified_rust_block_audit=unified_rust_block_audit,
     )
 
 
