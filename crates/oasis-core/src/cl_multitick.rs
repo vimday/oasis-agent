@@ -741,11 +741,184 @@ impl PrecompLiqDiv {
     }
 
     /// Exact `ceil((rem << q_shift) / cur_liq)` as `Option<U256>` (returns `None` on overflow).
-    #[inline]
+    #[inline(always)]
     fn ceil_div_shl(self, rem: U256, q_shift: u32) -> Option<U256> {
         if rem.is_zero() {
             return Some(U256::ZERO);
         }
+
+        // Zero-array, pure-register fast path for `rem < 2^128` and `q_shift in {96, 128}`
+        // (covers 100% of UniV4 Q96 and Ekubo Q128 hot-path calls).
+        if (rem.0[2] | rem.0[3]) == 0 && (q_shift == 96 || q_shift == 128) {
+            let r0 = rem.0[0];
+            let r1 = rem.0[1];
+            match self {
+                Self::U64 {
+                    shift,
+                    d_norm,
+                    v_recip,
+                } => {
+                    if q_shift == 96 {
+                        let a1 = r0 << 32;
+                        let a2 = (r0 >> 32) | (r1 << 32);
+                        let a3 = r1 >> 32;
+                        let (u4, u3, u2, u1) = if shift == 0 {
+                            (0u64, a3, a2, a1)
+                        } else {
+                            let rs = 64 - shift;
+                            (
+                                a3 >> rs,
+                                (a3 << shift) | (a2 >> rs),
+                                (a2 << shift) | (a1 >> rs),
+                                a1 << shift,
+                            )
+                        };
+                        // a3 < 2^32 => u4 < 2^31 < 2^63 <= d_norm always.
+                        let (q3, r) = if u4 == 0 && u3 < d_norm {
+                            (0, u3)
+                        } else {
+                            div2by1(u4, u3, d_norm, v_recip)
+                        };
+                        let (q2, r) = if r == 0 && u2 < d_norm {
+                            (0, u2)
+                        } else {
+                            div2by1(r, u2, d_norm, v_recip)
+                        };
+                        let (q1, r) = if r == 0 && u1 < d_norm {
+                            (0, u1)
+                        } else {
+                            div2by1(r, u1, d_norm, v_recip)
+                        };
+                        let (q0, r) = if r == 0 {
+                            (0, 0)
+                        } else {
+                            div2by1(r, 0, d_norm, v_recip)
+                        };
+                        let q = U256([q0, q1, q2, q3]);
+                        return if r == 0 {
+                            Some(q)
+                        } else {
+                            u256_checked_add(q, U256::ONE)
+                        };
+                    }
+                    // q_shift == 128
+                    let (u4, u3, u2) = if shift == 0 {
+                        (0u64, r1, r0)
+                    } else {
+                        let rs = 64 - shift;
+                        (r1 >> rs, (r1 << shift) | (r0 >> rs), r0 << shift)
+                    };
+                    if u4 < d_norm {
+                        let (q3, r) = if u4 == 0 && u3 < d_norm {
+                            (0, u3)
+                        } else {
+                            div2by1(u4, u3, d_norm, v_recip)
+                        };
+                        let (q2, r) = if r == 0 && u2 < d_norm {
+                            (0, u2)
+                        } else {
+                            div2by1(r, u2, d_norm, v_recip)
+                        };
+                        let (q1, r) = if r == 0 {
+                            (0, 0)
+                        } else {
+                            div2by1(r, 0, d_norm, v_recip)
+                        };
+                        let (q0, r) = if r == 0 {
+                            (0, 0)
+                        } else {
+                            div2by1(r, 0, d_norm, v_recip)
+                        };
+                        let q = U256([q0, q1, q2, q3]);
+                        return if r == 0 {
+                            Some(q)
+                        } else {
+                            u256_checked_add(q, U256::ONE)
+                        };
+                    }
+                }
+                Self::U128 {
+                    shift,
+                    d1,
+                    d0,
+                    v_recip,
+                } => {
+                    if q_shift == 96 {
+                        let a1 = r0 << 32;
+                        let a2 = (r0 >> 32) | (r1 << 32);
+                        let a3 = r1 >> 32;
+                        let (u4, u3, u2, u1) = if shift == 0 {
+                            (0u64, a3, a2, a1)
+                        } else {
+                            let rs = 64 - shift;
+                            (
+                                a3 >> rs,
+                                (a3 << shift) | (a2 >> rs),
+                                (a2 << shift) | (a1 >> rs),
+                                a1 << shift,
+                            )
+                        };
+                        // a3 < 2^32 => u4 < 2^31 < 2^63 <= d1 always.
+                        let (q2, rem1, rem0) = if u4 == 0 && (u3 < d1 || (u3 == d1 && u2 < d0)) {
+                            (0, u3, u2)
+                        } else {
+                            div3by2(u4, u3, u2, d1, d0, v_recip)
+                        };
+                        let (q1, rem1, rem0) =
+                            if rem1 == 0 && (rem0 < d1 || (rem0 == d1 && u1 < d0)) {
+                                (0, rem0, u1)
+                            } else {
+                                div3by2(rem1, rem0, u1, d1, d0, v_recip)
+                            };
+                        let (q0, rem1, rem0) =
+                            if rem1 == 0 && (rem0 < d1 || (rem0 == d1 && d0 != 0)) {
+                                (0, rem0, 0)
+                            } else {
+                                div3by2(rem1, rem0, 0, d1, d0, v_recip)
+                            };
+                        let q = U256([q0, q1, q2, 0]);
+                        return if (rem1 | rem0) == 0 {
+                            Some(q)
+                        } else {
+                            u256_checked_add(q, U256::ONE)
+                        };
+                    }
+                    // q_shift == 128
+                    let (u4, u3, u2) = if shift == 0 {
+                        (0u64, r1, r0)
+                    } else {
+                        let rs = 64 - shift;
+                        (r1 >> rs, (r1 << shift) | (r0 >> rs), r0 << shift)
+                    };
+                    if u4 < d1 {
+                        let (q2, rem1, rem0) = if u4 == 0 && (u3 < d1 || (u3 == d1 && u2 < d0)) {
+                            (0, u3, u2)
+                        } else {
+                            div3by2(u4, u3, u2, d1, d0, v_recip)
+                        };
+                        let (q1, rem1, rem0) =
+                            if rem1 == 0 && (rem0 < d1 || (rem0 == d1 && d0 != 0)) {
+                                (0, rem0, 0)
+                            } else {
+                                div3by2(rem1, rem0, 0, d1, d0, v_recip)
+                            };
+                        let (q0, rem1, rem0) =
+                            if rem1 == 0 && (rem0 < d1 || (rem0 == d1 && d0 != 0)) {
+                                (0, rem0, 0)
+                            } else {
+                                div3by2(rem1, rem0, 0, d1, d0, v_recip)
+                            };
+                        let q = U256([q0, q1, q2, 0]);
+                        return if (rem1 | rem0) == 0 {
+                            Some(q)
+                        } else {
+                            u256_checked_add(q, U256::ONE)
+                        };
+                    }
+                }
+            }
+        }
+
         // Build shifted numerator `rem << q_shift` in up to 6 active u64 limbs (q_shift is 96 or 128).
         let num = if q_shift == 96 && rem.0[2] == 0 && rem.0[3] == 0 {
             let r0 = rem.0[0];
@@ -1016,13 +1189,17 @@ impl PrecompFeeDiv {
                     } else {
                         div2by1(u3, u2, d_norm, v_recip)
                     };
-                    let (q1, r1) = div2by1(r2, u1, d_norm, v_recip);
+                    let (q1, r1) = if r2 == 0 && u1 < d_norm {
+                        (0, u1)
+                    } else {
+                        div2by1(r2, u1, d_norm, v_recip)
+                    };
                     let (q0, r0) = div2by1(r1, u0, d_norm, v_recip);
                     let res = U256([q0, q1, q2, 0]);
                     return if r0 == 0 {
                         Some(res)
                     } else {
-                        res.checked_add(U256::ONE)
+                        u256_checked_add(res, U256::ONE)
                     };
                 }
                 let fee_comp = u128::from(d_norm >> shift);
@@ -2112,48 +2289,80 @@ fn eval_partial_segment(
         .ok_or(ClDepthError::Overflow("multitick_eth_reth_no_fee_u256"))?;
         Ok(Some((next_p, no_fee)))
     } else {
-        let rem_sqrt = mul_u256_to_u512_fast(residual, sqrt_curr);
-        let liq_q_u512 = seg.liq_q.to_u512();
-        if rem_sqrt >= liq_q_u512 {
-            return Ok(None);
-        }
-        let denom = liq_q_u512
-            .checked_sub(rem_sqrt)
-            .ok_or(ClDepthError::Overflow("multitick_reth_weth_denom"))?;
-        let mut next_p = if (seg.liq_q_times_sqrt.0[5]
-            | seg.liq_q_times_sqrt.0[6]
-            | seg.liq_q_times_sqrt.0[7]
-            | denom.0[3]
-            | denom.0[4]
-            | denom.0[5]
-            | denom.0[6]
-            | denom.0[7])
-            == 0
-            && denom.0[2] != 0
-        {
-            ceil_div_5limb_by_3limb_u256(
-                [
-                    seg.liq_q_times_sqrt.0[0],
-                    seg.liq_q_times_sqrt.0[1],
-                    seg.liq_q_times_sqrt.0[2],
-                    seg.liq_q_times_sqrt.0[3],
-                    seg.liq_q_times_sqrt.0[4],
-                ],
-                [denom.0[0], denom.0[1], denom.0[2]],
-            )
-        } else {
-            u512_ceil_div_u256(seg.liq_q_times_sqrt, denom)
-        }
-        .ok_or(ClDepthError::Overflow("multitick_reth_weth_sqrt_next_u256"))?;
+        let mut next_p =
+            if (residual.0[2] | residual.0[3] | sqrt_curr.0[2] | sqrt_curr.0[3]) == 0 {
+                let rem_sqrt = mul_u128_limbs_to_u256(
+                    residual.0[0],
+                    residual.0[1],
+                    sqrt_curr.0[0],
+                    sqrt_curr.0[1],
+                );
+                if !u256_lt(rem_sqrt, seg.liq_q) {
+                    return Ok(None);
+                }
+                let denom = u256_checked_sub(seg.liq_q, rem_sqrt)
+                    .ok_or(ClDepthError::Overflow("multitick_reth_weth_denom"))?;
+                if (seg.liq_q_times_sqrt.0[5]
+                    | seg.liq_q_times_sqrt.0[6]
+                    | seg.liq_q_times_sqrt.0[7]
+                    | denom.0[3])
+                    == 0
+                    && denom.0[2] != 0
+                {
+                    ceil_div_5limb_by_3limb_u256(
+                        [
+                            seg.liq_q_times_sqrt.0[0],
+                            seg.liq_q_times_sqrt.0[1],
+                            seg.liq_q_times_sqrt.0[2],
+                            seg.liq_q_times_sqrt.0[3],
+                            seg.liq_q_times_sqrt.0[4],
+                        ],
+                        [denom.0[0], denom.0[1], denom.0[2]],
+                    )
+                } else {
+                    u512_ceil_div_u256(seg.liq_q_times_sqrt, denom.to_u512())
+                }
+            } else {
+                let rem_sqrt = mul_u256_to_u512_fast(residual, sqrt_curr);
+                let liq_q_u512 = seg.liq_q.to_u512();
+                if rem_sqrt >= liq_q_u512 {
+                    return Ok(None);
+                }
+                let denom = liq_q_u512
+                    .checked_sub(rem_sqrt)
+                    .ok_or(ClDepthError::Overflow("multitick_reth_weth_denom"))?;
+                u512_ceil_div_u256(seg.liq_q_times_sqrt, denom)
+            }
+            .ok_or(ClDepthError::Overflow("multitick_reth_weth_sqrt_next_u256"))?;
         if u256_le(next_p, sqrt_curr) {
             next_p = u256_checked_add(sqrt_curr, U256::ONE)
                 .ok_or(ClDepthError::Overflow("multitick_reth_weth_sqrt_next_inc"))?;
         }
         let delta_p = u256_checked_sub(next_p, sqrt_curr)
             .ok_or(ClDepthError::Overflow("multitick_reth_weth_delta_p"))?;
-        let no_fee_num = mul_u256_to_u512_fast(U256::from_u128(seg.liquidity), delta_p);
-        let no_fee = u512_ceil_shr(no_fee_num, q_shift)
-            .ok_or(ClDepthError::Overflow("multitick_reth_weth_no_fee"))?;
+        let no_fee = if (delta_p.0[2] | delta_p.0[3]) == 0 && q_shift == 96 {
+            let p = mul_u128_limbs_to_u256(
+                seg.liquidity as u64,
+                (seg.liquidity >> 64) as u64,
+                delta_p.0[0],
+                delta_p.0[1],
+            );
+            let q = U256([
+                (p.0[1] >> 32) | (p.0[2] << 32),
+                (p.0[2] >> 32) | (p.0[3] << 32),
+                p.0[3] >> 32,
+                0,
+            ]);
+            if p.0[0] != 0 || (p.0[1] & 0xFFFF_FFFF) != 0 {
+                u256_checked_add(q, U256::ONE)
+            } else {
+                Some(q)
+            }
+        } else {
+            let no_fee_num = mul_u256_to_u512_fast(U256::from_u128(seg.liquidity), delta_p);
+            u512_ceil_shr(no_fee_num, q_shift)
+        }
+        .ok_or(ClDepthError::Overflow("multitick_reth_weth_no_fee"))?;
         Ok(Some((next_p, no_fee)))
     }
 }
@@ -3833,53 +4042,203 @@ fn optimize_pair_exact_integer(
     }
 
     // 2. Convex integer ternary search narrowing to <= TERNARY_BRUTE_THRESHOLD.
-    while let Some(diff) = u256_checked_sub(right, left)
-        && u256_gt(diff, TERNARY_BRUTE_THRESHOLD)
+    //    Whenever [left, right] and its complement [pair_total - right, pair_total - left] both
+    //    fit in u128 and lie strictly inside a single precomputed tick segment per pool, finish
+    //    all remaining ternary iterations + exact brute-force sweep in a zero-lookup inner loop.
+    let mut single_seg_done = false;
+    if let (Some(pt128), Some(mut l128), Some(mut r128)) =
+        (pair_total_wei.to_u128(), left.to_u128(), right.to_u128())
     {
-        let third = div_u256_by_3(diff);
-        let m1 = u256_checked_add(left, third).ok_or(ClDepthError::Overflow("ternary_m1"))?;
-        let m2 = u256_checked_sub(right, third).ok_or(ClDepthError::Overflow("ternary_m2"))?;
-        let v1 = eval_pair_point(
-            oracle_a,
-            oracle_b,
-            pair_total_wei,
-            m1,
-            &mut best_x,
-            &mut best_cost,
-        )?;
-        let v2 = eval_pair_point(
-            oracle_a,
-            oracle_b,
-            pair_total_wei,
-            m2,
-            &mut best_x,
-            &mut best_cost,
-        )?;
-        if u256_lt(v1, v2) {
-            right = m2;
-        } else if u256_gt(v1, v2) {
-            left = m1;
-        } else {
-            left = m1;
-            right = m2;
+        let pref_a = &oracle_a.pool.prefix;
+        let pref_b = &oracle_b.pool.prefix;
+        while r128 - l128 > 12 {
+            if l128 > 0
+                && r128 < pt128
+                && u256_le(U256::from_u128(r128), pref_a.total_max_reth_out)
+                && u256_le(U256::from_u128(pt128 - l128), pref_b.total_max_reth_out)
+            {
+                let b_lo = pt128 - r128;
+                let b_hi = pt128 - l128;
+                let seg_a = pref_a.locate_segment(U256::from_u128(l128));
+                let seg_b = pref_b.locate_segment(U256::from_u128(b_lo));
+                if let (Some(a_bef), Some(a_aft), Some(b_bef), Some(b_aft)) = (
+                    seg_a.cum_reth_before.to_u128(),
+                    seg_a.cum_reth_after.to_u128(),
+                    seg_b.cum_reth_before.to_u128(),
+                    seg_b.cum_reth_after.to_u128(),
+                ) && l128 > a_bef
+                    && r128 < a_aft
+                    && b_lo > b_bef
+                    && b_hi < b_aft
+                {
+                    let mut eval_in_seg = |x128: u128| -> Result<U256, ClDepthError> {
+                        let res_a = U256::from_u128(x128 - a_bef);
+                        let Some((_, nf_a)) = eval_partial_segment(
+                            pref_a.is_down,
+                            pref_a.q_shift,
+                            pref_a.q_sq_shift,
+                            seg_a,
+                            res_a,
+                        )?
+                        else {
+                            return Err(ClDepthError::InvalidInput(String::from(
+                                "single_seg_a_unfillable",
+                            )));
+                        };
+                        let step_a = pref_a
+                            .fee_div
+                            .ceil_div(nf_a)
+                            .ok_or(ClDepthError::Overflow("multitick_step_eth_in"))?;
+                        let cost_a = u256_checked_add(seg_a.cum_eth_in_before, step_a)
+                            .ok_or(ClDepthError::Overflow("multitick_total_eth_in"))?;
+
+                        let res_b = U256::from_u128((pt128 - x128) - b_bef);
+                        let Some((_, nf_b)) = eval_partial_segment(
+                            pref_b.is_down,
+                            pref_b.q_shift,
+                            pref_b.q_sq_shift,
+                            seg_b,
+                            res_b,
+                        )?
+                        else {
+                            return Err(ClDepthError::InvalidInput(String::from(
+                                "single_seg_b_unfillable",
+                            )));
+                        };
+                        let step_b = pref_b
+                            .fee_div
+                            .ceil_div(nf_b)
+                            .ok_or(ClDepthError::Overflow("multitick_step_eth_in"))?;
+                        let cost_b = u256_checked_add(seg_b.cum_eth_in_before, step_b)
+                            .ok_or(ClDepthError::Overflow("multitick_total_eth_in"))?;
+
+                        let val = u256_checked_add(cost_a, cost_b)
+                            .ok_or(ClDepthError::Overflow("pair_eval_cost"))?;
+                        let x_u256 = U256::from_u128(x128);
+                        if u256_lt(val, best_cost) || (val == best_cost && u256_gt(x_u256, best_x))
+                        {
+                            best_cost = val;
+                            best_x = x_u256;
+                        }
+                        Ok(val)
+                    };
+
+                    while r128 - l128 > 12 {
+                        let third = (r128 - l128) / 3;
+                        let m1 = l128 + third;
+                        let m2 = r128 - third;
+                        let v1 = eval_in_seg(m1)?;
+                        let v2 = eval_in_seg(m2)?;
+                        if u256_lt(v1, v2) {
+                            r128 = m2;
+                        } else if u256_gt(v1, v2) {
+                            l128 = m1;
+                        } else {
+                            l128 = m1;
+                            r128 = m2;
+                        }
+                    }
+                    for x128 in l128..=r128 {
+                        eval_in_seg(x128)?;
+                    }
+                    single_seg_done = true;
+                    break;
+                }
+            }
+
+            let third = (r128 - l128) / 3;
+            let m1 = U256::from_u128(l128 + third);
+            let m2 = U256::from_u128(r128 - third);
+            let v1 = eval_pair_point(
+                oracle_a,
+                oracle_b,
+                pair_total_wei,
+                m1,
+                &mut best_x,
+                &mut best_cost,
+            )?;
+            let v2 = eval_pair_point(
+                oracle_a,
+                oracle_b,
+                pair_total_wei,
+                m2,
+                &mut best_x,
+                &mut best_cost,
+            )?;
+            if u256_lt(v1, v2) {
+                r128 -= third;
+            } else if u256_gt(v1, v2) {
+                l128 += third;
+            } else {
+                l128 += third;
+                r128 -= third;
+            }
+        }
+        if !single_seg_done {
+            for x128 in l128..=r128 {
+                eval_pair_point(
+                    oracle_a,
+                    oracle_b,
+                    pair_total_wei,
+                    U256::from_u128(x128),
+                    &mut best_x,
+                    &mut best_cost,
+                )?;
+            }
+            single_seg_done = true;
         }
     }
 
-    // 3. Exact brute-force finish over the final narrow integer interval.
-    let mut x = left;
-    loop {
-        eval_pair_point(
-            oracle_a,
-            oracle_b,
-            pair_total_wei,
-            x,
-            &mut best_x,
-            &mut best_cost,
-        )?;
-        if x == right {
-            break;
+    if !single_seg_done {
+        while let Some(diff) = u256_checked_sub(right, left)
+            && u256_gt(diff, TERNARY_BRUTE_THRESHOLD)
+        {
+            let third = div_u256_by_3(diff);
+            let m1 = u256_checked_add(left, third).ok_or(ClDepthError::Overflow("ternary_m1"))?;
+            let m2 = u256_checked_sub(right, third).ok_or(ClDepthError::Overflow("ternary_m2"))?;
+            let v1 = eval_pair_point(
+                oracle_a,
+                oracle_b,
+                pair_total_wei,
+                m1,
+                &mut best_x,
+                &mut best_cost,
+            )?;
+            let v2 = eval_pair_point(
+                oracle_a,
+                oracle_b,
+                pair_total_wei,
+                m2,
+                &mut best_x,
+                &mut best_cost,
+            )?;
+            if u256_lt(v1, v2) {
+                right = m2;
+            } else if u256_gt(v1, v2) {
+                left = m1;
+            } else {
+                left = m1;
+                right = m2;
+            }
         }
-        x = u256_checked_add(x, U256::ONE).ok_or(ClDepthError::Overflow("ternary_brute_step"))?;
+
+        // 3. Exact brute-force finish over the final narrow integer interval.
+        let mut x = left;
+        loop {
+            eval_pair_point(
+                oracle_a,
+                oracle_b,
+                pair_total_wei,
+                x,
+                &mut best_x,
+                &mut best_cost,
+            )?;
+            if x == right {
+                break;
+            }
+            x = u256_checked_add(x, U256::ONE)
+                .ok_or(ClDepthError::Overflow("ternary_brute_step"))?;
+        }
     }
 
     let result = (best_x, best_cost);
@@ -3953,6 +4312,7 @@ fn greedy_subset_phase1(
     total_reth_out_wei: U256,
     grid_chunks: usize,
     gas: &RouteGasWei,
+    gas_k: U256,
 ) -> Result<Option<GreedySubsetState>, ClDepthError> {
     let k = subset.len();
     if k < 2 || u256_lt(total_reth_out_wei, U256::from_u64(k as u64)) {
@@ -4078,23 +4438,14 @@ fn greedy_subset_phase1(
     }
 
     let mut swap_cost = U256::ZERO;
-    let mut active_cnt = 0;
-    let mut last_active = 0;
     for pos in 0..k {
         if !alloc[pos].is_zero() {
-            active_cnt += 1;
-            last_active = subset[pos];
             swap_cost = u256_checked_add(swap_cost, cur_costs[pos])
                 .ok_or(ClDepthError::Overflow("greedy_swap_cost"))?;
         }
     }
-    let extra = if active_cnt == 1 {
-        gas.single_cost(oracles[last_active].pool.protocol)
-    } else {
-        gas.split_cost(active_cnt)?
-    };
     let greedy_all_in =
-        u256_checked_add(swap_cost, extra).ok_or(ClDepthError::Overflow("greedy_all_in"))?;
+        u256_checked_add(swap_cost, gas_k).ok_or(ClDepthError::Overflow("greedy_all_in"))?;
 
     Ok(Some(GreedySubsetState {
         subset,
@@ -4105,16 +4456,20 @@ fn greedy_subset_phase1(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refine_subset_phase2(
     oracles: &[VenueCostOracle<'_>],
     mut state: GreedySubsetState,
+    total_reth_out_wei: U256,
     grid_chunks: usize,
     gas: &RouteGasWei,
+    gas_k: U256,
+    cutoff: Option<U256>,
     pair_memo: &mut PairMemo,
 ) -> Result<Option<SubsetAllocation>, ClDepthError> {
     let k = state.subset.len();
     // Phase 2: pairwise exact integer coordinate-descent refinement (strictly convex polish).
-    for _ in 0..3 {
+    for round in 0..3 {
         let mut improved = false;
         for i in 0..k {
             for j in (i + 1)..k {
@@ -4162,6 +4517,40 @@ fn refine_subset_phase2(
         }
         if !improved {
             break;
+        }
+        // Sound post-round dual early-exit: after a refinement sweep the interior legs sit right
+        // on the subset's true KKT multiplier, so dominated subsets can be proved infeasible vs
+        // `cutoff` immediately without spending rounds 1 and 2.
+        if round < 2
+            && let Some(cut) = cutoff
+        {
+            let mut int_sum = U512::ZERO;
+            let mut int_cnt: u64 = 0;
+            for (pos, &o_idx) in state.subset.iter().enumerate() {
+                let amt = state.alloc[pos];
+                if u256_gt(amt, state.min_per_leg)
+                    && u256_lt(amt, oracles[o_idx].cap_reth_wei)
+                    && let Some(sp) = oracles[o_idx].pool.prefix.spot_price_at_reth_wad(amt)
+                    && let Some(next_sum) = int_sum.checked_add(sp.to_u512())
+                {
+                    int_sum = next_sum;
+                    int_cnt += 1;
+                }
+            }
+            if int_cnt > 0
+                && let Some(lam_post) =
+                    u512_floor_div(int_sum, U512::from_u64(int_cnt)).and_then(|v| v.to_u256())
+                && let Some(lb) = dual_subset_all_in_lb_at_lam(
+                    oracles,
+                    &state.subset,
+                    total_reth_out_wei,
+                    lam_post,
+                    gas_k,
+                )
+                && u256_gt(lb, cut)
+            {
+                return Ok(None);
+            }
         }
     }
 
@@ -4355,23 +4744,80 @@ fn optimize_multivenue_split_from_parsed(
     };
 
     let wad_u256 = U256::from_u128(WAD);
-    let mut best_2leg_ref_lam: Option<U256> = best_single_idx.and_then(|idx| {
+    let build_dual_precomp = |lam: U256| -> Option<(U256, Vec<Option<U256>>)> {
+        let lam_total_floor = mul_div_down_fast(lam, total_reth_out_wei, wad_u256)?;
+        let defs = oracles
+            .iter()
+            .map(|o| o.pool.prefix.dual_deficit_exact(o.cap_reth_wei, lam))
+            .collect();
+        Some((lam_total_floor, defs))
+    };
+
+    let pick_interior_spot_lam = |allocs: &[(usize, U256)], min_leg: U256| -> Option<U256> {
+        let mut int_sum = U512::ZERO;
+        let mut int_cnt: u64 = 0;
+        let mut all_sum = U512::ZERO;
+        let mut all_cnt: u64 = 0;
+        for &(o_idx, amt) in allocs {
+            if amt.is_zero() {
+                continue;
+            }
+            let Some(sp) = oracles[o_idx].pool.prefix.spot_price_at_reth_wad(amt) else {
+                continue;
+            };
+            if let Some(next_all) = all_sum.checked_add(sp.to_u512()) {
+                all_sum = next_all;
+                all_cnt += 1;
+            }
+            if u256_gt(amt, min_leg)
+                && u256_lt(amt, oracles[o_idx].cap_reth_wei)
+                && let Some(next_int) = int_sum.checked_add(sp.to_u512())
+            {
+                int_sum = next_int;
+                int_cnt += 1;
+            }
+        }
+        if int_cnt > 0 {
+            u512_floor_div(int_sum, U512::from_u64(int_cnt)).and_then(|v| v.to_u256())
+        } else if all_cnt > 0 {
+            u512_floor_div(all_sum, U512::from_u64(all_cnt)).and_then(|v| v.to_u256())
+        } else {
+            None
+        }
+    };
+
+    let single_ref_lam: Option<U256> = best_single_idx.and_then(|idx| {
         oracles[idx]
             .pool
             .prefix
             .spot_price_at_reth_wad(total_reth_out_wei)
     });
 
-    // Precompute O(1) AM-GM dual deficits at the best-single spot price to prune dominated 2-leg pairs.
+    // Keep BOTH the best-single dual precomp AND the best-split dual precomp: every `lam > 0`
+    // yields an independently sound lower bound, so `max(lb_single, lb_split)` strictly dominates.
     let single_dual_precomp: Option<(U256, Vec<Option<U256>>)> =
-        best_2leg_ref_lam.and_then(|lam| {
-            let lam_total_floor = mul_div_down_fast(lam, total_reth_out_wei, wad_u256)?;
-            let defs = oracles
-                .iter()
-                .map(|o| o.pool.prefix.dual_deficit_exact(o.cap_reth_wei, lam))
-                .collect();
-            Some((lam_total_floor, defs))
-        });
+        single_ref_lam.and_then(build_dual_precomp);
+    let mut best_split_ref_lam: Option<U256> = None;
+    let mut split_dual_precomp: Option<(U256, Vec<Option<U256>>)> = None;
+
+    let precomp_subset_lb = |single_pc: &Option<(U256, Vec<Option<U256>>)>,
+                             split_pc: &Option<(U256, Vec<Option<U256>>)>,
+                             subset: &[usize],
+                             gas_wei: U256|
+     -> Option<U256> {
+        let lb_s = single_pc
+            .as_ref()
+            .and_then(|(lt, defs)| dual_subset_all_in_lb(*lt, defs, subset, gas_wei));
+        let lb_p = split_pc
+            .as_ref()
+            .and_then(|(lt, defs)| dual_subset_all_in_lb(*lt, defs, subset, gas_wei));
+        match (lb_s, lb_p) {
+            (Some(a), Some(b)) => Some(if u256_gt(a, b) { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    };
 
     // 2. Every feasible 2-venue split via exact convex integer search (with exact AM-GM pruning).
     let two = U256::from_u64(2);
@@ -4381,68 +4827,93 @@ fn optimize_multivenue_split_from_parsed(
             .ok_or(ClDepthError::Overflow("pair_out_minus_one"))?;
         let n = oracles.len();
         let mut best_2leg_cost: Option<U256> = None;
+
+        // Order pairs with the tightest precomputed dual lower bound first so the winning 2-leg
+        // split tightens `cutoff` immediately. `consider_split` is a total order independent of order.
+        let mut pair_order: Vec<(U256, usize, usize)> = Vec::with_capacity(n * (n - 1) / 2);
         for i in 0..n {
             for j in (i + 1)..n {
-                let cap_a = oracles[i].cap_reth_wei;
-                let cap_b = oracles[j].cap_reth_wei;
-                let combined = cap_a
-                    .to_u512()
-                    .checked_add(cap_b.to_u512())
-                    .ok_or(ClDepthError::Overflow("pair_combined_cap"))?;
-                if combined < total_reth_out_wei.to_u512() {
-                    continue;
-                }
-                let lo = total_reth_out_wei
-                    .checked_sub(cap_b)
-                    .unwrap_or(U256::ZERO)
-                    .max(U256::ONE);
-                let hi = cap_a.min(out_minus_one);
-                if lo > hi {
-                    continue;
-                }
-                if let (Some(cut), Some((lam_tot, defs))) = (
-                    compute_cutoff(&best_split_key),
-                    single_dual_precomp.as_ref(),
-                ) && let Some(lb) = dual_subset_all_in_lb(*lam_tot, defs, &[i, j], gas.dual)
-                    && u256_gt(lb, cut)
-                {
-                    continue;
-                }
-                let (best_x, swap_cost) = optimize_pair_exact_integer(
-                    &oracles[i],
-                    &oracles[j],
-                    total_reth_out_wei,
-                    lo,
-                    hi,
-                    grid_chunks,
-                    pair_memo,
-                )?;
-                let other_x = total_reth_out_wei
-                    .checked_sub(best_x)
-                    .ok_or(ClDepthError::Overflow("pair_other_x"))?;
-                let all_in_cost = swap_cost
-                    .checked_add(gas.dual)
-                    .ok_or(ClDepthError::Overflow("pair_all_in_cost"))?;
-                if best_2leg_cost.is_none_or(|c| u256_lt(all_in_cost, c)) {
-                    best_2leg_cost = Some(all_in_cost);
-                    if let Some(lam) = oracles[i].pool.prefix.spot_price_at_reth_wad(best_x) {
-                        best_2leg_ref_lam = Some(lam);
-                    }
-                }
-                consider_split(
-                    &mut best_split_key,
-                    &mut best_split_allocs,
-                    &[(i, best_x), (j, other_x)],
-                    all_in_cost,
-                );
+                let lb =
+                    precomp_subset_lb(&single_dual_precomp, &split_dual_precomp, &[i, j], gas.dual)
+                        .unwrap_or(U256::ZERO);
+                pair_order.push((lb, i, j));
             }
+        }
+        pair_order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
+
+        for (_, i, j) in pair_order {
+            let cap_a = oracles[i].cap_reth_wei;
+            let cap_b = oracles[j].cap_reth_wei;
+            let combined = cap_a
+                .to_u512()
+                .checked_add(cap_b.to_u512())
+                .ok_or(ClDepthError::Overflow("pair_combined_cap"))?;
+            if combined < total_reth_out_wei.to_u512() {
+                continue;
+            }
+            let lo = total_reth_out_wei
+                .checked_sub(cap_b)
+                .unwrap_or(U256::ZERO)
+                .max(U256::ONE);
+            let hi = cap_a.min(out_minus_one);
+            if lo > hi {
+                continue;
+            }
+            if let Some(cut) = compute_cutoff(&best_split_key)
+                && let Some(lb) =
+                    precomp_subset_lb(&single_dual_precomp, &split_dual_precomp, &[i, j], gas.dual)
+                && u256_gt(lb, cut)
+            {
+                continue;
+            }
+            let (best_x, swap_cost) = optimize_pair_exact_integer(
+                &oracles[i],
+                &oracles[j],
+                total_reth_out_wei,
+                lo,
+                hi,
+                grid_chunks,
+                pair_memo,
+            )?;
+            let other_x = total_reth_out_wei
+                .checked_sub(best_x)
+                .ok_or(ClDepthError::Overflow("pair_other_x"))?;
+            let all_in_cost = swap_cost
+                .checked_add(gas.dual)
+                .ok_or(ClDepthError::Overflow("pair_all_in_cost"))?;
+            let pair_allocs = [(i, best_x), (j, other_x)];
+            if best_2leg_cost.is_none_or(|c| u256_lt(all_in_cost, c)) {
+                best_2leg_cost = Some(all_in_cost);
+                if let Some(lam) = pick_interior_spot_lam(&pair_allocs, U256::ONE)
+                    && best_split_ref_lam != Some(lam)
+                    && single_ref_lam != Some(lam)
+                {
+                    best_split_ref_lam = Some(lam);
+                    split_dual_precomp = build_dual_precomp(lam);
+                }
+            }
+            consider_split(
+                &mut best_split_key,
+                &mut best_split_allocs,
+                &pair_allocs,
+                all_in_cost,
+            );
         }
     }
 
     // 3. Up to max_legs >= 3 via discrete marginal-cost allocation + pairwise refinement
     //    with 100% mathematically sound AM-GM Lagrangian dual pruning.
+    //    Soundness of `gas_k = gas.split_cost(k)` for pruning:
+    //    - Step 1 already evaluated every 1-leg venue, and Step 2 already globally optimized
+    //      every feasible 2-leg pair (`optimize_pair_exact_integer` over all C(n, 2) pairs).
+    //    - Therefore, a 3-pool subset in Step 3 (`k == 3`) can ONLY strictly beat
+    //      `best_split_key` via a 3-non-zero-leg allocation, whose exact gas cost is ALWAYS
+    //      `gas.split_cost(3)` (`gas.tri` when `route_gas` is set — including discounted
+    //      `tri < dual` — and `2 * incremental_leg_gas * base_fee` in legacy mode).
+    //    - For `k > 3`, `route_gas` is guaranteed `None` (`max_legs <= 3` enforced) so linear
+    //      extra-leg gas is monotone non-decreasing and `gas.split_cost(k)` is exact for
+    //      every `k`-leg allocation.
     if max_legs >= 3 && oracles.len() >= 3 {
-        let gas_floor = gas.split_floor();
         let n = oracles.len();
         let mut cap_sorted: Vec<usize> = (0..n).collect();
         cap_sorted.sort_by(|&ia, &ib| {
@@ -4451,17 +4922,6 @@ fn optimize_multivenue_split_from_parsed(
                 .cmp(&oracles[ia].cap_reth_wei)
                 .then_with(|| ia.cmp(&ib))
         });
-
-        // Precompute O(1) AM-GM dual deficits at `best_2leg_ref_lam` ONCE per pool for all subsets!
-        let ref_dual_precomp: Option<(U256, Vec<Option<U256>>)> =
-            best_2leg_ref_lam.and_then(|lam| {
-                let lam_total_floor = mul_div_down_fast(lam, total_reth_out_wei, wad_u256)?;
-                let defs = oracles
-                    .iter()
-                    .map(|o| o.pool.prefix.dual_deficit_exact(o.cap_reth_wei, lam))
-                    .collect();
-                Some((lam_total_floor, defs))
-            });
 
         let max_k = max_legs.min(n);
         let mut marginal_sorted_cache: Option<Vec<usize>> = None;
@@ -4472,6 +4932,7 @@ fn optimize_multivenue_split_from_parsed(
             if sum_caps_u512(&oracles, &cap_sorted[..k])? < total_reth_out_wei.to_u512() {
                 continue;
             }
+            let gas_k = gas.split_cost(k)?;
             let subsets = if comb_le_limit(n, k, MAX_EXHAUSTIVE_SUBSETS) {
                 let all_indices: Vec<usize> = (0..n).collect();
                 generate_combinations(&all_indices, k)
@@ -4510,75 +4971,169 @@ fn optimize_multivenue_split_from_parsed(
                 generate_combinations(&shortlist, k)
             };
 
-            let mut survivors = Vec::with_capacity(subsets.len());
+            let mut survivors: Vec<(U256, GreedySubsetState)> = Vec::with_capacity(subsets.len());
             for subset in subsets {
                 if sum_caps_u512(&oracles, &subset)? < total_reth_out_wei.to_u512() {
                     continue;
                 }
-                // O(1) pre-greedy sound dual pruning!
-                if let (Some(cut), Some((lam_tot, defs))) =
-                    (compute_cutoff(&best_split_key), ref_dual_precomp.as_ref())
-                    && let Some(lb0) = dual_subset_all_in_lb(*lam_tot, defs, &subset, gas_floor)
-                    && u256_gt(lb0, cut)
+                // O(1) pre-greedy sound dual pruning using exact k-leg gas!
+                let lb0 =
+                    precomp_subset_lb(&single_dual_precomp, &split_dual_precomp, &subset, gas_k);
+                if let (Some(cut), Some(lb)) = (compute_cutoff(&best_split_key), lb0)
+                    && u256_gt(lb, cut)
                 {
                     continue;
                 }
-                if let Some(greedy_state) =
-                    greedy_subset_phase1(&oracles, subset, total_reth_out_wei, grid_chunks, gas)?
-                {
-                    survivors.push(greedy_state);
+                if let Some(greedy_state) = greedy_subset_phase1(
+                    &oracles,
+                    subset,
+                    total_reth_out_wei,
+                    grid_chunks,
+                    gas,
+                    gas_k,
+                )? {
+                    let sort_lb = lb0.unwrap_or(greedy_state.greedy_all_in);
+                    survivors.push((sort_lb, greedy_state));
                 }
             }
 
-            // Evaluate most promising subsets FIRST so `best_split_key` tightens `cutoff` immediately!
+            // Evaluate lowest-dual-bound (most promising) subsets FIRST so `best_split_key`
+            // tightens `cutoff` immediately — even when coarse greedy chunks miss a small 3rd leg!
             // Tie-breaking in `consider_split` is a total order independent of evaluation order.
-            survivors.sort_by_key(|a| a.greedy_all_in);
+            survivors.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.greedy_all_in.cmp(&b.1.greedy_all_in))
+            });
 
-            for state in survivors {
-                // Re-check O(1) ref-lambda dual bound against updated cutoff.
-                if let (Some(cut), Some((lam_tot, defs))) =
-                    (compute_cutoff(&best_split_key), ref_dual_precomp.as_ref())
-                    && let Some(lb0) =
-                        dual_subset_all_in_lb(*lam_tot, defs, &state.subset, gas_floor)
+            for (_, state) in survivors {
+                // Re-check O(1) dual lower bounds against updated cutoff & updated best-split lambda.
+                if let Some(cut) = compute_cutoff(&best_split_key)
+                    && let Some(lb0) = precomp_subset_lb(
+                        &single_dual_precomp,
+                        &split_dual_precomp,
+                        &state.subset,
+                        gas_k,
+                    )
                     && u256_gt(lb0, cut)
                 {
                     continue;
                 }
-                // Check subset's own greedy-midpoint dual bound before running expensive Phase 2!
+                // Check subset's own interior-leg greedy dual bound (plus [lam_lo, lam_hi] bracket
+                // probe) before running expensive Phase 2!
                 if let Some(cut) = compute_cutoff(&best_split_key) {
-                    let mut spot_sum = U512::ZERO;
-                    let mut spot_cnt: u64 = 0;
+                    let mut int_sum = U512::ZERO;
+                    let mut int_cnt: u64 = 0;
+                    let mut int_min = U256::MAX;
+                    let mut int_max = U256::ZERO;
+                    let mut all_sum = U512::ZERO;
+                    let mut all_cnt: u64 = 0;
                     for (pos, &o_idx) in state.subset.iter().enumerate() {
-                        if !state.alloc[pos].is_zero()
-                            && let Some(sp) = oracles[o_idx]
-                                .pool
-                                .prefix
-                                .spot_price_at_reth_wad(state.alloc[pos])
-                            && let Some(next_sum) = spot_sum.checked_add(sp.to_u512())
-                        {
-                            spot_sum = next_sum;
-                            spot_cnt += 1;
+                        let amt = state.alloc[pos];
+                        if amt.is_zero() {
+                            continue;
+                        }
+                        if let Some(sp) = oracles[o_idx].pool.prefix.spot_price_at_reth_wad(amt) {
+                            if let Some(next_all) = all_sum.checked_add(sp.to_u512()) {
+                                all_sum = next_all;
+                                all_cnt += 1;
+                            }
+                            if u256_gt(amt, state.min_per_leg)
+                                && u256_lt(amt, oracles[o_idx].cap_reth_wei)
+                            {
+                                if u256_lt(sp, int_min) {
+                                    int_min = sp;
+                                }
+                                if u256_gt(sp, int_max) {
+                                    int_max = sp;
+                                }
+                                if let Some(next_int) = int_sum.checked_add(sp.to_u512()) {
+                                    int_sum = next_int;
+                                    int_cnt += 1;
+                                }
+                            }
                         }
                     }
-                    if spot_cnt > 0
-                        && let Some(lam_sub) = u512_floor_div(spot_sum, U512::from_u64(spot_cnt))
-                            .and_then(|v| v.to_u256())
-                        && let Some(lb1) = dual_subset_all_in_lb_at_lam(
+                    let lam_sub = if int_cnt > 0 {
+                        u512_floor_div(int_sum, U512::from_u64(int_cnt)).and_then(|v| v.to_u256())
+                    } else if all_cnt > 0 {
+                        u512_floor_div(all_sum, U512::from_u64(all_cnt)).and_then(|v| v.to_u256())
+                    } else {
+                        None
+                    };
+                    if let Some(lam_sub) = lam_sub {
+                        if let Some(lb1) = dual_subset_all_in_lb_at_lam(
                             &oracles,
                             &state.subset,
                             total_reth_out_wei,
                             lam_sub,
-                            gas_floor,
-                        )
-                        && u256_gt(lb1, cut)
-                    {
-                        continue;
+                            gas_k,
+                        ) && u256_gt(lb1, cut)
+                        {
+                            continue;
+                        }
+                        // If interior spot prices diverge across greedy's coarse chunks, probe the
+                        // tighter endpoint of [int_min, int_max] in O(k) to close coarse-greedy gap.
+                        if int_cnt >= 2 && u256_lt(int_min, int_max) {
+                            let half_lo = u512_floor_div(
+                                int_min
+                                    .to_u512()
+                                    .checked_add(lam_sub.to_u512())
+                                    .unwrap_or(U512::ZERO),
+                                U512::from_u64(2),
+                            )
+                            .and_then(|v| v.to_u256());
+                            let half_hi = u512_floor_div(
+                                lam_sub
+                                    .to_u512()
+                                    .checked_add(int_max.to_u512())
+                                    .unwrap_or(U512::ZERO),
+                                U512::from_u64(2),
+                            )
+                            .and_then(|v| v.to_u256());
+                            let mut pruned_by_bracket = false;
+                            for probe_lam in [half_lo, half_hi].into_iter().flatten() {
+                                if probe_lam != lam_sub
+                                    && let Some(lb_p) = dual_subset_all_in_lb_at_lam(
+                                        &oracles,
+                                        &state.subset,
+                                        total_reth_out_wei,
+                                        probe_lam,
+                                        gas_k,
+                                    )
+                                    && u256_gt(lb_p, cut)
+                                {
+                                    pruned_by_bracket = true;
+                                    break;
+                                }
+                            }
+                            if pruned_by_bracket {
+                                continue;
+                            }
+                        }
                     }
                 }
-                if let Some((active, all_in)) =
-                    refine_subset_phase2(&oracles, state, grid_chunks, gas, pair_memo)?
-                {
+                let prev_best_cost = best_split_key.as_ref().map(|bk| bk.all_in_cost);
+                let min_leg = state.min_per_leg;
+                let cut_now = compute_cutoff(&best_split_key);
+                if let Some((active, all_in)) = refine_subset_phase2(
+                    &oracles,
+                    state,
+                    total_reth_out_wei,
+                    grid_chunks,
+                    gas,
+                    gas_k,
+                    cut_now,
+                    pair_memo,
+                )? {
                     consider_split(&mut best_split_key, &mut best_split_allocs, &active, all_in);
+                    if prev_best_cost.is_none_or(|prev| u256_lt(all_in, prev))
+                        && let Some(lam_new) = pick_interior_spot_lam(&active, min_leg)
+                        && best_split_ref_lam != Some(lam_new)
+                        && single_ref_lam != Some(lam_new)
+                    {
+                        best_split_ref_lam = Some(lam_new);
+                        split_dual_precomp = build_dual_precomp(lam_new);
+                    }
                 }
             }
         }
@@ -6268,6 +6823,421 @@ mod tests {
                         lam,
                         y,
                         wad_u512
+                    );
+                }
+            }
+        }
+    }
+
+    /// Completely unpruned brute-force reference optimizer (evaluates EVERY 1-leg venue,
+    /// EVERY feasible 2-leg pair, and EVERY feasible k-leg subset through full Phase 1 +
+    /// 3-round Phase 2 with ZERO dual pruning) used to prove 0-wei exact parity of
+    /// `gas.split_cost(k)` AM-GM pruning across normal, equal, discounted, and legacy schedules.
+    fn optimize_multivenue_split_unpruned_reference(
+        parsed_pools: &[ParsedPool],
+        total_reth_out_wei: U256,
+        exchange_rate_wad: U256,
+        gas: &RouteGasWei,
+        max_legs: usize,
+        grid_chunks: usize,
+    ) -> Result<MultiVenueSplitPlan, ClDepthError> {
+        let mut oracles = Vec::with_capacity(parsed_pools.len());
+        for (pool_idx, parsed) in parsed_pools.iter().enumerate() {
+            let oracle = VenueCostOracle::new(pool_idx, parsed, total_reth_out_wei)?;
+            if !oracle.cap_reth_wei.is_zero() {
+                oracles.push(oracle);
+            }
+        }
+        if oracles.is_empty() {
+            return Ok(MultiVenueSplitPlan {
+                total_reth_out_wei,
+                total_eth_in_wei: None,
+                total_extra_gas_wei: U256::ZERO,
+                total_all_in_cost_wei: None,
+                effective_cost_wad: None,
+                spread_bps: None,
+                legs: Vec::new(),
+                best_single_venue: None,
+                best_single_all_in_cost_wei: None,
+                savings_vs_best_single_wei: U256::ZERO,
+                is_split: false,
+                feasible: false,
+                reasons: vec![String::from("no_liquid_dex_pool")],
+                execution_eligible: false,
+                release_permitted: false,
+            });
+        }
+
+        let mut best_single = None;
+        for (idx, oracle) in oracles.iter().enumerate().filter(|(_, o)| o.can_fill_total) {
+            let all_in = oracle
+                .full_eth_in_wei
+                .checked_add(gas.single_cost(oracle.pool.protocol))
+                .ok_or(ClDepthError::Overflow("single_all_in_cost"))?;
+            let key = (all_in, std::cmp::Reverse(oracle.cap_reth_wei), idx);
+            if best_single.is_none_or(|best| key < best) {
+                best_single = Some(key);
+            }
+        }
+        let best_single_idx = best_single.map(|(_, _, idx)| idx);
+        let best_single_cost = best_single.map(|(cost, _, _)| cost);
+
+        let mut best_split_key: Option<SplitCandidateKey> = None;
+        let mut best_split_allocs: Option<Vec<(usize, U256)>> = None;
+        let mut pair_memo = PairMemo::with_capacity(128);
+
+        let consider_split = |best_split_key: &mut Option<SplitCandidateKey>,
+                              best_split_allocs: &mut Option<Vec<(usize, U256)>>,
+                              allocs: &[(usize, U256)],
+                              all_in_cost: U256| {
+            let mut ordered = allocs.to_vec();
+            ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let key = SplitCandidateKey {
+                all_in_cost,
+                num_legs: ordered.len(),
+                venue_indices: ordered.iter().map(|&(idx, _)| idx).collect(),
+            };
+            if best_split_key
+                .as_ref()
+                .is_none_or(|existing| key < *existing)
+            {
+                *best_split_key = Some(key);
+                *best_split_allocs = Some(ordered);
+            }
+        };
+
+        let n = oracles.len();
+        if max_legs >= 2 && n >= 2 && total_reth_out_wei >= U256::from_u64(2) {
+            let out_minus_one = total_reth_out_wei.checked_sub(U256::ONE).unwrap();
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let cap_a = oracles[i].cap_reth_wei;
+                    let cap_b = oracles[j].cap_reth_wei;
+                    if cap_a.to_u512().checked_add(cap_b.to_u512()).unwrap()
+                        < total_reth_out_wei.to_u512()
+                    {
+                        continue;
+                    }
+                    let lo = total_reth_out_wei
+                        .checked_sub(cap_b)
+                        .unwrap_or(U256::ZERO)
+                        .max(U256::ONE);
+                    let hi = cap_a.min(out_minus_one);
+                    if lo > hi {
+                        continue;
+                    }
+                    let (best_x, swap_cost) = optimize_pair_exact_integer(
+                        &oracles[i],
+                        &oracles[j],
+                        total_reth_out_wei,
+                        lo,
+                        hi,
+                        grid_chunks,
+                        &mut pair_memo,
+                    )?;
+                    let other_x = total_reth_out_wei.checked_sub(best_x).unwrap();
+                    let all_in_cost = swap_cost.checked_add(gas.dual).unwrap();
+                    consider_split(
+                        &mut best_split_key,
+                        &mut best_split_allocs,
+                        &[(i, best_x), (j, other_x)],
+                        all_in_cost,
+                    );
+                }
+            }
+        }
+
+        if max_legs >= 3 && n >= 3 {
+            let max_k = max_legs.min(n);
+            let all_indices: Vec<usize> = (0..n).collect();
+            for k in 3..=max_k {
+                if total_reth_out_wei < U256::from_u64(k as u64) {
+                    break;
+                }
+                let gas_k = gas.split_cost(k)?;
+                for subset in generate_combinations(&all_indices, k) {
+                    if sum_caps_u512(&oracles, &subset)? < total_reth_out_wei.to_u512() {
+                        continue;
+                    }
+                    if let Some(greedy_state) = greedy_subset_phase1(
+                        &oracles,
+                        subset,
+                        total_reth_out_wei,
+                        grid_chunks,
+                        gas,
+                        gas_k,
+                    )? && let Some((active, all_in)) = refine_subset_phase2(
+                        &oracles,
+                        greedy_state,
+                        total_reth_out_wei,
+                        grid_chunks,
+                        gas,
+                        gas_k,
+                        None,
+                        &mut pair_memo,
+                    )? {
+                        consider_split(
+                            &mut best_split_key,
+                            &mut best_split_allocs,
+                            &active,
+                            all_in,
+                        );
+                    }
+                }
+            }
+        }
+
+        let (legs, ranked_cost, reason) = if let (Some(key), Some(allocs)) =
+            (best_split_key, best_split_allocs)
+            && best_single_cost.is_none_or(|single| key.all_in_cost < single)
+        {
+            let reason = if best_single_cost.is_some() {
+                "split_beats_single_after_gas"
+            } else {
+                "split_rescued_unfillable_single_venue"
+            };
+            (
+                build_legs_from_allocations(&oracles, &allocs, gas)?,
+                key.all_in_cost,
+                reason,
+            )
+        } else if let Some((cost, _, idx)) = best_single {
+            (
+                build_legs_from_allocations(&oracles, &[(idx, total_reth_out_wei)], gas)?,
+                cost,
+                "single_venue_optimal",
+            )
+        } else {
+            return Ok(MultiVenueSplitPlan {
+                total_reth_out_wei,
+                total_eth_in_wei: None,
+                total_extra_gas_wei: U256::ZERO,
+                total_all_in_cost_wei: None,
+                effective_cost_wad: None,
+                spread_bps: None,
+                legs: Vec::new(),
+                best_single_venue: None,
+                best_single_all_in_cost_wei: None,
+                savings_vs_best_single_wei: U256::ZERO,
+                is_split: false,
+                feasible: false,
+                reasons: vec![String::from("insufficient_multivenue_capacity")],
+                execution_eligible: false,
+                release_permitted: false,
+            });
+        };
+
+        let mut total_eth_in = U256::ZERO;
+        let mut total_extra_gas = U256::ZERO;
+        for leg in &legs {
+            total_eth_in = total_eth_in.checked_add(leg.eth_in_wei).unwrap();
+            total_extra_gas = total_extra_gas.checked_add(leg.marginal_gas_wei).unwrap();
+        }
+        let all_in = total_eth_in.checked_add(total_extra_gas).unwrap();
+        assert_eq!(all_in, ranked_cost);
+        let eff_cost = mul_div_up_fast(all_in, U256::from_u128(WAD), total_reth_out_wei).unwrap();
+        let savings = best_single_cost
+            .unwrap_or(all_in)
+            .checked_sub(all_in)
+            .unwrap();
+        Ok(MultiVenueSplitPlan {
+            total_reth_out_wei,
+            total_eth_in_wei: Some(total_eth_in),
+            total_extra_gas_wei: total_extra_gas,
+            total_all_in_cost_wei: Some(all_in),
+            effective_cost_wad: Some(eff_cost),
+            spread_bps: Some(compute_spread_bps(exchange_rate_wad, eff_cost)?),
+            is_split: legs.len() > 1,
+            legs,
+            best_single_venue: best_single_idx.map(|idx| oracles[idx].pool.venue.clone()),
+            best_single_all_in_cost_wei: best_single_cost,
+            savings_vs_best_single_wei: savings,
+            feasible: true,
+            reasons: vec![String::from(reason)],
+            execution_eligible: false,
+            release_permitted: false,
+        })
+    }
+
+    #[test]
+    fn route_gas_k_leg_pruning_matches_unpruned_brute_force_zero_wei() {
+        let rate_26701700 = U256::from_u128(1_178_421_092_960_049_621);
+        let pools_26701700 = block_26701700_pools(true);
+        let deltas_26701700 = block_26701700_tick_deltas();
+        let parsed_26701700 = prepare_parsed_pools(
+            &pools_26701700,
+            Some(&deltas_26701700),
+            DEFAULT_MAX_TICK_STEPS,
+        )
+        .unwrap();
+
+        let rate_26698188 = U256::from_u128(BLOCK_26698188_EXCHANGE_RATE_WAD);
+        let pools_26698188 = block_26698188_pools();
+        let parsed_26698188 =
+            prepare_parsed_pools(&pools_26698188, None, DEFAULT_MAX_TICK_STEPS).unwrap();
+
+        let schedules: [(&str, Option<ClRouteGas>, usize); 9] = [
+            // Normal (tri > dual): Wave 18 Osaka mainnet calibration & steep tri variants.
+            (
+                "normal_wave18",
+                Some(ClRouteGas {
+                    single: U256::from_u64(215_320),
+                    ekubo_single: U256::from_u64(326_836),
+                    dual: U256::from_u64(263_820),
+                    tri: U256::from_u64(406_678),
+                }),
+                3,
+            ),
+            (
+                "normal_steep_tri",
+                Some(ClRouteGas {
+                    single: U256::from_u64(200_000),
+                    ekubo_single: U256::from_u64(350_000),
+                    dual: U256::from_u64(250_000),
+                    tri: U256::from_u64(900_000),
+                }),
+                3,
+            ),
+            // Equal (tri == dual): flat split gas & uniform gas across all leg counts.
+            (
+                "equal_dual_tri",
+                Some(ClRouteGas {
+                    single: U256::from_u64(215_320),
+                    ekubo_single: U256::from_u64(326_836),
+                    dual: U256::from_u64(300_000),
+                    tri: U256::from_u64(300_000),
+                }),
+                3,
+            ),
+            (
+                "equal_all",
+                Some(ClRouteGas {
+                    single: U256::from_u64(250_000),
+                    ekubo_single: U256::from_u64(250_000),
+                    dual: U256::from_u64(250_000),
+                    tri: U256::from_u64(250_000),
+                }),
+                3,
+            ),
+            // Discounted (tri < dual): mild, moderate, and extreme 3-leg discounts.
+            (
+                "discounted_mild",
+                Some(ClRouteGas {
+                    single: U256::from_u64(215_320),
+                    ekubo_single: U256::from_u64(326_836),
+                    dual: U256::from_u64(400_000),
+                    tri: U256::from_u64(350_000),
+                }),
+                3,
+            ),
+            (
+                "discounted_below_single",
+                Some(ClRouteGas {
+                    single: U256::from_u64(215_320),
+                    ekubo_single: U256::from_u64(215_320),
+                    dual: U256::from_u64(263_820),
+                    tri: U256::from_u64(190_000),
+                }),
+                3,
+            ),
+            (
+                "discounted_extreme",
+                Some(ClRouteGas {
+                    single: U256::from_u64(1),
+                    ekubo_single: U256::from_u64(2),
+                    dual: U256::from_u64(10_000_000),
+                    tri: U256::from_u64(10_000),
+                }),
+                3,
+            ),
+            // Legacy linear incremental gas (route_gas = None) for k = 3 and k = 4.
+            ("legacy_k3", None, 3),
+            ("legacy_k4", None, 4),
+        ];
+
+        let base_fees = [
+            U256::ZERO,
+            U256::ONE,
+            U256::from_u64(50_000_000),
+            U256::from_u64(180_903_106),
+            U256::from_u64(1_000_000_000),
+            U256::from_u64(20_000_000_000),
+        ];
+
+        let sizes_26701700 = [
+            U256::from_u64(3),
+            U256::from_u64(37),
+            U256::from_u128(100_000_000_000_000_000),
+            U256::from_u128(1_000_000_000_000_000_000),
+            U256::from_u128(2_000_000_000_000_000_000),
+            U256::from_u128(5_000_000_000_000_000_000),
+            U256::from_u128(20_000_000_000_000_000_000),
+            U256::from_u128(50_000_000_000_000_000_000),
+        ];
+
+        let sizes_26698188 = [
+            U256::from_u128(100_000_000_000_000_000),
+            U256::from_u128(1_000_000_000_000_000_000),
+            U256::from_u128(2_000_000_000_000_000_000),
+            U256::from_u128(5_000_000_000_000_000_000),
+            U256::from_u128(20_000_000_000_000_000_000),
+        ];
+
+        let inc_gas = U256::from_u64(48_500);
+        for (label, route_gas, max_legs) in schedules {
+            for &base_fee in &base_fees {
+                let gas = RouteGasWei::new(base_fee, inc_gas, route_gas, max_legs).unwrap();
+                let mut pair_memo = PairMemo::with_capacity(256);
+
+                for &size in &sizes_26701700 {
+                    let pruned = optimize_multivenue_split_from_parsed(
+                        &parsed_26701700,
+                        &mut pair_memo,
+                        size,
+                        rate_26701700,
+                        &gas,
+                        max_legs,
+                        DEFAULT_GRID_CHUNKS,
+                    )
+                    .unwrap();
+                    let unpruned = optimize_multivenue_split_unpruned_reference(
+                        &parsed_26701700,
+                        size,
+                        rate_26701700,
+                        &gas,
+                        max_legs,
+                        DEFAULT_GRID_CHUNKS,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        pruned, unpruned,
+                        "0-wei parity mismatch on block 26701700 schedule={label} base_fee={base_fee} size={size}"
+                    );
+                }
+
+                for &size in &sizes_26698188 {
+                    let pruned = optimize_multivenue_split_from_parsed(
+                        &parsed_26698188,
+                        &mut pair_memo,
+                        size,
+                        rate_26698188,
+                        &gas,
+                        max_legs,
+                        DEFAULT_GRID_CHUNKS,
+                    )
+                    .unwrap();
+                    let unpruned = optimize_multivenue_split_unpruned_reference(
+                        &parsed_26698188,
+                        size,
+                        rate_26698188,
+                        &gas,
+                        max_legs,
+                        DEFAULT_GRID_CHUNKS,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        pruned, unpruned,
+                        "0-wei parity mismatch on block 26698188 schedule={label} base_fee={base_fee} size={size}"
                     );
                 }
             }

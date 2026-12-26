@@ -15,8 +15,6 @@
 //! - Zero signing, key, RPC, or broadcast authority: every output carries
 //!   `execution_eligible = false` and `release_permitted = false`.
 
-use std::collections::HashSet;
-
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 
@@ -84,8 +82,6 @@ const SIZE_BUCKET_UPPER_WEI: [u128; 4] = [
 ];
 
 const ALL_LABEL: &str = "all";
-const WIN_CLASSES: [&str; 4] = ["inventory_like", "atomic_like", "unknown", "non_inventory"];
-const BRIBE_BURNER_CLASSES: [&str; 3] = ["inventory_like", "atomic_like", "unknown"];
 
 // Wilson score constants for z = 1.96 matching `burn_win_model.py` exactly.
 const Z_SQUARED_NUM: u128 = 38_416;
@@ -213,11 +209,50 @@ mod serde_strict_opt_u64 {
     }
 }
 
+#[inline]
+fn serialize_u128_dec<S: Serializer>(val: u128, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut buf = [0u8; 40];
+    let mut n = val;
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let s = std::str::from_utf8(&buf[idx..]).expect("ASCII decimal digits");
+    serializer.serialize_str(s)
+}
+
+#[inline]
+fn serialize_i128_dec<S: Serializer>(val: i128, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut buf = [0u8; 41];
+    let neg = val < 0;
+    let mut n = val.unsigned_abs();
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        idx -= 1;
+        buf[idx] = b'-';
+    }
+    let s = std::str::from_utf8(&buf[idx..]).expect("ASCII signed decimal digits");
+    serializer.serialize_str(s)
+}
+
 mod serde_strict_u128 {
     use super::*;
 
     pub fn serialize<S: Serializer>(val: &u128, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&val.to_string())
+        serialize_u128_dec(*val, serializer)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
@@ -278,7 +313,7 @@ mod serde_strict_opt_u128 {
 
     pub fn serialize<S: Serializer>(val: &Option<u128>, serializer: S) -> Result<S::Ok, S::Error> {
         match val {
-            Some(v) => serializer.serialize_str(&v.to_string()),
+            Some(v) => serialize_u128_dec(*v, serializer),
             None => serializer.serialize_none(),
         }
     }
@@ -294,7 +329,7 @@ mod serde_strict_i128 {
     use super::*;
 
     pub fn serialize<S: Serializer>(val: &i128, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&val.to_string())
+        serialize_i128_dec(*val, serializer)
     }
 }
 
@@ -649,6 +684,52 @@ pub struct RethBlockWinModel {
     pub global_cells: Vec<WinModelCellInput>,
 }
 
+#[inline]
+fn size_bucket_index(s: &str) -> Option<usize> {
+    match s {
+        "0-0.01reth" => Some(0),
+        "0.01-0.1reth" => Some(1),
+        "0.1-1reth" => Some(2),
+        "1-10reth" => Some(3),
+        "10reth+" => Some(4),
+        _ => None,
+    }
+}
+
+#[inline]
+fn base_fee_band_index(s: &str) -> Option<usize> {
+    match s {
+        "0-0.05gwei" => Some(0),
+        "0.05-0.1gwei" => Some(1),
+        "0.1-0.2gwei" => Some(2),
+        "0.2-0.4gwei" => Some(3),
+        "0.4-0.8gwei" => Some(4),
+        "0.8gwei+" => Some(5),
+        _ => None,
+    }
+}
+
+#[inline]
+fn win_class_index(s: &str) -> Option<usize> {
+    match s {
+        "inventory_like" => Some(0),
+        "atomic_like" => Some(1),
+        "unknown" => Some(2),
+        "non_inventory" => Some(3),
+        _ => None,
+    }
+}
+
+#[inline]
+fn bribe_class_index(s: &str) -> Option<usize> {
+    match s {
+        "inventory_like" => Some(0),
+        "atomic_like" => Some(1),
+        "unknown" => Some(2),
+        _ => None,
+    }
+}
+
 impl RethBlockWinModel {
     pub fn validate(&self) -> Result<(), RethBlockError> {
         if self.prior_wins_ppm > WIN_PPM_SCALE_U64 {
@@ -662,117 +743,119 @@ impl RethBlockWinModel {
             )));
         }
 
-        let mut seen_cells = HashSet::with_capacity(self.cells.len());
+        // Fixed 5 x 6 x 4 = 120 coordinate space: stack bitsets avoid all HashSet allocations.
+        let mut seen_cells = [false; 120];
         for cell in &self.cells {
-            if !SIZE_BUCKET_LABELS.contains(&cell.size_bucket.as_str()) {
+            let Some(si) = size_bucket_index(&cell.size_bucket) else {
                 return Err(RethBlockError::InvalidInput(format!(
                     "win_model.cells unknown size_bucket '{}'",
                     cell.size_bucket
                 )));
-            }
-            if !BASE_FEE_BAND_LABELS.contains(&cell.base_fee_band.as_str()) {
+            };
+            let Some(bi) = base_fee_band_index(&cell.base_fee_band) else {
                 return Err(RethBlockError::InvalidInput(format!(
                     "win_model.cells unknown base_fee_band '{}'",
                     cell.base_fee_band
                 )));
-            }
-            if !WIN_CLASSES.contains(&cell.burner_class.as_str()) {
+            };
+            let Some(ci) = win_class_index(&cell.burner_class) else {
                 return Err(RethBlockError::InvalidInput(format!(
                     "win_model.cells unknown burner_class '{}'",
                     cell.burner_class
                 )));
-            }
+            };
             if cell.wins > cell.trials {
                 return Err(RethBlockError::InvalidInput(String::from(
                     "win_model.cells wins must be <= trials",
                 )));
             }
-            if !seen_cells.insert((
-                cell.size_bucket.as_str(),
-                cell.base_fee_band.as_str(),
-                cell.burner_class.as_str(),
-            )) {
+            let slot = (si * 6 + bi) * 4 + ci;
+            if seen_cells[slot] {
                 return Err(RethBlockError::InvalidInput(format!(
                     "duplicate win_model cell ({}, {}, {})",
                     cell.size_bucket, cell.base_fee_band, cell.burner_class
                 )));
             }
+            seen_cells[slot] = true;
         }
 
-        let mut seen_marginals = HashSet::with_capacity(self.size_marginals.len());
+        let mut seen_marginals = [false; 20];
         for cell in &self.size_marginals {
-            if !SIZE_BUCKET_LABELS.contains(&cell.size_bucket.as_str()) {
+            let Some(si) = size_bucket_index(&cell.size_bucket) else {
                 return Err(RethBlockError::InvalidInput(format!(
                     "win_model.size_marginals unknown size_bucket '{}'",
                     cell.size_bucket
                 )));
-            }
+            };
             if cell.base_fee_band != ALL_LABEL {
                 return Err(RethBlockError::InvalidInput(format!(
                     "win_model.size_marginals base_fee_band must be 'all', got '{}'",
                     cell.base_fee_band
                 )));
             }
-            if !WIN_CLASSES.contains(&cell.burner_class.as_str()) {
+            let Some(ci) = win_class_index(&cell.burner_class) else {
                 return Err(RethBlockError::InvalidInput(format!(
                     "win_model.size_marginals unknown burner_class '{}'",
                     cell.burner_class
                 )));
-            }
+            };
             if cell.wins > cell.trials {
                 return Err(RethBlockError::InvalidInput(String::from(
                     "win_model.size_marginals wins must be <= trials",
                 )));
             }
-            if !seen_marginals.insert((cell.size_bucket.as_str(), cell.burner_class.as_str())) {
+            let slot = si * 4 + ci;
+            if seen_marginals[slot] {
                 return Err(RethBlockError::InvalidInput(format!(
                     "duplicate win_model size_marginal ({}, {})",
                     cell.size_bucket, cell.burner_class
                 )));
             }
+            seen_marginals[slot] = true;
         }
 
-        let mut seen_globals = HashSet::with_capacity(self.global_cells.len());
+        let mut seen_globals = [false; 4];
         for cell in &self.global_cells {
             if cell.size_bucket != ALL_LABEL || cell.base_fee_band != ALL_LABEL {
                 return Err(RethBlockError::InvalidInput(String::from(
                     "win_model.global_cells must have size_bucket='all' and base_fee_band='all'",
                 )));
             }
-            if !WIN_CLASSES.contains(&cell.burner_class.as_str()) {
+            let Some(ci) = win_class_index(&cell.burner_class) else {
                 return Err(RethBlockError::InvalidInput(format!(
                     "win_model.global_cells unknown burner_class '{}'",
                     cell.burner_class
                 )));
-            }
+            };
             if cell.wins > cell.trials {
                 return Err(RethBlockError::InvalidInput(String::from(
                     "win_model.global_cells wins must be <= trials",
                 )));
             }
-            if !seen_globals.insert(cell.burner_class.as_str()) {
+            if seen_globals[ci] {
                 return Err(RethBlockError::InvalidInput(format!(
                     "duplicate win_model global cell ({})",
                     cell.burner_class
                 )));
             }
+            seen_globals[ci] = true;
         }
 
-        // Verify all required lookup coordinates exist for inventory_like and non_inventory.
-        for cls in ["inventory_like", "non_inventory"] {
-            if !seen_globals.contains(cls) {
+        // Verify all required lookup coordinates exist for inventory_like (0) and non_inventory (3).
+        for (ci, cls) in [(0usize, "inventory_like"), (3usize, "non_inventory")] {
+            if !seen_globals[ci] {
                 return Err(RethBlockError::InvalidInput(format!(
                     "win_model missing global cell for '{cls}'"
                 )));
             }
-            for size in SIZE_BUCKET_LABELS {
-                if !seen_marginals.contains(&(size, cls)) {
+            for (si, size) in SIZE_BUCKET_LABELS.iter().enumerate() {
+                if !seen_marginals[si * 4 + ci] {
                     return Err(RethBlockError::InvalidInput(format!(
                         "win_model missing size_marginal for ({size}, {cls})"
                     )));
                 }
-                for band in BASE_FEE_BAND_LABELS {
-                    if !seen_cells.contains(&(size, band, cls)) {
+                for (bi, band) in BASE_FEE_BAND_LABELS.iter().enumerate() {
+                    if !seen_cells[(si * 6 + bi) * 4 + ci] {
                         return Err(RethBlockError::InvalidInput(format!(
                             "win_model missing cell for ({size}, {band}, {cls})"
                         )));
@@ -977,26 +1060,29 @@ impl RethBlockBribeModel {
             )));
         }
 
-        let mut seen_cells = HashSet::with_capacity(self.cells.len());
+        // Fixed 3 x 6 = 18 coordinate space: stack bitsets avoid all HashSet allocations.
+        let mut seen_cells = [false; 18];
         for cell in &self.cells {
-            if !BRIBE_BURNER_CLASSES.contains(&cell.burner_class.as_str()) {
+            let Some(ci) = bribe_class_index(&cell.burner_class) else {
                 return Err(RethBlockError::InvalidInput(format!(
                     "bribe_model.cells unknown burner_class '{}'",
                     cell.burner_class
                 )));
-            }
-            if !BASE_FEE_BAND_LABELS.contains(&cell.base_fee_band.as_str()) {
+            };
+            let Some(bi) = base_fee_band_index(&cell.base_fee_band) else {
                 return Err(RethBlockError::InvalidInput(format!(
                     "bribe_model.cells unknown base_fee_band '{}'",
                     cell.base_fee_band
                 )));
-            }
-            if !seen_cells.insert((cell.burner_class.as_str(), cell.base_fee_band.as_str())) {
+            };
+            let slot = ci * 6 + bi;
+            if seen_cells[slot] {
                 return Err(RethBlockError::InvalidInput(format!(
                     "duplicate bribe_model cell ({}, {})",
                     cell.burner_class, cell.base_fee_band
                 )));
             }
+            seen_cells[slot] = true;
             if cell.n >= self.min_samples
                 && cell.total_builder_payment_wei.get(self.quantile).is_none()
             {
@@ -1007,26 +1093,27 @@ impl RethBlockBribeModel {
             }
         }
 
-        let mut seen_marginals = HashSet::with_capacity(self.class_marginals.len());
+        let mut seen_marginals = [false; 3];
         for cell in &self.class_marginals {
-            if !BRIBE_BURNER_CLASSES.contains(&cell.burner_class.as_str()) {
+            let Some(ci) = bribe_class_index(&cell.burner_class) else {
                 return Err(RethBlockError::InvalidInput(format!(
                     "bribe_model.class_marginals unknown burner_class '{}'",
                     cell.burner_class
                 )));
-            }
+            };
             if cell.base_fee_band != ALL_LABEL {
                 return Err(RethBlockError::InvalidInput(format!(
                     "bribe_model.class_marginals base_fee_band must be 'all', got '{}'",
                     cell.base_fee_band
                 )));
             }
-            if !seen_marginals.insert(cell.burner_class.as_str()) {
+            if seen_marginals[ci] {
                 return Err(RethBlockError::InvalidInput(format!(
                     "duplicate bribe_model class_marginal ({})",
                     cell.burner_class
                 )));
             }
+            seen_marginals[ci] = true;
             if cell.n >= self.min_samples
                 && cell.total_builder_payment_wei.get(self.quantile).is_none()
             {
@@ -1037,14 +1124,14 @@ impl RethBlockBribeModel {
             }
         }
 
-        for cls in ["inventory_like", "atomic_like"] {
-            if !seen_marginals.contains(cls) {
+        for (ci, cls) in [(0usize, "inventory_like"), (1usize, "atomic_like")] {
+            if !seen_marginals[ci] {
                 return Err(RethBlockError::InvalidInput(format!(
                     "bribe_model missing class_marginal for '{cls}'"
                 )));
             }
-            for band in BASE_FEE_BAND_LABELS {
-                if !seen_cells.contains(&(cls, band)) {
+            for (bi, band) in BASE_FEE_BAND_LABELS.iter().enumerate() {
+                if !seen_cells[ci * 6 + bi] {
                     return Err(RethBlockError::InvalidInput(format!(
                         "bribe_model missing cell ({cls}, {band})"
                     )));

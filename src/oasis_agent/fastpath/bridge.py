@@ -168,11 +168,16 @@ _CL_BITMAP_ORIENTATIONS: Final[frozenset[str]] = frozenset({"eth_reth", "reth_we
 _RETH_BLOCK_SCHEMA: Final[str] = "oasis.rust-reth-block-eval.v1"
 _RETH_BLOCK_BOOL_KEYS: Final[frozenset[str]] = frozenset({"usable", "use_lower_bound"})
 _RETH_BLOCK_BRIBE_SOURCES: Final[frozenset[str]] = frozenset({"static_share", "empirical_traces"})
+_EMPTY_BOOL_KEYS: Final[frozenset[str]] = frozenset()
+_COMPACT_JSON_ENCODER: Final[json.JSONEncoder] = json.JSONEncoder(
+    separators=(",", ":"), allow_nan=False
+)
+_SANITIZE_FALLBACK: Final[object] = object()
 
 
 def parse_int_str(value: object, name: str) -> int:
     """Parse an integer encoded strictly as a base-10 string in FFI responses."""
-    if not isinstance(value, str):
+    if type(value) is not str and not isinstance(value, str):
         raise FastpathCallError(f"expected integer string for {name}, got {type(value).__name__}")
     try:
         return int(value, 10)
@@ -180,12 +185,18 @@ def parse_int_str(value: object, name: str) -> int:
         raise FastpathCallError(f"invalid integer string for {name}: {value!r}") from exc
 
 
-def _sanitize_reth_burn_value(value: object, path: str, *, key_name: str | None = None) -> object:
-    """Recursively validate strict non-float inputs and encode >u64/<i64 ints as base-10 strings."""
+def _sanitize_value_slow(
+    value: object,
+    path: str,
+    bool_keys: frozenset[str],
+    *,
+    key_name: str | None = None,
+) -> object:
+    """Reference path-tracking sanitizer preserving exact fail-closed TypeError diagnostics."""
     if isinstance(value, float):
         raise TypeError(f"{path} contains float value; strict integers only")
     if isinstance(value, bool):
-        if key_name in _RETH_BURN_BOOL_KEYS:
+        if key_name in bool_keys:
             return value
         raise TypeError(f"{path} must not be a boolean")
     if isinstance(value, int):
@@ -199,61 +210,179 @@ def _sanitize_reth_burn_value(value: object, path: str, *, key_name: str | None 
         for k, v in value.items():
             if not isinstance(k, str):
                 raise TypeError(f"{path} keys must be strings")
-            out[k] = _sanitize_reth_burn_value(v, f"{path}.{k}", key_name=k)
+            out[k] = _sanitize_value_slow(v, f"{path}.{k}", bool_keys, key_name=k)
         return out
     if isinstance(value, (list, tuple)):
-        return [_sanitize_reth_burn_value(item, f"{path}[{idx}]") for idx, item in enumerate(value)]
+        return [
+            _sanitize_value_slow(item, f"{path}[{idx}]", bool_keys)
+            for idx, item in enumerate(value)
+        ]
     raise TypeError(f"{path} has unsupported value type {type(value).__name__}")
 
 
+def _sanitize_fast(
+    value: object,
+    bool_keys: frozenset[str],
+    *,
+    key_name: str | None = None,
+) -> object:
+    """Zero-fstring, copy-on-write strict sanitizer using exact pointer type checks.
+
+    Returns `_SANITIZE_FALLBACK` on any non-standard type, float, disallowed bool, or non-str
+    dict key so the caller immediately delegates to `_sanitize_value_slow` with full path context.
+    """
+    t = type(value)
+    if t is int:
+        int_val: Any = value
+        return str(int_val) if (int_val > _U64_MAX or int_val < _I64_MIN) else int_val
+    if t is str or value is None:
+        return value
+    if t is dict:
+        dict_val: Any = value
+        out_dict: dict[str, object] | None = None
+        for k, v in dict_val.items():
+            if type(k) is not str:
+                return _SANITIZE_FALLBACK
+            vt = type(v)
+            if vt is int:
+                if v > _U64_MAX or v < _I64_MIN:
+                    if out_dict is None:
+                        out_dict = dict(dict_val)
+                    out_dict[k] = str(v)
+            elif vt is str or v is None:
+                continue
+            elif vt is bool:
+                if k not in bool_keys:
+                    return _SANITIZE_FALLBACK
+            elif vt is dict or vt is list or vt is tuple:
+                sv = _sanitize_fast(v, bool_keys)
+                if sv is _SANITIZE_FALLBACK:
+                    return _SANITIZE_FALLBACK
+                if sv is not v:
+                    if out_dict is None:
+                        out_dict = dict(dict_val)
+                    out_dict[k] = sv
+            else:
+                return _SANITIZE_FALLBACK
+        return dict_val if out_dict is None else out_dict
+    if t is list or t is tuple:
+        seq_val: Any = value
+        out_list: list[object] | None = None
+        for idx, item in enumerate(seq_val):
+            it = type(item)
+            if it is int:
+                if item > _U64_MAX or item < _I64_MIN:
+                    if out_list is None:
+                        out_list = list(seq_val)
+                    out_list[idx] = str(item)
+            elif it is str or item is None:
+                continue
+            elif it is dict or it is list or it is tuple:
+                si = _sanitize_fast(item, bool_keys)
+                if si is _SANITIZE_FALLBACK:
+                    return _SANITIZE_FALLBACK
+                if si is not item:
+                    if out_list is None:
+                        out_list = list(seq_val)
+                    out_list[idx] = si
+            else:
+                return _SANITIZE_FALLBACK
+        return seq_val if out_list is None else out_list
+    if t is bool:
+        return value if key_name in bool_keys else _SANITIZE_FALLBACK
+    return _SANITIZE_FALLBACK
+
+
+def _sanitize_strict(
+    value: object,
+    path: str,
+    bool_keys: frozenset[str],
+    *,
+    key_name: str | None = None,
+) -> object:
+    res = _sanitize_fast(value, bool_keys, key_name=key_name)
+    if res is _SANITIZE_FALLBACK:
+        return _sanitize_value_slow(value, path, bool_keys, key_name=key_name)
+    return res
+
+
+def _sanitize_reth_burn_value(value: object, path: str, *, key_name: str | None = None) -> object:
+    """Recursively validate strict non-float inputs and encode >u64/<i64 ints as base-10 strings."""
+    return _sanitize_strict(value, path, _RETH_BURN_BOOL_KEYS, key_name=key_name)
+
+
 def _parse_str_list(value: object, name: str) -> list[str]:
-    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+    if type(value) is not list and not isinstance(value, list):
         raise FastpathCallError(f"expected list of strings for {name}")
+    for item in value:
+        if type(item) is not str and not isinstance(item, str):
+            raise FastpathCallError(f"expected list of strings for {name}")
     return list(value)
 
 
 def _decode_reth_burn_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Decode and strictly validate an `oasis_evaluate_reth_burn_json` result payload."""
-    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+    raw_get = raw.get
+    if raw_get("execution_eligible") is not False or raw_get("release_permitted") is not False:
         raise FastpathCallError(
             "reth_burn FFI response violated fail-closed execution_eligible/release_permitted"
         )
 
-    raw_regime = raw.get("regime")
-    if not isinstance(raw_regime, Mapping):
+    raw_regime = raw_get("regime")
+    if type(raw_regime) is not dict and not isinstance(raw_regime, Mapping):
         raise FastpathCallError("reth_burn FFI response missing regime object")
-    regime_mode = raw_regime.get("mode")
-    if not isinstance(regime_mode, str):
+    reg_get = raw_regime.get
+    regime_mode = reg_get("mode")
+    if type(regime_mode) is not str and not isinstance(regime_mode, str):
         raise FastpathCallError("reth_burn FFI response regime.mode must be a string")
     regime: dict[str, Any] = {
         "mode": regime_mode,
         "rejection_reasons": _parse_str_list(
-            raw_regime.get("rejection_reasons"), "regime.rejection_reasons"
+            reg_get("rejection_reasons"), "regime.rejection_reasons"
         ),
     }
     for key in _RETH_BURN_REGIME_INT_STR_KEYS:
-        regime[key] = parse_int_str(raw_regime.get(key), f"regime.{key}")
+        val = reg_get(key)
+        if type(val) is str:
+            try:
+                regime[key] = int(val, 10)
+            except ValueError as exc:
+                raise FastpathCallError(
+                    f"invalid integer string for regime.{key}: {val!r}"
+                ) from exc
+        else:
+            regime[key] = parse_int_str(val, f"regime.{key}")
 
     decoded: dict[str, Any] = {
         "regime": regime,
-        "reasons": _parse_str_list(raw.get("reasons"), "reasons"),
+        "reasons": _parse_str_list(raw_get("reasons"), "reasons"),
         "execution_eligible": False,
         "release_permitted": False,
     }
     for key in _RETH_BURN_STR_KEYS:
-        val = raw.get(key)
-        if not isinstance(val, str):
+        val = raw_get(key)
+        if type(val) is not str and not isinstance(val, str):
             raise FastpathCallError(f"reth_burn FFI response {key} must be a string")
         decoded[key] = val
     for key in _RETH_BURN_DECISION_INT_STR_KEYS:
-        decoded[key] = parse_int_str(raw.get(key), key)
+        val = raw_get(key)
+        if type(val) is str:
+            try:
+                decoded[key] = int(val, 10)
+            except ValueError as exc:
+                raise FastpathCallError(f"invalid integer string for {key}: {val!r}") from exc
+        else:
+            decoded[key] = parse_int_str(val, key)
     for key in _RETH_BURN_PPM_KEYS:
-        ppm = raw.get(key)
-        if isinstance(ppm, bool) or not isinstance(ppm, int) or ppm < 0:
+        ppm = raw_get(key)
+        if type(ppm) is int:
+            if ppm < 0:
+                raise FastpathCallError(f"reth_burn FFI response {key} must be a non-negative int")
+        elif isinstance(ppm, bool) or not isinstance(ppm, int) or ppm < 0:
             raise FastpathCallError(f"reth_burn FFI response {key} must be a non-negative int")
         decoded[key] = ppm
 
-    raw_bribe_override = raw.get("bribe_override_wei")
+    raw_bribe_override = raw_get("bribe_override_wei")
     decoded["bribe_override_wei"] = (
         None
         if raw_bribe_override is None
@@ -264,28 +393,7 @@ def _decode_reth_burn_result(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 def _sanitize_cl_depth_value(value: object, path: str, *, key_name: str | None = None) -> object:
     """Recursively validate strict non-float CL depth inputs and encode large ints as strings."""
-    if isinstance(value, float):
-        raise TypeError(f"{path} contains float value; strict integers only")
-    if isinstance(value, bool):
-        if key_name in _CL_DEPTH_BOOL_KEYS:
-            return value
-        raise TypeError(f"{path} must not be a boolean")
-    if isinstance(value, int):
-        if value < _I64_MIN or value > _U64_MAX:
-            return str(value)
-        return value
-    if value is None or isinstance(value, str):
-        return value
-    if isinstance(value, Mapping):
-        out: dict[str, object] = {}
-        for k, v in value.items():
-            if not isinstance(k, str):
-                raise TypeError(f"{path} keys must be strings")
-            out[k] = _sanitize_cl_depth_value(v, f"{path}.{k}", key_name=k)
-        return out
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_cl_depth_value(item, f"{path}[{idx}]") for idx, item in enumerate(value)]
-    raise TypeError(f"{path} has unsupported value type {type(value).__name__}")
+    return _sanitize_strict(value, path, _CL_DEPTH_BOOL_KEYS, key_name=key_name)
 
 
 def _require_strict_int_field(
@@ -296,7 +404,7 @@ def _require_strict_int_field(
     non_negative: bool = False,
 ) -> int:
     val = raw.get(key)
-    if isinstance(val, bool) or not isinstance(val, int):
+    if type(val) is not int and (isinstance(val, bool) or not isinstance(val, int)):
         raise FastpathCallError(f"cl_depth FFI response {prefix}.{key} must be an int")
     if non_negative and val < 0:
         raise FastpathCallError(f"cl_depth FFI response {prefix}.{key} must be non-negative")
@@ -305,7 +413,7 @@ def _require_strict_int_field(
 
 def _require_strict_bool_field(raw: Mapping[str, Any], key: str, prefix: str) -> bool:
     val = raw.get(key)
-    if not isinstance(val, bool):
+    if type(val) is not bool:
         raise FastpathCallError(f"cl_depth FFI response {prefix}.{key} must be a bool")
     return val
 
@@ -439,14 +547,17 @@ def _decode_cl_depth_result(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 def _decode_cl_split_leg(raw: object, prefix: str) -> dict[str, Any]:
     """Decode and strictly validate one `VenueSplitLeg` payload from Rust FFI."""
-    if not isinstance(raw, Mapping):
+    if type(raw) is not dict and not isinstance(raw, Mapping):
         raise FastpathCallError(f"cl_split FFI response {prefix} must be a JSON object")
+    raw_get = raw.get
 
-    venue = raw.get("venue")
-    if not isinstance(venue, str) or not venue:
+    venue = raw_get("venue")
+    if (type(venue) is not str and not isinstance(venue, str)) or not venue:
         raise FastpathCallError(f"cl_split FFI response {prefix}.venue must be a non-empty string")
-    protocol = raw.get("protocol")
-    if not isinstance(protocol, str) or protocol not in _CL_SPLIT_PROTOCOLS:
+    protocol = raw_get("protocol")
+    if (
+        type(protocol) is not str and not isinstance(protocol, str)
+    ) or protocol not in _CL_SPLIT_PROTOCOLS:
         raise FastpathCallError(
             f"cl_split FFI response {prefix}.protocol must be ekubo, univ4, or univ3"
         )
@@ -457,31 +568,42 @@ def _decode_cl_split_leg(raw: object, prefix: str) -> dict[str, Any]:
         "ticks_crossed": _require_strict_int_field(raw, "ticks_crossed", prefix, non_negative=True),
     }
     for key in _CL_SPLIT_LEG_INT_STR_KEYS:
-        decoded[key] = parse_int_str(raw.get(key), f"{prefix}.{key}")
+        val = raw_get(key)
+        if type(val) is str:
+            try:
+                decoded[key] = int(val, 10)
+            except ValueError as exc:
+                raise FastpathCallError(
+                    f"invalid integer string for {prefix}.{key}: {val!r}"
+                ) from exc
+        else:
+            decoded[key] = parse_int_str(val, f"{prefix}.{key}")
     return decoded
 
 
 def _decode_cl_split_plan(raw: object, idx: int) -> dict[str, Any]:
     """Decode and strictly validate one `MultiVenueSplitPlan` entry from Rust FFI."""
     prefix = f"ladder[{idx}]"
-    if not isinstance(raw, Mapping):
+    if type(raw) is not dict and not isinstance(raw, Mapping):
         raise FastpathCallError(f"cl_split FFI response {prefix} must be a JSON object")
-    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+    raw_get = raw.get
+    if raw_get("execution_eligible") is not False or raw_get("release_permitted") is not False:
         raise FastpathCallError(f"cl_split FFI response {prefix} violated fail-closed safety flags")
 
-    best_single_venue = raw.get("best_single_venue")
+    best_single_venue = raw_get("best_single_venue")
     if best_single_venue is not None and (
-        not isinstance(best_single_venue, str) or not best_single_venue
+        (type(best_single_venue) is not str and not isinstance(best_single_venue, str))
+        or not best_single_venue
     ):
         raise FastpathCallError(
             f"cl_split FFI response {prefix}.best_single_venue must be a non-empty string or null"
         )
 
-    raw_legs = raw.get("legs")
-    if not isinstance(raw_legs, list):
+    raw_legs = raw_get("legs")
+    if type(raw_legs) is not list and not isinstance(raw_legs, list):
         raise FastpathCallError(f"cl_split FFI response {prefix}.legs must be a list")
 
-    raw_spread = raw.get("spread_bps")
+    raw_spread = raw_get("spread_bps")
     decoded: dict[str, Any] = {
         "spread_bps": (
             None if raw_spread is None else _require_strict_int_field(raw, "spread_bps", prefix)
@@ -491,15 +613,34 @@ def _decode_cl_split_plan(raw: object, idx: int) -> dict[str, Any]:
             for leg_idx, leg in enumerate(raw_legs)
         ],
         "best_single_venue": best_single_venue,
-        "reasons": _parse_str_list(raw.get("reasons"), f"{prefix}.reasons"),
+        "reasons": _parse_str_list(raw_get("reasons"), f"{prefix}.reasons"),
         "execution_eligible": False,
         "release_permitted": False,
     }
     for key in _CL_SPLIT_PLAN_INT_STR_KEYS:
-        decoded[key] = parse_int_str(raw.get(key), f"{prefix}.{key}")
+        val = raw_get(key)
+        if type(val) is str:
+            try:
+                decoded[key] = int(val, 10)
+            except ValueError as exc:
+                raise FastpathCallError(
+                    f"invalid integer string for {prefix}.{key}: {val!r}"
+                ) from exc
+        else:
+            decoded[key] = parse_int_str(val, f"{prefix}.{key}")
     for key in _CL_SPLIT_PLAN_OPT_INT_STR_KEYS:
-        opt_val = raw.get(key)
-        decoded[key] = None if opt_val is None else parse_int_str(opt_val, f"{prefix}.{key}")
+        opt_val = raw_get(key)
+        if opt_val is None:
+            decoded[key] = None
+        elif type(opt_val) is str:
+            try:
+                decoded[key] = int(opt_val, 10)
+            except ValueError as exc:
+                raise FastpathCallError(
+                    f"invalid integer string for {prefix}.{key}: {opt_val!r}"
+                ) from exc
+        else:
+            decoded[key] = parse_int_str(opt_val, f"{prefix}.{key}")
     for key in _CL_SPLIT_PLAN_BOOL_KEYS:
         decoded[key] = _require_strict_bool_field(raw, key, prefix)
     return decoded
@@ -507,16 +648,17 @@ def _decode_cl_split_plan(raw: object, idx: int) -> dict[str, Any]:
 
 def _decode_cl_split_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Decode and strictly validate an `oasis_optimize_cl_split_json` result payload."""
-    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+    raw_get = raw.get
+    if raw_get("execution_eligible") is not False or raw_get("release_permitted") is not False:
         raise FastpathCallError(
             "cl_split FFI response violated fail-closed execution_eligible/release_permitted"
         )
-    raw_ladder = raw.get("ladder")
-    if not isinstance(raw_ladder, list):
+    raw_ladder = raw_get("ladder")
+    if type(raw_ladder) is not list and not isinstance(raw_ladder, list):
         raise FastpathCallError("cl_split FFI response missing ladder list")
     return {
-        "exchange_rate_wad": parse_int_str(raw.get("exchange_rate_wad"), "exchange_rate_wad"),
-        "base_fee_wei": parse_int_str(raw.get("base_fee_wei"), "base_fee_wei"),
+        "exchange_rate_wad": parse_int_str(raw_get("exchange_rate_wad"), "exchange_rate_wad"),
+        "base_fee_wei": parse_int_str(raw_get("base_fee_wei"), "base_fee_wei"),
         "ladder": [_decode_cl_split_plan(entry, idx) for idx, entry in enumerate(raw_ladder)],
         "execution_eligible": False,
         "release_permitted": False,
@@ -525,68 +667,54 @@ def _decode_cl_split_result(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 def _sanitize_cl_bitmap_value(value: object, path: str) -> object:
     """Recursively validate strict non-float, non-bool bitmap inputs and stringify large ints."""
-    if isinstance(value, float):
-        raise TypeError(f"{path} contains float value; strict integers only")
-    if isinstance(value, bool):
-        raise TypeError(f"{path} must not be a boolean")
-    if isinstance(value, int):
-        if value < _I64_MIN or value > _U64_MAX:
-            return str(value)
-        return value
-    if value is None or isinstance(value, str):
-        return value
-    if isinstance(value, Mapping):
-        out: dict[str, object] = {}
-        for k, v in value.items():
-            if not isinstance(k, str):
-                raise TypeError(f"{path} keys must be strings")
-            out[k] = _sanitize_cl_bitmap_value(v, f"{path}.{k}")
-        return out
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_cl_bitmap_value(item, f"{path}[{idx}]") for idx, item in enumerate(value)]
-    raise TypeError(f"{path} has unsupported value type {type(value).__name__}")
+    return _sanitize_strict(value, path, _EMPTY_BOOL_KEYS)
 
 
 def _decode_cl_bitmap_venue_result(raw: object, idx: int) -> dict[str, Any]:
     """Decode and strictly validate one `VenueBitmapScanResult` entry from Rust FFI."""
     prefix = f"results[{idx}]"
-    if not isinstance(raw, Mapping):
+    if type(raw) is not dict and not isinstance(raw, Mapping):
         raise FastpathCallError(f"cl_bitmap FFI response {prefix} must be a JSON object")
-    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+    raw_get = raw.get
+    if raw_get("execution_eligible") is not False or raw_get("release_permitted") is not False:
         raise FastpathCallError(
             f"cl_bitmap FFI response {prefix} violated fail-closed safety flags"
         )
 
-    venue = raw.get("venue")
-    if not isinstance(venue, str) or not venue:
+    venue = raw_get("venue")
+    if (type(venue) is not str and not isinstance(venue, str)) or not venue:
         raise FastpathCallError(f"cl_bitmap FFI response {prefix}.venue must be a non-empty string")
-    orientation = raw.get("orientation")
-    if not isinstance(orientation, str) or orientation not in _CL_BITMAP_ORIENTATIONS:
+    orientation = raw_get("orientation")
+    if (
+        type(orientation) is not str and not isinstance(orientation, str)
+    ) or orientation not in _CL_BITMAP_ORIENTATIONS:
         raise FastpathCallError(
             f"cl_bitmap FFI response {prefix}.orientation must be eth_reth or reth_weth"
         )
 
-    raw_ticks = raw.get("initialized_ticks")
-    if not isinstance(raw_ticks, list):
+    raw_ticks = raw_get("initialized_ticks")
+    if type(raw_ticks) is not list and not isinstance(raw_ticks, list):
         raise FastpathCallError(f"cl_bitmap FFI response {prefix}.initialized_ticks must be a list")
     initialized_ticks: list[int] = []
     for tick_idx, tick_val in enumerate(raw_ticks):
-        if isinstance(tick_val, bool) or not isinstance(tick_val, int):
+        if type(tick_val) is not int and (
+            isinstance(tick_val, bool) or not isinstance(tick_val, int)
+        ):
             raise FastpathCallError(
                 f"cl_bitmap FFI response {prefix}.initialized_ticks[{tick_idx}] must be an int"
             )
         initialized_ticks.append(tick_val)
 
-    raw_end = raw.get("window_end_tick")
+    raw_end = raw_get("window_end_tick")
     window_end_tick = (
         None if raw_end is None else _require_strict_int_field(raw, "window_end_tick", prefix)
     )
 
-    raw_liq_path = raw.get("liquidity_path")
+    raw_liq_path = raw_get("liquidity_path")
     liquidity_path: list[int] | None
     if raw_liq_path is None:
         liquidity_path = None
-    elif isinstance(raw_liq_path, list):
+    elif type(raw_liq_path) is list or isinstance(raw_liq_path, list):
         liquidity_path = [
             parse_int_str(item, f"{prefix}.liquidity_path[{liq_idx}]")
             for liq_idx, item in enumerate(raw_liq_path)
@@ -596,7 +724,7 @@ def _decode_cl_bitmap_venue_result(raw: object, idx: int) -> dict[str, Any]:
             f"cl_bitmap FFI response {prefix}.liquidity_path must be a list or null"
         )
 
-    raw_cliff = raw.get("liquidity_cliff_tick")
+    raw_cliff = raw_get("liquidity_cliff_tick")
     liquidity_cliff_tick = (
         None
         if raw_cliff is None
@@ -626,12 +754,13 @@ def _decode_cl_bitmap_venue_result(raw: object, idx: int) -> dict[str, Any]:
 
 def _decode_cl_bitmap_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Decode and strictly validate an `oasis_scan_tick_bitmaps_json` result payload."""
-    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+    raw_get = raw.get
+    if raw_get("execution_eligible") is not False or raw_get("release_permitted") is not False:
         raise FastpathCallError(
             "cl_bitmap FFI response violated fail-closed execution_eligible/release_permitted"
         )
-    raw_results = raw.get("results")
-    if not isinstance(raw_results, list):
+    raw_results = raw_get("results")
+    if type(raw_results) is not list and not isinstance(raw_results, list):
         raise FastpathCallError("cl_bitmap FFI response missing results list")
     return {
         "results": [
@@ -644,45 +773,25 @@ def _decode_cl_bitmap_result(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 def _sanitize_reth_block_value(value: object, path: str, *, key_name: str | None = None) -> object:
     """Recursively validate strict non-float unified block inputs and stringify large ints."""
-    if isinstance(value, float):
-        raise TypeError(f"{path} contains float value; strict integers only")
-    if isinstance(value, bool):
-        if key_name in _RETH_BLOCK_BOOL_KEYS:
-            return value
-        raise TypeError(f"{path} must not be a boolean")
-    if isinstance(value, int):
-        if value < _I64_MIN or value > _U64_MAX:
-            return str(value)
-        return value
-    if value is None or isinstance(value, str):
-        return value
-    if isinstance(value, Mapping):
-        out: dict[str, object] = {}
-        for k, v in value.items():
-            if not isinstance(k, str):
-                raise TypeError(f"{path} keys must be strings")
-            out[k] = _sanitize_reth_block_value(v, f"{path}.{k}", key_name=k)
-        return out
-    if isinstance(value, (list, tuple)):
-        return [
-            _sanitize_reth_block_value(item, f"{path}[{idx}]") for idx, item in enumerate(value)
-        ]
-    raise TypeError(f"{path} has unsupported value type {type(value).__name__}")
+    return _sanitize_strict(value, path, _RETH_BLOCK_BOOL_KEYS, key_name=key_name)
 
 
 def _decode_reth_block_decision(raw: object, prefix: str) -> dict[str, Any]:
     """Decode and strictly validate one `RethBlockBurnDecision` from Rust FFI."""
-    if not isinstance(raw, Mapping):
+    if type(raw) is not dict and not isinstance(raw, Mapping):
         raise FastpathCallError(f"reth_block FFI response {prefix} must be a JSON object")
     decoded = _decode_reth_burn_result(raw)
-    bribe_source = raw.get("bribe_source")
-    if not isinstance(bribe_source, str) or bribe_source not in _RETH_BLOCK_BRIBE_SOURCES:
+    raw_get = raw.get
+    bribe_source = raw_get("bribe_source")
+    if (
+        type(bribe_source) is not str and not isinstance(bribe_source, str)
+    ) or bribe_source not in _RETH_BLOCK_BRIBE_SOURCES:
         raise FastpathCallError(
             f"reth_block FFI response {prefix}.bribe_source must be "
             "static_share or empirical_traces"
         )
-    raw_emp_inv = raw.get("empirical_inventory_bribe_wei")
-    raw_emp_atm = raw.get("empirical_atomic_bribe_wei")
+    raw_emp_inv = raw_get("empirical_inventory_bribe_wei")
+    raw_emp_atm = raw_get("empirical_atomic_bribe_wei")
     decoded["bribe_source"] = bribe_source
     decoded["empirical_inventory_bribe_wei"] = (
         None
@@ -700,24 +809,25 @@ def _decode_reth_block_decision(raw: object, prefix: str) -> dict[str, Any]:
 def _decode_reth_block_size_decision(raw: object, idx: int) -> dict[str, Any]:
     """Decode and strictly validate one `RethBlockSizeDecision` entry from Rust FFI."""
     prefix = f"size_decisions[{idx}]"
-    if not isinstance(raw, Mapping):
+    if type(raw) is not dict and not isinstance(raw, Mapping):
         raise FastpathCallError(f"reth_block FFI response {prefix} must be a JSON object")
+    raw_get = raw.get
 
-    raw_atomic_gas = raw.get("atomic_gas")
+    raw_atomic_gas = raw_get("atomic_gas")
     atomic_gas = (
         None
         if raw_atomic_gas is None
         else _require_strict_int_field(raw, "atomic_gas", prefix, non_negative=True)
     )
-    raw_dex_rate = raw.get("dex_rate_wad")
+    raw_dex_rate = raw_get("dex_rate_wad")
     dex_rate_wad = (
         None if raw_dex_rate is None else parse_int_str(raw_dex_rate, f"{prefix}.dex_rate_wad")
     )
-    raw_spread = raw.get("spread_bps")
+    raw_spread = raw_get("spread_bps")
     spread_bps = (
         None if raw_spread is None else _require_strict_int_field(raw, "spread_bps", prefix)
     )
-    raw_decision = raw.get("decision")
+    raw_decision = raw_get("decision")
     decision = (
         None
         if raw_decision is None
@@ -725,69 +835,70 @@ def _decode_reth_block_size_decision(raw: object, idx: int) -> dict[str, Any]:
     )
 
     return {
-        "reth_out_wei": parse_int_str(raw.get("reth_out_wei"), f"{prefix}.reth_out_wei"),
+        "reth_out_wei": parse_int_str(raw_get("reth_out_wei"), f"{prefix}.reth_out_wei"),
         "feasible": _require_strict_bool_field(raw, "feasible", prefix),
         "leg_count": _require_strict_int_field(raw, "leg_count", prefix, non_negative=True),
         "atomic_gas": atomic_gas,
         "dex_rate_wad": dex_rate_wad,
         "spread_bps": spread_bps,
-        "selected_ev_wei": parse_int_str(raw.get("selected_ev_wei"), f"{prefix}.selected_ev_wei"),
+        "selected_ev_wei": parse_int_str(raw_get("selected_ev_wei"), f"{prefix}.selected_ev_wei"),
         "decision": decision,
     }
 
 
 def _decode_reth_block_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Decode and strictly validate an `oasis_evaluate_reth_block_json` result payload."""
-    if raw.get("execution_eligible") is not False or raw.get("release_permitted") is not False:
+    raw_get = raw.get
+    if raw_get("execution_eligible") is not False or raw_get("release_permitted") is not False:
         raise FastpathCallError(
             "reth_block FFI response violated fail-closed execution_eligible/release_permitted"
         )
-    if raw.get("schema") != _RETH_BLOCK_SCHEMA:
+    if raw_get("schema") != _RETH_BLOCK_SCHEMA:
         raise FastpathCallError(
             f"reth_block FFI response schema must be {_RETH_BLOCK_SCHEMA!r}, "
-            f"got {raw.get('schema')!r}"
+            f"got {raw_get('schema')!r}"
         )
 
-    raw_bitmap = raw.get("bitmap_scan")
+    raw_bitmap = raw_get("bitmap_scan")
     bitmap_scan: dict[str, Any] | None
     if raw_bitmap is None:
         bitmap_scan = None
-    elif isinstance(raw_bitmap, Mapping):
+    elif type(raw_bitmap) is dict or isinstance(raw_bitmap, Mapping):
         bitmap_scan = _decode_cl_bitmap_result(raw_bitmap)
     else:
         raise FastpathCallError("reth_block FFI response bitmap_scan must be an object or null")
 
-    raw_ladder = raw.get("ladder")
-    if not isinstance(raw_ladder, Mapping):
+    raw_ladder = raw_get("ladder")
+    if type(raw_ladder) is not dict and not isinstance(raw_ladder, Mapping):
         raise FastpathCallError("reth_block FFI response missing ladder object")
     ladder = _decode_cl_split_result(raw_ladder)
 
-    raw_size_decisions = raw.get("size_decisions")
-    if not isinstance(raw_size_decisions, list):
+    raw_size_decisions = raw_get("size_decisions")
+    if type(raw_size_decisions) is not list and not isinstance(raw_size_decisions, list):
         raise FastpathCallError("reth_block FFI response missing size_decisions list")
     size_decisions = [
         _decode_reth_block_size_decision(entry, idx) for idx, entry in enumerate(raw_size_decisions)
     ]
 
-    raw_best_size = raw.get("best_size_reth_wei")
+    raw_best_size = raw_get("best_size_reth_wei")
     best_size_reth_wei = (
         None if raw_best_size is None else parse_int_str(raw_best_size, "best_size_reth_wei")
     )
-    best_mode = raw.get("best_mode")
-    if not isinstance(best_mode, str) or not best_mode:
+    best_mode = raw_get("best_mode")
+    if (type(best_mode) is not str and not isinstance(best_mode, str)) or not best_mode:
         raise FastpathCallError("reth_block FFI response best_mode must be a non-empty string")
 
     return {
         "schema": _RETH_BLOCK_SCHEMA,
         "block_number": _require_strict_int_field(raw, "block_number", "root", non_negative=True),
-        "base_fee_wei": parse_int_str(raw.get("base_fee_wei"), "base_fee_wei"),
-        "protocol_rate_wad": parse_int_str(raw.get("protocol_rate_wad"), "protocol_rate_wad"),
+        "base_fee_wei": parse_int_str(raw_get("base_fee_wei"), "base_fee_wei"),
+        "protocol_rate_wad": parse_int_str(raw_get("protocol_rate_wad"), "protocol_rate_wad"),
         "bitmap_scan": bitmap_scan,
         "ladder": ladder,
         "size_decisions": size_decisions,
         "best_size_reth_wei": best_size_reth_wei,
         "best_mode": best_mode,
-        "best_ev_wei": parse_int_str(raw.get("best_ev_wei"), "best_ev_wei"),
+        "best_ev_wei": parse_int_str(raw_get("best_ev_wei"), "best_ev_wei"),
         "execution_eligible": False,
         "release_permitted": False,
     }
@@ -1205,17 +1316,17 @@ class FastpathBridge:
             raise FastpathCallError(f"{symbol} returned empty C string")
 
         try:
-            decoded: object = json.loads(raw_bytes.decode("utf-8"))
+            decoded: object = json.loads(raw_bytes)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise FastpathCallError(f"invalid JSON from {symbol}: {exc}") from exc
 
-        if not isinstance(decoded, dict):
+        if type(decoded) is not dict:
             raise FastpathCallError(f"{symbol} response must be a JSON object")
         if decoded.get("ok") is not True:
             raise FastpathCallError(str(decoded.get("error", f"unknown {symbol} error")))
 
         result = decoded.get("result")
-        if not isinstance(result, dict):
+        if type(result) is not dict:
             raise FastpathCallError(f"{symbol} response result must be a JSON object")
         return result
 
@@ -1224,12 +1335,12 @@ class FastpathBridge:
         symbol = "oasis_optimize_cl_split_ladder_json"
         if self._optimize_cl_split_ladder_fn is None:
             raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
-        if not isinstance(request, Mapping):
+        if type(request) is not dict and not isinstance(request, Mapping):
             raise TypeError("request must be a mapping")
 
         sanitized = _sanitize_cl_depth_value(request, "request")
         try:
-            encoded = json.dumps(sanitized, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            encoded = _COMPACT_JSON_ENCODER.encode(sanitized).encode("utf-8")
         except (TypeError, ValueError) as exc:
             raise FastpathCallError(f"invalid CL split ladder FFI request payload: {exc}") from exc
 
@@ -1241,12 +1352,12 @@ class FastpathBridge:
         symbol = "oasis_scan_tick_bitmaps_json"
         if self._scan_tick_bitmaps_fn is None:
             raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
-        if not isinstance(request, Mapping):
+        if type(request) is not dict and not isinstance(request, Mapping):
             raise TypeError("request must be a mapping")
 
         sanitized = _sanitize_cl_bitmap_value(request, "request")
         try:
-            encoded = json.dumps(sanitized, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            encoded = _COMPACT_JSON_ENCODER.encode(sanitized).encode("utf-8")
         except (TypeError, ValueError) as exc:
             raise FastpathCallError(f"invalid tick bitmap FFI request payload: {exc}") from exc
 
@@ -1258,12 +1369,12 @@ class FastpathBridge:
         symbol = "oasis_evaluate_reth_block_json"
         if self._eval_reth_block_fn is None:
             raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
-        if not isinstance(request, Mapping):
+        if type(request) is not dict and not isinstance(request, Mapping):
             raise TypeError("request must be a mapping")
 
         sanitized = _sanitize_reth_block_value(request, "request")
         try:
-            encoded = json.dumps(sanitized, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            encoded = _COMPACT_JSON_ENCODER.encode(sanitized).encode("utf-8")
         except (TypeError, ValueError) as exc:
             raise FastpathCallError(f"invalid rETH block FFI request payload: {exc}") from exc
 

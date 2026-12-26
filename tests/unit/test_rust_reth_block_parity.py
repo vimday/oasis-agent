@@ -9,6 +9,7 @@ import statistics
 import time
 from collections.abc import Sequence
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -886,6 +887,29 @@ def test_unified_reth_block_hostile_inputs_and_safety_flags_fail_closed(
         bridge.evaluate_reth_block({**valid_req, "protocol_rate_wad": Decimal(WAD)})
     with pytest.raises(TypeError, match="mapping"):
         bridge.evaluate_reth_block(["not", "a", "mapping"])  # type: ignore[arg-type]
+    # Deeply nested float, bool-in-list, and non-str key still fail closed with path diagnostics.
+    bad_cells = list(valid_req["ev_config"]["win_model"]["cells"])
+    bad_cells[0] = {**bad_cells[0], "wins": float("8.0")}
+    with pytest.raises(TypeError, match=r"win_model\.cells\[0\]\.wins.*float"):
+        bridge.evaluate_reth_block(
+            {
+                **valid_req,
+                "ev_config": {
+                    **valid_req["ev_config"],
+                    "win_model": {**valid_req["ev_config"]["win_model"], "cells": bad_cells},
+                },
+            }
+        )
+    with pytest.raises(TypeError, match=r"probe_sizes_reth_wei\[0\].*boolean"):
+        bridge.evaluate_reth_block(
+            {**valid_req, "ladder": {**valid_req["ladder"], "probe_sizes_reth_wei": [True]}}
+        )
+    with pytest.raises(TypeError, match="keys must be strings"):
+        bridge.evaluate_reth_block({**valid_req, 123: "bad_key"})  # type: ignore[dict-item]
+    # Non-dict Mapping (MappingProxyType) and input non-mutation are preserved.
+    proxy_resp = bridge.evaluate_reth_block(MappingProxyType(valid_req))
+    assert proxy_resp["execution_eligible"] is False
+    assert isinstance(valid_req["protocol_rate_wad"], int)
 
     # 2. Rust engine rejects mismatched base_fee_wei / protocol_rate_wad, negatives, unknown fields,
     #    mutually exclusive models, and relative route_gas < inventory_gas fail-closed.
