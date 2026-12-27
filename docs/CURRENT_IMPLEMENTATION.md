@@ -1,6 +1,6 @@
 # 当前实现与验证边界
 
-更新于 2026-12-26。这里记录已实现能力、已验证结果和待解决问题。发布资格以具体代码、
+更新于 2026-12-27。这里记录已实现能力、已验证结果和待解决问题。发布资格以具体代码、
 配置、当前证据和授权为准。历史验收记录适用于其原始范围。
 
 ## 当前工作
@@ -84,6 +84,23 @@
 
 ## 证据导航
 
+- 12 月 27 日，[Wave 25 · rETH 原安全日志复核与中断续窗](verification/RETH_FORWARD_JOURNAL_WAVE25_20261227.md)。
+  完整回放和中断审计统一核对 v2 原库、逐块准入与虚拟库存。前窗仅用于核验。
+  Wave 22 至 24 的三份报告与留存文件逐字节一致，原冲突锁保留。没有新增成交或 5 bps 验收样本。
+
+- 12 月 27 日，[Wave 24 · rETH 长窗口、冲突头与真实配对](verification/RETH_SLOT_FORWARD_WAVE24_20261227.md)。
+  336/360 块后同一高度出现两份块头，保留原锁，未重试。每块重复轮询较上轮下降 94.44%。
+  两笔 Ekubo 买入均有同步收据，两个 v4 池无样本。32 档精确命中 0/2，曲线差额 0 和 −2 wei。
+  两笔均为档间数量，三池固定档 5 bps 证据不足。
+
+- 12 月 27 日，[Wave 23 补充核验 · rETH 长窗口与 32 档命中](verification/RETH_LONG_FORWARD_FIXED_HITS_20261227.md)。
+  HTTP 408 停止于 105/360 块，原账 818/3,600 次。2,027 个管理器 Swap 中目标三池为 0，
+  销毁收据 6/6，直接配对 0。命中率与实际误差未知，正式回放拒绝中断窗口，5 bps 未验收。
+
+- 12 月 27 日，[Wave 22 补充核验 · rETH 三池自然成交与跨 tick 深度](verification/RETH_NATURAL_SWAP_FORWARD_20261227.md)。
+  主网连续 96 块逐块刷新，95 对父子块全部及时报价。同状态可报档次从 3,168 提高至 4,320，
+  其中 E8 最大固定档从 0.005 升至 1 rETH。两管理器共 2,209 个 Swap，目标三池均无成交。
+  唯一 burn 收据未解出兑换，两项 5 bps 验收均为证据不足。离线合约及报价数学检查不计入验收。
 - 12 月 26 日（Wave 23 跨 tick 实盘同步前向闭环、`ETH -> wstETH -> rETH` 两跳 0-wei 报价器与 271k Gas 零库存原子执行器），合入三笔代码提交（`0907e8d`、`1c98b6a`、`fe2d2f4`，CI `51962071034` **4/4 全绿**）并同步至 Aleph，维持原 5 bps 直接池门禁与只读影子边界不变：（1）链上 256-bit `keccak256` 核验全部三座两跳活跃池（`Ekubo 0xb89fdd4f…` `0.50 bps` + `UniV4 0xf24af07c…` `1.25 bps` / `0x5a28ed79…` `28.99 bps`，主路径合计费率仅 `1.75 bps`），新增纯整数事前两跳报价器 [reth_wsteth_quoter.py](../src/oasis_agent/fastpath/reth_wsteth_quoter.py) 及锁定 `@uniswap/v4-core` 1.0.2 62+6 向量 0-wei EVM 差分预言机（`counts_toward_direct_5bps_gate = false`）；（2）在 [OasisAtomicRethBurnExecutor.sol](../contracts/src/OasisAtomicRethBurnExecutor.sol)（运行字节码 `21,567 B`，Slither `--fail-pedantic` 115 合约 0 告警）新增第 6 入口 `executeAtomicBurnWstethTwoHop`（零库存嵌套闪电记账、`EKUBO_CORE -> UNIV4_POOL_MANAGER` 直转 `wstETH`、零 WETH 包装），在 Aleph Docker Osaka Anvil 主网实时块 `26,715,160` 实测仅耗 **`271,555` gas（无 Access List `276,155` gas）**，较主网近期中位（`530,916`）降 **`-48.85%`**、较 41 轮中位（`639,373`）降 **`-57.53%`**、甚至低于全网最低实测（`285,391`），全部不变量与三资产 `0 wei` 残差通过，且与 `reth_wsteth_quoter.py` 事前报价在 `wstETH` 输入、`ETH` 输入、`rETH` 赎回与毛利润四项均达 **`0 wei` 精确一致**；（3）将跨 tick 直接池多档梯队接入 [run_reth_burn_live_shadow.py](../scripts/run_reth_burn_live_shadow.py) 与 [replay_reth_forward.py](../scripts/replay_reth_forward.py)（保持 Wave 21 单 tick 兼容与 5 bps 门禁不变），在 Aleph 首次完成 45 块零断点实时跨 tick 同步采集与原字节离线重建（`26,715,175..26,715,219`，`210` 免费请求，42/45 位图缓存命中，`0xe8cd99d0…` 及时档位由 `0.002 -> 1.0 rETH` 扩 `500x`、`0x964a1828…` 至 `5.0 rETH`，窗口 6 笔收据为 3 库存 + 3 两跳、0 直连成交，维持 `insufficient_evidence`）；41 轮战役零 RPC 刷新至 `24,451` 块 / `424` 唯一收据（`25` 笔两跳）。本机全门禁（Rust `82/82`、Foundry `227/227`、Slither `0`、Bandit `0`、pytest `8,519 passed, 138 subtests`）全退出 0。见[Wave 23 核验](verification/WAVE23_MULTITICK_LIVE_WSTETH_QUOTER_AND_271K_GAS_EXECUTOR_20261226.md)。
 - 12 月 26 日（Wave 22 跨 tick 直接池深度报价、`ETH -> wstETH -> rETH` 两跳守恒归因、Rust 热路径 2.8x 提速与 Aleph 100 块同步实证），合入三笔代码提交（`ff54b1b`、`9113eaf`、`087d264`）并保持 5 bps 直接池门槛与只读影子边界不变：（1）新增跨 tick 直接池多档梯队与冻结分段曲线 [reth_direct_multitick.py](../src/oasis_agent/fastpath/reth_direct_multitick.py) 及锁定 `@uniswap/v4-core` 1.0.2 70 向量多 tick 0-wei 差分预言机，在 Aleph 主网区块 `26,708,760` 探针实证 `0xe8cd99d0…` 可报价深度扩大 `1,230.7x`（`0.000855 -> 1.052571 rETH`）、`0x964a1828…` 扩大 `244.8x`（`0.037357 -> 9.144523 rETH`）、`0xc1acf514…` 在 `-1435` 悬崖严格封顶（`5.478961 rETH`），共享档与冻结曲线 0 wei 一致；（2）新增零网络 `ETH -> wstETH -> rETH` 两跳守恒核验与离线 CLI [reth_wsteth_hop.py](../src/oasis_agent/fastpath/reth_wsteth_hop.py) / [analyze_reth_wsteth_hops.py](../scripts/analyze_reth_wsteth_hops.py)，对本机 96 块（9/9）、Aleph 新采 100 块零断点同步窗（`26,712,726..26,712,825`，99/99 提前报价，11/11 同步收据，7/7 两跳，`513/600` 免费请求，三池直连成交 0 笔维持 `insufficient_evidence`）及 7 天战役 37 轮 364 笔唯一收据完成零 RPC 归因（246 库存、39 直连、21 验证两跳含新发现 UniV4 池 `0x5a28ed79…`、42 其他多路径、16 显式守恒失败），两跳实付 gas 占毛差中位 `99.98%`；（3）修复 `cl_multitick.rs` Step 3 `gas.split_cost(k)` 对偶剪枝（702 组 0-wei 暴力差分证明）并优化 `reth_block.rs` 与 `bridge.py`，在 `< 5.0 ms` 门槛不变下将统一块引擎提速至本机 `p50 = 1.514 ms`、Aleph `p50 = 1.143 ms`（`2.68x–2.82x`）；本机全门禁（Rust `82/82`、Foundry `220/220`、Slither `0`、Bandit `0`、pytest `8,427 passed, 138 subtests`）全过，因 CI `51913131488` `python` 作业于 92% 触发原 15 分钟上限，已将作业上限调至 25 分钟并复核全绿。见[Wave 22 核验](verification/WAVE22_MULTITICK_DIRECT_WSTETH_HOP_RUST_PERF_AND_ALEPH_SYNC_20261226.md)。
 - 12 月 26 日，[Wave 21 前向报价与同步收据](verification/RETH_SYNCHRONOUS_FORWARD_20261226.md)。本机连续采集以太坊主网 96 块，21 笔 burn 交易全部取得收据。12 笔未解出兑换，9 笔经其他池多跳兑换，目标三池直接成交为 0。两个 v4 池共 2,112 个报价计算与锁定合约一致，真实成交误差中位数仍未知，5 bps 验收证据不足。

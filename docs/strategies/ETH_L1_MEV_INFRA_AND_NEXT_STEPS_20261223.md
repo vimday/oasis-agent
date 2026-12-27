@@ -97,17 +97,17 @@ flowchart LR
     G3 -- "未通过" --> R3["归档拒绝记录, 不放宽阈值"]
 ```
 
-### Phase 1：立即可执行（USD 0，在 Aleph — 未来 7 天）
+### Phase 1（7 天 rETH burn 前向采集与核验）
 
-- **状态**：当前活跃研究阶段（零私钥、零签名、零新增费用，`execution_eligible: false`）。
-- **具体工程交付**：
-  1. **跑完 Aleph 正在执行的 7 天有界只读 rETH burn 前向采集**：维持 `PID 1833893`（`reports/research/reth-burn-campaign-7d-drpc-20261223/`，每 `7,200 s` 一轮、`--max-runs 84`、`--campaign-max-requests 3500` 硬上限、USD 0；Run 0003 后累计 `51 / 3,500` 请求，无缝覆盖 `15,776` 块 / `686` 笔 burn / `119` 张回执），结束后使用 `merge_reth_burn_panels.py` 全量校验原始字节哈希并无缝合并。
-  2. **加密高 `baseFee`（`>= 0.2 Gwei`）尖峰期的调用树贿赂与 Ekubo/UniV4 成交取证**：重点对 7 天窗口内出现的 `baseFee >= 0.2 Gwei`（尤其是 `>= 0.4 Gwei`）burn 补采 `debug_traceTransaction`，验证 `119 bps -> 55 bps` 贿赂压缩曲线在更长周期与更多竞争者下的稳健性；将 UniV4 直接 `ETH/rETH` 池（`0xc1acf514…`、`0xe8cd99d0…`）与 Ekubo 真实定价接入 `reth_shadow_monitor.py`。
+- 仅限只读研究，无私钥、无签名、零新增费用（`execution_eligible: false`）。Aleph 采集参数和早期进度见[启动记录](../verification/RETH_BURN_BRIBE_EKUBO_FORK_GAS_AND_SHADOW_20261223.md)。
+- **工程交付**
+  1. 用[离线分析脚本](../../scripts/refresh_reth_burn_campaign_analytics.py)核对原始字节哈希、合并面板的区块连续性和前向 `TokensBurned` 首尾事件跨度（至少 7 天）。采集达标不代表研究晋级。
+  2. 在已授权的请求预算内，针对 `baseFee >= 0.2 Gwei`（尤其是 `>= 0.4 Gwei`）的 burn 补采 `debug_traceTransaction`，检验贿赂从 `119 bps` 降至 `55 bps` 的现象能否在更长窗口和更多竞争者中复现。
   3. **校验编译态 Rust `reth_burn.rs` FFI + 经验贿赂-胜率联合 EV 模型 + PBS 分叉 Bundle 演练**：完成 Rust/Python 逐 `wei` 零差异核验，将实测分档贿赂曲线与 95% Wilson 下界胜率接入统一 EV 决策器，并在本地 Docker Cancun Anvil 分叉上跑通含 `coinbase` 支付校验的 PBS Bundle 模拟演练。
   4. **留存宿主机基线审计证据**：在 Aleph 运行 `scripts/check_l1_mev_infra_readiness.py`（离线 + 可选 `--probe-network`），记录 `UPGRADE_REQUIRED` / `WARN_WSL2_RESEARCH_ONLY` 及基线 RTT，作为 Phase 2 采购选型的客观依据。
 - **Phase 1 → Phase 2 Go / No-Go 量化门禁**：
   - [ ] 7 天合并面板 `gaps == []`，原始字节 SHA-256 100% 通过校验，有效观测 `>= 1,500` 笔 burn，且 `baseFee >= 0.2 Gwei` 区间累计实测 `debug_traceTransaction` `>= 30` 笔（含 `>= 10` 笔轻库存对照）；
-  - [ ] Ekubo + UniV4 直接 `ETH/rETH`（`0xc1acf514…`/`0xe8cd99d0…`）实时报价偏差相对回执真实成交中位绝对误差 `<= 5 bps`；
+  - [ ] Ekubo 与 UniV4 两池（`0xc1acf514…`、`0xe8cd99d0…`）的直接 `ETH/rETH` 报价须用事前发布的同量固定档与真实收据配对。逐池和合并的中位绝对误差均须 `<= 5 bps`。详见[验收口径与窗口限制](../verification/RETH_SLOT_FORWARD_WAVE24_20261227.md#试验设计与边界)。
   - [ ] Rust `reth_burn.rs` FFI 与 Python 参考实现差分 `0 wei`，本地分叉 PBS Bundle 演练余额与 `coinbase` 对账残差 `0 wei`；
   - [ ] 合并后的离线反事实回放显示：在扣除真实冲击报价、实测贿赂与补库 carry 后，双模策略在样本外子窗口仍具正期望净收益（否则直接终止晋升、出具拒绝报告，不花一分钱买服务器）。
 
