@@ -13,7 +13,9 @@ Hard safety invariants:
 - First HTTP non-200, HTTP 429, JSON-RPC error, transport failure, or malformed payload stops
   the run one-shot and writes a partial ``shadow_report.json`` with ``fault`` set.
 - Raw request and response bytes are retained under ``out_dir/rpc/`` with SHA-256 digests.
-- Optional ``out_dir/STOP`` sentinel file halts the polling loop cleanly before the next poll.
+- The original journal and current output directories honor a latched ``STOP`` sentinel.
+- Inventory and attribution are virtual. A post-state quote never opens inventory.
+- Explicit safety resume replays the original journal, never a new RPC allowance.
 - Output carries ``schema: "oasis.reth-burn-live-shadow.v1"``, deterministic ``report_sha256``,
   ``execution_eligible: false``, and ``release_permitted: false``.
 """
@@ -23,14 +25,15 @@ import json
 import math
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, NoReturn, cast
-from urllib.parse import urlsplit
 
 import httpx
 from eth_abi.abi import decode as abi_decode
@@ -105,6 +108,7 @@ from oasis_agent.fastpath.ekubo_math import (
 from oasis_agent.fastpath.inventory_regime import (
     MAX_MINIPOOL_COUNT,
     WAD,
+    GasProfile,
     InventoryRiskPolicy,
 )
 from oasis_agent.fastpath.reth_direct_multitick import (
@@ -115,6 +119,7 @@ from oasis_agent.fastpath.reth_direct_multitick import (
     multitick_ladder_plan,
 )
 from oasis_agent.fastpath.reth_direct_quotes import direct_quotes_for_size
+from oasis_agent.fastpath.reth_guard_journal import JOURNAL_NAME, SAFETY_NAME, ShadowJournal
 from oasis_agent.fastpath.reth_quote_ladder import build_ladder, ladder_plan, parse_ladder_sizes
 from oasis_agent.fastpath.reth_shadow_monitor import (
     BITMAP_REFRESH_REASON_BRACKET_EXIT,
@@ -151,6 +156,7 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
     bitmap_verified_ticks,
     build_shadow_report,
     cross_check_rust_tick_bitmaps,
+    evaluate_inventory_probe,
     evaluate_live_block,
     preflight_rust_split_bridge,
     select_shadow_gas_profile,
@@ -158,6 +164,7 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
     supports_rust_bitmap_scan,
 )
 from oasis_agent.models.common import canonical_json, sha256_hex
+from oasis_agent.rpc import reth_public
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
 
 # Preserve the file entry point when launched from outside the repository.
@@ -170,6 +177,13 @@ from scripts.reth_forward_receipts import (
     build_forward_panel,
     ordered_forward_transactions,
 )
+from scripts.reth_natural_receipts import (
+    natural_filter,
+    natural_transactions,
+    validate_block_receipt_ranges,
+    validate_natural_receipt,
+)
+from scripts.reth_slot_poll import SLOT_MS, slot_policy, wait_for_poll
 
 CHAIN_ID: Final[int] = 1
 DEFAULT_RPC_URL: Final[str] = "https://eth.drpc.org"
@@ -222,8 +236,6 @@ V4_SANITY_BAND_BPS: Final[int] = 1_000  # +/- 10% sanity band vs rETH protocol r
 ALLOWED_METHODS: Final[frozenset[str]] = frozenset(
     {"eth_chainId", "eth_getBlockByNumber", "eth_call", "eth_getLogs"}
 )
-
-HttpPost = Callable[[str, bytes], tuple[int, bytes]]
 
 
 def _selector(signature: str) -> bytes:
@@ -332,25 +344,6 @@ def strict_json_loads(raw: bytes) -> object:
         raise
     except (ValueError, UnicodeDecodeError) as exc:
         raise MalformedResponse(f"invalid JSON: {type(exc).__name__}") from exc
-
-
-def validate_rpc_url(url: str) -> str:
-    """Accept only a plain https URL without credentials, query, or fragment."""
-    if not isinstance(url, str) or not url or any(ch.isspace() or ord(ch) < 32 for ch in url):
-        raise ValueError("RPC URL must be a non-empty string without whitespace")
-    parts = urlsplit(url)
-    if parts.scheme != "https":
-        raise ValueError("RPC URL must use https")
-    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
-        raise ValueError("RPC URL must not contain userinfo")
-    if parts.query or "?" in url:
-        raise ValueError("RPC URL must not contain a query")
-    if parts.fragment or "#" in url:
-        raise ValueError("RPC URL must not contain a fragment")
-    if not parts.hostname:
-        raise ValueError("RPC URL must contain a host")
-    _ = parts.port
-    return url
 
 
 def _qty(value: object, label: str) -> int:
@@ -871,23 +864,12 @@ def decode_tokens_burned_log(
 # --------------------------------------------------------------------------- transport & ledger
 
 
+HttpPost = reth_public.HttpPost
+validate_rpc_url = reth_public.validate_rpc_url
+
+
 def make_http_post(client: httpx.Client) -> HttpPost:
-    """Return a bounded https poster backed by ``client`` with a hard response size cap."""
-
-    def http_post(url: str, body: bytes) -> tuple[int, bytes]:
-        with client.stream(
-            "POST", url, content=body, headers={"Content-Type": "application/json"}
-        ) as reply:
-            chunks: list[bytes] = []
-            size = 0
-            for chunk in reply.iter_bytes():
-                size += len(chunk)
-                if size > MAX_RESPONSE_BYTES:
-                    raise MalformedResponse("response exceeds size cap")
-                chunks.append(chunk)
-            return reply.status_code, b"".join(chunks)
-
-    return http_post
+    return reth_public.bounded_post(client, MAX_RESPONSE_BYTES, MalformedResponse)
 
 
 class _ShadowRpc:
@@ -903,6 +885,7 @@ class _ShadowRpc:
         sleep: Callable[[float], None],
         *,
         capture_burn_receipts: bool = False,
+        capture_natural_swaps: bool = False,
     ) -> None:
         self.root = root
         self.url = url
@@ -910,6 +893,8 @@ class _ShadowRpc:
         self.http_post = http_post
         self.clock = clock
         self.sleep = sleep
+        self.capture_natural_swaps = capture_natural_swaps
+        self.stop_paths: tuple[Path, ...] = (root / STOP_FILE_NAME,)
         self.allowed_methods = (
             ALLOWED_METHODS | {"eth_getTransactionReceipt"}
             if capture_burn_receipts
@@ -917,6 +902,9 @@ class _ShadowRpc:
         )
         self.count = 0
         self.evidence: list[dict[str, Any]] = []
+
+    def stop_requested(self) -> bool:
+        return any(os.path.lexists(path) for path in self.stop_paths)
 
     def used(self) -> int:
         with RpcBudget(self.root / LEDGER_NAME, self.policies, read_only=True) as budget:
@@ -928,12 +916,18 @@ class _ShadowRpc:
     def call(self, stage: str, method: str, params: list[object]) -> object:
         if method not in self.allowed_methods or _METHOD_SAFE_RE.fullmatch(method) is None:
             raise ShadowMonitorFault(stage, "MethodNotAllowed", method)
+
+        def check_stop() -> None:
+            if self.stop_requested():
+                raise ShadowMonitorFault(stage, "StopRequested", "stopped before RPC request")
+
         try:
             while True:
+                check_stop()
                 with RpcBudget(
                     self.root / LEDGER_NAME, self.policies, require_existing=True
                 ) as budget:
-                    wait = budget.reserve_now(SOURCE_ALIAS, clock=self.clock)
+                    wait = budget.reserve_now(SOURCE_ALIAS, clock=self.clock, admission=check_stop)
                 if not wait:
                     break
                 self.sleep(wait / 1000 + 0.001)
@@ -948,8 +942,10 @@ class _ShadowRpc:
         response_path = f"rpc/{name}.response"
         (self.root / request_path).write_bytes(body)
         status, raw, transport_error = 0, b"", None
+        cancelled = self.stop_requested()
         try:
-            status, raw = self.http_post(self.url, body)
+            if not cancelled:
+                status, raw = self.http_post(self.url, body)
         except (httpx.HTTPError, OSError, MalformedResponse) as exc:
             transport_error = exc
         (self.root / response_path).write_bytes(raw)
@@ -964,6 +960,8 @@ class _ShadowRpc:
                 "response_path": response_path,
             }
         )
+        if cancelled:
+            raise ShadowMonitorFault(stage, "StopRequested", "stopped after reservation, no I/O")
         if transport_error is not None:
             raise ShadowMonitorFault(stage, "TransportError", type(transport_error).__name__)
         if status == 429:
@@ -996,7 +994,7 @@ def _capture_burn_receipts(
     header_raw: Mapping[str, Any],
     logs: list[dict[str, Any]],
     now: Callable[[], datetime],
-) -> None:
+) -> dict[str, dict[str, Any]]:
     """Fetch in first-log order, checking each receipt before the next request."""
     number = header["block_number"]
     stage = f"burn_receipts:{number}"
@@ -1006,7 +1004,7 @@ def _capture_burn_receipts(
     receipts: dict[str, dict[str, Any]] = {}
     try:
         groups = ordered_forward_transactions(headers=headers, logs=logs)
-        if rpc.remaining() < len(groups):
+        if rpc.remaining() < len(groups) + int(rpc.capture_natural_swaps):
             raise ShadowMonitorFault(stage, "BudgetRefused", "insufficient budget for all receipts")
         previous_index = previous_end = -1
         for tx_hash, burns in groups.items():
@@ -1036,6 +1034,44 @@ def _capture_burn_receipts(
             logs=logs,
             receipts=receipts,
         )
+        return receipts
+    except (TypeError, ValueError) as exc:
+        raise ShadowMonitorFault(stage, "MalformedResponse", str(exc)) from exc
+
+
+def _capture_natural_swaps(
+    rpc: _ShadowRpc,
+    header: Mapping[str, Any],
+    header_raw: Mapping[str, Any],
+    burn_receipts: Mapping[str, dict[str, Any]],
+) -> None:
+    """Cross-check both log queries and fetch only missing receipts, in swap order."""
+    stage = f"natural_swaps:{header['block_number']}"
+    try:
+        query = natural_filter(header["block_hash"])
+        logs = rpc.call(stage, "eth_getLogs", [query])
+        transactions = natural_transactions(header_raw, logs, burn_receipts=burn_receipts)
+        targets = set(transactions)
+        missing = targets.difference(burn_receipts)
+        if rpc.remaining() < len(missing):
+            raise ShadowMonitorFault(
+                stage, "BudgetRefused", "insufficient budget for all swap receipts"
+            )
+
+        block_receipts = dict(burn_receipts)
+        for tx_hash in transactions:
+            raw: object = burn_receipts.get(tx_hash)
+            if tx_hash in missing:
+                raw = rpc.call(stage, "eth_getTransactionReceipt", [tx_hash])
+            if not isinstance(raw, dict):
+                _malformed("missing natural swap receipt")
+            events = validate_natural_receipt(header_raw, logs, tx_hash, raw)
+            if not events or any(
+                event["burn_in_receipt"] is not (tx_hash in burn_receipts) for event in events
+            ):
+                _malformed("swap receipt disagrees with burn query")
+            block_receipts[tx_hash] = raw
+        validate_block_receipt_ranges(block_receipts)
     except (TypeError, ValueError) as exc:
         raise ShadowMonitorFault(stage, "MalformedResponse", str(exc)) from exc
 
@@ -1085,9 +1121,12 @@ def _pool_json(pool: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _write_report(out_dir: Path, report: Mapping[str, Any]) -> None:
-    tmp = out_dir / (REPORT_NAME + ".tmp")
-    tmp.write_bytes(canonical_json(report))
-    tmp.replace(out_dir / REPORT_NAME)
+    for name, payload in ((REPORT_NAME, report), (SAFETY_NAME, report["safety"])):
+        with tempfile.NamedTemporaryFile(dir=out_dir, delete_on_close=False) as tmp:
+            tmp.write(canonical_json(payload))
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, out_dir / name)
 
 
 def _retain_direct_quote(path: Path, record: Mapping[str, Any]) -> None:
@@ -1318,6 +1357,46 @@ def _run_guarded_multicall(
     return decoded[1:]
 
 
+def default_shadow_policy(initial: VirtualInventoryLedger) -> InventoryRiskPolicy:
+    return InventoryRiskPolicy(
+        max_inventory_eth_wei=DEFAULT_MAX_INVENTORY_ETH_WEI,
+        min_dust_sentinel_wei=initial.min_dust_sentinel_wei,
+        target_rebal_base_fee_wei=initial.rebalance_base_fee_ceiling_wei,
+    )
+
+
+def journal_configuration(
+    source: str,
+    panel_sha256: str,
+    config: Mapping[str, Any],
+    shadow_config: RethShadowConfig,
+    gas_profile: GasProfile,
+) -> dict[str, object]:
+    """Bind capture and replay to the same guard inputs, excluding per-window RPC limits."""
+    return {
+        "chain_id": CHAIN_ID,
+        "panel": panel_sha256,
+        "source": source,
+        "shadow": asdict(shadow_config),
+        "pricing_mode": config["pricing_mode"],
+        "v4_orientation": config["v4_orientation"],
+        "minipool_count": config["minipool_count"],
+        "eth_price_usd_micros": config["eth_price_usd_micros"],
+        "size_aware_pricing": config["size_aware_pricing"],
+        "probe_size_reth_wei": int(config["probe_size_reth_wei"]),
+        "read_adjacent_ticks": config["read_adjacent_ticks"],
+        "adjacent_tick_steps": config["adjacent_tick_steps"],
+        "gas": asdict(gas_profile),
+        "use_lower_bound": config["use_lower_bound"],
+        "bribe_model": config.get("bribe_trace_sha256"),
+        "bribe_quantile": config.get("bribe_quantile", "p50"),
+        "capture_burn_receipts": config.get("capture_burn_receipts", False),
+        "direct_plan": config.get("direct_quote_plan"),
+        **({"slot_poll": config["slot_poll"]} if "slot_poll" in config else {}),
+        "capture_natural_swaps": config.get("capture_natural_swaps", False),
+    }
+
+
 def run_live_shadow(
     panel_path: Path,
     out_dir: Path,
@@ -1326,6 +1405,7 @@ def run_live_shadow(
     max_blocks: int = 15,
     max_requests: int = 60,
     poll_interval_s: float = 6.0,
+    slot_poll_offset_ms: int | None = None,
     min_interval_ms: int = 200,
     eth_price_usd: str = "3000",
     minipool_count: int = 1,
@@ -1336,6 +1416,7 @@ def run_live_shadow(
     direct_quote_mode: str = DIRECT_QUOTE_MODE_SINGLE_TICK,
     direct_quote_max_ticks_per_pool: int = DEFAULT_MAX_TICKS_PER_POOL,
     capture_burn_receipts: bool = False,
+    capture_natural_swaps: bool = False,
     use_lower_bound: bool = True,
     bribe_traces_path: Path | None = None,
     bribe_quantile: str = "p50",
@@ -1356,6 +1437,7 @@ def run_live_shadow(
     bitmap_words_per_venue: int = DEFAULT_BITMAP_WORDS_PER_VENUE,
     bitmap_max_ticks_per_venue: int = DEFAULT_BITMAP_MAX_TICKS_PER_VENUE,
     bitmap_ekubo_steps: int = DEFAULT_BITMAP_EKUBO_STEPS,
+    resume_safety: Path | None = None,
     initial_ledger: VirtualInventoryLedger | None = None,
     policy: InventoryRiskPolicy | None = None,
     http_post: HttpPost | None = None,
@@ -1454,6 +1536,19 @@ def run_live_shadow(
         raise ValueError(
             "capture_burn_receipts requires direct_quote_sizes_wei and capture_direct_quotes"
         )
+    if type(capture_natural_swaps) is not bool:
+        raise TypeError("capture_natural_swaps must be a bool")
+    if capture_natural_swaps and (
+        not capture_burn_receipts or direct_quote_mode != DIRECT_QUOTE_MODE_MULTITICK
+    ):
+        raise ValueError(
+            "capture_natural_swaps requires capture_burn_receipts and direct_quote_mode='multitick'"
+        )
+    pacing = {}
+    if slot_poll_offset_ms is not None:
+        if not capture_natural_swaps:
+            raise ValueError("slot polling requires natural swap capture")
+        pacing = {"slot_poll": slot_policy(slot_poll_offset_ms, poll_interval_s)}
     if rust_bridge is not None and not callable(getattr(rust_bridge, "evaluate_reth_burn", None)):
         raise TypeError("rust_bridge must provide a callable evaluate_reth_burn method")
     if rust_split_bridge is not None and not callable(
@@ -1527,15 +1622,7 @@ def run_live_shadow(
     )
 
     start_ledger = VirtualInventoryLedger() if initial_ledger is None else initial_ledger
-    risk_policy = (
-        InventoryRiskPolicy(
-            max_inventory_eth_wei=DEFAULT_MAX_INVENTORY_ETH_WEI,
-            min_dust_sentinel_wei=start_ledger.min_dust_sentinel_wei,
-            target_rebal_base_fee_wei=start_ledger.rebalance_base_fee_ceiling_wei,
-        )
-        if policy is None
-        else policy
-    )
+    risk_policy = default_shadow_policy(start_ledger) if policy is None else policy
 
     if out_dir.is_symlink():
         raise ValueError(f"refusing symlink output directory: {out_dir}")
@@ -1578,6 +1665,96 @@ def run_live_shadow(
     last_ekubo_tick: int | None = None
     bitmap_cache = BitmapTickCache()
 
+    report_config: dict[str, Any] = {
+        **pacing,
+        "max_blocks": max_blocks,
+        "max_requests": max_requests,
+        "min_interval_ms": min_interval_ms,
+        "eth_price_usd": eth_price_usd,
+        "eth_price_usd_micros": eth_price_usd_micros,
+        "minipool_count": minipool_count,
+        "pricing_mode": pricing_mode,
+        "v4_orientation": v4_orientation,
+        **({"capture_direct_quotes": True} if capture_direct_quotes else {}),
+        **({"direct_quote_plan": direct_plan} if direct_plan is not None else {}),
+        **(
+            {
+                "direct_quote_mode": DIRECT_QUOTE_MODE_MULTITICK,
+                "direct_quote_max_ticks_per_pool": direct_quote_max_ticks_per_pool,
+            }
+            if direct_quote_mode == DIRECT_QUOTE_MODE_MULTITICK
+            else {}
+        ),
+        **({"capture_burn_receipts": True} if capture_burn_receipts else {}),
+        **({"capture_natural_swaps": True} if capture_natural_swaps else {}),
+        "use_lower_bound": use_lower_bound,
+        "gas_profile_source": gas_profile_source,
+        "atomic_gas": gas_profile.atomic_gas,
+        "inventory_gas": gas_profile.inventory_gas,
+        **(
+            {"inventory_gas_override": inventory_gas_override}
+            if inventory_gas_override is not None
+            else {}
+        ),
+        **({"atomic_gas_override": atomic_gas_override} if atomic_gas_override is not None else {}),
+        **(
+            {"bribe_quantile": checked_bribe_quantile.value}
+            if bribe_model is None and checked_bribe_quantile.value != "p50"
+            else {}
+        ),
+        "bribe_source": ("empirical_traces" if bribe_model is not None else "static_share"),
+        **(
+            {
+                "bribe_trace_sha256": bribe_model.trace_sha256,
+                "bribe_quantile": checked_bribe_quantile.value,
+                "bribe_traces_used": bribe_model.traces_used,
+            }
+            if bribe_model is not None
+            else {}
+        ),
+        "rebalance_gas": DEFAULT_REBALANCE_GAS,
+        "multicall3": MULTICALL3,
+        "reth": RETH_TOKEN,
+        "weth": WETH,
+        "univ3_pools": [{"venue": v, "address": a, "fee_pips": f} for v, a, f in UNIV3_POOLS],
+        "univ4_state_view": UNIV4_STATE_VIEW,
+        "univ4_pools": [{"venue": venue, "pool_id": pool_id} for venue, pool_id in UNIV4_POOLS],
+        "ekubo_core": EKUBO_CORE,
+        "ekubo_pools": [
+            {"venue": venue, "pool_id": pool_id, "fee_u64": str(fee_u64)}
+            for venue, pool_id, fee_u64 in EKUBO_POOLS
+        ],
+        "use_rust_kernel": use_rust_kernel,
+        "size_aware_pricing": size_aware_pricing,
+        "enable_split_routing": enable_split_routing,
+        "read_adjacent_ticks": read_adjacent_ticks,
+        "adjacent_tick_steps": adjacent_tick_steps,
+        "probe_size_reth_wei": str(probe_size_reth_wei),
+        "split_extra_leg_gas": shadow_config.split_extra_leg_gas,
+        "rust_split_mode": shadow_config.rust_split_mode,
+        "rust_split_mode_requested": rust_split_mode,
+        "bitmap_refresh_blocks": shadow_config.bitmap_refresh_blocks,
+        "bitmap_words_per_venue": shadow_config.bitmap_words_per_venue,
+        "bitmap_max_ticks_per_venue": shadow_config.bitmap_max_ticks_per_venue,
+        "bitmap_ekubo_steps": shadow_config.bitmap_ekubo_steps,
+        **(
+            {"rust_kernel_lib_path": str(active_rust_bridge.lib_path)}
+            if isinstance(active_rust_bridge, FastpathBridge)
+            else {}
+        ),
+        **(
+            {"rust_split_lib_path": str(active_split_bridge.lib_path)}
+            if isinstance(active_split_bridge, FastpathBridge)
+            else {}
+        ),
+        **(
+            {"rust_bitmap_lib_path": str(active_bitmap_bridge.lib_path)}
+            if isinstance(active_bitmap_bridge, FastpathBridge)
+            else {}
+        ),
+        "tokens_burned_topic0": TOKENS_BURNED_TOPIC0,
+    }
+
     def _assemble_report() -> dict[str, Any]:
         finished_at = now()
         summary = summarize_shadow_evaluations(
@@ -1605,98 +1782,7 @@ def run_live_shadow(
                 "request_cap": max_requests,
                 "polls_made": polls_made,
                 "rpc_cost_usd": "0",
-                "config": {
-                    "max_blocks": max_blocks,
-                    "max_requests": max_requests,
-                    "min_interval_ms": min_interval_ms,
-                    "eth_price_usd": eth_price_usd,
-                    "eth_price_usd_micros": eth_price_usd_micros,
-                    "minipool_count": minipool_count,
-                    "pricing_mode": pricing_mode,
-                    "v4_orientation": v4_orientation,
-                    **({"capture_direct_quotes": True} if capture_direct_quotes else {}),
-                    **({"direct_quote_plan": direct_plan} if direct_plan is not None else {}),
-                    **(
-                        {
-                            "direct_quote_mode": DIRECT_QUOTE_MODE_MULTITICK,
-                            "direct_quote_max_ticks_per_pool": direct_quote_max_ticks_per_pool,
-                        }
-                        if direct_quote_mode == DIRECT_QUOTE_MODE_MULTITICK
-                        else {}
-                    ),
-                    **({"capture_burn_receipts": True} if capture_burn_receipts else {}),
-                    "use_lower_bound": use_lower_bound,
-                    "gas_profile_source": gas_profile_source,
-                    "atomic_gas": gas_profile.atomic_gas,
-                    "inventory_gas": gas_profile.inventory_gas,
-                    **(
-                        {"inventory_gas_override": inventory_gas_override}
-                        if inventory_gas_override is not None
-                        else {}
-                    ),
-                    **(
-                        {"atomic_gas_override": atomic_gas_override}
-                        if atomic_gas_override is not None
-                        else {}
-                    ),
-                    "bribe_source": (
-                        "empirical_traces" if bribe_model is not None else "static_share"
-                    ),
-                    **(
-                        {
-                            "bribe_trace_sha256": bribe_model.trace_sha256,
-                            "bribe_quantile": checked_bribe_quantile.value,
-                            "bribe_traces_used": bribe_model.traces_used,
-                        }
-                        if bribe_model is not None
-                        else {}
-                    ),
-                    "rebalance_gas": DEFAULT_REBALANCE_GAS,
-                    "multicall3": MULTICALL3,
-                    "reth": RETH_TOKEN,
-                    "weth": WETH,
-                    "univ3_pools": [
-                        {"venue": v, "address": a, "fee_pips": f} for v, a, f in UNIV3_POOLS
-                    ],
-                    "univ4_state_view": UNIV4_STATE_VIEW,
-                    "univ4_pools": [
-                        {"venue": venue, "pool_id": pool_id} for venue, pool_id in UNIV4_POOLS
-                    ],
-                    "ekubo_core": EKUBO_CORE,
-                    "ekubo_pools": [
-                        {"venue": venue, "pool_id": pool_id, "fee_u64": str(fee_u64)}
-                        for venue, pool_id, fee_u64 in EKUBO_POOLS
-                    ],
-                    "use_rust_kernel": use_rust_kernel,
-                    "size_aware_pricing": size_aware_pricing,
-                    "enable_split_routing": enable_split_routing,
-                    "read_adjacent_ticks": read_adjacent_ticks,
-                    "adjacent_tick_steps": adjacent_tick_steps,
-                    "probe_size_reth_wei": str(probe_size_reth_wei),
-                    "split_extra_leg_gas": shadow_config.split_extra_leg_gas,
-                    "rust_split_mode": shadow_config.rust_split_mode,
-                    "rust_split_mode_requested": rust_split_mode,
-                    "bitmap_refresh_blocks": shadow_config.bitmap_refresh_blocks,
-                    "bitmap_words_per_venue": shadow_config.bitmap_words_per_venue,
-                    "bitmap_max_ticks_per_venue": shadow_config.bitmap_max_ticks_per_venue,
-                    "bitmap_ekubo_steps": shadow_config.bitmap_ekubo_steps,
-                    **(
-                        {"rust_kernel_lib_path": str(active_rust_bridge.lib_path)}
-                        if isinstance(active_rust_bridge, FastpathBridge)
-                        else {}
-                    ),
-                    **(
-                        {"rust_split_lib_path": str(active_split_bridge.lib_path)}
-                        if isinstance(active_split_bridge, FastpathBridge)
-                        else {}
-                    ),
-                    **(
-                        {"rust_bitmap_lib_path": str(active_bitmap_bridge.lib_path)}
-                        if isinstance(active_bitmap_bridge, FastpathBridge)
-                        else {}
-                    ),
-                    "tokens_burned_topic0": TOKENS_BURNED_TOPIC0,
-                },
+                "config": report_config,
                 "model": {
                     "prior_wins_ppm": win_model.prior_wins_ppm,
                     "prior_strength": win_model.prior_strength,
@@ -1704,6 +1790,7 @@ def run_live_shadow(
                     "burns_used": win_model.burns_used,
                     "burns_missing_base_fee": win_model.burns_missing_base_fee,
                 },
+                "safety": journal.report(),
                 "summary": summary,
                 "blocks": block_records,
                 "evidence": rpc.evidence,
@@ -1712,8 +1799,24 @@ def run_live_shadow(
             }
         )
 
+    journal = ShadowJournal(
+        out_dir / JOURNAL_NAME if resume_safety is None else resume_safety,
+        resume=resume_safety is not None,
+        initial=start_ledger,
+        policy=risk_policy,
+        configuration=journal_configuration(
+            rpc_url,
+            panel.panel_sha256,
+            report_config,
+            shadow_config,
+            gas_profile,
+        ),
+    )
     client: httpx.Client | None = None
     try:
+        current_ledger = start_ledger = journal.book.ledger
+        last_block_number = journal.book.block
+        last_block_hash = journal.book.block_hash
         if http_post is None:
             client = httpx.Client(timeout=30.0, follow_redirects=False)
             poster = make_http_post(client)
@@ -1727,9 +1830,16 @@ def run_live_shadow(
             clock,
             effective_sleep,
             capture_burn_receipts=capture_burn_receipts,
+            capture_natural_swaps=capture_natural_swaps,
         )
 
+        rpc.stop_paths = (out_dir / STOP_FILE_NAME, journal.path.parent / STOP_FILE_NAME)
         try:
+            prior_status = journal.book.guard.status
+            if prior_status == "stopped" or rpc.stop_requested():
+                raise ShadowMonitorFault("safety", "StopRequested", "operator stop latched")
+            if prior_status == "locked":
+                raise ShadowMonitorFault("safety", "SafetyLocked", "journal integrity halt")
             chain_raw = rpc.call("chain_id", "eth_chainId", [])
             try:
                 chain_id = _qty(chain_raw, "eth_chainId")
@@ -1739,7 +1849,8 @@ def run_live_shadow(
                 raise ShadowMonitorFault("chain_id", "ChainIdMismatch", f"chain {chain_id}")
 
             while len(evaluations) < max_blocks:
-                if (out_dir / STOP_FILE_NAME).exists():
+                if rpc.stop_requested():
+                    journal.lock("operator_stop", stop=True)
                     stop_reason = "stop_file"
                     break
                 if rpc.remaining() < 1:
@@ -1769,6 +1880,10 @@ def run_live_shadow(
                 block_hash: str = header["block_hash"]
                 parent_hash: str = header["parent_hash"]
 
+                if block_number <= panel.to_block:
+                    raise ShadowMonitorFault(
+                        "poll_head", "MalformedResponse", "head overlaps model training window"
+                    )
                 if last_block_number is not None:
                     if block_number < last_block_number:
                         raise ShadowMonitorFault(
@@ -1777,8 +1892,13 @@ def run_live_shadow(
                             f"head regressed {block_number} < {last_block_number}",
                         )
                     if block_number == last_block_number:
-                        if block_hash != last_block_hash or (
-                            capture_burn_receipts and header != last_header
+                        if (
+                            block_hash != last_block_hash
+                            or (last_header is not None and header != last_header)
+                            or (
+                                last_header is None
+                                and header["timestamp"] != journal.book.timestamp
+                            )
                         ):
                             raise ShadowMonitorFault(
                                 "poll_head",
@@ -1787,7 +1907,14 @@ def run_live_shadow(
                                 if block_hash != last_block_hash
                                 else f"block {block_number} header changed",
                             )
-                        if poll_interval_s > 0:
+                        if slot_poll_offset_ms is not None:
+                            wait_for_poll(
+                                clock() + round(poll_interval_s * 1000),
+                                clock,
+                                effective_sleep,
+                                rpc.stop_requested,
+                            )
+                        elif poll_interval_s > 0:
                             effective_sleep(poll_interval_s)
                         continue
                     if capture_burn_receipts and block_number != last_block_number + 1:
@@ -1826,9 +1953,10 @@ def run_live_shadow(
                     if shadow_config.bitmap_enabled
                     else None
                 )
-                min_block_calls = (
-                    2 + BITMAP_REFRESH_RPC_CALLS if scheduled_bitmap_reason is not None else 2
-                )
+                log_calls = 1 + int(capture_natural_swaps)
+                min_block_calls = 1 + log_calls
+                if scheduled_bitmap_reason is not None:
+                    min_block_calls += BITMAP_REFRESH_RPC_CALLS
                 if rpc.remaining() < min_block_calls:
                     if capture_burn_receipts:
                         raise ShadowMonitorFault(
@@ -1839,8 +1967,7 @@ def run_live_shadow(
 
                 last_block_number = block_number
                 last_block_hash = block_hash
-                if capture_burn_receipts:
-                    last_header = header
+                last_header = header
 
                 pricing_block = (
                     block_number - 1
@@ -1869,11 +1996,10 @@ def run_live_shadow(
                     exact_tick_plan=piggyback_exact_plan,
                 )
                 stage_state = f"block_state:{block_number}"
-                block_tag = (
-                    {"blockHash": block_hash, "requireCanonical": True}
-                    if capture_direct_quotes
-                    else hex(pricing_block)
-                )
+                block_tag = {
+                    "blockHash": parent_hash if pricing_block < block_number else block_hash,
+                    "requireCanonical": True,
+                }
                 call_raw = rpc.call(
                     stage_state,
                     "eth_call",
@@ -1982,7 +2108,7 @@ def run_live_shadow(
                             raise ShadowMonitorFault(
                                 f"bitmap_words:{block_number}", "MalformedState", str(exc)
                             ) from exc
-                        needed_for_refresh = (1 if bitmap_plan.subcalls else 0) + 2
+                        needed_for_refresh = (1 if bitmap_plan.subcalls else 0) + 1 + log_calls
                         if rpc.remaining() < needed_for_refresh:
                             if capture_burn_receipts:
                                 raise ShadowMonitorFault(
@@ -1998,7 +2124,7 @@ def run_live_shadow(
                                 f"bitmap_words:{block_number}",
                                 bitmap_plan.subcalls,
                                 pricing_block,
-                                block_tag=block_tag if capture_direct_quotes else None,
+                                block_tag=block_tag,
                             )
                             block_bitmap_extra_rpc_calls += 1
                             discovery = extract_tick_bitmap_discovery(
@@ -2042,7 +2168,7 @@ def run_live_shadow(
                                 f"bitmap_ticks:{block_number}", "MalformedState", str(exc)
                             ) from exc
                         if exact_plan.subcalls:
-                            if rpc.remaining() < 2:
+                            if rpc.remaining() < 1 + log_calls:
                                 if capture_burn_receipts:
                                     raise ShadowMonitorFault(
                                         f"bitmap_ticks:{block_number}",
@@ -2056,7 +2182,7 @@ def run_live_shadow(
                                 f"bitmap_ticks:{block_number}",
                                 exact_plan.subcalls,
                                 pricing_block,
-                                block_tag=block_tag if capture_direct_quotes else None,
+                                block_tag=block_tag,
                             )
                             block_bitmap_extra_rpc_calls += 1
                         else:
@@ -2159,7 +2285,7 @@ def run_live_shadow(
                         {
                             **(
                                 {"blockHash": block_hash}
-                                if capture_burn_receipts
+                                if capture_burn_receipts or not capture_direct_quotes
                                 else {"fromBlock": hex(block_number), "toBlock": hex(block_number)}
                             ),
                             "address": RETH_TOKEN,
@@ -2186,9 +2312,14 @@ def run_live_shadow(
                     )
                 except MalformedResponse as exc:
                     raise ShadowMonitorFault(stage_logs, "MalformedResponse", str(exc)) from exc
+                burn_receipts: dict[str, dict[str, Any]] = {}
                 if capture_burn_receipts and logs_raw:
-                    _capture_burn_receipts(
+                    burn_receipts = _capture_burn_receipts(
                         rpc, header, cast(dict[str, Any], header_raw), logs_raw, now
+                    )
+                if capture_natural_swaps:
+                    _capture_natural_swaps(
+                        rpc, header, cast(dict[str, Any], header_raw), burn_receipts
                     )
 
                 observation = BlockObservation(
@@ -2205,6 +2336,21 @@ def run_live_shadow(
                     best_dex_venue=state["best_dex_venue"],
                     pricing_block_number=pricing_block,
                     pools=tuple(state["pools"]),
+                )
+                probe, probe_disagreement = evaluate_inventory_probe(
+                    observation,
+                    current_ledger,
+                    risk_policy,
+                    win_model,
+                    size=probe_size_reth_wei,
+                    panel_end=panel.to_block,
+                    gas_profile=gas_profile,
+                    minipool_count=minipool_count,
+                    eth_price_usd_micros=eth_price_usd_micros,
+                    bribe_model=bribe_model,
+                    bribe_quantile=checked_bribe_quantile,
+                    rust_bridge=active_rust_bridge,
+                    size_aware_pricing=size_aware_pricing,
                 )
                 evaluation = evaluate_live_block(
                     observation,
@@ -2242,32 +2388,78 @@ def run_live_shadow(
                     rust_bitmap_parity_diffs=block_rust_bitmap_parity_diffs,
                     rust_bitmap_latency_ns=block_rust_bitmap_latency_ns,
                 )
-                current_ledger = evaluation.ledger_after
+                evaluation, admission = journal.assess(
+                    observation,
+                    evaluation,
+                    parent_hash=parent_hash,
+                    probe=probe,
+                    probe_disagreement=probe_disagreement,
+                    observed_at=int(now().timestamp()),
+                    inventory_gas=gas_profile.inventory_gas,
+                    evidence_sha256=sha256_hex(
+                        canonical_json(rpc.evidence[header_evidence_id - 1 :])
+                    ),
+                    stop=rpc.stop_requested(),
+                )
+                current_ledger = journal.book.ledger
                 evaluations.append(evaluation)
                 record = evaluation.to_dict()
+                record["safety"] = admission
                 record["pools"] = [_pool_json(pool) for pool in state["pools"]]
                 if direct_capture is not None:
                     record["direct_quote_capture"] = direct_capture
                 block_records.append(record)
                 emit_line(
                     json.dumps(
-                        evaluation.compact_summary_dict(), sort_keys=True, separators=(",", ":")
+                        {
+                            **evaluation.compact_summary_dict(),
+                            "guard": journal.book.guard.to_dict(),
+                            "admitted": admission["admitted"],
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
                     )
                 )
+                if journal.book.guard.status == "locked":
+                    raise ShadowMonitorFault("safety", "SafetyLocked", "shadow integrity fault")
+                if journal.book.guard.status == "stopped" or rpc.stop_requested():
+                    journal.lock("operator_stop", stop=True)
+                    stop_reason = "stop_file"
+                    break
                 _write_report(out_dir, _assemble_report())
 
-                if len(evaluations) < max_blocks and poll_interval_s > 0:
-                    effective_sleep(poll_interval_s)
+                if len(evaluations) < max_blocks:
+                    if slot_poll_offset_ms is not None:
+                        deadline = header["timestamp"] * 1000 + SLOT_MS + slot_poll_offset_ms
+                        wait_for_poll(deadline, clock, effective_sleep, rpc.stop_requested)
+                    elif poll_interval_s > 0:
+                        effective_sleep(poll_interval_s)
             else:
                 stop_reason = "max_blocks_reached"
         except ShadowMonitorFault as exc:
+            failure = {
+                "ReorgDetected": "reorg_detected",
+                "StaleHead": "stale_or_conflicting_head",
+                "ChainIdMismatch": "invalid_chain",
+                "MalformedResponse": "invalid_observation",
+            }.get(exc.error_type, "observation_failure")
+            journal.lock(failure, stop=exc.error_type == "StopRequested")
             fault = exc.as_dict()
             stop_reason = f"fault:{exc.error_type}"
+
+        except FastpathCallError, FastpathUnavailableError, ArithmeticError, TypeError, ValueError:
+            # A malformed snapshot or failed model cannot leave an apparently active book.
+            journal.lock("invalid_observation")
+            fault = ShadowMonitorFault(
+                "safety", "InvalidObservation", "shadow observation failed validation"
+            ).as_dict()
+            stop_reason = "fault:InvalidObservation"
 
         report = _assemble_report()
         _write_report(out_dir, report)
         return report
     finally:
+        journal.close()
         if client is not None:
             client.close()
 
@@ -2297,11 +2489,23 @@ def _strict_int_range_arg(low: int, high: int) -> Callable[[str], int]:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("--panel", type=Path, required=True, help="retained panel.json path")
+    parser.add_argument(
+        "--resume-safety",
+        type=Path,
+        help="continue the original shadow-safety.sqlite3 for a separately bounded observation "
+        "window, preserving inventory, recovery and terminal stops. Does not resume RPC requests.",
+    )
     parser.add_argument("--out-dir", type=Path, required=True, help="new/empty output directory")
     parser.add_argument("--rpc-url", default=DEFAULT_RPC_URL)
     parser.add_argument("--max-blocks", type=int, default=15)
     parser.add_argument("--max-requests", type=int, default=60)
     parser.add_argument("--poll-interval-s", type=float, default=6.0)
+    parser.add_argument(
+        "--slot-poll-offset-ms",
+        type=int,
+        help="For natural swaps, poll at the next Ethereum slot plus 0..6000 ms. "
+        "After an unchanged head use --poll-interval-s. A failed request still terminates the run.",
+    )
     parser.add_argument("--min-interval-ms", type=int, default=200)
     parser.add_argument("--eth-price-usd", default="3000")
     parser.add_argument("--minipool-count", type=int, default=1)
@@ -2319,9 +2523,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--direct-quote-sizes-wei",
         type=parse_ladder_sizes,
-        metavar="standard|WEI,WEI,...",
+        metavar="standard|natural32|WEI,WEI,...",
         help=(
-            "with --capture-direct-quotes, predeclare 'standard' or 2 to 32 increasing "
+            "with --capture-direct-quotes, predeclare 'standard' (19), 'natural32' "
+            "(standard plus 13 fixed outputs), or 2 to 32 increasing "
             "rETH output amounts in integer wei. The probe is included (32 sizes total "
             "maximum). Retain the plan and per-block quotes before reading logs. "
             "Use short windows to keep the replay report within 64 MiB."
@@ -2355,6 +2560,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "with --capture-direct-quotes and --direct-quote-sizes-wei, require consecutive "
             "heads, query logs by block hash and reserve one additional RPC per distinct burn "
             "transaction on the same ledger. Stops on gaps, missing receipts or budget shortfall."
+        ),
+    )
+    parser.add_argument(
+        "--capture-natural-swaps",
+        action="store_true",
+        help=(
+            "requires --capture-burn-receipts and --direct-quote-mode multitick. "
+            "Reserve one extra manager log query per block and one receipt per distinct "
+            "target swap transaction not already captured by the burn query."
         ),
     )
     parser.add_argument(
@@ -2525,10 +2739,12 @@ def main(
         report = run_live_shadow(
             args.panel,
             args.out_dir,
+            resume_safety=args.resume_safety,
             rpc_url=args.rpc_url,
             max_blocks=args.max_blocks,
             max_requests=args.max_requests,
             poll_interval_s=args.poll_interval_s,
+            slot_poll_offset_ms=args.slot_poll_offset_ms,
             min_interval_ms=args.min_interval_ms,
             eth_price_usd=args.eth_price_usd,
             minipool_count=args.minipool_count,
@@ -2539,6 +2755,7 @@ def main(
             direct_quote_mode=args.direct_quote_mode,
             direct_quote_max_ticks_per_pool=args.direct_quote_max_ticks_per_pool,
             capture_burn_receipts=args.capture_burn_receipts,
+            capture_natural_swaps=args.capture_natural_swaps,
             use_lower_bound=not args.use_point_win_prob,
             bribe_traces_path=args.bribe_traces,
             bribe_quantile=args.bribe_quantile,
@@ -2564,6 +2781,7 @@ def main(
     except (
         FastpathUnavailableError,
         FastpathCallError,
+        sqlite3.Error,
         FileExistsError,
         FileNotFoundError,
         OSError,
@@ -2575,6 +2793,8 @@ def main(
     final: dict[str, Any] = {
         "report": str(args.out_dir / REPORT_NAME),
         "report_sha256": report["report_sha256"],
+        "safety_report": str(args.out_dir / SAFETY_NAME),
+        "guard_status": report["safety"]["status"],
         "blocks_observed": report["summary"]["blocks_observed"],
         "burns_observed": report["summary"]["burns_observed"],
         "requests_used": report["requests_used"],

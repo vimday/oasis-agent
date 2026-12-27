@@ -91,6 +91,7 @@ from oasis_agent.fastpath.inventory_regime import (
     RethBurnOpportunity,
     calibrated_reth_gas_profile,
 )
+from oasis_agent.fastpath.reth_recovery import InventoryProbe
 from oasis_agent.models.common import canonical_json, sha256_hex
 
 SHADOW_REPORT_SCHEMA: Final[str] = "oasis.reth-burn-live-shadow.v1"
@@ -759,6 +760,7 @@ class VirtualInventoryLedger:
     cumulative_rebalance_gas_spent_wei: int = 0
     unrebalanced_fill_count: int = 0
     last_rebal_timestamp_s: int = 0
+    peak_burn_gas_wei: int = 0
 
     def __post_init__(self) -> None:
         _check_strict_int(self.reth_balance_wei, "reth_balance_wei", non_negative=True)
@@ -812,6 +814,7 @@ class VirtualInventoryLedger:
             self.unrebalanced_fill_count, "unrebalanced_fill_count", non_negative=True
         )
         _check_strict_int(self.last_rebal_timestamp_s, "last_rebal_timestamp_s", non_negative=True)
+        _check_strict_int(self.peak_burn_gas_wei, "peak_burn_gas_wei", non_negative=True)
 
     @property
     def usable_reth_wei(self) -> int:
@@ -892,6 +895,7 @@ class VirtualInventoryLedger:
             cumulative_reth_burned_wei=self.cumulative_reth_burned_wei + burned,
             cumulative_eth_received_wei=self.cumulative_eth_received_wei + received,
             cumulative_gas_spent_wei=self.cumulative_gas_spent_wei + gas_cost,
+            peak_burn_gas_wei=max(self.peak_burn_gas_wei, gas_cost),
             cumulative_bribes_spent_wei=self.cumulative_bribes_spent_wei + bribe,
             unrebalanced_fill_count=self.unrebalanced_fill_count + 1,
         )
@@ -903,12 +907,14 @@ class VirtualInventoryLedger:
         rebalance_gas: int = DEFAULT_REBALANCE_GAS,
         *,
         timestamp_s: int | None = None,
+        next_burn_reserve_wei: int = 0,
+        fill_limit: int | None = None,
     ) -> VirtualInventoryLedger:
         """Convert available ETH back to virtual rETH during low-baseFee windows.
 
-        Triggers only when ``reth_balance_wei < rebalance_trigger_reth_wei`` and
+        Triggers on low rETH or a full unrebalanced fill window, provided
         ``base_fee_wei <= rebalance_base_fee_ceiling_wei``. Preserves ``min_dust_sentinel_wei``
-        ETH and pays ``rebalance_gas * base_fee_wei`` in gas. Uses floored rETH output and
+        plus the next burn reserve, and pays the current gas bill. Uses floored rETH output and
         ceiled ETH cost so the ledger never overstates acquired rETH or understates spend.
         """
         fee = _check_strict_int(base_fee_wei, "base_fee_wei", non_negative=True)
@@ -919,13 +925,21 @@ class VirtualInventoryLedger:
             checked_ts = _check_strict_int(timestamp_s, "timestamp_s", non_negative=True)
             new_ts = max(new_ts, checked_ts)
 
-        if self.reth_balance_wei >= self.rebalance_trigger_reth_wei:
+        due = fill_limit is not None and self.unrebalanced_fill_count >= _check_positive_int(
+            fill_limit, "fill_limit"
+        )
+        if not due and self.reth_balance_wei >= self.rebalance_trigger_reth_wei:
             return self
         if fee > self.rebalance_base_fee_ceiling_wei:
             return self
 
         gas_cost_wei = gas_units * fee
-        available_eth_wei = self.eth_balance_wei - self.min_dust_sentinel_wei - gas_cost_wei
+        reserve = _check_strict_int(
+            next_burn_reserve_wei, "next_burn_reserve_wei", non_negative=True
+        )
+        available_eth_wei = (
+            self.usable_eth_wei - gas_cost_wei - max(reserve, self.peak_burn_gas_wei)
+        )
         if available_eth_wei <= 0:
             return self
 
@@ -987,6 +1001,7 @@ class VirtualInventoryLedger:
             "cumulative_rebalance_gas_spent_wei": str(self.cumulative_rebalance_gas_spent_wei),
             "unrebalanced_fill_count": self.unrebalanced_fill_count,
             "last_rebal_timestamp_s": self.last_rebal_timestamp_s,
+            "peak_burn_gas_wei": str(self.peak_burn_gas_wei),
         }
 
 
@@ -1325,6 +1340,8 @@ class BlockShadowEvaluation:
     rebalance: VirtualRebalanceDelta
     ledger_before: VirtualInventoryLedger
     ledger_after: VirtualInventoryLedger
+    next_burn_reserve_wei: int = 0
+    inventory_gas_units: int = 0
     execution_eligible: bool = False
     release_permitted: bool = False
     rust_kernel_evaluated_count: int = 0
@@ -1643,6 +1660,8 @@ class BlockShadowEvaluation:
             "idle_collateral": (
                 None if self.idle_collateral is None else self.idle_collateral.to_dict()
             ),
+            "next_burn_reserve_wei": str(self.next_burn_reserve_wei),
+            "inventory_gas_units": self.inventory_gas_units,
             "rebalance": self.rebalance.to_dict(),
             "ledger_after": self.ledger_after.to_dict(),
             "rust_kernel_evaluated_count": self.rust_kernel_evaluated_count,
@@ -2073,12 +2092,17 @@ def _evaluate_idle_collateral(
     bribe_model: BribeModel | None = None,
     bribe_quantile: BribeQuantile | str = BribeQuantile.P50,
     rust_bridge: RethBurnKernelBridge | None = None,
+    probe_size: int | None = None,
 ) -> tuple[IdleCollateralEvaluation | None, RustKernelAudit | None]:
     if observation.reth_total_collateral_wei <= 0:
         return None, None
     burnable_reth_wei = (observation.reth_total_collateral_wei * WAD) // (
         observation.exchange_rate_wad
     )
+    if probe_size is not None:
+        if probe_size > burnable_reth_wei:
+            return None, None
+        burnable_reth_wei = probe_size
     if burnable_reth_wei <= 0:
         return (
             IdleCollateralEvaluation(
@@ -2190,6 +2214,93 @@ def _evaluate_idle_collateral(
         ),
         audit,
     )
+
+
+def evaluate_inventory_probe(
+    observation: BlockObservation,
+    ledger: VirtualInventoryLedger,
+    policy: InventoryRiskPolicy,
+    win_model: BurnWinModel,
+    *,
+    size: int,
+    panel_end: int,
+    gas_profile: GasProfile,
+    minipool_count: int,
+    eth_price_usd_micros: int,
+    size_aware_pricing: bool,
+    bribe_model: BribeModel | None,
+    bribe_quantile: BribeQuantile | str,
+    rust_bridge: RethBurnKernelBridge | None,
+) -> tuple[InventoryProbe, bool]:
+    """Test the configured lot against opening inventory, without reading the observed burns.
+
+    The second return value records kernel disagreement. A successful diagnostic never
+    contributes to balances. Charge a full inventory gas payment on a lost attempt.
+    """
+    _check_positive_int(size, "probe_size_reth_wei")
+    if (
+        not size_aware_pricing
+        or not observation.pools
+        or panel_end >= observation.block_number
+        or observation.pricing_block_number != observation.block_number - 1
+        or observation.best_dex_liquidity <= 0
+        or observation.best_dex_effective_cost_wad is None
+        or (bribe_model is not None and bribe_model.partial_dataset)
+    ):
+        return InventoryProbe(), False
+    mark = observation.exchange_rate_wad
+    gas = gas_profile.inventory_gas * observation.base_fee_wei
+    dust = max(ledger.min_dust_sentinel_wei, policy.min_dust_sentinel_wei)
+    if (
+        size * mark > observation.reth_total_collateral_wei * WAD
+        or size + dust > ledger.reth_balance_wei
+        or gas + dust > ledger.eth_balance_wei
+        or ledger.reth_balance_wei * mark > policy.max_inventory_eth_wei * WAD
+        or ledger.unrebalanced_fill_count >= policy.max_unrebalanced_fills
+    ):
+        return InventoryProbe("insufficient_capacity", size), False
+    sample, audit = _evaluate_idle_collateral(
+        observation,
+        ledger,
+        policy,
+        win_model,
+        gas_profile=gas_profile,
+        minipool_count=minipool_count,
+        eth_price_usd_micros=eth_price_usd_micros,
+        revert_cost_wei=gas,
+        use_lower_bound=True,
+        bribe_model=bribe_model,
+        bribe_quantile=bribe_quantile,
+        rust_bridge=rust_bridge,
+        probe_size=size,
+    )
+    if audit is not None and not audit.parity_ok:
+        return InventoryProbe(), True
+    if sample is None or sample.decision is None or sample.quoted_dex_effective_cost_wad is None:
+        return InventoryProbe("insufficient_capacity", size), False
+    decision = sample.decision
+    if (
+        decision.inventory_win_level in (WinLevel.PRIOR, WinLevel.NOT_EVALUATED)
+        or "regime_net_mismatch" in decision.reasons
+    ):
+        return InventoryProbe(), False
+    ev, net = decision.inventory_ev_wei, decision.inventory_net_wei
+    if ev <= 0 or net < policy.min_net_profit_wei:
+        return InventoryProbe("unprofitable", size, ev, net), False
+    if (
+        decision.mode is not ExecutionMode.LIGHT_INVENTORY
+        or decision.recommended_inventory_reth_wei != size
+        or decision.recommended_atomic_reth_wei
+        or decision.inventory_win_used_ppm != decision.inventory_lower_ppm
+        or sample.quoted_crosses_active_tick
+        or sample.quoted_all_venues_cross_tick
+    ):
+        return InventoryProbe(), False
+    replacement = (size * sample.quoted_dex_effective_cost_wad + WAD - 1) // WAD
+    after_cost = size * mark // WAD - replacement - gas - decision.recommended_bribe_wei
+    if after_cost < max(1, policy.min_net_profit_wei):
+        return InventoryProbe("unprofitable", size, ev, net), False
+    return InventoryProbe("verified", size, ev, net), False
 
 
 def _speedup_bps(python_ns: int | None, rust_ns: int | None) -> int | None:
@@ -4136,6 +4247,18 @@ def evaluate_live_block(
         )
 
     pre_rebal = current_ledger
+    # Price only the ETH that remains after funding the next inventory burn.
+    # Recheck the actual gas requirement at each subsequent observation.
+    # A low-fee replenishment must not strand the next burn at a previously paid fee.
+    next_burn_reserve = max(
+        current_ledger.peak_burn_gas_wei,
+        gp.inventory_gas
+        * max(
+            policy.target_rebal_base_fee_wei,
+            current_ledger.rebalance_base_fee_ceiling_wei,
+            observation.base_fee_wei,
+        ),
+    )
     rebal_cost: int | None = None
     if marginal_liquid and marginal_cost is not None:
         if size_aware_pricing and observation.pools:
@@ -4144,9 +4267,13 @@ def evaluate_live_block(
                 current_ledger.eth_balance_wei
                 - current_ledger.min_dust_sentinel_wei
                 - rebal_gas_cost
+                - next_burn_reserve
             )
             if (
-                current_ledger.reth_balance_wei < current_ledger.rebalance_trigger_reth_wei
+                (
+                    current_ledger.reth_balance_wei < current_ledger.rebalance_trigger_reth_wei
+                    or current_ledger.unrebalanced_fill_count >= policy.max_unrebalanced_fills
+                )
                 and observation.base_fee_wei <= current_ledger.rebalance_base_fee_ceiling_wei
                 and avail_eth > 0
             ):
@@ -4164,6 +4291,8 @@ def evaluate_live_block(
             rebal_cost,
             rebalance_gas=rebalance_gas,
             timestamp_s=observation.timestamp,
+            next_burn_reserve_wei=next_burn_reserve,
+            fill_limit=policy.max_unrebalanced_fills,
         )
     rebal_executed = current_ledger.virtual_rebalances_count > pre_rebal.virtual_rebalances_count
     rebalance = VirtualRebalanceDelta(
@@ -4201,6 +4330,8 @@ def evaluate_live_block(
         rebalance=rebalance,
         ledger_before=ledger,
         ledger_after=current_ledger,
+        next_burn_reserve_wei=next_burn_reserve,
+        inventory_gas_units=gp.inventory_gas,
         rust_kernel_evaluated_count=rust_eval_count,
         rust_parity_mismatches=rust_mismatch_count,
         rust_max_latency_us=rust_max_latency_us,
@@ -4247,6 +4378,36 @@ def evaluate_live_block(
         rust_bitmap_latency_ns=rust_bitmap_latency_ns,
         unified_rust_block_audit=unified_rust_block_audit,
     )
+
+
+def shadow_ledger_summary(
+    start_ledger: VirtualInventoryLedger, end_ledger: VirtualInventoryLedger, final_rate: int | None
+) -> dict[str, object]:
+    """Integer changes over this window, valued at its final exchange rate."""
+    nav_delta_vs_hodl: str | None = None
+    if final_rate is not None:
+        nav_delta_vs_hodl = str(
+            end_ledger.nav_eth_wei(final_rate) - start_ledger.nav_eth_wei(final_rate)
+        )
+
+    return {
+        "virtual_ledger_start": start_ledger.to_dict(),
+        "virtual_ledger_end": end_ledger.to_dict(),
+        "counterfactual_net_eth_delta_wei": str(
+            end_ledger.eth_balance_wei - start_ledger.eth_balance_wei
+        ),
+        "counterfactual_net_reth_delta_wei": str(
+            end_ledger.reth_balance_wei - start_ledger.reth_balance_wei
+        ),
+        "counterfactual_realized_virtual_profit_wei": str(
+            end_ledger.cumulative_realized_virtual_profit_wei
+            - start_ledger.cumulative_realized_virtual_profit_wei
+        ),
+        "counterfactual_nav_delta_vs_hodl_wei": nav_delta_vs_hodl,
+        "virtual_rebalances_count": (
+            end_ledger.virtual_rebalances_count - start_ledger.virtual_rebalances_count
+        ),
+    }
 
 
 def summarize_shadow_evaluations(
@@ -4444,13 +4605,6 @@ def summarize_shadow_evaluations(
         else None
     )
 
-    nav_delta_vs_hodl: str | None = None
-    if evaluations:
-        final_rate = evaluations[-1].exchange_rate_wad
-        nav_delta_vs_hodl = str(
-            end_ledger.nav_eth_wei(final_rate) - start_ledger.nav_eth_wei(final_rate)
-        )
-
     return {
         "blocks_observed": len(evaluations),
         "burns_observed": burns_observed,
@@ -4469,19 +4623,9 @@ def summarize_shadow_evaluations(
             "directional_small_burn_agreements": directional_small_agreed,
             "directional_small_burn_agreement_bps": directional_small_bps,
         },
-        "virtual_ledger_start": start_ledger.to_dict(),
-        "virtual_ledger_end": end_ledger.to_dict(),
-        "counterfactual_net_eth_delta_wei": str(
-            end_ledger.eth_balance_wei - start_ledger.eth_balance_wei
+        **shadow_ledger_summary(
+            start_ledger, end_ledger, evaluations[-1].exchange_rate_wad if evaluations else None
         ),
-        "counterfactual_net_reth_delta_wei": str(
-            end_ledger.reth_balance_wei - start_ledger.reth_balance_wei
-        ),
-        "counterfactual_realized_virtual_profit_wei": str(
-            end_ledger.cumulative_realized_virtual_profit_wei
-        ),
-        "counterfactual_nav_delta_vs_hodl_wei": nav_delta_vs_hodl,
-        "virtual_rebalances_count": end_ledger.virtual_rebalances_count,
         "rust_kernel_evaluated_count": rust_kernel_evaluated_count,
         "rust_parity_mismatches": rust_parity_mismatches,
         "rust_max_latency_us": rust_max_latency_us,

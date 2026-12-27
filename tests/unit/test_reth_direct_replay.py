@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from oasis_agent.fastpath.burn_competition import RETH_TOKEN
+from oasis_agent.fastpath.burn_competition import RETH_TOKEN, compute_panel_sha256
 from oasis_agent.fastpath.ekubo_math import (
     EKUBO_CORE,
     EKUBO_ETH_RETH_POOL_ID,
@@ -49,6 +49,21 @@ COST = (1166456434618705, 1164994122918846, 1164886368671262)
 ZERO = "0x" + "00" * 20
 FIRST = q.FROM_BLOCK + 100
 T0 = 1700000000
+
+
+def _training_panel(root: Path) -> Path:
+    """Keep synthetic training burns and receipts strictly before the forward fixture."""
+    panel = live._make_panel_dict(live._default_spec())
+    shift = panel["to_block"] - (FIRST - 1)
+    for key in ("from_block", "to_block", "head_block"):
+        panel[key] -= shift
+    for row in (*panel["burns"], *panel["receipts"]):
+        row["block_number"] -= shift
+    panel["retrieved_at"] = datetime.fromtimestamp(T0 - 12, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    panel["panel_sha256"] = compute_panel_sha256(panel)
+    path = root / "panel.json"
+    path.write_bytes(canonical_json(panel))
+    return path
 
 
 def _fixtures(
@@ -163,7 +178,7 @@ def _fixtures(
         return datetime.fromtimestamp(int(current["timestamp"], 16) + 1, tz=UTC)
 
     report = monitor.run_live_shadow(
-        live._write_panel(root),
+        _training_panel(root),
         out,
         max_blocks=len(headers) - (defect == "repeat"),
         rpc_url=live.RPC_URL,

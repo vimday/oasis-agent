@@ -5,6 +5,7 @@ between two valid levels and a post-hoc reprice are separate diagnostic cohorts.
 """
 
 import re
+from abc import ABC, abstractmethod
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -56,6 +57,7 @@ from oasis_agent.fastpath.reth_quote_ladder import (
     ladder_plan,
     parse_ladder_sizes,
 )
+from oasis_agent.fastpath.reth_recovery import SAFETY_V2
 from oasis_agent.fastpath.reth_shadow_monitor import (
     BITMAP_REFRESH_REASON_BRACKET_EXIT,
     BITMAP_REFRESH_REASON_STALE_CACHE,
@@ -72,7 +74,16 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
 from oasis_agent.models.common import canonical_json, sha256_hex
 from scripts import run_reth_burn_live_shadow as shadow
 from scripts.collect_reth_burn_panel import decode_tokens_burned_log
+from scripts.reth_forward_headers import HeaderAudit
 from scripts.reth_forward_receipts import ordered_forward_transactions
+from scripts.reth_natural_receipts import (
+    natural_filter,
+    scan_managers,
+    validate_block_receipt_ranges,
+    validate_natural_receipt,
+)
+from scripts.reth_route_activity import RouteActivity
+from scripts.reth_slot_poll import SLOT_MS
 
 THRESHOLD_BPS = 5
 SINGLE_TICK_PLAN_SCHEMA = "reth_direct_ladder_plan.v2"
@@ -107,6 +118,19 @@ def _file(path: Path, limit: int) -> bytes:
     return data
 
 
+def _decode_poll(raw: dict[str, Any], *, synchronous: bool) -> dict[str, Any]:
+    """Decode the same ordered header identity for every retained latest-head poll."""
+    header = shadow.decode_block_header(raw)
+    if synchronous:
+        ordered_forward_transactions(headers={header["block_number"]: raw}, logs=[])
+    if not isinstance(raw.get("transactions"), list):
+        raise ValueError("missing transaction positions")
+    txs = tuple(shadow._hash32(tx, "header transaction") for tx in raw["transactions"])
+    header["transactions"] = txs
+    header["transactions_sha256"] = sha256_hex(canonical_json(txs))
+    return header
+
+
 @dataclass(frozen=True)
 class Frame:
     number: int
@@ -127,6 +151,39 @@ class Frame:
     header_id: int = 0
     tick_id: int = 0
     logs_id: int = 0
+    cached_bitmap: bool = False
+    transactions_sha256: str | None = None
+    collateral_wei: int | None = None
+    exchange_rate_wad: int | None = None
+
+    def check_repeat(self, header: Mapping[str, Any]) -> None:
+        if (
+            header["block_number"] != self.number
+            or header["block_hash"] != self.block_hash
+            or header["timestamp"] != self.timestamp
+            or header["parent_hash"] != self.parent_hash
+            or header["base_fee_wei"] != self.base_fee
+            or header["transactions_sha256"] != self.transactions_sha256
+        ):
+            raise ValueError("regressed or conflicting shadow poll")
+
+    def check_slot_time(self, timestamp: int, *, same_height: bool = False) -> None:
+        """A competing head may share a slot. A child must advance by whole slots."""
+        elapsed_ms = (timestamp - self.timestamp) * 1000
+        if elapsed_ms < (0 if same_height else SLOT_MS) or elapsed_ms % SLOT_MS:
+            raise ValueError("inconsistent Ethereum slot timestamps")
+
+    def depth_verified(
+        self, pool_id: str, amount: int, eth_in_wei: str, single: Mapping[str, Any] | None = None
+    ) -> bool:
+        """A cached v4 bitmap can omit new positions even before its first known tick."""
+        if not self.cached_bitmap or pool_id == EKUBO_ETH_RETH_POOL_ID:
+            return True
+        if single is None:
+            single = next(
+                q for q in direct_quotes_for_size(self.pools, amount) if q["pool_id"] == pool_id
+            )
+        return bool(single["status"] == "quoted" and single["eth_in_wei"] == eth_in_wei)
 
     def __post_init__(self) -> None:
         if self.header_id == 0:
@@ -145,12 +202,28 @@ class SynchronousReceipts:
     logs: list[dict[str, Any]] = field(default_factory=list)
     receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
     evidence_ids: dict[str, int] = field(default_factory=dict)
+    natural_events: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    natural_log_ids: dict[int, int] = field(default_factory=dict)
+    manager_counts: Counter[str] = field(default_factory=Counter)
+    related_routes: RouteActivity = field(default_factory=RouteActivity)
 
 
-class _Evidence:
-    """Consume every exchange in the exact order of the capture loop."""
+class _CaptureReader(ABC):
+    """Verify retained bytes and complete frames, without deciding quote acceptance."""
 
-    def __init__(self, path: Path, expected_plan_sha256: str | None) -> None:
+    head_conflict: dict[str, Any] | None = None
+
+    @abstractmethod
+    def _expected_frames(self, report: dict[str, Any]) -> int:
+        """Validate the session terminator before any capture data can be consumed."""
+
+    def _finish_polls(self, last: Frame, polls: int) -> int:
+        return polls
+
+    def __init__(
+        self, path: Path, expected_plan_sha256: str | None, *, verify_headers: bool = False
+    ) -> None:
+        self.header_audit = HeaderAudit() if verify_headers else None
         self.root = path.parent
         if self.root.is_symlink() or (self.root / "rpc").is_symlink():
             raise ValueError("symlinked shadow directory")
@@ -162,8 +235,6 @@ class _Evidence:
             report.get("execution_eligible") is not False
             or report.get("release_permitted") is not False
             or _int(report.get("chain_id"), "chain") != 1
-            or report.get("fault", True) is not None
-            or report.get("stop_reason") != "max_blocks_reached"
             or build_shadow_report(report) != report
         ):
             raise ValueError("unsealed, incomplete or unsafe shadow session")
@@ -184,6 +255,8 @@ class _Evidence:
             or report["request_cap"] != _int(self.config["max_requests"], "max requests")
         ):
             raise ValueError("shadow evidence or capture configuration mismatch")
+        self.expected_frames = self._expected_frames(report)
+        self.requires_journal = report.get("safety", {}).get("schema") == SAFETY_V2
         self.index = 0
         self.multitick = False
         self.max_ticks_per_pool = 0
@@ -192,6 +265,12 @@ class _Evidence:
         )
         self.plan = self._plan(expected_plan_sha256)
         self.plan_pinned = expected_plan_sha256 is not None
+        self.natural = self.config.get("capture_natural_swaps", False)
+        if type(self.natural) is not bool or (
+            self.natural
+            and (not self.multitick or self.config.get("capture_burn_receipts") is not True)
+        ):
+            raise ValueError("invalid natural swap capture mode")
         if self.multitick:
             if not (self.config["read_adjacent_ticks"] or self.bitmap_refresh_blocks > 0):
                 raise ValueError("multitick shadow capture requires tick discovery")
@@ -365,7 +444,7 @@ class _Evidence:
             raise ValueError("quote ladder disagrees with plan or raw pool state")
         return expected
 
-    def take(self, method: str, params: list[Any]) -> Any:
+    def _exchange(self, method: str, params: list[Any], status: int) -> bytes:
         if self.index >= len(self.entries):
             raise ValueError("truncated shadow evidence")
         entry = self.entries[self.index]
@@ -374,7 +453,7 @@ class _Evidence:
             not isinstance(entry, dict)
             or _int(entry["id"], "evidence id") != self.index
             or entry["method"] != method
-            or _int(entry["status_code"], "HTTP status") != 200
+            or _int(entry["status_code"], "HTTP status") != status
         ):
             raise ValueError("unexpected shadow evidence order or status")
         raw = []
@@ -389,7 +468,11 @@ class _Evidence:
         expected = {"jsonrpc": "2.0", "id": self.index, "method": method, "params": params}
         if raw[0] != canonical_json(expected):
             raise ValueError(f"unexpected retained {method} request")
-        result = shadow.strict_json_loads(raw[1])
+        return raw[1]
+
+    def _take_result(self, method: str, params: list[Any]) -> Any:
+        """Verify one retained JSON-RPC exchange before assigning it to a header stream."""
+        result = shadow.strict_json_loads(self._exchange(method, params, 200))
         if (
             not isinstance(result, dict)
             or result.get("jsonrpc") != "2.0"
@@ -400,14 +483,70 @@ class _Evidence:
             raise ValueError("invalid retained shadow response")
         return result["result"]
 
+    def take(self, method: str, params: list[Any]) -> Any:
+        value = self._take_result(method, params)
+        if self.header_audit is not None:
+            if method == "eth_getBlockByNumber":
+                self.header_audit.header(value)
+            elif method == "eth_getLogs":
+                self.header_audit.logs(value)
+            elif method == "eth_getTransactionReceipt":
+                if not isinstance(value, dict):
+                    raise ValueError("missing receipt for header verification")
+                self.header_audit.logs(value.get("logs"))
+        return value
+
     def digest_pair(self, ident: int) -> dict[str, str]:
         return {key: self.entries[ident - 1][key] for key in ("request_sha256", "response_sha256")}
+
+    def _take_natural(
+        self, number: int, block_hash: str, burns: Mapping[str, None], raw: SynchronousReceipts
+    ) -> None:
+        """Replay the two queries in capture order, keeping non-burn receipts out of the panel."""
+        header = raw.headers[number]
+        logs = self.take("eth_getLogs", [natural_filter(block_hash)])
+        logs_id = raw.natural_log_ids[number] = self.index
+        events: list[dict[str, Any]] = []
+        raw.natural_events[number] = events
+        block_receipts = {tx: raw.receipts[tx] for tx in burns}
+        transactions, counts = scan_managers(header, logs, burn_receipts=block_receipts)
+        if "slot_poll" in self.config:
+            raw.related_routes.observe(header, logs)
+        raw.manager_counts.update(counts)
+        for tx in transactions:
+            reused = tx in burns
+            if reused:
+                receipt, ident = raw.receipts[tx], raw.evidence_ids[tx]
+            else:
+                receipt = self.take("eth_getTransactionReceipt", [tx])
+                ident = self.index
+            rows = validate_natural_receipt(header, logs, tx, receipt)
+            if not rows or any(row["burn_in_receipt"] is not reused for row in rows):
+                raise ValueError("swap receipt disagrees with burn query")
+            block_receipts[tx] = receipt
+            events.extend(
+                {
+                    **row,
+                    "shadow_report_sha256": self.report["report_sha256"],
+                    "manager_logs_evidence_id": logs_id,
+                    "manager_logs": self.digest_pair(logs_id),
+                    "receipt_reused": reused,
+                    "receipt_evidence_id": ident,
+                    "receipt_request_sha256": self.digest_pair(ident)["request_sha256"],
+                    "receipt_response_sha256": self.digest_pair(ident)["response_sha256"],
+                }
+                for row in rows
+            )
+        validate_block_receipt_ranges(block_receipts)
+        if len(events) != counts["target_swaps"]:
+            raise ValueError("missing receipt for a target swap")
 
     def frames(
         self,
         panel_headers: Mapping[int, Mapping[str, Any]],
         *,
         synchronous: SynchronousReceipts | None = None,
+        preceding: Frame | None = None,
     ) -> Iterator[Frame]:
         if self.config.get("capture_burn_receipts", False) is not (synchronous is not None):
             raise ValueError("receipt capture mode mismatch, use the matching offline replay")
@@ -416,11 +555,7 @@ class _Evidence:
         if self.take("eth_chainId", []) != "0x1":
             raise ValueError("shadow chain mismatch")
         blocks = self.report["blocks"]
-        if (
-            not isinstance(blocks, list)
-            or not blocks
-            or len(blocks) != _int(self.config["max_blocks"], "block count", 10_000)
-        ):
+        if not isinstance(blocks, list) or not blocks or len(blocks) != self.expected_frames:
             raise ValueError("incomplete shadow blocks")
         size = self.probe
         frame_names: set[str] = set()
@@ -433,41 +568,36 @@ class _Evidence:
         polls = 0
         seen_hashes: set[str] = set()
         seen_txs: set[str] = set()
-        previous_txs: tuple[str, ...] = ()
         for block_idx, block in enumerate(blocks):
             if not isinstance(block, dict) or not isinstance(
                 block.get("direct_quote_capture"), dict
             ):
                 raise ValueError("missing direct capture")
             capture = block["direct_quote_capture"]
+            # A resumed monitor can repoll the last verified head before the next
+            # one arrives. Keep these RPCs in the current window's evidence count.
+            poll_reference = prior if prior is not None else preceding
+            repeated = False
             while True:
                 raw = self.take("eth_getBlockByNumber", ["latest", False])
                 polls += 1
-                header = shadow.decode_block_header(raw)
+                header = _decode_poll(raw, synchronous=synchronous is not None)
                 number, block_hash = header["block_number"], header["block_hash"]
-                if synchronous is not None:
-                    ordered_forward_transactions(headers={number: raw}, logs=[])
-                if not isinstance(raw.get("transactions"), list):
-                    raise ValueError("missing transaction positions")
-                txs = tuple(shadow._hash32(tx, "header transaction") for tx in raw["transactions"])
-                if prior is None or number > prior.number:
+                if poll_reference is None or number > poll_reference.number:
                     break
-                if (
-                    number,
-                    block_hash,
-                    header["timestamp"],
-                    header["parent_hash"],
-                    header["base_fee_wei"],
-                    txs,
-                ) != (
-                    prior.number,
-                    prior.block_hash,
-                    prior.timestamp,
-                    prior.parent_hash,
-                    prior.base_fee,
-                    previous_txs,
-                ):
-                    raise ValueError("regressed or conflicting shadow poll")
+                poll_reference.check_repeat(header)
+                repeated = True
+            txs = header["transactions"]
+            if (
+                "slot_poll" in self.config
+                and poll_reference is not None
+                and number == poll_reference.number + 1
+            ):
+                poll_reference.check_slot_time(header["timestamp"])
+            if prior is None and preceding is not None and repeated:
+                if number != preceding.number + 1:
+                    raise ValueError("nonconsecutive first head after repeated shadow poll")
+                prior = preceding
             if (
                 block_hash in seen_hashes
                 or header["parent_hash"] == block_hash
@@ -490,7 +620,6 @@ class _Evidence:
             if len(set(txs)) != len(txs) or not seen_txs.isdisjoint(txs):
                 raise ValueError("duplicate shadow transaction")
             seen_txs.update(txs)
-            previous_txs = txs
             seen_hashes.add(block_hash)
             retained = panel_headers.get(number)
             if retained is not None and any(
@@ -546,6 +675,11 @@ class _Evidence:
                 probe_size_reth_wei=size,
             )
             pools = state["pools"]
+            if self.requires_journal and any(
+                block.get(key) != str(state[key])
+                for key in ("reth_total_collateral_wei", "exchange_rate_wad")
+            ):
+                raise ValueError("shadow collateral or exchange rate disagrees with raw state")
             if canonical_json(block["pools"]) != canonical_json(
                 [shadow._pool_json(pool) for pool in pools]
             ):
@@ -553,6 +687,7 @@ class _Evidence:
             anchors.update(extract_anchor_ticks_from_pools(pools))
 
             rebuilt_ticks_by_pool: dict[str, tuple[dict[str, Any], ...]] | None = None
+            cached_bitmap = False
             if self.bitmap_refresh_blocks > 0:
                 live_pools = {pool["venue"]: pool for pool in pools}
                 ekubo_pool = live_pools.get(EKUBO_ETH_RETH_VENUE)
@@ -618,6 +753,7 @@ class _Evidence:
                     if piggyback_decode is None:
                         raise ValueError("missing piggybacked bitmap tick decode")
                     bitmap_cache.observe_cache_hit(piggyback_decode)
+                    cached_bitmap = True
                     final_exact_decode = piggyback_decode
                 if live_ekubo_tick is not None:
                     last_ekubo_tick = live_ekubo_tick
@@ -711,6 +847,8 @@ class _Evidence:
                         raise ValueError("missing or repeated synchronous receipt")
                     synchronous.receipts[tx] = receipt
                     synchronous.evidence_ids[tx] = self.index
+                if self.natural:
+                    self._take_natural(number, block_hash, tx_order, synchronous)
             prior = Frame(
                 number,
                 block_hash,
@@ -730,14 +868,33 @@ class _Evidence:
                 header_id=header_id,
                 tick_id=tick_id,
                 logs_id=logs_id,
+                cached_bitmap=cached_bitmap,
+                transactions_sha256=header["transactions_sha256"],
+                collateral_wei=state["reth_total_collateral_wei"],
+                exchange_rate_wad=state["exchange_rate_wad"],
             )
             yield prior
         if self.plan is not None:
             for path in (self.root / shadow.DIRECT_QUOTES_DIR).iterdir():
                 if path.name not in frame_names:
                     raise ValueError("unaccounted quote frame")
+        if prior is None:
+            raise ValueError("missing last complete frame")
+        polls = self._finish_polls(prior, polls)
         if self.index != len(self.entries) or _int(self.report["polls_made"], "polls") != polls:
             raise ValueError("unaccounted shadow calls")
+
+
+class _Evidence(_CaptureReader):
+    """Only an entirely successful, full-length session can reach the quote gates."""
+
+    def _expected_frames(self, report: dict[str, Any]) -> int:
+        if (
+            report.get("fault", True) is not None
+            or report.get("stop_reason") != "max_blocks_reached"
+        ):
+            raise ValueError("unsealed, incomplete or unsafe shadow session")
+        return _int(report["config"]["max_blocks"], "block count", 10_000)
 
 
 def _verify_burn_set(frame: Frame, burns: Sequence[BurnRecord]) -> None:
@@ -1023,6 +1180,8 @@ def _match_row(
     row["depth_status"] = quote["status"]
     if quote["status"] != "quoted":
         return {**row, "status": "unpriced"}, None
+    if not prior.depth_verified(pid, b.reth_wei, quote["eth_in_wei"]):
+        return {**row, "status": "bitmap_not_revalidated", "counts_toward_threshold": False}, None
     quoted = int(quote["eth_in_wei"])
     error = Fraction(abs(quoted - paid) * 10_000, paid)
     return {
