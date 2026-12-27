@@ -23,6 +23,16 @@ STANDARD_SIZES_WEI: Final[tuple[int, ...]] = (
     *(m * 10**e for e in range(14, 20) for m in (1, 2, 5)),
     10**20,
 )
+# Preserve every standard output for a paired comparison on the same future flow.
+# The additions are round rETH quantities in the five occupied historical gaps.
+NATURAL_SIZES_WEI: Final[tuple[int, ...]] = tuple(
+    sorted(
+        (
+            *STANDARD_SIZES_WEI,
+            *(n * 10**15 for n in (6, 7, 8, 9, 12, 14, 16, 18, 30, 40, 60, 80, 750)),
+        )
+    )
+)
 _POOLS: Final = dict(
     sorted((pid, venue) for venue, _, _, pid, _ in CANONICAL_RETH_VENUES if pid is not None)
 )
@@ -54,11 +64,13 @@ def _checked(sizes: tuple[int, ...]) -> tuple[int, ...]:
 
 
 def parse_ladder_sizes(text: str) -> tuple[int, ...]:
-    """Parse the named standard or a strict, bounded sequence of rETH wei."""
+    """Parse a named ladder or a strict, bounded sequence of rETH wei."""
     if type(text) is not str or len(text) > 32 * 40 - 1:
         raise ValueError("invalid ladder sizes")
     if text == "standard":
         return STANDARD_SIZES_WEI
+    if text == "natural32":
+        return NATURAL_SIZES_WEI
     return _checked(tuple(_decimal(n) for n in text.split(",")))
 
 

@@ -39,6 +39,7 @@ _POOLS: Final = tuple(
     )
 )
 _LP_FEES: Final = {UNIV4_C1ACF514_POOL_ID: 20_500, UNIV4_E8CD99D0_POOL_ID: 500}
+_SPACING: Final = {pid: spacing for pid, _, _, _, spacing in _POOLS}
 
 
 class _Unavailable(Exception):
@@ -56,6 +57,19 @@ def _ceil_div(n: int, d: int) -> int:
     return -(-n // d)
 
 
+def _v4_price_matches_tick(
+    price: int, tick: int, spacing: int, *, require_left_boundary: bool = False
+) -> bool:
+    # v4-core 1.0.2 Pool.swap records tickNext - 1 on a zeroForOne crossing.
+    # TickBitmap returns a spacing multiple, and the pool already applied its delta.
+    if not UNISWAP_MIN_TICK <= tick < UNISWAP_MAX_TICK:
+        return False
+    upper = sqrt_price_at_tick(tick + 1)
+    if price == upper:
+        return tick + 1 < UNISWAP_MAX_TICK and (tick + 1) % spacing == 0
+    return not require_left_boundary and sqrt_price_at_tick(tick) <= price < upper
+
+
 def _v4_input(pool: Mapping[str, Any], spacing: int, liquidity: int, out: int) -> int:
     lp = _LP_FEES[pool["pool_id"]]
     _integer(pool, "fee_pips", lp, lp)
@@ -68,7 +82,7 @@ def _v4_input(pool: Mapping[str, Any], spacing: int, liquidity: int, out: int) -
 
     price = _integer(pool, "sqrt_price_x96", 1, (1 << 160) - 1)
     tick = _integer(pool, "tick", UNISWAP_MIN_TICK, UNISWAP_MAX_TICK - 1)
-    if not sqrt_price_at_tick(tick) <= price < sqrt_price_at_tick(tick + 1):
+    if not _v4_price_matches_tick(price, tick, spacing):
         raise _Unavailable("tick_price_mismatch")
     lower = tick // spacing * spacing
     if lower < UNISWAP_MIN_TICK:
@@ -168,9 +182,11 @@ def valid_direct_swap_state(pool_id: str, swap: Mapping[str, Any], log_data: byt
         and type(swap.get("fee_pips")) is int
         and swap["fee_pips"] == fee
         and lp <= fee <= maximum
-        and 0 < liquidity < 1 << 128
-        and UNISWAP_MIN_TICK <= tick < UNISWAP_MAX_TICK
-        and sqrt_price_at_tick(tick) <= price <= sqrt_price_at_tick(tick + 1)
+        and liquidity < 1 << 128
+        # A positive fill may exhaust the last active range on its final step.
+        and _v4_price_matches_tick(
+            price, tick, _SPACING[pool_id], require_left_boundary=liquidity == 0
+        )
     )
 
 

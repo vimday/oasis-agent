@@ -51,6 +51,7 @@ from oasis_agent.fastpath.ekubo_math import (
     UINT128_MAX,
     ekubo_to_fixed_x128,
 )
+from oasis_agent.fastpath.reth_direct_quotes import _v4_price_matches_tick
 from oasis_agent.fastpath.reth_quote_ladder import STANDARD_SIZES_WEI
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.uniswap_v4.liquidity_math import amount0_delta, amount1_delta, sqrt_price_at_tick
@@ -271,7 +272,7 @@ def _validate_pool_state(pool_state: object) -> _ValidatedPool:
     _pool_int(pool_state, "swap_fee_pips", swap_fee, swap_fee)
     price = _pool_int(pool_state, "sqrt_price_x96", 1, (1 << 160) - 1)
     tick = _pool_int(pool_state, "tick", UNISWAP_MIN_TICK, UNISWAP_MAX_TICK - 1)
-    if not sqrt_price_at_tick(tick) <= price < sqrt_price_at_tick(tick + 1):
+    if not _v4_price_matches_tick(price, tick, spacing):
         raise _Unavailable("tick_price_mismatch")
     return _ValidatedPool(
         pool_id=pool_id,
@@ -819,11 +820,7 @@ def _parse_frozen_segments(
             else:
                 if sqrt_end != sqrt_price_at_tick(tick_lower):
                     raise ValueError("v4 segment 0 end price mismatch")
-                if (
-                    not sqrt_price_at_tick(tick_upper)
-                    <= sqrt_start
-                    < sqrt_price_at_tick(tick_upper + 1)
-                ):
+                if not _v4_price_matches_tick(sqrt_start, tick_upper, spacing):
                     raise ValueError("v4 segment 0 start price inconsistent with tick_upper")
         else:
             if tick_upper != prev_lower or tick_lower >= tick_upper:
