@@ -33,7 +33,6 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
-from urllib.parse import urlsplit
 
 import httpx
 from eth_abi.abi import decode as abi_decode
@@ -41,6 +40,7 @@ from eth_abi.abi import encode as abi_encode
 from eth_abi.exceptions import DecodingError
 from eth_hash.auto import keccak
 
+from oasis_agent.fastpath import reth_burn_sampling
 from oasis_agent.fastpath.burn_competition import (
     BASE_FEE_BAND_LABELS,
     BPS_SCALE,
@@ -58,7 +58,11 @@ from oasis_agent.fastpath.burn_competition import (
     nearest_rank,
 )
 from oasis_agent.models.common import canonical_json, sha256_hex
+from oasis_agent.rpc import reth_public
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
+
+_spread = reth_burn_sampling._spread
+select_blocks = reth_burn_sampling.select_blocks
 
 SCHEMA = "oasis.reth-burn-profit.v1"
 RESUME_SCHEMA = "oasis.reth-burn-profit-resume.v1"
@@ -80,8 +84,6 @@ PROFIT_NAME = "profit.json"
 ALLOWED_METHODS = frozenset({"eth_chainId", "eth_call"})
 COST_BASIS_BUY = "spot_upper_bound"
 COST_BASIS_INVENTORY = "spot_upper_bound_replacement_opportunity_cost"
-
-HttpPost = Callable[[str, bytes], tuple[int, bytes]]
 
 
 def _selector(signature: str) -> bytes:
@@ -160,25 +162,6 @@ def _strict_json(raw: bytes) -> object:
         raise MalformedResponse(f"invalid JSON: {type(exc).__name__}") from exc
 
 
-def validate_rpc_url(url: str) -> str:
-    """Accept only a plain https URL without credentials, query, or fragment."""
-    if not isinstance(url, str) or not url or any(ch.isspace() or ord(ch) < 32 for ch in url):
-        raise ValueError("RPC URL must be a non-empty string without whitespace")
-    parts = urlsplit(url)
-    if parts.scheme != "https":
-        raise ValueError("RPC URL must use https")
-    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
-        raise ValueError("RPC URL must not contain userinfo")
-    if parts.query or "?" in url:
-        raise ValueError("RPC URL must not contain a query")
-    if parts.fragment or "#" in url:
-        raise ValueError("RPC URL must not contain a fragment")
-    if not parts.hostname:
-        raise ValueError("RPC URL must contain a host")
-    _ = parts.port  # raises ValueError on an invalid port
-    return url
-
-
 # --------------------------------------------------------------------------- price math
 
 
@@ -216,47 +199,6 @@ def select_best_pool(pools: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | 
         if best is None or pool["effective_cost_wad"] < best["effective_cost_wad"]:
             best = pool
     return best
-
-
-# --------------------------------------------------------------------------- block selection
-
-
-def _spread(items: Sequence[int], k: int) -> list[int]:
-    n = len(items)
-    if k <= 0 or n == 0:
-        return []
-    if k >= n:
-        return list(items)
-    if k == 1:
-        return [items[(n - 1) // 2]]
-    return [items[i * (n - 1) // (k - 1)] for i in range(k)]
-
-
-def select_blocks(panel: BurnPanel, max_blocks: int) -> list[int]:
-    """Deterministic stratified sample of unique burn blocks, ascending.
-
-    All blocks holding a sampled receipt come first (evenly spread if they alone exceed the cap);
-    the remaining quota is split evenly between tracked-burner blocks and all other burn blocks,
-    each spread evenly by block number, with any shortfall in one stratum refilled by the other.
-    """
-    if type(max_blocks) is not int or max_blocks < 0:
-        raise ValueError("max_blocks must be a non-negative integer")
-    receipt_txs = {receipt.tx_hash for receipt in panel.receipts}
-    all_blocks = {burn.block_number for burn in panel.burns}
-    receipt_blocks = sorted({b.block_number for b in panel.burns if b.tx_hash in receipt_txs})
-    if len(receipt_blocks) >= max_blocks:
-        return sorted(_spread(receipt_blocks, max_blocks))
-    chosen = set(receipt_blocks)
-    remaining = max_blocks - len(chosen)
-    tracked_all = {b.block_number for b in panel.burns if b.burner == panel.tracked_burner}
-    tracked = sorted(tracked_all - chosen)
-    rest = sorted(all_blocks - tracked_all - chosen)
-    k_tracked = min(len(tracked), (remaining + 1) // 2)
-    k_rest = min(len(rest), remaining - k_tracked)
-    k_tracked = min(len(tracked), remaining - k_rest)
-    chosen.update(_spread(tracked, k_tracked))
-    chosen.update(_spread(rest, k_rest))
-    return sorted(chosen)
 
 
 # --------------------------------------------------------------------------- multicall codec
@@ -549,24 +491,13 @@ def build_profit(fields: Mapping[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------- transport
 
 
+HttpPost = reth_public.HttpPost
+validate_rpc_url = reth_public.validate_rpc_url
+
+
 def make_http_post(timeout_s: float = 30.0) -> HttpPost:
-    """Return a bounded https poster: no redirects, capped response size."""
     client = httpx.Client(timeout=timeout_s, follow_redirects=False)
-
-    def http_post(url: str, body: bytes) -> tuple[int, bytes]:
-        with client.stream(
-            "POST", url, content=body, headers={"Content-Type": "application/json"}
-        ) as reply:
-            chunks: list[bytes] = []
-            size = 0
-            for chunk in reply.iter_bytes():
-                size += len(chunk)
-                if size > MAX_RESPONSE_BYTES:
-                    raise MalformedResponse("response exceeds size cap")
-                chunks.append(chunk)
-            return reply.status_code, b"".join(chunks)
-
-    return http_post
+    return reth_public.bounded_post(client, MAX_RESPONSE_BYTES, MalformedResponse)
 
 
 class _Rpc:

@@ -41,7 +41,6 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
-from urllib.parse import urlsplit
 
 import httpx
 from eth_abi.abi import decode as abi_decode
@@ -49,6 +48,7 @@ from eth_abi.abi import encode as abi_encode
 from eth_abi.exceptions import DecodingError
 from eth_hash.auto import keccak
 
+from oasis_agent.fastpath import reth_burn_sampling
 from oasis_agent.fastpath.burn_competition import (
     BASE_FEE_BAND_LABELS,
     BPS_SCALE,
@@ -68,9 +68,10 @@ from oasis_agent.fastpath.burn_competition import (
     load_burn_panel,
     nearest_rank,
 )
-from oasis_agent.fastpath.cl_tick_probe import UNIV4_C1ACF514_POOL_ID, UNIV4_E8CD99D0_POOL_ID
+from oasis_agent.fastpath.cl_tick_probe import UNIV4_C1ACF514_POOL_ID
 from oasis_agent.fastpath.ekubo_math import EKUBO_CORE, EKUBO_ETH_RETH_POOL_ID
 from oasis_agent.models.common import canonical_json, sha256_hex
+from oasis_agent.rpc import reth_public
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
 
 # Keep the original file entry point usable outside the repository working directory.
@@ -78,7 +79,32 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts import collect_reth_burn_panel as panel_codec
+from scripts import reth_swap_logs
 from scripts.replay_reth_direct_quotes import validate_direct_quotes
+from scripts.reth_swap_logs import (
+    _HEX_DATA,
+    _abi_signed_word,
+    _address,
+    _hash32,
+    _malformed,
+    _qty,
+    _raw_log_fields,
+    _topic_address,
+    _word_address,
+    _word_uint,
+)
+
+_spread = reth_burn_sampling._spread
+select_blocks = reth_burn_sampling.select_blocks
+
+# Keep the historical reconstruction API while both replay paths share one decoder.
+UNIV4_POOL_MANAGER = reth_swap_logs.UNIV4_POOL_MANAGER
+DEFAULT_UNIV4_POOL_IDS = reth_swap_logs.DEFAULT_UNIV4_POOL_IDS
+MalformedResponse = reth_swap_logs.MalformedResponse
+decode_ekubo_swap_log = reth_swap_logs.decode_ekubo_swap_log
+decode_univ4_swap_log = reth_swap_logs.decode_univ4_swap_log
+UNIV4_SWAP_TOPIC0 = reth_swap_logs.UNIV4_SWAP_TOPIC0
+EKUBO_SWAP_DATA_BYTES = reth_swap_logs.EKUBO_SWAP_DATA_BYTES
 
 SCHEMA = "oasis.reth-burn-executable-quotes.v1"
 RESUME_SCHEMA = "oasis.reth-burn-executable-quotes-resume.v1"
@@ -87,7 +113,6 @@ DEFAULT_RPC_URL = "https://eth.drpc.org"
 SOURCE_ALIAS = "drpc"
 
 MULTICALL3 = "0xca11bde05977b3631167028862be2a173976ca11"
-UNIV4_POOL_MANAGER = "0x000000000004444c5dc75cb358380d2e3de08a90"
 UNIV4_STATE_VIEW = "0x7ffe42c4a5deea5b0fec41c94c136cf115597227"
 UNIV3_QUOTER_V2 = "0x61ffe014ba17989e743c5f6cb21bf9697530b21e"
 
@@ -101,11 +126,6 @@ KNOWN_UNIV3_POOL_FEES: dict[str, int] = dict(UNIV3_POOLS)
 # Mainnet direct pools from the shadow monitor. Both have native ETH as currency0.
 # A receipt, a nearby spot price or a CLI-supplied pool ID cannot extend this set.
 UNIV4_ETH_RETH_POOL_ID = UNIV4_C1ACF514_POOL_ID
-DEFAULT_UNIV4_POOL_IDS = (UNIV4_C1ACF514_POOL_ID, UNIV4_E8CD99D0_POOL_ID)
-
-UNIV4_SWAP_TOPIC0 = (
-    "0x" + keccak(b"Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)").hex()
-)
 UNIV3_SWAP_TOPIC0 = (
     "0x" + keccak(b"Swap(address,address,int256,int256,uint160,uint128,int24)").hex()
 )
@@ -122,7 +142,6 @@ VENUE_CLASSES: tuple[str, ...] = (
 EXACT_MATCH_KINDS = frozenset({"exact", "exact_multi_swap"})
 DUST_MATCH_KINDS = frozenset({"dust_1wei", "dust_1wei_multi_swap"})
 
-EKUBO_SWAP_DATA_BYTES = 116
 DUST_TOLERANCE_WEI = 1
 
 WAD = 10**18
@@ -135,8 +154,6 @@ MAX_PANEL_BYTES = 64 * 1024 * 1024
 LEDGER_NAME = "original.sqlite3"
 REPORT_NAME = "executable_quotes.json"
 ALLOWED_METHODS = frozenset({"eth_chainId", "eth_call"})
-
-HttpPost = Callable[[str, bytes], tuple[int, bytes]]
 
 
 def _selector(signature: str) -> bytes:
@@ -163,15 +180,7 @@ UNIV3_POOL_SUBCALLS = 5
 UNIV3_SPOT_SUBCALLS = UNIV3_POOL_SUBCALLS * len(UNIV3_POOLS)
 MANDATORY_SUBCALLS = HEADER_SUBCALLS + UNIV3_SPOT_SUBCALLS
 
-_HEX_DATA = re.compile(r"0x(?:[0-9a-fA-F]{2})*")
-_QTY = re.compile(r"0x[0-9a-fA-F]{1,64}")
-_HASH32 = re.compile(r"0x[0-9a-fA-F]{64}")
-_ADDR = re.compile(r"0x[0-9a-fA-F]{40}")
 _METHOD_SAFE = re.compile(r"[A-Za-z_]{1,48}")
-
-
-class MalformedResponse(ValueError):
-    """A provider response or retained receipt artifact failed strict validation."""
 
 
 class ReconstructionFault(Exception):
@@ -183,10 +192,6 @@ class ReconstructionFault(Exception):
 
     def as_dict(self) -> dict[str, str]:
         return {"stage": self.stage, "error_type": self.error_type, "detail": self.detail}
-
-
-def _malformed(message: str) -> NoReturn:
-    raise MalformedResponse(message)
 
 
 def _ceil_div(numerator: int, denominator: int) -> int:
@@ -223,80 +228,6 @@ def _strict_json(raw: bytes) -> object:
         raise
     except (ValueError, UnicodeDecodeError) as exc:
         raise MalformedResponse(f"invalid JSON: {type(exc).__name__}") from exc
-
-
-def validate_rpc_url(url: str) -> str:
-    """Accept only a plain https URL without credentials, query, or fragment."""
-    if not isinstance(url, str) or not url or any(ch.isspace() or ord(ch) < 32 for ch in url):
-        raise ValueError("RPC URL must be a non-empty string without whitespace")
-    parts = urlsplit(url)
-    if parts.scheme != "https":
-        raise ValueError("RPC URL must use https")
-    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
-        raise ValueError("RPC URL must not contain userinfo")
-    if parts.query or "?" in url:
-        raise ValueError("RPC URL must not contain a query")
-    if parts.fragment or "#" in url:
-        raise ValueError("RPC URL must not contain a fragment")
-    if not parts.hostname:
-        raise ValueError("RPC URL must contain a host")
-    _ = parts.port  # raises ValueError on an invalid port
-    return url
-
-
-def _qty(value: object, label: str) -> int:
-    if not isinstance(value, str) or _QTY.fullmatch(value) is None:
-        _malformed(f"{label} must be a hex quantity")
-    return int(value, 16)
-
-
-def _hash32(value: object, label: str) -> str:
-    if not isinstance(value, str) or _HASH32.fullmatch(value) is None:
-        _malformed(f"{label} must be a 32-byte hex string")
-    return value.lower()
-
-
-def _address(value: object, label: str) -> str:
-    if not isinstance(value, str) or _ADDR.fullmatch(value) is None:
-        _malformed(f"{label} must be a 20-byte hex address")
-    return value.lower()
-
-
-def _hex_bytes(value: object, label: str) -> bytes:
-    if not isinstance(value, str) or _HEX_DATA.fullmatch(value) is None:
-        _malformed(f"{label} must be 0x-prefixed even-length hex")
-    return bytes.fromhex(value[2:])
-
-
-def _word_uint(data: bytes, label: str, bits: int = 256) -> int:
-    if len(data) != 32:
-        _malformed(f"{label} must return exactly one 32-byte word")
-    value = int.from_bytes(data, "big")
-    if value >> bits:
-        _malformed(f"{label} exceeds uint{bits}")
-    return value
-
-
-def _word_address(data: bytes, label: str) -> str:
-    return "0x" + _word_uint(data, label, 160).to_bytes(20, "big").hex()
-
-
-def _abi_signed_word(data: bytes, bits: int, label: str) -> int:
-    if len(data) != 32:
-        _malformed(f"{label} must be a 32-byte ABI word")
-    value = int.from_bytes(data, "big", signed=True)
-    lo = -(1 << (bits - 1))
-    hi = (1 << (bits - 1)) - 1
-    if not lo <= value <= hi:
-        _malformed(f"{label} is not a canonically sign-extended int{bits}")
-    return value
-
-
-def _topic_address(topic: str, label: str) -> str:
-    normalized = _hash32(topic, label)
-    if normalized[2:26] != "0" * 24:
-        _malformed(f"{label} indexed address has nonzero high bytes")
-    return "0x" + normalized[26:]
 
 
 # --------------------------------------------------------------------------- pure integer math
@@ -836,84 +767,6 @@ def load_verified_panel_receipts(
 
 
 # --------------------------------------------------------------------------- log & fill decoders
-
-
-def _raw_log_fields(log: Mapping[str, Any], position: int) -> tuple[str, list[str], bytes, int]:
-    if not isinstance(log, Mapping):
-        _malformed(f"logs[{position}] must be an object")
-    if "removed" in log and log["removed"] is not False:
-        _malformed(f"logs[{position}] is removed")
-    address = _address(log.get("address"), f"logs[{position}].address")
-    raw_topics = log.get("topics")
-    if not isinstance(raw_topics, list):
-        _malformed(f"logs[{position}].topics must be a list")
-    topics = [_hash32(t, f"logs[{position}].topics[{i}]") for i, t in enumerate(raw_topics)]
-    data = _hex_bytes(log.get("data", "0x"), f"logs[{position}].data")
-    log_index = (
-        _qty(log["logIndex"], f"logs[{position}].logIndex")
-        if log.get("logIndex") is not None
-        else position
-    )
-    return address, topics, data, log_index
-
-
-def decode_ekubo_swap_log(
-    log: Mapping[str, Any], receipt_log_position: int
-) -> dict[str, Any] | None:
-    """Decode the 116-byte anonymous Core swap, including its 32-byte post-state suffix."""
-    address, topics, data, log_index = _raw_log_fields(log, receipt_log_position)
-    if address != EKUBO_CORE or topics:
-        return None
-    if len(data) != EKUBO_SWAP_DATA_BYTES:
-        _malformed(f"expected 116 bytes in Ekubo Core anonymous swap, got {len(data)}")
-    sender = "0x" + data[0:20].hex()
-    pool_id = "0x" + data[20:52].hex()
-    delta0 = int.from_bytes(data[52:68], "big", signed=True)
-    delta1 = int.from_bytes(data[68:84], "big", signed=True)
-    return {
-        "log_index": log_index,
-        "receipt_log_position": receipt_log_position,
-        "sender": sender,
-        "pool_id": pool_id,
-        "delta0": delta0,
-        "delta1": delta1,
-        "data_bytes": len(data),
-        "is_known_eth_reth_pool": pool_id == EKUBO_ETH_RETH_POOL_ID,
-    }
-
-
-def decode_univ4_swap_log(
-    log: Mapping[str, Any], receipt_log_position: int
-) -> dict[str, Any] | None:
-    """Decode one Uniswap v4 ``PoolManager`` ``Swap`` log with strict canonical validation."""
-    address, topics, data, log_index = _raw_log_fields(log, receipt_log_position)
-    if address != UNIV4_POOL_MANAGER or not topics or topics[0] != UNIV4_SWAP_TOPIC0:
-        return None
-    if len(topics) != 3:
-        _malformed("UniV4 Swap log must have 3 topics")
-    if len(data) != 6 * 32:
-        _malformed(f"UniV4 Swap log data must be 192 bytes, got {len(data)}")
-    pool_id = topics[1]
-    sender = _topic_address(topics[2], "univ4.swap.sender")
-    amount0 = _abi_signed_word(data[0:32], 128, "univ4.swap.amount0")
-    amount1 = _abi_signed_word(data[32:64], 128, "univ4.swap.amount1")
-    sqrt_price = _word_uint(data[64:96], "univ4.swap.sqrtPriceX96", 160)
-    liquidity = _word_uint(data[96:128], "univ4.swap.liquidity", 128)
-    tick = _abi_signed_word(data[128:160], 24, "univ4.swap.tick")
-    fee_pips = _word_uint(data[160:192], "univ4.swap.fee", 24)
-    return {
-        "log_index": log_index,
-        "receipt_log_position": receipt_log_position,
-        "pool_id": pool_id,
-        "sender": sender,
-        "amount0": amount0,
-        "amount1": amount1,
-        "sqrt_price_x96": sqrt_price,
-        "liquidity": liquidity,
-        "tick": tick,
-        "fee_pips": fee_pips,
-        "is_known_eth_reth_pool": pool_id in DEFAULT_UNIV4_POOL_IDS,
-    }
 
 
 def decode_univ3_swap_log(
@@ -1465,39 +1318,6 @@ def compute_receipt_aggregates(receipt_fills: Sequence[Mapping[str, Any]]) -> di
 
 
 # --------------------------------------------------------------------------- block & v4 selection
-
-
-def _spread(items: Sequence[int], k: int) -> list[int]:
-    n = len(items)
-    if k <= 0 or n == 0:
-        return []
-    if k >= n:
-        return list(items)
-    if k == 1:
-        return [items[(n - 1) // 2]]
-    return [items[i * (n - 1) // (k - 1)] for i in range(k)]
-
-
-def select_blocks(panel: BurnPanel, max_blocks: int) -> list[int]:
-    """Deterministic stratified sample of unique burn blocks, ascending (receipt blocks first)."""
-    if type(max_blocks) is not int or max_blocks < 0:
-        raise ValueError("max_blocks must be a non-negative integer")
-    receipt_txs = {receipt.tx_hash for receipt in panel.receipts}
-    all_blocks = {burn.block_number for burn in panel.burns}
-    receipt_blocks = sorted({b.block_number for b in panel.burns if b.tx_hash in receipt_txs})
-    if len(receipt_blocks) >= max_blocks:
-        return sorted(_spread(receipt_blocks, max_blocks))
-    chosen = set(receipt_blocks)
-    remaining = max_blocks - len(chosen)
-    tracked_all = {b.block_number for b in panel.burns if b.burner == panel.tracked_burner}
-    tracked = sorted(tracked_all - chosen)
-    rest = sorted(all_blocks - tracked_all - chosen)
-    k_tracked = min(len(tracked), (remaining + 1) // 2)
-    k_rest = min(len(rest), remaining - k_tracked)
-    k_tracked = min(len(tracked), remaining - k_rest)
-    chosen.update(_spread(tracked, k_tracked))
-    chosen.update(_spread(rest, k_rest))
-    return sorted(chosen)
 
 
 def block_quote_amounts(panel: BurnPanel, burn_block: int) -> tuple[int, ...]:
@@ -2355,24 +2175,13 @@ def build_report(fields: Mapping[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------- transport & ledger
 
 
+HttpPost = reth_public.HttpPost
+validate_rpc_url = reth_public.validate_rpc_url
+
+
 def make_http_post(timeout_s: float = 30.0) -> HttpPost:
-    """Return a bounded https poster: no redirects, capped response size."""
     client = httpx.Client(timeout=timeout_s, follow_redirects=False)
-
-    def http_post(url: str, body: bytes) -> tuple[int, bytes]:
-        with client.stream(
-            "POST", url, content=body, headers={"Content-Type": "application/json"}
-        ) as reply:
-            chunks: list[bytes] = []
-            size = 0
-            for chunk in reply.iter_bytes():
-                size += len(chunk)
-                if size > MAX_RESPONSE_BYTES:
-                    raise MalformedResponse("response exceeds size cap")
-                chunks.append(chunk)
-            return reply.status_code, b"".join(chunks)
-
-    return http_post
+    return reth_public.bounded_post(client, MAX_RESPONSE_BYTES, MalformedResponse)
 
 
 class _Rpc:
