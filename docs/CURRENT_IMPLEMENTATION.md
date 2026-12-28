@@ -84,6 +84,9 @@
 
 ## 证据导航
 
+- 12 月 28 日，[Wave 27 · 父块 EIP-4895 Minipool 数量预测与两跳同步前向](verification/WAVE27_MINIPOOL_PARENT_ORACLE_AND_WSTETH_FORWARD_20261228.md)。
+  在 Wave 26 绿线（`a973bfc`）基础上落地三项提交（`19bd47c`、`499a102`、`5d1014e`，分支 `wave27/reth-minipool-oracle-and-wsteth-forward`，CI `52206376273` **4/4 全绿**，9,129 项 Python / 227 项合约 / 82 项 Rust 全通过）：
+  （1）定位 Wave 24 51 笔真实销毁中 331/333（99.4%）存款源自父块 `H` `withdrawals[]`，新增 [reth_minipool_oracle.py](../src/oasis_agent/fastpath/reth_minipool_oracle.py) 与离线回测 [backtest_reth_minipool_oracle.py](../scripts/backtest_reth_minipool_oracle.py)，将父块 0-wei 预测命中率由静态档 0/51 提升至 **37/51（72.54%，含 Ekubo 直接买单 `0xaef55f5c` 0 wei 命中）**；（2）以零额外 RPC `--capture-parent-minipool-quotes` 接入直接池采集与离线回放（保持静态 5 bps 门禁与 Wave 26 发布上界不变）；（3）新增独立 `ETH -> wstETH -> rETH` 两跳同步前向采集与三腿原字节回放通道（[run_reth_wsteth_forward_shadow.py](../scripts/run_reth_wsteth_forward_shadow.py)、[replay_reth_wsteth_forward.py](../scripts/replay_reth_wsteth_forward.py)，`271,555 gas` 竞争边际模型，`counts_toward_direct_5bps_gate: false`）。独立双源（`publicnode` + `drpc`）确认 `26,723,052` 规范哈希为 `0x217784e5…`；Aleph 80 连续块实盘前向（55 块两跳 + 25 块跨 tick 预测）实现 78/78 及时发布与 `strictly_causal_onchain_verified = true`（处于提款静默段，0 笔成交，原 5 bps 门禁继续维持证据不足）；7 天只读战役刷新至 58 轮 / 35,187 块 / 658 唯一收据（首次覆盖全三座直连池 + 51 笔验证两跳）。
 - 12 月 28 日，[Wave 26 · rETH 报价发布时间与长窗口恢复](verification/RETH_PUBLICATION_WAVE26_20261228.md)。
   以落盘后的首次日志请求预留时间核对报价。Wave 24 冲突前 334/334 对父子块三池均有及时报价，
   两笔买入均在 Ekubo，固定档命中 0/2。两个 v4 池仍无样本，5 bps 验收未通过。
