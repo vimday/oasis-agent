@@ -24,15 +24,19 @@ from scripts.replay_reth_direct_quotes import (
     SynchronousReceipts,
     _CaptureReader,
     _compare,
+    _compare_parent_predicted,
     _coverage,
     _Evidence,
     _int,
+    _parent_predicted_coverage,
     _utc_ms,
 )
 from scripts.reth_burn_funding import burn_funding_diagnostic
 from scripts.reth_forward_availability import (
     fixed_quote_status,
     observation_summary,
+    parent_predicted_availability_summary,
+    parent_predicted_quote_availability,
     quote_availability,
 )
 from scripts.reth_forward_gate import forward_gate
@@ -339,7 +343,14 @@ def _window(
     *,
     journal: ForwardJournal,
     verify_headers: bool = False,
-) -> tuple[dict[str, Any], list[dict[str, Any]], Frame, bool, list[dict[str, Any]] | None]:
+) -> tuple[
+    dict[str, Any],
+    list[dict[str, Any]],
+    Frame,
+    bool,
+    list[dict[str, Any]] | None,
+    list[dict[str, Any]] | None,
+]:
     evidence = _Evidence(path, pin, verify_headers=verify_headers)
     raw = SynchronousReceipts()
     frames, ledger, panel, receipts = _read_capture(evidence, raw, previous, journal=journal)
@@ -408,6 +419,36 @@ def _window(
             tx_burn_count=fill["tx_burn_count"],
             tx_reth_burned_wei=fill["tx_reth_burned_wei"],
         )
+    parent_predicted_rows: list[dict[str, Any]] | None = None
+    if evidence.capture_parent_minipool_quotes:
+        pred_comparison = _compare_parent_predicted(
+            evidence, panel, fills, receipts, frames, preceding=preceding
+        )
+        parent_predicted_rows = pred_comparison["comparisons"]
+        if (
+            pred_comparison["overlapping_burns"] != len(panel.burns)
+            or pred_comparison["overlapping_blocks"] != len(frames)
+            or len(parent_predicted_rows) != len(receipts)
+            or {r["tx_hash"] for r in parent_predicted_rows} != receipts.keys()
+        ):
+            raise ValueError("incomplete parent-predicted comparison coverage")
+        for row in parent_predicted_rows:
+            fill = indexed[row["tx_hash"]]
+            row.update(
+                shadow_report_sha256=report["report_sha256"],
+                venue_class=fill["venue_class"],
+                fill_venue=fill["fill_venue"],
+                observed_swap_pool_ids=[
+                    swap["pool_id"]
+                    for venue in ("ekubo_swaps", "univ4_swaps")
+                    for swap in fill[venue]
+                ],
+                tx_burn_count=fill["tx_burn_count"],
+                tx_reth_burned_wei=fill["tx_reth_burned_wei"],
+            )
+        scan["parent_predicted_availability"] = parent_predicted_quote_availability(
+            frames, multitick=evidence.multitick, preceding=preceding
+        )
     return (
         {
             "shadow_report_sha256": report["report_sha256"],
@@ -441,6 +482,7 @@ def _window(
         frames[-1],
         evidence.multitick,
         natural_rows,
+        parent_predicted_rows,
     )
 
 
@@ -476,7 +518,9 @@ def replay_forward(
     windows: list[dict[str, Any]] = []
     comparisons: list[dict[str, Any]] = []
     natural: list[dict[str, Any]] = []
+    parent_predicted_comparisons: list[dict[str, Any]] = []
     has_natural: bool | None = None
+    has_parent_predicted: bool | None = None
     seen_blocks: set[str] = set()
     seen_transactions: set[str] = set()
     gaps = 0
@@ -485,7 +529,7 @@ def replay_forward(
     journal = ForwardJournal()
     for path in paths:
         try:
-            window, rows, previous, window_multitick, events = _window(
+            window, rows, previous, window_multitick, events, pred_rows = _window(
                 path,
                 expected_plan_sha256,
                 seen_blocks,
@@ -513,6 +557,12 @@ def replay_forward(
             raise ValueError("mixed or missing natural swap coverage")
         if events is not None:
             natural.extend(events)
+        if has_parent_predicted is None:
+            has_parent_predicted = pred_rows is not None
+        elif has_parent_predicted != (pred_rows is not None):
+            raise ValueError("mixed parent minipool quote capture modes across windows")
+        if pred_rows is not None:
+            parent_predicted_comparisons.extend(pred_rows)
         if is_multitick is None:
             is_multitick = window_multitick
         elif window_multitick != is_multitick:
@@ -599,6 +649,28 @@ def replay_forward(
             "comparisons": natural,
             "plan_pin_matched": True,
         }
+    if has_parent_predicted:
+        pred_gate = forward_gate(parent_predicted_comparisons)
+        pred_coverage = _parent_predicted_coverage(
+            set(by_tx), set(), by_tx, parent_predicted_comparisons
+        )
+        pred_scope = (
+            "preissued_parent_minipool_exact_output_multitick"
+            if is_multitick
+            else "preissued_parent_minipool_exact_output_single_tick"
+        )
+        data["parent_predicted_quote_validation"] = {
+            **pred_gate,
+            "counts_toward_threshold": False,
+            "counts_toward_static_direct_5bps_gate": False,
+            "scope": pred_scope,
+            "comparisons": parent_predicted_comparisons,
+            "coverage": pred_coverage,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+        }
+        data["parent_predicted_availability"] = parent_predicted_availability_summary(windows, gaps)
     return {**data, "report_sha256": sha256_hex(canonical_json(data))}
 
 
@@ -659,25 +731,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     gate = result["direct_quote_validation"]
     natural = result.get("natural_quote_validation")
-    details = {}
+    parent_pred = result.get("parent_predicted_quote_validation")
+    details: dict[str, Any] = {}
     if natural is not None:
         coverage = natural["fixed_hit_coverage"]
-        details = {
-            "natural_status": natural["status"],
-            "natural_events": natural["flow"]["events"],
-            "manager_swaps": natural["scan_coverage"]["manager_swaps"],
-            "pools_with_swaps": natural["scan_coverage"]["pools_with_swaps"],
-            "pools_with_fixed_matches": natural["scan_coverage"]["pools_with_fixed_matches"],
-            "fixed_match_share_bps": natural["flow"]["fixed_match_share_bps"],
-            "natural_matched_quotes": natural["matched_quotes"],
-            "natural_missing_pool_samples": natural["missing_pool_samples"],
-            "observed_blocks": result["observation"]["observed_blocks"],
-            "timely_share_bps": result["observation"]["timely_share_bps"],
-            "publication_unconfirmed": result["observation"]["publication_unconfirmed"],
-            "forward_events": coverage["forward_events"],
-            "standard_matches": coverage["baseline"]["fixed_matches"],
-            "additional_matches": coverage["additional"]["fixed_matches"],
-        }
+        details.update(
+            {
+                "natural_status": natural["status"],
+                "natural_events": natural["flow"]["events"],
+                "manager_swaps": natural["scan_coverage"]["manager_swaps"],
+                "pools_with_swaps": natural["scan_coverage"]["pools_with_swaps"],
+                "pools_with_fixed_matches": natural["scan_coverage"]["pools_with_fixed_matches"],
+                "fixed_match_share_bps": natural["flow"]["fixed_match_share_bps"],
+                "natural_matched_quotes": natural["matched_quotes"],
+                "natural_missing_pool_samples": natural["missing_pool_samples"],
+                "observed_blocks": result["observation"]["observed_blocks"],
+                "timely_share_bps": result["observation"]["timely_share_bps"],
+                "publication_unconfirmed": result["observation"]["publication_unconfirmed"],
+                "forward_events": coverage["forward_events"],
+                "standard_matches": coverage["baseline"]["fixed_matches"],
+                "additional_matches": coverage["additional"]["fixed_matches"],
+            }
+        )
+    if parent_pred is not None:
+        details.update(
+            {
+                "parent_predicted_status": parent_pred["status"],
+                "parent_predicted_matched_quotes": parent_pred["matched_quotes"],
+            }
+        )
     print(
         json.dumps(
             {

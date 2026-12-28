@@ -117,6 +117,7 @@ from oasis_agent.fastpath.reth_direct_multitick import (
     MIN_TICKS_PER_POOL,
     build_multitick_pool_ladder,
     multitick_ladder_plan,
+    quote_pool_multitick_exact_out,
 )
 from oasis_agent.fastpath.reth_direct_quotes import direct_quotes_for_size
 from oasis_agent.fastpath.reth_guard_journal import JOURNAL_NAME, SAFETY_NAME, ShadowJournal
@@ -232,6 +233,15 @@ DIRECT_POOL_IDS: Final[tuple[str, ...]] = tuple(
 _DIRECT_VENUE_TO_POOL_ID: Final[dict[str, str]] = {
     venue: pool_id for venue, _, _, pool_id, _ in CANONICAL_RETH_VENUES if pool_id is not None
 }
+_DIRECT_POOLS_CANONICAL: Final[tuple[tuple[str, str], ...]] = tuple(
+    sorted(
+        (pool_id, venue) for venue, _, _, pool_id, _ in CANONICAL_RETH_VENUES if pool_id is not None
+    )
+)
+ROCKET_MINIPOOL_MANAGER: Final[str] = "0xe54b8c641fd96de5d6747f47c19964c6b824d62c"
+GWEI_TO_WEI: Final[int] = 10**9
+MAX_BLOCK_WITHDRAWALS: Final[int] = 16
+PARENT_MINIPOOL_PREDICTION_SCHEMA: Final[str] = "reth_parent_minipool_prediction.v1"
 STOP_FILE_NAME: Final[str] = "STOP"
 V4_SANITY_BAND_BPS: Final[int] = 1_000  # +/- 10% sanity band vs rETH protocol rate
 
@@ -255,6 +265,8 @@ SEL_SLOT0: Final[bytes] = _selector("slot0()")
 SEL_LIQUIDITY: Final[bytes] = _selector("liquidity()")
 SEL_V4_GET_SLOT0: Final[bytes] = _selector("getSlot0(bytes32)")
 SEL_V4_GET_LIQUIDITY: Final[bytes] = _selector("getLiquidity(bytes32)")
+SEL_GET_MINIPOOL_EXISTS: Final[bytes] = _selector("getMinipoolExists(address)")
+SEL_CALCULATE_USER_SHARE: Final[bytes] = _selector("calculateUserShare(uint256)")
 
 HEADER_SUBCALLS: Final[int] = 3
 UNIV3_POOL_SUBCALLS: Final[int] = 5
@@ -401,6 +413,241 @@ def select_best_venue(pools: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] |
     return best
 
 
+# --------------------------------------------------------------------------- parent minipool oracle
+
+
+def extract_block_withdrawals(raw: object) -> tuple[tuple[str, int], ...]:
+    """Extract sorted unique lowercase EIP-4895 withdrawal addresses and aggregated wei."""
+    if not isinstance(raw, dict):
+        _malformed("block header must be an object")
+    withdrawals = raw.get("withdrawals")
+    if not isinstance(withdrawals, list):
+        _malformed("block header withdrawals must be a list")
+    if len(withdrawals) > MAX_BLOCK_WITHDRAWALS:
+        _malformed(f"block header withdrawals count {len(withdrawals)} > {MAX_BLOCK_WITHDRAWALS}")
+    by_address: dict[str, int] = {}
+    seen_indices: set[int] = set()
+    for entry in withdrawals:
+        if not isinstance(entry, dict):
+            _malformed("block header withdrawal entry must be an object")
+        if "index" in entry:
+            index_val = _qty(entry["index"], "withdrawal.index")
+            if index_val >= (1 << 64) or index_val in seen_indices:
+                _malformed("invalid or duplicate withdrawal.index")
+            seen_indices.add(index_val)
+        if "validatorIndex" in entry:
+            validator_index = _qty(entry["validatorIndex"], "withdrawal.validatorIndex")
+            if validator_index >= (1 << 64):
+                _malformed("withdrawal.validatorIndex exceeds uint64")
+        addr = _address(entry.get("address"), "withdrawal.address")
+        amount_gwei = _qty(entry.get("amount"), "withdrawal.amount")
+        if amount_gwei >= (1 << 64):
+            _malformed("withdrawal.amount exceeds uint64")
+        by_address[addr] = by_address.get(addr, 0) + amount_gwei * GWEI_TO_WEI
+    return tuple(sorted(by_address.items()))
+
+
+def encode_get_minipool_exists_calldata(address: str) -> bytes:
+    """Encode ``RocketMinipoolManager.getMinipoolExists(address)`` calldata."""
+    addr = _address(address, "minipool_address")
+    return SEL_GET_MINIPOOL_EXISTS + abi_encode(["address"], [addr])
+
+
+def encode_calculate_user_share_calldata(withdrawal_wei: int) -> bytes:
+    """Encode ``minipool.calculateUserShare(uint256)`` calldata."""
+    if type(withdrawal_wei) is not int or not 0 <= withdrawal_wei < (1 << 256):
+        raise ValueError("withdrawal_wei must be a uint256")
+    return SEL_CALCULATE_USER_SHARE + abi_encode(["uint256"], [withdrawal_wei])
+
+
+def build_minipool_withdrawal_subcalls(
+    withdrawals: Sequence[tuple[str, int]],
+) -> list[tuple[str, bool, bytes]]:
+    """Build ``2 * len(withdrawals)`` Multicall3 tail subcalls for parent-block withdrawals."""
+    if len(withdrawals) > MAX_BLOCK_WITHDRAWALS:
+        raise ValueError(f"withdrawals count {len(withdrawals)} exceeds {MAX_BLOCK_WITHDRAWALS}")
+    calls: list[tuple[str, bool, bytes]] = []
+    prev_addr: str | None = None
+    for raw_addr, w_wei in withdrawals:
+        addr = _address(raw_addr, "withdrawal_address")
+        if raw_addr != addr:
+            raise ValueError("withdrawal addresses must be canonical lowercase hex")
+        if prev_addr is not None and addr <= prev_addr:
+            raise ValueError("withdrawal addresses must be strictly sorted and unique")
+        prev_addr = addr
+        calls.append((ROCKET_MINIPOOL_MANAGER, False, encode_get_minipool_exists_calldata(addr)))
+        calls.append((addr, True, encode_calculate_user_share_calldata(w_wei)))
+    return calls
+
+
+def decode_minipool_withdrawal_results(
+    withdrawals: Sequence[tuple[str, int]],
+    results: Sequence[tuple[bool, bytes]],
+) -> list[dict[str, str]]:
+    """Decode appended Multicall3 minipool subcalls fail-closed."""
+    expected = 2 * len(withdrawals)
+    if len(results) != expected:
+        _malformed(f"expected {expected} minipool subcall results, got {len(results)}")
+    verified: list[dict[str, str]] = []
+    for idx, (addr, w_wei) in enumerate(withdrawals):
+        exists_ok, exists_raw = results[2 * idx]
+        share_ok, share_raw = results[2 * idx + 1]
+        if not exists_ok:
+            raise ShadowMonitorFault(
+                "block_state",
+                "SubcallFailed",
+                f"getMinipoolExists failed for {addr}",
+            )
+        exists_int = _word_uint(exists_raw, f"getMinipoolExists({addr})")
+        if exists_int not in (0, 1):
+            _malformed(f"getMinipoolExists({addr}) returned non-bool word")
+        if exists_int == 0:
+            continue
+        if not share_ok:
+            raise ShadowMonitorFault(
+                "block_state",
+                "SubcallFailed",
+                f"calculateUserShare failed for verified minipool {addr}",
+            )
+        share_wei = _word_uint(share_raw, f"{addr}.calculateUserShare")
+        if not 0 <= share_wei <= w_wei:
+            _malformed(f"minipool {addr} user share {share_wei} exceeds withdrawal {w_wei}")
+        verified.append(
+            {
+                "address": addr,
+                "withdrawal_wei": str(w_wei),
+                "user_share_wei": str(share_wei),
+            }
+        )
+    return verified
+
+
+def derive_parent_predicted_sizes_wei(
+    parent_collateral_wei: int,
+    parent_exchange_rate_wad: int,
+    sum_user_shares_wei: int,
+) -> list[int]:
+    """Derive up to 3 deterministic positive ``< 2**127`` rETH burn candidates in wei."""
+    if type(parent_collateral_wei) is not int or parent_collateral_wei < 0:
+        raise ValueError("parent_collateral_wei must be a non-negative integer")
+    if type(parent_exchange_rate_wad) is not int or parent_exchange_rate_wad <= 0:
+        raise ValueError("parent_exchange_rate_wad must be a positive integer")
+    if type(sum_user_shares_wei) is not int or sum_user_shares_wei < 0:
+        raise ValueError("sum_user_shares_wei must be a non-negative integer")
+    if sum_user_shares_wei == 0:
+        return []
+    total_eth_wei = parent_collateral_wei + sum_user_shares_wei
+    candidates = (
+        (total_eth_wei * WAD) // parent_exchange_rate_wad,
+        ((total_eth_wei + 1) * WAD - 1) // parent_exchange_rate_wad,
+        (sum_user_shares_wei * WAD) // parent_exchange_rate_wad,
+    )
+    return sorted({size for size in candidates if 0 < size < (1 << 127)})
+
+
+def _quote_parent_predicted_level(
+    pools: Sequence[Mapping[str, Any]],
+    size_wei: int,
+    *,
+    direct_quote_mode: str,
+    initialized_ticks_by_pool: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    max_ticks_per_pool: int = DEFAULT_MAX_TICKS_PER_POOL,
+) -> dict[str, Any]:
+    """Pre-issue exact-output quotes for one predicted rETH size across all 3 canonical pools."""
+    if direct_quote_mode == DIRECT_QUOTE_MODE_SINGLE_TICK:
+        quotes = direct_quotes_for_size(pools, size_wei)
+        return {"reth_out_wei": str(size_wei), "quotes": quotes}
+    if direct_quote_mode != DIRECT_QUOTE_MODE_MULTITICK:
+        raise ValueError(f"unsupported direct_quote_mode: {direct_quote_mode!r}")
+    ticks_map = initialized_ticks_by_pool or {}
+    rows: list[dict[str, Any]] = []
+    for pool_id, venue in _DIRECT_POOLS_CANONICAL:
+        matches = [
+            pool
+            for pool in pools
+            if isinstance(pool, Mapping)
+            and (pool.get("pool_id") == pool_id or pool.get("venue") == venue)
+        ]
+        row: dict[str, Any] = {
+            "pool_id": pool_id,
+            "venue": venue,
+            "reth_out_wei": str(size_wei),
+            "eth_in_wei": None,
+            "ticks_crossed": 0,
+            "segments_used": 0,
+            "final_tick": None,
+            "final_sqrt_price": None,
+            "status": "missing_pool",
+        }
+        if len(matches) != 1:
+            row["status"] = "duplicate_pool" if matches else "missing_pool"
+        else:
+            quoted = quote_pool_multitick_exact_out(
+                matches[0],
+                ticks_map.get(pool_id, ()),
+                size_wei,
+                max_ticks=max_ticks_per_pool,
+            )
+            row["status"] = quoted["status"]
+            if quoted["status"] == "quoted":
+                row["eth_in_wei"] = str(quoted["eth_in_wei"])
+                row["ticks_crossed"] = quoted["ticks_crossed"]
+                row["segments_used"] = quoted["segments_used"]
+                row["final_tick"] = quoted["final_tick"]
+                row["final_sqrt_price"] = str(quoted["final_sqrt_price"])
+        rows.append(row)
+    return {"reth_out_wei": str(size_wei), "quotes": rows}
+
+
+def build_parent_minipool_prediction(
+    *,
+    pools: Sequence[Mapping[str, Any]],
+    withdrawals: Sequence[tuple[str, int]],
+    verified_minipools: Sequence[Mapping[str, str]],
+    parent_collateral_wei: int,
+    parent_exchange_rate_wad: int,
+    direct_quote_mode: str,
+    initialized_ticks_by_pool: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    max_ticks_per_pool: int = DEFAULT_MAX_TICKS_PER_POOL,
+) -> dict[str, Any]:
+    """Build and SHA-256-seal parent-block minipool-predicted direct quotes."""
+    sum_user_shares_wei = sum(int(item["user_share_wei"]) for item in verified_minipools)
+    total_eth_wei = parent_collateral_wei + sum_user_shares_wei
+    predicted_sizes = derive_parent_predicted_sizes_wei(
+        parent_collateral_wei,
+        parent_exchange_rate_wad,
+        sum_user_shares_wei,
+    )
+    levels = [
+        _quote_parent_predicted_level(
+            pools,
+            size_wei,
+            direct_quote_mode=direct_quote_mode,
+            initialized_ticks_by_pool=initialized_ticks_by_pool,
+            max_ticks_per_pool=max_ticks_per_pool,
+        )
+        for size_wei in predicted_sizes
+    ]
+    body: dict[str, Any] = {
+        "schema": PARENT_MINIPOOL_PREDICTION_SCHEMA,
+        "direct_quote_mode": direct_quote_mode,
+        "minipool_manager": ROCKET_MINIPOOL_MANAGER,
+        "withdrawals_count": len(withdrawals),
+        "verified_minipools": [dict(item) for item in verified_minipools],
+        "parent_collateral_wei": str(parent_collateral_wei),
+        "parent_exchange_rate_wad": str(parent_exchange_rate_wad),
+        "sum_user_shares_wei": str(sum_user_shares_wei),
+        "total_eth_wei": str(total_eth_wei),
+        "predicted_sizes_wei": [str(size_wei) for size_wei in predicted_sizes],
+        "levels": levels,
+        "counts_toward_static_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+    return {**body, "prediction_sha256": sha256_hex(canonical_json(body))}
+
+
 # --------------------------------------------------------------------------- multicall & log codec
 
 
@@ -410,6 +657,7 @@ def build_block_subcalls(
     ekubo_pools: Sequence[tuple[str, str, int]] = EKUBO_POOLS,
     tick_probe_plan: AdjacentTickProbePlan | None = None,
     exact_tick_plan: ExactTickLiquidityPlan | None = None,
+    minipool_withdrawals: Sequence[tuple[str, int]] = (),
 ) -> list[tuple[str, bool, bytes]]:
     """Ordered ``(target, allowFailure, calldata)`` subcalls for one live block snapshot.
 
@@ -417,6 +665,9 @@ def build_block_subcalls(
     UniV3 rETH/WETH pools) set ``allowFailure=False``. Uniswap v4 StateView subcalls, Ekubo
     Core ``sload(bytes32)`` subcalls, and optional adjacent-tick or exact-bitmap tick subcalls
     set ``allowFailure=True`` so an uninitialized or mismatched pool/tick never faults the block.
+    Optional parent-block EIP-4895 minipool withdrawal checks are appended strictly at the tail
+    (``getMinipoolExists`` with ``allowFailure=False``, ``calculateUserShare`` with
+    ``allowFailure=True``) so all existing subcall indices remain unchanged.
     """
     if tick_probe_plan is not None and exact_tick_plan is not None:
         raise ValueError("tick_probe_plan and exact_tick_plan are mutually exclusive")
@@ -441,6 +692,8 @@ def build_block_subcalls(
         calls.extend(tick_probe_plan.subcalls)
     elif exact_tick_plan is not None:
         calls.extend(exact_tick_plan.subcalls)
+    if minipool_withdrawals:
+        calls.extend(build_minipool_withdrawal_subcalls(minipool_withdrawals))
     return calls
 
 
@@ -648,6 +901,7 @@ def parse_multicall_state(
     probe_size_reth_wei: int = DEFAULT_PROBE_SIZE_RETH_WEI,
     tick_probe_plan: AdjacentTickProbePlan | None = None,
     exact_tick_plan: ExactTickLiquidityPlan | None = None,
+    minipool_withdrawals: Sequence[tuple[str, int]] = (),
 ) -> dict[str, Any]:
     """Validate Multicall3 ``aggregate3`` returns and derive best DEX effective cost."""
     if tick_probe_plan is not None and exact_tick_plan is not None:
@@ -661,7 +915,8 @@ def parse_multicall_state(
         extra_tick_count = len(tick_probe_plan.subcalls)
     else:
         extra_tick_count = 0
-    expected_total = base_total + extra_tick_count
+    minipool_subcall_count = 2 * len(minipool_withdrawals)
+    expected_total = base_total + extra_tick_count + minipool_subcall_count
     if len(results) != expected_total:
         _malformed(f"expected {expected_total} subcall results, got {len(results)}")
     failed = [idx for idx in range(mandatory_count) if not results[idx][0]]
@@ -764,20 +1019,29 @@ def parse_multicall_state(
     ladder = build_venue_size_ladder(usable_depth_pools, exchange_rate_wad, ladder_sizes)
     probe_sel = next(entry for entry in ladder if entry.reth_out_wei == probe_size_reth_wei)
     exact_tick_decode: ExactTickLiquidityDecode | None = None
+    tick_slice = results[base_total : base_total + extra_tick_count]
     if exact_tick_plan is not None:
         live_pools_map = {pool["venue"]: pool for pool in pools}
         exact_tick_decode = decode_exact_tick_liquidity_with_profiles(
-            exact_tick_plan, results[base_total:], live_pools=live_pools_map
+            exact_tick_plan, tick_slice, live_pools=live_pools_map
         )
         tick_deltas_by_venue: dict[str, tuple[TickLiquidityDelta, ...]] = (
             exact_tick_decode.tick_deltas_by_venue
         )
     elif tick_probe_plan is not None:
         tick_deltas_by_venue = decode_adjacent_tick_probe_results(
-            tick_probe_plan, results[base_total:], pools
+            tick_probe_plan, tick_slice, pools
         )
     else:
         tick_deltas_by_venue = {}
+    verified_minipools = (
+        decode_minipool_withdrawal_results(
+            minipool_withdrawals,
+            results[base_total + extra_tick_count :],
+        )
+        if minipool_withdrawals
+        else []
+    )
     return {
         "pricing_block_number": expected_block,
         "exchange_rate_wad": exchange_rate_wad,
@@ -804,6 +1068,7 @@ def parse_multicall_state(
         "exact_tick_decode": exact_tick_decode,
         "multitick_depth_loaded_venues": sorted(tick_deltas_by_venue.keys()),
         "multitick_ticks_loaded": sum(len(deltas) for deltas in tick_deltas_by_venue.values()),
+        "verified_minipools": verified_minipools,
     }
 
 
@@ -1444,6 +1709,11 @@ def journal_configuration(
         "direct_plan": config.get("direct_quote_plan"),
         **({"slot_poll": config["slot_poll"]} if "slot_poll" in config else {}),
         "capture_natural_swaps": config.get("capture_natural_swaps", False),
+        **(
+            {"capture_parent_minipool_quotes": True}
+            if config.get("capture_parent_minipool_quotes") is True
+            else {}
+        ),
     }
 
 
@@ -1465,6 +1735,7 @@ def run_live_shadow(
     direct_quote_sizes_wei: tuple[int, ...] | None = None,
     direct_quote_mode: str = DIRECT_QUOTE_MODE_SINGLE_TICK,
     direct_quote_max_ticks_per_pool: int = DEFAULT_MAX_TICKS_PER_POOL,
+    capture_parent_minipool_quotes: bool = False,
     capture_burn_receipts: bool = False,
     capture_natural_swaps: bool = False,
     use_lower_bound: bool = True,
@@ -1580,6 +1851,18 @@ def run_live_shadow(
             )
         else:
             direct_plan = ladder_plan(probe_size_reth_wei, direct_quote_sizes_wei)
+    if type(capture_parent_minipool_quotes) is not bool:
+        raise TypeError("capture_parent_minipool_quotes must be a bool")
+    if capture_parent_minipool_quotes and (
+        not capture_direct_quotes
+        or direct_quote_sizes_wei is None
+        or pricing_mode != "block"
+        or v4_orientation != "eth_reth"
+    ):
+        raise ValueError(
+            "capture_parent_minipool_quotes requires capture_direct_quotes=True, "
+            "direct_quote_sizes_wei, pricing_mode='block', and v4_orientation='eth_reth'"
+        )
     if not isinstance(capture_burn_receipts, bool):
         raise TypeError("capture_burn_receipts must be a bool")
     if capture_burn_receipts and direct_plan is None:
@@ -1740,6 +2023,7 @@ def run_live_shadow(
             if direct_quote_mode == DIRECT_QUOTE_MODE_MULTITICK
             else {}
         ),
+        **({"capture_parent_minipool_quotes": True} if capture_parent_minipool_quotes else {}),
         **(
             {"capture_burn_receipts": True, "window_evidence_schema": WINDOW_EVIDENCE}
             if capture_burn_receipts
@@ -1937,6 +2221,8 @@ def run_live_shadow(
                         header["transactions"] = tuple(
                             tx.lower() for tx in header_raw["transactions"]
                         )
+                    if capture_parent_minipool_quotes:
+                        header["minipool_withdrawals"] = extract_block_withdrawals(header_raw)
                 except (TypeError, ValueError) as exc:
                     raise ShadowMonitorFault("poll_head", "MalformedResponse", str(exc)) from exc
 
@@ -2053,11 +2339,15 @@ def run_live_shadow(
                         steps_per_venue=adjacent_tick_steps,
                         v4_orientation=v4_orientation,
                     )
+                minipool_withdrawals: tuple[tuple[str, int], ...] = (
+                    header["minipool_withdrawals"] if capture_parent_minipool_quotes else ()
+                )
                 subcalls = build_block_subcalls(
                     v4_pools=UNIV4_POOLS,
                     ekubo_pools=EKUBO_POOLS,
                     tick_probe_plan=tick_probe_plan,
                     exact_tick_plan=piggyback_exact_plan,
+                    minipool_withdrawals=minipool_withdrawals,
                 )
                 stage_state = f"block_state:{block_number}"
                 block_tag = {
@@ -2082,6 +2372,7 @@ def run_live_shadow(
                         probe_size_reth_wei=probe_size_reth_wei,
                         tick_probe_plan=tick_probe_plan,
                         exact_tick_plan=piggyback_exact_plan,
+                        minipool_withdrawals=minipool_withdrawals,
                     )
                     if capture_direct_quotes and direct_quote_mode == DIRECT_QUOTE_MODE_SINGLE_TICK:
                         # Finish pricing every predeclared size before timestamping the capture.
@@ -2092,6 +2383,17 @@ def run_live_shadow(
                         }
                         if direct_plan is not None:
                             direct_capture["ladder"] = build_ladder(state["pools"], direct_plan)
+                        if capture_parent_minipool_quotes:
+                            direct_capture["parent_minipool_prediction"] = (
+                                build_parent_minipool_prediction(
+                                    pools=state["pools"],
+                                    withdrawals=minipool_withdrawals,
+                                    verified_minipools=state["verified_minipools"],
+                                    parent_collateral_wei=state["reth_total_collateral_wei"],
+                                    parent_exchange_rate_wad=state["exchange_rate_wad"],
+                                    direct_quote_mode=DIRECT_QUOTE_MODE_SINGLE_TICK,
+                                )
+                            )
                         direct_capture["quoted_at_ms"] = _quote_time_ms(now())
                 except ShadowMonitorFault as exc:
                     raise ShadowMonitorFault(stage_state, exc.error_type, exc.detail) from exc
@@ -2299,10 +2601,17 @@ def run_live_shadow(
                                 max_ticks_per_pool=direct_quote_max_ticks_per_pool,
                             )
                         elif tick_probe_plan is not None:
-                            tick_offset = len(decoded_subcalls) - len(tick_probe_plan.subcalls)
+                            minipool_tail = 2 * len(minipool_withdrawals)
+                            tick_start = (
+                                len(decoded_subcalls)
+                                - minipool_tail
+                                - len(tick_probe_plan.subcalls)
+                            )
                             direct_ticks_by_pool = extract_direct_ticks_from_probe(
                                 tick_probe_plan,
-                                decoded_subcalls[tick_offset:],
+                                decoded_subcalls[
+                                    tick_start : tick_start + len(tick_probe_plan.subcalls)
+                                ],
                                 state["pools"],
                                 max_ticks_per_pool=direct_quote_max_ticks_per_pool,
                             )
@@ -2322,6 +2631,19 @@ def run_live_shadow(
                                 state["pools"], direct_ticks_by_pool, direct_plan
                             ),
                         }
+                        if capture_parent_minipool_quotes:
+                            direct_capture["parent_minipool_prediction"] = (
+                                build_parent_minipool_prediction(
+                                    pools=state["pools"],
+                                    withdrawals=minipool_withdrawals,
+                                    verified_minipools=state["verified_minipools"],
+                                    parent_collateral_wei=state["reth_total_collateral_wei"],
+                                    parent_exchange_rate_wad=state["exchange_rate_wad"],
+                                    direct_quote_mode=DIRECT_QUOTE_MODE_MULTITICK,
+                                    initialized_ticks_by_pool=direct_ticks_by_pool,
+                                    max_ticks_per_pool=direct_quote_max_ticks_per_pool,
+                                )
+                            )
                         direct_capture["quoted_at_ms"] = _quote_time_ms(now())
                     except (MalformedResponse, ValueError) as exc:
                         raise ShadowMonitorFault(
@@ -2652,6 +2974,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--capture-parent-minipool-quotes",
+        action="store_true",
+        help=(
+            "with --capture-direct-quotes and --direct-quote-sizes-wei, append parent-block "
+            "EIP-4895 withdrawal minipool checks to the existing per-block Multicall3 eth_call "
+            "(0 extra RPC calls) and pre-issue exact-output quotes for predicted burn sizes "
+            "before eth_getLogs. Diagnostic only; never alters the static direct 5 bps gate."
+        ),
+    )
+    parser.add_argument(
         "--capture-burn-receipts",
         action="store_true",
         help=(
@@ -2852,6 +3184,7 @@ def main(
             direct_quote_sizes_wei=args.direct_quote_sizes_wei,
             direct_quote_mode=args.direct_quote_mode,
             direct_quote_max_ticks_per_pool=args.direct_quote_max_ticks_per_pool,
+            capture_parent_minipool_quotes=args.capture_parent_minipool_quotes,
             capture_burn_receipts=args.capture_burn_receipts,
             capture_natural_swaps=args.capture_natural_swaps,
             use_lower_bound=not args.use_point_win_prob,
@@ -2926,6 +3259,8 @@ def main(
     if args.direct_quote_mode == DIRECT_QUOTE_MODE_MULTITICK:
         final["direct_quote_mode"] = DIRECT_QUOTE_MODE_MULTITICK
         final["direct_quote_max_ticks_per_pool"] = args.direct_quote_max_ticks_per_pool
+    if args.capture_parent_minipool_quotes:
+        final["capture_parent_minipool_quotes"] = True
     if args.use_rust_kernel:
         final["rust_kernel_evaluated_count"] = report["summary"]["rust_kernel_evaluated_count"]
         final["rust_parity_mismatches"] = report["summary"]["rust_parity_mismatches"]
