@@ -124,6 +124,13 @@ def test_conflict_retains_both_branches_without_choosing_one(
         "undisputed_frames": 1,
         "canonical_hash": None,
     }
+    prefix = audit["undisputed"]
+    assert prefix["blocks"] == 1 and prefix["to_block"] == HEIGHT
+    assert prefix["target_swaps"] == prefix["exact_quantity_hits_only"] == 0
+    assert prefix["quantity_hit_rate_bps"] is None
+    assert prefix["availability"]["parent_child_pairs"] == 0
+    assert prefix["availability"]["timely_share_bps"] is None
+    assert audit["availability"]["parent_child_pairs"] == 1
     slot = audit["slot_poll"]
     assert slot["polls"] == 3 + int(repeat)
     assert slot["repeated_polls"] == int(repeat)

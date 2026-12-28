@@ -59,7 +59,8 @@ def _block_claim(evidence: _CaptureReader, frame: Frame, block: dict[str, Any]) 
         end += 1
     safety = block["safety"]
     if (
-        safety["evidence_sha256"] != _digest(entries[frame.header_id - 1 : end])
+        safety["evidence_sha256"]
+        != shadow.block_evidence_sha256(evidence.config, entries[frame.header_id - 1 : end])
         or safety["parent_hash"] != frame.parent_hash
     ):
         raise ValueError("forward admission contradicts raw evidence")
@@ -95,6 +96,8 @@ class ForwardJournal:
         report = evidence.report
         # Legacy captures have either no safety data or a complete v1 snapshot.
         # Partial removal of v2 fields must not silently select a weaker verifier.
+        if "window_evidence_schema" in evidence.config and not evidence.requires_journal:
+            raise ValueError("window evidence requires a v2 safety journal")
         if "slot_poll" in evidence.config and not evidence.requires_journal:
             raise ValueError("slot polling requires a v2 safety journal")
         if "safety" not in report:

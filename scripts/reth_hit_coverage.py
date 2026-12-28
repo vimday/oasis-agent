@@ -21,6 +21,7 @@ _ON_LEVEL = (
     "available",
     "missing_parent_capture",
     "late_quote",
+    "publication_unconfirmed",
     "unpriced",
     "bitmap_not_revalidated",
 )

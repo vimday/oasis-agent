@@ -216,6 +216,8 @@ Q192: Final[int] = 1 << 192
 MAX_RESPONSE_BYTES: Final[int] = 16 * 1024 * 1024
 LEDGER_NAME: Final[str] = "original.sqlite3"
 REPORT_NAME: Final[str] = "shadow_report.json"
+PENDING_WINDOW: Final[str] = ".forward-window-pending"
+WINDOW_EVIDENCE: Final[str] = "oasis.reth-window-evidence.v1"
 DIRECT_PLAN_NAME: Final[str] = "direct_quote_plan.json"
 DIRECT_QUOTES_DIR: Final[str] = "direct-quotes"
 DIRECT_QUOTE_MODE_SINGLE_TICK: Final[str] = "single_tick"
@@ -1120,13 +1122,48 @@ def _pool_json(pool: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _write_report(out_dir: Path, report: Mapping[str, Any]) -> None:
-    for name, payload in ((REPORT_NAME, report), (SAFETY_NAME, report["safety"])):
+def _checkpoint_bytes(fields: Mapping[str, Any], cache: dict[str, list[bytes]]) -> bytes:
+    """Seal an in-progress snapshot without re-encoding immutable block and RPC rows."""
+    encoded: dict[str, bytes] = {}
+    for key, value in fields.items():
+        if key in cache:
+            rows = cache[key]
+            rows.extend(canonical_json(row) for row in value[len(rows) :])
+            encoded[key] = b"".join((b"[", b",".join(rows), b"]"))
+        else:
+            encoded[key] = canonical_json(value)
+
+    def render() -> bytes:
+        # Match canonical_json(build_shadow_report(fields)) including key order.
+        parts = [b"{"]
+        for key in sorted(encoded):
+            parts.extend((canonical_json(key), b":", encoded[key], b","))
+        parts[-1] = b"}"
+        return b"".join(parts)
+
+    encoded["report_sha256"] = canonical_json(sha256_hex(render()))
+    return render()
+
+
+def _write_report(
+    out_dir: Path,
+    report: Mapping[str, Any],
+    *,
+    checkpoint: dict[str, list[bytes]] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
+) -> bool:
+    """Publish the safety snapshot first and the matching report last as the commit point."""
+    raw = canonical_json(report) if checkpoint is None else _checkpoint_bytes(report, checkpoint)
+    for name, payload in ((SAFETY_NAME, canonical_json(report["safety"])), (REPORT_NAME, raw)):
         with tempfile.NamedTemporaryFile(dir=out_dir, delete_on_close=False) as tmp:
-            tmp.write(canonical_json(payload))
+            tmp.write(payload)
             tmp.flush()
             os.fsync(tmp.fileno())
+            tmp.close()
+            if stop_requested is not None and stop_requested():
+                return False
             os.replace(tmp.name, out_dir / name)
+    return True
 
 
 def _retain_direct_quote(path: Path, record: Mapping[str, Any]) -> None:
@@ -1362,6 +1399,19 @@ def default_shadow_policy(initial: VirtualInventoryLedger) -> InventoryRiskPolic
         max_inventory_eth_wei=DEFAULT_MAX_INVENTORY_ETH_WEI,
         min_dust_sentinel_wei=initial.min_dust_sentinel_wei,
         target_rebal_base_fee_wei=initial.rebalance_base_fee_ceiling_wei,
+    )
+
+
+def block_evidence_sha256(config: Mapping[str, Any], entries: Sequence[Mapping[str, Any]]) -> str:
+    """Commit the requested length per window, without fixing the length of later windows."""
+    if "window_evidence_schema" not in config:
+        return sha256_hex(canonical_json(entries))  # Historical and non-synchronous capture.
+    if config["window_evidence_schema"] != WINDOW_EVIDENCE:
+        raise ValueError("unsupported forward window evidence")
+    return sha256_hex(
+        canonical_json(
+            {"schema": WINDOW_EVIDENCE, "max_blocks": config["max_blocks"], "requests": entries}
+        )
     )
 
 
@@ -1624,6 +1674,10 @@ def run_live_shadow(
     start_ledger = VirtualInventoryLedger() if initial_ledger is None else initial_ledger
     risk_policy = default_shadow_policy(start_ledger) if policy is None else policy
 
+    journal_path = out_dir / JOURNAL_NAME if resume_safety is None else resume_safety
+    pending = journal_path.parent / PENDING_WINDOW
+    if resume_safety is not None and os.path.lexists(pending):
+        raise ValueError("unfinished forward window on the original safety journal")
     if out_dir.is_symlink():
         raise ValueError(f"refusing symlink output directory: {out_dir}")
     if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
@@ -1654,7 +1708,8 @@ def run_live_shadow(
     block_records: list[dict[str, Any]] = []
     current_ledger = start_ledger
     fault: dict[str, str] | None = None
-    stop_reason = "completed"
+    stop_reason = "in_progress"
+    checkpoint: dict[str, list[bytes]] = {"blocks": [], "evidence": []}
     polls_made = 0
     last_block_number: int | None = None
     last_block_hash: str | None = None
@@ -1685,7 +1740,11 @@ def run_live_shadow(
             if direct_quote_mode == DIRECT_QUOTE_MODE_MULTITICK
             else {}
         ),
-        **({"capture_burn_receipts": True} if capture_burn_receipts else {}),
+        **(
+            {"capture_burn_receipts": True, "window_evidence_schema": WINDOW_EVIDENCE}
+            if capture_burn_receipts
+            else {}
+        ),
         **({"capture_natural_swaps": True} if capture_natural_swaps else {}),
         "use_lower_bound": use_lower_bound,
         "gas_profile_source": gas_profile_source,
@@ -1767,40 +1826,38 @@ def run_live_shadow(
             rust_split_mode=shadow_config.rust_split_mode,
             bitmap_refresh_blocks=shadow_config.bitmap_refresh_blocks,
         )
-        return build_shadow_report(
-            {
-                "schema": SHADOW_REPORT_SCHEMA,
-                "chain_id": CHAIN_ID,
-                "source": rpc_url,
-                "source_alias": SOURCE_ALIAS,
-                "panel_sha256": panel.panel_sha256,
-                "started_at": started_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "retrieved_at": finished_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "stop_reason": stop_reason,
-                "fault": fault,
-                "requests_used": rpc.used(),
-                "request_cap": max_requests,
-                "polls_made": polls_made,
-                "rpc_cost_usd": "0",
-                "config": report_config,
-                "model": {
-                    "prior_wins_ppm": win_model.prior_wins_ppm,
-                    "prior_strength": win_model.prior_strength,
-                    "min_trials": win_model.min_trials,
-                    "burns_used": win_model.burns_used,
-                    "burns_missing_base_fee": win_model.burns_missing_base_fee,
-                },
-                "safety": journal.report(),
-                "summary": summary,
-                "blocks": block_records,
-                "evidence": rpc.evidence,
-                "execution_eligible": False,
-                "release_permitted": False,
-            }
-        )
+        return {
+            "schema": SHADOW_REPORT_SCHEMA,
+            "chain_id": CHAIN_ID,
+            "source": rpc_url,
+            "source_alias": SOURCE_ALIAS,
+            "panel_sha256": panel.panel_sha256,
+            "started_at": started_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "retrieved_at": finished_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "stop_reason": stop_reason,
+            "fault": fault,
+            "requests_used": rpc.used(),
+            "request_cap": max_requests,
+            "polls_made": polls_made,
+            "rpc_cost_usd": "0",
+            "config": report_config,
+            "model": {
+                "prior_wins_ppm": win_model.prior_wins_ppm,
+                "prior_strength": win_model.prior_strength,
+                "min_trials": win_model.min_trials,
+                "burns_used": win_model.burns_used,
+                "burns_missing_base_fee": win_model.burns_missing_base_fee,
+            },
+            "safety": journal.report(),
+            "summary": summary,
+            "blocks": block_records,
+            "evidence": rpc.evidence,
+            "execution_eligible": False,
+            "release_permitted": False,
+        }
 
     journal = ShadowJournal(
-        out_dir / JOURNAL_NAME if resume_safety is None else resume_safety,
+        journal_path,
         resume=resume_safety is not None,
         initial=start_ledger,
         policy=risk_policy,
@@ -1813,6 +1870,8 @@ def run_live_shadow(
         ),
     )
     client: httpx.Client | None = None
+    marker = None
+    sealed = False
     try:
         current_ledger = start_ledger = journal.book.ledger
         last_block_number = journal.book.block
@@ -1834,6 +1893,11 @@ def run_live_shadow(
         )
 
         rpc.stop_paths = (out_dir / STOP_FILE_NAME, journal.path.parent / STOP_FILE_NAME)
+        if capture_burn_receipts:
+            # Recheck under the exclusive journal lock, before reserving any request.
+            # An abnormal exit must block resume even from a different output directory.
+            with pending.open("xb") as stream:
+                marker = os.fstat(stream.fileno())
         try:
             prior_status = journal.book.guard.status
             if prior_status == "stopped" or rpc.stop_requested():
@@ -2396,8 +2460,8 @@ def run_live_shadow(
                     probe_disagreement=probe_disagreement,
                     observed_at=int(now().timestamp()),
                     inventory_gas=gas_profile.inventory_gas,
-                    evidence_sha256=sha256_hex(
-                        canonical_json(rpc.evidence[header_evidence_id - 1 :])
+                    evidence_sha256=block_evidence_sha256(
+                        report_config, rpc.evidence[header_evidence_id - 1 :]
                     ),
                     stop=rpc.stop_requested(),
                 )
@@ -2426,9 +2490,13 @@ def run_live_shadow(
                     journal.lock("operator_stop", stop=True)
                     stop_reason = "stop_file"
                     break
-                _write_report(out_dir, _assemble_report())
-
                 if len(evaluations) < max_blocks:
+                    try:
+                        _write_report(out_dir, _assemble_report(), checkpoint=checkpoint)
+                    except OSError as exc:
+                        raise ShadowMonitorFault(
+                            "checkpoint", "ReportWriteError", type(exc).__name__
+                        ) from exc
                     if slot_poll_offset_ms is not None:
                         deadline = header["timestamp"] * 1000 + SLOT_MS + slot_poll_offset_ms
                         wait_for_poll(deadline, clock, effective_sleep, rpc.stop_requested)
@@ -2455,13 +2523,43 @@ def run_live_shadow(
             ).as_dict()
             stop_reason = "fault:InvalidObservation"
 
-        report = _assemble_report()
+        # Seal terminal results from the source data, independently of the checkpoint cache.
+        # Check both STOP paths after the expensive serialization and fsync, immediately
+        # before publication. A pending stop may never overwrite an earlier failure.
+        check_stop = rpc.stop_requested if fault is None and stop_reason != "stop_file" else None
+        try:
+            report = build_shadow_report(_assemble_report())
+            if _write_report(out_dir, report, stop_requested=check_stop):
+                sealed = True
+                return report
+            journal.lock("operator_stop", stop=True)
+            stop_reason = "stop_file"
+        except OSError as exc:
+            if check_stop is not None:
+                if check_stop():
+                    journal.lock("operator_stop", stop=True)
+                    stop_reason = "stop_file"
+                else:
+                    journal.lock("observation_failure")
+                    fault = ShadowMonitorFault(
+                        "report", "ReportWriteError", type(exc).__name__
+                    ).as_dict()
+                    stop_reason = "fault:ReportWriteError"
+        # One local attempt to retain a refusal. Persistent storage failure propagates.
+        report = build_shadow_report(_assemble_report())
         _write_report(out_dir, report)
+        sealed = True
         return report
     finally:
-        journal.close()
-        if client is not None:
-            client.close()
+        try:
+            if marker is not None and sealed:
+                if not os.path.samestat(marker, pending.lstat()):
+                    raise ValueError("unfinished window marker replaced")
+                pending.unlink()
+        finally:
+            journal.close()
+            if client is not None:
+                client.close()
 
 
 # --------------------------------------------------------------------------- CLI

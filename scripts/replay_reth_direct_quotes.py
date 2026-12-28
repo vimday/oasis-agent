@@ -131,6 +131,20 @@ def _decode_poll(raw: dict[str, Any], *, synchronous: bool) -> dict[str, Any]:
     return header
 
 
+def _publication_status(
+    quoted_at_ms: object, bound_ms: object, child_timestamp: object
+) -> str | None:
+    """Require generation and its post-write bound to precede the child slot."""
+    generated = _int(quoted_at_ms, "quote timestamp")
+    published = _int(bound_ms, "publication bound")
+    deadline = _int(child_timestamp, "child timestamp") * 1000
+    if published < generated:
+        raise ValueError("publication bound precedes quote generation")
+    if generated >= deadline:
+        return "late_quote"
+    return "publication_unconfirmed" if published >= deadline else None
+
+
 @dataclass(frozen=True)
 class Frame:
     number: int
@@ -155,6 +169,15 @@ class Frame:
     transactions_sha256: str | None = None
     collateral_wei: int | None = None
     exchange_rate_wad: int | None = None
+    published_by_ms: int | None = None
+
+    @property
+    def publication_bound_ms(self) -> int:
+        """Standalone legacy replay has only the original generation clock."""
+        return self.quoted_at_ms if self.published_by_ms is None else self.published_by_ms
+
+    def publication_status(self, child_timestamp: int) -> str | None:
+        return _publication_status(self.quoted_at_ms, self.publication_bound_ms, child_timestamp)
 
     def check_repeat(self, header: Mapping[str, Any]) -> None:
         if (
@@ -1117,8 +1140,10 @@ def _match_row(
         row["tick_evidence_id"] = prior.tick_id
     if evidence.config.get("capture_burn_receipts") is True:
         row["quote_shadow_report_sha256"] = prior.report_hash
-    if prior.quoted_at_ms >= frame.timestamp * 1000:
-        return {**row, "status": "late_quote"}, None
+    if prior.published_by_ms is not None:
+        row["published_by_ms"] = prior.published_by_ms
+    if reason := prior.publication_status(frame.timestamp):
+        return {**row, "status": reason}, None
     pid = fill["fill_pool_id_or_address"]
     if b.reth_wei > 2**127 - 1:
         return {**row, "status": "unsupported_amount"}, None

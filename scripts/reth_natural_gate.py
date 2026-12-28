@@ -96,8 +96,10 @@ def _pair(previous: Frame | None, current: Frame, row: dict[str, Any]) -> None:
         state_evidence_id=previous.state_id,
         tick_evidence_id=previous.tick_id,
     )
-    if previous.quoted_at_ms >= current.timestamp * 1000:
-        row["status"] = "late_quote"
+    if previous.published_by_ms is not None:
+        row["published_by_ms"] = previous.published_by_ms
+    if reason := previous.publication_status(current.timestamp):
+        row["status"] = reason
         return
     if previous.ladder is None or previous.ladder.get("schema") != MULTITICK_LADDER_SCHEMA:
         row["status"] = "missing_multitick_ladder"
@@ -275,7 +277,6 @@ def _leg_diagnostic(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             or leg["transfer_log_index"] <= row["log_index"]
             or leg["quote_block_hash"] != row["parent_hash"]
             or leg["quote_block_number"] + 1 != row["block_number"]
-            or leg["quoted_at_ms"] >= row["child_timestamp"] * 1000
             or any(leg[k] != row[k] for k in _SWAP_FIELDS)
             or (
                 leg["delivery"] in ("forwarded", "burned")
@@ -284,7 +285,7 @@ def _leg_diagnostic(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         ):
             raise ValueError("inconsistent pool leg evidence")
         plans.add(leg["plan_sha256"])
-        errors[row["pool_id"]].append(_error(leg))
+        errors[row["pool_id"]].append(_error(leg, child_timestamp=row["child_timestamp"]))
     if len(plans) > 1:
         raise ValueError("mixed pool leg quote plans")
 
@@ -335,12 +336,11 @@ def natural_gate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 or row.get("event_status") != "candidate"
                 or row["quote_block_hash"] != row["parent_hash"]
                 or row["quote_block_number"] + 1 != row["block_number"]
-                or row["quoted_at_ms"] >= row["child_timestamp"] * 1000
                 or row.get("counts_toward_threshold") is not (status == "matched")
             ):
                 raise ValueError("inconsistent natural comparison")
             plans.add(row["plan_sha256"])
-            error = _error(row)
+            error = _error(row, child_timestamp=row["child_timestamp"])
             by_order[row["pool_id"], row["prior_same_pool_transactions"] > 0].append(error)
         if row["direction"] == "reth_to_eth":
             if row.get("reth_out_wei") is not None or row.get("realized_eth_in_wei") is not None:

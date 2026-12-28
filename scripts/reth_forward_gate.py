@@ -10,7 +10,12 @@ from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from typing import Any
 
-from scripts.replay_reth_direct_quotes import POOL_IDS, THRESHOLD_BPS, summarize_errors
+from scripts.replay_reth_direct_quotes import (
+    POOL_IDS,
+    THRESHOLD_BPS,
+    _publication_status,
+    summarize_errors,
+)
 
 
 def _wei(row: Mapping[str, Any], key: str) -> int:
@@ -23,8 +28,17 @@ def _wei(row: Mapping[str, Any], key: str) -> int:
     return amount
 
 
-def _error(row: Mapping[str, Any]) -> Fraction:
+def _error(row: Mapping[str, Any], *, child_timestamp: int | None = None) -> Fraction:
     """Recompute from integer costs and reject incompatible cohort labels or ratios."""
+    # Legacy aggregate-only rows can lack timing fields. A supplied clock must
+    # be complete and consistent, including for a diagnostic nested pool leg.
+    if child_timestamp is not None or any(
+        key in row for key in ("quoted_at_ms", "published_by_ms", "child_timestamp")
+    ):
+        generated = row.get("quoted_at_ms")
+        cutoff = row.get("child_timestamp") if child_timestamp is None else child_timestamp
+        if _publication_status(generated, row.get("published_by_ms", generated), cutoff):
+            raise ValueError("unverified timely publication")
     if (
         row.get("pool_id") not in POOL_IDS
         or row.get("fill_match") != "exact"

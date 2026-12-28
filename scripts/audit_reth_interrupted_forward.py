@@ -30,7 +30,8 @@ from scripts.replay_reth_direct_quotes import (
     _int,
     _utc_ms,
 )
-from scripts.replay_reth_forward import _availability, _read_capture
+from scripts.replay_reth_forward import _check_window_timing, _read_capture
+from scripts.reth_forward_availability import fixed_quote_status, quote_availability
 from scripts.reth_forward_headers import HeaderAudit
 from scripts.reth_forward_journal import ForwardJournal
 from scripts.reth_natural_gate import check_closing_prices
@@ -107,6 +108,34 @@ class _InterruptedPoll(_CaptureReader):
         return polls + 1
 
 
+def _target_activity(
+    frames: Sequence[Frame], raw: SynchronousReceipts, sizes: set[str]
+) -> dict[str, Any]:
+    """Limit both sides of the diagnostic to this interval. Never price a fill here."""
+    events: list[dict[str, Any]] = []
+    offers: Counter[str] = Counter()
+    parent = None
+    for frame in frames:
+        rows = raw.natural_events[frame.number]
+        events.extend(rows)
+        for row in rows:
+            if row["direction"] == "eth_to_reth":
+                offers[fixed_quote_status(parent, frame, row, sizes)] += 1
+        parent = frame
+    buys = [e for e in events if e["direction"] == "eth_to_reth"]
+    hits = sum(e["reth_out_wei"] in sizes for e in buys)
+    return {
+        "target_swaps": len(events),
+        "target_transactions": len({e["tx_hash"] for e in events}),
+        "by_pool": {pid: sum(e["pool_id"] == pid for e in events) for pid in POOL_IDS},
+        "pools_with_buys": len({e["pool_id"] for e in buys}),
+        "forward_events": len(buys),
+        "exact_quantity_hits_only": hits,
+        "quantity_hit_rate_bps": hits * 10_000 // len(buys) if buys else None,
+        "fixed_quote_status_counts": dict(offers),
+    }
+
+
 def _audit(
     evidence: _InterruptedPoll, pin: str, expected_blocks: int, preceding_windows: Sequence[Path]
 ) -> dict[str, Any]:
@@ -136,29 +165,19 @@ def _audit(
         raw = SynchronousReceipts()
         frames, ledger, panel, receipts = _read_capture(window, raw, prior, journal=history)
         if prior is not None:
-            last = prefix[-1]
-            if (
-                frames[0].number != prior.number + 1
-                or frames[0].parent_hash != prior.block_hash
-                or _utc_ms(window.report["started_at"]) < _utc_ms(last["retrieved_at"])
-                or ledger["first_reservation_ms"]
-                < last["last_reservation_ms"]
-                + max(last["min_interval_ms"], ledger["min_interval_ms"])
-            ):
-                raise ValueError("nonconsecutive or overlapping resumed windows")
+            _check_window_timing(prefix[-1], ledger, started_at=window.report["started_at"])
+            if frames[0].number != prior.number + 1 or frames[0].parent_hash != prior.block_hash:
+                raise ValueError("nonconsecutive resumed windows")
         fills = decode_all_receipt_fills(panel, receipts, classify_burners(panel))
         if len(fills) != len(receipts) or {f["tx_hash"] for f in fills} != receipts.keys():
             raise ValueError("incomplete burn receipt projection")
-        events = []
         for frame in frames:
             if preceding_windows:
                 txs = {tx.lower() for tx in raw.headers[frame.number]["transactions"]}
                 if not transactions.isdisjoint(txs):
                     raise ValueError("repeated transaction across resumed windows")
                 transactions.update(txs)
-            rows = raw.natural_events[frame.number]
-            check_closing_prices(prior, frame, rows)
-            events.extend(rows)
+            check_closing_prices(prior, frame, raw.natural_events[frame.number])
             prior = frame
         if window is not evidence:
             prefix.append(
@@ -178,11 +197,18 @@ def _audit(
     history.verify()
     if prefix:
         ledger["preceding_windows"] = prefix
+    sizes = set(evidence.plan["sizes_wei"])
     if evidence.head_conflict is not None:
         ledger["head_conflict"] = evidence.head_conflict
-    sizes = set(evidence.plan["sizes_wei"])
-    buys = [e for e in events if e["direction"] == "eth_to_reth"]
-    hits = sum(e["reth_out_wei"] in sizes for e in buys)
+        # Keep the complete observed stream above the diagnostic cut. Neither branch
+        # can supply a verified child for the last parent in the common prefix.
+        common = frames[:-1]
+        ledger["undisputed"] = {
+            "blocks": len(common),
+            "to_block": common[-1].number if common else None,
+            **_target_activity(common, raw, sizes),
+            "availability": quote_availability(common, multitick=True),
+        }
     data = {
         "schema": "oasis.reth-interrupted-forward-audit.v1",
         "scope": "completed_frames_before_terminal_poll_failure",
@@ -217,14 +243,9 @@ def _audit(
             "univ4_swaps": raw.manager_counts["univ4_swaps"],
             "swap_transactions": raw.manager_counts["swap_transactions"],
             "blocks_with_swaps": raw.manager_counts["blocks_with_swaps"],
-            "target_swaps": len(events),
-            "target_transactions": len({e["tx_hash"] for e in events}),
-            "by_pool": {pid: sum(e["pool_id"] == pid for e in events) for pid in POOL_IDS},
-            "forward_events": len(buys),
-            "exact_quantity_hits_only": hits,
-            "quantity_hit_rate_bps": hits * 10_000 // len(buys) if buys else None,
+            **_target_activity(frames, raw, sizes),
         },
-        "availability": _availability(frames, multitick=True),
+        "availability": quote_availability(frames, multitick=True),
         **ledger,
         "requests_used": 0,
         "acceptance_evaluated": False,

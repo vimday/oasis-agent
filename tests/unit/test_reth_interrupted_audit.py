@@ -76,6 +76,9 @@ def test_audit_only_counts_complete_blocks_and_includes_failed_poll(
     assert audit["scan"]["blocks"] == poll - 1
     assert audit["scan"]["target_swaps"] == audit["scan"]["exact_quantity_hits_only"] == poll - 2
     assert audit["scan"]["quantity_hit_rate_bps"] == (10_000 if poll == 3 else None)
+    assert "undisputed" not in audit
+    assert audit["scan"]["fixed_quote_status_counts"] == ({"available": 1} if poll == 3 else {})
+    assert audit["scan"]["pools_with_buys"] == poll - 2
     assert audit["acceptance_evaluated"] is False
     assert audit["counts_toward_5bps_gate"] is False
     assert audit["promotion_evaluated"] is False

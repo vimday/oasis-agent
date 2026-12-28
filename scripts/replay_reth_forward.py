@@ -7,13 +7,13 @@ import sqlite3
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 from oasis_agent.evidence.sqlite_snapshot import original_rollback_file
 from oasis_agent.fastpath.burn_competition import BurnPanel, classify_burners
-from oasis_agent.fastpath.reth_direct_quotes import direct_quotes_for_size
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
 from scripts import run_reth_burn_live_shadow as shadow
@@ -30,6 +30,11 @@ from scripts.replay_reth_direct_quotes import (
     _utc_ms,
 )
 from scripts.reth_burn_funding import burn_funding_diagnostic
+from scripts.reth_forward_availability import (
+    fixed_quote_status,
+    observation_summary,
+    quote_availability,
+)
 from scripts.reth_forward_gate import forward_gate
 from scripts.reth_forward_journal import ForwardJournal
 from scripts.reth_forward_receipts import build_forward_panel
@@ -92,7 +97,19 @@ def _slot_poll_summary(
     }
 
 
-def _ledger(evidence: _CaptureReader, frames: Sequence[Frame]) -> dict[str, Any]:
+def _check_window_timing(
+    previous: Mapping[str, Any], current: Mapping[str, Any], *, started_at: str
+) -> None:
+    """Check both the whole-second session clocks and the exact reservation interval."""
+    interval = max(previous["min_interval_ms"], current["min_interval_ms"])
+    if (
+        _utc_ms(started_at) < _utc_ms(previous["retrieved_at"])
+        or current["first_reservation_ms"] < previous["last_reservation_ms"] + interval
+    ):
+        raise ValueError("overlapping forward windows or reservation intervals")
+
+
+def _ledger(evidence: _CaptureReader, frames: list[Frame]) -> dict[str, Any]:
     """Verify the reservation chain, then bind each quote to its local I/O interval."""
     path = evidence.root / shadow.LEDGER_NAME
     report = evidence.report
@@ -111,19 +128,29 @@ def _ledger(evidence: _CaptureReader, frames: Sequence[Frame]) -> dict[str, Any]
         digest = budget.db.execute(
             "SELECT digest FROM rpc_usage ORDER BY seq DESC LIMIT 1"
         ).fetchone()[0]
-    if (
-        stamps[0] < _utc_ms(report["started_at"])
-        or stamps[-1] >= _utc_ms(report["retrieved_at"]) + 1000
-    ):
+    finished_ms = _utc_ms(report["retrieved_at"])
+    if stamps[0] < _utc_ms(report["started_at"]) or stamps[-1] >= finished_ms + 1000:
         raise ValueError("reservation outside shadow clock interval")
-    for frame in frames:
+    for index, frame in enumerate(frames):
+        published_by_ms = stamps[frame.logs_id - 1]
         if not (
             stamps[frame.state_id - 1]
             <= stamps[frame.tick_id - 1]
             <= frame.quoted_at_ms
-            <= stamps[frame.logs_id - 1]
+            <= published_by_ms
         ):
             raise ValueError("quote clock outside state and logs reservations")
+        frames[index] = replace(frame, published_by_ms=published_by_ms)
+        if evidence.requires_journal:
+            # The first subsequent poll ends this frame, even if it returned
+            # a duplicate, a competing head or an HTTP error. Admission is in whole seconds.
+            end = frame.logs_id
+            while end < len(stamps) and evidence.entries[end]["method"] != "eth_getBlockByNumber":
+                end += 1
+            upper_ms = stamps[end] if end < len(stamps) else finished_ms
+            observed = _int(report["blocks"][index]["safety"]["observed_at"], "admission time")
+            if not stamps[end - 1] // 1000 <= observed <= upper_ms // 1000:
+                raise ValueError("admission outside the frame's reservation interval")
     return {
         "ledger_tail_sha256": digest,
         "first_reservation_ms": stamps[0],
@@ -135,165 +162,6 @@ def _ledger(evidence: _CaptureReader, frames: Sequence[Frame]) -> dict[str, Any]
             if "slot_poll" in evidence.config
             else {}
         ),
-    }
-
-
-def _level_status(
-    frame: Frame, quote: Mapping[str, Any], single: Mapping[str, Any] | None = None
-) -> str:
-    if quote["status"] == "quoted" and not frame.depth_verified(
-        quote["pool_id"], int(quote["reth_out_wei"]), quote["eth_in_wei"], single
-    ):
-        return "bitmap_not_revalidated"
-    return str(quote["status"])
-
-
-def _fixed_quote_status(
-    parent: Frame | None, current: Frame, row: Mapping[str, Any], sizes: set[str]
-) -> str:
-    """Measure the offer independently of whether the receipt qualifies as a direct fill."""
-    if row["direction"] != "eth_to_reth":
-        return "other_direction"
-    if row["reth_out_wei"] not in sizes:
-        return "amount_not_preissued"
-    if parent is None:
-        return "missing_parent_capture"
-    if parent.quoted_at_ms >= current.timestamp * 1000:
-        return "late_quote"
-    if parent.ladder is None:
-        raise ValueError("missing pinned parent ladder")
-    for level in parent.ladder["levels"]:
-        if level["reth_out_wei"] == row["reth_out_wei"]:
-            for quote in level["quotes"]:
-                if quote["pool_id"] == row["pool_id"]:
-                    status = _level_status(parent, quote)
-                    if status == "bitmap_not_revalidated":
-                        return status
-                    return "available" if status == "quoted" else "unpriced"
-    raise ValueError("pinned level missing from verified parent")
-
-
-def _availability(
-    frames: Sequence[Frame], *, multitick: bool, preceding: Frame | None = None
-) -> dict[str, Any]:
-    """Count publication opportunities separately from actual traded quantities."""
-    counts: dict[str, Counter[str]] = {pid: Counter() for pid in POOL_IDS}
-    timely: dict[str, Counter[str]] = {pid: Counter() for pid in POOL_IDS}
-    single_counts: dict[str, Counter[str]] = {pid: Counter() for pid in POOL_IDS}
-    changes: dict[str, Counter[str]] = {pid: Counter() for pid in POOL_IDS}
-    crossed: dict[str, Counter[int]] = {pid: Counter() for pid in POOL_IDS}
-    maxima: dict[str, list[int]] = {pid: [] for pid in POOL_IDS}
-    baseline: dict[str, list[int]] = {pid: [] for pid in POOL_IDS}
-    lead = [b.timestamp * 1000 - a.quoted_at_ms for a, b in pairwise(frames)]
-    for index, frame in enumerate(frames):
-        if frame.ladder is None:
-            raise ValueError("missing forward quote ladder")
-        high: dict[str, int] = {}
-        single_high: dict[str, int] = {}
-        for level in frame.ladder["levels"]:
-            amount = int(level["reth_out_wei"])
-            single = (
-                {q["pool_id"]: q for q in direct_quotes_for_size(frame.pools, amount)}
-                if multitick
-                else {}
-            )
-            for quote in level["quotes"]:
-                pid = quote["pool_id"]
-                status = _level_status(frame, quote, single.get(pid))
-                if multitick:
-                    ref = single[pid]
-                    single_counts[pid][ref["status"]] += 1
-                    if ref["status"] == "quoted":
-                        single_high[pid] = max(amount, single_high.get(pid, 0))
-                    if status == "quoted":
-                        high[pid] = max(amount, high.get(pid, 0))
-                        crossed[pid][quote["ticks_crossed"]] += 1
-                        if ref["status"] != "quoted":
-                            changes[pid]["newly_quotable"] += 1
-                    elif ref["status"] == "quoted":
-                        changes[pid]["lost"] += 1
-                counts[pid][status] += 1
-                if index < len(lead) and lead[index] > 0 and status == "quoted":
-                    timely[pid][level["reth_out_wei"]] += 1
-        for pid, value in high.items():
-            maxima[pid].append(value)
-        for pid, value in single_high.items():
-            baseline[pid].append(value)
-
-    # A boundary pair belongs to its child window. Never count that parent twice
-    # in the per-block depth totals, even when the new session repeats its header.
-    if preceding is not None:
-        if preceding.ladder is None:
-            raise ValueError("missing boundary ladder")
-        lead.append(frames[0].timestamp * 1000 - preceding.quoted_at_ms)
-        if lead[-1] > 0:
-            for level in preceding.ladder["levels"]:
-                for quote in level["quotes"]:
-                    if _level_status(preceding, quote) == "quoted":
-                        timely[quote["pool_id"]][level["reth_out_wei"]] += 1
-
-    def best_rung(values: list[int]) -> dict[str, Any]:
-        return {
-            "blocks_without_quote": len(frames) - len(values),
-            "min_wei": str(min(values)) if values else None,
-            "max_wei": str(max(values)) if values else None,
-        }
-
-    def depth(pid: str) -> dict[str, Any]:
-        return {
-            "single_tick_status_counts": dict(single_counts[pid]),
-            "single_tick_quoted": single_counts[pid]["quoted"],
-            "multitick_quoted": counts[pid]["quoted"],
-            "newly_quotable": changes[pid]["newly_quotable"],
-            "lost": changes[pid]["lost"],
-            "single_tick_max_rung_reth": best_rung(baseline[pid]),
-            "multitick_max_rung_reth": best_rung(maxima[pid]),
-            "ticks_crossed_counts": {str(k): v for k, v in sorted(crossed[pid].items())},
-            "max_ticks_crossed": max(crossed[pid], default=None),
-        }
-
-    return {
-        "parent_child_pairs": len(lead),
-        "quoted_before_child": sum(t > 0 for t in lead),
-        "late_quotes": sum(t <= 0 for t in lead),
-        "minimum_lead_ms": min(lead, default=None),
-        "maximum_lead_ms": max(lead, default=None),
-        "by_pool": {
-            pid: {
-                "level_status_counts": dict(counts[pid]),
-                "timely_quotes_by_reth_wei": dict(timely[pid]),
-                **({"depth": depth(pid)} if multitick else {}),
-            }
-            for pid in POOL_IDS
-        },
-    }
-
-
-def _observation(
-    windows: Sequence[dict[str, Any]], gaps: int, expected: int | None
-) -> dict[str, Any]:
-    """Roll up disjoint natural scans, including each verified boundary exactly once."""
-    blocks = sum(w["blocks"] for w in windows)
-    if expected is not None and (gaps or blocks != expected):
-        raise ValueError("expected contiguous block count not met")
-    availability = [w["availability"] for w in windows]
-    pairs = sum(a["parent_child_pairs"] for a in availability)
-    if pairs != blocks - len(windows) + sum(w["boundary_lead_ms"] is not None for w in windows):
-        raise ValueError("incomplete parent-child coverage")
-    by_pool = {}
-    for pid in POOL_IDS:
-        timely: Counter[str] = Counter()
-        for item in availability:
-            timely.update(item["by_pool"][pid]["timely_quotes_by_reth_wei"])
-        by_pool[pid] = {"timely_quotes_by_reth_wei": dict(timely)}
-    return {
-        "observed_blocks": blocks,
-        "expected_contiguous_blocks": expected,
-        "contiguous": gaps == 0,
-        "parent_child_pairs": pairs,
-        "quoted_before_child": sum(a["quoted_before_child"] for a in availability),
-        "late_quotes": sum(a["late_quotes"] for a in availability),
-        "by_pool": by_pool,
     }
 
 
@@ -368,7 +236,7 @@ def _burn_sizes(
             prior
             and prior.number + 1 == frame.number
             and prior.block_hash == frame.parent_hash
-            and prior.quoted_at_ms < frame.timestamp * 1000
+            and prior.publication_status(frame.timestamp) is None
         ):
             source = "preceding_window" if prior is previous else "same_window"
             collateral = str(prior.collateral_wei)
@@ -407,6 +275,8 @@ def _read_capture(
     if {f"rpc/{p.name}" for p in (evidence.root / "rpc").iterdir()} != expected_files:
         raise ValueError("unaccounted RPC evidence")
     ledger = _ledger(evidence, frames)
+    if any(frame.published_by_ms is None for frame in frames):
+        raise ValueError("missing synchronous quote publication bound")
     report = evidence.report
     journal.include(evidence, frames)
     if "slot_poll" in evidence.config:
@@ -496,7 +366,7 @@ def _window(
             events = raw.natural_events[frame.number]
             check_closing_prices(parent, frame, events)
             for event in compare_natural_block(parent, frame, events):
-                event["fixed_quote_status"] = _fixed_quote_status(parent, frame, event, sizes)
+                event["fixed_quote_status"] = fixed_quote_status(parent, frame, event, sizes)
                 natural_rows.append(event)
             parent = frame
         reused = {r["tx_hash"] for r in natural_rows if r["receipt_reused"]}
@@ -557,11 +427,11 @@ def _window(
             "capture_requests": evidence.index,
             "probe_size_reth_wei": str(evidence.probe),
             "coverage": comparison["coverage"],
-            "boundary_lead_ms": frames[0].timestamp * 1000 - preceding.quoted_at_ms
+            "boundary_lead_ms": frames[0].timestamp * 1000 - preceding.publication_bound_ms
             if preceding
             else None,
             "preceding_quote_report_sha256": preceding.report_hash if preceding else None,
-            "availability": _availability(
+            "availability": quote_availability(
                 frames, multitick=evidence.multitick, preceding=preceding
             ),
             **scan,
@@ -649,14 +519,12 @@ def replay_forward(
             raise ValueError("mixed single-tick and multitick windows")
         if windows:
             last = windows[-1]
+            _check_window_timing(last, window, started_at=window["started_at"])
             gap = window["from_block"] - last["to_block"] - 1
             if (
                 gap < 0
                 or window["shadow_source_sha256"] != last["shadow_source_sha256"]
                 or window["first_timestamp"] <= last["last_timestamp"]
-                or window["first_reservation_ms"]
-                < last["last_reservation_ms"]
-                + max(window["min_interval_ms"], last["min_interval_ms"])
                 or (gap == 0 and window["parent_hash"] != last["head_hash"])
                 or (gap > 0 and window["parent_hash"] in seen_blocks)
             ):
@@ -714,14 +582,13 @@ def replay_forward(
     if expected_slot_poll_ms is not None:
         data["expected_slot_poll_ms"] = list(expected_slot_poll_ms)
     if has_natural or expected_contiguous_blocks is not None or minimum_timely_bps is not None:
-        observation = _observation(windows, gaps, expected_contiguous_blocks)
+        observation = observation_summary(windows, gaps, expected_contiguous_blocks)
         if minimum_timely_bps is not None:
             pairs = observation["parent_child_pairs"]
-            timely = observation["quoted_before_child"]
+            timely = observation["all_pools_quoted_before_child"]
             if not pairs or timely * 10_000 < pairs * minimum_timely_bps:
                 raise ValueError("insufficient timely parent-child quotes")
             observation["minimum_timely_bps"] = minimum_timely_bps
-            observation["timely_share_bps"] = timely * 10_000 // pairs
         data["observation"] = observation
     if has_natural:
         published = tuple(int(n) for n in windows[0]["natural_scan"]["sizes_wei"])
@@ -748,7 +615,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--minimum-timely-bps",
         type=int,
-        help="Require a nonempty set of parent-child pairs and this fraction quoted on time",
+        help="Require this share of adjacent pairs with a timely valid fixed quote in every pool",
     )
     parser.add_argument(
         "--expected-slot-poll-ms",
@@ -805,6 +672,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "natural_matched_quotes": natural["matched_quotes"],
             "natural_missing_pool_samples": natural["missing_pool_samples"],
             "observed_blocks": result["observation"]["observed_blocks"],
+            "timely_share_bps": result["observation"]["timely_share_bps"],
+            "publication_unconfirmed": result["observation"]["publication_unconfirmed"],
             "forward_events": coverage["forward_events"],
             "standard_matches": coverage["baseline"]["fixed_matches"],
             "additional_matches": coverage["additional"]["fixed_matches"],
