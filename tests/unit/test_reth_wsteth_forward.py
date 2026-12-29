@@ -16,6 +16,7 @@ import pytest
 from eth_abi.abi import decode as abi_decode
 from eth_abi.abi import encode as abi_encode
 
+from oasis_agent.fastpath.bridge import FastpathUnavailableError
 from oasis_agent.fastpath.burn_competition import RETH_TOKEN, TOKENS_BURNED_TOPIC0
 from oasis_agent.fastpath.cl_depth_quote import (
     WAD,
@@ -54,8 +55,10 @@ from oasis_agent.fastpath.reth_wsteth_quoter import (
     UNIV4_WSTETH_RETH_SECONDARY_POOL_ID,
     UNIV4_WSTETH_RETH_SECONDARY_TICK_SPACING,
     UNIV4_WSTETH_RETH_SECONDARY_VENUE,
+    compare_two_hop_gas_breakeven,
     quote_univ4_wsteth_reth_exact_out,
     quote_wsteth_two_hop_exact_out,
+    select_best_wsteth_two_hop_quote,
     wsteth_two_hop_ladder_plan,
 )
 from oasis_agent.models.common import canonical_json, sha256_hex
@@ -2209,3 +2212,685 @@ def test_tampered_v4_swaps_logs_and_late_publication_fail_closed(tmp_path: Path)
     clean_dir, clean_plan_sha = _run_clean_capture(tmp_path, "legacy_compat")
     legacy_replayed = replay.replay_wsteth_forward(clean_dir / shadow.REPORT_NAME, clean_plan_sha)
     assert "natural_v4_swap_validation" not in legacy_replayed
+
+
+# ---------------------------------------------------------------------------
+# Wave 29 Track 2: Live Rust FastpathBridge shadow differential tests
+# ---------------------------------------------------------------------------
+
+# Live Ethereum Mainnet block 26,725,708 snapshot (Wave 27 Aleph capture).
+_BLK_26725708_RATE_WAD = 1_178_627_113_708_307_255
+_BLK_26725708_BASE_FEE = 53_413_247
+_BLK_26725708_EKUBO_RAW = 37_507_896_968_367_369_079_062_658_470
+_BLK_26725708_EKUBO_TICK = -224_849
+_BLK_26725708_EKUBO_LIQ = 1_280_718_491_661_846_044_347_444
+_BLK_26725708_PRIM_SQRT = 82_344_928_861_601_755_522_932_526_453
+_BLK_26725708_PRIM_TICK = 771
+_BLK_26725708_PRIM_PROTO = 102_425
+_BLK_26725708_PRIM_LIQ = 22_736_421_999_769_337_835_184
+_BLK_26725708_SEC_SQRT = 82_381_538_302_586_703_777_898_095_756
+_BLK_26725708_SEC_TICK = 780
+_BLK_26725708_SEC_PROTO = 1_638_800
+_BLK_26725708_SEC_LIQ = 6_439_470_205_406_877_788_495
+
+
+def _encode_live_mainnet_multicall(
+    block_number: int,
+    *,
+    exchange_rate_wad: int = _BLK_26725708_RATE_WAD,
+    collateral_wei: int = 0,
+    primary_subcall_failed: bool = False,
+) -> str:
+    items: list[tuple[bool, bytes]] = [
+        (True, _u256_word(block_number)),
+        (True, _u256_word(exchange_rate_wad)),
+        (True, _u256_word(collateral_wei)),
+        (
+            True,
+            encode_ekubo_pool_state_word(
+                _BLK_26725708_EKUBO_RAW,
+                _BLK_26725708_EKUBO_TICK,
+                _BLK_26725708_EKUBO_LIQ,
+            ),
+        ),
+    ]
+    for pid in CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS:
+        if pid == UNIV4_WSTETH_RETH_SECONDARY_POOL_ID:
+            items.append(
+                (
+                    True,
+                    _encode_slot0(
+                        _BLK_26725708_SEC_SQRT,
+                        _BLK_26725708_SEC_TICK,
+                        _BLK_26725708_SEC_PROTO,
+                        UNIV4_WSTETH_RETH_SECONDARY_LP_FEE,
+                    ),
+                )
+            )
+            items.append((True, _u256_word(_BLK_26725708_SEC_LIQ)))
+        elif primary_subcall_failed:
+            items.append((False, b""))
+            items.append((False, b""))
+        else:
+            items.append(
+                (
+                    True,
+                    _encode_slot0(
+                        _BLK_26725708_PRIM_SQRT,
+                        _BLK_26725708_PRIM_TICK,
+                        _BLK_26725708_PRIM_PROTO,
+                        UNIV4_WSTETH_RETH_PRIMARY_LP_FEE,
+                    ),
+                )
+            )
+            items.append((True, _u256_word(_BLK_26725708_PRIM_LIQ)))
+    return "0x" + abi_encode(["(bool,bytes)[]"], [items]).hex()
+
+
+class _FakeWstethTwoHopBridge:
+    """Deterministic Python-emulated FastpathBridge with optional 1-wei perturbation injection."""
+
+    def __init__(
+        self,
+        *,
+        perturb_call_index: int | None = None,
+        perturb_size_wei: int | None = None,
+        eth_in_delta_wei: int = 0,
+    ) -> None:
+        self.perturb_call_index = perturb_call_index
+        self.perturb_size_wei = perturb_size_wei
+        self.eth_in_delta_wei = eth_in_delta_wei
+        self.calls: list[dict[str, Any]] = []
+
+    def evaluate_wsteth_two_hop(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        call_idx = len(self.calls)
+        self.calls.append(copy.deepcopy(dict(request)))
+        ekubo_pool = request["ekubo_pool"]
+        v4_pools = request["v4_pools"]
+        sizes_wei = request["reth_out_sizes_wei"]
+        ekubo_ticks = request.get("ekubo_ticks", ())
+        v4_ticks_by_pool = request.get("v4_ticks_by_pool", {})
+        max_ticks = int(request["max_ticks"])
+        exchange_rate_wad = request.get("exchange_rate_wad")
+        gas_used = request.get("gas_used")
+        base_fee_wei = request.get("base_fee_wei")
+        atomic_gas = int(request.get("atomic_gas_used", shadow.DEFAULT_OUR_EXECUTOR_GAS))
+        comp_gas = int(request.get("competitor_gas_used", shadow.DEFAULT_COMPETITOR_GAS))
+
+        results: list[dict[str, Any]] = []
+        for size in sizes_wei:
+            sel = select_best_wsteth_two_hop_quote(
+                ekubo_pool,
+                v4_pools,
+                size,
+                ekubo_ticks=ekubo_ticks,
+                v4_ticks_by_pool=v4_ticks_by_pool,
+                max_ticks=max_ticks,
+                exchange_rate_wad=exchange_rate_wad,
+                gas_used=gas_used,
+                base_fee_wei=base_fee_wei,
+            )
+            be: dict[str, Any] | None = None
+            if (
+                sel["selected_quote"] is not None
+                and exchange_rate_wad is not None
+                and base_fee_wei is not None
+            ):
+                be = compare_two_hop_gas_breakeven(
+                    sel["selected_quote"],
+                    base_fee_wei=base_fee_wei,
+                    atomic_gas_used=atomic_gas,
+                    competitor_gas_used=comp_gas,
+                )
+            entry = {**sel, "gas_breakeven": be}
+            if (
+                self.perturb_call_index == call_idx
+                and self.perturb_size_wei == size
+                and self.eth_in_delta_wei != 0
+                and entry["eth_in_wei"] is not None
+                and entry["selected_quote"] is not None
+            ):
+                entry = copy.deepcopy(entry)
+                delta = self.eth_in_delta_wei
+                entry["eth_in_wei"] += delta
+                sel_q = entry["selected_quote"]
+                sel_q["eth_in_wei"] += delta
+                if sel_q["gross_spread_wei"] is not None:
+                    sel_q["gross_spread_wei"] -= delta
+                if sel_q["net_before_bribe_wei"] is not None:
+                    sel_q["net_before_bribe_wei"] -= delta
+                sel_pid = entry["selected_v4_pool_id"]
+                if sel_pid in entry["pool_quotes"] and entry["pool_quotes"][sel_pid] is not sel_q:
+                    entry["pool_quotes"][sel_pid]["eth_in_wei"] += delta
+                if entry["gas_breakeven"] is not None:
+                    entry["gas_breakeven"]["eth_in_wei"] += delta
+                    entry["gas_breakeven"]["gross_spread_wei"] -= delta
+                    entry["gas_breakeven"]["atomic_net_before_bribe_wei"] -= delta
+                    entry["gas_breakeven"]["competitor_net_before_bribe_wei"] -= delta
+            results.append(entry)
+
+        return {
+            "schema": shadow.RUST_WSTETH_TWO_HOP_SCHEMA,
+            "eth_in_unit": "ETH_wei",
+            "wsteth_intermediate_unit": "wstETH_wei",
+            "reth_out_unit": "rETH_wei",
+            "leg1_pool_id": EKUBO_ETH_WSTETH_POOL_ID,
+            "leg2_pool_ids": list(CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS),
+            "max_ticks": max_ticks,
+            "results": results,
+            "counts_toward_direct_5bps_gate": False,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+        }
+
+
+def test_rust_wsteth_shadow_live_bridge_0wei_parity_and_replay(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real compiled Rust FastpathBridge 0-wei shadow parity + replay across mainnet snapshots."""
+    try:
+        shadow._resolve_rust_wsteth_bridge(None)
+    except FastpathUnavailableError as exc:
+        pytest.skip(f"liboasis_core shared library unavailable: {exc}")
+
+    # 1. Multi-block mainnet-derived campaign covering:
+    #    - Block 0: Wave 23 slot0 snapshot
+    #    - Block 1: Live block 26,725,708 snapshot (primary->secondary fallback at 1 rETH)
+    #    - Block 2: Live block 26,725,708 with primary subcall_failed (unusable pool -> secondary)
+    b0, b1, b2 = 26_725_707, 26_725_708, 26_725_709
+    t0, t1, t2 = _TS_BASE, _TS_BASE + 12, _TS_BASE + 24
+    h0 = _make_header(b0, timestamp=t0, base_fee_wei=_BASE_FEE_WEI)
+    h1 = _make_header(b1, timestamp=t1, base_fee_wei=_BLK_26725708_BASE_FEE)
+    h2 = _make_header(b2, timestamp=t2, base_fee_wei=_BLK_26725708_BASE_FEE + 10_000_000)
+
+    mc0 = _encode_multicall_reply(b0, collateral_wei=10**16)
+    mc1 = _encode_live_mainnet_multicall(b1, collateral_wei=0, primary_subcall_failed=False)
+    mc2 = _encode_live_mainnet_multicall(b2, collateral_wei=0, primary_subcall_failed=True)
+
+    def _make_server_and_clock() -> tuple[_SyntheticRpcServer, Callable[[], int]]:
+        srv = _SyntheticRpcServer(
+            head_sequence=(h0, h1, h2),
+            multicall_by_hash={h0["hash"]: mc0, h1["hash"]: mc1, h2["hash"]: mc2},
+            logs_by_hash={h0["hash"]: [], h1["hash"]: [], h2["hash"]: []},
+            receipts_by_tx={},
+        )
+        stamps = [
+            t0 * 1_000,
+            t0 * 1_000 + 100,
+            t0 * 1_000 + 400,
+            t0 * 1_000 + 800,
+            t0 * 1_000 + 1_200,
+            t0 * 1_000 + 1_600,
+            t1 * 1_000 + 300,
+            t1 * 1_000 + 700,
+            t1 * 1_000 + 1_100,
+            t1 * 1_000 + 1_500,
+            t2 * 1_000 + 300,
+            t2 * 1_000 + 700,
+            t2 * 1_000 + 1_100,
+            t2 * 1_000 + 1_500,
+            t2 * 1_000 + 1_900,
+        ]
+        pos_box = [0]
+
+        def _clk() -> int:
+            pos = pos_box[0]
+            pos_box[0] = pos + 1
+            return stamps[pos] if pos < len(stamps) else stamps[-1] + 400
+
+        return srv, _clk
+
+    srv_off, clk_off = _make_server_and_clock()
+    off_dir = tmp_path / "live_off"
+    rc_off = shadow.main(
+        [
+            "--out",
+            str(off_dir),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "30",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "200",
+        ],
+        http_post=srv_off,
+        clock=clk_off,
+    )
+    assert rc_off == 0
+    off_stdout = json.loads(capsys.readouterr().out)
+    assert "rust_blocks_exact_zero_wei" not in off_stdout
+    assert "rust_total_mismatches" not in off_stdout
+    off_report = json.loads((off_dir / shadow.REPORT_NAME).read_bytes())
+
+    srv_shadow, clk_shadow = _make_server_and_clock()
+    shadow_dir = tmp_path / "live_shadow"
+    rc_shadow = shadow.main(
+        [
+            "--out",
+            str(shadow_dir),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "30",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "200",
+            "--rust-two-hop-mode",
+            "shadow",
+        ],
+        http_post=srv_shadow,
+        clock=clk_shadow,
+    )
+    assert rc_shadow == 0
+    shadow_stdout = json.loads(capsys.readouterr().out)
+    assert shadow_stdout["rust_blocks_exact_zero_wei"] == 3
+    assert shadow_stdout["rust_total_mismatches"] == 0
+    plan_sha = str(shadow_stdout["plan_sha256"])
+
+    shadow_report = json.loads((shadow_dir / shadow.REPORT_NAME).read_bytes())
+    _assert_no_floats(shadow_report)
+    _assert_isolated(shadow_report)
+    assert shadow_report["config"]["rust_two_hop_mode"] == "shadow"
+
+    # Canonical Python ladder MUST remain 100% identical to off mode on every block!
+    for blk_off, blk_sh in zip(off_report["blocks"], shadow_report["blocks"], strict=True):
+        assert blk_sh["ladder"] == blk_off["ladder"]
+        parity = blk_sh["rust_shadow_parity"]
+        assert parity["mode"] == "shadow"
+        assert parity["schema"] == "oasis.rust-wsteth-two-hop-eval.v1"
+        assert parity["matched"] is True
+        assert parity["rungs_compared"] == 19
+        assert parity["mismatched_rungs"] == 0
+        assert parity["max_abs_diff_wei"] == "0"
+        assert parity["mismatches"] == []
+        assert type(parity["python_quote_us"]) is int and parity["python_quote_us"] >= 0
+        assert type(parity["rust_quote_us"]) is int and parity["rust_quote_us"] >= 0
+
+    r_sum = shadow_report["summary"]["rust_two_hop_shadow"]
+    _assert_isolated(r_sum)
+    assert r_sum["mode"] == "shadow"
+    assert r_sum["blocks_compared"] == 3
+    assert r_sum["blocks_exact_zero_wei"] == 3
+    assert r_sum["blocks_mismatched"] == 0
+    assert r_sum["total_rungs_compared"] == 57
+    assert r_sum["total_mismatches"] == 0
+    assert r_sum["max_abs_diff_wei"] == "0"
+    assert r_sum["all_zero_wei_matched"] is True
+    assert type(r_sum["median_python_us"]) is int and r_sum["median_python_us"] >= 0
+    assert type(r_sum["median_rust_us"]) is int and r_sum["median_rust_us"] >= 0
+    assert type(r_sum["total_python_us"]) is int
+    assert type(r_sum["total_rust_us"]) is int
+    if r_sum["total_rust_us"] > 0:
+        expected_ratio = Fraction(r_sum["total_python_us"], r_sum["total_rust_us"])
+        assert r_sum["speedup_ratio"] == {
+            "numerator": expected_ratio.numerator,
+            "denominator": expected_ratio.denominator,
+        }
+    else:
+        assert r_sum["speedup_ratio"] is None
+
+    # Offline zero-RPC replay verifies and reproduces rust_two_hop_shadow exactly!
+    replay_out = tmp_path / "live_shadow_replay.json"
+    rc_rep = replay.main(
+        [
+            "--shadow",
+            str(shadow_dir / shadow.REPORT_NAME),
+            "--expected-plan-sha256",
+            plan_sha,
+            "--out",
+            str(replay_out),
+        ]
+    )
+    assert rc_rep == 3  # zero 2-hop burns in this capture -> insufficient_evidence
+    rep_stdout = json.loads(capsys.readouterr().out)
+    assert rep_stdout["rust_all_zero_wei_matched"] is True
+    assert rep_stdout["rust_total_mismatches"] == 0
+    replayed = json.loads(replay_out.read_bytes())
+    _assert_no_floats(replayed)
+    _assert_isolated(replayed)
+    _assert_isolated(replayed["rust_two_hop_shadow"])
+    assert replayed["rust_two_hop_shadow"] == r_sum
+
+    # 2. Campaign WITH timely 2-hop burns + real Rust shadow -> replay.main exits 0!
+    burn_srv, burn_clk, _ = _build_three_block_campaign()
+    burn_dir = tmp_path / "live_burns_shadow"
+    burn_rep = shadow.run_wsteth_forward_shadow(
+        burn_dir,
+        max_blocks=3,
+        max_requests=40,
+        poll_interval_s=0,
+        min_interval_ms=200,
+        rust_two_hop_mode="shadow",
+        http_post=burn_srv,
+        clock=burn_clk,
+    )
+    burn_plan_sha = str(burn_rep["config"]["wsteth_two_hop_plan"]["plan_sha256"])
+    burn_replay_out = tmp_path / "live_burns_replay.json"
+    rc_burn_rep = replay.main(
+        [
+            "--shadow",
+            str(burn_dir / shadow.REPORT_NAME),
+            "--expected-plan-sha256",
+            burn_plan_sha,
+            "--out",
+            str(burn_replay_out),
+        ]
+    )
+    assert rc_burn_rep == 0
+    burn_replayed = json.loads(burn_replay_out.read_bytes())
+    assert burn_replayed["rust_two_hop_shadow"]["all_zero_wei_matched"] is True
+    assert burn_replayed["rust_two_hop_shadow"]["total_mismatches"] == 0
+
+
+def test_rust_wsteth_shadow_injected_1wei_mismatch_reported_honestly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An honest 1-wei mismatch from an injected bridge is captured and replayed fail-closed."""
+    server, clock, _ = _build_three_block_campaign()
+    mismatch_bridge = _FakeWstethTwoHopBridge(
+        perturb_call_index=1,
+        perturb_size_wei=10**17,
+        eth_in_delta_wei=1,
+    )
+    cap_dir = tmp_path / "mismatch_cap"
+    rc_cap = shadow.main(
+        [
+            "--out",
+            str(cap_dir),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "40",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "200",
+            "--rust-two-hop-mode",
+            "shadow",
+        ],
+        http_post=server,
+        clock=clock,
+        rust_bridge=mismatch_bridge,
+    )
+    assert rc_cap == 0
+    cap_stdout = json.loads(capsys.readouterr().out)
+    assert cap_stdout["rust_blocks_exact_zero_wei"] == 2
+    assert cap_stdout["rust_total_mismatches"] == 1
+    plan_sha = str(cap_stdout["plan_sha256"])
+
+    report = json.loads((cap_dir / shadow.REPORT_NAME).read_bytes())
+    _assert_no_floats(report)
+    _assert_isolated(report)
+    assert report["blocks"][0]["rust_shadow_parity"]["matched"] is True
+    assert report["blocks"][2]["rust_shadow_parity"]["matched"] is True
+
+    b1_parity = report["blocks"][1]["rust_shadow_parity"]
+    assert b1_parity["matched"] is False
+    assert b1_parity["rungs_compared"] == 19
+    assert b1_parity["mismatched_rungs"] == 1
+    assert b1_parity["max_abs_diff_wei"] == "1"
+    assert len(b1_parity["mismatches"]) == 1
+    m0 = b1_parity["mismatches"][0]
+    assert m0["reth_out_wei"] == str(10**17)
+    assert m0["max_abs_diff_wei"] == "1"
+    assert "eth_in_wei" in m0["fields"]
+    assert int(m0["rust"]["eth_in_wei"]) - int(m0["python"]["eth_in_wei"]) == 1
+
+    # Canonical Python ladder MUST retain the exact unperturbed Python eth_in_wei!
+    b1_lvl = next(
+        lvl for lvl in report["blocks"][1]["ladder"]["levels"] if lvl["reth_out_wei"] == str(10**17)
+    )
+    assert b1_lvl["best_eth_in_wei"] == m0["python"]["eth_in_wei"]
+
+    r_sum = report["summary"]["rust_two_hop_shadow"]
+    _assert_isolated(r_sum)
+    assert r_sum["blocks_compared"] == 3
+    assert r_sum["blocks_exact_zero_wei"] == 2
+    assert r_sum["blocks_mismatched"] == 1
+    assert r_sum["total_rungs_compared"] == 57
+    assert r_sum["total_mismatches"] == 1
+    assert r_sum["max_abs_diff_wei"] == "1"
+    assert r_sum["all_zero_wei_matched"] is False
+
+    # Replay accepts the honest mismatch record, recomputes aggregates, and fails closed (exit 3)!
+    replay_out = tmp_path / "mismatch_replay.json"
+    rc_rep = replay.main(
+        [
+            "--shadow",
+            str(cap_dir / shadow.REPORT_NAME),
+            "--expected-plan-sha256",
+            plan_sha,
+            "--out",
+            str(replay_out),
+        ]
+    )
+    assert rc_rep == 3
+    rep_stdout = json.loads(capsys.readouterr().out)
+    assert rep_stdout["within_threshold"] is True
+    assert rep_stdout["rust_all_zero_wei_matched"] is False
+    assert rep_stdout["rust_total_mismatches"] == 1
+
+    replayed = json.loads(replay_out.read_bytes())
+    _assert_no_floats(replayed)
+    _assert_isolated(replayed["rust_two_hop_shadow"])
+    assert replayed["rust_two_hop_shadow"] == r_sum
+    assert replayed["rust_two_hop_shadow"]["all_zero_wei_matched"] is False
+
+
+def test_rust_wsteth_shadow_tampered_parity_and_missing_lib_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Invalid mode, missing native lib, and every tampered rust_shadow_parity fail closed."""
+    # 1. Invalid rust_two_hop_mode raises ValueError.
+    for bad_mode in ("live", "on", "", True, 1):
+        with pytest.raises(ValueError, match="rust_two_hop_mode"):
+            shadow.run_wsteth_forward_shadow(
+                tmp_path / f"bad_mode_{bad_mode!r}",
+                rust_two_hop_mode=bad_mode,  # type: ignore[arg-type]
+            )
+
+    # 2. Missing native library fails closed BEFORE creating out_dir or issuing any RPC.
+    monkeypatch.delenv("OASIS_CORE_LIB_PATH", raising=False)
+    monkeypatch.setenv("OASIS_FASTPATH_LIB", str(tmp_path / "missing_liboasis_core.dylib"))
+    missing_dir = tmp_path / "missing_lib_out"
+    with pytest.raises(FastpathUnavailableError):
+        shadow.run_wsteth_forward_shadow(missing_dir, rust_two_hop_mode="shadow")
+    assert not missing_dir.exists()
+    rc_missing = shadow.main(["--out", str(missing_dir), "--rust-two-hop-mode", "shadow"])
+    assert rc_missing == 2
+    assert not missing_dir.exists()
+
+    # Build a clean shadow capture with an injected zero-mismatch fake bridge for tamper tests.
+    srv_ok, clk_ok, _ = _build_three_block_campaign()
+    tamp_dir = tmp_path / "tamper_shadow"
+    ok_rep = shadow.run_wsteth_forward_shadow(
+        tamp_dir,
+        max_blocks=3,
+        max_requests=40,
+        poll_interval_s=0,
+        min_interval_ms=200,
+        rust_two_hop_mode="shadow",
+        rust_bridge=_FakeWstethTwoHopBridge(),
+        http_post=srv_ok,
+        clock=clk_ok,
+    )
+    plan_sha = str(ok_rep["config"]["wsteth_two_hop_plan"]["plan_sha256"])
+    report_path = tamp_dir / shadow.REPORT_NAME
+    assert (
+        replay.replay_wsteth_forward(report_path, plan_sha)["rust_two_hop_shadow"][
+            "all_zero_wei_matched"
+        ]
+        is True
+    )
+
+    def _reseal_and_expect_reject(mutator: Callable[[dict[str, Any]], None], match: str) -> None:
+        mod = copy.deepcopy(ok_rep)
+        mutator(mod)
+        report_path.write_bytes(canonical_json(shadow.seal_wsteth_shadow_report(mod)))
+        with pytest.raises(ValueError, match=match):
+            replay.replay_wsteth_forward(report_path, plan_sha)
+
+    # 3a. matched=True with mismatched_rungs=1 (inconsistent!)
+    def _tamp_matched_vs_count(doc: dict[str, Any]) -> None:
+        doc["blocks"][0]["rust_shadow_parity"]["mismatched_rungs"] = 1
+
+    _reseal_and_expect_reject(_tamp_matched_vs_count, "mismatches length")
+
+    # 3b. matched=True with mismatched_rungs=1 AND 1 mismatch entry (inconsistent matched!)
+    def _tamp_matched_true_with_entry(doc: dict[str, Any]) -> None:
+        p = doc["blocks"][0]["rust_shadow_parity"]
+        p["matched"] = True
+        p["mismatched_rungs"] = 1
+        p["max_abs_diff_wei"] = "1"
+        p["mismatches"] = [
+            {
+                "reth_out_wei": str(10**17),
+                "fields": ["eth_in_wei"],
+                "max_abs_diff_wei": "1",
+                "python": {"eth_in_wei": "100"},
+                "rust": {"eth_in_wei": "101"},
+            }
+        ]
+
+    _reseal_and_expect_reject(_tamp_matched_true_with_entry, "inconsistent")
+
+    # 3c. matched=False with zero mismatches & 0-wei diff
+    def _tamp_matched_false_clean(doc: dict[str, Any]) -> None:
+        doc["blocks"][0]["rust_shadow_parity"]["matched"] = False
+
+    _reseal_and_expect_reject(_tamp_matched_false_clean, "inconsistent")
+
+    # 3d. Missing required field
+    def _tamp_missing_field(doc: dict[str, Any]) -> None:
+        del doc["blocks"][0]["rust_shadow_parity"]["rust_quote_us"]
+
+    _reseal_and_expect_reject(_tamp_missing_field, "missing or unexpected keys")
+
+    # 3e. Extra unexpected field
+    def _tamp_extra_field(doc: dict[str, Any]) -> None:
+        doc["blocks"][0]["rust_shadow_parity"]["rogue"] = 1
+
+    _reseal_and_expect_reject(_tamp_extra_field, "missing or unexpected keys")
+
+    # 3f. Bool latency
+    def _tamp_bool_latency(doc: dict[str, Any]) -> None:
+        doc["blocks"][0]["rust_shadow_parity"]["rust_quote_us"] = True
+
+    _reseal_and_expect_reject(_tamp_bool_latency, "invalid .*rust_quote_us")
+
+    # 3g. Negative latency
+    def _tamp_neg_latency(doc: dict[str, Any]) -> None:
+        doc["blocks"][0]["rust_shadow_parity"]["python_quote_us"] = -1
+
+    _reseal_and_expect_reject(_tamp_neg_latency, "invalid .*python_quote_us")
+
+    # 3h. Tampered rungs_compared
+    def _tamp_rungs_compared(doc: dict[str, Any]) -> None:
+        doc["blocks"][0]["rust_shadow_parity"]["rungs_compared"] = 18
+
+    _reseal_and_expect_reject(_tamp_rungs_compared, "rungs_compared")
+
+    # 3i. Tampered mismatch entry max_abs_diff_wei (hiding 1-wei diff as "0")
+    def _tamp_hide_wei_diff(doc: dict[str, Any]) -> None:
+        p = doc["blocks"][0]["rust_shadow_parity"]
+        p["matched"] = False
+        p["mismatched_rungs"] = 1
+        p["max_abs_diff_wei"] = "0"
+        p["mismatches"] = [
+            {
+                "reth_out_wei": str(10**17),
+                "fields": ["eth_in_wei"],
+                "max_abs_diff_wei": "0",
+                "python": {"eth_in_wei": "100"},
+                "rust": {"eth_in_wei": "101"},
+            }
+        ]
+
+    _reseal_and_expect_reject(_tamp_hide_wei_diff, "disagrees with logged diffs")
+
+    # 3j. Tampered summary rust_two_hop_shadow disagreeing with per-block entries
+    def _tamp_summary(doc: dict[str, Any]) -> None:
+        doc["summary"]["rust_two_hop_shadow"]["total_rust_us"] += 999
+
+    _reseal_and_expect_reject(_tamp_summary, "summary disagrees")
+
+    # 3k. Invalid config.rust_two_hop_mode
+    def _tamp_bad_config_mode(doc: dict[str, Any]) -> None:
+        doc["config"]["rust_two_hop_mode"] = "live"
+
+    _reseal_and_expect_reject(_tamp_bad_config_mode, "rust_two_hop_mode")
+
+    # 3l. Raw float latency literal inside shadow_report.json -> strict_json_loads rejects!
+    raw_mod = copy.deepcopy(ok_rep)
+    raw_mod["blocks"][0]["rust_shadow_parity"]["python_quote_us"] = 12.5
+    raw_body = {k: v for k, v in raw_mod.items() if k != "report_sha256"}
+    raw_bytes = json.dumps(raw_body, sort_keys=True, separators=(",", ":")).encode()
+    raw_sealed = json.dumps(
+        {**raw_body, "report_sha256": sha256_hex(raw_bytes)},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    report_path.write_bytes(raw_sealed)
+    with pytest.raises(ValueError, match="float"):
+        replay.replay_wsteth_forward(report_path, plan_sha)
+
+    # 3m. rust_shadow_parity injected on a default ("off") capture -> fails closed!
+    off_dir, off_plan_sha = _run_clean_capture(tmp_path, "tamper_off_inject")
+    off_rep = json.loads((off_dir / shadow.REPORT_NAME).read_bytes())
+    off_rep["blocks"][0]["rust_shadow_parity"] = copy.deepcopy(
+        ok_rep["blocks"][0]["rust_shadow_parity"]
+    )
+    (off_dir / shadow.REPORT_NAME).write_bytes(
+        canonical_json(shadow.seal_wsteth_shadow_report(off_rep))
+    )
+    with pytest.raises(ValueError, match="rust_shadow_parity while rust_two_hop_mode=off"):
+        replay.replay_wsteth_forward(off_dir / shadow.REPORT_NAME, off_plan_sha)
+
+
+def test_rust_wsteth_shadow_off_default_backward_compatibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Default & explicit --rust-two-hop-mode off never loads Rust and preserves exact schema."""
+    monkeypatch.setenv("OASIS_CORE_LIB_PATH", str(tmp_path / "does_not_exist_1.dylib"))
+    monkeypatch.setenv("OASIS_FASTPATH_LIB", str(tmp_path / "does_not_exist_2.dylib"))
+
+    for label, extra_args in (("default", []), ("explicit_off", ["--rust-two-hop-mode", "off"])):
+        srv, clk, _ = _build_three_block_campaign()
+        cap_dir = tmp_path / f"compat_{label}"
+        rc = shadow.main(
+            [
+                "--out",
+                str(cap_dir),
+                "--max-blocks",
+                "3",
+                "--max-requests",
+                "40",
+                "--poll-interval-s",
+                "0",
+                "--min-interval-ms",
+                "200",
+                *extra_args,
+            ],
+            http_post=srv,
+            clock=clk,
+        )
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert "rust_blocks_exact_zero_wei" not in out
+        assert "rust_total_mismatches" not in out
+        plan_sha = str(out["plan_sha256"])
+
+        rep = json.loads((cap_dir / shadow.REPORT_NAME).read_bytes())
+        assert "rust_two_hop_mode" not in rep["config"]
+        assert "rust_two_hop_shadow" not in rep["summary"]
+        for blk in rep["blocks"]:
+            assert "rust_shadow_parity" not in blk
+
+        replayed = replay.replay_wsteth_forward(cap_dir / shadow.REPORT_NAME, plan_sha)
+        assert "rust_two_hop_shadow" not in replayed
+        combined = replayed["two_hop_validation"]["combined_preissued_exact_hits"]
+        assert combined["within_threshold"] is True

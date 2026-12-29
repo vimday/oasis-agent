@@ -88,6 +88,30 @@ THRESHOLD_BPS: Final[int] = 5
 _MAX_DOCUMENT_BYTES: Final[int] = 64 * 1024 * 1024
 _HEX64_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
 _POS_DEC_RE: Final[re.Pattern[str]] = re.compile(r"[1-9][0-9]{0,38}")
+_NONNEG_DEC_RE: Final[re.Pattern[str]] = re.compile(r"0|[1-9][0-9]{0,77}")
+_SIGNED_DEC_RE: Final[re.Pattern[str]] = re.compile(r"0|-?[1-9][0-9]{0,77}")
+_RUST_SHADOW_PARITY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "mode",
+        "schema",
+        "matched",
+        "rungs_compared",
+        "mismatched_rungs",
+        "max_abs_diff_wei",
+        "python_quote_us",
+        "rust_quote_us",
+        "mismatches",
+    }
+)
+_RUST_SHADOW_MISMATCH_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "reth_out_wei",
+        "fields",
+        "max_abs_diff_wei",
+        "python",
+        "rust",
+    }
+)
 
 
 _V4_VENUE_BY_POOL_ID: Final[dict[str, str]] = {
@@ -130,6 +154,203 @@ def _strict_int(value: object, label: str, *, low: int = 0, high: int = (1 << 64
     if type(value) is not int or not low <= value <= high:
         raise ValueError(f"invalid {label}")
     return value
+
+
+def _reject_floats(value: object, label: str) -> None:
+    if type(value) is float:
+        raise ValueError(f"float leaked into {label}")
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            _reject_floats(item, f"{label}.{key}")
+    elif isinstance(value, list | tuple):
+        for idx, item in enumerate(value):
+            _reject_floats(item, f"{label}[{idx}]")
+
+
+def _floor_median_int(values: Sequence[int]) -> int | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    count = len(ordered)
+    return (ordered[(count - 1) // 2] + ordered[count // 2]) // 2
+
+
+def _validate_rust_shadow_parity(
+    raw: object,
+    *,
+    block_number: int,
+    ladder_size_strs: frozenset[str],
+    expected_rungs: int,
+) -> dict[str, Any]:
+    """Fail-closed validation of one block's ``rust_shadow_parity`` record."""
+    prefix = f"block {block_number} rust_shadow_parity"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{prefix} must be a JSON object")
+    if frozenset(raw.keys()) != _RUST_SHADOW_PARITY_KEYS:
+        raise ValueError(f"{prefix} carries missing or unexpected keys")
+    _reject_floats(raw, prefix)
+
+    if raw.get("mode") != "shadow":
+        raise ValueError(f"{prefix}.mode must be 'shadow'")
+    if raw.get("schema") != shadow.RUST_WSTETH_TWO_HOP_SCHEMA:
+        raise ValueError(f"{prefix}.schema must be {shadow.RUST_WSTETH_TWO_HOP_SCHEMA!r}")
+
+    matched = raw.get("matched")
+    if type(matched) is not bool:
+        raise ValueError(f"{prefix}.matched must be a strict bool")
+
+    rungs_compared = _strict_int(
+        raw.get("rungs_compared"), f"{prefix}.rungs_compared", low=2, high=32
+    )
+    if rungs_compared != expected_rungs:
+        raise ValueError(
+            f"{prefix}.rungs_compared ({rungs_compared}) disagrees with ladder ({expected_rungs})"
+        )
+    mismatched_rungs = _strict_int(
+        raw.get("mismatched_rungs"),
+        f"{prefix}.mismatched_rungs",
+        low=0,
+        high=expected_rungs,
+    )
+
+    max_diff_str = raw.get("max_abs_diff_wei")
+    if type(max_diff_str) is not str or _NONNEG_DEC_RE.fullmatch(max_diff_str) is None:
+        raise ValueError(f"{prefix}.max_abs_diff_wei must be a canonical non-negative decimal str")
+    max_abs_diff = int(max_diff_str, 10)
+
+    python_quote_us = _strict_int(
+        raw.get("python_quote_us"), f"{prefix}.python_quote_us", low=0, high=(1 << 63) - 1
+    )
+    rust_quote_us = _strict_int(
+        raw.get("rust_quote_us"), f"{prefix}.rust_quote_us", low=0, high=(1 << 63) - 1
+    )
+
+    mismatches = raw.get("mismatches")
+    if type(mismatches) is not list:
+        raise ValueError(f"{prefix}.mismatches must be a list")
+    if len(mismatches) != mismatched_rungs:
+        raise ValueError(
+            f"{prefix}.mismatches length ({len(mismatches)}) disagrees with "
+            f"mismatched_rungs ({mismatched_rungs})"
+        )
+
+    seen_sizes: set[str] = set()
+    computed_max_diff = 0
+    for idx, entry in enumerate(mismatches):
+        m_prefix = f"{prefix}.mismatches[{idx}]"
+        if not isinstance(entry, dict) or frozenset(entry.keys()) != _RUST_SHADOW_MISMATCH_KEYS:
+            raise ValueError(f"{m_prefix} must be a canonical mismatch object")
+        size_str = entry.get("reth_out_wei")
+        if type(size_str) is not str or size_str not in ladder_size_strs:
+            raise ValueError(f"{m_prefix}.reth_out_wei is not a ladder rung size")
+        if size_str in seen_sizes:
+            raise ValueError(f"{m_prefix} duplicates rung size {size_str}")
+        seen_sizes.add(size_str)
+
+        fields = entry.get("fields")
+        if (
+            type(fields) is not list
+            or not fields
+            or not all(type(f) is str and bool(f) for f in fields)
+            or len(set(fields)) != len(fields)
+        ):
+            raise ValueError(f"{m_prefix}.fields must be a non-empty list of unique strings")
+
+        entry_diff_str = entry.get("max_abs_diff_wei")
+        if type(entry_diff_str) is not str or _NONNEG_DEC_RE.fullmatch(entry_diff_str) is None:
+            raise ValueError(f"{m_prefix}.max_abs_diff_wei must be canonical non-negative decimal")
+        computed_max_diff = max(computed_max_diff, int(entry_diff_str, 10))
+
+        py_map = entry.get("python")
+        rust_map = entry.get("rust")
+        field_set = set(fields)
+        if (
+            not isinstance(py_map, dict)
+            or not isinstance(rust_map, dict)
+            or set(py_map.keys()) != field_set
+            or set(rust_map.keys()) != field_set
+        ):
+            raise ValueError(f"{m_prefix}.python/rust keys must match fields")
+        entry_expected_diff = 0
+        for field_name in fields:
+            py_v = py_map[field_name]
+            rust_v = rust_map[field_name]
+            if py_v == rust_v and type(py_v) is type(rust_v):
+                raise ValueError(f"{m_prefix} logged identical values for {field_name!r}")
+            if (
+                field_name.endswith("_wei")
+                and type(py_v) is str
+                and type(rust_v) is str
+                and _SIGNED_DEC_RE.fullmatch(py_v) is not None
+                and _SIGNED_DEC_RE.fullmatch(rust_v) is not None
+            ):
+                entry_expected_diff = max(entry_expected_diff, abs(int(py_v, 10) - int(rust_v, 10)))
+        if int(entry_diff_str, 10) != entry_expected_diff:
+            raise ValueError(
+                f"{m_prefix}.max_abs_diff_wei ({entry_diff_str}) disagrees with logged diffs "
+                f"({entry_expected_diff})"
+            )
+
+    if max_abs_diff != computed_max_diff:
+        raise ValueError(
+            f"{prefix}.max_abs_diff_wei ({max_abs_diff}) disagrees with mismatches "
+            f"max ({computed_max_diff})"
+        )
+
+    expected_matched = mismatched_rungs == 0 and len(mismatches) == 0 and max_abs_diff == 0
+    if matched is not expected_matched:
+        raise ValueError(
+            f"{prefix}.matched ({matched}) inconsistent with mismatched_rungs={mismatched_rungs}, "
+            f"mismatches={len(mismatches)}, max_abs_diff_wei={max_abs_diff}"
+        )
+
+    return {
+        "matched": matched,
+        "rungs_compared": rungs_compared,
+        "mismatched_rungs": mismatched_rungs,
+        "max_abs_diff_wei": max_abs_diff,
+        "python_quote_us": python_quote_us,
+        "rust_quote_us": rust_quote_us,
+    }
+
+
+def _summarize_verified_rust_shadow(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Independently recompute run-level Rust shadow parity & latency aggregates."""
+    blocks_compared = len(entries)
+    blocks_exact = sum(1 for item in entries if item["matched"] is True)
+    blocks_mismatched = blocks_compared - blocks_exact
+    total_rungs_compared = sum(int(item["rungs_compared"]) for item in entries)
+    total_mismatches = sum(int(item["mismatched_rungs"]) for item in entries)
+    max_abs_diff = max((int(item["max_abs_diff_wei"]) for item in entries), default=0)
+    py_latencies = [int(item["python_quote_us"]) for item in entries]
+    rust_latencies = [int(item["rust_quote_us"]) for item in entries]
+    total_python_us = sum(py_latencies)
+    total_rust_us = sum(rust_latencies)
+    speedup_ratio: dict[str, int] | None = None
+    if total_rust_us > 0:
+        ratio = Fraction(total_python_us, total_rust_us)
+        speedup_ratio = {"numerator": ratio.numerator, "denominator": ratio.denominator}
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_exact_zero_wei": blocks_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_rungs_compared": total_rungs_compared,
+        "total_mismatches": total_mismatches,
+        "max_abs_diff_wei": str(max_abs_diff),
+        "median_python_us": _floor_median_int(py_latencies),
+        "median_rust_us": _floor_median_int(rust_latencies),
+        "total_python_us": total_python_us,
+        "total_rust_us": total_rust_us,
+        "speedup_ratio": speedup_ratio,
+        "all_zero_wei_matched": (
+            blocks_compared > 0
+            and blocks_mismatched == 0
+            and total_mismatches == 0
+            and max_abs_diff == 0
+        ),
+        **_authority_flags(),
+    }
 
 
 def _read_regular_file(path: Path, limit: int) -> bytes:
@@ -1066,6 +1287,14 @@ def replay_wsteth_forward(
         if config.get("natural_v4_swap_pool_ids") != list(shadow.NATURAL_V4_SWAP_POOL_IDS):
             raise ValueError("shadow config constant mismatch for natural_v4_swap_pool_ids")
 
+    if "rust_two_hop_mode" not in config:
+        rust_two_hop_mode = "off"
+    else:
+        raw_rust_mode = config.get("rust_two_hop_mode")
+        if type(raw_rust_mode) is not str or raw_rust_mode not in shadow.RUST_TWO_HOP_MODES:
+            raise ValueError("invalid config.rust_two_hop_mode")
+        rust_two_hop_mode = raw_rust_mode
+
     # Check exact 1-to-1 file accounting in rpc/ (NO unaccounted files, NO symlinks).
     expected_rpc_files: set[str] = set()
     for entry in evidence:
@@ -1100,6 +1329,7 @@ def replay_wsteth_forward(
         raise ValueError("retained eth_chainId is not Ethereum Mainnet (0x1)")
 
     verified_frames: list[VerifiedBlockFrame] = []
+    verified_rust_parities: list[dict[str, Any]] = []
     expected_quote_files: set[str] = set()
     polls_made = 0
     prior_header: dict[str, Any] | None = None
@@ -1224,6 +1454,23 @@ def replay_wsteth_forward(
         }
         if canonical_json(projected_commit) != canonical_json(expected_quote_commit):
             raise ValueError(f"block {block_number} report projection disagrees with raw RPC bytes")
+
+        if rust_two_hop_mode == "shadow":
+            ladder_size_strs = frozenset(
+                str(level["reth_out_wei"]) for level in rebuilt_ladder["levels"]
+            )
+            verified_rust_parities.append(
+                _validate_rust_shadow_parity(
+                    block_record.get("rust_shadow_parity"),
+                    block_number=block_number,
+                    ladder_size_strs=ladder_size_strs,
+                    expected_rungs=len(rebuilt_ladder["levels"]),
+                )
+            )
+        elif "rust_shadow_parity" in block_record:
+            raise ValueError(
+                f"block {block_number} carries rust_shadow_parity while rust_two_hop_mode=off"
+            )
 
         # Replay eth_getLogs pinned to blockHash and verify Wave 26 publication timing interval.
         raw_logs = cursor.take_result(
@@ -1453,6 +1700,10 @@ def replay_wsteth_forward(
         expected_summary["natural_v4_buys_by_pool"] = {
             pid: expected_v4_buys_by_pool[pid] for pid in CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS
         }
+    verified_rust_shadow_summary: dict[str, Any] | None = None
+    if rust_two_hop_mode == "shadow":
+        verified_rust_shadow_summary = _summarize_verified_rust_shadow(verified_rust_parities)
+        expected_summary["rust_two_hop_shadow"] = verified_rust_shadow_summary
     if canonical_json(report.get("summary")) != canonical_json(expected_summary):
         raise ValueError("shadow_report summary disagrees with independently rebuilt RPC frames")
 
@@ -1625,6 +1876,8 @@ def replay_wsteth_forward(
             cursor=cursor,
             max_ticks_per_pool=max_ticks_per_pool,
         )
+    if verified_rust_shadow_summary is not None:
+        output_body["rust_two_hop_shadow"] = verified_rust_shadow_summary
     return {**output_body, "report_sha256": sha256_hex(canonical_json(output_body))}
 
 
@@ -1690,8 +1943,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         nat = result["natural_v4_swap_validation"]
         stdout_summary["natural_v4_buys"] = nat["total_natural_buys"]
         stdout_summary["natural_v4_timely_paired_buys"] = nat["timely_paired_buys"]
+    if "rust_two_hop_shadow" in result:
+        rsh = result["rust_two_hop_shadow"]
+        stdout_summary["rust_all_zero_wei_matched"] = rsh["all_zero_wei_matched"]
+        stdout_summary["rust_total_mismatches"] = rsh["total_mismatches"]
     print(json.dumps(stdout_summary, sort_keys=True, separators=(",", ":")))
-    return 0 if combined["within_threshold"] is True else 3
+    rust_ok = (
+        "rust_two_hop_shadow" not in result
+        or result["rust_two_hop_shadow"]["all_zero_wei_matched"] is True
+    )
+    return 0 if (combined["within_threshold"] is True and rust_ok) else 3
 
 
 if __name__ == "__main__":

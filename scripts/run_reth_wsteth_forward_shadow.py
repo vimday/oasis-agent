@@ -38,7 +38,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Final, NoReturn, cast
+from typing import Any, Final, NoReturn, Protocol, cast
 
 import httpx
 from eth_abi.abi import decode as abi_decode
@@ -50,6 +50,12 @@ from eth_hash.auto import keccak
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from oasis_agent.fastpath.bridge import (
+    LIB_ENV_VAR,
+    FastpathBridge,
+    FastpathCallError,
+    FastpathUnavailableError,
+)
 from oasis_agent.fastpath.burn_competition import RETH_TOKEN, TOKENS_BURNED_TOPIC0
 from oasis_agent.fastpath.cl_depth_quote import (
     DEFAULT_PROBE_SIZE_RETH_WEI,
@@ -124,6 +130,9 @@ QUOTES_DIR: Final[str] = "quotes"
 REPORT_NAME: Final[str] = "shadow_report.json"
 STOP_FILE_NAME: Final[str] = "STOP"
 SHADOW_REPORT_SCHEMA: Final[str] = "oasis.reth-wsteth-forward-shadow.v1"
+RUST_WSTETH_TWO_HOP_SCHEMA: Final[str] = "oasis.rust-wsteth-two-hop-eval.v1"
+RUST_TWO_HOP_MODES: Final[frozenset[str]] = frozenset({"off", "shadow"})
+RUST_FASTPATH_LIB_ENV: Final[str] = "OASIS_FASTPATH_LIB"
 
 DEFAULT_MAX_TICKS_PER_POOL: Final[int] = 4
 DEFAULT_OUR_EXECUTOR_GAS: Final[int] = 271_555
@@ -977,6 +986,596 @@ def seal_wsteth_shadow_report(fields: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Opt-in Rust FastpathBridge shadow differential telemetry (0-wei parity)
+# ---------------------------------------------------------------------------
+
+
+class WstethTwoHopBridge(Protocol):
+    """Minimal protocol for ``FastpathBridge.evaluate_wsteth_two_hop`` (and unit test mocks)."""
+
+    def evaluate_wsteth_two_hop(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
+def _resolve_rust_wsteth_bridge(
+    rust_bridge: WstethTwoHopBridge | None,
+) -> WstethTwoHopBridge:
+    """Resolve and verify a single ``FastpathBridge`` session instance (fail-closed)."""
+    if rust_bridge is not None:
+        if not callable(getattr(rust_bridge, "evaluate_wsteth_two_hop", None)):
+            raise FastpathUnavailableError(
+                "injected rust_bridge lacks callable evaluate_wsteth_two_hop"
+            )
+        if (
+            isinstance(rust_bridge, FastpathBridge)
+            and getattr(rust_bridge, "_eval_wsteth_two_hop_fn", None) is None
+        ):
+            raise FastpathUnavailableError(
+                f"native library {rust_bridge.lib_path} lacks "
+                "oasis_evaluate_wsteth_two_hop_json export"
+            )
+        return rust_bridge
+
+    if os.environ.get(LIB_ENV_VAR):
+        bridge = FastpathBridge()
+    else:
+        alt_env = os.environ.get(RUST_FASTPATH_LIB_ENV)
+        if alt_env:
+            bridge = FastpathBridge(lib_path=Path(alt_env).expanduser())
+        else:
+            bridge = FastpathBridge()
+
+    if getattr(bridge, "_eval_wsteth_two_hop_fn", None) is None:
+        raise FastpathUnavailableError(
+            f"native library {bridge.lib_path} lacks oasis_evaluate_wsteth_two_hop_json export"
+        )
+    return bridge
+
+
+def _reject_floats(value: object, label: str) -> None:
+    if type(value) is float:
+        raise ValueError(f"float leaked into {label}")
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            _reject_floats(item, f"{label}.{key}")
+    elif isinstance(value, list | tuple):
+        for idx, item in enumerate(value):
+            _reject_floats(item, f"{label}[{idx}]")
+
+
+def _require_rust_isolation_flags(record: Mapping[str, Any], label: str) -> None:
+    for key in (
+        "counts_toward_direct_5bps_gate",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+    ):
+        if record.get(key) is not False:
+            raise ValueError(f"{label} violated fail-closed authority flag {key!r}")
+
+
+def _strict_opt_int(value: object, label: str) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int:
+        raise ValueError(f"{label} must be an int or None, got {type(value).__name__}")
+    return value
+
+
+def _strict_opt_str(value: object, label: str) -> str | None:
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise ValueError(f"{label} must be a str or None, got {type(value).__name__}")
+    return value
+
+
+def _rust_ekubo_pool_input(pool: Mapping[str, Any]) -> dict[str, Any]:
+    """Project verified Ekubo state onto Rust ``EkuboWstethPoolInput`` (deny_unknown_fields)."""
+    usable = pool["usable"]
+    tick = pool["tick"]
+    if not usable and tick is None:
+        tick = 0
+    return {
+        "pool_id": pool["pool_id"],
+        "venue": pool["venue"],
+        "protocol": pool["protocol"],
+        "address": pool["address"],
+        "orientation": pool["orientation"],
+        "token0": pool["token0"],
+        "token1": pool["token1"],
+        "pool_config": pool["pool_config"],
+        "tick_spacing": pool["tick_spacing"],
+        "fee_u64": pool["fee_u64"],
+        "sqrt_ratio_raw": pool["sqrt_ratio_raw"],
+        "fixed_sqrt_ratio_x128": pool["fixed_sqrt_ratio_x128"],
+        "tick": tick,
+        "liquidity": pool["liquidity"],
+        "usable": usable,
+        "status": pool["status"],
+    }
+
+
+def _rust_univ4_pool_input(pool: Mapping[str, Any]) -> dict[str, Any]:
+    """Project verified UniV4 state onto Rust ``UniV4WstethPoolInput`` (deny_unknown_fields)."""
+    usable = pool["usable"]
+    protocol_fee = pool["protocol_fee"]
+    tick = pool["tick"]
+    if not usable:
+        if protocol_fee is None:
+            protocol_fee = 0
+        if tick is None:
+            tick = 0
+    return {
+        "pool_id": pool["pool_id"],
+        "venue": pool["venue"],
+        "protocol": pool["protocol"],
+        "address": pool["address"],
+        "orientation": pool["orientation"],
+        "currency0": pool["currency0"],
+        "currency1": pool["currency1"],
+        "token0": pool["token0"],
+        "token1": pool["token1"],
+        "hooks": pool["hooks"],
+        "lp_fee_pips": pool["lp_fee_pips"],
+        "fee_pips": pool["fee_pips"],
+        "protocol_fee": protocol_fee,
+        "swap_fee_pips": pool["swap_fee_pips"],
+        "tick_spacing": pool["tick_spacing"],
+        "sqrt_price_x96": pool["sqrt_price_x96"],
+        "tick": tick,
+        "liquidity": pool["liquidity"],
+        "usable": usable,
+        "status": pool["status"],
+    }
+
+
+def _extract_rust_gas_breakeven(
+    raw: object,
+    label: str,
+) -> tuple[dict[str, Any] | None, bool | None]:
+    if raw is None:
+        return None, None
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{label} must be a mapping or None")
+    _require_rust_isolation_flags(raw, label)
+    atomic_net = raw.get("atomic_net_before_bribe_wei")
+    comp_net = raw.get("competitor_net_before_bribe_wei")
+    gas_savings = raw.get("gas_savings_wei")
+    atomic_prof = raw.get("atomic_profitable")
+    comp_prof = raw.get("competitor_profitable")
+    if (
+        type(atomic_net) is not int
+        or type(comp_net) is not int
+        or type(gas_savings) is not int
+        or type(atomic_prof) is not bool
+        or type(comp_prof) is not bool
+    ):
+        raise ValueError(f"{label} carries invalid field types")
+    return (
+        {
+            "atomic_net_before_bribe_wei": atomic_net,
+            "competitor_net_before_bribe_wei": comp_net,
+            "gas_savings_wei": gas_savings,
+            "atomic_profitable": atomic_prof,
+            "competitor_profitable": comp_prof,
+        },
+        atomic_net > comp_net,
+    )
+
+
+def _fmt_diff_value(value: object, *, is_wei: bool) -> str | bool | int | None:
+    if value is None:
+        return None
+    if is_wei and type(value) is int:
+        return str(value)
+    if type(value) is bool or type(value) is int or type(value) is str:
+        return value
+    raise ValueError(f"unsupported diff value type: {type(value).__name__}")
+
+
+def _floor_median_int(values: Sequence[int]) -> int | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    count = len(ordered)
+    return (ordered[(count - 1) // 2] + ordered[count // 2]) // 2
+
+
+def _record_rung_diff(
+    diff_fields: list[str],
+    py_diff_map: dict[str, str | bool | int | None],
+    rust_diff_map: dict[str, str | bool | int | None],
+    rung_max_diff: int,
+    name: str,
+    py_val: object,
+    rust_val: object,
+    *,
+    is_wei: bool = False,
+) -> int:
+    if py_val != rust_val or type(py_val) is not type(rust_val):
+        diff_fields.append(name)
+        py_diff_map[name] = _fmt_diff_value(py_val, is_wei=is_wei)
+        rust_diff_map[name] = _fmt_diff_value(rust_val, is_wei=is_wei)
+        if is_wei and type(py_val) is int and type(rust_val) is int:
+            return max(rung_max_diff, abs(py_val - rust_val))
+    return rung_max_diff
+
+
+def _compare_rust_shadow_rung(
+    idx: int,
+    py_size: int,
+    level: Mapping[str, Any],
+    rust_sel: object,
+    *,
+    exchange_rate_wad: int,
+    base_fee_wei: int,
+    our_executor_gas: int,
+    competitor_gas: int,
+    gas_cost_wei: int,
+) -> tuple[dict[str, Any] | None, int]:
+    """Compare one Python ladder rung against Rust ``WstethTwoHopSizeSelection`` at 0-wei."""
+    prefix = f"rust_resp.results[{idx}]"
+    if not isinstance(rust_sel, Mapping):
+        raise ValueError(f"{prefix} must be a mapping")
+    _require_rust_isolation_flags(rust_sel, prefix)
+
+    rust_size = rust_sel.get("reth_out_wei")
+    if type(rust_size) is not int or rust_size != py_size:
+        raise ValueError(f"{prefix}.reth_out_wei disagrees with ladder rung {py_size}")
+
+    py_status = str(level["best_status"])
+    py_selected_pool: str | None = level["best_v4_pool_id"]
+    py_wsteth = (
+        None
+        if level["best_wsteth_intermediate_wei"] is None
+        else int(str(level["best_wsteth_intermediate_wei"]), 10)
+    )
+    py_eth_in = None if level["best_eth_in_wei"] is None else int(str(level["best_eth_in_wei"]), 10)
+
+    py_eth_redeemed: int | None = None
+    py_gross_spread: int | None = None
+    py_net_before_bribe: int | None = None
+    py_be: dict[str, Any] | None = None
+    py_beats: bool | None = None
+    if py_status == "quoted" and py_eth_in is not None:
+        py_eth_redeemed = (py_size * exchange_rate_wad) // WAD
+        py_gross_spread = py_eth_redeemed - py_eth_in
+        py_net_before_bribe = py_gross_spread - gas_cost_wei
+        py_be = compare_two_hop_gas_breakeven(
+            {
+                "status": "quoted",
+                "eth_in_wei": py_eth_in,
+                "reth_out_wei": py_size,
+                "gross_spread_wei": py_gross_spread,
+                **_authority_flags(),
+            },
+            base_fee_wei=base_fee_wei,
+            atomic_gas_used=our_executor_gas,
+            competitor_gas_used=competitor_gas,
+        )
+        py_beats = py_be["atomic_net_before_bribe_wei"] > py_be["competitor_net_before_bribe_wei"]
+
+    rust_status = rust_sel.get("status")
+    if type(rust_status) is not str or not rust_status:
+        raise ValueError(f"{prefix}.status must be a non-empty str")
+    rust_selected_pool = _strict_opt_str(
+        rust_sel.get("selected_v4_pool_id"), f"{prefix}.selected_v4_pool_id"
+    )
+    rust_wsteth = _strict_opt_int(
+        rust_sel.get("wsteth_intermediate_wei"), f"{prefix}.wsteth_intermediate_wei"
+    )
+    rust_eth_in = _strict_opt_int(rust_sel.get("eth_in_wei"), f"{prefix}.eth_in_wei")
+
+    raw_sel_q = rust_sel.get("selected_quote")
+    rust_eth_redeemed: int | None = None
+    rust_gross_spread: int | None = None
+    rust_net_before_bribe: int | None = None
+    rust_sel_q_eth_in: int | None = None
+    rust_sel_q_wsteth: int | None = None
+    if raw_sel_q is not None:
+        if not isinstance(raw_sel_q, Mapping):
+            raise ValueError(f"{prefix}.selected_quote must be a mapping or None")
+        _require_rust_isolation_flags(raw_sel_q, f"{prefix}.selected_quote")
+        rust_eth_redeemed = _strict_opt_int(
+            raw_sel_q.get("eth_redeemed_wei"), f"{prefix}.selected_quote.eth_redeemed_wei"
+        )
+        rust_gross_spread = _strict_opt_int(
+            raw_sel_q.get("gross_spread_wei"), f"{prefix}.selected_quote.gross_spread_wei"
+        )
+        rust_net_before_bribe = _strict_opt_int(
+            raw_sel_q.get("net_before_bribe_wei"),
+            f"{prefix}.selected_quote.net_before_bribe_wei",
+        )
+        rust_sel_q_eth_in = _strict_opt_int(
+            raw_sel_q.get("eth_in_wei"), f"{prefix}.selected_quote.eth_in_wei"
+        )
+        rust_sel_q_wsteth = _strict_opt_int(
+            raw_sel_q.get("wsteth_intermediate_wei"),
+            f"{prefix}.selected_quote.wsteth_intermediate_wei",
+        )
+
+    rust_be, rust_beats = _extract_rust_gas_breakeven(
+        rust_sel.get("gas_breakeven"), f"{prefix}.gas_breakeven"
+    )
+
+    diff_fields: list[str] = []
+    py_diff_map: dict[str, str | bool | int | None] = {}
+    rust_diff_map: dict[str, str | bool | int | None] = {}
+    rung_max_diff = 0
+
+    for name, py_v, rust_v, is_wei in (
+        ("status", py_status, rust_status, False),
+        ("selected_v4_pool_id", py_selected_pool, rust_selected_pool, False),
+        ("wsteth_intermediate_wei", py_wsteth, rust_wsteth, True),
+        ("eth_in_wei", py_eth_in, rust_eth_in, True),
+        ("eth_redeemed_wei", py_eth_redeemed, rust_eth_redeemed, True),
+        ("gross_spread_wei", py_gross_spread, rust_gross_spread, True),
+        ("net_before_bribe_wei", py_net_before_bribe, rust_net_before_bribe, True),
+        ("beats_competitor_at_base_fee", py_beats, rust_beats, False),
+    ):
+        rung_max_diff = _record_rung_diff(
+            diff_fields,
+            py_diff_map,
+            rust_diff_map,
+            rung_max_diff,
+            name,
+            py_v,
+            rust_v,
+            is_wei=is_wei,
+        )
+
+    if raw_sel_q is not None:
+        if rust_sel_q_eth_in != rust_eth_in and "eth_in_wei" not in diff_fields:
+            rung_max_diff = _record_rung_diff(
+                diff_fields,
+                py_diff_map,
+                rust_diff_map,
+                rung_max_diff,
+                "selected_quote_eth_in_wei",
+                py_eth_in,
+                rust_sel_q_eth_in,
+                is_wei=True,
+            )
+        if rust_sel_q_wsteth != rust_wsteth and "wsteth_intermediate_wei" not in diff_fields:
+            rung_max_diff = _record_rung_diff(
+                diff_fields,
+                py_diff_map,
+                rust_diff_map,
+                rung_max_diff,
+                "selected_quote_wsteth_intermediate_wei",
+                py_wsteth,
+                rust_sel_q_wsteth,
+                is_wei=True,
+            )
+
+    if py_be is not None or rust_be is not None:
+        for name, is_wei in (
+            ("atomic_profitable", False),
+            ("competitor_profitable", False),
+            ("gas_savings_wei", True),
+            ("atomic_net_before_bribe_wei", True),
+            ("competitor_net_before_bribe_wei", True),
+        ):
+            rung_max_diff = _record_rung_diff(
+                diff_fields,
+                py_diff_map,
+                rust_diff_map,
+                rung_max_diff,
+                name,
+                None if py_be is None else py_be[name],
+                None if rust_be is None else rust_be[name],
+                is_wei=is_wei,
+            )
+
+    raw_pool_quotes = rust_sel.get("pool_quotes")
+    if isinstance(raw_pool_quotes, Mapping):
+        for py_pq in level["quotes"]:
+            pid = str(py_pq["leg2_pool_id"])
+            r_pq = raw_pool_quotes.get(pid)
+            if not isinstance(r_pq, Mapping):
+                rung_max_diff = _record_rung_diff(
+                    diff_fields,
+                    py_diff_map,
+                    rust_diff_map,
+                    rung_max_diff,
+                    f"pool_quote:{pid}:present",
+                    True,
+                    False,
+                )
+                continue
+            _require_rust_isolation_flags(r_pq, f"{prefix}.pool_quotes[{pid}]")
+            py_pq_status = str(py_pq["status"])
+            r_pq_status = r_pq.get("status")
+            if type(r_pq_status) is not str or not r_pq_status:
+                raise ValueError(f"{prefix}.pool_quotes[{pid}].status must be non-empty str")
+            rung_max_diff = _record_rung_diff(
+                diff_fields,
+                py_diff_map,
+                rust_diff_map,
+                rung_max_diff,
+                f"pool_quote:{pid}:status",
+                py_pq_status,
+                r_pq_status,
+            )
+            if py_pq_status == "quoted" or r_pq_status == "quoted":
+                py_pq_w = (
+                    None
+                    if py_pq["wsteth_intermediate_wei"] is None
+                    else int(str(py_pq["wsteth_intermediate_wei"]), 10)
+                )
+                py_pq_e = None if py_pq["eth_in_wei"] is None else int(str(py_pq["eth_in_wei"]), 10)
+                r_pq_w = _strict_opt_int(
+                    r_pq.get("wsteth_intermediate_wei"),
+                    f"{prefix}.pool_quotes[{pid}].wsteth_intermediate_wei",
+                )
+                r_pq_e = _strict_opt_int(
+                    r_pq.get("eth_in_wei"),
+                    f"{prefix}.pool_quotes[{pid}].eth_in_wei",
+                )
+                rung_max_diff = _record_rung_diff(
+                    diff_fields,
+                    py_diff_map,
+                    rust_diff_map,
+                    rung_max_diff,
+                    f"pool_quote:{pid}:wsteth_intermediate_wei",
+                    py_pq_w,
+                    r_pq_w,
+                    is_wei=True,
+                )
+                rung_max_diff = _record_rung_diff(
+                    diff_fields,
+                    py_diff_map,
+                    rust_diff_map,
+                    rung_max_diff,
+                    f"pool_quote:{pid}:eth_in_wei",
+                    py_pq_e,
+                    r_pq_e,
+                    is_wei=True,
+                )
+
+    if not diff_fields:
+        return None, 0
+    return (
+        {
+            "reth_out_wei": str(py_size),
+            "fields": diff_fields,
+            "max_abs_diff_wei": str(rung_max_diff),
+            "python": py_diff_map,
+            "rust": rust_diff_map,
+        },
+        rung_max_diff,
+    )
+
+
+def evaluate_rust_wsteth_shadow_parity(
+    bridge: WstethTwoHopBridge,
+    *,
+    ladder: Mapping[str, Any],
+    ekubo_state: Mapping[str, Any],
+    v4_states: Sequence[Mapping[str, Any]],
+    exchange_rate_wad: int,
+    base_fee_wei: int,
+    our_executor_gas: int,
+    competitor_gas: int,
+    max_ticks_per_pool: int,
+    python_quote_us: int,
+    ekubo_ticks: Sequence[Mapping[str, Any]] = (),
+    v4_ticks_by_pool: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Run Rust ``evaluate_wsteth_two_hop`` in shadow mode and compare every rung at 0-wei."""
+    if type(python_quote_us) is not int or python_quote_us < 0:
+        raise ValueError("python_quote_us must be a non-negative int")
+    levels = ladder.get("levels")
+    if type(levels) is not list or not levels:
+        raise ValueError("canonical Python ladder has no levels")
+    sizes_wei = [int(str(level["reth_out_wei"]), 10) for level in levels]
+
+    req: dict[str, Any] = {
+        "ekubo_pool": _rust_ekubo_pool_input(ekubo_state),
+        "v4_pools": [_rust_univ4_pool_input(pool) for pool in v4_states],
+        "reth_out_sizes_wei": sizes_wei,
+        "ekubo_ticks": [dict(tick) for tick in ekubo_ticks],
+        "v4_ticks_by_pool": (
+            {}
+            if v4_ticks_by_pool is None
+            else {pid: [dict(tick) for tick in ticks] for pid, ticks in v4_ticks_by_pool.items()}
+        ),
+        "max_ticks": max_ticks_per_pool,
+        "exchange_rate_wad": exchange_rate_wad,
+        "gas_used": our_executor_gas,
+        "base_fee_wei": base_fee_wei,
+        "atomic_gas_used": our_executor_gas,
+        "competitor_gas_used": competitor_gas,
+    }
+
+    t_rust_start = time.perf_counter_ns()
+    rust_resp = bridge.evaluate_wsteth_two_hop(req)
+    rust_quote_us = max(0, (time.perf_counter_ns() - t_rust_start) // 1_000)
+
+    if not isinstance(rust_resp, Mapping):
+        raise ValueError("rust evaluate_wsteth_two_hop response must be a mapping")
+    _reject_floats(rust_resp, "rust_resp")
+    if rust_resp.get("schema") != RUST_WSTETH_TWO_HOP_SCHEMA:
+        raise ValueError(f"unexpected rust response schema: {rust_resp.get('schema')!r}")
+    _require_rust_isolation_flags(rust_resp, "rust_resp")
+    rust_results = rust_resp.get("results")
+    if type(rust_results) is not list or len(rust_results) != len(levels):
+        raise ValueError("rust evaluate_wsteth_two_hop results length disagrees with ladder")
+
+    mismatches: list[dict[str, Any]] = []
+    block_max_diff = 0
+    gas_cost_wei = our_executor_gas * base_fee_wei
+
+    for idx, (level, rust_sel) in enumerate(zip(levels, rust_results, strict=True)):
+        mismatch_entry, rung_max_diff = _compare_rust_shadow_rung(
+            idx,
+            sizes_wei[idx],
+            level,
+            rust_sel,
+            exchange_rate_wad=exchange_rate_wad,
+            base_fee_wei=base_fee_wei,
+            our_executor_gas=our_executor_gas,
+            competitor_gas=competitor_gas,
+            gas_cost_wei=gas_cost_wei,
+        )
+        if mismatch_entry is not None:
+            mismatches.append(mismatch_entry)
+            block_max_diff = max(block_max_diff, rung_max_diff)
+
+    mismatched_rungs = len(mismatches)
+    return {
+        "mode": "shadow",
+        "schema": RUST_WSTETH_TWO_HOP_SCHEMA,
+        "matched": mismatched_rungs == 0 and block_max_diff == 0,
+        "rungs_compared": len(levels),
+        "mismatched_rungs": mismatched_rungs,
+        "max_abs_diff_wei": str(block_max_diff),
+        "python_quote_us": python_quote_us,
+        "rust_quote_us": rust_quote_us,
+        "mismatches": mismatches,
+    }
+
+
+def summarize_rust_two_hop_shadow(parities: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-block Rust shadow differential telemetry with zero floats."""
+    blocks_compared = len(parities)
+    blocks_exact = sum(1 for item in parities if item["matched"] is True)
+    blocks_mismatched = blocks_compared - blocks_exact
+    total_rungs_compared = sum(int(item["rungs_compared"]) for item in parities)
+    total_mismatches = sum(int(item["mismatched_rungs"]) for item in parities)
+    max_abs_diff = max((int(str(item["max_abs_diff_wei"]), 10) for item in parities), default=0)
+    py_latencies = [int(item["python_quote_us"]) for item in parities]
+    rust_latencies = [int(item["rust_quote_us"]) for item in parities]
+    total_python_us = sum(py_latencies)
+    total_rust_us = sum(rust_latencies)
+    speedup_ratio: dict[str, int] | None = None
+    if total_rust_us > 0:
+        ratio = Fraction(total_python_us, total_rust_us)
+        speedup_ratio = {"numerator": ratio.numerator, "denominator": ratio.denominator}
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_exact_zero_wei": blocks_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_rungs_compared": total_rungs_compared,
+        "total_mismatches": total_mismatches,
+        "max_abs_diff_wei": str(max_abs_diff),
+        "median_python_us": _floor_median_int(py_latencies),
+        "median_rust_us": _floor_median_int(rust_latencies),
+        "total_python_us": total_python_us,
+        "total_rust_us": total_rust_us,
+        "speedup_ratio": speedup_ratio,
+        "all_zero_wei_matched": (
+            blocks_compared > 0
+            and blocks_mismatched == 0
+            and total_mismatches == 0
+            and max_abs_diff == 0
+        ),
+        **_authority_flags(),
+    }
+
+
+# ---------------------------------------------------------------------------
 # TokensBurned log & receipt validation
 # ---------------------------------------------------------------------------
 
@@ -1361,6 +1960,8 @@ def run_wsteth_forward_shadow(
     our_executor_gas: int = DEFAULT_OUR_EXECUTOR_GAS,
     competitor_gas: int = DEFAULT_COMPETITOR_GAS,
     capture_natural_v4_swaps: bool = False,
+    rust_two_hop_mode: str = "off",
+    rust_bridge: WstethTwoHopBridge | None = None,
     http_post: HttpPost | None = None,
     clock: Callable[[], int] = _wall_ms,
     sleep_ms: Callable[[int], None] | None = None,
@@ -1369,6 +1970,8 @@ def run_wsteth_forward_shadow(
     validate_rpc_url(rpc_url)
     if type(capture_natural_v4_swaps) is not bool:
         raise TypeError("capture_natural_v4_swaps must be a bool")
+    if type(rust_two_hop_mode) is not str or rust_two_hop_mode not in RUST_TWO_HOP_MODES:
+        raise ValueError("rust_two_hop_mode must be 'off' or 'shadow'")
     if type(max_blocks) is not int or not 1 <= max_blocks <= 10_000:
         raise ValueError("max_blocks must be an integer in 1..10000")
     if type(max_requests) is not int or not 1 <= max_requests <= 1_000_000:
@@ -1399,6 +2002,9 @@ def run_wsteth_forward_shadow(
 
     plan = wsteth_two_hop_ladder_plan(
         probe_size_reth_wei, sizes_wei, max_ticks_per_pool=max_ticks_per_pool
+    )
+    active_rust_bridge: WstethTwoHopBridge | None = (
+        _resolve_rust_wsteth_bridge(rust_bridge) if rust_two_hop_mode == "shadow" else None
     )
     budget_policy = BudgetPolicy(SOURCE_ALIAS, max_requests, min_interval_ms)
 
@@ -1439,6 +2045,7 @@ def run_wsteth_forward_shadow(
     blocks_with_minipools = 0
     total_verified_minipools = 0
     total_parent_predicted_quotes = 0
+    rust_shadow_parities: list[dict[str, Any]] = []
     fault: dict[str, str] | None = None
     stop_reason = "in_progress"
 
@@ -1467,6 +2074,8 @@ def run_wsteth_forward_shadow(
         report_config["capture_natural_v4_swaps"] = True
         report_config["univ4_swap_topic0"] = UNIV4_SWAP_TOPIC0
         report_config["natural_v4_swap_pool_ids"] = list(NATURAL_V4_SWAP_POOL_IDS)
+    if rust_two_hop_mode == "shadow":
+        report_config["rust_two_hop_mode"] = "shadow"
 
     client: httpx.Client | None = None
     if http_post is None:
@@ -1591,6 +2200,7 @@ def run_wsteth_forward_shadow(
                 verified_minipools: list[dict[str, str]] = state["verified_minipools"]
                 total_user_share_wei: int = state["total_minipool_user_share_wei"]
 
+                t_py_start = time.perf_counter_ns()
                 ladder = build_wsteth_two_hop_ladder(
                     ekubo_state,
                     v4_states,
@@ -1599,6 +2209,23 @@ def run_wsteth_forward_shadow(
                     gas_used=our_executor_gas,
                     base_fee_wei=header["base_fee_wei"],
                 )
+                python_quote_us = max(0, (time.perf_counter_ns() - t_py_start) // 1_000)
+
+                rust_shadow_parity: dict[str, Any] | None = None
+                if active_rust_bridge is not None:
+                    rust_shadow_parity = evaluate_rust_wsteth_shadow_parity(
+                        active_rust_bridge,
+                        ladder=ladder,
+                        ekubo_state=ekubo_state,
+                        v4_states=v4_states,
+                        exchange_rate_wad=exchange_rate_wad,
+                        base_fee_wei=header["base_fee_wei"],
+                        our_executor_gas=our_executor_gas,
+                        competitor_gas=competitor_gas,
+                        max_ticks_per_pool=max_ticks_per_pool,
+                        python_quote_us=python_quote_us,
+                    )
+
                 parent_predicted = build_parent_predicted_quotes(
                     ekubo_state=ekubo_state,
                     v4_states=v4_states,
@@ -1617,6 +2244,8 @@ def run_wsteth_forward_shadow(
                 quoted_at_ms = clock()
             except WstethShadowFault:
                 raise
+            except (FastpathCallError, FastpathUnavailableError) as exc:
+                raise WstethShadowFault(stage_state, "RustFastpathError", str(exc)) from exc
             except (MalformedResponse, ValueError, TypeError) as exc:
                 raise WstethShadowFault(stage_state, "MalformedResponse", str(exc)) from exc
 
@@ -1809,6 +2438,9 @@ def run_wsteth_forward_shadow(
                 block_entry["v4_swaps_evidence_id"] = v4_swaps_evidence_id
                 block_entry["observed_v4_swaps"] = decoded_v4_swaps
                 block_entry["natural_v4_buys_count"] = block_natural_buys
+            if rust_shadow_parity is not None:
+                block_entry["rust_shadow_parity"] = rust_shadow_parity
+                rust_shadow_parities.append(rust_shadow_parity)
             block_records.append(block_entry)
 
         if len(block_records) == max_blocks and stop_reason == "in_progress":
@@ -1836,6 +2468,8 @@ def run_wsteth_forward_shadow(
         summary_fields["natural_v4_buys_by_pool"] = {
             pid: natural_v4_buys_by_pool[pid] for pid in CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS
         }
+    if rust_two_hop_mode == "shadow":
+        summary_fields["rust_two_hop_shadow"] = summarize_rust_two_hop_shadow(rust_shadow_parities)
     report_fields: dict[str, Any] = {
         "schema": SHADOW_REPORT_SCHEMA,
         "chain_id": CHAIN_ID,
@@ -1936,6 +2570,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "UniV4 PoolManager for natural wstETH/rETH (0xf24af07c/0x5a28ed79) Swap logs"
         ),
     )
+    parser.add_argument(
+        "--rust-two-hop-mode",
+        choices=("off", "shadow"),
+        default="off",
+        help=(
+            "Opt-in Rust FastpathBridge.evaluate_wsteth_two_hop shadow differential mode "
+            "(default: off)"
+        ),
+    )
     return parser
 
 
@@ -1945,6 +2588,7 @@ def main(
     http_post: HttpPost | None = None,
     clock: Callable[[], int] = _wall_ms,
     sleep_ms: Callable[[int], None] | None = None,
+    rust_bridge: WstethTwoHopBridge | None = None,
 ) -> int:
     args = build_arg_parser().parse_args(argv)
     try:
@@ -1961,11 +2605,15 @@ def main(
             our_executor_gas=args.our_executor_gas,
             competitor_gas=args.competitor_gas,
             capture_natural_v4_swaps=args.capture_natural_v4_swaps,
+            rust_two_hop_mode=args.rust_two_hop_mode,
+            rust_bridge=rust_bridge,
             http_post=http_post,
             clock=clock,
             sleep_ms=sleep_ms,
         )
     except (
+        FastpathCallError,
+        FastpathUnavailableError,
         sqlite3.Error,
         FileExistsError,
         FileNotFoundError,
@@ -1989,6 +2637,10 @@ def main(
     }
     if args.capture_natural_v4_swaps:
         stdout_record["natural_v4_buys_observed"] = report["summary"]["natural_v4_buys_observed"]
+    if args.rust_two_hop_mode == "shadow":
+        rust_summary = report["summary"]["rust_two_hop_shadow"]
+        stdout_record["rust_blocks_exact_zero_wei"] = rust_summary["blocks_exact_zero_wei"]
+        stdout_record["rust_total_mismatches"] = rust_summary["total_mismatches"]
     print(json.dumps(stdout_record, sort_keys=True, separators=(",", ":")))
     return 1 if report["fault"] is not None else 0
 
