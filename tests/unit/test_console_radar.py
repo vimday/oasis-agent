@@ -16,16 +16,21 @@ from .test_server_radar_api import (
     NOW_MS,
     RADAR_ROUTES,
     _radar_client,
+    _sample_campaign_attribution_cli_artifact,
     _sample_opportunity_lifecycle_cli_artifact,
     _sample_reth_artifacts,
     _sample_wave27_30_cli_artifacts,
+    _sample_wave34_dual_rust_cli_artifacts,
     _seal_artifact,
     _v1_report,
     _v2_report,
+    _valid_lifecycle_rust_parity,
     _valid_opportunity_lifecycle,
+    _valid_reth_campaign_attribution,
     _valid_reth_minipool_oracle,
     _valid_reth_route_arbiter,
     _valid_reth_wsteth_forward,
+    _valid_route_arbiter_rust_parity,
     _write_radar_bundle,
 )
 
@@ -892,6 +897,361 @@ assert.doesNotMatch(details(), /Opportunity Lifecycle|ekubo_eth_reth/);
                 "all6": all6_bundle,
                 "xss": xss_bundle,
                 "partial": partial_bundle,
+                "legacy": legacy_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_radar_view_e2e_cli_to_api_to_dom_all_seven_artifacts_and_dual_rust_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources = dashboard_sources()
+    assert len(sources) == 12
+    assert "radar.js" in sources
+
+    node = shutil.which("node")
+    assert node, "Node.js is required"
+
+    dash_body, direct_body, split_body = _sample_reth_artifacts()
+    mp_body, wf_body, _ = _sample_wave27_30_cli_artifacts()
+    ra_body, lc_body = _sample_wave34_dual_rust_cli_artifacts()
+    ca_body = _sample_campaign_attribution_cli_artifact()
+
+    paths = {
+        "dash": tmp_path / "dom7_dash.json",
+        "direct": tmp_path / "dom7_direct.json",
+        "split": tmp_path / "dom7_split.json",
+        "mp": tmp_path / "dom7_mp.json",
+        "wf": tmp_path / "dom7_wf.json",
+        "ra": tmp_path / "dom7_ra.json",
+        "lc": tmp_path / "dom7_lc.json",
+        "ca": tmp_path / "dom7_ca.json",
+    }
+    paths["dash"].write_bytes(_seal_artifact(dash_body, hash_key="dashboard_sha256"))
+    paths["direct"].write_bytes(_seal_artifact(direct_body, hash_key="report_sha256"))
+    paths["split"].write_bytes(_seal_artifact(split_body, hash_key="report_sha256"))
+    paths["mp"].write_bytes(_seal_artifact(mp_body, hash_key="report_sha256"))
+    paths["wf"].write_bytes(_seal_artifact(wf_body, hash_key="report_sha256"))
+    paths["ra"].write_bytes(_seal_artifact(ra_body, hash_key="report_sha256"))
+    paths["lc"].write_bytes(_seal_artifact(lc_body, hash_key="report_sha256"))
+    paths["ca"].write_bytes(_seal_artifact(ca_body, hash_key="report_sha256"))
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    all7_dir = tmp_path / "radar-e2e-all7"
+    code = radar_cli.main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(all7_dir),
+            "--now-ms",
+            str(NOW_MS),
+            "--reth-dashboard-json",
+            str(paths["dash"]),
+            "--reth-direct-replay-json",
+            str(paths["direct"]),
+            "--reth-split-backtest-json",
+            str(paths["split"]),
+            "--reth-minipool-oracle-json",
+            str(paths["mp"]),
+            "--reth-wsteth-forward-json",
+            str(paths["wf"]),
+            "--reth-route-arbiter-json",
+            str(paths["ra"]),
+            "--opportunity-lifecycle-json",
+            str(paths["lc"]),
+            "--reth-campaign-attribution-json",
+            str(paths["ca"]),
+        ]
+    )
+    assert code == 0
+
+    # 2. XSS-bait + honest divergent parity bundle.
+    xss_div_report = _v2_report()
+    ca_xss = _valid_reth_campaign_attribution()
+    ca_xss["top_burners"][0]["address"] = "<script>burner</script>"
+    ca_xss["direct_pool_counts"] = {"<img src=x>": 3}
+    xss_div_report["reth_campaign_attribution"] = ca_xss
+
+    ra_div = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": _valid_route_arbiter_rust_parity(blocks=45, divergent=True),
+    }
+    xss_div_report["reth_route_arbiter"] = ra_div
+
+    lc_div = _valid_opportunity_lifecycle()
+    lc_div["rust_parity"] = _valid_lifecycle_rust_parity(
+        model_sha256=lc_div["model_sha256"],
+        pool_count=lc_div["pool_count"],
+        observations_count=251,
+        divergent=True,
+    )
+    xss_div_report["opportunity_lifecycle"] = lc_div
+
+    xss_div_run, _ = _write_radar_bundle(
+        tmp_path / "radar-w34-xss-div",
+        xss_div_report,
+        manifest_overrides={
+            "reth_campaign_attribution_sha256": ca_xss["report_sha256"],
+            "reth_route_arbiter_sha256": ra_div["report_sha256"],
+            "opportunity_lifecycle_sha256": lc_div["report_sha256"],
+        },
+    )
+
+    # 3. Wave 32 bundle (no campaign attribution, no rust_parity).
+    w32_report = _v2_report()
+    w32_report["reth_route_arbiter"] = _valid_reth_route_arbiter(joint=True)
+    w32_report["opportunity_lifecycle"] = _valid_opportunity_lifecycle()
+    w32_run, _ = _write_radar_bundle(
+        tmp_path / "radar-w32-compat",
+        w32_report,
+        manifest_overrides={
+            "reth_route_arbiter_sha256": w32_report["reth_route_arbiter"]["report_sha256"],
+            "opportunity_lifecycle_sha256": w32_report["opportunity_lifecycle"]["report_sha256"],
+        },
+    )
+
+    # 4. Legacy v1 bundle.
+    legacy_run, _ = _write_radar_bundle(tmp_path / "radar-w34-legacy", _v1_report())
+
+    with _radar_client(tmp_path, all7_dir) as client:
+        all7_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+    with _radar_client(tmp_path, xss_div_run) as client:
+        xss_div_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+    with _radar_client(tmp_path, w32_run) as client:
+        w32_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+    with _radar_client(tmp_path, legacy_run) as client:
+        legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {all7, xssDiv, w32, legacy} = JSON.parse(readFileSync(0, 'utf8'));
+const summaryPath = '/api/v1/radar/summary';
+const enginesPath = '/api/v1/radar/engines';
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(all7['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = all7;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateSection = (src, routeName, sectionKey, patch) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  if (routeName === 'engines') {
+    parsed.engines[sectionKey] = {...parsed.engines[sectionKey], ...patch};
+  } else {
+    parsed[sectionKey] = {...parsed[sectionKey], ...patch};
+  }
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const mutateAllThree = (src, sectionKey, patch) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    if (routeName === 'engines') {
+      parsed.engines[sectionKey] = {...parsed.engines[sectionKey], ...patch};
+    } else {
+      parsed[sectionKey] = {...parsed[sectionKey], ...patch};
+    }
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+// 1. All-7-artifact + Dual-Rust parity snapshot renders cards, badges, attribution tables, digests.
+await loadRadar();
+const all7Summary = JSON.parse(all7[summaryPath]);
+const ca = all7Summary.reth_campaign_attribution;
+const caShaShort = ca.report_sha256.slice(0, 12);
+
+assert.match(text('reth-status'), /execution_eligible=false/);
+assert.match(text('reth-status'), /counts_toward_direct_5bps_gate=false/);
+
+// Stat cards for Dual-Rust parity & Campaign Attribution
+const statsText = text('reth-stats');
+assert.match(statsText, /Dual-Rust Arbiter Parity/);
+assert.match(statsText, /0 mismatches/);
+assert.match(statsText, /2-hop 44 µs \/ arbiter 156 µs/);
+assert.match(statsText, /Rust Lifecycle Parity/);
+assert.match(statsText, /exact SHA-256 · 360 µs/);
+assert.match(statsText, /Campaign Attribution \(Receipts \/ Runs\)/);
+assert.match(statsText, /10 \/ 74 \(raw logs: 72\)/);
+
+// Detail lines
+const detailText = text('reth-detail');
+assert.match(detailText, /rust_parity=\[total_mismatches=0/);
+assert.match(detailText, /two_hop_zero_wei=25\/25/);
+assert.match(detailText, /arbiter_exact_sha256=25\/25/);
+assert.match(detailText, /exact_sha256=true, exact_dict=true, mismatches=0/);
+assert.match(detailText, /py=5,600 µs \/ rust=360 µs/);
+assert.match(detailText, /Campaign Attribution \[shadow_only \/ non-direct-gate\]/);
+assert.match(detailText, /Campaign Attribution Route Classes:.*wsteth_two_hop=2 \(2,000 bps/);
+assert.match(detailText, /Campaign Attribution Base-Fee Regimes:.*lt_0_1_gwei=3/);
+assert.match(
+  detailText,
+  /Campaign Attribution Top Burners:.*0x1111111111111111111111111111111111111111/,
+);
+
+// Table rows: parity badges + route-class breakdown + base-fee regime matrix + top burners
+const gates7 = text('reth-gates');
+assert.match(gates7, /2-hop Rust: 0-wei \(44 µs\)/);
+assert.match(gates7, /arbiter Rust: exact SHA-256 \(156 µs\)/);
+assert.match(gates7, /exact SHA-256 \(360 µs\)/);
+assert.match(gates7, new RegExp(`title="${ca.report_sha256}"`));
+assert.match(gates7, /Route Class · inventory_only/);
+assert.match(gates7, /Route Class · direct_eth_reth/);
+assert.match(gates7, /Route Class · wsteth_two_hop/);
+assert.match(gates7, /Route Class · other_multi_venue/);
+assert.match(gates7, /Route Class · unverified_conservation/);
+assert.match(gates7, /Base-Fee Regime · lt_0_1_gwei/);
+assert.match(gates7, /Base-Fee Regime · 0_1_to_0_3_gwei/);
+assert.match(gates7, /Base-Fee Regime · 0_3_to_0_6_gwei/);
+assert.match(gates7, /Base-Fee Regime · 0_6_to_1_5_gwei/);
+assert.match(gates7, /Base-Fee Regime · gte_1_5_gwei/);
+assert.match(gates7, /Top Burner.*title="0x1111111111111111111111111111111111111111"/);
+
+// 2. Divergent parity badges & XSS escaping on top burners.
+bundle = xssDiv;
+await loadRadar();
+const gatesXss = text('reth-gates');
+assert.match(gatesXss, /title="&lt;script&gt;burner&lt;\/script&gt;"/);
+assert.doesNotMatch(gatesXss, /<script>burner<\/script>|<img src=x>/);
+assert.match(gatesXss, /2 mismatches/);
+assert.match(gatesXss, /1 mismatches/);
+assert.match(text('reth-stats'), /2 mismatches/);
+assert.match(text('reth-stats'), /1 mismatches/);
+
+// 3. Wave 32 bundle cleanly omits rust_parity badges and shows Campaign Attribution: Not loaded.
+bundle = w32;
+await loadRadar();
+assert.match(text('reth-detail'), /Campaign Attribution: Not loaded/);
+assert.match(text('reth-gates'), /Campaign Attribution.*Not loaded/);
+assert.doesNotMatch(text('reth-stats'), /Dual-Rust Arbiter Parity|Rust Lifecycle Parity/);
+assert.doesNotMatch(details(), new RegExp(caShaShort));
+
+// 4. Legacy v1 bundle omits everything cleanly.
+bundle = legacy;
+await loadRadar();
+assert.match(text('reth-status'), /未包含 rETH Burn 研究遥测/);
+assert.doesNotMatch(details(), /Campaign Attribution|Dual-Rust|Rust Lifecycle/);
+
+// 5. Integrity / tamper failures across campaign attribution & rust_parity clear ALL stale DOM!
+const raBase = all7Summary.reth_route_arbiter;
+const lcBase = all7Summary.opportunity_lifecycle;
+const badBundles = [
+  mutateSection(all7, 'summary', 'reth_campaign_attribution', {report_sha256: '0'.repeat(64)}),
+  mutateSection(all7, 'reth-burn', 'reth_campaign_attribution', {unique_receipts: 999}),
+  mutateAllThree(all7, 'reth_campaign_attribution', {execution_eligible: true}),
+  mutateAllThree(all7, 'reth_campaign_attribution', {counts_toward_direct_5bps_gate: true}),
+  mutateAllThree(all7, 'reth_campaign_attribution', {extra_float: 0.5}),
+  mutateAllThree(all7, 'reth_route_arbiter', {
+    rust_parity: {...raBase.rust_parity, all_matched: false},
+  }),
+  mutateAllThree(all7, 'reth_route_arbiter', {
+    rust_parity: {...raBase.rust_parity, execution_eligible: true},
+  }),
+  mutateAllThree(all7, 'opportunity_lifecycle', {
+    rust_parity: {...lcBase.rust_parity, python_model_sha256: '1'.repeat(64)},
+  }),
+  mutateAllThree(all7, 'opportunity_lifecycle', {
+    rust_parity: {...lcBase.rust_parity, rust_lifecycle_us: 360.5},
+  }),
+  {...all7, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = all7;
+  await loadRadar();
+  assert.match(text('reth-detail'), /Campaign Attribution/);
+  assert.match(text('reth-stats'), /Dual-Rust Arbiter Parity/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(
+    details(),
+    new RegExp(`Campaign Attribution|Dual-Rust|Rust Lifecycle|${caShaShort}|0x111111111111`)
+  );
+}
+
+// 6. Out-of-order delayed response must not overwrite a newer legacy snapshot.
+const delayed = Promise.withResolvers();
+bundle = {...all7, [enginesPath]: delayed.promise};
+const staleLoad = loadRadar();
+await new Promise(resolve => setImmediate(resolve));
+bundle = legacy;
+await loadRadar();
+delayed.resolve(all7[enginesPath]);
+await staleLoad;
+assert.match(text('reth-status'), /未包含 rETH Burn 研究遥测/);
+assert.doesNotMatch(details(), /Campaign Attribution|Dual-Rust|Rust Lifecycle/);
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "all7": all7_bundle,
+                "xssDiv": xss_div_bundle,
+                "w32": w32_bundle,
                 "legacy": legacy_bundle,
             }
         ),

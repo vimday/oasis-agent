@@ -24,6 +24,26 @@ const lifecycleTiers = [
   "insufficient_evidence",
 ];
 const lifecycleTierSet = new Set(lifecycleTiers);
+const attributionRouteClasses = [
+  "inventory_only",
+  "direct_eth_reth",
+  "wsteth_two_hop",
+  "other_multi_venue",
+  "unverified_conservation",
+];
+const attributionBaseFeeBuckets = [
+  "lt_0_1_gwei",
+  "0_1_to_0_3_gwei",
+  "0_3_to_0_6_gwei",
+  "0_6_to_1_5_gwei",
+  "gte_1_5_gwei",
+];
+const attributionBurnSizeBuckets = [
+  "lt_0_05_reth",
+  "0_05_to_0_2_reth",
+  "0_2_to_1_0_reth",
+  "gte_1_0_reth",
+];
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -34,6 +54,31 @@ function isPlainObject(value) {
 
 function isNonNegSafeInt(value) {
   return Number.isSafeInteger(value) && value >= 0;
+}
+
+function isPosSafeInt(value) {
+  return Number.isSafeInteger(value) && value >= 1;
+}
+
+function isUintStr(value) {
+  return typeof value === "string" && uintStrPattern.test(value);
+}
+
+function isOptIntRatio(value) {
+  return value == null || (
+    isPlainObject(value) &&
+    Object.keys(value).length === 2 &&
+    isNonNegSafeInt(value.numerator) &&
+    isPosSafeInt(value.denominator)
+  );
+}
+
+function isLockedNonAuthority(obj) {
+  return isPlainObject(obj) &&
+    obj.execution_eligible === false &&
+    obj.release_permitted === false &&
+    obj.promotion_evaluated === false &&
+    obj.counts_toward_direct_5bps_gate === false;
 }
 
 function isBpsInt(value) {
@@ -163,9 +208,82 @@ function isValidWstethForward(section) {
     isValidNaturalV4(section.natural_v4_swap_validation);
 }
 
+function isValidTwoHopRustParity(th, blocksEvaluated) {
+  if (!isLockedNonAuthority(th) || th.mode !== "shadow") return false;
+  if (
+    !isNonNegSafeInt(th.blocks_compared) || th.blocks_compared > blocksEvaluated ||
+    !isNonNegSafeInt(th.blocks_exact_zero_wei) || th.blocks_exact_zero_wei > th.blocks_compared ||
+    !isNonNegSafeInt(th.blocks_mismatched) ||
+    th.blocks_mismatched !== th.blocks_compared - th.blocks_exact_zero_wei ||
+    !isNonNegSafeInt(th.total_mismatches) ||
+    (th.blocks_mismatched > 0) !== (th.total_mismatches > 0) ||
+    (th.total_rungs_compared != null &&
+      (!isNonNegSafeInt(th.total_rungs_compared) ||
+        th.total_mismatches > th.total_rungs_compared)) ||
+    (th.max_abs_diff_wei != null && !isUintStr(th.max_abs_diff_wei)) ||
+    !isNonNegSafeInt(th.median_python_us) ||
+    !isNonNegSafeInt(th.median_rust_us) ||
+    !isOptIntRatio(th.speedup_ratio) ||
+    typeof th.all_zero_wei_matched !== "boolean"
+  ) {
+    return false;
+  }
+  if (th.max_abs_diff_wei != null && BigInt(th.max_abs_diff_wei) > 0n && th.total_mismatches === 0) {
+    return false;
+  }
+  const expectedAll = th.blocks_compared > 0 &&
+    th.blocks_mismatched === 0 &&
+    th.total_mismatches === 0 &&
+    (th.max_abs_diff_wei == null || th.max_abs_diff_wei === "0");
+  return th.all_zero_wei_matched === expectedAll;
+}
+
+function isValidArbiterRustParityEngine(ar, blocksEvaluated) {
+  if (!isLockedNonAuthority(ar) || ar.mode !== "shadow") return false;
+  if (
+    !isNonNegSafeInt(ar.blocks_compared) || ar.blocks_compared > blocksEvaluated ||
+    !isNonNegSafeInt(ar.blocks_exact_sha256_matched) ||
+    ar.blocks_exact_sha256_matched > ar.blocks_compared ||
+    !isNonNegSafeInt(ar.blocks_mismatched) ||
+    ar.blocks_mismatched !== ar.blocks_compared - ar.blocks_exact_sha256_matched ||
+    !isNonNegSafeInt(ar.total_mismatches) ||
+    (ar.blocks_mismatched > 0) !== (ar.total_mismatches > 0) ||
+    (ar.total_stress_regimes_compared != null && !isNonNegSafeInt(ar.total_stress_regimes_compared)) ||
+    (ar.total_crossovers_compared != null && !isNonNegSafeInt(ar.total_crossovers_compared)) ||
+    !isNonNegSafeInt(ar.median_python_us) ||
+    !isNonNegSafeInt(ar.median_rust_us) ||
+    !isOptIntRatio(ar.speedup_ratio) ||
+    typeof ar.all_exact_sha256_matched !== "boolean"
+  ) {
+    return false;
+  }
+  const expectedAll = ar.blocks_compared > 0 &&
+    ar.blocks_mismatched === 0 &&
+    ar.total_mismatches === 0;
+  return ar.all_exact_sha256_matched === expectedAll;
+}
+
+function isValidRouteArbiterRustParity(rp, blocksEvaluated) {
+  if (rp == null) return true;
+  if (!isLockedNonAuthority(rp) || rp.mode !== "shadow") return false;
+  const th = rp.two_hop ?? null;
+  const ar = rp.arbiter ?? null;
+  if (th === null && ar === null) return false;
+  if (th !== null && !isValidTwoHopRustParity(th, blocksEvaluated)) return false;
+  if (ar !== null && !isValidArbiterRustParityEngine(ar, blocksEvaluated)) return false;
+  const expectedAll = (th !== null ? th.all_zero_wei_matched : true) &&
+    (ar !== null ? ar.all_exact_sha256_matched : true);
+  const expectedMismatches = (th !== null ? th.total_mismatches : 0) +
+    (ar !== null ? ar.total_mismatches : 0);
+  return typeof rp.all_matched === "boolean" &&
+    rp.all_matched === expectedAll &&
+    isNonNegSafeInt(rp.total_mismatches) &&
+    rp.total_mismatches === expectedMismatches;
+}
+
 function isValidRouteArbiter(section) {
-  if (!isWaveNonAuthority(section)) return false;
-  if (!section.available) return section.report_sha256 == null;
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) return section.report_sha256 == null && section.rust_parity == null;
   if (
     !routeArbiterSchemas.has(section.schema) ||
     !isSha256(section.report_sha256) ||
@@ -187,9 +305,12 @@ function isValidRouteArbiter(section) {
   if (Object.hasOwn(section.route_win_counts, "none") && totalWins !== section.blocks_evaluated) {
     return false;
   }
-  return Object.values(section.crossover_medians_gwei).every(
+  if (!Object.values(section.crossover_medians_gwei).every(
     value => typeof value === "string" && gweiDecimalPattern.test(value)
-  );
+  )) {
+    return false;
+  }
+  return isValidRouteArbiterRustParity(section.rust_parity, section.blocks_evaluated);
 }
 
 function isCleanNonEmptyStr(value) {
@@ -198,6 +319,33 @@ function isCleanNonEmptyStr(value) {
     if (value.charCodeAt(i) < 32) return false;
   }
   return true;
+}
+
+function isValidLifecycleRustParity(rp, section, minObservations) {
+  if (rp == null) return true;
+  if (!isLockedNonAuthority(rp) || rp.mode !== "shadow") return false;
+  if (
+    !isSha256(rp.python_model_sha256) ||
+    rp.python_model_sha256 !== section.model_sha256 ||
+    (rp.rust_model_sha256 !== null && !isCleanNonEmptyStr(rp.rust_model_sha256)) ||
+    typeof rp.exact_model_sha256_matched !== "boolean" ||
+    (rp.exact_model_sha256_matched &&
+      (!isSha256(rp.rust_model_sha256) || rp.rust_model_sha256 !== rp.python_model_sha256)) ||
+    typeof rp.exact_dict_matched !== "boolean" ||
+    (rp.exact_dict_matched && !rp.exact_model_sha256_matched) ||
+    !isNonNegSafeInt(rp.observations_count) ||
+    rp.observations_count < minObservations ||
+    !isNonNegSafeInt(rp.pool_count) ||
+    rp.pool_count !== section.pool_count ||
+    !isNonNegSafeInt(rp.python_lifecycle_us) ||
+    !isNonNegSafeInt(rp.rust_lifecycle_us) ||
+    !isOptIntRatio(rp.speedup_ratio) ||
+    !isNonNegSafeInt(rp.mismatches_count)
+  ) {
+    return false;
+  }
+  const allMatched = rp.exact_model_sha256_matched && rp.exact_dict_matched;
+  return allMatched ? rp.mismatches_count === 0 : rp.mismatches_count >= 1;
 }
 
 function isValidOpportunityLifecycle(section) {
@@ -210,6 +358,7 @@ function isValidOpportunityLifecycle(section) {
       section.merged_blocks_count == null &&
       section.pool_count == null &&
       section.slow_to_fast_flips == null &&
+      section.rust_parity == null &&
       (section.tier_counts == null ||
         (isPlainObject(section.tier_counts) && Object.keys(section.tier_counts).length === 0)) &&
       (section.pools_summary == null ||
@@ -247,6 +396,7 @@ function isValidOpportunityLifecycle(section) {
     deep_combo: 0,
     insufficient_evidence: 0,
   };
+  let minObservations = 0;
   for (const [poolId, pool] of poolEntries) {
     if (!isCleanNonEmptyStr(poolId) || !isPlainObject(pool) || !isCleanNonEmptyStr(pool.venue)) {
       return false;
@@ -265,8 +415,186 @@ function isValidOpportunityLifecycle(section) {
       return false;
     }
     countedTiers[pool.scheduling_tier] += 1;
+    minObservations += pool.observations_count;
   }
-  return lifecycleTiers.every(tier => countedTiers[tier] === section.tier_counts[tier]);
+  if (!lifecycleTiers.every(tier => countedTiers[tier] === section.tier_counts[tier])) {
+    return false;
+  }
+  return isValidLifecycleRustParity(section.rust_parity, section, minObservations);
+}
+
+function isValidAttributionRouteCounts(counts, expectedTotal) {
+  if (!isPlainObject(counts) || Object.keys(counts).length !== attributionRouteClasses.length) {
+    return false;
+  }
+  let sum = 0;
+  for (const rc of attributionRouteClasses) {
+    if (!Object.hasOwn(counts, rc) || !isNonNegSafeInt(counts[rc])) return false;
+    sum += counts[rc];
+  }
+  return sum === expectedTotal;
+}
+
+function isValidAttributionShareBps(shares, counts, total) {
+  if (!isPlainObject(shares) || Object.keys(shares).length !== attributionRouteClasses.length) {
+    return false;
+  }
+  for (const rc of attributionRouteClasses) {
+    if (!Object.hasOwn(shares, rc) || !isBpsInt(shares[rc])) return false;
+    const expected = total > 0 ? Math.floor((counts[rc] * 10_000) / total) : 0;
+    if (shares[rc] !== expected) return false;
+  }
+  return true;
+}
+
+function isValidStrIntMap(map) {
+  if (!isPlainObject(map)) return false;
+  for (const [k, v] of Object.entries(map)) {
+    if (!isCleanNonEmptyStr(k) || !isNonNegSafeInt(v)) return false;
+  }
+  return true;
+}
+
+function validateAttributionMatrix(matrix, expectedKeys) {
+  if (!isPlainObject(matrix) || Object.keys(matrix).length !== expectedKeys.length) return null;
+  let totalReceipts = 0;
+  let totalBurnedWei = 0n;
+  const classSums = Object.fromEntries(attributionRouteClasses.map(rc => [rc, 0]));
+  for (const key of expectedKeys) {
+    if (!Object.hasOwn(matrix, key) || !isPlainObject(matrix[key])) return null;
+    const bucket = matrix[key];
+    if (
+      !isNonNegSafeInt(bucket.total_receipts) ||
+      !isValidAttributionRouteCounts(bucket.route_class_counts, bucket.total_receipts) ||
+      !isValidAttributionShareBps(
+        bucket.route_class_share_bps,
+        bucket.route_class_counts,
+        bucket.total_receipts
+      ) ||
+      !isUintStr(bucket.total_reth_burned_wei) ||
+      (bucket.total_receipts === 0 && bucket.total_reth_burned_wei !== "0")
+    ) {
+      return null;
+    }
+    totalReceipts += bucket.total_receipts;
+    totalBurnedWei += BigInt(bucket.total_reth_burned_wei);
+    for (const rc of attributionRouteClasses) {
+      classSums[rc] += bucket.route_class_counts[rc];
+    }
+  }
+  return { totalReceipts, totalBurnedWei, classSums };
+}
+
+function isValidCampaignAttribution(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.runs_scanned == null &&
+      section.unique_receipts == null &&
+      (section.top_burners == null || (Array.isArray(section.top_burners) && section.top_burners.length === 0));
+  }
+  if (
+    section.schema !== "oasis.reth-campaign-attribution.v1" ||
+    !isSha256(section.report_sha256) ||
+    section.chain_id !== 1 ||
+    section.requests_used !== 0 ||
+    !isPosSafeInt(section.runs_scanned) ||
+    !isNonNegSafeInt(section.raw_logs_verified_runs) ||
+    section.raw_logs_verified_runs > section.runs_scanned ||
+    (section.from_block === null) !== (section.to_block === null) ||
+    (section.from_block !== null &&
+      (!isNonNegSafeInt(section.from_block) ||
+        !isNonNegSafeInt(section.to_block) ||
+        section.to_block < section.from_block)) ||
+    !isNonNegSafeInt(section.unique_receipts) ||
+    !isNonNegSafeInt(section.conservation_verified_count) ||
+    section.conservation_verified_count > section.unique_receipts ||
+    !isUintStr(section.total_reth_burned_wei) ||
+    !isUintStr(section.total_eth_redeemed_wei) ||
+    !isNonNegSafeInt(section.unknown_burn_size_count) ||
+    section.unknown_burn_size_count > section.unique_receipts ||
+    !isValidStrIntMap(section.direct_pool_counts) ||
+    !isValidStrIntMap(section.wsteth_pool_pair_counts) ||
+    !Array.isArray(section.top_burners)
+  ) {
+    return false;
+  }
+  if (
+    !isValidAttributionRouteCounts(section.route_class_counts, section.unique_receipts) ||
+    !isValidAttributionShareBps(
+      section.route_class_share_bps,
+      section.route_class_counts,
+      section.unique_receipts
+    ) ||
+    !isPlainObject(section.route_class_reth_burned_wei) ||
+    Object.keys(section.route_class_reth_burned_wei).length !== attributionRouteClasses.length
+  ) {
+    return false;
+  }
+  const totalBurnedWei = BigInt(section.total_reth_burned_wei);
+  let rcBurnedSum = 0n;
+  for (const rc of attributionRouteClasses) {
+    if (!Object.hasOwn(section.route_class_reth_burned_wei, rc) ||
+        !isUintStr(section.route_class_reth_burned_wei[rc]) ||
+        (section.route_class_counts[rc] === 0 && section.route_class_reth_burned_wei[rc] !== "0")) {
+      return false;
+    }
+    rcBurnedSum += BigInt(section.route_class_reth_burned_wei[rc]);
+  }
+  if (rcBurnedSum !== totalBurnedWei) return false;
+  if (section.unique_receipts === 0 && section.total_eth_redeemed_wei !== "0") return false;
+
+  const bf = validateAttributionMatrix(section.base_fee_regime_matrix, attributionBaseFeeBuckets);
+  if (
+    bf === null ||
+    bf.totalReceipts !== section.unique_receipts ||
+    bf.totalBurnedWei !== totalBurnedWei ||
+    !attributionRouteClasses.every(rc => bf.classSums[rc] === section.route_class_counts[rc])
+  ) {
+    return false;
+  }
+  const bs = validateAttributionMatrix(section.burn_size_matrix, attributionBurnSizeBuckets);
+  if (
+    bs === null ||
+    bs.totalReceipts !== section.unique_receipts - section.unknown_burn_size_count ||
+    bs.totalBurnedWei !== totalBurnedWei ||
+    attributionRouteClasses.some(rc => bs.classSums[rc] > section.route_class_counts[rc])
+  ) {
+    return false;
+  }
+  if (section.unique_receipts === 0 && section.top_burners.length > 0) return false;
+  const seen = new Set();
+  let burnerReceipts = 0;
+  let burnerWei = 0n;
+  for (const burner of section.top_burners) {
+    if (
+      !isPlainObject(burner) ||
+      !isCleanNonEmptyStr(burner.address) ||
+      seen.has(burner.address) ||
+      !isPosSafeInt(burner.receipt_count) ||
+      burner.receipt_count > section.unique_receipts ||
+      !isBpsInt(burner.share_bps) ||
+      !isUintStr(burner.total_reth_burned_wei)
+    ) {
+      return false;
+    }
+    seen.add(burner.address);
+    const expectedShare = Math.floor((burner.receipt_count * 10_000) / section.unique_receipts);
+    if (Math.abs(burner.share_bps - expectedShare) > 1) return false;
+    const bWei = BigInt(burner.total_reth_burned_wei);
+    if (bWei > totalBurnedWei) return false;
+    if (
+      burner.route_class_counts != null &&
+      !(isPlainObject(burner.route_class_counts) && Object.keys(burner.route_class_counts).length === 0) &&
+      !isValidAttributionRouteCounts(burner.route_class_counts, burner.receipt_count)
+    ) {
+      return false;
+    }
+    burnerReceipts += burner.receipt_count;
+    burnerWei += bWei;
+  }
+  return burnerReceipts <= section.unique_receipts && burnerWei <= totalBurnedWei;
 }
 
 function waveSectionsAgree(summary, engines, rethBurn) {
@@ -275,6 +603,7 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_wsteth_forward", isValidWstethForward],
     ["reth_route_arbiter", isValidRouteArbiter],
     ["opportunity_lifecycle", isValidOpportunityLifecycle],
+    ["reth_campaign_attribution", isValidCampaignAttribution],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -450,12 +779,93 @@ function formatTierCounts(tierCounts) {
   return lifecycleTiers.map(tier => `${tier}=${fmtInt(tierCounts[tier])}`).join(", ");
 }
 
+function formatSpeedupRatio(ratio) {
+  if (!isPlainObject(ratio)) return "Unknown";
+  return `${fmtInt(ratio.numerator)}/${fmtInt(ratio.denominator)}x`;
+}
+
+function formatRouteArbiterParityText(rp) {
+  const parts = [`total_mismatches=${fmtInt(rp.total_mismatches)}`];
+  if (rp.two_hop) {
+    const th = rp.two_hop;
+    parts.push(
+      `two_hop_zero_wei=${fmtInt(th.blocks_exact_zero_wei)}/${fmtInt(th.blocks_compared)} ` +
+      `(${fmtInt(th.total_mismatches)} mismatches, median py=${fmtInt(th.median_python_us)} µs / rust=${fmtInt(th.median_rust_us)} µs, speedup=${formatSpeedupRatio(th.speedup_ratio)})`
+    );
+  }
+  if (rp.arbiter) {
+    const ar = rp.arbiter;
+    parts.push(
+      `arbiter_exact_sha256=${fmtInt(ar.blocks_exact_sha256_matched)}/${fmtInt(ar.blocks_compared)} ` +
+      `(${fmtInt(ar.total_mismatches)} mismatches, median py=${fmtInt(ar.median_python_us)} µs / rust=${fmtInt(ar.median_rust_us)} µs, speedup=${formatSpeedupRatio(ar.speedup_ratio)})`
+    );
+  }
+  return parts.join(" · ");
+}
+
+function formatRouteArbiterParityCardValue(rp) {
+  const latParts = [];
+  if (rp.two_hop) latParts.push(`2-hop ${fmtInt(rp.two_hop.median_rust_us)} µs`);
+  if (rp.arbiter) latParts.push(`arbiter ${fmtInt(rp.arbiter.median_rust_us)} µs`);
+  const status = rp.all_matched
+    ? "0 mismatches · exact SHA-256/0-wei"
+    : `${fmtInt(rp.total_mismatches)} mismatches`;
+  return `${status} · ${latParts.join(" / ")}`;
+}
+
+function formatRouteArbiterParityBadges(rp) {
+  const badges = [
+    rp.all_matched
+      ? `${badgeHtml("pass")} ${badgeHtml("0 mismatches")}`
+      : `${badgeHtml("fail")} ${badgeHtml(`${fmtInt(rp.total_mismatches)} mismatches`)}`,
+  ];
+  if (rp.two_hop) {
+    const th = rp.two_hop;
+    badges.push(badgeHtml(
+      th.all_zero_wei_matched
+        ? `2-hop Rust: 0-wei (${fmtInt(th.median_rust_us)} µs)`
+        : `2-hop Rust: ${fmtInt(th.total_mismatches)} mismatches`
+    ));
+  }
+  if (rp.arbiter) {
+    const ar = rp.arbiter;
+    badges.push(badgeHtml(
+      ar.all_exact_sha256_matched
+        ? `arbiter Rust: exact SHA-256 (${fmtInt(ar.median_rust_us)} µs)`
+        : `arbiter Rust: ${fmtInt(ar.total_mismatches)} mismatches`
+    ));
+  }
+  return badges.join(" ");
+}
+
+function formatLifecycleParityText(lp) {
+  const rustShaText = lp.rust_model_sha256 ? short(lp.rust_model_sha256, 12) : "Unknown";
+  return [
+    `exact_sha256=${lp.exact_model_sha256_matched}`,
+    `exact_dict=${lp.exact_dict_matched}`,
+    `mismatches=${fmtInt(lp.mismatches_count)}`,
+    `py=${fmtInt(lp.python_lifecycle_us)} µs / rust=${fmtInt(lp.rust_lifecycle_us)} µs`,
+    `speedup=${formatSpeedupRatio(lp.speedup_ratio)}`,
+    `rust_model_sha256=${rustShaText}`,
+  ].join(", ");
+}
+
+function formatAttributionBucketDetail(bucket) {
+  const classes = attributionRouteClasses
+    .map(rc => `${rc}=${fmtInt(bucket.route_class_counts[rc])} (${fmtInt(bucket.route_class_share_bps[rc])} bps)`)
+    .join(", ");
+  return `receipts=${fmtInt(bucket.total_receipts)} · reth_burned_wei=${fmtInt(bucket.total_reth_burned_wei)} · ${classes}`;
+}
+
 function renderRethBurn(rethBurn) {
   const mp = rethBurn.reth_minipool_oracle ?? null;
   const wf = rethBurn.reth_wsteth_forward ?? null;
   const ra = rethBurn.reth_route_arbiter ?? null;
   const ol = rethBurn.opportunity_lifecycle ?? null;
-  const hasWaveSections = Boolean(mp?.available || wf?.available || ra?.available || ol?.available);
+  const ca = rethBurn.reth_campaign_attribution ?? null;
+  const hasWaveSections = Boolean(
+    mp?.available || wf?.available || ra?.available || ol?.available || ca?.available
+  );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
     $("radar-reth-detail").textContent = "";
@@ -519,11 +929,33 @@ function renderRethBurn(rethBurn) {
       label: "Route Arbiter (Overlap / Blk)",
       value: `${fmtInt(ra.overlap_blocks_count)} / ${fmtInt(ra.blocks_evaluated)}`,
     });
+    if (ra.rust_parity) {
+      statsCards.push({
+        label: "Dual-Rust Arbiter Parity",
+        value: formatRouteArbiterParityCardValue(ra.rust_parity),
+      });
+    }
   }
   if (ol?.available) {
     statsCards.push({
       label: "Opportunity Lifecycle (Pools / Blk)",
       value: `${fmtInt(ol.pool_count)} / ${fmtInt(ol.merged_blocks_count)} (flips: ${fmtInt(ol.slow_to_fast_flips)})`,
+    });
+    if (ol.rust_parity) {
+      const lp = ol.rust_parity;
+      const lpOk = lp.exact_model_sha256_matched && lp.exact_dict_matched && lp.mismatches_count === 0;
+      statsCards.push({
+        label: "Rust Lifecycle Parity",
+        value: lpOk
+          ? `0 mismatches · exact SHA-256 · ${fmtInt(lp.rust_lifecycle_us)} µs`
+          : `${fmtInt(lp.mismatches_count)} mismatches · ${fmtInt(lp.rust_lifecycle_us)} µs`,
+      });
+    }
+  }
+  if (ca?.available) {
+    statsCards.push({
+      label: "Campaign Attribution (Receipts / Runs)",
+      value: `${fmtInt(ca.unique_receipts)} / ${fmtInt(ca.runs_scanned)} (raw logs: ${fmtInt(ca.raw_logs_verified_runs)})`,
     });
   }
   renderStats("radar-reth-stats", statsCards);
@@ -611,20 +1043,27 @@ function renderRethBurn(rethBurn) {
     if (ra?.available) {
       const winsText = formatRouteWins(ra.route_win_counts);
       const crossoversText = formatCrossoverMedians(ra.crossover_medians_gwei);
-      const raDetail = [
+      const raParts = [
         `blocks=${fmtInt(ra.blocks_evaluated)}`,
         `overlap=${fmtInt(ra.overlap_blocks_count)}`,
         `wins=[${winsText}]`,
         `self_bid_collisions_admitted=${fmtInt(ra.self_bid_collisions_admitted)}`,
         `crossovers(${crossoversText})`,
-      ].join(" · ");
+      ];
+      if (ra.rust_parity) {
+        raParts.push(`rust_parity=[${formatRouteArbiterParityText(ra.rust_parity)}]`);
+      }
+      const raDetail = raParts.join(" · ");
       detailLines.push(`Route Arbiter [${shadowNonDirectBadge}] · ${raDetail} · sha256=${short(ra.report_sha256, 12)}`);
       const collisionBadge = ra.self_bid_collisions_admitted === 0
         ? badgeHtml("0 collisions")
         : badgeHtml("fail");
+      const raBadges = ra.rust_parity
+        ? `${badgeHtml(shadowNonDirectBadge)} ${collisionBadge} ${formatRouteArbiterParityBadges(ra.rust_parity)}`
+        : `${badgeHtml(shadowNonDirectBadge)} ${collisionBadge}`;
       tableRows.push([
         esc("Route Arbiter"),
-        `${badgeHtml(shadowNonDirectBadge)} ${collisionBadge}`,
+        raBadges,
         `${esc(raDetail)} · ${digestHtml(ra.report_sha256)}`,
       ]);
     } else {
@@ -634,19 +1073,34 @@ function renderRethBurn(rethBurn) {
 
     if (ol?.available) {
       const tiersText = formatTierCounts(ol.tier_counts);
-      const olDetail = [
+      const olParts = [
         `blocks=${fmtInt(ol.merged_blocks_count)}`,
         `pools=${fmtInt(ol.pool_count)}`,
         `tiers=[${tiersText}]`,
         `slow_to_fast_flips=${fmtInt(ol.slow_to_fast_flips)}`,
-      ].join(" · ");
+      ];
+      if (ol.rust_parity) {
+        olParts.push(`rust_parity=[${formatLifecycleParityText(ol.rust_parity)}]`);
+      }
+      const olDetail = olParts.join(" · ");
       detailLines.push(
         `Opportunity Lifecycle [${shadowNonDirectBadge}] · ${olDetail} · report_sha256=${short(ol.report_sha256, 12)} · model_sha256=${short(ol.model_sha256, 12)}`
       );
+      let olBadges = `${badgeHtml(shadowNonDirectBadge)} ${badgeHtml(`flips=${fmtInt(ol.slow_to_fast_flips)}`)}`;
+      let olDigestCell = `${esc(olDetail)} · report ${digestHtml(ol.report_sha256)} · model ${digestHtml(ol.model_sha256)}`;
+      if (ol.rust_parity) {
+        const lp = ol.rust_parity;
+        const lpOk = lp.exact_model_sha256_matched && lp.exact_dict_matched && lp.mismatches_count === 0;
+        const lpBadge = lpOk
+          ? `${badgeHtml("pass")} ${badgeHtml("0 mismatches")} ${badgeHtml(`exact SHA-256 (${fmtInt(lp.rust_lifecycle_us)} µs)`)}`
+          : `${badgeHtml("fail")} ${badgeHtml(`${fmtInt(lp.mismatches_count)} mismatches`)}`;
+        olBadges = `${olBadges} ${lpBadge}`;
+        olDigestCell = `${olDigestCell} · rust_model ${digestHtml(lp.rust_model_sha256)}`;
+      }
       tableRows.push([
         esc("Opportunity Lifecycle"),
-        `${badgeHtml(shadowNonDirectBadge)} ${badgeHtml(`flips=${fmtInt(ol.slow_to_fast_flips)}`)}`,
-        `${esc(olDetail)} · report ${digestHtml(ol.report_sha256)} · model ${digestHtml(ol.model_sha256)}`,
+        olBadges,
+        olDigestCell,
       ]);
       for (const [poolId, pool] of Object.entries(ol.pools_summary).sort(([a], [b]) => a.localeCompare(b))) {
         const poolLabel = `${esc(pool.venue)} (<span class="digest" title="${esc(poolId)}">${esc(short(poolId, 14))}</span>)`;
@@ -667,6 +1121,86 @@ function renderRethBurn(rethBurn) {
     } else {
       detailLines.push("Opportunity Lifecycle: Not loaded");
       tableRows.push([esc("Opportunity Lifecycle"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (ca?.available) {
+      const blockRange = ca.from_block !== null && ca.to_block !== null
+        ? `${fmtInt(ca.from_block)}–${fmtInt(ca.to_block)}`
+        : "Unknown";
+      const caSummary = [
+        `runs=${fmtInt(ca.runs_scanned)} (raw_logs=${fmtInt(ca.raw_logs_verified_runs)})`,
+        `blocks=${blockRange}`,
+        `receipts=${fmtInt(ca.unique_receipts)} (conservation_verified=${fmtInt(ca.conservation_verified_count)})`,
+        `burned=${fmtInt(ca.total_reth_burned_wei)} wei`,
+        `redeemed=${fmtInt(ca.total_eth_redeemed_wei)} wei`,
+        `unknown_size=${fmtInt(ca.unknown_burn_size_count)}`,
+      ].join(" · ");
+      detailLines.push(
+        `Campaign Attribution [${shadowNonDirectBadge}] · ${caSummary} · sha256=${short(ca.report_sha256, 12)}`
+      );
+      const rcSummary = attributionRouteClasses
+        .map(rc => `${rc}=${fmtInt(ca.route_class_counts[rc])} (${fmtInt(ca.route_class_share_bps[rc])} bps, ${fmtInt(ca.route_class_reth_burned_wei[rc])} wei)`)
+        .join(" · ");
+      detailLines.push(`Campaign Attribution Route Classes: ${rcSummary}`);
+      const bfSummary = attributionBaseFeeBuckets
+        .map(key => {
+          const b = ca.base_fee_regime_matrix[key];
+          return `${key}=${fmtInt(b.total_receipts)} (direct=${fmtInt(b.route_class_share_bps.direct_eth_reth)} bps, 2hop=${fmtInt(b.route_class_share_bps.wsteth_two_hop)} bps, inv=${fmtInt(b.route_class_share_bps.inventory_only)} bps)`;
+        })
+        .join(" · ");
+      detailLines.push(`Campaign Attribution Base-Fee Regimes: ${bfSummary}`);
+      const burnersSummary = ca.top_burners.length
+        ? ca.top_burners
+            .map(b => `${b.address} (${fmtInt(b.receipt_count)} rcpts, ${fmtInt(b.share_bps)} bps, ${fmtInt(b.total_reth_burned_wei)} wei)`)
+            .join(", ")
+        : "none";
+      detailLines.push(`Campaign Attribution Top Burners: ${burnersSummary}`);
+
+      tableRows.push([
+        esc("Campaign Attribution"),
+        `${badgeHtml(shadowNonDirectBadge)} ${badgeHtml(`runs=${fmtInt(ca.runs_scanned)}`)}`,
+        `${esc(caSummary)} · ${digestHtml(ca.report_sha256)}`,
+      ]);
+      for (const rc of attributionRouteClasses) {
+        tableRows.push([
+          esc(`Route Class · ${rc}`),
+          `${badgeHtml(shadowNonDirectBadge)} ${badgeHtml(`${fmtInt(ca.route_class_share_bps[rc])} bps`)}`,
+          esc(
+            `receipts=${fmtInt(ca.route_class_counts[rc])} · ` +
+            `share=${fmtInt(ca.route_class_share_bps[rc])} bps · ` +
+            `reth_burned_wei=${fmtInt(ca.route_class_reth_burned_wei[rc])}`
+          ),
+        ]);
+      }
+      for (const key of attributionBaseFeeBuckets) {
+        const bucket = ca.base_fee_regime_matrix[key];
+        tableRows.push([
+          esc(`Base-Fee Regime · ${key}`),
+          `${badgeHtml(shadowNonDirectBadge)} ${badgeHtml(`rcpts=${fmtInt(bucket.total_receipts)}`)}`,
+          esc(formatAttributionBucketDetail(bucket)),
+        ]);
+      }
+      for (const burner of ca.top_burners) {
+        const burnerLabel = `Top Burner (<span class="digest" title="${esc(burner.address)}">${esc(short(burner.address, 14))}</span>)`;
+        const burnerRcEntries = isPlainObject(burner.route_class_counts)
+          ? attributionRouteClasses
+              .filter(rc => (burner.route_class_counts[rc] ?? 0) > 0)
+              .map(rc => `${rc}=${fmtInt(burner.route_class_counts[rc])}`)
+          : [];
+        const burnerDetail = [
+          `receipts=${fmtInt(burner.receipt_count)}`,
+          `reth_burned_wei=${fmtInt(burner.total_reth_burned_wei)}`,
+          ...(burnerRcEntries.length ? [`routes=[${burnerRcEntries.join(", ")}]`] : []),
+        ].join(" · ");
+        tableRows.push([
+          burnerLabel,
+          `${badgeHtml(shadowNonDirectBadge)} ${badgeHtml(`${fmtInt(burner.share_bps)} bps`)}`,
+          esc(burnerDetail),
+        ]);
+      }
+    } else {
+      detailLines.push("Campaign Attribution: Not loaded");
+      tableRows.push([esc("Campaign Attribution"), badgeHtml("Not loaded"), esc("Not loaded")]);
     }
   }
   $("radar-reth-detail").textContent = detailLines.join("\n");
