@@ -18,9 +18,9 @@ using ZERO network calls (``requests_used: 0``):
    & replacement checks, pairwise ``family_crossovers`` (including exact
    ``direct_single__vs__wsteth_two_hop`` median/min/max crossover Gwei), and base-fee stress
    regime sweeps.
-4. Validates ``rust_direct_parity``, ``rust_shadow_parity``, and ``rust_arbiter_parity``
-   fail-closed when their respective Rust shadow modes are ``"shadow"`` (and rejects stray
-   parity / summary fields when ``"off"``).
+4. Validates ``rust_direct_parity``, ``rust_shadow_parity``, ``rust_arbiter_parity``, and
+   ``rust_joint_block_parity`` fail-closed when their respective Rust shadow modes are ``"shadow"``
+   (and rejects stray parity / summary fields when ``"off"``).
 5. Emits canonical sealed JSON (``schema = "oasis.reth-joint-arbiter-replay.v1"``) with
    ``requests_used: 0``, ``overlap_blocks_count == blocks_verified``, and locked zero-authority
    and direct-gate-isolation flags.
@@ -159,6 +159,54 @@ _RUST_ARBITER_MISMATCH_KEYS: Final[frozenset[str]] = frozenset(
 )
 _RUST_ARBITER_MISMATCH_SCOPES: Final[frozenset[str]] = frozenset(
     {"primary", "stress", "crossover", "crossover_extra"}
+)
+_RUST_JOINT_BLOCK_PARITY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "mode",
+        "schema",
+        "all_exact_matched",
+        "lifecycle_calibrated",
+        "direct_pools_compared",
+        "direct_pools_exact_zero_wei",
+        "direct_max_abs_diff_wei",
+        "two_hop_rungs_compared",
+        "two_hop_rungs_exact_zero_wei",
+        "two_hop_max_abs_diff_wei",
+        "decision_sha256_matched",
+        "stress_regimes_compared",
+        "stress_regimes_matched",
+        "crossovers_compared",
+        "crossovers_matched",
+        "mismatches_count",
+        "python_joint_block_us",
+        "rust_joint_block_us",
+        "mismatches",
+        "counts_toward_direct_5bps_gate",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+    }
+)
+_RUST_JOINT_BLOCK_MISMATCH_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "stage",
+        "target",
+        "fields",
+        "max_abs_diff_wei",
+        "python",
+        "rust",
+    }
+)
+_RUST_JOINT_BLOCK_MISMATCH_STAGES: Final[frozenset[str]] = frozenset(
+    {
+        "direct",
+        "two_hop",
+        "primary",
+        "stress",
+        "crossover",
+        "crossover_extra",
+        "lifecycle",
+    }
 )
 
 
@@ -871,6 +919,468 @@ def _summarize_verified_rust_arbiter_shadow(entries: Sequence[Mapping[str, Any]]
     }
 
 
+def _validate_rust_joint_block_parity(
+    raw: object,
+    *,
+    block_number: int,
+    rebuilt_direct_quotes: Sequence[Mapping[str, Any]],
+    ladder_size_strs: frozenset[str],
+    expected_rungs: int,
+    stress_wei_strs: frozenset[str],
+    expected_stress_regimes: int,
+    crossover_pair_keys: frozenset[str],
+    expected_crossovers: int,
+    expected_lifecycle_calibrated: bool,
+) -> dict[str, Any]:
+    prefix = f"block {block_number} rust_joint_block_parity"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{prefix} must be a JSON object")
+    if frozenset(raw.keys()) != _RUST_JOINT_BLOCK_PARITY_KEYS:
+        raise ValueError(f"{prefix} carries missing or unexpected keys")
+    shadow.reject_floats(raw, prefix)
+    _require_authority_false(raw, prefix)
+
+    if raw.get("mode") != "shadow":
+        raise ValueError(f"{prefix}.mode must be 'shadow'")
+    if raw.get("schema") != shadow.RUST_JOINT_BLOCK_SCHEMA:
+        raise ValueError(f"{prefix}.schema must be {shadow.RUST_JOINT_BLOCK_SCHEMA!r}")
+
+    all_exact_matched = raw.get("all_exact_matched")
+    if type(all_exact_matched) is not bool:
+        raise ValueError(f"{prefix}.all_exact_matched must be a strict bool")
+    lifecycle_calibrated = raw.get("lifecycle_calibrated")
+    if type(lifecycle_calibrated) is not bool:
+        raise ValueError(f"{prefix}.lifecycle_calibrated must be a strict bool")
+    if lifecycle_calibrated is not expected_lifecycle_calibrated:
+        raise ValueError(
+            f"{prefix}.lifecycle_calibrated ({lifecycle_calibrated}) disagrees with capture "
+            f"lifecycle mode ({expected_lifecycle_calibrated})"
+        )
+    decision_sha256_matched = raw.get("decision_sha256_matched")
+    if type(decision_sha256_matched) is not bool:
+        raise ValueError(f"{prefix}.decision_sha256_matched must be a strict bool")
+
+    expected_pools = len(shadow.CANONICAL_DIRECT_POOL_IDS)
+    if len(rebuilt_direct_quotes) != expected_pools:
+        raise ValueError(
+            f"{prefix} rebuilt_direct_quotes count ({len(rebuilt_direct_quotes)}) "
+            f"!= {expected_pools}"
+        )
+    rebuilt_direct_by_pid = {str(q["pool_id"]).lower(): q for q in rebuilt_direct_quotes}
+
+    direct_pools_compared = _strict_int(
+        raw.get("direct_pools_compared"),
+        f"{prefix}.direct_pools_compared",
+        low=1,
+        high=expected_pools,
+    )
+    if direct_pools_compared != expected_pools:
+        raise ValueError(
+            f"{prefix}.direct_pools_compared ({direct_pools_compared}) disagrees with "
+            f"direct pools ({expected_pools})"
+        )
+    direct_pools_exact_zero_wei = _strict_int(
+        raw.get("direct_pools_exact_zero_wei"),
+        f"{prefix}.direct_pools_exact_zero_wei",
+        low=0,
+        high=expected_pools,
+    )
+    direct_max_diff_str = raw.get("direct_max_abs_diff_wei")
+    if (
+        type(direct_max_diff_str) is not str
+        or _NONNEG_DEC_RE.fullmatch(direct_max_diff_str) is None
+    ):
+        raise ValueError(
+            f"{prefix}.direct_max_abs_diff_wei must be a canonical non-negative decimal str"
+        )
+    direct_max_abs_diff = int(direct_max_diff_str, 10)
+
+    two_hop_rungs_compared = _strict_int(
+        raw.get("two_hop_rungs_compared"),
+        f"{prefix}.two_hop_rungs_compared",
+        low=2,
+        high=32,
+    )
+    if two_hop_rungs_compared != expected_rungs:
+        raise ValueError(
+            f"{prefix}.two_hop_rungs_compared ({two_hop_rungs_compared}) disagrees with "
+            f"ladder ({expected_rungs})"
+        )
+    two_hop_rungs_exact_zero_wei = _strict_int(
+        raw.get("two_hop_rungs_exact_zero_wei"),
+        f"{prefix}.two_hop_rungs_exact_zero_wei",
+        low=0,
+        high=expected_rungs,
+    )
+    two_hop_max_diff_str = raw.get("two_hop_max_abs_diff_wei")
+    if (
+        type(two_hop_max_diff_str) is not str
+        or _NONNEG_DEC_RE.fullmatch(two_hop_max_diff_str) is None
+    ):
+        raise ValueError(
+            f"{prefix}.two_hop_max_abs_diff_wei must be a canonical non-negative decimal str"
+        )
+    two_hop_max_abs_diff = int(two_hop_max_diff_str, 10)
+
+    stress_regimes_compared = _strict_int(
+        raw.get("stress_regimes_compared"),
+        f"{prefix}.stress_regimes_compared",
+        low=1,
+        high=shadow.MAX_STRESS_POINTS,
+    )
+    if stress_regimes_compared != expected_stress_regimes:
+        raise ValueError(
+            f"{prefix}.stress_regimes_compared ({stress_regimes_compared}) disagrees with "
+            f"stress config ({expected_stress_regimes})"
+        )
+    stress_regimes_matched = _strict_int(
+        raw.get("stress_regimes_matched"),
+        f"{prefix}.stress_regimes_matched",
+        low=0,
+        high=expected_stress_regimes,
+    )
+
+    crossovers_compared = _strict_int(
+        raw.get("crossovers_compared"),
+        f"{prefix}.crossovers_compared",
+        low=0,
+        high=64,
+    )
+    if crossovers_compared != expected_crossovers:
+        raise ValueError(
+            f"{prefix}.crossovers_compared ({crossovers_compared}) disagrees with "
+            f"recomputed crossovers ({expected_crossovers})"
+        )
+    crossovers_matched = _strict_int(
+        raw.get("crossovers_matched"),
+        f"{prefix}.crossovers_matched",
+        low=0,
+        high=expected_crossovers,
+    )
+
+    mismatches_count = _strict_int(
+        raw.get("mismatches_count"),
+        f"{prefix}.mismatches_count",
+        low=0,
+        high=256,
+    )
+    python_joint_block_us = _strict_int(
+        raw.get("python_joint_block_us"),
+        f"{prefix}.python_joint_block_us",
+        low=0,
+        high=(1 << 63) - 1,
+    )
+    rust_joint_block_us = _strict_int(
+        raw.get("rust_joint_block_us"),
+        f"{prefix}.rust_joint_block_us",
+        low=0,
+        high=(1 << 63) - 1,
+    )
+
+    mismatches = raw.get("mismatches")
+    if type(mismatches) is not list:
+        raise ValueError(f"{prefix}.mismatches must be a list")
+    if len(mismatches) != mismatches_count:
+        raise ValueError(
+            f"{prefix}.mismatches length ({len(mismatches)}) disagrees with "
+            f"mismatches_count ({mismatches_count})"
+        )
+
+    seen_targets: set[tuple[str, str]] = set()
+    direct_mismatches = 0
+    computed_direct_max_diff = 0
+    two_hop_mismatches = 0
+    computed_two_hop_max_diff = 0
+    primary_mismatches = 0
+    stress_mismatches = 0
+    crossover_mismatches = 0
+
+    for idx, entry in enumerate(mismatches):
+        m_prefix = f"{prefix}.mismatches[{idx}]"
+        if (
+            not isinstance(entry, dict)
+            or frozenset(entry.keys()) != _RUST_JOINT_BLOCK_MISMATCH_KEYS
+        ):
+            raise ValueError(f"{m_prefix} must be a canonical mismatch object")
+        stage = entry.get("stage")
+        if type(stage) is not str or stage not in _RUST_JOINT_BLOCK_MISMATCH_STAGES:
+            raise ValueError(f"{m_prefix}.stage invalid")
+        target = entry.get("target")
+        if type(target) is not str or not target:
+            raise ValueError(f"{m_prefix}.target must be a non-empty str")
+        key = (stage, target)
+        if key in seen_targets:
+            raise ValueError(f"{m_prefix} duplicates mismatch target {key!r}")
+        seen_targets.add(key)
+
+        fields = entry.get("fields")
+        if (
+            type(fields) is not list
+            or not fields
+            or not all(type(f) is str and bool(f) for f in fields)
+            or len(set(fields)) != len(fields)
+        ):
+            raise ValueError(f"{m_prefix}.fields must be a non-empty list of unique strings")
+
+        entry_diff_str = entry.get("max_abs_diff_wei")
+        if type(entry_diff_str) is not str or _NONNEG_DEC_RE.fullmatch(entry_diff_str) is None:
+            raise ValueError(f"{m_prefix}.max_abs_diff_wei must be canonical non-negative decimal")
+        entry_diff_int = int(entry_diff_str, 10)
+
+        py_map = entry.get("python")
+        rust_map = entry.get("rust")
+        field_set = set(fields)
+        if (
+            not isinstance(py_map, dict)
+            or not isinstance(rust_map, dict)
+            or set(py_map.keys()) != field_set
+            or set(rust_map.keys()) != field_set
+        ):
+            raise ValueError(f"{m_prefix}.python/rust keys must match fields")
+
+        for field_name in fields:
+            py_v = py_map[field_name]
+            rust_v = rust_map[field_name]
+            for side_name, side_v in (("python", py_v), ("rust", rust_v)):
+                if side_v is not None and type(side_v) not in (bool, int, str):
+                    raise ValueError(
+                        f"{m_prefix}.{side_name}[{field_name!r}] has unsupported type "
+                        f"{type(side_v).__name__}"
+                    )
+            if py_v == rust_v and type(py_v) is type(rust_v):
+                raise ValueError(f"{m_prefix} logged identical values for {field_name!r}")
+
+        if stage == "direct":
+            if target not in shadow.CANONICAL_DIRECT_VENUE_BY_POOL_ID:
+                raise ValueError(f"{m_prefix}.target is not a canonical direct pool_id")
+            if not field_set.issubset(_RUST_DIRECT_MISMATCH_FIELDS):
+                raise ValueError(f"{m_prefix}.fields invalid for direct stage")
+            rebuilt_q = rebuilt_direct_by_pid[target]
+            expected_py_status = str(rebuilt_q["status"])
+            expected_py_eth_str = (
+                None if rebuilt_q["eth_in_wei"] is None else str(rebuilt_q["eth_in_wei"])
+            )
+            entry_expected_diff = 0
+            for field_name in fields:
+                py_v = py_map[field_name]
+                rust_v = rust_map[field_name]
+                if field_name == "status":
+                    if type(py_v) is not str or not py_v or type(rust_v) is not str or not rust_v:
+                        raise ValueError(f"{m_prefix}.status values must be non-empty strings")
+                    if py_v != expected_py_status:
+                        raise ValueError(
+                            f"{m_prefix}.python.status ({py_v!r}) disagrees with raw-byte "
+                            f"recomputed status ({expected_py_status!r})"
+                        )
+                    if (py_v == "quoted") != (rust_v == "quoted") and "eth_in_wei" not in field_set:
+                        raise ValueError(
+                            f"{m_prefix} logged quoted/non-quoted status mismatch without "
+                            "eth_in_wei"
+                        )
+                else:
+                    for side_name, side_v in (("python", py_v), ("rust", rust_v)):
+                        if side_v is not None and (
+                            type(side_v) is not str or _NONNEG_DEC_RE.fullmatch(side_v) is None
+                        ):
+                            raise ValueError(
+                                f"{m_prefix}.{side_name}.eth_in_wei must be None or canonical "
+                                "non-negative decimal str"
+                            )
+                    if py_v != expected_py_eth_str:
+                        raise ValueError(
+                            f"{m_prefix}.python.eth_in_wei ({py_v!r}) disagrees with raw-byte "
+                            f"recomputed eth_in_wei ({expected_py_eth_str!r})"
+                        )
+                    if type(py_v) is str and type(rust_v) is str:
+                        entry_expected_diff = abs(int(py_v, 10) - int(rust_v, 10))
+                    elif "status" not in field_set:
+                        raise ValueError(
+                            f"{m_prefix} logged eth_in_wei null mismatch without status mismatch"
+                        )
+            if entry_diff_int != entry_expected_diff:
+                raise ValueError(
+                    f"{m_prefix}.max_abs_diff_wei ({entry_diff_str}) disagrees with logged diffs "
+                    f"({entry_expected_diff})"
+                )
+            direct_mismatches += 1
+            computed_direct_max_diff = max(computed_direct_max_diff, entry_expected_diff)
+        elif stage == "two_hop":
+            if target not in ladder_size_strs:
+                raise ValueError(f"{m_prefix}.target {target!r} is not a ladder rung size")
+            entry_expected_diff = 0
+            for field_name in fields:
+                py_v = py_map[field_name]
+                rust_v = rust_map[field_name]
+                if (
+                    field_name.endswith("_wei")
+                    and type(py_v) is str
+                    and type(rust_v) is str
+                    and _SIGNED_DEC_RE.fullmatch(py_v) is not None
+                    and _SIGNED_DEC_RE.fullmatch(rust_v) is not None
+                ):
+                    entry_expected_diff = max(
+                        entry_expected_diff, abs(int(py_v, 10) - int(rust_v, 10))
+                    )
+            if entry_diff_int != entry_expected_diff:
+                raise ValueError(
+                    f"{m_prefix}.max_abs_diff_wei ({entry_diff_str}) disagrees with logged diffs "
+                    f"({entry_expected_diff})"
+                )
+            two_hop_mismatches += 1
+            computed_two_hop_max_diff = max(computed_two_hop_max_diff, entry_expected_diff)
+        elif stage == "primary":
+            if target != "primary":
+                raise ValueError(f"{m_prefix}.target must be 'primary' for primary stage")
+            if entry_diff_int != 0:
+                raise ValueError(f"{m_prefix}.max_abs_diff_wei must be '0' for primary stage")
+            primary_mismatches += 1
+        elif stage == "stress":
+            if target not in stress_wei_strs:
+                raise ValueError(f"{m_prefix}.target {target!r} is not a configured stress wei")
+            if entry_diff_int != 0:
+                raise ValueError(f"{m_prefix}.max_abs_diff_wei must be '0' for stress stage")
+            stress_mismatches += 1
+        elif stage == "crossover":
+            if target not in crossover_pair_keys:
+                raise ValueError(f"{m_prefix}.target {target!r} is not a block crossover pair")
+            if entry_diff_int != 0:
+                raise ValueError(f"{m_prefix}.max_abs_diff_wei must be '0' for crossover stage")
+            crossover_mismatches += 1
+        elif stage == "crossover_extra":
+            if target in crossover_pair_keys:
+                raise ValueError(
+                    f"{m_prefix}.target {target!r} cannot be an expected pair for crossover_extra"
+                )
+            if entry_diff_int != 0:
+                raise ValueError(
+                    f"{m_prefix}.max_abs_diff_wei must be '0' for crossover_extra stage"
+                )
+        else:
+            if target != "lifecycle_adjusted_pool_ids":
+                raise ValueError(
+                    f"{m_prefix}.target must be 'lifecycle_adjusted_pool_ids' for lifecycle stage"
+                )
+            if entry_diff_int != 0:
+                raise ValueError(f"{m_prefix}.max_abs_diff_wei must be '0' for lifecycle stage")
+
+    if direct_mismatches != direct_pools_compared - direct_pools_exact_zero_wei:
+        raise ValueError(
+            f"{prefix} direct mismatch count ({direct_mismatches}) inconsistent with "
+            f"direct_pools_exact_zero_wei={direct_pools_exact_zero_wei}/{direct_pools_compared}"
+        )
+    if direct_max_abs_diff != computed_direct_max_diff:
+        raise ValueError(
+            f"{prefix}.direct_max_abs_diff_wei ({direct_max_abs_diff}) disagrees with "
+            f"direct mismatches max ({computed_direct_max_diff})"
+        )
+    if two_hop_mismatches != two_hop_rungs_compared - two_hop_rungs_exact_zero_wei:
+        raise ValueError(
+            f"{prefix} two_hop mismatch count ({two_hop_mismatches}) inconsistent with "
+            f"two_hop_rungs_exact_zero_wei={two_hop_rungs_exact_zero_wei}/"
+            f"{two_hop_rungs_compared}"
+        )
+    if two_hop_max_abs_diff != computed_two_hop_max_diff:
+        raise ValueError(
+            f"{prefix}.two_hop_max_abs_diff_wei ({two_hop_max_abs_diff}) disagrees with "
+            f"two_hop mismatches max ({computed_two_hop_max_diff})"
+        )
+    expected_primary_mismatches = 0 if decision_sha256_matched else 1
+    if primary_mismatches != expected_primary_mismatches:
+        raise ValueError(
+            f"{prefix} primary mismatch count ({primary_mismatches}) inconsistent with "
+            f"decision_sha256_matched={decision_sha256_matched}"
+        )
+    if stress_mismatches != stress_regimes_compared - stress_regimes_matched:
+        raise ValueError(
+            f"{prefix} stress mismatch count ({stress_mismatches}) inconsistent with "
+            f"stress_regimes_matched={stress_regimes_matched}/{stress_regimes_compared}"
+        )
+    if crossover_mismatches != crossovers_compared - crossovers_matched:
+        raise ValueError(
+            f"{prefix} crossover mismatch count ({crossover_mismatches}) inconsistent with "
+            f"crossovers_matched={crossovers_matched}/{crossovers_compared}"
+        )
+
+    expected_all_exact = (
+        direct_pools_compared > 0
+        and direct_pools_exact_zero_wei == direct_pools_compared
+        and direct_max_abs_diff == 0
+        and two_hop_rungs_compared > 0
+        and two_hop_rungs_exact_zero_wei == two_hop_rungs_compared
+        and two_hop_max_abs_diff == 0
+        and decision_sha256_matched
+        and stress_regimes_matched == stress_regimes_compared
+        and crossovers_matched == crossovers_compared
+        and mismatches_count == 0
+        and len(mismatches) == 0
+    )
+    if all_exact_matched is not expected_all_exact:
+        raise ValueError(
+            f"{prefix}.all_exact_matched ({all_exact_matched}) inconsistent with "
+            f"direct={direct_pools_exact_zero_wei}/{direct_pools_compared}, "
+            f"two_hop={two_hop_rungs_exact_zero_wei}/{two_hop_rungs_compared}, "
+            f"decision_sha256_matched={decision_sha256_matched}, "
+            f"stress={stress_regimes_matched}/{stress_regimes_compared}, "
+            f"crossovers={crossovers_matched}/{crossovers_compared}, "
+            f"mismatches_count={mismatches_count}"
+        )
+
+    return {
+        "all_exact_matched": all_exact_matched,
+        "direct_pools_compared": direct_pools_compared,
+        "two_hop_rungs_compared": two_hop_rungs_compared,
+        "stress_regimes_compared": stress_regimes_compared,
+        "crossovers_compared": crossovers_compared,
+        "mismatches_count": mismatches_count,
+        "python_joint_block_us": python_joint_block_us,
+        "rust_joint_block_us": rust_joint_block_us,
+    }
+
+
+def _summarize_verified_rust_joint_block_shadow(
+    entries: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    blocks_compared = len(entries)
+    blocks_all_exact = sum(1 for item in entries if item["all_exact_matched"] is True)
+    blocks_mismatched = blocks_compared - blocks_all_exact
+    total_direct_pools_compared = sum(int(item["direct_pools_compared"]) for item in entries)
+    total_two_hop_rungs_compared = sum(int(item["two_hop_rungs_compared"]) for item in entries)
+    total_stress_regimes_compared = sum(int(item["stress_regimes_compared"]) for item in entries)
+    total_crossovers_compared = sum(int(item["crossovers_compared"]) for item in entries)
+    total_mismatches = sum(int(item["mismatches_count"]) for item in entries)
+    py_latencies = [int(item["python_joint_block_us"]) for item in entries]
+    rust_latencies = [int(item["rust_joint_block_us"]) for item in entries]
+    total_python_us = sum(py_latencies)
+    total_rust_us = sum(rust_latencies)
+    speedup_ratio: dict[str, int] | None = None
+    if total_rust_us > 0:
+        ratio = Fraction(total_python_us, total_rust_us)
+        speedup_ratio = {"numerator": ratio.numerator, "denominator": ratio.denominator}
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_all_exact": blocks_all_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_direct_pools_compared": total_direct_pools_compared,
+        "total_two_hop_rungs_compared": total_two_hop_rungs_compared,
+        "total_stress_regimes_compared": total_stress_regimes_compared,
+        "total_crossovers_compared": total_crossovers_compared,
+        "total_mismatches": total_mismatches,
+        "all_exact_matched": (
+            blocks_compared > 0
+            and blocks_mismatched == 0
+            and total_mismatches == 0
+            and all(item["all_exact_matched"] is True for item in entries)
+        ),
+        "median_python_us": _floor_median_int(py_latencies),
+        "median_rust_us": _floor_median_int(rust_latencies),
+        "total_python_us": total_python_us,
+        "total_rust_us": total_rust_us,
+        "speedup_ratio": speedup_ratio,
+        **shadow.authority_flags(),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Raw RPC stream cursor & SQLite ledger verification
 # ---------------------------------------------------------------------------
@@ -1142,6 +1652,15 @@ def _verify_plan(
             raise ValueError("invalid config.rust_arbiter_mode")
         rust_arbiter_mode = "shadow"
 
+    has_rust_joint_block_cfg = (
+        "rust_joint_block_mode" in config or "rust_joint_block_mode" in raw_plan
+    )
+    rust_joint_block_mode = "off"
+    if has_rust_joint_block_cfg:
+        if config.get("rust_joint_block_mode") != "shadow":
+            raise ValueError("invalid config.rust_joint_block_mode")
+        rust_joint_block_mode = "shadow"
+
     rebuilt_plan = shadow.build_joint_arbiter_plan(
         probe_size_reth_wei=probe_wei,
         inventory_reth_wei=inventory_wei,
@@ -1155,6 +1674,7 @@ def _verify_plan(
         rust_direct_mode=rust_direct_mode,
         rust_two_hop_mode=rust_mode,
         rust_arbiter_mode=rust_arbiter_mode,
+        rust_joint_block_mode=rust_joint_block_mode,
         lifecycle_model_sha256=lifecycle_model_sha256,
         fast_inclusion_lag_blocks=fast_lag_blocks,
         slow_inclusion_lag_blocks=slow_lag_blocks,
@@ -1185,6 +1705,7 @@ def _verify_plan(
         "rust_direct_mode": rust_direct_mode,
         "rust_two_hop_mode": rust_mode,
         "rust_arbiter_mode": rust_arbiter_mode,
+        "rust_joint_block_mode": rust_joint_block_mode,
         "lifecycle_model": lifecycle_model,
         "lifecycle_model_sha256": lifecycle_model_sha256,
         "fast_inclusion_lag_blocks": fast_lag_blocks,
@@ -1286,6 +1807,7 @@ def replay_joint_arbiter(
     rust_direct_mode: str = verified_cfg["rust_direct_mode"]
     rust_two_hop_mode: str = verified_cfg["rust_two_hop_mode"]
     rust_arbiter_mode: str = verified_cfg["rust_arbiter_mode"]
+    rust_joint_block_mode: str = verified_cfg["rust_joint_block_mode"]
     wsteth_two_hop_plan: dict[str, Any] = verified_cfg["plan"]["wsteth_two_hop_plan"]
     lifecycle_model: dict[str, Any] | None = verified_cfg["lifecycle_model"]
     lifecycle_model_sha256: str | None = verified_cfg["lifecycle_model_sha256"]
@@ -1355,6 +1877,7 @@ def replay_joint_arbiter(
     verified_rust_direct_parities: list[dict[str, Any]] = []
     verified_rust_parities: list[dict[str, Any]] = []
     verified_rust_arbiter_parities: list[dict[str, Any]] = []
+    verified_rust_joint_block_parities: list[dict[str, Any]] = []
     stress_wei_strs = frozenset(str(wei) for _, wei in stress_base_fees)
     route_win_counts = shadow.empty_win_counts()
     calibrated_route_win_counts = shadow.empty_win_counts()
@@ -1638,6 +2161,31 @@ def replay_joint_arbiter(
                 f"block {block_number} carries rust_arbiter_parity while rust_arbiter_mode=off"
             )
 
+        if rust_joint_block_mode == "shadow":
+            ladder_size_strs = frozenset(
+                str(level["reth_out_wei"]) for level in rebuilt_wsteth_ladder["levels"]
+            )
+            verified_rust_joint_block_parities.append(
+                _validate_rust_joint_block_parity(
+                    block_record.get("rust_joint_block_parity"),
+                    block_number=block_number,
+                    rebuilt_direct_quotes=rebuilt_direct_quotes,
+                    ladder_size_strs=ladder_size_strs,
+                    expected_rungs=len(rebuilt_wsteth_ladder["levels"]),
+                    stress_wei_strs=stress_wei_strs,
+                    expected_stress_regimes=len(stress_base_fees),
+                    crossover_pair_keys=frozenset(rebuilt_pair_crossovers.keys()),
+                    expected_crossovers=len(rebuilt_pair_crossovers),
+                    expected_lifecycle_calibrated=lifecycle_model is not None,
+                )
+            )
+            expected_block_body["rust_joint_block_parity"] = block_record["rust_joint_block_parity"]
+        elif "rust_joint_block_parity" in block_record:
+            raise ValueError(
+                f"block {block_number} carries rust_joint_block_parity while "
+                "rust_joint_block_mode=off"
+            )
+
         if lifecycle_model is not None:
             (
                 rebuilt_cal_decision,
@@ -1911,6 +2459,20 @@ def replay_joint_arbiter(
         )
         expected_summary["rust_arbiter_shadow"] = verified_rust_arbiter_summary
 
+    verified_rust_joint_block_summary: dict[str, Any] | None = None
+    if rust_joint_block_mode == "shadow":
+        verified_rust_joint_block_summary = _summarize_verified_rust_joint_block_shadow(
+            verified_rust_joint_block_parities
+        )
+        expected_summary["rust_joint_block_shadow"] = verified_rust_joint_block_summary
+    elif (
+        isinstance(report.get("summary"), Mapping)
+        and "rust_joint_block_shadow" in report["summary"]
+    ):
+        raise ValueError(
+            "shadow_report summary carries rust_joint_block_shadow while rust_joint_block_mode=off"
+        )
+
     verified_lifecycle_summary: dict[str, Any] | None = None
     if lifecycle_model is not None and lifecycle_model_sha256 is not None:
         verified_lifecycle_summary = shadow.summarize_lifecycle_calibration(
@@ -1990,6 +2552,8 @@ def replay_joint_arbiter(
         output_body["rust_two_hop_shadow"] = verified_rust_shadow_summary
     if verified_rust_arbiter_summary is not None:
         output_body["rust_arbiter_shadow"] = verified_rust_arbiter_summary
+    if verified_rust_joint_block_summary is not None:
+        output_body["rust_joint_block_shadow"] = verified_rust_joint_block_summary
     if verified_lifecycle_summary is not None:
         output_body["lifecycle_calibration"] = verified_lifecycle_summary
     if verified_burn_receipt_summary is not None:
@@ -2089,6 +2653,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         stdout_summary["rust_arbiter_blocks_exact_sha256"] = ra["blocks_exact_sha256_matched"]
         stdout_summary["rust_arbiter_total_mismatches"] = ra["total_mismatches"]
         stdout_summary["rust_arbiter_all_exact_sha256_matched"] = ra["all_exact_sha256_matched"]
+    if "rust_joint_block_shadow" in result:
+        rjb = result["rust_joint_block_shadow"]
+        stdout_summary["rust_joint_block_blocks_all_exact"] = rjb["blocks_all_exact"]
+        stdout_summary["rust_joint_block_total_mismatches"] = rjb["total_mismatches"]
+        stdout_summary["rust_joint_block_all_exact_matched"] = rjb["all_exact_matched"]
     if "lifecycle_calibration" in result:
         lc = result["lifecycle_calibration"]
         stdout_summary["lifecycle_model_sha256"] = lc["model_sha256"]
@@ -2112,6 +2681,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         and (
             "rust_arbiter_shadow" not in result
             or result["rust_arbiter_shadow"]["all_exact_sha256_matched"] is True
+        )
+        and (
+            "rust_joint_block_shadow" not in result
+            or result["rust_joint_block_shadow"]["all_exact_matched"] is True
         )
     )
     return 0 if rust_ok else 3
