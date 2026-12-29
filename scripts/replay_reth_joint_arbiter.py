@@ -30,6 +30,7 @@ import json
 import re
 import sqlite3
 import sys
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
@@ -40,10 +41,11 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from oasis_agent.evidence.sqlite_snapshot import original_rollback_file
-from oasis_agent.fastpath.burn_competition import RETH_TOKEN, integer_stats
+from oasis_agent.fastpath.burn_competition import RETH_TOKEN, TOKENS_BURNED_TOPIC0, integer_stats
 from oasis_agent.fastpath.cl_tick_probe import UNIV4_STATE_VIEW
 from oasis_agent.fastpath.ekubo_math import EKUBO_CORE, EKUBO_ETH_RETH_POOL_ID
 from oasis_agent.fastpath.multicall_universe import MULTICALL3
+from oasis_agent.fastpath.opportunity_lifecycle import DEFAULT_REVERT_SHARE_OF_MISS_BPS
 from oasis_agent.fastpath.reth_burn_arbiter import (
     BPS_DENOM,
     DEFAULT_WSTETH_TWO_HOP_GAS,
@@ -56,7 +58,13 @@ from oasis_agent.fastpath.reth_minipool_oracle import (
     predict_parent_block_burn_quantities,
     validate_haircut_bps_candidates,
 )
-from oasis_agent.fastpath.reth_wsteth_hop import UNIV4_POOL_MANAGER, WSTETH_TOKEN
+from oasis_agent.fastpath.reth_wsteth_hop import (
+    UNIV4_POOL_MANAGER,
+    WSTETH_TOKEN,
+    WstethTwoHopAttribution,
+    decode_wsteth_two_hop_burn_receipt,
+    summarize_wsteth_hop_attributions,
+)
 from oasis_agent.fastpath.reth_wsteth_quoter import (
     CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS,
     EKUBO_ETH_WSTETH_POOL_ID,
@@ -455,6 +463,8 @@ def _verify_plan(
     root: Path,
     config: Mapping[str, Any],
     expected_plan_sha256: str,
+    *,
+    expected_lifecycle_model_json: Path | None = None,
 ) -> dict[str, Any]:
     raw_plan = config.get("plan")
     if not isinstance(raw_plan, Mapping) or raw_plan.get("schema") != shadow.PLAN_SCHEMA:
@@ -510,6 +520,85 @@ def _verify_plan(
     if type(rust_mode) is not str or rust_mode not in shadow.RUST_TWO_HOP_MODES:
         raise ValueError("invalid config.rust_two_hop_mode")
 
+    lifecycle_cfg_keys = (
+        "lifecycle_model_sha256",
+        "lifecycle_model",
+        "fast_inclusion_lag_blocks",
+        "slow_inclusion_lag_blocks",
+        "lifecycle_revert_share_of_miss_bps",
+    )
+    lifecycle_plan_keys = (
+        "lifecycle_model_sha256",
+        "fast_inclusion_lag_blocks",
+        "slow_inclusion_lag_blocks",
+        "lifecycle_revert_share_of_miss_bps",
+    )
+    has_lifecycle = any(k in config for k in lifecycle_cfg_keys) or any(
+        k in raw_plan for k in lifecycle_plan_keys
+    )
+    lifecycle_model: dict[str, Any] | None = None
+    lifecycle_model_sha256: str | None = None
+    fast_lag_blocks = shadow.DEFAULT_FAST_INCLUSION_LAG_BLOCKS
+    slow_lag_blocks = shadow.DEFAULT_SLOW_INCLUSION_LAG_BLOCKS
+    if has_lifecycle:
+        fast_lag_blocks = shadow.validate_inclusion_lag_blocks(
+            config.get("fast_inclusion_lag_blocks"), "config.fast_inclusion_lag_blocks"
+        )
+        slow_lag_blocks = shadow.validate_inclusion_lag_blocks(
+            config.get("slow_inclusion_lag_blocks"), "config.slow_inclusion_lag_blocks"
+        )
+        revert_share_bps = _strict_int(
+            config.get("lifecycle_revert_share_of_miss_bps"),
+            "config.lifecycle_revert_share_of_miss_bps",
+            low=0,
+            high=BPS_DENOM,
+        )
+        if revert_share_bps != DEFAULT_REVERT_SHARE_OF_MISS_BPS:
+            raise ValueError("unsupported config.lifecycle_revert_share_of_miss_bps")
+        lifecycle_model = shadow.verify_lifecycle_model_payload(
+            config.get("lifecycle_model"),
+            fast_lag_blocks=fast_lag_blocks,
+            slow_lag_blocks=slow_lag_blocks,
+            label="config.lifecycle_model",
+        )
+        cfg_model_sha = config.get("lifecycle_model_sha256")
+        if type(cfg_model_sha) is not str or _HEX64_RE.fullmatch(cfg_model_sha) is None:
+            raise ValueError("invalid config.lifecycle_model_sha256")
+        if cfg_model_sha != lifecycle_model["model_sha256"]:
+            raise ValueError(
+                "config.lifecycle_model_sha256 disagrees with verified lifecycle_model.model_sha256"
+            )
+        lifecycle_model_sha256 = cfg_model_sha
+        if expected_lifecycle_model_json is not None:
+            ext_model = shadow.load_and_verify_lifecycle_model(
+                expected_lifecycle_model_json,
+                fast_lag_blocks=fast_lag_blocks,
+                slow_lag_blocks=slow_lag_blocks,
+            )
+            if ext_model["model_sha256"] != lifecycle_model_sha256 or canonical_json(
+                ext_model
+            ) != canonical_json(lifecycle_model):
+                raise ValueError(
+                    "expected_lifecycle_model_json disagrees with capture lifecycle_model"
+                )
+    elif expected_lifecycle_model_json is not None:
+        raise ValueError(
+            "--expected-lifecycle-model-json supplied for capture without lifecycle calibration"
+        )
+
+    has_burn_cfg = (
+        "capture_burn_receipts" in config
+        or "tokens_burned_topic0" in config
+        or "capture_burn_receipts" in raw_plan
+    )
+    capture_burn_receipts = False
+    if has_burn_cfg:
+        if config.get("capture_burn_receipts") is not True:
+            raise ValueError("invalid config.capture_burn_receipts")
+        if config.get("tokens_burned_topic0") != TOKENS_BURNED_TOPIC0:
+            raise ValueError("shadow config constant mismatch for tokens_burned_topic0")
+        capture_burn_receipts = True
+
     rebuilt_plan = shadow.build_joint_arbiter_plan(
         probe_size_reth_wei=probe_wei,
         inventory_reth_wei=inventory_wei,
@@ -521,6 +610,10 @@ def _verify_plan(
         min_net_profit_wei=min_net_profit_wei,
         max_bribe_share_bps=max_bribe_share_bps,
         rust_two_hop_mode=rust_mode,
+        lifecycle_model_sha256=lifecycle_model_sha256,
+        fast_inclusion_lag_blocks=fast_lag_blocks,
+        slow_inclusion_lag_blocks=slow_lag_blocks,
+        capture_burn_receipts=capture_burn_receipts,
     )
     if canonical_json(rebuilt_plan) != canonical_json(raw_plan):
         raise ValueError("config.plan disagrees with independently rebuilt plan")
@@ -545,6 +638,11 @@ def _verify_plan(
         "max_bribe_share_bps": max_bribe_share_bps,
         "max_ticks_per_pool": max_ticks,
         "rust_two_hop_mode": rust_mode,
+        "lifecycle_model": lifecycle_model,
+        "lifecycle_model_sha256": lifecycle_model_sha256,
+        "fast_inclusion_lag_blocks": fast_lag_blocks,
+        "slow_inclusion_lag_blocks": slow_lag_blocks,
+        "capture_burn_receipts": capture_burn_receipts,
     }
 
 
@@ -556,6 +654,8 @@ def _verify_plan(
 def replay_joint_arbiter(
     shadow_report_path: Path,
     expected_plan_sha256: str,
+    *,
+    expected_lifecycle_model_json: Path | None = None,
 ) -> dict[str, Any]:
     """Verify one joint Direct + wstETH 2-hop arbiter capture completely offline (0 RPC)."""
     if type(expected_plan_sha256) is not str or _HEX64_RE.fullmatch(expected_plan_sha256) is None:
@@ -622,7 +722,12 @@ def replay_joint_arbiter(
     if retrieved_at_ms < started_at_ms:
         raise ValueError("retrieved_at_ms precedes started_at_ms")
 
-    verified_cfg = _verify_plan(root, config, expected_plan_sha256)
+    verified_cfg = _verify_plan(
+        root,
+        config,
+        expected_plan_sha256,
+        expected_lifecycle_model_json=expected_lifecycle_model_json,
+    )
     confirmations: int = verified_cfg["confirmations"]
     probe_size_reth_wei: int = verified_cfg["probe_size_reth_wei"]
     inventory_reth_wei: int = verified_cfg["inventory_reth_wei"]
@@ -633,6 +738,11 @@ def replay_joint_arbiter(
     max_bribe_share_bps: int = verified_cfg["max_bribe_share_bps"]
     rust_two_hop_mode: str = verified_cfg["rust_two_hop_mode"]
     wsteth_two_hop_plan: dict[str, Any] = verified_cfg["plan"]["wsteth_two_hop_plan"]
+    lifecycle_model: dict[str, Any] | None = verified_cfg["lifecycle_model"]
+    lifecycle_model_sha256: str | None = verified_cfg["lifecycle_model_sha256"]
+    fast_lag_blocks: int = verified_cfg["fast_inclusion_lag_blocks"]
+    slow_lag_blocks: int = verified_cfg["slow_inclusion_lag_blocks"]
+    capture_burn_receipts: bool = verified_cfg["capture_burn_receipts"]
 
     expected_constants: dict[str, Any] = {
         "multicall3": MULTICALL3,
@@ -695,6 +805,14 @@ def replay_joint_arbiter(
     block_ledger_events: list[dict[str, Any]] = []
     verified_rust_parities: list[dict[str, Any]] = []
     route_win_counts = shadow.empty_win_counts()
+    calibrated_route_win_counts = shadow.empty_win_counts()
+    lifecycle_flip_counts = shadow.empty_lifecycle_flip_counts()
+    lifecycle_uncalibrated_occurrences: Counter[str] = Counter()
+    burn_route_class_counts = shadow.empty_burn_route_class_counts()
+    all_burn_attributions: list[WstethTwoHopAttribution] = []
+    verified_burn_receipts: list[dict[str, Any]] = []
+    blocks_with_burns = 0
+    total_burn_logs = 0
     observed_max_bid_caps: list[int] = []
     observed_policy_bribes: list[int] = []
     direct_vs_two_hop_comparable_blocks = 0
@@ -937,6 +1055,175 @@ def replay_joint_arbiter(
                 f"block {block_number} carries rust_shadow_parity while rust_two_hop_mode=off"
             )
 
+        if lifecycle_model is not None:
+            (
+                rebuilt_cal_decision,
+                rebuilt_flip_kind,
+                rebuilt_uncal_pools,
+            ) = shadow.evaluate_block_lifecycle_calibration(
+                block_number=block_number,
+                block_hash=block_hash,
+                epoch_id=epoch_id,
+                probe_size_reth_wei=probe_size_reth_wei,
+                exchange_rate_wad=exchange_rate_wad,
+                base_fee_wei=base_fee_wei,
+                candidates=candidates,
+                raw_decision=rebuilt_decision,
+                lifecycle_model=lifecycle_model,
+                fast_lag_blocks=fast_lag_blocks,
+                slow_lag_blocks=slow_lag_blocks,
+                inventory_reth_wei=inventory_reth_wei,
+                min_net_profit_wei=min_net_profit_wei,
+                max_bribe_share_bps=max_bribe_share_bps,
+            )
+            recorded_cal = block_record.get("lifecycle_calibrated_decision")
+            if not isinstance(recorded_cal, Mapping) or not verify_decision_seal(recorded_cal):
+                raise ValueError(
+                    f"block {block_number} lifecycle_calibrated_decision seal verification failed"
+                )
+            if (
+                block_record.get("lifecycle_calibrated_decision_sha256")
+                != rebuilt_cal_decision.decision_sha256
+            ):
+                raise ValueError(
+                    f"block {block_number} lifecycle_calibrated_decision_sha256 disagrees "
+                    "with raw-byte recomputation"
+                )
+            expected_block_body["lifecycle_calibrated_decision"] = rebuilt_cal_decision.to_dict()
+            expected_block_body["lifecycle_calibrated_decision_sha256"] = (
+                rebuilt_cal_decision.decision_sha256
+            )
+            expected_block_body["lifecycle_flip_kind"] = rebuilt_flip_kind
+            expected_block_body["lifecycle_uncalibrated_pools"] = rebuilt_uncal_pools
+
+            if rebuilt_cal_decision.selected is not None:
+                calibrated_route_win_counts[
+                    rebuilt_cal_decision.selected.candidate.route_family
+                ] += 1
+            else:
+                calibrated_route_win_counts["none"] += 1
+            lifecycle_flip_counts[rebuilt_flip_kind] += 1
+            for pool_key in rebuilt_uncal_pools:
+                lifecycle_uncalibrated_occurrences[pool_key] += 1
+        elif any(
+            k in block_record
+            for k in (
+                "lifecycle_calibrated_decision",
+                "lifecycle_calibrated_decision_sha256",
+                "lifecycle_flip_kind",
+                "lifecycle_uncalibrated_pools",
+            )
+        ):
+            raise ValueError(
+                f"block {block_number} carries lifecycle calibration fields without lifecycle_model"
+            )
+
+        if capture_burn_receipts:
+            raw_logs = cursor.take_result(
+                "eth_getLogs",
+                [
+                    {
+                        "blockHash": block_hash,
+                        "address": RETH_TOKEN,
+                        "topics": [TOKENS_BURNED_TOPIC0],
+                    }
+                ],
+            )
+            logs_id = cursor.index
+            if (
+                _strict_int(block_record.get("logs_evidence_id"), "logs_evidence_id", low=1)
+                != logs_id
+            ):
+                raise ValueError(
+                    f"block {block_number} logs_evidence_id disagrees with RPC evidence stream"
+                )
+            logs_reservation_ms = stamps[logs_id - 1]
+            if quoted_at_ms > logs_reservation_ms:
+                raise ValueError(
+                    f"block {block_number} quoted_at_ms ({quoted_at_ms}) exceeds "
+                    f"logs_reservation_ms ({logs_reservation_ms})"
+                )
+            try:
+                decoded_burns = shadow.decode_tokens_burned_logs(
+                    raw_logs,
+                    expected_block_number=block_number,
+                    expected_block_hash=block_hash,
+                    expected_timestamp=timestamp,
+                    header_transactions=txs,
+                )
+            except shadow.JointShadowFault as exc:
+                raise ValueError(str(exc)) from exc
+
+            burns_by_tx: dict[str, list[dict[str, Any]]] = {}
+            for burn in decoded_burns:
+                burns_by_tx.setdefault(burn["tx_hash"], []).append(burn)
+
+            receipt_evidence_ids: dict[str, int] = {}
+            receipt_route_classes: dict[str, str] = {}
+            for tx_hash, tx_burns in burns_by_tx.items():
+                raw_receipt = cursor.take_result("eth_getTransactionReceipt", [tx_hash])
+                receipt_ev_id = cursor.index
+                try:
+                    checked_receipt = shadow.validate_burn_receipt_against_logs(
+                        raw_receipt,
+                        tx_hash=tx_hash,
+                        expected_block_number=block_number,
+                        expected_block_hash=block_hash,
+                        expected_timestamp=timestamp,
+                        header_transactions=txs,
+                        expected_burns=tx_burns,
+                    )
+                except shadow.JointShadowFault as exc:
+                    raise ValueError(str(exc)) from exc
+                attribution = decode_wsteth_two_hop_burn_receipt(checked_receipt)
+                receipt_evidence_ids[tx_hash] = receipt_ev_id
+                receipt_route_classes[tx_hash] = attribution.route_class
+                burn_route_class_counts[attribution.route_class] += 1
+                all_burn_attributions.append(attribution)
+                verified_burn_receipts.append(
+                    {
+                        "block_number": block_number,
+                        "block_hash": block_hash,
+                        "tx_hash": tx_hash,
+                        "receipt_evidence_id": receipt_ev_id,
+                        "route_class": attribution.route_class,
+                        "conservation_verified": attribution.conservation_verified,
+                        "reth_burned_wei": (
+                            None
+                            if attribution.reth_burned_wei is None
+                            else str(attribution.reth_burned_wei)
+                        ),
+                        "eth_redeemed_wei": (
+                            None
+                            if attribution.eth_redeemed_wei is None
+                            else str(attribution.eth_redeemed_wei)
+                        ),
+                        **shadow.authority_flags(),
+                    }
+                )
+
+            if decoded_burns:
+                blocks_with_burns += 1
+            total_burn_logs += len(decoded_burns)
+
+            expected_block_body["logs_evidence_id"] = logs_id
+            expected_block_body["observed_burns"] = decoded_burns
+            expected_block_body["receipt_evidence_ids"] = receipt_evidence_ids
+            expected_block_body["receipt_route_classes"] = receipt_route_classes
+        elif any(
+            k in block_record
+            for k in (
+                "logs_evidence_id",
+                "observed_burns",
+                "receipt_evidence_ids",
+                "receipt_route_classes",
+            )
+        ):
+            raise ValueError(
+                f"block {block_number} carries burn receipt fields while "
+                "capture_burn_receipts=False"
+            )
+
         if canonical_json(block_record) != canonical_json(expected_block_body):
             raise ValueError(
                 f"block {block_number} recorded payload disagrees with raw-byte replay"
@@ -1023,6 +1310,35 @@ def replay_joint_arbiter(
         verified_rust_shadow_summary = _summarize_verified_rust_shadow(verified_rust_parities)
         expected_summary["rust_two_hop_shadow"] = verified_rust_shadow_summary
 
+    verified_lifecycle_summary: dict[str, Any] | None = None
+    if lifecycle_model is not None and lifecycle_model_sha256 is not None:
+        verified_lifecycle_summary = shadow.summarize_lifecycle_calibration(
+            model_sha256=lifecycle_model_sha256,
+            fast_lag_blocks=fast_lag_blocks,
+            slow_lag_blocks=slow_lag_blocks,
+            blocks_evaluated=blocks_verified,
+            raw_route_win_counts=route_win_counts,
+            calibrated_route_win_counts=calibrated_route_win_counts,
+            flip_counts=lifecycle_flip_counts,
+            uncalibrated_pool_occurrences=lifecycle_uncalibrated_occurrences,
+        )
+        expected_summary["lifecycle_calibration"] = verified_lifecycle_summary
+
+    verified_burn_receipt_summary: dict[str, Any] | None = None
+    if capture_burn_receipts:
+        expected_summary["burn_logs_observed"] = total_burn_logs
+        expected_summary["burn_receipts_captured"] = len(all_burn_attributions)
+        expected_summary["burn_route_class_counts"] = burn_route_class_counts
+        verified_burn_receipt_summary = {
+            "blocks_with_burns": blocks_with_burns,
+            "burn_logs_observed": total_burn_logs,
+            "burn_receipts_captured": len(all_burn_attributions),
+            "burn_route_class_counts": burn_route_class_counts,
+            "attributions_summary": summarize_wsteth_hop_attributions(all_burn_attributions),
+            "verified_receipts": verified_burn_receipts,
+            **shadow.authority_flags(),
+        }
+
     if canonical_json(report.get("summary")) != canonical_json(expected_summary):
         raise ValueError("shadow_report summary disagrees with independently rebuilt RPC frames")
     if canonical_json(report.get("base_fee_regime_sweep")) != canonical_json(base_fee_regime_sweep):
@@ -1069,6 +1385,10 @@ def replay_joint_arbiter(
     }
     if verified_rust_shadow_summary is not None:
         output_body["rust_two_hop_shadow"] = verified_rust_shadow_summary
+    if verified_lifecycle_summary is not None:
+        output_body["lifecycle_calibration"] = verified_lifecycle_summary
+    if verified_burn_receipt_summary is not None:
+        output_body["burn_receipt_summary"] = verified_burn_receipt_summary
     return shadow.seal_report(output_body)
 
 
@@ -1097,6 +1417,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Externally pinned 64-hex SHA-256 of plan.json",
     )
     parser.add_argument(
+        "--expected-lifecycle-model-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional external sealed lifecycle model/report JSON to cross-verify against "
+            "the capture's embedded lifecycle_model and plan.lifecycle_model_sha256"
+        ),
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         required=True,
@@ -1108,7 +1437,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     try:
-        result = replay_joint_arbiter(args.shadow, args.expected_plan_sha256)
+        result = replay_joint_arbiter(
+            args.shadow,
+            args.expected_plan_sha256,
+            expected_lifecycle_model_json=args.expected_lifecycle_model_json,
+        )
         shadow.write_json_exclusive(args.out, result)
     except (
         sqlite3.Error,
@@ -1141,6 +1474,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         stdout_summary["rust_blocks_exact_zero_wei"] = rsh["blocks_exact_zero_wei"]
         stdout_summary["rust_total_mismatches"] = rsh["total_mismatches"]
         stdout_summary["rust_all_zero_wei_matched"] = rsh["all_zero_wei_matched"]
+    if "lifecycle_calibration" in result:
+        lc = result["lifecycle_calibration"]
+        stdout_summary["lifecycle_model_sha256"] = lc["model_sha256"]
+        stdout_summary["slow_to_fast_flips"] = lc["slow_to_fast_flips"]
+        stdout_summary["fast_to_slow_flips"] = lc["fast_to_slow_flips"]
+    if "burn_receipt_summary" in result:
+        brs = result["burn_receipt_summary"]
+        stdout_summary["burn_receipts_captured"] = brs["burn_receipts_captured"]
+        stdout_summary["burn_route_class_counts"] = brs["burn_route_class_counts"]
     print(json.dumps(stdout_summary, sort_keys=True, separators=(",", ":")))
 
     rust_ok = (

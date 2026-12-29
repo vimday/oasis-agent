@@ -68,7 +68,7 @@ from oasis_agent.fastpath.bridge import (
     FastpathCallError,
     FastpathUnavailableError,
 )
-from oasis_agent.fastpath.burn_competition import RETH_TOKEN, integer_stats
+from oasis_agent.fastpath.burn_competition import RETH_TOKEN, TOKENS_BURNED_TOPIC0, integer_stats
 from oasis_agent.fastpath.cl_depth_quote import (
     DEFAULT_PROBE_SIZE_RETH_WEI,
     DEFAULT_VENUE_TICK_SPACINGS,
@@ -98,6 +98,12 @@ from oasis_agent.fastpath.ekubo_math import (
     encode_ekubo_sload_calldata,
 )
 from oasis_agent.fastpath.multicall_universe import MULTICALL3
+from oasis_agent.fastpath.opportunity_lifecycle import (
+    DEFAULT_REVERT_SHARE_OF_MISS_BPS,
+    LIFECYCLE_MODEL_SCHEMA,
+    apply_lifecycle_to_candidate,
+    verify_lifecycle_model_seal,
+)
 from oasis_agent.fastpath.reth_burn_arbiter import (
     BPS_DENOM,
     DEFAULT_COMPETITOR_WSTETH_MEDIAN_GAS,
@@ -128,7 +134,13 @@ from oasis_agent.fastpath.reth_minipool_oracle import (
     validate_haircut_bps_candidates,
 )
 from oasis_agent.fastpath.reth_quote_ladder import STANDARD_SIZES_WEI
-from oasis_agent.fastpath.reth_wsteth_hop import UNIV4_POOL_MANAGER, WSTETH_TOKEN, ZERO_ADDRESS
+from oasis_agent.fastpath.reth_wsteth_hop import (
+    ROUTE_CLASSES,
+    UNIV4_POOL_MANAGER,
+    WSTETH_TOKEN,
+    ZERO_ADDRESS,
+    decode_wsteth_two_hop_burn_receipt,
+)
 from oasis_agent.fastpath.reth_wsteth_quoter import (
     CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS,
     EKUBO_ETH_WSTETH_FEE_U64,
@@ -168,6 +180,7 @@ STOP_FILE_NAME: Final[str] = "STOP"
 
 SHADOW_REPORT_SCHEMA: Final[str] = "oasis.reth-joint-arbiter-shadow.v1"
 PLAN_SCHEMA: Final[str] = "oasis.reth-joint-arbiter-plan.v1"
+LIFECYCLE_REPORT_SCHEMA: Final[str] = "oasis.opportunity-lifecycle-report.v1"
 RUST_WSTETH_TWO_HOP_SCHEMA: Final[str] = "oasis.rust-wsteth-two-hop-eval.v1"
 RUST_TWO_HOP_MODES: Final[frozenset[str]] = frozenset({"off", "shadow"})
 RUST_FASTPATH_LIB_ENV: Final[str] = "OASIS_FASTPATH_LIB"
@@ -182,9 +195,12 @@ DEFAULT_INVENTORY_REFILL_COST_BPS: Final[int] = 5
 DEFAULT_HAIRCUT_BPS: Final[str] = "10"
 DEFAULT_STRESS_BASE_FEES_GWEI: Final[str] = "0.05,0.3,0.6,2.0"
 DEFAULT_MAX_TICKS_PER_POOL: Final[int] = 4
+DEFAULT_FAST_INCLUSION_LAG_BLOCKS: Final[int] = 1
+DEFAULT_SLOW_INCLUSION_LAG_BLOCKS: Final[int] = 2
 MAX_CATCHUP_BLOCKS: Final[int] = 64
 MAX_STRESS_POINTS: Final[int] = 32
 MAX_RESPONSE_BYTES: Final[int] = 16 * 1024 * 1024
+MAX_LIFECYCLE_MODEL_BYTES: Final[int] = 32 * 1024 * 1024
 INT128_BOUND: Final[int] = 1 << 127
 UINT256_BOUND: Final[int] = 1 << 256
 
@@ -257,13 +273,27 @@ SEL_V4_GET_LIQUIDITY: Final[bytes] = _selector("getLiquidity(bytes32)")
 # [8] Ekubo wstETH, [9..12] 2 UniV4 wstETH (slot0 + liq) -> 13 fixed subcalls before minipools.
 BASE_SUBCALLS_COUNT: Final[int] = 3 + 1 + 2 * len(V4_DIRECT_POOLS) + 1 + 2 * len(V4_WSTETH_POOLS)
 
-ALLOWED_METHODS: Final[frozenset[str]] = frozenset(
+BASE_ALLOWED_METHODS: Final[frozenset[str]] = frozenset(
     {"eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_call"}
 )
+BURN_RECEIPT_METHODS: Final[frozenset[str]] = frozenset(
+    {"eth_getLogs", "eth_getTransactionReceipt"}
+)
+ALLOWED_METHODS: Final[frozenset[str]] = BASE_ALLOWED_METHODS | BURN_RECEIPT_METHODS
 _WIN_COUNT_BUCKETS: Final[tuple[str, ...]] = (*ROUTE_FAMILIES, "none")
+LIFECYCLE_FLIP_KINDS: Final[tuple[str, ...]] = (
+    "unchanged",
+    "slow_to_fast",
+    "fast_to_slow",
+    "eligible_to_none",
+    "other",
+)
 
 _QTY_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{1,64}")
 _HASH32_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{64}")
+_ADDR_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{40}")
+_BURN_DATA_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{192}")
+_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
 _HEX_DATA_RE: Final[re.Pattern[str]] = re.compile(r"0x(?:[0-9a-fA-F]{2})*")
 _METHOD_SAFE_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_]{1,48}")
 _POLL_DECIMAL_RE: Final[re.Pattern[str]] = re.compile(r"(0|[1-9][0-9]*)(?:\.([0-9]{1,3}))?")
@@ -367,6 +397,37 @@ def parse_hash32(value: object, label: str) -> str:
     if not isinstance(value, str) or _HASH32_RE.fullmatch(value) is None:
         _malformed(f"{label} must be a 32-byte 0x-prefixed hex string")
     return value.lower()
+
+
+def parse_address(value: object, label: str) -> str:
+    if not isinstance(value, str) or _ADDR_RE.fullmatch(value) is None:
+        _malformed(f"{label} must be a 20-byte 0x-prefixed hex address")
+    return value.lower()
+
+
+def require_nested_non_authority(obj: object, label: str) -> None:
+    """Recursively fail closed if any nested authority flag is not strictly ``False``."""
+    if isinstance(obj, Mapping):
+        for flag in (
+            "execution_eligible",
+            "release_permitted",
+            "promotion_evaluated",
+            "counts_toward_direct_5bps_gate",
+        ):
+            if flag in obj and obj[flag] is not False:
+                raise ValueError(f"{label} nested {flag} must be false")
+        for child in obj.values():
+            require_nested_non_authority(child, label)
+    elif isinstance(obj, list | tuple):
+        for child in obj:
+            require_nested_non_authority(child, label)
+
+
+def validate_inclusion_lag_blocks(value: object, label: str) -> int:
+    """Strictly require a positive ``int`` inclusion lag (rejects bool, float, <= 0)."""
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{label} must be a positive strict int, got {value!r}")
+    return value
 
 
 def parse_poll_interval_ms(value: int | str) -> int:
@@ -528,9 +589,26 @@ def build_joint_arbiter_plan(
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
     max_bribe_share_bps: int = DEFAULT_MAX_BRIBE_SHARE_BPS,
     rust_two_hop_mode: str = "off",
+    lifecycle_model_sha256: str | None = None,
+    fast_inclusion_lag_blocks: int = DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
+    slow_inclusion_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
+    capture_burn_receipts: bool = False,
 ) -> dict[str, Any]:
     """Build and seal the deterministic pre-committed ``plan.json`` payload."""
     checked_conf = validate_confirmations(confirmations)
+    if type(capture_burn_receipts) is not bool:
+        raise TypeError("capture_burn_receipts must be a strict bool")
+    checked_fast_lag = validate_inclusion_lag_blocks(
+        fast_inclusion_lag_blocks, "fast_inclusion_lag_blocks"
+    )
+    checked_slow_lag = validate_inclusion_lag_blocks(
+        slow_inclusion_lag_blocks, "slow_inclusion_lag_blocks"
+    )
+    if lifecycle_model_sha256 is not None and (
+        type(lifecycle_model_sha256) is not str
+        or _SHA256_RE.fullmatch(lifecycle_model_sha256) is None
+    ):
+        raise ValueError("lifecycle_model_sha256 must be a 64-character lowercase hex SHA-256")
     if type(probe_size_reth_wei) is not int or not 0 < probe_size_reth_wei < INT128_BOUND:
         raise ValueError("probe_size_reth_wei must be a positive int below 2**127")
     if type(inventory_reth_wei) is not int or inventory_reth_wei < 0:
@@ -582,7 +660,485 @@ def build_joint_arbiter_plan(
         },
         **authority_flags(),
     }
+    if lifecycle_model_sha256 is not None:
+        body["lifecycle_model_sha256"] = lifecycle_model_sha256
+        body["fast_inclusion_lag_blocks"] = checked_fast_lag
+        body["slow_inclusion_lag_blocks"] = checked_slow_lag
+        body["lifecycle_revert_share_of_miss_bps"] = DEFAULT_REVERT_SHARE_OF_MISS_BPS
+    if capture_burn_receipts:
+        body["capture_burn_receipts"] = True
     return {**body, "plan_sha256": sha256_hex(canonical_json(body))}
+
+
+# ---------------------------------------------------------------------------
+# Opt-in Lifecycle Model Verification & Calibrated EV Arbitration Helpers
+# ---------------------------------------------------------------------------
+
+
+def empty_lifecycle_flip_counts() -> dict[str, int]:
+    return dict.fromkeys(LIFECYCLE_FLIP_KINDS, 0)
+
+
+def empty_burn_route_class_counts() -> dict[str, int]:
+    return dict.fromkeys(ROUTE_CLASSES, 0)
+
+
+def verify_lifecycle_model_payload(
+    raw_model: object,
+    *,
+    fast_lag_blocks: int,
+    slow_lag_blocks: int,
+    label: str = "lifecycle_model",
+) -> dict[str, Any]:
+    """Fail-closed verification of a sealed ``oasis.opportunity-lifecycle-model.v1`` mapping."""
+    checked_fast = validate_inclusion_lag_blocks(fast_lag_blocks, "fast_inclusion_lag_blocks")
+    checked_slow = validate_inclusion_lag_blocks(slow_lag_blocks, "slow_inclusion_lag_blocks")
+    if not isinstance(raw_model, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    reject_floats(raw_model, label)
+    require_nested_non_authority(raw_model, label)
+    if not verify_lifecycle_model_seal(raw_model):
+        raise ValueError(f"{label} seal verification failed")
+
+    raw_lags = raw_model.get("lags")
+    if not isinstance(raw_lags, list) or not raw_lags:
+        raise ValueError(f"{label}.lags must be a non-empty list of positive ints")
+    validated_lags: set[int] = set()
+    for idx, entry in enumerate(raw_lags):
+        lag_val = validate_inclusion_lag_blocks(entry, f"{label}.lags[{idx}]")
+        if lag_val in validated_lags:
+            raise ValueError(f"{label}.lags contains duplicate lag {lag_val}")
+        validated_lags.add(lag_val)
+    if checked_fast not in validated_lags:
+        raise ValueError(
+            f"{label}.lags ({sorted(validated_lags)}) missing fast_inclusion_lag_blocks="
+            f"{checked_fast}"
+        )
+    if checked_slow not in validated_lags:
+        raise ValueError(
+            f"{label}.lags ({sorted(validated_lags)}) missing slow_inclusion_lag_blocks="
+            f"{checked_slow}"
+        )
+
+    raw_pools = raw_model.get("pools")
+    if not isinstance(raw_pools, dict):
+        raise ValueError(f"{label}.pools must be a JSON object")
+    raw_pool_count = raw_model.get("pool_count")
+    if type(raw_pool_count) is not int or raw_pool_count != len(raw_pools):
+        raise ValueError(f"{label}.pool_count disagrees with pools length")
+    required_lags = tuple(sorted({checked_fast, checked_slow}))
+    for pool_id, profile in raw_pools.items():
+        if type(pool_id) is not str or not pool_id or pool_id != pool_id.lower():
+            raise ValueError(f"{label}.pools contains invalid pool_id key {pool_id!r}")
+        if not isinstance(profile, dict):
+            raise ValueError(f"{label}.pools[{pool_id!r}] must be a JSON object")
+        if type(profile.get("sufficient_samples")) is not bool:
+            raise ValueError(f"{label}.pools[{pool_id!r}].sufficient_samples must be a strict bool")
+        lag_metrics = profile.get("lag_metrics")
+        if not isinstance(lag_metrics, dict):
+            raise ValueError(f"{label}.pools[{pool_id!r}].lag_metrics must be a JSON object")
+        for req_lag in required_lags:
+            lag_entry: object = lag_metrics.get(str(req_lag))
+            if lag_entry is None:
+                lag_entry = lag_metrics.get(req_lag)
+            if not isinstance(lag_entry, dict):
+                raise ValueError(
+                    f"{label}.pools[{pool_id!r}].lag_metrics missing required lag {req_lag}"
+                )
+            raw_rate = lag_entry.get("survival_net_rate_bps")
+            if raw_rate is not None and (
+                type(raw_rate) is not int or not 0 <= raw_rate <= BPS_DENOM
+            ):
+                raise ValueError(
+                    f"{label}.pools[{pool_id!r}].lag_metrics[{req_lag}].survival_net_rate_bps "
+                    "must be None or strict int in 0..10000"
+                )
+    return raw_model
+
+
+def load_and_verify_lifecycle_model(
+    path: Path,
+    *,
+    fast_lag_blocks: int,
+    slow_lag_blocks: int,
+) -> dict[str, Any]:
+    """Load & verify a sealed lifecycle model or report JSON fail-closed BEFORE any RPC."""
+    checked_fast = validate_inclusion_lag_blocks(fast_lag_blocks, "fast_inclusion_lag_blocks")
+    checked_slow = validate_inclusion_lag_blocks(slow_lag_blocks, "slow_inclusion_lag_blocks")
+    if not isinstance(path, Path):
+        raise TypeError("lifecycle_model_json must be a Path")
+    reject_symlink_ancestors(path, "--lifecycle-model-json")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"missing or symlinked lifecycle model JSON: {path}")
+    info = path.lstat()
+    if info.st_size > MAX_LIFECYCLE_MODEL_BYTES:
+        raise ValueError(
+            f"lifecycle model JSON exceeds {MAX_LIFECYCLE_MODEL_BYTES} bytes: {path.name}"
+        )
+    with path.open("rb") as handle:
+        raw = handle.read(MAX_LIFECYCLE_MODEL_BYTES + 1)
+    if len(raw) > MAX_LIFECYCLE_MODEL_BYTES:
+        raise ValueError(
+            f"lifecycle model JSON exceeds {MAX_LIFECYCLE_MODEL_BYTES} bytes: {path.name}"
+        )
+
+    parsed = strict_json_loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("lifecycle model JSON must be a JSON object")
+    reject_floats(parsed, "lifecycle_model_json")
+    require_nested_non_authority(parsed, "lifecycle_model_json")
+
+    schema = parsed.get("schema")
+    if schema == LIFECYCLE_MODEL_SCHEMA:
+        return verify_lifecycle_model_payload(
+            parsed,
+            fast_lag_blocks=checked_fast,
+            slow_lag_blocks=checked_slow,
+            label="lifecycle_model",
+        )
+    if schema == LIFECYCLE_REPORT_SCHEMA:
+        for flag in (
+            "execution_eligible",
+            "release_permitted",
+            "promotion_evaluated",
+            "counts_toward_direct_5bps_gate",
+        ):
+            if parsed.get(flag) is not False:
+                raise ValueError(f"lifecycle report carries unauthorized flag {flag!r}")
+        if type(parsed.get("chain_id")) is not int or parsed["chain_id"] != CHAIN_ID:
+            raise ValueError("lifecycle report chain_id must be 1")
+        recorded_sha = parsed.get("report_sha256")
+        if type(recorded_sha) is not str or _SHA256_RE.fullmatch(recorded_sha) is None:
+            raise ValueError("lifecycle report missing valid report_sha256")
+        body = {k: v for k, v in parsed.items() if k != "report_sha256"}
+        if sha256_hex(canonical_json(body)) != recorded_sha:
+            raise ValueError("lifecycle report report_sha256 verification failed")
+        return verify_lifecycle_model_payload(
+            parsed.get("lifecycle_model"),
+            fast_lag_blocks=checked_fast,
+            slow_lag_blocks=checked_slow,
+            label="lifecycle_report.lifecycle_model",
+        )
+    raise ValueError(
+        f"unsupported lifecycle model schema {schema!r}: expected "
+        f"{LIFECYCLE_MODEL_SCHEMA!r} or {LIFECYCLE_REPORT_SCHEMA!r}"
+    )
+
+
+def lifecycle_pool_key_for_candidate(candidate: RethBurnRouteCandidate) -> str:
+    """Resolve the canonical lifecycle-model pool key for one ``RethBurnRouteCandidate``."""
+    if candidate.route_family == "direct_single" and len(candidate.pool_ids) == 1:
+        return candidate.pool_ids[0]
+    if candidate.route_family == "wsteth_two_hop" and candidate.pool_ids:
+        return candidate.pool_ids[-1]
+    if candidate.route_family == "direct_split" and candidate.pool_ids:
+        return "direct_split:" + "+".join(sorted(candidate.pool_ids))
+    if candidate.route_family == "light_inventory":
+        return "light_inventory"
+    return candidate.pool_ids[-1] if candidate.pool_ids else candidate.route_id
+
+
+def classify_lifecycle_flip(
+    raw_decision: RethBurnArbitrationDecision,
+    calibrated_decision: RethBurnArbitrationDecision,
+) -> str:
+    """Classify winner transition from raw to lifecycle-calibrated arbitration."""
+    raw_route = None if raw_decision.selected is None else raw_decision.selected.candidate.route_id
+    cal_route = (
+        None
+        if calibrated_decision.selected is None
+        else calibrated_decision.selected.candidate.route_id
+    )
+    if raw_route == cal_route:
+        return "unchanged"
+    raw_tier = (
+        "none" if raw_decision.selected is None else raw_decision.selected.candidate.path_tier
+    )
+    cal_tier = (
+        "none"
+        if calibrated_decision.selected is None
+        else calibrated_decision.selected.candidate.path_tier
+    )
+    if raw_tier == "slow" and cal_tier == "fast":
+        return "slow_to_fast"
+    if raw_tier == "fast" and cal_tier == "slow":
+        return "fast_to_slow"
+    if raw_tier != "none" and cal_tier == "none":
+        return "eligible_to_none"
+    return "other"
+
+
+def evaluate_block_lifecycle_calibration(
+    *,
+    block_number: int,
+    block_hash: str,
+    epoch_id: str,
+    probe_size_reth_wei: int,
+    exchange_rate_wad: int,
+    base_fee_wei: int,
+    candidates: Sequence[RethBurnRouteCandidate],
+    raw_decision: RethBurnArbitrationDecision,
+    lifecycle_model: Mapping[str, Any],
+    fast_lag_blocks: int,
+    slow_lag_blocks: int,
+    inventory_reth_wei: int,
+    min_net_profit_wei: int,
+    max_bribe_share_bps: int,
+    revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
+) -> tuple[RethBurnArbitrationDecision, str, list[str]]:
+    """Apply lifecycle survival/decay to each candidate and run calibrated EV arbitration."""
+    pools_map = lifecycle_model["pools"]
+    calibrated_candidates: list[RethBurnRouteCandidate] = []
+    uncalibrated_pools_set: set[str] = set()
+
+    for cand in candidates:
+        lag_blocks = fast_lag_blocks if cand.path_tier == "fast" else slow_lag_blocks
+        pool_key = lifecycle_pool_key_for_candidate(cand)
+        profile = pools_map.get(pool_key)
+        if profile is None:
+            uncalibrated_pools_set.add(pool_key)
+            conservative_stub: dict[str, Any] = {
+                "sufficient_samples": False,
+                "lag_metrics": {str(lag_blocks): {"survival_net_rate_bps": None}},
+            }
+            cal_cand = apply_lifecycle_to_candidate(
+                cand,
+                conservative_stub,
+                expected_inclusion_lag_blocks=lag_blocks,
+                revert_share_of_miss_bps=revert_share_of_miss_bps,
+                allow_uncalibrated=False,
+            )
+        else:
+            lag_entry = profile["lag_metrics"].get(str(lag_blocks))
+            if lag_entry is None:
+                lag_entry = profile["lag_metrics"].get(lag_blocks)
+            if (
+                profile.get("sufficient_samples") is not True
+                or not isinstance(lag_entry, Mapping)
+                or lag_entry.get("survival_net_rate_bps") is None
+            ):
+                uncalibrated_pools_set.add(pool_key)
+            cal_cand = apply_lifecycle_to_candidate(
+                cand,
+                profile,
+                expected_inclusion_lag_blocks=lag_blocks,
+                revert_share_of_miss_bps=revert_share_of_miss_bps,
+                allow_uncalibrated=False,
+            )
+        calibrated_candidates.append(cal_cand)
+
+    cal_decision = arbitrate_reth_burn_routes(
+        block_number=block_number,
+        block_hash=block_hash,
+        collateral_epoch_id=f"{epoch_id}:lifecycle",
+        reth_burn_wei=probe_size_reth_wei,
+        exchange_rate_wad=exchange_rate_wad,
+        base_fee_wei=base_fee_wei,
+        candidates=tuple(calibrated_candidates),
+        inventory_reth_wei=inventory_reth_wei,
+        min_net_profit_wei=min_net_profit_wei,
+        max_bribe_share_bps=max_bribe_share_bps,
+    )
+    flip_kind = classify_lifecycle_flip(raw_decision, cal_decision)
+    return cal_decision, flip_kind, sorted(uncalibrated_pools_set)
+
+
+def summarize_lifecycle_calibration(
+    *,
+    model_sha256: str,
+    fast_lag_blocks: int,
+    slow_lag_blocks: int,
+    blocks_evaluated: int,
+    raw_route_win_counts: Mapping[str, int],
+    calibrated_route_win_counts: Mapping[str, int],
+    flip_counts: Mapping[str, int],
+    uncalibrated_pool_occurrences: Mapping[str, int],
+    revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
+) -> dict[str, Any]:
+    """Build run-level ``lifecycle_calibration`` summary (zero floats, zero authority)."""
+    return {
+        "model_sha256": model_sha256,
+        "fast_lag_blocks": fast_lag_blocks,
+        "slow_lag_blocks": slow_lag_blocks,
+        "revert_share_of_miss_bps": revert_share_of_miss_bps,
+        "blocks_evaluated": blocks_evaluated,
+        "raw_route_win_counts": {k: int(raw_route_win_counts[k]) for k in _WIN_COUNT_BUCKETS},
+        "calibrated_route_win_counts": {
+            k: int(calibrated_route_win_counts[k]) for k in _WIN_COUNT_BUCKETS
+        },
+        "slow_to_fast_flips": int(flip_counts["slow_to_fast"]),
+        "fast_to_slow_flips": int(flip_counts["fast_to_slow"]),
+        "flip_counts": {k: int(flip_counts[k]) for k in LIFECYCLE_FLIP_KINDS},
+        "uncalibrated_pool_occurrences": dict(sorted(uncalibrated_pool_occurrences.items())),
+        **authority_flags(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Opt-in TokensBurned Log & Receipt Validation Helpers
+# ---------------------------------------------------------------------------
+
+
+def decode_tokens_burned_log(
+    log: object,
+    *,
+    expected_block_number: int,
+    expected_block_hash: str,
+    expected_timestamp: int,
+    header_transactions: Sequence[str],
+) -> dict[str, Any]:
+    """Strictly decode one rETH ``TokensBurned`` log bound to the pinned block header."""
+    if not isinstance(log, Mapping):
+        _malformed("log must be an object")
+    if log.get("removed") is not False:
+        _malformed("removed or unflagged log rejected")
+    if parse_address(log.get("address"), "log.address") != RETH_TOKEN:
+        _malformed("log address is not rETH")
+    block_number = parse_qty(log.get("blockNumber"), "log.blockNumber")
+    if block_number != expected_block_number:
+        _malformed(f"log blockNumber {block_number} != expected {expected_block_number}")
+    block_hash = parse_hash32(log.get("blockHash"), "log.blockHash")
+    if block_hash != expected_block_hash:
+        raise JointShadowFault(
+            f"logs:{expected_block_number}",
+            "ReorgDetected",
+            f"log blockHash {block_hash} != header {expected_block_hash}",
+        )
+    topics = log.get("topics")
+    if not isinstance(topics, list) or len(topics) != 2:
+        _malformed("TokensBurned log must have exactly two topics")
+    if parse_hash32(topics[0], "log.topic0") != TOKENS_BURNED_TOPIC0:
+        _malformed("log topic0 is not TokensBurned")
+    topic1 = parse_hash32(topics[1], "log.topic1")
+    if topic1[2:26] != "0" * 24:
+        _malformed("burner topic has nonzero high bytes")
+    data = log.get("data")
+    if not isinstance(data, str) or _BURN_DATA_RE.fullmatch(data) is None:
+        _malformed("TokensBurned data must be three 32-byte words")
+    reth_wei = int(data[2:66], 16)
+    eth_wei = int(data[66:130], 16)
+    burn_time = int(data[130:194], 16)
+    if burn_time != expected_timestamp:
+        _malformed(f"TokensBurned time {burn_time} != header timestamp {expected_timestamp}")
+    tx_hash = parse_hash32(log.get("transactionHash"), "log.transactionHash")
+    tx_index = parse_qty(log.get("transactionIndex"), "log.transactionIndex")
+    log_index = parse_qty(log.get("logIndex"), "log.logIndex")
+    if tx_index >= len(header_transactions) or header_transactions[tx_index] != tx_hash:
+        _malformed(f"log tx_hash/tx_index {tx_hash}@{tx_index} disagrees with header")
+    return {
+        "block_number": block_number,
+        "block_hash": block_hash,
+        "tx_hash": tx_hash,
+        "tx_index": tx_index,
+        "log_index": log_index,
+        "burner": "0x" + topic1[26:],
+        "reth_wei": str(reth_wei),
+        "eth_wei": str(eth_wei),
+        "time": burn_time,
+    }
+
+
+def decode_tokens_burned_logs(
+    logs_raw: object,
+    *,
+    expected_block_number: int,
+    expected_block_hash: str,
+    expected_timestamp: int,
+    header_transactions: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Decode and sort an ``eth_getLogs`` array of ``TokensBurned`` events fail-closed."""
+    if not isinstance(logs_raw, list) or not all(isinstance(entry, dict) for entry in logs_raw):
+        _malformed("eth_getLogs response must be a list of objects")
+    ordered_logs = sorted(
+        logs_raw, key=lambda entry: parse_qty(entry.get("logIndex"), "log.logIndex")
+    )
+    decoded_burns: list[dict[str, Any]] = []
+    seen_log_indices: set[int] = set()
+    for entry in ordered_logs:
+        burn = decode_tokens_burned_log(
+            entry,
+            expected_block_number=expected_block_number,
+            expected_block_hash=expected_block_hash,
+            expected_timestamp=expected_timestamp,
+            header_transactions=header_transactions,
+        )
+        if burn["log_index"] in seen_log_indices:
+            _malformed(f"duplicate logIndex {burn['log_index']}")
+        seen_log_indices.add(burn["log_index"])
+        decoded_burns.append(burn)
+    return decoded_burns
+
+
+def validate_burn_receipt_against_logs(
+    receipt: object,
+    *,
+    tx_hash: str,
+    expected_block_number: int,
+    expected_block_hash: str,
+    expected_timestamp: int,
+    header_transactions: Sequence[str],
+    expected_burns: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Validate that a fetched receipt matches its header and ``eth_getLogs`` burn set."""
+    if not isinstance(receipt, Mapping):
+        _malformed("receipt must be an object")
+    if parse_hash32(receipt.get("transactionHash"), "receipt.transactionHash") != tx_hash:
+        _malformed("receipt transactionHash mismatch")
+    if parse_qty(receipt.get("blockNumber"), "receipt.blockNumber") != expected_block_number:
+        _malformed("receipt blockNumber mismatch")
+    if parse_hash32(receipt.get("blockHash"), "receipt.blockHash") != expected_block_hash:
+        _malformed("receipt blockHash mismatch")
+    tx_index = parse_qty(receipt.get("transactionIndex"), "receipt.transactionIndex")
+    if tx_index >= len(header_transactions) or header_transactions[tx_index] != tx_hash:
+        _malformed("receipt transactionIndex disagrees with header")
+    status = parse_qty(receipt.get("status"), "receipt.status")
+    if status != 1:
+        _malformed("receipt with TokensBurned log must have status 1")
+    raw_logs = receipt.get("logs")
+    if not isinstance(raw_logs, list) or not raw_logs:
+        _malformed("receipt must carry non-empty logs")
+    found_burns: list[dict[str, Any]] = []
+    last_log_idx = -1
+    for pos, raw_log in enumerate(raw_logs):
+        if not isinstance(raw_log, Mapping):
+            _malformed(f"receipt.logs[{pos}] must be an object")
+        if raw_log.get("removed") is not False:
+            _malformed(f"receipt.logs[{pos}] is removed")
+        log_idx = parse_qty(raw_log.get("logIndex"), f"receipt.logs[{pos}].logIndex")
+        if log_idx <= last_log_idx:
+            _malformed(f"receipt.logs[{pos}] logIndex not strictly increasing")
+        last_log_idx = log_idx
+        if (
+            parse_hash32(raw_log.get("transactionHash"), f"receipt.logs[{pos}].tx") != tx_hash
+            or parse_qty(raw_log.get("blockNumber"), f"receipt.logs[{pos}].blockNumber")
+            != expected_block_number
+            or parse_hash32(raw_log.get("blockHash"), f"receipt.logs[{pos}].blockHash")
+            != expected_block_hash
+            or parse_qty(raw_log.get("transactionIndex"), f"receipt.logs[{pos}].txIndex")
+            != tx_index
+        ):
+            _malformed(f"receipt.logs[{pos}] metadata disagrees with receipt")
+        addr = parse_address(raw_log.get("address"), f"receipt.logs[{pos}].address")
+        topics = raw_log.get("topics")
+        if not isinstance(topics, list) or len(topics) > 4:
+            _malformed(f"receipt.logs[{pos}].topics invalid")
+        if (
+            addr == RETH_TOKEN
+            and topics
+            and parse_hash32(topics[0], f"receipt.logs[{pos}].topic0") == TOKENS_BURNED_TOPIC0
+        ):
+            found_burns.append(
+                decode_tokens_burned_log(
+                    raw_log,
+                    expected_block_number=expected_block_number,
+                    expected_block_hash=expected_block_hash,
+                    expected_timestamp=expected_timestamp,
+                    header_transactions=header_transactions,
+                )
+            )
+    if canonical_json(found_burns) != canonical_json(list(expected_burns)):
+        _malformed("receipt TokensBurned logs disagree with eth_getLogs")
+    return dict(receipt)
 
 
 # ---------------------------------------------------------------------------
@@ -2192,6 +2748,8 @@ class _JointShadowRpc:
         http_post: HttpPost,
         clock: Callable[[], int],
         sleep_ms: Callable[[int], None],
+        *,
+        allowed_methods: frozenset[str] = BASE_ALLOWED_METHODS,
     ) -> None:
         self.root = root
         self.url = url
@@ -2199,6 +2757,7 @@ class _JointShadowRpc:
         self.http_post = http_post
         self.clock = clock
         self.sleep_ms = sleep_ms
+        self.allowed_methods = allowed_methods
         self.count = 0
         self.evidence: list[dict[str, Any]] = []
 
@@ -2213,7 +2772,7 @@ class _JointShadowRpc:
         return self.policies[0].max_requests - self.used()
 
     def call(self, stage: str, method: str, params: list[object]) -> object:
-        if method not in ALLOWED_METHODS or _METHOD_SAFE_RE.fullmatch(method) is None:
+        if method not in self.allowed_methods or _METHOD_SAFE_RE.fullmatch(method) is None:
             raise JointShadowFault(stage, "MethodNotAllowed", method)
 
         def check_stop() -> None:
@@ -2312,6 +2871,10 @@ def run_joint_arbiter_shadow(
     stress_base_fees_gwei: str = DEFAULT_STRESS_BASE_FEES_GWEI,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
     max_bribe_share_bps: int = DEFAULT_MAX_BRIBE_SHARE_BPS,
+    lifecycle_model_json: Path | None = None,
+    fast_inclusion_lag_blocks: int = DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
+    slow_inclusion_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
+    capture_burn_receipts: bool = False,
     rust_bridge: WstethTwoHopBridge | None = None,
     http_post: HttpPost | None = None,
     clock: Callable[[], int] = _wall_ms,
@@ -2320,6 +2883,14 @@ def run_joint_arbiter_shadow(
     """Run bounded read-only same-block joint Direct + wstETH 2-hop arbiter shadow capture."""
     validate_rpc_url(rpc_url)
     checked_confirmations = validate_confirmations(confirmations)
+    if type(capture_burn_receipts) is not bool:
+        raise TypeError("capture_burn_receipts must be a strict bool")
+    checked_fast_lag = validate_inclusion_lag_blocks(
+        fast_inclusion_lag_blocks, "fast_inclusion_lag_blocks"
+    )
+    checked_slow_lag = validate_inclusion_lag_blocks(
+        slow_inclusion_lag_blocks, "slow_inclusion_lag_blocks"
+    )
     if type(max_blocks) is not int or not 2 <= max_blocks <= 10_000:
         raise ValueError("max_blocks must be a strict int in 2..10000")
     if type(max_requests) is not int or not 10 <= max_requests <= 1_000_000:
@@ -2349,6 +2920,16 @@ def run_joint_arbiter_shadow(
         haircut_candidates = validate_haircut_bps_candidates(haircut_bps)
     stress_base_fees = parse_stress_base_fees_gwei(stress_base_fees_gwei)
 
+    lifecycle_model: dict[str, Any] | None = None
+    lifecycle_model_sha256: str | None = None
+    if lifecycle_model_json is not None:
+        lifecycle_model = load_and_verify_lifecycle_model(
+            lifecycle_model_json,
+            fast_lag_blocks=checked_fast_lag,
+            slow_lag_blocks=checked_slow_lag,
+        )
+        lifecycle_model_sha256 = str(lifecycle_model["model_sha256"])
+
     plan = build_joint_arbiter_plan(
         probe_size_reth_wei=probe_size_reth_wei,
         inventory_reth_wei=inventory_reth_wei,
@@ -2360,6 +2941,10 @@ def run_joint_arbiter_shadow(
         min_net_profit_wei=min_net_profit_wei,
         max_bribe_share_bps=max_bribe_share_bps,
         rust_two_hop_mode=rust_two_hop_mode,
+        lifecycle_model_sha256=lifecycle_model_sha256,
+        fast_inclusion_lag_blocks=checked_fast_lag,
+        slow_inclusion_lag_blocks=checked_slow_lag,
+        capture_burn_receipts=capture_burn_receipts,
     )
     wsteth_two_hop_plan = plan["wsteth_two_hop_plan"]
     active_rust_bridge: WstethTwoHopBridge | None = (
@@ -2397,6 +2982,12 @@ def run_joint_arbiter_shadow(
     block_ledger_events: list[dict[str, Any]] = []
     rust_shadow_parities: list[dict[str, Any]] = []
     route_win_counts = empty_win_counts()
+    calibrated_route_win_counts = empty_win_counts()
+    lifecycle_flip_counts = empty_lifecycle_flip_counts()
+    lifecycle_uncalibrated_occurrences: Counter[str] = Counter()
+    burn_route_class_counts = empty_burn_route_class_counts()
+    total_burn_logs = 0
+    total_burn_receipts = 0
     observed_max_bid_caps: list[int] = []
     observed_policy_bribes: list[int] = []
     direct_vs_two_hop_comparable_blocks = 0
@@ -2438,6 +3029,15 @@ def run_joint_arbiter_shadow(
         "univ4_wsteth_reth_pool_ids": list(CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS),
         "rocket_minipool_manager": ROCKET_MINIPOOL_MANAGER,
     }
+    if lifecycle_model is not None and lifecycle_model_sha256 is not None:
+        report_config["lifecycle_model_sha256"] = lifecycle_model_sha256
+        report_config["fast_inclusion_lag_blocks"] = checked_fast_lag
+        report_config["slow_inclusion_lag_blocks"] = checked_slow_lag
+        report_config["lifecycle_revert_share_of_miss_bps"] = DEFAULT_REVERT_SHARE_OF_MISS_BPS
+        report_config["lifecycle_model"] = lifecycle_model
+    if capture_burn_receipts:
+        report_config["capture_burn_receipts"] = True
+        report_config["tokens_burned_topic0"] = TOKENS_BURNED_TOPIC0
 
     client: httpx.Client | None = None
     if http_post is None:
@@ -2445,7 +3045,15 @@ def run_joint_arbiter_shadow(
         poster = make_http_post(client)
     else:
         poster = http_post
-    rpc = _JointShadowRpc(out_dir, rpc_url, budget_policy, poster, clock, effective_sleep_ms)
+    rpc = _JointShadowRpc(
+        out_dir,
+        rpc_url,
+        budget_policy,
+        poster,
+        clock,
+        effective_sleep_ms,
+        allowed_methods=ALLOWED_METHODS if capture_burn_receipts else BASE_ALLOWED_METHODS,
+    )
 
     last_header: dict[str, Any] | None = None
     last_head_number: int | None = None
@@ -2523,7 +3131,8 @@ def run_joint_arbiter_shadow(
             next_block = (
                 known_target_block if last_header is None else last_header["block_number"] + 1
             )
-            if rpc.remaining() < 2:
+            min_block_rpcs = 3 if capture_burn_receipts else 2
+            if rpc.remaining() < min_block_rpcs:
                 raise JointShadowFault(
                     f"block:{next_block}",
                     "BudgetRefused",
@@ -2698,6 +3307,30 @@ def run_joint_arbiter_shadow(
                     min_net_profit_wei=min_net_profit_wei,
                     max_bribe_share_bps=max_bribe_share_bps,
                 )
+                lifecycle_cal_decision: RethBurnArbitrationDecision | None = None
+                lifecycle_flip_kind: str | None = None
+                lifecycle_uncalibrated_pools: list[str] = []
+                if lifecycle_model is not None:
+                    (
+                        lifecycle_cal_decision,
+                        lifecycle_flip_kind,
+                        lifecycle_uncalibrated_pools,
+                    ) = evaluate_block_lifecycle_calibration(
+                        block_number=block_number,
+                        block_hash=block_hash,
+                        epoch_id=epoch_id,
+                        probe_size_reth_wei=probe_size_reth_wei,
+                        exchange_rate_wad=exchange_rate_wad,
+                        base_fee_wei=header["base_fee_wei"],
+                        candidates=candidates,
+                        raw_decision=decision,
+                        lifecycle_model=lifecycle_model,
+                        fast_lag_blocks=checked_fast_lag,
+                        slow_lag_blocks=checked_slow_lag,
+                        inventory_reth_wei=inventory_reth_wei,
+                        min_net_profit_wei=min_net_profit_wei,
+                        max_bribe_share_bps=max_bribe_share_bps,
+                    )
                 quoted_at_ms = clock()
             except JointShadowFault:
                 raise
@@ -2705,6 +3338,83 @@ def run_joint_arbiter_shadow(
                 raise JointShadowFault(stage_state, "RustFastpathError", str(exc)) from exc
             except (MalformedResponse, ValueError, TypeError) as exc:
                 raise JointShadowFault(stage_state, "MalformedResponse", str(exc)) from exc
+
+            logs_evidence_id: int | None = None
+            decoded_burns: list[dict[str, Any]] = []
+            receipt_evidence_ids: dict[str, int] = {}
+            receipt_route_classes: dict[str, str] = {}
+            if capture_burn_receipts:
+                stage_logs = f"logs:{block_number}"
+                logs_raw = rpc.call(
+                    stage_logs,
+                    "eth_getLogs",
+                    [
+                        {
+                            "blockHash": block_hash,
+                            "address": RETH_TOKEN,
+                            "topics": [TOKENS_BURNED_TOPIC0],
+                        }
+                    ],
+                )
+                logs_evidence_id = rpc.count
+                try:
+                    decoded_burns = decode_tokens_burned_logs(
+                        logs_raw,
+                        expected_block_number=block_number,
+                        expected_block_hash=block_hash,
+                        expected_timestamp=header["timestamp"],
+                        header_transactions=txs,
+                    )
+                except JointShadowFault:
+                    raise
+                except (MalformedResponse, ValueError) as exc:
+                    raise JointShadowFault(stage_logs, "MalformedResponse", str(exc)) from exc
+
+                burns_by_tx: dict[str, list[dict[str, Any]]] = {}
+                for burn in decoded_burns:
+                    burns_by_tx.setdefault(burn["tx_hash"], []).append(burn)
+
+                if burns_by_tx and rpc.remaining() < len(burns_by_tx):
+                    raise JointShadowFault(
+                        f"receipts:{block_number}",
+                        "BudgetRefused",
+                        "insufficient budget for burn transaction receipts",
+                    )
+
+                for tx_hash, tx_burns in burns_by_tx.items():
+                    if rpc.stop_requested():
+                        raise JointShadowFault(
+                            f"receipts:{block_number}",
+                            "StopRequested",
+                            "stopped before receipt collection",
+                        )
+                    raw_receipt = rpc.call(
+                        f"receipts:{block_number}", "eth_getTransactionReceipt", [tx_hash]
+                    )
+                    receipt_ev_id = rpc.count
+                    try:
+                        checked_receipt = validate_burn_receipt_against_logs(
+                            raw_receipt,
+                            tx_hash=tx_hash,
+                            expected_block_number=block_number,
+                            expected_block_hash=block_hash,
+                            expected_timestamp=header["timestamp"],
+                            header_transactions=txs,
+                            expected_burns=tx_burns,
+                        )
+                        attribution = decode_wsteth_two_hop_burn_receipt(checked_receipt)
+                    except JointShadowFault:
+                        raise
+                    except (MalformedResponse, ValueError, TypeError) as exc:
+                        raise JointShadowFault(
+                            f"receipts:{block_number}", "MalformedResponse", str(exc)
+                        ) from exc
+                    receipt_evidence_ids[tx_hash] = receipt_ev_id
+                    receipt_route_classes[tx_hash] = attribution.route_class
+                    burn_route_class_counts[attribution.route_class] += 1
+
+                total_burn_logs += len(decoded_burns)
+                total_burn_receipts += len(receipt_evidence_ids)
 
             families_present = {c.route_family for c in candidates}
             if "direct_single" in families_present and "wsteth_two_hop" in families_present:
@@ -2721,6 +3431,17 @@ def run_joint_arbiter_shadow(
                 observed_policy_bribes.append(decision.selected.policy_max_bribe_wei)
             else:
                 route_win_counts["none"] += 1
+
+            if lifecycle_cal_decision is not None and lifecycle_flip_kind is not None:
+                if lifecycle_cal_decision.selected is not None:
+                    calibrated_route_win_counts[
+                        lifecycle_cal_decision.selected.candidate.route_family
+                    ] += 1
+                else:
+                    calibrated_route_win_counts["none"] += 1
+                lifecycle_flip_counts[lifecycle_flip_kind] += 1
+                for pool_key in lifecycle_uncalibrated_pools:
+                    lifecycle_uncalibrated_occurrences[pool_key] += 1
 
             block_entry: dict[str, Any] = {
                 "block_number": block_number,
@@ -2751,6 +3472,18 @@ def run_joint_arbiter_shadow(
             if rust_shadow_parity is not None:
                 block_entry["rust_shadow_parity"] = rust_shadow_parity
                 rust_shadow_parities.append(rust_shadow_parity)
+            if lifecycle_cal_decision is not None and lifecycle_flip_kind is not None:
+                block_entry["lifecycle_calibrated_decision"] = lifecycle_cal_decision.to_dict()
+                block_entry["lifecycle_calibrated_decision_sha256"] = (
+                    lifecycle_cal_decision.decision_sha256
+                )
+                block_entry["lifecycle_flip_kind"] = lifecycle_flip_kind
+                block_entry["lifecycle_uncalibrated_pools"] = lifecycle_uncalibrated_pools
+            if capture_burn_receipts:
+                block_entry["logs_evidence_id"] = logs_evidence_id
+                block_entry["observed_burns"] = decoded_burns
+                block_entry["receipt_evidence_ids"] = receipt_evidence_ids
+                block_entry["receipt_route_classes"] = receipt_route_classes
 
             block_records.append(block_entry)
             block_ledger_events.append(ledger_event)
@@ -2808,6 +3541,21 @@ def run_joint_arbiter_shadow(
     }
     if rust_two_hop_mode == "shadow":
         summary_fields["rust_two_hop_shadow"] = summarize_rust_two_hop_shadow(rust_shadow_parities)
+    if lifecycle_model is not None and lifecycle_model_sha256 is not None:
+        summary_fields["lifecycle_calibration"] = summarize_lifecycle_calibration(
+            model_sha256=lifecycle_model_sha256,
+            fast_lag_blocks=checked_fast_lag,
+            slow_lag_blocks=checked_slow_lag,
+            blocks_evaluated=len(block_records),
+            raw_route_win_counts=route_win_counts,
+            calibrated_route_win_counts=calibrated_route_win_counts,
+            flip_counts=lifecycle_flip_counts,
+            uncalibrated_pool_occurrences=lifecycle_uncalibrated_occurrences,
+        )
+    if capture_burn_receipts:
+        summary_fields["burn_logs_observed"] = total_burn_logs
+        summary_fields["burn_receipts_captured"] = total_burn_receipts
+        summary_fields["burn_route_class_counts"] = burn_route_class_counts
 
     report_fields: dict[str, Any] = {
         "schema": SHADOW_REPORT_SCHEMA,
@@ -2944,6 +3692,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"(default: {DEFAULT_STRESS_BASE_FEES_GWEI!r})"
         ),
     )
+    parser.add_argument(
+        "--lifecycle-model-json",
+        type=Path,
+        default=None,
+        help=(
+            "Opt-in sealed oasis.opportunity-lifecycle-model.v1 or "
+            "oasis.opportunity-lifecycle-report.v1 JSON for calibrated EV arbitration "
+            "(default: None)"
+        ),
+    )
+    parser.add_argument(
+        "--fast-inclusion-lag-blocks",
+        type=_pos_int_arg,
+        default=DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
+        help=(
+            "Positive block inclusion lag for fast-tier candidates when --lifecycle-model-json "
+            f"is supplied (default: {DEFAULT_FAST_INCLUSION_LAG_BLOCKS})"
+        ),
+    )
+    parser.add_argument(
+        "--slow-inclusion-lag-blocks",
+        type=_pos_int_arg,
+        default=DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
+        help=(
+            "Positive block inclusion lag for slow-tier candidates when --lifecycle-model-json "
+            f"is supplied (default: {DEFAULT_SLOW_INCLUSION_LAG_BLOCKS})"
+        ),
+    )
+    parser.add_argument(
+        "--capture-burn-receipts",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: capture blockHash-pinned rETH TokensBurned logs and unique burn transaction "
+            "receipts with route classification (default: False)"
+        ),
+    )
     return parser
 
 
@@ -2971,6 +3756,10 @@ def main(
             haircut_bps=args.haircut_bps,
             rust_two_hop_mode=args.rust_two_hop_mode,
             stress_base_fees_gwei=args.stress_base_fees_gwei,
+            lifecycle_model_json=args.lifecycle_model_json,
+            fast_inclusion_lag_blocks=args.fast_inclusion_lag_blocks,
+            slow_inclusion_lag_blocks=args.slow_inclusion_lag_blocks,
+            capture_burn_receipts=args.capture_burn_receipts,
             rust_bridge=rust_bridge,
             http_post=http_post,
             clock=clock,
@@ -3012,6 +3801,14 @@ def main(
         rsh = report["summary"]["rust_two_hop_shadow"]
         stdout_record["rust_blocks_exact_zero_wei"] = rsh["blocks_exact_zero_wei"]
         stdout_record["rust_total_mismatches"] = rsh["total_mismatches"]
+    if args.lifecycle_model_json is not None:
+        lc = report["summary"]["lifecycle_calibration"]
+        stdout_record["lifecycle_model_sha256"] = lc["model_sha256"]
+        stdout_record["slow_to_fast_flips"] = lc["slow_to_fast_flips"]
+        stdout_record["fast_to_slow_flips"] = lc["fast_to_slow_flips"]
+    if args.capture_burn_receipts:
+        stdout_record["burn_receipts_captured"] = report["summary"]["burn_receipts_captured"]
+        stdout_record["burn_route_class_counts"] = report["summary"]["burn_route_class_counts"]
     print(json.dumps(stdout_record, sort_keys=True, separators=(",", ":")))
     return 1 if report["fault"] is not None else 0
 
