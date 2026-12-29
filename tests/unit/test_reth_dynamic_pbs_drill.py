@@ -1,0 +1,2065 @@
+"""Unit & offline Osaka Anvil E2E tests for 3-path dynamic PBS drill (`run_reth_dynamic_pbs_drill`).
+
+Covers:
+1. CLI argument parsing & `main()` wiring for `--execute-inventory-onchain` (default `False`).
+2. `validate_dynamic_drill_params` strict bool, warm dust sentinel (`inventory_reth_wei >=
+   probe_size_reth_wei + 1`), max-minipool cap, and Wave 36 default-off backward compatibility.
+3. Non-DEX `rETH` donor selection & impersonation funding (fail-closed DEX pool exclusion,
+   exact post-transfer balance check, DEX contamination detection, cleanup on revert).
+4. `OasisInventoryBurnExecutor` artifact validation & operator/minipool allowlist configuration.
+5. `execute_and_verify_inventory_burn_on_w3` 0-wei residual verification across all 4 deltas
+   (`executor_eth`, `executor_reth`, `coinbase`, `operator`), warm dust sentinel violation,
+   canonical `TokensBurned` validation, revert handling, and base-fee mismatch detection.
+6. Full 3-path on-chain execution (`atomic_wsteth_two_hop` + `atomic_ekubo` + `inventory`) via
+   mocked loopback `Web3` (no Anvil required), proving Wave 36 default-off schema parity, Wave 38
+   summary/scenario/deployed_contracts schema, raw-tx redaction, EIP-2930 access-list fallback,
+   and fail-closed tamper rejection.
+7. Real offline local Osaka Anvil E2E executing all 3 compiled Solidity paths when `anvil` and
+   compiled Foundry artifacts are present.
+"""
+
+import copy
+import json
+import shutil
+import socket
+import subprocess
+import time
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+from eth_abi.abi import decode as abi_decode
+from eth_abi.abi import encode as abi_encode
+from eth_account import Account
+from eth_account.typed_transactions import TypedTransaction
+from eth_hash.auto import keccak
+from hexbytes import HexBytes
+from web3 import Web3
+from web3.types import RPCEndpoint
+
+from oasis_agent.fastpath.pbs_bundle import (
+    DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS,
+    DEFAULT_MAX_BRIBE_WEI,
+    DEFAULT_PBS_BUILDER_CATALOG,
+    DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+    DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+    ETHEREUM_MAINNET_CHAIN_ID,
+    PbsBundleEnvelope,
+    PbsBundlePolicy,
+)
+from oasis_agent.fastpath.reth_wsteth_hop import (
+    ERC20_TRANSFER_TOPIC0,
+)
+from oasis_agent.models.common import canonical_json, normalize_address, sha256_hex
+from scripts.run_pbs_bundle_fork_drill import (
+    EKUBO_CORE_ADDRESS,
+    EKUBO_ETH_RETH_POOL_ID,
+    EKUBO_ETH_WSTETH_POOL_ID,
+    ROCKET_TOKEN_RETH_ADDRESS,
+    TOKENS_BURNED_TOPIC0,
+    UNIV3_100_POOL_ADDRESS,
+    UNIV4_POOL_MANAGER_ADDRESS,
+    UNIV4_SWAP_TOPIC0,
+    UNIV4_WSTETH_RETH_POOL_ID,
+    WSTETH_ADDRESS,
+    _assert_no_floats,
+    _sign_eip1559_tx,
+)
+from scripts.run_reth_dynamic_pbs_drill import (
+    DRILL_SCHEMA,
+    NON_DEX_RETH_DONOR_CANDIDATES,
+    build_arg_parser,
+    deploy_and_configure_inventory_executor,
+    encode_inventory_burn_exact_calldata,
+    execute_and_verify_inventory_burn_on_w3,
+    fund_inventory_executor_reth_from_non_dex_donor,
+    main,
+    run_dynamic_pbs_drill_on_w3,
+    select_non_dex_reth_donor,
+    validate_dynamic_drill_params,
+)
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_PROBE_SIZE_WEI = 100_000_000_000_000_000
+_EXCHANGE_RATE_WAD = 1_178_000_000_000_000_000
+_ETH_REDEEMED_WEI = (_PROBE_SIZE_WEI * _EXCHANGE_RATE_WAD) // 10**18
+_BRIBE_WEI = 100_000_000_000_000
+_INVENTORY_RETH_WEI = 200_000_000_000_000_000
+_TIMESTAMP_S = 1_766_500_000
+
+_ATOMIC_EKUBO_SELECTOR = keccak(
+    b"executeAtomicBurnEkubo((uint64,bytes32,uint96,int128,uint32,uint256,uint256,uint256,address[]))"
+)[:4]
+_ATOMIC_TWOHOP_SELECTOR = keccak(
+    b"executeAtomicBurnWstethTwoHop((uint64,bytes32,uint96,uint32,(address,address,uint24,int24,address),uint128,uint160,uint256,uint256,uint256,uint256,address[]))"
+)[:4]
+_INVENTORY_EXACT_SELECTOR = keccak(
+    b"executeInventoryBurnExact((uint64,uint256,uint256,uint256,uint256,address[]))"
+)[:4]
+
+
+def _minimal_atomic_abi() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "constructor",
+            "inputs": [
+                {"name": "rethToken_", "type": "address"},
+                {"name": "ekuboCore_", "type": "address"},
+                {"name": "univ4PoolManager_", "type": "address"},
+                {"name": "owner_", "type": "address"},
+                {"name": "guardian_", "type": "address"},
+                {"name": "treasury_", "type": "address"},
+                {"name": "revenueSink_", "type": "address"},
+            ],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "setOperator",
+            "inputs": [
+                {"name": "operator", "type": "address"},
+                {"name": "allowed", "type": "bool"},
+            ],
+            "outputs": [],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "setApprovedMinipool",
+            "inputs": [
+                {"name": "minipool", "type": "address"},
+                {"name": "allowed", "type": "bool"},
+            ],
+            "outputs": [],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "setApprovedEkuboTwoHopPool",
+            "inputs": [
+                {"name": "token1", "type": "address"},
+                {"name": "poolConfig", "type": "bytes32"},
+                {"name": "allowed", "type": "bool"},
+            ],
+            "outputs": [],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "setApprovedUniV4Pool",
+            "inputs": [
+                {
+                    "name": "key",
+                    "type": "tuple",
+                    "components": [
+                        {"name": "currency0", "type": "address"},
+                        {"name": "currency1", "type": "address"},
+                        {"name": "fee", "type": "uint24"},
+                        {"name": "tickSpacing", "type": "int24"},
+                        {"name": "hooks", "type": "address"},
+                    ],
+                },
+                {"name": "allowed", "type": "bool"},
+            ],
+            "outputs": [],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "maxBribeWei",
+            "inputs": [],
+            "outputs": [{"name": "", "type": "uint256"}],
+            "stateMutability": "view",
+        },
+        {
+            "type": "function",
+            "name": "setMaxBribeWei",
+            "inputs": [{"name": "newMaxBribeWei", "type": "uint256"}],
+            "outputs": [],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "executeAtomicBurnEkubo",
+            "inputs": [
+                {
+                    "name": "params",
+                    "type": "tuple",
+                    "components": [
+                        {"name": "deadline", "type": "uint64"},
+                        {"name": "poolConfig", "type": "bytes32"},
+                        {"name": "sqrtRatioLimit", "type": "uint96"},
+                        {"name": "swapAmount", "type": "int128"},
+                        {"name": "skipAhead", "type": "uint32"},
+                        {"name": "minRethOut", "type": "uint256"},
+                        {"name": "bribeWei", "type": "uint256"},
+                        {"name": "minNetEthAfterBribe", "type": "uint256"},
+                        {"name": "minipools", "type": "address[]"},
+                    ],
+                }
+            ],
+            "outputs": [
+                {"name": "rethBurned", "type": "uint256"},
+                {"name": "ethOwed", "type": "uint256"},
+                {"name": "ethRedeemed", "type": "uint256"},
+                {"name": "netEth", "type": "uint256"},
+            ],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "executeAtomicBurnUniV4",
+            "inputs": [],
+            "outputs": [],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "locked_6416899205",
+            "inputs": [{"name": "id", "type": "uint256"}],
+            "outputs": [],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "unlockCallback",
+            "inputs": [{"name": "data", "type": "bytes"}],
+            "outputs": [{"name": "", "type": "bytes"}],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "executeAtomicBurnWstethTwoHop",
+            "inputs": [
+                {
+                    "name": "params",
+                    "type": "tuple",
+                    "components": [
+                        {"name": "deadline", "type": "uint64"},
+                        {"name": "ekuboPoolConfig", "type": "bytes32"},
+                        {"name": "ekuboSqrtRatioLimit", "type": "uint96"},
+                        {"name": "ekuboSkipAhead", "type": "uint32"},
+                        {
+                            "name": "uniV4PoolKey",
+                            "type": "tuple",
+                            "components": [
+                                {"name": "currency0", "type": "address"},
+                                {"name": "currency1", "type": "address"},
+                                {"name": "fee", "type": "uint24"},
+                                {"name": "tickSpacing", "type": "int24"},
+                                {"name": "hooks", "type": "address"},
+                            ],
+                        },
+                        {"name": "rethOut", "type": "uint128"},
+                        {"name": "univ4SqrtPriceLimitX96", "type": "uint160"},
+                        {"name": "maxEthOwed", "type": "uint256"},
+                        {"name": "minRethOut", "type": "uint256"},
+                        {"name": "bribeWei", "type": "uint256"},
+                        {"name": "minNetEthAfterBribe", "type": "uint256"},
+                        {"name": "minipools", "type": "address[]"},
+                    ],
+                }
+            ],
+            "outputs": [
+                {"name": "rethBurned", "type": "uint256"},
+                {"name": "ethOwed", "type": "uint256"},
+                {"name": "ethRedeemed", "type": "uint256"},
+                {"name": "netEth", "type": "uint256"},
+            ],
+            "stateMutability": "nonpayable",
+        },
+    ]
+
+
+def _minimal_inventory_abi() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "constructor",
+            "inputs": [
+                {"name": "rethToken_", "type": "address"},
+                {"name": "owner_", "type": "address"},
+                {"name": "guardian_", "type": "address"},
+                {"name": "treasury_", "type": "address"},
+                {"name": "revenueSink_", "type": "address"},
+            ],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "setOperator",
+            "inputs": [
+                {"name": "operator", "type": "address"},
+                {"name": "allowed", "type": "bool"},
+            ],
+            "outputs": [],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "setApprovedMinipool",
+            "inputs": [
+                {"name": "minipool", "type": "address"},
+                {"name": "allowed", "type": "bool"},
+            ],
+            "outputs": [],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "setEnforceMinipoolAllowlist",
+            "inputs": [{"name": "enforced", "type": "bool"}],
+            "outputs": [],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "enforceMinipoolAllowlist",
+            "inputs": [],
+            "outputs": [{"name": "", "type": "bool"}],
+            "stateMutability": "view",
+        },
+        {
+            "type": "function",
+            "name": "maxBribeWei",
+            "inputs": [],
+            "outputs": [{"name": "", "type": "uint256"}],
+            "stateMutability": "view",
+        },
+        {
+            "type": "function",
+            "name": "setMaxBribeWei",
+            "inputs": [{"name": "newMaxBribeWei", "type": "uint256"}],
+            "outputs": [],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "minDustSentinelWei",
+            "inputs": [],
+            "outputs": [{"name": "", "type": "uint256"}],
+            "stateMutability": "view",
+        },
+        {
+            "type": "function",
+            "name": "executeInventoryBurn",
+            "inputs": [],
+            "outputs": [],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "executeInventoryBurnExact",
+            "inputs": [
+                {
+                    "name": "params",
+                    "type": "tuple",
+                    "components": [
+                        {"name": "deadline", "type": "uint64"},
+                        {"name": "rethBurnAmount", "type": "uint256"},
+                        {"name": "minEthOut", "type": "uint256"},
+                        {"name": "bribeWei", "type": "uint256"},
+                        {"name": "minNetEthAfterBribe", "type": "uint256"},
+                        {"name": "minipools", "type": "address[]"},
+                    ],
+                }
+            ],
+            "outputs": [{"name": "ethReceived", "type": "uint256"}],
+            "stateMutability": "nonpayable",
+        },
+    ]
+
+
+def _write_fake_artifacts(
+    root: Path,
+    *,
+    include_inventory: bool = True,
+    inventory_bytecode: str = "0x6080604052",
+) -> None:
+    atomic_path = root / "OasisAtomicRethBurnExecutor.sol" / "OasisAtomicRethBurnExecutor.json"
+    atomic_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_path.write_text(
+        json.dumps(
+            {
+                "abi": _minimal_atomic_abi(),
+                "bytecode": {"object": "0x6080604052aa"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    if include_inventory:
+        inv_path = root / "OasisInventoryBurnExecutor.sol" / "OasisInventoryBurnExecutor.json"
+        inv_path.parent.mkdir(parents=True, exist_ok=True)
+        inv_path.write_text(
+            json.dumps(
+                {
+                    "abi": _minimal_inventory_abi(),
+                    "bytecode": {"object": inventory_bytecode},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+
+def _pad32_addr(addr: str) -> bytes:
+    return b"\x00" * 12 + bytes.fromhex(normalize_address(addr)[2:])
+
+
+def _make_tokens_burned_log(
+    *,
+    reth_addr: str,
+    burner_addr: str,
+    reth_amount_wei: int,
+    eth_amount_wei: int,
+    timestamp_s: int = _TIMESTAMP_S,
+) -> dict[str, Any]:
+    return {
+        "address": Web3.to_checksum_address(normalize_address(reth_addr)),
+        "topics": [
+            bytes.fromhex(TOKENS_BURNED_TOPIC0[2:]),
+            _pad32_addr(burner_addr),
+        ],
+        "data": abi_encode(
+            ["uint256", "uint256", "uint256"],
+            [reth_amount_wei, eth_amount_wei, timestamp_s],
+        ),
+    }
+
+
+def _make_ekubo_log(
+    *,
+    ekubo_addr: str,
+    sender_addr: str,
+    pool_id_hex: str,
+    delta0: int,
+    delta1: int,
+) -> dict[str, Any]:
+    data = (
+        bytes.fromhex(normalize_address(sender_addr)[2:])
+        + bytes.fromhex(pool_id_hex.removeprefix("0x"))
+        + int(delta0).to_bytes(16, "big", signed=True)
+        + int(delta1).to_bytes(16, "big", signed=True)
+    )
+    return {
+        "address": Web3.to_checksum_address(normalize_address(ekubo_addr)),
+        "topics": [],
+        "data": data,
+    }
+
+
+def _make_erc20_transfer_log(
+    *,
+    token_addr: str,
+    from_addr: str,
+    to_addr: str,
+    amount_wei: int,
+) -> dict[str, Any]:
+    return {
+        "address": Web3.to_checksum_address(normalize_address(token_addr)),
+        "topics": [
+            bytes.fromhex(ERC20_TRANSFER_TOPIC0[2:]),
+            _pad32_addr(from_addr),
+            _pad32_addr(to_addr),
+        ],
+        "data": abi_encode(["uint256"], [amount_wei]),
+    }
+
+
+def _make_univ4_swap_log(
+    *,
+    univ4_addr: str,
+    pool_id_hex: str,
+    sender_addr: str,
+    amount0: int,
+    amount1: int,
+) -> dict[str, Any]:
+    return {
+        "address": Web3.to_checksum_address(normalize_address(univ4_addr)),
+        "topics": [
+            bytes.fromhex(UNIV4_SWAP_TOPIC0[2:]),
+            bytes.fromhex(pool_id_hex.removeprefix("0x")),
+            _pad32_addr(sender_addr),
+        ],
+        "data": abi_encode(
+            ["int128", "int128", "uint160", "uint128", "int24", "uint24"],
+            [amount0, amount1, 79_228_162_514_264_337_593_543_950_336, 10**18, 0, 100],
+        ),
+    }
+
+
+class _MockThreePathWeb3:
+    """Deterministic loopback fake ``Web3`` supporting all 3 on-chain paths & fault injection."""
+
+    def __init__(
+        self,
+        *,
+        direct_eth_in_wei: int = 116_020_000_000_000_000,
+        twohop_eth_in_wei: int = 116_011_000_000_000_000,
+        twohop_wsteth_wei: int = 95_090_983_606_557_377,
+        exchange_rate_wad: int = _EXCHANGE_RATE_WAD,
+        donor_address: str = NON_DEX_RETH_DONOR_CANDIDATES[0],
+        donor_reth_balance_wei: int = 10 * 10**18,
+        inv_gas_used: int = 108_420,
+        ekubo_gas_used: int = 198_123,
+        twohop_gas_used: int = 271_555,
+        access_list_supported: bool = True,
+        inv_access_list_supported: bool = True,
+        inv_min_dust_sentinel_wei: int = 1,
+        # Optional fault injection knobs for negative tests.
+        inv_status: int = 1,
+        inv_executor_eth_tamper_wei: int = 0,
+        inv_executor_reth_tamper_wei: int = 0,
+        inv_coinbase_tamper_wei: int = 0,
+        inv_operator_tamper_wei: int = 0,
+        inv_emit_tokens_burned: bool = True,
+        inv_tokens_burned_burner_override: str | None = None,
+        inv_tokens_burned_reth_override: int | None = None,
+        inv_tokens_burned_eth_override: int | None = None,
+        inv_block_base_fee_override: int | None = None,
+        contaminate_dex_on_fund: bool = False,
+    ) -> None:
+        self._encoder_w3 = Web3()
+        self.direct_eth_in_wei = direct_eth_in_wei
+        self.twohop_eth_in_wei = twohop_eth_in_wei
+        self.twohop_wsteth_wei = twohop_wsteth_wei
+        self.exchange_rate_wad = exchange_rate_wad
+        self.inv_gas_used = inv_gas_used
+        self.ekubo_gas_used = ekubo_gas_used
+        self.twohop_gas_used = twohop_gas_used
+        self.access_list_supported = access_list_supported
+        self.inv_access_list_supported = inv_access_list_supported
+        self.inv_min_dust_sentinel_wei = inv_min_dust_sentinel_wei
+        self.inv_status = inv_status
+        self.inv_executor_eth_tamper_wei = inv_executor_eth_tamper_wei
+        self.inv_executor_reth_tamper_wei = inv_executor_reth_tamper_wei
+        self.inv_coinbase_tamper_wei = inv_coinbase_tamper_wei
+        self.inv_operator_tamper_wei = inv_operator_tamper_wei
+        self.inv_emit_tokens_burned = inv_emit_tokens_burned
+        self.inv_tokens_burned_burner_override = inv_tokens_burned_burner_override
+        self.inv_tokens_burned_reth_override = inv_tokens_burned_reth_override
+        self.inv_tokens_burned_eth_override = inv_tokens_burned_eth_override
+        self.inv_block_base_fee_override = inv_block_base_fee_override
+        self.contaminate_dex_on_fund = contaminate_dex_on_fund
+
+        self.eth_balances: dict[str, int] = {
+            normalize_address(ROCKET_TOKEN_RETH_ADDRESS): 10 * 10**18,
+        }
+        self.reth_balances: dict[str, int] = {
+            normalize_address(donor_address): donor_reth_balance_wei,
+            normalize_address(EKUBO_CORE_ADDRESS): 50 * 10**18,
+            normalize_address(UNIV4_POOL_MANAGER_ADDRESS): 50 * 10**18,
+        }
+        self.wsteth_balances: dict[str, int] = {}
+        self.nonces: dict[str, int] = {}
+        self.coinbase_addr: str = normalize_address("0x000000000000000000000000000000000000cafe")
+        self.impersonated: set[str] = set()
+        self.impersonation_history: list[tuple[str, str]] = []
+        self.next_base_fee_wei: int = 100_000_000
+        self.block_number: int = 26_715_160
+        self.blocks: dict[int, dict[str, Any]] = {
+            self.block_number: {
+                "number": self.block_number,
+                "hash": keccak(b"mock-fork-block-26715160"),
+                "timestamp": _TIMESTAMP_S,
+                "baseFeePerGas": 100_000_000,
+            }
+        }
+        self.snapshots: dict[str, dict[str, Any]] = {}
+        self._snap_seq: int = 0
+        self._tx_seq: int = 0
+        self.receipts: dict[bytes, dict[str, Any]] = {}
+        self.sent_raw_txs: list[str] = []
+        self.deployed_atomic_addr: str | None = None
+        self.deployed_inventory_addr: str | None = None
+        self.inv_allowlist_enforced: bool = True
+        self.inv_approved_minipools: set[str] = set()
+        self.inv_operators: set[str] = set()
+        self.inv_max_bribe_wei: int = DEFAULT_MAX_BRIBE_WEI
+        self.atomic_max_bribe_wei: int = DEFAULT_MAX_BRIBE_WEI
+        self.inv_setup_calls: list[str] = []
+
+        self.provider = _MockProvider(self)
+        self.eth = _MockEth(self)
+
+    def _next_tx_hash(self) -> bytes:
+        self._tx_seq += 1
+        return keccak(f"mock-tx-{self._tx_seq}".encode())
+
+    def _snapshot_state(self) -> str:
+        self._snap_seq += 1
+        snap_id = hex(self._snap_seq)
+        self.snapshots[snap_id] = {
+            "eth_balances": dict(self.eth_balances),
+            "reth_balances": dict(self.reth_balances),
+            "wsteth_balances": dict(self.wsteth_balances),
+            "nonces": dict(self.nonces),
+            "coinbase_addr": self.coinbase_addr,
+            "next_base_fee_wei": self.next_base_fee_wei,
+            "block_number": self.block_number,
+            "blocks": copy.deepcopy(self.blocks),
+        }
+        return snap_id
+
+    def _revert_state(self, snap_id: str) -> bool:
+        snap = self.snapshots.get(snap_id)
+        if snap is None:
+            return False
+        self.eth_balances = dict(snap["eth_balances"])
+        self.reth_balances = dict(snap["reth_balances"])
+        self.wsteth_balances = dict(snap["wsteth_balances"])
+        self.nonces = dict(snap["nonces"])
+        self.coinbase_addr = str(snap["coinbase_addr"])
+        self.next_base_fee_wei = int(snap["next_base_fee_wei"])
+        self.block_number = int(snap["block_number"])
+        self.blocks = copy.deepcopy(snap["blocks"])
+        return True
+
+    def _mine_block(self, base_fee_wei: int) -> int:
+        self.block_number += 1
+        self.blocks[self.block_number] = {
+            "number": self.block_number,
+            "hash": keccak(f"mock-block-{self.block_number}".encode()),
+            "timestamp": _TIMESTAMP_S + (self.block_number - 26_715_160) * 12,
+            "baseFeePerGas": base_fee_wei,
+        }
+        return self.block_number
+
+
+class _MockProvider:
+    def __init__(self, host: _MockThreePathWeb3) -> None:
+        self._host = host
+        self.endpoint_uri = "http://127.0.0.1:8545"
+
+    def make_request(self, method: RPCEndpoint, params: Sequence[Any]) -> dict[str, Any]:
+        m = str(method)
+        if m == "anvil_setBalance":
+            addr = normalize_address(str(params[0]))
+            self._host.eth_balances[addr] = int(str(params[1]), 16)
+            return {"jsonrpc": "2.0", "id": 1, "result": None}
+        if m == "anvil_setCoinbase":
+            self._host.coinbase_addr = normalize_address(str(params[0]))
+            return {"jsonrpc": "2.0", "id": 1, "result": None}
+        if m == "anvil_impersonateAccount":
+            addr = normalize_address(str(params[0]))
+            self._host.impersonated.add(addr)
+            self._host.impersonation_history.append(("start", addr))
+            return {"jsonrpc": "2.0", "id": 1, "result": None}
+        if m == "anvil_stopImpersonatingAccount":
+            addr = normalize_address(str(params[0]))
+            self._host.impersonated.discard(addr)
+            self._host.impersonation_history.append(("stop", addr))
+            return {"jsonrpc": "2.0", "id": 1, "result": None}
+        if m == "anvil_setNextBlockBaseFeePerGas":
+            self._host.next_base_fee_wei = int(str(params[0]), 16)
+            return {"jsonrpc": "2.0", "id": 1, "result": None}
+        if m == "evm_snapshot":
+            return {"jsonrpc": "2.0", "id": 1, "result": self._host._snapshot_state()}
+        if m == "evm_revert":
+            return {"jsonrpc": "2.0", "id": 1, "result": self._host._revert_state(str(params[0]))}
+        if m == "eth_createAccessList":
+            tx_to = normalize_address(str(params[0].get("to", ""))) if params else ""
+            is_inv_target = (
+                self._host.deployed_inventory_addr is not None
+                and tx_to == self._host.deployed_inventory_addr
+            )
+            if not self._host.access_list_supported or (
+                is_inv_target and not self._host.inv_access_list_supported
+            ):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": {"code": -32601, "message": "method eth_createAccessList not found"},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "accessList": [
+                        {
+                            "address": Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS),
+                            "storageKeys": ["0x" + "00" * 31 + "01"],
+                        }
+                    ],
+                    "gasUsed": hex(105_000),
+                },
+            }
+        if m == "eth_call":
+            tx_obj = params[0]
+            data_hex = str(tx_obj["data"])
+            raw = bytes.fromhex(data_hex.removeprefix("0x"))
+            sel = raw[:4]
+            eth_redeemed = (_PROBE_SIZE_WEI * self._host.exchange_rate_wad) // 10**18
+            if sel == _ATOMIC_EKUBO_SELECTOR:
+                owed = self._host.direct_eth_in_wei
+                encoded = abi_encode(
+                    ["uint256", "uint256", "uint256", "uint256"],
+                    [_PROBE_SIZE_WEI, owed, eth_redeemed, max(0, eth_redeemed - owed)],
+                )
+                return {"jsonrpc": "2.0", "id": 1, "result": "0x" + encoded.hex()}
+            if sel == _ATOMIC_TWOHOP_SELECTOR:
+                owed = self._host.twohop_eth_in_wei
+                encoded = abi_encode(
+                    ["uint256", "uint256", "uint256", "uint256"],
+                    [_PROBE_SIZE_WEI, owed, eth_redeemed, max(0, eth_redeemed - owed)],
+                )
+                return {"jsonrpc": "2.0", "id": 1, "result": "0x" + encoded.hex()}
+            return {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {"code": -32000, "message": f"unexpected eth_call selector {sel.hex()}"},
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": -32601, "message": f"unsupported RPC method: {m}"},
+        }
+
+
+class _MockFunctionCall:
+    def __init__(
+        self,
+        host: _MockThreePathWeb3,
+        *,
+        contract_addr: str | None,
+        abi: list[dict[str, Any]],
+        bytecode: str | None,
+        fn_name: str,
+        args: tuple[Any, ...],
+    ) -> None:
+        self._host = host
+        self._contract_addr = contract_addr
+        self._abi = abi
+        self._bytecode = bytecode
+        self._fn_name = fn_name
+        self._args = args
+
+    def _real_fn(self) -> Any:
+        c = self._host._encoder_w3.eth.contract(abi=self._abi, bytecode=self._bytecode)
+        if self._fn_name == "__constructor__":
+            return c.constructor(*self._args)
+        return getattr(c.functions, self._fn_name)(*self._args)
+
+    def _encode_transaction_data(self) -> str:
+        encoded = self._real_fn()._encode_transaction_data()
+        return ("0x" + encoded.hex()) if isinstance(encoded, bytes) else str(encoded)
+
+    def build_transaction(self, tx_params: dict[str, Any]) -> dict[str, Any]:
+        out = dict(tx_params)
+        if self._fn_name == "__constructor__":
+            real_tx = self._real_fn().build_transaction(
+                {
+                    "chainId": int(tx_params.get("chainId", ETHEREUM_MAINNET_CHAIN_ID)),
+                    "nonce": int(tx_params.get("nonce", 0)),
+                    "gas": int(tx_params.get("gas", 5_000_000)),
+                    "maxFeePerGas": int(tx_params.get("maxFeePerGas", 2_000_000_000)),
+                    "maxPriorityFeePerGas": int(tx_params.get("maxPriorityFeePerGas", 0)),
+                }
+            )
+            out["data"] = real_tx["data"]
+        else:
+            out["to"] = (
+                Web3.to_checksum_address(self._contract_addr)
+                if self._contract_addr is not None
+                else None
+            )
+            out["data"] = self._encode_transaction_data()
+        return out
+
+    def call(self) -> Any:
+        addr_norm = (
+            normalize_address(self._contract_addr) if self._contract_addr is not None else ""
+        )
+        if self._fn_name == "getExchangeRate":
+            return self._host.exchange_rate_wad
+        if self._fn_name == "getEthValue":
+            return (int(self._args[0]) * self._host.exchange_rate_wad) // 10**18
+        if self._fn_name == "getTotalCollateral":
+            return self._host.eth_balances.get(addr_norm, 0)
+        if self._fn_name == "balanceOf":
+            target = normalize_address(str(self._args[0]))
+            if addr_norm == normalize_address(ROCKET_TOKEN_RETH_ADDRESS):
+                return self._host.reth_balances.get(target, 0)
+            if addr_norm == normalize_address(WSTETH_ADDRESS):
+                return self._host.wsteth_balances.get(target, 0)
+            return 0
+        if self._fn_name == "maxBribeWei":
+            if addr_norm == self._host.deployed_inventory_addr:
+                return self._host.inv_max_bribe_wei
+            return self._host.atomic_max_bribe_wei
+        if self._fn_name == "enforceMinipoolAllowlist":
+            return self._host.inv_allowlist_enforced
+        if self._fn_name == "minDustSentinelWei":
+            return self._host.inv_min_dust_sentinel_wei
+        raise RuntimeError(f"unexpected mock call: {self._fn_name}")
+
+
+class _MockFunctionsNamespace:
+    def __init__(self, contract: _MockContract) -> None:
+        self._contract = contract
+
+    def __getattr__(self, name: str) -> Any:
+        def _builder(*args: Any) -> _MockFunctionCall:
+            return _MockFunctionCall(
+                self._contract._host,
+                contract_addr=self._contract.address,
+                abi=self._contract.abi,
+                bytecode=self._contract.bytecode,
+                fn_name=name,
+                args=args,
+            )
+
+        return _builder
+
+
+class _MockContract:
+    def __init__(
+        self,
+        host: _MockThreePathWeb3,
+        *,
+        address: str | None = None,
+        abi: list[dict[str, Any]],
+        bytecode: str | None = None,
+    ) -> None:
+        self._host = host
+        self.address = address
+        self.abi = abi
+        self.bytecode = bytecode
+        self.functions = _MockFunctionsNamespace(self)
+
+    def constructor(self, *args: Any) -> _MockFunctionCall:
+        return _MockFunctionCall(
+            self._host,
+            contract_addr=None,
+            abi=self.abi,
+            bytecode=self.bytecode,
+            fn_name="__constructor__",
+            args=args,
+        )
+
+
+class _MockEth:
+    def __init__(self, host: _MockThreePathWeb3) -> None:
+        self._host = host
+        self.chain_id = ETHEREUM_MAINNET_CHAIN_ID
+
+    def get_block(self, block_id: str | int) -> dict[str, Any]:
+        if block_id == "latest":
+            return self._host.blocks[self._host.block_number]
+        return self._host.blocks[int(block_id)]
+
+    def get_code(self, addr: str) -> bytes:
+        del addr
+        return b"\x60\x80\x60\x40\x52"
+
+    def get_balance(self, addr: str) -> int:
+        return self._host.eth_balances.get(normalize_address(addr), 0)
+
+    def get_transaction_count(self, addr: str) -> int:
+        return self._host.nonces.get(normalize_address(addr), 0)
+
+    def contract(
+        self,
+        *,
+        address: str | None = None,
+        abi: list[dict[str, Any]],
+        bytecode: str | None = None,
+    ) -> _MockContract:
+        return _MockContract(self._host, address=address, abi=abi, bytecode=bytecode)
+
+    def send_transaction(self, tx: dict[str, Any]) -> bytes:
+        sender = normalize_address(str(tx["from"]))
+        if sender not in self._host.impersonated:
+            raise RuntimeError(f"send_transaction from non-impersonated account {sender}")
+        to_norm = normalize_address(str(tx["to"]))
+        if to_norm != normalize_address(ROCKET_TOKEN_RETH_ADDRESS):
+            raise RuntimeError(f"unexpected impersonated tx target {to_norm}")
+        raw = bytes.fromhex(str(tx["data"]).removeprefix("0x"))
+        # ERC-20 transfer(address,uint256)
+        recipient, amount = abi_decode(["address", "uint256"], raw[4:])
+        recip_norm = normalize_address(str(recipient))
+        amt_i = int(amount)
+        bal = self._host.reth_balances.get(sender, 0)
+        tx_hash = self._host._next_tx_hash()
+        blk = self._host._mine_block(self._host.next_base_fee_wei)
+        self._host.nonces[sender] = self._host.nonces.get(sender, 0) + 1
+        if bal < amt_i:
+            self._host.receipts[tx_hash] = {
+                "transactionHash": tx_hash,
+                "blockNumber": blk,
+                "status": 0,
+                "gasUsed": 35_000,
+                "effectiveGasPrice": self._host.next_base_fee_wei,
+                "logs": [],
+            }
+            return tx_hash
+        self._host.reth_balances[sender] = bal - amt_i
+        self._host.reth_balances[recip_norm] = self._host.reth_balances.get(recip_norm, 0) + amt_i
+        if self._host.contaminate_dex_on_fund:
+            ek_norm = normalize_address(EKUBO_CORE_ADDRESS)
+            self._host.reth_balances[ek_norm] = self._host.reth_balances.get(ek_norm, 0) - 1
+        self._host.receipts[tx_hash] = {
+            "transactionHash": tx_hash,
+            "blockNumber": blk,
+            "status": 1,
+            "gasUsed": 52_000,
+            "effectiveGasPrice": self._host.next_base_fee_wei,
+            "logs": [],
+        }
+        return tx_hash
+
+    def send_raw_transaction(self, raw_bytes: bytes) -> bytes:
+        raw_hex = "0x" + bytes(raw_bytes).hex()
+        self._host.sent_raw_txs.append(raw_hex)
+        sender = normalize_address(Account.recover_transaction(raw_bytes))
+        typed_tx = TypedTransaction.from_bytes(HexBytes(raw_bytes))
+        tx_dict = typed_tx.as_dict()
+        raw_to = tx_dict.get("to")
+        to_norm = (
+            normalize_address("0x" + raw_to.hex())
+            if isinstance(raw_to, bytes) and len(raw_to) == 20
+            else (normalize_address(raw_to) if isinstance(raw_to, str) and raw_to else "")
+        )
+        raw_data = tx_dict.get("data", b"")
+        data_bytes = (
+            bytes(raw_data)
+            if isinstance(raw_data, bytes)
+            else bytes.fromhex(str(raw_data).removeprefix("0x"))
+        )
+        tx_hash = self._host._next_tx_hash()
+        self._host.nonces[sender] = self._host.nonces.get(sender, 0) + 1
+
+        # Contract deployment transaction
+        if not to_norm:
+            blk = self._host._mine_block(self._host.next_base_fee_wei)
+            if data_bytes.startswith(bytes.fromhex("6080604052aa")):
+                addr = normalize_address("0x000000000000000000000000000000000000a701")
+                self._host.deployed_atomic_addr = addr
+            else:
+                addr = normalize_address("0x0000000000000000000000000000000000001a02")
+                self._host.deployed_inventory_addr = addr
+            self._host.receipts[tx_hash] = {
+                "transactionHash": tx_hash,
+                "blockNumber": blk,
+                "status": 1,
+                "gasUsed": 1_200_000,
+                "effectiveGasPrice": self._host.next_base_fee_wei,
+                "contractAddress": Web3.to_checksum_address(addr),
+                "logs": [],
+            }
+            return tx_hash
+
+        sel = data_bytes[:4]
+
+        # Atomic two-hop execution
+        if to_norm == self._host.deployed_atomic_addr and sel == _ATOMIC_TWOHOP_SELECTOR:
+            base_fee = self._host.next_base_fee_wei
+            blk = self._host._mine_block(base_fee)
+            gas_used = self._host.twohop_gas_used
+            tx_fee = gas_used * base_fee
+            self._host.eth_balances[sender] = self._host.eth_balances.get(sender, 0) - tx_fee
+            eth_redeemed = (_PROBE_SIZE_WEI * self._host.exchange_rate_wad) // 10**18
+            gross = eth_redeemed - self._host.twohop_eth_in_wei
+            self._host.eth_balances[to_norm] = (
+                self._host.eth_balances.get(to_norm, 0) + gross - _BRIBE_WEI
+            )
+            self._host.eth_balances[self._host.coinbase_addr] = (
+                self._host.eth_balances.get(self._host.coinbase_addr, 0) + _BRIBE_WEI
+            )
+            logs = [
+                _make_ekubo_log(
+                    ekubo_addr=EKUBO_CORE_ADDRESS,
+                    sender_addr=to_norm,
+                    pool_id_hex=EKUBO_ETH_WSTETH_POOL_ID,
+                    delta0=self._host.twohop_eth_in_wei,
+                    delta1=-self._host.twohop_wsteth_wei,
+                ),
+                _make_erc20_transfer_log(
+                    token_addr=WSTETH_ADDRESS,
+                    from_addr=EKUBO_CORE_ADDRESS,
+                    to_addr=UNIV4_POOL_MANAGER_ADDRESS,
+                    amount_wei=self._host.twohop_wsteth_wei,
+                ),
+                _make_univ4_swap_log(
+                    univ4_addr=UNIV4_POOL_MANAGER_ADDRESS,
+                    pool_id_hex=UNIV4_WSTETH_RETH_POOL_ID,
+                    sender_addr=to_norm,
+                    amount0=-self._host.twohop_wsteth_wei,
+                    amount1=_PROBE_SIZE_WEI,
+                ),
+                _make_tokens_burned_log(
+                    reth_addr=ROCKET_TOKEN_RETH_ADDRESS,
+                    burner_addr=to_norm,
+                    reth_amount_wei=_PROBE_SIZE_WEI,
+                    eth_amount_wei=eth_redeemed,
+                ),
+            ]
+            self._host.receipts[tx_hash] = {
+                "transactionHash": tx_hash,
+                "blockNumber": blk,
+                "status": 1,
+                "gasUsed": gas_used,
+                "effectiveGasPrice": base_fee,
+                "logs": logs,
+            }
+            return tx_hash
+
+        # Atomic Ekubo execution
+        if to_norm == self._host.deployed_atomic_addr and sel == _ATOMIC_EKUBO_SELECTOR:
+            base_fee = self._host.next_base_fee_wei
+            blk = self._host._mine_block(base_fee)
+            gas_used = self._host.ekubo_gas_used
+            tx_fee = gas_used * base_fee
+            self._host.eth_balances[sender] = self._host.eth_balances.get(sender, 0) - tx_fee
+            eth_redeemed = (_PROBE_SIZE_WEI * self._host.exchange_rate_wad) // 10**18
+            gross = eth_redeemed - self._host.direct_eth_in_wei
+            self._host.eth_balances[to_norm] = (
+                self._host.eth_balances.get(to_norm, 0) + gross - _BRIBE_WEI
+            )
+            self._host.eth_balances[self._host.coinbase_addr] = (
+                self._host.eth_balances.get(self._host.coinbase_addr, 0) + _BRIBE_WEI
+            )
+            logs = [
+                _make_ekubo_log(
+                    ekubo_addr=EKUBO_CORE_ADDRESS,
+                    sender_addr=to_norm,
+                    pool_id_hex=EKUBO_ETH_RETH_POOL_ID,
+                    delta0=self._host.direct_eth_in_wei,
+                    delta1=-_PROBE_SIZE_WEI,
+                ),
+                _make_tokens_burned_log(
+                    reth_addr=ROCKET_TOKEN_RETH_ADDRESS,
+                    burner_addr=to_norm,
+                    reth_amount_wei=_PROBE_SIZE_WEI,
+                    eth_amount_wei=eth_redeemed,
+                ),
+            ]
+            self._host.receipts[tx_hash] = {
+                "transactionHash": tx_hash,
+                "blockNumber": blk,
+                "status": 1,
+                "gasUsed": gas_used,
+                "effectiveGasPrice": base_fee,
+                "logs": logs,
+            }
+            return tx_hash
+
+        # Inventory exact burn execution
+        if to_norm == self._host.deployed_inventory_addr and sel == _INVENTORY_EXACT_SELECTOR:
+            (decoded_tuple,) = abi_decode(
+                ["(uint64,uint256,uint256,uint256,uint256,address[])"],
+                data_bytes[4:],
+            )
+            _dl, burn_amt, _min_eth_out, bribe_amt, _min_net, _mps = decoded_tuple
+            burn_i = int(burn_amt)
+            bribe_i = int(bribe_amt)
+            base_fee = (
+                self._host.next_base_fee_wei
+                if self._host.inv_block_base_fee_override is None
+                else self._host.inv_block_base_fee_override
+            )
+            blk = self._host._mine_block(base_fee)
+            gas_used = self._host.inv_gas_used
+            eff_gas_price = self._host.next_base_fee_wei
+            tx_fee = gas_used * eff_gas_price
+            self._host.eth_balances[sender] = (
+                self._host.eth_balances.get(sender, 0) - tx_fee + self._host.inv_operator_tamper_wei
+            )
+            eth_redeemed = (burn_i * self._host.exchange_rate_wad) // 10**18
+            logs = []
+            if self._host.inv_status == 1:
+                self._host.reth_balances[to_norm] = (
+                    self._host.reth_balances.get(to_norm, 0)
+                    - burn_i
+                    + self._host.inv_executor_reth_tamper_wei
+                )
+                self._host.eth_balances[to_norm] = (
+                    self._host.eth_balances.get(to_norm, 0)
+                    + (eth_redeemed - bribe_i)
+                    + self._host.inv_executor_eth_tamper_wei
+                )
+                self._host.eth_balances[self._host.coinbase_addr] = (
+                    self._host.eth_balances.get(self._host.coinbase_addr, 0)
+                    + bribe_i
+                    + self._host.inv_coinbase_tamper_wei
+                )
+                if self._host.inv_emit_tokens_burned:
+                    logs.append(
+                        _make_tokens_burned_log(
+                            reth_addr=ROCKET_TOKEN_RETH_ADDRESS,
+                            burner_addr=self._host.inv_tokens_burned_burner_override or to_norm,
+                            reth_amount_wei=(
+                                burn_i
+                                if self._host.inv_tokens_burned_reth_override is None
+                                else self._host.inv_tokens_burned_reth_override
+                            ),
+                            eth_amount_wei=(
+                                eth_redeemed
+                                if self._host.inv_tokens_burned_eth_override is None
+                                else self._host.inv_tokens_burned_eth_override
+                            ),
+                        )
+                    )
+            self._host.receipts[tx_hash] = {
+                "transactionHash": tx_hash,
+                "blockNumber": blk,
+                "status": self._host.inv_status,
+                "gasUsed": gas_used,
+                "effectiveGasPrice": eff_gas_price,
+                "logs": logs,
+            }
+            return tx_hash
+
+        # Setup transactions on deployed atomic / inventory contracts
+        blk = self._host._mine_block(self._host.next_base_fee_wei)
+        if to_norm == self._host.deployed_inventory_addr:
+            if sel == keccak(b"setOperator(address,bool)")[:4]:
+                op_addr, allowed = abi_decode(["address", "bool"], data_bytes[4:])
+                self._host.inv_setup_calls.append(f"setOperator:{allowed}")
+                if allowed:
+                    self._host.inv_operators.add(normalize_address(str(op_addr)))
+            elif sel == keccak(b"setEnforceMinipoolAllowlist(bool)")[:4]:
+                (enforced,) = abi_decode(["bool"], data_bytes[4:])
+                self._host.inv_setup_calls.append(f"setEnforceMinipoolAllowlist:{enforced}")
+                self._host.inv_allowlist_enforced = bool(enforced)
+            elif sel == keccak(b"setApprovedMinipool(address,bool)")[:4]:
+                mp_addr, allowed = abi_decode(["address", "bool"], data_bytes[4:])
+                self._host.inv_setup_calls.append(f"setApprovedMinipool:{allowed}")
+                if allowed:
+                    self._host.inv_approved_minipools.add(normalize_address(str(mp_addr)))
+            elif sel == keccak(b"setMaxBribeWei(uint256)")[:4]:
+                (new_cap,) = abi_decode(["uint256"], data_bytes[4:])
+                self._host.inv_setup_calls.append(f"setMaxBribeWei:{int(new_cap)}")
+                self._host.inv_max_bribe_wei = int(new_cap)
+
+        self._host.receipts[tx_hash] = {
+            "transactionHash": tx_hash,
+            "blockNumber": blk,
+            "status": 1,
+            "gasUsed": 45_000,
+            "effectiveGasPrice": self._host.next_base_fee_wei,
+            "logs": [],
+        }
+        return tx_hash
+
+    def wait_for_transaction_receipt(self, tx_hash: bytes, timeout: int = 30) -> dict[str, Any]:
+        del timeout
+        return self._host.receipts[tx_hash]
+
+
+def _make_inventory_test_envelope(
+    *,
+    operator: Any,
+    target_cs: str,
+    state_block_number: int,
+    max_fee_wei: int,
+    bribe_wei: int = _BRIBE_WEI,
+) -> tuple[bytes, str, PbsBundleEnvelope]:
+    calldata = encode_inventory_burn_exact_calldata(
+        deadline=_TIMESTAMP_S + 600,
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        min_eth_out_wei=_ETH_REDEEMED_WEI,
+        bribe_wei=bribe_wei,
+        min_net_eth_after_bribe_wei=_ETH_REDEEMED_WEI - bribe_wei,
+        minipools=(),
+    )
+    raw_bytes, raw_hex = _sign_eip1559_tx(
+        operator,
+        chain_id=ETHEREUM_MAINNET_CHAIN_ID,
+        nonce=0,
+        to_address=target_cs,
+        data=calldata,
+        gas_limit=1_000_000,
+        max_fee_per_gas_wei=max_fee_wei,
+        max_priority_fee_per_gas_wei=0,
+    )
+    env = PbsBundleEnvelope(
+        chain_id=ETHEREUM_MAINNET_CHAIN_ID,
+        target_block=state_block_number + 1,
+        state_block_number=state_block_number,
+        min_timestamp=_TIMESTAMP_S,
+        max_timestamp=_TIMESTAMP_S + 24,
+        raw_txs=(raw_hex,),
+        reverting_tx_hashes=(),
+        expected_bribe_wei=bribe_wei,
+        expected_gross_wei=_ETH_REDEEMED_WEI,
+        max_fee_per_gas_wei=max_fee_wei,
+        max_priority_fee_per_gas_wei=0,
+        gas_limit=1_000_000,
+        builder_targets=tuple(ep.name for ep in DEFAULT_PBS_BUILDER_CATALOG),
+        shadow_only=True,
+        execution_eligible=False,
+        release_permitted=False,
+        executor_mode="inventory",
+    )
+    return raw_bytes, raw_hex, env
+
+
+# ---------------------------------------------------------------------------
+# 1. CLI arg parsing and parameter validation
+# ---------------------------------------------------------------------------
+
+
+def test_cli_execute_inventory_onchain_default_off_and_main_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parser = build_arg_parser()
+    out_file = tmp_path / "drill.json"
+
+    args_default = parser.parse_args(["--out", str(out_file)])
+    assert args_default.execute_inventory_onchain is False
+
+    args_enabled = parser.parse_args(["--execute-inventory-onchain", "--out", str(out_file)])
+    assert args_enabled.execute_inventory_onchain is True
+
+    captured: dict[str, Any] = {}
+
+    def _fake_runner(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {
+            "schema": DRILL_SCHEMA,
+            "all_scenarios_passed": True,
+            "all_invariants_passed": True,
+            "self_bid_collisions_admitted": 0,
+            "summary": {
+                "selected_executor_modes": ["atomic_wsteth_two_hop", "atomic_ekubo", "inventory"]
+            },
+            "report_sha256": "0" * 64,
+        }
+
+    monkeypatch.setattr(
+        "scripts.run_reth_dynamic_pbs_drill.run_reth_dynamic_pbs_drill", _fake_runner
+    )
+    rc = main(["--execute-inventory-onchain", "--out", str(out_file)])
+    assert rc == 0
+    assert captured["execute_inventory_onchain"] is True
+
+
+def test_validate_dynamic_drill_params_inventory_sentinel_and_strict_bool() -> None:
+    base_kwargs: dict[str, Any] = {
+        "anvil_backend": "local",
+        "hardfork": "osaka",
+        "fork_url": "https://eth.drpc.org",
+        "fork_block": 26_715_160,
+        "fund_reth_collateral_wei": 200_000_000_000_000_000,
+        "probe_size_reth_wei": _PROBE_SIZE_WEI,
+        "bribe_wei": _BRIBE_WEI,
+        "inventory_reth_wei": _PROBE_SIZE_WEI,
+        "inventory_refill_cost_bps": 5,
+        "low_base_fee_wei": 10_000_000,
+        "normal_base_fee_wei": 100_000_000,
+        "high_base_fee_wei": 2_000_000_000,
+        "auto_bracket_crossover": True,
+    }
+
+    # Wave 36 default-off backward compatibility: inventory_reth_wei == probe_size is allowed.
+    ok_off = validate_dynamic_drill_params(**base_kwargs)
+    assert ok_off["execute_inventory_onchain"] is False
+
+    # Strict bool enforcement.
+    with pytest.raises(TypeError, match="execute_inventory_onchain must be a strict bool"):
+        validate_dynamic_drill_params(**base_kwargs, execute_inventory_onchain=1)  # type: ignore[arg-type]
+
+    # Fail-closed when execute_inventory_onchain=True and inventory_reth_wei <= probe_size.
+    for bad_inv in (0, _PROBE_SIZE_WEI - 1, _PROBE_SIZE_WEI):
+        with pytest.raises(ValueError, match="warm dust sentinel"):
+            validate_dynamic_drill_params(
+                **{**base_kwargs, "inventory_reth_wei": bad_inv},
+                execute_inventory_onchain=True,
+            )
+
+    # Exact minimum boundary: probe_size + 1 wei succeeds!
+    ok_min = validate_dynamic_drill_params(
+        **{**base_kwargs, "inventory_reth_wei": _PROBE_SIZE_WEI + 1},
+        execute_inventory_onchain=True,
+    )
+    assert ok_min["execute_inventory_onchain"] is True
+    assert ok_min["inventory_reth_wei"] == _PROBE_SIZE_WEI + 1
+
+    # > 8 minipools rejected fail-closed when execute_inventory_onchain=True.
+    too_many_mps = tuple(f"0x{i + 1:040x}" for i in range(9))
+    with pytest.raises(ValueError, match="at most 8 minipools"):
+        validate_dynamic_drill_params(
+            **{**base_kwargs, "inventory_reth_wei": _PROBE_SIZE_WEI + 1, "minipools": too_many_mps},
+            execute_inventory_onchain=True,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 2. Non-DEX donor selection, impersonation funding, and artifact/setup guards
+# ---------------------------------------------------------------------------
+
+
+def test_non_dex_reth_donor_selection_and_dex_exclusion() -> None:
+    mock_w3 = _MockThreePathWeb3(
+        donor_address=NON_DEX_RETH_DONOR_CANDIDATES[1],
+        donor_reth_balance_wei=5 * 10**18,
+    )
+    reth_contract = mock_w3.eth.contract(address=ROCKET_TOKEN_RETH_ADDRESS, abi=[])
+
+    # Skips empty first candidate and selects Morpho Blue (index 1).
+    selected = select_non_dex_reth_donor(reth_contract, amount_wei=_INVENTORY_RETH_WEI)
+    assert normalize_address(selected) == normalize_address(NON_DEX_RETH_DONOR_CANDIDATES[1])
+
+    # Fail-closed rejects EKUBO_CORE, UNIV4_POOL_MANAGER, UNIV3_100, and custom forbidden DEX.
+    for forbidden in (EKUBO_CORE_ADDRESS, UNIV4_POOL_MANAGER_ADDRESS, UNIV3_100_POOL_ADDRESS):
+        with pytest.raises(ValueError, match="forbidden DEX address"):
+            select_non_dex_reth_donor(
+                reth_contract,
+                amount_wei=_INVENTORY_RETH_WEI,
+                donor_candidates=(forbidden,),
+            )
+
+    custom_dex = "0x000000000000000000000000000000000000dEad"
+    with pytest.raises(ValueError, match="forbidden DEX address"):
+        select_non_dex_reth_donor(
+            reth_contract,
+            amount_wei=_INVENTORY_RETH_WEI,
+            donor_candidates=(custom_dex,),
+            forbidden_dex_addresses=(custom_dex,),
+        )
+
+    # Insufficient balance across all candidates fails closed.
+    with pytest.raises(RuntimeError, match="no non-DEX rETH donor"):
+        select_non_dex_reth_donor(reth_contract, amount_wei=100 * 10**18)
+
+
+def test_fund_inventory_executor_impersonation_and_contamination_guard() -> None:
+    inv_exec = Web3.to_checksum_address("0x0000000000000000000000000000000000001a02")
+    mock_w3 = _MockThreePathWeb3()
+    reth_contract = mock_w3.eth.contract(
+        address=ROCKET_TOKEN_RETH_ADDRESS,
+        abi=[
+            {
+                "type": "function",
+                "name": "transfer",
+                "stateMutability": "nonpayable",
+                "inputs": [
+                    {"name": "to", "type": "address"},
+                    {"name": "amount", "type": "uint256"},
+                ],
+                "outputs": [{"name": "", "type": "bool"}],
+            }
+        ],
+    )
+    donor = fund_inventory_executor_reth_from_non_dex_donor(
+        mock_w3,  # type: ignore[arg-type]
+        reth_contract=reth_contract,
+        inventory_executor_cs=inv_exec,
+        amount_wei=_INVENTORY_RETH_WEI,
+        forbidden_dex_addresses=(EKUBO_CORE_ADDRESS, UNIV4_POOL_MANAGER_ADDRESS),
+    )
+    assert normalize_address(donor) == normalize_address(NON_DEX_RETH_DONOR_CANDIDATES[0])
+    assert mock_w3.reth_balances[normalize_address(inv_exec)] == _INVENTORY_RETH_WEI
+    assert mock_w3.impersonated == set()
+    assert mock_w3.impersonation_history == [
+        ("start", normalize_address(donor)),
+        ("stop", normalize_address(donor)),
+    ]
+
+    # DEX balance contamination during funding MUST fail closed!
+    bad_w3 = _MockThreePathWeb3(contaminate_dex_on_fund=True)
+    bad_reth = bad_w3.eth.contract(address=ROCKET_TOKEN_RETH_ADDRESS, abi=reth_contract.abi)
+    with pytest.raises(RuntimeError, match=r"DEX pool .* contaminated"):
+        fund_inventory_executor_reth_from_non_dex_donor(
+            bad_w3,  # type: ignore[arg-type]
+            reth_contract=bad_reth,
+            inventory_executor_cs=inv_exec,
+            amount_wei=_INVENTORY_RETH_WEI,
+            forbidden_dex_addresses=(EKUBO_CORE_ADDRESS, UNIV4_POOL_MANAGER_ADDRESS),
+        )
+
+
+def test_deploy_and_configure_inventory_executor_artifact_and_minipool_modes(
+    tmp_path: Path,
+) -> None:
+    owner = Account.create()
+    operator = Account.create()
+    guardian = Account.create()
+    treasury = Account.create()
+    revenue_sink = Account.create()
+
+    # Missing artifact fails closed.
+    mock_w3 = _MockThreePathWeb3()
+    with pytest.raises(FileNotFoundError, match="Foundry artifact missing"):
+        deploy_and_configure_inventory_executor(
+            mock_w3,  # type: ignore[arg-type]
+            owner=owner,
+            operator_cs=operator.address,
+            guardian_cs=guardian.address,
+            treasury_cs=treasury.address,
+            revenue_sink_cs=revenue_sink.address,
+            reth_cs=Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS),
+            artifacts_dir=tmp_path,
+            checksum_minipools=(),
+            target_bribe_cap_wei=DEFAULT_MAX_BRIBE_WEI,
+        )
+
+    # Empty bytecode fails closed.
+    empty_dir = tmp_path / "empty_bc"
+    _write_fake_artifacts(empty_dir, include_inventory=True, inventory_bytecode="0x")
+    with pytest.raises(ValueError, match="bytecode is empty"):
+        deploy_and_configure_inventory_executor(
+            mock_w3,  # type: ignore[arg-type]
+            owner=owner,
+            operator_cs=operator.address,
+            guardian_cs=guardian.address,
+            treasury_cs=treasury.address,
+            revenue_sink_cs=revenue_sink.address,
+            reth_cs=Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS),
+            artifacts_dir=empty_dir,
+            checksum_minipools=(),
+            target_bribe_cap_wei=DEFAULT_MAX_BRIBE_WEI,
+        )
+
+    # Empty minipools -> disables allowlist enforcement (`setEnforceMinipoolAllowlist(False)`).
+    valid_dir = tmp_path / "valid"
+    _write_fake_artifacts(valid_dir, include_inventory=True)
+    contract_empty, sentinel_empty = deploy_and_configure_inventory_executor(
+        mock_w3,  # type: ignore[arg-type]
+        owner=owner,
+        operator_cs=operator.address,
+        guardian_cs=guardian.address,
+        treasury_cs=treasury.address,
+        revenue_sink_cs=revenue_sink.address,
+        reth_cs=Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS),
+        artifacts_dir=valid_dir,
+        checksum_minipools=(),
+        target_bribe_cap_wei=DEFAULT_MAX_BRIBE_WEI,
+    )
+    assert sentinel_empty == 1
+    assert normalize_address(contract_empty.address) == mock_w3.deployed_inventory_addr
+    assert mock_w3.inv_allowlist_enforced is False
+    assert "setEnforceMinipoolAllowlist:False" in mock_w3.inv_setup_calls
+
+    # Non-empty minipools -> keeps allowlist enforcement True and approves each minipool.
+    mock_w3_mps = _MockThreePathWeb3()
+    mp1 = Web3.to_checksum_address("0x3c1441be074932d187f6691bc196232d11b1f764")
+    _, sentinel_mps = deploy_and_configure_inventory_executor(
+        mock_w3_mps,  # type: ignore[arg-type]
+        owner=owner,
+        operator_cs=operator.address,
+        guardian_cs=guardian.address,
+        treasury_cs=treasury.address,
+        revenue_sink_cs=revenue_sink.address,
+        reth_cs=Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS),
+        artifacts_dir=valid_dir,
+        checksum_minipools=(mp1,),
+        target_bribe_cap_wei=DEFAULT_MAX_BRIBE_WEI,
+    )
+    assert sentinel_mps == 1
+    assert mock_w3_mps.inv_allowlist_enforced is True
+    assert normalize_address(mp1) in mock_w3_mps.inv_approved_minipools
+    assert "setEnforceMinipoolAllowlist:False" not in mock_w3_mps.inv_setup_calls
+
+
+# ---------------------------------------------------------------------------
+# 3. 0-wei residual failure detection, sentinel violation, and TokensBurned guards
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("fault_kwargs", "expected_bad_residual_key"),
+    [
+        ({"inv_executor_eth_tamper_wei": 1}, "executor_eth"),
+        ({"inv_executor_eth_tamper_wei": -1}, "executor_eth"),
+        ({"inv_executor_reth_tamper_wei": 1}, "executor_reth"),
+        ({"inv_coinbase_tamper_wei": 1}, "coinbase"),
+        ({"inv_operator_tamper_wei": -1}, "operator"),
+    ],
+)
+def test_execute_and_verify_inventory_burn_detects_every_1wei_residual(
+    fault_kwargs: dict[str, int],
+    expected_bad_residual_key: str,
+) -> None:
+    operator = Account.create()
+    mock_w3 = _MockThreePathWeb3(**fault_kwargs)
+    inv_exec = Web3.to_checksum_address("0x0000000000000000000000000000000000001a02")
+    mock_w3.deployed_inventory_addr = normalize_address(inv_exec)
+    mock_w3.eth_balances[normalize_address(operator.address)] = 10 * 10**18
+    mock_w3.reth_balances[normalize_address(inv_exec)] = _INVENTORY_RETH_WEI
+
+    scen_base_fee = 2_000_000_000
+    max_fee = (scen_base_fee * 11_250) // 10_000
+    raw_bytes, _raw_hex, env = _make_inventory_test_envelope(
+        operator=operator,
+        target_cs=inv_exec,
+        state_block_number=mock_w3.block_number,
+        max_fee_wei=max_fee,
+    )
+    reth_contract = mock_w3.eth.contract(address=ROCKET_TOKEN_RETH_ADDRESS, abi=[])
+    policy = PbsBundlePolicy(
+        max_bribe_wei=DEFAULT_MAX_BRIBE_WEI,
+        max_bribe_share_of_gross_bps=DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS,
+    )
+
+    exec_dict, _verdict_dict, ok = execute_and_verify_inventory_burn_on_w3(
+        mock_w3,  # type: ignore[arg-type]
+        reth_contract=reth_contract,
+        reth_cs=Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS),
+        inventory_executor_cs=inv_exec,
+        operator_cs=Web3.to_checksum_address(operator.address),
+        coinbase_cs=Web3.to_checksum_address(mock_w3.coinbase_addr),
+        raw_tx_bytes=raw_bytes,
+        built_envelope=env,
+        policy=policy,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        min_eth_out_wei=_ETH_REDEEMED_WEI,
+        bribe_wei=_BRIBE_WEI,
+        min_dust_sentinel_wei=1,
+        scen_base_fee_wei=scen_base_fee,
+        access_list_used=[],
+    )
+    assert ok is False
+    assert exec_dict["zero_wei_residuals"] is False
+    assert exec_dict["residuals_wei"][expected_bad_residual_key] != 0
+
+
+def test_execute_and_verify_inventory_burn_rejects_sentinel_violation_and_bad_logs() -> None:
+    operator = Account.create()
+    inv_exec = Web3.to_checksum_address("0x0000000000000000000000000000000000001a02")
+    scen_base_fee = 2_000_000_000
+    max_fee = (scen_base_fee * 11_250) // 10_000
+    policy = PbsBundlePolicy(
+        max_bribe_wei=DEFAULT_MAX_BRIBE_WEI,
+        max_bribe_share_of_gross_bps=DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS,
+    )
+
+    def _run_case(mock_w3: _MockThreePathWeb3, start_reth: int) -> tuple[dict[str, Any], bool]:
+        mock_w3.deployed_inventory_addr = normalize_address(inv_exec)
+        mock_w3.eth_balances[normalize_address(operator.address)] = 10 * 10**18
+        mock_w3.reth_balances[normalize_address(inv_exec)] = start_reth
+        raw_bytes, _raw_hex, env = _make_inventory_test_envelope(
+            operator=operator,
+            target_cs=inv_exec,
+            state_block_number=mock_w3.block_number,
+            max_fee_wei=max_fee,
+        )
+        reth_contract = mock_w3.eth.contract(address=ROCKET_TOKEN_RETH_ADDRESS, abi=[])
+        exec_dict, _verdict, ok = execute_and_verify_inventory_burn_on_w3(
+            mock_w3,  # type: ignore[arg-type]
+            reth_contract=reth_contract,
+            reth_cs=Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS),
+            inventory_executor_cs=inv_exec,
+            operator_cs=Web3.to_checksum_address(operator.address),
+            coinbase_cs=Web3.to_checksum_address(mock_w3.coinbase_addr),
+            raw_tx_bytes=raw_bytes,
+            built_envelope=env,
+            policy=policy,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            min_eth_out_wei=_ETH_REDEEMED_WEI,
+            bribe_wei=_BRIBE_WEI,
+            min_dust_sentinel_wei=1,
+            scen_base_fee_wei=scen_base_fee,
+            access_list_used=[],
+        )
+        return exec_dict, ok
+
+    # 1. Warm dust sentinel violation: starting with exact probe_size leaves 0 wei (< 1 wei).
+    exec_sentinel, ok_sentinel = _run_case(_MockThreePathWeb3(), start_reth=_PROBE_SIZE_WEI)
+    assert ok_sentinel is False
+    assert exec_sentinel["remaining_reth_balance_wei"] == 0
+    assert exec_sentinel["dust_sentinel_preserved"] is False
+    assert exec_sentinel["zero_wei_residuals"] is False
+
+    # 2. Missing TokensBurned event.
+    exec_nolog, ok_nolog = _run_case(
+        _MockThreePathWeb3(inv_emit_tokens_burned=False),
+        start_reth=_INVENTORY_RETH_WEI,
+    )
+    assert ok_nolog is False
+    assert exec_nolog["tokens_burned_event_verified"] is False
+
+    # 3. Wrong burner address in TokensBurned event.
+    exec_burner, ok_burner = _run_case(
+        _MockThreePathWeb3(
+            inv_tokens_burned_burner_override="0x000000000000000000000000000000000000bEEF"
+        ),
+        start_reth=_INVENTORY_RETH_WEI,
+    )
+    assert ok_burner is False
+    assert exec_burner["tokens_burned_event_verified"] is False
+
+    # 4. Short ethAmount in TokensBurned (< min_eth_out).
+    exec_short_eth, ok_short_eth = _run_case(
+        _MockThreePathWeb3(inv_tokens_burned_eth_override=_ETH_REDEEMED_WEI - 1),
+        start_reth=_INVENTORY_RETH_WEI,
+    )
+    assert ok_short_eth is False
+    assert exec_short_eth["tokens_burned_event_verified"] is False
+
+    # 5. Reverted transaction (status == 0).
+    exec_revert, ok_revert = _run_case(
+        _MockThreePathWeb3(inv_status=0),
+        start_reth=_INVENTORY_RETH_WEI,
+    )
+    assert ok_revert is False
+    assert exec_revert["status"] == 0
+    assert exec_revert["zero_wei_residuals"] is False
+
+    # 6. Block baseFee mismatch.
+    _exec_fee, ok_fee = _run_case(
+        _MockThreePathWeb3(inv_block_base_fee_override=scen_base_fee + 1),
+        start_reth=_INVENTORY_RETH_WEI,
+    )
+    assert ok_fee is False
+
+
+# ---------------------------------------------------------------------------
+# 4. Full 3-path end-to-end execution with mocked w3 (default-off compat + on-chain + tamper)
+# ---------------------------------------------------------------------------
+
+
+def test_run_dynamic_pbs_drill_on_w3_default_off_wave36_compatibility(tmp_path: Path) -> None:
+    """When execute_inventory_onchain=False, output schema stays 100% Wave 36 compatible."""
+    # Intentionally omit OasisInventoryBurnExecutor.json to prove default-off never loads it.
+    _write_fake_artifacts(tmp_path, include_inventory=False)
+    mock_w3 = _MockThreePathWeb3()
+
+    report = run_dynamic_pbs_drill_on_w3(
+        mock_w3,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=tmp_path,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        execute_inventory_onchain=False,
+    )
+
+    assert report["schema"] == DRILL_SCHEMA
+    assert report["all_scenarios_passed"] is True
+    assert report["all_invariants_passed"] is True
+    assert report["raw_signed_tx_redacted"] is True
+    assert "deployed_contracts" not in report
+    assert "inventory_executor_address" not in report["fork_provenance"]
+
+    summary = report["summary"]
+    assert summary["both_atomic_paths_executed_onchain"] is True
+    assert summary["inventory_regime_validated"] is True
+    assert "all_three_paths_executed_onchain" not in summary
+    assert "executed_inventory_gas_used" not in summary
+
+    inv_scen = report["scenarios"]["regime_high_base_fee_inventory"]
+    assert "execution_executed" not in inv_scen
+    assert inv_scen["execution"]["executed_on_fork"] is False
+    assert inv_scen["execution"]["inventory_envelope_validated"] is True
+    assert inv_scen["execution"]["state_block_unchanged"] is True
+    assert inv_scen["execution"]["both_competing_atomic_routes_blocked"] is True
+    assert mock_w3.deployed_inventory_addr is None
+
+    _assert_no_floats(report)
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    assert report["report_sha256"] == sha256_hex(canonical_json(body))
+
+
+def test_run_dynamic_pbs_drill_on_w3_full_3path_mocked_and_raw_tx_redaction(
+    tmp_path: Path,
+) -> None:
+    """Full 3-path on-chain drill with mocked w3, access-list fallback, and raw-tx redaction."""
+    _write_fake_artifacts(tmp_path, include_inventory=True)
+    # Test clean fallback when eth_createAccessList is unsupported for inventory on a fake w3!
+    mock_w3 = _MockThreePathWeb3(inv_access_list_supported=False, inv_gas_used=111_222)
+
+    report = run_dynamic_pbs_drill_on_w3(
+        mock_w3,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=tmp_path,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_PROBE_SIZE_WEI + 1,  # Exact 1 wei warm dust sentinel boundary!
+        use_access_list=True,
+        verify_both_atomic_paths=True,
+        execute_inventory_onchain=True,
+    )
+
+    assert report["schema"] == DRILL_SCHEMA
+    assert report["all_scenarios_passed"] is True
+    assert report["all_invariants_passed"] is True
+    assert report["self_bid_collisions_admitted"] == 0
+    assert report["self_bid_collisions_prevented"] == 4
+    assert report["raw_signed_tx_redacted"] is True
+    assert report["shadow_only"] is True
+    assert report["execution_eligible"] is False
+    assert report["release_permitted"] is False
+    assert report["promotion_evaluated"] is False
+    assert report["counts_toward_direct_5bps_gate"] is False
+
+    # Deployed contracts & provenance checks.
+    assert mock_w3.deployed_inventory_addr is not None
+    assert report["deployed_contracts"]["inventory_executor"] == mock_w3.deployed_inventory_addr
+    assert report["deployed_contracts"]["atomic_executor"] == mock_w3.deployed_atomic_addr
+    assert (
+        report["fork_provenance"]["inventory_executor_address"] == mock_w3.deployed_inventory_addr
+    )
+    assert report["fork_provenance"]["inventory_reth_donor_address"] == normalize_address(
+        NON_DEX_RETH_DONOR_CANDIDATES[0]
+    )
+
+    # Exact Track 1 <-> Track 3 summary contract checks.
+    summary = report["summary"]
+    assert summary["selected_executor_modes"] == [
+        "atomic_wsteth_two_hop",
+        "atomic_ekubo",
+        "inventory",
+    ]
+    assert summary["both_atomic_paths_executed_onchain"] is True
+    assert summary["all_three_paths_executed_onchain"] is True
+    assert type(summary["executed_inventory_gas_used"]) is int
+    assert summary["executed_inventory_gas_used"] == 111_222
+    assert summary["inventory_regime_validated"] is True
+    assert summary["all_competing_routes_blocked"] is True
+
+    # Inventory scenario exact execution & 0-wei residual checks.
+    inv_scen = report["scenarios"]["regime_high_base_fee_inventory"]
+    assert inv_scen["passed"] is True
+    assert inv_scen["execution_executed"] is True
+    inv_exec = inv_scen["execution"]
+    assert inv_exec["executed_on_fork"] is True
+    assert inv_exec["status"] == 1
+    assert type(inv_exec["gas_used"]) is int
+    assert inv_exec["gas_used"] == 111_222
+    assert type(inv_exec["effective_gas_price_wei"]) is int
+    assert inv_exec["effective_gas_price_wei"] > 0
+    assert isinstance(inv_exec["tx_hash"], str) and inv_exec["tx_hash"].startswith("0x")
+    assert inv_exec["inventory_executor"] == mock_w3.deployed_inventory_addr
+    assert inv_exec["reth_burned_wei"] == _PROBE_SIZE_WEI
+    assert inv_exec["eth_received_wei"] == _ETH_REDEEMED_WEI
+    assert inv_exec["bribe_paid_wei"] == _BRIBE_WEI
+    assert inv_exec["net_eth_retained_wei"] == _ETH_REDEEMED_WEI - _BRIBE_WEI
+    assert inv_exec["remaining_reth_balance_wei"] == 1
+    assert inv_exec["dust_sentinel_preserved"] is True
+    assert inv_exec["tokens_burned_event_verified"] is True
+    assert inv_exec["residuals_wei"] == {
+        "executor_eth": 0,
+        "executor_reth": 0,
+        "coinbase": 0,
+        "operator": 0,
+    }
+    assert inv_exec["zero_wei_residuals"] is True
+    assert inv_exec["access_list_entries"] == 0
+    assert inv_scen["simulation_verdict"]["admitted"] is True
+
+    # Raw signed tx redaction proof: NONE of the signed raw txs may appear in serialized report.
+    serialized = canonical_json(report).decode("utf-8").lower()
+    assert len(mock_w3.sent_raw_txs) >= 3
+    for raw_hex in mock_w3.sent_raw_txs:
+        assert raw_hex.lower() not in serialized
+        assert raw_hex.removeprefix("0x").lower() not in serialized
+
+    _assert_no_floats(report)
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    assert report["report_sha256"] == sha256_hex(canonical_json(body))
+
+    # Also verify optimal EIP-2930 access list is populated when eth_createAccessList is supported.
+    mock_w3_al = _MockThreePathWeb3(inv_access_list_supported=True, inv_gas_used=104_321)
+    report_al = run_dynamic_pbs_drill_on_w3(
+        mock_w3_al,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=tmp_path,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        use_access_list=True,
+        execute_inventory_onchain=True,
+    )
+    assert report_al["all_invariants_passed"] is True
+    assert report_al["summary"]["all_three_paths_executed_onchain"] is True
+    assert report_al["summary"]["executed_inventory_gas_used"] == 104_321
+    assert (
+        report_al["scenarios"]["regime_high_base_fee_inventory"]["execution"]["access_list_entries"]
+        == 1
+    )
+
+
+def test_run_dynamic_pbs_drill_on_w3_3path_fails_closed_on_inventory_residual_tamper(
+    tmp_path: Path,
+) -> None:
+    """Any non-zero residual in inventory execution fails closed across scenario and summary."""
+    _write_fake_artifacts(tmp_path, include_inventory=True)
+    mock_w3 = _MockThreePathWeb3(inv_executor_eth_tamper_wei=1)
+
+    report = run_dynamic_pbs_drill_on_w3(
+        mock_w3,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=tmp_path,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        execute_inventory_onchain=True,
+    )
+
+    inv_scen = report["scenarios"]["regime_high_base_fee_inventory"]
+    assert inv_scen["execution_executed"] is True
+    assert inv_scen["passed"] is False
+    assert inv_scen["execution"]["zero_wei_residuals"] is False
+    assert inv_scen["execution"]["residuals_wei"]["executor_eth"] == 1
+    assert report["all_scenarios_passed"] is False
+    assert report["all_invariants_passed"] is False
+    assert report["summary"]["all_three_paths_executed_onchain"] is False
+    assert "executed_inventory_gas_used" not in report["summary"]
+    assert report["summary"]["inventory_regime_validated"] is False
+
+
+# ---------------------------------------------------------------------------
+# 5. Real offline local Osaka Anvil 3-path E2E (runs when anvil + compiled artifacts exist)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_compiled_artifacts_dir() -> Path:
+    return _REPO_ROOT / "contracts/out"
+
+
+def _has_local_anvil_and_3path_artifacts() -> bool:
+    if shutil.which("anvil") is None:
+        return False
+    root = _resolve_compiled_artifacts_dir()
+    required = (
+        "OasisInventoryBurnExecutor.sol/OasisInventoryBurnExecutor.json",
+        "OasisAtomicRethBurnExecutor.sol/OasisAtomicRethBurnExecutor.json",
+        "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketTokenRETH.json",
+        "OasisAtomicRethBurnExecutor.t.sol/MockWstETH.json",
+        "OasisAtomicRethBurnExecutor.t.sol/MockEkuboCore.json",
+        "OasisAtomicRethBurnExecutor.t.sol/TestV4LiquidityHelper.json",
+        "PoolManager.sol/PoolManager.json",
+    )
+    return all((root / rel).is_file() for rel in required)
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _deploy_compiled_contract(
+    w3: Web3,
+    deployer: Any,
+    artifacts_dir: Path,
+    rel_path: str,
+    *ctor_args: Any,
+) -> Any:
+    data = json.loads((artifacts_dir / rel_path).read_text(encoding="utf-8"))
+    abi = data["abi"]
+    bytecode = data["bytecode"]["object"]
+    factory = w3.eth.contract(abi=abi, bytecode=bytecode)
+    tx = factory.constructor(*ctor_args).build_transaction(
+        {
+            "chainId": 1,
+            "nonce": w3.eth.get_transaction_count(deployer.address),
+            "gas": 8_000_000,
+            "maxFeePerGas": 10_000_000_000,
+            "maxPriorityFeePerGas": 0,
+        }
+    )
+    signed = deployer.sign_transaction(tx)
+    tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
+    receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=30)
+    assert int(receipt["status"]) == 1
+    return w3.eth.contract(address=receipt["contractAddress"], abi=abi)
+
+
+def _send_compiled_call(w3: Web3, caller: Any, contract_fn: Any) -> None:
+    tx = contract_fn.build_transaction(
+        {
+            "chainId": 1,
+            "nonce": w3.eth.get_transaction_count(caller.address),
+            "gas": 5_000_000,
+            "maxFeePerGas": 10_000_000_000,
+            "maxPriorityFeePerGas": 0,
+        }
+    )
+    signed = caller.sign_transaction(tx)
+    tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
+    receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=30)
+    assert int(receipt["status"]) == 1
+
+
+@pytest.mark.skipif(
+    not _has_local_anvil_and_3path_artifacts(),
+    reason="requires local `anvil` binary and compiled Inventory + Atomic executors + mocks",
+)
+def test_run_dynamic_pbs_drill_on_w3_offline_local_osaka_anvil_3path_e2e() -> None:
+    """Real offline Osaka Anvil E2E executing all 3 compiled Solidity burn executors."""
+    artifacts_dir = _resolve_compiled_artifacts_dir()
+    port = _find_free_port()
+    rpc_url = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [
+            "anvil",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--hardfork",
+            "osaka",
+            "--chain-id",
+            "1",
+            "--base-fee",
+            "100000000",
+            "--silent",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 5}))
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not w3.is_connected():
+            time.sleep(0.05)
+        assert w3.is_connected()
+
+        deployer = Account.create()
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [deployer.address, hex(500 * 10**18)]
+        )
+
+        reth_impl = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketTokenRETH.json",
+            _EXCHANGE_RATE_WAD,
+        )
+        wsteth_impl = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockWstETH.json",
+        )
+        reth_cs = Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS)
+        wsteth_cs = Web3.to_checksum_address(WSTETH_ADDRESS)
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setCode"),
+            [reth_cs, "0x" + bytes(w3.eth.get_code(reth_impl.address)).hex()],
+        )
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setCode"),
+            [wsteth_cs, "0x" + bytes(w3.eth.get_code(wsteth_impl.address)).hex()],
+        )
+        mock_reth = w3.eth.contract(address=reth_cs, abi=reth_impl.abi)
+        mock_wsteth = w3.eth.contract(address=wsteth_cs, abi=wsteth_impl.abi)
+        _send_compiled_call(
+            w3, deployer, mock_reth.functions.setExchangeRateWad(_EXCHANGE_RATE_WAD)
+        )
+
+        mock_ekubo = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockEkuboCore.json",
+            reth_cs,
+            1_160_200_000_000_000_000,
+        )
+        _send_compiled_call(
+            w3,
+            deployer,
+            mock_ekubo.functions.setTwoHopToken(wsteth_cs, 1_220_000_000_000_000_000),
+        )
+        v4_manager = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "PoolManager.sol/PoolManager.json",
+            deployer.address,
+        )
+        v4_helper = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/TestV4LiquidityHelper.json",
+            v4_manager.address,
+            reth_cs,
+        )
+        twohop_pool_key = (
+            wsteth_cs,
+            reth_cs,
+            DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+            DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+            "0x0000000000000000000000000000000000000000",
+        )
+        _send_compiled_call(
+            w3,
+            deployer,
+            v4_manager.functions.initialize(
+                twohop_pool_key,
+                81_251_299_587_635_446_393_474_000_000,
+            ),
+        )
+        _send_compiled_call(
+            w3, deployer, mock_wsteth.functions.mint(v4_helper.address, 400 * 10**18)
+        )
+        _send_compiled_call(w3, deployer, mock_reth.functions.mint(v4_helper.address, 400 * 10**18))
+        _send_compiled_call(
+            w3, deployer, mock_wsteth.functions.mint(mock_ekubo.address, 200 * 10**18)
+        )
+        _send_compiled_call(
+            w3, deployer, mock_reth.functions.mint(mock_ekubo.address, 200 * 10**18)
+        )
+        _send_compiled_call(
+            w3,
+            deployer,
+            v4_helper.functions.addLiquidity(
+                twohop_pool_key,
+                (0, 1000, 5_000 * 10**18, b"\x00" * 32),
+            ),
+        )
+        # Seed non-DEX donor (Aave v3 aEthrETH vault) with real rETH balance on local Anvil.
+        aave_donor_cs = Web3.to_checksum_address(NON_DEX_RETH_DONOR_CANDIDATES[0])
+        _send_compiled_call(w3, deployer, mock_reth.functions.mint(aave_donor_cs, 10 * 10**18))
+        w3.provider.make_request(RPCEndpoint("anvil_setBalance"), [reth_cs, hex(1)])
+
+        report = run_dynamic_pbs_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            hardfork="osaka",
+            artifacts_dir=artifacts_dir,
+            reth_address=reth_cs,
+            ekubo_core_address=mock_ekubo.address,
+            univ4_pool_manager_address=v4_manager.address,
+            wsteth_address=wsteth_cs,
+            fund_reth_collateral_wei=200_000_000_000_000_000,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_INVENTORY_RETH_WEI,
+            inventory_refill_cost_bps=5,
+            low_base_fee_wei=10_000_000,
+            normal_base_fee_wei=100_000_000,
+            high_base_fee_wei=2_000_000_000,
+            auto_bracket_crossover=True,
+            execute_inventory_onchain=True,
+        )
+
+        assert report["all_scenarios_passed"] is True
+        assert report["all_invariants_passed"] is True
+        assert report["summary"]["all_three_paths_executed_onchain"] is True
+        assert report["summary"]["both_atomic_paths_executed_onchain"] is True
+        assert type(report["summary"]["executed_inventory_gas_used"]) is int
+        assert report["summary"]["executed_inventory_gas_used"] > 0
+        inv_scen = report["scenarios"]["regime_high_base_fee_inventory"]
+        assert inv_scen["execution_executed"] is True
+        assert inv_scen["execution"]["status"] == 1
+        assert inv_scen["execution"]["dust_sentinel_preserved"] is True
+        assert inv_scen["execution"]["residuals_wei"] == {
+            "executor_eth": 0,
+            "executor_reth": 0,
+            "coinbase": 0,
+            "operator": 0,
+        }
+        assert inv_scen["execution"]["zero_wei_residuals"] is True
+        assert inv_scen["execution"]["remaining_reth_balance_wei"] == (
+            _INVENTORY_RETH_WEI - _PROBE_SIZE_WEI
+        )
+        _assert_no_floats(report)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
