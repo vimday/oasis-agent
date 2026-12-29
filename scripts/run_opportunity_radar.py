@@ -131,6 +131,12 @@ DEFAULT_BASE_RPC_URL = "https://base-rpc.publicnode.com"
 _RETH_ARTIFACT_JSON_LIMIT = 32 * 1024 * 1024
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CANONICAL_UINT_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+_CANONICAL_POS_UINT_STR_RE = re.compile(r"^[1-9][0-9]*$")
+_MINIPOOL_ORACLE_SCHEMA = "oasis.reth-minipool-oracle-backtest.v1"
+_WSTETH_FORWARD_SCHEMA = "oasis.reth-wsteth-forward-replay.v1"
+_MINIPOOL_SHARE_SOURCES = frozenset(
+    {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
+)
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
 )
@@ -1543,6 +1549,61 @@ def _reth_opt_bool(section: dict[str, Any], key: str, label: str) -> bool | None
     return val
 
 
+def _reth_req_nonneg_int(section: dict[str, Any], key: str, label: str) -> int:
+    val = section.get(key)
+    if type(val) is not int or val < 0:
+        raise ValueError(f"{label}.{key} must be a non-negative strict integer")
+    return val
+
+
+def _require_nested_non_authority(
+    obj: Any,
+    label: str,
+    *,
+    require_direct_gate_false: bool = False,
+) -> None:
+    if isinstance(obj, dict):
+        for flag in ("execution_eligible", "release_permitted", "promotion_evaluated"):
+            if flag in obj and obj[flag] is not False:
+                raise ValueError(f"{label} nested {flag} must be false")
+        if (
+            require_direct_gate_false
+            and "counts_toward_direct_5bps_gate" in obj
+            and obj["counts_toward_direct_5bps_gate"] is not False
+        ):
+            raise ValueError(f"{label} nested counts_toward_direct_5bps_gate must be false")
+        for child in obj.values():
+            _require_nested_non_authority(
+                child,
+                label,
+                require_direct_gate_false=require_direct_gate_false,
+            )
+    elif isinstance(obj, list):
+        for child in obj:
+            _require_nested_non_authority(
+                child,
+                label,
+                require_direct_gate_false=require_direct_gate_false,
+            )
+
+
+def _parse_opt_ratio_dict(raw: Any, label: str) -> dict[str, str] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"numerator", "denominator"}:
+        raise ValueError(f"{label} must be a rational {{numerator, denominator}} object or null")
+    num = raw["numerator"]
+    den = raw["denominator"]
+    if (
+        not isinstance(num, str)
+        or _CANONICAL_UINT_STR_RE.fullmatch(num) is None
+        or not isinstance(den, str)
+        or _CANONICAL_POS_UINT_STR_RE.fullmatch(den) is None
+    ):
+        raise ValueError(f"{label} carries invalid rational numerator/denominator")
+    return {"numerator": num, "denominator": den}
+
+
 def _empty_reth_campaign_summary() -> dict[str, Any]:
     return {
         "available": False,
@@ -1933,6 +1994,264 @@ def _ingest_reth_burn_research(
     }
 
 
+def _ingest_reth_minipool_oracle(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(path, hash_key="report_sha256", label="reth minipool oracle")
+    _require_nested_non_authority(doc, "reth minipool oracle", require_direct_gate_false=True)
+    if doc.get("schema") != _MINIPOOL_ORACLE_SCHEMA:
+        raise ValueError(f"reth minipool oracle schema must be {_MINIPOOL_ORACLE_SCHEMA!r}")
+    if doc.get("counts_toward_direct_5bps_gate") is not False:
+        raise ValueError("reth minipool oracle counts_toward_direct_5bps_gate must be false")
+    if doc.get("promotion_evaluated") is not False:
+        raise ValueError("reth minipool oracle promotion_evaluated must be false")
+
+    share_source = doc.get("share_source")
+    if not isinstance(share_source, str) or share_source not in _MINIPOOL_SHARE_SOURCES:
+        raise ValueError("reth minipool oracle share_source invalid")
+    strictly_causal = doc.get("strictly_causal_onchain_verified")
+    if type(strictly_causal) is not bool:
+        raise ValueError("reth minipool oracle strictly_causal_onchain_verified must be a boolean")
+    if strictly_causal and share_source != "onchain_multicall_verified":
+        raise ValueError(
+            "reth minipool oracle strictly_causal_onchain_verified conflicts with share_source"
+        )
+
+    evaluation = doc.get("evaluation")
+    if not isinstance(evaluation, dict):
+        raise ValueError("reth minipool oracle evaluation must be a JSON object")
+    if evaluation.get("counts_toward_direct_5bps_gate") is not False:
+        raise ValueError(
+            "reth minipool oracle evaluation.counts_toward_direct_5bps_gate must be false"
+        )
+
+    transactions = _reth_req_nonneg_int(evaluation, "transactions", "minipool_oracle.evaluation")
+    floor_obj = evaluation.get("floor")
+    any_cand_obj = evaluation.get("any_candidate")
+    nat32_obj = evaluation.get("natural_32")
+    if (
+        not isinstance(floor_obj, dict)
+        or not isinstance(any_cand_obj, dict)
+        or not isinstance(nat32_obj, dict)
+    ):
+        raise ValueError(
+            "reth minipool oracle evaluation missing floor, any_candidate, or natural_32 objects"
+        )
+    floor_exact_hits = _reth_req_nonneg_int(floor_obj, "exact_hits", "minipool_oracle.floor")
+    any_candidate_exact_hits = _reth_req_nonneg_int(
+        any_cand_obj, "exact_hits", "minipool_oracle.any_candidate"
+    )
+    natural_32_exact_hits = _reth_req_nonneg_int(
+        nat32_obj, "exact_hits", "minipool_oracle.natural_32"
+    )
+
+    comp_static = evaluation.get("comparison_vs_static")
+    if comp_static is not None:
+        if not isinstance(comp_static, dict):
+            raise ValueError("reth minipool oracle comparison_vs_static must be a JSON object")
+        for static_key, expected_val in (
+            ("oracle_floor_exact_hits", floor_exact_hits),
+            ("oracle_any_candidate_exact_hits", any_candidate_exact_hits),
+            ("natural_32_exact_hits", natural_32_exact_hits),
+        ):
+            if static_key in comp_static:
+                checked = _reth_req_nonneg_int(
+                    comp_static, static_key, "minipool_oracle.comparison_vs_static"
+                )
+                if checked != expected_val:
+                    raise ValueError(f"reth minipool oracle {static_key} conflicts with summary")
+
+    if floor_exact_hits > any_candidate_exact_hits or any_candidate_exact_hits > transactions:
+        raise ValueError("reth minipool oracle exact hit counts exceed bounds")
+    if natural_32_exact_hits > transactions:
+        raise ValueError("reth minipool oracle natural_32_exact_hits exceeds transactions")
+
+    return {
+        "available": True,
+        "schema": _MINIPOOL_ORACLE_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "share_source": share_source,
+        "strictly_causal_onchain_verified": strictly_causal,
+        "transactions": transactions,
+        "floor_exact_hits": floor_exact_hits,
+        "any_candidate_exact_hits": any_candidate_exact_hits,
+        "natural_32_exact_hits": natural_32_exact_hits,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _summarize_natural_v4_validation(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("reth wsteth forward natural_v4_swap_validation must be a JSON object")
+    for flag in (
+        "counts_toward_direct_5bps_gate",
+        "counts_toward_two_hop_threshold",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+    ):
+        if raw.get(flag) is not False:
+            raise ValueError(f"natural_v4_swap_validation.{flag} must be false")
+
+    total_natural_buys = _reth_req_nonneg_int(
+        raw, "total_natural_buys", "natural_v4_swap_validation"
+    )
+    timely_paired_buys = _reth_req_nonneg_int(
+        raw, "timely_paired_buys", "natural_v4_swap_validation"
+    )
+    if timely_paired_buys > total_natural_buys:
+        raise ValueError("natural_v4_swap_validation timely_paired_buys exceeds total_natural_buys")
+    median_err = _parse_opt_ratio_dict(
+        raw.get("median_leg2_error_bps"), "natural_v4_swap_validation.median_leg2_error_bps"
+    )
+    max_err = _parse_opt_ratio_dict(
+        raw.get("max_leg2_error_bps"), "natural_v4_swap_validation.max_leg2_error_bps"
+    )
+    if timely_paired_buys == 0 and (median_err is not None or max_err is not None):
+        raise ValueError("natural_v4_swap_validation errors must be null when timely_paired_buys=0")
+    if timely_paired_buys > 0 and (median_err is None or max_err is None):
+        raise ValueError("natural_v4_swap_validation missing error metrics for paired buys")
+
+    by_pool_summary: dict[str, dict[str, Any]] = {}
+    raw_by_pool = raw.get("by_pool")
+    if raw_by_pool is not None:
+        if not isinstance(raw_by_pool, dict):
+            raise ValueError("natural_v4_swap_validation.by_pool must be a JSON object")
+        for pool_id, entry in sorted(raw_by_pool.items()):
+            if not isinstance(pool_id, str) or not pool_id.strip() or not isinstance(entry, dict):
+                raise ValueError("natural_v4_swap_validation.by_pool entry invalid")
+            for flag in (
+                "counts_toward_direct_5bps_gate",
+                "counts_toward_two_hop_threshold",
+                "execution_eligible",
+                "release_permitted",
+                "promotion_evaluated",
+            ):
+                if entry.get(flag) is not False:
+                    raise ValueError(f"natural_v4_swap_validation.by_pool[{pool_id}].{flag} bad")
+            p_total = _reth_req_nonneg_int(
+                entry, "total_natural_buys", f"natural_v4_swap_validation.by_pool[{pool_id}]"
+            )
+            p_paired = _reth_req_nonneg_int(
+                entry, "timely_paired_buys", f"natural_v4_swap_validation.by_pool[{pool_id}]"
+            )
+            if p_paired > p_total:
+                raise ValueError(
+                    f"natural_v4_swap_validation.by_pool[{pool_id}] paired exceeds total"
+                )
+            p_median = _parse_opt_ratio_dict(
+                entry.get("median_leg2_error_bps"),
+                f"natural_v4_swap_validation.by_pool[{pool_id}].median_leg2_error_bps",
+            )
+            p_max = _parse_opt_ratio_dict(
+                entry.get("max_leg2_error_bps"),
+                f"natural_v4_swap_validation.by_pool[{pool_id}].max_leg2_error_bps",
+            )
+            if p_paired == 0 and (p_median is not None or p_max is not None):
+                raise ValueError(
+                    f"natural_v4_swap_validation.by_pool[{pool_id}] errors must be null when 0"
+                )
+            if p_paired > 0 and (p_median is None or p_max is None):
+                raise ValueError(
+                    f"natural_v4_swap_validation.by_pool[{pool_id}] missing paired error metrics"
+                )
+            by_pool_summary[pool_id] = {
+                "total_natural_buys": p_total,
+                "timely_paired_buys": p_paired,
+                "median_leg2_error_bps": p_median,
+                "max_leg2_error_bps": p_max,
+            }
+        if by_pool_summary:
+            if sum(item["total_natural_buys"] for item in by_pool_summary.values()) != (
+                total_natural_buys
+            ):
+                raise ValueError(
+                    "natural_v4_swap_validation.by_pool total_natural_buys disagrees with total"
+                )
+            if sum(item["timely_paired_buys"] for item in by_pool_summary.values()) != (
+                timely_paired_buys
+            ):
+                raise ValueError(
+                    "natural_v4_swap_validation.by_pool timely_paired_buys disagrees with total"
+                )
+
+    return {
+        "total_natural_buys": total_natural_buys,
+        "timely_paired_buys": timely_paired_buys,
+        "median_leg2_error_bps": median_err,
+        "max_leg2_error_bps": max_err,
+        "by_pool": by_pool_summary,
+        "counts_toward_direct_5bps_gate": False,
+        "counts_toward_two_hop_threshold": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _ingest_reth_wsteth_forward(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(path, hash_key="report_sha256", label="reth wsteth forward")
+    _require_nested_non_authority(doc, "reth wsteth forward", require_direct_gate_false=True)
+    if doc.get("schema") != _WSTETH_FORWARD_SCHEMA:
+        raise ValueError(f"reth wsteth forward schema must be {_WSTETH_FORWARD_SCHEMA!r}")
+    if doc.get("counts_toward_direct_5bps_gate") is not False:
+        raise ValueError("reth wsteth forward counts_toward_direct_5bps_gate must be false")
+    if doc.get("promotion_evaluated") is not False:
+        raise ValueError("reth wsteth forward promotion_evaluated must be false")
+
+    blocks_verified = _reth_req_nonneg_int(doc, "blocks_verified", "wsteth_forward")
+    timely_pairs = _reth_req_nonneg_int(doc, "timely_publication_confirmed_pairs", "wsteth_forward")
+    if blocks_verified < 1:
+        raise ValueError("reth wsteth forward blocks_verified must be >= 1")
+    if timely_pairs > blocks_verified - 1:
+        raise ValueError(
+            "reth wsteth forward timely_publication_confirmed_pairs exceeds blocks_verified - 1"
+        )
+
+    two_hop = doc.get("two_hop_validation")
+    if not isinstance(two_hop, dict):
+        raise ValueError("reth wsteth forward two_hop_validation must be a JSON object")
+    if two_hop.get("counts_toward_direct_5bps_gate") is not False:
+        raise ValueError(
+            "reth wsteth forward two_hop_validation.counts_toward_direct_5bps_gate must be false"
+        )
+    total_two_hop_fills = _reth_req_nonneg_int(
+        two_hop, "total_two_hop_fills", "wsteth_forward.two_hop_validation"
+    )
+    pp_hits_obj = two_hop.get("parent_predicted_exact_hits")
+    if not isinstance(pp_hits_obj, dict):
+        raise ValueError(
+            "reth wsteth forward two_hop_validation.parent_predicted_exact_hits must be an object"
+        )
+    parent_predicted_exact_hits = _reth_req_nonneg_int(
+        pp_hits_obj, "count", "wsteth_forward.parent_predicted_exact_hits"
+    )
+    if parent_predicted_exact_hits > total_two_hop_fills:
+        raise ValueError(
+            "reth wsteth forward parent_predicted_exact_hits exceeds total_two_hop_fills"
+        )
+
+    natural_v4_summary = _summarize_natural_v4_validation(doc.get("natural_v4_swap_validation"))
+
+    return {
+        "available": True,
+        "schema": _WSTETH_FORWARD_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "blocks_verified": blocks_verified,
+        "timely_publication_confirmed_pairs": timely_pairs,
+        "total_two_hop_fills": total_two_hop_fills,
+        "parent_predicted_exact_hits": parent_predicted_exact_hits,
+        "natural_v4_swap_validation": natural_v4_summary,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -1950,6 +2269,8 @@ def run_radar(
     reth_dashboard_json: Path | None = None,
     reth_direct_replay_json: Path | None = None,
     reth_split_backtest_json: Path | None = None,
+    reth_minipool_oracle_json: Path | None = None,
+    reth_wsteth_forward_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -1970,6 +2291,16 @@ def run_radar(
         dashboard_json=reth_dashboard_json,
         direct_replay_json=reth_direct_replay_json,
         split_backtest_json=reth_split_backtest_json,
+    )
+    reth_minipool_oracle_report = (
+        _ingest_reth_minipool_oracle(reth_minipool_oracle_json)
+        if reth_minipool_oracle_json is not None
+        else None
+    )
+    reth_wsteth_forward_report = (
+        _ingest_reth_wsteth_forward(reth_wsteth_forward_json)
+        if reth_wsteth_forward_json is not None
+        else None
     )
 
     rust_report = _run_rust_and_executor_engine(
@@ -2021,6 +2352,10 @@ def run_radar(
     }
     if reth_burn_report is not None:
         report["reth_burn_research"] = reth_burn_report
+    if reth_minipool_oracle_report is not None:
+        report["reth_minipool_oracle"] = reth_minipool_oracle_report
+    if reth_wsteth_forward_report is not None:
+        report["reth_wsteth_forward"] = reth_wsteth_forward_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -2047,6 +2382,10 @@ def run_radar(
             manifest["reth_split_backtest_sha256"] = reth_burn_report["split_routing"][
                 "report_sha256"
             ]
+    if reth_minipool_oracle_report is not None:
+        manifest["reth_minipool_oracle_sha256"] = reth_minipool_oracle_report["report_sha256"]
+    if reth_wsteth_forward_report is not None:
+        manifest["reth_wsteth_forward_sha256"] = reth_wsteth_forward_report["report_sha256"]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -2093,6 +2432,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional offline rETH split-routing backtest JSON (self-hash verified).",
     )
+    parser.add_argument(
+        "--reth-minipool-oracle-json",
+        type=Path,
+        default=None,
+        help="Optional offline rETH minipool parent-oracle backtest JSON (self-hash verified).",
+    )
+    parser.add_argument(
+        "--reth-wsteth-forward-json",
+        type=Path,
+        default=None,
+        help="Optional offline rETH wstETH two-hop forward replay JSON (self-hash verified).",
+    )
     return parser
 
 
@@ -2112,6 +2463,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_dashboard_json=args.reth_dashboard_json,
             reth_direct_replay_json=args.reth_direct_replay_json,
             reth_split_backtest_json=args.reth_split_backtest_json,
+            reth_minipool_oracle_json=args.reth_minipool_oracle_json,
+            reth_wsteth_forward_json=args.reth_wsteth_forward_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)

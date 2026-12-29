@@ -8,6 +8,7 @@ import copy
 import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,7 @@ from oasis_agent.fastpath.reth_wsteth_quoter import (
     UNIV4_WSTETH_RETH_SECONDARY_POOL_ID,
     UNIV4_WSTETH_RETH_SECONDARY_TICK_SPACING,
     UNIV4_WSTETH_RETH_SECONDARY_VENUE,
+    quote_univ4_wsteth_reth_exact_out,
     quote_wsteth_two_hop_exact_out,
     wsteth_two_hop_ladder_plan,
 )
@@ -648,6 +650,7 @@ class _SyntheticRpcServer:
         multicall_by_hash: Mapping[str, str],
         logs_by_hash: Mapping[str, list[dict[str, Any]]],
         receipts_by_tx: Mapping[str, dict[str, Any]],
+        v4_logs_by_hash: Mapping[str, list[dict[str, Any]]] | None = None,
         fail_on_call_id: int | None = None,
         fail_status: int = 429,
     ) -> None:
@@ -655,6 +658,7 @@ class _SyntheticRpcServer:
         self.head_cursor = 0
         self.multicall_by_hash = dict(multicall_by_hash)
         self.logs_by_hash = dict(logs_by_hash)
+        self.v4_logs_by_hash = {} if v4_logs_by_hash is None else dict(v4_logs_by_hash)
         self.receipts_by_tx = dict(receipts_by_tx)
         self.fail_on_call_id = fail_on_call_id
         self.fail_status = fail_status
@@ -684,8 +688,12 @@ class _SyntheticRpcServer:
             abi_decode(["(address,bool,bytes)[]"], calldata[4:])
             result = self.multicall_by_hash[bhash]
         elif method == "eth_getLogs":
-            bhash = params[0]["blockHash"]
-            result = self.logs_by_hash.get(bhash, [])
+            log_filter = params[0]
+            bhash = log_filter["blockHash"]
+            if log_filter.get("address") == UNIV4_POOL_MANAGER:
+                result = self.v4_logs_by_hash.get(bhash, [])
+            else:
+                result = self.logs_by_hash.get(bhash, [])
         elif method == "eth_getTransactionReceipt":
             tx_hash = params[0]
             result = self.receipts_by_tx[tx_hash]
@@ -1759,3 +1767,445 @@ def test_outside_threshold_error_and_projection_tamper_and_float_refusal(tmp_pat
     (out_dir / shadow.REPORT_NAME).write_bytes(canonical_json(resealed_bad))
     with pytest.raises(ValueError, match="summary disagrees"):
         replay.replay_wsteth_forward(out_dir / shadow.REPORT_NAME, plan_sha)
+
+
+# ---------------------------------------------------------------------------
+# Wave 28: Opt-in natural UniV4 0xf24af07c/0x5a28ed79 swap capture & replay
+# ---------------------------------------------------------------------------
+
+
+def _build_natural_v4_campaign(
+    *,
+    late_parent_clock: bool = False,
+) -> tuple[_SyntheticRpcServer, Callable[[], int], dict[str, Any]]:
+    """Build a 3-block lull campaign (ZERO TokensBurned burns, REAL natural UniV4 swaps)."""
+    b0, b1, b2 = _BLOCK_BASE, _BLOCK_BASE + 1, _BLOCK_BASE + 2
+    t0, t1, t2 = _TS_BASE, _TS_BASE + 12, _TS_BASE + 24
+
+    # Parent block H has a verified minipool withdrawal yielding non-round pred_reth_wei.
+    w_a_gwei = 32_000_000
+    share_a = (w_a_gwei * shadow.GWEI * 57) // 80
+    collateral_b0 = 15_340_123_456_789_000
+    pred_reth_wei = ((collateral_b0 + share_a) * WAD) // _EXCHANGE_RATE_WAD
+    assert pred_reth_wei not in STANDARD_SIZES_WEI
+
+    v4_prim = _v4_primary_state_dict()
+    v4_sec = _v4_secondary_state_dict()
+
+    q_pred = quote_univ4_wsteth_reth_exact_out(v4_prim, (), pred_reth_wei)
+    assert q_pred["status"] == "quoted"
+    pred_wsteth = int(q_pred["wsteth_in_wei"])
+
+    static_reth_wei = 10**17  # 0.1 rETH on STANDARD_SIZES_WEI
+    q_static = quote_univ4_wsteth_reth_exact_out(v4_prim, (), static_reth_wei)
+    assert q_static["status"] == "quoted"
+    static_wsteth = int(q_static["wsteth_in_wei"])
+
+    off_rung_reth = 13_456_789_012_345_678
+    assert off_rung_reth not in STANDARD_SIZES_WEI
+    q_sec = quote_univ4_wsteth_reth_exact_out(v4_sec, (), off_rung_reth)
+    assert q_sec["status"] == "quoted"
+    sec_wsteth = int(q_sec["wsteth_in_wei"])
+
+    b2_reth = 25_000_000_000_000_000
+    q_b2 = quote_univ4_wsteth_reth_exact_out(v4_prim, (), b2_reth)
+    assert q_b2["status"] == "quoted"
+    b2_quoted_wsteth = int(q_b2["wsteth_in_wei"])
+    # Realize +2 bps higher wstETH input on block H+2 to verify exact Fraction error bps.
+    b2_realized_wsteth = (b2_quoted_wsteth * 10_002) // 10_000
+
+    tx_b1_pred = _tx_hash(701)
+    tx_b1_static = _tx_hash(702)
+    tx_b1_sec = _tx_hash(703)
+    tx_b1_rev = _tx_hash(704)
+    tx_b2_buy = _tx_hash(705)
+
+    h0 = _make_header(
+        b0,
+        timestamp=t0,
+        withdrawals=(
+            {
+                "index": "0x1",
+                "validatorIndex": "0x10",
+                "address": _MINIPOOL_A,
+                "amount": hex(w_a_gwei),
+            },
+        ),
+    )
+    h1 = _make_header(
+        b1,
+        timestamp=t1,
+        transactions=(tx_b1_pred, tx_b1_static, tx_b1_sec, tx_b1_rev),
+    )
+    h2 = _make_header(b2, timestamp=t2, transactions=(tx_b2_buy,))
+
+    w0 = shadow.extract_block_withdrawals_wei(h0)
+    mc0 = _encode_multicall_reply(
+        b0,
+        collateral_wei=collateral_b0,
+        minipool_shares={_MINIPOOL_A: (True, share_a)},
+        withdrawals_wei=w0,
+    )
+    mc1 = _encode_multicall_reply(b1, collateral_wei=0)
+    mc2 = _encode_multicall_reply(b2, collateral_wei=0)
+
+    b1_v4_logs = [
+        _v4_swap_log(
+            UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+            _CALLER,
+            -pred_wsteth,
+            pred_reth_wei,
+            log_index=2,
+            tx_hash=tx_b1_pred,
+            tx_index=0,
+            block_number=b1,
+            block_hash=h1["hash"],
+        ),
+        _v4_swap_log(
+            UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+            _CALLER,
+            -static_wsteth,
+            static_reth_wei,
+            log_index=5,
+            tx_hash=tx_b1_static,
+            tx_index=1,
+            block_number=b1,
+            block_hash=h1["hash"],
+        ),
+        _v4_swap_log(
+            UNIV4_WSTETH_RETH_SECONDARY_POOL_ID,
+            _CALLER,
+            -sec_wsteth,
+            off_rung_reth,
+            log_index=9,
+            tx_hash=tx_b1_sec,
+            tx_index=2,
+            block_number=b1,
+            block_hash=h1["hash"],
+        ),
+        # Reverse swap (rETH -> wstETH: amount0 > 0, amount1 < 0) must not count as a buy.
+        _v4_swap_log(
+            UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+            _CALLER,
+            5_000_000_000_000_000,
+            -4_900_000_000_000_000,
+            log_index=12,
+            tx_hash=tx_b1_rev,
+            tx_index=3,
+            block_number=b1,
+            block_hash=h1["hash"],
+        ),
+    ]
+    b2_v4_logs = [
+        _v4_swap_log(
+            UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+            _CALLER,
+            -b2_realized_wsteth,
+            b2_reth,
+            log_index=3,
+            tx_hash=tx_b2_buy,
+            tx_index=0,
+            block_number=b2,
+            block_hash=h2["hash"],
+        )
+    ]
+
+    server = _SyntheticRpcServer(
+        head_sequence=(h0, h1, h2),
+        multicall_by_hash={h0["hash"]: mc0, h1["hash"]: mc1, h2["hash"]: mc2},
+        logs_by_hash={h0["hash"]: [], h1["hash"]: [], h2["hash"]: []},
+        v4_logs_by_hash={h0["hash"]: [], h1["hash"]: b1_v4_logs, h2["hash"]: b2_v4_logs},
+        receipts_by_tx={},
+    )
+
+    # Clock per block: poll -> eth_call -> quoted_at_ms -> TokensBurned logs -> UniV4 Swap logs.
+    if late_parent_clock:
+        stamps = [
+            t0 * 1_000,  # started_at_ms
+            t0 * 1_000 + 100,  # eth_chainId
+            t0 * 1_000 + 400,  # poll h0
+            t0 * 1_000 + 800,  # eth_call h0
+            t0 * 1_000 + 9_000,  # quoted_at_ms h0 (< t1*1000)
+            t1 * 1_000 + 200,  # TokensBurned eth_getLogs h0 (>= t1*1000 -> unconfirmed!)
+            t1 * 1_000 + 600,  # UniV4 Swap eth_getLogs h0
+            t1 * 1_000 + 1_000,  # poll h1
+            t1 * 1_000 + 1_400,  # eth_call h1
+            t1 * 1_000 + 1_800,  # quoted_at_ms h1
+            t1 * 1_000 + 2_200,  # TokensBurned eth_getLogs h1 (< t2*1000 -> timely)
+            t1 * 1_000 + 2_600,  # UniV4 Swap eth_getLogs h1
+            t2 * 1_000 + 300,  # poll h2
+            t2 * 1_000 + 700,  # eth_call h2
+            t2 * 1_000 + 1_100,  # quoted_at_ms h2
+            t2 * 1_000 + 1_500,  # TokensBurned eth_getLogs h2
+            t2 * 1_000 + 1_900,  # UniV4 Swap eth_getLogs h2
+            t2 * 1_000 + 2_300,  # retrieved_at_ms
+        ]
+    else:
+        stamps = [
+            t0 * 1_000,
+            t0 * 1_000 + 100,
+            t0 * 1_000 + 400,
+            t0 * 1_000 + 800,
+            t0 * 1_000 + 1_200,
+            t0 * 1_000 + 1_600,  # TokensBurned eth_getLogs h0 (< t1*1000)
+            t0 * 1_000 + 2_000,  # UniV4 Swap eth_getLogs h0
+            t1 * 1_000 + 300,
+            t1 * 1_000 + 700,
+            t1 * 1_000 + 1_100,
+            t1 * 1_000 + 1_500,  # TokensBurned eth_getLogs h1 (< t2*1000)
+            t1 * 1_000 + 1_900,  # UniV4 Swap eth_getLogs h1
+            t2 * 1_000 + 300,
+            t2 * 1_000 + 700,
+            t2 * 1_000 + 1_100,
+            t2 * 1_000 + 1_500,
+            t2 * 1_000 + 1_900,
+            t2 * 1_000 + 2_300,
+        ]
+    pos_box = [0]
+
+    def _clock() -> int:
+        pos = pos_box[0]
+        pos_box[0] = pos + 1
+        return stamps[pos] if pos < len(stamps) else stamps[-1] + 400
+
+    meta = {
+        "tx_b1_pred": tx_b1_pred,
+        "tx_b1_static": tx_b1_static,
+        "tx_b1_sec": tx_b1_sec,
+        "tx_b1_rev": tx_b1_rev,
+        "tx_b2_buy": tx_b2_buy,
+        "b2_quoted_wsteth": b2_quoted_wsteth,
+        "b2_realized_wsteth": b2_realized_wsteth,
+    }
+    return server, _clock, meta
+
+
+def test_natural_v4_swap_capture_and_0wei_leg2_replay_with_strict_gate_isolation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server, clock, meta = _build_natural_v4_campaign()
+    cap_dir = tmp_path / "nat_v4_cap"
+    replay_out = tmp_path / "nat_v4_replay.json"
+
+    rc_cap = shadow.main(
+        [
+            "--rpc-url",
+            "https://eth.drpc.org",
+            "--out",
+            str(cap_dir),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "30",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "200",
+            "--capture-natural-v4-swaps",
+        ],
+        http_post=server,
+        clock=clock,
+    )
+    assert rc_cap == 0
+    cap_stdout = json.loads(capsys.readouterr().out)
+    assert cap_stdout["burns_observed"] == 0
+    assert cap_stdout["natural_v4_buys_observed"] == 4
+    plan_sha = str(cap_stdout["plan_sha256"])
+
+    # Verify raw shadow_report.json structure & exact RPC budget accounting (1 + 3*4 = 13 RPCs).
+    raw_shadow = json.loads((cap_dir / shadow.REPORT_NAME).read_bytes())
+    _assert_no_floats(raw_shadow)
+    _assert_isolated(raw_shadow)
+    assert raw_shadow["config"]["capture_natural_v4_swaps"] is True
+    assert raw_shadow["requests_used"] == 13
+    assert raw_shadow["summary"]["burns_observed"] == 0
+    assert raw_shadow["summary"]["v4_swaps_observed"] == 5
+    assert raw_shadow["summary"]["natural_v4_buys_observed"] == 4
+    assert raw_shadow["summary"]["natural_v4_buys_by_pool"] == {
+        UNIV4_WSTETH_RETH_SECONDARY_POOL_ID: 1,
+        UNIV4_WSTETH_RETH_PRIMARY_POOL_ID: 3,
+    }
+    for blk in raw_shadow["blocks"]:
+        assert blk["v4_swaps_evidence_id"] == blk["logs_evidence_id"] + 1
+
+    # Offline zero-RPC replay: MUST exit 3 because zero 2-hop burns occurred (strict isolation!).
+    rc_rep = replay.main(
+        [
+            "--shadow",
+            str(cap_dir / shadow.REPORT_NAME),
+            "--expected-plan-sha256",
+            plan_sha,
+            "--out",
+            str(replay_out),
+        ]
+    )
+    assert rc_rep == 3
+    rep_stdout = json.loads(capsys.readouterr().out)
+    assert rep_stdout["natural_v4_buys"] == 4
+    assert rep_stdout["natural_v4_timely_paired_buys"] == 4
+    assert rep_stdout["within_threshold"] is None
+
+    replayed = json.loads(replay_out.read_bytes())
+    _assert_no_floats(replayed)
+    _assert_isolated(replayed)
+
+    # 2-hop burn gate MUST stay completely untouched by natural v4 swaps!
+    two_hop = replayed["two_hop_validation"]
+    assert two_hop["total_two_hop_fills"] == 0
+    assert two_hop["combined_preissued_exact_hits"]["count"] == 0
+    assert two_hop["combined_preissued_exact_hits"]["within_threshold"] is None
+    assert two_hop["combined_preissued_exact_hits"]["status"] == "insufficient_evidence"
+
+    # Dedicated natural_v4_swap_validation section!
+    nat = replayed["natural_v4_swap_validation"]
+    _assert_isolated(nat)
+    assert nat["counts_toward_two_hop_threshold"] is False
+    assert nat["total_v4_swaps"] == 5
+    assert nat["reverse_v4_swaps"] == 1
+    assert nat["total_natural_buys"] == 4
+    assert nat["timely_natural_buys"] == 4
+    assert nat["timely_paired_buys"] == 4
+    assert nat["parent_predicted_exact_hits"] == 1
+    assert nat["static_ladder_exact_hits"] == 1
+    assert nat["parent_state_reeval_paired"] == 2
+    assert nat["unpriced_timely_buys"] == 0
+    assert nat["median_leg2_error_bps"] == {"numerator": "0", "denominator": "1"}
+    assert nat["within_threshold"] is True
+
+    # Max error comes from block H+2's +2 bps swap (exact Fraction).
+    diff_b2 = abs(meta["b2_quoted_wsteth"] - meta["b2_realized_wsteth"])
+    expected_max_bps = Fraction(diff_b2 * 10_000, meta["b2_realized_wsteth"])
+    assert nat["max_leg2_error_bps"] == {
+        "numerator": str(expected_max_bps.numerator),
+        "denominator": str(expected_max_bps.denominator),
+    }
+
+    # Per-pool breakdown covers both 0xf24af07c and 0x5a28ed79 with full isolation flags.
+    prim_pool = nat["by_pool"][UNIV4_WSTETH_RETH_PRIMARY_POOL_ID]
+    sec_pool = nat["by_pool"][UNIV4_WSTETH_RETH_SECONDARY_POOL_ID]
+    for pool_entry in (prim_pool, sec_pool):
+        _assert_isolated(pool_entry)
+        assert pool_entry["counts_toward_two_hop_threshold"] is False
+    assert prim_pool["total_natural_buys"] == 3
+    assert prim_pool["timely_paired_buys"] == 3
+    assert prim_pool["parent_predicted_exact_hits"] == 1
+    assert prim_pool["static_ladder_exact_hits"] == 1
+    assert prim_pool["median_leg2_error_bps"] == {"numerator": "0", "denominator": "1"}
+    assert sec_pool["total_natural_buys"] == 1
+    assert sec_pool["timely_paired_buys"] == 1
+    assert sec_pool["parent_state_reeval_paired"] == 1
+    assert sec_pool["median_leg2_error_bps"] == {"numerator": "0", "denominator": "1"}
+    assert sec_pool["max_leg2_error_bps"] == {"numerator": "0", "denominator": "1"}
+
+    by_tx = {row["tx_hash"]: row for row in nat["comparisons"]}
+    assert meta["tx_b1_rev"] not in by_tx
+    assert by_tx[meta["tx_b1_pred"]]["primary_match_tier"] == "parent_predicted_exact"
+    assert by_tx[meta["tx_b1_pred"]]["leg2_wsteth_in_diff_wei"] == "0"
+    assert by_tx[meta["tx_b1_static"]]["primary_match_tier"] == "static_ladder_exact"
+    assert by_tx[meta["tx_b1_static"]]["leg2_wsteth_in_diff_wei"] == "0"
+    assert by_tx[meta["tx_b1_sec"]]["primary_match_tier"] == "parent_state_reeval_diagnostic"
+    assert by_tx[meta["tx_b1_sec"]]["leg2_wsteth_in_diff_wei"] == "0"
+    for row in by_tx.values():
+        _assert_isolated(row)
+        assert row["counts_toward_two_hop_threshold"] is False
+
+
+def test_tampered_v4_swaps_logs_and_late_publication_fail_closed(tmp_path: Path) -> None:
+    # 0. Non-bool capture_natural_v4_swaps fails closed.
+    with pytest.raises(TypeError, match="capture_natural_v4_swaps"):
+        shadow.run_wsteth_forward_shadow(
+            tmp_path / "bad_flag",
+            capture_natural_v4_swaps=1,  # type: ignore[arg-type]
+        )
+
+    # 1. Late TokensBurned reservation timestamp excludes child block H+1 natural buys!
+    server_late, clock_late, meta_late = _build_natural_v4_campaign(late_parent_clock=True)
+    late_dir = tmp_path / "nat_late"
+    late_rep = shadow.run_wsteth_forward_shadow(
+        late_dir,
+        max_blocks=3,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=200,
+        capture_natural_v4_swaps=True,
+        http_post=server_late,
+        clock=clock_late,
+    )
+    late_plan_sha = str(late_rep["config"]["wsteth_two_hop_plan"]["plan_sha256"])
+    late_replayed = replay.replay_wsteth_forward(late_dir / shadow.REPORT_NAME, late_plan_sha)
+    late_nat = late_replayed["natural_v4_swap_validation"]
+    assert late_nat["total_natural_buys"] == 4
+    # Only block H+2's 1 buy has a timely parent (H+1); block H+1's 3 buys are unconfirmed!
+    assert late_nat["timely_paired_buys"] == 1
+    by_tx_late = {r["tx_hash"]: r for r in late_nat["comparisons"]}
+    assert by_tx_late[meta_late["tx_b1_pred"]]["status"] == "publication_unconfirmed"
+    assert by_tx_late[meta_late["tx_b1_static"]]["status"] == "publication_unconfirmed"
+    assert by_tx_late[meta_late["tx_b1_sec"]]["status"] == "publication_unconfirmed"
+    assert by_tx_late[meta_late["tx_b2_buy"]]["status"] == "reeval_paired"
+
+    # 2. Tampered v4_swaps eth_getLogs request filter (even with updated sha + resealed report)!
+    server_ok, clock_ok, _ = _build_natural_v4_campaign()
+    tamp_dir = tmp_path / "nat_tamper"
+    ok_rep = shadow.run_wsteth_forward_shadow(
+        tamp_dir,
+        max_blocks=3,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=200,
+        capture_natural_v4_swaps=True,
+        http_post=server_ok,
+        clock=clock_ok,
+    )
+    plan_sha = str(ok_rep["config"]["wsteth_two_hop_plan"]["plan_sha256"])
+    b1_v4_id = int(ok_rep["blocks"][1]["v4_swaps_evidence_id"])
+    req_path = tamp_dir / "rpc" / f"{b1_v4_id:03d}-eth_getLogs.request"
+    orig_req_bytes = req_path.read_bytes()
+    req_obj = json.loads(orig_req_bytes)
+    # Drop the secondary pool from topics[1] filter.
+    req_obj["params"][0]["topics"][1] = [UNIV4_WSTETH_RETH_PRIMARY_POOL_ID]
+    bad_req_bytes = canonical_json(req_obj)
+    req_path.write_bytes(bad_req_bytes)
+    mod_rep = copy.deepcopy(ok_rep)
+    mod_rep["evidence"][b1_v4_id - 1]["request_sha256"] = sha256_hex(bad_req_bytes)
+    (tamp_dir / shadow.REPORT_NAME).write_bytes(
+        canonical_json(shadow.seal_wsteth_shadow_report(mod_rep))
+    )
+    with pytest.raises(ValueError, match="retained eth_getLogs request bytes differ"):
+        replay.replay_wsteth_forward(tamp_dir / shadow.REPORT_NAME, plan_sha)
+
+    # Restore valid request and tamper raw response bytes without updating digest.
+    req_path.write_bytes(orig_req_bytes)
+    (tamp_dir / shadow.REPORT_NAME).write_bytes(canonical_json(ok_rep))
+    resp_path = tamp_dir / "rpc" / f"{b1_v4_id:03d}-eth_getLogs.response"
+    orig_resp_bytes = resp_path.read_bytes()
+    resp_path.write_bytes(orig_resp_bytes + b" ")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        replay.replay_wsteth_forward(tamp_dir / shadow.REPORT_NAME, plan_sha)
+
+    # 3. Foreign pool ID injected into raw v4_swaps response (with updated sha + resealed report).
+    resp_obj = json.loads(orig_resp_bytes)
+    resp_obj["result"][0]["topics"][1] = "0x" + "aa" * 32
+    foreign_resp_bytes = canonical_json(resp_obj)
+    resp_path.write_bytes(foreign_resp_bytes)
+    mod_rep2 = copy.deepcopy(ok_rep)
+    mod_rep2["evidence"][b1_v4_id - 1]["response_sha256"] = sha256_hex(foreign_resp_bytes)
+    (tamp_dir / shadow.REPORT_NAME).write_bytes(
+        canonical_json(shadow.seal_wsteth_shadow_report(mod_rep2))
+    )
+    with pytest.raises(ValueError, match="not a canonical wstETH/rETH pool"):
+        replay.replay_wsteth_forward(tamp_dir / shadow.REPORT_NAME, plan_sha)
+
+    # 4. Restored response + tampered observed_v4_swaps projection (resealed) -> fails closed!
+    resp_path.write_bytes(orig_resp_bytes)
+    mod_rep3 = copy.deepcopy(ok_rep)
+    mod_rep3["blocks"][1]["observed_v4_swaps"] = []
+    (tamp_dir / shadow.REPORT_NAME).write_bytes(
+        canonical_json(shadow.seal_wsteth_shadow_report(mod_rep3))
+    )
+    with pytest.raises(ValueError, match="observed_v4_swaps disagrees"):
+        replay.replay_wsteth_forward(tamp_dir / shadow.REPORT_NAME, plan_sha)
+
+    # 5. Confirm default capture_natural_v4_swaps=False leaves Wave 27 replay unchanged.
+    clean_dir, clean_plan_sha = _run_clean_capture(tmp_path, "legacy_compat")
+    legacy_replayed = replay.replay_wsteth_forward(clean_dir / shadow.REPORT_NAME, clean_plan_sha)
+    assert "natural_v4_swap_validation" not in legacy_replayed

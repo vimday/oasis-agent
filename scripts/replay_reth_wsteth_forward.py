@@ -57,6 +57,7 @@ from oasis_agent.fastpath.reth_quote_ladder import parse_ladder_sizes
 from oasis_agent.fastpath.reth_wsteth_hop import (
     ROUTE_CLASS_WSTETH_TWO_HOP,
     UNIV4_POOL_MANAGER,
+    UNIV4_SWAP_TOPIC0,
     WSTETH_TOKEN,
     WstethTwoHopAttribution,
     decode_wsteth_two_hop_burn_receipt,
@@ -67,10 +68,15 @@ from oasis_agent.fastpath.reth_wsteth_quoter import (
     EKUBO_ETH_WSTETH_POOL_ID,
     MAX_TICKS_PER_POOL,
     MIN_TICKS_PER_POOL,
+    UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+    UNIV4_WSTETH_RETH_PRIMARY_VENUE,
+    UNIV4_WSTETH_RETH_SECONDARY_POOL_ID,
+    UNIV4_WSTETH_RETH_SECONDARY_VENUE,
     WSTETH_TWO_HOP_PLAN_SCHEMA,
     build_wsteth_two_hop_ladder,
     compare_wsteth_two_hop_quote_to_fill,
     evaluate_frozen_two_hop_curve,
+    quote_univ4_wsteth_reth_exact_out,
     wsteth_two_hop_ladder_plan,
 )
 from oasis_agent.models.common import canonical_json, sha256_hex
@@ -84,9 +90,25 @@ _HEX64_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
 _POS_DEC_RE: Final[re.Pattern[str]] = re.compile(r"[1-9][0-9]{0,38}")
 
 
+_V4_VENUE_BY_POOL_ID: Final[dict[str, str]] = {
+    UNIV4_WSTETH_RETH_PRIMARY_POOL_ID: UNIV4_WSTETH_RETH_PRIMARY_VENUE,
+    UNIV4_WSTETH_RETH_SECONDARY_POOL_ID: UNIV4_WSTETH_RETH_SECONDARY_VENUE,
+}
+
+
 def _authority_flags() -> dict[str, bool]:
     return {
         "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _natural_v4_flags() -> dict[str, bool]:
+    return {
+        "counts_toward_direct_5bps_gate": False,
+        "counts_toward_two_hop_threshold": False,
         "execution_eligible": False,
         "release_permitted": False,
         "promotion_evaluated": False,
@@ -201,10 +223,13 @@ class VerifiedBlockFrame:
     ladder: dict[str, Any]
     parent_predicted_quotes: dict[str, Any]
     parent_predicted_by_size: dict[int, dict[str, Any]]
+    v4_states_by_pool: dict[str, dict[str, Any]]
     burn_logs: tuple[dict[str, Any], ...]
     receipts: dict[str, dict[str, Any]]
     receipt_evidence_ids: dict[str, int]
     attributions: dict[str, WstethTwoHopAttribution]
+    v4_swaps_evidence_id: int | None = None
+    v4_swaps: tuple[dict[str, Any], ...] = ()
 
 
 class _RpcEvidenceCursor:
@@ -616,6 +641,334 @@ def _evaluate_two_hop_fill(
     return base_row, parent_pred_hit, static_hit, curve_pair
 
 
+def _evaluate_natural_v4_swaps(
+    *,
+    verified_frames: Sequence[VerifiedBlockFrame],
+    cursor: _RpcEvidenceCursor,
+    max_ticks_per_pool: int,
+) -> dict[str, Any]:
+    """Verify natural UniV4 wstETH -> rETH buys against parent block H's raw-RPC state.
+
+    Strictly isolated from both the 2-hop burn gate (``counts_toward_two_hop_threshold: False``)
+    and the direct ETH/rETH 5 bps gate (``counts_toward_direct_5bps_gate: False``).
+    """
+    total_v4_swaps = 0
+    reverse_v4_swaps = 0
+    total_natural_buys = 0
+    timely_natural_buys = 0
+    parent_pred_hits = 0
+    static_ladder_hits = 0
+    reeval_only_paired = 0
+    unpriced_timely_buys = 0
+
+    all_paired_errors: list[Fraction] = []
+    comparisons: list[dict[str, Any]] = []
+
+    pool_total_swaps: Counter[str] = Counter()
+    pool_total_buys: Counter[str] = Counter()
+    pool_timely_buys: Counter[str] = Counter()
+    pool_parent_pred_hits: Counter[str] = Counter()
+    pool_static_ladder_hits: Counter[str] = Counter()
+    pool_reeval_only: Counter[str] = Counter()
+    pool_unpriced_timely: Counter[str] = Counter()
+    pool_errors: dict[str, list[Fraction]] = {
+        pid: [] for pid in CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS
+    }
+
+    for idx, child_frame in enumerate(verified_frames):
+        parent_frame = verified_frames[idx - 1] if idx > 0 else None
+        v4_ev_id = child_frame.v4_swaps_evidence_id
+        v4_digests = cursor.digest_pair(v4_ev_id) if v4_ev_id is not None else None
+        prior_same_pool_swaps: Counter[str] = Counter()
+
+        for swap in child_frame.v4_swaps:
+            pool_id = str(swap["pool_id"])
+            direction = str(swap["direction"])
+            total_v4_swaps += 1
+            pool_total_swaps[pool_id] += 1
+            prior_count = prior_same_pool_swaps[pool_id]
+            prior_same_pool_swaps[pool_id] += 1
+
+            if direction == "reth_to_wsteth":
+                reverse_v4_swaps += 1
+                continue
+            if direction != "wsteth_to_reth":
+                continue
+
+            total_natural_buys += 1
+            pool_total_buys[pool_id] += 1
+
+            raw_wsteth_in = swap.get("wsteth_in_wei")
+            raw_reth_out = swap.get("reth_out_wei")
+            if (
+                type(raw_wsteth_in) is not str
+                or _POS_DEC_RE.fullmatch(raw_wsteth_in) is None
+                or type(raw_reth_out) is not str
+                or _POS_DEC_RE.fullmatch(raw_reth_out) is None
+            ):
+                raise ValueError("natural wsteth_to_reth swap missing positive integer amounts")
+            realized_wsteth_in = int(raw_wsteth_in, 10)
+            reth_out_wei = int(raw_reth_out, 10)
+            tx_hash = str(swap["tx_hash"])
+
+            row: dict[str, Any] = {
+                "tx_hash": tx_hash,
+                "block_number": child_frame.block_number,
+                "block_hash": child_frame.block_hash,
+                "parent_hash": child_frame.parent_hash,
+                "child_timestamp": child_frame.timestamp,
+                "tx_index": swap["tx_index"],
+                "log_index": swap["log_index"],
+                "pool_id": pool_id,
+                "venue": _V4_VENUE_BY_POOL_ID[pool_id],
+                "sender": swap["sender"],
+                "burn_tx_in_block": tx_hash in child_frame.receipts,
+                "prior_same_pool_swaps_in_block": prior_count,
+                "v4_swaps_evidence_id": v4_ev_id,
+                "v4_swaps_request_sha256": (
+                    None if v4_digests is None else v4_digests["request_sha256"]
+                ),
+                "v4_swaps_response_sha256": (
+                    None if v4_digests is None else v4_digests["response_sha256"]
+                ),
+                "reth_out_wei": str(reth_out_wei),
+                "realized_leg2_wsteth_in_wei": str(realized_wsteth_in),
+                "parent_predicted_leg2_match": None,
+                "static_ladder_leg2_match": None,
+                "parent_state_leg2_reeval": None,
+                **_natural_v4_flags(),
+            }
+
+            if parent_frame is None or parent_frame.block_number + 1 != child_frame.block_number:
+                row.update(
+                    status="missing_parent_capture",
+                    primary_match_tier=None,
+                )
+                comparisons.append(row)
+                continue
+
+            row.update(
+                parent_block_number=parent_frame.block_number,
+                parent_state_evidence_id=parent_frame.state_evidence_id,
+                parent_logs_evidence_id=parent_frame.logs_evidence_id,
+                parent_state_reservation_ms=parent_frame.state_reservation_ms,
+                quoted_at_ms=parent_frame.quoted_at_ms,
+                publication_upper_bound_ms=parent_frame.publication_upper_bound_ms,
+            )
+
+            pub_issue = _publication_status(
+                parent_frame.quoted_at_ms,
+                parent_frame.publication_upper_bound_ms,
+                child_frame.timestamp,
+            )
+            if pub_issue is not None:
+                row.update(status=pub_issue, primary_match_tier=None)
+                comparisons.append(row)
+                continue
+
+            timely_natural_buys += 1
+            pool_timely_buys[pool_id] += 1
+
+            if not 0 < reth_out_wei < (1 << 127):
+                unpriced_timely_buys += 1
+                pool_unpriced_timely[pool_id] += 1
+                row.update(status="unsupported_amount", primary_match_tier=None)
+                comparisons.append(row)
+                continue
+
+            # (c) Re-verify Leg-2 quote directly from parent block H's raw-RPC UniV4 state.
+            parent_v4_state = parent_frame.v4_states_by_pool[pool_id]
+            reeval_quote = quote_univ4_wsteth_reth_exact_out(
+                parent_v4_state,
+                (),
+                reth_out_wei,
+                max_ticks=max_ticks_per_pool,
+            )
+            reeval_wsteth: int | None = None
+            reeval_err_bps: Fraction | None = None
+            if reeval_quote["status"] == "quoted" and type(reeval_quote["wsteth_in_wei"]) is int:
+                reeval_wsteth = reeval_quote["wsteth_in_wei"]
+                reeval_diff = reeval_wsteth - realized_wsteth_in
+                reeval_err_bps = Fraction(abs(reeval_diff) * BPS_SCALE, realized_wsteth_in)
+                row["parent_state_leg2_reeval"] = {
+                    "status": "quoted",
+                    "quoted_leg2_wsteth_in_wei": str(reeval_wsteth),
+                    "leg2_wsteth_in_diff_wei": str(reeval_diff),
+                    "leg2_wsteth_in_error_bps": _ratio_dict(reeval_err_bps),
+                    "swap_fee_pips": reeval_quote["swap_fee_pips"],
+                    "ticks_crossed": reeval_quote["ticks_crossed"],
+                    **_natural_v4_flags(),
+                }
+            else:
+                row["parent_state_leg2_reeval"] = {
+                    "status": "unpriced",
+                    "depth_status": str(reeval_quote["status"]),
+                    "quoted_leg2_wsteth_in_wei": None,
+                    "leg2_wsteth_in_diff_wei": None,
+                    "leg2_wsteth_in_error_bps": None,
+                    **_natural_v4_flags(),
+                }
+
+            # (a) Check pre-issued parent_predicted_quotes exact Leg-2 hit.
+            pred_matched = False
+            pred_entry = parent_frame.parent_predicted_by_size.get(reth_out_wei)
+            if pred_entry is not None:
+                pred_pool_q = pred_entry["selection"]["pool_quotes"][pool_id]
+                raw_pred_w = pred_pool_q.get("wsteth_intermediate_wei")
+                if pred_pool_q.get("status") == "quoted" and type(raw_pred_w) is str:
+                    pred_w = int(raw_pred_w, 10)
+                    if reeval_wsteth is None or pred_w != reeval_wsteth:
+                        raise ValueError(
+                            "pre-issued parent_predicted Leg-2 quote disagrees with raw RPC state"
+                        )
+                    pred_diff = pred_w - realized_wsteth_in
+                    pred_err = Fraction(abs(pred_diff) * BPS_SCALE, realized_wsteth_in)
+                    row["parent_predicted_leg2_match"] = {
+                        "status": "matched",
+                        "quoted_leg2_wsteth_in_wei": str(pred_w),
+                        "leg2_wsteth_in_diff_wei": str(pred_diff),
+                        "leg2_wsteth_in_error_bps": _ratio_dict(pred_err),
+                        "prediction_roles": list(pred_entry["roles"]),
+                        "prediction_sha256": parent_frame.parent_predicted_quotes[
+                            "prediction_sha256"
+                        ],
+                        **_natural_v4_flags(),
+                    }
+                    pred_matched = True
+                else:
+                    row["parent_predicted_leg2_match"] = {
+                        "status": "unpriced",
+                        "depth_status": str(pred_pool_q.get("status")),
+                        **_natural_v4_flags(),
+                    }
+            else:
+                row["parent_predicted_leg2_match"] = {
+                    "status": "amount_not_predicted",
+                    **_natural_v4_flags(),
+                }
+
+            # (b) Check pre-issued static ladder rung exact Leg-2 hit.
+            static_matched = False
+            pool_idx = CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS.index(pool_id)
+            size_str = str(reth_out_wei)
+            matching_level = next(
+                (lvl for lvl in parent_frame.ladder["levels"] if lvl["reth_out_wei"] == size_str),
+                None,
+            )
+            if matching_level is not None:
+                lvl_quote = matching_level["quotes"][pool_idx]
+                raw_lvl_w = lvl_quote.get("wsteth_intermediate_wei")
+                if lvl_quote.get("status") == "quoted" and type(raw_lvl_w) is str:
+                    lvl_w = int(raw_lvl_w, 10)
+                    if reeval_wsteth is None or lvl_w != reeval_wsteth:
+                        raise ValueError(
+                            "pre-issued static ladder Leg-2 quote disagrees with raw RPC state"
+                        )
+                    lvl_diff = lvl_w - realized_wsteth_in
+                    lvl_err = Fraction(abs(lvl_diff) * BPS_SCALE, realized_wsteth_in)
+                    row["static_ladder_leg2_match"] = {
+                        "status": "matched",
+                        "quoted_leg2_wsteth_in_wei": str(lvl_w),
+                        "leg2_wsteth_in_diff_wei": str(lvl_diff),
+                        "leg2_wsteth_in_error_bps": _ratio_dict(lvl_err),
+                        "ladder_sha256": parent_frame.ladder["ladder_sha256"],
+                        **_natural_v4_flags(),
+                    }
+                    static_matched = True
+                else:
+                    row["static_ladder_leg2_match"] = {
+                        "status": "unpriced",
+                        "depth_status": str(lvl_quote.get("status")),
+                        **_natural_v4_flags(),
+                    }
+            else:
+                row["static_ladder_leg2_match"] = {
+                    "status": "amount_not_on_static_rung",
+                    **_natural_v4_flags(),
+                }
+
+            if pred_matched:
+                parent_pred_hits += 1
+                pool_parent_pred_hits[pool_id] += 1
+            if static_matched:
+                static_ladder_hits += 1
+                pool_static_ladder_hits[pool_id] += 1
+
+            if reeval_wsteth is not None and reeval_err_bps is not None:
+                all_paired_errors.append(reeval_err_bps)
+                pool_errors[pool_id].append(reeval_err_bps)
+                if pred_matched:
+                    tier = "parent_predicted_exact"
+                    row_status = "matched_parent_predicted"
+                elif static_matched:
+                    tier = "static_ladder_exact"
+                    row_status = "matched_static_ladder"
+                else:
+                    tier = "parent_state_reeval_diagnostic"
+                    row_status = "reeval_paired"
+                    reeval_only_paired += 1
+                    pool_reeval_only[pool_id] += 1
+                row.update(
+                    status=row_status,
+                    primary_match_tier=tier,
+                    quoted_leg2_wsteth_in_wei=str(reeval_wsteth),
+                    leg2_wsteth_in_diff_wei=str(reeval_wsteth - realized_wsteth_in),
+                    leg2_wsteth_in_error_bps=_ratio_dict(reeval_err_bps),
+                )
+            else:
+                unpriced_timely_buys += 1
+                pool_unpriced_timely[pool_id] += 1
+                row.update(
+                    status="unpriced",
+                    primary_match_tier=None,
+                    depth_status=str(reeval_quote["status"]),
+                )
+            comparisons.append(row)
+
+    overall_err_summary = summarize_error_bps(all_paired_errors)
+    by_pool: dict[str, Any] = {}
+    for pid in CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS:
+        p_summary = summarize_error_bps(pool_errors[pid])
+        by_pool[pid] = {
+            "pool_id": pid,
+            "venue": _V4_VENUE_BY_POOL_ID[pid],
+            "total_v4_swaps": pool_total_swaps[pid],
+            "total_natural_buys": pool_total_buys[pid],
+            "timely_natural_buys": pool_timely_buys[pid],
+            "timely_paired_buys": p_summary["count"],
+            "parent_predicted_exact_hits": pool_parent_pred_hits[pid],
+            "static_ladder_exact_hits": pool_static_ladder_hits[pid],
+            "parent_state_reeval_paired": pool_reeval_only[pid],
+            "unpriced_timely_buys": pool_unpriced_timely[pid],
+            "median_leg2_error_bps": p_summary["median_exact_bps"],
+            "median_leg2_error_ceiling_bps": p_summary["median_ceiling_bps"],
+            "max_leg2_error_bps": p_summary["max_exact_bps"],
+            "within_threshold": p_summary["within_threshold"],
+            **_natural_v4_flags(),
+        }
+
+    return {
+        "threshold_bps": THRESHOLD_BPS,
+        "total_v4_swaps": total_v4_swaps,
+        "reverse_v4_swaps": reverse_v4_swaps,
+        "total_natural_buys": total_natural_buys,
+        "timely_natural_buys": timely_natural_buys,
+        "timely_paired_buys": overall_err_summary["count"],
+        "parent_predicted_exact_hits": parent_pred_hits,
+        "static_ladder_exact_hits": static_ladder_hits,
+        "parent_state_reeval_paired": reeval_only_paired,
+        "unpriced_timely_buys": unpriced_timely_buys,
+        "median_leg2_error_bps": overall_err_summary["median_exact_bps"],
+        "median_leg2_error_ceiling_bps": overall_err_summary["median_ceiling_bps"],
+        "max_leg2_error_bps": overall_err_summary["max_exact_bps"],
+        "within_threshold": overall_err_summary["within_threshold"],
+        "leg2_error_summary": overall_err_summary,
+        "by_pool": by_pool,
+        "comparisons": comparisons,
+        **_natural_v4_flags(),
+    }
+
+
 def replay_wsteth_forward(
     shadow_report_path: Path,
     expected_plan_sha256: str,
@@ -699,6 +1052,19 @@ def replay_wsteth_forward(
     for const_key, const_val in expected_constants.items():
         if config.get(const_key) != const_val:
             raise ValueError(f"shadow config constant mismatch for {const_key}")
+
+    raw_capture_v4 = config.get("capture_natural_v4_swaps")
+    if raw_capture_v4 is None:
+        capture_natural_v4_swaps = False
+    elif type(raw_capture_v4) is bool:
+        capture_natural_v4_swaps = raw_capture_v4
+    else:
+        raise ValueError("invalid config.capture_natural_v4_swaps")
+    if capture_natural_v4_swaps:
+        if config.get("univ4_swap_topic0") != UNIV4_SWAP_TOPIC0:
+            raise ValueError("shadow config constant mismatch for univ4_swap_topic0")
+        if config.get("natural_v4_swap_pool_ids") != list(shadow.NATURAL_V4_SWAP_POOL_IDS):
+            raise ValueError("shadow config constant mismatch for natural_v4_swap_pool_ids")
 
     # Check exact 1-to-1 file accounting in rpc/ (NO unaccounted files, NO symlinks).
     expected_rpc_files: set[str] = set()
@@ -910,6 +1276,76 @@ def replay_wsteth_forward(
         if canonical_json(block_record.get("observed_burns")) != canonical_json(decoded_burns):
             raise ValueError(f"block {block_number} observed_burns disagrees with raw eth_getLogs")
 
+        v4_swaps_id: int | None = None
+        decoded_v4_swaps: list[dict[str, Any]] = []
+        if capture_natural_v4_swaps:
+            raw_v4_logs = cursor.take_result(
+                "eth_getLogs",
+                [
+                    {
+                        "blockHash": block_hash,
+                        "address": UNIV4_POOL_MANAGER,
+                        "topics": [
+                            UNIV4_SWAP_TOPIC0,
+                            list(shadow.NATURAL_V4_SWAP_POOL_IDS),
+                        ],
+                    }
+                ],
+            )
+            v4_swaps_id = cursor.index
+            if (
+                _strict_int(block_record.get("v4_swaps_evidence_id"), "v4_swaps_evidence_id", low=1)
+                != v4_swaps_id
+            ):
+                raise ValueError("block v4_swaps_evidence_id disagrees with RPC evidence stream")
+            if not isinstance(raw_v4_logs, list) or not all(
+                isinstance(item, dict) for item in raw_v4_logs
+            ):
+                raise ValueError("malformed v4_swaps eth_getLogs response")
+            ordered_v4 = sorted(
+                raw_v4_logs,
+                key=lambda item: shadow.parse_qty(item.get("logIndex"), "v4_swap.logIndex"),
+            )
+            seen_v4_indices: set[int] = set()
+            natural_buys_in_block = 0
+            for entry in ordered_v4:
+                try:
+                    swap_row = shadow.decode_natural_v4_swap_log(
+                        entry,
+                        expected_block_number=block_number,
+                        expected_block_hash=block_hash,
+                        header_transactions=txs,
+                    )
+                except shadow.WstethShadowFault as exc:
+                    raise ValueError(str(exc)) from exc
+                if swap_row["log_index"] in seen_v4_indices:
+                    raise ValueError("duplicate UniV4 Swap logIndex")
+                seen_v4_indices.add(swap_row["log_index"])
+                decoded_v4_swaps.append(swap_row)
+                if swap_row["direction"] == "wsteth_to_reth":
+                    natural_buys_in_block += 1
+            if canonical_json(block_record.get("observed_v4_swaps")) != canonical_json(
+                decoded_v4_swaps
+            ):
+                raise ValueError(
+                    f"block {block_number} observed_v4_swaps disagrees with raw eth_getLogs"
+                )
+            if (
+                _strict_int(block_record.get("natural_v4_buys_count"), "natural_v4_buys_count")
+                != natural_buys_in_block
+            ):
+                raise ValueError(
+                    f"block {block_number} natural_v4_buys_count disagrees with raw eth_getLogs"
+                )
+        elif (
+            "v4_swaps_evidence_id" in block_record
+            or "observed_v4_swaps" in block_record
+            or "natural_v4_buys_count" in block_record
+        ):
+            raise ValueError(
+                f"block {block_number} carries v4_swaps fields while capture_natural_v4_swaps=False"
+            )
+
         burns_by_tx: dict[str, list[dict[str, Any]]] = {}
         for burn in decoded_burns:
             burns_by_tx.setdefault(burn["tx_hash"], []).append(burn)
@@ -946,6 +1382,7 @@ def replay_wsteth_forward(
         predicted_by_size = {
             int(item["reth_out_wei"], 10): item for item in rebuilt_predicted["quotes"]
         }
+        v4_states_by_pool = {str(pool["pool_id"]): dict(pool) for pool in v4_states}
         frame = VerifiedBlockFrame(
             block_number=block_number,
             block_hash=block_hash,
@@ -966,10 +1403,13 @@ def replay_wsteth_forward(
             ladder=rebuilt_ladder,
             parent_predicted_quotes=rebuilt_predicted,
             parent_predicted_by_size=predicted_by_size,
+            v4_states_by_pool=v4_states_by_pool,
             burn_logs=tuple(decoded_burns),
             receipts=receipts,
             receipt_evidence_ids=receipt_evidence_ids,
             attributions=attributions,
+            v4_swaps_evidence_id=v4_swaps_id,
+            v4_swaps=tuple(decoded_v4_swaps),
         )
         verified_frames.append(frame)
         prior_header = header
@@ -991,7 +1431,7 @@ def replay_wsteth_forward(
     for frame in verified_frames:
         for attr in frame.attributions.values():
             expected_route_counts[attr.route_class] += 1
-    expected_summary = {
+    expected_summary: dict[str, Any] = {
         "blocks_observed": len(verified_frames),
         "burns_observed": sum(len(f.burn_logs) for f in verified_frames),
         "receipts_captured": sum(len(f.receipts) for f in verified_frames),
@@ -1002,6 +1442,17 @@ def replay_wsteth_forward(
         ),
         "route_class_counts": dict(sorted(expected_route_counts.items())),
     }
+    if capture_natural_v4_swaps:
+        expected_v4_buys_by_pool: Counter[str] = Counter()
+        for frame in verified_frames:
+            for swap in frame.v4_swaps:
+                if swap["direction"] == "wsteth_to_reth":
+                    expected_v4_buys_by_pool[str(swap["pool_id"])] += 1
+        expected_summary["v4_swaps_observed"] = sum(len(f.v4_swaps) for f in verified_frames)
+        expected_summary["natural_v4_buys_observed"] = sum(expected_v4_buys_by_pool.values())
+        expected_summary["natural_v4_buys_by_pool"] = {
+            pid: expected_v4_buys_by_pool[pid] for pid in CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS
+        }
     if canonical_json(report.get("summary")) != canonical_json(expected_summary):
         raise ValueError("shadow_report summary disagrees with independently rebuilt RPC frames")
 
@@ -1168,6 +1619,12 @@ def replay_wsteth_forward(
         "route_attribution_summary": route_summary,
         **_authority_flags(),
     }
+    if capture_natural_v4_swaps:
+        output_body["natural_v4_swap_validation"] = _evaluate_natural_v4_swaps(
+            verified_frames=verified_frames,
+            cursor=cursor,
+            max_ticks_per_pool=max_ticks_per_pool,
+        )
     return {**output_body, "report_sha256": sha256_hex(canonical_json(output_body))}
 
 
@@ -1216,25 +1673,24 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     val = result["two_hop_validation"]
     combined = val["combined_preissued_exact_hits"]
-    print(
-        json.dumps(
-            {
-                "report_sha256": result["report_sha256"],
-                "requests_used": 0,
-                "blocks_verified": result["blocks_verified"],
-                "timely_publication_confirmed_pairs": result["timely_publication_confirmed_pairs"],
-                "total_two_hop_fills": val["total_two_hop_fills"],
-                "parent_predicted_exact_hits": val["parent_predicted_exact_hits"]["count"],
-                "static_ladder_exact_hits": val["static_ladder_exact_hits"]["count"],
-                "curve_diagnostic_pairs": val["curve_diagnostic_pairs"]["count"],
-                "status": combined["status"],
-                "within_threshold": combined["within_threshold"],
-                **_authority_flags(),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-    )
+    stdout_summary: dict[str, Any] = {
+        "report_sha256": result["report_sha256"],
+        "requests_used": 0,
+        "blocks_verified": result["blocks_verified"],
+        "timely_publication_confirmed_pairs": result["timely_publication_confirmed_pairs"],
+        "total_two_hop_fills": val["total_two_hop_fills"],
+        "parent_predicted_exact_hits": val["parent_predicted_exact_hits"]["count"],
+        "static_ladder_exact_hits": val["static_ladder_exact_hits"]["count"],
+        "curve_diagnostic_pairs": val["curve_diagnostic_pairs"]["count"],
+        "status": combined["status"],
+        "within_threshold": combined["within_threshold"],
+        **_authority_flags(),
+    }
+    if "natural_v4_swap_validation" in result:
+        nat = result["natural_v4_swap_validation"]
+        stdout_summary["natural_v4_buys"] = nat["total_natural_buys"]
+        stdout_summary["natural_v4_timely_paired_buys"] = nat["timely_paired_buys"]
+    print(json.dumps(stdout_summary, sort_keys=True, separators=(",", ":")))
     return 0 if combined["within_threshold"] is True else 3
 
 

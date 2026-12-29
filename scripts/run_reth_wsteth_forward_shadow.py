@@ -74,6 +74,7 @@ from oasis_agent.fastpath.ekubo_math import (
 from oasis_agent.fastpath.reth_quote_ladder import parse_ladder_sizes
 from oasis_agent.fastpath.reth_wsteth_hop import (
     UNIV4_POOL_MANAGER,
+    UNIV4_SWAP_TOPIC0,
     WSTETH_TOKEN,
     ZERO_ADDRESS,
     decode_wsteth_two_hop_burn_receipt,
@@ -161,6 +162,13 @@ V4_WSTETH_POOLS: Final[tuple[tuple[str, str, int, int], ...]] = tuple(
         )
     )
 )
+
+# Canonical ordered topic1 pool-ID list for opt-in UniV4 PoolManager natural Swap eth_getLogs.
+NATURAL_V4_SWAP_POOL_IDS: Final[tuple[str, ...]] = (
+    UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+    UNIV4_WSTETH_RETH_SECONDARY_POOL_ID,
+)
+_NATURAL_V4_SWAP_POOL_ID_SET: Final[frozenset[str]] = frozenset(NATURAL_V4_SWAP_POOL_IDS)
 
 SEL_AGGREGATE3: Final[bytes] = _selector("aggregate3((address,bool,bytes)[])")
 SEL_GET_BLOCK_NUMBER: Final[bytes] = _selector("getBlockNumber()")
@@ -481,6 +489,17 @@ def _word_bool(data: bytes, label: str) -> bool:
     if raw not in (0, 1):
         _malformed(f"{label} is not a canonical ABI bool")
     return raw == 1
+
+
+def _abi_signed_word(data: bytes, bits: int, label: str) -> int:
+    if len(data) != 32:
+        _malformed(f"{label} must be a 32-byte ABI word")
+    value = int.from_bytes(data, "big", signed=True)
+    lo = -(1 << (bits - 1))
+    hi = (1 << (bits - 1)) - 1
+    if not lo <= value <= hi:
+        _malformed(f"{label} is not a canonically sign-extended int{bits}")
+    return value
 
 
 def _decode_ekubo_eth_wsteth(item: tuple[bool, bytes]) -> dict[str, Any]:
@@ -1021,6 +1040,97 @@ def decode_tokens_burned_log(
     }
 
 
+def decode_natural_v4_swap_log(
+    log: object,
+    *,
+    expected_block_number: int,
+    expected_block_hash: str,
+    header_transactions: Sequence[str],
+) -> dict[str, Any]:
+    """Strictly decode one UniV4 ``PoolManager.Swap`` log on canonical wstETH/rETH pools.
+
+    UniV4 ``Swap`` caller-perspective deltas on ``(currency0 = wstETH, currency1 = rETH)``:
+    - ``amount0 < 0`` and ``amount1 > 0``: natural ``wstETH -> rETH`` buy
+      (``wsteth_in_wei = -amount0``, ``reth_out_wei = amount1``).
+    - ``amount0 > 0`` and ``amount1 < 0``: reverse ``rETH -> wstETH`` sell.
+    """
+    if not isinstance(log, Mapping):
+        _malformed("v4 swap log must be an object")
+    if log.get("removed") is not False:
+        _malformed("removed or unflagged v4 swap log rejected")
+    if parse_address(log.get("address"), "v4_swap.address") != UNIV4_POOL_MANAGER:
+        _malformed("v4 swap log address is not UniV4 PoolManager")
+    block_number = parse_qty(log.get("blockNumber"), "v4_swap.blockNumber")
+    if block_number != expected_block_number:
+        _malformed(f"v4 swap log blockNumber {block_number} != expected {expected_block_number}")
+    block_hash = parse_hash32(log.get("blockHash"), "v4_swap.blockHash")
+    if block_hash != expected_block_hash:
+        raise WstethShadowFault(
+            f"v4_swaps:{expected_block_number}",
+            "ReorgDetected",
+            f"v4 swap log blockHash {block_hash} != header {expected_block_hash}",
+        )
+    topics = log.get("topics")
+    if not isinstance(topics, list) or len(topics) != 3:
+        _malformed("UniV4 Swap log must have exactly three topics")
+    if parse_hash32(topics[0], "v4_swap.topic0") != UNIV4_SWAP_TOPIC0:
+        _malformed("v4 swap log topic0 is not UniV4 Swap")
+    pool_id = parse_hash32(topics[1], "v4_swap.topic1")
+    if pool_id not in _NATURAL_V4_SWAP_POOL_ID_SET:
+        _malformed(f"v4 swap log pool_id {pool_id} is not a canonical wstETH/rETH pool")
+    topic2 = parse_hash32(topics[2], "v4_swap.topic2")
+    if topic2[2:26] != "0" * 24:
+        _malformed("v4 swap sender topic has nonzero high bytes")
+    sender = "0x" + topic2[26:]
+    data_hex = log.get("data")
+    if not isinstance(data_hex, str) or re.fullmatch(r"0x[0-9a-fA-F]{384}", data_hex) is None:
+        _malformed("UniV4 Swap data must be six 32-byte words")
+    raw = bytes.fromhex(data_hex[2:])
+    amount0 = _abi_signed_word(raw[0:32], 128, "v4_swap.amount0")
+    amount1 = _abi_signed_word(raw[32:64], 128, "v4_swap.amount1")
+    sqrt_price_x96 = _word_uint(raw[64:96], "v4_swap.sqrtPriceX96", 160)
+    liquidity = _word_uint(raw[96:128], "v4_swap.liquidity", 128)
+    tick = _abi_signed_word(raw[128:160], 24, "v4_swap.tick")
+    fee_pips = _word_uint(raw[160:192], "v4_swap.fee", 24)
+    tx_hash = parse_hash32(log.get("transactionHash"), "v4_swap.transactionHash")
+    tx_index = parse_qty(log.get("transactionIndex"), "v4_swap.transactionIndex")
+    log_index = parse_qty(log.get("logIndex"), "v4_swap.logIndex")
+    if tx_index >= len(header_transactions) or header_transactions[tx_index] != tx_hash:
+        _malformed(f"v4 swap log tx_hash/tx_index {tx_hash}@{tx_index} disagrees with header")
+
+    if amount0 < 0 and amount1 > 0:
+        direction = "wsteth_to_reth"
+        wsteth_in_wei: str | None = str(-amount0)
+        reth_out_wei: str | None = str(amount1)
+    elif amount0 > 0 and amount1 < 0:
+        direction = "reth_to_wsteth"
+        wsteth_in_wei = None
+        reth_out_wei = None
+    else:
+        direction = "unknown"
+        wsteth_in_wei = None
+        reth_out_wei = None
+
+    return {
+        "block_number": block_number,
+        "block_hash": block_hash,
+        "tx_hash": tx_hash,
+        "tx_index": tx_index,
+        "log_index": log_index,
+        "pool_id": pool_id,
+        "sender": sender,
+        "amount0": str(amount0),
+        "amount1": str(amount1),
+        "direction": direction,
+        "wsteth_in_wei": wsteth_in_wei,
+        "reth_out_wei": reth_out_wei,
+        "sqrt_price_x96": str(sqrt_price_x96),
+        "liquidity": str(liquidity),
+        "tick": tick,
+        "fee_pips": fee_pips,
+    }
+
+
 def validate_burn_receipt_against_logs(
     receipt: object,
     *,
@@ -1250,12 +1360,15 @@ def run_wsteth_forward_shadow(
     max_ticks_per_pool: int = DEFAULT_MAX_TICKS_PER_POOL,
     our_executor_gas: int = DEFAULT_OUR_EXECUTOR_GAS,
     competitor_gas: int = DEFAULT_COMPETITOR_GAS,
+    capture_natural_v4_swaps: bool = False,
     http_post: HttpPost | None = None,
     clock: Callable[[], int] = _wall_ms,
     sleep_ms: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
     """Run the bounded, read-only ETH -> wstETH -> rETH 2-hop forward shadow capture."""
     validate_rpc_url(rpc_url)
+    if type(capture_natural_v4_swaps) is not bool:
+        raise TypeError("capture_natural_v4_swaps must be a bool")
     if type(max_blocks) is not int or not 1 <= max_blocks <= 10_000:
         raise ValueError("max_blocks must be an integer in 1..10000")
     if type(max_requests) is not int or not 1 <= max_requests <= 1_000_000:
@@ -1320,6 +1433,9 @@ def run_wsteth_forward_shadow(
     route_counts: Counter[str] = Counter()
     total_burns = 0
     total_receipts = 0
+    total_v4_swaps = 0
+    total_natural_v4_buys = 0
+    natural_v4_buys_by_pool: Counter[str] = Counter()
     blocks_with_minipools = 0
     total_verified_minipools = 0
     total_parent_predicted_quotes = 0
@@ -1347,6 +1463,10 @@ def run_wsteth_forward_shadow(
         "rocket_minipool_manager": ROCKET_MINIPOOL_MANAGER,
         "tokens_burned_topic0": TOKENS_BURNED_TOPIC0,
     }
+    if capture_natural_v4_swaps:
+        report_config["capture_natural_v4_swaps"] = True
+        report_config["univ4_swap_topic0"] = UNIV4_SWAP_TOPIC0
+        report_config["natural_v4_swap_pool_ids"] = list(NATURAL_V4_SWAP_POOL_IDS)
 
     client: httpx.Client | None = None
     if http_post is None:
@@ -1437,8 +1557,10 @@ def run_wsteth_forward_shadow(
             seen_block_hashes.add(block_hash)
             seen_transactions.update(txs)
 
-            # Need at least 2 RPCs (1 Multicall3 eth_call + 1 eth_getLogs) to process this block.
-            if rpc.remaining() < 2:
+            # Need 2 RPCs (1 Multicall3 eth_call + 1 TokensBurned eth_getLogs), or 3 when
+            # opt-in UniV4 natural Swap capture is enabled.
+            min_block_rpcs = 3 if capture_natural_v4_swaps else 2
+            if rpc.remaining() < min_block_rpcs:
                 raise WstethShadowFault(
                     "poll_head", "BudgetRefused", "insufficient budget for block state and logs"
                 )
@@ -1571,6 +1693,59 @@ def run_wsteth_forward_shadow(
             except (MalformedResponse, ValueError) as exc:
                 raise WstethShadowFault(stage_logs, "MalformedResponse", str(exc)) from exc
 
+            v4_swaps_evidence_id: int | None = None
+            decoded_v4_swaps: list[dict[str, Any]] = []
+            block_natural_buys = 0
+            if capture_natural_v4_swaps:
+                stage_v4 = f"v4_swaps:{block_number}"
+                v4_logs_raw = rpc.call(
+                    stage_v4,
+                    "eth_getLogs",
+                    [
+                        {
+                            "blockHash": block_hash,
+                            "address": UNIV4_POOL_MANAGER,
+                            "topics": [
+                                UNIV4_SWAP_TOPIC0,
+                                list(NATURAL_V4_SWAP_POOL_IDS),
+                            ],
+                        }
+                    ],
+                )
+                v4_swaps_evidence_id = rpc.count
+                if not isinstance(v4_logs_raw, list):
+                    raise WstethShadowFault(
+                        stage_v4, "MalformedResponse", "v4 swap logs must be a list"
+                    )
+                try:
+                    if not all(isinstance(entry, dict) for entry in v4_logs_raw):
+                        _malformed("each v4 swap log entry must be an object")
+                    ordered_v4_logs = sorted(
+                        v4_logs_raw,
+                        key=lambda entry: parse_qty(entry.get("logIndex"), "v4_swap.logIndex"),
+                    )
+                    seen_v4_log_indices: set[int] = set()
+                    for entry in ordered_v4_logs:
+                        swap_row = decode_natural_v4_swap_log(
+                            entry,
+                            expected_block_number=block_number,
+                            expected_block_hash=block_hash,
+                            header_transactions=txs,
+                        )
+                        if swap_row["log_index"] in seen_v4_log_indices:
+                            _malformed(f"duplicate v4 swap logIndex {swap_row['log_index']}")
+                        seen_v4_log_indices.add(swap_row["log_index"])
+                        decoded_v4_swaps.append(swap_row)
+                        if swap_row["direction"] == "wsteth_to_reth":
+                            block_natural_buys += 1
+                            natural_v4_buys_by_pool[str(swap_row["pool_id"])] += 1
+                except WstethShadowFault:
+                    raise
+                except (MalformedResponse, ValueError) as exc:
+                    raise WstethShadowFault(stage_v4, "MalformedResponse", str(exc)) from exc
+                total_v4_swaps += len(decoded_v4_swaps)
+                total_natural_v4_buys += block_natural_buys
+
             burns_by_tx: dict[str, list[dict[str, Any]]] = {}
             for burn in decoded_burns:
                 burns_by_tx.setdefault(burn["tx_hash"], []).append(burn)
@@ -1623,15 +1798,18 @@ def run_wsteth_forward_shadow(
                 total_verified_minipools += len(verified_minipools)
             total_parent_predicted_quotes += len(parent_predicted["quotes"])
 
-            block_records.append(
-                {
-                    **quote_commit,
-                    "logs_evidence_id": logs_evidence_id,
-                    "observed_burns": decoded_burns,
-                    "receipt_evidence_ids": receipt_evidence_ids,
-                    "receipt_route_classes": receipt_route_classes,
-                }
-            )
+            block_entry: dict[str, Any] = {
+                **quote_commit,
+                "logs_evidence_id": logs_evidence_id,
+                "observed_burns": decoded_burns,
+                "receipt_evidence_ids": receipt_evidence_ids,
+                "receipt_route_classes": receipt_route_classes,
+            }
+            if capture_natural_v4_swaps:
+                block_entry["v4_swaps_evidence_id"] = v4_swaps_evidence_id
+                block_entry["observed_v4_swaps"] = decoded_v4_swaps
+                block_entry["natural_v4_buys_count"] = block_natural_buys
+            block_records.append(block_entry)
 
         if len(block_records) == max_blocks and stop_reason == "in_progress":
             stop_reason = "max_blocks_reached"
@@ -1643,6 +1821,21 @@ def run_wsteth_forward_shadow(
             client.close()
 
     retrieved_at_ms = clock()
+    summary_fields: dict[str, Any] = {
+        "blocks_observed": len(block_records),
+        "burns_observed": total_burns,
+        "receipts_captured": total_receipts,
+        "blocks_with_verified_minipools": blocks_with_minipools,
+        "total_verified_minipools": total_verified_minipools,
+        "total_parent_predicted_quotes_issued": total_parent_predicted_quotes,
+        "route_class_counts": dict(sorted(route_counts.items())),
+    }
+    if capture_natural_v4_swaps:
+        summary_fields["v4_swaps_observed"] = total_v4_swaps
+        summary_fields["natural_v4_buys_observed"] = total_natural_v4_buys
+        summary_fields["natural_v4_buys_by_pool"] = {
+            pid: natural_v4_buys_by_pool[pid] for pid in CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS
+        }
     report_fields: dict[str, Any] = {
         "schema": SHADOW_REPORT_SCHEMA,
         "chain_id": CHAIN_ID,
@@ -1659,15 +1852,7 @@ def run_wsteth_forward_shadow(
         "polls_made": polls_made,
         "rpc_cost_usd": "0",
         "config": report_config,
-        "summary": {
-            "blocks_observed": len(block_records),
-            "burns_observed": total_burns,
-            "receipts_captured": total_receipts,
-            "blocks_with_verified_minipools": blocks_with_minipools,
-            "total_verified_minipools": total_verified_minipools,
-            "total_parent_predicted_quotes_issued": total_parent_predicted_quotes,
-            "route_class_counts": dict(sorted(route_counts.items())),
-        },
+        "summary": summary_fields,
         "blocks": block_records,
         "evidence": rpc.evidence,
         **_authority_flags(),
@@ -1742,6 +1927,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_COMPETITOR_GAS,
         help="Competitor benchmark gas units (default: 530916)",
     )
+    parser.add_argument(
+        "--capture-natural-v4-swaps",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: capture one additional blockHash-pinned eth_getLogs call per block on "
+            "UniV4 PoolManager for natural wstETH/rETH (0xf24af07c/0x5a28ed79) Swap logs"
+        ),
+    )
     return parser
 
 
@@ -1766,6 +1960,7 @@ def main(
             max_ticks_per_pool=args.max_ticks_per_pool,
             our_executor_gas=args.our_executor_gas,
             competitor_gas=args.competitor_gas,
+            capture_natural_v4_swaps=args.capture_natural_v4_swaps,
             http_post=http_post,
             clock=clock,
             sleep_ms=sleep_ms,
@@ -1780,24 +1975,21 @@ def main(
     ) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
-    print(
-        json.dumps(
-            {
-                "report": str(args.out / REPORT_NAME),
-                "report_sha256": report["report_sha256"],
-                "plan_sha256": report["config"]["wsteth_two_hop_plan"]["plan_sha256"],
-                "blocks_observed": report["summary"]["blocks_observed"],
-                "burns_observed": report["summary"]["burns_observed"],
-                "receipts_captured": report["summary"]["receipts_captured"],
-                "requests_used": report["requests_used"],
-                "stop_reason": report["stop_reason"],
-                "fault": report["fault"],
-                **_authority_flags(),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-    )
+    stdout_record: dict[str, Any] = {
+        "report": str(args.out / REPORT_NAME),
+        "report_sha256": report["report_sha256"],
+        "plan_sha256": report["config"]["wsteth_two_hop_plan"]["plan_sha256"],
+        "blocks_observed": report["summary"]["blocks_observed"],
+        "burns_observed": report["summary"]["burns_observed"],
+        "receipts_captured": report["summary"]["receipts_captured"],
+        "requests_used": report["requests_used"],
+        "stop_reason": report["stop_reason"],
+        "fault": report["fault"],
+        **_authority_flags(),
+    }
+    if args.capture_natural_v4_swaps:
+        stdout_record["natural_v4_buys_observed"] = report["summary"]["natural_v4_buys_observed"]
+    print(json.dumps(stdout_record, sort_keys=True, separators=(",", ":")))
     return 1 if report["fault"] is not None else 0
 
 
