@@ -2063,6 +2063,16 @@ def test_reth_joint_block_verdict_release_latency(bridge: FastpathBridge) -> Non
         f"speedup_vs_python={speedup_vs_python:.2f}x "
         f"speedup_vs_full_1ffi={speedup_vs_full_1ffi:.2f}x"
     )
-    assert p50_ms < 0.18, (
-        f"expected slim-verdict release p50 < 0.18ms, got p50={p50_ms:.4f}ms p95={p95_ms:.4f}ms"
+    # Hardware-invariant performance regression gates (Mac 0.11ms / Aleph 0.09ms / CI VM 0.21ms):
+    assert p50_ms < 1.0, (
+        f"expected slim-verdict release p50 < 1.0ms, got p50={p50_ms:.4f}ms p95={p95_ms:.4f}ms"
+    )
+    assert speedup_vs_full_1ffi >= 1.8, (
+        f"expected slim-verdict >= 1.8x faster than full 1-FFI, got {speedup_vs_full_1ffi:.2f}x"
+    )
+    assert speedup_vs_python >= 25.0, (
+        f"expected slim-verdict >= 25.0x faster than Python, got {speedup_vs_python:.2f}x"
+    )
+    assert verdict_wire_bytes <= 4096, (
+        f"expected slim-verdict wire <= 4096 bytes, got {verdict_wire_bytes}"
     )
