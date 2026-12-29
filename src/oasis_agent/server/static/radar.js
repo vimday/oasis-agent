@@ -5,6 +5,7 @@ const rethGateColumns = ["门禁", "状态", "详情"];
 const expired = "雷达快照已过期，旧数据已清除。";
 const shadowNonDirectBadge = "shadow_only / non-direct-gate";
 const sha256Pattern = /^[0-9a-f]{64}$/;
+const hash32Pattern = /^0x[0-9a-fA-F]{64}$/;
 const uintStrPattern = /^(?:0|[1-9][0-9]*)$/;
 const posUintStrPattern = /^[1-9][0-9]*$/;
 const gweiDecimalPattern = /^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
@@ -52,6 +53,139 @@ const attributionBurnSizeBuckets = [
   "0_2_to_1_0_reth",
   "gte_1_0_reth",
 ];
+const closeoutCoreRouteClasses = [
+  "inventory_only",
+  "direct_eth_reth",
+  "wsteth_two_hop",
+];
+const closeoutAtomicModes = ["atomic_ekubo", "atomic_wsteth_two_hop"];
+const closeoutAtomicModeToMainnetClass = {
+  atomic_ekubo: "direct_eth_reth",
+  atomic_wsteth_two_hop: "wsteth_two_hop",
+};
+const closeoutStaticGateStatus = "unchanged_not_evaluated_here";
+const closeoutProgressKeys = [
+  "runs_completed",
+  "target_runs",
+  "completion_bps",
+  "campaign_complete",
+  "from_block",
+  "to_block",
+  "blocks_span",
+  "zero_gap_verified",
+  "unique_receipts",
+  "conservation_verified_count",
+  "attribution_runs_scanned",
+  "attribution_raw_logs_verified_runs",
+  "total_reth_burned_wei",
+  "total_eth_redeemed_wei",
+  "requests_used",
+  "rpc_cost_usd_micros",
+];
+const closeoutRegimeKeys = [
+  "unknown_base_fee_count",
+  "low_base_fee_inventory_share_bps",
+  "mid_base_fee_inventory_share_bps",
+  "high_base_fee_inventory_share_bps",
+  "elevated_base_fee_inventory_share_bps",
+  "high_base_fee_wsteth_receipts",
+  "above_0_6_gwei_total_receipts",
+  "inventory_share_rises_with_base_fee",
+  "wsteth_eliminated_above_0_6_gwei",
+  "inventory_zero_priority_share_bps",
+  "direct_zero_priority_share_bps",
+  "wsteth_zero_priority_share_bps",
+  "burn_size_direct_whale_share_bps",
+  "burn_size_whale_total_receipts",
+  "burn_size_whale_direct_receipts",
+  "wsteth_reth_burned_wei",
+  "direct_reth_burned_wei",
+  "wsteth_vs_direct_volume_ratio",
+  "true_base_fee_buckets",
+  "bidding_channels",
+];
+const closeoutRegimeBucketKeys = [
+  "total_receipts",
+  "inventory_only_count",
+  "inventory_only_share_bps",
+  "direct_eth_reth_count",
+  "direct_eth_reth_share_bps",
+  "wsteth_two_hop_count",
+  "wsteth_two_hop_share_bps",
+  "total_reth_burned_wei",
+];
+const closeoutBiddingKeys = [
+  "known_priority_fee_count",
+  "unknown_priority_fee_count",
+  "zero_priority_fee_count",
+  "positive_priority_fee_count",
+  "zero_priority_share_bps",
+  "priority_fee_paid_sum_wei",
+  "median_priority_fee_wei",
+];
+const closeoutGasBenchmarksKeys = [
+  "mainnet_gas_used_by_route_class",
+  "pbs_drill_summary",
+  "osaka_anvil_vs_mainnet",
+];
+const closeoutGasQuantileKeys = ["n", "min", "p25", "median", "p75", "max"];
+const closeoutGasComparisonKeys = [
+  "executor_mode",
+  "mainnet_route_class",
+  "executed_gas_used",
+  "executed_scenarios",
+  "mainnet_sample_count",
+  "mainnet_min_gas",
+  "mainnet_p25_gas",
+  "mainnet_median_gas",
+  "delta_vs_median_gas",
+  "savings_vs_median_bps",
+  "delta_vs_p25_gas",
+  "savings_vs_p25_bps",
+  "delta_vs_min_gas",
+  "savings_vs_min_bps",
+  "beats_mainnet_min",
+];
+const closeoutPbsSummaryKeys = [
+  "schema",
+  "report_sha256",
+  "hardfork",
+  "fork_block_number",
+  "fork_block_hash",
+  "probe_size_reth_wei",
+  "all_scenarios_passed",
+  "all_invariants_passed",
+  "self_bid_collisions_admitted",
+  "self_bid_collisions_prevented",
+  "dynamic_regime_switching_verified",
+  "both_atomic_paths_executed_onchain",
+  "both_atomic_paths_selected_naturally",
+  "executed_atomic_gas_used",
+  "rust_dual_engine_consensus",
+  "lifecycle_calibration",
+];
+const closeoutSafetyKeys = [
+  "execution_eligible",
+  "release_permitted",
+  "promotion_evaluated",
+  "counts_toward_direct_5bps_gate",
+  "static_three_pool_5bps_gate_status",
+];
+const closeoutPbsRustConsensusKeys = [
+  "enabled",
+  "scenarios_verified",
+  "all_sha256_matched",
+  "median_rust_arbiter_us",
+];
+const closeoutPbsLifecycleKeys = [
+  "enabled",
+  "model_sha256",
+  "fast_lag_blocks",
+  "slow_lag_blocks",
+  "revert_share_of_miss_bps",
+  "scenarios_calibrated",
+  "raw_vs_calibrated_winner_flips",
+];
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -70,6 +204,47 @@ function isPosSafeInt(value) {
 
 function isUintStr(value) {
   return typeof value === "string" && uintStrPattern.test(value);
+}
+
+function isNonNegIntOrUintStr(value) {
+  return isNonNegSafeInt(value) || isUintStr(value);
+}
+
+function isPosIntOrUintStr(value) {
+  return isPosSafeInt(value) || (typeof value === "string" && posUintStrPattern.test(value));
+}
+
+function hasExactKeys(obj, keys) {
+  return isPlainObject(obj) &&
+    Object.keys(obj).length === keys.length &&
+    keys.every(key => Object.hasOwn(obj, key));
+}
+
+function bigintGcd(a, b) {
+  let x = a < 0n ? -a : a;
+  let y = b < 0n ? -b : b;
+  while (y !== 0n) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function closeoutShareBpsOrNull(count, total) {
+  return total <= 0 ? null : Math.floor((count * 10_000) / total);
+}
+
+function closeoutCompletionBps(runsCompleted, targetRuns) {
+  return Math.min(10_000, Math.floor((runsCompleted * 10_000) / targetRuns));
+}
+
+function closeoutSavingsBps(baselineGas, executedGas) {
+  const num = BigInt(baselineGas - executedGas) * 10_000n;
+  const den = BigInt(baselineGas);
+  const q = num / den;
+  const r = num % den;
+  return Number(r < 0n ? q - 1n : q);
 }
 
 function isOptIntRatio(value) {
@@ -319,22 +494,74 @@ function isValidArbiterRustParityEngine(ar, blocksEvaluated) {
   return ar.all_exact_sha256_matched === expectedAll;
 }
 
+function isValidJointBlockRustParity(jb, blocksEvaluated) {
+  if (!isLockedNonAuthority(jb) || jb.mode !== "shadow") return false;
+  if (
+    !isNonNegSafeInt(jb.blocks_compared) || jb.blocks_compared > blocksEvaluated ||
+    !isNonNegSafeInt(jb.blocks_all_exact) || jb.blocks_all_exact > jb.blocks_compared ||
+    !isNonNegSafeInt(jb.blocks_mismatched) ||
+    jb.blocks_mismatched !== jb.blocks_compared - jb.blocks_all_exact ||
+    !isNonNegSafeInt(jb.total_direct_pools_compared) ||
+    !isNonNegSafeInt(jb.total_two_hop_rungs_compared) ||
+    !isNonNegSafeInt(jb.total_stress_regimes_compared) ||
+    !isNonNegSafeInt(jb.total_crossovers_compared) ||
+    !isNonNegSafeInt(jb.total_mismatches) ||
+    (jb.blocks_mismatched > 0) !== (jb.total_mismatches > 0) ||
+    jb.total_mismatches < jb.blocks_mismatched ||
+    !isNonNegSafeInt(jb.median_python_us) ||
+    !isNonNegSafeInt(jb.median_rust_us) ||
+    !isNonNegSafeInt(jb.total_python_us) ||
+    !isNonNegSafeInt(jb.total_rust_us) ||
+    !isOptIntRatio(jb.speedup_ratio) ||
+    typeof jb.all_exact_matched !== "boolean"
+  ) {
+    return false;
+  }
+  if (
+    jb.blocks_compared === 0 &&
+    (jb.total_direct_pools_compared !== 0 || jb.total_two_hop_rungs_compared !== 0 ||
+      jb.total_stress_regimes_compared !== 0 || jb.total_crossovers_compared !== 0 ||
+      jb.median_python_us !== 0 || jb.median_rust_us !== 0 ||
+      jb.total_python_us !== 0 || jb.total_rust_us !== 0)
+  ) {
+    return false;
+  }
+  if (jb.median_python_us > jb.total_python_us || jb.median_rust_us > jb.total_rust_us) {
+    return false;
+  }
+  if (jb.total_rust_us === 0) {
+    if (jb.speedup_ratio !== null) return false;
+  } else {
+    if (jb.speedup_ratio === null) return false;
+    if (jb.total_python_us > 0 && jb.speedup_ratio.numerator < 1) return false;
+    if (jb.total_python_us === 0 && jb.speedup_ratio.numerator !== 0) return false;
+  }
+  const expectedAll = jb.blocks_compared > 0 &&
+    jb.blocks_mismatched === 0 &&
+    jb.total_mismatches === 0;
+  return jb.all_exact_matched === expectedAll;
+}
+
 function isValidRouteArbiterRustParity(rp, blocksEvaluated) {
   if (rp == null) return true;
   if (!isLockedNonAuthority(rp) || rp.mode !== "shadow") return false;
   const dr = rp.direct ?? null;
   const th = rp.two_hop ?? null;
   const ar = rp.arbiter ?? null;
-  if (dr === null && th === null && ar === null) return false;
+  const jb = rp.joint_block ?? null;
+  if (dr === null && th === null && ar === null && jb === null) return false;
   if (dr !== null && !isValidDirectRustParity(dr, blocksEvaluated)) return false;
   if (th !== null && !isValidTwoHopRustParity(th, blocksEvaluated)) return false;
   if (ar !== null && !isValidArbiterRustParityEngine(ar, blocksEvaluated)) return false;
+  if (jb !== null && !isValidJointBlockRustParity(jb, blocksEvaluated)) return false;
   const expectedAll = (dr !== null ? dr.all_zero_wei_matched : true) &&
     (th !== null ? th.all_zero_wei_matched : true) &&
-    (ar !== null ? ar.all_exact_sha256_matched : true);
+    (ar !== null ? ar.all_exact_sha256_matched : true) &&
+    (jb !== null ? jb.all_exact_matched : true);
   const expectedMismatches = (dr !== null ? dr.total_mismatches : 0) +
     (th !== null ? th.total_mismatches : 0) +
-    (ar !== null ? ar.total_mismatches : 0);
+    (ar !== null ? ar.total_mismatches : 0) +
+    (jb !== null ? jb.total_mismatches : 0);
   return typeof rp.all_matched === "boolean" &&
     rp.all_matched === expectedAll &&
     isNonNegSafeInt(rp.total_mismatches) &&
@@ -798,6 +1025,355 @@ function isValidCampaignAttribution(section) {
   return true;
 }
 
+function isValidCloseoutGasQuantiles(entry) {
+  if (!hasExactKeys(entry, closeoutGasQuantileKeys)) return false;
+  if (!isNonNegSafeInt(entry.n)) return false;
+  if (entry.n === 0) {
+    return attributionGasQuantileKeys.every(k => entry[k] === null);
+  }
+  const vals = attributionGasQuantileKeys.map(k => entry[k]);
+  if (!vals.every(isNonNegSafeInt)) return false;
+  for (let i = 1; i < vals.length; i += 1) {
+    if (vals[i] < vals[i - 1]) return false;
+  }
+  return true;
+}
+
+function isValidCloseoutPbsSummary(pbs) {
+  if (!hasExactKeys(pbs, closeoutPbsSummaryKeys)) return false;
+  if (
+    pbs.schema !== "oasis.reth-dynamic-pbs-drill.v1" ||
+    !isSha256(pbs.report_sha256) ||
+    !isCleanNonEmptyStr(pbs.hardfork) ||
+    !isNonNegSafeInt(pbs.fork_block_number) ||
+    typeof pbs.fork_block_hash !== "string" ||
+    !hash32Pattern.test(pbs.fork_block_hash) ||
+    !isUintStr(pbs.probe_size_reth_wei) ||
+    typeof pbs.all_scenarios_passed !== "boolean" ||
+    typeof pbs.all_invariants_passed !== "boolean" ||
+    !isNonNegSafeInt(pbs.self_bid_collisions_admitted) ||
+    !isNonNegSafeInt(pbs.self_bid_collisions_prevented) ||
+    typeof pbs.dynamic_regime_switching_verified !== "boolean" ||
+    typeof pbs.both_atomic_paths_executed_onchain !== "boolean" ||
+    (pbs.both_atomic_paths_selected_naturally !== null &&
+      typeof pbs.both_atomic_paths_selected_naturally !== "boolean")
+  ) {
+    return false;
+  }
+  const execGas = pbs.executed_atomic_gas_used;
+  if (!hasExactKeys(execGas, closeoutAtomicModes)) return false;
+  for (const mode of closeoutAtomicModes) {
+    const val = execGas[mode];
+    if (val !== null && !isPosSafeInt(val)) return false;
+  }
+  const expectedBoth = closeoutAtomicModes.every(m => execGas[m] !== null);
+  if (pbs.both_atomic_paths_executed_onchain !== expectedBoth) return false;
+  if (pbs.rust_dual_engine_consensus !== null) {
+    const rc = pbs.rust_dual_engine_consensus;
+    if (
+      !hasExactKeys(rc, closeoutPbsRustConsensusKeys) ||
+      typeof rc.enabled !== "boolean" ||
+      !isNonNegSafeInt(rc.scenarios_verified) ||
+      typeof rc.all_sha256_matched !== "boolean" ||
+      (rc.median_rust_arbiter_us !== null && !isNonNegSafeInt(rc.median_rust_arbiter_us))
+    ) {
+      return false;
+    }
+  }
+  if (pbs.lifecycle_calibration !== null) {
+    const lc = pbs.lifecycle_calibration;
+    if (
+      !hasExactKeys(lc, closeoutPbsLifecycleKeys) ||
+      typeof lc.enabled !== "boolean" ||
+      (lc.model_sha256 !== null && !isSha256(lc.model_sha256)) ||
+      (lc.enabled && lc.model_sha256 === null) ||
+      (lc.fast_lag_blocks !== null && !isPosSafeInt(lc.fast_lag_blocks)) ||
+      (lc.slow_lag_blocks !== null && !isPosSafeInt(lc.slow_lag_blocks)) ||
+      !isOptBpsInt(lc.revert_share_of_miss_bps) ||
+      (lc.scenarios_calibrated !== null && !isNonNegSafeInt(lc.scenarios_calibrated)) ||
+      (lc.raw_vs_calibrated_winner_flips !== null &&
+        !isNonNegSafeInt(lc.raw_vs_calibrated_winner_flips))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidCloseoutGasComparison(entry, mode, expectedGas, mainnetQuantiles) {
+  if (!hasExactKeys(entry, closeoutGasComparisonKeys)) return false;
+  const expectedRc = closeoutAtomicModeToMainnetClass[mode];
+  if (
+    entry.executor_mode !== mode ||
+    entry.mainnet_route_class !== expectedRc ||
+    !isPosSafeInt(entry.executed_gas_used) ||
+    entry.executed_gas_used !== expectedGas ||
+    !Array.isArray(entry.executed_scenarios) ||
+    !entry.executed_scenarios.every(isCleanNonEmptyStr) ||
+    !isNonNegSafeInt(entry.mainnet_sample_count) ||
+    entry.mainnet_sample_count !== mainnetQuantiles.n
+  ) {
+    return false;
+  }
+  if (
+    mainnetQuantiles.n === 0 ||
+    mainnetQuantiles.min === null ||
+    mainnetQuantiles.p25 === null ||
+    mainnetQuantiles.median === null
+  ) {
+    return entry.mainnet_min_gas === null &&
+      entry.mainnet_p25_gas === null &&
+      entry.mainnet_median_gas === null &&
+      entry.delta_vs_median_gas === null &&
+      entry.savings_vs_median_bps === null &&
+      entry.delta_vs_p25_gas === null &&
+      entry.savings_vs_p25_bps === null &&
+      entry.delta_vs_min_gas === null &&
+      entry.savings_vs_min_bps === null &&
+      entry.beats_mainnet_min === null;
+  }
+  const gMin = mainnetQuantiles.min;
+  const gP25 = mainnetQuantiles.p25;
+  const gMed = mainnetQuantiles.median;
+  const expSavMed = gMed <= 0 ? null : closeoutSavingsBps(gMed, expectedGas);
+  const expSavP25 = gP25 <= 0 ? null : closeoutSavingsBps(gP25, expectedGas);
+  const expSavMin = gMin <= 0 ? null : closeoutSavingsBps(gMin, expectedGas);
+  return entry.mainnet_min_gas === gMin &&
+    entry.mainnet_p25_gas === gP25 &&
+    entry.mainnet_median_gas === gMed &&
+    Number.isSafeInteger(entry.delta_vs_median_gas) &&
+    entry.delta_vs_median_gas === expectedGas - gMed &&
+    entry.savings_vs_median_bps === expSavMed &&
+    Number.isSafeInteger(entry.delta_vs_p25_gas) &&
+    entry.delta_vs_p25_gas === expectedGas - gP25 &&
+    entry.savings_vs_p25_bps === expSavP25 &&
+    Number.isSafeInteger(entry.delta_vs_min_gas) &&
+    entry.delta_vs_min_gas === expectedGas - gMin &&
+    entry.savings_vs_min_bps === expSavMin &&
+    entry.beats_mainnet_min === (expectedGas < gMin);
+}
+
+function isValidCampaignCloseout(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.chain_id == null &&
+      section.requests_used == null &&
+      section.campaign_progress == null &&
+      section.empirical_regime_validation == null &&
+      section.executor_gas_benchmarks == null &&
+      section.safety_and_gate_status == null;
+  }
+  if (
+    section.schema !== "oasis.reth-campaign-closeout.v1" ||
+    !isSha256(section.report_sha256) ||
+    section.chain_id !== 1 ||
+    section.requests_used !== 0
+  ) {
+    return false;
+  }
+
+  const safety = section.safety_and_gate_status;
+  if (
+    !hasExactKeys(safety, closeoutSafetyKeys) ||
+    !isLockedNonAuthority(safety) ||
+    safety.static_three_pool_5bps_gate_status !== closeoutStaticGateStatus
+  ) {
+    return false;
+  }
+
+  const cp = section.campaign_progress;
+  if (
+    !hasExactKeys(cp, closeoutProgressKeys) ||
+    !isNonNegSafeInt(cp.runs_completed) ||
+    !isPosSafeInt(cp.target_runs) ||
+    !isBpsInt(cp.completion_bps) ||
+    cp.completion_bps !== closeoutCompletionBps(cp.runs_completed, cp.target_runs) ||
+    typeof cp.campaign_complete !== "boolean" ||
+    cp.campaign_complete !== (cp.runs_completed >= cp.target_runs) ||
+    !isNonNegSafeInt(cp.from_block) ||
+    !isNonNegSafeInt(cp.to_block) ||
+    cp.to_block < cp.from_block ||
+    !isNonNegSafeInt(cp.blocks_span) ||
+    cp.blocks_span !== cp.to_block - cp.from_block + 1 ||
+    typeof cp.zero_gap_verified !== "boolean" ||
+    !isNonNegSafeInt(cp.unique_receipts) ||
+    !isNonNegSafeInt(cp.conservation_verified_count) ||
+    cp.conservation_verified_count > cp.unique_receipts ||
+    !isPosSafeInt(cp.attribution_runs_scanned) ||
+    !isNonNegSafeInt(cp.attribution_raw_logs_verified_runs) ||
+    cp.attribution_raw_logs_verified_runs > cp.attribution_runs_scanned ||
+    !isUintStr(cp.total_reth_burned_wei) ||
+    !isUintStr(cp.total_eth_redeemed_wei) ||
+    !isNonNegSafeInt(cp.requests_used) ||
+    !isNonNegSafeInt(cp.rpc_cost_usd_micros)
+  ) {
+    return false;
+  }
+
+  const ev = section.empirical_regime_validation;
+  if (
+    !hasExactKeys(ev, closeoutRegimeKeys) ||
+    !isNonNegSafeInt(ev.unknown_base_fee_count) ||
+    ev.unknown_base_fee_count > cp.unique_receipts ||
+    !hasExactKeys(ev.true_base_fee_buckets, attributionBaseFeeBuckets) ||
+    !hasExactKeys(ev.bidding_channels, closeoutCoreRouteClasses)
+  ) {
+    return false;
+  }
+  let bucketSum = 0;
+  for (const key of attributionBaseFeeBuckets) {
+    const b = ev.true_base_fee_buckets[key];
+    if (
+      !hasExactKeys(b, closeoutRegimeBucketKeys) ||
+      !isNonNegSafeInt(b.total_receipts) ||
+      !isNonNegSafeInt(b.inventory_only_count) ||
+      !isNonNegSafeInt(b.direct_eth_reth_count) ||
+      !isNonNegSafeInt(b.wsteth_two_hop_count) ||
+      b.inventory_only_count + b.direct_eth_reth_count + b.wsteth_two_hop_count > b.total_receipts ||
+      !isOptBpsInt(b.inventory_only_share_bps) ||
+      !isOptBpsInt(b.direct_eth_reth_share_bps) ||
+      !isOptBpsInt(b.wsteth_two_hop_share_bps) ||
+      b.inventory_only_share_bps !== closeoutShareBpsOrNull(b.inventory_only_count, b.total_receipts) ||
+      b.direct_eth_reth_share_bps !== closeoutShareBpsOrNull(b.direct_eth_reth_count, b.total_receipts) ||
+      b.wsteth_two_hop_share_bps !== closeoutShareBpsOrNull(b.wsteth_two_hop_count, b.total_receipts) ||
+      !isUintStr(b.total_reth_burned_wei)
+    ) {
+      return false;
+    }
+    bucketSum += b.total_receipts;
+  }
+  if (bucketSum !== cp.unique_receipts - ev.unknown_base_fee_count) return false;
+
+  const lowB = ev.true_base_fee_buckets.lt_0_1_gwei;
+  const midB = ev.true_base_fee_buckets["0_3_to_0_6_gwei"];
+  const highB = ev.true_base_fee_buckets["0_6_to_1_5_gwei"];
+  const gte15B = ev.true_base_fee_buckets.gte_1_5_gwei;
+  if (
+    ev.low_base_fee_inventory_share_bps !== lowB.inventory_only_share_bps ||
+    ev.mid_base_fee_inventory_share_bps !== midB.inventory_only_share_bps ||
+    ev.high_base_fee_inventory_share_bps !== highB.inventory_only_share_bps
+  ) {
+    return false;
+  }
+  const lowTot = lowB.total_receipts;
+  const lowInv = lowB.inventory_only_count;
+  const elevTot = midB.total_receipts + highB.total_receipts + gte15B.total_receipts;
+  const elevInv = midB.inventory_only_count + highB.inventory_only_count + gte15B.inventory_only_count;
+  if (ev.elevated_base_fee_inventory_share_bps !== closeoutShareBpsOrNull(elevInv, elevTot)) {
+    return false;
+  }
+  const expRises = lowTot === 0 || elevTot === 0
+    ? null
+    : (BigInt(elevInv) * BigInt(lowTot) > BigInt(lowInv) * BigInt(elevTot));
+  if (ev.inventory_share_rises_with_base_fee !== expRises) return false;
+
+  const above06Tot = highB.total_receipts + gte15B.total_receipts;
+  const highWst = highB.wsteth_two_hop_count + gte15B.wsteth_two_hop_count;
+  if (
+    ev.above_0_6_gwei_total_receipts !== above06Tot ||
+    ev.high_base_fee_wsteth_receipts !== highWst
+  ) {
+    return false;
+  }
+  const expElim = above06Tot === 0 ? null : highWst === 0;
+  if (ev.wsteth_eliminated_above_0_6_gwei !== expElim) return false;
+
+  for (const rc of closeoutCoreRouteClasses) {
+    const ch = ev.bidding_channels[rc];
+    if (
+      !hasExactKeys(ch, closeoutBiddingKeys) ||
+      !isNonNegSafeInt(ch.known_priority_fee_count) ||
+      !isNonNegSafeInt(ch.unknown_priority_fee_count) ||
+      !isNonNegSafeInt(ch.zero_priority_fee_count) ||
+      !isNonNegSafeInt(ch.positive_priority_fee_count) ||
+      ch.zero_priority_fee_count + ch.positive_priority_fee_count !== ch.known_priority_fee_count ||
+      ch.zero_priority_share_bps !== closeoutShareBpsOrNull(ch.zero_priority_fee_count, ch.known_priority_fee_count) ||
+      !isUintStr(ch.priority_fee_paid_sum_wei)
+    ) {
+      return false;
+    }
+    if (ch.known_priority_fee_count === 0) {
+      if (ch.median_priority_fee_wei !== null) return false;
+    } else if (!isNonNegIntOrUintStr(ch.median_priority_fee_wei)) {
+      return false;
+    }
+  }
+  if (
+    ev.inventory_zero_priority_share_bps !== ev.bidding_channels.inventory_only.zero_priority_share_bps ||
+    ev.direct_zero_priority_share_bps !== ev.bidding_channels.direct_eth_reth.zero_priority_share_bps ||
+    ev.wsteth_zero_priority_share_bps !== ev.bidding_channels.wsteth_two_hop.zero_priority_share_bps
+  ) {
+    return false;
+  }
+
+  if (
+    !isNonNegSafeInt(ev.burn_size_whale_total_receipts) ||
+    !isNonNegSafeInt(ev.burn_size_whale_direct_receipts) ||
+    ev.burn_size_whale_direct_receipts > ev.burn_size_whale_total_receipts ||
+    ev.burn_size_whale_total_receipts > cp.unique_receipts ||
+    ev.burn_size_direct_whale_share_bps !== closeoutShareBpsOrNull(
+      ev.burn_size_whale_direct_receipts,
+      ev.burn_size_whale_total_receipts
+    ) ||
+    !isUintStr(ev.wsteth_reth_burned_wei) ||
+    !isUintStr(ev.direct_reth_burned_wei)
+  ) {
+    return false;
+  }
+  const wstWei = BigInt(ev.wsteth_reth_burned_wei);
+  const dirWei = BigInt(ev.direct_reth_burned_wei);
+  const ratio = ev.wsteth_vs_direct_volume_ratio;
+  if (dirWei === 0n) {
+    if (ratio !== null) return false;
+  } else {
+    if (
+      !hasExactKeys(ratio, ["numerator", "denominator"]) ||
+      !isNonNegIntOrUintStr(ratio.numerator) ||
+      !isPosIntOrUintStr(ratio.denominator)
+    ) {
+      return false;
+    }
+    const rNum = BigInt(ratio.numerator);
+    const rDen = BigInt(ratio.denominator);
+    if (bigintGcd(rNum, rDen) !== 1n || rNum * dirWei !== wstWei * rDen) return false;
+  }
+
+  const gb = section.executor_gas_benchmarks;
+  if (
+    !hasExactKeys(gb, closeoutGasBenchmarksKeys) ||
+    !hasExactKeys(gb.mainnet_gas_used_by_route_class, closeoutCoreRouteClasses) ||
+    !closeoutCoreRouteClasses.every(
+      rc => isValidCloseoutGasQuantiles(gb.mainnet_gas_used_by_route_class[rc])
+    )
+  ) {
+    return false;
+  }
+  if (gb.pbs_drill_summary === null) {
+    return gb.osaka_anvil_vs_mainnet === null;
+  }
+  if (
+    !isValidCloseoutPbsSummary(gb.pbs_drill_summary) ||
+    !hasExactKeys(gb.osaka_anvil_vs_mainnet, closeoutAtomicModes)
+  ) {
+    return false;
+  }
+  for (const mode of closeoutAtomicModes) {
+    const execGas = gb.pbs_drill_summary.executed_atomic_gas_used[mode];
+    const cmp = gb.osaka_anvil_vs_mainnet[mode];
+    if (execGas === null) {
+      if (cmp !== null) return false;
+    } else {
+      const mainnetRc = closeoutAtomicModeToMainnetClass[mode];
+      if (!isValidCloseoutGasComparison(cmp, mode, execGas, gb.mainnet_gas_used_by_route_class[mainnetRc])) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -805,6 +1381,7 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_route_arbiter", isValidRouteArbiter],
     ["opportunity_lifecycle", isValidOpportunityLifecycle],
     ["reth_campaign_attribution", isValidCampaignAttribution],
+    ["reth_campaign_closeout", isValidCampaignCloseout],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -976,6 +1553,21 @@ function formatOptBps(value) {
   return value == null ? "Unknown" : `${fmtInt(value)} bps`;
 }
 
+function formatBpsPct(bps) {
+  if (bps == null || !Number.isSafeInteger(bps)) return "Unknown";
+  const sign = bps < 0 ? "-" : "";
+  const abs = Math.abs(bps);
+  const whole = Math.floor(abs / 100);
+  const frac = String(abs % 100).padStart(2, "0");
+  return `${sign}${fmtInt(whole)}.${frac}%`;
+}
+
+function formatSignedBpsPct(bps) {
+  if (bps == null || !Number.isSafeInteger(bps)) return "Unknown";
+  const prefix = bps > 0 ? "+" : "";
+  return `${prefix}${formatBpsPct(bps)}`;
+}
+
 function formatTierCounts(tierCounts) {
   return lifecycleTiers.map(tier => `${tier}=${fmtInt(tierCounts[tier])}`).join(", ");
 }
@@ -1009,10 +1601,25 @@ function formatRouteArbiterParityText(rp) {
       `(${fmtInt(ar.total_mismatches)} mismatches, median py=${fmtInt(ar.median_python_us)} µs / rust=${fmtInt(ar.median_rust_us)} µs, speedup=${formatSpeedupRatio(ar.speedup_ratio)})`
     );
   }
+  if (rp.joint_block) {
+    const jb = rp.joint_block;
+    parts.push(
+      `single_ffi_joint_block=${fmtInt(jb.blocks_all_exact)}/${fmtInt(jb.blocks_compared)} ` +
+      `(pools=${fmtInt(jb.total_direct_pools_compared)}, rungs=${fmtInt(jb.total_two_hop_rungs_compared)}, ` +
+      `stress=${fmtInt(jb.total_stress_regimes_compared)}, crossovers=${fmtInt(jb.total_crossovers_compared)}, ` +
+      `${fmtInt(jb.total_mismatches)} mismatches, ` +
+      `median py=${fmtInt(jb.median_python_us)} µs / rust=${fmtInt(jb.median_rust_us)} µs, speedup=${formatSpeedupRatio(jb.speedup_ratio)})`
+    );
+  }
   return parts.join(" · ");
 }
 
 function formatRouteArbiterParityCardLabel(rp) {
+  if (rp.joint_block) {
+    if (rp.direct && rp.two_hop && rp.arbiter) return "Tri-Rust + Single-FFI Arbiter Parity";
+    if (!rp.direct && !rp.two_hop && !rp.arbiter) return "Single-FFI Joint-Block Parity";
+    return "Rust + Single-FFI Arbiter Parity";
+  }
   if (rp.direct && rp.two_hop && rp.arbiter) return "Tri-Rust Arbiter Parity";
   if (rp.direct) return "Rust Arbiter Parity (Direct)";
   return "Dual-Rust Arbiter Parity";
@@ -1023,6 +1630,7 @@ function formatRouteArbiterParityCardValue(rp) {
   if (rp.direct) latParts.push(`direct ${fmtInt(rp.direct.median_rust_us)} µs`);
   if (rp.two_hop) latParts.push(`2-hop ${fmtInt(rp.two_hop.median_rust_us)} µs`);
   if (rp.arbiter) latParts.push(`arbiter ${fmtInt(rp.arbiter.median_rust_us)} µs`);
+  if (rp.joint_block) latParts.push(`single-ffi ${fmtInt(rp.joint_block.median_rust_us)} µs`);
   const status = rp.all_matched
     ? "0 mismatches · exact SHA-256/0-wei"
     : `${fmtInt(rp.total_mismatches)} mismatches`;
@@ -1062,6 +1670,14 @@ function formatRouteArbiterParityBadges(rp) {
         : `arbiter Rust: ${fmtInt(ar.total_mismatches)} mismatches`
     ));
   }
+  if (rp.joint_block) {
+    const jb = rp.joint_block;
+    badges.push(badgeHtml(
+      jb.all_exact_matched
+        ? `Single-FFI: exact (${fmtInt(jb.median_rust_us)} µs)`
+        : `Single-FFI: ${fmtInt(jb.total_mismatches)} mismatches`
+    ));
+  }
   return badges.join(" ");
 }
 
@@ -1090,8 +1706,9 @@ function renderRethBurn(rethBurn) {
   const ra = rethBurn.reth_route_arbiter ?? null;
   const ol = rethBurn.opportunity_lifecycle ?? null;
   const ca = rethBurn.reth_campaign_attribution ?? null;
+  const cc = rethBurn.reth_campaign_closeout ?? null;
   const hasWaveSections = Boolean(
-    mp?.available || wf?.available || ra?.available || ol?.available || ca?.available
+    mp?.available || wf?.available || ra?.available || ol?.available || ca?.available || cc?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -1197,6 +1814,14 @@ function renderRethBurn(rethBurn) {
         value: `${fmtInt(totalZero)} / ${fmtInt(totalKnown)} (${fmtInt(zeroShareBps)} bps)`,
       });
     }
+  }
+  if (cc?.available) {
+    const cp = cc.campaign_progress;
+    const pctText = formatBpsPct(cp.completion_bps);
+    statsCards.push({
+      label: "7-Day Campaign Closeout (Runs / Target)",
+      value: `${fmtInt(cp.runs_completed)} / ${fmtInt(cp.target_runs)} (${pctText})${cp.campaign_complete ? " · COMPLETE" : ""}`,
+    });
   }
   renderStats("radar-reth-stats", statsCards);
 
@@ -1525,6 +2150,90 @@ function renderRethBurn(rethBurn) {
     } else {
       detailLines.push("Campaign Attribution: Not loaded");
       tableRows.push([esc("Campaign Attribution"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (cc?.available) {
+      const cp = cc.campaign_progress;
+      const ev = cc.empirical_regime_validation;
+      const gb = cc.executor_gas_benchmarks;
+      const pctText = formatBpsPct(cp.completion_bps);
+      const invRisesText = ev.inventory_share_rises_with_base_fee === null
+        ? "Unknown"
+        : String(ev.inventory_share_rises_with_base_fee);
+      const wstElimText = ev.wsteth_eliminated_above_0_6_gwei === null
+        ? "Unknown"
+        : String(ev.wsteth_eliminated_above_0_6_gwei);
+      const ccSummary = [
+        `runs=${fmtInt(cp.runs_completed)}/${fmtInt(cp.target_runs)} (${pctText}, complete=${cp.campaign_complete})`,
+        `blocks=${fmtInt(cp.from_block)}–${fmtInt(cp.to_block)} (span=${fmtInt(cp.blocks_span)}, zero_gap=${cp.zero_gap_verified})`,
+        `receipts=${fmtInt(cp.unique_receipts)} (conservation=${fmtInt(cp.conservation_verified_count)})`,
+        `gate=${cc.safety_and_gate_status.static_three_pool_5bps_gate_status}`,
+      ].join(" · ");
+      detailLines.push(
+        `7-Day Campaign Closeout [${shadowNonDirectBadge}] · ${ccSummary} · sha256=${short(cc.report_sha256, 12)}`
+      );
+      detailLines.push(
+        `Campaign Closeout Regime Validation: ` +
+        `inventory_share_rises_with_base_fee=${invRisesText} ` +
+        `(low=${formatOptBps(ev.low_base_fee_inventory_share_bps)}, elevated=${formatOptBps(ev.elevated_base_fee_inventory_share_bps)}) · ` +
+        `wsteth_eliminated_above_0_6_gwei=${wstElimText} ` +
+        `(above_0_6_wsteth=${fmtInt(ev.high_base_fee_wsteth_receipts)}/${fmtInt(ev.above_0_6_gwei_total_receipts)}) · ` +
+        `unknown_base_fee=${fmtInt(ev.unknown_base_fee_count)}`
+      );
+      tableRows.push([
+        esc("7-Day Campaign Closeout"),
+        [
+          badgeHtml(shadowNonDirectBadge),
+          badgeHtml(`${fmtInt(cp.runs_completed)}/${fmtInt(cp.target_runs)} (${pctText})`),
+          badgeHtml(`inventory_share_rises_with_base_fee=${invRisesText}`),
+          badgeHtml(`wsteth_eliminated_above_0_6_gwei=${wstElimText}`),
+        ].join(" "),
+        `${esc(ccSummary)} · ${digestHtml(cc.report_sha256)}`,
+      ]);
+      if (gb.pbs_drill_summary && gb.osaka_anvil_vs_mainnet) {
+        const pbs = gb.pbs_drill_summary;
+        const gasSummaryParts = [];
+        for (const mode of closeoutAtomicModes) {
+          const cmp = gb.osaka_anvil_vs_mainnet[mode];
+          if (!cmp) continue;
+          const beatsText = cmp.beats_mainnet_min === null ? "Unknown" : String(cmp.beats_mainnet_min);
+          const vsMedPct = formatSignedBpsPct(cmp.savings_vs_median_bps);
+          const vsMinPct = formatSignedBpsPct(cmp.savings_vs_min_bps);
+          gasSummaryParts.push(
+            `${cmp.executor_mode}=${fmtInt(cmp.executed_gas_used)} gas vs ${cmp.mainnet_route_class} ` +
+            `(vs_median=${vsMedPct}, vs_min=${vsMinPct}, beats_mainnet_min=${beatsText})`
+          );
+          const cmpBadges = [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`beats_mainnet_min=${beatsText}`),
+          ];
+          if (cmp.savings_vs_median_bps !== null) {
+            cmpBadges.push(badgeHtml(`vs_median=${vsMedPct}`));
+          }
+          const cmpDetail = [
+            `hardfork=${pbs.hardfork}`,
+            `executed_gas=${fmtInt(cmp.executed_gas_used)}`,
+            `mainnet(n=${fmtInt(cmp.mainnet_sample_count)}, min=${cmp.mainnet_min_gas == null ? "Unknown" : fmtInt(cmp.mainnet_min_gas)}, p25=${cmp.mainnet_p25_gas == null ? "Unknown" : fmtInt(cmp.mainnet_p25_gas)}, median=${cmp.mainnet_median_gas == null ? "Unknown" : fmtInt(cmp.mainnet_median_gas)})`,
+            `vs_median=${vsMedPct} (${cmp.delta_vs_median_gas == null ? "Unknown" : fmtInt(cmp.delta_vs_median_gas)} gas)`,
+            `vs_min=${vsMinPct} (${cmp.delta_vs_min_gas == null ? "Unknown" : fmtInt(cmp.delta_vs_min_gas)} gas)`,
+            `beats_mainnet_min=${beatsText}`,
+            `scenarios=[${cmp.executed_scenarios.join(", ")}]`,
+          ].join(" · ");
+          tableRows.push([
+            esc(`Osaka Anvil vs Mainnet · ${cmp.executor_mode} (${cmp.mainnet_route_class})`),
+            cmpBadges.join(" "),
+            esc(cmpDetail),
+          ]);
+        }
+        if (gasSummaryParts.length) {
+          detailLines.push(
+            `Campaign Closeout Osaka Anvil vs Mainnet (${pbs.hardfork} blk ${fmtInt(pbs.fork_block_number)}): ${gasSummaryParts.join(" · ")}`
+          );
+        }
+      }
+    } else {
+      detailLines.push("Campaign Closeout: Not loaded");
+      tableRows.push([esc("Campaign Closeout"), badgeHtml("Not loaded"), esc("Not loaded")]);
     }
   }
   $("radar-reth-detail").textContent = detailLines.join("\n");
