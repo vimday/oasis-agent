@@ -20,12 +20,15 @@ use crate::graph_arb::{
     BatchRouteInput, BatchSimulationReport, ComboOptimizeOptions, ComboOptimizeReport,
     CycleCandidate, CycleScanReport, CycleScanRequest, PoolGraph, PoolState, ScanCyclesOptions,
 };
+use crate::opportunity_lifecycle::calibrate_opportunity_lifecycle_wire_json;
 use crate::pool_math::{
     amount0_delta, amount1_delta, amounts_for_liquidity, serde_u128_str, sqrt_price_at_tick,
 };
+use crate::reth_arbiter::{RethArbiterRequest, evaluate_reth_arbiter_wire_json};
 use crate::reth_block::{RethBlockEvalRequest, evaluate_reth_block};
 use crate::reth_burn::{RethBurnRequest, evaluate_reth_burn_ev};
 use crate::u256_math::U256;
+use crate::wsteth_two_hop::{WstethTwoHopRequest, evaluate_wsteth_two_hop};
 
 const MAX_FFI_JSON_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GRAPH_SESSIONS: usize = 16;
@@ -1193,17 +1196,142 @@ pub unsafe extern "C" fn oasis_evaluate_reth_block_json(
     }
 }
 
+fn evaluate_wsteth_two_hop_json_inner(raw: &str) -> anyhow::Result<String> {
+    let req: WstethTwoHopRequest = serde_json::from_str(raw)?;
+    let report = evaluate_wsteth_two_hop(&req)?;
+    serialize_ok(report)
+}
+
+/// Evaluate a batched `ETH -> wstETH -> rETH` two-hop multi-tick exact-output quote,
+/// best-pool selector, and gas break-even check in ONE C-ABI JSON call.
+/// Callers must free the returned pointer with `oasis_core_free_str`.
+///
+/// # Safety
+/// `request_json` must either be null or point to a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oasis_evaluate_wsteth_two_hop_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if request_json.is_null() {
+            return serialize_err("invalid_input: null request_json");
+        }
+        // SAFETY: Caller guarantees `request_json` points to a valid NUL-terminated C string.
+        let cstr = unsafe { std::ffi::CStr::from_ptr(request_json) };
+        let bytes = cstr.to_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_FFI_JSON_BYTES {
+            return serialize_err("invalid_input: empty or oversized buffer");
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => match evaluate_wsteth_two_hop_json_inner(text) {
+                Ok(json_out) => json_out,
+                Err(err) => serialize_err(&err.to_string()),
+            },
+            Err(err) => serialize_err(&format!("invalid_utf8: {err}")),
+        }
+    }));
+
+    match outcome {
+        Ok(json_out) => into_c_string_ptr(json_out),
+        Err(_) => into_c_string_ptr(String::from(r#"{"ok":false,"error":"internal_panic"}"#)),
+    }
+}
+
+fn arbitrate_reth_burn_json_inner(raw: &str) -> anyhow::Result<String> {
+    let req: RethArbiterRequest = serde_json::from_str(raw)?;
+    Ok(evaluate_reth_arbiter_wire_json(&req)?)
+}
+
+/// Evaluate a unified cross-venue Rocket Pool rETH burn route arbitration decision
+/// (plus optional multi-regime base-fee stress sweep, pairwise route-family crossovers,
+/// and stateless bidirectional anti-self-bid arrival-order audit) in ONE C-ABI JSON call.
+/// Callers must free the returned pointer with `oasis_core_free_str`.
+///
+/// # Safety
+/// `request_json` must either be null or point to a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oasis_arbitrate_reth_burn_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if request_json.is_null() {
+            return serialize_err("invalid_input: null request_json");
+        }
+        // SAFETY: Caller guarantees `request_json` points to a valid NUL-terminated C string.
+        let cstr = unsafe { std::ffi::CStr::from_ptr(request_json) };
+        let bytes = cstr.to_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_FFI_JSON_BYTES {
+            return serialize_err("invalid_input: empty or oversized buffer");
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => match arbitrate_reth_burn_json_inner(text) {
+                Ok(json_out) => json_out,
+                Err(err) => serialize_err(&err.to_string()),
+            },
+            Err(err) => serialize_err(&format!("invalid_utf8: {err}")),
+        }
+    }));
+
+    match outcome {
+        Ok(json_out) => into_c_string_ptr(json_out),
+        Err(_) => into_c_string_ptr(String::from(r#"{"ok":false,"error":"internal_panic"}"#)),
+    }
+}
+
+fn calibrate_opportunity_lifecycle_json_inner(raw: &str) -> anyhow::Result<String> {
+    Ok(calibrate_opportunity_lifecycle_wire_json(raw)?)
+}
+
+/// Calibrate empirical pool opportunity lifecycle, block-lag survival, residual net retention,
+/// price/liquidity churn, burn competition, and deterministic 4-tier scheduling classification
+/// (with canonical `model_sha256` sealing) in ONE C-ABI JSON call.
+/// Callers must free the returned pointer with `oasis_core_free_str`.
+///
+/// # Safety
+/// `request_json` must either be null or point to a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oasis_calibrate_opportunity_lifecycle_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if request_json.is_null() {
+            return serialize_err("invalid_input: null request_json");
+        }
+        // SAFETY: Caller guarantees `request_json` points to a valid NUL-terminated C string.
+        let cstr = unsafe { std::ffi::CStr::from_ptr(request_json) };
+        let bytes = cstr.to_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_FFI_JSON_BYTES {
+            return serialize_err("invalid_input: empty or oversized buffer");
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => match calibrate_opportunity_lifecycle_json_inner(text) {
+                Ok(json_out) => json_out,
+                Err(err) => serialize_err(&err.to_string()),
+            },
+            Err(err) => serialize_err(&format!("invalid_utf8: {err}")),
+        }
+    }));
+
+    match outcome {
+        Ok(json_out) => into_c_string_ptr(json_out),
+        Err(_) => into_c_string_ptr(String::from(r#"{"ok":false,"error":"internal_panic"}"#)),
+    }
+}
+
 /// Free a string previously returned by `oasis_core_eval_json`,
 /// `oasis_evaluate_reth_burn_json`, `oasis_evaluate_cl_depth_json`,
 /// `oasis_optimize_cl_split_json`, `oasis_optimize_cl_split_ladder_json`,
-/// `oasis_scan_tick_bitmaps_json`, or `oasis_evaluate_reth_block_json`.
+/// `oasis_scan_tick_bitmaps_json`, `oasis_evaluate_reth_block_json`,
+/// `oasis_evaluate_wsteth_two_hop_json`, `oasis_arbitrate_reth_burn_json`,
+/// or `oasis_calibrate_opportunity_lifecycle_json`.
 ///
 /// # Safety
 /// `ptr` must either be null or a pointer previously returned by `oasis_core_eval_json`,
 /// `oasis_evaluate_reth_burn_json`, `oasis_evaluate_cl_depth_json`,
 /// `oasis_optimize_cl_split_json`, `oasis_optimize_cl_split_ladder_json`,
-/// `oasis_scan_tick_bitmaps_json`, or `oasis_evaluate_reth_block_json` that has not already
-/// been freed.
+/// `oasis_scan_tick_bitmaps_json`, `oasis_evaluate_reth_block_json`,
+/// `oasis_evaluate_wsteth_two_hop_json`, `oasis_arbitrate_reth_burn_json`,
+/// or `oasis_calibrate_opportunity_lifecycle_json` that has not already been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oasis_core_free_str(ptr: *mut c_char) {
     if ptr.is_null() {
@@ -2128,5 +2256,301 @@ mod tests {
                 .unwrap()
                 > 0
         );
+    }
+
+    #[test]
+    fn ffi_evaluate_wsteth_two_hop_json_roundtrip_and_fail_closed() {
+        let null_ptr = unsafe { oasis_evaluate_wsteth_two_hop_json(std::ptr::null()) };
+        let null_resp: Value = serde_json::from_str(&read_and_free(null_ptr)).unwrap();
+        assert_eq!(null_resp["ok"], false);
+
+        let empty = CString::new("").unwrap();
+        let empty_ptr = unsafe { oasis_evaluate_wsteth_two_hop_json(empty.as_ptr()) };
+        let empty_resp: Value = serde_json::from_str(&read_and_free(empty_ptr)).unwrap();
+        assert_eq!(empty_resp["ok"], false);
+
+        let float_req =
+            CString::new(r#"{"ekubo_pool":{},"v4_pools":[],"reth_out_sizes_wei":[1.5]}"#).unwrap();
+        let float_ptr = unsafe { oasis_evaluate_wsteth_two_hop_json(float_req.as_ptr()) };
+        let float_resp: Value = serde_json::from_str(&read_and_free(float_ptr)).unwrap();
+        assert_eq!(float_resp["ok"], false);
+
+        let valid_req = CString::new(
+            serde_json::to_string(&json!({
+                "ekubo_pool": {
+                    "pool_id": crate::wsteth_two_hop::EKUBO_ETH_WSTETH_POOL_ID,
+                    "venue": crate::wsteth_two_hop::EKUBO_ETH_WSTETH_VENUE,
+                    "protocol": "ekubo",
+                    "address": crate::wsteth_two_hop::EKUBO_CORE,
+                    "orientation": "eth_wsteth",
+                    "token0": crate::wsteth_two_hop::ZERO_ADDRESS,
+                    "token1": crate::wsteth_two_hop::WSTETH_TOKEN,
+                    "pool_config": crate::wsteth_two_hop::EKUBO_ETH_WSTETH_POOL_CONFIG,
+                    "tick_spacing": 100,
+                    "fee_u64": "922337203685478",
+                    "sqrt_ratio_raw": "37507896968367369079062658470",
+                    "fixed_sqrt_ratio_x128": "304098396362563123369168418422101377024",
+                    "tick": -224849,
+                    "liquidity": "1280718491661846044347444",
+                    "usable": true,
+                    "status": "ok"
+                },
+                "v4_pools": [
+                    {
+                        "pool_id": crate::wsteth_two_hop::UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+                        "venue": crate::wsteth_two_hop::UNIV4_WSTETH_RETH_PRIMARY_VENUE,
+                        "protocol": "univ4",
+                        "address": crate::wsteth_two_hop::UNIV4_POOL_MANAGER,
+                        "orientation": "wsteth_reth",
+                        "currency0": crate::wsteth_two_hop::WSTETH_TOKEN,
+                        "currency1": crate::wsteth_two_hop::RETH_TOKEN,
+                        "hooks": crate::wsteth_two_hop::ZERO_ADDRESS,
+                        "lp_fee_pips": 100,
+                        "protocol_fee": 102425,
+                        "swap_fee_pips": 125,
+                        "tick_spacing": 1,
+                        "sqrt_price_x96": "82344928861601755522932526453",
+                        "tick": 771,
+                        "liquidity": "22736421999769337835184",
+                        "usable": true,
+                        "status": "ok"
+                    },
+                    {
+                        "pool_id": crate::wsteth_two_hop::UNIV4_WSTETH_RETH_SECONDARY_POOL_ID,
+                        "venue": crate::wsteth_two_hop::UNIV4_WSTETH_RETH_SECONDARY_VENUE,
+                        "protocol": "univ4",
+                        "address": crate::wsteth_two_hop::UNIV4_POOL_MANAGER,
+                        "orientation": "wsteth_reth",
+                        "currency0": crate::wsteth_two_hop::WSTETH_TOKEN,
+                        "currency1": crate::wsteth_two_hop::RETH_TOKEN,
+                        "hooks": crate::wsteth_two_hop::ZERO_ADDRESS,
+                        "lp_fee_pips": 2500,
+                        "protocol_fee": 1638800,
+                        "swap_fee_pips": 2899,
+                        "tick_spacing": 25,
+                        "sqrt_price_x96": "82381538302586703777898095756",
+                        "tick": 780,
+                        "liquidity": "6439470205406877788495",
+                        "usable": true,
+                        "status": "ok"
+                    }
+                ],
+                "reth_out_sizes_wei": [
+                    "100000000000000000",
+                    "1000000000000000000"
+                ],
+                "exchange_rate_wad": "1178627113708307255",
+                "gas_used": 271555,
+                "base_fee_wei": "53413247"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let valid_ptr = unsafe { oasis_evaluate_wsteth_two_hop_json(valid_req.as_ptr()) };
+        let valid_resp: Value = serde_json::from_str(&read_and_free(valid_ptr)).unwrap();
+        assert_eq!(valid_resp["ok"], true, "{valid_resp}");
+        let res = &valid_resp["result"];
+        assert_eq!(res["schema"], "oasis.rust-wsteth-two-hop-eval.v1");
+        assert_eq!(res["counts_toward_direct_5bps_gate"], false);
+        assert_eq!(res["execution_eligible"], false);
+        assert_eq!(res["release_permitted"], false);
+        assert_eq!(res["promotion_evaluated"], false);
+        let rows = res["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["wsteth_intermediate_wei"], "92585201934505763");
+        assert_eq!(rows[0]["eth_in_wei"], "115934837770908812");
+        assert_eq!(
+            rows[1]["selected_v4_pool_id"],
+            crate::wsteth_two_hop::UNIV4_WSTETH_RETH_SECONDARY_POOL_ID
+        );
+        assert_eq!(rows[1]["eth_in_wei"], "1161710151682273311");
+    }
+
+    #[test]
+    fn ffi_arbitrate_reth_burn_json_roundtrip_and_fail_closed() {
+        let null_ptr = unsafe { oasis_arbitrate_reth_burn_json(std::ptr::null()) };
+        let null_resp: Value = serde_json::from_str(&read_and_free(null_ptr)).unwrap();
+        assert_eq!(null_resp["ok"], false);
+
+        let empty = CString::new("").unwrap();
+        let empty_ptr = unsafe { oasis_arbitrate_reth_burn_json(empty.as_ptr()) };
+        let empty_resp: Value = serde_json::from_str(&read_and_free(empty_ptr)).unwrap();
+        assert_eq!(empty_resp["ok"], false);
+
+        let float_req = CString::new(
+            r#"{"block_number":26734269,"block_hash":"0x034365810000000000000000000000000000000000000000000000000000646f","collateral_epoch_id":"e","reth_burn_wei":1.5,"exchange_rate_wad":"1178627113708307255","base_fee_wei":"1671000","candidates":[]}"#,
+        )
+        .unwrap();
+        let float_ptr = unsafe { oasis_arbitrate_reth_burn_json(float_req.as_ptr()) };
+        let float_resp: Value = serde_json::from_str(&read_and_free(float_ptr)).unwrap();
+        assert_eq!(float_resp["ok"], false);
+
+        let unknown_req = CString::new(
+            r#"{"block_number":26734269,"block_hash":"0x034365810000000000000000000000000000000000000000000000000000646f","collateral_epoch_id":"e","reth_burn_wei":"100000000000000000","exchange_rate_wad":"1178627113708307255","base_fee_wei":"1671000","candidates":[],"rogue":1}"#,
+        )
+        .unwrap();
+        let unknown_ptr = unsafe { oasis_arbitrate_reth_burn_json(unknown_req.as_ptr()) };
+        let unknown_resp: Value = serde_json::from_str(&read_and_free(unknown_ptr)).unwrap();
+        assert_eq!(unknown_resp["ok"], false);
+        assert!(
+            unknown_resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown field")
+        );
+
+        let valid_req = CString::new(
+            serde_json::to_string(&json!({
+                "block_number": 26_734_269,
+                "block_hash": "0x034365810000000000000000000000000000000000000000000000000000646f",
+                "collateral_epoch_id": "epoch:26734269:ffi",
+                "reth_burn_wei": "100000000000000000",
+                "exchange_rate_wad": "1178627113708307255",
+                "base_fee_wei": "1671000",
+                "inventory_reth_wei": "100000000000000000",
+                "candidates": [
+                    {
+                        "route_id": "direct_single:ekubo",
+                        "route_family": "direct_single",
+                        "path_tier": "fast",
+                        "venue": "ekubo_eth_reth_964a1828",
+                        "pool_ids": ["0x964a18288a782464b13c6e3b3f0e067008c3267f2e7f6556f36f7e0f693e696d"],
+                        "reth_burn_wei": "100000000000000000",
+                        "eth_in_wei": "115446365845826484",
+                        "gas_used": 195113
+                    },
+                    {
+                        "route_id": "wsteth_two_hop:0xf24af07c",
+                        "route_family": "wsteth_two_hop",
+                        "path_tier": "slow",
+                        "venue": "wsteth_two_hop:0xf24af07c",
+                        "pool_ids": [
+                            "0xb89fdd4fd0d3c76a4fd33d668df345c590e66a33a38d33d1a5fce19b441f31a1",
+                            "0xf24af07c4397096fc200645ae2f8b2676428fdea5e52bdef7772827b095b4f4d"
+                        ],
+                        "reth_burn_wei": "100000000000000000",
+                        "eth_in_wei": "115446066278673448",
+                        "gas_used": 272428
+                    }
+                ],
+                "stress_base_fees_wei": ["1671000", "100000000"],
+                "anti_self_bid_audit": {
+                    "min_replacement_gain_wei": "1",
+                    "run_bidirectional_audit": true
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let valid_ptr = unsafe { oasis_arbitrate_reth_burn_json(valid_req.as_ptr()) };
+        let valid_resp: Value = serde_json::from_str(&read_and_free(valid_ptr)).unwrap();
+        assert_eq!(valid_resp["ok"], true, "{valid_resp}");
+        let res = &valid_resp["result"];
+        assert_eq!(res["schema"], "oasis.rust-reth-arbiter-eval.v1");
+        assert_eq!(res["execution_eligible"], false);
+        assert_eq!(res["release_permitted"], false);
+        assert_eq!(res["promotion_evaluated"], false);
+        assert_eq!(res["counts_toward_direct_5bps_gate"], false);
+        assert_eq!(
+            res["decision"]["selected_route_id"],
+            "wsteth_two_hop:0xf24af07c"
+        );
+        assert_eq!(
+            res["stress_decisions"][1]["selected_route_id"],
+            "direct_single:ekubo"
+        );
+        assert_eq!(
+            res["anti_self_bid_audit"]["bidirectional"]["all_locked_self_bids_blocked"],
+            true
+        );
+    }
+
+    #[test]
+    fn ffi_calibrate_opportunity_lifecycle_json_roundtrip_and_fail_closed() {
+        let null_ptr = unsafe { oasis_calibrate_opportunity_lifecycle_json(std::ptr::null()) };
+        let null_resp: Value = serde_json::from_str(&read_and_free(null_ptr)).unwrap();
+        assert_eq!(null_resp["ok"], false);
+
+        let empty = CString::new("").unwrap();
+        let empty_ptr = unsafe { oasis_calibrate_opportunity_lifecycle_json(empty.as_ptr()) };
+        let empty_resp: Value = serde_json::from_str(&read_and_free(empty_ptr)).unwrap();
+        assert_eq!(empty_resp["ok"], false);
+
+        let float_req = CString::new(
+            r#"{"observations":[{"block_number":100,"pool_id":"0x11","venue":"ekubo","route_family":"direct_single","price_wad":1.5,"liquidity":0,"gross_spread_wei":10,"net_before_bribe_wei":5}]}"#,
+        )
+        .unwrap();
+        let float_ptr = unsafe { oasis_calibrate_opportunity_lifecycle_json(float_req.as_ptr()) };
+        let float_resp: Value = serde_json::from_str(&read_and_free(float_ptr)).unwrap();
+        assert_eq!(float_resp["ok"], false);
+
+        let unknown_req = CString::new(
+            r#"{"observations":[{"block_number":100,"pool_id":"0x11","venue":"ekubo","route_family":"direct_single","price_wad":1,"liquidity":0,"gross_spread_wei":10,"net_before_bribe_wei":5}],"rogue":1}"#,
+        )
+        .unwrap();
+        let unknown_ptr =
+            unsafe { oasis_calibrate_opportunity_lifecycle_json(unknown_req.as_ptr()) };
+        let unknown_resp: Value = serde_json::from_str(&read_and_free(unknown_ptr)).unwrap();
+        assert_eq!(unknown_resp["ok"], false);
+        assert!(
+            unknown_resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown field")
+        );
+
+        let empty_obs = CString::new(r#"{"observations":[]}"#).unwrap();
+        let empty_obs_ptr =
+            unsafe { oasis_calibrate_opportunity_lifecycle_json(empty_obs.as_ptr()) };
+        let empty_obs_resp: Value = serde_json::from_str(&read_and_free(empty_obs_ptr)).unwrap();
+        assert_eq!(empty_obs_resp["ok"], false);
+
+        let valid_req = CString::new(
+            serde_json::to_string(&json!({
+                "observations": [
+                    {
+                        "block_number": 100,
+                        "pool_id": "0xAbCd",
+                        "venue": "ekubo_eth_reth",
+                        "route_family": "direct_single",
+                        "price_wad": "1000000000000000000",
+                        "liquidity": "50000000000000000000000",
+                        "gross_spread_wei": 100,
+                        "net_before_bribe_wei": 80,
+                        "observed_at_ms": 1_798_500_000_000u64,
+                        "burn_observed": true
+                    },
+                    {
+                        "block_number": 101,
+                        "pool_id": "0xabcd",
+                        "venue": "ekubo_eth_reth",
+                        "route_family": "direct_single",
+                        "price_wad": "1000000000000000000",
+                        "liquidity": "50000000000000000000000",
+                        "gross_spread_wei": 100,
+                        "net_before_bribe_wei": 80,
+                        "observed_at_ms": 1_798_500_012_000u64,
+                        "burn_observed": false
+                    }
+                ],
+                "lags": [1, 2],
+                "min_samples": 1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let valid_ptr = unsafe { oasis_calibrate_opportunity_lifecycle_json(valid_req.as_ptr()) };
+        let valid_resp: Value = serde_json::from_str(&read_and_free(valid_ptr)).unwrap();
+        assert_eq!(valid_resp["ok"], true, "{valid_resp}");
+        let res = &valid_resp["result"];
+        assert_eq!(res["schema"], "oasis.opportunity-lifecycle-model.v1");
+        assert_eq!(res["execution_eligible"], false);
+        assert_eq!(res["release_permitted"], false);
+        assert_eq!(res["promotion_evaluated"], false);
+        assert_eq!(res["counts_toward_direct_5bps_gate"], false);
+        assert_eq!(res["pool_count"], 1);
+        assert_eq!(res["total_observations"], 2);
+        assert_eq!(res["pools"]["0xabcd"]["scheduling_tier"], "deep_combo");
+        assert_eq!(res["model_sha256"].as_str().unwrap().len(), 64);
     }
 }

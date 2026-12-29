@@ -143,6 +143,7 @@ from oasis_agent.fastpath.reth_shadow_monitor import (
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
 from scripts import probe_reth_cl_tick_bitmaps, run_reth_burn_live_shadow
+from scripts.reth_natural_receipts import natural_filter
 from scripts.run_reth_burn_live_shadow import (
     LEDGER_NAME,
     MULTICALL3,
@@ -172,6 +173,7 @@ from scripts.run_reth_burn_live_shadow import (
     strict_json_loads,
     validate_rpc_url,
 )
+from tests.unit import test_reconstruct_reth_burn_executable_quotes as quotes
 
 TRACKED = TRACKED_BURNER_ADDRESS
 ATOMIC = "0x" + "a1" * 20
@@ -1102,6 +1104,7 @@ class FakeLiveNode:
         self.head_idx = 0
         self.logs_by_block = logs_by_block or {}
         self.receipts_by_tx = receipts_by_tx or {}
+        self.natural_logs: dict[int, list[dict[str, Any]]] = {}
         self.multicall_over = multicall_over or {}
         self.tick_liquidity_by_venue = tick_liquidity_by_venue
         self.tick_liquidity_by_block = tick_liquidity_by_block
@@ -1247,9 +1250,11 @@ class FakeLiveNode:
             assert params[0]["to"] == MULTICALL3
             if isinstance(params[1], dict):
                 head = self.heads[min(self.head_idx, len(self.heads)) - 1]
-                assert params[1] == {"blockHash": head["hash"], "requireCanonical": True}
+                parent = params[1]["blockHash"] == head["parentHash"]
+                expected = head["parentHash"] if parent else head["hash"]
+                assert params[1] == {"blockHash": expected, "requireCanonical": True}
                 assert params[1]["requireCanonical"] is True
-                pricing_block = int(head["number"], 16)
+                pricing_block = int(head["number"], 16) - int(parent)
             else:
                 pricing_block = int(params[1], 16)
             over = self.multicall_over.get(pricing_block, {})
@@ -1289,6 +1294,10 @@ class FakeLiveNode:
                         self._serve_tick_probe_subcall(pricing_block, str(target), bytes(sub_data))
                     )
             result = _encode_aggregate3_return(items)
+        elif method == "eth_getLogs" and isinstance(params[0]["address"], list):
+            head = self.heads[min(self.head_idx, len(self.heads)) - 1]
+            assert params == [natural_filter(head["hash"])]
+            result = self.natural_logs.get(int(head["number"], 16), [])
         elif method == "eth_getLogs":
             if "blockHash" in params[0]:
                 head = self.heads[min(self.head_idx, len(self.heads)) - 1]
@@ -1371,7 +1380,7 @@ def test_run_live_shadow_end_to_end_dedup_poll_and_evidence_integrity(
         initial_ledger=start_ledger,
         http_post=node,
         clock=lambda: 1_766_500_000_000,
-        now=_fixed_now,
+        now=lambda: datetime.fromtimestamp(int(heads[-1]["timestamp"], 16), UTC),
         emit_line=emitted.append,
     )
     # Zero real sleeps when synthetic transport injected!
@@ -1398,8 +1407,8 @@ def test_run_live_shadow_end_to_end_dedup_poll_and_evidence_integrity(
     assert "capture_direct_quotes" not in report["config"]
     assert all("direct_quote_capture" not in row for row in report["blocks"])
     assert [args[1] for method, args in node.calls if method == "eth_call"] == [
-        hex(b1 - 1),
-        hex(b2 - 1),
+        {"blockHash": _bhash(b1 - 1), "requireCanonical": True},
+        {"blockHash": _bhash(b2 - 1), "requireCanonical": True},
     ]
 
     # Verify self-SHA256, strict float-free JSON, and every retained RPC artifact under rpc/.
@@ -1518,6 +1527,25 @@ def test_capture_direct_quotes_pins_each_observed_block_without_extra_calls(
     assert report["execution_eligible"] is report["release_permitted"] is False
 
 
+@pytest.mark.parametrize(("mode", "burns"), [("multitick", False), ("single_tick", True)])
+def test_capture_natural_swaps_requires_multitick_and_burn_receipts_before_io(
+    tmp_path: Path, mode: str, burns: bool
+) -> None:
+    out = tmp_path / "shadow"
+    with pytest.raises(ValueError, match="capture_natural_swaps"):
+        run_live_shadow(
+            tmp_path / "no-panel",
+            out,
+            pricing_mode="block",
+            capture_direct_quotes=True,
+            direct_quote_sizes_wei=(10**15, 10**17),
+            direct_quote_mode=mode,
+            capture_burn_receipts=burns,
+            capture_natural_swaps=True,
+        )
+    assert not out.exists()
+
+
 def test_capture_burn_receipts_requires_ladder_before_io(tmp_path: Path) -> None:
     out = tmp_path / "shadow"
     with pytest.raises(ValueError, match="capture_burn_receipts"):
@@ -1595,6 +1623,7 @@ def test_capture_burn_receipts_cli_hash_pins_logs_and_fetches_once_per_tx(tmp_pa
     assert report["fault"] is None
     assert exit_code == 0
     assert report["config"]["capture_burn_receipts"] is True
+    assert "capture_natural_swaps" not in report["config"]
     assert report["requests_used"] == len(node.calls) == 10
     assert node.calls[4:6] == [
         ("eth_getTransactionReceipt", [_tx(21)]),
@@ -1606,6 +1635,166 @@ def test_capture_burn_receipts_cli_hash_pins_logs_and_fetches_once_per_tx(tmp_pa
         assert json.loads(raw)["result"] == node.receipts_by_tx[tx_hash]
         assert entry["response_sha256"] == sha256_hex(raw)
     assert report["execution_eligible"] is report["release_permitted"] is False
+
+
+def _natural_swap_node(tmp_path: Path, *, max_requests: int = 9) -> FakeLiveNode:
+    node = _receipt_node(tmp_path, max_requests=max_requests)
+    block = 26_700_000
+    head = node.heads[0]
+    head["transactions"].extend([_tx(19), _tx(17)])
+    state = node.multicall_over[block]
+    # One burn transaction also trades in the target pool. Only the final
+    # two target swaps need additional receipt requests.
+    template = node.receipts_by_tx[_tx(12)]
+    node.natural_logs[block] = []
+    for index, number in enumerate((12, 19, 17), start=1):
+        identity = {
+            "transactionIndex": hex(index),
+            "transactionHash": _tx(number),
+            "blockNumber": head["number"],
+            "blockHash": head["hash"],
+        }
+        swap = (
+            quotes._univ4_log(
+                UNIV4_POOLS[1][1],
+                TRACKED,
+                -(10**17),
+                SMALL_BURN,
+                log_index=2 * index + 1,
+                sqrt_price=state["v4_2_sqrt"],
+                tick=state["v4_2_tick"],
+                fee_pips=state["v4_2_lp_fee"],
+                liquidity=state["v4_2_liq"],
+            )
+            | identity
+        )
+        transfer = (
+            quotes._transfer_log(RETH_TOKEN, swap["address"], TRACKED, SMALL_BURN, 2 * index + 2)
+            | identity
+        )
+        node.natural_logs[block].append(swap)
+        receipt = node.receipts_by_tx.setdefault(_tx(number), template | identity | {"logs": []})
+        receipt["logs"].extend([swap.copy(), transfer])
+    return node
+
+
+def test_capture_natural_swaps_cli_reuses_burn_and_pins_empty_block(tmp_path: Path) -> None:
+    node = _natural_swap_node(tmp_path, max_requests=14)
+    rc = main(
+        [
+            "--panel",
+            str(_write_panel(tmp_path)),
+            "--out-dir",
+            str(node.out_dir),
+            "--rpc-url",
+            RPC_URL,
+            "--max-blocks",
+            "2",
+            "--max-requests",
+            "14",
+            "--min-interval-ms",
+            "0",
+            "--pricing-mode",
+            "block",
+            "--capture-direct-quotes",
+            "--direct-quote-sizes-wei",
+            "standard",
+            "--direct-quote-mode",
+            "multitick",
+            "--capture-burn-receipts",
+            "--capture-natural-swaps",
+        ],
+        http_post=node,
+    )
+    report = json.loads((node.out_dir / REPORT_NAME).read_bytes())
+    assert report["fault"] is None
+    assert rc == 0
+    assert report["config"]["capture_natural_swaps"] is True
+    assert report["requests_used"] == len(node.calls) == 14
+    assert node.calls[4:9] == [
+        ("eth_getTransactionReceipt", [_tx(21)]),
+        ("eth_getTransactionReceipt", [_tx(12)]),
+        ("eth_getLogs", [natural_filter(_bhash(26_700_000))]),
+        ("eth_getTransactionReceipt", [_tx(19)]),
+        ("eth_getTransactionReceipt", [_tx(17)]),
+    ]
+    assert node.calls[-1] == (
+        "eth_getLogs",
+        [natural_filter(_bhash(26_700_001))],
+    )
+    assert [row["direct_quote_capture"]["logs_evidence_id"] for row in report["blocks"]] == [4, 13]
+    assert report["execution_eligible"] is report["release_permitted"] is False
+    for evidence in report["evidence"][6:9]:
+        response = (node.out_dir / evidence["response_path"]).read_bytes()
+        assert sha256_hex(response) == evidence["response_sha256"]
+
+
+@pytest.mark.parametrize(
+    ("case", "cap", "calls", "fault"),
+    [
+        ("before_state", 4, 2, "BudgetRefused"),
+        ("before_burn_receipts", 6, 4, "BudgetRefused"),
+        ("before_swap_receipts", 8, 7, "BudgetRefused"),
+        ("missing_swap", 9, 7, "MalformedResponse"),
+        ("duplicate_log", 9, 7, "MalformedResponse"),
+        ("conflicting_log", 9, 7, "MalformedResponse"),
+        ("missing_burn", 9, 8, "MalformedResponse"),
+        ("null_receipt", 9, 8, "MalformedResponse"),
+        ("receipt_reorg", 9, 8, "MalformedResponse"),
+        ("rate_limit", 9, 8, "RateLimited"),
+        ("stop", 9, 8, "StopRequested"),
+    ],
+)
+def test_capture_natural_swaps_stops_before_next_io_and_omits_unfinished_block(
+    tmp_path: Path, case: str, cap: int, calls: int, fault: str
+) -> None:
+    node = _natural_swap_node(tmp_path, max_requests=cap)
+    block = 26_700_000
+    swaps = node.natural_logs[block]
+    if case == "missing_swap":
+        swaps.pop(0)
+    elif case == "duplicate_log":
+        swaps.append(swaps[-1])
+    elif case == "conflicting_log":
+        swaps[0]["blockHash"] = _bhash(block + 1)
+    elif case == "missing_burn":
+        node.receipts_by_tx[_tx(19)]["logs"][-1] = _raw_burn_log(
+            block, _bhash(block), TRACKED, SMALL_BURN, 19, tx_index=2, log_index=6
+        )
+    elif case == "null_receipt":
+        del node.receipts_by_tx[_tx(19)]
+    elif case == "receipt_reorg":
+        node.receipts_by_tx[_tx(19)]["blockHash"] = _bhash(block + 1)
+    elif case == "rate_limit":
+        node.fail_on_call[8] = (429, b"rate limited")
+    elif case == "stop":
+
+        def stop_before_next_receipt(call: int, _method: str, _params: list[Any]) -> None:
+            if call == 8:
+                (node.out_dir / STOP_FILE_NAME).touch()
+
+        node.on_call = stop_before_next_receipt
+    report = run_live_shadow(
+        _write_panel(tmp_path),
+        node.out_dir,
+        rpc_url=RPC_URL,
+        pricing_mode="block",
+        capture_direct_quotes=True,
+        direct_quote_sizes_wei=(10**15, 10**17),
+        direct_quote_mode="multitick",
+        capture_burn_receipts=True,
+        capture_natural_swaps=True,
+        max_blocks=1,
+        max_requests=cap,
+        min_interval_ms=0,
+        http_post=node,
+        now=_fixed_now,
+        emit_line=lambda _: None,
+    )
+    assert report["fault"]["error_type"] == fault
+    assert report["requests_used"] == len(node.calls) == len(report["evidence"]) == calls
+    assert report["blocks"] == []
+    assert json.loads((node.out_dir / REPORT_NAME).read_bytes()) == report
 
 
 def _run_receipt_window(
@@ -5945,8 +6134,7 @@ def test_rust_bitmap_mismatch_detection_when_fake_bridge_drops_one_tick(
     assert mismatches_unsafe == 1
     assert diffs_unsafe == ("response:unsafe_flags",)
 
-    # 2. Live shadow monitor end-to-end (2 blocks: Block 1 refresh + Block 2 cache hit):
-    #    rust_bitmap_scans == 1 and rust_bitmap_parity_mismatches == 1!
+    # Retain the first disagreement and lock before the next head poll.
     panel_path = _write_panel(tmp_path)
     b1, b2 = 26_694_373, 26_694_374
     multicall_over, ticks_by_block = _bitmap_mega_burn_scenario()
@@ -5987,18 +6175,21 @@ def test_rust_bitmap_mismatch_detection_when_fake_bridge_drops_one_tick(
         clock=lambda: 1_798_044_443_000,
         rust_bridge=dropping_bridge,
     )
-    assert rc == 0
+    assert rc == 1
     cli_final = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     report = strict_json_loads((out_dir / REPORT_NAME).read_bytes())
     assert isinstance(report, dict)
-    assert report["fault"] is None
+    assert report["fault"]["error_type"] == "SafetyLocked"
+    assert report["safety"]["status"] == "locked"
+    assert "kernel_disagreement" in report["safety"]["reasons"]
+    assert report["summary"]["virtual_fills_applied"] == 0
+    assert report["requests_used"] == len(node.calls) == 6
     assert dropping_bridge.scan_calls == 1
-    blk1, blk2 = report["blocks"]
+    (blk1,) = report["blocks"]
     assert blk1["rust_bitmap_scans"] == 1
     assert blk1["rust_bitmap_parity_mismatches"] == 1
     assert "univ3_100.initialized_ticks" in blk1["rust_bitmap_parity_diffs"]
-    assert blk2["rust_bitmap_scans"] == 0
-    assert blk2["rust_bitmap_parity_mismatches"] == 0
+    assert blk1["safety"]["admitted"] is False
     assert report["summary"]["rust_bitmap_scans"] == 1
     assert report["summary"]["rust_bitmap_parity_mismatches"] == 1
     assert type(report["summary"]["rust_bitmap_mean_latency_us"]) is int

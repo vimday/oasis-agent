@@ -3,7 +3,7 @@
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from eth_abi.abi import decode as abi_decode
@@ -83,7 +83,7 @@ def _capture(root: Path, defect: str = "", *, first: int = 0, last: int = 4) -> 
         return 200, canonical_json({"jsonrpc": "2.0", "id": call["id"], "result": result})
 
     result = monitor.run_live_shadow(
-        live._write_panel(root),
+        direct._training_panel(root),
         out,
         max_blocks=last - first,
         rpc_url=live.RPC_URL,
@@ -337,6 +337,11 @@ def _capture_multitick(
     *,
     discovery: str = "adjacent",
     e8_amount_wei: int = 5 * 10**16,
+    natural: Literal["swaps", "overlap"] | None = None,
+    sizes: tuple[int, ...] = STANDARD_SIZES_WEI,
+    refresh_blocks: int = 2,
+    expected_fault: str | None = None,
+    slot_poll_offset_ms: int | None = None,
     first: int = 0,
     last: int = 4,
 ) -> Path:
@@ -367,6 +372,7 @@ def _capture_multitick(
     log_sets: dict[int, list[dict[str, Any]]] = {}
     receipts_by_tx: dict[str, dict[str, Any]] = {}
     exchange_rate = int(base_state["exchange_rate"])
+    states = {height: dict(base_state) for height in heights}
 
     for idx, (pid, burner, amount) in enumerate(fill_specs):
         height = heights[idx + 1]
@@ -379,30 +385,50 @@ def _capture_multitick(
         assert mt_quote["status"] == "quoted"
         paid = int(mt_quote["eth_in_wei"])
         redeemed = (amount * exchange_rate) // 10**18
+        # A natural scan must agree with each swap and every later closing state.
+        # Each fixture pool trades exactly once, in the decreasing price direction.
+        key = {
+            EKUBO_ETH_RETH_POOL_ID: "ekubo",
+            UNIV4_C1ACF514_POOL_ID: "v4",
+            UNIV4_E8CD99D0_POOL_ID: "v4_2",
+        }[pid]
+        if natural is not None:
+            closing_tick = mt_quote["final_tick"]
+            price = mt_quote["final_sqrt_price"]
+            liquidity = base_state[key + "_liq"] - sum(
+                t["liquidity_net"] for t in ticks_by_pool[pid] if t["tick"] > closing_tick
+            )
+            for later in heights[idx + 1 :]:
+                states[later][key + "_tick"] = closing_tick
+                states[later][key + "_liq"] = liquidity
+                if pid == EKUBO_ETH_RETH_POOL_ID:
+                    states[later]["ekubo_sqrt_raw"] = (1 << 94) | (price >> 34)
+                else:
+                    states[later][key + "_sqrt"] = price
+        closing = states[height]
         if pid == EKUBO_ETH_RETH_POOL_ID:
             pool_addr = EKUBO_CORE
             swap = q._ekubo_log(burner, pid, paid, -amount, log_index=1)
             swap["data"] = (
                 swap["data"][:-64]
                 + encode_ekubo_pool_state_word(
-                    base_state["ekubo_sqrt_raw"],
-                    base_state["ekubo_tick"],
-                    base_state["ekubo_liq"],
+                    closing["ekubo_sqrt_raw"],
+                    closing["ekubo_tick"],
+                    closing["ekubo_liq"],
                 ).hex()
             )
         else:
             pool_addr = reconstruction.UNIV4_POOL_MANAGER
-            key = "v4" if pid == UNIV4_C1ACF514_POOL_ID else "v4_2"
             swap = q._univ4_log(
                 pid,
                 burner,
                 -paid,
                 amount,
                 log_index=1,
-                sqrt_price=base_state[key + "_sqrt"],
-                tick=base_state[key + "_tick"],
+                sqrt_price=closing[key + "_sqrt"],
+                tick=closing[key + "_tick"],
                 fee_pips=base_state[key + "_lp_fee"],
-                liquidity=base_state[key + "_liq"],
+                liquidity=closing[key + "_liq"],
             )
         burn_event = q._burn_log(burner, amount, redeemed, log_index=4)
         burn_event["data"] = burn_event["data"][:-64] + f"{direct.T0 + (idx + 1) * 12:064x}"
@@ -415,7 +441,10 @@ def _capture_multitick(
         receipt = q._raw_receipt(height, tx_num, burner, 200_000, 10**8, logs)
         for item in [receipt, *receipt["logs"]]:
             item["blockHash"] = headers[idx + 1]["hash"]
-        log_sets[height] = [receipt["logs"][-1]]
+        if natural == "swaps":
+            receipt["logs"] = receipt["logs"][:2]
+        else:
+            log_sets[height] = [receipt["logs"][-1]]
         receipts_by_tx[tx_hash] = receipt
 
     window_headers = headers[first:last]
@@ -427,18 +456,22 @@ def _capture_multitick(
         heads=window_headers,
         logs_by_block={h: log_sets.get(h, []) for h in window_heights},
         receipts_by_tx=receipts_by_tx,
-        multicall_over={h: dict(base_state) for h in window_heights},
+        multicall_over={h: states[h] for h in window_heights},
         tick_liquidity_by_venue=tick_table,
         max_requests=max_requests,
     )
+    if natural is not None:
+        for receipt in receipts_by_tx.values():
+            node.natural_logs[int(receipt["blockNumber"], 16)] = [receipt["logs"][0]]
 
     def timed_transport(url: str, body: bytes) -> tuple[int, bytes]:
         nonlocal clock_ms
         status, payload = node(url, body)
         req = json.loads(body)
-        if req["method"] == "eth_getBlockByNumber":
+        if status == 200 and req["method"] == "eth_getBlockByNumber":
             head_ts = int(json.loads(payload)["result"]["timestamp"], 16)
-            clock_ms = head_ts * 1000 + 100
+            # A successful duplicate poll must not rewind the synthetic reservation clock.
+            clock_ms = max(clock_ms, head_ts * 1000) + 100
         else:
             clock_ms += 100
         return status, payload
@@ -446,9 +479,13 @@ def _capture_multitick(
     def now() -> datetime:
         return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=clock_ms)
 
+    def advance(seconds: float) -> None:
+        nonlocal clock_ms
+        clock_ms += round(seconds * 1000)
+
     use_bitmap = discovery == "bitmap"
     result = monitor.run_live_shadow(
-        live._write_panel(root),
+        direct._training_panel(root),
         out,
         max_blocks=last - first,
         max_requests=max_requests,
@@ -457,23 +494,29 @@ def _capture_multitick(
         clock=lambda: clock_ms,
         now=now,
         capture_direct_quotes=True,
-        direct_quote_sizes_wei=STANDARD_SIZES_WEI,
+        direct_quote_sizes_wei=sizes,
         direct_quote_mode="multitick",
         direct_quote_max_ticks_per_pool=8,
         probe_size_reth_wei=10**17,
         capture_burn_receipts=True,
+        capture_natural_swaps=natural is not None,
         pricing_mode="block",
         enable_split_routing=False,
         read_adjacent_ticks=not use_bitmap,
         adjacent_tick_steps=8,
-        bitmap_refresh_blocks=2 if use_bitmap else 0,
+        bitmap_refresh_blocks=refresh_blocks if use_bitmap else 0,
         bitmap_words_per_venue=2,
         bitmap_max_ticks_per_venue=8,
         bitmap_ekubo_steps=8,
         min_interval_ms=0,
-        poll_interval_s=0,
+        poll_interval_s=2 if slot_poll_offset_ms is not None else 0,
+        slot_poll_offset_ms=slot_poll_offset_ms,
+        sleep=advance,
         emit_line=lambda _: None,
     )
+    if expected_fault is not None:
+        assert result["fault"]["error_type"] == expected_fault
+        return out / monitor.REPORT_NAME
     assert result["fault"] is None
     assert result["stop_reason"] == "max_blocks_reached"
     return out / monitor.REPORT_NAME
@@ -785,7 +828,7 @@ def test_multitick_depth_limit_is_curve_paired_and_beyond_boundary_is_unpriced(
         return st, payload
 
     report = monitor.run_live_shadow(
-        live._write_panel(tmp_path),
+        direct._training_panel(tmp_path),
         out_over,
         max_blocks=2,
         max_requests=20,

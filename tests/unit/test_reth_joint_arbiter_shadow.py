@@ -1,0 +1,2693 @@
+"""Offline unit and E2E tests for joint Direct + wstETH 2-hop arbiter shadow & replay.
+
+All transports, block headers, Multicall3 responses, and minipool states are 100% synthetic:
+zero network calls, zero RPC spending, zero private keys, zero floats.
+"""
+
+import json
+import os
+from collections.abc import Callable, Mapping, Sequence
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+import pytest
+from eth_abi.abi import encode as abi_encode
+
+from oasis_agent.fastpath.bridge import FastpathBridge, FastpathUnavailableError
+from oasis_agent.fastpath.burn_competition import RETH_TOKEN, TOKENS_BURNED_TOPIC0
+from oasis_agent.fastpath.cl_depth_quote import (
+    DEFAULT_PROBE_SIZE_RETH_WEI,
+    ekubo_tick_to_fixed_sqrt_ratio_x128,
+)
+from oasis_agent.fastpath.cl_tick_probe import (
+    UNIV4_C1ACF514_POOL_ID,
+    UNIV4_E8CD99D0_POOL_ID,
+)
+from oasis_agent.fastpath.ekubo_math import (
+    EKUBO_CORE,
+    EKUBO_ETH_RETH_POOL_ID,
+    EKUBO_ETH_RETH_VENUE,
+    ekubo_to_fixed_x128,
+    encode_ekubo_pool_state_word,
+)
+from oasis_agent.fastpath.opportunity_lifecycle import (
+    PoolBlockObservation,
+    calibrate_pool_lifecycle,
+    verify_lifecycle_model_seal,
+)
+from oasis_agent.fastpath.reth_burn_arbiter import (
+    DEFAULT_DIRECT_EKUBO_GAS,
+    DEFAULT_WSTETH_TWO_HOP_GAS,
+    GWEI,
+    compute_base_fee_crossover_wei,
+    verify_decision_seal,
+)
+from oasis_agent.fastpath.reth_quote_ladder import STANDARD_SIZES_WEI
+from oasis_agent.fastpath.reth_wsteth_hop import (
+    ERC20_TRANSFER_TOPIC0,
+    ROUTE_CLASS_DIRECT_ETH_RETH,
+    ROUTE_CLASS_INVENTORY_ONLY,
+    ROUTE_CLASS_WSTETH_TWO_HOP,
+    UNIV4_POOL_MANAGER,
+    UNIV4_SWAP_TOPIC0,
+    WSTETH_TOKEN,
+    ZERO_ADDRESS,
+)
+from oasis_agent.fastpath.reth_wsteth_quoter import (
+    CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS,
+    EKUBO_ETH_WSTETH_POOL_ID,
+    UNIV4_WSTETH_RETH_PRIMARY_LP_FEE,
+    UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+    UNIV4_WSTETH_RETH_SECONDARY_LP_FEE,
+    UNIV4_WSTETH_RETH_SECONDARY_POOL_ID,
+    wsteth_two_hop_ladder_plan,
+)
+from oasis_agent.models.common import canonical_json, sha256_hex
+from oasis_agent.uniswap_v4.liquidity_math import sqrt_price_at_tick
+from scripts import replay_reth_joint_arbiter as replay
+from scripts import run_opportunity_radar as radar
+from scripts import run_reth_joint_arbiter_shadow as shadow
+
+# Mainnet-calibrated synthetic pool states (zero high-entropy secrets).
+_EXCHANGE_RATE_WAD = 1_170_000_000_000_000_000
+_BLOCK_BASE = 26_730_000
+_TS_BASE = 1_798_400_000  # seconds
+
+# Two-hop wstETH pools: ~1.1634 ETH/rETH effective cost.
+_WSTETH_V4_PRIMARY_SQRT = 81_864_668_802_076_715_727_670_314_381
+_WSTETH_V4_PRIMARY_TICK = 654
+_WSTETH_V4_PRIMARY_PROTO = 102_425  # zeroForOne = 25 pips -> swapFee = 125 pips
+_WSTETH_V4_PRIMARY_LIQ = 100_665_186_451_912_562_370_620
+
+_WSTETH_V4_SECONDARY_SQRT = 81_878_401_383_083_203_901_138_180_977
+_WSTETH_V4_SECONDARY_TICK = 658
+_WSTETH_V4_SECONDARY_PROTO = 1_638_800  # zeroForOne = 400 pips -> swapFee = 2899 pips
+_WSTETH_V4_SECONDARY_LIQ = 6_439_470_205_406_877_788_495
+
+# Direct UniV4 ETH/rETH pools (tick ~ -1520 => ~1.1641 ETH/rETH).
+_DIRECT_V4_E8_TICK = -1_520
+_DIRECT_V4_E8_SQRT = (
+    sqrt_price_at_tick(_DIRECT_V4_E8_TICK) + sqrt_price_at_tick(_DIRECT_V4_E8_TICK + 1)
+) // 2
+_DIRECT_V4_E8_PROTO = 0
+_DIRECT_V4_E8_LIQ = 60_000_000_000_000_000_000_000
+
+_DIRECT_V4_C1_TICK = -1_525
+_DIRECT_V4_C1_SQRT = (
+    sqrt_price_at_tick(_DIRECT_V4_C1_TICK) + sqrt_price_at_tick(_DIRECT_V4_C1_TICK + 1)
+) // 2
+_DIRECT_V4_C1_PROTO = 0
+_DIRECT_V4_C1_LIQ = 25_000_000_000_000_000_000_000
+
+# Low-entropy synthetic addresses (never secret candidates).
+_MINIPOOL_A = "0x" + "11" * 20
+_EOA_NON_MINIPOOL = "0x" + "22" * 20
+
+
+def _encode_ekubo_raw_mid(tick: int) -> int:
+    lo = ekubo_tick_to_fixed_sqrt_ratio_x128(tick)
+    hi = ekubo_tick_to_fixed_sqrt_ratio_x128(tick + 1)
+    mid = (lo + hi) // 2
+    bits = 1
+    shift = 2 + 32 * bits
+    return (bits << 94) | (mid >> shift)
+
+
+_WSTETH_EKUBO_TICK = -216_750
+_WSTETH_EKUBO_RAW = _encode_ekubo_raw_mid(_WSTETH_EKUBO_TICK)
+_WSTETH_EKUBO_LIQ = 40_000_000_000_000_000_000_000
+
+# Direct Ekubo ETH/rETH (~1.1639 ETH/rETH -> slightly costlier than 2-hop so base-fee crossover
+# lands cleanly inside [0.05 gwei, 2.0 gwei]).
+_DIRECT_EKUBO_TICK = -151_500
+_DIRECT_EKUBO_RAW = _encode_ekubo_raw_mid(_DIRECT_EKUBO_TICK)
+_DIRECT_EKUBO_FIXED = ekubo_to_fixed_x128(_DIRECT_EKUBO_RAW)
+_DIRECT_EKUBO_LIQ = 50_000_000_000_000_000_000_000
+
+
+def _bhash(block_num: int) -> str:
+    return f"0x{block_num:064x}"
+
+
+def _u256_word(value: int) -> bytes:
+    return value.to_bytes(32, "big")
+
+
+def _i256_word(value: int) -> bytes:
+    return value.to_bytes(32, "big", signed=True)
+
+
+def _encode_slot0(sqrt_price: int, tick: int, protocol_fee: int, lp_fee: int) -> bytes:
+    return _u256_word(sqrt_price) + _i256_word(tick) + _u256_word(protocol_fee) + _u256_word(lp_fee)
+
+
+def _assert_no_floats(obj: object) -> None:
+    assert type(obj) is not float
+    if isinstance(obj, Mapping):
+        for val in obj.values():
+            _assert_no_floats(val)
+    elif isinstance(obj, list | tuple):
+        for item in obj:
+            _assert_no_floats(item)
+
+
+def _assert_isolated(record: Mapping[str, Any]) -> None:
+    assert record["counts_toward_direct_5bps_gate"] is False
+    assert record["execution_eligible"] is False
+    assert record["release_permitted"] is False
+    assert record["promotion_evaluated"] is False
+
+
+def _make_header(
+    block_number: int,
+    *,
+    timestamp: int,
+    base_fee_wei: int,
+    parent_hash: str | None = None,
+    block_hash: str | None = None,
+    transactions: Sequence[str] = (),
+    withdrawals: Sequence[Mapping[str, str]] = (),
+) -> dict[str, Any]:
+    return {
+        "number": hex(block_number),
+        "hash": _bhash(block_number) if block_hash is None else block_hash,
+        "parentHash": _bhash(block_number - 1) if parent_hash is None else parent_hash,
+        "timestamp": hex(timestamp),
+        "baseFeePerGas": hex(base_fee_wei),
+        "transactions": list(transactions),
+        "withdrawals": [dict(w) for w in withdrawals],
+    }
+
+
+def _encode_joint_multicall_reply(
+    block_number: int,
+    *,
+    exchange_rate_wad: int = _EXCHANGE_RATE_WAD,
+    collateral_wei: int = 500_000_000_000_000_000,
+    direct_ekubo_tick: int = _DIRECT_EKUBO_TICK,
+    direct_ekubo_liq: int = _DIRECT_EKUBO_LIQ,
+    withdrawals_wei: Sequence[tuple[str, int]] = (),
+    minipool_shares: Mapping[str, tuple[bool, int | None]] | None = None,
+) -> str:
+    """Build canonical Multicall3.aggregate3 hex matching ``build_joint_block_subcalls``."""
+    shares_map = {} if minipool_shares is None else minipool_shares
+    direct_ek_raw = _encode_ekubo_raw_mid(direct_ekubo_tick)
+
+    items: list[tuple[bool, bytes]] = [
+        (True, _u256_word(block_number)),
+        (True, _u256_word(exchange_rate_wad)),
+        (True, _u256_word(collateral_wei)),
+        (True, encode_ekubo_pool_state_word(direct_ek_raw, direct_ekubo_tick, direct_ekubo_liq)),
+    ]
+    # Direct UniV4 pools sorted: 0xc1acf514..., then 0xe8cd99d0...
+    for pid, _, lp_fee, _ in shadow.V4_DIRECT_POOLS:
+        if pid == UNIV4_C1ACF514_POOL_ID:
+            items.append(
+                (
+                    True,
+                    _encode_slot0(
+                        _DIRECT_V4_C1_SQRT, _DIRECT_V4_C1_TICK, _DIRECT_V4_C1_PROTO, lp_fee
+                    ),
+                )
+            )
+            items.append((True, _u256_word(_DIRECT_V4_C1_LIQ)))
+        else:
+            assert pid == UNIV4_E8CD99D0_POOL_ID
+            items.append(
+                (
+                    True,
+                    _encode_slot0(
+                        _DIRECT_V4_E8_SQRT, _DIRECT_V4_E8_TICK, _DIRECT_V4_E8_PROTO, lp_fee
+                    ),
+                )
+            )
+            items.append((True, _u256_word(_DIRECT_V4_E8_LIQ)))
+
+    # Two-hop Ekubo 0xb89fdd4f...
+    items.append(
+        (
+            True,
+            encode_ekubo_pool_state_word(_WSTETH_EKUBO_RAW, _WSTETH_EKUBO_TICK, _WSTETH_EKUBO_LIQ),
+        )
+    )
+    # Two-hop UniV4 sorted: 0x5a28ed79..., then 0xf24af07c...
+    for pid in CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS:
+        if pid == UNIV4_WSTETH_RETH_SECONDARY_POOL_ID:
+            items.append(
+                (
+                    True,
+                    _encode_slot0(
+                        _WSTETH_V4_SECONDARY_SQRT,
+                        _WSTETH_V4_SECONDARY_TICK,
+                        _WSTETH_V4_SECONDARY_PROTO,
+                        UNIV4_WSTETH_RETH_SECONDARY_LP_FEE,
+                    ),
+                )
+            )
+            items.append((True, _u256_word(_WSTETH_V4_SECONDARY_LIQ)))
+        else:
+            items.append(
+                (
+                    True,
+                    _encode_slot0(
+                        _WSTETH_V4_PRIMARY_SQRT,
+                        _WSTETH_V4_PRIMARY_TICK,
+                        _WSTETH_V4_PRIMARY_PROTO,
+                        UNIV4_WSTETH_RETH_PRIMARY_LP_FEE,
+                    ),
+                )
+            )
+            items.append((True, _u256_word(_WSTETH_V4_PRIMARY_LIQ)))
+
+    # EIP-4895 minipool subcalls
+    for addr, _ in withdrawals_wei:
+        is_mp, share = shares_map.get(addr.lower(), (False, None))
+        items.append((True, _u256_word(1 if is_mp else 0)))
+        if share is None:
+            items.append((False, b""))
+        else:
+            items.append((True, _u256_word(share)))
+
+    return "0x" + abi_encode(["(bool,bytes)[]"], [items]).hex()
+
+
+class _DeterministicRpcServer:
+    """Zero-network deterministic JSON-RPC transport for joint shadow E2E tests."""
+
+    def __init__(
+        self,
+        *,
+        head_sequence: Sequence[int],
+        headers_by_num: Mapping[int, Mapping[str, Any]],
+        multicall_by_hash: Mapping[str, str],
+        logs_by_hash: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        receipts_by_tx: Mapping[str, Mapping[str, Any]] | None = None,
+        error_on_call: Mapping[int, tuple[int, bytes]] | None = None,
+    ) -> None:
+        self.head_sequence = list(head_sequence)
+        self.head_idx = 0
+        self.headers_by_num = {k: dict(v) for k, v in headers_by_num.items()}
+        self.multicall_by_hash = dict(multicall_by_hash)
+        self.logs_by_hash = (
+            {}
+            if logs_by_hash is None
+            else {k.lower(): [dict(item) for item in v] for k, v in logs_by_hash.items()}
+        )
+        self.receipts_by_tx = (
+            {}
+            if receipts_by_tx is None
+            else {k.lower(): dict(v) for k, v in receipts_by_tx.items()}
+        )
+        self.error_on_call = {} if error_on_call is None else dict(error_on_call)
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(self, _url: str, body: bytes) -> tuple[int, bytes]:
+        req = json.loads(body)
+        call_id = int(req["id"])
+        method = str(req["method"])
+        params = list(req["params"])
+        self.calls.append({"id": call_id, "method": method, "params": params})
+
+        if call_id in self.error_on_call:
+            return self.error_on_call[call_id]
+
+        result: object
+        if method == "eth_chainId":
+            result = "0x1"
+        elif method == "eth_blockNumber":
+            head = self.head_sequence[min(self.head_idx, len(self.head_sequence) - 1)]
+            self.head_idx += 1
+            result = hex(head)
+        elif method == "eth_getBlockByNumber":
+            blk_num = int(str(params[0]), 16)
+            result = self.headers_by_num.get(blk_num)
+        elif method == "eth_call":
+            pin = params[1]
+            assert isinstance(pin, dict)
+            assert pin.get("requireCanonical") is True
+            blk_hash = str(pin["blockHash"]).lower()
+            result = self.multicall_by_hash[blk_hash]
+        elif method == "eth_getLogs":
+            filt = params[0]
+            assert isinstance(filt, dict)
+            blk_hash = str(filt["blockHash"]).lower()
+            result = self.logs_by_hash.get(blk_hash, [])
+        elif method == "eth_getTransactionReceipt":
+            tx_hash = str(params[0]).lower()
+            result = self.receipts_by_tx.get(tx_hash)
+        else:
+            raise AssertionError(f"unexpected RPC method: {method}")
+
+        payload = canonical_json({"jsonrpc": "2.0", "id": call_id, "result": result})
+        return 200, payload
+
+
+def _make_step_clock(
+    start_ms: int = (_TS_BASE + 120) * 1_000, step_ms: int = 500
+) -> Callable[[], int]:
+    state = [start_ms]
+
+    def _tick() -> int:
+        val = state[0]
+        state[0] += step_ms
+        return val
+
+    return _tick
+
+
+def _build_three_block_fixture() -> tuple[
+    dict[int, dict[str, Any]],
+    dict[str, str],
+    list[int],
+]:
+    """Build 3 contiguous blocks with low/high base fees and EIP-4895 minipool withdrawal."""
+    b0 = _BLOCK_BASE
+    b1 = _BLOCK_BASE + 1
+    b2 = _BLOCK_BASE + 2
+
+    # Block 0: low base fee (0.05 gwei) -> wsteth_two_hop wins over direct_single!
+    h0 = _make_header(b0, timestamp=_TS_BASE, base_fee_wei=50_000_000)
+    # Block 1: high base fee (2.0 gwei) -> direct_single (181,900 gas) overtakes wsteth_two_hop!
+    h1 = _make_header(b1, timestamp=_TS_BASE + 12, base_fee_wei=2_000_000_000)
+    # Block 2: mid base fee (0.3 gwei) + EIP-4895 minipool withdrawal (2 ETH -> 1.425 ETH share)
+    #          plus a non-minipool EOA withdrawal (reverts calculateUserShare).
+    w_minipool_gwei = 2_000_000_000  # 2 ETH
+    w_eoa_gwei = 100_000_000  # 0.1 ETH
+    h2 = _make_header(
+        b2,
+        timestamp=_TS_BASE + 24,
+        base_fee_wei=300_000_000,
+        withdrawals=[
+            {
+                "index": "0x1",
+                "validatorIndex": "0x10",
+                "address": _MINIPOOL_A,
+                "amount": hex(w_minipool_gwei),
+            },
+            {
+                "index": "0x2",
+                "validatorIndex": "0x11",
+                "address": _EOA_NON_MINIPOOL,
+                "amount": hex(w_eoa_gwei),
+            },
+        ],
+    )
+    w2_pairs = ((_MINIPOOL_A, w_minipool_gwei * GWEI), (_EOA_NON_MINIPOOL, w_eoa_gwei * GWEI))
+    minipool_user_share_wei = (w_minipool_gwei * GWEI * 57) // 80  # LEB8 5% fee
+
+    headers = {b0: h0, b1: h1, b2: h2}
+    multicalls = {
+        h0["hash"]: _encode_joint_multicall_reply(b0),
+        h1["hash"]: _encode_joint_multicall_reply(b1),
+        h2["hash"]: _encode_joint_multicall_reply(
+            b2,
+            withdrawals_wei=w2_pairs,
+            minipool_shares={
+                _MINIPOOL_A: (True, minipool_user_share_wei),
+                _EOA_NON_MINIPOOL: (False, None),
+            },
+        ),
+    }
+    return headers, multicalls, [b0, b1, b2]
+
+
+# ---------------------------------------------------------------------------
+# 1. Multi-block Joint Capture + Offline Raw-Byte Replay E2E
+# ---------------------------------------------------------------------------
+
+
+def test_multiblock_joint_capture_and_raw_byte_replay_e2e(tmp_path: Path) -> None:
+    headers, multicalls, heads = _build_three_block_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads,
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    out_dir = tmp_path / "capture"
+    replay_out = tmp_path / "replay.json"
+
+    rc_shadow = shadow.main(
+        [
+            "--rpc-url",
+            "https://ethereum-rpc.publicnode.com",
+            "--out",
+            str(out_dir),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "40",
+            "--poll-interval-s",
+            "1.5",
+            "--min-interval-ms",
+            "0",
+            "--confirmations",
+            "0",
+            "--haircut-bps",
+            "10,25",
+            "--stress-base-fees-gwei",
+            "0.05,0.3,0.6,2.0",
+        ],
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    assert rc_shadow == 0
+
+    plan_doc = json.loads((out_dir / "plan.json").read_bytes())
+    shadow_doc = json.loads((out_dir / "shadow_report.json").read_bytes())
+    plan_sha = plan_doc["plan_sha256"]
+
+    _assert_no_floats(plan_doc)
+    _assert_no_floats(shadow_doc)
+    _assert_isolated(plan_doc)
+    _assert_isolated(shadow_doc)
+    assert shadow_doc["schema"] == "oasis.reth-joint-arbiter-shadow.v1"
+    assert shadow_doc["fault"] is None
+    assert shadow_doc["stop_reason"] == "max_blocks_reached"
+    assert shadow_doc["rpc_cost_usd"] == "0"
+    assert shadow_doc["summary"]["blocks_observed"] == 3
+    assert shadow_doc["summary"]["overlap_blocks_count"] == 3
+    assert shadow_doc["summary"]["direct_vs_two_hop_comparable_blocks"] == 3
+    assert shadow_doc["summary"]["minipool_parent_blocks_observed"] == 1
+    assert shadow_doc["summary"]["total_verified_minipools"] == 1
+
+    # Verify every block's arbitration seal and single Multicall3 eth_call per block.
+    eth_calls = [c for c in server.calls if c["method"] == "eth_call"]
+    assert len(eth_calls) == 3
+    for blk in shadow_doc["blocks"]:
+        assert verify_decision_seal(blk["arbitration"])
+        assert blk["decision_sha256"] == blk["arbitration"]["decision_sha256"]
+        assert len(blk["direct_pools"]) == 3
+        assert len(blk["wsteth_v4_pools"]) == 2
+        assert blk["wsteth_ekubo_pool"]["usable"] is True
+
+    # Block 2 minipool prediction carried both 10 bps and 25 bps haircuts.
+    pred2 = shadow_doc["blocks"][2]["minipool_prediction"]
+    assert pred2["minipool_count"] == 1
+    assert pred2["haircut_bps_candidates"] == [10, 25]
+    assert len(pred2["haircut_candidates_wei"]) >= 2
+
+    # Run offline zero-RPC replay CLI.
+    rc_replay = replay.main(
+        [
+            "--shadow",
+            str(out_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            plan_sha,
+            "--out",
+            str(replay_out),
+        ]
+    )
+    assert rc_replay == 0
+    replay_doc = json.loads(replay_out.read_bytes())
+
+    _assert_no_floats(replay_doc)
+    _assert_isolated(replay_doc)
+    assert replay_doc["schema"] == "oasis.reth-joint-arbiter-replay.v1"
+    assert replay_doc["requests_used"] == 0
+    assert replay_doc["blocks_verified"] == 3
+    assert replay_doc["overlap_blocks_count"] == replay_doc["blocks_verified"] == 3
+    assert replay_doc["direct_vs_two_hop_comparable_blocks"] == 3
+    assert replay_doc["zero_wei_replay_verified"] is True
+    assert replay_doc["blocks_zero_wei_matched"] == 3
+    assert replay_doc["minipool_parent_blocks_observed"] == 1
+    assert shadow.seal_report(replay_doc) == replay_doc
+
+    # Both route families won in their natural observed base-fee regimes!
+    win_counts = replay_doc["route_win_counts"]
+    assert win_counts["wsteth_two_hop"] >= 1
+    assert win_counts["direct_single"] >= 1
+    assert sum(win_counts.values()) == 3
+
+    # Exact direct_single__vs__wsteth_two_hop crossover Gwei matches exact algebra.
+    cross = replay_doc["family_crossovers"]["direct_single__vs__wsteth_two_hop"]
+    assert cross["blocks_compared"] == 3
+    assert cross["crossover_blocks"] == 3
+    assert cross["dominance_counts"] == {"crossover": 3}
+    assert cross["median_crossover_gwei_decimal"] is not None
+    assert cross["min_crossover_gwei_decimal"] is not None
+    assert cross["max_crossover_gwei_decimal"] is not None
+    med_wei = cross["crossover_base_fee_wei_stats"]["median"]
+    assert type(med_wei) is int
+    assert 50_000_000 < med_wei < 2_000_000_000
+
+    # Verify crossover against independent direct compute_base_fee_crossover_wei on block 0.
+    blk0_cands = shadow.build_block_route_candidates(
+        direct_quotes=shadow_doc["blocks"][0]["direct_quotes"],
+        wsteth_ladder=shadow_doc["blocks"][0]["wsteth_ladder"],
+        probe_size_reth_wei=DEFAULT_PROBE_SIZE_RETH_WEI,
+        inventory_reth_wei=0,
+        inventory_refill_cost_bps=5,
+    )
+    by_fam = shadow.best_candidate_by_family(blk0_cands)
+    expected_xover = compute_base_fee_crossover_wei(
+        by_fam["direct_single"], by_fam["wsteth_two_hop"]
+    )
+    assert expected_xover["dominance"] == "crossover"
+    assert expected_xover["crossover_base_fee_wei"] == med_wei
+    assert by_fam["direct_single"].gas_used == DEFAULT_DIRECT_EKUBO_GAS
+    assert by_fam["wsteth_two_hop"].gas_used == DEFAULT_WSTETH_TWO_HOP_GAS
+
+    # Verify bidirectional AntiSelfBidLedger exercised BOTH replacement directions (0 collisions).
+    ledger = replay_doc["anti_self_bid_ledger"]
+    assert ledger["self_bid_collisions_admitted"] == 0
+    assert ledger["self_bid_collisions_prevented"] >= 3
+    audit = ledger["bidirectional_replacement_audit"]
+    assert audit["dual_tier_eligible_blocks"] == 3
+    assert audit["fast_first_slow_replacements"] >= 1
+    assert audit["slow_first_fast_replacements"] >= 1
+    assert audit["fast_first_post_lock_blocked"] == 3
+    assert audit["slow_first_post_lock_blocked"] == 3
+    assert audit["strict_ev_convergence_blocks"] == 3
+    assert audit["slow_first_ledger_summary"]["self_bid_collisions_admitted"] == 0
+
+    # Verify stress sweep regime transition from low (0.05 gwei) to high (2.0 gwei).
+    sweep = replay_doc["base_fee_regime_sweep"]
+    assert [row["base_fee_gwei"] for row in sweep] == ["0.05", "0.3", "0.6", "2.0"]
+    assert sweep[0]["route_win_counts"]["wsteth_two_hop"] == 3
+    assert sweep[-1]["route_win_counts"]["direct_single"] == 3
+
+
+def test_light_inventory_candidate_and_crossovers(tmp_path: Path) -> None:
+    headers, multicalls, heads = _build_three_block_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    out_dir = tmp_path / "capture_inv"
+    report = shadow.run_joint_arbiter_shadow(
+        out_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        inventory_reth_wei=DEFAULT_PROBE_SIZE_RETH_WEI,
+        inventory_refill_cost_bps=5,
+        haircut_bps="",
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    assert report["fault"] is None
+    assert report["config"]["plan"]["light_inventory_enabled"] is True
+    assert report["config"]["haircut_bps_candidates"] == []
+
+    # light_inventory pairwise crossovers are present and replay verifies 0-wei exactness!
+    assert "direct_single__vs__light_inventory" in report["family_crossovers"]
+    assert "light_inventory__vs__wsteth_two_hop" in report["family_crossovers"]
+
+    replay_doc = replay.replay_joint_arbiter(
+        out_dir / "shadow_report.json", report["config"]["plan"]["plan_sha256"]
+    )
+    _assert_no_floats(replay_doc)
+    assert replay_doc["overlap_blocks_count"] == replay_doc["blocks_verified"] == 2
+    assert "light_inventory__vs__wsteth_two_hop" in replay_doc["family_crossovers"]
+
+
+# ---------------------------------------------------------------------------
+# 2. --confirmations 1 Polling & Invalid Confirmations Fail-Closed
+# ---------------------------------------------------------------------------
+
+
+def test_confirmations_one_observes_head_minus_one_and_replays_cleanly(tmp_path: Path) -> None:
+    headers, multicalls, _ = _build_three_block_fixture()
+    b0 = _BLOCK_BASE
+    b1 = _BLOCK_BASE + 1
+    # Head announces b0+1 -> observes b0; repeats b0+1 (sleep/skip); announces b1+1 -> observes b1!
+    server = _DeterministicRpcServer(
+        head_sequence=[b0 + 1, b0 + 1, b1 + 1],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    sleeps: list[int] = []
+    out_dir = tmp_path / "capture_conf1"
+
+    report = shadow.run_joint_arbiter_shadow(
+        out_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s="2.5",
+        min_interval_ms=0,
+        confirmations=1,
+        http_post=server,
+        clock=_make_step_clock(),
+        sleep_ms=sleeps.append,
+    )
+    assert report["fault"] is None
+    assert report["config"]["confirmations"] == 1
+    assert report["polls_made"] == 3
+    assert sleeps == [2_500]
+    assert [b["block_number"] for b in report["blocks"]] == [b0, b1]
+
+    # Verify eth_getBlockByNumber requested exact confirmed heights (head - 1), never head!
+    blk_calls = [c["params"][0] for c in server.calls if c["method"] == "eth_getBlockByNumber"]
+    assert blk_calls == [hex(b0), hex(b1)]
+
+    replay_doc = replay.replay_joint_arbiter(
+        out_dir / "shadow_report.json", report["config"]["plan"]["plan_sha256"]
+    )
+    assert replay_doc["confirmations"] == 1
+    assert replay_doc["from_block"] == b0
+    assert replay_doc["to_block"] == b1
+    assert replay_doc["blocks_verified"] == 2
+    assert replay_doc["overlap_blocks_count"] == 2
+
+
+@pytest.mark.parametrize("bad_conf", [-1, 2, 12, True, False, "1", 1.0])
+def test_invalid_confirmations_rejected_fail_closed(tmp_path: Path, bad_conf: Any) -> None:
+    with pytest.raises(ValueError, match="confirmations"):
+        shadow.run_joint_arbiter_shadow(
+            tmp_path / "bad_conf",
+            max_blocks=2,
+            max_requests=20,
+            confirmations=bad_conf,
+        )
+
+
+def test_cli_rejects_invalid_confirmations(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        shadow.main(["--out", str(tmp_path / "bad"), "--confirmations", "2"])
+    assert excinfo.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# 3. Real Compiled liboasis_core Rust Shadow Mode (0-wei exact parity!)
+# ---------------------------------------------------------------------------
+
+
+def test_rust_two_hop_shadow_mode_real_native_lib_zero_wei_parity(tmp_path: Path) -> None:
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    bridge = FastpathBridge(lib_path=Path(lib_env))
+    headers, multicalls, heads = _build_three_block_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads,
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    out_dir = tmp_path / "capture_rust"
+    replay_out = tmp_path / "replay_rust.json"
+
+    rc = shadow.main(
+        [
+            "--out",
+            str(out_dir),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "40",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "0",
+            "--rust-two-hop-mode",
+            "shadow",
+        ],
+        http_post=server,
+        clock=_make_step_clock(),
+        rust_bridge=bridge,
+    )
+    assert rc == 0
+
+    shadow_doc = json.loads((out_dir / "shadow_report.json").read_bytes())
+    rsh_shadow = shadow_doc["summary"]["rust_two_hop_shadow"]
+    assert rsh_shadow["blocks_compared"] == 3
+    assert rsh_shadow["blocks_exact_zero_wei"] == 3
+    assert rsh_shadow["total_mismatches"] == 0
+    assert rsh_shadow["max_abs_diff_wei"] == "0"
+    assert rsh_shadow["all_zero_wei_matched"] is True
+
+    rc_rep = replay.main(
+        [
+            "--shadow",
+            str(out_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            shadow_doc["config"]["plan"]["plan_sha256"],
+            "--out",
+            str(replay_out),
+        ]
+    )
+    assert rc_rep == 0
+    replay_doc = json.loads(replay_out.read_bytes())
+    _assert_no_floats(replay_doc)
+    rsh_rep = replay_doc["rust_two_hop_shadow"]
+    assert rsh_rep["blocks_exact_zero_wei"] == replay_doc["blocks_verified"] == 3
+    assert rsh_rep["total_mismatches"] == 0
+    assert rsh_rep["all_zero_wei_matched"] is True
+
+
+# ---------------------------------------------------------------------------
+# 4. Fail-Closed Replay & Faulted Session Tests
+# ---------------------------------------------------------------------------
+
+
+def _run_clean_two_block_capture(tmp_path: Path, name: str = "clean") -> tuple[Path, str]:
+    headers, multicalls, heads = _build_three_block_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    out_dir = tmp_path / name
+    report = shadow.run_joint_arbiter_shadow(
+        out_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    assert report["fault"] is None
+    return out_dir, str(report["config"]["plan"]["plan_sha256"])
+
+
+def test_faulted_session_http_429_stops_one_shot_and_replay_refuses(tmp_path: Path) -> None:
+    headers, multicalls, heads = _build_three_block_fixture()
+    # Call 1 = eth_chainId, Call 2 = eth_blockNumber, Call 3 = eth_getBlockByNumber,
+    # Call 4 = eth_call -> inject HTTP 429 (must NOT retry!).
+    server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+        error_on_call={4: (429, b'{"error":"rate limited"}')},
+    )
+    out_dir = tmp_path / "faulted"
+    report = shadow.run_joint_arbiter_shadow(
+        out_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    assert report["fault"] is not None
+    assert report["fault"]["error_type"] == "RateLimited"
+    assert len(server.calls) == 4  # zero automatic retries!
+
+    with pytest.raises(ValueError, match="without fault"):
+        replay.replay_joint_arbiter(
+            out_dir / "shadow_report.json", report["config"]["plan"]["plan_sha256"]
+        )
+
+
+def test_replay_refuses_tampered_raw_rpc_response(tmp_path: Path) -> None:
+    out_dir, plan_sha = _run_clean_two_block_capture(tmp_path, "tamper_rpc")
+    rpc_file = out_dir / "rpc" / "004-eth_call.response"
+    rpc_file.write_bytes(rpc_file.read_bytes() + b" ")
+
+    with pytest.raises(ValueError, match="evidence digest mismatch"):
+        replay.replay_joint_arbiter(out_dir / "shadow_report.json", plan_sha)
+
+
+def test_replay_refuses_tampered_decision_sha256_even_when_report_resealed(tmp_path: Path) -> None:
+    out_dir, plan_sha = _run_clean_two_block_capture(tmp_path, "tamper_decision")
+    report_path = out_dir / "shadow_report.json"
+    doc = json.loads(report_path.read_bytes())
+    doc["blocks"][0]["decision_sha256"] = "0" * 64
+    doc["blocks"][0]["arbitration"]["decision_sha256"] = "0" * 64
+    resealed = shadow.seal_report(doc)
+    report_path.write_bytes(canonical_json(resealed))
+
+    with pytest.raises(ValueError, match="decision seal verification failed"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+
+def test_replay_refuses_tampered_plan_sha256(tmp_path: Path) -> None:
+    out_dir, _ = _run_clean_two_block_capture(tmp_path, "tamper_plan")
+    wrong_sha = "f" * 64
+    with pytest.raises(ValueError, match="plan_sha256 mismatch"):
+        replay.replay_joint_arbiter(out_dir / "shadow_report.json", wrong_sha)
+
+
+def test_live_capture_and_replay_refuse_broken_parent_hash(tmp_path: Path) -> None:
+    # Part A: live capture immediately faults ReorgDetected on broken parentHash.
+    headers, multicalls, heads = _build_three_block_fixture()
+    headers[_BLOCK_BASE + 1]["parentHash"] = _bhash(999_999)
+    server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    out_dir = tmp_path / "reorg_live"
+    report = shadow.run_joint_arbiter_shadow(
+        out_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    assert report["fault"] is not None
+    assert report["fault"]["error_type"] == "ReorgDetected"
+
+    # Part B: replay refuses tampered raw header response with broken parentHash even if digests
+    # and report_sha256 are re-sealed!
+    clean_dir, plan_sha = _run_clean_two_block_capture(tmp_path, "reorg_replay")
+    report_path = clean_dir / "shadow_report.json"
+    doc = json.loads(report_path.read_bytes())
+    # Call 6 is block 1's eth_getBlockByNumber response.
+    hdr_entry = doc["evidence"][5]
+    assert hdr_entry["method"] == "eth_getBlockByNumber"
+    hdr_resp_path = clean_dir / hdr_entry["response_path"]
+    hdr_env = json.loads(hdr_resp_path.read_bytes())
+    hdr_env["result"]["parentHash"] = _bhash(999_999)
+    new_raw = canonical_json(hdr_env)
+    hdr_resp_path.write_bytes(new_raw)
+    hdr_entry["response_sha256"] = sha256_hex(new_raw)
+    doc["blocks"][1]["parent_hash"] = _bhash(999_999)
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc)))
+
+    with pytest.raises(ValueError, match="parent-child block hash linkage"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+
+def test_replay_refuses_tampered_rust_shadow_parity_and_report_sha256(tmp_path: Path) -> None:
+    out_dir, plan_sha = _run_clean_two_block_capture(tmp_path, "tamper_report_sha")
+    report_path = out_dir / "shadow_report.json"
+
+    # 1. Tampered report_sha256
+    doc = json.loads(report_path.read_bytes())
+    doc["polls_made"] = 999
+    report_path.write_bytes(canonical_json(doc))
+    with pytest.raises(ValueError, match="report_sha256 verification failed"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 2. Stray rust_shadow_parity while rust_two_hop_mode=off
+    out_dir2, plan_sha2 = _run_clean_two_block_capture(tmp_path, "stray_rust")
+    report_path2 = out_dir2 / "shadow_report.json"
+    doc2 = json.loads(report_path2.read_bytes())
+    doc2["blocks"][0]["rust_shadow_parity"] = {"mode": "shadow", "matched": True}
+    report_path2.write_bytes(canonical_json(shadow.seal_report(doc2)))
+    with pytest.raises(ValueError, match="rust_shadow_parity while rust_two_hop_mode=off"):
+        replay.replay_joint_arbiter(report_path2, plan_sha2)
+
+
+def test_replay_refuses_tampered_rust_shadow_parity_in_shadow_mode(tmp_path: Path) -> None:
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    headers, multicalls, heads = _build_three_block_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    out_dir = tmp_path / "tamper_rust_shadow"
+    report = shadow.run_joint_arbiter_shadow(
+        out_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        rust_two_hop_mode="shadow",
+        rust_bridge=FastpathBridge(lib_path=Path(lib_env)),
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    plan_sha = str(report["config"]["plan"]["plan_sha256"])
+    report_path = out_dir / "shadow_report.json"
+    doc = json.loads(report_path.read_bytes())
+    # Forge inconsistent matched=True with max_abs_diff_wei="1" and re-seal report_sha256.
+    doc["blocks"][0]["rust_shadow_parity"]["max_abs_diff_wei"] = "1"
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc)))
+
+    with pytest.raises(ValueError, match="max_abs_diff_wei"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+
+def test_replay_refuses_float_injection_and_symlink_outputs(tmp_path: Path) -> None:
+    out_dir, plan_sha = _run_clean_two_block_capture(tmp_path, "float_test")
+    report_path = out_dir / "shadow_report.json"
+    raw = report_path.read_text(encoding="utf-8")
+    report_path.write_text(raw.replace('"polls_made":2', '"polls_made":2.0'), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="floating-point"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # Symlink refusal on --out in shadow CLI
+    target_dir = tmp_path / "real_dir"
+    target_dir.mkdir()
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(target_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        shadow.run_joint_arbiter_shadow(sym_dir, max_blocks=2, max_requests=20)
+
+    # Exact Fraction parsing sanity check for stress base fees
+    parsed = shadow.parse_stress_base_fees_gwei("0.05,0.3,0.6,2.0")
+    assert parsed == (
+        ("0.05", 50_000_000),
+        ("0.3", 300_000_000),
+        ("0.6", 600_000_000),
+        ("2.0", 2_000_000_000),
+    )
+    assert shadow.format_exact_gwei_decimal(Fraction(501_250_000, 1)) == "0.50125"
+
+
+def test_jsonrpc_32001_one_shot_stop_and_replay_refusals(tmp_path: Path) -> None:
+    headers, multicalls, heads = _build_three_block_fixture()
+    err_body = canonical_json(
+        {"jsonrpc": "2.0", "id": 4, "error": {"code": -32001, "message": "state unavailable"}}
+    )
+    server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+        error_on_call={4: (200, err_body)},
+    )
+    out_dir = tmp_path / "rpc_32001"
+    report = shadow.run_joint_arbiter_shadow(
+        out_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    assert report["fault"] is not None
+    assert report["fault"]["error_type"] == "JsonRpcError"
+    assert "-32001" in report["fault"]["detail"]
+    assert len(server.calls) == 4  # zero automatic retries!
+
+    # Replay refuses tampered plan.json on disk and unaccounted files in rpc/
+    clean_dir, plan_sha = _run_clean_two_block_capture(tmp_path, "tamper_plan_file")
+    (clean_dir / "plan.json").write_bytes(b"{}")
+    with pytest.raises(ValueError, match=r"plan\.json file disagrees"):
+        replay.replay_joint_arbiter(clean_dir / "shadow_report.json", plan_sha)
+
+    clean_dir2, plan_sha2 = _run_clean_two_block_capture(tmp_path, "extra_rpc_file")
+    (clean_dir2 / "rpc" / "999-extra.response").write_bytes(b"{}")
+    with pytest.raises(ValueError, match="unaccounted or missing files in rpc/"):
+        replay.replay_joint_arbiter(clean_dir2 / "shadow_report.json", plan_sha2)
+
+
+def test_multiblock_catchup_and_radar_schema_harmony(tmp_path: Path) -> None:
+    headers, multicalls, heads = _build_three_block_fixture()
+    # First poll announces b0; second poll jumps to b2 -> observer catches up b1 then b2 cleanly!
+    server = _DeterministicRpcServer(
+        head_sequence=[heads[0], heads[2]],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    out_dir = tmp_path / "catchup"
+    report = shadow.run_joint_arbiter_shadow(
+        out_dir,
+        max_blocks=3,
+        max_requests=40,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    assert report["fault"] is None
+    assert [b["block_number"] for b in report["blocks"]] == heads
+    assert report["polls_made"] == 2
+
+    replay_doc = replay.replay_joint_arbiter(
+        out_dir / "shadow_report.json", report["config"]["plan"]["plan_sha256"]
+    )
+    _assert_no_floats(replay_doc)
+    # Track 3 (run_opportunity_radar.py) schema harmony check: all required top-level keys present.
+    required_radar_keys = {
+        "schema",
+        "report_sha256",
+        "blocks_verified",
+        "overlap_blocks_count",
+        "route_win_counts",
+        "family_crossovers",
+        "anti_self_bid_ledger",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    }
+    assert required_radar_keys.issubset(replay_doc.keys())
+    assert replay_doc["schema"] == "oasis.reth-joint-arbiter-replay.v1"
+    assert replay_doc["blocks_verified"] == 3
+    assert replay_doc["overlap_blocks_count"] == 3
+    assert replay_doc["anti_self_bid_ledger"]["self_bid_collisions_admitted"] == 0
+    _assert_isolated(replay_doc)
+
+    # Non-empty output dir refused on shadow; existing file refused on replay CLI.
+    existing_out = tmp_path / "existing_replay.json"
+    existing_out.write_text("{}", encoding="utf-8")
+    rc = replay.main(
+        [
+            "--shadow",
+            str(out_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            report["config"]["plan"]["plan_sha256"],
+            "--out",
+            str(existing_out),
+        ]
+    )
+    assert rc == 2
+    with pytest.raises(FileExistsError, match="new or empty"):
+        shadow.run_joint_arbiter_shadow(out_dir, max_blocks=2, max_requests=20)
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 32 Track 3: Opt-In Lifecycle Calibrated Arbitration & Burn Receipts
+# ---------------------------------------------------------------------------
+
+_BURNER_TWO_HOP = "0x" + "44" * 20
+_BURNER_DIRECT = "0x" + "55" * 20
+_BURNER_INVENTORY = "0x" + "66" * 20
+_TX_CALLER = "0x" + "77" * 20
+
+
+def _addr_topic(addr: str) -> str:
+    return "0x" + "00" * 12 + addr[2:].lower()
+
+
+def _tx_hash(seed: int) -> str:
+    return f"0x{seed:064x}"
+
+
+def _transfer_log(
+    token: str,
+    src: str,
+    dst: str,
+    amount: int,
+    *,
+    log_index: int,
+    tx_hash: str,
+    tx_index: int,
+    block_number: int,
+    block_hash: str,
+) -> dict[str, Any]:
+    return {
+        "address": token,
+        "topics": [ERC20_TRANSFER_TOPIC0, _addr_topic(src), _addr_topic(dst)],
+        "data": "0x" + _u256_word(amount).hex(),
+        "logIndex": hex(log_index),
+        "transactionHash": tx_hash,
+        "transactionIndex": hex(tx_index),
+        "blockNumber": hex(block_number),
+        "blockHash": block_hash,
+        "removed": False,
+    }
+
+
+def _burn_log(
+    burner: str,
+    reth_wei: int,
+    eth_wei: int,
+    ts: int,
+    *,
+    log_index: int,
+    tx_hash: str,
+    tx_index: int,
+    block_number: int,
+    block_hash: str,
+) -> dict[str, Any]:
+    return {
+        "address": RETH_TOKEN,
+        "topics": [TOKENS_BURNED_TOPIC0, _addr_topic(burner)],
+        "data": "0x" + (_u256_word(reth_wei) + _u256_word(eth_wei) + _u256_word(ts)).hex(),
+        "logIndex": hex(log_index),
+        "transactionHash": tx_hash,
+        "transactionIndex": hex(tx_index),
+        "blockNumber": hex(block_number),
+        "blockHash": block_hash,
+        "removed": False,
+    }
+
+
+def _ekubo_swap_log(
+    sender: str,
+    pool_id: str,
+    delta0: int,
+    delta1: int,
+    sqrt_raw: int,
+    tick: int,
+    liquidity: int,
+    *,
+    log_index: int,
+    tx_hash: str,
+    tx_index: int,
+    block_number: int,
+    block_hash: str,
+) -> dict[str, Any]:
+    raw_data = (
+        bytes.fromhex(sender[2:])
+        + bytes.fromhex(pool_id[2:])
+        + delta0.to_bytes(16, "big", signed=True)
+        + delta1.to_bytes(16, "big", signed=True)
+        + sqrt_raw.to_bytes(12, "big")
+        + tick.to_bytes(4, "big", signed=True)
+        + liquidity.to_bytes(16, "big")
+    )
+    assert len(raw_data) == 116
+    return {
+        "address": EKUBO_CORE,
+        "topics": [],
+        "data": "0x" + raw_data.hex(),
+        "logIndex": hex(log_index),
+        "transactionHash": tx_hash,
+        "transactionIndex": hex(tx_index),
+        "blockNumber": hex(block_number),
+        "blockHash": block_hash,
+        "removed": False,
+    }
+
+
+def _univ4_swap_log(
+    pool_id: str,
+    sender: str,
+    amount0: int,
+    amount1: int,
+    sqrt_price: int,
+    liquidity: int,
+    tick: int,
+    fee_pips: int,
+    *,
+    log_index: int,
+    tx_hash: str,
+    tx_index: int,
+    block_number: int,
+    block_hash: str,
+) -> dict[str, Any]:
+    raw_data = (
+        _i256_word(amount0)
+        + _i256_word(amount1)
+        + _u256_word(sqrt_price)
+        + _u256_word(liquidity)
+        + _i256_word(tick)
+        + _u256_word(fee_pips)
+    )
+    return {
+        "address": UNIV4_POOL_MANAGER,
+        "topics": [UNIV4_SWAP_TOPIC0, pool_id, _addr_topic(sender)],
+        "data": "0x" + raw_data.hex(),
+        "logIndex": hex(log_index),
+        "transactionHash": tx_hash,
+        "transactionIndex": hex(tx_index),
+        "blockNumber": hex(block_number),
+        "blockHash": block_hash,
+        "removed": False,
+    }
+
+
+def _build_calibrated_slow_decay_model() -> dict[str, Any]:
+    """Calibrate a real sealed model where fast Ekubo is 100% stable and slow wstETH decays."""
+    observations: list[PoolBlockObservation] = []
+    # 24 contiguous blocks:
+    # - Direct Ekubo (fast): 100% positive-net survival at lag=1 (10_000 bps), sufficient samples.
+    # - wstETH primary (slow): [+, +, -, -] repeating 6 cycles -> 12 lag-1 positive-net opps
+    #   (sufficient_samples=True, lag1 survival = 5000 bps) AND 0/10 lag-2 survival (0 bps)!
+    # - Other pools intentionally omitted to verify conservative fallback + uncalibrated logging.
+    for idx in range(24):
+        blk = _BLOCK_BASE - 100 + idx
+        observations.append(
+            PoolBlockObservation(
+                block_number=blk,
+                pool_id=EKUBO_ETH_RETH_POOL_ID,
+                venue=EKUBO_ETH_RETH_VENUE,
+                route_family="direct_single",
+                price_wad=1_163_900_000_000_000_000,
+                liquidity=_DIRECT_EKUBO_LIQ,
+                gross_spread_wei=600_000_000_000_000,
+                net_before_bribe_wei=550_000_000_000_000,
+            )
+        )
+        slow_net = 650_000_000_000_000 if (idx % 4) in (0, 1) else -50_000_000_000_000
+        observations.append(
+            PoolBlockObservation(
+                block_number=blk,
+                pool_id=UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+                venue=f"wsteth_two_hop:{UNIV4_WSTETH_RETH_PRIMARY_POOL_ID[:10]}",
+                route_family="wsteth_two_hop",
+                price_wad=1_163_400_000_000_000_000 + (idx % 2) * 1_000_000_000_000_000,
+                liquidity=_WSTETH_V4_PRIMARY_LIQ,
+                gross_spread_wei=slow_net + 50_000_000_000_000,
+                net_before_bribe_wei=slow_net,
+            )
+        )
+
+    model = calibrate_pool_lifecycle(observations, lags=(1, 2, 3, 5), min_samples=10)
+    payload = model.to_dict()
+    assert verify_lifecycle_model_seal(payload) is True
+    ekubo_prof = payload["pools"][EKUBO_ETH_RETH_POOL_ID]
+    assert ekubo_prof["sufficient_samples"] is True
+    assert ekubo_prof["lag_metrics"]["1"]["survival_net_rate_bps"] == 10_000
+    assert payload["pools"][UNIV4_WSTETH_RETH_PRIMARY_POOL_ID]["sufficient_samples"] is True
+    assert (
+        payload["pools"][UNIV4_WSTETH_RETH_PRIMARY_POOL_ID]["lag_metrics"]["2"][
+            "survival_net_rate_bps"
+        ]
+        == 0
+    )
+    return payload
+
+
+def _wrap_as_lifecycle_report(model_payload: Mapping[str, Any]) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "schema": shadow.LIFECYCLE_REPORT_SCHEMA,
+        "chain_id": 1,
+        "requests_used": 0,
+        "merged_blocks_count": 24,
+        "lifecycle_model": dict(model_payload),
+        **shadow.authority_flags(),
+    }
+    return {**body, "report_sha256": sha256_hex(canonical_json(body))}
+
+
+def _build_burn_receipts_fixture() -> tuple[
+    dict[int, dict[str, Any]],
+    dict[str, str],
+    list[int],
+    dict[str, list[dict[str, Any]]],
+    dict[str, dict[str, Any]],
+]:
+    """Build 3 contiguous blocks with wsteth_two_hop, direct_eth_reth, and inventory_only burns."""
+    headers, multicalls, heads = _build_three_block_fixture()
+    b0, b1, b2 = heads
+    h0_hash = headers[b0]["hash"]
+    h1_hash = headers[b1]["hash"]
+    h2_hash = headers[b2]["hash"]
+    ts0 = int(headers[b0]["timestamp"], 16)
+    ts1 = int(headers[b1]["timestamp"], 16)
+
+    tx_two_hop = _tx_hash(101)
+    tx_direct = _tx_hash(201)
+    tx_inventory = _tx_hash(202)
+
+    headers[b0]["transactions"] = [tx_two_hop]
+    headers[b1]["transactions"] = [tx_direct, tx_inventory]
+    headers[b2]["transactions"] = []
+
+    # Tx 1 (Block 0): verified ETH -> wstETH (Ekubo) -> rETH (UniV4) -> rETH.burn()
+    reth_amt = DEFAULT_PROBE_SIZE_RETH_WEI
+    wsteth_amt = 96_000_000_000_000_000
+    eth_in_two_hop = 116_300_000_000_000_000
+    eth_redeemed = 117_000_000_000_000_000
+
+    b0_burn = _burn_log(
+        _BURNER_TWO_HOP,
+        reth_amt,
+        eth_redeemed,
+        ts0,
+        log_index=5,
+        tx_hash=tx_two_hop,
+        tx_index=0,
+        block_number=b0,
+        block_hash=h0_hash,
+    )
+    rcpt_two_hop: dict[str, Any] = {
+        "transactionHash": tx_two_hop,
+        "blockNumber": hex(b0),
+        "blockHash": h0_hash,
+        "transactionIndex": "0x0",
+        "status": "0x1",
+        "from": _TX_CALLER,
+        "to": _BURNER_TWO_HOP,
+        "gasUsed": hex(420_000),
+        "effectiveGasPrice": hex(60_000_000),
+        "logs": [
+            _ekubo_swap_log(
+                _BURNER_TWO_HOP,
+                EKUBO_ETH_WSTETH_POOL_ID,
+                eth_in_two_hop,
+                -wsteth_amt,
+                _WSTETH_EKUBO_RAW,
+                _WSTETH_EKUBO_TICK,
+                _WSTETH_EKUBO_LIQ,
+                log_index=0,
+                tx_hash=tx_two_hop,
+                tx_index=0,
+                block_number=b0,
+                block_hash=h0_hash,
+            ),
+            _transfer_log(
+                WSTETH_TOKEN,
+                EKUBO_CORE,
+                UNIV4_POOL_MANAGER,
+                wsteth_amt,
+                log_index=1,
+                tx_hash=tx_two_hop,
+                tx_index=0,
+                block_number=b0,
+                block_hash=h0_hash,
+            ),
+            _univ4_swap_log(
+                UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+                _BURNER_TWO_HOP,
+                -wsteth_amt,
+                reth_amt,
+                _WSTETH_V4_PRIMARY_SQRT,
+                _WSTETH_V4_PRIMARY_LIQ,
+                _WSTETH_V4_PRIMARY_TICK,
+                125,
+                log_index=2,
+                tx_hash=tx_two_hop,
+                tx_index=0,
+                block_number=b0,
+                block_hash=h0_hash,
+            ),
+            _transfer_log(
+                RETH_TOKEN,
+                UNIV4_POOL_MANAGER,
+                _BURNER_TWO_HOP,
+                reth_amt,
+                log_index=3,
+                tx_hash=tx_two_hop,
+                tx_index=0,
+                block_number=b0,
+                block_hash=h0_hash,
+            ),
+            _transfer_log(
+                RETH_TOKEN,
+                _BURNER_TWO_HOP,
+                ZERO_ADDRESS,
+                reth_amt,
+                log_index=4,
+                tx_hash=tx_two_hop,
+                tx_index=0,
+                block_number=b0,
+                block_hash=h0_hash,
+            ),
+            b0_burn,
+        ],
+    }
+
+    # Tx 2 (Block 1, tx_index 0): direct Ekubo ETH -> rETH burn
+    eth_in_direct = 116_400_000_000_000_000
+    b1_burn_direct = _burn_log(
+        _BURNER_DIRECT,
+        reth_amt,
+        eth_redeemed,
+        ts1,
+        log_index=3,
+        tx_hash=tx_direct,
+        tx_index=0,
+        block_number=b1,
+        block_hash=h1_hash,
+    )
+    rcpt_direct: dict[str, Any] = {
+        "transactionHash": tx_direct,
+        "blockNumber": hex(b1),
+        "blockHash": h1_hash,
+        "transactionIndex": "0x0",
+        "status": "0x1",
+        "from": _TX_CALLER,
+        "to": _BURNER_DIRECT,
+        "gasUsed": hex(190_000),
+        "effectiveGasPrice": hex(2_100_000_000),
+        "logs": [
+            _ekubo_swap_log(
+                _BURNER_DIRECT,
+                EKUBO_ETH_RETH_POOL_ID,
+                eth_in_direct,
+                -reth_amt,
+                _DIRECT_EKUBO_RAW,
+                _DIRECT_EKUBO_TICK,
+                _DIRECT_EKUBO_LIQ,
+                log_index=0,
+                tx_hash=tx_direct,
+                tx_index=0,
+                block_number=b1,
+                block_hash=h1_hash,
+            ),
+            _transfer_log(
+                RETH_TOKEN,
+                EKUBO_CORE,
+                _BURNER_DIRECT,
+                reth_amt,
+                log_index=1,
+                tx_hash=tx_direct,
+                tx_index=0,
+                block_number=b1,
+                block_hash=h1_hash,
+            ),
+            _transfer_log(
+                RETH_TOKEN,
+                _BURNER_DIRECT,
+                ZERO_ADDRESS,
+                reth_amt,
+                log_index=2,
+                tx_hash=tx_direct,
+                tx_index=0,
+                block_number=b1,
+                block_hash=h1_hash,
+            ),
+            b1_burn_direct,
+        ],
+    }
+
+    # Tx 3 (Block 1, tx_index 1): inventory_only burn with TWO TokensBurned logs in ONE tx
+    # to prove unique tx receipt deduplication (1 eth_getTransactionReceipt for 2 burn logs!).
+    half_reth = reth_amt // 2
+    half_eth = eth_redeemed // 2
+    b1_burn_inv_a = _burn_log(
+        _BURNER_INVENTORY,
+        half_reth,
+        half_eth,
+        ts1,
+        log_index=11,
+        tx_hash=tx_inventory,
+        tx_index=1,
+        block_number=b1,
+        block_hash=h1_hash,
+    )
+    b1_burn_inv_b = _burn_log(
+        _BURNER_INVENTORY,
+        half_reth,
+        half_eth,
+        ts1,
+        log_index=13,
+        tx_hash=tx_inventory,
+        tx_index=1,
+        block_number=b1,
+        block_hash=h1_hash,
+    )
+    rcpt_inventory: dict[str, Any] = {
+        "transactionHash": tx_inventory,
+        "blockNumber": hex(b1),
+        "blockHash": h1_hash,
+        "transactionIndex": "0x1",
+        "status": "0x1",
+        "from": _TX_CALLER,
+        "to": _BURNER_INVENTORY,
+        "gasUsed": hex(150_000),
+        "effectiveGasPrice": hex(2_050_000_000),
+        "logs": [
+            _transfer_log(
+                RETH_TOKEN,
+                _BURNER_INVENTORY,
+                ZERO_ADDRESS,
+                half_reth,
+                log_index=10,
+                tx_hash=tx_inventory,
+                tx_index=1,
+                block_number=b1,
+                block_hash=h1_hash,
+            ),
+            b1_burn_inv_a,
+            _transfer_log(
+                RETH_TOKEN,
+                _BURNER_INVENTORY,
+                ZERO_ADDRESS,
+                half_reth,
+                log_index=12,
+                tx_hash=tx_inventory,
+                tx_index=1,
+                block_number=b1,
+                block_hash=h1_hash,
+            ),
+            b1_burn_inv_b,
+        ],
+    }
+
+    logs_by_hash = {
+        h0_hash: [b0_burn],
+        # Intentionally return out-of-order logIndex to test canonical sorting!
+        h1_hash: [b1_burn_inv_b, b1_burn_direct, b1_burn_inv_a],
+        h2_hash: [],
+    }
+    receipts_by_tx = {
+        tx_two_hop: rcpt_two_hop,
+        tx_direct: rcpt_direct,
+        tx_inventory: rcpt_inventory,
+    }
+    return headers, multicalls, heads, logs_by_hash, receipts_by_tx
+
+
+def test_lifecycle_model_e2e_slow_to_fast_flip_and_zero_flag_replay(tmp_path: Path) -> None:
+    model_payload = _build_calibrated_slow_decay_model()
+    model_path = tmp_path / "lifecycle_model.json"
+    model_path.write_bytes(canonical_json(model_payload))
+
+    report_wrapper = _wrap_as_lifecycle_report(model_payload)
+    report_wrapper_path = tmp_path / "lifecycle_report.json"
+    report_wrapper_path.write_bytes(canonical_json(report_wrapper))
+
+    headers, multicalls, heads = _build_three_block_fixture()
+
+    # Run 1: standalone oasis.opportunity-lifecycle-model.v1
+    server1 = _DeterministicRpcServer(
+        head_sequence=heads,
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    out_dir1 = tmp_path / "cap_model"
+    replay_out1 = tmp_path / "replay_model.json"
+    rc1 = shadow.main(
+        [
+            "--out",
+            str(out_dir1),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "40",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "0",
+            "--lifecycle-model-json",
+            str(model_path),
+            "--fast-inclusion-lag-blocks",
+            "1",
+            "--slow-inclusion-lag-blocks",
+            "2",
+        ],
+        http_post=server1,
+        clock=_make_step_clock(),
+    )
+    assert rc1 == 0
+
+    plan1 = json.loads((out_dir1 / "plan.json").read_bytes())
+    shadow1 = json.loads((out_dir1 / "shadow_report.json").read_bytes())
+    _assert_no_floats(plan1)
+    _assert_no_floats(shadow1)
+    _assert_isolated(plan1)
+    _assert_isolated(shadow1)
+
+    assert plan1["lifecycle_model_sha256"] == model_payload["model_sha256"]
+    assert plan1["fast_inclusion_lag_blocks"] == 1
+    assert plan1["slow_inclusion_lag_blocks"] == 2
+    assert shadow1["config"]["lifecycle_model_sha256"] == model_payload["model_sha256"]
+    assert verify_lifecycle_model_seal(shadow1["config"]["lifecycle_model"]) is True
+
+    # Raw arbitration won wsteth_two_hop on low/mid base-fee blocks (blocks 0 and 2),
+    # while calibrated EV flipped ALL slow wins to fast direct_single (slow_to_fast)!
+    raw_wins = shadow1["summary"]["route_win_counts"]
+    assert raw_wins["wsteth_two_hop"] >= 1
+    assert raw_wins["direct_single"] >= 1
+
+    lc = shadow1["summary"]["lifecycle_calibration"]
+    _assert_isolated(lc)
+    _assert_no_floats(lc)
+    assert lc["model_sha256"] == model_payload["model_sha256"]
+    assert lc["fast_lag_blocks"] == 1
+    assert lc["slow_lag_blocks"] == 2
+    assert lc["blocks_evaluated"] == 3
+    assert lc["raw_route_win_counts"] == raw_wins
+    assert lc["calibrated_route_win_counts"]["direct_single"] == 3
+    assert lc["calibrated_route_win_counts"]["wsteth_two_hop"] == 0
+    assert lc["slow_to_fast_flips"] == raw_wins["wsteth_two_hop"]
+    assert lc["fast_to_slow_flips"] == 0
+    assert lc["flip_counts"]["slow_to_fast"] == raw_wins["wsteth_two_hop"]
+    assert lc["flip_counts"]["unchanged"] == raw_wins["direct_single"]
+    assert sum(lc["flip_counts"].values()) == 3
+    # Omitted pools were conservatively floored and explicitly recorded.
+    assert UNIV4_C1ACF514_POOL_ID in lc["uncalibrated_pool_occurrences"]
+    assert UNIV4_E8CD99D0_POOL_ID in lc["uncalibrated_pool_occurrences"]
+    assert UNIV4_WSTETH_RETH_SECONDARY_POOL_ID in lc["uncalibrated_pool_occurrences"]
+
+    for blk in shadow1["blocks"]:
+        assert verify_decision_seal(blk["lifecycle_calibrated_decision"]) is True
+        assert (
+            blk["lifecycle_calibrated_decision_sha256"]
+            == blk["lifecycle_calibrated_decision"]["decision_sha256"]
+        )
+        assert blk["lifecycle_flip_kind"] in shadow.LIFECYCLE_FLIP_KINDS
+        assert UNIV4_C1ACF514_POOL_ID in blk["lifecycle_uncalibrated_pools"]
+
+    # Offline zero-RPC replay requires ZERO extra CLI flags (auto-verifies embedded model)!
+    rc_rep1 = replay.main(
+        [
+            "--shadow",
+            str(out_dir1 / "shadow_report.json"),
+            "--expected-plan-sha256",
+            plan1["plan_sha256"],
+            "--out",
+            str(replay_out1),
+        ]
+    )
+    assert rc_rep1 == 0
+    rep1 = json.loads(replay_out1.read_bytes())
+    _assert_no_floats(rep1)
+    _assert_isolated(rep1)
+    assert rep1["requests_used"] == 0
+    assert rep1["zero_wei_replay_verified"] is True
+    assert rep1["lifecycle_calibration"] == lc
+    assert shadow.seal_report(rep1) == rep1
+
+    # Optional external --expected-lifecycle-model-json cross-check ALSO passes (model & report)!
+    rep1_ext_model = replay.replay_joint_arbiter(
+        out_dir1 / "shadow_report.json",
+        plan1["plan_sha256"],
+        expected_lifecycle_model_json=model_path,
+    )
+    assert rep1_ext_model["report_sha256"] == rep1["report_sha256"]
+    rep1_ext_report = replay.replay_joint_arbiter(
+        out_dir1 / "shadow_report.json",
+        plan1["plan_sha256"],
+        expected_lifecycle_model_json=report_wrapper_path,
+    )
+    assert rep1_ext_report["report_sha256"] == rep1["report_sha256"]
+
+    # Radar ingestion harmony check on the calibrated replay artifact!
+    radar_ingested = radar._ingest_reth_route_arbiter(replay_out1)
+    assert radar_ingested["available"] is True
+    assert radar_ingested["blocks_evaluated"] == 3
+    _assert_isolated(radar_ingested)
+
+    # Run 2: wrapped oasis.opportunity-lifecycle-report.v1 produces IDENTICAL plan_sha256!
+    server2 = _DeterministicRpcServer(
+        head_sequence=heads,
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    out_dir2 = tmp_path / "cap_report_wrapper"
+    shadow2 = shadow.run_joint_arbiter_shadow(
+        out_dir2,
+        max_blocks=3,
+        max_requests=40,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        lifecycle_model_json=report_wrapper_path,
+        http_post=server2,
+        clock=_make_step_clock(),
+    )
+    assert shadow2["fault"] is None
+    assert shadow2["config"]["plan"]["plan_sha256"] == plan1["plan_sha256"]
+    assert shadow2["summary"]["lifecycle_calibration"] == lc
+
+
+def test_lifecycle_model_fail_closed_pre_rpc_and_replay_tamper_rejections(
+    tmp_path: Path,
+) -> None:
+    model_payload = _build_calibrated_slow_decay_model()
+    valid_model_path = tmp_path / "valid_model.json"
+    valid_model_path.write_bytes(canonical_json(model_payload))
+
+    headers, multicalls, heads = _build_three_block_fixture()
+
+    def _expect_pre_rpc_refusal(bad_path: Path, match: str, **kwargs: Any) -> None:
+        server = _DeterministicRpcServer(
+            head_sequence=heads[:2],
+            headers_by_num=headers,
+            multicall_by_hash=multicalls,
+        )
+        out_dir = tmp_path / f"refuse_{bad_path.stem}_{len(kwargs)}"
+        with pytest.raises((ValueError, TypeError), match=match):
+            shadow.run_joint_arbiter_shadow(
+                out_dir,
+                max_blocks=2,
+                max_requests=30,
+                poll_interval_s=0,
+                min_interval_ms=0,
+                lifecycle_model_json=bad_path,
+                http_post=server,
+                clock=_make_step_clock(),
+                **kwargs,
+            )
+        assert server.calls == []
+        assert not out_dir.exists()
+
+    # 1. Missing file
+    _expect_pre_rpc_refusal(tmp_path / "does_not_exist.json", "missing or symlinked")
+
+    # 2. Symlink file
+    sym_model = tmp_path / "symlink_model.json"
+    sym_model.symlink_to(valid_model_path)
+    _expect_pre_rpc_refusal(sym_model, "symlink")
+
+    # 3. Float injection
+    float_model = tmp_path / "float_model.json"
+    float_text = valid_model_path.read_text(encoding="utf-8").replace(
+        '"min_samples":10', '"min_samples":10.0'
+    )
+    float_model.write_text(float_text, encoding="utf-8")
+    _expect_pre_rpc_refusal(float_model, "floating-point")
+
+    # 4. Tampered model_sha256
+    tampered_model = dict(model_payload)
+    tampered_model["min_samples"] = 999
+    tampered_model_path = tmp_path / "tampered_model.json"
+    tampered_model_path.write_bytes(canonical_json(tampered_model))
+    _expect_pre_rpc_refusal(tampered_model_path, "seal verification failed")
+
+    # 5. Tampered report_sha256 on lifecycle report wrapper
+    bad_report = _wrap_as_lifecycle_report(model_payload)
+    bad_report["merged_blocks_count"] = 999
+    bad_report_path = tmp_path / "tampered_report.json"
+    bad_report_path.write_bytes(canonical_json(bad_report))
+    _expect_pre_rpc_refusal(bad_report_path, "report_sha256 verification failed")
+
+    # 6. Unauthorized authority flag even if re-sealed
+    unauth_body = {k: v for k, v in model_payload.items() if k != "model_sha256"}
+    unauth_body["execution_eligible"] = True
+    unauth_body["model_sha256"] = sha256_hex(canonical_json(unauth_body))
+    unauth_path = tmp_path / "unauth_model.json"
+    unauth_path.write_bytes(canonical_json(unauth_body))
+    _expect_pre_rpc_refusal(unauth_path, "execution_eligible must be false")
+
+    # 7. Missing lag in model's calibrated lags (lag 7 not in [1,2,3,5])
+    _expect_pre_rpc_refusal(
+        valid_model_path,
+        "missing slow_inclusion_lag_blocks=7",
+        slow_inclusion_lag_blocks=7,
+    )
+
+    # 8. Invalid non-positive / bool lag values rejected fail-closed
+    _expect_pre_rpc_refusal(valid_model_path, "positive strict int", fast_inclusion_lag_blocks=0)
+    _expect_pre_rpc_refusal(valid_model_path, "positive strict int", slow_inclusion_lag_blocks=True)
+
+    # Now produce one valid lifecycle capture and test offline replay tamper rejections!
+    server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    clean_dir = tmp_path / "clean_lifecycle"
+    rep = shadow.run_joint_arbiter_shadow(
+        clean_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        lifecycle_model_json=valid_model_path,
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    plan_sha = str(rep["config"]["plan"]["plan_sha256"])
+    report_path = clean_dir / "shadow_report.json"
+    orig_bytes = report_path.read_bytes()
+
+    # A. Tampered embedded lifecycle_model (without updating model_sha256), outer report re-sealed.
+    doc_a = json.loads(orig_bytes)
+    doc_a["config"]["lifecycle_model"]["min_samples"] = 777
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_a)))
+    with pytest.raises(ValueError, match="seal verification failed"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # B. Tampered lifecycle_model_sha256 in config (disagrees with embedded model).
+    doc_b = json.loads(orig_bytes)
+    doc_b["config"]["lifecycle_model_sha256"] = "a" * 64
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_b)))
+    with pytest.raises(ValueError, match=r"disagrees with verified lifecycle_model\.model_sha256"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # C. Tampered lifecycle_calibrated_decision seal, outer report re-sealed.
+    doc_c = json.loads(orig_bytes)
+    doc_c["blocks"][0]["lifecycle_calibrated_decision"]["decision_sha256"] = "0" * 64
+    doc_c["blocks"][0]["lifecycle_calibrated_decision_sha256"] = "0" * 64
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_c)))
+    with pytest.raises(ValueError, match="lifecycle_calibrated_decision seal verification failed"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # D. Swapped lifecycle_calibrated_decision with valid-seal raw decision -> raw-byte mismatch!
+    doc_d = json.loads(orig_bytes)
+    doc_d["blocks"][0]["lifecycle_calibrated_decision"] = doc_d["blocks"][0]["arbitration"]
+    doc_d["blocks"][0]["lifecycle_calibrated_decision_sha256"] = doc_d["blocks"][0][
+        "decision_sha256"
+    ]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_d)))
+    with pytest.raises(ValueError, match="lifecycle_calibrated_decision_sha256 disagrees"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # E. Tampered lifecycle_flip_kind -> raw-byte mismatch!
+    doc_e = json.loads(orig_bytes)
+    doc_e["blocks"][0]["lifecycle_flip_kind"] = "fast_to_slow"
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_e)))
+    with pytest.raises(ValueError, match="recorded payload disagrees with raw-byte replay"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # F. Mismatched --expected-lifecycle-model-json rejected on clean report!
+    report_path.write_bytes(orig_bytes)
+    other_model = calibrate_pool_lifecycle([], lags=(1, 2), min_samples=10).to_dict()
+    other_model_path = tmp_path / "other_model.json"
+    other_model_path.write_bytes(canonical_json(other_model))
+    with pytest.raises(ValueError, match="expected_lifecycle_model_json disagrees"):
+        replay.replay_joint_arbiter(
+            report_path, plan_sha, expected_lifecycle_model_json=other_model_path
+        )
+
+
+def test_capture_burn_receipts_e2e_replay_and_tamper_rejections(tmp_path: Path) -> None:
+    headers, multicalls, heads, logs_by_hash, receipts_by_tx = _build_burn_receipts_fixture()
+    model_payload = _build_calibrated_slow_decay_model()
+    model_path = tmp_path / "combined_model.json"
+    model_path.write_bytes(canonical_json(model_payload))
+
+    server = _DeterministicRpcServer(
+        head_sequence=heads,
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+        logs_by_hash=logs_by_hash,
+        receipts_by_tx=receipts_by_tx,
+    )
+    out_dir = tmp_path / "cap_burns"
+    replay_out = tmp_path / "replay_burns.json"
+
+    # Exercise BOTH --capture-burn-receipts AND --lifecycle-model-json together!
+    rc = shadow.main(
+        [
+            "--out",
+            str(out_dir),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "50",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "0",
+            "--capture-burn-receipts",
+            "--lifecycle-model-json",
+            str(model_path),
+        ],
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    assert rc == 0
+
+    plan_doc = json.loads((out_dir / "plan.json").read_bytes())
+    shadow_doc = json.loads((out_dir / "shadow_report.json").read_bytes())
+    _assert_no_floats(plan_doc)
+    _assert_no_floats(shadow_doc)
+    _assert_isolated(plan_doc)
+    _assert_isolated(shadow_doc)
+
+    assert plan_doc["capture_burn_receipts"] is True
+    assert shadow_doc["config"]["capture_burn_receipts"] is True
+    assert shadow_doc["config"]["tokens_burned_topic0"] == TOKENS_BURNED_TOPIC0
+
+    # Verify exact RPC calls: 3 eth_getLogs (1/block) + 3 eth_getTransactionReceipt (1/unique tx,
+    # even though tx_inventory emitted 2 TokensBurned logs!).
+    logs_calls = [c for c in server.calls if c["method"] == "eth_getLogs"]
+    rcpt_calls = [c for c in server.calls if c["method"] == "eth_getTransactionReceipt"]
+    assert len(logs_calls) == 3
+    assert len(rcpt_calls) == 3
+    for idx, call in enumerate(logs_calls):
+        blk_hash = headers[heads[idx]]["hash"]
+        assert call["params"] == [
+            {"blockHash": blk_hash, "address": RETH_TOKEN, "topics": [TOKENS_BURNED_TOPIC0]}
+        ]
+
+    # Verify per-block burn logs sorted by logIndex & exact route classifications!
+    blk0, blk1, blk2 = shadow_doc["blocks"]
+    assert len(blk0["observed_burns"]) == 1
+    assert blk0["receipt_route_classes"] == {_tx_hash(101): ROUTE_CLASS_WSTETH_TWO_HOP}
+    assert [b["log_index"] for b in blk1["observed_burns"]] == [3, 11, 13]
+    assert blk1["receipt_route_classes"] == {
+        _tx_hash(201): ROUTE_CLASS_DIRECT_ETH_RETH,
+        _tx_hash(202): ROUTE_CLASS_INVENTORY_ONLY,
+    }
+    assert blk2["observed_burns"] == []
+    assert blk2["receipt_route_classes"] == {}
+
+    # Verify run-level burn summary counts
+    assert shadow_doc["summary"]["burn_logs_observed"] == 4
+    assert shadow_doc["summary"]["burn_receipts_captured"] == 3
+    assert shadow_doc["summary"]["burn_route_class_counts"] == {
+        ROUTE_CLASS_WSTETH_TWO_HOP: 1,
+        ROUTE_CLASS_DIRECT_ETH_RETH: 1,
+        ROUTE_CLASS_INVENTORY_ONLY: 1,
+        "other_multi_venue": 0,
+        "unverified_conservation": 0,
+    }
+
+    # Offline zero-RPC replay verifies all raw eth_getLogs & eth_getTransactionReceipt files!
+    rc_rep = replay.main(
+        [
+            "--shadow",
+            str(out_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            plan_doc["plan_sha256"],
+            "--out",
+            str(replay_out),
+        ]
+    )
+    assert rc_rep == 0
+    rep_doc = json.loads(replay_out.read_bytes())
+    _assert_no_floats(rep_doc)
+    _assert_isolated(rep_doc)
+    assert rep_doc["requests_used"] == 0
+    assert rep_doc["zero_wei_replay_verified"] is True
+
+    brs = rep_doc["burn_receipt_summary"]
+    _assert_isolated(brs)
+    assert brs["blocks_with_burns"] == 2
+    assert brs["burn_logs_observed"] == 4
+    assert brs["burn_receipts_captured"] == 3
+    assert brs["burn_route_class_counts"] == shadow_doc["summary"]["burn_route_class_counts"]
+    assert brs["attributions_summary"]["counts_toward_direct_5bps_gate"] is False
+    assert brs["attributions_summary"]["verified_wsteth_two_hop_count"] == 1
+    assert len(brs["verified_receipts"]) == 3
+
+    # Radar ingestion harmony check with BOTH lifecycle_calibration & burn_receipt_summary present!
+    radar_ingested = radar._ingest_reth_route_arbiter(replay_out)
+    assert radar_ingested["available"] is True
+    assert radar_ingested["blocks_evaluated"] == 3
+    _assert_isolated(radar_ingested)
+
+    # Tamper Test 1: tampered raw eth_getTransactionReceipt response file -> digest mismatch!
+    rcpt_entry = next(
+        e for e in shadow_doc["evidence"] if e["method"] == "eth_getTransactionReceipt"
+    )
+    rcpt_resp_path = out_dir / rcpt_entry["response_path"]
+    orig_rcpt_bytes = rcpt_resp_path.read_bytes()
+    rcpt_resp_path.write_bytes(orig_rcpt_bytes + b" ")
+    with pytest.raises(ValueError, match="evidence digest mismatch"):
+        replay.replay_joint_arbiter(out_dir / "shadow_report.json", plan_doc["plan_sha256"])
+    rcpt_resp_path.write_bytes(orig_rcpt_bytes)
+
+    # Tamper Test 2: tampered receipt blockHash with re-hashed response_sha256 & re-sealed report!
+    report_path = out_dir / "shadow_report.json"
+    orig_report_bytes = report_path.read_bytes()
+    bad_env = json.loads(orig_rcpt_bytes)
+    bad_env["result"]["blockHash"] = _bhash(888_888)
+    new_rcpt_bytes = canonical_json(bad_env)
+    rcpt_resp_path.write_bytes(new_rcpt_bytes)
+    tampered_doc = json.loads(orig_report_bytes)
+    for ev in tampered_doc["evidence"]:
+        if ev["id"] == rcpt_entry["id"]:
+            ev["response_sha256"] = sha256_hex(new_rcpt_bytes)
+    report_path.write_bytes(canonical_json(shadow.seal_report(tampered_doc)))
+    with pytest.raises(ValueError, match="receipt blockHash mismatch"):
+        replay.replay_joint_arbiter(report_path, plan_doc["plan_sha256"])
+    rcpt_resp_path.write_bytes(orig_rcpt_bytes)
+    report_path.write_bytes(orig_report_bytes)
+
+    # Tamper Test 3: live capture faults ReorgDetected if eth_getLogs returns wrong blockHash!
+    bad_logs = dict(logs_by_hash)
+    bad_log0 = dict(logs_by_hash[headers[heads[0]]["hash"]][0])
+    bad_log0["blockHash"] = _bhash(777_777)
+    bad_logs[headers[heads[0]]["hash"]] = [bad_log0]
+    reorg_server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+        logs_by_hash=bad_logs,
+        receipts_by_tx=receipts_by_tx,
+    )
+    reorg_report = shadow.run_joint_arbiter_shadow(
+        tmp_path / "reorg_logs",
+        max_blocks=2,
+        max_requests=40,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        capture_burn_receipts=True,
+        http_post=reorg_server,
+        clock=_make_step_clock(),
+    )
+    assert reorg_report["fault"] is not None
+    assert reorg_report["fault"]["error_type"] == "ReorgDetected"
+
+
+def test_default_omission_wave30_byte_identical_backward_compatibility(tmp_path: Path) -> None:
+    headers, multicalls, heads = _build_three_block_fixture()
+
+    # Exact Wave 30 pre-committed plan body (zero lifecycle or burn-receipt keys).
+    stress_base_fees = shadow.parse_stress_base_fees_gwei(shadow.DEFAULT_STRESS_BASE_FEES_GWEI)
+    wave30_plan_body: dict[str, Any] = {
+        "schema": shadow.PLAN_SCHEMA,
+        "chain_id": shadow.CHAIN_ID,
+        "confirmations": 0,
+        "probe_size_reth_wei": str(DEFAULT_PROBE_SIZE_RETH_WEI),
+        "inventory_reth_wei": "0",
+        "inventory_refill_cost_bps": 5,
+        "light_inventory_enabled": False,
+        "haircut_bps_candidates": [10],
+        "stress_base_fees": [
+            {"base_fee_gwei": label, "base_fee_wei": wei} for label, wei in stress_base_fees
+        ],
+        "min_net_profit_wei": 1,
+        "max_bribe_share_bps": 9_500,
+        "max_ticks_per_pool": shadow.DEFAULT_MAX_TICKS_PER_POOL,
+        "rust_two_hop_mode": "off",
+        "direct_pool_ids": list(shadow.CANONICAL_DIRECT_POOL_IDS),
+        "wsteth_leg1_pool_id": EKUBO_ETH_WSTETH_POOL_ID,
+        "wsteth_leg2_pool_ids": list(CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS),
+        "wsteth_two_hop_plan": wsteth_two_hop_ladder_plan(
+            DEFAULT_PROBE_SIZE_RETH_WEI,
+            STANDARD_SIZES_WEI,
+            max_ticks_per_pool=shadow.DEFAULT_MAX_TICKS_PER_POOL,
+        ),
+        "gas_defaults": {
+            "light_inventory": 144_500,
+            "direct_ekubo": 181_900,
+            "direct_univ4": 207_000,
+            "wsteth_two_hop": 271_555,
+            "competitor_wsteth_median": 419_655,
+        },
+        **shadow.authority_flags(),
+    }
+    expected_wave30_plan = {
+        **wave30_plan_body,
+        "plan_sha256": sha256_hex(canonical_json(wave30_plan_body)),
+    }
+    expected_wave30_plan_bytes = canonical_json(expected_wave30_plan)
+
+    server_a = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    dir_a = tmp_path / "default_a"
+    report_a = shadow.run_joint_arbiter_shadow(
+        dir_a,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        http_post=server_a,
+        clock=_make_step_clock(),
+    )
+
+    # plan.json and plan_sha256 are 100% byte-identical to Wave 30!
+    assert (dir_a / "plan.json").read_bytes() == expected_wave30_plan_bytes
+    assert report_a["config"]["plan"]["plan_sha256"] == expected_wave30_plan["plan_sha256"]
+
+    # Zero eth_getLogs or eth_getTransactionReceipt calls when capture_burn_receipts=False.
+    methods_called = {c["method"] for c in server_a.calls}
+    assert methods_called == {"eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_call"}
+
+    # Zero opt-in keys leaked into config, summary, blocks, or replay output!
+    forbidden_opt_in_keys = {
+        "lifecycle_model",
+        "lifecycle_model_sha256",
+        "fast_inclusion_lag_blocks",
+        "slow_inclusion_lag_blocks",
+        "lifecycle_revert_share_of_miss_bps",
+        "lifecycle_calibration",
+        "lifecycle_calibrated_decision",
+        "lifecycle_calibrated_decision_sha256",
+        "lifecycle_flip_kind",
+        "lifecycle_uncalibrated_pools",
+        "capture_burn_receipts",
+        "tokens_burned_topic0",
+        "logs_evidence_id",
+        "observed_burns",
+        "receipt_evidence_ids",
+        "receipt_route_classes",
+        "burn_logs_observed",
+        "burn_receipts_captured",
+        "burn_route_class_counts",
+        "burn_receipt_summary",
+        "rust_arbiter_mode",
+        "rust_arbiter_parity",
+        "rust_arbiter_shadow",
+    }
+    assert forbidden_opt_in_keys.isdisjoint(report_a["config"].keys())
+    assert forbidden_opt_in_keys.isdisjoint(report_a["summary"].keys())
+    for blk in report_a["blocks"]:
+        assert forbidden_opt_in_keys.isdisjoint(blk.keys())
+
+    replay_a = replay.replay_joint_arbiter(
+        dir_a / "shadow_report.json", expected_wave30_plan["plan_sha256"]
+    )
+    assert forbidden_opt_in_keys.isdisjoint(replay_a.keys())
+    assert shadow.seal_report(replay_a) == replay_a
+
+    # Second identical default run (explicitly passing None / False) is 100% byte-identical!
+    server_b = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    dir_b = tmp_path / "default_b"
+    shadow.run_joint_arbiter_shadow(
+        dir_b,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        rust_arbiter_mode="off",
+        lifecycle_model_json=None,
+        capture_burn_receipts=False,
+        http_post=server_b,
+        clock=_make_step_clock(),
+    )
+    assert (dir_b / "plan.json").read_bytes() == (dir_a / "plan.json").read_bytes()
+    assert (dir_b / "shadow_report.json").read_bytes() == (
+        dir_a / "shadow_report.json"
+    ).read_bytes()
+    replay_b = replay.replay_joint_arbiter(
+        dir_b / "shadow_report.json", expected_wave30_plan["plan_sha256"]
+    )
+    assert canonical_json(replay_b) == canonical_json(replay_a)
+
+    # Stray opt-in fields on a Wave 30 default capture are refused fail-closed by replay!
+    stray_dir = tmp_path / "stray_burn_fields"
+    server_c = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    shadow.run_joint_arbiter_shadow(
+        stray_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        http_post=server_c,
+        clock=_make_step_clock(),
+    )
+    stray_path = stray_dir / "shadow_report.json"
+    stray_doc = json.loads(stray_path.read_bytes())
+    stray_doc["blocks"][0]["observed_burns"] = []
+    stray_path.write_bytes(canonical_json(shadow.seal_report(stray_doc)))
+    with pytest.raises(ValueError, match="capture_burn_receipts=False"):
+        replay.replay_joint_arbiter(stray_path, expected_wave30_plan["plan_sha256"])
+
+
+def test_lifecycle_empty_model_conservative_eligible_to_none_and_cli_refusals(
+    tmp_path: Path,
+) -> None:
+    empty_model = calibrate_pool_lifecycle([], lags=(1, 2), min_samples=10).to_dict()
+    empty_model_path = tmp_path / "empty_model.json"
+    empty_model_path.write_bytes(canonical_json(empty_model))
+
+    headers, multicalls, heads = _build_three_block_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    out_dir = tmp_path / "cap_empty_model"
+    report = shadow.run_joint_arbiter_shadow(
+        out_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        lifecycle_model_json=empty_model_path,
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    assert report["fault"] is None
+    lc = report["summary"]["lifecycle_calibration"]
+    assert lc["blocks_evaluated"] == 2
+    assert lc["calibrated_route_win_counts"]["none"] == 2
+    assert lc["flip_counts"]["eligible_to_none"] == 2
+    assert lc["slow_to_fast_flips"] == 0
+    assert lc["fast_to_slow_flips"] == 0
+
+    replay_doc = replay.replay_joint_arbiter(
+        out_dir / "shadow_report.json", report["config"]["plan"]["plan_sha256"]
+    )
+    assert replay_doc["lifecycle_calibration"] == lc
+    _assert_no_floats(replay_doc)
+
+    # CLI refuses missing lifecycle model with exit code 2 and 0 RPCs.
+    rc_missing = shadow.main(
+        [
+            "--out",
+            str(tmp_path / "cli_missing"),
+            "--lifecycle-model-json",
+            str(tmp_path / "no_such_model.json"),
+        ],
+        http_post=server,
+    )
+    assert rc_missing == 2
+    assert not (tmp_path / "cli_missing").exists()
+
+    # CLI refuses invalid non-positive lag argument via argparse (SystemExit 2).
+    with pytest.raises(SystemExit) as excinfo:
+        shadow.main(
+            [
+                "--out",
+                str(tmp_path / "cli_bad_lag"),
+                "--fast-inclusion-lag-blocks",
+                "0",
+            ]
+        )
+    assert excinfo.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# 6. Dual-Rust Joint Arbiter Shadow Mode (wsteth_two_hop + reth_arbiter)
+# ---------------------------------------------------------------------------
+
+
+def test_dual_rust_shadow_mode_real_native_lib_zero_wei_and_sha256_parity(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    real_bridge = FastpathBridge(lib_path=Path(lib_env))
+    if real_bridge._arbitrate_reth_burn_fn is None:
+        pytest.skip("compiled liboasis_core lacks oasis_arbitrate_reth_burn_json export")
+
+    headers, multicalls, heads = _build_three_block_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads,
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    out_dir = tmp_path / "capture_dual_rust"
+    replay_out = tmp_path / "replay_dual_rust.json"
+
+    # Prove single FastpathBridge() initialization when BOTH Rust shadow modes are enabled!
+    init_calls = 0
+    orig_init = FastpathBridge.__init__
+
+    def _counting_init(self: FastpathBridge, *args: Any, **kwargs: Any) -> None:
+        nonlocal init_calls
+        init_calls += 1
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(FastpathBridge, "__init__", _counting_init)
+
+    rc = shadow.main(
+        [
+            "--out",
+            str(out_dir),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "40",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "0",
+            "--inventory-reth-wei",
+            str(DEFAULT_PROBE_SIZE_RETH_WEI),
+            "--rust-two-hop-mode",
+            "shadow",
+            "--rust-arbiter-mode",
+            "shadow",
+        ],
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    assert rc == 0
+    assert init_calls == 1
+
+    shadow_stdout = json.loads(capsys.readouterr().out.strip())
+    assert shadow_stdout["rust_blocks_exact_zero_wei"] == 3
+    assert shadow_stdout["rust_total_mismatches"] == 0
+    assert shadow_stdout["rust_arbiter_blocks_exact_sha256"] == 3
+    assert shadow_stdout["rust_arbiter_total_mismatches"] == 0
+
+    shadow_doc = json.loads((out_dir / "shadow_report.json").read_bytes())
+    _assert_no_floats(shadow_doc)
+    _assert_isolated(shadow_doc)
+    assert shadow_doc["config"]["rust_two_hop_mode"] == "shadow"
+    assert shadow_doc["config"]["rust_arbiter_mode"] == "shadow"
+    assert shadow_doc["config"]["plan"]["rust_arbiter_mode"] == "shadow"
+
+    expected_parity_keys = {
+        "mode",
+        "schema",
+        "matched",
+        "decision_sha256_matched",
+        "stress_regimes_compared",
+        "stress_regimes_matched",
+        "crossovers_compared",
+        "crossovers_matched",
+        "mismatches",
+        "python_arbiter_us",
+        "rust_arbiter_us",
+    }
+    for blk in shadow_doc["blocks"]:
+        parity = blk["rust_arbiter_parity"]
+        assert set(parity.keys()) == expected_parity_keys
+        assert parity["mode"] == "shadow"
+        assert parity["schema"] == "oasis.rust-reth-arbiter-eval.v1"
+        assert parity["matched"] is True
+        assert parity["decision_sha256_matched"] is True
+        assert parity["stress_regimes_compared"] == 4
+        assert parity["stress_regimes_matched"] == 4
+        assert parity["crossovers_compared"] == 3
+        assert parity["crossovers_matched"] == 3
+        assert parity["mismatches"] == []
+        assert type(parity["python_arbiter_us"]) is int and parity["python_arbiter_us"] >= 0
+        assert type(parity["rust_arbiter_us"]) is int and parity["rust_arbiter_us"] >= 0
+
+    rsh_shadow = shadow_doc["summary"]["rust_two_hop_shadow"]
+    assert rsh_shadow["all_zero_wei_matched"] is True
+    assert rsh_shadow["total_mismatches"] == 0
+
+    ra_shadow = shadow_doc["summary"]["rust_arbiter_shadow"]
+    _assert_isolated(ra_shadow)
+    assert ra_shadow["mode"] == "shadow"
+    assert ra_shadow["blocks_compared"] == 3
+    assert ra_shadow["blocks_exact_sha256_matched"] == 3
+    assert ra_shadow["blocks_mismatched"] == 0
+    assert ra_shadow["total_stress_regimes_compared"] == 12
+    assert ra_shadow["total_crossovers_compared"] == 9
+    assert ra_shadow["total_mismatches"] == 0
+    assert ra_shadow["all_exact_sha256_matched"] is True
+    assert type(ra_shadow["median_python_us"]) is int
+    assert type(ra_shadow["median_rust_us"]) is int
+    assert type(ra_shadow["total_python_us"]) is int
+    assert type(ra_shadow["total_rust_us"]) is int
+    if ra_shadow["total_rust_us"] > 0:
+        sr = ra_shadow["speedup_ratio"]
+        assert set(sr.keys()) == {"numerator", "denominator"}
+        assert type(sr["numerator"]) is int and type(sr["denominator"]) is int
+        assert sr["denominator"] > 0
+
+    rc_rep = replay.main(
+        [
+            "--shadow",
+            str(out_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            shadow_doc["config"]["plan"]["plan_sha256"],
+            "--out",
+            str(replay_out),
+        ]
+    )
+    assert rc_rep == 0
+    replay_stdout = json.loads(capsys.readouterr().out.strip())
+    assert replay_stdout["rust_all_zero_wei_matched"] is True
+    assert replay_stdout["rust_arbiter_blocks_exact_sha256"] == 3
+    assert replay_stdout["rust_arbiter_total_mismatches"] == 0
+    assert replay_stdout["rust_arbiter_all_exact_sha256_matched"] is True
+
+    replay_doc = json.loads(replay_out.read_bytes())
+    _assert_no_floats(replay_doc)
+    _assert_isolated(replay_doc)
+    assert replay_doc["schema"] == "oasis.reth-joint-arbiter-replay.v1"
+    assert replay_doc["requests_used"] == 0
+    assert replay_doc["overlap_blocks_count"] == replay_doc["blocks_verified"] == 3
+    assert replay_doc["rust_two_hop_shadow"]["all_zero_wei_matched"] is True
+    assert replay_doc["rust_arbiter_shadow"] == ra_shadow
+    assert replay_doc["rust_arbiter_shadow"]["all_exact_sha256_matched"] is True
+    for radar_key in (
+        "route_win_counts",
+        "median_max_bid_capacity_wei",
+        "median_policy_max_bribe_wei",
+        "base_fee_regime_sweep",
+        "family_crossovers",
+        "anti_self_bid_ledger",
+    ):
+        assert radar_key in replay_doc
+
+
+def test_rust_arbiter_shadow_captures_mock_mismatches_without_mutating_decision(
+    tmp_path: Path,
+) -> None:
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    real_bridge = FastpathBridge(lib_path=Path(lib_env))
+    if real_bridge._arbitrate_reth_burn_fn is None:
+        pytest.skip("compiled liboasis_core lacks oasis_arbitrate_reth_burn_json export")
+
+    class _DivergentArbiterBridge:
+        def __init__(self, inner: FastpathBridge) -> None:
+            self._inner = inner
+            self._calls = 0
+
+        def arbitrate_reth_burn(self, request: Mapping[str, Any]) -> dict[str, Any]:
+            resp = self._inner.arbitrate_reth_burn(request)
+            call_idx = self._calls
+            self._calls += 1
+            if call_idx == 0:
+                # Inject 1-wei ev_floor_wei drift + forged decision_sha256 on block 0 primary.
+                sel = resp["decision"]["selected"]
+                assert sel is not None
+                sel["ev_floor_wei"] = int(sel["ev_floor_wei"]) + 1
+                resp["decision"]["decision_sha256"] = "0" * 64
+            elif call_idx == 1:
+                # Inject stress regime sha256 mismatch + crossover dominance mismatch on block 1.
+                resp["stress_decisions"][0]["decision_sha256"] = "1" * 64
+                first_pair = min(resp["family_crossovers"])
+                resp["family_crossovers"][first_pair]["dominance"] = "identical"
+            return resp
+
+    headers, multicalls, heads = _build_three_block_fixture()
+
+    # Baseline canonical run (rust_arbiter_mode="off") to verify zero mutation of Python outputs.
+    ctrl_server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    ctrl_report = shadow.run_joint_arbiter_shadow(
+        tmp_path / "ctrl_off",
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        http_post=ctrl_server,
+        clock=_make_step_clock(),
+    )
+
+    div_server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    div_dir = tmp_path / "div_shadow"
+    div_report = shadow.run_joint_arbiter_shadow(
+        div_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        rust_arbiter_mode="shadow",
+        rust_arbiter_bridge=_DivergentArbiterBridge(real_bridge),
+        http_post=div_server,
+        clock=_make_step_clock(),
+    )
+    assert div_report["fault"] is None
+    _assert_no_floats(div_report)
+
+    # Canonical Python decision / crossovers / stress sweeps remain 100% unmutated!
+    for ctrl_blk, div_blk in zip(ctrl_report["blocks"], div_report["blocks"], strict=True):
+        assert div_blk["arbitration"] == ctrl_blk["arbitration"]
+        assert div_blk["decision_sha256"] == ctrl_blk["decision_sha256"]
+        assert div_blk["pair_crossovers"] == ctrl_blk["pair_crossovers"]
+        assert div_blk["stress_regime_decisions"] == ctrl_blk["stress_regime_decisions"]
+
+    # Block 0 captured primary 1-wei + decision_sha256 mismatch honestly.
+    p0 = div_report["blocks"][0]["rust_arbiter_parity"]
+    assert p0["matched"] is False
+    assert p0["decision_sha256_matched"] is False
+    assert p0["stress_regimes_matched"] == p0["stress_regimes_compared"] == 4
+    assert p0["crossovers_matched"] == p0["crossovers_compared"]
+    assert len(p0["mismatches"]) == 1
+    assert p0["mismatches"][0]["scope"] == "primary"
+    assert "decision_sha256" in p0["mismatches"][0]["fields"]
+    assert "selected_ev_floor_wei" in p0["mismatches"][0]["fields"]
+
+    # Block 1 captured stress + crossover mismatch honestly.
+    p1 = div_report["blocks"][1]["rust_arbiter_parity"]
+    assert p1["matched"] is False
+    assert p1["decision_sha256_matched"] is True
+    assert p1["stress_regimes_matched"] == 3
+    assert p1["crossovers_matched"] == p1["crossovers_compared"] - 1
+    assert {m["scope"] for m in p1["mismatches"]} == {"stress", "crossover"}
+
+    ra_sum = div_report["summary"]["rust_arbiter_shadow"]
+    assert ra_sum["blocks_compared"] == 2
+    assert ra_sum["blocks_exact_sha256_matched"] == 0
+    assert ra_sum["blocks_mismatched"] == 2
+    assert ra_sum["total_mismatches"] == 3
+    assert ra_sum["all_exact_sha256_matched"] is False
+
+    # Offline replay accepts the honest un-tampered mismatch report and exits with code 3!
+    replay_out = tmp_path / "div_replay.json"
+    rc_rep = replay.main(
+        [
+            "--shadow",
+            str(div_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            div_report["config"]["plan"]["plan_sha256"],
+            "--out",
+            str(replay_out),
+        ]
+    )
+    assert rc_rep == 3
+    rep_doc = json.loads(replay_out.read_bytes())
+    assert rep_doc["rust_arbiter_shadow"] == ra_sum
+    assert rep_doc["rust_arbiter_shadow"]["all_exact_sha256_matched"] is False
+
+
+def test_rust_arbiter_shadow_fail_closed_validation_and_replay_tamper_rejections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Invalid rust_arbiter_mode rejected fail-closed before any I/O.
+    for bad_mode in ("invalid", True, 1, None):
+        with pytest.raises(ValueError, match="rust_arbiter_mode"):
+            shadow.run_joint_arbiter_shadow(
+                tmp_path / f"bad_mode_{bad_mode}",
+                max_blocks=2,
+                max_requests=20,
+                rust_arbiter_mode=bad_mode,  # type: ignore[arg-type]
+            )
+
+    # 2. Missing native library or missing arbitrate_reth_burn export fails closed before RPC!
+    monkeypatch.setenv("OASIS_CORE_LIB_PATH", str(tmp_path / "missing_liboasis_core.dylib"))
+    monkeypatch.delenv("OASIS_FASTPATH_LIB", raising=False)
+    missing_dir = tmp_path / "missing_lib_out"
+    rc_missing = shadow.main(
+        [
+            "--out",
+            str(missing_dir),
+            "--max-blocks",
+            "2",
+            "--max-requests",
+            "20",
+            "--rust-arbiter-mode",
+            "shadow",
+        ]
+    )
+    assert rc_missing == 2
+    assert not missing_dir.exists()
+
+    class _NoArbiterMethod:
+        def evaluate_wsteth_two_hop(self, request: Mapping[str, Any]) -> dict[str, Any]:
+            raise AssertionError("should not be called")
+
+    with pytest.raises(FastpathUnavailableError, match="arbitrate_reth_burn"):
+        shadow.run_joint_arbiter_shadow(
+            tmp_path / "no_method",
+            max_blocks=2,
+            max_requests=20,
+            rust_arbiter_mode="shadow",
+            rust_bridge=_NoArbiterMethod(),
+        )
+
+    # 3. Replay tamper rejections on a valid rust_arbiter_mode="shadow" capture.
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH")
+    # Restore real library path from env backup if available via monkeypatch.undo().
+    monkeypatch.undo()
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    real_bridge = FastpathBridge(lib_path=Path(lib_env))
+    if real_bridge._arbitrate_reth_burn_fn is None:
+        pytest.skip("compiled liboasis_core lacks oasis_arbitrate_reth_burn_json export")
+
+    headers, multicalls, heads = _build_three_block_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    cap_dir = tmp_path / "tamper_arb_cap"
+    report = shadow.run_joint_arbiter_shadow(
+        cap_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        rust_arbiter_mode="shadow",
+        rust_bridge=real_bridge,  # exercises reusing rust_bridge even when two-hop is off
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    plan_sha = str(report["config"]["plan"]["plan_sha256"])
+    report_path = cap_dir / "shadow_report.json"
+    orig_bytes = report_path.read_bytes()
+
+    # 3a. matched=True with non-empty mismatches -> rejected fail-closed!
+    doc_a = json.loads(orig_bytes)
+    doc_a["blocks"][0]["rust_arbiter_parity"]["mismatches"] = [
+        {
+            "scope": "primary",
+            "target": "primary",
+            "fields": ["decision_sha256"],
+            "python": {"decision_sha256": "a" * 64},
+            "rust": {"decision_sha256": "b" * 64},
+        }
+    ]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_a)))
+    with pytest.raises(ValueError, match=r"primary mismatch count|inconsistent"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3b. matched=True with decision_sha256_matched=False + primary mismatch -> rejected!
+    doc_b = json.loads(orig_bytes)
+    doc_b["blocks"][0]["rust_arbiter_parity"]["decision_sha256_matched"] = False
+    doc_b["blocks"][0]["rust_arbiter_parity"]["mismatches"] = [
+        {
+            "scope": "primary",
+            "target": "primary",
+            "fields": ["decision_sha256"],
+            "python": {"decision_sha256": "a" * 64},
+            "rust": {"decision_sha256": "b" * 64},
+        }
+    ]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_b)))
+    with pytest.raises(ValueError, match=r"matched \(True\) inconsistent"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3c. Missing key in rust_arbiter_parity -> rejected!
+    doc_c = json.loads(orig_bytes)
+    del doc_c["blocks"][0]["rust_arbiter_parity"]["crossovers_matched"]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_c)))
+    with pytest.raises(ValueError, match="missing or unexpected keys"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3d. Bool latency (non-strict int) -> rejected!
+    doc_d = json.loads(orig_bytes)
+    doc_d["blocks"][0]["rust_arbiter_parity"]["rust_arbiter_us"] = True
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_d)))
+    with pytest.raises(ValueError, match="rust_arbiter_us"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3e. Float latency in raw JSON -> rejected!
+    doc_e = json.loads(orig_bytes)
+    py_us = doc_e["blocks"][0]["rust_arbiter_parity"]["python_arbiter_us"]
+    report_path.write_text(
+        orig_bytes.decode("utf-8").replace(
+            f'"python_arbiter_us":{py_us}', f'"python_arbiter_us":{py_us}.5', 1
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="floating-point"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3f. Tampered summary["rust_arbiter_shadow"] disagrees with recomputation -> rejected!
+    doc_f = json.loads(orig_bytes)
+    doc_f["summary"]["rust_arbiter_shadow"]["total_python_us"] = (
+        doc_f["summary"]["rust_arbiter_shadow"]["total_python_us"] + 1
+    )
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_f)))
+    with pytest.raises(ValueError, match="summary disagrees"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3g. Stripping config["rust_arbiter_mode"] while plan requires shadow -> rejected!
+    doc_g = json.loads(orig_bytes)
+    del doc_g["config"]["rust_arbiter_mode"]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_g)))
+    with pytest.raises(ValueError, match=r"invalid config\.rust_arbiter_mode"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # Restore valid bytes and confirm clean replay still succeeds.
+    report_path.write_bytes(orig_bytes)
+    clean_rep = replay.replay_joint_arbiter(report_path, plan_sha)
+    assert clean_rep["rust_arbiter_shadow"]["all_exact_sha256_matched"] is True
+
+    # 3h. Native FastpathBridge missing _arbitrate_reth_burn_fn export fails closed before RPC!
+    saved_fn = real_bridge._arbitrate_reth_burn_fn
+    try:
+        real_bridge._arbitrate_reth_burn_fn = None
+        with pytest.raises(FastpathUnavailableError, match="oasis_arbitrate_reth_burn_json"):
+            shadow.run_joint_arbiter_shadow(
+                tmp_path / "missing_arbiter_export",
+                max_blocks=2,
+                max_requests=20,
+                rust_arbiter_mode="shadow",
+                rust_bridge=real_bridge,
+            )
+    finally:
+        real_bridge._arbitrate_reth_burn_fn = saved_fn
+
+    # 4. Stray rust_arbiter_parity or rust_arbiter_mode on a default (off) capture -> rejected!
+    off_dir, off_plan_sha = _run_clean_two_block_capture(tmp_path, "stray_arb_off")
+    off_path = off_dir / "shadow_report.json"
+    off_orig = off_path.read_bytes()
+    off_doc = json.loads(off_orig)
+    off_doc["blocks"][0]["rust_arbiter_parity"] = {"mode": "shadow", "matched": True}
+    off_path.write_bytes(canonical_json(shadow.seal_report(off_doc)))
+    with pytest.raises(ValueError, match="rust_arbiter_parity while rust_arbiter_mode=off"):
+        replay.replay_joint_arbiter(off_path, off_plan_sha)
+
+    off_doc2 = json.loads(off_orig)
+    off_doc2["config"]["rust_arbiter_mode"] = "off"
+    off_path.write_bytes(canonical_json(shadow.seal_report(off_doc2)))
+    with pytest.raises(ValueError, match=r"invalid config\.rust_arbiter_mode"):
+        replay.replay_joint_arbiter(off_path, off_plan_sha)

@@ -1,17 +1,25 @@
+import copy
 import json
 import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
+from oasis_agent.fastpath.opportunity_lifecycle import (
+    PoolBlockObservation,
+    calibrate_pool_lifecycle,
+)
 from oasis_agent.intelligence.eqn_client import EqnClient
 from oasis_agent.intents.uniswapx_client import UniswapXOrderbookClient
-from oasis_agent.models.common import sha256_hex
+from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.server.app import create_app
 from oasis_agent.server.config import load_server_config
+from scripts import run_opportunity_radar as radar_mod
 from scripts.run_opportunity_radar import main as radar_main
 from scripts.run_opportunity_radar import run_radar
 
@@ -201,3 +209,1198 @@ def test_opportunity_radar_cli_subprocess(tmp_path: Path) -> None:
     )
     assert "execution_eligible=false" in proc.stdout
     assert (out_dir / "radar_report.json").is_file()
+
+
+def _seal_report(body: dict[str, Any]) -> bytes:
+    sealed = {**body, "report_sha256": sha256_hex(canonical_json(body))}
+    return canonical_json(sealed) + b"\n"
+
+
+def _sample_minipool_oracle_body() -> dict[str, Any]:
+    return {
+        "schema": "oasis.reth-minipool-oracle-backtest.v1",
+        "chain_id": 1,
+        "shadow_report_sha256": sha256_hex(b"shadow-minipool"),
+        "shadow_file_sha256": sha256_hex(b"shadow-minipool-file"),
+        "session_status": "complete",
+        "blocks_observed": 120,
+        "blocks_with_withdrawals": 118,
+        "total_parent_withdrawals": 1_820,
+        "share_source": "onchain_multicall_verified",
+        "share_source_counts": {"onchain_multicall_verified": 14},
+        "strictly_causal_onchain_verified": True,
+        "evaluation": {
+            "scope": "parent_block_minipool_withdrawal_burn_quantity_oracle",
+            "transactions": 14,
+            "compared_parent_transactions": 14,
+            "missing_parent_transactions": 0,
+            "shared_balance_transactions": 0,
+            "floor": {"observations": 14, "exact_hits": 11},
+            "any_candidate": {"observations": 14, "exact_hits": 13},
+            "natural_32": {"observations": 14, "exact_hits": 2},
+            "comparison_vs_static": {
+                "oracle_floor_exact_hits": 11,
+                "oracle_any_candidate_exact_hits": 13,
+                "natural_32_exact_hits": 2,
+            },
+            "counts_toward_direct_5bps_gate": False,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+        },
+        "requests_used": 0,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _sample_wsteth_forward_body(*, include_natural_v4: bool = True) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "schema": "oasis.reth-wsteth-forward-replay.v1",
+        "chain_id": 1,
+        "requests_used": 0,
+        "expected_plan_sha256": sha256_hex(b"wsteth-plan"),
+        "plan_pin_matched": True,
+        "blocks_verified": 60,
+        "parent_child_pairs": 59,
+        "timely_publication_confirmed_pairs": 58,
+        "late_quote_pairs": 0,
+        "publication_unconfirmed_pairs": 1,
+        "two_hop_validation": {
+            "threshold_bps": 5,
+            "total_two_hop_fills": 2,
+            "timely_two_hop_fills": 2,
+            "parent_predicted_exact_hits": {
+                "count": 1,
+                "counts_toward_two_hop_threshold": True,
+                "counts_toward_direct_5bps_gate": False,
+                "execution_eligible": False,
+                "release_permitted": False,
+                "promotion_evaluated": False,
+            },
+            "counts_toward_direct_5bps_gate": False,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+        },
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+    if include_natural_v4:
+        body["natural_v4_swap_validation"] = {
+            "threshold_bps": 5,
+            "total_natural_buys": 3,
+            "timely_paired_buys": 3,
+            "median_leg2_error_bps": {"numerator": "0", "denominator": "1"},
+            "max_leg2_error_bps": {"numerator": "2", "denominator": "1"},
+            "by_pool": {
+                "0x" + "5a" * 32: {
+                    "total_natural_buys": 1,
+                    "timely_paired_buys": 1,
+                    "median_leg2_error_bps": {"numerator": "0", "denominator": "1"},
+                    "max_leg2_error_bps": {"numerator": "0", "denominator": "1"},
+                    "counts_toward_direct_5bps_gate": False,
+                    "counts_toward_two_hop_threshold": False,
+                    "execution_eligible": False,
+                    "release_permitted": False,
+                    "promotion_evaluated": False,
+                },
+                "0x" + "f2" * 32: {
+                    "total_natural_buys": 2,
+                    "timely_paired_buys": 2,
+                    "median_leg2_error_bps": {"numerator": "1", "denominator": "1"},
+                    "max_leg2_error_bps": {"numerator": "2", "denominator": "1"},
+                    "counts_toward_direct_5bps_gate": False,
+                    "counts_toward_two_hop_threshold": False,
+                    "execution_eligible": False,
+                    "release_permitted": False,
+                    "promotion_evaluated": False,
+                },
+            },
+            "counts_toward_direct_5bps_gate": False,
+            "counts_toward_two_hop_threshold": False,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+        }
+    return body
+
+
+def test_opportunity_radar_ingests_minipool_oracle_and_wsteth_forward_reports(
+    tmp_path: Path,
+) -> None:
+    minipool_body = _sample_minipool_oracle_body()
+    wsteth_body = _sample_wsteth_forward_body(include_natural_v4=True)
+    minipool_path = tmp_path / "minipool_oracle.json"
+    wsteth_path = tmp_path / "wsteth_forward.json"
+    minipool_path.write_bytes(_seal_report(minipool_body))
+    wsteth_path.write_bytes(_seal_report(wsteth_body))
+
+    expected_minipool_sha = sha256_hex(canonical_json(minipool_body))
+    expected_wsteth_sha = sha256_hex(canonical_json(wsteth_body))
+
+    out_dir = tmp_path / "radar-wave28"
+    now_ms = 1_795_000_000_000
+    exit_code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+            "--reth-minipool-oracle-json",
+            str(minipool_path),
+            "--reth-wsteth-forward-json",
+            str(wsteth_path),
+        ]
+    )
+    assert exit_code == 0
+
+    report = json.loads((out_dir / "radar_report.json").read_bytes())
+    manifest = json.loads((out_dir / "evidence_manifest.json").read_bytes())
+    assert manifest["reth_minipool_oracle_sha256"] == expected_minipool_sha
+    assert manifest["reth_wsteth_forward_sha256"] == expected_wsteth_sha
+    assert report["execution_eligible"] is False
+
+    mp = report["reth_minipool_oracle"]
+    assert mp["available"] is True
+    assert mp["schema"] == "oasis.reth-minipool-oracle-backtest.v1"
+    assert mp["report_sha256"] == expected_minipool_sha
+    assert mp["share_source"] == "onchain_multicall_verified"
+    assert mp["strictly_causal_onchain_verified"] is True
+    assert mp["transactions"] == 14
+    assert mp["floor_exact_hits"] == 11
+    assert mp["any_candidate_exact_hits"] == 13
+    assert mp["natural_32_exact_hits"] == 2
+    assert mp["counts_toward_direct_5bps_gate"] is False
+    assert mp["execution_eligible"] is False
+    assert mp["release_permitted"] is False
+    assert mp["promotion_evaluated"] is False
+
+    wf = report["reth_wsteth_forward"]
+    assert wf["available"] is True
+    assert wf["schema"] == "oasis.reth-wsteth-forward-replay.v1"
+    assert wf["report_sha256"] == expected_wsteth_sha
+    assert wf["blocks_verified"] == 60
+    assert wf["timely_publication_confirmed_pairs"] == 58
+    assert wf["total_two_hop_fills"] == 2
+    assert wf["parent_predicted_exact_hits"] == 1
+    assert wf["counts_toward_direct_5bps_gate"] is False
+    assert wf["execution_eligible"] is False
+    assert wf["release_permitted"] is False
+    assert wf["promotion_evaluated"] is False
+
+    nat = wf["natural_v4_swap_validation"]
+    assert nat is not None
+    assert nat["total_natural_buys"] == 3
+    assert nat["timely_paired_buys"] == 3
+    assert nat["median_leg2_error_bps"] == {"numerator": "0", "denominator": "1"}
+    assert nat["max_leg2_error_bps"] == {"numerator": "2", "denominator": "1"}
+    assert nat["counts_toward_direct_5bps_gate"] is False
+    assert nat["counts_toward_two_hop_threshold"] is False
+    assert nat["execution_eligible"] is False
+    assert nat["release_permitted"] is False
+    assert nat["promotion_evaluated"] is False
+
+    # Verify full compatibility with FastAPI /api/v1/radar/* read model without legacy flags.
+    cfg_path = tmp_path / "server.toml"
+    ops_db = tmp_path / "ops.db"
+    cfg_path.write_text(
+        f'ops_token_required = false\n[databases]\nops = "{ops_db}"\nradar_run = "{out_dir}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_server_config(cfg_path)
+    app = create_app(replace(cfg, databases=replace(cfg.databases, radar_run=out_dir)))
+    with TestClient(app) as client:
+        r_sum = client.get("/api/v1/radar/summary")
+        assert r_sum.status_code == 200
+        assert r_sum.json()["engine_count"] == 9
+        assert "reth_minipool_oracle" in r_sum.json()["engine_names"]
+        assert "reth_wsteth_forward" in r_sum.json()["engine_names"]
+
+        r_mp = client.get("/api/v1/radar/engines", params={"name": "reth_minipool_oracle"})
+        assert r_mp.status_code == 200
+        assert r_mp.json()["engines"]["reth_minipool_oracle"]["floor_exact_hits"] == 11
+
+        r_wf = client.get("/api/v1/radar/engines", params={"name": "reth_wsteth_forward"})
+        assert r_wf.status_code == 200
+        assert (
+            r_wf.json()["engines"]["reth_wsteth_forward"]["natural_v4_swap_validation"][
+                "timely_paired_buys"
+            ]
+            == 3
+        )
+
+        r_reth = client.get("/api/v1/radar/reth-burn")
+        assert r_reth.status_code == 200
+        assert r_reth.json()["available"] is False
+
+    # Verify wstETH forward without natural_v4_swap_validation ingests cleanly with None.
+    wsteth_plain_body = _sample_wsteth_forward_body(include_natural_v4=False)
+    wsteth_plain_path = tmp_path / "wsteth_plain.json"
+    wsteth_plain_path.write_bytes(_seal_report(wsteth_plain_body))
+    out_plain = tmp_path / "radar-wave27-plain"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_plain),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-wsteth-forward-json",
+                str(wsteth_plain_path),
+            ]
+        )
+        == 0
+    )
+    plain_report = json.loads((out_plain / "radar_report.json").read_bytes())
+    assert "reth_minipool_oracle" not in plain_report
+    assert plain_report["reth_wsteth_forward"]["natural_v4_swap_validation"] is None
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "minipool_tampered_sha256",
+        "wsteth_tampered_sha256",
+        "minipool_wrong_schema",
+        "wsteth_wrong_schema",
+        "minipool_execution_eligible_true",
+        "wsteth_release_permitted_true",
+        "minipool_direct_gate_true",
+        "wsteth_direct_gate_true",
+        "wsteth_natural_two_hop_threshold_true",
+        "wsteth_promotion_evaluated_true",
+        "minipool_symlink",
+        "wsteth_float_literal",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wrong_schema_or_authorizing_wave27_28_reports(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    mp_body = copy.deepcopy(_sample_minipool_oracle_body())
+    wf_body = copy.deepcopy(_sample_wsteth_forward_body(include_natural_v4=True))
+    mp_path = tmp_path / f"mp_{tamper_case}.json"
+    wf_path = tmp_path / f"wf_{tamper_case}.json"
+    mp_path.write_bytes(_seal_report(mp_body))
+    wf_path.write_bytes(_seal_report(wf_body))
+
+    if tamper_case == "minipool_tampered_sha256":
+        raw = json.loads(mp_path.read_bytes())
+        raw["evaluation"]["transactions"] = 999
+        mp_path.write_bytes(canonical_json(raw))
+    elif tamper_case == "wsteth_tampered_sha256":
+        raw = json.loads(wf_path.read_bytes())
+        raw["blocks_verified"] = 999
+        wf_path.write_bytes(canonical_json(raw))
+    elif tamper_case == "minipool_wrong_schema":
+        mp_body["schema"] = "oasis.reth-wrong.v1"
+        mp_path.write_bytes(_seal_report(mp_body))
+    elif tamper_case == "wsteth_wrong_schema":
+        wf_body["schema"] = "oasis.reth-wrong.v1"
+        wf_path.write_bytes(_seal_report(wf_body))
+    elif tamper_case == "minipool_execution_eligible_true":
+        mp_body["execution_eligible"] = True
+        mp_path.write_bytes(_seal_report(mp_body))
+    elif tamper_case == "wsteth_release_permitted_true":
+        wf_body["release_permitted"] = True
+        wf_path.write_bytes(_seal_report(wf_body))
+    elif tamper_case == "minipool_direct_gate_true":
+        mp_body["counts_toward_direct_5bps_gate"] = True
+        mp_path.write_bytes(_seal_report(mp_body))
+    elif tamper_case == "wsteth_direct_gate_true":
+        wf_body["counts_toward_direct_5bps_gate"] = True
+        wf_path.write_bytes(_seal_report(wf_body))
+    elif tamper_case == "wsteth_natural_two_hop_threshold_true":
+        wf_body["natural_v4_swap_validation"]["counts_toward_two_hop_threshold"] = True
+        wf_path.write_bytes(_seal_report(wf_body))
+    elif tamper_case == "wsteth_promotion_evaluated_true":
+        wf_body["promotion_evaluated"] = True
+        wf_path.write_bytes(_seal_report(wf_body))
+    elif tamper_case == "minipool_symlink":
+        real = tmp_path / f"mp_real_{tamper_case}.json"
+        mp_path.replace(real)
+        mp_path.symlink_to(real)
+    elif tamper_case == "wsteth_float_literal":
+        wf_path.write_bytes(
+            b'{"schema":"oasis.reth-wsteth-forward-replay.v1",'
+            b'"execution_eligible":false,"release_permitted":false,"x":1.5}'
+        )
+
+    out_dir = tmp_path / f"refused-{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--reth-minipool-oracle-json",
+            str(mp_path),
+            "--reth-wsteth-forward-json",
+            str(wf_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _assert_no_floats(value: object) -> None:
+    assert type(value) is not float
+    if isinstance(value, dict):
+        for child in value.values():
+            _assert_no_floats(child)
+    elif isinstance(value, list):
+        for child in value:
+            _assert_no_floats(child)
+
+
+def _sample_route_arbiter_analysis_body() -> dict[str, Any]:
+    return {
+        "schema": "oasis.reth-route-arbiter-analysis.v1",
+        "chain_id": 1,
+        "requests_used": 0,
+        "overlap_blocks_count": 12,
+        "overlap_block_numbers": list(range(26_733_300, 26_733_312)),
+        "summary": {
+            "blocks_evaluated": 180,
+            "eligible_blocks": 176,
+            "route_win_counts": {
+                "direct_single": 54,
+                "direct_split": 0,
+                "light_inventory": 40,
+                "none": 4,
+                "wsteth_two_hop": 82,
+            },
+            "median_max_bid_capacity_wei": 120_000_000_000_000,
+            "median_policy_max_bribe_wei": 114_000_000_000_000,
+        },
+        "family_crossovers": {
+            "direct_single__vs__light_inventory": {
+                "blocks_compared": 12,
+                "crossover_blocks": 12,
+                "median_crossover_gwei_exact": {
+                    "numerator": 1_543_374,
+                    "denominator": 1_000_000,
+                },
+                "median_crossover_gwei_decimal": "1.543374",
+            },
+            "direct_single__vs__wsteth_two_hop": {
+                "blocks_compared": 12,
+                "crossover_blocks": 10,
+                "median_crossover_gwei_exact": {
+                    "numerator": 334_616_025,
+                    "denominator": 1_000_000_000,
+                },
+                "median_crossover_gwei_decimal": "0.334616025",
+            },
+            "direct_split__vs__light_inventory": {
+                "blocks_compared": 12,
+                "crossover_blocks": 0,
+                "median_crossover_gwei_exact": None,
+                "median_crossover_gwei_decimal": None,
+            },
+            "light_inventory__vs__wsteth_two_hop": {
+                "blocks_compared": 12,
+                "crossover_blocks": 12,
+                "median_crossover_gwei_exact": {
+                    "numerator": 454_371,
+                    "denominator": 1_000_000,
+                },
+                "median_crossover_gwei_decimal": "0.454371",
+            },
+        },
+        "anti_self_bid_ledger": {
+            "admitted_count": 176,
+            "replaced_count": 0,
+            "locked_count": 176,
+            "released_count": 0,
+            "active_reservations": 176,
+            "active_pool_locks": 176,
+            "rejected_counts": {"no_eligible_route": 4},
+            "self_bid_collisions_prevented": 0,
+            "self_bid_collisions_admitted": 0,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+            "counts_toward_direct_5bps_gate": False,
+        },
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _sample_joint_arbiter_replay_body() -> dict[str, Any]:
+    return {
+        "schema": "oasis.reth-joint-arbiter-replay.v1",
+        "chain_id": 1,
+        "requests_used": 0,
+        "blocks_verified": 45,
+        "overlap_blocks_count": 45,
+        "route_win_counts": {
+            "direct_single": 14,
+            "direct_split": 0,
+            "light_inventory": 0,
+            "none": 1,
+            "wsteth_two_hop": 30,
+        },
+        "family_crossovers": {
+            "direct_single__vs__wsteth_two_hop": {
+                "blocks_compared": 45,
+                "crossover_blocks": 41,
+                "median_crossover_gwei_exact": {
+                    "numerator": 389_125_000,
+                    "denominator": 1_000_000_000,
+                },
+                "median_crossover_gwei_decimal": "0.389125",
+            },
+        },
+        "anti_self_bid_ledger": {
+            "admitted_count": 44,
+            "replaced_count": 2,
+            "self_bid_collisions_prevented": 3,
+            "self_bid_collisions_admitted": 0,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+            "counts_toward_direct_5bps_gate": False,
+        },
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def test_opportunity_radar_ingests_route_arbiter_both_schemas_and_omission_compat(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_795_000_000_000
+
+    # 1. Omission backward-compatibility: omitting --reth-route-arbiter-json omits section/hash.
+    out_plain = tmp_path / "radar-no-arbiter"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_plain),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+            ]
+        )
+        == 0
+    )
+    plain_report = json.loads((out_plain / "radar_report.json").read_bytes())
+    plain_manifest = json.loads((out_plain / "evidence_manifest.json").read_bytes())
+    assert "reth_route_arbiter" not in plain_report
+    assert "reth_route_arbiter_sha256" not in plain_manifest
+
+    # 2. Ingest oasis.reth-route-arbiter-analysis.v1 + verify FastAPI /api/v1/radar/*.
+    analysis_body = _sample_route_arbiter_analysis_body()
+    analysis_path = tmp_path / "arbiter_analysis.json"
+    analysis_path.write_bytes(_seal_report(analysis_body))
+    expected_analysis_sha = sha256_hex(canonical_json(analysis_body))
+
+    out_analysis = tmp_path / "radar-arbiter-analysis"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_analysis),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(analysis_path),
+            ]
+        )
+        == 0
+    )
+    rep_a = json.loads((out_analysis / "radar_report.json").read_bytes())
+    man_a = json.loads((out_analysis / "evidence_manifest.json").read_bytes())
+    assert man_a["reth_route_arbiter_sha256"] == expected_analysis_sha
+    assert rep_a["execution_eligible"] is False
+
+    arb_a = rep_a["reth_route_arbiter"]
+    _assert_no_floats(arb_a)
+    assert arb_a == {
+        "available": True,
+        "schema": "oasis.reth-route-arbiter-analysis.v1",
+        "report_sha256": expected_analysis_sha,
+        "blocks_evaluated": 180,
+        "overlap_blocks_count": 12,
+        "route_win_counts": {
+            "direct_single": 54,
+            "direct_split": 0,
+            "light_inventory": 40,
+            "none": 4,
+            "wsteth_two_hop": 82,
+        },
+        "self_bid_collisions_admitted": 0,
+        "crossover_medians_gwei": {
+            "direct_single__vs__light_inventory": "1.543374",
+            "direct_single__vs__wsteth_two_hop": "0.334616025",
+            "light_inventory__vs__wsteth_two_hop": "0.454371",
+        },
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+    cfg_path = tmp_path / "server_analysis.toml"
+    ops_db = tmp_path / "ops_analysis.db"
+    cfg_path.write_text(
+        f'ops_token_required = false\n[databases]\nops = "{ops_db}"\n'
+        f'radar_run = "{out_analysis}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_server_config(cfg_path)
+    app = create_app(replace(cfg, databases=replace(cfg.databases, radar_run=out_analysis)))
+    with TestClient(app) as client:
+        r_sum = client.get("/api/v1/radar/summary")
+        assert r_sum.status_code == 200
+        assert r_sum.json()["engine_count"] == 8
+        assert "reth_route_arbiter" in r_sum.json()["engine_names"]
+
+        r_eng = client.get("/api/v1/radar/engines", params={"name": "reth_route_arbiter"})
+        assert r_eng.status_code == 200
+        assert r_eng.json()["engines"]["reth_route_arbiter"]["blocks_evaluated"] == 180
+        assert (
+            r_eng.json()["engines"]["reth_route_arbiter"]["crossover_medians_gwei"][
+                "direct_single__vs__wsteth_two_hop"
+            ]
+            == "0.334616025"
+        )
+
+    # 3. Ingest oasis.reth-joint-arbiter-replay.v1 alongside minipool oracle & wsteth forward!
+    joint_body = _sample_joint_arbiter_replay_body()
+    joint_path = tmp_path / "joint_arbiter_replay.json"
+    joint_path.write_bytes(_seal_report(joint_body))
+    expected_joint_sha = sha256_hex(canonical_json(joint_body))
+
+    mp_path = tmp_path / "mp_joint.json"
+    wf_path = tmp_path / "wf_joint.json"
+    mp_path.write_bytes(_seal_report(_sample_minipool_oracle_body()))
+    wf_path.write_bytes(_seal_report(_sample_wsteth_forward_body(include_natural_v4=True)))
+
+    out_joint = tmp_path / "radar-joint-arbiter"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_joint),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-minipool-oracle-json",
+                str(mp_path),
+                "--reth-wsteth-forward-json",
+                str(wf_path),
+                "--reth-route-arbiter-json",
+                str(joint_path),
+            ]
+        )
+        == 0
+    )
+    rep_j = json.loads((out_joint / "radar_report.json").read_bytes())
+    man_j = json.loads((out_joint / "evidence_manifest.json").read_bytes())
+    assert man_j["reth_route_arbiter_sha256"] == expected_joint_sha
+
+    arb_j = rep_j["reth_route_arbiter"]
+    _assert_no_floats(arb_j)
+    assert arb_j["available"] is True
+    assert arb_j["schema"] == "oasis.reth-joint-arbiter-replay.v1"
+    assert arb_j["report_sha256"] == expected_joint_sha
+    assert arb_j["blocks_evaluated"] == 45
+    assert arb_j["overlap_blocks_count"] == 45
+    assert arb_j["route_win_counts"]["wsteth_two_hop"] == 30
+    assert arb_j["self_bid_collisions_admitted"] == 0
+    assert arb_j["crossover_medians_gwei"] == {"direct_single__vs__wsteth_two_hop": "0.389125"}
+    assert arb_j["counts_toward_direct_5bps_gate"] is False
+    assert arb_j["execution_eligible"] is False
+    assert arb_j["release_permitted"] is False
+    assert arb_j["promotion_evaluated"] is False
+
+    app_j = create_app(replace(cfg, databases=replace(cfg.databases, radar_run=out_joint)))
+    with TestClient(app_j) as client:
+        r_sum_j = client.get("/api/v1/radar/summary")
+        assert r_sum_j.status_code == 200
+        assert r_sum_j.json()["engine_count"] == 10
+        assert "reth_route_arbiter" in r_sum_j.json()["engine_names"]
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "analysis_tampered_sha256",
+        "joint_tampered_sha256",
+        "wrong_schema",
+        "execution_eligible_true",
+        "release_permitted_true",
+        "promotion_evaluated_true",
+        "direct_gate_true",
+        "nested_ledger_execution_eligible_true",
+        "float_literal",
+        "symlink",
+        "missing_file",
+        "malformed_json",
+        "overlap_exceeds_blocks",
+        "negative_route_win_count",
+        "bool_route_win_count",
+        "win_counts_exceed_blocks",
+        "negative_collisions",
+        "bool_collisions",
+        "bad_crossover_gwei_string",
+        "crossover_median_with_zero_blocks",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_or_invalid_route_arbiter_reports(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    arb_path = tmp_path / f"arb_{tamper_case}.json"
+    body = (
+        copy.deepcopy(_sample_joint_arbiter_replay_body())
+        if tamper_case == "joint_tampered_sha256"
+        else copy.deepcopy(_sample_route_arbiter_analysis_body())
+    )
+
+    if tamper_case == "analysis_tampered_sha256":
+        sealed = json.loads(_seal_report(body))
+        sealed["overlap_blocks_count"] = 99
+        arb_path.write_bytes(canonical_json(sealed))
+    elif tamper_case == "joint_tampered_sha256":
+        sealed = json.loads(_seal_report(body))
+        sealed["blocks_verified"] = 99
+        arb_path.write_bytes(canonical_json(sealed))
+    elif tamper_case == "wrong_schema":
+        body["schema"] = "oasis.reth-arbiter-unknown.v1"
+        arb_path.write_bytes(_seal_report(body))
+    elif tamper_case == "execution_eligible_true":
+        body["execution_eligible"] = True
+        arb_path.write_bytes(_seal_report(body))
+    elif tamper_case == "release_permitted_true":
+        body["release_permitted"] = True
+        arb_path.write_bytes(_seal_report(body))
+    elif tamper_case == "promotion_evaluated_true":
+        body["promotion_evaluated"] = True
+        arb_path.write_bytes(_seal_report(body))
+    elif tamper_case == "direct_gate_true":
+        body["counts_toward_direct_5bps_gate"] = True
+        arb_path.write_bytes(_seal_report(body))
+    elif tamper_case == "nested_ledger_execution_eligible_true":
+        body["anti_self_bid_ledger"]["execution_eligible"] = True
+        arb_path.write_bytes(_seal_report(body))
+    elif tamper_case == "float_literal":
+        arb_path.write_bytes(
+            b'{"schema":"oasis.reth-joint-arbiter-replay.v1",'
+            b'"execution_eligible":false,"release_permitted":false,'
+            b'"promotion_evaluated":false,"counts_toward_direct_5bps_gate":false,'
+            b'"median_gwei":0.45}'
+        )
+    elif tamper_case == "symlink":
+        real = tmp_path / f"arb_real_{tamper_case}.json"
+        real.write_bytes(_seal_report(body))
+        arb_path.symlink_to(real)
+    elif tamper_case == "missing_file":
+        pass  # Do not create arb_path.
+    elif tamper_case == "malformed_json":
+        arb_path.write_bytes(b"{not valid json")
+    elif tamper_case == "overlap_exceeds_blocks":
+        body["overlap_blocks_count"] = 181
+        arb_path.write_bytes(_seal_report(body))
+    elif tamper_case == "negative_route_win_count":
+        body["summary"]["route_win_counts"]["direct_single"] = -1
+        arb_path.write_bytes(_seal_report(body))
+    elif tamper_case == "bool_route_win_count":
+        body["summary"]["route_win_counts"]["direct_single"] = True
+        arb_path.write_bytes(_seal_report(body))
+    elif tamper_case == "win_counts_exceed_blocks":
+        body["summary"]["route_win_counts"]["direct_single"] = 181
+        arb_path.write_bytes(_seal_report(body))
+    elif tamper_case == "negative_collisions":
+        body["anti_self_bid_ledger"]["self_bid_collisions_admitted"] = -1
+        arb_path.write_bytes(_seal_report(body))
+    elif tamper_case == "bool_collisions":
+        body["anti_self_bid_ledger"]["self_bid_collisions_admitted"] = False
+        arb_path.write_bytes(_seal_report(body))
+    elif tamper_case == "bad_crossover_gwei_string":
+        body["family_crossovers"]["direct_single__vs__wsteth_two_hop"][
+            "median_crossover_gwei_decimal"
+        ] = "-0.5"
+        arb_path.write_bytes(_seal_report(body))
+    elif tamper_case == "crossover_median_with_zero_blocks":
+        body["family_crossovers"]["direct_split__vs__light_inventory"][
+            "median_crossover_gwei_decimal"
+        ] = "1.25"
+        arb_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused-arb-{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--reth-route-arbiter-json",
+            str(arb_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_opportunity_lifecycle_body(
+    *,
+    lags: tuple[int, ...] = (1, 2, 3, 5),
+    slow_to_fast_flips: int = 2,
+) -> dict[str, Any]:
+    # Pool 1: deep_combo (15 contiguous blocks, low churn, 100% lag1/lag5 net survival).
+    pool_deep = "0x" + "96" * 32
+    observations: list[PoolBlockObservation] = [
+        PoolBlockObservation(
+            block_number=26_733_000 + offset,
+            pool_id=pool_deep,
+            venue="ekubo_eth_reth",
+            route_family="direct_single",
+            price_wad=1_130_000_000_000_000_000 + (1_000_000_000_000 if offset == 7 else 0),
+            liquidity=10_000_000_000_000_000_000,
+            gross_spread_wei=500_000_000_000_000,
+            net_before_bribe_wei=350_000_000_000_000,
+            observed_at_ms=1_795_000_000_000 + offset * 12_000,
+            burn_observed=(offset % 5 == 0),
+        )
+        for offset in range(15)
+    ]
+    # Pool 2: fast_only (15 contiguous blocks, high price churn, alternating net survival).
+    pool_fast = "0x" + "f2" * 32
+    observations.extend(
+        PoolBlockObservation(
+            block_number=26_733_000 + offset,
+            pool_id=pool_fast,
+            venue="wsteth_two_hop",
+            route_family="wsteth_two_hop",
+            price_wad=1_130_000_000_000_000_000 + (offset * 5_000_000_000_000),
+            liquidity=5_000_000_000_000_000_000 + (offset % 2) * 1_000_000_000_000_000,
+            gross_spread_wei=400_000_000_000_000,
+            net_before_bribe_wei=250_000_000_000_000 if offset % 2 == 0 else -10_000_000_000,
+            observed_at_ms=1_795_000_000_000 + offset * 12_000,
+            burn_observed=(offset == 0),
+        )
+        for offset in range(15)
+    )
+    # Pool 3: insufficient_evidence (single observation => null churn/survival rates).
+    pool_insuff = "0x" + "5a" * 32
+    observations.append(
+        PoolBlockObservation(
+            block_number=26_733_000,
+            pool_id=pool_insuff,
+            venue="univ4_eth_reth",
+            route_family="direct_single",
+            price_wad=1_129_000_000_000_000_000,
+            liquidity=2_000_000_000_000_000_000,
+            gross_spread_wei=200_000_000_000_000,
+            net_before_bribe_wei=120_000_000_000_000,
+            observed_at_ms=1_795_000_000_000,
+            burn_observed=False,
+        )
+    )
+    model = calibrate_pool_lifecycle(observations, lags=lags, min_samples=5)
+    return {
+        "schema": "oasis.opportunity-lifecycle-report.v1",
+        "chain_id": 1,
+        "requests_used": 0,
+        "config": {
+            "probe_size_reth_wei": 100_000_000_000_000_000,
+            "lags": list(model.lags),
+            "min_samples": 5,
+            "revert_share_of_miss_bps": 2_500,
+            "min_net_profit_wei": 1,
+            "max_bribe_share_bps": 9_500,
+        },
+        "sources": {
+            "direct_shadow": None,
+            "wsteth_shadow": None,
+            "joint_shadow": None,
+        },
+        "merged_blocks_count": 15,
+        "lifecycle_model": model.to_dict(),
+        "fast_vs_slow_ev_comparison": {
+            "comparison_available": True,
+            "unavailable_reason": None,
+            "fast_lag_blocks": 1,
+            "slow_lag_blocks": 2,
+            "revert_share_of_miss_bps": 2_500,
+            "blocks_evaluated": 15,
+            "raw_eligible_blocks": 15,
+            "calibrated_eligible_blocks": 15,
+            "raw_winner_tier_counts": {"fast": 5, "slow": 10, "none": 0},
+            "calibrated_winner_tier_counts": {"fast": 7, "slow": 8, "none": 0},
+            "slow_to_fast_flips": slow_to_fast_flips,
+            "fast_to_slow_flips": 0,
+            "slow_to_none_drops": 0,
+            "fast_to_none_drops": 0,
+            "fast_vs_slow_head_to_head_blocks": 15,
+            "head_to_head_raw_fast_wins": 5,
+            "head_to_head_raw_slow_wins": 10,
+            "head_to_head_calibrated_fast_wins": 7,
+            "head_to_head_calibrated_slow_wins": 8,
+            "total_raw_winner_ev_floor_wei": 1_000_000_000_000_000,
+            "total_calibrated_winner_ev_floor_wei": 950_000_000_000_000,
+            "block_comparisons": [],
+        },
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def test_opportunity_radar_ingests_opportunity_lifecycle_and_omission_compat(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_795_000_000_000
+
+    # 1. Omission backward-compatibility: omitting --opportunity-lifecycle-json omits section/hash.
+    out_plain = tmp_path / "radar-no-lifecycle"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_plain),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+            ]
+        )
+        == 0
+    )
+    plain_report = json.loads((out_plain / "radar_report.json").read_bytes())
+    plain_manifest = json.loads((out_plain / "evidence_manifest.json").read_bytes())
+    assert "opportunity_lifecycle" not in plain_report
+    assert "opportunity_lifecycle_sha256" not in plain_manifest
+
+    # 2. Ingest sealed oasis.opportunity-lifecycle-report.v1 via CLI and verify FastAPI routes.
+    lc_body = _sample_opportunity_lifecycle_body(lags=(1, 2, 3, 5), slow_to_fast_flips=2)
+    lc_path = tmp_path / "opportunity_lifecycle.json"
+    lc_path.write_bytes(_seal_report(lc_body))
+    expected_report_sha = sha256_hex(canonical_json(lc_body))
+    expected_model_sha = lc_body["lifecycle_model"]["model_sha256"]
+
+    out_lc = tmp_path / "radar-with-lifecycle"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_lc),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--opportunity-lifecycle-json",
+                str(lc_path),
+            ]
+        )
+        == 0
+    )
+    rep = json.loads((out_lc / "radar_report.json").read_bytes())
+    man = json.loads((out_lc / "evidence_manifest.json").read_bytes())
+    assert man["opportunity_lifecycle_sha256"] == expected_report_sha
+    assert rep["execution_eligible"] is False
+
+    ol = rep["opportunity_lifecycle"]
+    _assert_no_floats(ol)
+    assert ol["available"] is True
+    assert ol["schema"] == "oasis.opportunity-lifecycle-report.v1"
+    assert ol["report_sha256"] == expected_report_sha
+    assert ol["model_sha256"] == expected_model_sha
+    assert ol["merged_blocks_count"] == 15
+    assert ol["pool_count"] == 3
+    assert ol["tier_counts"] == {
+        "fast_only": 1,
+        "bounded_combo": 0,
+        "deep_combo": 1,
+        "insufficient_evidence": 1,
+    }
+    assert ol["slow_to_fast_flips"] == 2
+    assert ol["counts_toward_direct_5bps_gate"] is False
+    assert ol["execution_eligible"] is False
+    assert ol["release_permitted"] is False
+    assert ol["promotion_evaluated"] is False
+
+    pool_deep = "0x" + "96" * 32
+    pool_fast = "0x" + "f2" * 32
+    pool_insuff = "0x" + "5a" * 32
+    assert ol["pools_summary"][pool_deep] == {
+        "venue": "ekubo_eth_reth",
+        "observations_count": 15,
+        "scheduling_tier": "deep_combo",
+        "price_change_rate_bps": (2 * 10_000) // 14,
+        "liquidity_change_rate_bps": 0,
+        "burn_competition_rate_bps": (3 * 10_000) // 15,
+        "lag1_survival_net_rate_bps": 10_000,
+        "lag5_survival_net_rate_bps": 10_000,
+    }
+    assert ol["pools_summary"][pool_fast]["scheduling_tier"] == "fast_only"
+    assert ol["pools_summary"][pool_fast]["price_change_rate_bps"] == 10_000
+    assert ol["pools_summary"][pool_fast]["lag1_survival_net_rate_bps"] == 0
+    assert ol["pools_summary"][pool_insuff] == {
+        "venue": "univ4_eth_reth",
+        "observations_count": 1,
+        "scheduling_tier": "insufficient_evidence",
+        "price_change_rate_bps": None,
+        "liquidity_change_rate_bps": None,
+        "burn_competition_rate_bps": 0,
+        "lag1_survival_net_rate_bps": None,
+        "lag5_survival_net_rate_bps": None,
+    }
+
+    cfg_path = tmp_path / "server_lc.toml"
+    ops_db = tmp_path / "ops_lc.db"
+    cfg_path.write_text(
+        f'ops_token_required = false\n[databases]\nops = "{ops_db}"\nradar_run = "{out_lc}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_server_config(cfg_path)
+    app = create_app(replace(cfg, databases=replace(cfg.databases, radar_run=out_lc)))
+    with TestClient(app) as client:
+        r_sum = client.get("/api/v1/radar/summary")
+        assert r_sum.status_code == 200
+        assert r_sum.json()["engine_count"] == 8
+        assert "opportunity_lifecycle" in r_sum.json()["engine_names"]
+        assert r_sum.json()["opportunity_lifecycle"] == ol
+
+        r_eng = client.get("/api/v1/radar/engines", params={"name": "opportunity_lifecycle"})
+        assert r_eng.status_code == 200
+        assert r_eng.json()["engines"]["opportunity_lifecycle"] == ol
+
+        r_reth = client.get("/api/v1/radar/reth-burn")
+        assert r_reth.status_code == 200
+        assert r_reth.json()["opportunity_lifecycle"] == ol
+
+    # 3. Direct run_radar(..., opportunity_lifecycle_json=...) with lags=(1, 2, 3) (no lag 5).
+    lc_no5_body = _sample_opportunity_lifecycle_body(lags=(1, 2, 3), slow_to_fast_flips=0)
+    lc_no5_path = tmp_path / "opportunity_lifecycle_no5.json"
+    lc_no5_path.write_bytes(_seal_report(lc_no5_body))
+    out_no5 = tmp_path / "radar-lc-no5"
+    manifest_no5 = run_radar(
+        mode="synthetic",
+        out_dir=out_no5,
+        now_ms=now_ms,
+        bench_iters=5,
+        opportunity_lifecycle_json=lc_no5_path,
+    )
+    assert manifest_no5["opportunity_lifecycle_sha256"] == sha256_hex(canonical_json(lc_no5_body))
+    rep_no5 = json.loads((out_no5 / "radar_report.json").read_bytes())
+    assert (
+        rep_no5["opportunity_lifecycle"]["pools_summary"][pool_deep]["lag5_survival_net_rate_bps"]
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "tampered_report_sha256",
+        "tampered_model_sha256_with_valid_report_sha256",
+        "wrong_report_schema",
+        "wrong_model_schema",
+        "requests_used_nonzero",
+        "requests_used_bool",
+        "execution_eligible_true",
+        "release_permitted_true",
+        "promotion_evaluated_true",
+        "direct_gate_true",
+        "model_execution_eligible_true",
+        "model_direct_gate_true",
+        "float_literal",
+        "symlink",
+        "missing_file",
+        "malformed_json",
+        "duplicate_key",
+        "slow_to_fast_flips_exceeds_blocks",
+        "pool_obs_exceeds_merged_blocks",
+        "tier_counts_mismatch_pool_count",
+        "lag1_conflicts_with_lag_metrics",
+        "bps_over_10000",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_or_invalid_opportunity_lifecycle_reports(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    lc_path = tmp_path / f"lc_{tamper_case}.json"
+    body = copy.deepcopy(_sample_opportunity_lifecycle_body())
+
+    def _reseal_model(payload: dict[str, Any]) -> None:
+        lm = payload["lifecycle_model"]
+        unsigned = {k: v for k, v in lm.items() if k != "model_sha256"}
+        lm["model_sha256"] = sha256_hex(canonical_json(unsigned))
+
+    if tamper_case == "tampered_report_sha256":
+        sealed = json.loads(_seal_report(body))
+        sealed["merged_blocks_count"] = 999
+        lc_path.write_bytes(canonical_json(sealed))
+    elif tamper_case == "tampered_model_sha256_with_valid_report_sha256":
+        # Mutate lifecycle_model without updating model_sha256, then validly re-seal report_sha256.
+        body["lifecycle_model"]["pool_count"] = 99
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "wrong_report_schema":
+        body["schema"] = "oasis.opportunity-lifecycle-report.v99"
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "wrong_model_schema":
+        body["lifecycle_model"]["schema"] = "oasis.opportunity-lifecycle-model.v99"
+        _reseal_model(body)
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "requests_used_nonzero":
+        body["requests_used"] = 1
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "requests_used_bool":
+        body["requests_used"] = False
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "execution_eligible_true":
+        body["execution_eligible"] = True
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "release_permitted_true":
+        body["release_permitted"] = True
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "promotion_evaluated_true":
+        body["promotion_evaluated"] = True
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "direct_gate_true":
+        body["counts_toward_direct_5bps_gate"] = True
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "model_execution_eligible_true":
+        body["lifecycle_model"]["execution_eligible"] = True
+        _reseal_model(body)
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "model_direct_gate_true":
+        body["lifecycle_model"]["counts_toward_direct_5bps_gate"] = True
+        _reseal_model(body)
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "float_literal":
+        lc_path.write_bytes(
+            b'{"schema":"oasis.opportunity-lifecycle-report.v1","requests_used":0,'
+            b'"execution_eligible":false,"release_permitted":false,'
+            b'"promotion_evaluated":false,"counts_toward_direct_5bps_gate":false,'
+            b'"rate":0.5}'
+        )
+    elif tamper_case == "symlink":
+        real = tmp_path / f"lc_real_{tamper_case}.json"
+        real.write_bytes(_seal_report(body))
+        lc_path.symlink_to(real)
+    elif tamper_case == "missing_file":
+        pass
+    elif tamper_case == "malformed_json":
+        lc_path.write_bytes(b"{not valid json")
+    elif tamper_case == "duplicate_key":
+        lc_path.write_bytes(
+            b'{"schema":"oasis.opportunity-lifecycle-report.v1","requests_used":0,'
+            b'"requests_used":0,"execution_eligible":false,"release_permitted":false}'
+        )
+    elif tamper_case == "slow_to_fast_flips_exceeds_blocks":
+        body["fast_vs_slow_ev_comparison"]["slow_to_fast_flips"] = 16
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "pool_obs_exceeds_merged_blocks":
+        body["merged_blocks_count"] = 5
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "tier_counts_mismatch_pool_count":
+        body["lifecycle_model"]["tier_counts"]["deep_combo"] = 2
+        _reseal_model(body)
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "lag1_conflicts_with_lag_metrics":
+        pool_deep = "0x" + "96" * 32
+        body["lifecycle_model"]["pools"][pool_deep]["lag1_survival_net_rate_bps"] = 5_000
+        _reseal_model(body)
+        lc_path.write_bytes(_seal_report(body))
+    elif tamper_case == "bps_over_10000":
+        pool_deep = "0x" + "96" * 32
+        body["lifecycle_model"]["pools"][pool_deep]["burn_competition_rate_bps"] = 10_001
+        _reseal_model(body)
+        lc_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused-lc-{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--opportunity-lifecycle-json",
+            str(lc_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def test_opportunity_radar_refuses_oversized_opportunity_lifecycle_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lc_path = tmp_path / "oversized_lc.json"
+    lc_path.write_bytes(_seal_report(_sample_opportunity_lifecycle_body()))
+    monkeypatch.setattr(radar_mod, "_RETH_ARTIFACT_JSON_LIMIT", 64)
+
+    out_dir = tmp_path / "refused-lc-oversized"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--opportunity-lifecycle-json",
+            str(lc_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()

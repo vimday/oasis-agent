@@ -16,7 +16,13 @@ from oasis_agent.fastpath.cl_multitick_router import TickLiquidityDelta
 from oasis_agent.fastpath.cl_tick_probe import UNIV4_C1ACF514_POOL_ID, UNIV4_E8CD99D0_POOL_ID
 from oasis_agent.fastpath.ekubo_math import EKUBO_ETH_RETH_POOL_ID
 from oasis_agent.fastpath.reth_direct_quotes import direct_quotes_for_size
-from oasis_agent.fastpath.reth_quote_ladder import STANDARD_SIZES_WEI
+from oasis_agent.fastpath.reth_quote_ladder import (
+    NATURAL_SIZES_WEI,
+    STANDARD_SIZES_WEI,
+    build_ladder,
+    curve_quote,
+    ladder_plan,
+)
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.uniswap_v4.liquidity_math import amount1_delta, sqrt_price_at_tick
 from scripts.reth_forward_gate import forward_gate
@@ -152,6 +158,56 @@ def test_multitick_plan_rejects_hostile_inputs(probe: Any, sizes: Any, max_ticks
 
 
 # --------------------------------------------------------------------------- 0xe8cd99d0 cliff
+
+
+def test_v4_left_boundary_resumes_below_crossed_tick_and_preserves_depth() -> None:
+    pid = UNIV4_E8CD99D0_POOL_ID
+    old_liquidity = 30_204_540_059_290_862_924
+    e8 = _mainnet_like_pools()[pid] | {"liquidity": old_liquidity}
+    exact = 6 * 10**15
+    price = sqrt_price_at_tick(-1530)
+    crossing = [TickLiquidityDelta(-1530, old_liquidity)]
+    q = mt.quote_pool_multitick_exact_out(e8, crossing, exact)
+    assert q["eth_in_wei"] == 6_994_769_115_833_550
+    assert (q["final_sqrt_price"], q["final_tick"], q["ticks_crossed"]) == (price, -1531, 1)
+    assert mt.quote_pool_multitick_exact_out(e8, crossing, exact - 1)["ticks_crossed"] == 0
+    assert mt.quote_pool_multitick_exact_out(e8, crossing, exact + 1)["eth_in_wei"] is None
+    assert direct_quotes_for_size([e8], exact)[2]["status"] == "active_tick_boundary"
+
+    # A second position below -1530 supplies liquidity after an otherwise identical swap.
+    live = 10**21
+    next_tick = TickLiquidityDelta(-1540, live)
+    ticks = [TickLiquidityDelta(-1530, old_liquidity - live), next_tick]
+    assert mt.quote_pool_multitick_exact_out(e8, ticks, exact) == q
+    post = e8 | {"liquidity": live, "tick": q["final_tick"], "sqrt_price_x96": price}
+    assert mt.quote_pool_multitick_exact_out(post, ticks, 1)["status"] == "out_of_order_ticks"
+    plan = mt.multitick_ladder_plan(10**17, NATURAL_SIZES_WEI)
+    ladder = mt.build_multitick_pool_ladder([post], {pid: [next_tick]}, plan)
+    curve = ladder["curves"][pid]
+    assert curve is not None
+    capacity = amount1_delta(sqrt_price_at_tick(-1540), price, live, round_up=False)
+    assert curve["multi_tick_depth_limit"]["reth_out_wei"] == str(capacity)
+    single = build_ladder([post], ladder_plan(10**17, NATURAL_SIZES_WEI))
+    assert single["curves"][pid]["depth_limit"]["reth_out_wei"] == str(capacity - 1)
+    for size in (exact, exact + 1, capacity - 1, capacity):
+        quote = mt.quote_pool_multitick_exact_out(post, [next_tick], size)
+        assert quote["ticks_crossed"] == int(size == capacity)
+        cost = quote["eth_in_wei"]
+        assert mt.evaluate_frozen_multitick_curve(pid, curve, size) == cost
+        if size < capacity:
+            assert direct_quotes_for_size([post], size)[2]["eth_in_wei"] == str(cost)
+        if size == exact + 1:
+            assert curve_quote(single, pid, size)["eth_in_wei"] == str(cost)
+    assert direct_quotes_for_size([post], capacity)[2]["eth_in_wei"] is None
+    assert mt.quote_pool_multitick_exact_out(post, [next_tick], capacity + 1)["eth_in_wei"] is None
+    for tick, delta in ((-1531, 1), (-1532, 0)):
+        bad = post | {"tick": tick, "sqrt_price_x96": sqrt_price_at_tick(tick + 1) + delta}
+        assert mt.quote_pool_multitick_exact_out(bad, (), 1)["status"] == "tick_price_mismatch"
+        assert direct_quotes_for_size([bad], 1)[2]["status"] == "tick_price_mismatch"
+        mutated = copy.deepcopy(curve)
+        mutated["segments"][0].update(tick_upper=tick, sqrt_price_start=str(bad["sqrt_price_x96"]))
+        with pytest.raises(ValueError, match="start price"):
+            mt.evaluate_frozen_multitick_curve(pid, mutated, exact)
 
 
 def test_e8cd99d0_mainnet_cliff_unlocked_to_cover_0_01_to_5_reth() -> None:
