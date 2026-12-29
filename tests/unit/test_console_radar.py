@@ -17,18 +17,22 @@ from .test_server_radar_api import (
     RADAR_ROUTES,
     _radar_client,
     _sample_campaign_attribution_cli_artifact,
+    _sample_campaign_closeout_cli_artifact,
     _sample_opportunity_lifecycle_cli_artifact,
     _sample_reth_artifacts,
     _sample_wave27_30_cli_artifacts,
     _sample_wave34_dual_rust_cli_artifacts,
     _sample_wave35_campaign_attribution_cli_artifact,
     _sample_wave35_tri_rust_cli_artifacts,
+    _sample_wave37_single_ffi_cli_artifacts,
     _seal_artifact,
     _v1_report,
     _v2_report,
+    _valid_joint_block_rust_parity,
     _valid_lifecycle_rust_parity,
     _valid_opportunity_lifecycle,
     _valid_reth_campaign_attribution,
+    _valid_reth_campaign_closeout,
     _valid_reth_minipool_oracle,
     _valid_reth_route_arbiter,
     _valid_reth_wsteth_forward,
@@ -1592,6 +1596,382 @@ assert.doesNotMatch(details(), w35Pattern);
                 "w35": w35_bundle,
                 "div": div_bundle,
                 "w34": w34_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_radar_view_wave37_campaign_closeout_and_single_ffi_parity_and_tamper_clearing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full 8-artifact CLI->FastAPI->Node DOM E2E for campaign closeout & Single-FFI parity."""
+    node = shutil.which("node")
+    assert node, "Node.js is required"
+    sources = dashboard_sources()
+    assert len(sources) == 12
+    assert "innerHTML" not in sources["radar.js"]
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    # 1. Full 8-artifact Wave 37 bundle (CLI -> FastAPI -> Node DOM), including >2^53 ratio!
+    dash_body, direct_body, split_body = _sample_reth_artifacts()
+    mp_body, wf_body, _ = _sample_wave27_30_cli_artifacts()
+    ra_body, lc_body = _sample_wave37_single_ffi_cli_artifacts(solo=False)
+    ca_body = _sample_wave35_campaign_attribution_cli_artifact()
+    cc_body = _sample_campaign_closeout_cli_artifact(large_volume_ratio=True)
+
+    paths = {
+        "dash": tmp_path / "ui37_dash.json",
+        "direct": tmp_path / "ui37_direct.json",
+        "split": tmp_path / "ui37_split.json",
+        "mp": tmp_path / "ui37_mp.json",
+        "wf": tmp_path / "ui37_wf.json",
+        "ra": tmp_path / "ui37_ra.json",
+        "lc": tmp_path / "ui37_lc.json",
+        "ca": tmp_path / "ui37_ca.json",
+        "cc": tmp_path / "ui37_cc.json",
+    }
+    paths["dash"].write_bytes(_seal_artifact(dash_body, hash_key="dashboard_sha256"))
+    paths["direct"].write_bytes(_seal_artifact(direct_body, hash_key="report_sha256"))
+    paths["split"].write_bytes(_seal_artifact(split_body, hash_key="report_sha256"))
+    paths["mp"].write_bytes(_seal_artifact(mp_body, hash_key="report_sha256"))
+    paths["wf"].write_bytes(_seal_artifact(wf_body, hash_key="report_sha256"))
+    paths["ra"].write_bytes(_seal_artifact(ra_body, hash_key="report_sha256"))
+    paths["lc"].write_bytes(_seal_artifact(lc_body, hash_key="report_sha256"))
+    paths["ca"].write_bytes(_seal_artifact(ca_body, hash_key="report_sha256"))
+    paths["cc"].write_bytes(_seal_artifact(cc_body, hash_key="report_sha256"))
+
+    w37_dir = tmp_path / "radar-ui-w37"
+    assert (
+        radar_cli.main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(w37_dir),
+                "--now-ms",
+                str(NOW_MS),
+                "--reth-dashboard-json",
+                str(paths["dash"]),
+                "--reth-direct-replay-json",
+                str(paths["direct"]),
+                "--reth-split-backtest-json",
+                str(paths["split"]),
+                "--reth-minipool-oracle-json",
+                str(paths["mp"]),
+                "--reth-wsteth-forward-json",
+                str(paths["wf"]),
+                "--reth-route-arbiter-json",
+                str(paths["ra"]),
+                "--opportunity-lifecycle-json",
+                str(paths["lc"]),
+                "--reth-campaign-attribution-json",
+                str(paths["ca"]),
+                "--reth-campaign-closeout-json",
+                str(paths["cc"]),
+            ]
+        )
+        == 0
+    )
+    with _radar_client(tmp_path, w37_dir) as client:
+        w37_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Single-FFI-only divergent + complete closeout without PBS drill.
+    solo_report = _v2_report()
+    solo_report["reth_route_arbiter"] = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": {
+            "mode": "shadow",
+            "two_hop": None,
+            "arbiter": None,
+            "joint_block": _valid_joint_block_rust_parity(blocks=45, divergent=True),
+            "all_matched": False,
+            "total_mismatches": 2,
+            "counts_toward_direct_5bps_gate": False,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+        },
+    }
+    solo_report["reth_campaign_closeout"] = _valid_reth_campaign_closeout(
+        runs_completed=84,
+        target_runs=84,
+        include_pbs_drill=False,
+    )
+    solo_dir, _ = _write_radar_bundle(tmp_path / "radar-ui-w37-solo-div", solo_report)
+    with _radar_client(tmp_path, solo_dir) as client:
+        solo_div_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. XSS-bait closeout hardfork & executed_scenarios must be safely escaped.
+    xss_report = _v2_report()
+    xss_report["reth_campaign_closeout"] = _valid_reth_campaign_closeout(
+        hardfork="<script>osaka</script>",
+        executed_scenarios_ekubo=["<img src=x onerror=alert(1)>"],
+        executed_scenarios_wsteth=["<svg onload=alert(2)>"],
+    )
+    xss_dir, _ = _write_radar_bundle(tmp_path / "radar-ui-w37-xss", xss_report)
+    with _radar_client(tmp_path, xss_dir) as client:
+        xss_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 4. Wave 35 backward-compatibility bundle (omits closeout and joint_block).
+    w35_report = _v2_report()
+    w35_report["reth_minipool_oracle"] = _valid_reth_minipool_oracle()
+    w35_report["reth_wsteth_forward"] = _valid_reth_wsteth_forward()
+    w35_report["reth_route_arbiter"] = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": _valid_tri_rust_parity(blocks=45, direct_divergent=False),
+    }
+    w35_ol = _valid_opportunity_lifecycle()
+    w35_report["opportunity_lifecycle"] = {
+        **w35_ol,
+        "rust_parity": _valid_lifecycle_rust_parity(model_sha256=w35_ol["model_sha256"]),
+    }
+    w35_report["reth_campaign_attribution"] = _valid_wave35_reth_campaign_attribution()
+    w35_dir, _ = _write_radar_bundle(tmp_path / "radar-ui-w35-compat", w35_report)
+    with _radar_client(tmp_path, w35_dir) as client:
+        w35_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w37, soloDiv, xss, w35} = JSON.parse(readFileSync(0, 'utf8'));
+const enginesPath = '/api/v1/radar/engines';
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w37['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w37;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, sectionKey, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[sectionKey] : parsed[sectionKey];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, sectionKey, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[sectionKey] : parsed[sectionKey];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+// 1. Full 8-artifact Wave 37 bundle renders closeout executive card, pills, Osaka gas table,
+//    and Single-FFI badge alongside Tri-Rust badges.
+await loadRadar();
+const stats37 = text('reth-stats');
+assert.match(stats37, /7-Day Campaign Closeout \(Runs \/ Target\)/);
+assert.match(stats37, /76 \/ 84 \(90\.47%\)/);
+assert.match(stats37, /Tri-Rust \+ Single-FFI Arbiter Parity/);
+assert.match(stats37, /direct 90 µs \/ 2-hop 44 µs \/ arbiter 156 µs \/ single-ffi 420 µs/);
+
+const detail37 = text('reth-detail');
+assert.match(
+  detail37,
+  /single_ffi_joint_block=25\/25 \(pools=75, rungs=475, stress=100, crossovers=75, 0 mismatches/,
+);
+assert.match(
+  detail37,
+  /7-Day Campaign Closeout \[shadow_only \/ non-direct-gate\]/,
+);
+assert.match(detail37, /runs=76\/84 \(90\.47%, complete=false\)/);
+assert.match(detail37, /inventory_share_rises_with_base_fee=true/);
+assert.match(detail37, /wsteth_eliminated_above_0_6_gwei=true/);
+assert.match(
+  detail37,
+  /Campaign Closeout Osaka Anvil vs Mainnet \(osaka blk 26,736,330\):.*atomic_ekubo=195,111 gas/,
+);
+
+const gates37 = text('reth-gates');
+assert.match(gates37, /Tri-Rust/);
+assert.match(gates37, /Direct Rust: 0-wei \(90 µs\)/);
+assert.match(gates37, /2-hop Rust: 0-wei \(44 µs\)/);
+assert.match(gates37, /arbiter Rust: exact SHA-256 \(156 µs\)/);
+assert.match(gates37, /Single-FFI: exact \(420 µs\)/);
+assert.match(gates37, /7-Day Campaign Closeout/);
+assert.match(gates37, /inventory_share_rises_with_base_fee=true/);
+assert.match(gates37, /wsteth_eliminated_above_0_6_gwei=true/);
+assert.match(gates37, /Osaka Anvil vs Mainnet · atomic_ekubo \(direct_eth_reth\)/);
+assert.match(gates37, /Osaka Anvil vs Mainnet · atomic_wsteth_two_hop \(wsteth_two_hop\)/);
+assert.match(gates37, /beats_mainnet_min=true/);
+assert.match(gates37, /vs_median=\+44\.69%/);
+assert.match(gates37, /vs_min=\+4\.55%/);
+
+// 2. Single-FFI-only divergent + complete closeout without PBS drill.
+bundle = soloDiv;
+await loadRadar();
+assert.match(text('reth-stats'), /Single-FFI Joint-Block Parity/);
+assert.match(text('reth-stats'), /2 mismatches · single-ffi 420 µs/);
+assert.match(text('reth-stats'), /84 \/ 84 \(100\.00%\) · COMPLETE/);
+assert.match(text('reth-gates'), /Single-FFI: 2 mismatches/);
+assert.doesNotMatch(
+  text('reth-gates'),
+  /Tri-Rust|Direct Rust:|2-hop Rust:|arbiter Rust:|Osaka Anvil vs Mainnet/,
+);
+
+// 3. XSS payloads in hardfork & executed_scenarios are escaped (no raw HTML tags in table).
+bundle = xss;
+await loadRadar();
+const gatesXss = text('reth-gates');
+assert.doesNotMatch(gatesXss, /<script>osaka<\/script>|<img src=x|<svg onload=/);
+assert.match(gatesXss, /&lt;script&gt;osaka&lt;\/script&gt;/);
+assert.match(gatesXss, /&lt;img src=x onerror=alert\(1\)&gt;/);
+assert.match(gatesXss, /&lt;svg onload=alert\(2\)&gt;/);
+
+// 4. Wave 35 backward compatibility omits Single-FFI and Campaign Closeout cards/tables cleanly.
+const w37Pattern = new RegExp([
+  'Single-FFI',
+  '7-Day Campaign Closeout',
+  'Osaka Anvil vs Mainnet',
+  'beats_mainnet_min',
+  'inventory_share_rises_with_base_fee',
+  'wsteth_eliminated_above_0_6_gwei',
+].join('|'));
+bundle = w35;
+await loadRadar();
+assert.match(text('reth-stats'), /Tri-Rust Arbiter Parity/);
+assert.match(text('reth-detail'), /Campaign Closeout: Not loaded/);
+assert.doesNotMatch(details(), w37Pattern);
+
+// 5. Fail-closed tamper matrix clears ALL stale Wave 37 DOM!
+const badBundles = [
+  mutateAllThree(w37, 'reth_campaign_closeout', cc => {
+    cc.campaign_progress.completion_bps = 9048;
+  }),
+  mutateAllThree(w37, 'reth_campaign_closeout', cc => {
+    cc.campaign_progress.campaign_complete = true;
+  }),
+  mutateAllThree(w37, 'reth_campaign_closeout', cc => {
+    cc.empirical_regime_validation.inventory_share_rises_with_base_fee = false;
+  }),
+  mutateAllThree(w37, 'reth_campaign_closeout', cc => {
+    cc.empirical_regime_validation.wsteth_eliminated_above_0_6_gwei = false;
+  }),
+  mutateAllThree(w37, 'reth_campaign_closeout', cc => {
+    cc.executor_gas_benchmarks.osaka_anvil_vs_mainnet.atomic_ekubo.beats_mainnet_min = false;
+  }),
+  mutateAllThree(w37, 'reth_campaign_closeout', cc => {
+    cc.executor_gas_benchmarks.osaka_anvil_vs_mainnet.atomic_ekubo.savings_vs_min_bps = 456;
+  }),
+  mutateAllThree(w37, 'reth_campaign_closeout', cc => {
+    cc.safety_and_gate_status.execution_eligible = true;
+  }),
+  mutateAllThree(w37, 'reth_campaign_closeout', cc => {
+    cc.campaign_progress.runs_completed = 76.5;
+  }),
+  mutateAllThree(w37, 'reth_route_arbiter', ra => {
+    ra.rust_parity.joint_block.execution_eligible = true;
+  }),
+  mutateAllThree(w37, 'reth_route_arbiter', ra => {
+    ra.rust_parity.joint_block.median_rust_us = 420.5;
+  }),
+  mutateAllThree(w37, 'reth_route_arbiter', ra => {
+    ra.rust_parity.joint_block.all_exact_matched = false;
+  }),
+  mutateAllThree(w37, 'reth_route_arbiter', ra => {
+    ra.rust_parity.all_matched = false;
+  }),
+  mutateOne(w37, 'reth-burn', 'reth_campaign_closeout', cc => {
+    cc.campaign_progress.rpc_cost_usd_micros = 1;
+  }),
+  mutateOne(w37, 'summary', 'reth_route_arbiter', ra => {
+    ra.rust_parity.joint_block.median_rust_us = 421;
+  }),
+  {...w37, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w37;
+  await loadRadar();
+  assert.match(text('reth-stats'), /7-Day Campaign Closeout/);
+  assert.match(text('reth-gates'), /Single-FFI: exact \(420 µs\)/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w37Pattern);
+}
+
+// 6. Delayed out-of-order Wave 37 response must not overwrite newer Wave 35 snapshot.
+const delayed = Promise.withResolvers();
+bundle = {...w37, [enginesPath]: delayed.promise};
+const staleLoad = loadRadar();
+await new Promise(resolve => setImmediate(resolve));
+bundle = w35;
+await loadRadar();
+delayed.resolve(w37[enginesPath]);
+await staleLoad;
+assert.match(text('reth-stats'), /Tri-Rust Arbiter Parity/);
+assert.doesNotMatch(details(), w37Pattern);
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w37": w37_bundle,
+                "soloDiv": solo_div_bundle,
+                "xss": xss_bundle,
+                "w35": w35_bundle,
             }
         ),
         capture_output=True,

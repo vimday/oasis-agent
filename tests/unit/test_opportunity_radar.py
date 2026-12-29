@@ -21,6 +21,7 @@ from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.server.app import create_app
 from oasis_agent.server.config import load_server_config
 from scripts import run_opportunity_radar as radar_mod
+from scripts.build_reth_campaign_closeout import verify_campaign_closeout_report
 from scripts.run_opportunity_radar import main as radar_main
 from scripts.run_opportunity_radar import run_radar
 
@@ -3166,6 +3167,885 @@ def test_opportunity_radar_refuses_tampered_rust_direct_shadow(
     artifact_path = tmp_path / f"bad_direct_parity_{tamper_case}.json"
     artifact_path.write_bytes(_seal_report(body))
     out_dir = tmp_path / f"refused-direct-{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--reth-route-arbiter-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_campaign_closeout_body(
+    *,
+    runs_completed: int = 76,
+    target_runs: int = 84,
+    include_pbs_drill: bool = True,
+    include_input_digests: bool = True,
+    hardfork: str = "osaka",
+) -> dict[str, Any]:
+    completion_bps = min(10_000, (runs_completed * 10_000) // target_runs)
+    campaign_complete = runs_completed >= target_runs
+    from_block = 26_690_312
+    to_block = 26_736_330
+    blocks_span = to_block - from_block + 1
+    mainnet_gas: dict[str, dict[str, int | None]] = {
+        "inventory_only": {
+            "n": 14,
+            "min": 137_149,
+            "p25": 180_000,
+            "median": 245_000,
+            "p75": 290_000,
+            "max": 350_000,
+        },
+        "direct_eth_reth": {
+            "n": 3,
+            "min": 204_416,
+            "p25": 204_416,
+            "median": 352_800,
+            "p75": 410_000,
+            "max": 410_000,
+        },
+        "wsteth_two_hop": {
+            "n": 3,
+            "min": 285_391,
+            "p25": 285_391,
+            "median": 419_655,
+            "p75": 480_000,
+            "max": 480_000,
+        },
+    }
+
+    def _gas_cmp(mode: str, rc: str, executed: int, scenarios: list[str]) -> dict[str, Any]:
+        q = mainnet_gas[rc]
+        g_min = q["min"]
+        g_p25 = q["p25"]
+        g_med = q["median"]
+        assert g_min is not None and g_p25 is not None and g_med is not None
+        return {
+            "executor_mode": mode,
+            "mainnet_route_class": rc,
+            "executed_gas_used": executed,
+            "executed_scenarios": scenarios,
+            "mainnet_sample_count": q["n"],
+            "mainnet_min_gas": g_min,
+            "mainnet_p25_gas": g_p25,
+            "mainnet_median_gas": g_med,
+            "delta_vs_median_gas": executed - g_med,
+            "savings_vs_median_bps": ((g_med - executed) * 10_000) // g_med,
+            "delta_vs_p25_gas": executed - g_p25,
+            "savings_vs_p25_bps": ((g_p25 - executed) * 10_000) // g_p25,
+            "delta_vs_min_gas": executed - g_min,
+            "savings_vs_min_bps": ((g_min - executed) * 10_000) // g_min,
+            "beats_mainnet_min": executed < g_min,
+        }
+
+    pbs_report_sha = sha256_hex(b"sample-pbs-drill-report-w37")
+    pbs_summary: dict[str, Any] | None = None
+    osaka_vs_mainnet: dict[str, dict[str, Any] | None] | None = None
+    if include_pbs_drill:
+        pbs_summary = {
+            "schema": "oasis.reth-dynamic-pbs-drill.v1",
+            "report_sha256": pbs_report_sha,
+            "hardfork": hardfork,
+            "fork_block_number": 26_736_330,
+            "fork_block_hash": "0x" + "ab" * 32,
+            "probe_size_reth_wei": "250000000000000000",
+            "all_scenarios_passed": True,
+            "all_invariants_passed": True,
+            "self_bid_collisions_admitted": 0,
+            "self_bid_collisions_prevented": 3,
+            "dynamic_regime_switching_verified": True,
+            "both_atomic_paths_executed_onchain": True,
+            "both_atomic_paths_selected_naturally": True,
+            "executed_atomic_gas_used": {
+                "atomic_ekubo": 195_111,
+                "atomic_wsteth_two_hop": 272_391,
+            },
+            "rust_dual_engine_consensus": {
+                "enabled": True,
+                "scenarios_verified": 3,
+                "all_sha256_matched": True,
+                "median_rust_arbiter_us": 134,
+            },
+            "lifecycle_calibration": {
+                "enabled": True,
+                "model_sha256": sha256_hex(b"sample-lifecycle-model-w37"),
+                "fast_lag_blocks": 1,
+                "slow_lag_blocks": 2,
+                "revert_share_of_miss_bps": 2_500,
+                "scenarios_calibrated": 3,
+                "raw_vs_calibrated_winner_flips": 1,
+            },
+        }
+        osaka_vs_mainnet = {
+            "atomic_ekubo": _gas_cmp(
+                "atomic_ekubo", "direct_eth_reth", 195_111, ["mid_base_fee_direct"]
+            ),
+            "atomic_wsteth_two_hop": _gas_cmp(
+                "atomic_wsteth_two_hop", "wsteth_two_hop", 272_391, ["low_base_fee_two_hop"]
+            ),
+        }
+
+    wst_wei = "1000000000000000000"
+    dir_wei = "2500000000000000000"
+    vol_frac = Fraction(int(wst_wei), int(dir_wei))
+
+    body: dict[str, Any] = {
+        "schema": "oasis.reth-campaign-closeout.v1",
+        "chain_id": 1,
+        "requests_used": 0,
+        "campaign_progress": {
+            "runs_completed": runs_completed,
+            "target_runs": target_runs,
+            "completion_bps": completion_bps,
+            "campaign_complete": campaign_complete,
+            "from_block": from_block,
+            "to_block": to_block,
+            "blocks_span": blocks_span,
+            "zero_gap_verified": True,
+            "unique_receipts": 20,
+            "conservation_verified_count": 20,
+            "attribution_runs_scanned": max(runs_completed, 1),
+            "attribution_raw_logs_verified_runs": max(runs_completed, 1),
+            "total_reth_burned_wei": "5900000000000000000",
+            "total_eth_redeemed_wei": "6608000000000000000",
+            "requests_used": 936,
+            "rpc_cost_usd_micros": 0,
+        },
+        "empirical_regime_validation": {
+            "unknown_base_fee_count": 0,
+            "low_base_fee_inventory_share_bps": 6_000,
+            "mid_base_fee_inventory_share_bps": 7_500,
+            "high_base_fee_inventory_share_bps": 10_000,
+            "elevated_base_fee_inventory_share_bps": 8_750,
+            "high_base_fee_wsteth_receipts": 0,
+            "above_0_6_gwei_total_receipts": 4,
+            "inventory_share_rises_with_base_fee": True,
+            "wsteth_eliminated_above_0_6_gwei": True,
+            "inventory_zero_priority_share_bps": 5_000,
+            "direct_zero_priority_share_bps": 6_666,
+            "wsteth_zero_priority_share_bps": 0,
+            "burn_size_direct_whale_share_bps": 10_000,
+            "burn_size_whale_total_receipts": 2,
+            "burn_size_whale_direct_receipts": 2,
+            "wsteth_reth_burned_wei": wst_wei,
+            "direct_reth_burned_wei": dir_wei,
+            "wsteth_vs_direct_volume_ratio": {
+                "numerator": vol_frac.numerator,
+                "denominator": vol_frac.denominator,
+            },
+            "true_base_fee_buckets": {
+                "lt_0_1_gwei": {
+                    "total_receipts": 10,
+                    "inventory_only_count": 6,
+                    "inventory_only_share_bps": 6_000,
+                    "direct_eth_reth_count": 2,
+                    "direct_eth_reth_share_bps": 2_000,
+                    "wsteth_two_hop_count": 2,
+                    "wsteth_two_hop_share_bps": 2_000,
+                    "total_reth_burned_wei": "3200000000000000000",
+                },
+                "0_1_to_0_3_gwei": {
+                    "total_receipts": 2,
+                    "inventory_only_count": 1,
+                    "inventory_only_share_bps": 5_000,
+                    "direct_eth_reth_count": 0,
+                    "direct_eth_reth_share_bps": 0,
+                    "wsteth_two_hop_count": 1,
+                    "wsteth_two_hop_share_bps": 5_000,
+                    "total_reth_burned_wei": "500000000000000000",
+                },
+                "0_3_to_0_6_gwei": {
+                    "total_receipts": 4,
+                    "inventory_only_count": 3,
+                    "inventory_only_share_bps": 7_500,
+                    "direct_eth_reth_count": 1,
+                    "direct_eth_reth_share_bps": 2_500,
+                    "wsteth_two_hop_count": 0,
+                    "wsteth_two_hop_share_bps": 0,
+                    "total_reth_burned_wei": "1400000000000000000",
+                },
+                "0_6_to_1_5_gwei": {
+                    "total_receipts": 3,
+                    "inventory_only_count": 3,
+                    "inventory_only_share_bps": 10_000,
+                    "direct_eth_reth_count": 0,
+                    "direct_eth_reth_share_bps": 0,
+                    "wsteth_two_hop_count": 0,
+                    "wsteth_two_hop_share_bps": 0,
+                    "total_reth_burned_wei": "600000000000000000",
+                },
+                "gte_1_5_gwei": {
+                    "total_receipts": 1,
+                    "inventory_only_count": 1,
+                    "inventory_only_share_bps": 10_000,
+                    "direct_eth_reth_count": 0,
+                    "direct_eth_reth_share_bps": 0,
+                    "wsteth_two_hop_count": 0,
+                    "wsteth_two_hop_share_bps": 0,
+                    "total_reth_burned_wei": "200000000000000000",
+                },
+            },
+            "bidding_channels": {
+                "inventory_only": {
+                    "known_priority_fee_count": 14,
+                    "unknown_priority_fee_count": 0,
+                    "zero_priority_fee_count": 7,
+                    "positive_priority_fee_count": 7,
+                    "zero_priority_share_bps": 5_000,
+                    "priority_fee_paid_sum_wei": "21000000000000",
+                    "median_priority_fee_wei": 0,
+                },
+                "direct_eth_reth": {
+                    "known_priority_fee_count": 3,
+                    "unknown_priority_fee_count": 0,
+                    "zero_priority_fee_count": 2,
+                    "positive_priority_fee_count": 1,
+                    "zero_priority_share_bps": 6_666,
+                    "priority_fee_paid_sum_wei": "40000000000000",
+                    "median_priority_fee_wei": 0,
+                },
+                "wsteth_two_hop": {
+                    "known_priority_fee_count": 3,
+                    "unknown_priority_fee_count": 0,
+                    "zero_priority_fee_count": 0,
+                    "positive_priority_fee_count": 3,
+                    "zero_priority_share_bps": 0,
+                    "priority_fee_paid_sum_wei": "90000000000000",
+                    "median_priority_fee_wei": 300_000_000,
+                },
+            },
+        },
+        "executor_gas_benchmarks": {
+            "mainnet_gas_used_by_route_class": mainnet_gas,
+            "pbs_drill_summary": pbs_summary,
+            "osaka_anvil_vs_mainnet": osaka_vs_mainnet,
+        },
+        "lifecycle_summary": None,
+        "safety_and_gate_status": {
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+            "counts_toward_direct_5bps_gate": False,
+            "static_three_pool_5bps_gate_status": "unchanged_not_evaluated_here",
+        },
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    if include_input_digests:
+        dash_sha = sha256_hex(b"sample-dashboard-w37")
+        body["input_digests"] = {
+            "dashboard": {
+                "filename": "dashboard.json",
+                "schema": "oasis.reth-burn-campaign-dashboard.v1",
+                "file_sha256": sha256_hex(b"sample-dashboard-file-w37"),
+                "dashboard_sha256": dash_sha,
+                "effective_sha256": dash_sha,
+            },
+            "attribution": {
+                "filename": "attribution.json",
+                "schema": "oasis.reth-campaign-attribution.v1",
+                "file_sha256": sha256_hex(b"sample-attr-file-w37"),
+                "report_sha256": sha256_hex(b"sample-attr-report-w37"),
+            },
+            "pbs_drill": (
+                {
+                    "filename": "pbs_drill.json",
+                    "schema": "oasis.reth-dynamic-pbs-drill.v1",
+                    "file_sha256": sha256_hex(b"sample-pbs-file-w37"),
+                    "report_sha256": pbs_report_sha,
+                }
+                if include_pbs_drill
+                else None
+            ),
+            "lifecycle": None,
+        }
+    return body
+
+
+def _sample_rust_joint_block_shadow(
+    *,
+    blocks_compared: int = 45,
+    blocks_mismatched: int = 0,
+    total_mismatches: int = 0,
+    total_rust_us: int | None = None,
+) -> dict[str, Any]:
+    blocks_all_exact = blocks_compared - blocks_mismatched
+    median_py = 7_150 if blocks_compared > 0 else 0
+    total_py = median_py * blocks_compared
+    if total_rust_us is None:
+        median_rust = 420 if blocks_compared > 0 else 0
+        total_rust = median_rust * blocks_compared
+    else:
+        total_rust = total_rust_us
+        median_rust = (
+            0 if total_rust == 0 or blocks_compared == 0 else total_rust // blocks_compared
+        )
+    speedup: dict[str, int] | None = None
+    if total_rust > 0:
+        frac = Fraction(total_py, total_rust)
+        speedup = {"numerator": frac.numerator, "denominator": frac.denominator}
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_all_exact": blocks_all_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_direct_pools_compared": blocks_compared * 3,
+        "total_two_hop_rungs_compared": blocks_compared * 19,
+        "total_stress_regimes_compared": blocks_compared * 4,
+        "total_crossovers_compared": blocks_compared * 3,
+        "total_mismatches": total_mismatches,
+        "all_exact_matched": blocks_compared > 0
+        and blocks_mismatched == 0
+        and total_mismatches == 0,
+        "median_python_us": median_py,
+        "median_rust_us": median_rust,
+        "total_python_us": total_py,
+        "total_rust_us": total_rust,
+        "speedup_ratio": speedup,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def test_opportunity_radar_ingests_campaign_closeout_and_omission_compat(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_795_000_000_000
+
+    # 1. Full sealed closeout JSON (passes canonical build_reth_campaign_closeout verifier!).
+    closeout_bytes = _seal_report(_sample_campaign_closeout_body())
+    closeout_doc = json.loads(closeout_bytes)
+    assert verify_campaign_closeout_report(closeout_doc) is True
+    closeout_path = tmp_path / "campaign_closeout.json"
+    closeout_path.write_bytes(closeout_bytes)
+
+    out_dir = tmp_path / "radar-closeout"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_dir),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-campaign-closeout-json",
+                str(closeout_path),
+            ]
+        )
+        == 0
+    )
+    report = json.loads((out_dir / "radar_report.json").read_bytes())
+    manifest = json.loads((out_dir / "evidence_manifest.json").read_bytes())
+    cc = report["reth_campaign_closeout"]
+    _assert_no_floats(cc)
+    assert manifest["reth_campaign_closeout_sha256"] == closeout_doc["report_sha256"]
+    assert cc["available"] is True
+    assert cc["schema"] == "oasis.reth-campaign-closeout.v1"
+    assert cc["report_sha256"] == closeout_doc["report_sha256"]
+    assert cc["chain_id"] == 1
+    assert cc["requests_used"] == 0
+    assert cc["campaign_progress"]["runs_completed"] == 76
+    assert cc["campaign_progress"]["target_runs"] == 84
+    assert cc["campaign_progress"]["completion_bps"] == 9_047
+    assert cc["campaign_progress"]["campaign_complete"] is False
+    assert cc["empirical_regime_validation"]["inventory_share_rises_with_base_fee"] is True
+    assert cc["empirical_regime_validation"]["wsteth_eliminated_above_0_6_gwei"] is True
+    osaka = cc["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"]
+    assert osaka["atomic_ekubo"]["beats_mainnet_min"] is True
+    assert osaka["atomic_ekubo"]["savings_vs_min_bps"] == 455
+    assert osaka["atomic_wsteth_two_hop"]["beats_mainnet_min"] is True
+    assert cc["safety_and_gate_status"]["static_three_pool_5bps_gate_status"] == (
+        "unchanged_not_evaluated_here"
+    )
+    for flag in (
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    ):
+        assert cc[flag] is False
+        assert cc["safety_and_gate_status"][flag] is False
+
+    cfg_path = tmp_path / "server_closeout.toml"
+    ops_db = tmp_path / "ops_closeout.db"
+    cfg_path.write_text(
+        f'ops_token_required = false\n[databases]\nops = "{ops_db}"\nradar_run = "{out_dir}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_server_config(cfg_path)
+    app = create_app(replace(cfg, databases=replace(cfg.databases, radar_run=out_dir)))
+    with TestClient(app) as client:
+        for route in ("/api/v1/radar/summary", "/api/v1/radar/reth-burn"):
+            resp = client.get(route)
+            assert resp.status_code == 200
+            assert resp.json()["reth_campaign_closeout"] == cc
+        eng = client.get("/api/v1/radar/engines", params={"name": "reth_campaign_closeout"})
+        assert eng.status_code == 200
+        assert eng.json()["engines"]["reth_campaign_closeout"] == cc
+
+    # 2. Complete campaign without PBS drill + runs > target clamps completion_bps to 10_000.
+    nopbs_bytes = _seal_report(
+        _sample_campaign_closeout_body(runs_completed=90, target_runs=84, include_pbs_drill=False)
+    )
+    assert verify_campaign_closeout_report(json.loads(nopbs_bytes)) is True
+    nopbs_path = tmp_path / "campaign_closeout_nopbs.json"
+    nopbs_path.write_bytes(nopbs_bytes)
+    out_nopbs = tmp_path / "radar-closeout-nopbs"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_nopbs),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-campaign-closeout-json",
+                str(nopbs_path),
+            ]
+        )
+        == 0
+    )
+    cc_nopbs = json.loads((out_nopbs / "radar_report.json").read_bytes())["reth_campaign_closeout"]
+    assert cc_nopbs["campaign_progress"]["completion_bps"] == 10_000
+    assert cc_nopbs["campaign_progress"]["campaign_complete"] is True
+    assert cc_nopbs["executor_gas_benchmarks"]["pbs_drill_summary"] is None
+    assert cc_nopbs["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"] is None
+
+    # 3. Omission backward compatibility: absent flag emits neither section nor manifest key.
+    out_omit = tmp_path / "radar-closeout-omit"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_omit),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+            ]
+        )
+        == 0
+    )
+    rep_omit = json.loads((out_omit / "radar_report.json").read_bytes())
+    man_omit = json.loads((out_omit / "evidence_manifest.json").read_bytes())
+    assert "reth_campaign_closeout" not in rep_omit
+    assert "reth_campaign_closeout_sha256" not in man_omit
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "symlink_artifact",
+        "bad_schema",
+        "bad_sha256",
+        "bad_chain_id",
+        "nonzero_requests_used",
+        "execution_eligible_true",
+        "safety_direct_gate_true",
+        "bad_static_gate_status",
+        "target_runs_zero",
+        "completion_bps_mismatch",
+        "campaign_complete_lies",
+        "blocks_span_mismatch",
+        "conservation_exceeds_receipts",
+        "bucket_sum_mismatch",
+        "inventory_rises_lies",
+        "wsteth_eliminated_lies",
+        "volume_ratio_unreduced",
+        "gas_quantiles_out_of_order",
+        "osaka_nonnull_without_pbs",
+        "osaka_beats_mainnet_min_lies",
+        "osaka_savings_bps_mismatch",
+        "float_in_closeout",
+        "duplicate_key",
+        "input_digests_pbs_sha_mismatch",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_campaign_closeout(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    artifact_path = tmp_path / f"bad_closeout_{tamper_case}.json"
+    body = _sample_campaign_closeout_body()
+
+    if tamper_case == "symlink_artifact":
+        target = tmp_path / "real_closeout.json"
+        target.write_bytes(_seal_report(body))
+        artifact_path.symlink_to(target)
+    elif tamper_case == "bad_sha256":
+        sealed = json.loads(_seal_report(body))
+        sealed["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(sealed))
+    elif tamper_case == "float_in_closeout":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(raw.replace(b'"completion_bps":9047', b'"completion_bps":9047.5'))
+    elif tamper_case == "duplicate_key":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(raw.replace(b'"chain_id":1,', b'"chain_id":1,"chain_id":1,', 1))
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-campaign-closeout.v2"
+        elif tamper_case == "bad_chain_id":
+            body["chain_id"] = 8453
+        elif tamper_case == "nonzero_requests_used":
+            body["requests_used"] = 1
+        elif tamper_case == "execution_eligible_true":
+            body["execution_eligible"] = True
+        elif tamper_case == "safety_direct_gate_true":
+            body["safety_and_gate_status"]["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "bad_static_gate_status":
+            body["safety_and_gate_status"]["static_three_pool_5bps_gate_status"] = "passed"
+        elif tamper_case == "target_runs_zero":
+            body["campaign_progress"]["target_runs"] = 0
+        elif tamper_case == "completion_bps_mismatch":
+            body["campaign_progress"]["completion_bps"] = 9_048
+        elif tamper_case == "campaign_complete_lies":
+            body["campaign_progress"]["campaign_complete"] = True
+        elif tamper_case == "blocks_span_mismatch":
+            body["campaign_progress"]["blocks_span"] += 1
+        elif tamper_case == "conservation_exceeds_receipts":
+            body["campaign_progress"]["conservation_verified_count"] = 21
+        elif tamper_case == "bucket_sum_mismatch":
+            body["empirical_regime_validation"]["unknown_base_fee_count"] = 1
+        elif tamper_case == "inventory_rises_lies":
+            body["empirical_regime_validation"]["inventory_share_rises_with_base_fee"] = False
+        elif tamper_case == "wsteth_eliminated_lies":
+            body["empirical_regime_validation"]["wsteth_eliminated_above_0_6_gwei"] = False
+        elif tamper_case == "volume_ratio_unreduced":
+            body["empirical_regime_validation"]["wsteth_vs_direct_volume_ratio"] = {
+                "numerator": 4,
+                "denominator": 10,
+            }
+        elif tamper_case == "gas_quantiles_out_of_order":
+            body["executor_gas_benchmarks"]["mainnet_gas_used_by_route_class"]["inventory_only"][
+                "p25"
+            ] = 260_000
+        elif tamper_case == "osaka_nonnull_without_pbs":
+            body["executor_gas_benchmarks"]["pbs_drill_summary"] = None
+            body["input_digests"]["pbs_drill"] = None
+        elif tamper_case == "osaka_beats_mainnet_min_lies":
+            body["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"]["atomic_ekubo"][
+                "beats_mainnet_min"
+            ] = False
+        elif tamper_case == "osaka_savings_bps_mismatch":
+            body["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"]["atomic_ekubo"][
+                "savings_vs_min_bps"
+            ] = 456
+        elif tamper_case == "input_digests_pbs_sha_mismatch":
+            body["input_digests"]["pbs_drill"]["report_sha256"] = sha256_hex(b"other-pbs")
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused-closeout-{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--reth-campaign-closeout-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def test_opportunity_radar_ingests_wave37_single_ffi_joint_block_parity_solo_and_combined(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_795_000_000_000
+
+    # 1. Combined Tri-Rust + Single-FFI joint_block parity all matched.
+    quad_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    quad_body["rust_direct_shadow"] = _sample_rust_direct_shadow(blocks_compared=45)
+    quad_body["rust_two_hop_shadow"] = _sample_rust_two_hop_shadow(blocks_compared=45)
+    quad_body["rust_arbiter_shadow"] = _sample_rust_arbiter_shadow(blocks_compared=45)
+    quad_body["rust_joint_block_shadow"] = _sample_rust_joint_block_shadow(blocks_compared=45)
+    quad_path = tmp_path / "joint_quad_rust.json"
+    quad_path.write_bytes(_seal_report(quad_body))
+
+    out_quad = tmp_path / "radar-quad-rust"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_quad),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(quad_path),
+            ]
+        )
+        == 0
+    )
+    rep_quad = json.loads((out_quad / "radar_report.json").read_bytes())
+    ra_rp = rep_quad["reth_route_arbiter"]["rust_parity"]
+    _assert_no_floats(ra_rp)
+    assert ra_rp["all_matched"] is True
+    assert ra_rp["total_mismatches"] == 0
+    jb = ra_rp["joint_block"]
+    assert jb["mode"] == "shadow"
+    assert jb["blocks_compared"] == 45
+    assert jb["blocks_all_exact"] == 45
+    assert jb["blocks_mismatched"] == 0
+    assert jb["total_direct_pools_compared"] == 135
+    assert jb["total_two_hop_rungs_compared"] == 855
+    assert jb["total_stress_regimes_compared"] == 180
+    assert jb["total_crossovers_compared"] == 135
+    assert jb["all_exact_matched"] is True
+    assert jb["median_rust_us"] == 420
+    assert jb["speedup_ratio"] == {"numerator": 715, "denominator": 42}
+    assert jb["execution_eligible"] is False
+    assert jb["counts_toward_direct_5bps_gate"] is False
+
+    cfg_path = tmp_path / "server_quad_rust.toml"
+    ops_db = tmp_path / "ops_quad_rust.db"
+    cfg_path.write_text(
+        f'ops_token_required = false\n[databases]\nops = "{ops_db}"\nradar_run = "{out_quad}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_server_config(cfg_path)
+    app = create_app(replace(cfg, databases=replace(cfg.databases, radar_run=out_quad)))
+    with TestClient(app) as client:
+        for route in ("/api/v1/radar/summary", "/api/v1/radar/reth-burn"):
+            resp = client.get(route)
+            assert resp.status_code == 200
+            assert resp.json()["reth_route_arbiter"]["rust_parity"] == ra_rp
+        assert (
+            client.get("/api/v1/radar/engines").json()["engines"]["reth_route_arbiter"][
+                "rust_parity"
+            ]
+            == ra_rp
+        )
+
+    # 2. Single-FFI-only (no direct/two_hop/arbiter) with zero rust_us -> null speedup_ratio.
+    solo_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    solo_body["rust_joint_block_shadow"] = _sample_rust_joint_block_shadow(
+        blocks_compared=45, total_rust_us=0
+    )
+    solo_path = tmp_path / "joint_single_ffi_only.json"
+    solo_path.write_bytes(_seal_report(solo_body))
+    out_solo = tmp_path / "radar-single-ffi-only"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_solo),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(solo_path),
+            ]
+        )
+        == 0
+    )
+    solo_rp = json.loads((out_solo / "radar_report.json").read_bytes())["reth_route_arbiter"][
+        "rust_parity"
+    ]
+    assert solo_rp["all_matched"] is True
+    assert solo_rp["total_mismatches"] == 0
+    assert "direct" not in solo_rp
+    assert solo_rp["two_hop"] is None
+    assert solo_rp["arbiter"] is None
+    assert solo_rp["joint_block"]["speedup_ratio"] is None
+
+    # 3. Honest Single-FFI divergence folds into rust_parity.all_matched & total_mismatches.
+    div_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    div_body["rust_direct_shadow"] = _sample_rust_direct_shadow(blocks_compared=45)
+    div_body["rust_two_hop_shadow"] = _sample_rust_two_hop_shadow(blocks_compared=45)
+    div_body["rust_arbiter_shadow"] = _sample_rust_arbiter_shadow(blocks_compared=45)
+    div_body["rust_joint_block_shadow"] = _sample_rust_joint_block_shadow(
+        blocks_compared=45, blocks_mismatched=1, total_mismatches=3
+    )
+    div_path = tmp_path / "joint_single_ffi_div.json"
+    div_path.write_bytes(_seal_report(div_body))
+    out_div = tmp_path / "radar-single-ffi-div"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_div),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(div_path),
+            ]
+        )
+        == 0
+    )
+    div_rp = json.loads((out_div / "radar_report.json").read_bytes())["reth_route_arbiter"][
+        "rust_parity"
+    ]
+    assert div_rp["all_matched"] is False
+    assert div_rp["total_mismatches"] == 3
+    assert div_rp["joint_block"]["all_exact_matched"] is False
+    assert div_rp["direct"]["all_zero_wei_matched"] is True
+
+    # 4. Wave 35 compatibility: joint_block key omitted when rust_joint_block_shadow absent.
+    w35_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    w35_body["rust_direct_shadow"] = _sample_rust_direct_shadow(blocks_compared=45)
+    w35_body["rust_two_hop_shadow"] = _sample_rust_two_hop_shadow(blocks_compared=45)
+    w35_body["rust_arbiter_shadow"] = _sample_rust_arbiter_shadow(blocks_compared=45)
+    w35_path = tmp_path / "joint_w35_compat.json"
+    w35_path.write_bytes(_seal_report(w35_body))
+    out_w35 = tmp_path / "radar-w35-compat"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_w35),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(w35_path),
+            ]
+        )
+        == 0
+    )
+    w35_rp = json.loads((out_w35 / "radar_report.json").read_bytes())["reth_route_arbiter"][
+        "rust_parity"
+    ]
+    assert "joint_block" not in w35_rp
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_mode",
+        "execution_eligible_true",
+        "release_permitted_true",
+        "promotion_evaluated_true",
+        "direct_gate_true",
+        "blocks_exceed_evaluated",
+        "blocks_mismatched_conflict",
+        "zero_blocks_nonzero_pools",
+        "total_mismatches_below_blocks_mismatched",
+        "zero_mismatches_with_blocks_mismatched",
+        "all_exact_matched_lies",
+        "median_exceeds_total_us",
+        "speedup_null_with_pos_rust_us",
+        "speedup_nonnull_with_zero_rust_us",
+        "speedup_zero_num_with_pos_py_us",
+        "speedup_zero_den",
+        "bool_blocks_all_exact",
+        "float_median_rust_us",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_rust_joint_block_shadow(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    body["rust_joint_block_shadow"] = _sample_rust_joint_block_shadow(blocks_compared=45)
+    jb = body["rust_joint_block_shadow"]
+    artifact_path = tmp_path / f"bad_jb_parity_{tamper_case}.json"
+
+    if tamper_case == "float_median_rust_us":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(raw.replace(b'"median_rust_us":420', b'"median_rust_us":420.5'))
+    else:
+        if tamper_case == "bad_mode":
+            jb["mode"] = "live"
+        elif tamper_case == "execution_eligible_true":
+            jb["execution_eligible"] = True
+        elif tamper_case == "release_permitted_true":
+            jb["release_permitted"] = True
+        elif tamper_case == "promotion_evaluated_true":
+            jb["promotion_evaluated"] = True
+        elif tamper_case == "direct_gate_true":
+            jb["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "blocks_exceed_evaluated":
+            jb["blocks_compared"] = 46
+            jb["blocks_all_exact"] = 46
+        elif tamper_case == "blocks_mismatched_conflict":
+            jb["blocks_mismatched"] = 1
+        elif tamper_case == "zero_blocks_nonzero_pools":
+            jb["blocks_compared"] = 0
+            jb["blocks_all_exact"] = 0
+            jb["blocks_mismatched"] = 0
+            jb["all_exact_matched"] = False
+            jb["median_python_us"] = 0
+            jb["median_rust_us"] = 0
+            jb["total_python_us"] = 0
+            jb["total_rust_us"] = 0
+            jb["speedup_ratio"] = None
+            jb["total_direct_pools_compared"] = 1
+        elif tamper_case == "total_mismatches_below_blocks_mismatched":
+            jb["blocks_all_exact"] = 43
+            jb["blocks_mismatched"] = 2
+            jb["total_mismatches"] = 1
+            jb["all_exact_matched"] = False
+        elif tamper_case == "zero_mismatches_with_blocks_mismatched":
+            jb["blocks_all_exact"] = 44
+            jb["blocks_mismatched"] = 1
+            jb["total_mismatches"] = 0
+            jb["all_exact_matched"] = False
+        elif tamper_case == "all_exact_matched_lies":
+            jb["blocks_all_exact"] = 44
+            jb["blocks_mismatched"] = 1
+            jb["total_mismatches"] = 1
+            jb["all_exact_matched"] = True
+        elif tamper_case == "median_exceeds_total_us":
+            jb["median_rust_us"] = jb["total_rust_us"] + 1
+        elif tamper_case == "speedup_null_with_pos_rust_us":
+            jb["speedup_ratio"] = None
+        elif tamper_case == "speedup_nonnull_with_zero_rust_us":
+            jb["median_rust_us"] = 0
+            jb["total_rust_us"] = 0
+        elif tamper_case == "speedup_zero_num_with_pos_py_us":
+            jb["speedup_ratio"] = {"numerator": 0, "denominator": 42}
+        elif tamper_case == "speedup_zero_den":
+            jb["speedup_ratio"] = {"numerator": 715, "denominator": 0}
+        elif tamper_case == "bool_blocks_all_exact":
+            jb["blocks_all_exact"] = True
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused-jb-{tamper_case}"
     code = radar_main(
         [
             "--mode",

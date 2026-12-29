@@ -6,6 +6,7 @@ import os
 import re
 import stat
 from collections import Counter
+from fractions import Fraction
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -69,6 +70,145 @@ _ATTRIBUTION_BURN_SIZE_BUCKETS = (
 )
 _ATTRIBUTION_BURN_SIZE_BUCKET_SET = frozenset(_ATTRIBUTION_BURN_SIZE_BUCKETS)
 _MAX_ATTRIBUTION_TOP_BURNERS = 50
+_CAMPAIGN_CLOSEOUT_SCHEMA = "oasis.reth-campaign-closeout.v1"
+_PBS_DRILL_SCHEMA = "oasis.reth-dynamic-pbs-drill.v1"
+_STATIC_THREE_POOL_5BPS_GATE_STATUS = "unchanged_not_evaluated_here"
+_HASH32_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
+_CLOSEOUT_CORE_ROUTE_CLASSES = (
+    "inventory_only",
+    "direct_eth_reth",
+    "wsteth_two_hop",
+)
+_CLOSEOUT_CORE_ROUTE_CLASS_SET = frozenset(_CLOSEOUT_CORE_ROUTE_CLASSES)
+_CLOSEOUT_ATOMIC_MODES = ("atomic_ekubo", "atomic_wsteth_two_hop")
+_CLOSEOUT_ATOMIC_MODE_SET = frozenset(_CLOSEOUT_ATOMIC_MODES)
+_CLOSEOUT_ATOMIC_MODE_TO_MAINNET_CLASS: dict[str, str] = {
+    "atomic_ekubo": "direct_eth_reth",
+    "atomic_wsteth_two_hop": "wsteth_two_hop",
+}
+_CLOSEOUT_PROGRESS_KEYS = frozenset(
+    {
+        "runs_completed",
+        "target_runs",
+        "completion_bps",
+        "campaign_complete",
+        "from_block",
+        "to_block",
+        "blocks_span",
+        "zero_gap_verified",
+        "unique_receipts",
+        "conservation_verified_count",
+        "attribution_runs_scanned",
+        "attribution_raw_logs_verified_runs",
+        "total_reth_burned_wei",
+        "total_eth_redeemed_wei",
+        "requests_used",
+        "rpc_cost_usd_micros",
+    }
+)
+_CLOSEOUT_REGIME_KEYS = frozenset(
+    {
+        "unknown_base_fee_count",
+        "low_base_fee_inventory_share_bps",
+        "mid_base_fee_inventory_share_bps",
+        "high_base_fee_inventory_share_bps",
+        "elevated_base_fee_inventory_share_bps",
+        "high_base_fee_wsteth_receipts",
+        "above_0_6_gwei_total_receipts",
+        "inventory_share_rises_with_base_fee",
+        "wsteth_eliminated_above_0_6_gwei",
+        "inventory_zero_priority_share_bps",
+        "direct_zero_priority_share_bps",
+        "wsteth_zero_priority_share_bps",
+        "burn_size_direct_whale_share_bps",
+        "burn_size_whale_total_receipts",
+        "burn_size_whale_direct_receipts",
+        "wsteth_reth_burned_wei",
+        "direct_reth_burned_wei",
+        "wsteth_vs_direct_volume_ratio",
+        "true_base_fee_buckets",
+        "bidding_channels",
+    }
+)
+_CLOSEOUT_REGIME_BUCKET_KEYS = frozenset(
+    {
+        "total_receipts",
+        "inventory_only_count",
+        "inventory_only_share_bps",
+        "direct_eth_reth_count",
+        "direct_eth_reth_share_bps",
+        "wsteth_two_hop_count",
+        "wsteth_two_hop_share_bps",
+        "total_reth_burned_wei",
+    }
+)
+_CLOSEOUT_BIDDING_KEYS = frozenset(
+    {
+        "known_priority_fee_count",
+        "unknown_priority_fee_count",
+        "zero_priority_fee_count",
+        "positive_priority_fee_count",
+        "zero_priority_share_bps",
+        "priority_fee_paid_sum_wei",
+        "median_priority_fee_wei",
+    }
+)
+_CLOSEOUT_GAS_BENCHMARKS_KEYS = frozenset(
+    {
+        "mainnet_gas_used_by_route_class",
+        "pbs_drill_summary",
+        "osaka_anvil_vs_mainnet",
+    }
+)
+_CLOSEOUT_GAS_QUANTILE_KEYS = frozenset({"n", "min", "p25", "median", "p75", "max"})
+_CLOSEOUT_GAS_COMPARISON_KEYS = frozenset(
+    {
+        "executor_mode",
+        "mainnet_route_class",
+        "executed_gas_used",
+        "executed_scenarios",
+        "mainnet_sample_count",
+        "mainnet_min_gas",
+        "mainnet_p25_gas",
+        "mainnet_median_gas",
+        "delta_vs_median_gas",
+        "savings_vs_median_bps",
+        "delta_vs_p25_gas",
+        "savings_vs_p25_bps",
+        "delta_vs_min_gas",
+        "savings_vs_min_bps",
+        "beats_mainnet_min",
+    }
+)
+_CLOSEOUT_PBS_SUMMARY_KEYS = frozenset(
+    {
+        "schema",
+        "report_sha256",
+        "hardfork",
+        "fork_block_number",
+        "fork_block_hash",
+        "probe_size_reth_wei",
+        "all_scenarios_passed",
+        "all_invariants_passed",
+        "self_bid_collisions_admitted",
+        "self_bid_collisions_prevented",
+        "dynamic_regime_switching_verified",
+        "both_atomic_paths_executed_onchain",
+        "both_atomic_paths_selected_naturally",
+        "executed_atomic_gas_used",
+        "rust_dual_engine_consensus",
+        "lifecycle_calibration",
+    }
+)
+_CLOSEOUT_SAFETY_KEYS = frozenset(
+    {
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+        "static_three_pool_5bps_gate_status",
+    }
+)
 _BPS_DENOM = 10_000
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -79,6 +219,7 @@ _WAVE_RESEARCH_SECTION_KEYS = (
     "reth_route_arbiter",
     "opportunity_lifecycle",
     "reth_campaign_attribution",
+    "reth_campaign_closeout",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -163,6 +304,10 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if "reth_campaign_attribution" in engines:
         engines["reth_campaign_attribution"] = _build_reth_campaign_attribution(
             engines["reth_campaign_attribution"]
+        )
+    if "reth_campaign_closeout" in engines:
+        engines["reth_campaign_closeout"] = _build_reth_campaign_closeout(
+            engines["reth_campaign_closeout"]
         )
     return engines
 
@@ -735,6 +880,24 @@ def _empty_reth_campaign_attribution() -> dict[str, Any]:
     }
 
 
+def _empty_reth_campaign_closeout() -> dict[str, Any]:
+    return {
+        "available": False,
+        "schema": None,
+        "report_sha256": None,
+        "chain_id": None,
+        "requests_used": None,
+        "campaign_progress": None,
+        "empirical_regime_validation": None,
+        "executor_gas_benchmarks": None,
+        "safety_and_gate_status": None,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def _req_uint_str(section: dict[str, Any], key: str, label: str) -> str:
     value = section.get(key)
     if type(value) is not str or _CANONICAL_UINT_STR_RE.fullmatch(value) is None:
@@ -977,6 +1140,101 @@ def _build_arbiter_rust_parity_engine(
     }
 
 
+def _build_joint_block_rust_parity(
+    raw: Any,
+    *,
+    blocks_evaluated: int,
+    label: str,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    if raw.get("mode") != "shadow":
+        raise ValueError(f"{label}.mode must be 'shadow'")
+    _require_wave_non_authority(raw, label)
+
+    blocks_compared = _req_nonneg_int(raw, "blocks_compared", label)
+    if blocks_compared > blocks_evaluated:
+        raise ValueError(f"{label}.blocks_compared exceeds blocks_evaluated")
+    blocks_all_exact = _req_nonneg_int(raw, "blocks_all_exact", label)
+    if blocks_all_exact > blocks_compared:
+        raise ValueError(f"{label}.blocks_all_exact exceeds blocks_compared")
+    expected_mismatched = blocks_compared - blocks_all_exact
+    blocks_mismatched = _req_nonneg_int(raw, "blocks_mismatched", label)
+    if blocks_mismatched != expected_mismatched:
+        raise ValueError(f"{label}.blocks_mismatched conflicts with blocks_compared")
+
+    total_direct_pools_compared = _req_nonneg_int(raw, "total_direct_pools_compared", label)
+    total_two_hop_rungs_compared = _req_nonneg_int(raw, "total_two_hop_rungs_compared", label)
+    total_stress_regimes_compared = _req_nonneg_int(raw, "total_stress_regimes_compared", label)
+    total_crossovers_compared = _req_nonneg_int(raw, "total_crossovers_compared", label)
+    if blocks_compared == 0 and any(
+        val != 0
+        for val in (
+            total_direct_pools_compared,
+            total_two_hop_rungs_compared,
+            total_stress_regimes_compared,
+            total_crossovers_compared,
+        )
+    ):
+        raise ValueError(f"{label} comparison counts must be 0 when blocks_compared=0")
+
+    total_mismatches = _req_nonneg_int(raw, "total_mismatches", label)
+    if (blocks_mismatched > 0) != (total_mismatches > 0):
+        raise ValueError(f"{label}.total_mismatches conflicts with blocks_mismatched")
+    if total_mismatches < blocks_mismatched:
+        raise ValueError(f"{label}.total_mismatches is below blocks_mismatched")
+
+    all_exact_matched = _req_bool(raw, "all_exact_matched", label)
+    expected_all = blocks_compared > 0 and blocks_mismatched == 0 and total_mismatches == 0
+    if all_exact_matched is not expected_all:
+        raise ValueError(f"{label}.all_exact_matched conflicts with parity counts")
+
+    median_python_us = _req_nonneg_int(raw, "median_python_us", label)
+    median_rust_us = _req_nonneg_int(raw, "median_rust_us", label)
+    total_python_us = _req_nonneg_int(raw, "total_python_us", label)
+    total_rust_us = _req_nonneg_int(raw, "total_rust_us", label)
+    if blocks_compared == 0 and any(
+        val != 0 for val in (median_python_us, median_rust_us, total_python_us, total_rust_us)
+    ):
+        raise ValueError(f"{label} timings must be 0 when blocks_compared=0")
+    if median_python_us > total_python_us or median_rust_us > total_rust_us:
+        raise ValueError(f"{label} median latency exceeds total latency")
+
+    speedup_ratio = _parse_opt_int_speedup_ratio(raw.get("speedup_ratio"), f"{label}.speedup_ratio")
+    if total_rust_us == 0:
+        if speedup_ratio is not None:
+            raise ValueError(f"{label}.speedup_ratio must be null when total_rust_us=0")
+    else:
+        if speedup_ratio is None:
+            raise ValueError(f"{label}.speedup_ratio must be present when total_rust_us>0")
+        if total_python_us > 0 and speedup_ratio["numerator"] < 1:
+            raise ValueError(f"{label}.speedup_ratio.numerator must be >= 1 when total_python_us>0")
+        if total_python_us == 0 and speedup_ratio["numerator"] != 0:
+            raise ValueError(f"{label}.speedup_ratio.numerator must be 0 when total_python_us=0")
+
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_all_exact": blocks_all_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_direct_pools_compared": total_direct_pools_compared,
+        "total_two_hop_rungs_compared": total_two_hop_rungs_compared,
+        "total_stress_regimes_compared": total_stress_regimes_compared,
+        "total_crossovers_compared": total_crossovers_compared,
+        "total_mismatches": total_mismatches,
+        "all_exact_matched": all_exact_matched,
+        "median_python_us": median_python_us,
+        "median_rust_us": median_rust_us,
+        "total_python_us": total_python_us,
+        "total_rust_us": total_rust_us,
+        "speedup_ratio": speedup_ratio,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def _build_route_arbiter_rust_parity(
     raw: Any,
     *,
@@ -994,8 +1252,16 @@ def _build_route_arbiter_rust_parity(
     raw_direct = raw.get("direct")
     raw_two_hop = raw.get("two_hop")
     raw_arbiter = raw.get("arbiter")
-    if raw_direct is None and raw_two_hop is None and raw_arbiter is None:
-        raise ValueError(f"{label} must include direct, two_hop, and/or arbiter telemetry")
+    raw_joint_block = raw.get("joint_block")
+    if (
+        raw_direct is None
+        and raw_two_hop is None
+        and raw_arbiter is None
+        and raw_joint_block is None
+    ):
+        raise ValueError(
+            f"{label} must include direct, two_hop, arbiter, and/or joint_block telemetry"
+        )
 
     direct = (
         _build_direct_rust_parity(
@@ -1018,15 +1284,24 @@ def _build_route_arbiter_rust_parity(
         if raw_arbiter is not None
         else None
     )
+    joint_block = (
+        _build_joint_block_rust_parity(
+            raw_joint_block, blocks_evaluated=blocks_evaluated, label=f"{label}.joint_block"
+        )
+        if raw_joint_block is not None
+        else None
+    )
     expected_all_matched = (
         (direct["all_zero_wei_matched"] if direct is not None else True)
         and (two_hop["all_zero_wei_matched"] if two_hop is not None else True)
         and (arbiter["all_exact_sha256_matched"] if arbiter is not None else True)
+        and (joint_block["all_exact_matched"] if joint_block is not None else True)
     )
     expected_mismatches = (
         (direct["total_mismatches"] if direct is not None else 0)
         + (two_hop["total_mismatches"] if two_hop is not None else 0)
         + (arbiter["total_mismatches"] if arbiter is not None else 0)
+        + (joint_block["total_mismatches"] if joint_block is not None else 0)
     )
     all_matched = _req_bool(raw, "all_matched", label)
     if all_matched is not expected_all_matched:
@@ -1048,6 +1323,8 @@ def _build_route_arbiter_rust_parity(
     }
     if direct is not None:
         out["direct"] = direct
+    if joint_block is not None:
+        out["joint_block"] = joint_block
     return out
 
 
@@ -2141,6 +2418,650 @@ def _build_reth_campaign_attribution(raw: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _closeout_share_bps_or_none(count: int, total: int) -> int | None:
+    if total <= 0:
+        return None
+    return (count * _BPS_DENOM) // total
+
+
+def _closeout_completion_bps(runs_completed: int, target_runs: int) -> int:
+    return min(_BPS_DENOM, (runs_completed * _BPS_DENOM) // target_runs)
+
+
+def _closeout_savings_bps(baseline_gas: int, executed_gas: int) -> int:
+    return ((baseline_gas - executed_gas) * _BPS_DENOM) // baseline_gas
+
+
+def _build_closeout_safety(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _CLOSEOUT_SAFETY_KEYS:
+        raise ValueError(f"{label} must carry exact safety_and_gate_status keys")
+    _require_wave_non_authority(raw, label)
+    if raw.get("static_three_pool_5bps_gate_status") != _STATIC_THREE_POOL_5BPS_GATE_STATUS:
+        raise ValueError(
+            f"{label}.static_three_pool_5bps_gate_status must be "
+            f"{_STATIC_THREE_POOL_5BPS_GATE_STATUS!r}"
+        )
+    return {
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+        "static_three_pool_5bps_gate_status": _STATIC_THREE_POOL_5BPS_GATE_STATUS,
+    }
+
+
+def _build_closeout_progress(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _CLOSEOUT_PROGRESS_KEYS:
+        raise ValueError(f"{label} must carry exact campaign_progress keys")
+    runs_completed = _req_nonneg_int(raw, "runs_completed", label)
+    target_runs = _req_nonneg_int(raw, "target_runs", label)
+    if target_runs < 1:
+        raise ValueError(f"{label}.target_runs must be >= 1")
+    completion_bps = _req_bps_int(raw, "completion_bps", label)
+    if completion_bps != _closeout_completion_bps(runs_completed, target_runs):
+        raise ValueError(f"{label}.completion_bps disagrees with runs_completed / target_runs")
+    campaign_complete = _req_bool(raw, "campaign_complete", label)
+    if campaign_complete is not (runs_completed >= target_runs):
+        raise ValueError(f"{label}.campaign_complete disagrees with runs_completed >= target_runs")
+    from_block = _req_nonneg_int(raw, "from_block", label)
+    to_block = _req_nonneg_int(raw, "to_block", label)
+    if to_block < from_block:
+        raise ValueError(f"{label}.to_block precedes from_block")
+    blocks_span = _req_nonneg_int(raw, "blocks_span", label)
+    if blocks_span != to_block - from_block + 1:
+        raise ValueError(f"{label}.blocks_span disagrees with to_block - from_block + 1")
+    zero_gap_verified = _req_bool(raw, "zero_gap_verified", label)
+    unique_receipts = _req_nonneg_int(raw, "unique_receipts", label)
+    conservation_verified_count = _req_nonneg_int(raw, "conservation_verified_count", label)
+    if conservation_verified_count > unique_receipts:
+        raise ValueError(f"{label}.conservation_verified_count exceeds unique_receipts")
+    attribution_runs_scanned = _req_nonneg_int(raw, "attribution_runs_scanned", label)
+    if attribution_runs_scanned < 1:
+        raise ValueError(f"{label}.attribution_runs_scanned must be >= 1")
+    attribution_raw_logs_verified_runs = _req_nonneg_int(
+        raw, "attribution_raw_logs_verified_runs", label
+    )
+    if attribution_raw_logs_verified_runs > attribution_runs_scanned:
+        raise ValueError(
+            f"{label}.attribution_raw_logs_verified_runs exceeds attribution_runs_scanned"
+        )
+    total_reth_burned_wei = _req_uint_str(raw, "total_reth_burned_wei", label)
+    total_eth_redeemed_wei = _req_uint_str(raw, "total_eth_redeemed_wei", label)
+    requests_used = _req_nonneg_int(raw, "requests_used", label)
+    rpc_cost_usd_micros = _req_nonneg_int(raw, "rpc_cost_usd_micros", label)
+    return {
+        "runs_completed": runs_completed,
+        "target_runs": target_runs,
+        "completion_bps": completion_bps,
+        "campaign_complete": campaign_complete,
+        "from_block": from_block,
+        "to_block": to_block,
+        "blocks_span": blocks_span,
+        "zero_gap_verified": zero_gap_verified,
+        "unique_receipts": unique_receipts,
+        "conservation_verified_count": conservation_verified_count,
+        "attribution_runs_scanned": attribution_runs_scanned,
+        "attribution_raw_logs_verified_runs": attribution_raw_logs_verified_runs,
+        "total_reth_burned_wei": total_reth_burned_wei,
+        "total_eth_redeemed_wei": total_eth_redeemed_wei,
+        "requests_used": requests_used,
+        "rpc_cost_usd_micros": rpc_cost_usd_micros,
+    }
+
+
+def _build_closeout_empirical_regime(
+    raw: Any,
+    *,
+    unique_receipts: int,
+    label: str,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _CLOSEOUT_REGIME_KEYS:
+        raise ValueError(f"{label} must carry exact empirical_regime_validation keys")
+    unknown_base_fee_count = _req_nonneg_int(raw, "unknown_base_fee_count", label)
+    if unknown_base_fee_count > unique_receipts:
+        raise ValueError(f"{label}.unknown_base_fee_count exceeds unique_receipts")
+
+    raw_buckets = raw.get("true_base_fee_buckets")
+    if not isinstance(raw_buckets, dict) or set(raw_buckets) != _ATTRIBUTION_BASE_FEE_BUCKET_SET:
+        raise ValueError(f"{label}.true_base_fee_buckets must carry exact 5 base-fee buckets")
+    true_base_fee_buckets: dict[str, dict[str, Any]] = {}
+    bucket_receipts_sum = 0
+    for key in _ATTRIBUTION_BASE_FEE_BUCKETS:
+        b_label = f"{label}.true_base_fee_buckets.{key}"
+        entry = raw_buckets[key]
+        if not isinstance(entry, dict) or set(entry) != _CLOSEOUT_REGIME_BUCKET_KEYS:
+            raise ValueError(f"{b_label} must carry exact bucket keys")
+        tot = _req_nonneg_int(entry, "total_receipts", b_label)
+        inv = _req_nonneg_int(entry, "inventory_only_count", b_label)
+        direc = _req_nonneg_int(entry, "direct_eth_reth_count", b_label)
+        wst = _req_nonneg_int(entry, "wsteth_two_hop_count", b_label)
+        if inv + direc + wst > tot:
+            raise ValueError(f"{b_label} route class counts exceed total_receipts")
+        inv_bps = _opt_bps_int(entry, "inventory_only_share_bps", b_label)
+        dir_bps = _opt_bps_int(entry, "direct_eth_reth_share_bps", b_label)
+        wst_bps = _opt_bps_int(entry, "wsteth_two_hop_share_bps", b_label)
+        if (
+            inv_bps != _closeout_share_bps_or_none(inv, tot)
+            or dir_bps != _closeout_share_bps_or_none(direc, tot)
+            or wst_bps != _closeout_share_bps_or_none(wst, tot)
+        ):
+            raise ValueError(f"{b_label} share_bps conflicts with bucket counts")
+        burned_wei = _req_uint_str(entry, "total_reth_burned_wei", b_label)
+        bucket_receipts_sum += tot
+        true_base_fee_buckets[key] = {
+            "total_receipts": tot,
+            "inventory_only_count": inv,
+            "inventory_only_share_bps": inv_bps,
+            "direct_eth_reth_count": direc,
+            "direct_eth_reth_share_bps": dir_bps,
+            "wsteth_two_hop_count": wst,
+            "wsteth_two_hop_share_bps": wst_bps,
+            "total_reth_burned_wei": burned_wei,
+        }
+    if bucket_receipts_sum != unique_receipts - unknown_base_fee_count:
+        raise ValueError(
+            f"{label}.true_base_fee_buckets total disagrees with "
+            "unique_receipts - unknown_base_fee_count"
+        )
+
+    low_b = true_base_fee_buckets["lt_0_1_gwei"]
+    mid_b = true_base_fee_buckets["0_3_to_0_6_gwei"]
+    high_b = true_base_fee_buckets["0_6_to_1_5_gwei"]
+    gte_1_5_b = true_base_fee_buckets["gte_1_5_gwei"]
+
+    low_share = _opt_bps_int(raw, "low_base_fee_inventory_share_bps", label)
+    mid_share = _opt_bps_int(raw, "mid_base_fee_inventory_share_bps", label)
+    high_share = _opt_bps_int(raw, "high_base_fee_inventory_share_bps", label)
+    if (
+        low_share != low_b["inventory_only_share_bps"]
+        or mid_share != mid_b["inventory_only_share_bps"]
+        or high_share != high_b["inventory_only_share_bps"]
+    ):
+        raise ValueError(f"{label} inventory share bps summary conflicts with bucket shares")
+
+    low_tot = low_b["total_receipts"]
+    low_inv = low_b["inventory_only_count"]
+    elev_tot = mid_b["total_receipts"] + high_b["total_receipts"] + gte_1_5_b["total_receipts"]
+    elev_inv = (
+        mid_b["inventory_only_count"]
+        + high_b["inventory_only_count"]
+        + gte_1_5_b["inventory_only_count"]
+    )
+    elev_share = _opt_bps_int(raw, "elevated_base_fee_inventory_share_bps", label)
+    if elev_share != _closeout_share_bps_or_none(elev_inv, elev_tot):
+        raise ValueError(f"{label}.elevated_base_fee_inventory_share_bps conflicts with buckets")
+
+    expected_rises = (
+        None if low_tot == 0 or elev_tot == 0 else (elev_inv * low_tot > low_inv * elev_tot)
+    )
+    inv_rises = _opt_bool(raw, "inventory_share_rises_with_base_fee")
+    if inv_rises is not expected_rises:
+        raise ValueError(f"{label}.inventory_share_rises_with_base_fee conflicts with buckets")
+
+    above_0_6_tot = _req_nonneg_int(raw, "above_0_6_gwei_total_receipts", label)
+    high_wst = _req_nonneg_int(raw, "high_base_fee_wsteth_receipts", label)
+    if (
+        above_0_6_tot != high_b["total_receipts"] + gte_1_5_b["total_receipts"]
+        or high_wst != high_b["wsteth_two_hop_count"] + gte_1_5_b["wsteth_two_hop_count"]
+    ):
+        raise ValueError(f"{label} above_0_6_gwei counts conflict with buckets")
+    expected_elim = None if above_0_6_tot == 0 else (high_wst == 0)
+    wsteth_elim = _opt_bool(raw, "wsteth_eliminated_above_0_6_gwei")
+    if wsteth_elim is not expected_elim:
+        raise ValueError(f"{label}.wsteth_eliminated_above_0_6_gwei conflicts with buckets")
+
+    raw_bidding = raw.get("bidding_channels")
+    if not isinstance(raw_bidding, dict) or set(raw_bidding) != _CLOSEOUT_CORE_ROUTE_CLASS_SET:
+        raise ValueError(f"{label}.bidding_channels must carry exact 3 core route classes")
+    bidding_channels: dict[str, dict[str, Any]] = {}
+    for rc in _CLOSEOUT_CORE_ROUTE_CLASSES:
+        ch_label = f"{label}.bidding_channels.{rc}"
+        ch = raw_bidding[rc]
+        if not isinstance(ch, dict) or set(ch) != _CLOSEOUT_BIDDING_KEYS:
+            raise ValueError(f"{ch_label} must carry exact bidding channel keys")
+        known = _req_nonneg_int(ch, "known_priority_fee_count", ch_label)
+        unknown = _req_nonneg_int(ch, "unknown_priority_fee_count", ch_label)
+        zero = _req_nonneg_int(ch, "zero_priority_fee_count", ch_label)
+        pos = _req_nonneg_int(ch, "positive_priority_fee_count", ch_label)
+        if zero + pos != known:
+            raise ValueError(f"{ch_label} zero + positive conflicts with known_priority_fee_count")
+        zero_bps = _opt_bps_int(ch, "zero_priority_share_bps", ch_label)
+        if zero_bps != _closeout_share_bps_or_none(zero, known):
+            raise ValueError(f"{ch_label}.zero_priority_share_bps conflicts with counts")
+        tip_sum = _req_uint_str(ch, "priority_fee_paid_sum_wei", ch_label)
+        med = _opt_int(ch, "median_priority_fee_wei", nonneg=True)
+        if known == 0 and med is not None:
+            raise ValueError(f"{ch_label}.median_priority_fee_wei must be null when known=0")
+        if known > 0 and med is None:
+            raise ValueError(f"{ch_label}.median_priority_fee_wei must be non-null when known>0")
+        bidding_channels[rc] = {
+            "known_priority_fee_count": known,
+            "unknown_priority_fee_count": unknown,
+            "zero_priority_fee_count": zero,
+            "positive_priority_fee_count": pos,
+            "zero_priority_share_bps": zero_bps,
+            "priority_fee_paid_sum_wei": tip_sum,
+            "median_priority_fee_wei": med,
+        }
+
+    inv_zero_bps = _opt_bps_int(raw, "inventory_zero_priority_share_bps", label)
+    dir_zero_bps = _opt_bps_int(raw, "direct_zero_priority_share_bps", label)
+    wst_zero_bps = _opt_bps_int(raw, "wsteth_zero_priority_share_bps", label)
+    if (
+        inv_zero_bps != bidding_channels["inventory_only"]["zero_priority_share_bps"]
+        or dir_zero_bps != bidding_channels["direct_eth_reth"]["zero_priority_share_bps"]
+        or wst_zero_bps != bidding_channels["wsteth_two_hop"]["zero_priority_share_bps"]
+    ):
+        raise ValueError(
+            f"{label} zero_priority_share_bps summaries conflict with bidding_channels"
+        )
+
+    whale_tot = _req_nonneg_int(raw, "burn_size_whale_total_receipts", label)
+    whale_dir = _req_nonneg_int(raw, "burn_size_whale_direct_receipts", label)
+    if whale_dir > whale_tot or whale_tot > unique_receipts:
+        raise ValueError(f"{label} burn_size_whale counts out of bounds")
+    whale_bps = _opt_bps_int(raw, "burn_size_direct_whale_share_bps", label)
+    if whale_bps != _closeout_share_bps_or_none(whale_dir, whale_tot):
+        raise ValueError(f"{label}.burn_size_direct_whale_share_bps conflicts with whale counts")
+
+    wsteth_wei_str = _req_uint_str(raw, "wsteth_reth_burned_wei", label)
+    direct_wei_str = _req_uint_str(raw, "direct_reth_burned_wei", label)
+    wst_wei = int(wsteth_wei_str, 10)
+    dir_wei = int(direct_wei_str, 10)
+    ratio = _parse_opt_int_speedup_ratio(
+        raw.get("wsteth_vs_direct_volume_ratio"), f"{label}.wsteth_vs_direct_volume_ratio"
+    )
+    if dir_wei == 0:
+        if ratio is not None:
+            raise ValueError(
+                f"{label}.wsteth_vs_direct_volume_ratio must be null when direct_reth_burned_wei=0"
+            )
+    else:
+        if ratio is None:
+            raise ValueError(
+                f"{label}.wsteth_vs_direct_volume_ratio must be non-null when "
+                "direct_reth_burned_wei>0"
+            )
+        num = ratio["numerator"]
+        den = ratio["denominator"]
+        expected_frac = Fraction(wst_wei, dir_wei)
+        if (
+            math.gcd(num, den) != 1
+            or num != expected_frac.numerator
+            or den != expected_frac.denominator
+        ):
+            raise ValueError(
+                f"{label}.wsteth_vs_direct_volume_ratio disagrees with burned wei ratio"
+            )
+
+    return {
+        "unknown_base_fee_count": unknown_base_fee_count,
+        "low_base_fee_inventory_share_bps": low_share,
+        "mid_base_fee_inventory_share_bps": mid_share,
+        "high_base_fee_inventory_share_bps": high_share,
+        "elevated_base_fee_inventory_share_bps": elev_share,
+        "high_base_fee_wsteth_receipts": high_wst,
+        "above_0_6_gwei_total_receipts": above_0_6_tot,
+        "inventory_share_rises_with_base_fee": inv_rises,
+        "wsteth_eliminated_above_0_6_gwei": wsteth_elim,
+        "inventory_zero_priority_share_bps": inv_zero_bps,
+        "direct_zero_priority_share_bps": dir_zero_bps,
+        "wsteth_zero_priority_share_bps": wst_zero_bps,
+        "burn_size_direct_whale_share_bps": whale_bps,
+        "burn_size_whale_total_receipts": whale_tot,
+        "burn_size_whale_direct_receipts": whale_dir,
+        "wsteth_reth_burned_wei": wsteth_wei_str,
+        "direct_reth_burned_wei": direct_wei_str,
+        "wsteth_vs_direct_volume_ratio": ratio,
+        "true_base_fee_buckets": true_base_fee_buckets,
+        "bidding_channels": bidding_channels,
+    }
+
+
+def _build_closeout_gas_quantiles(raw: Any, label: str) -> dict[str, int | None]:
+    if not isinstance(raw, dict) or set(raw) != _CLOSEOUT_GAS_QUANTILE_KEYS:
+        raise ValueError(f"{label} must carry exact gas quantile keys")
+    n = _req_nonneg_int(raw, "n", label)
+    if n == 0:
+        for q_key in _ATTRIBUTION_GAS_QUANTILE_KEYS:
+            if raw[q_key] is not None:
+                raise ValueError(f"{label}.{q_key} must be null when n=0")
+        return {"n": 0, "min": None, "p25": None, "median": None, "p75": None, "max": None}
+    g_min = _req_nonneg_int(raw, "min", label)
+    g_p25 = _req_nonneg_int(raw, "p25", label)
+    g_med = _req_nonneg_int(raw, "median", label)
+    g_p75 = _req_nonneg_int(raw, "p75", label)
+    g_max = _req_nonneg_int(raw, "max", label)
+    if not (g_min <= g_p25 <= g_med <= g_p75 <= g_max):
+        raise ValueError(f"{label} gas quantiles must be monotonic non-decreasing")
+    return {
+        "n": n,
+        "min": g_min,
+        "p25": g_p25,
+        "median": g_med,
+        "p75": g_p75,
+        "max": g_max,
+    }
+
+
+def _build_closeout_pbs_rust_consensus(raw: Any, label: str) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {
+        "enabled",
+        "scenarios_verified",
+        "all_sha256_matched",
+        "median_rust_arbiter_us",
+    }:
+        raise ValueError(f"{label} must carry exact rust_dual_engine_consensus keys")
+    return {
+        "enabled": _req_bool(raw, "enabled", label),
+        "scenarios_verified": _req_nonneg_int(raw, "scenarios_verified", label),
+        "all_sha256_matched": _req_bool(raw, "all_sha256_matched", label),
+        "median_rust_arbiter_us": _opt_int(raw, "median_rust_arbiter_us", nonneg=True),
+    }
+
+
+def _build_closeout_pbs_lifecycle_calibration(raw: Any, label: str) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {
+        "enabled",
+        "model_sha256",
+        "fast_lag_blocks",
+        "slow_lag_blocks",
+        "revert_share_of_miss_bps",
+        "scenarios_calibrated",
+        "raw_vs_calibrated_winner_flips",
+    }:
+        raise ValueError(f"{label} must carry exact lifecycle_calibration keys")
+    enabled = _req_bool(raw, "enabled", label)
+    raw_sha = raw.get("model_sha256")
+    model_sha256 = None if raw_sha is None else _req_sha256(raw, "model_sha256", label)
+    if enabled and model_sha256 is None:
+        raise ValueError(f"{label}.model_sha256 required when enabled=true")
+    fast_lag = _opt_int(raw, "fast_lag_blocks", nonneg=True)
+    if fast_lag is not None and fast_lag < 1:
+        raise ValueError(f"{label}.fast_lag_blocks must be >= 1")
+    slow_lag = _opt_int(raw, "slow_lag_blocks", nonneg=True)
+    if slow_lag is not None and slow_lag < 1:
+        raise ValueError(f"{label}.slow_lag_blocks must be >= 1")
+    revert_share_bps = _opt_bps_int(raw, "revert_share_of_miss_bps", label)
+    scenarios_calibrated = _opt_int(raw, "scenarios_calibrated", nonneg=True)
+    winner_flips = _opt_int(raw, "raw_vs_calibrated_winner_flips", nonneg=True)
+    return {
+        "enabled": enabled,
+        "model_sha256": model_sha256,
+        "fast_lag_blocks": fast_lag,
+        "slow_lag_blocks": slow_lag,
+        "revert_share_of_miss_bps": revert_share_bps,
+        "scenarios_calibrated": scenarios_calibrated,
+        "raw_vs_calibrated_winner_flips": winner_flips,
+    }
+
+
+def _build_closeout_pbs_summary(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _CLOSEOUT_PBS_SUMMARY_KEYS:
+        raise ValueError(f"{label} must carry exact pbs_drill_summary keys")
+    if raw.get("schema") != _PBS_DRILL_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_PBS_DRILL_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    hardfork = _validate_clean_key(raw.get("hardfork"), f"{label}.hardfork")
+    fork_block_number = _req_nonneg_int(raw, "fork_block_number", label)
+    fork_block_hash = raw.get("fork_block_hash")
+    if type(fork_block_hash) is not str or _HASH32_RE.fullmatch(fork_block_hash) is None:
+        raise ValueError(f"{label}.fork_block_hash must be a 32-byte 0x-hex hash")
+    probe_size_reth_wei = _req_uint_str(raw, "probe_size_reth_wei", label)
+    all_scenarios_passed = _req_bool(raw, "all_scenarios_passed", label)
+    all_invariants_passed = _req_bool(raw, "all_invariants_passed", label)
+    self_bid_collisions_admitted = _req_nonneg_int(raw, "self_bid_collisions_admitted", label)
+    self_bid_collisions_prevented = _req_nonneg_int(raw, "self_bid_collisions_prevented", label)
+    dynamic_regime_switching_verified = _req_bool(raw, "dynamic_regime_switching_verified", label)
+    both_executed = _req_bool(raw, "both_atomic_paths_executed_onchain", label)
+    both_natural = _opt_bool(raw, "both_atomic_paths_selected_naturally")
+
+    raw_exec_gas = raw.get("executed_atomic_gas_used")
+    if not isinstance(raw_exec_gas, dict) or set(raw_exec_gas) != _CLOSEOUT_ATOMIC_MODE_SET:
+        raise ValueError(f"{label}.executed_atomic_gas_used must carry exact atomic modes")
+    executed_atomic_gas_used: dict[str, int | None] = {}
+    for mode in _CLOSEOUT_ATOMIC_MODES:
+        gas_val = _opt_int(raw_exec_gas, mode, nonneg=True)
+        if gas_val is not None and gas_val < 1:
+            raise ValueError(f"{label}.executed_atomic_gas_used.{mode} must be >= 1")
+        executed_atomic_gas_used[mode] = gas_val
+    expected_both = all(executed_atomic_gas_used[m] is not None for m in _CLOSEOUT_ATOMIC_MODES)
+    if both_executed is not expected_both:
+        raise ValueError(
+            f"{label}.both_atomic_paths_executed_onchain conflicts with executed_atomic_gas_used"
+        )
+    rust_consensus = _build_closeout_pbs_rust_consensus(
+        raw.get("rust_dual_engine_consensus"), f"{label}.rust_dual_engine_consensus"
+    )
+    lifecycle_calibration = _build_closeout_pbs_lifecycle_calibration(
+        raw.get("lifecycle_calibration"), f"{label}.lifecycle_calibration"
+    )
+    return {
+        "schema": _PBS_DRILL_SCHEMA,
+        "report_sha256": report_sha256,
+        "hardfork": hardfork,
+        "fork_block_number": fork_block_number,
+        "fork_block_hash": fork_block_hash,
+        "probe_size_reth_wei": probe_size_reth_wei,
+        "all_scenarios_passed": all_scenarios_passed,
+        "all_invariants_passed": all_invariants_passed,
+        "self_bid_collisions_admitted": self_bid_collisions_admitted,
+        "self_bid_collisions_prevented": self_bid_collisions_prevented,
+        "dynamic_regime_switching_verified": dynamic_regime_switching_verified,
+        "both_atomic_paths_executed_onchain": both_executed,
+        "both_atomic_paths_selected_naturally": both_natural,
+        "executed_atomic_gas_used": executed_atomic_gas_used,
+        "rust_dual_engine_consensus": rust_consensus,
+        "lifecycle_calibration": lifecycle_calibration,
+    }
+
+
+def _build_closeout_gas_comparison(
+    raw: Any,
+    *,
+    mode: str,
+    expected_gas: int,
+    mainnet_quantiles: dict[str, int | None],
+    label: str,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _CLOSEOUT_GAS_COMPARISON_KEYS:
+        raise ValueError(f"{label} must carry exact gas comparison keys")
+    expected_rc = _CLOSEOUT_ATOMIC_MODE_TO_MAINNET_CLASS[mode]
+    if raw.get("executor_mode") != mode or raw.get("mainnet_route_class") != expected_rc:
+        raise ValueError(f"{label} executor_mode / mainnet_route_class mismatch")
+    executed_gas = _req_nonneg_int(raw, "executed_gas_used", label)
+    if executed_gas != expected_gas:
+        raise ValueError(f"{label}.executed_gas_used conflicts with pbs_drill_summary")
+    raw_scenarios = raw.get("executed_scenarios")
+    if not isinstance(raw_scenarios, list):
+        raise ValueError(f"{label}.executed_scenarios must be a list")
+    executed_scenarios = [
+        _validate_clean_key(item, f"{label}.executed_scenarios[{idx}]")
+        for idx, item in enumerate(raw_scenarios)
+    ]
+
+    sample_count = mainnet_quantiles["n"]
+    if type(sample_count) is not int:
+        raise ValueError(f"{label} invalid mainnet_quantiles.n")
+    mainnet_min = mainnet_quantiles["min"]
+    mainnet_p25 = mainnet_quantiles["p25"]
+    mainnet_median = mainnet_quantiles["median"]
+
+    if sample_count == 0 or mainnet_min is None or mainnet_p25 is None or mainnet_median is None:
+        expected: dict[str, Any] = {
+            "executor_mode": mode,
+            "mainnet_route_class": expected_rc,
+            "executed_gas_used": executed_gas,
+            "executed_scenarios": executed_scenarios,
+            "mainnet_sample_count": sample_count,
+            "mainnet_min_gas": None,
+            "mainnet_p25_gas": None,
+            "mainnet_median_gas": None,
+            "delta_vs_median_gas": None,
+            "savings_vs_median_bps": None,
+            "delta_vs_p25_gas": None,
+            "savings_vs_p25_bps": None,
+            "delta_vs_min_gas": None,
+            "savings_vs_min_bps": None,
+            "beats_mainnet_min": None,
+        }
+    else:
+        expected = {
+            "executor_mode": mode,
+            "mainnet_route_class": expected_rc,
+            "executed_gas_used": executed_gas,
+            "executed_scenarios": executed_scenarios,
+            "mainnet_sample_count": sample_count,
+            "mainnet_min_gas": mainnet_min,
+            "mainnet_p25_gas": mainnet_p25,
+            "mainnet_median_gas": mainnet_median,
+            "delta_vs_median_gas": executed_gas - mainnet_median,
+            "savings_vs_median_bps": (
+                None if mainnet_median <= 0 else _closeout_savings_bps(mainnet_median, executed_gas)
+            ),
+            "delta_vs_p25_gas": executed_gas - mainnet_p25,
+            "savings_vs_p25_bps": (
+                None if mainnet_p25 <= 0 else _closeout_savings_bps(mainnet_p25, executed_gas)
+            ),
+            "delta_vs_min_gas": executed_gas - mainnet_min,
+            "savings_vs_min_bps": (
+                None if mainnet_min <= 0 else _closeout_savings_bps(mainnet_min, executed_gas)
+            ),
+            "beats_mainnet_min": executed_gas < mainnet_min,
+        }
+
+    for key, exp_val in expected.items():
+        actual = raw[key]
+        if type(actual) is not type(exp_val) or actual != exp_val:
+            raise ValueError(f"{label}.{key} conflicts with canonical gas comparison")
+    return expected
+
+
+def _build_closeout_executor_gas_benchmarks(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _CLOSEOUT_GAS_BENCHMARKS_KEYS:
+        raise ValueError(f"{label} must carry exact executor_gas_benchmarks keys")
+    raw_mainnet = raw.get("mainnet_gas_used_by_route_class")
+    if not isinstance(raw_mainnet, dict) or set(raw_mainnet) != _CLOSEOUT_CORE_ROUTE_CLASS_SET:
+        raise ValueError(
+            f"{label}.mainnet_gas_used_by_route_class must carry exact 3 core route classes"
+        )
+    mainnet_gas: dict[str, dict[str, int | None]] = {
+        rc: _build_closeout_gas_quantiles(
+            raw_mainnet[rc], f"{label}.mainnet_gas_used_by_route_class.{rc}"
+        )
+        for rc in _CLOSEOUT_CORE_ROUTE_CLASSES
+    }
+    raw_pbs = raw.get("pbs_drill_summary")
+    raw_vs = raw.get("osaka_anvil_vs_mainnet")
+    if raw_pbs is None:
+        if raw_vs is not None:
+            raise ValueError(
+                f"{label}.osaka_anvil_vs_mainnet must be null when pbs_drill_summary is null"
+            )
+        return {
+            "mainnet_gas_used_by_route_class": mainnet_gas,
+            "pbs_drill_summary": None,
+            "osaka_anvil_vs_mainnet": None,
+        }
+    pbs_summary = _build_closeout_pbs_summary(raw_pbs, f"{label}.pbs_drill_summary")
+    if not isinstance(raw_vs, dict) or set(raw_vs) != _CLOSEOUT_ATOMIC_MODE_SET:
+        raise ValueError(f"{label}.osaka_anvil_vs_mainnet must carry exact atomic modes")
+    exec_gas_map = pbs_summary["executed_atomic_gas_used"]
+    osaka_vs_mainnet: dict[str, dict[str, Any] | None] = {}
+    for mode in _CLOSEOUT_ATOMIC_MODES:
+        exec_gas = exec_gas_map[mode]
+        entry = raw_vs[mode]
+        if exec_gas is None:
+            if entry is not None:
+                raise ValueError(
+                    f"{label}.osaka_anvil_vs_mainnet.{mode} must be null when executed gas is null"
+                )
+            osaka_vs_mainnet[mode] = None
+        else:
+            mainnet_rc = _CLOSEOUT_ATOMIC_MODE_TO_MAINNET_CLASS[mode]
+            osaka_vs_mainnet[mode] = _build_closeout_gas_comparison(
+                entry,
+                mode=mode,
+                expected_gas=exec_gas,
+                mainnet_quantiles=mainnet_gas[mainnet_rc],
+                label=f"{label}.osaka_anvil_vs_mainnet.{mode}",
+            )
+    return {
+        "mainnet_gas_used_by_route_class": mainnet_gas,
+        "pbs_drill_summary": pbs_summary,
+        "osaka_anvil_vs_mainnet": osaka_vs_mainnet,
+    }
+
+
+def _build_reth_campaign_closeout(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_campaign_closeout`` fail-closed."""
+    label = "reth_campaign_closeout"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if any(
+            raw.get(field) is not None
+            for field in (
+                "schema",
+                "report_sha256",
+                "chain_id",
+                "requests_used",
+                "campaign_progress",
+                "empirical_regime_validation",
+                "executor_gas_benchmarks",
+                "safety_and_gate_status",
+            )
+        ):
+            raise ValueError("conflicting reth_campaign_closeout availability")
+        return _empty_reth_campaign_closeout()
+
+    if raw.get("schema") != _CAMPAIGN_CLOSEOUT_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_CAMPAIGN_CLOSEOUT_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    chain_id = _req_nonneg_int(raw, "chain_id", label)
+    if chain_id != 1:
+        raise ValueError(f"{label}.chain_id must be 1")
+    requests_used = _req_nonneg_int(raw, "requests_used", label)
+    if requests_used != 0:
+        raise ValueError(f"{label}.requests_used must be 0")
+
+    safety_and_gate_status = _build_closeout_safety(
+        raw.get("safety_and_gate_status"), f"{label}.safety_and_gate_status"
+    )
+    campaign_progress = _build_closeout_progress(
+        raw.get("campaign_progress"), f"{label}.campaign_progress"
+    )
+    empirical_regime_validation = _build_closeout_empirical_regime(
+        raw.get("empirical_regime_validation"),
+        unique_receipts=campaign_progress["unique_receipts"],
+        label=f"{label}.empirical_regime_validation",
+    )
+    executor_gas_benchmarks = _build_closeout_executor_gas_benchmarks(
+        raw.get("executor_gas_benchmarks"), f"{label}.executor_gas_benchmarks"
+    )
+
+    return {
+        "available": True,
+        "schema": _CAMPAIGN_CLOSEOUT_SCHEMA,
+        "report_sha256": report_sha256,
+        "chain_id": 1,
+        "requests_used": 0,
+        "campaign_progress": campaign_progress,
+        "empirical_regime_validation": empirical_regime_validation,
+        "executor_gas_benchmarks": executor_gas_benchmarks,
+        "safety_and_gate_status": safety_and_gate_status,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -2172,6 +3093,7 @@ def _validate_manifest_reth_digests(
         ("reth_route_arbiter_sha256", "reth_route_arbiter"),
         ("opportunity_lifecycle_sha256", "opportunity_lifecycle"),
         ("reth_campaign_attribution_sha256", "reth_campaign_attribution"),
+        ("reth_campaign_closeout_sha256", "reth_campaign_closeout"),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:

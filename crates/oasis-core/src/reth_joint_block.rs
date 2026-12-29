@@ -23,24 +23,29 @@
 //!   `execution_eligible = false`, `release_permitted = false`, `promotion_evaluated = false`,
 //!   and `counts_toward_direct_5bps_gate = false`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::cl_depth::{ClDepthError, ClDepthPoolInput, quote_pool_exact_out_eth_for_reth};
 use crate::reth_arbiter::{
-    AntiSelfBidAuditResult, BPS_DENOM, BPS_DENOM_U64, CrossoverResult, DEFAULT_DIRECT_EKUBO_GAS,
-    DEFAULT_DIRECT_UNIV4_GAS, DEFAULT_LIGHT_INVENTORY_GAS, DEFAULT_MAX_BRIBE_SHARE_BPS,
-    DEFAULT_MIN_NET_PROFIT_WEI, DEFAULT_WSTETH_TWO_HOP_GAS, EvaluatedRouteCandidate,
-    MAX_STRESS_BASE_FEES, PairCrossoverEntry, RETH_ARBITER_COMPACT_SCHEMA,
-    RethArbiterCandidateInput, RethArbiterError, RethArbiterRequest, RethBurnArbitrationDecision,
-    RethBurnRouteCandidate, SignedU512, StrictU256, evaluate_reth_arbiter,
-    evaluate_reth_arbiter_wire_json,
+    BPS_DENOM, BPS_DENOM_U64, CrossoverResult, DEFAULT_DIRECT_EKUBO_GAS, DEFAULT_DIRECT_UNIV4_GAS,
+    DEFAULT_LIGHT_INVENTORY_GAS, DEFAULT_MAX_BRIBE_SHARE_BPS, DEFAULT_MIN_NET_PROFIT_WEI,
+    DEFAULT_WSTETH_TWO_HOP_GAS, ExactRational, MAX_STRESS_BASE_FEES, PathTier,
+    RETH_ARBITER_DECISION_SCHEMA, RethArbiterError, RethBurnArbitrationDecision,
+    RethBurnRouteCandidate, RouteFamily, SignedU512, StrictU256, WAD_U256,
+    arbitrate_reth_burn_routes, checked_mul_u512_u64, compute_base_fee_crossover_wei,
+    div_rem_u512_by_u64,
 };
-use crate::u256_math::{U256, U512, mul_div_up};
+use crate::u256_math::{U256, U512, mul_div_down, mul_div_up, mul_u256_to_u512};
 use crate::wsteth_two_hop::{
-    WstethTwoHopError, WstethTwoHopRequest, WstethTwoHopResponse, evaluate_wsteth_two_hop,
+    CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS, EKUBO_ETH_WSTETH_FEE_U64, EKUBO_ETH_WSTETH_VENUE,
+    SignedU256, UNIV4_WSTETH_RETH_PRIMARY_VENUE, UNIV4_WSTETH_RETH_SECONDARY_VENUE,
+    WstethTwoHopError, WstethTwoHopPoolQuote, WstethTwoHopRequest, WstethTwoHopResponse,
+    evaluate_wsteth_two_hop,
 };
 
 pub const RETH_JOINT_BLOCK_SCHEMA: &str = "oasis.rust-reth-joint-block.v1";
@@ -78,7 +83,6 @@ const DEC_DIGITS_LUT: &[u8; 200] = b"\
     4041424344454647484950515253545556575859\
     6061626364656667686970717273747576777879\
     8081828384858687888990919293949596979899";
-const E19_U64: u64 = 10_000_000_000_000_000_000;
 const E19_U128: u128 = 10_000_000_000_000_000_000;
 
 #[inline(always)]
@@ -200,70 +204,6 @@ fn serialize_opt_u256_fast<S: Serializer>(
     match val {
         Some(v) => serialize_u256_fast(v, serializer),
         None => serializer.serialize_none(),
-    }
-}
-
-fn serialize_u512_fast<S: Serializer>(val: &U512, serializer: S) -> Result<S::Ok, S::Error> {
-    let mut buf = [0u8; 160];
-    let idx = format_u512_into(*val, &mut buf);
-    let s = std::str::from_utf8(&buf[idx..]).expect("ASCII decimal digits");
-    serializer.serialize_str(s)
-}
-
-fn serialize_opt_u512_fast<S: Serializer>(
-    val: &Option<U512>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    match val {
-        Some(v) => serialize_u512_fast(v, serializer),
-        None => serializer.serialize_none(),
-    }
-}
-
-fn serialize_i128_str<S: Serializer>(val: &i128, serializer: S) -> Result<S::Ok, S::Error> {
-    let mut buf = [0u8; 44];
-    let mut idx = buf.len();
-    let mag = val.unsigned_abs();
-    if mag < E19_U128 {
-        idx = write_u64_unpadded(mag as u64, &mut buf, idx);
-    } else {
-        let q = mag / E19_U128;
-        let r = (mag % E19_U128) as u64;
-        idx = write_u64_padded19(r, &mut buf, idx);
-        if q < E19_U128 {
-            idx = write_u64_unpadded(q as u64, &mut buf, idx);
-        } else {
-            let q2 = (q / E19_U128) as u64;
-            let r2 = (q % E19_U128) as u64;
-            idx = write_u64_padded19(r2, &mut buf, idx);
-            idx = write_u64_unpadded(q2, &mut buf, idx);
-        }
-    }
-    if *val < 0 {
-        idx -= 1;
-        buf[idx] = b'-';
-    }
-    let s = std::str::from_utf8(&buf[idx..]).expect("ASCII decimal digits");
-    serializer.serialize_str(s)
-}
-
-#[derive(Clone, Copy)]
-struct U64AsDecStr(u64);
-
-impl Serialize for U64AsDecStr {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut buf = [0u8; 24];
-        let len = buf.len();
-        let idx = if self.0 < E19_U64 {
-            write_u64_unpadded(self.0, &mut buf, len)
-        } else {
-            let q = self.0 / E19_U64;
-            let r = self.0 % E19_U64;
-            let next = write_u64_padded19(r, &mut buf, len);
-            write_u64_unpadded(q, &mut buf, next)
-        };
-        let s = std::str::from_utf8(&buf[idx..]).expect("ASCII digits");
-        serializer.serialize_str(s)
     }
 }
 
@@ -648,13 +588,13 @@ pub struct RethJointBlockResponse {
 
 // --------------------------------------------------------------------------- core evaluator
 
-fn lifecycle_pool_key_for_input(cand: &RethArbiterCandidateInput) -> &str {
-    match cand.route_family.as_str() {
-        "direct_single" if cand.pool_ids.len() == 1 => cand.pool_ids[0].as_str(),
-        "wsteth_two_hop" if !cand.pool_ids.is_empty() => {
+fn lifecycle_pool_key_for_candidate(cand: &RethBurnRouteCandidate) -> &str {
+    match cand.route_family {
+        RouteFamily::DirectSingle if cand.pool_ids.len() == 1 => cand.pool_ids[0].as_str(),
+        RouteFamily::WstethTwoHop if !cand.pool_ids.is_empty() => {
             cand.pool_ids.last().map_or("", String::as_str)
         }
-        "light_inventory" => "light_inventory",
+        RouteFamily::LightInventory => "light_inventory",
         _ => cand
             .pool_ids
             .last()
@@ -676,17 +616,24 @@ struct PreparedJointBlock {
     include_crossovers: bool,
     direct_quotes: Vec<DirectPoolQuote>,
     wsteth_resp: WstethTwoHopResponse,
-    arbiter_req: RethArbiterRequest,
+    candidates: Vec<RethBurnRouteCandidate>,
+    stress_base_fees_wei: Vec<StrictU256>,
     lifecycle_adjusted_pool_ids: Vec<String>,
 }
 
 fn prepare_reth_joint_block(
     mut req: RethJointBlockRequest,
     wsteth_compact_wire: bool,
-    arbiter_compact_wire: bool,
 ) -> Result<PreparedJointBlock, RethJointBlockError> {
     let norm_hash = validate_hash32(&req.block_hash, "block_hash")?;
     let clean_epoch = validate_nonempty_str(&req.collateral_epoch_id, "collateral_epoch_id")?;
+    if clean_epoch.chars().any(|c| (c as u32) < 32) {
+        return Err(RethJointBlockError::RethArbiter(
+            RethArbiterError::InvalidInput(
+                "collateral_epoch_id must not contain control characters".to_owned(),
+            ),
+        ));
+    }
 
     if req.probe_size_reth_wei.is_zero() || req.probe_size_reth_wei >= INT128_BOUND_U256 {
         return Err(RethJointBlockError::InvalidInput(
@@ -735,9 +682,8 @@ fn prepare_reth_joint_block(
     }
 
     // Stage 1: Evaluate all direct ETH/rETH pools via cl_depth::quote_pool_exact_out_eth_for_reth.
-    let mut direct_quotes = Vec::with_capacity(req.direct_pools.len());
-    let mut seen_pool_ids = HashSet::with_capacity(req.direct_pools.len());
-    let mut seen_venues = HashSet::with_capacity(req.direct_pools.len());
+    // MAX_DIRECT_POOLS == 32, so linear duplicate checks avoid 2 HashSet heap allocations + clones.
+    let mut direct_quotes: Vec<DirectPoolQuote> = Vec::with_capacity(req.direct_pools.len());
 
     for (idx, pool) in req.direct_pools.iter().enumerate() {
         let venue = validate_nonempty_str(&pool.venue, &format!("direct_pools[{idx}].venue"))?;
@@ -745,6 +691,13 @@ fn prepare_reth_joint_block(
             return Err(RethJointBlockError::InvalidInput(format!(
                 "direct_pools[{idx}].venue must not have leading/trailing whitespace"
             )));
+        }
+        if venue.chars().any(|c| (c as u32) < 32) {
+            return Err(RethJointBlockError::RethArbiter(
+                RethArbiterError::InvalidInput(format!(
+                    "direct_pools[{idx}].venue must not contain control characters"
+                )),
+            ));
         }
         let raw_pid = pool.pool_id.as_deref().ok_or_else(|| {
             RethJointBlockError::InvalidInput(format!(
@@ -754,12 +707,12 @@ fn prepare_reth_joint_block(
         let pool_id = validate_hash32(raw_pid, &format!("direct_pools[{idx}].pool_id"))?;
         validate_direct_pool_protocol(pool.protocol.as_deref(), idx)?;
 
-        if !seen_pool_ids.insert(pool_id.clone()) {
+        if direct_quotes.iter().any(|q| q.pool_id == pool_id) {
             return Err(RethJointBlockError::InvalidInput(format!(
                 "duplicate direct_pools pool_id {pool_id:?}"
             )));
         }
-        if !seen_venues.insert(venue.clone()) {
+        if direct_quotes.iter().any(|q| q.venue == venue) {
             return Err(RethJointBlockError::InvalidInput(format!(
                 "duplicate direct_pools venue {venue:?}"
             )));
@@ -866,9 +819,8 @@ fn prepare_reth_joint_block(
             ))
         })?;
 
-    // Stage 3: Assemble canonical RethBurnRouteCandidates identically to
-    // `scripts/run_reth_joint_arbiter_shadow.py::build_block_route_candidates`.
-    let mut candidate_inputs: Vec<RethArbiterCandidateInput> =
+    // Stage 3: Assemble validated RethBurnRouteCandidates directly (zero intermediate DTO clones).
+    let mut candidates: Vec<RethBurnRouteCandidate> =
         Vec::with_capacity(direct_quotes.len() + probe_sel.pool_quotes.len() + 1);
 
     for dq in &direct_quotes {
@@ -883,10 +835,13 @@ fn prepare_reth_joint_block(
         } else {
             DEFAULT_DIRECT_UNIV4_GAS
         };
-        candidate_inputs.push(RethArbiterCandidateInput {
-            route_id: format!("direct_single:{}", dq.venue),
-            route_family: "direct_single".to_owned(),
-            path_tier: "fast".to_owned(),
+        let mut route_id = String::with_capacity(14 + dq.venue.len());
+        route_id.push_str("direct_single:");
+        route_id.push_str(&dq.venue);
+        candidates.push(RethBurnRouteCandidate {
+            route_id,
+            route_family: RouteFamily::DirectSingle,
+            path_tier: PathTier::Fast,
             venue: dq.venue.clone(),
             pool_ids: vec![dq.pool_id.clone()],
             reth_burn_wei: req.probe_size_reth_wei,
@@ -898,6 +853,7 @@ fn prepare_reth_joint_block(
             win_prob_bps: BPS_DENOM,
             revert_prob_bps: 0,
             revert_gas_used: 0,
+            effective_revert_gas_used: 0,
             requires_inventory_reth_wei: U256::ZERO,
         });
     }
@@ -909,16 +865,23 @@ fn prepare_reth_joint_block(
         let Some(eth_in_wei) = row.eth_in_wei else {
             continue;
         };
+        if eth_in_wei.is_zero() {
+            return Err(RethJointBlockError::RethArbiter(
+                RethArbiterError::InvalidInput("eth_in_wei must be >= 1".to_owned()),
+            ));
+        }
         let leg1_pid = row.leg1_pool_id.to_owned();
         let leg2_pid = row.leg2_pool_id.to_owned();
         let prefix = leg2_pid.get(..10).ok_or_else(|| {
             RethJointBlockError::InvalidInput("leg2_pool_id shorter than 10 chars".to_owned())
         })?;
-        let route_id = format!("wsteth_two_hop:{prefix}");
-        candidate_inputs.push(RethArbiterCandidateInput {
+        let mut route_id = String::with_capacity(15 + prefix.len());
+        route_id.push_str("wsteth_two_hop:");
+        route_id.push_str(prefix);
+        candidates.push(RethBurnRouteCandidate {
             route_id: route_id.clone(),
-            route_family: "wsteth_two_hop".to_owned(),
-            path_tier: "slow".to_owned(),
+            route_family: RouteFamily::WstethTwoHop,
+            path_tier: PathTier::Slow,
             venue: route_id,
             pool_ids: vec![leg1_pid, leg2_pid],
             reth_burn_wei: req.probe_size_reth_wei,
@@ -930,12 +893,13 @@ fn prepare_reth_joint_block(
             win_prob_bps: BPS_DENOM,
             revert_prob_bps: 0,
             revert_gas_used: 0,
+            effective_revert_gas_used: 0,
             requires_inventory_reth_wei: U256::ZERO,
         });
     }
 
     if req.inventory_reth_wei >= req.probe_size_reth_wei
-        && let Some(best_dex_eth_in_wei) = candidate_inputs.iter().map(|c| c.eth_in_wei).min()
+        && let Some(best_dex_eth_in_wei) = candidates.iter().map(|c| c.eth_in_wei).min()
     {
         let refill_cost_wei = if req.inventory_refill_cost_bps == 0 {
             U256::ZERO
@@ -947,10 +911,10 @@ fn prepare_reth_joint_block(
             )
             .ok_or(RethJointBlockError::Overflow("inventory_refill_cost_wei"))?
         };
-        candidate_inputs.push(RethArbiterCandidateInput {
+        candidates.push(RethBurnRouteCandidate {
             route_id: "light_inventory".to_owned(),
-            route_family: "light_inventory".to_owned(),
-            path_tier: "fast".to_owned(),
+            route_family: RouteFamily::LightInventory,
+            path_tier: PathTier::Fast,
             venue: "light_inventory".to_owned(),
             pool_ids: Vec::new(),
             reth_burn_wei: req.probe_size_reth_wei,
@@ -962,6 +926,7 @@ fn prepare_reth_joint_block(
             win_prob_bps: BPS_DENOM,
             revert_prob_bps: 0,
             revert_gas_used: 0,
+            effective_revert_gas_used: 0,
             requires_inventory_reth_wei: req.probe_size_reth_wei,
         });
     }
@@ -969,8 +934,8 @@ fn prepare_reth_joint_block(
     // Apply optional pool_lifecycle_adjustments identically to `apply_lifecycle_to_candidate`.
     let mut adjusted_keys = BTreeSet::new();
     if let Some(adjustments) = req.pool_lifecycle_adjustments.as_ref() {
-        for cand in &mut candidate_inputs {
-            let key = lifecycle_pool_key_for_input(cand).to_owned();
+        for cand in &mut candidates {
+            let key = lifecycle_pool_key_for_candidate(cand).to_owned();
             if let Some(adj) = adjustments.get(&key) {
                 cand.win_prob_bps = adj.win_prob_bps;
                 cand.revert_prob_bps = adj.revert_prob_bps;
@@ -980,28 +945,16 @@ fn prepare_reth_joint_block(
                 if let Some(oc) = adj.opportunity_cost_wei {
                     cand.opportunity_cost_wei = oc;
                 }
+                cand.effective_revert_gas_used =
+                    if cand.revert_prob_bps > 0 && cand.revert_gas_used == 0 {
+                        cand.gas_used
+                    } else {
+                        cand.revert_gas_used
+                    };
                 adjusted_keys.insert(key);
             }
         }
     }
-
-    // Stage 4 request assembled with zero intermediate JSON serialization.
-    let arbiter_req = RethArbiterRequest {
-        block_number: req.block_number,
-        block_hash: norm_hash.clone(),
-        collateral_epoch_id: clean_epoch.clone(),
-        reth_burn_wei: req.probe_size_reth_wei,
-        exchange_rate_wad: req.exchange_rate_wad,
-        base_fee_wei: req.base_fee_wei,
-        inventory_reth_wei: req.inventory_reth_wei,
-        min_net_profit_wei: req.min_net_profit_wei,
-        max_bribe_share_bps: req.max_bribe_share_bps,
-        candidates: candidate_inputs,
-        stress_base_fees_wei: req.stress_base_fees_wei,
-        crossover_pairs: Vec::new(),
-        anti_self_bid_audit: None,
-        compact_wire: arbiter_compact_wire,
-    };
 
     Ok(PreparedJointBlock {
         block_number: req.block_number,
@@ -1017,7 +970,8 @@ fn prepare_reth_joint_block(
         include_crossovers: req.include_crossovers,
         direct_quotes,
         wsteth_resp,
-        arbiter_req,
+        candidates,
+        stress_base_fees_wei: req.stress_base_fees_wei,
         lifecycle_adjusted_pool_ids: adjusted_keys.into_iter().collect(),
     })
 }
@@ -1026,15 +980,50 @@ fn evaluate_reth_joint_block_inner(
     req: RethJointBlockRequest,
     wsteth_compact_wire: bool,
 ) -> Result<RethJointBlockResponse, RethJointBlockError> {
-    let prepared = prepare_reth_joint_block(req, wsteth_compact_wire, false)?;
-    let mut validated_candidates = Vec::with_capacity(prepared.arbiter_req.candidates.len());
-    for raw_cand in &prepared.arbiter_req.candidates {
-        validated_candidates.push(RethBurnRouteCandidate::from_input(raw_cand)?);
+    let prepared = prepare_reth_joint_block(req, wsteth_compact_wire)?;
+
+    let decision = arbitrate_reth_burn_routes(
+        prepared.block_number,
+        &prepared.norm_hash,
+        &prepared.clean_epoch,
+        prepared.probe_size_reth_wei,
+        prepared.exchange_rate_wad,
+        prepared.base_fee_wei,
+        &prepared.candidates,
+        prepared.inventory_reth_wei,
+        prepared.min_net_profit_wei,
+        prepared.max_bribe_share_bps,
+    )?;
+
+    let mut stress_regimes = Vec::with_capacity(prepared.stress_base_fees_wei.len());
+    for stress_bf in &prepared.stress_base_fees_wei {
+        stress_regimes.push(arbitrate_reth_burn_routes(
+            prepared.block_number,
+            &prepared.norm_hash,
+            &prepared.clean_epoch,
+            prepared.probe_size_reth_wei,
+            prepared.exchange_rate_wad,
+            stress_bf.0,
+            &prepared.candidates,
+            prepared.inventory_reth_wei,
+            prepared.min_net_profit_wei,
+            prepared.max_bribe_share_bps,
+        )?);
     }
 
-    let mut arbiter_resp = evaluate_reth_arbiter(&prepared.arbiter_req)?;
-    if !prepared.include_crossovers {
-        arbiter_resp.family_crossovers.clear();
+    let mut family_crossovers = BTreeMap::new();
+    if prepared.include_crossovers {
+        let by_family = best_joint_candidates_by_family(&prepared.candidates)?;
+        let families: Vec<&'static str> = by_family.keys().copied().collect();
+        for i in 0..families.len() {
+            for j in (i + 1)..families.len() {
+                let fam_a = families[i];
+                let fam_b = families[j];
+                let pair_key = format!("{fam_a}__vs__{fam_b}");
+                let xover = compute_base_fee_crossover_wei(by_family[fam_a], by_family[fam_b])?;
+                family_crossovers.insert(pair_key, xover);
+            }
+        }
     }
 
     Ok(RethJointBlockResponse {
@@ -1051,10 +1040,10 @@ fn evaluate_reth_joint_block_inner(
         max_bribe_share_bps: prepared.max_bribe_share_bps,
         direct_quotes: prepared.direct_quotes,
         wsteth_two_hop: prepared.wsteth_resp,
-        candidates: validated_candidates,
-        decision: arbiter_resp.decision,
-        stress_regimes: arbiter_resp.stress_decisions,
-        family_crossovers: arbiter_resp.family_crossovers,
+        candidates: prepared.candidates,
+        decision,
+        stress_regimes,
+        family_crossovers,
         lifecycle_adjusted_pool_ids: prepared.lifecycle_adjusted_pool_ids,
         execution_eligible: false,
         release_permitted: false,
@@ -1070,213 +1059,1159 @@ pub fn evaluate_reth_joint_block(
     evaluate_reth_joint_block_inner(req.clone(), false)
 }
 
-// --------------------------------------------------------------------------- compact wire serializer
+// --------------------------------------------------------------------------- turbo compact wire serializer
 
-#[derive(Serialize)]
-struct CompactDirectQuoteTuple<'a>(
-    &'a str,
-    &'a str,
-    #[serde(serialize_with = "serialize_opt_u256_fast")] Option<U256>,
-    &'static str,
-    bool,
-    bool,
-    #[serde(serialize_with = "serialize_opt_u256_fast")] Option<U256>,
-    Option<i64>,
-    #[serde(serialize_with = "serialize_opt_u256_fast")] Option<U256>,
-    #[serde(serialize_with = "serialize_opt_u256_fast")] Option<U256>,
-);
+struct StrTab<'a> {
+    strs: Vec<&'a str>,
+    map: Option<HashMap<&'a str, usize>>,
+}
 
-impl<'a> CompactDirectQuoteTuple<'a> {
-    fn from_ref(q: &'a DirectPoolQuote) -> Self {
-        Self(
-            &q.pool_id,
-            &q.venue,
-            q.eth_in_wei,
-            q.status,
-            q.executable_in_active_tick,
-            q.crosses_active_tick,
-            q.effective_cost_wad,
-            q.spread_bps,
-            q.max_in_tick_reth_wei,
-            q.sqrt_price_next,
-        )
+impl<'a> StrTab<'a> {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            strs: Vec::with_capacity(cap),
+            map: None,
+        }
+    }
+
+    #[inline]
+    fn intern(&mut self, s: &'a str) -> usize {
+        if let Some(map) = self.map.as_mut() {
+            if let Some(&idx) = map.get(s) {
+                return idx;
+            }
+            let idx = self.strs.len();
+            self.strs.push(s);
+            map.insert(s, idx);
+            return idx;
+        }
+        let slen = s.len();
+        for (i, existing) in self.strs.iter().enumerate() {
+            if existing.len() == slen && *existing == s {
+                return i;
+            }
+        }
+        let idx = self.strs.len();
+        self.strs.push(s);
+        if idx >= 64 {
+            let mut map = HashMap::with_capacity(self.strs.len() * 2);
+            for (i, existing) in self.strs.iter().enumerate() {
+                map.insert(*existing, i);
+            }
+            self.map = Some(map);
+        }
+        idx
     }
 }
 
-#[derive(Serialize)]
-struct CompactJointMetaTuple<'a>(
-    u64,
-    &'a str,
-    &'a str,
-    #[serde(serialize_with = "serialize_u256_fast")] U256,
-    #[serde(serialize_with = "serialize_u256_fast")] U256,
-    #[serde(serialize_with = "serialize_u256_fast")] U256,
-    #[serde(serialize_with = "serialize_u256_fast")] U256,
-    u32,
-    #[serde(serialize_with = "serialize_u256_fast")] U256,
-    u32,
-);
+#[inline]
+fn push_u64_dec(out: &mut String, v: u64) {
+    let mut buf = [0u8; 24];
+    let len = buf.len();
+    let idx = write_u64_unpadded(v, &mut buf, len);
+    if let Ok(s) = std::str::from_utf8(&buf[idx..]) {
+        out.push_str(s);
+    }
+}
 
-#[derive(Serialize)]
-struct CompactArbiterCrossoverTuple<'a>(
-    #[serde(serialize_with = "serialize_opt_u512_fast")] Option<U512>,
-    Option<SignedU512>,
-    Option<U64AsDecStr>,
-    &'a str,
-    &'a str,
-    &'static str,
-    #[serde(serialize_with = "serialize_i128_str")] i128,
-    SignedU512,
-);
+#[inline]
+fn push_i64_dec(out: &mut String, v: i64) {
+    if v < 0 {
+        out.push('-');
+    }
+    push_u64_dec(out, v.unsigned_abs());
+}
 
-impl<'a> CompactArbiterCrossoverTuple<'a> {
-    fn from_ref(x: &'a CrossoverResult) -> Self {
-        let (en, ed) = match x.crossover_exact_wei {
-            Some(r) => (Some(r.numerator), Some(U64AsDecStr(r.denominator))),
-            None => (None, None),
+#[inline]
+fn push_u256_dec(out: &mut String, v: U256) {
+    if (v.0[1] | v.0[2] | v.0[3]) == 0 {
+        push_u64_dec(out, v.0[0]);
+        return;
+    }
+    let mut buf = [0u8; 80];
+    let idx = format_u256_into(v, &mut buf);
+    if let Ok(s) = std::str::from_utf8(&buf[idx..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_u512_dec(out: &mut String, v: U512) {
+    if (v.0[1] | v.0[2] | v.0[3] | v.0[4] | v.0[5] | v.0[6] | v.0[7]) == 0 {
+        push_u64_dec(out, v.0[0]);
+        return;
+    }
+    let mut buf = [0u8; 160];
+    let idx = format_u512_into(v, &mut buf);
+    if let Ok(s) = std::str::from_utf8(&buf[idx..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_signed_u512_dec(out: &mut String, v: SignedU512) {
+    if v.mag.is_zero() {
+        out.push('0');
+        return;
+    }
+    if v.neg {
+        out.push('-');
+    }
+    push_u512_dec(out, v.mag);
+}
+
+#[inline]
+fn push_i128_dec(out: &mut String, v: i128) {
+    if v < 0 {
+        out.push('-');
+    }
+    let mut buf = [0u8; 44];
+    let mut idx = buf.len();
+    let mag = v.unsigned_abs();
+    if mag < E19_U128 {
+        idx = write_u64_unpadded(mag as u64, &mut buf, idx);
+    } else {
+        let q = mag / E19_U128;
+        let r = (mag % E19_U128) as u64;
+        idx = write_u64_padded19(r, &mut buf, idx);
+        if q < E19_U128 {
+            idx = write_u64_unpadded(q as u64, &mut buf, idx);
+        } else {
+            let q2 = (q / E19_U128) as u64;
+            let r2 = (q % E19_U128) as u64;
+            idx = write_u64_padded19(r2, &mut buf, idx);
+            idx = write_u64_unpadded(q2, &mut buf, idx);
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[idx..]) {
+        out.push_str(s);
+    }
+}
+
+/// Emit `v` as a native unquoted JSON integer (exact arbitrary-precision in Python JSON parsers).
+#[inline]
+fn push_compact_u256(out: &mut String, v: U256) {
+    if (v.0[1] | v.0[2] | v.0[3]) == 0 {
+        push_u64_dec(out, v.0[0]);
+    } else {
+        push_u256_dec(out, v);
+    }
+}
+
+#[inline]
+fn push_compact_opt_u256(out: &mut String, v: Option<U256>) {
+    match v {
+        Some(x) => push_compact_u256(out, x),
+        None => out.push_str("null"),
+    }
+}
+
+#[inline]
+fn push_compact_u512(out: &mut String, v: U512) {
+    if (v.0[1] | v.0[2] | v.0[3] | v.0[4] | v.0[5] | v.0[6] | v.0[7]) == 0 {
+        push_u64_dec(out, v.0[0]);
+    } else {
+        push_u512_dec(out, v);
+    }
+}
+
+#[inline]
+fn push_compact_opt_u512(out: &mut String, v: Option<U512>) {
+    match v {
+        Some(x) => push_compact_u512(out, x),
+        None => out.push_str("null"),
+    }
+}
+
+#[inline]
+fn push_compact_signed_u256(out: &mut String, v: SignedU256) {
+    if v.mag.is_zero() {
+        out.push('0');
+        return;
+    }
+    if v.neg {
+        out.push('-');
+    }
+    push_compact_u256(out, v.mag);
+}
+
+#[inline]
+fn push_compact_opt_signed_u256(out: &mut String, v: Option<SignedU256>) {
+    match v {
+        Some(x) => push_compact_signed_u256(out, x),
+        None => out.push_str("null"),
+    }
+}
+
+#[inline]
+fn push_compact_signed_u512(out: &mut String, v: SignedU512) {
+    if v.mag.is_zero() {
+        out.push('0');
+        return;
+    }
+    if v.neg {
+        out.push('-');
+    }
+    push_compact_u512(out, v.mag);
+}
+
+#[inline]
+fn push_compact_i128(out: &mut String, v: i128) {
+    if v >= 0 && (v as u128) <= u128::from(u64::MAX) {
+        push_u64_dec(out, v as u64);
+    } else if v < 0 && v >= i128::from(i64::MIN) {
+        out.push('-');
+        push_u64_dec(out, v.unsigned_abs() as u64);
+    } else {
+        push_i128_dec(out, v);
+    }
+}
+
+#[inline]
+fn push_json_bool(out: &mut String, v: bool) {
+    out.push_str(if v { "true" } else { "false" });
+}
+
+#[inline]
+fn push_json_opt_u64(out: &mut String, v: Option<u64>) {
+    match v {
+        Some(x) => push_u64_dec(out, x),
+        None => out.push_str("null"),
+    }
+}
+
+#[inline]
+fn push_json_opt_i64(out: &mut String, v: Option<i64>) {
+    match v {
+        Some(x) => push_i64_dec(out, x),
+        None => out.push_str("null"),
+    }
+}
+
+#[inline]
+fn push_json_escaped_str(out: &mut String, s: &str) {
+    if s.bytes()
+        .all(|b| (0x20..=0x7E).contains(&b) && b != b'"' && b != b'\\')
+    {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+        return;
+    }
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0C' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let code = c as usize;
+                out.push_str("\\u00");
+                out.push(HEX[(code >> 4) & 0xF] as char);
+                out.push(HEX[code & 0xF] as char);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_canonical_candidate_json(out: &mut String, c: &RethBurnRouteCandidate) {
+    out.push_str("{\"bribe_wei\":");
+    push_u256_dec(out, c.bribe_wei);
+    out.push_str(",\"effective_revert_gas_used\":");
+    push_u64_dec(out, c.effective_revert_gas_used);
+    out.push_str(",\"eth_in_wei\":");
+    push_u256_dec(out, c.eth_in_wei);
+    out.push_str(",\"extra_cost_wei\":");
+    push_u256_dec(out, c.extra_cost_wei);
+    out.push_str(",\"gas_used\":");
+    push_u64_dec(out, c.gas_used);
+    out.push_str(",\"opportunity_cost_wei\":");
+    push_u256_dec(out, c.opportunity_cost_wei);
+    out.push_str(",\"path_tier\":");
+    push_json_escaped_str(out, c.path_tier.as_str());
+    out.push_str(",\"pool_ids\":[");
+    for (idx, pid) in c.pool_ids.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_escaped_str(out, pid);
+    }
+    out.push_str("],\"requires_inventory_reth_wei\":");
+    push_u256_dec(out, c.requires_inventory_reth_wei);
+    out.push_str(",\"reth_burn_wei\":");
+    push_u256_dec(out, c.reth_burn_wei);
+    out.push_str(",\"revert_gas_used\":");
+    push_u64_dec(out, c.revert_gas_used);
+    out.push_str(",\"revert_prob_bps\":");
+    push_u64_dec(out, u64::from(c.revert_prob_bps));
+    out.push_str(",\"route_family\":");
+    push_json_escaped_str(out, c.route_family.as_str());
+    out.push_str(",\"route_id\":");
+    push_json_escaped_str(out, &c.route_id);
+    out.push_str(",\"venue\":");
+    push_json_escaped_str(out, &c.venue);
+    out.push_str(",\"win_prob_bps\":");
+    push_u64_dec(out, u64::from(c.win_prob_bps));
+    out.push('}');
+}
+
+#[derive(Clone, Copy)]
+struct CompactEvalMetrics {
+    cand_idx: usize,
+    gas_cost_wei: U512,
+    net_before_bribe_wei: SignedU512,
+    net_after_bribe_wei: SignedU512,
+    raw_max_bid_capacity_wei: U512,
+    policy_max_bribe_wei: U512,
+    bribe_within_policy_cap: bool,
+    revert_gas_cost_wei: U512,
+    ev_exact: ExactRational,
+    ev_floor_wei: SignedU512,
+    eligible: bool,
+    rejection_reason: Option<&'static str>,
+}
+
+struct CandPrecomp {
+    gross_spread_wei: SignedU512,
+    inventory_ok: bool,
+    opp_term: U512,
+    cand_mid: String,
+    gs_inv: String,
+    frag_path: String,
+    frag_pids: String,
+    frag_tail: String,
+    fam_j: String,
+    rid_j: String,
+}
+
+impl CandPrecomp {
+    fn build(
+        c: &RethBurnRouteCandidate,
+        eth_redeemed_wei: U256,
+        inventory_reth_wei: U256,
+    ) -> Result<Self, RethArbiterError> {
+        let gross_spread_wei = SignedU512::from_u256_diff(eth_redeemed_wei, c.eth_in_wei);
+        let inventory_ok = c.requires_inventory_reth_wei <= inventory_reth_wei;
+        let opp_term = checked_mul_u512_u64(c.opportunity_cost_wei.to_u512(), BPS_DENOM_U64)
+            .ok_or(RethArbiterError::Overflow("ev_opportunity_term"))?;
+
+        let mut cand_mid = String::with_capacity(400);
+        cand_mid.push_str(",\"candidate\":");
+        push_canonical_candidate_json(&mut cand_mid, c);
+        cand_mid.push_str(",\"effective_revert_gas_used\":");
+        push_u64_dec(&mut cand_mid, c.effective_revert_gas_used);
+        cand_mid.push_str(",\"eligible\":");
+
+        let mut gs_inv = String::with_capacity(80);
+        gs_inv.push_str(",\"gross_spread_wei\":");
+        push_signed_u512_dec(&mut gs_inv, gross_spread_wei);
+        gs_inv.push_str(",\"inventory_ok\":");
+        push_json_bool(&mut gs_inv, inventory_ok);
+        gs_inv.push_str(",\"max_bid_capacity_wei\":");
+
+        let mut frag_path = String::with_capacity(48);
+        frag_path.push_str(",\"path_tier\":");
+        push_json_escaped_str(&mut frag_path, c.path_tier.as_str());
+        frag_path.push_str(",\"policy_max_bribe_wei\":");
+
+        let mut frag_pids = String::with_capacity(48 + c.pool_ids.len() * 70);
+        frag_pids.push_str(",\"pool_ids\":[");
+        for (idx, pid) in c.pool_ids.iter().enumerate() {
+            if idx > 0 {
+                frag_pids.push(',');
+            }
+            push_json_escaped_str(&mut frag_pids, pid);
+        }
+        frag_pids.push_str("],\"raw_max_bid_capacity_wei\":");
+
+        let mut fam_j = String::with_capacity(24);
+        push_json_escaped_str(&mut fam_j, c.route_family.as_str());
+        let mut rid_j = String::with_capacity(c.route_id.len() + 4);
+        push_json_escaped_str(&mut rid_j, &c.route_id);
+
+        let mut frag_tail = String::with_capacity(64 + c.route_id.len() + c.venue.len());
+        frag_tail.push_str(",\"route_family\":");
+        frag_tail.push_str(&fam_j);
+        frag_tail.push_str(",\"route_id\":");
+        frag_tail.push_str(&rid_j);
+        frag_tail.push_str(",\"venue\":");
+        push_json_escaped_str(&mut frag_tail, &c.venue);
+        frag_tail.push('}');
+
+        Ok(Self {
+            gross_spread_wei,
+            inventory_ok,
+            opp_term,
+            cand_mid,
+            gs_inv,
+            frag_path,
+            frag_pids,
+            frag_tail,
+            fam_j,
+            rid_j,
+        })
+    }
+}
+
+#[inline]
+fn evaluate_joint_metrics_zero_alloc(
+    cand_idx: usize,
+    candidate: &RethBurnRouteCandidate,
+    pre: &CandPrecomp,
+    base_fee_wei: U256,
+    min_net_profit_wei: U256,
+    max_bribe_share_bps: u32,
+) -> Result<CompactEvalMetrics, RethArbiterError> {
+    let gas_cost_wei = mul_u256_to_u512(U256::from_u64(candidate.gas_used), base_fee_wei);
+
+    let net_before_bribe_wei = pre
+        .gross_spread_wei
+        .checked_sub_u512(gas_cost_wei)
+        .and_then(|v| v.checked_sub_u512(candidate.extra_cost_wei.to_u512()))
+        .ok_or(RethArbiterError::Overflow("net_before_bribe_wei"))?;
+    let net_after_bribe_wei = if candidate.bribe_wei.is_zero() {
+        net_before_bribe_wei
+    } else {
+        net_before_bribe_wei
+            .checked_sub_u512(candidate.bribe_wei.to_u512())
+            .ok_or(RethArbiterError::Overflow("net_after_bribe_wei"))?
+    };
+
+    let min_profit_u512 = min_net_profit_wei.to_u512();
+    let raw_max_bid_capacity_wei =
+        if !net_before_bribe_wei.is_negative() && net_before_bribe_wei.mag >= min_profit_u512 {
+            net_before_bribe_wei
+                .mag
+                .checked_sub(min_profit_u512)
+                .ok_or(RethArbiterError::Overflow("raw_max_bid_capacity_wei"))?
+        } else {
+            U512::ZERO
         };
-        Self(
-            x.crossover_base_fee_wei,
-            en,
-            ed,
-            &x.lower_gas_route_id,
-            &x.higher_gas_route_id,
-            x.dominance,
-            x.delta_gas,
-            x.delta_non_gas_cost_wei,
+
+    let share_capped_bribe_wei = if !net_before_bribe_wei.is_negative() {
+        let scaled = checked_mul_u512_u64(net_before_bribe_wei.mag, u64::from(max_bribe_share_bps))
+            .ok_or(RethArbiterError::Overflow("share_capped_bribe_wei"))?;
+        let (q, _) = div_rem_u512_by_u64(scaled, BPS_DENOM_U64)
+            .ok_or(RethArbiterError::DivisionByZero("BPS_DENOM"))?;
+        q
+    } else {
+        U512::ZERO
+    };
+
+    let policy_max_bribe_wei = raw_max_bid_capacity_wei.min(share_capped_bribe_wei);
+    let bribe_within_policy_cap = candidate.bribe_wei.to_u512() <= policy_max_bribe_wei;
+
+    let revert_gas_cost_wei = if candidate.effective_revert_gas_used == 0 {
+        U512::ZERO
+    } else {
+        mul_u256_to_u512(
+            U256::from_u64(candidate.effective_revert_gas_used),
+            base_fee_wei,
         )
-    }
+    };
+
+    let (ev_exact, ev_floor_wei) = if candidate.win_prob_bps == BPS_DENOM
+        && candidate.revert_prob_bps == 0
+        && pre.opp_term.is_zero()
+    {
+        (
+            ExactRational {
+                numerator: net_after_bribe_wei,
+                denominator: 1,
+            },
+            net_after_bribe_wei,
+        )
+    } else {
+        let win_term = net_after_bribe_wei
+            .checked_mul_u64(u64::from(candidate.win_prob_bps))
+            .ok_or(RethArbiterError::Overflow("ev_win_term"))?;
+        let revert_term =
+            checked_mul_u512_u64(revert_gas_cost_wei, u64::from(candidate.revert_prob_bps))
+                .ok_or(RethArbiterError::Overflow("ev_revert_term"))?;
+        let ev_raw_num = win_term
+            .checked_sub_u512(revert_term)
+            .and_then(|v| v.checked_sub_u512(pre.opp_term))
+            .ok_or(RethArbiterError::Overflow("ev_exact_numerator"))?;
+        let ev_exact = ExactRational::from_signed_u512_over_u64(ev_raw_num, BPS_DENOM_U64)
+            .ok_or(RethArbiterError::DivisionByZero("BPS_DENOM"))?;
+        let ev_floor_wei = ev_exact
+            .floor_signed_u512()
+            .ok_or(RethArbiterError::Overflow("ev_floor_wei"))?;
+        (ev_exact, ev_floor_wei)
+    };
+
+    let min_profit_signed = SignedU512::from_u256(min_net_profit_wei);
+    let net_before_ok = net_before_bribe_wei >= min_profit_signed;
+    let net_after_ok = net_after_bribe_wei >= min_profit_signed;
+    let ev_pos_ok = ev_floor_wei.is_positive();
+
+    let rejection_reason = if !pre.inventory_ok {
+        Some("insufficient_reth_inventory")
+    } else if !net_before_ok {
+        Some("net_before_bribe_below_minimum")
+    } else if !net_after_ok {
+        Some("net_after_bribe_below_minimum")
+    } else if !ev_pos_ok {
+        Some("non_positive_ev")
+    } else {
+        None
+    };
+
+    Ok(CompactEvalMetrics {
+        cand_idx,
+        gas_cost_wei,
+        net_before_bribe_wei,
+        net_after_bribe_wei,
+        raw_max_bid_capacity_wei,
+        policy_max_bribe_wei,
+        bribe_within_policy_cap,
+        revert_gas_cost_wei,
+        ev_exact,
+        ev_floor_wei,
+        eligible: pre.inventory_ok && net_before_ok && net_after_ok && ev_pos_ok,
+        rejection_reason,
+    })
 }
 
-#[derive(Serialize)]
-struct CompactArbiterEvalTuple(
-    usize,
-    SignedU512,
-    #[serde(serialize_with = "serialize_u512_fast")] U512,
-    SignedU512,
-    SignedU512,
-    #[serde(serialize_with = "serialize_u512_fast")] U512,
-    #[serde(serialize_with = "serialize_u512_fast")] U512,
-    bool,
-    #[serde(serialize_with = "serialize_u512_fast")] U512,
-    SignedU512,
-    U64AsDecStr,
-    SignedU512,
-    bool,
-    bool,
-    Option<&'static str>,
-);
-
-impl CompactArbiterEvalTuple {
-    fn from_evaluated(
-        ev: &EvaluatedRouteCandidate,
-        idx_by_route: &HashMap<&str, usize>,
-    ) -> Result<Self, RethJointBlockError> {
-        let &cand_idx = idx_by_route.get(ev.route_id.as_str()).ok_or_else(|| {
-            RethJointBlockError::InvalidInput(format!(
-                "missing candidate index for route_id {:?}",
-                ev.route_id
-            ))
-        })?;
-        Ok(Self(
-            cand_idx,
-            ev.gross_spread_wei,
-            ev.gas_cost_wei,
-            ev.net_before_bribe_wei,
-            ev.net_after_bribe_wei,
-            ev.raw_max_bid_capacity_wei,
-            ev.policy_max_bribe_wei,
-            ev.bribe_within_policy_cap,
-            ev.revert_gas_cost_wei,
-            ev.ev_exact.numerator,
-            U64AsDecStr(ev.ev_exact.denominator),
-            ev.ev_floor_wei,
-            ev.inventory_ok,
-            ev.eligible,
-            ev.rejection_reason,
-        ))
+#[inline]
+fn format_signed_u512_slice(v: SignedU512, buf: &mut [u8; 162]) -> &str {
+    if v.mag.is_zero() {
+        return "0";
     }
+    let idx = if (v.mag.0[1]
+        | v.mag.0[2]
+        | v.mag.0[3]
+        | v.mag.0[4]
+        | v.mag.0[5]
+        | v.mag.0[6]
+        | v.mag.0[7])
+        == 0
+    {
+        write_u64_unpadded(v.mag.0[0], buf, 162)
+    } else {
+        let mut inner = [0u8; 160];
+        let inner_idx = format_u512_into(v.mag, &mut inner);
+        let len = 160 - inner_idx;
+        let s = 162 - len;
+        buf[s..162].copy_from_slice(&inner[inner_idx..]);
+        s
+    };
+    let start = if v.neg && idx > 0 {
+        buf[idx - 1] = b'-';
+        idx - 1
+    } else {
+        idx
+    };
+    std::str::from_utf8(&buf[start..]).unwrap_or("0")
 }
 
-#[derive(Serialize)]
-struct CompactArbiterDecisionTuple<'a>(
-    #[serde(serialize_with = "serialize_u256_fast")] U256,
-    Vec<CompactArbiterEvalTuple>,
-    Vec<CompactArbiterEvalTuple>,
-    Option<CompactArbiterCrossoverTuple<'a>>,
-    &'a str,
-);
+#[inline]
+fn format_u512_slice(v: U512, buf: &mut [u8; 160]) -> &str {
+    let idx = if (v.0[1] | v.0[2] | v.0[3] | v.0[4] | v.0[5] | v.0[6] | v.0[7]) == 0 {
+        write_u64_unpadded(v.0[0], buf, 160)
+    } else {
+        format_u512_into(v, buf)
+    };
+    std::str::from_utf8(&buf[idx..]).unwrap_or("0")
+}
 
-impl<'a> CompactArbiterDecisionTuple<'a> {
-    fn from_decision(
-        dec: &'a RethBurnArbitrationDecision,
-        idx_by_route: &HashMap<&str, usize>,
-    ) -> Result<Self, RethJointBlockError> {
-        let mut ranked = Vec::with_capacity(dec.ranked_eligible.len());
-        for ev in &dec.ranked_eligible {
-            ranked.push(CompactArbiterEvalTuple::from_evaluated(ev, idx_by_route)?);
+#[inline]
+fn sha256_hex_stack(bytes: &[u8]) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0F) as usize];
+    }
+    out
+}
+
+#[inline]
+fn push_canonical_metrics_fast(
+    out: &mut String,
+    m: &CompactEvalMetrics,
+    pre: &CandPrecomp,
+    eth_tail: &str,
+) {
+    out.push_str(if m.bribe_within_policy_cap {
+        "{\"bribe_within_policy_cap\":true"
+    } else {
+        "{\"bribe_within_policy_cap\":false"
+    });
+    out.push_str(&pre.cand_mid);
+    out.push_str(if m.eligible { "true" } else { "false" });
+    out.push_str(eth_tail);
+
+    let mut rmb_buf = [0u8; 160];
+    let rmb_s = format_u512_slice(m.raw_max_bid_capacity_wei, &mut rmb_buf);
+
+    if m.ev_exact.denominator == 1
+        && m.revert_gas_cost_wei.is_zero()
+        && m.net_before_bribe_wei == m.net_after_bribe_wei
+        && m.ev_floor_wei == m.net_after_bribe_wei
+        && m.ev_exact.numerator == m.net_after_bribe_wei
+    {
+        let mut nab_buf = [0u8; 162];
+        let nab_s = format_signed_u512_slice(m.net_after_bribe_wei, &mut nab_buf);
+        out.push_str("1,\"numerator\":");
+        out.push_str(nab_s);
+        out.push_str("},\"ev_floor_wei\":");
+        out.push_str(nab_s);
+        out.push_str(",\"gas_cost_wei\":");
+        push_u512_dec(out, m.gas_cost_wei);
+        out.push_str(&pre.gs_inv);
+        out.push_str(rmb_s);
+        out.push_str(",\"net_after_bribe_wei\":");
+        out.push_str(nab_s);
+        out.push_str(",\"net_before_bribe_wei\":");
+        out.push_str(nab_s);
+        out.push_str(&pre.frag_path);
+        push_u512_dec(out, m.policy_max_bribe_wei);
+        out.push_str(&pre.frag_pids);
+        out.push_str(rmb_s);
+        out.push_str(",\"rejection_reason\":");
+        match m.rejection_reason {
+            Some(r) => push_json_escaped_str(out, r),
+            None => out.push_str("null"),
         }
-        let mut rejected = Vec::with_capacity(dec.rejected.len());
-        for ev in &dec.rejected {
-            rejected.push(CompactArbiterEvalTuple::from_evaluated(ev, idx_by_route)?);
+        out.push_str(",\"revert_gas_cost_wei\":0");
+        out.push_str(&pre.frag_tail);
+        return;
+    }
+
+    push_u64_dec(out, m.ev_exact.denominator);
+    out.push_str(",\"numerator\":");
+    push_signed_u512_dec(out, m.ev_exact.numerator);
+    out.push_str("},\"ev_floor_wei\":");
+    push_signed_u512_dec(out, m.ev_floor_wei);
+    out.push_str(",\"gas_cost_wei\":");
+    push_u512_dec(out, m.gas_cost_wei);
+    out.push_str(&pre.gs_inv);
+    out.push_str(rmb_s);
+    out.push_str(",\"net_after_bribe_wei\":");
+    push_signed_u512_dec(out, m.net_after_bribe_wei);
+    out.push_str(",\"net_before_bribe_wei\":");
+    push_signed_u512_dec(out, m.net_before_bribe_wei);
+    out.push_str(&pre.frag_path);
+    push_u512_dec(out, m.policy_max_bribe_wei);
+    out.push_str(&pre.frag_pids);
+    out.push_str(rmb_s);
+    out.push_str(",\"rejection_reason\":");
+    match m.rejection_reason {
+        Some(r) => push_json_escaped_str(out, r),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"revert_gas_cost_wei\":");
+    push_u512_dec(out, m.revert_gas_cost_wei);
+    out.push_str(&pre.frag_tail);
+}
+
+fn push_canonical_crossover_json(out: &mut String, x: &CrossoverResult) {
+    out.push_str("{\"crossover_base_fee_wei\":");
+    match x.crossover_base_fee_wei {
+        Some(v) => push_u512_dec(out, v),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"crossover_exact_wei\":");
+    match x.crossover_exact_wei {
+        Some(r) => {
+            out.push_str("{\"denominator\":");
+            push_u64_dec(out, r.denominator);
+            out.push_str(",\"numerator\":");
+            push_signed_u512_dec(out, r.numerator);
+            out.push('}');
         }
-        Ok(Self(
-            dec.base_fee_wei,
-            ranked,
-            rejected,
-            dec.runner_up_crossover
-                .as_ref()
-                .map(CompactArbiterCrossoverTuple::from_ref),
-            &dec.decision_sha256,
-        ))
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"delta_gas\":");
+    push_i128_dec(out, x.delta_gas);
+    out.push_str(",\"delta_non_gas_cost_wei\":");
+    push_signed_u512_dec(out, x.delta_non_gas_cost_wei);
+    out.push_str(",\"dominance\":");
+    push_json_escaped_str(out, x.dominance);
+    out.push_str(",\"higher_gas_route_id\":");
+    push_json_escaped_str(out, &x.higher_gas_route_id);
+    out.push_str(",\"lower_gas_route_id\":");
+    push_json_escaped_str(out, &x.lower_gas_route_id);
+    out.push('}');
+}
+
+fn compare_joint_compact_metrics(
+    a: &CompactEvalMetrics,
+    b: &CompactEvalMetrics,
+    candidates: &[RethBurnRouteCandidate],
+) -> Result<Ordering, RethArbiterError> {
+    match b.ev_floor_wei.cmp(&a.ev_floor_wei) {
+        Ordering::Equal => {}
+        ord => return Ok(ord),
+    }
+    let ev_ord = b
+        .ev_exact
+        .checked_cmp(a.ev_exact)
+        .ok_or(RethArbiterError::Overflow("ev_exact_cmp"))?;
+    match ev_ord {
+        Ordering::Equal => {}
+        ord => return Ok(ord),
+    }
+    match b.raw_max_bid_capacity_wei.cmp(&a.raw_max_bid_capacity_wei) {
+        Ordering::Equal => {}
+        ord => return Ok(ord),
+    }
+    match b.policy_max_bribe_wei.cmp(&a.policy_max_bribe_wei) {
+        Ordering::Equal => {}
+        ord => return Ok(ord),
+    }
+    let ca = &candidates[a.cand_idx];
+    let cb = &candidates[b.cand_idx];
+    match ca.gas_used.cmp(&cb.gas_used) {
+        Ordering::Equal => {}
+        ord => return Ok(ord),
+    }
+    match ca.path_tier.rank().cmp(&cb.path_tier.rank()) {
+        Ordering::Equal => {}
+        ord => return Ok(ord),
+    }
+    Ok(ca.route_id.cmp(&cb.route_id))
+}
+
+fn best_joint_candidates_by_family(
+    candidates: &[RethBurnRouteCandidate],
+) -> Result<BTreeMap<&'static str, &RethBurnRouteCandidate>, RethArbiterError> {
+    let mut best: BTreeMap<&'static str, (&RethBurnRouteCandidate, U512)> = BTreeMap::new();
+    for cand in candidates {
+        let total_cost = cand
+            .eth_in_wei
+            .to_u512()
+            .checked_add(cand.extra_cost_wei.to_u512())
+            .ok_or(RethArbiterError::Overflow("family_winner_cost"))?;
+        let fam_key = cand.route_family.as_str();
+        let replace = match best.get(fam_key) {
+            None => true,
+            Some(&(existing, existing_cost)) => {
+                (total_cost, cand.gas_used, cand.route_id.as_str())
+                    < (existing_cost, existing.gas_used, existing.route_id.as_str())
+            }
+        };
+        if replace {
+            best.insert(fam_key, (cand, total_cost));
+        }
+    }
+    Ok(best.into_iter().map(|(k, (c, _))| (k, c)).collect())
+}
+
+struct XoverTab {
+    items: Vec<CrossoverResult>,
+    jsons: Vec<String>,
+    pair_cache: Vec<((usize, usize), usize)>,
+}
+
+impl XoverTab {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(cap),
+            jsons: Vec::with_capacity(cap),
+            pair_cache: Vec::with_capacity(cap),
+        }
+    }
+
+    fn get_or_compute(
+        &mut self,
+        idx_a: usize,
+        idx_b: usize,
+        candidates: &[RethBurnRouteCandidate],
+        need_json: bool,
+    ) -> Result<usize, RethArbiterError> {
+        let key = (idx_a, idx_b);
+        for &(k, x_idx) in &self.pair_cache {
+            if k == key {
+                if need_json && self.jsons[x_idx].is_empty() {
+                    let mut buf = String::with_capacity(224);
+                    push_canonical_crossover_json(&mut buf, &self.items[x_idx]);
+                    self.jsons[x_idx] = buf;
+                }
+                return Ok(x_idx);
+            }
+        }
+        let xover = compute_base_fee_crossover_wei(&candidates[idx_a], &candidates[idx_b])?;
+        let x_json = if need_json {
+            let mut buf = String::with_capacity(224);
+            push_canonical_crossover_json(&mut buf, &xover);
+            buf
+        } else {
+            String::new()
+        };
+        let x_idx = self.items.len();
+        self.items.push(xover);
+        self.jsons.push(x_json);
+        self.pair_cache.push((key, x_idx));
+        Ok(x_idx)
     }
 }
 
-#[derive(Serialize)]
-struct CompactArbiterMetaTuple<'a>(
-    u64,
-    &'a str,
-    &'a str,
-    #[serde(serialize_with = "serialize_u256_fast")] U256,
-    #[serde(serialize_with = "serialize_u256_fast")] U256,
-    #[serde(serialize_with = "serialize_u256_fast")] U256,
-    #[serde(serialize_with = "serialize_u256_fast")] U256,
-    u32,
-    #[serde(serialize_with = "serialize_u256_fast")] U256,
-);
-
-#[derive(Serialize)]
-struct CompactArbiterEmbedded<'a> {
-    schema: &'static str,
-    meta: CompactArbiterMetaTuple<'a>,
-    candidates: &'a [RethBurnRouteCandidate],
-    decision: CompactArbiterDecisionTuple<'a>,
-    stress_decisions: Vec<CompactArbiterDecisionTuple<'a>>,
-    family_crossovers: BTreeMap<&'a str, CompactArbiterCrossoverTuple<'a>>,
-    pair_crossovers: &'a [PairCrossoverEntry],
-    anti_self_bid_audit: Option<&'a AntiSelfBidAuditResult>,
-    execution_eligible: bool,
-    release_permitted: bool,
-    promotion_evaluated: bool,
-    counts_toward_direct_5bps_gate: bool,
+struct CompactDecisionSealed {
+    base_fee_wei: U256,
+    ranked: Vec<CompactEvalMetrics>,
+    rejected: Vec<CompactEvalMetrics>,
+    runner_up_xover_idx: Option<usize>,
+    decision_sha256: [u8; 64],
 }
 
-#[derive(Serialize)]
-struct CompactJointBlockResponse<'a> {
-    schema: &'static str,
-    meta: CompactJointMetaTuple<'a>,
-    direct_quotes: Vec<CompactDirectQuoteTuple<'a>>,
-    wsteth_two_hop: &'a WstethTwoHopResponse,
-    arbiter: CompactArbiterEmbedded<'a>,
-    lifecycle_adjusted_pool_ids: &'a [String],
-    execution_eligible: bool,
-    release_permitted: bool,
-    promotion_evaluated: bool,
-    counts_toward_direct_5bps_gate: bool,
+#[allow(clippy::too_many_arguments)]
+fn arbitrate_joint_compact_decision(
+    base_fee_wei: U256,
+    min_net_profit_wei: U256,
+    max_bribe_share_bps: u32,
+    candidates: &[RethBurnRouteCandidate],
+    precomps: &[CandPrecomp],
+    eth_tail: &str,
+    meta_prefix: &str,
+    meta_mid: &str,
+    meta_tail: &str,
+    xovers: &mut XoverTab,
+    sha_buf: &mut String,
+) -> Result<CompactDecisionSealed, RethArbiterError> {
+    let mut ranked: Vec<CompactEvalMetrics> = Vec::with_capacity(candidates.len());
+    let mut rejected: Vec<CompactEvalMetrics> = Vec::new();
+
+    for (idx, (cand, pre)) in candidates.iter().zip(precomps.iter()).enumerate() {
+        let m = evaluate_joint_metrics_zero_alloc(
+            idx,
+            cand,
+            pre,
+            base_fee_wei,
+            min_net_profit_wei,
+            max_bribe_share_bps,
+        )?;
+        if m.eligible {
+            ranked.push(m);
+        } else {
+            rejected.push(m);
+        }
+    }
+
+    for i in 1..ranked.len() {
+        let mut j = i;
+        while j > 0 {
+            let ord = compare_joint_compact_metrics(&ranked[j - 1], &ranked[j], candidates)?;
+            if ord == Ordering::Greater {
+                ranked.swap(j - 1, j);
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    rejected.sort_by(|a, b| {
+        candidates[a.cand_idx]
+            .route_id
+            .cmp(&candidates[b.cand_idx].route_id)
+    });
+
+    let runner_up_xover_idx = if ranked.len() >= 2 {
+        Some(xovers.get_or_compute(ranked[0].cand_idx, ranked[1].cand_idx, candidates, true)?)
+    } else {
+        None
+    };
+
+    sha_buf.clear();
+    sha_buf.push_str("{\"base_fee_wei\":");
+    push_u256_dec(sha_buf, base_fee_wei);
+    sha_buf.push_str(meta_prefix);
+    push_json_bool(sha_buf, !ranked.is_empty());
+    sha_buf.push_str(meta_mid);
+    let mut first_ranked_range: Option<(usize, usize)> = None;
+    for (idx, m) in ranked.iter().enumerate() {
+        if idx > 0 {
+            sha_buf.push(',');
+        }
+        let start = sha_buf.len();
+        push_canonical_metrics_fast(sha_buf, m, &precomps[m.cand_idx], eth_tail);
+        if idx == 0 {
+            first_ranked_range = Some((start, sha_buf.len()));
+        }
+    }
+    sha_buf.push_str("],\"rejected\":[");
+    for (idx, m) in rejected.iter().enumerate() {
+        if idx > 0 {
+            sha_buf.push(',');
+        }
+        push_canonical_metrics_fast(sha_buf, m, &precomps[m.cand_idx], eth_tail);
+    }
+    sha_buf.push_str(meta_tail);
+    match runner_up_xover_idx {
+        Some(x_idx) => sha_buf.push_str(&xovers.jsons[x_idx]),
+        None => sha_buf.push_str("null"),
+    }
+    sha_buf.push_str(",\"schema\":\"");
+    sha_buf.push_str(RETH_ARBITER_DECISION_SCHEMA);
+    sha_buf.push_str("\",\"selected\":");
+    match first_ranked_range {
+        Some((start, end)) => sha_buf.extend_from_within(start..end),
+        None => sha_buf.push_str("null"),
+    }
+    sha_buf.push_str(",\"selected_route_family\":");
+    match ranked.first() {
+        Some(sel) => sha_buf.push_str(&precomps[sel.cand_idx].fam_j),
+        None => sha_buf.push_str("null"),
+    }
+    sha_buf.push_str(",\"selected_route_id\":");
+    match ranked.first() {
+        Some(sel) => sha_buf.push_str(&precomps[sel.cand_idx].rid_j),
+        None => sha_buf.push_str("null"),
+    }
+    sha_buf.push('}');
+
+    let decision_sha256 = sha256_hex_stack(sha_buf.as_bytes());
+    Ok(CompactDecisionSealed {
+        base_fee_wei,
+        ranked,
+        rejected,
+        runner_up_xover_idx,
+        decision_sha256,
+    })
+}
+
+#[inline]
+fn push_comma_if_nonempty(buf: &mut String) {
+    if !buf.is_empty() {
+        buf.push(',');
+    }
+}
+
+struct FlatWstethBufs {
+    w_rm: String,
+    w_u: String,
+    w_ou: String,
+    w_s: String,
+    w_os: String,
+    w_fs: String,
+}
+
+fn push_flat_wsteth_pool_quote<'a>(
+    bufs: &mut FlatWstethBufs,
+    q: &'a WstethTwoHopPoolQuote,
+    strtab: &mut StrTab<'a>,
+) -> Result<u64, RethJointBlockError> {
+    if q.status == "quoted"
+        && q.failed_leg.is_none()
+        && let (Some(l1), Some(l2), Some(wst), Some(eth_in), Some(eff)) = (
+            &q.leg1,
+            &q.leg2,
+            q.wsteth_intermediate_wei,
+            q.eth_in_wei,
+            q.effective_eth_per_reth_wad,
+        )
+    {
+        push_comma_if_nonempty(&mut bufs.w_u);
+        push_compact_u256(&mut bufs.w_u, wst);
+        bufs.w_u.push(',');
+        push_compact_u256(&mut bufs.w_u, eth_in);
+        bufs.w_u.push(',');
+        push_compact_u256(&mut bufs.w_u, eff);
+        bufs.w_u.push(',');
+        push_u64_dec(&mut bufs.w_u, l1.ticks_crossed as u64);
+        bufs.w_u.push(',');
+        push_u64_dec(&mut bufs.w_u, l1.segments_used as u64);
+        bufs.w_u.push(',');
+        push_u64_dec(&mut bufs.w_u, l2.ticks_crossed as u64);
+        bufs.w_u.push(',');
+        push_u64_dec(&mut bufs.w_u, l2.segments_used as u64);
+
+        push_comma_if_nonempty(&mut bufs.w_ou);
+        push_json_opt_u64(&mut bufs.w_ou, q.gas_share_of_gross_bps);
+        bufs.w_ou.push(',');
+        push_compact_opt_u256(&mut bufs.w_ou, l1.final_sqrt_price);
+        bufs.w_ou.push(',');
+        push_json_opt_u64(&mut bufs.w_ou, l2.swap_fee_pips.map(u64::from));
+        bufs.w_ou.push(',');
+        push_compact_opt_u256(&mut bufs.w_ou, l2.final_sqrt_price);
+
+        push_comma_if_nonempty(&mut bufs.w_os);
+        push_compact_opt_signed_u256(&mut bufs.w_os, q.gross_spread_wei);
+        bufs.w_os.push(',');
+        push_json_opt_i64(&mut bufs.w_os, q.gross_spread_bps);
+        bufs.w_os.push(',');
+        push_compact_opt_signed_u256(&mut bufs.w_os, q.net_before_bribe_wei);
+        bufs.w_os.push(',');
+        push_json_opt_i64(&mut bufs.w_os, l1.final_tick.map(i64::from));
+        bufs.w_os.push(',');
+        push_json_opt_i64(&mut bufs.w_os, l2.final_tick.map(i64::from));
+        return Ok(0);
+    }
+    match (&q.leg1, &q.leg2) {
+        (None, Some(l2)) => {
+            push_comma_if_nonempty(&mut bufs.w_fs);
+            push_u64_dec(&mut bufs.w_fs, strtab.intern(q.status) as u64);
+            bufs.w_fs.push(',');
+            match q.failed_leg {
+                Some(fl) => push_u64_dec(&mut bufs.w_fs, strtab.intern(fl) as u64),
+                None => bufs.w_fs.push_str("null"),
+            }
+            bufs.w_fs.push(',');
+            push_u64_dec(&mut bufs.w_fs, strtab.intern(l2.status) as u64);
+
+            push_comma_if_nonempty(&mut bufs.w_ou);
+            push_json_opt_u64(&mut bufs.w_ou, l2.swap_fee_pips.map(u64::from));
+            Ok(1)
+        }
+        (None, None) => {
+            push_comma_if_nonempty(&mut bufs.w_fs);
+            push_u64_dec(&mut bufs.w_fs, strtab.intern(q.status) as u64);
+            bufs.w_fs.push(',');
+            match q.failed_leg {
+                Some(fl) => push_u64_dec(&mut bufs.w_fs, strtab.intern(fl) as u64),
+                None => bufs.w_fs.push_str("null"),
+            }
+            Ok(2)
+        }
+        (Some(l1), Some(l2)) => {
+            push_comma_if_nonempty(&mut bufs.w_fs);
+            push_u64_dec(&mut bufs.w_fs, strtab.intern(q.status) as u64);
+            bufs.w_fs.push(',');
+            match q.failed_leg {
+                Some(fl) => push_u64_dec(&mut bufs.w_fs, strtab.intern(fl) as u64),
+                None => bufs.w_fs.push_str("null"),
+            }
+            bufs.w_fs.push(',');
+            push_u64_dec(&mut bufs.w_fs, strtab.intern(l2.status) as u64);
+            bufs.w_fs.push(',');
+            push_u64_dec(&mut bufs.w_fs, strtab.intern(l1.status) as u64);
+
+            push_comma_if_nonempty(&mut bufs.w_u);
+            push_u64_dec(&mut bufs.w_u, l2.ticks_crossed as u64);
+            bufs.w_u.push(',');
+            push_u64_dec(&mut bufs.w_u, l2.segments_used as u64);
+
+            push_comma_if_nonempty(&mut bufs.w_ou);
+            push_compact_opt_u256(&mut bufs.w_ou, q.wsteth_intermediate_wei);
+            bufs.w_ou.push(',');
+            push_json_opt_u64(&mut bufs.w_ou, l2.swap_fee_pips.map(u64::from));
+            bufs.w_ou.push(',');
+            push_compact_opt_u256(&mut bufs.w_ou, l2.final_sqrt_price);
+            bufs.w_ou.push(',');
+            push_json_opt_u64(&mut bufs.w_ou, l1.fee_u64);
+
+            push_comma_if_nonempty(&mut bufs.w_os);
+            push_json_opt_i64(&mut bufs.w_os, l2.final_tick.map(i64::from));
+            Ok(3)
+        }
+        (Some(_), None) => Err(RethJointBlockError::InvalidInput(
+            "invalid pool quote state: leg1 present without leg2".to_owned(),
+        )),
+    }
+}
+
+fn push_compact_crossover_tuple<'a>(
+    out: &mut String,
+    x: &'a CrossoverResult,
+    strtab: &mut StrTab<'a>,
+) {
+    out.push('[');
+    push_compact_opt_u512(out, x.crossover_base_fee_wei);
+    out.push(',');
+    match x.crossover_exact_wei {
+        Some(r) => {
+            push_compact_signed_u512(out, r.numerator);
+            out.push(',');
+            push_u64_dec(out, r.denominator);
+        }
+        None => out.push_str("null,null"),
+    }
+    out.push(',');
+    push_u64_dec(out, strtab.intern(&x.lower_gas_route_id) as u64);
+    out.push(',');
+    push_u64_dec(out, strtab.intern(&x.higher_gas_route_id) as u64);
+    out.push(',');
+    push_u64_dec(out, strtab.intern(x.dominance) as u64);
+    out.push(',');
+    push_compact_i128(out, x.delta_gas);
+    out.push(',');
+    push_compact_signed_u512(out, x.delta_non_gas_cost_wei);
+    out.push(']');
+}
+
+fn push_flat_eval_metric<'a>(
+    a_eu: &mut String,
+    a_es: &mut String,
+    a_ef: &mut String,
+    m: &CompactEvalMetrics,
+    strtab: &mut StrTab<'a>,
+) {
+    let fast_eq = m.ev_exact.denominator == 1
+        && m.revert_gas_cost_wei.is_zero()
+        && m.net_before_bribe_wei == m.net_after_bribe_wei
+        && m.ev_floor_wei == m.net_after_bribe_wei
+        && m.ev_exact.numerator == m.net_after_bribe_wei;
+    let flags = u64::from(m.bribe_within_policy_cap)
+        | (u64::from(m.eligible) << 1)
+        | (u64::from(fast_eq) << 2);
+
+    push_comma_if_nonempty(a_ef);
+    push_u64_dec(a_ef, flags);
+    a_ef.push(',');
+    match m.rejection_reason {
+        Some(r) => push_u64_dec(a_ef, strtab.intern(r) as u64),
+        None => a_ef.push_str("-1"),
+    }
+
+    push_comma_if_nonempty(a_eu);
+    push_u64_dec(a_eu, m.cand_idx as u64);
+    a_eu.push(',');
+    push_compact_u512(a_eu, m.gas_cost_wei);
+    a_eu.push(',');
+    push_compact_u512(a_eu, m.raw_max_bid_capacity_wei);
+    a_eu.push(',');
+    push_compact_u512(a_eu, m.policy_max_bribe_wei);
+
+    push_comma_if_nonempty(a_es);
+    if fast_eq {
+        push_compact_signed_u512(a_es, m.net_after_bribe_wei);
+    } else {
+        a_eu.push(',');
+        push_compact_u512(a_eu, m.revert_gas_cost_wei);
+        a_eu.push(',');
+        push_u64_dec(a_eu, m.ev_exact.denominator);
+
+        push_compact_signed_u512(a_es, m.net_before_bribe_wei);
+        a_es.push(',');
+        push_compact_signed_u512(a_es, m.net_after_bribe_wei);
+        a_es.push(',');
+        push_compact_signed_u512(a_es, m.ev_exact.numerator);
+        a_es.push(',');
+        push_compact_signed_u512(a_es, m.ev_floor_wei);
+    }
+}
+
+fn push_compact_decision_hdr(out: &mut String, dec: &CompactDecisionSealed) {
+    out.push('[');
+    push_compact_u256(out, dec.base_fee_wei);
+    out.push(',');
+    push_u64_dec(out, dec.ranked.len() as u64);
+    out.push(',');
+    push_u64_dec(out, dec.rejected.len() as u64);
+    out.push(',');
+    match dec.runner_up_xover_idx {
+        Some(x_idx) => push_u64_dec(out, x_idx as u64),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"");
+    if let Ok(hex_str) = std::str::from_utf8(&dec.decision_sha256) {
+        out.push_str(hex_str);
+    }
+    out.push_str("\"]");
 }
 
 /// Evaluate request and serialize directly into `{"ok":true,"result":...}` JSON,
-/// emitting the compact positional wire format when `req.compact_wire == Some(true)`.
+/// emitting the turbo compact positional + string/crossover-interned wire format when
+/// `req.compact_wire == Some(true)`.
 pub fn evaluate_reth_joint_block_wire_json(
     req: RethJointBlockRequest,
 ) -> Result<String, RethJointBlockError> {
@@ -1298,158 +2233,460 @@ pub fn evaluate_reth_joint_block_wire_json(
         });
     }
 
-    // Ultra-fast compact hot path when `include_crossovers == true`: delegates Stage 4 directly
-    // to `evaluate_reth_arbiter_wire_json` (zero EvaluatedRouteCandidate heap clones).
-    if req.include_crossovers {
-        let prepared = prepare_reth_joint_block(req, true, true)?;
-        let arbiter_wrapped = evaluate_reth_arbiter_wire_json(&prepared.arbiter_req)?;
-        let arbiter_body = arbiter_wrapped
-            .strip_prefix("{\"ok\":true,\"result\":")
-            .and_then(|s| s.strip_suffix('}'))
-            .ok_or_else(|| {
-                RethJointBlockError::InvalidInput(
-                    "unexpected arbiter compact wire envelope".to_owned(),
-                )
-            })?;
+    // Turbo single-pass compact wire path: zero intermediate JSON serialization,
+    // interned string & crossover tables, native arbitrary-precision JSON integers,
+    // zero-allocation Copy arbiter metrics, and single pre-sized SHA-256 buffer.
+    let prepared = prepare_reth_joint_block(req, false)?;
+    let validated_candidates = &prepared.candidates;
 
-        let meta = CompactJointMetaTuple(
-            prepared.block_number,
-            &prepared.norm_hash,
-            &prepared.clean_epoch,
-            prepared.probe_size_reth_wei,
-            prepared.exchange_rate_wad,
-            prepared.base_fee_wei,
+    let eth_redeemed_wei = mul_div_down(
+        prepared.probe_size_reth_wei,
+        prepared.exchange_rate_wad,
+        WAD_U256,
+    )
+    .ok_or(RethJointBlockError::Overflow("eth_redeemed_wei"))?;
+
+    let mut precomps: Vec<CandPrecomp> = Vec::with_capacity(validated_candidates.len());
+    for c in validated_candidates {
+        precomps.push(CandPrecomp::build(
+            c,
+            eth_redeemed_wei,
             prepared.inventory_reth_wei,
-            prepared.inventory_refill_cost_bps,
-            prepared.min_net_profit_wei,
-            prepared.max_bribe_share_bps,
-        );
-        let compact_direct: Vec<CompactDirectQuoteTuple<'_>> = prepared
-            .direct_quotes
-            .iter()
-            .map(CompactDirectQuoteTuple::from_ref)
-            .collect();
-
-        let ser_err = |_| {
-            RethJointBlockError::InvalidInput("compact response serialization failed".to_owned())
-        };
-        let meta_json = serde_json::to_string(&meta).map_err(ser_err)?;
-        let direct_json = serde_json::to_string(&compact_direct).map_err(ser_err)?;
-        let wsteth_json = serde_json::to_string(&prepared.wsteth_resp).map_err(ser_err)?;
-        let adj_json =
-            serde_json::to_string(&prepared.lifecycle_adjusted_pool_ids).map_err(ser_err)?;
-
-        let mut out = String::with_capacity(
-            256 + meta_json.len()
-                + direct_json.len()
-                + wsteth_json.len()
-                + arbiter_body.len()
-                + adj_json.len(),
-        );
-        out.push_str("{\"ok\":true,\"result\":{\"schema\":\"");
-        out.push_str(RETH_JOINT_BLOCK_COMPACT_SCHEMA);
-        out.push_str("\",\"meta\":");
-        out.push_str(&meta_json);
-        out.push_str(",\"direct_quotes\":");
-        out.push_str(&direct_json);
-        out.push_str(",\"wsteth_two_hop\":");
-        out.push_str(&wsteth_json);
-        out.push_str(",\"arbiter\":");
-        out.push_str(arbiter_body);
-        out.push_str(",\"lifecycle_adjusted_pool_ids\":");
-        out.push_str(&adj_json);
-        out.push_str(
-            ",\"execution_eligible\":false,\"release_permitted\":false,\
-             \"promotion_evaluated\":false,\"counts_toward_direct_5bps_gate\":false}}",
-        );
-        return Ok(out);
-    }
-
-    let resp = evaluate_reth_joint_block_inner(req, true)?;
-
-    let idx_by_route: HashMap<&str, usize> = resp
-        .candidates
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.route_id.as_str(), i))
-        .collect();
-
-    let compact_direct: Vec<CompactDirectQuoteTuple<'_>> = resp
-        .direct_quotes
-        .iter()
-        .map(CompactDirectQuoteTuple::from_ref)
-        .collect();
-    let compact_decision =
-        CompactArbiterDecisionTuple::from_decision(&resp.decision, &idx_by_route)?;
-    let mut compact_stress = Vec::with_capacity(resp.stress_regimes.len());
-    for sd in &resp.stress_regimes {
-        compact_stress.push(CompactArbiterDecisionTuple::from_decision(
-            sd,
-            &idx_by_route,
         )?);
     }
-    let compact_xovers: BTreeMap<&str, CompactArbiterCrossoverTuple<'_>> = resp
-        .family_crossovers
-        .iter()
-        .map(|(k, v)| (k.as_str(), CompactArbiterCrossoverTuple::from_ref(v)))
-        .collect();
 
-    let compact_arbiter = CompactArbiterEmbedded {
-        schema: RETH_ARBITER_COMPACT_SCHEMA,
-        meta: CompactArbiterMetaTuple(
-            resp.block_number,
-            &resp.block_hash,
-            &resp.collateral_epoch_id,
-            resp.probe_size_reth_wei,
-            resp.exchange_rate_wad,
-            resp.inventory_reth_wei,
-            resp.min_net_profit_wei,
-            resp.max_bribe_share_bps,
-            resp.decision.eth_redeemed_wei,
-        ),
-        candidates: &resp.candidates,
-        decision: compact_decision,
-        stress_decisions: compact_stress,
-        family_crossovers: compact_xovers,
-        pair_crossovers: &[],
-        anti_self_bid_audit: None,
-        execution_eligible: false,
-        release_permitted: false,
-        promotion_evaluated: false,
-        counts_toward_direct_5bps_gate: false,
+    let mut eth_tail = String::with_capacity(64);
+    eth_tail.push_str(",\"eth_redeemed_wei\":");
+    push_u256_dec(&mut eth_tail, eth_redeemed_wei);
+    eth_tail.push_str(",\"ev_exact\":{\"denominator\":");
+
+    let mut meta_prefix = String::with_capacity(256);
+    meta_prefix.push_str(",\"block_hash\":");
+    push_json_escaped_str(&mut meta_prefix, &prepared.norm_hash);
+    meta_prefix.push_str(",\"block_number\":");
+    push_u64_dec(&mut meta_prefix, prepared.block_number);
+    meta_prefix.push_str(",\"collateral_epoch_id\":");
+    push_json_escaped_str(&mut meta_prefix, &prepared.clean_epoch);
+    meta_prefix.push_str(",\"counts_toward_direct_5bps_gate\":false,\"eth_redeemed_wei\":");
+    push_u256_dec(&mut meta_prefix, eth_redeemed_wei);
+    meta_prefix.push_str(",\"exchange_rate_wad\":");
+    push_u256_dec(&mut meta_prefix, prepared.exchange_rate_wad);
+    meta_prefix.push_str(",\"execution_eligible\":false,\"has_eligible_route\":");
+
+    let mut meta_mid = String::with_capacity(160);
+    meta_mid.push_str(",\"inventory_reth_wei\":");
+    push_u256_dec(&mut meta_mid, prepared.inventory_reth_wei);
+    meta_mid.push_str(",\"max_bribe_share_bps\":");
+    push_u64_dec(&mut meta_mid, u64::from(prepared.max_bribe_share_bps));
+    meta_mid.push_str(",\"min_net_profit_wei\":");
+    push_u256_dec(&mut meta_mid, prepared.min_net_profit_wei);
+    meta_mid.push_str(",\"promotion_evaluated\":false,\"ranked_eligible\":[");
+
+    let mut meta_tail = String::with_capacity(96);
+    meta_tail.push_str("],\"release_permitted\":false,\"reth_burn_wei\":");
+    push_u256_dec(&mut meta_tail, prepared.probe_size_reth_wei);
+    meta_tail.push_str(",\"runner_up_crossover\":");
+
+    let mut xovers = XoverTab::with_capacity(8);
+    let mut sha_buf = String::with_capacity(12_288);
+    let primary_dec = arbitrate_joint_compact_decision(
+        prepared.base_fee_wei,
+        prepared.min_net_profit_wei,
+        prepared.max_bribe_share_bps,
+        validated_candidates,
+        &precomps,
+        &eth_tail,
+        &meta_prefix,
+        &meta_mid,
+        &meta_tail,
+        &mut xovers,
+        &mut sha_buf,
+    )?;
+
+    let mut stress_decs = Vec::with_capacity(prepared.stress_base_fees_wei.len());
+    for stress_bf in &prepared.stress_base_fees_wei {
+        stress_decs.push(arbitrate_joint_compact_decision(
+            stress_bf.0,
+            prepared.min_net_profit_wei,
+            prepared.max_bribe_share_bps,
+            validated_candidates,
+            &precomps,
+            &eth_tail,
+            &meta_prefix,
+            &meta_mid,
+            &meta_tail,
+            &mut xovers,
+            &mut sha_buf,
+        )?);
+    }
+
+    let mut family_crossovers: Vec<(String, usize)> = Vec::new();
+    if prepared.include_crossovers {
+        let mut best_idx_by_fam: BTreeMap<&'static str, (usize, U512)> = BTreeMap::new();
+        for (idx, cand) in validated_candidates.iter().enumerate() {
+            let total_cost = cand
+                .eth_in_wei
+                .to_u512()
+                .checked_add(cand.extra_cost_wei.to_u512())
+                .ok_or(RethArbiterError::Overflow("family_winner_cost"))?;
+            let fam_key = cand.route_family.as_str();
+            let replace = match best_idx_by_fam.get(fam_key) {
+                None => true,
+                Some(&(ex_idx, ex_cost)) => {
+                    let ex = &validated_candidates[ex_idx];
+                    (total_cost, cand.gas_used, cand.route_id.as_str())
+                        < (ex_cost, ex.gas_used, ex.route_id.as_str())
+                }
+            };
+            if replace {
+                best_idx_by_fam.insert(fam_key, (idx, total_cost));
+            }
+        }
+        let families: Vec<(&'static str, usize)> = best_idx_by_fam
+            .into_iter()
+            .map(|(k, (i, _))| (k, i))
+            .collect();
+        family_crossovers.reserve(families.len() * families.len() / 2);
+        for i in 0..families.len() {
+            for j in (i + 1)..families.len() {
+                let (fam_a, idx_a) = families[i];
+                let (fam_b, idx_b) = families[j];
+                let pair_key = format!("{fam_a}__vs__{fam_b}");
+                let x_idx = xovers.get_or_compute(idx_a, idx_b, validated_candidates, false)?;
+                family_crossovers.push((pair_key, x_idx));
+            }
+        }
+    }
+
+    let mut strtab = StrTab::with_capacity(32);
+    let mut out = String::with_capacity(13_312);
+
+    out.push_str("{\"ok\":true,\"result\":{\"schema\":\"");
+    out.push_str(RETH_JOINT_BLOCK_COMPACT_SCHEMA);
+
+    // 1. meta (11 elements)
+    out.push_str("\",\"meta\":[");
+    push_u64_dec(&mut out, prepared.block_number);
+    out.push(',');
+    push_u64_dec(&mut out, strtab.intern(&prepared.norm_hash) as u64);
+    out.push(',');
+    push_u64_dec(&mut out, strtab.intern(&prepared.clean_epoch) as u64);
+    out.push(',');
+    push_compact_u256(&mut out, prepared.probe_size_reth_wei);
+    out.push(',');
+    push_compact_u256(&mut out, prepared.exchange_rate_wad);
+    out.push(',');
+    push_compact_u256(&mut out, prepared.base_fee_wei);
+    out.push(',');
+    push_compact_u256(&mut out, prepared.inventory_reth_wei);
+    out.push(',');
+    push_u64_dec(&mut out, u64::from(prepared.inventory_refill_cost_bps));
+    out.push(',');
+    push_compact_u256(&mut out, prepared.min_net_profit_wei);
+    out.push(',');
+    push_u64_dec(&mut out, u64::from(prepared.max_bribe_share_bps));
+    out.push(',');
+    push_compact_u256(&mut out, eth_redeemed_wei);
+
+    // 2. direct_quotes (list of 10-element tuples)
+    out.push_str("],\"direct_quotes\":[");
+    for (idx, q) in prepared.direct_quotes.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('[');
+        push_u64_dec(&mut out, strtab.intern(&q.pool_id) as u64);
+        out.push(',');
+        push_u64_dec(&mut out, strtab.intern(&q.venue) as u64);
+        out.push(',');
+        push_compact_opt_u256(&mut out, q.eth_in_wei);
+        out.push(',');
+        push_u64_dec(&mut out, strtab.intern(q.status) as u64);
+        out.push(',');
+        push_json_bool(&mut out, q.executable_in_active_tick);
+        out.push(',');
+        push_json_bool(&mut out, q.crosses_active_tick);
+        out.push(',');
+        push_compact_opt_u256(&mut out, q.effective_cost_wad);
+        out.push(',');
+        push_json_opt_i64(&mut out, q.spread_bps);
+        out.push(',');
+        push_compact_opt_u256(&mut out, q.max_in_tick_reth_wei);
+        out.push(',');
+        push_compact_opt_u256(&mut out, q.sqrt_price_next);
+        out.push(']');
+    }
+
+    // 3. wsteth_two_hop (18-element flat tuple: 11 hdr + w_meta + w_rm, w_u, w_ou, w_s, w_os, w_fs)
+    let wst = &prepared.wsteth_resp;
+    out.push_str("],\"wsteth_two_hop\":[");
+    push_u64_dec(&mut out, strtab.intern(wst.eth_in_unit) as u64);
+    out.push(',');
+    push_u64_dec(&mut out, strtab.intern(wst.wsteth_intermediate_unit) as u64);
+    out.push(',');
+    push_u64_dec(&mut out, strtab.intern(wst.reth_out_unit) as u64);
+    out.push(',');
+    push_u64_dec(&mut out, strtab.intern(wst.leg1_pool_id) as u64);
+    out.push(',');
+    push_u64_dec(&mut out, strtab.intern(EKUBO_ETH_WSTETH_VENUE) as u64);
+    out.push(',');
+    push_u64_dec(&mut out, EKUBO_ETH_WSTETH_FEE_U64);
+    out.push(',');
+    push_u64_dec(&mut out, strtab.intern(wst.leg2_pool_ids[0]) as u64);
+    out.push(',');
+    push_u64_dec(&mut out, strtab.intern(wst.leg2_pool_ids[1]) as u64);
+    out.push(',');
+    push_u64_dec(
+        &mut out,
+        strtab.intern(UNIV4_WSTETH_RETH_SECONDARY_VENUE) as u64,
+    );
+    out.push(',');
+    push_u64_dec(
+        &mut out,
+        strtab.intern(UNIV4_WSTETH_RETH_PRIMARY_VENUE) as u64,
+    );
+    out.push(',');
+    push_u64_dec(&mut out, wst.max_ticks as u64);
+    out.push_str(",[");
+
+    // wsteth meta (9 elements)
+    let first_pq = wst
+        .results
+        .first()
+        .and_then(|r| r.pool_quotes.get(CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS[0]));
+    let ex_rate = first_pq.and_then(|q| q.exchange_rate_wad);
+    let gas_used = first_pq.and_then(|q| q.gas_used);
+    let base_fee = first_pq.and_then(|q| q.base_fee_wei);
+    let gas_cost = wst.results.iter().find_map(|r| {
+        r.pool_quotes.values().find_map(|q| {
+            if q.status == "quoted" {
+                q.gas_cost_wei
+            } else {
+                None
+            }
+        })
+    });
+    let first_be = wst.results.iter().find_map(|r| r.gas_breakeven.as_ref());
+
+    push_compact_opt_u256(&mut out, ex_rate);
+    out.push(',');
+    push_json_opt_u64(&mut out, gas_used);
+    out.push(',');
+    push_compact_opt_u256(&mut out, base_fee);
+    out.push(',');
+    push_compact_opt_u256(&mut out, gas_cost);
+    out.push(',');
+    push_json_opt_u64(&mut out, first_be.map(|b| b.atomic_gas_used));
+    out.push(',');
+    push_json_opt_u64(&mut out, first_be.map(|b| b.competitor_gas_used));
+    out.push(',');
+    push_compact_opt_u256(&mut out, first_be.map(|b| b.atomic_gas_cost_wei));
+    out.push(',');
+    push_compact_opt_u256(&mut out, first_be.map(|b| b.competitor_gas_cost_wei));
+    out.push(',');
+    push_compact_opt_signed_u256(&mut out, first_be.map(|b| b.gas_savings_wei));
+
+    let n_wrows = wst.results.len();
+    let mut wbufs = FlatWstethBufs {
+        w_rm: String::with_capacity(n_wrows * 16),
+        w_u: String::with_capacity(n_wrows * 176),
+        w_ou: String::with_capacity(n_wrows * 128),
+        w_s: String::with_capacity(n_wrows * 36),
+        w_os: String::with_capacity(n_wrows * 80),
+        w_fs: String::with_capacity(n_wrows * 8),
     };
+    for row in &wst.results {
+        let p0 = row
+            .pool_quotes
+            .get(CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS[0])
+            .ok_or_else(|| {
+                RethJointBlockError::InvalidInput(
+                    "missing canonical secondary pool quote".to_owned(),
+                )
+            })?;
+        let p1 = row
+            .pool_quotes
+            .get(CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS[1])
+            .ok_or_else(|| {
+                RethJointBlockError::InvalidInput("missing canonical primary pool quote".to_owned())
+            })?;
+        let sel_slot = row.selected_v4_pool_id.and_then(|pid| {
+            CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS
+                .iter()
+                .position(|&c| c == pid)
+        });
+        let row_eth_red = p0.eth_redeemed_wei.or(p1.eth_redeemed_wei);
 
-    let compact = CompactJointBlockResponse {
-        schema: RETH_JOINT_BLOCK_COMPACT_SCHEMA,
-        meta: CompactJointMetaTuple(
-            resp.block_number,
-            &resp.block_hash,
-            &resp.collateral_epoch_id,
-            resp.probe_size_reth_wei,
-            resp.exchange_rate_wad,
-            resp.base_fee_wei,
-            resp.inventory_reth_wei,
-            resp.inventory_refill_cost_bps,
-            resp.min_net_profit_wei,
-            resp.max_bribe_share_bps,
-        ),
-        direct_quotes: compact_direct,
-        wsteth_two_hop: &resp.wsteth_two_hop,
-        arbiter: compact_arbiter,
-        lifecycle_adjusted_pool_ids: &resp.lifecycle_adjusted_pool_ids,
-        execution_eligible: false,
-        release_permitted: false,
-        promotion_evaluated: false,
-        counts_toward_direct_5bps_gate: false,
-    };
+        push_comma_if_nonempty(&mut wbufs.w_u);
+        push_compact_u256(&mut wbufs.w_u, row.reth_out_wei);
+        push_comma_if_nonempty(&mut wbufs.w_ou);
+        push_compact_opt_u256(&mut wbufs.w_ou, row_eth_red);
 
-    serde_json::to_string(&OkWrap {
-        ok: true,
-        result: compact,
-    })
-    .map_err(|_| {
-        RethJointBlockError::InvalidInput("compact response serialization failed".to_owned())
-    })
+        let m0 = push_flat_wsteth_pool_quote(&mut wbufs, p0, &mut strtab)?;
+        let m1 = push_flat_wsteth_pool_quote(&mut wbufs, p1, &mut strtab)?;
+
+        let be_fl: i64 = match row.gas_breakeven.as_ref() {
+            Some(be) => {
+                push_comma_if_nonempty(&mut wbufs.w_s);
+                push_compact_signed_u256(&mut wbufs.w_s, be.atomic_net_before_bribe_wei);
+                wbufs.w_s.push(',');
+                push_compact_signed_u256(&mut wbufs.w_s, be.competitor_net_before_bribe_wei);
+
+                push_comma_if_nonempty(&mut wbufs.w_u);
+                push_u64_dec(&mut wbufs.w_u, be.atomic_breakeven_spread_bps);
+                wbufs.w_u.push(',');
+                push_u64_dec(&mut wbufs.w_u, be.competitor_breakeven_spread_bps);
+
+                i64::from(be.atomic_profitable) | (i64::from(be.competitor_profitable) << 1)
+            }
+            None => -1,
+        };
+
+        push_comma_if_nonempty(&mut wbufs.w_rm);
+        match sel_slot {
+            Some(s) => push_u64_dec(&mut wbufs.w_rm, s as u64),
+            None => wbufs.w_rm.push_str("-1"),
+        }
+        wbufs.w_rm.push(',');
+        push_u64_dec(&mut wbufs.w_rm, row.quoted_pool_count as u64);
+        wbufs.w_rm.push(',');
+        push_u64_dec(&mut wbufs.w_rm, strtab.intern(row.status) as u64);
+        wbufs.w_rm.push(',');
+        push_u64_dec(&mut wbufs.w_rm, m0);
+        wbufs.w_rm.push(',');
+        push_u64_dec(&mut wbufs.w_rm, m1);
+        wbufs.w_rm.push(',');
+        push_i64_dec(&mut wbufs.w_rm, be_fl);
+    }
+
+    out.push_str("],[");
+    out.push_str(&wbufs.w_rm);
+    out.push_str("],[");
+    out.push_str(&wbufs.w_u);
+    out.push_str("],[");
+    out.push_str(&wbufs.w_ou);
+    out.push_str("],[");
+    out.push_str(&wbufs.w_s);
+    out.push_str("],[");
+    out.push_str(&wbufs.w_os);
+    out.push_str("],[");
+    out.push_str(&wbufs.w_fs);
+    out.push_str("]],\"arbiter\":[[");
+
+    // 4a. arbiter candidates (list of 17-element tuples; appends gross_spread_wei & inventory_ok ONCE)
+    for (idx, (c, pre)) in validated_candidates.iter().zip(precomps.iter()).enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('[');
+        push_u64_dec(&mut out, strtab.intern(&c.route_id) as u64);
+        out.push(',');
+        push_u64_dec(&mut out, strtab.intern(c.route_family.as_str()) as u64);
+        out.push(',');
+        push_u64_dec(&mut out, strtab.intern(c.path_tier.as_str()) as u64);
+        out.push(',');
+        push_u64_dec(&mut out, strtab.intern(&c.venue) as u64);
+        out.push_str(",[");
+        for (pidx, pid) in c.pool_ids.iter().enumerate() {
+            if pidx > 0 {
+                out.push(',');
+            }
+            push_u64_dec(&mut out, strtab.intern(pid) as u64);
+        }
+        out.push_str("],");
+        push_compact_u256(&mut out, c.eth_in_wei);
+        out.push(',');
+        push_u64_dec(&mut out, c.gas_used);
+        out.push(',');
+        push_compact_u256(&mut out, c.bribe_wei);
+        out.push(',');
+        push_compact_u256(&mut out, c.extra_cost_wei);
+        out.push(',');
+        push_compact_u256(&mut out, c.opportunity_cost_wei);
+        out.push(',');
+        push_u64_dec(&mut out, u64::from(c.win_prob_bps));
+        out.push(',');
+        push_u64_dec(&mut out, u64::from(c.revert_prob_bps));
+        out.push(',');
+        push_u64_dec(&mut out, c.revert_gas_used);
+        out.push(',');
+        push_u64_dec(&mut out, c.effective_revert_gas_used);
+        out.push(',');
+        push_compact_u256(&mut out, c.requires_inventory_reth_wei);
+        out.push(',');
+        push_compact_signed_u512(&mut out, pre.gross_spread_wei);
+        out.push(',');
+        push_json_bool(&mut out, pre.inventory_ok);
+        out.push(']');
+    }
+
+    // 4b. interned crossovers table (each unique crossover serialized ONCE)
+    out.push_str("],[");
+    for (idx, xv) in xovers.items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_compact_crossover_tuple(&mut out, xv, &mut strtab);
+    }
+
+    // 4c. decision headers (primary at [0], stress at [1..]) + flat eval buffers (a_eu, a_es, a_ef)
+    let total_evals: usize = (1 + stress_decs.len()) * validated_candidates.len();
+    let mut a_eu = String::with_capacity(total_evals * 64);
+    let mut a_es = String::with_capacity(total_evals * 24);
+    let mut a_ef = String::with_capacity(total_evals * 6);
+
+    out.push_str("],[");
+    push_compact_decision_hdr(&mut out, &primary_dec);
+    for m in primary_dec.ranked.iter().chain(primary_dec.rejected.iter()) {
+        push_flat_eval_metric(&mut a_eu, &mut a_es, &mut a_ef, m, &mut strtab);
+    }
+    for sd in &stress_decs {
+        out.push(',');
+        push_compact_decision_hdr(&mut out, sd);
+        for m in sd.ranked.iter().chain(sd.rejected.iter()) {
+            push_flat_eval_metric(&mut a_eu, &mut a_es, &mut a_ef, m, &mut strtab);
+        }
+    }
+    out.push_str("],[");
+    out.push_str(&a_eu);
+    out.push_str("],[");
+    out.push_str(&a_es);
+    out.push_str("],[");
+    out.push_str(&a_ef);
+
+    // 4d. family_crossovers (list of [pair_key_si, xover_idx])
+    out.push_str("],[");
+    for (idx, (pk, x_idx)) in family_crossovers.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('[');
+        push_u64_dec(&mut out, strtab.intern(pk) as u64);
+        out.push(',');
+        push_u64_dec(&mut out, *x_idx as u64);
+        out.push(']');
+    }
+    out.push_str("]],\"lifecycle_adjusted_pool_ids\":[");
+
+    // 5. lifecycle_adjusted_pool_ids
+    for (idx, pid) in prepared.lifecycle_adjusted_pool_ids.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_u64_dec(&mut out, strtab.intern(pid) as u64);
+    }
+    out.push_str(
+        "],\"execution_eligible\":false,\"release_permitted\":false,\
+         \"promotion_evaluated\":false,\"counts_toward_direct_5bps_gate\":false,\"strs\":[",
+    );
+    for (idx, s) in strtab.strs.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_escaped_str(&mut out, s);
+    }
+    out.push_str("]}}");
+    Ok(out)
 }
 
 // --------------------------------------------------------------------------- unit tests
@@ -1461,7 +2698,9 @@ mod tests {
         EKUBO_ETH_RETH_FEE_U64, EKUBO_ETH_RETH_VENUE, ekubo_tick_to_fixed_sqrt_ratio_x128,
         ekubo_to_fixed_x128, uniswap_tick_to_sqrt_price_x96,
     };
-    use crate::reth_arbiter::RouteFamily;
+    use crate::reth_arbiter::{
+        RethArbiterCandidateInput, RethArbiterRequest, evaluate_reth_arbiter,
+    };
     use crate::wsteth_two_hop::{
         EKUBO_CORE, EKUBO_ETH_WSTETH_FEE_U64, EKUBO_ETH_WSTETH_POOL_CONFIG,
         EKUBO_ETH_WSTETH_POOL_ID, EKUBO_ETH_WSTETH_TICK_SPACING, EKUBO_ETH_WSTETH_VENUE,
@@ -1469,8 +2708,7 @@ mod tests {
         UNIV4_WSTETH_RETH_PRIMARY_POOL_ID, UNIV4_WSTETH_RETH_PRIMARY_TICK_SPACING,
         UNIV4_WSTETH_RETH_PRIMARY_VENUE, UNIV4_WSTETH_RETH_SECONDARY_LP_FEE,
         UNIV4_WSTETH_RETH_SECONDARY_POOL_ID, UNIV4_WSTETH_RETH_SECONDARY_TICK_SPACING,
-        UNIV4_WSTETH_RETH_SECONDARY_VENUE, WSTETH_TOKEN, WSTETH_TWO_HOP_COMPACT_SCHEMA,
-        WSTETH_TWO_HOP_SCHEMA, ZERO_ADDRESS,
+        UNIV4_WSTETH_RETH_SECONDARY_VENUE, WSTETH_TOKEN, WSTETH_TWO_HOP_SCHEMA, ZERO_ADDRESS,
     };
     use serde_json::{Value, json};
 
@@ -1960,16 +3198,22 @@ mod tests {
             compact_val["result"]["schema"],
             RETH_JOINT_BLOCK_COMPACT_SCHEMA
         );
+        assert!(compact_val["result"]["strs"].is_array());
+        assert!(compact_val["result"]["wsteth_two_hop"].is_array());
         assert_eq!(
-            compact_val["result"]["wsteth_two_hop"]["schema"],
-            WSTETH_TWO_HOP_COMPACT_SCHEMA
+            compact_val["result"]["wsteth_two_hop"]
+                .as_array()
+                .unwrap()
+                .len(),
+            18
+        );
+        assert!(compact_val["result"]["arbiter"].is_array());
+        assert_eq!(
+            compact_val["result"]["arbiter"].as_array().unwrap().len(),
+            7
         );
         assert_eq!(
-            compact_val["result"]["arbiter"]["schema"],
-            RETH_ARBITER_COMPACT_SCHEMA
-        );
-        assert_eq!(
-            compact_val["result"]["arbiter"]["decision"][4],
+            compact_val["result"]["arbiter"][2][0][4],
             verbose_val["result"]["decision"]["decision_sha256"]
         );
         assert_eq!(compact_val["result"]["execution_eligible"], false);
@@ -1979,7 +3223,7 @@ mod tests {
             compact_val["result"]["counts_toward_direct_5bps_gate"],
             false
         );
-        assert!(compact_str.len() < verbose_str.len());
+        assert!(compact_str.len() * 10 < verbose_str.len());
     }
 
     #[test]

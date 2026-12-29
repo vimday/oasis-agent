@@ -1008,12 +1008,12 @@ def test_joint_block_compact_vs_verbose_equivalence_and_hostile_fail_closed(
 
     # Tampered primary decision_sha256 (wrong digest AND non-hex) fails closed!
     bad_compact_sha = copy.deepcopy(raw_compact["result"])
-    bad_compact_sha["arbiter"]["decision"][4] = "0" * 64
+    bad_compact_sha["arbiter"][2][0][4] = "0" * 64
     with pytest.raises(FastpathCallError, match="decision_sha256 verification failed"):
         _decode_reth_joint_block_compact(bad_compact_sha)
 
     bad_compact_hex = copy.deepcopy(raw_compact["result"])
-    bad_compact_hex["arbiter"]["decision"][4] = "not-a-sha256"
+    bad_compact_hex["arbiter"][2][0][4] = "not-a-sha256"
     with pytest.raises(FastpathCallError, match="invalid decision_sha256"):
         _decode_reth_joint_block_compact(bad_compact_hex)
 
@@ -1024,16 +1024,21 @@ def test_joint_block_compact_vs_verbose_equivalence_and_hostile_fail_closed(
 
     # Tampered stress_regimes[0] decision_sha256 fails closed!
     bad_stress_sha = copy.deepcopy(raw_compact["result"])
-    bad_stress_sha["arbiter"]["stress_decisions"][0][4] = "a" * 64
+    bad_stress_sha["arbiter"][2][1][4] = "a" * 64
     with pytest.raises(FastpathCallError, match="stress_regimes\\[0\\] decision_sha256"):
         _decode_reth_joint_block_compact(bad_stress_sha)
 
-    # Mutated EV payload with original decision_sha256 fails closed!
-    bad_ev_tamper = copy.deepcopy(raw_compact["result"])
-    orig_ev = int(bad_ev_tamper["arbiter"]["decision"][1][0][11])
-    bad_ev_tamper["arbiter"]["decision"][1][0][11] = str(orig_ev + 1)
+    # Mutated EV payload (both native int and canonical str) with original sha256 fails closed!
+    bad_ev_tamper_int = copy.deepcopy(raw_compact["result"])
+    orig_ev = int(bad_ev_tamper_int["arbiter"][4][0])
+    bad_ev_tamper_int["arbiter"][4][0] = orig_ev + 1
     with pytest.raises(FastpathCallError, match="decision_sha256 verification failed"):
-        _decode_reth_joint_block_compact(bad_ev_tamper)
+        _decode_reth_joint_block_compact(bad_ev_tamper_int)
+
+    bad_ev_tamper_str = copy.deepcopy(raw_compact["result"])
+    bad_ev_tamper_str["arbiter"][4][0] = str(orig_ev + 1)
+    with pytest.raises(FastpathCallError, match="decision_sha256 verification failed"):
+        _decode_reth_joint_block_compact(bad_ev_tamper_str)
 
     # 6h. Missing C-ABI export fails closed cleanly.
     saved = bridge._eval_reth_joint_block_fn
@@ -1043,6 +1048,278 @@ def test_joint_block_compact_vs_verbose_equivalence_and_hostile_fail_closed(
             bridge.evaluate_reth_joint_block(valid_req)
     finally:
         bridge._eval_reth_joint_block_fn = saved
+
+
+def test_joint_block_compact_wire_hostile_corruption_and_parity_edge_cases(
+    bridge: FastpathBridge,
+) -> None:
+    """Exhaustive hostile compact-wire corruption (arity, strtab, float, bool, authority, sha256)
+    and compact == verbose bit-for-bit parity across boundary, unusable, and lifecycle blocks."""
+    direct_pools = _build_direct_pools()
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+    valid_req = _build_joint_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+        pool_lifecycle_adjustments={
+            EKUBO_ETH_RETH_POOL_ID: {
+                "win_prob_bps": 9_000,
+                "revert_prob_bps": 500,
+                "revert_gas_used": 95_000,
+                "opportunity_cost_wei": 12_345,
+            }
+        },
+        collateral_epoch_id='epoch:quoted"26734269\\é',
+    )
+
+    # Bit-for-bit equivalence on lifecycle + escaped/non-ASCII epoch_id + all-unusable + no-xover.
+    for case_req in (
+        valid_req,
+        _build_joint_request(
+            direct_pools=_build_direct_pools(e8_liq=DIRECT_V4_E8_SHALLOW_LIQ),
+            wsteth_ekubo=wsteth_ekubo,
+            wsteth_v4=wsteth_v4,
+            include_crossovers=False,
+            stress_base_fees_wei=(),
+        ),
+        _build_joint_request(
+            direct_pools=_build_direct_pools(ekubo_usable=False, c1_usable=False, e8_usable=False),
+            wsteth_ekubo=_build_wsteth_states(usable=False)[0],
+            wsteth_v4=_build_wsteth_states(usable=False)[1],
+            inventory_reth_wei=PROBE_RETH_WEI,
+        ),
+    ):
+        san = _sanitize_reth_joint_block_value(case_req, "request")
+        assert isinstance(san, dict)
+        raw_v = _call_raw_c_abi(bridge, pydantic_core.to_json(san))
+        raw_c = _call_raw_c_abi(bridge, pydantic_core.to_json({**san, "compact_wire": True}))
+        assert raw_v["ok"] is True and raw_c["ok"] is True
+        dec_v = _decode_reth_joint_block_result(raw_v["result"])
+        dec_c = _decode_reth_joint_block_compact(raw_c["result"])
+        assert dec_c == dec_v
+        _assert_no_floats(dec_c)
+
+    # Base compact payload for hostile mutation tests.
+    san = _sanitize_reth_joint_block_value(valid_req, "request")
+    assert isinstance(san, dict)
+    base_compact: dict[str, Any] = _call_raw_c_abi(
+        bridge, pydantic_core.to_json({**san, "compact_wire": True})
+    )["result"]
+    assert _decode_reth_joint_block_compact(base_compact)["execution_eligible"] is False
+
+    # 1. Wrong tuple arities & flat buffer truncation/overlength fail closed.
+    bad_meta = copy.deepcopy(base_compact)
+    bad_meta["meta"].pop()
+    with pytest.raises(FastpathCallError, match="11-element"):
+        _decode_reth_joint_block_compact(bad_meta)
+
+    bad_dq = copy.deepcopy(base_compact)
+    bad_dq["direct_quotes"][0].pop()
+    with pytest.raises(FastpathCallError, match="10-element"):
+        _decode_reth_joint_block_compact(bad_dq)
+
+    bad_wst = copy.deepcopy(base_compact)
+    bad_wst["wsteth_two_hop"].pop()
+    with pytest.raises(FastpathCallError, match="18-element"):
+        _decode_reth_joint_block_compact(bad_wst)
+
+    bad_wrm = copy.deepcopy(base_compact)
+    bad_wrm["wsteth_two_hop"][12].pop()
+    with pytest.raises(FastpathCallError, match="w_rm"):
+        _decode_reth_joint_block_compact(bad_wrm)
+
+    bad_wmode = copy.deepcopy(base_compact)
+    bad_wmode["wsteth_two_hop"][12][3] = 9
+    with pytest.raises(FastpathCallError, match="invalid pool mode"):
+        _decode_reth_joint_block_compact(bad_wmode)
+
+    # Truncated and trailing-element flat buffers in wsteth_two_hop fail closed!
+    for buf_idx in (13, 14, 15, 16, 17):
+        if base_compact["wsteth_two_hop"][buf_idx]:
+            trunc_w = copy.deepcopy(base_compact)
+            trunc_w["wsteth_two_hop"][buf_idx].pop()
+            with pytest.raises(FastpathCallError, match="truncated flat buffer"):
+                _decode_reth_joint_block_compact(trunc_w)
+        over_w = copy.deepcopy(base_compact)
+        over_w["wsteth_two_hop"][buf_idx].append(0)
+        with pytest.raises(FastpathCallError, match="flat buffer length mismatch"):
+            _decode_reth_joint_block_compact(over_w)
+
+    bad_arb = copy.deepcopy(base_compact)
+    bad_arb["arbiter"].pop()
+    with pytest.raises(FastpathCallError, match="7-element"):
+        _decode_reth_joint_block_compact(bad_arb)
+
+    bad_cand = copy.deepcopy(base_compact)
+    bad_cand["arbiter"][0][0].pop()
+    with pytest.raises(FastpathCallError, match="17-element"):
+        _decode_reth_joint_block_compact(bad_cand)
+
+    bad_xover = copy.deepcopy(base_compact)
+    bad_xover["arbiter"][1][0].pop()
+    with pytest.raises(FastpathCallError, match="8-element"):
+        _decode_reth_joint_block_compact(bad_xover)
+
+    bad_dec = copy.deepcopy(base_compact)
+    bad_dec["arbiter"][2][0].pop()
+    with pytest.raises(FastpathCallError, match="5-element"):
+        _decode_reth_joint_block_compact(bad_dec)
+
+    bad_empty_decs = copy.deepcopy(base_compact)
+    bad_empty_decs["arbiter"][2] = []
+    with pytest.raises(FastpathCallError, match="section types invalid"):
+        _decode_reth_joint_block_compact(bad_empty_decs)
+
+    # Truncated and trailing-element flat buffers in arbiter fail closed!
+    for arb_idx in (3, 4):
+        trunc_a = copy.deepcopy(base_compact)
+        trunc_a["arbiter"][arb_idx].pop()
+        with pytest.raises(FastpathCallError, match="truncated flat buffer"):
+            _decode_reth_joint_block_compact(trunc_a)
+
+        over_a = copy.deepcopy(base_compact)
+        over_a["arbiter"][arb_idx].append(0)
+        with pytest.raises(FastpathCallError, match="flat buffer length mismatch"):
+            _decode_reth_joint_block_compact(over_a)
+
+    bad_aef_odd = copy.deepcopy(base_compact)
+    bad_aef_odd["arbiter"][5].pop()
+    with pytest.raises(FastpathCallError, match="a_ef"):
+        _decode_reth_joint_block_compact(bad_aef_odd)
+
+    bad_aef_over = copy.deepcopy(base_compact)
+    bad_aef_over["arbiter"][5].extend([7, -1])
+    with pytest.raises(FastpathCallError, match="flat buffer length mismatch"):
+        _decode_reth_joint_block_compact(bad_aef_over)
+
+    bad_aef_flag = copy.deepcopy(base_compact)
+    bad_aef_flag["arbiter"][5][0] = 8
+    with pytest.raises(FastpathCallError, match="invalid flags"):
+        _decode_reth_joint_block_compact(bad_aef_flag)
+
+    bad_aef_rej = copy.deepcopy(base_compact)
+    bad_aef_rej["arbiter"][5][1] = len(base_compact["strs"])
+    with pytest.raises(FastpathCallError, match="string table index"):
+        _decode_reth_joint_block_compact(bad_aef_rej)
+
+    # Invalid crossover table index (OOB, negative, bool, float) fails closed!
+    for bad_xi in (len(base_compact["arbiter"][1]), -1, True, 0.0, "0"):
+        bad_dec_xi = copy.deepcopy(base_compact)
+        bad_dec_xi["arbiter"][2][0][3] = bad_xi
+        with pytest.raises(FastpathCallError, match="crossover table index"):
+            _decode_reth_joint_block_compact(bad_dec_xi)
+
+        bad_fx_xi = copy.deepcopy(base_compact)
+        bad_fx_xi["arbiter"][6][0][1] = bad_xi
+        with pytest.raises(FastpathCallError, match="crossover table index"):
+            _decode_reth_joint_block_compact(bad_fx_xi)
+
+    # 2. Invalid string table & invalid string table indices (OOB, neg, bool, float, empty str).
+    bad_strtab_empty = copy.deepcopy(base_compact)
+    bad_strtab_empty["strs"][0] = ""
+    with pytest.raises(FastpathCallError, match="strs"):
+        _decode_reth_joint_block_compact(bad_strtab_empty)
+
+    for bad_idx in (len(base_compact["strs"]), -1, True, 0.0, "0", None):
+        bad_meta_si = copy.deepcopy(base_compact)
+        bad_meta_si["meta"][1] = bad_idx
+        with pytest.raises(FastpathCallError, match="string table index"):
+            _decode_reth_joint_block_compact(bad_meta_si)
+
+        bad_dq_si = copy.deepcopy(base_compact)
+        bad_dq_si["direct_quotes"][0][0] = bad_idx
+        with pytest.raises(FastpathCallError, match="string table index"):
+            _decode_reth_joint_block_compact(bad_dq_si)
+
+        bad_cand_si = copy.deepcopy(base_compact)
+        bad_cand_si["arbiter"][0][0][0] = bad_idx
+        with pytest.raises(FastpathCallError, match="string table index"):
+            _decode_reth_joint_block_compact(bad_cand_si)
+
+        bad_adj_si = copy.deepcopy(base_compact)
+        bad_adj_si["lifecycle_adjusted_pool_ids"][0] = bad_idx
+        with pytest.raises(FastpathCallError, match="string table index"):
+            _decode_reth_joint_block_compact(bad_adj_si)
+
+    # 3. Float injection, bool injection & None-in-nonnull into numeric flat slots fail closed!
+    for bad_num in (1.0, 1.5, True, False, "01", "-0", "+5", " 5", -1, None):
+        bad_probe = copy.deepcopy(base_compact)
+        bad_probe["meta"][3] = bad_num
+        with pytest.raises(FastpathCallError, match="unsigned integer"):
+            _decode_reth_joint_block_compact(bad_probe)
+
+        bad_wst_u = copy.deepcopy(base_compact)
+        bad_wst_u["wsteth_two_hop"][13][1] = bad_num
+        with pytest.raises(FastpathCallError, match="unsigned integer"):
+            _decode_reth_joint_block_compact(bad_wst_u)
+
+        bad_arb_u = copy.deepcopy(base_compact)
+        bad_arb_u["arbiter"][3][1] = bad_num
+        with pytest.raises(FastpathCallError, match="unsigned integer"):
+            _decode_reth_joint_block_compact(bad_arb_u)
+
+    for bad_ou in (1.0, True, False, "01", -1):
+        bad_wst_ou = copy.deepcopy(base_compact)
+        bad_wst_ou["wsteth_two_hop"][14][0] = bad_ou
+        with pytest.raises(FastpathCallError, match="unsigned integer"):
+            _decode_reth_joint_block_compact(bad_wst_ou)
+
+    for bad_signed in (1.0, True, False, "01", "-0", "+5", " -1", None):
+        bad_evf = copy.deepcopy(base_compact)
+        bad_evf["arbiter"][4][0] = bad_signed
+        with pytest.raises(FastpathCallError, match="signed integer"):
+            _decode_reth_joint_block_compact(bad_evf)
+
+        bad_c_gs = copy.deepcopy(base_compact)
+        bad_c_gs["arbiter"][0][0][15] = bad_signed
+        with pytest.raises(FastpathCallError, match="signed integer"):
+            _decode_reth_joint_block_compact(bad_c_gs)
+
+        bad_ws = copy.deepcopy(base_compact)
+        bad_ws["wsteth_two_hop"][15][0] = bad_signed
+        with pytest.raises(FastpathCallError, match="signed integer"):
+            _decode_reth_joint_block_compact(bad_ws)
+
+    # Canonical decimal strings inside flat buffers still decode identically via strict slow path!
+    str_encoded = copy.deepcopy(base_compact)
+    str_encoded["wsteth_two_hop"][13][0] = str(str_encoded["wsteth_two_hop"][13][0])
+    str_encoded["arbiter"][3][1] = str(str_encoded["arbiter"][3][1])
+    str_encoded["arbiter"][4][0] = str(str_encoded["arbiter"][4][0])
+    assert _decode_reth_joint_block_compact(str_encoded) == _decode_reth_joint_block_compact(
+        base_compact
+    )
+
+    bad_c_gs_seal = copy.deepcopy(base_compact)
+    bad_c_gs_seal["arbiter"][0][0][15] = int(bad_c_gs_seal["arbiter"][0][0][15]) + 1
+    with pytest.raises(FastpathCallError, match="decision_sha256 verification failed"):
+        _decode_reth_joint_block_compact(bad_c_gs_seal)
+
+    bad_c_inv = copy.deepcopy(base_compact)
+    bad_c_inv["arbiter"][0][0][16] = 1
+    with pytest.raises(FastpathCallError, match="scalar/enum check failed"):
+        _decode_reth_joint_block_compact(bad_c_inv)
+
+    # 4. Tampered authority flags and mismatched decision base_fee_wei fail closed!
+    for flag in (
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    ):
+        with pytest.raises(FastpathCallError, match=flag):
+            _decode_reth_joint_block_compact({**base_compact, flag: True})
+
+    bad_bf_mismatch = copy.deepcopy(base_compact)
+    bad_bf_mismatch["arbiter"][2][0][0] = int(bad_bf_mismatch["meta"][5]) + 1
+    with pytest.raises(FastpathCallError, match="disagrees with root context"):
+        _decode_reth_joint_block_compact(bad_bf_mismatch)
+
+    # 5. Duplicate family_crossovers key fails closed!
+    bad_dup_fx = copy.deepcopy(base_compact)
+    bad_dup_fx["arbiter"][6].append(copy.deepcopy(bad_dup_fx["arbiter"][6][0]))
+    with pytest.raises(FastpathCallError, match="duplicate family_crossovers"):
+        _decode_reth_joint_block_compact(bad_dup_fx)
 
 
 # ---------------------------------------------------------------------------
@@ -1099,7 +1376,7 @@ def test_reth_joint_block_single_ffi_release_latency(bridge: FastpathBridge) -> 
             bridge._free_fn(ptr)
         assert raw_bytes is not None
         t2 = time.perf_counter_ns()
-        parsed: Any = pydantic_core.from_json(raw_bytes, allow_inf_nan=False, cache_strings="all")
+        parsed: Any = pydantic_core.from_json(raw_bytes, allow_inf_nan=False, cache_strings="none")
         decoded = _decode_reth_joint_block_compact(parsed["result"])
         t3 = time.perf_counter_ns()
         assert decoded["release_permitted"] is False
