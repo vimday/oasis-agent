@@ -3209,3 +3209,671 @@ def test_dual_rust_parity_corrupt_sections_fail_closed_across_all_radar_routes(
             resp = client.get(route)
             assert resp.status_code == 503
             assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _mk_api_bounded_attr_bucket(
+    counts: dict[str, int],
+    burned_wei: int,
+    *,
+    min_wei: str,
+    max_wei_exclusive: str | None,
+) -> dict[str, Any]:
+    return {
+        "min_wei": min_wei,
+        "max_wei_exclusive": max_wei_exclusive,
+        **_mk_api_attr_bucket(counts, burned_wei),
+    }
+
+
+def _valid_wave35_reth_campaign_attribution(
+    *,
+    unknown_base_fee_count: int = 0,
+) -> dict[str, Any]:
+    base = _valid_reth_campaign_attribution()
+    zero_rc = {
+        "inventory_only": 0,
+        "direct_eth_reth": 0,
+        "wsteth_two_hop": 0,
+        "other_multi_venue": 0,
+        "unverified_conservation": 0,
+    }
+    if unknown_base_fee_count == 0:
+        true_bf = {
+            "lt_0_1_gwei": _mk_api_bounded_attr_bucket(
+                {**zero_rc, "inventory_only": 2, "direct_eth_reth": 2},
+                950_000_000_000_000_000,
+                min_wei="0",
+                max_wei_exclusive="100000000",
+            ),
+            "0_1_to_0_3_gwei": _mk_api_bounded_attr_bucket(
+                {**zero_rc, "inventory_only": 1, "direct_eth_reth": 1, "wsteth_two_hop": 1},
+                1_250_000_000_000_000_000,
+                min_wei="100000000",
+                max_wei_exclusive="300000000",
+            ),
+            "0_3_to_0_6_gwei": _mk_api_bounded_attr_bucket(
+                {**zero_rc, "wsteth_two_hop": 1, "other_multi_venue": 1},
+                600_000_000_000_000_000,
+                min_wei="300000000",
+                max_wei_exclusive="600000000",
+            ),
+            "0_6_to_1_5_gwei": _mk_api_bounded_attr_bucket(
+                {**zero_rc, "unverified_conservation": 1},
+                0,
+                min_wei="600000000",
+                max_wei_exclusive="1500000000",
+            ),
+            "gte_1_5_gwei": _mk_api_bounded_attr_bucket(
+                zero_rc,
+                0,
+                min_wei="1500000000",
+                max_wei_exclusive=None,
+            ),
+        }
+        bidding = {
+            "inventory_only": {
+                "known_priority_fee_count": 3,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 2,
+                "positive_priority_fee_count": 1,
+                "zero_priority_share_bps": 6_666,
+                "priority_fee_paid_sum_wei": "120000000000000",
+                "median_priority_fee_wei": 0,
+            },
+            "direct_eth_reth": {
+                "known_priority_fee_count": 3,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 3,
+                "positive_priority_fee_count": 0,
+                "zero_priority_share_bps": 10_000,
+                "priority_fee_paid_sum_wei": "0",
+                "median_priority_fee_wei": 0,
+            },
+            "wsteth_two_hop": {
+                "known_priority_fee_count": 2,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 0,
+                "positive_priority_fee_count": 2,
+                "zero_priority_share_bps": 0,
+                "priority_fee_paid_sum_wei": "480000000000000",
+                "median_priority_fee_wei": 500_000_000,
+            },
+            "other_multi_venue": {
+                "known_priority_fee_count": 1,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 1,
+                "positive_priority_fee_count": 0,
+                "zero_priority_share_bps": 10_000,
+                "priority_fee_paid_sum_wei": "0",
+                "median_priority_fee_wei": 0,
+            },
+            "unverified_conservation": {
+                "known_priority_fee_count": 1,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 0,
+                "positive_priority_fee_count": 1,
+                "zero_priority_share_bps": 0,
+                "priority_fee_paid_sum_wei": "90000000000000",
+                "median_priority_fee_wei": 300_000_000,
+            },
+        }
+    else:
+        true_bf = {
+            "lt_0_1_gwei": _mk_api_bounded_attr_bucket(
+                {**zero_rc, "inventory_only": 1, "direct_eth_reth": 2},
+                450_000_000_000_000_000,
+                min_wei="0",
+                max_wei_exclusive="100000000",
+            ),
+            "0_1_to_0_3_gwei": _mk_api_bounded_attr_bucket(
+                {**zero_rc, "inventory_only": 1, "direct_eth_reth": 1, "wsteth_two_hop": 1},
+                750_000_000_000_000_000,
+                min_wei="100000000",
+                max_wei_exclusive="300000000",
+            ),
+            "0_3_to_0_6_gwei": _mk_api_bounded_attr_bucket(
+                {**zero_rc, "wsteth_two_hop": 1, "other_multi_venue": 1},
+                500_000_000_000_000_000,
+                min_wei="300000000",
+                max_wei_exclusive="600000000",
+            ),
+            "0_6_to_1_5_gwei": _mk_api_bounded_attr_bucket(
+                zero_rc,
+                0,
+                min_wei="600000000",
+                max_wei_exclusive="1500000000",
+            ),
+            "gte_1_5_gwei": _mk_api_bounded_attr_bucket(
+                zero_rc,
+                0,
+                min_wei="1500000000",
+                max_wei_exclusive=None,
+            ),
+        }
+        bidding = {
+            "inventory_only": {
+                "known_priority_fee_count": 2,
+                "unknown_priority_fee_count": 1,
+                "zero_priority_fee_count": 1,
+                "positive_priority_fee_count": 1,
+                "zero_priority_share_bps": 5_000,
+                "priority_fee_paid_sum_wei": "120000000000000",
+                "median_priority_fee_wei": 0,
+            },
+            "direct_eth_reth": {
+                "known_priority_fee_count": 3,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 3,
+                "positive_priority_fee_count": 0,
+                "zero_priority_share_bps": 10_000,
+                "priority_fee_paid_sum_wei": "0",
+                "median_priority_fee_wei": 0,
+            },
+            "wsteth_two_hop": {
+                "known_priority_fee_count": 2,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 1,
+                "positive_priority_fee_count": 1,
+                "zero_priority_share_bps": 5_000,
+                "priority_fee_paid_sum_wei": "240000000000000",
+                "median_priority_fee_wei": 0,
+            },
+            "other_multi_venue": {
+                "known_priority_fee_count": 1,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 1,
+                "positive_priority_fee_count": 0,
+                "zero_priority_share_bps": 10_000,
+                "priority_fee_paid_sum_wei": "0",
+                "median_priority_fee_wei": 0,
+            },
+            "unverified_conservation": {
+                "known_priority_fee_count": 0,
+                "unknown_priority_fee_count": 1,
+                "zero_priority_fee_count": 0,
+                "positive_priority_fee_count": 0,
+                "zero_priority_share_bps": 0,
+                "priority_fee_paid_sum_wei": "0",
+                "median_priority_fee_wei": None,
+            },
+        }
+    gas_used = {
+        "inventory_only": {
+            "n": 3,
+            "min": 140_000,
+            "p25": 140_000,
+            "median": 155_000,
+            "p75": 170_000,
+            "max": 170_000,
+        },
+        "direct_eth_reth": {
+            "n": 3,
+            "min": 210_000,
+            "p25": 210_000,
+            "median": 235_000,
+            "p75": 260_000,
+            "max": 260_000,
+        },
+        "wsteth_two_hop": {
+            "n": 2,
+            "min": 280_000,
+            "p25": 280_000,
+            "median": 280_000,
+            "p75": 310_000,
+            "max": 310_000,
+        },
+        "other_multi_venue": {
+            "n": 1,
+            "min": 395_000,
+            "p25": 395_000,
+            "median": 395_000,
+            "p75": 395_000,
+            "max": 395_000,
+        },
+        "unverified_conservation": {
+            "n": 1,
+            "min": 190_000,
+            "p25": 190_000,
+            "median": 190_000,
+            "p75": 190_000,
+            "max": 190_000,
+        },
+    }
+    return {
+        **base,
+        "true_base_fee_regime_matrix": true_bf,
+        "unknown_base_fee_count": unknown_base_fee_count,
+        "bidding_channel_matrix": bidding,
+        "gas_used_by_route_class": gas_used,
+    }
+
+
+def _sample_wave35_campaign_attribution_cli_artifact() -> dict[str, Any]:
+    sec = _valid_wave35_reth_campaign_attribution()
+    art = _sample_campaign_attribution_cli_artifact()
+    art["summary"]["true_base_fee_regime_matrix"] = sec["true_base_fee_regime_matrix"]
+    art["summary"]["unknown_base_fee_count"] = sec["unknown_base_fee_count"]
+    art["summary"]["bidding_channel_matrix"] = sec["bidding_channel_matrix"]
+    art["summary"]["gas_used_by_route_class"] = sec["gas_used_by_route_class"]
+    return art
+
+
+def _valid_direct_rust_parity(
+    *,
+    blocks: int = 45,
+    divergent: bool = False,
+) -> dict[str, Any]:
+    mismatched = 1 if divergent else 0
+    total_mm = 2 if divergent else 0
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks,
+        "blocks_exact_zero_wei": blocks - mismatched,
+        "blocks_mismatched": mismatched,
+        "total_pools_compared": blocks * 3,
+        "total_mismatches": total_mm,
+        "max_abs_diff_wei": "1" if divergent else "0",
+        "all_zero_wei_matched": not divergent,
+        "median_python_us": 250,
+        "median_rust_us": 90,
+        "total_python_us": 250 * blocks,
+        "total_rust_us": 90 * blocks,
+        "speedup_ratio": {"numerator": 25, "denominator": 9},
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _valid_tri_rust_parity(
+    *,
+    blocks: int = 45,
+    direct_divergent: bool = False,
+    two_hop_divergent: bool = False,
+) -> dict[str, Any]:
+    dual = _valid_route_arbiter_rust_parity(blocks=blocks, divergent=two_hop_divergent)
+    direct = _valid_direct_rust_parity(blocks=blocks, divergent=direct_divergent)
+    return {
+        **dual,
+        "direct": direct,
+        "all_matched": dual["all_matched"] and direct["all_zero_wei_matched"],
+        "total_mismatches": dual["total_mismatches"] + direct["total_mismatches"],
+    }
+
+
+def _sample_wave35_tri_rust_cli_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
+    ra_joint, lc_body = _sample_wave34_dual_rust_cli_artifacts()
+    ra_joint["rust_direct_shadow"] = _valid_direct_rust_parity(blocks=25, divergent=False)
+    return ra_joint, lc_body
+
+
+def test_wave35_all_seven_artifacts_tri_rust_and_deep_campaign_telemetry_cli_to_api_e2e(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert len(CONSOLE_VIEWS) == 56
+
+    dash_body, direct_body, split_body = _sample_reth_artifacts()
+    mp_body, wf_body, _ = _sample_wave27_30_cli_artifacts()
+    ra_body, lc_body = _sample_wave35_tri_rust_cli_artifacts()
+    ca_body = _sample_wave35_campaign_attribution_cli_artifact()
+
+    paths = {
+        "dash": tmp_path / "w35_dash.json",
+        "direct": tmp_path / "w35_direct.json",
+        "split": tmp_path / "w35_split.json",
+        "mp": tmp_path / "w35_mp.json",
+        "wf": tmp_path / "w35_wf.json",
+        "ra": tmp_path / "w35_ra.json",
+        "lc": tmp_path / "w35_lc.json",
+        "ca": tmp_path / "w35_ca.json",
+    }
+    paths["dash"].write_bytes(_seal_artifact(dash_body, hash_key="dashboard_sha256"))
+    paths["direct"].write_bytes(_seal_artifact(direct_body, hash_key="report_sha256"))
+    paths["split"].write_bytes(_seal_artifact(split_body, hash_key="report_sha256"))
+    paths["mp"].write_bytes(_seal_artifact(mp_body, hash_key="report_sha256"))
+    paths["wf"].write_bytes(_seal_artifact(wf_body, hash_key="report_sha256"))
+    paths["ra"].write_bytes(_seal_artifact(ra_body, hash_key="report_sha256"))
+    paths["lc"].write_bytes(_seal_artifact(lc_body, hash_key="report_sha256"))
+    paths["ca"].write_bytes(_seal_artifact(ca_body, hash_key="report_sha256"))
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    out_dir = tmp_path / "radar-wave35-all7"
+    code = radar_cli.main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            str(NOW_MS),
+            "--reth-dashboard-json",
+            str(paths["dash"]),
+            "--reth-direct-replay-json",
+            str(paths["direct"]),
+            "--reth-split-backtest-json",
+            str(paths["split"]),
+            "--reth-minipool-oracle-json",
+            str(paths["mp"]),
+            "--reth-wsteth-forward-json",
+            str(paths["wf"]),
+            "--reth-route-arbiter-json",
+            str(paths["ra"]),
+            "--opportunity-lifecycle-json",
+            str(paths["lc"]),
+            "--reth-campaign-attribution-json",
+            str(paths["ca"]),
+        ]
+    )
+    assert code == 0
+
+    with _radar_client(tmp_path, out_dir) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200
+        summary = client.get("/api/v1/radar/summary").json()
+        engines_body = client.get("/api/v1/radar/engines").json()
+        reth_resp = client.get("/api/v1/radar/reth-burn")
+        reth_body = reth_resp.json()
+
+        for container in (summary, engines_body["engines"], reth_body):
+            ca = container["reth_campaign_attribution"]
+            assert ca["unknown_base_fee_count"] == 0
+            assert ca["true_base_fee_regime_matrix"]["lt_0_1_gwei"]["min_wei"] == "0"
+            assert ca["true_base_fee_regime_matrix"]["lt_0_1_gwei"]["total_receipts"] == 4
+            assert ca["bidding_channel_matrix"]["direct_eth_reth"]["zero_priority_share_bps"] == (
+                10_000
+            )
+            assert ca["gas_used_by_route_class"]["wsteth_two_hop"]["median"] == 280_000
+
+            ra_rp = container["reth_route_arbiter"]["rust_parity"]
+            assert ra_rp["all_matched"] is True
+            assert ra_rp["total_mismatches"] == 0
+            assert ra_rp["direct"]["blocks_exact_zero_wei"] == 25
+            assert ra_rp["direct"]["total_pools_compared"] == 75
+            assert ra_rp["direct"]["median_rust_us"] == 90
+            assert ra_rp["two_hop"]["median_rust_us"] == 44
+            assert ra_rp["arbiter"]["median_rust_us"] == 156
+
+        etag = reth_resp.headers["etag"]
+        assert (
+            client.get("/api/v1/radar/reth-burn", headers={"If-None-Match": etag}).status_code
+            == 304
+        )
+
+
+def test_wave35_direct_only_and_wave34_omission_backward_compat(tmp_path: Path) -> None:
+    # 1. Direct-only rust_parity (two_hop & arbiter null) serves HTTP 200 across all 6 routes.
+    direct_report = _v2_report()
+    direct_only = _valid_direct_rust_parity(blocks=45, divergent=False)
+    direct_report["reth_route_arbiter"] = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": {
+            "mode": "shadow",
+            "direct": direct_only,
+            "two_hop": None,
+            "arbiter": None,
+            "all_matched": True,
+            "total_mismatches": 0,
+            "counts_toward_direct_5bps_gate": False,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+        },
+    }
+    direct_dir, _ = _write_radar_bundle(tmp_path / "radar-direct-only-api", direct_report)
+    with _radar_client(tmp_path, direct_dir) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200
+        rp = client.get("/api/v1/radar/reth-burn").json()["reth_route_arbiter"]["rust_parity"]
+        assert rp["direct"] == direct_only
+        assert rp["two_hop"] is None
+        assert rp["arbiter"] is None
+
+    # 2. Wave 34 bundle omits all 4 deep campaign keys and omits rust_parity.direct.
+    w34_report = _v2_report()
+    w34_report["reth_campaign_attribution"] = _valid_reth_campaign_attribution()
+    w34_report["reth_route_arbiter"] = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": _valid_route_arbiter_rust_parity(blocks=45, divergent=False),
+    }
+    w34_dir, _ = _write_radar_bundle(tmp_path / "radar-w34-compat-api", w34_report)
+    with _radar_client(tmp_path, w34_dir) as client:
+        rb = client.get("/api/v1/radar/reth-burn").json()
+        for key in (
+            "true_base_fee_regime_matrix",
+            "unknown_base_fee_count",
+            "bidding_channel_matrix",
+            "gas_used_by_route_class",
+        ):
+            assert key not in rb["reth_campaign_attribution"]
+        assert "direct" not in rb["reth_route_arbiter"]["rust_parity"]
+
+
+def _corrupt_wave35_campaign_deep_cases() -> dict[str, dict[str, Any]]:
+    base = _valid_wave35_reth_campaign_attribution(unknown_base_fee_count=0)
+    unk = _valid_wave35_reth_campaign_attribution(unknown_base_fee_count=2)
+    return {
+        "true_bf_missing_unknown_count": {
+            k: v for k, v in base.items() if k != "unknown_base_fee_count"
+        },
+        "unknown_count_missing_true_bf": {
+            k: v for k, v in base.items() if k != "true_base_fee_regime_matrix"
+        },
+        "true_bf_bad_bounds": _patch_wave_section(
+            base,
+            {"true_base_fee_regime_matrix": {"lt_0_1_gwei": {"max_wei_exclusive": "99999999"}}},
+        ),
+        "true_bf_sum_mismatch": _patch_wave_section(base, {"unknown_base_fee_count": 1}),
+        "true_bf_burned_mismatch_zero_unk": _patch_wave_section(
+            base,
+            {
+                "true_base_fee_regime_matrix": {
+                    "lt_0_1_gwei": {"total_reth_burned_wei": "950000000000000001"}
+                }
+            },
+        ),
+        "true_bf_bool_unknown": _patch_wave_section(base, {"unknown_base_fee_count": False}),
+        "bidding_missing_rc": {
+            **base,
+            "bidding_channel_matrix": {
+                k: v
+                for k, v in base["bidding_channel_matrix"].items()
+                if k != "unverified_conservation"
+            },
+        },
+        "bidding_known_unknown_mismatch": _patch_wave_section(
+            base,
+            {"bidding_channel_matrix": {"direct_eth_reth": {"unknown_priority_fee_count": 1}}},
+        ),
+        "bidding_zero_positive_mismatch": _patch_wave_section(
+            base,
+            {"bidding_channel_matrix": {"direct_eth_reth": {"positive_priority_fee_count": 1}}},
+        ),
+        "bidding_share_bps_mismatch": _patch_wave_section(
+            base,
+            {"bidding_channel_matrix": {"inventory_only": {"zero_priority_share_bps": 6_667}}},
+        ),
+        "bidding_nonzero_tip_sum_zero_pos": _patch_wave_section(
+            base,
+            {"bidding_channel_matrix": {"direct_eth_reth": {"priority_fee_paid_sum_wei": "1"}}},
+        ),
+        "bidding_nonnull_median_zero_known": _patch_wave_section(
+            unk,
+            {"bidding_channel_matrix": {"unverified_conservation": {"median_priority_fee_wei": 0}}},
+        ),
+        "bidding_float_median": _patch_wave_section(
+            base,
+            {"bidding_channel_matrix": {"wsteth_two_hop": {"median_priority_fee_wei": 500.5}}},
+        ),
+        "bidding_nested_authority_true": _patch_wave_section(
+            base,
+            {"bidding_channel_matrix": {"direct_eth_reth": {"execution_eligible": True}}},
+        ),
+        "bidding_unknown_sum_disagrees_with_unknown_bf": _patch_wave_section(
+            base,
+            {
+                "bidding_channel_matrix": {
+                    "direct_eth_reth": {
+                        "known_priority_fee_count": 2,
+                        "unknown_priority_fee_count": 1,
+                        "zero_priority_fee_count": 2,
+                        "positive_priority_fee_count": 0,
+                        "zero_priority_share_bps": 10_000,
+                        "priority_fee_paid_sum_wei": "0",
+                        "median_priority_fee_wei": 0,
+                    }
+                }
+            },
+        ),
+        "gas_n_mismatch": _patch_wave_section(
+            base,
+            {"gas_used_by_route_class": {"direct_eth_reth": {"n": 2}}},
+        ),
+        "gas_out_of_order": _patch_wave_section(
+            base,
+            {"gas_used_by_route_class": {"direct_eth_reth": {"p25": 250_000}}},
+        ),
+        "gas_n1_mismatch": _patch_wave_section(
+            base,
+            {"gas_used_by_route_class": {"other_multi_venue": {"max": 400_000}}},
+        ),
+        "gas_null_when_positive": _patch_wave_section(
+            base,
+            {"gas_used_by_route_class": {"direct_eth_reth": {"median": None}}},
+        ),
+        "gas_float_value": _patch_wave_section(
+            base,
+            {"gas_used_by_route_class": {"direct_eth_reth": {"median": 235_000.5}}},
+        ),
+        "available_false_with_unknown_bf": {
+            "available": False,
+            "unknown_base_fee_count": 0,
+            "counts_toward_direct_5bps_gate": False,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+        },
+        "available_false_with_gas_used": {
+            "available": False,
+            "gas_used_by_route_class": base["gas_used_by_route_class"],
+            "counts_toward_direct_5bps_gate": False,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+        },
+    }
+
+
+WAVE35_CAMPAIGN_DEEP_CORRUPT_CASES = _corrupt_wave35_campaign_deep_cases()
+
+
+@pytest.mark.parametrize("case", sorted(WAVE35_CAMPAIGN_DEEP_CORRUPT_CASES))
+def test_wave35_campaign_deep_telemetry_corrupt_sections_fail_closed_across_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_campaign_attribution"] = WAVE35_CAMPAIGN_DEEP_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-w35-ca-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _corrupt_tri_rust_parity_cases() -> dict[str, dict[str, Any]]:
+    ra_base = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": _valid_tri_rust_parity(blocks=45, direct_divergent=False),
+    }
+    ra_div = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": _valid_tri_rust_parity(blocks=45, direct_divergent=True),
+    }
+    return {
+        "direct_bad_mode": _patch_wave_section(
+            ra_base, {"rust_parity": {"direct": {"mode": "on"}}}
+        ),
+        "direct_execution_eligible_true": _patch_wave_section(
+            ra_base, {"rust_parity": {"direct": {"execution_eligible": True}}}
+        ),
+        "direct_gate_true": _patch_wave_section(
+            ra_base, {"rust_parity": {"direct": {"counts_toward_direct_5bps_gate": True}}}
+        ),
+        "direct_float_us": _patch_wave_section(
+            ra_base, {"rust_parity": {"direct": {"median_rust_us": 90.5}}}
+        ),
+        "direct_bool_pools": _patch_wave_section(
+            ra_base, {"rust_parity": {"direct": {"total_pools_compared": True}}}
+        ),
+        "direct_blocks_exceed_evaluated": _patch_wave_section(
+            ra_base,
+            {"rust_parity": {"direct": {"blocks_compared": 46, "blocks_exact_zero_wei": 46}}},
+        ),
+        "direct_mismatches_exceed_pools": _patch_wave_section(
+            ra_div, {"rust_parity": {"direct": {"total_mismatches": 136}, "total_mismatches": 136}}
+        ),
+        "direct_nonzero_diff_zero_mm": _patch_wave_section(
+            ra_base, {"rust_parity": {"direct": {"max_abs_diff_wei": "1"}}}
+        ),
+        "direct_all_matched_lies": _patch_wave_section(
+            ra_div, {"rust_parity": {"direct": {"all_zero_wei_matched": True}}}
+        ),
+        "direct_median_gt_total_us": _patch_wave_section(
+            ra_base, {"rust_parity": {"direct": {"median_rust_us": 5_000}}}
+        ),
+        "direct_speedup_zero_den": _patch_wave_section(
+            ra_base,
+            {"rust_parity": {"direct": {"speedup_ratio": {"numerator": 25, "denominator": 0}}}},
+        ),
+        "direct_speedup_null_with_pos_rust_us": _patch_wave_section(
+            ra_base, {"rust_parity": {"direct": {"speedup_ratio": None}}}
+        ),
+        "aggregate_ignores_direct_mismatch": _patch_wave_section(
+            ra_div, {"rust_parity": {"total_mismatches": 0}}
+        ),
+        "aggregate_ignores_direct_all_matched": _patch_wave_section(
+            ra_div, {"rust_parity": {"all_matched": True}}
+        ),
+        "all_three_engines_null": _patch_wave_section(
+            ra_base, {"rust_parity": {"direct": None, "two_hop": None, "arbiter": None}}
+        ),
+    }
+
+
+TRI_RUST_PARITY_CORRUPT_CASES = _corrupt_tri_rust_parity_cases()
+
+
+@pytest.mark.parametrize("case", sorted(TRI_RUST_PARITY_CORRUPT_CASES))
+def test_wave35_tri_rust_parity_corrupt_sections_fail_closed_across_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_route_arbiter"] = TRI_RUST_PARITY_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-tri-rp-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}

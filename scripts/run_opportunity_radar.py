@@ -170,6 +170,14 @@ _ATTRIBUTION_BASE_FEE_BUCKETS = (
     "gte_1_5_gwei",
 )
 _ATTRIBUTION_BASE_FEE_BUCKET_SET = frozenset(_ATTRIBUTION_BASE_FEE_BUCKETS)
+_ATTRIBUTION_BASE_FEE_BOUNDS: dict[str, tuple[str, str | None]] = {
+    "lt_0_1_gwei": ("0", "100000000"),
+    "0_1_to_0_3_gwei": ("100000000", "300000000"),
+    "0_3_to_0_6_gwei": ("300000000", "600000000"),
+    "0_6_to_1_5_gwei": ("600000000", "1500000000"),
+    "gte_1_5_gwei": ("1500000000", None),
+}
+_ATTRIBUTION_GAS_QUANTILE_KEYS = ("min", "p25", "median", "p75", "max")
 _ATTRIBUTION_BURN_SIZE_BUCKETS = (
     "lt_0_05_reth",
     "0_05_to_0_2_reth",
@@ -2504,6 +2512,99 @@ def _parse_opt_int_speedup_ratio(raw: Any, label: str) -> dict[str, int] | None:
     return {"numerator": num, "denominator": den}
 
 
+def _parse_rust_direct_shadow(
+    raw: Any,
+    *,
+    blocks_evaluated: int,
+    label: str,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    if raw.get("mode") != "shadow":
+        raise ValueError(f"{label}.mode must be 'shadow'")
+    _require_locked_non_authority(raw, label)
+
+    blocks_compared = _reth_req_nonneg_int(raw, "blocks_compared", label)
+    if blocks_compared > blocks_evaluated:
+        raise ValueError(f"{label}.blocks_compared exceeds blocks_evaluated")
+    blocks_exact = _reth_req_nonneg_int(raw, "blocks_exact_zero_wei", label)
+    if blocks_exact > blocks_compared:
+        raise ValueError(f"{label}.blocks_exact_zero_wei exceeds blocks_compared")
+    expected_mismatched = blocks_compared - blocks_exact
+    blocks_mismatched = _reth_req_nonneg_int(raw, "blocks_mismatched", label)
+    if blocks_mismatched != expected_mismatched:
+        raise ValueError(f"{label}.blocks_mismatched conflicts with blocks_compared")
+
+    total_pools_compared = _reth_req_nonneg_int(raw, "total_pools_compared", label)
+    if blocks_compared == 0 and total_pools_compared != 0:
+        raise ValueError(f"{label}.total_pools_compared must be 0 when blocks_compared=0")
+
+    total_mismatches = _reth_req_nonneg_int(raw, "total_mismatches", label)
+    if (blocks_mismatched > 0) != (total_mismatches > 0):
+        raise ValueError(f"{label}.total_mismatches conflicts with blocks_mismatched")
+    if total_mismatches < blocks_mismatched:
+        raise ValueError(f"{label}.total_mismatches is below blocks_mismatched")
+    if total_mismatches > total_pools_compared:
+        raise ValueError(f"{label}.total_mismatches exceeds total_pools_compared")
+
+    max_abs_diff_wei = _reth_req_uint_str(raw, "max_abs_diff_wei", label)
+    if int(max_abs_diff_wei) > 0 and total_mismatches == 0:
+        raise ValueError(f"{label}.max_abs_diff_wei > 0 conflicts with total_mismatches=0")
+
+    all_zero_wei_matched = _reth_req_bool(raw, "all_zero_wei_matched", label)
+    expected_all = (
+        blocks_compared > 0
+        and blocks_mismatched == 0
+        and total_mismatches == 0
+        and max_abs_diff_wei == "0"
+    )
+    if all_zero_wei_matched is not expected_all:
+        raise ValueError(f"{label}.all_zero_wei_matched conflicts with parity counts")
+
+    median_python_us = _reth_req_nonneg_int(raw, "median_python_us", label)
+    median_rust_us = _reth_req_nonneg_int(raw, "median_rust_us", label)
+    total_python_us = _reth_req_nonneg_int(raw, "total_python_us", label)
+    total_rust_us = _reth_req_nonneg_int(raw, "total_rust_us", label)
+    if blocks_compared == 0 and any(
+        val != 0 for val in (median_python_us, median_rust_us, total_python_us, total_rust_us)
+    ):
+        raise ValueError(f"{label} timings must be 0 when blocks_compared=0")
+    if median_python_us > total_python_us or median_rust_us > total_rust_us:
+        raise ValueError(f"{label} median latency exceeds total latency")
+
+    speedup_ratio = _parse_opt_int_speedup_ratio(raw.get("speedup_ratio"), f"{label}.speedup_ratio")
+    if total_rust_us == 0:
+        if speedup_ratio is not None:
+            raise ValueError(f"{label}.speedup_ratio must be null when total_rust_us=0")
+    else:
+        if speedup_ratio is None:
+            raise ValueError(f"{label}.speedup_ratio must be present when total_rust_us>0")
+        if total_python_us > 0 and speedup_ratio["numerator"] < 1:
+            raise ValueError(f"{label}.speedup_ratio.numerator must be >= 1 when total_python_us>0")
+        if total_python_us == 0 and speedup_ratio["numerator"] != 0:
+            raise ValueError(f"{label}.speedup_ratio.numerator must be 0 when total_python_us=0")
+
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_exact_zero_wei": blocks_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_pools_compared": total_pools_compared,
+        "total_mismatches": total_mismatches,
+        "max_abs_diff_wei": max_abs_diff_wei,
+        "all_zero_wei_matched": all_zero_wei_matched,
+        "median_python_us": median_python_us,
+        "median_rust_us": median_rust_us,
+        "total_python_us": total_python_us,
+        "total_rust_us": total_rust_us,
+        "speedup_ratio": speedup_ratio,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def _parse_rust_two_hop_shadow(
     raw: Any,
     *,
@@ -2647,10 +2748,20 @@ def _extract_route_arbiter_rust_parity(
     *,
     blocks_evaluated: int,
 ) -> dict[str, Any] | None:
+    raw_direct = doc.get("rust_direct_shadow")
     raw_two_hop = doc.get("rust_two_hop_shadow")
     raw_arbiter = doc.get("rust_arbiter_shadow")
-    if raw_two_hop is None and raw_arbiter is None:
+    if raw_direct is None and raw_two_hop is None and raw_arbiter is None:
         return None
+    direct = (
+        _parse_rust_direct_shadow(
+            raw_direct,
+            blocks_evaluated=blocks_evaluated,
+            label="route_arbiter.rust_direct_shadow",
+        )
+        if raw_direct is not None
+        else None
+    )
     two_hop = (
         _parse_rust_two_hop_shadow(
             raw_two_hop,
@@ -2669,13 +2780,17 @@ def _extract_route_arbiter_rust_parity(
         if raw_arbiter is not None
         else None
     )
-    all_matched = (two_hop["all_zero_wei_matched"] if two_hop is not None else True) and (
-        arbiter["all_exact_sha256_matched"] if arbiter is not None else True
+    all_matched = (
+        (direct["all_zero_wei_matched"] if direct is not None else True)
+        and (two_hop["all_zero_wei_matched"] if two_hop is not None else True)
+        and (arbiter["all_exact_sha256_matched"] if arbiter is not None else True)
     )
-    total_mismatches = (two_hop["total_mismatches"] if two_hop is not None else 0) + (
-        arbiter["total_mismatches"] if arbiter is not None else 0
+    total_mismatches = (
+        (direct["total_mismatches"] if direct is not None else 0)
+        + (two_hop["total_mismatches"] if two_hop is not None else 0)
+        + (arbiter["total_mismatches"] if arbiter is not None else 0)
     )
-    return {
+    out: dict[str, Any] = {
         "mode": "shadow",
         "two_hop": two_hop,
         "arbiter": arbiter,
@@ -2686,6 +2801,9 @@ def _extract_route_arbiter_rust_parity(
         "release_permitted": False,
         "promotion_evaluated": False,
     }
+    if direct is not None:
+        out["direct"] = direct
+    return out
 
 
 def _extract_lifecycle_rust_parity(
@@ -3022,6 +3140,7 @@ def _validate_attribution_matrix(
     expected_keys: tuple[str, ...],
     expected_key_set: frozenset[str],
     label: str,
+    expected_bounds: dict[str, tuple[str, str | None]] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], int, dict[str, int], int]:
     if not isinstance(raw, dict) or set(raw) != expected_key_set:
         raise ValueError(f"{label} must carry exact bucket keys {list(expected_keys)!r}")
@@ -3034,10 +3153,20 @@ def _validate_attribution_matrix(
         b_label = f"{label}[{bucket_key}]"
         if not isinstance(bucket, dict):
             raise ValueError(f"{b_label} must be a JSON object")
-        min_wei = _reth_opt_uint_str(bucket, "min_wei", b_label)
-        max_wei = _reth_opt_uint_str(bucket, "max_wei_exclusive", b_label)
-        if min_wei is not None and max_wei is not None and int(max_wei) <= int(min_wei):
-            raise ValueError(f"{b_label}.max_wei_exclusive must exceed min_wei")
+        min_wei: str | None
+        if expected_bounds is not None:
+            if "min_wei" not in bucket or "max_wei_exclusive" not in bucket:
+                raise ValueError(f"{b_label} must carry min_wei and max_wei_exclusive")
+            exp_min, exp_max = expected_bounds[bucket_key]
+            min_wei = _reth_req_uint_str(bucket, "min_wei", b_label)
+            max_wei = _reth_opt_uint_str(bucket, "max_wei_exclusive", b_label)
+            if min_wei != exp_min or max_wei != exp_max:
+                raise ValueError(f"{b_label} bucket bounds disagree with canonical regime")
+        else:
+            min_wei = _reth_opt_uint_str(bucket, "min_wei", b_label)
+            max_wei = _reth_opt_uint_str(bucket, "max_wei_exclusive", b_label)
+            if min_wei is not None and max_wei is not None and int(max_wei) <= int(min_wei):
+                raise ValueError(f"{b_label}.max_wei_exclusive must exceed min_wei")
         total_receipts = _reth_req_nonneg_int(bucket, "total_receipts", b_label)
         rc_counts = _validate_attribution_route_counts(
             bucket.get("route_class_counts"),
@@ -3057,13 +3186,143 @@ def _validate_attribution_matrix(
         for rc in _ATTRIBUTION_ROUTE_CLASSES:
             class_sums[rc] += rc_counts[rc]
         burned_wei_sum += int(burned_wei)
-        normalized[bucket_key] = {
+        entry: dict[str, Any] = {
             "total_receipts": total_receipts,
             "route_class_counts": rc_counts,
             "route_class_share_bps": rc_shares,
             "total_reth_burned_wei": burned_wei,
         }
+        if expected_bounds is not None:
+            entry = {
+                "min_wei": min_wei,
+                "max_wei_exclusive": max_wei,
+                **entry,
+            }
+        normalized[bucket_key] = entry
     return normalized, total_receipts_sum, class_sums, burned_wei_sum
+
+
+def _validate_bidding_channel_matrix(
+    raw: Any,
+    *,
+    route_class_counts: dict[str, int],
+    label: str,
+) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict) or set(raw) != _ATTRIBUTION_ROUTE_CLASS_SET:
+        raise ValueError(f"{label} must carry exact 5 route classes")
+    normalized: dict[str, dict[str, Any]] = {}
+    for rc in _ATTRIBUTION_ROUTE_CLASSES:
+        entry = raw[rc]
+        e_label = f"{label}[{rc}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{e_label} must be a JSON object")
+        known = _reth_req_nonneg_int(entry, "known_priority_fee_count", e_label)
+        unknown = _reth_req_nonneg_int(entry, "unknown_priority_fee_count", e_label)
+        zero = _reth_req_nonneg_int(entry, "zero_priority_fee_count", e_label)
+        positive = _reth_req_nonneg_int(entry, "positive_priority_fee_count", e_label)
+        if known + unknown != route_class_counts[rc]:
+            raise ValueError(
+                f"{e_label} known+unknown ({known + unknown}) disagrees with route_class_counts"
+            )
+        if zero + positive != known:
+            raise ValueError(f"{e_label} zero+positive ({zero + positive}) disagrees with known")
+        zero_bps = _reth_req_bps_int(entry, "zero_priority_share_bps", e_label)
+        expected_zero_bps = (zero * _LIFECYCLE_BPS_DENOM) // known if known > 0 else 0
+        if zero_bps != expected_zero_bps:
+            raise ValueError(
+                f"{e_label}.zero_priority_share_bps ({zero_bps}) disagrees with floor bps "
+                f"({expected_zero_bps})"
+            )
+        paid_sum_wei = _reth_req_uint_str(entry, "priority_fee_paid_sum_wei", e_label)
+        if positive == 0 and paid_sum_wei != "0":
+            raise ValueError(
+                f"{e_label}.priority_fee_paid_sum_wei must be '0' when positive count is 0"
+            )
+        if "median_priority_fee_wei" not in entry:
+            raise ValueError(f"{e_label}.median_priority_fee_wei is required")
+        raw_median = entry["median_priority_fee_wei"]
+        median_priority: int | None
+        if known == 0:
+            if raw_median is not None:
+                raise ValueError(f"{e_label}.median_priority_fee_wei must be null when known=0")
+            median_priority = None
+        else:
+            if type(raw_median) is not int or raw_median < 0:
+                raise ValueError(
+                    f"{e_label}.median_priority_fee_wei must be a non-negative strict integer"
+                )
+            median_priority = raw_median
+            if positive == 0 and median_priority != 0:
+                raise ValueError(
+                    f"{e_label}.median_priority_fee_wei must be 0 when positive count is 0"
+                )
+            if zero == 0 and median_priority == 0:
+                raise ValueError(
+                    f"{e_label}.median_priority_fee_wei must be > 0 when zero_priority_fee_count=0"
+                )
+        normalized[rc] = {
+            "known_priority_fee_count": known,
+            "unknown_priority_fee_count": unknown,
+            "zero_priority_fee_count": zero,
+            "positive_priority_fee_count": positive,
+            "zero_priority_share_bps": zero_bps,
+            "priority_fee_paid_sum_wei": paid_sum_wei,
+            "median_priority_fee_wei": median_priority,
+        }
+    return normalized
+
+
+def _validate_gas_used_by_route_class(
+    raw: Any,
+    *,
+    route_class_counts: dict[str, int],
+    label: str,
+) -> dict[str, dict[str, int | None]]:
+    if not isinstance(raw, dict) or set(raw) != _ATTRIBUTION_ROUTE_CLASS_SET:
+        raise ValueError(f"{label} must carry exact 5 route classes")
+    normalized: dict[str, dict[str, int | None]] = {}
+    for rc in _ATTRIBUTION_ROUTE_CLASSES:
+        entry = raw[rc]
+        e_label = f"{label}[{rc}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{e_label} must be a JSON object")
+        n = _reth_req_nonneg_int(entry, "n", e_label)
+        if n != route_class_counts[rc]:
+            raise ValueError(f"{e_label}.n ({n}) disagrees with route_class_counts")
+        for qkey in _ATTRIBUTION_GAS_QUANTILE_KEYS:
+            if qkey not in entry:
+                raise ValueError(f"{e_label}.{qkey} is required")
+        if n == 0:
+            for qkey in _ATTRIBUTION_GAS_QUANTILE_KEYS:
+                if entry[qkey] is not None:
+                    raise ValueError(f"{e_label}.{qkey} must be null when n=0")
+            normalized[rc] = {
+                "n": 0,
+                "min": None,
+                "p25": None,
+                "median": None,
+                "p75": None,
+                "max": None,
+            }
+        else:
+            q_min = _reth_req_nonneg_int(entry, "min", e_label)
+            q_p25 = _reth_req_nonneg_int(entry, "p25", e_label)
+            q_median = _reth_req_nonneg_int(entry, "median", e_label)
+            q_p75 = _reth_req_nonneg_int(entry, "p75", e_label)
+            q_max = _reth_req_nonneg_int(entry, "max", e_label)
+            if not (q_min <= q_p25 <= q_median <= q_p75 <= q_max):
+                raise ValueError(f"{e_label} gas quantiles must satisfy min<=p25<=median<=p75<=max")
+            if n == 1 and q_min != q_max:
+                raise ValueError(f"{e_label} gas quantiles must all match when n=1")
+            normalized[rc] = {
+                "n": n,
+                "min": q_min,
+                "p25": q_p25,
+                "median": q_median,
+                "p75": q_p75,
+                "max": q_max,
+            }
+    return normalized
 
 
 def _ingest_reth_campaign_attribution(path: Path) -> dict[str, Any]:
@@ -3289,7 +3548,91 @@ def _ingest_reth_campaign_attribution(path: Path) -> dict[str, Any]:
     if burners_wei_sum > total_reth_burned_int:
         raise ValueError("reth campaign attribution top_burners burned wei sum exceeds total")
 
-    return {
+    has_true_bf = "true_base_fee_regime_matrix" in summary
+    has_unknown_bf = "unknown_base_fee_count" in summary
+    if has_true_bf != has_unknown_bf:
+        raise ValueError(
+            "reth campaign attribution true_base_fee_regime_matrix and unknown_base_fee_count "
+            "must be present together"
+        )
+    true_base_fee_regime_matrix: dict[str, dict[str, Any]] | None = None
+    unknown_base_fee_count: int | None = None
+    if has_true_bf:
+        unknown_base_fee_count = _reth_req_nonneg_int(
+            summary, "unknown_base_fee_count", "reth_campaign_attribution.summary"
+        )
+        if unknown_base_fee_count > unique_receipts:
+            raise ValueError(
+                "reth campaign attribution unknown_base_fee_count exceeds unique_receipts"
+            )
+        (
+            true_base_fee_regime_matrix,
+            tbf_total,
+            tbf_class_totals,
+            tbf_burned_sum,
+        ) = _validate_attribution_matrix(
+            summary.get("true_base_fee_regime_matrix"),
+            expected_keys=_ATTRIBUTION_BASE_FEE_BUCKETS,
+            expected_key_set=_ATTRIBUTION_BASE_FEE_BUCKET_SET,
+            label="reth_campaign_attribution.summary.true_base_fee_regime_matrix",
+            expected_bounds=_ATTRIBUTION_BASE_FEE_BOUNDS,
+        )
+        if tbf_total + unknown_base_fee_count != unique_receipts:
+            raise ValueError(
+                "reth campaign attribution true_base_fee_regime_matrix + unknown_base_fee_count "
+                "disagrees with unique_receipts"
+            )
+        if unknown_base_fee_count == 0:
+            if tbf_class_totals != route_class_counts:
+                raise ValueError(
+                    "reth campaign attribution true_base_fee_regime_matrix class sums disagree "
+                    "with summary"
+                )
+            if tbf_burned_sum != total_reth_burned_int:
+                raise ValueError(
+                    "reth campaign attribution true_base_fee_regime_matrix burned wei disagrees "
+                    "with total"
+                )
+        else:
+            if any(
+                tbf_class_totals[rc] > route_class_counts[rc] for rc in _ATTRIBUTION_ROUTE_CLASSES
+            ):
+                raise ValueError(
+                    "reth campaign attribution true_base_fee_regime_matrix class sum exceeds "
+                    "route_class_counts"
+                )
+            if tbf_burned_sum > total_reth_burned_int:
+                raise ValueError(
+                    "reth campaign attribution true_base_fee_regime_matrix burned wei exceeds total"
+                )
+
+    bidding_channel_matrix: dict[str, dict[str, Any]] | None = None
+    if "bidding_channel_matrix" in summary:
+        bidding_channel_matrix = _validate_bidding_channel_matrix(
+            summary.get("bidding_channel_matrix"),
+            route_class_counts=route_class_counts,
+            label="reth_campaign_attribution.summary.bidding_channel_matrix",
+        )
+        if unknown_base_fee_count is not None:
+            total_unknown_priority = sum(
+                bidding_channel_matrix[rc]["unknown_priority_fee_count"]
+                for rc in _ATTRIBUTION_ROUTE_CLASSES
+            )
+            if total_unknown_priority != unknown_base_fee_count:
+                raise ValueError(
+                    "reth campaign attribution bidding_channel_matrix unknown_priority_fee_count "
+                    "sum disagrees with unknown_base_fee_count"
+                )
+
+    gas_used_by_route_class: dict[str, dict[str, int | None]] | None = None
+    if "gas_used_by_route_class" in summary:
+        gas_used_by_route_class = _validate_gas_used_by_route_class(
+            summary.get("gas_used_by_route_class"),
+            route_class_counts=route_class_counts,
+            label="reth_campaign_attribution.summary.gas_used_by_route_class",
+        )
+
+    out: dict[str, Any] = {
         "available": True,
         "schema": _CAMPAIGN_ATTRIBUTION_SCHEMA,
         "report_sha256": doc["report_sha256"],
@@ -3317,6 +3660,14 @@ def _ingest_reth_campaign_attribution(path: Path) -> dict[str, Any]:
         "release_permitted": False,
         "promotion_evaluated": False,
     }
+    if true_base_fee_regime_matrix is not None and unknown_base_fee_count is not None:
+        out["true_base_fee_regime_matrix"] = true_base_fee_regime_matrix
+        out["unknown_base_fee_count"] = unknown_base_fee_count
+    if bidding_channel_matrix is not None:
+        out["bidding_channel_matrix"] = bidding_channel_matrix
+    if gas_used_by_route_class is not None:
+        out["gas_used_by_route_class"] = gas_used_by_route_class
+    return out
 
 
 def run_radar(

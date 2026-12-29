@@ -21,6 +21,8 @@ from .test_server_radar_api import (
     _sample_reth_artifacts,
     _sample_wave27_30_cli_artifacts,
     _sample_wave34_dual_rust_cli_artifacts,
+    _sample_wave35_campaign_attribution_cli_artifact,
+    _sample_wave35_tri_rust_cli_artifacts,
     _seal_artifact,
     _v1_report,
     _v2_report,
@@ -31,6 +33,8 @@ from .test_server_radar_api import (
     _valid_reth_route_arbiter,
     _valid_reth_wsteth_forward,
     _valid_route_arbiter_rust_parity,
+    _valid_tri_rust_parity,
+    _valid_wave35_reth_campaign_attribution,
     _write_radar_bundle,
 )
 
@@ -1253,6 +1257,341 @@ assert.doesNotMatch(details(), /Campaign Attribution|Dual-Rust|Rust Lifecycle/);
                 "xssDiv": xss_div_bundle,
                 "w32": w32_bundle,
                 "legacy": legacy_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_radar_view_e2e_wave35_tri_rust_and_deep_campaign_telemetry_dom(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources = dashboard_sources()
+    assert len(sources) == 12
+    assert "radar.js" in sources
+    radar_js_source = (
+        Path(__file__).parents[2] / "src/oasis_agent/server/static/radar.js"
+    ).read_text(encoding="utf-8")
+    assert "innerHTML" not in radar_js_source
+
+    node = shutil.which("node")
+    assert node, "Node.js is required"
+
+    dash_body, direct_body, split_body = _sample_reth_artifacts()
+    mp_body, wf_body, _ = _sample_wave27_30_cli_artifacts()
+    ra_body, lc_body = _sample_wave35_tri_rust_cli_artifacts()
+    ca_body = _sample_wave35_campaign_attribution_cli_artifact()
+
+    paths = {
+        "dash": tmp_path / "dom35_dash.json",
+        "direct": tmp_path / "dom35_direct.json",
+        "split": tmp_path / "dom35_split.json",
+        "mp": tmp_path / "dom35_mp.json",
+        "wf": tmp_path / "dom35_wf.json",
+        "ra": tmp_path / "dom35_ra.json",
+        "lc": tmp_path / "dom35_lc.json",
+        "ca": tmp_path / "dom35_ca.json",
+    }
+    paths["dash"].write_bytes(_seal_artifact(dash_body, hash_key="dashboard_sha256"))
+    paths["direct"].write_bytes(_seal_artifact(direct_body, hash_key="report_sha256"))
+    paths["split"].write_bytes(_seal_artifact(split_body, hash_key="report_sha256"))
+    paths["mp"].write_bytes(_seal_artifact(mp_body, hash_key="report_sha256"))
+    paths["wf"].write_bytes(_seal_artifact(wf_body, hash_key="report_sha256"))
+    paths["ra"].write_bytes(_seal_artifact(ra_body, hash_key="report_sha256"))
+    paths["lc"].write_bytes(_seal_artifact(lc_body, hash_key="report_sha256"))
+    paths["ca"].write_bytes(_seal_artifact(ca_body, hash_key="report_sha256"))
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    w35_dir = tmp_path / "radar-e2e-w35"
+    code = radar_cli.main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(w35_dir),
+            "--now-ms",
+            str(NOW_MS),
+            "--reth-dashboard-json",
+            str(paths["dash"]),
+            "--reth-direct-replay-json",
+            str(paths["direct"]),
+            "--reth-split-backtest-json",
+            str(paths["split"]),
+            "--reth-minipool-oracle-json",
+            str(paths["mp"]),
+            "--reth-wsteth-forward-json",
+            str(paths["wf"]),
+            "--reth-route-arbiter-json",
+            str(paths["ra"]),
+            "--opportunity-lifecycle-json",
+            str(paths["lc"]),
+            "--reth-campaign-attribution-json",
+            str(paths["ca"]),
+        ]
+    )
+    assert code == 0
+
+    # 2. Honest Tri-Rust direct divergence + unknown base fee bundle.
+    div_report = _v2_report()
+    ca_unk = _valid_wave35_reth_campaign_attribution(unknown_base_fee_count=2)
+    div_report["reth_campaign_attribution"] = ca_unk
+    ra_div = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": _valid_tri_rust_parity(
+            blocks=45, direct_divergent=True, two_hop_divergent=False
+        ),
+    }
+    div_report["reth_route_arbiter"] = ra_div
+    div_run, _ = _write_radar_bundle(
+        tmp_path / "radar-w35-div",
+        div_report,
+        manifest_overrides={
+            "reth_campaign_attribution_sha256": ca_unk["report_sha256"],
+            "reth_route_arbiter_sha256": ra_div["report_sha256"],
+        },
+    )
+
+    # 3. Wave 34 bundle (no direct parity, no Wave 35 deep campaign telemetry).
+    w34_report = _v2_report()
+    ca_w34 = _valid_reth_campaign_attribution()
+    ra_w34 = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": _valid_route_arbiter_rust_parity(blocks=45, divergent=False),
+    }
+    w34_report["reth_campaign_attribution"] = ca_w34
+    w34_report["reth_route_arbiter"] = ra_w34
+    w34_run, _ = _write_radar_bundle(
+        tmp_path / "radar-w34-compat-dom",
+        w34_report,
+        manifest_overrides={
+            "reth_campaign_attribution_sha256": ca_w34["report_sha256"],
+            "reth_route_arbiter_sha256": ra_w34["report_sha256"],
+        },
+    )
+
+    with _radar_client(tmp_path, w35_dir) as client:
+        w35_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+    with _radar_client(tmp_path, div_run) as client:
+        div_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+    with _radar_client(tmp_path, w34_run) as client:
+        w34_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w35, div, w34} = JSON.parse(readFileSync(0, 'utf8'));
+const summaryPath = '/api/v1/radar/summary';
+const enginesPath = '/api/v1/radar/engines';
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w35['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w35;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, sectionKey, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[sectionKey] : parsed[sectionKey];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, sectionKey, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[sectionKey] : parsed[sectionKey];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+// 1. Wave 35 full bundle renders Tri-Rust parity & deep campaign attribution telemetry.
+await loadRadar();
+const stats35 = text('reth-stats');
+assert.match(stats35, /Tri-Rust Arbiter Parity/);
+assert.match(stats35, /direct 90 µs \/ 2-hop 44 µs \/ arbiter 156 µs/);
+assert.match(stats35, /Zero-Priority Bidding \(coinbase\.transfer proxy\)/);
+assert.match(stats35, /6 \/ 10 \(6,000 bps\)/);
+
+const detail35 = text('reth-detail');
+assert.match(detail35, /direct_zero_wei=25\/25 \(pools=75, 0 mismatches/);
+assert.match(
+  detail35,
+  /Campaign Attribution True baseFeePerGas Regimes \(unknown=0\):.*lt_0_1_gwei=4/,
+);
+assert.match(
+  detail35,
+  /Bidding Channel \(zero_priority coinbase\.transfer proxy vs EIP-1559 tip\):/,
+);
+assert.match(detail35, /direct_eth_reth: zero_priority=3\/3 \(10,000 bps\)/);
+assert.match(
+  detail35,
+  /Gas Used Quantiles:.*direct_eth_reth: n=3 min=210,000 p25=210,000 median=235,000/,
+);
+
+const gates35 = text('reth-gates');
+assert.match(gates35, /Tri-Rust/);
+assert.match(gates35, /Direct Rust: 0-wei \(90 µs\)/);
+assert.match(gates35, /2-hop Rust: 0-wei \(44 µs\)/);
+assert.match(gates35, /arbiter Rust: exact SHA-256 \(156 µs\)/);
+assert.match(gates35, /True baseFeePerGas · lt_0_1_gwei/);
+assert.match(gates35, /True baseFeePerGas · gte_1_5_gwei/);
+assert.match(gates35, /Bidding Channel · direct_eth_reth/);
+assert.match(gates35, /zero_prio=10,000 bps/);
+assert.match(gates35, /zero_priority\(coinbase\.transfer proxy\)=3/);
+assert.match(gates35, /Gas Used · wsteth_two_hop/);
+assert.match(gates35, /med_gas=280,000/);
+
+// 2. Honest Tri-Rust direct divergence + unknown_base_fee_count=2.
+bundle = div;
+await loadRadar();
+assert.match(text('reth-stats'), /Tri-Rust Arbiter Parity/);
+assert.match(text('reth-stats'), /2 mismatches/);
+assert.match(text('reth-gates'), /Direct Rust: 2 mismatches/);
+assert.match(text('reth-gates'), /2-hop Rust: 0-wei \(44 µs\)/);
+assert.match(text('reth-gates'), /arbiter Rust: exact SHA-256 \(156 µs\)/);
+assert.match(text('reth-detail'), /True baseFeePerGas Regimes \(unknown=2\)/);
+assert.match(
+  text('reth-detail'),
+  /unverified_conservation: zero_priority=0\/0 \(0 bps\).*med_tip=Unknown/,
+);
+
+// 3. Wave 34 bundle omits Direct/Tri-Rust badges & deep campaign attribution tables cleanly.
+const w35Pattern =
+  /Tri-Rust|Direct Rust:|True baseFeePerGas|Bidding Channel|Gas Used|Zero-Priority Bidding/;
+bundle = w34;
+await loadRadar();
+assert.match(text('reth-stats'), /Dual-Rust Arbiter Parity/);
+assert.doesNotMatch(details(), w35Pattern);
+
+// 4. Fail-closed tamper matrix clears ALL stale Wave 35 DOM!
+const badBundles = [
+  mutateAllThree(w35, 'reth_campaign_attribution', ca => { delete ca.unknown_base_fee_count; }),
+  mutateAllThree(w35, 'reth_campaign_attribution', ca => {
+    ca.true_base_fee_regime_matrix.lt_0_1_gwei.max_wei_exclusive = '100000001';
+  }),
+  mutateAllThree(w35, 'reth_campaign_attribution', ca => { ca.unknown_base_fee_count = 1; }),
+  mutateAllThree(w35, 'reth_campaign_attribution', ca => {
+    ca.bidding_channel_matrix.direct_eth_reth.unknown_priority_fee_count = 1;
+  }),
+  mutateAllThree(w35, 'reth_campaign_attribution', ca => {
+    ca.bidding_channel_matrix.inventory_only.zero_priority_share_bps = 6667;
+  }),
+  mutateAllThree(w35, 'reth_campaign_attribution', ca => {
+    ca.gas_used_by_route_class.direct_eth_reth.p25 = 250000;
+  }),
+  mutateAllThree(w35, 'reth_campaign_attribution', ca => {
+    ca.gas_used_by_route_class.direct_eth_reth.median = 235000.5;
+  }),
+  mutateAllThree(w35, 'reth_route_arbiter', ra => {
+    ra.rust_parity.direct.execution_eligible = true;
+  }),
+  mutateAllThree(w35, 'reth_route_arbiter', ra => {
+    ra.rust_parity.direct.median_rust_us = 90.5;
+  }),
+  mutateAllThree(w35, 'reth_route_arbiter', ra => {
+    ra.rust_parity.all_matched = false;
+  }),
+  mutateOne(w35, 'reth-burn', 'reth_campaign_attribution', ca => {
+    ca.gas_used_by_route_class.direct_eth_reth.median = 236000;
+  }),
+  mutateOne(w35, 'summary', 'reth_route_arbiter', ra => {
+    ra.rust_parity.direct.median_rust_us = 91;
+  }),
+  {...w35, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w35;
+  await loadRadar();
+  assert.match(text('reth-stats'), /Tri-Rust Arbiter Parity/);
+  assert.match(text('reth-gates'), /True baseFeePerGas · lt_0_1_gwei/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(
+    details(),
+    /Tri-Rust|Direct Rust:|True baseFeePerGas|Bidding Channel|Gas Used|Zero-Priority Bidding/,
+  );
+}
+
+// 5. Delayed out-of-order Wave 35 response must not overwrite newer Wave 34 snapshot.
+const delayed = Promise.withResolvers();
+bundle = {...w35, [enginesPath]: delayed.promise};
+const staleLoad = loadRadar();
+await new Promise(resolve => setImmediate(resolve));
+bundle = w34;
+await loadRadar();
+delayed.resolve(w35[enginesPath]);
+await staleLoad;
+assert.match(text('reth-stats'), /Dual-Rust Arbiter Parity/);
+assert.doesNotMatch(details(), w35Pattern);
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w35": w35_bundle,
+                "div": div_bundle,
+                "w34": w34_bundle,
             }
         ),
         capture_output=True,
