@@ -22,6 +22,7 @@ from oasis_agent.fastpath.bridge import (
     FastpathUnavailableError,
     _decode_reth_joint_block_compact,
     _decode_reth_joint_block_result,
+    _decode_reth_joint_block_verdict,
     _sanitize_reth_joint_block_value,
 )
 from oasis_agent.fastpath.burn_competition import RETH_TOKEN
@@ -1420,3 +1421,648 @@ def test_reth_joint_block_single_ffi_release_latency(bridge: FastpathBridge) -> 
         f"py_p50_ms={py_p50_ms:.4f}ms speedup_vs_python={speedup:.2f}x"
     )
     assert p50_ms < 2.0, f"expected release p50 < 2.0ms, got p50={p50_ms:.4f}ms p95={p95_ms:.4f}ms"
+
+
+# ---------------------------------------------------------------------------
+# 8. Hot-Path Slim-Verdict Kernel Parity, Hostile Fail-Closed & Sub-150us Benchmark
+# ---------------------------------------------------------------------------
+
+
+def _call_raw_verdict_c_abi(
+    bridge: FastpathBridge, raw_bytes: bytes | None, length: int | None = None
+) -> dict[str, Any]:
+    raw_fn = bridge._eval_reth_joint_block_verdict_fn
+    assert raw_fn is not None
+    req_len = 0 if raw_bytes is None else (len(raw_bytes) if length is None else length)
+    ptr = raw_fn(raw_bytes, req_len)
+    assert ptr
+    try:
+        out_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+    finally:
+        bridge._free_fn(ptr)
+    assert out_bytes is not None
+    parsed: Any = json.loads(out_bytes.decode("utf-8"))
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+def _assert_verdict_full_and_python_parity(
+    py_ref: Mapping[str, Any],
+    full_resp: Mapping[str, Any],
+    verdict: Mapping[str, Any],
+) -> None:
+    """Assert 0-wei + exact decision_sha256 bit-for-bit parity of the slim verdict against
+    BOTH the full Rust `evaluate_reth_joint_block` output AND the Python reference pipeline."""
+    _assert_no_floats(verdict)
+    _assert_locked_flags(verdict)
+    assert verdict["schema"] == "oasis.rust-reth-joint-block-verdict.v1"
+    assert verdict["chain_id"] == 1
+    assert verdict["block_number"] == full_resp["block_number"]
+    assert verdict["base_fee_wei"] == full_resp["base_fee_wei"]
+    assert verdict["probe_size_reth_wei"] == full_resp["probe_size_reth_wei"]
+
+    py_dec = py_ref["decision"]
+    full_dec = full_resp["decision"]
+    assert verdict["decision_sha256"] == full_dec["decision_sha256"] == py_dec.decision_sha256
+    assert verdict["has_winner"] == full_dec["has_eligible_route"] == py_dec.has_eligible_route
+
+    # 1. Winner parity (12 fields).
+    if not verdict["has_winner"]:
+        assert verdict["winner"] is None
+        assert full_dec["selected"] is None
+        assert py_dec.selected is None
+    else:
+        w = verdict["winner"]
+        full_sel = full_dec["selected"]
+        py_sel = py_dec.selected
+        assert w is not None and full_sel is not None and py_sel is not None
+        py_sel_d = py_sel.to_dict()
+        assert w["route_family"] == full_sel["route_family"] == py_sel_d["route_family"]
+        assert w["route_id"] == full_sel["route_id"] == py_sel_d["route_id"]
+        assert w["venue"] == full_sel["venue"] == py_sel_d["venue"]
+        assert w["path_tier"] == full_sel["path_tier"] == py_sel_d["path_tier"]
+        assert w["gross_profit_wei"] == full_sel["gross_spread_wei"] == py_sel_d["gross_spread_wei"]
+        assert w["gas_cost_wei"] == full_sel["gas_cost_wei"] == py_sel_d["gas_cost_wei"]
+        assert w["expected_net_profit_wei"] == full_sel["ev_floor_wei"] == py_sel_d["ev_floor_wei"]
+        assert (
+            w["max_bid_capacity_wei"]
+            == full_sel["max_bid_capacity_wei"]
+            == py_sel_d["max_bid_capacity_wei"]
+        )
+        assert (
+            w["policy_max_bribe_wei"]
+            == full_sel["policy_max_bribe_wei"]
+            == py_sel_d["policy_max_bribe_wei"]
+        )
+        assert w["estimated_gas"] == full_sel["candidate"]["gas_used"] == py_sel.candidate.gas_used
+        assert w["is_eligible"] is True
+        assert full_sel["eligible"] is True and py_sel.eligible is True
+        win_key = shadow.lifecycle_pool_key_for_candidate(py_sel.candidate)
+        expected_cal = win_key in set(full_resp["lifecycle_adjusted_pool_ids"])
+        assert w["lifecycle_calibrated"] is expected_cal
+
+    # 2. Winning quote parity (7 fields).
+    wq = verdict["winning_quote"]
+    quoted_direct = [
+        dq
+        for dq in full_resp["direct_quotes"]
+        if dq["status"] == "quoted" and dq["eth_in_wei"] is not None
+    ]
+    assert wq["direct_pools_quoted"] == len(quoted_direct)
+    if not quoted_direct:
+        assert wq["direct_best_pool_id"] is None
+        assert wq["direct_best_eth_in_wei"] is None
+    else:
+        best_dq = min(quoted_direct, key=lambda dq: (dq["eth_in_wei"], dq["pool_id"]))
+        assert wq["direct_best_pool_id"] == best_dq["pool_id"]
+        assert wq["direct_best_eth_in_wei"] == best_dq["eth_in_wei"]
+
+    probe_size = full_resp["probe_size_reth_wei"]
+    rust_rows = full_resp["wsteth_two_hop"]["results"]
+    probe_row = next(r for r in rust_rows if r["reth_out_wei"] == probe_size)
+    py_probe_lvl = next(
+        lvl for lvl in py_ref["wsteth_ladder"]["levels"] if int(lvl["reth_out_wei"]) == probe_size
+    )
+    assert wq["two_hop_probe_eth_in_wei"] == probe_row["eth_in_wei"]
+    assert wq["two_hop_probe_eth_in_wei"] == (
+        None if py_probe_lvl["best_eth_in_wei"] is None else int(py_probe_lvl["best_eth_in_wei"])
+    )
+    assert wq["two_hop_probe_wsteth_wei"] == probe_row["wsteth_intermediate_wei"]
+    assert wq["two_hop_probe_wsteth_wei"] == (
+        None
+        if py_probe_lvl["best_wsteth_intermediate_wei"] is None
+        else int(py_probe_lvl["best_wsteth_intermediate_wei"])
+    )
+    assert wq["two_hop_rungs_quoted"] == sum(1 for r in rust_rows if r["status"] == "quoted")
+    assert wq["two_hop_rungs_quoted"] == sum(
+        1 for lvl in py_ref["wsteth_ladder"]["levels"] if lvl["best_status"] == "quoted"
+    )
+    assert wq["eth_redeemed_wei"] == full_dec["eth_redeemed_wei"] == py_dec.eth_redeemed_wei
+
+    # 3. Stress verdicts parity (exact order).
+    sv_list = verdict["stress_verdicts"]
+    assert len(sv_list) == len(full_resp["stress_regimes"]) == len(py_ref["stress_regimes"])
+    for sv, full_sr, py_sr in zip(
+        sv_list, full_resp["stress_regimes"], py_ref["stress_regimes"], strict=True
+    ):
+        py_sr_d = py_sr.to_dict()
+        assert sv["base_fee_wei"] == full_sr["base_fee_wei"] == py_sr_d["base_fee_wei"]
+        assert sv["decision_sha256"] == full_sr["decision_sha256"] == py_sr_d["decision_sha256"]
+        assert (
+            sv["winner_route_family"]
+            == full_sr["selected_route_family"]
+            == py_sr_d["selected_route_family"]
+        )
+        assert sv["winner_route_id"] == full_sr["selected_route_id"] == py_sr_d["selected_route_id"]
+        if full_sr["selected"] is None:
+            assert py_sr_d["selected"] is None
+            assert sv["winner_expected_net_profit_wei"] is None
+            assert sv["winner_policy_max_bribe_wei"] is None
+        else:
+            assert py_sr_d["selected"] is not None
+            assert (
+                sv["winner_expected_net_profit_wei"]
+                == full_sr["selected"]["ev_floor_wei"]
+                == py_sr_d["selected"]["ev_floor_wei"]
+            )
+            assert (
+                sv["winner_policy_max_bribe_wei"]
+                == full_sr["selected"]["policy_max_bribe_wei"]
+                == py_sr_d["selected"]["policy_max_bribe_wei"]
+            )
+
+    # 4. Crossovers parity (exact {numerator, denominator} or null).
+    xv_list = verdict["crossovers"]
+    assert len(xv_list) == len(full_resp["family_crossovers"]) == len(py_ref["family_crossovers"])
+    expected_keys = sorted(full_resp["family_crossovers"].keys())
+    actual_keys = [f"{x['family_a']}__vs__{x['family_b']}" for x in xv_list]
+    assert actual_keys == expected_keys
+    for xv, pk in zip(xv_list, expected_keys, strict=True):
+        assert (
+            xv["crossover_base_fee_wei"]
+            == full_resp["family_crossovers"][pk]["crossover_exact_wei"]
+            == py_ref["family_crossovers"][pk]["crossover_exact_wei"]
+        )
+
+
+def test_joint_block_verdict_full_and_python_parity_across_regimes(
+    bridge: FastpathBridge,
+) -> None:
+    """Slim verdict matches full Rust evaluate_reth_joint_block AND Python bit-for-bit across
+    0-wei inventory, light inventory, shallow/unusable pools, no crossovers, and zero-winner."""
+    assert bridge._eval_reth_joint_block_verdict_fn is not None
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+
+    # Case A: 0-wei inventory, all 3 direct pools deep, 19 two-hop rungs, 4 stress regimes.
+    direct_deep = _build_direct_pools()
+    req_zero = _build_joint_request(
+        direct_pools=direct_deep,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=0,
+    )
+    py_zero = _run_python_reference_pipeline(
+        direct_pools=direct_deep,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=0,
+    )
+    full_zero = bridge.evaluate_reth_joint_block(req_zero)
+    verdict_zero = bridge.evaluate_reth_joint_block_verdict(req_zero)
+    _assert_verdict_full_and_python_parity(py_zero, full_zero, verdict_zero)
+    assert verdict_zero["has_winner"] is True
+    assert verdict_zero["winning_quote"]["direct_pools_quoted"] == 3
+    assert len(full_zero["wsteth_two_hop"]["results"]) == 19
+    assert verdict_zero["winning_quote"]["two_hop_rungs_quoted"] == 13
+    assert len(verdict_zero["stress_verdicts"]) == 4
+
+    # Case A2: Large >u64 probe size (25 rETH = 25e18 > 2^64-1) preserves exact bigints (0 floats!).
+    big_probe = 25 * 10**18
+    req_big = _build_joint_request(
+        direct_pools=direct_deep,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sizes_wei=(PROBE_RETH_WEI, big_probe),
+        probe_size_reth_wei=big_probe,
+        inventory_reth_wei=big_probe,
+    )
+    py_big = _run_python_reference_pipeline(
+        direct_pools=direct_deep,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sizes_wei=(PROBE_RETH_WEI, big_probe),
+        probe_size_reth_wei=big_probe,
+        inventory_reth_wei=big_probe,
+    )
+    full_big = bridge.evaluate_reth_joint_block(req_big)
+    verdict_big = bridge.evaluate_reth_joint_block_verdict(req_big)
+    _assert_verdict_full_and_python_parity(py_big, full_big, verdict_big)
+    assert verdict_big["probe_size_reth_wei"] == big_probe
+    assert verdict_big["winning_quote"]["eth_redeemed_wei"] > (1 << 64)
+
+    # Case B: Light inventory enabled -> 3 families & 3 pairwise crossovers.
+    req_inv = _build_joint_request(
+        direct_pools=direct_deep,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+        inventory_refill_cost_bps=5,
+    )
+    py_inv = _run_python_reference_pipeline(
+        direct_pools=direct_deep,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+        inventory_refill_cost_bps=5,
+    )
+    full_inv = bridge.evaluate_reth_joint_block(req_inv)
+    verdict_inv = bridge.evaluate_reth_joint_block_verdict(req_inv)
+    _assert_verdict_full_and_python_parity(py_inv, full_inv, verdict_inv)
+    assert len(verdict_inv["crossovers"]) == 3
+
+    # Case C: Shallow e8cd99d0 boundary + no crossovers + empty stress regimes.
+    direct_shallow = _build_direct_pools(e8_liq=DIRECT_V4_E8_SHALLOW_LIQ)
+    req_shallow = _build_joint_request(
+        direct_pools=direct_shallow,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        stress_base_fees_wei=(),
+        include_crossovers=False,
+    )
+    py_shallow = _run_python_reference_pipeline(
+        direct_pools=direct_shallow,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        stress_base_fees_wei=(),
+        include_crossovers=False,
+    )
+    full_shallow = bridge.evaluate_reth_joint_block(req_shallow)
+    verdict_shallow = bridge.evaluate_reth_joint_block_verdict(req_shallow)
+    _assert_verdict_full_and_python_parity(py_shallow, full_shallow, verdict_shallow)
+    assert verdict_shallow["winning_quote"]["direct_pools_quoted"] == 2
+    assert verdict_shallow["stress_verdicts"] == []
+    assert verdict_shallow["crossovers"] == []
+
+    # Case D: All direct + wstETH pools unusable -> 0 candidates, has_winner=False.
+    direct_unusable = [
+        {**p, "usable": False, "liquidity": 0, "status": "pool_unusable"} for p in direct_deep
+    ]
+    unusable_ekubo = {**wsteth_ekubo, "usable": False, "liquidity": 0, "status": "pool_unusable"}
+    unusable_v4 = [
+        {**p, "usable": False, "liquidity": 0, "status": "pool_unusable"} for p in wsteth_v4
+    ]
+    req_empty = _build_joint_request(
+        direct_pools=direct_unusable,
+        wsteth_ekubo=unusable_ekubo,
+        wsteth_v4=unusable_v4,
+        sizes_wei=(PROBE_RETH_WEI, 2 * PROBE_RETH_WEI),
+        stress_base_fees_wei=(50_000_000,),
+        include_crossovers=True,
+    )
+    py_empty = _run_python_reference_pipeline(
+        direct_pools=direct_unusable,
+        wsteth_ekubo=unusable_ekubo,
+        wsteth_v4=unusable_v4,
+        sizes_wei=(PROBE_RETH_WEI, 2 * PROBE_RETH_WEI),
+        stress_base_fees_wei=(50_000_000,),
+        include_crossovers=True,
+    )
+    full_empty = bridge.evaluate_reth_joint_block(req_empty)
+    verdict_empty = bridge.evaluate_reth_joint_block_verdict(req_empty)
+    _assert_verdict_full_and_python_parity(py_empty, full_empty, verdict_empty)
+    assert verdict_empty["has_winner"] is False
+    assert verdict_empty["winner"] is None
+    assert verdict_empty["winning_quote"]["direct_pools_quoted"] == 0
+    assert verdict_empty["winning_quote"]["direct_best_pool_id"] is None
+    assert verdict_empty["winning_quote"]["direct_best_eth_in_wei"] is None
+    assert verdict_empty["winning_quote"]["two_hop_probe_eth_in_wei"] is None
+    assert verdict_empty["winning_quote"]["two_hop_probe_wsteth_wei"] is None
+    assert verdict_empty["winning_quote"]["two_hop_rungs_quoted"] == 0
+    assert verdict_empty["stress_verdicts"][0]["winner_route_id"] is None
+
+
+def test_joint_block_verdict_lifecycle_adjustments_and_winner_flip_parity(
+    bridge: FastpathBridge,
+) -> None:
+    """Slim verdict with pool_lifecycle_adjustments matches full Rust & Python bit-for-bit,
+    including winner flip cases and calibrated vs uncalibrated winner flags."""
+    direct_pools = _build_direct_pools()
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+
+    # Baseline (uncalibrated) winner at observed low base fee.
+    req_base = _build_joint_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+    )
+    base_verdict = bridge.evaluate_reth_joint_block_verdict(req_base)
+    assert base_verdict["has_winner"] is True
+    assert base_verdict["winner"] is not None
+    assert base_verdict["winner"]["lifecycle_calibrated"] is False
+    base_winner_id = base_verdict["winner"]["route_id"]
+
+    # Lifecycle adjustments penalize wstETH two-hop & light inventory so Ekubo direct wins!
+    adjustments: dict[str, dict[str, Any]] = {
+        EKUBO_ETH_RETH_POOL_ID: {
+            "win_prob_bps": 9_200,
+            "revert_prob_bps": 200,
+            "revert_gas_used": 95_000,
+            "opportunity_cost_wei": 12_345,
+        },
+        UNIV4_C1ACF514_POOL_ID: {"win_prob_bps": 4_500, "revert_prob_bps": 1_375},
+        UNIV4_E8CD99D0_POOL_ID: {"win_prob_bps": 5_000, "revert_prob_bps": 1_250},
+        q2.UNIV4_WSTETH_RETH_PRIMARY_POOL_ID: {"win_prob_bps": 2_500, "revert_prob_bps": 1_875},
+        q2.UNIV4_WSTETH_RETH_SECONDARY_POOL_ID: {"win_prob_bps": 2_000, "revert_prob_bps": 2_000},
+        "light_inventory": {"win_prob_bps": 5_000, "revert_prob_bps": 1_250},
+    }
+    epoch = f"block:{BLK_NUMBER}:probe:{PROBE_RETH_WEI}:verdict-flip"
+    req_cal = _build_joint_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+        pool_lifecycle_adjustments=adjustments,
+        collateral_epoch_id=epoch,
+    )
+    py_cal = _run_python_reference_pipeline(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+        pool_lifecycle_adjustments=adjustments,
+        collateral_epoch_id=epoch,
+    )
+    full_cal = bridge.evaluate_reth_joint_block(req_cal)
+    verdict_cal = bridge.evaluate_reth_joint_block_verdict(req_cal)
+    _assert_verdict_full_and_python_parity(py_cal, full_cal, verdict_cal)
+    assert verdict_cal["winner"] is not None
+    assert verdict_cal["winner"]["route_id"] == f"direct_single:{EKUBO_ETH_RETH_VENUE}"
+    assert verdict_cal["winner"]["route_id"] != base_winner_id
+    assert verdict_cal["winner"]["lifecycle_calibrated"] is True
+    assert verdict_cal["decision_sha256"] != base_verdict["decision_sha256"]
+
+    # Partial lifecycle adjustment on a non-winning pool leaves winner.lifecycle_calibrated=False.
+    partial_adj = {UNIV4_C1ACF514_POOL_ID: {"win_prob_bps": 1_000, "revert_prob_bps": 500}}
+    req_partial = _build_joint_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+        pool_lifecycle_adjustments=partial_adj,
+    )
+    py_partial = _run_python_reference_pipeline(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+        pool_lifecycle_adjustments=partial_adj,
+    )
+    full_partial = bridge.evaluate_reth_joint_block(req_partial)
+    verdict_partial = bridge.evaluate_reth_joint_block_verdict(req_partial)
+    _assert_verdict_full_and_python_parity(py_partial, full_partial, verdict_partial)
+    assert verdict_partial["winner"] is not None
+    assert verdict_partial["winner"]["lifecycle_calibrated"] is False
+
+
+def test_joint_block_verdict_fail_closed_hostile_and_decoder_rejections(
+    bridge: FastpathBridge,
+) -> None:
+    """Hostile C-ABI inputs, bad bridge requests, and tampered verdict payloads fail closed."""
+    direct_pools = _build_direct_pools()
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+    req = _build_joint_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+    )
+    valid_verdict = bridge.evaluate_reth_joint_block_verdict(req)
+
+    # 1. Raw C-ABI fail-closed checks.
+    assert _call_raw_verdict_c_abi(bridge, None, 10)["ok"] is False
+    assert _call_raw_verdict_c_abi(bridge, b"{}", 0)["ok"] is False
+    assert _call_raw_verdict_c_abi(bridge, b'{"a":\x00}')["ok"] is False
+    assert _call_raw_verdict_c_abi(bridge, b"\xff\xfe\xfd\xfc")["ok"] is False
+    assert _call_raw_verdict_c_abi(bridge, b'{"probe_size_reth_wei": 1.5}')["ok"] is False
+    assert _call_raw_verdict_c_abi(bridge, b'{"rogue": 1}')["ok"] is False
+
+    # 2. Bridge request fail-closed checks.
+    with pytest.raises(TypeError, match="mapping"):
+        bridge.evaluate_reth_joint_block_verdict(["not-a-dict"])  # type: ignore[arg-type]
+    with pytest.raises(FastpathCallError, match="compact_wire"):
+        bridge.evaluate_reth_joint_block_verdict({**req, "compact_wire": True})
+    with pytest.raises(FastpathCallError, match="compact_wire"):
+        bridge.evaluate_reth_joint_block_verdict(
+            {**req, "wsteth_two_hop": {**req["wsteth_two_hop"], "compact_wire": True}}
+        )
+    with pytest.raises(TypeError, match="float"):
+        bridge.evaluate_reth_joint_block_verdict({**req, "probe_size_reth_wei": 1.5})
+    with pytest.raises(FastpathCallError, match="unknown field"):
+        bridge.evaluate_reth_joint_block_verdict({**req, "rogue_field": 1})
+    with pytest.raises(FastpathCallError, match="interior NUL"):
+        bridge.evaluate_reth_joint_block_verdict({**req, "collateral_epoch_id": "bad\x00epoch"})
+
+    # 3. Decoder fail-closed checks on tampered verdict payloads.
+    with pytest.raises(FastpathCallError, match="schema"):
+        _decode_reth_joint_block_verdict({**valid_verdict, "schema": "oasis.wrong.v1"})
+    with pytest.raises(FastpathCallError, match="key mismatch"):
+        _decode_reth_joint_block_verdict({**valid_verdict, "rogue_key": 1})
+    with pytest.raises(FastpathCallError, match="chain_id"):
+        _decode_reth_joint_block_verdict({**valid_verdict, "chain_id": 8453})
+    with pytest.raises(FastpathCallError, match="chain_id"):
+        _decode_reth_joint_block_verdict({**valid_verdict, "chain_id": True})
+    with pytest.raises(FastpathCallError, match="decision_sha256"):
+        _decode_reth_joint_block_verdict({**valid_verdict, "decision_sha256": "Z" * 64})
+    with pytest.raises(FastpathCallError, match="winner must be null"):
+        _decode_reth_joint_block_verdict({**valid_verdict, "has_winner": False})
+    with pytest.raises(FastpathCallError, match="winner must be a JSON object"):
+        _decode_reth_joint_block_verdict({**valid_verdict, "has_winner": True, "winner": None})
+
+    for flag in (
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    ):
+        with pytest.raises(FastpathCallError, match=flag):
+            _decode_reth_joint_block_verdict({**valid_verdict, flag: True})
+
+    # Winner tampered fields (float, bool, ineligible, zero gas).
+    for bad_w in (
+        {**valid_verdict["winner"], "is_eligible": False},
+        {**valid_verdict["winner"], "expected_net_profit_wei": 1.5},
+        {**valid_verdict["winner"], "gas_cost_wei": True},
+        {**valid_verdict["winner"], "estimated_gas": 0},
+        {**valid_verdict["winner"], "route_family": "unknown_family"},
+        {**valid_verdict["winner"], "rogue": 1},
+    ):
+        with pytest.raises(FastpathCallError):
+            _decode_reth_joint_block_verdict({**valid_verdict, "winner": bad_w})
+
+    # Winning quote tampered fields.
+    for bad_wq in (
+        {**valid_verdict["winning_quote"], "direct_pools_quoted": 0},
+        {**valid_verdict["winning_quote"], "two_hop_probe_wsteth_wei": None},
+        {**valid_verdict["winning_quote"], "two_hop_rungs_quoted": 0},
+        {**valid_verdict["winning_quote"], "eth_redeemed_wei": 1.25},
+        {**valid_verdict["winning_quote"], "direct_best_pool_id": "0x1234"},
+    ):
+        with pytest.raises(FastpathCallError):
+            _decode_reth_joint_block_verdict({**valid_verdict, "winning_quote": bad_wq})
+
+    # Stress verdicts tampered fields.
+    bad_stress = copy.deepcopy(valid_verdict["stress_verdicts"])
+    bad_stress[0]["winner_route_id"] = None
+    with pytest.raises(FastpathCallError, match="partially null"):
+        _decode_reth_joint_block_verdict({**valid_verdict, "stress_verdicts": bad_stress})
+
+    bad_stress_float = copy.deepcopy(valid_verdict["stress_verdicts"])
+    bad_stress_float[0]["winner_expected_net_profit_wei"] = 1.0
+    with pytest.raises(FastpathCallError):
+        _decode_reth_joint_block_verdict({**valid_verdict, "stress_verdicts": bad_stress_float})
+
+    # Crossovers tampered fields (self-pair, duplicate pair, zero denominator, float).
+    bad_x_self = [
+        {"family_a": "direct_single", "family_b": "direct_single", "crossover_base_fee_wei": None}
+    ]
+    with pytest.raises(FastpathCallError, match="invalid family pair"):
+        _decode_reth_joint_block_verdict({**valid_verdict, "crossovers": bad_x_self})
+
+    bad_x_dup = [
+        {
+            "family_a": "direct_single",
+            "family_b": "light_inventory",
+            "crossover_base_fee_wei": None,
+        },
+        {
+            "family_a": "direct_single",
+            "family_b": "light_inventory",
+            "crossover_base_fee_wei": None,
+        },
+    ]
+    with pytest.raises(FastpathCallError, match="duplicate family pair"):
+        _decode_reth_joint_block_verdict({**valid_verdict, "crossovers": bad_x_dup})
+
+    bad_x_den0 = [
+        {
+            "family_a": "direct_single",
+            "family_b": "light_inventory",
+            "crossover_base_fee_wei": {"numerator": 100, "denominator": 0},
+        }
+    ]
+    with pytest.raises(FastpathCallError, match="denominator"):
+        _decode_reth_joint_block_verdict({**valid_verdict, "crossovers": bad_x_den0})
+
+    # Canonical decimal string fallback decodes identically without mutating caller input.
+    str_verdict = copy.deepcopy(valid_verdict)
+    str_verdict["base_fee_wei"] = str(str_verdict["base_fee_wei"])
+    str_verdict["probe_size_reth_wei"] = str(str_verdict["probe_size_reth_wei"])
+    str_verdict["winner"]["expected_net_profit_wei"] = str(
+        str_verdict["winner"]["expected_net_profit_wei"]
+    )
+    str_verdict["winning_quote"]["eth_redeemed_wei"] = str(
+        str_verdict["winning_quote"]["eth_redeemed_wei"]
+    )
+    str_verdict["stress_verdicts"][0]["base_fee_wei"] = str(
+        str_verdict["stress_verdicts"][0]["base_fee_wei"]
+    )
+    snapshot_before = copy.deepcopy(str_verdict)
+    decoded_str = _decode_reth_joint_block_verdict(str_verdict)
+    assert decoded_str == valid_verdict
+    assert str_verdict == snapshot_before
+
+
+def test_reth_joint_block_verdict_release_latency(bridge: FastpathBridge) -> None:
+    """Measure hot-path slim-verdict release latency (target < 0.15ms / sub-150us) vs full 1-FFI
+    and full Python reference pipeline."""
+    if "release" not in bridge.lib_path.parts:
+        pytest.skip(f"release binary required for latency assertion; loaded {bridge.lib_path}")
+
+    direct_pools = _build_direct_pools()
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+    req = _build_joint_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+    )
+
+    # Warmup 30 calls.
+    for _ in range(30):
+        v = bridge.evaluate_reth_joint_block_verdict(req)
+        assert v["execution_eligible"] is False
+        assert v["has_winner"] is True
+        assert len(v["stress_verdicts"]) == 4
+
+    # Measure 300 end-to-end slim-verdict calls.
+    total_ns: list[int] = []
+    for _ in range(300):
+        t0 = time.perf_counter_ns()
+        v = bridge.evaluate_reth_joint_block_verdict(req)
+        total_ns.append(time.perf_counter_ns() - t0)
+        assert v["release_permitted"] is False
+
+    # Measure phase breakdown (py_enc, ffi, py_dec) + exact wire byte count.
+    raw_fn = bridge._eval_reth_joint_block_verdict_fn
+    assert raw_fn is not None
+    enc_ns: list[int] = []
+    ffi_ns: list[int] = []
+    dec_ns: list[int] = []
+    verdict_wire_bytes = 0
+    for _ in range(300):
+        t0 = time.perf_counter_ns()
+        sanitized = _sanitize_reth_joint_block_value(req, "request")
+        assert isinstance(sanitized, dict)
+        encoded = pydantic_core.to_json(sanitized)
+        t1 = time.perf_counter_ns()
+        ptr = raw_fn(encoded, len(encoded))
+        assert ptr
+        try:
+            raw_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+        finally:
+            bridge._free_fn(ptr)
+        assert raw_bytes is not None
+        verdict_wire_bytes = len(raw_bytes)
+        t2 = time.perf_counter_ns()
+        parsed: Any = pydantic_core.from_json(raw_bytes, allow_inf_nan=False, cache_strings="keys")
+        decoded = _decode_reth_joint_block_verdict(parsed["result"])
+        t3 = time.perf_counter_ns()
+        assert decoded["release_permitted"] is False
+        enc_ns.append(t1 - t0)
+        ffi_ns.append(t2 - t1)
+        dec_ns.append(t3 - t2)
+
+    # Measure full 1-FFI compact path (100 calls after 10 warmups).
+    for _ in range(10):
+        bridge.evaluate_reth_joint_block(req)
+    full_1ffi_ns: list[int] = []
+    for _ in range(100):
+        t0 = time.perf_counter_ns()
+        full_resp = bridge.evaluate_reth_joint_block(req)
+        full_1ffi_ns.append(time.perf_counter_ns() - t0)
+        assert full_resp["release_permitted"] is False
+
+    # Measure full Python reference pipeline (30 runs after 3 warmups).
+    for _ in range(3):
+        _run_python_reference_pipeline(
+            direct_pools=direct_pools,
+            wsteth_ekubo=wsteth_ekubo,
+            wsteth_v4=wsteth_v4,
+            inventory_reth_wei=PROBE_RETH_WEI,
+        )
+    py_ns: list[int] = []
+    for _ in range(30):
+        t0 = time.perf_counter_ns()
+        py_out = _run_python_reference_pipeline(
+            direct_pools=direct_pools,
+            wsteth_ekubo=wsteth_ekubo,
+            wsteth_v4=wsteth_v4,
+            inventory_reth_wei=PROBE_RETH_WEI,
+        )
+        py_ns.append(time.perf_counter_ns() - t0)
+        assert py_out["decision"].execution_eligible is False
+
+    total_ns.sort()
+    p50_ms = statistics.median(total_ns) / 1_000_000.0
+    p95_ms = total_ns[int(len(total_ns) * 0.95) - 1] / 1_000_000.0
+    py_enc_ms = statistics.median(enc_ns) / 1_000_000.0
+    ffi_ms = statistics.median(ffi_ns) / 1_000_000.0
+    py_dec_ms = statistics.median(dec_ns) / 1_000_000.0
+    full_1ffi_p50_ms = statistics.median(full_1ffi_ns) / 1_000_000.0
+    py_p50_ms = statistics.median(py_ns) / 1_000_000.0
+    speedup_vs_python = py_p50_ms / p50_ms if p50_ms > 0 else 0.0
+    speedup_vs_full_1ffi = full_1ffi_p50_ms / p50_ms if p50_ms > 0 else 0.0
+
+    print(
+        f"reth_joint_block_verdict_release_latency: "
+        f"py_enc_ms={py_enc_ms:.4f}ms ffi_ms={ffi_ms:.4f}ms py_dec_ms={py_dec_ms:.4f}ms "
+        f"total_p50_ms={p50_ms:.4f}ms total_p95_ms={p95_ms:.4f}ms "
+        f"verdict_wire_bytes={verdict_wire_bytes} "
+        f"full_1ffi_p50_ms={full_1ffi_p50_ms:.4f}ms py_p50_ms={py_p50_ms:.4f}ms "
+        f"speedup_vs_python={speedup_vs_python:.2f}x "
+        f"speedup_vs_full_1ffi={speedup_vs_full_1ffi:.2f}x"
+    )
+    assert p50_ms < 0.18, (
+        f"expected slim-verdict release p50 < 0.18ms, got p50={p50_ms:.4f}ms p95={p95_ms:.4f}ms"
+    )

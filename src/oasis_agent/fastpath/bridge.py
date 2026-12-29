@@ -613,6 +613,7 @@ _LIFECYCLE_ROOT_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 _LIFECYCLE_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+_HEX32_LOWER_RE: Final[re.Pattern[str]] = re.compile(r"^0x[0-9a-f]{64}$")
 _SAFE_JSON_ASCII_RE: Final[re.Pattern[str]] = re.compile(r"^[ -!#-\[\]-~]*$")
 _LIFECYCLE_INT_STR_TYPES: Final[frozenset[type[object]]] = frozenset({int, str})
 _LIFECYCLE_INT_ONLY: Final[frozenset[type[object]]] = frozenset({int})
@@ -633,6 +634,67 @@ _CANONICAL_JSON_ENCODER: Final[json.JSONEncoder] = json.JSONEncoder(
 )
 _RETH_JOINT_BLOCK_SCHEMA: Final[str] = "oasis.rust-reth-joint-block.v1"
 _RETH_JOINT_BLOCK_COMPACT_SCHEMA: Final[str] = "oasis.rust-reth-joint-block.compact.v1"
+_RETH_JOINT_BLOCK_VERDICT_SCHEMA: Final[str] = "oasis.rust-reth-joint-block-verdict.v1"
+_RETH_JOINT_BLOCK_VERDICT_ROOT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "chain_id",
+        "block_number",
+        "base_fee_wei",
+        "probe_size_reth_wei",
+        "decision_sha256",
+        "has_winner",
+        "winner",
+        "winning_quote",
+        "stress_verdicts",
+        "crossovers",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
+_RETH_JOINT_BLOCK_VERDICT_WINNER_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "route_family",
+        "route_id",
+        "venue",
+        "path_tier",
+        "gross_profit_wei",
+        "gas_cost_wei",
+        "expected_net_profit_wei",
+        "max_bid_capacity_wei",
+        "policy_max_bribe_wei",
+        "estimated_gas",
+        "is_eligible",
+        "lifecycle_calibrated",
+    }
+)
+_RETH_JOINT_BLOCK_VERDICT_QUOTE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "direct_best_pool_id",
+        "direct_best_eth_in_wei",
+        "direct_pools_quoted",
+        "two_hop_probe_eth_in_wei",
+        "two_hop_probe_wsteth_wei",
+        "two_hop_rungs_quoted",
+        "eth_redeemed_wei",
+    }
+)
+_RETH_JOINT_BLOCK_VERDICT_STRESS_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "base_fee_wei",
+        "decision_sha256",
+        "winner_route_family",
+        "winner_route_id",
+        "winner_expected_net_profit_wei",
+        "winner_policy_max_bribe_wei",
+    }
+)
+_RETH_JOINT_BLOCK_VERDICT_CROSSOVER_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "family_a",
+        "family_b",
+        "crossover_base_fee_wei",
+    }
+)
 _RETH_JOINT_BLOCK_BOOL_KEYS: Final[frozenset[str]] = frozenset(
     {"usable", "initialized", "include_crossovers"}
 )
@@ -6717,6 +6779,407 @@ def _decode_reth_joint_block_compact(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _decode_reth_joint_block_verdict(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate a hot-path `oasis.rust-reth-joint-block-verdict.v1` payload.
+
+    Enforces exact keys at every level, fail-closed authority flags, strict non-float/non-bool
+    integer types (with canonical base-10 string fallback), lowercase 64-hex `decision_sha256`
+    format, winner/quote/stress/crossover consistency invariants, and zero extra allocations on
+    the native-integer hot path.
+    """
+    _type = type
+    _len = len
+    _dict = dict
+    _list = list
+    _str = str
+    _int = int
+    _bool = bool
+    sha_match = _LIFECYCLE_SHA256_RE.fullmatch
+    hex32_match = _HEX32_LOWER_RE.fullmatch
+    families = _RETH_ARBITER_ROUTE_FAMILIES
+    tiers = _RETH_ARBITER_PATH_TIERS
+
+    if _type(raw) is not _dict and not isinstance(raw, Mapping):
+        raise FastpathCallError("reth_joint_block verdict FFI response must be a JSON object")
+    if _len(raw) != 15 or not _RETH_JOINT_BLOCK_VERDICT_ROOT_KEYS.issuperset(raw):
+        _require_joint_block_exact_keys(raw, _RETH_JOINT_BLOCK_VERDICT_ROOT_KEYS, "verdict.root")
+    if (
+        raw["execution_eligible"] is not False
+        or raw["release_permitted"] is not False
+        or raw["promotion_evaluated"] is not False
+        or raw["counts_toward_direct_5bps_gate"] is not False
+    ):
+        _require_joint_block_isolation_flags(raw, "verdict.root")
+    if raw["schema"] != _RETH_JOINT_BLOCK_VERDICT_SCHEMA:
+        raise FastpathCallError(
+            f"reth_joint_block verdict schema must be {_RETH_JOINT_BLOCK_VERDICT_SCHEMA!r}, "
+            f"got {raw['schema']!r}"
+        )
+
+    mutated = _type(raw) is not _dict
+    chain_id = raw["chain_id"]
+    if _type(chain_id) is not _int or chain_id != 1:
+        raise FastpathCallError(f"reth_joint_block verdict chain_id must be 1, got {chain_id!r}")
+    block_number = raw["block_number"]
+    if _type(block_number) is not _int or block_number < 0:
+        raise FastpathCallError(
+            f"reth_joint_block verdict block_number must be non-negative int, got {block_number!r}"
+        )
+    base_fee_wei = raw["base_fee_wei"]
+    if _type(base_fee_wei) is not _int or base_fee_wei < 0:
+        base_fee_wei = _jb_cu_slow(base_fee_wei, "verdict.base_fee_wei")
+        mutated = True
+    probe_size_reth_wei = raw["probe_size_reth_wei"]
+    if _type(probe_size_reth_wei) is not _int or probe_size_reth_wei <= 0:
+        probe_size_reth_wei = _jb_cu_slow(probe_size_reth_wei, "verdict.probe_size_reth_wei")
+        if probe_size_reth_wei <= 0:
+            raise FastpathCallError("reth_joint_block verdict probe_size_reth_wei must be >= 1")
+        mutated = True
+    decision_sha256 = raw["decision_sha256"]
+    if _type(decision_sha256) is not _str or sha_match(decision_sha256) is None:
+        raise FastpathCallError(
+            f"reth_joint_block verdict has invalid decision_sha256: {decision_sha256!r}"
+        )
+    has_winner = raw["has_winner"]
+    if _type(has_winner) is not _bool:
+        raise FastpathCallError(
+            f"reth_joint_block verdict has_winner must be bool, got {has_winner!r}"
+        )
+
+    # 1. Validate winner.
+    raw_winner = raw["winner"]
+    winner_out: dict[str, Any] | None
+    if not has_winner:
+        if raw_winner is not None:
+            raise FastpathCallError(
+                "reth_joint_block verdict winner must be null when has_winner is False"
+            )
+        winner_out = None
+    else:
+        if _type(raw_winner) is not _dict and not isinstance(raw_winner, Mapping):
+            raise FastpathCallError(
+                "reth_joint_block verdict winner must be a JSON object when has_winner is True"
+            )
+        if _len(raw_winner) != 12 or not _RETH_JOINT_BLOCK_VERDICT_WINNER_KEYS.issuperset(
+            raw_winner
+        ):
+            _require_joint_block_exact_keys(
+                raw_winner, _RETH_JOINT_BLOCK_VERDICT_WINNER_KEYS, "verdict.winner"
+            )
+        w_fam = raw_winner["route_family"]
+        w_rid = raw_winner["route_id"]
+        w_ven = raw_winner["venue"]
+        w_tier = raw_winner["path_tier"]
+        w_elig = raw_winner["is_eligible"]
+        w_cal = raw_winner["lifecycle_calibrated"]
+        if (
+            _type(w_fam) is not _str
+            or w_fam not in families
+            or _type(w_rid) is not _str
+            or not w_rid
+            or _type(w_ven) is not _str
+            or not w_ven
+            or _type(w_tier) is not _str
+            or w_tier not in tiers
+            or w_elig is not True
+            or _type(w_cal) is not _bool
+        ):
+            raise FastpathCallError("reth_joint_block verdict winner metadata check failed")
+        w_gross = raw_winner["gross_profit_wei"]
+        w_gas = raw_winner["gas_cost_wei"]
+        w_net = raw_winner["expected_net_profit_wei"]
+        w_cap = raw_winner["max_bid_capacity_wei"]
+        w_bribe = raw_winner["policy_max_bribe_wei"]
+        w_est_gas = raw_winner["estimated_gas"]
+        if (
+            _type(w_gross) is _int
+            and _type(w_gas) is _int
+            and w_gas >= 0
+            and _type(w_net) is _int
+            and _type(w_cap) is _int
+            and w_cap >= 0
+            and _type(w_bribe) is _int
+            and w_bribe >= 0
+            and _type(w_est_gas) is _int
+            and w_est_gas > 0
+            and _type(raw_winner) is _dict
+        ):
+            winner_out = raw_winner
+        else:
+            w_gross = _jb_cs_slow(w_gross, "verdict.winner.gross_profit_wei")
+            w_gas = _jb_cu_slow(w_gas, "verdict.winner.gas_cost_wei")
+            w_net = _jb_cs_slow(w_net, "verdict.winner.expected_net_profit_wei")
+            w_cap = _jb_cu_slow(w_cap, "verdict.winner.max_bid_capacity_wei")
+            w_bribe = _jb_cu_slow(w_bribe, "verdict.winner.policy_max_bribe_wei")
+            w_est_gas = _jb_cu_slow(w_est_gas, "verdict.winner.estimated_gas")
+            if w_est_gas <= 0:
+                raise FastpathCallError("reth_joint_block verdict winner.estimated_gas must be > 0")
+            winner_out = {
+                "route_family": w_fam,
+                "route_id": w_rid,
+                "venue": w_ven,
+                "path_tier": w_tier,
+                "gross_profit_wei": w_gross,
+                "gas_cost_wei": w_gas,
+                "expected_net_profit_wei": w_net,
+                "max_bid_capacity_wei": w_cap,
+                "policy_max_bribe_wei": w_bribe,
+                "estimated_gas": w_est_gas,
+                "is_eligible": True,
+                "lifecycle_calibrated": w_cal,
+            }
+            mutated = True
+
+    # 2. Validate winning_quote.
+    raw_wq = raw["winning_quote"]
+    if _type(raw_wq) is not _dict and not isinstance(raw_wq, Mapping):
+        raise FastpathCallError("reth_joint_block verdict winning_quote must be a JSON object")
+    if _len(raw_wq) != 7 or not _RETH_JOINT_BLOCK_VERDICT_QUOTE_KEYS.issuperset(raw_wq):
+        _require_joint_block_exact_keys(
+            raw_wq, _RETH_JOINT_BLOCK_VERDICT_QUOTE_KEYS, "verdict.winning_quote"
+        )
+    wq_dpid = raw_wq["direct_best_pool_id"]
+    wq_deth = raw_wq["direct_best_eth_in_wei"]
+    wq_dcnt = raw_wq["direct_pools_quoted"]
+    wq_2eth = raw_wq["two_hop_probe_eth_in_wei"]
+    wq_2wst = raw_wq["two_hop_probe_wsteth_wei"]
+    wq_2cnt = raw_wq["two_hop_rungs_quoted"]
+    wq_red = raw_wq["eth_redeemed_wei"]
+
+    if _type(wq_dcnt) is not _int or wq_dcnt < 0 or _type(wq_2cnt) is not _int or wq_2cnt < 0:
+        raise FastpathCallError("reth_joint_block verdict winning_quote counts must be >= 0 int")
+    wq_mut = _type(raw_wq) is not _dict
+    if wq_dcnt == 0:
+        if wq_dpid is not None or wq_deth is not None:
+            raise FastpathCallError(
+                "reth_joint_block verdict winning_quote direct fields must be null when 0 quoted"
+            )
+    else:
+        if _type(wq_dpid) is not _str or hex32_match(wq_dpid) is None:
+            raise FastpathCallError(
+                f"reth_joint_block verdict winning_quote.direct_best_pool_id invalid: {wq_dpid!r}"
+            )
+        if _type(wq_deth) is not _int or wq_deth <= 0:
+            wq_deth = _jb_cu_slow(wq_deth, "verdict.winning_quote.direct_best_eth_in_wei")
+            if wq_deth <= 0:
+                raise FastpathCallError(
+                    "reth_joint_block verdict winning_quote.direct_best_eth_in_wei must be >= 1"
+                )
+            wq_mut = True
+
+    if wq_2eth is None and wq_2wst is None:
+        pass
+    elif wq_2eth is not None and wq_2wst is not None:
+        if wq_2cnt <= 0:
+            raise FastpathCallError(
+                "reth_joint_block verdict winning_quote.two_hop_rungs_quoted must be >= 1"
+            )
+        if _type(wq_2eth) is not _int or wq_2eth <= 0:
+            wq_2eth = _jb_cu_slow(wq_2eth, "verdict.winning_quote.two_hop_probe_eth_in_wei")
+            if wq_2eth <= 0:
+                raise FastpathCallError(
+                    "reth_joint_block verdict winning_quote.two_hop_probe_eth_in_wei must be >= 1"
+                )
+            wq_mut = True
+        if _type(wq_2wst) is not _int or wq_2wst <= 0:
+            wq_2wst = _jb_cu_slow(wq_2wst, "verdict.winning_quote.two_hop_probe_wsteth_wei")
+            if wq_2wst <= 0:
+                raise FastpathCallError(
+                    "reth_joint_block verdict winning_quote.two_hop_probe_wsteth_wei must be >= 1"
+                )
+            wq_mut = True
+    else:
+        raise FastpathCallError("reth_joint_block verdict winning_quote two_hop probe half-null")
+
+    if _type(wq_red) is not _int or wq_red < 0:
+        wq_red = _jb_cu_slow(wq_red, "verdict.winning_quote.eth_redeemed_wei")
+        wq_mut = True
+
+    if wq_mut:
+        wq_out: dict[str, Any] = {
+            "direct_best_pool_id": wq_dpid,
+            "direct_best_eth_in_wei": wq_deth,
+            "direct_pools_quoted": wq_dcnt,
+            "two_hop_probe_eth_in_wei": wq_2eth,
+            "two_hop_probe_wsteth_wei": wq_2wst,
+            "two_hop_rungs_quoted": wq_2cnt,
+            "eth_redeemed_wei": wq_red,
+        }
+        mutated = True
+    else:
+        wq_out = raw_wq
+
+    # 3. Validate stress_verdicts.
+    raw_stress = raw["stress_verdicts"]
+    if _type(raw_stress) is not _list:
+        raise FastpathCallError("reth_joint_block verdict stress_verdicts must be a list")
+    stress_out: list[dict[str, Any]] | None = None
+    for idx, item in enumerate(raw_stress):
+        if _type(item) is not _dict and not isinstance(item, Mapping):
+            raise FastpathCallError(
+                f"reth_joint_block verdict stress_verdicts[{idx}] must be a JSON object"
+            )
+        if _len(item) != 6 or not _RETH_JOINT_BLOCK_VERDICT_STRESS_KEYS.issuperset(item):
+            _require_joint_block_exact_keys(
+                item, _RETH_JOINT_BLOCK_VERDICT_STRESS_KEYS, f"verdict.stress_verdicts[{idx}]"
+            )
+        s_bf = item["base_fee_wei"]
+        s_sha = item["decision_sha256"]
+        s_fam = item["winner_route_family"]
+        s_rid = item["winner_route_id"]
+        s_net = item["winner_expected_net_profit_wei"]
+        s_bribe = item["winner_policy_max_bribe_wei"]
+        if _type(s_sha) is not _str or sha_match(s_sha) is None:
+            raise FastpathCallError(
+                f"reth_joint_block verdict stress_verdicts[{idx}] invalid decision_sha256: "
+                f"{s_sha!r}"
+            )
+        s_mut = _type(item) is not _dict
+        if _type(s_bf) is not _int or s_bf < 0:
+            s_bf = _jb_cu_slow(s_bf, f"verdict.stress_verdicts[{idx}].base_fee_wei")
+            s_mut = True
+        if s_fam is None and s_rid is None and s_net is None and s_bribe is None:
+            pass
+        elif s_fam is not None and s_rid is not None and s_net is not None and s_bribe is not None:
+            if (
+                _type(s_fam) is not _str
+                or s_fam not in families
+                or _type(s_rid) is not _str
+                or not s_rid
+            ):
+                raise FastpathCallError(
+                    f"reth_joint_block verdict stress_verdicts[{idx}] winner metadata invalid"
+                )
+            if _type(s_net) is not _int:
+                s_net = _jb_cs_slow(
+                    s_net, f"verdict.stress_verdicts[{idx}].winner_expected_net_profit_wei"
+                )
+                s_mut = True
+            if _type(s_bribe) is not _int or s_bribe < 0:
+                s_bribe = _jb_cu_slow(
+                    s_bribe, f"verdict.stress_verdicts[{idx}].winner_policy_max_bribe_wei"
+                )
+                s_mut = True
+        else:
+            raise FastpathCallError(
+                f"reth_joint_block verdict stress_verdicts[{idx}] winner fields partially null"
+            )
+        if s_mut:
+            if stress_out is None:
+                stress_out = list(raw_stress[:idx])
+            stress_out.append(
+                {
+                    "base_fee_wei": s_bf,
+                    "decision_sha256": s_sha,
+                    "winner_route_family": s_fam,
+                    "winner_route_id": s_rid,
+                    "winner_expected_net_profit_wei": s_net,
+                    "winner_policy_max_bribe_wei": s_bribe,
+                }
+            )
+            mutated = True
+        elif stress_out is not None:
+            stress_out.append(item)
+
+    # 4. Validate crossovers.
+    raw_xovers = raw["crossovers"]
+    if _type(raw_xovers) is not _list:
+        raise FastpathCallError("reth_joint_block verdict crossovers must be a list")
+    xovers_out: list[dict[str, Any]] | None = None
+    seen_pairs: set[tuple[str, str]] = set()
+    for idx, item in enumerate(raw_xovers):
+        if _type(item) is not _dict and not isinstance(item, Mapping):
+            raise FastpathCallError(
+                f"reth_joint_block verdict crossovers[{idx}] must be a JSON object"
+            )
+        if _len(item) != 3 or not _RETH_JOINT_BLOCK_VERDICT_CROSSOVER_KEYS.issuperset(item):
+            _require_joint_block_exact_keys(
+                item, _RETH_JOINT_BLOCK_VERDICT_CROSSOVER_KEYS, f"verdict.crossovers[{idx}]"
+            )
+        fa = item["family_a"]
+        fb = item["family_b"]
+        if (
+            _type(fa) is not _str
+            or fa not in families
+            or _type(fb) is not _str
+            or fb not in families
+            or fa == fb
+        ):
+            raise FastpathCallError(
+                f"reth_joint_block verdict crossovers[{idx}] invalid family pair: {fa!r}, {fb!r}"
+            )
+        pair = (fa, fb)
+        if pair in seen_pairs:
+            raise FastpathCallError(
+                f"reth_joint_block verdict crossovers[{idx}] duplicate family pair: {pair!r}"
+            )
+        seen_pairs.add(pair)
+        cb = item["crossover_base_fee_wei"]
+        x_mut = _type(item) is not _dict
+        cb_out: dict[str, int] | None
+        if cb is None:
+            cb_out = None
+        else:
+            if _type(cb) is not _dict and not isinstance(cb, Mapping):
+                raise FastpathCallError(
+                    f"reth_joint_block verdict crossovers[{idx}].crossover_base_fee_wei "
+                    "must be null or a JSON object"
+                )
+            if _len(cb) != 2 or not _RETH_ARBITER_RATIONAL_KEYS.issuperset(cb):
+                _require_joint_block_exact_keys(
+                    cb,
+                    _RETH_ARBITER_RATIONAL_KEYS,
+                    f"verdict.crossovers[{idx}].crossover_base_fee_wei",
+                )
+            num = cb["numerator"]
+            den = cb["denominator"]
+            if _type(num) is _int and _type(den) is _int and den > 0 and _type(cb) is _dict:
+                cb_out = cb
+            else:
+                num = _jb_cs_slow(num, f"verdict.crossovers[{idx}].numerator")
+                den = _jb_cu_slow(den, f"verdict.crossovers[{idx}].denominator")
+                if den <= 0:
+                    raise FastpathCallError(
+                        f"reth_joint_block verdict crossovers[{idx}].denominator must be > 0"
+                    )
+                cb_out = {"numerator": num, "denominator": den}
+                x_mut = True
+        if x_mut:
+            if xovers_out is None:
+                xovers_out = list(raw_xovers[:idx])
+            xovers_out.append(
+                {
+                    "family_a": fa,
+                    "family_b": fb,
+                    "crossover_base_fee_wei": cb_out,
+                }
+            )
+            mutated = True
+        elif xovers_out is not None:
+            xovers_out.append(item)
+
+    if not mutated and _type(raw) is _dict and isinstance(raw, dict):
+        return raw
+
+    return {
+        "schema": _RETH_JOINT_BLOCK_VERDICT_SCHEMA,
+        "chain_id": 1,
+        "block_number": block_number,
+        "base_fee_wei": base_fee_wei,
+        "probe_size_reth_wei": probe_size_reth_wei,
+        "decision_sha256": decision_sha256,
+        "has_winner": has_winner,
+        "winner": winner_out,
+        "winning_quote": wq_out,
+        "stress_verdicts": raw_stress if stress_out is None else stress_out,
+        "crossovers": raw_xovers if xovers_out is None else xovers_out,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def _sanitize_opportunity_lifecycle_value(
     value: object,
     path: str,
@@ -7496,6 +7959,13 @@ class FastpathBridge:
             eval_reth_joint_block_fn.argtypes = [ctypes.c_char_p]
             eval_reth_joint_block_fn.restype = ctypes.c_void_p
 
+        eval_reth_joint_block_verdict_fn = getattr(
+            cdll, "oasis_evaluate_reth_joint_block_verdict_json", None
+        )
+        if eval_reth_joint_block_verdict_fn is not None:
+            eval_reth_joint_block_verdict_fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+            eval_reth_joint_block_verdict_fn.restype = ctypes.c_void_p
+
         self._cdll = cdll
         self._eval_fn = eval_fn
         self._free_fn = free_fn
@@ -7509,6 +7979,7 @@ class FastpathBridge:
         self._arbitrate_reth_burn_fn = arbitrate_reth_burn_fn
         self._calibrate_opportunity_lifecycle_fn = calibrate_opportunity_lifecycle_fn
         self._eval_reth_joint_block_fn = eval_reth_joint_block_fn
+        self._eval_reth_joint_block_verdict_fn = eval_reth_joint_block_verdict_fn
         self._v4_bitmap_steps_confirmed = False
         self._legacy_bitmap_steps_confirmed = False
 
@@ -8176,3 +8647,65 @@ class FastpathBridge:
         if result.get("schema") == _RETH_JOINT_BLOCK_COMPACT_SCHEMA:
             return _decode_reth_joint_block_compact(result)
         return _decode_reth_joint_block_result(result)
+
+    def evaluate_reth_joint_block_verdict(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Evaluate all three rETH joint-block stages in Rust and return ONLY the compact
+        zero-float slim verdict (`oasis.rust-reth-joint-block-verdict.v1`)."""
+        symbol = "oasis_evaluate_reth_joint_block_verdict_json"
+        verdict_fn = self._eval_reth_joint_block_verdict_fn
+        if verdict_fn is None:
+            raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
+        if type(request) is not dict and not isinstance(request, Mapping):
+            raise TypeError("request must be a mapping")
+        if "compact_wire" in request:
+            raise FastpathCallError("unknown field `compact_wire` in reth_joint_block request")
+        raw_wsteth = request.get("wsteth_two_hop")
+        if (
+            type(raw_wsteth) is dict or isinstance(raw_wsteth, Mapping)
+        ) and "compact_wire" in raw_wsteth:
+            raise FastpathCallError(
+                "unknown field `compact_wire` in reth_joint_block.wsteth_two_hop request"
+            )
+
+        sanitized = _sanitize_reth_joint_block_value(request, "request")
+        if type(sanitized) is not dict:
+            raise TypeError("request must be a mapping")
+        try:
+            encoded = _PYDANTIC_TO_JSON(sanitized)
+        except (TypeError, ValueError) as exc:
+            raise FastpathCallError(
+                f"invalid rETH joint-block verdict FFI request payload: {exc}"
+            ) from exc
+
+        if b"\x00" in encoded or b"\\u0000" in encoded:
+            raise FastpathCallError(f"{symbol} request payload contains interior NUL byte")
+
+        ptr: int | None = verdict_fn(encoded, len(encoded))
+        if not ptr:
+            raise FastpathCallError(f"{symbol} returned null pointer")
+
+        try:
+            raw_bytes = _CTYPES_CAST(ptr, _CTYPES_CHAR_P).value
+        finally:
+            self._free_fn(ptr)
+
+        if raw_bytes is None:
+            raise FastpathCallError(f"{symbol} returned empty C string")
+
+        try:
+            decoded: object = _PYDANTIC_FROM_JSON(
+                raw_bytes, allow_inf_nan=False, cache_strings="keys"
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid JSON from {symbol}: {exc}") from exc
+
+        if type(decoded) is not dict:
+            raise FastpathCallError(f"{symbol} response must be a JSON object")
+        if decoded.get("ok") is not True:
+            raise FastpathCallError(str(decoded.get("error", f"unknown {symbol} error")))
+
+        result = decoded.get("result")
+        if type(result) is not dict:
+            raise FastpathCallError(f"{symbol} response result must be a JSON object")
+
+        return _decode_reth_joint_block_verdict(result)
