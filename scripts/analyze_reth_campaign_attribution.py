@@ -4,9 +4,11 @@
 Zero network calls, zero RPC requests, zero private keys, zero signing or broadcast authority.
 Scans all completed run subdirectories under ``<campaign-dir>/runs/*/panel.json`` (with verified
 retained ``runs/*/rpc/`` receipt logs), delegates per-run receipt verification and decoding to
-``scripts.analyze_reth_wsteth_hops.analyze_panel``, deduplicates transactions fail-closed across
-runs, and emits pure-integer stratified attribution matrices sealed with canonical
-``report_sha256`` (``schema: "oasis.reth-campaign-attribution.v1"``).
+``scripts.analyze_reth_wsteth_hops.analyze_panel``, binds exact per-receipt ``base_fee_wei`` and
+``priority_fee_wei`` from each run's ``panel["receipts"]``, deduplicates transactions fail-closed
+across runs, and emits pure-integer stratified attribution matrices (including true block
+``base_fee_wei`` regimes, per-route bidding channel split, and per-route ``gas_used`` quantiles)
+sealed with canonical ``report_sha256`` (``schema: "oasis.reth-campaign-attribution.v1"``).
 
 Every output carries locked non-authority flags:
 ``execution_eligible: false``, ``release_permitted: false``,
@@ -117,6 +119,15 @@ _SUMMARY_KEYS: Final[frozenset[str]] = frozenset(
         "top_burners",
     }
 )
+_OPTIONAL_WAVE35_SUMMARY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "true_base_fee_regime_matrix",
+        "unknown_base_fee_count",
+        "bidding_channel_matrix",
+        "gas_used_by_route_class",
+    }
+)
+_ALL_SUMMARY_KEYS: Final[frozenset[str]] = _SUMMARY_KEYS | _OPTIONAL_WAVE35_SUMMARY_KEYS
 _BUCKET_KEYS: Final[frozenset[str]] = frozenset(
     {
         "min_wei",
@@ -127,6 +138,18 @@ _BUCKET_KEYS: Final[frozenset[str]] = frozenset(
         "total_reth_burned_wei",
     }
 )
+_BIDDING_CHANNEL_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "known_priority_fee_count",
+        "unknown_priority_fee_count",
+        "zero_priority_fee_count",
+        "positive_priority_fee_count",
+        "zero_priority_share_bps",
+        "priority_fee_paid_sum_wei",
+        "median_priority_fee_wei",
+    }
+)
+_GAS_QUANTILE_KEYS: Final[frozenset[str]] = frozenset({"n", "min", "p25", "median", "p75", "max"})
 _SHARE_KEYS: Final[frozenset[str]] = frozenset({"numerator", "denominator", "share_bps"})
 _TOP_BURNER_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -341,9 +364,47 @@ def _classify_bucket(value: int, buckets: Sequence[tuple[str, int, int | None]])
     raise ValueError(f"value {value} did not match any configured bucket")
 
 
+def _nearest_rank(sorted_values: Sequence[int], percentile: int) -> int:
+    """Exact integer nearest-rank percentile: ``sorted[ceil(p * n / 100) - 1]``."""
+    rank = max(1, -(-(percentile * len(sorted_values)) // 100))
+    return sorted_values[rank - 1]
+
+
+def _integer_quantiles(values: Sequence[int]) -> dict[str, int | None]:
+    """Return exact integer nearest-rank quantile stats (zero floats)."""
+    ordered = sorted(values)
+    if not ordered:
+        return {
+            "n": 0,
+            "min": None,
+            "p25": None,
+            "median": None,
+            "p75": None,
+            "max": None,
+        }
+    return {
+        "n": len(ordered),
+        "min": ordered[0],
+        "p25": _nearest_rank(ordered, 25),
+        "median": _nearest_rank(ordered, 50),
+        "p75": _nearest_rank(ordered, 75),
+        "max": ordered[-1],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Normalized attribution record & cross-run deduplication
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _PanelReceiptFee:
+    """Fail-closed per-receipt fee decomposition extracted from ``panel["receipts"]``."""
+
+    effective_gas_price_wei: int
+    gas_used: int
+    base_fee_wei: int | None
+    priority_fee_wei: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,6 +424,8 @@ class _NormalizedReceipt:
     from_address: str
     leg1_pool_id: str | None
     leg2_pool_id: str | None
+    base_fee_wei: int | None = None
+    priority_fee_wei: int | None = None
 
     def critical_signature(self) -> tuple[object, ...]:
         """Tuple of critical cross-run fields that must agree identically per tx_hash."""
@@ -378,6 +441,8 @@ class _NormalizedReceipt:
             self.from_address,
             self.leg1_pool_id,
             self.leg2_pool_id,
+            self.base_fee_wei,
+            self.priority_fee_wei,
         )
 
     def burner_address(self) -> str:
@@ -396,10 +461,82 @@ _CRITICAL_FIELD_NAMES: Final[tuple[str, ...]] = (
     "from_address",
     "leg1_pool_id",
     "leg2_pool_id",
+    "base_fee_wei",
+    "priority_fee_wei",
 )
 
 
-def _normalize_attribution_row(raw: object, label: str) -> _NormalizedReceipt:
+def _extract_panel_receipt_fees(
+    raw_panel: Mapping[str, Any], label: str
+) -> dict[str, _PanelReceiptFee] | None:
+    """Index ``panel["receipts"]`` by lowercase ``tx_hash`` with fail-closed fee checks."""
+    if "receipts" not in raw_panel:
+        return None
+    raw_receipts = raw_panel["receipts"]
+    if not isinstance(raw_receipts, list):
+        raise ValueError(f"{label}.receipts must be a list")
+
+    indexed: dict[str, _PanelReceiptFee] = {}
+    for idx, item in enumerate(raw_receipts):
+        item_label = f"{label}.receipts[{idx}]"
+        if not isinstance(item, Mapping):
+            raise ValueError(f"{item_label} must be a mapping")
+        tx_hash = _require_hash32(item.get("tx_hash"), f"{item_label}.tx_hash")
+        if tx_hash in indexed:
+            raise ValueError(f"{item_label} duplicates tx_hash {tx_hash}")
+
+        effective_gas_price_wei = _parse_nonneg_int_or_decimal(
+            item.get("effective_gas_price_wei"), f"{item_label}.effective_gas_price_wei"
+        )
+        gas_used = _require_strict_int(item.get("gas_used"), f"{item_label}.gas_used")
+        raw_base_fee = _parse_optional_nonneg_int_or_decimal(
+            item.get("base_fee_wei"), f"{item_label}.base_fee_wei"
+        )
+        raw_priority_fee = _parse_optional_nonneg_int_or_decimal(
+            item.get("priority_fee_wei"), f"{item_label}.priority_fee_wei"
+        )
+
+        if raw_base_fee is None:
+            if raw_priority_fee is not None and raw_priority_fee > effective_gas_price_wei:
+                raise ValueError(
+                    f"{item_label}.priority_fee_wei ({raw_priority_fee}) exceeds "
+                    f"effective_gas_price_wei ({effective_gas_price_wei})"
+                )
+            base_fee_wei: int | None = None
+            priority_fee_wei: int | None = None
+        elif raw_priority_fee is not None:
+            if raw_base_fee + raw_priority_fee != effective_gas_price_wei:
+                raise ValueError(
+                    f"{item_label} fee mismatch: base_fee_wei ({raw_base_fee}) + "
+                    f"priority_fee_wei ({raw_priority_fee}) != "
+                    f"effective_gas_price_wei ({effective_gas_price_wei})"
+                )
+            base_fee_wei = raw_base_fee
+            priority_fee_wei = raw_priority_fee
+        else:
+            if effective_gas_price_wei < raw_base_fee:
+                raise ValueError(
+                    f"{item_label} fee mismatch: effective_gas_price_wei "
+                    f"({effective_gas_price_wei}) < base_fee_wei ({raw_base_fee})"
+                )
+            base_fee_wei = raw_base_fee
+            priority_fee_wei = effective_gas_price_wei - raw_base_fee
+
+        indexed[tx_hash] = _PanelReceiptFee(
+            effective_gas_price_wei=effective_gas_price_wei,
+            gas_used=gas_used,
+            base_fee_wei=base_fee_wei,
+            priority_fee_wei=priority_fee_wei,
+        )
+    return indexed
+
+
+def _normalize_attribution_row(
+    raw: object,
+    label: str,
+    *,
+    panel_receipt_fees: Mapping[str, _PanelReceiptFee] | None = None,
+) -> _NormalizedReceipt:
     if not isinstance(raw, Mapping):
         raise ValueError(f"{label} must be a mapping")
     _reject_floats(raw, label)
@@ -435,6 +572,25 @@ def _normalize_attribution_row(raw: object, label: str) -> _NormalizedReceipt:
     leg1_pool_id = _parse_optional_pool_id(raw.get("leg1_pool_id"), f"{label}.leg1_pool_id")
     leg2_pool_id = _parse_optional_pool_id(raw.get("leg2_pool_id"), f"{label}.leg2_pool_id")
 
+    base_fee_wei: int | None = None
+    priority_fee_wei: int | None = None
+    if panel_receipt_fees is not None:
+        fee = panel_receipt_fees.get(tx_hash)
+        if fee is None:
+            raise ValueError(f"{label} tx {tx_hash} missing from panel.json receipts")
+        if fee.effective_gas_price_wei != effective_gas_price_wei:
+            raise ValueError(
+                f"{label} panel receipt effective_gas_price_wei ({fee.effective_gas_price_wei}) "
+                f"disagrees with attribution ({effective_gas_price_wei})"
+            )
+        if fee.gas_used != gas_used:
+            raise ValueError(
+                f"{label} panel receipt gas_used ({fee.gas_used}) "
+                f"disagrees with attribution ({gas_used})"
+            )
+        base_fee_wei = fee.base_fee_wei
+        priority_fee_wei = fee.priority_fee_wei
+
     return _NormalizedReceipt(
         tx_hash=tx_hash,
         block_number=block_number,
@@ -449,6 +605,8 @@ def _normalize_attribution_row(raw: object, label: str) -> _NormalizedReceipt:
         from_address=from_address,
         leg1_pool_id=leg1_pool_id,
         leg2_pool_id=leg2_pool_id,
+        base_fee_wei=base_fee_wei,
+        priority_fee_wei=priority_fee_wei,
     )
 
 
@@ -510,6 +668,39 @@ def _build_bucket_matrix(
     return matrix, unknown_count
 
 
+def _build_bidding_channel_matrix(
+    rows_by_class: Mapping[str, Sequence[_NormalizedReceipt]],
+) -> dict[str, dict[str, Any]]:
+    matrix: dict[str, dict[str, Any]] = {}
+    for rc in ROUTE_CLASSES:
+        rc_rows = rows_by_class[rc]
+        known_fees = sorted(r.priority_fee_wei for r in rc_rows if r.priority_fee_wei is not None)
+        known_count = len(known_fees)
+        unknown_count = len(rc_rows) - known_count
+        zero_count = sum(1 for fee in known_fees if fee == 0)
+        positive_count = known_count - zero_count
+        paid_sum_wei = sum(
+            r.gas_used * r.priority_fee_wei for r in rc_rows if r.priority_fee_wei is not None
+        )
+        median_fee = None if known_count == 0 else known_fees[(known_count - 1) // 2]
+        matrix[rc] = {
+            "known_priority_fee_count": known_count,
+            "unknown_priority_fee_count": unknown_count,
+            "zero_priority_fee_count": zero_count,
+            "positive_priority_fee_count": positive_count,
+            "zero_priority_share_bps": _share_bps(zero_count, known_count),
+            "priority_fee_paid_sum_wei": str(paid_sum_wei),
+            "median_priority_fee_wei": median_fee,
+        }
+    return matrix
+
+
+def _build_gas_used_by_route_class(
+    rows_by_class: Mapping[str, Sequence[_NormalizedReceipt]],
+) -> dict[str, dict[str, int | None]]:
+    return {rc: _integer_quantiles([r.gas_used for r in rows_by_class[rc]]) for rc in ROUTE_CLASSES}
+
+
 def _summarize_normalized_receipts(rows: Sequence[_NormalizedReceipt]) -> dict[str, Any]:
     total = len(rows)
     conservation_verified_count = sum(1 for r in rows if r.conservation_verified)
@@ -520,6 +711,7 @@ def _summarize_normalized_receipts(rows: Sequence[_NormalizedReceipt]) -> dict[s
     route_class_shares = {rc: _reduced_share(route_class_counts[rc], total) for rc in ROUTE_CLASSES}
 
     burned_by_class: dict[str, int] = dict.fromkeys(ROUTE_CLASSES, 0)
+    rows_by_class: dict[str, list[_NormalizedReceipt]] = {rc: [] for rc in ROUTE_CLASSES}
     total_reth_burned = 0
     total_eth_redeemed = 0
     direct_pools: Counter[str] = Counter()
@@ -527,6 +719,7 @@ def _summarize_normalized_receipts(rows: Sequence[_NormalizedReceipt]) -> dict[s
     burner_rows: dict[str, list[_NormalizedReceipt]] = defaultdict(list)
 
     for row in rows:
+        rows_by_class[row.route_class].append(row)
         if row.reth_burned_wei is not None:
             burned_by_class[row.route_class] += row.reth_burned_wei
             total_reth_burned += row.reth_burned_wei
@@ -546,9 +739,14 @@ def _summarize_normalized_receipts(rows: Sequence[_NormalizedReceipt]) -> dict[s
     base_fee_matrix, _ = _build_bucket_matrix(
         rows, BASE_FEE_REGIME_BUCKETS, lambda r: r.effective_gas_price_wei
     )
+    true_base_fee_matrix, unknown_base_fee_count = _build_bucket_matrix(
+        rows, BASE_FEE_REGIME_BUCKETS, lambda r: r.base_fee_wei
+    )
     burn_size_matrix, unknown_burn_size_count = _build_bucket_matrix(
         rows, BURN_SIZE_BUCKETS, lambda r: r.reth_burned_wei
     )
+    bidding_channel_matrix = _build_bidding_channel_matrix(rows_by_class)
+    gas_used_by_route_class = _build_gas_used_by_route_class(rows_by_class)
 
     burner_entries: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
     for address, addr_rows in burner_rows.items():
@@ -582,8 +780,12 @@ def _summarize_normalized_receipts(rows: Sequence[_NormalizedReceipt]) -> dict[s
         "direct_pool_counts": dict(sorted(direct_pools.items())),
         "wsteth_pool_pair_counts": dict(sorted(wsteth_pairs.items())),
         "base_fee_regime_matrix": base_fee_matrix,
+        "true_base_fee_regime_matrix": true_base_fee_matrix,
+        "unknown_base_fee_count": unknown_base_fee_count,
         "burn_size_matrix": burn_size_matrix,
         "unknown_burn_size_count": unknown_burn_size_count,
+        "bidding_channel_matrix": bidding_channel_matrix,
+        "gas_used_by_route_class": gas_used_by_route_class,
         "top_burners": top_burners,
     }
 
@@ -621,49 +823,171 @@ def _verify_bucket_matrix(
     *,
     expected_receipts: int,
     expected_burned_wei: int,
-) -> bool:
+    exact_burned_match: bool = True,
+    expected_route_counts: Mapping[str, int] | None = None,
+    exact_route_counts: bool = True,
+) -> dict[str, int] | None:
     if not isinstance(matrix, Mapping):
-        return False
+        return None
     expected_keys = {name for name, _, _ in buckets}
     if set(matrix) != expected_keys:
-        return False
+        return None
     total_receipts = 0
     total_burned = 0
+    rc_totals: dict[str, int] = dict.fromkeys(ROUTE_CLASSES, 0)
     for name, min_wei, max_wei_exclusive in buckets:
         entry = matrix[name]
         if not isinstance(entry, Mapping) or set(entry) != _BUCKET_KEYS:
-            return False
+            return None
         if entry["min_wei"] != str(min_wei):
-            return False
+            return None
         expected_max = None if max_wei_exclusive is None else str(max_wei_exclusive)
         if entry["max_wei_exclusive"] != expected_max:
-            return False
+            return None
         bucket_total = entry["total_receipts"]
         if type(bucket_total) is not int or bucket_total < 0:
-            return False
+            return None
         parsed_counts = _verify_route_class_counts(entry["route_class_counts"])
         if parsed_counts is None:
-            return False
+            return None
         counts_map, counts_sum = parsed_counts
         if counts_sum != bucket_total:
-            return False
+            return None
         share_bps = entry["route_class_share_bps"]
         if not isinstance(share_bps, Mapping) or set(share_bps) != _ROUTE_CLASS_SET:
-            return False
+            return None
         for rc in ROUTE_CLASSES:
             bps = share_bps[rc]
             if type(bps) is not int or bps != _share_bps(counts_map[rc], bucket_total):
-                return False
+                return None
+            rc_totals[rc] += counts_map[rc]
         burned = _verify_nonneg_decimal_str(entry["total_reth_burned_wei"])
         if burned is None:
-            return False
+            return None
+        if bucket_total == 0 and burned != 0:
+            return None
         total_receipts += bucket_total
         total_burned += burned
-    return total_receipts == expected_receipts and total_burned == expected_burned_wei
+    if total_receipts != expected_receipts:
+        return None
+    if exact_burned_match:
+        if total_burned != expected_burned_wei:
+            return None
+    elif total_burned > expected_burned_wei:
+        return None
+    if expected_route_counts is not None:
+        if exact_route_counts:
+            if any(rc_totals[rc] != expected_route_counts[rc] for rc in ROUTE_CLASSES):
+                return None
+        elif any(rc_totals[rc] > expected_route_counts[rc] for rc in ROUTE_CLASSES):
+            return None
+    return rc_totals
+
+
+def _verify_bidding_channel_matrix(
+    matrix: object,
+    route_counts: Mapping[str, int],
+) -> tuple[dict[str, int], int] | None:
+    if not isinstance(matrix, Mapping) or set(matrix) != _ROUTE_CLASS_SET:
+        return None
+    known_by_rc: dict[str, int] = {}
+    total_unknown = 0
+    for rc in ROUTE_CLASSES:
+        entry = matrix[rc]
+        if not isinstance(entry, Mapping) or set(entry) != _BIDDING_CHANNEL_KEYS:
+            return None
+        known = entry["known_priority_fee_count"]
+        unknown = entry["unknown_priority_fee_count"]
+        zero = entry["zero_priority_fee_count"]
+        positive = entry["positive_priority_fee_count"]
+        share_bps = entry["zero_priority_share_bps"]
+        if (
+            type(known) is not int
+            or known < 0
+            or type(unknown) is not int
+            or unknown < 0
+            or type(zero) is not int
+            or zero < 0
+            or type(positive) is not int
+            or positive < 0
+            or type(share_bps) is not int
+        ):
+            return None
+        if known + unknown != route_counts[rc] or zero + positive != known:
+            return None
+        if share_bps != _share_bps(zero, known):
+            return None
+        paid_sum = _verify_nonneg_decimal_str(entry["priority_fee_paid_sum_wei"])
+        if paid_sum is None:
+            return None
+        if positive == 0 and paid_sum != 0:
+            return None
+        median = entry["median_priority_fee_wei"]
+        if known == 0:
+            if median is not None:
+                return None
+        else:
+            if type(median) is not int or median < 0:
+                return None
+            lower_median_is_zero = zero >= (known + 1) // 2
+            if (median == 0) != lower_median_is_zero:
+                return None
+        known_by_rc[rc] = known
+        total_unknown += unknown
+    return known_by_rc, total_unknown
+
+
+def _verify_gas_used_by_route_class(
+    stats_map: object,
+    route_counts: Mapping[str, int],
+) -> bool:
+    if not isinstance(stats_map, Mapping) or set(stats_map) != _ROUTE_CLASS_SET:
+        return False
+    for rc in ROUTE_CLASSES:
+        entry = stats_map[rc]
+        if not isinstance(entry, Mapping) or set(entry) != _GAS_QUANTILE_KEYS:
+            return False
+        n = entry["n"]
+        if type(n) is not int or n != route_counts[rc]:
+            return False
+        q_min = entry["min"]
+        q_p25 = entry["p25"]
+        q_med = entry["median"]
+        q_p75 = entry["p75"]
+        q_max = entry["max"]
+        if n == 0:
+            if any(q is not None for q in (q_min, q_p25, q_med, q_p75, q_max)):
+                return False
+        else:
+            if (
+                type(q_min) is not int
+                or q_min < 0
+                or type(q_p25) is not int
+                or q_p25 < 0
+                or type(q_med) is not int
+                or q_med < 0
+                or type(q_p75) is not int
+                or q_p75 < 0
+                or type(q_max) is not int
+                or q_max < 0
+            ):
+                return False
+            if not (q_min <= q_p25 <= q_med <= q_p75 <= q_max):
+                return False
+            if n == 1 and q_min != q_max:
+                return False
+    return True
 
 
 def _verify_summary(summary: object) -> bool:
-    if not isinstance(summary, Mapping) or set(summary) != _SUMMARY_KEYS:
+    if not isinstance(summary, Mapping):
+        return False
+    summary_keys = set(summary)
+    if not _SUMMARY_KEYS.issubset(summary_keys) or not summary_keys.issubset(_ALL_SUMMARY_KEYS):
+        return False
+    has_true_base_fee = "true_base_fee_regime_matrix" in summary
+    has_unknown_base_fee = "unknown_base_fee_count" in summary
+    if has_true_base_fee != has_unknown_base_fee:
         return False
     unique_receipts = summary["unique_receipts"]
     conservation_verified = summary["conservation_verified_count"]
@@ -739,18 +1063,68 @@ def _verify_summary(summary: object) -> bool:
         if pool_total > upper_bound:
             return False
 
-    if not _verify_bucket_matrix(
-        summary["base_fee_regime_matrix"],
-        BASE_FEE_REGIME_BUCKETS,
-        expected_receipts=unique_receipts,
-        expected_burned_wei=total_burned,
+    if (
+        _verify_bucket_matrix(
+            summary["base_fee_regime_matrix"],
+            BASE_FEE_REGIME_BUCKETS,
+            expected_receipts=unique_receipts,
+            expected_burned_wei=total_burned,
+            exact_burned_match=True,
+            expected_route_counts=counts_map,
+            exact_route_counts=True,
+        )
+        is None
     ):
         return False
-    if not _verify_bucket_matrix(
-        summary["burn_size_matrix"],
-        BURN_SIZE_BUCKETS,
-        expected_receipts=unique_receipts - unknown_burn_size,
-        expected_burned_wei=total_burned,
+    if (
+        _verify_bucket_matrix(
+            summary["burn_size_matrix"],
+            BURN_SIZE_BUCKETS,
+            expected_receipts=unique_receipts - unknown_burn_size,
+            expected_burned_wei=total_burned,
+            exact_burned_match=True,
+            expected_route_counts=counts_map,
+            exact_route_counts=unknown_burn_size == 0,
+        )
+        is None
+    ):
+        return False
+
+    unknown_base_fee: int | None = None
+    tbf_rc_totals: dict[str, int] | None = None
+    if has_true_base_fee:
+        raw_ubf = summary["unknown_base_fee_count"]
+        if type(raw_ubf) is not int or not (0 <= raw_ubf <= unique_receipts):
+            return False
+        unknown_base_fee = raw_ubf
+        tbf_rc_totals = _verify_bucket_matrix(
+            summary["true_base_fee_regime_matrix"],
+            BASE_FEE_REGIME_BUCKETS,
+            expected_receipts=unique_receipts - unknown_base_fee,
+            expected_burned_wei=total_burned,
+            exact_burned_match=unknown_base_fee == 0,
+            expected_route_counts=counts_map,
+            exact_route_counts=unknown_base_fee == 0,
+        )
+        if tbf_rc_totals is None:
+            return False
+
+    if "bidding_channel_matrix" in summary:
+        bidding_parsed = _verify_bidding_channel_matrix(
+            summary["bidding_channel_matrix"],
+            counts_map,
+        )
+        if bidding_parsed is None:
+            return False
+        known_by_rc, total_unknown_priority = bidding_parsed
+        if unknown_base_fee is not None and total_unknown_priority != unknown_base_fee:
+            return False
+        if tbf_rc_totals is not None and known_by_rc != tbf_rc_totals:
+            return False
+
+    if "gas_used_by_route_class" in summary and not _verify_gas_used_by_route_class(
+        summary["gas_used_by_route_class"],
+        counts_map,
     ):
         return False
 
@@ -1007,9 +1381,15 @@ def analyze_campaign_attribution(
             }
         )
 
+        panel_receipt_fees = _extract_panel_receipt_fees(raw_panel, f"run {run_id} panel.json")
+
         run_receipt_blocks: list[int] = []
         for idx, raw_row in enumerate(attributions):
-            norm = _normalize_attribution_row(raw_row, f"run {run_id} attributions[{idx}]")
+            norm = _normalize_attribution_row(
+                raw_row,
+                f"run {run_id} attributions[{idx}]",
+                panel_receipt_fees=panel_receipt_fees,
+            )
             run_receipt_blocks.append(norm.block_number)
             prior = seen_receipts.get(norm.tx_hash)
             if prior is None:
