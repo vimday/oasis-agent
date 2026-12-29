@@ -5,6 +5,7 @@ pub mod cl_depth;
 pub mod cl_multitick;
 pub mod ffi;
 pub mod graph_arb;
+pub mod opportunity_lifecycle;
 pub mod pool_math;
 pub mod reth_arbiter;
 pub mod reth_block;

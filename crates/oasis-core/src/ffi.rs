@@ -20,6 +20,7 @@ use crate::graph_arb::{
     BatchRouteInput, BatchSimulationReport, ComboOptimizeOptions, ComboOptimizeReport,
     CycleCandidate, CycleScanReport, CycleScanRequest, PoolGraph, PoolState, ScanCyclesOptions,
 };
+use crate::opportunity_lifecycle::calibrate_opportunity_lifecycle_wire_json;
 use crate::pool_math::{
     amount0_delta, amount1_delta, amounts_for_liquidity, serde_u128_str, sqrt_price_at_tick,
 };
@@ -1277,19 +1278,60 @@ pub unsafe extern "C" fn oasis_arbitrate_reth_burn_json(
     }
 }
 
+fn calibrate_opportunity_lifecycle_json_inner(raw: &str) -> anyhow::Result<String> {
+    Ok(calibrate_opportunity_lifecycle_wire_json(raw)?)
+}
+
+/// Calibrate empirical pool opportunity lifecycle, block-lag survival, residual net retention,
+/// price/liquidity churn, burn competition, and deterministic 4-tier scheduling classification
+/// (with canonical `model_sha256` sealing) in ONE C-ABI JSON call.
+/// Callers must free the returned pointer with `oasis_core_free_str`.
+///
+/// # Safety
+/// `request_json` must either be null or point to a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oasis_calibrate_opportunity_lifecycle_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if request_json.is_null() {
+            return serialize_err("invalid_input: null request_json");
+        }
+        // SAFETY: Caller guarantees `request_json` points to a valid NUL-terminated C string.
+        let cstr = unsafe { std::ffi::CStr::from_ptr(request_json) };
+        let bytes = cstr.to_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_FFI_JSON_BYTES {
+            return serialize_err("invalid_input: empty or oversized buffer");
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => match calibrate_opportunity_lifecycle_json_inner(text) {
+                Ok(json_out) => json_out,
+                Err(err) => serialize_err(&err.to_string()),
+            },
+            Err(err) => serialize_err(&format!("invalid_utf8: {err}")),
+        }
+    }));
+
+    match outcome {
+        Ok(json_out) => into_c_string_ptr(json_out),
+        Err(_) => into_c_string_ptr(String::from(r#"{"ok":false,"error":"internal_panic"}"#)),
+    }
+}
+
 /// Free a string previously returned by `oasis_core_eval_json`,
 /// `oasis_evaluate_reth_burn_json`, `oasis_evaluate_cl_depth_json`,
 /// `oasis_optimize_cl_split_json`, `oasis_optimize_cl_split_ladder_json`,
 /// `oasis_scan_tick_bitmaps_json`, `oasis_evaluate_reth_block_json`,
-/// `oasis_evaluate_wsteth_two_hop_json`, or `oasis_arbitrate_reth_burn_json`.
+/// `oasis_evaluate_wsteth_two_hop_json`, `oasis_arbitrate_reth_burn_json`,
+/// or `oasis_calibrate_opportunity_lifecycle_json`.
 ///
 /// # Safety
 /// `ptr` must either be null or a pointer previously returned by `oasis_core_eval_json`,
 /// `oasis_evaluate_reth_burn_json`, `oasis_evaluate_cl_depth_json`,
 /// `oasis_optimize_cl_split_json`, `oasis_optimize_cl_split_ladder_json`,
 /// `oasis_scan_tick_bitmaps_json`, `oasis_evaluate_reth_block_json`,
-/// `oasis_evaluate_wsteth_two_hop_json`, or `oasis_arbitrate_reth_burn_json`
-/// that has not already been freed.
+/// `oasis_evaluate_wsteth_two_hop_json`, `oasis_arbitrate_reth_burn_json`,
+/// or `oasis_calibrate_opportunity_lifecycle_json` that has not already been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oasis_core_free_str(ptr: *mut c_char) {
     if ptr.is_null() {
@@ -2421,5 +2463,94 @@ mod tests {
             res["anti_self_bid_audit"]["bidirectional"]["all_locked_self_bids_blocked"],
             true
         );
+    }
+
+    #[test]
+    fn ffi_calibrate_opportunity_lifecycle_json_roundtrip_and_fail_closed() {
+        let null_ptr = unsafe { oasis_calibrate_opportunity_lifecycle_json(std::ptr::null()) };
+        let null_resp: Value = serde_json::from_str(&read_and_free(null_ptr)).unwrap();
+        assert_eq!(null_resp["ok"], false);
+
+        let empty = CString::new("").unwrap();
+        let empty_ptr = unsafe { oasis_calibrate_opportunity_lifecycle_json(empty.as_ptr()) };
+        let empty_resp: Value = serde_json::from_str(&read_and_free(empty_ptr)).unwrap();
+        assert_eq!(empty_resp["ok"], false);
+
+        let float_req = CString::new(
+            r#"{"observations":[{"block_number":100,"pool_id":"0x11","venue":"ekubo","route_family":"direct_single","price_wad":1.5,"liquidity":0,"gross_spread_wei":10,"net_before_bribe_wei":5}]}"#,
+        )
+        .unwrap();
+        let float_ptr = unsafe { oasis_calibrate_opportunity_lifecycle_json(float_req.as_ptr()) };
+        let float_resp: Value = serde_json::from_str(&read_and_free(float_ptr)).unwrap();
+        assert_eq!(float_resp["ok"], false);
+
+        let unknown_req = CString::new(
+            r#"{"observations":[{"block_number":100,"pool_id":"0x11","venue":"ekubo","route_family":"direct_single","price_wad":1,"liquidity":0,"gross_spread_wei":10,"net_before_bribe_wei":5}],"rogue":1}"#,
+        )
+        .unwrap();
+        let unknown_ptr =
+            unsafe { oasis_calibrate_opportunity_lifecycle_json(unknown_req.as_ptr()) };
+        let unknown_resp: Value = serde_json::from_str(&read_and_free(unknown_ptr)).unwrap();
+        assert_eq!(unknown_resp["ok"], false);
+        assert!(
+            unknown_resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown field")
+        );
+
+        let empty_obs = CString::new(r#"{"observations":[]}"#).unwrap();
+        let empty_obs_ptr =
+            unsafe { oasis_calibrate_opportunity_lifecycle_json(empty_obs.as_ptr()) };
+        let empty_obs_resp: Value = serde_json::from_str(&read_and_free(empty_obs_ptr)).unwrap();
+        assert_eq!(empty_obs_resp["ok"], false);
+
+        let valid_req = CString::new(
+            serde_json::to_string(&json!({
+                "observations": [
+                    {
+                        "block_number": 100,
+                        "pool_id": "0xAbCd",
+                        "venue": "ekubo_eth_reth",
+                        "route_family": "direct_single",
+                        "price_wad": "1000000000000000000",
+                        "liquidity": "50000000000000000000000",
+                        "gross_spread_wei": 100,
+                        "net_before_bribe_wei": 80,
+                        "observed_at_ms": 1_798_500_000_000u64,
+                        "burn_observed": true
+                    },
+                    {
+                        "block_number": 101,
+                        "pool_id": "0xabcd",
+                        "venue": "ekubo_eth_reth",
+                        "route_family": "direct_single",
+                        "price_wad": "1000000000000000000",
+                        "liquidity": "50000000000000000000000",
+                        "gross_spread_wei": 100,
+                        "net_before_bribe_wei": 80,
+                        "observed_at_ms": 1_798_500_012_000u64,
+                        "burn_observed": false
+                    }
+                ],
+                "lags": [1, 2],
+                "min_samples": 1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let valid_ptr = unsafe { oasis_calibrate_opportunity_lifecycle_json(valid_req.as_ptr()) };
+        let valid_resp: Value = serde_json::from_str(&read_and_free(valid_ptr)).unwrap();
+        assert_eq!(valid_resp["ok"], true, "{valid_resp}");
+        let res = &valid_resp["result"];
+        assert_eq!(res["schema"], "oasis.opportunity-lifecycle-model.v1");
+        assert_eq!(res["execution_eligible"], false);
+        assert_eq!(res["release_permitted"], false);
+        assert_eq!(res["promotion_evaluated"], false);
+        assert_eq!(res["counts_toward_direct_5bps_gate"], false);
+        assert_eq!(res["pool_count"], 1);
+        assert_eq!(res["total_observations"], 2);
+        assert_eq!(res["pools"]["0xabcd"]["scheduling_tier"], "deep_combo");
+        assert_eq!(res["model_sha256"].as_str().unwrap().len(), 64);
     }
 }

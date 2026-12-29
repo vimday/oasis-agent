@@ -1,6 +1,10 @@
 import ctypes
+import hashlib
+import itertools
 import json
+import operator
 import os
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -532,6 +536,99 @@ _RETH_ARBITER_COMPACT_ROOT_KEYS: Final[frozenset[str]] = frozenset(
         "anti_self_bid_audit",
         *_RETH_ARBITER_ISOLATION_KEYS,
     }
+)
+_LIFECYCLE_MODEL_SCHEMA: Final[str] = "oasis.opportunity-lifecycle-model.v1"
+_LIFECYCLE_BPS_DENOM: Final[int] = 10_000
+_LIFECYCLE_BOOL_KEYS: Final[frozenset[str]] = frozenset({"burn_observed"})
+_LIFECYCLE_ROUTE_FAMILIES: Final[frozenset[str]] = frozenset(
+    {"direct_single", "wsteth_two_hop", "direct_split", "other"}
+)
+_LIFECYCLE_SCHEDULING_TIERS: Final[tuple[str, ...]] = (
+    "fast_only",
+    "bounded_combo",
+    "deep_combo",
+    "insufficient_evidence",
+)
+_LIFECYCLE_SCHEDULING_TIER_SET: Final[frozenset[str]] = frozenset(_LIFECYCLE_SCHEDULING_TIERS)
+_LIFECYCLE_REQ_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
+    {"observations", "lags", "min_samples"}
+)
+_LIFECYCLE_RATIO_KEYS: Final[frozenset[str]] = frozenset({"numerator", "denominator"})
+_LIFECYCLE_LAG_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "lag_blocks",
+        "total_lag_pairs",
+        "positive_spread_opportunities",
+        "survived_gross_count",
+        "survival_gross_rate_bps",
+        "survival_gross_exact",
+        "positive_net_opportunities",
+        "survived_net_count",
+        "survival_net_rate_bps",
+        "survival_net_exact",
+        "median_residual_net_retention_bps",
+    }
+)
+_LIFECYCLE_POOL_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "pool_id",
+        "venue",
+        "route_family",
+        "observations_count",
+        "first_block_number",
+        "last_block_number",
+        "block_gaps_count",
+        "contiguous_step_pairs",
+        "price_change_count",
+        "price_change_rate_bps",
+        "price_change_rate_exact",
+        "liquidity_change_count",
+        "liquidity_change_rate_bps",
+        "liquidity_change_rate_exact",
+        "median_abs_price_delta_bps",
+        "p95_abs_price_delta_bps",
+        "burn_competition_blocks",
+        "burn_competition_rate_bps",
+        "burn_competition_rate_exact",
+        "lag_metrics",
+        "lag1_positive_net_opportunities",
+        "lag1_survival_net_rate_bps",
+        "min_samples",
+        "sufficient_samples",
+        "scheduling_tier",
+        "classification_reason",
+    }
+)
+_LIFECYCLE_ROOT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "lags",
+        "min_samples",
+        "total_observations",
+        "pool_count",
+        "tier_counts",
+        "pools",
+        "model_sha256",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
+_LIFECYCLE_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+_LIFECYCLE_INT_STR_TYPES: Final[frozenset[type[object]]] = frozenset({int, str})
+_LIFECYCLE_INT_ONLY: Final[frozenset[type[object]]] = frozenset({int})
+_LIFECYCLE_BOOL_ONLY: Final[frozenset[type[object]]] = frozenset({bool})
+_LIFECYCLE_DICT_ONLY: Final[frozenset[type[object]]] = frozenset({dict})
+_LIFECYCLE_GET_BN = operator.itemgetter("block_number")
+_LIFECYCLE_GET_PID = operator.itemgetter("pool_id")
+_LIFECYCLE_GET_VEN = operator.itemgetter("venue")
+_LIFECYCLE_GET_RF = operator.itemgetter("route_family")
+_LIFECYCLE_GET_PW = operator.itemgetter("price_wad")
+_LIFECYCLE_GET_LQ = operator.itemgetter("liquidity")
+_LIFECYCLE_GET_GS = operator.itemgetter("gross_spread_wei")
+_LIFECYCLE_GET_NB = operator.itemgetter("net_before_bribe_wei")
+_LIFECYCLE_GET_OM = operator.itemgetter("observed_at_ms")
+_LIFECYCLE_GET_BO = operator.itemgetter("burn_observed")
+_CANONICAL_JSON_ENCODER: Final[json.JSONEncoder] = json.JSONEncoder(
+    sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
 )
 _EMPTY_BOOL_KEYS: Final[frozenset[str]] = frozenset()
 _COMPACT_JSON_ENCODER: Final[json.JSONEncoder] = json.JSONEncoder(
@@ -4112,6 +4209,708 @@ def _decode_reth_arbiter_compact(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sanitize_opportunity_lifecycle_value(
+    value: object,
+    path: str,
+    *,
+    key_name: str | None = None,
+) -> object:
+    """Strictly validate non-float lifecycle inputs and encode >u64/<i64 ints as base-10 strings."""
+    return _sanitize_strict(value, path, _LIFECYCLE_BOOL_KEYS, key_name=key_name)
+
+
+def _pack_opportunity_lifecycle_compact_wire(request: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Pure-C RLE columnar packer for homogeneous observation dicts; None triggers slow fallback."""
+    if type(request) is not dict:
+        return None
+    req_keys = set(request)
+    if "observations" not in req_keys or not (req_keys <= _LIFECYCLE_REQ_ALLOWED_KEYS):
+        return None
+
+    obs = request["observations"]
+    if type(obs) is not list or not obs:
+        return None
+    if set(map(type, obs)) != _LIFECYCLE_DICT_ONLY:
+        return None
+
+    obs_lens = set(map(len, obs))
+    if len(obs_lens) != 1:
+        return None
+    obs_len = next(iter(obs_lens))
+    if obs_len not in (8, 9, 10):
+        return None
+
+    wire: dict[str, Any] = {}
+    if "lags" in request:
+        lags = request["lags"]
+        if type(lags) not in (list, tuple) or not (
+            set(map(type, lags)) <= _LIFECYCLE_INT_STR_TYPES
+        ):
+            return None
+        wire["lags"] = list(lags)
+    if "min_samples" in request:
+        min_samples = request["min_samples"]
+        if type(min_samples) not in _LIFECYCLE_INT_STR_TYPES:
+            return None
+        wire["min_samples"] = min_samples
+
+    _groupby = itertools.groupby
+    _len = len
+    _list = list
+    _map = map
+    _str = str
+
+    try:
+        lq = _list(_map(_LIFECYCLE_GET_LQ, obs))
+        if not (set(_map(type, lq)) <= _LIFECYCLE_INT_STR_TYPES):
+            return None
+        lq_rle = [(_str(k), _len(_list(g))) for k, g in _groupby(lq)]
+
+        bn = _list(_map(_LIFECYCLE_GET_BN, obs))
+        pid_rle = [(k, _len(_list(g))) for k, g in _groupby(_map(_LIFECYCLE_GET_PID, obs))]
+        ven_rle = [(k, _len(_list(g))) for k, g in _groupby(_map(_LIFECYCLE_GET_VEN, obs))]
+        rf_rle = [(k, _len(_list(g))) for k, g in _groupby(_map(_LIFECYCLE_GET_RF, obs))]
+        pw = _list(_map(_LIFECYCLE_GET_PW, obs))
+        gs = _list(_map(_LIFECYCLE_GET_GS, obs))
+        nb = _list(_map(_LIFECYCLE_GET_NB, obs))
+
+        if obs_len == 10:
+            om_raw = _list(_map(_LIFECYCLE_GET_OM, obs))
+            om: list[Any] | None = (
+                None
+                if (
+                    set(_map(type, om_raw)) == _LIFECYCLE_INT_ONLY
+                    and min(om_raw) >= 1
+                    and max(om_raw) <= _U64_MAX
+                )
+                else om_raw
+            )
+            bo_raw = _list(_map(_LIFECYCLE_GET_BO, obs))
+            if not (set(_map(type, bo_raw)) <= _LIFECYCLE_BOOL_ONLY):
+                return None
+            bo: list[Any] | None = [(k, _len(_list(g))) for k, g in _groupby(bo_raw)]
+        elif obs_len == 8:
+            om = None
+            bo = None
+        else:
+            first = obs[0]
+            if "observed_at_ms" in first:
+                om_raw = _list(_map(_LIFECYCLE_GET_OM, obs))
+                om = (
+                    None
+                    if (
+                        set(_map(type, om_raw)) == _LIFECYCLE_INT_ONLY
+                        and min(om_raw) >= 1
+                        and max(om_raw) <= _U64_MAX
+                    )
+                    else om_raw
+                )
+                bo = None
+            elif "burn_observed" in first:
+                om = None
+                bo_raw = _list(_map(_LIFECYCLE_GET_BO, obs))
+                if not (set(_map(type, bo_raw)) <= _LIFECYCLE_BOOL_ONLY):
+                    return None
+                bo = [(k, _len(_list(g))) for k, g in _groupby(bo_raw)]
+            else:
+                return None
+    except KeyError:
+        return None
+
+    wire["compact_columns"] = [bn, pid_rle, ven_rle, rf_rle, pw, lq_rle, gs, nb, om, bo]
+    return wire
+
+
+def _require_lifecycle_exact_keys(
+    raw: Mapping[str, Any],
+    expected: frozenset[str],
+    prefix: str,
+) -> None:
+    keys = set(raw.keys())
+    if keys != expected:
+        extra = sorted(keys - expected)
+        missing = sorted(expected - keys)
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {prefix} key mismatch "
+            f"(extra={extra}, missing={missing})"
+        )
+
+
+def _require_lifecycle_isolation_flags(raw: Mapping[str, Any], prefix: str) -> None:
+    for flag in _RETH_ARBITER_ISOLATION_KEYS:
+        if raw.get(flag) is not False:
+            raise FastpathCallError(
+                f"opportunity_lifecycle FFI response {prefix}.{flag} must be strictly False"
+            )
+
+
+def _parse_lifecycle_int(
+    value: object,
+    name: str,
+    *,
+    low: int | None = None,
+    high: int | None = None,
+) -> int:
+    if type(value) is int:
+        parsed = value
+    elif type(value) is str:
+        parsed = _parse_canonical_dec_str(value, name, non_negative=(low is not None and low >= 0))
+    else:
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {name} must be an int or canonical decimal str, "
+            f"got {type(value).__name__}"
+        )
+    if low is not None and parsed < low:
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {name} must be >= {low}, got {parsed}"
+        )
+    if high is not None and parsed > high:
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {name} must be <= {high}, got {parsed}"
+        )
+    return parsed
+
+
+def _parse_lifecycle_opt_int(
+    value: object,
+    name: str,
+    *,
+    low: int | None = None,
+    high: int | None = None,
+) -> int | None:
+    if value is None:
+        return None
+    return _parse_lifecycle_int(value, name, low=low, high=high)
+
+
+def _parse_lifecycle_str(raw: Mapping[str, Any], key: str, prefix: str) -> str:
+    val = raw.get(key)
+    if type(val) is not str or not val or val != val.strip():
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {prefix}.{key} must be a non-empty trimmed str"
+        )
+    if any(ord(ch) < 32 for ch in val):
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {prefix}.{key} contains control characters"
+        )
+    return val
+
+
+def _parse_lifecycle_ratio(raw: object, prefix: str) -> dict[str, int]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {prefix} must be a JSON object"
+        )
+    _require_lifecycle_exact_keys(raw, _LIFECYCLE_RATIO_KEYS, prefix)
+    return {
+        "numerator": _parse_lifecycle_int(raw.get("numerator"), f"{prefix}.numerator", low=0),
+        "denominator": _parse_lifecycle_int(raw.get("denominator"), f"{prefix}.denominator", low=1),
+    }
+
+
+def _parse_lifecycle_opt_ratio(raw: object, prefix: str) -> dict[str, int] | None:
+    if raw is None:
+        return None
+    return _parse_lifecycle_ratio(raw, prefix)
+
+
+def _decode_lifecycle_lag_metrics(
+    raw: object,
+    expected_lag: int,
+    prefix: str,
+) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {prefix} must be a JSON object"
+        )
+    _require_lifecycle_exact_keys(raw, _LIFECYCLE_LAG_KEYS, prefix)
+    lag_blocks = _parse_lifecycle_int(raw.get("lag_blocks"), f"{prefix}.lag_blocks", low=1)
+    if lag_blocks != expected_lag:
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {prefix}.lag_blocks={lag_blocks} "
+            f"does not match key {expected_lag}"
+        )
+    return {
+        "lag_blocks": lag_blocks,
+        "total_lag_pairs": _parse_lifecycle_int(
+            raw.get("total_lag_pairs"), f"{prefix}.total_lag_pairs", low=0
+        ),
+        "positive_spread_opportunities": _parse_lifecycle_int(
+            raw.get("positive_spread_opportunities"),
+            f"{prefix}.positive_spread_opportunities",
+            low=0,
+        ),
+        "survived_gross_count": _parse_lifecycle_int(
+            raw.get("survived_gross_count"), f"{prefix}.survived_gross_count", low=0
+        ),
+        "survival_gross_rate_bps": _parse_lifecycle_opt_int(
+            raw.get("survival_gross_rate_bps"),
+            f"{prefix}.survival_gross_rate_bps",
+            low=0,
+            high=_LIFECYCLE_BPS_DENOM,
+        ),
+        "survival_gross_exact": _parse_lifecycle_opt_ratio(
+            raw.get("survival_gross_exact"), f"{prefix}.survival_gross_exact"
+        ),
+        "positive_net_opportunities": _parse_lifecycle_int(
+            raw.get("positive_net_opportunities"), f"{prefix}.positive_net_opportunities", low=0
+        ),
+        "survived_net_count": _parse_lifecycle_int(
+            raw.get("survived_net_count"), f"{prefix}.survived_net_count", low=0
+        ),
+        "survival_net_rate_bps": _parse_lifecycle_opt_int(
+            raw.get("survival_net_rate_bps"),
+            f"{prefix}.survival_net_rate_bps",
+            low=0,
+            high=_LIFECYCLE_BPS_DENOM,
+        ),
+        "survival_net_exact": _parse_lifecycle_opt_ratio(
+            raw.get("survival_net_exact"), f"{prefix}.survival_net_exact"
+        ),
+        "median_residual_net_retention_bps": _parse_lifecycle_opt_int(
+            raw.get("median_residual_net_retention_bps"),
+            f"{prefix}.median_residual_net_retention_bps",
+            low=0,
+            high=_LIFECYCLE_BPS_DENOM,
+        ),
+    }
+
+
+def _decode_lifecycle_pool_profile(
+    raw: object,
+    expected_pool_id: str,
+    expected_lags: list[int],
+    prefix: str,
+) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {prefix} must be a JSON object"
+        )
+    _require_lifecycle_exact_keys(raw, _LIFECYCLE_POOL_KEYS, prefix)
+
+    pool_id = _parse_lifecycle_str(raw, "pool_id", prefix)
+    if pool_id != expected_pool_id or pool_id != pool_id.lower():
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {prefix}.pool_id mismatch: {pool_id!r}"
+        )
+    venue = _parse_lifecycle_str(raw, "venue", prefix)
+    route_family = _parse_lifecycle_str(raw, "route_family", prefix)
+    if route_family not in _LIFECYCLE_ROUTE_FAMILIES:
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {prefix}.route_family invalid: {route_family!r}"
+        )
+    scheduling_tier = _parse_lifecycle_str(raw, "scheduling_tier", prefix)
+    if scheduling_tier not in _LIFECYCLE_SCHEDULING_TIER_SET:
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {prefix}.scheduling_tier invalid: "
+            f"{scheduling_tier!r}"
+        )
+    classification_reason = _parse_lifecycle_str(raw, "classification_reason", prefix)
+
+    sufficient_samples = raw.get("sufficient_samples")
+    if type(sufficient_samples) is not bool:
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {prefix}.sufficient_samples must be a strict bool"
+        )
+
+    raw_lags = raw.get("lag_metrics")
+    if type(raw_lags) is not dict and not isinstance(raw_lags, Mapping):
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response {prefix}.lag_metrics must be a JSON object"
+        )
+    expected_lag_keys = frozenset(str(lag) for lag in expected_lags)
+    _require_lifecycle_exact_keys(raw_lags, expected_lag_keys, f"{prefix}.lag_metrics")
+    lag_metrics = {
+        str(lag): _decode_lifecycle_lag_metrics(
+            raw_lags[str(lag)], lag, f"{prefix}.lag_metrics[{lag}]"
+        )
+        for lag in expected_lags
+    }
+
+    return {
+        "pool_id": pool_id,
+        "venue": venue,
+        "route_family": route_family,
+        "observations_count": _parse_lifecycle_int(
+            raw.get("observations_count"), f"{prefix}.observations_count", low=1
+        ),
+        "first_block_number": _parse_lifecycle_int(
+            raw.get("first_block_number"), f"{prefix}.first_block_number", low=1
+        ),
+        "last_block_number": _parse_lifecycle_int(
+            raw.get("last_block_number"), f"{prefix}.last_block_number", low=1
+        ),
+        "block_gaps_count": _parse_lifecycle_int(
+            raw.get("block_gaps_count"), f"{prefix}.block_gaps_count", low=0
+        ),
+        "contiguous_step_pairs": _parse_lifecycle_int(
+            raw.get("contiguous_step_pairs"), f"{prefix}.contiguous_step_pairs", low=0
+        ),
+        "price_change_count": _parse_lifecycle_int(
+            raw.get("price_change_count"), f"{prefix}.price_change_count", low=0
+        ),
+        "price_change_rate_bps": _parse_lifecycle_opt_int(
+            raw.get("price_change_rate_bps"),
+            f"{prefix}.price_change_rate_bps",
+            low=0,
+            high=_LIFECYCLE_BPS_DENOM,
+        ),
+        "price_change_rate_exact": _parse_lifecycle_opt_ratio(
+            raw.get("price_change_rate_exact"), f"{prefix}.price_change_rate_exact"
+        ),
+        "liquidity_change_count": _parse_lifecycle_int(
+            raw.get("liquidity_change_count"), f"{prefix}.liquidity_change_count", low=0
+        ),
+        "liquidity_change_rate_bps": _parse_lifecycle_opt_int(
+            raw.get("liquidity_change_rate_bps"),
+            f"{prefix}.liquidity_change_rate_bps",
+            low=0,
+            high=_LIFECYCLE_BPS_DENOM,
+        ),
+        "liquidity_change_rate_exact": _parse_lifecycle_opt_ratio(
+            raw.get("liquidity_change_rate_exact"), f"{prefix}.liquidity_change_rate_exact"
+        ),
+        "median_abs_price_delta_bps": _parse_lifecycle_opt_int(
+            raw.get("median_abs_price_delta_bps"), f"{prefix}.median_abs_price_delta_bps", low=0
+        ),
+        "p95_abs_price_delta_bps": _parse_lifecycle_opt_int(
+            raw.get("p95_abs_price_delta_bps"), f"{prefix}.p95_abs_price_delta_bps", low=0
+        ),
+        "burn_competition_blocks": _parse_lifecycle_int(
+            raw.get("burn_competition_blocks"), f"{prefix}.burn_competition_blocks", low=0
+        ),
+        "burn_competition_rate_bps": _parse_lifecycle_int(
+            raw.get("burn_competition_rate_bps"),
+            f"{prefix}.burn_competition_rate_bps",
+            low=0,
+            high=_LIFECYCLE_BPS_DENOM,
+        ),
+        "burn_competition_rate_exact": _parse_lifecycle_ratio(
+            raw.get("burn_competition_rate_exact"), f"{prefix}.burn_competition_rate_exact"
+        ),
+        "lag_metrics": lag_metrics,
+        "lag1_positive_net_opportunities": _parse_lifecycle_int(
+            raw.get("lag1_positive_net_opportunities"),
+            f"{prefix}.lag1_positive_net_opportunities",
+            low=0,
+        ),
+        "lag1_survival_net_rate_bps": _parse_lifecycle_opt_int(
+            raw.get("lag1_survival_net_rate_bps"),
+            f"{prefix}.lag1_survival_net_rate_bps",
+            low=0,
+            high=_LIFECYCLE_BPS_DENOM,
+        ),
+        "min_samples": _parse_lifecycle_int(raw.get("min_samples"), f"{prefix}.min_samples", low=1),
+        "sufficient_samples": sufficient_samples,
+        "scheduling_tier": scheduling_tier,
+        "classification_reason": classification_reason,
+    }
+
+
+def _decode_opportunity_lifecycle_result(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode, validate fail-closed, and verify the SHA-256 seal of a lifecycle FFI payload."""
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError("opportunity_lifecycle FFI response must be a JSON object")
+    _require_lifecycle_exact_keys(raw, _LIFECYCLE_ROOT_KEYS, "root")
+    _require_lifecycle_isolation_flags(raw, "root")
+
+    if raw.get("schema") != _LIFECYCLE_MODEL_SCHEMA:
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response schema must be {_LIFECYCLE_MODEL_SCHEMA!r}, "
+            f"got {raw.get('schema')!r}"
+        )
+
+    raw_lags = raw.get("lags")
+    if type(raw_lags) is not list or not raw_lags:
+        raise FastpathCallError("opportunity_lifecycle FFI response lags must be a non-empty list")
+    lags: list[int] = []
+    prev_lag = 0
+    for idx, item in enumerate(raw_lags):
+        lag = _parse_lifecycle_int(item, f"lags[{idx}]", low=1)
+        if lag <= prev_lag:
+            raise FastpathCallError(
+                f"opportunity_lifecycle FFI response lags must be strictly ascending: {raw_lags!r}"
+            )
+        prev_lag = lag
+        lags.append(lag)
+
+    min_samples = _parse_lifecycle_int(raw.get("min_samples"), "min_samples", low=1)
+    total_observations = _parse_lifecycle_int(
+        raw.get("total_observations"), "total_observations", low=1
+    )
+    pool_count = _parse_lifecycle_int(raw.get("pool_count"), "pool_count", low=1)
+
+    raw_tier_counts = raw.get("tier_counts")
+    if type(raw_tier_counts) is not dict and not isinstance(raw_tier_counts, Mapping):
+        raise FastpathCallError(
+            "opportunity_lifecycle FFI response tier_counts must be a JSON object"
+        )
+    _require_lifecycle_exact_keys(raw_tier_counts, _LIFECYCLE_SCHEDULING_TIER_SET, "tier_counts")
+    tier_counts = {
+        tier: _parse_lifecycle_int(raw_tier_counts[tier], f"tier_counts.{tier}", low=0)
+        for tier in _LIFECYCLE_SCHEDULING_TIERS
+    }
+    if sum(tier_counts.values()) != pool_count:
+        raise FastpathCallError(
+            "opportunity_lifecycle FFI response tier_counts sum does not match pool_count"
+        )
+
+    raw_pools = raw.get("pools")
+    if type(raw_pools) is not dict and not isinstance(raw_pools, Mapping):
+        raise FastpathCallError("opportunity_lifecycle FFI response pools must be a JSON object")
+    if len(raw_pools) != pool_count:
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response pools count ({len(raw_pools)}) "
+            f"does not match pool_count ({pool_count})"
+        )
+    pools: dict[str, dict[str, Any]] = {}
+    for pool_id in sorted(raw_pools):
+        if type(pool_id) is not str or not pool_id or pool_id != pool_id.lower():
+            raise FastpathCallError(
+                f"opportunity_lifecycle FFI response invalid pool key: {pool_id!r}"
+            )
+        pools[pool_id] = _decode_lifecycle_pool_profile(
+            raw_pools[pool_id], pool_id, lags, f"pools[{pool_id}]"
+        )
+
+    digest = raw.get("model_sha256")
+    if type(digest) is not str or _LIFECYCLE_SHA256_RE.fullmatch(digest) is None:
+        raise FastpathCallError(
+            f"opportunity_lifecycle FFI response invalid model_sha256: {digest!r}"
+        )
+
+    unsigned_body: dict[str, Any] = {
+        "schema": _LIFECYCLE_MODEL_SCHEMA,
+        "lags": lags,
+        "min_samples": min_samples,
+        "total_observations": total_observations,
+        "pool_count": pool_count,
+        "tier_counts": tier_counts,
+        "pools": pools,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    expected_sha256 = hashlib.sha256(
+        _CANONICAL_JSON_ENCODER.encode(unsigned_body).encode("utf-8")
+    ).hexdigest()
+    if expected_sha256 != digest:
+        raise FastpathCallError(
+            "opportunity_lifecycle FFI response model_sha256 verification failed"
+        )
+
+    return {**unsigned_body, "model_sha256": digest}
+
+
+_LIFECYCLE_WIRE_PREFIX: Final[bytes] = b'{"ok":true,"result":'
+_LIFECYCLE_WIRE_MID: Final[bytes] = b',"model_sha256":"'
+_LIFECYCLE_WIRE_SUFFIX: Final[bytes] = b'"}}'
+
+
+def _decode_opportunity_lifecycle_result_fast(
+    raw_bytes: bytes,
+    root: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Zero-allocation fail-closed validator for freshly parsed Rust lifecycle FFI JSON.
+
+    Verifies exact key counts, locked False authority flags, enums, integer ranges, and
+    cryptographic SHA-256 seal directly over the canonical wire body; returns None on any
+    anomaly so the caller falls back to `_decode_opportunity_lifecycle_result` for diagnostics.
+    """
+    _type = type
+    _int = int
+    _str = str
+    _dict = dict
+    _list = list
+    _bool = bool
+    _len = len
+    bps_max = _LIFECYCLE_BPS_DENOM
+    fams = _LIFECYCLE_ROUTE_FAMILIES
+    tiers = _LIFECYCLE_SCHEDULING_TIER_SET
+
+    if (
+        _len(root) != 12
+        or root.get("schema") != _LIFECYCLE_MODEL_SCHEMA
+        or root.get("execution_eligible") is not False
+        or root.get("release_permitted") is not False
+        or root.get("promotion_evaluated") is not False
+        or root.get("counts_toward_direct_5bps_gate") is not False
+    ):
+        return None
+
+    digest: Any = root.get("model_sha256")
+    if _type(digest) is not _str or _len(digest) != 64:
+        return None
+
+    # Verify cryptographic SHA-256 over the exact canonical unsigned JSON body bytes.
+    if (
+        _len(raw_bytes) <= 105
+        or not raw_bytes.startswith(_LIFECYCLE_WIRE_PREFIX)
+        or not raw_bytes.endswith(_LIFECYCLE_WIRE_SUFFIX)
+        or raw_bytes[-84:-67] != _LIFECYCLE_WIRE_MID
+    ):
+        return None
+    digest_bytes = raw_bytes[-67:-3]
+    if digest_bytes != digest.encode("ascii", "ignore"):
+        return None
+    h = hashlib.sha256(raw_bytes[20:-84])
+    h.update(b"}")
+    if h.hexdigest() != digest:
+        return None
+
+    lags: Any = root.get("lags")
+    if _type(lags) is not _list or not lags:
+        return None
+    prev_lag = 0
+    lag_strs: list[str] = []
+    for item in lags:
+        if _type(item) is not _int or item <= prev_lag:
+            return None
+        prev_lag = item
+        lag_strs.append(_str(item))
+    n_lags = _len(lags)
+
+    min_samples: Any = root.get("min_samples")
+    total_obs: Any = root.get("total_observations")
+    pool_count: Any = root.get("pool_count")
+    if (
+        _type(min_samples) is not _int
+        or min_samples < 1
+        or _type(total_obs) is not _int
+        or total_obs < 1
+        or _type(pool_count) is not _int
+        or pool_count < 1
+    ):
+        return None
+
+    tc: Any = root.get("tier_counts")
+    if _type(tc) is not _dict or _len(tc) != 4:
+        return None
+    tc_sum = 0
+    try:
+        for tname in _LIFECYCLE_SCHEDULING_TIERS:
+            v = tc[tname]
+            if _type(v) is not _int or v < 0:
+                return None
+            tc_sum += v
+    except KeyError:
+        return None
+    if tc_sum != pool_count:
+        return None
+
+    pools: Any = root.get("pools")
+    if _type(pools) is not _dict or _len(pools) != pool_count:
+        return None
+
+    def _ok_ratio(r: Any) -> bool:
+        if _type(r) is not _dict or _len(r) != 2:
+            return False
+        n = r.get("numerator")
+        d = r.get("denominator")
+        return _type(n) is _int and n >= 0 and _type(d) is _int and d >= 1
+
+    try:
+        for pid, p in pools.items():
+            if (
+                _type(pid) is not _str
+                or not pid
+                or pid != pid.lower()
+                or _type(p) is not _dict
+                or _len(p) != 26
+            ):
+                return None
+            if (
+                p["pool_id"] != pid
+                or _type(p["venue"]) is not _str
+                or not p["venue"]
+                or p["route_family"] not in fams
+                or p["scheduling_tier"] not in tiers
+                or _type(p["classification_reason"]) is not _str
+                or not p["classification_reason"]
+                or _type(p["sufficient_samples"]) is not _bool
+            ):
+                return None
+            if (
+                _type(p["observations_count"]) is not _int
+                or p["observations_count"] < 1
+                or _type(p["first_block_number"]) is not _int
+                or p["first_block_number"] < 1
+                or _type(p["last_block_number"]) is not _int
+                or p["last_block_number"] < 1
+                or _type(p["min_samples"]) is not _int
+                or p["min_samples"] < 1
+                or _type(p["block_gaps_count"]) is not _int
+                or p["block_gaps_count"] < 0
+                or _type(p["contiguous_step_pairs"]) is not _int
+                or p["contiguous_step_pairs"] < 0
+                or _type(p["price_change_count"]) is not _int
+                or p["price_change_count"] < 0
+                or _type(p["liquidity_change_count"]) is not _int
+                or p["liquidity_change_count"] < 0
+                or _type(p["burn_competition_blocks"]) is not _int
+                or p["burn_competition_blocks"] < 0
+                or _type(p["burn_competition_rate_bps"]) is not _int
+                or not (0 <= p["burn_competition_rate_bps"] <= bps_max)
+                or _type(p["lag1_positive_net_opportunities"]) is not _int
+                or p["lag1_positive_net_opportunities"] < 0
+                or not _ok_ratio(p["burn_competition_rate_exact"])
+            ):
+                return None
+            for k in (
+                "price_change_rate_bps",
+                "liquidity_change_rate_bps",
+                "lag1_survival_net_rate_bps",
+            ):
+                ov = p[k]
+                if ov is not None and (_type(ov) is not _int or not (0 <= ov <= bps_max)):
+                    return None
+            for k in ("median_abs_price_delta_bps", "p95_abs_price_delta_bps"):
+                ov = p[k]
+                if ov is not None and (_type(ov) is not _int or ov < 0):
+                    return None
+            for k in ("price_change_rate_exact", "liquidity_change_rate_exact"):
+                rv = p[k]
+                if rv is not None and not _ok_ratio(rv):
+                    return None
+            lm = p["lag_metrics"]
+            if _type(lm) is not _dict or _len(lm) != n_lags:
+                return None
+            for lag_val, lag_key in zip(lags, lag_strs, strict=True):
+                m = lm[lag_key]
+                if _type(m) is not _dict or _len(m) != 11 or m["lag_blocks"] != lag_val:
+                    return None
+                if (
+                    _type(m["total_lag_pairs"]) is not _int
+                    or m["total_lag_pairs"] < 0
+                    or _type(m["positive_spread_opportunities"]) is not _int
+                    or m["positive_spread_opportunities"] < 0
+                    or _type(m["survived_gross_count"]) is not _int
+                    or m["survived_gross_count"] < 0
+                    or _type(m["positive_net_opportunities"]) is not _int
+                    or m["positive_net_opportunities"] < 0
+                    or _type(m["survived_net_count"]) is not _int
+                    or m["survived_net_count"] < 0
+                ):
+                    return None
+                for k in (
+                    "survival_gross_rate_bps",
+                    "survival_net_rate_bps",
+                    "median_residual_net_retention_bps",
+                ):
+                    ov = m[k]
+                    if ov is not None and (_type(ov) is not _int or not (0 <= ov <= bps_max)):
+                        return None
+                for k in ("survival_gross_exact", "survival_net_exact"):
+                    rv = m[k]
+                    if rv is not None and not _ok_ratio(rv):
+                        return None
+    except KeyError:
+        return None
+
+    return root
+
+
 class FastpathBridge:
     """Thread-safe ctypes JSON FFI bridge to the Rust `oasis_core` shared library."""
 
@@ -4177,6 +4976,13 @@ class FastpathBridge:
             arbitrate_reth_burn_fn.argtypes = [ctypes.c_char_p]
             arbitrate_reth_burn_fn.restype = ctypes.c_void_p
 
+        calibrate_opportunity_lifecycle_fn = getattr(
+            cdll, "oasis_calibrate_opportunity_lifecycle_json", None
+        )
+        if calibrate_opportunity_lifecycle_fn is not None:
+            calibrate_opportunity_lifecycle_fn.argtypes = [ctypes.c_char_p]
+            calibrate_opportunity_lifecycle_fn.restype = ctypes.c_void_p
+
         self._cdll = cdll
         self._eval_fn = eval_fn
         self._free_fn = free_fn
@@ -4188,6 +4994,7 @@ class FastpathBridge:
         self._eval_reth_block_fn = eval_reth_block_fn
         self._eval_wsteth_two_hop_fn = eval_wsteth_two_hop_fn
         self._arbitrate_reth_burn_fn = arbitrate_reth_burn_fn
+        self._calibrate_opportunity_lifecycle_fn = calibrate_opportunity_lifecycle_fn
         self._v4_bitmap_steps_confirmed = False
         self._legacy_bitmap_steps_confirmed = False
 
@@ -4725,3 +5532,70 @@ class FastpathBridge:
         # Re-parse clean unmutated bytes so the reference decoder reports exact field diagnostics.
         clean_decoded: Any = pydantic_core.from_json(raw_bytes, allow_inf_nan=False)
         return _decode_reth_arbiter_result(clean_decoded["result"])
+
+    def calibrate_opportunity_lifecycle(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Calibrate empirical pool lifecycles, decay, churn & 4-tier scheduling in Rust."""
+        symbol = "oasis_calibrate_opportunity_lifecycle_json"
+        if self._calibrate_opportunity_lifecycle_fn is None:
+            raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
+        if type(request) is not dict and not isinstance(request, Mapping):
+            raise TypeError("request must be a mapping")
+        if "compact_columns" in request:
+            raise FastpathCallError(
+                "unknown field `compact_columns` in opportunity_lifecycle request"
+            )
+
+        compact_wire = _pack_opportunity_lifecycle_compact_wire(request)
+        if compact_wire is not None:
+            wire_payload: object = compact_wire
+            used_compact = True
+        else:
+            wire_payload = _sanitize_opportunity_lifecycle_value(request, "request")
+            used_compact = False
+
+        try:
+            encoded = pydantic_core.to_json(wire_payload)
+        except (TypeError, ValueError) as exc:
+            if used_compact:
+                _sanitize_opportunity_lifecycle_value(request, "request")
+            raise FastpathCallError(
+                f"invalid opportunity_lifecycle FFI request payload: {exc}"
+            ) from exc
+
+        if b"\x00" in encoded:
+            raise FastpathCallError(f"{symbol} request payload contains interior NUL byte")
+
+        ptr: int | None = self._calibrate_opportunity_lifecycle_fn(encoded)
+        if not ptr:
+            raise FastpathCallError(f"{symbol} returned null pointer")
+
+        try:
+            raw_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+        finally:
+            self._free_fn(ptr)
+
+        if raw_bytes is None:
+            raise FastpathCallError(f"{symbol} returned empty C string")
+
+        try:
+            decoded: object = pydantic_core.from_json(
+                raw_bytes, allow_inf_nan=False, cache_strings="all"
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid JSON from {symbol}: {exc}") from exc
+
+        if type(decoded) is not dict:
+            raise FastpathCallError(f"{symbol} response must be a JSON object")
+        if decoded.get("ok") is not True:
+            if used_compact:
+                # Re-run strict sanitizer on error so floats/disallowed bools raise TypeError.
+                _sanitize_opportunity_lifecycle_value(request, "request")
+            raise FastpathCallError(str(decoded.get("error", f"unknown {symbol} error")))
+
+        result = decoded.get("result")
+        if type(result) is not dict:
+            raise FastpathCallError(f"{symbol} response result must be a JSON object")
+        validated = _decode_opportunity_lifecycle_result_fast(raw_bytes, result)
+        if validated is not None:
+            return validated
+        return _decode_opportunity_lifecycle_result(result)
