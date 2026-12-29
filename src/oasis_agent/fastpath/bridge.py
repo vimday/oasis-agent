@@ -613,6 +613,7 @@ _LIFECYCLE_ROOT_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 _LIFECYCLE_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_JSON_ASCII_RE: Final[re.Pattern[str]] = re.compile(r"^[ -!#-\[\]-~]*$")
 _LIFECYCLE_INT_STR_TYPES: Final[frozenset[type[object]]] = frozenset({int, str})
 _LIFECYCLE_INT_ONLY: Final[frozenset[type[object]]] = frozenset({int})
 _LIFECYCLE_BOOL_ONLY: Final[frozenset[type[object]]] = frozenset({bool})
@@ -629,6 +630,64 @@ _LIFECYCLE_GET_OM = operator.itemgetter("observed_at_ms")
 _LIFECYCLE_GET_BO = operator.itemgetter("burn_observed")
 _CANONICAL_JSON_ENCODER: Final[json.JSONEncoder] = json.JSONEncoder(
     sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+)
+_RETH_JOINT_BLOCK_SCHEMA: Final[str] = "oasis.rust-reth-joint-block.v1"
+_RETH_JOINT_BLOCK_COMPACT_SCHEMA: Final[str] = "oasis.rust-reth-joint-block.compact.v1"
+_RETH_JOINT_BLOCK_BOOL_KEYS: Final[frozenset[str]] = frozenset(
+    {"usable", "initialized", "include_crossovers"}
+)
+_RETH_JOINT_BLOCK_DIRECT_STATUSES: Final[frozenset[str]] = frozenset(
+    {"quoted", "multi_tick_boundary", "pool_unusable"}
+)
+_RETH_JOINT_BLOCK_DIRECT_QUOTE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "pool_id",
+        "venue",
+        "reth_out_wei",
+        "eth_in_wei",
+        "status",
+        "executable_in_active_tick",
+        "crosses_active_tick",
+        "effective_cost_wad",
+        "spread_bps",
+        "max_in_tick_reth_wei",
+        "sqrt_price_next",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
+_RETH_JOINT_BLOCK_ROOT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "block_number",
+        "block_hash",
+        "collateral_epoch_id",
+        "probe_size_reth_wei",
+        "exchange_rate_wad",
+        "base_fee_wei",
+        "inventory_reth_wei",
+        "inventory_refill_cost_bps",
+        "min_net_profit_wei",
+        "max_bribe_share_bps",
+        "direct_quotes",
+        "wsteth_two_hop",
+        "candidates",
+        "decision",
+        "stress_regimes",
+        "family_crossovers",
+        "lifecycle_adjusted_pool_ids",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
+_RETH_JOINT_BLOCK_COMPACT_ROOT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "meta",
+        "direct_quotes",
+        "wsteth_two_hop",
+        "arbiter",
+        "lifecycle_adjusted_pool_ids",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
 )
 _EMPTY_BOOL_KEYS: Final[frozenset[str]] = frozenset()
 _COMPACT_JSON_ENCODER: Final[json.JSONEncoder] = json.JSONEncoder(
@@ -3836,8 +3895,10 @@ def _decode_reth_arbiter_result_inplace(root: dict[str, Any]) -> dict[str, Any] 
         return None
 
 
-def _decode_reth_arbiter_compact(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """Decode and strictly validate a compact `oasis.rust-reth-arbiter-eval.compact.v1` payload.
+def _decode_reth_arbiter_compact_with_candidates(
+    raw: Mapping[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Decode compact `oasis.rust-reth-arbiter-eval.compact.v1` and also return decoded candidates.
 
     Expands the positional compact wire format back into the exact public
     `oasis.rust-reth-arbiter-eval.v1` dictionary shape while strictly enforcing
@@ -4193,7 +4254,7 @@ def _decode_reth_arbiter_compact(raw: Mapping[str, Any]) -> dict[str, Any]:
         pair_x.append({"route_id_a": ra, "route_id_b": rb, "crossover": _xover(rx)})
 
     raw_audit = raw["anti_self_bid_audit"]
-    return {
+    decoded_arbiter: dict[str, Any] = {
         "schema": _RETH_ARBITER_SCHEMA,
         "decision": _dec_row(raw["decision"]),
         "stress_decisions": [_dec_row(sd) for sd in raw_stress],
@@ -4202,6 +4263,966 @@ def _decode_reth_arbiter_compact(raw: Mapping[str, Any]) -> dict[str, Any]:
         "anti_self_bid_audit": (
             None if raw_audit is None else _decode_arbiter_audit(raw_audit, "anti_self_bid_audit")
         ),
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    return decoded_arbiter, [entry[5] for entry in cand_meta]
+
+
+def _decode_reth_arbiter_compact(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate a compact `oasis.rust-reth-arbiter-eval.compact.v1` payload."""
+    return _decode_reth_arbiter_compact_with_candidates(raw)[0]
+
+
+def _sanitize_reth_joint_block_value(
+    value: object, path: str, *, key_name: str | None = None
+) -> object:
+    """Validate strict non-float rETH joint-block inputs and stringify >u64/<i64 ints."""
+    return _sanitize_strict(value, path, _RETH_JOINT_BLOCK_BOOL_KEYS, key_name=key_name)
+
+
+def _require_joint_block_exact_keys(
+    raw: Mapping[str, Any], expected: frozenset[str], prefix: str
+) -> None:
+    if len(raw) != len(expected) or not expected.issuperset(raw):
+        keys = frozenset(raw.keys())
+        extra = sorted(keys - expected)
+        missing = sorted(expected - keys)
+        raise FastpathCallError(
+            f"reth_joint_block FFI response {prefix} key mismatch: "
+            f"missing={missing!r} extra={extra!r}"
+        )
+
+
+def _require_joint_block_isolation_flags(raw: Mapping[str, Any], prefix: str) -> None:
+    if (
+        raw.get("execution_eligible") is False
+        and raw.get("release_permitted") is False
+        and raw.get("promotion_evaluated") is False
+        and raw.get("counts_toward_direct_5bps_gate") is False
+    ):
+        return
+    for flag in _RETH_ARBITER_ISOLATION_KEYS:
+        if raw.get(flag) is not False:
+            raise FastpathCallError(
+                f"reth_joint_block FFI response {prefix} violated fail-closed {flag}"
+            )
+
+
+def _canonical_crossover_json(x: Mapping[str, Any], encode: Any) -> str:
+    cw = x["crossover_base_fee_wei"]
+    cw_s = "null" if cw is None else str(cw)
+    ce = x["crossover_exact_wei"]
+    ce_s = (
+        "null"
+        if ce is None
+        else f'{{"denominator":{ce["denominator"]},"numerator":{ce["numerator"]}}}'
+    )
+    return (
+        f'{{"crossover_base_fee_wei":{cw_s},'
+        f'"crossover_exact_wei":{ce_s},'
+        f'"delta_gas":{x["delta_gas"]},'
+        f'"delta_non_gas_cost_wei":{x["delta_non_gas_cost_wei"]},'
+        f'"dominance":"{x["dominance"]}",'
+        f'"higher_gas_route_id":{encode(x["higher_gas_route_id"])},'
+        f'"lower_gas_route_id":{encode(x["lower_gas_route_id"])}}}'
+    )
+
+
+def _prepare_joint_block_seal_cache(
+    candidates: Sequence[Mapping[str, Any]],
+) -> dict[str, tuple[str, str, str, str]]:
+    encode = _CANONICAL_JSON_ENCODER.encode
+    cache: dict[str, tuple[str, str, str, str]] = {}
+    for cand in candidates:
+        rid = cand["route_id"]
+        pids_j = encode(cand["pool_ids"])
+        rid_j = encode(rid)
+        ven_j = encode(cand["venue"])
+        cand_j = (
+            f'{{"bribe_wei":{cand["bribe_wei"]},'
+            f'"effective_revert_gas_used":{cand["effective_revert_gas_used"]},'
+            f'"eth_in_wei":{cand["eth_in_wei"]},'
+            f'"extra_cost_wei":{cand["extra_cost_wei"]},'
+            f'"gas_used":{cand["gas_used"]},'
+            f'"opportunity_cost_wei":{cand["opportunity_cost_wei"]},'
+            f'"path_tier":"{cand["path_tier"]}",'
+            f'"pool_ids":{pids_j},'
+            f'"requires_inventory_reth_wei":{cand["requires_inventory_reth_wei"]},'
+            f'"reth_burn_wei":{cand["reth_burn_wei"]},'
+            f'"revert_gas_used":{cand["revert_gas_used"]},'
+            f'"revert_prob_bps":{cand["revert_prob_bps"]},'
+            f'"route_family":"{cand["route_family"]}",'
+            f'"route_id":{rid_j},'
+            f'"venue":{ven_j},'
+            f'"win_prob_bps":{cand["win_prob_bps"]}}}'
+        )
+        cache[rid] = (cand_j, pids_j, rid_j, ven_j)
+    return cache
+
+
+def _fast_json_str(s: str, encode: Any) -> str:
+    """Fast-path JSON string quoting for plain printable ASCII identifiers (exact JSON match)."""
+    if _SAFE_JSON_ASCII_RE.match(s) is not None:
+        return f'"{s}"'
+    return str(encode(s))
+
+
+def _verify_compact_arbiter_decisions_seals_fast(
+    raw_decisions: Sequence[Sequence[Any]],
+    *,
+    cand_frags: Sequence[tuple[str, str, str, str, str, str]],
+    meta_prefix: str,
+    meta_mid: str,
+    meta_tail: str,
+    eth_red_frag: str,
+) -> None:
+    """Verify decision_sha256 for primary + all stress regimes directly from compact strings."""
+    encode = _CANONICAL_JSON_ENCODER.encode
+    sha256 = hashlib.sha256
+    hex_match = _LIFECYCLE_SHA256_RE.fullmatch
+    safe_match = _SAFE_JSON_ASCII_RE.match
+    _type = type
+    _str = str
+    schema_mid = f',"schema":"{_RETH_ARBITER_DECISION_SCHEMA}","selected":'
+    rej_cache: dict[str, str] = {}
+
+    for dec_idx, raw_dec in enumerate(raw_decisions):
+        bf_s, r_elig, r_rej, r_xover, d_sha = raw_dec
+        if _type(d_sha) is not _str or hex_match(d_sha) is None:
+            prefix = "decision" if dec_idx == 0 else f"stress_regimes[{dec_idx - 1}]"
+            raise FastpathCallError(
+                f"reth_joint_block FFI response {prefix} has invalid decision_sha256: {d_sha!r}"
+            )
+
+        ranked_jsons: list[str] = []
+        for row in r_elig:
+            (
+                c_idx,
+                gs_s,
+                gc_s,
+                nbb_s,
+                nab_s,
+                rmb_s,
+                pmb_s,
+                bcap,
+                rgc_s,
+                evn_s,
+                evd_s,
+                evf_s,
+                inv_ok,
+                elig,
+                rej,
+            ) = row
+            frag_cand, frag_path, frag_pids, frag_tail, _, _ = cand_frags[c_idx]
+            if rej is None:
+                rej_j = "null"
+            else:
+                rej_j = rej_cache.get(rej) or rej_cache.setdefault(
+                    rej, f'"{rej}"' if safe_match(rej) is not None else str(encode(rej))
+                )
+            ranked_jsons.append(
+                f'{{"bribe_within_policy_cap":{"true" if bcap else "false"}'
+                f"{frag_cand}"
+                f"{'true' if elig else 'false'}"
+                f"{eth_red_frag}"
+                f'{{"denominator":{evd_s},"numerator":{evn_s}}},'
+                f'"ev_floor_wei":{evf_s},'
+                f'"gas_cost_wei":{gc_s},'
+                f'"gross_spread_wei":{gs_s},'
+                f'"inventory_ok":{"true" if inv_ok else "false"},'
+                f'"max_bid_capacity_wei":{rmb_s},'
+                f'"net_after_bribe_wei":{nab_s},'
+                f'"net_before_bribe_wei":{nbb_s}'
+                f"{frag_path}{pmb_s}"
+                f"{frag_pids}{rmb_s},"
+                f'"rejection_reason":{rej_j},'
+                f'"revert_gas_cost_wei":{rgc_s}'
+                f"{frag_tail}"
+            )
+
+        rej_jsons: list[str] = []
+        for row in r_rej:
+            (
+                c_idx,
+                gs_s,
+                gc_s,
+                nbb_s,
+                nab_s,
+                rmb_s,
+                pmb_s,
+                bcap,
+                rgc_s,
+                evn_s,
+                evd_s,
+                evf_s,
+                inv_ok,
+                elig,
+                rej,
+            ) = row
+            frag_cand, frag_path, frag_pids, frag_tail, _, _ = cand_frags[c_idx]
+            if rej is None:
+                rej_j = "null"
+            else:
+                rej_j = rej_cache.get(rej) or rej_cache.setdefault(
+                    rej, f'"{rej}"' if safe_match(rej) is not None else str(encode(rej))
+                )
+            rej_jsons.append(
+                f'{{"bribe_within_policy_cap":{"true" if bcap else "false"}'
+                f"{frag_cand}"
+                f"{'true' if elig else 'false'}"
+                f"{eth_red_frag}"
+                f'{{"denominator":{evd_s},"numerator":{evn_s}}},'
+                f'"ev_floor_wei":{evf_s},'
+                f'"gas_cost_wei":{gc_s},'
+                f'"gross_spread_wei":{gs_s},'
+                f'"inventory_ok":{"true" if inv_ok else "false"},'
+                f'"max_bid_capacity_wei":{rmb_s},'
+                f'"net_after_bribe_wei":{nab_s},'
+                f'"net_before_bribe_wei":{nbb_s}'
+                f"{frag_path}{pmb_s}"
+                f"{frag_pids}{rmb_s},"
+                f'"rejection_reason":{rej_j},'
+                f'"revert_gas_cost_wei":{rgc_s}'
+                f"{frag_tail}"
+            )
+
+        if ranked_jsons:
+            has_elig = "true"
+            sel_j = ranked_jsons[0]
+            sel_meta = cand_frags[r_elig[0][0]]
+            sel_fam_j = sel_meta[4]
+            sel_rid_j = sel_meta[5]
+        else:
+            has_elig = "false"
+            sel_j = "null"
+            sel_fam_j = "null"
+            sel_rid_j = "null"
+
+        if r_xover is None:
+            rx_j = "null"
+        else:
+            cw_s, en_s, ed_s, lo, hi, dom, dg_s, dc_s = r_xover
+            cw_j = "null" if cw_s is None else cw_s
+            ce_j = "null" if en_s is None else f'{{"denominator":{ed_s},"numerator":{en_s}}}'
+            hi_j = f'"{hi}"' if safe_match(hi) is not None else str(encode(hi))
+            lo_j = f'"{lo}"' if safe_match(lo) is not None else str(encode(lo))
+            rx_j = (
+                f'{{"crossover_base_fee_wei":{cw_j},'
+                f'"crossover_exact_wei":{ce_j},'
+                f'"delta_gas":{dg_s},'
+                f'"delta_non_gas_cost_wei":{dc_s},'
+                f'"dominance":"{dom}",'
+                f'"higher_gas_route_id":{hi_j},'
+                f'"lower_gas_route_id":{lo_j}}}'
+            )
+
+        canonical_str = (
+            f'{{"base_fee_wei":{bf_s},'
+            f"{meta_prefix}"
+            f'"has_eligible_route":{has_elig},'
+            f"{meta_mid}"
+            f'"ranked_eligible":[{",".join(ranked_jsons)}],'
+            f'"rejected":[{",".join(rej_jsons)}],'
+            f"{meta_tail}"
+            f'"runner_up_crossover":{rx_j}'
+            f"{schema_mid}{sel_j},"
+            f'"selected_route_family":{sel_fam_j},'
+            f'"selected_route_id":{sel_rid_j}}}'
+        )
+        if sha256(canonical_str.encode("utf-8")).hexdigest() != d_sha:
+            prefix = "decision" if dec_idx == 0 else f"stress_regimes[{dec_idx - 1}]"
+            raise FastpathCallError(
+                f"reth_joint_block FFI response {prefix} decision_sha256 verification failed"
+            )
+
+
+def _verify_joint_block_decision_seal(
+    decision: Mapping[str, Any],
+    prefix: str,
+    *,
+    cand_cache: Mapping[str, tuple[str, str, str, str]] | None = None,
+    shared_meta: tuple[str, str, str] | None = None,
+) -> None:
+    digest = decision.get("decision_sha256")
+    if type(digest) is not str or _LIFECYCLE_SHA256_RE.fullmatch(digest) is None:
+        raise FastpathCallError(
+            f"reth_joint_block FFI response {prefix} has invalid decision_sha256: {digest!r}"
+        )
+    encode = _CANONICAL_JSON_ENCODER.encode
+    if cand_cache is None or shared_meta is None:
+        body = {k: v for k, v in decision.items() if k != "decision_sha256"}
+        expected = hashlib.sha256(encode(body).encode("utf-8")).hexdigest()
+        if expected != digest:
+            raise FastpathCallError(
+                f"reth_joint_block FFI response {prefix} decision_sha256 verification failed"
+            )
+        return
+
+    bh_json, epoch_json, tail_meta = shared_meta
+
+    def _ev_json(ev: Mapping[str, Any]) -> str:
+        rid = ev["route_id"]
+        cached = cand_cache.get(rid)
+        if cached is not None:
+            cand_j, pids_j, rid_j, ven_j = cached
+        else:
+            cand_j = encode(ev["candidate"])
+            pids_j = encode(ev["pool_ids"])
+            rid_j = encode(rid)
+            ven_j = encode(ev["venue"])
+        evx = ev["ev_exact"]
+        rej = ev["rejection_reason"]
+        rej_j = "null" if rej is None else encode(rej)
+        bcap = "true" if ev["bribe_within_policy_cap"] else "false"
+        elig = "true" if ev["eligible"] else "false"
+        inv_ok = "true" if ev["inventory_ok"] else "false"
+        return (
+            f'{{"bribe_within_policy_cap":{bcap},'
+            f'"candidate":{cand_j},'
+            f'"effective_revert_gas_used":{ev["effective_revert_gas_used"]},'
+            f'"eligible":{elig},'
+            f'"eth_redeemed_wei":{ev["eth_redeemed_wei"]},'
+            f'"ev_exact":{{"denominator":{evx["denominator"]},"numerator":{evx["numerator"]}}},'
+            f'"ev_floor_wei":{ev["ev_floor_wei"]},'
+            f'"gas_cost_wei":{ev["gas_cost_wei"]},'
+            f'"gross_spread_wei":{ev["gross_spread_wei"]},'
+            f'"inventory_ok":{inv_ok},'
+            f'"max_bid_capacity_wei":{ev["max_bid_capacity_wei"]},'
+            f'"net_after_bribe_wei":{ev["net_after_bribe_wei"]},'
+            f'"net_before_bribe_wei":{ev["net_before_bribe_wei"]},'
+            f'"path_tier":"{ev["path_tier"]}",'
+            f'"policy_max_bribe_wei":{ev["policy_max_bribe_wei"]},'
+            f'"pool_ids":{pids_j},'
+            f'"raw_max_bid_capacity_wei":{ev["raw_max_bid_capacity_wei"]},'
+            f'"rejection_reason":{rej_j},'
+            f'"revert_gas_cost_wei":{ev["revert_gas_cost_wei"]},'
+            f'"route_family":"{ev["route_family"]}",'
+            f'"route_id":{rid_j},'
+            f'"venue":{ven_j}}}'
+        )
+
+    ranked_list = decision["ranked_eligible"]
+    ranked_jsons = [_ev_json(ev) for ev in ranked_list]
+    rej_jsons = [_ev_json(ev) for ev in decision["rejected"]]
+    has_elig = "true" if decision["has_eligible_route"] else "false"
+    sel_j = ranked_jsons[0] if ranked_jsons else "null"
+    sel_fam = decision["selected_route_family"]
+    sel_fam_j = "null" if sel_fam is None else f'"{sel_fam}"'
+    sel_rid = decision["selected_route_id"]
+    if sel_rid is None:
+        sel_rid_j = "null"
+    else:
+        cached_sel = cand_cache.get(sel_rid)
+        sel_rid_j = cached_sel[2] if cached_sel is not None else encode(sel_rid)
+    rx = decision["runner_up_crossover"]
+    rx_j = "null" if rx is None else _canonical_crossover_json(rx, encode)
+
+    canonical_str = (
+        f'{{"base_fee_wei":{decision["base_fee_wei"]},'
+        f'"block_hash":{bh_json},'
+        f'"block_number":{decision["block_number"]},'
+        f'"collateral_epoch_id":{epoch_json},'
+        f'"counts_toward_direct_5bps_gate":false,'
+        f'"eth_redeemed_wei":{decision["eth_redeemed_wei"]},'
+        f'"exchange_rate_wad":{decision["exchange_rate_wad"]},'
+        f'"execution_eligible":false,'
+        f'"has_eligible_route":{has_elig},'
+        f"{tail_meta}"
+        f'"ranked_eligible":[{",".join(ranked_jsons)}],'
+        f'"rejected":[{",".join(rej_jsons)}],'
+        f'"release_permitted":false,'
+        f'"reth_burn_wei":{decision["reth_burn_wei"]},'
+        f'"runner_up_crossover":{rx_j},'
+        f'"schema":"{_RETH_ARBITER_DECISION_SCHEMA}",'
+        f'"selected":{sel_j},'
+        f'"selected_route_family":{sel_fam_j},'
+        f'"selected_route_id":{sel_rid_j}}}'
+    )
+    expected = hashlib.sha256(canonical_str.encode("utf-8")).hexdigest()
+    if expected != digest:
+        raise FastpathCallError(
+            f"reth_joint_block FFI response {prefix} decision_sha256 verification failed"
+        )
+
+
+def _validate_joint_block_direct_quote_fields(
+    *,
+    pool_id: object,
+    venue: object,
+    reth_out_wei: int,
+    eth_in_wei: int | None,
+    status: object,
+    exec_ok: object,
+    crosses: object,
+    effective_cost_wad: int | None,
+    spread_bps: object,
+    max_in_tick_reth_wei: int | None,
+    sqrt_price_next: int | None,
+    prefix: str,
+) -> dict[str, Any]:
+    if type(pool_id) is not str or not pool_id:
+        raise FastpathCallError(f"reth_joint_block FFI response {prefix}.pool_id must be str")
+    if type(venue) is not str or not venue:
+        raise FastpathCallError(f"reth_joint_block FFI response {prefix}.venue must be str")
+    if type(status) is not str or status not in _RETH_JOINT_BLOCK_DIRECT_STATUSES:
+        raise FastpathCallError(
+            f"reth_joint_block FFI response {prefix}.status invalid: {status!r}"
+        )
+    if type(exec_ok) is not bool or type(crosses) is not bool:
+        raise FastpathCallError(
+            f"reth_joint_block FFI response {prefix} active-tick flags must be strict bools"
+        )
+    if spread_bps is not None and type(spread_bps) is not int:
+        raise FastpathCallError(
+            f"reth_joint_block FFI response {prefix}.spread_bps must be strict int or null"
+        )
+    if status == "quoted":
+        if not exec_ok or crosses or eth_in_wei is None or eth_in_wei <= 0:
+            raise FastpathCallError(
+                f"reth_joint_block FFI response {prefix} quoted entry failed consistency check"
+            )
+    elif status == "multi_tick_boundary":
+        if exec_ok or not crosses or eth_in_wei is not None:
+            raise FastpathCallError(
+                f"reth_joint_block FFI response {prefix} boundary entry failed consistency check"
+            )
+    elif exec_ok or crosses or eth_in_wei is not None:
+        raise FastpathCallError(
+            f"reth_joint_block FFI response {prefix} pool_unusable entry failed consistency check"
+        )
+    return {
+        "pool_id": pool_id,
+        "venue": venue,
+        "reth_out_wei": reth_out_wei,
+        "eth_in_wei": eth_in_wei,
+        "status": status,
+        "executable_in_active_tick": exec_ok,
+        "crosses_active_tick": crosses,
+        "effective_cost_wad": effective_cost_wad,
+        "spread_bps": spread_bps,
+        "max_in_tick_reth_wei": max_in_tick_reth_wei,
+        "sqrt_price_next": sqrt_price_next,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _decode_joint_block_direct_quote(raw: object, prefix: str) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"reth_joint_block FFI response {prefix} must be a JSON object")
+    _require_joint_block_exact_keys(raw, _RETH_JOINT_BLOCK_DIRECT_QUOTE_KEYS, prefix)
+    _require_joint_block_isolation_flags(raw, prefix)
+    reth_out_wei = _parse_canonical_dec_str(
+        raw["reth_out_wei"], f"{prefix}.reth_out_wei", non_negative=True
+    )
+    eth_in_raw = raw["eth_in_wei"]
+    eth_in_wei = (
+        None
+        if eth_in_raw is None
+        else _parse_canonical_dec_str(eth_in_raw, f"{prefix}.eth_in_wei", non_negative=True)
+    )
+    eff_raw = raw["effective_cost_wad"]
+    eff_wad = (
+        None
+        if eff_raw is None
+        else _parse_canonical_dec_str(eff_raw, f"{prefix}.effective_cost_wad", non_negative=True)
+    )
+    max_raw = raw["max_in_tick_reth_wei"]
+    max_in_tick = (
+        None
+        if max_raw is None
+        else _parse_canonical_dec_str(max_raw, f"{prefix}.max_in_tick_reth_wei", non_negative=True)
+    )
+    sqrt_raw = raw["sqrt_price_next"]
+    sqrt_next = (
+        None
+        if sqrt_raw is None
+        else _parse_canonical_dec_str(sqrt_raw, f"{prefix}.sqrt_price_next", non_negative=True)
+    )
+    return _validate_joint_block_direct_quote_fields(
+        pool_id=raw["pool_id"],
+        venue=raw["venue"],
+        reth_out_wei=reth_out_wei,
+        eth_in_wei=eth_in_wei,
+        status=raw["status"],
+        exec_ok=raw["executable_in_active_tick"],
+        crosses=raw["crosses_active_tick"],
+        effective_cost_wad=eff_wad,
+        spread_bps=raw["spread_bps"],
+        max_in_tick_reth_wei=max_in_tick,
+        sqrt_price_next=sqrt_next,
+        prefix=prefix,
+    )
+
+
+def _verify_joint_block_decision_context(
+    decision: Mapping[str, Any],
+    *,
+    block_number: int,
+    block_hash: str,
+    collateral_epoch_id: str,
+    probe_size_reth_wei: int,
+    exchange_rate_wad: int,
+    inventory_reth_wei: int,
+    min_net_profit_wei: int,
+    max_bribe_share_bps: int,
+    expected_base_fee_wei: int | None,
+    prefix: str,
+) -> None:
+    if (
+        decision.get("block_number") != block_number
+        or decision.get("block_hash") != block_hash
+        or decision.get("collateral_epoch_id") != collateral_epoch_id
+        or decision.get("reth_burn_wei") != probe_size_reth_wei
+        or decision.get("exchange_rate_wad") != exchange_rate_wad
+        or decision.get("inventory_reth_wei") != inventory_reth_wei
+        or decision.get("min_net_profit_wei") != min_net_profit_wei
+        or decision.get("max_bribe_share_bps") != max_bribe_share_bps
+    ):
+        raise FastpathCallError(
+            f"reth_joint_block FFI response {prefix} metadata disagrees with root context"
+        )
+    if expected_base_fee_wei is not None and decision.get("base_fee_wei") != expected_base_fee_wei:
+        raise FastpathCallError(
+            f"reth_joint_block FFI response {prefix}.base_fee_wei disagrees with root base_fee_wei"
+        )
+
+
+def _decode_reth_joint_block_result(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate a verbose `oasis.rust-reth-joint-block.v1` response."""
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError("reth_joint_block FFI response must be a JSON object")
+    _require_joint_block_exact_keys(raw, _RETH_JOINT_BLOCK_ROOT_KEYS, "root")
+    _require_joint_block_isolation_flags(raw, "root")
+    if raw["schema"] != _RETH_JOINT_BLOCK_SCHEMA:
+        raise FastpathCallError(
+            f"reth_joint_block FFI response schema must be {_RETH_JOINT_BLOCK_SCHEMA!r}, "
+            f"got {raw['schema']!r}"
+        )
+
+    bn = raw["block_number"]
+    bh = raw["block_hash"]
+    epoch_id = raw["collateral_epoch_id"]
+    refill_bps = raw["inventory_refill_cost_bps"]
+    max_bps = raw["max_bribe_share_bps"]
+    if (
+        type(bn) is not int
+        or bn < 0
+        or type(bh) is not str
+        or not bh
+        or type(epoch_id) is not str
+        or not epoch_id
+        or type(refill_bps) is not int
+        or refill_bps < 0
+        or refill_bps > 10_000
+        or type(max_bps) is not int
+        or max_bps < 0
+        or max_bps > 10_000
+    ):
+        raise FastpathCallError("reth_joint_block FFI response root scalar validation failed")
+
+    probe_wei = _parse_canonical_dec_str(
+        raw["probe_size_reth_wei"], "root.probe_size_reth_wei", non_negative=True
+    )
+    rate_wad = _parse_canonical_dec_str(
+        raw["exchange_rate_wad"], "root.exchange_rate_wad", non_negative=True
+    )
+    bf_wei = _parse_canonical_dec_str(raw["base_fee_wei"], "root.base_fee_wei", non_negative=True)
+    inv_wei = _parse_canonical_dec_str(
+        raw["inventory_reth_wei"], "root.inventory_reth_wei", non_negative=True
+    )
+    minp_wei = _parse_canonical_dec_str(
+        raw["min_net_profit_wei"], "root.min_net_profit_wei", non_negative=True
+    )
+    if probe_wei <= 0 or rate_wad <= 0:
+        raise FastpathCallError(
+            "reth_joint_block FFI response probe_size_reth_wei and exchange_rate_wad must be >= 1"
+        )
+
+    raw_direct = raw["direct_quotes"]
+    if type(raw_direct) is not list:
+        raise FastpathCallError("reth_joint_block FFI response direct_quotes must be a list")
+    direct_quotes: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_direct):
+        dq = _decode_joint_block_direct_quote(item, f"direct_quotes[{idx}]")
+        if dq["reth_out_wei"] != probe_wei:
+            raise FastpathCallError(
+                f"reth_joint_block FFI response direct_quotes[{idx}].reth_out_wei disagrees "
+                "with probe_size_reth_wei"
+            )
+        direct_quotes.append(dq)
+
+    raw_wst = raw["wsteth_two_hop"]
+    if type(raw_wst) is not dict and not isinstance(raw_wst, Mapping):
+        raise FastpathCallError(
+            "reth_joint_block FFI response wsteth_two_hop must be a JSON object"
+        )
+    wsteth_two_hop = _decode_wsteth_two_hop_result(raw_wst)
+
+    raw_cands = raw["candidates"]
+    if type(raw_cands) is not list:
+        raise FastpathCallError("reth_joint_block FFI response candidates must be a list")
+    candidates = [
+        _decode_arbiter_candidate(c, f"candidates[{idx}]") for idx, c in enumerate(raw_cands)
+    ]
+
+    decision = _decode_arbiter_decision(raw["decision"], "decision")
+    _verify_joint_block_decision_context(
+        decision,
+        block_number=bn,
+        block_hash=bh,
+        collateral_epoch_id=epoch_id,
+        probe_size_reth_wei=probe_wei,
+        exchange_rate_wad=rate_wad,
+        inventory_reth_wei=inv_wei,
+        min_net_profit_wei=minp_wei,
+        max_bribe_share_bps=max_bps,
+        expected_base_fee_wei=bf_wei,
+        prefix="decision",
+    )
+    _verify_joint_block_decision_seal(decision, "decision")
+
+    raw_stress = raw["stress_regimes"]
+    if type(raw_stress) is not list:
+        raise FastpathCallError("reth_joint_block FFI response stress_regimes must be a list")
+    stress_regimes: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_stress):
+        sd = _decode_arbiter_decision(item, f"stress_regimes[{idx}]")
+        _verify_joint_block_decision_context(
+            sd,
+            block_number=bn,
+            block_hash=bh,
+            collateral_epoch_id=epoch_id,
+            probe_size_reth_wei=probe_wei,
+            exchange_rate_wad=rate_wad,
+            inventory_reth_wei=inv_wei,
+            min_net_profit_wei=minp_wei,
+            max_bribe_share_bps=max_bps,
+            expected_base_fee_wei=None,
+            prefix=f"stress_regimes[{idx}]",
+        )
+        _verify_joint_block_decision_seal(sd, f"stress_regimes[{idx}]")
+        stress_regimes.append(sd)
+
+    raw_fx = raw["family_crossovers"]
+    if type(raw_fx) is not dict and not isinstance(raw_fx, Mapping):
+        raise FastpathCallError(
+            "reth_joint_block FFI response family_crossovers must be a JSON object"
+        )
+    family_crossovers: dict[str, dict[str, Any]] = {}
+    for pk, xv in raw_fx.items():
+        if type(pk) is not str or not pk:
+            raise FastpathCallError(
+                "reth_joint_block FFI response family_crossovers keys must be non-empty strs"
+            )
+        family_crossovers[pk] = _decode_arbiter_crossover(xv, f"family_crossovers[{pk}]")
+
+    raw_adj = raw["lifecycle_adjusted_pool_ids"]
+    if type(raw_adj) is not list:
+        raise FastpathCallError(
+            "reth_joint_block FFI response lifecycle_adjusted_pool_ids must be a list"
+        )
+    adjusted_ids: list[str] = []
+    for idx, pid in enumerate(raw_adj):
+        if type(pid) is not str or not pid:
+            raise FastpathCallError(
+                f"reth_joint_block FFI response lifecycle_adjusted_pool_ids[{idx}] must be str"
+            )
+        adjusted_ids.append(pid)
+
+    return {
+        "schema": _RETH_JOINT_BLOCK_SCHEMA,
+        "block_number": bn,
+        "block_hash": bh,
+        "collateral_epoch_id": epoch_id,
+        "probe_size_reth_wei": probe_wei,
+        "exchange_rate_wad": rate_wad,
+        "base_fee_wei": bf_wei,
+        "inventory_reth_wei": inv_wei,
+        "inventory_refill_cost_bps": refill_bps,
+        "min_net_profit_wei": minp_wei,
+        "max_bribe_share_bps": max_bps,
+        "direct_quotes": direct_quotes,
+        "wsteth_two_hop": wsteth_two_hop,
+        "candidates": candidates,
+        "decision": decision,
+        "stress_regimes": stress_regimes,
+        "family_crossovers": family_crossovers,
+        "lifecycle_adjusted_pool_ids": adjusted_ids,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _decode_reth_joint_block_compact(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate a compact `oasis.rust-reth-joint-block.compact.v1` payload.
+
+    Expands the compact wire format back into the exact public
+    `oasis.rust-reth-joint-block.v1` dictionary shape while strictly enforcing
+    exact keys, fail-closed isolation flags, exact types, canonical base-10 integer strings,
+    metadata consistency, and cryptographic `decision_sha256` seals on every decision.
+    """
+    _type = type
+    _len = len
+    _str = str
+    _list = list
+    _dict = dict
+    _int = int
+
+    if _type(raw) is not _dict and not isinstance(raw, Mapping):
+        raise FastpathCallError("reth_joint_block compact FFI response must be a JSON object")
+    if _len(raw) != 10 or not _RETH_JOINT_BLOCK_COMPACT_ROOT_KEYS.issuperset(raw):
+        _require_joint_block_exact_keys(raw, _RETH_JOINT_BLOCK_COMPACT_ROOT_KEYS, "root")
+    if (
+        raw["execution_eligible"] is not False
+        or raw["release_permitted"] is not False
+        or raw["promotion_evaluated"] is not False
+        or raw["counts_toward_direct_5bps_gate"] is not False
+    ):
+        _require_joint_block_isolation_flags(raw, "root")
+    if raw["schema"] != _RETH_JOINT_BLOCK_COMPACT_SCHEMA:
+        raise FastpathCallError(
+            f"reth_joint_block compact FFI response schema must be "
+            f"{_RETH_JOINT_BLOCK_COMPACT_SCHEMA!r}, got {raw['schema']!r}"
+        )
+
+    meta = raw["meta"]
+    if _type(meta) is not _list or _len(meta) != 10:
+        raise FastpathCallError("reth_joint_block compact root.meta must be a 10-element list")
+    (
+        bn,
+        bh,
+        epoch_id,
+        probe_s,
+        rate_s,
+        bf_s,
+        inv_s,
+        refill_bps,
+        minp_s,
+        max_bps,
+    ) = meta
+    if (
+        _type(bn) is not _int
+        or bn < 0
+        or _type(bh) is not _str
+        or not bh
+        or _type(epoch_id) is not _str
+        or not epoch_id
+        or _type(refill_bps) is not _int
+        or refill_bps < 0
+        or refill_bps > 10_000
+        or _type(max_bps) is not _int
+        or max_bps < 0
+        or max_bps > 10_000
+    ):
+        raise FastpathCallError("reth_joint_block compact root.meta scalar check failed")
+
+    probe_wei = _parse_canonical_dec_str(probe_s, "meta.probe_size_reth_wei", non_negative=True)
+    rate_wad = _parse_canonical_dec_str(rate_s, "meta.exchange_rate_wad", non_negative=True)
+    bf_wei = _parse_canonical_dec_str(bf_s, "meta.base_fee_wei", non_negative=True)
+    inv_wei = _parse_canonical_dec_str(inv_s, "meta.inventory_reth_wei", non_negative=True)
+    minp_wei = _parse_canonical_dec_str(minp_s, "meta.min_net_profit_wei", non_negative=True)
+    if probe_wei <= 0 or rate_wad <= 0:
+        raise FastpathCallError(
+            "reth_joint_block compact probe_size_reth_wei and exchange_rate_wad must be >= 1"
+        )
+
+    raw_direct = raw["direct_quotes"]
+    if _type(raw_direct) is not _list:
+        raise FastpathCallError("reth_joint_block compact direct_quotes must be a list")
+    direct_quotes: list[dict[str, Any]] = []
+    for idx, row in enumerate(raw_direct):
+        prefix = f"direct_quotes[{idx}]"
+        if _type(row) is not _list or _len(row) != 10:
+            raise FastpathCallError(f"reth_joint_block compact {prefix} must be a 10-element list")
+        (
+            pid,
+            ven,
+            eth_in_s,
+            status,
+            exec_ok,
+            crosses,
+            eff_s,
+            spread_bps,
+            max_s,
+            sqrt_s,
+        ) = row
+        eth_in_wei = (
+            None
+            if eth_in_s is None
+            else _parse_canonical_dec_str(eth_in_s, f"{prefix}.eth_in_wei", non_negative=True)
+        )
+        eff_wad = (
+            None
+            if eff_s is None
+            else _parse_canonical_dec_str(eff_s, f"{prefix}.effective_cost_wad", non_negative=True)
+        )
+        max_in_tick = (
+            None
+            if max_s is None
+            else _parse_canonical_dec_str(
+                max_s, f"{prefix}.max_in_tick_reth_wei", non_negative=True
+            )
+        )
+        sqrt_next = (
+            None
+            if sqrt_s is None
+            else _parse_canonical_dec_str(sqrt_s, f"{prefix}.sqrt_price_next", non_negative=True)
+        )
+        direct_quotes.append(
+            _validate_joint_block_direct_quote_fields(
+                pool_id=pid,
+                venue=ven,
+                reth_out_wei=probe_wei,
+                eth_in_wei=eth_in_wei,
+                status=status,
+                exec_ok=exec_ok,
+                crosses=crosses,
+                effective_cost_wad=eff_wad,
+                spread_bps=spread_bps,
+                max_in_tick_reth_wei=max_in_tick,
+                sqrt_price_next=sqrt_next,
+                prefix=prefix,
+            )
+        )
+
+    raw_wst = raw["wsteth_two_hop"]
+    if _type(raw_wst) is not _dict and not isinstance(raw_wst, Mapping):
+        raise FastpathCallError("reth_joint_block compact wsteth_two_hop must be a JSON object")
+    wsteth_two_hop = _decode_wsteth_two_hop_compact(raw_wst)
+
+    raw_arb = raw["arbiter"]
+    if _type(raw_arb) is not _dict and not isinstance(raw_arb, Mapping):
+        raise FastpathCallError("reth_joint_block compact arbiter must be a JSON object")
+    arbiter_decoded, candidates = _decode_reth_arbiter_compact_with_candidates(raw_arb)
+    decision = arbiter_decoded["decision"]
+    stress_regimes = arbiter_decoded["stress_decisions"]
+    family_crossovers = arbiter_decoded["family_crossovers"]
+
+    # Since all compact arbiter decisions share raw_arb["meta"], verify metadata consistency ONCE.
+    arb_meta = raw_arb["meta"]
+    if (
+        arb_meta[0] != bn
+        or arb_meta[1] != bh
+        or arb_meta[2] != epoch_id
+        or decision["reth_burn_wei"] != probe_wei
+        or decision["exchange_rate_wad"] != rate_wad
+        or decision["base_fee_wei"] != bf_wei
+        or decision["inventory_reth_wei"] != inv_wei
+        or decision["min_net_profit_wei"] != minp_wei
+        or arb_meta[7] != max_bps
+    ):
+        raise FastpathCallError(
+            "reth_joint_block FFI response decision metadata disagrees with root context"
+        )
+
+    encode = _CANONICAL_JSON_ENCODER.encode
+    cand_frags: list[tuple[str, str, str, str, str, str]] = []
+    for raw_c, dec_c in zip(raw_arb["candidates"], candidates, strict=True):
+        pids_list = dec_c["pool_ids"]
+        pids_j = (
+            "[]" if not pids_list else f"[{','.join(_fast_json_str(p, encode) for p in pids_list)}]"
+        )
+        rid_j = _fast_json_str(dec_c["route_id"], encode)
+        ven_j = _fast_json_str(dec_c["venue"], encode)
+        rfam = dec_c["route_family"]
+        ptier = dec_c["path_tier"]
+        eff_rgas = dec_c["effective_revert_gas_used"]
+        cand_j = (
+            f'{{"bribe_wei":{raw_c["bribe_wei"]},'
+            f'"effective_revert_gas_used":{eff_rgas},'
+            f'"eth_in_wei":{raw_c["eth_in_wei"]},'
+            f'"extra_cost_wei":{raw_c["extra_cost_wei"]},'
+            f'"gas_used":{dec_c["gas_used"]},'
+            f'"opportunity_cost_wei":{raw_c["opportunity_cost_wei"]},'
+            f'"path_tier":"{ptier}",'
+            f'"pool_ids":{pids_j},'
+            f'"requires_inventory_reth_wei":{raw_c["requires_inventory_reth_wei"]},'
+            f'"reth_burn_wei":{raw_c["reth_burn_wei"]},'
+            f'"revert_gas_used":{dec_c["revert_gas_used"]},'
+            f'"revert_prob_bps":{dec_c["revert_prob_bps"]},'
+            f'"route_family":"{rfam}",'
+            f'"route_id":{rid_j},'
+            f'"venue":{ven_j},'
+            f'"win_prob_bps":{dec_c["win_prob_bps"]}}}'
+        )
+        cand_frags.append(
+            (
+                f',"candidate":{cand_j},"effective_revert_gas_used":{eff_rgas},"eligible":',
+                f',"path_tier":"{ptier}","policy_max_bribe_wei":',
+                f',"pool_ids":{pids_j},"raw_max_bid_capacity_wei":',
+                f',"route_family":"{rfam}","route_id":{rid_j},"venue":{ven_j}}}',
+                f'"{rfam}"',
+                rid_j,
+            )
+        )
+
+    eth_red_s: str = arb_meta[8]
+    meta_prefix = (
+        f'"block_hash":{_fast_json_str(bh, encode)},'
+        f'"block_number":{bn},'
+        f'"collateral_epoch_id":{_fast_json_str(epoch_id, encode)},'
+        f'"counts_toward_direct_5bps_gate":false,'
+        f'"eth_redeemed_wei":{eth_red_s},'
+        f'"exchange_rate_wad":{rate_s},'
+        f'"execution_eligible":false,'
+    )
+    meta_mid = (
+        f'"inventory_reth_wei":{inv_s},'
+        f'"max_bribe_share_bps":{max_bps},'
+        f'"min_net_profit_wei":{minp_s},'
+        f'"promotion_evaluated":false,'
+    )
+    meta_tail = f'"release_permitted":false,"reth_burn_wei":{probe_s},'
+
+    _verify_compact_arbiter_decisions_seals_fast(
+        [raw_arb["decision"], *raw_arb["stress_decisions"]],
+        cand_frags=cand_frags,
+        meta_prefix=meta_prefix,
+        meta_mid=meta_mid,
+        meta_tail=meta_tail,
+        eth_red_frag=f',"eth_redeemed_wei":{eth_red_s},"ev_exact":',
+    )
+
+    raw_adj = raw["lifecycle_adjusted_pool_ids"]
+    if _type(raw_adj) is not _list:
+        raise FastpathCallError(
+            "reth_joint_block compact lifecycle_adjusted_pool_ids must be a list"
+        )
+    adjusted_ids: list[str] = []
+    for idx, pid in enumerate(raw_adj):
+        if _type(pid) is not _str or not pid:
+            raise FastpathCallError(
+                f"reth_joint_block compact lifecycle_adjusted_pool_ids[{idx}] must be str"
+            )
+        adjusted_ids.append(pid)
+
+    return {
+        "schema": _RETH_JOINT_BLOCK_SCHEMA,
+        "block_number": bn,
+        "block_hash": bh,
+        "collateral_epoch_id": epoch_id,
+        "probe_size_reth_wei": probe_wei,
+        "exchange_rate_wad": rate_wad,
+        "base_fee_wei": bf_wei,
+        "inventory_reth_wei": inv_wei,
+        "inventory_refill_cost_bps": refill_bps,
+        "min_net_profit_wei": minp_wei,
+        "max_bribe_share_bps": max_bps,
+        "direct_quotes": direct_quotes,
+        "wsteth_two_hop": wsteth_two_hop,
+        "candidates": candidates,
+        "decision": decision,
+        "stress_regimes": stress_regimes,
+        "family_crossovers": family_crossovers,
+        "lifecycle_adjusted_pool_ids": adjusted_ids,
         "execution_eligible": False,
         "release_permitted": False,
         "promotion_evaluated": False,
@@ -4983,6 +6004,11 @@ class FastpathBridge:
             calibrate_opportunity_lifecycle_fn.argtypes = [ctypes.c_char_p]
             calibrate_opportunity_lifecycle_fn.restype = ctypes.c_void_p
 
+        eval_reth_joint_block_fn = getattr(cdll, "oasis_evaluate_reth_joint_block_json", None)
+        if eval_reth_joint_block_fn is not None:
+            eval_reth_joint_block_fn.argtypes = [ctypes.c_char_p]
+            eval_reth_joint_block_fn.restype = ctypes.c_void_p
+
         self._cdll = cdll
         self._eval_fn = eval_fn
         self._free_fn = free_fn
@@ -4995,6 +6021,7 @@ class FastpathBridge:
         self._eval_wsteth_two_hop_fn = eval_wsteth_two_hop_fn
         self._arbitrate_reth_burn_fn = arbitrate_reth_burn_fn
         self._calibrate_opportunity_lifecycle_fn = calibrate_opportunity_lifecycle_fn
+        self._eval_reth_joint_block_fn = eval_reth_joint_block_fn
         self._v4_bitmap_steps_confirmed = False
         self._legacy_bitmap_steps_confirmed = False
 
@@ -5599,3 +6626,64 @@ class FastpathBridge:
         if validated is not None:
             return validated
         return _decode_opportunity_lifecycle_result(result)
+
+    def evaluate_reth_joint_block(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Evaluate direct CL depth pools + 19-size wstETH 2-hop ladder + route arbitration,
+        stress sweep, and pairwise crossovers in ONE unified Rust C-ABI call."""
+        symbol = "oasis_evaluate_reth_joint_block_json"
+        if self._eval_reth_joint_block_fn is None:
+            raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
+        if type(request) is not dict and not isinstance(request, Mapping):
+            raise TypeError("request must be a mapping")
+        if "compact_wire" in request:
+            raise FastpathCallError("unknown field `compact_wire` in reth_joint_block request")
+        raw_wsteth = request.get("wsteth_two_hop")
+        if isinstance(raw_wsteth, Mapping) and "compact_wire" in raw_wsteth:
+            raise FastpathCallError(
+                "unknown field `compact_wire` in reth_joint_block.wsteth_two_hop request"
+            )
+
+        sanitized = _sanitize_reth_joint_block_value(request, "request")
+        if type(sanitized) is not dict:
+            raise TypeError("request must be a mapping")
+        wire_payload = dict(sanitized)
+        wire_payload["compact_wire"] = True
+        try:
+            encoded = pydantic_core.to_json(wire_payload)
+        except (TypeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid rETH joint-block FFI request payload: {exc}") from exc
+
+        if b"\x00" in encoded or b"\\u0000" in encoded:
+            raise FastpathCallError(f"{symbol} request payload contains interior NUL byte")
+
+        ptr: int | None = self._eval_reth_joint_block_fn(encoded)
+        if not ptr:
+            raise FastpathCallError(f"{symbol} returned null pointer")
+
+        try:
+            raw_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+        finally:
+            self._free_fn(ptr)
+
+        if raw_bytes is None:
+            raise FastpathCallError(f"{symbol} returned empty C string")
+
+        try:
+            decoded: object = pydantic_core.from_json(
+                raw_bytes, allow_inf_nan=False, cache_strings="all"
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid JSON from {symbol}: {exc}") from exc
+
+        if type(decoded) is not dict:
+            raise FastpathCallError(f"{symbol} response must be a JSON object")
+        if decoded.get("ok") is not True:
+            raise FastpathCallError(str(decoded.get("error", f"unknown {symbol} error")))
+
+        result = decoded.get("result")
+        if type(result) is not dict:
+            raise FastpathCallError(f"{symbol} response result must be a JSON object")
+
+        if result.get("schema") == _RETH_JOINT_BLOCK_COMPACT_SCHEMA:
+            return _decode_reth_joint_block_compact(result)
+        return _decode_reth_joint_block_result(result)
