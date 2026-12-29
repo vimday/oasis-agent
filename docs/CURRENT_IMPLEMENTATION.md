@@ -1,6 +1,6 @@
 # 当前实现与验证边界
 
-更新于 2026-12-28。这里记录已实现能力、已验证结果和待解决问题。发布资格以具体代码、
+更新于 2026-12-29。这里记录已实现能力、已验证结果和待解决问题。发布资格以具体代码、
 配置、当前证据和授权为准。历史验收记录适用于其原始范围。
 
 ## 当前工作
@@ -84,6 +84,11 @@
 
 ## 证据导航
 
+- 12 月 29 日，[Wave 28 · Rust `wstETH` 两跳热路径、PBS 对抗演练与主网自然成交实测](verification/WAVE28_RUST_WSTETH_PBS_DRILL_AND_NATURAL_FORWARD_20261229.md)。
+  在 Wave 27 绿线（`f891657`）基础上落地三项提交（`991b747`、`1eb6209`、`cd05d1d`，分支 `wave28/rust-wsteth-pbs-drill-and-natural-forward`，CI `52432593273` **4/4 全绿**，9,153 项 Python / 138 个子测试 / 227 项合约 / 88 项 Rust 全通过，Bandit 224,425 行 0 发现，Slither `--fail-pedantic` 0 告警）：
+  （1）新增 Rust 受检 `U256`/`U512` `ETH -> wstETH -> rETH` 跨 tick 两跳报价内核（[wsteth_two_hop.rs](../crates/oasis-core/src/wsteth_two_hop.rs)、[ffi.rs](../crates/oasis-core/src/ffi.rs)、[bridge.py](../src/oasis_agent/fastpath/bridge.py)），主网块 `26,725,708` 19 档阶梯与 Python **0 wei 一致**，单次 FFI 延迟 Mac `p50 = 1.488 ms`、Aleph i7-13700 **`p50 = 1.144 ms / p95 = 1.226 ms`**；
+  （2）新增第 7 种 PBS 执行器模式 `--executor atomic_wsteth_two_hop`（[pbs_bundle.py](../src/oasis_agent/fastpath/pbs_bundle.py)、[run_pbs_bundle_fork_drill.py](../scripts/run_pbs_bundle_fork_drill.py)），在 Aleph Docker Osaka Anvil 真实主网块 `26,732,973` 通过全部 **5/5 对抗演练场景**（`272,340 gas`，较 70 轮主网中位 `419,655` 降 `-35.1%`，`wstETH` 三方 0-wei 守恒，全资产 0-wei 残差，`raw_signed_tx_redacted: true`）；
+  （3）新增 `--capture-natural-v4-swaps` 与机会雷达 SHA-256 核验接入（[run_opportunity_radar.py](../scripts/run_opportunity_radar.py)，`radar_report_sha256 = 6d1e081a…`）；Aleph 120 块父块预测实测（`26,732,784..26,732,903`）提前 `>= 8,322 ms` 捕获 2/2 笔 Minipool 触发销毁（分别对应精确 `99.90%` 安全折减与 `0.00105 bps` 精度，vs 静态档 `27.6%` 误差），60 块自然 Swap 捕获完成 `59/59` 及时发布，7 天只读战役（`PID 17609`）推进至 `70` 轮 / `42,351` 块 / `5.91 天` / `834` 唯一收据（`90` 直连 + `66` 两跳）。所有通道保持 `execution_eligible: false`、`release_permitted: false` 及原直连 5 bps 门禁隔离不变。
 - 12 月 28 日，[Wave 27 · 父块 EIP-4895 Minipool 数量预测与两跳同步前向](verification/WAVE27_MINIPOOL_PARENT_ORACLE_AND_WSTETH_FORWARD_20261228.md)。
   在 Wave 26 绿线（`a973bfc`）基础上落地三项提交（`19bd47c`、`499a102`、`5d1014e`，分支 `wave27/reth-minipool-oracle-and-wsteth-forward`，CI `52206376273` **4/4 全绿**，9,129 项 Python / 227 项合约 / 82 项 Rust 全通过）：
   （1）定位 Wave 24 51 笔真实销毁中 331/333（99.4%）存款源自父块 `H` `withdrawals[]`，新增 [reth_minipool_oracle.py](../src/oasis_agent/fastpath/reth_minipool_oracle.py) 与离线回测 [backtest_reth_minipool_oracle.py](../scripts/backtest_reth_minipool_oracle.py)，将父块 0-wei 预测命中率由静态档 0/51 提升至 **37/51（72.54%，含 Ekubo 直接买单 `0xaef55f5c` 0 wei 命中）**；（2）以零额外 RPC `--capture-parent-minipool-quotes` 接入直接池采集与离线回放（保持静态 5 bps 门禁与 Wave 26 发布上界不变）；（3）新增独立 `ETH -> wstETH -> rETH` 两跳同步前向采集与三腿原字节回放通道（[run_reth_wsteth_forward_shadow.py](../scripts/run_reth_wsteth_forward_shadow.py)、[replay_reth_wsteth_forward.py](../scripts/replay_reth_wsteth_forward.py)，`271,555 gas` 竞争边际模型，`counts_toward_direct_5bps_gate: false`）。独立双源（`publicnode` + `drpc`）确认 `26,723,052` 规范哈希为 `0x217784e5…`；Aleph 80 连续块实盘前向（55 块两跳 + 25 块跨 tick 预测）实现 78/78 及时发布与 `strictly_causal_onchain_verified = true`（处于提款静默段，0 笔成交，原 5 bps 门禁继续维持证据不足）；7 天只读战役刷新至 58 轮 / 35,187 块 / 658 唯一收据（首次覆盖全三座直连池 + 51 笔验证两跳）。
