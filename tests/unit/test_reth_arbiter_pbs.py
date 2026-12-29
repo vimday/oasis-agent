@@ -17,8 +17,18 @@ from eth_account import Account
 from web3 import Web3
 from web3.types import RPCEndpoint
 
+from oasis_agent import commands
 from oasis_agent.fastpath.bridge import FastpathBridge, FastpathUnavailableError
 from oasis_agent.fastpath.ekubo_math import EKUBO_ETH_RETH_POOL_ID, EKUBO_ETH_RETH_VENUE
+from oasis_agent.fastpath.opportunity_lifecycle import (
+    DEFAULT_REVERT_SHARE_OF_MISS_BPS,
+    LIFECYCLE_MODEL_SCHEMA,
+    OpportunityLifecycleModel,
+    PoolBlockObservation,
+    apply_lifecycle_to_candidate,
+    calibrate_pool_lifecycle,
+    verify_lifecycle_model_seal,
+)
 from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_PBS_BUILDER_CATALOG,
     PbsBundleEnvelope,
@@ -26,10 +36,15 @@ from oasis_agent.fastpath.pbs_bundle import (
 )
 from oasis_agent.fastpath.reth_arbiter_pbs import (
     COMPETING_BLOCK_SCHEMA,
+    DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
+    DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
+    LIFECYCLE_REPORT_SCHEMA,
     RUST_ARBITER_ENGINE_SCHEMA,
     SELECTION_SCHEMA,
     SUBMISSION_LOCKED_REASON,
     DualEngineArbitrationMismatchError,
+    apply_lifecycle_model_to_candidates,
+    load_and_verify_lifecycle_model_json,
     map_route_to_pbs_executor_mode,
     select_and_lock_pbs_route,
     verify_competing_route_blocked,
@@ -61,6 +76,7 @@ from scripts.run_reth_dynamic_pbs_drill import (
     init_rust_arbiter_bridge,
     resolve_regime_base_fees,
     run_dynamic_pbs_drill_on_w3,
+    run_reth_dynamic_pbs_drill,
     validate_dynamic_drill_params,
 )
 
@@ -1633,6 +1649,908 @@ def test_run_dynamic_pbs_drill_on_w3_offline_local_osaka_anvil_e2e_with_rust_arb
                 rust_arbiter_verify=True,
                 rust_bridge=bad_bridge,
             )
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def _build_sample_lifecycle_model() -> OpportunityLifecycleModel:
+    """Build a deterministic sealed lifecycle model with realistic fast vs slow decay.
+
+    - ``EKUBO_ETH_RETH_POOL_ID`` (fast tier): 41 contiguous blocks where blocks 0..39 have
+      positive net spread and block 40 drops -> lag-1 net survival is ``39/40 = 9750 bps``
+      (non-trivial ``win_prob_bps=9750``, ``revert_prob_bps=62`` at 2500 bps miss revert share).
+    - ``UNIV4_WSTETH_RETH_POOL_ID`` (slow tier): 41 contiguous blocks where every 5th block
+      (``idx % 5 == 4``) drops -> lag-2 net survival is ``24/32 = 7500 bps``
+      (``win_prob_bps=7500``, ``revert_prob_bps=625``).
+    """
+    observations: list[PoolBlockObservation] = []
+    start_block = 26_715_100
+    for idx in range(41):
+        blk = start_block + idx
+        direct_positive = idx < 40
+        observations.append(
+            PoolBlockObservation(
+                block_number=blk,
+                pool_id=EKUBO_ETH_RETH_POOL_ID,
+                venue=EKUBO_ETH_RETH_VENUE,
+                route_family="direct_single",
+                price_wad=1_160_200_000_000_000_000 + (idx % 2) * 10**12,
+                liquidity=10**22,
+                gross_spread_wei=1_780_000_000_000_000 if direct_positive else -(10**14),
+                net_before_bribe_wei=1_760_000_000_000_000 if direct_positive else -2 * 10**14,
+            )
+        )
+        twohop_positive = (idx % 5) != 4
+        observations.append(
+            PoolBlockObservation(
+                block_number=blk,
+                pool_id=UNIV4_WSTETH_RETH_POOL_ID,
+                venue="wsteth_two_hop:0xf24af07c",
+                route_family="wsteth_two_hop",
+                price_wad=1_160_110_000_000_000_000 + (idx % 3) * 10**12,
+                liquidity=5 * 10**21,
+                gross_spread_wei=1_789_000_000_000_000 if twohop_positive else -(10**14),
+                net_before_bribe_wei=1_761_000_000_000_000 if twohop_positive else -2 * 10**14,
+            )
+        )
+    model = calibrate_pool_lifecycle(observations, lags=(1, 2, 3, 5), min_samples=10)
+    assert verify_lifecycle_model_seal(model.to_dict()) is True
+    assert model.pools[EKUBO_ETH_RETH_POOL_ID].lag_metrics[1].survival_net_rate_bps == 9_750
+    assert model.pools[UNIV4_WSTETH_RETH_POOL_ID].lag_metrics[2].survival_net_rate_bps == 7_500
+    return model
+
+
+def _wrap_as_sealed_lifecycle_report(model_dict: Mapping[str, Any]) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "schema": LIFECYCLE_REPORT_SCHEMA,
+        "chain_id": 1,
+        "requests_used": 0,
+        "merged_blocks_count": 41,
+        "lifecycle_model": dict(model_dict),
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    return {**body, "report_sha256": sha256_hex(canonical_json(body))}
+
+
+def test_apply_lifecycle_model_to_candidates_and_real_rust_dual_engine_consensus() -> None:
+    """Lifecycle calibration helper + real liboasis_core.dylib dual-engine Rust consensus."""
+    model = _build_sample_lifecycle_model()
+    model_dict = model.to_dict()
+    report_dict = _wrap_as_sealed_lifecycle_report(model_dict)
+    direct, twohop, inventory = _sample_three_candidates()
+    raw_candidates = (direct, twohop, inventory)
+
+    # Identical calibration across OpportunityLifecycleModel, raw model dict, and report wrapper.
+    cal_from_obj, meta_obj = apply_lifecycle_model_to_candidates(
+        raw_candidates,
+        model,
+        fast_lag_blocks=1,
+        slow_lag_blocks=2,
+        revert_share_of_miss_bps=2_500,
+    )
+    cal_from_dict, meta_dict = apply_lifecycle_model_to_candidates(
+        raw_candidates,
+        model_dict,
+        fast_lag_blocks=1,
+        slow_lag_blocks=2,
+        revert_share_of_miss_bps=2_500,
+    )
+    cal_from_report, meta_report = apply_lifecycle_model_to_candidates(
+        raw_candidates,
+        report_dict,
+        fast_lag_blocks=1,
+        slow_lag_blocks=2,
+        revert_share_of_miss_bps=2_500,
+    )
+    assert cal_from_obj == cal_from_dict == cal_from_report
+    assert meta_obj == meta_dict == meta_report
+    _assert_no_floats(meta_obj)
+
+    cal_direct, cal_twohop, cal_inventory = cal_from_obj
+    expected_direct = apply_lifecycle_to_candidate(
+        direct,
+        model.pools[EKUBO_ETH_RETH_POOL_ID],
+        expected_inclusion_lag_blocks=1,
+        revert_share_of_miss_bps=2_500,
+    )
+    expected_twohop = apply_lifecycle_to_candidate(
+        twohop,
+        model.pools[UNIV4_WSTETH_RETH_POOL_ID],
+        expected_inclusion_lag_blocks=2,
+        revert_share_of_miss_bps=2_500,
+    )
+    assert cal_direct == expected_direct
+    assert cal_direct.win_prob_bps == 9_750
+    assert cal_direct.revert_prob_bps == 62
+    assert cal_twohop == expected_twohop
+    assert cal_twohop.win_prob_bps == 7_500
+    assert cal_twohop.revert_prob_bps == 625
+    # Uncalibrated light_inventory is cleanly preserved unadjusted and tracked explicitly.
+    assert cal_inventory == inventory
+    assert cal_inventory.win_prob_bps == 10_000
+    assert cal_inventory.revert_prob_bps == 0
+    assert meta_obj["model_sha256"] == model.model_sha256
+    assert meta_obj["calibrated_route_ids"] == [direct.route_id, twohop.route_id]
+    assert meta_obj["uncalibrated_route_ids"] == ["light_inventory"]
+    assert meta_obj["shadow_only"] is True
+    assert meta_obj["execution_eligible"] is False
+    assert meta_obj["release_permitted"] is False
+    assert meta_obj["promotion_evaluated"] is False
+    assert meta_obj["counts_toward_direct_5bps_gate"] is False
+
+    # Fail-closed validation on tampered/invalid model payloads and parameters.
+    with pytest.raises(ValueError, match="seal verification failed"):
+        apply_lifecycle_model_to_candidates(
+            raw_candidates,
+            {**model_dict, "model_sha256": _flip_last_hex_bit(model.model_sha256)},
+        )
+    with pytest.raises(ValueError, match="missing slow_lag_blocks=7"):
+        apply_lifecycle_model_to_candidates(raw_candidates, model_dict, slow_lag_blocks=7)
+    with pytest.raises(ValueError, match="duplicate route_id"):
+        apply_lifecycle_model_to_candidates((direct, direct), model_dict)
+    with pytest.raises(TypeError, match="revert_share_of_miss_bps"):
+        apply_lifecycle_model_to_candidates(
+            raw_candidates,
+            model_dict,
+            revert_share_of_miss_bps=True,
+        )
+
+    # Real compiled liboasis_core.dylib dual-engine consensus on lifecycle-calibrated candidates!
+    bridge = _resolve_compiled_rust_bridge()
+    if bridge is None:
+        pytest.skip("compiled liboasis_core with oasis_arbitrate_reth_burn_json not available")
+
+    policy = PbsBundlePolicy()
+    # Low base fee: raw chooses wsteth_two_hop, calibrated flips to direct_single!
+    low_fee = 10_000_000
+    raw_low_dec = arbitrate_reth_burn_routes(
+        block_number=_BLOCK_NUMBER,
+        block_hash=_SYNTHETIC_BLOCK_HASH,
+        collateral_epoch_id="epoch:lc:raw:low",
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        exchange_rate_wad=_EXCHANGE_RATE_WAD,
+        base_fee_wei=low_fee,
+        candidates=raw_candidates,
+        inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+    )
+    assert raw_low_dec.selected is not None
+    assert raw_low_dec.selected.candidate.route_family == "wsteth_two_hop"
+
+    for epoch_id, base_fee, expected_family, expected_mode, raw_tx in (
+        ("epoch:lc:low", 10_000_000, "direct_single", "atomic_ekubo", _SYNTHETIC_TX_1),
+        ("epoch:lc:normal", 100_000_000, "direct_single", "atomic_ekubo", _SYNTHETIC_TX_2),
+        ("epoch:lc:high", 2_000_000_000, "light_inventory", "inventory", _SYNTHETIC_TX_3),
+    ):
+        cal_dec = arbitrate_reth_burn_routes(
+            block_number=_BLOCK_NUMBER,
+            block_hash=_SYNTHETIC_BLOCK_HASH,
+            collateral_epoch_id=epoch_id,
+            reth_burn_wei=_PROBE_SIZE_WEI,
+            exchange_rate_wad=_EXCHANGE_RATE_WAD,
+            base_fee_wei=base_fee,
+            candidates=cal_from_obj,
+            inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+            min_net_profit_wei=1,
+            max_bribe_share_bps=policy.max_bribe_share_of_gross_bps,
+        )
+        assert cal_dec.selected is not None
+        assert cal_dec.selected.candidate.route_family == expected_family
+        if expected_family == "direct_single":
+            assert cal_dec.selected.candidate.win_prob_bps == 9_750
+            assert cal_dec.selected.candidate.revert_prob_bps == 62
+
+        # Rust reth_arbiter.rs verifies the EXACT lifecycle-calibrated EV & decision_sha256!
+        consensus = verify_decision_with_rust_arbiter(
+            cal_dec,
+            cal_from_obj,
+            bridge,
+            inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+            min_net_profit_wei=1,
+            max_bribe_share_bps=policy.max_bribe_share_of_gross_bps,
+        )
+        assert consensus["verified"] is True
+        assert consensus["python_decision_sha256"] == cal_dec.decision_sha256
+        assert consensus["rust_decision_sha256"] == cal_dec.decision_sha256
+
+        sel = select_and_lock_pbs_route(
+            cal_dec,
+            AntiSelfBidLedger(),
+            policy,
+            _make_envelope_builder(raw_tx_hex=raw_tx, next_base_fee_wei=base_fee),
+            base_fee,
+            _TIMESTAMP_S,
+            executor_eth_before_wei=0 if expected_mode != "inventory" else None,
+            executor_reth_before_wei=0 if expected_mode != "inventory" else None,
+            rust_consensus_check=consensus,
+        )
+        assert sel.admitted is True
+        assert sel.ledger_locked is True
+        assert sel.executor_mode == expected_mode
+        assert verify_selection_seal(sel.to_dict()) is True
+        _assert_no_floats(sel.to_dict())
+
+    # Single-candidate isolated calibrated two-hop also hits 100% Python/Rust SHA-256 parity!
+    isolated_twohop_dec = arbitrate_reth_burn_routes(
+        block_number=_BLOCK_NUMBER,
+        block_hash=_SYNTHETIC_BLOCK_HASH,
+        collateral_epoch_id="epoch:lc:isolated_twohop",
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        exchange_rate_wad=_EXCHANGE_RATE_WAD,
+        base_fee_wei=low_fee,
+        candidates=(cal_twohop,),
+        inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+        min_net_profit_wei=1,
+        max_bribe_share_bps=policy.max_bribe_share_of_gross_bps,
+    )
+    assert isolated_twohop_dec.selected is not None
+    assert isolated_twohop_dec.selected.candidate.win_prob_bps == 7_500
+    assert isolated_twohop_dec.selected.candidate.revert_prob_bps == 625
+    iso_consensus = verify_decision_with_rust_arbiter(
+        isolated_twohop_dec,
+        (cal_twohop,),
+        bridge,
+        inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+        min_net_profit_wei=1,
+        max_bribe_share_bps=policy.max_bribe_share_of_gross_bps,
+    )
+    assert iso_consensus["verified"] is True
+    assert iso_consensus["rust_decision_sha256"] == isolated_twohop_dec.decision_sha256
+
+
+def test_lifecycle_model_json_and_cli_flags_fail_closed_before_anvil_startup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Tampered/missing/symlinked/unauthorized --lifecycle-model-json fails before Anvil starts."""
+    parser = build_arg_parser()
+    args_default = parser.parse_args(["--out", str(tmp_path / "out.json")])
+    assert args_default.lifecycle_model_json is None
+    assert args_default.fast_inclusion_lag_blocks == DEFAULT_FAST_INCLUSION_LAG_BLOCKS
+    assert args_default.slow_inclusion_lag_blocks == DEFAULT_SLOW_INCLUSION_LAG_BLOCKS
+    assert args_default.revert_share_of_miss_bps == DEFAULT_REVERT_SHARE_OF_MISS_BPS
+    assert args_default.verify_both_atomic_paths is False
+
+    model = _build_sample_lifecycle_model()
+    model_dict = model.to_dict()
+    report_dict = _wrap_as_sealed_lifecycle_report(model_dict)
+
+    model_path = tmp_path / "lifecycle_model.json"
+    model_path.write_bytes(canonical_json(model_dict))
+    report_path = tmp_path / "lifecycle_report.json"
+    report_path.write_bytes(canonical_json(report_dict))
+
+    args_custom = parser.parse_args(
+        [
+            "--lifecycle-model-json",
+            str(report_path),
+            "--fast-inclusion-lag-blocks",
+            "1",
+            "--slow-inclusion-lag-blocks",
+            "3",
+            "--revert-share-of-miss-bps",
+            "3000",
+            "--verify-both-atomic-paths",
+            "--out",
+            str(tmp_path / "out.json"),
+        ]
+    )
+    assert args_custom.lifecycle_model_json == report_path
+    assert args_custom.fast_inclusion_lag_blocks == 1
+    assert args_custom.slow_inclusion_lag_blocks == 3
+    assert args_custom.revert_share_of_miss_bps == 3000
+    assert args_custom.verify_both_atomic_paths is True
+
+    # Both sealed model JSON and sealed report JSON load and produce identical verified dicts.
+    loaded_model = load_and_verify_lifecycle_model_json(model_path)
+    loaded_report = load_and_verify_lifecycle_model_json(report_path)
+    assert loaded_model == loaded_report
+    assert loaded_model["schema"] == LIFECYCLE_MODEL_SCHEMA
+    assert loaded_model["model_sha256"] == model.model_sha256
+
+    # Guard: Anvil Child process must NEVER be launched for any invalid lifecycle input!
+    def _forbid_anvil(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Anvil must never be spawned when validation fails")
+
+    monkeypatch.setattr(commands, "Child", _forbid_anvil)
+
+    # 1. Missing file.
+    missing_path = tmp_path / "does_not_exist.json"
+    # 2. Direct symlinked file.
+    symlink_file = tmp_path / "symlink_model.json"
+    symlink_file.symlink_to(model_path)
+    # 3. File inside symlinked ancestor directory.
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    inner_model = real_dir / "model.json"
+    inner_model.write_bytes(canonical_json(model_dict))
+    symlink_dir = tmp_path / "sym_dir"
+    symlink_dir.symlink_to(real_dir)
+    via_symlink_dir = symlink_dir / "model.json"
+    # 4. Tampered model_sha256.
+    tampered_model_path = tmp_path / "tampered_model.json"
+    tampered_model_path.write_bytes(
+        canonical_json({**model_dict, "model_sha256": _flip_last_hex_bit(model.model_sha256)})
+    )
+    # 5. Tampered report_sha256.
+    tampered_report_path = tmp_path / "tampered_report.json"
+    tampered_report_path.write_bytes(
+        canonical_json(
+            {**report_dict, "report_sha256": _flip_last_hex_bit(report_dict["report_sha256"])}
+        )
+    )
+    # 6. Float injected into JSON.
+    float_path = tmp_path / "float_model.json"
+    float_path.write_text(
+        json.dumps({**model_dict, "min_samples": 10.5}),
+        encoding="utf-8",
+    )
+    # 7. Duplicate JSON keys.
+    dup_key_path = tmp_path / "dup_key.json"
+    dup_key_path.write_text('{"schema":"oasis.opportunity-lifecycle-model.v1","schema":"dup"}')
+    # 8. Unauthorized execution_eligible=True re-sealed in report.
+    unauth_body = {
+        k: v for k, v in report_dict.items() if k not in ("report_sha256", "execution_eligible")
+    }
+    unauth_body["execution_eligible"] = True
+    unauth_report_path = tmp_path / "unauth_report.json"
+    unauth_report_path.write_bytes(
+        canonical_json({**unauth_body, "report_sha256": sha256_hex(canonical_json(unauth_body))})
+    )
+    # 9. Wrong chain_id re-sealed in report.
+    bad_chain_body = {
+        k: v for k, v in report_dict.items() if k not in ("report_sha256", "chain_id")
+    }
+    bad_chain_body["chain_id"] = 8453
+    bad_chain_path = tmp_path / "bad_chain_report.json"
+    bad_chain_path.write_bytes(
+        canonical_json(
+            {**bad_chain_body, "report_sha256": sha256_hex(canonical_json(bad_chain_body))}
+        )
+    )
+    # 10. Unsupported schema.
+    bad_schema_path = tmp_path / "bad_schema.json"
+    bad_schema_path.write_bytes(canonical_json({"schema": "oasis.unknown.v1"}))
+
+    for bad_path in (
+        missing_path,
+        symlink_file,
+        via_symlink_dir,
+        tampered_model_path,
+        tampered_report_path,
+        float_path,
+        dup_key_path,
+        unauth_report_path,
+        bad_chain_path,
+        bad_schema_path,
+    ):
+        with pytest.raises(ValueError):
+            run_reth_dynamic_pbs_drill(
+                out_path=tmp_path / "should_not_exist.json",
+                lifecycle_model_json=bad_path,
+            )
+
+    # 11. Missing required lag fails closed before Anvil startup.
+    with pytest.raises(ValueError, match="missing slow_lag_blocks=9"):
+        run_reth_dynamic_pbs_drill(
+            out_path=tmp_path / "should_not_exist.json",
+            lifecycle_model_json=model_path,
+            slow_inclusion_lag_blocks=9,
+        )
+
+    # 12. Oversized file rejected via bounded read before Anvil startup.
+    monkeypatch.setattr("oasis_agent.fastpath.reth_arbiter_pbs.MAX_LIFECYCLE_MODEL_BYTES", 64)
+    with pytest.raises(ValueError, match="exceeds 64 bytes"):
+        run_reth_dynamic_pbs_drill(
+            out_path=tmp_path / "should_not_exist.json",
+            lifecycle_model_json=model_path,
+        )
+
+    # 13. Non-strict types on new flags rejected fail-closed.
+    with pytest.raises(TypeError, match="verify_both_atomic_paths"):
+        validate_dynamic_drill_params(
+            anvil_backend="local",
+            hardfork="osaka",
+            fork_url="https://eth.drpc.org",
+            fork_block=1,
+            fund_reth_collateral_wei=0,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_PROBE_SIZE_WEI,
+            inventory_refill_cost_bps=5,
+            low_base_fee_wei=10_000_000,
+            normal_base_fee_wei=100_000_000,
+            high_base_fee_wei=2_000_000_000,
+            auto_bracket_crossover=True,
+            verify_both_atomic_paths=1,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="revert_share_of_miss_bps"):
+        validate_dynamic_drill_params(
+            anvil_backend="local",
+            hardfork="osaka",
+            fork_url="https://eth.drpc.org",
+            fork_block=1,
+            fund_reth_collateral_wei=0,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_PROBE_SIZE_WEI,
+            inventory_refill_cost_bps=5,
+            low_base_fee_wei=10_000_000,
+            normal_base_fee_wei=100_000_000,
+            high_base_fee_wei=2_000_000_000,
+            auto_bracket_crossover=True,
+            revert_share_of_miss_bps=10_001,
+        )
+    assert not (tmp_path / "should_not_exist.json").exists()
+
+
+@pytest.mark.skipif(
+    not _has_local_anvil_and_dynamic_artifacts(),
+    reason="requires local `anvil` binary and compiled OasisAtomicRethBurnExecutor + mocks",
+)
+def test_run_dynamic_pbs_drill_on_w3_offline_osaka_anvil_lifecycle_rust_and_dual_atomic(
+    tmp_path: Path,
+) -> None:
+    """Offline Osaka Anvil E2E with --rust-arbiter-verify, --lifecycle-model-json, and
+    --verify-both-atomic-paths proving 4/4 consensus, dual atomic execution, and backward compat.
+    """
+    bridge = _resolve_compiled_rust_bridge()
+    if bridge is None:
+        pytest.skip("compiled liboasis_core with oasis_arbitrate_reth_burn_json not available")
+
+    model = _build_sample_lifecycle_model()
+    report_wrapper_path = tmp_path / "sealed_lifecycle_report.json"
+    report_wrapper_path.write_bytes(
+        canonical_json(_wrap_as_sealed_lifecycle_report(model.to_dict()))
+    )
+
+    artifacts_dir = _resolve_artifacts_dir()
+    proc, rpc_url = _start_offline_osaka_anvil()
+    try:
+        w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 5}))
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not w3.is_connected():
+            time.sleep(0.05)
+        assert w3.is_connected()
+
+        deployer = Account.create()
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [deployer.address, hex(500 * 10**18)]
+        )
+
+        reth_impl = _deploy_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketTokenRETH.json",
+            _EXCHANGE_RATE_WAD,
+        )
+        wsteth_impl = _deploy_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockWstETH.json",
+        )
+        reth_cs = Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS)
+        wsteth_cs = Web3.to_checksum_address(WSTETH_ADDRESS)
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setCode"),
+            [reth_cs, "0x" + bytes(w3.eth.get_code(reth_impl.address)).hex()],
+        )
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setCode"),
+            [wsteth_cs, "0x" + bytes(w3.eth.get_code(wsteth_impl.address)).hex()],
+        )
+        mock_reth = w3.eth.contract(address=reth_cs, abi=reth_impl.abi)
+        mock_wsteth = w3.eth.contract(address=wsteth_cs, abi=wsteth_impl.abi)
+        _send_call(w3, deployer, mock_reth.functions.setExchangeRateWad(_EXCHANGE_RATE_WAD))
+
+        mock_ekubo = _deploy_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockEkuboCore.json",
+            reth_cs,
+            1_160_200_000_000_000_000,
+        )
+        _send_call(
+            w3,
+            deployer,
+            mock_ekubo.functions.setTwoHopToken(wsteth_cs, 1_220_000_000_000_000_000),
+        )
+        v4_manager = _deploy_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "PoolManager.sol/PoolManager.json",
+            deployer.address,
+        )
+        v4_helper = _deploy_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/TestV4LiquidityHelper.json",
+            v4_manager.address,
+            reth_cs,
+        )
+        twohop_pool_key = (
+            wsteth_cs,
+            reth_cs,
+            100,
+            1,
+            "0x0000000000000000000000000000000000000000",
+        )
+        _send_call(
+            w3,
+            deployer,
+            v4_manager.functions.initialize(
+                twohop_pool_key,
+                81_251_299_587_635_446_393_474_000_000,
+            ),
+        )
+        _send_call(w3, deployer, mock_wsteth.functions.mint(v4_helper.address, 400 * 10**18))
+        _send_call(w3, deployer, mock_reth.functions.mint(v4_helper.address, 400 * 10**18))
+        _send_call(w3, deployer, mock_wsteth.functions.mint(mock_ekubo.address, 200 * 10**18))
+        _send_call(w3, deployer, mock_reth.functions.mint(mock_ekubo.address, 200 * 10**18))
+        _send_call(
+            w3,
+            deployer,
+            v4_helper.functions.addLiquidity(
+                twohop_pool_key,
+                (0, 1000, 5_000 * 10**18, b"\x00" * 32),
+            ),
+        )
+        w3.provider.make_request(RPCEndpoint("anvil_setBalance"), [reth_cs, hex(1)])
+
+        # ------------------------------------------------------------------
+        # Case 1: Full Wave 36 combined drill:
+        # --rust-arbiter-verify + --lifecycle-model-json + --verify-both-atomic-paths
+        # Lifecycle calibration flips regime_low_base_fee from wsteth_two_hop -> atomic_ekubo,
+        # so natural regimes execute ['atomic_ekubo', 'atomic_ekubo', 'inventory'] and the
+        # 4th isolated scenario executes atomic_wsteth_two_hop with 4/4 Rust consensus!
+        # ------------------------------------------------------------------
+        report_full = run_dynamic_pbs_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            hardfork="osaka",
+            artifacts_dir=artifacts_dir,
+            reth_address=reth_cs,
+            ekubo_core_address=mock_ekubo.address,
+            univ4_pool_manager_address=v4_manager.address,
+            wsteth_address=wsteth_cs,
+            fund_reth_collateral_wei=200_000_000_000_000_000,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=200_000_000_000_000_000,
+            inventory_refill_cost_bps=5,
+            low_base_fee_wei=10_000_000,
+            normal_base_fee_wei=100_000_000,
+            high_base_fee_wei=2_000_000_000,
+            auto_bracket_crossover=True,
+            rust_arbiter_verify=True,
+            rust_bridge=bridge,
+            lifecycle_model_json=report_wrapper_path,
+            fast_inclusion_lag_blocks=1,
+            slow_inclusion_lag_blocks=2,
+            revert_share_of_miss_bps=2_500,
+            verify_both_atomic_paths=True,
+        )
+
+        assert report_full["all_scenarios_passed"] is True
+        assert report_full["all_invariants_passed"] is True
+        assert report_full["self_bid_collisions_admitted"] == 0
+        assert report_full["self_bid_collisions_prevented"] == 5
+
+        summary_full = report_full["summary"]
+        assert summary_full["selected_executor_modes"] == [
+            "atomic_ekubo",
+            "atomic_ekubo",
+            "inventory",
+            "atomic_wsteth_two_hop",
+        ]
+        assert summary_full["dynamic_regime_switching_verified"] is True
+        assert summary_full["both_atomic_paths_executed_onchain"] is True
+        assert summary_full["both_atomic_paths_selected_naturally"] is False
+        assert summary_full["inventory_regime_validated"] is True
+        assert summary_full["all_competing_routes_blocked"] is True
+
+        # Lifecycle calibration summary verification.
+        lc_sum = summary_full["lifecycle_calibration"]
+        assert lc_sum["enabled"] is True
+        assert lc_sum["model_sha256"] == model.model_sha256
+        assert lc_sum["fast_lag_blocks"] == 1
+        assert lc_sum["slow_lag_blocks"] == 2
+        assert lc_sum["revert_share_of_miss_bps"] == 2_500
+        assert lc_sum["scenarios_calibrated"] == 4
+        assert lc_sum["raw_vs_calibrated_winner_flips"] == 1
+        assert lc_sum["uncalibrated_route_ids"] == ["light_inventory"]
+        assert lc_sum["shadow_only"] is True
+        assert lc_sum["execution_eligible"] is False
+        assert lc_sum["release_permitted"] is False
+        assert lc_sum["promotion_evaluated"] is False
+        assert lc_sum["counts_toward_direct_5bps_gate"] is False
+
+        # Dual-engine Rust consensus verified ALL 4 scenarios!
+        assert summary_full["rust_dual_engine_consensus_passed"] is True
+        rc_sum = summary_full["rust_dual_engine_consensus"]
+        assert rc_sum["enabled"] is True
+        assert rc_sum["scenarios_verified"] == 4
+        assert rc_sum["all_sha256_matched"] is True
+        assert type(rc_sum["median_rust_arbiter_us"]) is int
+
+        # Secondary atomic verification summary + per-path verified gas.
+        sec_ver = summary_full["secondary_atomic_verification"]
+        assert sec_ver["needed"] is True
+        assert sec_ver["already_covered_naturally"] is False
+        assert sec_ver["missing_natural_modes"] == ["atomic_wsteth_two_hop"]
+        assert sec_ver["executed_mode"] == "atomic_wsteth_two_hop"
+        assert sec_ver["scenario"] == "regime_explicit_secondary_atomic"
+        assert sec_ver["explicit_route_isolation"] is True
+        assert sec_ver["natural_regime_winner"] is False
+        assert sec_ver["live_quote_executable_positive_spread"] is True
+        assert sec_ver["passed"] is True
+
+        gas_map = summary_full["executed_atomic_gas_used"]
+        assert type(gas_map["atomic_ekubo"]) is int and gas_map["atomic_ekubo"] > 0
+        assert (
+            type(gas_map["atomic_wsteth_two_hop"]) is int and gas_map["atomic_wsteth_two_hop"] > 0
+        )
+
+        # Inspect 4th isolated scenario in detail.
+        sec_scen = report_full["scenarios"]["regime_explicit_secondary_atomic"]
+        assert sec_scen["passed"] is True
+        assert sec_scen["explicit_route_isolation"] is True
+        assert sec_scen["natural_regime_winner"] is False
+        assert sec_scen["collateral_epoch_id"].endswith(":regime_explicit_secondary_atomic")
+        assert sec_scen["pbs_selection"]["executor_mode"] == "atomic_wsteth_two_hop"
+        assert sec_scen["pbs_selection_seal_verified"] is True
+        assert verify_selection_seal(sec_scen["pbs_selection"]) is True
+        assert sec_scen["pbs_selection"]["rust_consensus"]["verified"] is True
+        assert (
+            sec_scen["pbs_selection"]["rust_consensus"]["rust_decision_sha256"]
+            == sec_scen["arbiter_decision"]["decision_sha256"]
+        )
+        assert sec_scen["arbiter_decision"]["selected"]["candidate"]["win_prob_bps"] == 7_500
+        assert sec_scen["arbiter_decision"]["selected"]["candidate"]["revert_prob_bps"] == 625
+        # Uses exact real live quote without fabrication!
+        assert (
+            sec_scen["arbiter_decision"]["selected"]["candidate"]["eth_in_wei"]
+            == report_full["live_quotes_and_crossovers"]["wsteth_two_hop_quote"]["eth_in_wei"]
+        )
+        assert sec_scen["execution"]["executed_on_fork"] is True
+        assert sec_scen["execution"]["status"] == 1
+        assert sec_scen["execution"]["zero_wei_residuals"] is True
+        assert sec_scen["execution"]["wsteth_conservation_verified"] is True
+        assert sec_scen["execution"]["single_burn_verified"] is True
+        assert sec_scen["competing_route_checks"][0]["reason"] == SUBMISSION_LOCKED_REASON
+        assert sec_scen["competing_route_checks"][0]["competing_executor_mode"] == "atomic_ekubo"
+
+        _assert_no_floats(report_full)
+        body_full = {k: v for k, v in report_full.items() if k != "report_sha256"}
+        assert report_full["report_sha256"] == sha256_hex(canonical_json(body_full))
+
+        # ------------------------------------------------------------------
+        # Case 2: Both atomic paths already executed naturally + --verify-both-atomic-paths:
+        # Records needed=False, already_covered_naturally=True and keeps 3 scenarios!
+        # ------------------------------------------------------------------
+        report_natural = run_dynamic_pbs_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            hardfork="osaka",
+            artifacts_dir=artifacts_dir,
+            reth_address=reth_cs,
+            ekubo_core_address=mock_ekubo.address,
+            univ4_pool_manager_address=v4_manager.address,
+            wsteth_address=wsteth_cs,
+            fund_reth_collateral_wei=200_000_000_000_000_000,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=200_000_000_000_000_000,
+            inventory_refill_cost_bps=5,
+            low_base_fee_wei=10_000_000,
+            normal_base_fee_wei=100_000_000,
+            high_base_fee_wei=2_000_000_000,
+            auto_bracket_crossover=True,
+            rust_arbiter_verify=True,
+            rust_bridge=bridge,
+            verify_both_atomic_paths=True,
+        )
+        assert report_natural["all_invariants_passed"] is True
+        assert list(report_natural["scenarios"].keys()) == [
+            "regime_low_base_fee",
+            "regime_normal_base_fee",
+            "regime_high_base_fee_inventory",
+        ]
+        sum_nat = report_natural["summary"]
+        assert "lifecycle_calibration" not in sum_nat
+        assert sum_nat["both_atomic_paths_selected_naturally"] is True
+        assert sum_nat["both_atomic_paths_executed_onchain"] is True
+        assert sum_nat["secondary_atomic_verification"] == {
+            "needed": False,
+            "already_covered_naturally": True,
+        }
+        assert type(sum_nat["executed_atomic_gas_used"]["atomic_ekubo"]) is int
+        assert type(sum_nat["executed_atomic_gas_used"]["atomic_wsteth_two_hop"]) is int
+        assert sum_nat["rust_dual_engine_consensus"]["scenarios_verified"] == 3
+        _assert_no_floats(report_natural)
+
+        # ------------------------------------------------------------------
+        # Case 3: Wave 33 mainnet block 26,735,502 dominance condition (Ekubo quote beats
+        # wstETH 2-hop even at 0.01 Gwei):
+        # 3a. Backward-compatible omission of both flags -> exact Wave 31/33 keys only.
+        # 3b. With --verify-both-atomic-paths -> runs 4th scenario for atomic_wsteth_two_hop.
+        # ------------------------------------------------------------------
+        _send_call(
+            w3,
+            deployer,
+            mock_ekubo.functions.setRethPriceWad(1_158_000_000_000_000_000),
+        )
+        report_compat = run_dynamic_pbs_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            hardfork="osaka",
+            artifacts_dir=artifacts_dir,
+            reth_address=reth_cs,
+            ekubo_core_address=mock_ekubo.address,
+            univ4_pool_manager_address=v4_manager.address,
+            wsteth_address=wsteth_cs,
+            fund_reth_collateral_wei=200_000_000_000_000_000,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=200_000_000_000_000_000,
+            inventory_refill_cost_bps=5,
+            low_base_fee_wei=10_000_000,
+            normal_base_fee_wei=100_000_000,
+            high_base_fee_wei=2_000_000_000,
+            auto_bracket_crossover=True,
+        )
+        assert report_compat["all_invariants_passed"] is True
+        sum_compat = report_compat["summary"]
+        assert sum_compat["selected_executor_modes"] == [
+            "atomic_ekubo",
+            "atomic_ekubo",
+            "inventory",
+        ]
+        assert sum_compat["both_atomic_paths_executed_onchain"] is False
+        assert "secondary_atomic_verification" not in sum_compat
+        assert "executed_atomic_gas_used" not in sum_compat
+        assert "both_atomic_paths_selected_naturally" not in sum_compat
+        assert "lifecycle_calibration" not in sum_compat
+        assert "rust_dual_engine_consensus" not in sum_compat
+
+        report_dual = run_dynamic_pbs_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            hardfork="osaka",
+            artifacts_dir=artifacts_dir,
+            reth_address=reth_cs,
+            ekubo_core_address=mock_ekubo.address,
+            univ4_pool_manager_address=v4_manager.address,
+            wsteth_address=wsteth_cs,
+            fund_reth_collateral_wei=200_000_000_000_000_000,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=200_000_000_000_000_000,
+            inventory_refill_cost_bps=5,
+            low_base_fee_wei=10_000_000,
+            normal_base_fee_wei=100_000_000,
+            high_base_fee_wei=2_000_000_000,
+            auto_bracket_crossover=True,
+            rust_arbiter_verify=True,
+            rust_bridge=bridge,
+            verify_both_atomic_paths=True,
+        )
+        assert report_dual["all_invariants_passed"] is True
+        sum_dual = report_dual["summary"]
+        assert sum_dual["both_atomic_paths_selected_naturally"] is False
+        assert sum_dual["both_atomic_paths_executed_onchain"] is True
+        assert sum_dual["secondary_atomic_verification"]["executed_mode"] == "atomic_wsteth_two_hop"
+        assert sum_dual["rust_dual_engine_consensus"]["scenarios_verified"] == 4
+        assert sum_dual["rust_dual_engine_consensus"]["all_sha256_matched"] is True
+        assert "lifecycle_calibration" not in sum_dual
+        _assert_no_floats(report_dual)
+
+        # ------------------------------------------------------------------
+        # Case 4: Symmetric secondary atomic verification (wstETH 2-hop wins both low and
+        # normal regimes -> missing atomic_ekubo runs in 4th isolated scenario) + negative
+        # live spread check (proving zero quote fabrication when spread <= 0).
+        # ------------------------------------------------------------------
+        _send_call(
+            w3,
+            deployer,
+            mock_ekubo.functions.setRethPriceWad(1_161_000_000_000_000_000),
+        )
+        report_sec_ekubo = run_dynamic_pbs_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            hardfork="osaka",
+            artifacts_dir=artifacts_dir,
+            reth_address=reth_cs,
+            ekubo_core_address=mock_ekubo.address,
+            univ4_pool_manager_address=v4_manager.address,
+            wsteth_address=wsteth_cs,
+            fund_reth_collateral_wei=200_000_000_000_000_000,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=200_000_000_000_000_000,
+            inventory_refill_cost_bps=5,
+            low_base_fee_wei=10_000_000,
+            normal_base_fee_wei=20_000_000,
+            high_base_fee_wei=2_000_000_000,
+            auto_bracket_crossover=False,
+            rust_arbiter_verify=True,
+            rust_bridge=bridge,
+            verify_both_atomic_paths=True,
+        )
+        assert report_sec_ekubo["all_invariants_passed"] is True
+        sum_ek = report_sec_ekubo["summary"]
+        assert sum_ek["selected_executor_modes"] == [
+            "atomic_wsteth_two_hop",
+            "atomic_wsteth_two_hop",
+            "inventory",
+            "atomic_ekubo",
+        ]
+        assert sum_ek["both_atomic_paths_selected_naturally"] is False
+        assert sum_ek["both_atomic_paths_executed_onchain"] is True
+        assert sum_ek["secondary_atomic_verification"]["executed_mode"] == "atomic_ekubo"
+        assert sum_ek["secondary_atomic_verification"]["passed"] is True
+        assert sum_ek["rust_dual_engine_consensus"]["scenarios_verified"] == 4
+        assert type(sum_ek["executed_atomic_gas_used"]["atomic_ekubo"]) is int
+        assert type(sum_ek["executed_atomic_gas_used"]["atomic_wsteth_two_hop"]) is int
+        _assert_no_floats(report_sec_ekubo)
+
+        # Negative spread on direct Ekubo (1.20 > 1.178 exchange rate): MUST NOT fabricate quote!
+        _send_call(
+            w3,
+            deployer,
+            mock_ekubo.functions.setRethPriceWad(1_200_000_000_000_000_000),
+        )
+        report_neg_spread = run_dynamic_pbs_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            hardfork="osaka",
+            artifacts_dir=artifacts_dir,
+            reth_address=reth_cs,
+            ekubo_core_address=mock_ekubo.address,
+            univ4_pool_manager_address=v4_manager.address,
+            wsteth_address=wsteth_cs,
+            fund_reth_collateral_wei=200_000_000_000_000_000,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=200_000_000_000_000_000,
+            inventory_refill_cost_bps=5,
+            low_base_fee_wei=10_000_000,
+            normal_base_fee_wei=20_000_000,
+            high_base_fee_wei=2_000_000_000,
+            auto_bracket_crossover=False,
+            verify_both_atomic_paths=True,
+        )
+        assert "regime_explicit_secondary_atomic" not in report_neg_spread["scenarios"]
+        sum_neg = report_neg_spread["summary"]
+        assert sum_neg["both_atomic_paths_selected_naturally"] is False
+        assert sum_neg["both_atomic_paths_executed_onchain"] is False
+        assert sum_neg["executed_atomic_gas_used"]["atomic_ekubo"] is None
+        assert type(sum_neg["executed_atomic_gas_used"]["atomic_wsteth_two_hop"]) is int
+        assert (
+            sum_neg["secondary_atomic_verification"]["skipped_reason"]
+            == "live_quote_not_executable_positive_spread"
+        )
+        assert (
+            sum_neg["secondary_atomic_verification"]["live_quote_executable_positive_spread"]
+            is False
+        )
+        assert sum_neg["secondary_atomic_verification"]["passed"] is False
+        _assert_no_floats(report_neg_spread)
     finally:
         if proc.poll() is None:
             proc.terminate()

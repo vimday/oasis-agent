@@ -71,6 +71,10 @@ from oasis_agent.fastpath.bridge import (
     FastpathUnavailableError,
 )
 from oasis_agent.fastpath.ekubo_math import EKUBO_ETH_RETH_VENUE
+from oasis_agent.fastpath.opportunity_lifecycle import (
+    DEFAULT_REVERT_SHARE_OF_MISS_BPS,
+    OpportunityLifecycleModel,
+)
 from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS,
     DEFAULT_MAX_BRIBE_WEI,
@@ -89,9 +93,14 @@ from oasis_agent.fastpath.pbs_bundle import (
     reconcile_bundle_simulation,
 )
 from oasis_agent.fastpath.reth_arbiter_pbs import (
+    DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
+    DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
     ArbiterPbsSelection,
     CompetingRouteBlockCheck,
     RustArbiterBridge,
+    apply_lifecycle_model_to_candidates,
+    load_and_verify_lifecycle_model_json,
+    resolve_verified_lifecycle_model,
     select_and_lock_pbs_route,
     verify_competing_route_blocked,
     verify_decision_with_rust_arbiter,
@@ -342,6 +351,11 @@ def validate_dynamic_drill_params(
     minipools: tuple[str, ...] = (),
     startup_timeout_s: int = _DEFAULT_STARTUP_TIMEOUT_S,
     rust_arbiter_verify: bool = False,
+    lifecycle_model_json: Path | None = None,
+    fast_inclusion_lag_blocks: int = DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
+    slow_inclusion_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
+    revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
+    verify_both_atomic_paths: bool = False,
 ) -> dict[str, Any]:
     """Fail-closed validation of all dynamic drill CLI parameters before launching Anvil."""
     if anvil_backend not in ("local", "docker"):
@@ -356,6 +370,8 @@ def validate_dynamic_drill_params(
         raise TypeError("auto_bracket_crossover must be a strict bool")
     if type(rust_arbiter_verify) is not bool:
         raise TypeError("rust_arbiter_verify must be a strict bool")
+    if type(verify_both_atomic_paths) is not bool:
+        raise TypeError("verify_both_atomic_paths must be a strict bool")
 
     safe_fork_url = validate_fork_url(fork_url)
     blk = _require_strict_int(fork_block, "fork_block", low=1)
@@ -375,6 +391,27 @@ def validate_dynamic_drill_params(
     normal_fee = _require_strict_int(normal_base_fee_wei, "normal_base_fee_wei", low=1)
     high_fee = _require_strict_int(high_base_fee_wei, "high_base_fee_wei", low=1)
     timeout_s = _require_strict_int(startup_timeout_s, "startup_timeout_s", low=1, high=600)
+    fast_lag = _require_strict_int(fast_inclusion_lag_blocks, "fast_inclusion_lag_blocks", low=1)
+    slow_lag = _require_strict_int(slow_inclusion_lag_blocks, "slow_inclusion_lag_blocks", low=1)
+    revert_share = _require_strict_int(
+        revert_share_of_miss_bps,
+        "revert_share_of_miss_bps",
+        low=0,
+        high=BPS_DENOM,
+    )
+
+    loaded_lifecycle_model: dict[str, Any] | None = None
+    if lifecycle_model_json is not None:
+        if not isinstance(lifecycle_model_json, Path):
+            raise TypeError(
+                "lifecycle_model_json must be a Path or None, "
+                f"got {type(lifecycle_model_json).__name__}"
+            )
+        loaded_lifecycle_model = load_and_verify_lifecycle_model_json(
+            lifecycle_model_json,
+            fast_lag_blocks=fast_lag,
+            slow_lag_blocks=slow_lag,
+        )
 
     normalized_minipools: list[str] = []
     for raw_mp in minipools:
@@ -404,17 +441,38 @@ def validate_dynamic_drill_params(
         "minipools": tuple(normalized_minipools),
         "startup_timeout_s": timeout_s,
         "rust_arbiter_verify": rust_arbiter_verify,
+        "lifecycle_model_json": lifecycle_model_json,
+        "lifecycle_model": loaded_lifecycle_model,
+        "fast_inclusion_lag_blocks": fast_lag,
+        "slow_inclusion_lag_blocks": slow_lag,
+        "revert_share_of_miss_bps": revert_share,
+        "verify_both_atomic_paths": verify_both_atomic_paths,
         "policy": policy,
     }
 
 
 def _max_profitable_base_fee_wei(candidate: RethBurnRouteCandidate, eth_redeemed_wei: int) -> int:
-    margin = (
-        eth_redeemed_wei - candidate.eth_in_wei - candidate.extra_cost_wei - candidate.bribe_wei - 1
+    net_before_gas = (
+        eth_redeemed_wei
+        - candidate.eth_in_wei
+        - candidate.extra_cost_wei
+        - candidate.opportunity_cost_wei
+        - candidate.bribe_wei
     )
-    if margin < 0:
+    margin = net_before_gas - 1
+    if margin < 0 or candidate.win_prob_bps <= 0:
         return -1
-    return margin // candidate.gas_used
+    raw_max = margin // candidate.gas_used
+    if candidate.win_prob_bps == BPS_DENOM and candidate.revert_prob_bps == 0:
+        return raw_max
+    gas_coeff = (
+        candidate.win_prob_bps * candidate.gas_used
+        + candidate.revert_prob_bps * candidate.effective_revert_gas_used
+    )
+    ev_margin_num = candidate.win_prob_bps * net_before_gas - BPS_DENOM
+    if ev_margin_num < 0 or gas_coeff <= 0:
+        return -1
+    return min(raw_max, ev_margin_num // gas_coeff)
 
 
 def resolve_regime_base_fees(
@@ -712,8 +770,16 @@ def run_dynamic_pbs_drill_on_w3(
     use_access_list: bool = True,
     rust_arbiter_verify: bool = False,
     rust_bridge: RustArbiterBridge | None = None,
+    lifecycle_model_json: Path | None = None,
+    lifecycle_model: OpportunityLifecycleModel | Mapping[str, Any] | None = None,
+    fast_inclusion_lag_blocks: int = DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
+    slow_inclusion_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
+    revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
+    verify_both_atomic_paths: bool = False,
 ) -> dict[str, Any]:
-    """Execute the 3-regime dynamic arbiter -> PBS Osaka Anvil drill on an active ``Web3``."""
+    """Execute the multi-regime dynamic arbiter -> PBS Osaka Anvil drill on an active ``Web3``."""
+    if lifecycle_model_json is not None and lifecycle_model is not None:
+        raise ValueError("pass at most one of lifecycle_model_json or lifecycle_model")
     validated = validate_dynamic_drill_params(
         anvil_backend=anvil_backend,
         hardfork=hardfork,
@@ -731,7 +797,22 @@ def run_dynamic_pbs_drill_on_w3(
         minipools=minipools,
         startup_timeout_s=1,
         rust_arbiter_verify=rust_arbiter_verify,
+        lifecycle_model_json=lifecycle_model_json,
+        fast_inclusion_lag_blocks=fast_inclusion_lag_blocks,
+        slow_inclusion_lag_blocks=slow_inclusion_lag_blocks,
+        revert_share_of_miss_bps=revert_share_of_miss_bps,
+        verify_both_atomic_paths=verify_both_atomic_paths,
     )
+    fast_lag: int = validated["fast_inclusion_lag_blocks"]
+    slow_lag: int = validated["slow_inclusion_lag_blocks"]
+    revert_share: int = validated["revert_share_of_miss_bps"]
+    active_lifecycle_model: dict[str, Any] | None = validated["lifecycle_model"]
+    if active_lifecycle_model is None and lifecycle_model is not None:
+        active_lifecycle_model = resolve_verified_lifecycle_model(
+            lifecycle_model,
+            fast_lag_blocks=fast_lag,
+            slow_lag_blocks=slow_lag,
+        )
     active_rust_bridge: RustArbiterBridge | None = (
         init_rust_arbiter_bridge(rust_bridge) if validated["rust_arbiter_verify"] else None
     )
@@ -1038,11 +1119,28 @@ def run_dynamic_pbs_drill_on_w3(
             requires_inventory_reth_wei=probe_size,
         )
 
-    all_candidates: tuple[RethBurnRouteCandidate, ...] = (
+    raw_all_candidates: tuple[RethBurnRouteCandidate, ...] = (
         (direct_candidate, twohop_candidate, inventory_candidate)
         if inventory_candidate is not None
         else (direct_candidate, twohop_candidate)
     )
+
+    global_lifecycle_meta: dict[str, Any] | None = None
+    if active_lifecycle_model is not None:
+        active_all_candidates, global_lifecycle_meta = apply_lifecycle_model_to_candidates(
+            raw_all_candidates,
+            active_lifecycle_model,
+            fast_lag_blocks=fast_lag,
+            slow_lag_blocks=slow_lag,
+            revert_share_of_miss_bps=revert_share,
+        )
+        active_by_route_id = {cand.route_id: cand for cand in active_all_candidates}
+        active_direct_candidate = active_by_route_id[direct_candidate.route_id]
+        active_twohop_candidate = active_by_route_id[twohop_candidate.route_id]
+    else:
+        active_all_candidates = raw_all_candidates
+        active_direct_candidate = direct_candidate
+        active_twohop_candidate = twohop_candidate
 
     direct_vs_twohop_cross = compute_base_fee_crossover_wei(direct_candidate, twohop_candidate)
     direct_vs_inv_cross = (
@@ -1073,22 +1171,36 @@ def run_dynamic_pbs_drill_on_w3(
     rust_arbiter_us_samples: list[int] = []
     rust_scenarios_verified = 0
     rust_all_sha256_matched = True
-    scenario_order = (
+    raw_vs_calibrated_winner_flips = 0
+    natural_scenario_order = (
         "regime_low_base_fee",
         "regime_normal_base_fee",
         "regime_high_base_fee_inventory",
     )
     req_id_cursor = 1
 
-    for scenario_name in scenario_order:
+    def _run_scenario(
+        *,
+        scenario_name: str,
+        requested_base_fee_wei: int,
+        scen_base_fee: int,
+        auto_bracketed: bool,
+        scenario_raw_candidates: tuple[RethBurnRouteCandidate, ...],
+        scenario_active_candidates: tuple[RethBurnRouteCandidate, ...],
+        explicit_route_isolation: bool = False,
+    ) -> None:
+        nonlocal active_snapshot
+        nonlocal req_id_cursor
+        nonlocal rust_scenarios_verified
+        nonlocal rust_all_sha256_matched
+        nonlocal raw_vs_calibrated_winner_flips
+
         # Restore identical parent snapshot for every scenario and re-snapshot for the next.
         reverted = _rpc_request(w3, "evm_revert", [active_snapshot])
         if reverted is not True:
             raise RuntimeError(f"evm_revert({active_snapshot}) failed for {scenario_name}")
         active_snapshot = _rpc_request(w3, "evm_snapshot", [])
 
-        fee_cfg = regime_fees[scenario_name]
-        scen_base_fee: int = fee_cfg["scenario_base_fee_wei"]
         admitted_max_fee_wei = max(
             scen_base_fee,
             (scen_base_fee * _ADMITTED_FEE_MULTIPLIER_BPS) // BPS_DENOM,
@@ -1103,7 +1215,7 @@ def run_dynamic_pbs_drill_on_w3(
             reth_burn_wei=probe_size,
             exchange_rate_wad=exchange_rate_wad,
             base_fee_wei=scen_base_fee,
-            candidates=all_candidates,
+            candidates=scenario_active_candidates,
             inventory_reth_wei=inv_reth_avail,
             min_net_profit_wei=1,
             max_bribe_share_bps=policy.max_bribe_share_of_gross_bps,
@@ -1111,11 +1223,67 @@ def run_dynamic_pbs_drill_on_w3(
         if not verify_decision_seal(decision.to_dict()):
             raise RuntimeError(f"arbiter decision seal verification failed in {scenario_name}")
 
+        scenario_lifecycle_info: dict[str, Any] | None = None
+        if active_lifecycle_model is not None and global_lifecycle_meta is not None:
+            raw_decision = arbitrate_reth_burn_routes(
+                block_number=state_block_number,
+                block_hash=state_block_hash,
+                collateral_epoch_id=f"{epoch_id}:raw",
+                reth_burn_wei=probe_size,
+                exchange_rate_wad=exchange_rate_wad,
+                base_fee_wei=scen_base_fee,
+                candidates=scenario_raw_candidates,
+                inventory_reth_wei=inv_reth_avail,
+                min_net_profit_wei=1,
+                max_bribe_share_bps=policy.max_bribe_share_of_gross_bps,
+            )
+            raw_winner_id = (
+                None if raw_decision.selected is None else raw_decision.selected.candidate.route_id
+            )
+            raw_winner_family = (
+                None
+                if raw_decision.selected is None
+                else raw_decision.selected.candidate.route_family
+            )
+            cal_winner_id = (
+                None if decision.selected is None else decision.selected.candidate.route_id
+            )
+            cal_winner_family = (
+                None if decision.selected is None else decision.selected.candidate.route_family
+            )
+            winner_flipped = raw_winner_id != cal_winner_id
+            if winner_flipped:
+                raw_vs_calibrated_winner_flips += 1
+            scen_route_ids = {cand.route_id for cand in scenario_active_candidates}
+            scenario_lifecycle_info = {
+                "enabled": True,
+                "model_sha256": global_lifecycle_meta["model_sha256"],
+                "fast_lag_blocks": fast_lag,
+                "slow_lag_blocks": slow_lag,
+                "revert_share_of_miss_bps": revert_share,
+                "raw_selected_route_id": raw_winner_id,
+                "raw_selected_route_family": raw_winner_family,
+                "calibrated_selected_route_id": cal_winner_id,
+                "calibrated_selected_route_family": cal_winner_family,
+                "winner_flipped": winner_flipped,
+                "calibrated_route_ids": [
+                    rid
+                    for rid in global_lifecycle_meta["calibrated_route_ids"]
+                    if rid in scen_route_ids
+                ],
+                "uncalibrated_route_ids": [
+                    rid
+                    for rid in global_lifecycle_meta["uncalibrated_route_ids"]
+                    if rid in scen_route_ids
+                ],
+                **_authority_flags(),
+            }
+
         rust_consensus_check: dict[str, Any] | None = None
         if active_rust_bridge is not None:
             rust_consensus_check = verify_decision_with_rust_arbiter(
                 decision,
-                all_candidates,
+                scenario_active_candidates,
                 active_rust_bridge,
                 inventory_reth_wei=inv_reth_avail,
                 min_net_profit_wei=1,
@@ -1395,18 +1563,21 @@ def run_dynamic_pbs_drill_on_w3(
         competing_all_blocked = False
         if selection.admitted and selection.ledger_locked and decision.selected is not None:
             winner_family = decision.selected.candidate.route_family
-            rival_candidates: list[RethBurnRouteCandidate] = []
+            rival_pairs: list[tuple[RethBurnRouteCandidate, RethBurnRouteCandidate]] = []
             if winner_family == "wsteth_two_hop":
-                rival_candidates = [direct_candidate]
+                rival_pairs = [(active_direct_candidate, direct_candidate)]
             elif winner_family == "direct_single":
-                rival_candidates = [twohop_candidate]
+                rival_pairs = [(active_twohop_candidate, twohop_candidate)]
             elif winner_family == "light_inventory":
-                rival_candidates = [direct_candidate, twohop_candidate]
+                rival_pairs = [
+                    (active_direct_candidate, direct_candidate),
+                    (active_twohop_candidate, twohop_candidate),
+                ]
 
-            competing_all_blocked = len(rival_candidates) > 0
-            for rival in rival_candidates:
+            competing_all_blocked = len(rival_pairs) > 0
+            for active_rival, raw_rival in rival_pairs:
                 comp_decision, comp_fee = _build_competing_decision_for_candidate(
-                    candidate=rival,
+                    candidate=active_rival,
                     block_number=state_block_number,
                     block_hash=state_block_hash,
                     collateral_epoch_id=epoch_id,
@@ -1418,6 +1589,20 @@ def run_dynamic_pbs_drill_on_w3(
                     inventory_reth_wei=inv_reth_avail,
                     max_bribe_share_bps=policy.max_bribe_share_of_gross_bps,
                 )
+                if not comp_decision.has_eligible_route and active_rival != raw_rival:
+                    comp_decision, comp_fee = _build_competing_decision_for_candidate(
+                        candidate=raw_rival,
+                        block_number=state_block_number,
+                        block_hash=state_block_hash,
+                        collateral_epoch_id=epoch_id,
+                        exchange_rate_wad=exchange_rate_wad,
+                        preferred_base_fee_wei=scen_base_fee,
+                        fallback_base_fee_wei=regime_fees["regime_low_base_fee"][
+                            "scenario_base_fee_wei"
+                        ],
+                        inventory_reth_wei=inv_reth_avail,
+                        max_bribe_share_bps=policy.max_bribe_share_of_gross_bps,
+                    )
                 if not comp_decision.has_eligible_route:
                     competing_all_blocked = False
                     competing_checks.append(
@@ -1425,8 +1610,8 @@ def run_dynamic_pbs_drill_on_w3(
                             "blocked": False,
                             "admitted": False,
                             "reason": "rival_unprofitable_even_at_zero_gas",
-                            "competing_route_id": rival.route_id,
-                            "competing_route_family": rival.route_family,
+                            "competing_route_id": active_rival.route_id,
+                            "competing_route_family": active_rival.route_family,
                             "competing_base_fee_wei": comp_fee,
                         }
                     )
@@ -1744,11 +1929,11 @@ def run_dynamic_pbs_drill_on_w3(
             }
             scenario_passed = False
 
-        scenarios_out[scenario_name] = {
+        scenario_record: dict[str, Any] = {
             "scenario": scenario_name,
-            "requested_base_fee_wei": str(fee_cfg["requested_base_fee_wei"]),
+            "requested_base_fee_wei": str(requested_base_fee_wei),
             "scenario_base_fee_wei": str(scen_base_fee),
-            "auto_bracketed": fee_cfg["auto_bracketed"],
+            "auto_bracketed": auto_bracketed,
             "collateral_epoch_id": epoch_id,
             "arbiter_decision": decision.to_dict(),
             "pbs_selection": selection_dict,
@@ -1760,14 +1945,142 @@ def run_dynamic_pbs_drill_on_w3(
             "passed": scenario_passed,
             **_authority_flags(),
         }
+        if explicit_route_isolation:
+            scenario_record["explicit_route_isolation"] = True
+            scenario_record["natural_regime_winner"] = False
+        if scenario_lifecycle_info is not None:
+            scenario_record["lifecycle_calibration"] = scenario_lifecycle_info
+        scenarios_out[scenario_name] = scenario_record
 
-    executed_modes = {
-        scen["pbs_selection"]["executor_mode"]
-        for scen in scenarios_out.values()
-        if scen["execution"].get("executed_on_fork") is True
-        and scen["execution"].get("status") == 1
-        and scen["execution"].get("zero_wei_residuals") is True
+    for scenario_name in natural_scenario_order:
+        fee_cfg = regime_fees[scenario_name]
+        _run_scenario(
+            scenario_name=scenario_name,
+            requested_base_fee_wei=fee_cfg["requested_base_fee_wei"],
+            scen_base_fee=fee_cfg["scenario_base_fee_wei"],
+            auto_bracketed=bool(fee_cfg["auto_bracketed"]),
+            scenario_raw_candidates=raw_all_candidates,
+            scenario_active_candidates=active_all_candidates,
+            explicit_route_isolation=False,
+        )
+
+    natural_executed_modes = {
+        scenarios_out[name]["pbs_selection"]["executor_mode"]
+        for name in natural_scenario_order
+        if scenarios_out[name]["execution"].get("executed_on_fork") is True
+        and scenarios_out[name]["execution"].get("status") == 1
+        and scenarios_out[name]["execution"].get("zero_wei_residuals") is True
     }
+    natural_selected_modes = [
+        scenarios_out[name]["pbs_selection"]["executor_mode"] for name in natural_scenario_order
+    ]
+    both_atomic_paths_selected_naturally = {
+        "atomic_wsteth_two_hop",
+        "atomic_ekubo",
+    }.issubset(natural_executed_modes)
+
+    secondary_atomic_verification: dict[str, Any] | None = None
+    if validated["verify_both_atomic_paths"]:
+        missing_atomic_modes = [
+            mode
+            for mode in ("atomic_wsteth_two_hop", "atomic_ekubo")
+            if mode not in natural_executed_modes
+        ]
+        if not missing_atomic_modes:
+            secondary_atomic_verification = {
+                "needed": False,
+                "already_covered_naturally": True,
+            }
+        elif len(missing_atomic_modes) == 1:
+            missing_mode = missing_atomic_modes[0]
+            if missing_mode == "atomic_wsteth_two_hop":
+                target_quote = twohop_quote
+                raw_target = twohop_candidate
+                active_target = active_twohop_candidate
+            else:
+                target_quote = direct_quote
+                raw_target = direct_candidate
+                active_target = active_direct_candidate
+
+            if target_quote.get("executable_positive_spread") is True:
+                requested_sec_fee: int = validated["low_base_fee_wei"]
+                max_prof_sec = _max_profitable_base_fee_wei(active_target, eth_redeemed_wei)
+                if max_prof_sec >= 1 and requested_sec_fee > max_prof_sec:
+                    sec_base_fee = max_prof_sec
+                    sec_auto_bracketed = True
+                else:
+                    sec_base_fee = requested_sec_fee
+                    sec_auto_bracketed = False
+
+                _run_scenario(
+                    scenario_name="regime_explicit_secondary_atomic",
+                    requested_base_fee_wei=requested_sec_fee,
+                    scen_base_fee=sec_base_fee,
+                    auto_bracketed=sec_auto_bracketed,
+                    scenario_raw_candidates=(raw_target,),
+                    scenario_active_candidates=(active_target,),
+                    explicit_route_isolation=True,
+                )
+                sec_scen = scenarios_out["regime_explicit_secondary_atomic"]
+                sec_exec_ok = bool(
+                    sec_scen["execution"].get("executed_on_fork") is True
+                    and sec_scen["execution"].get("status") == 1
+                    and sec_scen["execution"].get("zero_wei_residuals") is True
+                    and sec_scen["pbs_selection"]["executor_mode"] == missing_mode
+                )
+                secondary_atomic_verification = {
+                    "needed": True,
+                    "already_covered_naturally": False,
+                    "missing_natural_modes": [missing_mode],
+                    "executed_mode": missing_mode if sec_exec_ok else None,
+                    "scenario": "regime_explicit_secondary_atomic",
+                    "explicit_route_isolation": True,
+                    "natural_regime_winner": False,
+                    "live_quote_executable_positive_spread": True,
+                    "passed": bool(sec_scen["passed"] and sec_exec_ok),
+                }
+            else:
+                secondary_atomic_verification = {
+                    "needed": True,
+                    "already_covered_naturally": False,
+                    "missing_natural_modes": [missing_mode],
+                    "executed_mode": None,
+                    "scenario": None,
+                    "skipped_reason": "live_quote_not_executable_positive_spread",
+                    "live_quote_executable_positive_spread": False,
+                    "passed": False,
+                }
+        else:
+            secondary_atomic_verification = {
+                "needed": True,
+                "already_covered_naturally": False,
+                "missing_natural_modes": missing_atomic_modes,
+                "executed_mode": None,
+                "scenario": None,
+                "skipped_reason": "multiple_atomic_paths_missing_naturally",
+                "passed": False,
+            }
+
+    executed_atomic_gas_used: dict[str, int | None] = {
+        "atomic_ekubo": None,
+        "atomic_wsteth_two_hop": None,
+    }
+    executed_modes: set[str] = set()
+    for scen in scenarios_out.values():
+        if (
+            scen["execution"].get("executed_on_fork") is True
+            and scen["execution"].get("status") == 1
+            and scen["execution"].get("zero_wei_residuals") is True
+        ):
+            exec_mode = scen["pbs_selection"]["executor_mode"]
+            if isinstance(exec_mode, str):
+                executed_modes.add(exec_mode)
+                if (
+                    exec_mode in executed_atomic_gas_used
+                    and executed_atomic_gas_used[exec_mode] is None
+                ):
+                    executed_atomic_gas_used[exec_mode] = int(scen["execution"]["gas_used"])
+
     selected_modes = [scen["pbs_selection"]["executor_mode"] for scen in scenarios_out.values()]
     total_collisions_admitted = sum(
         int(scen["ledger_summary"]["self_bid_collisions_admitted"])
@@ -1794,7 +2107,7 @@ def run_dynamic_pbs_drill_on_w3(
     rust_dual_engine_consensus_passed = True
     if active_rust_bridge is not None:
         rust_dual_engine_consensus_passed = bool(
-            rust_scenarios_verified == len(scenario_order)
+            rust_scenarios_verified == len(scenarios_out)
             and rust_all_sha256_matched
             and all(
                 isinstance(scen["pbs_selection"].get("rust_consensus"), Mapping)
@@ -1871,7 +2184,7 @@ def run_dynamic_pbs_drill_on_w3(
             "all_scenarios_passed": all_scenarios_passed,
             "all_invariants_passed": all_invariants_passed,
             "selected_executor_modes": selected_modes,
-            "dynamic_regime_switching_verified": len(set(selected_modes)) >= 2,
+            "dynamic_regime_switching_verified": len(set(natural_selected_modes)) >= 2,
             "both_atomic_paths_executed_onchain": {
                 "atomic_wsteth_two_hop",
                 "atomic_ekubo",
@@ -1885,6 +2198,35 @@ def run_dynamic_pbs_drill_on_w3(
             "self_bid_collisions_admitted": total_collisions_admitted,
             "self_bid_collisions_prevented": total_collisions_prevented,
             "raw_signed_tx_redacted": True,
+            **(
+                {
+                    "both_atomic_paths_selected_naturally": both_atomic_paths_selected_naturally,
+                    "executed_atomic_gas_used": executed_atomic_gas_used,
+                    "secondary_atomic_verification": secondary_atomic_verification,
+                }
+                if validated["verify_both_atomic_paths"]
+                else {}
+            ),
+            **(
+                {
+                    "lifecycle_calibration": {
+                        "enabled": True,
+                        "model_sha256": global_lifecycle_meta["model_sha256"],
+                        "fast_lag_blocks": fast_lag,
+                        "slow_lag_blocks": slow_lag,
+                        "revert_share_of_miss_bps": revert_share,
+                        "scenarios_calibrated": len(scenarios_out),
+                        "raw_vs_calibrated_winner_flips": raw_vs_calibrated_winner_flips,
+                        "calibrated_route_ids": list(global_lifecycle_meta["calibrated_route_ids"]),
+                        "uncalibrated_route_ids": list(
+                            global_lifecycle_meta["uncalibrated_route_ids"]
+                        ),
+                        **_authority_flags(),
+                    }
+                }
+                if active_lifecycle_model is not None and global_lifecycle_meta is not None
+                else {}
+            ),
             **(
                 {
                     "rust_dual_engine_consensus_passed": rust_dual_engine_consensus_passed,
@@ -1931,8 +2273,13 @@ def run_reth_dynamic_pbs_drill(
     startup_timeout_s: int = _DEFAULT_STARTUP_TIMEOUT_S,
     use_access_list: bool = True,
     rust_arbiter_verify: bool = False,
+    lifecycle_model_json: Path | None = None,
+    fast_inclusion_lag_blocks: int = DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
+    slow_inclusion_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
+    revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
+    verify_both_atomic_paths: bool = False,
 ) -> dict[str, Any]:
-    """Validate parameters, spin up loopback Osaka Anvil fork, run 3 regimes, write JSON."""
+    """Validate parameters, spin up loopback Osaka Anvil fork, run regimes, write JSON."""
     validated = validate_dynamic_drill_params(
         anvil_backend=anvil_backend,
         hardfork=hardfork,
@@ -1950,6 +2297,11 @@ def run_reth_dynamic_pbs_drill(
         minipools=minipools,
         startup_timeout_s=startup_timeout_s,
         rust_arbiter_verify=rust_arbiter_verify,
+        lifecycle_model_json=lifecycle_model_json,
+        fast_inclusion_lag_blocks=fast_inclusion_lag_blocks,
+        slow_inclusion_lag_blocks=slow_inclusion_lag_blocks,
+        revert_share_of_miss_bps=revert_share_of_miss_bps,
+        verify_both_atomic_paths=verify_both_atomic_paths,
     )
     active_rust_bridge: RustArbiterBridge | None = (
         init_rust_arbiter_bridge() if validated["rust_arbiter_verify"] else None
@@ -1999,6 +2351,11 @@ def run_reth_dynamic_pbs_drill(
             use_access_list=use_access_list,
             rust_arbiter_verify=validated["rust_arbiter_verify"],
             rust_bridge=active_rust_bridge,
+            lifecycle_model=validated["lifecycle_model"],
+            fast_inclusion_lag_blocks=validated["fast_inclusion_lag_blocks"],
+            slow_inclusion_lag_blocks=validated["slow_inclusion_lag_blocks"],
+            revert_share_of_miss_bps=validated["revert_share_of_miss_bps"],
+            verify_both_atomic_paths=validated["verify_both_atomic_paths"],
         )
     finally:
         commands.stop_anvil(proc, container_name)
@@ -2058,8 +2415,49 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help=(
-            "Run dual-engine compiled Rust reth_arbiter consensus verification on all 3 regime "
+            "Run dual-engine compiled Rust reth_arbiter consensus verification on all regime "
             "decisions before PBS envelope construction and ledger lock."
+        ),
+    )
+    parser.add_argument(
+        "--lifecycle-model-json",
+        type=Path,
+        default=None,
+        help=(
+            "Opt-in sealed oasis.opportunity-lifecycle-model.v1 or "
+            "oasis.opportunity-lifecycle-report.v1 JSON for calibrated EV arbitration "
+            "(strictly non-symlink, bounded, zero floats, verified seal)."
+        ),
+    )
+    parser.add_argument(
+        "--fast-inclusion-lag-blocks",
+        type=int,
+        default=DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
+        help="Inclusion lag in blocks for fast-tier lifecycle calibration (default: 1).",
+    )
+    parser.add_argument(
+        "--slow-inclusion-lag-blocks",
+        type=int,
+        default=DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
+        help="Inclusion lag in blocks for slow-tier lifecycle calibration (default: 2).",
+    )
+    parser.add_argument(
+        "--revert-share-of-miss-bps",
+        type=int,
+        default=DEFAULT_REVERT_SHARE_OF_MISS_BPS,
+        help=(
+            "Share of missed lifecycle opportunities billed as revert gas in bps "
+            "(0..10000, default: 2500)."
+        ),
+    )
+    parser.add_argument(
+        "--verify-both-atomic-paths",
+        action="store_true",
+        default=False,
+        help=(
+            "If only one atomic path executed naturally across the 3 regimes and the other "
+            "atomic path's live quote has positive spread, run a 4th isolated shadow scenario "
+            "to verify both atomic paths on Osaka Anvil without fabricating quotes."
         ),
     )
     parser.add_argument("--out", type=Path, required=True)
@@ -2091,6 +2489,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         startup_timeout_s=args.startup_timeout_s,
         use_access_list=not args.no_access_list,
         rust_arbiter_verify=args.rust_arbiter_verify,
+        lifecycle_model_json=args.lifecycle_model_json,
+        fast_inclusion_lag_blocks=args.fast_inclusion_lag_blocks,
+        slow_inclusion_lag_blocks=args.slow_inclusion_lag_blocks,
+        revert_share_of_miss_bps=args.revert_share_of_miss_bps,
+        verify_both_atomic_paths=args.verify_both_atomic_paths,
     )
     print(
         f"Dynamic PBS drill complete: schema={report['schema']} "

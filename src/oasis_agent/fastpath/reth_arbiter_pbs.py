@@ -19,13 +19,25 @@ Design invariants:
   and ``counts_toward_direct_5bps_gate = False``.
 """
 
+import json
+import os
 import re
+import stat
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any, Final, Literal, Protocol, cast, runtime_checkable
+from pathlib import Path
+from typing import Any, Final, Literal, NoReturn, Protocol, cast, runtime_checkable
 
+from oasis_agent.fastpath.opportunity_lifecycle import (
+    DEFAULT_REVERT_SHARE_OF_MISS_BPS,
+    LIFECYCLE_MODEL_SCHEMA,
+    OpportunityLifecycleModel,
+    apply_lifecycle_to_candidate,
+    verify_lifecycle_model_seal,
+)
 from oasis_agent.fastpath.pbs_bundle import (
     ALLOWED_EXECUTOR_MODES,
     DEFAULT_PBS_BUILDER_CATALOG,
@@ -55,8 +67,13 @@ type EnvelopeBuilder = Callable[[dict[str, Any], str], PbsBundleEnvelope]
 SELECTION_SCHEMA: Final[str] = "oasis.reth-arbiter-pbs-selection.v1"
 COMPETING_BLOCK_SCHEMA: Final[str] = "oasis.reth-arbiter-pbs-competing-block.v1"
 RUST_ARBITER_ENGINE_SCHEMA: Final[str] = "oasis.rust-reth-arbiter-eval.v1"
+LIFECYCLE_REPORT_SCHEMA: Final[str] = "oasis.opportunity-lifecycle-report.v1"
 SUBMISSION_LOCKED_REASON: Final[str] = "submission_in_flight_locked"
+DEFAULT_FAST_INCLUSION_LAG_BLOCKS: Final[int] = 1
+DEFAULT_SLOW_INCLUSION_LAG_BLOCKS: Final[int] = 2
+MAX_LIFECYCLE_MODEL_BYTES: Final[int] = 32 * 1024 * 1024
 
+_ETHEREUM_MAINNET_CHAIN_ID: Final[int] = 1
 _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _RUST_ARBITER_AUTHORITY_FLAGS: Final[tuple[str, ...]] = (
     "execution_eligible",
@@ -110,6 +127,12 @@ def _require_strict_int(
         raise ValueError(f"{name} must be >= {low}, got {value}")
     if high is not None and value > high:
         raise ValueError(f"{name} must be <= {high}, got {value}")
+    return value
+
+
+def _require_strict_bool(value: object, name: str) -> bool:
+    if type(value) is not bool:
+        raise TypeError(f"{name} must be a strict bool, got {type(value).__name__}")
     return value
 
 
@@ -198,6 +221,404 @@ def _verify_rust_authority_flags(record: Mapping[str, Any], label: str) -> None:
                 f"{label} violated locked authority invariant: {flag} must be False, "
                 f"got {record.get(flag)!r}"
             )
+
+
+def _require_nested_non_authority(obj: object, label: str) -> None:
+    """Recursively fail closed if any nested authority flag is not strictly ``False``."""
+    if isinstance(obj, Mapping):
+        for flag in _RUST_ARBITER_AUTHORITY_FLAGS:
+            if flag in obj and obj[flag] is not False:
+                raise ValueError(f"{label} nested {flag} must be False, got {obj[flag]!r}")
+        for child in obj.values():
+            _require_nested_non_authority(child, label)
+    elif isinstance(obj, list | tuple):
+        for child in obj:
+            _require_nested_non_authority(child, label)
+
+
+def _is_macos_system_alias(part: Path) -> bool:
+    return (
+        sys.platform == "darwin"
+        and part.parent == Path("/")
+        and part.name in {"var", "tmp"}
+        and part.resolve() == Path("/private") / part.name
+    )
+
+
+def _reject_symlink_ancestors(path: Path, label: str) -> None:
+    """Refuse symlinks on ``path`` or any ancestor (allowing macOS ``/var`` and ``/tmp``)."""
+    abs_path = path.absolute()
+    for part in (path, abs_path, *abs_path.parents):
+        if part.is_symlink() and not _is_macos_system_alias(part):
+            raise ValueError(f"refusing symlink component in {label}: {part}")
+
+
+def _unique_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key rejected: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_json_float_or_const(token: str) -> NoReturn:
+    raise ValueError(f"non-integer or nonstandard JSON number rejected: {token!r}")
+
+
+def _strict_json_loads(raw: bytes) -> object:
+    """Parse JSON bytes strictly, rejecting floats, NaN/Infinity, and duplicate keys."""
+    try:
+        return json.loads(
+            raw,
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_json_float_or_const,
+            parse_float=_reject_json_float_or_const,
+        )
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"invalid lifecycle JSON: {exc}") from exc
+
+
+def lifecycle_pool_key_for_candidate(candidate: RethBurnRouteCandidate) -> str:
+    """Resolve the canonical lifecycle-model pool key for one ``RethBurnRouteCandidate``."""
+    if not isinstance(candidate, RethBurnRouteCandidate):
+        raise TypeError(
+            f"candidate must be a RethBurnRouteCandidate, got {type(candidate).__name__}"
+        )
+    if candidate.route_family == "direct_single" and len(candidate.pool_ids) == 1:
+        return candidate.pool_ids[0]
+    if candidate.route_family == "wsteth_two_hop" and candidate.pool_ids:
+        return candidate.pool_ids[-1]
+    if candidate.route_family == "direct_split" and candidate.pool_ids:
+        return "direct_split:" + "+".join(sorted(candidate.pool_ids))
+    if candidate.route_family == "light_inventory":
+        return "light_inventory"
+    return candidate.pool_ids[-1] if candidate.pool_ids else candidate.route_id
+
+
+def verify_lifecycle_model_payload(
+    raw_model: object,
+    *,
+    fast_lag_blocks: int = DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
+    slow_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
+    label: str = "lifecycle_model",
+) -> dict[str, Any]:
+    """Fail-closed verification of a sealed ``oasis.opportunity-lifecycle-model.v1`` mapping."""
+    checked_fast = _require_strict_int(fast_lag_blocks, "fast_lag_blocks", low=1)
+    checked_slow = _require_strict_int(slow_lag_blocks, "slow_lag_blocks", low=1)
+    model_obj: object = (
+        raw_model.to_dict() if isinstance(raw_model, OpportunityLifecycleModel) else raw_model
+    )
+    if not isinstance(model_obj, Mapping):
+        raise ValueError(f"{label} must be a mapping or OpportunityLifecycleModel")
+    model_dict = dict(model_obj)
+    try:
+        _assert_no_floats(model_dict, label)
+    except TypeError as exc:
+        raise ValueError(str(exc)) from exc
+    _require_nested_non_authority(model_dict, label)
+    if not verify_lifecycle_model_seal(model_dict):
+        raise ValueError(f"{label} seal verification failed")
+
+    raw_lags = model_dict.get("lags")
+    if not isinstance(raw_lags, list) or not raw_lags:
+        raise ValueError(f"{label}.lags must be a non-empty list of positive ints")
+    validated_lags: set[int] = set()
+    for idx, entry in enumerate(raw_lags):
+        try:
+            lag_val = _require_strict_int(entry, f"{label}.lags[{idx}]", low=1)
+        except TypeError as exc:
+            raise ValueError(str(exc)) from exc
+        if lag_val in validated_lags:
+            raise ValueError(f"{label}.lags contains duplicate lag {lag_val}")
+        validated_lags.add(lag_val)
+    if checked_fast not in validated_lags:
+        raise ValueError(
+            f"{label}.lags ({sorted(validated_lags)}) missing fast_lag_blocks={checked_fast}"
+        )
+    if checked_slow not in validated_lags:
+        raise ValueError(
+            f"{label}.lags ({sorted(validated_lags)}) missing slow_lag_blocks={checked_slow}"
+        )
+
+    raw_pools = model_dict.get("pools")
+    if not isinstance(raw_pools, Mapping):
+        raise ValueError(f"{label}.pools must be a mapping")
+    raw_pool_count = model_dict.get("pool_count")
+    if type(raw_pool_count) is not int or raw_pool_count != len(raw_pools):
+        raise ValueError(f"{label}.pool_count disagrees with pools length")
+
+    required_lags = tuple(sorted({checked_fast, checked_slow}))
+    for pool_id, profile in raw_pools.items():
+        if type(pool_id) is not str or not pool_id or pool_id != pool_id.lower():
+            raise ValueError(f"{label}.pools contains invalid pool_id key {pool_id!r}")
+        if not isinstance(profile, Mapping):
+            raise ValueError(f"{label}.pools[{pool_id!r}] must be a mapping")
+        if type(profile.get("sufficient_samples")) is not bool:
+            raise ValueError(f"{label}.pools[{pool_id!r}].sufficient_samples must be a strict bool")
+        lag_metrics = profile.get("lag_metrics")
+        if not isinstance(lag_metrics, Mapping):
+            raise ValueError(f"{label}.pools[{pool_id!r}].lag_metrics must be a mapping")
+        for req_lag in required_lags:
+            lag_entry: object = lag_metrics.get(str(req_lag))
+            if lag_entry is None:
+                lag_entry = lag_metrics.get(req_lag)
+            if not isinstance(lag_entry, Mapping):
+                raise ValueError(
+                    f"{label}.pools[{pool_id!r}].lag_metrics missing required lag {req_lag}"
+                )
+            raw_rate = lag_entry.get("survival_net_rate_bps")
+            if raw_rate is not None and (
+                type(raw_rate) is not int or not 0 <= raw_rate <= BPS_DENOM
+            ):
+                raise ValueError(
+                    f"{label}.pools[{pool_id!r}].lag_metrics[{req_lag}].survival_net_rate_bps "
+                    f"must be None or strict int in 0..{BPS_DENOM}"
+                )
+    return model_dict
+
+
+def _verify_and_unwrap_lifecycle_report(
+    parsed: Mapping[str, Any],
+    *,
+    fast_lag_blocks: int,
+    slow_lag_blocks: int,
+    label: str = "lifecycle_report",
+) -> dict[str, Any]:
+    try:
+        _assert_no_floats(parsed, label)
+    except TypeError as exc:
+        raise ValueError(str(exc)) from exc
+    _require_nested_non_authority(parsed, label)
+    for flag in _RUST_ARBITER_AUTHORITY_FLAGS:
+        if parsed.get(flag) is not False:
+            raise ValueError(f"{label} carries unauthorized flag {flag!r}: {parsed.get(flag)!r}")
+    if type(parsed.get("chain_id")) is not int or parsed["chain_id"] != _ETHEREUM_MAINNET_CHAIN_ID:
+        raise ValueError(f"{label} chain_id must be {_ETHEREUM_MAINNET_CHAIN_ID}")
+    recorded_sha = parsed.get("report_sha256")
+    if type(recorded_sha) is not str or _SHA256_RE.fullmatch(recorded_sha) is None:
+        raise ValueError(f"{label} missing valid report_sha256")
+    body = {k: v for k, v in parsed.items() if k != "report_sha256"}
+    if sha256_hex(canonical_json(body)) != recorded_sha:
+        raise ValueError(f"{label} report_sha256 verification failed")
+    return verify_lifecycle_model_payload(
+        parsed.get("lifecycle_model"),
+        fast_lag_blocks=fast_lag_blocks,
+        slow_lag_blocks=slow_lag_blocks,
+        label=f"{label}.lifecycle_model",
+    )
+
+
+def resolve_verified_lifecycle_model(
+    lifecycle_model: OpportunityLifecycleModel | Mapping[str, Any],
+    *,
+    fast_lag_blocks: int = DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
+    slow_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
+) -> dict[str, Any]:
+    """Verify and unwrap either a sealed lifecycle model or sealed lifecycle report mapping."""
+    checked_fast = _require_strict_int(fast_lag_blocks, "fast_lag_blocks", low=1)
+    checked_slow = _require_strict_int(slow_lag_blocks, "slow_lag_blocks", low=1)
+    if isinstance(lifecycle_model, OpportunityLifecycleModel):
+        return verify_lifecycle_model_payload(
+            lifecycle_model.to_dict(),
+            fast_lag_blocks=checked_fast,
+            slow_lag_blocks=checked_slow,
+            label="lifecycle_model",
+        )
+    if not isinstance(lifecycle_model, Mapping):
+        raise TypeError(
+            "lifecycle_model must be an OpportunityLifecycleModel or Mapping, "
+            f"got {type(lifecycle_model).__name__}"
+        )
+    schema = lifecycle_model.get("schema")
+    if schema == LIFECYCLE_MODEL_SCHEMA:
+        return verify_lifecycle_model_payload(
+            lifecycle_model,
+            fast_lag_blocks=checked_fast,
+            slow_lag_blocks=checked_slow,
+            label="lifecycle_model",
+        )
+    if schema == LIFECYCLE_REPORT_SCHEMA:
+        return _verify_and_unwrap_lifecycle_report(
+            lifecycle_model,
+            fast_lag_blocks=checked_fast,
+            slow_lag_blocks=checked_slow,
+            label="lifecycle_report",
+        )
+    raise ValueError(
+        f"unsupported lifecycle model schema {schema!r}: expected "
+        f"{LIFECYCLE_MODEL_SCHEMA!r} or {LIFECYCLE_REPORT_SCHEMA!r}"
+    )
+
+
+def load_and_verify_lifecycle_model_json(
+    path: Path,
+    *,
+    fast_lag_blocks: int = DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
+    slow_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
+) -> dict[str, Any]:
+    """Load & verify a sealed lifecycle model or report JSON fail-closed (no symlinks, bounded)."""
+    checked_fast = _require_strict_int(fast_lag_blocks, "fast_lag_blocks", low=1)
+    checked_slow = _require_strict_int(slow_lag_blocks, "slow_lag_blocks", low=1)
+    if not isinstance(path, Path):
+        raise TypeError(f"lifecycle_model_json must be a Path, got {type(path).__name__}")
+    _reject_symlink_ancestors(path, "--lifecycle-model-json")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"missing or symlinked lifecycle model JSON: {path}")
+    info = path.lstat()
+    if info.st_size > MAX_LIFECYCLE_MODEL_BYTES:
+        raise ValueError(
+            f"lifecycle model JSON exceeds {MAX_LIFECYCLE_MODEL_BYTES} bytes: {path.name}"
+        )
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, open_flags)
+    except OSError as exc:
+        raise ValueError(f"failed to open lifecycle model JSON safely: {path}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"lifecycle model JSON must be a regular file: {path}")
+        if st.st_size > MAX_LIFECYCLE_MODEL_BYTES:
+            raise ValueError(
+                f"lifecycle model JSON exceeds {MAX_LIFECYCLE_MODEL_BYTES} bytes: {path.name}"
+            )
+    except Exception:
+        os.close(fd)
+        raise
+
+    with os.fdopen(fd, "rb") as handle:
+        raw = handle.read(MAX_LIFECYCLE_MODEL_BYTES + 1)
+    if len(raw) > MAX_LIFECYCLE_MODEL_BYTES:
+        raise ValueError(
+            f"lifecycle model JSON exceeds {MAX_LIFECYCLE_MODEL_BYTES} bytes: {path.name}"
+        )
+
+    parsed = _strict_json_loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("lifecycle model JSON must be a JSON object")
+    try:
+        _assert_no_floats(parsed, "lifecycle_model_json")
+    except TypeError as exc:
+        raise ValueError(str(exc)) from exc
+    _require_nested_non_authority(parsed, "lifecycle_model_json")
+
+    return resolve_verified_lifecycle_model(
+        parsed,
+        fast_lag_blocks=checked_fast,
+        slow_lag_blocks=checked_slow,
+    )
+
+
+def apply_lifecycle_model_to_candidates(
+    candidates: Sequence[RethBurnRouteCandidate],
+    lifecycle_model: OpportunityLifecycleModel | Mapping[str, Any],
+    *,
+    fast_lag_blocks: int = DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
+    slow_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
+    revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
+    allow_uncalibrated: bool = False,
+) -> tuple[tuple[RethBurnRouteCandidate, ...], dict[str, Any]]:
+    """Pure-integer lifecycle calibration over route candidates before arbitration & Rust verify.
+
+    Calibrates every candidate whose canonical pool key exists in ``lifecycle_model["pools"]``
+    via :func:`oasis_agent.fastpath.opportunity_lifecycle.apply_lifecycle_to_candidate`, using
+    ``fast_lag_blocks`` for ``path_tier == "fast"`` and ``slow_lag_blocks`` for ``"slow"``.
+    Uncalibrated route families (such as ``light_inventory``) are preserved unadjusted while
+    explicitly tracked in ``metadata["uncalibrated_route_ids"]``.
+    """
+    if isinstance(candidates, str | bytes | bytearray | Mapping) or not isinstance(
+        candidates, Sequence
+    ):
+        raise TypeError("candidates must be a sequence of RethBurnRouteCandidate")
+    seen_route_ids: set[str] = set()
+    for idx, cand in enumerate(candidates):
+        if not isinstance(cand, RethBurnRouteCandidate):
+            raise TypeError(
+                f"candidates[{idx}] must be a RethBurnRouteCandidate, got {type(cand).__name__}"
+            )
+        if cand.route_id in seen_route_ids:
+            raise ValueError(f"duplicate route_id {cand.route_id!r} in candidates")
+        seen_route_ids.add(cand.route_id)
+
+    checked_fast = _require_strict_int(fast_lag_blocks, "fast_lag_blocks", low=1)
+    checked_slow = _require_strict_int(slow_lag_blocks, "slow_lag_blocks", low=1)
+    checked_revert_share = _require_strict_int(
+        revert_share_of_miss_bps,
+        "revert_share_of_miss_bps",
+        low=0,
+        high=BPS_DENOM,
+    )
+    checked_allow_uncalibrated = _require_strict_bool(allow_uncalibrated, "allow_uncalibrated")
+
+    verified_model = resolve_verified_lifecycle_model(
+        lifecycle_model,
+        fast_lag_blocks=checked_fast,
+        slow_lag_blocks=checked_slow,
+    )
+    pools_map: Mapping[str, Any] = verified_model["pools"]
+
+    calibrated_candidates: list[RethBurnRouteCandidate] = []
+    calibrated_route_ids: list[str] = []
+    uncalibrated_route_ids: list[str] = []
+    route_calibrations: dict[str, dict[str, Any]] = {}
+
+    for cand in candidates:
+        pool_key = lifecycle_pool_key_for_candidate(cand)
+        lag_blocks = checked_fast if cand.path_tier == "fast" else checked_slow
+        profile = pools_map.get(pool_key)
+        if profile is not None:
+            cal_cand = apply_lifecycle_to_candidate(
+                cand,
+                profile,
+                expected_inclusion_lag_blocks=lag_blocks,
+                revert_share_of_miss_bps=checked_revert_share,
+                allow_uncalibrated=checked_allow_uncalibrated,
+            )
+            calibrated_candidates.append(cal_cand)
+            calibrated_route_ids.append(cand.route_id)
+            route_calibrations[cand.route_id] = {
+                "calibrated": True,
+                "pool_key": pool_key,
+                "path_tier": cand.path_tier,
+                "lag_blocks": lag_blocks,
+                "sufficient_samples": bool(profile["sufficient_samples"]),
+                "scheduling_tier": profile.get("scheduling_tier"),
+                "raw_win_prob_bps": cand.win_prob_bps,
+                "raw_revert_prob_bps": cand.revert_prob_bps,
+                "calibrated_win_prob_bps": cal_cand.win_prob_bps,
+                "calibrated_revert_prob_bps": cal_cand.revert_prob_bps,
+            }
+        else:
+            calibrated_candidates.append(cand)
+            uncalibrated_route_ids.append(cand.route_id)
+            route_calibrations[cand.route_id] = {
+                "calibrated": False,
+                "pool_key": pool_key,
+                "path_tier": cand.path_tier,
+                "lag_blocks": lag_blocks,
+                "sufficient_samples": None,
+                "scheduling_tier": None,
+                "raw_win_prob_bps": cand.win_prob_bps,
+                "raw_revert_prob_bps": cand.revert_prob_bps,
+                "calibrated_win_prob_bps": cand.win_prob_bps,
+                "calibrated_revert_prob_bps": cand.revert_prob_bps,
+            }
+
+    metadata: dict[str, Any] = {
+        "model_sha256": verified_model["model_sha256"],
+        "fast_lag_blocks": checked_fast,
+        "slow_lag_blocks": checked_slow,
+        "revert_share_of_miss_bps": checked_revert_share,
+        "allow_uncalibrated": checked_allow_uncalibrated,
+        "calibrated_route_ids": calibrated_route_ids,
+        "uncalibrated_route_ids": uncalibrated_route_ids,
+        "route_calibrations": route_calibrations,
+        **_authority_flags(),
+    }
+    _assert_no_floats(metadata, "lifecycle_calibration")
+    return tuple(calibrated_candidates), metadata
 
 
 def _validate_rust_consensus_check(
@@ -1110,6 +1531,10 @@ def verify_selection_seal(payload: Mapping[str, Any]) -> bool:
 
 __all__ = [
     "COMPETING_BLOCK_SCHEMA",
+    "DEFAULT_FAST_INCLUSION_LAG_BLOCKS",
+    "DEFAULT_SLOW_INCLUSION_LAG_BLOCKS",
+    "LIFECYCLE_REPORT_SCHEMA",
+    "MAX_LIFECYCLE_MODEL_BYTES",
     "RUST_ARBITER_ENGINE_SCHEMA",
     "SELECTION_SCHEMA",
     "SUBMISSION_LOCKED_REASON",
@@ -1118,9 +1543,14 @@ __all__ = [
     "DualEngineArbitrationMismatchError",
     "EnvelopeBuilder",
     "RustArbiterBridge",
+    "apply_lifecycle_model_to_candidates",
+    "lifecycle_pool_key_for_candidate",
+    "load_and_verify_lifecycle_model_json",
     "map_route_to_pbs_executor_mode",
+    "resolve_verified_lifecycle_model",
     "select_and_lock_pbs_route",
     "verify_competing_route_blocked",
     "verify_decision_with_rust_arbiter",
+    "verify_lifecycle_model_payload",
     "verify_selection_seal",
 ]
