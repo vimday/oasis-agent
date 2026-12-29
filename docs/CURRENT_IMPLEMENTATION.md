@@ -1,6 +1,6 @@
 # 当前实现与验证边界
 
-更新于 2026-12-29。这里记录已实现能力、已验证结果和待解决问题。发布资格以具体代码、
+更新于 2026-12-30。这里记录已实现能力、已验证结果和待解决问题。发布资格以具体代码、
 配置、当前证据和授权为准。历史验收记录适用于其原始范围。
 
 ## 当前工作
@@ -84,6 +84,11 @@
 
 ## 证据导航
 
+- 12 月 30 日，[Wave 38 · PR #5 主干合入、全三路径 Osaka 实链执行（`150,211 gas`）、`92.3 us` Rust 精简裁决内核与 77 轮三执行器结项雷达](verification/WAVE38_3PATH_OSAKA_INVENTORY_SUB100US_VERDICT_AND_CLOSEOUT_20261230.md)。
+  在 Wave 37 经 PR #5 正式合入 `origin/main`（`02655cc`，文档 CI `52556716460` 4/4 全绿）基础上落地四项提交（`fc90c94`、`50a5fb0`、`a1c3d75`、`9a46c1d`，分支 `wave38/3path-inventory-osaka-sub150us-verdict-and-closeout`，CI `52565429435` **4/4 全绿**，连续 **12 个 Wave 27–38 全绿**；**9,765** 项 Python / 138 个子测试 / 227 项合约 / **126 项 Rust** / 12 前端模块全通过，Bandit 257,377 行 / Slither 0 告警）：
+  （1）[run_reth_dynamic_pbs_drill.py](../scripts/run_reth_dynamic_pbs_drill.py) 新增 `--execute-inventory-onchain`，在 Aleph Docker Osaka Anvil 真实以太坊主网块 `26,737,112`（`ebbc50ef…`，Aave v3 `aEthrETH` 非 DEX 供资，4/4 双引擎 Rust 共识 `145 us`，0 自竞价冲突，四账户 0 wei 残差）首次打通**全三路径实链执行**（`all_three_paths_executed_onchain = true`）：[OasisInventoryBurnExecutor.sol](../contracts/src/OasisInventoryBurnExecutor.sol) `executeInventoryBurnExact` 实测 **`150,211 gas`**（较 77 轮主网 `inventory_only` 中位 `273,431` 省 **`-45.06%`**、较 p25 `193,674` 省 **`-22.44%`**），`atomic_ekubo` `195,112 gas`（较中位 `-44.58%`），`atomic_wsteth_two_hop` `293,338 gas`（较中位 `-30.10%`）；
+  （2）[reth_joint_block.rs](../crates/oasis-core/src/reth_joint_block.rs)、[ffi.rs](../crates/oasis-core/src/ffi.rs) 与 [bridge.py](../src/oasis_agent/fastpath/bridge.py) 新增热路径精简裁决内核 `evaluate_reth_joint_block_verdict`（`2,669 B`，与完整管线 `decision_sha256` 逐位一致），将 Python 解码压缩 `17×` 至 `11.7 us`，Aleph i7-13700 首次突破百微秒达 **`p50 = 0.0923 ms`（`92.3 us`，`ffi = 64.2 us`，`79.21×` vs Python / `3.47×` vs 完整单次 FFI）**，Mac 本机 **`0.1131 ms`（`82.98×`）**；
+  （3）[build_reth_campaign_closeout.py](../scripts/build_reth_campaign_closeout.py)、[run_opportunity_radar.py](../scripts/run_opportunity_radar.py)、[routers_radar.py](../src/oasis_agent/server/routers_radar.py) 与 [radar.js](../src/oasis_agent/server/static/radar.js) 升级三执行器结项与只读控制台，完成 `PID 17609` **77/84 轮（`91.66%`、`46,528` 块 / `923` 笔收据 / `1,678.89 rETH` / `USD 0`）** 结项（`d96edf82…`）与 8 产物雷达（`f03ff81e…`，14 哈希 + FastAPI 6/6 HTTP 200 + 5/5 Rust 差分核 0 误差）。所有通道保持 `execution_eligible: false`、`release_permitted: false` 及原直连 5 bps 门禁隔离不变。
 - 12 月 29 日，[Wave 37 · PR #4 主干合入、`0.33 ms` 单次 FFI Turbo、Quad-Rust 实时主网 1-FFI vs 5-FFI 实测与 8 产物雷达](verification/WAVE37_SINGLE_FFI_TURBO_QUAD_RUST_AND_8ARTIFACT_RADAR_20261229.md)。
   在 Wave 36 经 PR #4 正式合入 `origin/main`（`9d29b27`，文档 CI `52536411532` 4/4 全绿）基础上落地三项提交（`618207a`、`3ceaa9f`、`fbfbb58`，分支 `wave37/single-ffi-turbo-live-shadow-and-8artifact-radar`，CI `52552650397` **4/4 全绿**，连续 **11 个 Wave 27–37 首次推送 4/4 全绿**；**9,731** 项 Python / 138 个子测试 / 227 项合约 / **123 项 Rust** / 12 前端模块全通过，Bandit 256,025 行 / Slither 0 告警）：
   （1）[reth_joint_block.rs](../crates/oasis-core/src/reth_joint_block.rs) 与 [bridge.py](../src/oasis_agent/fastpath/bridge.py) 升级 Turbo 紧凑线协议（`20,112 B -> 11,566 B`，`-42.5%`）与融合零闭包解码器，Mac 单次 FFI 延迟压降至 **`p50 = 0.3341 ms`（纯 FFI 首次突破亚百微秒 `97.9 us`，`28.11×`；独立 `0.3241 ms` / `29.20×`）**、Aleph i7-13700 **`p50 = 0.3272 ms`（`p95 = 0.3898 ms`，纯 FFI `104.0 us`，`23.14×`）**；
