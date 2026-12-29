@@ -32,9 +32,14 @@ from types import MappingProxyType
 from typing import Any, Final, Literal, NoReturn, cast
 
 import certifi
+from eth_abi.abi import encode as abi_encode
+from eth_hash.auto import keccak
 
-from ..models.common import canonical_json, sha256_hex
+from ..models.common import canonical_json, normalize_address, sha256_hex
 from ..rpc.budget import BudgetPolicy, RpcBudget
+from .burn_competition import RETH_TOKEN as CANONICAL_RETH_TOKEN
+from .reth_wsteth_hop import WSTETH_TOKEN as CANONICAL_WSTETH_TOKEN
+from .reth_wsteth_hop import ZERO_ADDRESS as CANONICAL_ZERO_ADDRESS
 
 ETHEREUM_MAINNET_CHAIN_ID: Final[int] = 1
 BPS_SCALE: Final[int] = 10_000
@@ -57,6 +62,7 @@ PbsExecutorMode = Literal[
     "atomic_split_ekubo_univ4",
     "atomic_split_univ4_univ3",
     "atomic_tri_split",
+    "atomic_wsteth_two_hop",
 ]
 
 ALLOWED_SIMULATION_METHODS: Final[frozenset[str]] = frozenset({"eth_callBundle", "mev_simBundle"})
@@ -68,6 +74,7 @@ ALLOWED_EXECUTOR_MODES: Final[frozenset[str]] = frozenset(
         "atomic_split_ekubo_univ4",
         "atomic_split_univ4_univ3",
         "atomic_tri_split",
+        "atomic_wsteth_two_hop",
     }
 )
 ATOMIC_EXECUTOR_MODES: Final[frozenset[str]] = frozenset(
@@ -77,6 +84,7 @@ ATOMIC_EXECUTOR_MODES: Final[frozenset[str]] = frozenset(
         "atomic_split_ekubo_univ4",
         "atomic_split_univ4_univ3",
         "atomic_tri_split",
+        "atomic_wsteth_two_hop",
     }
 )
 # Nested Ekubo.lock() -> UniV4.unlock() -> single rETH.burn() split executor mode.
@@ -85,6 +93,37 @@ SPLIT_EXECUTOR_MODE: Final[str] = "atomic_split_ekubo_univ4"
 SPLIT_UNIV4_UNIV3_EXECUTOR_MODE: Final[str] = "atomic_split_univ4_univ3"
 # Nested Ekubo.lock() -> UniV4.unlock() -> UniV3.swap() -> single rETH.burn() tri-split mode.
 TRI_SPLIT_EXECUTOR_MODE: Final[str] = "atomic_tri_split"
+# Nested Ekubo.lock() -> UniV4.unlock() ETH -> wstETH -> rETH two-hop burn executor mode.
+WSTETH_TWO_HOP_EXECUTOR_MODE: Final[str] = "atomic_wsteth_two_hop"
+
+# Pure-integer Solidity bounds & canonical ABI signature for `executeAtomicBurnWstethTwoHop`.
+WSTETH_TWO_HOP_MAX_MINIPOOLS: Final[int] = 8
+WSTETH_TWO_HOP_MAX_UINT64: Final[int] = (1 << 64) - 1
+WSTETH_TWO_HOP_MAX_UINT96: Final[int] = (1 << 96) - 1
+WSTETH_TWO_HOP_MAX_INT128: Final[int] = (1 << 127) - 1
+WSTETH_TWO_HOP_MAX_UINT256: Final[int] = (1 << 256) - 1
+WSTETH_TWO_HOP_EKUBO_MAX_SKIP_AHEAD: Final[int] = 0x7FFF_FFFF
+WSTETH_TWO_HOP_UNIV4_MAX_LP_FEE: Final[int] = 1_000_000
+WSTETH_TWO_HOP_UNIV4_MAX_TICK_SPACING: Final[int] = 32_767
+WSTETH_TWO_HOP_UNIV4_MIN_SQRT_PRICE_X96: Final[int] = 4_295_128_739
+WSTETH_TWO_HOP_UNIV4_MAX_SQRT_PRICE_X96: Final[int] = (
+    1_461_446_703_485_210_103_287_273_052_203_988_822_378_723_970_342
+)
+DEFAULT_WSTETH_TWO_HOP_EKUBO_POOL_CONFIG: Final[str] = (
+    "0x0000000000000000000000000000000000000000000346dc5d63886680000064"
+)
+DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE: Final[int] = 100
+DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING: Final[int] = 1
+WSTETH_TWO_HOP_TUPLE_ABI_TYPE: Final[str] = (
+    "(uint64,bytes32,uint96,uint32,(address,address,uint24,int24,address),"
+    "uint128,uint160,uint256,uint256,uint256,uint256,address[])"
+)
+WSTETH_TWO_HOP_FUNCTION_SIGNATURE: Final[str] = (
+    f"executeAtomicBurnWstethTwoHop({WSTETH_TWO_HOP_TUPLE_ABI_TYPE})"
+)
+WSTETH_TWO_HOP_FUNCTION_SELECTOR: Final[str] = (
+    "0x" + keccak(WSTETH_TWO_HOP_FUNCTION_SIGNATURE.encode("ascii"))[:4].hex()
+)
 # Optional simulation fields that only nested split/tri-split executors may report.
 _SPLIT_ONLY_SIM_FIELDS: Final[tuple[str, ...]] = (
     "ekubo_reth_swapped_wei",
@@ -102,6 +141,16 @@ _TRI_SPLIT_ONLY_SIM_FIELDS: Final[tuple[str, ...]] = (
     "univ3_weth_owed_wei",
     "univ3_swap_event_verified",
     "tri_venue_swap_events_verified",
+)
+# Optional simulation fields that only `atomic_wsteth_two_hop` may report.
+_TWO_HOP_ONLY_SIM_FIELDS: Final[tuple[str, ...]] = (
+    "executor_wsteth_before_wei",
+    "executor_wsteth_after_wei",
+    "ekubo_wsteth_out_wei",
+    "univ4_wsteth_in_wei",
+    "wsteth_transfer_wei",
+    "wsteth_transfer_event_verified",
+    "wsteth_conservation_verified",
 )
 FORBIDDEN_SUBMISSION_METHODS: Final[frozenset[str]] = frozenset(
     {
@@ -153,6 +202,13 @@ _SIM_RESULT_OPTIONAL_KEYS: Final[frozenset[str]] = frozenset(
         "univ3_weth_owed_wei",
         "univ3_swap_event_verified",
         "tri_venue_swap_events_verified",
+        "executor_wsteth_before_wei",
+        "executor_wsteth_after_wei",
+        "ekubo_wsteth_out_wei",
+        "univ4_wsteth_in_wei",
+        "wsteth_transfer_wei",
+        "wsteth_transfer_event_verified",
+        "wsteth_conservation_verified",
     }
 )
 _SIM_RESULT_ALLOWED_KEYS: Final[frozenset[str]] = (
@@ -224,6 +280,25 @@ def _validate_hash32(value: object, name: str) -> str:
     if type(value) is not str or _HASH32_RE.fullmatch(value) is None:
         raise ValueError(f"{name} must be a 32-byte 0x-prefixed hex hash")
     return value.lower()
+
+
+def _validate_address_strict(value: object, name: str, *, allow_zero: bool = False) -> str:
+    if type(value) is not str or not value:
+        raise ValueError(f"{name} must be a 20-byte 0x-prefixed address")
+    normalized = normalize_address(value)
+    if not allow_zero and normalized == CANONICAL_ZERO_ADDRESS:
+        raise ValueError(f"{name} must not be the zero address")
+    return normalized
+
+
+def _validate_ekubo_pool_config_hex(value: object, name: str = "ekubo_pool_config") -> str:
+    normalized = _validate_hash32(value, name)
+    raw = bytes.fromhex(normalized[2:])
+    if raw == b"\x00" * 32:
+        raise ValueError(f"{name} must not be all-zero")
+    if raw[:20] != b"\x00" * 20:
+        raise ValueError(f"{name} top 20 bytes (extension address) must be zero")
+    return normalized
 
 
 def _reject_json_float(token: str) -> NoReturn:
@@ -419,6 +494,282 @@ class PbsBundleEnvelope:
 
 
 @dataclass(frozen=True, slots=True)
+class WstethTwoHopBurnIntent:
+    """Validated pure-integer intent matching `OasisAtomicRethBurnExecutor.WstethTwoHopBurnParams`.
+
+    Carries zero signing or broadcast authority (`shadow_only=True`,
+    `execution_eligible=False`, `release_permitted=False`).
+    """
+
+    deadline: int
+    ekubo_pool_config: str
+    ekubo_sqrt_ratio_limit: int
+    ekubo_skip_ahead: int
+    univ4_currency0: str
+    univ4_currency1: str
+    univ4_fee: int
+    univ4_tick_spacing: int
+    reth_out_wei: int
+    univ4_sqrt_price_limit_x96: int
+    max_eth_owed_wei: int
+    min_reth_out_wei: int
+    bribe_wei: int
+    min_net_eth_wei: int
+    minipools: tuple[str, ...] = ()
+    univ4_hooks: str = CANONICAL_ZERO_ADDRESS
+    wsteth_address: str = CANONICAL_WSTETH_TOKEN
+    reth_address: str = CANONICAL_RETH_TOKEN
+    max_bribe_wei: int = DEFAULT_MAX_BRIBE_WEI
+    shadow_only: bool = True
+    execution_eligible: bool = False
+    release_permitted: bool = False
+
+    def __post_init__(self) -> None:
+        deadline = _check_strict_int(self.deadline, "deadline", positive=True)
+        if deadline > WSTETH_TWO_HOP_MAX_UINT64:
+            raise ValueError(f"deadline exceeds uint64 max ({WSTETH_TWO_HOP_MAX_UINT64})")
+
+        pool_cfg = _validate_ekubo_pool_config_hex(self.ekubo_pool_config, "ekubo_pool_config")
+        object.__setattr__(self, "ekubo_pool_config", pool_cfg)
+
+        sqrt_ratio_limit = _check_strict_int(
+            self.ekubo_sqrt_ratio_limit,
+            "ekubo_sqrt_ratio_limit",
+            positive=True,
+        )
+        if sqrt_ratio_limit > WSTETH_TWO_HOP_MAX_UINT96:
+            raise ValueError(
+                f"ekubo_sqrt_ratio_limit exceeds uint96 max ({WSTETH_TWO_HOP_MAX_UINT96})"
+            )
+
+        skip_ahead = _check_strict_int(
+            self.ekubo_skip_ahead,
+            "ekubo_skip_ahead",
+            non_negative=True,
+        )
+        if skip_ahead > WSTETH_TWO_HOP_EKUBO_MAX_SKIP_AHEAD:
+            raise ValueError(
+                f"ekubo_skip_ahead exceeds max ({WSTETH_TWO_HOP_EKUBO_MAX_SKIP_AHEAD})"
+            )
+
+        wsteth = _validate_address_strict(self.wsteth_address, "wsteth_address")
+        reth = _validate_address_strict(self.reth_address, "reth_address")
+        if int(wsteth, 16) >= int(reth, 16):
+            raise ValueError("wsteth_address must be strictly less than reth_address")
+        object.__setattr__(self, "wsteth_address", wsteth)
+        object.__setattr__(self, "reth_address", reth)
+
+        currency0 = _validate_address_strict(self.univ4_currency0, "univ4_currency0")
+        currency1 = _validate_address_strict(self.univ4_currency1, "univ4_currency1")
+        if currency0 != wsteth:
+            raise ValueError(f"univ4_currency0 must equal wsteth_address ({wsteth})")
+        if currency1 != reth:
+            raise ValueError(f"univ4_currency1 must equal reth_address ({reth})")
+        hooks = _validate_address_strict(self.univ4_hooks, "univ4_hooks", allow_zero=True)
+        if hooks != CANONICAL_ZERO_ADDRESS:
+            raise ValueError("univ4_hooks must be the zero address (hookless pool invariant)")
+        object.__setattr__(self, "univ4_currency0", currency0)
+        object.__setattr__(self, "univ4_currency1", currency1)
+        object.__setattr__(self, "univ4_hooks", hooks)
+
+        fee = _check_strict_int(self.univ4_fee, "univ4_fee", non_negative=True)
+        if fee > WSTETH_TWO_HOP_UNIV4_MAX_LP_FEE:
+            raise ValueError(f"univ4_fee exceeds max LP fee ({WSTETH_TWO_HOP_UNIV4_MAX_LP_FEE})")
+
+        tick_spacing = _check_strict_int(
+            self.univ4_tick_spacing,
+            "univ4_tick_spacing",
+            positive=True,
+        )
+        if tick_spacing > WSTETH_TWO_HOP_UNIV4_MAX_TICK_SPACING:
+            raise ValueError(
+                f"univ4_tick_spacing exceeds max ({WSTETH_TWO_HOP_UNIV4_MAX_TICK_SPACING})"
+            )
+
+        reth_out = _check_strict_int(self.reth_out_wei, "reth_out_wei", positive=True)
+        if reth_out > WSTETH_TWO_HOP_MAX_INT128:
+            raise ValueError(f"reth_out_wei exceeds int128 max ({WSTETH_TWO_HOP_MAX_INT128})")
+
+        sqrt_price_limit = _check_strict_int(
+            self.univ4_sqrt_price_limit_x96,
+            "univ4_sqrt_price_limit_x96",
+            positive=True,
+        )
+        if not (
+            WSTETH_TWO_HOP_UNIV4_MIN_SQRT_PRICE_X96
+            < sqrt_price_limit
+            < WSTETH_TWO_HOP_UNIV4_MAX_SQRT_PRICE_X96
+        ):
+            raise ValueError("univ4_sqrt_price_limit_x96 must lie strictly within (MIN, MAX)")
+
+        max_eth_owed = _check_strict_int(self.max_eth_owed_wei, "max_eth_owed_wei", positive=True)
+        if max_eth_owed > WSTETH_TWO_HOP_MAX_UINT256:
+            raise ValueError("max_eth_owed_wei exceeds uint256 max")
+
+        min_reth_out = _check_strict_int(
+            self.min_reth_out_wei,
+            "min_reth_out_wei",
+            non_negative=True,
+        )
+        if min_reth_out > WSTETH_TWO_HOP_MAX_UINT256:
+            raise ValueError("min_reth_out_wei exceeds uint256 max")
+
+        max_bribe = _check_strict_int(self.max_bribe_wei, "max_bribe_wei", non_negative=True)
+        if max_bribe > WSTETH_TWO_HOP_MAX_UINT64:
+            raise ValueError(f"max_bribe_wei exceeds uint64 max ({WSTETH_TWO_HOP_MAX_UINT64})")
+        bribe = _check_strict_int(self.bribe_wei, "bribe_wei", non_negative=True)
+        if bribe > max_bribe:
+            raise ValueError(f"bribe_wei ({bribe}) exceeds max_bribe_wei ({max_bribe})")
+
+        min_net_eth = _check_strict_int(self.min_net_eth_wei, "min_net_eth_wei", positive=True)
+        if min_net_eth > WSTETH_TWO_HOP_MAX_UINT256:
+            raise ValueError("min_net_eth_wei exceeds uint256 max")
+
+        if type(self.minipools) is not tuple:
+            raise TypeError("minipools must be a tuple of addresses")
+        if len(self.minipools) > WSTETH_TWO_HOP_MAX_MINIPOOLS:
+            raise ValueError(
+                f"minipools count ({len(self.minipools)}) exceeds max "
+                f"({WSTETH_TWO_HOP_MAX_MINIPOOLS})"
+            )
+        normalized_minipools = tuple(
+            _validate_address_strict(mp, f"minipools[{idx}]")
+            for idx, mp in enumerate(self.minipools)
+        )
+        object.__setattr__(self, "minipools", normalized_minipools)
+
+        if _check_strict_bool(self.shadow_only, "shadow_only") is not True:
+            raise ValueError("shadow_only must be True")
+        if _check_strict_bool(self.execution_eligible, "execution_eligible") is not False:
+            raise ValueError("execution_eligible must be False")
+        if _check_strict_bool(self.release_permitted, "release_permitted") is not False:
+            raise ValueError("release_permitted must be False")
+
+
+def _assert_wsteth_two_hop_intent_valid(intent: WstethTwoHopBurnIntent) -> None:
+    """Defense-in-depth re-validation against bypassed `object.__new__` instances."""
+    if not isinstance(intent, WstethTwoHopBurnIntent):
+        raise TypeError(f"intent must be a WstethTwoHopBurnIntent, got {type(intent).__name__}")
+    WstethTwoHopBurnIntent(
+        deadline=intent.deadline,
+        ekubo_pool_config=intent.ekubo_pool_config,
+        ekubo_sqrt_ratio_limit=intent.ekubo_sqrt_ratio_limit,
+        ekubo_skip_ahead=intent.ekubo_skip_ahead,
+        univ4_currency0=intent.univ4_currency0,
+        univ4_currency1=intent.univ4_currency1,
+        univ4_fee=intent.univ4_fee,
+        univ4_tick_spacing=intent.univ4_tick_spacing,
+        reth_out_wei=intent.reth_out_wei,
+        univ4_sqrt_price_limit_x96=intent.univ4_sqrt_price_limit_x96,
+        max_eth_owed_wei=intent.max_eth_owed_wei,
+        min_reth_out_wei=intent.min_reth_out_wei,
+        bribe_wei=intent.bribe_wei,
+        min_net_eth_wei=intent.min_net_eth_wei,
+        minipools=intent.minipools,
+        univ4_hooks=intent.univ4_hooks,
+        wsteth_address=intent.wsteth_address,
+        reth_address=intent.reth_address,
+        max_bribe_wei=intent.max_bribe_wei,
+        shadow_only=intent.shadow_only,
+        execution_eligible=intent.execution_eligible,
+        release_permitted=intent.release_permitted,
+    )
+
+
+def encode_wsteth_two_hop_burn_calldata(intent: WstethTwoHopBurnIntent) -> str:
+    """Pure-integer ABI encoder for `OasisAtomicRethBurnExecutor.executeAtomicBurnWstethTwoHop`.
+
+    Matches the exact Solidity ABI signature:
+    `executeAtomicBurnWstethTwoHop((uint64,bytes32,uint96,uint32,(address,address,uint24,int24,address),uint128,uint160,uint256,uint256,uint256,uint256,address[]))`.
+    """
+    _assert_wsteth_two_hop_intent_valid(intent)
+    selector = bytes.fromhex(WSTETH_TWO_HOP_FUNCTION_SELECTOR[2:])
+    pool_config_bytes = bytes.fromhex(intent.ekubo_pool_config[2:])
+    encoded_args = abi_encode(
+        [WSTETH_TWO_HOP_TUPLE_ABI_TYPE],
+        [
+            (
+                intent.deadline,
+                pool_config_bytes,
+                intent.ekubo_sqrt_ratio_limit,
+                intent.ekubo_skip_ahead,
+                (
+                    intent.univ4_currency0,
+                    intent.univ4_currency1,
+                    intent.univ4_fee,
+                    intent.univ4_tick_spacing,
+                    intent.univ4_hooks,
+                ),
+                intent.reth_out_wei,
+                intent.univ4_sqrt_price_limit_x96,
+                intent.max_eth_owed_wei,
+                intent.min_reth_out_wei,
+                intent.bribe_wei,
+                intent.min_net_eth_wei,
+                list(intent.minipools),
+            )
+        ],
+    )
+    return "0x" + (selector + encoded_args).hex()
+
+
+def build_wsteth_two_hop_bundle_envelope(
+    intent: WstethTwoHopBurnIntent,
+    *,
+    raw_txs: tuple[str, ...],
+    target_block: int,
+    state_block_number: int,
+    min_timestamp: int,
+    max_timestamp: int,
+    expected_gross_wei: int,
+    max_fee_per_gas_wei: int,
+    max_priority_fee_per_gas_wei: int = 0,
+    gas_limit: int = 1_000_000,
+    builder_targets: tuple[str, ...] | None = None,
+    chain_id: int = ETHEREUM_MAINNET_CHAIN_ID,
+    policy: PbsBundlePolicy | None = None,
+) -> PbsBundleEnvelope:
+    """Construct a fail-closed shadow `PbsBundleEnvelope` for `atomic_wsteth_two_hop`.
+
+    Enforces `WstethTwoHopBurnIntent` bounds, optional policy bribe cap, and locked
+    `shadow_only=True`, `execution_eligible=False`, `release_permitted=False`.
+    """
+    _assert_wsteth_two_hop_intent_valid(intent)
+    if policy is not None:
+        if not isinstance(policy, PbsBundlePolicy):
+            raise TypeError(f"policy must be a PbsBundlePolicy, got {type(policy).__name__}")
+        if intent.bribe_wei > policy.max_bribe_wei:
+            raise ValueError(
+                f"intent.bribe_wei ({intent.bribe_wei}) exceeds "
+                f"policy.max_bribe_wei ({policy.max_bribe_wei})"
+            )
+    resolved_targets = (
+        tuple(endpoint.name for endpoint in DEFAULT_PBS_BUILDER_CATALOG)
+        if builder_targets is None
+        else builder_targets
+    )
+    return PbsBundleEnvelope(
+        chain_id=chain_id,
+        target_block=target_block,
+        state_block_number=state_block_number,
+        min_timestamp=min_timestamp,
+        max_timestamp=max_timestamp,
+        raw_txs=raw_txs,
+        reverting_tx_hashes=(),
+        expected_bribe_wei=intent.bribe_wei,
+        expected_gross_wei=expected_gross_wei,
+        max_fee_per_gas_wei=max_fee_per_gas_wei,
+        max_priority_fee_per_gas_wei=max_priority_fee_per_gas_wei,
+        gas_limit=gas_limit,
+        builder_targets=resolved_targets,
+        shadow_only=True,
+        execution_eligible=False,
+        release_permitted=False,
+        executor_mode="atomic_wsteth_two_hop",
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class BundleValidationVerdict:
     """Deterministic pre-simulation admission verdict for a PBS bundle envelope."""
 
@@ -483,6 +834,13 @@ class BundleSimulationResult:
     univ3_weth_owed_wei: int | None = None
     univ3_swap_event_verified: bool | None = None
     tri_venue_swap_events_verified: bool | None = None
+    executor_wsteth_before_wei: int | None = None
+    executor_wsteth_after_wei: int | None = None
+    ekubo_wsteth_out_wei: int | None = None
+    univ4_wsteth_in_wei: int | None = None
+    wsteth_transfer_wei: int | None = None
+    wsteth_transfer_event_verified: bool | None = None
+    wsteth_conservation_verified: bool | None = None
 
     def __post_init__(self) -> None:
         status = _check_strict_int(self.status, "status", non_negative=True)
@@ -512,6 +870,11 @@ class BundleSimulationResult:
             "univ4_reth_swapped_wei",
             "univ3_reth_swapped_wei",
             "univ3_weth_owed_wei",
+            "executor_wsteth_before_wei",
+            "executor_wsteth_after_wei",
+            "ekubo_wsteth_out_wei",
+            "univ4_wsteth_in_wei",
+            "wsteth_transfer_wei",
         ):
             opt_val = getattr(self, field_name)
             if opt_val is not None:
@@ -524,6 +887,8 @@ class BundleSimulationResult:
             "single_burn_verified",
             "univ3_swap_event_verified",
             "tri_venue_swap_events_verified",
+            "wsteth_transfer_event_verified",
+            "wsteth_conservation_verified",
         ):
             opt_flag = getattr(self, bool_field)
             if opt_flag is not None:
@@ -627,6 +992,13 @@ def parse_bundle_simulation_result(raw: str | bytes | Mapping[str, Any]) -> Bund
         univ3_weth_owed_wei=parsed.get("univ3_weth_owed_wei"),
         univ3_swap_event_verified=parsed.get("univ3_swap_event_verified"),
         tri_venue_swap_events_verified=parsed.get("tri_venue_swap_events_verified"),
+        executor_wsteth_before_wei=parsed.get("executor_wsteth_before_wei"),
+        executor_wsteth_after_wei=parsed.get("executor_wsteth_after_wei"),
+        ekubo_wsteth_out_wei=parsed.get("ekubo_wsteth_out_wei"),
+        univ4_wsteth_in_wei=parsed.get("univ4_wsteth_in_wei"),
+        wsteth_transfer_wei=parsed.get("wsteth_transfer_wei"),
+        wsteth_transfer_event_verified=parsed.get("wsteth_transfer_event_verified"),
+        wsteth_conservation_verified=parsed.get("wsteth_conservation_verified"),
     )
 
 
@@ -670,6 +1042,7 @@ def validate_pbs_bundle_envelope(
     executor_mode: PbsExecutorMode | None = None,
     executor_eth_before_wei: int | None = None,
     executor_reth_before_wei: int | None = None,
+    executor_wsteth_before_wei: int | None = None,
 ) -> BundleValidationVerdict:
     """Fail-closed pre-simulation validation of a PBS bundle envelope against policy.
 
@@ -709,6 +1082,12 @@ def validate_pbs_bundle_envelope(
         _check_strict_int(executor_eth_before_wei, "executor_eth_before_wei", non_negative=True)
     if executor_reth_before_wei is not None:
         _check_strict_int(executor_reth_before_wei, "executor_reth_before_wei", non_negative=True)
+    if executor_wsteth_before_wei is not None:
+        _check_strict_int(
+            executor_wsteth_before_wei,
+            "executor_wsteth_before_wei",
+            non_negative=True,
+        )
 
     reasons: list[str] = []
 
@@ -741,6 +1120,12 @@ def validate_pbs_bundle_envelope(
             reasons.append("non_zero_atomic_eth_inventory")
         if executor_reth_before_wei != 0:
             reasons.append("non_zero_atomic_reth_inventory")
+    if (
+        active_mode == WSTETH_TWO_HOP_EXECUTOR_MODE
+        and executor_wsteth_before_wei is not None
+        and executor_wsteth_before_wei != 0
+    ):
+        reasons.append("non_zero_atomic_wsteth_inventory")
 
     if envelope.target_block != envelope.state_block_number + 1:
         reasons.append("target_block_not_next")
@@ -1140,6 +1525,93 @@ def _tri_split_simulation_reasons(sim_result: BundleSimulationResult) -> list[st
     return reasons
 
 
+def _wsteth_two_hop_simulation_reasons(sim_result: BundleSimulationResult) -> list[str]:
+    """Fail-closed ETH -> wstETH -> rETH two-hop checks (0-wei conservation & 3-asset residual).
+
+    Enforces single `TokensBurned`, verified Ekubo `log0` + direct `wstETH` ERC-20 transfer +
+    UniV4 `Swap`, exact 0-wei `wstETH` conservation (`ekubo_wsteth_out == transfer == univ4_in`),
+    `0 wei` wstETH starting balance and post residual, and strictly positive rETH swapped on leg 2.
+    """
+    reasons: list[str] = []
+    if sim_result.status != 1 or sim_result.reverting is not False:
+        return reasons
+
+    wsteth_before = sim_result.executor_wsteth_before_wei
+    if wsteth_before is None:
+        reasons.append("two_hop_wsteth_balance_missing")
+    else:
+        _check_strict_int(wsteth_before, "sim_result.executor_wsteth_before_wei", non_negative=True)
+        if wsteth_before != 0:
+            reasons.append("two_hop_non_zero_wsteth_inventory_start")
+
+    wsteth_after = sim_result.executor_wsteth_after_wei
+    if wsteth_after is None:
+        reasons.append("two_hop_wsteth_post_balance_missing")
+    else:
+        _check_strict_int(wsteth_after, "sim_result.executor_wsteth_after_wei", non_negative=True)
+        if wsteth_after != 0:
+            reasons.append("two_hop_non_zero_wsteth_residual")
+
+    burn_count = sim_result.tokens_burned_event_count
+    if burn_count is None:
+        reasons.append("two_hop_burn_event_missing")
+    else:
+        _check_strict_int(burn_count, "sim_result.tokens_burned_event_count", non_negative=True)
+        if burn_count == 0:
+            reasons.append("two_hop_burn_event_missing")
+        elif burn_count > 1:
+            reasons.append("two_hop_multiple_burns_detected")
+
+    single_burn = sim_result.single_burn_verified
+    if single_burn is None or _check_strict_bool(single_burn, "single_burn_verified") is False:
+        reasons.append("two_hop_single_burn_unverified")
+
+    ekubo_ok = sim_result.ekubo_swap_event_verified
+    if ekubo_ok is None or _check_strict_bool(ekubo_ok, "ekubo_swap_event_verified") is False:
+        reasons.append("two_hop_ekubo_swap_event_unverified")
+
+    univ4_ok = sim_result.univ4_swap_event_verified
+    if univ4_ok is None or _check_strict_bool(univ4_ok, "univ4_swap_event_verified") is False:
+        reasons.append("two_hop_univ4_swap_event_unverified")
+
+    transfer_ok = sim_result.wsteth_transfer_event_verified
+    if (
+        transfer_ok is None
+        or _check_strict_bool(transfer_ok, "wsteth_transfer_event_verified") is False
+    ):
+        reasons.append("two_hop_wsteth_transfer_event_unverified")
+
+    conservation_ok = sim_result.wsteth_conservation_verified
+    if (
+        conservation_ok is None
+        or _check_strict_bool(conservation_ok, "wsteth_conservation_verified") is False
+    ):
+        reasons.append("two_hop_wsteth_conservation_unverified")
+
+    ekubo_wsteth_out = sim_result.ekubo_wsteth_out_wei
+    wsteth_transfer = sim_result.wsteth_transfer_wei
+    univ4_wsteth_in = sim_result.univ4_wsteth_in_wei
+    if ekubo_wsteth_out is None or wsteth_transfer is None or univ4_wsteth_in is None:
+        reasons.append("two_hop_wsteth_amounts_missing")
+    else:
+        _check_strict_int(ekubo_wsteth_out, "sim_result.ekubo_wsteth_out_wei", non_negative=True)
+        _check_strict_int(wsteth_transfer, "sim_result.wsteth_transfer_wei", non_negative=True)
+        _check_strict_int(univ4_wsteth_in, "sim_result.univ4_wsteth_in_wei", non_negative=True)
+        if ekubo_wsteth_out <= 0 or wsteth_transfer <= 0 or univ4_wsteth_in <= 0:
+            reasons.append("two_hop_wsteth_amount_non_positive")
+        elif not (ekubo_wsteth_out == wsteth_transfer == univ4_wsteth_in):
+            reasons.append("two_hop_wsteth_conservation_mismatch")
+
+    univ4_reth = sim_result.univ4_reth_swapped_wei
+    if univ4_reth is None:
+        reasons.append("two_hop_univ4_reth_leg_empty")
+    else:
+        _check_strict_int(univ4_reth, "sim_result.univ4_reth_swapped_wei", non_negative=True)
+        if univ4_reth <= 0:
+            reasons.append("two_hop_univ4_reth_leg_empty")
+    return reasons
+
+
 def reconcile_bundle_simulation(
     envelope: PbsBundleEnvelope,
     sim_result: BundleSimulationResult,
@@ -1266,8 +1738,16 @@ def reconcile_bundle_simulation(
         reasons.extend(_split_univ4_univ3_simulation_reasons(sim_result))
     elif active_mode == TRI_SPLIT_EXECUTOR_MODE:
         reasons.extend(_tri_split_simulation_reasons(sim_result))
+    elif active_mode == WSTETH_TWO_HOP_EXECUTOR_MODE:
+        reasons.extend(_wsteth_two_hop_simulation_reasons(sim_result))
     elif any(getattr(sim_result, name) is not None for name in _SPLIT_ONLY_SIM_FIELDS):
         reasons.append("split_fields_unexpected")
+
+    if active_mode == WSTETH_TWO_HOP_EXECUTOR_MODE:
+        if sim_result.ekubo_reth_swapped_wei is not None:
+            reasons.append("two_hop_ekubo_reth_field_unexpected")
+    elif any(getattr(sim_result, name) is not None for name in _TWO_HOP_ONLY_SIM_FIELDS):
+        reasons.append("two_hop_fields_unexpected")
 
     if active_mode == SPLIT_UNIV4_UNIV3_EXECUTOR_MODE:
         if any(getattr(sim_result, name) is not None for name in _EKUBO_SPLIT_SIM_FIELDS):
@@ -1528,12 +2008,29 @@ __all__ = [
     "DEFAULT_MAX_SLOT_WINDOW_S",
     "DEFAULT_PBS_BUILDERS_BY_NAME",
     "DEFAULT_PBS_BUILDER_CATALOG",
+    "DEFAULT_WSTETH_TWO_HOP_EKUBO_POOL_CONFIG",
+    "DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE",
+    "DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING",
     "ETHEREUM_MAINNET_CHAIN_ID",
     "FORBIDDEN_SUBMISSION_METHODS",
     "PPM_SCALE",
     "SPLIT_EXECUTOR_MODE",
     "SPLIT_UNIV4_UNIV3_EXECUTOR_MODE",
     "TRI_SPLIT_EXECUTOR_MODE",
+    "WSTETH_TWO_HOP_EKUBO_MAX_SKIP_AHEAD",
+    "WSTETH_TWO_HOP_EXECUTOR_MODE",
+    "WSTETH_TWO_HOP_FUNCTION_SELECTOR",
+    "WSTETH_TWO_HOP_FUNCTION_SIGNATURE",
+    "WSTETH_TWO_HOP_MAX_INT128",
+    "WSTETH_TWO_HOP_MAX_MINIPOOLS",
+    "WSTETH_TWO_HOP_MAX_UINT64",
+    "WSTETH_TWO_HOP_MAX_UINT96",
+    "WSTETH_TWO_HOP_MAX_UINT256",
+    "WSTETH_TWO_HOP_TUPLE_ABI_TYPE",
+    "WSTETH_TWO_HOP_UNIV4_MAX_LP_FEE",
+    "WSTETH_TWO_HOP_UNIV4_MAX_SQRT_PRICE_X96",
+    "WSTETH_TWO_HOP_UNIV4_MAX_TICK_SPACING",
+    "WSTETH_TWO_HOP_UNIV4_MIN_SQRT_PRICE_X96",
     "BuilderProbeMethod",
     "BuilderProbeResult",
     "BundleSimulationResult",
@@ -1544,8 +2041,11 @@ __all__ = [
     "PbsBundlePolicy",
     "PbsExecutorMode",
     "PbsSimulationProtocol",
+    "WstethTwoHopBurnIntent",
     "build_eth_call_bundle_payload",
     "build_mev_sim_bundle_payload",
+    "build_wsteth_two_hop_bundle_envelope",
+    "encode_wsteth_two_hop_burn_calldata",
     "parse_bundle_simulation_result",
     "parse_strict_json",
     "probe_builder_endpoints",
