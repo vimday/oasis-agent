@@ -443,7 +443,12 @@ def _make_pbs_drill_report(
     *,
     ekubo_gas: int | None = 195_113,
     wsteth_gas: int | None = 272_340,
+    inventory_gas: int | None = None,
     include_executed_atomic_map: bool = True,
+    include_wave38_summary_keys: bool = False,
+    use_execution_executed_shape: bool = False,
+    residuals_wei: dict[str, Any] | None = None,
+    dust_sentinel_preserved: bool | None = None,
     both_natural: bool | None = False,
     lifecycle_model_sha: str | None = None,
 ) -> dict[str, Any]:
@@ -481,18 +486,44 @@ def _make_pbs_drill_report(
             "passed": True,
             **flags,
         }
-    scenarios["regime_high_base_fee_inventory"] = {
-        "scenario": "regime_high_base_fee_inventory",
-        "pbs_selection": {"executor_mode": "inventory"},
-        "execution": {
-            "executed_on_fork": False,
-            "inventory_envelope_validated": True,
-        },
-        "passed": True,
-        **flags,
-    }
+    if inventory_gas is not None:
+        inv_exec: dict[str, Any] = {
+            "status": 1,
+            "gas_used": inventory_gas,
+            "residuals_wei": (
+                dict(residuals_wei)
+                if residuals_wei is not None
+                else {"executor_eth": 0, "executor_reth": 0, "coinbase": 0, "operator": 0}
+            ),
+        }
+        if dust_sentinel_preserved is not None:
+            inv_exec["dust_sentinel_preserved"] = dust_sentinel_preserved
+        if not use_execution_executed_shape:
+            inv_exec["executed_on_fork"] = True
+            inv_exec["zero_wei_residuals"] = all(v == 0 for v in inv_exec["residuals_wei"].values())
+        inv_scen: dict[str, Any] = {
+            "scenario": "regime_high_base_fee_inventory",
+            "pbs_selection": {"executor_mode": "inventory"},
+            "execution_executed": True,
+            "execution": inv_exec,
+            "passed": True,
+            **flags,
+        }
+        scenarios["regime_high_base_fee_inventory"] = inv_scen
+    else:
+        scenarios["regime_high_base_fee_inventory"] = {
+            "scenario": "regime_high_base_fee_inventory",
+            "pbs_selection": {"executor_mode": "inventory"},
+            "execution": {
+                "executed_on_fork": False,
+                "inventory_envelope_validated": True,
+            },
+            "passed": True,
+            **flags,
+        }
 
     both_exec = ekubo_gas is not None and wsteth_gas is not None
+    all_three_exec = both_exec and inventory_gas is not None
     summary: dict[str, Any] = {
         "all_scenarios_passed": True,
         "all_invariants_passed": True,
@@ -520,6 +551,10 @@ def _make_pbs_drill_report(
             "atomic_ekubo": ekubo_gas,
             "atomic_wsteth_two_hop": wsteth_gas,
         }
+    if include_wave38_summary_keys:
+        summary["all_three_paths_executed_onchain"] = all_three_exec
+        if inventory_gas is not None:
+            summary["executed_inventory_gas_used"] = inventory_gas
     if both_natural is not None:
         summary["both_atomic_paths_selected_naturally"] = both_natural
     if lifecycle_model_sha is not None:
@@ -1270,3 +1305,389 @@ def test_empty_attribution_and_invalid_target_runs_cli(tmp_path: Path) -> None:
                 ]
             )
         assert exc_info.value.code == 2
+
+
+def test_wave38_three_path_pbs_drill_closeout_and_markdown(tmp_path: Path) -> None:
+    rows = _make_receipt_rows()
+    lifecycle_doc = _make_lifecycle_report(include_rust_parity=True)
+    pbs_doc = _make_pbs_drill_report(
+        ekubo_gas=195_113,
+        wsteth_gas=272_340,
+        inventory_gas=105_432,
+        include_executed_atomic_map=True,
+        include_wave38_summary_keys=True,
+        use_execution_executed_shape=True,
+        dust_sentinel_preserved=True,
+        both_natural=True,
+        lifecycle_model_sha=lifecycle_doc["lifecycle_model"]["model_sha256"],
+    )
+    dash_path = _write_json(tmp_path / "dashboard.json", _make_dashboard(runs_completed=84))
+    attr_path = _write_json(
+        tmp_path / "attribution.json", _make_attribution_report(rows, runs_scanned=84)
+    )
+    pbs_path = _write_json(tmp_path / "pbs_w38.json", pbs_doc)
+    life_path = _write_json(tmp_path / "life.json", lifecycle_doc)
+
+    report = build_campaign_closeout(
+        dashboard_json=dash_path,
+        attribution_json=attr_path,
+        pbs_drill_json=pbs_path,
+        lifecycle_json=life_path,
+    )
+    _assert_no_floats(report)
+    assert verify_campaign_closeout_report(report) is True
+
+    gas = report["executor_gas_benchmarks"]
+    pbs_sum = gas["pbs_drill_summary"]
+    assert pbs_sum["both_atomic_paths_executed_onchain"] is True
+    assert pbs_sum["all_three_paths_executed_onchain"] is True
+    assert pbs_sum["executed_inventory_gas_used"] == 105_432
+
+    vs = gas["osaka_anvil_vs_mainnet"]
+    assert set(vs) == {"atomic_ekubo", "atomic_wsteth_two_hop", "inventory"}
+    inv_cmp = vs["inventory"]
+    assert inv_cmp["executor_mode"] == "inventory"
+    assert inv_cmp["mainnet_route_class"] == "inventory_only"
+    assert inv_cmp["executed_gas_used"] == 105_432
+    assert inv_cmp["executed_scenarios"] == ["regime_high_base_fee_inventory"]
+    assert inv_cmp["mainnet_sample_count"] == 15
+    assert inv_cmp["mainnet_min_gas"] == 137_149
+    assert inv_cmp["mainnet_p25_gas"] == 257_149
+    assert inv_cmp["mainnet_median_gas"] == 300_000
+    assert inv_cmp["delta_vs_median_gas"] == -194_568
+    assert inv_cmp["savings_vs_median_bps"] == 6_485
+    assert inv_cmp["delta_vs_p25_gas"] == -151_717
+    assert inv_cmp["savings_vs_p25_bps"] == 5_899
+    assert inv_cmp["delta_vs_min_gas"] == -31_717
+    assert inv_cmp["savings_vs_min_bps"] == 2_312
+    assert inv_cmp["beats_mainnet_min"] is True
+
+    md_text = render_campaign_closeout_markdown(report)
+    assert "All Three Paths Executed On-Chain: `true`" in md_text
+    assert "`inventory` (`OasisInventoryBurnExecutor`)" in md_text
+    assert "`inventory_only`" in md_text
+    assert "105,432" in md_text
+    assert "64.85%" in md_text
+    assert "-31,717" in md_text
+
+
+def test_wave38_three_path_compat_and_edge_cases(tmp_path: Path) -> None:
+    rows = _make_receipt_rows()
+    dash_path = _write_json(tmp_path / "dashboard.json", _make_dashboard())
+    attr_path = _write_json(tmp_path / "attribution.json", _make_attribution_report(rows))
+
+    # 1. Legacy Wave 36 PBS drill (no inventory execution) emits all_three=False, inv_gas=None,
+    #    and 2 keys in osaka_anvil_vs_mainnet.
+    pbs_w36 = _write_json(tmp_path / "pbs_w36.json", _make_pbs_drill_report())
+    rep_from_w36 = build_campaign_closeout(
+        dashboard_json=dash_path, attribution_json=attr_path, pbs_drill_json=pbs_w36
+    )
+    assert verify_campaign_closeout_report(rep_from_w36) is True
+    assert (
+        rep_from_w36["executor_gas_benchmarks"]["pbs_drill_summary"][
+            "all_three_paths_executed_onchain"
+        ]
+        is False
+    )
+    assert (
+        rep_from_w36["executor_gas_benchmarks"]["pbs_drill_summary"]["executed_inventory_gas_used"]
+        is None
+    )
+    assert set(rep_from_w36["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"]) == {
+        "atomic_ekubo",
+        "atomic_wsteth_two_hop",
+    }
+
+    # 2. Legacy sealed Wave 36 closeout JSON (16-key pbs_drill_summary, 2-key vs_mainnet) still
+    #    verifies fail-closed and renders clean Markdown!
+    legacy_closeout = copy.deepcopy(rep_from_w36)
+    del legacy_closeout["executor_gas_benchmarks"]["pbs_drill_summary"][
+        "all_three_paths_executed_onchain"
+    ]
+    del legacy_closeout["executor_gas_benchmarks"]["pbs_drill_summary"][
+        "executed_inventory_gas_used"
+    ]
+    legacy_closeout = seal_campaign_closeout_report(legacy_closeout)
+    assert verify_campaign_closeout_report(legacy_closeout) is True
+    assert "All Three Paths Executed On-Chain: `false`" in render_campaign_closeout_markdown(
+        legacy_closeout
+    )
+
+    # 3. Scenario-only inventory execution (summary omits Wave 38 keys) still extracts gas cleanly.
+    pbs_scen_only = _write_json(
+        tmp_path / "pbs_scen_only.json",
+        _make_pbs_drill_report(
+            inventory_gas=105_432,
+            include_wave38_summary_keys=False,
+            use_execution_executed_shape=True,
+        ),
+    )
+    rep_scen_only = build_campaign_closeout(
+        dashboard_json=dash_path, attribution_json=attr_path, pbs_drill_json=pbs_scen_only
+    )
+    assert verify_campaign_closeout_report(rep_scen_only) is True
+    assert (
+        rep_scen_only["executor_gas_benchmarks"]["pbs_drill_summary"][
+            "all_three_paths_executed_onchain"
+        ]
+        is True
+    )
+    assert (
+        rep_scen_only["executor_gas_benchmarks"]["pbs_drill_summary"]["executed_inventory_gas_used"]
+        == 105_432
+    )
+    assert (
+        rep_scen_only["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"]["inventory"][
+            "executed_gas_used"
+        ]
+        == 105_432
+    )
+
+    # 4. Inventory executed on-chain but attribution has ZERO inventory_only receipts (n=0) ->
+    #    pbs_drill_summary records executed_inventory_gas_used, while osaka_anvil_vs_mainnet omits
+    #    inventory (2 keys) and verifies cleanly.
+    no_inv_rows = [r for r in rows if r["rc"] != "inventory_only"]
+    attr_no_inv = _write_json(tmp_path / "attr_no_inv.json", _make_attribution_report(no_inv_rows))
+    pbs_w38 = _write_json(
+        tmp_path / "pbs_w38.json",
+        _make_pbs_drill_report(
+            inventory_gas=105_432,
+            include_wave38_summary_keys=True,
+            use_execution_executed_shape=True,
+        ),
+    )
+    rep_no_inv_mainnet = build_campaign_closeout(
+        dashboard_json=dash_path, attribution_json=attr_no_inv, pbs_drill_json=pbs_w38
+    )
+    assert verify_campaign_closeout_report(rep_no_inv_mainnet) is True
+    assert (
+        rep_no_inv_mainnet["executor_gas_benchmarks"]["pbs_drill_summary"][
+            "all_three_paths_executed_onchain"
+        ]
+        is True
+    )
+    assert (
+        rep_no_inv_mainnet["executor_gas_benchmarks"]["pbs_drill_summary"][
+            "executed_inventory_gas_used"
+        ]
+        == 105_432
+    )
+    assert set(rep_no_inv_mainnet["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"]) == {
+        "atomic_ekubo",
+        "atomic_wsteth_two_hop",
+    }
+
+    # 5. Inventory + 1 atomic path only -> both_atomic=False, all_three=False, but inventory
+    #    benchmark is still computed when inventory_only.n > 0.
+    pbs_partial = _write_json(
+        tmp_path / "pbs_partial.json",
+        _make_pbs_drill_report(
+            ekubo_gas=195_113,
+            wsteth_gas=None,
+            inventory_gas=105_432,
+            include_wave38_summary_keys=True,
+            use_execution_executed_shape=True,
+        ),
+    )
+    rep_partial = build_campaign_closeout(
+        dashboard_json=dash_path, attribution_json=attr_path, pbs_drill_json=pbs_partial
+    )
+    assert verify_campaign_closeout_report(rep_partial) is True
+    pbs_partial_sum = rep_partial["executor_gas_benchmarks"]["pbs_drill_summary"]
+    assert pbs_partial_sum["both_atomic_paths_executed_onchain"] is False
+    assert pbs_partial_sum["all_three_paths_executed_onchain"] is False
+    assert pbs_partial_sum["executed_inventory_gas_used"] == 105_432
+    assert set(rep_partial["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"]) == {
+        "atomic_ekubo",
+        "atomic_wsteth_two_hop",
+        "inventory",
+    }
+    assert (
+        rep_partial["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"]["atomic_wsteth_two_hop"]
+        is None
+    )
+
+
+def test_wave38_three_path_fail_closed_tamper_and_mismatch_matrix(tmp_path: Path) -> None:
+    rows = _make_receipt_rows()
+    dash_path = _write_json(tmp_path / "dashboard.json", _make_dashboard())
+    attr_path = _write_json(tmp_path / "attribution.json", _make_attribution_report(rows))
+    pbs_good = _make_pbs_drill_report(
+        inventory_gas=105_432,
+        include_wave38_summary_keys=True,
+        use_execution_executed_shape=True,
+        dust_sentinel_preserved=True,
+    )
+
+    def _reseal_pbs(mutator: Any) -> Path:
+        clone = copy.deepcopy(pbs_good)
+        del clone["report_sha256"]
+        mutator(clone)
+        clone["report_sha256"] = sha256_hex(canonical_json(clone))
+        return _write_json(tmp_path / f"pbs_bad_{clone['report_sha256'][:10]}.json", clone)
+
+    # 1. summary.executed_inventory_gas_used mismatches scenario execution.gas_used
+    bad_mismatch = _reseal_pbs(
+        lambda d: d["summary"].__setitem__("executed_inventory_gas_used", 105_999)
+    )
+    with pytest.raises(ValueError, match="executed_inventory_gas_used"):
+        build_campaign_closeout(
+            dashboard_json=dash_path, attribution_json=attr_path, pbs_drill_json=bad_mismatch
+        )
+
+    # 2. summary.executed_inventory_gas_used null despite verified execution
+    bad_null_inv = _reseal_pbs(
+        lambda d: d["summary"].__setitem__("executed_inventory_gas_used", None)
+    )
+    with pytest.raises(ValueError, match="executed_inventory_gas_used"):
+        build_campaign_closeout(
+            dashboard_json=dash_path, attribution_json=attr_path, pbs_drill_json=bad_null_inv
+        )
+
+    # 3. summary.executed_inventory_gas_used declared when inventory was NOT executed
+    pbs_w36_forged = _make_pbs_drill_report(inventory_gas=None, include_wave38_summary_keys=False)
+    del pbs_w36_forged["report_sha256"]
+    pbs_w36_forged["summary"]["executed_inventory_gas_used"] = 105_432
+    pbs_w36_forged["report_sha256"] = sha256_hex(canonical_json(pbs_w36_forged))
+    bad_forged_inv = _write_json(tmp_path / "pbs_forged_inv.json", pbs_w36_forged)
+    with pytest.raises(ValueError, match="executed_inventory_gas_used"):
+        build_campaign_closeout(
+            dashboard_json=dash_path, attribution_json=attr_path, pbs_drill_json=bad_forged_inv
+        )
+
+    # 4. all_three_paths_executed_onchain lies (False when all 3 executed)
+    bad_all_three_false = _reseal_pbs(
+        lambda d: d["summary"].__setitem__("all_three_paths_executed_onchain", False)
+    )
+    with pytest.raises(ValueError, match="all_three_paths_executed_onchain"):
+        build_campaign_closeout(
+            dashboard_json=dash_path,
+            attribution_json=attr_path,
+            pbs_drill_json=bad_all_three_false,
+        )
+
+    # 5. Non-zero residual in inventory execution rejects claimed executed_inventory_gas_used
+    def _set_nonzero_residual(doc: dict[str, Any]) -> None:
+        inv_exec = doc["scenarios"]["regime_high_base_fee_inventory"]["execution"]
+        inv_exec["residuals_wei"]["executor_eth"] = 1
+
+    bad_residual = _reseal_pbs(_set_nonzero_residual)
+    with pytest.raises(ValueError, match="executed_inventory_gas_used"):
+        build_campaign_closeout(
+            dashboard_json=dash_path, attribution_json=attr_path, pbs_drill_json=bad_residual
+        )
+
+    # 6. dust_sentinel_preserved=False rejects claimed executed_inventory_gas_used
+    bad_sentinel = _reseal_pbs(
+        lambda d: d["scenarios"]["regime_high_base_fee_inventory"]["execution"].__setitem__(
+            "dust_sentinel_preserved", False
+        )
+    )
+    with pytest.raises(ValueError, match="executed_inventory_gas_used"):
+        build_campaign_closeout(
+            dashboard_json=dash_path, attribution_json=attr_path, pbs_drill_json=bad_sentinel
+        )
+
+    # 7. Conflicting execution_executed=True and execution.executed_on_fork=False
+    bad_exec_conflict = _reseal_pbs(
+        lambda d: d["scenarios"]["regime_high_base_fee_inventory"]["execution"].__setitem__(
+            "executed_on_fork", False
+        )
+    )
+    with pytest.raises(ValueError, match="execution_executed conflicts"):
+        build_campaign_closeout(
+            dashboard_json=dash_path, attribution_json=attr_path, pbs_drill_json=bad_exec_conflict
+        )
+
+    # 8. Re-sealed Wave 38 closeout mutations fail verify_campaign_closeout_report
+    good_pbs_path = _write_json(tmp_path / "pbs_good_w38.json", pbs_good)
+    report = build_campaign_closeout(
+        dashboard_json=dash_path, attribution_json=attr_path, pbs_drill_json=good_pbs_path
+    )
+    assert verify_campaign_closeout_report(report) is True
+
+    def _reseal_closeout(mutator: Any) -> dict[str, Any]:
+        clone = copy.deepcopy(report)
+        mutator(clone)
+        return seal_campaign_closeout_report(clone)
+
+    # Tampered inventory beats_mainnet_min
+    assert (
+        verify_campaign_closeout_report(
+            _reseal_closeout(
+                lambda r: r["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"][
+                    "inventory"
+                ].__setitem__("beats_mainnet_min", False)
+            )
+        )
+        is False
+    )
+    # Tampered inventory savings_vs_min_bps
+    assert (
+        verify_campaign_closeout_report(
+            _reseal_closeout(
+                lambda r: r["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"][
+                    "inventory"
+                ].__setitem__("savings_vs_min_bps", 9_999)
+            )
+        )
+        is False
+    )
+    # Missing inventory comparison when executed_inventory_gas_used is set and mainnet n > 0
+    assert (
+        verify_campaign_closeout_report(
+            _reseal_closeout(
+                lambda r: r["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"].pop("inventory")
+            )
+        )
+        is False
+    )
+    # Half-migrated 17-key pbs_drill_summary
+    assert (
+        verify_campaign_closeout_report(
+            _reseal_closeout(
+                lambda r: r["executor_gas_benchmarks"]["pbs_drill_summary"].pop(
+                    "all_three_paths_executed_onchain"
+                )
+            )
+        )
+        is False
+    )
+    # Legacy 16-key pbs_drill_summary with spurious inventory in osaka_anvil_vs_mainnet
+    assert (
+        verify_campaign_closeout_report(
+            _reseal_closeout(
+                lambda r: (
+                    r["executor_gas_benchmarks"]["pbs_drill_summary"].pop(
+                        "all_three_paths_executed_onchain"
+                    ),
+                    r["executor_gas_benchmarks"]["pbs_drill_summary"].pop(
+                        "executed_inventory_gas_used"
+                    ),
+                )
+            )
+        )
+        is False
+    )
+    # Tampered all_three_paths_executed_onchain
+    assert (
+        verify_campaign_closeout_report(
+            _reseal_closeout(
+                lambda r: r["executor_gas_benchmarks"]["pbs_drill_summary"].__setitem__(
+                    "all_three_paths_executed_onchain", False
+                )
+            )
+        )
+        is False
+    )
+    # Bool executed_inventory_gas_used
+    assert (
+        verify_campaign_closeout_report(
+            _reseal_closeout(
+                lambda r: r["executor_gas_benchmarks"]["pbs_drill_summary"].__setitem__(
+                    "executed_inventory_gas_used", True
+                )
+            )
+        )
+        is False
+    )

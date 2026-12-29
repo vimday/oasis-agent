@@ -59,9 +59,11 @@ const closeoutCoreRouteClasses = [
   "wsteth_two_hop",
 ];
 const closeoutAtomicModes = ["atomic_ekubo", "atomic_wsteth_two_hop"];
-const closeoutAtomicModeToMainnetClass = {
+const closeoutExecutorModes = ["atomic_ekubo", "atomic_wsteth_two_hop", "inventory"];
+const closeoutExecutorModeToMainnetClass = {
   atomic_ekubo: "direct_eth_reth",
   atomic_wsteth_two_hop: "wsteth_two_hop",
+  inventory: "inventory_only",
 };
 const closeoutStaticGateStatus = "unchanged_not_evaluated_here";
 const closeoutProgressKeys = [
@@ -146,7 +148,7 @@ const closeoutGasComparisonKeys = [
   "savings_vs_min_bps",
   "beats_mainnet_min",
 ];
-const closeoutPbsSummaryKeys = [
+const closeoutLegacyPbsSummaryKeys = [
   "schema",
   "report_sha256",
   "hardfork",
@@ -163,6 +165,11 @@ const closeoutPbsSummaryKeys = [
   "executed_atomic_gas_used",
   "rust_dual_engine_consensus",
   "lifecycle_calibration",
+];
+const closeoutPbsSummaryKeys = [
+  ...closeoutLegacyPbsSummaryKeys,
+  "all_three_paths_executed_onchain",
+  "executed_inventory_gas_used",
 ];
 const closeoutSafetyKeys = [
   "execution_eligible",
@@ -1040,7 +1047,9 @@ function isValidCloseoutGasQuantiles(entry) {
 }
 
 function isValidCloseoutPbsSummary(pbs) {
-  if (!hasExactKeys(pbs, closeoutPbsSummaryKeys)) return false;
+  const isLegacy = hasExactKeys(pbs, closeoutLegacyPbsSummaryKeys);
+  const isWave38 = hasExactKeys(pbs, closeoutPbsSummaryKeys);
+  if (!isLegacy && !isWave38) return false;
   if (
     pbs.schema !== "oasis.reth-dynamic-pbs-drill.v1" ||
     !isSha256(pbs.report_sha256) ||
@@ -1068,6 +1077,13 @@ function isValidCloseoutPbsSummary(pbs) {
   }
   const expectedBoth = closeoutAtomicModes.every(m => execGas[m] !== null);
   if (pbs.both_atomic_paths_executed_onchain !== expectedBoth) return false;
+  if (isWave38) {
+    if (typeof pbs.all_three_paths_executed_onchain !== "boolean") return false;
+    const invGas = pbs.executed_inventory_gas_used;
+    if (invGas !== null && !isPosSafeInt(invGas)) return false;
+    const expectedAllThree = expectedBoth && invGas !== null;
+    if (pbs.all_three_paths_executed_onchain !== expectedAllThree) return false;
+  }
   if (pbs.rust_dual_engine_consensus !== null) {
     const rc = pbs.rust_dual_engine_consensus;
     if (
@@ -1102,7 +1118,7 @@ function isValidCloseoutPbsSummary(pbs) {
 
 function isValidCloseoutGasComparison(entry, mode, expectedGas, mainnetQuantiles) {
   if (!hasExactKeys(entry, closeoutGasComparisonKeys)) return false;
-  const expectedRc = closeoutAtomicModeToMainnetClass[mode];
+  const expectedRc = closeoutExecutorModeToMainnetClass[mode];
   if (
     entry.executor_mode !== mode ||
     entry.mainnet_route_class !== expectedRc ||
@@ -1353,10 +1369,16 @@ function isValidCampaignCloseout(section) {
   if (gb.pbs_drill_summary === null) {
     return gb.osaka_anvil_vs_mainnet === null;
   }
-  if (
-    !isValidCloseoutPbsSummary(gb.pbs_drill_summary) ||
-    !hasExactKeys(gb.osaka_anvil_vs_mainnet, closeoutAtomicModes)
-  ) {
+  if (!isValidCloseoutPbsSummary(gb.pbs_drill_summary)) {
+    return false;
+  }
+  const invGas = Object.hasOwn(gb.pbs_drill_summary, "executed_inventory_gas_used")
+    ? gb.pbs_drill_summary.executed_inventory_gas_used
+    : null;
+  const expectInventoryCmp =
+    invGas !== null && gb.mainnet_gas_used_by_route_class.inventory_only.n > 0;
+  const expectedVsKeys = expectInventoryCmp ? closeoutExecutorModes : closeoutAtomicModes;
+  if (!hasExactKeys(gb.osaka_anvil_vs_mainnet, expectedVsKeys)) {
     return false;
   }
   for (const mode of closeoutAtomicModes) {
@@ -1365,10 +1387,22 @@ function isValidCampaignCloseout(section) {
     if (execGas === null) {
       if (cmp !== null) return false;
     } else {
-      const mainnetRc = closeoutAtomicModeToMainnetClass[mode];
+      const mainnetRc = closeoutExecutorModeToMainnetClass[mode];
       if (!isValidCloseoutGasComparison(cmp, mode, execGas, gb.mainnet_gas_used_by_route_class[mainnetRc])) {
         return false;
       }
+    }
+  }
+  if (expectInventoryCmp) {
+    if (
+      !isValidCloseoutGasComparison(
+        gb.osaka_anvil_vs_mainnet.inventory,
+        "inventory",
+        invGas,
+        gb.mainnet_gas_used_by_route_class.inventory_only
+      )
+    ) {
+      return false;
     }
   }
   return true;
@@ -1822,6 +1856,16 @@ function renderRethBurn(rethBurn) {
       label: "7-Day Campaign Closeout (Runs / Target)",
       value: `${fmtInt(cp.runs_completed)} / ${fmtInt(cp.target_runs)} (${pctText})${cp.campaign_complete ? " · COMPLETE" : ""}`,
     });
+    const pbsCard = cc.executor_gas_benchmarks.pbs_drill_summary;
+    if (pbsCard && Object.hasOwn(pbsCard, "all_three_paths_executed_onchain")) {
+      const invGasText = pbsCard.executed_inventory_gas_used === null
+        ? "N/A"
+        : `${fmtInt(pbsCard.executed_inventory_gas_used)} gas`;
+      statsCards.push({
+        label: "Osaka 3-Path Execution (All 3 / Inventory Gas)",
+        value: `${pbsCard.all_three_paths_executed_onchain ? "3/3 ON-CHAIN" : "PARTIAL"} · inv ${invGasText}`,
+      });
+    }
   }
   renderStats("radar-reth-stats", statsCards);
 
@@ -2180,20 +2224,26 @@ function renderRethBurn(rethBurn) {
         `(above_0_6_wsteth=${fmtInt(ev.high_base_fee_wsteth_receipts)}/${fmtInt(ev.above_0_6_gwei_total_receipts)}) · ` +
         `unknown_base_fee=${fmtInt(ev.unknown_base_fee_count)}`
       );
+      const ccRowBadges = [
+        badgeHtml(shadowNonDirectBadge),
+        badgeHtml(`${fmtInt(cp.runs_completed)}/${fmtInt(cp.target_runs)} (${pctText})`),
+        badgeHtml(`inventory_share_rises_with_base_fee=${invRisesText}`),
+        badgeHtml(`wsteth_eliminated_above_0_6_gwei=${wstElimText}`),
+      ];
+      if (gb.pbs_drill_summary && Object.hasOwn(gb.pbs_drill_summary, "all_three_paths_executed_onchain")) {
+        ccRowBadges.push(
+          badgeHtml(`all_three_paths_executed_onchain=${gb.pbs_drill_summary.all_three_paths_executed_onchain}`)
+        );
+      }
       tableRows.push([
         esc("7-Day Campaign Closeout"),
-        [
-          badgeHtml(shadowNonDirectBadge),
-          badgeHtml(`${fmtInt(cp.runs_completed)}/${fmtInt(cp.target_runs)} (${pctText})`),
-          badgeHtml(`inventory_share_rises_with_base_fee=${invRisesText}`),
-          badgeHtml(`wsteth_eliminated_above_0_6_gwei=${wstElimText}`),
-        ].join(" "),
+        ccRowBadges.join(" "),
         `${esc(ccSummary)} · ${digestHtml(cc.report_sha256)}`,
       ]);
       if (gb.pbs_drill_summary && gb.osaka_anvil_vs_mainnet) {
         const pbs = gb.pbs_drill_summary;
         const gasSummaryParts = [];
-        for (const mode of closeoutAtomicModes) {
+        for (const mode of closeoutExecutorModes) {
           const cmp = gb.osaka_anvil_vs_mainnet[mode];
           if (!cmp) continue;
           const beatsText = cmp.beats_mainnet_min === null ? "Unknown" : String(cmp.beats_mainnet_min);
@@ -2205,6 +2255,7 @@ function renderRethBurn(rethBurn) {
           );
           const cmpBadges = [
             badgeHtml(shadowNonDirectBadge),
+            ...(mode === "inventory" ? [badgeHtml("OasisInventoryBurnExecutor")] : []),
             badgeHtml(`beats_mainnet_min=${beatsText}`),
           ];
           if (cmp.savings_vs_median_bps !== null) {
@@ -2225,9 +2276,16 @@ function renderRethBurn(rethBurn) {
             esc(cmpDetail),
           ]);
         }
-        if (gasSummaryParts.length) {
+        const summaryItems = [...gasSummaryParts];
+        if (Object.hasOwn(pbs, "all_three_paths_executed_onchain")) {
+          summaryItems.push(
+            `all_three_paths_executed_onchain=${pbs.all_three_paths_executed_onchain}`,
+            `executed_inventory_gas_used=${pbs.executed_inventory_gas_used === null ? "Unknown" : fmtInt(pbs.executed_inventory_gas_used)}`
+          );
+        }
+        if (summaryItems.length) {
           detailLines.push(
-            `Campaign Closeout Osaka Anvil vs Mainnet (${pbs.hardfork} blk ${fmtInt(pbs.fork_block_number)}): ${gasSummaryParts.join(" · ")}`
+            `Campaign Closeout Osaka Anvil vs Mainnet (${pbs.hardfork} blk ${fmtInt(pbs.fork_block_number)}): ${summaryItems.join(" · ")}`
           );
         }
       }

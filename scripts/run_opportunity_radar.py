@@ -201,9 +201,12 @@ _CLOSEOUT_CORE_ROUTE_CLASSES = (
 _CLOSEOUT_CORE_ROUTE_CLASS_SET = frozenset(_CLOSEOUT_CORE_ROUTE_CLASSES)
 _CLOSEOUT_ATOMIC_MODES = ("atomic_ekubo", "atomic_wsteth_two_hop")
 _CLOSEOUT_ATOMIC_MODE_SET = frozenset(_CLOSEOUT_ATOMIC_MODES)
-_CLOSEOUT_ATOMIC_MODE_TO_MAINNET_CLASS: dict[str, str] = {
+_CLOSEOUT_EXECUTOR_MODES = ("atomic_ekubo", "atomic_wsteth_two_hop", "inventory")
+_CLOSEOUT_EXECUTOR_MODE_SET = frozenset(_CLOSEOUT_EXECUTOR_MODES)
+_CLOSEOUT_EXECUTOR_MODE_TO_MAINNET_CLASS: dict[str, str] = {
     "atomic_ekubo": "direct_eth_reth",
     "atomic_wsteth_two_hop": "wsteth_two_hop",
+    "inventory": "inventory_only",
 }
 _CLOSEOUT_PROGRESS_KEYS = frozenset(
     {
@@ -299,7 +302,7 @@ _CLOSEOUT_GAS_COMPARISON_KEYS = frozenset(
         "beats_mainnet_min",
     }
 )
-_CLOSEOUT_PBS_SUMMARY_KEYS = frozenset(
+_CLOSEOUT_LEGACY_PBS_SUMMARY_KEYS = frozenset(
     {
         "schema",
         "report_sha256",
@@ -317,6 +320,12 @@ _CLOSEOUT_PBS_SUMMARY_KEYS = frozenset(
         "executed_atomic_gas_used",
         "rust_dual_engine_consensus",
         "lifecycle_calibration",
+    }
+)
+_CLOSEOUT_PBS_SUMMARY_KEYS = _CLOSEOUT_LEGACY_PBS_SUMMARY_KEYS | frozenset(
+    {
+        "all_three_paths_executed_onchain",
+        "executed_inventory_gas_used",
     }
 )
 _CLOSEOUT_SAFETY_KEYS = frozenset(
@@ -4312,8 +4321,12 @@ def _validate_closeout_pbs_lifecycle_calibration(raw: Any, label: str) -> dict[s
 
 
 def _validate_closeout_pbs_summary(raw: Any, label: str) -> dict[str, Any]:
-    if not isinstance(raw, dict) or set(raw) != _CLOSEOUT_PBS_SUMMARY_KEYS:
+    if not isinstance(raw, dict) or set(raw) not in (
+        _CLOSEOUT_LEGACY_PBS_SUMMARY_KEYS,
+        _CLOSEOUT_PBS_SUMMARY_KEYS,
+    ):
         raise ValueError(f"{label} must carry exact pbs_drill_summary keys")
+    has_wave38_fields = set(raw) == _CLOSEOUT_PBS_SUMMARY_KEYS
     if raw.get("schema") != _PBS_DRILL_SCHEMA:
         raise ValueError(f"{label}.schema must be {_PBS_DRILL_SCHEMA!r}")
     report_sha256 = _reth_req_sha256(raw, "report_sha256", label)
@@ -4355,7 +4368,7 @@ def _validate_closeout_pbs_summary(raw: Any, label: str) -> dict[str, Any]:
     lifecycle_calibration = _validate_closeout_pbs_lifecycle_calibration(
         raw.get("lifecycle_calibration"), f"{label}.lifecycle_calibration"
     )
-    return {
+    summary: dict[str, Any] = {
         "schema": _PBS_DRILL_SCHEMA,
         "report_sha256": report_sha256,
         "hardfork": hardfork,
@@ -4373,6 +4386,19 @@ def _validate_closeout_pbs_summary(raw: Any, label: str) -> dict[str, Any]:
         "rust_dual_engine_consensus": rust_consensus,
         "lifecycle_calibration": lifecycle_calibration,
     }
+    if has_wave38_fields:
+        all_three_executed = _reth_req_bool(raw, "all_three_paths_executed_onchain", label)
+        executed_inv_gas = _reth_opt_nonneg_int(raw, "executed_inventory_gas_used", label)
+        if executed_inv_gas is not None and executed_inv_gas < 1:
+            raise ValueError(f"{label}.executed_inventory_gas_used must be >= 1")
+        expected_all_three = expected_both and (executed_inv_gas is not None)
+        if all_three_executed is not expected_all_three:
+            raise ValueError(
+                f"{label}.all_three_paths_executed_onchain conflicts with executed gas fields"
+            )
+        summary["all_three_paths_executed_onchain"] = all_three_executed
+        summary["executed_inventory_gas_used"] = executed_inv_gas
+    return summary
 
 
 def _validate_closeout_gas_comparison(
@@ -4385,7 +4411,7 @@ def _validate_closeout_gas_comparison(
 ) -> dict[str, Any]:
     if not isinstance(raw, dict) or set(raw) != _CLOSEOUT_GAS_COMPARISON_KEYS:
         raise ValueError(f"{label} must carry exact gas comparison keys")
-    expected_rc = _CLOSEOUT_ATOMIC_MODE_TO_MAINNET_CLASS[mode]
+    expected_rc = _CLOSEOUT_EXECUTOR_MODE_TO_MAINNET_CLASS[mode]
     if raw.get("executor_mode") != mode or raw.get("mainnet_route_class") != expected_rc:
         raise ValueError(f"{label} executor_mode / mainnet_route_class mismatch")
     executed_gas = _reth_req_nonneg_int(raw, "executed_gas_used", label)
@@ -4483,8 +4509,14 @@ def _validate_closeout_executor_gas_benchmarks(raw: Any, label: str) -> dict[str
             "osaka_anvil_vs_mainnet": None,
         }
     pbs_summary = _validate_closeout_pbs_summary(raw_pbs, f"{label}.pbs_drill_summary")
-    if not isinstance(raw_vs, dict) or set(raw_vs) != _CLOSEOUT_ATOMIC_MODE_SET:
-        raise ValueError(f"{label}.osaka_anvil_vs_mainnet must carry exact atomic modes")
+    inv_gas = pbs_summary.get("executed_inventory_gas_used")
+    inv_n = mainnet_gas["inventory_only"]["n"]
+    expect_inventory_cmp = inv_gas is not None and inv_n is not None and inv_n > 0
+    expected_vs_keys = (
+        _CLOSEOUT_EXECUTOR_MODE_SET if expect_inventory_cmp else _CLOSEOUT_ATOMIC_MODE_SET
+    )
+    if not isinstance(raw_vs, dict) or set(raw_vs) != expected_vs_keys:
+        raise ValueError(f"{label}.osaka_anvil_vs_mainnet must carry exact executor modes")
     exec_gas_map = pbs_summary["executed_atomic_gas_used"]
     osaka_vs_mainnet: dict[str, dict[str, Any] | None] = {}
     for mode in _CLOSEOUT_ATOMIC_MODES:
@@ -4497,7 +4529,7 @@ def _validate_closeout_executor_gas_benchmarks(raw: Any, label: str) -> dict[str
                 )
             osaka_vs_mainnet[mode] = None
         else:
-            mainnet_rc = _CLOSEOUT_ATOMIC_MODE_TO_MAINNET_CLASS[mode]
+            mainnet_rc = _CLOSEOUT_EXECUTOR_MODE_TO_MAINNET_CLASS[mode]
             osaka_vs_mainnet[mode] = _validate_closeout_gas_comparison(
                 entry,
                 mode=mode,
@@ -4505,6 +4537,14 @@ def _validate_closeout_executor_gas_benchmarks(raw: Any, label: str) -> dict[str
                 mainnet_quantiles=mainnet_gas[mainnet_rc],
                 label=f"{label}.osaka_anvil_vs_mainnet.{mode}",
             )
+    if expect_inventory_cmp and inv_gas is not None:
+        osaka_vs_mainnet["inventory"] = _validate_closeout_gas_comparison(
+            raw_vs["inventory"],
+            mode="inventory",
+            expected_gas=inv_gas,
+            mainnet_quantiles=mainnet_gas["inventory_only"],
+            label=f"{label}.osaka_anvil_vs_mainnet.inventory",
+        )
     return {
         "mainnet_gas_used_by_route_class": mainnet_gas,
         "pbs_drill_summary": pbs_summary,
