@@ -187,6 +187,12 @@ def _encode_joint_multicall_reply(
     collateral_wei: int = 500_000_000_000_000_000,
     direct_ekubo_tick: int = _DIRECT_EKUBO_TICK,
     direct_ekubo_liq: int = _DIRECT_EKUBO_LIQ,
+    direct_v4_c1_proto: int = _DIRECT_V4_C1_PROTO,
+    direct_v4_c1_liq: int = _DIRECT_V4_C1_LIQ,
+    direct_v4_e8_tick: int = _DIRECT_V4_E8_TICK,
+    direct_v4_e8_sqrt: int = _DIRECT_V4_E8_SQRT,
+    direct_v4_e8_proto: int = _DIRECT_V4_E8_PROTO,
+    direct_v4_e8_liq: int = _DIRECT_V4_E8_LIQ,
     withdrawals_wei: Sequence[tuple[str, int]] = (),
     minipool_shares: Mapping[str, tuple[bool, int | None]] | None = None,
 ) -> str:
@@ -207,22 +213,20 @@ def _encode_joint_multicall_reply(
                 (
                     True,
                     _encode_slot0(
-                        _DIRECT_V4_C1_SQRT, _DIRECT_V4_C1_TICK, _DIRECT_V4_C1_PROTO, lp_fee
+                        _DIRECT_V4_C1_SQRT, _DIRECT_V4_C1_TICK, direct_v4_c1_proto, lp_fee
                     ),
                 )
             )
-            items.append((True, _u256_word(_DIRECT_V4_C1_LIQ)))
+            items.append((True, _u256_word(direct_v4_c1_liq)))
         else:
             assert pid == UNIV4_E8CD99D0_POOL_ID
             items.append(
                 (
                     True,
-                    _encode_slot0(
-                        _DIRECT_V4_E8_SQRT, _DIRECT_V4_E8_TICK, _DIRECT_V4_E8_PROTO, lp_fee
-                    ),
+                    _encode_slot0(direct_v4_e8_sqrt, direct_v4_e8_tick, direct_v4_e8_proto, lp_fee),
                 )
             )
-            items.append((True, _u256_word(_DIRECT_V4_E8_LIQ)))
+            items.append((True, _u256_word(direct_v4_e8_liq)))
 
     # Two-hop Ekubo 0xb89fdd4f...
     items.append(
@@ -2085,6 +2089,9 @@ def test_default_omission_wave30_byte_identical_backward_compatibility(tmp_path:
         "burn_receipts_captured",
         "burn_route_class_counts",
         "burn_receipt_summary",
+        "rust_direct_mode",
+        "rust_direct_parity",
+        "rust_direct_shadow",
         "rust_arbiter_mode",
         "rust_arbiter_parity",
         "rust_arbiter_shadow",
@@ -2113,6 +2120,7 @@ def test_default_omission_wave30_byte_identical_backward_compatibility(tmp_path:
         max_requests=30,
         poll_interval_s=0,
         min_interval_ms=0,
+        rust_direct_mode="off",
         rust_arbiter_mode="off",
         lifecycle_model_json=None,
         capture_burn_receipts=False,
@@ -2690,4 +2698,632 @@ def test_rust_arbiter_shadow_fail_closed_validation_and_replay_tamper_rejections
     off_doc2["config"]["rust_arbiter_mode"] = "off"
     off_path.write_bytes(canonical_json(shadow.seal_report(off_doc2)))
     with pytest.raises(ValueError, match=r"invalid config\.rust_arbiter_mode"):
+        replay.replay_joint_arbiter(off_path, off_plan_sha)
+
+
+# ---------------------------------------------------------------------------
+# 7. Tri-Rust Joint Arbiter Shadow Mode (direct CL depth + wsteth_two_hop + reth_arbiter)
+# ---------------------------------------------------------------------------
+
+
+def _build_tri_rust_boundary_fixture() -> tuple[
+    dict[int, dict[str, Any]],
+    dict[str, str],
+    list[int],
+]:
+    """3-block fixture exercising quoted + UniV4 protocol_fee + shallow tick boundary + unusable."""
+    b0 = _BLOCK_BASE
+    b1 = _BLOCK_BASE + 1
+    b2 = _BLOCK_BASE + 2
+
+    h0 = _make_header(b0, timestamp=_TS_BASE, base_fee_wei=50_000_000)
+    h1 = _make_header(b1, timestamp=_TS_BASE + 12, base_fee_wei=2_000_000_000)
+    h2 = _make_header(b2, timestamp=_TS_BASE + 24, base_fee_wei=300_000_000)
+
+    # Real mainnet protocol_fee values: c1acf514 = 4,097,000 ((1000<<12)|1000),
+    # e8cd99d0 = 512,125 ((125<<12)|125).
+    c1_proto = 4_097_000
+    e8_proto = 512_125
+    # Real mainnet block 26,694,373 shallow e8cd99d0 state (~0.013 rETH max_in_tick < 0.1 rETH).
+    e8_shallow_tick = -1_521
+    e8_shallow_sqrt = 73_426_683_810_339_818_845_197_973_707
+    e8_shallow_liq = 31_192_864_407_995_508_831
+
+    headers = {b0: h0, b1: h1, b2: h2}
+    multicalls = {
+        # Block 0: all 3 direct pools quoted with non-zero UniV4 protocol_fee.
+        h0["hash"]: _encode_joint_multicall_reply(
+            b0,
+            direct_v4_c1_proto=c1_proto,
+            direct_v4_e8_proto=e8_proto,
+        ),
+        # Block 1: e8cd99d0 crosses active single-tick boundary (multi_tick_boundary),
+        # while Ekubo 0x964a1828 & UniV4 0xc1acf514 quote at 0-wei exact parity!
+        h1["hash"]: _encode_joint_multicall_reply(
+            b1,
+            direct_v4_c1_proto=c1_proto,
+            direct_v4_e8_tick=e8_shallow_tick,
+            direct_v4_e8_sqrt=e8_shallow_sqrt,
+            direct_v4_e8_proto=e8_proto,
+            direct_v4_e8_liq=e8_shallow_liq,
+        ),
+        # Block 2: e8cd99d0 has zero liquidity (pool_unusable on both Python & Rust).
+        h2["hash"]: _encode_joint_multicall_reply(
+            b2,
+            direct_v4_c1_proto=c1_proto,
+            direct_v4_e8_proto=e8_proto,
+            direct_v4_e8_liq=0,
+        ),
+    }
+    return headers, multicalls, [b0, b1, b2]
+
+
+def test_tri_rust_shadow_mode_real_native_lib_zero_wei_parity_and_tick_boundary(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    real_bridge = FastpathBridge(lib_path=Path(lib_env))
+    if (
+        real_bridge._eval_cl_depth_fn is None
+        or real_bridge._eval_wsteth_two_hop_fn is None
+        or real_bridge._arbitrate_reth_burn_fn is None
+    ):
+        pytest.skip("compiled liboasis_core lacks full Tri-Rust exports")
+
+    headers, multicalls, heads = _build_tri_rust_boundary_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads,
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    out_dir = tmp_path / "capture_tri_rust"
+    replay_out = tmp_path / "replay_tri_rust.json"
+
+    # Prove ONE single FastpathBridge() initialization across ALL THREE Rust shadow modes!
+    init_calls = 0
+    orig_init = FastpathBridge.__init__
+
+    def _counting_init(self: FastpathBridge, *args: Any, **kwargs: Any) -> None:
+        nonlocal init_calls
+        init_calls += 1
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(FastpathBridge, "__init__", _counting_init)
+
+    rc = shadow.main(
+        [
+            "--out",
+            str(out_dir),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "40",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "0",
+            "--inventory-reth-wei",
+            str(DEFAULT_PROBE_SIZE_RETH_WEI),
+            "--rust-direct-mode",
+            "shadow",
+            "--rust-two-hop-mode",
+            "shadow",
+            "--rust-arbiter-mode",
+            "shadow",
+        ],
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    assert rc == 0
+    assert init_calls == 1
+
+    shadow_stdout = json.loads(capsys.readouterr().out.strip())
+    assert shadow_stdout["rust_direct_blocks_exact_zero_wei"] == 3
+    assert shadow_stdout["rust_direct_total_mismatches"] == 0
+    assert shadow_stdout["rust_blocks_exact_zero_wei"] == 3
+    assert shadow_stdout["rust_total_mismatches"] == 0
+    assert shadow_stdout["rust_arbiter_blocks_exact_sha256"] == 3
+    assert shadow_stdout["rust_arbiter_total_mismatches"] == 0
+
+    shadow_doc = json.loads((out_dir / "shadow_report.json").read_bytes())
+    _assert_no_floats(shadow_doc)
+    _assert_isolated(shadow_doc)
+    assert shadow_doc["config"]["rust_direct_mode"] == "shadow"
+    assert shadow_doc["config"]["plan"]["rust_direct_mode"] == "shadow"
+    assert shadow_doc["config"]["rust_two_hop_mode"] == "shadow"
+    assert shadow_doc["config"]["rust_arbiter_mode"] == "shadow"
+
+    # Confirm Block 0 quoted all 3, Block 1 hit multi_tick_boundary on e8cd99d0,
+    # and Block 2 hit pool_unusable on e8cd99d0 — all with 0-wei exact Rust parity!
+    b0_e8 = next(
+        q
+        for q in shadow_doc["blocks"][0]["direct_quotes"]
+        if q["pool_id"] == UNIV4_E8CD99D0_POOL_ID
+    )
+    b1_e8 = next(
+        q
+        for q in shadow_doc["blocks"][1]["direct_quotes"]
+        if q["pool_id"] == UNIV4_E8CD99D0_POOL_ID
+    )
+    b2_e8 = next(
+        q
+        for q in shadow_doc["blocks"][2]["direct_quotes"]
+        if q["pool_id"] == UNIV4_E8CD99D0_POOL_ID
+    )
+    assert b0_e8["status"] == "quoted"
+    assert b1_e8["status"] == "multi_tick_boundary"
+    assert b2_e8["status"] == "pool_unusable"
+
+    expected_direct_parity_keys = {
+        "mode",
+        "schema",
+        "pools_compared",
+        "pools_exact_zero_wei",
+        "mismatches_count",
+        "max_abs_diff_wei",
+        "all_zero_wei_matched",
+        "python_direct_us",
+        "rust_direct_us",
+        "mismatches",
+        "counts_toward_direct_5bps_gate",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+    }
+    for blk in shadow_doc["blocks"]:
+        parity = blk["rust_direct_parity"]
+        assert set(parity.keys()) == expected_direct_parity_keys
+        _assert_isolated(parity)
+        assert parity["mode"] == "shadow"
+        assert parity["schema"] == "oasis.rust-cl-depth-eval.v1"
+        assert parity["pools_compared"] == 3
+        assert parity["pools_exact_zero_wei"] == 3
+        assert parity["mismatches_count"] == 0
+        assert parity["max_abs_diff_wei"] == "0"
+        assert parity["all_zero_wei_matched"] is True
+        assert parity["mismatches"] == []
+        assert type(parity["python_direct_us"]) is int and parity["python_direct_us"] >= 0
+        assert type(parity["rust_direct_us"]) is int and parity["rust_direct_us"] >= 0
+
+    rd_shadow = shadow_doc["summary"]["rust_direct_shadow"]
+    _assert_isolated(rd_shadow)
+    assert rd_shadow["mode"] == "shadow"
+    assert rd_shadow["blocks_compared"] == 3
+    assert rd_shadow["blocks_exact_zero_wei"] == 3
+    assert rd_shadow["blocks_mismatched"] == 0
+    assert rd_shadow["total_pools_compared"] == 9
+    assert rd_shadow["total_mismatches"] == 0
+    assert rd_shadow["max_abs_diff_wei"] == "0"
+    assert rd_shadow["all_zero_wei_matched"] is True
+    assert type(rd_shadow["median_python_us"]) is int
+    assert type(rd_shadow["median_rust_us"]) is int
+    assert type(rd_shadow["total_python_us"]) is int
+    assert type(rd_shadow["total_rust_us"]) is int
+    if rd_shadow["total_rust_us"] > 0:
+        sr = rd_shadow["speedup_ratio"]
+        assert set(sr.keys()) == {"numerator", "denominator"}
+        assert type(sr["numerator"]) is int and type(sr["denominator"]) is int
+        assert sr["denominator"] > 0
+
+    assert shadow_doc["summary"]["rust_two_hop_shadow"]["all_zero_wei_matched"] is True
+    assert shadow_doc["summary"]["rust_arbiter_shadow"]["all_exact_sha256_matched"] is True
+
+    rc_rep = replay.main(
+        [
+            "--shadow",
+            str(out_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            shadow_doc["config"]["plan"]["plan_sha256"],
+            "--out",
+            str(replay_out),
+        ]
+    )
+    assert rc_rep == 0
+    replay_stdout = json.loads(capsys.readouterr().out.strip())
+    assert replay_stdout["rust_direct_all_zero_wei_matched"] is True
+    assert replay_stdout["rust_direct_blocks_exact_zero_wei"] == 3
+    assert replay_stdout["rust_direct_total_mismatches"] == 0
+    assert replay_stdout["rust_all_zero_wei_matched"] is True
+    assert replay_stdout["rust_arbiter_all_exact_sha256_matched"] is True
+
+    replay_doc = json.loads(replay_out.read_bytes())
+    _assert_no_floats(replay_doc)
+    _assert_isolated(replay_doc)
+    assert replay_doc["schema"] == "oasis.reth-joint-arbiter-replay.v1"
+    assert replay_doc["requests_used"] == 0
+    assert replay_doc["overlap_blocks_count"] == replay_doc["blocks_verified"] == 3
+    assert replay_doc["rust_direct_shadow"] == rd_shadow
+    assert replay_doc["rust_two_hop_shadow"]["all_zero_wei_matched"] is True
+    assert replay_doc["rust_arbiter_shadow"]["all_exact_sha256_matched"] is True
+
+
+def test_rust_direct_shadow_captures_mock_mismatches_without_mutating_quotes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    real_bridge = FastpathBridge(lib_path=Path(lib_env))
+    if real_bridge._eval_cl_depth_fn is None:
+        pytest.skip("compiled liboasis_core lacks oasis_evaluate_cl_depth_json export")
+
+    class _DivergentDirectBridge:
+        def __init__(self, inner: FastpathBridge) -> None:
+            self._inner = inner
+            self._calls = 0
+
+        def evaluate_cl_depth(self, request: Mapping[str, Any]) -> dict[str, Any]:
+            resp = self._inner.evaluate_cl_depth(request)
+            call_idx = self._calls
+            self._calls += 1
+            quotes = resp["ladder"][0]["quotes"]
+            if call_idx == 0:
+                # Inject 1-wei drift on Ekubo direct pool on block 0.
+                for q in quotes:
+                    if q["venue"] == EKUBO_ETH_RETH_VENUE:
+                        assert q["eth_in_wei"] is not None
+                        q["eth_in_wei"] = int(q["eth_in_wei"]) + 1
+            elif call_idx == 1:
+                # Flip UniV4 c1acf514 to crossing boundary AND drop e8cd99d0 on block 1.
+                filtered: list[dict[str, Any]] = []
+                for q in quotes:
+                    if q["venue"] == shadow.UNIV4_DIRECT_C1ACF514_VENUE:
+                        q["executable_in_active_tick"] = False
+                        q["crosses_active_tick"] = True
+                        q["eth_in_wei"] = None
+                        q["eth_in_no_fee_wei"] = None
+                        q["effective_cost_wad"] = None
+                        q["price_impact_bps"] = None
+                        q["spread_bps"] = None
+                        q["sqrt_price_next"] = None
+                        filtered.append(q)
+                    elif q["venue"] != shadow.UNIV4_DIRECT_E8CD99D0_VENUE:
+                        filtered.append(q)
+                resp["ladder"][0]["quotes"] = filtered
+            return resp
+
+    headers, multicalls, heads = _build_three_block_fixture()
+
+    # Baseline canonical run (rust_direct_mode="off") to verify zero mutation of Python outputs.
+    ctrl_server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    ctrl_report = shadow.run_joint_arbiter_shadow(
+        tmp_path / "direct_ctrl_off",
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        http_post=ctrl_server,
+        clock=_make_step_clock(),
+    )
+
+    div_server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    div_dir = tmp_path / "direct_div_shadow"
+    div_report = shadow.run_joint_arbiter_shadow(
+        div_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        rust_direct_mode="shadow",
+        rust_direct_bridge=_DivergentDirectBridge(real_bridge),
+        http_post=div_server,
+        clock=_make_step_clock(),
+    )
+    assert div_report["fault"] is None
+    _assert_no_floats(div_report)
+
+    # Canonical Python direct_quotes, arbitration, and decision_sha256 remain 100% unmutated!
+    for ctrl_blk, div_blk in zip(ctrl_report["blocks"], div_report["blocks"], strict=True):
+        assert div_blk["direct_quotes"] == ctrl_blk["direct_quotes"]
+        assert div_blk["arbitration"] == ctrl_blk["arbitration"]
+        assert div_blk["decision_sha256"] == ctrl_blk["decision_sha256"]
+
+    # Block 0 captured exact 1-wei drift on Ekubo direct pool.
+    p0 = div_report["blocks"][0]["rust_direct_parity"]
+    assert p0["pools_compared"] == 3
+    assert p0["pools_exact_zero_wei"] == 2
+    assert p0["mismatches_count"] == 1
+    assert p0["max_abs_diff_wei"] == "1"
+    assert p0["all_zero_wei_matched"] is False
+    assert p0["mismatches"][0]["pool_id"] == EKUBO_ETH_RETH_POOL_ID
+    assert p0["mismatches"][0]["fields"] == ["eth_in_wei"]
+    assert p0["mismatches"][0]["max_abs_diff_wei"] == "1"
+
+    # Block 1 captured c1acf514 boundary status flip + dropped e8cd99d0 pool.
+    p1 = div_report["blocks"][1]["rust_direct_parity"]
+    assert p1["pools_compared"] == 3
+    assert p1["pools_exact_zero_wei"] == 1
+    assert p1["mismatches_count"] == 2
+    assert p1["max_abs_diff_wei"] == "0"
+    assert p1["all_zero_wei_matched"] is False
+    assert {m["pool_id"] for m in p1["mismatches"]} == {
+        UNIV4_C1ACF514_POOL_ID,
+        UNIV4_E8CD99D0_POOL_ID,
+    }
+    by_pid = {m["pool_id"]: m for m in p1["mismatches"]}
+    assert by_pid[UNIV4_C1ACF514_POOL_ID]["rust"]["status"] == "multi_tick_boundary"
+    assert by_pid[UNIV4_E8CD99D0_POOL_ID]["rust"]["status"] == "pool_unusable"
+
+    rd_sum = div_report["summary"]["rust_direct_shadow"]
+    assert rd_sum["blocks_compared"] == 2
+    assert rd_sum["blocks_exact_zero_wei"] == 0
+    assert rd_sum["blocks_mismatched"] == 2
+    assert rd_sum["total_pools_compared"] == 6
+    assert rd_sum["total_mismatches"] == 3
+    assert rd_sum["max_abs_diff_wei"] == "1"
+    assert rd_sum["all_zero_wei_matched"] is False
+
+    # Offline replay accepts honest un-tampered mismatch report and exits with code 3!
+    replay_out = tmp_path / "direct_div_replay.json"
+    rc_rep = replay.main(
+        [
+            "--shadow",
+            str(div_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            div_report["config"]["plan"]["plan_sha256"],
+            "--out",
+            str(replay_out),
+        ]
+    )
+    assert rc_rep == 3
+    rep_stdout = json.loads(capsys.readouterr().out.strip())
+    assert rep_stdout["rust_direct_all_zero_wei_matched"] is False
+    assert rep_stdout["rust_direct_blocks_exact_zero_wei"] == 0
+    assert rep_stdout["rust_direct_total_mismatches"] == 3
+    rep_doc = json.loads(replay_out.read_bytes())
+    assert rep_doc["rust_direct_shadow"] == rd_sum
+    assert rep_doc["rust_direct_shadow"]["all_zero_wei_matched"] is False
+
+
+def test_rust_direct_shadow_fail_closed_validation_and_replay_tamper_rejections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Invalid rust_direct_mode rejected fail-closed before any I/O.
+    for bad_mode in ("invalid", True, 1, None):
+        with pytest.raises(ValueError, match="rust_direct_mode"):
+            shadow.run_joint_arbiter_shadow(
+                tmp_path / f"bad_direct_mode_{bad_mode}",
+                max_blocks=2,
+                max_requests=20,
+                rust_direct_mode=bad_mode,  # type: ignore[arg-type]
+            )
+
+    # 2. Missing native library fails closed BEFORE creating out_dir or issuing any RPC!
+    monkeypatch.setenv("OASIS_CORE_LIB_PATH", str(tmp_path / "missing_liboasis_core.dylib"))
+    monkeypatch.delenv("OASIS_FASTPATH_LIB", raising=False)
+    missing_dir = tmp_path / "missing_direct_lib_out"
+    rc_missing = shadow.main(
+        [
+            "--out",
+            str(missing_dir),
+            "--max-blocks",
+            "2",
+            "--max-requests",
+            "20",
+            "--rust-direct-mode",
+            "shadow",
+        ]
+    )
+    assert rc_missing == 2
+    assert not missing_dir.exists()
+
+    class _NoDirectMethod:
+        def evaluate_wsteth_two_hop(self, request: Mapping[str, Any]) -> dict[str, Any]:
+            raise AssertionError("should not be called")
+
+    with pytest.raises(FastpathUnavailableError, match="evaluate_cl_depth"):
+        shadow.run_joint_arbiter_shadow(
+            tmp_path / "no_direct_method",
+            max_blocks=2,
+            max_requests=20,
+            rust_direct_mode="shadow",
+            rust_bridge=_NoDirectMethod(),
+        )
+
+    # 3. Replay tamper rejections on a valid rust_direct_mode="shadow" capture.
+    monkeypatch.undo()
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    real_bridge = FastpathBridge(lib_path=Path(lib_env))
+    if real_bridge._eval_cl_depth_fn is None:
+        pytest.skip("compiled liboasis_core lacks oasis_evaluate_cl_depth_json export")
+
+    headers, multicalls, heads = _build_three_block_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    cap_dir = tmp_path / "tamper_direct_cap"
+    report = shadow.run_joint_arbiter_shadow(
+        cap_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        rust_direct_mode="shadow",
+        rust_bridge=real_bridge,  # exercises reusing rust_bridge even when two-hop/arbiter off
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    plan_sha = str(report["config"]["plan"]["plan_sha256"])
+    report_path = cap_dir / "shadow_report.json"
+    orig_bytes = report_path.read_bytes()
+
+    # 3a. all_zero_wei_matched=True with non-empty mismatches -> rejected fail-closed!
+    doc_a = json.loads(orig_bytes)
+    doc_a["blocks"][0]["rust_direct_parity"]["mismatches_count"] = 1
+    doc_a["blocks"][0]["rust_direct_parity"]["pools_exact_zero_wei"] = 2
+    doc_a["blocks"][0]["rust_direct_parity"]["max_abs_diff_wei"] = "1"
+    ek_quote = next(
+        q for q in doc_a["blocks"][0]["direct_quotes"] if q["pool_id"] == EKUBO_ETH_RETH_POOL_ID
+    )
+    ek_eth_str = str(ek_quote["eth_in_wei"])
+    doc_a["blocks"][0]["rust_direct_parity"]["mismatches"] = [
+        {
+            "pool_id": EKUBO_ETH_RETH_POOL_ID,
+            "venue": EKUBO_ETH_RETH_VENUE,
+            "fields": ["eth_in_wei"],
+            "max_abs_diff_wei": "1",
+            "python": {"eth_in_wei": ek_eth_str},
+            "rust": {"eth_in_wei": str(int(ek_eth_str, 10) + 1)},
+        }
+    ]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_a)))
+    with pytest.raises(ValueError, match=r"all_zero_wei_matched \(True\) inconsistent"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+    # CLI exits 2 on tampered report!
+    assert (
+        replay.main(
+            [
+                "--shadow",
+                str(report_path),
+                "--expected-plan-sha256",
+                plan_sha,
+                "--out",
+                str(tmp_path / "tamper_cli_out.json"),
+            ]
+        )
+        == 2
+    )
+
+    # 3b. Counter mismatch (pools_exact_zero_wei + mismatches_count != pools_compared) -> rejected!
+    doc_b = json.loads(orig_bytes)
+    doc_b["blocks"][0]["rust_direct_parity"]["pools_exact_zero_wei"] = 2
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_b)))
+    with pytest.raises(ValueError, match="pools_exact_zero_wei"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3c. Forged python side in mismatch disagreeing with raw-byte direct_quotes -> rejected!
+    doc_c = json.loads(orig_bytes)
+    doc_c["blocks"][0]["rust_direct_parity"]["all_zero_wei_matched"] = False
+    doc_c["blocks"][0]["rust_direct_parity"]["mismatches_count"] = 1
+    doc_c["blocks"][0]["rust_direct_parity"]["pools_exact_zero_wei"] = 2
+    doc_c["blocks"][0]["rust_direct_parity"]["max_abs_diff_wei"] = "1"
+    doc_c["blocks"][0]["rust_direct_parity"]["mismatches"] = [
+        {
+            "pool_id": EKUBO_ETH_RETH_POOL_ID,
+            "venue": EKUBO_ETH_RETH_VENUE,
+            "fields": ["eth_in_wei"],
+            "max_abs_diff_wei": "1",
+            "python": {"eth_in_wei": "100"},
+            "rust": {"eth_in_wei": "101"},
+        }
+    ]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_c)))
+    with pytest.raises(ValueError, match="disagrees with raw-byte recomputed eth_in_wei"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3d. Missing key in rust_direct_parity -> rejected!
+    doc_d = json.loads(orig_bytes)
+    del doc_d["blocks"][0]["rust_direct_parity"]["pools_exact_zero_wei"]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_d)))
+    with pytest.raises(ValueError, match="missing or unexpected keys"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3e. Bool latency (non-strict int) -> rejected!
+    doc_e = json.loads(orig_bytes)
+    doc_e["blocks"][0]["rust_direct_parity"]["rust_direct_us"] = True
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_e)))
+    with pytest.raises(ValueError, match="rust_direct_us"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3f. Float latency in raw JSON -> rejected!
+    doc_f = json.loads(orig_bytes)
+    py_us = doc_f["blocks"][0]["rust_direct_parity"]["python_direct_us"]
+    report_path.write_text(
+        orig_bytes.decode("utf-8").replace(
+            f'"python_direct_us":{py_us}', f'"python_direct_us":{py_us}.5', 1
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="floating-point"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3g. Tampered authority flag inside rust_direct_parity -> rejected!
+    doc_g = json.loads(orig_bytes)
+    doc_g["blocks"][0]["rust_direct_parity"]["execution_eligible"] = True
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_g)))
+    with pytest.raises(ValueError, match="execution_eligible"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3h. Tampered summary["rust_direct_shadow"] disagrees with recomputation -> rejected!
+    doc_h = json.loads(orig_bytes)
+    doc_h["summary"]["rust_direct_shadow"]["total_python_us"] = (
+        doc_h["summary"]["rust_direct_shadow"]["total_python_us"] + 1
+    )
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_h)))
+    with pytest.raises(ValueError, match="summary disagrees"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3i. Stripping config["rust_direct_mode"] while plan requires shadow -> rejected!
+    doc_i = json.loads(orig_bytes)
+    del doc_i["config"]["rust_direct_mode"]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_i)))
+    with pytest.raises(ValueError, match=r"invalid config\.rust_direct_mode"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # Restore valid bytes and confirm clean replay still succeeds.
+    report_path.write_bytes(orig_bytes)
+    clean_rep = replay.replay_joint_arbiter(report_path, plan_sha)
+    assert clean_rep["rust_direct_shadow"]["all_zero_wei_matched"] is True
+
+    # 3j. Native FastpathBridge missing _eval_cl_depth_fn export fails closed before RPC!
+    saved_fn = real_bridge._eval_cl_depth_fn
+    try:
+        real_bridge._eval_cl_depth_fn = None
+        with pytest.raises(FastpathUnavailableError, match="oasis_evaluate_cl_depth_json"):
+            shadow.run_joint_arbiter_shadow(
+                tmp_path / "missing_direct_export",
+                max_blocks=2,
+                max_requests=20,
+                rust_direct_mode="shadow",
+                rust_bridge=real_bridge,
+            )
+    finally:
+        real_bridge._eval_cl_depth_fn = saved_fn
+
+    # 4. Stray rust_direct_parity / rust_direct_shadow / rust_direct_mode="off" on default capture!
+    off_dir, off_plan_sha = _run_clean_two_block_capture(tmp_path, "stray_direct_off")
+    off_path = off_dir / "shadow_report.json"
+    off_orig = off_path.read_bytes()
+
+    off_doc = json.loads(off_orig)
+    off_doc["blocks"][0]["rust_direct_parity"] = {"mode": "shadow", "all_zero_wei_matched": True}
+    off_path.write_bytes(canonical_json(shadow.seal_report(off_doc)))
+    with pytest.raises(ValueError, match="rust_direct_parity while rust_direct_mode=off"):
+        replay.replay_joint_arbiter(off_path, off_plan_sha)
+
+    off_doc2 = json.loads(off_orig)
+    off_doc2["summary"]["rust_direct_shadow"] = {
+        "mode": "shadow",
+        "all_zero_wei_matched": True,
+        **shadow.authority_flags(),
+    }
+    off_path.write_bytes(canonical_json(shadow.seal_report(off_doc2)))
+    with pytest.raises(ValueError, match="rust_direct_shadow while rust_direct_mode=off"):
+        replay.replay_joint_arbiter(off_path, off_plan_sha)
+
+    off_doc3 = json.loads(off_orig)
+    off_doc3["config"]["rust_direct_mode"] = "off"
+    off_path.write_bytes(canonical_json(shadow.seal_report(off_doc3)))
+    with pytest.raises(ValueError, match=r"invalid config\.rust_direct_mode"):
         replay.replay_joint_arbiter(off_path, off_plan_sha)

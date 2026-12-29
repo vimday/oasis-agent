@@ -22,7 +22,8 @@ Evaluates unified cross-venue route arbitration (``arbitrate_reth_burn_routes``)
 bidirectional fast/slow ``AntiSelfBidLedger`` replacement & post-lock anti-self-bidding, computes
 exact pairwise ``compute_base_fee_crossover_wei`` statistics (including
 ``direct_single__vs__wsteth_two_hop``), evaluates base-fee stress regimes, and optionally checks
-0-wei Rust vs Python two-hop parity via ``FastpathBridge.evaluate_wsteth_two_hop``.
+Tri-Rust 0-wei / bit-for-bit parity via one shared ``FastpathBridge``
+(``evaluate_cl_depth``, ``evaluate_wsteth_two_hop``, and ``arbitrate_reth_burn``).
 
 Hard safety & isolation invariants:
 - Observation only: zero private keys, zero signing, zero broadcasts, never reads ``.env``.
@@ -182,6 +183,8 @@ STOP_FILE_NAME: Final[str] = "STOP"
 SHADOW_REPORT_SCHEMA: Final[str] = "oasis.reth-joint-arbiter-shadow.v1"
 PLAN_SCHEMA: Final[str] = "oasis.reth-joint-arbiter-plan.v1"
 LIFECYCLE_REPORT_SCHEMA: Final[str] = "oasis.opportunity-lifecycle-report.v1"
+RUST_CL_DEPTH_SCHEMA: Final[str] = "oasis.rust-cl-depth-eval.v1"
+RUST_DIRECT_MODES: Final[frozenset[str]] = frozenset({"off", "shadow"})
 RUST_WSTETH_TWO_HOP_SCHEMA: Final[str] = "oasis.rust-wsteth-two-hop-eval.v1"
 RUST_TWO_HOP_MODES: Final[frozenset[str]] = frozenset({"off", "shadow"})
 RUST_RETH_ARBITER_SCHEMA: Final[str] = "oasis.rust-reth-arbiter-eval.v1"
@@ -243,6 +246,12 @@ V4_DIRECT_POOLS: Final[tuple[tuple[str, str, int, int], ...]] = tuple(
 CANONICAL_DIRECT_POOL_IDS: Final[tuple[str, ...]] = tuple(
     sorted((EKUBO_ETH_RETH_POOL_ID, UNIV4_C1ACF514_POOL_ID, UNIV4_E8CD99D0_POOL_ID))
 )
+
+CANONICAL_DIRECT_VENUE_BY_POOL_ID: Final[dict[str, str]] = {
+    EKUBO_ETH_RETH_POOL_ID: EKUBO_ETH_RETH_VENUE,
+    UNIV4_C1ACF514_POOL_ID: UNIV4_DIRECT_C1ACF514_VENUE,
+    UNIV4_E8CD99D0_POOL_ID: UNIV4_DIRECT_E8CD99D0_VENUE,
+}
 
 # Sorted ascending by canonical pool_id: 0x5a28ed79..., then 0xf24af07c...
 V4_WSTETH_POOLS: Final[tuple[tuple[str, str, int, int], ...]] = tuple(
@@ -591,6 +600,7 @@ def build_joint_arbiter_plan(
     max_ticks_per_pool: int = DEFAULT_MAX_TICKS_PER_POOL,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
     max_bribe_share_bps: int = DEFAULT_MAX_BRIBE_SHARE_BPS,
+    rust_direct_mode: str = "off",
     rust_two_hop_mode: str = "off",
     rust_arbiter_mode: str = "off",
     lifecycle_model_sha256: str | None = None,
@@ -626,6 +636,8 @@ def build_joint_arbiter_plan(
         raise ValueError("min_net_profit_wei must be a non-negative int")
     if type(max_bribe_share_bps) is not int or not 0 <= max_bribe_share_bps <= BPS_DENOM:
         raise ValueError(f"max_bribe_share_bps must be in 0..{BPS_DENOM}")
+    if type(rust_direct_mode) is not str or rust_direct_mode not in RUST_DIRECT_MODES:
+        raise ValueError("rust_direct_mode must be 'off' or 'shadow'")
     if type(rust_two_hop_mode) is not str or rust_two_hop_mode not in RUST_TWO_HOP_MODES:
         raise ValueError("rust_two_hop_mode must be 'off' or 'shadow'")
     if type(rust_arbiter_mode) is not str or rust_arbiter_mode not in RUST_ARBITER_MODES:
@@ -673,6 +685,8 @@ def build_joint_arbiter_plan(
         body["lifecycle_revert_share_of_miss_bps"] = DEFAULT_REVERT_SHARE_OF_MISS_BPS
     if capture_burn_receipts:
         body["capture_burn_receipts"] = True
+    if rust_direct_mode == "shadow":
+        body["rust_direct_mode"] = "shadow"
     if rust_arbiter_mode == "shadow":
         body["rust_arbiter_mode"] = "shadow"
     return {**body, "plan_sha256": sha256_hex(canonical_json(body))}
@@ -2233,6 +2247,12 @@ def summarize_base_fee_regime_sweep(
 # ---------------------------------------------------------------------------
 
 
+class ClDepthBridge(Protocol):
+    """Minimal protocol for ``FastpathBridge.evaluate_cl_depth`` (and unit test mocks)."""
+
+    def evaluate_cl_depth(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
 class WstethTwoHopBridge(Protocol):
     """Minimal protocol for ``FastpathBridge.evaluate_wsteth_two_hop`` (and unit test mocks)."""
 
@@ -2254,8 +2274,39 @@ def _load_default_fastpath_bridge() -> FastpathBridge:
     return FastpathBridge()
 
 
+def _resolve_rust_direct_bridge(
+    rust_direct_bridge: ClDepthBridge | None,
+    fallback_bridge: WstethTwoHopBridge | RethArbiterBridge | ClDepthBridge | None = None,
+    *,
+    default_factory: Callable[[], FastpathBridge] = _load_default_fastpath_bridge,
+) -> ClDepthBridge:
+    candidate: object = rust_direct_bridge if rust_direct_bridge is not None else fallback_bridge
+    if candidate is not None:
+        if not callable(getattr(candidate, "evaluate_cl_depth", None)):
+            raise FastpathUnavailableError(
+                "injected rust_direct_bridge lacks callable evaluate_cl_depth"
+            )
+        if (
+            isinstance(candidate, FastpathBridge)
+            and getattr(candidate, "_eval_cl_depth_fn", None) is None
+        ):
+            raise FastpathUnavailableError(
+                f"native library {candidate.lib_path} lacks oasis_evaluate_cl_depth_json export"
+            )
+        return cast(ClDepthBridge, candidate)
+
+    bridge = default_factory()
+    if getattr(bridge, "_eval_cl_depth_fn", None) is None:
+        raise FastpathUnavailableError(
+            f"native library {bridge.lib_path} lacks oasis_evaluate_cl_depth_json export"
+        )
+    return bridge
+
+
 def _resolve_rust_wsteth_bridge(
-    rust_bridge: WstethTwoHopBridge | RethArbiterBridge | None,
+    rust_bridge: WstethTwoHopBridge | RethArbiterBridge | ClDepthBridge | None,
+    *,
+    default_factory: Callable[[], FastpathBridge] = _load_default_fastpath_bridge,
 ) -> WstethTwoHopBridge:
     if rust_bridge is not None:
         if not callable(getattr(rust_bridge, "evaluate_wsteth_two_hop", None)):
@@ -2272,7 +2323,7 @@ def _resolve_rust_wsteth_bridge(
             )
         return cast(WstethTwoHopBridge, rust_bridge)
 
-    bridge = _load_default_fastpath_bridge()
+    bridge = default_factory()
     if getattr(bridge, "_eval_wsteth_two_hop_fn", None) is None:
         raise FastpathUnavailableError(
             f"native library {bridge.lib_path} lacks oasis_evaluate_wsteth_two_hop_json export"
@@ -2282,7 +2333,9 @@ def _resolve_rust_wsteth_bridge(
 
 def _resolve_rust_arbiter_bridge(
     rust_arbiter_bridge: RethArbiterBridge | None,
-    fallback_bridge: WstethTwoHopBridge | RethArbiterBridge | None = None,
+    fallback_bridge: WstethTwoHopBridge | RethArbiterBridge | ClDepthBridge | None = None,
+    *,
+    default_factory: Callable[[], FastpathBridge] = _load_default_fastpath_bridge,
 ) -> RethArbiterBridge:
     candidate: object = rust_arbiter_bridge if rust_arbiter_bridge is not None else fallback_bridge
     if candidate is not None:
@@ -2299,12 +2352,18 @@ def _resolve_rust_arbiter_bridge(
             )
         return cast(RethArbiterBridge, candidate)
 
-    bridge = _load_default_fastpath_bridge()
+    bridge = default_factory()
     if getattr(bridge, "_arbitrate_reth_burn_fn", None) is None:
         raise FastpathUnavailableError(
             f"native library {bridge.lib_path} lacks oasis_arbitrate_reth_burn_json export"
         )
     return bridge
+
+
+def _require_cl_depth_isolation_flags(record: Mapping[str, Any], label: str) -> None:
+    for key in ("execution_eligible", "release_permitted"):
+        if record.get(key) is not False:
+            raise ValueError(f"{label} violated fail-closed authority flag {key!r}")
 
 
 def _require_rust_isolation_flags(record: Mapping[str, Any], label: str) -> None:
@@ -2332,6 +2391,277 @@ def _strict_opt_str(value: object, label: str) -> str | None:
     if type(value) is not str:
         raise ValueError(f"{label} must be a str or None, got {type(value).__name__}")
     return value
+
+
+def _rust_cl_depth_pool_input(pool: Mapping[str, Any]) -> dict[str, Any]:
+    usable = pool.get("usable")
+    if type(usable) is not bool:
+        raise ValueError("direct pool usable flag must be a strict bool")
+    protocol = pool.get("protocol")
+    if protocol not in ("ekubo", "univ4"):
+        raise ValueError(f"unsupported direct pool protocol: {protocol!r}")
+    if not usable:
+        return {
+            "venue": pool["venue"],
+            "usable": False,
+            "orientation": pool["orientation"],
+            "protocol": protocol,
+            "tick_spacing": pool["tick_spacing"],
+            "pool_id": pool["pool_id"],
+        }
+    if protocol == "ekubo":
+        return {
+            "venue": pool["venue"],
+            "usable": True,
+            "orientation": pool["orientation"],
+            "protocol": "ekubo",
+            "tick": pool["tick"],
+            "tick_spacing": pool["tick_spacing"],
+            "liquidity": pool["liquidity"],
+            "fixed_sqrt_ratio_x128": pool["fixed_sqrt_ratio_x128"],
+            "sqrt_ratio_raw": pool["sqrt_ratio_raw"],
+            "fee_u64": pool["fee_u64"],
+            "pool_id": pool["pool_id"],
+        }
+    return {
+        "venue": pool["venue"],
+        "usable": True,
+        "orientation": pool["orientation"],
+        "protocol": "univ4",
+        "tick": pool["tick"],
+        "tick_spacing": pool["tick_spacing"],
+        "liquidity": pool["liquidity"],
+        "sqrt_price_x96": pool["sqrt_price_x96"],
+        "fee_pips": pool["lp_fee_pips"],
+        "protocol_fee": pool["protocol_fee"],
+        "pool_id": pool["pool_id"],
+    }
+
+
+def evaluate_rust_direct_shadow_parity(
+    bridge: ClDepthBridge,
+    *,
+    direct_pools: Sequence[Mapping[str, Any]],
+    direct_quotes: Sequence[Mapping[str, Any]],
+    probe_size_reth_wei: int,
+    exchange_rate_wad: int,
+    python_direct_us: int,
+) -> dict[str, Any]:
+    """Run Rust ``evaluate_cl_depth`` in shadow mode and compare all 3 direct pools at 0-wei."""
+    if type(python_direct_us) is not int or python_direct_us < 0:
+        raise ValueError("python_direct_us must be a non-negative int")
+    if len(direct_pools) != len(CANONICAL_DIRECT_POOL_IDS):
+        raise ValueError(
+            f"expected {len(CANONICAL_DIRECT_POOL_IDS)} direct pools, got {len(direct_pools)}"
+        )
+    if len(direct_quotes) != len(direct_pools):
+        raise ValueError("direct_quotes length disagrees with direct_pools")
+
+    req: dict[str, Any] = {
+        "exchange_rate_wad": exchange_rate_wad,
+        "pools": [_rust_cl_depth_pool_input(pool) for pool in direct_pools],
+        "probe_sizes_reth_wei": [probe_size_reth_wei],
+    }
+
+    t_rust_start = time.perf_counter_ns()
+    rust_resp = bridge.evaluate_cl_depth(req)
+    rust_direct_us = max(0, (time.perf_counter_ns() - t_rust_start) // 1_000)
+
+    if not isinstance(rust_resp, Mapping):
+        raise ValueError("rust evaluate_cl_depth response must be a mapping")
+    reject_floats(rust_resp, "rust_direct_resp")
+    _require_cl_depth_isolation_flags(rust_resp, "rust_direct_resp")
+    require_nested_non_authority(rust_resp, "rust_direct_resp")
+    if (
+        type(rust_resp.get("exchange_rate_wad")) is not int
+        or rust_resp["exchange_rate_wad"] != exchange_rate_wad
+    ):
+        raise ValueError("rust evaluate_cl_depth exchange_rate_wad disagrees with request")
+
+    rust_ladder = rust_resp.get("ladder")
+    if type(rust_ladder) is not list or len(rust_ladder) != 1:
+        raise ValueError("rust evaluate_cl_depth ladder must have exactly 1 probe size entry")
+    rust_sel = rust_ladder[0]
+    if not isinstance(rust_sel, Mapping):
+        raise ValueError("rust evaluate_cl_depth ladder[0] must be a mapping")
+    _require_cl_depth_isolation_flags(rust_sel, "rust_direct_resp.ladder[0]")
+    if (
+        type(rust_sel.get("reth_out_wei")) is not int
+        or rust_sel["reth_out_wei"] != probe_size_reth_wei
+    ):
+        raise ValueError("rust evaluate_cl_depth ladder[0].reth_out_wei disagrees with probe size")
+    if (
+        type(rust_sel.get("exchange_rate_wad")) is not int
+        or rust_sel["exchange_rate_wad"] != exchange_rate_wad
+    ):
+        raise ValueError(
+            "rust evaluate_cl_depth ladder[0].exchange_rate_wad disagrees with request"
+        )
+
+    raw_rust_quotes = rust_sel.get("quotes")
+    if type(raw_rust_quotes) is not list:
+        raise ValueError("rust evaluate_cl_depth ladder[0].quotes must be a list")
+
+    expected_venues = {str(pool["venue"]) for pool in direct_pools}
+    rust_quotes_by_venue: dict[str, Mapping[str, Any]] = {}
+    for idx, rq in enumerate(raw_rust_quotes):
+        q_label = f"rust_direct_resp.ladder[0].quotes[{idx}]"
+        if not isinstance(rq, Mapping):
+            raise ValueError(f"{q_label} must be a mapping")
+        _require_cl_depth_isolation_flags(rq, q_label)
+        r_venue = rq.get("venue")
+        if type(r_venue) is not str or not r_venue:
+            raise ValueError(f"{q_label}.venue must be a non-empty str")
+        if r_venue not in expected_venues:
+            raise ValueError(f"{q_label}.venue unexpected: {r_venue!r}")
+        if r_venue in rust_quotes_by_venue:
+            raise ValueError(f"{q_label} duplicated venue {r_venue!r}")
+        if type(rq.get("reth_out_wei")) is not int or rq["reth_out_wei"] != probe_size_reth_wei:
+            raise ValueError(f"{q_label}.reth_out_wei disagrees with probe size")
+        rust_quotes_by_venue[r_venue] = rq
+
+    mismatches: list[dict[str, Any]] = []
+    pools_exact_zero_wei = 0
+    block_max_diff = 0
+
+    for pool, py_q in zip(direct_pools, direct_quotes, strict=True):
+        pool_id = str(pool["pool_id"]).lower()
+        venue = str(pool["venue"])
+        if str(py_q.get("pool_id", "")).lower() != pool_id or str(py_q.get("venue", "")) != venue:
+            raise ValueError(f"direct_quotes entry disagrees with direct_pools for {pool_id}")
+
+        py_status = str(py_q["status"])
+        py_eth_in = _strict_opt_int(py_q.get("eth_in_wei"), f"direct_quotes[{venue}].eth_in_wei")
+
+        rust_q = rust_quotes_by_venue.get(venue)
+        if rust_q is None:
+            rust_status = "pool_unusable"
+            rust_eth_in: int | None = None
+        else:
+            exec_ok = rust_q.get("executable_in_active_tick")
+            crosses = rust_q.get("crosses_active_tick")
+            if type(exec_ok) is not bool or type(crosses) is not bool or exec_ok == crosses:
+                raise ValueError(
+                    f"rust_direct_resp.ladder[0].quotes[{venue}] invalid active-tick flags"
+                )
+            rust_eth_in = _strict_opt_int(
+                rust_q.get("eth_in_wei"),
+                f"rust_direct_resp.ladder[0].quotes[{venue}].eth_in_wei",
+            )
+            if exec_ok:
+                if rust_eth_in is None or rust_eth_in <= 0:
+                    raise ValueError(
+                        f"rust_direct_resp.ladder[0].quotes[{venue}] executable quote "
+                        "missing positive eth_in_wei"
+                    )
+                rust_status = "quoted"
+            else:
+                if rust_eth_in is not None:
+                    raise ValueError(
+                        f"rust_direct_resp.ladder[0].quotes[{venue}] crossing quote "
+                        "must have eth_in_wei=None"
+                    )
+                rust_status = "multi_tick_boundary"
+
+        diff_fields: list[str] = []
+        py_diff_map: dict[str, str | bool | int | None] = {}
+        rust_diff_map: dict[str, str | bool | int | None] = {}
+        pool_max_diff = 0
+        pool_max_diff = _record_rung_diff(
+            diff_fields,
+            py_diff_map,
+            rust_diff_map,
+            pool_max_diff,
+            "status",
+            py_status,
+            rust_status,
+            is_wei=False,
+        )
+        pool_max_diff = _record_rung_diff(
+            diff_fields,
+            py_diff_map,
+            rust_diff_map,
+            pool_max_diff,
+            "eth_in_wei",
+            py_eth_in,
+            rust_eth_in,
+            is_wei=True,
+        )
+
+        if not diff_fields:
+            pools_exact_zero_wei += 1
+        else:
+            mismatches.append(
+                {
+                    "pool_id": pool_id,
+                    "venue": venue,
+                    "fields": diff_fields,
+                    "max_abs_diff_wei": str(pool_max_diff),
+                    "python": py_diff_map,
+                    "rust": rust_diff_map,
+                }
+            )
+            block_max_diff = max(block_max_diff, pool_max_diff)
+
+    pools_compared = len(direct_pools)
+    mismatches_count = len(mismatches)
+    return {
+        "mode": "shadow",
+        "schema": RUST_CL_DEPTH_SCHEMA,
+        "pools_compared": pools_compared,
+        "pools_exact_zero_wei": pools_exact_zero_wei,
+        "mismatches_count": mismatches_count,
+        "max_abs_diff_wei": str(block_max_diff),
+        "all_zero_wei_matched": (
+            pools_compared > 0
+            and mismatches_count == 0
+            and pools_exact_zero_wei == pools_compared
+            and block_max_diff == 0
+        ),
+        "python_direct_us": python_direct_us,
+        "rust_direct_us": rust_direct_us,
+        "mismatches": mismatches,
+        **authority_flags(),
+    }
+
+
+def summarize_rust_direct_shadow(parities: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-block Rust direct CL-depth shadow differential telemetry with zero floats."""
+    blocks_compared = len(parities)
+    blocks_exact = sum(1 for item in parities if item["all_zero_wei_matched"] is True)
+    blocks_mismatched = blocks_compared - blocks_exact
+    total_pools_compared = sum(int(item["pools_compared"]) for item in parities)
+    total_mismatches = sum(int(item["mismatches_count"]) for item in parities)
+    max_abs_diff = max((int(str(item["max_abs_diff_wei"]), 10) for item in parities), default=0)
+    py_latencies = [int(item["python_direct_us"]) for item in parities]
+    rust_latencies = [int(item["rust_direct_us"]) for item in parities]
+    total_python_us = sum(py_latencies)
+    total_rust_us = sum(rust_latencies)
+    speedup_ratio: dict[str, int] | None = None
+    if total_rust_us > 0:
+        ratio = Fraction(total_python_us, total_rust_us)
+        speedup_ratio = {"numerator": ratio.numerator, "denominator": ratio.denominator}
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_exact_zero_wei": blocks_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_pools_compared": total_pools_compared,
+        "total_mismatches": total_mismatches,
+        "max_abs_diff_wei": str(max_abs_diff),
+        "all_zero_wei_matched": (
+            blocks_compared > 0
+            and blocks_mismatched == 0
+            and total_mismatches == 0
+            and max_abs_diff == 0
+        ),
+        "median_python_us": _floor_median_int(py_latencies),
+        "median_rust_us": _floor_median_int(rust_latencies),
+        "total_python_us": total_python_us,
+        "total_rust_us": total_rust_us,
+        "speedup_ratio": speedup_ratio,
+        **authority_flags(),
+    }
 
 
 def _rust_ekubo_pool_input(pool: Mapping[str, Any]) -> dict[str, Any]:
@@ -3331,6 +3661,7 @@ def run_joint_arbiter_shadow(
     inventory_reth_wei: int = DEFAULT_INVENTORY_RETH_WEI,
     inventory_refill_cost_bps: int = DEFAULT_INVENTORY_REFILL_COST_BPS,
     haircut_bps: str | Sequence[int] = DEFAULT_HAIRCUT_BPS,
+    rust_direct_mode: str = "off",
     rust_two_hop_mode: str = "off",
     rust_arbiter_mode: str = "off",
     stress_base_fees_gwei: str = DEFAULT_STRESS_BASE_FEES_GWEI,
@@ -3340,7 +3671,8 @@ def run_joint_arbiter_shadow(
     fast_inclusion_lag_blocks: int = DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
     slow_inclusion_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
     capture_burn_receipts: bool = False,
-    rust_bridge: WstethTwoHopBridge | RethArbiterBridge | None = None,
+    rust_bridge: WstethTwoHopBridge | RethArbiterBridge | ClDepthBridge | None = None,
+    rust_direct_bridge: ClDepthBridge | None = None,
     rust_arbiter_bridge: RethArbiterBridge | None = None,
     http_post: HttpPost | None = None,
     clock: Callable[[], int] = _wall_ms,
@@ -3377,6 +3709,8 @@ def run_joint_arbiter_shadow(
         raise ValueError("min_net_profit_wei must be a non-negative strict int")
     if type(max_bribe_share_bps) is not int or not 0 <= max_bribe_share_bps <= BPS_DENOM:
         raise ValueError(f"max_bribe_share_bps must be a strict int in 0..{BPS_DENOM}")
+    if type(rust_direct_mode) is not str or rust_direct_mode not in RUST_DIRECT_MODES:
+        raise ValueError("rust_direct_mode must be 'off' or 'shadow'")
     if type(rust_two_hop_mode) is not str or rust_two_hop_mode not in RUST_TWO_HOP_MODES:
         raise ValueError("rust_two_hop_mode must be 'off' or 'shadow'")
     if type(rust_arbiter_mode) is not str or rust_arbiter_mode not in RUST_ARBITER_MODES:
@@ -3408,6 +3742,7 @@ def run_joint_arbiter_shadow(
         max_ticks_per_pool=DEFAULT_MAX_TICKS_PER_POOL,
         min_net_profit_wei=min_net_profit_wei,
         max_bribe_share_bps=max_bribe_share_bps,
+        rust_direct_mode=rust_direct_mode,
         rust_two_hop_mode=rust_two_hop_mode,
         rust_arbiter_mode=rust_arbiter_mode,
         lifecycle_model_sha256=lifecycle_model_sha256,
@@ -3416,13 +3751,36 @@ def run_joint_arbiter_shadow(
         capture_burn_receipts=capture_burn_receipts,
     )
     wsteth_two_hop_plan = plan["wsteth_two_hop_plan"]
+    shared_default_bridge: FastpathBridge | None = None
+
+    def _get_default_bridge() -> FastpathBridge:
+        nonlocal shared_default_bridge
+        if shared_default_bridge is None:
+            shared_default_bridge = _load_default_fastpath_bridge()
+        return shared_default_bridge
+
+    active_rust_direct_bridge: ClDepthBridge | None = (
+        _resolve_rust_direct_bridge(
+            rust_direct_bridge,
+            rust_bridge,
+            default_factory=_get_default_bridge,
+        )
+        if rust_direct_mode == "shadow"
+        else None
+    )
     active_rust_bridge: WstethTwoHopBridge | None = (
-        _resolve_rust_wsteth_bridge(rust_bridge) if rust_two_hop_mode == "shadow" else None
+        _resolve_rust_wsteth_bridge(
+            rust_bridge,
+            default_factory=_get_default_bridge,
+        )
+        if rust_two_hop_mode == "shadow"
+        else None
     )
     active_rust_arbiter_bridge: RethArbiterBridge | None = (
         _resolve_rust_arbiter_bridge(
             rust_arbiter_bridge,
             active_rust_bridge if active_rust_bridge is not None else rust_bridge,
+            default_factory=_get_default_bridge,
         )
         if rust_arbiter_mode == "shadow"
         else None
@@ -3457,6 +3815,7 @@ def run_joint_arbiter_shadow(
     block_records: list[dict[str, Any]] = []
     block_contexts: list[BlockArbitrationContext] = []
     block_ledger_events: list[dict[str, Any]] = []
+    rust_direct_parities: list[dict[str, Any]] = []
     rust_shadow_parities: list[dict[str, Any]] = []
     rust_arbiter_parities: list[dict[str, Any]] = []
     route_win_counts = empty_win_counts()
@@ -3516,6 +3875,8 @@ def run_joint_arbiter_shadow(
     if capture_burn_receipts:
         report_config["capture_burn_receipts"] = True
         report_config["tokens_burned_topic0"] = TOKENS_BURNED_TOPIC0
+    if rust_direct_mode == "shadow":
+        report_config["rust_direct_mode"] = "shadow"
     if rust_arbiter_mode == "shadow":
         report_config["rust_arbiter_mode"] = "shadow"
 
@@ -3699,7 +4060,20 @@ def run_joint_arbiter_shadow(
                 collateral_wei: int = state["reth_total_collateral_wei"]
                 minipool_decoded: dict[str, Any] = state["minipool_decoded"]
 
+                t_py_direct_start = time.perf_counter_ns()
                 direct_quotes = quote_direct_pools_single_tick(direct_pools, probe_size_reth_wei)
+                python_direct_us = max(0, (time.perf_counter_ns() - t_py_direct_start) // 1_000)
+
+                rust_direct_parity: dict[str, Any] | None = None
+                if active_rust_direct_bridge is not None:
+                    rust_direct_parity = evaluate_rust_direct_shadow_parity(
+                        active_rust_direct_bridge,
+                        direct_pools=direct_pools,
+                        direct_quotes=direct_quotes,
+                        probe_size_reth_wei=probe_size_reth_wei,
+                        exchange_rate_wad=exchange_rate_wad,
+                        python_direct_us=python_direct_us,
+                    )
 
                 t_py_start = time.perf_counter_ns()
                 wsteth_ladder = build_wsteth_two_hop_ladder(
@@ -3973,6 +4347,9 @@ def run_joint_arbiter_shadow(
                 "stress_regime_decisions": stress_decisions,
                 **authority_flags(),
             }
+            if rust_direct_parity is not None:
+                block_entry["rust_direct_parity"] = rust_direct_parity
+                rust_direct_parities.append(rust_direct_parity)
             if rust_shadow_parity is not None:
                 block_entry["rust_shadow_parity"] = rust_shadow_parity
                 rust_shadow_parities.append(rust_shadow_parity)
@@ -4046,6 +4423,8 @@ def run_joint_arbiter_shadow(
         "total_verified_minipools": total_verified_minipools,
         "total_withdrawals_checked": total_withdrawals_checked,
     }
+    if rust_direct_mode == "shadow":
+        summary_fields["rust_direct_shadow"] = summarize_rust_direct_shadow(rust_direct_parities)
     if rust_two_hop_mode == "shadow":
         summary_fields["rust_two_hop_shadow"] = summarize_rust_two_hop_shadow(rust_shadow_parities)
     if rust_arbiter_mode == "shadow":
@@ -4188,6 +4567,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--rust-direct-mode",
+        choices=("off", "shadow"),
+        default="off",
+        help=(
+            "Opt-in Rust FastpathBridge.evaluate_cl_depth 0-wei direct 3-pool shadow mode "
+            "(default: off)"
+        ),
+    )
+    parser.add_argument(
         "--rust-two-hop-mode",
         choices=("off", "shadow"),
         default="off",
@@ -4256,7 +4644,8 @@ def main(
     http_post: HttpPost | None = None,
     clock: Callable[[], int] = _wall_ms,
     sleep_ms: Callable[[int], None] | None = None,
-    rust_bridge: WstethTwoHopBridge | RethArbiterBridge | None = None,
+    rust_bridge: WstethTwoHopBridge | RethArbiterBridge | ClDepthBridge | None = None,
+    rust_direct_bridge: ClDepthBridge | None = None,
     rust_arbiter_bridge: RethArbiterBridge | None = None,
 ) -> int:
     args = build_arg_parser().parse_args(argv)
@@ -4273,6 +4662,7 @@ def main(
             inventory_reth_wei=args.inventory_reth_wei,
             inventory_refill_cost_bps=args.inventory_refill_cost_bps,
             haircut_bps=args.haircut_bps,
+            rust_direct_mode=args.rust_direct_mode,
             rust_two_hop_mode=args.rust_two_hop_mode,
             rust_arbiter_mode=args.rust_arbiter_mode,
             stress_base_fees_gwei=args.stress_base_fees_gwei,
@@ -4281,6 +4671,7 @@ def main(
             slow_inclusion_lag_blocks=args.slow_inclusion_lag_blocks,
             capture_burn_receipts=args.capture_burn_receipts,
             rust_bridge=rust_bridge,
+            rust_direct_bridge=rust_direct_bridge,
             rust_arbiter_bridge=rust_arbiter_bridge,
             http_post=http_post,
             clock=clock,
@@ -4318,6 +4709,10 @@ def main(
         "fault": report["fault"],
         **authority_flags(),
     }
+    if args.rust_direct_mode == "shadow":
+        rd = report["summary"]["rust_direct_shadow"]
+        stdout_record["rust_direct_blocks_exact_zero_wei"] = rd["blocks_exact_zero_wei"]
+        stdout_record["rust_direct_total_mismatches"] = rd["total_mismatches"]
     if args.rust_two_hop_mode == "shadow":
         rsh = report["summary"]["rust_two_hop_shadow"]
         stdout_record["rust_blocks_exact_zero_wei"] = rsh["blocks_exact_zero_wei"]
