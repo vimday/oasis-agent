@@ -1,11 +1,13 @@
 """Unit and offline local Osaka Anvil E2E tests for dynamic arbiter -> PBS shadow router."""
 
+import copy
 import json
 import os
 import shutil
 import socket
 import subprocess
 import time
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,7 @@ from eth_account import Account
 from web3 import Web3
 from web3.types import RPCEndpoint
 
+from oasis_agent.fastpath.bridge import FastpathBridge, FastpathUnavailableError
 from oasis_agent.fastpath.ekubo_math import EKUBO_ETH_RETH_POOL_ID, EKUBO_ETH_RETH_VENUE
 from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_PBS_BUILDER_CATALOG,
@@ -23,11 +26,14 @@ from oasis_agent.fastpath.pbs_bundle import (
 )
 from oasis_agent.fastpath.reth_arbiter_pbs import (
     COMPETING_BLOCK_SCHEMA,
+    RUST_ARBITER_ENGINE_SCHEMA,
     SELECTION_SCHEMA,
     SUBMISSION_LOCKED_REASON,
+    DualEngineArbitrationMismatchError,
     map_route_to_pbs_executor_mode,
     select_and_lock_pbs_route,
     verify_competing_route_blocked,
+    verify_decision_with_rust_arbiter,
     verify_selection_seal,
 )
 from oasis_agent.fastpath.reth_burn_arbiter import (
@@ -52,6 +58,7 @@ from scripts.run_reth_dynamic_pbs_drill import (
     DRILL_SCHEMA,
     build_arg_parser,
     encode_inventory_burn_exact_calldata,
+    init_rust_arbiter_bridge,
     resolve_regime_base_fees,
     run_dynamic_pbs_drill_on_w3,
     validate_dynamic_drill_params,
@@ -981,6 +988,651 @@ def test_run_dynamic_pbs_drill_on_w3_offline_local_osaka_anvil_e2e() -> None:
         assert report_real["summary"]["both_atomic_paths_executed_onchain"] is True
         assert report_real["self_bid_collisions_admitted"] == 0
         _assert_no_floats(report_real)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def _resolve_compiled_rust_bridge() -> FastpathBridge | None:
+    try:
+        bridge = init_rust_arbiter_bridge()
+    except FastpathUnavailableError:
+        return None
+    return bridge if isinstance(bridge, FastpathBridge) else None
+
+
+def _flip_last_hex_bit(digest: str) -> str:
+    last_nibble = int(digest[-1], 16) ^ 1
+    return digest[:-1] + f"{last_nibble:x}"
+
+
+class _MockRustArbiterBridge:
+    """Deterministic mock Rust arbiter returning a caller-supplied response payload."""
+
+    def __init__(self, response: dict[str, Any]) -> None:
+        self._response = response
+        self.calls: int = 0
+
+    def arbitrate_reth_burn(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        del request
+        self.calls += 1
+        return copy.deepcopy(self._response)
+
+
+def _make_matching_rust_response(decision_dict: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "schema": RUST_ARBITER_ENGINE_SCHEMA,
+        "decision": copy.deepcopy(decision_dict),
+        "stress_decisions": [],
+        "family_crossovers": {},
+        "anti_self_bid_audit": None,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _reseal_selection_dict(payload: dict[str, Any]) -> dict[str, Any]:
+    body = {k: v for k, v in payload.items() if k != "selection_sha256"}
+    return {**body, "selection_sha256": sha256_hex(canonical_json(body))}
+
+
+def test_dual_engine_rust_consensus_all_three_regimes_and_backward_compat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real compiled liboasis_core dual-engine consensus across all 3 regimes + Wave 31 compat."""
+    bridge = _resolve_compiled_rust_bridge()
+    if bridge is None:
+        pytest.skip("compiled liboasis_core with oasis_arbitrate_reth_burn_json not available")
+
+    # Verify OASIS_FASTPATH_LIB-only discovery (without OASIS_CORE_LIB_PATH) works cleanly.
+    monkeypatch.delenv("OASIS_CORE_LIB_PATH", raising=False)
+    monkeypatch.setenv("OASIS_FASTPATH_LIB", str(bridge.lib_path))
+    fastpath_env_bridge = init_rust_arbiter_bridge()
+    assert isinstance(fastpath_env_bridge, FastpathBridge)
+
+    direct, twohop, inventory = _sample_three_candidates()
+    candidates = (direct, twohop, inventory)
+    policy = PbsBundlePolicy()
+
+    regime_specs = (
+        ("epoch:rust:low", 10_000_000, "wsteth_two_hop", "atomic_wsteth_two_hop", _SYNTHETIC_TX_1),
+        ("epoch:rust:normal", 200_000_000, "direct_single", "atomic_ekubo", _SYNTHETIC_TX_2),
+        ("epoch:rust:high", 2_000_000_000, "light_inventory", "inventory", _SYNTHETIC_TX_3),
+    )
+
+    for epoch_id, base_fee, expected_family, expected_mode, raw_tx in regime_specs:
+        decision = arbitrate_reth_burn_routes(
+            block_number=_BLOCK_NUMBER,
+            block_hash=_SYNTHETIC_BLOCK_HASH,
+            collateral_epoch_id=epoch_id,
+            reth_burn_wei=_PROBE_SIZE_WEI,
+            exchange_rate_wad=_EXCHANGE_RATE_WAD,
+            base_fee_wei=base_fee,
+            candidates=candidates,
+            inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+            min_net_profit_wei=1,
+            max_bribe_share_bps=policy.max_bribe_share_of_gross_bps,
+        )
+        consensus = verify_decision_with_rust_arbiter(
+            decision,
+            candidates,
+            fastpath_env_bridge,
+            inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+            min_net_profit_wei=1,
+            max_bribe_share_bps=policy.max_bribe_share_of_gross_bps,
+        )
+        assert set(consensus.keys()) == {
+            "verified",
+            "engine_schema",
+            "python_decision_sha256",
+            "rust_decision_sha256",
+            "rust_arbiter_us",
+            "execution_eligible",
+            "release_permitted",
+            "promotion_evaluated",
+            "counts_toward_direct_5bps_gate",
+        }
+        assert consensus["verified"] is True
+        assert consensus["engine_schema"] == RUST_ARBITER_ENGINE_SCHEMA
+        assert consensus["python_decision_sha256"] == decision.decision_sha256
+        assert consensus["rust_decision_sha256"] == decision.decision_sha256
+        assert type(consensus["rust_arbiter_us"]) is int
+        assert consensus["rust_arbiter_us"] >= 0
+        assert consensus["execution_eligible"] is False
+        assert consensus["release_permitted"] is False
+        assert consensus["promotion_evaluated"] is False
+        assert consensus["counts_toward_direct_5bps_gate"] is False
+        _assert_no_floats(consensus)
+
+        # Dual-engine consensus-sealed selection.
+        ledger_rust = AntiSelfBidLedger()
+        sel_rust = select_and_lock_pbs_route(
+            decision,
+            ledger_rust,
+            policy,
+            _make_envelope_builder(raw_tx_hex=raw_tx, next_base_fee_wei=base_fee),
+            base_fee,
+            _TIMESTAMP_S,
+            executor_eth_before_wei=0 if expected_mode != "inventory" else None,
+            executor_reth_before_wei=0 if expected_mode != "inventory" else None,
+            executor_wsteth_before_wei=0 if expected_mode == "atomic_wsteth_two_hop" else None,
+            rust_consensus_check=consensus,
+        )
+        assert sel_rust.admitted is True
+        assert sel_rust.ledger_locked is True
+        assert sel_rust.selected_route_family == expected_family
+        assert sel_rust.executor_mode == expected_mode
+        assert sel_rust.rust_consensus == consensus
+        sel_rust_dict = sel_rust.to_dict()
+        assert sel_rust_dict["rust_consensus"] == consensus
+        assert verify_selection_seal(sel_rust_dict) is True
+        _assert_no_floats(sel_rust_dict)
+        assert raw_tx[2:].lower().encode("ascii") not in canonical_json(sel_rust_dict).lower()
+
+        # Backward compatibility: default rust_consensus_check=None omits key & keeps Wave 31 hash.
+        ledger_legacy = AntiSelfBidLedger()
+        sel_legacy = select_and_lock_pbs_route(
+            decision,
+            ledger_legacy,
+            policy,
+            _make_envelope_builder(raw_tx_hex=raw_tx, next_base_fee_wei=base_fee),
+            base_fee,
+            _TIMESTAMP_S,
+            executor_eth_before_wei=0 if expected_mode != "inventory" else None,
+            executor_reth_before_wei=0 if expected_mode != "inventory" else None,
+            executor_wsteth_before_wei=0 if expected_mode == "atomic_wsteth_two_hop" else None,
+        )
+        sel_legacy_dict = sel_legacy.to_dict()
+        assert "rust_consensus" not in sel_legacy_dict
+        assert sel_legacy.rust_consensus is None
+        assert verify_selection_seal(sel_legacy_dict) is True
+        assert sel_legacy.selection_sha256 != sel_rust.selection_sha256
+        legacy_without_consensus = {
+            k: v
+            for k, v in sel_rust_dict.items()
+            if k not in ("rust_consensus", "selection_sha256")
+        }
+        assert sha256_hex(canonical_json(legacy_without_consensus)) == sel_legacy.selection_sha256
+
+    # No-eligible-route decision also reaches exact dual-engine consensus with Rust.
+    unprofitable = arbitrate_reth_burn_routes(
+        block_number=_BLOCK_NUMBER,
+        block_hash=_SYNTHETIC_BLOCK_HASH,
+        collateral_epoch_id="epoch:rust:none",
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        exchange_rate_wad=_EXCHANGE_RATE_WAD,
+        base_fee_wei=100_000_000_000,
+        candidates=(direct,),
+    )
+    none_consensus = verify_decision_with_rust_arbiter(unprofitable, (direct,), fastpath_env_bridge)
+    assert none_consensus["verified"] is True
+    assert none_consensus["rust_decision_sha256"] == unprofitable.decision_sha256
+    sel_none_rust = select_and_lock_pbs_route(
+        unprofitable,
+        AntiSelfBidLedger(),
+        policy,
+        _make_envelope_builder(raw_tx_hex=_SYNTHETIC_TX_1, next_base_fee_wei=100_000_000_000),
+        100_000_000_000,
+        _TIMESTAMP_S,
+        rust_consensus_check=none_consensus,
+    )
+    assert sel_none_rust.admitted is False
+    assert sel_none_rust.rust_consensus == none_consensus
+    assert verify_selection_seal(sel_none_rust.to_dict()) is True
+
+
+def test_dual_engine_mismatch_fail_closed_leaves_ledger_untouched() -> None:
+    """1-bit SHA-256 or 1-wei EV mismatch raises DualEngineArbitrationMismatchError pre-lock."""
+    direct, twohop, inventory = _sample_three_candidates()
+    candidates = (direct, twohop, inventory)
+    policy = PbsBundlePolicy()
+    base_fee = 200_000_000
+    decision = arbitrate_reth_burn_routes(
+        block_number=_BLOCK_NUMBER,
+        block_hash=_SYNTHETIC_BLOCK_HASH,
+        collateral_epoch_id="epoch:mismatch",
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        exchange_rate_wad=_EXCHANGE_RATE_WAD,
+        base_fee_wei=base_fee,
+        candidates=candidates,
+        inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+    )
+    base_resp = _make_matching_rust_response(decision.to_dict())
+
+    # Sanity check: exact matching mock response succeeds.
+    ok_consensus = verify_decision_with_rust_arbiter(
+        decision,
+        candidates,
+        _MockRustArbiterBridge(base_resp),
+        inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+    )
+    assert ok_consensus["verified"] is True
+
+    # 1. 1-bit decision_sha256 divergence.
+    resp_bit_flip = copy.deepcopy(base_resp)
+    resp_bit_flip["decision"]["decision_sha256"] = _flip_last_hex_bit(decision.decision_sha256)
+
+    # 2. 1-wei EV floor divergence (both un-resealed and re-sealed).
+    resp_ev_1wei = copy.deepcopy(base_resp)
+    resp_ev_1wei["decision"]["selected"]["ev_floor_wei"] -= 1
+
+    resp_ev_1wei_resealed = copy.deepcopy(resp_ev_1wei)
+    ev_body = {k: v for k, v in resp_ev_1wei_resealed["decision"].items() if k != "decision_sha256"}
+    resp_ev_1wei_resealed["decision"]["decision_sha256"] = sha256_hex(canonical_json(ev_body))
+
+    # 3. 1-wei max_bid_capacity_wei divergence.
+    resp_bid_1wei = copy.deepcopy(base_resp)
+    resp_bid_1wei["decision"]["selected"]["max_bid_capacity_wei"] += 1
+
+    # 4. Route ID and route family divergences.
+    resp_route_id = copy.deepcopy(base_resp)
+    resp_route_id["decision"]["selected_route_id"] = "wsteth_two_hop:0xf24af07c"
+
+    resp_family = copy.deepcopy(base_resp)
+    resp_family["decision"]["selected_route_family"] = "wsteth_two_hop"
+
+    # 5. Schema and authority-flag divergences.
+    resp_schema = copy.deepcopy(base_resp)
+    resp_schema["schema"] = "oasis.rust-reth-arbiter-eval.v999"
+
+    resp_auth = copy.deepcopy(base_resp)
+    resp_auth["execution_eligible"] = True
+
+    resp_inner_auth = copy.deepcopy(base_resp)
+    resp_inner_auth["decision"]["release_permitted"] = True
+
+    mismatch_cases: tuple[tuple[str, dict[str, Any], str], ...] = (
+        ("bit_flip_sha256", resp_bit_flip, "decision_sha256"),
+        ("ev_1wei", resp_ev_1wei, "selected_ev_floor_wei"),
+        ("ev_1wei_resealed", resp_ev_1wei_resealed, "selected_ev_floor_wei"),
+        ("max_bid_1wei", resp_bid_1wei, "selected_max_bid_capacity_wei"),
+        ("route_id", resp_route_id, "selected_route_id"),
+        ("route_family", resp_family, "selected_route_family"),
+        ("schema", resp_schema, "schema"),
+        ("top_authority", resp_auth, "execution_eligible"),
+        ("inner_authority", resp_inner_auth, "release_permitted"),
+    )
+
+    for label, bad_resp, expected_pattern in mismatch_cases:
+        ledger = AntiSelfBidLedger()
+        builder_called = False
+
+        def _guarded_builder(_d: dict[str, Any], _m: str) -> PbsBundleEnvelope:
+            nonlocal builder_called
+            builder_called = True
+            raise RuntimeError("envelope builder must never run after dual-engine mismatch")
+
+        with pytest.raises(DualEngineArbitrationMismatchError, match=expected_pattern):
+            consensus = verify_decision_with_rust_arbiter(
+                decision,
+                candidates,
+                _MockRustArbiterBridge(bad_resp),
+                inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+            )
+            select_and_lock_pbs_route(
+                decision,
+                ledger,
+                policy,
+                _guarded_builder,
+                base_fee,
+                _TIMESTAMP_S,
+                rust_consensus_check=consensus,
+            )
+
+        assert builder_called is False, f"{label} unexpectedly invoked envelope_builder"
+        summary = ledger.summary()
+        assert summary["active_reservations"] == 0, f"{label} mutated ledger reservations"
+        assert summary["locked_count"] == 0, f"{label} locked ledger"
+        assert summary["admitted_count"] == 0, f"{label} admitted ledger entry"
+
+    # 6. Passing tampered rust_consensus_check directly into select_and_lock_pbs_route fails
+    # closed BEFORE calling envelope_builder or mutating AntiSelfBidLedger.
+    tampered_checks: tuple[dict[str, Any], ...] = (
+        {**ok_consensus, "verified": False},
+        {**ok_consensus, "rust_decision_sha256": _flip_last_hex_bit(decision.decision_sha256)},
+        {**ok_consensus, "python_decision_sha256": _flip_last_hex_bit(decision.decision_sha256)},
+        {**ok_consensus, "rust_arbiter_us": -1},
+        {**ok_consensus, "rust_arbiter_us": True},
+        {**ok_consensus, "rust_arbiter_us": 1.5},
+        {**ok_consensus, "execution_eligible": True},
+        {**ok_consensus, "release_permitted": True},
+        {**ok_consensus, "promotion_evaluated": True},
+        {**ok_consensus, "counts_toward_direct_5bps_gate": True},
+        {**ok_consensus, "engine_schema": "oasis.wrong.v1"},
+        {**ok_consensus, "unexpected_key": 1},
+    )
+    for bad_check in tampered_checks:
+        ledger = AntiSelfBidLedger()
+        builder_called = False
+
+        def _never_build(_d: dict[str, Any], _m: str) -> PbsBundleEnvelope:
+            nonlocal builder_called
+            builder_called = True
+            raise RuntimeError("must not be called")
+
+        with pytest.raises(DualEngineArbitrationMismatchError):
+            select_and_lock_pbs_route(
+                decision,
+                ledger,
+                policy,
+                _never_build,
+                base_fee,
+                _TIMESTAMP_S,
+                rust_consensus_check=bad_check,
+            )
+        assert builder_called is False
+        assert ledger.summary()["active_reservations"] == 0
+        assert ledger.summary()["locked_count"] == 0
+
+
+def test_verify_selection_seal_rejects_tampered_rust_consensus() -> None:
+    """verify_selection_seal fails closed on both un-resealed and re-sealed tampered consensus."""
+    direct, twohop, inventory = _sample_three_candidates()
+    candidates = (direct, twohop, inventory)
+    policy = PbsBundlePolicy()
+    base_fee = 200_000_000
+    decision = arbitrate_reth_burn_routes(
+        block_number=_BLOCK_NUMBER,
+        block_hash=_SYNTHETIC_BLOCK_HASH,
+        collateral_epoch_id="epoch:seal",
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        exchange_rate_wad=_EXCHANGE_RATE_WAD,
+        base_fee_wei=base_fee,
+        candidates=candidates,
+        inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+    )
+    consensus = verify_decision_with_rust_arbiter(
+        decision,
+        candidates,
+        _MockRustArbiterBridge(_make_matching_rust_response(decision.to_dict())),
+        inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+    )
+    sel = select_and_lock_pbs_route(
+        decision,
+        AntiSelfBidLedger(),
+        policy,
+        _make_envelope_builder(raw_tx_hex=_SYNTHETIC_TX_2, next_base_fee_wei=base_fee),
+        base_fee,
+        _TIMESTAMP_S,
+        executor_eth_before_wei=0,
+        executor_reth_before_wei=0,
+        rust_consensus_check=consensus,
+    )
+    good = sel.to_dict()
+    assert verify_selection_seal(good) is True
+
+    # Un-resealed mutation fails seal verification.
+    mutated_unresealed = copy.deepcopy(good)
+    mutated_unresealed["rust_consensus"]["rust_arbiter_us"] += 1
+    assert verify_selection_seal(mutated_unresealed) is False
+
+    # Re-sealed forgeries with invalid rust_consensus fields MUST still fail closed!
+    forged_consensus_values: tuple[Any, ...] = (
+        None,
+        "invalid",
+        {**consensus, "verified": False},
+        {**consensus, "rust_decision_sha256": _flip_last_hex_bit(decision.decision_sha256)},
+        {**consensus, "python_decision_sha256": _flip_last_hex_bit(decision.decision_sha256)},
+        {**consensus, "rust_arbiter_us": -1},
+        {**consensus, "rust_arbiter_us": True},
+        {**consensus, "rust_arbiter_us": 2.5},
+        {**consensus, "execution_eligible": True},
+        {**consensus, "release_permitted": True},
+        {**consensus, "promotion_evaluated": True},
+        {**consensus, "counts_toward_direct_5bps_gate": True},
+        {**consensus, "engine_schema": "oasis.forged.v1"},
+        {**consensus, "extra_field": 1},
+    )
+    for forged_rc in forged_consensus_values:
+        forged_payload = _reseal_selection_dict({**good, "rust_consensus": forged_rc})
+        assert verify_selection_seal(forged_payload) is False
+
+
+def test_dynamic_drill_cli_rust_arbiter_verify_flag_and_fail_closed_missing_lib(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """CLI --rust-arbiter-verify defaults False, parses True, and fails closed on missing lib."""
+    parser = build_arg_parser()
+    args_default = parser.parse_args(["--out", str(tmp_path / "out.json")])
+    assert args_default.rust_arbiter_verify is False
+
+    args_enabled = parser.parse_args(["--rust-arbiter-verify", "--out", str(tmp_path / "out.json")])
+    assert args_enabled.rust_arbiter_verify is True
+
+    with pytest.raises(TypeError, match="rust_arbiter_verify"):
+        validate_dynamic_drill_params(
+            anvil_backend="local",
+            hardfork="osaka",
+            fork_url="https://eth.drpc.org",
+            fork_block=1,
+            fund_reth_collateral_wei=0,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_PROBE_SIZE_WEI,
+            inventory_refill_cost_bps=5,
+            low_base_fee_wei=10_000_000,
+            normal_base_fee_wei=100_000_000,
+            high_base_fee_wei=2_000_000_000,
+            auto_bracket_crossover=True,
+            rust_arbiter_verify=1,  # type: ignore[arg-type]
+        )
+
+    missing_lib = tmp_path / "nonexistent_liboasis_core.dylib"
+    monkeypatch.delenv("OASIS_CORE_LIB_PATH", raising=False)
+    monkeypatch.setenv("OASIS_FASTPATH_LIB", str(missing_lib))
+    with pytest.raises(FastpathUnavailableError):
+        init_rust_arbiter_bridge()
+
+
+@pytest.mark.skipif(
+    not _has_local_anvil_and_dynamic_artifacts(),
+    reason="requires local `anvil` binary and compiled OasisAtomicRethBurnExecutor + mocks",
+)
+def test_run_dynamic_pbs_drill_on_w3_offline_local_osaka_anvil_e2e_with_rust_arbiter_verify() -> (
+    None
+):
+    """Offline Osaka Anvil E2E with --rust-arbiter-verify proving 3/3 dual-engine consensus."""
+    bridge = _resolve_compiled_rust_bridge()
+    if bridge is None:
+        pytest.skip("compiled liboasis_core with oasis_arbitrate_reth_burn_json not available")
+
+    artifacts_dir = _resolve_artifacts_dir()
+    proc, rpc_url = _start_offline_osaka_anvil()
+    try:
+        w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 5}))
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not w3.is_connected():
+            time.sleep(0.05)
+        assert w3.is_connected()
+
+        deployer = Account.create()
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [deployer.address, hex(500 * 10**18)]
+        )
+
+        reth_impl = _deploy_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketTokenRETH.json",
+            _EXCHANGE_RATE_WAD,
+        )
+        wsteth_impl = _deploy_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockWstETH.json",
+        )
+        reth_cs = Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS)
+        wsteth_cs = Web3.to_checksum_address(WSTETH_ADDRESS)
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setCode"),
+            [reth_cs, "0x" + bytes(w3.eth.get_code(reth_impl.address)).hex()],
+        )
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setCode"),
+            [wsteth_cs, "0x" + bytes(w3.eth.get_code(wsteth_impl.address)).hex()],
+        )
+        mock_reth = w3.eth.contract(address=reth_cs, abi=reth_impl.abi)
+        mock_wsteth = w3.eth.contract(address=wsteth_cs, abi=wsteth_impl.abi)
+        _send_call(w3, deployer, mock_reth.functions.setExchangeRateWad(_EXCHANGE_RATE_WAD))
+
+        mock_ekubo = _deploy_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockEkuboCore.json",
+            reth_cs,
+            1_160_200_000_000_000_000,
+        )
+        _send_call(
+            w3,
+            deployer,
+            mock_ekubo.functions.setTwoHopToken(wsteth_cs, 1_220_000_000_000_000_000),
+        )
+        v4_manager = _deploy_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "PoolManager.sol/PoolManager.json",
+            deployer.address,
+        )
+        v4_helper = _deploy_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/TestV4LiquidityHelper.json",
+            v4_manager.address,
+            reth_cs,
+        )
+        twohop_pool_key = (
+            wsteth_cs,
+            reth_cs,
+            100,
+            1,
+            "0x0000000000000000000000000000000000000000",
+        )
+        _send_call(
+            w3,
+            deployer,
+            v4_manager.functions.initialize(
+                twohop_pool_key,
+                81_251_299_587_635_446_393_474_000_000,
+            ),
+        )
+        _send_call(w3, deployer, mock_wsteth.functions.mint(v4_helper.address, 400 * 10**18))
+        _send_call(w3, deployer, mock_reth.functions.mint(v4_helper.address, 400 * 10**18))
+        _send_call(w3, deployer, mock_wsteth.functions.mint(mock_ekubo.address, 200 * 10**18))
+        _send_call(w3, deployer, mock_reth.functions.mint(mock_ekubo.address, 200 * 10**18))
+        _send_call(
+            w3,
+            deployer,
+            v4_helper.functions.addLiquidity(
+                twohop_pool_key,
+                (0, 1000, 5_000 * 10**18, b"\x00" * 32),
+            ),
+        )
+        w3.provider.make_request(RPCEndpoint("anvil_setBalance"), [reth_cs, hex(1)])
+
+        report = run_dynamic_pbs_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            hardfork="osaka",
+            artifacts_dir=artifacts_dir,
+            reth_address=reth_cs,
+            ekubo_core_address=mock_ekubo.address,
+            univ4_pool_manager_address=v4_manager.address,
+            wsteth_address=wsteth_cs,
+            fund_reth_collateral_wei=200_000_000_000_000_000,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=200_000_000_000_000_000,
+            inventory_refill_cost_bps=5,
+            low_base_fee_wei=10_000_000,
+            normal_base_fee_wei=100_000_000,
+            high_base_fee_wei=2_000_000_000,
+            auto_bracket_crossover=True,
+            rust_arbiter_verify=True,
+        )
+
+        assert report["all_scenarios_passed"] is True
+        assert report["all_invariants_passed"] is True
+        assert report["self_bid_collisions_admitted"] == 0
+        assert report["self_bid_collisions_prevented"] == 4
+
+        summary = report["summary"]
+        assert summary["rust_dual_engine_consensus_passed"] is True
+        consensus_summary = summary["rust_dual_engine_consensus"]
+        assert consensus_summary["enabled"] is True
+        assert consensus_summary["scenarios_verified"] == 3
+        assert consensus_summary["all_sha256_matched"] is True
+        assert type(consensus_summary["median_rust_arbiter_us"]) is int
+        assert consensus_summary["median_rust_arbiter_us"] >= 0
+
+        for scen_name in (
+            "regime_low_base_fee",
+            "regime_normal_base_fee",
+            "regime_high_base_fee_inventory",
+        ):
+            scen = report["scenarios"][scen_name]
+            assert scen["passed"] is True
+            assert scen["pbs_selection_seal_verified"] is True
+            assert verify_selection_seal(scen["pbs_selection"]) is True
+            rc = scen["pbs_selection"]["rust_consensus"]
+            assert rc["verified"] is True
+            assert rc["engine_schema"] == RUST_ARBITER_ENGINE_SCHEMA
+            assert rc["python_decision_sha256"] == scen["arbiter_decision"]["decision_sha256"]
+            assert rc["rust_decision_sha256"] == scen["arbiter_decision"]["decision_sha256"]
+            assert type(rc["rust_arbiter_us"]) is int
+            assert rc["rust_arbiter_us"] >= 0
+            assert rc["execution_eligible"] is False
+            assert rc["release_permitted"] is False
+            assert rc["promotion_evaluated"] is False
+            assert rc["counts_toward_direct_5bps_gate"] is False
+
+        _assert_no_floats(report)
+        body = {k: v for k, v in report.items() if k != "report_sha256"}
+        assert report["report_sha256"] == sha256_hex(canonical_json(body))
+
+        # Fail-closed check: a diverging Rust bridge aborts the drill before locking/broadcasting.
+        bad_bridge = _MockRustArbiterBridge(
+            {
+                "schema": RUST_ARBITER_ENGINE_SCHEMA,
+                "decision": {"schema": "oasis.reth-burn-route-arbiter.v1"},
+                "execution_eligible": False,
+                "release_permitted": False,
+                "promotion_evaluated": False,
+                "counts_toward_direct_5bps_gate": False,
+            }
+        )
+        with pytest.raises(DualEngineArbitrationMismatchError):
+            run_dynamic_pbs_drill_on_w3(
+                w3,
+                anvil_backend="local",
+                fork_url=rpc_url,
+                hardfork="osaka",
+                artifacts_dir=artifacts_dir,
+                reth_address=reth_cs,
+                ekubo_core_address=mock_ekubo.address,
+                univ4_pool_manager_address=v4_manager.address,
+                wsteth_address=wsteth_cs,
+                fund_reth_collateral_wei=200_000_000_000_000_000,
+                probe_size_reth_wei=_PROBE_SIZE_WEI,
+                bribe_wei=_BRIBE_WEI,
+                inventory_reth_wei=200_000_000_000_000_000,
+                inventory_refill_cost_bps=5,
+                low_base_fee_wei=10_000_000,
+                normal_base_fee_wei=100_000_000,
+                high_base_fee_wei=2_000_000_000,
+                auto_bracket_crossover=True,
+                rust_arbiter_verify=True,
+                rust_bridge=bad_bridge,
+            )
     finally:
         if proc.poll() is None:
             proc.terminate()

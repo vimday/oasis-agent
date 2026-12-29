@@ -44,9 +44,10 @@ Security & authority invariants:
 """
 
 import argparse
+import os
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal, cast
@@ -64,6 +65,11 @@ from web3.exceptions import ContractLogicError, Web3Exception
 from web3.types import RPCEndpoint
 
 from oasis_agent import commands
+from oasis_agent.fastpath.bridge import (
+    LIB_ENV_VAR,
+    FastpathBridge,
+    FastpathUnavailableError,
+)
 from oasis_agent.fastpath.ekubo_math import EKUBO_ETH_RETH_VENUE
 from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS,
@@ -85,8 +91,10 @@ from oasis_agent.fastpath.pbs_bundle import (
 from oasis_agent.fastpath.reth_arbiter_pbs import (
     ArbiterPbsSelection,
     CompetingRouteBlockCheck,
+    RustArbiterBridge,
     select_and_lock_pbs_route,
     verify_competing_route_blocked,
+    verify_decision_with_rust_arbiter,
     verify_selection_seal,
 )
 from oasis_agent.fastpath.reth_burn_arbiter import (
@@ -139,6 +147,7 @@ from scripts.run_pbs_bundle_fork_drill import (
 )
 
 DRILL_SCHEMA: Final[str] = "oasis.reth-dynamic-pbs-drill.v1"
+RUST_FASTPATH_LIB_ENV: Final[str] = "OASIS_FASTPATH_LIB"
 
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[1]
 _SUPPORTED_HARDFORKS: Final[tuple[str, ...]] = ("osaka", "prague", "cancun")
@@ -251,6 +260,47 @@ def _ceil_div(numerator: int, denominator: int) -> int:
     return (numerator + denominator - 1) // denominator
 
 
+def _median_int(values: Sequence[int]) -> int:
+    ordered = sorted(values)
+    count = len(ordered)
+    if count == 0:
+        return 0
+    mid = count // 2
+    if count % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) // 2
+
+
+def init_rust_arbiter_bridge(
+    rust_bridge: RustArbiterBridge | None = None,
+) -> RustArbiterBridge:
+    """Resolve and validate a single compiled Rust ``FastpathBridge`` fail-closed."""
+    if rust_bridge is not None:
+        if (
+            isinstance(rust_bridge, FastpathBridge)
+            and getattr(rust_bridge, "_arbitrate_reth_burn_fn", None) is None
+        ):
+            raise FastpathUnavailableError(
+                f"native library {rust_bridge.lib_path} lacks oasis_arbitrate_reth_burn_json export"
+            )
+        return rust_bridge
+
+    if os.environ.get(LIB_ENV_VAR):
+        bridge = FastpathBridge()
+    else:
+        alt_env = os.environ.get(RUST_FASTPATH_LIB_ENV)
+        if alt_env:
+            bridge = FastpathBridge(lib_path=Path(alt_env).expanduser())
+        else:
+            bridge = FastpathBridge()
+
+    if getattr(bridge, "_arbitrate_reth_burn_fn", None) is None:
+        raise FastpathUnavailableError(
+            f"native library {bridge.lib_path} lacks oasis_arbitrate_reth_burn_json export"
+        )
+    return bridge
+
+
 def encode_inventory_burn_exact_calldata(
     *,
     deadline: int,
@@ -291,6 +341,7 @@ def validate_dynamic_drill_params(
     auto_bracket_crossover: bool,
     minipools: tuple[str, ...] = (),
     startup_timeout_s: int = _DEFAULT_STARTUP_TIMEOUT_S,
+    rust_arbiter_verify: bool = False,
 ) -> dict[str, Any]:
     """Fail-closed validation of all dynamic drill CLI parameters before launching Anvil."""
     if anvil_backend not in ("local", "docker"):
@@ -303,6 +354,8 @@ def validate_dynamic_drill_params(
         )
     if type(auto_bracket_crossover) is not bool:
         raise TypeError("auto_bracket_crossover must be a strict bool")
+    if type(rust_arbiter_verify) is not bool:
+        raise TypeError("rust_arbiter_verify must be a strict bool")
 
     safe_fork_url = validate_fork_url(fork_url)
     blk = _require_strict_int(fork_block, "fork_block", low=1)
@@ -350,6 +403,7 @@ def validate_dynamic_drill_params(
         "auto_bracket_crossover": auto_bracket_crossover,
         "minipools": tuple(normalized_minipools),
         "startup_timeout_s": timeout_s,
+        "rust_arbiter_verify": rust_arbiter_verify,
         "policy": policy,
     }
 
@@ -656,6 +710,8 @@ def run_dynamic_pbs_drill_on_w3(
     auto_bracket_crossover: bool = True,
     minipools: tuple[str, ...] = (),
     use_access_list: bool = True,
+    rust_arbiter_verify: bool = False,
+    rust_bridge: RustArbiterBridge | None = None,
 ) -> dict[str, Any]:
     """Execute the 3-regime dynamic arbiter -> PBS Osaka Anvil drill on an active ``Web3``."""
     validated = validate_dynamic_drill_params(
@@ -674,6 +730,10 @@ def run_dynamic_pbs_drill_on_w3(
         auto_bracket_crossover=auto_bracket_crossover,
         minipools=minipools,
         startup_timeout_s=1,
+        rust_arbiter_verify=rust_arbiter_verify,
+    )
+    active_rust_bridge: RustArbiterBridge | None = (
+        init_rust_arbiter_bridge(rust_bridge) if validated["rust_arbiter_verify"] else None
     )
     policy: PbsBundlePolicy = validated["policy"]
     resolved_minipools: tuple[str, ...] = validated["minipools"]
@@ -1010,6 +1070,9 @@ def run_dynamic_pbs_drill_on_w3(
     builder_targets = tuple(ep.name for ep in DEFAULT_PBS_BUILDER_CATALOG)
     all_raw_txs: list[str] = []
     scenarios_out: dict[str, dict[str, Any]] = {}
+    rust_arbiter_us_samples: list[int] = []
+    rust_scenarios_verified = 0
+    rust_all_sha256_matched = True
     scenario_order = (
         "regime_low_base_fee",
         "regime_normal_base_fee",
@@ -1047,6 +1110,25 @@ def run_dynamic_pbs_drill_on_w3(
         )
         if not verify_decision_seal(decision.to_dict()):
             raise RuntimeError(f"arbiter decision seal verification failed in {scenario_name}")
+
+        rust_consensus_check: dict[str, Any] | None = None
+        if active_rust_bridge is not None:
+            rust_consensus_check = verify_decision_with_rust_arbiter(
+                decision,
+                all_candidates,
+                active_rust_bridge,
+                inventory_reth_wei=inv_reth_avail,
+                min_net_profit_wei=1,
+                max_bribe_share_bps=policy.max_bribe_share_of_gross_bps,
+            )
+            rust_scenarios_verified += 1
+            rust_arbiter_us_samples.append(int(rust_consensus_check["rust_arbiter_us"]))
+            if (
+                rust_consensus_check["verified"] is not True
+                or rust_consensus_check["python_decision_sha256"] != decision.decision_sha256
+                or rust_consensus_check["rust_decision_sha256"] != decision.decision_sha256
+            ):
+                rust_all_sha256_matched = False
 
         exec_eth_before = int(w3.eth.get_balance(executor_cs))
         exec_reth_before = int(reth_contract.functions.balanceOf(executor_cs).call())
@@ -1301,6 +1383,7 @@ def run_dynamic_pbs_drill_on_w3(
                 else None
             ),
             request_id_base=req_id_cursor,
+            rust_consensus_check=rust_consensus_check,
         )
         req_id_cursor += 2
         selection_dict = selection.to_dict()
@@ -1708,11 +1791,25 @@ def run_dynamic_pbs_drill_on_w3(
         )
         for scen in scenarios_out.values()
     )
+    rust_dual_engine_consensus_passed = True
+    if active_rust_bridge is not None:
+        rust_dual_engine_consensus_passed = bool(
+            rust_scenarios_verified == len(scenario_order)
+            and rust_all_sha256_matched
+            and all(
+                isinstance(scen["pbs_selection"].get("rust_consensus"), Mapping)
+                and scen["pbs_selection"]["rust_consensus"].get("verified") is True
+                and scen["pbs_selection_seal_verified"] is True
+                for scen in scenarios_out.values()
+            )
+        )
+
     all_invariants_passed = bool(
         all_scenarios_passed
         and all_seals_verified
         and all_competing_blocked
         and total_collisions_admitted == 0
+        and (rust_dual_engine_consensus_passed if active_rust_bridge is not None else True)
     )
 
     real_state_only = synthetic_collateral == 0
@@ -1788,6 +1885,19 @@ def run_dynamic_pbs_drill_on_w3(
             "self_bid_collisions_admitted": total_collisions_admitted,
             "self_bid_collisions_prevented": total_collisions_prevented,
             "raw_signed_tx_redacted": True,
+            **(
+                {
+                    "rust_dual_engine_consensus_passed": rust_dual_engine_consensus_passed,
+                    "rust_dual_engine_consensus": {
+                        "enabled": True,
+                        "scenarios_verified": rust_scenarios_verified,
+                        "all_sha256_matched": rust_all_sha256_matched,
+                        "median_rust_arbiter_us": _median_int(rust_arbiter_us_samples),
+                    },
+                }
+                if active_rust_bridge is not None
+                else {}
+            ),
             **_authority_flags(),
         },
     }
@@ -1820,6 +1930,7 @@ def run_reth_dynamic_pbs_drill(
     minipools: tuple[str, ...] = (),
     startup_timeout_s: int = _DEFAULT_STARTUP_TIMEOUT_S,
     use_access_list: bool = True,
+    rust_arbiter_verify: bool = False,
 ) -> dict[str, Any]:
     """Validate parameters, spin up loopback Osaka Anvil fork, run 3 regimes, write JSON."""
     validated = validate_dynamic_drill_params(
@@ -1838,6 +1949,10 @@ def run_reth_dynamic_pbs_drill(
         auto_bracket_crossover=auto_bracket_crossover,
         minipools=minipools,
         startup_timeout_s=startup_timeout_s,
+        rust_arbiter_verify=rust_arbiter_verify,
+    )
+    active_rust_bridge: RustArbiterBridge | None = (
+        init_rust_arbiter_bridge() if validated["rust_arbiter_verify"] else None
     )
     backend = resolve_anvil_backend(validated["anvil_backend"])
     port = _find_free_port()
@@ -1882,6 +1997,8 @@ def run_reth_dynamic_pbs_drill(
             auto_bracket_crossover=validated["auto_bracket_crossover"],
             minipools=validated["minipools"],
             use_access_list=use_access_list,
+            rust_arbiter_verify=validated["rust_arbiter_verify"],
+            rust_bridge=active_rust_bridge,
         )
     finally:
         commands.stop_anvil(proc, container_name)
@@ -1936,6 +2053,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--minipools", default="")
     parser.add_argument("--startup-timeout-s", type=int, default=_DEFAULT_STARTUP_TIMEOUT_S)
     parser.add_argument("--no-access-list", action="store_true")
+    parser.add_argument(
+        "--rust-arbiter-verify",
+        action="store_true",
+        default=False,
+        help=(
+            "Run dual-engine compiled Rust reth_arbiter consensus verification on all 3 regime "
+            "decisions before PBS envelope construction and ledger lock."
+        ),
+    )
     parser.add_argument("--out", type=Path, required=True)
     return parser
 
@@ -1964,6 +2090,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         minipools=minipools,
         startup_timeout_s=args.startup_timeout_s,
         use_access_list=not args.no_access_list,
+        rust_arbiter_verify=args.rust_arbiter_verify,
     )
     print(
         f"Dynamic PBS drill complete: schema={report['schema']} "
