@@ -133,6 +133,7 @@ SHADOW_REPORT_SCHEMA: Final[str] = "oasis.reth-wsteth-forward-shadow.v1"
 RUST_WSTETH_TWO_HOP_SCHEMA: Final[str] = "oasis.rust-wsteth-two-hop-eval.v1"
 RUST_TWO_HOP_MODES: Final[frozenset[str]] = frozenset({"off", "shadow"})
 RUST_FASTPATH_LIB_ENV: Final[str] = "OASIS_FASTPATH_LIB"
+ALLOWED_CONFIRMATIONS: Final[frozenset[int]] = frozenset({0, 1})
 
 DEFAULT_MAX_TICKS_PER_POOL: Final[int] = 4
 DEFAULT_OUR_EXECUTOR_GAS: Final[int] = 271_555
@@ -193,6 +194,7 @@ BASE_SUBCALLS_COUNT: Final[int] = 4 + 2 * len(V4_WSTETH_POOLS)  # 8 fixed subcal
 ALLOWED_METHODS: Final[frozenset[str]] = frozenset(
     {
         "eth_chainId",
+        "eth_blockNumber",
         "eth_getBlockByNumber",
         "eth_call",
         "eth_getLogs",
@@ -1961,6 +1963,7 @@ def run_wsteth_forward_shadow(
     competitor_gas: int = DEFAULT_COMPETITOR_GAS,
     capture_natural_v4_swaps: bool = False,
     rust_two_hop_mode: str = "off",
+    confirmations: int = 0,
     rust_bridge: WstethTwoHopBridge | None = None,
     http_post: HttpPost | None = None,
     clock: Callable[[], int] = _wall_ms,
@@ -1972,6 +1975,8 @@ def run_wsteth_forward_shadow(
         raise TypeError("capture_natural_v4_swaps must be a bool")
     if type(rust_two_hop_mode) is not str or rust_two_hop_mode not in RUST_TWO_HOP_MODES:
         raise ValueError("rust_two_hop_mode must be 'off' or 'shadow'")
+    if type(confirmations) is not int or confirmations not in ALLOWED_CONFIRMATIONS:
+        raise ValueError("confirmations must be an integer in {0, 1}")
     if type(max_blocks) is not int or not 1 <= max_blocks <= 10_000:
         raise ValueError("max_blocks must be an integer in 1..10000")
     if type(max_requests) is not int or not 1 <= max_requests <= 1_000_000:
@@ -2076,6 +2081,8 @@ def run_wsteth_forward_shadow(
         report_config["natural_v4_swap_pool_ids"] = list(NATURAL_V4_SWAP_POOL_IDS)
     if rust_two_hop_mode == "shadow":
         report_config["rust_two_hop_mode"] = "shadow"
+    if confirmations > 0:
+        report_config["confirmations"] = confirmations
 
     client: httpx.Client | None = None
     if http_post is None:
@@ -2098,20 +2105,91 @@ def run_wsteth_forward_shadow(
         if chain_id != CHAIN_ID:
             raise WstethShadowFault("chain_id", "ChainIdMismatch", f"chain {chain_id}")
 
+        confirmed_head: int | None = None
         while len(block_records) < max_blocks:
             if rpc.stop_requested():
                 stop_reason = "stop_file"
                 break
-            if rpc.remaining() < 1:
-                raise WstethShadowFault("poll_head", "BudgetRefused", "budget exhausted")
+            if confirmations == 0:
+                if rpc.remaining() < 1:
+                    raise WstethShadowFault("poll_head", "BudgetRefused", "budget exhausted")
 
-            polls_made += 1
-            header_raw = rpc.call("poll_head", "eth_getBlockByNumber", ["latest", False])
-            header_evidence_id = rpc.count
-            try:
-                header = decode_block_header(header_raw)
-            except (MalformedResponse, ValueError) as exc:
-                raise WstethShadowFault("poll_head", "MalformedResponse", str(exc)) from exc
+                polls_made += 1
+                header_raw = rpc.call("poll_head", "eth_getBlockByNumber", ["latest", False])
+                header_evidence_id = rpc.count
+                try:
+                    header = decode_block_header(header_raw)
+                except (MalformedResponse, ValueError) as exc:
+                    raise WstethShadowFault("poll_head", "MalformedResponse", str(exc)) from exc
+            else:
+                stop_hit = False
+                while confirmed_head is None or (
+                    last_header is not None and confirmed_head <= last_header["block_number"]
+                ):
+                    if rpc.stop_requested():
+                        stop_reason = "stop_file"
+                        stop_hit = True
+                        break
+                    if rpc.remaining() < 1:
+                        raise WstethShadowFault("poll_head", "BudgetRefused", "budget exhausted")
+                    polls_made += 1
+                    head_raw = rpc.call("poll_head", "eth_blockNumber", [])
+                    try:
+                        head_num = parse_qty(head_raw, "eth_blockNumber")
+                    except MalformedResponse as exc:
+                        raise WstethShadowFault("poll_head", "MalformedResponse", str(exc)) from exc
+                    if head_num < confirmations:
+                        raise WstethShadowFault(
+                            "poll_head",
+                            "MalformedResponse",
+                            f"eth_blockNumber {head_num} < confirmations {confirmations}",
+                        )
+                    target_num = head_num - confirmations
+                    if last_header is not None and target_num < last_header["block_number"]:
+                        raise WstethShadowFault(
+                            "poll_head",
+                            "StaleHead",
+                            f"head regressed {target_num} < {last_header['block_number']}",
+                        )
+                    if confirmed_head is not None and target_num < confirmed_head:
+                        raise WstethShadowFault(
+                            "poll_head",
+                            "StaleHead",
+                            f"confirmed head regressed {target_num} < {confirmed_head}",
+                        )
+                    confirmed_head = target_num
+                    if last_header is not None and confirmed_head == last_header["block_number"]:
+                        if poll_interval_ms > 0:
+                            effective_sleep_ms(poll_interval_ms)
+                        continue
+                    break
+                if stop_hit:
+                    break
+                if confirmed_head is None:
+                    raise WstethShadowFault(
+                        "poll_head", "MalformedResponse", "missing confirmed head"
+                    )
+                if rpc.stop_requested():
+                    stop_reason = "stop_file"
+                    break
+                if rpc.remaining() < 1:
+                    raise WstethShadowFault("poll_head", "BudgetRefused", "budget exhausted")
+                next_num = (
+                    confirmed_head if last_header is None else last_header["block_number"] + 1
+                )
+                header_raw = rpc.call("poll_head", "eth_getBlockByNumber", [hex(next_num), False])
+                header_evidence_id = rpc.count
+                try:
+                    header = decode_block_header(header_raw)
+                except (MalformedResponse, ValueError) as exc:
+                    raise WstethShadowFault("poll_head", "MalformedResponse", str(exc)) from exc
+                if header["block_number"] != next_num:
+                    raise WstethShadowFault(
+                        "poll_head",
+                        "MalformedResponse",
+                        f"eth_getBlockByNumber({hex(next_num)}) returned block "
+                        f"{header['block_number']}",
+                    )
 
             block_number: int = header["block_number"]
             block_hash: str = header["block_hash"]
@@ -2514,6 +2592,12 @@ def _pos_int_arg(text: str) -> int:
     return value
 
 
+def _confirmations_arg(text: str) -> int:
+    if text not in ("0", "1"):
+        raise argparse.ArgumentTypeError(f"confirmations must be 0 or 1, got {text!r}")
+    return int(text, 10)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -2579,6 +2663,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "(default: off)"
         ),
     )
+    parser.add_argument(
+        "--confirmations",
+        type=_confirmations_arg,
+        default=0,
+        help=(
+            "Opt-in confirmation lag behind eth_blockNumber in {0, 1} (default: 0; "
+            "1 observes latest_head - 1 without retrying failed RPC calls)"
+        ),
+    )
     return parser
 
 
@@ -2606,6 +2699,7 @@ def main(
             competitor_gas=args.competitor_gas,
             capture_natural_v4_swaps=args.capture_natural_v4_swaps,
             rust_two_hop_mode=args.rust_two_hop_mode,
+            confirmations=args.confirmations,
             rust_bridge=rust_bridge,
             http_post=http_post,
             clock=clock,
@@ -2641,6 +2735,8 @@ def main(
         rust_summary = report["summary"]["rust_two_hop_shadow"]
         stdout_record["rust_blocks_exact_zero_wei"] = rust_summary["blocks_exact_zero_wei"]
         stdout_record["rust_total_mismatches"] = rust_summary["total_mismatches"]
+    if args.confirmations > 0:
+        stdout_record["confirmations"] = args.confirmations
     print(json.dumps(stdout_record, sort_keys=True, separators=(",", ":")))
     return 1 if report["fault"] is not None else 0
 

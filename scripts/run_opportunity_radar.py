@@ -134,6 +134,12 @@ _CANONICAL_UINT_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 _CANONICAL_POS_UINT_STR_RE = re.compile(r"^[1-9][0-9]*$")
 _MINIPOOL_ORACLE_SCHEMA = "oasis.reth-minipool-oracle-backtest.v1"
 _WSTETH_FORWARD_SCHEMA = "oasis.reth-wsteth-forward-replay.v1"
+_ROUTE_ARBITER_ANALYSIS_SCHEMA = "oasis.reth-route-arbiter-analysis.v1"
+_ROUTE_ARBITER_JOINT_REPLAY_SCHEMA = "oasis.reth-joint-arbiter-replay.v1"
+_ROUTE_ARBITER_SCHEMAS = frozenset(
+    {_ROUTE_ARBITER_ANALYSIS_SCHEMA, _ROUTE_ARBITER_JOINT_REPLAY_SCHEMA}
+)
+_GWEI_DECIMAL_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
 )
@@ -2252,6 +2258,159 @@ def _ingest_reth_wsteth_forward(path: Path) -> dict[str, Any]:
     }
 
 
+def _format_ratio_decimal(numerator: int, denominator: int, *, places: int = 9) -> str:
+    """Format a non-negative rational numerator/denominator as a pure-integer decimal string."""
+    scale = 10**places
+    scaled = (numerator * scale) // denominator
+    whole, frac = divmod(scaled, scale)
+    frac_text = f"{frac:0{places}d}".rstrip("0")
+    return f"{whole}.{frac_text}" if frac_text else str(whole)
+
+
+def _parse_opt_int_ratio_pair(raw: Any, label: str) -> tuple[int, int] | None:
+    """Validate an optional rational ``{numerator, denominator}`` with int or decimal str fields."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"numerator", "denominator"}:
+        raise ValueError(f"{label} must be a rational {{numerator, denominator}} object or null")
+    num = _reth_opt_nonneg_uint_or_str(raw, "numerator", label)
+    den = _reth_opt_nonneg_uint_or_str(raw, "denominator", label)
+    if num is None or den is None or den <= 0:
+        raise ValueError(f"{label} carries invalid rational numerator/denominator")
+    return num, den
+
+
+def _extract_crossover_medians_gwei(raw_crossovers: Any) -> dict[str, str]:
+    """Validate ``family_crossovers`` and extract concise median crossover Gwei strings."""
+    if not isinstance(raw_crossovers, dict):
+        raise ValueError("reth route arbiter family_crossovers must be a JSON object")
+    medians: dict[str, str] = {}
+    for pair_key, entry in sorted(raw_crossovers.items()):
+        if (
+            type(pair_key) is not str
+            or not pair_key
+            or pair_key != pair_key.strip()
+            or any(ord(ch) < 32 for ch in pair_key)
+        ):
+            raise ValueError("reth route arbiter family_crossovers key must be a non-empty string")
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"reth route arbiter family_crossovers[{pair_key!r}] must be a JSON object"
+            )
+        pair_label = f"route_arbiter.family_crossovers[{pair_key}]"
+        crossover_blocks = _reth_opt_nonneg_int(entry, "crossover_blocks", pair_label)
+        exact_pair = _parse_opt_int_ratio_pair(
+            entry.get("median_crossover_gwei_exact"),
+            f"{pair_label}.median_crossover_gwei_exact",
+        )
+        median_str: str | None = None
+        found_str_key = False
+        for key in (
+            "median_crossover_gwei_decimal",
+            "median_crossover_gwei",
+            "median_gwei_decimal",
+            "median_gwei",
+        ):
+            if key in entry:
+                found_str_key = True
+                raw_val = entry[key]
+                if raw_val is None:
+                    median_str = None
+                elif type(raw_val) is str and _GWEI_DECIMAL_STR_RE.fullmatch(raw_val) is not None:
+                    median_str = raw_val
+                else:
+                    raise ValueError(
+                        f"{pair_label}.{key} must be a non-negative Gwei decimal string or null"
+                    )
+                break
+        if not found_str_key and exact_pair is not None:
+            median_str = _format_ratio_decimal(exact_pair[0], exact_pair[1], places=9)
+        if crossover_blocks == 0 and median_str is not None:
+            raise ValueError(f"{pair_label} carries median crossover with crossover_blocks=0")
+        if median_str is not None:
+            medians[pair_key] = median_str
+    return medians
+
+
+def _ingest_reth_route_arbiter(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(path, hash_key="report_sha256", label="reth route arbiter")
+    _require_nested_non_authority(doc, "reth route arbiter", require_direct_gate_false=True)
+    schema = doc.get("schema")
+    if type(schema) is not str or schema not in _ROUTE_ARBITER_SCHEMAS:
+        raise ValueError(
+            f"reth route arbiter schema must be one of {sorted(_ROUTE_ARBITER_SCHEMAS)!r}"
+        )
+    if doc.get("counts_toward_direct_5bps_gate") is not False:
+        raise ValueError("reth route arbiter counts_toward_direct_5bps_gate must be false")
+    if doc.get("promotion_evaluated") is not False:
+        raise ValueError("reth route arbiter promotion_evaluated must be false")
+
+    if schema == _ROUTE_ARBITER_ANALYSIS_SCHEMA:
+        summary = doc.get("summary")
+        if not isinstance(summary, dict):
+            raise ValueError("reth route arbiter summary must be a JSON object")
+        blocks_evaluated = _reth_req_nonneg_int(
+            summary, "blocks_evaluated", "route_arbiter.summary"
+        )
+        raw_win_counts = summary.get("route_win_counts")
+    else:
+        blocks_evaluated = _reth_req_nonneg_int(doc, "blocks_verified", "route_arbiter")
+        raw_win_counts = doc.get("route_win_counts")
+
+    overlap_blocks_count = _reth_req_nonneg_int(doc, "overlap_blocks_count", "route_arbiter")
+    if overlap_blocks_count > blocks_evaluated:
+        raise ValueError("reth route arbiter overlap_blocks_count exceeds blocks_evaluated")
+
+    if not isinstance(raw_win_counts, dict):
+        raise ValueError("reth route arbiter route_win_counts must be a JSON object")
+    route_win_counts: dict[str, int] = {}
+    for family, count in sorted(raw_win_counts.items()):
+        if (
+            type(family) is not str
+            or not family
+            or family != family.strip()
+            or any(ord(ch) < 32 for ch in family)
+        ):
+            raise ValueError("reth route arbiter route_win_counts keys must be non-empty strings")
+        if type(count) is not int or count < 0:
+            raise ValueError(
+                f"reth route arbiter route_win_counts[{family!r}] must be a non-negative strict int"
+            )
+        route_win_counts[family] = count
+    total_wins = sum(route_win_counts.values())
+    if total_wins > blocks_evaluated:
+        raise ValueError("reth route arbiter route_win_counts sum exceeds blocks_evaluated")
+    if "none" in route_win_counts and total_wins != blocks_evaluated:
+        raise ValueError("reth route arbiter route_win_counts sum disagrees with blocks_evaluated")
+
+    ledger = doc.get("anti_self_bid_ledger")
+    if not isinstance(ledger, dict):
+        raise ValueError("reth route arbiter anti_self_bid_ledger must be a JSON object")
+    self_bid_collisions_admitted = _reth_req_nonneg_int(
+        ledger, "self_bid_collisions_admitted", "route_arbiter.anti_self_bid_ledger"
+    )
+    _reth_opt_nonneg_int(
+        ledger, "self_bid_collisions_prevented", "route_arbiter.anti_self_bid_ledger"
+    )
+
+    crossover_medians_gwei = _extract_crossover_medians_gwei(doc.get("family_crossovers"))
+
+    return {
+        "available": True,
+        "schema": schema,
+        "report_sha256": doc["report_sha256"],
+        "blocks_evaluated": blocks_evaluated,
+        "overlap_blocks_count": overlap_blocks_count,
+        "route_win_counts": route_win_counts,
+        "self_bid_collisions_admitted": self_bid_collisions_admitted,
+        "crossover_medians_gwei": crossover_medians_gwei,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -2271,6 +2430,7 @@ def run_radar(
     reth_split_backtest_json: Path | None = None,
     reth_minipool_oracle_json: Path | None = None,
     reth_wsteth_forward_json: Path | None = None,
+    reth_route_arbiter_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -2300,6 +2460,11 @@ def run_radar(
     reth_wsteth_forward_report = (
         _ingest_reth_wsteth_forward(reth_wsteth_forward_json)
         if reth_wsteth_forward_json is not None
+        else None
+    )
+    reth_route_arbiter_report = (
+        _ingest_reth_route_arbiter(reth_route_arbiter_json)
+        if reth_route_arbiter_json is not None
         else None
     )
 
@@ -2356,6 +2521,8 @@ def run_radar(
         report["reth_minipool_oracle"] = reth_minipool_oracle_report
     if reth_wsteth_forward_report is not None:
         report["reth_wsteth_forward"] = reth_wsteth_forward_report
+    if reth_route_arbiter_report is not None:
+        report["reth_route_arbiter"] = reth_route_arbiter_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -2386,6 +2553,8 @@ def run_radar(
         manifest["reth_minipool_oracle_sha256"] = reth_minipool_oracle_report["report_sha256"]
     if reth_wsteth_forward_report is not None:
         manifest["reth_wsteth_forward_sha256"] = reth_wsteth_forward_report["report_sha256"]
+    if reth_route_arbiter_report is not None:
+        manifest["reth_route_arbiter_sha256"] = reth_route_arbiter_report["report_sha256"]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -2444,6 +2613,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional offline rETH wstETH two-hop forward replay JSON (self-hash verified).",
     )
+    parser.add_argument(
+        "--reth-route-arbiter-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional offline rETH cross-venue route arbiter analysis or joint replay JSON "
+            "(self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -2465,6 +2643,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_split_backtest_json=args.reth_split_backtest_json,
             reth_minipool_oracle_json=args.reth_minipool_oracle_json,
             reth_wsteth_forward_json=args.reth_wsteth_forward_json,
+            reth_route_arbiter_json=args.reth_route_arbiter_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)

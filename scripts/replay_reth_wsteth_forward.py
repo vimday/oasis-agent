@@ -1294,6 +1294,9 @@ def replay_wsteth_forward(
         if type(raw_rust_mode) is not str or raw_rust_mode not in shadow.RUST_TWO_HOP_MODES:
             raise ValueError("invalid config.rust_two_hop_mode")
         rust_two_hop_mode = raw_rust_mode
+    confirmations = _strict_int(
+        config.get("confirmations", 0), "config.confirmations", low=0, high=1
+    )
 
     # Check exact 1-to-1 file accounting in rpc/ (NO unaccounted files, NO symlinks).
     expected_rpc_files: set[str] = set()
@@ -1332,6 +1335,7 @@ def replay_wsteth_forward(
     verified_rust_parities: list[dict[str, Any]] = []
     expected_quote_files: set[str] = set()
     polls_made = 0
+    confirmed_head: int | None = None
     prior_header: dict[str, Any] | None = None
     prior_frame: VerifiedBlockFrame | None = None
     seen_hashes: set[str] = set()
@@ -1342,15 +1346,41 @@ def replay_wsteth_forward(
             raise ValueError("block record must be a dict")
         _require_authority_false(block_record, "block_record")
 
-        # Replay latest-head polls until head advances to H == prev + 1.
-        while True:
-            raw_header = cursor.take_result("eth_getBlockByNumber", ["latest", False])
-            polls_made += 1
+        if confirmations == 0:
+            # Replay latest-head polls until head advances to H == prev + 1.
+            while True:
+                raw_header = cursor.take_result("eth_getBlockByNumber", ["latest", False])
+                polls_made += 1
+                header = shadow.decode_block_header(raw_header)
+                if prior_header is None or header["block_number"] > prior_header["block_number"]:
+                    break
+                if header != prior_header:
+                    raise ValueError("conflicting or regressed repeated head poll")
+        else:
+            # Replay eth_blockNumber polls and contiguous target fetches at head - confirmations.
+            while confirmed_head is None or (
+                prior_header is not None and confirmed_head <= prior_header["block_number"]
+            ):
+                raw_head = cursor.take_result("eth_blockNumber", [])
+                polls_made += 1
+                head_num = shadow.parse_qty(raw_head, "eth_blockNumber")
+                if head_num < confirmations:
+                    raise ValueError("eth_blockNumber below confirmations")
+                target_num = head_num - confirmations
+                if prior_header is not None and target_num < prior_header["block_number"]:
+                    raise ValueError("regressed eth_blockNumber poll")
+                if confirmed_head is not None and target_num < confirmed_head:
+                    raise ValueError("regressed confirmed head poll")
+                confirmed_head = target_num
+            expected_num = (
+                confirmed_head if prior_header is None else prior_header["block_number"] + 1
+            )
+            raw_header = cursor.take_result("eth_getBlockByNumber", [hex(expected_num), False])
             header = shadow.decode_block_header(raw_header)
-            if prior_header is None or header["block_number"] > prior_header["block_number"]:
-                break
-            if header != prior_header:
-                raise ValueError("conflicting or regressed repeated head poll")
+            if header["block_number"] != expected_num:
+                raise ValueError(
+                    "eth_getBlockByNumber block_number disagrees with confirmed target"
+                )
 
         header_id = cursor.index
         block_number: int = header["block_number"]
@@ -1673,7 +1703,7 @@ def replay_wsteth_forward(
     if cursor.index != len(evidence):
         raise ValueError("unaccounted trailing RPC evidence entries")
     if _strict_int(report.get("polls_made"), "polls_made", low=1) != polls_made:
-        raise ValueError("polls_made disagrees with verified eth_getBlockByNumber polls")
+        raise ValueError("polls_made disagrees with verified head polls")
     expected_route_counts: Counter[str] = Counter()
     for frame in verified_frames:
         for attr in frame.attributions.values():
@@ -1878,6 +1908,8 @@ def replay_wsteth_forward(
         )
     if verified_rust_shadow_summary is not None:
         output_body["rust_two_hop_shadow"] = verified_rust_shadow_summary
+    if confirmations > 0:
+        output_body["confirmations"] = confirmations
     return {**output_body, "report_sha256": sha256_hex(canonical_json(output_body))}
 
 
@@ -1947,6 +1979,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         rsh = result["rust_two_hop_shadow"]
         stdout_summary["rust_all_zero_wei_matched"] = rsh["all_zero_wei_matched"]
         stdout_summary["rust_total_mismatches"] = rsh["total_mismatches"]
+    if "confirmations" in result:
+        stdout_summary["confirmations"] = result["confirmations"]
     print(json.dumps(stdout_summary, sort_keys=True, separators=(",", ":")))
     rust_ok = (
         "rust_two_hop_shadow" not in result

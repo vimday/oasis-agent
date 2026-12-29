@@ -654,17 +654,30 @@ class _SyntheticRpcServer:
         logs_by_hash: Mapping[str, list[dict[str, Any]]],
         receipts_by_tx: Mapping[str, dict[str, Any]],
         v4_logs_by_hash: Mapping[str, list[dict[str, Any]]] | None = None,
+        head_number_sequence: Sequence[int | str] | None = None,
+        headers_by_number: Mapping[int, dict[str, Any]] | None = None,
         fail_on_call_id: int | None = None,
         fail_status: int = 429,
+        fail_body: bytes | None = None,
     ) -> None:
         self.head_sequence = list(head_sequence)
         self.head_cursor = 0
+        self.head_number_sequence = (
+            None if head_number_sequence is None else list(head_number_sequence)
+        )
+        self.head_number_cursor = 0
+        self.headers_by_number = (
+            {int(h["number"], 16): h for h in head_sequence}
+            if headers_by_number is None
+            else dict(headers_by_number)
+        )
         self.multicall_by_hash = dict(multicall_by_hash)
         self.logs_by_hash = dict(logs_by_hash)
         self.v4_logs_by_hash = {} if v4_logs_by_hash is None else dict(v4_logs_by_hash)
         self.receipts_by_tx = dict(receipts_by_tx)
         self.fail_on_call_id = fail_on_call_id
         self.fail_status = fail_status
+        self.fail_body = fail_body
         self.calls: list[dict[str, Any]] = []
 
     def __call__(self, _url: str, body: bytes) -> tuple[int, bytes]:
@@ -673,15 +686,27 @@ class _SyntheticRpcServer:
         self.calls.append(req)
         call_id = int(req["id"])
         if self.fail_on_call_id is not None and call_id == self.fail_on_call_id:
+            if self.fail_body is not None:
+                return self.fail_status, self.fail_body
             return self.fail_status, b'{"error":"rate_limited"}'
         method = req["method"]
         params = req["params"]
         if method == "eth_chainId":
             result: object = "0x1"
+        elif method == "eth_blockNumber":
+            assert self.head_number_sequence is not None
+            idx = min(self.head_number_cursor, len(self.head_number_sequence) - 1)
+            raw_num = self.head_number_sequence[idx]
+            self.head_number_cursor += 1
+            result = raw_num if isinstance(raw_num, str) else hex(raw_num)
         elif method == "eth_getBlockByNumber":
-            idx = min(self.head_cursor, len(self.head_sequence) - 1)
-            result = self.head_sequence[idx]
-            self.head_cursor += 1
+            tag = params[0]
+            if tag == "latest":
+                idx = min(self.head_cursor, len(self.head_sequence) - 1)
+                result = self.head_sequence[idx]
+                self.head_cursor += 1
+            else:
+                result = self.headers_by_number[int(tag, 16)]
         elif method == "eth_call":
             block_tag = params[1]
             bhash = block_tag["blockHash"]
@@ -2894,3 +2919,383 @@ def test_rust_wsteth_shadow_off_default_backward_compatibility(
         assert "rust_two_hop_shadow" not in replayed
         combined = replayed["two_hop_validation"]["combined_preissued_exact_hits"]
         assert combined["within_threshold"] is True
+
+
+# ---------------------------------------------------------------------------
+# Wave 30: Opt-in --confirmations {0, 1} capture & replay tests
+# ---------------------------------------------------------------------------
+
+
+def _build_confirmations_server(
+    head_number_sequence: Sequence[int | str],
+    *,
+    headers_override: Mapping[int, dict[str, Any]] | None = None,
+    fail_on_call_id: int | None = None,
+    fail_status: int = 200,
+    fail_body: bytes | None = None,
+) -> tuple[_SyntheticRpcServer, dict[str, Any]]:
+    base_srv, _, meta = _build_three_block_campaign()
+    headers_by_num = (
+        dict(base_srv.headers_by_number) if headers_override is None else dict(headers_override)
+    )
+    srv = _SyntheticRpcServer(
+        head_sequence=base_srv.head_sequence,
+        multicall_by_hash=base_srv.multicall_by_hash,
+        logs_by_hash=base_srv.logs_by_hash,
+        receipts_by_tx=base_srv.receipts_by_tx,
+        head_number_sequence=head_number_sequence,
+        headers_by_number=headers_by_num,
+        fail_on_call_id=fail_on_call_id,
+        fail_status=fail_status,
+        fail_body=fail_body,
+    )
+    return srv, meta
+
+
+def test_confirmations_1_observes_head_minus_1_and_replays_cleanly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--confirmations 1 polls eth_blockNumber, fetches head - 1 contiguously, and replays."""
+    b0, b1, b2 = _BLOCK_BASE, _BLOCK_BASE + 1, _BLOCK_BASE + 2
+    t0, t1, t2 = _TS_BASE, _TS_BASE + 12, _TS_BASE + 24
+
+    # 1. Standard head progression with one repeated head poll (head = b1, b1, b2, b3).
+    # Wall-clock reflects realistic 1-block lag (block b0 observed at t1+..., b1 at t2+...,
+    # b2 at (t2+12)+...), proving replay preserves publication-time checks honestly instead
+    # of faking timeliness!
+    srv_lag, _ = _build_confirmations_server([b0 + 1, b0 + 1, b1 + 1, b2 + 1])
+    t3 = _TS_BASE + 36
+    lag_stamps = [
+        t1 * 1_000,  # started_at_ms
+        t1 * 1_000 + 100,  # eth_chainId
+        t1 * 1_000 + 400,  # eth_blockNumber -> b0+1
+        t1 * 1_000 + 800,  # eth_getBlockByNumber(b0)
+        t1 * 1_000 + 1_200,  # eth_call b0
+        t1 * 1_000 + 1_500,  # quoted_at_ms b0 (>= t1*1000 -> late_quote!)
+        t1 * 1_000 + 1_800,  # eth_getLogs b0
+        t1 * 1_000 + 6_000,  # repeat eth_blockNumber -> b0+1
+        t2 * 1_000 + 300,  # eth_blockNumber -> b1+1
+        t2 * 1_000 + 700,  # eth_getBlockByNumber(b1)
+        t2 * 1_000 + 1_100,  # eth_call b1
+        t2 * 1_000 + 1_400,  # quoted_at_ms b1 (>= t2*1000 -> late_quote!)
+        t2 * 1_000 + 1_700,  # eth_getLogs b1
+        t2 * 1_000 + 2_100,  # receipt 1
+        t2 * 1_000 + 2_500,  # receipt 2
+        t2 * 1_000 + 2_900,  # receipt 3
+        t3 * 1_000 + 300,  # eth_blockNumber -> b2+1
+        t3 * 1_000 + 700,  # eth_getBlockByNumber(b2)
+        t3 * 1_000 + 1_100,  # eth_call b2
+        t3 * 1_000 + 1_400,  # quoted_at_ms b2 (>= t2*1000)
+        t3 * 1_000 + 1_700,  # eth_getLogs b2
+        t3 * 1_000 + 2_100,  # receipt b2
+        t3 * 1_000 + 2_500,  # retrieved_at_ms
+    ]
+    lag_idx = [0]
+
+    def clk_lag() -> int:
+        pos = lag_idx[0]
+        lag_idx[0] = pos + 1
+        return lag_stamps[pos] if pos < len(lag_stamps) else lag_stamps[-1] + 500
+
+    cap_lag = tmp_path / "conf1_lag"
+    rc = shadow.main(
+        [
+            "--out",
+            str(cap_lag),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "40",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "200",
+            "--confirmations",
+            "1",
+        ],
+        http_post=srv_lag,
+        clock=clk_lag,
+    )
+    assert rc == 0
+    stdout_obj = json.loads(capsys.readouterr().out)
+    assert stdout_obj["confirmations"] == 1
+    assert stdout_obj["blocks_observed"] == 3
+    plan_sha = str(stdout_obj["plan_sha256"])
+
+    # Verify eth_blockNumber was polled and eth_getBlockByNumber fetched exact hex(head - 1).
+    bn_calls = [c for c in srv_lag.calls if c["method"] == "eth_blockNumber"]
+    hdr_calls = [c for c in srv_lag.calls if c["method"] == "eth_getBlockByNumber"]
+    assert len(bn_calls) == 4
+    assert [c["params"] for c in hdr_calls] == [
+        [hex(b0), False],
+        [hex(b1), False],
+        [hex(b2), False],
+    ]
+
+    rep = json.loads((cap_lag / shadow.REPORT_NAME).read_bytes())
+    _assert_no_floats(rep)
+    _assert_isolated(rep)
+    assert rep["config"]["confirmations"] == 1
+    assert rep["polls_made"] == 4
+    assert [blk["block_number"] for blk in rep["blocks"]] == [b0, b1, b2]
+
+    replay_out = tmp_path / "conf1_lag_replay.json"
+    replay_rc = replay.main(
+        [
+            "--shadow",
+            str(cap_lag / shadow.REPORT_NAME),
+            "--expected-plan-sha256",
+            plan_sha,
+            "--out",
+            str(replay_out),
+        ]
+    )
+    # Lagged pairs are honestly classified as late_quote -> insufficient_evidence (exit 3),
+    # while replay verification itself succeeds completely offline with confirmations=1!
+    assert replay_rc == 3
+    replay_stdout = json.loads(capsys.readouterr().out)
+    assert replay_stdout["confirmations"] == 1
+    replayed = json.loads(replay_out.read_bytes())
+    _assert_no_floats(replayed)
+    _assert_isolated(replayed)
+    assert replayed["confirmations"] == 1
+    assert replayed["requests_used"] == 0
+    assert replayed["blocks_verified"] == 3
+    assert replayed["from_block"] == b0
+    assert replayed["to_block"] == b2
+    assert replayed["late_quote_pairs"] == 2
+    assert replayed["timely_publication_confirmed_pairs"] == 0
+
+    # 2. Multi-block jump catch-up: head jumps from b0+1 straight to b2+1 -> advances
+    # contiguously b0 -> b1 -> b2 up to target_num = b2 with only 2 eth_blockNumber polls!
+    srv_catchup, _ = _build_confirmations_server([b0 + 1, b2 + 1])
+    # Timestamps staged cleanly before child block timestamps to verify timely path too.
+    catchup_stamps = [
+        t0 * 1_000,  # started_at_ms
+        t0 * 1_000 + 100,  # eth_chainId
+        t0 * 1_000 + 400,  # eth_blockNumber -> b0+1
+        t0 * 1_000 + 800,  # eth_getBlockByNumber(b0)
+        t0 * 1_000 + 1_200,  # eth_call b0
+        t0 * 1_000 + 1_500,  # quoted_at_ms b0
+        t0 * 1_000 + 1_800,  # eth_getLogs b0 (< t1*1000)
+        t1 * 1_000 + 200,  # eth_blockNumber -> b2+1 (target = b2)
+        t1 * 1_000 + 600,  # eth_getBlockByNumber(b1)
+        t1 * 1_000 + 1_000,  # eth_call b1
+        t1 * 1_000 + 1_300,  # quoted_at_ms b1
+        t1 * 1_000 + 1_600,  # eth_getLogs b1 (< t2*1000)
+        t1 * 1_000 + 2_000,  # receipt 1
+        t1 * 1_000 + 2_400,  # receipt 2
+        t1 * 1_000 + 2_800,  # receipt 3
+        t2 * 1_000 + 200,  # eth_getBlockByNumber(b2) (no extra eth_blockNumber needed!)
+        t2 * 1_000 + 600,  # eth_call b2
+        t2 * 1_000 + 900,  # quoted_at_ms b2
+        t2 * 1_000 + 1_200,  # eth_getLogs b2
+        t2 * 1_000 + 1_600,  # receipt b2
+        t2 * 1_000 + 2_000,  # retrieved_at_ms
+    ]
+    c_idx = [0]
+
+    def _catchup_clock() -> int:
+        pos = c_idx[0]
+        c_idx[0] = pos + 1
+        return catchup_stamps[pos] if pos < len(catchup_stamps) else catchup_stamps[-1] + 500
+
+    cap_catchup = tmp_path / "conf1_catchup"
+    rep_catchup = shadow.run_wsteth_forward_shadow(
+        cap_catchup,
+        max_blocks=3,
+        max_requests=40,
+        poll_interval_s=0,
+        min_interval_ms=200,
+        confirmations=1,
+        http_post=srv_catchup,
+        clock=_catchup_clock,
+    )
+    assert rep_catchup["fault"] is None
+    assert rep_catchup["stop_reason"] == "max_blocks_reached"
+    assert rep_catchup["polls_made"] == 2
+    assert [c["params"] for c in srv_catchup.calls if c["method"] == "eth_getBlockByNumber"] == [
+        [hex(b0), False],
+        [hex(b1), False],
+        [hex(b2), False],
+    ]
+    replayed_catchup = replay.replay_wsteth_forward(
+        cap_catchup / shadow.REPORT_NAME,
+        rep_catchup["config"]["wsteth_two_hop_plan"]["plan_sha256"],
+    )
+    assert replayed_catchup["confirmations"] == 1
+    assert replayed_catchup["blocks_verified"] == 3
+    assert replayed_catchup["timely_publication_confirmed_pairs"] == 2
+    assert (
+        replayed_catchup["two_hop_validation"]["combined_preissued_exact_hits"]["within_threshold"]
+        is True
+    )
+
+
+def test_confirmations_fail_closed_invalid_values_and_rpc_faults(tmp_path: Path) -> None:
+    """Reject invalid confirmations values, target_num < 0, reorgs, regressions, and tampering."""
+    srv_unused, _ = _build_confirmations_server([_BLOCK_BASE + 1])
+
+    # 1. Python API rejects bools, negatives, > 1, and non-ints BEFORE writing anything.
+    for bad_val in (-1, 2, True, False, "1", 1.0):
+        bad_dir = tmp_path / f"bad_api_{bad_val!r}"
+        with pytest.raises(ValueError, match="confirmations"):
+            shadow.run_wsteth_forward_shadow(
+                bad_dir,
+                max_blocks=1,
+                max_requests=10,
+                confirmations=bad_val,  # type: ignore[arg-type]
+                http_post=srv_unused,
+            )
+        assert not bad_dir.exists()
+    assert srv_unused.calls == []
+
+    # 2. CLI argparse rejects -1, 2, and True fail-closed.
+    for bad_cli in ("-1", "2", "True"):
+        with pytest.raises(SystemExit) as exc_info:
+            shadow.main(
+                ["--out", str(tmp_path / f"bad_cli_{bad_cli}"), "--confirmations", bad_cli],
+                http_post=srv_unused,
+            )
+        assert exc_info.value.code == 2
+
+    # 3. eth_blockNumber == 0 with confirmations == 1 -> target_num < 0 fails closed one-shot.
+    srv_zero, _ = _build_confirmations_server([0])
+    rep_zero = shadow.run_wsteth_forward_shadow(
+        tmp_path / "conf1_head_zero",
+        max_blocks=1,
+        max_requests=10,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        confirmations=1,
+        http_post=srv_zero,
+        clock=_make_step_clock(_TS_BASE * 1_000, step_ms=300),
+    )
+    assert rep_zero["fault"] is not None
+    assert rep_zero["fault"]["error_type"] == "MalformedResponse"
+    assert rep_zero["requests_used"] == 2  # eth_chainId + eth_blockNumber (zero retries!)
+
+    # 4. Head regression on eth_blockNumber -> StaleHead one-shot.
+    srv_reg, _ = _build_confirmations_server([_BLOCK_BASE + 1, _BLOCK_BASE])
+    rep_reg = shadow.run_wsteth_forward_shadow(
+        tmp_path / "conf1_regressed",
+        max_blocks=2,
+        max_requests=20,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        confirmations=1,
+        http_post=srv_reg,
+        clock=_make_step_clock((_TS_BASE + 12) * 1_000, step_ms=300),
+    )
+    assert rep_reg["fault"] is not None
+    assert rep_reg["fault"]["error_type"] == "StaleHead"
+
+    # 5. Broken parent_hash on confirmed block H+1 -> ReorgDetected one-shot.
+    base_srv, _, _ = _build_three_block_campaign()
+    bad_headers = copy.deepcopy(dict(base_srv.headers_by_number))
+    bad_headers[_BLOCK_BASE + 1]["parentHash"] = _bhash(0xFF)
+    srv_reorg, _ = _build_confirmations_server(
+        [_BLOCK_BASE + 1, _BLOCK_BASE + 2], headers_override=bad_headers
+    )
+    rep_reorg = shadow.run_wsteth_forward_shadow(
+        tmp_path / "conf1_reorg",
+        max_blocks=2,
+        max_requests=20,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        confirmations=1,
+        http_post=srv_reorg,
+        clock=_make_step_clock((_TS_BASE + 12) * 1_000, step_ms=300),
+    )
+    assert rep_reorg["fault"] is not None
+    assert rep_reorg["fault"]["error_type"] == "ReorgDetected"
+
+    # 6. JsonRpcError -32001 on eth_call (call #4) stops one-shot with ZERO retry!
+    srv_rpc_err, _ = _build_confirmations_server(
+        [_BLOCK_BASE + 1],
+        fail_on_call_id=4,
+        fail_status=200,
+        fail_body=canonical_json(
+            {"jsonrpc": "2.0", "id": 4, "error": {"code": -32001, "message": "state unavailable"}}
+        ),
+    )
+    rep_err = shadow.run_wsteth_forward_shadow(
+        tmp_path / "conf1_rpc_err",
+        max_blocks=1,
+        max_requests=10,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        confirmations=1,
+        http_post=srv_rpc_err,
+        clock=_make_step_clock((_TS_BASE + 12) * 1_000, step_ms=300),
+    )
+    assert rep_err["fault"] is not None
+    assert rep_err["fault"]["error_type"] == "JsonRpcError"
+    assert rep_err["requests_used"] == 4
+    assert len(srv_rpc_err.calls) == 4  # Never retried!
+
+    # 7. Replay fails closed on invalid config.confirmations (-1, 2, True, None) or mismatch.
+    clean_dir, clean_plan = _run_clean_capture(tmp_path, "conf_replay_tamper")
+    orig_rep = json.loads((clean_dir / shadow.REPORT_NAME).read_bytes())
+    for bad_conf in (-1, 2, True, None):
+        tampered = copy.deepcopy(orig_rep)
+        tampered["config"]["confirmations"] = bad_conf
+        (clean_dir / shadow.REPORT_NAME).write_bytes(
+            canonical_json(shadow.seal_wsteth_shadow_report(tampered))
+        )
+        with pytest.raises(ValueError, match=r"config\.confirmations"):
+            replay.replay_wsteth_forward(clean_dir / shadow.REPORT_NAME, clean_plan)
+
+    # Flipping confirmations=1 on a confirmations=0 capture (missing eth_blockNumber) fails closed.
+    flipped = copy.deepcopy(orig_rep)
+    flipped["config"]["confirmations"] = 1
+    (clean_dir / shadow.REPORT_NAME).write_bytes(
+        canonical_json(shadow.seal_wsteth_shadow_report(flipped))
+    )
+    with pytest.raises(ValueError, match="eth_blockNumber"):
+        replay.replay_wsteth_forward(clean_dir / shadow.REPORT_NAME, clean_plan)
+
+
+def test_confirmations_0_default_backward_compatibility(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """confirmations=0 (default and explicit --confirmations 0) stays 100% byte-identical."""
+    digests: list[tuple[str, str, str]] = []
+    for label, extra_args in (("default", []), ("explicit_0", ["--confirmations", "0"])):
+        srv, clk, _ = _build_three_block_campaign()
+        cap_dir = tmp_path / f"conf0_{label}"
+        rc = shadow.main(
+            [
+                "--out",
+                str(cap_dir),
+                "--max-blocks",
+                "3",
+                "--max-requests",
+                "40",
+                "--poll-interval-s",
+                "0",
+                "--min-interval-ms",
+                "200",
+                *extra_args,
+            ],
+            http_post=srv,
+            clock=clk,
+        )
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert "confirmations" not in out
+        assert not any(c["method"] == "eth_blockNumber" for c in srv.calls)
+
+        rep = json.loads((cap_dir / shadow.REPORT_NAME).read_bytes())
+        assert "confirmations" not in rep["config"]
+        plan_sha = str(rep["config"]["wsteth_two_hop_plan"]["plan_sha256"])
+
+        replayed = replay.replay_wsteth_forward(cap_dir / shadow.REPORT_NAME, plan_sha)
+        assert "confirmations" not in replayed
+        assert (
+            replayed["two_hop_validation"]["combined_preissued_exact_hits"]["within_threshold"]
+            is True
+        )
+        digests.append((rep["report_sha256"], plan_sha, replayed["report_sha256"]))
+
+    assert digests[0] == digests[1]
