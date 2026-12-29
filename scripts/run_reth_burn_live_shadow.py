@@ -124,6 +124,7 @@ from oasis_agent.fastpath.reth_guard_journal import JOURNAL_NAME, SAFETY_NAME, S
 from oasis_agent.fastpath.reth_quote_ladder import build_ladder, ladder_plan, parse_ladder_sizes
 from oasis_agent.fastpath.reth_shadow_monitor import (
     BITMAP_REFRESH_REASON_BRACKET_EXIT,
+    BITMAP_REFRESH_REASON_MINIPOOL_PARENT_TRIGGER,
     BITMAP_REFRESH_REASON_STALE_CACHE,
     BITMAP_REFRESH_RPC_CALLS,
     DEFAULT_BITMAP_EKUBO_STEPS,
@@ -1714,6 +1715,11 @@ def journal_configuration(
             if config.get("capture_parent_minipool_quotes") is True
             else {}
         ),
+        **(
+            {"revalidate_bitmap_on_minipool_block": True}
+            if config.get("revalidate_bitmap_on_minipool_block") is True
+            else {}
+        ),
     }
 
 
@@ -1736,6 +1742,7 @@ def run_live_shadow(
     direct_quote_mode: str = DIRECT_QUOTE_MODE_SINGLE_TICK,
     direct_quote_max_ticks_per_pool: int = DEFAULT_MAX_TICKS_PER_POOL,
     capture_parent_minipool_quotes: bool = False,
+    revalidate_bitmap_on_minipool_block: bool = False,
     capture_burn_receipts: bool = False,
     capture_natural_swaps: bool = False,
     use_lower_bound: bool = True,
@@ -1862,6 +1869,17 @@ def run_live_shadow(
         raise ValueError(
             "capture_parent_minipool_quotes requires capture_direct_quotes=True, "
             "direct_quote_sizes_wei, pricing_mode='block', and v4_orientation='eth_reth'"
+        )
+    if type(revalidate_bitmap_on_minipool_block) is not bool:
+        raise ValueError("revalidate_bitmap_on_minipool_block must be a bool")
+    if revalidate_bitmap_on_minipool_block and (
+        not capture_parent_minipool_quotes
+        or type(bitmap_refresh_blocks) is not int
+        or bitmap_refresh_blocks <= 0
+    ):
+        raise ValueError(
+            "revalidate_bitmap_on_minipool_block requires capture_parent_minipool_quotes=True "
+            "and bitmap_refresh_blocks > 0"
         )
     if not isinstance(capture_burn_receipts, bool):
         raise TypeError("capture_burn_receipts must be a bool")
@@ -2025,6 +2043,11 @@ def run_live_shadow(
         ),
         **({"capture_parent_minipool_quotes": True} if capture_parent_minipool_quotes else {}),
         **(
+            {"revalidate_bitmap_on_minipool_block": True}
+            if revalidate_bitmap_on_minipool_block
+            else {}
+        ),
+        **(
             {"capture_burn_receipts": True, "window_evidence_schema": WINDOW_EVIDENCE}
             if capture_burn_receipts
             else {}
@@ -2110,6 +2133,12 @@ def run_live_shadow(
             rust_split_mode=shadow_config.rust_split_mode,
             bitmap_refresh_blocks=shadow_config.bitmap_refresh_blocks,
         )
+        if revalidate_bitmap_on_minipool_block:
+            summary["bitmap_minipool_revalidation_count"] = sum(
+                1
+                for ev in evaluations
+                if ev.bitmap_refresh_reason == BITMAP_REFRESH_REASON_MINIPOOL_PARENT_TRIGGER
+            )
         return {
             "schema": SHADOW_REPORT_SCHEMA,
             "chain_id": CHAIN_ID,
@@ -2463,6 +2492,8 @@ def run_live_shadow(
                             )
                         ):
                             refresh_reason = BITMAP_REFRESH_REASON_STALE_CACHE
+                        elif revalidate_bitmap_on_minipool_block and state["verified_minipools"]:
+                            refresh_reason = BITMAP_REFRESH_REASON_MINIPOOL_PARENT_TRIGGER
 
                     if refresh_reason is not None:
                         try:
@@ -2984,6 +3015,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--revalidate-bitmap-on-minipool-block",
+        action="store_true",
+        help=(
+            "with --capture-parent-minipool-quotes and --bitmap-refresh-blocks > 0, trigger a "
+            "same-block budgeted bitmap refresh on any block with verified minipool withdrawals "
+            "before quoting direct/parent-predicted ladders if a refresh was not already triggered"
+        ),
+    )
+    parser.add_argument(
         "--capture-burn-receipts",
         action="store_true",
         help=(
@@ -3185,6 +3225,7 @@ def main(
             direct_quote_mode=args.direct_quote_mode,
             direct_quote_max_ticks_per_pool=args.direct_quote_max_ticks_per_pool,
             capture_parent_minipool_quotes=args.capture_parent_minipool_quotes,
+            revalidate_bitmap_on_minipool_block=args.revalidate_bitmap_on_minipool_block,
             capture_burn_receipts=args.capture_burn_receipts,
             capture_natural_swaps=args.capture_natural_swaps,
             use_lower_bound=not args.use_point_win_prob,
@@ -3261,6 +3302,11 @@ def main(
         final["direct_quote_max_ticks_per_pool"] = args.direct_quote_max_ticks_per_pool
     if args.capture_parent_minipool_quotes:
         final["capture_parent_minipool_quotes"] = True
+    if args.revalidate_bitmap_on_minipool_block:
+        final["revalidate_bitmap_on_minipool_block"] = True
+        final["bitmap_minipool_revalidation_count"] = report["summary"][
+            "bitmap_minipool_revalidation_count"
+        ]
     if args.use_rust_kernel:
         final["rust_kernel_evaluated_count"] = report["summary"]["rust_kernel_evaluated_count"]
         final["rust_parity_mismatches"] = report["summary"]["rust_parity_mismatches"]

@@ -16,13 +16,16 @@ from oasis_agent.fastpath.burn_competition import (
     TOKENS_BURNED_TOPIC0,
 )
 from oasis_agent.fastpath.reth_minipool_oracle import (
+    BPS_DENOMINATOR,
     CALCULATE_USER_SHARE_SELECTOR,
     GET_MINIPOOL_EXISTS_SELECTOR,
     GWEI,
     INT128_POSITIVE_LIMIT,
     LEB8_5PCT_FEE_USER_SHARE_RATIO,
     LEB8_14PCT_FEE_USER_SHARE_RATIO,
+    MAX_HAIRCUT_BPS,
     MAX_WITHDRAWALS_PER_BLOCK,
+    MIN_HAIRCUT_BPS,
     MINIPOOL_ORACLE_SCHEMA,
     MULTICALL3_ADDRESS,
     ROCKET_MINIPOOL_MANAGER,
@@ -36,7 +39,9 @@ from oasis_agent.fastpath.reth_minipool_oracle import (
     evaluate_minipool_oracle_rows,
     extract_block_withdrawals_wei,
     minipool_multicall_subcalls,
+    parse_haircut_bps_candidates,
     predict_parent_block_burn_quantities,
+    validate_haircut_bps_candidates,
 )
 from oasis_agent.fastpath.reth_shadow_monitor import build_shadow_report
 from oasis_agent.models.common import canonical_json, sha256_hex
@@ -1090,3 +1095,583 @@ def test_cli_refuses_tampered_rpc_unaccounted_files_and_bad_multicall(tmp_path: 
     logs_ev["request_sha256"] = sha256_hex(bad_req_bytes)
     s7.write_bytes(canonical_json(build_shadow_report(rep7)))
     assert cli.main(["--shadow", str(s7), "--out", str(tmp_path / "o7.json")]) == 2
+
+
+# --------------------------------------------------------------------------- haircuts & tolerance
+
+
+# Real Wave 28 mainnet 120-blk capture (blocks 26,732,897 and 26,732,898).
+WAVE28_B897_TX = _hash32(0x349746D2_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000)
+WAVE28_B897_PARENT_COLLATERAL_WEI = 1
+WAVE28_B897_RATE_WAD = 1_178_695_060_636_081_627
+WAVE28_B897_MINIPOOL_SHARE_WEI = 4_621_100_437_500_000
+WAVE28_B897_ACTUAL_BURN_WEI = 3_916_601_828_075_558
+WAVE28_B897_PRED_DEP_FLOOR_WEI = 3_920_522_442_001_434
+WAVE28_B897_PRED_FLOOR_WEI = 3_920_522_442_001_435
+
+WAVE28_B898_TX = _hash32(0xC3A095D6_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000)
+WAVE28_B898_PARENT_COLLATERAL_WEI = 4_621_208_269_094
+WAVE28_B898_RATE_WAD = 1_178_695_060_636_081_627
+WAVE28_B898_MINIPOOL_SHARE_WEI = 4_616_930_175_000_000
+WAVE28_B898_ACTUAL_BURN_WEI = 3_916_983_996_922_061
+WAVE28_B898_PRED_DEP_FLOOR_WEI = 3_916_984_408_595_449
+
+
+def _assert_no_floats(value: object, path: str = "$") -> None:
+    assert not isinstance(value, float), f"unexpected float at {path}: {value!r}"
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _assert_no_floats(item, f"{path}.{key}")
+    elif isinstance(value, list | tuple):
+        for idx, item in enumerate(value):
+            _assert_no_floats(item, f"{path}[{idx}]")
+
+
+def test_haircut_default_empty_is_byte_identical_to_wave27_28() -> None:
+    shares = [share for _, _, share in REAL_AEF55F5C_MINIPOOLS]
+    pred_default = predict_parent_block_burn_quantities(
+        parent_collateral_wei=REAL_AEF55F5C_PARENT_COLLATERAL_WEI,
+        parent_exchange_rate_wad=REAL_AEF55F5C_PARENT_RATE_WAD,
+        minipool_user_shares_wei=shares,
+    )
+    pred_explicit_empty = predict_parent_block_burn_quantities(
+        parent_collateral_wei=REAL_AEF55F5C_PARENT_COLLATERAL_WEI,
+        parent_exchange_rate_wad=REAL_AEF55F5C_PARENT_RATE_WAD,
+        minipool_user_shares_wei=shares,
+        haircut_bps_candidates=(),
+    )
+    assert pred_default == pred_explicit_empty
+    assert "haircut_bps_candidates" not in pred_default
+    assert "haircut_candidates_wei" not in pred_default
+
+    # Reconstruct exact Wave 27/28 canonical body independently to prove byte-identical sha256.
+    wave27_body = {
+        "schema": MINIPOOL_ORACLE_SCHEMA,
+        "parent_collateral_wei": REAL_AEF55F5C_PARENT_COLLATERAL_WEI,
+        "parent_exchange_rate_wad": REAL_AEF55F5C_PARENT_RATE_WAD,
+        "minipool_count": len(shares),
+        "total_minipool_user_share_wei": sum(shares),
+        "total_eth_wei": REAL_AEF55F5C_PARENT_COLLATERAL_WEI + sum(shares),
+        "predicted_reth_floor_wei": 38_413_411_535_439_835,
+        "predicted_reth_upper_wei": 38_413_411_535_439_836,
+        "predicted_deposits_only_floor_wei": 38_344_904_857_402_534,
+        "candidate_sizes_wei": (
+            38_344_904_857_402_534,
+            38_413_411_535_439_835,
+            38_413_411_535_439_836,
+        ),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+    assert pred_default["prediction_sha256"] == sha256_hex(canonical_json(wave27_body))
+    _assert_no_floats(pred_default)
+
+
+def test_haircut_validation_and_cli_parsing_fail_closed() -> None:
+    assert validate_haircut_bps_candidates(()) == ()
+    assert validate_haircut_bps_candidates([MIN_HAIRCUT_BPS, MAX_HAIRCUT_BPS]) == (1, 500)
+    assert validate_haircut_bps_candidates((25, 10)) == (10, 25)
+    assert parse_haircut_bps_candidates("") == ()
+    assert parse_haircut_bps_candidates("10") == (10,)
+    assert parse_haircut_bps_candidates("25,10") == (10, 25)
+    assert parse_haircut_bps_candidates("1,500") == (1, 500)
+
+    bad_sequences: list[Any] = [
+        (0,),
+        (-1,),
+        (501,),
+        (True,),
+        (False,),
+        (10.0,),
+        ("10",),
+        (10, 10),
+        (25, 10, 25),
+        "10",
+        b"10",
+        10,
+        None,
+    ]
+    for bad in bad_sequences:
+        with pytest.raises(ValueError):
+            validate_haircut_bps_candidates(bad)
+        with pytest.raises(ValueError):
+            predict_parent_block_burn_quantities(
+                parent_collateral_wei=1,
+                parent_exchange_rate_wad=WAD,
+                minipool_user_shares_wei=[10**16],
+                haircut_bps_candidates=bad,
+            )
+
+    bad_cli_strings: list[Any] = [
+        "0",
+        "-10",
+        "501",
+        "10,10",
+        "10, 25",
+        " 10",
+        "10,",
+        ",10",
+        "010",
+        "10.0",
+        "abc",
+        " ",
+        10,
+        None,
+    ]
+    for bad_raw in bad_cli_strings:
+        with pytest.raises(ValueError):
+            parse_haircut_bps_candidates(bad_raw)
+
+
+def test_wave28_mainnet_haircut_candidates_and_tolerance_bands() -> None:
+    pred_no_hc = predict_parent_block_burn_quantities(
+        parent_collateral_wei=WAVE28_B897_PARENT_COLLATERAL_WEI,
+        parent_exchange_rate_wad=WAVE28_B897_RATE_WAD,
+        minipool_user_shares_wei=[WAVE28_B897_MINIPOOL_SHARE_WEI],
+    )
+    assert pred_no_hc["predicted_reth_floor_wei"] == WAVE28_B897_PRED_FLOOR_WEI
+    assert pred_no_hc["predicted_deposits_only_floor_wei"] == WAVE28_B897_PRED_DEP_FLOOR_WEI
+
+    pred_hc_10 = predict_parent_block_burn_quantities(
+        parent_collateral_wei=WAVE28_B897_PARENT_COLLATERAL_WEI,
+        parent_exchange_rate_wad=WAVE28_B897_RATE_WAD,
+        minipool_user_shares_wei=[WAVE28_B897_MINIPOOL_SHARE_WEI],
+        haircut_bps_candidates=(10,),
+    )
+    expected_floor_hc = (WAVE28_B897_PRED_FLOOR_WEI * (BPS_DENOMINATOR - 10)) // BPS_DENOMINATOR
+    expected_dep_hc = (
+        pred_no_hc["predicted_deposits_only_floor_wei"] * (BPS_DENOMINATOR - 10)
+    ) // BPS_DENOMINATOR
+    assert pred_hc_10["haircut_bps_candidates"] == [10]
+    assert pred_hc_10["haircut_candidates_wei"] == sorted({expected_floor_hc, expected_dep_hc})
+    assert expected_floor_hc in pred_hc_10["candidate_sizes_wei"]
+    assert expected_dep_hc in pred_hc_10["candidate_sizes_wei"]
+    assert pred_hc_10["prediction_sha256"] != pred_no_hc["prediction_sha256"]
+    body_hc = {k: v for k, v in pred_hc_10.items() if k != "prediction_sha256"}
+    assert pred_hc_10["prediction_sha256"] == sha256_hex(canonical_json(body_hc))
+
+    # Order normalization produces identical prediction_sha256.
+    p_ab = predict_parent_block_burn_quantities(
+        parent_collateral_wei=WAVE28_B897_PARENT_COLLATERAL_WEI,
+        parent_exchange_rate_wad=WAVE28_B897_RATE_WAD,
+        minipool_user_shares_wei=[WAVE28_B897_MINIPOOL_SHARE_WEI],
+        haircut_bps_candidates=(10, 25),
+    )
+    p_ba = predict_parent_block_burn_quantities(
+        parent_collateral_wei=WAVE28_B897_PARENT_COLLATERAL_WEI,
+        parent_exchange_rate_wad=WAVE28_B897_RATE_WAD,
+        minipool_user_shares_wei=[WAVE28_B897_MINIPOOL_SHARE_WEI],
+        haircut_bps_candidates=(25, 10),
+    )
+    assert p_ab == p_ba
+    assert p_ab["haircut_bps_candidates"] == [10, 25]
+
+    # Zero-ETH with haircut retains metadata cleanly with empty candidate lists.
+    zero_hc = predict_parent_block_burn_quantities(
+        parent_collateral_wei=0,
+        parent_exchange_rate_wad=WAD,
+        minipool_user_shares_wei=(),
+        haircut_bps_candidates=(10,),
+    )
+    assert zero_hc["haircut_bps_candidates"] == [10]
+    assert zero_hc["haircut_candidates_wei"] == []
+    assert zero_hc["candidate_sizes_wei"] == ()
+
+    # Evaluate both real Wave 28 blocks (26,732,897 and 26,732,898).
+    wave28_rows: list[dict[str, Any]] = [
+        {
+            "tx_hash": WAVE28_B897_TX,
+            "block_number": 26_732_897,
+            "tx_index": 1,
+            "tx_reth_burned_wei": WAVE28_B897_ACTUAL_BURN_WEI,
+            "parent_collateral_wei": WAVE28_B897_PARENT_COLLATERAL_WEI,
+            "parent_exchange_rate_wad": WAVE28_B897_RATE_WAD,
+            "parent_minipool_user_shares_wei": [WAVE28_B897_MINIPOOL_SHARE_WEI],
+        },
+        {
+            "tx_hash": WAVE28_B898_TX,
+            "block_number": 26_732_898,
+            "tx_index": 2,
+            "tx_reth_burned_wei": WAVE28_B898_ACTUAL_BURN_WEI,
+            "parent_collateral_wei": WAVE28_B898_PARENT_COLLATERAL_WEI,
+            "parent_exchange_rate_wad": WAVE28_B898_RATE_WAD,
+            "parent_minipool_user_shares_wei": [WAVE28_B898_MINIPOOL_SHARE_WEI],
+        },
+    ]
+
+    # Without haircuts: block 897 is ~10.01 bps (within 15 bps, not within 1 bps);
+    # block 898 is 0.00105 bps (within 1 bps and within 15 bps).
+    ev_base = evaluate_minipool_oracle_rows(wave28_rows)
+    assert "haircut_bps_candidates" not in ev_base
+    assert ev_base["comparisons"][0]["any_candidate"]["within_1_bps"] is False
+    assert ev_base["comparisons"][0]["any_candidate"]["within_15_bps"] is True
+    assert ev_base["comparisons"][1]["any_candidate"]["within_1_bps"] is True
+    assert ev_base["comparisons"][1]["any_candidate"]["within_15_bps"] is True
+    assert (
+        int(ev_base["comparisons"][1]["deposits_only_floor"]["nearest_reth_wei"])
+        == WAVE28_B898_PRED_DEP_FLOOR_WEI
+    )
+    assert ev_base["any_candidate"]["within_1_bps_hits"] == 1
+    assert ev_base["any_candidate"]["within_1_bps_rate_bps"] == 5_000
+    assert ev_base["any_candidate"]["within_15_bps_hits"] == 2
+    assert ev_base["any_candidate"]["within_15_bps_rate_bps"] == 10_000
+    assert ev_base["standard_19"]["within_1_bps_hits"] == 0
+    assert ev_base["standard_19"]["within_15_bps_hits"] == 0
+    assert ev_base["natural_32"]["within_1_bps_hits"] == 0
+    assert ev_base["natural_32"]["within_15_bps_hits"] == 0
+    assert ev_base["comparison_vs_static"]["oracle_any_candidate_within_1_bps_hits"] == 1
+    assert ev_base["comparison_vs_static"]["oracle_any_candidate_within_1_bps_rate_bps"] == 5_000
+    assert ev_base["comparison_vs_static"]["oracle_any_candidate_within_15_bps_hits"] == 2
+    assert ev_base["comparison_vs_static"]["oracle_any_candidate_within_15_bps_rate_bps"] == 10_000
+    assert ev_base["comparison_vs_static"]["within_1_bps_lift_vs_standard_19_bps"] == 5_000
+    assert ev_base["comparison_vs_static"]["within_1_bps_lift_vs_natural_32_bps"] == 5_000
+    assert ev_base["comparison_vs_static"]["within_15_bps_lift_vs_standard_19_bps"] == 10_000
+    assert ev_base["comparison_vs_static"]["within_15_bps_lift_vs_natural_32_bps"] == 10_000
+    _assert_no_floats(ev_base)
+
+    # With 10 bps safety haircut: 2/2 (10,000 bps) within 1 bps AND within 15 bps!
+    ev_hc = evaluate_minipool_oracle_rows(wave28_rows, haircut_bps_candidates=(10,))
+    assert ev_hc["haircut_bps_candidates"] == [10]
+    assert ev_hc["comparisons"][0]["any_candidate"]["within_1_bps"] is True
+    assert ev_hc["comparisons"][0]["any_candidate"]["within_15_bps"] is True
+    assert ev_hc["comparisons"][1]["any_candidate"]["within_1_bps"] is True
+    assert ev_hc["comparisons"][1]["any_candidate"]["within_15_bps"] is True
+    assert ev_hc["any_candidate"]["within_1_bps_hits"] == 2
+    assert ev_hc["any_candidate"]["within_1_bps_rate_bps"] == 10_000
+    assert ev_hc["any_candidate"]["within_15_bps_hits"] == 2
+    assert ev_hc["any_candidate"]["within_15_bps_rate_bps"] == 10_000
+    assert ev_hc["comparison_vs_static"]["oracle_any_candidate_within_1_bps_hits"] == 2
+    assert ev_hc["comparison_vs_static"]["oracle_any_candidate_within_1_bps_rate_bps"] == 10_000
+    assert ev_hc["comparison_vs_static"]["within_1_bps_lift_vs_standard_19_bps"] == 10_000
+    assert ev_hc["comparison_vs_static"]["within_1_bps_lift_vs_natural_32_bps"] == 10_000
+    assert ev_hc["counts_toward_direct_5bps_gate"] is False
+    assert ev_hc["execution_eligible"] is False
+    assert ev_hc["release_permitted"] is False
+    assert ev_hc["promotion_evaluated"] is False
+    _assert_no_floats(ev_hc)
+
+
+def test_tolerance_exact_integer_boundaries() -> None:
+    # Actual = 10_000 wei, rate = WAD, parent_collateral = predicted size:
+    # abs_diff=1 -> exact 1 bps (within_1_bps=True, within_15_bps=True)
+    # abs_diff=2 -> 2 bps (within_1_bps=False, within_15_bps=True)
+    # abs_diff=15 -> exact 15 bps (within_1_bps=False, within_15_bps=True)
+    # abs_diff=16 -> 16 bps (within_1_bps=False, within_15_bps=False)
+    rows = [
+        {
+            "tx_hash": _hash32(900 + idx),
+            "block_number": 500 + idx,
+            "tx_index": 0,
+            "tx_reth_burned_wei": 10_000,
+            "parent_collateral_wei": 10_000 + diff,
+            "parent_exchange_rate_wad": WAD,
+            "parent_minipool_user_shares_wei": [],
+        }
+        for idx, diff in enumerate((1, 2, 15, 16))
+    ]
+    ev = evaluate_minipool_oracle_rows(rows)
+    flags_1 = [c["any_candidate"]["within_1_bps"] for c in ev["comparisons"]]
+    flags_15 = [c["any_candidate"]["within_15_bps"] for c in ev["comparisons"]]
+    assert flags_1 == [True, False, False, False]
+    assert flags_15 == [True, True, True, False]
+    assert ev["any_candidate"]["within_1_bps_hits"] == 1
+    assert ev["any_candidate"]["within_1_bps_rate_bps"] == 2_500
+    assert ev["any_candidate"]["within_15_bps_hits"] == 3
+    assert ev["any_candidate"]["within_15_bps_rate_bps"] == 7_500
+    _assert_no_floats(ev)
+
+
+def _build_wave28_haircut_shadow_session(session_dir: Path) -> Path:
+    """Build a verified 3-block shadow session matching real Wave 28 blocks 26,732,896..898."""
+    (session_dir / "rpc").mkdir(parents=True)
+    entries: list[dict[str, Any]] = []
+    _write_rpc_pair(session_dir, entries, "eth_chainId", [], "0x1")
+
+    mp_896 = _addr(0x7001)
+    mp_897 = _addr(0x7002)
+    burner = _addr(0xBEEF)
+    rate_wad = WAVE28_B897_RATE_WAD
+
+    w_896_gwei = 7_000_000  # 7e15 wei >= 4_621_100_437_500_000
+    w_897_gwei = 7_000_000  # 7e15 wei >= 4_616_930_175_000_000
+    eth_897 = (WAVE28_B897_ACTUAL_BURN_WEI * rate_wad) // WAD
+    eth_898 = (WAVE28_B898_ACTUAL_BURN_WEI * rate_wad) // WAD
+
+    specs = [
+        (
+            26_732_896,
+            _hash32(0x896),
+            _hash32(0x895),
+            1_700_000_000,
+            WAVE28_B897_PARENT_COLLATERAL_WEI,
+            [
+                {
+                    "index": "0x1",
+                    "validatorIndex": "0x1",
+                    "address": mp_896,
+                    "amount": hex(w_896_gwei),
+                }
+            ],
+            {mp_896: WAVE28_B897_MINIPOOL_SHARE_WEI},
+            None,
+        ),
+        (
+            26_732_897,
+            _hash32(0x897),
+            _hash32(0x896),
+            1_700_000_012,
+            WAVE28_B898_PARENT_COLLATERAL_WEI,
+            [
+                {
+                    "index": "0x2",
+                    "validatorIndex": "0x2",
+                    "address": mp_897,
+                    "amount": hex(w_897_gwei),
+                }
+            ],
+            {mp_897: WAVE28_B898_MINIPOOL_SHARE_WEI},
+            (
+                WAVE28_B897_TX,
+                1,
+                WAVE28_B897_ACTUAL_BURN_WEI,
+                eth_897,
+                mp_896,
+                WAVE28_B897_MINIPOOL_SHARE_WEI,
+            ),
+        ),
+        (
+            26_732_898,
+            _hash32(0x898),
+            _hash32(0x897),
+            1_700_000_024,
+            0,
+            [],
+            {},
+            (
+                WAVE28_B898_TX,
+                2,
+                WAVE28_B898_ACTUAL_BURN_WEI,
+                eth_898,
+                mp_897,
+                WAVE28_B898_MINIPOOL_SHARE_WEI,
+            ),
+        ),
+    ]
+
+    report_blocks: list[dict[str, Any]] = []
+    total_burns = 0
+    for block_num, block_hash, parent_hash, ts, collateral, withdrawals, mp_map, burn_spec in specs:
+        header = {
+            "number": hex(block_num),
+            "hash": block_hash,
+            "parentHash": parent_hash,
+            "timestamp": hex(ts),
+            "baseFeePerGas": hex(100_000_000),
+            "transactions": [burn_spec[0]] if burn_spec is not None else [],
+            "withdrawals": withdrawals,
+        }
+        header_id = _write_rpc_pair(
+            session_dir, entries, "eth_getBlockByNumber", ["latest", False], header
+        )
+        subcalls: list[tuple[str, bool, bytes]] = [
+            (MULTICALL3_ADDRESS, False, shadow.SEL_GET_BLOCK_NUMBER),
+            (RETH_TOKEN, False, shadow.SEL_GET_EXCHANGE_RATE),
+            (RETH_TOKEN, False, shadow.SEL_GET_TOTAL_COLLATERAL),
+        ]
+        results: list[tuple[bool, bytes]] = [
+            (True, _word(block_num)),
+            (True, _word(rate_wad)),
+            (True, _word(collateral)),
+        ]
+        extracted_w = extract_block_withdrawals_wei(header)
+        if extracted_w:
+            subcalls.extend(minipool_multicall_subcalls(extracted_w))
+            for w_addr, _ in extracted_w:
+                results.append((True, _word(1)))
+                results.append((True, _word(mp_map[w_addr])))
+        state_id = _write_rpc_pair(
+            session_dir,
+            entries,
+            "eth_call",
+            [
+                {"to": MULTICALL3_ADDRESS, "data": shadow.encode_aggregate3(subcalls)},
+                {"blockHash": block_hash, "requireCanonical": True},
+            ],
+            "0x" + abi_encode(["(bool,bytes)[]"], [results]).hex(),
+        )
+        burn_logs: list[dict[str, Any]] = []
+        burn_comparisons: list[dict[str, Any]] = []
+        if burn_spec is not None:
+            tx_h, tx_i, reth_b, eth_b, dep_sender, dep_share = burn_spec
+            b_log = _burn_log_entry(
+                block_number=block_num,
+                block_hash=block_hash,
+                tx_hash=tx_h,
+                tx_index=tx_i,
+                log_index=2,
+                burner=burner,
+                reth_wei=reth_b,
+                eth_wei=eth_b,
+                timestamp=ts,
+            )
+            burn_logs.append(b_log)
+            burn_comparisons.append(
+                {
+                    "block_number": block_num,
+                    "tx_hash": tx_h,
+                    "tx_index": tx_i,
+                    "log_index": 2,
+                    "actual_burner": burner,
+                    "reth_wei": str(reth_b),
+                    "eth_wei": str(eth_b),
+                }
+            )
+            total_burns += 1
+        logs_id = _write_rpc_pair(
+            session_dir,
+            entries,
+            "eth_getLogs",
+            [
+                {
+                    "address": RETH_TOKEN,
+                    "topics": [TOKENS_BURNED_TOPIC0],
+                    "blockHash": block_hash,
+                }
+            ],
+            burn_logs,
+        )
+        if burn_spec is not None:
+            tx_h, tx_i, _reth_b, _eth_b, dep_sender, dep_share = burn_spec
+            rcpt = {
+                "transactionHash": tx_h,
+                "transactionIndex": hex(tx_i),
+                "blockNumber": hex(block_num),
+                "blockHash": block_hash,
+                "status": "0x1",
+                "logs": [
+                    _deposit_log_entry(
+                        block_number=block_num,
+                        block_hash=block_hash,
+                        tx_hash=tx_h,
+                        tx_index=tx_i,
+                        log_index=0,
+                        sender=dep_sender,
+                        amount_wei=dep_share,
+                        timestamp=ts,
+                    ),
+                    *burn_logs,
+                ],
+            }
+            _write_rpc_pair(session_dir, entries, "eth_getTransactionReceipt", [tx_h], rcpt)
+        report_blocks.append(
+            {
+                "block_number": block_num,
+                "block_hash": block_hash,
+                "timestamp": ts,
+                "base_fee_wei": "100000000",
+                "exchange_rate_wad": str(rate_wad),
+                "reth_total_collateral_wei": str(collateral),
+                "observed_burns_count": len(burn_comparisons),
+                "burn_comparisons": burn_comparisons,
+                "direct_quote_capture": {
+                    "header_evidence_id": header_id,
+                    "state_evidence_id": state_id,
+                    "logs_evidence_id": logs_id,
+                },
+                "execution_eligible": False,
+                "release_permitted": False,
+            }
+        )
+
+    report = build_shadow_report(
+        {
+            "chain_id": 1,
+            "source": "https://eth.drpc.org",
+            "source_alias": "drpc",
+            "started_at": "2026-12-28T00:00:00Z",
+            "retrieved_at": "2026-12-28T00:01:00Z",
+            "requests_used": len(entries),
+            "request_cap": 100,
+            "fault": None,
+            "stop_reason": "completed",
+            "config": {"capture_burn_receipts": True},
+            "summary": {"blocks_observed": len(report_blocks), "burns_observed": total_burns},
+            "blocks": report_blocks,
+            "evidence": entries,
+        }
+    )
+    shadow_path = session_dir / "shadow_report.json"
+    shadow_path.write_bytes(canonical_json(report))
+    return shadow_path
+
+
+def test_cli_haircut_bps_flag_and_rejections(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shadow_path = _build_wave28_haircut_shadow_session(tmp_path / "wave28_session")
+
+    out_base = tmp_path / "base.json"
+    assert cli.main(["--shadow", str(shadow_path), "--out", str(out_base)]) == 0
+    stdout_base = json.loads(capsys.readouterr().out)
+    assert "haircut_bps_candidates" not in stdout_base
+    assert stdout_base["within_1_bps_hits"] == 1
+    assert stdout_base["within_15_bps_hits"] == 2
+    rep_base = json.loads(out_base.read_bytes())
+    assert "haircut_bps_candidates" not in rep_base
+    assert rep_base["evaluation"]["any_candidate"]["within_1_bps_hits"] == 1
+    assert rep_base["evaluation"]["any_candidate"]["within_15_bps_hits"] == 2
+    _assert_no_floats(rep_base)
+
+    out_hc = tmp_path / "hc10_25.json"
+    assert (
+        cli.main(
+            [
+                "--shadow",
+                str(shadow_path),
+                "--haircut-bps",
+                "25,10",
+                "--out",
+                str(out_hc),
+            ]
+        )
+        == 0
+    )
+    stdout_hc = json.loads(capsys.readouterr().out)
+    assert stdout_hc["haircut_bps_candidates"] == [10, 25]
+    assert stdout_hc["within_1_bps_hits"] == 2
+    assert stdout_hc["within_15_bps_hits"] == 2
+    assert stdout_hc["requests_used"] == 0
+    rep_hc = json.loads(out_hc.read_bytes())
+    assert rep_hc["haircut_bps_candidates"] == [10, 25]
+    assert rep_hc["evaluation"]["haircut_bps_candidates"] == [10, 25]
+    assert rep_hc["evaluation"]["any_candidate"]["within_1_bps_hits"] == 2
+    assert rep_hc["evaluation"]["any_candidate"]["within_1_bps_rate_bps"] == 10_000
+    assert rep_hc["evaluation"]["any_candidate"]["within_15_bps_hits"] == 2
+    assert rep_hc["evaluation"]["any_candidate"]["within_15_bps_rate_bps"] == 10_000
+    assert rep_hc["counts_toward_direct_5bps_gate"] is False
+    assert rep_hc["execution_eligible"] is False
+    assert rep_hc["release_permitted"] is False
+    assert rep_hc["promotion_evaluated"] is False
+    body = {k: v for k, v in rep_hc.items() if k != "report_sha256"}
+    assert rep_hc["report_sha256"] == sha256_hex(canonical_json(body))
+    _assert_no_floats(rep_hc)
+
+    # Invalid --haircut-bps values fail closed with exit code 2 without creating --out.
+    for idx, bad_flag in enumerate(("0", "501", "10,10", "abc", "-5")):
+        bad_out = tmp_path / f"bad_{idx}.json"
+        assert (
+            cli.main(
+                [
+                    "--shadow",
+                    str(shadow_path),
+                    "--haircut-bps",
+                    bad_flag,
+                    "--out",
+                    str(bad_out),
+                ]
+            )
+            == 2
+        )
+        assert not bad_out.exists()

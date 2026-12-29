@@ -61,6 +61,7 @@ from oasis_agent.fastpath.reth_quote_ladder import (
 from oasis_agent.fastpath.reth_recovery import SAFETY_V2
 from oasis_agent.fastpath.reth_shadow_monitor import (
     BITMAP_REFRESH_REASON_BRACKET_EXIT,
+    BITMAP_REFRESH_REASON_MINIPOOL_PARENT_TRIGGER,
     BITMAP_REFRESH_REASON_STALE_CACHE,
     MAX_BITMAP_EKUBO_STEPS,
     MAX_BITMAP_MAX_TICKS_PER_VENUE,
@@ -302,6 +303,14 @@ class _CaptureReader(ABC):
             self.capture_parent_minipool_quotes and self.plan is None
         ):
             raise ValueError("invalid parent minipool quote capture mode")
+        self.revalidate_bitmap_on_minipool_block = self.config.get(
+            "revalidate_bitmap_on_minipool_block", False
+        )
+        if type(self.revalidate_bitmap_on_minipool_block) is not bool or (
+            self.revalidate_bitmap_on_minipool_block
+            and (not self.capture_parent_minipool_quotes or self.bitmap_refresh_blocks <= 0)
+        ):
+            raise ValueError("invalid minipool bitmap revalidation configuration")
         self.natural = self.config.get("capture_natural_swaps", False)
         if type(self.natural) is not bool or (
             self.natural
@@ -802,6 +811,8 @@ class _CaptureReader(ABC):
                         )
                     ):
                         refresh_reason = BITMAP_REFRESH_REASON_STALE_CACHE
+                    elif self.revalidate_bitmap_on_minipool_block and state["verified_minipools"]:
+                        refresh_reason = BITMAP_REFRESH_REASON_MINIPOOL_PARENT_TRIGGER
                 if refresh_reason is not None:
                     bitmap_plan = build_bitmap_word_plan(
                         live_pools,

@@ -48,6 +48,8 @@ from oasis_agent.fastpath.reth_minipool_oracle import (
     evaluate_minipool_oracle_rows,
     extract_block_withdrawals_wei,
     minipool_multicall_subcalls,
+    parse_haircut_bps_candidates,
+    validate_haircut_bps_candidates,
 )
 from oasis_agent.fastpath.reth_quote_ladder import parse_ladder_sizes
 from oasis_agent.fastpath.reth_shadow_monitor import SHADOW_REPORT_SCHEMA, build_shadow_report
@@ -404,8 +406,10 @@ def backtest_shadow_minipool_oracle(
     shadow_path: Path,
     *,
     static_sizes_wei: Sequence[int] | None = None,
+    haircut_bps_candidates: Sequence[int] = (),
 ) -> dict[str, Any]:
     """Run fail-closed offline zero-RPC minipool burn-quantity backtest on a shadow capture."""
+    validated_haircuts = validate_haircut_bps_candidates(haircut_bps_candidates)
     report, shadow_file_sha256, parsed_entries = _verify_shadow_evidence(shadow_path)
     blocks = report.get("blocks")
     summary = report.get("summary")
@@ -699,7 +703,11 @@ def backtest_shadow_minipool_oracle(
             )
             share_source_counts[row_share_source] += 1
 
-    evaluation = evaluate_minipool_oracle_rows(eval_rows, static_sizes_wei=static_sizes_wei)
+    evaluation = evaluate_minipool_oracle_rows(
+        eval_rows,
+        static_sizes_wei=static_sizes_wei,
+        haircut_bps_candidates=validated_haircuts,
+    )
     for comp, prov in zip(evaluation["comparisons"], row_provenance, strict=True):
         comp["share_source"] = prov["share_source"]
         comp["strictly_causal_onchain_verified"] = prov["strictly_causal_onchain_verified"]
@@ -723,6 +731,7 @@ def backtest_shadow_minipool_oracle(
         "shadow_report_sha256": report["report_sha256"],
         "shadow_file_sha256": shadow_file_sha256,
         "session_status": "complete" if report.get("fault") is None else "interrupted",
+        **({"haircut_bps_candidates": list(validated_haircuts)} if validated_haircuts else {}),
         "blocks_observed": len(verified_blocks),
         "blocks_with_withdrawals": blocks_with_withdrawals,
         "total_parent_withdrawals": total_parent_withdrawals,
@@ -779,6 +788,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional static ladder name ('standard', 'natural32') or comma-separated wei sizes",
     )
     parser.add_argument(
+        "--haircut-bps",
+        default="",
+        help=(
+            "Optional comma-separated safety haircut bps candidates in 1..500 "
+            "(e.g. '10' or '10,25'); empty disables haircut candidates"
+        ),
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         required=True,
@@ -789,7 +806,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         static_sizes = (
             parse_ladder_sizes(args.static_sizes) if args.static_sizes is not None else None
         )
-        result = backtest_shadow_minipool_oracle(args.shadow, static_sizes_wei=static_sizes)
+        haircut_bps = parse_haircut_bps_candidates(args.haircut_bps)
+        result = backtest_shadow_minipool_oracle(
+            args.shadow,
+            static_sizes_wei=static_sizes,
+            haircut_bps_candidates=haircut_bps,
+        )
         write_exclusive_canonical_json(args.out, result)
     except (OSError, ValueError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
@@ -803,11 +825,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "report_sha256": result["report_sha256"],
                 "share_source": result["share_source"],
                 "strictly_causal_onchain_verified": result["strictly_causal_onchain_verified"],
+                **({"haircut_bps_candidates": list(haircut_bps)} if haircut_bps else {}),
                 "transactions": ev["transactions"],
                 "floor_exact_hits": ev["floor"]["exact_hits"],
                 "upper_exact_hits": ev["upper"]["exact_hits"],
                 "any_candidate_exact_hits": ev["any_candidate"]["exact_hits"],
                 "within_1_wei_hits": ev["any_candidate"]["within_1_wei_hits"],
+                "within_1_bps_hits": ev["any_candidate"]["within_1_bps_hits"],
+                "within_15_bps_hits": ev["any_candidate"]["within_15_bps_hits"],
                 "standard_19_exact_hits": ev["standard_19"]["exact_hits"],
                 "natural_32_exact_hits": ev["natural_32"]["exact_hits"],
                 "requests_used": 0,

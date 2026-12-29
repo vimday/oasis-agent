@@ -166,11 +166,13 @@ BITMAP_REFRESH_REASON_INITIAL: Final[str] = "initial"
 BITMAP_REFRESH_REASON_PERIODIC: Final[str] = "periodic"
 BITMAP_REFRESH_REASON_BRACKET_EXIT: Final[str] = "bracket_exit"
 BITMAP_REFRESH_REASON_STALE_CACHE: Final[str] = "stale_cache"
+BITMAP_REFRESH_REASON_MINIPOOL_PARENT_TRIGGER: Final[str] = "minipool_parent_trigger"
 BITMAP_REFRESH_REASONS: Final[tuple[str, ...]] = (
     BITMAP_REFRESH_REASON_INITIAL,
     BITMAP_REFRESH_REASON_PERIODIC,
     BITMAP_REFRESH_REASON_BRACKET_EXIT,
     BITMAP_REFRESH_REASON_STALE_CACHE,
+    BITMAP_REFRESH_REASON_MINIPOOL_PARENT_TRIGGER,
 )
 _BITMAP_VENUE_NAMES: Final[frozenset[str]] = frozenset(item[0] for item in BITMAP_VENUES)
 # Bitmap discovery statuses that mean the venue's on-chain bitmap data was inconsistent.

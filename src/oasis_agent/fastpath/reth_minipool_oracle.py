@@ -37,6 +37,11 @@ from oasis_agent.models.common import canonical_json, sha256_hex
 MINIPOOL_ORACLE_SCHEMA: Final[str] = "oasis.reth-minipool-parent-prediction.v1"
 
 GWEI: Final[int] = 10**9
+BPS_DENOMINATOR: Final[int] = 10_000
+MIN_HAIRCUT_BPS: Final[int] = 1
+MAX_HAIRCUT_BPS: Final[int] = 500
+WITHIN_1_BPS_NUMERATOR: Final[int] = 1
+WITHIN_15_BPS_NUMERATOR: Final[int] = 15
 MAX_WITHDRAWALS_PER_BLOCK: Final[int] = 16
 INT128_POSITIVE_LIMIT: Final[int] = 1 << 127
 UINT64_MAX: Final[int] = (1 << 64) - 1
@@ -79,6 +84,7 @@ _ADDR_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{40}")
 _HASH32_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]{64}")
 _UINT64_HEX_RE: Final[re.Pattern[str]] = re.compile(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,15})")
 _DECIMAL_RE: Final[re.Pattern[str]] = re.compile(r"0|[1-9][0-9]{0,77}")
+_POSITIVE_INT_RE: Final[re.Pattern[str]] = re.compile(r"[1-9][0-9]*")
 
 
 def _check_strict_int(
@@ -170,6 +176,46 @@ def _validate_static_sizes(sizes: Sequence[int], name: str) -> tuple[int, ...]:
 
 def _ratio_dict(value: Fraction) -> dict[str, int]:
     return {"numerator": value.numerator, "denominator": value.denominator}
+
+
+def validate_haircut_bps_candidates(haircut_bps_candidates: Sequence[int]) -> tuple[int, ...]:
+    """Fail-closed validation of safety haircut candidates in ``1..500`` bps.
+
+    Rejects non-sequences, strings/bytes, non-``int`` values (including ``bool`` and ``float``),
+    out-of-range values, and duplicates. Returns a canonical ascending tuple of strict ``int``s.
+    """
+    if not isinstance(haircut_bps_candidates, Sequence) or isinstance(
+        haircut_bps_candidates, str | bytes | bytearray
+    ):
+        raise ValueError("haircut_bps_candidates must be a sequence of ints in 1..500")
+    checked = [
+        _check_strict_int(
+            item,
+            f"haircut_bps_candidates[{idx}]",
+            low=MIN_HAIRCUT_BPS,
+            high=MAX_HAIRCUT_BPS,
+        )
+        for idx, item in enumerate(haircut_bps_candidates)
+    ]
+    if len(set(checked)) != len(checked):
+        raise ValueError("duplicate values in haircut_bps_candidates")
+    return tuple(sorted(checked))
+
+
+def parse_haircut_bps_candidates(raw: str) -> tuple[int, ...]:
+    """Parse an optional comma-separated CLI string of haircut bps in ``1..500``."""
+    if type(raw) is not str:
+        raise ValueError("haircut_bps must be a string")
+    if raw == "":
+        return ()
+    if len(raw) > 2048:
+        raise ValueError("haircut_bps string exceeds maximum length")
+    parsed: list[int] = []
+    for idx, token in enumerate(raw.split(",")):
+        if _POSITIVE_INT_RE.fullmatch(token) is None:
+            raise ValueError(f"haircut_bps[{idx}] must be a canonical positive integer: {token!r}")
+        parsed.append(int(token, 10))
+    return validate_haircut_bps_candidates(parsed)
 
 
 # --------------------------------------------------------------------------- ABI codecs
@@ -397,12 +443,17 @@ def predict_parent_block_burn_quantities(
     parent_collateral_wei: int,
     parent_exchange_rate_wad: int,
     minipool_user_shares_wei: Sequence[int],
+    haircut_bps_candidates: Sequence[int] = (),
 ) -> dict[str, Any]:
     """Compute strictly causal parent-only integer rETH burn quantity predictions.
 
     Uses only parent block ``H`` collateral, parent block ``H`` exchange rate, and parent block
-    ``H`` minipool ``calculateUserShare(w_wei)`` deposits. Seals with ``prediction_sha256`` and
-    locks all gate/execution/release/promotion flags to ``False``.
+    ``H`` minipool ``calculateUserShare(w_wei)`` deposits. Optional ``haircut_bps_candidates``
+    adds pure-integer safety haircut levels ``(base * (10_000 - h)) // 10_000`` derived from
+    positive ``floor`` and ``deposits_only_floor`` predictions. When ``haircut_bps_candidates``
+    is empty, the payload keys, ``candidate_sizes_wei``, and ``prediction_sha256`` remain
+    byte-identical to Wave 27/28. Seals with ``prediction_sha256`` and locks all
+    gate/execution/release/promotion flags to ``False``.
     """
     collateral = _check_strict_int(
         parent_collateral_wei, "parent_collateral_wei", low=0, high=UINT256_MAX
@@ -410,6 +461,7 @@ def predict_parent_block_burn_quantities(
     rate = _check_strict_int(
         parent_exchange_rate_wad, "parent_exchange_rate_wad", low=1, high=UINT256_MAX
     )
+    validated_haircuts = validate_haircut_bps_candidates(haircut_bps_candidates)
     if not isinstance(minipool_user_shares_wei, Sequence) or isinstance(
         minipool_user_shares_wei, str | bytes | bytearray
     ):
@@ -431,22 +483,28 @@ def predict_parent_block_burn_quantities(
     if predicted_reth_upper_wei > UINT256_MAX:
         raise ValueError("predicted_reth_upper_wei exceeds uint256")
 
+    haircut_candidates: list[int] = []
     if total_eth_wei == 0:
         candidate_sizes_wei: tuple[int, ...] = ()
     else:
-        candidate_sizes_wei = tuple(
-            sorted(
-                {
-                    candidate
-                    for candidate in (
-                        predicted_reth_floor_wei,
-                        predicted_reth_upper_wei,
-                        predicted_deposits_only_floor_wei,
-                    )
-                    if 0 < candidate < INT128_POSITIVE_LIMIT
-                }
+        base_candidates = {
+            candidate
+            for candidate in (
+                predicted_reth_floor_wei,
+                predicted_reth_upper_wei,
+                predicted_deposits_only_floor_wei,
             )
-        )
+            if 0 < candidate < INT128_POSITIVE_LIMIT
+        }
+        haircut_set: set[int] = set()
+        for h_bps in validated_haircuts:
+            for base_size in (predicted_reth_floor_wei, predicted_deposits_only_floor_wei):
+                if base_size > 0:
+                    haircut_size = (base_size * (BPS_DENOMINATOR - h_bps)) // BPS_DENOMINATOR
+                    if 0 < haircut_size < INT128_POSITIVE_LIMIT:
+                        haircut_set.add(haircut_size)
+        haircut_candidates = sorted(haircut_set)
+        candidate_sizes_wei = tuple(sorted(base_candidates | haircut_set))
 
     body: dict[str, Any] = {
         "schema": MINIPOOL_ORACLE_SCHEMA,
@@ -464,22 +522,35 @@ def predict_parent_block_burn_quantities(
         "release_permitted": False,
         "promotion_evaluated": False,
     }
+    if validated_haircuts:
+        body["haircut_bps_candidates"] = list(validated_haircuts)
+        body["haircut_candidates_wei"] = haircut_candidates
     return {**body, "prediction_sha256": sha256_hex(canonical_json(body))}
 
 
 def _summarize_model_observations(
     diffs_wei: Sequence[int],
     gaps: Sequence[Fraction],
+    within_1_bps_flags: Sequence[bool],
+    within_15_bps_flags: Sequence[bool],
 ) -> dict[str, Any]:
     count = len(gaps)
     exact_hits = sum(1 for diff in diffs_wei if diff == 0)
     within_1_wei_hits = sum(1 for diff in diffs_wei if diff <= 1)
+    within_1_bps_hits = sum(1 for hit in within_1_bps_flags if hit)
+    within_15_bps_hits = sum(1 for hit in within_15_bps_flags if hit)
     return {
         "observations": count,
         "exact_hits": exact_hits,
-        "exact_hit_rate_bps": (exact_hits * 10_000 // count) if count else None,
+        "exact_hit_rate_bps": (exact_hits * BPS_DENOMINATOR // count) if count else None,
         "within_1_wei_hits": within_1_wei_hits,
-        "within_1_wei_rate_bps": (within_1_wei_hits * 10_000 // count) if count else None,
+        "within_1_wei_rate_bps": (within_1_wei_hits * BPS_DENOMINATOR // count) if count else None,
+        "within_1_bps_hits": within_1_bps_hits,
+        "within_1_bps_rate_bps": (within_1_bps_hits * BPS_DENOMINATOR // count) if count else None,
+        "within_15_bps_hits": within_15_bps_hits,
+        "within_15_bps_rate_bps": (
+            within_15_bps_hits * BPS_DENOMINATOR // count if count else None
+        ),
         "median_nearest_quantity_gap": _ratio_dict(median(gaps)) if gaps else None,
     }
 
@@ -493,14 +564,28 @@ def _score_prediction(prediction: int | None, actual: int) -> dict[str, Any]:
         "abs_diff_wei": str(abs_diff),
         "exact": prediction is not None and abs_diff == 0,
         "within_1_wei": abs_diff <= 1,
+        "within_1_bps": (
+            prediction is not None and abs_diff * BPS_DENOMINATOR <= actual * WITHIN_1_BPS_NUMERATOR
+        ),
+        "within_15_bps": (
+            prediction is not None
+            and abs_diff * BPS_DENOMINATOR <= actual * WITHIN_15_BPS_NUMERATOR
+        ),
         "relative_gap": _ratio_dict(gap),
     }
+
+
+def _rate_lift(candidate_rate: int | None, baseline_rate: int | None) -> int | None:
+    if candidate_rate is None or baseline_rate is None:
+        return None
+    return candidate_rate - baseline_rate
 
 
 def evaluate_minipool_oracle_rows(
     rows: Sequence[Mapping[str, Any]],
     *,
     static_sizes_wei: Sequence[int] | None = None,
+    haircut_bps_candidates: Sequence[int] = (),
 ) -> dict[str, Any]:
     """Evaluate chronological burn rows against parent-block minipool predictions and ladders.
 
@@ -514,6 +599,7 @@ def evaluate_minipool_oracle_rows(
     if not isinstance(rows, Sequence) or isinstance(rows, str | bytes | bytearray):
         raise ValueError("rows must be a sequence of chronological burn mappings")
 
+    validated_haircuts = validate_haircut_bps_candidates(haircut_bps_candidates)
     global_static: tuple[int, ...] | None = (
         _validate_static_sizes(static_sizes_wei, "static_sizes_wei")
         if static_sizes_wei is not None
@@ -532,6 +618,8 @@ def evaluate_minipool_oracle_rows(
 
     diffs: dict[str, list[int]] = {model: [] for model in all_models}
     gaps: dict[str, list[Fraction]] = {model: [] for model in all_models}
+    within_1_bps_flags: dict[str, list[bool]] = {model: [] for model in all_models}
+    within_15_bps_flags: dict[str, list[bool]] = {model: [] for model in all_models}
 
     comparisons: list[dict[str, Any]] = []
     seen_txs: set[str] = set()
@@ -649,6 +737,7 @@ def evaluate_minipool_oracle_rows(
             ),
             "prediction_sha256": None,
             "candidate_sizes_wei": [],
+            **({"haircut_candidates_wei": []} if validated_haircuts else {}),
             "floor": None,
             "upper": None,
             "deposits_only_floor": None,
@@ -665,12 +754,17 @@ def evaluate_minipool_oracle_rows(
             entry[ladder_name] = scored
             diffs[ladder_name].append(abs(nearest - amount))
             gaps[ladder_name].append(Fraction(abs(nearest - amount), amount))
+            within_1_bps_flags[ladder_name].append(bool(scored["within_1_bps"]))
+            within_15_bps_flags[ladder_name].append(bool(scored["within_15_bps"]))
 
         if row_static is not None:
             nearest_static = min(row_static, key=lambda q: abs(q - amount))
-            entry["static"] = _score_prediction(nearest_static, amount)
+            scored_static = _score_prediction(nearest_static, amount)
+            entry["static"] = scored_static
             diffs["static"].append(abs(nearest_static - amount))
             gaps["static"].append(Fraction(abs(nearest_static - amount), amount))
+            within_1_bps_flags["static"].append(bool(scored_static["within_1_bps"]))
+            within_15_bps_flags["static"].append(bool(scored_static["within_15_bps"]))
         else:
             entry["static"] = None
 
@@ -687,10 +781,13 @@ def evaluate_minipool_oracle_rows(
                 parent_collateral_wei=col_val,
                 parent_exchange_rate_wad=rate_val,
                 minipool_user_shares_wei=shares_val,
+                haircut_bps_candidates=validated_haircuts,
             )
             candidates: tuple[int, ...] = pred["candidate_sizes_wei"]
             entry["prediction_sha256"] = pred["prediction_sha256"]
             entry["candidate_sizes_wei"] = [str(c) for c in candidates]
+            if validated_haircuts:
+                entry["haircut_candidates_wei"] = [str(c) for c in pred["haircut_candidates_wei"]]
 
             nearest_candidate: int | None = (
                 min(candidates, key=lambda c: abs(c - amount)) if candidates else None
@@ -711,27 +808,40 @@ def evaluate_minipool_oracle_rows(
                 abs_diff = abs(effective - amount)
                 diffs[model_name].append(abs_diff)
                 gaps[model_name].append(Fraction(abs_diff, amount))
+                within_1_bps_flags[model_name].append(bool(scored_model["within_1_bps"]))
+                within_15_bps_flags[model_name].append(bool(scored_model["within_15_bps"]))
 
         comparisons.append(entry)
 
     summaries = {
-        model: _summarize_model_observations(diffs[model], gaps[model])
+        model: _summarize_model_observations(
+            diffs[model],
+            gaps[model],
+            within_1_bps_flags[model],
+            within_15_bps_flags[model],
+        )
         for model in (*oracle_models, *static_models)
     }
     static_summary = (
-        _summarize_model_observations(diffs["static"], gaps["static"]) if has_any_static else None
+        _summarize_model_observations(
+            diffs["static"],
+            gaps["static"],
+            within_1_bps_flags["static"],
+            within_15_bps_flags["static"],
+        )
+        if has_any_static
+        else None
     )
 
-    any_rate = summaries["any_candidate"]["exact_hit_rate_bps"]
-    std_rate = summaries["standard_19"]["exact_hit_rate_bps"]
-    nat_rate = summaries["natural_32"]["exact_hit_rate_bps"]
-    lift_std = (any_rate - std_rate) if (any_rate is not None and std_rate is not None) else None
-    lift_nat = (any_rate - nat_rate) if (any_rate is not None and nat_rate is not None) else None
+    any_summary = summaries["any_candidate"]
+    std_summary = summaries["standard_19"]
+    nat_summary = summaries["natural_32"]
 
     return {
         "scope": "parent_block_minipool_withdrawal_burn_quantity_oracle",
         "quantity_gap_unit": "absolute_reth_wei_distance_divided_by_tx_reth_burned_wei",
         "parent_basis": "first_burn_transaction_per_child_block_only",
+        **({"haircut_bps_candidates": list(validated_haircuts)} if validated_haircuts else {}),
         "transactions": len(comparisons),
         "compared_parent_transactions": summaries["floor"]["observations"],
         "missing_parent_transactions": missing_parent_count,
@@ -742,17 +852,43 @@ def evaluate_minipool_oracle_rows(
             "oracle_floor_exact_hits": summaries["floor"]["exact_hits"],
             "oracle_upper_exact_hits": summaries["upper"]["exact_hits"],
             "oracle_deposits_only_floor_exact_hits": summaries["deposits_only_floor"]["exact_hits"],
-            "oracle_any_candidate_exact_hits": summaries["any_candidate"]["exact_hits"],
-            "oracle_any_candidate_within_1_wei_hits": summaries["any_candidate"][
-                "within_1_wei_hits"
-            ],
+            "oracle_any_candidate_exact_hits": any_summary["exact_hits"],
+            "oracle_any_candidate_within_1_wei_hits": any_summary["within_1_wei_hits"],
+            "oracle_any_candidate_within_1_bps_hits": any_summary["within_1_bps_hits"],
+            "oracle_any_candidate_within_1_bps_rate_bps": any_summary["within_1_bps_rate_bps"],
+            "oracle_any_candidate_within_15_bps_hits": any_summary["within_15_bps_hits"],
+            "oracle_any_candidate_within_15_bps_rate_bps": any_summary["within_15_bps_rate_bps"],
             "parent_collateral_only_floor_exact_hits": summaries["parent_collateral_only_floor"][
                 "exact_hits"
             ],
-            "standard_19_exact_hits": summaries["standard_19"]["exact_hits"],
-            "natural_32_exact_hits": summaries["natural_32"]["exact_hits"],
-            "exact_hit_lift_vs_standard_19_bps": lift_std,
-            "exact_hit_lift_vs_natural_32_bps": lift_nat,
+            "standard_19_exact_hits": std_summary["exact_hits"],
+            "standard_19_within_1_bps_hits": std_summary["within_1_bps_hits"],
+            "standard_19_within_1_bps_rate_bps": std_summary["within_1_bps_rate_bps"],
+            "standard_19_within_15_bps_hits": std_summary["within_15_bps_hits"],
+            "standard_19_within_15_bps_rate_bps": std_summary["within_15_bps_rate_bps"],
+            "natural_32_exact_hits": nat_summary["exact_hits"],
+            "natural_32_within_1_bps_hits": nat_summary["within_1_bps_hits"],
+            "natural_32_within_1_bps_rate_bps": nat_summary["within_1_bps_rate_bps"],
+            "natural_32_within_15_bps_hits": nat_summary["within_15_bps_hits"],
+            "natural_32_within_15_bps_rate_bps": nat_summary["within_15_bps_rate_bps"],
+            "exact_hit_lift_vs_standard_19_bps": _rate_lift(
+                any_summary["exact_hit_rate_bps"], std_summary["exact_hit_rate_bps"]
+            ),
+            "exact_hit_lift_vs_natural_32_bps": _rate_lift(
+                any_summary["exact_hit_rate_bps"], nat_summary["exact_hit_rate_bps"]
+            ),
+            "within_1_bps_lift_vs_standard_19_bps": _rate_lift(
+                any_summary["within_1_bps_rate_bps"], std_summary["within_1_bps_rate_bps"]
+            ),
+            "within_1_bps_lift_vs_natural_32_bps": _rate_lift(
+                any_summary["within_1_bps_rate_bps"], nat_summary["within_1_bps_rate_bps"]
+            ),
+            "within_15_bps_lift_vs_standard_19_bps": _rate_lift(
+                any_summary["within_15_bps_rate_bps"], std_summary["within_15_bps_rate_bps"]
+            ),
+            "within_15_bps_lift_vs_natural_32_bps": _rate_lift(
+                any_summary["within_15_bps_rate_bps"], nat_summary["within_15_bps_rate_bps"]
+            ),
         },
         "comparisons": comparisons,
         "counts_toward_direct_5bps_gate": False,
@@ -763,6 +899,7 @@ def evaluate_minipool_oracle_rows(
 
 
 __all__ = [
+    "BPS_DENOMINATOR",
     "CALCULATE_USER_SHARE_SELECTOR",
     "GET_MINIPOOL_EXISTS_SELECTOR",
     "GWEI",
@@ -770,14 +907,18 @@ __all__ = [
     "KNOWN_ROCKET_POOL_USER_SHARE_RATIOS",
     "LEB8_5PCT_FEE_USER_SHARE_RATIO",
     "LEB8_14PCT_FEE_USER_SHARE_RATIO",
+    "MAX_HAIRCUT_BPS",
     "MAX_WITHDRAWALS_PER_BLOCK",
     "MINIPOOL_ORACLE_SCHEMA",
+    "MIN_HAIRCUT_BPS",
     "MULTICALL3_ADDRESS",
     "ROCKET_MINIPOOL_MANAGER",
     "ROCKET_STORAGE",
     "UINT64_MAX",
     "UINT256_MAX",
     "WAD",
+    "WITHIN_1_BPS_NUMERATOR",
+    "WITHIN_15_BPS_NUMERATOR",
     "build_minipool_multicall_specs",
     "decode_minipool_multicall_results",
     "encode_calculate_user_share_calldata",
@@ -785,5 +926,7 @@ __all__ = [
     "evaluate_minipool_oracle_rows",
     "extract_block_withdrawals_wei",
     "minipool_multicall_subcalls",
+    "parse_haircut_bps_candidates",
     "predict_parent_block_burn_quantities",
+    "validate_haircut_bps_candidates",
 ]
