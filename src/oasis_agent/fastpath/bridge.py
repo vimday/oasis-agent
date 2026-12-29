@@ -322,6 +322,217 @@ _WSTETH_TWO_HOP_COMPACT_KEYS: Final[frozenset[str]] = frozenset(
         *_WSTETH_TWO_HOP_ISOLATION_KEYS,
     }
 )
+_RETH_ARBITER_SCHEMA: Final[str] = "oasis.rust-reth-arbiter-eval.v1"
+_RETH_ARBITER_COMPACT_SCHEMA: Final[str] = "oasis.rust-reth-arbiter-eval.compact.v1"
+_RETH_ARBITER_DECISION_SCHEMA: Final[str] = "oasis.reth-burn-route-arbiter.v1"
+_RETH_ARBITER_BOOL_KEYS: Final[frozenset[str]] = frozenset(
+    {"run_bidirectional_audit", "mark_submitted"}
+)
+_RETH_ARBITER_ISOLATION_KEYS: Final[tuple[str, ...]] = (
+    "execution_eligible",
+    "release_permitted",
+    "promotion_evaluated",
+    "counts_toward_direct_5bps_gate",
+)
+_RETH_ARBITER_ROUTE_FAMILIES: Final[frozenset[str]] = frozenset(
+    {"direct_single", "direct_split", "wsteth_two_hop", "light_inventory"}
+)
+_RETH_ARBITER_PATH_TIERS: Final[frozenset[str]] = frozenset({"fast", "slow"})
+_RETH_ARBITER_DOMINANCES: Final[frozenset[str]] = frozenset(
+    {"always_a", "always_b", "crossover", "identical"}
+)
+_RETH_ARBITER_ADMISSION_ACTIONS: Final[frozenset[str]] = frozenset(
+    {"admitted", "replaced", "rejected"}
+)
+_RETH_ARBITER_REPLAY_OPS: Final[frozenset[str]] = frozenset(
+    {"try_admit", "lock_submitted", "release"}
+)
+_RETH_ARBITER_RATIONAL_KEYS: Final[frozenset[str]] = frozenset({"numerator", "denominator"})
+_RETH_ARBITER_CANDIDATE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "route_id",
+        "route_family",
+        "path_tier",
+        "venue",
+        "pool_ids",
+        "reth_burn_wei",
+        "eth_in_wei",
+        "gas_used",
+        "bribe_wei",
+        "extra_cost_wei",
+        "opportunity_cost_wei",
+        "win_prob_bps",
+        "revert_prob_bps",
+        "revert_gas_used",
+        "effective_revert_gas_used",
+        "requires_inventory_reth_wei",
+    }
+)
+_RETH_ARBITER_EVALUATED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "route_id",
+        "route_family",
+        "path_tier",
+        "venue",
+        "pool_ids",
+        "candidate",
+        "eth_redeemed_wei",
+        "gross_spread_wei",
+        "gas_cost_wei",
+        "net_before_bribe_wei",
+        "net_after_bribe_wei",
+        "raw_max_bid_capacity_wei",
+        "policy_max_bribe_wei",
+        "max_bid_capacity_wei",
+        "bribe_within_policy_cap",
+        "effective_revert_gas_used",
+        "revert_gas_cost_wei",
+        "ev_exact",
+        "ev_floor_wei",
+        "inventory_ok",
+        "eligible",
+        "rejection_reason",
+    }
+)
+_RETH_ARBITER_CROSSOVER_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "crossover_base_fee_wei",
+        "crossover_exact_wei",
+        "lower_gas_route_id",
+        "higher_gas_route_id",
+        "dominance",
+        "delta_gas",
+        "delta_non_gas_cost_wei",
+    }
+)
+_RETH_ARBITER_PAIR_CROSSOVER_KEYS: Final[frozenset[str]] = frozenset(
+    {"route_id_a", "route_id_b", "crossover"}
+)
+_RETH_ARBITER_DECISION_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "block_number",
+        "block_hash",
+        "collateral_epoch_id",
+        "reth_burn_wei",
+        "exchange_rate_wad",
+        "base_fee_wei",
+        "inventory_reth_wei",
+        "min_net_profit_wei",
+        "max_bribe_share_bps",
+        "eth_redeemed_wei",
+        "has_eligible_route",
+        "selected_route_id",
+        "selected_route_family",
+        "selected",
+        "ranked_eligible",
+        "rejected",
+        "runner_up_crossover",
+        "decision_sha256",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
+_RETH_ARBITER_RESERVATION_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "block_number",
+        "collateral_epoch_id",
+        "route_id",
+        "route_family",
+        "path_tier",
+        "pool_ids",
+        "ev_exact",
+        "ev_floor_wei",
+        "decision_sha256",
+        "submitted_locked",
+    }
+)
+_RETH_ARBITER_ADMISSION_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "admitted",
+        "action",
+        "reason",
+        "block_number",
+        "collateral_epoch_id",
+        "route_id",
+        "replaced_route_id",
+        "incumbent_route_id",
+        "conflicting_pool_ids",
+        "submitted_locked",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
+_RETH_ARBITER_SUMMARY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "admitted_count",
+        "replaced_count",
+        "locked_count",
+        "released_count",
+        "active_reservations",
+        "active_pool_locks",
+        "rejected_counts",
+        "self_bid_collisions_prevented",
+        "self_bid_collisions_admitted",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
+_RETH_ARBITER_BIDIR_SCENARIO_KEYS: Final[frozenset[str]] = frozenset(
+    {"applicable", "first_admission", "challenger_admission", "summary"}
+)
+_RETH_ARBITER_BIDIR_AUDIT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "min_replacement_gain_wei",
+        "fast_route_id",
+        "slow_route_id",
+        "fast_first_unlocked",
+        "slow_first_unlocked",
+        "fast_first_locked",
+        "slow_first_locked",
+        "all_locked_self_bids_blocked",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
+_RETH_ARBITER_REPLAY_STEP_KEYS: Final[frozenset[str]] = frozenset(
+    {"op", "admission", "reservation"}
+)
+_RETH_ARBITER_REPLAY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "steps",
+        "active_reservations",
+        "summary",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
+_RETH_ARBITER_AUDIT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "bidirectional",
+        "events_replay",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
+_RETH_ARBITER_ROOT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "decision",
+        "stress_decisions",
+        "family_crossovers",
+        "pair_crossovers",
+        "anti_self_bid_audit",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
+_RETH_ARBITER_COMPACT_ROOT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "meta",
+        "candidates",
+        "decision",
+        "stress_decisions",
+        "family_crossovers",
+        "pair_crossovers",
+        "anti_self_bid_audit",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
 _EMPTY_BOOL_KEYS: Final[frozenset[str]] = frozenset()
 _COMPACT_JSON_ENCODER: Final[json.JSONEncoder] = json.JSONEncoder(
     separators=(",", ":"), allow_nan=False
@@ -2616,6 +2827,1291 @@ def _decode_wsteth_two_hop_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sanitize_reth_arbiter_value(
+    value: object, path: str, *, key_name: str | None = None
+) -> object:
+    """Validate strict non-float rETH arbiter inputs and stringify >u64/<i64 ints."""
+    return _sanitize_strict(value, path, _RETH_ARBITER_BOOL_KEYS, key_name=key_name)
+
+
+def _require_arbiter_exact_keys(
+    raw: Mapping[str, Any], expected: frozenset[str], prefix: str
+) -> None:
+    if len(raw) != len(expected) or not expected.issuperset(raw):
+        keys = frozenset(raw.keys())
+        extra = sorted(keys - expected)
+        missing = sorted(expected - keys)
+        raise FastpathCallError(
+            f"reth_arbiter FFI response {prefix} key mismatch: missing={missing!r} extra={extra!r}"
+        )
+
+
+def _require_arbiter_isolation_flags(raw: Mapping[str, Any], prefix: str) -> None:
+    if (
+        raw.get("execution_eligible") is False
+        and raw.get("release_permitted") is False
+        and raw.get("promotion_evaluated") is False
+        and raw.get("counts_toward_direct_5bps_gate") is False
+    ):
+        return
+    for flag in _RETH_ARBITER_ISOLATION_KEYS:
+        if raw.get(flag) is not False:
+            raise FastpathCallError(
+                f"reth_arbiter FFI response {prefix} violated fail-closed {flag}"
+            )
+
+
+def _require_arbiter_str(raw: Mapping[str, Any], key: str, prefix: str) -> str:
+    val = raw.get(key)
+    if type(val) is not str or not val:
+        raise FastpathCallError(
+            f"reth_arbiter FFI response {prefix}.{key} must be a non-empty string"
+        )
+    return val
+
+
+def _require_arbiter_opt_str(raw: Mapping[str, Any], key: str, prefix: str) -> str | None:
+    val = raw.get(key)
+    if val is None:
+        return None
+    if type(val) is not str or not val:
+        raise FastpathCallError(
+            f"reth_arbiter FFI response {prefix}.{key} must be a non-empty string or null"
+        )
+    return val
+
+
+def _require_arbiter_int(raw: Mapping[str, Any], key: str, prefix: str, *, low: int = 0) -> int:
+    val = raw.get(key)
+    if type(val) is not int or val < low:
+        raise FastpathCallError(
+            f"reth_arbiter FFI response {prefix}.{key} must be a strict int >= {low}"
+        )
+    return val
+
+
+def _require_arbiter_bool(raw: Mapping[str, Any], key: str, prefix: str) -> bool:
+    val = raw.get(key)
+    if type(val) is not bool:
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix}.{key} must be a strict bool")
+    return val
+
+
+def _decode_arbiter_rational(raw: object, prefix: str) -> dict[str, int]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix} must be a JSON object")
+    _require_arbiter_exact_keys(raw, _RETH_ARBITER_RATIONAL_KEYS, prefix)
+    num = _parse_canonical_dec_str(raw.get("numerator"), f"{prefix}.numerator")
+    den = _parse_canonical_dec_str(
+        raw.get("denominator"), f"{prefix}.denominator", non_negative=True
+    )
+    if den <= 0:
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix}.denominator must be > 0")
+    return {"numerator": num, "denominator": den}
+
+
+def _decode_arbiter_candidate(raw: object, prefix: str) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix} must be a JSON object")
+    _require_arbiter_exact_keys(raw, _RETH_ARBITER_CANDIDATE_KEYS, prefix)
+    family = _require_arbiter_str(raw, "route_family", prefix)
+    if family not in _RETH_ARBITER_ROUTE_FAMILIES:
+        raise FastpathCallError(
+            f"reth_arbiter FFI response {prefix}.route_family invalid: {family!r}"
+        )
+    tier = _require_arbiter_str(raw, "path_tier", prefix)
+    if tier not in _RETH_ARBITER_PATH_TIERS:
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix}.path_tier invalid: {tier!r}")
+    return {
+        "route_id": _require_arbiter_str(raw, "route_id", prefix),
+        "route_family": family,
+        "path_tier": tier,
+        "venue": _require_arbiter_str(raw, "venue", prefix),
+        "pool_ids": _parse_str_list(raw.get("pool_ids"), f"{prefix}.pool_ids"),
+        "reth_burn_wei": _parse_canonical_dec_str(
+            raw.get("reth_burn_wei"), f"{prefix}.reth_burn_wei", non_negative=True
+        ),
+        "eth_in_wei": _parse_canonical_dec_str(
+            raw.get("eth_in_wei"), f"{prefix}.eth_in_wei", non_negative=True
+        ),
+        "gas_used": _require_arbiter_int(raw, "gas_used", prefix, low=1),
+        "bribe_wei": _parse_canonical_dec_str(
+            raw.get("bribe_wei"), f"{prefix}.bribe_wei", non_negative=True
+        ),
+        "extra_cost_wei": _parse_canonical_dec_str(
+            raw.get("extra_cost_wei"), f"{prefix}.extra_cost_wei", non_negative=True
+        ),
+        "opportunity_cost_wei": _parse_canonical_dec_str(
+            raw.get("opportunity_cost_wei"), f"{prefix}.opportunity_cost_wei", non_negative=True
+        ),
+        "win_prob_bps": _require_arbiter_int(raw, "win_prob_bps", prefix),
+        "revert_prob_bps": _require_arbiter_int(raw, "revert_prob_bps", prefix),
+        "revert_gas_used": _require_arbiter_int(raw, "revert_gas_used", prefix),
+        "effective_revert_gas_used": _require_arbiter_int(raw, "effective_revert_gas_used", prefix),
+        "requires_inventory_reth_wei": _parse_canonical_dec_str(
+            raw.get("requires_inventory_reth_wei"),
+            f"{prefix}.requires_inventory_reth_wei",
+            non_negative=True,
+        ),
+    }
+
+
+def _decode_arbiter_evaluated(raw: object, prefix: str) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix} must be a JSON object")
+    _require_arbiter_exact_keys(raw, _RETH_ARBITER_EVALUATED_KEYS, prefix)
+    family = _require_arbiter_str(raw, "route_family", prefix)
+    if family not in _RETH_ARBITER_ROUTE_FAMILIES:
+        raise FastpathCallError(
+            f"reth_arbiter FFI response {prefix}.route_family invalid: {family!r}"
+        )
+    tier = _require_arbiter_str(raw, "path_tier", prefix)
+    if tier not in _RETH_ARBITER_PATH_TIERS:
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix}.path_tier invalid: {tier!r}")
+    return {
+        "route_id": _require_arbiter_str(raw, "route_id", prefix),
+        "route_family": family,
+        "path_tier": tier,
+        "venue": _require_arbiter_str(raw, "venue", prefix),
+        "pool_ids": _parse_str_list(raw.get("pool_ids"), f"{prefix}.pool_ids"),
+        "candidate": _decode_arbiter_candidate(raw.get("candidate"), f"{prefix}.candidate"),
+        "eth_redeemed_wei": _parse_canonical_dec_str(
+            raw.get("eth_redeemed_wei"), f"{prefix}.eth_redeemed_wei", non_negative=True
+        ),
+        "gross_spread_wei": _parse_canonical_dec_str(
+            raw.get("gross_spread_wei"), f"{prefix}.gross_spread_wei"
+        ),
+        "gas_cost_wei": _parse_canonical_dec_str(
+            raw.get("gas_cost_wei"), f"{prefix}.gas_cost_wei", non_negative=True
+        ),
+        "net_before_bribe_wei": _parse_canonical_dec_str(
+            raw.get("net_before_bribe_wei"), f"{prefix}.net_before_bribe_wei"
+        ),
+        "net_after_bribe_wei": _parse_canonical_dec_str(
+            raw.get("net_after_bribe_wei"), f"{prefix}.net_after_bribe_wei"
+        ),
+        "raw_max_bid_capacity_wei": _parse_canonical_dec_str(
+            raw.get("raw_max_bid_capacity_wei"),
+            f"{prefix}.raw_max_bid_capacity_wei",
+            non_negative=True,
+        ),
+        "policy_max_bribe_wei": _parse_canonical_dec_str(
+            raw.get("policy_max_bribe_wei"), f"{prefix}.policy_max_bribe_wei", non_negative=True
+        ),
+        "max_bid_capacity_wei": _parse_canonical_dec_str(
+            raw.get("max_bid_capacity_wei"), f"{prefix}.max_bid_capacity_wei", non_negative=True
+        ),
+        "bribe_within_policy_cap": _require_arbiter_bool(raw, "bribe_within_policy_cap", prefix),
+        "effective_revert_gas_used": _require_arbiter_int(raw, "effective_revert_gas_used", prefix),
+        "revert_gas_cost_wei": _parse_canonical_dec_str(
+            raw.get("revert_gas_cost_wei"), f"{prefix}.revert_gas_cost_wei", non_negative=True
+        ),
+        "ev_exact": _decode_arbiter_rational(raw.get("ev_exact"), f"{prefix}.ev_exact"),
+        "ev_floor_wei": _parse_canonical_dec_str(raw.get("ev_floor_wei"), f"{prefix}.ev_floor_wei"),
+        "inventory_ok": _require_arbiter_bool(raw, "inventory_ok", prefix),
+        "eligible": _require_arbiter_bool(raw, "eligible", prefix),
+        "rejection_reason": _require_arbiter_opt_str(raw, "rejection_reason", prefix),
+    }
+
+
+def _decode_arbiter_crossover(raw: object, prefix: str) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix} must be a JSON object")
+    _require_arbiter_exact_keys(raw, _RETH_ARBITER_CROSSOVER_KEYS, prefix)
+    dom = _require_arbiter_str(raw, "dominance", prefix)
+    if dom not in _RETH_ARBITER_DOMINANCES:
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix}.dominance invalid: {dom!r}")
+    raw_c_wei = raw.get("crossover_base_fee_wei")
+    raw_c_exact = raw.get("crossover_exact_wei")
+    return {
+        "crossover_base_fee_wei": (
+            None
+            if raw_c_wei is None
+            else _parse_canonical_dec_str(
+                raw_c_wei, f"{prefix}.crossover_base_fee_wei", non_negative=True
+            )
+        ),
+        "crossover_exact_wei": (
+            None
+            if raw_c_exact is None
+            else _decode_arbiter_rational(raw_c_exact, f"{prefix}.crossover_exact_wei")
+        ),
+        "lower_gas_route_id": _require_arbiter_str(raw, "lower_gas_route_id", prefix),
+        "higher_gas_route_id": _require_arbiter_str(raw, "higher_gas_route_id", prefix),
+        "dominance": dom,
+        "delta_gas": _parse_canonical_dec_str(raw.get("delta_gas"), f"{prefix}.delta_gas"),
+        "delta_non_gas_cost_wei": _parse_canonical_dec_str(
+            raw.get("delta_non_gas_cost_wei"), f"{prefix}.delta_non_gas_cost_wei"
+        ),
+    }
+
+
+def _decode_arbiter_decision(raw: object, prefix: str) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix} must be a JSON object")
+    _require_arbiter_exact_keys(raw, _RETH_ARBITER_DECISION_KEYS, prefix)
+    _require_arbiter_isolation_flags(raw, prefix)
+    if raw.get("schema") != _RETH_ARBITER_DECISION_SCHEMA:
+        raise FastpathCallError(
+            f"reth_arbiter FFI response {prefix}.schema must be "
+            f"{_RETH_ARBITER_DECISION_SCHEMA!r}, got {raw.get('schema')!r}"
+        )
+    sel_fam = _require_arbiter_opt_str(raw, "selected_route_family", prefix)
+    if sel_fam is not None and sel_fam not in _RETH_ARBITER_ROUTE_FAMILIES:
+        raise FastpathCallError(
+            f"reth_arbiter FFI response {prefix}.selected_route_family invalid: {sel_fam!r}"
+        )
+    raw_ranked = raw.get("ranked_eligible")
+    if type(raw_ranked) is not list:
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix}.ranked_eligible must be list")
+    raw_rejected = raw.get("rejected")
+    if type(raw_rejected) is not list:
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix}.rejected must be list")
+    ranked = [
+        _decode_arbiter_evaluated(item, f"{prefix}.ranked_eligible[{idx}]")
+        for idx, item in enumerate(raw_ranked)
+    ]
+    rejected = [
+        _decode_arbiter_evaluated(item, f"{prefix}.rejected[{idx}]")
+        for idx, item in enumerate(raw_rejected)
+    ]
+    raw_sel = raw.get("selected")
+    selected = None if raw_sel is None else _decode_arbiter_evaluated(raw_sel, f"{prefix}.selected")
+    raw_xover = raw.get("runner_up_crossover")
+    xover = (
+        None
+        if raw_xover is None
+        else _decode_arbiter_crossover(raw_xover, f"{prefix}.runner_up_crossover")
+    )
+    return {
+        "schema": _RETH_ARBITER_DECISION_SCHEMA,
+        "block_number": _require_arbiter_int(raw, "block_number", prefix),
+        "block_hash": _require_arbiter_str(raw, "block_hash", prefix),
+        "collateral_epoch_id": _require_arbiter_str(raw, "collateral_epoch_id", prefix),
+        "reth_burn_wei": _parse_canonical_dec_str(
+            raw.get("reth_burn_wei"), f"{prefix}.reth_burn_wei", non_negative=True
+        ),
+        "exchange_rate_wad": _parse_canonical_dec_str(
+            raw.get("exchange_rate_wad"), f"{prefix}.exchange_rate_wad", non_negative=True
+        ),
+        "base_fee_wei": _parse_canonical_dec_str(
+            raw.get("base_fee_wei"), f"{prefix}.base_fee_wei", non_negative=True
+        ),
+        "inventory_reth_wei": _parse_canonical_dec_str(
+            raw.get("inventory_reth_wei"), f"{prefix}.inventory_reth_wei", non_negative=True
+        ),
+        "min_net_profit_wei": _parse_canonical_dec_str(
+            raw.get("min_net_profit_wei"), f"{prefix}.min_net_profit_wei", non_negative=True
+        ),
+        "max_bribe_share_bps": _require_arbiter_int(raw, "max_bribe_share_bps", prefix),
+        "eth_redeemed_wei": _parse_canonical_dec_str(
+            raw.get("eth_redeemed_wei"), f"{prefix}.eth_redeemed_wei", non_negative=True
+        ),
+        "has_eligible_route": _require_arbiter_bool(raw, "has_eligible_route", prefix),
+        "selected_route_id": _require_arbiter_opt_str(raw, "selected_route_id", prefix),
+        "selected_route_family": sel_fam,
+        "selected": selected,
+        "ranked_eligible": ranked,
+        "rejected": rejected,
+        "runner_up_crossover": xover,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+        "decision_sha256": _require_arbiter_str(raw, "decision_sha256", prefix),
+    }
+
+
+def _decode_arbiter_reservation(raw: object, prefix: str) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix} must be a JSON object")
+    _require_arbiter_exact_keys(raw, _RETH_ARBITER_RESERVATION_KEYS, prefix)
+    family = _require_arbiter_str(raw, "route_family", prefix)
+    if family not in _RETH_ARBITER_ROUTE_FAMILIES:
+        raise FastpathCallError(
+            f"reth_arbiter FFI response {prefix}.route_family invalid: {family!r}"
+        )
+    tier = _require_arbiter_str(raw, "path_tier", prefix)
+    if tier not in _RETH_ARBITER_PATH_TIERS:
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix}.path_tier invalid: {tier!r}")
+    return {
+        "block_number": _require_arbiter_int(raw, "block_number", prefix),
+        "collateral_epoch_id": _require_arbiter_str(raw, "collateral_epoch_id", prefix),
+        "route_id": _require_arbiter_str(raw, "route_id", prefix),
+        "route_family": family,
+        "path_tier": tier,
+        "pool_ids": _parse_str_list(raw.get("pool_ids"), f"{prefix}.pool_ids"),
+        "ev_exact": _decode_arbiter_rational(raw.get("ev_exact"), f"{prefix}.ev_exact"),
+        "ev_floor_wei": _parse_canonical_dec_str(raw.get("ev_floor_wei"), f"{prefix}.ev_floor_wei"),
+        "decision_sha256": _require_arbiter_str(raw, "decision_sha256", prefix),
+        "submitted_locked": _require_arbiter_bool(raw, "submitted_locked", prefix),
+    }
+
+
+def _decode_arbiter_admission(raw: object, prefix: str) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix} must be a JSON object")
+    _require_arbiter_exact_keys(raw, _RETH_ARBITER_ADMISSION_KEYS, prefix)
+    _require_arbiter_isolation_flags(raw, prefix)
+    action = _require_arbiter_str(raw, "action", prefix)
+    if action not in _RETH_ARBITER_ADMISSION_ACTIONS:
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix}.action invalid: {action!r}")
+    return {
+        "admitted": _require_arbiter_bool(raw, "admitted", prefix),
+        "action": action,
+        "reason": _require_arbiter_opt_str(raw, "reason", prefix),
+        "block_number": _require_arbiter_int(raw, "block_number", prefix),
+        "collateral_epoch_id": _require_arbiter_str(raw, "collateral_epoch_id", prefix),
+        "route_id": _require_arbiter_opt_str(raw, "route_id", prefix),
+        "replaced_route_id": _require_arbiter_opt_str(raw, "replaced_route_id", prefix),
+        "incumbent_route_id": _require_arbiter_opt_str(raw, "incumbent_route_id", prefix),
+        "conflicting_pool_ids": _parse_str_list(
+            raw.get("conflicting_pool_ids"), f"{prefix}.conflicting_pool_ids"
+        ),
+        "submitted_locked": _require_arbiter_bool(raw, "submitted_locked", prefix),
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _decode_arbiter_summary(raw: object, prefix: str) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix} must be a JSON object")
+    _require_arbiter_exact_keys(raw, _RETH_ARBITER_SUMMARY_KEYS, prefix)
+    _require_arbiter_isolation_flags(raw, prefix)
+    raw_rej = raw.get("rejected_counts")
+    if type(raw_rej) is not dict and not isinstance(raw_rej, Mapping):
+        raise FastpathCallError(
+            f"reth_arbiter FFI response {prefix}.rejected_counts must be a JSON object"
+        )
+    rej_counts: dict[str, int] = {}
+    for k, v in raw_rej.items():
+        if type(k) is not str or not k:
+            raise FastpathCallError(
+                f"reth_arbiter FFI response {prefix}.rejected_counts keys must be non-empty strs"
+            )
+        if type(v) is not int or v < 0:
+            raise FastpathCallError(
+                f"reth_arbiter FFI response {prefix}.rejected_counts[{k!r}] must be uint"
+            )
+        rej_counts[k] = v
+    admitted_collisions = _require_arbiter_int(raw, "self_bid_collisions_admitted", prefix)
+    if admitted_collisions != 0:
+        raise FastpathCallError(
+            f"reth_arbiter FFI response {prefix}.self_bid_collisions_admitted must be 0"
+        )
+    return {
+        "admitted_count": _require_arbiter_int(raw, "admitted_count", prefix),
+        "replaced_count": _require_arbiter_int(raw, "replaced_count", prefix),
+        "locked_count": _require_arbiter_int(raw, "locked_count", prefix),
+        "released_count": _require_arbiter_int(raw, "released_count", prefix),
+        "active_reservations": _require_arbiter_int(raw, "active_reservations", prefix),
+        "active_pool_locks": _require_arbiter_int(raw, "active_pool_locks", prefix),
+        "rejected_counts": rej_counts,
+        "self_bid_collisions_prevented": _require_arbiter_int(
+            raw, "self_bid_collisions_prevented", prefix
+        ),
+        "self_bid_collisions_admitted": 0,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _decode_arbiter_bidir_scenario(raw: object, prefix: str) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix} must be a JSON object")
+    _require_arbiter_exact_keys(raw, _RETH_ARBITER_BIDIR_SCENARIO_KEYS, prefix)
+    raw_first = raw.get("first_admission")
+    raw_chall = raw.get("challenger_admission")
+    return {
+        "applicable": _require_arbiter_bool(raw, "applicable", prefix),
+        "first_admission": (
+            None
+            if raw_first is None
+            else _decode_arbiter_admission(raw_first, f"{prefix}.first_admission")
+        ),
+        "challenger_admission": (
+            None
+            if raw_chall is None
+            else _decode_arbiter_admission(raw_chall, f"{prefix}.challenger_admission")
+        ),
+        "summary": _decode_arbiter_summary(raw.get("summary"), f"{prefix}.summary"),
+    }
+
+
+def _decode_arbiter_audit(raw: object, prefix: str) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"reth_arbiter FFI response {prefix} must be a JSON object")
+    _require_arbiter_exact_keys(raw, _RETH_ARBITER_AUDIT_KEYS, prefix)
+    _require_arbiter_isolation_flags(raw, prefix)
+
+    raw_bidir = raw.get("bidirectional")
+    bidirectional: dict[str, Any] | None
+    if raw_bidir is None:
+        bidirectional = None
+    else:
+        bp = f"{prefix}.bidirectional"
+        if type(raw_bidir) is not dict and not isinstance(raw_bidir, Mapping):
+            raise FastpathCallError(f"reth_arbiter FFI response {bp} must be a JSON object")
+        _require_arbiter_exact_keys(raw_bidir, _RETH_ARBITER_BIDIR_AUDIT_KEYS, bp)
+        _require_arbiter_isolation_flags(raw_bidir, bp)
+        bidirectional = {
+            "min_replacement_gain_wei": _parse_canonical_dec_str(
+                raw_bidir.get("min_replacement_gain_wei"),
+                f"{bp}.min_replacement_gain_wei",
+                non_negative=True,
+            ),
+            "fast_route_id": _require_arbiter_opt_str(raw_bidir, "fast_route_id", bp),
+            "slow_route_id": _require_arbiter_opt_str(raw_bidir, "slow_route_id", bp),
+            "fast_first_unlocked": _decode_arbiter_bidir_scenario(
+                raw_bidir.get("fast_first_unlocked"), f"{bp}.fast_first_unlocked"
+            ),
+            "slow_first_unlocked": _decode_arbiter_bidir_scenario(
+                raw_bidir.get("slow_first_unlocked"), f"{bp}.slow_first_unlocked"
+            ),
+            "fast_first_locked": _decode_arbiter_bidir_scenario(
+                raw_bidir.get("fast_first_locked"), f"{bp}.fast_first_locked"
+            ),
+            "slow_first_locked": _decode_arbiter_bidir_scenario(
+                raw_bidir.get("slow_first_locked"), f"{bp}.slow_first_locked"
+            ),
+            "all_locked_self_bids_blocked": _require_arbiter_bool(
+                raw_bidir, "all_locked_self_bids_blocked", bp
+            ),
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+            "counts_toward_direct_5bps_gate": False,
+        }
+
+    raw_replay = raw.get("events_replay")
+    events_replay: dict[str, Any] | None
+    if raw_replay is None:
+        events_replay = None
+    else:
+        rp = f"{prefix}.events_replay"
+        if type(raw_replay) is not dict and not isinstance(raw_replay, Mapping):
+            raise FastpathCallError(f"reth_arbiter FFI response {rp} must be a JSON object")
+        _require_arbiter_exact_keys(raw_replay, _RETH_ARBITER_REPLAY_KEYS, rp)
+        _require_arbiter_isolation_flags(raw_replay, rp)
+        raw_steps = raw_replay.get("steps")
+        if type(raw_steps) is not list:
+            raise FastpathCallError(f"reth_arbiter FFI response {rp}.steps must be list")
+        steps: list[dict[str, Any]] = []
+        for idx, step in enumerate(raw_steps):
+            sp = f"{rp}.steps[{idx}]"
+            if type(step) is not dict and not isinstance(step, Mapping):
+                raise FastpathCallError(f"reth_arbiter FFI response {sp} must be a JSON object")
+            _require_arbiter_exact_keys(step, _RETH_ARBITER_REPLAY_STEP_KEYS, sp)
+            op = _require_arbiter_str(step, "op", sp)
+            if op not in _RETH_ARBITER_REPLAY_OPS:
+                raise FastpathCallError(f"reth_arbiter FFI response {sp}.op invalid: {op!r}")
+            raw_adm = step.get("admission")
+            raw_res = step.get("reservation")
+            steps.append(
+                {
+                    "op": op,
+                    "admission": (
+                        None
+                        if raw_adm is None
+                        else _decode_arbiter_admission(raw_adm, f"{sp}.admission")
+                    ),
+                    "reservation": (
+                        None
+                        if raw_res is None
+                        else _decode_arbiter_reservation(raw_res, f"{sp}.reservation")
+                    ),
+                }
+            )
+        raw_active = raw_replay.get("active_reservations")
+        if type(raw_active) is not list:
+            raise FastpathCallError(
+                f"reth_arbiter FFI response {rp}.active_reservations must be list"
+            )
+        events_replay = {
+            "steps": steps,
+            "active_reservations": [
+                _decode_arbiter_reservation(item, f"{rp}.active_reservations[{idx}]")
+                for idx, item in enumerate(raw_active)
+            ],
+            "summary": _decode_arbiter_summary(raw_replay.get("summary"), f"{rp}.summary"),
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+            "counts_toward_direct_5bps_gate": False,
+        }
+
+    return {
+        "bidirectional": bidirectional,
+        "events_replay": events_replay,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _decode_reth_arbiter_result(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate an `oasis_arbitrate_reth_burn_json` result payload."""
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError("reth_arbiter FFI response must be a JSON object")
+    _require_arbiter_exact_keys(raw, _RETH_ARBITER_ROOT_KEYS, "root")
+    _require_arbiter_isolation_flags(raw, "root")
+    if raw.get("schema") != _RETH_ARBITER_SCHEMA:
+        raise FastpathCallError(
+            f"reth_arbiter FFI response schema must be {_RETH_ARBITER_SCHEMA!r}, "
+            f"got {raw.get('schema')!r}"
+        )
+
+    raw_stress = raw.get("stress_decisions")
+    if type(raw_stress) is not list:
+        raise FastpathCallError("reth_arbiter FFI response stress_decisions must be a list")
+
+    raw_fam_x = raw.get("family_crossovers")
+    if type(raw_fam_x) is not dict and not isinstance(raw_fam_x, Mapping):
+        raise FastpathCallError("reth_arbiter FFI response family_crossovers must be a JSON object")
+    family_crossovers: dict[str, dict[str, Any]] = {}
+    for pair_key, xval in raw_fam_x.items():
+        if type(pair_key) is not str or not pair_key:
+            raise FastpathCallError(
+                "reth_arbiter FFI response family_crossovers keys must be non-empty strings"
+            )
+        family_crossovers[pair_key] = _decode_arbiter_crossover(
+            xval, f"family_crossovers[{pair_key}]"
+        )
+
+    raw_pair_x = raw.get("pair_crossovers")
+    if type(raw_pair_x) is not list:
+        raise FastpathCallError("reth_arbiter FFI response pair_crossovers must be a list")
+    pair_crossovers: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw_pair_x):
+        pp = f"pair_crossovers[{idx}]"
+        if type(entry) is not dict and not isinstance(entry, Mapping):
+            raise FastpathCallError(f"reth_arbiter FFI response {pp} must be a JSON object")
+        _require_arbiter_exact_keys(entry, _RETH_ARBITER_PAIR_CROSSOVER_KEYS, pp)
+        pair_crossovers.append(
+            {
+                "route_id_a": _require_arbiter_str(entry, "route_id_a", pp),
+                "route_id_b": _require_arbiter_str(entry, "route_id_b", pp),
+                "crossover": _decode_arbiter_crossover(entry.get("crossover"), f"{pp}.crossover"),
+            }
+        )
+
+    raw_audit = raw.get("anti_self_bid_audit")
+    return {
+        "schema": _RETH_ARBITER_SCHEMA,
+        "decision": _decode_arbiter_decision(raw.get("decision"), "decision"),
+        "stress_decisions": [
+            _decode_arbiter_decision(item, f"stress_decisions[{idx}]")
+            for idx, item in enumerate(raw_stress)
+        ],
+        "family_crossovers": family_crossovers,
+        "pair_crossovers": pair_crossovers,
+        "anti_self_bid_audit": (
+            None if raw_audit is None else _decode_arbiter_audit(raw_audit, "anti_self_bid_audit")
+        ),
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _decode_reth_arbiter_result_inplace(root: dict[str, Any]) -> dict[str, Any] | None:
+    """Fast zero-allocation fail-closed in-place validator for freshly parsed arbiter FFI JSON.
+
+    Enforces exact key counts + every required key, strict `False` isolation flags, exact enums,
+    and canonical base-10 integer strings. Returns `None` on any anomaly so the caller falls back
+    to `_decode_reth_arbiter_result` on clean bytes for full path-attributed diagnostics.
+    """
+    _type = type
+    _int = int
+    _len = len
+    _str = str
+    _dict = dict
+    _list = list
+    _bool = bool
+    families = _RETH_ARBITER_ROUTE_FAMILIES
+    tiers = _RETH_ARBITER_PATH_TIERS
+    dominances = _RETH_ARBITER_DOMINANCES
+
+    u_cache: dict[str, int] = {"0": 0, "1": 1}
+    s_cache: dict[str, int] = {"0": 0, "1": 1}
+    u_get = u_cache.get
+    s_get = s_cache.get
+
+    def _pu(val: object) -> int | None:
+        if type(val) is not str:
+            return None
+        cached = u_get(val)
+        if cached is not None:
+            return cached
+        if not val.isascii() or not val.isdigit() or (_len(val) > 1 and val[0] == "0"):
+            return None
+        parsed = _int(val, 10)
+        u_cache[val] = parsed
+        return parsed
+
+    def _ps(val: object) -> int | None:
+        if type(val) is not str or not val:
+            return None
+        cached = s_get(val)
+        if cached is not None:
+            return cached
+        if val[0] == "-":
+            digits = val[1:]
+            if not digits or digits[0] == "0" or not digits.isascii() or not digits.isdigit():
+                return None
+        elif (_len(val) > 1 and val[0] == "0") or not val.isascii() or not val.isdigit():
+            return None
+        parsed = _int(val, 10)
+        s_cache[val] = parsed
+        return parsed
+
+    def _rat(r: Any) -> bool:
+        if _type(r) is not _dict or _len(r) != 2:
+            return False
+        n = _ps(r["numerator"])
+        d = _pu(r["denominator"])
+        if n is None or d is None or d <= 0:
+            return False
+        r["numerator"] = n
+        r["denominator"] = d
+        return True
+
+    def _xover(x: Any) -> bool:
+        if _type(x) is not _dict or _len(x) != 7:
+            return False
+        dom = x["dominance"]
+        lo = x["lower_gas_route_id"]
+        hi = x["higher_gas_route_id"]
+        if (
+            _type(dom) is not _str
+            or dom not in dominances
+            or _type(lo) is not _str
+            or not lo
+            or _type(hi) is not _str
+            or not hi
+        ):
+            return False
+        cw = x["crossover_base_fee_wei"]
+        if cw is not None:
+            n = _pu(cw)
+            if n is None:
+                return False
+            x["crossover_base_fee_wei"] = n
+        ce = x["crossover_exact_wei"]
+        if ce is not None and not _rat(ce):
+            return False
+        dg = _ps(x["delta_gas"])
+        dc = _ps(x["delta_non_gas_cost_wei"])
+        if dg is None or dc is None:
+            return False
+        x["delta_gas"] = dg
+        x["delta_non_gas_cost_wei"] = dc
+        return True
+
+    def _cand(c: Any) -> bool:
+        if _type(c) is not _dict or _len(c) != 16:
+            return False
+        rid = c["route_id"]
+        fam = c["route_family"]
+        tier = c["path_tier"]
+        ven = c["venue"]
+        pids = c["pool_ids"]
+        if (
+            _type(rid) is not _str
+            or not rid
+            or _type(fam) is not _str
+            or fam not in families
+            or _type(tier) is not _str
+            or tier not in tiers
+            or _type(ven) is not _str
+            or not ven
+            or _type(pids) is not _list
+        ):
+            return False
+        for p in pids:
+            if _type(p) is not _str:
+                return False
+        g = c["gas_used"]
+        wp = c["win_prob_bps"]
+        rp = c["revert_prob_bps"]
+        rg = c["revert_gas_used"]
+        erg = c["effective_revert_gas_used"]
+        if (
+            _type(g) is not _int
+            or g < 1
+            or _type(wp) is not _int
+            or wp < 0
+            or _type(rp) is not _int
+            or rp < 0
+            or _type(rg) is not _int
+            or rg < 0
+            or _type(erg) is not _int
+            or erg < 0
+        ):
+            return False
+        for k in (
+            "reth_burn_wei",
+            "eth_in_wei",
+            "bribe_wei",
+            "extra_cost_wei",
+            "opportunity_cost_wei",
+            "requires_inventory_reth_wei",
+        ):
+            n = _pu(c[k])
+            if n is None:
+                return False
+            c[k] = n
+        return True
+
+    def _eval(e: Any) -> bool:
+        if _type(e) is not _dict or _len(e) != 22:
+            return False
+        rid = e["route_id"]
+        fam = e["route_family"]
+        tier = e["path_tier"]
+        ven = e["venue"]
+        pids = e["pool_ids"]
+        rej = e["rejection_reason"]
+        if (
+            _type(rid) is not _str
+            or not rid
+            or _type(fam) is not _str
+            or fam not in families
+            or _type(tier) is not _str
+            or tier not in tiers
+            or _type(ven) is not _str
+            or not ven
+            or _type(pids) is not _list
+            or (rej is not None and (_type(rej) is not _str or not rej))
+            or _type(e["bribe_within_policy_cap"]) is not _bool
+            or _type(e["inventory_ok"]) is not _bool
+            or _type(e["eligible"]) is not _bool
+            or _type(e["effective_revert_gas_used"]) is not _int
+            or e["effective_revert_gas_used"] < 0
+        ):
+            return False
+        for p in pids:
+            if _type(p) is not _str:
+                return False
+        if not _cand(e["candidate"]) or not _rat(e["ev_exact"]):
+            return False
+        for k in (
+            "eth_redeemed_wei",
+            "gas_cost_wei",
+            "raw_max_bid_capacity_wei",
+            "policy_max_bribe_wei",
+            "max_bid_capacity_wei",
+            "revert_gas_cost_wei",
+        ):
+            n = _pu(e[k])
+            if n is None:
+                return False
+            e[k] = n
+        for k in (
+            "gross_spread_wei",
+            "net_before_bribe_wei",
+            "net_after_bribe_wei",
+            "ev_floor_wei",
+        ):
+            n = _ps(e[k])
+            if n is None:
+                return False
+            e[k] = n
+        return True
+
+    def _dec(d: Any) -> bool:
+        if (
+            _type(d) is not _dict
+            or _len(d) != 23
+            or d["schema"] != _RETH_ARBITER_DECISION_SCHEMA
+            or d["execution_eligible"] is not False
+            or d["release_permitted"] is not False
+            or d["promotion_evaluated"] is not False
+            or d["counts_toward_direct_5bps_gate"] is not False
+        ):
+            return False
+        bn = d["block_number"]
+        bh = d["block_hash"]
+        ep = d["collateral_epoch_id"]
+        mb = d["max_bribe_share_bps"]
+        sh = d["decision_sha256"]
+        if (
+            _type(bn) is not _int
+            or bn < 0
+            or _type(bh) is not _str
+            or not bh
+            or _type(ep) is not _str
+            or not ep
+            or _type(mb) is not _int
+            or mb < 0
+            or _type(sh) is not _str
+            or not sh
+            or _type(d["has_eligible_route"]) is not _bool
+        ):
+            return False
+        srid = d["selected_route_id"]
+        sfam = d["selected_route_family"]
+        if (srid is not None and (_type(srid) is not _str or not srid)) or (
+            sfam is not None and (_type(sfam) is not _str or sfam not in families)
+        ):
+            return False
+        for k in (
+            "reth_burn_wei",
+            "exchange_rate_wad",
+            "base_fee_wei",
+            "inventory_reth_wei",
+            "min_net_profit_wei",
+            "eth_redeemed_wei",
+        ):
+            n = _pu(d[k])
+            if n is None:
+                return False
+            d[k] = n
+        ranked = d["ranked_eligible"]
+        rejected = d["rejected"]
+        if _type(ranked) is not _list or _type(rejected) is not _list:
+            return False
+        raw_sel = d["selected"]
+        sel_matches_first = raw_sel is not None and bool(ranked) and raw_sel == ranked[0]
+        for item in ranked:
+            if not _eval(item):
+                return False
+        for item in rejected:
+            if not _eval(item):
+                return False
+        if raw_sel is not None:
+            if sel_matches_first:
+                d["selected"] = ranked[0]
+            elif not _eval(raw_sel):
+                return False
+        rx = d["runner_up_crossover"]
+        return not (rx is not None and not _xover(rx))
+
+    try:
+        if (
+            _type(root) is not _dict
+            or _len(root) != 10
+            or root["schema"] != _RETH_ARBITER_SCHEMA
+            or root["execution_eligible"] is not False
+            or root["release_permitted"] is not False
+            or root["promotion_evaluated"] is not False
+            or root["counts_toward_direct_5bps_gate"] is not False
+        ):
+            return None
+        if not _dec(root["decision"]):
+            return None
+        stress = root["stress_decisions"]
+        if _type(stress) is not _list:
+            return None
+        for sd in stress:
+            if not _dec(sd):
+                return None
+        fam_x = root["family_crossovers"]
+        if _type(fam_x) is not _dict:
+            return None
+        for pk, xv in fam_x.items():
+            if _type(pk) is not _str or not pk or not _xover(xv):
+                return None
+        pair_x = root["pair_crossovers"]
+        if _type(pair_x) is not _list:
+            return None
+        for entry in pair_x:
+            if _type(entry) is not _dict or _len(entry) != 3:
+                return None
+            ra = entry["route_id_a"]
+            rb = entry["route_id_b"]
+            if _type(ra) is not _str or not ra or _type(rb) is not _str or not rb:
+                return None
+            if not _xover(entry["crossover"]):
+                return None
+        audit = root["anti_self_bid_audit"]
+        if audit is not None:
+            root["anti_self_bid_audit"] = _decode_arbiter_audit(audit, "anti_self_bid_audit")
+        return root
+    except KeyError, TypeError, FastpathCallError:
+        return None
+
+
+def _decode_reth_arbiter_compact(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate a compact `oasis.rust-reth-arbiter-eval.compact.v1` payload.
+
+    Expands the positional compact wire format back into the exact public
+    `oasis.rust-reth-arbiter-eval.v1` dictionary shape while strictly enforcing
+    exact keys, fail-closed isolation flags, exact enums, strict int/bool/str types,
+    and canonical base-10 integer strings on every field.
+    """
+    _type = type
+    _int = int
+    _len = len
+    _str = str
+    _list = list
+    _bool = bool
+    _dict = dict
+    dominances = _RETH_ARBITER_DOMINANCES
+
+    if _type(raw) is not _dict and not isinstance(raw, Mapping):
+        raise FastpathCallError("reth_arbiter compact FFI response must be a JSON object")
+    if _len(raw) != 12 or not _RETH_ARBITER_COMPACT_ROOT_KEYS.issuperset(raw):
+        _require_arbiter_exact_keys(raw, _RETH_ARBITER_COMPACT_ROOT_KEYS, "root")
+    if (
+        raw["execution_eligible"] is not False
+        or raw["release_permitted"] is not False
+        or raw["promotion_evaluated"] is not False
+        or raw["counts_toward_direct_5bps_gate"] is not False
+    ):
+        _require_arbiter_isolation_flags(raw, "root")
+    if raw["schema"] != _RETH_ARBITER_COMPACT_SCHEMA:
+        raise FastpathCallError(
+            f"reth_arbiter compact FFI response schema must be "
+            f"{_RETH_ARBITER_COMPACT_SCHEMA!r}, got {raw['schema']!r}"
+        )
+
+    u_cache: dict[str, int] = {"0": 0, "1": 1}
+    s_cache: dict[str, int] = {"0": 0, "1": 1}
+    u_get = u_cache.get
+    s_get = s_cache.get
+    families = _RETH_ARBITER_ROUTE_FAMILIES
+    tiers = _RETH_ARBITER_PATH_TIERS
+
+    def _pu(val: object) -> int:
+        if type(val) is str:
+            cached = u_get(val)
+            if cached is not None:
+                return cached
+            if val.isascii() and val.isdigit() and (_len(val) == 1 or val[0] != "0"):
+                parsed = _int(val, 10)
+                u_cache[val] = parsed
+                return parsed
+        raise FastpathCallError(f"invalid unsigned integer string in compact response: {val!r}")
+
+    def _ps(val: object) -> int:
+        if type(val) is str and val:
+            cached = s_get(val)
+            if cached is not None:
+                return cached
+            if val[0] == "-":
+                digits = val[1:]
+                if digits and digits[0] != "0" and digits.isascii() and digits.isdigit():
+                    parsed = _int(val, 10)
+                    s_cache[val] = parsed
+                    return parsed
+            elif (_len(val) == 1 or val[0] != "0") and val.isascii() and val.isdigit():
+                parsed = _int(val, 10)
+                s_cache[val] = parsed
+                return parsed
+        raise FastpathCallError(f"invalid signed integer string in compact response: {val!r}")
+
+    meta = raw["meta"]
+    if _type(meta) is not _list or _len(meta) != 9:
+        raise FastpathCallError("reth_arbiter compact root.meta must be a 9-element list")
+    bn, bh, epoch_id, burn_s, rate_s, inv_s, minp_s, max_bps, red_s = meta
+    if (
+        _type(bn) is not _int
+        or bn < 0
+        or _type(bh) is not _str
+        or not bh
+        or _type(epoch_id) is not _str
+        or not epoch_id
+        or _type(max_bps) is not _int
+        or max_bps < 0
+    ):
+        raise FastpathCallError("reth_arbiter compact root.meta scalar check failed")
+    burn_wei = _pu(burn_s)
+    rate_wad = _pu(rate_s)
+    inv_wei = _pu(inv_s)
+    minp_wei = _pu(minp_s)
+    eth_red = _pu(red_s)
+
+    raw_cands = raw["candidates"]
+    if _type(raw_cands) is not _list:
+        raise FastpathCallError("reth_arbiter compact root.candidates must be a list")
+    cand_meta: list[tuple[str, str, str, str, list[str], dict[str, Any], int]] = []
+    for idx, c in enumerate(raw_cands):
+        if _type(c) is not _dict or _len(c) != 16:
+            decoded_c = _decode_arbiter_candidate(c, f"candidates[{idx}]")
+        else:
+            try:
+                rid = c["route_id"]
+                rfam = c["route_family"]
+                ptier = c["path_tier"]
+                ven = c["venue"]
+                pids = c["pool_ids"]
+                g = c["gas_used"]
+                wp = c["win_prob_bps"]
+                rp = c["revert_prob_bps"]
+                rg = c["revert_gas_used"]
+                erg = c["effective_revert_gas_used"]
+                if (
+                    _type(rid) is not _str
+                    or not rid
+                    or _type(rfam) is not _str
+                    or rfam not in families
+                    or _type(ptier) is not _str
+                    or ptier not in tiers
+                    or _type(ven) is not _str
+                    or not ven
+                    or _type(pids) is not _list
+                    or _type(g) is not _int
+                    or g < 1
+                    or _type(wp) is not _int
+                    or wp < 0
+                    or _type(rp) is not _int
+                    or rp < 0
+                    or _type(rg) is not _int
+                    or rg < 0
+                    or _type(erg) is not _int
+                    or erg < 0
+                ):
+                    decoded_c = _decode_arbiter_candidate(c, f"candidates[{idx}]")
+                else:
+                    for p in pids:
+                        if _type(p) is not _str:
+                            _decode_arbiter_candidate(c, f"candidates[{idx}]")
+                    decoded_c = {
+                        "route_id": rid,
+                        "route_family": rfam,
+                        "path_tier": ptier,
+                        "venue": ven,
+                        "pool_ids": pids,
+                        "reth_burn_wei": _pu(c["reth_burn_wei"]),
+                        "eth_in_wei": _pu(c["eth_in_wei"]),
+                        "gas_used": g,
+                        "bribe_wei": _pu(c["bribe_wei"]),
+                        "extra_cost_wei": _pu(c["extra_cost_wei"]),
+                        "opportunity_cost_wei": _pu(c["opportunity_cost_wei"]),
+                        "win_prob_bps": wp,
+                        "revert_prob_bps": rp,
+                        "revert_gas_used": rg,
+                        "effective_revert_gas_used": erg,
+                        "requires_inventory_reth_wei": _pu(c["requires_inventory_reth_wei"]),
+                    }
+            except KeyError:
+                decoded_c = _decode_arbiter_candidate(c, f"candidates[{idx}]")
+        cand_meta.append(
+            (
+                decoded_c["route_id"],
+                decoded_c["route_family"],
+                decoded_c["path_tier"],
+                decoded_c["venue"],
+                decoded_c["pool_ids"],
+                decoded_c,
+                decoded_c["effective_revert_gas_used"],
+            )
+        )
+    n_cands = _len(cand_meta)
+
+    def _xover(row: Any) -> dict[str, Any]:
+        if _type(row) is not _list or _len(row) != 8:
+            raise FastpathCallError("reth_arbiter compact crossover must be an 8-element list")
+        cw_s, en_s, ed_s, lo, hi, dom, dg_s, dc_s = row
+        if (
+            _type(lo) is not _str
+            or not lo
+            or _type(hi) is not _str
+            or not hi
+            or _type(dom) is not _str
+            or dom not in dominances
+        ):
+            raise FastpathCallError("reth_arbiter compact crossover route/dominance invalid")
+        cw = None if cw_s is None else (u_get(cw_s) if _type(cw_s) is _str else None)
+        if cw_s is not None and cw is None:
+            cw = _pu(cw_s)
+        if en_s is None and ed_s is None:
+            ce: dict[str, int] | None = None
+        elif en_s is not None and ed_s is not None:
+            den_v = _pu(ed_s)
+            if den_v <= 0:
+                raise FastpathCallError("reth_arbiter compact crossover denominator must be > 0")
+            ce = {"numerator": _ps(en_s), "denominator": den_v}
+        else:
+            raise FastpathCallError("reth_arbiter compact crossover_exact_wei half-null")
+        return {
+            "crossover_base_fee_wei": cw,
+            "crossover_exact_wei": ce,
+            "lower_gas_route_id": lo,
+            "higher_gas_route_id": hi,
+            "dominance": dom,
+            "delta_gas": _ps(dg_s),
+            "delta_non_gas_cost_wei": _ps(dc_s),
+        }
+
+    def _eval_row(row: Any) -> dict[str, Any]:
+        if _type(row) is not _list or _len(row) != 15:
+            raise FastpathCallError("reth_arbiter compact eval row must be a 15-element list")
+        (
+            c_idx,
+            gs_s,
+            gc_s,
+            nbb_s,
+            nab_s,
+            rmb_s,
+            pmb_s,
+            bcap,
+            rgc_s,
+            evn_s,
+            evd_s,
+            evf_s,
+            inv_ok,
+            elig,
+            rej,
+        ) = row
+        if (
+            _type(c_idx) is not _int
+            or c_idx < 0
+            or c_idx >= n_cands
+            or _type(bcap) is not _bool
+            or _type(inv_ok) is not _bool
+            or _type(elig) is not _bool
+            or (rej is not None and (_type(rej) is not _str or not rej))
+        ):
+            raise FastpathCallError("reth_arbiter compact eval row field check failed")
+        rid, rfam, ptier, ven, pids, cand, eff_rgas = cand_meta[c_idx]
+        ev_den = u_get(evd_s) if _type(evd_s) is _str else None
+        if ev_den is None:
+            ev_den = _pu(evd_s)
+        if ev_den <= 0:
+            raise FastpathCallError("reth_arbiter compact ev_exact.denominator must be > 0")
+        raw_bid = u_get(rmb_s) if _type(rmb_s) is _str else None
+        if raw_bid is None:
+            raw_bid = _pu(rmb_s)
+        gs_v = s_get(gs_s) if _type(gs_s) is _str else None
+        if gs_v is None:
+            gs_v = _ps(gs_s)
+        gc_v = u_get(gc_s) if _type(gc_s) is _str else None
+        if gc_v is None:
+            gc_v = _pu(gc_s)
+        nbb_v = s_get(nbb_s) if _type(nbb_s) is _str else None
+        if nbb_v is None:
+            nbb_v = _ps(nbb_s)
+        nab_v = s_get(nab_s) if _type(nab_s) is _str else None
+        if nab_v is None:
+            nab_v = _ps(nab_s)
+        pmb_v = u_get(pmb_s) if _type(pmb_s) is _str else None
+        if pmb_v is None:
+            pmb_v = _pu(pmb_s)
+        rgc_v = u_get(rgc_s) if _type(rgc_s) is _str else None
+        if rgc_v is None:
+            rgc_v = _pu(rgc_s)
+        evn_v = s_get(evn_s) if _type(evn_s) is _str else None
+        if evn_v is None:
+            evn_v = _ps(evn_s)
+        evf_v = s_get(evf_s) if _type(evf_s) is _str else None
+        if evf_v is None:
+            evf_v = _ps(evf_s)
+        return {
+            "route_id": rid,
+            "route_family": rfam,
+            "path_tier": ptier,
+            "venue": ven,
+            "pool_ids": pids,
+            "candidate": cand,
+            "eth_redeemed_wei": eth_red,
+            "gross_spread_wei": gs_v,
+            "gas_cost_wei": gc_v,
+            "net_before_bribe_wei": nbb_v,
+            "net_after_bribe_wei": nab_v,
+            "raw_max_bid_capacity_wei": raw_bid,
+            "policy_max_bribe_wei": pmb_v,
+            "max_bid_capacity_wei": raw_bid,
+            "bribe_within_policy_cap": bcap,
+            "effective_revert_gas_used": eff_rgas,
+            "revert_gas_cost_wei": rgc_v,
+            "ev_exact": {"numerator": evn_v, "denominator": ev_den},
+            "ev_floor_wei": evf_v,
+            "inventory_ok": inv_ok,
+            "eligible": elig,
+            "rejection_reason": rej,
+        }
+
+    def _dec_row(row: Any) -> dict[str, Any]:
+        if _type(row) is not _list or _len(row) != 5:
+            raise FastpathCallError("reth_arbiter compact decision must be a 5-element list")
+        bf_s, r_elig, r_rej, r_xover, d_sha = row
+        if (
+            _type(r_elig) is not _list
+            or _type(r_rej) is not _list
+            or _type(d_sha) is not _str
+            or not d_sha
+        ):
+            raise FastpathCallError("reth_arbiter compact decision structure invalid")
+        ranked = [_eval_row(item) for item in r_elig]
+        rejected = [_eval_row(item) for item in r_rej]
+        selected = ranked[0] if ranked else None
+        return {
+            "schema": _RETH_ARBITER_DECISION_SCHEMA,
+            "block_number": bn,
+            "block_hash": bh,
+            "collateral_epoch_id": epoch_id,
+            "reth_burn_wei": burn_wei,
+            "exchange_rate_wad": rate_wad,
+            "base_fee_wei": _pu(bf_s),
+            "inventory_reth_wei": inv_wei,
+            "min_net_profit_wei": minp_wei,
+            "max_bribe_share_bps": max_bps,
+            "eth_redeemed_wei": eth_red,
+            "has_eligible_route": selected is not None,
+            "selected_route_id": None if selected is None else selected["route_id"],
+            "selected_route_family": None if selected is None else selected["route_family"],
+            "selected": selected,
+            "ranked_eligible": ranked,
+            "rejected": rejected,
+            "runner_up_crossover": None if r_xover is None else _xover(r_xover),
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+            "counts_toward_direct_5bps_gate": False,
+            "decision_sha256": d_sha,
+        }
+
+    raw_stress = raw["stress_decisions"]
+    if _type(raw_stress) is not _list:
+        raise FastpathCallError("reth_arbiter compact stress_decisions must be a list")
+
+    raw_fam_x = raw["family_crossovers"]
+    if _type(raw_fam_x) is not _dict:
+        raise FastpathCallError("reth_arbiter compact family_crossovers must be a JSON object")
+    fam_x: dict[str, dict[str, Any]] = {}
+    for pk, xv in raw_fam_x.items():
+        if _type(pk) is not _str or not pk:
+            raise FastpathCallError("reth_arbiter compact family_crossovers keys must be strs")
+        fam_x[pk] = _xover(xv)
+
+    raw_pair_x = raw["pair_crossovers"]
+    if _type(raw_pair_x) is not _list:
+        raise FastpathCallError("reth_arbiter compact pair_crossovers must be a list")
+    pair_x: list[dict[str, Any]] = []
+    for entry in raw_pair_x:
+        if _type(entry) is not _list or _len(entry) != 3:
+            raise FastpathCallError("reth_arbiter compact pair_crossovers entry invalid")
+        ra, rb, rx = entry
+        if _type(ra) is not _str or not ra or _type(rb) is not _str or not rb:
+            raise FastpathCallError("reth_arbiter compact pair_crossovers route ids invalid")
+        pair_x.append({"route_id_a": ra, "route_id_b": rb, "crossover": _xover(rx)})
+
+    raw_audit = raw["anti_self_bid_audit"]
+    return {
+        "schema": _RETH_ARBITER_SCHEMA,
+        "decision": _dec_row(raw["decision"]),
+        "stress_decisions": [_dec_row(sd) for sd in raw_stress],
+        "family_crossovers": fam_x,
+        "pair_crossovers": pair_x,
+        "anti_self_bid_audit": (
+            None if raw_audit is None else _decode_arbiter_audit(raw_audit, "anti_self_bid_audit")
+        ),
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 class FastpathBridge:
     """Thread-safe ctypes JSON FFI bridge to the Rust `oasis_core` shared library."""
 
@@ -2676,6 +4172,11 @@ class FastpathBridge:
             eval_wsteth_two_hop_fn.argtypes = [ctypes.c_char_p]
             eval_wsteth_two_hop_fn.restype = ctypes.c_void_p
 
+        arbitrate_reth_burn_fn = getattr(cdll, "oasis_arbitrate_reth_burn_json", None)
+        if arbitrate_reth_burn_fn is not None:
+            arbitrate_reth_burn_fn.argtypes = [ctypes.c_char_p]
+            arbitrate_reth_burn_fn.restype = ctypes.c_void_p
+
         self._cdll = cdll
         self._eval_fn = eval_fn
         self._free_fn = free_fn
@@ -2686,6 +4187,7 @@ class FastpathBridge:
         self._scan_tick_bitmaps_fn = scan_tick_bitmaps_fn
         self._eval_reth_block_fn = eval_reth_block_fn
         self._eval_wsteth_two_hop_fn = eval_wsteth_two_hop_fn
+        self._arbitrate_reth_burn_fn = arbitrate_reth_burn_fn
         self._v4_bitmap_steps_confirmed = False
         self._legacy_bitmap_steps_confirmed = False
 
@@ -3160,3 +4662,66 @@ class FastpathBridge:
         # Re-parse clean unmutated bytes so the reference decoder reports exact field diagnostics.
         clean_decoded: Any = pydantic_core.from_json(raw_bytes, allow_inf_nan=False)
         return _decode_wsteth_two_hop_result(clean_decoded["result"])
+
+    def arbitrate_reth_burn(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Evaluate unified rETH burn route arbitration, stress sweep, crossovers,
+        and optional bidirectional anti-self-bid audit in ONE C-ABI call via Rust."""
+        symbol = "oasis_arbitrate_reth_burn_json"
+        if self._arbitrate_reth_burn_fn is None:
+            raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
+        if type(request) is not dict and not isinstance(request, Mapping):
+            raise TypeError("request must be a mapping")
+        if "compact_wire" in request:
+            raise FastpathCallError("unknown field `compact_wire` in reth_arbiter request")
+
+        sanitized = _sanitize_reth_arbiter_value(request, "request")
+        if type(sanitized) is not dict:
+            raise TypeError("request must be a mapping")
+        wire_payload = dict(sanitized)
+        wire_payload["compact_wire"] = True
+        try:
+            encoded = pydantic_core.to_json(wire_payload)
+        except (TypeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid rETH arbiter FFI request payload: {exc}") from exc
+
+        if b"\x00" in encoded:
+            raise FastpathCallError(f"{symbol} request payload contains interior NUL byte")
+
+        ptr: int | None = self._arbitrate_reth_burn_fn(encoded)
+        if not ptr:
+            raise FastpathCallError(f"{symbol} returned null pointer")
+
+        try:
+            raw_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+        finally:
+            self._free_fn(ptr)
+
+        if raw_bytes is None:
+            raise FastpathCallError(f"{symbol} returned empty C string")
+
+        try:
+            decoded: object = pydantic_core.from_json(
+                raw_bytes, allow_inf_nan=False, cache_strings="all"
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid JSON from {symbol}: {exc}") from exc
+
+        if type(decoded) is not dict:
+            raise FastpathCallError(f"{symbol} response must be a JSON object")
+        if decoded.get("ok") is not True:
+            raise FastpathCallError(str(decoded.get("error", f"unknown {symbol} error")))
+
+        result = decoded.get("result")
+        if type(result) is not dict:
+            raise FastpathCallError(f"{symbol} response result must be a JSON object")
+
+        if result.get("schema") == _RETH_ARBITER_COMPACT_SCHEMA:
+            return _decode_reth_arbiter_compact(result)
+
+        validated = _decode_reth_arbiter_result_inplace(result)
+        if validated is not None:
+            return validated
+
+        # Re-parse clean unmutated bytes so the reference decoder reports exact field diagnostics.
+        clean_decoded: Any = pydantic_core.from_json(raw_bytes, allow_inf_nan=False)
+        return _decode_reth_arbiter_result(clean_decoded["result"])
