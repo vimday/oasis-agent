@@ -6,6 +6,7 @@ calls, zero RPC requests, zero private keys.
 
 import json
 import stat
+from collections.abc import Mapping
 from copy import deepcopy
 from fractions import Fraction
 from pathlib import Path
@@ -377,6 +378,7 @@ def _build_run(
     from_block: int,
     to_block: int,
     include_rpc: bool = True,
+    fee_overrides: Mapping[str, tuple[int | None, int | None]] | None = None,
 ) -> Path:
     run_dir.mkdir(parents=True, exist_ok=True)
     rpc_dir = run_dir / "rpc"
@@ -392,7 +394,11 @@ def _build_run(
         tx_hash = receipt["transactionHash"]
         tx_index = int(receipt["transactionIndex"], 16)
         eff_price = int(receipt["effectiveGasPrice"], 16)
-        base_fee = min(eff_price, 50_000_000)
+        if fee_overrides is not None and tx_hash in fee_overrides:
+            base_fee_opt, priority_fee_opt = fee_overrides[tx_hash]
+        else:
+            base_fee_opt = min(eff_price, 50_000_000)
+            priority_fee_opt = eff_price - base_fee_opt
         panel_logs = [
             {
                 "address": log["address"].lower(),
@@ -409,8 +415,8 @@ def _build_run(
                 "to": None if receipt["to"] is None else receipt["to"].lower(),
                 "gas_used": int(receipt["gasUsed"], 16),
                 "effective_gas_price_wei": str(eff_price),
-                "base_fee_wei": str(base_fee),
-                "priority_fee_wei": str(eff_price - base_fee),
+                "base_fee_wei": None if base_fee_opt is None else str(base_fee_opt),
+                "priority_fee_wei": None if priority_fee_opt is None else str(priority_fee_opt),
                 "logs": panel_logs,
             }
         )
@@ -430,7 +436,7 @@ def _build_run(
                         "burner": "0x" + log["topics"][1][26:].lower(),
                         "reth_wei": str(int.from_bytes(data[0:32], "big")),
                         "eth_wei": str(int.from_bytes(data[32:64], "big")),
-                        "base_fee_wei": str(base_fee),
+                        "base_fee_wei": None if base_fee_opt is None else str(base_fee_opt),
                     }
                 )
         if include_rpc:
@@ -1362,3 +1368,794 @@ def test_accepts_retained_fee_history_rpc_with_zero_float_output(tmp_path: Path)
     _assert_no_floats(report)
     assert cli.verify_campaign_attribution_report(report) is True
     assert report["summary"]["unique_receipts"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Wave 35: true base_fee_wei split, bidding channels, gas_used quantiles
+# ---------------------------------------------------------------------------
+
+
+def test_true_base_fee_vs_effective_gas_price_separation_and_bidding_channels(
+    tmp_path: Path,
+) -> None:
+    burner_a = _addr(0xB1)
+    burner_b = _addr(0xB2)
+
+    # r1 (inventory_only): high effective (1.8 gwei), LOW true base_fee (0.08 gwei) -> huge tip!
+    r1 = _inventory_receipt(
+        tx_n=301,
+        block=BLOCK_BASE,
+        burner=burner_a,
+        reth_wei=100_000_000_000_000_000,
+        eth_wei=116_000_000_000_000_000,
+        effective_gas_price_wei=1_800_000_000,  # gte_1_5_gwei
+        gas_used=110_000,
+    )
+    # r2 (inventory_only): zero priority fee (coinbase.transfer / builder tip proxy)
+    r2 = _inventory_receipt(
+        tx_n=302,
+        block=BLOCK_BASE + 1,
+        burner=burner_a,
+        reth_wei=150_000_000_000_000_000,
+        eth_wei=174_000_000_000_000_000,
+        effective_gas_price_wei=120_000_000,  # 0_1_to_0_3_gwei
+        gas_used=130_000,
+    )
+    # r3 (wsteth_two_hop): zero priority fee at 0.35 gwei true base_fee
+    r3 = _wsteth_two_hop_receipt(
+        tx_n=303,
+        block=BLOCK_BASE + 2,
+        burner=burner_b,
+        reth_wei=200_000_000_000_000_000,
+        eth_in_wei=230_000_000_000_000_000,
+        wsteth_wei=195_000_000_000_000_000,
+        eth_wei=234_000_000_000_000_000,
+        effective_gas_price_wei=350_000_000,  # 0_3_to_0_6_gwei
+        gas_used=250_000,
+    )
+    # r4 (wsteth_two_hop): zero priority fee at 0.70 gwei true base_fee
+    r4 = _wsteth_two_hop_receipt(
+        tx_n=304,
+        block=BLOCK_BASE + 3,
+        burner=burner_b,
+        reth_wei=250_000_000_000_000_000,
+        eth_in_wei=287_000_000_000_000_000,
+        wsteth_wei=244_000_000_000_000_000,
+        eth_wei=292_000_000_000_000_000,
+        effective_gas_price_wei=700_000_000,  # 0_6_to_1_5_gwei
+        gas_used=260_000,
+    )
+    # r5 (wsteth_two_hop): positive priority fee derived from base_fee ONLY (priority_fee=None!)
+    r5 = _wsteth_two_hop_receipt(
+        tx_n=305,
+        block=BLOCK_BASE + 4,
+        burner=burner_b,
+        reth_wei=300_000_000_000_000_000,
+        eth_in_wei=345_000_000_000_000_000,
+        wsteth_wei=293_000_000_000_000_000,
+        eth_wei=351_000_000_000_000_000,
+        effective_gas_price_wei=1_900_000_000,  # gte_1_5_gwei
+        gas_used=270_000,
+    )
+    # r6 (direct_eth_reth): even n=2 positive tips to verify lower-median (NOT average)
+    r6 = _direct_receipt(
+        tx_n=306,
+        block=BLOCK_BASE + 5,
+        burner=burner_a,
+        venue="ekubo",
+        pool_id=EKUBO_ETH_RETH_POOL_ID,
+        reth_wei=120_000_000_000_000_000,
+        eth_in_wei=138_000_000_000_000_000,
+        eth_wei=140_000_000_000_000_000,
+        effective_gas_price_wei=250_000_000,  # 0_1_to_0_3_gwei
+        gas_used=200_000,
+    )
+    r7 = _direct_receipt(
+        tx_n=307,
+        block=BLOCK_BASE + 6,
+        burner=burner_a,
+        venue="univ4",
+        pool_id=UNIV4_C1ACF514_POOL_ID,
+        reth_wei=180_000_000_000_000_000,
+        eth_in_wei=207_000_000_000_000_000,
+        eth_wei=210_000_000_000_000_000,
+        effective_gas_price_wei=2_000_000_000,  # gte_1_5_gwei
+        gas_used=220_000,
+    )
+
+    fee_overrides: dict[str, tuple[int | None, int | None]] = {
+        _tx(301): (80_000_000, 1_720_000_000),  # true: lt_0_1_gwei; eff: gte_1_5_gwei
+        _tx(302): (120_000_000, 0),  # true & eff: 0_1_to_0_3_gwei
+        _tx(303): (350_000_000, 0),  # true & eff: 0_3_to_0_6_gwei
+        _tx(304): (700_000_000, 0),  # true & eff: 0_6_to_1_5_gwei
+        _tx(305): (1_600_000_000, None),  # derived priority = 300_000_000; true: gte_1_5_gwei
+        _tx(306): (200_000_000, 50_000_000),  # true: 0_1_to_0_3_gwei; tip = 50M
+        _tx(307): (500_000_000, 1_500_000_000),  # true: 0_3_to_0_6_gwei; eff: gte_1_5_gwei
+    }
+
+    campaign_dir = tmp_path / "wave35_separation"
+    _build_run(
+        campaign_dir / "runs" / "0001-split",
+        [r1, r2, r3, r4, r5, r6, r7],
+        from_block=BLOCK_BASE,
+        to_block=BLOCK_BASE + 10,
+        include_rpc=True,
+        fee_overrides=fee_overrides,
+    )
+
+    report = cli.analyze_campaign_attribution(campaign_dir)
+    _assert_no_floats(report)
+    assert cli.verify_campaign_attribution_report(report) is True
+
+    summary = report["summary"]
+    assert summary["unknown_base_fee_count"] == 0
+    assert list(summary["true_base_fee_regime_matrix"]) == [
+        "lt_0_1_gwei",
+        "0_1_to_0_3_gwei",
+        "0_3_to_0_6_gwei",
+        "0_6_to_1_5_gwei",
+        "gte_1_5_gwei",
+    ]
+
+    # Effective gas price vs true base_fee_wei MUST diverge cleanly!
+    eff_counts = {k: v["total_receipts"] for k, v in summary["base_fee_regime_matrix"].items()}
+    true_counts = {
+        k: v["total_receipts"] for k, v in summary["true_base_fee_regime_matrix"].items()
+    }
+    assert eff_counts == {
+        "lt_0_1_gwei": 0,
+        "0_1_to_0_3_gwei": 2,
+        "0_3_to_0_6_gwei": 1,
+        "0_6_to_1_5_gwei": 1,
+        "gte_1_5_gwei": 3,
+    }
+    assert true_counts == {
+        "lt_0_1_gwei": 1,  # r1 (0.08 gwei true vs 1.8 gwei effective!)
+        "0_1_to_0_3_gwei": 2,  # r2, r6
+        "0_3_to_0_6_gwei": 2,  # r3, r7 (0.5 gwei true vs 2.0 gwei effective!)
+        "0_6_to_1_5_gwei": 1,  # r4
+        "gte_1_5_gwei": 1,  # r5 (1.6 gwei true)
+    }
+    assert (
+        sum(true_counts.values()) + summary["unknown_base_fee_count"] == summary["unique_receipts"]
+    )
+    assert summary["true_base_fee_regime_matrix"]["lt_0_1_gwei"]["total_reth_burned_wei"] == str(
+        100_000_000_000_000_000
+    )
+
+    # Bidding channel split & exact wei sums / lower-median integer priority fees.
+    bidding = summary["bidding_channel_matrix"]
+    assert list(bidding) == list(cli.ROUTE_CLASSES)
+
+    # inventory_only: r1 (tip=1_720_000_000, gas=110_000), r2 (tip=0, gas=130_000) -> lower median=0
+    assert bidding["inventory_only"] == {
+        "known_priority_fee_count": 2,
+        "unknown_priority_fee_count": 0,
+        "zero_priority_fee_count": 1,
+        "positive_priority_fee_count": 1,
+        "zero_priority_share_bps": 5000,
+        "priority_fee_paid_sum_wei": str(110_000 * 1_720_000_000),
+        "median_priority_fee_wei": 0,
+    }
+    # wsteth_two_hop: r3(0), r4(0), r5(derived 300_000_000, gas=270_000) -> 2/3 zero (6666 bps)
+    assert bidding["wsteth_two_hop"] == {
+        "known_priority_fee_count": 3,
+        "unknown_priority_fee_count": 0,
+        "zero_priority_fee_count": 2,
+        "positive_priority_fee_count": 1,
+        "zero_priority_share_bps": 6666,
+        "priority_fee_paid_sum_wei": str(270_000 * 300_000_000),
+        "median_priority_fee_wei": 0,
+    }
+    # direct_eth_reth: r6(tip=50M, gas=200k), r7(tip=1500M, gas=220k) -> lower median = 50_000_000!
+    assert bidding["direct_eth_reth"] == {
+        "known_priority_fee_count": 2,
+        "unknown_priority_fee_count": 0,
+        "zero_priority_fee_count": 0,
+        "positive_priority_fee_count": 2,
+        "zero_priority_share_bps": 0,
+        "priority_fee_paid_sum_wei": str(200_000 * 50_000_000 + 220_000 * 1_500_000_000),
+        "median_priority_fee_wei": 50_000_000,
+    }
+    # Empty route classes have zero counts, "0" paid sum, and None median.
+    for empty_rc in ("other_multi_venue", "unverified_conservation"):
+        assert bidding[empty_rc] == {
+            "known_priority_fee_count": 0,
+            "unknown_priority_fee_count": 0,
+            "zero_priority_fee_count": 0,
+            "positive_priority_fee_count": 0,
+            "zero_priority_share_bps": 0,
+            "priority_fee_paid_sum_wei": "0",
+            "median_priority_fee_wei": None,
+        }
+
+
+def test_gas_used_by_route_class_quantiles_and_empty_classes(tmp_path: Path) -> None:
+    burner = _addr(0xD1)
+    receipts: list[dict[str, Any]] = []
+
+    # 5 inventory_only receipts in unsorted order: [100k, 110k, 125k, 140k, 180k].
+    for idx, gas in enumerate((180_000, 100_000, 140_000, 110_000, 125_000)):
+        receipts.append(
+            _inventory_receipt(
+                tx_n=400 + idx,
+                block=BLOCK_BASE + idx,
+                burner=burner,
+                reth_wei=100_000_000_000_000_000,
+                eth_wei=116_000_000_000_000_000,
+                effective_gas_price_wei=150_000_000,
+                gas_used=gas,
+            )
+        )
+    # 4 wsteth_two_hop receipts: [240k, 250k, 265k, 310k].
+    for idx, gas in enumerate((310_000, 250_000, 240_000, 265_000)):
+        receipts.append(
+            _wsteth_two_hop_receipt(
+                tx_n=420 + idx,
+                block=BLOCK_BASE + 10 + idx,
+                burner=burner,
+                reth_wei=200_000_000_000_000_000,
+                eth_in_wei=230_000_000_000_000_000,
+                wsteth_wei=195_000_000_000_000_000,
+                eth_wei=234_000_000_000_000_000,
+                effective_gas_price_wei=200_000_000,
+                gas_used=gas,
+            )
+        )
+    # 1 direct_eth_reth receipt: [205k].
+    receipts.append(
+        _direct_receipt(
+            tx_n=440,
+            block=BLOCK_BASE + 20,
+            burner=burner,
+            venue="ekubo",
+            pool_id=EKUBO_ETH_RETH_POOL_ID,
+            reth_wei=150_000_000_000_000_000,
+            eth_in_wei=172_000_000_000_000_000,
+            eth_wei=175_000_000_000_000_000,
+            effective_gas_price_wei=180_000_000,
+            gas_used=205_000,
+        )
+    )
+    # Leave other_multi_venue and unverified_conservation empty (n == 0).
+
+    campaign_dir = tmp_path / "gas_quantiles"
+    _build_run(
+        campaign_dir / "runs" / "0001-gas",
+        receipts,
+        from_block=BLOCK_BASE,
+        to_block=BLOCK_BASE + 25,
+        include_rpc=True,
+    )
+    report = cli.analyze_campaign_attribution(campaign_dir)
+    _assert_no_floats(report)
+    assert cli.verify_campaign_attribution_report(report) is True
+
+    gas_stats = report["summary"]["gas_used_by_route_class"]
+    assert list(gas_stats) == list(cli.ROUTE_CLASSES)
+    assert gas_stats["inventory_only"] == {
+        "n": 5,
+        "min": 100_000,
+        "p25": 110_000,
+        "median": 125_000,
+        "p75": 140_000,
+        "max": 180_000,
+    }
+    assert gas_stats["wsteth_two_hop"] == {
+        "n": 4,
+        "min": 240_000,
+        "p25": 240_000,
+        "median": 250_000,
+        "p75": 265_000,
+        "max": 310_000,
+    }
+    assert gas_stats["direct_eth_reth"] == {
+        "n": 1,
+        "min": 205_000,
+        "p25": 205_000,
+        "median": 205_000,
+        "p75": 205_000,
+        "max": 205_000,
+    }
+    for empty_rc in ("other_multi_venue", "unverified_conservation"):
+        assert gas_stats[empty_rc] == {
+            "n": 0,
+            "min": None,
+            "p25": None,
+            "median": None,
+            "p75": None,
+            "max": None,
+        }
+
+
+def test_missing_base_fee_wei_counts_as_unknown_and_never_guesses(tmp_path: Path) -> None:
+    burner = _addr(0xE1)
+    r_known = _inventory_receipt(
+        tx_n=501,
+        block=BLOCK_BASE,
+        burner=burner,
+        reth_wei=100_000_000_000_000_000,
+        eth_wei=116_000_000_000_000_000,
+        effective_gas_price_wei=150_000_000,
+        gas_used=115_000,
+    )
+    r_both_none = _inventory_receipt(
+        tx_n=502,
+        block=BLOCK_BASE + 1,
+        burner=burner,
+        reth_wei=200_000_000_000_000_000,
+        eth_wei=232_000_000_000_000_000,
+        effective_gas_price_wei=400_000_000,
+        gas_used=120_000,
+    )
+    # base_fee_wei=None even when priority_fee_wei is populated: MUST treat both as None!
+    r_no_base_with_tip = _direct_receipt(
+        tx_n=503,
+        block=BLOCK_BASE + 2,
+        burner=burner,
+        venue="ekubo",
+        pool_id=EKUBO_ETH_RETH_POOL_ID,
+        reth_wei=300_000_000_000_000_000,
+        eth_in_wei=345_000_000_000_000_000,
+        eth_wei=350_000_000_000_000_000,
+        effective_gas_price_wei=900_000_000,
+        gas_used=210_000,
+    )
+
+    campaign_dir = tmp_path / "unknown_base_fee"
+    _build_run(
+        campaign_dir / "runs" / "0001-unknown",
+        [r_known, r_both_none, r_no_base_with_tip],
+        from_block=BLOCK_BASE,
+        to_block=BLOCK_BASE + 5,
+        include_rpc=True,
+        fee_overrides={
+            _tx(501): (150_000_000, 0),
+            _tx(502): (None, None),
+            _tx(503): (None, 50_000_000),
+        },
+    )
+
+    report = cli.analyze_campaign_attribution(campaign_dir)
+    _assert_no_floats(report)
+    assert cli.verify_campaign_attribution_report(report) is True
+
+    summary = report["summary"]
+    assert summary["unique_receipts"] == 3
+    assert summary["unknown_base_fee_count"] == 2
+    tbf_matrix = summary["true_base_fee_regime_matrix"]
+    assert sum(b["total_receipts"] for b in tbf_matrix.values()) == 1
+    assert tbf_matrix["0_1_to_0_3_gwei"]["total_receipts"] == 1
+    assert tbf_matrix["0_1_to_0_3_gwei"]["total_reth_burned_wei"] == str(100_000_000_000_000_000)
+    # Effective gas price matrix still retains all 3 receipts.
+    assert sum(b["total_receipts"] for b in summary["base_fee_regime_matrix"].values()) == 3
+
+    bidding = summary["bidding_channel_matrix"]
+    assert bidding["inventory_only"] == {
+        "known_priority_fee_count": 1,
+        "unknown_priority_fee_count": 1,
+        "zero_priority_fee_count": 1,
+        "positive_priority_fee_count": 0,
+        "zero_priority_share_bps": 10_000,
+        "priority_fee_paid_sum_wei": "0",
+        "median_priority_fee_wei": 0,
+    }
+    assert bidding["direct_eth_reth"] == {
+        "known_priority_fee_count": 0,
+        "unknown_priority_fee_count": 1,
+        "zero_priority_fee_count": 0,
+        "positive_priority_fee_count": 0,
+        "zero_priority_share_bps": 0,
+        "priority_fee_paid_sum_wei": "0",
+        "median_priority_fee_wei": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("case_name", "base_fee", "priority_fee"),
+    [
+        ("sum_below_effective", 100_000_000, 40_000_000),
+        ("sum_above_effective", 150_000_000, 100_000_000),
+        ("base_above_effective_no_priority", 250_000_000, None),
+        ("priority_above_effective_no_base", None, 250_000_000),
+    ],
+)
+def test_panel_receipt_fee_arithmetic_mismatch_fails_closed(
+    tmp_path: Path,
+    case_name: str,
+    base_fee: int | None,
+    priority_fee: int | None,
+) -> None:
+    rec = _inventory_receipt(
+        tx_n=601,
+        block=BLOCK_BASE,
+        burner=_addr(0xF1),
+        reth_wei=100_000_000_000_000_000,
+        eth_wei=116_000_000_000_000_000,
+        effective_gas_price_wei=200_000_000,
+        gas_used=120_000,
+    )
+    campaign_dir = tmp_path / f"arith_{case_name}"
+    _build_run(
+        campaign_dir / "runs" / "0001-bad-fee",
+        [rec],
+        from_block=BLOCK_BASE,
+        to_block=BLOCK_BASE + 2,
+        include_rpc=True,
+        fee_overrides={_tx(601): (base_fee, priority_fee)},
+    )
+
+    with pytest.raises(ValueError):
+        cli.analyze_campaign_attribution(campaign_dir)
+
+    out_path = tmp_path / f"out_{case_name}.json"
+    assert cli.main(["--campaign-dir", str(campaign_dir), "--out", str(out_path)]) == 2
+    assert not out_path.exists()
+
+
+def test_panel_receipt_fee_extractor_direct_and_attribution_binding_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Direct unit test of _extract_panel_receipt_fees when effective < base_fee (priority=None),
+    # duplicate tx_hash, or panel receipt disagrees with attribution gas_used / effective_gas_price.
+    with pytest.raises(ValueError, match="fee mismatch"):
+        cli._extract_panel_receipt_fees(
+            {
+                "receipts": [
+                    {
+                        "tx_hash": _tx(610),
+                        "effective_gas_price_wei": "100000000",
+                        "gas_used": 100_000,
+                        "base_fee_wei": "150000000",
+                        "priority_fee_wei": None,
+                    }
+                ]
+            },
+            "panel",
+        )
+
+    with pytest.raises(ValueError, match="duplicates tx_hash"):
+        cli._extract_panel_receipt_fees(
+            {
+                "receipts": [
+                    {
+                        "tx_hash": _tx(611),
+                        "effective_gas_price_wei": "100000000",
+                        "gas_used": 100_000,
+                        "base_fee_wei": "100000000",
+                        "priority_fee_wei": "0",
+                    },
+                    {
+                        "tx_hash": _tx(611).upper().replace("0X", "0x"),
+                        "effective_gas_price_wei": "100000000",
+                        "gas_used": 100_000,
+                        "base_fee_wei": "100000000",
+                        "priority_fee_wei": "0",
+                    },
+                ]
+            },
+            "panel",
+        )
+
+    # Attribution gas_used disagrees with panel.json receipt gas_used -> fail closed.
+    campaign_dir = tmp_path / "gas_disagree"
+    run_dir = campaign_dir / "runs" / "0001-disagree"
+    run_dir.mkdir(parents=True)
+    panel_doc = {
+        "schema": BURN_PANEL_SCHEMA,
+        "receipts": [
+            {
+                "tx_hash": _tx(612),
+                "effective_gas_price_wei": "200000000",
+                "gas_used": 120_000,
+                "base_fee_wei": "150000000",
+                "priority_fee_wei": "50000000",
+            }
+        ],
+    }
+    panel_bytes = canonical_json(panel_doc)
+    panel_path = run_dir / "panel.json"
+    panel_path.write_bytes(panel_bytes)
+    panel_file_sha = sha256_hex(panel_bytes)
+
+    def _mismatch_analyze(path: Path, *, rpc_dir_override: Path | None = None) -> dict[str, Any]:
+        assert path == panel_path
+        assert rpc_dir_override is None
+        return {
+            "schema": "oasis.reth-wsteth-hop-analysis.v1",
+            "chain_id": 1,
+            "input_file_sha256": panel_file_sha,
+            "input_declared_sha256": "b" * 64,
+            "input_verification": {
+                "self_hash_verified": True,
+                "raw_receipt_logs_available": True,
+            },
+            "requests_used": 0,
+            "attributions": [
+                {
+                    "tx_hash": _tx(612),
+                    "block_number": BLOCK_BASE,
+                    "tx_index": 0,
+                    "route_class": "inventory_only",
+                    "reth_burned_wei": "100000000000000000",
+                    "eth_redeemed_wei": "116000000000000000",
+                    "effective_gas_price_wei": "200000000",
+                    "gas_used": 120_001,  # disagrees with panel.receipts[0].gas_used!
+                    "conservation_verified": True,
+                    "burner": _addr(0x61),
+                    "from_address": _addr(0x61),
+                    "leg1_pool_id": None,
+                    "leg2_pool_id": None,
+                    "counts_toward_direct_5bps_gate": False,
+                    "execution_eligible": False,
+                    "release_permitted": False,
+                }
+            ],
+            "counts_toward_direct_5bps_gate": False,
+            "execution_eligible": False,
+            "release_permitted": False,
+        }
+
+    monkeypatch.setattr(cli, "analyze_panel", _mismatch_analyze)
+    with pytest.raises(ValueError, match="gas_used"):
+        cli.analyze_campaign_attribution(campaign_dir)
+
+
+@pytest.mark.parametrize(
+    ("case_name", "run1_fee", "run2_fee"),
+    [
+        ("different_base_fee_same_effective", (50_000_000, 150_000_000), (80_000_000, 120_000_000)),
+        ("known_vs_unknown_base_fee", (50_000_000, 150_000_000), (None, None)),
+    ],
+)
+def test_cross_run_base_fee_and_priority_fee_conflict_fails_closed(
+    tmp_path: Path,
+    case_name: str,
+    run1_fee: tuple[int | None, int | None],
+    run2_fee: tuple[int | None, int | None],
+) -> None:
+    rec = _direct_receipt(
+        tx_n=701,
+        block=BLOCK_BASE + 1,
+        burner=_addr(0x71),
+        venue="ekubo",
+        pool_id=EKUBO_ETH_RETH_POOL_ID,
+        reth_wei=100_000_000_000_000_000,
+        eth_in_wei=115_000_000_000_000_000,
+        eth_wei=117_000_000_000_000_000,
+        effective_gas_price_wei=200_000_000,
+        gas_used=210_000,
+    )
+    campaign_dir = tmp_path / f"basefee_conflict_{case_name}"
+    _build_run(
+        campaign_dir / "runs" / "0001-a",
+        [rec],
+        from_block=BLOCK_BASE,
+        to_block=BLOCK_BASE + 5,
+        include_rpc=True,
+        fee_overrides={_tx(701): run1_fee},
+    )
+    _build_run(
+        campaign_dir / "runs" / "0002-b",
+        [deepcopy(rec)],
+        from_block=BLOCK_BASE,
+        to_block=BLOCK_BASE + 5,
+        include_rpc=True,
+        fee_overrides={_tx(701): run2_fee},
+    )
+
+    with pytest.raises(ValueError, match=r"cross-run conflict.*base_fee_wei"):
+        cli.analyze_campaign_attribution(campaign_dir)
+
+    out_path = tmp_path / f"out_{case_name}.json"
+    assert cli.main(["--campaign-dir", str(campaign_dir), "--out", str(out_path)]) == 2
+    assert not out_path.exists()
+
+
+def test_verify_campaign_attribution_report_wave35_tamper_and_wave34_backward_compat(
+    tmp_path: Path,
+) -> None:
+    burner = _addr(0x91)
+    r1 = _wsteth_two_hop_receipt(
+        tx_n=801,
+        block=BLOCK_BASE,
+        burner=burner,
+        reth_wei=200_000_000_000_000_000,
+        eth_in_wei=230_000_000_000_000_000,
+        wsteth_wei=195_000_000_000_000_000,
+        eth_wei=234_000_000_000_000_000,
+        effective_gas_price_wei=350_000_000,
+        gas_used=250_000,
+    )
+    r2 = _wsteth_two_hop_receipt(
+        tx_n=802,
+        block=BLOCK_BASE + 1,
+        burner=burner,
+        reth_wei=250_000_000_000_000_000,
+        eth_in_wei=287_000_000_000_000_000,
+        wsteth_wei=244_000_000_000_000_000,
+        eth_wei=292_000_000_000_000_000,
+        effective_gas_price_wei=450_000_000,
+        gas_used=280_000,
+    )
+    r3 = _inventory_receipt(
+        tx_n=803,
+        block=BLOCK_BASE + 2,
+        burner=burner,
+        reth_wei=100_000_000_000_000_000,
+        eth_wei=116_000_000_000_000_000,
+        effective_gas_price_wei=180_000_000,
+        gas_used=120_000,
+    )
+    campaign_dir = tmp_path / "wave35_verify"
+    _build_run(
+        campaign_dir / "runs" / "0001-v",
+        [r1, r2, r3],
+        from_block=BLOCK_BASE,
+        to_block=BLOCK_BASE + 5,
+        include_rpc=True,
+        fee_overrides={
+            _tx(801): (350_000_000, 0),
+            _tx(802): (350_000_000, 100_000_000),
+            _tx(803): (120_000_000, 60_000_000),
+        },
+    )
+    good = cli.analyze_campaign_attribution(campaign_dir)
+    assert cli.verify_campaign_attribution_report(good) is True
+
+    # 1. Wave 34 backward compatibility: omitting all 4 Wave 35 keys still verifies cleanly!
+    wave34_report = deepcopy(good)
+    for key in (
+        "true_base_fee_regime_matrix",
+        "unknown_base_fee_count",
+        "bidding_channel_matrix",
+        "gas_used_by_route_class",
+    ):
+        del wave34_report["summary"][key]
+    assert (
+        cli.verify_campaign_attribution_report(cli.seal_campaign_attribution_report(wave34_report))
+        is True
+    )
+
+    # 2. Unpaired true_base_fee_regime_matrix / unknown_base_fee_count rejected.
+    missing_ubf = deepcopy(good)
+    del missing_ubf["summary"]["unknown_base_fee_count"]
+    assert (
+        cli.verify_campaign_attribution_report(cli.seal_campaign_attribution_report(missing_ubf))
+        is False
+    )
+    missing_tbf = deepcopy(good)
+    del missing_tbf["summary"]["true_base_fee_regime_matrix"]
+    assert (
+        cli.verify_campaign_attribution_report(cli.seal_campaign_attribution_report(missing_tbf))
+        is False
+    )
+
+    # 3. Unknown summary key rejected.
+    extra_key = deepcopy(good)
+    extra_key["summary"]["unexpected_metric"] = 1
+    assert (
+        cli.verify_campaign_attribution_report(cli.seal_campaign_attribution_report(extra_key))
+        is False
+    )
+
+    # 4. Tampered true_base_fee_regime_matrix receipt sum rejected.
+    bad_tbf_sum = deepcopy(good)
+    bad_tbf_sum["summary"]["unknown_base_fee_count"] = 1
+    assert (
+        cli.verify_campaign_attribution_report(cli.seal_campaign_attribution_report(bad_tbf_sum))
+        is False
+    )
+
+    # 5. Tampered bidding_channel_matrix invariants rejected.
+    # 5a. zero + positive != known
+    bad_bid_split = deepcopy(good)
+    bad_bid_split["summary"]["bidding_channel_matrix"]["wsteth_two_hop"][
+        "zero_priority_fee_count"
+    ] = 2
+    assert (
+        cli.verify_campaign_attribution_report(cli.seal_campaign_attribution_report(bad_bid_split))
+        is False
+    )
+    # 5b. wrong zero_priority_share_bps
+    bad_bid_bps = deepcopy(good)
+    bad_bid_bps["summary"]["bidding_channel_matrix"]["wsteth_two_hop"][
+        "zero_priority_share_bps"
+    ] = 5001
+    assert (
+        cli.verify_campaign_attribution_report(cli.seal_campaign_attribution_report(bad_bid_bps))
+        is False
+    )
+    # 5c. median > 0 when lower-median must be 0 (wsteth_two_hop has n=2, zero=1 -> mid=0 -> 0!)
+    bad_bid_med = deepcopy(good)
+    bad_bid_med["summary"]["bidding_channel_matrix"]["wsteth_two_hop"][
+        "median_priority_fee_wei"
+    ] = 1
+    assert (
+        cli.verify_campaign_attribution_report(cli.seal_campaign_attribution_report(bad_bid_med))
+        is False
+    )
+    # 5d. median == 0 when zero == 0 (inventory_only has n=1, zero=0, positive=1 -> must be > 0!)
+    bad_bid_med_zero = deepcopy(good)
+    bad_bid_med_zero["summary"]["bidding_channel_matrix"]["inventory_only"][
+        "median_priority_fee_wei"
+    ] = 0
+    assert (
+        cli.verify_campaign_attribution_report(
+            cli.seal_campaign_attribution_report(bad_bid_med_zero)
+        )
+        is False
+    )
+    # 5e. non-None median on empty class (direct_eth_reth has known=0)
+    bad_bid_empty_med = deepcopy(good)
+    bad_bid_empty_med["summary"]["bidding_channel_matrix"]["direct_eth_reth"][
+        "median_priority_fee_wei"
+    ] = 0
+    assert (
+        cli.verify_campaign_attribution_report(
+            cli.seal_campaign_attribution_report(bad_bid_empty_med)
+        )
+        is False
+    )
+    # 5f. non-zero priority_fee_paid_sum_wei when positive == 0
+    bad_bid_paid = deepcopy(good)
+    bad_bid_paid["summary"]["bidding_channel_matrix"]["direct_eth_reth"][
+        "priority_fee_paid_sum_wei"
+    ] = "1"
+    assert (
+        cli.verify_campaign_attribution_report(cli.seal_campaign_attribution_report(bad_bid_paid))
+        is False
+    )
+    # 5g. cross-table unknown mismatch (bidding unknown != unknown_base_fee_count)
+    bad_cross_unknown = deepcopy(good)
+    bad_cross_unknown["summary"]["bidding_channel_matrix"]["inventory_only"] = {
+        "known_priority_fee_count": 0,
+        "unknown_priority_fee_count": 1,
+        "zero_priority_fee_count": 0,
+        "positive_priority_fee_count": 0,
+        "zero_priority_share_bps": 0,
+        "priority_fee_paid_sum_wei": "0",
+        "median_priority_fee_wei": None,
+    }
+    assert (
+        cli.verify_campaign_attribution_report(
+            cli.seal_campaign_attribution_report(bad_cross_unknown)
+        )
+        is False
+    )
+
+    # 6. Tampered gas_used_by_route_class invariants rejected.
+    # 6a. n != route_class_counts[rc]
+    bad_gas_n = deepcopy(good)
+    bad_gas_n["summary"]["gas_used_by_route_class"]["wsteth_two_hop"]["n"] = 3
+    assert (
+        cli.verify_campaign_attribution_report(cli.seal_campaign_attribution_report(bad_gas_n))
+        is False
+    )
+    # 6b. out-of-order quantiles (p25 > median)
+    bad_gas_order = deepcopy(good)
+    bad_gas_order["summary"]["gas_used_by_route_class"]["wsteth_two_hop"]["p25"] = 270_000
+    assert (
+        cli.verify_campaign_attribution_report(cli.seal_campaign_attribution_report(bad_gas_order))
+        is False
+    )
+    # 6c. non-None quantile when n == 0
+    bad_gas_empty = deepcopy(good)
+    bad_gas_empty["summary"]["gas_used_by_route_class"]["direct_eth_reth"]["min"] = 0
+    assert (
+        cli.verify_campaign_attribution_report(cli.seal_campaign_attribution_report(bad_gas_empty))
+        is False
+    )
+    # 6d. n == 1 with min != max
+    bad_gas_singleton = deepcopy(good)
+    bad_gas_singleton["summary"]["gas_used_by_route_class"]["inventory_only"]["max"] = 120_001
+    assert (
+        cli.verify_campaign_attribution_report(
+            cli.seal_campaign_attribution_report(bad_gas_singleton)
+        )
+        is False
+    )
+    # 6e. float quantile rejected
+    bad_gas_float = deepcopy(good)
+    bad_gas_float["summary"]["gas_used_by_route_class"]["inventory_only"]["median"] = 120000.0
+    assert cli.verify_campaign_attribution_report(bad_gas_float) is False

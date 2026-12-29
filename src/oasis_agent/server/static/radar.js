@@ -38,6 +38,14 @@ const attributionBaseFeeBuckets = [
   "0_6_to_1_5_gwei",
   "gte_1_5_gwei",
 ];
+const attributionBaseFeeBounds = {
+  lt_0_1_gwei: ["0", "100000000"],
+  "0_1_to_0_3_gwei": ["100000000", "300000000"],
+  "0_3_to_0_6_gwei": ["300000000", "600000000"],
+  "0_6_to_1_5_gwei": ["600000000", "1500000000"],
+  gte_1_5_gwei: ["1500000000", null],
+};
+const attributionGasQuantileKeys = ["min", "p25", "median", "p75", "max"];
 const attributionBurnSizeBuckets = [
   "lt_0_05_reth",
   "0_05_to_0_2_reth",
@@ -208,6 +216,54 @@ function isValidWstethForward(section) {
     isValidNaturalV4(section.natural_v4_swap_validation);
 }
 
+function isValidDirectRustParity(dr, blocksEvaluated) {
+  if (!isLockedNonAuthority(dr) || dr.mode !== "shadow") return false;
+  if (
+    !isNonNegSafeInt(dr.blocks_compared) || dr.blocks_compared > blocksEvaluated ||
+    !isNonNegSafeInt(dr.blocks_exact_zero_wei) || dr.blocks_exact_zero_wei > dr.blocks_compared ||
+    !isNonNegSafeInt(dr.blocks_mismatched) ||
+    dr.blocks_mismatched !== dr.blocks_compared - dr.blocks_exact_zero_wei ||
+    !isNonNegSafeInt(dr.total_pools_compared) ||
+    (dr.blocks_compared === 0 && dr.total_pools_compared !== 0) ||
+    !isNonNegSafeInt(dr.total_mismatches) ||
+    (dr.blocks_mismatched > 0) !== (dr.total_mismatches > 0) ||
+    dr.total_mismatches < dr.blocks_mismatched ||
+    dr.total_mismatches > dr.total_pools_compared ||
+    !isUintStr(dr.max_abs_diff_wei) ||
+    !isNonNegSafeInt(dr.median_python_us) ||
+    !isNonNegSafeInt(dr.median_rust_us) ||
+    !isNonNegSafeInt(dr.total_python_us) ||
+    !isNonNegSafeInt(dr.total_rust_us) ||
+    !isOptIntRatio(dr.speedup_ratio) ||
+    typeof dr.all_zero_wei_matched !== "boolean"
+  ) {
+    return false;
+  }
+  if (
+    dr.blocks_compared === 0 &&
+    (dr.median_python_us !== 0 || dr.median_rust_us !== 0 ||
+      dr.total_python_us !== 0 || dr.total_rust_us !== 0)
+  ) {
+    return false;
+  }
+  if (dr.median_python_us > dr.total_python_us || dr.median_rust_us > dr.total_rust_us) {
+    return false;
+  }
+  if (dr.total_rust_us === 0) {
+    if (dr.speedup_ratio !== null) return false;
+  } else {
+    if (dr.speedup_ratio === null) return false;
+    if (dr.total_python_us > 0 && dr.speedup_ratio.numerator < 1) return false;
+    if (dr.total_python_us === 0 && dr.speedup_ratio.numerator !== 0) return false;
+  }
+  if (BigInt(dr.max_abs_diff_wei) > 0n && dr.total_mismatches === 0) return false;
+  const expectedAll = dr.blocks_compared > 0 &&
+    dr.blocks_mismatched === 0 &&
+    dr.total_mismatches === 0 &&
+    dr.max_abs_diff_wei === "0";
+  return dr.all_zero_wei_matched === expectedAll;
+}
+
 function isValidTwoHopRustParity(th, blocksEvaluated) {
   if (!isLockedNonAuthority(th) || th.mode !== "shadow") return false;
   if (
@@ -266,14 +322,18 @@ function isValidArbiterRustParityEngine(ar, blocksEvaluated) {
 function isValidRouteArbiterRustParity(rp, blocksEvaluated) {
   if (rp == null) return true;
   if (!isLockedNonAuthority(rp) || rp.mode !== "shadow") return false;
+  const dr = rp.direct ?? null;
   const th = rp.two_hop ?? null;
   const ar = rp.arbiter ?? null;
-  if (th === null && ar === null) return false;
+  if (dr === null && th === null && ar === null) return false;
+  if (dr !== null && !isValidDirectRustParity(dr, blocksEvaluated)) return false;
   if (th !== null && !isValidTwoHopRustParity(th, blocksEvaluated)) return false;
   if (ar !== null && !isValidArbiterRustParityEngine(ar, blocksEvaluated)) return false;
-  const expectedAll = (th !== null ? th.all_zero_wei_matched : true) &&
+  const expectedAll = (dr !== null ? dr.all_zero_wei_matched : true) &&
+    (th !== null ? th.all_zero_wei_matched : true) &&
     (ar !== null ? ar.all_exact_sha256_matched : true);
-  const expectedMismatches = (th !== null ? th.total_mismatches : 0) +
+  const expectedMismatches = (dr !== null ? dr.total_mismatches : 0) +
+    (th !== null ? th.total_mismatches : 0) +
     (ar !== null ? ar.total_mismatches : 0);
   return typeof rp.all_matched === "boolean" &&
     rp.all_matched === expectedAll &&
@@ -455,7 +515,7 @@ function isValidStrIntMap(map) {
   return true;
 }
 
-function validateAttributionMatrix(matrix, expectedKeys) {
+function validateAttributionMatrix(matrix, expectedKeys, expectedBounds = null) {
   if (!isPlainObject(matrix) || Object.keys(matrix).length !== expectedKeys.length) return null;
   let totalReceipts = 0;
   let totalBurnedWei = 0n;
@@ -463,6 +523,18 @@ function validateAttributionMatrix(matrix, expectedKeys) {
   for (const key of expectedKeys) {
     if (!Object.hasOwn(matrix, key) || !isPlainObject(matrix[key])) return null;
     const bucket = matrix[key];
+    if (expectedBounds !== null) {
+      if (!Object.hasOwn(bucket, "min_wei") || !Object.hasOwn(bucket, "max_wei_exclusive")) {
+        return null;
+      }
+      const [expMin, expMax] = expectedBounds[key];
+      if (!isUintStr(bucket.min_wei) || bucket.min_wei !== expMin) return null;
+      if (expMax === null) {
+        if (bucket.max_wei_exclusive !== null) return null;
+      } else if (!isUintStr(bucket.max_wei_exclusive) || bucket.max_wei_exclusive !== expMax) {
+        return null;
+      }
+    }
     if (
       !isNonNegSafeInt(bucket.total_receipts) ||
       !isValidAttributionRouteCounts(bucket.route_class_counts, bucket.total_receipts) ||
@@ -485,6 +557,70 @@ function validateAttributionMatrix(matrix, expectedKeys) {
   return { totalReceipts, totalBurnedWei, classSums };
 }
 
+function isValidBiddingChannelMatrix(matrix, routeClassCounts) {
+  if (!isPlainObject(matrix) || Object.keys(matrix).length !== attributionRouteClasses.length) {
+    return false;
+  }
+  for (const rc of attributionRouteClasses) {
+    if (!Object.hasOwn(matrix, rc) || !isPlainObject(matrix[rc])) return false;
+    const entry = matrix[rc];
+    if (
+      !isNonNegSafeInt(entry.known_priority_fee_count) ||
+      !isNonNegSafeInt(entry.unknown_priority_fee_count) ||
+      !isNonNegSafeInt(entry.zero_priority_fee_count) ||
+      !isNonNegSafeInt(entry.positive_priority_fee_count) ||
+      !isBpsInt(entry.zero_priority_share_bps) ||
+      !isUintStr(entry.priority_fee_paid_sum_wei) ||
+      !Object.hasOwn(entry, "median_priority_fee_wei")
+    ) {
+      return false;
+    }
+    const known = entry.known_priority_fee_count;
+    const unknown = entry.unknown_priority_fee_count;
+    const zero = entry.zero_priority_fee_count;
+    const positive = entry.positive_priority_fee_count;
+    if (known + unknown !== routeClassCounts[rc] || zero + positive !== known) return false;
+    const expectedZeroBps = known > 0 ? Math.floor((zero * 10_000) / known) : 0;
+    if (entry.zero_priority_share_bps !== expectedZeroBps) return false;
+    if (positive === 0 && entry.priority_fee_paid_sum_wei !== "0") return false;
+    if (known === 0) {
+      if (entry.median_priority_fee_wei !== null) return false;
+    } else {
+      if (!isNonNegSafeInt(entry.median_priority_fee_wei)) return false;
+      if (positive === 0 && entry.median_priority_fee_wei !== 0) return false;
+      if (zero === 0 && entry.median_priority_fee_wei === 0) return false;
+    }
+  }
+  return true;
+}
+
+function isValidGasUsedByRouteClass(matrix, routeClassCounts) {
+  if (!isPlainObject(matrix) || Object.keys(matrix).length !== attributionRouteClasses.length) {
+    return false;
+  }
+  for (const rc of attributionRouteClasses) {
+    if (!Object.hasOwn(matrix, rc) || !isPlainObject(matrix[rc])) return false;
+    const entry = matrix[rc];
+    if (!isNonNegSafeInt(entry.n) || entry.n !== routeClassCounts[rc]) return false;
+    if (!attributionGasQuantileKeys.every(k => Object.hasOwn(entry, k))) return false;
+    if (entry.n === 0) {
+      if (!attributionGasQuantileKeys.every(k => entry[k] === null)) return false;
+    } else {
+      if (!attributionGasQuantileKeys.every(k => isNonNegSafeInt(entry[k]))) return false;
+      if (
+        entry.min > entry.p25 ||
+        entry.p25 > entry.median ||
+        entry.median > entry.p75 ||
+        entry.p75 > entry.max
+      ) {
+        return false;
+      }
+      if (entry.n === 1 && entry.min !== entry.max) return false;
+    }
+  }
+  return true;
+}
+
 function isValidCampaignAttribution(section) {
   if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
   if (!section.available) {
@@ -492,6 +628,16 @@ function isValidCampaignAttribution(section) {
       section.report_sha256 == null &&
       section.runs_scanned == null &&
       section.unique_receipts == null &&
+      section.unknown_base_fee_count == null &&
+      (section.true_base_fee_regime_matrix == null ||
+        (isPlainObject(section.true_base_fee_regime_matrix) &&
+          Object.keys(section.true_base_fee_regime_matrix).length === 0)) &&
+      (section.bidding_channel_matrix == null ||
+        (isPlainObject(section.bidding_channel_matrix) &&
+          Object.keys(section.bidding_channel_matrix).length === 0)) &&
+      (section.gas_used_by_route_class == null ||
+        (isPlainObject(section.gas_used_by_route_class) &&
+          Object.keys(section.gas_used_by_route_class).length === 0)) &&
       (section.top_burners == null || (Array.isArray(section.top_burners) && section.top_burners.length === 0));
   }
   if (
@@ -594,7 +740,62 @@ function isValidCampaignAttribution(section) {
     burnerReceipts += burner.receipt_count;
     burnerWei += bWei;
   }
-  return burnerReceipts <= section.unique_receipts && burnerWei <= totalBurnedWei;
+  if (burnerReceipts > section.unique_receipts || burnerWei > totalBurnedWei) return false;
+
+  const hasTrueBf = Object.hasOwn(section, "true_base_fee_regime_matrix");
+  const hasUnknownBf = Object.hasOwn(section, "unknown_base_fee_count");
+  if (hasTrueBf !== hasUnknownBf) return false;
+  if (hasTrueBf) {
+    if (
+      !isNonNegSafeInt(section.unknown_base_fee_count) ||
+      section.unknown_base_fee_count > section.unique_receipts
+    ) {
+      return false;
+    }
+    const tbf = validateAttributionMatrix(
+      section.true_base_fee_regime_matrix,
+      attributionBaseFeeBuckets,
+      attributionBaseFeeBounds
+    );
+    if (
+      tbf === null ||
+      tbf.totalReceipts + section.unknown_base_fee_count !== section.unique_receipts
+    ) {
+      return false;
+    }
+    if (section.unknown_base_fee_count === 0) {
+      if (
+        tbf.totalBurnedWei !== totalBurnedWei ||
+        !attributionRouteClasses.every(rc => tbf.classSums[rc] === section.route_class_counts[rc])
+      ) {
+        return false;
+      }
+    } else if (
+      tbf.totalBurnedWei > totalBurnedWei ||
+      attributionRouteClasses.some(rc => tbf.classSums[rc] > section.route_class_counts[rc])
+    ) {
+      return false;
+    }
+  }
+  if (Object.hasOwn(section, "bidding_channel_matrix")) {
+    if (!isValidBiddingChannelMatrix(section.bidding_channel_matrix, section.route_class_counts)) {
+      return false;
+    }
+    if (hasUnknownBf) {
+      let unknownPrioritySum = 0;
+      for (const rc of attributionRouteClasses) {
+        unknownPrioritySum += section.bidding_channel_matrix[rc].unknown_priority_fee_count;
+      }
+      if (unknownPrioritySum !== section.unknown_base_fee_count) return false;
+    }
+  }
+  if (
+    Object.hasOwn(section, "gas_used_by_route_class") &&
+    !isValidGasUsedByRouteClass(section.gas_used_by_route_class, section.route_class_counts)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function waveSectionsAgree(summary, engines, rethBurn) {
@@ -786,6 +987,14 @@ function formatSpeedupRatio(ratio) {
 
 function formatRouteArbiterParityText(rp) {
   const parts = [`total_mismatches=${fmtInt(rp.total_mismatches)}`];
+  if (rp.direct) {
+    const dr = rp.direct;
+    parts.push(
+      `direct_zero_wei=${fmtInt(dr.blocks_exact_zero_wei)}/${fmtInt(dr.blocks_compared)} ` +
+      `(pools=${fmtInt(dr.total_pools_compared)}, ${fmtInt(dr.total_mismatches)} mismatches, ` +
+      `max_diff=${fmtInt(dr.max_abs_diff_wei)} wei, median py=${fmtInt(dr.median_python_us)} µs / rust=${fmtInt(dr.median_rust_us)} µs, speedup=${formatSpeedupRatio(dr.speedup_ratio)})`
+    );
+  }
   if (rp.two_hop) {
     const th = rp.two_hop;
     parts.push(
@@ -803,8 +1012,15 @@ function formatRouteArbiterParityText(rp) {
   return parts.join(" · ");
 }
 
+function formatRouteArbiterParityCardLabel(rp) {
+  if (rp.direct && rp.two_hop && rp.arbiter) return "Tri-Rust Arbiter Parity";
+  if (rp.direct) return "Rust Arbiter Parity (Direct)";
+  return "Dual-Rust Arbiter Parity";
+}
+
 function formatRouteArbiterParityCardValue(rp) {
   const latParts = [];
+  if (rp.direct) latParts.push(`direct ${fmtInt(rp.direct.median_rust_us)} µs`);
   if (rp.two_hop) latParts.push(`2-hop ${fmtInt(rp.two_hop.median_rust_us)} µs`);
   if (rp.arbiter) latParts.push(`arbiter ${fmtInt(rp.arbiter.median_rust_us)} µs`);
   const status = rp.all_matched
@@ -819,6 +1035,17 @@ function formatRouteArbiterParityBadges(rp) {
       ? `${badgeHtml("pass")} ${badgeHtml("0 mismatches")}`
       : `${badgeHtml("fail")} ${badgeHtml(`${fmtInt(rp.total_mismatches)} mismatches`)}`,
   ];
+  if (rp.direct && rp.two_hop && rp.arbiter) {
+    badges.push(badgeHtml("Tri-Rust"));
+  }
+  if (rp.direct) {
+    const dr = rp.direct;
+    badges.push(badgeHtml(
+      dr.all_zero_wei_matched
+        ? `Direct Rust: 0-wei (${fmtInt(dr.median_rust_us)} µs)`
+        : `Direct Rust: ${fmtInt(dr.total_mismatches)} mismatches`
+    ));
+  }
   if (rp.two_hop) {
     const th = rp.two_hop;
     badges.push(badgeHtml(
@@ -931,7 +1158,7 @@ function renderRethBurn(rethBurn) {
     });
     if (ra.rust_parity) {
       statsCards.push({
-        label: "Dual-Rust Arbiter Parity",
+        label: formatRouteArbiterParityCardLabel(ra.rust_parity),
         value: formatRouteArbiterParityCardValue(ra.rust_parity),
       });
     }
@@ -957,6 +1184,19 @@ function renderRethBurn(rethBurn) {
       label: "Campaign Attribution (Receipts / Runs)",
       value: `${fmtInt(ca.unique_receipts)} / ${fmtInt(ca.runs_scanned)} (raw logs: ${fmtInt(ca.raw_logs_verified_runs)})`,
     });
+    if (ca.bidding_channel_matrix) {
+      let totalZero = 0;
+      let totalKnown = 0;
+      for (const rc of attributionRouteClasses) {
+        totalZero += ca.bidding_channel_matrix[rc].zero_priority_fee_count;
+        totalKnown += ca.bidding_channel_matrix[rc].known_priority_fee_count;
+      }
+      const zeroShareBps = totalKnown > 0 ? Math.floor((totalZero * 10_000) / totalKnown) : 0;
+      statsCards.push({
+        label: "Zero-Priority Bidding (coinbase.transfer proxy)",
+        value: `${fmtInt(totalZero)} / ${fmtInt(totalKnown)} (${fmtInt(zeroShareBps)} bps)`,
+      });
+    }
   }
   renderStats("radar-reth-stats", statsCards);
 
@@ -1127,14 +1367,18 @@ function renderRethBurn(rethBurn) {
       const blockRange = ca.from_block !== null && ca.to_block !== null
         ? `${fmtInt(ca.from_block)}–${fmtInt(ca.to_block)}`
         : "Unknown";
-      const caSummary = [
+      const caSummaryParts = [
         `runs=${fmtInt(ca.runs_scanned)} (raw_logs=${fmtInt(ca.raw_logs_verified_runs)})`,
         `blocks=${blockRange}`,
         `receipts=${fmtInt(ca.unique_receipts)} (conservation_verified=${fmtInt(ca.conservation_verified_count)})`,
         `burned=${fmtInt(ca.total_reth_burned_wei)} wei`,
         `redeemed=${fmtInt(ca.total_eth_redeemed_wei)} wei`,
         `unknown_size=${fmtInt(ca.unknown_burn_size_count)}`,
-      ].join(" · ");
+      ];
+      if (ca.true_base_fee_regime_matrix) {
+        caSummaryParts.push(`unknown_base_fee=${fmtInt(ca.unknown_base_fee_count)}`);
+      }
+      const caSummary = caSummaryParts.join(" · ");
       detailLines.push(
         `Campaign Attribution [${shadowNonDirectBadge}] · ${caSummary} · sha256=${short(ca.report_sha256, 12)}`
       );
@@ -1149,6 +1393,42 @@ function renderRethBurn(rethBurn) {
         })
         .join(" · ");
       detailLines.push(`Campaign Attribution Base-Fee Regimes: ${bfSummary}`);
+      if (ca.true_base_fee_regime_matrix) {
+        const tbfSummary = attributionBaseFeeBuckets
+          .map(key => {
+            const b = ca.true_base_fee_regime_matrix[key];
+            return `${key}=${fmtInt(b.total_receipts)} (direct=${fmtInt(b.route_class_share_bps.direct_eth_reth)} bps, 2hop=${fmtInt(b.route_class_share_bps.wsteth_two_hop)} bps, inv=${fmtInt(b.route_class_share_bps.inventory_only)} bps)`;
+          })
+          .join(" · ");
+        detailLines.push(
+          `Campaign Attribution True baseFeePerGas Regimes (unknown=${fmtInt(ca.unknown_base_fee_count)}): ${tbfSummary}`
+        );
+      }
+      if (ca.bidding_channel_matrix) {
+        const bcSummary = attributionRouteClasses
+          .map(rc => {
+            const bc = ca.bidding_channel_matrix[rc];
+            const medTip = bc.median_priority_fee_wei == null
+              ? "Unknown"
+              : `${fmtInt(bc.median_priority_fee_wei)} wei`;
+            return `${rc}: zero_priority=${fmtInt(bc.zero_priority_fee_count)}/${fmtInt(bc.known_priority_fee_count)} (${fmtInt(bc.zero_priority_share_bps)} bps), eip1559_tip=${fmtInt(bc.positive_priority_fee_count)}, unk=${fmtInt(bc.unknown_priority_fee_count)}, tip_paid=${fmtInt(bc.priority_fee_paid_sum_wei)} wei, med_tip=${medTip}`;
+          })
+          .join(" · ");
+        detailLines.push(
+          `Campaign Attribution Bidding Channel (zero_priority coinbase.transfer proxy vs EIP-1559 tip): ${bcSummary}`
+        );
+      }
+      if (ca.gas_used_by_route_class) {
+        const guSummary = attributionRouteClasses
+          .map(rc => {
+            const gu = ca.gas_used_by_route_class[rc];
+            return gu.n === 0
+              ? `${rc}: n=0 (Unknown)`
+              : `${rc}: n=${fmtInt(gu.n)} min=${fmtInt(gu.min)} p25=${fmtInt(gu.p25)} median=${fmtInt(gu.median)} p75=${fmtInt(gu.p75)} max=${fmtInt(gu.max)}`;
+          })
+          .join(" · ");
+        detailLines.push(`Campaign Attribution Gas Used Quantiles: ${guSummary}`);
+      }
       const burnersSummary = ca.top_burners.length
         ? ca.top_burners
             .map(b => `${b.address} (${fmtInt(b.receipt_count)} rcpts, ${fmtInt(b.share_bps)} bps, ${fmtInt(b.total_reth_burned_wei)} wei)`)
@@ -1179,6 +1459,50 @@ function renderRethBurn(rethBurn) {
           `${badgeHtml(shadowNonDirectBadge)} ${badgeHtml(`rcpts=${fmtInt(bucket.total_receipts)}`)}`,
           esc(formatAttributionBucketDetail(bucket)),
         ]);
+      }
+      if (ca.true_base_fee_regime_matrix) {
+        for (const key of attributionBaseFeeBuckets) {
+          const bucket = ca.true_base_fee_regime_matrix[key];
+          tableRows.push([
+            esc(`True baseFeePerGas · ${key}`),
+            `${badgeHtml(shadowNonDirectBadge)} ${badgeHtml(`rcpts=${fmtInt(bucket.total_receipts)}`)}`,
+            esc(formatAttributionBucketDetail(bucket)),
+          ]);
+        }
+      }
+      if (ca.bidding_channel_matrix) {
+        for (const rc of attributionRouteClasses) {
+          const bc = ca.bidding_channel_matrix[rc];
+          const medTip = bc.median_priority_fee_wei == null
+            ? "Unknown"
+            : `${fmtInt(bc.median_priority_fee_wei)} wei`;
+          tableRows.push([
+            esc(`Bidding Channel · ${rc}`),
+            `${badgeHtml(shadowNonDirectBadge)} ${badgeHtml(`zero_prio=${fmtInt(bc.zero_priority_share_bps)} bps`)}`,
+            esc(
+              `zero_priority(coinbase.transfer proxy)=${fmtInt(bc.zero_priority_fee_count)} · ` +
+              `eip1559_tip=${fmtInt(bc.positive_priority_fee_count)} · ` +
+              `known=${fmtInt(bc.known_priority_fee_count)} · ` +
+              `unknown=${fmtInt(bc.unknown_priority_fee_count)} · ` +
+              `tip_paid=${fmtInt(bc.priority_fee_paid_sum_wei)} wei · ` +
+              `median_tip=${medTip}`
+            ),
+          ]);
+        }
+      }
+      if (ca.gas_used_by_route_class) {
+        for (const rc of attributionRouteClasses) {
+          const gu = ca.gas_used_by_route_class[rc];
+          const guBadge = gu.n > 0 ? `med_gas=${fmtInt(gu.median)}` : "n=0";
+          const guDetail = gu.n > 0
+            ? `n=${fmtInt(gu.n)} · min=${fmtInt(gu.min)} · p25=${fmtInt(gu.p25)} · median=${fmtInt(gu.median)} · p75=${fmtInt(gu.p75)} · max=${fmtInt(gu.max)}`
+            : "n=0 · gas_used=Unknown";
+          tableRows.push([
+            esc(`Gas Used · ${rc}`),
+            `${badgeHtml(shadowNonDirectBadge)} ${badgeHtml(guBadge)}`,
+            esc(guDetail),
+          ]);
+        }
       }
       for (const burner of ca.top_burners) {
         const burnerLabel = `Top Burner (<span class="digest" title="${esc(burner.address)}">${esc(short(burner.address, 14))}</span>)`;

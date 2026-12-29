@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -2308,6 +2309,874 @@ def test_opportunity_radar_refuses_tampered_dual_rust_parity(
             "--bench-iters",
             "5",
             flag,
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave35_campaign_deep_telemetry(
+    *,
+    unknown_base_fee_count: int = 0,
+) -> dict[str, Any]:
+    zero_rc = {
+        "inventory_only": 0,
+        "direct_eth_reth": 0,
+        "wsteth_two_hop": 0,
+        "other_multi_venue": 0,
+        "unverified_conservation": 0,
+    }
+    if unknown_base_fee_count == 0:
+        true_bf = {
+            "lt_0_1_gwei": _mk_attr_bucket(
+                {**zero_rc, "inventory_only": 2, "direct_eth_reth": 2},
+                950_000_000_000_000_000,
+                min_wei="0",
+                max_wei_exclusive="100000000",
+            ),
+            "0_1_to_0_3_gwei": _mk_attr_bucket(
+                {**zero_rc, "inventory_only": 1, "direct_eth_reth": 1, "wsteth_two_hop": 1},
+                1_250_000_000_000_000_000,
+                min_wei="100000000",
+                max_wei_exclusive="300000000",
+            ),
+            "0_3_to_0_6_gwei": _mk_attr_bucket(
+                {**zero_rc, "wsteth_two_hop": 1, "other_multi_venue": 1},
+                600_000_000_000_000_000,
+                min_wei="300000000",
+                max_wei_exclusive="600000000",
+            ),
+            "0_6_to_1_5_gwei": _mk_attr_bucket(
+                {**zero_rc, "unverified_conservation": 1},
+                0,
+                min_wei="600000000",
+                max_wei_exclusive="1500000000",
+            ),
+            "gte_1_5_gwei": _mk_attr_bucket(
+                zero_rc,
+                0,
+                min_wei="1500000000",
+                max_wei_exclusive=None,
+            ),
+        }
+        bidding = {
+            "inventory_only": {
+                "known_priority_fee_count": 3,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 2,
+                "positive_priority_fee_count": 1,
+                "zero_priority_share_bps": 6_666,
+                "priority_fee_paid_sum_wei": "120000000000000",
+                "median_priority_fee_wei": 0,
+            },
+            "direct_eth_reth": {
+                "known_priority_fee_count": 3,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 3,
+                "positive_priority_fee_count": 0,
+                "zero_priority_share_bps": 10_000,
+                "priority_fee_paid_sum_wei": "0",
+                "median_priority_fee_wei": 0,
+            },
+            "wsteth_two_hop": {
+                "known_priority_fee_count": 2,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 0,
+                "positive_priority_fee_count": 2,
+                "zero_priority_share_bps": 0,
+                "priority_fee_paid_sum_wei": "480000000000000",
+                "median_priority_fee_wei": 500_000_000,
+            },
+            "other_multi_venue": {
+                "known_priority_fee_count": 1,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 1,
+                "positive_priority_fee_count": 0,
+                "zero_priority_share_bps": 10_000,
+                "priority_fee_paid_sum_wei": "0",
+                "median_priority_fee_wei": 0,
+            },
+            "unverified_conservation": {
+                "known_priority_fee_count": 1,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 0,
+                "positive_priority_fee_count": 1,
+                "zero_priority_share_bps": 0,
+                "priority_fee_paid_sum_wei": "90000000000000",
+                "median_priority_fee_wei": 300_000_000,
+            },
+        }
+    else:
+        # 2 receipts have unknown base_fee_wei (1 inventory_only + 1 unverified_conservation).
+        true_bf = {
+            "lt_0_1_gwei": _mk_attr_bucket(
+                {**zero_rc, "inventory_only": 1, "direct_eth_reth": 2},
+                450_000_000_000_000_000,
+                min_wei="0",
+                max_wei_exclusive="100000000",
+            ),
+            "0_1_to_0_3_gwei": _mk_attr_bucket(
+                {**zero_rc, "inventory_only": 1, "direct_eth_reth": 1, "wsteth_two_hop": 1},
+                750_000_000_000_000_000,
+                min_wei="100000000",
+                max_wei_exclusive="300000000",
+            ),
+            "0_3_to_0_6_gwei": _mk_attr_bucket(
+                {**zero_rc, "wsteth_two_hop": 1, "other_multi_venue": 1},
+                500_000_000_000_000_000,
+                min_wei="300000000",
+                max_wei_exclusive="600000000",
+            ),
+            "0_6_to_1_5_gwei": _mk_attr_bucket(
+                zero_rc,
+                0,
+                min_wei="600000000",
+                max_wei_exclusive="1500000000",
+            ),
+            "gte_1_5_gwei": _mk_attr_bucket(
+                zero_rc,
+                0,
+                min_wei="1500000000",
+                max_wei_exclusive=None,
+            ),
+        }
+        bidding = {
+            "inventory_only": {
+                "known_priority_fee_count": 2,
+                "unknown_priority_fee_count": 1,
+                "zero_priority_fee_count": 1,
+                "positive_priority_fee_count": 1,
+                "zero_priority_share_bps": 5_000,
+                "priority_fee_paid_sum_wei": "120000000000000",
+                "median_priority_fee_wei": 0,
+            },
+            "direct_eth_reth": {
+                "known_priority_fee_count": 3,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 3,
+                "positive_priority_fee_count": 0,
+                "zero_priority_share_bps": 10_000,
+                "priority_fee_paid_sum_wei": "0",
+                "median_priority_fee_wei": 0,
+            },
+            "wsteth_two_hop": {
+                "known_priority_fee_count": 2,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 1,
+                "positive_priority_fee_count": 1,
+                "zero_priority_share_bps": 5_000,
+                "priority_fee_paid_sum_wei": "240000000000000",
+                "median_priority_fee_wei": 0,
+            },
+            "other_multi_venue": {
+                "known_priority_fee_count": 1,
+                "unknown_priority_fee_count": 0,
+                "zero_priority_fee_count": 1,
+                "positive_priority_fee_count": 0,
+                "zero_priority_share_bps": 10_000,
+                "priority_fee_paid_sum_wei": "0",
+                "median_priority_fee_wei": 0,
+            },
+            "unverified_conservation": {
+                "known_priority_fee_count": 0,
+                "unknown_priority_fee_count": 1,
+                "zero_priority_fee_count": 0,
+                "positive_priority_fee_count": 0,
+                "zero_priority_share_bps": 0,
+                "priority_fee_paid_sum_wei": "0",
+                "median_priority_fee_wei": None,
+            },
+        }
+    gas_used = {
+        "inventory_only": {
+            "n": 3,
+            "min": 140_000,
+            "p25": 140_000,
+            "median": 155_000,
+            "p75": 170_000,
+            "max": 170_000,
+        },
+        "direct_eth_reth": {
+            "n": 3,
+            "min": 210_000,
+            "p25": 210_000,
+            "median": 235_000,
+            "p75": 260_000,
+            "max": 260_000,
+        },
+        "wsteth_two_hop": {
+            "n": 2,
+            "min": 280_000,
+            "p25": 280_000,
+            "median": 280_000,
+            "p75": 310_000,
+            "max": 310_000,
+        },
+        "other_multi_venue": {
+            "n": 1,
+            "min": 395_000,
+            "p25": 395_000,
+            "median": 395_000,
+            "p75": 395_000,
+            "max": 395_000,
+        },
+        "unverified_conservation": {
+            "n": 1,
+            "min": 190_000,
+            "p25": 190_000,
+            "median": 190_000,
+            "p75": 190_000,
+            "max": 190_000,
+        },
+    }
+    return {
+        "true_base_fee_regime_matrix": true_bf,
+        "unknown_base_fee_count": unknown_base_fee_count,
+        "bidding_channel_matrix": bidding,
+        "gas_used_by_route_class": gas_used,
+    }
+
+
+def _sample_rust_direct_shadow(
+    *,
+    blocks_compared: int = 45,
+    blocks_mismatched: int = 0,
+    total_mismatches: int = 0,
+    max_abs_diff_wei: str = "0",
+    total_rust_us: int | None = None,
+) -> dict[str, Any]:
+    blocks_exact = blocks_compared - blocks_mismatched
+    all_matched = (
+        blocks_compared > 0
+        and blocks_mismatched == 0
+        and total_mismatches == 0
+        and max_abs_diff_wei == "0"
+    )
+    py_total = 250 * blocks_compared
+    rust_total = (90 * blocks_compared) if total_rust_us is None else total_rust_us
+    rust_med = 0 if rust_total == 0 else min(90, rust_total)
+    py_med = 0 if py_total == 0 else min(250, py_total)
+    speedup: dict[str, int] | None = None
+    if rust_total > 0:
+        ratio = Fraction(py_total, rust_total)
+        speedup = {"numerator": ratio.numerator, "denominator": ratio.denominator}
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_exact_zero_wei": blocks_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_pools_compared": blocks_compared * 3,
+        "total_mismatches": total_mismatches,
+        "max_abs_diff_wei": max_abs_diff_wei,
+        "all_zero_wei_matched": all_matched,
+        "median_python_us": py_med,
+        "median_rust_us": rust_med,
+        "total_python_us": py_total,
+        "total_rust_us": rust_total,
+        "speedup_ratio": speedup,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def test_opportunity_radar_ingests_wave35_campaign_deep_telemetry_and_compat(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_795_000_000_000
+
+    # 1. Wave 35 full deep campaign telemetry (unknown_base_fee_count=0).
+    attr_w35 = copy.deepcopy(_sample_campaign_attribution_body())
+    attr_w35["summary"].update(_sample_wave35_campaign_deep_telemetry(unknown_base_fee_count=0))
+    w35_path = tmp_path / "campaign_attribution_w35.json"
+    w35_path.write_bytes(_seal_report(attr_w35))
+    expected_sha = sha256_hex(canonical_json(attr_w35))
+
+    out_w35 = tmp_path / "radar-w35-attr"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_w35),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-campaign-attribution-json",
+                str(w35_path),
+            ]
+        )
+        == 0
+    )
+    rep = json.loads((out_w35 / "radar_report.json").read_bytes())
+    man = json.loads((out_w35 / "evidence_manifest.json").read_bytes())
+    assert man["reth_campaign_attribution_sha256"] == expected_sha
+    ca = rep["reth_campaign_attribution"]
+    _assert_no_floats(ca)
+    assert ca["unknown_base_fee_count"] == 0
+    assert ca["true_base_fee_regime_matrix"]["lt_0_1_gwei"]["min_wei"] == "0"
+    assert ca["true_base_fee_regime_matrix"]["lt_0_1_gwei"]["max_wei_exclusive"] == "100000000"
+    assert ca["true_base_fee_regime_matrix"]["lt_0_1_gwei"]["total_receipts"] == 4
+    assert ca["true_base_fee_regime_matrix"]["gte_1_5_gwei"]["max_wei_exclusive"] is None
+    assert ca["bidding_channel_matrix"]["direct_eth_reth"]["zero_priority_share_bps"] == 10_000
+    assert ca["bidding_channel_matrix"]["wsteth_two_hop"]["median_priority_fee_wei"] == 500_000_000
+    assert ca["gas_used_by_route_class"]["direct_eth_reth"]["median"] == 235_000
+
+    cfg_path = tmp_path / "server_w35_attr.toml"
+    ops_db = tmp_path / "ops_w35_attr.db"
+    cfg_path.write_text(
+        f'ops_token_required = false\n[databases]\nops = "{ops_db}"\nradar_run = "{out_w35}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_server_config(cfg_path)
+    app = create_app(replace(cfg, databases=replace(cfg.databases, radar_run=out_w35)))
+    with TestClient(app) as client:
+        for route in ("/api/v1/radar/summary", "/api/v1/radar/reth-burn"):
+            resp = client.get(route)
+            assert resp.status_code == 200
+            assert resp.json()["reth_campaign_attribution"] == ca
+        eng = client.get("/api/v1/radar/engines", params={"name": "reth_campaign_attribution"})
+        assert eng.status_code == 200
+        assert eng.json()["engines"]["reth_campaign_attribution"] == ca
+
+    # 2. Wave 35 with unknown_base_fee_count=2 and known_priority_fee_count=0 (null median).
+    attr_unk = copy.deepcopy(_sample_campaign_attribution_body())
+    attr_unk["summary"].update(_sample_wave35_campaign_deep_telemetry(unknown_base_fee_count=2))
+    unk_path = tmp_path / "campaign_attribution_w35_unk.json"
+    unk_path.write_bytes(_seal_report(attr_unk))
+    out_unk = tmp_path / "radar-w35-attr-unk"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_unk),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-campaign-attribution-json",
+                str(unk_path),
+            ]
+        )
+        == 0
+    )
+    ca_unk = json.loads((out_unk / "radar_report.json").read_bytes())["reth_campaign_attribution"]
+    assert ca_unk["unknown_base_fee_count"] == 2
+    assert (
+        ca_unk["bidding_channel_matrix"]["unverified_conservation"]["median_priority_fee_wei"]
+        is None
+    )
+
+    # 3. Zero-receipt Wave 35 report with all-null gas_used quantiles.
+    attr_zero = copy.deepcopy(_sample_campaign_attribution_body(zero_receipts=True))
+    zero_rc = {
+        "inventory_only": 0,
+        "direct_eth_reth": 0,
+        "wsteth_two_hop": 0,
+        "other_multi_venue": 0,
+        "unverified_conservation": 0,
+    }
+    attr_zero["summary"]["true_base_fee_regime_matrix"] = copy.deepcopy(
+        attr_zero["summary"]["base_fee_regime_matrix"]
+    )
+    attr_zero["summary"]["unknown_base_fee_count"] = 0
+    attr_zero["summary"]["bidding_channel_matrix"] = {
+        rc: {
+            "known_priority_fee_count": 0,
+            "unknown_priority_fee_count": 0,
+            "zero_priority_fee_count": 0,
+            "positive_priority_fee_count": 0,
+            "zero_priority_share_bps": 0,
+            "priority_fee_paid_sum_wei": "0",
+            "median_priority_fee_wei": None,
+        }
+        for rc in zero_rc
+    }
+    attr_zero["summary"]["gas_used_by_route_class"] = {
+        rc: {"n": 0, "min": None, "p25": None, "median": None, "p75": None, "max": None}
+        for rc in zero_rc
+    }
+    zero_path = tmp_path / "campaign_attribution_w35_zero.json"
+    zero_path.write_bytes(_seal_report(attr_zero))
+    out_zero = tmp_path / "radar-w35-attr-zero"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_zero),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-campaign-attribution-json",
+                str(zero_path),
+            ]
+        )
+        == 0
+    )
+    ca_zero = json.loads((out_zero / "radar_report.json").read_bytes())["reth_campaign_attribution"]
+    assert ca_zero["gas_used_by_route_class"]["direct_eth_reth"]["median"] is None
+
+    # 4. Wave 34 backward compatibility: absent optional keys stay omitted.
+    w34_path = tmp_path / "campaign_attribution_w34_compat.json"
+    w34_path.write_bytes(_seal_report(_sample_campaign_attribution_body()))
+    out_w34 = tmp_path / "radar-w34-compat"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_w34),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-campaign-attribution-json",
+                str(w34_path),
+            ]
+        )
+        == 0
+    )
+    ca_w34 = json.loads((out_w34 / "radar_report.json").read_bytes())["reth_campaign_attribution"]
+    for key in (
+        "true_base_fee_regime_matrix",
+        "unknown_base_fee_count",
+        "bidding_channel_matrix",
+        "gas_used_by_route_class",
+    ):
+        assert key not in ca_w34
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "true_bf_without_unknown_count",
+        "unknown_count_without_true_bf",
+        "true_bf_bad_bounds",
+        "true_bf_missing_bounds",
+        "true_bf_sum_mismatch",
+        "true_bf_class_mismatch_zero_unknown",
+        "true_bf_burned_mismatch_zero_unknown",
+        "true_bf_bool_unknown_count",
+        "bidding_missing_route_class",
+        "bidding_known_unknown_mismatch",
+        "bidding_zero_positive_mismatch",
+        "bidding_share_bps_mismatch",
+        "bidding_nonzero_tip_sum_zero_positive",
+        "bidding_nonnull_median_zero_known",
+        "bidding_null_median_when_known",
+        "bidding_zero_median_all_positive",
+        "bidding_unknown_sum_disagrees_with_unknown_base_fee",
+        "gas_n_mismatch",
+        "gas_out_of_order_p25_gt_median",
+        "gas_out_of_order_p75_gt_max",
+        "gas_nonnull_when_n_zero",
+        "gas_null_when_n_positive",
+        "gas_n1_mismatch",
+        "gas_float_quantile",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave35_campaign_deep_telemetry(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    attr_path = tmp_path / f"bad_w35_attr_{tamper_case}.json"
+    if tamper_case == "gas_nonnull_when_n_zero":
+        body = copy.deepcopy(_sample_campaign_attribution_body(zero_receipts=True))
+        body["summary"]["gas_used_by_route_class"] = {
+            rc: {"n": 0, "min": None, "p25": None, "median": None, "p75": None, "max": None}
+            for rc in body["summary"]["route_class_counts"]
+        }
+        body["summary"]["gas_used_by_route_class"]["direct_eth_reth"]["median"] = 100
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "bidding_nonnull_median_zero_known":
+        body = copy.deepcopy(_sample_campaign_attribution_body())
+        body["summary"].update(_sample_wave35_campaign_deep_telemetry(unknown_base_fee_count=2))
+        body["summary"]["bidding_channel_matrix"]["unverified_conservation"][
+            "median_priority_fee_wei"
+        ] = 0
+        attr_path.write_bytes(_seal_report(body))
+    else:
+        body = copy.deepcopy(_sample_campaign_attribution_body())
+        body["summary"].update(_sample_wave35_campaign_deep_telemetry(unknown_base_fee_count=0))
+        if tamper_case == "true_bf_without_unknown_count":
+            del body["summary"]["unknown_base_fee_count"]
+        elif tamper_case == "unknown_count_without_true_bf":
+            del body["summary"]["true_base_fee_regime_matrix"]
+        elif tamper_case == "true_bf_bad_bounds":
+            body["summary"]["true_base_fee_regime_matrix"]["lt_0_1_gwei"]["max_wei_exclusive"] = (
+                "100000001"
+            )
+        elif tamper_case == "true_bf_missing_bounds":
+            del body["summary"]["true_base_fee_regime_matrix"]["lt_0_1_gwei"]["min_wei"]
+        elif tamper_case == "true_bf_sum_mismatch":
+            body["summary"]["unknown_base_fee_count"] = 1
+        elif tamper_case == "true_bf_class_mismatch_zero_unknown":
+            b0 = body["summary"]["true_base_fee_regime_matrix"]["lt_0_1_gwei"]
+            b0["route_class_counts"]["inventory_only"] = 1
+            b0["route_class_counts"]["direct_eth_reth"] = 3
+            b0["route_class_share_bps"]["inventory_only"] = 2_500
+            b0["route_class_share_bps"]["direct_eth_reth"] = 7_500
+        elif tamper_case == "true_bf_burned_mismatch_zero_unknown":
+            body["summary"]["true_base_fee_regime_matrix"]["lt_0_1_gwei"][
+                "total_reth_burned_wei"
+            ] = "950000000000000001"
+        elif tamper_case == "true_bf_bool_unknown_count":
+            body["summary"]["unknown_base_fee_count"] = False
+        elif tamper_case == "bidding_missing_route_class":
+            del body["summary"]["bidding_channel_matrix"]["unverified_conservation"]
+        elif tamper_case == "bidding_known_unknown_mismatch":
+            body["summary"]["bidding_channel_matrix"]["direct_eth_reth"][
+                "unknown_priority_fee_count"
+            ] = 1
+        elif tamper_case == "bidding_zero_positive_mismatch":
+            body["summary"]["bidding_channel_matrix"]["direct_eth_reth"][
+                "positive_priority_fee_count"
+            ] = 1
+        elif tamper_case == "bidding_share_bps_mismatch":
+            body["summary"]["bidding_channel_matrix"]["inventory_only"][
+                "zero_priority_share_bps"
+            ] = 6_667
+        elif tamper_case == "bidding_nonzero_tip_sum_zero_positive":
+            body["summary"]["bidding_channel_matrix"]["direct_eth_reth"][
+                "priority_fee_paid_sum_wei"
+            ] = "1"
+        elif tamper_case == "bidding_null_median_when_known":
+            body["summary"]["bidding_channel_matrix"]["direct_eth_reth"][
+                "median_priority_fee_wei"
+            ] = None
+        elif tamper_case == "bidding_zero_median_all_positive":
+            body["summary"]["bidding_channel_matrix"]["wsteth_two_hop"][
+                "median_priority_fee_wei"
+            ] = 0
+        elif tamper_case == "bidding_unknown_sum_disagrees_with_unknown_base_fee":
+            body["summary"]["bidding_channel_matrix"]["direct_eth_reth"] = {
+                "known_priority_fee_count": 2,
+                "unknown_priority_fee_count": 1,
+                "zero_priority_fee_count": 2,
+                "positive_priority_fee_count": 0,
+                "zero_priority_share_bps": 10_000,
+                "priority_fee_paid_sum_wei": "0",
+                "median_priority_fee_wei": 0,
+            }
+        elif tamper_case == "gas_n_mismatch":
+            body["summary"]["gas_used_by_route_class"]["direct_eth_reth"]["n"] = 2
+        elif tamper_case == "gas_out_of_order_p25_gt_median":
+            body["summary"]["gas_used_by_route_class"]["direct_eth_reth"]["p25"] = 240_000
+        elif tamper_case == "gas_out_of_order_p75_gt_max":
+            body["summary"]["gas_used_by_route_class"]["direct_eth_reth"]["p75"] = 270_000
+        elif tamper_case == "gas_null_when_n_positive":
+            body["summary"]["gas_used_by_route_class"]["direct_eth_reth"]["median"] = None
+        elif tamper_case == "gas_n1_mismatch":
+            body["summary"]["gas_used_by_route_class"]["other_multi_venue"]["max"] = 400_000
+        elif tamper_case == "gas_float_quantile":
+            raw_bytes = _seal_report(body)
+            attr_path.write_bytes(raw_bytes.replace(b"235000", b"235000.5"))
+            out_dir = tmp_path / f"refused-w35-attr-{tamper_case}"
+            code = radar_main(
+                [
+                    "--mode",
+                    "synthetic",
+                    "--out",
+                    str(out_dir),
+                    "--now-ms",
+                    "1795000000000",
+                    "--bench-iters",
+                    "5",
+                    "--reth-campaign-attribution-json",
+                    str(attr_path),
+                ]
+            )
+            assert code == 2
+            assert not (out_dir / "radar_report.json").exists()
+            return
+        attr_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused-w35-attr-{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--reth-campaign-attribution-json",
+            str(attr_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def test_opportunity_radar_ingests_wave35_tri_rust_parity_and_direct_only(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_795_000_000_000
+
+    # 1. Full Tri-Rust parity (direct + two_hop + arbiter) all matched.
+    tri_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    tri_body["rust_direct_shadow"] = _sample_rust_direct_shadow(blocks_compared=45)
+    tri_body["rust_two_hop_shadow"] = _sample_rust_two_hop_shadow(blocks_compared=45)
+    tri_body["rust_arbiter_shadow"] = _sample_rust_arbiter_shadow(blocks_compared=45)
+    tri_path = tmp_path / "joint_tri_rust.json"
+    tri_path.write_bytes(_seal_report(tri_body))
+
+    out_tri = tmp_path / "radar-tri-rust"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_tri),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(tri_path),
+            ]
+        )
+        == 0
+    )
+    rep_tri = json.loads((out_tri / "radar_report.json").read_bytes())
+    ra_rp = rep_tri["reth_route_arbiter"]["rust_parity"]
+    _assert_no_floats(ra_rp)
+    assert ra_rp["mode"] == "shadow"
+    assert ra_rp["all_matched"] is True
+    assert ra_rp["total_mismatches"] == 0
+    assert ra_rp["direct"]["blocks_compared"] == 45
+    assert ra_rp["direct"]["blocks_exact_zero_wei"] == 45
+    assert ra_rp["direct"]["total_pools_compared"] == 135
+    assert ra_rp["direct"]["max_abs_diff_wei"] == "0"
+    assert ra_rp["direct"]["median_python_us"] == 250
+    assert ra_rp["direct"]["median_rust_us"] == 90
+    assert ra_rp["direct"]["total_python_us"] == 11_250
+    assert ra_rp["direct"]["total_rust_us"] == 4_050
+    assert ra_rp["direct"]["speedup_ratio"] == {"numerator": 25, "denominator": 9}
+    assert ra_rp["direct"]["execution_eligible"] is False
+    assert ra_rp["direct"]["counts_toward_direct_5bps_gate"] is False
+
+    cfg_path = tmp_path / "server_tri.toml"
+    ops_db = tmp_path / "ops_tri.db"
+    cfg_path.write_text(
+        f'ops_token_required = false\n[databases]\nops = "{ops_db}"\nradar_run = "{out_tri}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_server_config(cfg_path)
+    app = create_app(replace(cfg, databases=replace(cfg.databases, radar_run=out_tri)))
+    with TestClient(app) as client:
+        for route in ("/api/v1/radar/summary", "/api/v1/radar/reth-burn"):
+            assert client.get(route).json()["reth_route_arbiter"]["rust_parity"] == ra_rp
+        assert (
+            client.get("/api/v1/radar/engines").json()["engines"]["reth_route_arbiter"][
+                "rust_parity"
+            ]
+            == ra_rp
+        )
+
+    # 2. Honest direct divergence folds into rust_parity.total_mismatches & all_matched=False.
+    div_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    div_body["rust_direct_shadow"] = _sample_rust_direct_shadow(
+        blocks_compared=45, blocks_mismatched=1, total_mismatches=2, max_abs_diff_wei="1"
+    )
+    div_body["rust_two_hop_shadow"] = _sample_rust_two_hop_shadow(blocks_compared=45)
+    div_body["rust_arbiter_shadow"] = _sample_rust_arbiter_shadow(blocks_compared=45)
+    div_path = tmp_path / "joint_tri_rust_div.json"
+    div_path.write_bytes(_seal_report(div_body))
+    out_div = tmp_path / "radar-tri-rust-div"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_div),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(div_path),
+            ]
+        )
+        == 0
+    )
+    div_rp = json.loads((out_div / "radar_report.json").read_bytes())["reth_route_arbiter"][
+        "rust_parity"
+    ]
+    assert div_rp["all_matched"] is False
+    assert div_rp["total_mismatches"] == 2
+    assert div_rp["direct"]["all_zero_wei_matched"] is False
+    assert div_rp["two_hop"]["all_zero_wei_matched"] is True
+    assert div_rp["arbiter"]["all_exact_sha256_matched"] is True
+
+    # 3. Direct-only shadow (with zero total_rust_us -> null speedup_ratio).
+    direct_only = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    direct_only["rust_direct_shadow"] = _sample_rust_direct_shadow(
+        blocks_compared=45, total_rust_us=0
+    )
+    direct_only_path = tmp_path / "joint_direct_only.json"
+    direct_only_path.write_bytes(_seal_report(direct_only))
+    out_do = tmp_path / "radar-direct-only"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_do),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(direct_only_path),
+            ]
+        )
+        == 0
+    )
+    do_rp = json.loads((out_do / "radar_report.json").read_bytes())["reth_route_arbiter"][
+        "rust_parity"
+    ]
+    assert do_rp["all_matched"] is True
+    assert do_rp["two_hop"] is None
+    assert do_rp["arbiter"] is None
+    assert do_rp["direct"]["speedup_ratio"] is None
+
+    # 4. Wave 34 Dual-Rust compatibility: "direct" key omitted when rust_direct_shadow absent.
+    w34_joint = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    w34_joint["rust_two_hop_shadow"] = _sample_rust_two_hop_shadow(blocks_compared=45)
+    w34_joint["rust_arbiter_shadow"] = _sample_rust_arbiter_shadow(blocks_compared=45)
+    w34_path = tmp_path / "joint_w34_dual.json"
+    w34_path.write_bytes(_seal_report(w34_joint))
+    out_w34 = tmp_path / "radar-w34-dual"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_w34),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(w34_path),
+            ]
+        )
+        == 0
+    )
+    w34_rp = json.loads((out_w34 / "radar_report.json").read_bytes())["reth_route_arbiter"][
+        "rust_parity"
+    ]
+    assert "direct" not in w34_rp
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_mode",
+        "execution_eligible_true",
+        "release_permitted_true",
+        "promotion_evaluated_true",
+        "direct_gate_true",
+        "blocks_exceed_evaluated",
+        "blocks_mismatched_conflict",
+        "total_mismatches_exceeds_pools",
+        "total_mismatches_below_blocks_mismatched",
+        "nonzero_diff_with_zero_mismatches",
+        "all_zero_wei_matched_lies",
+        "median_exceeds_total_us",
+        "speedup_null_with_pos_rust_us",
+        "speedup_nonnull_with_zero_rust_us",
+        "speedup_zero_num_with_pos_py_us",
+        "speedup_zero_den",
+        "bool_blocks_compared",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_rust_direct_shadow(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    body["rust_direct_shadow"] = _sample_rust_direct_shadow(blocks_compared=45)
+    ds = body["rust_direct_shadow"]
+    if tamper_case == "bad_mode":
+        ds["mode"] = "live"
+    elif tamper_case == "execution_eligible_true":
+        ds["execution_eligible"] = True
+    elif tamper_case == "release_permitted_true":
+        ds["release_permitted"] = True
+    elif tamper_case == "promotion_evaluated_true":
+        ds["promotion_evaluated"] = True
+    elif tamper_case == "direct_gate_true":
+        ds["counts_toward_direct_5bps_gate"] = True
+    elif tamper_case == "blocks_exceed_evaluated":
+        ds["blocks_compared"] = 46
+        ds["blocks_exact_zero_wei"] = 46
+    elif tamper_case == "blocks_mismatched_conflict":
+        ds["blocks_mismatched"] = 1
+    elif tamper_case == "total_mismatches_exceeds_pools":
+        ds["blocks_exact_zero_wei"] = 44
+        ds["blocks_mismatched"] = 1
+        ds["total_mismatches"] = 136
+        ds["all_zero_wei_matched"] = False
+    elif tamper_case == "total_mismatches_below_blocks_mismatched":
+        ds["blocks_exact_zero_wei"] = 43
+        ds["blocks_mismatched"] = 2
+        ds["total_mismatches"] = 1
+        ds["all_zero_wei_matched"] = False
+    elif tamper_case == "nonzero_diff_with_zero_mismatches":
+        ds["max_abs_diff_wei"] = "1"
+    elif tamper_case == "all_zero_wei_matched_lies":
+        ds["blocks_exact_zero_wei"] = 44
+        ds["blocks_mismatched"] = 1
+        ds["total_mismatches"] = 1
+        ds["all_zero_wei_matched"] = True
+    elif tamper_case == "median_exceeds_total_us":
+        ds["median_rust_us"] = ds["total_rust_us"] + 1
+    elif tamper_case == "speedup_null_with_pos_rust_us":
+        ds["speedup_ratio"] = None
+    elif tamper_case == "speedup_nonnull_with_zero_rust_us":
+        ds["median_rust_us"] = 0
+        ds["total_rust_us"] = 0
+    elif tamper_case == "speedup_zero_num_with_pos_py_us":
+        ds["speedup_ratio"] = {"numerator": 0, "denominator": 9}
+    elif tamper_case == "speedup_zero_den":
+        ds["speedup_ratio"] = {"numerator": 25, "denominator": 0}
+    elif tamper_case == "bool_blocks_compared":
+        ds["blocks_compared"] = True
+
+    artifact_path = tmp_path / f"bad_direct_parity_{tamper_case}.json"
+    artifact_path.write_bytes(_seal_report(body))
+    out_dir = tmp_path / f"refused-direct-{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--reth-route-arbiter-json",
             str(artifact_path),
         ]
     )
