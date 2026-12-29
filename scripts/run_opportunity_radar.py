@@ -153,6 +153,31 @@ _ROUTE_ARBITER_SCHEMAS = frozenset(
 )
 _OPPORTUNITY_LIFECYCLE_REPORT_SCHEMA = "oasis.opportunity-lifecycle-report.v1"
 _LIFECYCLE_SCHEDULING_TIER_SET = frozenset(_LIFECYCLE_SCHEDULING_TIERS)
+_CAMPAIGN_ATTRIBUTION_SCHEMA = "oasis.reth-campaign-attribution.v1"
+_ATTRIBUTION_ROUTE_CLASSES = (
+    "inventory_only",
+    "direct_eth_reth",
+    "wsteth_two_hop",
+    "other_multi_venue",
+    "unverified_conservation",
+)
+_ATTRIBUTION_ROUTE_CLASS_SET = frozenset(_ATTRIBUTION_ROUTE_CLASSES)
+_ATTRIBUTION_BASE_FEE_BUCKETS = (
+    "lt_0_1_gwei",
+    "0_1_to_0_3_gwei",
+    "0_3_to_0_6_gwei",
+    "0_6_to_1_5_gwei",
+    "gte_1_5_gwei",
+)
+_ATTRIBUTION_BASE_FEE_BUCKET_SET = frozenset(_ATTRIBUTION_BASE_FEE_BUCKETS)
+_ATTRIBUTION_BURN_SIZE_BUCKETS = (
+    "lt_0_05_reth",
+    "0_05_to_0_2_reth",
+    "0_2_to_1_0_reth",
+    "gte_1_0_reth",
+)
+_ATTRIBUTION_BURN_SIZE_BUCKET_SET = frozenset(_ATTRIBUTION_BURN_SIZE_BUCKETS)
+_MAX_ATTRIBUTION_TOP_BURNERS = 50
 _GWEI_DECIMAL_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -2408,8 +2433,9 @@ def _ingest_reth_route_arbiter(path: Path) -> dict[str, Any]:
     )
 
     crossover_medians_gwei = _extract_crossover_medians_gwei(doc.get("family_crossovers"))
+    rust_parity = _extract_route_arbiter_rust_parity(doc, blocks_evaluated=blocks_evaluated)
 
-    return {
+    out: dict[str, Any] = {
         "available": True,
         "schema": schema,
         "report_sha256": doc["report_sha256"],
@@ -2418,6 +2444,319 @@ def _ingest_reth_route_arbiter(path: Path) -> dict[str, Any]:
         "route_win_counts": route_win_counts,
         "self_bid_collisions_admitted": self_bid_collisions_admitted,
         "crossover_medians_gwei": crossover_medians_gwei,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+    if rust_parity is not None:
+        out["rust_parity"] = rust_parity
+    return out
+
+
+def _reth_req_bool(section: dict[str, Any], key: str, label: str) -> bool:
+    val = section.get(key)
+    if type(val) is not bool:
+        raise ValueError(f"{label}.{key} must be a boolean")
+    return val
+
+
+def _reth_req_sha256(section: dict[str, Any], key: str, label: str) -> str:
+    val = section.get(key)
+    if type(val) is not str or _SHA256_RE.fullmatch(val) is None:
+        raise ValueError(f"{label}.{key} must be a lowercase 64-hex SHA-256 digest")
+    return val
+
+
+def _reth_req_uint_str(section: dict[str, Any], key: str, label: str) -> str:
+    val = section.get(key)
+    if type(val) is not str or _CANONICAL_UINT_STR_RE.fullmatch(val) is None:
+        raise ValueError(f"{label}.{key} must be a canonical non-negative decimal uint string")
+    return val
+
+
+def _reth_opt_uint_str(section: dict[str, Any], key: str, label: str) -> str | None:
+    if key not in section or section[key] is None:
+        return None
+    return _reth_req_uint_str(section, key, label)
+
+
+def _require_locked_non_authority(section: dict[str, Any], label: str) -> None:
+    for flag in (
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    ):
+        if section.get(flag) is not False:
+            raise ValueError(f"{label}.{flag} must be false")
+
+
+def _parse_opt_int_speedup_ratio(raw: Any, label: str) -> dict[str, int] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"numerator", "denominator"}:
+        raise ValueError(f"{label} must be a rational {{numerator, denominator}} object or null")
+    num = raw["numerator"]
+    den = raw["denominator"]
+    if type(num) is not int or num < 0 or type(den) is not int or den < 1:
+        raise ValueError(f"{label} must carry non-neg int numerator and pos int denominator")
+    return {"numerator": num, "denominator": den}
+
+
+def _parse_rust_two_hop_shadow(
+    raw: Any,
+    *,
+    blocks_evaluated: int,
+    label: str,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    if raw.get("mode") != "shadow":
+        raise ValueError(f"{label}.mode must be 'shadow'")
+    _require_locked_non_authority(raw, label)
+
+    blocks_compared = _reth_req_nonneg_int(raw, "blocks_compared", label)
+    if blocks_compared > blocks_evaluated:
+        raise ValueError(f"{label}.blocks_compared exceeds blocks_evaluated")
+    blocks_exact = _reth_req_nonneg_int(raw, "blocks_exact_zero_wei", label)
+    if blocks_exact > blocks_compared:
+        raise ValueError(f"{label}.blocks_exact_zero_wei exceeds blocks_compared")
+    expected_mismatched = blocks_compared - blocks_exact
+    blocks_mismatched = (
+        _reth_req_nonneg_int(raw, "blocks_mismatched", label)
+        if "blocks_mismatched" in raw
+        else expected_mismatched
+    )
+    if blocks_mismatched != expected_mismatched:
+        raise ValueError(f"{label}.blocks_mismatched conflicts with blocks_compared")
+
+    total_mismatches = _reth_req_nonneg_int(raw, "total_mismatches", label)
+    if (blocks_mismatched > 0) != (total_mismatches > 0):
+        raise ValueError(f"{label}.total_mismatches conflicts with blocks_mismatched")
+
+    total_rungs_compared = _reth_opt_nonneg_int(raw, "total_rungs_compared", label)
+    if total_rungs_compared is not None and total_mismatches > total_rungs_compared:
+        raise ValueError(f"{label}.total_mismatches exceeds total_rungs_compared")
+
+    max_abs_diff_wei = _reth_opt_uint_str(raw, "max_abs_diff_wei", label)
+    if max_abs_diff_wei is not None and int(max_abs_diff_wei) > 0 and total_mismatches == 0:
+        raise ValueError(f"{label}.max_abs_diff_wei > 0 conflicts with total_mismatches=0")
+
+    all_zero_wei_matched = _reth_req_bool(raw, "all_zero_wei_matched", label)
+    expected_all = (
+        blocks_compared > 0
+        and blocks_mismatched == 0
+        and total_mismatches == 0
+        and (max_abs_diff_wei is None or max_abs_diff_wei == "0")
+    )
+    if all_zero_wei_matched is not expected_all:
+        raise ValueError(f"{label}.all_zero_wei_matched conflicts with parity counts")
+
+    median_python_us = _reth_req_nonneg_int(raw, "median_python_us", label)
+    median_rust_us = _reth_req_nonneg_int(raw, "median_rust_us", label)
+    _reth_opt_nonneg_int(raw, "total_python_us", label)
+    _reth_opt_nonneg_int(raw, "total_rust_us", label)
+    speedup_ratio = _parse_opt_int_speedup_ratio(raw.get("speedup_ratio"), f"{label}.speedup_ratio")
+
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_exact_zero_wei": blocks_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_rungs_compared": total_rungs_compared,
+        "total_mismatches": total_mismatches,
+        "max_abs_diff_wei": max_abs_diff_wei,
+        "all_zero_wei_matched": all_zero_wei_matched,
+        "median_python_us": median_python_us,
+        "median_rust_us": median_rust_us,
+        "speedup_ratio": speedup_ratio,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _parse_rust_arbiter_shadow(
+    raw: Any,
+    *,
+    blocks_evaluated: int,
+    label: str,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    if raw.get("mode") != "shadow":
+        raise ValueError(f"{label}.mode must be 'shadow'")
+    _require_locked_non_authority(raw, label)
+
+    blocks_compared = _reth_req_nonneg_int(raw, "blocks_compared", label)
+    if blocks_compared > blocks_evaluated:
+        raise ValueError(f"{label}.blocks_compared exceeds blocks_evaluated")
+    blocks_exact = _reth_req_nonneg_int(raw, "blocks_exact_sha256_matched", label)
+    if blocks_exact > blocks_compared:
+        raise ValueError(f"{label}.blocks_exact_sha256_matched exceeds blocks_compared")
+    expected_mismatched = blocks_compared - blocks_exact
+    blocks_mismatched = (
+        _reth_req_nonneg_int(raw, "blocks_mismatched", label)
+        if "blocks_mismatched" in raw
+        else expected_mismatched
+    )
+    if blocks_mismatched != expected_mismatched:
+        raise ValueError(f"{label}.blocks_mismatched conflicts with blocks_compared")
+
+    total_mismatches = _reth_req_nonneg_int(raw, "total_mismatches", label)
+    if (blocks_mismatched > 0) != (total_mismatches > 0):
+        raise ValueError(f"{label}.total_mismatches conflicts with blocks_mismatched")
+
+    total_stress = _reth_opt_nonneg_int(raw, "total_stress_regimes_compared", label)
+    total_crossovers = _reth_opt_nonneg_int(raw, "total_crossovers_compared", label)
+
+    all_exact_sha256_matched = _reth_req_bool(raw, "all_exact_sha256_matched", label)
+    expected_all = blocks_compared > 0 and blocks_mismatched == 0 and total_mismatches == 0
+    if all_exact_sha256_matched is not expected_all:
+        raise ValueError(f"{label}.all_exact_sha256_matched conflicts with parity counts")
+
+    median_python_us = _reth_req_nonneg_int(raw, "median_python_us", label)
+    median_rust_us = _reth_req_nonneg_int(raw, "median_rust_us", label)
+    _reth_opt_nonneg_int(raw, "total_python_us", label)
+    _reth_opt_nonneg_int(raw, "total_rust_us", label)
+    speedup_ratio = _parse_opt_int_speedup_ratio(raw.get("speedup_ratio"), f"{label}.speedup_ratio")
+
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_exact_sha256_matched": blocks_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_stress_regimes_compared": total_stress,
+        "total_crossovers_compared": total_crossovers,
+        "total_mismatches": total_mismatches,
+        "all_exact_sha256_matched": all_exact_sha256_matched,
+        "median_python_us": median_python_us,
+        "median_rust_us": median_rust_us,
+        "speedup_ratio": speedup_ratio,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _extract_route_arbiter_rust_parity(
+    doc: dict[str, Any],
+    *,
+    blocks_evaluated: int,
+) -> dict[str, Any] | None:
+    raw_two_hop = doc.get("rust_two_hop_shadow")
+    raw_arbiter = doc.get("rust_arbiter_shadow")
+    if raw_two_hop is None and raw_arbiter is None:
+        return None
+    two_hop = (
+        _parse_rust_two_hop_shadow(
+            raw_two_hop,
+            blocks_evaluated=blocks_evaluated,
+            label="route_arbiter.rust_two_hop_shadow",
+        )
+        if raw_two_hop is not None
+        else None
+    )
+    arbiter = (
+        _parse_rust_arbiter_shadow(
+            raw_arbiter,
+            blocks_evaluated=blocks_evaluated,
+            label="route_arbiter.rust_arbiter_shadow",
+        )
+        if raw_arbiter is not None
+        else None
+    )
+    all_matched = (two_hop["all_zero_wei_matched"] if two_hop is not None else True) and (
+        arbiter["all_exact_sha256_matched"] if arbiter is not None else True
+    )
+    total_mismatches = (two_hop["total_mismatches"] if two_hop is not None else 0) + (
+        arbiter["total_mismatches"] if arbiter is not None else 0
+    )
+    return {
+        "mode": "shadow",
+        "two_hop": two_hop,
+        "arbiter": arbiter,
+        "all_matched": all_matched,
+        "total_mismatches": total_mismatches,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _extract_lifecycle_rust_parity(
+    raw: Any,
+    *,
+    model_sha256: str,
+    pool_count: int,
+    min_observations: int,
+) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    label = "opportunity_lifecycle.rust_lifecycle_shadow"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    if raw.get("mode") != "shadow":
+        raise ValueError(f"{label}.mode must be 'shadow'")
+    _require_locked_non_authority(raw, label)
+
+    python_model_sha256 = _reth_req_sha256(raw, "python_model_sha256", label)
+    if python_model_sha256 != model_sha256:
+        raise ValueError(f"{label}.python_model_sha256 conflicts with lifecycle_model.model_sha256")
+    raw_rust_sha = raw.get("rust_model_sha256")
+    rust_model_sha256: str | None = (
+        None
+        if raw_rust_sha is None
+        else _validate_clean_nonempty_str(raw_rust_sha, f"{label}.rust_model_sha256")
+    )
+
+    exact_model_sha256_matched = _reth_req_bool(raw, "exact_model_sha256_matched", label)
+    if exact_model_sha256_matched and (
+        rust_model_sha256 is None
+        or _SHA256_RE.fullmatch(rust_model_sha256) is None
+        or rust_model_sha256 != python_model_sha256
+    ):
+        raise ValueError(f"{label}.exact_model_sha256_matched conflicts with model digests")
+    exact_dict_matched = _reth_req_bool(raw, "exact_dict_matched", label)
+    if exact_dict_matched and not exact_model_sha256_matched:
+        raise ValueError(
+            f"{label}.exact_dict_matched cannot be true when exact_model_sha256_matched is false"
+        )
+
+    observations_count = _reth_req_nonneg_int(raw, "observations_count", label)
+    if observations_count < min_observations:
+        raise ValueError(f"{label}.observations_count is below observed pool count sum")
+    rust_pool_count = _reth_req_nonneg_int(raw, "pool_count", label)
+    if rust_pool_count != pool_count:
+        raise ValueError(f"{label}.pool_count conflicts with lifecycle_model.pool_count")
+
+    python_lifecycle_us = _reth_req_nonneg_int(raw, "python_lifecycle_us", label)
+    rust_lifecycle_us = _reth_req_nonneg_int(raw, "rust_lifecycle_us", label)
+    speedup_ratio = _parse_opt_int_speedup_ratio(raw.get("speedup_ratio"), f"{label}.speedup_ratio")
+
+    mismatches_count = _reth_req_nonneg_int(raw, "mismatches_count", label)
+    all_matched = exact_model_sha256_matched and exact_dict_matched
+    if all_matched and mismatches_count != 0:
+        raise ValueError(f"{label}.mismatches_count must be 0 when parity matched")
+    if not all_matched and mismatches_count == 0:
+        raise ValueError(f"{label}.mismatches_count must be >= 1 when parity diverged")
+
+    return {
+        "mode": "shadow",
+        "exact_model_sha256_matched": exact_model_sha256_matched,
+        "exact_dict_matched": exact_dict_matched,
+        "python_model_sha256": python_model_sha256,
+        "rust_model_sha256": rust_model_sha256,
+        "observations_count": observations_count,
+        "pool_count": rust_pool_count,
+        "python_lifecycle_us": python_lifecycle_us,
+        "rust_lifecycle_us": rust_lifecycle_us,
+        "speedup_ratio": speedup_ratio,
+        "mismatches_count": mismatches_count,
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -2604,7 +2943,15 @@ def _ingest_opportunity_lifecycle(path: Path) -> dict[str, Any]:
     if slow_to_fast_flips > merged_blocks_count:
         raise ValueError("opportunity lifecycle slow_to_fast_flips exceeds merged_blocks_count")
 
-    return {
+    min_observations = sum(item["observations_count"] for item in pools_summary.values())
+    rust_parity = _extract_lifecycle_rust_parity(
+        doc.get("rust_lifecycle_shadow"),
+        model_sha256=model_sha256,
+        pool_count=pool_count,
+        min_observations=min_observations,
+    )
+
+    out: dict[str, Any] = {
         "available": True,
         "schema": _OPPORTUNITY_LIFECYCLE_REPORT_SCHEMA,
         "report_sha256": doc["report_sha256"],
@@ -2614,6 +2961,357 @@ def _ingest_opportunity_lifecycle(path: Path) -> dict[str, Any]:
         "tier_counts": tier_counts,
         "slow_to_fast_flips": slow_to_fast_flips,
         "pools_summary": pools_summary,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+    if rust_parity is not None:
+        out["rust_parity"] = rust_parity
+    return out
+
+
+def _validate_attribution_route_counts(
+    raw: Any,
+    *,
+    expected_total: int,
+    label: str,
+) -> dict[str, int]:
+    if not isinstance(raw, dict) or set(raw) != _ATTRIBUTION_ROUTE_CLASS_SET:
+        raise ValueError(f"{label} must carry exact 5 route classes")
+    counts = {rc: _reth_req_nonneg_int(raw, rc, label) for rc in _ATTRIBUTION_ROUTE_CLASSES}
+    if sum(counts.values()) != expected_total:
+        raise ValueError(f"{label} sum disagrees with total receipts ({expected_total})")
+    return counts
+
+
+def _validate_attribution_share_bps(
+    raw: Any,
+    *,
+    counts: dict[str, int],
+    total: int,
+    label: str,
+) -> dict[str, int]:
+    if not isinstance(raw, dict) or set(raw) != _ATTRIBUTION_ROUTE_CLASS_SET:
+        raise ValueError(f"{label} must carry exact 5 route classes")
+    shares: dict[str, int] = {}
+    for rc in _ATTRIBUTION_ROUTE_CLASSES:
+        bps = _reth_req_bps_int(raw, rc, label)
+        expected = (counts[rc] * _LIFECYCLE_BPS_DENOM) // total if total > 0 else 0
+        if bps != expected:
+            raise ValueError(f"{label}.{rc} ({bps}) disagrees with floor bps ({expected})")
+        shares[rc] = bps
+    return shares
+
+
+def _validate_str_nonneg_int_map(raw: Any, label: str) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    out: dict[str, int] = {}
+    for key, count in sorted(raw.items()):
+        clean_key = _validate_clean_nonempty_str(key, f"{label} key")
+        if type(count) is not int or count < 0:
+            raise ValueError(f"{label}[{clean_key!r}] must be a non-negative strict integer")
+        out[clean_key] = count
+    return out
+
+
+def _validate_attribution_matrix(
+    raw: Any,
+    *,
+    expected_keys: tuple[str, ...],
+    expected_key_set: frozenset[str],
+    label: str,
+) -> tuple[dict[str, dict[str, Any]], int, dict[str, int], int]:
+    if not isinstance(raw, dict) or set(raw) != expected_key_set:
+        raise ValueError(f"{label} must carry exact bucket keys {list(expected_keys)!r}")
+    normalized: dict[str, dict[str, Any]] = {}
+    total_receipts_sum = 0
+    class_sums: dict[str, int] = dict.fromkeys(_ATTRIBUTION_ROUTE_CLASSES, 0)
+    burned_wei_sum = 0
+    for bucket_key in expected_keys:
+        bucket = raw[bucket_key]
+        b_label = f"{label}[{bucket_key}]"
+        if not isinstance(bucket, dict):
+            raise ValueError(f"{b_label} must be a JSON object")
+        min_wei = _reth_opt_uint_str(bucket, "min_wei", b_label)
+        max_wei = _reth_opt_uint_str(bucket, "max_wei_exclusive", b_label)
+        if min_wei is not None and max_wei is not None and int(max_wei) <= int(min_wei):
+            raise ValueError(f"{b_label}.max_wei_exclusive must exceed min_wei")
+        total_receipts = _reth_req_nonneg_int(bucket, "total_receipts", b_label)
+        rc_counts = _validate_attribution_route_counts(
+            bucket.get("route_class_counts"),
+            expected_total=total_receipts,
+            label=f"{b_label}.route_class_counts",
+        )
+        rc_shares = _validate_attribution_share_bps(
+            bucket.get("route_class_share_bps"),
+            counts=rc_counts,
+            total=total_receipts,
+            label=f"{b_label}.route_class_share_bps",
+        )
+        burned_wei = _reth_req_uint_str(bucket, "total_reth_burned_wei", b_label)
+        if total_receipts == 0 and burned_wei != "0":
+            raise ValueError(f"{b_label}.total_reth_burned_wei must be '0' when total_receipts=0")
+        total_receipts_sum += total_receipts
+        for rc in _ATTRIBUTION_ROUTE_CLASSES:
+            class_sums[rc] += rc_counts[rc]
+        burned_wei_sum += int(burned_wei)
+        normalized[bucket_key] = {
+            "total_receipts": total_receipts,
+            "route_class_counts": rc_counts,
+            "route_class_share_bps": rc_shares,
+            "total_reth_burned_wei": burned_wei,
+        }
+    return normalized, total_receipts_sum, class_sums, burned_wei_sum
+
+
+def _ingest_reth_campaign_attribution(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth campaign attribution"
+    )
+    _require_nested_non_authority(doc, "reth campaign attribution", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth campaign attribution")
+    if doc.get("schema") != _CAMPAIGN_ATTRIBUTION_SCHEMA:
+        raise ValueError(
+            f"reth campaign attribution schema must be {_CAMPAIGN_ATTRIBUTION_SCHEMA!r}"
+        )
+    chain_id = _reth_req_nonneg_int(doc, "chain_id", "reth_campaign_attribution")
+    if chain_id != 1:
+        raise ValueError("reth campaign attribution chain_id must be 1")
+    requests_used = _reth_req_nonneg_int(doc, "requests_used", "reth_campaign_attribution")
+    if requests_used != 0:
+        raise ValueError("reth campaign attribution requests_used must be 0")
+
+    runs_scanned = _reth_req_nonneg_int(doc, "runs_scanned", "reth_campaign_attribution")
+    if runs_scanned < 1:
+        raise ValueError("reth campaign attribution runs_scanned must be >= 1")
+    raw_logs_verified_runs = _reth_req_nonneg_int(
+        doc, "raw_logs_verified_runs", "reth_campaign_attribution"
+    )
+    if raw_logs_verified_runs > runs_scanned:
+        raise ValueError("reth campaign attribution raw_logs_verified_runs exceeds runs_scanned")
+
+    from_block = _reth_opt_nonneg_int(doc, "from_block", "reth_campaign_attribution")
+    to_block = _reth_opt_nonneg_int(doc, "to_block", "reth_campaign_attribution")
+    if (from_block is None) != (to_block is None):
+        raise ValueError("reth campaign attribution from_block and to_block must match nullability")
+    if from_block is not None and to_block is not None and to_block < from_block:
+        raise ValueError("reth campaign attribution to_block precedes from_block")
+
+    raw_run_digests = doc.get("run_digests")
+    if raw_run_digests is not None and (
+        not isinstance(raw_run_digests, list)
+        or len(raw_run_digests) != runs_scanned
+        or not all(isinstance(item, dict) for item in raw_run_digests)
+    ):
+        raise ValueError("reth campaign attribution run_digests must match runs_scanned")
+
+    summary = doc.get("summary")
+    if not isinstance(summary, dict):
+        raise ValueError("reth campaign attribution summary must be a JSON object")
+
+    unique_receipts = _reth_req_nonneg_int(
+        summary, "unique_receipts", "reth_campaign_attribution.summary"
+    )
+    conservation_verified_count = _reth_req_nonneg_int(
+        summary, "conservation_verified_count", "reth_campaign_attribution.summary"
+    )
+    if conservation_verified_count > unique_receipts:
+        raise ValueError(
+            "reth campaign attribution conservation_verified_count exceeds unique_receipts"
+        )
+
+    route_class_counts = _validate_attribution_route_counts(
+        summary.get("route_class_counts"),
+        expected_total=unique_receipts,
+        label="reth_campaign_attribution.summary.route_class_counts",
+    )
+    route_class_share_bps = _validate_attribution_share_bps(
+        summary.get("route_class_share_bps"),
+        counts=route_class_counts,
+        total=unique_receipts,
+        label="reth_campaign_attribution.summary.route_class_share_bps",
+    )
+
+    raw_rc_burned = summary.get("route_class_reth_burned_wei")
+    if not isinstance(raw_rc_burned, dict) or set(raw_rc_burned) != _ATTRIBUTION_ROUTE_CLASS_SET:
+        raise ValueError(
+            "reth campaign attribution route_class_reth_burned_wei must carry exact 5 route classes"
+        )
+    route_class_reth_burned_wei = {
+        rc: _reth_req_uint_str(
+            raw_rc_burned,
+            rc,
+            "reth_campaign_attribution.summary.route_class_reth_burned_wei",
+        )
+        for rc in _ATTRIBUTION_ROUTE_CLASSES
+    }
+    for rc in _ATTRIBUTION_ROUTE_CLASSES:
+        if route_class_counts[rc] == 0 and route_class_reth_burned_wei[rc] != "0":
+            raise ValueError(
+                f"reth campaign attribution route_class_reth_burned_wei.{rc} must be '0' "
+                "when route_class_counts is 0"
+            )
+    total_reth_burned_wei = _reth_req_uint_str(
+        summary, "total_reth_burned_wei", "reth_campaign_attribution.summary"
+    )
+    total_reth_burned_int = int(total_reth_burned_wei)
+    if sum(int(v) for v in route_class_reth_burned_wei.values()) != total_reth_burned_int:
+        raise ValueError(
+            "reth campaign attribution route_class_reth_burned_wei sum disagrees with total"
+        )
+    total_eth_redeemed_wei = _reth_req_uint_str(
+        summary, "total_eth_redeemed_wei", "reth_campaign_attribution.summary"
+    )
+    if unique_receipts == 0 and total_eth_redeemed_wei != "0":
+        raise ValueError(
+            "reth campaign attribution total_eth_redeemed_wei must be '0' with 0 receipts"
+        )
+
+    direct_pool_counts = _validate_str_nonneg_int_map(
+        summary.get("direct_pool_counts"),
+        "reth_campaign_attribution.summary.direct_pool_counts",
+    )
+    wsteth_pool_pair_counts = _validate_str_nonneg_int_map(
+        summary.get("wsteth_pool_pair_counts"),
+        "reth_campaign_attribution.summary.wsteth_pool_pair_counts",
+    )
+
+    (
+        base_fee_regime_matrix,
+        bf_total,
+        bf_class_totals,
+        bf_burned_sum,
+    ) = _validate_attribution_matrix(
+        summary.get("base_fee_regime_matrix"),
+        expected_keys=_ATTRIBUTION_BASE_FEE_BUCKETS,
+        expected_key_set=_ATTRIBUTION_BASE_FEE_BUCKET_SET,
+        label="reth_campaign_attribution.summary.base_fee_regime_matrix",
+    )
+    if bf_total != unique_receipts:
+        raise ValueError(
+            "reth campaign attribution base_fee_regime_matrix total disagrees with unique_receipts"
+        )
+    if bf_class_totals != route_class_counts:
+        raise ValueError(
+            "reth campaign attribution base_fee_regime_matrix class sums disagree with summary"
+        )
+    if bf_burned_sum != total_reth_burned_int:
+        raise ValueError(
+            "reth campaign attribution base_fee_regime_matrix burned wei disagrees with total"
+        )
+
+    unknown_burn_size_count = _reth_req_nonneg_int(
+        summary, "unknown_burn_size_count", "reth_campaign_attribution.summary"
+    )
+    if unknown_burn_size_count > unique_receipts:
+        raise ValueError(
+            "reth campaign attribution unknown_burn_size_count exceeds unique_receipts"
+        )
+
+    (
+        burn_size_matrix,
+        bs_total,
+        bs_class_totals,
+        bs_burned_sum,
+    ) = _validate_attribution_matrix(
+        summary.get("burn_size_matrix"),
+        expected_keys=_ATTRIBUTION_BURN_SIZE_BUCKETS,
+        expected_key_set=_ATTRIBUTION_BURN_SIZE_BUCKET_SET,
+        label="reth_campaign_attribution.summary.burn_size_matrix",
+    )
+    if bs_total != unique_receipts - unknown_burn_size_count:
+        raise ValueError(
+            "reth campaign attribution burn_size_matrix total disagrees with known-size receipts"
+        )
+    if any(bs_class_totals[rc] > route_class_counts[rc] for rc in _ATTRIBUTION_ROUTE_CLASSES):
+        raise ValueError(
+            "reth campaign attribution burn_size_matrix class sum exceeds route_class_counts"
+        )
+    if bs_burned_sum != total_reth_burned_int:
+        raise ValueError(
+            "reth campaign attribution burn_size_matrix burned wei disagrees with total"
+        )
+
+    raw_top_burners = summary.get("top_burners")
+    if not isinstance(raw_top_burners, list) or len(raw_top_burners) > _MAX_ATTRIBUTION_TOP_BURNERS:
+        raise ValueError("reth campaign attribution top_burners must be a bounded list")
+    if unique_receipts == 0 and raw_top_burners:
+        raise ValueError("reth campaign attribution top_burners must be empty with 0 receipts")
+
+    top_burners: list[dict[str, Any]] = []
+    seen_burners: set[str] = set()
+    burners_receipt_sum = 0
+    burners_wei_sum = 0
+    for idx, entry in enumerate(raw_top_burners):
+        b_label = f"reth_campaign_attribution.summary.top_burners[{idx}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{b_label} must be a JSON object")
+        address = _validate_clean_nonempty_str(entry.get("address"), f"{b_label}.address")
+        if address in seen_burners:
+            raise ValueError(f"{b_label} duplicates burner address {address!r}")
+        seen_burners.add(address)
+        receipt_count = _reth_req_nonneg_int(entry, "receipt_count", b_label)
+        if receipt_count < 1 or receipt_count > unique_receipts:
+            raise ValueError(f"{b_label}.receipt_count out of bounds")
+        share_bps = _reth_req_bps_int(entry, "share_bps", b_label)
+        expected_share = (receipt_count * _LIFECYCLE_BPS_DENOM) // unique_receipts
+        if abs(share_bps - expected_share) > 1:
+            raise ValueError(f"{b_label}.share_bps conflicts with receipt_count / unique_receipts")
+        burned_wei = _reth_req_uint_str(entry, "total_reth_burned_wei", b_label)
+        burned_wei_int = int(burned_wei)
+        if burned_wei_int > total_reth_burned_int:
+            raise ValueError(f"{b_label}.total_reth_burned_wei exceeds total_reth_burned_wei")
+        raw_burner_rc = entry.get("route_class_counts")
+        burner_rc = (
+            _validate_attribution_route_counts(
+                raw_burner_rc,
+                expected_total=receipt_count,
+                label=f"{b_label}.route_class_counts",
+            )
+            if raw_burner_rc is not None
+            else {}
+        )
+        burners_receipt_sum += receipt_count
+        burners_wei_sum += burned_wei_int
+        top_burners.append(
+            {
+                "address": address,
+                "receipt_count": receipt_count,
+                "share_bps": share_bps,
+                "total_reth_burned_wei": burned_wei,
+                "route_class_counts": burner_rc,
+            }
+        )
+    if burners_receipt_sum > unique_receipts:
+        raise ValueError("reth campaign attribution top_burners receipt sum exceeds total")
+    if burners_wei_sum > total_reth_burned_int:
+        raise ValueError("reth campaign attribution top_burners burned wei sum exceeds total")
+
+    return {
+        "available": True,
+        "schema": _CAMPAIGN_ATTRIBUTION_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "chain_id": 1,
+        "requests_used": 0,
+        "runs_scanned": runs_scanned,
+        "raw_logs_verified_runs": raw_logs_verified_runs,
+        "from_block": from_block,
+        "to_block": to_block,
+        "unique_receipts": unique_receipts,
+        "conservation_verified_count": conservation_verified_count,
+        "route_class_counts": route_class_counts,
+        "route_class_share_bps": route_class_share_bps,
+        "route_class_reth_burned_wei": route_class_reth_burned_wei,
+        "total_reth_burned_wei": total_reth_burned_wei,
+        "total_eth_redeemed_wei": total_eth_redeemed_wei,
+        "direct_pool_counts": direct_pool_counts,
+        "wsteth_pool_pair_counts": wsteth_pool_pair_counts,
+        "base_fee_regime_matrix": base_fee_regime_matrix,
+        "burn_size_matrix": burn_size_matrix,
+        "unknown_burn_size_count": unknown_burn_size_count,
+        "top_burners": top_burners,
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -2642,6 +3340,7 @@ def run_radar(
     reth_wsteth_forward_json: Path | None = None,
     reth_route_arbiter_json: Path | None = None,
     opportunity_lifecycle_json: Path | None = None,
+    reth_campaign_attribution_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -2681,6 +3380,11 @@ def run_radar(
     opportunity_lifecycle_report = (
         _ingest_opportunity_lifecycle(opportunity_lifecycle_json)
         if opportunity_lifecycle_json is not None
+        else None
+    )
+    reth_campaign_attribution_report = (
+        _ingest_reth_campaign_attribution(reth_campaign_attribution_json)
+        if reth_campaign_attribution_json is not None
         else None
     )
 
@@ -2741,6 +3445,8 @@ def run_radar(
         report["reth_route_arbiter"] = reth_route_arbiter_report
     if opportunity_lifecycle_report is not None:
         report["opportunity_lifecycle"] = opportunity_lifecycle_report
+    if reth_campaign_attribution_report is not None:
+        report["reth_campaign_attribution"] = reth_campaign_attribution_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -2775,6 +3481,10 @@ def run_radar(
         manifest["reth_route_arbiter_sha256"] = reth_route_arbiter_report["report_sha256"]
     if opportunity_lifecycle_report is not None:
         manifest["opportunity_lifecycle_sha256"] = opportunity_lifecycle_report["report_sha256"]
+    if reth_campaign_attribution_report is not None:
+        manifest["reth_campaign_attribution_sha256"] = reth_campaign_attribution_report[
+            "report_sha256"
+        ]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -2851,6 +3561,15 @@ def build_parser() -> argparse.ArgumentParser:
             "(report_sha256 and lifecycle_model.model_sha256 verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-campaign-attribution-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional offline rETH multi-run campaign attribution report JSON "
+            "(oasis.reth-campaign-attribution.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -2874,6 +3593,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_wsteth_forward_json=args.reth_wsteth_forward_json,
             reth_route_arbiter_json=args.reth_route_arbiter_json,
             opportunity_lifecycle_json=args.opportunity_lifecycle_json,
+            reth_campaign_attribution_json=args.reth_campaign_attribution_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)

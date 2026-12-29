@@ -1404,3 +1404,913 @@ def test_opportunity_radar_refuses_oversized_opportunity_lifecycle_report(
     assert code == 2
     assert not (out_dir / "radar_report.json").exists()
     assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _mk_attr_bucket(
+    counts: dict[str, int],
+    burned_wei: int,
+    *,
+    min_wei: str | None = None,
+    max_wei_exclusive: str | None = None,
+) -> dict[str, Any]:
+    total = sum(counts.values())
+    bucket: dict[str, Any] = {
+        "total_receipts": total,
+        "route_class_counts": dict(counts),
+        "route_class_share_bps": {
+            rc: ((c * 10_000) // total if total > 0 else 0) for rc, c in counts.items()
+        },
+        "total_reth_burned_wei": str(burned_wei),
+    }
+    if min_wei is not None:
+        bucket["min_wei"] = min_wei
+        bucket["max_wei_exclusive"] = max_wei_exclusive
+    return bucket
+
+
+def _sample_campaign_attribution_body(*, zero_receipts: bool = False) -> dict[str, Any]:
+    zero_rc = {
+        "inventory_only": 0,
+        "direct_eth_reth": 0,
+        "wsteth_two_hop": 0,
+        "other_multi_venue": 0,
+        "unverified_conservation": 0,
+    }
+    if zero_receipts:
+        bf_matrix = {
+            k: _mk_attr_bucket(zero_rc, 0, min_wei=mn, max_wei_exclusive=mx)
+            for k, mn, mx in (
+                ("lt_0_1_gwei", "0", "100000000"),
+                ("0_1_to_0_3_gwei", "100000000", "300000000"),
+                ("0_3_to_0_6_gwei", "300000000", "600000000"),
+                ("0_6_to_1_5_gwei", "600000000", "1500000000"),
+                ("gte_1_5_gwei", "1500000000", None),
+            )
+        }
+        bs_matrix = {
+            k: _mk_attr_bucket(zero_rc, 0, min_wei=mn, max_wei_exclusive=mx)
+            for k, mn, mx in (
+                ("lt_0_05_reth", "0", "50000000000000000"),
+                ("0_05_to_0_2_reth", "50000000000000000", "200000000000000000"),
+                ("0_2_to_1_0_reth", "200000000000000000", "1000000000000000000"),
+                ("gte_1_0_reth", "1000000000000000000", None),
+            )
+        }
+        return {
+            "schema": "oasis.reth-campaign-attribution.v1",
+            "chain_id": 1,
+            "requests_used": 0,
+            "runs_scanned": 2,
+            "raw_logs_verified_runs": 2,
+            "from_block": None,
+            "to_block": None,
+            "summary": {
+                "unique_receipts": 0,
+                "conservation_verified_count": 0,
+                "route_class_counts": dict(zero_rc),
+                "route_class_share_bps": dict(zero_rc),
+                "route_class_reth_burned_wei": dict.fromkeys(zero_rc, "0"),
+                "total_reth_burned_wei": "0",
+                "total_eth_redeemed_wei": "0",
+                "direct_pool_counts": {},
+                "wsteth_pool_pair_counts": {},
+                "base_fee_regime_matrix": bf_matrix,
+                "burn_size_matrix": bs_matrix,
+                "unknown_burn_size_count": 0,
+                "top_burners": [],
+            },
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+            "counts_toward_direct_5bps_gate": False,
+        }
+
+    # 10 receipts total: 9 known-size + 1 unknown-size unverified_conservation
+    rc_counts = {
+        "inventory_only": 3,
+        "direct_eth_reth": 3,
+        "wsteth_two_hop": 2,
+        "other_multi_venue": 1,
+        "unverified_conservation": 1,
+    }
+    rc_wei = {
+        "inventory_only": "1500000000000000000",
+        "direct_eth_reth": "400000000000000000",
+        "wsteth_two_hop": "800000000000000000",
+        "other_multi_venue": "100000000000000000",
+        "unverified_conservation": "0",
+    }
+    total_burned = 2_800_000_000_000_000_000
+    total_redeemed = 3_164_000_000_000_000_000
+
+    bf_matrix = {
+        "lt_0_1_gwei": _mk_attr_bucket(
+            {
+                "inventory_only": 1,
+                "direct_eth_reth": 2,
+                "wsteth_two_hop": 0,
+                "other_multi_venue": 0,
+                "unverified_conservation": 0,
+            },
+            450_000_000_000_000_000,
+            min_wei="0",
+            max_wei_exclusive="100000000",
+        ),
+        "0_1_to_0_3_gwei": _mk_attr_bucket(
+            {
+                "inventory_only": 1,
+                "direct_eth_reth": 1,
+                "wsteth_two_hop": 1,
+                "other_multi_venue": 0,
+                "unverified_conservation": 0,
+            },
+            750_000_000_000_000_000,
+            min_wei="100000000",
+            max_wei_exclusive="300000000",
+        ),
+        "0_3_to_0_6_gwei": _mk_attr_bucket(
+            {
+                "inventory_only": 0,
+                "direct_eth_reth": 0,
+                "wsteth_two_hop": 1,
+                "other_multi_venue": 1,
+                "unverified_conservation": 0,
+            },
+            500_000_000_000_000_000,
+            min_wei="300000000",
+            max_wei_exclusive="600000000",
+        ),
+        "0_6_to_1_5_gwei": _mk_attr_bucket(
+            {
+                "inventory_only": 1,
+                "direct_eth_reth": 0,
+                "wsteth_two_hop": 0,
+                "other_multi_venue": 0,
+                "unverified_conservation": 1,
+            },
+            1_100_000_000_000_000_000,
+            min_wei="600000000",
+            max_wei_exclusive="1500000000",
+        ),
+        "gte_1_5_gwei": _mk_attr_bucket(
+            zero_rc,
+            0,
+            min_wei="1500000000",
+            max_wei_exclusive=None,
+        ),
+    }
+
+    bs_matrix = {
+        "lt_0_05_reth": _mk_attr_bucket(
+            {
+                "inventory_only": 0,
+                "direct_eth_reth": 1,
+                "wsteth_two_hop": 0,
+                "other_multi_venue": 0,
+                "unverified_conservation": 0,
+            },
+            40_000_000_000_000_000,
+            min_wei="0",
+            max_wei_exclusive="50000000000000000",
+        ),
+        "0_05_to_0_2_reth": _mk_attr_bucket(
+            {
+                "inventory_only": 1,
+                "direct_eth_reth": 2,
+                "wsteth_two_hop": 0,
+                "other_multi_venue": 1,
+                "unverified_conservation": 0,
+            },
+            560_000_000_000_000_000,
+            min_wei="50000000000000000",
+            max_wei_exclusive="200000000000000000",
+        ),
+        "0_2_to_1_0_reth": _mk_attr_bucket(
+            {
+                "inventory_only": 1,
+                "direct_eth_reth": 0,
+                "wsteth_two_hop": 2,
+                "other_multi_venue": 0,
+                "unverified_conservation": 0,
+            },
+            1_100_000_000_000_000_000,
+            min_wei="200000000000000000",
+            max_wei_exclusive="1000000000000000000",
+        ),
+        "gte_1_0_reth": _mk_attr_bucket(
+            {
+                "inventory_only": 1,
+                "direct_eth_reth": 0,
+                "wsteth_two_hop": 0,
+                "other_multi_venue": 0,
+                "unverified_conservation": 0,
+            },
+            1_100_000_000_000_000_000,
+            min_wei="1000000000000000000",
+            max_wei_exclusive=None,
+        ),
+    }
+
+    return {
+        "schema": "oasis.reth-campaign-attribution.v1",
+        "chain_id": 1,
+        "requests_used": 0,
+        "campaign_dir": "/tmp/reth-campaign-synthetic",
+        "runs_scanned": 74,
+        "raw_logs_verified_runs": 72,
+        "from_block": 26_700_000,
+        "to_block": 26_735_500,
+        "summary": {
+            "unique_receipts": 10,
+            "conservation_verified_count": 9,
+            "route_class_counts": rc_counts,
+            "route_class_share_bps": {rc: (c * 10_000) // 10 for rc, c in rc_counts.items()},
+            "route_class_reth_burned_wei": rc_wei,
+            "total_reth_burned_wei": str(total_burned),
+            "total_eth_redeemed_wei": str(total_redeemed),
+            "direct_pool_counts": {"ekubo_eth_reth": 2, "univ4_eth_reth": 1},
+            "wsteth_pool_pair_counts": {"0xb89fdd4f->0xf24af07c": 2},
+            "base_fee_regime_matrix": bf_matrix,
+            "burn_size_matrix": bs_matrix,
+            "unknown_burn_size_count": 1,
+            "top_burners": [
+                {
+                    "address": "0x1111111111111111111111111111111111111111",
+                    "receipt_count": 5,
+                    "share_bps": 5_000,
+                    "total_reth_burned_wei": "1800000000000000000",
+                    "route_class_counts": {
+                        "inventory_only": 2,
+                        "direct_eth_reth": 2,
+                        "wsteth_two_hop": 1,
+                        "other_multi_venue": 0,
+                        "unverified_conservation": 0,
+                    },
+                },
+                {
+                    "address": "0x2222222222222222222222222222222222222222",
+                    "receipt_count": 3,
+                    "share_bps": 3_000,
+                    "total_reth_burned_wei": "900000000000000000",
+                    "route_class_counts": {
+                        "inventory_only": 1,
+                        "direct_eth_reth": 1,
+                        "wsteth_two_hop": 1,
+                        "other_multi_venue": 0,
+                        "unverified_conservation": 0,
+                    },
+                },
+            ],
+        },
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _sample_rust_two_hop_shadow(
+    *,
+    blocks_compared: int = 45,
+    blocks_mismatched: int = 0,
+    total_mismatches: int = 0,
+    max_abs_diff_wei: str = "0",
+) -> dict[str, Any]:
+    blocks_exact = blocks_compared - blocks_mismatched
+    all_matched = (
+        blocks_compared > 0
+        and blocks_mismatched == 0
+        and total_mismatches == 0
+        and max_abs_diff_wei == "0"
+    )
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_exact_zero_wei": blocks_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_rungs_compared": blocks_compared * 12,
+        "total_mismatches": total_mismatches,
+        "max_abs_diff_wei": max_abs_diff_wei,
+        "median_python_us": 620,
+        "median_rust_us": 44,
+        "total_python_us": 620 * blocks_compared,
+        "total_rust_us": 44 * blocks_compared,
+        "speedup_ratio": {"numerator": 155, "denominator": 11},
+        "all_zero_wei_matched": all_matched,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _sample_rust_arbiter_shadow(
+    *,
+    blocks_compared: int = 45,
+    blocks_mismatched: int = 0,
+    total_mismatches: int = 0,
+) -> dict[str, Any]:
+    blocks_exact = blocks_compared - blocks_mismatched
+    all_matched = blocks_compared > 0 and blocks_mismatched == 0 and total_mismatches == 0
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_exact_sha256_matched": blocks_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_stress_regimes_compared": blocks_compared * 7,
+        "total_crossovers_compared": blocks_compared * 3,
+        "total_mismatches": total_mismatches,
+        "all_exact_sha256_matched": all_matched,
+        "median_python_us": 1_820,
+        "median_rust_us": 156,
+        "total_python_us": 1_820 * blocks_compared,
+        "total_rust_us": 156 * blocks_compared,
+        "speedup_ratio": {"numerator": 35, "denominator": 3},
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _sample_rust_lifecycle_shadow(
+    *,
+    model_sha256: str,
+    pool_count: int = 3,
+    observations_count: int = 31,
+    divergent: bool = False,
+) -> dict[str, Any]:
+    rust_sha = sha256_hex(b"divergent-rust-lifecycle") if divergent else model_sha256
+    return {
+        "mode": "shadow",
+        "exact_model_sha256_matched": not divergent,
+        "exact_dict_matched": not divergent,
+        "python_model_sha256": model_sha256,
+        "rust_model_sha256": rust_sha,
+        "observations_count": observations_count,
+        "pool_count": pool_count,
+        "python_lifecycle_us": 5_600,
+        "rust_lifecycle_us": 360,
+        "speedup_ratio": {"numerator": 140, "denominator": 9},
+        "mismatches_count": 1 if divergent else 0,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def test_opportunity_radar_ingests_campaign_attribution_and_omission_compat(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_795_000_000_000
+
+    # 1. Omission backward-compatibility.
+    out_plain = tmp_path / "radar-no-attribution"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_plain),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+            ]
+        )
+        == 0
+    )
+    plain_report = json.loads((out_plain / "radar_report.json").read_bytes())
+    plain_manifest = json.loads((out_plain / "evidence_manifest.json").read_bytes())
+    assert "reth_campaign_attribution" not in plain_report
+    assert "reth_campaign_attribution_sha256" not in plain_manifest
+
+    # 2. Ingest sealed oasis.reth-campaign-attribution.v1 via CLI and verify FastAPI routes.
+    attr_body = _sample_campaign_attribution_body()
+    attr_path = tmp_path / "campaign_attribution.json"
+    attr_path.write_bytes(_seal_report(attr_body))
+    expected_sha = sha256_hex(canonical_json(attr_body))
+
+    out_attr = tmp_path / "radar-with-attribution"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_attr),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-campaign-attribution-json",
+                str(attr_path),
+            ]
+        )
+        == 0
+    )
+    rep = json.loads((out_attr / "radar_report.json").read_bytes())
+    man = json.loads((out_attr / "evidence_manifest.json").read_bytes())
+    assert man["reth_campaign_attribution_sha256"] == expected_sha
+    assert rep["execution_eligible"] is False
+
+    ca = rep["reth_campaign_attribution"]
+    _assert_no_floats(ca)
+    assert ca["available"] is True
+    assert ca["schema"] == "oasis.reth-campaign-attribution.v1"
+    assert ca["report_sha256"] == expected_sha
+    assert ca["chain_id"] == 1
+    assert ca["requests_used"] == 0
+    assert ca["runs_scanned"] == 74
+    assert ca["raw_logs_verified_runs"] == 72
+    assert ca["from_block"] == 26_700_000
+    assert ca["to_block"] == 26_735_500
+    assert ca["unique_receipts"] == 10
+    assert ca["conservation_verified_count"] == 9
+    assert ca["unknown_burn_size_count"] == 1
+    assert ca["total_reth_burned_wei"] == "2800000000000000000"
+    assert ca["total_eth_redeemed_wei"] == "3164000000000000000"
+    assert ca["route_class_counts"]["wsteth_two_hop"] == 2
+    assert ca["route_class_share_bps"]["direct_eth_reth"] == 3_000
+    assert ca["direct_pool_counts"] == {"ekubo_eth_reth": 2, "univ4_eth_reth": 1}
+    assert ca["wsteth_pool_pair_counts"] == {"0xb89fdd4f->0xf24af07c": 2}
+    assert len(ca["top_burners"]) == 2
+    assert ca["counts_toward_direct_5bps_gate"] is False
+    assert ca["execution_eligible"] is False
+    assert ca["release_permitted"] is False
+    assert ca["promotion_evaluated"] is False
+
+    cfg_path = tmp_path / "server_attr.toml"
+    ops_db = tmp_path / "ops_attr.db"
+    cfg_path.write_text(
+        f'ops_token_required = false\n[databases]\nops = "{ops_db}"\nradar_run = "{out_attr}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_server_config(cfg_path)
+    app = create_app(replace(cfg, databases=replace(cfg.databases, radar_run=out_attr)))
+    with TestClient(app) as client:
+        r_sum = client.get("/api/v1/radar/summary")
+        assert r_sum.status_code == 200
+        assert r_sum.json()["engine_count"] == 8
+        assert "reth_campaign_attribution" in r_sum.json()["engine_names"]
+        assert r_sum.json()["reth_campaign_attribution"] == ca
+
+        r_eng = client.get("/api/v1/radar/engines", params={"name": "reth_campaign_attribution"})
+        assert r_eng.status_code == 200
+        assert r_eng.json()["engines"]["reth_campaign_attribution"] == ca
+
+        r_reth = client.get("/api/v1/radar/reth-burn")
+        assert r_reth.status_code == 200
+        assert r_reth.json()["reth_campaign_attribution"] == ca
+
+    # 3. Direct run_radar with zero-receipt attribution report (null block bounds).
+    zero_body = _sample_campaign_attribution_body(zero_receipts=True)
+    zero_path = tmp_path / "campaign_attribution_zero.json"
+    zero_path.write_bytes(_seal_report(zero_body))
+    out_zero = tmp_path / "radar-attr-zero"
+    manifest_zero = run_radar(
+        mode="synthetic",
+        out_dir=out_zero,
+        now_ms=now_ms,
+        bench_iters=5,
+        reth_campaign_attribution_json=zero_path,
+    )
+    assert manifest_zero["reth_campaign_attribution_sha256"] == sha256_hex(
+        canonical_json(zero_body)
+    )
+    rep_zero = json.loads((out_zero / "radar_report.json").read_bytes())
+    assert rep_zero["reth_campaign_attribution"]["unique_receipts"] == 0
+    assert rep_zero["reth_campaign_attribution"]["from_block"] is None
+    assert rep_zero["reth_campaign_attribution"]["to_block"] is None
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "tampered_report_sha256",
+        "wrong_schema",
+        "chain_id_not_1",
+        "requests_used_nonzero",
+        "runs_scanned_zero",
+        "raw_logs_exceeds_runs",
+        "to_block_precedes_from_block",
+        "from_block_only_null",
+        "execution_eligible_true",
+        "release_permitted_true",
+        "promotion_evaluated_true",
+        "direct_gate_true",
+        "nested_flag_true",
+        "float_literal",
+        "symlink",
+        "missing_file",
+        "malformed_json",
+        "duplicate_key",
+        "conservation_exceeds_receipts",
+        "route_class_sum_mismatch",
+        "route_class_share_bps_mismatch",
+        "route_class_burned_wei_sum_mismatch",
+        "base_fee_matrix_total_mismatch",
+        "burn_size_matrix_total_mismatch",
+        "top_burner_duplicate_address",
+        "top_burner_share_mismatch",
+        "zero_receipts_nonzero_eth",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_or_invalid_campaign_attribution_reports(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    attr_path = tmp_path / f"attr_{tamper_case}.json"
+    body = (
+        copy.deepcopy(_sample_campaign_attribution_body(zero_receipts=True))
+        if tamper_case == "zero_receipts_nonzero_eth"
+        else copy.deepcopy(_sample_campaign_attribution_body())
+    )
+
+    if tamper_case == "tampered_report_sha256":
+        sealed = json.loads(_seal_report(body))
+        sealed["runs_scanned"] = 999
+        attr_path.write_bytes(canonical_json(sealed))
+    elif tamper_case == "wrong_schema":
+        body["schema"] = "oasis.reth-campaign-attribution.v99"
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "chain_id_not_1":
+        body["chain_id"] = 8453
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "requests_used_nonzero":
+        body["requests_used"] = 1
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "runs_scanned_zero":
+        body["runs_scanned"] = 0
+        body["raw_logs_verified_runs"] = 0
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "raw_logs_exceeds_runs":
+        body["raw_logs_verified_runs"] = 75
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "to_block_precedes_from_block":
+        body["to_block"] = body["from_block"] - 1
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "from_block_only_null":
+        body["from_block"] = None
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "execution_eligible_true":
+        body["execution_eligible"] = True
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "release_permitted_true":
+        body["release_permitted"] = True
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "promotion_evaluated_true":
+        body["promotion_evaluated"] = True
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "direct_gate_true":
+        body["counts_toward_direct_5bps_gate"] = True
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "nested_flag_true":
+        body["summary"]["execution_eligible"] = True
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "float_literal":
+        attr_path.write_bytes(
+            b'{"schema":"oasis.reth-campaign-attribution.v1","chain_id":1,"requests_used":0,'
+            b'"execution_eligible":false,"release_permitted":false,"share":0.5}'
+        )
+    elif tamper_case == "symlink":
+        real = tmp_path / f"attr_real_{tamper_case}.json"
+        real.write_bytes(_seal_report(body))
+        attr_path.symlink_to(real)
+    elif tamper_case == "missing_file":
+        pass
+    elif tamper_case == "malformed_json":
+        attr_path.write_bytes(b"{bad json")
+    elif tamper_case == "duplicate_key":
+        attr_path.write_bytes(
+            b'{"schema":"oasis.reth-campaign-attribution.v1","chain_id":1,"chain_id":1,'
+            b'"execution_eligible":false,"release_permitted":false}'
+        )
+    elif tamper_case == "conservation_exceeds_receipts":
+        body["summary"]["conservation_verified_count"] = 11
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "route_class_sum_mismatch":
+        body["summary"]["route_class_counts"]["direct_eth_reth"] = 4
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "route_class_share_bps_mismatch":
+        body["summary"]["route_class_share_bps"]["direct_eth_reth"] = 9_999
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "route_class_burned_wei_sum_mismatch":
+        body["summary"]["route_class_reth_burned_wei"]["direct_eth_reth"] = "400000000000000001"
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "base_fee_matrix_total_mismatch":
+        body["summary"]["base_fee_regime_matrix"]["gte_1_5_gwei"]["total_receipts"] = 1
+        body["summary"]["base_fee_regime_matrix"]["gte_1_5_gwei"]["route_class_counts"][
+            "inventory_only"
+        ] = 1
+        body["summary"]["base_fee_regime_matrix"]["gte_1_5_gwei"]["route_class_share_bps"][
+            "inventory_only"
+        ] = 10_000
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "burn_size_matrix_total_mismatch":
+        body["summary"]["unknown_burn_size_count"] = 2
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "top_burner_duplicate_address":
+        body["summary"]["top_burners"][1]["address"] = body["summary"]["top_burners"][0]["address"]
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "top_burner_share_mismatch":
+        body["summary"]["top_burners"][0]["share_bps"] = 9_000
+        attr_path.write_bytes(_seal_report(body))
+    elif tamper_case == "zero_receipts_nonzero_eth":
+        body["summary"]["total_eth_redeemed_wei"] = "1"
+        attr_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused-attr-{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--reth-campaign-attribution-json",
+            str(attr_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def test_opportunity_radar_ingests_dual_rust_parity_on_arbiter_and_lifecycle(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_795_000_000_000
+
+    # 1. Both dual-Rust shadows on joint arbiter + Rust lifecycle shadow on lifecycle report.
+    joint_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    joint_body["rust_two_hop_shadow"] = _sample_rust_two_hop_shadow()
+    joint_body["rust_arbiter_shadow"] = _sample_rust_arbiter_shadow()
+    joint_path = tmp_path / "joint_dual_rust.json"
+    joint_path.write_bytes(_seal_report(joint_body))
+
+    lc_body = copy.deepcopy(_sample_opportunity_lifecycle_body())
+    model_sha = lc_body["lifecycle_model"]["model_sha256"]
+    lc_body["rust_lifecycle_shadow"] = _sample_rust_lifecycle_shadow(
+        model_sha256=model_sha, pool_count=3, observations_count=31, divergent=False
+    )
+    lc_path = tmp_path / "lifecycle_rust.json"
+    lc_path.write_bytes(_seal_report(lc_body))
+
+    out_dir = tmp_path / "radar-dual-rust"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_dir),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(joint_path),
+                "--opportunity-lifecycle-json",
+                str(lc_path),
+            ]
+        )
+        == 0
+    )
+    rep = json.loads((out_dir / "radar_report.json").read_bytes())
+    ra_rp = rep["reth_route_arbiter"]["rust_parity"]
+    _assert_no_floats(ra_rp)
+    assert ra_rp["mode"] == "shadow"
+    assert ra_rp["all_matched"] is True
+    assert ra_rp["total_mismatches"] == 0
+    assert ra_rp["two_hop"]["blocks_exact_zero_wei"] == 45
+    assert ra_rp["two_hop"]["median_rust_us"] == 44
+    assert ra_rp["arbiter"]["blocks_exact_sha256_matched"] == 45
+    assert ra_rp["arbiter"]["median_rust_us"] == 156
+    assert ra_rp["execution_eligible"] is False
+    assert ra_rp["counts_toward_direct_5bps_gate"] is False
+
+    lc_rp = rep["opportunity_lifecycle"]["rust_parity"]
+    _assert_no_floats(lc_rp)
+    assert lc_rp["mode"] == "shadow"
+    assert lc_rp["exact_model_sha256_matched"] is True
+    assert lc_rp["exact_dict_matched"] is True
+    assert lc_rp["python_model_sha256"] == model_sha
+    assert lc_rp["rust_model_sha256"] == model_sha
+    assert lc_rp["mismatches_count"] == 0
+    assert lc_rp["rust_lifecycle_us"] == 360
+    assert lc_rp["speedup_ratio"] == {"numerator": 140, "denominator": 9}
+    assert lc_rp["execution_eligible"] is False
+
+    cfg_path = tmp_path / "server_dual.toml"
+    ops_db = tmp_path / "ops_dual.db"
+    cfg_path.write_text(
+        f'ops_token_required = false\n[databases]\nops = "{ops_db}"\nradar_run = "{out_dir}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_server_config(cfg_path)
+    app = create_app(replace(cfg, databases=replace(cfg.databases, radar_run=out_dir)))
+    with TestClient(app) as client:
+        for endpoint in ("/api/v1/radar/summary", "/api/v1/radar/reth-burn"):
+            data = client.get(endpoint).json()
+            assert data["reth_route_arbiter"]["rust_parity"] == ra_rp
+            assert data["opportunity_lifecycle"]["rust_parity"] == lc_rp
+        eng = client.get("/api/v1/radar/engines").json()["engines"]
+        assert eng["reth_route_arbiter"]["rust_parity"] == ra_rp
+        assert eng["opportunity_lifecycle"]["rust_parity"] == lc_rp
+
+    # 2. Honest divergent parity + single-engine arbiter parity are faithfully recorded.
+    div_joint = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    div_joint["rust_two_hop_shadow"] = _sample_rust_two_hop_shadow(
+        blocks_compared=45, blocks_mismatched=1, total_mismatches=2, max_abs_diff_wei="500"
+    )
+    div_joint_path = tmp_path / "joint_div.json"
+    div_joint_path.write_bytes(_seal_report(div_joint))
+
+    div_lc = copy.deepcopy(_sample_opportunity_lifecycle_body())
+    div_lc["rust_lifecycle_shadow"] = _sample_rust_lifecycle_shadow(
+        model_sha256=div_lc["lifecycle_model"]["model_sha256"],
+        pool_count=3,
+        observations_count=31,
+        divergent=True,
+    )
+    div_lc_path = tmp_path / "lc_div.json"
+    div_lc_path.write_bytes(_seal_report(div_lc))
+
+    out_div = tmp_path / "radar-div-rust"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_div),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(div_joint_path),
+                "--opportunity-lifecycle-json",
+                str(div_lc_path),
+            ]
+        )
+        == 0
+    )
+    rep_div = json.loads((out_div / "radar_report.json").read_bytes())
+    assert rep_div["reth_route_arbiter"]["rust_parity"]["all_matched"] is False
+    assert rep_div["reth_route_arbiter"]["rust_parity"]["arbiter"] is None
+    assert rep_div["reth_route_arbiter"]["rust_parity"]["total_mismatches"] == 2
+    assert rep_div["opportunity_lifecycle"]["rust_parity"]["exact_model_sha256_matched"] is False
+    assert rep_div["opportunity_lifecycle"]["rust_parity"]["mismatches_count"] == 1
+
+    # 3. Track 1 broken-seal / missing rust_model_sha256 honest divergence is accepted cleanly.
+    null_sha_lc = copy.deepcopy(_sample_opportunity_lifecycle_body())
+    null_sha_shadow = _sample_rust_lifecycle_shadow(
+        model_sha256=null_sha_lc["lifecycle_model"]["model_sha256"],
+        pool_count=3,
+        observations_count=31,
+        divergent=True,
+    )
+    null_sha_shadow["rust_model_sha256"] = None
+    null_sha_lc["rust_lifecycle_shadow"] = null_sha_shadow
+    null_sha_path = tmp_path / "lc_null_rust_sha.json"
+    null_sha_path.write_bytes(_seal_report(null_sha_lc))
+    out_null_sha = tmp_path / "radar-null-rust-sha"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_null_sha),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--opportunity-lifecycle-json",
+                str(null_sha_path),
+            ]
+        )
+        == 0
+    )
+    rep_null_sha = json.loads((out_null_sha / "radar_report.json").read_bytes())
+    assert rep_null_sha["opportunity_lifecycle"]["rust_parity"]["rust_model_sha256"] is None
+    assert rep_null_sha["opportunity_lifecycle"]["rust_parity"]["mismatches_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("target", "tamper_case"),
+    [
+        ("arbiter", "two_hop_bad_mode"),
+        ("arbiter", "two_hop_execution_eligible_true"),
+        ("arbiter", "two_hop_direct_gate_true"),
+        ("arbiter", "two_hop_all_matched_lies"),
+        ("arbiter", "two_hop_blocks_exceed_evaluated"),
+        ("arbiter", "two_hop_nonzero_diff_with_zero_mismatches"),
+        ("arbiter", "arbiter_bad_mode"),
+        ("arbiter", "arbiter_mismatches_conflict"),
+        ("arbiter", "arbiter_speedup_zero_den"),
+        ("lifecycle", "lifecycle_bad_mode"),
+        ("lifecycle", "lifecycle_python_sha_mismatch"),
+        ("lifecycle", "lifecycle_exact_sha_lies"),
+        ("lifecycle", "lifecycle_exact_dict_without_sha"),
+        ("lifecycle", "lifecycle_zero_mismatches_on_divergence"),
+        ("lifecycle", "lifecycle_nonzero_mismatches_on_match"),
+        ("lifecycle", "lifecycle_pool_count_mismatch"),
+        ("lifecycle", "lifecycle_obs_below_sum"),
+        ("lifecycle", "lifecycle_direct_gate_true"),
+    ],
+)
+def test_opportunity_radar_refuses_tampered_dual_rust_parity(
+    tmp_path: Path,
+    target: str,
+    tamper_case: str,
+) -> None:
+    flag = "--reth-route-arbiter-json" if target == "arbiter" else "--opportunity-lifecycle-json"
+    artifact_path = tmp_path / f"bad_parity_{tamper_case}.json"
+
+    if target == "arbiter":
+        body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+        body["rust_two_hop_shadow"] = _sample_rust_two_hop_shadow()
+        body["rust_arbiter_shadow"] = _sample_rust_arbiter_shadow()
+        if tamper_case == "two_hop_bad_mode":
+            body["rust_two_hop_shadow"]["mode"] = "live"
+        elif tamper_case == "two_hop_execution_eligible_true":
+            body["rust_two_hop_shadow"]["execution_eligible"] = True
+        elif tamper_case == "two_hop_direct_gate_true":
+            body["rust_two_hop_shadow"]["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "two_hop_all_matched_lies":
+            body["rust_two_hop_shadow"]["blocks_exact_zero_wei"] = 44
+            body["rust_two_hop_shadow"]["blocks_mismatched"] = 1
+            body["rust_two_hop_shadow"]["total_mismatches"] = 1
+            body["rust_two_hop_shadow"]["all_zero_wei_matched"] = True
+        elif tamper_case == "two_hop_blocks_exceed_evaluated":
+            body["rust_two_hop_shadow"]["blocks_compared"] = 46
+            body["rust_two_hop_shadow"]["blocks_exact_zero_wei"] = 46
+        elif tamper_case == "two_hop_nonzero_diff_with_zero_mismatches":
+            body["rust_two_hop_shadow"]["max_abs_diff_wei"] = "1"
+        elif tamper_case == "arbiter_bad_mode":
+            body["rust_arbiter_shadow"]["mode"] = "off"
+        elif tamper_case == "arbiter_mismatches_conflict":
+            body["rust_arbiter_shadow"]["total_mismatches"] = 3
+        elif tamper_case == "arbiter_speedup_zero_den":
+            body["rust_arbiter_shadow"]["speedup_ratio"] = {"numerator": 10, "denominator": 0}
+        artifact_path.write_bytes(_seal_report(body))
+    else:
+        body = copy.deepcopy(_sample_opportunity_lifecycle_body())
+        model_sha = body["lifecycle_model"]["model_sha256"]
+        body["rust_lifecycle_shadow"] = _sample_rust_lifecycle_shadow(
+            model_sha256=model_sha, pool_count=3, observations_count=31, divergent=False
+        )
+        if tamper_case == "lifecycle_bad_mode":
+            body["rust_lifecycle_shadow"]["mode"] = "live"
+        elif tamper_case == "lifecycle_python_sha_mismatch":
+            body["rust_lifecycle_shadow"]["python_model_sha256"] = "0" * 64
+            body["rust_lifecycle_shadow"]["rust_model_sha256"] = "0" * 64
+        elif tamper_case == "lifecycle_exact_sha_lies":
+            body["rust_lifecycle_shadow"]["rust_model_sha256"] = "1" * 64
+            body["rust_lifecycle_shadow"]["exact_model_sha256_matched"] = True
+        elif tamper_case == "lifecycle_exact_dict_without_sha":
+            body["rust_lifecycle_shadow"]["rust_model_sha256"] = "1" * 64
+            body["rust_lifecycle_shadow"]["exact_model_sha256_matched"] = False
+            body["rust_lifecycle_shadow"]["exact_dict_matched"] = True
+            body["rust_lifecycle_shadow"]["mismatches_count"] = 1
+        elif tamper_case == "lifecycle_zero_mismatches_on_divergence":
+            body["rust_lifecycle_shadow"]["rust_model_sha256"] = "1" * 64
+            body["rust_lifecycle_shadow"]["exact_model_sha256_matched"] = False
+            body["rust_lifecycle_shadow"]["exact_dict_matched"] = False
+            body["rust_lifecycle_shadow"]["mismatches_count"] = 0
+        elif tamper_case == "lifecycle_nonzero_mismatches_on_match":
+            body["rust_lifecycle_shadow"]["mismatches_count"] = 1
+        elif tamper_case == "lifecycle_pool_count_mismatch":
+            body["rust_lifecycle_shadow"]["pool_count"] = 2
+        elif tamper_case == "lifecycle_obs_below_sum":
+            body["rust_lifecycle_shadow"]["observations_count"] = 30
+        elif tamper_case == "lifecycle_direct_gate_true":
+            body["rust_lifecycle_shadow"]["counts_toward_direct_5bps_gate"] = True
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused-parity-{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            flag,
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()

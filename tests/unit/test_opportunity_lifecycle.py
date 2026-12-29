@@ -4,13 +4,16 @@ All fixtures and shadow reports are 100% synthetic: zero network calls, zero RPC
 zero private keys, and zero floating-point arithmetic anywhere.
 """
 
+import copy
 import json
+from collections.abc import Mapping
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from oasis_agent.fastpath.bridge import FastpathBridge, FastpathUnavailableError
 from oasis_agent.fastpath.cl_tick_probe import UNIV4_C1ACF514_POOL_ID, UNIV4_E8CD99D0_POOL_ID
 from oasis_agent.fastpath.ekubo_math import EKUBO_ETH_RETH_POOL_ID, EKUBO_ETH_RETH_VENUE
 from oasis_agent.fastpath.opportunity_lifecycle import (
@@ -1340,3 +1343,579 @@ def test_cli_fail_closed_tamper_symlink_float_overwrite_and_conflicts(tmp_path: 
             cli.parse_lags_arg(bad_lags)
     with pytest.raises(SystemExit):
         cli.main(["--joint-shadow", str(joint_path), "--lags", "1,0", "--out", str(tmp_path / "o")])
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 34 Opt-In Rust Lifecycle Shadow Mode & Repeatable Multi-Archive Merge
+# ---------------------------------------------------------------------------
+
+
+def _load_real_rust_lifecycle_bridge_or_skip() -> FastpathBridge:
+    try:
+        bridge = cli._load_default_fastpath_bridge()
+    except FastpathUnavailableError as exc:
+        pytest.skip(f"liboasis_core shared library not built: {exc}")
+    if bridge._calibrate_opportunity_lifecycle_fn is None:
+        pytest.skip("liboasis_core lacks oasis_calibrate_opportunity_lifecycle_json export")
+    return bridge
+
+
+def test_cli_rust_lifecycle_shadow_e2e_real_lib_and_off_byte_identical(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Real liboasis_core.dylib E2E shadow parity + Wave 31/32 off-mode byte-identical check."""
+    _load_real_rust_lifecycle_bridge_or_skip()
+
+    ekubo_eth_in = ETH_REDEEMED_WEI - 90_000_000_000_000
+    wsteth_spike = ETH_REDEEMED_WEI - 150_000_000_000_000
+    wsteth_dead = ETH_REDEEMED_WEI + 20_000_000_000_000
+    joint_blocks = [
+        _make_joint_block(
+            BLOCK_BASE + idx,
+            ekubo_eth_in_wei=ekubo_eth_in,
+            primary_wsteth_eth_in_wei=wsteth_spike if (idx % 4) in (0, 1) else wsteth_dead,
+        )
+        for idx in range(24)
+    ]
+    joint_path = tmp_path / "joint_shadow.json"
+    joint_path.write_bytes(canonical_json(_build_joint_shadow(joint_blocks)))
+
+    # 1) Default "off" mode: zero FFI init (succeeds even with broken env vars) and Wave 31 schema.
+    out_off_default = tmp_path / "out_off_default.json"
+    out_off_explicit = tmp_path / "out_off_explicit.json"
+    with monkeypatch.context() as mp:
+        mp.setenv("OASIS_CORE_LIB_PATH", str(tmp_path / "does_not_exist.dylib"))
+        mp.setenv("OASIS_FASTPATH_LIB", str(tmp_path / "also_missing.dylib"))
+        rc_default = cli.main(["--joint-shadow", str(joint_path), "--out", str(out_off_default)])
+        stdout_default = json.loads(capsys.readouterr().out)
+        rc_explicit = cli.main(
+            [
+                "--joint-shadow",
+                str(joint_path),
+                "--rust-lifecycle-mode",
+                "off",
+                "--out",
+                str(out_off_explicit),
+            ]
+        )
+        stdout_explicit = json.loads(capsys.readouterr().out)
+
+    assert rc_default == 0
+    assert rc_explicit == 0
+    off_bytes = out_off_default.read_bytes()
+    assert off_bytes == out_off_explicit.read_bytes()
+    off_report = cli.strict_json_loads(off_bytes)
+    assert isinstance(off_report, dict)
+    assert "rust_lifecycle_shadow" not in off_report
+    assert "rust_lifecycle_mode" not in off_report["config"]
+    assert set(off_report["sources"]) == {"direct_shadow", "wsteth_shadow", "joint_shadow"}
+    assert "rust_lifecycle_exact_sha256_matched" not in stdout_default
+    assert "rust_lifecycle_us" not in stdout_default
+    assert {k: v for k, v in stdout_default.items() if k != "out"} == {
+        k: v for k, v in stdout_explicit.items() if k != "out"
+    }
+
+    # 2) Opt-in "shadow" mode against real compiled liboasis_core.dylib.
+    out_shadow = tmp_path / "out_shadow.json"
+    rc_shadow = cli.main(
+        [
+            "--joint-shadow",
+            str(joint_path),
+            "--rust-lifecycle-mode",
+            "shadow",
+            "--out",
+            str(out_shadow),
+        ]
+    )
+    assert rc_shadow == 0
+    stdout_shadow = json.loads(capsys.readouterr().out)
+    _assert_no_floats(stdout_shadow)
+    _assert_authority_locked(stdout_shadow)
+    assert stdout_shadow["rust_lifecycle_exact_sha256_matched"] is True
+    assert type(stdout_shadow["rust_lifecycle_us"]) is int
+    assert stdout_shadow["rust_lifecycle_us"] >= 1
+
+    shadow_report = cli.strict_json_loads(out_shadow.read_bytes())
+    assert isinstance(shadow_report, dict)
+    _assert_no_floats(shadow_report)
+    _assert_authority_locked(shadow_report)
+
+    # Verify outer report_sha256 seal covers rust_lifecycle_shadow and config.rust_lifecycle_mode.
+    body = {k: v for k, v in shadow_report.items() if k != "report_sha256"}
+    assert sha256_hex(canonical_json(body)) == shadow_report["report_sha256"]
+    assert shadow_report["config"]["rust_lifecycle_mode"] == "shadow"
+
+    # Canonical Python lifecycle model & EV comparison must be 100% identical to off mode.
+    assert shadow_report["lifecycle_model"] == off_report["lifecycle_model"]
+    assert shadow_report["fast_vs_slow_ev_comparison"] == off_report["fast_vs_slow_ev_comparison"]
+    assert verify_lifecycle_model_seal(shadow_report["lifecycle_model"]) is True
+
+    # Verify exact rust_lifecycle_shadow schema and invariants.
+    rls = shadow_report["rust_lifecycle_shadow"]
+    expected_keys = {
+        "mode",
+        "exact_model_sha256_matched",
+        "exact_dict_matched",
+        "python_model_sha256",
+        "rust_model_sha256",
+        "observations_count",
+        "pool_count",
+        "python_lifecycle_us",
+        "rust_lifecycle_us",
+        "speedup_ratio",
+        "mismatches_count",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    }
+    assert set(rls) == expected_keys
+    _assert_authority_locked(rls)
+    assert rls["mode"] == "shadow"
+    assert rls["exact_model_sha256_matched"] is True
+    assert rls["exact_dict_matched"] is True
+    assert rls["python_model_sha256"] == off_report["lifecycle_model"]["model_sha256"]
+    assert rls["rust_model_sha256"] == rls["python_model_sha256"]
+    assert rls["observations_count"] == off_report["lifecycle_model"]["total_observations"] == 48
+    assert rls["pool_count"] == off_report["lifecycle_model"]["pool_count"] == 2
+    assert type(rls["python_lifecycle_us"]) is int and rls["python_lifecycle_us"] >= 1
+    assert type(rls["rust_lifecycle_us"]) is int and rls["rust_lifecycle_us"] >= 1
+    assert rls["mismatches_count"] == 0
+
+    ratio = Fraction(rls["python_lifecycle_us"], rls["rust_lifecycle_us"])
+    assert rls["speedup_ratio"] == {
+        "numerator": ratio.numerator,
+        "denominator": ratio.denominator,
+    }
+    assert rls["speedup_ratio"]["numerator"] >= 1
+    assert rls["speedup_ratio"]["denominator"] >= 1
+
+    # 3) Repeatable multi-archive --joint-shadow + --rust-lifecycle-mode shadow with real lib.
+    joint_part1 = tmp_path / "joint_part1.json"
+    joint_part2 = tmp_path / "joint_part2.json"
+    joint_part1.write_bytes(canonical_json(_build_joint_shadow(joint_blocks[:14])))
+    joint_part2.write_bytes(canonical_json(_build_joint_shadow(joint_blocks[12:])))
+    out_multi_shadow = tmp_path / "out_multi_shadow.json"
+    rc_multi_shadow = cli.main(
+        [
+            "--joint-shadow",
+            str(joint_part1),
+            "--joint-shadow",
+            str(joint_part2),
+            "--rust-lifecycle-mode",
+            "shadow",
+            "--out",
+            str(out_multi_shadow),
+        ]
+    )
+    assert rc_multi_shadow == 0
+    capsys.readouterr()
+    multi_shadow_report = cli.strict_json_loads(out_multi_shadow.read_bytes())
+    assert isinstance(multi_shadow_report, dict)
+    _assert_no_floats(multi_shadow_report)
+    _assert_authority_locked(multi_shadow_report)
+    assert multi_shadow_report["merged_blocks_count"] == 24
+    assert len(multi_shadow_report["sources"]["all_sources"]) == 2
+    assert multi_shadow_report["lifecycle_model"] == off_report["lifecycle_model"]
+    assert multi_shadow_report["rust_lifecycle_shadow"]["exact_model_sha256_matched"] is True
+    assert multi_shadow_report["rust_lifecycle_shadow"]["exact_dict_matched"] is True
+    assert multi_shadow_report["rust_lifecycle_shadow"]["mismatches_count"] == 0
+
+
+def test_cli_rust_lifecycle_shadow_divergent_mock_records_mismatch_and_exits_3(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Divergent Rust bridge writes honest sealed report, exits 3, never mutates Python model."""
+    joint_blocks = [
+        _make_joint_block(
+            BLOCK_BASE + idx,
+            ekubo_eth_in_wei=ETH_REDEEMED_WEI - 90_000_000_000_000,
+            primary_wsteth_eth_in_wei=ETH_REDEEMED_WEI - 110_000_000_000_000,
+        )
+        for idx in range(12)
+    ]
+    joint_path = tmp_path / "joint.json"
+    joint_path.write_bytes(canonical_json(_build_joint_shadow(joint_blocks)))
+
+    canonical_off = cli.analyze_opportunity_lifecycle(joint_shadow_path=joint_path)
+    py_model_canonical: dict[str, Any] = canonical_off["lifecycle_model"]
+
+    # Case A: Re-sealed divergent Rust model (changed tier + recomputed SHA-256) that also
+    # mutates its input request dict in place to prove isolation.
+    class _ResealedDivergentBridge:
+        def calibrate_opportunity_lifecycle(self, request: Mapping[str, Any]) -> dict[str, Any]:
+            if isinstance(request, dict) and isinstance(request.get("lags"), list):
+                request["lags"].append(999)
+            mutated = copy.deepcopy(py_model_canonical)
+            mutated["pools"][EKUBO_ETH_RETH_POOL_ID]["scheduling_tier"] = "fast_only"
+            body = {k: v for k, v in mutated.items() if k != "model_sha256"}
+            mutated["model_sha256"] = sha256_hex(canonical_json(body))
+            return mutated
+
+    out_div = tmp_path / "out_divergent.json"
+    rc_div = cli.main(
+        [
+            "--joint-shadow",
+            str(joint_path),
+            "--rust-lifecycle-mode",
+            "shadow",
+            "--out",
+            str(out_div),
+        ],
+        rust_bridge=_ResealedDivergentBridge(),
+    )
+    assert rc_div == 3
+    stdout_div = json.loads(capsys.readouterr().out)
+    assert stdout_div["rust_lifecycle_exact_sha256_matched"] is False
+    assert type(stdout_div["rust_lifecycle_us"]) is int and stdout_div["rust_lifecycle_us"] >= 1
+
+    div_report = cli.strict_json_loads(out_div.read_bytes())
+    assert isinstance(div_report, dict)
+    _assert_no_floats(div_report)
+    _assert_authority_locked(div_report)
+    div_body = {k: v for k, v in div_report.items() if k != "report_sha256"}
+    assert sha256_hex(canonical_json(div_body)) == div_report["report_sha256"]
+    # Canonical Python model and config lags were NEVER mutated!
+    assert div_report["lifecycle_model"] == py_model_canonical
+    assert div_report["config"]["lags"] == [1, 2, 3, 5]
+
+    rls_div = div_report["rust_lifecycle_shadow"]
+    _assert_authority_locked(rls_div)
+    assert rls_div["exact_model_sha256_matched"] is False
+    assert rls_div["exact_dict_matched"] is False
+    assert rls_div["python_model_sha256"] == py_model_canonical["model_sha256"]
+    assert rls_div["rust_model_sha256"] != rls_div["python_model_sha256"]
+    assert rls_div["mismatches_count"] >= 2
+
+    # Case B: Unsealed field mutation (same model_sha256 string, broken seal) -> exit 3!
+    class _BrokenSealBridge:
+        def calibrate_opportunity_lifecycle(self, request: Mapping[str, Any]) -> dict[str, Any]:
+            _ = request
+            tampered = copy.deepcopy(py_model_canonical)
+            tampered["pools"][EKUBO_ETH_RETH_POOL_ID]["observations_count"] = 999
+            return tampered
+
+    out_broken = tmp_path / "out_broken_seal.json"
+    rc_broken = cli.main(
+        [
+            "--joint-shadow",
+            str(joint_path),
+            "--rust-lifecycle-mode",
+            "shadow",
+            "--out",
+            str(out_broken),
+        ],
+        rust_bridge=_BrokenSealBridge(),
+    )
+    assert rc_broken == 3
+    capsys.readouterr()
+    broken_report = cli.strict_json_loads(out_broken.read_bytes())
+    assert isinstance(broken_report, dict)
+    assert broken_report["lifecycle_model"] == py_model_canonical
+    assert broken_report["rust_lifecycle_shadow"]["exact_model_sha256_matched"] is False
+    assert broken_report["rust_lifecycle_shadow"]["exact_dict_matched"] is False
+    assert broken_report["rust_lifecycle_shadow"]["mismatches_count"] >= 2
+
+    # Case C: Hostile mock returning float or unauthorized authority flag -> fail-closed ValueError!
+    class _FloatLeakBridge:
+        def calibrate_opportunity_lifecycle(self, request: Mapping[str, Any]) -> dict[str, Any]:
+            _ = request
+            bad = copy.deepcopy(py_model_canonical)
+            bad["pool_count"] = 2.0
+            return bad
+
+    class _AuthorityEscalationBridge:
+        def calibrate_opportunity_lifecycle(self, request: Mapping[str, Any]) -> dict[str, Any]:
+            _ = request
+            bad = copy.deepcopy(py_model_canonical)
+            bad["execution_eligible"] = True
+            return bad
+
+    out_refused = tmp_path / "should_not_exist.json"
+    with pytest.raises(ValueError, match="float leaked"):
+        cli.main(
+            [
+                "--joint-shadow",
+                str(joint_path),
+                "--rust-lifecycle-mode",
+                "shadow",
+                "--out",
+                str(out_refused),
+            ],
+            rust_bridge=_FloatLeakBridge(),
+        )
+    assert not out_refused.exists()
+
+    with pytest.raises(ValueError, match="authority flag"):
+        cli.main(
+            [
+                "--joint-shadow",
+                str(joint_path),
+                "--rust-lifecycle-mode",
+                "shadow",
+                "--out",
+                str(out_refused),
+            ],
+            rust_bridge=_AuthorityEscalationBridge(),
+        )
+    assert not out_refused.exists()
+
+
+def test_cli_rust_lifecycle_shadow_fail_closed_missing_library_and_bad_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing/bad native library fails closed BEFORE loading input files or writing --out."""
+    missing_lib = tmp_path / "missing_liboasis_core.dylib"
+    nonexistent_input = tmp_path / "nonexistent_joint.json"
+    out_path = tmp_path / "never_created.json"
+
+    with monkeypatch.context() as mp:
+        mp.setenv("OASIS_CORE_LIB_PATH", str(missing_lib))
+        mp.delenv("OASIS_FASTPATH_LIB", raising=False)
+        with pytest.raises(FastpathUnavailableError):
+            cli.main(
+                [
+                    "--joint-shadow",
+                    str(nonexistent_input),
+                    "--rust-lifecycle-mode",
+                    "shadow",
+                    "--out",
+                    str(out_path),
+                ]
+            )
+    assert not out_path.exists()
+
+    # Invalid mode raises ValueError fail-closed.
+    with pytest.raises(ValueError, match="rust_lifecycle_mode"):
+        cli.analyze_opportunity_lifecycle(
+            joint_shadow_path=nonexistent_input,
+            rust_lifecycle_mode="live",
+        )
+
+    # Injected bridge lacking calibrate_opportunity_lifecycle fails closed.
+    with pytest.raises(FastpathUnavailableError, match="calibrate_opportunity_lifecycle"):
+        cli.analyze_opportunity_lifecycle(
+            joint_shadow_path=nonexistent_input,
+            rust_lifecycle_mode="shadow",
+            rust_bridge=object(),  # type: ignore[arg-type]
+        )
+
+    # FastpathBridge missing _calibrate_opportunity_lifecycle_fn export fails closed.
+    stub_bridge = FastpathBridge.__new__(FastpathBridge)
+    stub_bridge._lib_path = missing_lib
+    stub_bridge._calibrate_opportunity_lifecycle_fn = None
+    with pytest.raises(FastpathUnavailableError, match="oasis_calibrate_opportunity_lifecycle"):
+        cli.analyze_opportunity_lifecycle(
+            joint_shadow_path=nonexistent_input,
+            rust_lifecycle_mode="shadow",
+            rust_bridge=stub_bridge,
+        )
+
+
+def test_cli_repeatable_multi_archive_merge_compat_and_conflict_rejection(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Repeatable archive flags merge cleanly, preserve Wave 31 compat, and reject conflicts."""
+    ekubo_eth_in = ETH_REDEEMED_WEI - 85_000_000_000_000
+    wsteth_eth_in = ETH_REDEEMED_WEI - 110_000_000_000_000
+
+    # Archive 1 (Wave 30): blocks 0..5
+    # Archive 2 (Wave 33): overlapping clean block 5, contiguous 6..7, plus gapped island 20..22!
+    archive1_blocks = [
+        _make_joint_block(
+            BLOCK_BASE + idx,
+            ekubo_eth_in_wei=ekubo_eth_in,
+            primary_wsteth_eth_in_wei=wsteth_eth_in,
+        )
+        for idx in range(0, 6)
+    ]
+    archive2_indices = [5, 6, 7, 20, 21, 22]
+    archive2_blocks = [
+        _make_joint_block(
+            BLOCK_BASE + idx,
+            ekubo_eth_in_wei=ekubo_eth_in,
+            primary_wsteth_eth_in_wei=wsteth_eth_in,
+        )
+        for idx in archive2_indices
+    ]
+
+    p1 = tmp_path / "wave30_joint.json"
+    p2 = tmp_path / "wave33_joint.json"
+    p1.write_bytes(canonical_json(_build_joint_shadow(archive1_blocks)))
+    p2.write_bytes(canonical_json(_build_joint_shadow(archive2_blocks)))
+
+    # 1) Single-path Wave 31/32 backward compatibility: CLI vs direct Path arg byte-identical,
+    #    and NO "all_sources" key when <=1 path per kind is supplied.
+    out_single = tmp_path / "single.json"
+    rc_single = cli.main(["--joint-shadow", str(p1), "--out", str(out_single)])
+    assert rc_single == 0
+    capsys.readouterr()
+    single_cli_report = cli.strict_json_loads(out_single.read_bytes())
+    single_api_report = cli.analyze_opportunity_lifecycle(joint_shadow_path=p1)
+    assert isinstance(single_cli_report, dict)
+    assert single_cli_report == single_api_report
+    assert set(single_cli_report["sources"]) == {"direct_shadow", "wsteth_shadow", "joint_shadow"}
+    assert "all_sources" not in single_cli_report["sources"]
+
+    # 2) Repeatable --joint-shadow merges both archives in one CLI invocation!
+    out_multi = tmp_path / "multi.json"
+    rc_multi = cli.main(
+        [
+            "--joint-shadow",
+            str(p1),
+            "--joint-shadow",
+            str(p2),
+            "--out",
+            str(out_multi),
+        ]
+    )
+    assert rc_multi == 0
+    capsys.readouterr()
+    multi_report = cli.strict_json_loads(out_multi.read_bytes())
+    assert isinstance(multi_report, dict)
+    _assert_no_floats(multi_report)
+    _assert_authority_locked(multi_report)
+    body = {k: v for k, v in multi_report.items() if k != "report_sha256"}
+    assert sha256_hex(canonical_json(body)) == multi_report["report_sha256"]
+
+    # Union of {0..5} U {5,6,7,20,21,22} = 11 unique blocks, 1 gap (7 -> 20).
+    assert multi_report["merged_blocks_count"] == 11
+    ekubo_prof = multi_report["lifecycle_model"]["pools"][EKUBO_ETH_RETH_POOL_ID]
+    assert ekubo_prof["observations_count"] == 11
+    assert ekubo_prof["block_gaps_count"] == 1
+    # Contiguous pairs: (0..7 => 7 pairs) + (20..22 => 2 pairs) = 9 (gap 7->20 NEVER bridged!).
+    assert ekubo_prof["contiguous_step_pairs"] == 9
+
+    # Keep sources["joint_shadow"] as first source; sources["all_sources"] lists every archive.
+    sources = multi_report["sources"]
+    assert sources["direct_shadow"] is None
+    assert sources["wsteth_shadow"] is None
+    assert sources["joint_shadow"]["path"] == str(p1)
+    assert sources["joint_shadow"]["blocks_count"] == 6
+    assert "all_sources" in sources
+    assert len(sources["all_sources"]) == 2
+    assert sources["all_sources"][0] == sources["joint_shadow"]
+    assert sources["all_sources"][1]["path"] == str(p2)
+    assert sources["all_sources"][1]["blocks_count"] == 6
+
+    # Python API with Sequence[Path] produces byte-identical output to CLI repeatable flags.
+    api_multi = cli.analyze_opportunity_lifecycle(joint_shadow_path=[p1, p2])
+    assert api_multi == multi_report
+
+    # Repeatable --direct-shadow and --wsteth-shadow also merge cleanly with --rust-lifecycle-mode.
+    d1_path = tmp_path / "direct_1.json"
+    d2_path = tmp_path / "direct_2.json"
+    w1_path = tmp_path / "wsteth_1.json"
+    w2_path = tmp_path / "wsteth_2.json"
+    d1_path.write_bytes(
+        canonical_json(
+            _build_direct_shadow(
+                [
+                    _make_direct_block(
+                        BLOCK_BASE + idx,
+                        ekubo_eth_in_wei=ekubo_eth_in,
+                        univ4_eth_in_wei=ETH_REDEEMED_WEI - 60_000_000_000_000,
+                    )
+                    for idx in range(0, 3)
+                ]
+            )
+        )
+    )
+    d2_path.write_bytes(
+        canonical_json(
+            _build_direct_shadow(
+                [
+                    _make_direct_block(
+                        BLOCK_BASE + idx,
+                        ekubo_eth_in_wei=ekubo_eth_in,
+                        univ4_eth_in_wei=ETH_REDEEMED_WEI - 60_000_000_000_000,
+                    )
+                    for idx in range(3, 6)
+                ]
+            )
+        )
+    )
+    w1_path.write_bytes(
+        canonical_json(
+            _build_wsteth_shadow(
+                [
+                    _make_wsteth_block(BLOCK_BASE + idx, primary_eth_in_wei=wsteth_eth_in)
+                    for idx in range(0, 3)
+                ]
+            )
+        )
+    )
+    w2_path.write_bytes(
+        canonical_json(
+            _build_wsteth_shadow(
+                [
+                    _make_wsteth_block(BLOCK_BASE + idx, primary_eth_in_wei=wsteth_eth_in)
+                    for idx in range(3, 6)
+                ]
+            )
+        )
+    )
+    out_all_kinds = tmp_path / "all_kinds_multi.json"
+    rc_all_kinds = cli.main(
+        [
+            "--direct-shadow",
+            str(d1_path),
+            "--direct-shadow",
+            str(d2_path),
+            "--wsteth-shadow",
+            str(w1_path),
+            "--wsteth-shadow",
+            str(w2_path),
+            "--joint-shadow",
+            str(p1),
+            "--joint-shadow",
+            str(p2),
+            "--out",
+            str(out_all_kinds),
+        ]
+    )
+    assert rc_all_kinds == 0
+    capsys.readouterr()
+    all_kinds_report = cli.strict_json_loads(out_all_kinds.read_bytes())
+    assert isinstance(all_kinds_report, dict)
+    _assert_no_floats(all_kinds_report)
+    _assert_authority_locked(all_kinds_report)
+    assert all_kinds_report["merged_blocks_count"] == 11
+    assert len(all_kinds_report["sources"]["all_sources"]) == 6
+    assert all_kinds_report["sources"]["direct_shadow"]["path"] == str(d1_path)
+    assert all_kinds_report["sources"]["wsteth_shadow"]["path"] == str(w1_path)
+    assert all_kinds_report["sources"]["joint_shadow"]["path"] == str(p1)
+    assert "rust_lifecycle_shadow" not in all_kinds_report
+
+    # 3) Cross-archive conflict rejection on overlapping block 5 -> fail-closed ValueError!
+    conflict_blocks = [
+        _make_joint_block(
+            BLOCK_BASE + 5,
+            ekubo_eth_in_wei=ekubo_eth_in - 1_000_000_000_000,  # disagrees with p1 block 5!
+            primary_wsteth_eth_in_wei=wsteth_eth_in,
+        )
+    ]
+    p_conflict = tmp_path / "conflict_joint.json"
+    p_conflict.write_bytes(canonical_json(_build_joint_shadow(conflict_blocks)))
+    with pytest.raises(ValueError, match="conflicting observation"):
+        cli.main(
+            [
+                "--joint-shadow",
+                str(p1),
+                "--joint-shadow",
+                str(p_conflict),
+                "--out",
+                str(tmp_path / "conflict_out.json"),
+            ]
+        )
+
+    # 4) Reject non-Path entries or empty sequence fail-closed.
+    with pytest.raises(TypeError, match="joint_shadow_path"):
+        cli.analyze_opportunity_lifecycle(joint_shadow_path="not_a_path")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="at least one of"):
+        cli.analyze_opportunity_lifecycle(joint_shadow_path=[])
