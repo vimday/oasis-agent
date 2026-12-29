@@ -1,14 +1,232 @@
-import { $, apiGet, badgeHtml, esc, fmtInt, renderStats, renderTable } from "./core.js";
+import { $, apiGet, badgeHtml, esc, fmtInt, renderStats, renderTable, short } from "./core.js";
 
 const columns = ["事件 ID", "标的", "类型", "方向", "置信度 (bps)", "风险冻结"];
 const rethGateColumns = ["门禁", "状态", "详情"];
 const expired = "雷达快照已过期，旧数据已清除。";
+const shadowNonDirectBadge = "shadow_only / non-direct-gate";
+const sha256Pattern = /^[0-9a-f]{64}$/;
+const uintStrPattern = /^(?:0|[1-9][0-9]*)$/;
+const posUintStrPattern = /^[1-9][0-9]*$/;
+const gweiDecimalPattern = /^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
+const minipoolShareSources = new Set([
+  "onchain_multicall_verified",
+  "offline_protocol_formula_diagnostic",
+  "mixed",
+]);
+const routeArbiterSchemas = new Set([
+  "oasis.reth-route-arbiter-analysis.v1",
+  "oasis.reth-joint-arbiter-replay.v1",
+]);
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isNonNegSafeInt(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function isSha256(value) {
+  return typeof value === "string" && sha256Pattern.test(value);
+}
+
+function isRatioDictOrNull(value) {
+  return value === null || (
+    isPlainObject(value) &&
+    typeof value.numerator === "string" && uintStrPattern.test(value.numerator) &&
+    typeof value.denominator === "string" && posUintStrPattern.test(value.denominator)
+  );
+}
+
+function isWaveNonAuthority(section) {
+  return isPlainObject(section) &&
+    typeof section.available === "boolean" &&
+    section.execution_eligible === false &&
+    section.release_permitted === false &&
+    section.promotion_evaluated === false &&
+    section.counts_toward_direct_5bps_gate === false;
+}
+
+function isValidMinipoolOracle(section) {
+  if (!isWaveNonAuthority(section)) return false;
+  if (!section.available) return section.report_sha256 == null;
+  const within1 = section.within_1_bps_hits;
+  return section.schema === "oasis.reth-minipool-oracle-backtest.v1" &&
+    isSha256(section.report_sha256) &&
+    minipoolShareSources.has(section.share_source) &&
+    typeof section.strictly_causal_onchain_verified === "boolean" &&
+    (!section.strictly_causal_onchain_verified ||
+      section.share_source === "onchain_multicall_verified") &&
+    isNonNegSafeInt(section.transactions) &&
+    isNonNegSafeInt(section.floor_exact_hits) &&
+    isNonNegSafeInt(section.any_candidate_exact_hits) &&
+    isNonNegSafeInt(section.natural_32_exact_hits) &&
+    section.floor_exact_hits <= section.any_candidate_exact_hits &&
+    section.any_candidate_exact_hits <= section.transactions &&
+    section.natural_32_exact_hits <= section.transactions &&
+    (within1 == null || (
+      isNonNegSafeInt(within1) &&
+      within1 >= section.any_candidate_exact_hits &&
+      within1 <= section.transactions
+    ));
+}
+
+function isValidNaturalV4(nat) {
+  if (nat == null) return true;
+  if (!isPlainObject(nat)) return false;
+  if (
+    nat.execution_eligible !== false ||
+    nat.release_permitted !== false ||
+    nat.promotion_evaluated !== false ||
+    nat.counts_toward_direct_5bps_gate !== false ||
+    nat.counts_toward_two_hop_threshold !== false
+  ) {
+    return false;
+  }
+  if (
+    !isNonNegSafeInt(nat.total_natural_buys) ||
+    !isNonNegSafeInt(nat.timely_paired_buys) ||
+    nat.timely_paired_buys > nat.total_natural_buys ||
+    !isRatioDictOrNull(nat.median_leg2_error_bps) ||
+    !isRatioDictOrNull(nat.max_leg2_error_bps)
+  ) {
+    return false;
+  }
+  const pairMetricsOk = nat.timely_paired_buys === 0
+    ? nat.median_leg2_error_bps === null && nat.max_leg2_error_bps === null
+    : nat.median_leg2_error_bps !== null && nat.max_leg2_error_bps !== null;
+  if (!pairMetricsOk) return false;
+  if (nat.by_pool == null) return true;
+  if (!isPlainObject(nat.by_pool)) return false;
+  const entries = Object.values(nat.by_pool);
+  let sumTotal = 0;
+  let sumPaired = 0;
+  for (const entry of entries) {
+    if (!isPlainObject(entry)) return false;
+    if (
+      !isNonNegSafeInt(entry.total_natural_buys) ||
+      !isNonNegSafeInt(entry.timely_paired_buys) ||
+      entry.timely_paired_buys > entry.total_natural_buys ||
+      !isRatioDictOrNull(entry.median_leg2_error_bps) ||
+      !isRatioDictOrNull(entry.max_leg2_error_bps)
+    ) {
+      return false;
+    }
+    const poolMetricsOk = entry.timely_paired_buys === 0
+      ? entry.median_leg2_error_bps === null && entry.max_leg2_error_bps === null
+      : entry.median_leg2_error_bps !== null && entry.max_leg2_error_bps !== null;
+    if (!poolMetricsOk) return false;
+    sumTotal += entry.total_natural_buys;
+    sumPaired += entry.timely_paired_buys;
+  }
+  return entries.length === 0 || (
+    sumTotal === nat.total_natural_buys && sumPaired === nat.timely_paired_buys
+  );
+}
+
+function isValidWstethForward(section) {
+  if (!isWaveNonAuthority(section)) return false;
+  if (!section.available) return section.report_sha256 == null;
+  return section.schema === "oasis.reth-wsteth-forward-replay.v1" &&
+    isSha256(section.report_sha256) &&
+    isNonNegSafeInt(section.blocks_verified) && section.blocks_verified >= 1 &&
+    isNonNegSafeInt(section.timely_publication_confirmed_pairs) &&
+    section.timely_publication_confirmed_pairs <= section.blocks_verified - 1 &&
+    isNonNegSafeInt(section.total_two_hop_fills) &&
+    isNonNegSafeInt(section.parent_predicted_exact_hits) &&
+    section.parent_predicted_exact_hits <= section.total_two_hop_fills &&
+    isValidNaturalV4(section.natural_v4_swap_validation);
+}
+
+function isValidRouteArbiter(section) {
+  if (!isWaveNonAuthority(section)) return false;
+  if (!section.available) return section.report_sha256 == null;
+  if (
+    !routeArbiterSchemas.has(section.schema) ||
+    !isSha256(section.report_sha256) ||
+    !isNonNegSafeInt(section.blocks_evaluated) ||
+    !isNonNegSafeInt(section.overlap_blocks_count) ||
+    section.overlap_blocks_count > section.blocks_evaluated ||
+    !isNonNegSafeInt(section.self_bid_collisions_admitted) ||
+    !isPlainObject(section.route_win_counts) ||
+    !isPlainObject(section.crossover_medians_gwei)
+  ) {
+    return false;
+  }
+  let totalWins = 0;
+  for (const count of Object.values(section.route_win_counts)) {
+    if (!isNonNegSafeInt(count)) return false;
+    totalWins += count;
+  }
+  if (totalWins > section.blocks_evaluated) return false;
+  if (Object.hasOwn(section.route_win_counts, "none") && totalWins !== section.blocks_evaluated) {
+    return false;
+  }
+  return Object.values(section.crossover_medians_gwei).every(
+    value => typeof value === "string" && gweiDecimalPattern.test(value)
+  );
+}
+
+function waveSectionsAgree(summary, engines, rethBurn) {
+  const specs = [
+    ["reth_minipool_oracle", isValidMinipoolOracle],
+    ["reth_wsteth_forward", isValidWstethForward],
+    ["reth_route_arbiter", isValidRouteArbiter],
+  ];
+  for (const [key, validate] of specs) {
+    const inSummary = Object.hasOwn(summary, key);
+    const inEngines = Object.hasOwn(engines.engines, key);
+    const inRethBurn = Object.hasOwn(rethBurn, key);
+    if (!inSummary && !inEngines && !inRethBurn) continue;
+    if (!(inSummary && inEngines && inRethBurn)) return false;
+    const sSec = summary[key];
+    const eSec = engines.engines[key];
+    const rSec = rethBurn[key];
+    if (!validate(sSec) || !validate(eSec) || !validate(rSec)) return false;
+    const canonical = JSON.stringify(eSec);
+    if (JSON.stringify(sSec) !== canonical || JSON.stringify(rSec) !== canonical) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function digestHtml(sha) {
+  if (typeof sha !== "string" || !sha) return esc("Unknown");
+  return `<span class="digest" title="${esc(sha)}">${esc(short(sha, 12))}</span>`;
+}
+
+function formatRatioBps(ratio) {
+  if (!isPlainObject(ratio)) return "Unknown";
+  return ratio.denominator === "1"
+    ? `${fmtInt(ratio.numerator)} bps`
+    : `${fmtInt(ratio.numerator)}/${fmtInt(ratio.denominator)} bps`;
+}
+
+function formatCrossoverMedians(crossovers) {
+  const canonicalPairs = [
+    ["direct vs 2-hop", ["direct_single__vs__wsteth_two_hop", "wsteth_two_hop__vs__direct_single"]],
+    ["inv vs 2-hop", ["light_inventory__vs__wsteth_two_hop", "wsteth_two_hop__vs__light_inventory"]],
+    ["inv vs direct", ["direct_single__vs__light_inventory", "light_inventory__vs__direct_single"]],
+  ];
+  const seen = new Set();
+  const parts = [];
+  for (const [label, keys] of canonicalPairs) {
+    const matched = keys.find(key => Object.hasOwn(crossovers, key));
+    if (matched) {
+      seen.add(matched);
+      parts.push(`${label}: ${crossovers[matched]} gwei`);
+    } else {
+      parts.push(`${label}: Unknown`);
+    }
+  }
+  for (const key of Object.keys(crossovers).sort()) {
+    if (!seen.has(key)) parts.push(`${key}: ${crossovers[key]} gwei`);
+  }
+  return parts.join(" · ");
 }
 
 function clearRadar(message) {
@@ -96,7 +314,8 @@ function verifySnapshot(summary, catalysts, engines, portfolio, capacity, rethBu
     summary.engine_count === Object.keys(engines.engines).length &&
     summary.portfolio_available === portfolio.available &&
     portfolio.available === (portfolio.portfolio !== null) &&
-    rethValid;
+    rethValid &&
+    waveSectionsAgree(summary, engines, rethBurn);
   if (!verified || !compatible || !complete) {
     throw new Error("inconsistent radar snapshot");
   }
@@ -108,8 +327,27 @@ function expireAt(deadline) {
   else expiryTimer = setTimeout(() => expireAt(deadline), Math.min(remaining, 2_147_483_647));
 }
 
+function formatNaturalV4Summary(nat) {
+  if (!isPlainObject(nat)) return "Insufficient evidence";
+  if (nat.timely_paired_buys <= 0) {
+    return `${fmtInt(nat.timely_paired_buys)}/${fmtInt(nat.total_natural_buys)} buys (Insufficient evidence)`;
+  }
+  return `${fmtInt(nat.timely_paired_buys)}/${fmtInt(nat.total_natural_buys)} buys · median ${formatRatioBps(nat.median_leg2_error_bps)}`;
+}
+
+function formatRouteWins(routeWinCounts) {
+  const entries = Object.entries(routeWinCounts).sort(([a], [b]) => a.localeCompare(b));
+  return entries.length
+    ? entries.map(([family, count]) => `${family}=${fmtInt(count)}`).join(", ")
+    : "none";
+}
+
 function renderRethBurn(rethBurn) {
-  if (!rethBurn.available) {
+  const mp = rethBurn.reth_minipool_oracle ?? null;
+  const wf = rethBurn.reth_wsteth_forward ?? null;
+  const ra = rethBurn.reth_route_arbiter ?? null;
+  const hasWaveSections = Boolean(mp?.available || wf?.available || ra?.available);
+  if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
     $("radar-reth-detail").textContent = "";
     renderStats("radar-reth-stats", []);
@@ -118,6 +356,9 @@ function renderRethBurn(rethBurn) {
   }
   const { campaign, direct_quote_validation: dq, split_routing: sp } = rethBurn;
   const statusParts = ["只读研究 · execution_eligible=false · promotion_evaluated=false"];
+  if (hasWaveSections) {
+    statusParts.push("counts_toward_direct_5bps_gate=false");
+  }
   if (campaign.available) {
     statusParts.push(
       `区块 ${fmtInt(campaign.from_block)}–${fmtInt(campaign.to_block)}（跨度 ${fmtInt(campaign.block_span)}，分片 ${fmtInt(campaign.input_slices)}，请求 ${fmtInt(campaign.requests_used)}）`
@@ -128,68 +369,160 @@ function renderRethBurn(rethBurn) {
   }
   $("radar-reth-status").textContent = statusParts.join(" · ");
 
-  renderStats("radar-reth-stats", [
-    {
-      label: "Phase 1 门禁",
-      value: campaign.available && campaign.phase1_gates_passed != null && campaign.phase1_gates_total != null
-        ? `${fmtInt(campaign.phase1_gates_passed)} / ${fmtInt(campaign.phase1_gates_total)}`
-        : "未知",
-    },
-    {
-      label: "Burns / 收据",
-      value: campaign.available ? `${fmtInt(campaign.burns)} / ${fmtInt(campaign.receipts)}` : "未知",
-    },
-    {
-      label: "直接报价验证",
-      value: dq.available ? (dq.status ?? "未知") : "未知",
-    },
-    {
-      label: "拆分路由节省 (wei)",
-      value: sp.available ? fmtInt(sp.savings_vs_best_single_wei) : "未知",
-    },
-  ]);
+  const statsCards = [];
+  if (rethBurn.available) {
+    statsCards.push(
+      {
+        label: "Phase 1 门禁",
+        value: campaign.available && campaign.phase1_gates_passed != null && campaign.phase1_gates_total != null
+          ? `${fmtInt(campaign.phase1_gates_passed)} / ${fmtInt(campaign.phase1_gates_total)}`
+          : "未知",
+      },
+      {
+        label: "Burns / 收据",
+        value: campaign.available ? `${fmtInt(campaign.burns)} / ${fmtInt(campaign.receipts)}` : "未知",
+      },
+      {
+        label: "直接报价验证",
+        value: dq.available ? (dq.status ?? "未知") : "未知",
+      },
+      {
+        label: "拆分路由节省 (wei)",
+        value: sp.available ? fmtInt(sp.savings_vs_best_single_wei) : "未知",
+      },
+    );
+  }
+  if (mp?.available) {
+    const within1Suffix = mp.within_1_bps_hits != null ? ` (<=1bps: ${fmtInt(mp.within_1_bps_hits)})` : "";
+    statsCards.push({
+      label: "Minipool Oracle (Exact / Tx)",
+      value: `${fmtInt(mp.any_candidate_exact_hits)} / ${fmtInt(mp.transactions)}${within1Suffix}`,
+    });
+  }
+  if (wf?.available) {
+    statsCards.push({
+      label: "wstETH 2-Hop (Timely / Blk)",
+      value: `${fmtInt(wf.timely_publication_confirmed_pairs)} / ${fmtInt(wf.blocks_verified)}`,
+    });
+  }
+  if (ra?.available) {
+    statsCards.push({
+      label: "Route Arbiter (Overlap / Blk)",
+      value: `${fmtInt(ra.overlap_blocks_count)} / ${fmtInt(ra.blocks_evaluated)}`,
+    });
+  }
+  renderStats("radar-reth-stats", statsCards);
 
   const detailLines = [];
-  if (dq.available) {
-    const pin = dq.plan_pin_matched === true
-      ? "计划钉扎匹配"
-      : dq.plan_pin_matched === false
-        ? "计划钉扎未匹配"
-        : "计划钉扎未知";
-    const blockers = dq.fixed_size_blockers.length
-      ? `阻塞项 ${dq.fixed_size_blockers.join(", ")}`
-      : "无固定规格阻塞项";
-    detailLines.push([
-      `直接报价验证：${dq.status ?? "未知"}`,
-      pin,
-      `精确档位 ${fmtInt(dq.level_matches)} / 曲线配对 ${fmtInt(dq.curve_pairs)} / 已配对 ${fmtInt(dq.paired_transactions)} / 已知直连 ${fmtInt(dq.known_direct_transactions)}`,
-      `配对占比 ${fmtInt(dq.paired_share_of_known_direct_bps)} bps`,
-      `合并中位绝对误差 ${fmtInt(dq.pooled_median_abs_error_bps)} bps`,
-      blockers,
-    ].join(" · "));
-  } else {
-    detailLines.push("直接报价验证：未提供");
+  if (rethBurn.available) {
+    if (dq.available) {
+      const pin = dq.plan_pin_matched === true
+        ? "计划钉扎匹配"
+        : dq.plan_pin_matched === false
+          ? "计划钉扎未匹配"
+          : "计划钉扎未知";
+      const blockers = dq.fixed_size_blockers.length
+        ? `阻塞项 ${dq.fixed_size_blockers.join(", ")}`
+        : "无固定规格阻塞项";
+      detailLines.push([
+        `直接报价验证：${dq.status ?? "未知"}`,
+        pin,
+        `精确档位 ${fmtInt(dq.level_matches)} / 曲线配对 ${fmtInt(dq.curve_pairs)} / 已配对 ${fmtInt(dq.paired_transactions)} / 已知直连 ${fmtInt(dq.known_direct_transactions)}`,
+        `配对占比 ${fmtInt(dq.paired_share_of_known_direct_bps)} bps`,
+        `合并中位绝对误差 ${fmtInt(dq.pooled_median_abs_error_bps)} bps`,
+        blockers,
+      ].join(" · "));
+    } else {
+      detailLines.push("直接报价验证：未提供");
+    }
+    if (sp.available) {
+      detailLines.push([
+        `拆分路由回测：评估 ${fmtInt(sp.burns_evaluated)} 笔`,
+        `多档可行 ${fmtInt(sp.multitick_feasible)} / 单档可行 ${fmtInt(sp.single_tick_feasible)}`,
+        `挽救大额 Burn ${fmtInt(sp.mega_burns_rescued)}`,
+        `拆分胜出 ${fmtInt(sp.split_wins_count)}`,
+        `三路 Gas ${fmtInt(sp.tri_split_3leg_gas)}`,
+        `相对最佳单路节省 ${fmtInt(sp.savings_vs_best_single_wei)} wei`,
+        `Rust 校验差异 ${fmtInt(sp.rust_parity_mismatches)}`,
+      ].join(" · "));
+    } else {
+      detailLines.push("拆分路由回测：未提供");
+    }
   }
-  if (sp.available) {
-    detailLines.push([
-      `拆分路由回测：评估 ${fmtInt(sp.burns_evaluated)} 笔`,
-      `多档可行 ${fmtInt(sp.multitick_feasible)} / 单档可行 ${fmtInt(sp.single_tick_feasible)}`,
-      `挽救大额 Burn ${fmtInt(sp.mega_burns_rescued)}`,
-      `拆分胜出 ${fmtInt(sp.split_wins_count)}`,
-      `三路 Gas ${fmtInt(sp.tri_split_3leg_gas)}`,
-      `相对最佳单路节省 ${fmtInt(sp.savings_vs_best_single_wei)} wei`,
-      `Rust 校验差异 ${fmtInt(sp.rust_parity_mismatches)}`,
-    ].join(" · "));
-  } else {
-    detailLines.push("拆分路由回测：未提供");
+
+  const tableRows = campaign.available ? Object.entries(campaign.gates).map(rethGateRow) : [];
+  if (hasWaveSections) {
+    if (mp?.available) {
+      const within1Text = mp.within_1_bps_hits != null ? fmtInt(mp.within_1_bps_hits) : "Unknown";
+      const mpDetail = [
+        `share_source=${mp.share_source}`,
+        `strictly_causal_onchain_verified=${mp.strictly_causal_onchain_verified}`,
+        `exact floor=${fmtInt(mp.floor_exact_hits)} / any=${fmtInt(mp.any_candidate_exact_hits)} / nat32=${fmtInt(mp.natural_32_exact_hits)} (tx=${fmtInt(mp.transactions)})`,
+        `within_1_bps=${within1Text}`,
+      ].join(" · ");
+      detailLines.push(`Minipool Oracle [${shadowNonDirectBadge}] · ${mpDetail} · sha256=${short(mp.report_sha256, 12)}`);
+      const causalBadge = badgeHtml(
+        mp.strictly_causal_onchain_verified ? "causal_verified" : "diagnostic_only"
+      );
+      tableRows.push([
+        esc("Minipool Oracle"),
+        `${badgeHtml(shadowNonDirectBadge)} ${causalBadge}`,
+        `${esc(mpDetail)} · ${digestHtml(mp.report_sha256)}`,
+      ]);
+    } else {
+      detailLines.push("Minipool Oracle: Not loaded");
+      tableRows.push([esc("Minipool Oracle"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (wf?.available) {
+      const natText = formatNaturalV4Summary(wf.natural_v4_swap_validation);
+      const wfDetail = [
+        `blocks=${fmtInt(wf.blocks_verified)}`,
+        `timely_pairs=${fmtInt(wf.timely_publication_confirmed_pairs)}`,
+        `two_hop_fills=${fmtInt(wf.total_two_hop_fills)} (parent_exact=${fmtInt(wf.parent_predicted_exact_hits)})`,
+        `natural_v4=${natText}`,
+      ].join(" · ");
+      detailLines.push(`wstETH 2-Hop Forward [${shadowNonDirectBadge}] · ${wfDetail} · sha256=${short(wf.report_sha256, 12)}`);
+      tableRows.push([
+        esc("wstETH 2-Hop Forward"),
+        badgeHtml(shadowNonDirectBadge),
+        `${esc(wfDetail)} · ${digestHtml(wf.report_sha256)}`,
+      ]);
+    } else {
+      detailLines.push("wstETH 2-Hop Forward: Not loaded");
+      tableRows.push([esc("wstETH 2-Hop Forward"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (ra?.available) {
+      const winsText = formatRouteWins(ra.route_win_counts);
+      const crossoversText = formatCrossoverMedians(ra.crossover_medians_gwei);
+      const raDetail = [
+        `blocks=${fmtInt(ra.blocks_evaluated)}`,
+        `overlap=${fmtInt(ra.overlap_blocks_count)}`,
+        `wins=[${winsText}]`,
+        `self_bid_collisions_admitted=${fmtInt(ra.self_bid_collisions_admitted)}`,
+        `crossovers(${crossoversText})`,
+      ].join(" · ");
+      detailLines.push(`Route Arbiter [${shadowNonDirectBadge}] · ${raDetail} · sha256=${short(ra.report_sha256, 12)}`);
+      const collisionBadge = ra.self_bid_collisions_admitted === 0
+        ? badgeHtml("0 collisions")
+        : badgeHtml("fail");
+      tableRows.push([
+        esc("Route Arbiter"),
+        `${badgeHtml(shadowNonDirectBadge)} ${collisionBadge}`,
+        `${esc(raDetail)} · ${digestHtml(ra.report_sha256)}`,
+      ]);
+    } else {
+      detailLines.push("Route Arbiter: Not loaded");
+      tableRows.push([esc("Route Arbiter"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
   }
   $("radar-reth-detail").textContent = detailLines.join("\n");
 
-  const gateEntries = campaign.available ? Object.entries(campaign.gates) : [];
   renderTable(
     "radar-reth-gates",
     rethGateColumns,
-    gateEntries.map(rethGateRow),
+    tableRows,
     "快照未包含 rETH Burn 门禁明细"
   );
 }

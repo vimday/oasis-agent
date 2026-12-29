@@ -4,10 +4,12 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from oasis_agent.models.common import sha256_hex
+from scripts.check_dashboard import dashboard_sources
 
 from .test_server_radar_api import (
     NOW_MS,
@@ -15,6 +17,9 @@ from .test_server_radar_api import (
     _radar_client,
     _v1_report,
     _v2_report,
+    _valid_reth_minipool_oracle,
+    _valid_reth_route_arbiter,
+    _valid_reth_wsteth_forward,
     _write_radar_bundle,
 )
 
@@ -29,7 +34,9 @@ from .test_server_radar_api import (
         {"release_permitted": True},
     ],
 )
-def test_radar_requires_consistent_read_only_manifest(tmp_path: Path, override: dict) -> None:
+def test_radar_requires_consistent_read_only_manifest(
+    tmp_path: Path, override: dict[str, Any]
+) -> None:
     run, _ = _write_radar_bundle(tmp_path / "radar", _v1_report(), manifest_overrides=override)
     with _radar_client(tmp_path, run) as client:
         for path in RADAR_ROUTES:
@@ -104,7 +111,9 @@ def test_radar_unavailable_sections_stay_unavailable(tmp_path: Path) -> None:
         {"top_items": [{"kind": "oi_funding_crowding", "risk_freeze": "no"}]},
     ],
 )
-def test_radar_refuses_malformed_catalyst_measurements(tmp_path: Path, invalid: dict) -> None:
+def test_radar_refuses_malformed_catalyst_measurements(
+    tmp_path: Path, invalid: dict[str, Any]
+) -> None:
     report = _v2_report()
     report["eqn_intelligence_and_launchpad_gate"]["eqn_news"].update(invalid)
     run, _ = _write_radar_bundle(tmp_path / "radar", report)
@@ -335,6 +344,240 @@ assert.doesNotMatch(
         cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         text=True,
         input=json.dumps({"current": current, "previous": previous}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_radar_view_renders_wave27_30_sections_and_clears_on_integrity_failure(
+    tmp_path: Path,
+) -> None:
+    # Ensure the static ES module graph links cleanly with zero broken imports.
+    sources = dashboard_sources()
+    assert "radar.js" in sources
+
+    node = shutil.which("node")
+    assert node, "Node.js is required"
+
+    full_report = _v2_report()
+    full_report["reth_minipool_oracle"] = _valid_reth_minipool_oracle(within_1_bps_hits=14)
+    full_report["reth_wsteth_forward"] = _valid_reth_wsteth_forward(include_natural_v4=True)
+    arbiter = _valid_reth_route_arbiter(joint=False)
+    # Inject XSS bait into route_win_counts and crossover_medians_gwei keys while preserving sum.
+    arbiter["route_win_counts"] = {
+        "<img src=x>": 54,
+        "direct_split": 0,
+        "light_inventory": 40,
+        "none": 4,
+        "wsteth_two_hop": 82,
+    }
+    arbiter["crossover_medians_gwei"]["<script>x</script>"] = "2.25"
+    full_report["reth_route_arbiter"] = arbiter
+
+    full_run, _ = _write_radar_bundle(
+        tmp_path / "radar-wave27-30-full",
+        full_report,
+        manifest_overrides={
+            "reth_minipool_oracle_sha256": full_report["reth_minipool_oracle"]["report_sha256"],
+            "reth_wsteth_forward_sha256": full_report["reth_wsteth_forward"]["report_sha256"],
+            "reth_route_arbiter_sha256": full_report["reth_route_arbiter"]["report_sha256"],
+        },
+    )
+
+    partial_report = _v2_report()
+    partial_report["reth_wsteth_forward"] = _valid_reth_wsteth_forward(include_natural_v4=False)
+    partial_run, _ = _write_radar_bundle(
+        tmp_path / "radar-wave27-30-partial",
+        partial_report,
+        manifest_overrides={
+            "reth_wsteth_forward_sha256": partial_report["reth_wsteth_forward"]["report_sha256"],
+        },
+    )
+
+    legacy_run, _ = _write_radar_bundle(tmp_path / "radar-legacy", _v1_report())
+
+    with _radar_client(tmp_path, full_run) as client:
+        full_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+    with _radar_client(tmp_path, partial_run) as client:
+        partial_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+    with _radar_client(tmp_path, legacy_run) as client:
+        legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {full, partial, legacy} = JSON.parse(readFileSync(0, 'utf8'));
+const summaryPath = '/api/v1/radar/summary';
+const enginesPath = '/api/v1/radar/engines';
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(full['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = full;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateSection = (routeName, sectionKey, patch) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(full[path]);
+  if (routeName === 'engines') {
+    parsed.engines[sectionKey] = {...parsed.engines[sectionKey], ...patch};
+  } else {
+    parsed[sectionKey] = {...parsed[sectionKey], ...patch};
+  }
+  return {...full, [path]: JSON.stringify(parsed)};
+};
+
+const mutateAllThree = (sectionKey, patch) => {
+  const out = {...full};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    if (routeName === 'engines') {
+      parsed.engines[sectionKey] = {...parsed.engines[sectionKey], ...patch};
+    } else {
+      parsed[sectionKey] = {...parsed[sectionKey], ...patch};
+    }
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+// 1. Full Wave 27-30 bundle renders all 3 sections accurately and escapes HTML bait.
+await loadRadar();
+const fullSummary = JSON.parse(full[summaryPath]);
+const mpSha = fullSummary.reth_minipool_oracle.report_sha256;
+const wfSha = fullSummary.reth_wsteth_forward.report_sha256;
+const raSha = fullSummary.reth_route_arbiter.report_sha256;
+
+assert.match(text('reth-status'), /execution_eligible=false/);
+assert.match(text('reth-status'), /counts_toward_direct_5bps_gate=false/);
+
+// Stat cards
+assert.match(text('reth-stats'), /13 \/ 14 \(<=1bps: 14\)/);
+assert.match(text('reth-stats'), /58 \/ 60/);
+assert.match(text('reth-stats'), /12 \/ 180/);
+
+// Detail lines & table rows
+assert.match(text('reth-detail'), /Minipool Oracle \[shadow_only \/ non-direct-gate\]/);
+assert.match(text('reth-detail'), /onchain_multicall_verified/);
+assert.match(text('reth-detail'), /strictly_causal_onchain_verified=true/);
+assert.match(text('reth-detail'), /within_1_bps=14/);
+assert.match(text('reth-detail'), /wstETH 2-Hop Forward \[shadow_only \/ non-direct-gate\]/);
+assert.match(text('reth-detail'), /blocks=60/);
+assert.match(text('reth-detail'), /timely_pairs=58/);
+assert.match(text('reth-detail'), /two_hop_fills=2/);
+assert.match(text('reth-detail'), /3\/3 buys · median 0 bps/);
+assert.match(text('reth-detail'), /Route Arbiter \[shadow_only \/ non-direct-gate\]/);
+assert.match(text('reth-detail'), /self_bid_collisions_admitted=0/);
+assert.match(text('reth-detail'), /direct vs 2-hop: 0\.334616025 gwei/);
+assert.match(text('reth-detail'), /inv vs 2-hop: 0\.454371 gwei/);
+assert.match(text('reth-detail'), /inv vs direct: 1\.543374 gwei/);
+
+const gatesHtml = text('reth-gates');
+assert.match(gatesHtml, /shadow_only \/ non-direct-gate/);
+assert.match(gatesHtml, new RegExp(`title="${mpSha}"`));
+assert.match(gatesHtml, new RegExp(`title="${wfSha}"`));
+assert.match(gatesHtml, new RegExp(`title="${raSha}"`));
+assert.match(gatesHtml, /&lt;img src=x&gt;=54/);
+assert.match(gatesHtml, /&lt;script&gt;x&lt;\/script&gt;: 2\.25 gwei/);
+assert.doesNotMatch(gatesHtml, /<img src=x>|<script>x<\/script>/);
+
+// 2. Partial Wave 27-30 bundle shows Insufficient evidence and honest Not loaded.
+bundle = partial;
+await loadRadar();
+assert.match(text('reth-detail'), /natural_v4=Insufficient evidence/);
+assert.match(text('reth-detail'), /Minipool Oracle: Not loaded/);
+assert.match(text('reth-detail'), /Route Arbiter: Not loaded/);
+assert.match(text('reth-gates'), /Not loaded/);
+assert.doesNotMatch(details(), /0\.334616025|onchain_multicall_verified/);
+
+// 3. Legacy bundle without Wave 27-30 sections omits them cleanly.
+bundle = legacy;
+await loadRadar();
+assert.match(text('reth-status'), /未包含 rETH Burn 研究遥测/);
+assert.doesNotMatch(details(), /Minipool Oracle|wstETH 2-Hop|Route Arbiter|0\.334616025/);
+
+// 4. Integrity failures clear all stale Wave 27-30 displays cleanly.
+const badBundles = [
+  mutateSection('summary', 'reth_minipool_oracle', {report_sha256: '0'.repeat(64)}),
+  mutateSection('reth-burn', 'reth_route_arbiter', {blocks_evaluated: 999}),
+  mutateAllThree('reth_minipool_oracle', {counts_toward_direct_5bps_gate: true}),
+  mutateAllThree('reth_wsteth_forward', {execution_eligible: true}),
+  mutateAllThree('reth_route_arbiter', {promotion_evaluated: true}),
+  mutateAllThree('reth_route_arbiter', {
+    crossover_medians_gwei: {direct_single__vs__wsteth_two_hop: 0.33},
+  }),
+  {...full, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = full;
+  await loadRadar();
+  assert.match(text('reth-detail'), /0\.334616025/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  const stalePattern = new RegExp(
+    `0\\.334616025|onchain_multicall_verified|${mpSha.slice(0, 12)}|${raSha.slice(0, 12)}`
+  );
+  assert.doesNotMatch(details(), stalePattern);
+}
+
+// 5. Out-of-order delayed Wave 27-30 response must not overwrite a newer legacy snapshot.
+const delayed = Promise.withResolvers();
+bundle = {...full, [enginesPath]: delayed.promise};
+const staleLoad = loadRadar();
+await new Promise(resolve => setImmediate(resolve));
+bundle = legacy;
+await loadRadar();
+delayed.resolve(full[enginesPath]);
+await staleLoad;
+assert.match(text('reth-status'), /未包含 rETH Burn 研究遥测/);
+assert.doesNotMatch(details(), /0\.334616025|onchain_multicall_verified/);
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "full": full_bundle,
+                "partial": partial_bundle,
+                "legacy": legacy_bundle,
+            }
+        ),
         capture_output=True,
         timeout=10,
         check=False,
