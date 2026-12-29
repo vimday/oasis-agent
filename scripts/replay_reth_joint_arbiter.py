@@ -103,6 +103,33 @@ _RUST_SHADOW_MISMATCH_KEYS: Final[frozenset[str]] = frozenset(
         "rust",
     }
 )
+_RUST_ARBITER_PARITY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "mode",
+        "schema",
+        "matched",
+        "decision_sha256_matched",
+        "stress_regimes_compared",
+        "stress_regimes_matched",
+        "crossovers_compared",
+        "crossovers_matched",
+        "mismatches",
+        "python_arbiter_us",
+        "rust_arbiter_us",
+    }
+)
+_RUST_ARBITER_MISMATCH_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "scope",
+        "target",
+        "fields",
+        "python",
+        "rust",
+    }
+)
+_RUST_ARBITER_MISMATCH_SCOPES: Final[frozenset[str]] = frozenset(
+    {"primary", "stress", "crossover", "crossover_extra"}
+)
 
 
 def _strict_int(value: object, label: str, *, low: int = 0, high: int = (1 << 64) - 1) -> int:
@@ -338,6 +365,237 @@ def _summarize_verified_rust_shadow(entries: Sequence[Mapping[str, Any]]) -> dic
             and total_mismatches == 0
             and max_abs_diff == 0
         ),
+        **shadow.authority_flags(),
+    }
+
+
+def _validate_rust_arbiter_parity(
+    raw: object,
+    *,
+    block_number: int,
+    stress_wei_strs: frozenset[str],
+    expected_stress_regimes: int,
+    crossover_pair_keys: frozenset[str],
+    expected_crossovers: int,
+) -> dict[str, Any]:
+    prefix = f"block {block_number} rust_arbiter_parity"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{prefix} must be a JSON object")
+    if frozenset(raw.keys()) != _RUST_ARBITER_PARITY_KEYS:
+        raise ValueError(f"{prefix} carries missing or unexpected keys")
+    shadow.reject_floats(raw, prefix)
+
+    if raw.get("mode") != "shadow":
+        raise ValueError(f"{prefix}.mode must be 'shadow'")
+    if raw.get("schema") != shadow.RUST_RETH_ARBITER_SCHEMA:
+        raise ValueError(f"{prefix}.schema must be {shadow.RUST_RETH_ARBITER_SCHEMA!r}")
+
+    matched = raw.get("matched")
+    if type(matched) is not bool:
+        raise ValueError(f"{prefix}.matched must be a strict bool")
+    decision_sha256_matched = raw.get("decision_sha256_matched")
+    if type(decision_sha256_matched) is not bool:
+        raise ValueError(f"{prefix}.decision_sha256_matched must be a strict bool")
+
+    stress_regimes_compared = _strict_int(
+        raw.get("stress_regimes_compared"),
+        f"{prefix}.stress_regimes_compared",
+        low=1,
+        high=shadow.MAX_STRESS_POINTS,
+    )
+    if stress_regimes_compared != expected_stress_regimes:
+        raise ValueError(
+            f"{prefix}.stress_regimes_compared ({stress_regimes_compared}) disagrees with "
+            f"stress config ({expected_stress_regimes})"
+        )
+    stress_regimes_matched = _strict_int(
+        raw.get("stress_regimes_matched"),
+        f"{prefix}.stress_regimes_matched",
+        low=0,
+        high=expected_stress_regimes,
+    )
+
+    crossovers_compared = _strict_int(
+        raw.get("crossovers_compared"),
+        f"{prefix}.crossovers_compared",
+        low=0,
+        high=64,
+    )
+    if crossovers_compared != expected_crossovers:
+        raise ValueError(
+            f"{prefix}.crossovers_compared ({crossovers_compared}) disagrees with "
+            f"recomputed crossovers ({expected_crossovers})"
+        )
+    crossovers_matched = _strict_int(
+        raw.get("crossovers_matched"),
+        f"{prefix}.crossovers_matched",
+        low=0,
+        high=expected_crossovers,
+    )
+
+    python_arbiter_us = _strict_int(
+        raw.get("python_arbiter_us"), f"{prefix}.python_arbiter_us", low=0, high=(1 << 63) - 1
+    )
+    rust_arbiter_us = _strict_int(
+        raw.get("rust_arbiter_us"), f"{prefix}.rust_arbiter_us", low=0, high=(1 << 63) - 1
+    )
+
+    mismatches = raw.get("mismatches")
+    if type(mismatches) is not list:
+        raise ValueError(f"{prefix}.mismatches must be a list")
+
+    seen_targets: set[tuple[str, str]] = set()
+    primary_mismatches = 0
+    stress_mismatches = 0
+    crossover_mismatches = 0
+
+    for idx, entry in enumerate(mismatches):
+        m_prefix = f"{prefix}.mismatches[{idx}]"
+        if not isinstance(entry, dict) or frozenset(entry.keys()) != _RUST_ARBITER_MISMATCH_KEYS:
+            raise ValueError(f"{m_prefix} must be a canonical mismatch object")
+        scope = entry.get("scope")
+        if type(scope) is not str or scope not in _RUST_ARBITER_MISMATCH_SCOPES:
+            raise ValueError(f"{m_prefix}.scope invalid")
+        target = entry.get("target")
+        if type(target) is not str or not target:
+            raise ValueError(f"{m_prefix}.target must be a non-empty str")
+        key = (scope, target)
+        if key in seen_targets:
+            raise ValueError(f"{m_prefix} duplicates mismatch target {key!r}")
+        seen_targets.add(key)
+
+        if scope == "primary":
+            if target != "primary":
+                raise ValueError(f"{m_prefix}.target must be 'primary' for primary scope")
+            primary_mismatches += 1
+        elif scope == "stress":
+            if target not in stress_wei_strs:
+                raise ValueError(f"{m_prefix}.target {target!r} is not a configured stress wei")
+            stress_mismatches += 1
+        elif scope == "crossover":
+            if target not in crossover_pair_keys:
+                raise ValueError(f"{m_prefix}.target {target!r} is not a block crossover pair")
+            crossover_mismatches += 1
+        elif target in crossover_pair_keys:
+            raise ValueError(
+                f"{m_prefix}.target {target!r} cannot be an expected pair for crossover_extra"
+            )
+
+        fields = entry.get("fields")
+        if (
+            type(fields) is not list
+            or not fields
+            or not all(type(f) is str and bool(f) for f in fields)
+            or len(set(fields)) != len(fields)
+        ):
+            raise ValueError(f"{m_prefix}.fields must be a non-empty list of unique strings")
+
+        py_map = entry.get("python")
+        rust_map = entry.get("rust")
+        field_set = set(fields)
+        if (
+            not isinstance(py_map, dict)
+            or not isinstance(rust_map, dict)
+            or set(py_map.keys()) != field_set
+            or set(rust_map.keys()) != field_set
+        ):
+            raise ValueError(f"{m_prefix}.python/rust keys must match fields")
+        for field_name in fields:
+            py_v = py_map[field_name]
+            rust_v = rust_map[field_name]
+            for side_name, side_v in (("python", py_v), ("rust", rust_v)):
+                if side_v is not None and type(side_v) not in (bool, int, str):
+                    raise ValueError(
+                        f"{m_prefix}.{side_name}[{field_name!r}] has unsupported type "
+                        f"{type(side_v).__name__}"
+                    )
+            if py_v == rust_v and type(py_v) is type(rust_v):
+                raise ValueError(f"{m_prefix} logged identical values for {field_name!r}")
+
+    expected_primary_mismatches = 0 if decision_sha256_matched else 1
+    if primary_mismatches != expected_primary_mismatches:
+        raise ValueError(
+            f"{prefix} primary mismatch count ({primary_mismatches}) inconsistent with "
+            f"decision_sha256_matched={decision_sha256_matched}"
+        )
+    if stress_mismatches != stress_regimes_compared - stress_regimes_matched:
+        raise ValueError(
+            f"{prefix} stress mismatch count ({stress_mismatches}) inconsistent with "
+            f"stress_regimes_matched={stress_regimes_matched}/{stress_regimes_compared}"
+        )
+    if crossover_mismatches != crossovers_compared - crossovers_matched:
+        raise ValueError(
+            f"{prefix} crossover mismatch count ({crossover_mismatches}) inconsistent with "
+            f"crossovers_matched={crossovers_matched}/{crossovers_compared}"
+        )
+
+    expected_matched = (
+        decision_sha256_matched
+        and stress_regimes_matched == stress_regimes_compared
+        and crossovers_matched == crossovers_compared
+        and len(mismatches) == 0
+    )
+    if matched is not expected_matched:
+        raise ValueError(
+            f"{prefix}.matched ({matched}) inconsistent with "
+            f"decision_sha256_matched={decision_sha256_matched}, "
+            f"stress={stress_regimes_matched}/{stress_regimes_compared}, "
+            f"crossovers={crossovers_matched}/{crossovers_compared}, "
+            f"mismatches={len(mismatches)}"
+        )
+
+    return {
+        "matched": matched,
+        "decision_sha256_matched": decision_sha256_matched,
+        "stress_regimes_compared": stress_regimes_compared,
+        "stress_regimes_matched": stress_regimes_matched,
+        "crossovers_compared": crossovers_compared,
+        "crossovers_matched": crossovers_matched,
+        "mismatch_count": len(mismatches),
+        "python_arbiter_us": python_arbiter_us,
+        "rust_arbiter_us": rust_arbiter_us,
+    }
+
+
+def _summarize_verified_rust_arbiter_shadow(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    blocks_compared = len(entries)
+    blocks_exact_sha256_matched = sum(
+        1 for item in entries if item["matched"] is True and item["decision_sha256_matched"] is True
+    )
+    blocks_mismatched = blocks_compared - blocks_exact_sha256_matched
+    total_stress_regimes_compared = sum(int(item["stress_regimes_compared"]) for item in entries)
+    total_crossovers_compared = sum(int(item["crossovers_compared"]) for item in entries)
+    total_mismatches = sum(int(item["mismatch_count"]) for item in entries)
+    py_latencies = [int(item["python_arbiter_us"]) for item in entries]
+    rust_latencies = [int(item["rust_arbiter_us"]) for item in entries]
+    total_python_us = sum(py_latencies)
+    total_rust_us = sum(rust_latencies)
+    speedup_ratio: dict[str, int] | None = None
+    if total_rust_us > 0:
+        ratio = Fraction(total_python_us, total_rust_us)
+        speedup_ratio = {"numerator": ratio.numerator, "denominator": ratio.denominator}
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_exact_sha256_matched": blocks_exact_sha256_matched,
+        "blocks_mismatched": blocks_mismatched,
+        "total_stress_regimes_compared": total_stress_regimes_compared,
+        "total_crossovers_compared": total_crossovers_compared,
+        "total_mismatches": total_mismatches,
+        "all_exact_sha256_matched": (
+            blocks_compared > 0
+            and blocks_mismatched == 0
+            and total_mismatches == 0
+            and all(
+                item["matched"] is True and item["decision_sha256_matched"] is True
+                for item in entries
+            )
+        ),
+        "median_python_us": _floor_median_int(py_latencies),
+        "median_rust_us": _floor_median_int(rust_latencies),
+        "total_python_us": total_python_us,
+        "total_rust_us": total_rust_us,
+        "speedup_ratio": speedup_ratio,
         **shadow.authority_flags(),
     }
 
@@ -599,6 +857,13 @@ def _verify_plan(
             raise ValueError("shadow config constant mismatch for tokens_burned_topic0")
         capture_burn_receipts = True
 
+    has_rust_arbiter_cfg = "rust_arbiter_mode" in config or "rust_arbiter_mode" in raw_plan
+    rust_arbiter_mode = "off"
+    if has_rust_arbiter_cfg:
+        if config.get("rust_arbiter_mode") != "shadow":
+            raise ValueError("invalid config.rust_arbiter_mode")
+        rust_arbiter_mode = "shadow"
+
     rebuilt_plan = shadow.build_joint_arbiter_plan(
         probe_size_reth_wei=probe_wei,
         inventory_reth_wei=inventory_wei,
@@ -610,6 +875,7 @@ def _verify_plan(
         min_net_profit_wei=min_net_profit_wei,
         max_bribe_share_bps=max_bribe_share_bps,
         rust_two_hop_mode=rust_mode,
+        rust_arbiter_mode=rust_arbiter_mode,
         lifecycle_model_sha256=lifecycle_model_sha256,
         fast_inclusion_lag_blocks=fast_lag_blocks,
         slow_inclusion_lag_blocks=slow_lag_blocks,
@@ -638,6 +904,7 @@ def _verify_plan(
         "max_bribe_share_bps": max_bribe_share_bps,
         "max_ticks_per_pool": max_ticks,
         "rust_two_hop_mode": rust_mode,
+        "rust_arbiter_mode": rust_arbiter_mode,
         "lifecycle_model": lifecycle_model,
         "lifecycle_model_sha256": lifecycle_model_sha256,
         "fast_inclusion_lag_blocks": fast_lag_blocks,
@@ -737,6 +1004,7 @@ def replay_joint_arbiter(
     min_net_profit_wei: int = verified_cfg["min_net_profit_wei"]
     max_bribe_share_bps: int = verified_cfg["max_bribe_share_bps"]
     rust_two_hop_mode: str = verified_cfg["rust_two_hop_mode"]
+    rust_arbiter_mode: str = verified_cfg["rust_arbiter_mode"]
     wsteth_two_hop_plan: dict[str, Any] = verified_cfg["plan"]["wsteth_two_hop_plan"]
     lifecycle_model: dict[str, Any] | None = verified_cfg["lifecycle_model"]
     lifecycle_model_sha256: str | None = verified_cfg["lifecycle_model_sha256"]
@@ -804,6 +1072,8 @@ def replay_joint_arbiter(
     block_contexts: list[shadow.BlockArbitrationContext] = []
     block_ledger_events: list[dict[str, Any]] = []
     verified_rust_parities: list[dict[str, Any]] = []
+    verified_rust_arbiter_parities: list[dict[str, Any]] = []
+    stress_wei_strs = frozenset(str(wei) for _, wei in stress_base_fees)
     route_win_counts = shadow.empty_win_counts()
     calibrated_route_win_counts = shadow.empty_win_counts()
     lifecycle_flip_counts = shadow.empty_lifecycle_flip_counts()
@@ -1053,6 +1323,23 @@ def replay_joint_arbiter(
         elif "rust_shadow_parity" in block_record:
             raise ValueError(
                 f"block {block_number} carries rust_shadow_parity while rust_two_hop_mode=off"
+            )
+
+        if rust_arbiter_mode == "shadow":
+            verified_rust_arbiter_parities.append(
+                _validate_rust_arbiter_parity(
+                    block_record.get("rust_arbiter_parity"),
+                    block_number=block_number,
+                    stress_wei_strs=stress_wei_strs,
+                    expected_stress_regimes=len(stress_base_fees),
+                    crossover_pair_keys=frozenset(rebuilt_pair_crossovers.keys()),
+                    expected_crossovers=len(rebuilt_pair_crossovers),
+                )
+            )
+            expected_block_body["rust_arbiter_parity"] = block_record["rust_arbiter_parity"]
+        elif "rust_arbiter_parity" in block_record:
+            raise ValueError(
+                f"block {block_number} carries rust_arbiter_parity while rust_arbiter_mode=off"
             )
 
         if lifecycle_model is not None:
@@ -1310,6 +1597,13 @@ def replay_joint_arbiter(
         verified_rust_shadow_summary = _summarize_verified_rust_shadow(verified_rust_parities)
         expected_summary["rust_two_hop_shadow"] = verified_rust_shadow_summary
 
+    verified_rust_arbiter_summary: dict[str, Any] | None = None
+    if rust_arbiter_mode == "shadow":
+        verified_rust_arbiter_summary = _summarize_verified_rust_arbiter_shadow(
+            verified_rust_arbiter_parities
+        )
+        expected_summary["rust_arbiter_shadow"] = verified_rust_arbiter_summary
+
     verified_lifecycle_summary: dict[str, Any] | None = None
     if lifecycle_model is not None and lifecycle_model_sha256 is not None:
         verified_lifecycle_summary = shadow.summarize_lifecycle_calibration(
@@ -1385,6 +1679,8 @@ def replay_joint_arbiter(
     }
     if verified_rust_shadow_summary is not None:
         output_body["rust_two_hop_shadow"] = verified_rust_shadow_summary
+    if verified_rust_arbiter_summary is not None:
+        output_body["rust_arbiter_shadow"] = verified_rust_arbiter_summary
     if verified_lifecycle_summary is not None:
         output_body["lifecycle_calibration"] = verified_lifecycle_summary
     if verified_burn_receipt_summary is not None:
@@ -1474,6 +1770,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         stdout_summary["rust_blocks_exact_zero_wei"] = rsh["blocks_exact_zero_wei"]
         stdout_summary["rust_total_mismatches"] = rsh["total_mismatches"]
         stdout_summary["rust_all_zero_wei_matched"] = rsh["all_zero_wei_matched"]
+    if "rust_arbiter_shadow" in result:
+        ra = result["rust_arbiter_shadow"]
+        stdout_summary["rust_arbiter_blocks_exact_sha256"] = ra["blocks_exact_sha256_matched"]
+        stdout_summary["rust_arbiter_total_mismatches"] = ra["total_mismatches"]
+        stdout_summary["rust_arbiter_all_exact_sha256_matched"] = ra["all_exact_sha256_matched"]
     if "lifecycle_calibration" in result:
         lc = result["lifecycle_calibration"]
         stdout_summary["lifecycle_model_sha256"] = lc["model_sha256"]
@@ -1488,6 +1789,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     rust_ok = (
         "rust_two_hop_shadow" not in result
         or result["rust_two_hop_shadow"]["all_zero_wei_matched"] is True
+    ) and (
+        "rust_arbiter_shadow" not in result
+        or result["rust_arbiter_shadow"]["all_exact_sha256_matched"] is True
     )
     return 0 if rust_ok else 3
 

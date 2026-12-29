@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from eth_abi.abi import encode as abi_encode
 
-from oasis_agent.fastpath.bridge import FastpathBridge
+from oasis_agent.fastpath.bridge import FastpathBridge, FastpathUnavailableError
 from oasis_agent.fastpath.burn_competition import RETH_TOKEN, TOKENS_BURNED_TOPIC0
 from oasis_agent.fastpath.cl_depth_quote import (
     DEFAULT_PROBE_SIZE_RETH_WEI,
@@ -2085,6 +2085,9 @@ def test_default_omission_wave30_byte_identical_backward_compatibility(tmp_path:
         "burn_receipts_captured",
         "burn_route_class_counts",
         "burn_receipt_summary",
+        "rust_arbiter_mode",
+        "rust_arbiter_parity",
+        "rust_arbiter_shadow",
     }
     assert forbidden_opt_in_keys.isdisjoint(report_a["config"].keys())
     assert forbidden_opt_in_keys.isdisjoint(report_a["summary"].keys())
@@ -2110,6 +2113,7 @@ def test_default_omission_wave30_byte_identical_backward_compatibility(tmp_path:
         max_requests=30,
         poll_interval_s=0,
         min_interval_ms=0,
+        rust_arbiter_mode="off",
         lifecycle_model_json=None,
         capture_burn_receipts=False,
         http_post=server_b,
@@ -2210,3 +2214,480 @@ def test_lifecycle_empty_model_conservative_eligible_to_none_and_cli_refusals(
             ]
         )
     assert excinfo.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# 6. Dual-Rust Joint Arbiter Shadow Mode (wsteth_two_hop + reth_arbiter)
+# ---------------------------------------------------------------------------
+
+
+def test_dual_rust_shadow_mode_real_native_lib_zero_wei_and_sha256_parity(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    real_bridge = FastpathBridge(lib_path=Path(lib_env))
+    if real_bridge._arbitrate_reth_burn_fn is None:
+        pytest.skip("compiled liboasis_core lacks oasis_arbitrate_reth_burn_json export")
+
+    headers, multicalls, heads = _build_three_block_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads,
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    out_dir = tmp_path / "capture_dual_rust"
+    replay_out = tmp_path / "replay_dual_rust.json"
+
+    # Prove single FastpathBridge() initialization when BOTH Rust shadow modes are enabled!
+    init_calls = 0
+    orig_init = FastpathBridge.__init__
+
+    def _counting_init(self: FastpathBridge, *args: Any, **kwargs: Any) -> None:
+        nonlocal init_calls
+        init_calls += 1
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(FastpathBridge, "__init__", _counting_init)
+
+    rc = shadow.main(
+        [
+            "--out",
+            str(out_dir),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "40",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "0",
+            "--inventory-reth-wei",
+            str(DEFAULT_PROBE_SIZE_RETH_WEI),
+            "--rust-two-hop-mode",
+            "shadow",
+            "--rust-arbiter-mode",
+            "shadow",
+        ],
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    assert rc == 0
+    assert init_calls == 1
+
+    shadow_stdout = json.loads(capsys.readouterr().out.strip())
+    assert shadow_stdout["rust_blocks_exact_zero_wei"] == 3
+    assert shadow_stdout["rust_total_mismatches"] == 0
+    assert shadow_stdout["rust_arbiter_blocks_exact_sha256"] == 3
+    assert shadow_stdout["rust_arbiter_total_mismatches"] == 0
+
+    shadow_doc = json.loads((out_dir / "shadow_report.json").read_bytes())
+    _assert_no_floats(shadow_doc)
+    _assert_isolated(shadow_doc)
+    assert shadow_doc["config"]["rust_two_hop_mode"] == "shadow"
+    assert shadow_doc["config"]["rust_arbiter_mode"] == "shadow"
+    assert shadow_doc["config"]["plan"]["rust_arbiter_mode"] == "shadow"
+
+    expected_parity_keys = {
+        "mode",
+        "schema",
+        "matched",
+        "decision_sha256_matched",
+        "stress_regimes_compared",
+        "stress_regimes_matched",
+        "crossovers_compared",
+        "crossovers_matched",
+        "mismatches",
+        "python_arbiter_us",
+        "rust_arbiter_us",
+    }
+    for blk in shadow_doc["blocks"]:
+        parity = blk["rust_arbiter_parity"]
+        assert set(parity.keys()) == expected_parity_keys
+        assert parity["mode"] == "shadow"
+        assert parity["schema"] == "oasis.rust-reth-arbiter-eval.v1"
+        assert parity["matched"] is True
+        assert parity["decision_sha256_matched"] is True
+        assert parity["stress_regimes_compared"] == 4
+        assert parity["stress_regimes_matched"] == 4
+        assert parity["crossovers_compared"] == 3
+        assert parity["crossovers_matched"] == 3
+        assert parity["mismatches"] == []
+        assert type(parity["python_arbiter_us"]) is int and parity["python_arbiter_us"] >= 0
+        assert type(parity["rust_arbiter_us"]) is int and parity["rust_arbiter_us"] >= 0
+
+    rsh_shadow = shadow_doc["summary"]["rust_two_hop_shadow"]
+    assert rsh_shadow["all_zero_wei_matched"] is True
+    assert rsh_shadow["total_mismatches"] == 0
+
+    ra_shadow = shadow_doc["summary"]["rust_arbiter_shadow"]
+    _assert_isolated(ra_shadow)
+    assert ra_shadow["mode"] == "shadow"
+    assert ra_shadow["blocks_compared"] == 3
+    assert ra_shadow["blocks_exact_sha256_matched"] == 3
+    assert ra_shadow["blocks_mismatched"] == 0
+    assert ra_shadow["total_stress_regimes_compared"] == 12
+    assert ra_shadow["total_crossovers_compared"] == 9
+    assert ra_shadow["total_mismatches"] == 0
+    assert ra_shadow["all_exact_sha256_matched"] is True
+    assert type(ra_shadow["median_python_us"]) is int
+    assert type(ra_shadow["median_rust_us"]) is int
+    assert type(ra_shadow["total_python_us"]) is int
+    assert type(ra_shadow["total_rust_us"]) is int
+    if ra_shadow["total_rust_us"] > 0:
+        sr = ra_shadow["speedup_ratio"]
+        assert set(sr.keys()) == {"numerator", "denominator"}
+        assert type(sr["numerator"]) is int and type(sr["denominator"]) is int
+        assert sr["denominator"] > 0
+
+    rc_rep = replay.main(
+        [
+            "--shadow",
+            str(out_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            shadow_doc["config"]["plan"]["plan_sha256"],
+            "--out",
+            str(replay_out),
+        ]
+    )
+    assert rc_rep == 0
+    replay_stdout = json.loads(capsys.readouterr().out.strip())
+    assert replay_stdout["rust_all_zero_wei_matched"] is True
+    assert replay_stdout["rust_arbiter_blocks_exact_sha256"] == 3
+    assert replay_stdout["rust_arbiter_total_mismatches"] == 0
+    assert replay_stdout["rust_arbiter_all_exact_sha256_matched"] is True
+
+    replay_doc = json.loads(replay_out.read_bytes())
+    _assert_no_floats(replay_doc)
+    _assert_isolated(replay_doc)
+    assert replay_doc["schema"] == "oasis.reth-joint-arbiter-replay.v1"
+    assert replay_doc["requests_used"] == 0
+    assert replay_doc["overlap_blocks_count"] == replay_doc["blocks_verified"] == 3
+    assert replay_doc["rust_two_hop_shadow"]["all_zero_wei_matched"] is True
+    assert replay_doc["rust_arbiter_shadow"] == ra_shadow
+    assert replay_doc["rust_arbiter_shadow"]["all_exact_sha256_matched"] is True
+    for radar_key in (
+        "route_win_counts",
+        "median_max_bid_capacity_wei",
+        "median_policy_max_bribe_wei",
+        "base_fee_regime_sweep",
+        "family_crossovers",
+        "anti_self_bid_ledger",
+    ):
+        assert radar_key in replay_doc
+
+
+def test_rust_arbiter_shadow_captures_mock_mismatches_without_mutating_decision(
+    tmp_path: Path,
+) -> None:
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    real_bridge = FastpathBridge(lib_path=Path(lib_env))
+    if real_bridge._arbitrate_reth_burn_fn is None:
+        pytest.skip("compiled liboasis_core lacks oasis_arbitrate_reth_burn_json export")
+
+    class _DivergentArbiterBridge:
+        def __init__(self, inner: FastpathBridge) -> None:
+            self._inner = inner
+            self._calls = 0
+
+        def arbitrate_reth_burn(self, request: Mapping[str, Any]) -> dict[str, Any]:
+            resp = self._inner.arbitrate_reth_burn(request)
+            call_idx = self._calls
+            self._calls += 1
+            if call_idx == 0:
+                # Inject 1-wei ev_floor_wei drift + forged decision_sha256 on block 0 primary.
+                sel = resp["decision"]["selected"]
+                assert sel is not None
+                sel["ev_floor_wei"] = int(sel["ev_floor_wei"]) + 1
+                resp["decision"]["decision_sha256"] = "0" * 64
+            elif call_idx == 1:
+                # Inject stress regime sha256 mismatch + crossover dominance mismatch on block 1.
+                resp["stress_decisions"][0]["decision_sha256"] = "1" * 64
+                first_pair = min(resp["family_crossovers"])
+                resp["family_crossovers"][first_pair]["dominance"] = "identical"
+            return resp
+
+    headers, multicalls, heads = _build_three_block_fixture()
+
+    # Baseline canonical run (rust_arbiter_mode="off") to verify zero mutation of Python outputs.
+    ctrl_server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    ctrl_report = shadow.run_joint_arbiter_shadow(
+        tmp_path / "ctrl_off",
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        http_post=ctrl_server,
+        clock=_make_step_clock(),
+    )
+
+    div_server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    div_dir = tmp_path / "div_shadow"
+    div_report = shadow.run_joint_arbiter_shadow(
+        div_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        rust_arbiter_mode="shadow",
+        rust_arbiter_bridge=_DivergentArbiterBridge(real_bridge),
+        http_post=div_server,
+        clock=_make_step_clock(),
+    )
+    assert div_report["fault"] is None
+    _assert_no_floats(div_report)
+
+    # Canonical Python decision / crossovers / stress sweeps remain 100% unmutated!
+    for ctrl_blk, div_blk in zip(ctrl_report["blocks"], div_report["blocks"], strict=True):
+        assert div_blk["arbitration"] == ctrl_blk["arbitration"]
+        assert div_blk["decision_sha256"] == ctrl_blk["decision_sha256"]
+        assert div_blk["pair_crossovers"] == ctrl_blk["pair_crossovers"]
+        assert div_blk["stress_regime_decisions"] == ctrl_blk["stress_regime_decisions"]
+
+    # Block 0 captured primary 1-wei + decision_sha256 mismatch honestly.
+    p0 = div_report["blocks"][0]["rust_arbiter_parity"]
+    assert p0["matched"] is False
+    assert p0["decision_sha256_matched"] is False
+    assert p0["stress_regimes_matched"] == p0["stress_regimes_compared"] == 4
+    assert p0["crossovers_matched"] == p0["crossovers_compared"]
+    assert len(p0["mismatches"]) == 1
+    assert p0["mismatches"][0]["scope"] == "primary"
+    assert "decision_sha256" in p0["mismatches"][0]["fields"]
+    assert "selected_ev_floor_wei" in p0["mismatches"][0]["fields"]
+
+    # Block 1 captured stress + crossover mismatch honestly.
+    p1 = div_report["blocks"][1]["rust_arbiter_parity"]
+    assert p1["matched"] is False
+    assert p1["decision_sha256_matched"] is True
+    assert p1["stress_regimes_matched"] == 3
+    assert p1["crossovers_matched"] == p1["crossovers_compared"] - 1
+    assert {m["scope"] for m in p1["mismatches"]} == {"stress", "crossover"}
+
+    ra_sum = div_report["summary"]["rust_arbiter_shadow"]
+    assert ra_sum["blocks_compared"] == 2
+    assert ra_sum["blocks_exact_sha256_matched"] == 0
+    assert ra_sum["blocks_mismatched"] == 2
+    assert ra_sum["total_mismatches"] == 3
+    assert ra_sum["all_exact_sha256_matched"] is False
+
+    # Offline replay accepts the honest un-tampered mismatch report and exits with code 3!
+    replay_out = tmp_path / "div_replay.json"
+    rc_rep = replay.main(
+        [
+            "--shadow",
+            str(div_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            div_report["config"]["plan"]["plan_sha256"],
+            "--out",
+            str(replay_out),
+        ]
+    )
+    assert rc_rep == 3
+    rep_doc = json.loads(replay_out.read_bytes())
+    assert rep_doc["rust_arbiter_shadow"] == ra_sum
+    assert rep_doc["rust_arbiter_shadow"]["all_exact_sha256_matched"] is False
+
+
+def test_rust_arbiter_shadow_fail_closed_validation_and_replay_tamper_rejections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Invalid rust_arbiter_mode rejected fail-closed before any I/O.
+    for bad_mode in ("invalid", True, 1, None):
+        with pytest.raises(ValueError, match="rust_arbiter_mode"):
+            shadow.run_joint_arbiter_shadow(
+                tmp_path / f"bad_mode_{bad_mode}",
+                max_blocks=2,
+                max_requests=20,
+                rust_arbiter_mode=bad_mode,  # type: ignore[arg-type]
+            )
+
+    # 2. Missing native library or missing arbitrate_reth_burn export fails closed before RPC!
+    monkeypatch.setenv("OASIS_CORE_LIB_PATH", str(tmp_path / "missing_liboasis_core.dylib"))
+    monkeypatch.delenv("OASIS_FASTPATH_LIB", raising=False)
+    missing_dir = tmp_path / "missing_lib_out"
+    rc_missing = shadow.main(
+        [
+            "--out",
+            str(missing_dir),
+            "--max-blocks",
+            "2",
+            "--max-requests",
+            "20",
+            "--rust-arbiter-mode",
+            "shadow",
+        ]
+    )
+    assert rc_missing == 2
+    assert not missing_dir.exists()
+
+    class _NoArbiterMethod:
+        def evaluate_wsteth_two_hop(self, request: Mapping[str, Any]) -> dict[str, Any]:
+            raise AssertionError("should not be called")
+
+    with pytest.raises(FastpathUnavailableError, match="arbitrate_reth_burn"):
+        shadow.run_joint_arbiter_shadow(
+            tmp_path / "no_method",
+            max_blocks=2,
+            max_requests=20,
+            rust_arbiter_mode="shadow",
+            rust_bridge=_NoArbiterMethod(),
+        )
+
+    # 3. Replay tamper rejections on a valid rust_arbiter_mode="shadow" capture.
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH")
+    # Restore real library path from env backup if available via monkeypatch.undo().
+    monkeypatch.undo()
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    real_bridge = FastpathBridge(lib_path=Path(lib_env))
+    if real_bridge._arbitrate_reth_burn_fn is None:
+        pytest.skip("compiled liboasis_core lacks oasis_arbitrate_reth_burn_json export")
+
+    headers, multicalls, heads = _build_three_block_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    cap_dir = tmp_path / "tamper_arb_cap"
+    report = shadow.run_joint_arbiter_shadow(
+        cap_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        rust_arbiter_mode="shadow",
+        rust_bridge=real_bridge,  # exercises reusing rust_bridge even when two-hop is off
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    plan_sha = str(report["config"]["plan"]["plan_sha256"])
+    report_path = cap_dir / "shadow_report.json"
+    orig_bytes = report_path.read_bytes()
+
+    # 3a. matched=True with non-empty mismatches -> rejected fail-closed!
+    doc_a = json.loads(orig_bytes)
+    doc_a["blocks"][0]["rust_arbiter_parity"]["mismatches"] = [
+        {
+            "scope": "primary",
+            "target": "primary",
+            "fields": ["decision_sha256"],
+            "python": {"decision_sha256": "a" * 64},
+            "rust": {"decision_sha256": "b" * 64},
+        }
+    ]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_a)))
+    with pytest.raises(ValueError, match=r"primary mismatch count|inconsistent"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3b. matched=True with decision_sha256_matched=False + primary mismatch -> rejected!
+    doc_b = json.loads(orig_bytes)
+    doc_b["blocks"][0]["rust_arbiter_parity"]["decision_sha256_matched"] = False
+    doc_b["blocks"][0]["rust_arbiter_parity"]["mismatches"] = [
+        {
+            "scope": "primary",
+            "target": "primary",
+            "fields": ["decision_sha256"],
+            "python": {"decision_sha256": "a" * 64},
+            "rust": {"decision_sha256": "b" * 64},
+        }
+    ]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_b)))
+    with pytest.raises(ValueError, match=r"matched \(True\) inconsistent"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3c. Missing key in rust_arbiter_parity -> rejected!
+    doc_c = json.loads(orig_bytes)
+    del doc_c["blocks"][0]["rust_arbiter_parity"]["crossovers_matched"]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_c)))
+    with pytest.raises(ValueError, match="missing or unexpected keys"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3d. Bool latency (non-strict int) -> rejected!
+    doc_d = json.loads(orig_bytes)
+    doc_d["blocks"][0]["rust_arbiter_parity"]["rust_arbiter_us"] = True
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_d)))
+    with pytest.raises(ValueError, match="rust_arbiter_us"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3e. Float latency in raw JSON -> rejected!
+    doc_e = json.loads(orig_bytes)
+    py_us = doc_e["blocks"][0]["rust_arbiter_parity"]["python_arbiter_us"]
+    report_path.write_text(
+        orig_bytes.decode("utf-8").replace(
+            f'"python_arbiter_us":{py_us}', f'"python_arbiter_us":{py_us}.5', 1
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="floating-point"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3f. Tampered summary["rust_arbiter_shadow"] disagrees with recomputation -> rejected!
+    doc_f = json.loads(orig_bytes)
+    doc_f["summary"]["rust_arbiter_shadow"]["total_python_us"] = (
+        doc_f["summary"]["rust_arbiter_shadow"]["total_python_us"] + 1
+    )
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_f)))
+    with pytest.raises(ValueError, match="summary disagrees"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3g. Stripping config["rust_arbiter_mode"] while plan requires shadow -> rejected!
+    doc_g = json.loads(orig_bytes)
+    del doc_g["config"]["rust_arbiter_mode"]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_g)))
+    with pytest.raises(ValueError, match=r"invalid config\.rust_arbiter_mode"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # Restore valid bytes and confirm clean replay still succeeds.
+    report_path.write_bytes(orig_bytes)
+    clean_rep = replay.replay_joint_arbiter(report_path, plan_sha)
+    assert clean_rep["rust_arbiter_shadow"]["all_exact_sha256_matched"] is True
+
+    # 3h. Native FastpathBridge missing _arbitrate_reth_burn_fn export fails closed before RPC!
+    saved_fn = real_bridge._arbitrate_reth_burn_fn
+    try:
+        real_bridge._arbitrate_reth_burn_fn = None
+        with pytest.raises(FastpathUnavailableError, match="oasis_arbitrate_reth_burn_json"):
+            shadow.run_joint_arbiter_shadow(
+                tmp_path / "missing_arbiter_export",
+                max_blocks=2,
+                max_requests=20,
+                rust_arbiter_mode="shadow",
+                rust_bridge=real_bridge,
+            )
+    finally:
+        real_bridge._arbitrate_reth_burn_fn = saved_fn
+
+    # 4. Stray rust_arbiter_parity or rust_arbiter_mode on a default (off) capture -> rejected!
+    off_dir, off_plan_sha = _run_clean_two_block_capture(tmp_path, "stray_arb_off")
+    off_path = off_dir / "shadow_report.json"
+    off_orig = off_path.read_bytes()
+    off_doc = json.loads(off_orig)
+    off_doc["blocks"][0]["rust_arbiter_parity"] = {"mode": "shadow", "matched": True}
+    off_path.write_bytes(canonical_json(shadow.seal_report(off_doc)))
+    with pytest.raises(ValueError, match="rust_arbiter_parity while rust_arbiter_mode=off"):
+        replay.replay_joint_arbiter(off_path, off_plan_sha)
+
+    off_doc2 = json.loads(off_orig)
+    off_doc2["config"]["rust_arbiter_mode"] = "off"
+    off_path.write_bytes(canonical_json(shadow.seal_report(off_doc2)))
+    with pytest.raises(ValueError, match=r"invalid config\.rust_arbiter_mode"):
+        replay.replay_joint_arbiter(off_path, off_plan_sha)

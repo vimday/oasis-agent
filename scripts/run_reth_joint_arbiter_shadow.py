@@ -120,6 +120,7 @@ from oasis_agent.fastpath.reth_burn_arbiter import (
     RethBurnRouteCandidate,
     arbitrate_reth_burn_routes,
     compute_base_fee_crossover_wei,
+    verify_decision_seal,
 )
 from oasis_agent.fastpath.reth_direct_multitick import quote_pool_multitick_exact_out
 from oasis_agent.fastpath.reth_direct_quotes import _v4_price_matches_tick
@@ -183,6 +184,8 @@ PLAN_SCHEMA: Final[str] = "oasis.reth-joint-arbiter-plan.v1"
 LIFECYCLE_REPORT_SCHEMA: Final[str] = "oasis.opportunity-lifecycle-report.v1"
 RUST_WSTETH_TWO_HOP_SCHEMA: Final[str] = "oasis.rust-wsteth-two-hop-eval.v1"
 RUST_TWO_HOP_MODES: Final[frozenset[str]] = frozenset({"off", "shadow"})
+RUST_RETH_ARBITER_SCHEMA: Final[str] = "oasis.rust-reth-arbiter-eval.v1"
+RUST_ARBITER_MODES: Final[frozenset[str]] = frozenset({"off", "shadow"})
 RUST_FASTPATH_LIB_ENV: Final[str] = "OASIS_FASTPATH_LIB"
 
 DEFAULT_MAX_BLOCKS: Final[int] = 45
@@ -589,6 +592,7 @@ def build_joint_arbiter_plan(
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
     max_bribe_share_bps: int = DEFAULT_MAX_BRIBE_SHARE_BPS,
     rust_two_hop_mode: str = "off",
+    rust_arbiter_mode: str = "off",
     lifecycle_model_sha256: str | None = None,
     fast_inclusion_lag_blocks: int = DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
     slow_inclusion_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
@@ -624,6 +628,8 @@ def build_joint_arbiter_plan(
         raise ValueError(f"max_bribe_share_bps must be in 0..{BPS_DENOM}")
     if type(rust_two_hop_mode) is not str or rust_two_hop_mode not in RUST_TWO_HOP_MODES:
         raise ValueError("rust_two_hop_mode must be 'off' or 'shadow'")
+    if type(rust_arbiter_mode) is not str or rust_arbiter_mode not in RUST_ARBITER_MODES:
+        raise ValueError("rust_arbiter_mode must be 'off' or 'shadow'")
     validated_haircuts = validate_haircut_bps_candidates(haircut_bps_candidates)
     if not stress_base_fees:
         raise ValueError("stress_base_fees must be non-empty")
@@ -667,6 +673,8 @@ def build_joint_arbiter_plan(
         body["lifecycle_revert_share_of_miss_bps"] = DEFAULT_REVERT_SHARE_OF_MISS_BPS
     if capture_burn_receipts:
         body["capture_burn_receipts"] = True
+    if rust_arbiter_mode == "shadow":
+        body["rust_arbiter_mode"] = "shadow"
     return {**body, "plan_sha256": sha256_hex(canonical_json(body))}
 
 
@@ -2231,8 +2239,23 @@ class WstethTwoHopBridge(Protocol):
     def evaluate_wsteth_two_hop(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
 
 
+class RethArbiterBridge(Protocol):
+    """Minimal protocol for ``FastpathBridge.arbitrate_reth_burn`` (and unit test mocks)."""
+
+    def arbitrate_reth_burn(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
+def _load_default_fastpath_bridge() -> FastpathBridge:
+    if os.environ.get(LIB_ENV_VAR):
+        return FastpathBridge()
+    alt_env = os.environ.get(RUST_FASTPATH_LIB_ENV)
+    if alt_env:
+        return FastpathBridge(lib_path=Path(alt_env).expanduser())
+    return FastpathBridge()
+
+
 def _resolve_rust_wsteth_bridge(
-    rust_bridge: WstethTwoHopBridge | None,
+    rust_bridge: WstethTwoHopBridge | RethArbiterBridge | None,
 ) -> WstethTwoHopBridge:
     if rust_bridge is not None:
         if not callable(getattr(rust_bridge, "evaluate_wsteth_two_hop", None)):
@@ -2247,20 +2270,39 @@ def _resolve_rust_wsteth_bridge(
                 f"native library {rust_bridge.lib_path} lacks "
                 "oasis_evaluate_wsteth_two_hop_json export"
             )
-        return rust_bridge
+        return cast(WstethTwoHopBridge, rust_bridge)
 
-    if os.environ.get(LIB_ENV_VAR):
-        bridge = FastpathBridge()
-    else:
-        alt_env = os.environ.get(RUST_FASTPATH_LIB_ENV)
-        if alt_env:
-            bridge = FastpathBridge(lib_path=Path(alt_env).expanduser())
-        else:
-            bridge = FastpathBridge()
-
+    bridge = _load_default_fastpath_bridge()
     if getattr(bridge, "_eval_wsteth_two_hop_fn", None) is None:
         raise FastpathUnavailableError(
             f"native library {bridge.lib_path} lacks oasis_evaluate_wsteth_two_hop_json export"
+        )
+    return bridge
+
+
+def _resolve_rust_arbiter_bridge(
+    rust_arbiter_bridge: RethArbiterBridge | None,
+    fallback_bridge: WstethTwoHopBridge | RethArbiterBridge | None = None,
+) -> RethArbiterBridge:
+    candidate: object = rust_arbiter_bridge if rust_arbiter_bridge is not None else fallback_bridge
+    if candidate is not None:
+        if not callable(getattr(candidate, "arbitrate_reth_burn", None)):
+            raise FastpathUnavailableError(
+                "injected rust_arbiter_bridge lacks callable arbitrate_reth_burn"
+            )
+        if (
+            isinstance(candidate, FastpathBridge)
+            and getattr(candidate, "_arbitrate_reth_burn_fn", None) is None
+        ):
+            raise FastpathUnavailableError(
+                f"native library {candidate.lib_path} lacks oasis_arbitrate_reth_burn_json export"
+            )
+        return cast(RethArbiterBridge, candidate)
+
+    bridge = _load_default_fastpath_bridge()
+    if getattr(bridge, "_arbitrate_reth_burn_fn", None) is None:
+        raise FastpathUnavailableError(
+            f"native library {bridge.lib_path} lacks oasis_arbitrate_reth_burn_json export"
         )
     return bridge
 
@@ -2732,6 +2774,428 @@ def summarize_rust_two_hop_shadow(parities: Sequence[Mapping[str, Any]]) -> dict
     }
 
 
+def _rust_arbiter_candidate_input(cand: RethBurnRouteCandidate) -> dict[str, Any]:
+    return {
+        "route_id": cand.route_id,
+        "route_family": cand.route_family,
+        "path_tier": cand.path_tier,
+        "venue": cand.venue,
+        "pool_ids": list(cand.pool_ids),
+        "reth_burn_wei": cand.reth_burn_wei,
+        "eth_in_wei": cand.eth_in_wei,
+        "gas_used": cand.gas_used,
+        "bribe_wei": cand.bribe_wei,
+        "extra_cost_wei": cand.extra_cost_wei,
+        "opportunity_cost_wei": cand.opportunity_cost_wei,
+        "win_prob_bps": cand.win_prob_bps,
+        "revert_prob_bps": cand.revert_prob_bps,
+        "revert_gas_used": cand.revert_gas_used,
+        "requires_inventory_reth_wei": cand.requires_inventory_reth_wei,
+    }
+
+
+def _fmt_rational_diff(value: object, label: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be a rational mapping or None")
+    num = value.get("numerator")
+    den = value.get("denominator")
+    if type(num) is not int or type(den) is not int or den <= 0:
+        raise ValueError(f"{label} must have int numerator and positive int denominator")
+    return f"{num}/{den}"
+
+
+def _record_arbiter_diff(
+    diff_fields: list[str],
+    py_diff_map: dict[str, str | bool | int | None],
+    rust_diff_map: dict[str, str | bool | int | None],
+    name: str,
+    py_val: object,
+    rust_val: object,
+    *,
+    is_wei: bool = False,
+) -> None:
+    if py_val != rust_val or type(py_val) is not type(rust_val):
+        diff_fields.append(name)
+        py_diff_map[name] = _fmt_diff_value(py_val, is_wei=is_wei)
+        rust_diff_map[name] = _fmt_diff_value(rust_val, is_wei=is_wei)
+
+
+def _compare_arbiter_decision_fields(
+    py_decision: RethBurnArbitrationDecision,
+    rust_decision: Mapping[str, Any],
+    *,
+    label: str,
+    expected_base_fee_wei: int | None = None,
+) -> tuple[
+    list[str],
+    dict[str, str | bool | int | None],
+    dict[str, str | bool | int | None],
+]:
+    _require_rust_isolation_flags(rust_decision, label)
+
+    py_sel = py_decision.selected
+    py_route_id = None if py_sel is None else py_sel.candidate.route_id
+    py_route_family = None if py_sel is None else py_sel.candidate.route_family
+    py_ev_floor_wei = None if py_sel is None else py_sel.ev_floor_wei
+    py_max_bid_wei = None if py_sel is None else py_sel.max_bid_capacity_wei
+
+    rust_sha = _strict_opt_str(rust_decision.get("decision_sha256"), f"{label}.decision_sha256")
+    rust_seal_ok = verify_decision_seal(rust_decision)
+    rust_route_id = _strict_opt_str(
+        rust_decision.get("selected_route_id"), f"{label}.selected_route_id"
+    )
+    rust_route_family = _strict_opt_str(
+        rust_decision.get("selected_route_family"), f"{label}.selected_route_family"
+    )
+    rust_sel = rust_decision.get("selected")
+    if rust_sel is not None and not isinstance(rust_sel, Mapping):
+        raise ValueError(f"{label}.selected must be a mapping or None")
+    rust_ev_floor_wei = (
+        None
+        if rust_sel is None
+        else _strict_opt_int(rust_sel.get("ev_floor_wei"), f"{label}.selected.ev_floor_wei")
+    )
+    rust_max_bid_wei = (
+        None
+        if rust_sel is None
+        else _strict_opt_int(
+            rust_sel.get("max_bid_capacity_wei"), f"{label}.selected.max_bid_capacity_wei"
+        )
+    )
+
+    diff_fields: list[str] = []
+    py_map: dict[str, str | bool | int | None] = {}
+    rust_map: dict[str, str | bool | int | None] = {}
+
+    if expected_base_fee_wei is not None:
+        rust_bf = _strict_opt_int(rust_decision.get("base_fee_wei"), f"{label}.base_fee_wei")
+        _record_arbiter_diff(
+            diff_fields,
+            py_map,
+            rust_map,
+            "base_fee_wei",
+            expected_base_fee_wei,
+            rust_bf,
+            is_wei=True,
+        )
+
+    for name, py_v, rust_v, is_wei in (
+        ("decision_sha256", py_decision.decision_sha256, rust_sha, False),
+        ("decision_seal_valid", True, rust_seal_ok, False),
+        ("selected_route_id", py_route_id, rust_route_id, False),
+        ("selected_route_family", py_route_family, rust_route_family, False),
+        ("selected_ev_floor_wei", py_ev_floor_wei, rust_ev_floor_wei, True),
+        ("selected_max_bid_capacity_wei", py_max_bid_wei, rust_max_bid_wei, True),
+    ):
+        _record_arbiter_diff(diff_fields, py_map, rust_map, name, py_v, rust_v, is_wei=is_wei)
+
+    return diff_fields, py_map, rust_map
+
+
+def evaluate_rust_arbiter_shadow_parity(
+    bridge: RethArbiterBridge,
+    *,
+    block_number: int,
+    block_hash: str,
+    epoch_id: str,
+    probe_size_reth_wei: int,
+    exchange_rate_wad: int,
+    base_fee_wei: int,
+    candidates: Sequence[RethBurnRouteCandidate],
+    inventory_reth_wei: int,
+    min_net_profit_wei: int,
+    max_bribe_share_bps: int,
+    decision: RethBurnArbitrationDecision,
+    block_pair_crossovers: Mapping[str, Mapping[str, Any]],
+    stress_base_fees: Sequence[tuple[str, int]],
+    stress_decisions: Sequence[Mapping[str, Any]],
+    python_arbiter_us: int,
+) -> dict[str, Any]:
+    """Run Rust ``arbitrate_reth_burn`` in shadow mode and verify bit-for-bit parity."""
+    if type(python_arbiter_us) is not int or python_arbiter_us < 0:
+        raise ValueError("python_arbiter_us must be a non-negative int")
+    if len(stress_base_fees) != len(stress_decisions):
+        raise ValueError("stress_decisions length disagrees with stress_base_fees")
+
+    req: dict[str, Any] = {
+        "block_number": block_number,
+        "block_hash": block_hash,
+        "collateral_epoch_id": epoch_id,
+        "reth_burn_wei": probe_size_reth_wei,
+        "exchange_rate_wad": exchange_rate_wad,
+        "base_fee_wei": base_fee_wei,
+        "inventory_reth_wei": inventory_reth_wei,
+        "min_net_profit_wei": min_net_profit_wei,
+        "max_bribe_share_bps": max_bribe_share_bps,
+        "candidates": [_rust_arbiter_candidate_input(cand) for cand in candidates],
+        "stress_base_fees_wei": [stress_wei for _, stress_wei in stress_base_fees],
+    }
+
+    t_rust_start = time.perf_counter_ns()
+    rust_resp = bridge.arbitrate_reth_burn(req)
+    rust_arbiter_us = max(0, (time.perf_counter_ns() - t_rust_start) // 1_000)
+
+    if not isinstance(rust_resp, Mapping):
+        raise ValueError("rust arbitrate_reth_burn response must be a mapping")
+    reject_floats(rust_resp, "rust_arbiter_resp")
+    if rust_resp.get("schema") != RUST_RETH_ARBITER_SCHEMA:
+        raise ValueError(f"unexpected rust arbiter response schema: {rust_resp.get('schema')!r}")
+    _require_rust_isolation_flags(rust_resp, "rust_arbiter_resp")
+    require_nested_non_authority(rust_resp, "rust_arbiter_resp")
+
+    rust_decision = rust_resp.get("decision")
+    if not isinstance(rust_decision, Mapping):
+        raise ValueError("rust_arbiter_resp.decision must be a mapping")
+    rust_stress = rust_resp.get("stress_decisions")
+    if type(rust_stress) is not list or len(rust_stress) != len(stress_base_fees):
+        raise ValueError("rust_arbiter_resp.stress_decisions length disagrees with stress regimes")
+    rust_crossovers = rust_resp.get("family_crossovers")
+    if not isinstance(rust_crossovers, Mapping):
+        raise ValueError("rust_arbiter_resp.family_crossovers must be a mapping")
+
+    mismatches: list[dict[str, Any]] = []
+
+    # 1. Primary decision bit-for-bit decision_sha256 & selected fields parity.
+    primary_fields, primary_py_map, primary_rust_map = _compare_arbiter_decision_fields(
+        decision,
+        rust_decision,
+        label="rust_arbiter_resp.decision",
+    )
+    decision_sha256_matched = len(primary_fields) == 0
+    if primary_fields:
+        mismatches.append(
+            {
+                "scope": "primary",
+                "target": "primary",
+                "fields": primary_fields,
+                "python": primary_py_map,
+                "rust": primary_rust_map,
+            }
+        )
+
+    # 2. Stress base-fee regimes: verify bit-for-bit decision_sha256 (under shared block epoch_id)
+    #    and exact route / EV / bid parity on every regime.
+    stress_regimes_compared = len(stress_base_fees)
+    stress_regimes_matched = 0
+    for idx, ((_, stress_wei), py_stress_row, rust_stress_dec) in enumerate(
+        zip(stress_base_fees, stress_decisions, rust_stress, strict=True)
+    ):
+        s_label = f"rust_arbiter_resp.stress_decisions[{idx}]"
+        if not isinstance(rust_stress_dec, Mapping):
+            raise ValueError(f"{s_label} must be a mapping")
+        py_stress_full = arbitrate_reth_burn_routes(
+            block_number=block_number,
+            block_hash=block_hash,
+            collateral_epoch_id=epoch_id,
+            reth_burn_wei=probe_size_reth_wei,
+            exchange_rate_wad=exchange_rate_wad,
+            base_fee_wei=stress_wei,
+            candidates=candidates,
+            inventory_reth_wei=inventory_reth_wei,
+            min_net_profit_wei=min_net_profit_wei,
+            max_bribe_share_bps=max_bribe_share_bps,
+        )
+        expected_sel_id = (
+            None if py_stress_full.selected is None else py_stress_full.selected.candidate.route_id
+        )
+        if py_stress_row.get("selected_route_id") != expected_sel_id:
+            raise ValueError(
+                f"canonical stress_decisions[{idx}] disagreed with Python arbitration recomputation"
+            )
+        s_fields, s_py_map, s_rust_map = _compare_arbiter_decision_fields(
+            py_stress_full,
+            rust_stress_dec,
+            label=s_label,
+            expected_base_fee_wei=stress_wei,
+        )
+        if not s_fields:
+            stress_regimes_matched += 1
+        else:
+            mismatches.append(
+                {
+                    "scope": "stress",
+                    "target": str(stress_wei),
+                    "fields": s_fields,
+                    "python": s_py_map,
+                    "rust": s_rust_map,
+                }
+            )
+
+    # 3. Pairwise family crossovers: exact crossover_base_fee_wei, dominance, and metadata parity.
+    crossovers_compared = len(block_pair_crossovers)
+    crossovers_matched = 0
+    for pair_key in sorted(block_pair_crossovers):
+        py_x = block_pair_crossovers[pair_key]
+        rust_x = rust_crossovers.get(pair_key)
+        x_label = f"rust_arbiter_resp.family_crossovers[{pair_key}]"
+        if rust_x is None:
+            mismatches.append(
+                {
+                    "scope": "crossover",
+                    "target": pair_key,
+                    "fields": ["present"],
+                    "python": {"present": True},
+                    "rust": {"present": False},
+                }
+            )
+            continue
+        if not isinstance(rust_x, Mapping):
+            raise ValueError(f"{x_label} must be a mapping")
+
+        x_fields: list[str] = []
+        x_py_map: dict[str, str | bool | int | None] = {}
+        x_rust_map: dict[str, str | bool | int | None] = {}
+        for name, py_v, rust_v, is_wei in (
+            (
+                "dominance",
+                str(py_x["dominance"]),
+                _strict_opt_str(rust_x.get("dominance"), f"{x_label}.dominance"),
+                False,
+            ),
+            (
+                "crossover_base_fee_wei",
+                py_x["crossover_base_fee_wei"],
+                _strict_opt_int(
+                    rust_x.get("crossover_base_fee_wei"), f"{x_label}.crossover_base_fee_wei"
+                ),
+                True,
+            ),
+            (
+                "crossover_exact_wei",
+                _fmt_rational_diff(
+                    py_x["crossover_exact_wei"], f"python.{pair_key}.crossover_exact_wei"
+                ),
+                _fmt_rational_diff(
+                    rust_x.get("crossover_exact_wei"), f"{x_label}.crossover_exact_wei"
+                ),
+                False,
+            ),
+            (
+                "lower_gas_route_id",
+                py_x["lower_gas_route_id"],
+                _strict_opt_str(rust_x.get("lower_gas_route_id"), f"{x_label}.lower_gas_route_id"),
+                False,
+            ),
+            (
+                "higher_gas_route_id",
+                py_x["higher_gas_route_id"],
+                _strict_opt_str(
+                    rust_x.get("higher_gas_route_id"), f"{x_label}.higher_gas_route_id"
+                ),
+                False,
+            ),
+            (
+                "delta_gas",
+                py_x["delta_gas"],
+                _strict_opt_int(rust_x.get("delta_gas"), f"{x_label}.delta_gas"),
+                False,
+            ),
+            (
+                "delta_non_gas_cost_wei",
+                py_x["delta_non_gas_cost_wei"],
+                _strict_opt_int(
+                    rust_x.get("delta_non_gas_cost_wei"), f"{x_label}.delta_non_gas_cost_wei"
+                ),
+                True,
+            ),
+        ):
+            _record_arbiter_diff(x_fields, x_py_map, x_rust_map, name, py_v, rust_v, is_wei=is_wei)
+
+        if not x_fields:
+            crossovers_matched += 1
+        else:
+            mismatches.append(
+                {
+                    "scope": "crossover",
+                    "target": pair_key,
+                    "fields": x_fields,
+                    "python": x_py_map,
+                    "rust": x_rust_map,
+                }
+            )
+
+    for extra_key in sorted(set(rust_crossovers.keys()) - set(block_pair_crossovers.keys())):
+        if type(extra_key) is not str or not extra_key:
+            raise ValueError("rust_arbiter_resp.family_crossovers keys must be non-empty str")
+        mismatches.append(
+            {
+                "scope": "crossover_extra",
+                "target": extra_key,
+                "fields": ["present"],
+                "python": {"present": False},
+                "rust": {"present": True},
+            }
+        )
+
+    matched = (
+        decision_sha256_matched
+        and stress_regimes_matched == stress_regimes_compared
+        and crossovers_matched == crossovers_compared
+        and len(mismatches) == 0
+    )
+    return {
+        "mode": "shadow",
+        "schema": RUST_RETH_ARBITER_SCHEMA,
+        "matched": matched,
+        "decision_sha256_matched": decision_sha256_matched,
+        "stress_regimes_compared": stress_regimes_compared,
+        "stress_regimes_matched": stress_regimes_matched,
+        "crossovers_compared": crossovers_compared,
+        "crossovers_matched": crossovers_matched,
+        "mismatches": mismatches,
+        "python_arbiter_us": python_arbiter_us,
+        "rust_arbiter_us": rust_arbiter_us,
+    }
+
+
+def summarize_rust_arbiter_shadow(parities: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-block Rust arbiter shadow differential telemetry with zero floats."""
+    blocks_compared = len(parities)
+    blocks_exact_sha256_matched = sum(
+        1
+        for item in parities
+        if item["matched"] is True and item["decision_sha256_matched"] is True
+    )
+    blocks_mismatched = blocks_compared - blocks_exact_sha256_matched
+    total_stress_regimes_compared = sum(int(item["stress_regimes_compared"]) for item in parities)
+    total_crossovers_compared = sum(int(item["crossovers_compared"]) for item in parities)
+    total_mismatches = sum(len(item["mismatches"]) for item in parities)
+    py_latencies = [int(item["python_arbiter_us"]) for item in parities]
+    rust_latencies = [int(item["rust_arbiter_us"]) for item in parities]
+    total_python_us = sum(py_latencies)
+    total_rust_us = sum(rust_latencies)
+    speedup_ratio: dict[str, int] | None = None
+    if total_rust_us > 0:
+        ratio = Fraction(total_python_us, total_rust_us)
+        speedup_ratio = {"numerator": ratio.numerator, "denominator": ratio.denominator}
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_exact_sha256_matched": blocks_exact_sha256_matched,
+        "blocks_mismatched": blocks_mismatched,
+        "total_stress_regimes_compared": total_stress_regimes_compared,
+        "total_crossovers_compared": total_crossovers_compared,
+        "total_mismatches": total_mismatches,
+        "all_exact_sha256_matched": (
+            blocks_compared > 0
+            and blocks_mismatched == 0
+            and total_mismatches == 0
+            and all(
+                item["matched"] is True and item["decision_sha256_matched"] is True
+                for item in parities
+            )
+        ),
+        "median_python_us": _floor_median_int(py_latencies),
+        "median_rust_us": _floor_median_int(rust_latencies),
+        "total_python_us": total_python_us,
+        "total_rust_us": total_rust_us,
+        "speedup_ratio": speedup_ratio,
+        **authority_flags(),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Ledger-backed, pre-I/O budgeted JSON-RPC lane with raw byte retention
 # ---------------------------------------------------------------------------
@@ -2868,6 +3332,7 @@ def run_joint_arbiter_shadow(
     inventory_refill_cost_bps: int = DEFAULT_INVENTORY_REFILL_COST_BPS,
     haircut_bps: str | Sequence[int] = DEFAULT_HAIRCUT_BPS,
     rust_two_hop_mode: str = "off",
+    rust_arbiter_mode: str = "off",
     stress_base_fees_gwei: str = DEFAULT_STRESS_BASE_FEES_GWEI,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
     max_bribe_share_bps: int = DEFAULT_MAX_BRIBE_SHARE_BPS,
@@ -2875,7 +3340,8 @@ def run_joint_arbiter_shadow(
     fast_inclusion_lag_blocks: int = DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
     slow_inclusion_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
     capture_burn_receipts: bool = False,
-    rust_bridge: WstethTwoHopBridge | None = None,
+    rust_bridge: WstethTwoHopBridge | RethArbiterBridge | None = None,
+    rust_arbiter_bridge: RethArbiterBridge | None = None,
     http_post: HttpPost | None = None,
     clock: Callable[[], int] = _wall_ms,
     sleep_ms: Callable[[int], None] | None = None,
@@ -2913,6 +3379,8 @@ def run_joint_arbiter_shadow(
         raise ValueError(f"max_bribe_share_bps must be a strict int in 0..{BPS_DENOM}")
     if type(rust_two_hop_mode) is not str or rust_two_hop_mode not in RUST_TWO_HOP_MODES:
         raise ValueError("rust_two_hop_mode must be 'off' or 'shadow'")
+    if type(rust_arbiter_mode) is not str or rust_arbiter_mode not in RUST_ARBITER_MODES:
+        raise ValueError("rust_arbiter_mode must be 'off' or 'shadow'")
 
     if isinstance(haircut_bps, str):
         haircut_candidates = parse_haircut_bps_candidates(haircut_bps)
@@ -2941,6 +3409,7 @@ def run_joint_arbiter_shadow(
         min_net_profit_wei=min_net_profit_wei,
         max_bribe_share_bps=max_bribe_share_bps,
         rust_two_hop_mode=rust_two_hop_mode,
+        rust_arbiter_mode=rust_arbiter_mode,
         lifecycle_model_sha256=lifecycle_model_sha256,
         fast_inclusion_lag_blocks=checked_fast_lag,
         slow_inclusion_lag_blocks=checked_slow_lag,
@@ -2949,6 +3418,14 @@ def run_joint_arbiter_shadow(
     wsteth_two_hop_plan = plan["wsteth_two_hop_plan"]
     active_rust_bridge: WstethTwoHopBridge | None = (
         _resolve_rust_wsteth_bridge(rust_bridge) if rust_two_hop_mode == "shadow" else None
+    )
+    active_rust_arbiter_bridge: RethArbiterBridge | None = (
+        _resolve_rust_arbiter_bridge(
+            rust_arbiter_bridge,
+            active_rust_bridge if active_rust_bridge is not None else rust_bridge,
+        )
+        if rust_arbiter_mode == "shadow"
+        else None
     )
     budget_policy = BudgetPolicy(SOURCE_ALIAS, max_requests, min_interval_ms)
 
@@ -2981,6 +3458,7 @@ def run_joint_arbiter_shadow(
     block_contexts: list[BlockArbitrationContext] = []
     block_ledger_events: list[dict[str, Any]] = []
     rust_shadow_parities: list[dict[str, Any]] = []
+    rust_arbiter_parities: list[dict[str, Any]] = []
     route_win_counts = empty_win_counts()
     calibrated_route_win_counts = empty_win_counts()
     lifecycle_flip_counts = empty_lifecycle_flip_counts()
@@ -3038,6 +3516,8 @@ def run_joint_arbiter_shadow(
     if capture_burn_receipts:
         report_config["capture_burn_receipts"] = True
         report_config["tokens_burned_topic0"] = TOKENS_BURNED_TOPIC0
+    if rust_arbiter_mode == "shadow":
+        report_config["rust_arbiter_mode"] = "shadow"
 
     client: httpx.Client | None = None
     if http_post is None:
@@ -3268,6 +3748,7 @@ def run_joint_arbiter_shadow(
                     inventory_refill_cost_bps=inventory_refill_cost_bps,
                 )
                 epoch_id = f"block:{block_number}:probe:{probe_size_reth_wei}"
+                t_py_arb_start = time.perf_counter_ns()
                 decision = arbitrate_reth_burn_routes(
                     block_number=block_number,
                     block_hash=block_hash,
@@ -3280,6 +3761,41 @@ def run_joint_arbiter_shadow(
                     min_net_profit_wei=min_net_profit_wei,
                     max_bribe_share_bps=max_bribe_share_bps,
                 )
+                block_pair_crossovers = compute_block_family_crossovers(candidates)
+                stress_decisions = evaluate_block_stress_regimes(
+                    block_number=block_number,
+                    block_hash=block_hash,
+                    probe_size_reth_wei=probe_size_reth_wei,
+                    exchange_rate_wad=exchange_rate_wad,
+                    candidates=candidates,
+                    stress_base_fees=stress_base_fees,
+                    inventory_reth_wei=inventory_reth_wei,
+                    min_net_profit_wei=min_net_profit_wei,
+                    max_bribe_share_bps=max_bribe_share_bps,
+                )
+                python_arbiter_us = max(0, (time.perf_counter_ns() - t_py_arb_start) // 1_000)
+
+                rust_arbiter_parity: dict[str, Any] | None = None
+                if active_rust_arbiter_bridge is not None:
+                    rust_arbiter_parity = evaluate_rust_arbiter_shadow_parity(
+                        active_rust_arbiter_bridge,
+                        block_number=block_number,
+                        block_hash=block_hash,
+                        epoch_id=epoch_id,
+                        probe_size_reth_wei=probe_size_reth_wei,
+                        exchange_rate_wad=exchange_rate_wad,
+                        base_fee_wei=header["base_fee_wei"],
+                        candidates=candidates,
+                        inventory_reth_wei=inventory_reth_wei,
+                        min_net_profit_wei=min_net_profit_wei,
+                        max_bribe_share_bps=max_bribe_share_bps,
+                        decision=decision,
+                        block_pair_crossovers=block_pair_crossovers,
+                        stress_base_fees=stress_base_fees,
+                        stress_decisions=stress_decisions,
+                        python_arbiter_us=python_arbiter_us,
+                    )
+
                 ledger_event = evaluate_block_bidirectional_ledger(
                     fast_first_ledger=fast_first_ledger,
                     slow_first_ledger=slow_first_ledger,
@@ -3291,18 +3807,6 @@ def run_joint_arbiter_shadow(
                     base_fee_wei=header["base_fee_wei"],
                     candidates=candidates,
                     unified_decision=decision,
-                    inventory_reth_wei=inventory_reth_wei,
-                    min_net_profit_wei=min_net_profit_wei,
-                    max_bribe_share_bps=max_bribe_share_bps,
-                )
-                block_pair_crossovers = compute_block_family_crossovers(candidates)
-                stress_decisions = evaluate_block_stress_regimes(
-                    block_number=block_number,
-                    block_hash=block_hash,
-                    probe_size_reth_wei=probe_size_reth_wei,
-                    exchange_rate_wad=exchange_rate_wad,
-                    candidates=candidates,
-                    stress_base_fees=stress_base_fees,
                     inventory_reth_wei=inventory_reth_wei,
                     min_net_profit_wei=min_net_profit_wei,
                     max_bribe_share_bps=max_bribe_share_bps,
@@ -3472,6 +3976,9 @@ def run_joint_arbiter_shadow(
             if rust_shadow_parity is not None:
                 block_entry["rust_shadow_parity"] = rust_shadow_parity
                 rust_shadow_parities.append(rust_shadow_parity)
+            if rust_arbiter_parity is not None:
+                block_entry["rust_arbiter_parity"] = rust_arbiter_parity
+                rust_arbiter_parities.append(rust_arbiter_parity)
             if lifecycle_cal_decision is not None and lifecycle_flip_kind is not None:
                 block_entry["lifecycle_calibrated_decision"] = lifecycle_cal_decision.to_dict()
                 block_entry["lifecycle_calibrated_decision_sha256"] = (
@@ -3541,6 +4048,8 @@ def run_joint_arbiter_shadow(
     }
     if rust_two_hop_mode == "shadow":
         summary_fields["rust_two_hop_shadow"] = summarize_rust_two_hop_shadow(rust_shadow_parities)
+    if rust_arbiter_mode == "shadow":
+        summary_fields["rust_arbiter_shadow"] = summarize_rust_arbiter_shadow(rust_arbiter_parities)
     if lifecycle_model is not None and lifecycle_model_sha256 is not None:
         summary_fields["lifecycle_calibration"] = summarize_lifecycle_calibration(
             model_sha256=lifecycle_model_sha256,
@@ -3685,6 +4194,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Opt-in Rust FastpathBridge.evaluate_wsteth_two_hop 0-wei shadow mode (default: off)",
     )
     parser.add_argument(
+        "--rust-arbiter-mode",
+        choices=("off", "shadow"),
+        default="off",
+        help=(
+            "Opt-in Rust FastpathBridge.arbitrate_reth_burn bit-for-bit decision_sha256 "
+            "shadow mode (default: off)"
+        ),
+    )
+    parser.add_argument(
         "--stress-base-fees-gwei",
         default=DEFAULT_STRESS_BASE_FEES_GWEI,
         help=(
@@ -3738,7 +4256,8 @@ def main(
     http_post: HttpPost | None = None,
     clock: Callable[[], int] = _wall_ms,
     sleep_ms: Callable[[int], None] | None = None,
-    rust_bridge: WstethTwoHopBridge | None = None,
+    rust_bridge: WstethTwoHopBridge | RethArbiterBridge | None = None,
+    rust_arbiter_bridge: RethArbiterBridge | None = None,
 ) -> int:
     args = build_arg_parser().parse_args(argv)
     try:
@@ -3755,12 +4274,14 @@ def main(
             inventory_refill_cost_bps=args.inventory_refill_cost_bps,
             haircut_bps=args.haircut_bps,
             rust_two_hop_mode=args.rust_two_hop_mode,
+            rust_arbiter_mode=args.rust_arbiter_mode,
             stress_base_fees_gwei=args.stress_base_fees_gwei,
             lifecycle_model_json=args.lifecycle_model_json,
             fast_inclusion_lag_blocks=args.fast_inclusion_lag_blocks,
             slow_inclusion_lag_blocks=args.slow_inclusion_lag_blocks,
             capture_burn_receipts=args.capture_burn_receipts,
             rust_bridge=rust_bridge,
+            rust_arbiter_bridge=rust_arbiter_bridge,
             http_post=http_post,
             clock=clock,
             sleep_ms=sleep_ms,
@@ -3801,6 +4322,10 @@ def main(
         rsh = report["summary"]["rust_two_hop_shadow"]
         stdout_record["rust_blocks_exact_zero_wei"] = rsh["blocks_exact_zero_wei"]
         stdout_record["rust_total_mismatches"] = rsh["total_mismatches"]
+    if args.rust_arbiter_mode == "shadow":
+        ra = report["summary"]["rust_arbiter_shadow"]
+        stdout_record["rust_arbiter_blocks_exact_sha256"] = ra["blocks_exact_sha256_matched"]
+        stdout_record["rust_arbiter_total_mismatches"] = ra["total_mismatches"]
     if args.lifecycle_model_json is not None:
         lc = report["summary"]["lifecycle_calibration"]
         stdout_record["lifecycle_model_sha256"] = lc["model_sha256"]
