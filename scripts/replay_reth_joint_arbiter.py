@@ -1,0 +1,1154 @@
+#!/usr/bin/env python3
+"""Offline zero-RPC raw-byte replay verifier for joint Direct + wstETH 2-hop arbiter captures.
+
+Independently verifies an original ``oasis.reth-joint-arbiter-shadow.v1`` capture directory
+using ZERO network calls (``requests_used: 0``):
+
+1. Verifies ``report_sha256``, ``plan.json`` vs ``--expected-plan-sha256``, locked non-authority
+   flags recursively, zero floats recursively, ALL ``rpc/`` file SHA-256 digests, NO unaccounted
+   files or symlinks in ``rpc/``, original rollback-format SQLite ``RpcBudget`` ledger
+   (``shadow.sqlite3``) chain & count, and fail-closed rejection of faulted sessions.
+2. Replays raw ``eth_chainId``, ``eth_blockNumber``, ``eth_getBlockByNumber``, and
+   ``blockHash``-pinned ``Multicall3.aggregate3`` ``eth_call`` responses directly from retained
+   ``rpc/`` bytes, enforcing contiguous ``block_number == prev + 1`` and ``parent_hash`` linkage.
+3. Independently re-decodes all 6 pools (3 direct + 3 two-hop), rETH state, and EIP-4895
+   minipools, recomputes direct single-tick quotes, ``wstETH`` two-hop ladders, minipool
+   predictions, ``arbitrate_reth_burn_routes`` decisions (verifying ``verify_decision_seal`` and
+   0-wei exact agreement with ``decision_sha256``), bidirectional ``AntiSelfBidLedger`` admission
+   & replacement checks, pairwise ``family_crossovers`` (including exact
+   ``direct_single__vs__wsteth_two_hop`` median/min/max crossover Gwei), and base-fee stress
+   regime sweeps.
+4. Validates ``rust_shadow_parity`` fail-closed when ``rust_two_hop_mode == "shadow"`` (and
+   rejects stray parity fields when ``"off"``).
+5. Emits canonical sealed JSON (``schema = "oasis.reth-joint-arbiter-replay.v1"``) with
+   ``requests_used: 0``, ``overlap_blocks_count == blocks_verified``, and locked zero-authority
+   and direct-gate-isolation flags.
+"""
+
+import argparse
+import json
+import re
+import sqlite3
+import sys
+from collections.abc import Mapping, Sequence
+from fractions import Fraction
+from pathlib import Path
+from typing import Any, Final
+
+# Preserve direct script invocation from outside the repository root.
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from oasis_agent.evidence.sqlite_snapshot import original_rollback_file
+from oasis_agent.fastpath.burn_competition import RETH_TOKEN, integer_stats
+from oasis_agent.fastpath.cl_tick_probe import UNIV4_STATE_VIEW
+from oasis_agent.fastpath.ekubo_math import EKUBO_CORE, EKUBO_ETH_RETH_POOL_ID
+from oasis_agent.fastpath.multicall_universe import MULTICALL3
+from oasis_agent.fastpath.reth_burn_arbiter import (
+    BPS_DENOM,
+    DEFAULT_WSTETH_TWO_HOP_GAS,
+    AntiSelfBidLedger,
+    arbitrate_reth_burn_routes,
+    verify_decision_seal,
+)
+from oasis_agent.fastpath.reth_minipool_oracle import (
+    ROCKET_MINIPOOL_MANAGER,
+    predict_parent_block_burn_quantities,
+    validate_haircut_bps_candidates,
+)
+from oasis_agent.fastpath.reth_wsteth_hop import UNIV4_POOL_MANAGER, WSTETH_TOKEN
+from oasis_agent.fastpath.reth_wsteth_quoter import (
+    CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS,
+    EKUBO_ETH_WSTETH_POOL_ID,
+    build_wsteth_two_hop_ladder,
+)
+from oasis_agent.models.common import canonical_json, sha256_hex
+from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
+from scripts import run_reth_joint_arbiter_shadow as shadow
+
+REPLAY_REPORT_SCHEMA: Final[str] = "oasis.reth-joint-arbiter-replay.v1"
+_MAX_DOCUMENT_BYTES: Final[int] = 64 * 1024 * 1024
+_HEX64_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
+_POS_DEC_RE: Final[re.Pattern[str]] = re.compile(r"[1-9][0-9]{0,38}")
+_NONNEG_DEC_RE: Final[re.Pattern[str]] = re.compile(r"0|[1-9][0-9]{0,77}")
+_SIGNED_DEC_RE: Final[re.Pattern[str]] = re.compile(r"0|-?[1-9][0-9]{0,77}")
+
+_RUST_SHADOW_PARITY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "mode",
+        "schema",
+        "matched",
+        "rungs_compared",
+        "mismatched_rungs",
+        "max_abs_diff_wei",
+        "python_quote_us",
+        "rust_quote_us",
+        "mismatches",
+    }
+)
+_RUST_SHADOW_MISMATCH_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "reth_out_wei",
+        "fields",
+        "max_abs_diff_wei",
+        "python",
+        "rust",
+    }
+)
+
+
+def _strict_int(value: object, label: str, *, low: int = 0, high: int = (1 << 64) - 1) -> int:
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"invalid {label}")
+    return value
+
+
+def _require_authority_false(record: Mapping[str, Any], label: str) -> None:
+    for key in (
+        "counts_toward_direct_5bps_gate",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+    ):
+        if record.get(key) is not False:
+            raise ValueError(f"{label} carries unauthorized authority flag {key!r}")
+
+
+def _require_nested_non_authority(obj: object, label: str) -> None:
+    if isinstance(obj, Mapping):
+        for flag in (
+            "execution_eligible",
+            "release_permitted",
+            "promotion_evaluated",
+            "counts_toward_direct_5bps_gate",
+        ):
+            if flag in obj and obj[flag] is not False:
+                raise ValueError(f"{label} nested {flag} must be false")
+        for child in obj.values():
+            _require_nested_non_authority(child, label)
+    elif isinstance(obj, list):
+        for child in obj:
+            _require_nested_non_authority(child, label)
+
+
+def _read_regular_file(path: Path, limit: int) -> bytes:
+    shadow.reject_symlink_ancestors(path, path.name)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"missing or symlinked evidence file: {path.name}")
+    info = path.lstat()
+    if info.st_size > limit:
+        raise ValueError(f"oversized evidence file: {path.name}")
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"oversized evidence file: {path.name}")
+    return data
+
+
+def _floor_median_int(values: Sequence[int]) -> int | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    count = len(ordered)
+    return (ordered[(count - 1) // 2] + ordered[count // 2]) // 2
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed Rust shadow parity validator
+# ---------------------------------------------------------------------------
+
+
+def _validate_rust_shadow_parity(
+    raw: object,
+    *,
+    block_number: int,
+    ladder_size_strs: frozenset[str],
+    expected_rungs: int,
+) -> dict[str, Any]:
+    prefix = f"block {block_number} rust_shadow_parity"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{prefix} must be a JSON object")
+    if frozenset(raw.keys()) != _RUST_SHADOW_PARITY_KEYS:
+        raise ValueError(f"{prefix} carries missing or unexpected keys")
+    shadow.reject_floats(raw, prefix)
+
+    if raw.get("mode") != "shadow":
+        raise ValueError(f"{prefix}.mode must be 'shadow'")
+    if raw.get("schema") != shadow.RUST_WSTETH_TWO_HOP_SCHEMA:
+        raise ValueError(f"{prefix}.schema must be {shadow.RUST_WSTETH_TWO_HOP_SCHEMA!r}")
+
+    matched = raw.get("matched")
+    if type(matched) is not bool:
+        raise ValueError(f"{prefix}.matched must be a strict bool")
+
+    rungs_compared = _strict_int(
+        raw.get("rungs_compared"), f"{prefix}.rungs_compared", low=2, high=32
+    )
+    if rungs_compared != expected_rungs:
+        raise ValueError(
+            f"{prefix}.rungs_compared ({rungs_compared}) disagrees with ladder ({expected_rungs})"
+        )
+    mismatched_rungs = _strict_int(
+        raw.get("mismatched_rungs"),
+        f"{prefix}.mismatched_rungs",
+        low=0,
+        high=expected_rungs,
+    )
+
+    max_diff_str = raw.get("max_abs_diff_wei")
+    if type(max_diff_str) is not str or _NONNEG_DEC_RE.fullmatch(max_diff_str) is None:
+        raise ValueError(f"{prefix}.max_abs_diff_wei must be a canonical non-negative decimal str")
+    max_abs_diff = int(max_diff_str, 10)
+
+    python_quote_us = _strict_int(
+        raw.get("python_quote_us"), f"{prefix}.python_quote_us", low=0, high=(1 << 63) - 1
+    )
+    rust_quote_us = _strict_int(
+        raw.get("rust_quote_us"), f"{prefix}.rust_quote_us", low=0, high=(1 << 63) - 1
+    )
+
+    mismatches = raw.get("mismatches")
+    if type(mismatches) is not list:
+        raise ValueError(f"{prefix}.mismatches must be a list")
+    if len(mismatches) != mismatched_rungs:
+        raise ValueError(
+            f"{prefix}.mismatches length ({len(mismatches)}) disagrees with "
+            f"mismatched_rungs ({mismatched_rungs})"
+        )
+
+    seen_sizes: set[str] = set()
+    computed_max_diff = 0
+    for idx, entry in enumerate(mismatches):
+        m_prefix = f"{prefix}.mismatches[{idx}]"
+        if not isinstance(entry, dict) or frozenset(entry.keys()) != _RUST_SHADOW_MISMATCH_KEYS:
+            raise ValueError(f"{m_prefix} must be a canonical mismatch object")
+        size_str = entry.get("reth_out_wei")
+        if type(size_str) is not str or size_str not in ladder_size_strs:
+            raise ValueError(f"{m_prefix}.reth_out_wei is not a ladder rung size")
+        if size_str in seen_sizes:
+            raise ValueError(f"{m_prefix} duplicates rung size {size_str}")
+        seen_sizes.add(size_str)
+
+        fields = entry.get("fields")
+        if (
+            type(fields) is not list
+            or not fields
+            or not all(type(f) is str and bool(f) for f in fields)
+            or len(set(fields)) != len(fields)
+        ):
+            raise ValueError(f"{m_prefix}.fields must be a non-empty list of unique strings")
+
+        entry_diff_str = entry.get("max_abs_diff_wei")
+        if type(entry_diff_str) is not str or _NONNEG_DEC_RE.fullmatch(entry_diff_str) is None:
+            raise ValueError(f"{m_prefix}.max_abs_diff_wei must be canonical non-negative decimal")
+        computed_max_diff = max(computed_max_diff, int(entry_diff_str, 10))
+
+        py_map = entry.get("python")
+        rust_map = entry.get("rust")
+        field_set = set(fields)
+        if (
+            not isinstance(py_map, dict)
+            or not isinstance(rust_map, dict)
+            or set(py_map.keys()) != field_set
+            or set(rust_map.keys()) != field_set
+        ):
+            raise ValueError(f"{m_prefix}.python/rust keys must match fields")
+        entry_expected_diff = 0
+        for field_name in fields:
+            py_v = py_map[field_name]
+            rust_v = rust_map[field_name]
+            if py_v == rust_v and type(py_v) is type(rust_v):
+                raise ValueError(f"{m_prefix} logged identical values for {field_name!r}")
+            if (
+                field_name.endswith("_wei")
+                and type(py_v) is str
+                and type(rust_v) is str
+                and _SIGNED_DEC_RE.fullmatch(py_v) is not None
+                and _SIGNED_DEC_RE.fullmatch(rust_v) is not None
+            ):
+                entry_expected_diff = max(entry_expected_diff, abs(int(py_v, 10) - int(rust_v, 10)))
+        if int(entry_diff_str, 10) != entry_expected_diff:
+            raise ValueError(
+                f"{m_prefix}.max_abs_diff_wei ({entry_diff_str}) disagrees with logged diffs "
+                f"({entry_expected_diff})"
+            )
+
+    if max_abs_diff != computed_max_diff:
+        raise ValueError(
+            f"{prefix}.max_abs_diff_wei ({max_abs_diff}) disagrees with mismatches "
+            f"max ({computed_max_diff})"
+        )
+
+    expected_matched = mismatched_rungs == 0 and len(mismatches) == 0 and max_abs_diff == 0
+    if matched is not expected_matched:
+        raise ValueError(
+            f"{prefix}.matched ({matched}) inconsistent with mismatched_rungs={mismatched_rungs}, "
+            f"mismatches={len(mismatches)}, max_abs_diff_wei={max_abs_diff}"
+        )
+
+    return {
+        "matched": matched,
+        "rungs_compared": rungs_compared,
+        "mismatched_rungs": mismatched_rungs,
+        "max_abs_diff_wei": max_abs_diff,
+        "python_quote_us": python_quote_us,
+        "rust_quote_us": rust_quote_us,
+    }
+
+
+def _summarize_verified_rust_shadow(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    blocks_compared = len(entries)
+    blocks_exact = sum(1 for item in entries if item["matched"] is True)
+    blocks_mismatched = blocks_compared - blocks_exact
+    total_rungs_compared = sum(int(item["rungs_compared"]) for item in entries)
+    total_mismatches = sum(int(item["mismatched_rungs"]) for item in entries)
+    max_abs_diff = max((int(item["max_abs_diff_wei"]) for item in entries), default=0)
+    py_latencies = [int(item["python_quote_us"]) for item in entries]
+    rust_latencies = [int(item["rust_quote_us"]) for item in entries]
+    total_python_us = sum(py_latencies)
+    total_rust_us = sum(rust_latencies)
+    speedup_ratio: dict[str, int] | None = None
+    if total_rust_us > 0:
+        ratio = Fraction(total_python_us, total_rust_us)
+        speedup_ratio = {"numerator": ratio.numerator, "denominator": ratio.denominator}
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_exact_zero_wei": blocks_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_rungs_compared": total_rungs_compared,
+        "total_mismatches": total_mismatches,
+        "max_abs_diff_wei": str(max_abs_diff),
+        "median_python_us": _floor_median_int(py_latencies),
+        "median_rust_us": _floor_median_int(rust_latencies),
+        "total_python_us": total_python_us,
+        "total_rust_us": total_rust_us,
+        "speedup_ratio": speedup_ratio,
+        "all_zero_wei_matched": (
+            blocks_compared > 0
+            and blocks_mismatched == 0
+            and total_mismatches == 0
+            and max_abs_diff == 0
+        ),
+        **shadow.authority_flags(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Raw RPC stream cursor & SQLite ledger verification
+# ---------------------------------------------------------------------------
+
+
+class _RpcEvidenceCursor:
+    """Strictly replays raw ``rpc/`` files sequentially against recorded SHA-256 digests."""
+
+    def __init__(self, root: Path, entries: list[dict[str, Any]]) -> None:
+        self.root = root
+        self.entries = entries
+        self.index = 0
+
+    def peek_method(self) -> str | None:
+        if self.index >= len(self.entries):
+            return None
+        entry = self.entries[self.index]
+        if not isinstance(entry, dict):
+            return None
+        method = entry.get("method")
+        return method if type(method) is str else None
+
+    def take_result(self, method: str, params: list[object]) -> object:
+        if self.index >= len(self.entries):
+            raise ValueError("truncated RPC evidence stream")
+        entry = self.entries[self.index]
+        self.index += 1
+        call_id = self.index
+        if (
+            not isinstance(entry, dict)
+            or _strict_int(entry.get("id"), "evidence.id", low=1) != call_id
+            or entry.get("method") != method
+            or _strict_int(entry.get("status_code"), "evidence.status_code", low=0, high=999) != 200
+        ):
+            raise ValueError(f"unexpected evidence entry at id={call_id} for {method}")
+        raw_pair: list[bytes] = []
+        for kind in ("request", "response"):
+            rel = f"rpc/{call_id:03d}-{method}.{kind}"
+            if entry.get(f"{kind}_path") != rel:
+                raise ValueError(f"evidence path mismatch at id={call_id}")
+            data = _read_regular_file(self.root / rel, shadow.MAX_RESPONSE_BYTES)
+            if sha256_hex(data) != entry.get(f"{kind}_sha256"):
+                raise ValueError(f"evidence digest mismatch at {rel}")
+            raw_pair.append(data)
+        expected_req = canonical_json(
+            {"jsonrpc": "2.0", "id": call_id, "method": method, "params": params}
+        )
+        if raw_pair[0] != expected_req:
+            raise ValueError(f"retained {method} request bytes differ from expected call")
+        envelope = shadow.strict_json_loads(raw_pair[1])
+        if (
+            not isinstance(envelope, dict)
+            or envelope.get("jsonrpc") != "2.0"
+            or _strict_int(envelope.get("id"), "response.id", low=1) != call_id
+            or "error" in envelope
+            or "result" not in envelope
+        ):
+            raise ValueError(f"malformed JSON-RPC response at id={call_id}")
+        return envelope["result"]
+
+
+def _verify_and_read_ledger(
+    root: Path,
+    *,
+    source_alias: str,
+    request_cap: int,
+    min_interval_ms: int,
+    expected_count: int,
+    started_at_ms: int,
+    retrieved_at_ms: int,
+) -> tuple[list[int], str]:
+    ledger_path = root / shadow.LEDGER_NAME
+    shadow.reject_symlink_ancestors(ledger_path, shadow.LEDGER_NAME)
+    policy = BudgetPolicy(source_alias, request_cap, min_interval_ms)
+    with (
+        original_rollback_file(ledger_path),
+        RpcBudget(ledger_path, (policy,), read_only=True) as budget,
+    ):
+        counts = budget.counts()
+        if counts.get(source_alias) != expected_count:
+            raise ValueError("RpcBudget ledger count disagrees with shadow evidence count")
+        stamps: list[int] = []
+        for (raw,) in budget.db.execute("SELECT payload FROM rpc_usage ORDER BY seq"):
+            stamps.append(_strict_int(json.loads(raw)["at_ms"], "ledger.at_ms"))
+        tail_row = budget.db.execute(
+            "SELECT digest FROM rpc_usage ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        if tail_row is None or type(tail_row[0]) is not str:
+            raise ValueError("empty RpcBudget ledger")
+        tail_digest = tail_row[0]
+    if len(stamps) != expected_count or not stamps:
+        raise ValueError("ledger reservation stamp count mismatch")
+    if stamps[0] < started_at_ms or stamps[-1] > retrieved_at_ms:
+        raise ValueError("ledger reservation timestamps outside shadow session clock window")
+    return stamps, tail_digest
+
+
+def _parse_stress_config(raw: object) -> tuple[tuple[str, int], ...]:
+    if not isinstance(raw, list) or not raw or len(raw) > shadow.MAX_STRESS_POINTS:
+        raise ValueError("config.stress_base_fees must be a non-empty bounded list")
+    labels: list[str] = []
+    recorded_wei: list[int] = []
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"config.stress_base_fees[{idx}] must be an object")
+        label = entry.get("base_fee_gwei")
+        wei = entry.get("base_fee_wei")
+        if type(label) is not str or type(wei) is not int or wei < 0:
+            raise ValueError(f"config.stress_base_fees[{idx}] invalid label or wei")
+        labels.append(label)
+        recorded_wei.append(wei)
+    reparsed = shadow.parse_stress_base_fees_gwei(",".join(labels))
+    if tuple(w for _, w in reparsed) != tuple(recorded_wei):
+        raise ValueError("config.stress_base_fees wei disagrees with exact Decimal/Fraction parse")
+    return reparsed
+
+
+def _verify_plan(
+    root: Path,
+    config: Mapping[str, Any],
+    expected_plan_sha256: str,
+) -> dict[str, Any]:
+    raw_plan = config.get("plan")
+    if not isinstance(raw_plan, Mapping) or raw_plan.get("schema") != shadow.PLAN_SCHEMA:
+        raise ValueError("missing or invalid plan in shadow config")
+    _require_authority_false(raw_plan, "config.plan")
+
+    confirmations = shadow.validate_confirmations(config.get("confirmations"))
+    probe_text = config.get("probe_size_reth_wei")
+    if type(probe_text) is not str or _POS_DEC_RE.fullmatch(probe_text) is None:
+        raise ValueError("invalid config.probe_size_reth_wei")
+    probe_wei = _strict_int(
+        int(probe_text, 10), "probe_size_reth_wei", low=1, high=shadow.INT128_BOUND - 1
+    )
+
+    inv_text = config.get("inventory_reth_wei")
+    if type(inv_text) is not str or _NONNEG_DEC_RE.fullmatch(inv_text) is None:
+        raise ValueError("invalid config.inventory_reth_wei")
+    inventory_wei = int(inv_text, 10)
+    if inventory_wei >= shadow.UINT256_BOUND:
+        raise ValueError("config.inventory_reth_wei exceeds uint256")
+
+    refill_bps = _strict_int(
+        config.get("inventory_refill_cost_bps"),
+        "config.inventory_refill_cost_bps",
+        low=0,
+        high=BPS_DENOM,
+    )
+    min_net_profit_wei = _strict_int(
+        config.get("min_net_profit_wei"),
+        "config.min_net_profit_wei",
+        low=0,
+        high=(1 << 127) - 1,
+    )
+    max_bribe_share_bps = _strict_int(
+        config.get("max_bribe_share_bps"),
+        "config.max_bribe_share_bps",
+        low=0,
+        high=BPS_DENOM,
+    )
+    max_ticks = _strict_int(
+        config.get("max_ticks_per_pool"),
+        "config.max_ticks_per_pool",
+        low=1,
+        high=64,
+    )
+    raw_haircuts = config.get("haircut_bps_candidates")
+    if type(raw_haircuts) is not list:
+        raise ValueError("config.haircut_bps_candidates must be a list")
+    haircuts = validate_haircut_bps_candidates(raw_haircuts)
+    stress_base_fees = _parse_stress_config(config.get("stress_base_fees"))
+
+    rust_mode = config.get("rust_two_hop_mode")
+    if type(rust_mode) is not str or rust_mode not in shadow.RUST_TWO_HOP_MODES:
+        raise ValueError("invalid config.rust_two_hop_mode")
+
+    rebuilt_plan = shadow.build_joint_arbiter_plan(
+        probe_size_reth_wei=probe_wei,
+        inventory_reth_wei=inventory_wei,
+        inventory_refill_cost_bps=refill_bps,
+        haircut_bps_candidates=haircuts,
+        stress_base_fees=stress_base_fees,
+        confirmations=confirmations,
+        max_ticks_per_pool=max_ticks,
+        min_net_profit_wei=min_net_profit_wei,
+        max_bribe_share_bps=max_bribe_share_bps,
+        rust_two_hop_mode=rust_mode,
+    )
+    if canonical_json(rebuilt_plan) != canonical_json(raw_plan):
+        raise ValueError("config.plan disagrees with independently rebuilt plan")
+    plan_file = root / shadow.PLAN_NAME
+    if _read_regular_file(plan_file, 65_536) != canonical_json(rebuilt_plan):
+        raise ValueError("plan.json file disagrees with config plan")
+    if rebuilt_plan["plan_sha256"] != expected_plan_sha256:
+        raise ValueError(
+            f"plan_sha256 mismatch: expected {expected_plan_sha256}, "
+            f"got {rebuilt_plan['plan_sha256']}"
+        )
+
+    return {
+        "plan": rebuilt_plan,
+        "confirmations": confirmations,
+        "probe_size_reth_wei": probe_wei,
+        "inventory_reth_wei": inventory_wei,
+        "inventory_refill_cost_bps": refill_bps,
+        "haircut_bps_candidates": haircuts,
+        "stress_base_fees": stress_base_fees,
+        "min_net_profit_wei": min_net_profit_wei,
+        "max_bribe_share_bps": max_bribe_share_bps,
+        "max_ticks_per_pool": max_ticks,
+        "rust_two_hop_mode": rust_mode,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main Offline Zero-RPC Raw-Byte Replay Verifier
+# ---------------------------------------------------------------------------
+
+
+def replay_joint_arbiter(
+    shadow_report_path: Path,
+    expected_plan_sha256: str,
+) -> dict[str, Any]:
+    """Verify one joint Direct + wstETH 2-hop arbiter capture completely offline (0 RPC)."""
+    if type(expected_plan_sha256) is not str or _HEX64_RE.fullmatch(expected_plan_sha256) is None:
+        raise ValueError("expected_plan_sha256 must be a 64-character lowercase hex SHA-256")
+    shadow.reject_symlink_ancestors(shadow_report_path, "--shadow")
+    if shadow_report_path.is_symlink() or shadow_report_path.parent.is_symlink():
+        raise ValueError("refusing symlinked shadow report or parent directory")
+
+    root = shadow_report_path.parent
+    rpc_dir = root / "rpc"
+    if rpc_dir.is_symlink() or not rpc_dir.is_dir():
+        raise ValueError("missing or symlinked rpc/ directory")
+
+    raw_report = _read_regular_file(shadow_report_path, _MAX_DOCUMENT_BYTES)
+    report = shadow.strict_json_loads(raw_report)
+    if not isinstance(report, dict):
+        raise ValueError("shadow report must be a JSON object")
+    shadow.reject_floats(report, "shadow_report")
+    if report.get("schema") != shadow.SHADOW_REPORT_SCHEMA:
+        raise ValueError("unexpected shadow report schema")
+    _require_authority_false(report, "shadow_report")
+    _require_nested_non_authority(report, "shadow_report")
+    if _strict_int(report.get("chain_id"), "chain_id", low=1) != shadow.CHAIN_ID:
+        raise ValueError("unsupported chain_id")
+    if report.get("rpc_cost_usd") not in (0, "0"):
+        raise ValueError("shadow report rpc_cost_usd must be 0 or '0'")
+    if shadow.seal_report(report) != report:
+        raise ValueError("shadow_report report_sha256 verification failed")
+    if report.get("fault", True) is not None or report.get("stop_reason") != "max_blocks_reached":
+        raise ValueError("shadow session did not complete cleanly without fault")
+
+    source_url = shadow.validate_rpc_url(str(report.get("source", "")))
+    source_alias = report.get("source_alias")
+    if type(source_alias) is not str or source_alias != shadow.SOURCE_ALIAS:
+        raise ValueError("unexpected shadow source_alias")
+
+    config = report.get("config")
+    evidence = report.get("evidence")
+    blocks_json = report.get("blocks")
+    if (
+        not isinstance(config, dict)
+        or not isinstance(evidence, list)
+        or not isinstance(blocks_json, list)
+        or len(blocks_json) < 2
+    ):
+        raise ValueError("shadow report missing config, evidence, or >= 2 blocks")
+
+    max_blocks = _strict_int(config.get("max_blocks"), "config.max_blocks", low=2, high=10_000)
+    if len(blocks_json) != max_blocks:
+        raise ValueError("shadow blocks count disagrees with config.max_blocks")
+    request_cap = _strict_int(
+        report.get("request_cap"), "report.request_cap", low=10, high=1_000_000
+    )
+    if _strict_int(config.get("max_requests"), "config.max_requests", low=10) != request_cap:
+        raise ValueError("config.max_requests disagrees with report.request_cap")
+    requests_used = _strict_int(report.get("requests_used"), "report.requests_used", low=1)
+    if requests_used != len(evidence) or requests_used > request_cap:
+        raise ValueError("requests_used disagrees with evidence count or exceeds cap")
+    min_interval_ms = _strict_int(
+        config.get("min_interval_ms"), "config.min_interval_ms", low=0, high=60_000
+    )
+    started_at_ms = _strict_int(report.get("started_at_ms"), "started_at_ms", low=0)
+    retrieved_at_ms = _strict_int(report.get("retrieved_at_ms"), "retrieved_at_ms", low=0)
+    if retrieved_at_ms < started_at_ms:
+        raise ValueError("retrieved_at_ms precedes started_at_ms")
+
+    verified_cfg = _verify_plan(root, config, expected_plan_sha256)
+    confirmations: int = verified_cfg["confirmations"]
+    probe_size_reth_wei: int = verified_cfg["probe_size_reth_wei"]
+    inventory_reth_wei: int = verified_cfg["inventory_reth_wei"]
+    inventory_refill_cost_bps: int = verified_cfg["inventory_refill_cost_bps"]
+    haircut_candidates: tuple[int, ...] = verified_cfg["haircut_bps_candidates"]
+    stress_base_fees: tuple[tuple[str, int], ...] = verified_cfg["stress_base_fees"]
+    min_net_profit_wei: int = verified_cfg["min_net_profit_wei"]
+    max_bribe_share_bps: int = verified_cfg["max_bribe_share_bps"]
+    rust_two_hop_mode: str = verified_cfg["rust_two_hop_mode"]
+    wsteth_two_hop_plan: dict[str, Any] = verified_cfg["plan"]["wsteth_two_hop_plan"]
+
+    expected_constants: dict[str, Any] = {
+        "multicall3": MULTICALL3,
+        "reth": RETH_TOKEN,
+        "wsteth": WSTETH_TOKEN,
+        "ekubo_core": EKUBO_CORE,
+        "ekubo_eth_reth_pool_id": EKUBO_ETH_RETH_POOL_ID,
+        "ekubo_eth_wsteth_pool_id": EKUBO_ETH_WSTETH_POOL_ID,
+        "univ4_pool_manager": UNIV4_POOL_MANAGER,
+        "univ4_state_view": UNIV4_STATE_VIEW,
+        "direct_pool_ids": list(shadow.CANONICAL_DIRECT_POOL_IDS),
+        "univ4_wsteth_reth_pool_ids": list(CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS),
+        "rocket_minipool_manager": ROCKET_MINIPOOL_MANAGER,
+    }
+    for const_key, const_val in expected_constants.items():
+        if config.get(const_key) != const_val:
+            raise ValueError(f"shadow config constant mismatch for {const_key}")
+
+    # Verify exact 1-to-1 file accounting in rpc/ (no missing/extra files, no symlinks).
+    expected_rpc_files: set[str] = set()
+    for entry in evidence:
+        if not isinstance(entry, dict):
+            raise ValueError("evidence entry must be a dict")
+        for key in ("request_path", "response_path"):
+            val = entry.get(key)
+            if type(val) is not str:
+                raise ValueError(f"evidence missing {key}")
+            expected_rpc_files.add(val)
+    actual_rpc_files: set[str] = set()
+    for child in rpc_dir.iterdir():
+        if child.is_symlink() or not child.is_file():
+            raise ValueError(f"unexpected symlink or non-file in rpc/: {child.name}")
+        actual_rpc_files.add(f"rpc/{child.name}")
+    if actual_rpc_files != expected_rpc_files:
+        raise ValueError("unaccounted or missing files in rpc/ directory")
+
+    stamps, ledger_tail_sha256 = _verify_and_read_ledger(
+        root,
+        source_alias=source_alias,
+        request_cap=request_cap,
+        min_interval_ms=min_interval_ms,
+        expected_count=len(evidence),
+        started_at_ms=started_at_ms,
+        retrieved_at_ms=retrieved_at_ms,
+    )
+
+    cursor = _RpcEvidenceCursor(root, evidence)
+    if shadow.parse_qty(cursor.take_result("eth_chainId", []), "eth_chainId") != shadow.CHAIN_ID:
+        raise ValueError("retained eth_chainId is not Ethereum Mainnet (0x1)")
+
+    polls_made = 0
+    last_head_number: int | None = None
+    known_target_block: int | None = None
+    prior_header: dict[str, Any] | None = None
+    prior_quoted_at_ms: int | None = None
+    seen_hashes: set[str] = set()
+    seen_txs: set[str] = set()
+
+    block_contexts: list[shadow.BlockArbitrationContext] = []
+    block_ledger_events: list[dict[str, Any]] = []
+    verified_rust_parities: list[dict[str, Any]] = []
+    route_win_counts = shadow.empty_win_counts()
+    observed_max_bid_caps: list[int] = []
+    observed_policy_bribes: list[int] = []
+    direct_vs_two_hop_comparable_blocks = 0
+    minipool_parent_blocks_observed = 0
+    total_verified_minipools = 0
+    total_withdrawals_checked = 0
+    fast_first_ledger = AntiSelfBidLedger()
+    slow_first_ledger = AntiSelfBidLedger()
+
+    for block_record in blocks_json:
+        if not isinstance(block_record, dict):
+            raise ValueError("block record must be a dict")
+        _require_authority_false(block_record, "block_record")
+
+        # Consume any eth_blockNumber polls preceding this block fetch.
+        while cursor.peek_method() == "eth_blockNumber":
+            raw_head = cursor.take_result("eth_blockNumber", [])
+            polls_made += 1
+            head_num = shadow.parse_qty(raw_head, "eth_blockNumber")
+            if last_head_number is not None and head_num < last_head_number:
+                raise ValueError("head block number regressed in retained RPC evidence")
+            if head_num < confirmations:
+                raise ValueError("retained eth_blockNumber below confirmations")
+            last_head_number = head_num
+            known_target_block = head_num - confirmations
+            if prior_header is not None:
+                if known_target_block < prior_header["block_number"]:
+                    raise ValueError("target block regressed below prior observed block")
+                if known_target_block - prior_header["block_number"] > shadow.MAX_CATCHUP_BLOCKS:
+                    raise ValueError("target block gap exceeded catch-up bound")
+
+        if known_target_block is None:
+            raise ValueError("missing eth_blockNumber poll before block capture")
+
+        expected_block_num = (
+            known_target_block if prior_header is None else prior_header["block_number"] + 1
+        )
+        if expected_block_num > known_target_block:
+            raise ValueError(
+                f"block {expected_block_num} fetched ahead of confirmed target {known_target_block}"
+            )
+
+        raw_header = cursor.take_result("eth_getBlockByNumber", [hex(expected_block_num), False])
+        header_id = cursor.index
+        if _strict_int(block_record.get("header_evidence_id"), "header_evidence_id", low=1) != (
+            header_id
+        ):
+            raise ValueError("block header_evidence_id disagrees with RPC evidence stream")
+
+        header = shadow.decode_block_header(raw_header)
+        block_number: int = header["block_number"]
+        block_hash: str = header["block_hash"]
+        parent_hash: str = header["parent_hash"]
+        timestamp: int = header["timestamp"]
+        base_fee_wei: int = header["base_fee_wei"]
+        txs: tuple[str, ...] = header["transactions"]
+        withdrawals_wei: tuple[tuple[str, int], ...] = header["withdrawals_wei"]
+
+        if block_number != expected_block_num:
+            raise ValueError(f"header block_number {block_number} != expected {expected_block_num}")
+        if prior_header is not None:
+            if block_number != prior_header["block_number"] + 1:
+                raise ValueError("non-contiguous block height jump in shadow capture")
+            if parent_hash != prior_header["block_hash"]:
+                raise ValueError("broken parent-child block hash linkage (reorg detected)")
+            if timestamp <= prior_header["timestamp"]:
+                raise ValueError("non-increasing block timestamp")
+        else:
+            seen_hashes.add(parent_hash)
+
+        if block_hash in seen_hashes or not seen_txs.isdisjoint(txs):
+            raise ValueError("duplicate block hash or transaction hash across blocks")
+        seen_hashes.add(block_hash)
+        seen_txs.update(txs)
+
+        subcalls = shadow.build_joint_block_subcalls(withdrawals_wei)
+        raw_call = cursor.take_result(
+            "eth_call",
+            [
+                {"to": MULTICALL3, "data": shadow.encode_aggregate3(subcalls)},
+                {"blockHash": block_hash, "requireCanonical": True},
+            ],
+        )
+        state_id = cursor.index
+        if _strict_int(block_record.get("state_evidence_id"), "state_evidence_id", low=1) != (
+            state_id
+        ):
+            raise ValueError("block state_evidence_id disagrees with RPC evidence stream")
+
+        quoted_at_ms = _strict_int(block_record.get("quoted_at_ms"), "block.quoted_at_ms", low=0)
+        state_reservation_ms = stamps[state_id - 1]
+        if not (state_reservation_ms <= quoted_at_ms <= retrieved_at_ms):
+            raise ValueError(
+                f"block {block_number} quoted_at_ms ({quoted_at_ms}) outside "
+                f"[state_reservation_ms={state_reservation_ms}, retrieved_at_ms={retrieved_at_ms}]"
+            )
+        if quoted_at_ms < timestamp * 1_000:
+            raise ValueError(f"block {block_number} quoted_at_ms precedes block timestamp")
+        if prior_quoted_at_ms is not None and quoted_at_ms < prior_quoted_at_ms:
+            raise ValueError(f"block {block_number} quoted_at_ms regressed")
+
+        decoded_subcalls = shadow.decode_aggregate3_raw(raw_call, len(subcalls))
+        try:
+            state = shadow.parse_joint_multicall_state(
+                block_number, decoded_subcalls, withdrawals_wei
+            )
+        except shadow.JointShadowFault as exc:
+            raise ValueError(str(exc)) from exc
+
+        direct_pools = state["direct_pools"]
+        wsteth_ekubo = state["wsteth_ekubo_state"]
+        wsteth_v4 = state["wsteth_v4_states"]
+        exchange_rate_wad: int = state["exchange_rate_wad"]
+        collateral_wei: int = state["reth_total_collateral_wei"]
+        minipool_decoded: dict[str, Any] = state["minipool_decoded"]
+
+        rebuilt_direct_quotes = shadow.quote_direct_pools_single_tick(
+            direct_pools, probe_size_reth_wei
+        )
+        rebuilt_wsteth_ladder = build_wsteth_two_hop_ladder(
+            wsteth_ekubo,
+            wsteth_v4,
+            wsteth_two_hop_plan,
+            exchange_rate_wad=exchange_rate_wad,
+            gas_used=DEFAULT_WSTETH_TWO_HOP_GAS,
+            base_fee_wei=base_fee_wei,
+        )
+        raw_pred = predict_parent_block_burn_quantities(
+            parent_collateral_wei=collateral_wei,
+            parent_exchange_rate_wad=exchange_rate_wad,
+            minipool_user_shares_wei=[m["user_share_wei"] for m in minipool_decoded["minipools"]],
+            haircut_bps_candidates=haircut_candidates,
+        )
+        rebuilt_minipool_prediction = {
+            **raw_pred,
+            "candidate_sizes_wei": list(raw_pred["candidate_sizes_wei"]),
+        }
+
+        candidates = shadow.build_block_route_candidates(
+            direct_quotes=rebuilt_direct_quotes,
+            wsteth_ladder=rebuilt_wsteth_ladder,
+            probe_size_reth_wei=probe_size_reth_wei,
+            inventory_reth_wei=inventory_reth_wei,
+            inventory_refill_cost_bps=inventory_refill_cost_bps,
+        )
+        epoch_id = f"block:{block_number}:probe:{probe_size_reth_wei}"
+        rebuilt_decision = arbitrate_reth_burn_routes(
+            block_number=block_number,
+            block_hash=block_hash,
+            collateral_epoch_id=epoch_id,
+            reth_burn_wei=probe_size_reth_wei,
+            exchange_rate_wad=exchange_rate_wad,
+            base_fee_wei=base_fee_wei,
+            candidates=candidates,
+            inventory_reth_wei=inventory_reth_wei,
+            min_net_profit_wei=min_net_profit_wei,
+            max_bribe_share_bps=max_bribe_share_bps,
+        )
+        rebuilt_ledger_event = shadow.evaluate_block_bidirectional_ledger(
+            fast_first_ledger=fast_first_ledger,
+            slow_first_ledger=slow_first_ledger,
+            block_number=block_number,
+            block_hash=block_hash,
+            epoch_id=epoch_id,
+            probe_size_reth_wei=probe_size_reth_wei,
+            exchange_rate_wad=exchange_rate_wad,
+            base_fee_wei=base_fee_wei,
+            candidates=candidates,
+            unified_decision=rebuilt_decision,
+            inventory_reth_wei=inventory_reth_wei,
+            min_net_profit_wei=min_net_profit_wei,
+            max_bribe_share_bps=max_bribe_share_bps,
+        )
+        rebuilt_pair_crossovers = shadow.compute_block_family_crossovers(candidates)
+        rebuilt_stress_decisions = shadow.evaluate_block_stress_regimes(
+            block_number=block_number,
+            block_hash=block_hash,
+            probe_size_reth_wei=probe_size_reth_wei,
+            exchange_rate_wad=exchange_rate_wad,
+            candidates=candidates,
+            stress_base_fees=stress_base_fees,
+            inventory_reth_wei=inventory_reth_wei,
+            min_net_profit_wei=min_net_profit_wei,
+            max_bribe_share_bps=max_bribe_share_bps,
+        )
+
+        # Verify recorded arbitration decision seal and 0-wei canonical equality!
+        recorded_arbitration = block_record.get("arbitration")
+        if not isinstance(recorded_arbitration, Mapping) or not verify_decision_seal(
+            recorded_arbitration
+        ):
+            raise ValueError(f"block {block_number} arbitration decision seal verification failed")
+        if block_record.get("decision_sha256") != rebuilt_decision.decision_sha256:
+            raise ValueError(
+                f"block {block_number} decision_sha256 disagrees with raw-byte recomputation"
+            )
+
+        expected_block_body: dict[str, Any] = {
+            "block_number": block_number,
+            "block_hash": block_hash,
+            "parent_hash": parent_hash,
+            "timestamp": timestamp,
+            "base_fee_wei": str(base_fee_wei),
+            "header_evidence_id": header_id,
+            "state_evidence_id": state_id,
+            "quoted_at_ms": quoted_at_ms,
+            "exchange_rate_wad": str(exchange_rate_wad),
+            "reth_total_collateral_wei": str(collateral_wei),
+            "withdrawals_count": len(withdrawals_wei),
+            "minipools": minipool_decoded,
+            "minipool_prediction": rebuilt_minipool_prediction,
+            "direct_pools": [shadow.serialize_pool_state(p) for p in direct_pools],
+            "wsteth_ekubo_pool": shadow.serialize_pool_state(wsteth_ekubo),
+            "wsteth_v4_pools": [shadow.serialize_pool_state(p) for p in wsteth_v4],
+            "direct_quotes": [shadow.serialize_direct_quote(q) for q in rebuilt_direct_quotes],
+            "wsteth_ladder": rebuilt_wsteth_ladder,
+            "arbitration": rebuilt_decision.to_dict(),
+            "decision_sha256": rebuilt_decision.decision_sha256,
+            "ledger_admission": rebuilt_ledger_event,
+            "pair_crossovers": rebuilt_pair_crossovers,
+            "stress_regime_decisions": rebuilt_stress_decisions,
+            **shadow.authority_flags(),
+        }
+
+        if rust_two_hop_mode == "shadow":
+            ladder_size_strs = frozenset(
+                str(level["reth_out_wei"]) for level in rebuilt_wsteth_ladder["levels"]
+            )
+            verified_rust_parities.append(
+                _validate_rust_shadow_parity(
+                    block_record.get("rust_shadow_parity"),
+                    block_number=block_number,
+                    ladder_size_strs=ladder_size_strs,
+                    expected_rungs=len(rebuilt_wsteth_ladder["levels"]),
+                )
+            )
+            expected_block_body["rust_shadow_parity"] = block_record["rust_shadow_parity"]
+        elif "rust_shadow_parity" in block_record:
+            raise ValueError(
+                f"block {block_number} carries rust_shadow_parity while rust_two_hop_mode=off"
+            )
+
+        if canonical_json(block_record) != canonical_json(expected_block_body):
+            raise ValueError(
+                f"block {block_number} recorded payload disagrees with raw-byte replay"
+            )
+
+        families_present = {c.route_family for c in candidates}
+        if "direct_single" in families_present and "wsteth_two_hop" in families_present:
+            direct_vs_two_hop_comparable_blocks += 1
+
+        total_withdrawals_checked += int(minipool_decoded["withdrawals_checked"])
+        if minipool_decoded["minipool_count"] > 0:
+            minipool_parent_blocks_observed += 1
+            total_verified_minipools += int(minipool_decoded["minipool_count"])
+
+        if rebuilt_decision.selected is not None:
+            route_win_counts[rebuilt_decision.selected.candidate.route_family] += 1
+            observed_max_bid_caps.append(rebuilt_decision.selected.max_bid_capacity_wei)
+            observed_policy_bribes.append(rebuilt_decision.selected.policy_max_bribe_wei)
+        else:
+            route_win_counts["none"] += 1
+
+        block_ledger_events.append(rebuilt_ledger_event)
+        block_contexts.append(
+            shadow.BlockArbitrationContext(
+                block_number=block_number,
+                block_hash=block_hash,
+                base_fee_wei=base_fee_wei,
+                exchange_rate_wad=exchange_rate_wad,
+                candidates=candidates,
+                observed_decision=rebuilt_decision,
+            )
+        )
+        prior_header = header
+        prior_quoted_at_ms = quoted_at_ms
+
+    if cursor.index != len(evidence):
+        raise ValueError("unaccounted trailing RPC evidence entries")
+    if _strict_int(report.get("polls_made"), "polls_made", low=1) != polls_made:
+        raise ValueError("polls_made disagrees with verified eth_blockNumber polls")
+
+    family_crossovers = shadow.summarize_family_crossovers(block_contexts)
+    base_fee_regime_sweep = shadow.summarize_base_fee_regime_sweep(
+        block_contexts,
+        probe_size_reth_wei=probe_size_reth_wei,
+        stress_base_fees=stress_base_fees,
+        inventory_reth_wei=inventory_reth_wei,
+        min_net_profit_wei=min_net_profit_wei,
+        max_bribe_share_bps=max_bribe_share_bps,
+    )
+    anti_self_bid_ledger = shadow.summarize_anti_self_bid_ledgers(
+        fast_first_ledger=fast_first_ledger,
+        slow_first_ledger=slow_first_ledger,
+        block_ledger_events=block_ledger_events,
+    )
+    if (
+        anti_self_bid_ledger["self_bid_collisions_admitted"] != 0
+        or anti_self_bid_ledger["bidirectional_replacement_audit"]["slow_first_ledger_summary"][
+            "self_bid_collisions_admitted"
+        ]
+        != 0
+    ):
+        raise ValueError("anti_self_bid_ledger admitted a self-bid collision")
+
+    observed_bid_stats = integer_stats(observed_max_bid_caps)
+    observed_policy_stats = integer_stats(observed_policy_bribes)
+    blocks_verified = len(block_contexts)
+
+    expected_summary: dict[str, Any] = {
+        "blocks_observed": blocks_verified,
+        "overlap_blocks_count": blocks_verified,
+        "direct_vs_two_hop_comparable_blocks": direct_vs_two_hop_comparable_blocks,
+        "eligible_blocks": len(observed_max_bid_caps),
+        "route_win_counts": route_win_counts,
+        "median_max_bid_capacity_wei": observed_bid_stats["median"],
+        "max_bid_capacity_wei_stats": observed_bid_stats,
+        "median_policy_max_bribe_wei": observed_policy_stats["median"],
+        "policy_max_bribe_wei_stats": observed_policy_stats,
+        "minipool_parent_blocks_observed": minipool_parent_blocks_observed,
+        "total_verified_minipools": total_verified_minipools,
+        "total_withdrawals_checked": total_withdrawals_checked,
+    }
+    verified_rust_shadow_summary: dict[str, Any] | None = None
+    if rust_two_hop_mode == "shadow":
+        verified_rust_shadow_summary = _summarize_verified_rust_shadow(verified_rust_parities)
+        expected_summary["rust_two_hop_shadow"] = verified_rust_shadow_summary
+
+    if canonical_json(report.get("summary")) != canonical_json(expected_summary):
+        raise ValueError("shadow_report summary disagrees with independently rebuilt RPC frames")
+    if canonical_json(report.get("base_fee_regime_sweep")) != canonical_json(base_fee_regime_sweep):
+        raise ValueError("shadow_report base_fee_regime_sweep disagrees with raw-byte replay")
+    if canonical_json(report.get("family_crossovers")) != canonical_json(family_crossovers):
+        raise ValueError("shadow_report family_crossovers disagrees with raw-byte replay")
+    if canonical_json(report.get("anti_self_bid_ledger")) != canonical_json(anti_self_bid_ledger):
+        raise ValueError("shadow_report anti_self_bid_ledger disagrees with raw-byte replay")
+
+    output_body: dict[str, Any] = {
+        "schema": REPLAY_REPORT_SCHEMA,
+        "chain_id": shadow.CHAIN_ID,
+        "requests_used": 0,
+        "confirmations": confirmations,
+        "expected_plan_sha256": expected_plan_sha256,
+        "plan_pin_matched": True,
+        "shadow_report_sha256": report["report_sha256"],
+        "shadow_file_sha256": sha256_hex(raw_report),
+        "shadow_source_sha256": sha256_hex(source_url.encode()),
+        "ledger_tail_sha256": ledger_tail_sha256,
+        "first_reservation_ms": stamps[0],
+        "last_reservation_ms": stamps[-1],
+        "capture_requests": len(evidence),
+        "from_block": block_contexts[0].block_number,
+        "to_block": block_contexts[-1].block_number,
+        "blocks_verified": blocks_verified,
+        "overlap_blocks_count": blocks_verified,
+        "direct_vs_two_hop_comparable_blocks": direct_vs_two_hop_comparable_blocks,
+        "eligible_blocks": len(observed_max_bid_caps),
+        "route_win_counts": route_win_counts,
+        "median_max_bid_capacity_wei": observed_bid_stats["median"],
+        "max_bid_capacity_wei_stats": observed_bid_stats,
+        "median_policy_max_bribe_wei": observed_policy_stats["median"],
+        "policy_max_bribe_wei_stats": observed_policy_stats,
+        "base_fee_regime_sweep": base_fee_regime_sweep,
+        "family_crossovers": family_crossovers,
+        "anti_self_bid_ledger": anti_self_bid_ledger,
+        "minipool_parent_blocks_observed": minipool_parent_blocks_observed,
+        "total_verified_minipools": total_verified_minipools,
+        "total_withdrawals_checked": total_withdrawals_checked,
+        "zero_wei_replay_verified": True,
+        "blocks_zero_wei_matched": blocks_verified,
+        **shadow.authority_flags(),
+    }
+    if verified_rust_shadow_summary is not None:
+        output_body["rust_two_hop_shadow"] = verified_rust_shadow_summary
+    return shadow.seal_report(output_body)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Offline zero-RPC raw-byte replay verifier for joint Direct + wstETH 2-hop arbiter "
+            "shadow captures."
+        ),
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--shadow",
+        type=Path,
+        required=True,
+        help="Path to retained shadow_report.json",
+    )
+    parser.add_argument(
+        "--expected-plan-sha256",
+        required=True,
+        help="Externally pinned 64-hex SHA-256 of plan.json",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="New output JSON path (refuses symlinks and existing files)",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    try:
+        result = replay_joint_arbiter(args.shadow, args.expected_plan_sha256)
+        shadow.write_json_exclusive(args.out, result)
+    except (
+        sqlite3.Error,
+        FileExistsError,
+        FileNotFoundError,
+        OSError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+
+    stdout_summary: dict[str, Any] = {
+        "schema": result["schema"],
+        "report_sha256": result["report_sha256"],
+        "requests_used": 0,
+        "blocks_verified": result["blocks_verified"],
+        "overlap_blocks_count": result["overlap_blocks_count"],
+        "direct_vs_two_hop_comparable_blocks": result["direct_vs_two_hop_comparable_blocks"],
+        "route_win_counts": result["route_win_counts"],
+        "self_bid_collisions_admitted": result["anti_self_bid_ledger"][
+            "self_bid_collisions_admitted"
+        ],
+        "minipool_parent_blocks_observed": result["minipool_parent_blocks_observed"],
+        "zero_wei_replay_verified": result["zero_wei_replay_verified"],
+        **shadow.authority_flags(),
+    }
+    if "rust_two_hop_shadow" in result:
+        rsh = result["rust_two_hop_shadow"]
+        stdout_summary["rust_blocks_exact_zero_wei"] = rsh["blocks_exact_zero_wei"]
+        stdout_summary["rust_total_mismatches"] = rsh["total_mismatches"]
+        stdout_summary["rust_all_zero_wei_matched"] = rsh["all_zero_wei_matched"]
+    print(json.dumps(stdout_summary, sort_keys=True, separators=(",", ":")))
+
+    rust_ok = (
+        "rust_two_hop_shadow" not in result
+        or result["rust_two_hop_shadow"]["all_zero_wei_matched"] is True
+    )
+    return 0 if rust_ok else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
