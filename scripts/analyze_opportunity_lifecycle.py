@@ -2,7 +2,8 @@
 """Offline read-only Ethereum Mainnet opportunity lifecycle & decay calibrator CLI.
 
 Zero network calls, zero RPC requests, zero private keys, zero signing or broadcast authority.
-Reads one or more retained Ethereum Mainnet shadow reports:
+Reads one or more retained Ethereum Mainnet shadow reports (each flag is repeatable to merge
+multiple archives in a single invocation):
 - ``--direct-shadow <path/to/shadow_report.json>`` (``oasis.reth-burn-live-shadow.v1``)
 - ``--wsteth-shadow <path/to/shadow_report.json>`` (``oasis.reth-wsteth-forward-shadow.v1``)
 - ``--joint-shadow <path/to/shadow_report.json>`` (``oasis.reth-joint-arbiter-shadow.v1``)
@@ -10,7 +11,9 @@ Reads one or more retained Ethereum Mainnet shadow reports:
 Verifies canonical ``report_sha256`` and locked zero-authority flags fail-closed on every input,
 refuses symlinks, floats, duplicate JSON keys, and output overwrites, extracts per-pool
 ``PoolBlockObservation`` series, calibrates empirical survival/decay curves and deterministic
-scheduling tiers via ``calibrate_pool_lifecycle``, compares fast-path (``lag=1``) vs slow-path
+scheduling tiers via ``calibrate_pool_lifecycle`` (with optional ``--rust-lifecycle-mode shadow``
+differential bit-for-bit ``model_sha256`` verification against compiled Rust
+``FastpathBridge.calibrate_opportunity_lifecycle``), compares fast-path (``lag=1``) vs slow-path
 (``lag=2``) calibrated EV via ``apply_lifecycle_to_candidate`` + ``arbitrate_reth_burn_routes``,
 and writes canonical sealed JSON (``schema: "oasis.opportunity-lifecycle-report.v1"``).
 """
@@ -21,15 +24,22 @@ import os
 import re
 import sys
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
-from typing import Any, Final, NoReturn
+from typing import Any, Final, NoReturn, Protocol
 
 # Keep the direct script entry point usable outside the repository working directory.
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from oasis_agent.fastpath.bridge import (
+    LIB_ENV_VAR,
+    FastpathBridge,
+    FastpathUnavailableError,
+)
 from oasis_agent.fastpath.cl_tick_probe import CANONICAL_RETH_VENUES
 from oasis_agent.fastpath.ekubo_math import EKUBO_ETH_RETH_POOL_ID
 from oasis_agent.fastpath.opportunity_lifecycle import (
@@ -39,6 +49,7 @@ from oasis_agent.fastpath.opportunity_lifecycle import (
     PoolBlockObservation,
     apply_lifecycle_to_candidate,
     calibrate_pool_lifecycle,
+    verify_lifecycle_model_seal,
 )
 from oasis_agent.fastpath.reth_burn_arbiter import (
     BPS_DENOM,
@@ -69,6 +80,8 @@ LIFECYCLE_REPORT_SCHEMA: Final[str] = "oasis.opportunity-lifecycle-report.v1"
 WSTETH_SHADOW_SCHEMA: Final[str] = "oasis.reth-wsteth-forward-shadow.v1"
 JOINT_SHADOW_SCHEMA: Final[str] = "oasis.reth-joint-arbiter-shadow.v1"
 DIRECT_SINGLE_TICK_LADDER_SCHEMA: Final[str] = "reth_direct_ladder.v2"
+RUST_LIFECYCLE_MODES: Final[frozenset[str]] = frozenset({"off", "shadow"})
+RUST_FASTPATH_LIB_ENV: Final[str] = "OASIS_FASTPATH_LIB"
 
 CHAIN_ID: Final[int] = 1
 DEFAULT_PROBE_SIZE_RETH_WEI: Final[int] = 100_000_000_000_000_000  # 0.1 rETH
@@ -1355,20 +1368,222 @@ def _compare_fast_vs_slow_calibrated_ev(
     }
 
 
+# ---------------------------------------------------------------------------
+# Opt-in Rust FastpathBridge shadow differential parity (exact model_sha256)
+# ---------------------------------------------------------------------------
+
+
+class OpportunityLifecycleBridge(Protocol):
+    """Minimal protocol for ``FastpathBridge.calibrate_opportunity_lifecycle`` (and test mocks)."""
+
+    def calibrate_opportunity_lifecycle(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
+def _load_default_fastpath_bridge() -> FastpathBridge:
+    if os.environ.get(LIB_ENV_VAR):
+        return FastpathBridge()
+    alt_env = os.environ.get(RUST_FASTPATH_LIB_ENV)
+    if alt_env:
+        return FastpathBridge(lib_path=Path(alt_env).expanduser())
+    return FastpathBridge()
+
+
+def _resolve_rust_lifecycle_bridge(
+    rust_bridge: OpportunityLifecycleBridge | None,
+) -> OpportunityLifecycleBridge:
+    if rust_bridge is not None:
+        if not callable(getattr(rust_bridge, "calibrate_opportunity_lifecycle", None)):
+            raise FastpathUnavailableError(
+                "injected rust_bridge lacks callable calibrate_opportunity_lifecycle"
+            )
+        if (
+            isinstance(rust_bridge, FastpathBridge)
+            and getattr(rust_bridge, "_calibrate_opportunity_lifecycle_fn", None) is None
+        ):
+            raise FastpathUnavailableError(
+                f"native library {rust_bridge.lib_path} lacks "
+                "oasis_calibrate_opportunity_lifecycle_json export"
+            )
+        return rust_bridge
+
+    bridge = _load_default_fastpath_bridge()
+    if getattr(bridge, "_calibrate_opportunity_lifecycle_fn", None) is None:
+        raise FastpathUnavailableError(
+            f"native library {bridge.lib_path} lacks "
+            "oasis_calibrate_opportunity_lifecycle_json export"
+        )
+    return bridge
+
+
+def _exact_json_equal(left: object, right: object) -> bool:
+    """Strict structural equality over JSON values that never conflates bool with int."""
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        if len(left) != len(right):
+            return False
+        for key, left_val in left.items():
+            if key not in right:
+                return False
+            if not _exact_json_equal(left_val, right[key]):
+                return False
+        return True
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, list) and isinstance(right, list):
+        if len(left) != len(right):
+            return False
+        return all(_exact_json_equal(a, b) for a, b in zip(left, right, strict=True))
+    return left == right
+
+
+def _count_json_diffs(left: object, right: object) -> int:
+    """Count exact leaf/structural mismatches between two JSON trees without bool/int conflation."""
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        all_keys = set(left) | set(right)
+        diffs = 0
+        for key in all_keys:
+            if key not in left or key not in right:
+                diffs += 1
+            else:
+                diffs += _count_json_diffs(left[key], right[key])
+        return diffs
+    if type(left) is not type(right):
+        return 1
+    if isinstance(left, list) and isinstance(right, list):
+        shared = min(len(left), len(right))
+        diffs = abs(len(left) - len(right))
+        for idx in range(shared):
+            diffs += _count_json_diffs(left[idx], right[idx])
+        return diffs
+    return 0 if left == right else 1
+
+
+def _evaluate_rust_lifecycle_shadow(
+    bridge: OpportunityLifecycleBridge,
+    *,
+    observations: Sequence[PoolBlockObservation],
+    lags: Sequence[int],
+    min_samples: int,
+    py_model_dict: Mapping[str, Any],
+    python_lifecycle_us: int,
+) -> dict[str, Any]:
+    """Run Rust lifecycle calibration in shadow mode without mutating canonical Python output."""
+    request_payload: dict[str, Any] = {
+        "observations": [obs.to_dict() for obs in observations],
+        "lags": list(lags),
+        "min_samples": min_samples,
+    }
+    t_rust_start = time.perf_counter_ns()
+    rust_model = bridge.calibrate_opportunity_lifecycle(request_payload)
+    rust_elapsed_ns = max(0, time.perf_counter_ns() - t_rust_start)
+    rust_lifecycle_us = max(1, rust_elapsed_ns // 1_000)
+
+    if not isinstance(rust_model, Mapping):
+        raise ValueError("rust calibrate_opportunity_lifecycle response must be a mapping")
+    _reject_floats(rust_model, "rust_lifecycle_model")
+    for flag, expected in _authority_flags().items():
+        if rust_model.get(flag) is not expected:
+            raise ValueError(f"rust_lifecycle_model violated fail-closed authority flag {flag!r}")
+    _require_nested_non_authority(rust_model, "rust_lifecycle_model")
+
+    py_model_sha256 = _check_sha256(
+        py_model_dict.get("model_sha256"), "lifecycle_model.model_sha256"
+    )
+    raw_rust_sha = rust_model.get("model_sha256")
+    if raw_rust_sha is not None and type(raw_rust_sha) is not str:
+        raise ValueError("rust_lifecycle_model.model_sha256 must be a string or None")
+    rust_model_sha256: str | None = raw_rust_sha
+
+    rust_seal_valid = verify_lifecycle_model_seal(rust_model)
+    exact_model_sha256_matched = (
+        rust_seal_valid and rust_model_sha256 is not None and rust_model_sha256 == py_model_sha256
+    )
+    exact_dict_matched = _exact_json_equal(py_model_dict, rust_model)
+
+    if exact_model_sha256_matched and exact_dict_matched:
+        mismatches_count = 0
+    else:
+        py_body = {k: v for k, v in py_model_dict.items() if k != "model_sha256"}
+        rust_body = {k: v for k, v in rust_model.items() if k != "model_sha256"}
+        body_diffs = _count_json_diffs(py_body, rust_body)
+        sha_diff = 0 if rust_model_sha256 == py_model_sha256 else 1
+        seal_diff = 0 if rust_seal_valid else 1
+        mismatches_count = max(1, body_diffs + sha_diff + seal_diff)
+
+    ratio = Fraction(python_lifecycle_us, rust_lifecycle_us)
+    return {
+        "mode": "shadow",
+        "exact_model_sha256_matched": exact_model_sha256_matched,
+        "exact_dict_matched": exact_dict_matched,
+        "python_model_sha256": py_model_sha256,
+        "rust_model_sha256": rust_model_sha256,
+        "observations_count": len(observations),
+        "pool_count": _strict_int(
+            py_model_dict.get("pool_count"), "lifecycle_model.pool_count", low=0
+        ),
+        "python_lifecycle_us": python_lifecycle_us,
+        "rust_lifecycle_us": rust_lifecycle_us,
+        "speedup_ratio": {
+            "numerator": ratio.numerator,
+            "denominator": ratio.denominator,
+        },
+        "mismatches_count": mismatches_count,
+        **_authority_flags(),
+    }
+
+
+def _normalize_shadow_paths(
+    raw: Path | Sequence[Path] | None,
+    label: str,
+) -> tuple[Path, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, Path):
+        return (raw,)
+    if isinstance(raw, str | bytes | bytearray) or not isinstance(raw, Sequence):
+        raise TypeError(
+            f"{label} must be a Path, sequence of Paths, or None, got {type(raw).__name__}"
+        )
+    paths: list[Path] = []
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, Path):
+            raise TypeError(f"{label}[{idx}] must be a Path, got {type(entry).__name__}")
+        paths.append(entry)
+    return tuple(paths)
+
+
+def _format_source_meta(src: LoadedShadowReport) -> dict[str, Any]:
+    return {
+        "path": src.path,
+        "schema": src.schema,
+        "file_sha256": src.file_sha256,
+        "report_sha256": src.report_sha256,
+        "blocks_count": len(src.blocks_by_number),
+        "observations_extracted": src.observations_count,
+    }
+
+
 def analyze_opportunity_lifecycle(
     *,
-    direct_shadow_path: Path | None = None,
-    wsteth_shadow_path: Path | None = None,
-    joint_shadow_path: Path | None = None,
+    direct_shadow_path: Path | Sequence[Path] | None = None,
+    wsteth_shadow_path: Path | Sequence[Path] | None = None,
+    joint_shadow_path: Path | Sequence[Path] | None = None,
     probe_size_reth_wei: int = DEFAULT_PROBE_SIZE_RETH_WEI,
     lags: Sequence[int] = (1, 2, 3, 5),
     min_samples: int = DEFAULT_MIN_SAMPLES,
     revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
     max_bribe_share_bps: int = DEFAULT_MAX_BRIBE_SHARE_BPS,
+    rust_lifecycle_mode: str = "off",
+    rust_bridge: OpportunityLifecycleBridge | None = None,
 ) -> dict[str, Any]:
     """Run offline lifecycle calibration and fast/slow EV comparison, returning sealed JSON."""
-    if direct_shadow_path is None and wsteth_shadow_path is None and joint_shadow_path is None:
+    if type(rust_lifecycle_mode) is not str or rust_lifecycle_mode not in RUST_LIFECYCLE_MODES:
+        raise ValueError("rust_lifecycle_mode must be 'off' or 'shadow'")
+
+    direct_paths = _normalize_shadow_paths(direct_shadow_path, "direct_shadow_path")
+    wsteth_paths = _normalize_shadow_paths(wsteth_shadow_path, "wsteth_shadow_path")
+    joint_paths = _normalize_shadow_paths(joint_shadow_path, "joint_shadow_path")
+    if not direct_paths and not wsteth_paths and not joint_paths:
         raise ValueError(
             "at least one of --direct-shadow, --wsteth-shadow, or --joint-shadow is required"
         )
@@ -1383,24 +1598,39 @@ def analyze_opportunity_lifecycle(
     if max_bribe_bps > BPS_DENOM:
         raise ValueError(f"max_bribe_share_bps must be <= {BPS_DENOM}, got {max_bribe_bps}")
 
-    direct_src = (
-        None if direct_shadow_path is None else load_direct_shadow_report(direct_shadow_path, probe)
-    )
-    wsteth_src = (
-        None if wsteth_shadow_path is None else load_wsteth_shadow_report(wsteth_shadow_path, probe)
-    )
-    joint_src = (
-        None if joint_shadow_path is None else load_joint_shadow_report(joint_shadow_path, probe)
+    resolved_bridge: OpportunityLifecycleBridge | None = (
+        _resolve_rust_lifecycle_bridge(rust_bridge) if rust_lifecycle_mode == "shadow" else None
     )
 
-    loaded_sources = [src for src in (direct_src, wsteth_src, joint_src) if src is not None]
+    direct_srcs = [load_direct_shadow_report(path, probe) for path in direct_paths]
+    wsteth_srcs = [load_wsteth_shadow_report(path, probe) for path in wsteth_paths]
+    joint_srcs = [load_joint_shadow_report(path, probe) for path in joint_paths]
+
+    loaded_sources = [*direct_srcs, *wsteth_srcs, *joint_srcs]
     all_observations, merged_blocks = _merge_loaded_reports(loaded_sources)
 
+    t_py_start = time.perf_counter_ns()
     model = calibrate_pool_lifecycle(
         all_observations,
         lags=lags,
         min_samples=validated_min_samples,
     )
+    py_elapsed_ns = max(0, time.perf_counter_ns() - t_py_start)
+    python_lifecycle_us = max(1, py_elapsed_ns // 1_000)
+
+    py_model_dict = model.to_dict()
+
+    rust_lifecycle_shadow: dict[str, Any] | None = None
+    if resolved_bridge is not None:
+        rust_lifecycle_shadow = _evaluate_rust_lifecycle_shadow(
+            resolved_bridge,
+            observations=all_observations,
+            lags=model.lags,
+            min_samples=validated_min_samples,
+            py_model_dict=py_model_dict,
+            python_lifecycle_us=python_lifecycle_us,
+        )
+
     ev_comparison = _compare_fast_vs_slow_calibrated_ev(
         merged_blocks,
         model=model,
@@ -1410,40 +1640,38 @@ def analyze_opportunity_lifecycle(
         max_bribe_share_bps=max_bribe_bps,
     )
 
-    def _source_meta(src: LoadedShadowReport | None) -> dict[str, Any] | None:
-        if src is None:
-            return None
-        return {
-            "path": src.path,
-            "schema": src.schema,
-            "file_sha256": src.file_sha256,
-            "report_sha256": src.report_sha256,
-            "blocks_count": len(src.blocks_by_number),
-            "observations_extracted": src.observations_count,
-        }
+    config_payload: dict[str, Any] = {
+        "probe_size_reth_wei": probe,
+        "lags": list(model.lags),
+        "min_samples": validated_min_samples,
+        "revert_share_of_miss_bps": revert_share,
+        "min_net_profit_wei": min_profit,
+        "max_bribe_share_bps": max_bribe_bps,
+    }
+    if rust_lifecycle_mode == "shadow":
+        config_payload["rust_lifecycle_mode"] = "shadow"
+
+    sources_payload: dict[str, Any] = {
+        "direct_shadow": _format_source_meta(direct_srcs[0]) if direct_srcs else None,
+        "wsteth_shadow": _format_source_meta(wsteth_srcs[0]) if wsteth_srcs else None,
+        "joint_shadow": _format_source_meta(joint_srcs[0]) if joint_srcs else None,
+    }
+    if len(direct_srcs) > 1 or len(wsteth_srcs) > 1 or len(joint_srcs) > 1:
+        sources_payload["all_sources"] = [_format_source_meta(src) for src in loaded_sources]
 
     report_fields: dict[str, Any] = {
         "schema": LIFECYCLE_REPORT_SCHEMA,
         "chain_id": CHAIN_ID,
         "requests_used": 0,
-        "config": {
-            "probe_size_reth_wei": probe,
-            "lags": list(model.lags),
-            "min_samples": validated_min_samples,
-            "revert_share_of_miss_bps": revert_share,
-            "min_net_profit_wei": min_profit,
-            "max_bribe_share_bps": max_bribe_bps,
-        },
-        "sources": {
-            "direct_shadow": _source_meta(direct_src),
-            "wsteth_shadow": _source_meta(wsteth_src),
-            "joint_shadow": _source_meta(joint_src),
-        },
+        "config": config_payload,
+        "sources": sources_payload,
         "merged_blocks_count": len(merged_blocks),
-        "lifecycle_model": model.to_dict(),
+        "lifecycle_model": py_model_dict,
         "fast_vs_slow_ev_comparison": ev_comparison,
         **_authority_flags(),
     }
+    if rust_lifecycle_shadow is not None:
+        report_fields["rust_lifecycle_shadow"] = rust_lifecycle_shadow
     return seal_lifecycle_report(report_fields)
 
 
@@ -1476,26 +1704,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--direct-shadow",
+        action="append",
         type=Path,
         default=None,
-        help="Path to retained direct shadow_report.json (oasis.reth-burn-live-shadow.v1).",
+        help=(
+            "Path to retained direct shadow_report.json (oasis.reth-burn-live-shadow.v1). "
+            "Repeatable to merge multiple archives."
+        ),
     )
     parser.add_argument(
         "--wsteth-shadow",
+        action="append",
         type=Path,
         default=None,
         help=(
             "Path to retained wstETH two-hop shadow_report.json "
-            "(oasis.reth-wsteth-forward-shadow.v1)."
+            "(oasis.reth-wsteth-forward-shadow.v1). Repeatable to merge multiple archives."
         ),
     )
     parser.add_argument(
         "--joint-shadow",
+        action="append",
         type=Path,
         default=None,
         help=(
-            "Path to retained Wave 30 joint_arbiter shadow_report.json "
-            "(oasis.reth-joint-arbiter-shadow.v1)."
+            "Path to retained joint_arbiter shadow_report.json "
+            "(oasis.reth-joint-arbiter-shadow.v1). Repeatable to merge multiple archives."
         ),
     )
     parser.add_argument(
@@ -1529,6 +1763,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--rust-lifecycle-mode",
+        choices=("off", "shadow"),
+        default="off",
+        help=(
+            "Opt-in Rust FastpathBridge.calibrate_opportunity_lifecycle bit-for-bit "
+            "model_sha256 shadow parity verification mode (default: off)."
+        ),
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         required=True,
@@ -1537,10 +1780,14 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    rust_bridge: OpportunityLifecycleBridge | None = None,
+) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.direct_shadow is None and args.wsteth_shadow is None and args.joint_shadow is None:
+    if not args.direct_shadow and not args.wsteth_shadow and not args.joint_shadow:
         parser.error(
             "at least one of --direct-shadow, --wsteth-shadow, or --joint-shadow is required"
         )
@@ -1557,26 +1804,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         lags=parsed_lags,
         min_samples=args.min_samples,
         revert_share_of_miss_bps=args.revert_share_of_miss_bps,
+        rust_lifecycle_mode=args.rust_lifecycle_mode,
+        rust_bridge=rust_bridge,
     )
     write_exclusive_canonical_json(args.out, report)
-    print(
-        json.dumps(
-            {
-                "schema": report["schema"],
-                "out": str(args.out),
-                "pool_count": report["lifecycle_model"]["pool_count"],
-                "tier_counts": report["lifecycle_model"]["tier_counts"],
-                "slow_to_fast_flips": report["fast_vs_slow_ev_comparison"]["slow_to_fast_flips"],
-                "requests_used": report["requests_used"],
-                "model_sha256": report["lifecycle_model"]["model_sha256"],
-                "report_sha256": report["report_sha256"],
-                **_authority_flags(),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-    )
-    return 0
+
+    stdout_summary: dict[str, Any] = {
+        "schema": report["schema"],
+        "out": str(args.out),
+        "pool_count": report["lifecycle_model"]["pool_count"],
+        "tier_counts": report["lifecycle_model"]["tier_counts"],
+        "slow_to_fast_flips": report["fast_vs_slow_ev_comparison"]["slow_to_fast_flips"],
+        "requests_used": report["requests_used"],
+        "model_sha256": report["lifecycle_model"]["model_sha256"],
+        "report_sha256": report["report_sha256"],
+        **_authority_flags(),
+    }
+    exit_code = 0
+    if args.rust_lifecycle_mode == "shadow":
+        rls = report["rust_lifecycle_shadow"]
+        stdout_summary["rust_lifecycle_exact_sha256_matched"] = rls["exact_model_sha256_matched"]
+        stdout_summary["rust_lifecycle_us"] = rls["rust_lifecycle_us"]
+        if rls["exact_model_sha256_matched"] is not True or rls["exact_dict_matched"] is not True:
+            exit_code = 3
+    print(json.dumps(stdout_summary, sort_keys=True, separators=(",", ":")))
+    return exit_code
 
 
 if __name__ == "__main__":
