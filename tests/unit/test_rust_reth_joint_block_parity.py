@@ -1,0 +1,1145 @@
+"""Differential 0-wei + exact ``decision_sha256`` parity, hostile fail-closed, and release
+latency benchmark tests for the unified single-FFI Rust ``reth_joint_block`` kernel
+(``oasis_evaluate_reth_joint_block_json`` / ``FastpathBridge.evaluate_reth_joint_block``).
+"""
+
+import copy
+import ctypes
+import json
+import statistics
+import time
+from collections.abc import Mapping, Sequence
+from decimal import Decimal
+from typing import Any
+
+import pydantic_core
+import pytest
+
+from oasis_agent.fastpath import reth_wsteth_quoter as q2
+from oasis_agent.fastpath.bridge import (
+    FastpathBridge,
+    FastpathCallError,
+    FastpathUnavailableError,
+    _decode_reth_joint_block_compact,
+    _decode_reth_joint_block_result,
+    _sanitize_reth_joint_block_value,
+)
+from oasis_agent.fastpath.burn_competition import RETH_TOKEN
+from oasis_agent.fastpath.cl_depth_quote import (
+    DEFAULT_PROBE_SIZE_RETH_WEI,
+    DEFAULT_VENUE_TICK_SPACINGS,
+    calculate_univ4_swap_fee,
+    ekubo_tick_to_fixed_sqrt_ratio_x128,
+)
+from oasis_agent.fastpath.cl_tick_probe import (
+    UNIV4_C1ACF514_POOL_ID,
+    UNIV4_E8CD99D0_POOL_ID,
+    UNIV4_STATE_VIEW,
+)
+from oasis_agent.fastpath.ekubo_math import (
+    EKUBO_CORE,
+    EKUBO_ETH_RETH_FEE_U64,
+    EKUBO_ETH_RETH_POOL_ID,
+    EKUBO_ETH_RETH_VENUE,
+    ekubo_to_fixed_x128,
+)
+from oasis_agent.fastpath.opportunity_lifecycle import apply_lifecycle_to_candidate
+from oasis_agent.fastpath.reth_burn_arbiter import (
+    DEFAULT_COMPETITOR_WSTETH_MEDIAN_GAS,
+    DEFAULT_DIRECT_EKUBO_GAS,
+    DEFAULT_DIRECT_UNIV4_GAS,
+    DEFAULT_LIGHT_INVENTORY_GAS,
+    DEFAULT_MAX_BRIBE_SHARE_BPS,
+    DEFAULT_MIN_NET_PROFIT_WEI,
+    DEFAULT_WSTETH_TWO_HOP_GAS,
+    GWEI,
+    RethBurnRouteCandidate,
+    arbitrate_reth_burn_routes,
+    verify_decision_seal,
+)
+from oasis_agent.fastpath.reth_quote_ladder import STANDARD_SIZES_WEI
+from oasis_agent.fastpath.reth_wsteth_hop import UNIV4_POOL_MANAGER, WSTETH_TOKEN, ZERO_ADDRESS
+from oasis_agent.uniswap_v4.liquidity_math import sqrt_price_at_tick
+from scripts import run_reth_joint_arbiter_shadow as shadow
+
+# Real Ethereum Mainnet block 26,725,708 / 26,734,269 calibrated snapshot parameters
+# (low-entropy block hash; canonical mainnet pool IDs imported from existing modules).
+BLK_NUMBER = 26_734_269
+BLK_HASH = f"0x{BLK_NUMBER:064x}"
+RATE_WAD = 1_178_627_113_708_307_255
+PROBE_RETH_WEI = DEFAULT_PROBE_SIZE_RETH_WEI  # 0.1 rETH
+OBS_BASE_FEE_WEI = 1_671_000  # 0.001671 Gwei
+
+STRESS_BASE_FEES_WEI: tuple[int, ...] = (
+    50_000_000,  # 0.05 Gwei
+    300_000_000,  # 0.30 Gwei
+    600_000_000,  # 0.60 Gwei
+    2 * GWEI,  # 2.00 Gwei
+)
+
+# Live mainnet block 26,725,708 wstETH two-hop pool states (Ekubo 0xb89fdd4f + UniV4 primary/sec).
+BLK_WSTETH_EKUBO_RAW = 37_507_896_968_367_369_079_062_658_470
+BLK_WSTETH_EKUBO_FIXED = 304_098_396_362_563_123_369_168_418_422_101_377_024
+BLK_WSTETH_EKUBO_TICK = -224_849
+BLK_WSTETH_EKUBO_LIQ = 1_280_718_491_661_846_044_347_444
+
+BLK_WSTETH_PRIM_SQRT = 82_344_928_861_601_755_522_932_526_453
+BLK_WSTETH_PRIM_TICK = 771
+BLK_WSTETH_PRIM_PROTO = 102_425  # zeroForOne = 25 pips -> swapFee = 125 pips
+BLK_WSTETH_PRIM_LIQ = 22_736_421_999_769_337_835_184
+
+BLK_WSTETH_SEC_SQRT = 82_381_538_302_586_703_777_898_095_756
+BLK_WSTETH_SEC_TICK = 780
+BLK_WSTETH_SEC_PROTO = 1_638_800  # zeroForOne = 400 pips -> swapFee = 2899 pips
+BLK_WSTETH_SEC_LIQ = 6_439_470_205_406_877_788_495
+
+# Direct ETH/rETH pools (Ekubo 0x964a1828 + UniV4 c1acf514 w/ mainnet protocol_fee + e8cd99d0).
+DIRECT_V4_C1_TICK = -1_525
+DIRECT_V4_C1_SQRT = (
+    sqrt_price_at_tick(DIRECT_V4_C1_TICK) + sqrt_price_at_tick(DIRECT_V4_C1_TICK + 1)
+) // 2
+DIRECT_V4_C1_PROTO = 4_097_000  # real mainnet packed protocolFee on c1acf514
+DIRECT_V4_C1_LIQ = 25_000_000_000_000_000_000_000
+
+DIRECT_V4_E8_TICK = -1_520
+DIRECT_V4_E8_SQRT = (
+    sqrt_price_at_tick(DIRECT_V4_E8_TICK) + sqrt_price_at_tick(DIRECT_V4_E8_TICK + 1)
+) // 2
+DIRECT_V4_E8_PROTO = 102_425
+DIRECT_V4_E8_DEEP_LIQ = 60_000_000_000_000_000_000_000
+DIRECT_V4_E8_SHALLOW_LIQ = 1_000_000_000_000  # forces active-tick multi_tick_boundary at 0.1 rETH
+
+
+def _encode_ekubo_raw_mid(tick: int) -> tuple[int, int]:
+    lo = ekubo_tick_to_fixed_sqrt_ratio_x128(tick)
+    hi = ekubo_tick_to_fixed_sqrt_ratio_x128(tick + 1)
+    mid = (lo + hi) // 2
+    bits = 1
+    shift = 2 + 32 * bits
+    raw = (bits << 94) | (mid >> shift)
+    return raw, ekubo_to_fixed_x128(raw)
+
+
+DIRECT_EKUBO_TICK = -151_500
+DIRECT_EKUBO_RAW, DIRECT_EKUBO_FIXED = _encode_ekubo_raw_mid(DIRECT_EKUBO_TICK)
+DIRECT_EKUBO_LIQ = 50_000_000_000_000_000_000_000
+
+
+@pytest.fixture(scope="module")
+def bridge() -> FastpathBridge:
+    try:
+        instance = FastpathBridge()
+    except FastpathUnavailableError as exc:
+        pytest.skip(f"liboasis_core shared library not built: {exc}")
+    if instance._eval_reth_joint_block_fn is None:
+        pytest.skip("liboasis_core is missing oasis_evaluate_reth_joint_block_json export")
+    return instance
+
+
+def _assert_no_floats(obj: object, path: str = "$") -> None:
+    if isinstance(obj, float):
+        raise AssertionError(f"float leaked at {path}: {obj!r}")
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            if isinstance(k, float):
+                raise AssertionError(f"float key leaked at {path}: {k!r}")
+            _assert_no_floats(v, f"{path}.{k}")
+    elif isinstance(obj, list | tuple):
+        for idx, item in enumerate(obj):
+            _assert_no_floats(item, f"{path}[{idx}]")
+
+
+def _assert_locked_flags(record: Mapping[str, Any]) -> None:
+    assert record["execution_eligible"] is False
+    assert record["release_permitted"] is False
+    assert record["promotion_evaluated"] is False
+    assert record["counts_toward_direct_5bps_gate"] is False
+
+
+def _build_direct_pools(
+    *,
+    e8_liq: int = DIRECT_V4_E8_DEEP_LIQ,
+    e8_usable: bool = True,
+    ekubo_usable: bool = True,
+    c1_usable: bool = True,
+) -> tuple[dict[str, Any], ...]:
+    ekubo_pool: dict[str, Any] = {
+        "pool_id": EKUBO_ETH_RETH_POOL_ID,
+        "venue": EKUBO_ETH_RETH_VENUE,
+        "protocol": "ekubo",
+        "address": EKUBO_CORE,
+        "orientation": "eth_reth",
+        "tick_spacing": DEFAULT_VENUE_TICK_SPACINGS[EKUBO_ETH_RETH_VENUE],
+        "fee_u64": EKUBO_ETH_RETH_FEE_U64,
+        "tick": DIRECT_EKUBO_TICK,
+        "liquidity": DIRECT_EKUBO_LIQ if ekubo_usable else 0,
+        "sqrt_ratio_raw": DIRECT_EKUBO_RAW,
+        "fixed_sqrt_ratio_x128": DIRECT_EKUBO_FIXED,
+        "usable": ekubo_usable,
+        "status": "ok" if ekubo_usable else "pool_unusable",
+    }
+    c1_swap_fee = calculate_univ4_swap_fee(
+        shadow.UNIV4_DIRECT_C1ACF514_LP_FEE, DIRECT_V4_C1_PROTO, zero_for_one=True
+    )
+    c1_pool: dict[str, Any] = {
+        "pool_id": UNIV4_C1ACF514_POOL_ID,
+        "venue": shadow.UNIV4_DIRECT_C1ACF514_VENUE,
+        "protocol": "univ4",
+        "address": UNIV4_STATE_VIEW,
+        "orientation": "eth_reth",
+        "tick_spacing": shadow.UNIV4_DIRECT_C1ACF514_TICK_SPACING,
+        "lp_fee_pips": shadow.UNIV4_DIRECT_C1ACF514_LP_FEE,
+        "fee_pips": shadow.UNIV4_DIRECT_C1ACF514_LP_FEE,
+        "protocol_fee": DIRECT_V4_C1_PROTO,
+        "swap_fee_pips": c1_swap_fee,
+        "tick": DIRECT_V4_C1_TICK,
+        "liquidity": DIRECT_V4_C1_LIQ if c1_usable else 0,
+        "sqrt_price_x96": DIRECT_V4_C1_SQRT,
+        "usable": c1_usable,
+        "status": "ok" if c1_usable else "pool_unusable",
+    }
+    e8_swap_fee = calculate_univ4_swap_fee(
+        shadow.UNIV4_DIRECT_E8CD99D0_LP_FEE, DIRECT_V4_E8_PROTO, zero_for_one=True
+    )
+    e8_eff_usable = e8_usable and e8_liq > 0
+    e8_pool: dict[str, Any] = {
+        "pool_id": UNIV4_E8CD99D0_POOL_ID,
+        "venue": shadow.UNIV4_DIRECT_E8CD99D0_VENUE,
+        "protocol": "univ4",
+        "address": UNIV4_STATE_VIEW,
+        "orientation": "eth_reth",
+        "tick_spacing": shadow.UNIV4_DIRECT_E8CD99D0_TICK_SPACING,
+        "lp_fee_pips": shadow.UNIV4_DIRECT_E8CD99D0_LP_FEE,
+        "fee_pips": shadow.UNIV4_DIRECT_E8CD99D0_LP_FEE,
+        "protocol_fee": DIRECT_V4_E8_PROTO,
+        "swap_fee_pips": e8_swap_fee,
+        "tick": DIRECT_V4_E8_TICK,
+        "liquidity": e8_liq if e8_eff_usable else 0,
+        "sqrt_price_x96": DIRECT_V4_E8_SQRT,
+        "usable": e8_eff_usable,
+        "status": "ok" if e8_eff_usable else ("zero_liquidity" if e8_usable else "pool_unusable"),
+    }
+    # Canonical ascending pool_id order: 0x964a1828, 0xc1acf514, 0xe8cd99d0.
+    return (ekubo_pool, c1_pool, e8_pool)
+
+
+def _build_wsteth_states(
+    *, usable: bool = True
+) -> tuple[dict[str, Any], tuple[dict[str, Any], ...]]:
+    ekubo: dict[str, Any] = {
+        "pool_id": q2.EKUBO_ETH_WSTETH_POOL_ID,
+        "venue": q2.EKUBO_ETH_WSTETH_VENUE,
+        "protocol": "ekubo",
+        "address": EKUBO_CORE,
+        "orientation": "eth_wsteth",
+        "token0": ZERO_ADDRESS,
+        "token1": WSTETH_TOKEN,
+        "pool_config": q2.EKUBO_ETH_WSTETH_POOL_CONFIG,
+        "tick_spacing": q2.EKUBO_ETH_WSTETH_TICK_SPACING,
+        "fee_u64": q2.EKUBO_ETH_WSTETH_FEE_U64,
+        "sqrt_ratio_raw": BLK_WSTETH_EKUBO_RAW,
+        "fixed_sqrt_ratio_x128": BLK_WSTETH_EKUBO_FIXED,
+        "tick": BLK_WSTETH_EKUBO_TICK,
+        "liquidity": BLK_WSTETH_EKUBO_LIQ if usable else 0,
+        "usable": usable,
+        "status": "ok" if usable else "pool_unusable",
+    }
+    prim_swap_fee = calculate_univ4_swap_fee(
+        q2.UNIV4_WSTETH_RETH_PRIMARY_LP_FEE, BLK_WSTETH_PRIM_PROTO, zero_for_one=True
+    )
+    prim: dict[str, Any] = {
+        "pool_id": q2.UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+        "venue": q2.UNIV4_WSTETH_RETH_PRIMARY_VENUE,
+        "protocol": "univ4",
+        "address": UNIV4_POOL_MANAGER,
+        "orientation": "wsteth_reth",
+        "currency0": WSTETH_TOKEN,
+        "currency1": RETH_TOKEN,
+        "token0": WSTETH_TOKEN,
+        "token1": RETH_TOKEN,
+        "hooks": ZERO_ADDRESS,
+        "lp_fee_pips": q2.UNIV4_WSTETH_RETH_PRIMARY_LP_FEE,
+        "fee_pips": q2.UNIV4_WSTETH_RETH_PRIMARY_LP_FEE,
+        "protocol_fee": BLK_WSTETH_PRIM_PROTO,
+        "swap_fee_pips": prim_swap_fee,
+        "tick_spacing": q2.UNIV4_WSTETH_RETH_PRIMARY_TICK_SPACING,
+        "sqrt_price_x96": BLK_WSTETH_PRIM_SQRT,
+        "tick": BLK_WSTETH_PRIM_TICK,
+        "liquidity": BLK_WSTETH_PRIM_LIQ if usable else 0,
+        "usable": usable,
+        "status": "ok" if usable else "pool_unusable",
+    }
+    sec_swap_fee = calculate_univ4_swap_fee(
+        q2.UNIV4_WSTETH_RETH_SECONDARY_LP_FEE, BLK_WSTETH_SEC_PROTO, zero_for_one=True
+    )
+    sec: dict[str, Any] = {
+        "pool_id": q2.UNIV4_WSTETH_RETH_SECONDARY_POOL_ID,
+        "venue": q2.UNIV4_WSTETH_RETH_SECONDARY_VENUE,
+        "protocol": "univ4",
+        "address": UNIV4_POOL_MANAGER,
+        "orientation": "wsteth_reth",
+        "currency0": WSTETH_TOKEN,
+        "currency1": RETH_TOKEN,
+        "token0": WSTETH_TOKEN,
+        "token1": RETH_TOKEN,
+        "hooks": ZERO_ADDRESS,
+        "lp_fee_pips": q2.UNIV4_WSTETH_RETH_SECONDARY_LP_FEE,
+        "fee_pips": q2.UNIV4_WSTETH_RETH_SECONDARY_LP_FEE,
+        "protocol_fee": BLK_WSTETH_SEC_PROTO,
+        "swap_fee_pips": sec_swap_fee,
+        "tick_spacing": q2.UNIV4_WSTETH_RETH_SECONDARY_TICK_SPACING,
+        "sqrt_price_x96": BLK_WSTETH_SEC_SQRT,
+        "tick": BLK_WSTETH_SEC_TICK,
+        "liquidity": BLK_WSTETH_SEC_LIQ if usable else 0,
+        "usable": usable,
+        "status": "ok" if usable else "pool_unusable",
+    }
+    # Canonical ascending pool_id order: secondary (0x5a28ed79), primary (0xf24af07c).
+    return ekubo, (sec, prim)
+
+
+def _build_joint_request(
+    *,
+    direct_pools: Sequence[Mapping[str, Any]],
+    wsteth_ekubo: Mapping[str, Any],
+    wsteth_v4: Sequence[Mapping[str, Any]],
+    sizes_wei: Sequence[int] = STANDARD_SIZES_WEI,
+    probe_size_reth_wei: int = PROBE_RETH_WEI,
+    exchange_rate_wad: int = RATE_WAD,
+    base_fee_wei: int = OBS_BASE_FEE_WEI,
+    inventory_reth_wei: int = 0,
+    inventory_refill_cost_bps: int = 5,
+    min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    max_bribe_share_bps: int = DEFAULT_MAX_BRIBE_SHARE_BPS,
+    stress_base_fees_wei: Sequence[int] = STRESS_BASE_FEES_WEI,
+    include_crossovers: bool = True,
+    pool_lifecycle_adjustments: Mapping[str, Mapping[str, Any]] | None = None,
+    collateral_epoch_id: str | None = None,
+) -> dict[str, Any]:
+    epoch = (
+        f"block:{BLK_NUMBER}:probe:{probe_size_reth_wei}"
+        if collateral_epoch_id is None
+        else collateral_epoch_id
+    )
+    req: dict[str, Any] = {
+        "block_number": BLK_NUMBER,
+        "block_hash": BLK_HASH,
+        "collateral_epoch_id": epoch,
+        "probe_size_reth_wei": probe_size_reth_wei,
+        "exchange_rate_wad": exchange_rate_wad,
+        "base_fee_wei": base_fee_wei,
+        "inventory_reth_wei": inventory_reth_wei,
+        "inventory_refill_cost_bps": inventory_refill_cost_bps,
+        "min_net_profit_wei": min_net_profit_wei,
+        "max_bribe_share_bps": max_bribe_share_bps,
+        "stress_base_fees_wei": list(stress_base_fees_wei),
+        "include_crossovers": include_crossovers,
+        "direct_pools": [shadow._rust_cl_depth_pool_input(p) for p in direct_pools],
+        "wsteth_two_hop": {
+            "ekubo_pool": shadow._rust_ekubo_pool_input(wsteth_ekubo),
+            "v4_pools": [shadow._rust_univ4_pool_input(p) for p in wsteth_v4],
+            "reth_out_sizes_wei": list(sizes_wei),
+            "max_ticks": 4,
+            "exchange_rate_wad": exchange_rate_wad,
+            "gas_used": DEFAULT_WSTETH_TWO_HOP_GAS,
+            "base_fee_wei": base_fee_wei,
+            "atomic_gas_used": DEFAULT_WSTETH_TWO_HOP_GAS,
+            "competitor_gas_used": DEFAULT_COMPETITOR_WSTETH_MEDIAN_GAS,
+        },
+    }
+    if pool_lifecycle_adjustments is not None:
+        req["pool_lifecycle_adjustments"] = {
+            k: dict(v) for k, v in pool_lifecycle_adjustments.items()
+        }
+    return req
+
+
+def _run_python_reference_pipeline(
+    *,
+    direct_pools: Sequence[Mapping[str, Any]],
+    wsteth_ekubo: Mapping[str, Any],
+    wsteth_v4: Sequence[Mapping[str, Any]],
+    sizes_wei: Sequence[int] = STANDARD_SIZES_WEI,
+    probe_size_reth_wei: int = PROBE_RETH_WEI,
+    exchange_rate_wad: int = RATE_WAD,
+    base_fee_wei: int = OBS_BASE_FEE_WEI,
+    inventory_reth_wei: int = 0,
+    inventory_refill_cost_bps: int = 5,
+    min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    max_bribe_share_bps: int = DEFAULT_MAX_BRIBE_SHARE_BPS,
+    stress_base_fees_wei: Sequence[int] = STRESS_BASE_FEES_WEI,
+    include_crossovers: bool = True,
+    pool_lifecycle_adjustments: Mapping[str, Mapping[str, Any]] | None = None,
+    collateral_epoch_id: str | None = None,
+) -> dict[str, Any]:
+    """Run the exact canonical Python reference pipeline end-to-end."""
+    epoch = (
+        f"block:{BLK_NUMBER}:probe:{probe_size_reth_wei}"
+        if collateral_epoch_id is None
+        else collateral_epoch_id
+    )
+    direct_quotes = shadow.quote_direct_pools_single_tick(direct_pools, probe_size_reth_wei)
+    plan = q2.wsteth_two_hop_ladder_plan(probe_size_reth_wei, sizes_wei, max_ticks_per_pool=4)
+    wsteth_ladder = q2.build_wsteth_two_hop_ladder(
+        wsteth_ekubo,
+        wsteth_v4,
+        plan,
+        exchange_rate_wad=exchange_rate_wad,
+        gas_used=DEFAULT_WSTETH_TWO_HOP_GAS,
+        base_fee_wei=base_fee_wei,
+    )
+    raw_candidates = shadow.build_block_route_candidates(
+        direct_quotes=direct_quotes,
+        wsteth_ladder=wsteth_ladder,
+        probe_size_reth_wei=probe_size_reth_wei,
+        inventory_reth_wei=inventory_reth_wei,
+        inventory_refill_cost_bps=inventory_refill_cost_bps,
+    )
+
+    adjusted_keys: set[str] = set()
+    if pool_lifecycle_adjustments is not None:
+        calibrated: list[RethBurnRouteCandidate] = []
+        for cand in raw_candidates:
+            key = shadow.lifecycle_pool_key_for_candidate(cand)
+            adj = pool_lifecycle_adjustments.get(key)
+            if adj is not None:
+                adjusted_keys.add(key)
+                calibrated.append(
+                    RethBurnRouteCandidate(
+                        route_id=cand.route_id,
+                        route_family=cand.route_family,
+                        path_tier=cand.path_tier,
+                        venue=cand.venue,
+                        pool_ids=cand.pool_ids,
+                        reth_burn_wei=cand.reth_burn_wei,
+                        eth_in_wei=cand.eth_in_wei,
+                        gas_used=cand.gas_used,
+                        bribe_wei=cand.bribe_wei,
+                        extra_cost_wei=cand.extra_cost_wei,
+                        opportunity_cost_wei=int(
+                            adj.get("opportunity_cost_wei", cand.opportunity_cost_wei)
+                        ),
+                        win_prob_bps=int(adj["win_prob_bps"]),
+                        revert_prob_bps=int(adj["revert_prob_bps"]),
+                        revert_gas_used=int(adj.get("revert_gas_used", cand.revert_gas_used)),
+                        requires_inventory_reth_wei=cand.requires_inventory_reth_wei,
+                    )
+                )
+            else:
+                calibrated.append(cand)
+        candidates: tuple[RethBurnRouteCandidate, ...] = tuple(calibrated)
+    else:
+        candidates = raw_candidates
+
+    decision = arbitrate_reth_burn_routes(
+        block_number=BLK_NUMBER,
+        block_hash=BLK_HASH,
+        collateral_epoch_id=epoch,
+        reth_burn_wei=probe_size_reth_wei,
+        exchange_rate_wad=exchange_rate_wad,
+        base_fee_wei=base_fee_wei,
+        candidates=candidates,
+        inventory_reth_wei=inventory_reth_wei,
+        min_net_profit_wei=min_net_profit_wei,
+        max_bribe_share_bps=max_bribe_share_bps,
+    )
+    stress_regimes = [
+        arbitrate_reth_burn_routes(
+            block_number=BLK_NUMBER,
+            block_hash=BLK_HASH,
+            collateral_epoch_id=epoch,
+            reth_burn_wei=probe_size_reth_wei,
+            exchange_rate_wad=exchange_rate_wad,
+            base_fee_wei=stress_bf,
+            candidates=candidates,
+            inventory_reth_wei=inventory_reth_wei,
+            min_net_profit_wei=min_net_profit_wei,
+            max_bribe_share_bps=max_bribe_share_bps,
+        )
+        for stress_bf in stress_base_fees_wei
+    ]
+    family_crossovers = (
+        shadow.compute_block_family_crossovers(candidates) if include_crossovers else {}
+    )
+    return {
+        "direct_quotes": direct_quotes,
+        "wsteth_ladder": wsteth_ladder,
+        "candidates": candidates,
+        "decision": decision,
+        "stress_regimes": stress_regimes,
+        "family_crossovers": family_crossovers,
+        "lifecycle_adjusted_pool_ids": sorted(adjusted_keys),
+    }
+
+
+def _assert_full_parity(py_ref: Mapping[str, Any], rust_resp: Mapping[str, Any]) -> None:
+    """Assert 0-wei + exact decision_sha256 bit-for-bit parity across all three stages."""
+    _assert_no_floats(rust_resp)
+    _assert_locked_flags(rust_resp)
+    assert rust_resp["schema"] == "oasis.rust-reth-joint-block.v1"
+
+    # Stage 1: Direct quotes 0-wei & exact status parity.
+    py_direct = py_ref["direct_quotes"]
+    rust_direct = rust_resp["direct_quotes"]
+    assert len(rust_direct) == len(py_direct)
+    for py_q, rust_q in zip(py_direct, rust_direct, strict=True):
+        _assert_locked_flags(rust_q)
+        assert rust_q["pool_id"] == str(py_q["pool_id"]).lower()
+        assert rust_q["venue"] == str(py_q["venue"])
+        assert rust_q["reth_out_wei"] == int(py_q["reth_out_wei"])
+        assert rust_q["status"] == str(py_q["status"])
+        assert rust_q["eth_in_wei"] == py_q["eth_in_wei"]
+
+    # Stage 2: Full wstETH 2-hop ladder 0-wei parity across every rung & pool.
+    py_levels = py_ref["wsteth_ladder"]["levels"]
+    rust_wsteth = rust_resp["wsteth_two_hop"]
+    _assert_locked_flags(rust_wsteth)
+    assert rust_wsteth["schema"] == "oasis.rust-wsteth-two-hop-eval.v1"
+    rust_rows = rust_wsteth["results"]
+    assert len(rust_rows) == len(py_levels)
+    for py_lvl, rust_row in zip(py_levels, rust_rows, strict=True):
+        _assert_locked_flags(rust_row)
+        assert rust_row["reth_out_wei"] == int(py_lvl["reth_out_wei"])
+        assert rust_row["status"] == py_lvl["best_status"]
+        assert rust_row["selected_v4_pool_id"] == py_lvl["best_v4_pool_id"]
+        assert rust_row["eth_in_wei"] == (
+            None if py_lvl["best_eth_in_wei"] is None else int(py_lvl["best_eth_in_wei"])
+        )
+        assert rust_row["wsteth_intermediate_wei"] == (
+            None
+            if py_lvl["best_wsteth_intermediate_wei"] is None
+            else int(py_lvl["best_wsteth_intermediate_wei"])
+        )
+        py_by_pid = {str(q["leg2_pool_id"]).lower(): q for q in py_lvl["quotes"]}
+        assert set(rust_row["pool_quotes"].keys()) == set(py_by_pid.keys())
+        for pid, py_pq in py_by_pid.items():
+            rq = rust_row["pool_quotes"][pid]
+            _assert_locked_flags(rq)
+            assert rq["status"] == py_pq["status"]
+            assert rq["failed_leg"] == py_pq["failed_leg"]
+            assert rq["eth_in_wei"] == (
+                None if py_pq["eth_in_wei"] is None else int(py_pq["eth_in_wei"])
+            )
+            assert rq["wsteth_intermediate_wei"] == (
+                None
+                if py_pq["wsteth_intermediate_wei"] is None
+                else int(py_pq["wsteth_intermediate_wei"])
+            )
+            assert rq["leg1_ticks_crossed"] == py_pq["leg1_ticks_crossed"]
+            assert rq["leg2_ticks_crossed"] == py_pq["leg2_ticks_crossed"]
+            assert rq["total_ticks_crossed"] == py_pq["total_ticks_crossed"]
+
+    # Stage 3: Candidates, primary decision, stress regimes, crossovers, and exact seals.
+    py_cands = [c.to_dict() for c in py_ref["candidates"]]
+    assert rust_resp["candidates"] == py_cands
+    assert rust_resp["lifecycle_adjusted_pool_ids"] == py_ref["lifecycle_adjusted_pool_ids"]
+
+    py_dec = py_ref["decision"]
+    rust_dec = rust_resp["decision"]
+    _assert_locked_flags(rust_dec)
+    assert verify_decision_seal(rust_dec) is True
+    assert rust_dec["decision_sha256"] == py_dec.decision_sha256
+    assert rust_dec == py_dec.to_dict()
+
+    py_stress = py_ref["stress_regimes"]
+    rust_stress = rust_resp["stress_regimes"]
+    assert len(rust_stress) == len(py_stress)
+    for py_sd, rust_sd in zip(py_stress, rust_stress, strict=True):
+        _assert_locked_flags(rust_sd)
+        assert verify_decision_seal(rust_sd) is True
+        assert rust_sd["decision_sha256"] == py_sd.decision_sha256
+        assert rust_sd == py_sd.to_dict()
+
+    assert rust_resp["family_crossovers"] == py_ref["family_crossovers"]
+
+
+def _call_raw_c_abi(bridge: FastpathBridge, raw_bytes: bytes | None) -> dict[str, Any]:
+    raw_fn = bridge._eval_reth_joint_block_fn
+    assert raw_fn is not None
+    ptr = raw_fn(raw_bytes)
+    assert ptr
+    try:
+        out_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+    finally:
+        bridge._free_fn(ptr)
+    assert out_bytes is not None
+    parsed: Any = json.loads(out_bytes.decode("utf-8"))
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+# ---------------------------------------------------------------------------
+# 1. Exhaustive 3-Stage 19-Size 0-Wei + Exact decision_sha256 Parity
+# ---------------------------------------------------------------------------
+
+
+def test_joint_block_full_19_size_three_stage_zero_wei_and_sha256_parity(
+    bridge: FastpathBridge,
+) -> None:
+    """Full 3 direct pools (with mainnet protocol_fee) + 19-size wstETH 2-hop + stress + xovers."""
+    direct_pools = _build_direct_pools()
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+
+    py_ref = _run_python_reference_pipeline(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+    )
+    req = _build_joint_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+    )
+    rust_resp = bridge.evaluate_reth_joint_block(req)
+
+    _assert_full_parity(py_ref, rust_resp)
+    assert len(rust_resp["wsteth_two_hop"]["results"]) == 19
+    assert len(rust_resp["direct_quotes"]) == 3
+    assert all(q["status"] == "quoted" for q in rust_resp["direct_quotes"])
+    assert len(rust_resp["candidates"]) == 5
+    # Verify exact canonical gas constants from reth_burn_arbiter / run_reth_joint_arbiter_shadow.
+    by_id = {c["route_id"]: c for c in rust_resp["candidates"]}
+    assert by_id[f"direct_single:{EKUBO_ETH_RETH_VENUE}"]["gas_used"] == DEFAULT_DIRECT_EKUBO_GAS
+    assert (
+        by_id[f"direct_single:{shadow.UNIV4_DIRECT_C1ACF514_VENUE}"]["gas_used"]
+        == DEFAULT_DIRECT_UNIV4_GAS
+    )
+    assert (
+        by_id[f"direct_single:{shadow.UNIV4_DIRECT_E8CD99D0_VENUE}"]["gas_used"]
+        == DEFAULT_DIRECT_UNIV4_GAS
+    )
+    assert by_id["wsteth_two_hop:0xf24af07c"]["gas_used"] == DEFAULT_WSTETH_TWO_HOP_GAS
+    assert by_id["wsteth_two_hop:0x5a28ed79"]["gas_used"] == DEFAULT_WSTETH_TWO_HOP_GAS
+    assert rust_resp["decision"]["selected_route_id"] == "wsteth_two_hop:0xf24af07c"
+    assert "direct_single__vs__wsteth_two_hop" in rust_resp["family_crossovers"]
+
+
+# ---------------------------------------------------------------------------
+# 2. Shallow 0xe8cd99d0 multi_tick_boundary & Unusable Direct Pool Parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("e8_liq", "e8_usable", "expected_status"),
+    [
+        (DIRECT_V4_E8_SHALLOW_LIQ, True, "multi_tick_boundary"),
+        (0, False, "pool_unusable"),
+        (0, True, "pool_unusable"),
+    ],
+)
+def test_joint_block_e8cd99d0_boundary_and_unusable_parity(
+    bridge: FastpathBridge,
+    e8_liq: int,
+    e8_usable: bool,
+    expected_status: str,
+) -> None:
+    """Shallow 0xe8cd99d0 crossing boundary and unusable states match Python 100% bit-for-bit."""
+    direct_pools = _build_direct_pools(e8_liq=e8_liq, e8_usable=e8_usable)
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+
+    py_ref = _run_python_reference_pipeline(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+    )
+    req = _build_joint_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+    )
+    rust_resp = bridge.evaluate_reth_joint_block(req)
+
+    _assert_full_parity(py_ref, rust_resp)
+    e8_q = next(q for q in rust_resp["direct_quotes"] if q["pool_id"] == UNIV4_E8CD99D0_POOL_ID)
+    assert e8_q["status"] == expected_status
+    assert e8_q["eth_in_wei"] is None
+    assert len(rust_resp["candidates"]) == 4
+
+
+# ---------------------------------------------------------------------------
+# 3. Light Inventory Refill Cost, High Base-Fee Winner & Shortfall Parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("inventory_wei", "refill_bps", "base_fee_wei", "expect_light"),
+    [
+        (PROBE_RETH_WEI, 5, 5 * GWEI, True),
+        (PROBE_RETH_WEI, 0, OBS_BASE_FEE_WEI, True),
+        (PROBE_RETH_WEI, 17, 2 * GWEI, True),
+        (PROBE_RETH_WEI - 1, 5, 5 * GWEI, False),
+    ],
+)
+def test_joint_block_light_inventory_and_refill_cost_parity(
+    bridge: FastpathBridge,
+    inventory_wei: int,
+    refill_bps: int,
+    base_fee_wei: int,
+    expect_light: bool,
+) -> None:
+    """Light inventory ceil-div refill cost, gas constant, crossovers & shortfall match Python."""
+    direct_pools = _build_direct_pools()
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+
+    py_ref = _run_python_reference_pipeline(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        base_fee_wei=base_fee_wei,
+        inventory_reth_wei=inventory_wei,
+        inventory_refill_cost_bps=refill_bps,
+    )
+    req = _build_joint_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        base_fee_wei=base_fee_wei,
+        inventory_reth_wei=inventory_wei,
+        inventory_refill_cost_bps=refill_bps,
+    )
+    rust_resp = bridge.evaluate_reth_joint_block(req)
+
+    _assert_full_parity(py_ref, rust_resp)
+    route_ids = [c["route_id"] for c in rust_resp["candidates"]]
+    assert ("light_inventory" in route_ids) is expect_light
+    if expect_light:
+        light = next(c for c in rust_resp["candidates"] if c["route_id"] == "light_inventory")
+        assert light["gas_used"] == DEFAULT_LIGHT_INVENTORY_GAS
+        assert set(rust_resp["family_crossovers"].keys()) == {
+            "direct_single__vs__light_inventory",
+            "direct_single__vs__wsteth_two_hop",
+            "light_inventory__vs__wsteth_two_hop",
+        }
+        if base_fee_wei >= 5 * GWEI and refill_bps == 5:
+            assert rust_resp["decision"]["selected_route_id"] == "light_inventory"
+
+
+# ---------------------------------------------------------------------------
+# 4. Empirical pool_lifecycle_adjustments Parity Against apply_lifecycle_to_candidate
+# ---------------------------------------------------------------------------
+
+
+def test_joint_block_pool_lifecycle_adjustments_matches_apply_lifecycle_to_candidate_bit_for_bit(
+    bridge: FastpathBridge,
+) -> None:
+    """Lifecycle-calibrated EV arbitration matches apply_lifecycle_to_candidate bit-for-bit."""
+    direct_pools = _build_direct_pools()
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+
+    # Build a synthetic lifecycle profile table and derive exact win/revert probs via Python's
+    # canonical `apply_lifecycle_to_candidate` to prove zero drift against the Rust kernel.
+    py_raw = _run_python_reference_pipeline(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+    )
+    survival_by_key = {
+        EKUBO_ETH_RETH_POOL_ID: 9_200,
+        UNIV4_C1ACF514_POOL_ID: 4_500,
+        UNIV4_E8CD99D0_POOL_ID: 5_000,
+        q2.UNIV4_WSTETH_RETH_PRIMARY_POOL_ID: 2_500,
+        q2.UNIV4_WSTETH_RETH_SECONDARY_POOL_ID: 2_000,
+        "light_inventory": 5_000,
+    }
+
+    py_cal_candidates: list[RethBurnRouteCandidate] = []
+    rust_adjustments: dict[str, dict[str, Any]] = {}
+    for cand in py_raw["candidates"]:
+        key = shadow.lifecycle_pool_key_for_candidate(cand)
+        lag = 1 if cand.path_tier == "fast" else 2
+        profile = {
+            "sufficient_samples": True,
+            "lag_metrics": {str(lag): {"survival_net_rate_bps": survival_by_key[key]}},
+        }
+        cal = apply_lifecycle_to_candidate(
+            cand,
+            profile,
+            expected_inclusion_lag_blocks=lag,
+            revert_share_of_miss_bps=2_500,
+            allow_uncalibrated=False,
+        )
+        # Also test explicit revert_gas_used & opportunity_cost_wei on Ekubo!
+        if key == EKUBO_ETH_RETH_POOL_ID:
+            cal = RethBurnRouteCandidate(
+                route_id=cal.route_id,
+                route_family=cal.route_family,
+                path_tier=cal.path_tier,
+                venue=cal.venue,
+                pool_ids=cal.pool_ids,
+                reth_burn_wei=cal.reth_burn_wei,
+                eth_in_wei=cal.eth_in_wei,
+                gas_used=cal.gas_used,
+                bribe_wei=cal.bribe_wei,
+                extra_cost_wei=cal.extra_cost_wei,
+                opportunity_cost_wei=12_345,
+                win_prob_bps=cal.win_prob_bps,
+                revert_prob_bps=cal.revert_prob_bps,
+                revert_gas_used=95_000,
+                requires_inventory_reth_wei=cal.requires_inventory_reth_wei,
+            )
+            rust_adjustments[key] = {
+                "win_prob_bps": cal.win_prob_bps,
+                "revert_prob_bps": cal.revert_prob_bps,
+                "revert_gas_used": 95_000,
+                "opportunity_cost_wei": 12_345,
+            }
+        else:
+            rust_adjustments[key] = {
+                "win_prob_bps": cal.win_prob_bps,
+                "revert_prob_bps": cal.revert_prob_bps,
+            }
+        py_cal_candidates.append(cal)
+
+    epoch = f"block:{BLK_NUMBER}:probe:{PROBE_RETH_WEI}:lifecycle"
+    py_cal_dec = arbitrate_reth_burn_routes(
+        block_number=BLK_NUMBER,
+        block_hash=BLK_HASH,
+        collateral_epoch_id=epoch,
+        reth_burn_wei=PROBE_RETH_WEI,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=OBS_BASE_FEE_WEI,
+        candidates=tuple(py_cal_candidates),
+        inventory_reth_wei=PROBE_RETH_WEI,
+        min_net_profit_wei=DEFAULT_MIN_NET_PROFIT_WEI,
+        max_bribe_share_bps=DEFAULT_MAX_BRIBE_SHARE_BPS,
+    )
+
+    req = _build_joint_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+        pool_lifecycle_adjustments=rust_adjustments,
+        collateral_epoch_id=epoch,
+    )
+    rust_resp = bridge.evaluate_reth_joint_block(req)
+
+    _assert_no_floats(rust_resp)
+    _assert_locked_flags(rust_resp)
+    assert verify_decision_seal(rust_resp["decision"]) is True
+    assert rust_resp["decision"]["decision_sha256"] == py_cal_dec.decision_sha256
+    assert rust_resp["decision"] == py_cal_dec.to_dict()
+    assert rust_resp["decision"]["selected_route_id"] == f"direct_single:{EKUBO_ETH_RETH_VENUE}"
+    assert rust_resp["lifecycle_adjusted_pool_ids"] == sorted(survival_by_key.keys())
+
+
+# ---------------------------------------------------------------------------
+# 5. Edge Cases: include_crossovers=False, Empty Stress, All-Unusable Block
+# ---------------------------------------------------------------------------
+
+
+def test_joint_block_edge_cases_no_crossovers_empty_stress_and_zero_candidates(
+    bridge: FastpathBridge,
+) -> None:
+    """include_crossovers=False, empty stress, and all-unusable 0-candidate block match 100%."""
+    direct_pools = _build_direct_pools()
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+
+    py_no_x = _run_python_reference_pipeline(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        stress_base_fees_wei=(),
+        include_crossovers=False,
+    )
+    req_no_x = _build_joint_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        stress_base_fees_wei=(),
+        include_crossovers=False,
+    )
+    rust_no_x = bridge.evaluate_reth_joint_block(req_no_x)
+    _assert_full_parity(py_no_x, rust_no_x)
+    assert rust_no_x["family_crossovers"] == {}
+    assert rust_no_x["stress_regimes"] == []
+
+    # All direct + 2-hop pools unusable -> 0 candidates, light_inventory omitted even w/ inventory!
+    dead_direct = _build_direct_pools(ekubo_usable=False, c1_usable=False, e8_usable=False)
+    dead_ekubo, dead_v4 = _build_wsteth_states(usable=False)
+    py_dead = _run_python_reference_pipeline(
+        direct_pools=dead_direct,
+        wsteth_ekubo=dead_ekubo,
+        wsteth_v4=dead_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+    )
+    req_dead = _build_joint_request(
+        direct_pools=dead_direct,
+        wsteth_ekubo=dead_ekubo,
+        wsteth_v4=dead_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+    )
+    rust_dead = bridge.evaluate_reth_joint_block(req_dead)
+    _assert_full_parity(py_dead, rust_dead)
+    assert rust_dead["candidates"] == []
+    assert rust_dead["decision"]["has_eligible_route"] is False
+    assert rust_dead["decision"]["selected"] is None
+    assert rust_dead["family_crossovers"] == {}
+
+
+# ---------------------------------------------------------------------------
+# 6. Compact vs Verbose Equivalence & Hostile Fail-Closed Suite
+# ---------------------------------------------------------------------------
+
+
+def test_joint_block_compact_vs_verbose_equivalence_and_hostile_fail_closed(
+    bridge: FastpathBridge,
+) -> None:
+    """Compact & verbose wires decode identically; hostile inputs & tampered seals fail closed."""
+    direct_pools = _build_direct_pools()
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+    valid_req = _build_joint_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+    )
+
+    # 6a. Exact equivalence between verbose wire and compact wire.
+    san = _sanitize_reth_joint_block_value(valid_req, "request")
+    assert isinstance(san, dict)
+    raw_verbose = _call_raw_c_abi(bridge, pydantic_core.to_json(san))
+    assert raw_verbose["ok"] is True
+    assert raw_verbose["result"]["schema"] == "oasis.rust-reth-joint-block.v1"
+
+    raw_compact = _call_raw_c_abi(bridge, pydantic_core.to_json({**san, "compact_wire": True}))
+    assert raw_compact["ok"] is True
+    assert raw_compact["result"]["schema"] == "oasis.rust-reth-joint-block.compact.v1"
+
+    dec_verbose = _decode_reth_joint_block_result(raw_verbose["result"])
+    dec_compact = _decode_reth_joint_block_compact(raw_compact["result"])
+    assert dec_compact == dec_verbose
+    assert bridge.evaluate_reth_joint_block(valid_req) == dec_verbose
+
+    # 6b. Python sanitizer rejections (floats, disallowed bools, Decimal, non-mapping).
+    with pytest.raises(TypeError):
+        bridge.evaluate_reth_joint_block(["not", "a", "mapping"])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="float"):
+        bridge.evaluate_reth_joint_block({**valid_req, "probe_size_reth_wei": 1.5})
+    with pytest.raises(TypeError, match="float"):
+        bridge.evaluate_reth_joint_block({**valid_req, "base_fee_wei": 0.5})
+    with pytest.raises(TypeError, match="bool"):
+        bridge.evaluate_reth_joint_block({**valid_req, "probe_size_reth_wei": True})
+    with pytest.raises(TypeError, match="bool"):
+        bridge.evaluate_reth_joint_block({**valid_req, "inventory_refill_cost_bps": False})
+    with pytest.raises(TypeError):
+        bridge.evaluate_reth_joint_block({**valid_req, "exchange_rate_wad": Decimal(RATE_WAD)})
+
+    # 6c. Caller-supplied internal compact_wire flag rejected fail-closed at root and nested.
+    with pytest.raises(FastpathCallError, match="compact_wire"):
+        bridge.evaluate_reth_joint_block({**valid_req, "compact_wire": True})
+    bad_nested_cw = copy.deepcopy(valid_req)
+    bad_nested_cw["wsteth_two_hop"]["compact_wire"] = True
+    with pytest.raises(FastpathCallError, match="compact_wire"):
+        bridge.evaluate_reth_joint_block(bad_nested_cw)
+
+    # 6d. Interior NUL byte rejected before C-ABI call.
+    with pytest.raises(FastpathCallError, match="NUL"):
+        bridge.evaluate_reth_joint_block({**valid_req, "collateral_epoch_id": "epoch\x00evil"})
+
+    # 6e. Unknown fields, missing fields, invalid lifecycle & mismatched exchange rate rejected.
+    with pytest.raises(FastpathCallError, match="unknown field"):
+        bridge.evaluate_reth_joint_block({**valid_req, "rogue_key": 1})
+
+    missing_field = dict(valid_req)
+    missing_field.pop("base_fee_wei")
+    with pytest.raises(FastpathCallError, match="base_fee_wei"):
+        bridge.evaluate_reth_joint_block(missing_field)
+
+    bad_rate = copy.deepcopy(valid_req)
+    bad_rate["wsteth_two_hop"]["exchange_rate_wad"] = RATE_WAD + 1
+    with pytest.raises(FastpathCallError, match="exchange_rate_wad"):
+        bridge.evaluate_reth_joint_block(bad_rate)
+
+    bad_probe = copy.deepcopy(valid_req)
+    bad_probe["wsteth_two_hop"]["reth_out_sizes_wei"] = [10_000_000_000_000_000]
+    with pytest.raises(FastpathCallError, match="probe_size_reth_wei"):
+        bridge.evaluate_reth_joint_block(bad_probe)
+
+    with pytest.raises(FastpathCallError, match="10000"):
+        bridge.evaluate_reth_joint_block(
+            {
+                **valid_req,
+                "pool_lifecycle_adjustments": {
+                    EKUBO_ETH_RETH_POOL_ID: {"win_prob_bps": 6_000, "revert_prob_bps": 4_001}
+                },
+            }
+        )
+
+    with pytest.raises(FastpathCallError, match="lowercase"):
+        bridge.evaluate_reth_joint_block(
+            {
+                **valid_req,
+                "pool_lifecycle_adjustments": {
+                    EKUBO_ETH_RETH_POOL_ID.upper(): {
+                        "win_prob_bps": 5_000,
+                        "revert_prob_bps": 1_000,
+                    }
+                },
+            }
+        )
+
+    # 6f. Raw C-ABI null pointer, empty string, and malformed JSON fail closed.
+    assert _call_raw_c_abi(bridge, None)["ok"] is False
+    assert _call_raw_c_abi(bridge, b"")["ok"] is False
+    assert _call_raw_c_abi(bridge, b"{not-json")["ok"] is False
+
+    # 6g. Tampered authority flags, schemas, unknown keys, and bad seals rejected in BOTH decoders!
+    for flag in (
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    ):
+        with pytest.raises(FastpathCallError, match=flag):
+            _decode_reth_joint_block_compact({**raw_compact["result"], flag: True})
+        with pytest.raises(FastpathCallError, match=flag):
+            _decode_reth_joint_block_result({**raw_verbose["result"], flag: True})
+
+    with pytest.raises(FastpathCallError, match="schema"):
+        _decode_reth_joint_block_compact({**raw_compact["result"], "schema": "tampered.v1"})
+    with pytest.raises(FastpathCallError, match="schema"):
+        _decode_reth_joint_block_result({**raw_verbose["result"], "schema": "tampered.v1"})
+    with pytest.raises(FastpathCallError, match="key mismatch"):
+        _decode_reth_joint_block_compact({**raw_compact["result"], "rogue": 1})
+    with pytest.raises(FastpathCallError, match="key mismatch"):
+        _decode_reth_joint_block_result({**raw_verbose["result"], "rogue": 1})
+
+    # Tampered primary decision_sha256 (wrong digest AND non-hex) fails closed!
+    bad_compact_sha = copy.deepcopy(raw_compact["result"])
+    bad_compact_sha["arbiter"]["decision"][4] = "0" * 64
+    with pytest.raises(FastpathCallError, match="decision_sha256 verification failed"):
+        _decode_reth_joint_block_compact(bad_compact_sha)
+
+    bad_compact_hex = copy.deepcopy(raw_compact["result"])
+    bad_compact_hex["arbiter"]["decision"][4] = "not-a-sha256"
+    with pytest.raises(FastpathCallError, match="invalid decision_sha256"):
+        _decode_reth_joint_block_compact(bad_compact_hex)
+
+    bad_verbose_sha = copy.deepcopy(raw_verbose["result"])
+    bad_verbose_sha["decision"]["decision_sha256"] = "f" * 64
+    with pytest.raises(FastpathCallError, match="decision_sha256 verification failed"):
+        _decode_reth_joint_block_result(bad_verbose_sha)
+
+    # Tampered stress_regimes[0] decision_sha256 fails closed!
+    bad_stress_sha = copy.deepcopy(raw_compact["result"])
+    bad_stress_sha["arbiter"]["stress_decisions"][0][4] = "a" * 64
+    with pytest.raises(FastpathCallError, match="stress_regimes\\[0\\] decision_sha256"):
+        _decode_reth_joint_block_compact(bad_stress_sha)
+
+    # Mutated EV payload with original decision_sha256 fails closed!
+    bad_ev_tamper = copy.deepcopy(raw_compact["result"])
+    orig_ev = int(bad_ev_tamper["arbiter"]["decision"][1][0][11])
+    bad_ev_tamper["arbiter"]["decision"][1][0][11] = str(orig_ev + 1)
+    with pytest.raises(FastpathCallError, match="decision_sha256 verification failed"):
+        _decode_reth_joint_block_compact(bad_ev_tamper)
+
+    # 6h. Missing C-ABI export fails closed cleanly.
+    saved = bridge._eval_reth_joint_block_fn
+    try:
+        bridge._eval_reth_joint_block_fn = None
+        with pytest.raises(FastpathCallError, match="oasis_evaluate_reth_joint_block_json"):
+            bridge.evaluate_reth_joint_block(valid_req)
+    finally:
+        bridge._eval_reth_joint_block_fn = saved
+
+
+# ---------------------------------------------------------------------------
+# 7. Release Latency Benchmark (Single-FFI vs Full Python Reference Pipeline)
+# ---------------------------------------------------------------------------
+
+
+def test_reth_joint_block_single_ffi_release_latency(bridge: FastpathBridge) -> None:
+    """Measure full 3-direct + 19-size wstETH + arbiter + 4-stress + xovers single-FFI latency."""
+    if "release" not in bridge.lib_path.parts:
+        pytest.skip(f"release binary required for latency assertion; loaded {bridge.lib_path}")
+
+    direct_pools = _build_direct_pools()
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+    req = _build_joint_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        inventory_reth_wei=PROBE_RETH_WEI,
+    )
+
+    # Warmup 20 calls.
+    for _ in range(20):
+        resp = bridge.evaluate_reth_joint_block(req)
+        assert resp["execution_eligible"] is False
+        assert len(resp["wsteth_two_hop"]["results"]) == 19
+        assert len(resp["stress_regimes"]) == 4
+
+    # Measure 200 end-to-end single-FFI calls via FastpathBridge.evaluate_reth_joint_block.
+    total_ns: list[int] = []
+    for _ in range(200):
+        t0 = time.perf_counter_ns()
+        resp = bridge.evaluate_reth_joint_block(req)
+        total_ns.append(time.perf_counter_ns() - t0)
+        assert resp["release_permitted"] is False
+
+    # Measure phase breakdown (py_enc, ffi, py_dec).
+    raw_fn = bridge._eval_reth_joint_block_fn
+    assert raw_fn is not None
+    enc_ns: list[int] = []
+    ffi_ns: list[int] = []
+    dec_ns: list[int] = []
+    for _ in range(200):
+        t0 = time.perf_counter_ns()
+        sanitized = _sanitize_reth_joint_block_value(req, "request")
+        assert isinstance(sanitized, dict)
+        encoded = pydantic_core.to_json({**sanitized, "compact_wire": True})
+        t1 = time.perf_counter_ns()
+        ptr = raw_fn(encoded)
+        assert ptr
+        try:
+            raw_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+        finally:
+            bridge._free_fn(ptr)
+        assert raw_bytes is not None
+        t2 = time.perf_counter_ns()
+        parsed: Any = pydantic_core.from_json(raw_bytes, allow_inf_nan=False, cache_strings="all")
+        decoded = _decode_reth_joint_block_compact(parsed["result"])
+        t3 = time.perf_counter_ns()
+        assert decoded["release_permitted"] is False
+        enc_ns.append(t1 - t0)
+        ffi_ns.append(t2 - t1)
+        dec_ns.append(t3 - t2)
+
+    # Measure full Python reference pipeline (30 runs after 3 warmups).
+    for _ in range(3):
+        _run_python_reference_pipeline(
+            direct_pools=direct_pools,
+            wsteth_ekubo=wsteth_ekubo,
+            wsteth_v4=wsteth_v4,
+            inventory_reth_wei=PROBE_RETH_WEI,
+        )
+    py_ns: list[int] = []
+    for _ in range(30):
+        t0 = time.perf_counter_ns()
+        py_out = _run_python_reference_pipeline(
+            direct_pools=direct_pools,
+            wsteth_ekubo=wsteth_ekubo,
+            wsteth_v4=wsteth_v4,
+            inventory_reth_wei=PROBE_RETH_WEI,
+        )
+        py_ns.append(time.perf_counter_ns() - t0)
+        assert py_out["decision"].execution_eligible is False
+
+    total_ns.sort()
+    p50_ms = statistics.median(total_ns) / 1_000_000.0
+    p95_ms = total_ns[189] / 1_000_000.0
+    py_enc_ms = statistics.median(enc_ns) / 1_000_000.0
+    ffi_ms = statistics.median(ffi_ns) / 1_000_000.0
+    py_dec_ms = statistics.median(dec_ns) / 1_000_000.0
+    py_p50_ms = statistics.median(py_ns) / 1_000_000.0
+    speedup = py_p50_ms / p50_ms if p50_ms > 0 else 0.0
+
+    print(
+        f"reth_joint_block_single_ffi_release_latency: "
+        f"py_enc_ms={py_enc_ms:.4f}ms ffi_ms={ffi_ms:.4f}ms py_dec_ms={py_dec_ms:.4f}ms "
+        f"total_p50_ms={p50_ms:.4f}ms total_p95_ms={p95_ms:.4f}ms "
+        f"py_p50_ms={py_p50_ms:.4f}ms speedup_vs_python={speedup:.2f}x"
+    )
+    assert p50_ms < 2.0, f"expected release p50 < 2.0ms, got p50={p50_ms:.4f}ms p95={p95_ms:.4f}ms"
