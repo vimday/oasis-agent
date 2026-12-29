@@ -168,6 +168,140 @@ _CL_BITMAP_ORIENTATIONS: Final[frozenset[str]] = frozenset({"eth_reth", "reth_we
 _RETH_BLOCK_SCHEMA: Final[str] = "oasis.rust-reth-block-eval.v1"
 _RETH_BLOCK_BOOL_KEYS: Final[frozenset[str]] = frozenset({"usable", "use_lower_bound"})
 _RETH_BLOCK_BRIBE_SOURCES: Final[frozenset[str]] = frozenset({"static_share", "empirical_traces"})
+_WSTETH_TWO_HOP_SCHEMA: Final[str] = "oasis.rust-wsteth-two-hop-eval.v1"
+_WSTETH_TWO_HOP_BOOL_KEYS: Final[frozenset[str]] = frozenset({"usable", "initialized"})
+_WSTETH_TWO_HOP_ETH_UNIT: Final[str] = "ETH_wei"
+_WSTETH_TWO_HOP_WSTETH_UNIT: Final[str] = "wstETH_wei"
+_WSTETH_TWO_HOP_RETH_UNIT: Final[str] = "rETH_wei"
+_WSTETH_TWO_HOP_ISOLATION_KEYS: Final[tuple[str, ...]] = (
+    "counts_toward_direct_5bps_gate",
+    "execution_eligible",
+    "release_permitted",
+    "promotion_evaluated",
+)
+_WSTETH_TWO_HOP_FAILED_LEGS: Final[frozenset[str]] = frozenset({"leg1", "leg2"})
+_WSTETH_TWO_HOP_LEG1_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "pool_id",
+        "venue",
+        "protocol",
+        "input_unit",
+        "output_unit",
+        "wsteth_out_wei",
+        "eth_in_wei",
+        "fee_u64",
+        "ticks_crossed",
+        "segments_used",
+        "final_tick",
+        "final_sqrt_price",
+        "status",
+        *_WSTETH_TWO_HOP_ISOLATION_KEYS,
+    }
+)
+_WSTETH_TWO_HOP_LEG2_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "pool_id",
+        "venue",
+        "protocol",
+        "input_unit",
+        "output_unit",
+        "reth_out_wei",
+        "wsteth_in_wei",
+        "swap_fee_pips",
+        "ticks_crossed",
+        "segments_used",
+        "final_tick",
+        "final_sqrt_price",
+        "status",
+        *_WSTETH_TWO_HOP_ISOLATION_KEYS,
+    }
+)
+_WSTETH_TWO_HOP_POOL_QUOTE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "eth_in_unit",
+        "wsteth_intermediate_unit",
+        "reth_out_unit",
+        "leg1_pool_id",
+        "leg1_venue",
+        "leg2_pool_id",
+        "leg2_venue",
+        "reth_out_wei",
+        "wsteth_intermediate_wei",
+        "eth_in_wei",
+        "effective_eth_per_reth_wad",
+        "leg1_ticks_crossed",
+        "leg2_ticks_crossed",
+        "total_ticks_crossed",
+        "leg1",
+        "leg2",
+        "exchange_rate_wad",
+        "eth_redeemed_wei",
+        "gross_spread_wei",
+        "gross_spread_bps",
+        "gas_used",
+        "base_fee_wei",
+        "gas_cost_wei",
+        "net_before_bribe_wei",
+        "gas_share_of_gross_bps",
+        "status",
+        "failed_leg",
+        *_WSTETH_TWO_HOP_ISOLATION_KEYS,
+    }
+)
+_WSTETH_TWO_HOP_BREAKEVEN_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "eth_in_unit",
+        "reth_out_unit",
+        "reth_out_wei",
+        "eth_in_wei",
+        "gross_spread_wei",
+        "base_fee_wei",
+        "atomic_gas_used",
+        "competitor_gas_used",
+        "atomic_gas_cost_wei",
+        "competitor_gas_cost_wei",
+        "gas_savings_wei",
+        "atomic_net_before_bribe_wei",
+        "competitor_net_before_bribe_wei",
+        "atomic_breakeven_spread_bps",
+        "competitor_breakeven_spread_bps",
+        "atomic_profitable",
+        "competitor_profitable",
+        *_WSTETH_TWO_HOP_ISOLATION_KEYS,
+    }
+)
+_WSTETH_TWO_HOP_SELECTION_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "eth_in_unit",
+        "wsteth_intermediate_unit",
+        "reth_out_unit",
+        "reth_out_wei",
+        "selected_v4_pool_id",
+        "selected_v4_venue",
+        "eth_in_wei",
+        "wsteth_intermediate_wei",
+        "selected_quote",
+        "pool_quotes",
+        "gas_breakeven",
+        "quoted_pool_count",
+        "evaluated_pool_count",
+        "status",
+        *_WSTETH_TWO_HOP_ISOLATION_KEYS,
+    }
+)
+_WSTETH_TWO_HOP_RESPONSE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "eth_in_unit",
+        "wsteth_intermediate_unit",
+        "reth_out_unit",
+        "leg1_pool_id",
+        "leg2_pool_ids",
+        "max_ticks",
+        "results",
+        *_WSTETH_TWO_HOP_ISOLATION_KEYS,
+    }
+)
 _EMPTY_BOOL_KEYS: Final[frozenset[str]] = frozenset()
 _COMPACT_JSON_ENCODER: Final[json.JSONEncoder] = json.JSONEncoder(
     separators=(",", ":"), allow_nan=False
@@ -904,6 +1038,467 @@ def _decode_reth_block_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sanitize_wsteth_two_hop_value(
+    value: object, path: str, *, key_name: str | None = None
+) -> object:
+    """Validate strict non-float wstETH 2-hop inputs and stringify large ints."""
+    return _sanitize_strict(value, path, _WSTETH_TWO_HOP_BOOL_KEYS, key_name=key_name)
+
+
+def _parse_canonical_dec_str(value: object, name: str, *, non_negative: bool = False) -> int:
+    if type(value) is not str:
+        raise FastpathCallError(f"expected integer string for {name}, got {type(value).__name__}")
+    if not value:
+        raise FastpathCallError(f"empty integer string for {name}")
+    first = value[0]
+    if first == "-":
+        digits = value[1:]
+        if non_negative or not digits or digits == "0" or (len(digits) > 1 and digits[0] == "0"):
+            raise FastpathCallError(f"invalid integer string for {name}: {value!r}")
+        if not digits.isascii() or not digits.isdigit():
+            raise FastpathCallError(f"invalid integer string for {name}: {value!r}")
+        return int(value, 10)
+    if (len(value) > 1 and first == "0") or not value.isascii() or not value.isdigit():
+        raise FastpathCallError(f"invalid integer string for {name}: {value!r}")
+    return int(value, 10)
+
+
+def _require_wsteth_exact_keys(
+    raw: Mapping[str, Any], expected: frozenset[str], prefix: str
+) -> None:
+    if len(raw) != len(expected) or not expected.issuperset(raw):
+        keys = frozenset(raw.keys())
+        extra = sorted(keys - expected)
+        missing = sorted(expected - keys)
+        raise FastpathCallError(
+            f"wsteth_two_hop FFI response {prefix} key mismatch: "
+            f"missing={missing!r} extra={extra!r}"
+        )
+
+
+def _require_wsteth_isolation_flags(raw: Mapping[str, Any], prefix: str) -> None:
+    if (
+        raw.get("counts_toward_direct_5bps_gate") is False
+        and raw.get("execution_eligible") is False
+        and raw.get("release_permitted") is False
+        and raw.get("promotion_evaluated") is False
+    ):
+        return
+    for flag in _WSTETH_TWO_HOP_ISOLATION_KEYS:
+        if raw.get(flag) is not False:
+            raise FastpathCallError(
+                f"wsteth_two_hop FFI response {prefix} violated fail-closed {flag}"
+            )
+
+
+def _require_wsteth_nonempty_str(raw: Mapping[str, Any], key: str, prefix: str) -> str:
+    val = raw.get(key)
+    if type(val) is not str or not val:
+        raise FastpathCallError(
+            f"wsteth_two_hop FFI response {prefix}.{key} must be a non-empty string"
+        )
+    return val
+
+
+def _require_wsteth_unit(raw: Mapping[str, Any], key: str, expected: str, prefix: str) -> str:
+    val = raw.get(key)
+    if val != expected:
+        raise FastpathCallError(
+            f"wsteth_two_hop FFI response {prefix}.{key} must be {expected!r}, got {val!r}"
+        )
+    return expected
+
+
+def _require_wsteth_int(
+    raw: Mapping[str, Any],
+    key: str,
+    prefix: str,
+    *,
+    non_negative: bool = False,
+) -> int:
+    val = raw.get(key)
+    if type(val) is not int:
+        raise FastpathCallError(f"wsteth_two_hop FFI response {prefix}.{key} must be a strict int")
+    if non_negative and val < 0:
+        raise FastpathCallError(f"wsteth_two_hop FFI response {prefix}.{key} must be non-negative")
+    return val
+
+
+def _decode_wsteth_leg1(raw: object, prefix: str) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"wsteth_two_hop FFI response {prefix} must be a JSON object")
+    _require_wsteth_exact_keys(raw, _WSTETH_TWO_HOP_LEG1_KEYS, prefix)
+    _require_wsteth_isolation_flags(raw, prefix)
+    if raw.get("protocol") != "ekubo":
+        raise FastpathCallError(f"wsteth_two_hop FFI response {prefix}.protocol must be 'ekubo'")
+    raw_eth_in = raw.get("eth_in_wei")
+    raw_final_tick = raw.get("final_tick")
+    raw_final_sqrt = raw.get("final_sqrt_price")
+    return {
+        "pool_id": _require_wsteth_nonempty_str(raw, "pool_id", prefix),
+        "venue": _require_wsteth_nonempty_str(raw, "venue", prefix),
+        "protocol": "ekubo",
+        "input_unit": _require_wsteth_unit(raw, "input_unit", _WSTETH_TWO_HOP_ETH_UNIT, prefix),
+        "output_unit": _require_wsteth_unit(
+            raw, "output_unit", _WSTETH_TWO_HOP_WSTETH_UNIT, prefix
+        ),
+        "wsteth_out_wei": _parse_canonical_dec_str(
+            raw.get("wsteth_out_wei"), f"{prefix}.wsteth_out_wei", non_negative=True
+        ),
+        "eth_in_wei": (
+            None
+            if raw_eth_in is None
+            else _parse_canonical_dec_str(raw_eth_in, f"{prefix}.eth_in_wei", non_negative=True)
+        ),
+        "fee_u64": _require_wsteth_int(raw, "fee_u64", prefix, non_negative=True),
+        "ticks_crossed": _require_wsteth_int(raw, "ticks_crossed", prefix, non_negative=True),
+        "segments_used": _require_wsteth_int(raw, "segments_used", prefix, non_negative=True),
+        "final_tick": (
+            None if raw_final_tick is None else _require_wsteth_int(raw, "final_tick", prefix)
+        ),
+        "final_sqrt_price": (
+            None
+            if raw_final_sqrt is None
+            else _parse_canonical_dec_str(
+                raw_final_sqrt, f"{prefix}.final_sqrt_price", non_negative=True
+            )
+        ),
+        "status": _require_wsteth_nonempty_str(raw, "status", prefix),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _decode_wsteth_leg2(raw: object, prefix: str) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"wsteth_two_hop FFI response {prefix} must be a JSON object")
+    _require_wsteth_exact_keys(raw, _WSTETH_TWO_HOP_LEG2_KEYS, prefix)
+    _require_wsteth_isolation_flags(raw, prefix)
+    if raw.get("protocol") != "univ4":
+        raise FastpathCallError(f"wsteth_two_hop FFI response {prefix}.protocol must be 'univ4'")
+    raw_wsteth_in = raw.get("wsteth_in_wei")
+    raw_swap_fee = raw.get("swap_fee_pips")
+    raw_final_tick = raw.get("final_tick")
+    raw_final_sqrt = raw.get("final_sqrt_price")
+    return {
+        "pool_id": _require_wsteth_nonempty_str(raw, "pool_id", prefix),
+        "venue": _require_wsteth_nonempty_str(raw, "venue", prefix),
+        "protocol": "univ4",
+        "input_unit": _require_wsteth_unit(raw, "input_unit", _WSTETH_TWO_HOP_WSTETH_UNIT, prefix),
+        "output_unit": _require_wsteth_unit(raw, "output_unit", _WSTETH_TWO_HOP_RETH_UNIT, prefix),
+        "reth_out_wei": _parse_canonical_dec_str(
+            raw.get("reth_out_wei"), f"{prefix}.reth_out_wei", non_negative=True
+        ),
+        "wsteth_in_wei": (
+            None
+            if raw_wsteth_in is None
+            else _parse_canonical_dec_str(
+                raw_wsteth_in, f"{prefix}.wsteth_in_wei", non_negative=True
+            )
+        ),
+        "swap_fee_pips": (
+            None
+            if raw_swap_fee is None
+            else _require_wsteth_int(raw, "swap_fee_pips", prefix, non_negative=True)
+        ),
+        "ticks_crossed": _require_wsteth_int(raw, "ticks_crossed", prefix, non_negative=True),
+        "segments_used": _require_wsteth_int(raw, "segments_used", prefix, non_negative=True),
+        "final_tick": (
+            None if raw_final_tick is None else _require_wsteth_int(raw, "final_tick", prefix)
+        ),
+        "final_sqrt_price": (
+            None
+            if raw_final_sqrt is None
+            else _parse_canonical_dec_str(
+                raw_final_sqrt, f"{prefix}.final_sqrt_price", non_negative=True
+            )
+        ),
+        "status": _require_wsteth_nonempty_str(raw, "status", prefix),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _decode_wsteth_pool_quote(raw: object, prefix: str) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"wsteth_two_hop FFI response {prefix} must be a JSON object")
+    _require_wsteth_exact_keys(raw, _WSTETH_TWO_HOP_POOL_QUOTE_KEYS, prefix)
+    _require_wsteth_isolation_flags(raw, prefix)
+
+    raw_leg1 = raw.get("leg1")
+    raw_leg2 = raw.get("leg2")
+    raw_failed_leg = raw.get("failed_leg")
+    if raw_failed_leg is not None and (
+        type(raw_failed_leg) is not str or raw_failed_leg not in _WSTETH_TWO_HOP_FAILED_LEGS
+    ):
+        raise FastpathCallError(
+            f"wsteth_two_hop FFI response {prefix}.failed_leg must be 'leg1', 'leg2', or null"
+        )
+
+    def _opt_uint(key: str) -> int | None:
+        val = raw.get(key)
+        return (
+            None
+            if val is None
+            else _parse_canonical_dec_str(val, f"{prefix}.{key}", non_negative=True)
+        )
+
+    def _opt_signed(key: str) -> int | None:
+        val = raw.get(key)
+        return None if val is None else _parse_canonical_dec_str(val, f"{prefix}.{key}")
+
+    raw_gross_bps = raw.get("gross_spread_bps")
+    raw_gas_used = raw.get("gas_used")
+    raw_gas_share = raw.get("gas_share_of_gross_bps")
+
+    return {
+        "eth_in_unit": _require_wsteth_unit(raw, "eth_in_unit", _WSTETH_TWO_HOP_ETH_UNIT, prefix),
+        "wsteth_intermediate_unit": _require_wsteth_unit(
+            raw, "wsteth_intermediate_unit", _WSTETH_TWO_HOP_WSTETH_UNIT, prefix
+        ),
+        "reth_out_unit": _require_wsteth_unit(
+            raw, "reth_out_unit", _WSTETH_TWO_HOP_RETH_UNIT, prefix
+        ),
+        "leg1_pool_id": _require_wsteth_nonempty_str(raw, "leg1_pool_id", prefix),
+        "leg1_venue": _require_wsteth_nonempty_str(raw, "leg1_venue", prefix),
+        "leg2_pool_id": _require_wsteth_nonempty_str(raw, "leg2_pool_id", prefix),
+        "leg2_venue": _require_wsteth_nonempty_str(raw, "leg2_venue", prefix),
+        "reth_out_wei": _parse_canonical_dec_str(
+            raw.get("reth_out_wei"), f"{prefix}.reth_out_wei", non_negative=True
+        ),
+        "wsteth_intermediate_wei": _opt_uint("wsteth_intermediate_wei"),
+        "eth_in_wei": _opt_uint("eth_in_wei"),
+        "effective_eth_per_reth_wad": _opt_uint("effective_eth_per_reth_wad"),
+        "leg1_ticks_crossed": _require_wsteth_int(
+            raw, "leg1_ticks_crossed", prefix, non_negative=True
+        ),
+        "leg2_ticks_crossed": _require_wsteth_int(
+            raw, "leg2_ticks_crossed", prefix, non_negative=True
+        ),
+        "total_ticks_crossed": _require_wsteth_int(
+            raw, "total_ticks_crossed", prefix, non_negative=True
+        ),
+        "leg1": None if raw_leg1 is None else _decode_wsteth_leg1(raw_leg1, f"{prefix}.leg1"),
+        "leg2": None if raw_leg2 is None else _decode_wsteth_leg2(raw_leg2, f"{prefix}.leg2"),
+        "exchange_rate_wad": _opt_uint("exchange_rate_wad"),
+        "eth_redeemed_wei": _opt_uint("eth_redeemed_wei"),
+        "gross_spread_wei": _opt_signed("gross_spread_wei"),
+        "gross_spread_bps": (
+            None if raw_gross_bps is None else _require_wsteth_int(raw, "gross_spread_bps", prefix)
+        ),
+        "gas_used": (
+            None
+            if raw_gas_used is None
+            else _require_wsteth_int(raw, "gas_used", prefix, non_negative=True)
+        ),
+        "base_fee_wei": _opt_uint("base_fee_wei"),
+        "gas_cost_wei": _opt_uint("gas_cost_wei"),
+        "net_before_bribe_wei": _opt_signed("net_before_bribe_wei"),
+        "gas_share_of_gross_bps": (
+            None
+            if raw_gas_share is None
+            else _require_wsteth_int(raw, "gas_share_of_gross_bps", prefix, non_negative=True)
+        ),
+        "status": _require_wsteth_nonempty_str(raw, "status", prefix),
+        "failed_leg": raw_failed_leg,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _decode_wsteth_gas_breakeven(raw: object, prefix: str) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"wsteth_two_hop FFI response {prefix} must be a JSON object")
+    _require_wsteth_exact_keys(raw, _WSTETH_TWO_HOP_BREAKEVEN_KEYS, prefix)
+    _require_wsteth_isolation_flags(raw, prefix)
+    return {
+        "eth_in_unit": _require_wsteth_unit(raw, "eth_in_unit", _WSTETH_TWO_HOP_ETH_UNIT, prefix),
+        "reth_out_unit": _require_wsteth_unit(
+            raw, "reth_out_unit", _WSTETH_TWO_HOP_RETH_UNIT, prefix
+        ),
+        "reth_out_wei": _parse_canonical_dec_str(
+            raw.get("reth_out_wei"), f"{prefix}.reth_out_wei", non_negative=True
+        ),
+        "eth_in_wei": _parse_canonical_dec_str(
+            raw.get("eth_in_wei"), f"{prefix}.eth_in_wei", non_negative=True
+        ),
+        "gross_spread_wei": _parse_canonical_dec_str(
+            raw.get("gross_spread_wei"), f"{prefix}.gross_spread_wei"
+        ),
+        "base_fee_wei": _parse_canonical_dec_str(
+            raw.get("base_fee_wei"), f"{prefix}.base_fee_wei", non_negative=True
+        ),
+        "atomic_gas_used": _require_wsteth_int(raw, "atomic_gas_used", prefix, non_negative=True),
+        "competitor_gas_used": _require_wsteth_int(
+            raw, "competitor_gas_used", prefix, non_negative=True
+        ),
+        "atomic_gas_cost_wei": _parse_canonical_dec_str(
+            raw.get("atomic_gas_cost_wei"), f"{prefix}.atomic_gas_cost_wei", non_negative=True
+        ),
+        "competitor_gas_cost_wei": _parse_canonical_dec_str(
+            raw.get("competitor_gas_cost_wei"),
+            f"{prefix}.competitor_gas_cost_wei",
+            non_negative=True,
+        ),
+        "gas_savings_wei": _parse_canonical_dec_str(
+            raw.get("gas_savings_wei"), f"{prefix}.gas_savings_wei"
+        ),
+        "atomic_net_before_bribe_wei": _parse_canonical_dec_str(
+            raw.get("atomic_net_before_bribe_wei"), f"{prefix}.atomic_net_before_bribe_wei"
+        ),
+        "competitor_net_before_bribe_wei": _parse_canonical_dec_str(
+            raw.get("competitor_net_before_bribe_wei"),
+            f"{prefix}.competitor_net_before_bribe_wei",
+        ),
+        "atomic_breakeven_spread_bps": _require_wsteth_int(
+            raw, "atomic_breakeven_spread_bps", prefix, non_negative=True
+        ),
+        "competitor_breakeven_spread_bps": _require_wsteth_int(
+            raw, "competitor_breakeven_spread_bps", prefix, non_negative=True
+        ),
+        "atomic_profitable": _require_strict_bool_field(raw, "atomic_profitable", prefix),
+        "competitor_profitable": _require_strict_bool_field(raw, "competitor_profitable", prefix),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _decode_wsteth_size_selection(raw: object, idx: int) -> dict[str, Any]:
+    prefix = f"results[{idx}]"
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"wsteth_two_hop FFI response {prefix} must be a JSON object")
+    _require_wsteth_exact_keys(raw, _WSTETH_TWO_HOP_SELECTION_KEYS, prefix)
+    _require_wsteth_isolation_flags(raw, prefix)
+
+    selected_pid = raw.get("selected_v4_pool_id")
+    if selected_pid is not None and (type(selected_pid) is not str or not selected_pid):
+        raise FastpathCallError(
+            f"wsteth_two_hop FFI response {prefix}.selected_v4_pool_id must be str or null"
+        )
+    selected_venue = raw.get("selected_v4_venue")
+    if selected_venue is not None and (type(selected_venue) is not str or not selected_venue):
+        raise FastpathCallError(
+            f"wsteth_two_hop FFI response {prefix}.selected_v4_venue must be str or null"
+        )
+
+    raw_eth_in = raw.get("eth_in_wei")
+    raw_wsteth_in = raw.get("wsteth_intermediate_wei")
+    raw_selected = raw.get("selected_quote")
+    raw_breakeven = raw.get("gas_breakeven")
+    raw_pool_quotes = raw.get("pool_quotes")
+    if type(raw_pool_quotes) is not dict and not isinstance(raw_pool_quotes, Mapping):
+        raise FastpathCallError(
+            f"wsteth_two_hop FFI response {prefix}.pool_quotes must be a JSON object"
+        )
+    pool_quotes: dict[str, dict[str, Any]] = {}
+    for pid, q_val in raw_pool_quotes.items():
+        if type(pid) is not str or not pid:
+            raise FastpathCallError(
+                f"wsteth_two_hop FFI response {prefix}.pool_quotes keys must be non-empty strings"
+            )
+        pool_quotes[pid] = _decode_wsteth_pool_quote(q_val, f"{prefix}.pool_quotes[{pid}]")
+
+    if raw_selected is None:
+        selected_quote: dict[str, Any] | None = None
+    elif (
+        selected_pid is not None
+        and selected_pid in raw_pool_quotes
+        and raw_selected == raw_pool_quotes[selected_pid]
+    ):
+        selected_quote = pool_quotes[selected_pid]
+    else:
+        selected_quote = _decode_wsteth_pool_quote(raw_selected, f"{prefix}.selected_quote")
+
+    return {
+        "eth_in_unit": _require_wsteth_unit(raw, "eth_in_unit", _WSTETH_TWO_HOP_ETH_UNIT, prefix),
+        "wsteth_intermediate_unit": _require_wsteth_unit(
+            raw, "wsteth_intermediate_unit", _WSTETH_TWO_HOP_WSTETH_UNIT, prefix
+        ),
+        "reth_out_unit": _require_wsteth_unit(
+            raw, "reth_out_unit", _WSTETH_TWO_HOP_RETH_UNIT, prefix
+        ),
+        "reth_out_wei": _parse_canonical_dec_str(
+            raw.get("reth_out_wei"), f"{prefix}.reth_out_wei", non_negative=True
+        ),
+        "selected_v4_pool_id": selected_pid,
+        "selected_v4_venue": selected_venue,
+        "eth_in_wei": (
+            None
+            if raw_eth_in is None
+            else _parse_canonical_dec_str(raw_eth_in, f"{prefix}.eth_in_wei", non_negative=True)
+        ),
+        "wsteth_intermediate_wei": (
+            None
+            if raw_wsteth_in is None
+            else _parse_canonical_dec_str(
+                raw_wsteth_in, f"{prefix}.wsteth_intermediate_wei", non_negative=True
+            )
+        ),
+        "selected_quote": selected_quote,
+        "pool_quotes": pool_quotes,
+        "gas_breakeven": (
+            None
+            if raw_breakeven is None
+            else _decode_wsteth_gas_breakeven(raw_breakeven, f"{prefix}.gas_breakeven")
+        ),
+        "quoted_pool_count": _require_wsteth_int(
+            raw, "quoted_pool_count", prefix, non_negative=True
+        ),
+        "evaluated_pool_count": _require_wsteth_int(
+            raw, "evaluated_pool_count", prefix, non_negative=True
+        ),
+        "status": _require_wsteth_nonempty_str(raw, "status", prefix),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _decode_wsteth_two_hop_result(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate an `oasis_evaluate_wsteth_two_hop_json` result payload."""
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError("wsteth_two_hop FFI response must be a JSON object")
+    _require_wsteth_exact_keys(raw, _WSTETH_TWO_HOP_RESPONSE_KEYS, "root")
+    _require_wsteth_isolation_flags(raw, "root")
+    if raw.get("schema") != _WSTETH_TWO_HOP_SCHEMA:
+        raise FastpathCallError(
+            f"wsteth_two_hop FFI response schema must be {_WSTETH_TWO_HOP_SCHEMA!r}, "
+            f"got {raw.get('schema')!r}"
+        )
+    raw_results = raw.get("results")
+    if type(raw_results) is not list:
+        raise FastpathCallError("wsteth_two_hop FFI response results must be a list")
+    return {
+        "schema": _WSTETH_TWO_HOP_SCHEMA,
+        "eth_in_unit": _require_wsteth_unit(raw, "eth_in_unit", _WSTETH_TWO_HOP_ETH_UNIT, "root"),
+        "wsteth_intermediate_unit": _require_wsteth_unit(
+            raw, "wsteth_intermediate_unit", _WSTETH_TWO_HOP_WSTETH_UNIT, "root"
+        ),
+        "reth_out_unit": _require_wsteth_unit(
+            raw, "reth_out_unit", _WSTETH_TWO_HOP_RETH_UNIT, "root"
+        ),
+        "leg1_pool_id": _require_wsteth_nonempty_str(raw, "leg1_pool_id", "root"),
+        "leg2_pool_ids": _parse_str_list(raw.get("leg2_pool_ids"), "leg2_pool_ids"),
+        "max_ticks": _require_wsteth_int(raw, "max_ticks", "root", non_negative=True),
+        "results": [
+            _decode_wsteth_size_selection(entry, idx) for idx, entry in enumerate(raw_results)
+        ],
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 class FastpathBridge:
     """Thread-safe ctypes JSON FFI bridge to the Rust `oasis_core` shared library."""
 
@@ -959,6 +1554,11 @@ class FastpathBridge:
             eval_reth_block_fn.argtypes = [ctypes.c_char_p]
             eval_reth_block_fn.restype = ctypes.c_void_p
 
+        eval_wsteth_two_hop_fn = getattr(cdll, "oasis_evaluate_wsteth_two_hop_json", None)
+        if eval_wsteth_two_hop_fn is not None:
+            eval_wsteth_two_hop_fn.argtypes = [ctypes.c_char_p]
+            eval_wsteth_two_hop_fn.restype = ctypes.c_void_p
+
         self._cdll = cdll
         self._eval_fn = eval_fn
         self._free_fn = free_fn
@@ -968,6 +1568,7 @@ class FastpathBridge:
         self._optimize_cl_split_ladder_fn = optimize_cl_split_ladder_fn
         self._scan_tick_bitmaps_fn = scan_tick_bitmaps_fn
         self._eval_reth_block_fn = eval_reth_block_fn
+        self._eval_wsteth_two_hop_fn = eval_wsteth_two_hop_fn
         self._v4_bitmap_steps_confirmed = False
         self._legacy_bitmap_steps_confirmed = False
 
@@ -1380,3 +1981,20 @@ class FastpathBridge:
 
         result = self._call_json_c_abi(self._eval_reth_block_fn, symbol, encoded)
         return _decode_reth_block_result(result)
+
+    def evaluate_wsteth_two_hop(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Evaluate batched ETH -> wstETH -> rETH 2-hop multi-tick quotes in ONE C-ABI call."""
+        symbol = "oasis_evaluate_wsteth_two_hop_json"
+        if self._eval_wsteth_two_hop_fn is None:
+            raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
+        if type(request) is not dict and not isinstance(request, Mapping):
+            raise TypeError("request must be a mapping")
+
+        sanitized = _sanitize_wsteth_two_hop_value(request, "request")
+        try:
+            encoded = _COMPACT_JSON_ENCODER.encode(sanitized).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid wstETH two-hop FFI request payload: {exc}") from exc
+
+        result = self._call_json_c_abi(self._eval_wsteth_two_hop_fn, symbol, encoded)
+        return _decode_wsteth_two_hop_result(result)

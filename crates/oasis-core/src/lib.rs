@@ -9,3 +9,4 @@ pub mod pool_math;
 pub mod reth_block;
 pub mod reth_burn;
 pub mod u256_math;
+pub mod wsteth_two_hop;
