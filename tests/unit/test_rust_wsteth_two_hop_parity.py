@@ -13,6 +13,7 @@ from decimal import Decimal
 from types import MappingProxyType
 from typing import Any
 
+import pydantic_core
 import pytest
 
 from oasis_agent.fastpath import reth_wsteth_quoter as q2
@@ -20,7 +21,9 @@ from oasis_agent.fastpath.bridge import (
     FastpathBridge,
     FastpathCallError,
     FastpathUnavailableError,
+    _decode_wsteth_two_hop_compact,
     _decode_wsteth_two_hop_result,
+    _sanitize_wsteth_two_hop_value,
 )
 from oasis_agent.fastpath.burn_competition import RETH_TOKEN
 from oasis_agent.fastpath.cl_depth_quote import (
@@ -692,6 +695,76 @@ def test_depth_fallback_unusable_duplicate_negative_spread_and_tiebreak_parity(
         == "leg1"
     )
 
+    # 5. Leg 2 succeeds (including multi-tick) while Leg 1 fails (unusable & boundary),
+    # plus partial optional metadata combos (rate without gas_used, gas_used without rate).
+    ek_bad_quoted_l2 = _assert_batch_parity(
+        bridge,
+        ekubo_pool=_blk_26725708_ekubo(usable=False),
+        v4_pools=[primary, secondary],
+        sizes_wei=(10**17, 5 * 10**18),
+        v4_ticks_by_pool={q2.UNIV4_WSTETH_RETH_SECONDARY_POOL_ID: secondary_ticks},
+        exchange_rate_wad=BLK_26715160_RATE_WAD,
+        gas_used=271_555,
+        base_fee_wei=BLK_26715160_BASE_FEE,
+    )
+    assert (
+        ek_bad_quoted_l2["results"][0]["pool_quotes"][q2.UNIV4_WSTETH_RETH_PRIMARY_POOL_ID][
+            "failed_leg"
+        ]
+        == "leg1"
+    )
+    assert (
+        ek_bad_quoted_l2["results"][1]["pool_quotes"][q2.UNIV4_WSTETH_RETH_SECONDARY_POOL_ID][
+            "leg2_ticks_crossed"
+        ]
+        >= 1
+    )
+
+    # Ekubo liquidity cliff (Leg 2 succeeds, Leg 1 hits multi_tick_boundary).
+    ek_cliff = _blk_26725708_ekubo(liquidity=1_000_000_000_000_000_000)
+    ek_cliff_resp = _assert_batch_parity(
+        bridge,
+        ekubo_pool=ek_cliff,
+        v4_pools=[primary, secondary],
+        sizes_wei=(10**17, 10**18),
+        ekubo_ticks=[
+            {
+                "tick": (BLK_26725708_EKUBO_TICK // 100) * 100,
+                "liquidity_net": 1_000_000_000_000_000_000,
+            }
+        ],
+    )
+    assert (
+        ek_cliff_resp["results"][1]["pool_quotes"][q2.UNIV4_WSTETH_RETH_SECONDARY_POOL_ID]["status"]
+        == q2.MULTITICK_BOUNDARY_STATUS
+    )
+    assert (
+        ek_cliff_resp["results"][1]["pool_quotes"][q2.UNIV4_WSTETH_RETH_SECONDARY_POOL_ID][
+            "failed_leg"
+        ]
+        == "leg1"
+    )
+
+    # Metadata combos: (rate + base_fee without gas_used) and (gas_used + base_fee without rate).
+    _assert_batch_parity(
+        bridge,
+        ekubo_pool=ekubo,
+        v4_pools=[primary, secondary],
+        sizes_wei=(10**17, 10**18),
+        ekubo_ticks=ekubo_ticks,
+        exchange_rate_wad=BLK_26715160_RATE_WAD,
+        base_fee_wei=BLK_26715160_BASE_FEE,
+    )
+    _assert_batch_parity(
+        bridge,
+        ekubo_pool=ekubo,
+        v4_pools=[primary, secondary],
+        sizes_wei=(10**17, 10**18),
+        ekubo_ticks=ekubo_ticks,
+        gas_used=271_555,
+        base_fee_wei=BLK_26715160_BASE_FEE,
+    )
+
 
 # --------------------------------------------------------------------------- 4. Fail-closed checks
 
@@ -868,6 +941,69 @@ def test_hostile_inputs_wrong_units_and_tampered_authority_flags_fail_closed(
     with pytest.raises(FastpathCallError, match="key mismatch"):
         _decode_wsteth_two_hop_result({**good_raw, "rogue": 1})
 
+    # 4b. Compact wire decoder matches verbose bit-for-bit and rejects tampered payloads!
+    with pytest.raises(FastpathCallError, match="compact_wire"):
+        bridge.evaluate_wsteth_two_hop({**valid_req, "compact_wire": True})
+    with pytest.raises(FastpathCallError, match="compact_wire"):
+        bridge.evaluate_wsteth_two_hop({**valid_req, "compact_wire": False})
+
+    compact_encoded = json.dumps(
+        {
+            "ekubo_pool": {
+                **valid_req["ekubo_pool"],
+                "fee_u64": str(valid_req["ekubo_pool"]["fee_u64"]),
+                "sqrt_ratio_raw": str(valid_req["ekubo_pool"]["sqrt_ratio_raw"]),
+                "fixed_sqrt_ratio_x128": str(valid_req["ekubo_pool"]["fixed_sqrt_ratio_x128"]),
+                "liquidity": str(valid_req["ekubo_pool"]["liquidity"]),
+            },
+            "v4_pools": [
+                {
+                    **p,
+                    "sqrt_price_x96": str(p["sqrt_price_x96"]),
+                    "liquidity": str(p["liquidity"]),
+                }
+                for p in valid_req["v4_pools"]
+            ],
+            "reth_out_sizes_wei": [str(10**17)],
+            "exchange_rate_wad": str(BLK_26725708_RATE_WAD),
+            "gas_used": 271_555,
+            "base_fee_wei": str(BLK_26725708_BASE_FEE),
+            "compact_wire": True,
+        }
+    ).encode("utf-8")
+    good_compact = _call_raw_c_abi(bridge, compact_encoded)["result"]
+    assert _decode_wsteth_two_hop_compact(good_compact) == _decode_wsteth_two_hop_result(good_raw)
+
+    for flag in (
+        "counts_toward_direct_5bps_gate",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+    ):
+        with pytest.raises(FastpathCallError, match=flag):
+            _decode_wsteth_two_hop_compact({**good_compact, flag: True})
+    with pytest.raises(FastpathCallError, match="eth_in_unit"):
+        _decode_wsteth_two_hop_compact({**good_compact, "eth_in_unit": WSTETH_AMOUNT_UNIT})
+    with pytest.raises(FastpathCallError, match="schema"):
+        _decode_wsteth_two_hop_compact({**good_compact, "schema": "tampered.compact.v1"})
+    with pytest.raises(FastpathCallError, match="key mismatch"):
+        _decode_wsteth_two_hop_compact({**good_compact, "rogue": 1})
+
+    bad_compact_row = copy.deepcopy(good_compact)
+    bad_compact_row["rows"][0][0] = "0100"
+    with pytest.raises(FastpathCallError, match="unsigned integer string"):
+        _decode_wsteth_two_hop_compact(bad_compact_row)
+
+    bad_compact_bool = copy.deepcopy(good_compact)
+    bad_compact_bool["rows"][0][2] = True
+    with pytest.raises(FastpathCallError, match="quoted_pool_count"):
+        _decode_wsteth_two_hop_compact(bad_compact_bool)
+
+    bad_compact_float = copy.deepcopy(good_compact)
+    bad_compact_float["rows"][0][5][7] = 1.5
+    with pytest.raises(FastpathCallError, match="leg int check"):
+        _decode_wsteth_two_hop_compact(bad_compact_float)
+
     # 5. Missing optional C-ABI symbol fails closed cleanly.
     saved = bridge._eval_wsteth_two_hop_fn
     try:
@@ -922,11 +1058,28 @@ def test_wsteth_two_hop_19size_ladder_release_latency_under_2ms(
     }
     assert len(req["reth_out_sizes_wei"]) == 19
 
-    # Warmup 10 rounds, then measure 100 full 19-size ladder single-FFI calls.
+    # Warmup 10 rounds, then measure 100 full 19-size ladder single-FFI calls
+    # plus phase breakdown (py_enc_ms, ffi_ms, py_dec_ms).
     for _ in range(10):
         resp = bridge.evaluate_wsteth_two_hop(req)
         assert resp["execution_eligible"] is False
         assert len(resp["results"]) == 19
+
+    # Verify 0-wei differential parity on the exact benchmark payload!
+    _assert_batch_parity(
+        bridge,
+        ekubo_pool=ekubo,
+        v4_pools=[primary, secondary],
+        sizes_wei=STANDARD_SIZES_WEI,
+        ekubo_ticks=req["ekubo_ticks"],
+        v4_ticks_by_pool=req["v4_ticks_by_pool"],
+        max_ticks=8,
+        exchange_rate_wad=BLK_26725708_RATE_WAD,
+        gas_used=271_555,
+        base_fee_wei=BLK_26725708_BASE_FEE,
+        atomic_gas_used=271_555,
+        competitor_gas_used=530_916,
+    )
 
     timings_ns: list[int] = []
     for _ in range(100):
@@ -935,8 +1088,44 @@ def test_wsteth_two_hop_19size_ladder_release_latency_under_2ms(
         timings_ns.append(time.perf_counter_ns() - t0)
         assert resp["release_permitted"] is False
 
+    raw_fn = bridge._eval_wsteth_two_hop_fn
+    assert raw_fn is not None
+    enc_ns: list[int] = []
+    ffi_ns: list[int] = []
+    dec_ns: list[int] = []
+    for _ in range(100):
+        t0 = time.perf_counter_ns()
+        sanitized = _sanitize_wsteth_two_hop_value(req, "request")
+        assert isinstance(sanitized, dict)
+        wire_payload = dict(sanitized)
+        wire_payload["compact_wire"] = True
+        encoded = pydantic_core.to_json(wire_payload)
+        t1 = time.perf_counter_ns()
+        ptr = raw_fn(encoded)
+        assert ptr
+        try:
+            raw_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+        finally:
+            bridge._free_fn(ptr)
+        assert raw_bytes is not None
+        t2 = time.perf_counter_ns()
+        parsed: Any = pydantic_core.from_json(raw_bytes, allow_inf_nan=False, cache_strings="all")
+        decoded = _decode_wsteth_two_hop_compact(parsed["result"])
+        t3 = time.perf_counter_ns()
+        assert decoded["release_permitted"] is False
+        enc_ns.append(t1 - t0)
+        ffi_ns.append(t2 - t1)
+        dec_ns.append(t3 - t2)
+
     timings_ns.sort()
     p50_ms = statistics.median(timings_ns) / 1_000_000.0
     p95_ms = timings_ns[94] / 1_000_000.0
-    print(f"wsteth_two_hop_19size_release_latency: p50={p50_ms:.3f}ms p95={p95_ms:.3f}ms")
+    py_enc_ms = statistics.median(enc_ns) / 1_000_000.0
+    ffi_ms = statistics.median(ffi_ns) / 1_000_000.0
+    py_dec_ms = statistics.median(dec_ns) / 1_000_000.0
+    print(
+        f"wsteth_two_hop_19size_release_latency: "
+        f"py_enc_ms={py_enc_ms:.3f}ms ffi_ms={ffi_ms:.3f}ms py_dec_ms={py_dec_ms:.3f}ms "
+        f"total_p50_ms={p50_ms:.3f}ms total_p95_ms={p95_ms:.3f}ms"
+    )
     assert p50_ms < 2.0, f"expected release p50 < 2.0ms, got p50={p50_ms:.3f}ms p95={p95_ms:.3f}ms"

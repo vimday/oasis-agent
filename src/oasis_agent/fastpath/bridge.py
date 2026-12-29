@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
+import pydantic_core
+
 from oasis_agent.errors import OasisError
 
 LIB_ENV_VAR: Final[str] = "OASIS_CORE_LIB_PATH"
@@ -169,6 +171,7 @@ _RETH_BLOCK_SCHEMA: Final[str] = "oasis.rust-reth-block-eval.v1"
 _RETH_BLOCK_BOOL_KEYS: Final[frozenset[str]] = frozenset({"usable", "use_lower_bound"})
 _RETH_BLOCK_BRIBE_SOURCES: Final[frozenset[str]] = frozenset({"static_share", "empirical_traces"})
 _WSTETH_TWO_HOP_SCHEMA: Final[str] = "oasis.rust-wsteth-two-hop-eval.v1"
+_WSTETH_TWO_HOP_COMPACT_SCHEMA: Final[str] = "oasis.rust-wsteth-two-hop-eval.compact.v1"
 _WSTETH_TWO_HOP_BOOL_KEYS: Final[frozenset[str]] = frozenset({"usable", "initialized"})
 _WSTETH_TWO_HOP_ETH_UNIT: Final[str] = "ETH_wei"
 _WSTETH_TWO_HOP_WSTETH_UNIT: Final[str] = "wstETH_wei"
@@ -302,6 +305,23 @@ _WSTETH_TWO_HOP_RESPONSE_KEYS: Final[frozenset[str]] = frozenset(
         *_WSTETH_TWO_HOP_ISOLATION_KEYS,
     }
 )
+_WSTETH_TWO_HOP_COMPACT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "eth_in_unit",
+        "wsteth_intermediate_unit",
+        "reth_out_unit",
+        "leg1_pool_id",
+        "leg1_venue",
+        "leg1_fee_u64",
+        "leg2_pool_ids",
+        "leg2_venues",
+        "max_ticks",
+        "meta",
+        "rows",
+        *_WSTETH_TWO_HOP_ISOLATION_KEYS,
+    }
+)
 _EMPTY_BOOL_KEYS: Final[frozenset[str]] = frozenset()
 _COMPACT_JSON_ENCODER: Final[json.JSONEncoder] = json.JSONEncoder(
     separators=(",", ":"), allow_nan=False
@@ -365,64 +385,73 @@ def _sanitize_fast(
     Returns `_SANITIZE_FALLBACK` on any non-standard type, float, disallowed bool, or non-str
     dict key so the caller immediately delegates to `_sanitize_value_slow` with full path context.
     """
-    t = type(value)
-    if t is int:
+    _type = type
+    _int = int
+    _str = str
+    _dict = dict
+    _list = list
+    _tuple = tuple
+    _bool = bool
+    u64_max = _U64_MAX
+    i64_min = _I64_MIN
+    t = _type(value)
+    if t is _int:
         int_val: Any = value
-        return str(int_val) if (int_val > _U64_MAX or int_val < _I64_MIN) else int_val
-    if t is str or value is None:
+        return _str(int_val) if (int_val > u64_max or int_val < i64_min) else int_val
+    if t is _str or value is None:
         return value
-    if t is dict:
+    if t is _dict:
         dict_val: Any = value
         out_dict: dict[str, object] | None = None
         for k, v in dict_val.items():
-            if type(k) is not str:
+            if _type(k) is not _str:
                 return _SANITIZE_FALLBACK
-            vt = type(v)
-            if vt is int:
-                if v > _U64_MAX or v < _I64_MIN:
+            vt = _type(v)
+            if vt is _int:
+                if v > u64_max or v < i64_min:
                     if out_dict is None:
-                        out_dict = dict(dict_val)
-                    out_dict[k] = str(v)
-            elif vt is str or v is None:
+                        out_dict = _dict(dict_val)
+                    out_dict[k] = _str(v)
+            elif vt is _str or v is None:
                 continue
-            elif vt is bool:
+            elif vt is _bool:
                 if k not in bool_keys:
                     return _SANITIZE_FALLBACK
-            elif vt is dict or vt is list or vt is tuple:
+            elif vt is _dict or vt is _list or vt is _tuple:
                 sv = _sanitize_fast(v, bool_keys)
                 if sv is _SANITIZE_FALLBACK:
                     return _SANITIZE_FALLBACK
                 if sv is not v:
                     if out_dict is None:
-                        out_dict = dict(dict_val)
+                        out_dict = _dict(dict_val)
                     out_dict[k] = sv
             else:
                 return _SANITIZE_FALLBACK
         return dict_val if out_dict is None else out_dict
-    if t is list or t is tuple:
+    if t is _list or t is _tuple:
         seq_val: Any = value
         out_list: list[object] | None = None
         for idx, item in enumerate(seq_val):
-            it = type(item)
-            if it is int:
-                if item > _U64_MAX or item < _I64_MIN:
+            it = _type(item)
+            if it is _int:
+                if item > u64_max or item < i64_min:
                     if out_list is None:
-                        out_list = list(seq_val)
-                    out_list[idx] = str(item)
-            elif it is str or item is None:
+                        out_list = _list(seq_val)
+                    out_list[idx] = _str(item)
+            elif it is _str or item is None:
                 continue
-            elif it is dict or it is list or it is tuple:
+            elif it is _dict or it is _list or it is _tuple:
                 si = _sanitize_fast(item, bool_keys)
                 if si is _SANITIZE_FALLBACK:
                     return _SANITIZE_FALLBACK
                 if si is not item:
                     if out_list is None:
-                        out_list = list(seq_val)
+                        out_list = _list(seq_val)
                     out_list[idx] = si
             else:
                 return _SANITIZE_FALLBACK
         return seq_val if out_list is None else out_list
-    if t is bool:
+    if t is _bool:
         return value if key_name in bool_keys else _SANITIZE_FALLBACK
     return _SANITIZE_FALLBACK
 
@@ -1132,6 +1161,7 @@ def _decode_wsteth_leg1(raw: object, prefix: str) -> dict[str, Any]:
     if raw.get("protocol") != "ekubo":
         raise FastpathCallError(f"wsteth_two_hop FFI response {prefix}.protocol must be 'ekubo'")
     raw_eth_in = raw.get("eth_in_wei")
+    raw_fee_u64 = raw.get("fee_u64")
     raw_final_tick = raw.get("final_tick")
     raw_final_sqrt = raw.get("final_sqrt_price")
     return {
@@ -1150,7 +1180,11 @@ def _decode_wsteth_leg1(raw: object, prefix: str) -> dict[str, Any]:
             if raw_eth_in is None
             else _parse_canonical_dec_str(raw_eth_in, f"{prefix}.eth_in_wei", non_negative=True)
         ),
-        "fee_u64": _require_wsteth_int(raw, "fee_u64", prefix, non_negative=True),
+        "fee_u64": (
+            None
+            if raw_fee_u64 is None
+            else _require_wsteth_int(raw, "fee_u64", prefix, non_negative=True)
+        ),
         "ticks_crossed": _require_wsteth_int(raw, "ticks_crossed", prefix, non_negative=True),
         "segments_used": _require_wsteth_int(raw, "segments_used", prefix, non_negative=True),
         "final_tick": (
@@ -1456,6 +1490,1089 @@ def _decode_wsteth_size_selection(raw: object, idx: int) -> dict[str, Any]:
             raw, "evaluated_pool_count", prefix, non_negative=True
         ),
         "status": _require_wsteth_nonempty_str(raw, "status", prefix),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _decode_wsteth_two_hop_result_inplace(root: dict[str, Any]) -> dict[str, Any] | None:
+    """Zero-allocation strict in-place validator for freshly JSON-parsed FFI responses.
+
+    Enforces the exact same fail-closed invariants as `_decode_wsteth_two_hop_result`
+    (exact key counts + every required key checked, strict `False` isolation flags, exact
+    asset unit tags, strict `int`/`str`/`bool` types, canonical base-10 integer strings).
+    Returns `None` on any anomaly so the caller falls back to `_decode_wsteth_two_hop_result`
+    on a clean copy for full path-attributed `FastpathCallError` diagnostics.
+    """
+    _type = type
+    _int = int
+    _len = len
+    _str = str
+    _dict = dict
+    _bool = bool
+    _list = list
+    eth_u = _WSTETH_TWO_HOP_ETH_UNIT
+    wst_u = _WSTETH_TWO_HOP_WSTETH_UNIT
+    ret_u = _WSTETH_TWO_HOP_RETH_UNIT
+    failed_legs = _WSTETH_TWO_HOP_FAILED_LEGS
+
+    u_cache: dict[str, int] = {}
+    s_cache: dict[str, int] = {}
+    u_get = u_cache.get
+    s_get = s_cache.get
+
+    def _parse_u_miss(val: object) -> int | None:
+        if (
+            type(val) is not str
+            or not val.isascii()
+            or not val.isdigit()
+            or (_len(val) > 1 and val[0] == "0")
+        ):
+            return None
+        parsed = _int(val, 10)
+        u_cache[val] = parsed
+        return parsed
+
+    def _parse_s_miss(val: object) -> int | None:
+        if type(val) is not str or not val:
+            return None
+        if val[0] == "-":
+            digits = val[1:]
+            if not digits or digits[0] == "0" or not digits.isascii() or not digits.isdigit():
+                return None
+        elif (_len(val) > 1 and val[0] == "0") or not val.isascii() or not val.isdigit():
+            return None
+        parsed = _int(val, 10)
+        s_cache[val] = parsed
+        return parsed
+
+    try:
+        if (
+            _type(root) is not _dict
+            or _len(root) != 12
+            or root["counts_toward_direct_5bps_gate"] is not False
+            or root["execution_eligible"] is not False
+            or root["release_permitted"] is not False
+            or root["promotion_evaluated"] is not False
+            or root["schema"] != _WSTETH_TWO_HOP_SCHEMA
+            or root["eth_in_unit"] != eth_u
+            or root["wsteth_intermediate_unit"] != wst_u
+            or root["reth_out_unit"] != ret_u
+        ):
+            return None
+        l1_pid = root["leg1_pool_id"]
+        if _type(l1_pid) is not _str or not l1_pid:
+            return None
+        max_ticks = root["max_ticks"]
+        if _type(max_ticks) is not _int or max_ticks < 0:
+            return None
+        l2_pids = root["leg2_pool_ids"]
+        if _type(l2_pids) is not _list:
+            return None
+        for item in l2_pids:
+            if _type(item) is not _str or not item:
+                return None
+        results = root["results"]
+        if _type(results) is not _list:
+            return None
+
+        for row in results:
+            if (
+                _type(row) is not _dict
+                or _len(row) != 18
+                or row["counts_toward_direct_5bps_gate"] is not False
+                or row["execution_eligible"] is not False
+                or row["release_permitted"] is not False
+                or row["promotion_evaluated"] is not False
+                or row["eth_in_unit"] != eth_u
+                or row["wsteth_intermediate_unit"] != wst_u
+                or row["reth_out_unit"] != ret_u
+            ):
+                return None
+            spid = row["selected_v4_pool_id"]
+            if spid is not None and (_type(spid) is not _str or not spid):
+                return None
+            svenue = row["selected_v4_venue"]
+            if svenue is not None and (_type(svenue) is not _str or not svenue):
+                return None
+            rstat = row["status"]
+            if _type(rstat) is not _str or not rstat:
+                return None
+            qcount = row["quoted_pool_count"]
+            ecount = row["evaluated_pool_count"]
+            if _type(qcount) is not _int or qcount < 0 or _type(ecount) is not _int or ecount < 0:
+                return None
+
+            v = row["reth_out_wei"]
+            n = u_get(v)
+            if n is None:
+                n = _parse_u_miss(v)
+                if n is None:
+                    return None
+            row["reth_out_wei"] = n
+            v = row["eth_in_wei"]
+            if v is not None:
+                n = u_get(v)
+                if n is None:
+                    n = _parse_u_miss(v)
+                    if n is None:
+                        return None
+                row["eth_in_wei"] = n
+            v = row["wsteth_intermediate_wei"]
+            if v is not None:
+                n = u_get(v)
+                if n is None:
+                    n = _parse_u_miss(v)
+                    if n is None:
+                        return None
+                row["wsteth_intermediate_wei"] = n
+
+            pqs = row["pool_quotes"]
+            if _type(pqs) is not _dict:
+                return None
+            raw_sq = row["selected_quote"]
+            sq_matches_pool = (
+                raw_sq is not None and spid is not None and spid in pqs and raw_sq == pqs[spid]
+            )
+
+            for pid, pq in pqs.items():
+                if _type(pid) is not _str or not pid:
+                    return None
+                if (
+                    _type(pq) is not _dict
+                    or _len(pq) != 31
+                    or pq["counts_toward_direct_5bps_gate"] is not False
+                    or pq["execution_eligible"] is not False
+                    or pq["release_permitted"] is not False
+                    or pq["promotion_evaluated"] is not False
+                    or pq["eth_in_unit"] != eth_u
+                    or pq["wsteth_intermediate_unit"] != wst_u
+                    or pq["reth_out_unit"] != ret_u
+                ):
+                    return None
+                s1 = pq["leg1_pool_id"]
+                s2 = pq["leg1_venue"]
+                s3 = pq["leg2_pool_id"]
+                s4 = pq["leg2_venue"]
+                s5 = pq["status"]
+                if (
+                    _type(s1) is not _str
+                    or not s1
+                    or _type(s2) is not _str
+                    or not s2
+                    or _type(s3) is not _str
+                    or not s3
+                    or _type(s4) is not _str
+                    or not s4
+                    or _type(s5) is not _str
+                    or not s5
+                ):
+                    return None
+                fl = pq["failed_leg"]
+                if fl is not None and (_type(fl) is not _str or fl not in failed_legs):
+                    return None
+                tc1 = pq["leg1_ticks_crossed"]
+                tc2 = pq["leg2_ticks_crossed"]
+                tct = pq["total_ticks_crossed"]
+                if (
+                    _type(tc1) is not _int
+                    or tc1 < 0
+                    or _type(tc2) is not _int
+                    or tc2 < 0
+                    or _type(tct) is not _int
+                    or tct < 0
+                ):
+                    return None
+                v = pq["gross_spread_bps"]
+                if v is not None and _type(v) is not _int:
+                    return None
+                v = pq["gas_used"]
+                if v is not None and (_type(v) is not _int or v < 0):
+                    return None
+                v = pq["gas_share_of_gross_bps"]
+                if v is not None and (_type(v) is not _int or v < 0):
+                    return None
+
+                v = pq["reth_out_wei"]
+                n = u_get(v)
+                if n is None:
+                    n = _parse_u_miss(v)
+                    if n is None:
+                        return None
+                pq["reth_out_wei"] = n
+                v = pq["wsteth_intermediate_wei"]
+                if v is not None:
+                    n = u_get(v)
+                    if n is None:
+                        n = _parse_u_miss(v)
+                        if n is None:
+                            return None
+                    pq["wsteth_intermediate_wei"] = n
+                v = pq["eth_in_wei"]
+                if v is not None:
+                    n = u_get(v)
+                    if n is None:
+                        n = _parse_u_miss(v)
+                        if n is None:
+                            return None
+                    pq["eth_in_wei"] = n
+                v = pq["effective_eth_per_reth_wad"]
+                if v is not None:
+                    n = u_get(v)
+                    if n is None:
+                        n = _parse_u_miss(v)
+                        if n is None:
+                            return None
+                    pq["effective_eth_per_reth_wad"] = n
+                v = pq["exchange_rate_wad"]
+                if v is not None:
+                    n = u_get(v)
+                    if n is None:
+                        n = _parse_u_miss(v)
+                        if n is None:
+                            return None
+                    pq["exchange_rate_wad"] = n
+                v = pq["eth_redeemed_wei"]
+                if v is not None:
+                    n = u_get(v)
+                    if n is None:
+                        n = _parse_u_miss(v)
+                        if n is None:
+                            return None
+                    pq["eth_redeemed_wei"] = n
+                v = pq["base_fee_wei"]
+                if v is not None:
+                    n = u_get(v)
+                    if n is None:
+                        n = _parse_u_miss(v)
+                        if n is None:
+                            return None
+                    pq["base_fee_wei"] = n
+                v = pq["gas_cost_wei"]
+                if v is not None:
+                    n = u_get(v)
+                    if n is None:
+                        n = _parse_u_miss(v)
+                        if n is None:
+                            return None
+                    pq["gas_cost_wei"] = n
+                v = pq["gross_spread_wei"]
+                if v is not None:
+                    n = s_get(v)
+                    if n is None:
+                        n = _parse_s_miss(v)
+                        if n is None:
+                            return None
+                    pq["gross_spread_wei"] = n
+                v = pq["net_before_bribe_wei"]
+                if v is not None:
+                    n = s_get(v)
+                    if n is None:
+                        n = _parse_s_miss(v)
+                        if n is None:
+                            return None
+                    pq["net_before_bribe_wei"] = n
+
+                l1 = pq["leg1"]
+                if l1 is not None:
+                    if (
+                        _type(l1) is not _dict
+                        or _len(l1) != 17
+                        or l1["counts_toward_direct_5bps_gate"] is not False
+                        or l1["execution_eligible"] is not False
+                        or l1["release_permitted"] is not False
+                        or l1["promotion_evaluated"] is not False
+                        or l1["protocol"] != "ekubo"
+                        or l1["input_unit"] != eth_u
+                        or l1["output_unit"] != wst_u
+                    ):
+                        return None
+                    lp1 = l1["pool_id"]
+                    lv1 = l1["venue"]
+                    ls1 = l1["status"]
+                    if (
+                        _type(lp1) is not _str
+                        or not lp1
+                        or _type(lv1) is not _str
+                        or not lv1
+                        or _type(ls1) is not _str
+                        or not ls1
+                    ):
+                        return None
+                    lf1 = l1["fee_u64"]
+                    lt1 = l1["ticks_crossed"]
+                    lg1 = l1["segments_used"]
+                    if (
+                        (lf1 is not None and (_type(lf1) is not _int or lf1 < 0))
+                        or _type(lt1) is not _int
+                        or lt1 < 0
+                        or _type(lg1) is not _int
+                        or lg1 < 0
+                    ):
+                        return None
+                    ft1 = l1["final_tick"]
+                    if ft1 is not None and _type(ft1) is not _int:
+                        return None
+                    v = l1["wsteth_out_wei"]
+                    n = u_get(v)
+                    if n is None:
+                        n = _parse_u_miss(v)
+                        if n is None:
+                            return None
+                    l1["wsteth_out_wei"] = n
+                    v = l1["eth_in_wei"]
+                    if v is not None:
+                        n = u_get(v)
+                        if n is None:
+                            n = _parse_u_miss(v)
+                            if n is None:
+                                return None
+                        l1["eth_in_wei"] = n
+                    v = l1["final_sqrt_price"]
+                    if v is not None:
+                        n = u_get(v)
+                        if n is None:
+                            n = _parse_u_miss(v)
+                            if n is None:
+                                return None
+                        l1["final_sqrt_price"] = n
+
+                l2 = pq["leg2"]
+                if l2 is not None:
+                    if (
+                        _type(l2) is not _dict
+                        or _len(l2) != 17
+                        or l2["counts_toward_direct_5bps_gate"] is not False
+                        or l2["execution_eligible"] is not False
+                        or l2["release_permitted"] is not False
+                        or l2["promotion_evaluated"] is not False
+                        or l2["protocol"] != "univ4"
+                        or l2["input_unit"] != wst_u
+                        or l2["output_unit"] != ret_u
+                    ):
+                        return None
+                    lp2 = l2["pool_id"]
+                    lv2 = l2["venue"]
+                    ls2 = l2["status"]
+                    if (
+                        _type(lp2) is not _str
+                        or not lp2
+                        or _type(lv2) is not _str
+                        or not lv2
+                        or _type(ls2) is not _str
+                        or not ls2
+                    ):
+                        return None
+                    sf2 = l2["swap_fee_pips"]
+                    if sf2 is not None and (_type(sf2) is not _int or sf2 < 0):
+                        return None
+                    lt2 = l2["ticks_crossed"]
+                    lg2 = l2["segments_used"]
+                    if _type(lt2) is not _int or lt2 < 0 or _type(lg2) is not _int or lg2 < 0:
+                        return None
+                    ft2 = l2["final_tick"]
+                    if ft2 is not None and _type(ft2) is not _int:
+                        return None
+                    v = l2["reth_out_wei"]
+                    n = u_get(v)
+                    if n is None:
+                        n = _parse_u_miss(v)
+                        if n is None:
+                            return None
+                    l2["reth_out_wei"] = n
+                    v = l2["wsteth_in_wei"]
+                    if v is not None:
+                        n = u_get(v)
+                        if n is None:
+                            n = _parse_u_miss(v)
+                            if n is None:
+                                return None
+                        l2["wsteth_in_wei"] = n
+                    v = l2["final_sqrt_price"]
+                    if v is not None:
+                        n = u_get(v)
+                        if n is None:
+                            n = _parse_u_miss(v)
+                            if n is None:
+                                return None
+                        l2["final_sqrt_price"] = n
+
+            if raw_sq is not None:
+                if sq_matches_pool:
+                    row["selected_quote"] = pqs[spid]
+                else:
+                    return None
+
+            be = row["gas_breakeven"]
+            if be is not None:
+                if (
+                    _type(be) is not _dict
+                    or _len(be) != 21
+                    or be["counts_toward_direct_5bps_gate"] is not False
+                    or be["execution_eligible"] is not False
+                    or be["release_permitted"] is not False
+                    or be["promotion_evaluated"] is not False
+                    or be["eth_in_unit"] != eth_u
+                    or be["reth_out_unit"] != ret_u
+                    or _type(be["atomic_gas_used"]) is not _int
+                    or be["atomic_gas_used"] < 0
+                    or _type(be["competitor_gas_used"]) is not _int
+                    or be["competitor_gas_used"] < 0
+                    or _type(be["atomic_breakeven_spread_bps"]) is not _int
+                    or be["atomic_breakeven_spread_bps"] < 0
+                    or _type(be["competitor_breakeven_spread_bps"]) is not _int
+                    or be["competitor_breakeven_spread_bps"] < 0
+                    or _type(be["atomic_profitable"]) is not _bool
+                    or _type(be["competitor_profitable"]) is not _bool
+                ):
+                    return None
+                v = be["reth_out_wei"]
+                n = u_get(v)
+                if n is None:
+                    n = _parse_u_miss(v)
+                    if n is None:
+                        return None
+                be["reth_out_wei"] = n
+                v = be["eth_in_wei"]
+                n = u_get(v)
+                if n is None:
+                    n = _parse_u_miss(v)
+                    if n is None:
+                        return None
+                be["eth_in_wei"] = n
+                v = be["base_fee_wei"]
+                n = u_get(v)
+                if n is None:
+                    n = _parse_u_miss(v)
+                    if n is None:
+                        return None
+                be["base_fee_wei"] = n
+                v = be["atomic_gas_cost_wei"]
+                n = u_get(v)
+                if n is None:
+                    n = _parse_u_miss(v)
+                    if n is None:
+                        return None
+                be["atomic_gas_cost_wei"] = n
+                v = be["competitor_gas_cost_wei"]
+                n = u_get(v)
+                if n is None:
+                    n = _parse_u_miss(v)
+                    if n is None:
+                        return None
+                be["competitor_gas_cost_wei"] = n
+                v = be["gross_spread_wei"]
+                n = s_get(v)
+                if n is None:
+                    n = _parse_s_miss(v)
+                    if n is None:
+                        return None
+                be["gross_spread_wei"] = n
+                v = be["gas_savings_wei"]
+                n = s_get(v)
+                if n is None:
+                    n = _parse_s_miss(v)
+                    if n is None:
+                        return None
+                be["gas_savings_wei"] = n
+                v = be["atomic_net_before_bribe_wei"]
+                n = s_get(v)
+                if n is None:
+                    n = _parse_s_miss(v)
+                    if n is None:
+                        return None
+                be["atomic_net_before_bribe_wei"] = n
+                v = be["competitor_net_before_bribe_wei"]
+                n = s_get(v)
+                if n is None:
+                    n = _parse_s_miss(v)
+                    if n is None:
+                        return None
+                be["competitor_net_before_bribe_wei"] = n
+        return root
+    except KeyError, TypeError:
+        return None
+
+
+def _decode_wsteth_two_hop_compact(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate a compact `oasis.rust-wsteth-two-hop-eval.compact.v1` payload.
+
+    Expands the compact positional wire format back into the exact public
+    `oasis.rust-wsteth-two-hop-eval.v1` dictionary shape while strictly enforcing
+    exact keys, fail-closed isolation flags, explicit asset units, exact types,
+    and canonical base-10 integer strings on every single field.
+    """
+    _type = type
+    _int = int
+    _len = len
+    _str = str
+    _list = list
+    _bool = bool
+    eth_u = _WSTETH_TWO_HOP_ETH_UNIT
+    wst_u = _WSTETH_TWO_HOP_WSTETH_UNIT
+    ret_u = _WSTETH_TWO_HOP_RETH_UNIT
+    failed_legs = _WSTETH_TWO_HOP_FAILED_LEGS
+
+    if _type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError("wsteth_two_hop compact FFI response must be a JSON object")
+    if _len(raw) != 16 or not _WSTETH_TWO_HOP_COMPACT_KEYS.issuperset(raw):
+        _require_wsteth_exact_keys(raw, _WSTETH_TWO_HOP_COMPACT_KEYS, "root")
+    if (
+        raw["counts_toward_direct_5bps_gate"] is not False
+        or raw["execution_eligible"] is not False
+        or raw["release_permitted"] is not False
+        or raw["promotion_evaluated"] is not False
+    ):
+        _require_wsteth_isolation_flags(raw, "root")
+    if raw["schema"] != _WSTETH_TWO_HOP_COMPACT_SCHEMA:
+        raise FastpathCallError(
+            f"wsteth_two_hop compact FFI response schema must be "
+            f"{_WSTETH_TWO_HOP_COMPACT_SCHEMA!r}, got {raw['schema']!r}"
+        )
+    if raw["eth_in_unit"] != eth_u:
+        raise FastpathCallError(f"wsteth_two_hop FFI response root.eth_in_unit must be {eth_u!r}")
+    if raw["wsteth_intermediate_unit"] != wst_u:
+        raise FastpathCallError(
+            f"wsteth_two_hop FFI response root.wsteth_intermediate_unit must be {wst_u!r}"
+        )
+    if raw["reth_out_unit"] != ret_u:
+        raise FastpathCallError(f"wsteth_two_hop FFI response root.reth_out_unit must be {ret_u!r}")
+
+    l1_pid = raw["leg1_pool_id"]
+    l1_ven = raw["leg1_venue"]
+    l1_fee = raw["leg1_fee_u64"]
+    max_ticks = raw["max_ticks"]
+    if _type(l1_pid) is not _str or not l1_pid:
+        raise FastpathCallError("wsteth_two_hop FFI response root.leg1_pool_id must be str")
+    if _type(l1_ven) is not _str or not l1_ven:
+        raise FastpathCallError("wsteth_two_hop FFI response root.leg1_venue must be str")
+    if _type(l1_fee) is not _int or l1_fee < 0:
+        raise FastpathCallError("wsteth_two_hop FFI response root.leg1_fee_u64 must be uint")
+    if _type(max_ticks) is not _int or max_ticks < 0:
+        raise FastpathCallError("wsteth_two_hop FFI response root.max_ticks must be uint")
+
+    l2_pids = raw["leg2_pool_ids"]
+    l2_vens = raw["leg2_venues"]
+    if _type(l2_pids) is not _list or _len(l2_pids) != 2:
+        raise FastpathCallError("wsteth_two_hop FFI response root.leg2_pool_ids must be 2 strs")
+    if _type(l2_vens) is not _list or _len(l2_vens) != 2:
+        raise FastpathCallError("wsteth_two_hop FFI response root.leg2_venues must be 2 strs")
+    p0_id, p1_id = l2_pids[0], l2_pids[1]
+    p0_ven, p1_ven = l2_vens[0], l2_vens[1]
+    if (
+        _type(p0_id) is not _str
+        or not p0_id
+        or _type(p1_id) is not _str
+        or not p1_id
+        or _type(p0_ven) is not _str
+        or not p0_ven
+        or _type(p1_ven) is not _str
+        or not p1_ven
+    ):
+        raise FastpathCallError("wsteth_two_hop FFI response root leg2 ids/venues must be strs")
+
+    meta = raw["meta"]
+    if _type(meta) is not _list or _len(meta) != 9:
+        raise FastpathCallError("wsteth_two_hop FFI response root.meta must be a 9-element list")
+
+    raw_rows = raw["rows"]
+    if _type(raw_rows) is not _list:
+        raise FastpathCallError("wsteth_two_hop FFI response root.rows must be a list")
+
+    def _pu(val: object, name: str) -> int:
+        if (
+            type(val) is not str
+            or not val.isascii()
+            or not val.isdigit()
+            or (_len(val) > 1 and val[0] == "0")
+        ):
+            raise FastpathCallError(f"invalid unsigned integer string for {name}: {val!r}")
+        return _int(val, 10)
+
+    def _ps(val: object, name: str) -> int:
+        if type(val) is not str or not val:
+            raise FastpathCallError(f"invalid signed integer string for {name}: {val!r}")
+        if val[0] == "-":
+            digits = val[1:]
+            if not digits or digits[0] == "0" or not digits.isascii() or not digits.isdigit():
+                raise FastpathCallError(f"invalid signed integer string for {name}: {val!r}")
+        elif (_len(val) > 1 and val[0] == "0") or not val.isascii() or not val.isdigit():
+            raise FastpathCallError(f"invalid signed integer string for {name}: {val!r}")
+        return _int(val, 10)
+
+    m0, m1, m2, m3, m4, m5, m6, m7, m8 = meta
+    ex_rate = None if m0 is None else _pu(m0, "meta.exchange_rate_wad")
+    if m1 is not None and (_type(m1) is not _int or m1 < 0):
+        raise FastpathCallError("wsteth_two_hop FFI response meta.gas_used must be uint or null")
+    gas_used: int | None = m1
+    base_fee = None if m2 is None else _pu(m2, "meta.base_fee_wei")
+    gas_cost = None if m3 is None else _pu(m3, "meta.gas_cost_wei")
+    if m4 is not None and (_type(m4) is not _int or m4 < 0):
+        raise FastpathCallError("wsteth_two_hop FFI response meta.atomic_gas_used must be uint")
+    if m5 is not None and (_type(m5) is not _int or m5 < 0):
+        raise FastpathCallError("wsteth_two_hop FFI response meta.competitor_gas_used must be uint")
+    atm_gas: int | None = m4
+    cmp_gas: int | None = m5
+    atm_gc = None if m6 is None else _pu(m6, "meta.atomic_gas_cost_wei")
+    cmp_gc = None if m7 is None else _pu(m7, "meta.competitor_gas_cost_wei")
+    gas_sav = None if m8 is None else _ps(m8, "meta.gas_savings_wei")
+
+    out_rows: list[dict[str, Any]] = []
+    for row in raw_rows:
+        if _type(row) is not _list or _len(row) != 8:
+            raise FastpathCallError("wsteth_two_hop compact row must be an 8-element list")
+        r_out_s, sel_slot, q_cnt, r_stat, pe0, pe1, eth_red_s, be_c = row
+        reth_out = _pu(r_out_s, "row.reth_out_wei")
+        if sel_slot is not None and (_type(sel_slot) is not _int or sel_slot not in (0, 1)):
+            raise FastpathCallError(
+                "wsteth_two_hop compact row.selected_slot must be 0, 1, or null"
+            )
+        if _type(q_cnt) is not _int or q_cnt < 0:
+            raise FastpathCallError("wsteth_two_hop compact row.quoted_pool_count must be uint")
+        if _type(r_stat) is not _str or not r_stat:
+            raise FastpathCallError("wsteth_two_hop compact row.status must be non-empty str")
+        eth_red = None if eth_red_s is None else _pu(eth_red_s, "row.eth_redeemed_wei")
+
+        pool_quotes: dict[str, dict[str, Any]] = {}
+        for pid, pven, pe in ((p0_id, p0_ven, pe0), (p1_id, p1_ven, pe1)):
+            if _type(pe) is not _list:
+                raise FastpathCallError("wsteth_two_hop compact pool entry must be a list")
+            n_pe = _len(pe)
+            if n_pe == 16:
+                (
+                    wst_s,
+                    eth_s,
+                    eff_s,
+                    gs_s,
+                    gs_b,
+                    nbb_s,
+                    gsh_b,
+                    l1_tc,
+                    l1_sg,
+                    l1_ft,
+                    l1_fs_s,
+                    l2_sf,
+                    l2_tc,
+                    l2_sg,
+                    l2_ft,
+                    l2_fs_s,
+                ) = pe
+                wst_i = _pu(wst_s, "pq.wsteth_intermediate_wei")
+                eth_i = _pu(eth_s, "pq.eth_in_wei")
+                eff_w = _pu(eff_s, "pq.effective_eth_per_reth_wad")
+                gs_w = None if gs_s is None else _ps(gs_s, "pq.gross_spread_wei")
+                if gs_b is not None and _type(gs_b) is not _int:
+                    raise FastpathCallError("pq.gross_spread_bps must be int or null")
+                nbb_w = None if nbb_s is None else _ps(nbb_s, "pq.net_before_bribe_wei")
+                if gsh_b is not None and (_type(gsh_b) is not _int or gsh_b < 0):
+                    raise FastpathCallError("pq.gas_share_of_gross_bps must be uint or null")
+                if (
+                    _type(l1_tc) is not _int
+                    or l1_tc < 0
+                    or _type(l1_sg) is not _int
+                    or l1_sg < 0
+                    or (l1_ft is not None and _type(l1_ft) is not _int)
+                    or (l2_sf is not None and (_type(l2_sf) is not _int or l2_sf < 0))
+                    or _type(l2_tc) is not _int
+                    or l2_tc < 0
+                    or _type(l2_sg) is not _int
+                    or l2_sg < 0
+                    or (l2_ft is not None and _type(l2_ft) is not _int)
+                ):
+                    raise FastpathCallError("wsteth_two_hop compact quoted leg int check failed")
+                l1_fs = None if l1_fs_s is None else _pu(l1_fs_s, "leg1.final_sqrt_price")
+                l2_fs = None if l2_fs_s is None else _pu(l2_fs_s, "leg2.final_sqrt_price")
+                pool_quotes[pid] = {
+                    "eth_in_unit": eth_u,
+                    "wsteth_intermediate_unit": wst_u,
+                    "reth_out_unit": ret_u,
+                    "leg1_pool_id": l1_pid,
+                    "leg1_venue": l1_ven,
+                    "leg2_pool_id": pid,
+                    "leg2_venue": pven,
+                    "reth_out_wei": reth_out,
+                    "wsteth_intermediate_wei": wst_i,
+                    "eth_in_wei": eth_i,
+                    "effective_eth_per_reth_wad": eff_w,
+                    "leg1_ticks_crossed": l1_tc,
+                    "leg2_ticks_crossed": l2_tc,
+                    "total_ticks_crossed": l1_tc + l2_tc,
+                    "leg1": {
+                        "pool_id": l1_pid,
+                        "venue": l1_ven,
+                        "protocol": "ekubo",
+                        "input_unit": eth_u,
+                        "output_unit": wst_u,
+                        "wsteth_out_wei": wst_i,
+                        "eth_in_wei": eth_i,
+                        "fee_u64": l1_fee,
+                        "ticks_crossed": l1_tc,
+                        "segments_used": l1_sg,
+                        "final_tick": l1_ft,
+                        "final_sqrt_price": l1_fs,
+                        "status": "quoted",
+                        "counts_toward_direct_5bps_gate": False,
+                        "execution_eligible": False,
+                        "release_permitted": False,
+                        "promotion_evaluated": False,
+                    },
+                    "leg2": {
+                        "pool_id": pid,
+                        "venue": pven,
+                        "protocol": "univ4",
+                        "input_unit": wst_u,
+                        "output_unit": ret_u,
+                        "reth_out_wei": reth_out,
+                        "wsteth_in_wei": wst_i,
+                        "swap_fee_pips": l2_sf,
+                        "ticks_crossed": l2_tc,
+                        "segments_used": l2_sg,
+                        "final_tick": l2_ft,
+                        "final_sqrt_price": l2_fs,
+                        "status": "quoted",
+                        "counts_toward_direct_5bps_gate": False,
+                        "execution_eligible": False,
+                        "release_permitted": False,
+                        "promotion_evaluated": False,
+                    },
+                    "exchange_rate_wad": ex_rate,
+                    "eth_redeemed_wei": eth_red,
+                    "gross_spread_wei": gs_w,
+                    "gross_spread_bps": gs_b,
+                    "gas_used": gas_used,
+                    "base_fee_wei": base_fee,
+                    "gas_cost_wei": gas_cost,
+                    "net_before_bribe_wei": nbb_w,
+                    "gas_share_of_gross_bps": gsh_b,
+                    "status": "quoted",
+                    "failed_leg": None,
+                    "counts_toward_direct_5bps_gate": False,
+                    "execution_eligible": False,
+                    "release_permitted": False,
+                    "promotion_evaluated": False,
+                }
+            elif n_pe == 4:
+                p_stat, f_leg, l2_sf, l2_stat = pe
+                if (
+                    _type(p_stat) is not _str
+                    or not p_stat
+                    or (
+                        f_leg is not None and (_type(f_leg) is not _str or f_leg not in failed_legs)
+                    )
+                    or (l2_sf is not None and (_type(l2_sf) is not _int or l2_sf < 0))
+                    or _type(l2_stat) is not _str
+                    or not l2_stat
+                ):
+                    raise FastpathCallError("wsteth_two_hop compact leg2-failed entry invalid")
+                pool_quotes[pid] = {
+                    "eth_in_unit": eth_u,
+                    "wsteth_intermediate_unit": wst_u,
+                    "reth_out_unit": ret_u,
+                    "leg1_pool_id": l1_pid,
+                    "leg1_venue": l1_ven,
+                    "leg2_pool_id": pid,
+                    "leg2_venue": pven,
+                    "reth_out_wei": reth_out,
+                    "wsteth_intermediate_wei": None,
+                    "eth_in_wei": None,
+                    "effective_eth_per_reth_wad": None,
+                    "leg1_ticks_crossed": 0,
+                    "leg2_ticks_crossed": 0,
+                    "total_ticks_crossed": 0,
+                    "leg1": None,
+                    "leg2": {
+                        "pool_id": pid,
+                        "venue": pven,
+                        "protocol": "univ4",
+                        "input_unit": wst_u,
+                        "output_unit": ret_u,
+                        "reth_out_wei": reth_out,
+                        "wsteth_in_wei": None,
+                        "swap_fee_pips": l2_sf,
+                        "ticks_crossed": 0,
+                        "segments_used": 0,
+                        "final_tick": None,
+                        "final_sqrt_price": None,
+                        "status": l2_stat,
+                        "counts_toward_direct_5bps_gate": False,
+                        "execution_eligible": False,
+                        "release_permitted": False,
+                        "promotion_evaluated": False,
+                    },
+                    "exchange_rate_wad": ex_rate,
+                    "eth_redeemed_wei": None,
+                    "gross_spread_wei": None,
+                    "gross_spread_bps": None,
+                    "gas_used": gas_used,
+                    "base_fee_wei": base_fee,
+                    "gas_cost_wei": None,
+                    "net_before_bribe_wei": None,
+                    "gas_share_of_gross_bps": None,
+                    "status": p_stat,
+                    "failed_leg": f_leg,
+                    "counts_toward_direct_5bps_gate": False,
+                    "execution_eligible": False,
+                    "release_permitted": False,
+                    "promotion_evaluated": False,
+                }
+            elif n_pe == 2:
+                p_stat, f_leg = pe
+                if (
+                    _type(p_stat) is not _str
+                    or not p_stat
+                    or (
+                        f_leg is not None and (_type(f_leg) is not _str or f_leg not in failed_legs)
+                    )
+                ):
+                    raise FastpathCallError("wsteth_two_hop compact placeholder entry invalid")
+                pool_quotes[pid] = {
+                    "eth_in_unit": eth_u,
+                    "wsteth_intermediate_unit": wst_u,
+                    "reth_out_unit": ret_u,
+                    "leg1_pool_id": l1_pid,
+                    "leg1_venue": l1_ven,
+                    "leg2_pool_id": pid,
+                    "leg2_venue": pven,
+                    "reth_out_wei": reth_out,
+                    "wsteth_intermediate_wei": None,
+                    "eth_in_wei": None,
+                    "effective_eth_per_reth_wad": None,
+                    "leg1_ticks_crossed": 0,
+                    "leg2_ticks_crossed": 0,
+                    "total_ticks_crossed": 0,
+                    "leg1": None,
+                    "leg2": None,
+                    "exchange_rate_wad": ex_rate,
+                    "eth_redeemed_wei": None,
+                    "gross_spread_wei": None,
+                    "gross_spread_bps": None,
+                    "gas_used": gas_used,
+                    "base_fee_wei": base_fee,
+                    "gas_cost_wei": None,
+                    "net_before_bribe_wei": None,
+                    "gas_share_of_gross_bps": None,
+                    "status": p_stat,
+                    "failed_leg": f_leg,
+                    "counts_toward_direct_5bps_gate": False,
+                    "execution_eligible": False,
+                    "release_permitted": False,
+                    "promotion_evaluated": False,
+                }
+            elif n_pe == 11:
+                (
+                    p_stat,
+                    f_leg,
+                    wst_s,
+                    l2_sf,
+                    l2_tc,
+                    l2_sg,
+                    l2_ft,
+                    l2_fs_s,
+                    l2_stat,
+                    l1_stat,
+                    l1_fee_opt,
+                ) = pe
+                if (
+                    _type(p_stat) is not _str
+                    or not p_stat
+                    or (
+                        f_leg is not None and (_type(f_leg) is not _str or f_leg not in failed_legs)
+                    )
+                    or (l2_sf is not None and (_type(l2_sf) is not _int or l2_sf < 0))
+                    or _type(l2_tc) is not _int
+                    or l2_tc < 0
+                    or _type(l2_sg) is not _int
+                    or l2_sg < 0
+                    or (l2_ft is not None and _type(l2_ft) is not _int)
+                    or _type(l2_stat) is not _str
+                    or not l2_stat
+                    or _type(l1_stat) is not _str
+                    or not l1_stat
+                    or (
+                        l1_fee_opt is not None and (_type(l1_fee_opt) is not _int or l1_fee_opt < 0)
+                    )
+                ):
+                    raise FastpathCallError("wsteth_two_hop compact leg1-failed entry invalid")
+                wst_i = _pu(wst_s, "pq.wsteth_intermediate_wei")
+                l2_fs = None if l2_fs_s is None else _pu(l2_fs_s, "leg2.final_sqrt_price")
+                pool_quotes[pid] = {
+                    "eth_in_unit": eth_u,
+                    "wsteth_intermediate_unit": wst_u,
+                    "reth_out_unit": ret_u,
+                    "leg1_pool_id": l1_pid,
+                    "leg1_venue": l1_ven,
+                    "leg2_pool_id": pid,
+                    "leg2_venue": pven,
+                    "reth_out_wei": reth_out,
+                    "wsteth_intermediate_wei": wst_i,
+                    "eth_in_wei": None,
+                    "effective_eth_per_reth_wad": None,
+                    "leg1_ticks_crossed": 0,
+                    "leg2_ticks_crossed": l2_tc,
+                    "total_ticks_crossed": 0,
+                    "leg1": {
+                        "pool_id": l1_pid,
+                        "venue": l1_ven,
+                        "protocol": "ekubo",
+                        "input_unit": eth_u,
+                        "output_unit": wst_u,
+                        "wsteth_out_wei": wst_i,
+                        "eth_in_wei": None,
+                        "fee_u64": l1_fee_opt,
+                        "ticks_crossed": 0,
+                        "segments_used": 0,
+                        "final_tick": None,
+                        "final_sqrt_price": None,
+                        "status": l1_stat,
+                        "counts_toward_direct_5bps_gate": False,
+                        "execution_eligible": False,
+                        "release_permitted": False,
+                        "promotion_evaluated": False,
+                    },
+                    "leg2": {
+                        "pool_id": pid,
+                        "venue": pven,
+                        "protocol": "univ4",
+                        "input_unit": wst_u,
+                        "output_unit": ret_u,
+                        "reth_out_wei": reth_out,
+                        "wsteth_in_wei": wst_i,
+                        "swap_fee_pips": l2_sf,
+                        "ticks_crossed": l2_tc,
+                        "segments_used": l2_sg,
+                        "final_tick": l2_ft,
+                        "final_sqrt_price": l2_fs,
+                        "status": l2_stat,
+                        "counts_toward_direct_5bps_gate": False,
+                        "execution_eligible": False,
+                        "release_permitted": False,
+                        "promotion_evaluated": False,
+                    },
+                    "exchange_rate_wad": ex_rate,
+                    "eth_redeemed_wei": None,
+                    "gross_spread_wei": None,
+                    "gross_spread_bps": None,
+                    "gas_used": gas_used,
+                    "base_fee_wei": base_fee,
+                    "gas_cost_wei": None,
+                    "net_before_bribe_wei": None,
+                    "gas_share_of_gross_bps": None,
+                    "status": p_stat,
+                    "failed_leg": f_leg,
+                    "counts_toward_direct_5bps_gate": False,
+                    "execution_eligible": False,
+                    "release_permitted": False,
+                    "promotion_evaluated": False,
+                }
+            else:
+                raise FastpathCallError(
+                    f"wsteth_two_hop compact pool entry has invalid length {n_pe}"
+                )
+
+        if sel_slot is None:
+            sel_pid: str | None = None
+            sel_ven: str | None = None
+            sel_q: dict[str, Any] | None = None
+            sel_eth: int | None = None
+            sel_wst: int | None = None
+        else:
+            sel_pid = p0_id if sel_slot == 0 else p1_id
+            sel_ven = p0_ven if sel_slot == 0 else p1_ven
+            sel_q = pool_quotes[sel_pid]
+            sel_eth = sel_q["eth_in_wei"]
+            sel_wst = sel_q["wsteth_intermediate_wei"]
+            if sel_eth is None or sel_wst is None:
+                raise FastpathCallError(
+                    "wsteth_two_hop compact selected_slot points to unquoted pool"
+                )
+
+        if be_c is None:
+            be_out: dict[str, Any] | None = None
+        else:
+            if (
+                _type(be_c) is not _list
+                or _len(be_c) != 6
+                or sel_q is None
+                or sel_eth is None
+                or sel_q["gross_spread_wei"] is None
+                or base_fee is None
+                or atm_gas is None
+                or cmp_gas is None
+                or atm_gc is None
+                or cmp_gc is None
+                or gas_sav is None
+            ):
+                raise FastpathCallError("wsteth_two_hop compact gas_breakeven invalid")
+            a_net_s, c_net_s, a_be_bps, c_be_bps, a_prof, c_prof = be_c
+            if (
+                _type(a_be_bps) is not _int
+                or a_be_bps < 0
+                or _type(c_be_bps) is not _int
+                or c_be_bps < 0
+                or _type(a_prof) is not _bool
+                or _type(c_prof) is not _bool
+            ):
+                raise FastpathCallError("wsteth_two_hop compact gas_breakeven field type invalid")
+            be_out = {
+                "eth_in_unit": eth_u,
+                "reth_out_unit": ret_u,
+                "reth_out_wei": reth_out,
+                "eth_in_wei": sel_eth,
+                "gross_spread_wei": sel_q["gross_spread_wei"],
+                "base_fee_wei": base_fee,
+                "atomic_gas_used": atm_gas,
+                "competitor_gas_used": cmp_gas,
+                "atomic_gas_cost_wei": atm_gc,
+                "competitor_gas_cost_wei": cmp_gc,
+                "gas_savings_wei": gas_sav,
+                "atomic_net_before_bribe_wei": _ps(a_net_s, "be.atomic_net_before_bribe_wei"),
+                "competitor_net_before_bribe_wei": _ps(
+                    c_net_s, "be.competitor_net_before_bribe_wei"
+                ),
+                "atomic_breakeven_spread_bps": a_be_bps,
+                "competitor_breakeven_spread_bps": c_be_bps,
+                "atomic_profitable": a_prof,
+                "competitor_profitable": c_prof,
+                "counts_toward_direct_5bps_gate": False,
+                "execution_eligible": False,
+                "release_permitted": False,
+                "promotion_evaluated": False,
+            }
+
+        out_rows.append(
+            {
+                "eth_in_unit": eth_u,
+                "wsteth_intermediate_unit": wst_u,
+                "reth_out_unit": ret_u,
+                "reth_out_wei": reth_out,
+                "selected_v4_pool_id": sel_pid,
+                "selected_v4_venue": sel_ven,
+                "eth_in_wei": sel_eth,
+                "wsteth_intermediate_wei": sel_wst,
+                "selected_quote": sel_q,
+                "pool_quotes": pool_quotes,
+                "gas_breakeven": be_out,
+                "quoted_pool_count": q_cnt,
+                "evaluated_pool_count": 2,
+                "status": r_stat,
+                "counts_toward_direct_5bps_gate": False,
+                "execution_eligible": False,
+                "release_permitted": False,
+                "promotion_evaluated": False,
+            }
+        )
+
+    return {
+        "schema": _WSTETH_TWO_HOP_SCHEMA,
+        "eth_in_unit": eth_u,
+        "wsteth_intermediate_unit": wst_u,
+        "reth_out_unit": ret_u,
+        "leg1_pool_id": l1_pid,
+        "leg2_pool_ids": [p0_id, p1_id],
+        "max_ticks": max_ticks,
+        "results": out_rows,
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -1989,12 +3106,57 @@ class FastpathBridge:
             raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
         if type(request) is not dict and not isinstance(request, Mapping):
             raise TypeError("request must be a mapping")
+        if "compact_wire" in request:
+            raise FastpathCallError("unknown field `compact_wire` in wsteth_two_hop request")
 
         sanitized = _sanitize_wsteth_two_hop_value(request, "request")
+        if type(sanitized) is not dict:
+            raise TypeError("request must be a mapping")
+        wire_payload = dict(sanitized)
+        wire_payload["compact_wire"] = True
         try:
-            encoded = _COMPACT_JSON_ENCODER.encode(sanitized).encode("utf-8")
+            encoded = pydantic_core.to_json(wire_payload)
         except (TypeError, ValueError) as exc:
             raise FastpathCallError(f"invalid wstETH two-hop FFI request payload: {exc}") from exc
 
-        result = self._call_json_c_abi(self._eval_wsteth_two_hop_fn, symbol, encoded)
-        return _decode_wsteth_two_hop_result(result)
+        if b"\x00" in encoded:
+            raise FastpathCallError(f"{symbol} request payload contains interior NUL byte")
+
+        ptr: int | None = self._eval_wsteth_two_hop_fn(encoded)
+        if not ptr:
+            raise FastpathCallError(f"{symbol} returned null pointer")
+
+        try:
+            raw_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+        finally:
+            self._free_fn(ptr)
+
+        if raw_bytes is None:
+            raise FastpathCallError(f"{symbol} returned empty C string")
+
+        try:
+            decoded: object = pydantic_core.from_json(
+                raw_bytes, allow_inf_nan=False, cache_strings="all"
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid JSON from {symbol}: {exc}") from exc
+
+        if type(decoded) is not dict:
+            raise FastpathCallError(f"{symbol} response must be a JSON object")
+        if decoded.get("ok") is not True:
+            raise FastpathCallError(str(decoded.get("error", f"unknown {symbol} error")))
+
+        result = decoded.get("result")
+        if type(result) is not dict:
+            raise FastpathCallError(f"{symbol} response result must be a JSON object")
+
+        if result.get("schema") == _WSTETH_TWO_HOP_COMPACT_SCHEMA:
+            return _decode_wsteth_two_hop_compact(result)
+
+        validated = _decode_wsteth_two_hop_result_inplace(result)
+        if validated is not None:
+            return validated
+
+        # Re-parse clean unmutated bytes so the reference decoder reports exact field diagnostics.
+        clean_decoded: Any = pydantic_core.from_json(raw_bytes, allow_inf_nan=False)
+        return _decode_wsteth_two_hop_result(clean_decoded["result"])

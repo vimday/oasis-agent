@@ -43,13 +43,12 @@ use thiserror::Error;
 use crate::cl_depth::{
     BPS_SCALE, EKUBO_MAX_TICK, EKUBO_MIN_TICK, FEE_PIPS_DENOMINATOR, MANTISSA_MASK, Q64,
     UINT96_MAX, UNISWAP_MAX_TICK, UNISWAP_MIN_TICK, UNIV4_MAX_PACKED_PROTOCOL_FEE,
-    UNIV4_MAX_PROTOCOL_FEE_PIPS, WAD, calculate_univ4_swap_fee,
-    ekubo_tick_to_fixed_sqrt_ratio_x128, ekubo_to_fixed_x128, uniswap_tick_to_sqrt_price_x96,
+    UNIV4_MAX_PROTOCOL_FEE_PIPS, WAD, calculate_univ4_swap_fee, ekubo_to_fixed_x128,
 };
-use crate::pool_math::{amount0_delta, amount1_delta};
-use crate::u256_math::{U256, U512, div_rem_u512, mul_div_down, mul_div_up, mul_u256_to_u512};
+use crate::u256_math::{U256, U512, mul_u256_to_u512};
 
 pub const WSTETH_TWO_HOP_SCHEMA: &str = "oasis.rust-wsteth-two-hop-eval.v1";
+pub const WSTETH_TWO_HOP_COMPACT_SCHEMA: &str = "oasis.rust-wsteth-two-hop-eval.compact.v1";
 pub const ETH_IN_UNIT: &str = "ETH_wei";
 pub const WSTETH_INTERMEDIATE_UNIT: &str = "wstETH_wei";
 pub const RETH_OUT_UNIT: &str = "rETH_wei";
@@ -192,77 +191,125 @@ impl SignedU256 {
 
     #[must_use]
     pub fn to_dec_string(self) -> String {
-        if self.mag.is_zero() {
-            return String::from("0");
-        }
-        if self.neg {
-            format!("-{}", self.mag.to_dec_string())
-        } else {
-            self.mag.to_dec_string()
-        }
+        let mut buf = [0u8; 81];
+        let idx = format_signed_u256_into(self.neg, self.mag, &mut buf);
+        std::str::from_utf8(&buf[idx..])
+            .expect("ASCII signed decimal digits")
+            .to_owned()
     }
 }
 
 impl Serialize for SignedU256 {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if let Some(mag_u128) = self.mag.to_u128() {
-            return serialize_signed_u128_dec(self.neg, mag_u128, serializer);
-        }
-        serializer.serialize_str(&self.to_dec_string())
+        let mut buf = [0u8; 81];
+        let idx = format_signed_u256_into(self.neg, self.mag, &mut buf);
+        let s = std::str::from_utf8(&buf[idx..]).expect("ASCII signed decimal digits");
+        serializer.serialize_str(s)
     }
 }
 
-#[inline]
-fn serialize_u128_dec<S: Serializer>(val: u128, serializer: S) -> Result<S::Ok, S::Error> {
-    let mut buf = [0u8; 40];
-    let mut n = val;
-    let mut idx = buf.len();
-    loop {
-        idx -= 1;
-        buf[idx] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+const E19_U64: u64 = 10_000_000_000_000_000_000;
+const E19_U128: u128 = 10_000_000_000_000_000_000;
+
+#[inline(always)]
+fn write_u64_unpadded(mut n: u64, buf: &mut [u8], mut idx: usize) -> usize {
+    while n >= 100 {
+        let d = ((n % 100) as usize) * 2;
+        n /= 100;
+        idx -= 2;
+        buf[idx] = DEC_DIGITS_LUT[d];
+        buf[idx + 1] = DEC_DIGITS_LUT[d + 1];
     }
-    let s = std::str::from_utf8(&buf[idx..]).expect("ASCII decimal digits");
-    serializer.serialize_str(s)
+    if n >= 10 {
+        let d = (n as usize) * 2;
+        idx -= 2;
+        buf[idx] = DEC_DIGITS_LUT[d];
+        buf[idx + 1] = DEC_DIGITS_LUT[d + 1];
+    } else {
+        idx -= 1;
+        buf[idx] = b'0' + (n as u8);
+    }
+    idx
+}
+
+#[inline(always)]
+fn write_u64_padded19(mut n: u64, buf: &mut [u8], mut idx: usize) -> usize {
+    for _ in 0..9 {
+        let d = ((n % 100) as usize) * 2;
+        n /= 100;
+        idx -= 2;
+        buf[idx] = DEC_DIGITS_LUT[d];
+        buf[idx + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    idx -= 1;
+    buf[idx] = b'0' + (n as u8);
+    idx
 }
 
 #[inline]
-fn serialize_signed_u128_dec<S: Serializer>(
-    neg: bool,
-    mag: u128,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    if mag == 0 {
-        return serializer.serialize_str("0");
-    }
-    let mut buf = [0u8; 41];
-    let mut n = mag;
+fn format_u128_into(val: u128, buf: &mut [u8]) -> usize {
     let mut idx = buf.len();
-    loop {
-        idx -= 1;
-        buf[idx] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+    if val < E19_U128 {
+        return write_u64_unpadded(val as u64, buf, idx);
     }
+    let lo = (val % E19_U128) as u64;
+    let hi = val / E19_U128;
+    idx = write_u64_padded19(lo, buf, idx);
+    if hi < E19_U128 {
+        return write_u64_unpadded(hi as u64, buf, idx);
+    }
+    let mid = (hi % E19_U128) as u64;
+    let top = (hi / E19_U128) as u64;
+    idx = write_u64_padded19(mid, buf, idx);
+    write_u64_unpadded(top, buf, idx)
+}
+
+#[inline]
+fn format_u256_into(val: U256, buf: &mut [u8]) -> usize {
+    if val.0[2] == 0 && val.0[3] == 0 {
+        let v128 = u128::from(val.0[0]) | (u128::from(val.0[1]) << 64);
+        return format_u128_into(v128, buf);
+    }
+    let mut limbs = val.0;
+    let mut idx = buf.len();
+    while limbs[3] != 0 || limbs[2] != 0 || limbs[1] != 0 || limbs[0] >= E19_U64 {
+        let mut rem = 0u128;
+        for limb in limbs.iter_mut().rev() {
+            let cur = (rem << 64) | u128::from(*limb);
+            *limb = (cur / E19_U128) as u64;
+            rem = cur % E19_U128;
+        }
+        idx = write_u64_padded19(rem as u64, buf, idx);
+    }
+    write_u64_unpadded(limbs[0], buf, idx)
+}
+
+#[inline]
+fn format_signed_u256_into(neg: bool, mag: U256, buf: &mut [u8; 81]) -> usize {
+    if mag.is_zero() {
+        buf[80] = b'0';
+        return 80;
+    }
+    let mut idx = format_u256_into(mag, buf);
     if neg {
         idx -= 1;
         buf[idx] = b'-';
     }
-    let s = std::str::from_utf8(&buf[idx..]).expect("ASCII signed decimal digits");
-    serializer.serialize_str(s)
+    idx
 }
 
 #[inline]
 fn serialize_u256_fast<S: Serializer>(val: &U256, serializer: S) -> Result<S::Ok, S::Error> {
-    if let Some(v) = val.to_u128() {
-        return serialize_u128_dec(v, serializer);
-    }
-    serializer.serialize_str(&val.to_dec_string())
+    let mut buf = [0u8; 80];
+    let idx = format_u256_into(*val, &mut buf);
+    let s = std::str::from_utf8(&buf[idx..]).expect("ASCII decimal digits");
+    serializer.serialize_str(s)
 }
 
 #[inline]
@@ -343,7 +390,35 @@ fn parse_strict_u256_str(s: &str) -> Result<U256, &'static str> {
     if !is_canonical_unsigned_decimal(s) {
         return Err("expected canonical unsigned base-10 integer string");
     }
-    U256::from_dec_str(s).map_err(|_| "U256 overflow")
+    if s.len() <= 38 {
+        let v = s.parse::<u128>().map_err(|_| "U256 overflow")?;
+        return Ok(U256::from_u128(v));
+    }
+    let bytes = s.as_bytes();
+    let mut acc = U256::ZERO;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let end = (pos + 18).min(bytes.len());
+        let chunk_len = end - pos;
+        let mut chunk_val = 0u64;
+        for &b in &bytes[pos..end] {
+            chunk_val = chunk_val * 10 + u64::from(b - b'0');
+        }
+        let mult = 10u64.pow(chunk_len as u32);
+        let mut carry = u128::from(chunk_val);
+        let mut out = [0u64; 4];
+        for i in 0..4 {
+            let prod = u128::from(acc.0[i]) * u128::from(mult) + carry;
+            out[i] = prod as u64;
+            carry = prod >> 64;
+        }
+        if carry != 0 {
+            return Err("U256 overflow");
+        }
+        acc = U256(out);
+        pos = end;
+    }
+    Ok(acc)
 }
 
 mod serde_strict_i32 {
@@ -939,6 +1014,8 @@ pub struct WstethTwoHopRequest {
     pub atomic_gas_used: Option<u64>,
     #[serde(default, with = "serde_strict_opt_u64")]
     pub competitor_gas_used: Option<u64>,
+    #[serde(default)]
+    pub compact_wire: bool,
 }
 
 /// Leg 1 (`ETH -> wstETH` on Ekubo Core) exact-output quote details.
@@ -953,7 +1030,7 @@ pub struct Leg1EkuboQuote {
     pub wsteth_out_wei: U256,
     #[serde(serialize_with = "serialize_opt_u256_fast")]
     pub eth_in_wei: Option<U256>,
-    pub fee_u64: u64,
+    pub fee_u64: Option<u64>,
     pub ticks_crossed: usize,
     pub segments_used: usize,
     pub final_tick: Option<i32>,
@@ -1093,7 +1170,7 @@ pub struct WstethTwoHopSizeSelection {
 }
 
 /// Top-level batched response returned by `evaluate_wsteth_two_hop` and FFI.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WstethTwoHopResponse {
     pub schema: &'static str,
     pub eth_in_unit: &'static str,
@@ -1107,6 +1184,252 @@ pub struct WstethTwoHopResponse {
     pub execution_eligible: bool,
     pub release_permitted: bool,
     pub promotion_evaluated: bool,
+    compact_wire: bool,
+}
+
+struct FastU256(U256);
+
+impl Serialize for FastU256 {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_u256_fast(&self.0, serializer)
+    }
+}
+
+struct FastOptU256(Option<U256>);
+
+impl Serialize for FastOptU256 {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_opt_u256_fast(&self.0, serializer)
+    }
+}
+
+struct CompactPoolQuote<'a>(&'a WstethTwoHopPoolQuote);
+
+impl Serialize for CompactPoolQuote<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let q = self.0;
+        if q.status == "quoted"
+            && q.failed_leg.is_none()
+            && let (Some(l1), Some(l2), Some(wst), Some(eth_in), Some(eff)) = (
+                &q.leg1,
+                &q.leg2,
+                q.wsteth_intermediate_wei,
+                q.eth_in_wei,
+                q.effective_eth_per_reth_wad,
+            )
+        {
+            let mut seq = serializer.serialize_seq(Some(16))?;
+            seq.serialize_element(&FastU256(wst))?;
+            seq.serialize_element(&FastU256(eth_in))?;
+            seq.serialize_element(&FastU256(eff))?;
+            seq.serialize_element(&q.gross_spread_wei)?;
+            seq.serialize_element(&q.gross_spread_bps)?;
+            seq.serialize_element(&q.net_before_bribe_wei)?;
+            seq.serialize_element(&q.gas_share_of_gross_bps)?;
+            seq.serialize_element(&l1.ticks_crossed)?;
+            seq.serialize_element(&l1.segments_used)?;
+            seq.serialize_element(&l1.final_tick)?;
+            seq.serialize_element(&FastOptU256(l1.final_sqrt_price))?;
+            seq.serialize_element(&l2.swap_fee_pips)?;
+            seq.serialize_element(&l2.ticks_crossed)?;
+            seq.serialize_element(&l2.segments_used)?;
+            seq.serialize_element(&l2.final_tick)?;
+            seq.serialize_element(&FastOptU256(l2.final_sqrt_price))?;
+            return seq.end();
+        }
+        match (&q.leg1, &q.leg2) {
+            (None, None) => {
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element(&q.status)?;
+                seq.serialize_element(&q.failed_leg)?;
+                seq.end()
+            }
+            (None, Some(l2)) => {
+                let mut seq = serializer.serialize_seq(Some(4))?;
+                seq.serialize_element(&q.status)?;
+                seq.serialize_element(&q.failed_leg)?;
+                seq.serialize_element(&l2.swap_fee_pips)?;
+                seq.serialize_element(&l2.status)?;
+                seq.end()
+            }
+            (Some(l1), Some(l2)) => {
+                let mut seq = serializer.serialize_seq(Some(11))?;
+                seq.serialize_element(&q.status)?;
+                seq.serialize_element(&q.failed_leg)?;
+                seq.serialize_element(&FastOptU256(q.wsteth_intermediate_wei))?;
+                seq.serialize_element(&l2.swap_fee_pips)?;
+                seq.serialize_element(&l2.ticks_crossed)?;
+                seq.serialize_element(&l2.segments_used)?;
+                seq.serialize_element(&l2.final_tick)?;
+                seq.serialize_element(&FastOptU256(l2.final_sqrt_price))?;
+                seq.serialize_element(&l2.status)?;
+                seq.serialize_element(&l1.status)?;
+                seq.serialize_element(&l1.fee_u64)?;
+                seq.end()
+            }
+            (Some(_), None) => Err(serde::ser::Error::custom(
+                "invalid pool quote state: leg1 present without leg2",
+            )),
+        }
+    }
+}
+
+struct CompactBreakeven<'a>(&'a GasBreakevenComparison);
+
+impl Serialize for CompactBreakeven<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let be = self.0;
+        let mut seq = serializer.serialize_seq(Some(6))?;
+        seq.serialize_element(&be.atomic_net_before_bribe_wei)?;
+        seq.serialize_element(&be.competitor_net_before_bribe_wei)?;
+        seq.serialize_element(&be.atomic_breakeven_spread_bps)?;
+        seq.serialize_element(&be.competitor_breakeven_spread_bps)?;
+        seq.serialize_element(&be.atomic_profitable)?;
+        seq.serialize_element(&be.competitor_profitable)?;
+        seq.end()
+    }
+}
+
+struct CompactRow<'a>(&'a WstethTwoHopSizeSelection);
+
+impl Serialize for CompactRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let row = self.0;
+        let p0 = row
+            .pool_quotes
+            .get(CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS[0])
+            .ok_or_else(|| serde::ser::Error::custom("missing canonical secondary pool quote"))?;
+        let p1 = row
+            .pool_quotes
+            .get(CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS[1])
+            .ok_or_else(|| serde::ser::Error::custom("missing canonical primary pool quote"))?;
+        let sel_slot = row.selected_v4_pool_id.and_then(|pid| {
+            CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS
+                .iter()
+                .position(|&c| c == pid)
+        });
+        let eth_redeemed = p0.eth_redeemed_wei.or(p1.eth_redeemed_wei);
+        let be = row.gas_breakeven.as_ref().map(CompactBreakeven);
+
+        let mut seq = serializer.serialize_seq(Some(8))?;
+        seq.serialize_element(&FastU256(row.reth_out_wei))?;
+        seq.serialize_element(&sel_slot)?;
+        seq.serialize_element(&row.quoted_pool_count)?;
+        seq.serialize_element(&row.status)?;
+        seq.serialize_element(&CompactPoolQuote(p0))?;
+        seq.serialize_element(&CompactPoolQuote(p1))?;
+        seq.serialize_element(&FastOptU256(eth_redeemed))?;
+        seq.serialize_element(&be)?;
+        seq.end()
+    }
+}
+
+struct CompactRows<'a>(&'a [WstethTwoHopSizeSelection]);
+
+impl Serialize for CompactRows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for row in self.0 {
+            seq.serialize_element(&CompactRow(row))?;
+        }
+        seq.end()
+    }
+}
+
+struct CompactMeta<'a>(&'a WstethTwoHopResponse);
+
+impl Serialize for CompactMeta<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let resp = self.0;
+        let first_pq = resp
+            .results
+            .first()
+            .and_then(|r| r.pool_quotes.get(CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS[0]));
+        let ex_rate = first_pq.and_then(|q| q.exchange_rate_wad);
+        let gas_used = first_pq.and_then(|q| q.gas_used);
+        let base_fee = first_pq.and_then(|q| q.base_fee_wei);
+        let gas_cost = resp.results.iter().find_map(|r| {
+            r.pool_quotes.values().find_map(|q| {
+                if q.status == "quoted" {
+                    q.gas_cost_wei
+                } else {
+                    None
+                }
+            })
+        });
+        let first_be = resp.results.iter().find_map(|r| r.gas_breakeven.as_ref());
+
+        let mut seq = serializer.serialize_seq(Some(9))?;
+        seq.serialize_element(&FastOptU256(ex_rate))?;
+        seq.serialize_element(&gas_used)?;
+        seq.serialize_element(&FastOptU256(base_fee))?;
+        seq.serialize_element(&FastOptU256(gas_cost))?;
+        seq.serialize_element(&first_be.map(|b| b.atomic_gas_used))?;
+        seq.serialize_element(&first_be.map(|b| b.competitor_gas_used))?;
+        seq.serialize_element(&FastOptU256(first_be.map(|b| b.atomic_gas_cost_wei)))?;
+        seq.serialize_element(&FastOptU256(first_be.map(|b| b.competitor_gas_cost_wei)))?;
+        seq.serialize_element(&first_be.map(|b| b.gas_savings_wei))?;
+        seq.end()
+    }
+}
+
+impl Serialize for WstethTwoHopResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        if self.compact_wire {
+            let mut st = serializer.serialize_struct("WstethTwoHopResponseCompact", 16)?;
+            st.serialize_field("schema", WSTETH_TWO_HOP_COMPACT_SCHEMA)?;
+            st.serialize_field("eth_in_unit", self.eth_in_unit)?;
+            st.serialize_field("wsteth_intermediate_unit", self.wsteth_intermediate_unit)?;
+            st.serialize_field("reth_out_unit", self.reth_out_unit)?;
+            st.serialize_field("leg1_pool_id", self.leg1_pool_id)?;
+            st.serialize_field("leg1_venue", EKUBO_ETH_WSTETH_VENUE)?;
+            st.serialize_field("leg1_fee_u64", &EKUBO_ETH_WSTETH_FEE_U64)?;
+            st.serialize_field("leg2_pool_ids", &self.leg2_pool_ids)?;
+            st.serialize_field(
+                "leg2_venues",
+                &[
+                    UNIV4_WSTETH_RETH_SECONDARY_VENUE,
+                    UNIV4_WSTETH_RETH_PRIMARY_VENUE,
+                ],
+            )?;
+            st.serialize_field("max_ticks", &self.max_ticks)?;
+            st.serialize_field("meta", &CompactMeta(self))?;
+            st.serialize_field("rows", &CompactRows(&self.results))?;
+            st.serialize_field(
+                "counts_toward_direct_5bps_gate",
+                &self.counts_toward_direct_5bps_gate,
+            )?;
+            st.serialize_field("execution_eligible", &self.execution_eligible)?;
+            st.serialize_field("release_permitted", &self.release_permitted)?;
+            st.serialize_field("promotion_evaluated", &self.promotion_evaluated)?;
+            return st.end();
+        }
+        let mut st = serializer.serialize_struct("WstethTwoHopResponse", 12)?;
+        st.serialize_field("schema", self.schema)?;
+        st.serialize_field("eth_in_unit", self.eth_in_unit)?;
+        st.serialize_field("wsteth_intermediate_unit", self.wsteth_intermediate_unit)?;
+        st.serialize_field("reth_out_unit", self.reth_out_unit)?;
+        st.serialize_field("leg1_pool_id", self.leg1_pool_id)?;
+        st.serialize_field("leg2_pool_ids", &self.leg2_pool_ids)?;
+        st.serialize_field("max_ticks", &self.max_ticks)?;
+        st.serialize_field("results", &self.results)?;
+        st.serialize_field(
+            "counts_toward_direct_5bps_gate",
+            &self.counts_toward_direct_5bps_gate,
+        )?;
+        st.serialize_field("execution_eligible", &self.execution_eligible)?;
+        st.serialize_field("release_permitted", &self.release_permitted)?;
+        st.serialize_field("promotion_evaluated", &self.promotion_evaluated)?;
+        st.end()
+    }
 }
 
 // --------------------------------------------------------------------------- internal validated state
@@ -1124,6 +1447,7 @@ struct TickSegment {
     tick_upper: i32,
     sqrt_price_start: U256,
     sqrt_price_end: U256,
+    sqrt_price_tick_upper: U256,
     liquidity: u128,
     fee_num: u128,
     fee_den: u128,
@@ -1132,6 +1456,10 @@ struct TickSegment {
     verified_lower_boundary: bool,
     step_cap: U256,
     full_step_cost: Option<U256>,
+    prefix_cap_before: U512,
+    prefix_cap_after: U512,
+    prefix_cost_before: Option<U256>,
+    prefix_ticks_before: usize,
 }
 
 struct SegmentSpec {
@@ -1139,6 +1467,7 @@ struct SegmentSpec {
     tick_upper: i32,
     sqrt_price_start: U256,
     sqrt_price_end: U256,
+    sqrt_price_tick_upper: U256,
     liquidity: u128,
     fee_num: u128,
     fee_den: u128,
@@ -1153,6 +1482,7 @@ fn make_segment(spec: SegmentSpec) -> Result<TickSegment, WstethTwoHopError> {
         tick_upper,
         sqrt_price_start,
         sqrt_price_end,
+        sqrt_price_tick_upper,
         liquidity,
         fee_num,
         fee_den,
@@ -1167,13 +1497,12 @@ fn make_segment(spec: SegmentSpec) -> Result<TickSegment, WstethTwoHopError> {
             let diff = sqrt_price_start
                 .checked_sub(sqrt_price_end)
                 .ok_or(WstethTwoHopError::Overflow("ekubo_step_cap_diff"))?;
-            let prod = mul_u256_to_u512(U256::from_u128(liquidity), diff);
+            let prod = mul_u256_to_u512_fast(U256::from_u128(liquidity), diff);
             prod.checked_shr(128)
                 .and_then(|v| v.to_u256())
                 .ok_or(WstethTwoHopError::Overflow("ekubo_step_cap"))?
         } else {
-            amount1_delta(sqrt_price_end, sqrt_price_start, liquidity, false)
-                .map_err(|e| WstethTwoHopError::InvalidInput(format!("amount1_delta: {e}")))?
+            amount1_delta_down_fast(sqrt_price_end, sqrt_price_start, liquidity)?
         };
         let full_cost = if verified_lower_boundary {
             Some(step_segment_cost(
@@ -1194,6 +1523,7 @@ fn make_segment(spec: SegmentSpec) -> Result<TickSegment, WstethTwoHopError> {
         tick_upper,
         sqrt_price_start,
         sqrt_price_end,
+        sqrt_price_tick_upper,
         liquidity,
         fee_num,
         fee_den,
@@ -1202,13 +1532,43 @@ fn make_segment(spec: SegmentSpec) -> Result<TickSegment, WstethTwoHopError> {
         verified_lower_boundary,
         step_cap,
         full_step_cost,
+        prefix_cap_before: U512::ZERO,
+        prefix_cap_after: step_cap.to_u512(),
+        prefix_cost_before: Some(U256::ZERO),
+        prefix_ticks_before: 0,
     })
+}
+
+fn finalize_segment_prefixes(segments: &mut [TickSegment], init_crossed: usize) -> bool {
+    let mut cum_cap = U512::ZERO;
+    let mut cum_cost: Option<U256> = Some(U256::ZERO);
+    let mut cum_ticks = init_crossed;
+    for seg in segments.iter_mut() {
+        seg.prefix_cap_before = cum_cap;
+        seg.prefix_cost_before = cum_cost;
+        seg.prefix_ticks_before = cum_ticks;
+        cum_cap = cum_cap
+            .checked_add(seg.step_cap.to_u512())
+            .unwrap_or(U512::MAX);
+        seg.prefix_cap_after = cum_cap;
+        if seg.liquidity > 0 {
+            cum_cost = match (cum_cost, seg.full_step_cost) {
+                (Some(c), Some(sc)) => c.checked_add(sc),
+                _ => None,
+            };
+        }
+        if seg.crosses_initialized {
+            cum_ticks = cum_ticks.saturating_add(1);
+        }
+    }
+    cum_cost.is_none()
 }
 
 #[derive(Clone, Debug)]
 struct ValidatedEkuboPool {
     tick: i32,
     sqrt_price: U256,
+    tick_lower_price: U256,
     liquidity: u128,
     ekubo_guard: U256,
 }
@@ -1219,6 +1579,7 @@ struct ValidatedV4Pool {
     swap_fee: u32,
     tick: i32,
     sqrt_price: U256,
+    tick_lower_price: U256,
     liquidity: u128,
 }
 
@@ -1226,8 +1587,12 @@ enum PreparedEkubo {
     Ready {
         segments: Vec<TickSegment>,
         init_crossed: usize,
+        total_cost_overflowed: bool,
     },
-    Unavailable(&'static str),
+    Unavailable {
+        fee_u64: Option<u64>,
+        status: &'static str,
+    },
 }
 
 enum PreparedV4 {
@@ -1236,6 +1601,7 @@ enum PreparedV4 {
         swap_fee: u32,
         segments: Vec<TickSegment>,
         init_crossed: usize,
+        total_cost_overflowed: bool,
     },
     Unavailable {
         spec: CanonicalV4PoolSpec,
@@ -1246,15 +1612,640 @@ enum PreparedV4 {
     Duplicate(CanonicalV4PoolSpec),
 }
 
-// --------------------------------------------------------------------------- checked arithmetic helpers
+// --------------------------------------------------------------------------- fast checked arithmetic & tick math
 
-#[must_use]
-fn u512_ceil_div(num: U512, den: U512) -> Option<U512> {
-    let (q, r) = div_rem_u512(num, den)?;
-    if r.is_zero() {
-        Some(q)
+const UNISWAP_TICK_RATIOS: [u128; 20] = [
+    0xFFFCB933BD6FAD37AA2D162D1A594001,
+    0xFFF97272373D413259A46990580E213A,
+    0xFFF2E50F5F656932EF12357CF3C7FDCC,
+    0xFFE5CACA7E10E4E61C3624EAA0941CD0,
+    0xFFCB9843D60F6159C9DB58835C926644,
+    0xFF973B41FA98C081472E6896DFB254C0,
+    0xFF2EA16466C96A3843EC78B326B52861,
+    0xFE5DEE046A99A2A811C461F1969C3053,
+    0xFCBE86C7900A88AEDCFFC83B479AA3A4,
+    0xF987A7253AC413176F2B074CF7815E54,
+    0xF3392B0822B70005940C7A398E4B70F3,
+    0xE7159475A2C29B7443B29C7FA6E889D9,
+    0xD097F3BDFD2022B8845AD8F792AA5825,
+    0xA9F746462D870FDF8A65DC1F90E061E5,
+    0x70D869A156D2A1B890BB3DF62BAF32F7,
+    0x31BE135F97D08FD981231505542FCFA6,
+    0x9AA508B5B7A84E1C677DE54F3E99BC9,
+    0x5D6AF8DEDB81196699C329225EE604,
+    0x2216E584F5FA1EA926041BEDFE98,
+    0x48A170391F7DC42444E8FA2,
+];
+
+const EKUBO_Q192: U256 = U256([0, 0, 0, 1]);
+const EKUBO_Q384: U512 = U512([0, 0, 0, 0, 0, 0, 1, 0]);
+const EKUBO_TICK_RATIOS_Q192: [U256; 27] = [
+    U256([
+        0x8420_64fb_0a19_eff0,
+        0x7cbb_2510_d893_283a,
+        0xffff_f79c_8499_329c,
+        0,
+    ]),
+    U256([
+        0xab95_eb38_2fa1_5a94,
+        0x134b_4ff3_764f_e40f,
+        0xffff_ef39_0978_c398,
+        0,
+    ]),
+    U256([
+        0x23b5_f4f0_1107_702c,
+        0x54bd_3dc8_28e9_76c9,
+        0xffff_de72_140b_00a3,
+        0,
+    ]),
+    U256([
+        0x4e6d_af7a_fa86_a459,
+        0x98ad_6318_193c_0b18,
+        0xffff_bce4_2c7b_e6c9,
+        0,
+    ]),
+    U256([
+        0xd522_6065_9ea3_bf97,
+        0xa32d_9778_ecee_f97b,
+        0xffff_79c8_6a8f_6150,
+        0,
+    ]),
+    U256([
+        0x2323_f737_0c72_c824,
+        0xba1b_3dbb_5f8f_5974,
+        0xfffe_f391_1b7c_ff24,
+        0,
+    ]),
+    U256([
+        0xbc4a_3f8e_49d1_5f0b,
+        0xea8f_eece_3b5f_13c7,
+        0xfffd_e723_5072_5cc4,
+        0,
+    ]),
+    U256([
+        0xdf55_98c9_f261_613f,
+        0x247a_c876_95d5_3c5f,
+        0xfffb_ce4b_06c1_96e9,
+        0,
+    ]),
+    U256([
+        0x7c7a_b0e7_baff_1ed4,
+        0xe855_6cea_23cd_baa5,
+        0xfff7_9ca7_a4d1_bf1e,
+        0,
+    ]),
+    U256([
+        0xdec9_bc13_0284_80c0,
+        0x7530_f207_142a_5763,
+        0xffef_3995_a5b6_a626,
+        0,
+    ]),
+    U256([
+        0x32a2_2484_3c18_0116,
+        0x8125_d100_77ba_83b8,
+        0xffde_7444_b281_4550,
+        0,
+    ]),
+    U256([
+        0xaf37_c9e7_6f59_c147,
+        0x10df_216f_2e53_ec56,
+        0xffbc_ecee_b791_747f,
+        0,
+    ]),
+    U256([
+        0x7928_ce53_1bc0_d522,
+        0x431d_76e6_3531_e929,
+        0xff79_eb70_6b9a_64c6,
+        0,
+    ]),
+    U256([
+        0x9bd1_ea96_aa1f_ac5a,
+        0x0676_bec6_f7f9_4599,
+        0xfef4_1d1a_5f2a_e3a2,
+        0,
+    ]),
+    U256([
+        0x6088_fd39_e0c4_990e,
+        0xa159_c370_7312_2c73,
+        0xfde9_5287_d26d_81be,
+        0,
+    ]),
+    U256([
+        0x40ec_8e00_1adc_7955,
+        0xbb81_efd2_32d1_e4e7,
+        0xfbd7_01c7_cbc4_c8a6,
+        0,
+    ]),
+    U256([
+        0xeee3_d693_4b6b_00d4,
+        0xf372_aeb1_d48f_937d,
+        0xf7bf_5211_c72f_5185,
+        0,
+    ]),
+    U256([
+        0x5b70_a023_6c54_dcc9,
+        0x8125_cf78_ec4f_167f,
+        0xefc2_bf59_df33_ecc2,
+        0,
+    ]),
+    U256([
+        0x432f_090e_cde1_3371,
+        0x73f0_b3a9_81d9_0cfd,
+        0xe08d_3570_6200_7962,
+        0,
+    ]),
+    U256([
+        0x4be6_a94a_4bf9_451a,
+        0x198a_48a5_4348_c4ed,
+        0xc4f7_6b68_9474_82dc,
+        0,
+    ]),
+    U256([
+        0x2372_277e_0073_0bdf,
+        0xe5fa_4498_eee7_c0fa,
+        0x978b_cb98_9431_7807,
+        0,
+    ]),
+    U256([
+        0xfe15_4561_c060_63b9,
+        0x6ec5_4727_371b_a6c9,
+        0x59b6_3684_b86e_9f48,
+        0,
+    ]),
+    U256([
+        0x2af5_4130_f304_5c15,
+        0x3a28_b22d_4a1f_56e3,
+        0x1f70_3399_d88f_6aa8,
+        0,
+    ]),
+    U256([
+        0xb31c_e0b4_4def_8572,
+        0xc867_9758_d1bc_dcfb,
+        0x03dc_5dac_7376_e20f,
+        0,
+    ]),
+    U256([
+        0x17b5_f707_e9b7_a777,
+        0xa5e6_22b8_20f6_81d0,
+        0x000e_e7e3_2d61_fdb0,
+        0,
+    ]),
+    U256([
+        0xf9e4_2425_4f00_191d,
+        0x1afa_7089_aa84_bb65,
+        0x0000_00de_2ee4_bc38,
+        0,
+    ]),
+    U256([
+        0x5267_b72d_5d6e_5042,
+        0x5d4d_7152_c25f_b139,
+        0x0000_0000_0000_c0d5,
+        0,
+    ]),
+];
+
+/// Möller-Granlund Algorithm 3: exact `floor((2^128 - 1) / d) - 2^64` for normalized `d >= 2^63`.
+#[inline(always)]
+const fn reciprocal_2by1(d: u64) -> u64 {
+    let d32 = (d >> 32) + 1;
+    let v0 = u64::MAX / d32;
+    let d128 = d as u128;
+    let x0 = (v0 as u128) << 32;
+    let r0 = u128::MAX - x0 * d128;
+    let corr1 = ((r0 >> 64) * (v0 as u128)) >> 32;
+    let x1 = x0 + corr1;
+    let r1 = u128::MAX - x1 * d128;
+    let corr2 = ((r1 >> 62) * (v0 as u128)) >> 34;
+    let mut x = x1 + corr2;
+    let r2 = u128::MAX - x * d128;
+    if r2 >= d128 {
+        x += 1;
+    }
+    (x - (1u128 << 64)) as u64
+}
+
+/// Möller-Granlund Algorithm 4: exact `(q, r)` for `((u1 << 64) | u0) / d` (`u1 < d`, `d >= 2^63`).
+#[inline(always)]
+const fn div2by1(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    let q_wide = (v as u128) * (u1 as u128) + (((u1 as u128) << 64) | (u0 as u128));
+    let mut q1 = ((q_wide >> 64) as u64).wrapping_add(1);
+    let q0 = q_wide as u64;
+    let mut r = u0.wrapping_sub(q1.wrapping_mul(d));
+    if r > q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(d);
+    }
+    if r >= d {
+        q1 = q1.wrapping_add(1);
+        r = r.wrapping_sub(d);
+    }
+    (q1, r)
+}
+
+#[inline(always)]
+const fn mul_u128_limbs_to_u256(a0: u64, a1: u64, b0: u64, b1: u64) -> U256 {
+    let p00 = (a0 as u128) * (b0 as u128);
+    let p01 = (a0 as u128) * (b1 as u128);
+    let p10 = (a1 as u128) * (b0 as u128);
+    let p11 = (a1 as u128) * (b1 as u128);
+    let mid1 = (p00 >> 64) + ((p01 as u64) as u128) + ((p10 as u64) as u128);
+    let mid2 = (mid1 >> 64) + (p01 >> 64) + (p10 >> 64) + ((p11 as u64) as u128);
+    let hi = (mid2 >> 64) + (p11 >> 64);
+    U256([p00 as u64, mid1 as u64, mid2 as u64, hi as u64])
+}
+
+#[inline(always)]
+const fn mul_u256_to_u512_fast(a: U256, b: U256) -> U512 {
+    if (a.0[2] | a.0[3] | b.0[2] | b.0[3]) == 0 {
+        return mul_u128_limbs_to_u256(a.0[0], a.0[1], b.0[0], b.0[1]).to_u512();
+    }
+    mul_u256_to_u512(a, b)
+}
+
+/// Exact `(a * b) >> 192` when both inputs fit in 192 bits (`limb[3] == 0`).
+#[inline(always)]
+const fn mul_u192_shr192(a: U256, b: U256) -> U256 {
+    let mut out = [0u64; 6];
+    let mut i = 0;
+    while i < 3 {
+        let mut carry = 0u128;
+        let mut j = 0;
+        while j < 3 {
+            let prod = (a.0[i] as u128) * (b.0[j] as u128) + (out[i + j] as u128) + carry;
+            out[i + j] = prod as u64;
+            carry = prod >> 64;
+            j += 1;
+        }
+        out[i + 3] = carry as u64;
+        i += 1;
+    }
+    U256([out[3], out[4], out[5], 0])
+}
+
+/// Core base-`2^64` Knuth Algorithm D with Möller-Granlund `reciprocal_2by1` + `div2by1`.
+/// Bit-for-bit identical to `crate::u256_math::div_rem_u512`.
+#[inline]
+fn u512_div_core(
+    numerator: U512,
+    divisor: U512,
+    compute_remainder: bool,
+) -> Option<(U512, U512, bool)> {
+    let mut n = 8usize;
+    while n > 0 && divisor.0[n - 1] == 0 {
+        n -= 1;
+    }
+    if n == 0 {
+        return None;
+    }
+    let mut m_plus_n = 8usize;
+    while m_plus_n > 0 && numerator.0[m_plus_n - 1] == 0 {
+        m_plus_n -= 1;
+    }
+    if m_plus_n == 0 {
+        return Some((U512::ZERO, U512::ZERO, false));
+    }
+    if m_plus_n < n || (m_plus_n == n && numerator < divisor) {
+        return Some((U512::ZERO, numerator, true));
+    }
+
+    // Fast path 0: both fit in u128.
+    if m_plus_n <= 2 {
+        let num128 = u128::from(numerator.0[0]) | (u128::from(numerator.0[1]) << 64);
+        let den128 = u128::from(divisor.0[0]) | (u128::from(divisor.0[1]) << 64);
+        let q128 = num128 / den128;
+        let r128 = num128 % den128;
+        return Some((U512::from_u128(q128), U512::from_u128(r128), r128 != 0));
+    }
+
+    // Fast path 1: single u64 divisor.
+    if n == 1 {
+        let d0 = divisor.0[0];
+        let shift = d0.leading_zeros();
+        let d_norm = d0 << shift;
+        let v_recip = reciprocal_2by1(d_norm);
+        let mut u = [0u64; 9];
+        if shift == 0 {
+            u[..m_plus_n].copy_from_slice(&numerator.0[..m_plus_n]);
+        } else {
+            let rshift = 64 - shift;
+            u[m_plus_n] = numerator.0[m_plus_n - 1] >> rshift;
+            for i in (1..m_plus_n).rev() {
+                u[i] = (numerator.0[i] << shift) | (numerator.0[i - 1] >> rshift);
+            }
+            u[0] = numerator.0[0] << shift;
+        }
+        let mut r = u[m_plus_n];
+        let mut q = [0u64; 8];
+        for i in (0..m_plus_n).rev() {
+            let (qi, ri) = div2by1(r, u[i], d_norm, v_recip);
+            q[i] = qi;
+            r = ri;
+        }
+        let rem_val = if compute_remainder {
+            U512::from_u64(r >> shift)
+        } else {
+            U512::ZERO
+        };
+        return Some((U512(q), rem_val, r != 0));
+    }
+
+    // General case: base-2^64 Knuth Algorithm D (n >= 2, m = m_plus_n - n).
+    let m = m_plus_n - n;
+    let shift = divisor.0[n - 1].leading_zeros();
+    let mut v = [0u64; 8];
+    let mut u = [0u64; 9];
+    if shift == 0 {
+        v[..n].copy_from_slice(&divisor.0[..n]);
+        u[..m_plus_n].copy_from_slice(&numerator.0[..m_plus_n]);
     } else {
-        q.checked_add(U512::ONE)
+        let rshift = 64 - shift;
+        for i in (1..n).rev() {
+            v[i] = (divisor.0[i] << shift) | (divisor.0[i - 1] >> rshift);
+        }
+        v[0] = divisor.0[0] << shift;
+
+        u[m_plus_n] = numerator.0[m_plus_n - 1] >> rshift;
+        for i in (1..m_plus_n).rev() {
+            u[i] = (numerator.0[i] << shift) | (numerator.0[i - 1] >> rshift);
+        }
+        u[0] = numerator.0[0] << shift;
+    }
+
+    let v_top = v[n - 1];
+    let v_next = v[n - 2];
+    let v_recip = reciprocal_2by1(v_top);
+    let mut q = [0u64; 8];
+
+    for j in (0..=m).rev() {
+        let u_hi = u[j + n];
+        let u_lo = u[j + n - 1];
+        let (mut qhat, mut rhat) = if u_hi >= v_top {
+            (u64::MAX, u128::from(u_lo) + u128::from(v_top))
+        } else {
+            let (qh, rh) = div2by1(u_hi, u_lo, v_top, v_recip);
+            (qh, u128::from(rh))
+        };
+
+        let u_n2 = u128::from(u[j + n - 2]);
+        while rhat < (1u128 << 64) && u128::from(qhat) * u128::from(v_next) > ((rhat << 64) | u_n2)
+        {
+            qhat -= 1;
+            rhat += u128::from(v_top);
+        }
+
+        let qhat_128 = u128::from(qhat);
+        let mut borrow: u128 = 0;
+        for i in 0..n {
+            let prod = qhat_128 * u128::from(v[i]) + borrow;
+            let prod_lo = prod as u64;
+            let mut next_borrow = prod >> 64;
+            let (diff, underflow) = u[j + i].overflowing_sub(prod_lo);
+            u[j + i] = diff;
+            if underflow {
+                next_borrow += 1;
+            }
+            borrow = next_borrow;
+        }
+        let (top_diff, negative) = u[j + n].overflowing_sub(borrow as u64);
+        u[j + n] = top_diff;
+
+        if negative {
+            qhat -= 1;
+            let mut carry: u128 = 0;
+            for i in 0..n {
+                let sum = u128::from(u[j + i]) + u128::from(v[i]) + carry;
+                u[j + i] = sum as u64;
+                carry = sum >> 64;
+            }
+            u[j + n] = u[j + n].wrapping_add(carry as u64);
+        }
+
+        q[j] = qhat;
+    }
+
+    let rem_nonzero = u[..n].iter().any(|&x| x != 0);
+    let r_out = if compute_remainder && rem_nonzero {
+        let mut r_limbs = [0u64; 8];
+        if shift == 0 {
+            r_limbs[..n].copy_from_slice(&u[..n]);
+        } else {
+            let lshift = 64 - shift;
+            for i in 0..(n - 1) {
+                r_limbs[i] = (u[i] >> shift) | (u[i + 1] << lshift);
+            }
+            r_limbs[n - 1] = u[n - 1] >> shift;
+        }
+        U512(r_limbs)
+    } else {
+        U512::ZERO
+    };
+
+    Some((U512(q), r_out, rem_nonzero))
+}
+
+#[inline]
+#[must_use]
+fn u512_ceil_div_u256_fast(num: U512, den: U512) -> Option<U256> {
+    let (q, _, rem_nonzero) = u512_div_core(num, den, false)?;
+    let q_u256 = q.to_u256()?;
+    if rem_nonzero {
+        q_u256.checked_add(U256::ONE)
+    } else {
+        Some(q_u256)
+    }
+}
+
+#[inline]
+#[must_use]
+fn u256_div_fast(num: U256, den: U256) -> Option<U256> {
+    if den.is_zero() {
+        return None;
+    }
+    if let (Some(n128), Some(d128)) = (num.to_u128(), den.to_u128()) {
+        return Some(U256::from_u128(n128 / d128));
+    }
+    let (q, _, _) = u512_div_core(num.to_u512(), den.to_u512(), false)?;
+    q.to_u256()
+}
+
+#[inline]
+#[must_use]
+fn u256_ceil_div_fast(num: U256, den: U256) -> Option<U256> {
+    if den.is_zero() {
+        return None;
+    }
+    if let (Some(n128), Some(d128)) = (num.to_u128(), den.to_u128()) {
+        return Some(U256::from_u128(n128.div_ceil(d128)));
+    }
+    let (q, _, rem_nonzero) = u512_div_core(num.to_u512(), den.to_u512(), false)?;
+    let q_u256 = q.to_u256()?;
+    if rem_nonzero {
+        q_u256.checked_add(U256::ONE)
+    } else {
+        Some(q_u256)
+    }
+}
+
+#[inline]
+#[must_use]
+fn mul_div_down_fast(a: U256, b: U256, denom: U256) -> Option<U256> {
+    if denom.is_zero() {
+        return None;
+    }
+    if let (Some(a128), Some(b128), Some(d128)) = (a.to_u128(), b.to_u128(), denom.to_u128())
+        && let Some(prod) = a128.checked_mul(b128)
+    {
+        return Some(U256::from_u128(prod / d128));
+    }
+    let product = mul_u256_to_u512_fast(a, b);
+    if denom == U256::Q96 {
+        return product.checked_shr(96).and_then(|q| q.to_u256());
+    }
+    let (q, _, _) = u512_div_core(product, denom.to_u512(), false)?;
+    q.to_u256()
+}
+
+#[inline]
+#[must_use]
+fn mul_div_up_fast(a: U256, b: U256, denom: U256) -> Option<U256> {
+    if denom.is_zero() {
+        return None;
+    }
+    if let (Some(a128), Some(b128), Some(d128)) = (a.to_u128(), b.to_u128(), denom.to_u128())
+        && let Some(prod) = a128.checked_mul(b128)
+    {
+        return Some(U256::from_u128(prod.div_ceil(d128)));
+    }
+    let product = mul_u256_to_u512_fast(a, b);
+    if denom == U256::Q96 {
+        let q = product.checked_shr(96).and_then(|v| v.to_u256())?;
+        let has_rem = product.0[0] != 0 || (product.0[1] & 0xFFFF_FFFF) != 0;
+        return if has_rem {
+            q.checked_add(U256::ONE)
+        } else {
+            Some(q)
+        };
+    }
+    u512_ceil_div_u256_fast(product, denom.to_u512())
+}
+
+#[inline]
+fn amount0_delta_up_fast(
+    sqrt_price_a_x96: U256,
+    sqrt_price_b_x96: U256,
+    liquidity: u128,
+) -> Result<U256, WstethTwoHopError> {
+    if !sqrt_price_a_x96.fits_bits(160) || !sqrt_price_b_x96.fits_bits(160) {
+        return Err(WstethTwoHopError::InvalidInput(String::from(
+            "amount0_delta: sqrt price does not fit uint160",
+        )));
+    }
+    let (lower, upper) = if sqrt_price_a_x96 <= sqrt_price_b_x96 {
+        (sqrt_price_a_x96, sqrt_price_b_x96)
+    } else {
+        (sqrt_price_b_x96, sqrt_price_a_x96)
+    };
+    if lower.is_zero() {
+        return Err(WstethTwoHopError::InvalidInput(String::from(
+            "amount0_delta: lower sqrt price cannot be zero",
+        )));
+    }
+    let lo = liquidity as u64;
+    let hi = (liquidity >> 64) as u64;
+    let numerator1 = U256([0, lo << 32, (lo >> 32) | (hi << 32), hi >> 32]);
+    let numerator2 = upper
+        .checked_sub(lower)
+        .ok_or(WstethTwoHopError::Overflow("amount0_delta_diff"))?;
+    let intermediate = mul_div_up_fast(numerator1, numerator2, upper)
+        .ok_or(WstethTwoHopError::Overflow("amount0_delta_intermediate"))?;
+    u256_ceil_div_fast(intermediate, lower).ok_or(WstethTwoHopError::Overflow("amount0_delta_div"))
+}
+
+#[inline]
+fn amount1_delta_down_fast(
+    sqrt_price_a_x96: U256,
+    sqrt_price_b_x96: U256,
+    liquidity: u128,
+) -> Result<U256, WstethTwoHopError> {
+    if !sqrt_price_a_x96.fits_bits(160) || !sqrt_price_b_x96.fits_bits(160) {
+        return Err(WstethTwoHopError::InvalidInput(String::from(
+            "amount1_delta: sqrt price does not fit uint160",
+        )));
+    }
+    let diff = if sqrt_price_a_x96 >= sqrt_price_b_x96 {
+        sqrt_price_a_x96
+            .checked_sub(sqrt_price_b_x96)
+            .ok_or(WstethTwoHopError::Overflow("amount1_delta_diff"))?
+    } else {
+        sqrt_price_b_x96
+            .checked_sub(sqrt_price_a_x96)
+            .ok_or(WstethTwoHopError::Overflow("amount1_delta_diff"))?
+    };
+    let prod = mul_u256_to_u512_fast(U256::from_u128(liquidity), diff);
+    prod.checked_shr(96)
+        .and_then(|v| v.to_u256())
+        .ok_or(WstethTwoHopError::Overflow("amount1_delta_shr96"))
+}
+
+/// Bit-exact fast Uniswap v3/v4 `sqrt_price_at_tick` using Knuth division for `tick > 0`.
+fn uniswap_tick_to_sqrt_price_x96_fast(tick: i32) -> Result<U256, WstethTwoHopError> {
+    if !(UNISWAP_MIN_TICK..=UNISWAP_MAX_TICK).contains(&tick) {
+        return Err(WstethTwoHopError::InvalidInput(format!(
+            "tick must be in {UNISWAP_MIN_TICK}..={UNISWAP_MAX_TICK}, got {tick}"
+        )));
+    }
+    let abs_tick = tick.unsigned_abs();
+    let mut ratio = if (abs_tick & 1) != 0 {
+        U256::from_u128(UNISWAP_TICK_RATIOS[0])
+    } else {
+        U256::Q128
+    };
+    for (bit, &multiplier) in UNISWAP_TICK_RATIOS.iter().enumerate().skip(1) {
+        if (abs_tick & (1u32 << bit)) != 0 {
+            let prod = mul_u256_to_u512_fast(ratio, U256::from_u128(multiplier));
+            if prod.0[6] != 0 || prod.0[7] != 0 {
+                return Err(WstethTwoHopError::Overflow("uniswap_tick_ratio"));
+            }
+            ratio = U256([prod.0[2], prod.0[3], prod.0[4], prod.0[5]]);
+        }
+    }
+    if tick > 0 {
+        ratio = u256_div_fast(U256::MAX, ratio)
+            .ok_or(WstethTwoHopError::DivisionByZero("uniswap_tick_ratio"))?;
+    }
+    let round_bias = U256::from_u64((1u64 << 32) - 1);
+    ratio
+        .checked_add(round_bias)
+        .and_then(|v| v.checked_shr(32))
+        .ok_or(WstethTwoHopError::Overflow("uniswap_tick_shift"))
+}
+
+/// Bit-exact fast Ekubo `1.000001^(tick / 2) * 2^128` using 3x3-limb mul and Knuth division.
+fn ekubo_tick_to_fixed_sqrt_ratio_x128_fast(tick: i32) -> Result<U256, WstethTwoHopError> {
+    if !(EKUBO_MIN_TICK..=EKUBO_MAX_TICK).contains(&tick) {
+        return Err(WstethTwoHopError::InvalidInput(format!(
+            "tick must be in {EKUBO_MIN_TICK}..={EKUBO_MAX_TICK}, got {tick}"
+        )));
+    }
+    let abs_tick = tick.unsigned_abs();
+    let mut ratio = EKUBO_Q192;
+    for (bit, &multiplier) in EKUBO_TICK_RATIOS_Q192.iter().enumerate() {
+        if (abs_tick & (1u32 << bit)) != 0 {
+            if ratio == EKUBO_Q192 {
+                ratio = multiplier;
+            } else {
+                ratio = mul_u192_shr192(ratio, multiplier);
+            }
+        }
+    }
+    if tick > 0 {
+        let (q, _, _) = u512_div_core(EKUBO_Q384, ratio.to_u512(), false)
+            .ok_or(WstethTwoHopError::DivisionByZero("ekubo_tick_ratio"))?;
+        q.checked_shr(64)
+            .and_then(|v| v.to_u256())
+            .ok_or(WstethTwoHopError::Overflow("ekubo_tick_shift"))
+    } else {
+        Ok(U256([ratio.0[1], ratio.0[2], ratio.0[3], 0]))
     }
 }
 
@@ -1275,14 +2266,14 @@ fn floor_div_signed_u256_bps(spread: SignedU256, denom: U256) -> Result<i64, Wst
     }
     let scale = U256::from_u64(BPS_SCALE);
     if !spread.neg {
-        let q = mul_div_down(spread.mag, scale, denom)
+        let q = mul_div_down_fast(spread.mag, scale, denom)
             .ok_or(WstethTwoHopError::Overflow("gross_spread_bps_pos"))?;
         let q_u64 = q
             .to_u64()
             .ok_or(WstethTwoHopError::Overflow("gross_spread_bps_pos_u64"))?;
         i64::try_from(q_u64).map_err(|_| WstethTwoHopError::Overflow("gross_spread_bps_pos_i64"))
     } else {
-        let mag = mul_div_up(spread.mag, scale, denom)
+        let mag = mul_div_up_fast(spread.mag, scale, denom)
             .ok_or(WstethTwoHopError::Overflow("gross_spread_bps_neg"))?;
         let mag_u64 = mag
             .to_u64()
@@ -1325,7 +2316,7 @@ fn validate_lower_hex_fixed(
 
 // --------------------------------------------------------------------------- pool & tick validation
 
-fn ekubo_price_and_guard(raw: u128, tick: i32) -> Result<(U256, U256), WstethTwoHopError> {
+fn ekubo_price_and_guard(raw: u128, tick: i32) -> Result<(U256, U256, U256), WstethTwoHopError> {
     if !(EKUBO_MIN_TICK..EKUBO_MAX_TICK).contains(&tick) {
         return Err(WstethTwoHopError::InvalidInput(String::from(
             "invalid_pool_state: ekubo tick out of bounds",
@@ -1338,16 +2329,14 @@ fn ekubo_price_and_guard(raw: u128, tick: i32) -> Result<(U256, U256), WstethTwo
     }
     let price = ekubo_to_fixed_x128(raw)
         .map_err(|e| WstethTwoHopError::InvalidInput(format!("invalid_pool_state: {e}")))?;
-    let lower = ekubo_tick_to_fixed_sqrt_ratio_x128(tick)
-        .map_err(|e| WstethTwoHopError::InvalidInput(format!("invalid_pool_state: {e}")))?;
-    let upper = ekubo_tick_to_fixed_sqrt_ratio_x128(tick + 1)
-        .map_err(|e| WstethTwoHopError::InvalidInput(format!("invalid_pool_state: {e}")))?;
+    let lower = ekubo_tick_to_fixed_sqrt_ratio_x128_fast(tick)?;
+    let upper = ekubo_tick_to_fixed_sqrt_ratio_x128_fast(tick + 1)?;
     let bits = (raw >> 94) as u32;
     let shift = 2 + 32 * bits;
     let term1 = U256::ONE
         .checked_shl(shift)
         .ok_or(WstethTwoHopError::Overflow("ekubo_guard_shift"))?;
-    let term2 = mul_div_up(upper, U256::from_u64(3), EKUBO_GUARD_SCALE)
+    let term2 = mul_div_up_fast(upper, U256::from_u64(3), EKUBO_GUARD_SCALE)
         .ok_or(WstethTwoHopError::Overflow("ekubo_guard_scale"))?;
     let guard = term1
         .checked_add(term2)
@@ -1360,7 +2349,7 @@ fn ekubo_price_and_guard(raw: u128, tick: i32) -> Result<(U256, U256), WstethTwo
             "tick_price_mismatch: ekubo sqrt_ratio_raw inconsistent with tick",
         )));
     }
-    Ok((price, guard))
+    Ok((price, lower, guard))
 }
 
 fn validate_ekubo_pool(
@@ -1409,7 +2398,7 @@ fn validate_ekubo_pool(
             pool.fee_u64
         )));
     }
-    let (price, guard) = ekubo_price_and_guard(pool.sqrt_ratio_raw, pool.tick)?;
+    let (price, tick_lower_price, guard) = ekubo_price_and_guard(pool.sqrt_ratio_raw, pool.tick)?;
     if let Some(provided) = pool.fixed_sqrt_ratio_x128
         && provided != price
     {
@@ -1420,6 +2409,7 @@ fn validate_ekubo_pool(
     Ok(Some(ValidatedEkuboPool {
         tick: pool.tick,
         sqrt_price: price,
+        tick_lower_price,
         liquidity: pool.liquidity,
         ekubo_guard: guard,
     }))
@@ -1511,10 +2501,8 @@ fn validate_univ4_pool(
             pool.tick
         )));
     }
-    let lo_p = uniswap_tick_to_sqrt_price_x96(pool.tick)
-        .map_err(|e| WstethTwoHopError::InvalidInput(format!("invalid_pool_state: {e}")))?;
-    let hi_p = uniswap_tick_to_sqrt_price_x96(pool.tick + 1)
-        .map_err(|e| WstethTwoHopError::InvalidInput(format!("invalid_pool_state: {e}")))?;
+    let lo_p = uniswap_tick_to_sqrt_price_x96_fast(pool.tick)?;
+    let hi_p = uniswap_tick_to_sqrt_price_x96_fast(pool.tick + 1)?;
     if !(lo_p <= pool.sqrt_price_x96 && pool.sqrt_price_x96 < hi_p) {
         return Err(WstethTwoHopError::InvalidInput(String::from(
             "tick_price_mismatch: v4 sqrt_price_x96 inconsistent with tick",
@@ -1528,6 +2516,7 @@ fn validate_univ4_pool(
             swap_fee,
             tick: pool.tick,
             sqrt_price: pool.sqrt_price_x96,
+            tick_lower_price: lo_p,
             liquidity: pool.liquidity,
         }),
     ))
@@ -1693,17 +2682,26 @@ fn build_ekubo_segments(
     let active_lower =
         pool.tick.div_euclid(EKUBO_ETH_WSTETH_TICK_SPACING) * EKUBO_ETH_WSTETH_TICK_SPACING;
     if active_lower < EKUBO_MIN_TICK {
-        return Ok(PreparedEkubo::Unavailable(MULTITICK_BOUNDARY_STATUS));
+        return Ok(PreparedEkubo::Unavailable {
+            fee_u64: Some(EKUBO_ETH_WSTETH_FEE_U64),
+            status: MULTITICK_BOUNDARY_STATUS,
+        });
     }
 
     if ticks.is_empty() {
-        let base_price = ekubo_tick_to_fixed_sqrt_ratio_x128(active_lower)
-            .map_err(|e| WstethTwoHopError::InvalidInput(format!("invalid_pool_state: {e}")))?;
+        let base_price = if active_lower == pool.tick {
+            pool.tick_lower_price
+        } else {
+            ekubo_tick_to_fixed_sqrt_ratio_x128_fast(active_lower)?
+        };
         let end_price = base_price
             .checked_add(pool.ekubo_guard)
             .ok_or(WstethTwoHopError::Overflow("ekubo_guard_end_price"))?;
         if pool.sqrt_price <= end_price {
-            return Ok(PreparedEkubo::Unavailable(MULTITICK_BOUNDARY_STATUS));
+            return Ok(PreparedEkubo::Unavailable {
+                fee_u64: Some(EKUBO_ETH_WSTETH_FEE_U64),
+                status: MULTITICK_BOUNDARY_STATUS,
+            });
         }
         return Ok(PreparedEkubo::Ready {
             segments: vec![make_segment(SegmentSpec {
@@ -1711,6 +2709,7 @@ fn build_ekubo_segments(
                 tick_upper: pool.tick,
                 sqrt_price_start: pool.sqrt_price,
                 sqrt_price_end: end_price,
+                sqrt_price_tick_upper: pool.tick_lower_price,
                 liquidity: pool.liquidity,
                 fee_num: u128::from(EKUBO_ETH_WSTETH_FEE_U64),
                 fee_den: Q64,
@@ -1719,18 +2718,22 @@ fn build_ekubo_segments(
                 verified_lower_boundary: false,
             })?],
             init_crossed: 0,
+            total_cost_overflowed: false,
         });
     }
 
-    let mut segments = Vec::with_capacity(ticks.len());
+    let mut segments: Vec<TickSegment> = Vec::with_capacity(ticks.len());
     let mut cur_tick = pool.tick;
     let mut cur_price = pool.sqrt_price;
     let mut cur_liq = pool.liquidity;
     let mut init_crossed = 0usize;
 
     for entry in ticks {
-        let end_price = ekubo_tick_to_fixed_sqrt_ratio_x128(entry.tick)
-            .map_err(|e| WstethTwoHopError::InvalidInput(format!("invalid_pool_state: {e}")))?;
+        let end_price = if entry.tick == pool.tick {
+            pool.tick_lower_price
+        } else {
+            ekubo_tick_to_fixed_sqrt_ratio_x128_fast(entry.tick)?
+        };
         if cur_price < end_price {
             return Err(WstethTwoHopError::InvalidInput(String::from(
                 "tick_price_mismatch: ekubo segment price inverted",
@@ -1745,14 +2748,23 @@ fn build_ekubo_segments(
             }
             continue;
         }
-        let seg_upper = segments
-            .last()
-            .map_or(cur_tick, |prev: &TickSegment| prev.tick_lower);
+        let (seg_upper, sqrt_price_tick_upper) = match segments.last() {
+            Some(prev) => (prev.tick_lower, cur_price),
+            None => {
+                let price_hi = if cur_tick == pool.tick {
+                    pool.tick_lower_price
+                } else {
+                    ekubo_tick_to_fixed_sqrt_ratio_x128_fast(cur_tick)?
+                };
+                (cur_tick, price_hi)
+            }
+        };
         segments.push(make_segment(SegmentSpec {
             tick_lower: entry.tick,
             tick_upper: seg_upper,
             sqrt_price_start: cur_price,
             sqrt_price_end: end_price,
+            sqrt_price_tick_upper,
             liquidity: cur_liq,
             fee_num: u128::from(EKUBO_ETH_WSTETH_FEE_U64),
             fee_den: Q64,
@@ -1767,11 +2779,16 @@ fn build_ekubo_segments(
     }
 
     if segments.is_empty() {
-        return Ok(PreparedEkubo::Unavailable(MULTITICK_BOUNDARY_STATUS));
+        return Ok(PreparedEkubo::Unavailable {
+            fee_u64: Some(EKUBO_ETH_WSTETH_FEE_U64),
+            status: MULTITICK_BOUNDARY_STATUS,
+        });
     }
+    let total_cost_overflowed = finalize_segment_prefixes(&mut segments, init_crossed);
     Ok(PreparedEkubo::Ready {
         segments,
         init_crossed,
+        total_cost_overflowed,
     })
 }
 
@@ -1790,8 +2807,11 @@ fn build_univ4_segments(
     }
 
     if ticks.is_empty() {
-        let end_price = uniswap_tick_to_sqrt_price_x96(active_lower)
-            .map_err(|e| WstethTwoHopError::InvalidInput(format!("invalid_pool_state: {e}")))?;
+        let end_price = if active_lower == pool.tick {
+            pool.tick_lower_price
+        } else {
+            uniswap_tick_to_sqrt_price_x96_fast(active_lower)?
+        };
         if pool.sqrt_price <= end_price {
             return Ok(PreparedV4::Unavailable {
                 spec: pool.spec,
@@ -1807,6 +2827,7 @@ fn build_univ4_segments(
                 tick_upper: pool.tick,
                 sqrt_price_start: pool.sqrt_price,
                 sqrt_price_end: end_price,
+                sqrt_price_tick_upper: pool.tick_lower_price,
                 liquidity: pool.liquidity,
                 fee_num: u128::from(pool.swap_fee),
                 fee_den: FEE_PIPS_DENOMINATOR,
@@ -1815,10 +2836,11 @@ fn build_univ4_segments(
                 verified_lower_boundary: false,
             })?],
             init_crossed: 0,
+            total_cost_overflowed: false,
         });
     }
 
-    let mut segments = Vec::with_capacity(ticks.len() + 2);
+    let mut segments: Vec<TickSegment> = Vec::with_capacity(ticks.len() + 2);
     let mut cur_tick = pool.tick;
     let mut cur_price = pool.sqrt_price;
     let mut cur_liq = pool.liquidity;
@@ -1844,8 +2866,11 @@ fn build_univ4_segments(
             (word_min_tick, false, 0i128)
         };
 
-        let end_price = uniswap_tick_to_sqrt_price_x96(step_tick)
-            .map_err(|e| WstethTwoHopError::InvalidInput(format!("invalid_pool_state: {e}")))?;
+        let end_price = if step_tick == pool.tick {
+            pool.tick_lower_price
+        } else {
+            uniswap_tick_to_sqrt_price_x96_fast(step_tick)?
+        };
         if cur_price < end_price {
             return Err(WstethTwoHopError::InvalidInput(String::from(
                 "tick_price_mismatch: v4 segment price inverted",
@@ -1861,14 +2886,16 @@ fn build_univ4_segments(
             continue;
         }
 
-        let seg_upper = segments
-            .last()
-            .map_or(pool.tick, |prev: &TickSegment| prev.tick_lower);
+        let (seg_upper, sqrt_price_tick_upper) = match segments.last() {
+            Some(prev) => (prev.tick_lower, cur_price),
+            None => (pool.tick, pool.tick_lower_price),
+        };
         segments.push(make_segment(SegmentSpec {
             tick_lower: step_tick,
             tick_upper: seg_upper,
             sqrt_price_start: cur_price,
             sqrt_price_end: end_price,
+            sqrt_price_tick_upper,
             liquidity: cur_liq,
             fee_num: u128::from(pool.swap_fee),
             fee_den: FEE_PIPS_DENOMINATOR,
@@ -1891,11 +2918,13 @@ fn build_univ4_segments(
             status: MULTITICK_BOUNDARY_STATUS,
         });
     }
+    let total_cost_overflowed = finalize_segment_prefixes(&mut segments, init_crossed);
     Ok(PreparedV4::Ready {
         spec: pool.spec,
         swap_fee: pool.swap_fee,
         segments,
         init_crossed,
+        total_cost_overflowed,
     })
 }
 
@@ -1906,18 +2935,21 @@ fn tick_at_sqrt_price_bounded(
     is_ekubo: bool,
     lo: i32,
     hi: i32,
+    price_hi: U256,
 ) -> Result<i32, WstethTwoHopError> {
+    if lo >= hi || sqrt_price >= price_hi {
+        return Ok(hi);
+    }
     let mut low = lo;
-    let mut high = hi;
+    let mut high = hi - 1;
     while low < high {
         // Exact ceiling midpoint matching Python `(low + high + 1) // 2` without overflow.
         let mid = (i64::from(low) + i64::from(high) + 1).div_euclid(2) as i32;
         let mid_price = if is_ekubo {
-            ekubo_tick_to_fixed_sqrt_ratio_x128(mid)
+            ekubo_tick_to_fixed_sqrt_ratio_x128_fast(mid)?
         } else {
-            uniswap_tick_to_sqrt_price_x96(mid)
-        }
-        .map_err(|e| WstethTwoHopError::InvalidInput(format!("tick_math: {e}")))?;
+            uniswap_tick_to_sqrt_price_x96_fast(mid)?
+        };
         if mid_price <= sqrt_price {
             low = mid;
         } else {
@@ -1939,25 +2971,20 @@ fn step_segment_cost(
         let diff = sqrt_start
             .checked_sub(sqrt_next)
             .ok_or(WstethTwoHopError::Overflow("ekubo_sqrt_diff"))?;
-        let liq_q128 = U256::from_u128(liquidity)
-            .checked_shl(128)
-            .ok_or(WstethTwoHopError::Overflow("ekubo_liq_shl128"))?;
-        let num = mul_u256_to_u512(liq_q128, diff);
-        let den = mul_u256_to_u512(sqrt_start, sqrt_next);
-        u512_ceil_div(num, den)
+        let liq_q128 = U256([0, 0, liquidity as u64, (liquidity >> 64) as u64]);
+        let num = mul_u256_to_u512_fast(liq_q128, diff);
+        let den = mul_u256_to_u512_fast(sqrt_start, sqrt_next);
+        u512_ceil_div_u256_fast(num, den)
             .ok_or(WstethTwoHopError::DivisionByZero("ekubo_step_cost_net"))?
-            .to_u256()
-            .ok_or(WstethTwoHopError::Overflow("ekubo_step_cost_net_u256"))?
     } else {
-        amount0_delta(sqrt_next, sqrt_start, liquidity, true)
-            .map_err(|e| WstethTwoHopError::InvalidInput(format!("amount0_delta: {e}")))?
+        amount0_delta_up_fast(sqrt_next, sqrt_start, liquidity)?
     };
 
     let fee_compl = fee_den
         .checked_sub(fee_num)
         .filter(|&v| v > 0)
         .ok_or(WstethTwoHopError::DivisionByZero("step_fee_complement"))?;
-    let fee_amount = mul_div_up(net, U256::from_u128(fee_num), U256::from_u128(fee_compl))
+    let fee_amount = mul_div_up_fast(net, U256::from_u128(fee_num), U256::from_u128(fee_compl))
         .ok_or(WstethTwoHopError::Overflow("step_fee_amount"))?;
     net.checked_add(fee_amount)
         .ok_or(WstethTwoHopError::Overflow("step_total_cost"))
@@ -1981,127 +3008,165 @@ fn walk_segments_exact_out(
     amount_out_wei: U256,
     is_ekubo: bool,
     initial_ticks_crossed: usize,
+    total_cost_overflowed: bool,
 ) -> Result<WalkResult, WstethTwoHopError> {
     if segments.is_empty() {
         return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
     }
-    let mut remaining = amount_out_wei;
-    let mut total_in = U256::ZERO;
-    let mut ticks_crossed = initial_ticks_crossed;
-    let mut segments_used = 0usize;
-    let mut final_tick = segments[0].tick_upper;
-    let mut final_sqrt_price = segments[0].sqrt_price_start;
-
-    for seg in segments {
-        if remaining.is_zero() {
-            break;
-        }
-        segments_used += 1;
-        let liq = seg.liquidity;
-        let p_start = seg.sqrt_price_start;
-        let p_end = seg.sqrt_price_end;
-
-        if liq == 0 {
-            if !seg.verified_lower_boundary {
-                return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
-            }
-            final_sqrt_price = p_end;
-            if seg.crosses_initialized {
-                ticks_crossed += 1;
-            }
-            final_tick = seg.tick_lower - 1;
-            continue;
-        }
-
-        let step_cap = seg.step_cap;
-
-        if !seg.verified_lower_boundary {
-            if remaining >= step_cap {
-                return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
-            }
-            let shifted = remaining
-                .checked_shl(seg.fraction_bits)
-                .ok_or(WstethTwoHopError::Overflow("unverified_delta_shl"))?;
-            let delta = shifted
-                .ceil_div(U256::from_u128(liq))
-                .ok_or(WstethTwoHopError::DivisionByZero("unverified_delta_div"))?;
-            let Some(p_next) = p_start.checked_sub(delta) else {
-                return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
-            };
-            if p_next <= p_end {
-                return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
-            }
-            let step_cost =
-                step_segment_cost(is_ekubo, p_start, p_next, liq, seg.fee_num, seg.fee_den)?;
-            total_in = total_in
-                .checked_add(step_cost)
-                .ok_or(WstethTwoHopError::Overflow("total_in_add"))?;
-            remaining = U256::ZERO;
-            final_sqrt_price = p_next;
-            final_tick =
-                tick_at_sqrt_price_bounded(p_next, is_ekubo, seg.tick_lower, seg.tick_upper)?;
-            break;
-        }
-
-        let (p_next, step_cost) = if remaining >= step_cap {
-            remaining = remaining
-                .checked_sub(step_cap)
-                .ok_or(WstethTwoHopError::Overflow("remaining_sub"))?;
-            let cost = match seg.full_step_cost {
-                Some(c) => c,
-                None => step_segment_cost(is_ekubo, p_start, p_end, liq, seg.fee_num, seg.fee_den)?,
-            };
-            (p_end, cost)
-        } else {
-            let shifted = remaining
-                .checked_shl(seg.fraction_bits)
-                .ok_or(WstethTwoHopError::Overflow("verified_delta_shl"))?;
-            let delta = shifted
-                .ceil_div(U256::from_u128(liq))
-                .ok_or(WstethTwoHopError::DivisionByZero("verified_delta_div"))?;
-            let Some(next) = p_start.checked_sub(delta) else {
-                return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
-            };
-            if next < p_end || next.is_zero() {
-                return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
-            }
-            remaining = U256::ZERO;
-            let cost = if next == p_end
-                && let Some(c) = seg.full_step_cost
-            {
-                c
-            } else {
-                step_segment_cost(is_ekubo, p_start, next, liq, seg.fee_num, seg.fee_den)?
-            };
-            (next, cost)
-        };
-
-        total_in = total_in
-            .checked_add(step_cost)
-            .ok_or(WstethTwoHopError::Overflow("total_in_add"))?;
-        final_sqrt_price = p_next;
-        if p_next == p_end {
-            if seg.crosses_initialized {
-                ticks_crossed += 1;
-            }
-            final_tick = seg.tick_lower - 1;
-        } else {
-            final_tick =
-                tick_at_sqrt_price_bounded(p_next, is_ekubo, seg.tick_lower, seg.tick_upper)?;
-        }
+    if amount_out_wei.is_zero() {
+        return Ok(WalkResult::Unavailable("amount_out_of_range"));
     }
 
-    if !remaining.is_zero() {
+    // Fast path for single unverified active-tick segment (ticks.is_empty()).
+    if !segments[0].verified_lower_boundary {
+        let seg = &segments[0];
+        let liq = seg.liquidity;
+        if liq == 0 || amount_out_wei >= seg.step_cap {
+            return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
+        }
+        let shifted = amount_out_wei
+            .checked_shl(seg.fraction_bits)
+            .ok_or(WstethTwoHopError::Overflow("unverified_delta_shl"))?;
+        let delta = u256_ceil_div_fast(shifted, U256::from_u128(liq))
+            .ok_or(WstethTwoHopError::DivisionByZero("unverified_delta_div"))?;
+        let Some(p_next) = seg.sqrt_price_start.checked_sub(delta) else {
+            return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
+        };
+        if p_next <= seg.sqrt_price_end {
+            return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
+        }
+        let total_in = step_segment_cost(
+            is_ekubo,
+            seg.sqrt_price_start,
+            p_next,
+            liq,
+            seg.fee_num,
+            seg.fee_den,
+        )?;
+        if total_in.is_zero() || total_in >= INT128_BOUND_U256 {
+            return Ok(WalkResult::Unavailable("amount_out_of_range"));
+        }
+        let final_tick = tick_at_sqrt_price_bounded(
+            p_next,
+            is_ekubo,
+            seg.tick_lower,
+            seg.tick_upper,
+            seg.sqrt_price_tick_upper,
+        )?;
+        return Ok(WalkResult::Quoted(WalkOutcome {
+            amount_in_wei: total_in,
+            ticks_crossed: initial_ticks_crossed,
+            final_tick,
+            final_sqrt_price: p_next,
+            segments_used: 1,
+        }));
+    }
+
+    // Verified multi-tick prefix table lookup: O(1) for active segment & boundary exhaustion,
+    // O(log N) binary search for deep multi-tick crossings.
+    let target_u512 = amount_out_wei.to_u512();
+    if target_u512 > segments[segments.len() - 1].prefix_cap_after {
+        if total_cost_overflowed {
+            return Err(WstethTwoHopError::Overflow("total_in_add"));
+        }
         return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
     }
+
+    let idx = if target_u512 <= segments[0].prefix_cap_after {
+        0
+    } else if segments.len() <= 8 {
+        let mut i = 1;
+        while i < segments.len() && segments[i].prefix_cap_after < target_u512 {
+            i += 1;
+        }
+        i
+    } else {
+        segments.partition_point(|s| s.prefix_cap_after < target_u512)
+    };
+
+    let seg = &segments[idx];
+    let total_in_before = seg
+        .prefix_cost_before
+        .ok_or(WstethTwoHopError::Overflow("total_in_add"))?;
+    let cap_before = seg
+        .prefix_cap_before
+        .to_u256()
+        .ok_or(WstethTwoHopError::Overflow("remaining_sub"))?;
+    let remaining = amount_out_wei
+        .checked_sub(cap_before)
+        .ok_or(WstethTwoHopError::Overflow("remaining_sub"))?;
+    let mut ticks_crossed = seg.prefix_ticks_before;
+    let segments_used = idx + 1;
+
+    let (p_next, step_cost) = if remaining == seg.step_cap {
+        let cost = match seg.full_step_cost {
+            Some(c) => c,
+            None => step_segment_cost(
+                is_ekubo,
+                seg.sqrt_price_start,
+                seg.sqrt_price_end,
+                seg.liquidity,
+                seg.fee_num,
+                seg.fee_den,
+            )?,
+        };
+        (seg.sqrt_price_end, cost)
+    } else {
+        let shifted = remaining
+            .checked_shl(seg.fraction_bits)
+            .ok_or(WstethTwoHopError::Overflow("verified_delta_shl"))?;
+        let delta = u256_ceil_div_fast(shifted, U256::from_u128(seg.liquidity))
+            .ok_or(WstethTwoHopError::DivisionByZero("verified_delta_div"))?;
+        let Some(next) = seg.sqrt_price_start.checked_sub(delta) else {
+            return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
+        };
+        if next < seg.sqrt_price_end || next.is_zero() {
+            return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
+        }
+        let cost = if next == seg.sqrt_price_end
+            && let Some(c) = seg.full_step_cost
+        {
+            c
+        } else {
+            step_segment_cost(
+                is_ekubo,
+                seg.sqrt_price_start,
+                next,
+                seg.liquidity,
+                seg.fee_num,
+                seg.fee_den,
+            )?
+        };
+        (next, cost)
+    };
+
+    let total_in = total_in_before
+        .checked_add(step_cost)
+        .ok_or(WstethTwoHopError::Overflow("total_in_add"))?;
     if total_in.is_zero() || total_in >= INT128_BOUND_U256 {
         return Ok(WalkResult::Unavailable("amount_out_of_range"));
     }
+
+    let final_tick = if p_next == seg.sqrt_price_end {
+        if seg.crosses_initialized {
+            ticks_crossed += 1;
+        }
+        seg.tick_lower - 1
+    } else {
+        tick_at_sqrt_price_bounded(
+            p_next,
+            is_ekubo,
+            seg.tick_lower,
+            seg.tick_upper,
+            seg.sqrt_price_tick_upper,
+        )?
+    };
+
     Ok(WalkResult::Quoted(WalkOutcome {
         amount_in_wei: total_in,
         ticks_crossed,
         final_tick,
-        final_sqrt_price,
+        final_sqrt_price: p_next,
         segments_used,
     }))
 }
@@ -2155,14 +3220,14 @@ pub fn compare_two_hop_gas_breakeven(
     let atomic_be_bps = if atomic_cost.is_zero() {
         0
     } else {
-        mul_div_up(atomic_cost, scale, eth_in_wei)
+        mul_div_up_fast(atomic_cost, scale, eth_in_wei)
             .and_then(U256::to_u64)
             .ok_or(WstethTwoHopError::Overflow("atomic_breakeven_spread_bps"))?
     };
     let comp_be_bps = if comp_cost.is_zero() {
         0
     } else {
-        mul_div_up(comp_cost, scale, eth_in_wei)
+        mul_div_up_fast(comp_cost, scale, eth_in_wei)
             .and_then(U256::to_u64)
             .ok_or(WstethTwoHopError::Overflow(
                 "competitor_breakeven_spread_bps",
@@ -2239,16 +3304,17 @@ fn placeholder_pool_quote(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_pair_for_size(
     ekubo: &PreparedEkubo,
     v4: &PreparedV4,
     reth_out_wei: U256,
     exchange_rate_wad: Option<U256>,
+    cached_eth_redeemed: &mut Option<U256>,
     gas_used: Option<u64>,
-    base_fee_wei: Option<u128>,
+    base_fee_u256: Option<U256>,
+    precomputed_gas_cost: Option<U256>,
 ) -> Result<WstethTwoHopPoolQuote, WstethTwoHopError> {
-    let base_fee_u256 = base_fee_wei.map(U256::from_u128);
-
     let (spec, leg2_quote, wsteth_intermediate_opt) = match v4 {
         PreparedV4::Missing(spec) => {
             return Ok(placeholder_pool_quote(
@@ -2301,7 +3367,14 @@ fn evaluate_pair_for_size(
             swap_fee,
             segments,
             init_crossed,
-        } => match walk_segments_exact_out(segments, reth_out_wei, false, *init_crossed)? {
+            total_cost_overflowed,
+        } => match walk_segments_exact_out(
+            segments,
+            reth_out_wei,
+            false,
+            *init_crossed,
+            *total_cost_overflowed,
+        )? {
             WalkResult::Quoted(outcome) => {
                 let leg2 = Leg2UniV4Quote {
                     pool_id: spec.pool_id,
@@ -2352,11 +3425,12 @@ fn evaluate_pair_for_size(
     let Some(wsteth_intermediate) = wsteth_intermediate_opt else {
         // Mirror Python's rule: never mask an unavailable Ekubo leg behind a Leg 2 boundary.
         let (final_status, failed_leg) = match (leg2_quote.status, ekubo) {
-            (MULTITICK_BOUNDARY_STATUS, PreparedEkubo::Unavailable(ek_status))
-                if *ek_status != MULTITICK_BOUNDARY_STATUS =>
-            {
-                (*ek_status, Some("leg1"))
-            }
+            (
+                MULTITICK_BOUNDARY_STATUS,
+                PreparedEkubo::Unavailable {
+                    status: ek_status, ..
+                },
+            ) if *ek_status != MULTITICK_BOUNDARY_STATUS => (*ek_status, Some("leg1")),
             (other, _) => (other, Some("leg2")),
         };
         return Ok(WstethTwoHopPoolQuote {
@@ -2395,7 +3469,7 @@ fn evaluate_pair_for_size(
     };
 
     let (leg1_quote, eth_in_opt) = match ekubo {
-        PreparedEkubo::Unavailable(status) => {
+        PreparedEkubo::Unavailable { fee_u64, status } => {
             let leg1 = Leg1EkuboQuote {
                 pool_id: EKUBO_ETH_WSTETH_POOL_ID,
                 venue: EKUBO_ETH_WSTETH_VENUE,
@@ -2404,7 +3478,7 @@ fn evaluate_pair_for_size(
                 output_unit: WSTETH_INTERMEDIATE_UNIT,
                 wsteth_out_wei: wsteth_intermediate,
                 eth_in_wei: None,
-                fee_u64: EKUBO_ETH_WSTETH_FEE_U64,
+                fee_u64: *fee_u64,
                 ticks_crossed: 0,
                 segments_used: 0,
                 final_tick: None,
@@ -2420,7 +3494,14 @@ fn evaluate_pair_for_size(
         PreparedEkubo::Ready {
             segments,
             init_crossed,
-        } => match walk_segments_exact_out(segments, wsteth_intermediate, true, *init_crossed)? {
+            total_cost_overflowed,
+        } => match walk_segments_exact_out(
+            segments,
+            wsteth_intermediate,
+            true,
+            *init_crossed,
+            *total_cost_overflowed,
+        )? {
             WalkResult::Quoted(outcome) => {
                 let leg1 = Leg1EkuboQuote {
                     pool_id: EKUBO_ETH_WSTETH_POOL_ID,
@@ -2430,7 +3511,7 @@ fn evaluate_pair_for_size(
                     output_unit: WSTETH_INTERMEDIATE_UNIT,
                     wsteth_out_wei: wsteth_intermediate,
                     eth_in_wei: Some(outcome.amount_in_wei),
-                    fee_u64: EKUBO_ETH_WSTETH_FEE_U64,
+                    fee_u64: Some(EKUBO_ETH_WSTETH_FEE_U64),
                     ticks_crossed: outcome.ticks_crossed,
                     segments_used: outcome.segments_used,
                     final_tick: Some(outcome.final_tick),
@@ -2452,7 +3533,7 @@ fn evaluate_pair_for_size(
                     output_unit: WSTETH_INTERMEDIATE_UNIT,
                     wsteth_out_wei: wsteth_intermediate,
                     eth_in_wei: None,
-                    fee_u64: EKUBO_ETH_WSTETH_FEE_U64,
+                    fee_u64: Some(EKUBO_ETH_WSTETH_FEE_U64),
                     ticks_crossed: 0,
                     segments_used: 0,
                     final_tick: None,
@@ -2508,12 +3589,19 @@ fn evaluate_pair_for_size(
     };
 
     let wad_u256 = U256::from_u128(WAD);
-    let eff_wad = mul_div_up(eth_in, wad_u256, reth_out_wei)
+    let eff_wad = mul_div_up_fast(eth_in, wad_u256, reth_out_wei)
         .ok_or(WstethTwoHopError::Overflow("effective_eth_per_reth_wad"))?;
 
     let (eth_redeemed, gross_spread, gross_bps) = if let Some(rate_wad) = exchange_rate_wad {
-        let redeemed = mul_div_down(reth_out_wei, rate_wad, wad_u256)
-            .ok_or(WstethTwoHopError::Overflow("eth_redeemed_wei"))?;
+        let redeemed = match *cached_eth_redeemed {
+            Some(r) => r,
+            None => {
+                let r = mul_div_down_fast(reth_out_wei, rate_wad, wad_u256)
+                    .ok_or(WstethTwoHopError::Overflow("eth_redeemed_wei"))?;
+                *cached_eth_redeemed = Some(r);
+                r
+            }
+        };
         let spread = SignedU256::from_diff(redeemed, eth_in);
         let bps = floor_div_signed_u256_bps(spread, eth_in)?;
         (Some(redeemed), Some(spread), Some(bps))
@@ -2521,18 +3609,15 @@ fn evaluate_pair_for_size(
         (None, None, None)
     };
 
-    let (gas_cost, net_before_bribe, gas_share_bps) = match (gas_used, base_fee_u256) {
-        (Some(gu), Some(bf)) => {
-            let gc = U256::from_u64(gu)
-                .checked_mul(bf)
-                .ok_or(WstethTwoHopError::Overflow("gas_cost_wei"))?;
+    let (gas_cost, net_before_bribe, gas_share_bps) = match precomputed_gas_cost {
+        Some(gc) => {
             if let Some(spread) = gross_spread {
                 let net = spread
                     .checked_sub_u256(gc)
                     .ok_or(WstethTwoHopError::Overflow("net_before_bribe_wei"))?;
                 let share = if spread.is_positive() {
                     Some(
-                        mul_div_down(gc, U256::from_u64(BPS_SCALE), spread.mag)
+                        mul_div_down_fast(gc, U256::from_u64(BPS_SCALE), spread.mag)
                             .and_then(U256::to_u64)
                             .ok_or(WstethTwoHopError::Overflow("gas_share_of_gross_bps"))?,
                     )
@@ -2544,7 +3629,7 @@ fn evaluate_pair_for_size(
                 (Some(gc), None, None)
             }
         }
-        _ => (None, None, None),
+        None => (None, None, None),
     };
 
     let leg1_crossed = leg1_quote.ticks_crossed;
@@ -2660,12 +3745,16 @@ pub fn evaluate_wsteth_two_hop(
                 &req.ekubo_ticks,
                 req.max_ticks,
             )?;
-            PreparedEkubo::Unavailable("pool_unusable")
+            PreparedEkubo::Unavailable {
+                fee_u64: None,
+                status: "pool_unusable",
+            }
         }
     };
 
-    // 2. Group and pre-validate all canonical UniV4 Leg 2 pools ONCE.
-    let mut matches: [Vec<&UniV4WstethPoolInput>; 2] = [Vec::new(), Vec::new()];
+    // 2. Group and pre-validate all canonical UniV4 Leg 2 pools ONCE (zero-alloc slot tracking).
+    let mut slot_counts = [0usize; 2];
+    let mut slot_first: [Option<&UniV4WstethPoolInput>; 2] = [None, None];
     for pool in &req.v4_pools {
         validate_lower_hex_fixed(&pool.pool_id, 64, "v4_pool.pool_id")?;
         let Some(slot_idx) = CANONICAL_V4_SPECS
@@ -2677,7 +3766,10 @@ pub fn evaluate_wsteth_two_hop(
                 pool.pool_id
             )));
         };
-        matches[slot_idx].push(pool);
+        if slot_counts[slot_idx] == 0 {
+            slot_first[slot_idx] = Some(pool);
+        }
+        slot_counts[slot_idx] += 1;
     }
 
     let mut prepared_v4: Vec<PreparedV4> = Vec::with_capacity(CANONICAL_V4_SPECS.len());
@@ -2687,8 +3779,8 @@ pub fn evaluate_wsteth_two_hop(
             .get(spec.pool_id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        match matches[slot_idx].as_slice() {
-            [] => {
+        match (slot_counts[slot_idx], slot_first[slot_idx]) {
+            (0, _) => {
                 validate_orphan_ticks_basic(
                     spec.tick_spacing,
                     false,
@@ -2697,7 +3789,7 @@ pub fn evaluate_wsteth_two_hop(
                 )?;
                 prepared_v4.push(PreparedV4::Missing(spec));
             }
-            [single] => {
+            (1, Some(single)) => {
                 let (_, validated_opt) = validate_univ4_pool(single)?;
                 match validated_opt {
                     Some(valid_v4) => {
@@ -2743,9 +3835,18 @@ pub fn evaluate_wsteth_two_hop(
     let comp_gas = req
         .competitor_gas_used
         .unwrap_or(DEFAULT_COMPETITOR_MEDIAN_GAS);
-
+    let base_fee_u256 = req.base_fee_wei.map(U256::from_u128);
+    let precomputed_gas_cost = match (req.gas_used, base_fee_u256) {
+        (Some(gu), Some(bf)) => Some(
+            U256::from_u64(gu)
+                .checked_mul(bf)
+                .ok_or(WstethTwoHopError::Overflow("gas_cost_wei"))?,
+        ),
+        _ => None,
+    };
     let mut results = Vec::with_capacity(req.reth_out_sizes_wei.len());
     for &size_wei in &req.reth_out_sizes_wei {
+        let mut cached_eth_redeemed: Option<U256> = None;
         let mut pool_quotes: BTreeMap<&'static str, WstethTwoHopPoolQuote> = BTreeMap::new();
         let mut best_pool_id: Option<&'static str> = None;
         let mut best_eth_in: Option<U256> = None;
@@ -2759,8 +3860,10 @@ pub fn evaluate_wsteth_two_hop(
                 prep,
                 size_wei,
                 req.exchange_rate_wad,
+                &mut cached_eth_redeemed,
                 req.gas_used,
-                req.base_fee_wei,
+                base_fee_u256,
+                precomputed_gas_cost,
             )?;
             if quote.status == "quoted"
                 && let Some(eth_in) = quote.eth_in_wei
@@ -2839,6 +3942,7 @@ pub fn evaluate_wsteth_two_hop(
         execution_eligible: false,
         release_permitted: false,
         promotion_evaluated: false,
+        compact_wire: req.compact_wire,
     })
 }
 
@@ -2847,6 +3951,9 @@ pub fn evaluate_wsteth_two_hop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cl_depth::{ekubo_tick_to_fixed_sqrt_ratio_x128, uniswap_tick_to_sqrt_price_x96};
+    use crate::pool_math::{amount0_delta, amount1_delta};
+    use crate::u256_math::{div_rem_u512, mul_div_down, mul_div_up};
 
     // Real live Ethereum Mainnet block 26,725,708 snapshot (Wave 27 Aleph capture).
     const BLK_26725708_RATE_WAD: u128 = 1_178_627_113_708_307_255;
@@ -2982,6 +4089,7 @@ mod tests {
             base_fee_wei: Some(BLK_26725708_BASE_FEE),
             atomic_gas_used: Some(271_555),
             competitor_gas_used: Some(530_916),
+            compact_wire: false,
         };
         let resp = evaluate_wsteth_two_hop(&req).expect("block 26725708 must succeed");
         assert_eq!(resp.schema, WSTETH_TWO_HOP_SCHEMA);
@@ -3071,6 +4179,7 @@ mod tests {
             base_fee_wei: Some(85_388_374),
             atomic_gas_used: None,
             competitor_gas_used: None,
+            compact_wire: false,
         };
         let resp = evaluate_wsteth_two_hop(&req).unwrap();
         let r0 = &resp.results[0];
@@ -3181,6 +4290,7 @@ mod tests {
             base_fee_wei: None,
             atomic_gas_used: None,
             competitor_gas_used: None,
+            compact_wire: false,
         };
         let resp_wb = evaluate_wsteth_two_hop(&req_wb).unwrap();
         let leg2_after_word = resp_wb.results[0]
@@ -3260,6 +4370,7 @@ mod tests {
             base_fee_wei: None,
             atomic_gas_used: None,
             competitor_gas_used: None,
+            compact_wire: false,
         };
         let resp_gap = evaluate_wsteth_two_hop(&req_gap).unwrap();
         let leg2_gap = resp_gap.results[0]
@@ -3289,6 +4400,7 @@ mod tests {
             base_fee_wei: Some(BLK_26725708_BASE_FEE),
             atomic_gas_used: None,
             competitor_gas_used: None,
+            compact_wire: false,
         };
 
         // 1. Unknown JSON field rejected by serde(deny_unknown_fields).
@@ -3453,6 +4565,7 @@ mod tests {
             base_fee_wei: None,
             atomic_gas_used: None,
             competitor_gas_used: None,
+            compact_wire: false,
         };
         let resp_eq = evaluate_wsteth_two_hop(&req_eq).unwrap();
         let leg2_eq = resp_eq.results[0]
@@ -3499,6 +4612,7 @@ mod tests {
             base_fee_wei: None,
             atomic_gas_used: None,
             competitor_gas_used: None,
+            compact_wire: false,
         };
         let resp_z = evaluate_wsteth_two_hop(&req_z).unwrap();
         let leg2_z = resp_z.results[0]
@@ -3544,6 +4658,7 @@ mod tests {
             base_fee_wei: Some(1_000_000_000),
             atomic_gas_used: None,
             competitor_gas_used: None,
+            compact_wire: false,
         };
         let resp_cliff = evaluate_wsteth_two_hop(&req_cliff).unwrap();
         let sel0 = resp_cliff.results[0].selected_quote.as_ref().unwrap();
@@ -3578,6 +4693,7 @@ mod tests {
             base_fee_wei: None,
             atomic_gas_used: None,
             competitor_gas_used: None,
+            compact_wire: false,
         };
         let resp_unusable = evaluate_wsteth_two_hop(&req_unusable).unwrap();
         let q_unusable = &resp_unusable.results[0].pool_quotes[UNIV4_WSTETH_RETH_PRIMARY_POOL_ID];
@@ -3601,6 +4717,7 @@ mod tests {
             base_fee_wei: None,
             atomic_gas_used: None,
             competitor_gas_used: None,
+            compact_wire: false,
         };
         let resp_dup = evaluate_wsteth_two_hop(&req_dup).unwrap();
         assert_eq!(
@@ -3624,6 +4741,7 @@ mod tests {
             base_fee_wei: None,
             atomic_gas_used: None,
             competitor_gas_used: None,
+            compact_wire: false,
         };
         let resp_tie = evaluate_wsteth_two_hop(&req_tie).unwrap();
         assert_eq!(
@@ -3635,5 +4753,178 @@ mod tests {
             resp_tie.results[0].selected_v4_pool_id,
             Some(UNIV4_WSTETH_RETH_SECONDARY_POOL_ID)
         );
+
+        // Verify compact_wire serialization emits exact compact schema and shrinks wire size.
+        let mut req_compact = req_tie.clone();
+        req_compact.compact_wire = true;
+        let resp_compact = evaluate_wsteth_two_hop(&req_compact).unwrap();
+        let verbose_json = serde_json::to_string(&resp_tie).unwrap();
+        let compact_json = serde_json::to_string(&resp_compact).unwrap();
+        assert!(compact_json.len() * 3 < verbose_json.len());
+        let cv: serde_json::Value = serde_json::from_str(&compact_json).unwrap();
+        assert_eq!(cv["schema"], WSTETH_TWO_HOP_COMPACT_SCHEMA);
+        assert_eq!(cv["counts_toward_direct_5bps_gate"], false);
+        assert_eq!(cv["execution_eligible"], false);
+        assert_eq!(cv["release_permitted"], false);
+        assert_eq!(cv["promotion_evaluated"], false);
+    }
+
+    #[test]
+    fn fast_math_tick_math_and_decimal_formatters_match_reference_bit_for_bit() {
+        // 1. Uniswap tick math parity across boundaries, negative, zero, and positive ticks.
+        let uni_ticks = [
+            UNISWAP_MIN_TICK,
+            UNISWAP_MIN_TICK + 1,
+            -100_000,
+            -512,
+            -1,
+            0,
+            1,
+            2,
+            25,
+            500,
+            512,
+            654,
+            770,
+            771,
+            775,
+            780,
+            1_024,
+            100_000,
+            UNISWAP_MAX_TICK - 1,
+            UNISWAP_MAX_TICK,
+        ];
+        for t in uni_ticks {
+            assert_eq!(
+                uniswap_tick_to_sqrt_price_x96_fast(t).unwrap(),
+                uniswap_tick_to_sqrt_price_x96(t).unwrap(),
+                "uniswap tick {t}"
+            );
+        }
+        for t in 700..=820 {
+            assert_eq!(
+                uniswap_tick_to_sqrt_price_x96_fast(t).unwrap(),
+                uniswap_tick_to_sqrt_price_x96(t).unwrap(),
+                "uniswap tick {t}"
+            );
+        }
+
+        // 2. Ekubo tick math parity across boundaries, negative, zero, and positive ticks.
+        let ek_ticks = [
+            EKUBO_MIN_TICK,
+            EKUBO_MIN_TICK + 1,
+            -1_000_000,
+            -225_200,
+            -224_900,
+            -224_849,
+            -224_848,
+            -100,
+            -1,
+            0,
+            1,
+            100,
+            224_849,
+            1_000_000,
+            EKUBO_MAX_TICK - 1,
+            EKUBO_MAX_TICK,
+        ];
+        for t in ek_ticks {
+            assert_eq!(
+                ekubo_tick_to_fixed_sqrt_ratio_x128_fast(t).unwrap(),
+                ekubo_tick_to_fixed_sqrt_ratio_x128(t).unwrap(),
+                "ekubo tick {t}"
+            );
+        }
+
+        // 3. Knuth U512 division, mul_div_down/up, and amount0/amount1 parity.
+        let test_vals = [
+            U256::ONE,
+            U256::from_u64(3),
+            U256::from_u64(u64::MAX),
+            U256::from_u128(1_178_627_113_708_307_255),
+            U256::from_u128(u128::MAX),
+            U256::Q96,
+            U256::Q128,
+            U256::from_dec_str("304098396362563123369168418422101377024").unwrap(),
+            U256::from_dec_str("82344928861601755522932526453").unwrap(),
+            U256::MAX,
+        ];
+        for &a in &test_vals {
+            for &b in &test_vals {
+                for &d in &test_vals {
+                    assert_eq!(
+                        mul_div_down_fast(a, b, d),
+                        mul_div_down(a, b, d),
+                        "mul_div_down({a}, {b}, {d})"
+                    );
+                    assert_eq!(
+                        mul_div_up_fast(a, b, d),
+                        mul_div_up(a, b, d),
+                        "mul_div_up({a}, {b}, {d})"
+                    );
+                }
+                let prod = mul_u256_to_u512_fast(a, b);
+                assert_eq!(prod, mul_u256_to_u512(a, b));
+                let (q_ref, r_ref) = div_rem_u512(prod, a.to_u512()).unwrap();
+                let (q_fast, r_fast, rem_nz) = u512_div_core(prod, a.to_u512(), true).unwrap();
+                assert_eq!(q_fast, q_ref);
+                assert_eq!(r_fast, r_ref);
+                assert_eq!(rem_nz, !r_ref.is_zero());
+            }
+        }
+
+        let p_lo = uniswap_tick_to_sqrt_price_x96(770).unwrap();
+        let p_hi = uniswap_tick_to_sqrt_price_x96(771).unwrap();
+        for liq in [
+            1u128,
+            10_000,
+            22_736_421_999_769_337_835_184,
+            (1u128 << 98) + 777,
+        ] {
+            assert_eq!(
+                amount0_delta_up_fast(p_lo, p_hi, liq).unwrap(),
+                amount0_delta(p_lo, p_hi, liq, true).unwrap()
+            );
+            assert_eq!(
+                amount1_delta_down_fast(p_lo, p_hi, liq).unwrap(),
+                amount1_delta(p_lo, p_hi, liq, false).unwrap()
+            );
+        }
+
+        // 4. Fast decimal formatter & parser roundtrip against U256::to_dec_string.
+        let dec_cases = [
+            U256::ZERO,
+            U256::ONE,
+            U256::from_u64(9),
+            U256::from_u64(10),
+            U256::from_u64(99),
+            U256::from_u64(100),
+            U256::from_u64(u64::MAX),
+            U256::from_u128(E19_U128 - 1),
+            U256::from_u128(E19_U128),
+            U256::from_u128(E19_U128 + 1),
+            U256::from_u128(u128::MAX),
+            U256::from_dec_str("304098396362563123369168418422101377024").unwrap(),
+            U256::from_dec_str("1000000000000000000000000000000000000000").unwrap(),
+            U256::MAX,
+        ];
+        for val in dec_cases {
+            let expected = val.to_dec_string();
+            let mut buf = [0u8; 80];
+            let idx = format_u256_into(val, &mut buf);
+            let actual = std::str::from_utf8(&buf[idx..]).unwrap();
+            assert_eq!(actual, expected, "format_u256_into({val})");
+            assert_eq!(parse_strict_u256_str(actual).unwrap(), val);
+            let neg_s = SignedU256 {
+                neg: !val.is_zero(),
+                mag: val,
+            };
+            let expected_neg = if val.is_zero() {
+                String::from("0")
+            } else {
+                format!("-{expected}")
+            };
+            assert_eq!(neg_s.to_dec_string(), expected_neg);
+        }
     }
 }
