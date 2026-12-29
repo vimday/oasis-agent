@@ -9,14 +9,20 @@ from typing import Any
 import pytest
 
 from oasis_agent.models.common import sha256_hex
+from scripts import run_opportunity_radar as radar_cli
 from scripts.check_dashboard import dashboard_sources
 
 from .test_server_radar_api import (
     NOW_MS,
     RADAR_ROUTES,
     _radar_client,
+    _sample_opportunity_lifecycle_cli_artifact,
+    _sample_reth_artifacts,
+    _sample_wave27_30_cli_artifacts,
+    _seal_artifact,
     _v1_report,
     _v2_report,
+    _valid_opportunity_lifecycle,
     _valid_reth_minipool_oracle,
     _valid_reth_route_arbiter,
     _valid_reth_wsteth_forward,
@@ -574,6 +580,317 @@ assert.doesNotMatch(details(), /0\.334616025|onchain_multicall_verified/);
         input=json.dumps(
             {
                 "full": full_bundle,
+                "partial": partial_bundle,
+                "legacy": legacy_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_radar_view_e2e_cli_to_api_to_dom_all_six_artifacts_and_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Verify static ES module graph links cleanly.
+    sources = dashboard_sources()
+    assert "radar.js" in sources
+
+    node = shutil.which("node")
+    assert node, "Node.js is required"
+
+    # 1. Real CLI -> FastAPI -> radar.js E2E bundle with all 6+ mainnet research artifacts.
+    dash_body, direct_body, split_body = _sample_reth_artifacts()
+    mp_body, wf_body, ra_body = _sample_wave27_30_cli_artifacts()
+    lc_body = _sample_opportunity_lifecycle_cli_artifact()
+
+    dash_path = tmp_path / "e2e_dash.json"
+    direct_path = tmp_path / "e2e_direct.json"
+    split_path = tmp_path / "e2e_split.json"
+    mp_path = tmp_path / "e2e_mp.json"
+    wf_path = tmp_path / "e2e_wf.json"
+    ra_path = tmp_path / "e2e_ra.json"
+    lc_path = tmp_path / "e2e_lc.json"
+
+    dash_path.write_bytes(_seal_artifact(dash_body, hash_key="dashboard_sha256"))
+    direct_path.write_bytes(_seal_artifact(direct_body, hash_key="report_sha256"))
+    split_path.write_bytes(_seal_artifact(split_body, hash_key="report_sha256"))
+    mp_path.write_bytes(_seal_artifact(mp_body, hash_key="report_sha256"))
+    wf_path.write_bytes(_seal_artifact(wf_body, hash_key="report_sha256"))
+    ra_path.write_bytes(_seal_artifact(ra_body, hash_key="report_sha256"))
+    lc_path.write_bytes(_seal_artifact(lc_body, hash_key="report_sha256"))
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    all6_dir = tmp_path / "radar-e2e-all6"
+    code = radar_cli.main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(all6_dir),
+            "--now-ms",
+            str(NOW_MS),
+            "--reth-dashboard-json",
+            str(dash_path),
+            "--reth-direct-replay-json",
+            str(direct_path),
+            "--reth-split-backtest-json",
+            str(split_path),
+            "--reth-minipool-oracle-json",
+            str(mp_path),
+            "--reth-wsteth-forward-json",
+            str(wf_path),
+            "--reth-route-arbiter-json",
+            str(ra_path),
+            "--opportunity-lifecycle-json",
+            str(lc_path),
+        ]
+    )
+    assert code == 0
+
+    # 2. XSS-bait + null-rate lifecycle bundle.
+    xss_report = _v2_report()
+    lc_xss = _valid_opportunity_lifecycle(include_null_pool=True)
+    lc_xss["pools_summary"] = {
+        "<script>pool</script>": {
+            "venue": "<img src=x>",
+            "observations_count": 165,
+            "scheduling_tier": "deep_combo",
+            "price_change_rate_bps": 61,
+            "liquidity_change_rate_bps": 61,
+            "burn_competition_rate_bps": 181,
+            "lag1_survival_net_rate_bps": 10_000,
+            "lag5_survival_net_rate_bps": 10_000,
+        },
+        "0x" + "f2" * 32: lc_xss["pools_summary"]["0x" + "f2" * 32],
+        "0x" + "5a" * 32: lc_xss["pools_summary"]["0x" + "5a" * 32],
+    }
+    xss_report["opportunity_lifecycle"] = lc_xss
+    xss_run, _ = _write_radar_bundle(
+        tmp_path / "radar-lc-xss",
+        xss_report,
+        manifest_overrides={"opportunity_lifecycle_sha256": lc_xss["report_sha256"]},
+    )
+
+    # 3. Partial bundle missing opportunity_lifecycle (only wsteth_forward loaded).
+    partial_no_lc = _v2_report()
+    partial_no_lc["reth_wsteth_forward"] = _valid_reth_wsteth_forward(include_natural_v4=False)
+    partial_run, _ = _write_radar_bundle(
+        tmp_path / "radar-partial-no-lc",
+        partial_no_lc,
+        manifest_overrides={
+            "reth_wsteth_forward_sha256": partial_no_lc["reth_wsteth_forward"]["report_sha256"]
+        },
+    )
+
+    # 4. Legacy v1 bundle cleanly omitting opportunity_lifecycle.
+    legacy_run, _ = _write_radar_bundle(tmp_path / "radar-legacy-lc", _v1_report())
+
+    with _radar_client(tmp_path, all6_dir) as client:
+        all6_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+    with _radar_client(tmp_path, xss_run) as client:
+        xss_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+    with _radar_client(tmp_path, partial_run) as client:
+        partial_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+    with _radar_client(tmp_path, legacy_run) as client:
+        legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {all6, xss, partial, legacy} = JSON.parse(readFileSync(0, 'utf8'));
+const summaryPath = '/api/v1/radar/summary';
+const enginesPath = '/api/v1/radar/engines';
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(all6['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = all6;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateSection = (src, routeName, sectionKey, patch) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  if (routeName === 'engines') {
+    parsed.engines[sectionKey] = {...parsed.engines[sectionKey], ...patch};
+  } else {
+    parsed[sectionKey] = {...parsed[sectionKey], ...patch};
+  }
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const mutateAllThree = (src, sectionKey, patch) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    if (routeName === 'engines') {
+      parsed.engines[sectionKey] = {...parsed.engines[sectionKey], ...patch};
+    } else {
+      parsed[sectionKey] = {...parsed[sectionKey], ...patch};
+    }
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+// 1. All-6-artifact CLI->API->DOM snapshot renders lifecycle card, digests, badge, and pool rows.
+await loadRadar();
+const all6Summary = JSON.parse(all6[summaryPath]);
+const ol = all6Summary.opportunity_lifecycle;
+const olRepShort = ol.report_sha256.slice(0, 12);
+const olModShort = ol.model_sha256.slice(0, 12);
+assert.match(text('reth-status'), /execution_eligible=false/);
+assert.match(text('reth-status'), /counts_toward_direct_5bps_gate=false/);
+assert.match(text('reth-stats'), /Opportunity Lifecycle \(Pools \/ Blk\)/);
+assert.match(text('reth-stats'), /2 \/ 12 \(flips: 2\)/);
+assert.match(text('reth-detail'), /Opportunity Lifecycle \[shadow_only \/ non-direct-gate\]/);
+assert.match(text('reth-detail'), /blocks=12/);
+assert.match(text('reth-detail'), /pools=2/);
+assert.match(text('reth-detail'), /tiers=\[fast_only=1, bounded_combo=0, deep_combo=1/);
+assert.match(text('reth-detail'), /slow_to_fast_flips=2/);
+assert.match(text('reth-detail'), new RegExp(olRepShort));
+assert.match(text('reth-detail'), new RegExp(olModShort));
+
+const gatesAll6 = text('reth-gates');
+assert.match(gatesAll6, /shadow_only \/ non-direct-gate/);
+assert.match(gatesAll6, new RegExp(`title="${ol.report_sha256}"`));
+assert.match(gatesAll6, new RegExp(`title="${ol.model_sha256}"`));
+assert.match(gatesAll6, /ekubo_eth_reth/);
+assert.match(gatesAll6, /wsteth_two_hop/);
+assert.match(gatesAll6, /deep_combo/);
+assert.match(gatesAll6, /fast_only/);
+assert.match(gatesAll6, /obs=12/);
+assert.match(gatesAll6, /lag1_surv=10,000 bps/);
+assert.match(gatesAll6, /lag5_surv=10,000 bps/);
+
+// 2. XSS-bait pool_id & venue are escaped, null rates render Unknown, siblings show Not loaded.
+bundle = xss;
+await loadRadar();
+const gatesXss = text('reth-gates');
+assert.match(gatesXss, /&lt;img src=x&gt;/);
+assert.match(gatesXss, /title="&lt;script&gt;pool&lt;\/script&gt;"/);
+assert.doesNotMatch(gatesXss, /<img src=x>|<script>pool<\/script>/);
+assert.match(gatesXss, /insufficient_evidence/);
+assert.match(gatesXss, /price_churn=Unknown/);
+assert.match(gatesXss, /lag1_surv=Unknown/);
+assert.match(gatesXss, /lag5_surv=Unknown/);
+assert.match(text('reth-detail'), /Minipool Oracle: Not loaded/);
+assert.match(text('reth-detail'), /wstETH 2-Hop Forward: Not loaded/);
+assert.match(text('reth-detail'), /Route Arbiter: Not loaded/);
+
+// 3. Partial snapshot without opportunity_lifecycle renders honest Not loaded.
+bundle = partial;
+await loadRadar();
+assert.match(text('reth-detail'), /Opportunity Lifecycle: Not loaded/);
+assert.match(text('reth-gates'), /Opportunity Lifecycle.*Not loaded/);
+assert.doesNotMatch(details(), new RegExp(`${olRepShort}|${olModShort}`));
+
+// 4. Legacy snapshot without any Wave sections omits Opportunity Lifecycle cleanly.
+bundle = legacy;
+await loadRadar();
+assert.match(text('reth-status'), /未包含 rETH Burn 研究遥测/);
+assert.doesNotMatch(details(), /Opportunity Lifecycle|ekubo_eth_reth|deep_combo/);
+
+// 5. Integrity / mismatch failures clear stale Opportunity Lifecycle DOM state completely.
+const badBundles = [
+  mutateSection(all6, 'summary', 'opportunity_lifecycle', {model_sha256: '0'.repeat(64)}),
+  mutateSection(all6, 'reth-burn', 'opportunity_lifecycle', {report_sha256: '1'.repeat(64)}),
+  mutateSection(all6, 'engines', 'opportunity_lifecycle', {slow_to_fast_flips: 9}),
+  mutateAllThree(all6, 'opportunity_lifecycle', {execution_eligible: true}),
+  mutateAllThree(all6, 'opportunity_lifecycle', {counts_toward_direct_5bps_gate: true}),
+  mutateAllThree(all6, 'opportunity_lifecycle', {promotion_evaluated: true}),
+  mutateAllThree(all6, 'opportunity_lifecycle', {extra_float: 1.5}),
+  mutateAllThree(all6, 'opportunity_lifecycle', {
+    tier_counts: {fast_only: 2, bounded_combo: 0, deep_combo: 0, insufficient_evidence: 0},
+  }),
+  {...all6, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = all6;
+  await loadRadar();
+  assert.match(text('reth-detail'), /Opportunity Lifecycle/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  const stalePattern = new RegExp(
+    `Opportunity Lifecycle|ekubo_eth_reth|${olRepShort}|${olModShort}`
+  );
+  assert.doesNotMatch(details(), stalePattern);
+}
+
+// 6. Out-of-order delayed response must not overwrite a newer legacy snapshot.
+const delayed = Promise.withResolvers();
+bundle = {...all6, [enginesPath]: delayed.promise};
+const staleLoad = loadRadar();
+await new Promise(resolve => setImmediate(resolve));
+bundle = legacy;
+await loadRadar();
+delayed.resolve(all6[enginesPath]);
+await staleLoad;
+assert.match(text('reth-status'), /未包含 rETH Burn 研究遥测/);
+assert.doesNotMatch(details(), /Opportunity Lifecycle|ekubo_eth_reth/);
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "all6": all6_bundle,
+                "xss": xss_bundle,
                 "partial": partial_bundle,
                 "legacy": legacy_bundle,
             }

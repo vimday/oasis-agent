@@ -67,6 +67,18 @@ from oasis_agent.fastpath.liquidation import (
     FlashLiquidationConfig,
     FlashLiquidationScanner,
 )
+from oasis_agent.fastpath.opportunity_lifecycle import (
+    BPS_DENOM as _LIFECYCLE_BPS_DENOM,
+)
+from oasis_agent.fastpath.opportunity_lifecycle import (
+    LIFECYCLE_MODEL_SCHEMA as _OPPORTUNITY_LIFECYCLE_MODEL_SCHEMA,
+)
+from oasis_agent.fastpath.opportunity_lifecycle import (
+    SCHEDULING_TIERS as _LIFECYCLE_SCHEDULING_TIERS,
+)
+from oasis_agent.fastpath.opportunity_lifecycle import (
+    verify_lifecycle_model_seal,
+)
 from oasis_agent.fastpath.pool_graph import (
     CycleCandidate,
     FastpathPoolGraph,
@@ -139,6 +151,8 @@ _ROUTE_ARBITER_JOINT_REPLAY_SCHEMA = "oasis.reth-joint-arbiter-replay.v1"
 _ROUTE_ARBITER_SCHEMAS = frozenset(
     {_ROUTE_ARBITER_ANALYSIS_SCHEMA, _ROUTE_ARBITER_JOINT_REPLAY_SCHEMA}
 )
+_OPPORTUNITY_LIFECYCLE_REPORT_SCHEMA = "oasis.opportunity-lifecycle-report.v1"
+_LIFECYCLE_SCHEDULING_TIER_SET = frozenset(_LIFECYCLE_SCHEDULING_TIERS)
 _GWEI_DECIMAL_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -2411,6 +2425,202 @@ def _ingest_reth_route_arbiter(path: Path) -> dict[str, Any]:
     }
 
 
+def _validate_clean_nonempty_str(value: Any, label: str) -> str:
+    if (
+        type(value) is not str
+        or not value
+        or value != value.strip()
+        or any(ord(ch) < 32 for ch in value)
+    ):
+        raise ValueError(f"{label} must be a non-empty printable string")
+    return value
+
+
+def _reth_opt_bps_int(section: dict[str, Any], key: str, label: str) -> int | None:
+    if key not in section or section[key] is None:
+        return None
+    val = section[key]
+    if type(val) is not int or val < 0 or val > _LIFECYCLE_BPS_DENOM:
+        raise ValueError(f"{label}.{key} must be a strict int in 0..{_LIFECYCLE_BPS_DENOM}")
+    return val
+
+
+def _reth_req_bps_int(section: dict[str, Any], key: str, label: str) -> int:
+    val = section.get(key)
+    if type(val) is not int or val < 0 or val > _LIFECYCLE_BPS_DENOM:
+        raise ValueError(f"{label}.{key} must be a strict int in 0..{_LIFECYCLE_BPS_DENOM}")
+    return val
+
+
+def _ingest_opportunity_lifecycle(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="opportunity lifecycle"
+    )
+    _require_nested_non_authority(doc, "opportunity lifecycle", require_direct_gate_false=True)
+    if doc.get("schema") != _OPPORTUNITY_LIFECYCLE_REPORT_SCHEMA:
+        raise ValueError(
+            f"opportunity lifecycle schema must be {_OPPORTUNITY_LIFECYCLE_REPORT_SCHEMA!r}"
+        )
+    if doc.get("counts_toward_direct_5bps_gate") is not False:
+        raise ValueError("opportunity lifecycle counts_toward_direct_5bps_gate must be false")
+    if doc.get("promotion_evaluated") is not False:
+        raise ValueError("opportunity lifecycle promotion_evaluated must be false")
+    requests_used = _reth_req_nonneg_int(doc, "requests_used", "opportunity_lifecycle")
+    if requests_used != 0:
+        raise ValueError("opportunity lifecycle requests_used must be 0")
+
+    merged_blocks_count = _reth_req_nonneg_int(doc, "merged_blocks_count", "opportunity_lifecycle")
+    lifecycle_model = doc.get("lifecycle_model")
+    if not isinstance(lifecycle_model, dict):
+        raise ValueError("opportunity lifecycle lifecycle_model must be a JSON object")
+    if lifecycle_model.get("schema") != _OPPORTUNITY_LIFECYCLE_MODEL_SCHEMA:
+        raise ValueError(
+            "opportunity lifecycle lifecycle_model.schema must be "
+            f"{_OPPORTUNITY_LIFECYCLE_MODEL_SCHEMA!r}"
+        )
+    for flag in (
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    ):
+        if lifecycle_model.get(flag) is not False:
+            raise ValueError(f"opportunity lifecycle lifecycle_model.{flag} must be false")
+    if not verify_lifecycle_model_seal(lifecycle_model):
+        raise ValueError("opportunity lifecycle lifecycle_model.model_sha256 verification failed")
+    model_sha256 = lifecycle_model.get("model_sha256")
+    if type(model_sha256) is not str or _SHA256_RE.fullmatch(model_sha256) is None:
+        raise ValueError("opportunity lifecycle lifecycle_model.model_sha256 invalid")
+
+    pool_count = _reth_req_nonneg_int(
+        lifecycle_model, "pool_count", "opportunity_lifecycle.lifecycle_model"
+    )
+    raw_tier_counts = lifecycle_model.get("tier_counts")
+    if (
+        not isinstance(raw_tier_counts, dict)
+        or set(raw_tier_counts) != _LIFECYCLE_SCHEDULING_TIER_SET
+    ):
+        raise ValueError(
+            "opportunity lifecycle lifecycle_model.tier_counts must carry exact scheduling tiers"
+        )
+    tier_counts: dict[str, int] = {
+        tier: _reth_req_nonneg_int(
+            raw_tier_counts, tier, "opportunity_lifecycle.lifecycle_model.tier_counts"
+        )
+        for tier in _LIFECYCLE_SCHEDULING_TIERS
+    }
+    if sum(tier_counts.values()) != pool_count:
+        raise ValueError("opportunity lifecycle tier_counts sum disagrees with pool_count")
+
+    raw_pools = lifecycle_model.get("pools")
+    if not isinstance(raw_pools, dict):
+        raise ValueError("opportunity lifecycle lifecycle_model.pools must be a JSON object")
+    if len(raw_pools) != pool_count:
+        raise ValueError("opportunity lifecycle pools count disagrees with pool_count")
+
+    pools_summary: dict[str, dict[str, Any]] = {}
+    counted_tiers: dict[str, int] = dict.fromkeys(_LIFECYCLE_SCHEDULING_TIERS, 0)
+    for pool_id, profile in sorted(raw_pools.items()):
+        clean_pool_id = _validate_clean_nonempty_str(pool_id, "opportunity_lifecycle.pools key")
+        if not isinstance(profile, dict):
+            raise ValueError(
+                f"opportunity lifecycle lifecycle_model.pools[{clean_pool_id!r}] must be an object"
+            )
+        p_label = f"opportunity_lifecycle.pools[{clean_pool_id}]"
+        if "pool_id" in profile and profile["pool_id"] != clean_pool_id:
+            raise ValueError(f"{p_label}.pool_id mismatch")
+        venue = _validate_clean_nonempty_str(profile.get("venue"), f"{p_label}.venue")
+        observations_count = _reth_req_nonneg_int(profile, "observations_count", p_label)
+        if observations_count < 1:
+            raise ValueError(f"{p_label}.observations_count must be >= 1")
+        if observations_count > merged_blocks_count:
+            raise ValueError(f"{p_label}.observations_count exceeds merged_blocks_count")
+        scheduling_tier = profile.get("scheduling_tier")
+        if (
+            type(scheduling_tier) is not str
+            or scheduling_tier not in _LIFECYCLE_SCHEDULING_TIER_SET
+        ):
+            raise ValueError(f"{p_label}.scheduling_tier invalid")
+        counted_tiers[scheduling_tier] += 1
+
+        price_change_rate_bps = _reth_opt_bps_int(profile, "price_change_rate_bps", p_label)
+        liquidity_change_rate_bps = _reth_opt_bps_int(profile, "liquidity_change_rate_bps", p_label)
+        burn_competition_rate_bps = _reth_req_bps_int(profile, "burn_competition_rate_bps", p_label)
+        lag1_survival_net_rate_bps = _reth_opt_bps_int(
+            profile, "lag1_survival_net_rate_bps", p_label
+        )
+
+        raw_lag_metrics = profile.get("lag_metrics")
+        if not isinstance(raw_lag_metrics, dict):
+            raise ValueError(f"{p_label}.lag_metrics must be a JSON object")
+        if "1" in raw_lag_metrics:
+            lag1_entry = raw_lag_metrics["1"]
+            if not isinstance(lag1_entry, dict):
+                raise ValueError(f"{p_label}.lag_metrics['1'] must be a JSON object")
+            lag1_metric_bps = _reth_opt_bps_int(
+                lag1_entry, "survival_net_rate_bps", f"{p_label}.lag_metrics['1']"
+            )
+            if lag1_metric_bps != lag1_survival_net_rate_bps:
+                raise ValueError(
+                    f"{p_label}.lag1_survival_net_rate_bps conflicts with lag_metrics['1']"
+                )
+
+        lag5_survival_net_rate_bps: int | None = None
+        if "5" in raw_lag_metrics:
+            lag5_entry = raw_lag_metrics["5"]
+            if not isinstance(lag5_entry, dict):
+                raise ValueError(f"{p_label}.lag_metrics['5'] must be a JSON object")
+            lag5_survival_net_rate_bps = _reth_opt_bps_int(
+                lag5_entry, "survival_net_rate_bps", f"{p_label}.lag_metrics['5']"
+            )
+
+        pools_summary[clean_pool_id] = {
+            "venue": venue,
+            "observations_count": observations_count,
+            "scheduling_tier": scheduling_tier,
+            "price_change_rate_bps": price_change_rate_bps,
+            "liquidity_change_rate_bps": liquidity_change_rate_bps,
+            "burn_competition_rate_bps": burn_competition_rate_bps,
+            "lag1_survival_net_rate_bps": lag1_survival_net_rate_bps,
+            "lag5_survival_net_rate_bps": lag5_survival_net_rate_bps,
+        }
+
+    if counted_tiers != tier_counts:
+        raise ValueError("opportunity lifecycle tier_counts disagrees with pools")
+
+    ev_comparison = doc.get("fast_vs_slow_ev_comparison")
+    if not isinstance(ev_comparison, dict):
+        raise ValueError("opportunity lifecycle fast_vs_slow_ev_comparison must be a JSON object")
+    slow_to_fast_flips = _reth_req_nonneg_int(
+        ev_comparison, "slow_to_fast_flips", "opportunity_lifecycle.fast_vs_slow_ev_comparison"
+    )
+    blocks_evaluated = _reth_opt_nonneg_int(
+        ev_comparison, "blocks_evaluated", "opportunity_lifecycle.fast_vs_slow_ev_comparison"
+    )
+    if blocks_evaluated is not None and (
+        blocks_evaluated > merged_blocks_count or slow_to_fast_flips > blocks_evaluated
+    ):
+        raise ValueError("opportunity lifecycle fast_vs_slow_ev_comparison counts out of bounds")
+    if slow_to_fast_flips > merged_blocks_count:
+        raise ValueError("opportunity lifecycle slow_to_fast_flips exceeds merged_blocks_count")
+
+    return {
+        "available": True,
+        "schema": _OPPORTUNITY_LIFECYCLE_REPORT_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "model_sha256": model_sha256,
+        "merged_blocks_count": merged_blocks_count,
+        "pool_count": pool_count,
+        "tier_counts": tier_counts,
+        "slow_to_fast_flips": slow_to_fast_flips,
+        "pools_summary": pools_summary,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -2431,6 +2641,7 @@ def run_radar(
     reth_minipool_oracle_json: Path | None = None,
     reth_wsteth_forward_json: Path | None = None,
     reth_route_arbiter_json: Path | None = None,
+    opportunity_lifecycle_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -2465,6 +2676,11 @@ def run_radar(
     reth_route_arbiter_report = (
         _ingest_reth_route_arbiter(reth_route_arbiter_json)
         if reth_route_arbiter_json is not None
+        else None
+    )
+    opportunity_lifecycle_report = (
+        _ingest_opportunity_lifecycle(opportunity_lifecycle_json)
+        if opportunity_lifecycle_json is not None
         else None
     )
 
@@ -2523,6 +2739,8 @@ def run_radar(
         report["reth_wsteth_forward"] = reth_wsteth_forward_report
     if reth_route_arbiter_report is not None:
         report["reth_route_arbiter"] = reth_route_arbiter_report
+    if opportunity_lifecycle_report is not None:
+        report["opportunity_lifecycle"] = opportunity_lifecycle_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -2555,6 +2773,8 @@ def run_radar(
         manifest["reth_wsteth_forward_sha256"] = reth_wsteth_forward_report["report_sha256"]
     if reth_route_arbiter_report is not None:
         manifest["reth_route_arbiter_sha256"] = reth_route_arbiter_report["report_sha256"]
+    if opportunity_lifecycle_report is not None:
+        manifest["opportunity_lifecycle_sha256"] = opportunity_lifecycle_report["report_sha256"]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -2622,6 +2842,15 @@ def build_parser() -> argparse.ArgumentParser:
             "(self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--opportunity-lifecycle-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional offline opportunity lifecycle calibration report JSON "
+            "(report_sha256 and lifecycle_model.model_sha256 verified)."
+        ),
+    )
     return parser
 
 
@@ -2644,6 +2873,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_minipool_oracle_json=args.reth_minipool_oracle_json,
             reth_wsteth_forward_json=args.reth_wsteth_forward_json,
             reth_route_arbiter_json=args.reth_route_arbiter_json,
+            opportunity_lifecycle_json=args.opportunity_lifecycle_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)

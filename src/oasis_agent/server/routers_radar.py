@@ -33,13 +33,18 @@ _ROUTE_ARBITER_JOINT_REPLAY_SCHEMA = "oasis.reth-joint-arbiter-replay.v1"
 _ROUTE_ARBITER_SCHEMAS = frozenset(
     {_ROUTE_ARBITER_ANALYSIS_SCHEMA, _ROUTE_ARBITER_JOINT_REPLAY_SCHEMA}
 )
+_OPPORTUNITY_LIFECYCLE_SCHEMA = "oasis.opportunity-lifecycle-report.v1"
+_LIFECYCLE_TIERS = ("fast_only", "bounded_combo", "deep_combo", "insufficient_evidence")
+_LIFECYCLE_TIER_SET = frozenset(_LIFECYCLE_TIERS)
+_BPS_DENOM = 10_000
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
 )
-_WAVE27_30_SECTION_KEYS = (
+_WAVE_RESEARCH_SECTION_KEYS = (
     "reth_minipool_oracle",
     "reth_wsteth_forward",
     "reth_route_arbiter",
+    "opportunity_lifecycle",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -117,6 +122,10 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
         engines["reth_wsteth_forward"] = _build_reth_wsteth_forward(engines["reth_wsteth_forward"])
     if "reth_route_arbiter" in engines:
         engines["reth_route_arbiter"] = _build_reth_route_arbiter(engines["reth_route_arbiter"])
+    if "opportunity_lifecycle" in engines:
+        engines["opportunity_lifecycle"] = _build_opportunity_lifecycle(
+            engines["opportunity_lifecycle"]
+        )
     return engines
 
 
@@ -522,6 +531,22 @@ def _req_nonneg_int(section: dict[str, Any], key: str, label: str) -> int:
     return value
 
 
+def _opt_bps_int(section: dict[str, Any], key: str, label: str) -> int | None:
+    if key not in section or section[key] is None:
+        return None
+    value = section[key]
+    if type(value) is not int or value < 0 or value > _BPS_DENOM:
+        raise ValueError(f"{label}.{key} must be a strict integer in 0..{_BPS_DENOM}")
+    return value
+
+
+def _req_bps_int(section: dict[str, Any], key: str, label: str) -> int:
+    value = section.get(key)
+    if type(value) is not int or value < 0 or value > _BPS_DENOM:
+        raise ValueError(f"{label}.{key} must be a strict integer in 0..{_BPS_DENOM}")
+    return value
+
+
 def _req_bool(section: dict[str, Any], key: str, label: str) -> bool:
     value = section.get(key)
     if type(value) is not bool:
@@ -616,6 +641,24 @@ def _empty_reth_route_arbiter() -> dict[str, Any]:
         "route_win_counts": {},
         "self_bid_collisions_admitted": None,
         "crossover_medians_gwei": {},
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_opportunity_lifecycle() -> dict[str, Any]:
+    return {
+        "available": False,
+        "schema": None,
+        "report_sha256": None,
+        "model_sha256": None,
+        "merged_blocks_count": None,
+        "pool_count": None,
+        "tier_counts": {},
+        "slow_to_fast_flips": None,
+        "pools_summary": {},
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -950,6 +993,114 @@ def _build_reth_route_arbiter(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _build_opportunity_lifecycle(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``opportunity_lifecycle`` fail-closed."""
+    _reject_floats_and_authority(raw, "opportunity_lifecycle", require_direct_gate_false=True)
+    _require_wave_non_authority(raw, "opportunity_lifecycle")
+    if "requests_used" in raw and (
+        type(raw["requests_used"]) is not int or raw["requests_used"] != 0
+    ):
+        raise ValueError("opportunity_lifecycle.requests_used must be 0")
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if (
+            any(
+                raw.get(field) is not None
+                for field in (
+                    "schema",
+                    "report_sha256",
+                    "model_sha256",
+                    "merged_blocks_count",
+                    "pool_count",
+                    "slow_to_fast_flips",
+                )
+            )
+            or raw.get("tier_counts") not in (None, {})
+            or raw.get("pools_summary") not in (None, {})
+        ):
+            raise ValueError("conflicting opportunity_lifecycle availability")
+        return _empty_opportunity_lifecycle()
+
+    if raw.get("schema") != _OPPORTUNITY_LIFECYCLE_SCHEMA:
+        raise ValueError(f"opportunity_lifecycle.schema must be {_OPPORTUNITY_LIFECYCLE_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", "opportunity_lifecycle")
+    model_sha256 = _req_sha256(raw, "model_sha256", "opportunity_lifecycle")
+    merged_blocks_count = _req_nonneg_int(raw, "merged_blocks_count", "opportunity_lifecycle")
+    pool_count = _req_nonneg_int(raw, "pool_count", "opportunity_lifecycle")
+    slow_to_fast_flips = _req_nonneg_int(raw, "slow_to_fast_flips", "opportunity_lifecycle")
+    if slow_to_fast_flips > merged_blocks_count:
+        raise ValueError("opportunity_lifecycle.slow_to_fast_flips exceeds merged_blocks_count")
+
+    raw_tier_counts = raw.get("tier_counts")
+    if not isinstance(raw_tier_counts, dict) or set(raw_tier_counts) != _LIFECYCLE_TIER_SET:
+        raise ValueError("opportunity_lifecycle.tier_counts must carry exact scheduling tiers")
+    tier_counts: dict[str, int] = {
+        tier: _req_nonneg_int(raw_tier_counts, tier, "opportunity_lifecycle.tier_counts")
+        for tier in _LIFECYCLE_TIERS
+    }
+    if sum(tier_counts.values()) != pool_count:
+        raise ValueError("opportunity_lifecycle.tier_counts sum disagrees with pool_count")
+
+    raw_pools = raw.get("pools_summary")
+    if not isinstance(raw_pools, dict):
+        raise ValueError("opportunity_lifecycle.pools_summary must be a JSON object")
+    if len(raw_pools) != pool_count:
+        raise ValueError("opportunity_lifecycle.pools_summary length disagrees with pool_count")
+
+    pools_summary: dict[str, dict[str, Any]] = {}
+    counted_tiers: dict[str, int] = dict.fromkeys(_LIFECYCLE_TIERS, 0)
+    for pool_id, entry in sorted(raw_pools.items()):
+        clean_pool = _validate_clean_key(pool_id, "opportunity_lifecycle.pools_summary")
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"opportunity_lifecycle.pools_summary[{clean_pool!r}] must be a JSON object"
+            )
+        p_label = f"opportunity_lifecycle.pools_summary[{clean_pool}]"
+        venue = _validate_clean_key(entry.get("venue"), f"{p_label}.venue")
+        observations_count = _req_nonneg_int(entry, "observations_count", p_label)
+        if observations_count < 1:
+            raise ValueError(f"{p_label}.observations_count must be >= 1")
+        if observations_count > merged_blocks_count:
+            raise ValueError(f"{p_label}.observations_count exceeds merged_blocks_count")
+        scheduling_tier = entry.get("scheduling_tier")
+        if type(scheduling_tier) is not str or scheduling_tier not in _LIFECYCLE_TIER_SET:
+            raise ValueError(f"{p_label}.scheduling_tier invalid")
+        counted_tiers[scheduling_tier] += 1
+        pools_summary[clean_pool] = {
+            "venue": venue,
+            "observations_count": observations_count,
+            "scheduling_tier": scheduling_tier,
+            "price_change_rate_bps": _opt_bps_int(entry, "price_change_rate_bps", p_label),
+            "liquidity_change_rate_bps": _opt_bps_int(entry, "liquidity_change_rate_bps", p_label),
+            "burn_competition_rate_bps": _req_bps_int(entry, "burn_competition_rate_bps", p_label),
+            "lag1_survival_net_rate_bps": _opt_bps_int(
+                entry, "lag1_survival_net_rate_bps", p_label
+            ),
+            "lag5_survival_net_rate_bps": _opt_bps_int(
+                entry, "lag5_survival_net_rate_bps", p_label
+            ),
+        }
+
+    if counted_tiers != tier_counts:
+        raise ValueError("opportunity_lifecycle.tier_counts disagrees with pools_summary")
+
+    return {
+        "available": True,
+        "schema": _OPPORTUNITY_LIFECYCLE_SCHEMA,
+        "report_sha256": report_sha256,
+        "model_sha256": model_sha256,
+        "merged_blocks_count": merged_blocks_count,
+        "pool_count": pool_count,
+        "tier_counts": tier_counts,
+        "slow_to_fast_flips": slow_to_fast_flips,
+        "pools_summary": pools_summary,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -979,6 +1130,7 @@ def _validate_manifest_reth_digests(
         ("reth_minipool_oracle_sha256", "reth_minipool_oracle"),
         ("reth_wsteth_forward_sha256", "reth_wsteth_forward"),
         ("reth_route_arbiter_sha256", "reth_route_arbiter"),
+        ("opportunity_lifecycle_sha256", "opportunity_lifecycle"),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:
@@ -1014,7 +1166,7 @@ def _extract_reth_burn_payload(
         "direct_quote_validation": direct_quote,
         "split_routing": split_routing,
     }
-    for section_key in _WAVE27_30_SECTION_KEYS:
+    for section_key in _WAVE_RESEARCH_SECTION_KEYS:
         if section_key in engine_sections:
             payload[section_key] = engine_sections[section_key]
     return payload
@@ -1298,7 +1450,7 @@ def summary(state: State) -> dict[str, Any]:
         "eqn_news_summary": eqn_news_summary,
         "portfolio_available": "stage7_portfolio_allocator" in engine_sections,
     }
-    for section_key in _WAVE27_30_SECTION_KEYS:
+    for section_key in _WAVE_RESEARCH_SECTION_KEYS:
         if section_key in engine_sections:
             payload[section_key] = engine_sections[section_key]
     return payload

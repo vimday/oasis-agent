@@ -10,6 +10,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from oasis_agent.errors import ConfigurationError
+from oasis_agent.fastpath.opportunity_lifecycle import (
+    PoolBlockObservation,
+    calibrate_pool_lifecycle,
+)
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.server.app import create_app
 from oasis_agent.server.config import load_server_config
@@ -2018,6 +2022,442 @@ def test_wave27_30_manifest_digest_inconsistencies_fail_closed_across_all_routes
 
     run_dir, _ = _write_radar_bundle(
         tmp_path / f"radar-bad-manifest-{manifest_case}",
+        report,
+        manifest_overrides=overrides,
+    )
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _valid_opportunity_lifecycle(*, include_null_pool: bool = True) -> dict[str, Any]:
+    pools: dict[str, dict[str, Any]] = {
+        "0x" + "96" * 32: {
+            "venue": "ekubo_eth_reth",
+            "observations_count": 165,
+            "scheduling_tier": "deep_combo",
+            "price_change_rate_bps": 61,
+            "liquidity_change_rate_bps": 61,
+            "burn_competition_rate_bps": 181,
+            "lag1_survival_net_rate_bps": 10_000,
+            "lag5_survival_net_rate_bps": 10_000,
+        },
+        "0x" + "f2" * 32: {
+            "venue": "wsteth_two_hop",
+            "observations_count": 85,
+            "scheduling_tier": "fast_only",
+            "price_change_rate_bps": 5_500,
+            "liquidity_change_rate_bps": 0,
+            "burn_competition_rate_bps": 235,
+            "lag1_survival_net_rate_bps": 4_200,
+            "lag5_survival_net_rate_bps": 1_800,
+        },
+    }
+    tier_counts = {
+        "fast_only": 1,
+        "bounded_combo": 0,
+        "deep_combo": 1,
+        "insufficient_evidence": 0,
+    }
+    if include_null_pool:
+        pools["0x" + "5a" * 32] = {
+            "venue": "univ4_eth_reth",
+            "observations_count": 1,
+            "scheduling_tier": "insufficient_evidence",
+            "price_change_rate_bps": None,
+            "liquidity_change_rate_bps": None,
+            "burn_competition_rate_bps": 0,
+            "lag1_survival_net_rate_bps": None,
+            "lag5_survival_net_rate_bps": None,
+        }
+        tier_counts["insufficient_evidence"] = 1
+    return {
+        "available": True,
+        "schema": "oasis.opportunity-lifecycle-report.v1",
+        "report_sha256": sha256_hex(b"wave32-opportunity-lifecycle-report"),
+        "model_sha256": sha256_hex(b"wave32-opportunity-lifecycle-model"),
+        "merged_blocks_count": 205,
+        "pool_count": len(pools),
+        "tier_counts": tier_counts,
+        "slow_to_fast_flips": 3,
+        "pools_summary": pools,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _sample_opportunity_lifecycle_cli_artifact() -> dict[str, Any]:
+    pool_deep = "0x" + "96" * 32
+    observations: list[PoolBlockObservation] = [
+        PoolBlockObservation(
+            block_number=26_734_000 + offset,
+            pool_id=pool_deep,
+            venue="ekubo_eth_reth",
+            route_family="direct_single",
+            price_wad=1_130_000_000_000_000_000,
+            liquidity=10_000_000_000_000_000_000,
+            gross_spread_wei=500_000_000_000_000,
+            net_before_bribe_wei=350_000_000_000_000,
+            observed_at_ms=NOW_MS + offset * 12_000,
+            burn_observed=(offset % 4 == 0),
+        )
+        for offset in range(12)
+    ]
+    pool_fast = "0x" + "f2" * 32
+    observations.extend(
+        PoolBlockObservation(
+            block_number=26_734_000 + offset,
+            pool_id=pool_fast,
+            venue="wsteth_two_hop",
+            route_family="wsteth_two_hop",
+            price_wad=1_130_000_000_000_000_000 + offset * 4_000_000_000_000,
+            liquidity=4_000_000_000_000_000_000,
+            gross_spread_wei=300_000_000_000_000,
+            net_before_bribe_wei=200_000_000_000_000 if offset % 2 == 0 else -5_000_000_000,
+            observed_at_ms=NOW_MS + offset * 12_000,
+            burn_observed=False,
+        )
+        for offset in range(12)
+    )
+    model = calibrate_pool_lifecycle(observations, lags=(1, 2, 3, 5), min_samples=5)
+    return {
+        "schema": "oasis.opportunity-lifecycle-report.v1",
+        "chain_id": 1,
+        "requests_used": 0,
+        "merged_blocks_count": 12,
+        "lifecycle_model": model.to_dict(),
+        "fast_vs_slow_ev_comparison": {
+            "comparison_available": True,
+            "blocks_evaluated": 12,
+            "slow_to_fast_flips": 2,
+        },
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def test_wave32_all_six_artifacts_cli_to_api_e2e(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert len(CONSOLE_VIEWS) == 56
+
+    dash_body, direct_body, split_body = _sample_reth_artifacts()
+    mp_body, wf_body, ra_body = _sample_wave27_30_cli_artifacts()
+    lc_body = _sample_opportunity_lifecycle_cli_artifact()
+
+    dash_path = tmp_path / "campaign_dashboard.json"
+    direct_path = tmp_path / "direct_replay.json"
+    split_path = tmp_path / "split_backtest.json"
+    mp_path = tmp_path / "minipool_oracle.json"
+    wf_path = tmp_path / "wsteth_forward.json"
+    ra_path = tmp_path / "route_arbiter.json"
+    lc_path = tmp_path / "opportunity_lifecycle.json"
+
+    dash_path.write_bytes(_seal_artifact(dash_body, hash_key="dashboard_sha256"))
+    direct_path.write_bytes(_seal_artifact(direct_body, hash_key="report_sha256"))
+    split_path.write_bytes(_seal_artifact(split_body, hash_key="report_sha256"))
+    mp_path.write_bytes(_seal_artifact(mp_body, hash_key="report_sha256"))
+    wf_path.write_bytes(_seal_artifact(wf_body, hash_key="report_sha256"))
+    ra_path.write_bytes(_seal_artifact(ra_body, hash_key="report_sha256"))
+    lc_path.write_bytes(_seal_artifact(lc_body, hash_key="report_sha256"))
+
+    expected_lc_sha = sha256_hex(canonical_json(lc_body))
+    expected_model_sha = lc_body["lifecycle_model"]["model_sha256"]
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    out_dir = tmp_path / "radar-wave32-all6"
+    code = radar_cli.main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            str(NOW_MS),
+            "--reth-dashboard-json",
+            str(dash_path),
+            "--reth-direct-replay-json",
+            str(direct_path),
+            "--reth-split-backtest-json",
+            str(split_path),
+            "--reth-minipool-oracle-json",
+            str(mp_path),
+            "--reth-wsteth-forward-json",
+            str(wf_path),
+            "--reth-route-arbiter-json",
+            str(ra_path),
+            "--opportunity-lifecycle-json",
+            str(lc_path),
+        ]
+    )
+    assert code == 0
+
+    manifest = json.loads((out_dir / "evidence_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["opportunity_lifecycle_sha256"] == expected_lc_sha
+    assert manifest["reth_route_arbiter_sha256"] == sha256_hex(canonical_json(ra_body))
+    assert manifest["reth_wsteth_forward_sha256"] == sha256_hex(canonical_json(wf_body))
+    assert manifest["reth_minipool_oracle_sha256"] == sha256_hex(canonical_json(mp_body))
+
+    with _radar_client(tmp_path, out_dir) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200
+        summary = client.get("/api/v1/radar/summary").json()
+        engines_body = client.get("/api/v1/radar/engines").json()
+        reth_resp = client.get("/api/v1/radar/reth-burn")
+        reth_body = reth_resp.json()
+
+        assert summary["engine_count"] == 12
+        assert {
+            "reth_burn_research",
+            "reth_minipool_oracle",
+            "reth_wsteth_forward",
+            "reth_route_arbiter",
+            "opportunity_lifecycle",
+        } <= set(summary["engine_names"])
+        assert reth_body["available"] is True
+
+        for container in (summary, engines_body["engines"], reth_body):
+            ol = container["opportunity_lifecycle"]
+            assert ol["available"] is True
+            assert ol["schema"] == "oasis.opportunity-lifecycle-report.v1"
+            assert ol["report_sha256"] == expected_lc_sha
+            assert ol["model_sha256"] == expected_model_sha
+            assert ol["merged_blocks_count"] == 12
+            assert ol["pool_count"] == 2
+            assert ol["tier_counts"] == {
+                "fast_only": 1,
+                "bounded_combo": 0,
+                "deep_combo": 1,
+                "insufficient_evidence": 0,
+            }
+            assert ol["slow_to_fast_flips"] == 2
+            assert ol["pools_summary"]["0x" + "96" * 32]["venue"] == "ekubo_eth_reth"
+            assert ol["pools_summary"]["0x" + "96" * 32]["lag1_survival_net_rate_bps"] == 10_000
+            assert ol["pools_summary"]["0x" + "96" * 32]["lag5_survival_net_rate_bps"] == 10_000
+            assert ol["counts_toward_direct_5bps_gate"] is False
+            assert ol["execution_eligible"] is False
+            assert ol["release_permitted"] is False
+            assert ol["promotion_evaluated"] is False
+
+        single = client.get("/api/v1/radar/engines", params={"name": "opportunity_lifecycle"})
+        assert single.status_code == 200
+        assert single.json()["engines"]["opportunity_lifecycle"] == summary["opportunity_lifecycle"]
+
+        etag = reth_resp.headers["etag"]
+        assert (
+            client.get("/api/v1/radar/reth-burn", headers={"If-None-Match": etag}).status_code
+            == 304
+        )
+
+
+def test_opportunity_lifecycle_omission_and_disabled_skeleton(tmp_path: Path) -> None:
+    legacy_dir, _ = _write_radar_bundle(tmp_path / "radar-no-lc", _v2_report())
+    with _radar_client(tmp_path, legacy_dir) as client:
+        assert "opportunity_lifecycle" not in client.get("/api/v1/radar/summary").json()
+        assert "opportunity_lifecycle" not in client.get("/api/v1/radar/engines").json()["engines"]
+        assert "opportunity_lifecycle" not in client.get("/api/v1/radar/reth-burn").json()
+
+    disabled = _v2_report()
+    disabled["opportunity_lifecycle"] = {
+        "available": False,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+    disabled_dir, _ = _write_radar_bundle(tmp_path / "radar-lc-disabled", disabled)
+    with _radar_client(tmp_path, disabled_dir) as client:
+        ol = client.get("/api/v1/radar/reth-burn").json()["opportunity_lifecycle"]
+        assert ol["available"] is False
+        assert ol["report_sha256"] is None
+        assert ol["model_sha256"] is None
+        assert ol["tier_counts"] == {}
+        assert ol["pools_summary"] == {}
+
+
+OPPORTUNITY_LIFECYCLE_CORRUPT_CASES: dict[str, dict[str, Any]] = {
+    "execution_eligible_true": _patch_wave_section(
+        _valid_opportunity_lifecycle(), {"execution_eligible": True}
+    ),
+    "release_permitted_true": _patch_wave_section(
+        _valid_opportunity_lifecycle(), {"release_permitted": True}
+    ),
+    "promotion_evaluated_true": _patch_wave_section(
+        _valid_opportunity_lifecycle(), {"promotion_evaluated": True}
+    ),
+    "direct_gate_true": _patch_wave_section(
+        _valid_opportunity_lifecycle(), {"counts_toward_direct_5bps_gate": True}
+    ),
+    "missing_direct_gate": {
+        k: v
+        for k, v in _valid_opportunity_lifecycle().items()
+        if k != "counts_toward_direct_5bps_gate"
+    },
+    "requests_used_nonzero": _patch_wave_section(
+        _valid_opportunity_lifecycle(), {"requests_used": 1}
+    ),
+    "bad_schema": _patch_wave_section(
+        _valid_opportunity_lifecycle(), {"schema": "oasis.lifecycle.v99"}
+    ),
+    "bad_report_sha256": _patch_wave_section(
+        _valid_opportunity_lifecycle(), {"report_sha256": "ABCD" * 16}
+    ),
+    "bad_model_sha256": _patch_wave_section(
+        _valid_opportunity_lifecycle(), {"model_sha256": "not-a-sha"}
+    ),
+    "bool_merged_blocks": _patch_wave_section(
+        _valid_opportunity_lifecycle(), {"merged_blocks_count": True}
+    ),
+    "float_merged_blocks": _patch_wave_section(
+        _valid_opportunity_lifecycle(), {"merged_blocks_count": 205.0}
+    ),
+    "nested_float": _patch_wave_section(_valid_opportunity_lifecycle(), {"extra": {"decay": 0.25}}),
+    "slow_to_fast_flips_exceeds_blocks": _patch_wave_section(
+        _valid_opportunity_lifecycle(), {"slow_to_fast_flips": 206}
+    ),
+    "tier_counts_missing_key": {
+        **_valid_opportunity_lifecycle(),
+        "tier_counts": {"fast_only": 1, "deep_combo": 1, "insufficient_evidence": 1},
+    },
+    "tier_counts_extra_key": _patch_wave_section(
+        _valid_opportunity_lifecycle(),
+        {"tier_counts": {"unexpected": 0}},
+    ),
+    "tier_counts_sum_mismatch": _patch_wave_section(
+        _valid_opportunity_lifecycle(),
+        {"tier_counts": {"deep_combo": 2}},
+    ),
+    "tier_counts_pools_mismatch": _patch_wave_section(
+        _valid_opportunity_lifecycle(),
+        {"tier_counts": {"fast_only": 2, "deep_combo": 0}},
+    ),
+    "pool_count_mismatch": _patch_wave_section(_valid_opportunity_lifecycle(), {"pool_count": 2}),
+    "pool_zero_obs": _patch_wave_section(
+        _valid_opportunity_lifecycle(),
+        {"pools_summary": {"0x" + "96" * 32: {"observations_count": 0}}},
+    ),
+    "pool_obs_exceeds_blocks": _patch_wave_section(
+        _valid_opportunity_lifecycle(),
+        {"pools_summary": {"0x" + "96" * 32: {"observations_count": 206}}},
+    ),
+    "pool_bad_tier": _patch_wave_section(
+        _valid_opportunity_lifecycle(),
+        {"pools_summary": {"0x" + "96" * 32: {"scheduling_tier": "turbo_combo"}}},
+    ),
+    "pool_bps_over_10000": _patch_wave_section(
+        _valid_opportunity_lifecycle(),
+        {"pools_summary": {"0x" + "96" * 32: {"lag1_survival_net_rate_bps": 10_001}}},
+    ),
+    "pool_bps_bool": _patch_wave_section(
+        _valid_opportunity_lifecycle(),
+        {"pools_summary": {"0x" + "96" * 32: {"burn_competition_rate_bps": False}}},
+    ),
+    "pool_bps_float": _patch_wave_section(
+        _valid_opportunity_lifecycle(),
+        {"pools_summary": {"0x" + "96" * 32: {"price_change_rate_bps": 61.5}}},
+    ),
+    "pool_bad_venue": _patch_wave_section(
+        _valid_opportunity_lifecycle(),
+        {"pools_summary": {"0x" + "96" * 32: {"venue": "   "}}},
+    ),
+    "available_false_with_sha": {
+        "available": False,
+        "report_sha256": sha256_hex(b"conflict"),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    },
+    "available_false_with_pools": {
+        "available": False,
+        "pools_summary": {"0x1": {}},
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    },
+}
+
+
+@pytest.mark.parametrize("case", sorted(OPPORTUNITY_LIFECYCLE_CORRUPT_CASES))
+def test_opportunity_lifecycle_corrupt_sections_fail_closed_across_all_radar_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["opportunity_lifecycle"] = OPPORTUNITY_LIFECYCLE_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-lc-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+@pytest.mark.parametrize(
+    "manifest_case",
+    [
+        "lifecycle_digest_mismatch",
+        "lifecycle_manifest_without_section",
+        "lifecycle_manifest_with_available_false",
+        "lifecycle_manifest_bad_hex",
+        "lifecycle_manifest_null",
+    ],
+)
+def test_opportunity_lifecycle_manifest_digest_inconsistencies_fail_closed_across_all_routes(
+    tmp_path: Path,
+    manifest_case: str,
+) -> None:
+    report = _v2_report()
+    overrides: dict[str, Any] = {}
+    if manifest_case == "lifecycle_digest_mismatch":
+        report["opportunity_lifecycle"] = _valid_opportunity_lifecycle()
+        overrides["opportunity_lifecycle_sha256"] = "e" * 64
+    elif manifest_case == "lifecycle_manifest_without_section":
+        overrides["opportunity_lifecycle_sha256"] = sha256_hex(b"orphan-lc")
+    elif manifest_case == "lifecycle_manifest_with_available_false":
+        report["opportunity_lifecycle"] = {
+            "available": False,
+            "counts_toward_direct_5bps_gate": False,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+        }
+        overrides["opportunity_lifecycle_sha256"] = sha256_hex(b"disabled-lc")
+    elif manifest_case == "lifecycle_manifest_bad_hex":
+        report["opportunity_lifecycle"] = _valid_opportunity_lifecycle()
+        overrides["opportunity_lifecycle_sha256"] = "not-a-sha256"
+    elif manifest_case == "lifecycle_manifest_null":
+        report["opportunity_lifecycle"] = _valid_opportunity_lifecycle()
+        overrides["opportunity_lifecycle_sha256"] = None
+
+    run_dir, _ = _write_radar_bundle(
+        tmp_path / f"radar-bad-lc-manifest-{manifest_case}",
         report,
         manifest_overrides=overrides,
     )
