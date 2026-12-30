@@ -46,6 +46,7 @@ from .test_server_radar_api import (
     _valid_reth_minipool_oracle,
     _valid_reth_minipool_scan,
     _valid_reth_route_arbiter,
+    _valid_reth_saturn_scan,
     _valid_reth_wsteth_forward,
     _valid_route_arbiter_rust_parity,
     _valid_size_sweep_rust_parity,
@@ -4013,6 +4014,193 @@ for (const bad of badBundles) {
         cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         text=True,
         input=json.dumps({"w47": w47_bundle, "w46": w46_bundle}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave48_saturn_scan_renders_pure_dom_and_fails_closed_on_tamper(
+    tmp_path: Path,
+) -> None:
+    """Wave 48 15th Saturn-1 scan renders pure DOM (0 innerHTML) & clears DOM on tamper."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    # 1. Wave 48 bundle with 15th Saturn-1 scan artifact.
+    w48_report = _v2_report()
+    w48_report["reth_inflow_taxonomy"] = _valid_reth_inflow_taxonomy()
+    w48_report["reth_saturn_scan"] = _valid_reth_saturn_scan()
+    w48_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w48-saturn-scan",
+        w48_report,
+        manifest_overrides={
+            "reth_inflow_taxonomy_sha256": w48_report["reth_inflow_taxonomy"]["report_sha256"],
+            "reth_saturn_scan_sha256": w48_report["reth_saturn_scan"]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w48_dir) as client:
+        w48_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Legacy Wave 47 bundle omitting reth_saturn_scan.
+    w47_report = _v2_report()
+    w47_report["reth_inflow_taxonomy"] = _valid_reth_inflow_taxonomy()
+    w47_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w48-legacy-w47",
+        w47_report,
+        manifest_overrides={
+            "reth_inflow_taxonomy_sha256": w47_report["reth_inflow_taxonomy"]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w47_dir) as client:
+        w47_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w48, w47} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w48['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w48;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w48Pattern = new RegExp([
+  'Saturn-1 Live Scan \\(Nodes / Megapools / NodeDist\\)',
+  'Saturn-1 Distributable rETH Share & 100 bps BE',
+  'Saturn-1 Top Rational Candidate \\(ETH / Gas\\)',
+].join('|'));
+
+// 1. Valid Wave 48 bundle renders all 3 Saturn-1 KPI cards, detail lines, and gate rows.
+await loadRadar();
+const stats = text('reth-stats');
+assert.match(stats, /Saturn-1 Live Scan \(Nodes \/ Megapools \/ NodeDist\)/);
+assert.match(
+  stats,
+  /4,177\/4,177 nodes \(all\) · 120 MPs \(420 vals, 3 dist\) · 2,500 NDs \(1 dist\)/,
+);
+assert.match(stats, /Saturn-1 Distributable rETH Share & 100 bps BE/);
+assert.match(stats, /4 cands · 1\.110800 ETH \(MP 0\.800800 · ND 0\.310000\) · >=100bps BE: 3\/4/);
+assert.match(stats, /Saturn-1 Top Rational Candidate \(ETH \/ Gas\)/);
+assert.match(stats, /megapool .* · 0\.500000 ETH @ 154,142 gas/);
+assert.match(
+  text('reth-detail'),
+  /Saturn-1 Pending-Rewards Scan \[shadow_only \/ non-direct-gate\]/,
+);
+assert.match(text('reth-detail'), /Saturn-1 Distributable Economics & Breakeven:/);
+assert.match(text('reth-gates'), /Saturn-1 Pending-Rewards Scan \(Live Mainnet\)/);
+assert.match(text('reth-gates'), /Saturn-1 Distributable Economics &amp; Breakeven/);
+
+// 2. Legacy Wave 47 bundle omits all Wave 48 Saturn-1 scan labels.
+bundle = w47;
+await loadRadar();
+assert.doesNotMatch(details(), w48Pattern);
+
+// 3. Fail-closed tamper matrix wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w48, 'reth_saturn_scan', s => {
+    s.schema = 'oasis.reth-saturn-inflow-scan.v99';
+  }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => { s.execution_eligible = true; }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => { s.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => { s.provenance.requests_used = 10.5; }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => {
+    s.provenance.megapool_factory_address = '0x0000000000000000000000000000000000000000';
+  }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => {
+    s.provenance.deposit_pool_address = s.provenance.node_manager_address;
+  }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => { s.provenance.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => { s.protocol_state.nodes_scanned = 4178; }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => {
+    s.summary.total_distributable_candidates = 5;
+  }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => {
+    s.summary.candidates_exceeding_100bps_breakeven = 4;
+  }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => {
+    s.candidates[0].breakeven_base_fee_wei = '1';
+  }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => {
+    s.candidates[0].gas_cost = 55000;
+  }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => { s.candidates.reverse(); }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => { s.candidates[2].refund_value_wei = '1'; }),
+  mutateOne(w48, 'summary', 'reth_saturn_scan', s => {
+    s.summary.megapools_deployed = 119;
+  }),
+  {...w48, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w48;
+  await loadRadar();
+  assert.match(text('reth-stats'), /Saturn-1 Live Scan \(Nodes \/ Megapools \/ NodeDist\)/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w48Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps({"w48": w48_bundle, "w47": w47_bundle}),
         capture_output=True,
         timeout=10,
         check=False,

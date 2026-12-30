@@ -58,6 +58,18 @@ from scripts.scan_reth_active_minipools import (
 from scripts.scan_reth_active_minipools import (
     SCAN_SCHEMA as MINIPOOL_SCAN_SCHEMA,
 )
+from scripts.scan_reth_saturn_inflows import (
+    DEFAULT_MEGAPOOL_GAS_COST as SATURN_DEFAULT_MP_GAS,
+)
+from scripts.scan_reth_saturn_inflows import (
+    DEFAULT_NODE_DISTRIBUTOR_GAS_COST as SATURN_DEFAULT_ND_GAS,
+)
+from scripts.scan_reth_saturn_inflows import (
+    SCAN_SCHEMA as SATURN_SCAN_SCHEMA,
+)
+from scripts.scan_reth_saturn_inflows import (
+    verify_saturn_inflow_scan_report,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -7135,6 +7147,310 @@ def test_opportunity_radar_refuses_tampered_wave47_inflow_taxonomy(
             "--bench-iters",
             "5",
             "--reth-inflow-taxonomy-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave48_saturn_scan_body() -> dict[str, Any]:
+    """Build an unsealed Wave 48 oasis.reth-saturn-inflow-scan.v1 report body."""
+    eth = 10**18
+    nm_addr = "0xcf2d76a7499d3acb5a22ce83c027651e8d76e250"
+    mpf_addr = "0xd5bffeaa9f373b9c367132772faa0b88e3f0e38b"
+    ndf_addr = "0xe228017f77b3e0785e794e4c0a8a6b935bb4037c"
+    dp_addr = "0xce15294273cfb9d9b628f4d61636623decdf4fdc"
+    block_hash = "0x" + sha256_hex(b"w48-saturn-blk-26744300")
+    evidence = [
+        {
+            "id": i,
+            "stage": "scan",
+            "method": "eth_call" if i >= 4 else "eth_getBlockByNumber",
+            "status_code": 200,
+            "request_sha256": sha256_hex(f"w48-sat-req-{i}".encode()),
+            "response_sha256": sha256_hex(f"w48-sat-resp-{i}".encode()),
+        }
+        for i in range(1, 11)
+    ]
+    mp1_proto = 500_000_000_000_000_000
+    mp2_proto = 300_000_000_000_000_000
+    nd1_proto = 310_000_000_000_000_000
+    mp3_proto = 800_000_000_000_000
+
+    def _be(proto: int, gas: int) -> str:
+        return str((proto * 100) // (10_000 * gas))
+
+    return {
+        "schema": SATURN_SCAN_SCHEMA,
+        "provenance": {
+            "chain_id": 1,
+            "rpc_url_redacted": "https://ethereum-rpc.publicnode.com",
+            "rocket_storage_address": ROCKET_STORAGE_ADDRESS,
+            "node_manager_address": nm_addr,
+            "megapool_factory_address": mpf_addr,
+            "node_distributor_factory_address": ndf_addr,
+            "deposit_pool_address": dp_addr,
+            "reth_address": RETH_TOKEN_ADDRESS,
+            "multicall3_address": MULTICALL3_ADDRESS,
+            "block_number": 26_744_300,
+            "block_hash": block_hash,
+            "block_timestamp": 1_795_300_000,
+            "base_fee_per_gas_wei": "100000000",
+            "scan_mode": "all",
+            "skip_node_distributors": False,
+            "megapool_gas_cost": SATURN_DEFAULT_MP_GAS,
+            "node_distributor_gas_cost": SATURN_DEFAULT_ND_GAS,
+            "requests_used": 10,
+            "rpc_cost_usd_micros": 0,
+            "evidence_count": 10,
+            "evidence_digest_sha256": sha256_hex(canonical_json(evidence)),
+        },
+        "protocol_state": {
+            "reth_total_collateral_wei": str(15 * eth),
+            "reth_exchange_rate_wad": str(1_130_000_000_000_000_000),
+            "deposit_pool_balance_wei": str(20 * eth),
+            "deposit_pool_excess_wei": "0",
+            "total_nodes_onchain": 4_177,
+            "nodes_scanned": 4_177,
+        },
+        "summary": {
+            "megapools_deployed": 120,
+            "megapools_active_validators_total": 420,
+            "megapools_with_balance": 10,
+            "megapools_refund_only": 2,
+            "megapools_distributable": 3,
+            "megapool_distributable_eth_wei": str(1_201_000_000_000_000_000),
+            "megapool_protocol_share_eth_wei": str(mp1_proto + mp2_proto + mp3_proto),
+            "megapool_refund_balance_eth_wei": str(2_700_000_000_000_000_000),
+            "node_distributors_initialised": 2_500,
+            "node_distributors_with_balance": 5,
+            "node_distributors_distributable": 1,
+            "node_distributor_distributable_eth_wei": str(400_000_000_000_000_000),
+            "node_distributor_protocol_share_eth_wei": str(nd1_proto),
+            "total_distributable_candidates": 4,
+            "total_protocol_share_eth_wei": str(mp1_proto + mp2_proto + mp3_proto + nd1_proto),
+            "candidates_exceeding_100bps_breakeven": 3,
+        },
+        "candidates": [
+            {
+                "address": "0x0000000000000000000000000000000000002001",
+                "node_address": "0x0000000000000000000000000000000000001001",
+                "source_kind": "megapool",
+                "eth_balance_wei": str(1_500_000_000_000_000_000),
+                "distributable_balance_wei": str(800_000_000_000_000_000),
+                "protocol_share_eth_wei": str(mp1_proto),
+                "refund_value_wei": str(700_000_000_000_000_000),
+                "active_validator_count": 185,
+                "debt_wei": str(10_000_000_000_000_000),
+                "gas_cost": SATURN_DEFAULT_MP_GAS,
+                "breakeven_base_fee_wei": _be(mp1_proto, SATURN_DEFAULT_MP_GAS),
+                "allowlisted": True,
+            },
+            {
+                "address": "0x0000000000000000000000000000000000002003",
+                "node_address": "0x0000000000000000000000000000000000001003",
+                "source_kind": "megapool",
+                "eth_balance_wei": str(400_000_000_000_000_000),
+                "distributable_balance_wei": str(400_000_000_000_000_000),
+                "protocol_share_eth_wei": str(mp2_proto),
+                "refund_value_wei": "0",
+                "active_validator_count": 12,
+                "debt_wei": "0",
+                "gas_cost": SATURN_DEFAULT_MP_GAS,
+                "breakeven_base_fee_wei": _be(mp2_proto, SATURN_DEFAULT_MP_GAS),
+                "allowlisted": True,
+            },
+            {
+                "address": "0x0000000000000000000000000000000000003002",
+                "node_address": "0x0000000000000000000000000000000000001002",
+                "source_kind": "node_distributor",
+                "eth_balance_wei": str(400_000_000_000_000_000),
+                "distributable_balance_wei": str(400_000_000_000_000_000),
+                "protocol_share_eth_wei": str(nd1_proto),
+                "refund_value_wei": "0",
+                "active_validator_count": 0,
+                "debt_wei": "0",
+                "gas_cost": SATURN_DEFAULT_ND_GAS,
+                "breakeven_base_fee_wei": _be(nd1_proto, SATURN_DEFAULT_ND_GAS),
+                "allowlisted": True,
+            },
+            {
+                "address": "0x0000000000000000000000000000000000002002",
+                "node_address": "0x0000000000000000000000000000000000001002",
+                "source_kind": "megapool",
+                "eth_balance_wei": str(1_000_000_000_000_000),
+                "distributable_balance_wei": str(1_000_000_000_000_000),
+                "protocol_share_eth_wei": str(mp3_proto),
+                "refund_value_wei": "0",
+                "active_validator_count": 2,
+                "debt_wei": "0",
+                "gas_cost": SATURN_DEFAULT_MP_GAS,
+                "breakeven_base_fee_wei": _be(mp3_proto, SATURN_DEFAULT_MP_GAS),
+                "allowlisted": True,
+            },
+        ],
+        "evidence": evidence,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def test_opportunity_radar_ingests_wave48_saturn_scan_and_preserves_legacy_omission(
+    tmp_path: Path,
+) -> None:
+    """Wave 48 15th optional sealed Saturn-1 scan artifact embeds cleanly & stays optional."""
+    body = _sample_wave48_saturn_scan_body()
+    raw_bytes = _seal_report(body)
+    sealed = json.loads(raw_bytes)
+    assert verify_saturn_inflow_scan_report(sealed)
+
+    artifact_path = tmp_path / "saturn_scan.json"
+    artifact_path.write_bytes(raw_bytes)
+
+    now_ms = 1_795_300_000_000
+    out_with = tmp_path / "radar_with_saturn_scan"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_with),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+            "--reth-saturn-scan-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 0
+
+    report = json.loads((out_with / "radar_report.json").read_bytes())
+    manifest = json.loads((out_with / "evidence_manifest.json").read_bytes())
+    assert manifest["reth_saturn_scan_sha256"] == sealed["report_sha256"]
+    sat = report["reth_saturn_scan"]
+    assert sat["available"] is True
+    assert sat["schema"] == SATURN_SCAN_SCHEMA
+    assert sat["report_sha256"] == sealed["report_sha256"]
+    assert sat["protocol_state"]["nodes_scanned"] == 4_177
+    assert sat["summary"]["megapools_distributable"] == 3
+    assert sat["summary"]["node_distributors_distributable"] == 1
+    assert sat["summary"]["total_distributable_candidates"] == 4
+    assert sat["summary"]["candidates_exceeding_100bps_breakeven"] == 3
+    assert sat["execution_eligible"] is False
+    assert sat["release_permitted"] is False
+    assert sat["promotion_evaluated"] is False
+    assert sat["counts_toward_direct_5bps_gate"] is False
+
+    # Legacy omission compatibility: no reth_saturn_scan key in report or manifest.
+    out_without = tmp_path / "radar_without_saturn_scan"
+    code_omitted = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_without),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+        ]
+    )
+    assert code_omitted == 0
+    rep_omitted = json.loads((out_without / "radar_report.json").read_bytes())
+    man_omitted = json.loads((out_without / "evidence_manifest.json").read_bytes())
+    assert "reth_saturn_scan" not in rep_omitted
+    assert "reth_saturn_scan_sha256" not in man_omitted
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_direct_gate",
+        "float_requests",
+        "zero_megapool_factory",
+        "colliding_registry_addrs",
+        "nonzero_rpc_cost",
+        "nodes_scanned_gt_total",
+        "bad_total_candidates",
+        "bad_total_protocol_share",
+        "bad_breakeven_count",
+        "bad_candidate_breakeven",
+        "bad_candidate_gas_cost",
+        "bad_candidate_sort_order",
+        "nd_nonzero_refund",
+        "bad_evidence_digest",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave48_saturn_scan(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = copy.deepcopy(_sample_wave48_saturn_scan_body())
+    artifact_path = tmp_path / f"bad_w48_sat_{tamper_case}.json"
+
+    if tamper_case == "float_requests":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(raw.replace(b'"requests_used":10', b'"requests_used":10.5'))
+    elif tamper_case == "bad_sha256":
+        sealed = json.loads(_seal_report(body))
+        sealed["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(sealed))
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-saturn-inflow-scan.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "zero_megapool_factory":
+            body["provenance"]["megapool_factory_address"] = ZERO_ADDRESS
+        elif tamper_case == "colliding_registry_addrs":
+            body["provenance"]["deposit_pool_address"] = body["provenance"]["node_manager_address"]
+        elif tamper_case == "nonzero_rpc_cost":
+            body["provenance"]["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "nodes_scanned_gt_total":
+            body["protocol_state"]["nodes_scanned"] = 4_178
+        elif tamper_case == "bad_total_candidates":
+            body["summary"]["total_distributable_candidates"] = 5
+        elif tamper_case == "bad_total_protocol_share":
+            body["summary"]["total_protocol_share_eth_wei"] = "1"
+        elif tamper_case == "bad_breakeven_count":
+            body["summary"]["candidates_exceeding_100bps_breakeven"] = 4
+        elif tamper_case == "bad_candidate_breakeven":
+            body["candidates"][0]["breakeven_base_fee_wei"] = "1"
+        elif tamper_case == "bad_candidate_gas_cost":
+            body["candidates"][0]["gas_cost"] = 55_000
+        elif tamper_case == "bad_candidate_sort_order":
+            body["candidates"][0], body["candidates"][1] = (
+                body["candidates"][1],
+                body["candidates"][0],
+            )
+        elif tamper_case == "nd_nonzero_refund":
+            body["candidates"][2]["refund_value_wei"] = "1"
+        elif tamper_case == "bad_evidence_digest":
+            body["provenance"]["evidence_digest_sha256"] = "f" * 64
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w48_sat_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795300000000",
+            "--bench-iters",
+            "5",
+            "--reth-saturn-scan-json",
             str(artifact_path),
         ]
     )
