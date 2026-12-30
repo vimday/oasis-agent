@@ -16,9 +16,16 @@ from eth_hash.auto import keccak
 from web3 import Web3
 from web3.types import RPCEndpoint
 
+from oasis_agent.fastpath import pbs_bundle as pbs_bundle_mod
 from oasis_agent.fastpath.pbs_bundle import (
     ALLOWED_EXECUTOR_MODES,
     ALLOWED_SIMULATION_METHODS,
+    ATOMIC_EKUBO_BURN_PACKED1_CALLDATA_BYTES,
+    ATOMIC_EKUBO_BURN_PACKED1_SELECTOR,
+    ATOMIC_EKUBO_BURN_PACKED1_SIGNATURE,
+    ATOMIC_EKUBO_PACKED_1D_CALLDATA_BYTES,
+    ATOMIC_EKUBO_PACKED_1D_SELECTOR,
+    ATOMIC_EKUBO_PACKED_1D_SIGNATURE,
     ATOMIC_EKUBO_PACKED_CALLDATA_BYTES,
     ATOMIC_EKUBO_PACKED_MAX_SKIP_AHEAD,
     ATOMIC_EKUBO_PACKED_MAX_UINT64,
@@ -26,6 +33,12 @@ from oasis_agent.fastpath.pbs_bundle import (
     ATOMIC_EKUBO_PACKED_SELECTOR,
     ATOMIC_EKUBO_PACKED_SIGNATURE,
     ATOMIC_EXECUTOR_MODES,
+    ATOMIC_WSTETH_TWO_HOP_PACKED1_CALLDATA_BYTES,
+    ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR,
+    ATOMIC_WSTETH_TWO_HOP_PACKED1_SIGNATURE,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_1D_CALLDATA_BYTES,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_1D_SELECTOR,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_1D_SIGNATURE,
     ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES,
     ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_SKIP_AHEAD,
     ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT64,
@@ -44,12 +57,18 @@ from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
     DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
     FORBIDDEN_SUBMISSION_METHODS,
+    INVENTORY_BURN_PACKED2_CALLDATA_BYTES,
+    INVENTORY_BURN_PACKED2_SELECTOR,
+    INVENTORY_BURN_PACKED2_SIGNATURE,
     INVENTORY_PACKED_0D_CALLDATA_BYTES,
     INVENTORY_PACKED_0D_SELECTOR,
     INVENTORY_PACKED_0D_SIGNATURE,
     INVENTORY_PACKED_1D_CALLDATA_BYTES,
     INVENTORY_PACKED_1D_SELECTOR,
     INVENTORY_PACKED_1D_SIGNATURE,
+    INVENTORY_PACKED_2D_CALLDATA_BYTES,
+    INVENTORY_PACKED_2D_SELECTOR,
+    INVENTORY_PACKED_2D_SIGNATURE,
     INVENTORY_PACKED_MAX_UINT64,
     INVENTORY_PACKED_MAX_UINT96,
     SPLIT_EXECUTOR_MODE,
@@ -5890,6 +5909,21 @@ def test_inventory_burn_packed_constants_intent_bounds_and_calldata_abi_parity()
         ("counts_toward_direct_5bps_gate", True, "counts_toward_direct_5bps_gate"),
         ("deadline", 1 << 64, "deadline"),
         ("minipool", zero_addr, "zero address"),
+        ("minipools", (zero_addr,), "zero address"),
+        (
+            "minipools",
+            (mixed_minipool, mixed_minipool.lower()),
+            "duplicate",
+        ),
+        (
+            "minipools",
+            (
+                "0x0000000000000000000000000000000000000001",
+                "0x0000000000000000000000000000000000000002",
+                "0x0000000000000000000000000000000000000003",
+            ),
+            "at most 2 minipools",
+        ),
     ):
         forged = object.__new__(InventoryBurnPackedIntent)
         for field_name in (
@@ -5899,6 +5933,7 @@ def test_inventory_burn_packed_constants_intent_bounds_and_calldata_abi_parity()
             "bribe_wei",
             "min_net_eth_after_bribe_wei",
             "minipool",
+            "minipools",
             "max_bribe_wei",
             "shadow_only",
             "execution_eligible",
@@ -6231,7 +6266,17 @@ def test_atomic_ekubo_burn_packed_constants_intent_bounds_and_calldata_abi_parit
         ("min_net_eth_after_bribe_wei", {"min_net_eth_after_bribe_wei": 1 << 64}),
         ("skip_ahead", {"skip_ahead": -1}),
         ("skip_ahead", {"skip_ahead": 1 << 31}),
-        ("0 minipools", {"minipools": ("0x000000000000000000000000000000000000bEEF",)}),
+        (
+            "at most 1 minipool",
+            {
+                "minipools": (
+                    "0x000000000000000000000000000000000000bEEF",
+                    "0x000000000000000000000000000000000000CAFE",
+                )
+            },
+        ),
+        ("zero address", {"minipools": ("0x" + "00" * 20,)}),
+        ("address", {"minipools": ("0x1234",)}),
         ("shadow_only", {"shadow_only": False}),
         ("execution_eligible", {"execution_eligible": True}),
         ("release_permitted", {"release_permitted": True}),
@@ -6269,7 +6314,15 @@ def test_atomic_ekubo_burn_packed_constants_intent_bounds_and_calldata_abi_parit
         ("skip_ahead", 1 << 31, "skip_ahead"),
         ("execution_eligible", True, "execution_eligible"),
         ("counts_toward_direct_5bps_gate", True, "counts_toward_direct_5bps_gate"),
-        ("minipools", ("0x000000000000000000000000000000000000bEEF",), "0 minipools"),
+        (
+            "minipools",
+            (
+                "0x000000000000000000000000000000000000bEEF",
+                "0x000000000000000000000000000000000000CAFE",
+            ),
+            "at most 1 minipool",
+        ),
+        ("minipools", ("0x" + "00" * 20,), "zero address"),
     ):
         forged = object.__new__(AtomicEkuboBurnPackedIntent)
         for field_name in (
@@ -6611,7 +6664,17 @@ def test_atomic_wsteth_two_hop_packed_constants_intent_bounds_and_calldata_abi_p
         ),
         ("min_net_eth_after_bribe_wei", {"min_net_eth_after_bribe_wei": -1}),
         ("min_net_eth_after_bribe_wei", {"min_net_eth_after_bribe_wei": 1 << 64}),
-        ("0 minipools", {"minipools": ("0x000000000000000000000000000000000000bEEF",)}),
+        (
+            "at most 1 minipool",
+            {
+                "minipools": (
+                    "0x000000000000000000000000000000000000bEEF",
+                    "0x000000000000000000000000000000000000CAFE",
+                )
+            },
+        ),
+        ("zero address", {"minipools": ("0x" + "00" * 20,)}),
+        ("address", {"minipools": ("0x1234",)}),
         ("shadow_only", {"shadow_only": False}),
         ("execution_eligible", {"execution_eligible": True}),
         ("release_permitted", {"release_permitted": True}),
@@ -6821,3 +6884,327 @@ def test_atomic_wsteth_two_hop_packed_bundle_envelope_redaction_policy_and_forbi
             expected_gross_wei=1.5,  # type: ignore[arg-type]
             max_fee_per_gas_wei=max_fee,
         )
+
+
+def test_packed_1d_2d_selectors_calldata_layouts_rejections_and_dynamic_abi_parity() -> None:
+    """Verify 2d inventory (132B), 1d Ekubo (132B), and 1d wstETH two-hop (196B) packed API."""
+    # 1. Canonical selectors, sizes, and __all__ exports.
+    assert (
+        INVENTORY_BURN_PACKED2_SIGNATURE
+        == INVENTORY_PACKED_2D_SIGNATURE
+        == "executeInventoryBurnPacked2(uint256,uint256,address,address)"
+    )
+    assert (
+        bytes.fromhex("ab51cbcb") == INVENTORY_BURN_PACKED2_SELECTOR == INVENTORY_PACKED_2D_SELECTOR
+    )
+    assert (
+        keccak(INVENTORY_BURN_PACKED2_SIGNATURE.encode("ascii"))[:4]
+        == INVENTORY_BURN_PACKED2_SELECTOR
+    )
+    assert INVENTORY_BURN_PACKED2_CALLDATA_BYTES == INVENTORY_PACKED_2D_CALLDATA_BYTES == 132
+
+    assert (
+        ATOMIC_EKUBO_BURN_PACKED1_SIGNATURE
+        == ATOMIC_EKUBO_PACKED_1D_SIGNATURE
+        == "executeAtomicBurnEkuboPacked1(bytes32,address,uint256,uint256)"
+    )
+    assert (
+        bytes.fromhex("e2ca5f76")
+        == ATOMIC_EKUBO_BURN_PACKED1_SELECTOR
+        == ATOMIC_EKUBO_PACKED_1D_SELECTOR
+    )
+    assert (
+        keccak(ATOMIC_EKUBO_BURN_PACKED1_SIGNATURE.encode("ascii"))[:4]
+        == ATOMIC_EKUBO_BURN_PACKED1_SELECTOR
+    )
+    assert ATOMIC_EKUBO_BURN_PACKED1_CALLDATA_BYTES == ATOMIC_EKUBO_PACKED_1D_CALLDATA_BYTES == 132
+
+    assert (
+        ATOMIC_WSTETH_TWO_HOP_PACKED1_SIGNATURE
+        == ATOMIC_WSTETH_TWO_HOP_PACKED_1D_SIGNATURE
+        == "executeAtomicBurnWstethTwoHopPacked1(bytes32,address,uint256,uint256,uint256,uint256)"
+    )
+    assert (
+        bytes.fromhex("1c477bc1")
+        == ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR
+        == ATOMIC_WSTETH_TWO_HOP_PACKED_1D_SELECTOR
+    )
+    assert (
+        keccak(ATOMIC_WSTETH_TWO_HOP_PACKED1_SIGNATURE.encode("ascii"))[:4]
+        == ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR
+    )
+    assert (
+        ATOMIC_WSTETH_TWO_HOP_PACKED1_CALLDATA_BYTES
+        == ATOMIC_WSTETH_TWO_HOP_PACKED_1D_CALLDATA_BYTES
+        == 196
+    )
+
+    for exported_name in (
+        "INVENTORY_BURN_PACKED2_SELECTOR",
+        "INVENTORY_BURN_PACKED2_CALLDATA_BYTES",
+        "INVENTORY_BURN_PACKED2_SIGNATURE",
+        "INVENTORY_PACKED_2D_SELECTOR",
+        "INVENTORY_PACKED_2D_CALLDATA_BYTES",
+        "INVENTORY_PACKED_2D_SIGNATURE",
+        "ATOMIC_EKUBO_BURN_PACKED1_SELECTOR",
+        "ATOMIC_EKUBO_BURN_PACKED1_CALLDATA_BYTES",
+        "ATOMIC_EKUBO_BURN_PACKED1_SIGNATURE",
+        "ATOMIC_EKUBO_PACKED_1D_SELECTOR",
+        "ATOMIC_EKUBO_PACKED_1D_CALLDATA_BYTES",
+        "ATOMIC_EKUBO_PACKED_1D_SIGNATURE",
+        "ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR",
+        "ATOMIC_WSTETH_TWO_HOP_PACKED1_CALLDATA_BYTES",
+        "ATOMIC_WSTETH_TWO_HOP_PACKED1_SIGNATURE",
+        "ATOMIC_WSTETH_TWO_HOP_PACKED_1D_SELECTOR",
+        "ATOMIC_WSTETH_TWO_HOP_PACKED_1D_CALLDATA_BYTES",
+        "ATOMIC_WSTETH_TWO_HOP_PACKED_1D_SIGNATURE",
+    ):
+        assert exported_name in pbs_bundle_mod.__all__
+
+    mp0_mixed = "0xCc9EE9483f662091a1de4795249E24aC0aC2630f"
+    mp1_mixed = "0x1BeE69b7dFFfA4E2d53C2a2Df135C388AD25dCD2"
+    mp2_mixed = "0xBA12222222228d8Ba445958a75a0704d566BF2C8"
+    zero_addr = "0x" + "00" * 20
+
+    # 2. Inventory 0d/1d/2d intent normalization, exact 132B byte layout, and envelope build.
+    inv_1d_via_tuple = _sample_inventory_packed_intent(minipool=None, minipools=(mp0_mixed,))
+    assert inv_1d_via_tuple.minipool == mp0_mixed.lower()
+    assert inv_1d_via_tuple.minipools == (mp0_mixed.lower(),)
+    assert encode_inventory_burn_packed_calldata(
+        inv_1d_via_tuple
+    ) == encode_inventory_burn_packed_calldata(_sample_inventory_packed_intent(minipool=mp0_mixed))
+
+    inv_2d = _sample_inventory_packed_intent(minipool=None, minipools=(mp0_mixed, mp1_mixed))
+    assert inv_2d.minipool is None
+    assert inv_2d.minipools == (mp0_mixed.lower(), mp1_mixed.lower())
+    inv_w0, inv_w1 = pack_inventory_burn_words(inv_2d)
+    inv_cd_2d = encode_inventory_burn_packed_calldata(inv_2d)
+    assert len(inv_cd_2d) == 132
+    assert inv_cd_2d[:4] == INVENTORY_BURN_PACKED2_SELECTOR
+    assert inv_cd_2d[4:36] == inv_w0.to_bytes(32, "big")
+    assert inv_cd_2d[36:68] == inv_w1.to_bytes(32, "big")
+    assert inv_cd_2d[68:100] == b"\x00" * 12 + bytes.fromhex(mp0_mixed[2:])
+    assert inv_cd_2d[100:132] == b"\x00" * 12 + bytes.fromhex(mp1_mixed[2:])
+    assert inv_cd_2d == INVENTORY_BURN_PACKED2_SELECTOR + encode(
+        ["uint256", "uint256", "address", "address"],
+        [
+            inv_w0,
+            inv_w1,
+            Web3.to_checksum_address(mp0_mixed),
+            Web3.to_checksum_address(mp1_mixed),
+        ],
+    )
+    assert "0x" + inv_cd_2d.hex() == drill_encode_packed(
+        deadline=inv_2d.deadline,
+        reth_burn_wei=inv_2d.reth_burn_amount_wei,
+        min_eth_out_wei=inv_2d.min_eth_out_wei,
+        bribe_wei=inv_2d.bribe_wei,
+        min_net_eth_after_bribe_wei=inv_2d.min_net_eth_after_bribe_wei,
+        minipools=(mp0_mixed, mp1_mixed),
+    )
+
+    policy = PbsBundlePolicy()
+    inv_env_2d = build_inventory_packed_bundle_envelope(
+        inv_2d,
+        raw_txs=(_SYNTHETIC_TX_1,),
+        target_block=26_735_503,
+        state_block_number=26_735_502,
+        min_timestamp=1_760_000_000,
+        max_timestamp=1_760_000_024,
+        expected_gross_wei=1_000_000_000_000_000,
+        max_fee_per_gas_wei=2_250_000_000,
+        policy=policy,
+        simulation_method="eth_callBundle",
+    )
+    assert inv_env_2d.executor_mode == "inventory"
+    assert inv_env_2d.shadow_only is True
+    assert inv_env_2d.execution_eligible is False
+    assert inv_env_2d.release_permitted is False
+
+    # Fail-closed inventory 2d rejections: duplicates (case-insensitive), >2, zero, conflicts, type.
+    for pattern, override in (
+        ("duplicate", {"minipool": None, "minipools": (mp0_mixed, mp0_mixed.lower())}),
+        (
+            "duplicate",
+            {"minipool": None, "minipools": (mp0_mixed.lower(), "0x" + mp0_mixed[2:].upper())},
+        ),
+        (
+            "at most 2 minipools",
+            {"minipool": None, "minipools": (mp0_mixed, mp1_mixed, mp2_mixed)},
+        ),
+        ("zero address", {"minipool": None, "minipools": (zero_addr, mp1_mixed)}),
+        ("zero address", {"minipool": None, "minipools": (mp0_mixed, zero_addr)}),
+        ("address", {"minipool": None, "minipools": ("0x1234", mp1_mixed)}),
+        ("conflicting", {"minipool": mp0_mixed, "minipools": (mp1_mixed,)}),
+        ("conflicting", {"minipool": mp0_mixed, "minipools": (mp0_mixed, mp1_mixed)}),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            _sample_inventory_packed_intent(**override)
+    for bad_mps in ([mp0_mixed], mp0_mixed, [mp0_mixed, mp1_mixed]):
+        with pytest.raises(TypeError, match="tuple"):
+            _sample_inventory_packed_intent(minipool=None, minipools=bad_mps)
+
+    # 3. Atomic Ekubo 1d (132B): exact byte layout (`poolConfig`, `minipool`, `word0`, `word1`).
+    ek_1d = _sample_atomic_ekubo_packed_intent(minipools=(mp0_mixed,))
+    assert ek_1d.minipools == (mp0_mixed.lower(),)
+    ek_w0, ek_w1 = pack_atomic_ekubo_burn_words(ek_1d)
+    ek_cfg_bytes = bytes.fromhex(ek_1d.pool_config[2:])
+    ek_cd_1d = encode_atomic_ekubo_burn_packed_calldata(ek_1d)
+    assert len(ek_cd_1d) == 132
+    assert ek_cd_1d[:4] == ATOMIC_EKUBO_BURN_PACKED1_SELECTOR
+    assert ek_cd_1d[4:36] == ek_cfg_bytes
+    assert ek_cd_1d[36:68] == b"\x00" * 12 + bytes.fromhex(mp0_mixed[2:])
+    assert ek_cd_1d[68:100] == ek_w0.to_bytes(32, "big")
+    assert ek_cd_1d[100:132] == ek_w1.to_bytes(32, "big")
+    assert ek_cd_1d == ATOMIC_EKUBO_BURN_PACKED1_SELECTOR + encode(
+        ["bytes32", "address", "uint256", "uint256"],
+        [ek_cfg_bytes, Web3.to_checksum_address(mp0_mixed), ek_w0, ek_w1],
+    )
+    assert "0x" + ek_cd_1d.hex() == drill_encode_atomic_ekubo_packed(
+        pool_config=ek_1d.pool_config,
+        abs_swap_amount_wei=ek_1d.abs_swap_amount_wei,
+        sqrt_ratio_limit=ek_1d.sqrt_ratio_limit,
+        bribe_wei=ek_1d.bribe_wei,
+        min_reth_out_wei=ek_1d.min_reth_out_wei,
+        deadline=ek_1d.deadline,
+        min_net_eth_after_bribe_wei=ek_1d.min_net_eth_after_bribe_wei,
+        skip_ahead=ek_1d.skip_ahead,
+        minipools=(mp0_mixed,),
+    )
+    ek_env_1d = build_atomic_ekubo_packed_bundle_envelope(
+        ek_1d,
+        raw_txs=(_SYNTHETIC_TX_1,),
+        target_block=26_735_503,
+        state_block_number=26_735_502,
+        min_timestamp=1_760_000_000,
+        max_timestamp=1_760_000_024,
+        expected_gross_wei=1_000_000_000_000_000,
+        max_fee_per_gas_wei=2_250_000_000,
+        policy=policy,
+        simulation_method="mev_simBundle",
+    )
+    assert ek_env_1d.executor_mode == "atomic_ekubo"
+    assert ek_env_1d.shadow_only is True
+    assert ek_env_1d.execution_eligible is False
+    assert ek_env_1d.release_permitted is False
+
+    # 4. Atomic wstETH 2-hop 1d (196B): exact byte layout (`ekuboPoolConfig`, `minipool`, `w0..w3`).
+    th_1d = _sample_atomic_wsteth_two_hop_packed_intent(minipools=(mp1_mixed,))
+    assert th_1d.minipools == (mp1_mixed.lower(),)
+    th_w0, th_w1, th_w2, th_w3 = pack_atomic_wsteth_two_hop_words(th_1d)
+    th_cfg_bytes = bytes.fromhex(th_1d.ekubo_pool_config[2:])
+    th_cd_1d = encode_atomic_wsteth_two_hop_packed_calldata(th_1d)
+    assert len(th_cd_1d) == 196
+    assert th_cd_1d[:4] == ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR
+    assert th_cd_1d[4:36] == th_cfg_bytes
+    assert th_cd_1d[36:68] == b"\x00" * 12 + bytes.fromhex(mp1_mixed[2:])
+    assert th_cd_1d[68:100] == th_w0.to_bytes(32, "big")
+    assert th_cd_1d[100:132] == th_w1.to_bytes(32, "big")
+    assert th_cd_1d[132:164] == th_w2.to_bytes(32, "big")
+    assert th_cd_1d[164:196] == th_w3.to_bytes(32, "big")
+    assert th_cd_1d == ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR + encode(
+        ["bytes32", "address", "uint256", "uint256", "uint256", "uint256"],
+        [th_cfg_bytes, Web3.to_checksum_address(mp1_mixed), th_w0, th_w1, th_w2, th_w3],
+    )
+    assert "0x" + th_cd_1d.hex() == drill_encode_twohop_packed(
+        ekubo_pool_config=th_1d.ekubo_pool_config,
+        intermediate_token=th_1d.intermediate_token,
+        univ4_fee=th_1d.univ4_fee,
+        univ4_tick_spacing=th_1d.univ4_tick_spacing,
+        ekubo_skip_ahead=th_1d.ekubo_skip_ahead,
+        reth_out_wei=th_1d.reth_out_wei,
+        ekubo_sqrt_ratio_limit=th_1d.ekubo_sqrt_ratio_limit,
+        bribe_wei=th_1d.bribe_wei,
+        max_eth_owed_wei=th_1d.max_eth_owed_wei,
+        min_reth_out_wei=th_1d.min_reth_out_wei,
+        deadline=th_1d.deadline,
+        univ4_sqrt_price_limit_x96=th_1d.univ4_sqrt_price_limit_x96,
+        min_net_eth_after_bribe_wei=th_1d.min_net_eth_after_bribe_wei,
+        minipools=(mp1_mixed,),
+        reth_address=th_1d.reth_address,
+    )
+    th_env_1d = build_atomic_wsteth_two_hop_packed_bundle_envelope(
+        th_1d,
+        raw_txs=(_SYNTHETIC_TX_2,),
+        target_block=26_735_503,
+        state_block_number=26_735_502,
+        min_timestamp=1_760_000_000,
+        max_timestamp=1_760_000_024,
+        expected_gross_wei=1_000_000_000_000_000,
+        max_fee_per_gas_wei=2_250_000_000,
+        policy=policy,
+        simulation_method="eth_callBundle",
+    )
+    assert th_env_1d.executor_mode == "atomic_wsteth_two_hop"
+    assert th_env_1d.shadow_only is True
+    assert th_env_1d.execution_eligible is False
+    assert th_env_1d.release_permitted is False
+
+    # 5. Dynamic compiled ABI parity against contracts/out/*.json whenever Packed1/Packed2 exist.
+    env_out = os.environ.get("CONTRACTS_OUT", "").strip()
+    artifacts_dir = Path(env_out) if env_out else Path("contracts/out")
+    w3 = Web3(Web3.HTTPProvider("http://127.0.0.1:9"))
+
+    inv_artifact = artifacts_dir / "OasisInventoryBurnExecutor.sol/OasisInventoryBurnExecutor.json"
+    if inv_artifact.is_file():
+        inv_json = json.loads(inv_artifact.read_text(encoding="utf-8"))
+        inv_ids: dict[str, str] = inv_json.get("methodIdentifiers", {})
+        assert inv_ids[INVENTORY_PACKED_0D_SIGNATURE] == INVENTORY_PACKED_0D_SELECTOR.hex()
+        assert inv_ids[INVENTORY_PACKED_1D_SIGNATURE] == INVENTORY_PACKED_1D_SELECTOR.hex()
+        if INVENTORY_BURN_PACKED2_SIGNATURE in inv_ids:
+            assert (
+                inv_ids[INVENTORY_BURN_PACKED2_SIGNATURE] == INVENTORY_BURN_PACKED2_SELECTOR.hex()
+            )
+            inv_contract = w3.eth.contract(
+                address=Web3.to_checksum_address("0x" + "33" * 20),
+                abi=inv_json["abi"],
+            )
+            fn_2d = inv_contract.functions.executeInventoryBurnPacked2(
+                inv_w0,
+                inv_w1,
+                Web3.to_checksum_address(mp0_mixed),
+                Web3.to_checksum_address(mp1_mixed),
+            )
+            assert _encode_calldata(fn_2d).lower() == "0x" + inv_cd_2d.hex()
+
+    atomic_artifact = (
+        artifacts_dir / "OasisAtomicRethBurnExecutor.sol/OasisAtomicRethBurnExecutor.json"
+    )
+    if atomic_artifact.is_file():
+        atomic_json = json.loads(atomic_artifact.read_text(encoding="utf-8"))
+        atomic_ids: dict[str, str] = atomic_json.get("methodIdentifiers", {})
+        assert atomic_ids[ATOMIC_EKUBO_PACKED_SIGNATURE] == ATOMIC_EKUBO_PACKED_SELECTOR.hex()
+        assert (
+            atomic_ids[ATOMIC_WSTETH_TWO_HOP_PACKED_SIGNATURE]
+            == ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR.hex()
+        )
+        atomic_contract = w3.eth.contract(
+            address=Web3.to_checksum_address("0x" + "44" * 20),
+            abi=atomic_json["abi"],
+        )
+        if ATOMIC_EKUBO_BURN_PACKED1_SIGNATURE in atomic_ids:
+            assert (
+                atomic_ids[ATOMIC_EKUBO_BURN_PACKED1_SIGNATURE]
+                == ATOMIC_EKUBO_BURN_PACKED1_SELECTOR.hex()
+            )
+            fn_ek_1d = atomic_contract.functions.executeAtomicBurnEkuboPacked1(
+                ek_cfg_bytes,
+                Web3.to_checksum_address(mp0_mixed),
+                ek_w0,
+                ek_w1,
+            )
+            assert _encode_calldata(fn_ek_1d).lower() == "0x" + ek_cd_1d.hex()
+        if ATOMIC_WSTETH_TWO_HOP_PACKED1_SIGNATURE in atomic_ids:
+            assert (
+                atomic_ids[ATOMIC_WSTETH_TWO_HOP_PACKED1_SIGNATURE]
+                == ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR.hex()
+            )
+            fn_th_1d = atomic_contract.functions.executeAtomicBurnWstethTwoHopPacked1(
+                th_cfg_bytes,
+                Web3.to_checksum_address(mp1_mixed),
+                th_w0,
+                th_w1,
+                th_w2,
+                th_w3,
+            )
+            assert _encode_calldata(fn_th_1d).lower() == "0x" + th_cd_1d.hex()

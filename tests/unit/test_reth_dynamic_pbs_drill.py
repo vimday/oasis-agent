@@ -101,17 +101,26 @@ _ATOMIC_EKUBO_SELECTOR = keccak(
     b"executeAtomicBurnEkubo((uint64,bytes32,uint96,int128,uint32,uint256,uint256,uint256,address[]))"
 )[:4]
 _ATOMIC_EKUBO_PACKED_SELECTOR = keccak(b"executeAtomicBurnEkuboPacked(bytes32,uint256,uint256)")[:4]
+_ATOMIC_EKUBO_PACKED1_SELECTOR = keccak(
+    b"executeAtomicBurnEkuboPacked1(bytes32,address,uint256,uint256)"
+)[:4]
 _ATOMIC_TWOHOP_SELECTOR = keccak(
     b"executeAtomicBurnWstethTwoHop((uint64,bytes32,uint96,uint32,(address,address,uint24,int24,address),uint128,uint160,uint256,uint256,uint256,uint256,address[]))"
 )[:4]
 _ATOMIC_TWOHOP_PACKED_SELECTOR = keccak(
     b"executeAtomicBurnWstethTwoHopPacked(bytes32,uint256,uint256,uint256,uint256)"
 )[:4]
+_ATOMIC_TWOHOP_PACKED1_SELECTOR = keccak(
+    b"executeAtomicBurnWstethTwoHopPacked1(bytes32,address,uint256,uint256,uint256,uint256)"
+)[:4]
 _INVENTORY_EXACT_SELECTOR = keccak(
     b"executeInventoryBurnExact((uint64,uint256,uint256,uint256,uint256,address[]))"
 )[:4]
 _INVENTORY_PACKED_SELECTOR = keccak(b"executeInventoryBurnPacked(uint256,uint256)")[:4]
 _INVENTORY_PACKED1_SELECTOR = keccak(b"executeInventoryBurnPacked1(uint256,uint256,address)")[:4]
+_INVENTORY_PACKED2_SELECTOR = keccak(
+    b"executeInventoryBurnPacked2(uint256,uint256,address,address)"
+)[:4]
 
 
 def _minimal_atomic_abi(*, include_packed: bool = False) -> list[dict[str, Any]]:
@@ -305,9 +314,45 @@ def _minimal_atomic_abi(*, include_packed: bool = False) -> list[dict[str, Any]]
         abi.append(
             {
                 "type": "function",
+                "name": "executeAtomicBurnEkuboPacked1",
+                "inputs": [
+                    {"name": "poolConfig", "type": "bytes32"},
+                    {"name": "minipool", "type": "address"},
+                    {"name": "word0", "type": "uint256"},
+                    {"name": "word1", "type": "uint256"},
+                ],
+                "outputs": [
+                    {"name": "rethBurned", "type": "uint256"},
+                    {"name": "ethProfit", "type": "uint256"},
+                ],
+                "stateMutability": "nonpayable",
+            }
+        )
+        abi.append(
+            {
+                "type": "function",
                 "name": "executeAtomicBurnWstethTwoHopPacked",
                 "inputs": [
                     {"name": "ekuboPoolConfig", "type": "bytes32"},
+                    {"name": "word0", "type": "uint256"},
+                    {"name": "word1", "type": "uint256"},
+                    {"name": "word2", "type": "uint256"},
+                    {"name": "word3", "type": "uint256"},
+                ],
+                "outputs": [
+                    {"name": "rethBurned", "type": "uint256"},
+                    {"name": "ethProfit", "type": "uint256"},
+                ],
+                "stateMutability": "nonpayable",
+            }
+        )
+        abi.append(
+            {
+                "type": "function",
+                "name": "executeAtomicBurnWstethTwoHopPacked1",
+                "inputs": [
+                    {"name": "ekuboPoolConfig", "type": "bytes32"},
+                    {"name": "minipool", "type": "address"},
                     {"name": "word0", "type": "uint256"},
                     {"name": "word1", "type": "uint256"},
                     {"name": "word2", "type": "uint256"},
@@ -453,6 +498,18 @@ def _minimal_inventory_abi(
                         {"name": "word0", "type": "uint256"},
                         {"name": "word1", "type": "uint256"},
                         {"name": "minipool", "type": "address"},
+                    ],
+                    "outputs": [{"name": "ethReceived", "type": "uint256"}],
+                    "stateMutability": "nonpayable",
+                },
+                {
+                    "type": "function",
+                    "name": "executeInventoryBurnPacked2",
+                    "inputs": [
+                        {"name": "word0", "type": "uint256"},
+                        {"name": "word1", "type": "uint256"},
+                        {"name": "minipool0", "type": "address"},
+                        {"name": "minipool1", "type": "address"},
                     ],
                     "outputs": [{"name": "ethReceived", "type": "uint256"}],
                     "stateMutability": "nonpayable",
@@ -678,12 +735,15 @@ class _MockThreePathWeb3:
         self.last_inv_selector: bytes | None = None
         self.last_inv_calldata_bytes: int | None = None
         self.last_inv_packed_minipool: str | None = None
+        self.last_inv_packed_minipools: tuple[str, ...] = ()
         self.last_atomic_ekubo_selector: bytes | None = None
         self.last_atomic_ekubo_calldata_bytes: int | None = None
         self.last_atomic_ekubo_pool_config: bytes | None = None
+        self.last_atomic_ekubo_packed_minipool: str | None = None
         self.last_atomic_twohop_selector: bytes | None = None
         self.last_atomic_twohop_calldata_bytes: int | None = None
         self.last_atomic_twohop_pool_config: bytes | None = None
+        self.last_atomic_twohop_packed_minipool: str | None = None
 
         self.provider = _MockProvider(self)
         self.eth = _MockEth(self)
@@ -1057,21 +1117,37 @@ class _MockEth:
 
         sel = data_bytes[:4]
 
-        # Atomic two-hop execution (580B struct or 164B packed)
+        # Atomic two-hop execution (580B struct, 164B 0d packed, or 196B 1d packed)
         if to_norm == self._host.deployed_atomic_addr and sel in (
             _ATOMIC_TWOHOP_SELECTOR,
             _ATOMIC_TWOHOP_PACKED_SELECTOR,
+            _ATOMIC_TWOHOP_PACKED1_SELECTOR,
         ):
             self._host.last_atomic_twohop_selector = sel
             self._host.last_atomic_twohop_calldata_bytes = len(data_bytes)
-            if sel == _ATOMIC_TWOHOP_PACKED_SELECTOR:
-                if len(data_bytes) != 164:
-                    raise RuntimeError(
-                        f"packed atomic two-hop calldata must be 164 bytes, got {len(data_bytes)}"
+            self._host.last_atomic_twohop_packed_minipool = None
+            if sel in (_ATOMIC_TWOHOP_PACKED_SELECTOR, _ATOMIC_TWOHOP_PACKED1_SELECTOR):
+                if sel == _ATOMIC_TWOHOP_PACKED_SELECTOR:
+                    if len(data_bytes) != 164:
+                        raise RuntimeError(
+                            f"packed 0d two-hop calldata must be 164 bytes, got {len(data_bytes)}"
+                        )
+                    pool_cfg_raw, w0_raw, w1_raw, w2_raw, w3_raw = abi_decode(
+                        ["bytes32", "uint256", "uint256", "uint256", "uint256"], data_bytes[4:]
                     )
-                pool_cfg_raw, w0_raw, w1_raw, w2_raw, w3_raw = abi_decode(
-                    ["bytes32", "uint256", "uint256", "uint256", "uint256"], data_bytes[4:]
-                )
+                else:
+                    if len(data_bytes) != 196:
+                        raise RuntimeError(
+                            f"packed 1d two-hop calldata must be 196 bytes, got {len(data_bytes)}"
+                        )
+                    pool_cfg_raw, mp_raw, w0_raw, w1_raw, w2_raw, w3_raw = abi_decode(
+                        ["bytes32", "address", "uint256", "uint256", "uint256", "uint256"],
+                        data_bytes[4:],
+                    )
+                    mp_norm = normalize_address(str(mp_raw))
+                    if mp_norm == "0x0000000000000000000000000000000000000000":
+                        raise RuntimeError("packed 1d atomic two-hop minipool must not be zero")
+                    self._host.last_atomic_twohop_packed_minipool = mp_norm
                 pool_cfg_bytes = bytes(pool_cfg_raw)
                 if pool_cfg_bytes == b"\x00" * 32 or pool_cfg_bytes[:20] != b"\x00" * 20:
                     raise RuntimeError("packed atomic two-hop invalid ekuboPoolConfig")
@@ -1146,21 +1222,36 @@ class _MockEth:
             }
             return tx_hash
 
-        # Atomic Ekubo execution (356B struct or 100B packed)
+        # Atomic Ekubo execution (356B struct, 100B 0d packed, or 132B 1d packed)
         if to_norm == self._host.deployed_atomic_addr and sel in (
             _ATOMIC_EKUBO_SELECTOR,
             _ATOMIC_EKUBO_PACKED_SELECTOR,
+            _ATOMIC_EKUBO_PACKED1_SELECTOR,
         ):
             self._host.last_atomic_ekubo_selector = sel
             self._host.last_atomic_ekubo_calldata_bytes = len(data_bytes)
-            if sel == _ATOMIC_EKUBO_PACKED_SELECTOR:
-                if len(data_bytes) != 100:
-                    raise RuntimeError(
-                        f"packed atomic Ekubo calldata must be 100 bytes, got {len(data_bytes)}"
+            self._host.last_atomic_ekubo_packed_minipool = None
+            if sel in (_ATOMIC_EKUBO_PACKED_SELECTOR, _ATOMIC_EKUBO_PACKED1_SELECTOR):
+                if sel == _ATOMIC_EKUBO_PACKED_SELECTOR:
+                    if len(data_bytes) != 100:
+                        raise RuntimeError(
+                            f"packed 0d Ekubo calldata must be 100 bytes, got {len(data_bytes)}"
+                        )
+                    pool_cfg_raw, word0_raw, word1_raw = abi_decode(
+                        ["bytes32", "uint256", "uint256"], data_bytes[4:]
                     )
-                pool_cfg_raw, word0_raw, word1_raw = abi_decode(
-                    ["bytes32", "uint256", "uint256"], data_bytes[4:]
-                )
+                else:
+                    if len(data_bytes) != 132:
+                        raise RuntimeError(
+                            f"packed 1d Ekubo calldata must be 132 bytes, got {len(data_bytes)}"
+                        )
+                    pool_cfg_raw, mp_raw, word0_raw, word1_raw = abi_decode(
+                        ["bytes32", "address", "uint256", "uint256"], data_bytes[4:]
+                    )
+                    mp_norm = normalize_address(str(mp_raw))
+                    if mp_norm == "0x0000000000000000000000000000000000000000":
+                        raise RuntimeError("packed 1d atomic Ekubo minipool must not be zero")
+                    self._host.last_atomic_ekubo_packed_minipool = mp_norm
                 pool_cfg_bytes = bytes(pool_cfg_raw)
                 if pool_cfg_bytes == b"\x00" * 32 or pool_cfg_bytes[:20] != b"\x00" * 20:
                     raise RuntimeError("packed atomic Ekubo invalid poolConfig")
@@ -1218,15 +1309,17 @@ class _MockEth:
             }
             return tx_hash
 
-        # Inventory exact or packed burn execution
+        # Inventory exact or packed (0d/1d/2d) burn execution
         if to_norm == self._host.deployed_inventory_addr and sel in (
             _INVENTORY_EXACT_SELECTOR,
             _INVENTORY_PACKED_SELECTOR,
             _INVENTORY_PACKED1_SELECTOR,
+            _INVENTORY_PACKED2_SELECTOR,
         ):
             self._host.last_inv_selector = sel
             self._host.last_inv_calldata_bytes = len(data_bytes)
             self._host.last_inv_packed_minipool = None
+            self._host.last_inv_packed_minipools = ()
             if sel == _INVENTORY_EXACT_SELECTOR:
                 (decoded_tuple,) = abi_decode(
                     ["(uint64,uint256,uint256,uint256,uint256,address[])"],
@@ -1242,7 +1335,7 @@ class _MockEth:
                             f"packed 0d calldata must be 68 bytes, got {len(data_bytes)}"
                         )
                     word0_raw, word1_raw = abi_decode(["uint256", "uint256"], data_bytes[4:])
-                else:
+                elif sel == _INVENTORY_PACKED1_SELECTOR:
                     if len(data_bytes) != 100:
                         raise RuntimeError(
                             f"packed 1d calldata must be 100 bytes, got {len(data_bytes)}"
@@ -1259,6 +1352,29 @@ class _MockEth:
                     ):
                         raise RuntimeError(f"packed 1d minipool {mp_norm} not approved")
                     self._host.last_inv_packed_minipool = mp_norm
+                    self._host.last_inv_packed_minipools = (mp_norm,)
+                else:
+                    if len(data_bytes) != 132:
+                        raise RuntimeError(
+                            f"packed 2d calldata must be 132 bytes, got {len(data_bytes)}"
+                        )
+                    word0_raw, word1_raw, mp0_raw, mp1_raw = abi_decode(
+                        ["uint256", "uint256", "address", "address"], data_bytes[4:]
+                    )
+                    mp0_norm = normalize_address(str(mp0_raw))
+                    mp1_norm = normalize_address(str(mp1_raw))
+                    zero_a = "0x0000000000000000000000000000000000000000"
+                    if mp0_norm == zero_a or mp1_norm == zero_a:
+                        raise RuntimeError("packed 2d minipools must not contain zero address")
+                    if mp0_norm == mp1_norm:
+                        raise RuntimeError("packed 2d minipools must not contain duplicates")
+                    for mp_norm in (mp0_norm, mp1_norm):
+                        if (
+                            self._host.inv_allowlist_enforced
+                            and mp_norm not in self._host.inv_approved_minipools
+                        ):
+                            raise RuntimeError(f"packed 2d minipool {mp_norm} not approved")
+                    self._host.last_inv_packed_minipools = (mp0_norm, mp1_norm)
                 word0 = int(word0_raw)
                 word1 = int(word1_raw)
                 if (word1 >> 160) != 0:
@@ -2097,36 +2213,42 @@ def test_validate_dynamic_drill_params_inventory_call_style_fail_closed() -> Non
     }
     mp1 = "0x0000000000000000000000000000000000000001"
     mp2 = "0x0000000000000000000000000000000000000002"
+    mp3 = "0x0000000000000000000000000000000000000003"
 
     # Default exact allows 2 minipools.
     ok_exact = validate_dynamic_drill_params(**base_kwargs, minipools=(mp1, mp2))
     assert ok_exact["inventory_call_style"] == "exact"
 
-    # Packed allows 0 or 1 minipool.
-    assert (
-        validate_dynamic_drill_params(**base_kwargs, minipools=(), inventory_call_style="packed")[
-            "inventory_call_style"
-        ]
-        == "packed"
-    )
-    assert (
-        validate_dynamic_drill_params(
-            **base_kwargs, minipools=(mp1,), inventory_call_style="packed"
-        )["inventory_call_style"]
-        == "packed"
-    )
+    # Packed allows 0, 1, or 2 unique minipools.
+    for valid_mps in ((), (mp1,), (mp1, mp2)):
+        assert (
+            validate_dynamic_drill_params(
+                **base_kwargs, minipools=valid_mps, inventory_call_style="packed"
+            )["inventory_call_style"]
+            == "packed"
+        )
 
     # Unsupported call style rejected fail-closed.
     for bad_style in ("legacy", "", None, 1):
         with pytest.raises(ValueError, match="unsupported inventory_call_style"):
             validate_dynamic_drill_params(**base_kwargs, inventory_call_style=bad_style)  # type: ignore[arg-type]
 
-    # Packed with >1 minipool rejected fail-closed regardless of execute_inventory_onchain.
+    # Packed with >2 minipools or duplicate minipools rejected fail-closed regardless of onchain.
     for onchain in (False, True):
-        with pytest.raises(ValueError, match="supports at most 1 minipool"):
+        with pytest.raises(ValueError, match="supports at most 2 minipools"):
             validate_dynamic_drill_params(
                 **base_kwargs,
-                minipools=(mp1, mp2),
+                minipools=(mp1, mp2, mp3),
+                execute_inventory_onchain=onchain,
+                inventory_call_style="packed",
+            )
+        with pytest.raises(ValueError, match="duplicates"):
+            validate_dynamic_drill_params(
+                **base_kwargs,
+                minipools=(
+                    "0x000000000000000000000000000000000000bEEF",
+                    "0x000000000000000000000000000000000000beef",
+                ),
                 execute_inventory_onchain=onchain,
                 inventory_call_style="packed",
             )
@@ -2248,13 +2370,44 @@ def test_pack_and_encode_inventory_burn_packed_calldata_exact_and_overflow_rejec
         with pytest.raises(TypeError):
             encode_inventory_burn_packed_calldata(**{**valid, field: bad_type})  # type: ignore[arg-type]
 
-    with pytest.raises(ValueError, match="at most 1 minipool"):
+    mp2_addr = "0x000000000000000000000000000000000000cAFE"
+    mp2_cs = Web3.to_checksum_address(normalize_address(mp2_addr))
+    cd2 = encode_inventory_burn_packed_calldata(
+        **valid,
+        minipools=(mp_addr, mp2_addr),
+    )
+    raw2 = bytes.fromhex(cd2.removeprefix("0x"))
+    assert len(raw2) == 132
+    assert raw2[:4] == _INVENTORY_PACKED2_SELECTOR
+    w0_v, w1_v = pack_inventory_burn_words(**valid)
+    dec_w0_2, dec_w1_2, dec_mp0_2, dec_mp1_2 = abi_decode(
+        ["uint256", "uint256", "address", "address"], raw2[4:]
+    )
+    assert (
+        dec_w0_2,
+        dec_w1_2,
+        normalize_address(str(dec_mp0_2)),
+        normalize_address(str(dec_mp1_2)),
+    ) == (w0_v, w1_v, normalize_address(mp_addr), normalize_address(mp2_addr))
+    abi_cd2 = contract.functions.executeInventoryBurnPacked2(
+        w0_v, w1_v, mp_cs, mp2_cs
+    )._encode_transaction_data()
+    abi_cd2_hex = ("0x" + abi_cd2.hex()) if isinstance(abi_cd2, bytes) else str(abi_cd2)
+    assert cd2.lower() == abi_cd2_hex.lower()
+
+    with pytest.raises(ValueError, match="at most 2 minipools"):
         encode_inventory_burn_packed_calldata(
             **valid,
             minipools=(
                 "0x0000000000000000000000000000000000000001",
                 "0x0000000000000000000000000000000000000002",
+                "0x0000000000000000000000000000000000000003",
             ),
+        )
+    with pytest.raises(ValueError, match="duplicate"):
+        encode_inventory_burn_packed_calldata(
+            **valid,
+            minipools=(mp_addr, mp_addr.lower()),
         )
     with pytest.raises(ValueError, match="zero address"):
         encode_inventory_burn_packed_calldata(
@@ -2794,11 +2947,17 @@ def test_validate_dynamic_drill_params_atomic_packed_and_inventory_sentinel() ->
         with pytest.raises(ValueError, match="unsupported atomic_call_style"):
             validate_dynamic_drill_params(**{**base_kwargs, "atomic_call_style": bad_style})  # type: ignore[arg-type]
 
-    # Packed atomic Ekubo requires 0 minipools and uint96 probe size.
+    # Packed atomic supports 0/1 minipool (0d/1d), rejecting >1 minipool and >=2**96 probe size.
     mp = "0x000000000000000000000000000000000000bEEF"
-    with pytest.raises(ValueError, match="0 minipools only"):
+    mp2 = "0x000000000000000000000000000000000000cAFE"
+    ok_atomic_1d = validate_dynamic_drill_params(
+        **{**base_kwargs, "atomic_call_style": "packed", "minipools": (mp,)}
+    )
+    assert ok_atomic_1d["atomic_call_style"] == "packed"
+    assert ok_atomic_1d["minipools"] == (normalize_address(mp),)
+    with pytest.raises(ValueError, match="at most 1 minipool"):
         validate_dynamic_drill_params(
-            **{**base_kwargs, "atomic_call_style": "packed", "minipools": (mp,)}
+            **{**base_kwargs, "atomic_call_style": "packed", "minipools": (mp, mp2)}
         )
     with pytest.raises(ValueError, match="probe_size_reth_wei < 2\\*\\*96"):
         validate_dynamic_drill_params(
@@ -2991,11 +3150,50 @@ def test_pack_and_encode_atomic_ekubo_packed_calldata_exactness_and_bounds() -> 
         with pytest.raises(TypeError):
             encode_atomic_ekubo_packed_calldata(**{**valid, field: bad_type})
 
-    with pytest.raises(ValueError, match="0 minipools only"):
-        encode_atomic_ekubo_packed_calldata(
-            **valid,
-            minipools=("0x000000000000000000000000000000000000bEEF",),
-        )
+    mp1 = "0x000000000000000000000000000000000000bEEF"
+    mp2 = "0x000000000000000000000000000000000000cAFE"
+    cd1 = encode_atomic_ekubo_packed_calldata(**valid, minipools=(mp1,))
+    raw1 = bytes.fromhex(cd1.removeprefix("0x"))
+    assert len(raw1) == 132
+    assert raw1[:4] == _ATOMIC_EKUBO_PACKED1_SELECTOR
+    w0_v, w1_v = pack_atomic_ekubo_words(
+        abs_swap_amount_wei=valid["abs_swap_amount_wei"],
+        sqrt_ratio_limit=valid["sqrt_ratio_limit"],
+        bribe_wei=valid["bribe_wei"],
+        min_reth_out_wei=valid["min_reth_out_wei"],
+        deadline=valid["deadline"],
+        min_net_eth_after_bribe_wei=valid["min_net_eth_after_bribe_wei"],
+        skip_ahead=valid["skip_ahead"],
+    )
+    dec_cfg1, dec_mp1, dec_w0_1, dec_w1_1 = abi_decode(
+        ["bytes32", "address", "uint256", "uint256"], raw1[4:]
+    )
+    assert (bytes(dec_cfg1), normalize_address(str(dec_mp1)), int(dec_w0_1), int(dec_w1_1)) == (
+        pool_cfg_bytes,
+        normalize_address(mp1),
+        w0_v,
+        w1_v,
+    )
+    abi_cd1 = contract.functions.executeAtomicBurnEkuboPacked1(
+        pool_cfg_bytes, Web3.to_checksum_address(normalize_address(mp1)), w0_v, w1_v
+    )._encode_transaction_data()
+    abi_cd1_hex = ("0x" + abi_cd1.hex()) if isinstance(abi_cd1, bytes) else str(abi_cd1)
+    assert cd1.lower() == abi_cd1_hex.lower()
+    if compiled_contract is not None and any(
+        entry.get("name") == "executeAtomicBurnEkuboPacked1"
+        for entry in compiled_contract.abi
+        if isinstance(entry, dict)
+    ):
+        comp_cd1 = compiled_contract.functions.executeAtomicBurnEkuboPacked1(
+            pool_cfg_bytes, Web3.to_checksum_address(normalize_address(mp1)), w0_v, w1_v
+        )._encode_transaction_data()
+        comp_cd1_hex = ("0x" + comp_cd1.hex()) if isinstance(comp_cd1, bytes) else str(comp_cd1)
+        assert cd1.lower() == comp_cd1_hex.lower()
+
+    with pytest.raises(ValueError, match="at most 1 minipool"):
+        encode_atomic_ekubo_packed_calldata(**valid, minipools=(mp1, mp2))
+    with pytest.raises(ValueError, match="zero address"):
+        encode_atomic_ekubo_packed_calldata(**valid, minipools=("0x" + "00" * 20,))
 
 
 def test_run_dynamic_pbs_drill_on_w3_atomic_packed_and_sentinel_zero_mocked(
@@ -3439,11 +3637,67 @@ def test_pack_and_encode_atomic_wsteth_two_hop_packed_calldata_exactness_and_bou
         with pytest.raises(TypeError):
             encode_atomic_wsteth_two_hop_packed_calldata(**{**valid, field: bad_type})
 
-    with pytest.raises(ValueError, match="0 minipools only"):
-        encode_atomic_wsteth_two_hop_packed_calldata(
-            **valid,
-            minipools=("0x000000000000000000000000000000000000bEEF",),
-        )
+    mp1 = "0x000000000000000000000000000000000000bEEF"
+    mp2 = "0x000000000000000000000000000000000000cAFE"
+    cd1 = encode_atomic_wsteth_two_hop_packed_calldata(**valid, minipools=(mp1,))
+    raw1 = bytes.fromhex(cd1.removeprefix("0x"))
+    assert len(raw1) == 196
+    assert raw1[:4] == _ATOMIC_TWOHOP_PACKED1_SELECTOR
+    w0_v, w1_v, w2_v, w3_v = pack_atomic_wsteth_two_hop_words(
+        intermediate_token=valid["intermediate_token"],
+        univ4_fee=valid["univ4_fee"],
+        univ4_tick_spacing=valid["univ4_tick_spacing"],
+        ekubo_skip_ahead=valid["ekubo_skip_ahead"],
+        reth_out_wei=valid["reth_out_wei"],
+        ekubo_sqrt_ratio_limit=valid["ekubo_sqrt_ratio_limit"],
+        bribe_wei=valid["bribe_wei"],
+        max_eth_owed_wei=valid["max_eth_owed_wei"],
+        min_reth_out_wei=valid["min_reth_out_wei"],
+        deadline=valid["deadline"],
+        univ4_sqrt_price_limit_x96=valid["univ4_sqrt_price_limit_x96"],
+        min_net_eth_after_bribe_wei=valid["min_net_eth_after_bribe_wei"],
+    )
+    dec_cfg1, dec_mp1, dec_w0_1, dec_w1_1, dec_w2_1, dec_w3_1 = abi_decode(
+        ["bytes32", "address", "uint256", "uint256", "uint256", "uint256"], raw1[4:]
+    )
+    assert (
+        bytes(dec_cfg1),
+        normalize_address(str(dec_mp1)),
+        int(dec_w0_1),
+        int(dec_w1_1),
+        int(dec_w2_1),
+        int(dec_w3_1),
+    ) == (pool_cfg_bytes, normalize_address(mp1), w0_v, w1_v, w2_v, w3_v)
+    abi_cd1 = contract.functions.executeAtomicBurnWstethTwoHopPacked1(
+        pool_cfg_bytes,
+        Web3.to_checksum_address(normalize_address(mp1)),
+        w0_v,
+        w1_v,
+        w2_v,
+        w3_v,
+    )._encode_transaction_data()
+    abi_cd1_hex = ("0x" + abi_cd1.hex()) if isinstance(abi_cd1, bytes) else str(abi_cd1)
+    assert cd1.lower() == abi_cd1_hex.lower()
+    if compiled_contract is not None and any(
+        entry.get("name") == "executeAtomicBurnWstethTwoHopPacked1"
+        for entry in compiled_contract.abi
+        if isinstance(entry, dict)
+    ):
+        comp_cd1 = compiled_contract.functions.executeAtomicBurnWstethTwoHopPacked1(
+            pool_cfg_bytes,
+            Web3.to_checksum_address(normalize_address(mp1)),
+            w0_v,
+            w1_v,
+            w2_v,
+            w3_v,
+        )._encode_transaction_data()
+        comp_cd1_hex = ("0x" + comp_cd1.hex()) if isinstance(comp_cd1, bytes) else str(comp_cd1)
+        assert cd1.lower() == comp_cd1_hex.lower()
+
+    with pytest.raises(ValueError, match="at most 1 minipool"):
+        encode_atomic_wsteth_two_hop_packed_calldata(**valid, minipools=(mp1, mp2))
+    with pytest.raises(ValueError, match="zero address"):
+        encode_atomic_wsteth_two_hop_packed_calldata(**valid, minipools=("0x" + "00" * 20,))
 
 
 @pytest.mark.skipif(
@@ -3925,3 +4179,257 @@ def test_drill_packed_encoders_delegate_to_canonical_pbs_bundle_primitives(
         "twohop_words",
         "twohop_cd",
     ]
+
+
+def test_run_dynamic_pbs_drill_on_w3_packed_1d_and_2d_paths_mocked_and_abi_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mocked 1d atomic+inventory (132B/196B/100B) & 2d inventory (132B) drill path selection."""
+    w43_dir = tmp_path / "w43_artifacts"
+    _write_fake_artifacts(
+        w43_dir,
+        include_inventory=True,
+        include_packed_abi=True,
+        include_atomic_packed_abi=True,
+        include_set_sentinel=True,
+    )
+    mp0 = "0xCc9EE9483f662091a1de4795249E24aC0aC2630f"
+    mp1 = "0x1BeE69b7dFFfA4E2d53C2a2Df135C388AD25dCD2"
+
+    # 1. All three 1d packed paths simultaneously (Ekubo 132B, 2-hop 196B, Inventory 100B).
+    mock_1d = _MockThreePathWeb3(
+        inv_access_list_supported=True,
+        ekubo_gas_used=205_111,
+        twohop_gas_used=281_222,
+        inv_gas_used=161_333,
+    )
+    rep_1d = run_dynamic_pbs_drill_on_w3(
+        mock_1d,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w43_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        minipools=(mp0,),
+        use_access_list=True,
+        execute_inventory_onchain=True,
+        inventory_call_style="packed",
+        atomic_call_style="packed",
+    )
+    assert rep_1d["all_scenarios_passed"] is True
+    assert rep_1d["all_invariants_passed"] is True
+    assert rep_1d["fork_provenance"]["inventory_call_style"] == "packed"
+    assert rep_1d["fork_provenance"]["atomic_call_style"] == "packed"
+
+    ek_1d_exec = rep_1d["scenarios"]["regime_normal_base_fee"]["execution"]
+    assert ek_1d_exec["path"] == "executeAtomicBurnEkuboPacked1"
+    assert ek_1d_exec["calldata_bytes"] == 132
+    assert mock_1d.last_atomic_ekubo_selector == _ATOMIC_EKUBO_PACKED1_SELECTOR
+    assert mock_1d.last_atomic_ekubo_calldata_bytes == 132
+    assert mock_1d.last_atomic_ekubo_packed_minipool == normalize_address(mp0)
+
+    th_1d_exec = rep_1d["scenarios"]["regime_low_base_fee"]["execution"]
+    assert th_1d_exec["path"] == "executeAtomicBurnWstethTwoHopPacked1"
+    assert th_1d_exec["calldata_bytes"] == 196
+    assert th_1d_exec["intent_calldata_parity"] is True
+    assert mock_1d.last_atomic_twohop_selector == _ATOMIC_TWOHOP_PACKED1_SELECTOR
+    assert mock_1d.last_atomic_twohop_calldata_bytes == 196
+    assert mock_1d.last_atomic_twohop_packed_minipool == normalize_address(mp0)
+
+    inv_1d_exec = rep_1d["scenarios"]["regime_high_base_fee_inventory"]["execution"]
+    assert inv_1d_exec["path"] == "executeInventoryBurnPacked1"
+    assert inv_1d_exec["calldata_bytes"] == 100
+    assert mock_1d.last_inv_selector == _INVENTORY_PACKED1_SELECTOR
+    assert mock_1d.last_inv_calldata_bytes == 100
+    assert mock_1d.last_inv_packed_minipools == (normalize_address(mp0),)
+    _assert_no_floats(rep_1d)
+
+    # 2. Inventory 2d packed (132B) with default struct atomic (supports 2 minipools cleanly).
+    mock_2d = _MockThreePathWeb3(inv_access_list_supported=True, inv_gas_used=180_444)
+    rep_2d = run_dynamic_pbs_drill_on_w3(
+        mock_2d,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w43_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        minipools=(mp0, mp1),
+        use_access_list=True,
+        execute_inventory_onchain=True,
+        inventory_call_style="packed",
+        atomic_call_style="struct",
+    )
+    assert rep_2d["all_scenarios_passed"] is True
+    assert rep_2d["all_invariants_passed"] is True
+    assert rep_2d["fork_provenance"]["inventory_call_style"] == "packed"
+    assert "atomic_call_style" not in rep_2d["fork_provenance"]
+    inv_2d_exec = rep_2d["scenarios"]["regime_high_base_fee_inventory"]["execution"]
+    assert inv_2d_exec["path"] == "executeInventoryBurnPacked2"
+    assert inv_2d_exec["calldata_bytes"] == 132
+    assert inv_2d_exec["zero_wei_residuals"] is True
+    assert mock_2d.last_inv_selector == _INVENTORY_PACKED2_SELECTOR
+    assert mock_2d.last_inv_calldata_bytes == 132
+    assert mock_2d.last_inv_packed_minipools == (normalize_address(mp0), normalize_address(mp1))
+    assert normalize_address(mp0) in mock_2d.inv_approved_minipools
+    assert normalize_address(mp1) in mock_2d.inv_approved_minipools
+    _assert_no_floats(rep_2d)
+
+    # 3. Shadow-only (execute_inventory_onchain=False) 2d inventory reports 132B metadata.
+    rep_shadow_2d = run_dynamic_pbs_drill_on_w3(
+        _MockThreePathWeb3(),  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w43_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        minipools=(mp0, mp1),
+        execute_inventory_onchain=False,
+        inventory_call_style="packed",
+    )
+    assert rep_shadow_2d["all_invariants_passed"] is True
+    shadow_2d_exec = rep_shadow_2d["scenarios"]["regime_high_base_fee_inventory"]["execution"]
+    assert shadow_2d_exec["executed_on_fork"] is False
+    assert shadow_2d_exec["path"] == "executeInventoryBurnPacked2"
+    assert shadow_2d_exec["calldata_bytes"] == 132
+
+    # 4. Fail-closed ABI divergence checks for Packed2 (inv) and Packed1 (Ekubo / 2-hop).
+    orig_encode = drill_mod._encode_calldata
+
+    for target_fn, err_pattern, call_kwargs in (
+        (
+            "executeInventoryBurnPacked2",
+            "encode_inventory_burn_packed_calldata diverged from Solidity ABI",
+            {
+                "minipools": (mp0, mp1),
+                "execute_inventory_onchain": True,
+                "inventory_call_style": "packed",
+            },
+        ),
+        (
+            "executeAtomicBurnEkuboPacked1",
+            "encode_atomic_ekubo_packed_calldata diverged from Solidity ABI",
+            {
+                "minipools": (mp0,),
+                "atomic_call_style": "packed",
+            },
+        ),
+        (
+            "executeAtomicBurnWstethTwoHopPacked1",
+            "encode_atomic_wsteth_two_hop_packed_calldata diverged from Solidity ABI",
+            {
+                "minipools": (mp0,),
+                "atomic_call_style": "packed",
+            },
+        ),
+    ):
+
+        def _tamper(fn: Any, _target: str = target_fn) -> str:
+            res = orig_encode(fn)
+            if getattr(fn, "_fn_name", "") == _target:
+                return "0x" + ("ee" * 132)
+            return str(res)
+
+        monkeypatch.setattr(drill_mod, "_encode_calldata", _tamper)
+        with pytest.raises(RuntimeError, match=err_pattern):
+            run_dynamic_pbs_drill_on_w3(
+                _MockThreePathWeb3(),  # type: ignore[arg-type]
+                anvil_backend="local",
+                fork_url="https://eth.drpc.org",
+                hardfork="osaka",
+                artifacts_dir=w43_dir,
+                probe_size_reth_wei=_PROBE_SIZE_WEI,
+                bribe_wei=_BRIBE_WEI,
+                inventory_reth_wei=_INVENTORY_RETH_WEI,
+                **call_kwargs,
+            )
+
+    monkeypatch.setattr(drill_mod, "_encode_calldata", orig_encode)
+
+    # 5. Delegation bit-for-bit parity for 2d inventory + 1d Ekubo + 1d 2-hop encoders.
+    direct_pool_cfg = "0x00000000000000000000000000000000000000000020c49ba5e353f7800003e8"
+    twohop_pool_cfg = "0x0000000000000000000000000000000000000000000346dc5d63886680000064"
+    default_sqrt = int("0x00000000400065a8177fae27", 16)
+    dl = _TIMESTAMP_S + 600
+    inv_2d_intent = pbs_bundle.InventoryBurnPackedIntent(
+        deadline=dl,
+        reth_burn_amount_wei=_PROBE_SIZE_WEI,
+        min_eth_out_wei=_ETH_REDEEMED_WEI,
+        bribe_wei=_BRIBE_WEI,
+        min_net_eth_after_bribe_wei=_ETH_REDEEMED_WEI - _BRIBE_WEI,
+        minipools=(mp0, mp1),
+    )
+    assert (
+        encode_inventory_burn_packed_calldata(
+            deadline=dl,
+            reth_burn_wei=_PROBE_SIZE_WEI,
+            min_eth_out_wei=_ETH_REDEEMED_WEI,
+            bribe_wei=_BRIBE_WEI,
+            min_net_eth_after_bribe_wei=_ETH_REDEEMED_WEI - _BRIBE_WEI,
+            minipools=(mp0, mp1),
+        )
+        == "0x" + pbs_bundle.encode_inventory_burn_packed_calldata(inv_2d_intent).hex()
+    )
+    ek_1d_intent = pbs_bundle.AtomicEkuboBurnPackedIntent(
+        pool_config=direct_pool_cfg,
+        abs_swap_amount_wei=_PROBE_SIZE_WEI,
+        sqrt_ratio_limit=default_sqrt,
+        bribe_wei=_BRIBE_WEI,
+        min_reth_out_wei=_PROBE_SIZE_WEI,
+        deadline=dl,
+        min_net_eth_after_bribe_wei=1,
+        minipools=(mp0,),
+    )
+    assert (
+        encode_atomic_ekubo_packed_calldata(
+            pool_config=direct_pool_cfg,
+            abs_swap_amount_wei=_PROBE_SIZE_WEI,
+            sqrt_ratio_limit=default_sqrt,
+            bribe_wei=_BRIBE_WEI,
+            min_reth_out_wei=_PROBE_SIZE_WEI,
+            deadline=dl,
+            min_net_eth_after_bribe_wei=1,
+            minipools=(mp0,),
+        )
+        == "0x" + pbs_bundle.encode_atomic_ekubo_burn_packed_calldata(ek_1d_intent).hex()
+    )
+    th_1d_intent = pbs_bundle.AtomicWstethTwoHopBurnPackedIntent(
+        ekubo_pool_config=twohop_pool_cfg,
+        intermediate_token=WSTETH_ADDRESS,
+        univ4_fee=DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+        univ4_tick_spacing=DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+        reth_out_wei=_PROBE_SIZE_WEI,
+        ekubo_sqrt_ratio_limit=default_sqrt,
+        bribe_wei=_BRIBE_WEI,
+        max_eth_owed_wei=2 * _PROBE_SIZE_WEI,
+        min_reth_out_wei=_PROBE_SIZE_WEI,
+        deadline=dl,
+        univ4_sqrt_price_limit_x96=4295128740,
+        min_net_eth_after_bribe_wei=1,
+        minipools=(mp1,),
+        reth_address=ROCKET_TOKEN_RETH_ADDRESS,
+    )
+    assert (
+        encode_atomic_wsteth_two_hop_packed_calldata(
+            ekubo_pool_config=twohop_pool_cfg,
+            intermediate_token=WSTETH_ADDRESS,
+            univ4_fee=DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+            univ4_tick_spacing=DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+            reth_out_wei=_PROBE_SIZE_WEI,
+            ekubo_sqrt_ratio_limit=default_sqrt,
+            bribe_wei=_BRIBE_WEI,
+            max_eth_owed_wei=2 * _PROBE_SIZE_WEI,
+            min_reth_out_wei=_PROBE_SIZE_WEI,
+            deadline=dl,
+            univ4_sqrt_price_limit_x96=4295128740,
+            min_net_eth_after_bribe_wei=1,
+            minipools=(mp1,),
+        )
+        == "0x" + pbs_bundle.encode_atomic_wsteth_two_hop_packed_calldata(th_1d_intent).hex()
+    )

@@ -1785,17 +1785,18 @@ def build_packed_bundle_envelope_for_decision(
 ) -> PbsBundleEnvelope:
     """Dispatch a sealed arbiter decision to its canonical 3-executor packed shadow PBS envelope.
 
-    Supports the 3 production packed executor families:
-    - ``light_inventory`` (``inventory``) -> 68B/100B ``build_inventory_packed_bundle_envelope``
-    - ``direct_single`` Ekubo (``atomic_ekubo``) -> 100B
+    Supports the 3 production packed executor families across 0d/1d/2d minipool depths:
+    - ``light_inventory`` (``inventory``) -> 68B/100B/132B (0d/1d/2d)
+      ``build_inventory_packed_bundle_envelope``
+    - ``direct_single`` Ekubo (``atomic_ekubo``) -> 100B/132B (0d/1d)
       ``build_atomic_ekubo_packed_bundle_envelope``
-    - ``wsteth_two_hop`` (``atomic_wsteth_two_hop``) -> 164B
+    - ``wsteth_two_hop`` (``atomic_wsteth_two_hop``) -> 164B/196B (0d/1d)
       ``build_atomic_wsteth_two_hop_packed_bundle_envelope``
 
     Fails closed on tampered decision seals, insufficient burn collateral
     (``InsufficientBurnCollateralError``), unsupported route family/venue, mismatched intent class
-    or amounts, bribe exceeding ``selected.policy_max_bribe_wei`` or ``policy.max_bribe_wei``,
-    forbidden submission methods, or non-authority flag violations.
+    or amounts, invalid/duplicate/excess minipools, bribe caps (``selected.policy_max_bribe_wei``
+    or ``policy.max_bribe_wei``), forbidden submission methods, or non-authority flag violations.
     """
     if not isinstance(decision, RethBurnArbitrationDecision):
         raise TypeError(
@@ -2325,15 +2326,18 @@ def select_and_lock_packed_pbs_route(
     release_permitted: bool = False,
     counts_toward_direct_5bps_gate: bool = False,
 ) -> ArbiterPbsSelection:
-    """Atomic 3-executor packed shadow pipeline: Rust consensus -> collateral -> envelope -> lock.
+    """Atomic 3-executor 0d/1d/2d packed shadow pipeline: Rust -> collateral -> envelope -> lock.
 
-    Guarantees zero ``AntiSelfBidLedger`` lock pollution on:
+    Dispatches 0d/1d/2d ``inventory`` (68B/100B/132B), 0d/1d ``atomic_ekubo`` (100B/132B), and
+    0d/1d ``atomic_wsteth_two_hop`` (164B/196B) packed envelopes and guarantees zero
+    ``AntiSelfBidLedger`` lock pollution on:
     - tampered decision seals or malformed inputs,
     - Rust joint-verdict consensus divergence (``DualEngineArbitrationMismatchError``),
     - insufficient Rocket Pool burn collateral (``InsufficientBurnCollateralError``, including
       1-wei dust blocks),
-    - unsupported route family, mismatched packed intent/amounts, bribe cap breach, forbidden
-      submission method, or pre-simulation PBS envelope policy rejection.
+    - unsupported route family, mismatched packed intent/amounts, invalid/duplicate/excess
+      minipools, bribe cap breach, forbidden submission method, or pre-simulation PBS envelope
+      policy rejection.
     """
     _revalidate_policy(policy)
     _validate_packed_non_authority_flags(

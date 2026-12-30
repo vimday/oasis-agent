@@ -48,8 +48,12 @@ from oasis_agent.fastpath.opportunity_lifecycle import (
     verify_lifecycle_model_seal,
 )
 from oasis_agent.fastpath.pbs_bundle import (
+    ATOMIC_EKUBO_BURN_PACKED1_CALLDATA_BYTES,
+    ATOMIC_EKUBO_BURN_PACKED1_SELECTOR,
     ATOMIC_EKUBO_PACKED_CALLDATA_BYTES,
     ATOMIC_EKUBO_PACKED_SELECTOR,
+    ATOMIC_WSTETH_TWO_HOP_PACKED1_CALLDATA_BYTES,
+    ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR,
     ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES,
     ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR,
     ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MIN_SQRT_PRICE_X96,
@@ -58,6 +62,8 @@ from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
     DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
     FORBIDDEN_SUBMISSION_METHODS,
+    INVENTORY_BURN_PACKED2_CALLDATA_BYTES,
+    INVENTORY_BURN_PACKED2_SELECTOR,
     INVENTORY_PACKED_0D_CALLDATA_BYTES,
     INVENTORY_PACKED_0D_SELECTOR,
     INVENTORY_PACKED_1D_CALLDATA_BYTES,
@@ -3377,6 +3383,7 @@ def _build_packed_intent_for_decision(
     deadline: int = _TIMESTAMP_S + 24,
     bribe_override: int | None = None,
     minipool: str | None = None,
+    minipools: tuple[str, ...] = (),
 ) -> PackedBurnIntent:
     assert decision.selected is not None
     winner = decision.selected
@@ -3392,6 +3399,7 @@ def _build_packed_intent_for_decision(
             bribe_wei=bribe,
             min_net_eth_after_bribe_wei=max(1, decision.eth_redeemed_wei - bribe),
             minipool=minipool,
+            minipools=minipools,
         )
     if family == "direct_single":
         return AtomicEkuboBurnPackedIntent(
@@ -3403,6 +3411,7 @@ def _build_packed_intent_for_decision(
             deadline=deadline,
             min_net_eth_after_bribe_wei=1,
             skip_ahead=0,
+            minipools=minipools,
         )
     if family == "wsteth_two_hop":
         return AtomicWstethTwoHopBurnPackedIntent(
@@ -3419,6 +3428,7 @@ def _build_packed_intent_for_decision(
             min_net_eth_after_bribe_wei=1,
             ekubo_skip_ahead=0,
             intermediate_token=WSTETH_ADDRESS,
+            minipools=minipools,
             reth_address=ROCKET_TOKEN_RETH_ADDRESS,
         )
     raise AssertionError(f"unexpected route_family {family!r}")
@@ -4005,3 +4015,217 @@ def test_select_and_lock_packed_pbs_route_real_rust_joint_verdict_when_available
         assert sel.release_permitted is False
         assert sel.counts_toward_direct_5bps_gate is False
         assert verify_selection_seal(sel.to_dict()) is True
+
+
+def test_select_and_lock_packed_pbs_route_1d_2d_all_3_routes_dust_refusal_and_forged_guards() -> (
+    None
+):
+    """3-route 1d/2d packed dispatch (132B Ekubo 1d, 196B 2-hop 1d, 132B Inventory 2d) + guards."""
+    direct, twohop, inventory = _sample_three_candidates()
+    candidates = (direct, twohop, inventory)
+    policy = PbsBundlePolicy()
+    mp0 = "0xCc9EE9483f662091a1de4795249E24aC0aC2630f"
+    mp1 = "0x1BeE69b7dFFfA4E2d53C2a2Df135C388AD25dCD2"
+    zero_addr = "0x" + "00" * 20
+
+    route_cases: tuple[
+        tuple[str, int, str, PbsExecutorMode, tuple[str, ...], bytes, int, RethBurnRouteCandidate],
+        ...,
+    ] = (
+        (
+            "low-2hop-1d",
+            10_000_000,
+            "wsteth_two_hop",
+            "atomic_wsteth_two_hop",
+            (mp0,),
+            ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR,
+            ATOMIC_WSTETH_TWO_HOP_PACKED1_CALLDATA_BYTES,
+            direct,
+        ),
+        (
+            "normal-ekubo-1d",
+            500_000_000,
+            "direct_single",
+            "atomic_ekubo",
+            (mp0,),
+            ATOMIC_EKUBO_BURN_PACKED1_SELECTOR,
+            ATOMIC_EKUBO_BURN_PACKED1_CALLDATA_BYTES,
+            twohop,
+        ),
+        (
+            "high-inventory-2d",
+            2_000_000_000,
+            "light_inventory",
+            "inventory",
+            (mp0, mp1),
+            INVENTORY_BURN_PACKED2_SELECTOR,
+            INVENTORY_BURN_PACKED2_CALLDATA_BYTES,
+            direct,
+        ),
+    )
+
+    dummy_req: dict[str, Any] = {"block_number": _BLOCK_NUMBER, "candidates": []}
+    self_bid_collisions = 0
+
+    for (
+        label,
+        base_fee,
+        expected_family,
+        expected_mode,
+        mps,
+        expected_sel,
+        expected_cd_len,
+        rival_cand,
+    ) in route_cases:
+        epoch_id = f"epoch:packed-1d-2d:{label}"
+        dec = arbitrate_reth_burn_routes(
+            block_number=_BLOCK_NUMBER,
+            block_hash=_SYNTHETIC_BLOCK_HASH,
+            collateral_epoch_id=epoch_id,
+            reth_burn_wei=_PROBE_SIZE_WEI,
+            exchange_rate_wad=_EXCHANGE_RATE_WAD,
+            base_fee_wei=base_fee,
+            candidates=candidates,
+            inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+        )
+        assert dec.has_eligible_route is True
+        assert dec.selected is not None
+        assert dec.selected.candidate.route_family == expected_family
+
+        intent = _build_packed_intent_for_decision(dec, minipools=mps)
+        if isinstance(intent, InventoryBurnPackedIntent):
+            cd = encode_inventory_burn_packed_calldata(intent)
+        elif isinstance(intent, AtomicEkuboBurnPackedIntent):
+            cd = encode_atomic_ekubo_burn_packed_calldata(intent)
+        else:
+            cd = encode_atomic_wsteth_two_hop_packed_calldata(intent)
+        assert len(cd) == expected_cd_len
+        assert cd[:4] == expected_sel
+
+        # 1. Direct envelope builder works cleanly for 1d/2d intents.
+        env = build_packed_bundle_envelope_for_decision(
+            dec,
+            intent,
+            raw_txs=(_SYNTHETIC_TX_1,),
+            min_timestamp=_TIMESTAMP_S,
+            max_timestamp=_TIMESTAMP_S + 24,
+            max_fee_per_gas_wei=(base_fee * 11_250) // 10_000,
+            policy=policy,
+            simulation_method="eth_callBundle",
+            available_collateral_eth_wei=dec.eth_redeemed_wei,
+        )
+        assert env.executor_mode == expected_mode
+        assert env.shadow_only is True
+        assert env.execution_eligible is False
+        assert env.release_permitted is False
+
+        # 2. 1-wei dust refusal fails closed BEFORE intent provider or ledger lock.
+        ledger = AntiSelfBidLedger()
+        provider_calls = 0
+
+        def _intent_provider(
+            _d: dict[str, Any],
+            _m: PbsExecutorMode,
+            _built: PackedBurnIntent = intent,
+        ) -> PackedBurnIntent:
+            nonlocal provider_calls
+            provider_calls += 1
+            return _built
+
+        with pytest.raises(InsufficientBurnCollateralError):
+            select_and_lock_packed_pbs_route(
+                dec,
+                ledger,
+                policy,
+                _intent_provider,
+                (_SYNTHETIC_TX_1,),
+                base_fee,
+                _TIMESTAMP_S,
+                available_collateral_eth_wei=1,
+                rust_joint_verdict_bridge=_MockRustJointVerdictBridge(
+                    _make_matching_joint_verdict(dec)
+                ),
+                rust_joint_block_request=dummy_req,
+            )
+        assert provider_calls == 0
+        assert ledger.summary()["active_reservations"] == 0
+        assert ledger.summary()["locked_count"] == 0
+
+        # 3. Forged invalid 1d/2d minipools fail closed BEFORE ledger mutation.
+        forged_intent = copy.copy(intent)
+        if isinstance(forged_intent, InventoryBurnPackedIntent):
+            object.__setattr__(forged_intent, "minipools", (mp0.lower(), mp0.lower()))
+        else:
+            object.__setattr__(forged_intent, "minipools", (zero_addr,))
+        with pytest.raises(ValueError, match=r"duplicate|zero address"):
+            select_and_lock_packed_pbs_route(
+                dec,
+                ledger,
+                policy,
+                forged_intent,
+                (_SYNTHETIC_TX_1,),
+                base_fee,
+                _TIMESTAMP_S,
+                available_collateral_eth_wei=dec.eth_redeemed_wei,
+            )
+        assert ledger.summary()["active_reservations"] == 0
+        assert ledger.summary()["locked_count"] == 0
+
+        # 4. Happy-path 1d/2d lock with verified Rust joint verdict + zero self-bid rival check.
+        sel = select_and_lock_packed_pbs_route(
+            dec,
+            ledger,
+            policy,
+            _intent_provider,
+            (_SYNTHETIC_TX_2,),
+            base_fee,
+            _TIMESTAMP_S,
+            executor_eth_before_wei=0 if expected_mode != "inventory" else None,
+            executor_reth_before_wei=0 if expected_mode != "inventory" else None,
+            executor_wsteth_before_wei=0 if expected_mode == "atomic_wsteth_two_hop" else None,
+            available_collateral_eth_wei=dec.eth_redeemed_wei,
+            simulation_method="mev_simBundle",
+            rust_joint_verdict_bridge=_MockRustJointVerdictBridge(
+                _make_matching_joint_verdict(dec)
+            ),
+            rust_joint_block_request=dummy_req,
+        )
+        assert provider_calls == 1
+        assert sel.admitted is True
+        assert sel.ledger_locked is True
+        assert sel.executor_mode == expected_mode
+        assert sel.shadow_only is True
+        assert sel.execution_eligible is False
+        assert sel.release_permitted is False
+        assert sel.counts_toward_direct_5bps_gate is False
+        assert verify_selection_seal(sel.to_dict()) is True
+        _assert_no_floats(sel.to_dict())
+
+        rival_dec = arbitrate_reth_burn_routes(
+            block_number=_BLOCK_NUMBER,
+            block_hash=_SYNTHETIC_BLOCK_HASH,
+            collateral_epoch_id=epoch_id,
+            reth_burn_wei=_PROBE_SIZE_WEI,
+            exchange_rate_wad=_EXCHANGE_RATE_WAD,
+            base_fee_wei=base_fee,
+            candidates=(rival_cand,),
+            inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+        )
+        sel_rival = select_and_lock_packed_pbs_route(
+            rival_dec,
+            ledger,
+            policy,
+            _build_packed_intent_for_decision(rival_dec),
+            (_SYNTHETIC_TX_1,),
+            base_fee,
+            _TIMESTAMP_S,
+            available_collateral_eth_wei=rival_dec.eth_redeemed_wei,
+        )
+        if sel_rival.admitted:
+            self_bid_collisions += 1
+        assert sel_rival.admitted is False
+        assert sel_rival.ledger_locked is True
+        assert sel_rival.rejection_reasons == (SUBMISSION_LOCKED_REASON,)
+        assert verify_selection_seal(sel_rival.to_dict()) is True
+
+    assert self_bid_collisions == 0

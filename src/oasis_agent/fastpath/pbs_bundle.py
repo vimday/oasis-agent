@@ -125,21 +125,31 @@ WSTETH_TWO_HOP_FUNCTION_SELECTOR: Final[str] = (
     "0x" + keccak(WSTETH_TWO_HOP_FUNCTION_SIGNATURE.encode("ascii"))[:4].hex()
 )
 # Pure-integer Solidity bounds & canonical ABI signatures for `OasisInventoryBurnExecutor`
-# fixed-width packed entrypoints (`68 B` 0-minipool and `100 B` 1-minipool).
+# fixed-width packed entrypoints (`68 B` 0d, `100 B` 1d, and `132 B` 2d).
 INVENTORY_PACKED_MAX_UINT64: Final[int] = (1 << 64) - 1
 INVENTORY_PACKED_MAX_UINT96: Final[int] = (1 << 96) - 1
 INVENTORY_PACKED_0D_CALLDATA_BYTES: Final[int] = 68
 INVENTORY_PACKED_1D_CALLDATA_BYTES: Final[int] = 100
+INVENTORY_PACKED_2D_CALLDATA_BYTES: Final[int] = 132
+INVENTORY_BURN_PACKED2_CALLDATA_BYTES: Final[int] = INVENTORY_PACKED_2D_CALLDATA_BYTES
 INVENTORY_PACKED_0D_SIGNATURE: Final[str] = "executeInventoryBurnPacked(uint256,uint256)"
 INVENTORY_PACKED_1D_SIGNATURE: Final[str] = "executeInventoryBurnPacked1(uint256,uint256,address)"
+INVENTORY_PACKED_2D_SIGNATURE: Final[str] = (
+    "executeInventoryBurnPacked2(uint256,uint256,address,address)"
+)
+INVENTORY_BURN_PACKED2_SIGNATURE: Final[str] = INVENTORY_PACKED_2D_SIGNATURE
 INVENTORY_PACKED_0D_SELECTOR: Final[bytes] = keccak(INVENTORY_PACKED_0D_SIGNATURE.encode("ascii"))[
     :4
 ]
 INVENTORY_PACKED_1D_SELECTOR: Final[bytes] = keccak(INVENTORY_PACKED_1D_SIGNATURE.encode("ascii"))[
     :4
 ]
-# Pure-integer Solidity bounds & canonical ABI signature for `OasisAtomicRethBurnExecutor`
-# fixed-width 100B 0-minipool packed Ekubo exact-out entrypoint.
+INVENTORY_PACKED_2D_SELECTOR: Final[bytes] = keccak(INVENTORY_PACKED_2D_SIGNATURE.encode("ascii"))[
+    :4
+]
+INVENTORY_BURN_PACKED2_SELECTOR: Final[bytes] = INVENTORY_PACKED_2D_SELECTOR
+# Pure-integer Solidity bounds & canonical ABI signatures for `OasisAtomicRethBurnExecutor`
+# fixed-width packed Ekubo exact-out entrypoints (`100 B` 0d and `132 B` 1d).
 ATOMIC_EKUBO_PACKED_MAX_UINT64: Final[int] = (1 << 64) - 1
 ATOMIC_EKUBO_PACKED_MAX_UINT96: Final[int] = (1 << 96) - 1
 ATOMIC_EKUBO_PACKED_MAX_SKIP_AHEAD: Final[int] = 0x7FFF_FFFF
@@ -148,8 +158,18 @@ ATOMIC_EKUBO_PACKED_SIGNATURE: Final[str] = "executeAtomicBurnEkuboPacked(bytes3
 ATOMIC_EKUBO_PACKED_SELECTOR: Final[bytes] = keccak(ATOMIC_EKUBO_PACKED_SIGNATURE.encode("ascii"))[
     :4
 ]
-# Pure-integer Solidity bounds & canonical ABI signature for `OasisAtomicRethBurnExecutor`
-# fixed-width 164B 0-minipool hookless packed wstETH two-hop entrypoint.
+ATOMIC_EKUBO_PACKED_1D_CALLDATA_BYTES: Final[int] = 132
+ATOMIC_EKUBO_BURN_PACKED1_CALLDATA_BYTES: Final[int] = ATOMIC_EKUBO_PACKED_1D_CALLDATA_BYTES
+ATOMIC_EKUBO_PACKED_1D_SIGNATURE: Final[str] = (
+    "executeAtomicBurnEkuboPacked1(bytes32,address,uint256,uint256)"
+)
+ATOMIC_EKUBO_BURN_PACKED1_SIGNATURE: Final[str] = ATOMIC_EKUBO_PACKED_1D_SIGNATURE
+ATOMIC_EKUBO_PACKED_1D_SELECTOR: Final[bytes] = keccak(
+    ATOMIC_EKUBO_PACKED_1D_SIGNATURE.encode("ascii")
+)[:4]
+ATOMIC_EKUBO_BURN_PACKED1_SELECTOR: Final[bytes] = ATOMIC_EKUBO_PACKED_1D_SELECTOR
+# Pure-integer Solidity bounds & canonical ABI signatures for `OasisAtomicRethBurnExecutor`
+# fixed-width hookless packed wstETH two-hop entrypoints (`164 B` 0d and `196 B` 1d).
 ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT64: Final[int] = (1 << 64) - 1
 ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT96: Final[int] = (1 << 96) - 1
 ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_SKIP_AHEAD: Final[int] = 0x7FFF_FFFF
@@ -170,6 +190,18 @@ ATOMIC_WSTETH_TWO_HOP_PACKED_SIGNATURE: Final[str] = (
 ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR: Final[bytes] = keccak(
     ATOMIC_WSTETH_TWO_HOP_PACKED_SIGNATURE.encode("ascii")
 )[:4]
+ATOMIC_WSTETH_TWO_HOP_PACKED1_CALLDATA_BYTES: Final[int] = 196
+ATOMIC_WSTETH_TWO_HOP_PACKED_1D_CALLDATA_BYTES: Final[int] = (
+    ATOMIC_WSTETH_TWO_HOP_PACKED1_CALLDATA_BYTES
+)
+ATOMIC_WSTETH_TWO_HOP_PACKED1_SIGNATURE: Final[str] = (
+    "executeAtomicBurnWstethTwoHopPacked1(bytes32,address,uint256,uint256,uint256,uint256)"
+)
+ATOMIC_WSTETH_TWO_HOP_PACKED_1D_SIGNATURE: Final[str] = ATOMIC_WSTETH_TWO_HOP_PACKED1_SIGNATURE
+ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR: Final[bytes] = keccak(
+    ATOMIC_WSTETH_TWO_HOP_PACKED1_SIGNATURE.encode("ascii")
+)[:4]
+ATOMIC_WSTETH_TWO_HOP_PACKED_1D_SELECTOR: Final[bytes] = ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR
 # Optional simulation fields that only nested split/tri-split executors may report.
 _SPLIT_ONLY_SIM_FIELDS: Final[tuple[str, ...]] = (
     "ekubo_reth_swapped_wei",
@@ -836,6 +868,7 @@ class InventoryBurnPackedIntent:
     bribe_wei: int
     min_net_eth_after_bribe_wei: int
     minipool: str | None = None
+    minipools: tuple[str, ...] = ()
     max_bribe_wei: int = INVENTORY_PACKED_MAX_UINT64
     shadow_only: bool = True
     execution_eligible: bool = False
@@ -885,13 +918,42 @@ class InventoryBurnPackedIntent:
                 f"min_net_eth_after_bribe_wei exceeds uint96 max ({INVENTORY_PACKED_MAX_UINT96})"
             )
 
+        normalized_minipool: str | None = None
         if self.minipool is not None:
             normalized_minipool = _validate_address_strict(
                 self.minipool,
                 "minipool",
                 allow_zero=False,
             )
-            object.__setattr__(self, "minipool", normalized_minipool)
+
+        if type(self.minipools) is not tuple:
+            raise TypeError("minipools must be a tuple of addresses")
+        if len(self.minipools) > 2:
+            raise ValueError(
+                "packed inventory burn supports at most 2 minipools (0d/1d/2d); "
+                f"got {len(self.minipools)}"
+            )
+        normalized_minipools = tuple(
+            _validate_address_strict(mp, f"minipools[{idx}]", allow_zero=False)
+            for idx, mp in enumerate(self.minipools)
+        )
+        if len(normalized_minipools) == 2 and normalized_minipools[0] == normalized_minipools[1]:
+            raise ValueError(
+                f"minipools must not contain duplicate addresses: {normalized_minipools[0]}"
+            )
+
+        if normalized_minipool is not None:
+            if len(normalized_minipools) == 0:
+                normalized_minipools = (normalized_minipool,)
+            elif len(normalized_minipools) == 1 and normalized_minipools[0] == normalized_minipool:
+                pass
+            else:
+                raise ValueError("minipool and minipools cannot specify conflicting values")
+        elif len(normalized_minipools) == 1:
+            normalized_minipool = normalized_minipools[0]
+
+        object.__setattr__(self, "minipool", normalized_minipool)
+        object.__setattr__(self, "minipools", normalized_minipools)
 
         if _check_strict_bool(self.shadow_only, "shadow_only") is not True:
             raise ValueError("shadow_only must be True")
@@ -920,6 +982,7 @@ def _assert_inventory_burn_packed_intent_valid(intent: InventoryBurnPackedIntent
         bribe_wei=intent.bribe_wei,
         min_net_eth_after_bribe_wei=intent.min_net_eth_after_bribe_wei,
         minipool=intent.minipool,
+        minipools=intent.minipools,
         max_bribe_wei=intent.max_bribe_wei,
         shadow_only=intent.shadow_only,
         execution_eligible=intent.execution_eligible,
@@ -939,10 +1002,10 @@ def pack_inventory_burn_words(intent: InventoryBurnPackedIntent) -> tuple[int, i
 
 
 def encode_inventory_burn_packed_calldata(intent: InventoryBurnPackedIntent) -> bytes:
-    """Pure-integer ABI encoder for `executeInventoryBurnPacked` (68B) / `Packed1` (100B)."""
+    """Pure-integer ABI encoder for packed inventory burn (68B 0d / 100B 1d / 132B 2d)."""
     _assert_inventory_burn_packed_intent_valid(intent)
     word0, word1 = pack_inventory_burn_words(intent)
-    if intent.minipool is None:
+    if len(intent.minipools) == 0:
         encoded = INVENTORY_PACKED_0D_SELECTOR + abi_encode(["uint256", "uint256"], [word0, word1])
         if len(encoded) != INVENTORY_PACKED_0D_CALLDATA_BYTES:
             raise RuntimeError(
@@ -950,14 +1013,25 @@ def encode_inventory_burn_packed_calldata(intent: InventoryBurnPackedIntent) -> 
                 f"(expected {INVENTORY_PACKED_0D_CALLDATA_BYTES})"
             )
         return encoded
-    encoded = INVENTORY_PACKED_1D_SELECTOR + abi_encode(
-        ["uint256", "uint256", "address"],
-        [word0, word1, intent.minipool],
+    if len(intent.minipools) == 1:
+        encoded = INVENTORY_PACKED_1D_SELECTOR + abi_encode(
+            ["uint256", "uint256", "address"],
+            [word0, word1, intent.minipools[0]],
+        )
+        if len(encoded) != INVENTORY_PACKED_1D_CALLDATA_BYTES:
+            raise RuntimeError(
+                f"unexpected 1d packed calldata length: {len(encoded)} "
+                f"(expected {INVENTORY_PACKED_1D_CALLDATA_BYTES})"
+            )
+        return encoded
+    encoded = INVENTORY_BURN_PACKED2_SELECTOR + abi_encode(
+        ["uint256", "uint256", "address", "address"],
+        [word0, word1, intent.minipools[0], intent.minipools[1]],
     )
-    if len(encoded) != INVENTORY_PACKED_1D_CALLDATA_BYTES:
+    if len(encoded) != INVENTORY_BURN_PACKED2_CALLDATA_BYTES:
         raise RuntimeError(
-            f"unexpected 1d packed calldata length: {len(encoded)} "
-            f"(expected {INVENTORY_PACKED_1D_CALLDATA_BYTES})"
+            f"unexpected 2d packed calldata length: {len(encoded)} "
+            f"(expected {INVENTORY_BURN_PACKED2_CALLDATA_BYTES})"
         )
     return encoded
 
@@ -1042,10 +1116,11 @@ def build_inventory_packed_bundle_envelope(
 ) -> PbsBundleEnvelope:
     """Construct a fail-closed shadow `PbsBundleEnvelope` for packed `inventory` execution.
 
-    Enforces `InventoryBurnPackedIntent` bounds and packed calldata integrity (68B 0d / 100B 1d),
-    rejects forbidden submission RPC methods (`eth_sendBundle` / `mev_sendBundle`), validates
-    optional `PbsBundlePolicy` caps, and locks `shadow_only=True`, `execution_eligible=False`,
-    `release_permitted=False`, and `counts_toward_direct_5bps_gate=False`.
+    Enforces `InventoryBurnPackedIntent` bounds and packed calldata integrity (68B 0d / 100B 1d /
+    132B 2d), rejects forbidden submission RPC methods (`eth_sendBundle` / `mev_sendBundle`),
+    validates optional `PbsBundlePolicy` caps, and locks `shadow_only=True`,
+    `execution_eligible=False`, `release_permitted=False`, and
+    `counts_toward_direct_5bps_gate=False`.
     """
     _assert_inventory_burn_packed_intent_valid(intent)
     _validate_packed_bundle_envelope_controls(
@@ -1058,7 +1133,7 @@ def build_inventory_packed_bundle_envelope(
         counts_toward_direct_5bps_gate=counts_toward_direct_5bps_gate,
     )
 
-    # Verify packed calldata builds cleanly (68B 0d or 100B 1d) before constructing the envelope.
+    # Verify packed calldata builds cleanly (68B 0d / 100B 1d / 132B 2d) before building envelope.
     encode_inventory_burn_packed_calldata(intent)
 
     resolved_targets = (
@@ -1089,10 +1164,12 @@ def build_inventory_packed_bundle_envelope(
 
 @dataclass(frozen=True, slots=True)
 class AtomicEkuboBurnPackedIntent:
-    """Validated pure-integer intent for `OasisAtomicRethBurnExecutor.executeAtomicBurnEkuboPacked`.
+    """Validated pure-integer intent for `OasisAtomicRethBurnExecutor` packed Ekubo entrypoints.
 
-    Matches the exact Solidity fixed-width 100B 0-minipool packed bit layout:
+    Matches the exact Solidity fixed-width packed bit layout (`100 B` 0d / `132 B` 1d):
     - `pool_config`: 32-byte non-zero Ekubo PoolConfig with zero upper-20B extension address
+    - `minipools`: `()` for 0d `executeAtomicBurnEkuboPacked` (100 B) or `(minipool,)` for 1d
+      `executeAtomicBurnEkuboPacked1` (132 B, non-zero 20-byte address)
     - `word0`: `[0..95]` `abs_swap_amount_wei` (`uint96`, `> 0`),
       `[96..191]` `sqrt_ratio_limit` (`uint96`, `> 0`), `[192..255]` `bribe_wei` (`uint64`)
     - `word1`: `[0..95]` `min_reth_out_wei` (`uint96`, `> 0`),
@@ -1183,10 +1260,16 @@ class AtomicEkuboBurnPackedIntent:
 
         if type(self.minipools) is not tuple:
             raise TypeError("minipools must be a tuple of addresses")
-        if len(self.minipools) != 0:
+        if len(self.minipools) > 1:
             raise ValueError(
-                f"packed atomic Ekubo burn supports 0 minipools only; got {len(self.minipools)}"
+                "packed atomic Ekubo burn supports at most 1 minipool (0d or 1d); "
+                f"got {len(self.minipools)}"
             )
+        normalized_minipools = tuple(
+            _validate_address_strict(mp, f"minipools[{idx}]", allow_zero=False)
+            for idx, mp in enumerate(self.minipools)
+        )
+        object.__setattr__(self, "minipools", normalized_minipools)
 
         if _check_strict_bool(self.shadow_only, "shadow_only") is not True:
             raise ValueError("shadow_only must be True")
@@ -1244,18 +1327,29 @@ def pack_atomic_ekubo_burn_words(intent: AtomicEkuboBurnPackedIntent) -> tuple[i
 
 
 def encode_atomic_ekubo_burn_packed_calldata(intent: AtomicEkuboBurnPackedIntent) -> bytes:
-    """Pure-integer ABI encoder for `executeAtomicBurnEkuboPacked` (exact 100B, 0 minipools)."""
+    """Pure-integer ABI encoder for packed atomic Ekubo burn (100B 0d / 132B 1d)."""
     _assert_atomic_ekubo_burn_packed_intent_valid(intent)
     word0, word1 = pack_atomic_ekubo_burn_words(intent)
     pool_cfg_bytes = bytes.fromhex(intent.pool_config[2:])
-    encoded = ATOMIC_EKUBO_PACKED_SELECTOR + abi_encode(
-        ["bytes32", "uint256", "uint256"],
-        [pool_cfg_bytes, word0, word1],
+    if len(intent.minipools) == 0:
+        encoded = ATOMIC_EKUBO_PACKED_SELECTOR + abi_encode(
+            ["bytes32", "uint256", "uint256"],
+            [pool_cfg_bytes, word0, word1],
+        )
+        if len(encoded) != ATOMIC_EKUBO_PACKED_CALLDATA_BYTES:
+            raise RuntimeError(
+                f"unexpected 0d atomic Ekubo packed calldata length: {len(encoded)} "
+                f"(expected {ATOMIC_EKUBO_PACKED_CALLDATA_BYTES})"
+            )
+        return encoded
+    encoded = ATOMIC_EKUBO_BURN_PACKED1_SELECTOR + abi_encode(
+        ["bytes32", "address", "uint256", "uint256"],
+        [pool_cfg_bytes, intent.minipools[0], word0, word1],
     )
-    if len(encoded) != ATOMIC_EKUBO_PACKED_CALLDATA_BYTES:
+    if len(encoded) != ATOMIC_EKUBO_BURN_PACKED1_CALLDATA_BYTES:
         raise RuntimeError(
-            f"unexpected atomic Ekubo packed calldata length: {len(encoded)} "
-            f"(expected {ATOMIC_EKUBO_PACKED_CALLDATA_BYTES})"
+            f"unexpected 1d atomic Ekubo packed calldata length: {len(encoded)} "
+            f"(expected {ATOMIC_EKUBO_BURN_PACKED1_CALLDATA_BYTES})"
         )
     return encoded
 
@@ -1283,10 +1377,11 @@ def build_atomic_ekubo_packed_bundle_envelope(
 ) -> PbsBundleEnvelope:
     """Construct a fail-closed shadow `PbsBundleEnvelope` for packed `atomic_ekubo` execution.
 
-    Enforces `AtomicEkuboBurnPackedIntent` bounds and exact 100B calldata integrity,
-    rejects forbidden submission RPC methods (`eth_sendBundle` / `mev_sendBundle`), validates
-    optional `PbsBundlePolicy` caps, and locks `shadow_only=True`, `execution_eligible=False`,
-    `release_permitted=False`, and `counts_toward_direct_5bps_gate=False`.
+    Enforces `AtomicEkuboBurnPackedIntent` bounds and exact 100B (0d) / 132B (1d) calldata
+    integrity, rejects forbidden submission RPC methods (`eth_sendBundle` / `mev_sendBundle`),
+    validates optional `PbsBundlePolicy` caps, and locks `shadow_only=True`,
+    `execution_eligible=False`, `release_permitted=False`, and
+    `counts_toward_direct_5bps_gate=False`.
     """
     _assert_atomic_ekubo_burn_packed_intent_valid(intent)
     _validate_packed_bundle_envelope_controls(
@@ -1299,7 +1394,7 @@ def build_atomic_ekubo_packed_bundle_envelope(
         counts_toward_direct_5bps_gate=counts_toward_direct_5bps_gate,
     )
 
-    # Verify exact 100B packed calldata builds cleanly before constructing the envelope.
+    # Verify exact 100B (0d) or 132B (1d) packed calldata builds cleanly before building envelope.
     encode_atomic_ekubo_burn_packed_calldata(intent)
 
     resolved_targets = (
@@ -1330,10 +1425,12 @@ def build_atomic_ekubo_packed_bundle_envelope(
 
 @dataclass(frozen=True, slots=True)
 class AtomicWstethTwoHopBurnPackedIntent:
-    """Validated pure-integer intent for `executeAtomicBurnWstethTwoHopPacked` (164B).
+    """Validated pure-integer intent for packed wstETH two-hop burn (164B 0d / 196B 1d).
 
-    Matches the exact Solidity fixed-width 164B 0-minipool hookless packed bit layout:
+    Matches the exact Solidity fixed-width hookless packed bit layout (`164 B` 0d / `196 B` 1d):
     - `ekubo_pool_config`: 32-byte non-zero Ekubo PoolConfig with zero upper-20B extension
+    - `minipools`: `()` for 0d `executeAtomicBurnWstethTwoHopPacked` (164 B) or `(minipool,)` for
+      1d `executeAtomicBurnWstethTwoHopPacked1` (196 B, non-zero 20-byte address)
     - `word0`: `[0..159]` `intermediate_token` (`address`, non-zero `< reth_address`),
       `[160..183]` `univ4_fee` (`uint24`, `0..1_000_000`),
       `[184..207]` `univ4_tick_spacing` (`int24`, `1..32_767`),
@@ -1493,10 +1590,16 @@ class AtomicWstethTwoHopBurnPackedIntent:
 
         if type(self.minipools) is not tuple:
             raise TypeError("minipools must be a tuple of addresses")
-        if len(self.minipools) != 0:
+        if len(self.minipools) > 1:
             raise ValueError(
-                f"packed atomic two-hop burn supports 0 minipools only; got {len(self.minipools)}"
+                "packed atomic two-hop burn supports at most 1 minipool (0d or 1d); "
+                f"got {len(self.minipools)}"
             )
+        normalized_minipools = tuple(
+            _validate_address_strict(mp, f"minipools[{idx}]", allow_zero=False)
+            for idx, mp in enumerate(self.minipools)
+        )
+        object.__setattr__(self, "minipools", normalized_minipools)
 
         if _check_strict_bool(self.shadow_only, "shadow_only") is not True:
             raise ValueError("shadow_only must be True")
@@ -1576,18 +1679,29 @@ def pack_atomic_wsteth_two_hop_words(
 def encode_atomic_wsteth_two_hop_packed_calldata(
     intent: AtomicWstethTwoHopBurnPackedIntent,
 ) -> bytes:
-    """Pure-integer ABI encoder for `executeAtomicBurnWstethTwoHopPacked` (exact 164B)."""
+    """Pure-integer ABI encoder for packed wstETH two-hop burn (164B 0d / 196B 1d)."""
     _assert_atomic_wsteth_two_hop_burn_packed_intent_valid(intent)
     word0, word1, word2, word3 = pack_atomic_wsteth_two_hop_words(intent)
     pool_cfg_bytes = bytes.fromhex(intent.ekubo_pool_config[2:])
-    encoded = ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR + abi_encode(
-        ["bytes32", "uint256", "uint256", "uint256", "uint256"],
-        [pool_cfg_bytes, word0, word1, word2, word3],
+    if len(intent.minipools) == 0:
+        encoded = ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR + abi_encode(
+            ["bytes32", "uint256", "uint256", "uint256", "uint256"],
+            [pool_cfg_bytes, word0, word1, word2, word3],
+        )
+        if len(encoded) != ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES:
+            raise RuntimeError(
+                f"unexpected 0d atomic wstETH two-hop packed calldata length: {len(encoded)} "
+                f"(expected {ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES})"
+            )
+        return encoded
+    encoded = ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR + abi_encode(
+        ["bytes32", "address", "uint256", "uint256", "uint256", "uint256"],
+        [pool_cfg_bytes, intent.minipools[0], word0, word1, word2, word3],
     )
-    if len(encoded) != ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES:
+    if len(encoded) != ATOMIC_WSTETH_TWO_HOP_PACKED1_CALLDATA_BYTES:
         raise RuntimeError(
-            f"unexpected atomic wstETH two-hop packed calldata length: {len(encoded)} "
-            f"(expected {ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES})"
+            f"unexpected 1d atomic wstETH two-hop packed calldata length: {len(encoded)} "
+            f"(expected {ATOMIC_WSTETH_TWO_HOP_PACKED1_CALLDATA_BYTES})"
         )
     return encoded
 
@@ -1615,10 +1729,11 @@ def build_atomic_wsteth_two_hop_packed_bundle_envelope(
 ) -> PbsBundleEnvelope:
     """Construct a fail-closed shadow `PbsBundleEnvelope` for packed `atomic_wsteth_two_hop`.
 
-    Enforces `AtomicWstethTwoHopBurnPackedIntent` bounds and exact 164B calldata integrity,
-    rejects forbidden submission RPC methods (`eth_sendBundle` / `mev_sendBundle`), validates
-    optional `PbsBundlePolicy` caps, and locks `shadow_only=True`, `execution_eligible=False`,
-    `release_permitted=False`, and `counts_toward_direct_5bps_gate=False`.
+    Enforces `AtomicWstethTwoHopBurnPackedIntent` bounds and exact 164B (0d) / 196B (1d) calldata
+    integrity, rejects forbidden submission RPC methods (`eth_sendBundle` / `mev_sendBundle`),
+    validates optional `PbsBundlePolicy` caps, and locks `shadow_only=True`,
+    `execution_eligible=False`, `release_permitted=False`, and
+    `counts_toward_direct_5bps_gate=False`.
     """
     _assert_atomic_wsteth_two_hop_burn_packed_intent_valid(intent)
     _validate_packed_bundle_envelope_controls(
@@ -1631,7 +1746,7 @@ def build_atomic_wsteth_two_hop_packed_bundle_envelope(
         counts_toward_direct_5bps_gate=counts_toward_direct_5bps_gate,
     )
 
-    # Verify exact 164B packed calldata builds cleanly before constructing the envelope.
+    # Verify exact 164B (0d) or 196B (1d) packed calldata builds cleanly before building envelope.
     encode_atomic_wsteth_two_hop_packed_calldata(intent)
 
     resolved_targets = (
@@ -2890,6 +3005,12 @@ __all__ = [
     "ALLOWED_EXECUTOR_MODES",
     "ALLOWED_PROBE_METHODS",
     "ALLOWED_SIMULATION_METHODS",
+    "ATOMIC_EKUBO_BURN_PACKED1_CALLDATA_BYTES",
+    "ATOMIC_EKUBO_BURN_PACKED1_SELECTOR",
+    "ATOMIC_EKUBO_BURN_PACKED1_SIGNATURE",
+    "ATOMIC_EKUBO_PACKED_1D_CALLDATA_BYTES",
+    "ATOMIC_EKUBO_PACKED_1D_SELECTOR",
+    "ATOMIC_EKUBO_PACKED_1D_SIGNATURE",
     "ATOMIC_EKUBO_PACKED_CALLDATA_BYTES",
     "ATOMIC_EKUBO_PACKED_MAX_SKIP_AHEAD",
     "ATOMIC_EKUBO_PACKED_MAX_UINT64",
@@ -2897,6 +3018,12 @@ __all__ = [
     "ATOMIC_EKUBO_PACKED_SELECTOR",
     "ATOMIC_EKUBO_PACKED_SIGNATURE",
     "ATOMIC_EXECUTOR_MODES",
+    "ATOMIC_WSTETH_TWO_HOP_PACKED1_CALLDATA_BYTES",
+    "ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR",
+    "ATOMIC_WSTETH_TWO_HOP_PACKED1_SIGNATURE",
+    "ATOMIC_WSTETH_TWO_HOP_PACKED_1D_CALLDATA_BYTES",
+    "ATOMIC_WSTETH_TWO_HOP_PACKED_1D_SELECTOR",
+    "ATOMIC_WSTETH_TWO_HOP_PACKED_1D_SIGNATURE",
     "ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES",
     "ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_SKIP_AHEAD",
     "ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT64",
@@ -2920,12 +3047,18 @@ __all__ = [
     "DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING",
     "ETHEREUM_MAINNET_CHAIN_ID",
     "FORBIDDEN_SUBMISSION_METHODS",
+    "INVENTORY_BURN_PACKED2_CALLDATA_BYTES",
+    "INVENTORY_BURN_PACKED2_SELECTOR",
+    "INVENTORY_BURN_PACKED2_SIGNATURE",
     "INVENTORY_PACKED_0D_CALLDATA_BYTES",
     "INVENTORY_PACKED_0D_SELECTOR",
     "INVENTORY_PACKED_0D_SIGNATURE",
     "INVENTORY_PACKED_1D_CALLDATA_BYTES",
     "INVENTORY_PACKED_1D_SELECTOR",
     "INVENTORY_PACKED_1D_SIGNATURE",
+    "INVENTORY_PACKED_2D_CALLDATA_BYTES",
+    "INVENTORY_PACKED_2D_SELECTOR",
+    "INVENTORY_PACKED_2D_SIGNATURE",
     "INVENTORY_PACKED_MAX_UINT64",
     "INVENTORY_PACKED_MAX_UINT96",
     "PPM_SCALE",
