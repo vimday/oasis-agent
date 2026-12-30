@@ -22,6 +22,7 @@ from oasis_agent.fastpath.bridge import (
     FastpathUnavailableError,
     _decode_reth_joint_block_compact,
     _decode_reth_joint_block_result,
+    _decode_reth_joint_block_size_sweep,
     _decode_reth_joint_block_verdict,
     _sanitize_reth_joint_block_value,
 )
@@ -2075,4 +2076,702 @@ def test_reth_joint_block_verdict_release_latency(bridge: FastpathBridge) -> Non
     )
     assert verdict_wire_bytes <= 4096, (
         f"expected slim-verdict wire <= 4096 bytes, got {verdict_wire_bytes}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 9. Single-FFI Multi-Size Optimal Burn-Size & Route Sweep Kernel
+#    (oasis_evaluate_reth_joint_block_size_sweep_json)
+# ---------------------------------------------------------------------------
+
+SWEEP_7_SIZES_WEI: tuple[int, ...] = (
+    10_000_000_000_000_000,  # 0.01 rETH (<= inventory)
+    50_000_000_000_000_000,  # 0.05 rETH (<= inventory)
+    100_000_000_000_000_000,  # 0.10 rETH (== inventory)
+    137_421_900_000_000_000,  # custom EIP-4895 predicted burn size (> inventory)
+    250_000_000_000_000_000,  # 0.25 rETH (> inventory)
+    500_000_000_000_000_000,  # 0.50 rETH (> inventory)
+    1_000_000_000_000_000_000,  # 1.00 rETH (> inventory)
+)
+
+
+def _call_raw_size_sweep_c_abi(
+    bridge: FastpathBridge, raw_bytes: bytes | None, length: int | None = None
+) -> dict[str, Any]:
+    raw_fn = bridge._eval_reth_joint_block_size_sweep_fn
+    assert raw_fn is not None
+    req_len = 0 if raw_bytes is None else (len(raw_bytes) if length is None else length)
+    ptr = raw_fn(raw_bytes, req_len)
+    assert ptr
+    try:
+        out_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+    finally:
+        bridge._free_fn(ptr)
+    assert out_bytes is not None
+    parsed: Any = json.loads(out_bytes.decode("utf-8"))
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+def _build_size_sweep_request(
+    *,
+    direct_pools: Sequence[Mapping[str, Any]],
+    wsteth_ekubo: Mapping[str, Any],
+    wsteth_v4: Sequence[Mapping[str, Any]],
+    sweep_sizes_reth_wei: Sequence[int] = SWEEP_7_SIZES_WEI,
+    exchange_rate_wad: int = RATE_WAD,
+    base_fee_wei: int = OBS_BASE_FEE_WEI,
+    inventory_reth_wei: int = 0,
+    inventory_refill_cost_bps: int = 5,
+    min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    max_bribe_share_bps: int = DEFAULT_MAX_BRIBE_SHARE_BPS,
+    pool_lifecycle_adjustments: Mapping[str, Mapping[str, Any]] | None = None,
+    collateral_epoch_id: str = f"block:{BLK_NUMBER}:sweep",
+    include_wsteth_sizes: bool = False,
+) -> dict[str, Any]:
+    wsteth_payload: dict[str, Any] = {
+        "ekubo_pool": shadow._rust_ekubo_pool_input(wsteth_ekubo),
+        "v4_pools": [shadow._rust_univ4_pool_input(p) for p in wsteth_v4],
+        "max_ticks": 4,
+        "exchange_rate_wad": exchange_rate_wad,
+        "gas_used": DEFAULT_WSTETH_TWO_HOP_GAS,
+        "base_fee_wei": base_fee_wei,
+        "atomic_gas_used": DEFAULT_WSTETH_TWO_HOP_GAS,
+        "competitor_gas_used": DEFAULT_COMPETITOR_WSTETH_MEDIAN_GAS,
+    }
+    if include_wsteth_sizes:
+        wsteth_payload["reth_out_sizes_wei"] = list(sweep_sizes_reth_wei)
+    req: dict[str, Any] = {
+        "block_number": BLK_NUMBER,
+        "block_hash": BLK_HASH,
+        "collateral_epoch_id": collateral_epoch_id,
+        "sweep_sizes_reth_wei": list(sweep_sizes_reth_wei),
+        "exchange_rate_wad": exchange_rate_wad,
+        "base_fee_wei": base_fee_wei,
+        "inventory_reth_wei": inventory_reth_wei,
+        "inventory_refill_cost_bps": inventory_refill_cost_bps,
+        "min_net_profit_wei": min_net_profit_wei,
+        "max_bribe_share_bps": max_bribe_share_bps,
+        "direct_pools": [shadow._rust_cl_depth_pool_input(p) for p in direct_pools],
+        "wsteth_two_hop": wsteth_payload,
+    }
+    if pool_lifecycle_adjustments is not None:
+        req["pool_lifecycle_adjustments"] = {
+            k: dict(v) for k, v in pool_lifecycle_adjustments.items()
+        }
+    return req
+
+
+def _assert_size_sweep_verdict_and_python_parity(
+    bridge: FastpathBridge,
+    sweep: Mapping[str, Any],
+    *,
+    direct_pools: Sequence[Mapping[str, Any]],
+    wsteth_ekubo: Mapping[str, Any],
+    wsteth_v4: Sequence[Mapping[str, Any]],
+    sweep_sizes_reth_wei: Sequence[int],
+    exchange_rate_wad: int = RATE_WAD,
+    base_fee_wei: int = OBS_BASE_FEE_WEI,
+    inventory_reth_wei: int = 0,
+    inventory_refill_cost_bps: int = 5,
+    min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    max_bribe_share_bps: int = DEFAULT_MAX_BRIBE_SHARE_BPS,
+    pool_lifecycle_adjustments: Mapping[str, Mapping[str, Any]] | None = None,
+    collateral_epoch_id: str = f"block:{BLK_NUMBER}:sweep",
+) -> None:
+    """Assert 0-wei + exact decision_sha256 bit-for-bit parity of EVERY entry in the multi-size
+    sweep against BOTH single-size Rust `evaluate_reth_joint_block_verdict` AND full Python
+    `_run_python_reference_pipeline`, plus exact global argmax parity."""
+    _assert_no_floats(sweep)
+    _assert_locked_flags(sweep)
+    sorted_sizes = sorted(sweep_sizes_reth_wei)
+    assert sweep["schema"] == "oasis.rust-reth-joint-block-size-sweep.v1"
+    assert sweep["chain_id"] == 1
+    assert sweep["block_number"] == BLK_NUMBER
+    assert sweep["base_fee_wei"] == base_fee_wei
+    assert sweep["sizes_evaluated"] == len(sorted_sizes)
+    results = sweep["results"]
+    assert len(results) == len(sorted_sizes)
+
+    eligible_entries: list[Mapping[str, Any]] = []
+    for entry, size_q in zip(results, sorted_sizes, strict=True):
+        assert entry["size_reth_wei"] == size_q
+
+        single_req = _build_joint_request(
+            direct_pools=direct_pools,
+            wsteth_ekubo=wsteth_ekubo,
+            wsteth_v4=wsteth_v4,
+            sizes_wei=(size_q,),
+            probe_size_reth_wei=size_q,
+            exchange_rate_wad=exchange_rate_wad,
+            base_fee_wei=base_fee_wei,
+            inventory_reth_wei=inventory_reth_wei,
+            inventory_refill_cost_bps=inventory_refill_cost_bps,
+            min_net_profit_wei=min_net_profit_wei,
+            max_bribe_share_bps=max_bribe_share_bps,
+            stress_base_fees_wei=(),
+            include_crossovers=False,
+            pool_lifecycle_adjustments=pool_lifecycle_adjustments,
+            collateral_epoch_id=collateral_epoch_id,
+        )
+        verdict = bridge.evaluate_reth_joint_block_verdict(single_req)
+        py_sizes = tuple(sorted_sizes) if len(sorted_sizes) >= 2 else (size_q, size_q + 1)
+        py_ref = _run_python_reference_pipeline(
+            direct_pools=direct_pools,
+            wsteth_ekubo=wsteth_ekubo,
+            wsteth_v4=wsteth_v4,
+            sizes_wei=py_sizes,
+            probe_size_reth_wei=size_q,
+            exchange_rate_wad=exchange_rate_wad,
+            base_fee_wei=base_fee_wei,
+            inventory_reth_wei=inventory_reth_wei,
+            inventory_refill_cost_bps=inventory_refill_cost_bps,
+            min_net_profit_wei=min_net_profit_wei,
+            max_bribe_share_bps=max_bribe_share_bps,
+            stress_base_fees_wei=(),
+            include_crossovers=False,
+            pool_lifecycle_adjustments=pool_lifecycle_adjustments,
+            collateral_epoch_id=collateral_epoch_id,
+        )
+
+        py_dec = py_ref["decision"]
+        assert entry["decision_sha256"] == verdict["decision_sha256"] == py_dec.decision_sha256
+        assert entry["has_winner"] == verdict["has_winner"] == py_dec.has_eligible_route
+
+        wq = verdict["winning_quote"]
+        quoted_direct = [
+            dq
+            for dq in py_ref["direct_quotes"]
+            if dq["status"] == "quoted" and dq["eth_in_wei"] is not None
+        ]
+        py_best_direct = (
+            None if not quoted_direct else min(dq["eth_in_wei"] for dq in quoted_direct)
+        )
+        py_lvl = next(
+            lvl for lvl in py_ref["wsteth_ladder"]["levels"] if int(lvl["reth_out_wei"]) == size_q
+        )
+        py_two_hop = None if py_lvl["best_eth_in_wei"] is None else int(py_lvl["best_eth_in_wei"])
+        assert entry["direct_best_eth_in_wei"] == wq["direct_best_eth_in_wei"] == py_best_direct
+        assert entry["two_hop_eth_in_wei"] == wq["two_hop_probe_eth_in_wei"] == py_two_hop
+        assert entry["eth_redeemed_wei"] == wq["eth_redeemed_wei"] == py_dec.eth_redeemed_wei
+
+        if not entry["has_winner"]:
+            assert verdict["winner"] is None and py_dec.selected is None
+            assert entry["winner_route_family"] is None
+            assert entry["winner_route_id"] is None
+            assert entry["winner_venue"] is None
+            assert entry["winner_expected_net_profit_wei"] is None
+            assert entry["winner_max_bid_capacity_wei"] is None
+            assert entry["winner_policy_max_bribe_wei"] is None
+            assert entry["winner_estimated_gas"] is None
+        else:
+            vw = verdict["winner"]
+            py_sel = py_dec.selected
+            assert vw is not None and py_sel is not None
+            py_sel_d = py_sel.to_dict()
+            assert entry["winner_route_family"] == vw["route_family"] == py_sel_d["route_family"]
+            assert entry["winner_route_id"] == vw["route_id"] == py_sel_d["route_id"]
+            assert entry["winner_venue"] == vw["venue"] == py_sel_d["venue"]
+            assert (
+                entry["winner_expected_net_profit_wei"]
+                == vw["expected_net_profit_wei"]
+                == py_sel_d["ev_floor_wei"]
+            )
+            assert (
+                entry["winner_max_bid_capacity_wei"]
+                == vw["max_bid_capacity_wei"]
+                == py_sel_d["max_bid_capacity_wei"]
+            )
+            assert (
+                entry["winner_policy_max_bribe_wei"]
+                == vw["policy_max_bribe_wei"]
+                == py_sel_d["policy_max_bribe_wei"]
+            )
+            assert entry["winner_estimated_gas"] == vw["estimated_gas"] == py_sel.candidate.gas_used
+            eligible_entries.append(entry)
+
+    assert sweep["eligible_sizes_count"] == len(eligible_entries)
+    assert sweep["has_optimal"] is (len(eligible_entries) > 0)
+    if not eligible_entries:
+        assert sweep["best_size_reth_wei"] is None
+        assert sweep["best_decision_sha256"] is None
+        assert sweep["best_route_family"] is None
+        assert sweep["best_route_id"] is None
+        assert sweep["best_expected_net_profit_wei"] is None
+        assert sweep["best_policy_max_bribe_wei"] is None
+    else:
+        best = min(
+            eligible_entries,
+            key=lambda e: (
+                -int(e["winner_expected_net_profit_wei"]),
+                -int(e["winner_max_bid_capacity_wei"]),
+                int(e["size_reth_wei"]),
+                str(e["winner_route_id"]),
+            ),
+        )
+        assert sweep["best_size_reth_wei"] == best["size_reth_wei"]
+        assert sweep["best_decision_sha256"] == best["decision_sha256"]
+        assert sweep["best_route_family"] == best["winner_route_family"]
+        assert sweep["best_route_id"] == best["winner_route_id"]
+        assert sweep["best_expected_net_profit_wei"] == best["winner_expected_net_profit_wei"]
+        assert sweep["best_policy_max_bribe_wei"] == best["winner_policy_max_bribe_wei"]
+
+
+def test_joint_block_size_sweep_7size_parity_route_switching_and_lifecycle(
+    bridge: FastpathBridge,
+) -> None:
+    """7-size single-FFI sweep (including custom EIP-4895 predicted burn size and sizes
+    straddling inventory) matches single-size Rust verdict AND full Python pipeline bit-for-bit,
+    with route-family transitions across light_inventory / direct_single / wsteth_two_hop,
+    optional pool_lifecycle_adjustments, permutation invariance, >u64 bigints, and zero-optimal."""
+    assert bridge._eval_reth_joint_block_size_sweep_fn is not None
+    direct_pools = _build_direct_pools()
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+
+    # Case 1: 7-size grid with 0.10 rETH inventory at elevated base fee (8.0 Gwei) so winners
+    # naturally switch across ALL THREE families + ineligible dust on ONE block:
+    # 0.01/0.05 rETH -> ineligible (gas > spread), 0.10 rETH -> light_inventory,
+    # 0.1374219 rETH (custom EIP-4895 predicted burn) -> direct_single,
+    # 0.25/0.50/1.00 rETH -> wsteth_two_hop!
+    inv_cap = 100_000_000_000_000_000  # 0.10 rETH
+    switching_base_fee = 8_000_000_000  # 8.0 Gwei
+    req_switch = _build_size_sweep_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=SWEEP_7_SIZES_WEI,
+        base_fee_wei=switching_base_fee,
+        inventory_reth_wei=inv_cap,
+        inventory_refill_cost_bps=5,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:sweep-switch",
+    )
+    sweep_switch = bridge.evaluate_reth_joint_block_size_sweep(req_switch)
+    _assert_size_sweep_verdict_and_python_parity(
+        bridge,
+        sweep_switch,
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=SWEEP_7_SIZES_WEI,
+        base_fee_wei=switching_base_fee,
+        inventory_reth_wei=inv_cap,
+        inventory_refill_cost_bps=5,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:sweep-switch",
+    )
+    winning_families = {
+        e["winner_route_family"] for e in sweep_switch["results"] if e["has_winner"]
+    }
+    assert winning_families == {"light_inventory", "direct_single", "wsteth_two_hop"}, (
+        f"expected all 3 route families across the 7-size curve, got {winning_families}"
+    )
+    assert any(not e["has_winner"] for e in sweep_switch["results"])
+    # Verify custom EIP-4895 predicted burn size was evaluated exactly and won via direct_single.
+    eip4895_entry = next(
+        e for e in sweep_switch["results"] if e["size_reth_wei"] == 137_421_900_000_000_000
+    )
+    assert eip4895_entry["winner_route_family"] == "direct_single"
+
+    # Verify unsorted input permutation + explicit wsteth_two_hop.reth_out_sizes_wei produce
+    # byte-identical canonical results.
+    permuted_sizes = tuple(reversed(SWEEP_7_SIZES_WEI))
+    req_perm = _build_size_sweep_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=permuted_sizes,
+        base_fee_wei=switching_base_fee,
+        inventory_reth_wei=inv_cap,
+        inventory_refill_cost_bps=5,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:sweep-switch",
+        include_wsteth_sizes=True,
+    )
+    assert bridge.evaluate_reth_joint_block_size_sweep(req_perm) == sweep_switch
+
+    # Case 2: Observed low base fee + pool_lifecycle_adjustments causing direct_single to win at
+    # sizes above inventory while light_inventory/direct compete across the 7-size grid.
+    adjustments: dict[str, dict[str, Any]] = {
+        EKUBO_ETH_RETH_POOL_ID: {
+            "win_prob_bps": 9_200,
+            "revert_prob_bps": 200,
+            "revert_gas_used": 95_000,
+            "opportunity_cost_wei": 12_345,
+        },
+        UNIV4_C1ACF514_POOL_ID: {"win_prob_bps": 4_500, "revert_prob_bps": 1_375},
+        UNIV4_E8CD99D0_POOL_ID: {"win_prob_bps": 5_000, "revert_prob_bps": 1_250},
+        q2.UNIV4_WSTETH_RETH_PRIMARY_POOL_ID: {"win_prob_bps": 2_500, "revert_prob_bps": 1_875},
+        q2.UNIV4_WSTETH_RETH_SECONDARY_POOL_ID: {"win_prob_bps": 2_000, "revert_prob_bps": 2_000},
+        "light_inventory": {"win_prob_bps": 9_500, "revert_prob_bps": 100},
+    }
+    req_cal = _build_size_sweep_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=SWEEP_7_SIZES_WEI,
+        base_fee_wei=OBS_BASE_FEE_WEI,
+        inventory_reth_wei=inv_cap,
+        inventory_refill_cost_bps=5,
+        pool_lifecycle_adjustments=adjustments,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:sweep-cal",
+    )
+    sweep_cal = bridge.evaluate_reth_joint_block_size_sweep(req_cal)
+    _assert_size_sweep_verdict_and_python_parity(
+        bridge,
+        sweep_cal,
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=SWEEP_7_SIZES_WEI,
+        base_fee_wei=OBS_BASE_FEE_WEI,
+        inventory_reth_wei=inv_cap,
+        inventory_refill_cost_bps=5,
+        pool_lifecycle_adjustments=adjustments,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:sweep-cal",
+    )
+    cal_families = {e["winner_route_family"] for e in sweep_cal["results"] if e["has_winner"]}
+    assert {"light_inventory", "direct_single"}.issubset(cal_families), (
+        "expected both light_inventory and direct_single under lifecycle calibration, "
+        f"got {cal_families}"
+    )
+
+    # Case 3: >u64 bigint sizes (25 rETH > 2^64-1) preserve exact Python ints with zero floats.
+    big_sizes = (PROBE_RETH_WEI, 25 * 10**18)
+    req_big = _build_size_sweep_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=big_sizes,
+        inventory_reth_wei=25 * 10**18,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:sweep-big",
+    )
+    sweep_big = bridge.evaluate_reth_joint_block_size_sweep(req_big)
+    _assert_size_sweep_verdict_and_python_parity(
+        bridge,
+        sweep_big,
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=big_sizes,
+        inventory_reth_wei=25 * 10**18,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:sweep-big",
+    )
+    assert sweep_big["results"][1]["eth_redeemed_wei"] > (1 << 64)
+
+    # Case 4: Zero-optimal block (all pools unusable) -> eligible_sizes_count=0, has_optimal=False.
+    direct_unusable = [
+        {**p, "usable": False, "liquidity": 0, "status": "pool_unusable"} for p in direct_pools
+    ]
+    unusable_ekubo = {**wsteth_ekubo, "usable": False, "liquidity": 0, "status": "pool_unusable"}
+    unusable_v4 = [
+        {**p, "usable": False, "liquidity": 0, "status": "pool_unusable"} for p in wsteth_v4
+    ]
+    req_none = _build_size_sweep_request(
+        direct_pools=direct_unusable,
+        wsteth_ekubo=unusable_ekubo,
+        wsteth_v4=unusable_v4,
+        sweep_sizes_reth_wei=(PROBE_RETH_WEI, 2 * PROBE_RETH_WEI),
+        collateral_epoch_id=f"block:{BLK_NUMBER}:sweep-none",
+    )
+    sweep_none = bridge.evaluate_reth_joint_block_size_sweep(req_none)
+    _assert_size_sweep_verdict_and_python_parity(
+        bridge,
+        sweep_none,
+        direct_pools=direct_unusable,
+        wsteth_ekubo=unusable_ekubo,
+        wsteth_v4=unusable_v4,
+        sweep_sizes_reth_wei=(PROBE_RETH_WEI, 2 * PROBE_RETH_WEI),
+        collateral_epoch_id=f"block:{BLK_NUMBER}:sweep-none",
+    )
+    assert sweep_none["eligible_sizes_count"] == 0
+    assert sweep_none["has_optimal"] is False
+    assert sweep_none["best_size_reth_wei"] is None
+
+
+def test_joint_block_size_sweep_fail_closed_hostile_and_decoder_rejections(
+    bridge: FastpathBridge,
+) -> None:
+    """Hostile C-ABI inputs, bad sweep requests, and tampered sweep payloads fail closed."""
+    direct_pools = _build_direct_pools()
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+    req = _build_size_sweep_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=SWEEP_7_SIZES_WEI,
+        inventory_reth_wei=PROBE_RETH_WEI,
+    )
+    valid_sweep = bridge.evaluate_reth_joint_block_size_sweep(req)
+
+    # 1. Raw C-ABI fail-closed checks.
+    assert _call_raw_size_sweep_c_abi(bridge, None, 10)["ok"] is False
+    assert _call_raw_size_sweep_c_abi(bridge, b"{}", 0)["ok"] is False
+    assert _call_raw_size_sweep_c_abi(bridge, b'{"a":\x00}')["ok"] is False
+    assert _call_raw_size_sweep_c_abi(bridge, b"\xff\xfe\xfd\xfc")["ok"] is False
+    assert _call_raw_size_sweep_c_abi(bridge, b'{"sweep_sizes_reth_wei": [1.5]}')["ok"] is False
+    assert _call_raw_size_sweep_c_abi(bridge, b'{"rogue": 1}')["ok"] is False
+
+    # 2. Bridge request fail-closed checks (empty, duplicate, >32, zero, >=2^127, float, rogue).
+    with pytest.raises(TypeError, match="mapping"):
+        bridge.evaluate_reth_joint_block_size_sweep(["not-a-dict"])  # type: ignore[arg-type]
+    with pytest.raises(FastpathCallError, match="compact_wire"):
+        bridge.evaluate_reth_joint_block_size_sweep({**req, "compact_wire": True})
+    with pytest.raises(FastpathCallError, match="compact_wire"):
+        bridge.evaluate_reth_joint_block_size_sweep(
+            {**req, "wsteth_two_hop": {**req["wsteth_two_hop"], "compact_wire": True}}
+        )
+    with pytest.raises(FastpathCallError, match=r"1\.\.=32"):
+        bridge.evaluate_reth_joint_block_size_sweep({**req, "sweep_sizes_reth_wei": []})
+    with pytest.raises(FastpathCallError, match="duplicate"):
+        bridge.evaluate_reth_joint_block_size_sweep(
+            {**req, "sweep_sizes_reth_wei": [PROBE_RETH_WEI, PROBE_RETH_WEI]}
+        )
+    with pytest.raises(FastpathCallError, match=r"1\.\.=32"):
+        bridge.evaluate_reth_joint_block_size_sweep(
+            {**req, "sweep_sizes_reth_wei": [i * 10**16 for i in range(1, 34)]}
+        )
+    with pytest.raises(FastpathCallError, match=r"1\.\.2\^127"):
+        bridge.evaluate_reth_joint_block_size_sweep({**req, "sweep_sizes_reth_wei": [0]})
+    with pytest.raises(FastpathCallError, match=r"1\.\.2\^127"):
+        bridge.evaluate_reth_joint_block_size_sweep({**req, "sweep_sizes_reth_wei": [1 << 127]})
+    with pytest.raises(TypeError, match="float"):
+        bridge.evaluate_reth_joint_block_size_sweep({**req, "sweep_sizes_reth_wei": [1.5]})
+    with pytest.raises(FastpathCallError, match="unknown field"):
+        bridge.evaluate_reth_joint_block_size_sweep({**req, "rogue_field": 1})
+    with pytest.raises(FastpathCallError, match="interior NUL"):
+        bridge.evaluate_reth_joint_block_size_sweep({**req, "collateral_epoch_id": "bad\x00epoch"})
+
+    # 3. Decoder fail-closed checks on tampered sweep payloads.
+    with pytest.raises(FastpathCallError, match="schema"):
+        _decode_reth_joint_block_size_sweep({**valid_sweep, "schema": "oasis.wrong.v1"})
+    with pytest.raises(FastpathCallError, match="key mismatch"):
+        _decode_reth_joint_block_size_sweep({**valid_sweep, "rogue_key": 1})
+    with pytest.raises(FastpathCallError, match="chain_id"):
+        _decode_reth_joint_block_size_sweep({**valid_sweep, "chain_id": 8453})
+    with pytest.raises(FastpathCallError, match="chain_id"):
+        _decode_reth_joint_block_size_sweep({**valid_sweep, "chain_id": True})
+
+    for flag in (
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    ):
+        with pytest.raises(FastpathCallError, match=flag):
+            _decode_reth_joint_block_size_sweep({**valid_sweep, flag: True})
+
+    # Tampered best_* selection (size, sha256, route_id, profit, bribe) MUST fail closed!
+    other_size = next(
+        e["size_reth_wei"]
+        for e in valid_sweep["results"]
+        if e["size_reth_wei"] != valid_sweep["best_size_reth_wei"]
+    )
+    with pytest.raises(FastpathCallError, match="inconsistent"):
+        _decode_reth_joint_block_size_sweep({**valid_sweep, "best_size_reth_wei": other_size})
+    with pytest.raises(FastpathCallError, match="inconsistent"):
+        _decode_reth_joint_block_size_sweep({**valid_sweep, "best_decision_sha256": "0" * 64})
+    with pytest.raises(FastpathCallError, match="inconsistent"):
+        _decode_reth_joint_block_size_sweep(
+            {**valid_sweep, "best_route_id": "direct_single:tampered"}
+        )
+    with pytest.raises(FastpathCallError, match="inconsistent"):
+        _decode_reth_joint_block_size_sweep(
+            {
+                **valid_sweep,
+                "best_expected_net_profit_wei": valid_sweep["best_expected_net_profit_wei"] + 1,
+            }
+        )
+    with pytest.raises(FastpathCallError, match="inconsistent"):
+        _decode_reth_joint_block_size_sweep(
+            {
+                **valid_sweep,
+                "best_policy_max_bribe_wei": valid_sweep["best_policy_max_bribe_wei"] + 1,
+            }
+        )
+
+    # Tampered counts & ordering & entry fields.
+    with pytest.raises(FastpathCallError, match="eligible_sizes_count"):
+        _decode_reth_joint_block_size_sweep(
+            {**valid_sweep, "eligible_sizes_count": valid_sweep["eligible_sizes_count"] - 1}
+        )
+    with pytest.raises(FastpathCallError, match="has_optimal"):
+        _decode_reth_joint_block_size_sweep({**valid_sweep, "has_optimal": False})
+    with pytest.raises(FastpathCallError, match="strictly ascending"):
+        swapped = copy.deepcopy(valid_sweep)
+        swapped["results"][0], swapped["results"][1] = swapped["results"][1], swapped["results"][0]
+        _decode_reth_joint_block_size_sweep(swapped)
+    with pytest.raises(FastpathCallError, match="strictly ascending"):
+        duped = copy.deepcopy(valid_sweep)
+        duped["results"][1]["size_reth_wei"] = duped["results"][0]["size_reth_wei"]
+        _decode_reth_joint_block_size_sweep(duped)
+    with pytest.raises(FastpathCallError):
+        float_entry = copy.deepcopy(valid_sweep)
+        float_entry["results"][0]["winner_expected_net_profit_wei"] = 1.5
+        _decode_reth_joint_block_size_sweep(float_entry)
+    with pytest.raises(FastpathCallError, match="must be null"):
+        half_null = copy.deepcopy(valid_sweep)
+        half_null["results"][0]["has_winner"] = False
+        _decode_reth_joint_block_size_sweep(half_null)
+
+    # Canonical decimal string fallback decodes identically without mutating caller input.
+    str_sweep = copy.deepcopy(valid_sweep)
+    str_sweep["base_fee_wei"] = str(str_sweep["base_fee_wei"])
+    str_sweep["best_size_reth_wei"] = str(str_sweep["best_size_reth_wei"])
+    str_sweep["best_expected_net_profit_wei"] = str(str_sweep["best_expected_net_profit_wei"])
+    str_sweep["best_policy_max_bribe_wei"] = str(str_sweep["best_policy_max_bribe_wei"])
+    str_sweep["results"][0]["size_reth_wei"] = str(str_sweep["results"][0]["size_reth_wei"])
+    str_sweep["results"][0]["eth_redeemed_wei"] = str(str_sweep["results"][0]["eth_redeemed_wei"])
+    snapshot_before = copy.deepcopy(str_sweep)
+    decoded_str = _decode_reth_joint_block_size_sweep(str_sweep)
+    assert decoded_str == valid_sweep
+    assert str_sweep == snapshot_before
+
+
+def test_reth_joint_block_size_sweep_release_latency(bridge: FastpathBridge) -> None:
+    """Measure 7-size single-FFI sweep release latency vs 7x individual Rust verdict calls
+    and 7x full Python reference pipeline calls."""
+    if "release" not in bridge.lib_path.parts:
+        pytest.skip(f"release binary required for latency assertion; loaded {bridge.lib_path}")
+
+    direct_pools = _build_direct_pools()
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+    inv_cap = 100_000_000_000_000_000  # 0.10 rETH
+    sweep_req = _build_size_sweep_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=SWEEP_7_SIZES_WEI,
+        inventory_reth_wei=inv_cap,
+    )
+    single_reqs = [
+        _build_joint_request(
+            direct_pools=direct_pools,
+            wsteth_ekubo=wsteth_ekubo,
+            wsteth_v4=wsteth_v4,
+            sizes_wei=(size_q,),
+            probe_size_reth_wei=size_q,
+            inventory_reth_wei=inv_cap,
+            stress_base_fees_wei=(),
+            include_crossovers=False,
+            collateral_epoch_id=f"block:{BLK_NUMBER}:sweep",
+        )
+        for size_q in SWEEP_7_SIZES_WEI
+    ]
+
+    # Warmup 30 sweep calls.
+    for _ in range(30):
+        sw = bridge.evaluate_reth_joint_block_size_sweep(sweep_req)
+        assert sw["execution_eligible"] is False
+        assert sw["sizes_evaluated"] == 7
+        assert sw["has_optimal"] is True
+
+    # Measure 300 end-to-end 7-size single-FFI sweep calls.
+    sweep_ns: list[int] = []
+    for _ in range(300):
+        t0 = time.perf_counter_ns()
+        sw = bridge.evaluate_reth_joint_block_size_sweep(sweep_req)
+        sweep_ns.append(time.perf_counter_ns() - t0)
+        assert sw["release_permitted"] is False
+
+    # Measure phase breakdown (py_enc, ffi, py_dec) + exact wire byte count.
+    raw_fn = bridge._eval_reth_joint_block_size_sweep_fn
+    assert raw_fn is not None
+    enc_ns: list[int] = []
+    ffi_ns: list[int] = []
+    dec_ns: list[int] = []
+    sweep_wire_bytes = 0
+    for _ in range(300):
+        t0 = time.perf_counter_ns()
+        sanitized = _sanitize_reth_joint_block_value(sweep_req, "request")
+        assert isinstance(sanitized, dict)
+        encoded = pydantic_core.to_json(sanitized)
+        t1 = time.perf_counter_ns()
+        ptr = raw_fn(encoded, len(encoded))
+        assert ptr
+        try:
+            raw_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+        finally:
+            bridge._free_fn(ptr)
+        assert raw_bytes is not None
+        sweep_wire_bytes = len(raw_bytes)
+        t2 = time.perf_counter_ns()
+        parsed: Any = pydantic_core.from_json(raw_bytes, allow_inf_nan=False, cache_strings="keys")
+        decoded = _decode_reth_joint_block_size_sweep(parsed["result"])
+        t3 = time.perf_counter_ns()
+        assert decoded["release_permitted"] is False
+        enc_ns.append(t1 - t0)
+        ffi_ns.append(t2 - t1)
+        dec_ns.append(t3 - t2)
+
+    # Measure 7x individual Rust verdict calls (100 sweeps after 10 warmups).
+    for _ in range(10):
+        for sr in single_reqs:
+            bridge.evaluate_reth_joint_block_verdict(sr)
+    verdict_7x_ns: list[int] = []
+    for _ in range(100):
+        t0 = time.perf_counter_ns()
+        for sr in single_reqs:
+            v = bridge.evaluate_reth_joint_block_verdict(sr)
+            assert v["release_permitted"] is False
+        verdict_7x_ns.append(time.perf_counter_ns() - t0)
+
+    # Measure 7x full Python reference pipeline calls (15 sweeps after 2 warmups).
+    for _ in range(2):
+        for size_q in SWEEP_7_SIZES_WEI:
+            _run_python_reference_pipeline(
+                direct_pools=direct_pools,
+                wsteth_ekubo=wsteth_ekubo,
+                wsteth_v4=wsteth_v4,
+                sizes_wei=SWEEP_7_SIZES_WEI,
+                probe_size_reth_wei=size_q,
+                inventory_reth_wei=inv_cap,
+                stress_base_fees_wei=(),
+                include_crossovers=False,
+                collateral_epoch_id=f"block:{BLK_NUMBER}:sweep",
+            )
+    py_7x_ns: list[int] = []
+    for _ in range(15):
+        t0 = time.perf_counter_ns()
+        for size_q in SWEEP_7_SIZES_WEI:
+            py_out = _run_python_reference_pipeline(
+                direct_pools=direct_pools,
+                wsteth_ekubo=wsteth_ekubo,
+                wsteth_v4=wsteth_v4,
+                sizes_wei=SWEEP_7_SIZES_WEI,
+                probe_size_reth_wei=size_q,
+                inventory_reth_wei=inv_cap,
+                stress_base_fees_wei=(),
+                include_crossovers=False,
+                collateral_epoch_id=f"block:{BLK_NUMBER}:sweep",
+            )
+            assert py_out["decision"].execution_eligible is False
+        py_7x_ns.append(time.perf_counter_ns() - t0)
+
+    sweep_ns.sort()
+    p50_ms = statistics.median(sweep_ns) / 1_000_000.0
+    p95_ms = sweep_ns[int(len(sweep_ns) * 0.95) - 1] / 1_000_000.0
+    py_enc_ms = statistics.median(enc_ns) / 1_000_000.0
+    ffi_ms = statistics.median(ffi_ns) / 1_000_000.0
+    py_dec_ms = statistics.median(dec_ns) / 1_000_000.0
+    verdict_7x_p50_ms = statistics.median(verdict_7x_ns) / 1_000_000.0
+    py_7x_p50_ms = statistics.median(py_7x_ns) / 1_000_000.0
+    speedup_vs_python = py_7x_p50_ms / p50_ms if p50_ms > 0 else 0.0
+    speedup_vs_7x_verdict = verdict_7x_p50_ms / p50_ms if p50_ms > 0 else 0.0
+
+    print(
+        f"reth_joint_block_size_sweep_7size_release_latency: "
+        f"py_enc_ms={py_enc_ms:.4f}ms ffi_ms={ffi_ms:.4f}ms py_dec_ms={py_dec_ms:.4f}ms "
+        f"total_p50_ms={p50_ms:.4f}ms total_p95_ms={p95_ms:.4f}ms "
+        f"sweep_wire_bytes={sweep_wire_bytes} "
+        f"7x_verdict_p50_ms={verdict_7x_p50_ms:.4f}ms 7x_py_p50_ms={py_7x_p50_ms:.4f}ms "
+        f"speedup_vs_7x_verdict={speedup_vs_7x_verdict:.2f}x "
+        f"speedup_vs_python={speedup_vs_python:.2f}x"
+    )
+    assert p50_ms < 2.0, (
+        f"expected 7-size sweep release p50 < 2.0ms, got p50={p50_ms:.4f}ms p95={p95_ms:.4f}ms"
+    )
+    assert speedup_vs_python >= 30.0, (
+        f"expected 7-size sweep >= 30.0x faster than 7x Python, got {speedup_vs_python:.2f}x"
+    )
+    assert speedup_vs_7x_verdict >= 1.5, (
+        f"expected 7-size sweep >= 1.5x faster than 7x verdict calls, "
+        f"got {speedup_vs_7x_verdict:.2f}x"
     )

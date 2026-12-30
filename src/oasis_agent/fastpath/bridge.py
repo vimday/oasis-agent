@@ -695,6 +695,44 @@ _RETH_JOINT_BLOCK_VERDICT_CROSSOVER_KEYS: Final[frozenset[str]] = frozenset(
         "crossover_base_fee_wei",
     }
 )
+_RETH_JOINT_BLOCK_SIZE_SWEEP_SCHEMA: Final[str] = "oasis.rust-reth-joint-block-size-sweep.v1"
+_RETH_JOINT_BLOCK_MAX_SWEEP_SIZES: Final[int] = 32
+_RETH_JOINT_BLOCK_SIZE_SWEEP_ROOT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "chain_id",
+        "block_number",
+        "base_fee_wei",
+        "sizes_evaluated",
+        "eligible_sizes_count",
+        "has_optimal",
+        "best_size_reth_wei",
+        "best_decision_sha256",
+        "best_route_family",
+        "best_route_id",
+        "best_expected_net_profit_wei",
+        "best_policy_max_bribe_wei",
+        "results",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
+_RETH_JOINT_BLOCK_SIZE_SWEEP_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "size_reth_wei",
+        "decision_sha256",
+        "has_winner",
+        "winner_route_family",
+        "winner_route_id",
+        "winner_venue",
+        "winner_expected_net_profit_wei",
+        "winner_max_bid_capacity_wei",
+        "winner_policy_max_bribe_wei",
+        "winner_estimated_gas",
+        "direct_best_eth_in_wei",
+        "two_hop_eth_in_wei",
+        "eth_redeemed_wei",
+    }
+)
 _RETH_JOINT_BLOCK_BOOL_KEYS: Final[frozenset[str]] = frozenset(
     {"usable", "initialized", "include_crossovers"}
 )
@@ -7180,6 +7218,341 @@ def _decode_reth_joint_block_verdict(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _decode_reth_joint_block_size_sweep(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate an `oasis.rust-reth-joint-block-size-sweep.v1` payload.
+
+    Enforces exact keys at every level, fail-closed non-authority flags, strict non-float/non-bool
+    integers (with canonical base-10 string fallback), lowercase 64-hex `decision_sha256` format,
+    strictly ascending unique `size_reth_wei` entries, exact `eligible_sizes_count` consistency,
+    and deterministic global argmax consistency for all `best_*` summary fields.
+    """
+    _type = type
+    _len = len
+    _dict = dict
+    _list = list
+    _str = str
+    _int = int
+    _bool = bool
+    sha_match = _LIFECYCLE_SHA256_RE.fullmatch
+    families = _RETH_ARBITER_ROUTE_FAMILIES
+
+    if _type(raw) is not _dict and not isinstance(raw, Mapping):
+        raise FastpathCallError("reth_joint_block size_sweep FFI response must be a JSON object")
+    if _len(raw) != 18 or not _RETH_JOINT_BLOCK_SIZE_SWEEP_ROOT_KEYS.issuperset(raw):
+        _require_joint_block_exact_keys(
+            raw, _RETH_JOINT_BLOCK_SIZE_SWEEP_ROOT_KEYS, "size_sweep.root"
+        )
+    if (
+        raw["execution_eligible"] is not False
+        or raw["release_permitted"] is not False
+        or raw["promotion_evaluated"] is not False
+        or raw["counts_toward_direct_5bps_gate"] is not False
+    ):
+        _require_joint_block_isolation_flags(raw, "size_sweep.root")
+    if raw["schema"] != _RETH_JOINT_BLOCK_SIZE_SWEEP_SCHEMA:
+        raise FastpathCallError(
+            f"reth_joint_block size_sweep schema must be {_RETH_JOINT_BLOCK_SIZE_SWEEP_SCHEMA!r}, "
+            f"got {raw['schema']!r}"
+        )
+
+    mutated = _type(raw) is not _dict
+    chain_id = raw["chain_id"]
+    if _type(chain_id) is not _int or chain_id != 1:
+        raise FastpathCallError(f"reth_joint_block size_sweep chain_id must be 1, got {chain_id!r}")
+    block_number = raw["block_number"]
+    if _type(block_number) is not _int or block_number < 0:
+        raise FastpathCallError(
+            "reth_joint_block size_sweep block_number must be non-negative int, "
+            f"got {block_number!r}"
+        )
+    base_fee_wei = raw["base_fee_wei"]
+    if _type(base_fee_wei) is not _int or base_fee_wei < 0:
+        base_fee_wei = _jb_cu_slow(base_fee_wei, "size_sweep.base_fee_wei")
+        mutated = True
+
+    sizes_evaluated = raw["sizes_evaluated"]
+    if (
+        _type(sizes_evaluated) is not _int
+        or sizes_evaluated < 1
+        or sizes_evaluated > _RETH_JOINT_BLOCK_MAX_SWEEP_SIZES
+    ):
+        raise FastpathCallError(
+            "reth_joint_block size_sweep sizes_evaluated must be in "
+            f"1..={_RETH_JOINT_BLOCK_MAX_SWEEP_SIZES}, got {sizes_evaluated!r}"
+        )
+    eligible_sizes_count = raw["eligible_sizes_count"]
+    if (
+        _type(eligible_sizes_count) is not _int
+        or eligible_sizes_count < 0
+        or eligible_sizes_count > sizes_evaluated
+    ):
+        raise FastpathCallError(
+            "reth_joint_block size_sweep eligible_sizes_count out of range: "
+            f"{eligible_sizes_count!r}"
+        )
+    has_optimal = raw["has_optimal"]
+    if _type(has_optimal) is not _bool or has_optimal != (eligible_sizes_count > 0):
+        raise FastpathCallError(
+            "reth_joint_block size_sweep has_optimal inconsistent with eligible_sizes_count"
+        )
+
+    raw_results = raw["results"]
+    if _type(raw_results) is not _list or _len(raw_results) != sizes_evaluated:
+        raise FastpathCallError(
+            "reth_joint_block size_sweep results must be a list of length sizes_evaluated"
+        )
+
+    results_out: list[dict[str, Any]] | None = None
+    prev_size: int | None = None
+    actual_eligible = 0
+    # (size_reth_wei, decision_sha256, route_family, route_id, net_profit, max_bid_cap, max_bribe)
+    expected_best: tuple[int, str, str, str, int, int, int] | None = None
+
+    for idx, item in enumerate(raw_results):
+        if _type(item) is not _dict and not isinstance(item, Mapping):
+            raise FastpathCallError(
+                f"reth_joint_block size_sweep results[{idx}] must be a JSON object"
+            )
+        if _len(item) != 13 or not _RETH_JOINT_BLOCK_SIZE_SWEEP_ENTRY_KEYS.issuperset(item):
+            _require_joint_block_exact_keys(
+                item, _RETH_JOINT_BLOCK_SIZE_SWEEP_ENTRY_KEYS, f"size_sweep.results[{idx}]"
+            )
+
+        e_mut = _type(item) is not _dict
+        e_size = item["size_reth_wei"]
+        if _type(e_size) is not _int or e_size <= 0:
+            e_size = _jb_cu_slow(e_size, f"size_sweep.results[{idx}].size_reth_wei")
+            if e_size <= 0:
+                raise FastpathCallError(
+                    f"reth_joint_block size_sweep results[{idx}].size_reth_wei must be >= 1"
+                )
+            e_mut = True
+        if prev_size is not None and e_size <= prev_size:
+            raise FastpathCallError(
+                f"reth_joint_block size_sweep results[{idx}].size_reth_wei must be strictly "
+                f"ascending and unique (prev={prev_size}, cur={e_size})"
+            )
+        prev_size = e_size
+
+        e_sha = item["decision_sha256"]
+        if _type(e_sha) is not _str or sha_match(e_sha) is None:
+            raise FastpathCallError(
+                f"reth_joint_block size_sweep results[{idx}] invalid decision_sha256: {e_sha!r}"
+            )
+        e_has_win = item["has_winner"]
+        if _type(e_has_win) is not _bool:
+            raise FastpathCallError(
+                f"reth_joint_block size_sweep results[{idx}].has_winner must be bool"
+            )
+
+        e_fam = item["winner_route_family"]
+        e_rid = item["winner_route_id"]
+        e_ven = item["winner_venue"]
+        e_net = item["winner_expected_net_profit_wei"]
+        e_cap = item["winner_max_bid_capacity_wei"]
+        e_bribe = item["winner_policy_max_bribe_wei"]
+        e_gas = item["winner_estimated_gas"]
+
+        if not e_has_win:
+            if (
+                e_fam is not None
+                or e_rid is not None
+                or e_ven is not None
+                or e_net is not None
+                or e_cap is not None
+                or e_bribe is not None
+                or e_gas is not None
+            ):
+                raise FastpathCallError(
+                    f"reth_joint_block size_sweep results[{idx}] winner fields must be null "
+                    "when has_winner is False"
+                )
+        else:
+            if (
+                _type(e_fam) is not _str
+                or e_fam not in families
+                or _type(e_rid) is not _str
+                or not e_rid
+                or _type(e_ven) is not _str
+                or not e_ven
+            ):
+                raise FastpathCallError(
+                    f"reth_joint_block size_sweep results[{idx}] winner metadata invalid"
+                )
+            if _type(e_net) is not _int:
+                e_net = _jb_cs_slow(
+                    e_net, f"size_sweep.results[{idx}].winner_expected_net_profit_wei"
+                )
+                e_mut = True
+            if _type(e_cap) is not _int or e_cap < 0:
+                e_cap = _jb_cu_slow(e_cap, f"size_sweep.results[{idx}].winner_max_bid_capacity_wei")
+                e_mut = True
+            if _type(e_bribe) is not _int or e_bribe < 0:
+                e_bribe = _jb_cu_slow(
+                    e_bribe, f"size_sweep.results[{idx}].winner_policy_max_bribe_wei"
+                )
+                e_mut = True
+            if _type(e_gas) is not _int or e_gas <= 0:
+                e_gas = _jb_cu_slow(e_gas, f"size_sweep.results[{idx}].winner_estimated_gas")
+                if e_gas <= 0:
+                    raise FastpathCallError(
+                        f"reth_joint_block size_sweep results[{idx}].winner_estimated_gas "
+                        "must be > 0"
+                    )
+                e_mut = True
+
+            actual_eligible += 1
+            if expected_best is None:
+                expected_best = (e_size, e_sha, e_fam, e_rid, e_net, e_cap, e_bribe)
+            else:
+                b_size_cur, _, _, b_rid_cur, b_net_cur, b_cap_cur, _ = expected_best
+                if (
+                    e_net > b_net_cur
+                    or (e_net == b_net_cur and e_cap > b_cap_cur)
+                    or (e_net == b_net_cur and e_cap == b_cap_cur and e_size < b_size_cur)
+                    or (
+                        e_net == b_net_cur
+                        and e_cap == b_cap_cur
+                        and e_size == b_size_cur
+                        and e_rid < b_rid_cur
+                    )
+                ):
+                    expected_best = (e_size, e_sha, e_fam, e_rid, e_net, e_cap, e_bribe)
+
+        e_dir = item["direct_best_eth_in_wei"]
+        if e_dir is not None and (_type(e_dir) is not _int or e_dir <= 0):
+            e_dir = _jb_cu_slow(e_dir, f"size_sweep.results[{idx}].direct_best_eth_in_wei")
+            if e_dir <= 0:
+                raise FastpathCallError(
+                    f"reth_joint_block size_sweep results[{idx}].direct_best_eth_in_wei "
+                    "must be >= 1"
+                )
+            e_mut = True
+
+        e_2h = item["two_hop_eth_in_wei"]
+        if e_2h is not None and (_type(e_2h) is not _int or e_2h <= 0):
+            e_2h = _jb_cu_slow(e_2h, f"size_sweep.results[{idx}].two_hop_eth_in_wei")
+            if e_2h <= 0:
+                raise FastpathCallError(
+                    f"reth_joint_block size_sweep results[{idx}].two_hop_eth_in_wei must be >= 1"
+                )
+            e_mut = True
+
+        e_red = item["eth_redeemed_wei"]
+        if _type(e_red) is not _int or e_red < 0:
+            e_red = _jb_cu_slow(e_red, f"size_sweep.results[{idx}].eth_redeemed_wei")
+            e_mut = True
+
+        if e_mut:
+            if results_out is None:
+                results_out = list(raw_results[:idx])
+            results_out.append(
+                {
+                    "size_reth_wei": e_size,
+                    "decision_sha256": e_sha,
+                    "has_winner": e_has_win,
+                    "winner_route_family": e_fam,
+                    "winner_route_id": e_rid,
+                    "winner_venue": e_ven,
+                    "winner_expected_net_profit_wei": e_net,
+                    "winner_max_bid_capacity_wei": e_cap,
+                    "winner_policy_max_bribe_wei": e_bribe,
+                    "winner_estimated_gas": e_gas,
+                    "direct_best_eth_in_wei": e_dir,
+                    "two_hop_eth_in_wei": e_2h,
+                    "eth_redeemed_wei": e_red,
+                }
+            )
+            mutated = True
+        elif results_out is not None:
+            results_out.append(item)
+
+    if actual_eligible != eligible_sizes_count:
+        raise FastpathCallError(
+            "reth_joint_block size_sweep eligible_sizes_count mismatch: "
+            f"declared={eligible_sizes_count}, actual={actual_eligible}"
+        )
+
+    b_size = raw["best_size_reth_wei"]
+    b_sha = raw["best_decision_sha256"]
+    b_fam = raw["best_route_family"]
+    b_rid = raw["best_route_id"]
+    b_net = raw["best_expected_net_profit_wei"]
+    b_bribe = raw["best_policy_max_bribe_wei"]
+
+    if expected_best is None:
+        if (
+            b_size is not None
+            or b_sha is not None
+            or b_fam is not None
+            or b_rid is not None
+            or b_net is not None
+            or b_bribe is not None
+        ):
+            raise FastpathCallError(
+                "reth_joint_block size_sweep best_* fields must be null when has_optimal is False"
+            )
+    else:
+        exp_size, exp_sha, exp_fam, exp_rid, exp_net, _exp_cap, exp_bribe = expected_best
+        if _type(b_size) is not _int or b_size <= 0:
+            b_size = _jb_cu_slow(b_size, "size_sweep.best_size_reth_wei")
+            mutated = True
+        if _type(b_sha) is not _str or sha_match(b_sha) is None:
+            raise FastpathCallError(
+                f"reth_joint_block size_sweep invalid best_decision_sha256: {b_sha!r}"
+            )
+        if (
+            _type(b_fam) is not _str
+            or b_fam not in families
+            or _type(b_rid) is not _str
+            or not b_rid
+        ):
+            raise FastpathCallError("reth_joint_block size_sweep best route metadata invalid")
+        if _type(b_net) is not _int:
+            b_net = _jb_cs_slow(b_net, "size_sweep.best_expected_net_profit_wei")
+            mutated = True
+        if _type(b_bribe) is not _int or b_bribe < 0:
+            b_bribe = _jb_cu_slow(b_bribe, "size_sweep.best_policy_max_bribe_wei")
+            mutated = True
+
+        if (
+            b_size != exp_size
+            or b_sha != exp_sha
+            or b_fam != exp_fam
+            or b_rid != exp_rid
+            or b_net != exp_net
+            or b_bribe != exp_bribe
+        ):
+            raise FastpathCallError(
+                "reth_joint_block size_sweep best_* fields inconsistent with deterministic "
+                "argmax over results"
+            )
+
+    if not mutated and _type(raw) is _dict and isinstance(raw, dict):
+        return raw
+
+    return {
+        "schema": _RETH_JOINT_BLOCK_SIZE_SWEEP_SCHEMA,
+        "chain_id": 1,
+        "block_number": block_number,
+        "base_fee_wei": base_fee_wei,
+        "sizes_evaluated": sizes_evaluated,
+        "eligible_sizes_count": eligible_sizes_count,
+        "has_optimal": has_optimal,
+        "best_size_reth_wei": b_size,
+        "best_decision_sha256": b_sha,
+        "best_route_family": b_fam,
+        "best_route_id": b_rid,
+        "best_expected_net_profit_wei": b_net,
+        "best_policy_max_bribe_wei": b_bribe,
+        "results": raw_results if results_out is None else results_out,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def _sanitize_opportunity_lifecycle_value(
     value: object,
     path: str,
@@ -7966,6 +8339,13 @@ class FastpathBridge:
             eval_reth_joint_block_verdict_fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
             eval_reth_joint_block_verdict_fn.restype = ctypes.c_void_p
 
+        eval_reth_joint_block_size_sweep_fn = getattr(
+            cdll, "oasis_evaluate_reth_joint_block_size_sweep_json", None
+        )
+        if eval_reth_joint_block_size_sweep_fn is not None:
+            eval_reth_joint_block_size_sweep_fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+            eval_reth_joint_block_size_sweep_fn.restype = ctypes.c_void_p
+
         self._cdll = cdll
         self._eval_fn = eval_fn
         self._free_fn = free_fn
@@ -7980,6 +8360,7 @@ class FastpathBridge:
         self._calibrate_opportunity_lifecycle_fn = calibrate_opportunity_lifecycle_fn
         self._eval_reth_joint_block_fn = eval_reth_joint_block_fn
         self._eval_reth_joint_block_verdict_fn = eval_reth_joint_block_verdict_fn
+        self._eval_reth_joint_block_size_sweep_fn = eval_reth_joint_block_size_sweep_fn
         self._v4_bitmap_steps_confirmed = False
         self._legacy_bitmap_steps_confirmed = False
 
@@ -8709,3 +9090,67 @@ class FastpathBridge:
             raise FastpathCallError(f"{symbol} response result must be a JSON object")
 
         return _decode_reth_joint_block_verdict(result)
+
+    def evaluate_reth_joint_block_size_sweep(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Evaluate a multi-size (1..=32 unique sizes) rETH burn-size & route sweep in ONE
+        Rust C-ABI call (`oasis.rust-reth-joint-block-size-sweep.v1`)."""
+        symbol = "oasis_evaluate_reth_joint_block_size_sweep_json"
+        sweep_fn = self._eval_reth_joint_block_size_sweep_fn
+        if sweep_fn is None:
+            raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
+        if type(request) is not dict and not isinstance(request, Mapping):
+            raise TypeError("request must be a mapping")
+        if "compact_wire" in request:
+            raise FastpathCallError(
+                "unknown field `compact_wire` in reth_joint_block size_sweep request"
+            )
+        raw_wsteth = request.get("wsteth_two_hop")
+        if (
+            type(raw_wsteth) is dict or isinstance(raw_wsteth, Mapping)
+        ) and "compact_wire" in raw_wsteth:
+            raise FastpathCallError(
+                "unknown field `compact_wire` in reth_joint_block.wsteth_two_hop request"
+            )
+
+        sanitized = _sanitize_reth_joint_block_value(request, "request")
+        if type(sanitized) is not dict:
+            raise TypeError("request must be a mapping")
+        try:
+            encoded = _PYDANTIC_TO_JSON(sanitized)
+        except (TypeError, ValueError) as exc:
+            raise FastpathCallError(
+                f"invalid rETH joint-block size_sweep FFI request payload: {exc}"
+            ) from exc
+
+        if b"\x00" in encoded or b"\\u0000" in encoded:
+            raise FastpathCallError(f"{symbol} request payload contains interior NUL byte")
+
+        ptr: int | None = sweep_fn(encoded, len(encoded))
+        if not ptr:
+            raise FastpathCallError(f"{symbol} returned null pointer")
+
+        try:
+            raw_bytes = _CTYPES_CAST(ptr, _CTYPES_CHAR_P).value
+        finally:
+            self._free_fn(ptr)
+
+        if raw_bytes is None:
+            raise FastpathCallError(f"{symbol} returned empty C string")
+
+        try:
+            decoded: object = _PYDANTIC_FROM_JSON(
+                raw_bytes, allow_inf_nan=False, cache_strings="keys"
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid JSON from {symbol}: {exc}") from exc
+
+        if type(decoded) is not dict:
+            raise FastpathCallError(f"{symbol} response must be a JSON object")
+        if decoded.get("ok") is not True:
+            raise FastpathCallError(str(decoded.get("error", f"unknown {symbol} error")))
+
+        result = decoded.get("result")
+        if type(result) is not dict:
+            raise FastpathCallError(f"{symbol} response result must be a JSON object")
+
+        return _decode_reth_joint_block_size_sweep(result)
