@@ -3902,8 +3902,14 @@ contract OasisInventoryBurnExecutorTest is Test {
     }
 
     address private constant _ROCKET_MEGAPOOL_IMPL = 0x1B389D76a04d01026c5f5B0a125D4CCF26F9cd51;
-    bytes private constant _MEGAPOOL_PROXY_CODE =
-        hex"363d3d373d3d3d363d731b389d76a04d01026c5f5b0a125d4ccf26f9cd515af43d82803e903d91602b57fd5bf3";
+
+    function _megapoolProxyCode() private pure returns (bytes memory) {
+        return abi.encodePacked(
+            bytes10(0x363d3d373d3d3d363d73),
+            _ROCKET_MEGAPOOL_IMPL,
+            bytes15(0x5af43d82803e903d91602b57fd5bf3)
+        );
+    }
 
     function _installRealMegapoolProxy(string memory label, uint256 rewardWei)
         private
@@ -3914,7 +3920,7 @@ contract OasisInventoryBurnExecutorTest is Test {
             vm.etch(_ROCKET_MEGAPOOL_IMPL, address(impl).code);
         }
         proxy = makeAddr(label);
-        vm.etch(proxy, _MEGAPOOL_PROXY_CODE);
+        vm.etch(proxy, _megapoolProxyCode());
         vm.deal(proxy, rewardWei + 1 ether);
         vm.store(proxy, bytes32(uint256(0)), bytes32(rewardWei));
     }
@@ -4132,7 +4138,7 @@ contract OasisInventoryBurnExecutorTest is Test {
         // 1-byte tampered Megapool proxy reverts UnapprovedMinipool even with canonical ON.
         vm.revertToState(canonSnap);
         address tamperedMega = makeAddr("tamperedMegapool");
-        vm.etch(tamperedMega, bytes.concat(_MEGAPOOL_PROXY_CODE, hex"00"));
+        vm.etch(tamperedMega, bytes.concat(_megapoolProxyCode(), hex"00"));
         assertTrue(tamperedMega.codehash != executor.ROCKET_MEGAPOOL_CODEHASH());
         _assertFallbackRevert(
             address(executor),
