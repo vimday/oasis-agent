@@ -6512,3 +6512,351 @@ def test_wave44_deposit_probe_manifest_digest_mismatch_fails_closed(tmp_path: Pa
             resp = client.get(route)
             assert resp.status_code == 503
             assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _sample_wave45_minipool_scan_cli_artifact() -> dict[str, Any]:
+    """Build an unsealed Wave 45 oasis.reth-active-minipool-scan.v1 CLI payload."""
+    wad = 10**18
+    coll = 12 * wad
+    rate = 1_125_000_000_000_000_000
+    existing_burnable = (coll * wad) // rate
+    base_fee = 200_000_000
+    evidence = [
+        {
+            "id": i,
+            "stage": "scan",
+            "method": "eth_call",
+            "status_code": 200,
+            "request_sha256": sha256_hex(f"w45-api-req-{i}".encode()),
+            "response_sha256": sha256_hex(f"w45-api-resp-{i}".encode()),
+        }
+        for i in range(1, 9)
+    ]
+    c0_dist = 3 * wad
+    c0_proto = 1_935_000_000_000_000_000
+    c1_dist = 500_000_000_000_000_000
+    c1_proto = 300_000_000_000_000_000
+    c2_dist = 500_000_000_000_000
+    c2_proto = 322_500_000_000_000
+    tot_dist = c0_dist + c1_dist + c2_dist
+    tot_proto = c0_proto + c1_proto + c2_proto
+    top8_reth = (tot_proto * wad) // rate
+    min_share = 51_481 * base_fee * 100
+    return {
+        "schema": "oasis.reth-active-minipool-scan.v1",
+        "provenance": {
+            "chain_id": 1,
+            "rpc_url_redacted": "https://ethereum-rpc.publicnode.com",
+            "rocket_storage_address": "0x1d8f8f00cfa6758d7be78336684788fb0ee0fa46",
+            "minipool_manager_address": "0x6293b8abc1f36afb22406be5f96d893072a8cf3a",
+            "deposit_pool_address": "0xce15294273cfb9d9b628f4d61636623decdf4fdc",
+            "reth_address": "0xae78736cd615f374d3085123a210448e74fc6393",
+            "multicall3_address": "0xca11bde05977b3631167028862be2a173976ca11",
+            "block_number": 26_742_100,
+            "block_hash": "0x" + sha256_hex(b"w45-api-blk-26742100"),
+            "block_timestamp": 1_795_001_200,
+            "base_fee_per_gas_wei": str(base_fee),
+            "scan_mode": "latest",
+            "sample_count_requested": 128,
+            "requests_used": 8,
+            "rpc_cost_usd_micros": 0,
+            "evidence_count": 8,
+            "evidence_digest_sha256": sha256_hex(canonical_json(evidence)),
+        },
+        "network_state": {
+            "total_minipools_on_chain": 32_000,
+            "staking_minipools_on_chain": 24_500,
+            "deposit_pool_balance_wei": str(25 * wad),
+            "deposit_pool_excess_balance_wei": "0",
+            "reth_total_collateral_wei": str(coll),
+            "exchange_rate_wad": str(rate),
+            "existing_max_burnable_reth_wei": str(existing_burnable),
+        },
+        "scan_summary": {
+            "minipools_sampled": 128,
+            "multicall_failures": 2,
+            "staking_sampled": 110,
+            "non_finalised_staking_sampled": 100,
+            "with_nonzero_eth_balance": 10,
+            "excluded_refund_only_count": 6,
+            "excluded_above_8eth_count": 1,
+            "eligible_rewards_only_count": 3,
+            "total_distributable_eth_wei": str(tot_dist),
+            "total_protocol_share_eth_wei": str(tot_proto),
+            "top_1_protocol_share_eth_wei": str(c0_proto),
+            "top_2_protocol_share_eth_wei": str(c0_proto + c1_proto),
+            "top_8_protocol_share_eth_wei": str(tot_proto),
+            "top_8_max_additional_burnable_reth_wei": str(top8_reth),
+            "empirical_first_minipool_gas": 51_481,
+            "empirical_additional_minipool_gas": 44_932,
+            "min_protocol_share_to_cover_1st_mp_gas_at_100bps_wei": str(min_share),
+            "candidates_above_1st_mp_gas_breakeven_100bps": 2,
+        },
+        "top_candidates": [
+            {
+                "index": 31_990,
+                "address": "0x" + "11" * 20,
+                "eth_balance_wei": str(10 * wad),
+                "node_refund_balance_wei": str(7 * wad),
+                "distributable_balance_wei": str(c0_dist),
+                "protocol_share_eth_wei": str(c0_proto),
+                "node_deposit_wei": str(8 * wad),
+                "user_deposit_wei": str(24 * wad),
+                "node_fee_wad": "140000000000000000",
+            },
+            {
+                "index": 31_991,
+                "address": "0x" + "22" * 20,
+                "eth_balance_wei": str(c1_dist),
+                "node_refund_balance_wei": "0",
+                "distributable_balance_wei": str(c1_dist),
+                "protocol_share_eth_wei": str(c1_proto),
+                "node_deposit_wei": str(8 * wad),
+                "user_deposit_wei": str(24 * wad),
+                "node_fee_wad": "140000000000000000",
+            },
+            {
+                "index": 31_992,
+                "address": "0x" + "33" * 20,
+                "eth_balance_wei": str(c2_dist),
+                "node_refund_balance_wei": "0",
+                "distributable_balance_wei": str(c2_dist),
+                "protocol_share_eth_wei": str(c2_proto),
+                "node_deposit_wei": str(8 * wad),
+                "user_deposit_wei": str(24 * wad),
+                "node_fee_wad": "140000000000000000",
+            },
+        ],
+        "evidence": evidence,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _valid_reth_minipool_scan() -> dict[str, Any]:
+    """Build a valid normalized radar_report.json reth_minipool_scan section."""
+    sealed = json.loads(
+        _seal_artifact(_sample_wave45_minipool_scan_cli_artifact(), hash_key="report_sha256")
+    )
+    return {
+        "available": True,
+        "schema": sealed["schema"],
+        "report_sha256": sealed["report_sha256"],
+        "provenance": sealed["provenance"],
+        "network_state": sealed["network_state"],
+        "scan_summary": sealed["scan_summary"],
+        "top_candidates": sealed["top_candidates"],
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _valid_wave45_dual_tier_inflow_backtest() -> dict[str, Any]:
+    """Build a Wave 45 12-key dual-tier gas_model reth_inflow_backtest section."""
+    ib = copy.deepcopy(_valid_reth_inflow_backtest())
+    ib["gas_model"]["minipool_gas_increment"] = 51_481
+    ib["gas_model"]["minipool_gas_increment_source"] = "pbs_drill"
+    ib["gas_model"]["additional_minipool_gas_increment"] = 44_932
+    ib["gas_model"]["additional_minipool_gas_increment_source"] = "pbs_drill"
+    return ib
+
+
+def test_wave45_dual_tier_inflow_backtest_api_happy_and_half_key_503(tmp_path: Path) -> None:
+    report = _v2_report()
+    report["reth_inflow_backtest"] = _valid_wave45_dual_tier_inflow_backtest()
+    run_dir, _ = _write_radar_bundle(tmp_path / "radar-w45-dual-ib", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 200
+        gm = client.get("/api/v1/radar/reth-burn").json()["reth_inflow_backtest"]["gas_model"]
+        assert gm["minipool_gas_increment"] == 51_481
+        assert gm["minipool_gas_increment_source"] == "pbs_drill"
+        assert gm["additional_minipool_gas_increment"] == 44_932
+        assert gm["additional_minipool_gas_increment_source"] == "pbs_drill"
+
+    # Half-key or invalid dual-tier source must fail closed across all 6 routes with HTTP 503.
+    for case, fn in (
+        ("missing_add_src", lambda g: g.pop("additional_minipool_gas_increment_source")),
+        ("missing_add_inc", lambda g: g.pop("additional_minipool_gas_increment")),
+        ("bad_add_src", lambda g: g.update({"additional_minipool_gas_increment_source": "x"})),
+        ("float_add_inc", lambda g: g.update({"additional_minipool_gas_increment": 44932.5})),
+    ):
+        bad_report = _v2_report()
+        bad_ib = _valid_wave45_dual_tier_inflow_backtest()
+        fn(bad_ib["gas_model"])
+        bad_report["reth_inflow_backtest"] = bad_ib
+        bad_dir, _ = _write_radar_bundle(tmp_path / f"radar-w45-bad-ib-{case}", bad_report)
+        with _radar_client(tmp_path, bad_dir) as client:
+            for route in RADAR_ROUTES:
+                resp = client.get(route)
+                assert resp.status_code == 503
+                assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def test_wave45_minipool_scan_cli_to_api_all_six_routes_200(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ms_body = _sample_wave45_minipool_scan_cli_artifact()
+    ms_bytes = _seal_artifact(ms_body, hash_key="report_sha256")
+    ms_sha = json.loads(ms_bytes)["report_sha256"]
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    ms_p = tmp_path / "w45_minipool_scan.json"
+    ms_p.write_bytes(ms_bytes)
+
+    run_dir = tmp_path / "radar_w45_ms_api"
+    rc = radar_cli.main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(run_dir),
+            "--now-ms",
+            str(NOW_MS),
+            "--reth-minipool-scan-json",
+            str(ms_p),
+        ]
+    )
+    assert rc == 0
+
+    manifest = json.loads((run_dir / "evidence_manifest.json").read_bytes())
+    assert manifest["reth_minipool_scan_sha256"] == ms_sha
+
+    with _radar_client(tmp_path, run_dir) as client:
+        responses = {route: client.get(route) for route in RADAR_ROUTES}
+        for route, resp in responses.items():
+            assert resp.status_code == 200, f"{route} failed: {resp.text}"
+        summary_data = responses["/api/v1/radar/summary"].json()
+        engines_data = responses["/api/v1/radar/engines"].json()
+        reth_data = responses["/api/v1/radar/reth-burn"].json()
+        for container in (summary_data, engines_data["engines"], reth_data):
+            ms = container["reth_minipool_scan"]
+            assert ms["available"] is True
+            assert ms["report_sha256"] == ms_sha
+            assert ms["scan_summary"]["minipools_sampled"] == 128
+            assert ms["scan_summary"]["eligible_rewards_only_count"] == 3
+            assert ms["scan_summary"]["excluded_refund_only_count"] == 6
+            assert ms["scan_summary"]["empirical_first_minipool_gas"] == 51_481
+            assert ms["scan_summary"]["empirical_additional_minipool_gas"] == 44_932
+            assert len(ms["top_candidates"]) == 3
+            assert ms["execution_eligible"] is False
+            assert ms["release_permitted"] is False
+            assert ms["promotion_evaluated"] is False
+            assert ms["counts_toward_direct_5bps_gate"] is False
+        etag = responses["/api/v1/radar/reth-burn"].headers["etag"]
+        assert (
+            client.get("/api/v1/radar/reth-burn", headers={"If-None-Match": etag}).status_code
+            == 304
+        )
+
+
+def _corrupt_wave45_minipool_scan_cases() -> dict[str, dict[str, Any]]:
+    base = _valid_reth_minipool_scan()
+    cases: dict[str, dict[str, Any]] = {}
+
+    def _mut(name: str, fn: Any) -> None:
+        c = copy.deepcopy(base)
+        fn(c)
+        cases[name] = c
+
+    _mut("bad_schema", lambda c: c.update({"schema": "oasis.reth-active-minipool-scan.v99"}))
+    _mut("unlock_execution_eligible", lambda c: c.update({"execution_eligible": True}))
+    _mut("unlock_direct_gate", lambda c: c.update({"counts_toward_direct_5bps_gate": True}))
+    _mut("float_requests", lambda c: c["provenance"].update({"requests_used": 8.5}))
+    _mut("bool_sampled", lambda c: c["scan_summary"].update({"minipools_sampled": True}))
+    _mut(
+        "zero_manager",
+        lambda c: c["provenance"].update(
+            {"minipool_manager_address": "0x0000000000000000000000000000000000000000"}
+        ),
+    )
+    _mut("nonzero_rpc_cost", lambda c: c["provenance"].update({"rpc_cost_usd_micros": 1}))
+    _mut(
+        "bad_existing_burnable",
+        lambda c: c["network_state"].update({"existing_max_burnable_reth_wei": "0"}),
+    )
+    _mut(
+        "bad_partition",
+        lambda c: c["scan_summary"].update({"excluded_refund_only_count": 5}),
+    )
+    _mut(
+        "bad_top8_burnable",
+        lambda c: c["scan_summary"].update({"top_8_max_additional_burnable_reth_wei": "0"}),
+    )
+    _mut(
+        "wrong_empirical_1st_gas",
+        lambda c: c["scan_summary"].update({"empirical_first_minipool_gas": 18_500}),
+    )
+    _mut(
+        "wrong_breakeven_wei",
+        lambda c: c["scan_summary"].update(
+            {"min_protocol_share_to_cover_1st_mp_gas_at_100bps_wei": "1"}
+        ),
+    )
+    _mut(
+        "misordered_candidates",
+        lambda c: c["top_candidates"].reverse(),
+    )
+    _mut(
+        "bad_candidate_distributable",
+        lambda c: c["top_candidates"][0].update({"distributable_balance_wei": "1"}),
+    )
+    _mut("conflicting_unavailable", lambda c: c.update({"available": False}))
+    return cases
+
+
+WAVE45_MINIPOOL_SCAN_CORRUPT_CASES = _corrupt_wave45_minipool_scan_cases()
+
+
+@pytest.mark.parametrize("case", sorted(WAVE45_MINIPOOL_SCAN_CORRUPT_CASES))
+def test_wave45_minipool_scan_corrupt_sections_fail_closed_across_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_minipool_scan"] = WAVE45_MINIPOOL_SCAN_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-w45-ms-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def test_wave45_minipool_scan_manifest_digest_mismatch_fails_closed(tmp_path: Path) -> None:
+    report = _v2_report()
+    report["reth_minipool_scan"] = _valid_reth_minipool_scan()
+    run_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w45-ms-manifest",
+        report,
+        manifest_overrides={"reth_minipool_scan_sha256": "0" * 64},
+    )
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}

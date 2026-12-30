@@ -64,10 +64,11 @@ BPS_SCALE: Final[int] = 10_000
 ELEVATED_BASE_FEE_WEI: Final[int] = 300_000_000
 MAX_DOCUMENT_BYTES: Final[int] = 64 * 1024 * 1024
 
-DEFAULT_INVENTORY_0D_GAS: Final[int] = 147_395
-DEFAULT_EKUBO_0D_GAS: Final[int] = 192_672
-DEFAULT_WSTETH_0D_GAS: Final[int] = 264_170
-DEFAULT_MINIPOOL_GAS_INCREMENT: Final[int] = 18_500
+DEFAULT_INVENTORY_0D_GAS: Final[int] = 147_475
+DEFAULT_EKUBO_0D_GAS: Final[int] = 192_766
+DEFAULT_WSTETH_0D_GAS: Final[int] = 264_310
+DEFAULT_MINIPOOL_GAS_INCREMENT: Final[int] = 51_481
+DEFAULT_ADDITIONAL_MINIPOOL_GAS_INCREMENT: Final[int] = 44_932
 
 MINIPOOL_BUCKETS: Final[tuple[str, ...]] = ("0d", "1d", "2d", "3d", "4d_plus")
 _MINIPOOL_BUCKET_SET: Final[frozenset[str]] = frozenset(MINIPOOL_BUCKETS)
@@ -81,7 +82,7 @@ COUNTERFACTUAL_ROUTE_CLASSES: Final[tuple[str, ...]] = (
 _COUNTERFACTUAL_ROUTE_CLASS_SET: Final[frozenset[str]] = frozenset(COUNTERFACTUAL_ROUTE_CLASSES)
 
 _GAS_0D_SOURCES: Final[frozenset[str]] = frozenset({"default", "pbs_drill", "cli_override"})
-_GAS_INCREMENT_SOURCES: Final[frozenset[str]] = frozenset({"default", "cli_override"})
+_GAS_INCREMENT_SOURCES: Final[frozenset[str]] = frozenset({"default", "pbs_drill", "cli_override"})
 _PBS_ATOMIC_MODES: Final[tuple[str, ...]] = ("atomic_ekubo", "atomic_wsteth_two_hop")
 _PBS_EXECUTOR_MODES: Final[tuple[str, ...]] = (
     "atomic_ekubo",
@@ -146,7 +147,7 @@ _PBS_DIGEST_KEYS: Final[frozenset[str]] = frozenset(
         "fork_block_number",
     }
 )
-_GAS_MODEL_KEYS: Final[frozenset[str]] = frozenset(
+_GAS_MODEL_LEGACY_KEYS: Final[frozenset[str]] = frozenset(
     {
         "inventory_0d_gas",
         "ekubo_0d_gas",
@@ -160,6 +161,13 @@ _GAS_MODEL_KEYS: Final[frozenset[str]] = frozenset(
         "counterfactual_caveat",
     }
 )
+_GAS_MODEL_DUAL_TIER_EXTRA_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "additional_minipool_gas_increment",
+        "additional_minipool_gas_increment_source",
+    }
+)
+_GAS_MODEL_KEYS: Final[frozenset[str]] = _GAS_MODEL_LEGACY_KEYS | _GAS_MODEL_DUAL_TIER_EXTRA_KEYS
 _INFLOW_DOMINANCE_KEYS: Final[frozenset[str]] = frozenset(
     {
         "total_receipts",
@@ -569,8 +577,244 @@ def load_verified_attribution(
     return doc, digest_entry
 
 
+def _verify_pbs_benchmark_step(
+    step: object,
+    *,
+    expected_gas: int,
+    expected_minipools: int,
+    require_dust: bool,
+    require_wsteth_conservation: bool,
+    label: str,
+) -> None:
+    if not isinstance(step, Mapping):
+        raise ValueError(f"{label} must be a JSON object")
+    status = _require_strict_int(step.get("status"), f"{label}.status")
+    if status != 1:
+        raise ValueError(f"{label}.status must be 1, got {status}")
+    gas_used = _require_strict_int(step.get("gas_used"), f"{label}.gas_used", low=1)
+    if gas_used != expected_gas:
+        raise ValueError(f"{label}.gas_used ({gas_used}) mismatches declared gas ({expected_gas})")
+    if "minipools" in step:
+        raw_step_mps = step["minipools"]
+        if not isinstance(raw_step_mps, list) or len(raw_step_mps) != expected_minipools:
+            raise ValueError(f"{label}.minipools must be a list of length {expected_minipools}")
+        for idx, mp_addr in enumerate(raw_step_mps):
+            _require_nonempty_str(mp_addr, f"{label}.minipools[{idx}]")
+    if _require_bool(step.get("zero_wei_residuals"), f"{label}.zero_wei_residuals") is not True:
+        raise ValueError(f"{label}.zero_wei_residuals must be true")
+    if (
+        require_dust
+        and "dust_sentinel_preserved" in step
+        and _require_bool(
+            step["dust_sentinel_preserved"],
+            f"{label}.dust_sentinel_preserved",
+        )
+        is not True
+    ):
+        raise ValueError(f"{label}.dust_sentinel_preserved must be true")
+    if (
+        "simulation_admitted" in step
+        and _require_bool(step["simulation_admitted"], f"{label}.simulation_admitted") is not True
+    ):
+        raise ValueError(f"{label}.simulation_admitted must be true")
+    if (
+        require_wsteth_conservation
+        and "wsteth_conservation_verified" in step
+        and _require_bool(
+            step["wsteth_conservation_verified"],
+            f"{label}.wsteth_conservation_verified",
+        )
+        is not True
+    ):
+        raise ValueError(f"{label}.wsteth_conservation_verified must be true")
+
+
+def _extract_verified_minipool_gas_benchmark(
+    raw_bench: object,
+) -> tuple[dict[str, int | None], int, int]:
+    """Fail-closed verify Wave 44 ``minipool_gas_benchmark`` and extract 0d/1d/2d gas."""
+    label = "pbs_drill.minipool_gas_benchmark"
+    if not isinstance(raw_bench, Mapping):
+        raise ValueError(f"{label} must be a JSON object")
+    for flag, expected in _authority_flags().items():
+        if raw_bench.get(flag) is not expected:
+            raise ValueError(f"{label}.{flag} must be {expected!r}")
+    if "shadow_only" in raw_bench and raw_bench["shadow_only"] is not True:
+        raise ValueError(f"{label}.shadow_only must be true")
+    if _require_bool(raw_bench.get("enabled"), f"{label}.enabled") is not True:
+        raise ValueError(f"{label}.enabled must be true")
+    if _require_bool(raw_bench.get("passed"), f"{label}.passed") is not True:
+        raise ValueError(f"{label}.passed must be true")
+
+    raw_inv = raw_bench.get("inventory")
+    inv_label = f"{label}.inventory"
+    if not isinstance(raw_inv, Mapping):
+        raise ValueError(f"{inv_label} must be a JSON object")
+    if _require_bool(raw_inv.get("benchmarked"), f"{inv_label}.benchmarked") is not True:
+        raise ValueError(f"{inv_label}.benchmarked must be true")
+    if _require_bool(raw_inv.get("passed"), f"{inv_label}.passed") is not True:
+        raise ValueError(f"{inv_label}.passed must be true")
+
+    inv_0d = _require_strict_int(raw_inv.get("zero_d_gas"), f"{inv_label}.zero_d_gas", low=1)
+    inv_1d = _require_strict_int(raw_inv.get("one_d_gas"), f"{inv_label}.one_d_gas", low=inv_0d)
+    emp_1d = _require_strict_int(
+        raw_inv.get("empirical_1d_increment_gas"),
+        f"{inv_label}.empirical_1d_increment_gas",
+        low=0,
+    )
+    if emp_1d != inv_1d - inv_0d:
+        raise ValueError(
+            f"{inv_label}.empirical_1d_increment_gas ({emp_1d}) != "
+            f"one_d_gas - zero_d_gas ({inv_1d - inv_0d})"
+        )
+    if "zero_d" in raw_inv:
+        _verify_pbs_benchmark_step(
+            raw_inv["zero_d"],
+            expected_gas=inv_0d,
+            expected_minipools=0,
+            require_dust=True,
+            require_wsteth_conservation=False,
+            label=f"{inv_label}.zero_d",
+        )
+    if "one_d" in raw_inv:
+        _verify_pbs_benchmark_step(
+            raw_inv["one_d"],
+            expected_gas=inv_1d,
+            expected_minipools=1,
+            require_dust=True,
+            require_wsteth_conservation=False,
+            label=f"{inv_label}.one_d",
+        )
+
+    inv_2d = _require_opt_strict_int(raw_inv.get("two_d_gas"), f"{inv_label}.two_d_gas", low=inv_1d)
+    if inv_2d is None:
+        for null_key in (
+            "empirical_2d_increment_gas",
+            "marginal_2nd_minipool_gas",
+            "per_minipool_avg_2d_gas",
+            "two_d",
+        ):
+            if null_key in raw_inv and raw_inv[null_key] is not None:
+                raise ValueError(f"{inv_label}.{null_key} must be null when two_d_gas is null")
+        mp_add_inc = emp_1d
+    else:
+        emp_2d = _require_strict_int(
+            raw_inv.get("empirical_2d_increment_gas"),
+            f"{inv_label}.empirical_2d_increment_gas",
+            low=0,
+        )
+        if emp_2d != inv_2d - inv_0d:
+            raise ValueError(
+                f"{inv_label}.empirical_2d_increment_gas ({emp_2d}) != "
+                f"two_d_gas - zero_d_gas ({inv_2d - inv_0d})"
+            )
+        marg_2d = _require_strict_int(
+            raw_inv.get("marginal_2nd_minipool_gas"),
+            f"{inv_label}.marginal_2nd_minipool_gas",
+            low=0,
+        )
+        if marg_2d != inv_2d - inv_1d:
+            raise ValueError(
+                f"{inv_label}.marginal_2nd_minipool_gas ({marg_2d}) != "
+                f"two_d_gas - one_d_gas ({inv_2d - inv_1d})"
+            )
+        if "per_minipool_avg_2d_gas" in raw_inv:
+            avg_2d = _require_strict_int(
+                raw_inv["per_minipool_avg_2d_gas"],
+                f"{inv_label}.per_minipool_avg_2d_gas",
+                low=0,
+            )
+            if avg_2d != emp_2d // 2:
+                raise ValueError(
+                    f"{inv_label}.per_minipool_avg_2d_gas ({avg_2d}) != "
+                    f"empirical_2d_increment_gas // 2 ({emp_2d // 2})"
+                )
+        if "two_d" in raw_inv:
+            _verify_pbs_benchmark_step(
+                raw_inv["two_d"],
+                expected_gas=inv_2d,
+                expected_minipools=2,
+                require_dust=True,
+                require_wsteth_conservation=False,
+                label=f"{inv_label}.two_d",
+            )
+        mp_add_inc = marg_2d
+
+    min_mp_count = 2 if inv_2d is not None else 1
+    declared_mp_count: int | None = None
+    if "minipool_count" in raw_bench:
+        declared_mp_count = _require_strict_int(
+            raw_bench["minipool_count"], f"{label}.minipool_count", low=min_mp_count
+        )
+    if "minipools" in raw_bench:
+        raw_mps = raw_bench["minipools"]
+        if not isinstance(raw_mps, list) or len(raw_mps) < min_mp_count:
+            raise ValueError(f"{label}.minipools must be a list of >= {min_mp_count} addresses")
+        for idx, mp_addr in enumerate(raw_mps):
+            _require_nonempty_str(mp_addr, f"{label}.minipools[{idx}]")
+        if declared_mp_count is not None and len(raw_mps) != declared_mp_count:
+            raise ValueError(
+                f"{label}.minipool_count ({declared_mp_count}) != len(minipools) ({len(raw_mps)})"
+            )
+
+    bench_0d: dict[str, int | None] = {
+        "inventory": inv_0d,
+        "atomic_ekubo": None,
+        "atomic_wsteth_two_hop": None,
+    }
+    for mode in _PBS_ATOMIC_MODES:
+        raw_sec = raw_bench.get(mode)
+        if raw_sec is None:
+            continue
+        sec_label = f"{label}.{mode}"
+        if not isinstance(raw_sec, Mapping):
+            raise ValueError(f"{sec_label} must be a JSON object or null")
+        sec_benchmarked = _require_bool(raw_sec.get("benchmarked"), f"{sec_label}.benchmarked")
+        sec_passed = _require_bool(raw_sec.get("passed"), f"{sec_label}.passed")
+        if not sec_benchmarked:
+            if sec_passed:
+                raise ValueError(f"{sec_label}.passed cannot be true when benchmarked is false")
+            continue
+        if not sec_passed:
+            raise ValueError(f"{sec_label}.passed must be true when benchmarked is true")
+        a_0d = _require_strict_int(raw_sec.get("zero_d_gas"), f"{sec_label}.zero_d_gas", low=1)
+        a_1d = _require_strict_int(raw_sec.get("one_d_gas"), f"{sec_label}.one_d_gas", low=a_0d)
+        a_emp_1d = _require_strict_int(
+            raw_sec.get("empirical_1d_increment_gas"),
+            f"{sec_label}.empirical_1d_increment_gas",
+            low=0,
+        )
+        if a_emp_1d != a_1d - a_0d:
+            raise ValueError(
+                f"{sec_label}.empirical_1d_increment_gas ({a_emp_1d}) != "
+                f"one_d_gas - zero_d_gas ({a_1d - a_0d})"
+            )
+        require_wsteth = mode == "atomic_wsteth_two_hop"
+        if "zero_d" in raw_sec:
+            _verify_pbs_benchmark_step(
+                raw_sec["zero_d"],
+                expected_gas=a_0d,
+                expected_minipools=0,
+                require_dust=False,
+                require_wsteth_conservation=require_wsteth,
+                label=f"{sec_label}.zero_d",
+            )
+        if "one_d" in raw_sec:
+            _verify_pbs_benchmark_step(
+                raw_sec["one_d"],
+                expected_gas=a_1d,
+                expected_minipools=1,
+                require_dust=False,
+                require_wsteth_conservation=require_wsteth,
+                label=f"{sec_label}.one_d",
+            )
+        bench_0d[mode] = a_0d
+
+    return bench_0d, emp_1d, mp_add_inc
+
+
 def load_verified_pbs_drill(path: Path) -> tuple[dict[str, int | None], dict[str, Any]]:
-    """Load, verify ``report_sha256``, and extract verified Osaka packed 0d gas per executor."""
+    """Load, verify ``report_sha256``, and extract verified Osaka packed 0d/1d/2d gas."""
     raw_bytes = _read_bounded_file(path, "--pbs-drill-json")
     file_sha = sha256_hex(raw_bytes)
     parsed = strict_json_loads(raw_bytes, "--pbs-drill-json")
@@ -777,6 +1021,8 @@ def load_verified_pbs_drill(path: Path) -> tuple[dict[str, int | None], dict[str
         "inventory": None,
         "atomic_ekubo": None,
         "atomic_wsteth_two_hop": None,
+        "minipool_gas_increment": None,
+        "additional_minipool_gas_increment": None,
     }
     declared_atomic = summary.get("executed_atomic_gas_used")
     if declared_atomic is not None:
@@ -838,6 +1084,16 @@ def load_verified_pbs_drill(path: Path) -> tuple[dict[str, int | None], dict[str
         extracted["inventory"] = inventory_scenario_gas
     else:
         extracted["inventory"] = _lower_median(observed_inv)
+
+    if "minipool_gas_benchmark" in parsed:
+        bench_0d, emp_1d, mp_add_inc = _extract_verified_minipool_gas_benchmark(
+            parsed["minipool_gas_benchmark"]
+        )
+        extracted["minipool_gas_increment"] = emp_1d
+        extracted["additional_minipool_gas_increment"] = mp_add_inc
+        for mode in _PBS_EXECUTOR_MODES:
+            if bench_0d[mode] is not None:
+                extracted[mode] = bench_0d[mode]
 
     digest_entry: dict[str, Any] = {
         "filename": path.name,
@@ -904,12 +1160,36 @@ def _resolve_gas_parameter(
     pbs_value: int | None,
     default_value: int,
     label: str,
+    low: int = 1,
 ) -> tuple[int, str]:
     if explicit_value is not None:
-        return _require_strict_int(explicit_value, label, low=1), "cli_override"
+        return _require_strict_int(explicit_value, label, low=low), "cli_override"
     if pbs_value is not None:
-        return _require_strict_int(pbs_value, label, low=1), "pbs_drill"
+        return _require_strict_int(pbs_value, label, low=low), "pbs_drill"
     return default_value, "default"
+
+
+def compute_packed_counterfactual_gas(
+    base_0d_gas: int,
+    minipool_count: int,
+    *,
+    minipool_gas_increment: int,
+    additional_minipool_gas_increment: int,
+) -> int:
+    """Compute pure-integer dual-tier packed gas for ``0d / 1d / 2d+`` minipools."""
+    base_0d = _require_strict_int(base_0d_gas, "base_0d_gas", low=1)
+    mp_count = _require_strict_int(minipool_count, "minipool_count", low=0)
+    first_inc = _require_strict_int(minipool_gas_increment, "minipool_gas_increment", low=0)
+    add_inc = _require_strict_int(
+        additional_minipool_gas_increment,
+        "additional_minipool_gas_increment",
+        low=0,
+    )
+    if mp_count == 0:
+        return base_0d
+    if mp_count == 1:
+        return base_0d + first_inc
+    return base_0d + first_inc + (mp_count - 1) * add_inc
 
 
 def _summarize_counterfactual_entries(
@@ -963,6 +1243,7 @@ def build_inflow_event_backtest(
     ekubo_0d_gas: int | None = None,
     wsteth_0d_gas: int | None = None,
     minipool_gas_increment: int | None = None,
+    additional_minipool_gas_increment: int | None = None,
 ) -> dict[str, Any]:
     """Run zero-RPC pure-integer inflow-event stratification and counterfactual packed backtest."""
     panel, panel_digest = load_verified_panel(panel_json)
@@ -975,6 +1256,8 @@ def build_inflow_event_backtest(
         "inventory": None,
         "atomic_ekubo": None,
         "atomic_wsteth_two_hop": None,
+        "minipool_gas_increment": None,
+        "additional_minipool_gas_increment": None,
     }
     pbs_digest: dict[str, Any] | None = None
     if pbs_drill_json is not None:
@@ -998,22 +1281,45 @@ def build_inflow_event_backtest(
         default_value=DEFAULT_WSTETH_0D_GAS,
         label="--wsteth-0d-gas",
     )
-    if minipool_gas_increment is not None:
-        mp_inc = _require_strict_int(minipool_gas_increment, "--minipool-gas-increment", low=0)
-        mp_inc_src = "cli_override"
+    mp_inc, mp_inc_src = _resolve_gas_parameter(
+        explicit_value=minipool_gas_increment,
+        pbs_value=pbs_gas["minipool_gas_increment"],
+        default_value=DEFAULT_MINIPOOL_GAS_INCREMENT,
+        label="--minipool-gas-increment",
+        low=0,
+    )
+    if additional_minipool_gas_increment is not None:
+        mp_add_inc = _require_strict_int(
+            additional_minipool_gas_increment,
+            "--additional-minipool-gas-increment",
+            low=0,
+        )
+        mp_add_inc_src = "cli_override"
+    elif minipool_gas_increment is not None:
+        mp_add_inc = mp_inc
+        mp_add_inc_src = "cli_override"
+    elif pbs_gas["additional_minipool_gas_increment"] is not None:
+        mp_add_inc = _require_strict_int(
+            pbs_gas["additional_minipool_gas_increment"],
+            "--additional-minipool-gas-increment",
+            low=0,
+        )
+        mp_add_inc_src = "pbs_drill"
     else:
-        mp_inc = DEFAULT_MINIPOOL_GAS_INCREMENT
-        mp_inc_src = "default"
+        mp_add_inc = DEFAULT_ADDITIONAL_MINIPOOL_GAS_INCREMENT
+        mp_add_inc_src = "default"
 
     gas_model: dict[str, Any] = {
         "inventory_0d_gas": inv_0d,
         "ekubo_0d_gas": ekubo_0d,
         "wsteth_0d_gas": wsteth_0d,
         "minipool_gas_increment": mp_inc,
+        "additional_minipool_gas_increment": mp_add_inc,
         "inventory_0d_gas_source": inv_src,
         "ekubo_0d_gas_source": ekubo_src,
         "wsteth_0d_gas_source": wsteth_src,
         "minipool_gas_increment_source": mp_inc_src,
+        "additional_minipool_gas_increment_source": mp_add_inc_src,
         "elevated_base_fee_threshold_wei": ELEVATED_BASE_FEE_WEI,
         "counterfactual_caveat": COUNTERFACTUAL_CAVEAT,
     }
@@ -1133,7 +1439,12 @@ def build_inflow_event_backtest(
         if bucket in _PACKED_EVALUATED_BUCKET_SET:
             route_class = classify_receipt_route(receipt)
             cf_route_counts[route_class] += 1
-            our_gas = base_0d_gas_by_route[route_class] + minipool_count * mp_inc
+            our_gas = compute_packed_counterfactual_gas(
+                base_0d_gas_by_route[route_class],
+                minipool_count,
+                minipool_gas_increment=mp_inc,
+                additional_minipool_gas_increment=mp_add_inc,
+            )
             row = (receipt.gas_used, our_gas, receipt.effective_gas_price_wei, base_fee)
             cf_rows_by_bucket[bucket].append(row)
             cf_rows_all.append(row)
@@ -1311,9 +1622,16 @@ def _verify_input_digests(
 
 
 def _verify_gas_model(raw: object) -> bool:
-    if not isinstance(raw, Mapping) or set(raw) != _GAS_MODEL_KEYS:
+    if not isinstance(raw, Mapping):
         return False
-    return (
+    keys = set(raw)
+    if keys == _GAS_MODEL_LEGACY_KEYS:
+        has_dual_tier = False
+    elif keys == _GAS_MODEL_KEYS:
+        has_dual_tier = True
+    else:
+        return False
+    base_ok = (
         _is_pos_int(raw["inventory_0d_gas"])
         and _is_pos_int(raw["ekubo_0d_gas"])
         and _is_pos_int(raw["wsteth_0d_gas"])
@@ -1327,6 +1645,14 @@ def _verify_gas_model(raw: object) -> bool:
         and type(raw["counterfactual_caveat"]) is str
         and bool(raw["counterfactual_caveat"].strip())
     )
+    if not base_ok:
+        return False
+    if has_dual_tier:
+        return (
+            _is_nonneg_int(raw["additional_minipool_gas_increment"])
+            and raw["additional_minipool_gas_increment_source"] in _GAS_INCREMENT_SOURCES
+        )
+    return True
 
 
 def _verify_counterfactual_entry(raw: object) -> tuple[int, int, int, int, int] | None:
@@ -1729,6 +2055,18 @@ def render_inflow_event_backtest_markdown(report: Mapping[str, Any]) -> str:
             f"{b['early_block_tx_index_le_3_count']:,} |"
         )
 
+    mp_gas_summary = (
+        f"`minipool_gas_increment={gm['minipool_gas_increment']:,}` "
+        f"(1st, `{gm['minipool_gas_increment_source']}`), "
+        f"`additional_minipool_gas_increment={gm['additional_minipool_gas_increment']:,}` "
+        f"(2nd+, `{gm['additional_minipool_gas_increment_source']}`)"
+        if "additional_minipool_gas_increment" in gm
+        else (
+            f"`minipool_gas_increment={gm['minipool_gas_increment']:,}` "
+            f"(`{gm['minipool_gas_increment_source']}`)"
+        )
+    )
+
     lines.extend(
         [
             "",
@@ -1755,9 +2093,7 @@ def render_inflow_event_backtest_markdown(report: Mapping[str, Any]) -> str:
                 f"- Packed Gas Parameters: `inventory_0d={gm['inventory_0d_gas']:,}` "
                 f"(`{gm['inventory_0d_gas_source']}`), `ekubo_0d={gm['ekubo_0d_gas']:,}` "
                 f"(`{gm['ekubo_0d_gas_source']}`), `wsteth_0d={gm['wsteth_0d_gas']:,}` "
-                f"(`{gm['wsteth_0d_gas_source']}`), "
-                f"`minipool_gas_increment={gm['minipool_gas_increment']:,}` "
-                f"(`{gm['minipool_gas_increment_source']}`)"
+                f"(`{gm['wsteth_0d_gas_source']}`), {mp_gas_summary}"
             ),
             (
                 f"- Route Class Mix (`0d-2d`): "
@@ -1866,7 +2202,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional sealed oasis.reth-dynamic-pbs-drill.v1 JSON "
-            "(report_sha256 verified; overrides default 0d gas unless explicit CLI gas flags set)."
+            "(report_sha256 verified; overrides default 0d gas and Wave 44 minipool_gas_benchmark "
+            "1st/2nd+ increments unless explicit CLI gas flags are set)."
         ),
     )
     parser.add_argument(
@@ -1901,8 +2238,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            f"Additional gas per bundled minipool distributeBalance() call "
-            f"(default {DEFAULT_MINIPOOL_GAS_INCREMENT})."
+            f"Gas increment for the 1st bundled minipool distributeBalance() call "
+            f"(default {DEFAULT_MINIPOOL_GAS_INCREMENT}; also applies flat to 2nd+ minipools "
+            "when --additional-minipool-gas-increment is omitted)."
+        ),
+    )
+    parser.add_argument(
+        "--additional-minipool-gas-increment",
+        type=int,
+        default=None,
+        help=(
+            f"Marginal gas increment for each 2nd+ bundled minipool distributeBalance() call "
+            f"(default {DEFAULT_ADDITIONAL_MINIPOOL_GAS_INCREMENT}; overrides --pbs-drill-json "
+            "minipool_gas_benchmark marginal 2nd-minipool gas when specified)."
         ),
     )
     parser.add_argument(
@@ -1940,6 +2288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ekubo_0d_gas=args.ekubo_0d_gas,
             wsteth_0d_gas=args.wsteth_0d_gas,
             minipool_gas_increment=args.minipool_gas_increment,
+            additional_minipool_gas_increment=args.additional_minipool_gas_increment,
         )
         markdown_text = (
             render_inflow_event_backtest_markdown(report) if args.markdown_out is not None else None

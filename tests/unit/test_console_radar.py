@@ -42,12 +42,14 @@ from .test_server_radar_api import (
     _valid_reth_deposit_probe,
     _valid_reth_inflow_backtest,
     _valid_reth_minipool_oracle,
+    _valid_reth_minipool_scan,
     _valid_reth_route_arbiter,
     _valid_reth_wsteth_forward,
     _valid_route_arbiter_rust_parity,
     _valid_size_sweep_rust_parity,
     _valid_tri_rust_parity,
     _valid_wave35_reth_campaign_attribution,
+    _valid_wave45_dual_tier_inflow_backtest,
     _write_radar_bundle,
 )
 
@@ -3457,6 +3459,190 @@ for (const bad of badBundles) {
         cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         text=True,
         input=json.dumps({"w44": w44_bundle, "w43": w43_bundle}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave45_minipool_scan_and_dual_tier_gas_render_pure_dom_and_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Wave 45 12th artifact & dual-tier gas render pure DOM (0 innerHTML) & wipe on tamper."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    # 1. Wave 45 bundle with dual-tier inflow backtest + 12th minipool scan artifact.
+    w45_report = _v2_report()
+    w45_report["reth_inflow_backtest"] = _valid_wave45_dual_tier_inflow_backtest()
+    w45_report["reth_minipool_scan"] = _valid_reth_minipool_scan()
+    w45_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w45-minipool-scan",
+        w45_report,
+        manifest_overrides={
+            "reth_inflow_backtest_sha256": w45_report["reth_inflow_backtest"]["report_sha256"],
+            "reth_minipool_scan_sha256": w45_report["reth_minipool_scan"]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w45_dir) as client:
+        w45_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Legacy Wave 44 bundle (10-key gas_model, omitting reth_minipool_scan).
+    w44_report = _v2_report()
+    w44_report["reth_inflow_backtest"] = _valid_reth_inflow_backtest()
+    w44_report["reth_deposit_probe"] = _valid_reth_deposit_probe()
+    w44_dir, _ = _write_radar_bundle(tmp_path / "radar-ui-w45-legacy-w44", w44_report)
+    with _radar_client(tmp_path, w44_dir) as client:
+        w44_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w45, w44} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w45['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w45;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w45Pattern = new RegExp([
+  'Active Minipool Scan \\(Sampled / Eligible\\)',
+  'Top-1 / Top-8 Distributable Protocol ETH',
+  'Refund-Only & >=8 ETH Exclusions',
+  'Empirical Minipool Gas \\(51\\.5k / 44\\.9k\\)',
+  'Dual-Tier Minipool Gas \\(1st / 2nd\\+\\)',
+].join('|'));
+
+// 1. Valid Wave 45 bundle renders dual-tier inflow gas & all 4 active minipool scan KPI cards.
+await loadRadar();
+const stats = text('reth-stats');
+assert.match(stats, /Dual-Tier Minipool Gas \(1st \/ 2nd\+\)/);
+assert.match(stats, /\+51,481 \(pbs_drill\) \/ \+44,932 \(pbs_drill\) gas/);
+assert.match(stats, /Active Minipool Scan \(Sampled \/ Eligible\)/);
+assert.match(stats, /128 sampled · 3 eligible/);
+assert.match(stats, /Top-1 \/ Top-8 Distributable Protocol ETH/);
+assert.match(stats, /top1 1\.935000 ETH · top8 2\.235322 ETH/);
+assert.match(stats, /Refund-Only & >=8 ETH Exclusions/);
+assert.match(stats, /refund-only: 6 · >=8 ETH: 1/);
+assert.match(stats, /Empirical Minipool Gas \(51\.5k \/ 44\.9k\)/);
+assert.match(stats, /51,481\/44,932 gas/);
+assert.match(
+  text('reth-detail'),
+  /dual_tier_gas=1st:\+51,481\(pbs_drill\),2nd\+:\+44,932\(pbs_drill\)/
+);
+assert.match(text('reth-detail'), /Active Minipool Scan \[shadow_only \/ non-direct-gate\]/);
+assert.match(text('reth-detail'), /Active Minipool Economics \(51\.5k\/44\.9k Gas Ref\)/);
+assert.match(text('reth-gates'), /Active Minipool Scan \(Live Multicall3\)/);
+assert.match(text('reth-gates'), /Active Minipool Economics \(51\.5k\/44\.9k\)/);
+
+// 2. Legacy Wave 44 bundle omits all Wave 45 dual-tier & minipool scan labels.
+bundle = w44;
+await loadRadar();
+assert.doesNotMatch(details(), w45Pattern);
+
+// 3. Fail-closed tamper matrix wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w45, 'reth_minipool_scan', ms => {
+    ms.schema = 'oasis.reth-active-minipool-scan.v99';
+  }),
+  mutateAllThree(w45, 'reth_minipool_scan', ms => { ms.execution_eligible = true; }),
+  mutateAllThree(w45, 'reth_minipool_scan', ms => { ms.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w45, 'reth_minipool_scan', ms => { ms.provenance.requests_used = 8.5; }),
+  mutateAllThree(w45, 'reth_minipool_scan', ms => {
+    ms.provenance.minipool_manager_address = '0x0000000000000000000000000000000000000000';
+  }),
+  mutateAllThree(w45, 'reth_minipool_scan', ms => { ms.provenance.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w45, 'reth_minipool_scan', ms => {
+    ms.network_state.existing_max_burnable_reth_wei = '0';
+  }),
+  mutateAllThree(w45, 'reth_minipool_scan', ms => {
+    ms.scan_summary.excluded_refund_only_count = 5;
+  }),
+  mutateAllThree(w45, 'reth_minipool_scan', ms => {
+    ms.scan_summary.empirical_first_minipool_gas = 18500;
+  }),
+  mutateAllThree(w45, 'reth_minipool_scan', ms => { ms.top_candidates.reverse(); }),
+  mutateOne(w45, 'summary', 'reth_minipool_scan', ms => {
+    ms.scan_summary.minipools_sampled = 99;
+  }),
+  mutateAllThree(w45, 'reth_inflow_backtest', ib => {
+    delete ib.gas_model.additional_minipool_gas_increment_source;
+  }),
+  mutateAllThree(w45, 'reth_inflow_backtest', ib => {
+    ib.gas_model.additional_minipool_gas_increment_source = 'bogus';
+  }),
+  {...w45, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w45;
+  await loadRadar();
+  assert.match(text('reth-stats'), /Active Minipool Scan \(Sampled \/ Eligible\)/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w45Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps({"w45": w45_bundle, "w44": w44_bundle}),
         capture_output=True,
         timeout=10,
         check=False,
