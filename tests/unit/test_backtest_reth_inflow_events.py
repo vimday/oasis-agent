@@ -32,6 +32,7 @@ from scripts.analyze_reth_campaign_attribution import (
     verify_campaign_attribution_report,
 )
 from scripts.backtest_reth_inflow_events import (
+    DEFAULT_ADDITIONAL_MINIPOOL_GAS_INCREMENT,
     DEFAULT_EKUBO_0D_GAS,
     DEFAULT_INVENTORY_0D_GAS,
     DEFAULT_MINIPOOL_GAS_INCREMENT,
@@ -42,7 +43,9 @@ from scripts.backtest_reth_inflow_events import (
     PBS_DRILL_SCHEMA,
     build_inflow_event_backtest,
     classify_receipt_route,
+    compute_packed_counterfactual_gas,
     count_minipool_inflows,
+    load_verified_pbs_drill,
     main,
     minipool_bucket_name,
     render_inflow_event_backtest_markdown,
@@ -119,7 +122,7 @@ def _build_rich_panel_dict() -> dict[str, Any]:
     # 3) tx3 (blk 26_700_020, tx_index=2): 1d Ekubo, gas=350k, bf=500M, pf=100M, eff=600M
     #    (same block as tx2 -> multi_burn_blocks)
     # 4) tx4 (blk 26_700_030, tx_index=5): 1d UniV4, gas=200k, bf=200M, pf=0, eff=200M
-    #    (our packed ekubo 1d = 192_672 + 18_500 = 211_172 > 200_000 -> does NOT beat observed!)
+    #    (our packed ekubo 1d = 192_766 + 51_481 = 244_247 > 200_000 -> does NOT beat observed!)
     # 5) tx5 (blk 26_700_040, tx_index=1): 2d wstETH 2-hop, gas=450k, bf=350M, pf=25M, eff=375M
     # 6) tx6 (blk 26_700_050, tx_index=12): 2d UniV3, gas=320k, bf=150M, pf=10M, eff=160M
     #    (has TWO TokensBurned logs in same tx -> tests summing burns per tx + multi_burn_blocks)
@@ -464,8 +467,9 @@ def _sample_attribution_doc(
 def _sample_pbs_drill_doc(
     *,
     inventory_gas: int | None = 145_000,
-    ekubo_gas: int = 190_000,
-    wsteth_gas: int = 260_000,
+    ekubo_gas: int | None = 190_000,
+    wsteth_gas: int | None = 260_000,
+    minipool_gas_benchmark: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     inv_exec: dict[str, Any] = (
         {
@@ -476,6 +480,26 @@ def _sample_pbs_drill_doc(
             "dust_sentinel_preserved": True,
         }
         if inventory_gas is not None
+        else {"executed_on_fork": False}
+    )
+    ekubo_exec: dict[str, Any] = (
+        {
+            "executed_on_fork": True,
+            "status": 1,
+            "gas_used": ekubo_gas,
+            "zero_wei_residuals": True,
+        }
+        if ekubo_gas is not None
+        else {"executed_on_fork": False}
+    )
+    wsteth_exec: dict[str, Any] = (
+        {
+            "executed_on_fork": True,
+            "status": 1,
+            "gas_used": wsteth_gas,
+            "zero_wei_residuals": True,
+        }
+        if wsteth_gas is not None
         else {"executed_on_fork": False}
     )
     summary: dict[str, Any] = {
@@ -494,7 +518,9 @@ def _sample_pbs_drill_doc(
     }
     if inventory_gas is not None:
         summary["executed_inventory_gas_used"] = inventory_gas
-        summary["all_three_paths_executed_onchain"] = True
+        summary["all_three_paths_executed_onchain"] = (
+            ekubo_gas is not None and wsteth_gas is not None
+        )
 
     body: dict[str, Any] = {
         "schema": PBS_DRILL_SCHEMA,
@@ -510,29 +536,19 @@ def _sample_pbs_drill_doc(
         "fork_provenance": {
             "hardfork": "osaka",
             "chain_id": 1,
-            "fork_block_number": 26_741_022,
+            "fork_block_number": 26_742_094,
             "fork_block_hash": "0x" + "cd" * 32,
         },
         "scenarios": {
             "regime_low_base_fee": {
                 "passed": True,
                 "pbs_selection": {"executor_mode": "atomic_wsteth_two_hop"},
-                "execution": {
-                    "executed_on_fork": True,
-                    "status": 1,
-                    "gas_used": wsteth_gas,
-                    "zero_wei_residuals": True,
-                },
+                "execution": wsteth_exec,
             },
             "regime_normal_base_fee": {
                 "passed": True,
                 "pbs_selection": {"executor_mode": "atomic_ekubo"},
-                "execution": {
-                    "executed_on_fork": True,
-                    "status": 1,
-                    "gas_used": ekubo_gas,
-                    "zero_wei_residuals": True,
-                },
+                "execution": ekubo_exec,
             },
             "regime_high_base_fee_inventory": {
                 "passed": True,
@@ -542,7 +558,158 @@ def _sample_pbs_drill_doc(
         },
         "summary": summary,
     }
+    if minipool_gas_benchmark is not None:
+        body["minipool_gas_benchmark"] = minipool_gas_benchmark
     return {**body, "report_sha256": sha256_hex(canonical_json(body))}
+
+
+def _sample_minipool_gas_benchmark(
+    *,
+    inv_0d: int = 147_475,
+    inv_1d: int = 198_956,
+    inv_2d: int | None = 243_888,
+    ekubo_0d: int | None = 192_766,
+    ekubo_1d: int | None = 244_312,
+    ekubo_skipped: bool = False,
+    wsteth_0d: int | None = 264_310,
+    wsteth_1d: int | None = 315_868,
+) -> dict[str, Any]:
+    mp0 = "0x" + "11" * 20
+    mp1 = "0x" + "22" * 20
+    minipools = [mp0, mp1] if inv_2d is not None else [mp0]
+    emp_1d = inv_1d - inv_0d
+    emp_2d = None if inv_2d is None else (inv_2d - inv_0d)
+    avg_2d = None if emp_2d is None else (emp_2d // 2)
+    marg_2d = None if inv_2d is None else (inv_2d - inv_1d)
+
+    def _inv_step(path_name: str, mps: list[str], gas_used: int) -> dict[str, Any]:
+        return {
+            "path": path_name,
+            "calldata_bytes": 68 + 32 * len(mps),
+            "minipools": mps,
+            "tx_hash": _tx_hash(100 + len(mps)),
+            "status": 1,
+            "gas_used": gas_used,
+            "reth_collateral_before_wei": 10**18,
+            "reth_collateral_after_wei": 10**18,
+            "reth_collateral_delta_wei": 0 if not mps else 356_250_000_000_000_000 * len(mps),
+            "zero_wei_residuals": True,
+            "dust_sentinel_preserved": True,
+            "access_list_entries": 2,
+            "simulation_admitted": True,
+        }
+
+    inv_section: dict[str, Any] = {
+        "benchmarked": True,
+        "passed": True,
+        "base_fee_wei": 10_000_000,
+        "zero_d_gas": inv_0d,
+        "one_d_gas": inv_1d,
+        "two_d_gas": inv_2d,
+        "empirical_1d_increment_gas": emp_1d,
+        "empirical_2d_increment_gas": emp_2d,
+        "per_minipool_avg_2d_gas": avg_2d,
+        "marginal_2nd_minipool_gas": marg_2d,
+        "zero_d": _inv_step("executeInventoryBurnPacked", [], inv_0d),
+        "one_d": _inv_step("executeInventoryBurnPacked1", [mp0], inv_1d),
+        "two_d": (
+            None if inv_2d is None else _inv_step("executeInventoryBurnPacked2", [mp0, mp1], inv_2d)
+        ),
+    }
+
+    ekubo_section: dict[str, Any] | None
+    if ekubo_skipped:
+        ekubo_section = {
+            "benchmarked": False,
+            "passed": False,
+            "skipped_reason": "live_quote_not_profitable",
+            "live_quote_executable_positive_spread": False,
+        }
+    elif ekubo_0d is not None and ekubo_1d is not None:
+        ekubo_section = {
+            "benchmarked": True,
+            "passed": True,
+            "base_fee_wei": 10_000_000,
+            "zero_d_gas": ekubo_0d,
+            "one_d_gas": ekubo_1d,
+            "empirical_1d_increment_gas": ekubo_1d - ekubo_0d,
+            "zero_d": {
+                "path": "executeAtomicBurnEkuboPacked",
+                "calldata_bytes": 100,
+                "minipools": [],
+                "tx_hash": _tx_hash(200),
+                "status": 1,
+                "gas_used": ekubo_0d,
+                "zero_wei_residuals": True,
+                "simulation_admitted": True,
+            },
+            "one_d": {
+                "path": "executeAtomicBurnEkuboPacked1",
+                "calldata_bytes": 132,
+                "minipools": [mp0],
+                "tx_hash": _tx_hash(201),
+                "status": 1,
+                "gas_used": ekubo_1d,
+                "zero_wei_residuals": True,
+                "simulation_admitted": True,
+            },
+        }
+    else:
+        ekubo_section = None
+
+    wsteth_section: dict[str, Any] | None
+    if wsteth_0d is not None and wsteth_1d is not None:
+        wsteth_section = {
+            "benchmarked": True,
+            "passed": True,
+            "base_fee_wei": 10_000_000,
+            "zero_d_gas": wsteth_0d,
+            "one_d_gas": wsteth_1d,
+            "empirical_1d_increment_gas": wsteth_1d - wsteth_0d,
+            "zero_d": {
+                "path": "executeAtomicBurnWstEthTwoHopPacked",
+                "calldata_bytes": 164,
+                "minipools": [],
+                "tx_hash": _tx_hash(300),
+                "status": 1,
+                "gas_used": wsteth_0d,
+                "zero_wei_residuals": True,
+                "simulation_admitted": True,
+                "wsteth_conservation_verified": True,
+            },
+            "one_d": {
+                "path": "executeAtomicBurnWstEthTwoHopPacked1",
+                "calldata_bytes": 196,
+                "minipools": [mp0],
+                "tx_hash": _tx_hash(301),
+                "status": 1,
+                "gas_used": wsteth_1d,
+                "zero_wei_residuals": True,
+                "simulation_admitted": True,
+                "wsteth_conservation_verified": True,
+            },
+        }
+    else:
+        wsteth_section = None
+
+    return {
+        "enabled": True,
+        "passed": True,
+        "shadow_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+        "snapshot_block_number": 26_742_106,
+        "snapshot_block_hash": "0x" + "ef" * 32,
+        "minipools": minipools,
+        "minipool_count": len(minipools),
+        "fund_minipools_wei": 500_000_000_000_000_000,
+        "use_access_list": True,
+        "inventory": inv_section,
+        "atomic_ekubo": ekubo_section,
+        "atomic_wsteth_two_hop": wsteth_section,
+    }
 
 
 def _write_json(path: Path, doc: dict[str, Any]) -> Path:
@@ -648,13 +815,24 @@ def test_build_inflow_event_backtest_exact_metrics(tmp_path: Path) -> None:
     assert report["promotion_evaluated"] is False
     assert report["counts_toward_direct_5bps_gate"] is False
 
-    # Gas model defaults
+    # Gas model defaults (Wave 44/45 empirical Osaka block 26,742,094 dual-tier model)
+    assert DEFAULT_INVENTORY_0D_GAS == 147_475
+    assert DEFAULT_EKUBO_0D_GAS == 192_766
+    assert DEFAULT_WSTETH_0D_GAS == 264_310
+    assert DEFAULT_MINIPOOL_GAS_INCREMENT == 51_481
+    assert DEFAULT_ADDITIONAL_MINIPOOL_GAS_INCREMENT == 44_932
+
     gm = report["gas_model"]
-    assert gm["inventory_0d_gas"] == DEFAULT_INVENTORY_0D_GAS
-    assert gm["ekubo_0d_gas"] == DEFAULT_EKUBO_0D_GAS
-    assert gm["wsteth_0d_gas"] == DEFAULT_WSTETH_0D_GAS
-    assert gm["minipool_gas_increment"] == DEFAULT_MINIPOOL_GAS_INCREMENT
+    assert gm["inventory_0d_gas"] == 147_475
+    assert gm["ekubo_0d_gas"] == 192_766
+    assert gm["wsteth_0d_gas"] == 264_310
+    assert gm["minipool_gas_increment"] == 51_481
+    assert gm["additional_minipool_gas_increment"] == 44_932
     assert gm["inventory_0d_gas_source"] == "default"
+    assert gm["ekubo_0d_gas_source"] == "default"
+    assert gm["wsteth_0d_gas_source"] == "default"
+    assert gm["minipool_gas_increment_source"] == "default"
+    assert gm["additional_minipool_gas_increment_source"] == "default"
     assert gm["elevated_base_fee_threshold_wei"] == ELEVATED_BASE_FEE_WEI
 
     # Headline dominance across 8 receipts: 0d=1, 1d=3, 2d=2, 3d=1, 4d_plus=1
@@ -735,18 +913,19 @@ def test_build_inflow_event_backtest_exact_metrics(tmp_path: Path) -> None:
         "burns_per_1000_blocks_bps": 100_000,
     }
 
-    # Counterfactual packed gas edge (0d / 1d / 2d = 6 receipts):
-    # tx1 (0d inv): our=147_395 vs obs=180_000 -> delta=-32_605, saved=32_605
-    #   bf_sav=32_605*80M, eff_sav=32_605*80M, elev=0
-    # tx2 (1d inv): our=165_895 vs obs=275_000 -> delta=-109_105, saved=109_105
-    #   bf_sav=109_105*400M, eff_sav=109_105*450M, elev=109_105*400M
-    # tx3 (1d ekubo): our=211_172 vs obs=350_000 -> delta=-138_828, saved=138_828
-    #   bf_sav=138_828*500M, eff_sav=138_828*600M, elev=138_828*500M
-    # tx4 (1d univ4->ekubo): our=211_172 vs obs=200_000 -> delta=+11_172, saved=0
-    # tx5 (2d wsteth): our=301_170 vs obs=450_000 -> delta=-148_830, saved=148_830
-    #   bf_sav=148_830*350M, eff_sav=148_830*375M, elev=148_830*350M
-    # tx6 (2d univ3->ekubo): our=229_672 vs obs=320_000 -> delta=-90_328, saved=90_328
-    #   bf_sav=90_328*150M, eff_sav=90_328*160M, elev=0
+    # Counterfactual packed gas edge (0d / 1d / 2d = 6 receipts) under dual-tier defaults:
+    #   0d = base_0d, 1d = base_0d + 51_481, 2d = base_0d + 51_481 + 44_932 (= base_0d + 96_413)
+    # tx1 (0d inv): our=147_475 vs obs=180_000 -> delta=-32_525, saved=32_525
+    #   bf_sav=32_525*80M, eff_sav=32_525*80M, elev=0
+    # tx2 (1d inv): our=198_956 vs obs=275_000 -> delta=-76_044, saved=76_044
+    #   bf_sav=76_044*400M, eff_sav=76_044*450M, elev=76_044*400M
+    # tx3 (1d ekubo): our=244_247 vs obs=350_000 -> delta=-105_753, saved=105_753
+    #   bf_sav=105_753*500M, eff_sav=105_753*600M, elev=105_753*500M
+    # tx4 (1d univ4->ekubo): our=244_247 vs obs=200_000 -> delta=+44_247, saved=0
+    # tx5 (2d wsteth): our=264_310+51_481+44_932=360_723 vs obs=450_000 -> delta=-89_277
+    #   bf_sav=89_277*350M, eff_sav=89_277*375M, elev=89_277*350M
+    # tx6 (2d univ3->ekubo): our=192_766+51_481+44_932=289_179 vs obs=320_000 -> delta=-30_821
+    #   bf_sav=30_821*150M, eff_sav=30_821*160M, elev=0
     cf = report["counterfactual_packed_gas_edge"]
     assert cf["is_counterfactual"] is True
     assert cf["executable_profit_guarantee"] is False
@@ -760,18 +939,18 @@ def test_build_inflow_event_backtest_exact_metrics(tmp_path: Path) -> None:
     assert b0["receipts_evaluated"] == 1
     assert b0["gas_beats_observed_count"] == 1
     assert b0["gas_beats_observed_share_bps"] == 10_000
-    assert b0["median_gas_delta"] == -32_605
-    assert b0["total_base_fee_savings_wei"] == str(32_605 * 80_000_000)
-    assert b0["total_effective_fee_savings_wei"] == str(32_605 * 80_000_000)
+    assert b0["median_gas_delta"] == -32_525
+    assert b0["total_base_fee_savings_wei"] == str(32_525 * 80_000_000)
+    assert b0["total_effective_fee_savings_wei"] == str(32_525 * 80_000_000)
     assert b0["elevated_base_fee_ge_0_3_gwei_savings_wei"] == "0"
 
     b1 = cf["by_bucket"]["1d"]
     assert b1["receipts_evaluated"] == 3
     assert b1["gas_beats_observed_count"] == 2
     assert b1["gas_beats_observed_share_bps"] == 6_666
-    assert b1["median_gas_delta"] == -109_105
-    exp_1d_bf = 109_105 * 400_000_000 + 138_828 * 500_000_000
-    exp_1d_eff = 109_105 * 450_000_000 + 138_828 * 600_000_000
+    assert b1["median_gas_delta"] == -76_044
+    exp_1d_bf = 76_044 * 400_000_000 + 105_753 * 500_000_000
+    exp_1d_eff = 76_044 * 450_000_000 + 105_753 * 600_000_000
     assert b1["total_base_fee_savings_wei"] == str(exp_1d_bf)
     assert b1["total_effective_fee_savings_wei"] == str(exp_1d_eff)
     assert b1["elevated_base_fee_ge_0_3_gwei_savings_wei"] == str(exp_1d_bf)
@@ -780,11 +959,11 @@ def test_build_inflow_event_backtest_exact_metrics(tmp_path: Path) -> None:
     assert b2["receipts_evaluated"] == 2
     assert b2["gas_beats_observed_count"] == 2
     assert b2["gas_beats_observed_share_bps"] == 10_000
-    # Lower median of [-148_830, -90_328] is -148_830
-    assert b2["median_gas_delta"] == -148_830
-    exp_2d_bf = 148_830 * 350_000_000 + 90_328 * 150_000_000
-    exp_2d_eff = 148_830 * 375_000_000 + 90_328 * 160_000_000
-    exp_2d_elev = 148_830 * 350_000_000
+    # Lower median of [-89_277, -30_821] is -89_277
+    assert b2["median_gas_delta"] == -89_277
+    exp_2d_bf = 89_277 * 350_000_000 + 30_821 * 150_000_000
+    exp_2d_eff = 89_277 * 375_000_000 + 30_821 * 160_000_000
+    exp_2d_elev = 89_277 * 350_000_000
     assert b2["total_base_fee_savings_wei"] == str(exp_2d_bf)
     assert b2["total_effective_fee_savings_wei"] == str(exp_2d_eff)
     assert b2["elevated_base_fee_ge_0_3_gwei_savings_wei"] == str(exp_2d_elev)
@@ -793,13 +972,82 @@ def test_build_inflow_event_backtest_exact_metrics(tmp_path: Path) -> None:
     assert tot["receipts_evaluated"] == 6
     assert tot["gas_beats_observed_count"] == 5
     assert tot["gas_beats_observed_share_bps"] == 8_333
-    # Sorted deltas: [-148_830, -138_828, -109_105, -90_328, -32_605, +11_172] -> rank 3 = -109_105
-    assert tot["median_gas_delta"] == -109_105
-    assert tot["total_base_fee_savings_wei"] == str(32_605 * 80_000_000 + exp_1d_bf + exp_2d_bf)
+    # Sorted deltas: [-105_753, -89_277, -76_044, -32_525, -30_821, +44_247] -> rank 3 = -76_044
+    assert tot["median_gas_delta"] == -76_044
+    assert tot["total_base_fee_savings_wei"] == str(32_525 * 80_000_000 + exp_1d_bf + exp_2d_bf)
     assert tot["total_effective_fee_savings_wei"] == str(
-        32_605 * 80_000_000 + exp_1d_eff + exp_2d_eff
+        32_525 * 80_000_000 + exp_1d_eff + exp_2d_eff
     )
     assert tot["elevated_base_fee_ge_0_3_gwei_savings_wei"] == str(exp_1d_bf + exp_2d_elev)
+
+
+def test_compute_packed_counterfactual_gas_dual_tier_exact() -> None:
+    assert (
+        compute_packed_counterfactual_gas(
+            147_475,
+            0,
+            minipool_gas_increment=51_481,
+            additional_minipool_gas_increment=44_932,
+        )
+        == 147_475
+    )
+    assert (
+        compute_packed_counterfactual_gas(
+            147_475,
+            1,
+            minipool_gas_increment=51_481,
+            additional_minipool_gas_increment=44_932,
+        )
+        == 198_956
+    )
+    assert (
+        compute_packed_counterfactual_gas(
+            147_475,
+            2,
+            minipool_gas_increment=51_481,
+            additional_minipool_gas_increment=44_932,
+        )
+        == 243_888
+    )
+    assert (
+        compute_packed_counterfactual_gas(
+            147_475,
+            3,
+            minipool_gas_increment=51_481,
+            additional_minipool_gas_increment=44_932,
+        )
+        == 147_475 + 51_481 + 2 * 44_932
+    )
+    assert (
+        compute_packed_counterfactual_gas(
+            147_475,
+            2,
+            minipool_gas_increment=0,
+            additional_minipool_gas_increment=0,
+        )
+        == 147_475
+    )
+    with pytest.raises(ValueError):
+        compute_packed_counterfactual_gas(
+            147_475,
+            -1,
+            minipool_gas_increment=51_481,
+            additional_minipool_gas_increment=44_932,
+        )
+    with pytest.raises(ValueError):
+        compute_packed_counterfactual_gas(
+            147_475,
+            2,
+            minipool_gas_increment=51_481,
+            additional_minipool_gas_increment=-1,
+        )
+    with pytest.raises(ValueError):
+        compute_packed_counterfactual_gas(
+            147_475,
+            2,
+            minipool_gas_increment=True,  # type: ignore[arg-type]
+            additional_minipool_gas_increment=44_932,
+        )
 
 
 def test_empty_panel_and_markdown_determinism(tmp_path: Path) -> None:
@@ -821,6 +1069,8 @@ def test_empty_panel_and_markdown_determinism(tmp_path: Path) -> None:
     assert md1 == md2
     assert "execution_eligible=false" in md1
     assert "Counterfactual Disclaimer" in md1
+    assert "minipool_gas_increment=51,481" in md1
+    assert "additional_minipool_gas_increment=44,932" in md1
 
 
 # ---------------------------------------------------------------------------
@@ -836,7 +1086,7 @@ def test_attribution_and_pbs_drill_override_precedence(tmp_path: Path) -> None:
         _sample_pbs_drill_doc(inventory_gas=145_000, ekubo_gas=190_000, wsteth_gas=260_000),
     )
 
-    # 1) PBS drill overrides all three 0d gas defaults cleanly.
+    # 1) Legacy PBS drill (no minipool_gas_benchmark) overrides 0d defaults; increments default.
     rep_pbs = build_inflow_event_backtest(
         panel_json=panel_path,
         attribution_json=attr_path,
@@ -852,10 +1102,12 @@ def test_attribution_and_pbs_drill_override_precedence(tmp_path: Path) -> None:
     assert gm["wsteth_0d_gas_source"] == "pbs_drill"
     assert gm["minipool_gas_increment"] == DEFAULT_MINIPOOL_GAS_INCREMENT
     assert gm["minipool_gas_increment_source"] == "default"
+    assert gm["additional_minipool_gas_increment"] == DEFAULT_ADDITIONAL_MINIPOOL_GAS_INCREMENT
+    assert gm["additional_minipool_gas_increment_source"] == "default"
     assert rep_pbs["input_digests"]["attribution"]["exact_block_range_match"] is True
     assert rep_pbs["input_digests"]["pbs_drill"]["hardfork"] == "osaka"
 
-    # 2) Explicit CLI overrides win over PBS drill values.
+    # 2) Flat CLI minipool override (--minipool-gas-increment only) reuses value for 2nd+ too.
     rep_cli = build_inflow_event_backtest(
         panel_json=panel_path,
         attribution_json=attr_path,
@@ -871,8 +1123,44 @@ def test_attribution_and_pbs_drill_override_precedence(tmp_path: Path) -> None:
     assert gm_cli["ekubo_0d_gas_source"] == "pbs_drill"
     assert gm_cli["minipool_gas_increment"] == 17_000
     assert gm_cli["minipool_gas_increment_source"] == "cli_override"
+    assert gm_cli["additional_minipool_gas_increment"] == 17_000
+    assert gm_cli["additional_minipool_gas_increment_source"] == "cli_override"
+    # Verify 2d wsteth uses flat 260_000 + 17_000 + 17_000 = 294_000 -> delta = 294_000 - 450_000
+    assert (
+        rep_cli["counterfactual_packed_gas_edge"]["by_bucket"]["2d"]["median_gas_delta"]
+        == 294_000 - 450_000
+    )
 
-    # 3) Legacy PBS drill without on-chain inventory execution falls back to default for inventory.
+    # 3) Dual-tier CLI overrides set 1st and 2nd+ independently.
+    rep_dual = build_inflow_event_backtest(
+        panel_json=panel_path,
+        pbs_drill_json=pbs_path,
+        minipool_gas_increment=50_000,
+        additional_minipool_gas_increment=40_000,
+    )
+    assert verify_reth_inflow_backtest_report(rep_dual) is True
+    gm_dual = rep_dual["gas_model"]
+    assert gm_dual["minipool_gas_increment"] == 50_000
+    assert gm_dual["minipool_gas_increment_source"] == "cli_override"
+    assert gm_dual["additional_minipool_gas_increment"] == 40_000
+    assert gm_dual["additional_minipool_gas_increment_source"] == "cli_override"
+    # 2d wsteth = 260_000 + 50_000 + 40_000 = 350_000 -> delta = -100_000
+    # 2d ekubo  = 190_000 + 50_000 + 40_000 = 280_000 -> delta = -40_000
+    assert rep_dual["counterfactual_packed_gas_edge"]["by_bucket"]["2d"]["median_gas_delta"] == (
+        -100_000
+    )
+
+    # 4) Overriding ONLY additional_minipool_gas_increment leaves 1st increment untouched.
+    rep_add_only = build_inflow_event_backtest(
+        panel_json=panel_path,
+        additional_minipool_gas_increment=41_000,
+    )
+    assert rep_add_only["gas_model"]["minipool_gas_increment"] == DEFAULT_MINIPOOL_GAS_INCREMENT
+    assert rep_add_only["gas_model"]["minipool_gas_increment_source"] == "default"
+    assert rep_add_only["gas_model"]["additional_minipool_gas_increment"] == 41_000
+    assert rep_add_only["gas_model"]["additional_minipool_gas_increment_source"] == "cli_override"
+
+    # 5) Legacy PBS drill without on-chain inventory execution falls back to default for inventory.
     pbs_legacy = _write_json(
         tmp_path / "pbs_legacy.json",
         _sample_pbs_drill_doc(inventory_gas=None, ekubo_gas=191_000, wsteth_gas=261_000),
@@ -882,6 +1170,220 @@ def test_attribution_and_pbs_drill_override_precedence(tmp_path: Path) -> None:
     assert rep_leg["gas_model"]["inventory_0d_gas_source"] == "default"
     assert rep_leg["gas_model"]["ekubo_0d_gas"] == 191_000
     assert rep_leg["gas_model"]["ekubo_0d_gas_source"] == "pbs_drill"
+
+
+def test_wave44_minipool_gas_benchmark_auto_ingestion_and_override_precedence(
+    tmp_path: Path,
+) -> None:
+    panel_path = _write_json(tmp_path / "panel.json", _build_rich_panel_dict())
+
+    # 1) Full Wave 44 2d benchmark where scenarios executed 1d/2d gas (243_888 / 244_312 / 315_868),
+    #    while minipool_gas_benchmark records exact same-snapshot 0d/1d/2d values.
+    bench_2d = _sample_minipool_gas_benchmark(
+        inv_0d=147_500,
+        inv_1d=199_100,  # +51_600
+        inv_2d=244_200,  # +45_100 marginal, +96_700 total 2d
+        ekubo_0d=192_800,
+        ekubo_1d=244_400,
+        wsteth_0d=264_400,
+        wsteth_1d=316_000,
+    )
+    pbs_2d_path = _write_json(
+        tmp_path / "pbs_w44_2d.json",
+        _sample_pbs_drill_doc(
+            inventory_gas=244_200,
+            ekubo_gas=244_400,
+            wsteth_gas=316_000,
+            minipool_gas_benchmark=bench_2d,
+        ),
+    )
+    extracted, _ = load_verified_pbs_drill(pbs_2d_path)
+    assert extracted == {
+        "inventory": 147_500,
+        "atomic_ekubo": 192_800,
+        "atomic_wsteth_two_hop": 264_400,
+        "minipool_gas_increment": 51_600,
+        "additional_minipool_gas_increment": 45_100,
+    }
+
+    rep_w44 = build_inflow_event_backtest(panel_json=panel_path, pbs_drill_json=pbs_2d_path)
+    _assert_no_floats(rep_w44)
+    assert verify_reth_inflow_backtest_report(rep_w44) is True
+    gm = rep_w44["gas_model"]
+    assert gm["inventory_0d_gas"] == 147_500
+    assert gm["inventory_0d_gas_source"] == "pbs_drill"
+    assert gm["ekubo_0d_gas"] == 192_800
+    assert gm["ekubo_0d_gas_source"] == "pbs_drill"
+    assert gm["wsteth_0d_gas"] == 264_400
+    assert gm["wsteth_0d_gas_source"] == "pbs_drill"
+    assert gm["minipool_gas_increment"] == 51_600
+    assert gm["minipool_gas_increment_source"] == "pbs_drill"
+    assert gm["additional_minipool_gas_increment"] == 45_100
+    assert gm["additional_minipool_gas_increment_source"] == "pbs_drill"
+
+    # 2d wsteth: 264_400 + 51_600 + 45_100 = 361_100 vs obs 450_000 -> delta = -88_900
+    assert rep_w44["counterfactual_packed_gas_edge"]["by_bucket"]["2d"]["median_gas_delta"] == (
+        -88_900
+    )
+    md = render_inflow_event_backtest_markdown(rep_w44)
+    assert "`minipool_gas_increment=51,600` (1st, `pbs_drill`)" in md
+    assert "`additional_minipool_gas_increment=45,100` (2nd+, `pbs_drill`)" in md
+
+    # 2) Flat CLI override (--minipool-gas-increment only) overrides BOTH benchmark increments.
+    rep_flat = build_inflow_event_backtest(
+        panel_json=panel_path,
+        pbs_drill_json=pbs_2d_path,
+        minipool_gas_increment=48_000,
+    )
+    assert rep_flat["gas_model"]["minipool_gas_increment"] == 48_000
+    assert rep_flat["gas_model"]["minipool_gas_increment_source"] == "cli_override"
+    assert rep_flat["gas_model"]["additional_minipool_gas_increment"] == 48_000
+    assert rep_flat["gas_model"]["additional_minipool_gas_increment_source"] == "cli_override"
+
+    # 3) Partial CLI override (--additional-minipool-gas-increment only) keeps 1st from pbs_drill.
+    rep_part = build_inflow_event_backtest(
+        panel_json=panel_path,
+        pbs_drill_json=pbs_2d_path,
+        additional_minipool_gas_increment=42_000,
+    )
+    assert rep_part["gas_model"]["minipool_gas_increment"] == 51_600
+    assert rep_part["gas_model"]["minipool_gas_increment_source"] == "pbs_drill"
+    assert rep_part["gas_model"]["additional_minipool_gas_increment"] == 42_000
+    assert rep_part["gas_model"]["additional_minipool_gas_increment_source"] == "cli_override"
+
+    # 4) 1d-only benchmark (two_d_gas is None) falls back additional_minipool_gas_increment -> 1d.
+    bench_1d = _sample_minipool_gas_benchmark(
+        inv_0d=147_475,
+        inv_1d=198_956,
+        inv_2d=None,
+        ekubo_skipped=True,
+        wsteth_0d=264_310,
+        wsteth_1d=315_868,
+    )
+    pbs_1d_path = _write_json(
+        tmp_path / "pbs_w44_1d.json",
+        _sample_pbs_drill_doc(
+            inventory_gas=None,
+            ekubo_gas=None,
+            wsteth_gas=315_868,
+            minipool_gas_benchmark=bench_1d,
+        ),
+    )
+    rep_1d = build_inflow_event_backtest(panel_json=panel_path, pbs_drill_json=pbs_1d_path)
+    gm_1d = rep_1d["gas_model"]
+    assert gm_1d["inventory_0d_gas"] == 147_475
+    assert gm_1d["inventory_0d_gas_source"] == "pbs_drill"
+    assert gm_1d["ekubo_0d_gas"] == DEFAULT_EKUBO_0D_GAS
+    assert gm_1d["ekubo_0d_gas_source"] == "default"
+    assert gm_1d["wsteth_0d_gas"] == 264_310
+    assert gm_1d["wsteth_0d_gas_source"] == "pbs_drill"
+    assert gm_1d["minipool_gas_increment"] == 51_481
+    assert gm_1d["minipool_gas_increment_source"] == "pbs_drill"
+    assert gm_1d["additional_minipool_gas_increment"] == 51_481
+    assert gm_1d["additional_minipool_gas_increment_source"] == "pbs_drill"
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "benchmark_is_null",
+        "benchmark_not_enabled",
+        "benchmark_not_passed",
+        "benchmark_unlocked_execution_eligible",
+        "benchmark_missing_authority_flag",
+        "benchmark_shadow_only_false",
+        "inv_missing",
+        "inv_not_benchmarked",
+        "inv_not_passed",
+        "inv_zero_d_gas_zero",
+        "inv_one_d_lt_zero_d",
+        "inv_emp_1d_mismatch",
+        "inv_two_d_lt_one_d",
+        "inv_emp_2d_mismatch",
+        "inv_marginal_2d_mismatch",
+        "inv_avg_2d_mismatch",
+        "inv_null_two_d_with_nonnull_marginal",
+        "inv_step_gas_mismatch",
+        "inv_step_status_reverted",
+        "inv_step_dust_not_preserved",
+        "inv_step_minipools_len_mismatch",
+        "atomic_benchmarked_failed",
+        "atomic_skipped_but_passed",
+        "atomic_emp_1d_mismatch",
+        "atomic_wsteth_conservation_false",
+        "minipool_count_mismatch",
+    ],
+)
+def test_load_verified_pbs_drill_refuses_tampered_minipool_gas_benchmark(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    bench: Any = _sample_minipool_gas_benchmark()
+    if tamper_case == "benchmark_is_null":
+        bench = None
+    elif tamper_case == "benchmark_not_enabled":
+        bench["enabled"] = False
+    elif tamper_case == "benchmark_not_passed":
+        bench["passed"] = False
+    elif tamper_case == "benchmark_unlocked_execution_eligible":
+        bench["execution_eligible"] = True
+    elif tamper_case == "benchmark_missing_authority_flag":
+        del bench["release_permitted"]
+    elif tamper_case == "benchmark_shadow_only_false":
+        bench["shadow_only"] = False
+    elif tamper_case == "inv_missing":
+        bench["inventory"] = None
+    elif tamper_case == "inv_not_benchmarked":
+        bench["inventory"]["benchmarked"] = False
+    elif tamper_case == "inv_not_passed":
+        bench["inventory"]["passed"] = False
+    elif tamper_case == "inv_zero_d_gas_zero":
+        bench["inventory"]["zero_d_gas"] = 0
+        bench["inventory"]["empirical_1d_increment_gas"] = bench["inventory"]["one_d_gas"]
+    elif tamper_case == "inv_one_d_lt_zero_d":
+        bench["inventory"]["one_d_gas"] = bench["inventory"]["zero_d_gas"] - 1
+    elif tamper_case == "inv_emp_1d_mismatch":
+        bench["inventory"]["empirical_1d_increment_gas"] += 1
+    elif tamper_case == "inv_two_d_lt_one_d":
+        bench["inventory"]["two_d_gas"] = bench["inventory"]["one_d_gas"] - 1
+    elif tamper_case == "inv_emp_2d_mismatch":
+        bench["inventory"]["empirical_2d_increment_gas"] += 1
+    elif tamper_case == "inv_marginal_2d_mismatch":
+        bench["inventory"]["marginal_2nd_minipool_gas"] += 1
+    elif tamper_case == "inv_avg_2d_mismatch":
+        bench["inventory"]["per_minipool_avg_2d_gas"] += 1
+    elif tamper_case == "inv_null_two_d_with_nonnull_marginal":
+        bench["inventory"]["two_d_gas"] = None
+        bench["inventory"]["empirical_2d_increment_gas"] = None
+        bench["inventory"]["per_minipool_avg_2d_gas"] = None
+        bench["inventory"]["two_d"] = None
+        bench["inventory"]["marginal_2nd_minipool_gas"] = 44_932
+    elif tamper_case == "inv_step_gas_mismatch":
+        bench["inventory"]["one_d"]["gas_used"] += 1
+    elif tamper_case == "inv_step_status_reverted":
+        bench["inventory"]["two_d"]["status"] = 0
+    elif tamper_case == "inv_step_dust_not_preserved":
+        bench["inventory"]["one_d"]["dust_sentinel_preserved"] = False
+    elif tamper_case == "inv_step_minipools_len_mismatch":
+        bench["inventory"]["two_d"]["minipools"] = ["0x" + "11" * 20]
+    elif tamper_case == "atomic_benchmarked_failed":
+        bench["atomic_ekubo"]["passed"] = False
+    elif tamper_case == "atomic_skipped_but_passed":
+        bench["atomic_ekubo"] = {"benchmarked": False, "passed": True}
+    elif tamper_case == "atomic_emp_1d_mismatch":
+        bench["atomic_wsteth_two_hop"]["empirical_1d_increment_gas"] -= 1
+    elif tamper_case == "atomic_wsteth_conservation_false":
+        bench["atomic_wsteth_two_hop"]["one_d"]["wsteth_conservation_verified"] = False
+    elif tamper_case == "minipool_count_mismatch":
+        bench["minipool_count"] = 1
+
+    doc = _sample_pbs_drill_doc()
+    body = {k: v for k, v in doc.items() if k != "report_sha256"}
+    body["minipool_gas_benchmark"] = bench
+    sealed = {**body, "report_sha256": sha256_hex(canonical_json(body))}
+    bad_path = _write_json(tmp_path / f"pbs_bad_{tamper_case}.json", sealed)
+    with pytest.raises(ValueError):
+        load_verified_pbs_drill(bad_path)
 
 
 def test_refuses_mismatched_or_tampered_inputs(tmp_path: Path) -> None:
@@ -965,6 +1467,13 @@ def test_refuses_mismatched_or_tampered_inputs(tmp_path: Path) -> None:
         "cf_base_fee_exceeds_effective",
         "cf_total_savings_mismatch",
         "extra_top_level_key",
+        "half_key_only_additional_inc",
+        "half_key_only_additional_src",
+        "negative_additional_inc",
+        "bool_additional_inc",
+        "invalid_additional_inc_source",
+        "invalid_mp_inc_source",
+        "extra_gas_model_key",
     ],
 )
 def test_verify_reth_inflow_backtest_report_refuses_tampering(
@@ -1054,12 +1563,41 @@ def test_verify_reth_inflow_backtest_report_refuses_tampering(
         doc["counterfactual_packed_gas_edge"]["0d_to_2d_total"]["total_base_fee_savings_wei"] = "0"
     elif tamper_case == "extra_top_level_key":
         doc["unexpected_field"] = 1
+    elif tamper_case == "half_key_only_additional_inc":
+        del doc["gas_model"]["additional_minipool_gas_increment_source"]
+    elif tamper_case == "half_key_only_additional_src":
+        del doc["gas_model"]["additional_minipool_gas_increment"]
+    elif tamper_case == "negative_additional_inc":
+        doc["gas_model"]["additional_minipool_gas_increment"] = -1
+    elif tamper_case == "bool_additional_inc":
+        doc["gas_model"]["additional_minipool_gas_increment"] = True
+    elif tamper_case == "invalid_additional_inc_source":
+        doc["gas_model"]["additional_minipool_gas_increment_source"] = "unknown"
+    elif tamper_case == "invalid_mp_inc_source":
+        doc["gas_model"]["minipool_gas_increment_source"] = "unknown"
+    elif tamper_case == "extra_gas_model_key":
+        doc["gas_model"]["extra_gas_key"] = 1
 
     if reseal:
         doc = seal_inflow_event_backtest_report(doc)
     assert verify_reth_inflow_backtest_report(doc) is False
     with pytest.raises(ValueError, match="unverified"):
         render_inflow_event_backtest_markdown(doc)
+
+
+def test_verify_and_render_legacy_wave43_10key_gas_model_report(tmp_path: Path) -> None:
+    panel_path = _write_json(tmp_path / "panel.json", _build_rich_panel_dict())
+    base = build_inflow_event_backtest(panel_json=panel_path)
+    legacy = copy.deepcopy(base)
+    del legacy["gas_model"]["additional_minipool_gas_increment"]
+    del legacy["gas_model"]["additional_minipool_gas_increment_source"]
+    assert len(legacy["gas_model"]) == 10
+    legacy = seal_inflow_event_backtest_report(legacy)
+
+    assert verify_reth_inflow_backtest_report(legacy) is True
+    md = render_inflow_event_backtest_markdown(legacy)
+    assert "minipool_gas_increment=51,481" in md
+    assert "additional_minipool_gas_increment" not in md
 
 
 # ---------------------------------------------------------------------------
@@ -1129,3 +1667,85 @@ def test_cli_end_to_end_and_exclusive_write_safety(
     sym_dir = tmp_path / "sym_out_dir"
     sym_dir.symlink_to(tmp_path / "out")
     assert main(["--panel-json", str(panel_path), "--out", str(sym_dir / "b.json")]) == 2
+
+
+def test_cli_dual_tier_flags_and_wave44_pbs_benchmark(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    panel_path = _write_json(tmp_path / "panel.json", _build_rich_panel_dict())
+    pbs_bench_path = _write_json(
+        tmp_path / "pbs_w44.json",
+        _sample_pbs_drill_doc(
+            inventory_gas=243_888,
+            ekubo_gas=244_312,
+            wsteth_gas=315_868,
+            minipool_gas_benchmark=_sample_minipool_gas_benchmark(),
+        ),
+    )
+
+    # 1) Auto-ingest Wave 44 minipool_gas_benchmark via CLI.
+    out_auto = tmp_path / "auto.json"
+    out_auto_md = tmp_path / "auto.md"
+    rc_auto = main(
+        [
+            "--panel-json",
+            str(panel_path),
+            "--pbs-drill-json",
+            str(pbs_bench_path),
+            "--out",
+            str(out_auto),
+            "--markdown-out",
+            str(out_auto_md),
+        ]
+    )
+    assert rc_auto == 0
+    _ = capsys.readouterr()
+    auto_doc = json.loads(out_auto.read_bytes())
+    assert verify_reth_inflow_backtest_report(auto_doc) is True
+    assert auto_doc["gas_model"]["minipool_gas_increment"] == 51_481
+    assert auto_doc["gas_model"]["minipool_gas_increment_source"] == "pbs_drill"
+    assert auto_doc["gas_model"]["additional_minipool_gas_increment"] == 44_932
+    assert auto_doc["gas_model"]["additional_minipool_gas_increment_source"] == "pbs_drill"
+    auto_md = out_auto_md.read_text(encoding="utf-8")
+    assert "`minipool_gas_increment=51,481` (1st, `pbs_drill`)" in auto_md
+    assert "`additional_minipool_gas_increment=44,932` (2nd+, `pbs_drill`)" in auto_md
+
+    # 2) Explicit dual-tier CLI flags override PBS benchmark cleanly.
+    out_cli = tmp_path / "dual_cli.json"
+    rc_cli = main(
+        [
+            "--panel-json",
+            str(panel_path),
+            "--pbs-drill-json",
+            str(pbs_bench_path),
+            "--minipool-gas-increment",
+            "50000",
+            "--additional-minipool-gas-increment",
+            "40000",
+            "--out",
+            str(out_cli),
+        ]
+    )
+    assert rc_cli == 0
+    _ = capsys.readouterr()
+    cli_doc = json.loads(out_cli.read_bytes())
+    assert verify_reth_inflow_backtest_report(cli_doc) is True
+    assert cli_doc["gas_model"]["minipool_gas_increment"] == 50_000
+    assert cli_doc["gas_model"]["minipool_gas_increment_source"] == "cli_override"
+    assert cli_doc["gas_model"]["additional_minipool_gas_increment"] == 40_000
+    assert cli_doc["gas_model"]["additional_minipool_gas_increment_source"] == "cli_override"
+
+    # 3) Negative --additional-minipool-gas-increment refused cleanly with exit code 2.
+    rc_neg = main(
+        [
+            "--panel-json",
+            str(panel_path),
+            "--additional-minipool-gas-increment",
+            "-1",
+            "--out",
+            str(tmp_path / "neg.json"),
+        ]
+    )
+    assert rc_neg == 2
+    assert not (tmp_path / "neg.json").exists()
