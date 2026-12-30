@@ -18,8 +18,26 @@ from web3 import Web3
 from web3.types import RPCEndpoint
 
 from oasis_agent import commands
+from oasis_agent.fastpath import reth_wsteth_quoter as q2
 from oasis_agent.fastpath.bridge import FastpathBridge, FastpathUnavailableError
-from oasis_agent.fastpath.ekubo_math import EKUBO_ETH_RETH_POOL_ID, EKUBO_ETH_RETH_VENUE
+from oasis_agent.fastpath.burn_competition import RETH_TOKEN
+from oasis_agent.fastpath.cl_depth_quote import (
+    DEFAULT_VENUE_TICK_SPACINGS,
+    calculate_univ4_swap_fee,
+    ekubo_tick_to_fixed_sqrt_ratio_x128,
+)
+from oasis_agent.fastpath.cl_tick_probe import (
+    UNIV4_C1ACF514_POOL_ID,
+    UNIV4_E8CD99D0_POOL_ID,
+    UNIV4_STATE_VIEW,
+)
+from oasis_agent.fastpath.ekubo_math import (
+    EKUBO_CORE,
+    EKUBO_ETH_RETH_FEE_U64,
+    EKUBO_ETH_RETH_POOL_ID,
+    EKUBO_ETH_RETH_VENUE,
+    ekubo_to_fixed_x128,
+)
 from oasis_agent.fastpath.opportunity_lifecycle import (
     DEFAULT_REVERT_SHARE_OF_MISS_BPS,
     LIFECYCLE_MODEL_SCHEMA,
@@ -31,8 +49,10 @@ from oasis_agent.fastpath.opportunity_lifecycle import (
 )
 from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_PBS_BUILDER_CATALOG,
+    InventoryBurnPackedIntent,
     PbsBundleEnvelope,
     PbsBundlePolicy,
+    build_inventory_packed_bundle_envelope,
 )
 from oasis_agent.fastpath.reth_arbiter_pbs import (
     COMPETING_BLOCK_SCHEMA,
@@ -40,28 +60,43 @@ from oasis_agent.fastpath.reth_arbiter_pbs import (
     DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
     LIFECYCLE_REPORT_SCHEMA,
     RUST_ARBITER_ENGINE_SCHEMA,
+    RUST_JOINT_VERDICT_ENGINE_SCHEMA,
     SELECTION_SCHEMA,
     SUBMISSION_LOCKED_REASON,
     DualEngineArbitrationMismatchError,
+    RustJointVerdictBridge,
     apply_lifecycle_model_to_candidates,
     load_and_verify_lifecycle_model_json,
     map_route_to_pbs_executor_mode,
     select_and_lock_pbs_route,
     verify_competing_route_blocked,
     verify_decision_with_rust_arbiter,
+    verify_decision_with_rust_joint_verdict,
     verify_selection_seal,
 )
 from oasis_agent.fastpath.reth_burn_arbiter import (
+    DEFAULT_COMPETITOR_WSTETH_MEDIAN_GAS,
     DEFAULT_DIRECT_EKUBO_GAS,
     DEFAULT_LIGHT_INVENTORY_GAS,
+    DEFAULT_MAX_BRIBE_SHARE_BPS,
+    DEFAULT_MIN_NET_PROFIT_WEI,
     DEFAULT_WSTETH_TWO_HOP_GAS,
     AntiSelfBidLedger,
+    RethBurnArbitrationDecision,
     RethBurnRouteCandidate,
     arbitrate_reth_burn_routes,
     compute_base_fee_crossover_wei,
 )
-from oasis_agent.fastpath.reth_wsteth_hop import UNIV4_WSTETH_RETH_POOL_ID
+from oasis_agent.fastpath.reth_quote_ladder import STANDARD_SIZES_WEI
+from oasis_agent.fastpath.reth_wsteth_hop import (
+    UNIV4_POOL_MANAGER,
+    UNIV4_WSTETH_RETH_POOL_ID,
+    WSTETH_TOKEN,
+    ZERO_ADDRESS,
+)
 from oasis_agent.models.common import canonical_json, sha256_hex
+from oasis_agent.uniswap_v4.liquidity_math import sqrt_price_at_tick
+from scripts import run_reth_joint_arbiter_shadow as joint_shadow
 from scripts.run_pbs_bundle_fork_drill import (
     EKUBO_ETH_WSTETH_POOL_ID,
     ROCKET_TOKEN_RETH_ADDRESS,
@@ -2555,3 +2590,752 @@ def test_run_dynamic_pbs_drill_on_w3_offline_osaka_anvil_lifecycle_rust_and_dual
         if proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+class _MockRustJointVerdictBridge:
+    """Deterministic mock Rust slim-verdict bridge returning a caller-supplied payload."""
+
+    def __init__(self, response: Any) -> None:
+        self._response = response
+        self.calls: int = 0
+
+    def evaluate_reth_joint_block_verdict(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        del request
+        self.calls += 1
+        return copy.deepcopy(self._response)
+
+
+def _make_matching_joint_verdict(
+    decision: RethBurnArbitrationDecision,
+) -> dict[str, Any]:
+    """Construct a canonical matching `oasis.rust-reth-joint-block-verdict.v1` dict."""
+    winner: dict[str, Any] | None = None
+    if decision.selected is not None:
+        sel = decision.selected
+        winner = {
+            "route_family": sel.candidate.route_family,
+            "route_id": sel.candidate.route_id,
+            "venue": sel.candidate.venue,
+            "path_tier": sel.candidate.path_tier,
+            "gross_profit_wei": sel.gross_spread_wei,
+            "gas_cost_wei": sel.gas_cost_wei,
+            "expected_net_profit_wei": sel.ev_floor_wei,
+            "max_bid_capacity_wei": sel.max_bid_capacity_wei,
+            "policy_max_bribe_wei": sel.policy_max_bribe_wei,
+            "estimated_gas": sel.candidate.gas_used,
+            "is_eligible": sel.eligible,
+            "lifecycle_calibrated": False,
+        }
+    return {
+        "schema": RUST_JOINT_VERDICT_ENGINE_SCHEMA,
+        "chain_id": 1,
+        "block_number": decision.block_number,
+        "base_fee_wei": decision.base_fee_wei,
+        "probe_size_reth_wei": decision.reth_burn_wei,
+        "decision_sha256": decision.decision_sha256,
+        "has_winner": decision.has_eligible_route,
+        "winner": winner,
+        "winning_quote": {
+            "direct_best_pool_id": EKUBO_ETH_RETH_POOL_ID.lower(),
+            "direct_best_eth_in_wei": 116_600_000_000_000_000,
+            "direct_pools_quoted": 1,
+            "two_hop_probe_eth_in_wei": 116_450_000_000_000_000,
+            "two_hop_probe_wsteth_wei": 100_000_000_000_000_000,
+            "two_hop_rungs_quoted": 7,
+            "eth_redeemed_wei": decision.eth_redeemed_wei,
+        },
+        "stress_verdicts": [],
+        "crossovers": [
+            {
+                "family_a": "direct_single",
+                "family_b": "light_inventory",
+                "crossover_base_fee_wei": {"numerator": 450_000_000, "denominator": 1},
+            }
+        ],
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _build_real_joint_block_case(
+    *,
+    base_fee_wei: int,
+    inventory_reth_wei: int,
+    epoch_id: str,
+) -> tuple[RethBurnArbitrationDecision, dict[str, Any]]:
+    """Build a real Ethereum mainnet-calibrated joint-block request + matching Python decision."""
+    block_number = 26_734_269
+    block_hash = f"0x{block_number:064x}"
+    rate_wad = 1_178_627_113_708_307_255
+    probe_size = _PROBE_SIZE_WEI
+
+    ekubo_tick = -151_500
+    lo = ekubo_tick_to_fixed_sqrt_ratio_x128(ekubo_tick)
+    hi = ekubo_tick_to_fixed_sqrt_ratio_x128(ekubo_tick + 1)
+    mid = (lo + hi) // 2
+    ekubo_raw = (1 << 94) | (mid >> 34)
+    ekubo_fixed = ekubo_to_fixed_x128(ekubo_raw)
+
+    c1_tick = -1_525
+    c1_sqrt = (sqrt_price_at_tick(c1_tick) + sqrt_price_at_tick(c1_tick + 1)) // 2
+    c1_proto = 4_097_000
+    e8_tick = -1_520
+    e8_sqrt = (sqrt_price_at_tick(e8_tick) + sqrt_price_at_tick(e8_tick + 1)) // 2
+    e8_proto = 102_425
+
+    direct_pools: tuple[dict[str, Any], ...] = (
+        {
+            "pool_id": EKUBO_ETH_RETH_POOL_ID,
+            "venue": EKUBO_ETH_RETH_VENUE,
+            "protocol": "ekubo",
+            "address": EKUBO_CORE,
+            "orientation": "eth_reth",
+            "tick_spacing": DEFAULT_VENUE_TICK_SPACINGS[EKUBO_ETH_RETH_VENUE],
+            "fee_u64": EKUBO_ETH_RETH_FEE_U64,
+            "tick": ekubo_tick,
+            "liquidity": 50_000_000_000_000_000_000_000,
+            "sqrt_ratio_raw": ekubo_raw,
+            "fixed_sqrt_ratio_x128": ekubo_fixed,
+            "usable": True,
+            "status": "ok",
+        },
+        {
+            "pool_id": UNIV4_C1ACF514_POOL_ID,
+            "venue": joint_shadow.UNIV4_DIRECT_C1ACF514_VENUE,
+            "protocol": "univ4",
+            "address": UNIV4_STATE_VIEW,
+            "orientation": "eth_reth",
+            "tick_spacing": joint_shadow.UNIV4_DIRECT_C1ACF514_TICK_SPACING,
+            "lp_fee_pips": joint_shadow.UNIV4_DIRECT_C1ACF514_LP_FEE,
+            "fee_pips": joint_shadow.UNIV4_DIRECT_C1ACF514_LP_FEE,
+            "protocol_fee": c1_proto,
+            "swap_fee_pips": calculate_univ4_swap_fee(
+                joint_shadow.UNIV4_DIRECT_C1ACF514_LP_FEE, c1_proto, zero_for_one=True
+            ),
+            "tick": c1_tick,
+            "liquidity": 25_000_000_000_000_000_000_000,
+            "sqrt_price_x96": c1_sqrt,
+            "usable": True,
+            "status": "ok",
+        },
+        {
+            "pool_id": UNIV4_E8CD99D0_POOL_ID,
+            "venue": joint_shadow.UNIV4_DIRECT_E8CD99D0_VENUE,
+            "protocol": "univ4",
+            "address": UNIV4_STATE_VIEW,
+            "orientation": "eth_reth",
+            "tick_spacing": joint_shadow.UNIV4_DIRECT_E8CD99D0_TICK_SPACING,
+            "lp_fee_pips": joint_shadow.UNIV4_DIRECT_E8CD99D0_LP_FEE,
+            "fee_pips": joint_shadow.UNIV4_DIRECT_E8CD99D0_LP_FEE,
+            "protocol_fee": e8_proto,
+            "swap_fee_pips": calculate_univ4_swap_fee(
+                joint_shadow.UNIV4_DIRECT_E8CD99D0_LP_FEE, e8_proto, zero_for_one=True
+            ),
+            "tick": e8_tick,
+            "liquidity": 60_000_000_000_000_000_000_000,
+            "sqrt_price_x96": e8_sqrt,
+            "usable": True,
+            "status": "ok",
+        },
+    )
+
+    wsteth_ekubo: dict[str, Any] = {
+        "pool_id": q2.EKUBO_ETH_WSTETH_POOL_ID,
+        "venue": q2.EKUBO_ETH_WSTETH_VENUE,
+        "protocol": "ekubo",
+        "address": EKUBO_CORE,
+        "orientation": "eth_wsteth",
+        "token0": ZERO_ADDRESS,
+        "token1": WSTETH_TOKEN,
+        "pool_config": q2.EKUBO_ETH_WSTETH_POOL_CONFIG,
+        "tick_spacing": q2.EKUBO_ETH_WSTETH_TICK_SPACING,
+        "fee_u64": q2.EKUBO_ETH_WSTETH_FEE_U64,
+        "sqrt_ratio_raw": 37_507_896_968_367_369_079_062_658_470,
+        "fixed_sqrt_ratio_x128": 304_098_396_362_563_123_369_168_418_422_101_377_024,
+        "tick": -224_849,
+        "liquidity": 1_280_718_491_661_846_044_347_444,
+        "usable": True,
+        "status": "ok",
+    }
+    prim_proto = 102_425
+    sec_proto = 1_638_800
+    wsteth_v4: tuple[dict[str, Any], ...] = (
+        {
+            "pool_id": q2.UNIV4_WSTETH_RETH_SECONDARY_POOL_ID,
+            "venue": q2.UNIV4_WSTETH_RETH_SECONDARY_VENUE,
+            "protocol": "univ4",
+            "address": UNIV4_POOL_MANAGER,
+            "orientation": "wsteth_reth",
+            "currency0": WSTETH_TOKEN,
+            "currency1": RETH_TOKEN,
+            "token0": WSTETH_TOKEN,
+            "token1": RETH_TOKEN,
+            "hooks": ZERO_ADDRESS,
+            "lp_fee_pips": q2.UNIV4_WSTETH_RETH_SECONDARY_LP_FEE,
+            "fee_pips": q2.UNIV4_WSTETH_RETH_SECONDARY_LP_FEE,
+            "protocol_fee": sec_proto,
+            "swap_fee_pips": calculate_univ4_swap_fee(
+                q2.UNIV4_WSTETH_RETH_SECONDARY_LP_FEE, sec_proto, zero_for_one=True
+            ),
+            "tick_spacing": q2.UNIV4_WSTETH_RETH_SECONDARY_TICK_SPACING,
+            "sqrt_price_x96": 82_381_538_302_586_703_777_898_095_756,
+            "tick": 780,
+            "liquidity": 6_439_470_205_406_877_788_495,
+            "usable": True,
+            "status": "ok",
+        },
+        {
+            "pool_id": q2.UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+            "venue": q2.UNIV4_WSTETH_RETH_PRIMARY_VENUE,
+            "protocol": "univ4",
+            "address": UNIV4_POOL_MANAGER,
+            "orientation": "wsteth_reth",
+            "currency0": WSTETH_TOKEN,
+            "currency1": RETH_TOKEN,
+            "token0": WSTETH_TOKEN,
+            "token1": RETH_TOKEN,
+            "hooks": ZERO_ADDRESS,
+            "lp_fee_pips": q2.UNIV4_WSTETH_RETH_PRIMARY_LP_FEE,
+            "fee_pips": q2.UNIV4_WSTETH_RETH_PRIMARY_LP_FEE,
+            "protocol_fee": prim_proto,
+            "swap_fee_pips": calculate_univ4_swap_fee(
+                q2.UNIV4_WSTETH_RETH_PRIMARY_LP_FEE, prim_proto, zero_for_one=True
+            ),
+            "tick_spacing": q2.UNIV4_WSTETH_RETH_PRIMARY_TICK_SPACING,
+            "sqrt_price_x96": 82_344_928_861_601_755_522_932_526_453,
+            "tick": 771,
+            "liquidity": 22_736_421_999_769_337_835_184,
+            "usable": True,
+            "status": "ok",
+        },
+    )
+
+    direct_quotes = joint_shadow.quote_direct_pools_single_tick(direct_pools, probe_size)
+    plan = q2.wsteth_two_hop_ladder_plan(probe_size, STANDARD_SIZES_WEI, max_ticks_per_pool=4)
+    wsteth_ladder = q2.build_wsteth_two_hop_ladder(
+        wsteth_ekubo,
+        wsteth_v4,
+        plan,
+        exchange_rate_wad=rate_wad,
+        gas_used=DEFAULT_WSTETH_TWO_HOP_GAS,
+        base_fee_wei=base_fee_wei,
+    )
+    candidates = joint_shadow.build_block_route_candidates(
+        direct_quotes=direct_quotes,
+        wsteth_ladder=wsteth_ladder,
+        probe_size_reth_wei=probe_size,
+        inventory_reth_wei=inventory_reth_wei,
+        inventory_refill_cost_bps=5,
+    )
+    decision = arbitrate_reth_burn_routes(
+        block_number=block_number,
+        block_hash=block_hash,
+        collateral_epoch_id=epoch_id,
+        reth_burn_wei=probe_size,
+        exchange_rate_wad=rate_wad,
+        base_fee_wei=base_fee_wei,
+        candidates=candidates,
+        inventory_reth_wei=inventory_reth_wei,
+        min_net_profit_wei=DEFAULT_MIN_NET_PROFIT_WEI,
+        max_bribe_share_bps=DEFAULT_MAX_BRIBE_SHARE_BPS,
+    )
+
+    joint_req: dict[str, Any] = {
+        "block_number": block_number,
+        "block_hash": block_hash,
+        "collateral_epoch_id": epoch_id,
+        "probe_size_reth_wei": probe_size,
+        "exchange_rate_wad": rate_wad,
+        "base_fee_wei": base_fee_wei,
+        "inventory_reth_wei": inventory_reth_wei,
+        "inventory_refill_cost_bps": 5,
+        "min_net_profit_wei": DEFAULT_MIN_NET_PROFIT_WEI,
+        "max_bribe_share_bps": DEFAULT_MAX_BRIBE_SHARE_BPS,
+        "stress_base_fees_wei": [50_000_000, 2_000_000_000],
+        "include_crossovers": True,
+        "direct_pools": [joint_shadow._rust_cl_depth_pool_input(p) for p in direct_pools],
+        "wsteth_two_hop": {
+            "ekubo_pool": joint_shadow._rust_ekubo_pool_input(wsteth_ekubo),
+            "v4_pools": [joint_shadow._rust_univ4_pool_input(p) for p in wsteth_v4],
+            "reth_out_sizes_wei": list(STANDARD_SIZES_WEI),
+            "max_ticks": 4,
+            "exchange_rate_wad": rate_wad,
+            "gas_used": DEFAULT_WSTETH_TWO_HOP_GAS,
+            "base_fee_wei": base_fee_wei,
+            "atomic_gas_used": DEFAULT_WSTETH_TWO_HOP_GAS,
+            "competitor_gas_used": DEFAULT_COMPETITOR_WSTETH_MEDIAN_GAS,
+        },
+    }
+    return decision, joint_req
+
+
+def test_rust_joint_verdict_consensus_real_compiled_e2e_and_select_and_lock() -> None:
+    """Real compiled liboasis_core slim-verdict consensus gates PBS selection & packed inventory."""
+    bridge = _resolve_compiled_rust_bridge()
+    if bridge is None or bridge._eval_reth_joint_block_verdict_fn is None:
+        pytest.skip(
+            "compiled liboasis_core with oasis_evaluate_reth_joint_block_verdict_json unavailable"
+        )
+    assert isinstance(bridge, RustJointVerdictBridge)
+
+    policy = PbsBundlePolicy()
+
+    # 1. Low base fee (1.671 Mwei) -> real Rust slim-verdict exact parity + PBS lock.
+    dec_low, req_low = _build_real_joint_block_case(
+        base_fee_wei=1_671_000,
+        inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+        epoch_id="epoch:joint-verdict:low",
+    )
+    assert dec_low.has_eligible_route is True
+    assert dec_low.selected is not None
+    consensus_low = verify_decision_with_rust_joint_verdict(
+        dec_low,
+        joint_block_request=req_low,
+        rust_bridge=bridge,
+    )
+    assert set(consensus_low.keys()) == {
+        "verified",
+        "engine_schema",
+        "python_decision_sha256",
+        "rust_decision_sha256",
+        "rust_verdict_us",
+        "winning_quote",
+        "crossovers",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    }
+    assert consensus_low["verified"] is True
+    assert consensus_low["engine_schema"] == RUST_JOINT_VERDICT_ENGINE_SCHEMA
+    assert consensus_low["python_decision_sha256"] == dec_low.decision_sha256
+    assert consensus_low["rust_decision_sha256"] == dec_low.decision_sha256
+    assert type(consensus_low["rust_verdict_us"]) is int and consensus_low["rust_verdict_us"] >= 0
+    assert consensus_low["winning_quote"]["eth_redeemed_wei"] == dec_low.eth_redeemed_wei
+    assert isinstance(consensus_low["crossovers"], list)
+    assert consensus_low["execution_eligible"] is False
+    assert consensus_low["release_permitted"] is False
+    assert consensus_low["promotion_evaluated"] is False
+    assert consensus_low["counts_toward_direct_5bps_gate"] is False
+    _assert_no_floats(consensus_low)
+
+    # Gate select_and_lock_pbs_route directly via (rust_joint_verdict_bridge, request).
+    mode_low = map_route_to_pbs_executor_mode(
+        dec_low.selected.candidate.route_family,
+        dec_low.selected.candidate.venue,
+    )
+    ledger_direct = AntiSelfBidLedger()
+    sel_direct = select_and_lock_pbs_route(
+        dec_low,
+        ledger_direct,
+        policy,
+        _make_envelope_builder(raw_tx_hex=_SYNTHETIC_TX_1, next_base_fee_wei=1_671_000),
+        1_671_000,
+        _TIMESTAMP_S,
+        executor_eth_before_wei=0 if mode_low != "inventory" else None,
+        executor_reth_before_wei=0 if mode_low != "inventory" else None,
+        executor_wsteth_before_wei=0 if mode_low == "atomic_wsteth_two_hop" else None,
+        rust_joint_verdict_bridge=bridge,
+        rust_joint_block_request=req_low,
+    )
+    assert sel_direct.admitted is True
+    assert sel_direct.ledger_locked is True
+    assert sel_direct.rust_consensus is not None
+    assert sel_direct.rust_consensus["engine_schema"] == RUST_JOINT_VERDICT_ENGINE_SCHEMA
+    assert sel_direct.rust_consensus["rust_decision_sha256"] == dec_low.decision_sha256
+    sel_direct_dict = sel_direct.to_dict()
+    assert verify_selection_seal(sel_direct_dict) is True
+    _assert_no_floats(sel_direct_dict)
+    assert (
+        _SYNTHETIC_TX_1[2:].lower().encode("ascii") not in canonical_json(sel_direct_dict).lower()
+    )
+
+    # Pre-verified slim-verdict consensus also accepted via rust_consensus_check=.
+    sel_preverified = select_and_lock_pbs_route(
+        dec_low,
+        AntiSelfBidLedger(),
+        policy,
+        _make_envelope_builder(raw_tx_hex=_SYNTHETIC_TX_1, next_base_fee_wei=1_671_000),
+        1_671_000,
+        _TIMESTAMP_S,
+        executor_eth_before_wei=0 if mode_low != "inventory" else None,
+        executor_reth_before_wei=0 if mode_low != "inventory" else None,
+        executor_wsteth_before_wei=0 if mode_low == "atomic_wsteth_two_hop" else None,
+        rust_consensus_check=consensus_low,
+    )
+    assert sel_preverified.admitted is True
+    assert sel_preverified.rust_consensus == consensus_low
+    assert verify_selection_seal(sel_preverified.to_dict()) is True
+
+    # 2. High base fee (2 Gwei) w/ inventory -> light_inventory + packed inventory PBS envelope.
+    dec_inv, req_inv = _build_real_joint_block_case(
+        base_fee_wei=2_000_000_000,
+        inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+        epoch_id="epoch:joint-verdict:high-inventory",
+    )
+    assert dec_inv.has_eligible_route is True
+    assert dec_inv.selected is not None
+    assert dec_inv.selected.candidate.route_family == "light_inventory"
+
+    packed_intent = InventoryBurnPackedIntent(
+        deadline=_TIMESTAMP_S + 24,
+        reth_burn_amount_wei=_PROBE_SIZE_WEI,
+        min_eth_out_wei=117_000_000_000_000_000,
+        bribe_wei=min(_BRIBE_WEI, dec_inv.selected.policy_max_bribe_wei),
+        min_net_eth_after_bribe_wei=116_000_000_000_000_000,
+    )
+    packed_env = build_inventory_packed_bundle_envelope(
+        packed_intent,
+        raw_txs=(_SYNTHETIC_TX_3,),
+        target_block=dec_inv.block_number + 1,
+        state_block_number=dec_inv.block_number,
+        min_timestamp=_TIMESTAMP_S,
+        max_timestamp=_TIMESTAMP_S + 24,
+        expected_gross_wei=dec_inv.selected.gross_spread_wei,
+        max_fee_per_gas_wei=(2_000_000_000 * 11_250) // 10_000,
+        policy=policy,
+    )
+    ledger_inv = AntiSelfBidLedger()
+    sel_inv = select_and_lock_pbs_route(
+        dec_inv,
+        ledger_inv,
+        policy,
+        packed_env,
+        2_000_000_000,
+        _TIMESTAMP_S,
+        rust_joint_verdict_bridge=bridge,
+        rust_joint_block_request=req_inv,
+    )
+    assert sel_inv.admitted is True
+    assert sel_inv.ledger_locked is True
+    assert sel_inv.executor_mode == "inventory"
+    assert sel_inv.rust_consensus is not None
+    assert sel_inv.rust_consensus["engine_schema"] == RUST_JOINT_VERDICT_ENGINE_SCHEMA
+    assert verify_selection_seal(sel_inv.to_dict()) is True
+
+    # 3. No-eligible-route (100 Gwei, 0 inventory) -> exact Rust has_winner=False consensus.
+    dec_none, req_none = _build_real_joint_block_case(
+        base_fee_wei=100_000_000_000,
+        inventory_reth_wei=0,
+        epoch_id="epoch:joint-verdict:none",
+    )
+    assert dec_none.has_eligible_route is False
+    assert dec_none.selected is None
+    ledger_none = AntiSelfBidLedger()
+    sel_none = select_and_lock_pbs_route(
+        dec_none,
+        ledger_none,
+        policy,
+        _make_envelope_builder(raw_tx_hex=_SYNTHETIC_TX_2, next_base_fee_wei=100_000_000_000),
+        100_000_000_000,
+        _TIMESTAMP_S,
+        rust_joint_verdict_bridge=bridge,
+        rust_joint_block_request=req_none,
+    )
+    assert sel_none.admitted is False
+    assert sel_none.ledger_locked is False
+    assert sel_none.rejection_reasons == ("no_eligible_route",)
+    assert sel_none.rust_consensus is not None
+    assert sel_none.rust_consensus["verified"] is True
+    assert sel_none.rust_consensus["rust_decision_sha256"] == dec_none.decision_sha256
+    assert verify_selection_seal(sel_none.to_dict()) is True
+    assert ledger_none.summary()["active_reservations"] == 0
+
+
+def test_rust_joint_verdict_mismatch_fail_closed_leaves_ledger_untouched() -> None:
+    """Any slim-verdict divergence raises DualEngineArbitrationMismatchError pre-lock."""
+    direct, twohop, inventory = _sample_three_candidates()
+    candidates = (direct, twohop, inventory)
+    policy = PbsBundlePolicy()
+    base_fee = 200_000_000
+    decision = arbitrate_reth_burn_routes(
+        block_number=_BLOCK_NUMBER,
+        block_hash=_SYNTHETIC_BLOCK_HASH,
+        collateral_epoch_id="epoch:joint-mismatch",
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        exchange_rate_wad=_EXCHANGE_RATE_WAD,
+        base_fee_wei=base_fee,
+        candidates=candidates,
+        inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+    )
+    base_verdict = _make_matching_joint_verdict(decision)
+    dummy_req: dict[str, Any] = {"block_number": _BLOCK_NUMBER}
+
+    # Sanity check: exact matching mock verdict succeeds.
+    ok_consensus = verify_decision_with_rust_joint_verdict(
+        decision,
+        joint_block_request=dummy_req,
+        rust_bridge=_MockRustJointVerdictBridge(base_verdict),
+    )
+    assert ok_consensus["verified"] is True
+    assert ok_consensus["engine_schema"] == RUST_JOINT_VERDICT_ENGINE_SCHEMA
+
+    # Build exhaustive adversarial mismatch cases.
+    mismatch_cases: list[tuple[str, Any, str]] = []
+
+    def _case(label: str, mutator: Any, pattern: str) -> None:
+        bad = copy.deepcopy(base_verdict)
+        mutator(bad)
+        mismatch_cases.append((label, bad, pattern))
+
+    mismatch_cases.append(("non_mapping", ["bad"], "non-mapping"))
+    _case("schema", lambda d: d.__setitem__("schema", "oasis.wrong.v1"), "schema")
+    _case("chain_id", lambda d: d.__setitem__("chain_id", 8453), "chain_id")
+    _case(
+        "block_number", lambda d: d.__setitem__("block_number", _BLOCK_NUMBER + 1), "block_number"
+    )
+    _case("base_fee_wei", lambda d: d.__setitem__("base_fee_wei", base_fee + 1), "base_fee_wei")
+    _case(
+        "probe_size",
+        lambda d: d.__setitem__("probe_size_reth_wei", _PROBE_SIZE_WEI + 1),
+        "probe_size_reth_wei",
+    )
+    _case(
+        "sha256_bit_flip",
+        lambda d: d.__setitem__("decision_sha256", _flip_last_hex_bit(decision.decision_sha256)),
+        "decision_sha256",
+    )
+    _case("has_winner_false", lambda d: d.__setitem__("has_winner", False), "has_winner")
+    _case("winner_none", lambda d: d.__setitem__("winner", None), "winner")
+    _case(
+        "winner_route_family",
+        lambda d: d["winner"].__setitem__("route_family", "wsteth_two_hop"),
+        "route_family",
+    )
+    _case(
+        "winner_route_id",
+        lambda d: d["winner"].__setitem__("route_id", "other_route"),
+        "route_id",
+    )
+    _case("winner_venue", lambda d: d["winner"].__setitem__("venue", "other_venue"), "venue")
+    _case("winner_path_tier", lambda d: d["winner"].__setitem__("path_tier", "slow"), "path_tier")
+    _case(
+        "winner_gross_1wei",
+        lambda d: d["winner"].__setitem__("gross_profit_wei", d["winner"]["gross_profit_wei"] - 1),
+        "gross_profit_wei",
+    )
+    _case(
+        "winner_gross_bool",
+        lambda d: d["winner"].__setitem__("gross_profit_wei", True),
+        "gross_profit_wei",
+    )
+    _case(
+        "winner_gas_cost",
+        lambda d: d["winner"].__setitem__("gas_cost_wei", d["winner"]["gas_cost_wei"] + 1),
+        "gas_cost_wei",
+    )
+    _case(
+        "winner_net_1wei",
+        lambda d: d["winner"].__setitem__(
+            "expected_net_profit_wei", d["winner"]["expected_net_profit_wei"] - 1
+        ),
+        "expected_net_profit_wei",
+    )
+    _case(
+        "winner_max_bid_1wei",
+        lambda d: d["winner"].__setitem__(
+            "max_bid_capacity_wei", d["winner"]["max_bid_capacity_wei"] + 1
+        ),
+        "max_bid_capacity_wei",
+    )
+    _case(
+        "winner_policy_bribe_1wei",
+        lambda d: d["winner"].__setitem__(
+            "policy_max_bribe_wei", d["winner"]["policy_max_bribe_wei"] + 1
+        ),
+        "policy_max_bribe_wei",
+    )
+    _case(
+        "winner_estimated_gas",
+        lambda d: d["winner"].__setitem__("estimated_gas", d["winner"]["estimated_gas"] + 1),
+        "estimated_gas",
+    )
+    _case(
+        "winner_is_eligible_false",
+        lambda d: d["winner"].__setitem__("is_eligible", False),
+        "is_eligible",
+    )
+    _case(
+        "winner_extra_key",
+        lambda d: d["winner"].__setitem__("unexpected", 1),
+        "winner key mismatch",
+    )
+    for flag in (
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    ):
+        _case(f"top_{flag}", lambda d, f=flag: d.__setitem__(f, True), flag)
+    _case(
+        "nested_authority",
+        lambda d: d["stress_verdicts"].append({"execution_eligible": True}),
+        "execution_eligible",
+    )
+    _case(
+        "float_in_winner",
+        lambda d: d["winner"].__setitem__("gross_profit_wei", 1.5),
+        "pure-integer",
+    )
+    _case(
+        "float_in_stress",
+        lambda d: d["stress_verdicts"].append({"latency_ms": 0.09}),
+        "pure-integer",
+    )
+    _case(
+        "eth_redeemed_mismatch",
+        lambda d: d["winning_quote"].__setitem__(
+            "eth_redeemed_wei", d["winning_quote"]["eth_redeemed_wei"] - 1
+        ),
+        "eth_redeemed_wei",
+    )
+    _case(
+        "crossover_zero_denom",
+        lambda d: d["crossovers"][0]["crossover_base_fee_wei"].__setitem__("denominator", 0),
+        "denominator",
+    )
+
+    for label, bad_verdict, expected_pattern in mismatch_cases:
+        ledger = AntiSelfBidLedger()
+        builder_called = False
+
+        def _guarded_builder(_d: dict[str, Any], _m: str) -> PbsBundleEnvelope:
+            nonlocal builder_called
+            builder_called = True
+            raise RuntimeError("envelope_builder must never run on slim-verdict mismatch")
+
+        with pytest.raises(DualEngineArbitrationMismatchError, match=expected_pattern):
+            select_and_lock_pbs_route(
+                decision,
+                ledger,
+                policy,
+                _guarded_builder,
+                base_fee,
+                _TIMESTAMP_S,
+                rust_joint_verdict_bridge=_MockRustJointVerdictBridge(bad_verdict),
+                rust_joint_block_request=dummy_req,
+            )
+        assert builder_called is False, f"{label} unexpectedly invoked envelope_builder"
+        summary = ledger.summary()
+        assert summary["active_reservations"] == 0, f"{label} mutated ledger reservations"
+        assert summary["locked_count"] == 0, f"{label} locked ledger"
+        assert summary["admitted_count"] == 0, f"{label} admitted ledger entry"
+
+    # Tampered Python decision seal fails BEFORE invoking the Rust slim-verdict bridge.
+    tampered_dec = replace(decision, decision_sha256=_flip_last_hex_bit(decision.decision_sha256))
+    mock_uncalled = _MockRustJointVerdictBridge(base_verdict)
+    with pytest.raises(ValueError, match="decision seal"):
+        verify_decision_with_rust_joint_verdict(
+            tampered_dec,
+            joint_block_request=dummy_req,
+            rust_bridge=mock_uncalled,
+        )
+    assert mock_uncalled.calls == 0
+
+    # Float in joint_block_request fails BEFORE invoking the Rust slim-verdict bridge.
+    with pytest.raises(TypeError, match="float"):
+        verify_decision_with_rust_joint_verdict(
+            decision,
+            joint_block_request={"base_fee_gwei": 0.2},
+            rust_bridge=mock_uncalled,
+        )
+    assert mock_uncalled.calls == 0
+
+    # Half-provided or mutually exclusive consensus kwargs fail closed pre-lock.
+    for extra_kwargs in (
+        {"rust_joint_verdict_bridge": mock_uncalled},
+        {"rust_joint_block_request": dummy_req},
+        {
+            "rust_consensus_check": ok_consensus,
+            "rust_joint_verdict_bridge": mock_uncalled,
+            "rust_joint_block_request": dummy_req,
+        },
+    ):
+        ledger = AntiSelfBidLedger()
+        with pytest.raises(ValueError):
+            select_and_lock_pbs_route(
+                decision,
+                ledger,
+                policy,
+                _make_envelope_builder(raw_tx_hex=_SYNTHETIC_TX_1, next_base_fee_wei=base_fee),
+                base_fee,
+                _TIMESTAMP_S,
+                **extra_kwargs,
+            )
+        assert ledger.summary()["active_reservations"] == 0
+    assert mock_uncalled.calls == 0
+
+
+def test_verify_selection_seal_rejects_tampered_rust_joint_verdict_consensus() -> None:
+    """verify_selection_seal fails closed on un-resealed & re-sealed slim-verdict forgeries."""
+    direct, twohop, inventory = _sample_three_candidates()
+    candidates = (direct, twohop, inventory)
+    policy = PbsBundlePolicy()
+    base_fee = 200_000_000
+    decision = arbitrate_reth_burn_routes(
+        block_number=_BLOCK_NUMBER,
+        block_hash=_SYNTHETIC_BLOCK_HASH,
+        collateral_epoch_id="epoch:joint-seal",
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        exchange_rate_wad=_EXCHANGE_RATE_WAD,
+        base_fee_wei=base_fee,
+        candidates=candidates,
+        inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+    )
+    consensus = verify_decision_with_rust_joint_verdict(
+        decision,
+        joint_block_request={"block_number": _BLOCK_NUMBER},
+        rust_bridge=_MockRustJointVerdictBridge(_make_matching_joint_verdict(decision)),
+    )
+    sel = select_and_lock_pbs_route(
+        decision,
+        AntiSelfBidLedger(),
+        policy,
+        _make_envelope_builder(raw_tx_hex=_SYNTHETIC_TX_2, next_base_fee_wei=base_fee),
+        base_fee,
+        _TIMESTAMP_S,
+        executor_eth_before_wei=0,
+        executor_reth_before_wei=0,
+        rust_consensus_check=consensus,
+    )
+    good = sel.to_dict()
+    assert verify_selection_seal(good) is True
+
+    # Un-resealed mutation fails seal check.
+    mutated = copy.deepcopy(good)
+    mutated["rust_consensus"]["rust_verdict_us"] += 1
+    assert verify_selection_seal(mutated) is False
+
+    mutated_wq = copy.deepcopy(good)
+    mutated_wq["rust_consensus"]["winning_quote"]["eth_redeemed_wei"] += 1
+    assert verify_selection_seal(mutated_wq) is False
+
+    # Re-sealed forgeries with invalid slim-verdict fields MUST fail closed.
+    bad_wq_half_null = {
+        **consensus["winning_quote"],
+        "two_hop_probe_eth_in_wei": None,
+    }
+    bad_xover_dup = [
+        consensus["crossovers"][0],
+        consensus["crossovers"][0],
+    ]
+    forged_values: tuple[Any, ...] = (
+        {**consensus, "verified": False},
+        {**consensus, "rust_decision_sha256": _flip_last_hex_bit(decision.decision_sha256)},
+        {**consensus, "python_decision_sha256": _flip_last_hex_bit(decision.decision_sha256)},
+        {**consensus, "rust_verdict_us": -1},
+        {**consensus, "rust_verdict_us": True},
+        {**consensus, "rust_verdict_us": 0.5},
+        {**consensus, "execution_eligible": True},
+        {**consensus, "release_permitted": True},
+        {**consensus, "promotion_evaluated": True},
+        {**consensus, "counts_toward_direct_5bps_gate": True},
+        {**consensus, "winning_quote": bad_wq_half_null},
+        {**consensus, "crossovers": bad_xover_dup},
+        {**consensus, "rust_arbiter_us": 5},
+    )
+    for forged_rc in forged_values:
+        forged_payload = _reseal_selection_dict({**good, "rust_consensus": forged_rc})
+        assert verify_selection_seal(forged_payload) is False

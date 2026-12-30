@@ -1,6 +1,7 @@
 """Offline unit and loopback Anvil tests for dual-executor PBS bundle simulation & fork drill."""
 
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -27,6 +28,14 @@ from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
     DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
     FORBIDDEN_SUBMISSION_METHODS,
+    INVENTORY_PACKED_0D_CALLDATA_BYTES,
+    INVENTORY_PACKED_0D_SELECTOR,
+    INVENTORY_PACKED_0D_SIGNATURE,
+    INVENTORY_PACKED_1D_CALLDATA_BYTES,
+    INVENTORY_PACKED_1D_SELECTOR,
+    INVENTORY_PACKED_1D_SIGNATURE,
+    INVENTORY_PACKED_MAX_UINT64,
+    INVENTORY_PACKED_MAX_UINT96,
     SPLIT_EXECUTOR_MODE,
     SPLIT_UNIV4_UNIV3_EXECUTOR_MODE,
     TRI_SPLIT_EXECUTOR_MODE,
@@ -37,14 +46,18 @@ from oasis_agent.fastpath.pbs_bundle import (
     WSTETH_TWO_HOP_TUPLE_ABI_TYPE,
     BuilderProbeResult,
     BundleSimulationResult,
+    InventoryBurnPackedIntent,
     PbsBuilderEndpoint,
     PbsBundleEnvelope,
     PbsBundlePolicy,
     WstethTwoHopBurnIntent,
     build_eth_call_bundle_payload,
+    build_inventory_packed_bundle_envelope,
     build_mev_sim_bundle_payload,
     build_wsteth_two_hop_bundle_envelope,
+    encode_inventory_burn_packed_calldata,
     encode_wsteth_two_hop_burn_calldata,
+    pack_inventory_burn_words,
     parse_bundle_simulation_result,
     parse_strict_json,
     probe_builder_endpoints,
@@ -102,6 +115,9 @@ from scripts.run_pbs_bundle_fork_drill import (
     run_pbs_bundle_fork_drill,
     validate_drill_params,
     validate_fork_url,
+)
+from scripts.run_reth_dynamic_pbs_drill import (
+    encode_inventory_burn_packed_calldata as drill_encode_packed,
 )
 
 # Deterministic synthetic low-entropy test fixtures (zero real keys or signed txs).
@@ -5648,3 +5664,366 @@ def test_run_pbs_bundle_drill_on_w3_offline_local_anvil_atomic_wsteth_two_hop_e2
         if proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+def _sample_inventory_packed_intent(**overrides: Any) -> InventoryBurnPackedIntent:
+    kwargs: dict[str, Any] = {
+        "deadline": 1_760_000_024,
+        "reth_burn_amount_wei": 100_000_000_000_000_000,  # 0.1 rETH
+        "min_eth_out_wei": 117_000_000_000_000_000,  # 0.117 ETH
+        "bribe_wei": 100_000_000_000_000,  # 0.0001 ETH
+        "min_net_eth_after_bribe_wei": 116_900_000_000_000_000,
+        "minipool": None,
+    }
+    kwargs.update(overrides)
+    return InventoryBurnPackedIntent(**kwargs)
+
+
+def test_inventory_burn_packed_constants_intent_bounds_and_calldata_abi_parity() -> None:
+    """Packed inventory primitives match OasisInventoryBurnExecutor.sol bit-for-bit."""
+    assert INVENTORY_PACKED_0D_SIGNATURE == "executeInventoryBurnPacked(uint256,uint256)"
+    assert INVENTORY_PACKED_1D_SIGNATURE == "executeInventoryBurnPacked1(uint256,uint256,address)"
+    assert bytes.fromhex("03bc8054") == INVENTORY_PACKED_0D_SELECTOR
+    assert bytes.fromhex("63a44ce1") == INVENTORY_PACKED_1D_SELECTOR
+    assert keccak(INVENTORY_PACKED_0D_SIGNATURE.encode("ascii"))[:4] == INVENTORY_PACKED_0D_SELECTOR
+    assert keccak(INVENTORY_PACKED_1D_SIGNATURE.encode("ascii"))[:4] == INVENTORY_PACKED_1D_SELECTOR
+    assert INVENTORY_PACKED_MAX_UINT64 == (1 << 64) - 1
+    assert INVENTORY_PACKED_MAX_UINT96 == (1 << 96) - 1
+    assert INVENTORY_PACKED_0D_CALLDATA_BYTES == 68
+    assert INVENTORY_PACKED_1D_CALLDATA_BYTES == 100
+
+    # 0-minipool (68B) packing, unpacking, and exact ABI parity.
+    intent_0d = _sample_inventory_packed_intent()
+    assert intent_0d.minipool is None
+    assert intent_0d.shadow_only is True
+    assert intent_0d.execution_eligible is False
+    assert intent_0d.release_permitted is False
+    assert intent_0d.counts_toward_direct_5bps_gate is False
+
+    word0, word1 = pack_inventory_burn_words(intent_0d)
+    assert type(word0) is int and type(word1) is int
+    assert (word0 & INVENTORY_PACKED_MAX_UINT96) == intent_0d.reth_burn_amount_wei
+    assert ((word0 >> 96) & INVENTORY_PACKED_MAX_UINT96) == intent_0d.min_eth_out_wei
+    assert (word0 >> 192) == intent_0d.bribe_wei
+    assert (word1 & INVENTORY_PACKED_MAX_UINT96) == intent_0d.min_net_eth_after_bribe_wei
+    assert ((word1 >> 96) & INVENTORY_PACKED_MAX_UINT64) == intent_0d.deadline
+    assert (word1 >> 160) == 0
+
+    calldata_0d = encode_inventory_burn_packed_calldata(intent_0d)
+    assert type(calldata_0d) is bytes
+    assert len(calldata_0d) == 68
+    assert calldata_0d[:4] == INVENTORY_PACKED_0D_SELECTOR
+    assert calldata_0d == INVENTORY_PACKED_0D_SELECTOR + encode(
+        ["uint256", "uint256"], [word0, word1]
+    )
+
+    # 1-minipool (100B) normalization, packing, and exact ABI parity.
+    mixed_minipool = "0xCc9EE9483f662091a1de4795249E24aC0aC2630f"
+    intent_1d = _sample_inventory_packed_intent(minipool=mixed_minipool)
+    assert intent_1d.minipool == mixed_minipool.lower()
+    calldata_1d = encode_inventory_burn_packed_calldata(intent_1d)
+    assert type(calldata_1d) is bytes
+    assert len(calldata_1d) == 100
+    assert calldata_1d[:4] == INVENTORY_PACKED_1D_SELECTOR
+    assert calldata_1d == INVENTORY_PACKED_1D_SELECTOR + encode(
+        ["uint256", "uint256", "address"],
+        [word0, word1, Web3.to_checksum_address(mixed_minipool)],
+    )
+
+    # Exact bit-width boundary values (min + max uint64/uint96 + independent min_eth_out == 0).
+    min_intent = InventoryBurnPackedIntent(
+        deadline=0,
+        reth_burn_amount_wei=1,
+        min_eth_out_wei=0,
+        bribe_wei=0,
+        min_net_eth_after_bribe_wei=0,
+    )
+    min_w0, min_w1 = pack_inventory_burn_words(min_intent)
+    assert min_w0 == 1
+    assert min_w1 == 0
+    assert len(encode_inventory_burn_packed_calldata(min_intent)) == 68
+
+    independent_min_intent = InventoryBurnPackedIntent(
+        deadline=1_760_000_024,
+        reth_burn_amount_wei=10**17,
+        min_eth_out_wei=0,
+        bribe_wei=10**14,
+        min_net_eth_after_bribe_wei=10**16,
+    )
+    ind_w0, ind_w1 = pack_inventory_burn_words(independent_min_intent)
+    assert ((ind_w0 >> 96) & INVENTORY_PACKED_MAX_UINT96) == 0
+    assert (ind_w0 >> 192) == 10**14
+    assert (ind_w1 & INVENTORY_PACKED_MAX_UINT96) == 10**16
+    assert (ind_w1 >> 160) == 0
+
+    max_intent = InventoryBurnPackedIntent(
+        deadline=INVENTORY_PACKED_MAX_UINT64,
+        reth_burn_amount_wei=INVENTORY_PACKED_MAX_UINT96,
+        min_eth_out_wei=INVENTORY_PACKED_MAX_UINT96,
+        bribe_wei=INVENTORY_PACKED_MAX_UINT64,
+        min_net_eth_after_bribe_wei=INVENTORY_PACKED_MAX_UINT96,
+        minipool=mixed_minipool,
+    )
+    max_w0, max_w1 = pack_inventory_burn_words(max_intent)
+    assert max_w0 == (1 << 256) - 1
+    assert max_w1 == (1 << 160) - 1
+    assert (max_w1 >> 160) == 0
+    assert len(encode_inventory_burn_packed_calldata(max_intent)) == 100
+
+    # Exact parity with Wave 39 drill packed encoder for both 0d (68B) and 1d (100B).
+    assert "0x" + calldata_0d.hex() == drill_encode_packed(
+        deadline=intent_0d.deadline,
+        reth_burn_wei=intent_0d.reth_burn_amount_wei,
+        min_eth_out_wei=intent_0d.min_eth_out_wei,
+        bribe_wei=intent_0d.bribe_wei,
+        min_net_eth_after_bribe_wei=intent_0d.min_net_eth_after_bribe_wei,
+        minipools=(),
+    )
+    assert "0x" + calldata_1d.hex() == drill_encode_packed(
+        deadline=intent_1d.deadline,
+        reth_burn_wei=intent_1d.reth_burn_amount_wei,
+        min_eth_out_wei=intent_1d.min_eth_out_wei,
+        bribe_wei=intent_1d.bribe_wei,
+        min_net_eth_after_bribe_wei=intent_1d.min_net_eth_after_bribe_wei,
+        minipools=(mixed_minipool,),
+    )
+
+    # Parity against compiled Foundry OasisInventoryBurnExecutor.json ABI if present.
+    env_out = os.environ.get("CONTRACTS_OUT", "").strip()
+    artifacts_dir = Path(env_out) if env_out else Path("contracts/out")
+    inv_artifact = artifacts_dir / "OasisInventoryBurnExecutor.sol/OasisInventoryBurnExecutor.json"
+    if inv_artifact.is_file():
+        abi = json.loads(inv_artifact.read_text(encoding="utf-8"))["abi"]
+        w3 = Web3(Web3.HTTPProvider("http://127.0.0.1:9"))
+        contract = w3.eth.contract(address=Web3.to_checksum_address("0x" + "33" * 20), abi=abi)
+        fn_0d = contract.functions.executeInventoryBurnPacked(word0, word1)
+        fn_1d = contract.functions.executeInventoryBurnPacked1(
+            word0, word1, Web3.to_checksum_address(mixed_minipool)
+        )
+        assert _encode_calldata(fn_0d).lower() == "0x" + calldata_0d.hex()
+        assert _encode_calldata(fn_1d).lower() == "0x" + calldata_1d.hex()
+
+    # Exhaustive fail-closed bounds checks.
+    zero_addr = "0x" + "00" * 20
+    bad_value_cases: list[tuple[str, dict[str, Any]]] = [
+        ("deadline", {"deadline": -1}),
+        ("deadline", {"deadline": 1 << 64}),
+        ("reth_burn_amount_wei", {"reth_burn_amount_wei": 0}),
+        ("reth_burn_amount_wei", {"reth_burn_amount_wei": -1}),
+        ("reth_burn_amount_wei", {"reth_burn_amount_wei": 1 << 96}),
+        ("min_eth_out_wei", {"min_eth_out_wei": -1}),
+        ("min_eth_out_wei", {"min_eth_out_wei": 1 << 96}),
+        ("bribe_wei", {"bribe_wei": -1}),
+        ("bribe_wei", {"bribe_wei": 1 << 64}),
+        ("max_bribe_wei", {"bribe_wei": 100, "max_bribe_wei": 99}),
+        ("max_bribe_wei", {"max_bribe_wei": -1}),
+        ("max_bribe_wei", {"max_bribe_wei": 1 << 64}),
+        ("min_net_eth_after_bribe_wei", {"min_net_eth_after_bribe_wei": -1}),
+        ("min_net_eth_after_bribe_wei", {"min_net_eth_after_bribe_wei": 1 << 96}),
+        ("zero address", {"minipool": zero_addr}),
+        ("minipool", {"minipool": ""}),
+        ("address", {"minipool": "0x1234"}),
+        ("minipool", {"minipool": 12345}),
+        ("shadow_only", {"shadow_only": False}),
+        ("execution_eligible", {"execution_eligible": True}),
+        ("release_permitted", {"release_permitted": True}),
+        ("counts_toward_direct_5bps_gate", {"counts_toward_direct_5bps_gate": True}),
+    ]
+    for pattern, override in bad_value_cases:
+        with pytest.raises(ValueError, match=pattern):
+            _sample_inventory_packed_intent(**override)
+
+    # Strict int/bool rejection (no bools, floats, or numeric strings).
+    for override in (
+        {"deadline": True},
+        {"deadline": 1.5},
+        {"deadline": "1760000024"},
+        {"reth_burn_amount_wei": True},
+        {"reth_burn_amount_wei": 100.0},
+        {"min_eth_out_wei": False},
+        {"min_eth_out_wei": 0.0},
+        {"bribe_wei": True},
+        {"bribe_wei": 1.0},
+        {"min_net_eth_after_bribe_wei": True},
+        {"min_net_eth_after_bribe_wei": 2.5},
+        {"shadow_only": 1},
+        {"execution_eligible": 0},
+        {"release_permitted": 0},
+        {"counts_toward_direct_5bps_gate": 0},
+    ):
+        with pytest.raises(TypeError):
+            _sample_inventory_packed_intent(**override)
+
+    # Defense-in-depth against forged object.__new__(InventoryBurnPackedIntent).
+    for forged_field, forged_val, pattern in (
+        ("execution_eligible", True, "execution_eligible"),
+        ("counts_toward_direct_5bps_gate", True, "counts_toward_direct_5bps_gate"),
+        ("deadline", 1 << 64, "deadline"),
+        ("minipool", zero_addr, "zero address"),
+    ):
+        forged = object.__new__(InventoryBurnPackedIntent)
+        for field_name in (
+            "deadline",
+            "reth_burn_amount_wei",
+            "min_eth_out_wei",
+            "bribe_wei",
+            "min_net_eth_after_bribe_wei",
+            "minipool",
+            "max_bribe_wei",
+            "shadow_only",
+            "execution_eligible",
+            "release_permitted",
+            "counts_toward_direct_5bps_gate",
+        ):
+            object.__setattr__(forged, field_name, getattr(intent_0d, field_name))
+        object.__setattr__(forged, forged_field, forged_val)
+        with pytest.raises(ValueError, match=pattern):
+            pack_inventory_burn_words(forged)
+        with pytest.raises(ValueError, match=pattern):
+            encode_inventory_burn_packed_calldata(forged)
+        with pytest.raises(ValueError, match=pattern):
+            build_inventory_packed_bundle_envelope(
+                forged,
+                raw_txs=(_SYNTHETIC_TX_1,),
+                target_block=26_735_503,
+                state_block_number=26_735_502,
+                min_timestamp=1_760_000_000,
+                max_timestamp=1_760_000_024,
+                expected_gross_wei=1_000_000_000_000_000,
+                max_fee_per_gas_wei=2_250_000_000,
+            )
+
+
+def test_inventory_burn_packed_bundle_envelope_redaction_policy_and_forbidden_methods() -> None:
+    """build_inventory_packed_bundle_envelope enforces inventory mode, redaction, and non-submit."""
+    policy = PbsBundlePolicy()
+    next_base_fee = 2_000_000_000  # 2 Gwei
+    max_fee = 2_250_000_000  # 1.125x base fee
+    gross_wei = 1_000_000_000_000_000
+
+    for minipool in (None, "0x4444444444444444444444444444444444444444"):
+        intent = _sample_inventory_packed_intent(minipool=minipool)
+        env = build_inventory_packed_bundle_envelope(
+            intent,
+            raw_txs=(_SYNTHETIC_TX_1,),
+            target_block=26_735_503,
+            state_block_number=26_735_502,
+            min_timestamp=1_760_000_000,
+            max_timestamp=1_760_000_024,
+            expected_gross_wei=gross_wei,
+            max_fee_per_gas_wei=max_fee,
+            policy=policy,
+            simulation_method="eth_callBundle",
+        )
+        assert env.executor_mode == "inventory"
+        assert env.expected_bribe_wei == intent.bribe_wei
+        assert env.reverting_tx_hashes == ()
+        assert env.shadow_only is True
+        assert env.execution_eligible is False
+        assert env.release_permitted is False
+
+        pre = validate_pbs_bundle_envelope(env, next_base_fee, policy, executor_mode="inventory")
+        assert pre.admitted is True
+        assert pre.rejection_reasons == ()
+        assert pre.execution_eligible is False
+        assert pre.release_permitted is False
+
+        wrong_mode = validate_pbs_bundle_envelope(
+            env, next_base_fee, policy, executor_mode="atomic_ekubo"
+        )
+        assert wrong_mode.admitted is False
+        assert "executor_mode_mismatch" in wrong_mode.rejection_reasons
+
+        call_payload = build_eth_call_bundle_payload(env, request_id=21)
+        sim_payload = build_mev_sim_bundle_payload(env, request_id=22)
+        call_redacted = summarize_simulation_payload_redacted(call_payload)
+        sim_redacted = summarize_simulation_payload_redacted(sim_payload)
+        assert call_redacted["method"] == "eth_callBundle"
+        assert sim_redacted["method"] == "mev_simBundle"
+        assert call_redacted["raw_txs_redacted"] is True
+        assert sim_redacted["raw_txs_redacted"] is True
+        assert call_redacted["payload_sha256"] == sha256_hex(canonical_json(call_payload))
+        assert sim_redacted["payload_sha256"] == sha256_hex(canonical_json(sim_payload))
+        serialized = canonical_json({"call": call_redacted, "sim": sim_redacted}).decode("utf-8")
+        assert _SYNTHETIC_TX_1 not in serialized
+        assert _SYNTHETIC_TX_1[2:] not in serialized
+        _assert_no_floats(call_redacted)
+        _assert_no_floats(sim_redacted)
+
+    # mev_simBundle explicitly accepted too.
+    intent_ok = _sample_inventory_packed_intent()
+    env_mev = build_inventory_packed_bundle_envelope(
+        intent_ok,
+        raw_txs=(_SYNTHETIC_TX_2,),
+        target_block=26_735_503,
+        state_block_number=26_735_502,
+        min_timestamp=1_760_000_000,
+        max_timestamp=1_760_000_024,
+        expected_gross_wei=gross_wei,
+        max_fee_per_gas_wei=max_fee,
+        simulation_method="mev_simBundle",
+    )
+    assert env_mev.executor_mode == "inventory"
+
+    # eth_sendBundle / mev_sendBundle / all submission methods strictly forbidden.
+    for forbidden_method in (*sorted(FORBIDDEN_SUBMISSION_METHODS), "eth_unknownMethod"):
+        with pytest.raises(ValueError, match="simulation_method"):
+            build_inventory_packed_bundle_envelope(
+                intent_ok,
+                raw_txs=(_SYNTHETIC_TX_1,),
+                target_block=26_735_503,
+                state_block_number=26_735_502,
+                min_timestamp=1_760_000_000,
+                max_timestamp=1_760_000_024,
+                expected_gross_wei=gross_wei,
+                max_fee_per_gas_wei=max_fee,
+                simulation_method=forbidden_method,  # type: ignore[arg-type]
+            )
+
+    # Authority flags locked fail-closed.
+    for flag_override in (
+        {"shadow_only": False},
+        {"execution_eligible": True},
+        {"release_permitted": True},
+        {"counts_toward_direct_5bps_gate": True},
+    ):
+        with pytest.raises(ValueError):
+            build_inventory_packed_bundle_envelope(
+                intent_ok,
+                raw_txs=(_SYNTHETIC_TX_1,),
+                target_block=26_735_503,
+                state_block_number=26_735_502,
+                min_timestamp=1_760_000_000,
+                max_timestamp=1_760_000_024,
+                expected_gross_wei=gross_wei,
+                max_fee_per_gas_wei=max_fee,
+                **flag_override,
+            )
+
+    # Policy bribe cap enforced fail-closed.
+    over_bribe_intent = _sample_inventory_packed_intent(bribe_wei=policy.max_bribe_wei + 1)
+    with pytest.raises(ValueError, match=r"policy\.max_bribe_wei"):
+        build_inventory_packed_bundle_envelope(
+            over_bribe_intent,
+            raw_txs=(_SYNTHETIC_TX_1,),
+            target_block=26_735_503,
+            state_block_number=26_735_502,
+            min_timestamp=1_760_000_000,
+            max_timestamp=1_760_000_024,
+            expected_gross_wei=gross_wei,
+            max_fee_per_gas_wei=max_fee,
+            policy=policy,
+        )
+
+    # Float rejection on numeric envelope arguments.
+    with pytest.raises(TypeError):
+        build_inventory_packed_bundle_envelope(
+            intent_ok,
+            raw_txs=(_SYNTHETIC_TX_1,),
+            target_block=26_735_503,
+            state_block_number=26_735_502,
+            min_timestamp=1_760_000_000,
+            max_timestamp=1_760_000_024,
+            expected_gross_wei=1.5,  # type: ignore[arg-type]
+            max_fee_per_gas_wei=max_fee,
+        )

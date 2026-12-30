@@ -124,6 +124,20 @@ WSTETH_TWO_HOP_FUNCTION_SIGNATURE: Final[str] = (
 WSTETH_TWO_HOP_FUNCTION_SELECTOR: Final[str] = (
     "0x" + keccak(WSTETH_TWO_HOP_FUNCTION_SIGNATURE.encode("ascii"))[:4].hex()
 )
+# Pure-integer Solidity bounds & canonical ABI signatures for `OasisInventoryBurnExecutor`
+# fixed-width packed entrypoints (`68 B` 0-minipool and `100 B` 1-minipool).
+INVENTORY_PACKED_MAX_UINT64: Final[int] = (1 << 64) - 1
+INVENTORY_PACKED_MAX_UINT96: Final[int] = (1 << 96) - 1
+INVENTORY_PACKED_0D_CALLDATA_BYTES: Final[int] = 68
+INVENTORY_PACKED_1D_CALLDATA_BYTES: Final[int] = 100
+INVENTORY_PACKED_0D_SIGNATURE: Final[str] = "executeInventoryBurnPacked(uint256,uint256)"
+INVENTORY_PACKED_1D_SIGNATURE: Final[str] = "executeInventoryBurnPacked1(uint256,uint256,address)"
+INVENTORY_PACKED_0D_SELECTOR: Final[bytes] = keccak(INVENTORY_PACKED_0D_SIGNATURE.encode("ascii"))[
+    :4
+]
+INVENTORY_PACKED_1D_SELECTOR: Final[bytes] = keccak(INVENTORY_PACKED_1D_SIGNATURE.encode("ascii"))[
+    :4
+]
 # Optional simulation fields that only nested split/tri-split executors may report.
 _SPLIT_ONLY_SIM_FIELDS: Final[tuple[str, ...]] = (
     "ekubo_reth_swapped_wei",
@@ -766,6 +780,256 @@ def build_wsteth_two_hop_bundle_envelope(
         execution_eligible=False,
         release_permitted=False,
         executor_mode="atomic_wsteth_two_hop",
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class InventoryBurnPackedIntent:
+    """Validated pure-integer intent matching `OasisInventoryBurnExecutor` packed entrypoints.
+
+    Matches the exact Solidity fixed-width packed bit layout:
+    - `word0`: `[0..95]` `reth_burn_amount_wei` (`uint96`, `> 0`),
+      `[96..191]` `min_eth_out_wei` (`uint96`), `[192..255]` `bribe_wei` (`uint64`)
+    - `word1`: `[0..95]` `min_net_eth_after_bribe_wei` (`uint96`),
+      `[96..159]` `deadline` (`uint64`), `[160..255]` reserved (strictly `0`)
+
+    Carries zero signing or broadcast authority (`shadow_only=True`,
+    `execution_eligible=False`, `release_permitted=False`,
+    `counts_toward_direct_5bps_gate=False`).
+    """
+
+    deadline: int
+    reth_burn_amount_wei: int
+    min_eth_out_wei: int
+    bribe_wei: int
+    min_net_eth_after_bribe_wei: int
+    minipool: str | None = None
+    max_bribe_wei: int = INVENTORY_PACKED_MAX_UINT64
+    shadow_only: bool = True
+    execution_eligible: bool = False
+    release_permitted: bool = False
+    counts_toward_direct_5bps_gate: bool = False
+
+    def __post_init__(self) -> None:
+        deadline = _check_strict_int(self.deadline, "deadline", non_negative=True)
+        if deadline > INVENTORY_PACKED_MAX_UINT64:
+            raise ValueError(f"deadline exceeds uint64 max ({INVENTORY_PACKED_MAX_UINT64})")
+
+        burn_amount = _check_strict_int(
+            self.reth_burn_amount_wei,
+            "reth_burn_amount_wei",
+            positive=True,
+        )
+        if burn_amount > INVENTORY_PACKED_MAX_UINT96:
+            raise ValueError(
+                f"reth_burn_amount_wei exceeds uint96 max ({INVENTORY_PACKED_MAX_UINT96})"
+            )
+
+        min_eth_out = _check_strict_int(
+            self.min_eth_out_wei,
+            "min_eth_out_wei",
+            non_negative=True,
+        )
+        if min_eth_out > INVENTORY_PACKED_MAX_UINT96:
+            raise ValueError(f"min_eth_out_wei exceeds uint96 max ({INVENTORY_PACKED_MAX_UINT96})")
+
+        max_bribe = _check_strict_int(self.max_bribe_wei, "max_bribe_wei", non_negative=True)
+        if max_bribe > INVENTORY_PACKED_MAX_UINT64:
+            raise ValueError(f"max_bribe_wei exceeds uint64 max ({INVENTORY_PACKED_MAX_UINT64})")
+
+        bribe = _check_strict_int(self.bribe_wei, "bribe_wei", non_negative=True)
+        if bribe > INVENTORY_PACKED_MAX_UINT64:
+            raise ValueError(f"bribe_wei exceeds uint64 max ({INVENTORY_PACKED_MAX_UINT64})")
+        if bribe > max_bribe:
+            raise ValueError(f"bribe_wei ({bribe}) exceeds max_bribe_wei ({max_bribe})")
+
+        min_net = _check_strict_int(
+            self.min_net_eth_after_bribe_wei,
+            "min_net_eth_after_bribe_wei",
+            non_negative=True,
+        )
+        if min_net > INVENTORY_PACKED_MAX_UINT96:
+            raise ValueError(
+                f"min_net_eth_after_bribe_wei exceeds uint96 max ({INVENTORY_PACKED_MAX_UINT96})"
+            )
+
+        if self.minipool is not None:
+            normalized_minipool = _validate_address_strict(
+                self.minipool,
+                "minipool",
+                allow_zero=False,
+            )
+            object.__setattr__(self, "minipool", normalized_minipool)
+
+        if _check_strict_bool(self.shadow_only, "shadow_only") is not True:
+            raise ValueError("shadow_only must be True")
+        if _check_strict_bool(self.execution_eligible, "execution_eligible") is not False:
+            raise ValueError("execution_eligible must be False")
+        if _check_strict_bool(self.release_permitted, "release_permitted") is not False:
+            raise ValueError("release_permitted must be False")
+        if (
+            _check_strict_bool(
+                self.counts_toward_direct_5bps_gate,
+                "counts_toward_direct_5bps_gate",
+            )
+            is not False
+        ):
+            raise ValueError("counts_toward_direct_5bps_gate must be False")
+
+
+def _assert_inventory_burn_packed_intent_valid(intent: InventoryBurnPackedIntent) -> None:
+    """Defense-in-depth re-validation against bypassed `object.__new__` instances."""
+    if not isinstance(intent, InventoryBurnPackedIntent):
+        raise TypeError(f"intent must be an InventoryBurnPackedIntent, got {type(intent).__name__}")
+    InventoryBurnPackedIntent(
+        deadline=intent.deadline,
+        reth_burn_amount_wei=intent.reth_burn_amount_wei,
+        min_eth_out_wei=intent.min_eth_out_wei,
+        bribe_wei=intent.bribe_wei,
+        min_net_eth_after_bribe_wei=intent.min_net_eth_after_bribe_wei,
+        minipool=intent.minipool,
+        max_bribe_wei=intent.max_bribe_wei,
+        shadow_only=intent.shadow_only,
+        execution_eligible=intent.execution_eligible,
+        release_permitted=intent.release_permitted,
+        counts_toward_direct_5bps_gate=intent.counts_toward_direct_5bps_gate,
+    )
+
+
+def pack_inventory_burn_words(intent: InventoryBurnPackedIntent) -> tuple[int, int]:
+    """Pack an `InventoryBurnPackedIntent` into `(word0, word1)` matching Solidity bit-for-bit."""
+    _assert_inventory_burn_packed_intent_valid(intent)
+    word0 = intent.reth_burn_amount_wei | (intent.min_eth_out_wei << 96) | (intent.bribe_wei << 192)
+    word1 = intent.min_net_eth_after_bribe_wei | (intent.deadline << 96)
+    if (word1 >> 160) != 0:
+        raise ValueError("packed word1 reserved upper bits [160..255] must be zero")
+    return word0, word1
+
+
+def encode_inventory_burn_packed_calldata(intent: InventoryBurnPackedIntent) -> bytes:
+    """Pure-integer ABI encoder for `executeInventoryBurnPacked` (68B) / `Packed1` (100B)."""
+    _assert_inventory_burn_packed_intent_valid(intent)
+    word0, word1 = pack_inventory_burn_words(intent)
+    if intent.minipool is None:
+        encoded = INVENTORY_PACKED_0D_SELECTOR + abi_encode(["uint256", "uint256"], [word0, word1])
+        if len(encoded) != INVENTORY_PACKED_0D_CALLDATA_BYTES:
+            raise RuntimeError(
+                f"unexpected 0d packed calldata length: {len(encoded)} "
+                f"(expected {INVENTORY_PACKED_0D_CALLDATA_BYTES})"
+            )
+        return encoded
+    encoded = INVENTORY_PACKED_1D_SELECTOR + abi_encode(
+        ["uint256", "uint256", "address"],
+        [word0, word1, intent.minipool],
+    )
+    if len(encoded) != INVENTORY_PACKED_1D_CALLDATA_BYTES:
+        raise RuntimeError(
+            f"unexpected 1d packed calldata length: {len(encoded)} "
+            f"(expected {INVENTORY_PACKED_1D_CALLDATA_BYTES})"
+        )
+    return encoded
+
+
+def build_inventory_packed_bundle_envelope(
+    intent: InventoryBurnPackedIntent,
+    *,
+    raw_txs: tuple[str, ...],
+    target_block: int,
+    state_block_number: int,
+    min_timestamp: int,
+    max_timestamp: int,
+    expected_gross_wei: int,
+    max_fee_per_gas_wei: int,
+    max_priority_fee_per_gas_wei: int = 0,
+    gas_limit: int = 300_000,
+    builder_targets: tuple[str, ...] | None = None,
+    chain_id: int = ETHEREUM_MAINNET_CHAIN_ID,
+    policy: PbsBundlePolicy | None = None,
+    simulation_method: PbsSimulationProtocol | None = None,
+    shadow_only: bool = True,
+    execution_eligible: bool = False,
+    release_permitted: bool = False,
+    counts_toward_direct_5bps_gate: bool = False,
+) -> PbsBundleEnvelope:
+    """Construct a fail-closed shadow `PbsBundleEnvelope` for packed `inventory` execution.
+
+    Enforces `InventoryBurnPackedIntent` bounds and packed calldata integrity (68B 0d / 100B 1d),
+    rejects forbidden submission RPC methods (`eth_sendBundle` / `mev_sendBundle`), validates
+    optional `PbsBundlePolicy` caps, and locks `shadow_only=True`, `execution_eligible=False`,
+    `release_permitted=False`, and `counts_toward_direct_5bps_gate=False`.
+    """
+    _assert_inventory_burn_packed_intent_valid(intent)
+    if _check_strict_bool(shadow_only, "shadow_only") is not True:
+        raise ValueError("shadow_only must be True (bundle submission is forbidden)")
+    if _check_strict_bool(execution_eligible, "execution_eligible") is not False:
+        raise ValueError("execution_eligible must be False")
+    if _check_strict_bool(release_permitted, "release_permitted") is not False:
+        raise ValueError("release_permitted must be False")
+    if (
+        _check_strict_bool(counts_toward_direct_5bps_gate, "counts_toward_direct_5bps_gate")
+        is not False
+    ):
+        raise ValueError("counts_toward_direct_5bps_gate must be False")
+
+    if simulation_method is not None:
+        if type(simulation_method) is not str:
+            raise TypeError(
+                f"simulation_method must be a str, got {type(simulation_method).__name__}"
+            )
+        if simulation_method in FORBIDDEN_SUBMISSION_METHODS:
+            raise ValueError(
+                f"simulation_method {simulation_method!r} is forbidden (zero submission authority)"
+            )
+        if simulation_method not in ALLOWED_SIMULATION_METHODS:
+            raise ValueError(
+                f"simulation_method must be one of {sorted(ALLOWED_SIMULATION_METHODS)}, "
+                f"got {simulation_method!r}"
+            )
+
+    if policy is not None:
+        if not isinstance(policy, PbsBundlePolicy):
+            raise TypeError(f"policy must be a PbsBundlePolicy, got {type(policy).__name__}")
+        # Revalidate policy fields in case constructed via object.__new__.
+        PbsBundlePolicy(
+            max_bribe_wei=policy.max_bribe_wei,
+            max_bribe_share_of_gross_bps=policy.max_bribe_share_of_gross_bps,
+            max_priority_fee_wei=policy.max_priority_fee_wei,
+            max_base_fee_multiplier_bps=policy.max_base_fee_multiplier_bps,
+            max_slot_window_s=policy.max_slot_window_s,
+            allow_reverting_txs=policy.allow_reverting_txs,
+        )
+        if intent.bribe_wei > policy.max_bribe_wei:
+            raise ValueError(
+                f"intent.bribe_wei ({intent.bribe_wei}) exceeds "
+                f"policy.max_bribe_wei ({policy.max_bribe_wei})"
+            )
+
+    # Verify packed calldata builds cleanly (68B 0d or 100B 1d) before constructing the envelope.
+    encode_inventory_burn_packed_calldata(intent)
+
+    resolved_targets = (
+        tuple(endpoint.name for endpoint in DEFAULT_PBS_BUILDER_CATALOG)
+        if builder_targets is None
+        else builder_targets
+    )
+    return PbsBundleEnvelope(
+        chain_id=chain_id,
+        target_block=target_block,
+        state_block_number=state_block_number,
+        min_timestamp=min_timestamp,
+        max_timestamp=max_timestamp,
+        raw_txs=raw_txs,
+        reverting_tx_hashes=(),
+        expected_bribe_wei=intent.bribe_wei,
+        expected_gross_wei=expected_gross_wei,
+        max_fee_per_gas_wei=max_fee_per_gas_wei,
+        max_priority_fee_per_gas_wei=max_priority_fee_per_gas_wei,
+        gas_limit=gas_limit,
+        builder_targets=resolved_targets,
+        shadow_only=True,
+        execution_eligible=False,
+        release_permitted=False,
+        executor_mode="inventory",
     )
 
 
@@ -2013,6 +2277,14 @@ __all__ = [
     "DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING",
     "ETHEREUM_MAINNET_CHAIN_ID",
     "FORBIDDEN_SUBMISSION_METHODS",
+    "INVENTORY_PACKED_0D_CALLDATA_BYTES",
+    "INVENTORY_PACKED_0D_SELECTOR",
+    "INVENTORY_PACKED_0D_SIGNATURE",
+    "INVENTORY_PACKED_1D_CALLDATA_BYTES",
+    "INVENTORY_PACKED_1D_SELECTOR",
+    "INVENTORY_PACKED_1D_SIGNATURE",
+    "INVENTORY_PACKED_MAX_UINT64",
+    "INVENTORY_PACKED_MAX_UINT96",
     "PPM_SCALE",
     "SPLIT_EXECUTOR_MODE",
     "SPLIT_UNIV4_UNIV3_EXECUTOR_MODE",
@@ -2036,6 +2308,7 @@ __all__ = [
     "BundleSimulationResult",
     "BundleSimulationVerdict",
     "BundleValidationVerdict",
+    "InventoryBurnPackedIntent",
     "PbsBuilderEndpoint",
     "PbsBundleEnvelope",
     "PbsBundlePolicy",
@@ -2043,9 +2316,12 @@ __all__ = [
     "PbsSimulationProtocol",
     "WstethTwoHopBurnIntent",
     "build_eth_call_bundle_payload",
+    "build_inventory_packed_bundle_envelope",
     "build_mev_sim_bundle_payload",
     "build_wsteth_two_hop_bundle_envelope",
+    "encode_inventory_burn_packed_calldata",
     "encode_wsteth_two_hop_burn_calldata",
+    "pack_inventory_burn_words",
     "parse_bundle_simulation_result",
     "parse_strict_json",
     "probe_builder_endpoints",
