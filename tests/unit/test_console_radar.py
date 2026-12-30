@@ -39,6 +39,7 @@ from .test_server_radar_api import (
     _valid_penta_rust_parity,
     _valid_reth_campaign_attribution,
     _valid_reth_campaign_closeout,
+    _valid_reth_inflow_backtest,
     _valid_reth_minipool_oracle,
     _valid_reth_route_arbiter,
     _valid_reth_wsteth_forward,
@@ -3113,6 +3114,179 @@ for (const bad of badBundles) {
         cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         text=True,
         input=json.dumps({"w42Col": w42_col_bundle, "w42Eip": w42_eip_bundle, "w41": w41_bundle}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave43_inflow_backtest_renders_pure_dom_and_clears_stale_on_tamper(
+    tmp_path: Path,
+) -> None:
+    """Wave 43 10th radar artifact renders pure DOM (0 innerHTML) & clears stale DOM on tamper."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    # 1. Wave 43 bundle with valid reth_inflow_backtest.
+    w43_report = _v2_report()
+    w43_report["reth_inflow_backtest"] = _valid_reth_inflow_backtest()
+    w43_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w43-inflow",
+        w43_report,
+        manifest_overrides={
+            "reth_inflow_backtest_sha256": w43_report["reth_inflow_backtest"]["report_sha256"]
+        },
+    )
+    with _radar_client(tmp_path, w43_dir) as client:
+        w43_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Legacy Wave 42 bundle omitting reth_inflow_backtest.
+    w42_report = _v2_report()
+    w42_report["reth_campaign_closeout"] = _valid_reth_campaign_closeout()
+    w42_dir, _ = _write_radar_bundle(tmp_path / "radar-ui-w43-legacy-w42", w42_report)
+    with _radar_client(tmp_path, w42_dir) as client:
+        w42_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w43, w42} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w43['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w43;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines'
+      ? parsed.engines.reth_inflow_backtest
+      : parsed.reth_inflow_backtest;
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines'
+    ? parsed.engines.reth_inflow_backtest
+    : parsed.reth_inflow_backtest;
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w43Pattern = new RegExp([
+  'Bundled Minipool Dominance',
+  '0d / 1d / 2d Packed Coverage',
+  'Dominant Bucket',
+  '0d-2d Gas Beats Observed Winners',
+  '7-Day Counterfactual BaseFee Gas Savings',
+  'Inflow Event Backtest',
+  'counterfactual_only',
+].join('|'));
+
+// 1. Valid Wave 43 inflow backtest renders all 5 KPI cards, details, and gate rows.
+await loadRadar();
+const stats = text('reth-stats');
+assert.match(stats, /Bundled Minipool Dominance \(1d\+\)/);
+assert.match(stats, /85 \/ 100 \(85\.00%\)/);
+assert.match(stats, /0d \/ 1d \/ 2d Packed Coverage/);
+assert.match(stats, /90 \/ 100 \(90\.00%\)/);
+assert.match(stats, /Dominant Bucket/);
+assert.match(stats, /1d \(55 · 55\.00%\)/);
+assert.match(stats, /0d-2d Gas Beats Observed Winners/);
+assert.match(stats, /80 \/ 90 \(88\.88%\)/);
+assert.match(stats, /7-Day Counterfactual BaseFee Gas Savings/);
+assert.match(stats, /0\.002200 ETH/);
+assert.match(text('reth-detail'), /Inflow Event Backtest \(0d-4\+d\)/);
+assert.match(text('reth-detail'), /counterfactual_only=true/);
+assert.match(text('reth-gates'), /Inflow Event Backtest \(0d-4\+d\)/);
+assert.match(text('reth-gates'), /Inflow Event Counterfactual Gas Edge \(0d-2d\)/);
+
+// 2. Legacy Wave 42 bundle omitting reth_inflow_backtest omits all Wave 43 inflow labels.
+bundle = w42;
+await loadRadar();
+assert.doesNotMatch(details(), w43Pattern);
+
+// 3. Fail-closed tamper matrix wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w43, ib => { ib.schema = 'oasis.reth-inflow-event-backtest.v99'; }),
+  mutateAllThree(w43, ib => { ib.execution_eligible = true; }),
+  mutateAllThree(w43, ib => { ib.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w43, ib => { ib.gas_model.inventory_0d_gas = 147395.5; }),
+  mutateAllThree(w43, ib => { ib.inflow_dominance.total_receipts = 101; }),
+  mutateAllThree(w43, ib => { ib.inflow_dominance.bundled_minipool_share_bps = 8501; }),
+  mutateAllThree(w43, ib => { ib.inflow_dominance.packed_0d_1d_2d_coverage_receipts = 89; }),
+  mutateAllThree(w43, ib => { ib.inflow_dominance.dominant_minipool_bucket = '0d'; }),
+  mutateAllThree(w43, ib => { ib.burn_clustering.burns_per_1000_blocks_bps = 1; }),
+  mutateAllThree(w43, ib => { ib.counterfactual_packed_gas_edge.is_counterfactual = false; }),
+  mutateAllThree(w43, ib => {
+    ib.counterfactual_packed_gas_edge.executable_profit_guarantee = true;
+  }),
+  mutateAllThree(w43, ib => {
+    ib.counterfactual_packed_gas_edge['0d_to_2d_total'].total_base_fee_savings_wei = '0';
+  }),
+  mutateOne(w43, 'summary', ib => {
+    ib.inflow_dominance.dominant_minipool_bucket = '0d';
+  }),
+  {...w43, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w43;
+  await loadRadar();
+  assert.match(text('reth-stats'), /Bundled Minipool Dominance \(1d\+\)/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w43Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps({"w43": w43_bundle, "w42": w42_bundle}),
         capture_output=True,
         timeout=10,
         check=False,

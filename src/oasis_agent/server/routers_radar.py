@@ -244,6 +244,95 @@ _CLOSEOUT_SAFETY_KEYS = frozenset(
         "static_three_pool_5bps_gate_status",
     }
 )
+_INFLOW_BACKTEST_SCHEMA = "oasis.reth-inflow-event-backtest.v1"
+_INFLOW_BUCKETS = ("0d", "1d", "2d", "3d", "4d_plus")
+_INFLOW_BUCKET_SET = frozenset(_INFLOW_BUCKETS)
+_INFLOW_PACKED_BUCKETS = ("0d", "1d", "2d")
+_INFLOW_PACKED_BUCKET_SET = frozenset(_INFLOW_PACKED_BUCKETS)
+_INFLOW_CF_ROUTE_CLASSES = ("inventory_only", "direct_eth_reth", "wsteth_two_hop")
+_INFLOW_CF_ROUTE_CLASS_SET = frozenset(_INFLOW_CF_ROUTE_CLASSES)
+_INFLOW_GAS_0D_SOURCES = frozenset({"default", "pbs_drill", "cli_override"})
+_INFLOW_GAS_INC_SOURCES = frozenset({"default", "cli_override"})
+_INFLOW_ELEVATED_BASE_FEE_WEI = 300_000_000
+_INFLOW_GAS_MODEL_KEYS = frozenset(
+    {
+        "inventory_0d_gas",
+        "ekubo_0d_gas",
+        "wsteth_0d_gas",
+        "minipool_gas_increment",
+        "inventory_0d_gas_source",
+        "ekubo_0d_gas_source",
+        "wsteth_0d_gas_source",
+        "minipool_gas_increment_source",
+        "elevated_base_fee_threshold_wei",
+        "counterfactual_caveat",
+    }
+)
+_INFLOW_DOMINANCE_KEYS = frozenset(
+    {
+        "total_receipts",
+        "zero_minipool_receipts",
+        "zero_minipool_share_bps",
+        "bundled_minipool_receipts",
+        "bundled_minipool_share_bps",
+        "single_minipool_receipts",
+        "single_minipool_share_bps",
+        "packed_0d_1d_coverage_receipts",
+        "packed_0d_1d_coverage_bps",
+        "packed_0d_1d_2d_coverage_receipts",
+        "packed_0d_1d_2d_coverage_bps",
+        "dominant_minipool_bucket",
+    }
+)
+_INFLOW_BUCKET_KEYS = frozenset(
+    {
+        "receipts_count",
+        "share_bps",
+        "total_reth_burned_wei",
+        "total_eth_redeemed_wei",
+        "gas_used_stats",
+        "median_base_fee_wei",
+        "median_priority_fee_wei",
+        "total_priority_fee_wei",
+        "top_of_block_tx_index_0_count",
+        "early_block_tx_index_le_3_count",
+    }
+)
+_INFLOW_BURN_CLUSTERING_KEYS = frozenset(
+    {
+        "total_burns",
+        "unique_burn_blocks",
+        "multi_burn_blocks",
+        "tx_index_0_count",
+        "tx_index_1_to_3_count",
+        "tx_index_4_to_10_count",
+        "tx_index_gt_10_count",
+        "block_span",
+        "burns_per_1000_blocks_bps",
+    }
+)
+_INFLOW_CF_KEYS = frozenset(
+    {
+        "is_counterfactual",
+        "executable_profit_guarantee",
+        "disclaimer",
+        "elevated_base_fee_threshold_wei",
+        "route_class_evaluated_counts",
+        "by_bucket",
+        "0d_to_2d_total",
+    }
+)
+_INFLOW_CF_ENTRY_KEYS = frozenset(
+    {
+        "receipts_evaluated",
+        "gas_beats_observed_count",
+        "gas_beats_observed_share_bps",
+        "median_gas_delta",
+        "total_base_fee_savings_wei",
+        "total_effective_fee_savings_wei",
+        "elevated_base_fee_ge_0_3_gwei_savings_wei",
+    }
+)
 _BPS_DENOM = 10_000
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -255,6 +344,7 @@ _WAVE_RESEARCH_SECTION_KEYS = (
     "opportunity_lifecycle",
     "reth_campaign_attribution",
     "reth_campaign_closeout",
+    "reth_inflow_backtest",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -343,6 +433,10 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if "reth_campaign_closeout" in engines:
         engines["reth_campaign_closeout"] = _build_reth_campaign_closeout(
             engines["reth_campaign_closeout"]
+        )
+    if "reth_inflow_backtest" in engines:
+        engines["reth_inflow_backtest"] = _build_reth_inflow_backtest(
+            engines["reth_inflow_backtest"]
         )
     return engines
 
@@ -926,6 +1020,29 @@ def _empty_reth_campaign_closeout() -> dict[str, Any]:
         "empirical_regime_validation": None,
         "executor_gas_benchmarks": None,
         "safety_and_gate_status": None,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_inflow_backtest() -> dict[str, Any]:
+    return {
+        "available": False,
+        "schema": None,
+        "report_sha256": None,
+        "chain_id": None,
+        "requests_used": None,
+        "from_block": None,
+        "to_block": None,
+        "block_span": None,
+        "panel_sha256": None,
+        "gas_model": None,
+        "inflow_dominance": None,
+        "inflow_buckets": None,
+        "burn_clustering": None,
+        "counterfactual_packed_gas_edge": None,
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -3431,6 +3548,413 @@ def _build_reth_campaign_closeout(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _inflow_share_bps(count: int, total: int) -> int:
+    return 0 if total == 0 else (count * _BPS_DENOM) // total
+
+
+def _req_clean_nonempty_str(value: Any, label: str) -> str:
+    if type(value) is not str or not value.strip():
+        raise ValueError(f"{label} must be a non-empty string")
+    return value
+
+
+def _build_inflow_gas_model(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _INFLOW_GAS_MODEL_KEYS:
+        raise ValueError(f"{label} must carry exact gas_model keys")
+    inv_gas = _req_nonneg_int(raw, "inventory_0d_gas", label)
+    ekubo_gas = _req_nonneg_int(raw, "ekubo_0d_gas", label)
+    wsteth_gas = _req_nonneg_int(raw, "wsteth_0d_gas", label)
+    if inv_gas < 1 or ekubo_gas < 1 or wsteth_gas < 1:
+        raise ValueError(f"{label} 0d gas values must be >= 1")
+    mp_inc = _req_nonneg_int(raw, "minipool_gas_increment", label)
+    inv_src = _req_clean_nonempty_str(
+        raw.get("inventory_0d_gas_source"), f"{label}.inventory_0d_gas_source"
+    )
+    ekubo_src = _req_clean_nonempty_str(
+        raw.get("ekubo_0d_gas_source"), f"{label}.ekubo_0d_gas_source"
+    )
+    wsteth_src = _req_clean_nonempty_str(
+        raw.get("wsteth_0d_gas_source"), f"{label}.wsteth_0d_gas_source"
+    )
+    inc_src = _req_clean_nonempty_str(
+        raw.get("minipool_gas_increment_source"), f"{label}.minipool_gas_increment_source"
+    )
+    if (
+        inv_src not in _INFLOW_GAS_0D_SOURCES
+        or ekubo_src not in _INFLOW_GAS_0D_SOURCES
+        or wsteth_src not in _INFLOW_GAS_0D_SOURCES
+        or inc_src not in _INFLOW_GAS_INC_SOURCES
+    ):
+        raise ValueError(f"{label} contains invalid gas source")
+    elev_thresh = _req_nonneg_int(raw, "elevated_base_fee_threshold_wei", label)
+    if elev_thresh != _INFLOW_ELEVATED_BASE_FEE_WEI:
+        raise ValueError(
+            f"{label}.elevated_base_fee_threshold_wei must be {_INFLOW_ELEVATED_BASE_FEE_WEI}"
+        )
+    caveat = _req_clean_nonempty_str(
+        raw.get("counterfactual_caveat"), f"{label}.counterfactual_caveat"
+    )
+    return {
+        "inventory_0d_gas": inv_gas,
+        "ekubo_0d_gas": ekubo_gas,
+        "wsteth_0d_gas": wsteth_gas,
+        "minipool_gas_increment": mp_inc,
+        "inventory_0d_gas_source": inv_src,
+        "ekubo_0d_gas_source": ekubo_src,
+        "wsteth_0d_gas_source": wsteth_src,
+        "minipool_gas_increment_source": inc_src,
+        "elevated_base_fee_threshold_wei": elev_thresh,
+        "counterfactual_caveat": caveat,
+    }
+
+
+def _build_inflow_buckets_and_dominance(
+    raw_buckets: Any,
+    raw_dom: Any,
+    label: str,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    if not isinstance(raw_dom, dict) or set(raw_dom) != _INFLOW_DOMINANCE_KEYS:
+        raise ValueError(f"{label}.inflow_dominance must carry exact keys")
+    if not isinstance(raw_buckets, dict) or set(raw_buckets) != _INFLOW_BUCKET_SET:
+        raise ValueError(f"{label}.inflow_buckets must carry exact 0d-4d_plus keys")
+
+    total_receipts = _req_nonneg_int(raw_dom, "total_receipts", f"{label}.inflow_dominance")
+    buckets_out: dict[str, dict[str, Any]] = {}
+    counts: dict[str, int] = {}
+
+    for b_name in _INFLOW_BUCKETS:
+        b_label = f"{label}.inflow_buckets.{b_name}"
+        b = raw_buckets[b_name]
+        if not isinstance(b, dict) or set(b) != _INFLOW_BUCKET_KEYS:
+            raise ValueError(f"{b_label} must carry exact bucket keys")
+        rcount = _req_nonneg_int(b, "receipts_count", b_label)
+        share_bps = _req_nonneg_int(b, "share_bps", b_label)
+        if share_bps != _inflow_share_bps(rcount, total_receipts):
+            raise ValueError(f"{b_label}.share_bps conflicts with receipts_count/total_receipts")
+        reth_wei = _req_uint_str(b, "total_reth_burned_wei", b_label)
+        eth_wei = _req_uint_str(b, "total_eth_redeemed_wei", b_label)
+        prio_wei = _req_uint_str(b, "total_priority_fee_wei", b_label)
+        gas_stats = _build_closeout_gas_quantiles(
+            b.get("gas_used_stats"), f"{b_label}.gas_used_stats"
+        )
+        if gas_stats["n"] != rcount:
+            raise ValueError(f"{b_label}.gas_used_stats.n conflicts with receipts_count")
+        med_bf = _opt_int(b, "median_base_fee_wei", nonneg=True)
+        med_pf = _opt_int(b, "median_priority_fee_wei", nonneg=True)
+        tx0 = _req_nonneg_int(b, "top_of_block_tx_index_0_count", b_label)
+        tx_le3 = _req_nonneg_int(b, "early_block_tx_index_le_3_count", b_label)
+        if not (0 <= tx0 <= tx_le3 <= rcount):
+            raise ValueError(f"{b_label} tx_index counts out of bounds")
+        if rcount == 0 and (
+            reth_wei != "0"
+            or eth_wei != "0"
+            or prio_wei != "0"
+            or med_bf is not None
+            or med_pf is not None
+        ):
+            raise ValueError(f"{b_label} empty bucket must carry zero sums and null medians")
+        counts[b_name] = rcount
+        buckets_out[b_name] = {
+            "receipts_count": rcount,
+            "share_bps": share_bps,
+            "total_reth_burned_wei": reth_wei,
+            "total_eth_redeemed_wei": eth_wei,
+            "gas_used_stats": gas_stats,
+            "median_base_fee_wei": med_bf,
+            "median_priority_fee_wei": med_pf,
+            "total_priority_fee_wei": prio_wei,
+            "top_of_block_tx_index_0_count": tx0,
+            "early_block_tx_index_le_3_count": tx_le3,
+        }
+
+    c0 = counts["0d"]
+    c1 = counts["1d"]
+    c2 = counts["2d"]
+    c3 = counts["3d"]
+    c4 = counts["4d_plus"]
+    if c0 + c1 + c2 + c3 + c4 != total_receipts:
+        raise ValueError(f"{label} inflow_buckets counts do not sum to total_receipts")
+
+    dom_label = f"{label}.inflow_dominance"
+    bundled = total_receipts - c0
+    cov_01 = c0 + c1
+    cov_012 = c0 + c1 + c2
+    expected_dom = None if total_receipts == 0 else max(_INFLOW_BUCKETS, key=lambda b: counts[b])
+
+    zero_cnt = _req_nonneg_int(raw_dom, "zero_minipool_receipts", dom_label)
+    zero_bps = _req_nonneg_int(raw_dom, "zero_minipool_share_bps", dom_label)
+    bundled_cnt = _req_nonneg_int(raw_dom, "bundled_minipool_receipts", dom_label)
+    bundled_bps = _req_nonneg_int(raw_dom, "bundled_minipool_share_bps", dom_label)
+    single_cnt = _req_nonneg_int(raw_dom, "single_minipool_receipts", dom_label)
+    single_bps = _req_nonneg_int(raw_dom, "single_minipool_share_bps", dom_label)
+    cov01_cnt = _req_nonneg_int(raw_dom, "packed_0d_1d_coverage_receipts", dom_label)
+    cov01_bps = _req_nonneg_int(raw_dom, "packed_0d_1d_coverage_bps", dom_label)
+    cov012_cnt = _req_nonneg_int(raw_dom, "packed_0d_1d_2d_coverage_receipts", dom_label)
+    cov012_bps = _req_nonneg_int(raw_dom, "packed_0d_1d_2d_coverage_bps", dom_label)
+    dom_bucket = raw_dom.get("dominant_minipool_bucket")
+    if (
+        zero_cnt != c0
+        or zero_bps != _inflow_share_bps(c0, total_receipts)
+        or bundled_cnt != bundled
+        or bundled_bps != _inflow_share_bps(bundled, total_receipts)
+        or single_cnt != c1
+        or single_bps != _inflow_share_bps(c1, total_receipts)
+        or cov01_cnt != cov_01
+        or cov01_bps != _inflow_share_bps(cov_01, total_receipts)
+        or cov012_cnt != cov_012
+        or cov012_bps != _inflow_share_bps(cov_012, total_receipts)
+        or dom_bucket != expected_dom
+    ):
+        raise ValueError(f"{dom_label} conflicts with inflow_buckets counts")
+
+    dominance_out = {
+        "total_receipts": total_receipts,
+        "zero_minipool_receipts": zero_cnt,
+        "zero_minipool_share_bps": zero_bps,
+        "bundled_minipool_receipts": bundled_cnt,
+        "bundled_minipool_share_bps": bundled_bps,
+        "single_minipool_receipts": single_cnt,
+        "single_minipool_share_bps": single_bps,
+        "packed_0d_1d_coverage_receipts": cov01_cnt,
+        "packed_0d_1d_coverage_bps": cov01_bps,
+        "packed_0d_1d_2d_coverage_receipts": cov012_cnt,
+        "packed_0d_1d_2d_coverage_bps": cov012_bps,
+        "dominant_minipool_bucket": dom_bucket,
+    }
+    return buckets_out, dominance_out
+
+
+def _build_inflow_burn_clustering(
+    raw: Any,
+    *,
+    expected_block_span: int,
+    min_total_burns: int,
+    label: str,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _INFLOW_BURN_CLUSTERING_KEYS:
+        raise ValueError(f"{label} must carry exact burn_clustering keys")
+    tb = _req_nonneg_int(raw, "total_burns", label)
+    ub = _req_nonneg_int(raw, "unique_burn_blocks", label)
+    mb = _req_nonneg_int(raw, "multi_burn_blocks", label)
+    ti0 = _req_nonneg_int(raw, "tx_index_0_count", label)
+    ti13 = _req_nonneg_int(raw, "tx_index_1_to_3_count", label)
+    ti410 = _req_nonneg_int(raw, "tx_index_4_to_10_count", label)
+    tigt10 = _req_nonneg_int(raw, "tx_index_gt_10_count", label)
+    span = _req_nonneg_int(raw, "block_span", label)
+    rate_bps = _req_nonneg_int(raw, "burns_per_1000_blocks_bps", label)
+    if (
+        tb < min_total_burns
+        or span != expected_block_span
+        or ub > tb
+        or ub > span
+        or mb > ub
+        or ub + mb > tb
+        or (tb > ub) != (mb > 0)
+        or ti0 + ti13 + ti410 + tigt10 != tb
+        or rate_bps != (tb * 1_000 * _BPS_DENOM) // span
+    ):
+        raise ValueError(f"{label} burn_clustering invariants violated")
+    return {
+        "total_burns": tb,
+        "unique_burn_blocks": ub,
+        "multi_burn_blocks": mb,
+        "tx_index_0_count": ti0,
+        "tx_index_1_to_3_count": ti13,
+        "tx_index_4_to_10_count": ti410,
+        "tx_index_gt_10_count": tigt10,
+        "block_span": span,
+        "burns_per_1000_blocks_bps": rate_bps,
+    }
+
+
+def _build_inflow_counterfactual_entry(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _INFLOW_CF_ENTRY_KEYS:
+        raise ValueError(f"{label} must carry exact counterfactual entry keys")
+    evaluated = _req_nonneg_int(raw, "receipts_evaluated", label)
+    beats = _req_nonneg_int(raw, "gas_beats_observed_count", label)
+    share_bps = _req_nonneg_int(raw, "gas_beats_observed_share_bps", label)
+    if beats > evaluated or share_bps != _inflow_share_bps(beats, evaluated):
+        raise ValueError(f"{label} gas_beats_observed count/share inconsistent")
+    med_delta = raw.get("median_gas_delta")
+    if evaluated == 0:
+        if med_delta is not None:
+            raise ValueError(f"{label}.median_gas_delta must be null when receipts_evaluated=0")
+    elif type(med_delta) is not int:
+        raise ValueError(f"{label}.median_gas_delta must be a strict int")
+    bf_str = _req_uint_str(raw, "total_base_fee_savings_wei", label)
+    eff_str = _req_uint_str(raw, "total_effective_fee_savings_wei", label)
+    elev_str = _req_uint_str(raw, "elevated_base_fee_ge_0_3_gwei_savings_wei", label)
+    bf_val, eff_val, elev_val = int(bf_str), int(eff_str), int(elev_str)
+    if not (0 <= elev_val <= bf_val <= eff_val):
+        raise ValueError(f"{label} savings ordering violated")
+    if beats == 0 and (bf_val != 0 or eff_val != 0 or elev_val != 0):
+        raise ValueError(f"{label} non-zero savings with gas_beats_observed_count=0")
+    return {
+        "receipts_evaluated": evaluated,
+        "gas_beats_observed_count": beats,
+        "gas_beats_observed_share_bps": share_bps,
+        "median_gas_delta": med_delta,
+        "total_base_fee_savings_wei": bf_str,
+        "total_effective_fee_savings_wei": eff_str,
+        "elevated_base_fee_ge_0_3_gwei_savings_wei": elev_str,
+    }
+
+
+def _build_inflow_counterfactual(
+    raw: Any,
+    *,
+    buckets: dict[str, dict[str, Any]],
+    expected_cov_012: int,
+    label: str,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _INFLOW_CF_KEYS:
+        raise ValueError(f"{label} must carry exact counterfactual_packed_gas_edge keys")
+    if raw.get("is_counterfactual") is not True:
+        raise ValueError(f"{label}.is_counterfactual must be true")
+    if raw.get("executable_profit_guarantee") is not False:
+        raise ValueError(f"{label}.executable_profit_guarantee must be false")
+    disclaimer = _req_clean_nonempty_str(raw.get("disclaimer"), f"{label}.disclaimer")
+    elev_thresh = _req_nonneg_int(raw, "elevated_base_fee_threshold_wei", label)
+    if elev_thresh != _INFLOW_ELEVATED_BASE_FEE_WEI:
+        raise ValueError(
+            f"{label}.elevated_base_fee_threshold_wei must be {_INFLOW_ELEVATED_BASE_FEE_WEI}"
+        )
+    raw_rc = raw.get("route_class_evaluated_counts")
+    if not isinstance(raw_rc, dict) or set(raw_rc) != _INFLOW_CF_ROUTE_CLASS_SET:
+        raise ValueError(f"{label}.route_class_evaluated_counts must carry exact 3 route classes")
+    rc_counts = {
+        rc: _req_nonneg_int(raw_rc, rc, f"{label}.route_class_evaluated_counts")
+        for rc in _INFLOW_CF_ROUTE_CLASSES
+    }
+    raw_by_bucket = raw.get("by_bucket")
+    if not isinstance(raw_by_bucket, dict) or set(raw_by_bucket) != _INFLOW_PACKED_BUCKET_SET:
+        raise ValueError(f"{label}.by_bucket must carry exact 0d/1d/2d keys")
+
+    by_bucket_out: dict[str, dict[str, Any]] = {}
+    sum_eval = sum_beats = sum_bf = sum_eff = sum_elev = 0
+    for b_name in _INFLOW_PACKED_BUCKETS:
+        entry = _build_inflow_counterfactual_entry(
+            raw_by_bucket[b_name], f"{label}.by_bucket.{b_name}"
+        )
+        if entry["receipts_evaluated"] != buckets[b_name]["receipts_count"]:
+            raise ValueError(
+                f"{label}.by_bucket.{b_name}.receipts_evaluated conflicts with inflow_buckets"
+            )
+        by_bucket_out[b_name] = entry
+        sum_eval += entry["receipts_evaluated"]
+        sum_beats += entry["gas_beats_observed_count"]
+        sum_bf += int(entry["total_base_fee_savings_wei"])
+        sum_eff += int(entry["total_effective_fee_savings_wei"])
+        sum_elev += int(entry["elevated_base_fee_ge_0_3_gwei_savings_wei"])
+
+    total_entry = _build_inflow_counterfactual_entry(
+        raw.get("0d_to_2d_total"), f"{label}.0d_to_2d_total"
+    )
+    if (
+        total_entry["receipts_evaluated"] != expected_cov_012
+        or total_entry["receipts_evaluated"] != sum_eval
+        or sum(rc_counts.values()) != expected_cov_012
+        or total_entry["gas_beats_observed_count"] != sum_beats
+        or int(total_entry["total_base_fee_savings_wei"]) != sum_bf
+        or int(total_entry["total_effective_fee_savings_wei"]) != sum_eff
+        or int(total_entry["elevated_base_fee_ge_0_3_gwei_savings_wei"]) != sum_elev
+    ):
+        raise ValueError(f"{label}.0d_to_2d_total conflicts with by_bucket or coverage sums")
+
+    return {
+        "is_counterfactual": True,
+        "executable_profit_guarantee": False,
+        "disclaimer": disclaimer,
+        "elevated_base_fee_threshold_wei": elev_thresh,
+        "route_class_evaluated_counts": rc_counts,
+        "by_bucket": by_bucket_out,
+        "0d_to_2d_total": total_entry,
+    }
+
+
+def _build_reth_inflow_backtest(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_inflow_backtest`` fail-closed."""
+    label = "reth_inflow_backtest"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if any(
+            raw.get(field) is not None
+            for field in (
+                "schema",
+                "report_sha256",
+                "chain_id",
+                "requests_used",
+                "from_block",
+                "to_block",
+                "block_span",
+                "panel_sha256",
+                "gas_model",
+                "inflow_dominance",
+                "inflow_buckets",
+                "burn_clustering",
+                "counterfactual_packed_gas_edge",
+            )
+        ):
+            raise ValueError("conflicting reth_inflow_backtest availability")
+        return _empty_reth_inflow_backtest()
+
+    if raw.get("schema") != _INFLOW_BACKTEST_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_INFLOW_BACKTEST_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    chain_id = _req_nonneg_int(raw, "chain_id", label)
+    if chain_id != 1:
+        raise ValueError(f"{label}.chain_id must be 1")
+    requests_used = _req_nonneg_int(raw, "requests_used", label)
+    if requests_used != 0:
+        raise ValueError(f"{label}.requests_used must be 0")
+    from_block = _req_nonneg_int(raw, "from_block", label)
+    to_block = _req_nonneg_int(raw, "to_block", label)
+    block_span = _req_nonneg_int(raw, "block_span", label)
+    if from_block > to_block or block_span != to_block - from_block + 1:
+        raise ValueError(f"{label} invalid block bounds or block_span")
+    panel_sha256 = _req_sha256(raw, "panel_sha256", label)
+
+    gas_model = _build_inflow_gas_model(raw.get("gas_model"), f"{label}.gas_model")
+    inflow_buckets, inflow_dominance = _build_inflow_buckets_and_dominance(
+        raw.get("inflow_buckets"), raw.get("inflow_dominance"), label
+    )
+    burn_clustering = _build_inflow_burn_clustering(
+        raw.get("burn_clustering"),
+        expected_block_span=block_span,
+        min_total_burns=inflow_dominance["total_receipts"],
+        label=f"{label}.burn_clustering",
+    )
+    counterfactual = _build_inflow_counterfactual(
+        raw.get("counterfactual_packed_gas_edge"),
+        buckets=inflow_buckets,
+        expected_cov_012=inflow_dominance["packed_0d_1d_2d_coverage_receipts"],
+        label=f"{label}.counterfactual_packed_gas_edge",
+    )
+
+    return {
+        "available": True,
+        "schema": _INFLOW_BACKTEST_SCHEMA,
+        "report_sha256": report_sha256,
+        "chain_id": 1,
+        "requests_used": 0,
+        "from_block": from_block,
+        "to_block": to_block,
+        "block_span": block_span,
+        "panel_sha256": panel_sha256,
+        "gas_model": gas_model,
+        "inflow_dominance": inflow_dominance,
+        "inflow_buckets": inflow_buckets,
+        "burn_clustering": burn_clustering,
+        "counterfactual_packed_gas_edge": counterfactual,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -3463,6 +3987,7 @@ def _validate_manifest_reth_digests(
         ("opportunity_lifecycle_sha256", "opportunity_lifecycle"),
         ("reth_campaign_attribution_sha256", "reth_campaign_attribution"),
         ("reth_campaign_closeout_sha256", "reth_campaign_closeout"),
+        ("reth_inflow_backtest_sha256", "reth_inflow_backtest"),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:

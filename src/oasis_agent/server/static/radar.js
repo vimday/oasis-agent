@@ -217,6 +217,79 @@ const closeoutPbsLifecycleKeys = [
   "scenarios_calibrated",
   "raw_vs_calibrated_winner_flips",
 ];
+const inflowBuckets = ["0d", "1d", "2d", "3d", "4d_plus"];
+const inflowPackedBuckets = ["0d", "1d", "2d"];
+const inflowCfRouteClasses = ["inventory_only", "direct_eth_reth", "wsteth_two_hop"];
+const inflowGas0dSources = new Set(["default", "pbs_drill", "cli_override"]);
+const inflowGasIncSources = new Set(["default", "cli_override"]);
+const inflowElevatedBaseFeeWei = 300_000_000;
+const inflowGasModelKeys = [
+  "inventory_0d_gas",
+  "ekubo_0d_gas",
+  "wsteth_0d_gas",
+  "minipool_gas_increment",
+  "inventory_0d_gas_source",
+  "ekubo_0d_gas_source",
+  "wsteth_0d_gas_source",
+  "minipool_gas_increment_source",
+  "elevated_base_fee_threshold_wei",
+  "counterfactual_caveat",
+];
+const inflowDominanceKeys = [
+  "total_receipts",
+  "zero_minipool_receipts",
+  "zero_minipool_share_bps",
+  "bundled_minipool_receipts",
+  "bundled_minipool_share_bps",
+  "single_minipool_receipts",
+  "single_minipool_share_bps",
+  "packed_0d_1d_coverage_receipts",
+  "packed_0d_1d_coverage_bps",
+  "packed_0d_1d_2d_coverage_receipts",
+  "packed_0d_1d_2d_coverage_bps",
+  "dominant_minipool_bucket",
+];
+const inflowBucketKeys = [
+  "receipts_count",
+  "share_bps",
+  "total_reth_burned_wei",
+  "total_eth_redeemed_wei",
+  "gas_used_stats",
+  "median_base_fee_wei",
+  "median_priority_fee_wei",
+  "total_priority_fee_wei",
+  "top_of_block_tx_index_0_count",
+  "early_block_tx_index_le_3_count",
+];
+const inflowBurnClusteringKeys = [
+  "total_burns",
+  "unique_burn_blocks",
+  "multi_burn_blocks",
+  "tx_index_0_count",
+  "tx_index_1_to_3_count",
+  "tx_index_4_to_10_count",
+  "tx_index_gt_10_count",
+  "block_span",
+  "burns_per_1000_blocks_bps",
+];
+const inflowCfKeys = [
+  "is_counterfactual",
+  "executable_profit_guarantee",
+  "disclaimer",
+  "elevated_base_fee_threshold_wei",
+  "route_class_evaluated_counts",
+  "by_bucket",
+  "0d_to_2d_total",
+];
+const inflowCfEntryKeys = [
+  "receipts_evaluated",
+  "gas_beats_observed_count",
+  "gas_beats_observed_share_bps",
+  "median_gas_delta",
+  "total_base_fee_savings_wei",
+  "total_effective_fee_savings_wei",
+  "elevated_base_fee_ge_0_3_gwei_savings_wei",
+];
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -264,6 +337,24 @@ function bigintGcd(a, b) {
 
 function closeoutShareBpsOrNull(count, total) {
   return total <= 0 ? null : Math.floor((count * 10_000) / total);
+}
+
+function inflowShareBps(count, total) {
+  return total <= 0 ? 0 : Math.floor((count * 10_000) / total);
+}
+
+function formatWeiToEth6(weiStr) {
+  const wei = BigInt(weiStr);
+  const whole = wei / 1_000_000_000_000_000_000n;
+  const frac = ((wei % 1_000_000_000_000_000_000n) / 1_000_000_000_000n)
+    .toString()
+    .padStart(6, "0");
+  return `${whole.toString()}.${frac}`;
+}
+
+function fmtSignedInt(value) {
+  if (value === null || value === undefined) return "N/A";
+  return value > 0 ? `+${fmtInt(value)}` : fmtInt(value);
 }
 
 function closeoutCompletionBps(runsCompleted, targetRuns) {
@@ -1580,6 +1671,238 @@ function isValidCampaignCloseout(section) {
   return true;
 }
 
+function isValidInflowCounterfactualEntry(entry) {
+  if (!hasExactKeys(entry, inflowCfEntryKeys)) return false;
+  if (
+    !isNonNegSafeInt(entry.receipts_evaluated) ||
+    !isNonNegSafeInt(entry.gas_beats_observed_count) ||
+    entry.gas_beats_observed_count > entry.receipts_evaluated ||
+    !isBpsInt(entry.gas_beats_observed_share_bps) ||
+    entry.gas_beats_observed_share_bps !==
+      inflowShareBps(entry.gas_beats_observed_count, entry.receipts_evaluated) ||
+    !isUintStr(entry.total_base_fee_savings_wei) ||
+    !isUintStr(entry.total_effective_fee_savings_wei) ||
+    !isUintStr(entry.elevated_base_fee_ge_0_3_gwei_savings_wei)
+  ) {
+    return false;
+  }
+  if (entry.receipts_evaluated === 0) {
+    if (entry.median_gas_delta !== null) return false;
+  } else if (!Number.isSafeInteger(entry.median_gas_delta)) {
+    return false;
+  }
+  const bf = BigInt(entry.total_base_fee_savings_wei);
+  const eff = BigInt(entry.total_effective_fee_savings_wei);
+  const elev = BigInt(entry.elevated_base_fee_ge_0_3_gwei_savings_wei);
+  if (elev < 0n || elev > bf || bf > eff) return false;
+  if (entry.gas_beats_observed_count === 0 && (bf !== 0n || eff !== 0n || elev !== 0n)) {
+    return false;
+  }
+  return true;
+}
+
+function isValidInflowBacktest(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.chain_id == null &&
+      section.requests_used == null &&
+      section.from_block == null &&
+      section.to_block == null &&
+      section.block_span == null &&
+      section.panel_sha256 == null &&
+      section.gas_model == null &&
+      section.inflow_dominance == null &&
+      section.inflow_buckets == null &&
+      section.burn_clustering == null &&
+      section.counterfactual_packed_gas_edge == null;
+  }
+  if (
+    section.schema !== "oasis.reth-inflow-event-backtest.v1" ||
+    !isSha256(section.report_sha256) ||
+    !isSha256(section.panel_sha256) ||
+    section.chain_id !== 1 ||
+    section.requests_used !== 0 ||
+    !isNonNegSafeInt(section.from_block) ||
+    !isNonNegSafeInt(section.to_block) ||
+    !isPosSafeInt(section.block_span) ||
+    section.from_block > section.to_block ||
+    section.block_span !== section.to_block - section.from_block + 1
+  ) {
+    return false;
+  }
+
+  const gm = section.gas_model;
+  if (
+    !hasExactKeys(gm, inflowGasModelKeys) ||
+    !isPosSafeInt(gm.inventory_0d_gas) ||
+    !isPosSafeInt(gm.ekubo_0d_gas) ||
+    !isPosSafeInt(gm.wsteth_0d_gas) ||
+    !isNonNegSafeInt(gm.minipool_gas_increment) ||
+    !inflowGas0dSources.has(gm.inventory_0d_gas_source) ||
+    !inflowGas0dSources.has(gm.ekubo_0d_gas_source) ||
+    !inflowGas0dSources.has(gm.wsteth_0d_gas_source) ||
+    !inflowGasIncSources.has(gm.minipool_gas_increment_source) ||
+    gm.elevated_base_fee_threshold_wei !== inflowElevatedBaseFeeWei ||
+    typeof gm.counterfactual_caveat !== "string" ||
+    !gm.counterfactual_caveat.trim()
+  ) {
+    return false;
+  }
+
+  const dom = section.inflow_dominance;
+  const buckets = section.inflow_buckets;
+  if (
+    !hasExactKeys(dom, inflowDominanceKeys) ||
+    !hasExactKeys(buckets, inflowBuckets) ||
+    !isNonNegSafeInt(dom.total_receipts)
+  ) {
+    return false;
+  }
+  const counts = {};
+  for (const bName of inflowBuckets) {
+    const b = buckets[bName];
+    if (
+      !hasExactKeys(b, inflowBucketKeys) ||
+      !isNonNegSafeInt(b.receipts_count) ||
+      !isBpsInt(b.share_bps) ||
+      b.share_bps !== inflowShareBps(b.receipts_count, dom.total_receipts) ||
+      !isUintStr(b.total_reth_burned_wei) ||
+      !isUintStr(b.total_eth_redeemed_wei) ||
+      !isUintStr(b.total_priority_fee_wei) ||
+      !isValidCloseoutGasQuantiles(b.gas_used_stats) ||
+      b.gas_used_stats.n !== b.receipts_count ||
+      !(b.median_base_fee_wei === null || isNonNegSafeInt(b.median_base_fee_wei)) ||
+      !(b.median_priority_fee_wei === null || isNonNegSafeInt(b.median_priority_fee_wei)) ||
+      !isNonNegSafeInt(b.top_of_block_tx_index_0_count) ||
+      !isNonNegSafeInt(b.early_block_tx_index_le_3_count) ||
+      b.top_of_block_tx_index_0_count > b.early_block_tx_index_le_3_count ||
+      b.early_block_tx_index_le_3_count > b.receipts_count
+    ) {
+      return false;
+    }
+    if (
+      b.receipts_count === 0 &&
+      (b.total_reth_burned_wei !== "0" ||
+        b.total_eth_redeemed_wei !== "0" ||
+        b.total_priority_fee_wei !== "0" ||
+        b.median_base_fee_wei !== null ||
+        b.median_priority_fee_wei !== null)
+    ) {
+      return false;
+    }
+    counts[bName] = b.receipts_count;
+  }
+
+  const c0 = counts["0d"];
+  const c1 = counts["1d"];
+  const c2 = counts["2d"];
+  const c3 = counts["3d"];
+  const c4 = counts["4d_plus"];
+  if (c0 + c1 + c2 + c3 + c4 !== dom.total_receipts) return false;
+  const bundled = dom.total_receipts - c0;
+  const cov01 = c0 + c1;
+  const cov012 = c0 + c1 + c2;
+  let expectedDom = null;
+  if (dom.total_receipts > 0) {
+    let bestCount = -1;
+    for (const bName of inflowBuckets) {
+      if (counts[bName] > bestCount) {
+        bestCount = counts[bName];
+        expectedDom = bName;
+      }
+    }
+  }
+  if (
+    dom.zero_minipool_receipts !== c0 ||
+    dom.zero_minipool_share_bps !== inflowShareBps(c0, dom.total_receipts) ||
+    dom.bundled_minipool_receipts !== bundled ||
+    dom.bundled_minipool_share_bps !== inflowShareBps(bundled, dom.total_receipts) ||
+    dom.single_minipool_receipts !== c1 ||
+    dom.single_minipool_share_bps !== inflowShareBps(c1, dom.total_receipts) ||
+    dom.packed_0d_1d_coverage_receipts !== cov01 ||
+    dom.packed_0d_1d_coverage_bps !== inflowShareBps(cov01, dom.total_receipts) ||
+    dom.packed_0d_1d_2d_coverage_receipts !== cov012 ||
+    dom.packed_0d_1d_2d_coverage_bps !== inflowShareBps(cov012, dom.total_receipts) ||
+    dom.dominant_minipool_bucket !== expectedDom
+  ) {
+    return false;
+  }
+
+  const cl = section.burn_clustering;
+  if (
+    !hasExactKeys(cl, inflowBurnClusteringKeys) ||
+    !isNonNegSafeInt(cl.total_burns) ||
+    cl.total_burns < dom.total_receipts ||
+    !isNonNegSafeInt(cl.unique_burn_blocks) ||
+    !isNonNegSafeInt(cl.multi_burn_blocks) ||
+    !isNonNegSafeInt(cl.tx_index_0_count) ||
+    !isNonNegSafeInt(cl.tx_index_1_to_3_count) ||
+    !isNonNegSafeInt(cl.tx_index_4_to_10_count) ||
+    !isNonNegSafeInt(cl.tx_index_gt_10_count) ||
+    cl.block_span !== section.block_span ||
+    cl.unique_burn_blocks > cl.total_burns ||
+    cl.unique_burn_blocks > cl.block_span ||
+    cl.multi_burn_blocks > cl.unique_burn_blocks ||
+    cl.unique_burn_blocks + cl.multi_burn_blocks > cl.total_burns ||
+    (cl.total_burns > cl.unique_burn_blocks) !== (cl.multi_burn_blocks > 0) ||
+    cl.tx_index_0_count + cl.tx_index_1_to_3_count +
+      cl.tx_index_4_to_10_count + cl.tx_index_gt_10_count !== cl.total_burns ||
+    !isNonNegSafeInt(cl.burns_per_1000_blocks_bps) ||
+    BigInt(cl.burns_per_1000_blocks_bps) !==
+      (BigInt(cl.total_burns) * 10_000_000n) / BigInt(cl.block_span)
+  ) {
+    return false;
+  }
+
+  const cf = section.counterfactual_packed_gas_edge;
+  if (
+    !hasExactKeys(cf, inflowCfKeys) ||
+    cf.is_counterfactual !== true ||
+    cf.executable_profit_guarantee !== false ||
+    typeof cf.disclaimer !== "string" ||
+    !cf.disclaimer.trim() ||
+    cf.elevated_base_fee_threshold_wei !== inflowElevatedBaseFeeWei ||
+    !hasExactKeys(cf.route_class_evaluated_counts, inflowCfRouteClasses) ||
+    !hasExactKeys(cf.by_bucket, inflowPackedBuckets) ||
+    !isValidInflowCounterfactualEntry(cf["0d_to_2d_total"])
+  ) {
+    return false;
+  }
+  let rcSum = 0;
+  for (const rc of inflowCfRouteClasses) {
+    if (!isNonNegSafeInt(cf.route_class_evaluated_counts[rc])) return false;
+    rcSum += cf.route_class_evaluated_counts[rc];
+  }
+  let sumEval = 0;
+  let sumBeats = 0;
+  let sumBf = 0n;
+  let sumEff = 0n;
+  let sumElev = 0n;
+  for (const bName of inflowPackedBuckets) {
+    const entry = cf.by_bucket[bName];
+    if (!isValidInflowCounterfactualEntry(entry) || entry.receipts_evaluated !== counts[bName]) {
+      return false;
+    }
+    sumEval += entry.receipts_evaluated;
+    sumBeats += entry.gas_beats_observed_count;
+    sumBf += BigInt(entry.total_base_fee_savings_wei);
+    sumEff += BigInt(entry.total_effective_fee_savings_wei);
+    sumElev += BigInt(entry.elevated_base_fee_ge_0_3_gwei_savings_wei);
+  }
+  const tot = cf["0d_to_2d_total"];
+  return (
+    tot.receipts_evaluated === cov012 &&
+    tot.receipts_evaluated === sumEval &&
+    rcSum === cov012 &&
+    tot.gas_beats_observed_count === sumBeats &&
+    BigInt(tot.total_base_fee_savings_wei) === sumBf &&
+    BigInt(tot.total_effective_fee_savings_wei) === sumEff &&
+    BigInt(tot.elevated_base_fee_ge_0_3_gwei_savings_wei) === sumElev
+  );
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -1588,6 +1911,7 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["opportunity_lifecycle", isValidOpportunityLifecycle],
     ["reth_campaign_attribution", isValidCampaignAttribution],
     ["reth_campaign_closeout", isValidCampaignCloseout],
+    ["reth_inflow_backtest", isValidInflowBacktest],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -1987,8 +2311,15 @@ function renderRethBurn(rethBurn) {
   const ol = rethBurn.opportunity_lifecycle ?? null;
   const ca = rethBurn.reth_campaign_attribution ?? null;
   const cc = rethBurn.reth_campaign_closeout ?? null;
+  const ib = rethBurn.reth_inflow_backtest ?? null;
   const hasWaveSections = Boolean(
-    mp?.available || wf?.available || ra?.available || ol?.available || ca?.available || cc?.available
+    mp?.available ||
+    wf?.available ||
+    ra?.available ||
+    ol?.available ||
+    ca?.available ||
+    cc?.available ||
+    ib?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -2178,6 +2509,36 @@ function renderRethBurn(rethBurn) {
         value: `${pbsCard.all_three_paths_executed_onchain ? "3/3 ON-CHAIN" : "PARTIAL"} · inv ${invGasText}`,
       });
     }
+  }
+  if (ib?.available) {
+    const dom = ib.inflow_dominance;
+    const edgeTot = ib.counterfactual_packed_gas_edge["0d_to_2d_total"];
+    const domBucket = dom.dominant_minipool_bucket;
+    const domBucketText = domBucket === null
+      ? "N/A"
+      : `${domBucket} (${fmtInt(ib.inflow_buckets[domBucket].receipts_count)} · ${formatBpsPct(ib.inflow_buckets[domBucket].share_bps)})`;
+    statsCards.push(
+      {
+        label: "Bundled Minipool Dominance (1d+)",
+        value: `${fmtInt(dom.bundled_minipool_receipts)} / ${fmtInt(dom.total_receipts)} (${formatBpsPct(dom.bundled_minipool_share_bps)})`,
+      },
+      {
+        label: "0d / 1d / 2d Packed Coverage",
+        value: `${fmtInt(dom.packed_0d_1d_2d_coverage_receipts)} / ${fmtInt(dom.total_receipts)} (${formatBpsPct(dom.packed_0d_1d_2d_coverage_bps)}) · 0d+1d: ${formatBpsPct(dom.packed_0d_1d_coverage_bps)}`,
+      },
+      {
+        label: "Dominant Bucket",
+        value: domBucketText,
+      },
+      {
+        label: "0d-2d Gas Beats Observed Winners",
+        value: `${fmtInt(edgeTot.gas_beats_observed_count)} / ${fmtInt(edgeTot.receipts_evaluated)} (${formatBpsPct(edgeTot.gas_beats_observed_share_bps)}) · median delta ${fmtSignedInt(edgeTot.median_gas_delta)} gas`,
+      },
+      {
+        label: "7-Day Counterfactual BaseFee Gas Savings",
+        value: `${formatWeiToEth6(edgeTot.total_base_fee_savings_wei)} ETH (eff: ${formatWeiToEth6(edgeTot.total_effective_fee_savings_wei)} ETH · >=0.3g: ${formatWeiToEth6(edgeTot.elevated_base_fee_ge_0_3_gwei_savings_wei)} ETH)`,
+      },
+    );
   }
   renderStats("radar-reth-stats", statsCards);
 
@@ -2678,6 +3039,66 @@ function renderRethBurn(rethBurn) {
     } else {
       detailLines.push("Campaign Closeout: Not loaded");
       tableRows.push([esc("Campaign Closeout"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (ib?.available) {
+      const dom = ib.inflow_dominance;
+      const cl = ib.burn_clustering;
+      const cf = ib.counterfactual_packed_gas_edge;
+      const edgeTot = cf["0d_to_2d_total"];
+      const domBucketLabel = dom.dominant_minipool_bucket ?? "N/A";
+      const ibSummary = [
+        `blocks=${fmtInt(ib.from_block)}–${fmtInt(ib.to_block)} (span=${fmtInt(ib.block_span)})`,
+        `receipts=${fmtInt(dom.total_receipts)}`,
+        `bundled_1d_plus=${fmtInt(dom.bundled_minipool_receipts)} (${formatBpsPct(dom.bundled_minipool_share_bps)})`,
+        `packed_0d_1d_2d=${fmtInt(dom.packed_0d_1d_2d_coverage_receipts)} (${formatBpsPct(dom.packed_0d_1d_2d_coverage_bps)})`,
+        `dominant=${domBucketLabel}`,
+        `burns=${fmtInt(cl.total_burns)} (unique_blks=${fmtInt(cl.unique_burn_blocks)}, multi_blks=${fmtInt(cl.multi_burn_blocks)}, tx0=${fmtInt(cl.tx_index_0_count)})`,
+      ].join(" · ");
+      detailLines.push(
+        `Inflow Event Backtest (0d-4+d) [${shadowNonDirectBadge}] · ${ibSummary} · sha256=${short(ib.report_sha256, 12)}`
+      );
+      const bucketBreakdown = inflowPackedBuckets
+        .map(bName => {
+          const e = cf.by_bucket[bName];
+          return `${bName}:${fmtInt(e.gas_beats_observed_count)}/${fmtInt(e.receipts_evaluated)} (${formatBpsPct(e.gas_beats_observed_share_bps)}, delta=${fmtSignedInt(e.median_gas_delta)})`;
+        })
+        .join(", ");
+      const cfSummary = [
+        `counterfactual_only=true`,
+        `executable_profit_guarantee=false`,
+        `beats=${fmtInt(edgeTot.gas_beats_observed_count)}/${fmtInt(edgeTot.receipts_evaluated)} (${formatBpsPct(edgeTot.gas_beats_observed_share_bps)})`,
+        `median_delta=${fmtSignedInt(edgeTot.median_gas_delta)} gas`,
+        `base_fee_savings=${formatWeiToEth6(edgeTot.total_base_fee_savings_wei)} ETH`,
+        `eff_fee_savings=${formatWeiToEth6(edgeTot.total_effective_fee_savings_wei)} ETH`,
+        `elevated_ge_0_3_gwei=${formatWeiToEth6(edgeTot.elevated_base_fee_ge_0_3_gwei_savings_wei)} ETH`,
+        `buckets=[${bucketBreakdown}]`,
+      ].join(" · ");
+      detailLines.push(`Inflow Event Counterfactual Gas Edge (0d-2d): ${cfSummary}`);
+      tableRows.push(
+        [
+          esc("Inflow Event Backtest (0d-4+d)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`dominant=${domBucketLabel}`),
+            badgeHtml(`1d+=${formatBpsPct(dom.bundled_minipool_share_bps)}`),
+            badgeHtml(`0d-2d=${formatBpsPct(dom.packed_0d_1d_2d_coverage_bps)}`),
+          ].join(" "),
+          `${esc(ibSummary)} · ${digestHtml(ib.report_sha256)}`,
+        ],
+        [
+          esc("Inflow Event Counterfactual Gas Edge (0d-2d)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml("counterfactual_only"),
+            badgeHtml(`beats=${fmtInt(edgeTot.gas_beats_observed_count)}/${fmtInt(edgeTot.receipts_evaluated)}`),
+          ].join(" "),
+          esc(cfSummary),
+        ],
+      );
+    } else if (ib !== null) {
+      detailLines.push("Inflow Event Backtest: Not loaded");
+      tableRows.push([esc("Inflow Event Backtest"), badgeHtml("Not loaded"), esc("Not loaded")]);
     }
   }
   $("radar-reth-detail").textContent = detailLines.join("\n");
