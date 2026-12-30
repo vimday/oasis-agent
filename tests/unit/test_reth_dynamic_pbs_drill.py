@@ -50,6 +50,17 @@ from oasis_agent.fastpath.pbs_bundle import (
     PbsBundleEnvelope,
     PbsBundlePolicy,
 )
+from oasis_agent.fastpath.reth_arbiter_pbs import (
+    INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES,
+    INVENTORY_RAW_FALLBACK_1D_CALLDATA_BYTES,
+    INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES,
+    decode_inventory_burn_raw_fallback_calldata,
+    encode_inventory_burn_raw_fallback_calldata,
+)
+from oasis_agent.fastpath.reth_minipool_scheduler import (
+    BatchGasProfile,
+    gas_profile_from_pbs_drill_report,
+)
 from oasis_agent.fastpath.reth_wsteth_hop import (
     ERC20_TRANSFER_TOPIC0,
 )
@@ -374,6 +385,8 @@ def _minimal_inventory_abi(
     *,
     include_packed: bool = False,
     include_set_sentinel: bool = True,
+    include_fallback: bool = False,
+    include_canonical_codehash: bool = False,
 ) -> list[dict[str, Any]]:
     abi: list[dict[str, Any]] = [
         {
@@ -518,6 +531,27 @@ def _minimal_inventory_abi(
                 },
             ]
         )
+    if include_fallback:
+        abi.append({"type": "fallback", "stateMutability": "nonpayable"})
+    if include_canonical_codehash:
+        abi.extend(
+            [
+                {
+                    "type": "function",
+                    "name": "setAllowCanonicalMinipoolCodehash",
+                    "inputs": [{"name": "allowed", "type": "bool"}],
+                    "outputs": [],
+                    "stateMutability": "nonpayable",
+                },
+                {
+                    "type": "function",
+                    "name": "allowCanonicalMinipoolCodehash",
+                    "inputs": [],
+                    "outputs": [{"name": "", "type": "bool"}],
+                    "stateMutability": "view",
+                },
+            ]
+        )
     return abi
 
 
@@ -529,6 +563,8 @@ def _write_fake_artifacts(
     include_packed_abi: bool = False,
     include_atomic_packed_abi: bool = False,
     include_set_sentinel: bool = True,
+    include_fallback_abi: bool = False,
+    include_canonical_codehash_abi: bool = False,
 ) -> None:
     atomic_path = root / "OasisAtomicRethBurnExecutor.sol" / "OasisAtomicRethBurnExecutor.json"
     atomic_path.parent.mkdir(parents=True, exist_ok=True)
@@ -550,6 +586,8 @@ def _write_fake_artifacts(
                     "abi": _minimal_inventory_abi(
                         include_packed=include_packed_abi,
                         include_set_sentinel=include_set_sentinel,
+                        include_fallback=include_fallback_abi,
+                        include_canonical_codehash=include_canonical_codehash_abi,
                     ),
                     "bytecode": {"object": inventory_bytecode},
                 }
@@ -678,6 +716,7 @@ class _MockThreePathWeb3:
         minipool_gas_increment: int = 0,
         minipool_distribute_on_burn: bool = False,
         reverting_minipools: dict[str, bytes] | None = None,
+        canonical_codehash_minipools: Sequence[str] = (),
     ) -> None:
         self._encoder_w3 = Web3()
         self.direct_eth_in_wei = direct_eth_in_wei
@@ -709,6 +748,9 @@ class _MockThreePathWeb3:
             if reverting_minipools
             else {}
         )
+        self.canonical_codehash_minipools: set[str] = {
+            normalize_address(a) for a in canonical_codehash_minipools
+        }
         self.atomic_approved_minipools: set[str] = set()
 
         self.eth_balances: dict[str, int] = {
@@ -742,12 +784,14 @@ class _MockThreePathWeb3:
         self.deployed_atomic_addr: str | None = None
         self.deployed_inventory_addr: str | None = None
         self.inv_allowlist_enforced: bool = True
+        self.inv_allow_canonical_codehash: bool = False
         self.inv_approved_minipools: set[str] = set()
         self.inv_operators: set[str] = set()
         self.inv_max_bribe_wei: int = DEFAULT_MAX_BRIBE_WEI
         self.atomic_max_bribe_wei: int = DEFAULT_MAX_BRIBE_WEI
         self.inv_setup_calls: list[str] = []
         self.last_inv_selector: bytes | None = None
+        self.last_inv_raw_fallback_mode: int | None = None
         self.last_inv_calldata_bytes: int | None = None
         self.last_inv_packed_minipool: str | None = None
         self.last_inv_packed_minipools: tuple[str, ...] = ()
@@ -871,6 +915,47 @@ class _MockProvider:
             raw = bytes.fromhex(data_hex.removeprefix("0x"))
             sel = raw[:4]
             eth_redeemed = (_PROBE_SIZE_WEI * self._host.exchange_rate_wad) // 10**18
+            tx_to_norm = normalize_address(str(tx_obj.get("to", ""))) if tx_obj.get("to") else ""
+            if (
+                self._host.deployed_inventory_addr is not None
+                and tx_to_norm == self._host.deployed_inventory_addr
+                and len(raw)
+                in (
+                    INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES,
+                    INVENTORY_RAW_FALLBACK_1D_CALLDATA_BYTES,
+                    INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES,
+                )
+                and raw[0] in (0, 1, 2)
+            ):
+                decoded_fb = decode_inventory_burn_raw_fallback_calldata(data_hex)
+                for p_mp in decoded_fb["minipools"]:
+                    if p_mp in self._host.reverting_minipools:
+                        return {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "error": {
+                                "code": 3,
+                                "message": "execution reverted",
+                                "data": "0x" + self._host.reverting_minipools[p_mp].hex(),
+                            },
+                        }
+                    canonical_ok = (
+                        self._host.inv_allow_canonical_codehash
+                        and p_mp in self._host.canonical_codehash_minipools
+                    )
+                    allowlist_ok = p_mp in self._host.inv_approved_minipools
+                    if self._host.inv_allowlist_enforced and not (canonical_ok or allowlist_ok):
+                        unapproved_sel = keccak(b"UnapprovedMinipool(address)")[:4]
+                        err_data = unapproved_sel + abi_encode(["address"], [p_mp])
+                        return {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "error": {
+                                "code": 3,
+                                "message": "execution reverted",
+                                "data": "0x" + err_data.hex(),
+                            },
+                        }
             if sel in (
                 _INVENTORY_PACKED1_SELECTOR,
                 _INVENTORY_PACKED2_SELECTOR,
@@ -1031,6 +1116,8 @@ class _MockFunctionCall:
             return self._host.atomic_max_bribe_wei
         if self._fn_name == "enforceMinipoolAllowlist":
             return self._host.inv_allowlist_enforced
+        if self._fn_name == "allowCanonicalMinipoolCodehash":
+            return self._host.inv_allow_canonical_codehash
         if self._fn_name == "minDustSentinelWei":
             return self._host.inv_min_dust_sentinel_wei
         raise RuntimeError(f"unexpected mock call: {self._fn_name}")
@@ -1442,18 +1529,52 @@ class _MockEth:
             }
             return tx_hash
 
-        # Inventory exact or packed (0d/1d/2d) burn execution
-        if to_norm == self._host.deployed_inventory_addr and sel in (
-            _INVENTORY_EXACT_SELECTOR,
-            _INVENTORY_PACKED_SELECTOR,
-            _INVENTORY_PACKED1_SELECTOR,
-            _INVENTORY_PACKED2_SELECTOR,
+        # Inventory exact, packed (0d/1d/2d), or Wave 46 raw_fallback (33B/53B/73B) burn execution
+        is_inv_raw_fallback = (
+            to_norm == self._host.deployed_inventory_addr
+            and len(data_bytes)
+            in (
+                INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES,
+                INVENTORY_RAW_FALLBACK_1D_CALLDATA_BYTES,
+                INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES,
+            )
+            and data_bytes[0] in (0, 1, 2)
+        )
+        if to_norm == self._host.deployed_inventory_addr and (
+            is_inv_raw_fallback
+            or sel
+            in (
+                _INVENTORY_EXACT_SELECTOR,
+                _INVENTORY_PACKED_SELECTOR,
+                _INVENTORY_PACKED1_SELECTOR,
+                _INVENTORY_PACKED2_SELECTOR,
+            )
         ):
-            self._host.last_inv_selector = sel
+            self._host.last_inv_selector = None if is_inv_raw_fallback else sel
+            self._host.last_inv_raw_fallback_mode = None
             self._host.last_inv_calldata_bytes = len(data_bytes)
             self._host.last_inv_packed_minipool = None
             self._host.last_inv_packed_minipools = ()
-            if sel == _INVENTORY_EXACT_SELECTOR:
+            inv_unapproved_revert = False
+            if is_inv_raw_fallback:
+                decoded_fb = decode_inventory_burn_raw_fallback_calldata("0x" + data_bytes.hex())
+                self._host.last_inv_raw_fallback_mode = int(decoded_fb["mode"])
+                fb_mps: tuple[str, ...] = tuple(decoded_fb["minipools"])
+                if len(fb_mps) == 1:
+                    self._host.last_inv_packed_minipool = fb_mps[0]
+                self._host.last_inv_packed_minipools = fb_mps
+                for mp_norm in fb_mps:
+                    canonical_ok = (
+                        self._host.inv_allow_canonical_codehash
+                        and mp_norm in self._host.canonical_codehash_minipools
+                    )
+                    allowlist_ok = mp_norm in self._host.inv_approved_minipools
+                    if self._host.inv_allowlist_enforced and not (canonical_ok or allowlist_ok):
+                        inv_unapproved_revert = True
+                        break
+                burn_i = int(decoded_fb["reth_burn_wei"])
+                bribe_i = int(decoded_fb["bribe_wei"])
+            elif sel == _INVENTORY_EXACT_SELECTOR:
                 (decoded_tuple,) = abi_decode(
                     ["(uint64,uint256,uint256,uint256,uint256,address[])"],
                     data_bytes[4:],
@@ -1479,8 +1600,13 @@ class _MockEth:
                     mp_norm = normalize_address(str(mp_raw))
                     if mp_norm == "0x0000000000000000000000000000000000000000":
                         raise RuntimeError("packed 1d minipool must not be zero address")
+                    canonical_ok = (
+                        self._host.inv_allow_canonical_codehash
+                        and mp_norm in self._host.canonical_codehash_minipools
+                    )
                     if (
                         self._host.inv_allowlist_enforced
+                        and not canonical_ok
                         and mp_norm not in self._host.inv_approved_minipools
                     ):
                         raise RuntimeError(f"packed 1d minipool {mp_norm} not approved")
@@ -1502,8 +1628,13 @@ class _MockEth:
                     if mp0_norm == mp1_norm:
                         raise RuntimeError("packed 2d minipools must not contain duplicates")
                     for mp_norm in (mp0_norm, mp1_norm):
+                        canonical_ok = (
+                            self._host.inv_allow_canonical_codehash
+                            and mp_norm in self._host.canonical_codehash_minipools
+                        )
                         if (
                             self._host.inv_allowlist_enforced
+                            and not canonical_ok
                             and mp_norm not in self._host.inv_approved_minipools
                         ):
                             raise RuntimeError(f"packed 2d minipool {mp_norm} not approved")
@@ -1530,7 +1661,9 @@ class _MockEth:
             self._host.eth_balances[sender] = (
                 self._host.eth_balances.get(sender, 0) - tx_fee + self._host.inv_operator_tamper_wei
             )
-            if any(mp in self._host.reverting_minipools for mp in inv_mps_called):
+            if inv_unapproved_revert or any(
+                mp in self._host.reverting_minipools for mp in inv_mps_called
+            ):
                 self._host.receipts[tx_hash] = {
                     "transactionHash": tx_hash,
                     "blockNumber": blk,
@@ -1615,6 +1748,10 @@ class _MockEth:
                 (enforced,) = abi_decode(["bool"], data_bytes[4:])
                 self._host.inv_setup_calls.append(f"setEnforceMinipoolAllowlist:{enforced}")
                 self._host.inv_allowlist_enforced = bool(enforced)
+            elif sel == keccak(b"setAllowCanonicalMinipoolCodehash(bool)")[:4]:
+                (allowed,) = abi_decode(["bool"], data_bytes[4:])
+                self._host.inv_setup_calls.append(f"setAllowCanonicalMinipoolCodehash:{allowed}")
+                self._host.inv_allow_canonical_codehash = bool(allowed)
             elif sel == keccak(b"setApprovedMinipool(address,bool)")[:4]:
                 mp_addr, allowed = abi_decode(["address", "bool"], data_bytes[4:])
                 self._host.inv_setup_calls.append(f"setApprovedMinipool:{allowed}")
@@ -5438,3 +5575,418 @@ def test_run_dynamic_pbs_drill_on_w3_offline_osaka_anvil_0d_1d_2d_minipool_gas_b
         if proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# 9. Wave 46 raw_fallback (33B/53B/73B) + canonical EXTCODEHASH unit & mock-Web3 E2E tests
+# ---------------------------------------------------------------------------
+
+
+def test_cli_wave46_raw_fallback_and_canonical_codehash_flags_and_main_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI parses Wave 46 raw_fallback & canonical minipool codehash flags."""
+    parser = build_arg_parser()
+    out_file = tmp_path / "drill_w46.json"
+
+    # Defaults stay 100% unchanged for backward compatibility.
+    args_default = parser.parse_args(["--out", str(out_file)])
+    assert args_default.inventory_call_style == "exact"
+    assert args_default.inventory_allow_canonical_minipool_codehash is False
+
+    args_w46 = parser.parse_args(
+        [
+            "--inventory-call-style",
+            "raw_fallback",
+            "--inventory-allow-canonical-minipool-codehash",
+            "--out",
+            str(out_file),
+        ]
+    )
+    assert args_w46.inventory_call_style == "raw_fallback"
+    assert args_w46.inventory_allow_canonical_minipool_codehash is True
+
+    captured: dict[str, Any] = {}
+
+    def _fake_runner(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {
+            "schema": DRILL_SCHEMA,
+            "all_scenarios_passed": True,
+            "all_invariants_passed": True,
+            "self_bid_collisions_admitted": 0,
+            "summary": {
+                "selected_executor_modes": ["atomic_wsteth_two_hop", "atomic_ekubo", "inventory"]
+            },
+            "report_sha256": "0" * 64,
+        }
+
+    monkeypatch.setattr(
+        "scripts.run_reth_dynamic_pbs_drill.run_reth_dynamic_pbs_drill", _fake_runner
+    )
+    rc = main(
+        [
+            "--execute-inventory-onchain",
+            "--inventory-call-style",
+            "raw_fallback",
+            "--inventory-allow-canonical-minipool-codehash",
+            "--benchmark-minipool-gas-increment",
+            "--minipools",
+            "0x000000000000000000000000000000000000bEEF",
+            "--out",
+            str(out_file),
+        ]
+    )
+    assert rc == 0
+    assert captured["execute_inventory_onchain"] is True
+    assert captured["inventory_call_style"] == "raw_fallback"
+    assert captured["inventory_allow_canonical_minipool_codehash"] is True
+    assert captured["benchmark_minipool_gas_increment"] is True
+
+
+def test_validate_dynamic_drill_params_raw_fallback_and_canonical_codehash_fail_closed() -> None:
+    """validate_dynamic_drill_params enforces uint80/2-mp/strict-bool bounds for Wave 46 flags."""
+    base_kwargs: dict[str, Any] = {
+        "anvil_backend": "local",
+        "hardfork": "osaka",
+        "fork_url": "https://eth.drpc.org",
+        "fork_block": 26_715_160,
+        "fund_reth_collateral_wei": 200_000_000_000_000_000,
+        "probe_size_reth_wei": _PROBE_SIZE_WEI,
+        "bribe_wei": _BRIBE_WEI,
+        "inventory_reth_wei": _INVENTORY_RETH_WEI,
+        "inventory_refill_cost_bps": 5,
+        "low_base_fee_wei": 10_000_000,
+        "normal_base_fee_wei": 100_000_000,
+        "high_base_fee_wei": 2_000_000_000,
+        "auto_bracket_crossover": True,
+    }
+    mp1 = "0x0000000000000000000000000000000000000001"
+    mp2 = "0x0000000000000000000000000000000000000002"
+    mp3 = "0x0000000000000000000000000000000000000003"
+
+    # Valid raw_fallback for 0d / 1d / 2d and benchmark mode.
+    for valid_mps in ((), (mp1,), (mp1, mp2)):
+        res = validate_dynamic_drill_params(
+            **base_kwargs,
+            minipools=valid_mps,
+            inventory_call_style="raw_fallback",
+            inventory_allow_canonical_minipool_codehash=True,
+        )
+        assert res["inventory_call_style"] == "raw_fallback"
+        assert res["inventory_allow_canonical_minipool_codehash"] is True
+
+    res_bench = validate_dynamic_drill_params(
+        **base_kwargs,
+        minipools=(mp1, mp2),
+        execute_inventory_onchain=True,
+        inventory_call_style="raw_fallback",
+        inventory_allow_canonical_minipool_codehash=True,
+        benchmark_minipool_gas_increment=True,
+    )
+    assert res_bench["benchmark_minipool_gas_increment"] is True
+    assert res_bench["inventory_call_style"] == "raw_fallback"
+    assert res_bench["inventory_allow_canonical_minipool_codehash"] is True
+
+    # Non-bool inventory_allow_canonical_minipool_codehash rejected fail-closed.
+    for bad_flag in (1, 0, "true", None):
+        with pytest.raises(TypeError, match="inventory_allow_canonical_minipool_codehash"):
+            validate_dynamic_drill_params(
+                **base_kwargs,
+                inventory_allow_canonical_minipool_codehash=bad_flag,  # type: ignore[arg-type]
+            )
+
+    # raw_fallback rejects >2 minipools, duplicate minipools, and probe_size >= 2**80.
+    for onchain in (False, True):
+        with pytest.raises(ValueError, match="supports at most 2 minipools"):
+            validate_dynamic_drill_params(
+                **base_kwargs,
+                minipools=(mp1, mp2, mp3),
+                execute_inventory_onchain=onchain,
+                inventory_call_style="raw_fallback",
+            )
+        with pytest.raises(ValueError, match="duplicates"):
+            validate_dynamic_drill_params(
+                **base_kwargs,
+                minipools=(
+                    "0x000000000000000000000000000000000000bEEF",
+                    "0x000000000000000000000000000000000000beef",
+                ),
+                execute_inventory_onchain=onchain,
+                inventory_call_style="raw_fallback",
+            )
+
+    with pytest.raises(ValueError, match=r"probe_size_reth_wei < 2\*\*80"):
+        validate_dynamic_drill_params(
+            **{**base_kwargs, "probe_size_reth_wei": 1 << 80},
+            inventory_call_style="raw_fallback",
+        )
+
+    # Benchmark with raw_fallback still requires execute_inventory_onchain=True if atomic is struct.
+    with pytest.raises(ValueError, match="benchmark_minipool_gas_increment requires either"):
+        validate_dynamic_drill_params(
+            **base_kwargs,
+            minipools=(mp1,),
+            execute_inventory_onchain=False,
+            inventory_call_style="raw_fallback",
+            atomic_call_style="struct",
+            benchmark_minipool_gas_increment=True,
+        )
+
+
+def test_run_dynamic_pbs_drill_on_w3_raw_fallback_0d_1d_2d_and_canonical_codehash_e2e(
+    tmp_path: Path,
+) -> None:
+    """Mock-Web3 E2E for raw_fallback 0d/1d/2d, canonical EXTCODEHASH zero-SLOAD path, & guards."""
+    w46_dir = tmp_path / "w46_artifacts"
+    _write_fake_artifacts(
+        w46_dir,
+        include_inventory=True,
+        include_packed_abi=True,
+        include_atomic_packed_abi=True,
+        include_set_sentinel=True,
+        include_fallback_abi=True,
+        include_canonical_codehash_abi=True,
+    )
+    mp0 = "0x000000000000000000000000000000000000bEEF"
+    mp1 = "0x000000000000000000000000000000000000cAFE"
+    non_canonical_mp = "0x000000000000000000000000000000000000dEaD"
+    fund_wei = 500_000_000_000_000_000
+
+    # 1. Shadow-only raw_fallback (0d = 33B) without deploying inventory contract.
+    rep_shadow = run_dynamic_pbs_drill_on_w3(
+        _MockThreePathWeb3(),  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w46_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        execute_inventory_onchain=False,
+        inventory_call_style="raw_fallback",
+    )
+    assert rep_shadow["all_invariants_passed"] is True
+    assert rep_shadow["fork_provenance"]["inventory_call_style"] == "raw_fallback"
+    assert "inventory_allow_canonical_minipool_codehash" not in rep_shadow["fork_provenance"]
+    shadow_exec = rep_shadow["scenarios"]["regime_high_base_fee_inventory"]["execution"]
+    assert shadow_exec["executed_on_fork"] is False
+    assert shadow_exec["path"] == "fallback_raw_0d"
+    assert shadow_exec["calldata_bytes"] == INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES
+
+    # 2. Full on-chain raw_fallback 0d / 1d / 2d benchmark + canonical EXTCODEHASH zero-SLOAD mode!
+    mock_w46 = _MockThreePathWeb3(
+        inv_gas_used=141_500,
+        ekubo_gas_used=195_000,
+        twohop_gas_used=268_000,
+        minipool_gas_increment=42_000,
+        minipool_distribute_on_burn=True,
+        canonical_codehash_minipools=(mp0, mp1),
+    )
+    rep_w46 = run_dynamic_pbs_drill_on_w3(
+        mock_w46,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w46_dir,
+        fund_reth_collateral_wei=0,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        minipools=(mp0, mp1),
+        fund_minipools_wei=fund_wei,
+        benchmark_minipool_gas_increment=True,
+        execute_inventory_onchain=True,
+        inventory_call_style="raw_fallback",
+        inventory_allow_canonical_minipool_codehash=True,
+        use_access_list=True,
+    )
+    assert rep_w46["all_scenarios_passed"] is True
+    assert rep_w46["all_invariants_passed"] is True
+    assert rep_w46["shadow_only"] is True
+    assert rep_w46["execution_eligible"] is False
+    assert rep_w46["release_permitted"] is False
+    assert rep_w46["promotion_evaluated"] is False
+    assert rep_w46["counts_toward_direct_5bps_gate"] is False
+
+    # Prove canonical EXTCODEHASH setup: enabled, allowlist stays enforced, 0 approvedMinipools!
+    assert mock_w46.inv_allow_canonical_codehash is True
+    assert mock_w46.inv_allowlist_enforced is True
+    assert mock_w46.inv_approved_minipools == set()
+    assert "setAllowCanonicalMinipoolCodehash:True" in mock_w46.inv_setup_calls
+    assert not any(c.startswith("setApprovedMinipool:") for c in mock_w46.inv_setup_calls)
+    assert mock_w46.last_inv_selector is None
+    assert mock_w46.last_inv_raw_fallback_mode == 2
+    assert mock_w46.last_inv_calldata_bytes == INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES
+
+    # Provenance & main inventory scenario metadata.
+    assert rep_w46["fork_provenance"]["inventory_call_style"] == "raw_fallback"
+    assert rep_w46["fork_provenance"]["inventory_allow_canonical_minipool_codehash"] is True
+    inv_main = rep_w46["scenarios"]["regime_high_base_fee_inventory"]["execution"]
+    assert inv_main["path"] == "fallback_raw_2d"
+    assert inv_main["calldata_bytes"] == 73
+    assert inv_main["status"] == 1
+    assert inv_main["zero_wei_residuals"] is True
+    assert inv_main["dust_sentinel_preserved"] is True
+    assert inv_main["access_list_entries"] == 1
+
+    # Benchmark 0d / 1d / 2d keeps exact BatchGasProfile / backtest schema!
+    bench = rep_w46["minipool_gas_benchmark"]
+    assert bench["enabled"] is True
+    assert bench["passed"] is True
+    assert bench["inventory_allow_canonical_minipool_codehash"] is True
+    inv_b = bench["inventory"]
+    assert inv_b["zero_d_gas"] == 141_500
+    assert inv_b["one_d_gas"] == 183_500
+    assert inv_b["two_d_gas"] == 225_500
+    assert inv_b["empirical_1d_increment_gas"] == 42_000
+    assert inv_b["empirical_2d_increment_gas"] == 84_000
+    assert inv_b["per_minipool_avg_2d_gas"] == 42_000
+    assert inv_b["marginal_2nd_minipool_gas"] == 42_000
+    assert inv_b["zero_d"]["path"] == "fallback_raw_0d"
+    assert inv_b["zero_d"]["calldata_bytes"] == 33
+    assert inv_b["zero_d"]["reth_collateral_delta_wei"] == 0
+    assert inv_b["one_d"]["path"] == "fallback_raw_1d"
+    assert inv_b["one_d"]["calldata_bytes"] == 53
+    assert inv_b["one_d"]["reth_collateral_delta_wei"] == fund_wei
+    assert inv_b["two_d"]["path"] == "fallback_raw_2d"
+    assert inv_b["two_d"]["calldata_bytes"] == 73
+    assert inv_b["two_d"]["reth_collateral_delta_wei"] == 2 * fund_wei
+
+    # Zero floats, zero raw tx leak, valid report_sha256, and seamless BatchGasProfile ingestion!
+    _assert_no_floats(rep_w46)
+    serialized = canonical_json(rep_w46).decode("utf-8").lower()
+    for raw_hex in mock_w46.sent_raw_txs:
+        assert raw_hex.lower() not in serialized
+        assert raw_hex.removeprefix("0x").lower() not in serialized
+    body = {k: v for k, v in rep_w46.items() if k != "report_sha256"}
+    assert rep_w46["report_sha256"] == sha256_hex(canonical_json(body))
+
+    profile = BatchGasProfile.from_pbs_drill_report(rep_w46)
+    profile2, marginal_gas = gas_profile_from_pbs_drill_report(rep_w46)
+    assert profile == profile2
+    assert profile.inventory_0d_gas == 141_500
+    assert marginal_gas == 42_000
+
+    # 3. Raw fallback 0d and 1d on-chain without access list (use_access_list=False) + default
+    #    allowlist path (canonical codehash disabled).
+    mock_1d_no_al = _MockThreePathWeb3(inv_gas_used=140_100, minipool_gas_increment=44_000)
+    rep_1d = run_dynamic_pbs_drill_on_w3(
+        mock_1d_no_al,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w46_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        minipools=(mp0,),
+        execute_inventory_onchain=True,
+        inventory_call_style="raw_fallback",
+        inventory_allow_canonical_minipool_codehash=False,
+        use_access_list=False,
+    )
+    assert rep_1d["all_invariants_passed"] is True
+    assert "inventory_allow_canonical_minipool_codehash" not in rep_1d["fork_provenance"]
+    assert normalize_address(mp0) in mock_1d_no_al.inv_approved_minipools
+    assert mock_1d_no_al.inv_allow_canonical_codehash is False
+    exec_1d = rep_1d["scenarios"]["regime_high_base_fee_inventory"]["execution"]
+    assert exec_1d["path"] == "fallback_raw_1d"
+    assert exec_1d["calldata_bytes"] == 53
+    assert exec_1d["access_list_entries"] == 0
+
+    # 4. Non-canonical minipool fails closed with decoded UnapprovedMinipool when canonical mode
+    #    is enabled (proving zero accidental setApprovedMinipool fallback!).
+    mock_non_canon = _MockThreePathWeb3(
+        inv_gas_used=141_500,
+        minipool_gas_increment=42_000,
+        canonical_codehash_minipools=(mp0,),
+    )
+    with pytest.raises(RuntimeError, match="UnapprovedMinipool"):
+        run_dynamic_pbs_drill_on_w3(
+            mock_non_canon,  # type: ignore[arg-type]
+            anvil_backend="local",
+            fork_url="https://eth.drpc.org",
+            hardfork="osaka",
+            artifacts_dir=w46_dir,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_INVENTORY_RETH_WEI,
+            minipools=(non_canonical_mp,),
+            benchmark_minipool_gas_increment=True,
+            execute_inventory_onchain=True,
+            inventory_call_style="raw_fallback",
+            inventory_allow_canonical_minipool_codehash=True,
+        )
+
+    # 5. Outdated artifacts missing fallback() or setAllowCanonicalMinipoolCodehash fail closed!
+    legacy_dir = tmp_path / "legacy_artifacts"
+    _write_fake_artifacts(
+        legacy_dir,
+        include_inventory=True,
+        include_packed_abi=True,
+        include_fallback_abi=False,
+        include_canonical_codehash_abi=False,
+    )
+    with pytest.raises(RuntimeError, match=r"missing fallback\(\)"):
+        run_dynamic_pbs_drill_on_w3(
+            _MockThreePathWeb3(),  # type: ignore[arg-type]
+            anvil_backend="local",
+            fork_url="https://eth.drpc.org",
+            hardfork="osaka",
+            artifacts_dir=legacy_dir,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_INVENTORY_RETH_WEI,
+            execute_inventory_onchain=True,
+            inventory_call_style="raw_fallback",
+        )
+    with pytest.raises(RuntimeError, match="missing setAllowCanonicalMinipoolCodehash"):
+        run_dynamic_pbs_drill_on_w3(
+            _MockThreePathWeb3(),  # type: ignore[arg-type]
+            anvil_backend="local",
+            fork_url="https://eth.drpc.org",
+            hardfork="osaka",
+            artifacts_dir=legacy_dir,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_INVENTORY_RETH_WEI,
+            execute_inventory_onchain=True,
+            inventory_call_style="packed",
+            inventory_allow_canonical_minipool_codehash=True,
+        )
+
+    # 6. Verify deploy_and_configure_inventory_executor rejects non-bool canonical flag.
+    owner = Account.create()
+    op = Account.create()
+    with pytest.raises(TypeError, match="inventory_allow_canonical_minipool_codehash"):
+        deploy_and_configure_inventory_executor(
+            _MockThreePathWeb3(),  # type: ignore[arg-type]
+            owner=owner,
+            operator_cs=op.address,
+            guardian_cs=Account.create().address,
+            treasury_cs=Account.create().address,
+            revenue_sink_cs=Account.create().address,
+            reth_cs=ROCKET_TOKEN_RETH_ADDRESS,
+            artifacts_dir=w46_dir,
+            checksum_minipools=(),
+            target_bribe_cap_wei=DEFAULT_MAX_BRIBE_WEI,
+            inventory_allow_canonical_minipool_codehash="yes",  # type: ignore[arg-type]
+        )
+
+    # 7. Cross-check encoder output matches raw_fallback 0d/1d/2d wire lengths directly.
+    assert (
+        len(
+            bytes.fromhex(
+                encode_inventory_burn_raw_fallback_calldata(
+                    deadline=_TIMESTAMP_S + 600,
+                    reth_burn_wei=_PROBE_SIZE_WEI,
+                    min_eth_out_wei=_ETH_REDEEMED_WEI,
+                    bribe_wei=_BRIBE_WEI,
+                    min_net_eth_after_bribe_wei=_ETH_REDEEMED_WEI - _BRIBE_WEI,
+                )[2:]
+            )
+        )
+        == 33
+    )

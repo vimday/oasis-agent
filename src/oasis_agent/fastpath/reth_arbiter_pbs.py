@@ -74,8 +74,9 @@ from oasis_agent.fastpath.reth_burn_arbiter import (
     RouteFamily,
     verify_decision_seal,
 )
-from oasis_agent.models.common import canonical_json, sha256_hex
+from oasis_agent.models.common import canonical_json, normalize_address, sha256_hex
 
+type InventoryCallStyle = Literal["exact", "packed", "raw_fallback"]
 type EnvelopeBuilder = Callable[[dict[str, Any], str], PbsBundleEnvelope]
 type PackedBurnIntent = (
     InventoryBurnPackedIntent | AtomicEkuboBurnPackedIntent | AtomicWstethTwoHopBurnPackedIntent
@@ -86,6 +87,41 @@ type PackedIntentProvider = (
 type PackedRawTxsProvider = (
     tuple[str, ...] | Callable[[dict[str, Any], PbsExecutorMode, PackedBurnIntent], tuple[str, ...]]
 )
+
+SUPPORTED_INVENTORY_CALL_STYLES: Final[tuple[InventoryCallStyle, ...]] = (
+    "exact",
+    "packed",
+    "raw_fallback",
+)
+_PACKED_DISPATCH_INVENTORY_CALL_STYLES: Final[frozenset[str]] = frozenset(
+    {"packed", "raw_fallback"}
+)
+
+INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES: Final[int] = 33
+INVENTORY_RAW_FALLBACK_1D_CALLDATA_BYTES: Final[int] = 53
+INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES: Final[int] = 73
+INVENTORY_RAW_FALLBACK_MAX_UINT80: Final[int] = (1 << 80) - 1
+INVENTORY_RAW_FALLBACK_MAX_UINT64: Final[int] = (1 << 64) - 1
+INVENTORY_RAW_FALLBACK_MAX_UINT32: Final[int] = (1 << 32) - 1
+ROCKET_MINIPOOL_V3_CODEHASH: Final[str] = (
+    "0x26d864293ab640d5742c797a7a66b01cfea8120ebc91dcb773099e5c7dfbb543"
+)
+ROCKET_MINIPOOL_LEGACY_CODEHASH: Final[str] = (
+    "0x1d30a769f76826622a936e725cb5d8eb20fa652d4253065a04e652b80656bea1"
+)
+CANONICAL_ROCKET_MINIPOOL_CODEHASHES: Final[frozenset[str]] = frozenset(
+    {
+        ROCKET_MINIPOOL_V3_CODEHASH,
+        ROCKET_MINIPOOL_LEGACY_CODEHASH,
+    }
+)
+_INVENTORY_RAW_FALLBACK_LEN_BY_MODE: Final[dict[int, int]] = {
+    0: INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES,
+    1: INVENTORY_RAW_FALLBACK_1D_CALLDATA_BYTES,
+    2: INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES,
+}
+_ZERO_ADDRESS: Final[str] = "0x0000000000000000000000000000000000000000"
+_CALLDATA_HEX_RE: Final[re.Pattern[str]] = re.compile(r"\A0x(?:[0-9a-fA-F]{2})+\Z")
 
 PACKED_SUPPORTED_EXECUTOR_MODES: Final[frozenset[PbsExecutorMode]] = frozenset(
     {
@@ -1762,6 +1798,175 @@ def _validate_packed_non_authority_flags(
         raise ValueError("counts_toward_direct_5bps_gate must be False")
 
 
+def _validate_packed_inventory_call_style(
+    inventory_call_style: object,
+) -> Literal["packed", "raw_fallback"]:
+    if (
+        type(inventory_call_style) is not str
+        or inventory_call_style not in _PACKED_DISPATCH_INVENTORY_CALL_STYLES
+    ):
+        raise ValueError(
+            f"unsupported inventory_call_style for packed PBS dispatch: {inventory_call_style!r}; "
+            "expected 'packed' or 'raw_fallback'"
+        )
+    return cast(Literal["packed", "raw_fallback"], inventory_call_style)
+
+
+def encode_inventory_burn_raw_fallback_calldata(
+    *,
+    deadline: int,
+    reth_burn_wei: int,
+    min_eth_out_wei: int,
+    bribe_wei: int,
+    min_net_eth_after_bribe_wei: int = 0,
+    minipools: Sequence[str] = (),
+) -> str:
+    """Encode Wave 46 ultra-compact raw-bytes ``fallback()`` calldata (33B 0d / 53B 1d / 73B 2d).
+
+    Wire layout (big-endian unsigned integers, zero ABI padding):
+    - Byte  ``[0]``      (1 B): mode ``0x00`` (0d), ``0x01`` (1d), ``0x02`` (2d)
+    - Bytes ``[1..10]``  (10 B, ``uint80``): ``reth_burn_wei`` (``1 .. UINT80_MAX``)
+    - Bytes ``[11..20]`` (10 B, ``uint80``): ``min_eth_out_wei`` (``bribe_wei .. UINT80_MAX``)
+    - Bytes ``[21..28]`` (8 B,  ``uint64``): ``bribe_wei`` (``0 .. UINT64_MAX``)
+    - Bytes ``[29..32]`` (4 B,  ``uint32``): ``deadline`` (``0 .. UINT32_MAX``)
+    - Bytes ``[33..52]`` (20 B, mode >= 1): raw ``minipools[0]`` (non-zero)
+    - Bytes ``[53..72]`` (20 B, mode == 2): raw ``minipools[1]`` (non-zero, distinct)
+    """
+    reth_burn = _require_strict_int(
+        reth_burn_wei,
+        "reth_burn_wei",
+        low=1,
+        high=INVENTORY_RAW_FALLBACK_MAX_UINT80,
+    )
+    min_eth_out = _require_strict_int(
+        min_eth_out_wei,
+        "min_eth_out_wei",
+        low=0,
+        high=INVENTORY_RAW_FALLBACK_MAX_UINT80,
+    )
+    bribe = _require_strict_int(
+        bribe_wei,
+        "bribe_wei",
+        low=0,
+        high=INVENTORY_RAW_FALLBACK_MAX_UINT64,
+    )
+    min_net = _require_strict_int(
+        min_net_eth_after_bribe_wei,
+        "min_net_eth_after_bribe_wei",
+        low=0,
+        high=INVENTORY_RAW_FALLBACK_MAX_UINT80,
+    )
+    dl = _require_strict_int(
+        deadline,
+        "deadline",
+        low=0,
+        high=INVENTORY_RAW_FALLBACK_MAX_UINT32,
+    )
+    if min_eth_out < bribe:
+        raise ValueError(f"min_eth_out_wei ({min_eth_out}) must be >= bribe_wei ({bribe})")
+    if min_eth_out - bribe < min_net:
+        raise ValueError(
+            f"min_eth_out_wei - bribe_wei ({min_eth_out - bribe}) must be >= "
+            f"min_net_eth_after_bribe_wei ({min_net})"
+        )
+
+    if isinstance(minipools, str | bytes | bytearray | Mapping) or not isinstance(
+        minipools, Sequence
+    ):
+        raise TypeError("minipools must be a sequence of addresses, not str/bytes/mapping")
+    if len(minipools) > 2:
+        raise ValueError(
+            f"raw_fallback inventory burn supports at most 2 minipools (0d/1d/2d); "
+            f"got {len(minipools)}"
+        )
+
+    normalized_mps: list[str] = []
+    for idx, raw_mp in enumerate(minipools):
+        if type(raw_mp) is not str:
+            raise TypeError(f"minipools[{idx}] must be a str, got {type(raw_mp).__name__}")
+        mp = normalize_address(raw_mp)
+        if mp == _ZERO_ADDRESS:
+            raise ValueError(f"minipools[{idx}] must not be the zero address")
+        normalized_mps.append(mp)
+    if len(normalized_mps) == 2 and normalized_mps[0] == normalized_mps[1]:
+        raise ValueError(f"minipools must not contain duplicate addresses: {normalized_mps[0]}")
+
+    mode = len(normalized_mps)
+    mp_bytes = b"".join(bytes.fromhex(addr[2:]) for addr in normalized_mps)
+    payload = (
+        bytes([mode])
+        + reth_burn.to_bytes(10, "big")
+        + min_eth_out.to_bytes(10, "big")
+        + bribe.to_bytes(8, "big")
+        + dl.to_bytes(4, "big")
+        + mp_bytes
+    )
+    expected_len = _INVENTORY_RAW_FALLBACK_LEN_BY_MODE[mode]
+    if len(payload) != expected_len:
+        raise RuntimeError(
+            f"unexpected raw_fallback calldata length: {len(payload)} (expected {expected_len})"
+        )
+    return "0x" + payload.hex()
+
+
+def decode_inventory_burn_raw_fallback_calldata(calldata_hex: str) -> dict[str, Any]:
+    """Fail-closed decoder for Wave 46 raw-bytes ``fallback()`` calldata (33B / 53B / 73B)."""
+    if type(calldata_hex) is not str:
+        raise TypeError(f"calldata_hex must be a str, got {type(calldata_hex).__name__}")
+    if _CALLDATA_HEX_RE.fullmatch(calldata_hex) is None:
+        raise ValueError("calldata_hex must be a non-empty even-length 0x-prefixed hex string")
+
+    raw = bytes.fromhex(calldata_hex[2:])
+    mode = raw[0]
+    expected_len = _INVENTORY_RAW_FALLBACK_LEN_BY_MODE.get(mode)
+    if expected_len is None:
+        raise ValueError(f"unsupported raw_fallback mode byte: 0x{mode:02x}")
+    if len(raw) != expected_len:
+        raise ValueError(
+            f"raw_fallback mode 0x{mode:02x} requires exactly {expected_len} bytes, got {len(raw)}"
+        )
+
+    reth_burn_wei = int.from_bytes(raw[1:11], "big")
+    min_eth_out_wei = int.from_bytes(raw[11:21], "big")
+    bribe_wei = int.from_bytes(raw[21:29], "big")
+    deadline = int.from_bytes(raw[29:33], "big")
+
+    if reth_burn_wei < 1:
+        raise ValueError("raw_fallback reth_burn_wei must be >= 1")
+    if min_eth_out_wei < bribe_wei:
+        raise ValueError(
+            f"raw_fallback min_eth_out_wei ({min_eth_out_wei}) must be >= bribe_wei ({bribe_wei})"
+        )
+
+    minipools: tuple[str, ...]
+    if mode == 0:
+        minipools = ()
+    elif mode == 1:
+        mp0 = "0x" + raw[33:53].hex()
+        if mp0 == _ZERO_ADDRESS:
+            raise ValueError("raw_fallback minipools[0] must not be the zero address")
+        minipools = (mp0,)
+    else:
+        mp0 = "0x" + raw[33:53].hex()
+        mp1 = "0x" + raw[53:73].hex()
+        if mp0 == _ZERO_ADDRESS or mp1 == _ZERO_ADDRESS:
+            raise ValueError("raw_fallback minipools must not contain the zero address")
+        if mp0 == mp1:
+            raise ValueError(f"raw_fallback minipools must not contain duplicate addresses: {mp0}")
+        minipools = (mp0, mp1)
+
+    return {
+        "mode": mode,
+        "reth_burn_wei": reth_burn_wei,
+        "min_eth_out_wei": min_eth_out_wei,
+        "bribe_wei": bribe_wei,
+        "implied_min_net_eth_after_bribe_wei": min_eth_out_wei - bribe_wei,
+        "deadline": deadline,
+        "minipools": minipools,
+        "calldata_bytes": len(raw),
+    }
+
+
 def build_packed_bundle_envelope_for_decision(
     decision: RethBurnArbitrationDecision,
     intent: PackedBurnIntent,
@@ -1778,6 +1983,7 @@ def build_packed_bundle_envelope_for_decision(
     policy: PbsBundlePolicy | None = None,
     simulation_method: PbsSimulationProtocol | None = None,
     available_collateral_eth_wei: int | None = None,
+    inventory_call_style: InventoryCallStyle = "packed",
     shadow_only: bool = True,
     execution_eligible: bool = False,
     release_permitted: bool = False,
@@ -1819,6 +2025,7 @@ def build_packed_bundle_envelope_for_decision(
         counts_toward_direct_5bps_gate=counts_toward_direct_5bps_gate,
     )
     _validate_packed_simulation_method(simulation_method)
+    resolved_inv_call_style = _validate_packed_inventory_call_style(inventory_call_style)
     if policy is not None:
         _revalidate_policy(policy)
 
@@ -1886,6 +2093,17 @@ def build_packed_bundle_envelope_for_decision(
             )
         # Revalidate intent via canonical word packer before numeric comparisons.
         pack_inventory_burn_words(intent)
+        if resolved_inv_call_style == "raw_fallback":
+            # Fail-closed enforce stricter Wave 46 uint80/uint64/uint32 & min_eth_out >= bribe
+            # wire invariants before building any shadow PBS bundle envelope.
+            encode_inventory_burn_raw_fallback_calldata(
+                deadline=intent.deadline,
+                reth_burn_wei=intent.reth_burn_amount_wei,
+                min_eth_out_wei=intent.min_eth_out_wei,
+                bribe_wei=intent.bribe_wei,
+                min_net_eth_after_bribe_wei=intent.min_net_eth_after_bribe_wei,
+                minipools=intent.minipools,
+            )
         if intent.reth_burn_amount_wei != decision.reth_burn_wei:
             raise ValueError(
                 f"intent.reth_burn_amount_wei ({intent.reth_burn_amount_wei}) does not match "
@@ -2321,6 +2539,7 @@ def select_and_lock_packed_pbs_route(
     rust_joint_verdict_bridge: RustJointVerdictBridge | None = None,
     rust_joint_block_request: Mapping[str, Any] | None = None,
     available_collateral_eth_wei: int | None = None,
+    inventory_call_style: InventoryCallStyle = "packed",
     shadow_only: bool = True,
     execution_eligible: bool = False,
     release_permitted: bool = False,
@@ -2347,6 +2566,7 @@ def select_and_lock_packed_pbs_route(
         counts_toward_direct_5bps_gate=counts_toward_direct_5bps_gate,
     )
     _validate_packed_simulation_method(simulation_method)
+    resolved_inv_call_style = _validate_packed_inventory_call_style(inventory_call_style)
 
     if not isinstance(
         intent,
@@ -2416,6 +2636,7 @@ def select_and_lock_packed_pbs_route(
             policy=policy,
             simulation_method=simulation_method,
             available_collateral_eth_wei=available_collateral_eth_wei,
+            inventory_call_style=resolved_inv_call_style,
             shadow_only=True,
             execution_eligible=False,
             release_permitted=False,
@@ -2552,21 +2773,32 @@ def verify_selection_seal(payload: Mapping[str, Any]) -> bool:
 
 
 __all__ = [
+    "CANONICAL_ROCKET_MINIPOOL_CODEHASHES",
     "COMPETING_BLOCK_SCHEMA",
     "DEFAULT_FAST_INCLUSION_LAG_BLOCKS",
     "DEFAULT_SLOW_INCLUSION_LAG_BLOCKS",
+    "INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES",
+    "INVENTORY_RAW_FALLBACK_1D_CALLDATA_BYTES",
+    "INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES",
+    "INVENTORY_RAW_FALLBACK_MAX_UINT32",
+    "INVENTORY_RAW_FALLBACK_MAX_UINT64",
+    "INVENTORY_RAW_FALLBACK_MAX_UINT80",
     "LIFECYCLE_REPORT_SCHEMA",
     "MAX_LIFECYCLE_MODEL_BYTES",
     "PACKED_SUPPORTED_EXECUTOR_MODES",
+    "ROCKET_MINIPOOL_LEGACY_CODEHASH",
+    "ROCKET_MINIPOOL_V3_CODEHASH",
     "RUST_ARBITER_ENGINE_SCHEMA",
     "RUST_JOINT_VERDICT_ENGINE_SCHEMA",
     "SELECTION_SCHEMA",
     "SUBMISSION_LOCKED_REASON",
+    "SUPPORTED_INVENTORY_CALL_STYLES",
     "ArbiterPbsSelection",
     "CompetingRouteBlockCheck",
     "DualEngineArbitrationMismatchError",
     "EnvelopeBuilder",
     "InsufficientBurnCollateralError",
+    "InventoryCallStyle",
     "PackedBurnIntent",
     "PackedIntentProvider",
     "PackedRawTxsProvider",
@@ -2574,6 +2806,8 @@ __all__ = [
     "RustJointVerdictBridge",
     "apply_lifecycle_model_to_candidates",
     "build_packed_bundle_envelope_for_decision",
+    "decode_inventory_burn_raw_fallback_calldata",
+    "encode_inventory_burn_raw_fallback_calldata",
     "lifecycle_pool_key_for_candidate",
     "load_and_verify_lifecycle_model_json",
     "map_route_to_pbs_executor_mode",

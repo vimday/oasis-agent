@@ -80,21 +80,33 @@ from oasis_agent.fastpath.pbs_bundle import (
     encode_inventory_burn_packed_calldata,
 )
 from oasis_agent.fastpath.reth_arbiter_pbs import (
+    CANONICAL_ROCKET_MINIPOOL_CODEHASHES,
     COMPETING_BLOCK_SCHEMA,
     DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
     DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
+    INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES,
+    INVENTORY_RAW_FALLBACK_1D_CALLDATA_BYTES,
+    INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES,
+    INVENTORY_RAW_FALLBACK_MAX_UINT32,
+    INVENTORY_RAW_FALLBACK_MAX_UINT64,
+    INVENTORY_RAW_FALLBACK_MAX_UINT80,
     LIFECYCLE_REPORT_SCHEMA,
     PACKED_SUPPORTED_EXECUTOR_MODES,
+    ROCKET_MINIPOOL_LEGACY_CODEHASH,
+    ROCKET_MINIPOOL_V3_CODEHASH,
     RUST_ARBITER_ENGINE_SCHEMA,
     RUST_JOINT_VERDICT_ENGINE_SCHEMA,
     SELECTION_SCHEMA,
     SUBMISSION_LOCKED_REASON,
+    SUPPORTED_INVENTORY_CALL_STYLES,
     DualEngineArbitrationMismatchError,
     InsufficientBurnCollateralError,
     PackedBurnIntent,
     RustJointVerdictBridge,
     apply_lifecycle_model_to_candidates,
     build_packed_bundle_envelope_for_decision,
+    decode_inventory_burn_raw_fallback_calldata,
+    encode_inventory_burn_raw_fallback_calldata,
     load_and_verify_lifecycle_model_json,
     map_route_to_pbs_executor_mode,
     select_and_lock_packed_pbs_route,
@@ -4229,3 +4241,423 @@ def test_select_and_lock_packed_pbs_route_1d_2d_all_3_routes_dust_refusal_and_fo
         assert verify_selection_seal(sel_rival.to_dict()) is True
 
     assert self_bid_collisions == 0
+
+
+def test_inventory_burn_raw_fallback_constants_and_0d_1d_2d_roundtrip() -> None:
+    """Wave 46 raw-bytes fallback() constants and bit-exact big-endian 0d/1d/2d roundtrips."""
+    assert INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES == 33
+    assert INVENTORY_RAW_FALLBACK_1D_CALLDATA_BYTES == 53
+    assert INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES == 73
+    assert INVENTORY_RAW_FALLBACK_MAX_UINT80 == (1 << 80) - 1
+    assert INVENTORY_RAW_FALLBACK_MAX_UINT64 == (1 << 64) - 1
+    assert INVENTORY_RAW_FALLBACK_MAX_UINT32 == (1 << 32) - 1
+    assert (
+        ROCKET_MINIPOOL_V3_CODEHASH
+        == "0x26d864293ab640d5742c797a7a66b01cfea8120ebc91dcb773099e5c7dfbb543"
+    )
+    assert (
+        ROCKET_MINIPOOL_LEGACY_CODEHASH
+        == "0x1d30a769f76826622a936e725cb5d8eb20fa652d4253065a04e652b80656bea1"
+    )
+    assert {ROCKET_MINIPOOL_V3_CODEHASH, ROCKET_MINIPOOL_LEGACY_CODEHASH} == set(
+        CANONICAL_ROCKET_MINIPOOL_CODEHASHES
+    )
+    assert SUPPORTED_INVENTORY_CALL_STYLES == ("exact", "packed", "raw_fallback")
+    # Collision-freedom against standard 4 + 32*n Solidity ABI lengths.
+    for size in (
+        INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES,
+        INVENTORY_RAW_FALLBACK_1D_CALLDATA_BYTES,
+        INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES,
+    ):
+        assert (size - 4) % 32 != 0
+
+    mp0 = "0x000000000000000000000000000000000000bEEF"
+    mp1 = "0x000000000000000000000000000000000000cAFE"
+    eth_redeemed = (_PROBE_SIZE_WEI * _EXCHANGE_RATE_WAD) // 10**18
+
+    cases = (
+        # Realistic mainnet burn parameters
+        (_PROBE_SIZE_WEI, eth_redeemed, _BRIBE_WEI, eth_redeemed - _BRIBE_WEI, _TIMESTAMP_S + 600),
+        # Lower boundary (min burn = 1, zero bribe, zero deadline, zero min_eth_out)
+        (1, 0, 0, 0, 0),
+        # Tight bribe boundary (min_eth_out == bribe == UINT64_MAX)
+        (1, INVENTORY_RAW_FALLBACK_MAX_UINT64, INVENTORY_RAW_FALLBACK_MAX_UINT64, 0, 1),
+        # Upper boundary (max uint80 / uint64 / uint32)
+        (
+            INVENTORY_RAW_FALLBACK_MAX_UINT80,
+            INVENTORY_RAW_FALLBACK_MAX_UINT80,
+            INVENTORY_RAW_FALLBACK_MAX_UINT64,
+            INVENTORY_RAW_FALLBACK_MAX_UINT80 - INVENTORY_RAW_FALLBACK_MAX_UINT64,
+            INVENTORY_RAW_FALLBACK_MAX_UINT32,
+        ),
+    )
+    depth_specs: tuple[tuple[int, tuple[str, ...], int], ...] = (
+        (0, (), INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES),
+        (1, (mp0,), INVENTORY_RAW_FALLBACK_1D_CALLDATA_BYTES),
+        (2, (mp0, mp1), INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES),
+    )
+
+    for burn, min_eth, bribe, min_net, dl in cases:
+        for expected_mode, mps, expected_bytes in depth_specs:
+            encoded = encode_inventory_burn_raw_fallback_calldata(
+                deadline=dl,
+                reth_burn_wei=burn,
+                min_eth_out_wei=min_eth,
+                bribe_wei=bribe,
+                min_net_eth_after_bribe_wei=min_net,
+                minipools=mps,
+            )
+            assert encoded == encoded.lower()
+            assert encoded.startswith("0x")
+            assert len(encoded) == 2 + 2 * expected_bytes
+
+            raw = bytes.fromhex(encoded[2:])
+            assert len(raw) == expected_bytes
+            assert raw[0] == expected_mode
+            assert raw[1:11] == burn.to_bytes(10, "big")
+            assert raw[11:21] == min_eth.to_bytes(10, "big")
+            assert raw[21:29] == bribe.to_bytes(8, "big")
+            assert raw[29:33] == dl.to_bytes(4, "big")
+            if expected_mode >= 1:
+                assert raw[33:53] == bytes.fromhex(mp0.lower()[2:])
+            if expected_mode == 2:
+                assert raw[53:73] == bytes.fromhex(mp1.lower()[2:])
+
+            decoded = decode_inventory_burn_raw_fallback_calldata(encoded)
+            assert decoded == {
+                "mode": expected_mode,
+                "reth_burn_wei": burn,
+                "min_eth_out_wei": min_eth,
+                "bribe_wei": bribe,
+                "implied_min_net_eth_after_bribe_wei": min_eth - bribe,
+                "deadline": dl,
+                "minipools": tuple(addr.lower() for addr in mps),
+                "calldata_bytes": expected_bytes,
+            }
+            # Decoder also accepts uppercase hex payload and normalizes addresses to lowercase.
+            upper_hex = "0x" + encoded[2:].upper()
+            assert decode_inventory_burn_raw_fallback_calldata(upper_hex) == decoded
+
+
+def test_inventory_burn_raw_fallback_encode_and_decode_fail_closed() -> None:
+    """Exhaustive boundary, type, net-ETH, mode/length, and minipool fail-closed rejections."""
+    mp0 = "0x000000000000000000000000000000000000bEEF"
+    mp1 = "0x000000000000000000000000000000000000cAFE"
+    mp2 = "0x000000000000000000000000000000000000dEaD"
+    eth_redeemed = (_PROBE_SIZE_WEI * _EXCHANGE_RATE_WAD) // 10**18
+    valid: dict[str, Any] = {
+        "deadline": _TIMESTAMP_S + 600,
+        "reth_burn_wei": _PROBE_SIZE_WEI,
+        "min_eth_out_wei": eth_redeemed,
+        "bribe_wei": _BRIBE_WEI,
+        "min_net_eth_after_bribe_wei": eth_redeemed - _BRIBE_WEI,
+    }
+
+    # 1. Strict int type checks (reject bool, float, str, None on every numeric field).
+    for field in (
+        "deadline",
+        "reth_burn_wei",
+        "min_eth_out_wei",
+        "bribe_wei",
+        "min_net_eth_after_bribe_wei",
+    ):
+        for bad_val in (True, False, 1.0, "1", None):
+            with pytest.raises(TypeError):
+                encode_inventory_burn_raw_fallback_calldata(**{**valid, field: bad_val})
+
+    # 2. Numeric range bounds (uint80 / uint64 / uint32 / positive burn).
+    for field, out_of_range in (
+        ("reth_burn_wei", 0),
+        ("reth_burn_wei", -1),
+        ("reth_burn_wei", 1 << 80),
+        ("min_eth_out_wei", -1),
+        ("min_eth_out_wei", 1 << 80),
+        ("bribe_wei", -1),
+        ("bribe_wei", 1 << 64),
+        ("min_net_eth_after_bribe_wei", -1),
+        ("min_net_eth_after_bribe_wei", 1 << 80),
+        ("deadline", -1),
+        ("deadline", 1 << 32),
+    ):
+        with pytest.raises(ValueError):
+            encode_inventory_burn_raw_fallback_calldata(**{**valid, field: out_of_range})
+
+    # 3. Fail-closed bribe & net-ETH invariants (NEVER clamp/inflate min_eth_out_wei).
+    with pytest.raises(ValueError, match=r"min_eth_out_wei.*must be >= bribe_wei"):
+        encode_inventory_burn_raw_fallback_calldata(
+            deadline=_TIMESTAMP_S + 600,
+            reth_burn_wei=_PROBE_SIZE_WEI,
+            min_eth_out_wei=_BRIBE_WEI - 1,
+            bribe_wei=_BRIBE_WEI,
+            min_net_eth_after_bribe_wei=0,
+        )
+    with pytest.raises(ValueError, match="min_net_eth_after_bribe_wei"):
+        encode_inventory_burn_raw_fallback_calldata(
+            deadline=_TIMESTAMP_S + 600,
+            reth_burn_wei=_PROBE_SIZE_WEI,
+            min_eth_out_wei=eth_redeemed,
+            bribe_wei=_BRIBE_WEI,
+            min_net_eth_after_bribe_wei=(eth_redeemed - _BRIBE_WEI) + 1,
+        )
+
+    # 4. Minipool sequence type, length, zero-address, duplicate, and format checks.
+    for bad_mps in (mp0, b"\x11" * 20, {mp0: True}, 123, (123,)):
+        with pytest.raises(TypeError):
+            encode_inventory_burn_raw_fallback_calldata(**valid, minipools=bad_mps)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="at most 2 minipools"):
+        encode_inventory_burn_raw_fallback_calldata(**valid, minipools=(mp0, mp1, mp2))
+    with pytest.raises(ValueError, match="zero address"):
+        encode_inventory_burn_raw_fallback_calldata(**valid, minipools=(ZERO_ADDRESS,))
+    with pytest.raises(ValueError, match="zero address"):
+        encode_inventory_burn_raw_fallback_calldata(**valid, minipools=(mp0, ZERO_ADDRESS))
+    with pytest.raises(ValueError, match="duplicate"):
+        encode_inventory_burn_raw_fallback_calldata(**valid, minipools=(mp0, mp0.lower()))
+    for bad_addr in ("1234", "0x1234", "0X" + "11" * 20, "0x" + "zz" * 20):
+        with pytest.raises(ValueError):
+            encode_inventory_burn_raw_fallback_calldata(**valid, minipools=(bad_addr,))
+
+    # 5. Decoder fail-closed checks (type, hex format, mode/length mismatch, zero/bribe/mp guards).
+    for bad_type in (b"\x00" * 33, 123, None):
+        with pytest.raises(TypeError):
+            decode_inventory_burn_raw_fallback_calldata(bad_type)  # type: ignore[arg-type]
+
+    valid_0d = encode_inventory_burn_raw_fallback_calldata(**valid)
+    valid_1d = encode_inventory_burn_raw_fallback_calldata(**valid, minipools=(mp0,))
+    valid_2d = encode_inventory_burn_raw_fallback_calldata(**valid, minipools=(mp0, mp1))
+
+    for bad_hex in (
+        "",
+        "0x",
+        valid_0d[2:],
+        "0X" + valid_0d[2:],
+        valid_0d + "a",
+        valid_0d[:-2] + "gg",
+        " " + valid_0d,
+        valid_0d + "\n",
+    ):
+        with pytest.raises(ValueError):
+            decode_inventory_burn_raw_fallback_calldata(bad_hex)
+
+    # Bad mode byte
+    for bad_mode in (0x03, 0x10, 0xFF):
+        tampered = "0x" + f"{bad_mode:02x}" + valid_0d[4:]
+        with pytest.raises(ValueError, match="unsupported raw_fallback mode byte"):
+            decode_inventory_burn_raw_fallback_calldata(tampered)
+
+    # Length mismatches for modes 0x00, 0x01, 0x02 (and standard 68B ABI calldata)
+    for bad_len_hex in (
+        valid_0d[:-2],  # 32B
+        valid_0d + "00",  # 34B
+        "0x00" + valid_1d[4:],  # mode 0x00 with 53B
+        "0x01" + valid_0d[4:],  # mode 0x01 with 33B
+        valid_1d[:-2],  # 52B
+        valid_1d + "00",  # 54B
+        "0x02" + valid_1d[4:],  # mode 0x02 with 53B
+        valid_2d[:-2],  # 72B
+        valid_2d + "00",  # 74B
+        "0x00" + "11" * 67,  # 68B ABI length
+    ):
+        with pytest.raises(ValueError, match="requires exactly"):
+            decode_inventory_burn_raw_fallback_calldata(bad_len_hex)
+
+    # Zero burn amount in raw bytes
+    zero_burn_raw = (
+        bytes([0])
+        + (0).to_bytes(10, "big")
+        + (100).to_bytes(10, "big")
+        + (0).to_bytes(8, "big")
+        + (1).to_bytes(4, "big")
+    )
+    with pytest.raises(ValueError, match="reth_burn_wei must be >= 1"):
+        decode_inventory_burn_raw_fallback_calldata("0x" + zero_burn_raw.hex())
+
+    # min_eth_out_wei < bribe_wei in raw bytes
+    bad_bribe_raw = (
+        bytes([0])
+        + (10).to_bytes(10, "big")
+        + (99).to_bytes(10, "big")
+        + (100).to_bytes(8, "big")
+        + (1).to_bytes(4, "big")
+    )
+    with pytest.raises(ValueError, match=r"min_eth_out_wei.*must be >= bribe_wei"):
+        decode_inventory_burn_raw_fallback_calldata("0x" + bad_bribe_raw.hex())
+
+    # Zero minipool in 1d and 2d, plus duplicate minipools in 2d
+    raw_hdr_1d = bytes([1]) + bytes.fromhex(valid_0d[4:])
+    with pytest.raises(ValueError, match="zero address"):
+        decode_inventory_burn_raw_fallback_calldata("0x" + (raw_hdr_1d + b"\x00" * 20).hex())
+    raw_hdr_2d = bytes([2]) + bytes.fromhex(valid_0d[4:])
+    mp0_bytes = bytes.fromhex(mp0.lower()[2:])
+    with pytest.raises(ValueError, match="zero address"):
+        decode_inventory_burn_raw_fallback_calldata(
+            "0x" + (raw_hdr_2d + mp0_bytes + b"\x00" * 20).hex()
+        )
+    with pytest.raises(ValueError, match="duplicate"):
+        decode_inventory_burn_raw_fallback_calldata(
+            "0x" + (raw_hdr_2d + mp0_bytes + mp0_bytes).hex()
+        )
+
+
+def test_select_and_lock_packed_pbs_route_raw_fallback_dispatch_and_fail_closed() -> None:
+    """`select_and_lock_packed_pbs_route(..., inventory_call_style='raw_fallback')` e2e & guards."""
+    policy = PbsBundlePolicy()
+    mp0 = "0x000000000000000000000000000000000000bEEF"
+    mp1 = "0x000000000000000000000000000000000000cAFE"
+    high_base_fee = 2_000_000_000
+    low_base_fee = 10_000_000
+
+    direct, twohop, inventory = _sample_three_candidates()
+    candidates = (direct, twohop, inventory)
+    inv_dec = arbitrate_reth_burn_routes(
+        block_number=_BLOCK_NUMBER,
+        block_hash=_SYNTHETIC_BLOCK_HASH,
+        collateral_epoch_id="epoch:wave46-raw-fallback",
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        exchange_rate_wad=_EXCHANGE_RATE_WAD,
+        base_fee_wei=high_base_fee,
+        candidates=candidates,
+        inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+    )
+    assert inv_dec.selected is not None
+    assert inv_dec.selected.candidate.route_family == "light_inventory"
+
+    # 1. Happy paths across 0d/1d/2d lock cleanly with raw_fallback validation and zero authority.
+    for depth_idx, mps in enumerate(((), (mp0,), (mp0, mp1))):
+        ledger = AntiSelfBidLedger()
+        intent = _build_packed_intent_for_decision(inv_dec, minipools=mps)
+        assert isinstance(intent, InventoryBurnPackedIntent)
+        cd = encode_inventory_burn_raw_fallback_calldata(
+            deadline=intent.deadline,
+            reth_burn_wei=intent.reth_burn_amount_wei,
+            min_eth_out_wei=intent.min_eth_out_wei,
+            bribe_wei=intent.bribe_wei,
+            min_net_eth_after_bribe_wei=intent.min_net_eth_after_bribe_wei,
+            minipools=intent.minipools,
+        )
+        assert decode_inventory_burn_raw_fallback_calldata(cd)["mode"] == depth_idx
+        sel = select_and_lock_packed_pbs_route(
+            inv_dec,
+            ledger,
+            policy,
+            intent,
+            (_SYNTHETIC_TX_1,),
+            high_base_fee,
+            _TIMESTAMP_S,
+            available_collateral_eth_wei=inv_dec.eth_redeemed_wei,
+            inventory_call_style="raw_fallback",
+        )
+        assert sel.admitted is True
+        assert sel.ledger_locked is True
+        assert sel.executor_mode == "inventory"
+        assert sel.shadow_only is True
+        assert sel.execution_eligible is False
+        assert sel.release_permitted is False
+        assert sel.promotion_evaluated is False
+        assert sel.counts_toward_direct_5bps_gate is False
+        assert verify_selection_seal(sel.to_dict()) is True
+
+    # 2. Invalid inventory_call_style fails closed BEFORE mutating ledger.
+    ledger_guard = AntiSelfBidLedger()
+    valid_intent = _build_packed_intent_for_decision(inv_dec, minipools=(mp0,))
+    for bad_style in ("exact", "legacy", "", None, 1):
+        with pytest.raises(ValueError, match="unsupported inventory_call_style"):
+            select_and_lock_packed_pbs_route(
+                inv_dec,
+                ledger_guard,
+                policy,
+                valid_intent,
+                (_SYNTHETIC_TX_1,),
+                high_base_fee,
+                _TIMESTAMP_S,
+                inventory_call_style=bad_style,  # type: ignore[arg-type]
+            )
+    assert ledger_guard.summary()["active_reservations"] == 0
+    assert ledger_guard.summary()["locked_count"] == 0
+
+    # 3. Stricter uint32 deadline and min_eth_out >= bribe bounds reject BEFORE locking ledger,
+    #    while default inventory_call_style='packed' stays backward-compatible for uint64 deadline.
+    uint64_only_deadline_intent = InventoryBurnPackedIntent(
+        deadline=(1 << 32) + 10,
+        reth_burn_amount_wei=_PROBE_SIZE_WEI,
+        min_eth_out_wei=inv_dec.eth_redeemed_wei,
+        bribe_wei=_BRIBE_WEI,
+        min_net_eth_after_bribe_wei=inv_dec.eth_redeemed_wei - _BRIBE_WEI,
+        minipools=(mp0,),
+    )
+    with pytest.raises(ValueError, match="deadline must be <="):
+        select_and_lock_packed_pbs_route(
+            inv_dec,
+            ledger_guard,
+            policy,
+            uint64_only_deadline_intent,
+            (_SYNTHETIC_TX_1,),
+            high_base_fee,
+            _TIMESTAMP_S,
+            inventory_call_style="raw_fallback",
+        )
+    assert ledger_guard.summary()["active_reservations"] == 0
+    assert ledger_guard.summary()["locked_count"] == 0
+
+    bad_net_intent = InventoryBurnPackedIntent(
+        deadline=_TIMESTAMP_S + 600,
+        reth_burn_amount_wei=_PROBE_SIZE_WEI,
+        min_eth_out_wei=_BRIBE_WEI - 1,
+        bribe_wei=_BRIBE_WEI,
+        min_net_eth_after_bribe_wei=0,
+        minipools=(),
+    )
+    with pytest.raises(ValueError, match=r"min_eth_out_wei.*must be >= bribe_wei"):
+        build_packed_bundle_envelope_for_decision(
+            inv_dec,
+            bad_net_intent,
+            raw_txs=(_SYNTHETIC_TX_1,),
+            min_timestamp=_TIMESTAMP_S,
+            max_timestamp=_TIMESTAMP_S + 24,
+            max_fee_per_gas_wei=(high_base_fee * 11_250) // 10_000,
+            policy=policy,
+            inventory_call_style="raw_fallback",
+        )
+
+    # Default 'packed' accepts uint64 deadline (100% backward compat).
+    sel_packed_default = select_and_lock_packed_pbs_route(
+        inv_dec,
+        ledger_guard,
+        policy,
+        uint64_only_deadline_intent,
+        (_SYNTHETIC_TX_1,),
+        high_base_fee,
+        _TIMESTAMP_S,
+    )
+    assert sel_packed_default.admitted is True
+    assert sel_packed_default.ledger_locked is True
+
+    # 4. Atomic route winners succeed seamlessly when inventory_call_style='raw_fallback' is set.
+    atomic_dec = arbitrate_reth_burn_routes(
+        block_number=_BLOCK_NUMBER,
+        block_hash=_SYNTHETIC_BLOCK_HASH,
+        collateral_epoch_id="epoch:wave46-atomic-passthrough",
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        exchange_rate_wad=_EXCHANGE_RATE_WAD,
+        base_fee_wei=low_base_fee,
+        candidates=candidates,
+        inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+    )
+    assert atomic_dec.selected is not None
+    assert atomic_dec.selected.candidate.route_family == "wsteth_two_hop"
+    atomic_ledger = AntiSelfBidLedger()
+    sel_atomic = select_and_lock_packed_pbs_route(
+        atomic_dec,
+        atomic_ledger,
+        policy,
+        _build_packed_intent_for_decision(atomic_dec),
+        (_SYNTHETIC_TX_2,),
+        low_base_fee,
+        _TIMESTAMP_S,
+        executor_eth_before_wei=0,
+        executor_reth_before_wei=0,
+        executor_wsteth_before_wei=0,
+        inventory_call_style="raw_fallback",
+    )
+    assert sel_atomic.admitted is True
+    assert sel_atomic.executor_mode == "atomic_wsteth_two_hop"
+    assert verify_selection_seal(sel_atomic.to_dict()) is True
