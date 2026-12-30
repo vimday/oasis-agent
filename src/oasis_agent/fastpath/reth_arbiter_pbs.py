@@ -41,14 +41,26 @@ from oasis_agent.fastpath.opportunity_lifecycle import (
 )
 from oasis_agent.fastpath.pbs_bundle import (
     ALLOWED_EXECUTOR_MODES,
+    ALLOWED_SIMULATION_METHODS,
     DEFAULT_PBS_BUILDER_CATALOG,
+    FORBIDDEN_SUBMISSION_METHODS,
+    AtomicEkuboBurnPackedIntent,
+    AtomicWstethTwoHopBurnPackedIntent,
     BundleValidationVerdict,
+    InventoryBurnPackedIntent,
     PbsBuilderEndpoint,
     PbsBundleEnvelope,
     PbsBundlePolicy,
     PbsExecutorMode,
+    PbsSimulationProtocol,
+    build_atomic_ekubo_packed_bundle_envelope,
+    build_atomic_wsteth_two_hop_packed_bundle_envelope,
     build_eth_call_bundle_payload,
+    build_inventory_packed_bundle_envelope,
     build_mev_sim_bundle_payload,
+    pack_atomic_ekubo_burn_words,
+    pack_atomic_wsteth_two_hop_words,
+    pack_inventory_burn_words,
     summarize_simulation_payload_redacted,
     validate_pbs_bundle_envelope,
 )
@@ -65,6 +77,28 @@ from oasis_agent.fastpath.reth_burn_arbiter import (
 from oasis_agent.models.common import canonical_json, sha256_hex
 
 type EnvelopeBuilder = Callable[[dict[str, Any], str], PbsBundleEnvelope]
+type PackedBurnIntent = (
+    InventoryBurnPackedIntent | AtomicEkuboBurnPackedIntent | AtomicWstethTwoHopBurnPackedIntent
+)
+type PackedIntentProvider = (
+    PackedBurnIntent | Callable[[dict[str, Any], PbsExecutorMode], PackedBurnIntent]
+)
+type PackedRawTxsProvider = (
+    tuple[str, ...] | Callable[[dict[str, Any], PbsExecutorMode, PackedBurnIntent], tuple[str, ...]]
+)
+
+PACKED_SUPPORTED_EXECUTOR_MODES: Final[frozenset[PbsExecutorMode]] = frozenset(
+    {
+        "inventory",
+        "atomic_ekubo",
+        "atomic_wsteth_two_hop",
+    }
+)
+_PACKED_DEFAULT_GAS_LIMIT_BY_MODE: Final[dict[PbsExecutorMode, int]] = {
+    "inventory": 300_000,
+    "atomic_ekubo": 500_000,
+    "atomic_wsteth_two_hop": 1_000_000,
+}
 
 SELECTION_SCHEMA: Final[str] = "oasis.reth-arbiter-pbs-selection.v1"
 COMPETING_BLOCK_SCHEMA: Final[str] = "oasis.reth-arbiter-pbs-competing-block.v1"
@@ -145,6 +179,21 @@ _RATIONAL_KEYS: Final[frozenset[str]] = frozenset({"numerator", "denominator"})
 
 class DualEngineArbitrationMismatchError(ValueError):
     """Raised fail-closed when Python and compiled Rust rETH arbiter decisions diverge."""
+
+
+class InsufficientBurnCollateralError(ValueError):
+    """Raised fail-closed when available rETH burn collateral cannot cover `eth_redeemed_wei`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        required_eth_wei: int | None = None,
+        available_collateral_eth_wei: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.required_eth_wei = required_eth_wei
+        self.available_collateral_eth_wei = available_collateral_eth_wei
 
 
 @runtime_checkable
@@ -1647,6 +1696,357 @@ def _seal_selection(
     )
 
 
+def _enforce_burn_collateral_capacity(
+    decision: RethBurnArbitrationDecision,
+    available_collateral_eth_wei: int | None,
+) -> int | None:
+    """Fail closed before envelope creation or ledger locking if collateral cannot cover burn."""
+    if available_collateral_eth_wei is None:
+        return None
+    available = _require_strict_int(
+        available_collateral_eth_wei,
+        "available_collateral_eth_wei",
+        low=0,
+    )
+    required = _require_strict_int(
+        decision.eth_redeemed_wei,
+        "decision.eth_redeemed_wei",
+        low=1,
+    )
+    if required > available:
+        shortfall = required - available
+        raise InsufficientBurnCollateralError(
+            f"insufficient rETH burn collateral: required eth_redeemed_wei ({required}) "
+            f"exceeds available_collateral_eth_wei ({available}) by {shortfall} wei",
+            required_eth_wei=required,
+            available_collateral_eth_wei=available,
+        )
+    return available
+
+
+def _validate_packed_simulation_method(
+    simulation_method: PbsSimulationProtocol | None,
+) -> None:
+    if simulation_method is None:
+        return
+    if type(simulation_method) is not str:
+        raise TypeError(f"simulation_method must be a str, got {type(simulation_method).__name__}")
+    if simulation_method in FORBIDDEN_SUBMISSION_METHODS:
+        raise ValueError(
+            f"simulation_method {simulation_method!r} is forbidden (zero submission authority)"
+        )
+    if simulation_method not in ALLOWED_SIMULATION_METHODS:
+        raise ValueError(
+            f"simulation_method must be one of {sorted(ALLOWED_SIMULATION_METHODS)}, "
+            f"got {simulation_method!r}"
+        )
+
+
+def _validate_packed_non_authority_flags(
+    *,
+    shadow_only: bool,
+    execution_eligible: bool,
+    release_permitted: bool,
+    counts_toward_direct_5bps_gate: bool,
+) -> None:
+    if _require_strict_bool(shadow_only, "shadow_only") is not True:
+        raise ValueError("shadow_only must be True (bundle submission is forbidden)")
+    if _require_strict_bool(execution_eligible, "execution_eligible") is not False:
+        raise ValueError("execution_eligible must be False")
+    if _require_strict_bool(release_permitted, "release_permitted") is not False:
+        raise ValueError("release_permitted must be False")
+    if (
+        _require_strict_bool(counts_toward_direct_5bps_gate, "counts_toward_direct_5bps_gate")
+        is not False
+    ):
+        raise ValueError("counts_toward_direct_5bps_gate must be False")
+
+
+def build_packed_bundle_envelope_for_decision(
+    decision: RethBurnArbitrationDecision,
+    intent: PackedBurnIntent,
+    *,
+    raw_txs: tuple[str, ...],
+    min_timestamp: int,
+    max_timestamp: int,
+    max_fee_per_gas_wei: int,
+    max_priority_fee_per_gas_wei: int = 0,
+    expected_gross_wei: int | None = None,
+    gas_limit: int | None = None,
+    builder_targets: tuple[str, ...] | None = None,
+    chain_id: int = _ETHEREUM_MAINNET_CHAIN_ID,
+    policy: PbsBundlePolicy | None = None,
+    simulation_method: PbsSimulationProtocol | None = None,
+    available_collateral_eth_wei: int | None = None,
+    shadow_only: bool = True,
+    execution_eligible: bool = False,
+    release_permitted: bool = False,
+    counts_toward_direct_5bps_gate: bool = False,
+) -> PbsBundleEnvelope:
+    """Dispatch a sealed arbiter decision to its canonical 3-executor packed shadow PBS envelope.
+
+    Supports the 3 production packed executor families:
+    - ``light_inventory`` (``inventory``) -> 68B/100B ``build_inventory_packed_bundle_envelope``
+    - ``direct_single`` Ekubo (``atomic_ekubo``) -> 100B
+      ``build_atomic_ekubo_packed_bundle_envelope``
+    - ``wsteth_two_hop`` (``atomic_wsteth_two_hop``) -> 164B
+      ``build_atomic_wsteth_two_hop_packed_bundle_envelope``
+
+    Fails closed on tampered decision seals, insufficient burn collateral
+    (``InsufficientBurnCollateralError``), unsupported route family/venue, mismatched intent class
+    or amounts, bribe exceeding ``selected.policy_max_bribe_wei`` or ``policy.max_bribe_wei``,
+    forbidden submission methods, or non-authority flag violations.
+    """
+    if not isinstance(decision, RethBurnArbitrationDecision):
+        raise TypeError(
+            f"decision must be a RethBurnArbitrationDecision, got {type(decision).__name__}"
+        )
+    if not isinstance(
+        intent,
+        InventoryBurnPackedIntent
+        | AtomicEkuboBurnPackedIntent
+        | AtomicWstethTwoHopBurnPackedIntent,
+    ):
+        raise TypeError(
+            "intent must be an InventoryBurnPackedIntent, AtomicEkuboBurnPackedIntent, "
+            f"or AtomicWstethTwoHopBurnPackedIntent, got {type(intent).__name__}"
+        )
+    _validate_packed_non_authority_flags(
+        shadow_only=shadow_only,
+        execution_eligible=execution_eligible,
+        release_permitted=release_permitted,
+        counts_toward_direct_5bps_gate=counts_toward_direct_5bps_gate,
+    )
+    _validate_packed_simulation_method(simulation_method)
+    if policy is not None:
+        _revalidate_policy(policy)
+
+    min_ts = _require_strict_int(min_timestamp, "min_timestamp", low=0)
+    max_ts = _require_strict_int(max_timestamp, "max_timestamp", low=0)
+    max_fee = _require_strict_int(max_fee_per_gas_wei, "max_fee_per_gas_wei", low=0)
+    max_prio = _require_strict_int(
+        max_priority_fee_per_gas_wei,
+        "max_priority_fee_per_gas_wei",
+        low=0,
+    )
+    resolved_chain_id = _require_strict_int(chain_id, "chain_id", low=1)
+    if available_collateral_eth_wei is not None:
+        _require_strict_int(available_collateral_eth_wei, "available_collateral_eth_wei", low=0)
+    if expected_gross_wei is not None:
+        _require_strict_int(expected_gross_wei, "expected_gross_wei", low=1)
+    if gas_limit is not None:
+        _require_strict_int(gas_limit, "gas_limit", low=1)
+
+    decision_dict = decision.to_dict()
+    _assert_no_floats(decision_dict, "decision")
+    if not verify_decision_seal(decision_dict):
+        raise ValueError("decision seal verification failed: tampered or invalid decision_sha256")
+
+    _enforce_burn_collateral_capacity(decision, available_collateral_eth_wei)
+
+    if not decision.has_eligible_route or decision.selected is None:
+        raise ValueError("cannot build packed PBS envelope: decision has no eligible route")
+
+    winner = decision.selected
+    route_family = winner.candidate.route_family
+    executor_mode = map_route_to_pbs_executor_mode(route_family, winner.candidate.venue)
+    if executor_mode not in PACKED_SUPPORTED_EXECUTOR_MODES:
+        raise ValueError(
+            "unsupported route family / executor mode for packed PBS dispatch: "
+            f"route_family={route_family!r}, venue={winner.candidate.venue!r}, "
+            f"executor_mode={executor_mode!r}"
+        )
+
+    gross_upper_bound = (
+        decision.eth_redeemed_wei if executor_mode == "inventory" else winner.gross_spread_wei
+    )
+    resolved_gross_wei = (
+        winner.gross_spread_wei if expected_gross_wei is None else expected_gross_wei
+    )
+    if resolved_gross_wei > gross_upper_bound:
+        raise ValueError(
+            f"expected_gross_wei ({resolved_gross_wei}) exceeds decision bound "
+            f"({gross_upper_bound}) for executor_mode={executor_mode!r}"
+        )
+
+    resolved_gas_limit = (
+        max(_PACKED_DEFAULT_GAS_LIMIT_BY_MODE[executor_mode], winner.candidate.gas_used)
+        if gas_limit is None
+        else gas_limit
+    )
+    state_block = decision.block_number
+    target_block = decision.block_number + 1
+
+    if executor_mode == "inventory":
+        if not isinstance(intent, InventoryBurnPackedIntent):
+            raise ValueError(
+                "mismatched packed intent for winning route 'light_inventory' ('inventory'): "
+                f"expected InventoryBurnPackedIntent, got {type(intent).__name__}"
+            )
+        # Revalidate intent via canonical word packer before numeric comparisons.
+        pack_inventory_burn_words(intent)
+        if intent.reth_burn_amount_wei != decision.reth_burn_wei:
+            raise ValueError(
+                f"intent.reth_burn_amount_wei ({intent.reth_burn_amount_wei}) does not match "
+                f"decision.reth_burn_wei ({decision.reth_burn_wei})"
+            )
+        if intent.reth_burn_amount_wei > decision.inventory_reth_wei:
+            raise ValueError(
+                f"intent.reth_burn_amount_wei ({intent.reth_burn_amount_wei}) exceeds "
+                f"decision.inventory_reth_wei ({decision.inventory_reth_wei})"
+            )
+        if intent.min_eth_out_wei > decision.eth_redeemed_wei:
+            raise ValueError(
+                f"intent.min_eth_out_wei ({intent.min_eth_out_wei}) exceeds "
+                f"decision.eth_redeemed_wei ({decision.eth_redeemed_wei})"
+            )
+        if intent.bribe_wei > winner.policy_max_bribe_wei:
+            raise ValueError(
+                f"intent.bribe_wei ({intent.bribe_wei}) exceeds "
+                f"selected policy_max_bribe_wei ({winner.policy_max_bribe_wei})"
+            )
+        if intent.min_net_eth_after_bribe_wei + intent.bribe_wei > decision.eth_redeemed_wei:
+            raise ValueError(
+                "intent.min_net_eth_after_bribe_wei + intent.bribe_wei "
+                f"({intent.min_net_eth_after_bribe_wei + intent.bribe_wei}) exceeds "
+                f"decision.eth_redeemed_wei ({decision.eth_redeemed_wei})"
+            )
+        if intent.deadline < min_ts:
+            raise ValueError(
+                f"intent.deadline ({intent.deadline}) precedes min_timestamp ({min_ts})"
+            )
+        return build_inventory_packed_bundle_envelope(
+            intent,
+            raw_txs=raw_txs,
+            target_block=target_block,
+            state_block_number=state_block,
+            min_timestamp=min_ts,
+            max_timestamp=max_ts,
+            expected_gross_wei=resolved_gross_wei,
+            max_fee_per_gas_wei=max_fee,
+            max_priority_fee_per_gas_wei=max_prio,
+            gas_limit=resolved_gas_limit,
+            builder_targets=builder_targets,
+            chain_id=resolved_chain_id,
+            policy=policy,
+            simulation_method=simulation_method,
+            shadow_only=True,
+            execution_eligible=False,
+            release_permitted=False,
+            counts_toward_direct_5bps_gate=False,
+        )
+
+    if executor_mode == "atomic_ekubo":
+        if not isinstance(intent, AtomicEkuboBurnPackedIntent):
+            raise ValueError(
+                "mismatched packed intent for winning route 'direct_single' ('atomic_ekubo'): "
+                f"expected AtomicEkuboBurnPackedIntent, got {type(intent).__name__}"
+            )
+        pack_atomic_ekubo_burn_words(intent)
+        if intent.abs_swap_amount_wei != decision.reth_burn_wei:
+            raise ValueError(
+                f"intent.abs_swap_amount_wei ({intent.abs_swap_amount_wei}) does not match "
+                f"decision.reth_burn_wei ({decision.reth_burn_wei})"
+            )
+        if intent.min_reth_out_wei > decision.reth_burn_wei:
+            raise ValueError(
+                f"intent.min_reth_out_wei ({intent.min_reth_out_wei}) exceeds "
+                f"decision.reth_burn_wei ({decision.reth_burn_wei})"
+            )
+        if intent.bribe_wei > winner.policy_max_bribe_wei:
+            raise ValueError(
+                f"intent.bribe_wei ({intent.bribe_wei}) exceeds "
+                f"selected policy_max_bribe_wei ({winner.policy_max_bribe_wei})"
+            )
+        if intent.min_net_eth_after_bribe_wei + intent.bribe_wei > winner.gross_spread_wei:
+            raise ValueError(
+                "intent.min_net_eth_after_bribe_wei + intent.bribe_wei "
+                f"({intent.min_net_eth_after_bribe_wei + intent.bribe_wei}) exceeds "
+                f"selected gross_spread_wei ({winner.gross_spread_wei})"
+            )
+        if intent.deadline < min_ts:
+            raise ValueError(
+                f"intent.deadline ({intent.deadline}) precedes min_timestamp ({min_ts})"
+            )
+        return build_atomic_ekubo_packed_bundle_envelope(
+            intent,
+            raw_txs=raw_txs,
+            target_block=target_block,
+            state_block_number=state_block,
+            min_timestamp=min_ts,
+            max_timestamp=max_ts,
+            expected_gross_wei=resolved_gross_wei,
+            max_fee_per_gas_wei=max_fee,
+            max_priority_fee_per_gas_wei=max_prio,
+            gas_limit=resolved_gas_limit,
+            builder_targets=builder_targets,
+            chain_id=resolved_chain_id,
+            policy=policy,
+            simulation_method=simulation_method,
+            shadow_only=True,
+            execution_eligible=False,
+            release_permitted=False,
+            counts_toward_direct_5bps_gate=False,
+        )
+
+    # executor_mode == "atomic_wsteth_two_hop"
+    if not isinstance(intent, AtomicWstethTwoHopBurnPackedIntent):
+        raise ValueError(
+            "mismatched packed intent for winning route 'wsteth_two_hop' "
+            "('atomic_wsteth_two_hop'): expected AtomicWstethTwoHopBurnPackedIntent, "
+            f"got {type(intent).__name__}"
+        )
+    pack_atomic_wsteth_two_hop_words(intent)
+    if intent.reth_out_wei != decision.reth_burn_wei:
+        raise ValueError(
+            f"intent.reth_out_wei ({intent.reth_out_wei}) does not match "
+            f"decision.reth_burn_wei ({decision.reth_burn_wei})"
+        )
+    if intent.min_reth_out_wei > decision.reth_burn_wei:
+        raise ValueError(
+            f"intent.min_reth_out_wei ({intent.min_reth_out_wei}) exceeds "
+            f"decision.reth_burn_wei ({decision.reth_burn_wei})"
+        )
+    if intent.max_eth_owed_wei < winner.candidate.eth_in_wei:
+        raise ValueError(
+            f"intent.max_eth_owed_wei ({intent.max_eth_owed_wei}) is below "
+            f"selected candidate eth_in_wei ({winner.candidate.eth_in_wei})"
+        )
+    if intent.bribe_wei > winner.policy_max_bribe_wei:
+        raise ValueError(
+            f"intent.bribe_wei ({intent.bribe_wei}) exceeds "
+            f"selected policy_max_bribe_wei ({winner.policy_max_bribe_wei})"
+        )
+    if intent.min_net_eth_after_bribe_wei + intent.bribe_wei > winner.gross_spread_wei:
+        raise ValueError(
+            "intent.min_net_eth_after_bribe_wei + intent.bribe_wei "
+            f"({intent.min_net_eth_after_bribe_wei + intent.bribe_wei}) exceeds "
+            f"selected gross_spread_wei ({winner.gross_spread_wei})"
+        )
+    if intent.deadline < min_ts:
+        raise ValueError(f"intent.deadline ({intent.deadline}) precedes min_timestamp ({min_ts})")
+    return build_atomic_wsteth_two_hop_packed_bundle_envelope(
+        intent,
+        raw_txs=raw_txs,
+        target_block=target_block,
+        state_block_number=state_block,
+        min_timestamp=min_ts,
+        max_timestamp=max_ts,
+        expected_gross_wei=resolved_gross_wei,
+        max_fee_per_gas_wei=max_fee,
+        max_priority_fee_per_gas_wei=max_prio,
+        gas_limit=resolved_gas_limit,
+        builder_targets=builder_targets,
+        chain_id=resolved_chain_id,
+        policy=policy,
+        simulation_method=simulation_method,
+        shadow_only=True,
+        execution_eligible=False,
+        release_permitted=False,
+        counts_toward_direct_5bps_gate=False,
+    )
+
+
 def select_and_lock_pbs_route(
     decision: RethBurnArbitrationDecision,
     ledger: AntiSelfBidLedger,
@@ -1663,6 +2063,7 @@ def select_and_lock_pbs_route(
     rust_consensus_check: Mapping[str, Any] | None = None,
     rust_joint_verdict_bridge: RustJointVerdictBridge | None = None,
     rust_joint_block_request: Mapping[str, Any] | None = None,
+    available_collateral_eth_wei: int | None = None,
 ) -> ArbiterPbsSelection:
     """Validate an arbiter decision, build & check its shadow PBS envelope, and lock the ledger.
 
@@ -1692,6 +2093,8 @@ def select_and_lock_pbs_route(
     base_fee = _require_strict_int(next_base_fee_wei, "next_base_fee_wei", low=0)
     now_ts = _require_strict_int(current_timestamp_s, "current_timestamp_s", low=1)
     req_base = _require_strict_int(request_id_base, "request_id_base", low=1)
+    if available_collateral_eth_wei is not None:
+        _require_strict_int(available_collateral_eth_wei, "available_collateral_eth_wei", low=0)
     if not isinstance(envelope_builder, PbsBundleEnvelope) and not callable(envelope_builder):
         raise TypeError(
             "envelope_builder must be a PbsBundleEnvelope or callable(decision_dict, executor_mode)"
@@ -1729,6 +2132,8 @@ def select_and_lock_pbs_route(
             joint_consensus,
             decision.decision_sha256,
         )
+
+    _enforce_burn_collateral_capacity(decision, available_collateral_eth_wei)
 
     if not decision.has_eligible_route or decision.selected is None:
         return _seal_selection(
@@ -1888,6 +2293,150 @@ def select_and_lock_pbs_route(
     )
 
 
+def select_and_lock_packed_pbs_route(
+    decision: RethBurnArbitrationDecision,
+    ledger: AntiSelfBidLedger,
+    policy: PbsBundlePolicy,
+    intent: PackedIntentProvider,
+    raw_txs: PackedRawTxsProvider,
+    next_base_fee_wei: int,
+    current_timestamp_s: int,
+    *,
+    max_fee_per_gas_wei: int | None = None,
+    max_priority_fee_per_gas_wei: int = 0,
+    min_timestamp: int | None = None,
+    max_timestamp: int | None = None,
+    expected_gross_wei: int | None = None,
+    gas_limit: int | None = None,
+    builder_targets: tuple[str, ...] | None = None,
+    builder_catalog: Sequence[PbsBuilderEndpoint] | None = DEFAULT_PBS_BUILDER_CATALOG,
+    chain_id: int = _ETHEREUM_MAINNET_CHAIN_ID,
+    simulation_method: PbsSimulationProtocol | None = None,
+    executor_eth_before_wei: int | None = None,
+    executor_reth_before_wei: int | None = None,
+    executor_wsteth_before_wei: int | None = None,
+    request_id_base: int = 1,
+    rust_consensus_check: Mapping[str, Any] | None = None,
+    rust_joint_verdict_bridge: RustJointVerdictBridge | None = None,
+    rust_joint_block_request: Mapping[str, Any] | None = None,
+    available_collateral_eth_wei: int | None = None,
+    shadow_only: bool = True,
+    execution_eligible: bool = False,
+    release_permitted: bool = False,
+    counts_toward_direct_5bps_gate: bool = False,
+) -> ArbiterPbsSelection:
+    """Atomic 3-executor packed shadow pipeline: Rust consensus -> collateral -> envelope -> lock.
+
+    Guarantees zero ``AntiSelfBidLedger`` lock pollution on:
+    - tampered decision seals or malformed inputs,
+    - Rust joint-verdict consensus divergence (``DualEngineArbitrationMismatchError``),
+    - insufficient Rocket Pool burn collateral (``InsufficientBurnCollateralError``, including
+      1-wei dust blocks),
+    - unsupported route family, mismatched packed intent/amounts, bribe cap breach, forbidden
+      submission method, or pre-simulation PBS envelope policy rejection.
+    """
+    _revalidate_policy(policy)
+    _validate_packed_non_authority_flags(
+        shadow_only=shadow_only,
+        execution_eligible=execution_eligible,
+        release_permitted=release_permitted,
+        counts_toward_direct_5bps_gate=counts_toward_direct_5bps_gate,
+    )
+    _validate_packed_simulation_method(simulation_method)
+
+    if not isinstance(
+        intent,
+        InventoryBurnPackedIntent
+        | AtomicEkuboBurnPackedIntent
+        | AtomicWstethTwoHopBurnPackedIntent,
+    ) and not callable(intent):
+        raise TypeError(
+            "intent must be a packed burn intent or callable(decision_dict, executor_mode)"
+        )
+    if type(raw_txs) is not tuple and not callable(raw_txs):
+        raise TypeError(
+            "raw_txs must be a tuple[str, ...] or callable(decision_dict, executor_mode, intent)"
+        )
+
+    base_fee = _require_strict_int(next_base_fee_wei, "next_base_fee_wei", low=0)
+    now_ts = _require_strict_int(current_timestamp_s, "current_timestamp_s", low=1)
+    resolved_min_ts = (
+        now_ts
+        if min_timestamp is None
+        else _require_strict_int(min_timestamp, "min_timestamp", low=0)
+    )
+    resolved_max_ts = (
+        resolved_min_ts + policy.max_slot_window_s
+        if max_timestamp is None
+        else _require_strict_int(max_timestamp, "max_timestamp", low=0)
+    )
+    resolved_max_fee = (
+        (base_fee * policy.max_base_fee_multiplier_bps) // BPS_DENOM
+        if max_fee_per_gas_wei is None
+        else _require_strict_int(max_fee_per_gas_wei, "max_fee_per_gas_wei", low=0)
+    )
+    resolved_max_prio = _require_strict_int(
+        max_priority_fee_per_gas_wei,
+        "max_priority_fee_per_gas_wei",
+        low=0,
+    )
+    resolved_chain_id = _require_strict_int(chain_id, "chain_id", low=1)
+    if expected_gross_wei is not None:
+        _require_strict_int(expected_gross_wei, "expected_gross_wei", low=1)
+    if gas_limit is not None:
+        _require_strict_int(gas_limit, "gas_limit", low=1)
+
+    def _packed_envelope_builder(
+        decision_dict: dict[str, Any],
+        executor_mode_str: str,
+    ) -> PbsBundleEnvelope:
+        mode = cast(PbsExecutorMode, executor_mode_str)
+        resolved_intent: PackedBurnIntent = (
+            intent(decision_dict, mode) if callable(intent) else intent
+        )
+        resolved_raw_txs: tuple[str, ...] = (
+            raw_txs(decision_dict, mode, resolved_intent) if callable(raw_txs) else raw_txs
+        )
+        return build_packed_bundle_envelope_for_decision(
+            decision,
+            resolved_intent,
+            raw_txs=resolved_raw_txs,
+            min_timestamp=resolved_min_ts,
+            max_timestamp=resolved_max_ts,
+            max_fee_per_gas_wei=resolved_max_fee,
+            max_priority_fee_per_gas_wei=resolved_max_prio,
+            expected_gross_wei=expected_gross_wei,
+            gas_limit=gas_limit,
+            builder_targets=builder_targets,
+            chain_id=resolved_chain_id,
+            policy=policy,
+            simulation_method=simulation_method,
+            available_collateral_eth_wei=available_collateral_eth_wei,
+            shadow_only=True,
+            execution_eligible=False,
+            release_permitted=False,
+            counts_toward_direct_5bps_gate=False,
+        )
+
+    return select_and_lock_pbs_route(
+        decision,
+        ledger,
+        policy,
+        _packed_envelope_builder,
+        base_fee,
+        now_ts,
+        builder_catalog=builder_catalog,
+        executor_eth_before_wei=executor_eth_before_wei,
+        executor_reth_before_wei=executor_reth_before_wei,
+        executor_wsteth_before_wei=executor_wsteth_before_wei,
+        request_id_base=request_id_base,
+        rust_consensus_check=rust_consensus_check,
+        rust_joint_verdict_bridge=rust_joint_verdict_bridge,
+        rust_joint_block_request=rust_joint_block_request,
+        available_collateral_eth_wei=available_collateral_eth_wei,
+    )
+
+
 def verify_competing_route_blocked(
     competing_decision: RethBurnArbitrationDecision,
     ledger: AntiSelfBidLedger,
@@ -2004,6 +2553,7 @@ __all__ = [
     "DEFAULT_SLOW_INCLUSION_LAG_BLOCKS",
     "LIFECYCLE_REPORT_SCHEMA",
     "MAX_LIFECYCLE_MODEL_BYTES",
+    "PACKED_SUPPORTED_EXECUTOR_MODES",
     "RUST_ARBITER_ENGINE_SCHEMA",
     "RUST_JOINT_VERDICT_ENGINE_SCHEMA",
     "SELECTION_SCHEMA",
@@ -2012,13 +2562,19 @@ __all__ = [
     "CompetingRouteBlockCheck",
     "DualEngineArbitrationMismatchError",
     "EnvelopeBuilder",
+    "InsufficientBurnCollateralError",
+    "PackedBurnIntent",
+    "PackedIntentProvider",
+    "PackedRawTxsProvider",
     "RustArbiterBridge",
     "RustJointVerdictBridge",
     "apply_lifecycle_model_to_candidates",
+    "build_packed_bundle_envelope_for_decision",
     "lifecycle_pool_key_for_candidate",
     "load_and_verify_lifecycle_model_json",
     "map_route_to_pbs_executor_mode",
     "resolve_verified_lifecycle_model",
+    "select_and_lock_packed_pbs_route",
     "select_and_lock_pbs_route",
     "verify_competing_route_blocked",
     "verify_decision_with_rust_arbiter",

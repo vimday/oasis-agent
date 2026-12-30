@@ -19,7 +19,23 @@ from web3.types import RPCEndpoint
 from oasis_agent.fastpath.pbs_bundle import (
     ALLOWED_EXECUTOR_MODES,
     ALLOWED_SIMULATION_METHODS,
+    ATOMIC_EKUBO_PACKED_CALLDATA_BYTES,
+    ATOMIC_EKUBO_PACKED_MAX_SKIP_AHEAD,
+    ATOMIC_EKUBO_PACKED_MAX_UINT64,
+    ATOMIC_EKUBO_PACKED_MAX_UINT96,
+    ATOMIC_EKUBO_PACKED_SELECTOR,
+    ATOMIC_EKUBO_PACKED_SIGNATURE,
     ATOMIC_EXECUTOR_MODES,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_SKIP_AHEAD,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT64,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT96,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_SIGNATURE,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MAX_LP_FEE,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MAX_SQRT_PRICE_X96,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MAX_TICK_SPACING,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MIN_SQRT_PRICE_X96,
     DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS,
     DEFAULT_MAX_BRIBE_WEI,
     DEFAULT_PBS_BUILDER_CATALOG,
@@ -44,6 +60,8 @@ from oasis_agent.fastpath.pbs_bundle import (
     WSTETH_TWO_HOP_FUNCTION_SIGNATURE,
     WSTETH_TWO_HOP_MAX_INT128,
     WSTETH_TWO_HOP_TUPLE_ABI_TYPE,
+    AtomicEkuboBurnPackedIntent,
+    AtomicWstethTwoHopBurnPackedIntent,
     BuilderProbeResult,
     BundleSimulationResult,
     InventoryBurnPackedIntent,
@@ -51,12 +69,18 @@ from oasis_agent.fastpath.pbs_bundle import (
     PbsBundleEnvelope,
     PbsBundlePolicy,
     WstethTwoHopBurnIntent,
+    build_atomic_ekubo_packed_bundle_envelope,
+    build_atomic_wsteth_two_hop_packed_bundle_envelope,
     build_eth_call_bundle_payload,
     build_inventory_packed_bundle_envelope,
     build_mev_sim_bundle_payload,
     build_wsteth_two_hop_bundle_envelope,
+    encode_atomic_ekubo_burn_packed_calldata,
+    encode_atomic_wsteth_two_hop_packed_calldata,
     encode_inventory_burn_packed_calldata,
     encode_wsteth_two_hop_burn_calldata,
+    pack_atomic_ekubo_burn_words,
+    pack_atomic_wsteth_two_hop_words,
     pack_inventory_burn_words,
     parse_bundle_simulation_result,
     parse_strict_json,
@@ -115,6 +139,12 @@ from scripts.run_pbs_bundle_fork_drill import (
     run_pbs_bundle_fork_drill,
     validate_drill_params,
     validate_fork_url,
+)
+from scripts.run_reth_dynamic_pbs_drill import (
+    encode_atomic_ekubo_packed_calldata as drill_encode_atomic_ekubo_packed,
+)
+from scripts.run_reth_dynamic_pbs_drill import (
+    encode_atomic_wsteth_two_hop_packed_calldata as drill_encode_twohop_packed,
 )
 from scripts.run_reth_dynamic_pbs_drill import (
     encode_inventory_burn_packed_calldata as drill_encode_packed,
@@ -6020,6 +6050,770 @@ def test_inventory_burn_packed_bundle_envelope_redaction_policy_and_forbidden_me
         build_inventory_packed_bundle_envelope(
             intent_ok,
             raw_txs=(_SYNTHETIC_TX_1,),
+            target_block=26_735_503,
+            state_block_number=26_735_502,
+            min_timestamp=1_760_000_000,
+            max_timestamp=1_760_000_024,
+            expected_gross_wei=1.5,  # type: ignore[arg-type]
+            max_fee_per_gas_wei=max_fee,
+        )
+
+
+_DIRECT_EKUBO_POOL_CONFIG_SAMPLE = (
+    "0x00000000000000000000000000000000000000000020c49ba5e353f7800003e8"
+)
+_SAMPLE_EKUBO_SQRT_RATIO_LIMIT = int("0x00000000400065a8177fae27", 16)
+
+
+def _sample_atomic_ekubo_packed_intent(**overrides: Any) -> AtomicEkuboBurnPackedIntent:
+    kwargs: dict[str, Any] = {
+        "pool_config": _DIRECT_EKUBO_POOL_CONFIG_SAMPLE,
+        "abs_swap_amount_wei": 100_000_000_000_000_000,  # 0.1 rETH
+        "sqrt_ratio_limit": _SAMPLE_EKUBO_SQRT_RATIO_LIMIT,
+        "bribe_wei": 100_000_000_000_000,  # 0.0001 ETH
+        "min_reth_out_wei": 100_000_000_000_000_000,
+        "deadline": 1_760_000_024,
+        "min_net_eth_after_bribe_wei": 1,
+        "skip_ahead": 0,
+    }
+    kwargs.update(overrides)
+    return AtomicEkuboBurnPackedIntent(**kwargs)
+
+
+def _sample_atomic_wsteth_two_hop_packed_intent(
+    **overrides: Any,
+) -> AtomicWstethTwoHopBurnPackedIntent:
+    kwargs: dict[str, Any] = {
+        "ekubo_pool_config": DEFAULT_WSTETH_TWO_HOP_EKUBO_POOL_CONFIG,
+        "univ4_fee": DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+        "univ4_tick_spacing": DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+        "reth_out_wei": 100_000_000_000_000_000,
+        "ekubo_sqrt_ratio_limit": _SAMPLE_EKUBO_SQRT_RATIO_LIMIT,
+        "bribe_wei": 100_000_000_000_000,
+        "max_eth_owed_wei": 117_000_000_000_000_000,
+        "min_reth_out_wei": 100_000_000_000_000_000,
+        "deadline": 1_760_000_024,
+        "univ4_sqrt_price_limit_x96": ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MIN_SQRT_PRICE_X96 + 1,
+        "min_net_eth_after_bribe_wei": 1,
+        "ekubo_skip_ahead": 0,
+        "intermediate_token": WSTETH_ADDRESS,
+        "reth_address": ROCKET_TOKEN_RETH_ADDRESS,
+    }
+    kwargs.update(overrides)
+    return AtomicWstethTwoHopBurnPackedIntent(**kwargs)
+
+
+def test_atomic_ekubo_burn_packed_constants_intent_bounds_and_calldata_abi_parity() -> None:
+    """100B packed Ekubo primitives match OasisAtomicRethBurnExecutor.sol bit-for-bit."""
+    assert ATOMIC_EKUBO_PACKED_SIGNATURE == "executeAtomicBurnEkuboPacked(bytes32,uint256,uint256)"
+    assert bytes.fromhex("f5b95b7c") == ATOMIC_EKUBO_PACKED_SELECTOR
+    assert keccak(ATOMIC_EKUBO_PACKED_SIGNATURE.encode("ascii"))[:4] == ATOMIC_EKUBO_PACKED_SELECTOR
+    assert ATOMIC_EKUBO_PACKED_CALLDATA_BYTES == 100
+    assert ATOMIC_EKUBO_PACKED_MAX_UINT64 == (1 << 64) - 1
+    assert ATOMIC_EKUBO_PACKED_MAX_UINT96 == (1 << 96) - 1
+    assert ATOMIC_EKUBO_PACKED_MAX_SKIP_AHEAD == 0x7FFF_FFFF
+
+    # Realistic, min-boundary, and max-boundary bit-packing & 100B ABI roundtrip.
+    realistic = _sample_atomic_ekubo_packed_intent()
+    assert realistic.minipools == ()
+    assert realistic.shadow_only is True
+    assert realistic.execution_eligible is False
+    assert realistic.release_permitted is False
+    assert realistic.counts_toward_direct_5bps_gate is False
+
+    min_intent = _sample_atomic_ekubo_packed_intent(
+        abs_swap_amount_wei=1,
+        sqrt_ratio_limit=1,
+        bribe_wei=0,
+        min_reth_out_wei=1,
+        deadline=0,
+        min_net_eth_after_bribe_wei=0,
+        skip_ahead=0,
+    )
+    max_intent = _sample_atomic_ekubo_packed_intent(
+        abs_swap_amount_wei=ATOMIC_EKUBO_PACKED_MAX_UINT96,
+        sqrt_ratio_limit=ATOMIC_EKUBO_PACKED_MAX_UINT96,
+        bribe_wei=ATOMIC_EKUBO_PACKED_MAX_UINT64,
+        min_reth_out_wei=ATOMIC_EKUBO_PACKED_MAX_UINT96,
+        deadline=ATOMIC_EKUBO_PACKED_MAX_UINT64,
+        min_net_eth_after_bribe_wei=ATOMIC_EKUBO_PACKED_MAX_UINT64,
+        skip_ahead=ATOMIC_EKUBO_PACKED_MAX_SKIP_AHEAD,
+    )
+
+    env_out = os.environ.get("CONTRACTS_OUT", "").strip()
+    artifacts_dir = Path(env_out) if env_out else Path("contracts/out")
+    atomic_artifact = (
+        artifacts_dir / "OasisAtomicRethBurnExecutor.sol/OasisAtomicRethBurnExecutor.json"
+    )
+    compiled_contract = None
+    if atomic_artifact.is_file():
+        artifact_json = json.loads(atomic_artifact.read_text(encoding="utf-8"))
+        assert (
+            artifact_json["methodIdentifiers"][ATOMIC_EKUBO_PACKED_SIGNATURE]
+            == ATOMIC_EKUBO_PACKED_SELECTOR.hex()
+        )
+        w3 = Web3(Web3.HTTPProvider("http://127.0.0.1:9"))
+        compiled_contract = w3.eth.contract(
+            address=Web3.to_checksum_address("0x" + "44" * 20),
+            abi=artifact_json["abi"],
+        )
+
+    for intent in (realistic, min_intent, max_intent):
+        word0, word1 = pack_atomic_ekubo_burn_words(intent)
+        assert type(word0) is int and type(word1) is int
+        assert (word0 & ATOMIC_EKUBO_PACKED_MAX_UINT96) == intent.abs_swap_amount_wei
+        assert ((word0 >> 96) & ATOMIC_EKUBO_PACKED_MAX_UINT96) == intent.sqrt_ratio_limit
+        assert (word0 >> 192) == intent.bribe_wei
+        assert (word1 & ATOMIC_EKUBO_PACKED_MAX_UINT96) == intent.min_reth_out_wei
+        assert ((word1 >> 96) & ATOMIC_EKUBO_PACKED_MAX_UINT64) == intent.deadline
+        assert (
+            (word1 >> 160) & ATOMIC_EKUBO_PACKED_MAX_UINT64
+        ) == intent.min_net_eth_after_bribe_wei
+        assert (word1 >> 224) == intent.skip_ahead
+        assert (word1 >> 255) == 0
+
+        calldata = encode_atomic_ekubo_burn_packed_calldata(intent)
+        assert type(calldata) is bytes
+        assert len(calldata) == 100
+        assert calldata[:4] == ATOMIC_EKUBO_PACKED_SELECTOR
+        pool_cfg_bytes = bytes.fromhex(intent.pool_config[2:])
+        assert calldata == ATOMIC_EKUBO_PACKED_SELECTOR + encode(
+            ["bytes32", "uint256", "uint256"],
+            [pool_cfg_bytes, word0, word1],
+        )
+
+        # Exact parity with drill encoder.
+        assert "0x" + calldata.hex() == drill_encode_atomic_ekubo_packed(
+            pool_config=intent.pool_config,
+            abs_swap_amount_wei=intent.abs_swap_amount_wei,
+            sqrt_ratio_limit=intent.sqrt_ratio_limit,
+            bribe_wei=intent.bribe_wei,
+            min_reth_out_wei=intent.min_reth_out_wei,
+            deadline=intent.deadline,
+            min_net_eth_after_bribe_wei=intent.min_net_eth_after_bribe_wei,
+            skip_ahead=intent.skip_ahead,
+        )
+
+        # Byte-for-byte parity against compiled OasisAtomicRethBurnExecutor.json ABI.
+        if compiled_contract is not None:
+            fn = compiled_contract.functions.executeAtomicBurnEkuboPacked(
+                pool_cfg_bytes, word0, word1
+            )
+            assert _encode_calldata(fn).lower() == "0x" + calldata.hex()
+
+    # Max word0 & word1 reserved bit check.
+    max_w0, max_w1 = pack_atomic_ekubo_burn_words(max_intent)
+    assert max_w0 == (1 << 256) - 1
+    assert max_w1 == (1 << 255) - 1
+    assert (max_w1 >> 255) == 0
+
+    # Fail-closed bounds, reserved bit, extension address, minipools, and authority checks.
+    bad_value_cases: list[tuple[str, dict[str, Any]]] = [
+        ("all-zero", {"pool_config": "0x" + "00" * 32}),
+        ("extension", {"pool_config": "0x01" + "00" * 31}),
+        ("pool_config", {"pool_config": "0x1234"}),
+        ("pool_config", {"pool_config": 123}),
+        ("abs_swap_amount_wei", {"abs_swap_amount_wei": 0}),
+        ("abs_swap_amount_wei", {"abs_swap_amount_wei": -1}),
+        ("abs_swap_amount_wei", {"abs_swap_amount_wei": 1 << 96}),
+        ("sqrt_ratio_limit", {"sqrt_ratio_limit": 0}),
+        ("sqrt_ratio_limit", {"sqrt_ratio_limit": 1 << 96}),
+        ("bribe_wei", {"bribe_wei": -1}),
+        ("bribe_wei", {"bribe_wei": 1 << 64}),
+        ("max_bribe_wei", {"bribe_wei": 100, "max_bribe_wei": 99}),
+        ("max_bribe_wei", {"max_bribe_wei": -1}),
+        ("max_bribe_wei", {"max_bribe_wei": 1 << 64}),
+        ("min_reth_out_wei", {"min_reth_out_wei": 0}),
+        ("min_reth_out_wei", {"min_reth_out_wei": 1 << 96}),
+        ("deadline", {"deadline": -1}),
+        ("deadline", {"deadline": 1 << 64}),
+        ("min_net_eth_after_bribe_wei", {"min_net_eth_after_bribe_wei": -1}),
+        ("min_net_eth_after_bribe_wei", {"min_net_eth_after_bribe_wei": 1 << 64}),
+        ("skip_ahead", {"skip_ahead": -1}),
+        ("skip_ahead", {"skip_ahead": 1 << 31}),
+        ("0 minipools", {"minipools": ("0x000000000000000000000000000000000000bEEF",)}),
+        ("shadow_only", {"shadow_only": False}),
+        ("execution_eligible", {"execution_eligible": True}),
+        ("release_permitted", {"release_permitted": True}),
+        ("counts_toward_direct_5bps_gate", {"counts_toward_direct_5bps_gate": True}),
+    ]
+    for pattern, override in bad_value_cases:
+        with pytest.raises(ValueError, match=pattern):
+            _sample_atomic_ekubo_packed_intent(**override)
+
+    # Strict int/bool/tuple rejection (no bools, floats, numeric strings, or lists).
+    for override in (
+        {"abs_swap_amount_wei": True},
+        {"abs_swap_amount_wei": 1.5},
+        {"sqrt_ratio_limit": False},
+        {"sqrt_ratio_limit": "100"},
+        {"bribe_wei": True},
+        {"bribe_wei": 0.5},
+        {"min_reth_out_wei": 2.0},
+        {"deadline": True},
+        {"min_net_eth_after_bribe_wei": 1.0},
+        {"skip_ahead": True},
+        {"skip_ahead": 0.0},
+        {"minipools": []},
+        {"minipools": "0x000000000000000000000000000000000000bEEF"},
+        {"shadow_only": 1},
+        {"execution_eligible": 0},
+        {"release_permitted": 0},
+        {"counts_toward_direct_5bps_gate": 0},
+    ):
+        with pytest.raises(TypeError):
+            _sample_atomic_ekubo_packed_intent(**override)
+
+    # Defense-in-depth against forged object.__new__(AtomicEkuboBurnPackedIntent).
+    for forged_field, forged_val, pattern in (
+        ("skip_ahead", 1 << 31, "skip_ahead"),
+        ("execution_eligible", True, "execution_eligible"),
+        ("counts_toward_direct_5bps_gate", True, "counts_toward_direct_5bps_gate"),
+        ("minipools", ("0x000000000000000000000000000000000000bEEF",), "0 minipools"),
+    ):
+        forged = object.__new__(AtomicEkuboBurnPackedIntent)
+        for field_name in (
+            "pool_config",
+            "abs_swap_amount_wei",
+            "sqrt_ratio_limit",
+            "bribe_wei",
+            "min_reth_out_wei",
+            "deadline",
+            "min_net_eth_after_bribe_wei",
+            "skip_ahead",
+            "minipools",
+            "max_bribe_wei",
+            "shadow_only",
+            "execution_eligible",
+            "release_permitted",
+            "counts_toward_direct_5bps_gate",
+        ):
+            object.__setattr__(forged, field_name, getattr(realistic, field_name))
+        object.__setattr__(forged, forged_field, forged_val)
+        with pytest.raises(ValueError, match=pattern):
+            pack_atomic_ekubo_burn_words(forged)
+        with pytest.raises(ValueError, match=pattern):
+            encode_atomic_ekubo_burn_packed_calldata(forged)
+        with pytest.raises(ValueError, match=pattern):
+            build_atomic_ekubo_packed_bundle_envelope(
+                forged,
+                raw_txs=(_SYNTHETIC_TX_1,),
+                target_block=26_735_503,
+                state_block_number=26_735_502,
+                min_timestamp=1_760_000_000,
+                max_timestamp=1_760_000_024,
+                expected_gross_wei=1_000_000_000_000_000,
+                max_fee_per_gas_wei=2_250_000_000,
+            )
+
+
+def test_atomic_ekubo_packed_bundle_envelope_redaction_policy_and_forbidden_methods() -> None:
+    """build_atomic_ekubo_packed_bundle_envelope enforces atomic_ekubo mode and non-submit."""
+    policy = PbsBundlePolicy()
+    next_base_fee = 2_000_000_000
+    max_fee = 2_250_000_000
+    gross_wei = 1_000_000_000_000_000
+    intent = _sample_atomic_ekubo_packed_intent()
+
+    for sim_method in ("eth_callBundle", "mev_simBundle"):
+        env = build_atomic_ekubo_packed_bundle_envelope(
+            intent,
+            raw_txs=(_SYNTHETIC_TX_1,),
+            target_block=26_735_503,
+            state_block_number=26_735_502,
+            min_timestamp=1_760_000_000,
+            max_timestamp=1_760_000_024,
+            expected_gross_wei=gross_wei,
+            max_fee_per_gas_wei=max_fee,
+            policy=policy,
+            simulation_method=sim_method,
+        )
+        assert env.executor_mode == "atomic_ekubo"
+        assert env.expected_bribe_wei == intent.bribe_wei
+        assert env.reverting_tx_hashes == ()
+        assert env.shadow_only is True
+        assert env.execution_eligible is False
+        assert env.release_permitted is False
+
+        pre = validate_pbs_bundle_envelope(
+            env,
+            next_base_fee,
+            policy,
+            executor_mode="atomic_ekubo",
+            executor_eth_before_wei=0,
+            executor_reth_before_wei=0,
+        )
+        assert pre.admitted is True
+        assert pre.rejection_reasons == ()
+
+        wrong_mode = validate_pbs_bundle_envelope(
+            env, next_base_fee, policy, executor_mode="inventory"
+        )
+        assert wrong_mode.admitted is False
+        assert "executor_mode_mismatch" in wrong_mode.rejection_reasons
+
+        nonzero_inv = validate_pbs_bundle_envelope(
+            env,
+            next_base_fee,
+            policy,
+            executor_mode="atomic_ekubo",
+            executor_eth_before_wei=1,
+            executor_reth_before_wei=0,
+        )
+        assert nonzero_inv.admitted is False
+        assert "non_zero_atomic_eth_inventory" in nonzero_inv.rejection_reasons
+
+        call_redacted = summarize_simulation_payload_redacted(
+            build_eth_call_bundle_payload(env, request_id=31)
+        )
+        sim_redacted = summarize_simulation_payload_redacted(
+            build_mev_sim_bundle_payload(env, request_id=32)
+        )
+        serialized = canonical_json({"call": call_redacted, "sim": sim_redacted}).decode("utf-8")
+        assert _SYNTHETIC_TX_1 not in serialized
+        assert _SYNTHETIC_TX_1[2:] not in serialized
+        _assert_no_floats(call_redacted)
+        _assert_no_floats(sim_redacted)
+
+    # All submission methods strictly forbidden.
+    for forbidden_method in (*sorted(FORBIDDEN_SUBMISSION_METHODS), "eth_unknownMethod"):
+        with pytest.raises(ValueError, match="simulation_method"):
+            build_atomic_ekubo_packed_bundle_envelope(
+                intent,
+                raw_txs=(_SYNTHETIC_TX_1,),
+                target_block=26_735_503,
+                state_block_number=26_735_502,
+                min_timestamp=1_760_000_000,
+                max_timestamp=1_760_000_024,
+                expected_gross_wei=gross_wei,
+                max_fee_per_gas_wei=max_fee,
+                simulation_method=forbidden_method,  # type: ignore[arg-type]
+            )
+
+    # Authority flags locked fail-closed.
+    for flag_override in (
+        {"shadow_only": False},
+        {"execution_eligible": True},
+        {"release_permitted": True},
+        {"counts_toward_direct_5bps_gate": True},
+    ):
+        with pytest.raises(ValueError):
+            build_atomic_ekubo_packed_bundle_envelope(
+                intent,
+                raw_txs=(_SYNTHETIC_TX_1,),
+                target_block=26_735_503,
+                state_block_number=26_735_502,
+                min_timestamp=1_760_000_000,
+                max_timestamp=1_760_000_024,
+                expected_gross_wei=gross_wei,
+                max_fee_per_gas_wei=max_fee,
+                **flag_override,
+            )
+
+    # Policy bribe cap enforced fail-closed.
+    over_bribe = _sample_atomic_ekubo_packed_intent(bribe_wei=policy.max_bribe_wei + 1)
+    with pytest.raises(ValueError, match=r"policy\.max_bribe_wei"):
+        build_atomic_ekubo_packed_bundle_envelope(
+            over_bribe,
+            raw_txs=(_SYNTHETIC_TX_1,),
+            target_block=26_735_503,
+            state_block_number=26_735_502,
+            min_timestamp=1_760_000_000,
+            max_timestamp=1_760_000_024,
+            expected_gross_wei=gross_wei,
+            max_fee_per_gas_wei=max_fee,
+            policy=policy,
+        )
+
+    # Float rejection on numeric envelope arguments.
+    with pytest.raises(TypeError):
+        build_atomic_ekubo_packed_bundle_envelope(
+            intent,
+            raw_txs=(_SYNTHETIC_TX_1,),
+            target_block=26_735_503,
+            state_block_number=26_735_502,
+            min_timestamp=1_760_000_000,
+            max_timestamp=1_760_000_024,
+            expected_gross_wei=1.5,  # type: ignore[arg-type]
+            max_fee_per_gas_wei=max_fee,
+        )
+
+
+def test_atomic_wsteth_two_hop_packed_constants_intent_bounds_and_calldata_abi_parity() -> None:
+    """164B packed wstETH two-hop primitives match OasisAtomicRethBurnExecutor.sol bit-for-bit."""
+    assert (
+        ATOMIC_WSTETH_TWO_HOP_PACKED_SIGNATURE
+        == "executeAtomicBurnWstethTwoHopPacked(bytes32,uint256,uint256,uint256,uint256)"
+    )
+    assert bytes.fromhex("6556e2e1") == ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR
+    assert (
+        keccak(ATOMIC_WSTETH_TWO_HOP_PACKED_SIGNATURE.encode("ascii"))[:4]
+        == ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR
+    )
+    assert ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES == 164
+    assert ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT64 == (1 << 64) - 1
+    assert ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT96 == (1 << 96) - 1
+    assert ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_SKIP_AHEAD == 0x7FFF_FFFF
+    assert ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MAX_LP_FEE == 1_000_000
+    assert ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MAX_TICK_SPACING == 32_767
+
+    mask160 = (1 << 160) - 1
+    mask24 = (1 << 24) - 1
+
+    realistic = _sample_atomic_wsteth_two_hop_packed_intent()
+    assert realistic.minipools == ()
+    assert realistic.univ4_hooks == "0x" + "00" * 20
+    assert realistic.shadow_only is True
+    assert realistic.execution_eligible is False
+    assert realistic.release_permitted is False
+    assert realistic.counts_toward_direct_5bps_gate is False
+
+    min_intent = _sample_atomic_wsteth_two_hop_packed_intent(
+        intermediate_token="0x0000000000000000000000000000000000000001",
+        univ4_fee=0,
+        univ4_tick_spacing=1,
+        ekubo_skip_ahead=0,
+        reth_out_wei=1,
+        ekubo_sqrt_ratio_limit=1,
+        bribe_wei=0,
+        max_eth_owed_wei=1,
+        min_reth_out_wei=1,
+        deadline=0,
+        univ4_sqrt_price_limit_x96=ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MIN_SQRT_PRICE_X96 + 1,
+        min_net_eth_after_bribe_wei=0,
+    )
+    max_intent = _sample_atomic_wsteth_two_hop_packed_intent(
+        univ4_fee=ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MAX_LP_FEE,
+        univ4_tick_spacing=ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MAX_TICK_SPACING,
+        ekubo_skip_ahead=ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_SKIP_AHEAD,
+        reth_out_wei=ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT96,
+        ekubo_sqrt_ratio_limit=ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT96,
+        bribe_wei=ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT64,
+        max_eth_owed_wei=ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT96,
+        min_reth_out_wei=ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT96,
+        deadline=ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT64,
+        univ4_sqrt_price_limit_x96=ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MAX_SQRT_PRICE_X96 - 1,
+        min_net_eth_after_bribe_wei=ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT64,
+    )
+
+    env_out = os.environ.get("CONTRACTS_OUT", "").strip()
+    artifacts_dir = Path(env_out) if env_out else Path("contracts/out")
+    atomic_artifact = (
+        artifacts_dir / "OasisAtomicRethBurnExecutor.sol/OasisAtomicRethBurnExecutor.json"
+    )
+    compiled_contract = None
+    if atomic_artifact.is_file():
+        artifact_json = json.loads(atomic_artifact.read_text(encoding="utf-8"))
+        assert (
+            artifact_json["methodIdentifiers"][ATOMIC_WSTETH_TWO_HOP_PACKED_SIGNATURE]
+            == ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR.hex()
+        )
+        w3 = Web3(Web3.HTTPProvider("http://127.0.0.1:9"))
+        compiled_contract = w3.eth.contract(
+            address=Web3.to_checksum_address("0x" + "55" * 20),
+            abi=artifact_json["abi"],
+        )
+
+    for intent in (realistic, min_intent, max_intent):
+        w0, w1, w2, w3_word = pack_atomic_wsteth_two_hop_words(intent)
+        assert all(type(w) is int for w in (w0, w1, w2, w3_word))
+        assert (w0 & mask160) == int(intent.intermediate_token, 16)
+        assert ((w0 >> 160) & mask24) == intent.univ4_fee
+        assert ((w0 >> 184) & mask24) == intent.univ4_tick_spacing
+        assert (w0 >> 208) == intent.ekubo_skip_ahead
+        assert (w0 >> 239) == 0
+        assert (w1 & ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT96) == intent.reth_out_wei
+        assert (
+            (w1 >> 96) & ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT96
+        ) == intent.ekubo_sqrt_ratio_limit
+        assert (w1 >> 192) == intent.bribe_wei
+        assert (w2 & ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT96) == intent.max_eth_owed_wei
+        assert ((w2 >> 96) & ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT96) == intent.min_reth_out_wei
+        assert (w2 >> 192) == intent.deadline
+        assert (w3_word & mask160) == intent.univ4_sqrt_price_limit_x96
+        assert (
+            (w3_word >> 160) & ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT64
+        ) == intent.min_net_eth_after_bribe_wei
+        assert (w3_word >> 224) == 0
+
+        calldata = encode_atomic_wsteth_two_hop_packed_calldata(intent)
+        assert type(calldata) is bytes
+        assert len(calldata) == 164
+        assert calldata[:4] == ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR
+        pool_cfg_bytes = bytes.fromhex(intent.ekubo_pool_config[2:])
+        assert calldata == ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR + encode(
+            ["bytes32", "uint256", "uint256", "uint256", "uint256"],
+            [pool_cfg_bytes, w0, w1, w2, w3_word],
+        )
+
+        # Exact parity with drill encoder.
+        assert "0x" + calldata.hex() == drill_encode_twohop_packed(
+            ekubo_pool_config=intent.ekubo_pool_config,
+            intermediate_token=intent.intermediate_token,
+            univ4_fee=intent.univ4_fee,
+            univ4_tick_spacing=intent.univ4_tick_spacing,
+            ekubo_skip_ahead=intent.ekubo_skip_ahead,
+            reth_out_wei=intent.reth_out_wei,
+            ekubo_sqrt_ratio_limit=intent.ekubo_sqrt_ratio_limit,
+            bribe_wei=intent.bribe_wei,
+            max_eth_owed_wei=intent.max_eth_owed_wei,
+            min_reth_out_wei=intent.min_reth_out_wei,
+            deadline=intent.deadline,
+            univ4_sqrt_price_limit_x96=intent.univ4_sqrt_price_limit_x96,
+            min_net_eth_after_bribe_wei=intent.min_net_eth_after_bribe_wei,
+            reth_address=intent.reth_address,
+        )
+
+        # Byte-for-byte parity against compiled OasisAtomicRethBurnExecutor.json ABI.
+        if compiled_contract is not None:
+            fn = compiled_contract.functions.executeAtomicBurnWstethTwoHopPacked(
+                pool_cfg_bytes, w0, w1, w2, w3_word
+            )
+            assert _encode_calldata(fn).lower() == "0x" + calldata.hex()
+
+    # Fail-closed bounds, reserved bits, tick spacing, hooks, minipools, and authority checks.
+    higher_than_reth = f"0x{(int(ROCKET_TOKEN_RETH_ADDRESS, 16) + 1):040x}"
+    bad_value_cases: list[tuple[str, dict[str, Any]]] = [
+        ("all-zero", {"ekubo_pool_config": "0x" + "00" * 32}),
+        ("extension", {"ekubo_pool_config": "0x01" + "00" * 31}),
+        ("ekubo_pool_config", {"ekubo_pool_config": "0x1234"}),
+        ("zero address", {"intermediate_token": "0x" + "00" * 20}),
+        ("differ", {"intermediate_token": ROCKET_TOKEN_RETH_ADDRESS}),
+        ("strictly less", {"intermediate_token": higher_than_reth}),
+        ("hookless", {"univ4_hooks": "0x000000000000000000000000000000000000bEEF"}),
+        ("univ4_fee", {"univ4_fee": -1}),
+        ("univ4_fee", {"univ4_fee": 1_000_001}),
+        ("univ4_tick_spacing", {"univ4_tick_spacing": 0}),
+        ("univ4_tick_spacing", {"univ4_tick_spacing": -1}),
+        ("univ4_tick_spacing", {"univ4_tick_spacing": 32_768}),
+        ("ekubo_skip_ahead", {"ekubo_skip_ahead": -1}),
+        ("ekubo_skip_ahead", {"ekubo_skip_ahead": 1 << 31}),
+        ("reth_out_wei", {"reth_out_wei": 0}),
+        ("reth_out_wei", {"reth_out_wei": 1 << 96}),
+        ("ekubo_sqrt_ratio_limit", {"ekubo_sqrt_ratio_limit": 0}),
+        ("ekubo_sqrt_ratio_limit", {"ekubo_sqrt_ratio_limit": 1 << 96}),
+        ("bribe_wei", {"bribe_wei": -1}),
+        ("bribe_wei", {"bribe_wei": 1 << 64}),
+        ("max_bribe_wei", {"bribe_wei": 100, "max_bribe_wei": 99}),
+        ("max_eth_owed_wei", {"max_eth_owed_wei": 0}),
+        ("max_eth_owed_wei", {"max_eth_owed_wei": 1 << 96}),
+        ("min_reth_out_wei", {"min_reth_out_wei": 0}),
+        ("min_reth_out_wei", {"min_reth_out_wei": 1 << 96}),
+        ("deadline", {"deadline": -1}),
+        ("deadline", {"deadline": 1 << 64}),
+        (
+            "univ4_sqrt_price_limit_x96",
+            {"univ4_sqrt_price_limit_x96": ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MIN_SQRT_PRICE_X96},
+        ),
+        (
+            "univ4_sqrt_price_limit_x96",
+            {"univ4_sqrt_price_limit_x96": ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MAX_SQRT_PRICE_X96},
+        ),
+        ("min_net_eth_after_bribe_wei", {"min_net_eth_after_bribe_wei": -1}),
+        ("min_net_eth_after_bribe_wei", {"min_net_eth_after_bribe_wei": 1 << 64}),
+        ("0 minipools", {"minipools": ("0x000000000000000000000000000000000000bEEF",)}),
+        ("shadow_only", {"shadow_only": False}),
+        ("execution_eligible", {"execution_eligible": True}),
+        ("release_permitted", {"release_permitted": True}),
+        ("counts_toward_direct_5bps_gate", {"counts_toward_direct_5bps_gate": True}),
+    ]
+    for pattern, override in bad_value_cases:
+        with pytest.raises(ValueError, match=pattern):
+            _sample_atomic_wsteth_two_hop_packed_intent(**override)
+
+    # Strict int/bool/tuple rejection.
+    for override in (
+        {"univ4_fee": True},
+        {"univ4_tick_spacing": 1.0},
+        {"ekubo_skip_ahead": "0"},
+        {"reth_out_wei": True},
+        {"ekubo_sqrt_ratio_limit": 2.5},
+        {"bribe_wei": 1.5},
+        {"max_eth_owed_wei": False},
+        {"min_reth_out_wei": 1.0},
+        {"deadline": True},
+        {"univ4_sqrt_price_limit_x96": 4295128740.0},
+        {"min_net_eth_after_bribe_wei": True},
+        {"minipools": []},
+        {"shadow_only": 1},
+        {"execution_eligible": 0},
+        {"release_permitted": 0},
+        {"counts_toward_direct_5bps_gate": 0},
+    ):
+        with pytest.raises(TypeError):
+            _sample_atomic_wsteth_two_hop_packed_intent(**override)
+
+    # Defense-in-depth against forged object.__new__(AtomicWstethTwoHopBurnPackedIntent).
+    for forged_field, forged_val, pattern in (
+        ("ekubo_skip_ahead", 1 << 31, "ekubo_skip_ahead"),
+        ("min_net_eth_after_bribe_wei", 1 << 64, "min_net_eth_after_bribe_wei"),
+        ("univ4_hooks", "0x000000000000000000000000000000000000bEEF", "hookless"),
+        ("execution_eligible", True, "execution_eligible"),
+    ):
+        forged = object.__new__(AtomicWstethTwoHopBurnPackedIntent)
+        for field_name in (
+            "ekubo_pool_config",
+            "univ4_fee",
+            "univ4_tick_spacing",
+            "reth_out_wei",
+            "ekubo_sqrt_ratio_limit",
+            "bribe_wei",
+            "max_eth_owed_wei",
+            "min_reth_out_wei",
+            "deadline",
+            "univ4_sqrt_price_limit_x96",
+            "min_net_eth_after_bribe_wei",
+            "ekubo_skip_ahead",
+            "intermediate_token",
+            "univ4_hooks",
+            "minipools",
+            "reth_address",
+            "max_bribe_wei",
+            "shadow_only",
+            "execution_eligible",
+            "release_permitted",
+            "counts_toward_direct_5bps_gate",
+        ):
+            object.__setattr__(forged, field_name, getattr(realistic, field_name))
+        object.__setattr__(forged, forged_field, forged_val)
+        with pytest.raises(ValueError, match=pattern):
+            pack_atomic_wsteth_two_hop_words(forged)
+        with pytest.raises(ValueError, match=pattern):
+            encode_atomic_wsteth_two_hop_packed_calldata(forged)
+        with pytest.raises(ValueError, match=pattern):
+            build_atomic_wsteth_two_hop_packed_bundle_envelope(
+                forged,
+                raw_txs=(_SYNTHETIC_TX_1,),
+                target_block=26_735_503,
+                state_block_number=26_735_502,
+                min_timestamp=1_760_000_000,
+                max_timestamp=1_760_000_024,
+                expected_gross_wei=1_000_000_000_000_000,
+                max_fee_per_gas_wei=2_250_000_000,
+            )
+
+
+def test_atomic_wsteth_two_hop_packed_bundle_envelope_redaction_policy_and_forbidden_methods() -> (
+    None
+):
+    """build_atomic_wsteth_two_hop_packed_bundle_envelope enforces two-hop mode and non-submit."""
+    policy = PbsBundlePolicy()
+    next_base_fee = 2_000_000_000
+    max_fee = 2_250_000_000
+    gross_wei = 1_000_000_000_000_000
+    intent = _sample_atomic_wsteth_two_hop_packed_intent()
+
+    for sim_method in ("eth_callBundle", "mev_simBundle"):
+        env = build_atomic_wsteth_two_hop_packed_bundle_envelope(
+            intent,
+            raw_txs=(_SYNTHETIC_TX_2,),
+            target_block=26_735_503,
+            state_block_number=26_735_502,
+            min_timestamp=1_760_000_000,
+            max_timestamp=1_760_000_024,
+            expected_gross_wei=gross_wei,
+            max_fee_per_gas_wei=max_fee,
+            policy=policy,
+            simulation_method=sim_method,
+        )
+        assert env.executor_mode == "atomic_wsteth_two_hop"
+        assert env.expected_bribe_wei == intent.bribe_wei
+        assert env.reverting_tx_hashes == ()
+        assert env.shadow_only is True
+        assert env.execution_eligible is False
+        assert env.release_permitted is False
+
+        pre = validate_pbs_bundle_envelope(
+            env,
+            next_base_fee,
+            policy,
+            executor_mode="atomic_wsteth_two_hop",
+            executor_eth_before_wei=0,
+            executor_reth_before_wei=0,
+            executor_wsteth_before_wei=0,
+        )
+        assert pre.admitted is True
+        assert pre.rejection_reasons == ()
+
+        nonzero_wsteth = validate_pbs_bundle_envelope(
+            env,
+            next_base_fee,
+            policy,
+            executor_mode="atomic_wsteth_two_hop",
+            executor_eth_before_wei=0,
+            executor_reth_before_wei=0,
+            executor_wsteth_before_wei=1,
+        )
+        assert nonzero_wsteth.admitted is False
+        assert "non_zero_atomic_wsteth_inventory" in nonzero_wsteth.rejection_reasons
+
+        call_redacted = summarize_simulation_payload_redacted(
+            build_eth_call_bundle_payload(env, request_id=41)
+        )
+        sim_redacted = summarize_simulation_payload_redacted(
+            build_mev_sim_bundle_payload(env, request_id=42)
+        )
+        serialized = canonical_json({"call": call_redacted, "sim": sim_redacted}).decode("utf-8")
+        assert _SYNTHETIC_TX_2 not in serialized
+        assert _SYNTHETIC_TX_2[2:] not in serialized
+        _assert_no_floats(call_redacted)
+        _assert_no_floats(sim_redacted)
+
+    # All submission methods strictly forbidden.
+    for forbidden_method in (*sorted(FORBIDDEN_SUBMISSION_METHODS), "eth_unknownMethod"):
+        with pytest.raises(ValueError, match="simulation_method"):
+            build_atomic_wsteth_two_hop_packed_bundle_envelope(
+                intent,
+                raw_txs=(_SYNTHETIC_TX_2,),
+                target_block=26_735_503,
+                state_block_number=26_735_502,
+                min_timestamp=1_760_000_000,
+                max_timestamp=1_760_000_024,
+                expected_gross_wei=gross_wei,
+                max_fee_per_gas_wei=max_fee,
+                simulation_method=forbidden_method,  # type: ignore[arg-type]
+            )
+
+    # Authority flags locked fail-closed.
+    for flag_override in (
+        {"shadow_only": False},
+        {"execution_eligible": True},
+        {"release_permitted": True},
+        {"counts_toward_direct_5bps_gate": True},
+    ):
+        with pytest.raises(ValueError):
+            build_atomic_wsteth_two_hop_packed_bundle_envelope(
+                intent,
+                raw_txs=(_SYNTHETIC_TX_2,),
+                target_block=26_735_503,
+                state_block_number=26_735_502,
+                min_timestamp=1_760_000_000,
+                max_timestamp=1_760_000_024,
+                expected_gross_wei=gross_wei,
+                max_fee_per_gas_wei=max_fee,
+                **flag_override,
+            )
+
+    # Policy bribe cap enforced fail-closed.
+    over_bribe = _sample_atomic_wsteth_two_hop_packed_intent(bribe_wei=policy.max_bribe_wei + 1)
+    with pytest.raises(ValueError, match=r"policy\.max_bribe_wei"):
+        build_atomic_wsteth_two_hop_packed_bundle_envelope(
+            over_bribe,
+            raw_txs=(_SYNTHETIC_TX_2,),
+            target_block=26_735_503,
+            state_block_number=26_735_502,
+            min_timestamp=1_760_000_000,
+            max_timestamp=1_760_000_024,
+            expected_gross_wei=gross_wei,
+            max_fee_per_gas_wei=max_fee,
+            policy=policy,
+        )
+
+    # Float rejection on numeric envelope arguments.
+    with pytest.raises(TypeError):
+        build_atomic_wsteth_two_hop_packed_bundle_envelope(
+            intent,
+            raw_txs=(_SYNTHETIC_TX_2,),
             target_block=26_735_503,
             state_block_number=26_735_502,
             min_timestamp=1_760_000_000,

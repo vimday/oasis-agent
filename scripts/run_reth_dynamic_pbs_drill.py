@@ -80,6 +80,10 @@ from oasis_agent.fastpath.opportunity_lifecycle import (
     OpportunityLifecycleModel,
 )
 from oasis_agent.fastpath.pbs_bundle import (
+    ATOMIC_EKUBO_PACKED_CALLDATA_BYTES,
+    ATOMIC_EKUBO_PACKED_SELECTOR,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR,
     DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS,
     DEFAULT_MAX_BRIBE_WEI,
     DEFAULT_PBS_BUILDER_CATALOG,
@@ -87,7 +91,12 @@ from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
     DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
     ETHEREUM_MAINNET_CHAIN_ID,
+    INVENTORY_PACKED_0D_SELECTOR,
+    INVENTORY_PACKED_1D_SELECTOR,
+    AtomicEkuboBurnPackedIntent,
+    AtomicWstethTwoHopBurnPackedIntent,
     BundleSimulationResult,
+    InventoryBurnPackedIntent,
     PbsBundleEnvelope,
     PbsBundlePolicy,
     PbsExecutorMode,
@@ -95,6 +104,24 @@ from oasis_agent.fastpath.pbs_bundle import (
     build_wsteth_two_hop_bundle_envelope,
     encode_wsteth_two_hop_burn_calldata,
     reconcile_bundle_simulation,
+)
+from oasis_agent.fastpath.pbs_bundle import (
+    encode_atomic_ekubo_burn_packed_calldata as _pbs_encode_atomic_ekubo_burn_packed_calldata,
+)
+from oasis_agent.fastpath.pbs_bundle import (
+    encode_atomic_wsteth_two_hop_packed_calldata as _pbs_encode_atomic_twohop_packed_calldata,
+)
+from oasis_agent.fastpath.pbs_bundle import (
+    encode_inventory_burn_packed_calldata as _pbs_encode_inventory_burn_packed_calldata,
+)
+from oasis_agent.fastpath.pbs_bundle import (
+    pack_atomic_ekubo_burn_words as _pbs_pack_atomic_ekubo_burn_words,
+)
+from oasis_agent.fastpath.pbs_bundle import (
+    pack_atomic_wsteth_two_hop_words as _pbs_pack_atomic_wsteth_two_hop_words,
+)
+from oasis_agent.fastpath.pbs_bundle import (
+    pack_inventory_burn_words as _pbs_pack_inventory_burn_words,
 )
 from oasis_agent.fastpath.reth_arbiter_pbs import (
     DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
@@ -189,12 +216,7 @@ _ZERO_ADDRESS: Final[str] = "0x0000000000000000000000000000000000000000"
 _MAX_INT128: Final[int] = (1 << 127) - 1
 _MAX_UINT96: Final[int] = (1 << 96) - 1
 _MAX_UINT64: Final[int] = (1 << 64) - 1
-_UNIV4_MAX_LP_FEE: Final[int] = 1_000_000
-_UNIV4_MAX_TICK_SPACING: Final[int] = 32_767
-_UNIV4_MIN_SQRT_PRICE: Final[int] = 4295128739
-_UNIV4_MAX_SQRT_PRICE: Final[int] = 1461446703485210103287273052203988822378723970342
 _EKUBO_IS_TOKEN1_BIT: Final[int] = 1 << 31
-_EKUBO_MAX_SKIP_AHEAD: Final[int] = 0x7FFF_FFFF
 _SUPPORTED_INVENTORY_CALL_STYLES: Final[tuple[str, ...]] = ("exact", "packed")
 _SUPPORTED_ATOMIC_CALL_STYLES: Final[tuple[str, ...]] = ("struct", "packed")
 _MAX_INVENTORY_SENTINEL_WEI: Final[int] = 1_000_000_000
@@ -212,20 +234,14 @@ _INVENTORY_EXACT_TUPLE_ABI: Final[str] = "(uint64,uint256,uint256,uint256,uint25
 _INVENTORY_EXACT_SELECTOR: Final[bytes] = keccak(
     f"executeInventoryBurnExact({_INVENTORY_EXACT_TUPLE_ABI})".encode("ascii")
 )[:4]
-_INVENTORY_PACKED_SELECTOR: Final[bytes] = keccak(b"executeInventoryBurnPacked(uint256,uint256)")[
-    :4
-]
-_INVENTORY_PACKED1_SELECTOR: Final[bytes] = keccak(
-    b"executeInventoryBurnPacked1(uint256,uint256,address)"
-)[:4]
-_ATOMIC_EKUBO_PACKED_SELECTOR: Final[bytes] = keccak(
-    b"executeAtomicBurnEkuboPacked(bytes32,uint256,uint256)"
-)[:4]
-_ATOMIC_EKUBO_PACKED_CALLDATA_BYTES: Final[int] = 100
-_ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR: Final[bytes] = keccak(
-    b"executeAtomicBurnWstethTwoHopPacked(bytes32,uint256,uint256,uint256,uint256)"
-)[:4]
-_ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES: Final[int] = 164
+_INVENTORY_PACKED_SELECTOR: Final[bytes] = INVENTORY_PACKED_0D_SELECTOR
+_INVENTORY_PACKED1_SELECTOR: Final[bytes] = INVENTORY_PACKED_1D_SELECTOR
+_ATOMIC_EKUBO_PACKED_SELECTOR: Final[bytes] = ATOMIC_EKUBO_PACKED_SELECTOR
+_ATOMIC_EKUBO_PACKED_CALLDATA_BYTES: Final[int] = ATOMIC_EKUBO_PACKED_CALLDATA_BYTES
+_ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR: Final[bytes] = ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR
+_ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES: Final[int] = (
+    ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES
+)
 _INVENTORY_MAX_MINIPOOLS: Final[int] = 8
 _INVENTORY_REQUIRED_SETUP_FNS: Final[frozenset[str]] = frozenset(
     {
@@ -398,6 +414,21 @@ def encode_inventory_burn_exact_calldata(
     return "0x" + (_INVENTORY_EXACT_SELECTOR + encoded).hex()
 
 
+def _coerce_packed_pool_config_hex(pool_config: bytes | str, name: str) -> str:
+    """Coerce a 32-byte bytes/bytearray or hex str poolConfig into lowercase 0x-prefixed hex."""
+    if isinstance(pool_config, str):
+        pool_cfg_bytes = parse_pool_config(pool_config)
+    elif isinstance(pool_config, bytes | bytearray):
+        pool_cfg_bytes = bytes(pool_config)
+        if len(pool_cfg_bytes) != 32:
+            raise ValueError(f"{name} must be 32 bytes, got {len(pool_cfg_bytes)}")
+    else:
+        raise TypeError(
+            f"{name} must be bytes or 32-byte hex str, got {type(pool_config).__name__}"
+        )
+    return "0x" + pool_cfg_bytes.hex()
+
+
 def pack_inventory_burn_words(
     *,
     deadline: int,
@@ -408,26 +439,16 @@ def pack_inventory_burn_words(
 ) -> tuple[int, int]:
     """Pack inventory burn parameters into canonical ``(word0, word1)`` uint256 words.
 
-    Validates strict integer bit-width bounds fail-closed before shifting so zero truncation
-    can occur and upper reserved bits ``word1[160..255]`` are guaranteed zero:
-    - ``word0 = reth_burn_wei | (min_eth_out_wei << 96) | (bribe_wei << 192)``
-    - ``word1 = min_net_eth_after_bribe_wei | (deadline << 96)``
+    Delegates to ``oasis_agent.fastpath.pbs_bundle.pack_inventory_burn_words``.
     """
-    burn = _require_strict_int(reth_burn_wei, "reth_burn_wei", low=1, high=_MAX_UINT96)
-    min_eth = _require_strict_int(min_eth_out_wei, "min_eth_out_wei", low=0, high=_MAX_UINT96)
-    bribe = _require_strict_int(bribe_wei, "bribe_wei", low=0, high=_MAX_UINT64)
-    min_net = _require_strict_int(
-        min_net_eth_after_bribe_wei,
-        "min_net_eth_after_bribe_wei",
-        low=0,
-        high=_MAX_UINT96,
+    intent = InventoryBurnPackedIntent(
+        deadline=deadline,
+        reth_burn_amount_wei=reth_burn_wei,
+        min_eth_out_wei=min_eth_out_wei,
+        bribe_wei=bribe_wei,
+        min_net_eth_after_bribe_wei=min_net_eth_after_bribe_wei,
     )
-    dl = _require_strict_int(deadline, "deadline", low=0, high=_MAX_UINT64)
-    word0 = burn | (min_eth << 96) | (bribe << 192)
-    word1 = min_net | (dl << 96)
-    if (word1 >> 160) != 0:
-        raise ValueError("packed word1 reserved upper bits [160..255] must be zero")
-    return word0, word1
+    return _pbs_pack_inventory_burn_words(intent)
 
 
 def encode_inventory_burn_packed_calldata(
@@ -439,28 +460,26 @@ def encode_inventory_burn_packed_calldata(
     min_net_eth_after_bribe_wei: int,
     minipools: Sequence[str] = (),
 ) -> str:
-    """Pure-integer ABI encoder for `executeInventoryBurnPacked` (68B) / `Packed1` (100B)."""
-    if isinstance(minipools, (str, bytes)):
+    """Pure-integer ABI encoder for `executeInventoryBurnPacked` (68B) / `Packed1` (100B).
+
+    Delegates to ``oasis_agent.fastpath.pbs_bundle.encode_inventory_burn_packed_calldata``.
+    """
+    if isinstance(minipools, str | bytes):
         raise TypeError("minipools must be a sequence of addresses, not str/bytes")
-    word0, word1 = pack_inventory_burn_words(
-        deadline=deadline,
-        reth_burn_wei=reth_burn_wei,
-        min_eth_out_wei=min_eth_out_wei,
-        bribe_wei=bribe_wei,
-        min_net_eth_after_bribe_wei=min_net_eth_after_bribe_wei,
-    )
     mps = [Web3.to_checksum_address(normalize_address(addr)) for addr in minipools]
     if len(mps) > 1:
         raise ValueError(
             f"packed inventory burn supports at most 1 minipool (0d or 1d); got {len(mps)}"
         )
-    if len(mps) == 1:
-        if normalize_address(mps[0]) == _ZERO_ADDRESS:
-            raise ValueError("minipools must not contain the zero address")
-        encoded = abi_encode(["uint256", "uint256", "address"], [word0, word1, mps[0]])
-        return "0x" + (_INVENTORY_PACKED1_SELECTOR + encoded).hex()
-    encoded = abi_encode(["uint256", "uint256"], [word0, word1])
-    return "0x" + (_INVENTORY_PACKED_SELECTOR + encoded).hex()
+    intent = InventoryBurnPackedIntent(
+        deadline=deadline,
+        reth_burn_amount_wei=reth_burn_wei,
+        min_eth_out_wei=min_eth_out_wei,
+        bribe_wei=bribe_wei,
+        min_net_eth_after_bribe_wei=min_net_eth_after_bribe_wei,
+        minipool=mps[0] if len(mps) == 1 else None,
+    )
+    return "0x" + _pbs_encode_inventory_burn_packed_calldata(intent).hex()
 
 
 def pack_atomic_ekubo_words(
@@ -475,31 +494,19 @@ def pack_atomic_ekubo_words(
 ) -> tuple[int, int]:
     """Pack exact-out atomic Ekubo burn parameters into canonical ``(word0, word1)`` words.
 
-    Validates strict integer bit-width bounds fail-closed before shifting so zero truncation
-    can occur and reserved bit ``word1[255]`` is guaranteed zero:
-    - ``word0 = abs_swap_amount_wei | (sqrt_ratio_limit << 96) | (bribe_wei << 192)``
-    - ``word1 = min_reth_out_wei | (deadline << 96) | (min_net_eth_after_bribe_wei << 160)
-      | (skip_ahead << 224)``
+    Delegates to ``oasis_agent.fastpath.pbs_bundle.pack_atomic_ekubo_burn_words``.
     """
-    abs_amt = _require_strict_int(
-        abs_swap_amount_wei, "abs_swap_amount_wei", low=1, high=_MAX_UINT96
+    intent = AtomicEkuboBurnPackedIntent(
+        pool_config=_DIRECT_EKUBO_POOL_CONFIG_HEX,
+        abs_swap_amount_wei=abs_swap_amount_wei,
+        sqrt_ratio_limit=sqrt_ratio_limit,
+        bribe_wei=bribe_wei,
+        min_reth_out_wei=min_reth_out_wei,
+        deadline=deadline,
+        min_net_eth_after_bribe_wei=min_net_eth_after_bribe_wei,
+        skip_ahead=skip_ahead,
     )
-    sqrt_lim = _require_strict_int(sqrt_ratio_limit, "sqrt_ratio_limit", low=1, high=_MAX_UINT96)
-    bribe = _require_strict_int(bribe_wei, "bribe_wei", low=0, high=_MAX_UINT64)
-    min_reth = _require_strict_int(min_reth_out_wei, "min_reth_out_wei", low=1, high=_MAX_UINT96)
-    dl = _require_strict_int(deadline, "deadline", low=0, high=_MAX_UINT64)
-    min_net = _require_strict_int(
-        min_net_eth_after_bribe_wei,
-        "min_net_eth_after_bribe_wei",
-        low=0,
-        high=_MAX_UINT64,
-    )
-    skip = _require_strict_int(skip_ahead, "skip_ahead", low=0, high=_EKUBO_MAX_SKIP_AHEAD)
-    word0 = abs_amt | (sqrt_lim << 96) | (bribe << 192)
-    word1 = min_reth | (dl << 96) | (min_net << 160) | (skip << 224)
-    if (word1 >> 255) != 0:
-        raise ValueError("packed word1 reserved bit 255 must be zero")
-    return word0, word1
+    return _pbs_pack_atomic_ekubo_burn_words(intent)
 
 
 def encode_atomic_ekubo_packed_calldata(
@@ -514,29 +521,15 @@ def encode_atomic_ekubo_packed_calldata(
     skip_ahead: int = 0,
     minipools: Sequence[str] = (),
 ) -> str:
-    """Pure-integer ABI encoder for `executeAtomicBurnEkuboPacked` (100B, 0 minipools)."""
-    if isinstance(minipools, (str, bytes)):
-        raise TypeError("minipools must be a sequence of addresses, not str/bytes")
-    if len(minipools) > 0:
-        raise ValueError(
-            f"packed atomic Ekubo burn supports 0 minipools only; got {len(minipools)}"
-        )
-    if isinstance(pool_config, str):
-        pool_cfg_bytes = parse_pool_config(pool_config)
-    elif isinstance(pool_config, (bytes, bytearray)):
-        pool_cfg_bytes = bytes(pool_config)
-        if len(pool_cfg_bytes) != 32:
-            raise ValueError(f"pool_config must be 32 bytes, got {len(pool_cfg_bytes)}")
-    else:
-        raise TypeError(
-            f"pool_config must be bytes or 32-byte hex str, got {type(pool_config).__name__}"
-        )
-    if pool_cfg_bytes == b"\x00" * 32:
-        raise ValueError("pool_config must be non-zero")
-    if pool_cfg_bytes[:20] != b"\x00" * 20:
-        raise ValueError("pool_config must have zero Ekubo extension address in upper 20 bytes")
+    """Pure-integer ABI encoder for `executeAtomicBurnEkuboPacked` (100B, 0 minipools).
 
-    word0, word1 = pack_atomic_ekubo_words(
+    Delegates to ``oasis_agent.fastpath.pbs_bundle.encode_atomic_ekubo_burn_packed_calldata``.
+    """
+    if isinstance(minipools, str | bytes):
+        raise TypeError("minipools must be a sequence of addresses, not str/bytes")
+    pool_cfg_hex = _coerce_packed_pool_config_hex(pool_config, "pool_config")
+    intent = AtomicEkuboBurnPackedIntent(
+        pool_config=pool_cfg_hex,
         abs_swap_amount_wei=abs_swap_amount_wei,
         sqrt_ratio_limit=sqrt_ratio_limit,
         bribe_wei=bribe_wei,
@@ -544,15 +537,9 @@ def encode_atomic_ekubo_packed_calldata(
         deadline=deadline,
         min_net_eth_after_bribe_wei=min_net_eth_after_bribe_wei,
         skip_ahead=skip_ahead,
+        minipools=tuple(minipools),
     )
-    encoded = abi_encode(["bytes32", "uint256", "uint256"], [pool_cfg_bytes, word0, word1])
-    raw = _ATOMIC_EKUBO_PACKED_SELECTOR + encoded
-    if len(raw) != _ATOMIC_EKUBO_PACKED_CALLDATA_BYTES:
-        raise RuntimeError(
-            f"expected {_ATOMIC_EKUBO_PACKED_CALLDATA_BYTES}B packed atomic calldata, "
-            f"got {len(raw)}"
-        )
-    return "0x" + raw.hex()
+    return "0x" + _pbs_encode_atomic_ekubo_burn_packed_calldata(intent).hex()
 
 
 def pack_atomic_wsteth_two_hop_words(
@@ -573,65 +560,29 @@ def pack_atomic_wsteth_two_hop_words(
 ) -> tuple[int, int, int, int]:
     """Pack hookless two-hop atomic burn parameters into canonical ``(word0..word3)`` words.
 
-    Validates strict integer bit-width and domain bounds fail-closed before shifting so zero
-    truncation can occur and reserved bits ``word0[239..255]`` and ``word3[224..255]`` are
-    guaranteed zero:
-    - ``word0 = intermediate_token | (univ4_fee << 160) | (univ4_tick_spacing << 184)
-      | (ekubo_skip_ahead << 208)``
-    - ``word1 = reth_out_wei | (ekubo_sqrt_ratio_limit << 96) | (bribe_wei << 192)``
-    - ``word2 = max_eth_owed_wei | (min_reth_out_wei << 96) | (deadline << 192)``
-    - ``word3 = univ4_sqrt_price_limit_x96 | (min_net_eth_after_bribe_wei << 160)``
+    Delegates to ``oasis_agent.fastpath.pbs_bundle.pack_atomic_wsteth_two_hop_words``.
     """
     if not isinstance(intermediate_token, str):
         raise TypeError(f"intermediate_token must be str, got {type(intermediate_token).__name__}")
     if not isinstance(reth_address, str):
         raise TypeError(f"reth_address must be str, got {type(reth_address).__name__}")
-    interm_norm = normalize_address(intermediate_token)
-    reth_norm = normalize_address(reth_address)
-    if interm_norm == _ZERO_ADDRESS:
-        raise ValueError("intermediate_token must be non-zero")
-    if interm_norm == reth_norm:
-        raise ValueError("intermediate_token must differ from reth_address")
-    if int(interm_norm, 16) >= int(reth_norm, 16):
-        raise ValueError("intermediate_token must be strictly less than reth_address for UniV4")
-
-    fee = _require_strict_int(univ4_fee, "univ4_fee", low=0, high=_UNIV4_MAX_LP_FEE)
-    tick_spacing = _require_strict_int(
-        univ4_tick_spacing, "univ4_tick_spacing", low=1, high=_UNIV4_MAX_TICK_SPACING
+    intent = AtomicWstethTwoHopBurnPackedIntent(
+        ekubo_pool_config=DEFAULT_WSTETH_TWO_HOP_EKUBO_POOL_CONFIG,
+        intermediate_token=intermediate_token,
+        univ4_fee=univ4_fee,
+        univ4_tick_spacing=univ4_tick_spacing,
+        ekubo_skip_ahead=ekubo_skip_ahead,
+        reth_out_wei=reth_out_wei,
+        ekubo_sqrt_ratio_limit=ekubo_sqrt_ratio_limit,
+        bribe_wei=bribe_wei,
+        max_eth_owed_wei=max_eth_owed_wei,
+        min_reth_out_wei=min_reth_out_wei,
+        deadline=deadline,
+        univ4_sqrt_price_limit_x96=univ4_sqrt_price_limit_x96,
+        min_net_eth_after_bribe_wei=min_net_eth_after_bribe_wei,
+        reth_address=reth_address,
     )
-    skip = _require_strict_int(
-        ekubo_skip_ahead, "ekubo_skip_ahead", low=0, high=_EKUBO_MAX_SKIP_AHEAD
-    )
-    reth_out = _require_strict_int(reth_out_wei, "reth_out_wei", low=1, high=_MAX_UINT96)
-    ekubo_sqrt = _require_strict_int(
-        ekubo_sqrt_ratio_limit, "ekubo_sqrt_ratio_limit", low=1, high=_MAX_UINT96
-    )
-    bribe = _require_strict_int(bribe_wei, "bribe_wei", low=0, high=_MAX_UINT64)
-    max_eth = _require_strict_int(max_eth_owed_wei, "max_eth_owed_wei", low=1, high=_MAX_UINT96)
-    min_reth = _require_strict_int(min_reth_out_wei, "min_reth_out_wei", low=1, high=_MAX_UINT96)
-    dl = _require_strict_int(deadline, "deadline", low=0, high=_MAX_UINT64)
-    v4_sqrt = _require_strict_int(
-        univ4_sqrt_price_limit_x96,
-        "univ4_sqrt_price_limit_x96",
-        low=_UNIV4_MIN_SQRT_PRICE + 1,
-        high=_UNIV4_MAX_SQRT_PRICE - 1,
-    )
-    min_net = _require_strict_int(
-        min_net_eth_after_bribe_wei,
-        "min_net_eth_after_bribe_wei",
-        low=0,
-        high=_MAX_UINT64,
-    )
-
-    word0 = int(interm_norm, 16) | (fee << 160) | (tick_spacing << 184) | (skip << 208)
-    word1 = reth_out | (ekubo_sqrt << 96) | (bribe << 192)
-    word2 = max_eth | (min_reth << 96) | (dl << 192)
-    word3 = v4_sqrt | (min_net << 160)
-    if (word0 >> 239) != 0:
-        raise ValueError("packed word0 reserved bits [239..255] must be zero")
-    if (word3 >> 224) != 0:
-        raise ValueError("packed word3 reserved bits [224..255] must be zero")
-    return word0, word1, word2, word3
+    return _pbs_pack_atomic_wsteth_two_hop_words(intent)
 
 
 def encode_atomic_wsteth_two_hop_packed_calldata(
@@ -653,38 +604,21 @@ def encode_atomic_wsteth_two_hop_packed_calldata(
     minipools: Sequence[str] = (),
     reth_address: str = ROCKET_TOKEN_RETH_ADDRESS,
 ) -> str:
-    """Pure-integer ABI encoder for `executeAtomicBurnWstethTwoHopPacked` (164B, 0 minipools)."""
-    if isinstance(minipools, (str, bytes)):
+    """Pure-integer ABI encoder for `executeAtomicBurnWstethTwoHopPacked` (164B, 0 minipools).
+
+    Delegates to ``oasis_agent.fastpath.pbs_bundle.encode_atomic_wsteth_two_hop_packed_calldata``.
+    """
+    if isinstance(minipools, str | bytes):
         raise TypeError("minipools must be a sequence of addresses, not str/bytes")
-    if len(minipools) > 0:
-        raise ValueError(
-            f"packed atomic two-hop burn supports 0 minipools only; got {len(minipools)}"
-        )
     if not isinstance(univ4_hooks, str):
         raise TypeError(f"univ4_hooks must be str, got {type(univ4_hooks).__name__}")
-    if normalize_address(univ4_hooks) != _ZERO_ADDRESS:
-        raise ValueError(
-            f"packed atomic two-hop burn supports hookless UniV4 pools only; got {univ4_hooks!r}"
-        )
-    if isinstance(ekubo_pool_config, str):
-        pool_cfg_bytes = parse_pool_config(ekubo_pool_config)
-    elif isinstance(ekubo_pool_config, (bytes, bytearray)):
-        pool_cfg_bytes = bytes(ekubo_pool_config)
-        if len(pool_cfg_bytes) != 32:
-            raise ValueError(f"ekubo_pool_config must be 32 bytes, got {len(pool_cfg_bytes)}")
-    else:
-        raise TypeError(
-            "ekubo_pool_config must be bytes or 32-byte hex str, "
-            f"got {type(ekubo_pool_config).__name__}"
-        )
-    if pool_cfg_bytes == b"\x00" * 32:
-        raise ValueError("ekubo_pool_config must be non-zero")
-    if pool_cfg_bytes[:20] != b"\x00" * 20:
-        raise ValueError(
-            "ekubo_pool_config must have zero Ekubo extension address in upper 20 bytes"
-        )
-
-    word0, word1, word2, word3 = pack_atomic_wsteth_two_hop_words(
+    if not isinstance(intermediate_token, str):
+        raise TypeError(f"intermediate_token must be str, got {type(intermediate_token).__name__}")
+    if not isinstance(reth_address, str):
+        raise TypeError(f"reth_address must be str, got {type(reth_address).__name__}")
+    pool_cfg_hex = _coerce_packed_pool_config_hex(ekubo_pool_config, "ekubo_pool_config")
+    intent = AtomicWstethTwoHopBurnPackedIntent(
+        ekubo_pool_config=pool_cfg_hex,
         intermediate_token=intermediate_token,
         univ4_fee=univ4_fee,
         univ4_tick_spacing=univ4_tick_spacing,
@@ -697,19 +631,11 @@ def encode_atomic_wsteth_two_hop_packed_calldata(
         deadline=deadline,
         univ4_sqrt_price_limit_x96=univ4_sqrt_price_limit_x96,
         min_net_eth_after_bribe_wei=min_net_eth_after_bribe_wei,
+        univ4_hooks=univ4_hooks,
+        minipools=tuple(minipools),
         reth_address=reth_address,
     )
-    encoded = abi_encode(
-        ["bytes32", "uint256", "uint256", "uint256", "uint256"],
-        [pool_cfg_bytes, word0, word1, word2, word3],
-    )
-    raw = _ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR + encoded
-    if len(raw) != _ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES:
-        raise RuntimeError(
-            f"expected {_ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES}B packed two-hop calldata, "
-            f"got {len(raw)}"
-        )
-    return "0x" + raw.hex()
+    return "0x" + _pbs_encode_atomic_twohop_packed_calldata(intent).hex()
 
 
 def _contract_abi_has_function(contract: Any, fn_name: str) -> bool:
