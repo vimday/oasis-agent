@@ -5241,3 +5241,160 @@ def test_opportunity_radar_refuses_tampered_wave41_closeout_window(
     assert code == 2
     assert not (out_dir / "radar_report.json").exists()
     assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave42_capacity_size_sweep_shadow(
+    *,
+    capacity_mode: str = "collateral",
+    blocks_compared: int = 45,
+    blocks_capacity_exhausted: int = 30,
+    blocks_unbounded_would_revert: int = 42,
+    capacity_cap_sizes_injected: int = 12,
+    total_sizes_filtered_by_capacity: int = 234,
+) -> dict[str, Any]:
+    ss = _sample_rust_size_sweep_shadow(blocks_compared=blocks_compared)
+    active = blocks_compared - blocks_capacity_exhausted
+    dir_wins = active // 2
+    wst_wins = active - dir_wins
+    ss["optimal_route_win_counts"] = {
+        "direct_single": dir_wins,
+        "direct_split": 0,
+        "light_inventory": 0,
+        "none": blocks_capacity_exhausted,
+        "wsteth_two_hop": wst_wins,
+    }
+    ss["capacity_mode"] = capacity_mode
+    ss["blocks_capacity_exhausted"] = blocks_capacity_exhausted
+    ss["blocks_unbounded_would_revert"] = blocks_unbounded_would_revert
+    ss["capacity_cap_sizes_injected"] = capacity_cap_sizes_injected
+    ss["total_sizes_filtered_by_capacity"] = total_sizes_filtered_by_capacity
+    return ss
+
+
+@pytest.mark.parametrize("capacity_mode", ["collateral", "collateral_plus_eip4895"])
+def test_opportunity_radar_ingests_wave42_capacity_bounded_size_sweep(
+    tmp_path: Path,
+    capacity_mode: str,
+) -> None:
+    now_ms = 1_795_000_000_000
+    body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    body["rust_size_sweep_shadow"] = _sample_wave42_capacity_size_sweep_shadow(
+        capacity_mode=capacity_mode
+    )
+    artifact_path = tmp_path / f"ra_w42_{capacity_mode}.json"
+    artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"radar_w42_{capacity_mode}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+            "--reth-route-arbiter-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 0
+    report = json.loads((out_dir / "radar_report.json").read_bytes())
+    _assert_no_floats(report["reth_route_arbiter"])
+    ss = report["reth_route_arbiter"]["rust_parity"]["size_sweep"]
+    assert ss["capacity_mode"] == capacity_mode
+    assert ss["blocks_capacity_exhausted"] == 30
+    assert ss["blocks_unbounded_would_revert"] == 42
+    assert ss["capacity_cap_sizes_injected"] == 12
+    assert ss["total_sizes_filtered_by_capacity"] == 234
+    assert ss["execution_eligible"] is False
+    assert ss["release_permitted"] is False
+    assert ss["promotion_evaluated"] is False
+    assert ss["counts_toward_direct_5bps_gate"] is False
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_capacity_mode_unbounded",
+        "bad_capacity_mode_live",
+        "partial_missing_capacity_mode",
+        "partial_missing_filtered",
+        "exhausted_exceeds_blocks",
+        "exhausted_exceeds_reverts",
+        "exhausted_exceeds_none_wins",
+        "reverts_exceeds_blocks",
+        "qcap_injected_exceeds_blocks",
+        "filtered_exceeds_total_sizes",
+        "filtered_below_reverts",
+        "float_filtered",
+        "bool_exhausted",
+        "neg_reverts",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave42_size_sweep_capacity(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    body["rust_size_sweep_shadow"] = _sample_wave42_capacity_size_sweep_shadow()
+    ss = body["rust_size_sweep_shadow"]
+    artifact_path = tmp_path / f"bad_w42_cap_{tamper_case}.json"
+
+    if tamper_case == "float_filtered":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(
+            raw.replace(
+                b'"total_sizes_filtered_by_capacity":234',
+                b'"total_sizes_filtered_by_capacity":234.5',
+            )
+        )
+    else:
+        if tamper_case == "bad_capacity_mode_unbounded":
+            ss["capacity_mode"] = "unbounded"
+        elif tamper_case == "bad_capacity_mode_live":
+            ss["capacity_mode"] = "live"
+        elif tamper_case == "partial_missing_capacity_mode":
+            del ss["capacity_mode"]
+        elif tamper_case == "partial_missing_filtered":
+            del ss["total_sizes_filtered_by_capacity"]
+        elif tamper_case == "exhausted_exceeds_blocks":
+            ss["blocks_capacity_exhausted"] = 46
+        elif tamper_case == "exhausted_exceeds_reverts":
+            ss["blocks_unbounded_would_revert"] = 29
+        elif tamper_case == "exhausted_exceeds_none_wins":
+            ss["optimal_route_win_counts"]["none"] = 29
+            ss["optimal_route_win_counts"]["direct_single"] += 1
+        elif tamper_case == "reverts_exceeds_blocks":
+            ss["blocks_unbounded_would_revert"] = 46
+        elif tamper_case == "qcap_injected_exceeds_blocks":
+            ss["capacity_cap_sizes_injected"] = 46
+        elif tamper_case == "filtered_exceeds_total_sizes":
+            ss["total_sizes_filtered_by_capacity"] = ss["total_sizes_compared"] + 1
+        elif tamper_case == "filtered_below_reverts":
+            ss["total_sizes_filtered_by_capacity"] = 41
+        elif tamper_case == "bool_exhausted":
+            ss["blocks_capacity_exhausted"] = True
+        elif tamper_case == "neg_reverts":
+            ss["blocks_unbounded_would_revert"] = -1
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w42_cap_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--reth-route-arbiter-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()

@@ -244,6 +244,16 @@ _SIZE_SWEEP_OPTIMAL_ROUTE_KEYS = frozenset(
         "wsteth_two_hop",
     }
 )
+_SIZE_SWEEP_CAPACITY_KEYS = frozenset(
+    {
+        "capacity_mode",
+        "blocks_capacity_exhausted",
+        "blocks_unbounded_would_revert",
+        "capacity_cap_sizes_injected",
+        "total_sizes_filtered_by_capacity",
+    }
+)
+_SIZE_SWEEP_BOUNDED_CAPACITY_MODES = frozenset({"collateral", "collateral_plus_eip4895"})
 _CLOSEOUT_REGIME_KEYS = frozenset(
     {
         "unknown_base_fee_count",
@@ -3190,7 +3200,7 @@ def _parse_rust_size_sweep_shadow(
                 "total_python_us / total_rust_us"
             )
 
-    return {
+    out: dict[str, Any] = {
         "mode": "shadow",
         "blocks_compared": blocks_compared,
         "blocks_all_exact": blocks_all_exact,
@@ -3211,6 +3221,58 @@ def _parse_rust_size_sweep_shadow(
         "release_permitted": False,
         "promotion_evaluated": False,
     }
+    present_cap_keys = _SIZE_SWEEP_CAPACITY_KEYS.intersection(raw.keys())
+    if present_cap_keys:
+        if present_cap_keys != _SIZE_SWEEP_CAPACITY_KEYS:
+            missing_cap = sorted(_SIZE_SWEEP_CAPACITY_KEYS - present_cap_keys)
+            raise ValueError(f"{label} carries partial capacity fields; missing {missing_cap!r}")
+        capacity_mode = raw.get("capacity_mode")
+        if (
+            type(capacity_mode) is not str
+            or capacity_mode not in _SIZE_SWEEP_BOUNDED_CAPACITY_MODES
+        ):
+            raise ValueError(
+                f"{label}.capacity_mode must be in "
+                f"{sorted(_SIZE_SWEEP_BOUNDED_CAPACITY_MODES)!r}, got {capacity_mode!r}"
+            )
+        blocks_capacity_exhausted = _reth_req_nonneg_int(raw, "blocks_capacity_exhausted", label)
+        blocks_unbounded_would_revert = _reth_req_nonneg_int(
+            raw, "blocks_unbounded_would_revert", label
+        )
+        capacity_cap_sizes_injected = _reth_req_nonneg_int(
+            raw, "capacity_cap_sizes_injected", label
+        )
+        total_sizes_filtered_by_capacity = _reth_req_nonneg_int(
+            raw, "total_sizes_filtered_by_capacity", label
+        )
+        if blocks_capacity_exhausted > blocks_compared:
+            raise ValueError(f"{label}.blocks_capacity_exhausted exceeds blocks_compared")
+        if blocks_unbounded_would_revert > blocks_compared:
+            raise ValueError(f"{label}.blocks_unbounded_would_revert exceeds blocks_compared")
+        if blocks_capacity_exhausted > blocks_unbounded_would_revert:
+            raise ValueError(
+                f"{label}.blocks_capacity_exhausted exceeds blocks_unbounded_would_revert"
+            )
+        if blocks_capacity_exhausted > optimal_route_win_counts["none"]:
+            raise ValueError(
+                f"{label}.blocks_capacity_exhausted exceeds optimal_route_win_counts['none']"
+            )
+        if capacity_cap_sizes_injected > blocks_compared:
+            raise ValueError(f"{label}.capacity_cap_sizes_injected exceeds blocks_compared")
+        if total_sizes_filtered_by_capacity > total_sizes_compared:
+            raise ValueError(
+                f"{label}.total_sizes_filtered_by_capacity exceeds total_sizes_compared"
+            )
+        if total_sizes_filtered_by_capacity < blocks_unbounded_would_revert:
+            raise ValueError(
+                f"{label}.total_sizes_filtered_by_capacity is below blocks_unbounded_would_revert"
+            )
+        out["capacity_mode"] = capacity_mode
+        out["blocks_capacity_exhausted"] = blocks_capacity_exhausted
+        out["blocks_unbounded_would_revert"] = blocks_unbounded_would_revert
+        out["capacity_cap_sizes_injected"] = capacity_cap_sizes_injected
+        out["total_sizes_filtered_by_capacity"] = total_sizes_filtered_by_capacity
+    return out
 
 
 def _extract_route_arbiter_rust_parity(

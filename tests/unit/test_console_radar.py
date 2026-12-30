@@ -1,5 +1,6 @@
 """Drive the radar view with the exact JSON bytes returned by its six GET endpoints."""
 
+import copy
 import json
 import shutil
 import subprocess
@@ -30,6 +31,7 @@ from .test_server_radar_api import (
     _seal_artifact,
     _v1_report,
     _v2_report,
+    _valid_hexa_rust_parity,
     _valid_joint_block_rust_parity,
     _valid_joint_verdict_rust_parity,
     _valid_lifecycle_rust_parity,
@@ -2876,6 +2878,241 @@ for (const bad of badBundles) {
         cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         text=True,
         input=json.dumps({"w41": w41_bundle, "soloDiv": solo_div_bundle, "w39": w39_bundle}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_radar_view_wave42_capacity_bounded_size_sweep_dom_and_tamper_clearing(
+    tmp_path: Path,
+) -> None:
+    """Wave 42 capacity-bounded size_sweep renders cleanly with 0 innerHTML & wipes stale DOM."""
+    node = shutil.which("node")
+    assert node, "Node.js is required"
+    sources = dashboard_sources()
+    assert len(sources) == 12
+    assert "innerHTML" not in sources["radar.js"]
+
+    # 1. Wave 42 collateral-bounded bundle.
+    w42_col_report = _v2_report()
+    ss_col = _valid_size_sweep_rust_parity(blocks=30, divergent=False)
+    ss_col["optimal_route_win_counts"] = {
+        "direct_single": 5,
+        "direct_split": 0,
+        "light_inventory": 0,
+        "none": 20,
+        "wsteth_two_hop": 5,
+    }
+    ss_col["capacity_mode"] = "collateral"
+    ss_col["blocks_capacity_exhausted"] = 20
+    ss_col["blocks_unbounded_would_revert"] = 28
+    ss_col["capacity_cap_sizes_injected"] = 8
+    ss_col["total_sizes_filtered_by_capacity"] = 160
+    penta_30 = _valid_penta_rust_parity(blocks=30, joint_verdict_divergent=False)
+    w42_col_report["reth_route_arbiter"] = {
+        **_valid_reth_route_arbiter(joint=True),
+        "blocks_evaluated": 30,
+        "overlap_blocks_count": 30,
+        "route_win_counts": {
+            "direct_single": 10,
+            "direct_split": 0,
+            "light_inventory": 10,
+            "none": 0,
+            "wsteth_two_hop": 10,
+        },
+        "rust_parity": {
+            **penta_30,
+            "size_sweep": ss_col,
+            "all_matched": True,
+            "total_mismatches": 0,
+        },
+    }
+    w42_col_dir, _ = _write_radar_bundle(tmp_path / "radar-ui-w42-col", w42_col_report)
+    with _radar_client(tmp_path, w42_col_dir) as client:
+        w42_col_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Wave 42 collateral_plus_eip4895-bounded bundle.
+    w42_eip_report = copy.deepcopy(w42_col_report)
+    w42_eip_report["reth_route_arbiter"]["rust_parity"]["size_sweep"]["capacity_mode"] = (
+        "collateral_plus_eip4895"
+    )
+    w42_eip_dir, _ = _write_radar_bundle(tmp_path / "radar-ui-w42-eip", w42_eip_report)
+    with _radar_client(tmp_path, w42_eip_dir) as client:
+        w42_eip_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Legacy Wave 41 unbounded bundle (must omit all Wave 42 capacity labels).
+    w41_report = _v2_report()
+    w41_report["reth_route_arbiter"] = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": _valid_hexa_rust_parity(blocks=45, size_sweep_divergent=False),
+    }
+    w41_dir, _ = _write_radar_bundle(tmp_path / "radar-ui-w42-legacy-w41", w41_report)
+    with _radar_client(tmp_path, w41_dir) as client:
+        w41_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w42Col, w42Eip, w41} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w42Col['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w42Col;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines'
+      ? parsed.engines.reth_route_arbiter
+      : parsed.reth_route_arbiter;
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines'
+    ? parsed.engines.reth_route_arbiter
+    : parsed.reth_route_arbiter;
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w42Pattern = new RegExp([
+  'Capacity Mode',
+  'Reverts Prevented',
+  'Capacity-Exhausted Blocks',
+  'Boundary q_cap Injected',
+  'cap:collateral',
+  'capacity_mode=',
+  'reverts_prevented=',
+].join('|'));
+
+// 1. Wave 42 collateral mode renders all capacity telemetry cleanly.
+await loadRadar();
+const statsCol = text('reth-stats');
+assert.match(statsCol, /Capacity Mode/);
+assert.match(statsCol, /collateral \(filtered: 160\/210\)/);
+assert.match(statsCol, /Reverts Prevented \(Unbounded > Cap\)/);
+assert.match(statsCol, /28 \/ 30/);
+assert.match(statsCol, /Capacity-Exhausted Blocks/);
+assert.match(statsCol, /20 \/ 30/);
+assert.match(statsCol, /Boundary q_cap Injected/);
+assert.match(statsCol, /8 \/ 30/);
+assert.match(
+  text('reth-detail'),
+  new RegExp(
+    'capacity_mode=collateral, reverts_prevented=28, ' +
+    'capacity_exhausted=20, q_cap_injected=8, sizes_filtered=160',
+  ),
+);
+assert.match(text('reth-gates'), /Capacity Mode: collateral/);
+assert.match(text('reth-gates'), /cap:collateral/);
+assert.match(text('reth-gates'), /reverts_prevented=28\/30/);
+
+// 2. Wave 42 collateral_plus_eip4895 mode renders cleanly.
+bundle = w42Eip;
+await loadRadar();
+assert.match(text('reth-stats'), /collateral_plus_eip4895 \(filtered: 160\/210\)/);
+assert.match(text('reth-gates'), /cap:collateral_plus_eip4895/);
+
+// 3. Wave 41 unbounded bundle omits all Wave 42 capacity labels.
+bundle = w41;
+await loadRadar();
+assert.doesNotMatch(details(), w42Pattern);
+
+// 4. Fail-closed tamper matrix on Wave 42 capacity fields wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w42Col, ra => {
+    ra.rust_parity.size_sweep.capacity_mode = 'unbounded';
+  }),
+  mutateAllThree(w42Col, ra => {
+    ra.rust_parity.size_sweep.capacity_mode = 'live';
+  }),
+  mutateAllThree(w42Col, ra => {
+    delete ra.rust_parity.size_sweep.capacity_mode;
+  }),
+  mutateAllThree(w42Col, ra => {
+    delete ra.rust_parity.size_sweep.total_sizes_filtered_by_capacity;
+  }),
+  mutateAllThree(w42Col, ra => {
+    ra.rust_parity.size_sweep.total_sizes_filtered_by_capacity = 160.5;
+  }),
+  mutateAllThree(w42Col, ra => {
+    ra.rust_parity.size_sweep.blocks_capacity_exhausted = 29;
+  }),
+  mutateAllThree(w42Col, ra => {
+    ra.rust_parity.size_sweep.blocks_unbounded_would_revert = 31;
+  }),
+  mutateAllThree(w42Col, ra => {
+    ra.rust_parity.size_sweep.capacity_cap_sizes_injected = 31;
+  }),
+  mutateAllThree(w42Col, ra => {
+    ra.rust_parity.size_sweep.total_sizes_filtered_by_capacity = 211;
+  }),
+  mutateAllThree(w42Col, ra => {
+    ra.rust_parity.size_sweep.total_sizes_filtered_by_capacity = 27;
+  }),
+  mutateOne(w42Col, 'summary', ra => {
+    ra.rust_parity.size_sweep.blocks_unbounded_would_revert = 27;
+  }),
+  {...w42Col, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w42Col;
+  await loadRadar();
+  assert.match(text('reth-stats'), /Reverts Prevented \(Unbounded > Cap\)/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w42Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps({"w42Col": w42_col_bundle, "w42Eip": w42_eip_bundle, "w41": w41_bundle}),
         capture_output=True,
         timeout=10,
         check=False,

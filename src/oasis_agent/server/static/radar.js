@@ -74,6 +74,17 @@ const sizeSweepRouteKeys = [
   "none",
   "wsteth_two_hop",
 ];
+const sizeSweepCapacityKeys = [
+  "capacity_mode",
+  "blocks_capacity_exhausted",
+  "blocks_unbounded_would_revert",
+  "capacity_cap_sizes_injected",
+  "total_sizes_filtered_by_capacity",
+];
+const sizeSweepBoundedCapacityModes = new Set([
+  "collateral",
+  "collateral_plus_eip4895",
+]);
 const closeoutLegacyProgressKeys = [
   "runs_completed",
   "target_runs",
@@ -662,7 +673,30 @@ function isValidSizeSweepRustParity(ss, blocksEvaluated) {
   const expectedAll = ss.blocks_compared > 0 &&
     ss.blocks_mismatched === 0 &&
     ss.total_mismatches === 0;
-  return ss.all_exact_matched === expectedAll;
+  if (ss.all_exact_matched !== expectedAll) return false;
+
+  const presentCapKeys = sizeSweepCapacityKeys.filter(key => Object.hasOwn(ss, key));
+  if (presentCapKeys.length > 0) {
+    if (presentCapKeys.length !== sizeSweepCapacityKeys.length) return false;
+    if (
+      typeof ss.capacity_mode !== "string" ||
+      !sizeSweepBoundedCapacityModes.has(ss.capacity_mode) ||
+      !isNonNegSafeInt(ss.blocks_capacity_exhausted) ||
+      !isNonNegSafeInt(ss.blocks_unbounded_would_revert) ||
+      !isNonNegSafeInt(ss.capacity_cap_sizes_injected) ||
+      !isNonNegSafeInt(ss.total_sizes_filtered_by_capacity) ||
+      ss.blocks_capacity_exhausted > ss.blocks_compared ||
+      ss.blocks_unbounded_would_revert > ss.blocks_compared ||
+      ss.blocks_capacity_exhausted > ss.blocks_unbounded_would_revert ||
+      ss.blocks_capacity_exhausted > ss.optimal_route_win_counts.none ||
+      ss.capacity_cap_sizes_injected > ss.blocks_compared ||
+      ss.total_sizes_filtered_by_capacity > ss.total_sizes_compared ||
+      ss.total_sizes_filtered_by_capacity < ss.blocks_unbounded_would_revert
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function isValidRouteArbiterRustParity(rp, blocksEvaluated) {
@@ -1795,11 +1829,19 @@ function formatRouteArbiterParityText(rp) {
   }
   if (rp.size_sweep) {
     const ss = rp.size_sweep;
+    const capSuffix = Object.hasOwn(ss, "capacity_mode")
+      ? `, capacity_mode=${ss.capacity_mode}, ` +
+        `reverts_prevented=${fmtInt(ss.blocks_unbounded_would_revert)}, ` +
+        `capacity_exhausted=${fmtInt(ss.blocks_capacity_exhausted)}, ` +
+        `q_cap_injected=${fmtInt(ss.capacity_cap_sizes_injected)}, ` +
+        `sizes_filtered=${fmtInt(ss.total_sizes_filtered_by_capacity)}`
+      : "";
     parts.push(
       `single_ffi_size_sweep=${fmtInt(ss.blocks_all_exact)}/${fmtInt(ss.blocks_compared)} ` +
       `(sizes=${fmtInt(ss.total_sizes_compared)}, ` +
       `beats_fixed=${fmtInt(ss.optimal_size_beats_fixed_probe_blocks)}, ` +
-      `eip4895_injected=${fmtInt(ss.eip4895_predicted_sizes_injected)}, ` +
+      `eip4895_injected=${fmtInt(ss.eip4895_predicted_sizes_injected)}` +
+      `${capSuffix}, ` +
       `${fmtInt(ss.total_mismatches)} mismatches, ` +
       `median py=${fmtInt(ss.median_python_us)} µs / rust=${fmtInt(ss.median_rust_us)} µs, speedup=${formatSpeedupRatio(ss.speedup_ratio)})`
     );
@@ -1912,6 +1954,9 @@ function formatRouteArbiterParityBadges(rp) {
         ? `1-FFI Size Sweep (7-size): exact (${fmtInt(ss.median_rust_us)} µs)`
         : `1-FFI Size Sweep (7-size): ${fmtInt(ss.total_mismatches)} mismatches`
     ));
+    if (Object.hasOwn(ss, "capacity_mode")) {
+      badges.push(badgeHtml(`Capacity Mode: ${ss.capacity_mode}`));
+    }
   }
   return badges.join(" ");
 }
@@ -2013,6 +2058,27 @@ function renderRethBurn(rethBurn) {
         label: formatRouteArbiterParityCardLabel(ra.rust_parity),
         value: formatRouteArbiterParityCardValue(ra.rust_parity),
       });
+      if (ra.rust_parity.size_sweep && Object.hasOwn(ra.rust_parity.size_sweep, "capacity_mode")) {
+        const ss = ra.rust_parity.size_sweep;
+        statsCards.push(
+          {
+            label: "Capacity Mode",
+            value: `${ss.capacity_mode} (filtered: ${fmtInt(ss.total_sizes_filtered_by_capacity)}/${fmtInt(ss.total_sizes_compared)})`,
+          },
+          {
+            label: "Reverts Prevented (Unbounded > Cap)",
+            value: `${fmtInt(ss.blocks_unbounded_would_revert)} / ${fmtInt(ss.blocks_compared)}`,
+          },
+          {
+            label: "Capacity-Exhausted Blocks",
+            value: `${fmtInt(ss.blocks_capacity_exhausted)} / ${fmtInt(ss.blocks_compared)}`,
+          },
+          {
+            label: "Boundary q_cap Injected",
+            value: `${fmtInt(ss.capacity_cap_sizes_injected)} / ${fmtInt(ss.blocks_compared)}`,
+          },
+        );
+      }
     }
   }
   if (ol?.available) {
@@ -2245,24 +2311,38 @@ function renderRethBurn(rethBurn) {
       }
       if (ra.rust_parity?.size_sweep) {
         const ss = ra.rust_parity.size_sweep;
-        const ssBadge = ss.all_exact_matched
+        const capBadge = Object.hasOwn(ss, "capacity_mode")
+          ? ` ${badgeHtml(`cap:${ss.capacity_mode}`)}`
+          : "";
+        const ssBadge = (ss.all_exact_matched
           ? `${badgeHtml("pass")} ${badgeHtml("0 mismatches")} ${badgeHtml(`${fmtInt(ss.median_rust_us)} µs`)}`
-          : `${badgeHtml("fail")} ${badgeHtml(`${fmtInt(ss.total_mismatches)} mismatches`)}`;
+          : `${badgeHtml("fail")} ${badgeHtml(`${fmtInt(ss.total_mismatches)} mismatches`)}`) + capBadge;
         const ssWinsText = formatRouteWins(ss.optimal_route_win_counts);
-        const ssDetail = [
+        const ssDetailParts = [
           `blocks=${fmtInt(ss.blocks_all_exact)}/${fmtInt(ss.blocks_compared)}`,
           `sizes=${fmtInt(ss.total_sizes_compared)}`,
           `wins=[${ssWinsText}]`,
           `beats_fixed=${fmtInt(ss.optimal_size_beats_fixed_probe_blocks)}`,
           `eip4895_injected=${fmtInt(ss.eip4895_predicted_sizes_injected)}`,
+        ];
+        if (Object.hasOwn(ss, "capacity_mode")) {
+          ssDetailParts.push(
+            `capacity_mode=${ss.capacity_mode}`,
+            `reverts_prevented=${fmtInt(ss.blocks_unbounded_would_revert)}/${fmtInt(ss.blocks_compared)}`,
+            `capacity_exhausted=${fmtInt(ss.blocks_capacity_exhausted)}/${fmtInt(ss.blocks_compared)}`,
+            `q_cap_injected=${fmtInt(ss.capacity_cap_sizes_injected)}`,
+            `sizes_filtered=${fmtInt(ss.total_sizes_filtered_by_capacity)}/${fmtInt(ss.total_sizes_compared)}`,
+          );
+        }
+        ssDetailParts.push(
           `mismatches=${fmtInt(ss.total_mismatches)}`,
           `median py=${fmtInt(ss.median_python_us)} µs / rust=${fmtInt(ss.median_rust_us)} µs`,
           `speedup=${formatSpeedupRatio(ss.speedup_ratio)}`,
-        ].join(" · ");
+        );
         tableRows.push([
           esc("Route Arbiter · 1-FFI Size Sweep (7-size)"),
           `${badgeHtml(shadowNonDirectBadge)} ${ssBadge}`,
-          esc(ssDetail),
+          esc(ssDetailParts.join(" · ")),
         ]);
       }
     } else {
