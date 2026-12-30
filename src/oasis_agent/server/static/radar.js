@@ -550,6 +550,7 @@ const inflowTaxonomyTopSenderKeys = [
 ];
 const saturnScanModes = new Set(["all", "latest", "strided"]);
 const saturnScanSourceKinds = new Set(["megapool", "node_distributor"]);
+const saturnScanLockReason = "pending_validator_exit";
 const saturnScanMaxNodesCap = 10_000;
 const saturnScanMinGasCost = 1;
 const saturnScanMaxGasCost = 1_000_000;
@@ -593,6 +594,9 @@ const saturnScanSummaryKeys = [
   "megapools_distributable",
   "megapool_distributable_eth_wei",
   "megapool_protocol_share_eth_wei",
+  "megapools_exit_locked",
+  "megapool_exit_locked_distributable_eth_wei",
+  "megapool_exit_locked_protocol_share_eth_wei",
   "megapool_refund_balance_eth_wei",
   "node_distributors_initialised",
   "node_distributors_with_balance",
@@ -612,10 +616,26 @@ const saturnScanCandidateKeys = [
   "protocol_share_eth_wei",
   "refund_value_wei",
   "active_validator_count",
+  "exiting_validator_count",
   "debt_wei",
   "gas_cost",
   "breakeven_base_fee_wei",
   "allowlisted",
+];
+const saturnScanExitLockedKeys = [
+  "address",
+  "node_address",
+  "source_kind",
+  "eth_balance_wei",
+  "distributable_balance_wei",
+  "protocol_share_eth_wei",
+  "refund_value_wei",
+  "active_validator_count",
+  "exiting_validator_count",
+  "debt_wei",
+  "gas_cost",
+  "breakeven_base_fee_wei",
+  "lock_reason",
 ];
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
@@ -3221,7 +3241,8 @@ function isValidSaturnInflowScan(section) {
       section.provenance == null &&
       section.protocol_state == null &&
       section.summary == null &&
-      section.candidates == null;
+      section.candidates == null &&
+      section.exit_locked_megapools == null;
   }
   if (
     section.schema !== "oasis.reth-saturn-inflow-scan.v1" ||
@@ -3300,7 +3321,14 @@ function isValidSaturnInflowScan(section) {
 
   const s = section.summary;
   const cands = section.candidates;
-  if (!hasExactKeys(s, saturnScanSummaryKeys) || !Array.isArray(cands)) return false;
+  const locked = section.exit_locked_megapools;
+  if (
+    !hasExactKeys(s, saturnScanSummaryKeys) ||
+    !Array.isArray(cands) ||
+    !Array.isArray(locked)
+  ) {
+    return false;
+  }
 
   if (
     !isNonNegSafeInt(s.megapools_deployed) ||
@@ -3310,6 +3338,9 @@ function isValidSaturnInflowScan(section) {
     !isNonNegSafeInt(s.megapools_distributable) ||
     !isUintStr(s.megapool_distributable_eth_wei) ||
     !isUintStr(s.megapool_protocol_share_eth_wei) ||
+    !isNonNegSafeInt(s.megapools_exit_locked) ||
+    !isUintStr(s.megapool_exit_locked_distributable_eth_wei) ||
+    !isUintStr(s.megapool_exit_locked_protocol_share_eth_wei) ||
     !isUintStr(s.megapool_refund_balance_eth_wei) ||
     !isNonNegSafeInt(s.node_distributors_initialised) ||
     !isNonNegSafeInt(s.node_distributors_with_balance) ||
@@ -3325,6 +3356,8 @@ function isValidSaturnInflowScan(section) {
 
   const mpDistWei = BigInt(s.megapool_distributable_eth_wei);
   const mpProtoWei = BigInt(s.megapool_protocol_share_eth_wei);
+  const mpLockDistWei = BigInt(s.megapool_exit_locked_distributable_eth_wei);
+  const mpLockProtoWei = BigInt(s.megapool_exit_locked_protocol_share_eth_wei);
   const mpRefWei = BigInt(s.megapool_refund_balance_eth_wei);
   const ndDistWei = BigInt(s.node_distributor_distributable_eth_wei);
   const ndProtoWei = BigInt(s.node_distributor_protocol_share_eth_wei);
@@ -3333,11 +3366,15 @@ function isValidSaturnInflowScan(section) {
   if (
     s.megapools_deployed > ps.nodes_scanned ||
     s.megapools_with_balance > s.megapools_deployed ||
-    s.megapools_refund_only + s.megapools_distributable > s.megapools_with_balance ||
+    s.megapools_refund_only + s.megapools_distributable + s.megapools_exit_locked >
+      s.megapools_with_balance ||
     (s.megapools_deployed === 0 && (s.megapools_active_validators_total !== 0 || mpRefWei !== 0n)) ||
     mpProtoWei > mpDistWei ||
     (s.megapools_distributable === 0 && (mpDistWei !== 0n || mpProtoWei !== 0n)) ||
     (s.megapools_distributable > 0 && mpProtoWei < BigInt(s.megapools_distributable)) ||
+    mpLockProtoWei > mpLockDistWei ||
+    (s.megapools_exit_locked === 0 && (mpLockDistWei !== 0n || mpLockProtoWei !== 0n)) ||
+    (s.megapools_exit_locked > 0 && mpLockProtoWei < BigInt(s.megapools_exit_locked)) ||
     (prov.skip_node_distributors && s.node_distributors_initialised !== 0) ||
     s.node_distributors_initialised > ps.nodes_scanned ||
     s.node_distributors_with_balance > s.node_distributors_initialised ||
@@ -3355,7 +3392,7 @@ function isValidSaturnInflowScan(section) {
   }
 
   const expectedLen = Math.min(s.total_distributable_candidates, saturnScanMaxCandidates);
-  if (cands.length !== expectedLen) return false;
+  if (cands.length !== expectedLen || locked.length !== s.megapools_exit_locked) return false;
 
   const baseFeeWei = BigInt(prov.base_fee_per_gas_wei);
   const seenAddrs = new Set();
@@ -3392,6 +3429,7 @@ function isValidSaturnInflowScan(section) {
       !posUintStrPattern.test(row.protocol_share_eth_wei) ||
       !isUintStr(row.refund_value_wei) ||
       !isNonNegSafeInt(row.active_validator_count) ||
+      row.exiting_validator_count !== 0 ||
       !isUintStr(row.debt_wei) ||
       !isPosSafeInt(row.gas_cost) ||
       !isUintStr(row.breakeven_base_fee_wei) ||
@@ -3450,9 +3488,71 @@ function isValidSaturnInflowScan(section) {
     if (beWei >= baseFeeWei) passCount += 1;
   }
 
+  let prevLockProto = null;
+  let prevLockAddr = null;
+  let lockDistSum = 0n;
+  let lockProtoSum = 0n;
+  let lockRefSum = 0n;
+  let lockValSum = 0;
+
+  for (const row of locked) {
+    if (
+      !hasExactKeys(row, saturnScanExitLockedKeys) ||
+      typeof row.address !== "string" ||
+      !lowerAddrPattern.test(row.address) ||
+      row.address === depositProbeZeroAddr ||
+      seenAddrs.has(row.address) ||
+      typeof row.node_address !== "string" ||
+      !lowerAddrPattern.test(row.node_address) ||
+      row.node_address === depositProbeZeroAddr ||
+      row.source_kind !== "megapool" ||
+      typeof row.eth_balance_wei !== "string" ||
+      !posUintStrPattern.test(row.eth_balance_wei) ||
+      typeof row.distributable_balance_wei !== "string" ||
+      !posUintStrPattern.test(row.distributable_balance_wei) ||
+      typeof row.protocol_share_eth_wei !== "string" ||
+      !posUintStrPattern.test(row.protocol_share_eth_wei) ||
+      !isUintStr(row.refund_value_wei) ||
+      !isNonNegSafeInt(row.active_validator_count) ||
+      !isPosSafeInt(row.exiting_validator_count) ||
+      !isUintStr(row.debt_wei) ||
+      row.gas_cost !== prov.megapool_gas_cost ||
+      !isUintStr(row.breakeven_base_fee_wei) ||
+      row.lock_reason !== saturnScanLockReason
+    ) {
+      return false;
+    }
+
+    const ethWei = BigInt(row.eth_balance_wei);
+    const distWei = BigInt(row.distributable_balance_wei);
+    const protoWei = BigInt(row.protocol_share_eth_wei);
+    const refWei = BigInt(row.refund_value_wei);
+    const beWei = BigInt(row.breakeven_base_fee_wei);
+    const gasBi = BigInt(row.gas_cost);
+    if (protoWei < 1n || protoWei > distWei || distWei > ethWei) return false;
+    if (beWei !== (protoWei * 100n) / (10_000n * gasBi)) return false;
+
+    if (prevLockProto !== null) {
+      const ordered =
+        prevLockProto > protoWei ||
+        (prevLockProto === protoWei && prevLockAddr < row.address);
+      if (!ordered) return false;
+    }
+    prevLockProto = protoWei;
+    prevLockAddr = row.address;
+    seenAddrs.add(row.address);
+    lockDistSum += distWei;
+    lockProtoSum += protoWei;
+    lockRefSum += refWei;
+    lockValSum += row.active_validator_count;
+  }
+
+  if (lockDistSum !== mpLockDistWei || lockProtoSum !== mpLockProtoWei) {
+    return false;
+  }
   if (
-    mpValSum > s.megapools_active_validators_total ||
-    mpRefSum + BigInt(s.megapools_refund_only) > mpRefWei
+    mpValSum + lockValSum > s.megapools_active_validators_total ||
+    mpRefSum + lockRefSum + BigInt(s.megapools_refund_only) > mpRefWei
   ) {
     return false;
   }
@@ -4251,17 +4351,25 @@ function renderRethBurn(rethBurn) {
     const ps = sat.protocol_state;
     const s = sat.summary;
     const top0 = sat.candidates[0] ?? null;
+    const topLocked = sat.exit_locked_megapools[0] ?? null;
     const topText = top0
       ? `${top0.source_kind} ${short(top0.address, 12)} · ${formatWeiToEth6(top0.protocol_share_eth_wei)} ETH @ ${fmtInt(top0.gas_cost)} gas (BE ${formatWeiToGwei3(top0.breakeven_base_fee_wei)} gwei)`
       : "None";
+    const lockText = topLocked
+      ? `${fmtInt(s.megapools_exit_locked)} MPs · ${formatWeiToEth6(s.megapool_exit_locked_protocol_share_eth_wei)} ETH rETH (${formatWeiToEth6(s.megapool_exit_locked_distributable_eth_wei)} ETH dist) · top ${short(topLocked.address, 12)} (${fmtInt(topLocked.exiting_validator_count)} exiting)`
+      : "0 locked MPs · 0.000000 ETH";
     statsCards.push(
       {
         label: "Saturn-1 Live Scan (Nodes / Megapools / NodeDist)",
-        value: `${fmtInt(ps.nodes_scanned)}/${fmtInt(ps.total_nodes_onchain)} nodes (${prov.scan_mode}) · ${fmtInt(s.megapools_deployed)} MPs (${fmtInt(s.megapools_active_validators_total)} vals, ${fmtInt(s.megapools_distributable)} dist) · ${fmtInt(s.node_distributors_initialised)} NDs (${fmtInt(s.node_distributors_distributable)} dist)`,
+        value: `${fmtInt(ps.nodes_scanned)}/${fmtInt(ps.total_nodes_onchain)} nodes (${prov.scan_mode}) · ${fmtInt(s.megapools_deployed)} MPs (${fmtInt(s.megapools_active_validators_total)} vals, ${fmtInt(s.megapools_distributable)} dist, ${fmtInt(s.megapools_exit_locked)} exit-locked) · ${fmtInt(s.node_distributors_initialised)} NDs (${fmtInt(s.node_distributors_distributable)} dist)`,
       },
       {
         label: "Saturn-1 Distributable rETH Share & 100 bps BE",
         value: `${fmtInt(s.total_distributable_candidates)} cands · ${formatWeiToEth6(s.total_protocol_share_eth_wei)} ETH (MP ${formatWeiToEth6(s.megapool_protocol_share_eth_wei)} · ND ${formatWeiToEth6(s.node_distributor_protocol_share_eth_wei)}) · >=100bps BE: ${fmtInt(s.candidates_exceeding_100bps_breakeven)}/${fmtInt(s.total_distributable_candidates)}`,
+      },
+      {
+        label: "Saturn-1 Exit-Locked Unlock Watchlist",
+        value: lockText,
       },
       {
         label: "Saturn-1 Top Rational Candidate (ETH / Gas)",
@@ -5059,10 +5167,11 @@ function renderRethBurn(rethBurn) {
       const ps = sat.protocol_state;
       const s = sat.summary;
       const top0 = sat.candidates[0] ?? null;
+      const topLocked = sat.exit_locked_megapools[0] ?? null;
       const satSummary = [
         `block=${fmtInt(prov.block_number)} (${prov.scan_mode})`,
         `nodes=${fmtInt(ps.nodes_scanned)}/${fmtInt(ps.total_nodes_onchain)}`,
-        `megapools=${fmtInt(s.megapools_deployed)} (vals=${fmtInt(s.megapools_active_validators_total)}, bal=${fmtInt(s.megapools_with_balance)}, refund_only=${fmtInt(s.megapools_refund_only)}, dist=${fmtInt(s.megapools_distributable)})`,
+        `megapools=${fmtInt(s.megapools_deployed)} (vals=${fmtInt(s.megapools_active_validators_total)}, bal=${fmtInt(s.megapools_with_balance)}, refund_only=${fmtInt(s.megapools_refund_only)}, dist=${fmtInt(s.megapools_distributable)}, exit_locked=${fmtInt(s.megapools_exit_locked)})`,
         `node_dist=${fmtInt(s.node_distributors_initialised)} (bal=${fmtInt(s.node_distributors_with_balance)}, dist=${fmtInt(s.node_distributors_distributable)})`,
         `rpc_reqs=${fmtInt(prov.requests_used)} (cost=${fmtInt(prov.rpc_cost_usd_micros)} micros)`,
       ].join(" · ");
@@ -5070,11 +5179,15 @@ function renderRethBurn(rethBurn) {
         `total_proto=${formatWeiToEth6(s.total_protocol_share_eth_wei)} ETH`,
         `mp_proto=${formatWeiToEth6(s.megapool_protocol_share_eth_wei)} ETH (refund=${formatWeiToEth6(s.megapool_refund_balance_eth_wei)} ETH)`,
         `nd_proto=${formatWeiToEth6(s.node_distributor_protocol_share_eth_wei)} ETH`,
+        `exit_locked=${fmtInt(s.megapools_exit_locked)} (${formatWeiToEth6(s.megapool_exit_locked_protocol_share_eth_wei)} ETH rETH / ${formatWeiToEth6(s.megapool_exit_locked_distributable_eth_wei)} ETH dist)`,
         `gas=${fmtInt(prov.megapool_gas_cost)}/${fmtInt(prov.node_distributor_gas_cost)}`,
         `be_100bps=${fmtInt(s.candidates_exceeding_100bps_breakeven)}/${fmtInt(s.total_distributable_candidates)} (base_fee=${formatWeiToGwei3(prov.base_fee_per_gas_wei)} gwei)`,
         top0
           ? `top1=${top0.source_kind}:${short(top0.address, 12)} (${formatWeiToEth6(top0.protocol_share_eth_wei)} ETH, BE ${formatWeiToGwei3(top0.breakeven_base_fee_wei)} gwei)`
           : "top1=none",
+        topLocked
+          ? `top_locked=${short(topLocked.address, 12)} (${formatWeiToEth6(topLocked.protocol_share_eth_wei)} ETH, exiting=${fmtInt(topLocked.exiting_validator_count)})`
+          : "top_locked=none",
       ].join(" · ");
       detailLines.push(
         `Saturn-1 Pending-Rewards Scan [${shadowNonDirectBadge}] · ${satSummary} · sha256=${short(sat.report_sha256, 12)}`
@@ -5086,6 +5199,7 @@ function renderRethBurn(rethBurn) {
           [
             badgeHtml(shadowNonDirectBadge),
             badgeHtml(`MP=${fmtInt(s.megapools_distributable)}/${fmtInt(s.megapools_deployed)}`),
+            badgeHtml(`lock=${fmtInt(s.megapools_exit_locked)}`),
             badgeHtml(`ND=${fmtInt(s.node_distributors_distributable)}/${fmtInt(s.node_distributors_initialised)}`),
             badgeHtml(`cands=${fmtInt(s.total_distributable_candidates)}`),
           ].join(" "),
@@ -5096,6 +5210,7 @@ function renderRethBurn(rethBurn) {
           [
             badgeHtml(shadowNonDirectBadge),
             badgeHtml(`proto=${formatWeiToEth6(s.total_protocol_share_eth_wei)} ETH`),
+            badgeHtml(`lock=${formatWeiToEth6(s.megapool_exit_locked_protocol_share_eth_wei)} ETH`),
             badgeHtml(`BE=${fmtInt(s.candidates_exceeding_100bps_breakeven)}/${fmtInt(s.total_distributable_candidates)}`),
           ].join(" "),
           esc(satEcon),

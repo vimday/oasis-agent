@@ -3466,6 +3466,55 @@ def test_candidates_from_saturn_and_active_minipool_scan_reports_and_fail_closed
     with pytest.raises(ValueError, match="evidence_digest_sha256"):
         candidates_from_saturn_scan_report(_reseal(bad_ev))
 
+    # Full exit-locked schema compatibility: callable candidates extract cleanly,
+    # exit_locked_megapools are never admitted, and tamper fails closed.
+    saturn_with_exit_locked = copy.deepcopy(saturn_report)
+    for row in saturn_with_exit_locked["candidates"]:
+        row["exiting_validator_count"] = 0
+    saturn_with_exit_locked["summary"]["megapools_exit_locked"] = 1
+    saturn_with_exit_locked["summary"]["megapool_exit_locked_distributable_eth_wei"] = str(4 * WAD)
+    saturn_with_exit_locked["summary"]["megapool_exit_locked_protocol_share_eth_wei"] = str(3 * WAD)
+    saturn_with_exit_locked["exit_locked_megapools"] = [
+        {
+            "address": _mp_addr(899),
+            "node_address": _mp_addr(898),
+            "source_kind": "megapool",
+            "eth_balance_wei": str(4 * WAD),
+            "distributable_balance_wei": str(4 * WAD),
+            "protocol_share_eth_wei": str(3 * WAD),
+            "refund_value_wei": "0",
+            "active_validator_count": 50,
+            "exiting_validator_count": 50,
+            "debt_wei": "0",
+            "gas_cost": WAVE47_MEGAPOOL_1D_GAS,
+            "breakeven_base_fee_wei": str((3 * WAD * 100) // (10_000 * WAVE47_MEGAPOOL_1D_GAS)),
+            "lock_reason": "pending_validator_exit",
+        }
+    ]
+    extracted_locked_compat = candidates_from_saturn_scan_report(_reseal(saturn_with_exit_locked))
+    assert len(extracted_locked_compat) == 2
+    assert _mp_addr(899) not in {c.address for c in extracted_locked_compat}
+
+    bad_cand_exiting = copy.deepcopy(saturn_with_exit_locked)
+    bad_cand_exiting["candidates"][0]["exiting_validator_count"] = 1
+    with pytest.raises(ValueError, match="exiting_validator_count"):
+        candidates_from_saturn_scan_report(_reseal(bad_cand_exiting))
+
+    bad_locked_exiting = copy.deepcopy(saturn_with_exit_locked)
+    bad_locked_exiting["exit_locked_megapools"][0]["exiting_validator_count"] = 0
+    with pytest.raises(ValueError, match="exiting_validator_count"):
+        candidates_from_saturn_scan_report(_reseal(bad_locked_exiting))
+
+    bad_locked_reason = copy.deepcopy(saturn_with_exit_locked)
+    bad_locked_reason["exit_locked_megapools"][0]["lock_reason"] = "other"
+    with pytest.raises(ValueError, match="lock_reason"):
+        candidates_from_saturn_scan_report(_reseal(bad_locked_reason))
+
+    bad_locked_collision = copy.deepcopy(saturn_with_exit_locked)
+    bad_locked_collision["exit_locked_megapools"][0]["address"] = _mp_addr(801)
+    with pytest.raises(ValueError, match="duplicate or colliding"):
+        candidates_from_saturn_scan_report(_reseal(bad_locked_collision))
+
     # Fail-closed tamper vectors for active minipool scan loader:
     with pytest.raises(ValueError, match="source_kind"):
         candidates_from_active_minipool_scan_report(active_mp_report, source_kind="megapool")

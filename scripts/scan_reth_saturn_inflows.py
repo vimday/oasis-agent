@@ -12,8 +12,12 @@ Empirically verified Mainnet domain invariants (Ethereum Mainnet Osaka block 26.
   ``(node_rewards_wei, voter_rewards_wei, pdao_rewards_wei, reth_rewards_wei)`` whose sum equals
   ``RocketMegapool.getPendingRewards()`` with ``0 <= reth_rewards_wei <= pending_rewards_wei <=
   eth_balance_wei``. Word 3 (``reth_rewards_wei``) is the exact rETH collateral share to 0 wei.
-- Deployed Megapools are partitioned into 4 mutually-exclusive classes:
-  ``distributable`` (``reth_rewards_wei > 0``),
+- Deployed Megapools are partitioned into 5 mutually-exclusive classes:
+  ``distributable`` (``reth_rewards_wei > 0 and exiting_validator_count == 0``, immediately
+  callable via ``RocketMegapoolDelegate.distribute()``),
+  ``exit_locked`` (``reth_rewards_wei > 0 and exiting_validator_count > 0``, where
+  ``distribute()`` reverts with ``"Pending validator exit"`` until ``notifyFinalBalance`` drops
+  ``exiting_validator_count`` to ``0`` and unlocks accumulated rewards at block ``H+0``),
   ``refund_only`` (``eth_balance_wei > 0 and pending_rewards_wei == 0 and refund_value_wei > 0``),
   ``zero_balance`` (``eth_balance_wei == 0``), and
   ``other_non_distributable`` (remaining).
@@ -115,6 +119,7 @@ SEL_GET_PENDING_REWARDS: Final[str] = "0x" + keccak(b"getPendingRewards()")[:4].
 SEL_CALCULATE_PENDING_REWARDS: Final[str] = "0x" + keccak(b"calculatePendingRewards()")[:4].hex()
 SEL_GET_REFUND_VALUE: Final[str] = "0x" + keccak(b"getRefundValue()")[:4].hex()
 SEL_GET_ACTIVE_VALIDATOR_COUNT: Final[str] = "0x" + keccak(b"getActiveValidatorCount()")[:4].hex()
+SEL_GET_EXITING_VALIDATOR_COUNT: Final[str] = "0x" + keccak(b"getExitingValidatorCount()")[:4].hex()
 SEL_GET_DEBT: Final[str] = "0x" + keccak(b"getDebt()")[:4].hex()
 
 SEL_GET_USER_SHARE: Final[str] = "0x" + keccak(b"getUserShare()")[:4].hex()
@@ -142,6 +147,9 @@ _SEL_GET_REFUND_VALUE_BYTES: Final[bytes] = bytes.fromhex(SEL_GET_REFUND_VALUE[2
 _SEL_GET_ACTIVE_VALIDATOR_COUNT_BYTES: Final[bytes] = bytes.fromhex(
     SEL_GET_ACTIVE_VALIDATOR_COUNT[2:]
 )
+_SEL_GET_EXITING_VALIDATOR_COUNT_BYTES: Final[bytes] = bytes.fromhex(
+    SEL_GET_EXITING_VALIDATOR_COUNT[2:]
+)
 _SEL_GET_DEBT_BYTES: Final[bytes] = bytes.fromhex(SEL_GET_DEBT[2:])
 _SEL_GET_USER_SHARE_BYTES: Final[bytes] = bytes.fromhex(SEL_GET_USER_SHARE[2:])
 _SEL_GET_NODE_SHARE_BYTES: Final[bytes] = bytes.fromhex(SEL_GET_NODE_SHARE[2:])
@@ -158,6 +166,7 @@ MAX_SOURCE_GAS_COST: Final[int] = 1_000_000
 
 SCAN_MODES: Final[frozenset[str]] = frozenset({"all", "latest", "strided"})
 SOURCE_KINDS: Final[frozenset[str]] = frozenset({"megapool", "node_distributor"})
+LOCK_REASON_PENDING_VALIDATOR_EXIT: Final[str] = "pending_validator_exit"
 
 MAX_NODES_SAFETY_CAP: Final[int] = 10_000
 
@@ -192,7 +201,7 @@ MAX_RETAINED_CANDIDATES: Final[int] = 256
 
 _RESOLVE_CONTRACT_CALLS: Final[int] = 4
 _PROTOCOL_STATE_CALLS: Final[int] = 5
-_MEGAPOOL_STATE_CALLS: Final[int] = 6
+_MEGAPOOL_STATE_CALLS: Final[int] = 7
 _DISTRIBUTOR_SHARE_CALLS: Final[int] = 2
 
 ALLOWED_METHODS: Final[frozenset[str]] = frozenset(
@@ -219,6 +228,7 @@ _REPORT_KEYS: Final[frozenset[str]] = frozenset(
         "protocol_state",
         "summary",
         "candidates",
+        "exit_locked_megapools",
         "evidence",
         "execution_eligible",
         "release_permitted",
@@ -271,6 +281,9 @@ _SUMMARY_KEYS: Final[frozenset[str]] = frozenset(
         "megapools_distributable",
         "megapool_distributable_eth_wei",
         "megapool_protocol_share_eth_wei",
+        "megapools_exit_locked",
+        "megapool_exit_locked_distributable_eth_wei",
+        "megapool_exit_locked_protocol_share_eth_wei",
         "megapool_refund_balance_eth_wei",
         "node_distributors_initialised",
         "node_distributors_with_balance",
@@ -292,10 +305,28 @@ _CANDIDATE_KEYS: Final[frozenset[str]] = frozenset(
         "protocol_share_eth_wei",
         "refund_value_wei",
         "active_validator_count",
+        "exiting_validator_count",
         "debt_wei",
         "gas_cost",
         "breakeven_base_fee_wei",
         "allowlisted",
+    }
+)
+_EXIT_LOCKED_MEGAPOOL_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "address",
+        "node_address",
+        "source_kind",
+        "eth_balance_wei",
+        "distributable_balance_wei",
+        "protocol_share_eth_wei",
+        "refund_value_wei",
+        "active_validator_count",
+        "exiting_validator_count",
+        "debt_wei",
+        "gas_cost",
+        "breakeven_base_fee_wei",
+        "lock_reason",
     }
 )
 _EVIDENCE_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
@@ -675,6 +706,17 @@ def _compare_candidate_rows(left: Mapping[str, Any], right: Mapping[str, Any]) -
 def sort_candidates(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Return deterministically sorted copy of candidate dicts using exact rational ordering."""
     return [dict(item) for item in sorted(rows, key=functools.cmp_to_key(_compare_candidate_rows))]
+
+
+def sort_exit_locked_megapools(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Return deterministically sorted copy of exit-locked Megapools (desc share, asc address)."""
+    return [
+        dict(item)
+        for item in sorted(
+            rows,
+            key=lambda row: (-int(row["protocol_share_eth_wei"]), str(row["address"])),
+        )
+    ]
 
 
 def plan_node_pages(
@@ -1485,8 +1527,12 @@ def scan_saturn_inflows(
         megapools_distributable = 0
         megapool_distributable_eth_wei = 0
         megapool_protocol_share_eth_wei = 0
+        megapools_exit_locked = 0
+        megapool_exit_locked_distributable_eth_wei = 0
+        megapool_exit_locked_protocol_share_eth_wei = 0
         megapool_refund_balance_eth_wei = 0
         raw_candidates: list[dict[str, Any]] = []
+        raw_exit_locked: list[dict[str, Any]] = []
 
         if deployed_megapools:
             mp_per_call = min(batch_size, MAX_MEGAPOOLS_PER_MULTICALL)
@@ -1506,6 +1552,7 @@ def scan_saturn_inflows(
                         (mp_addr, False, _SEL_CALCULATE_PENDING_REWARDS_BYTES),
                         (mp_addr, False, _SEL_GET_REFUND_VALUE_BYTES),
                         (mp_addr, False, _SEL_GET_ACTIVE_VALIDATOR_COUNT_BYTES),
+                        (mp_addr, False, _SEL_GET_EXITING_VALIDATOR_COUNT_BYTES),
                         (mp_addr, False, _SEL_GET_DEBT_BYTES),
                     )
                 )
@@ -1538,7 +1585,10 @@ def scan_saturn_inflows(
                     active_validator_count = decode_word_uint256(
                         chunk[4][1], f"{mp_addr}.getActiveValidatorCount"
                     )
-                    debt_wei = decode_word_uint256(chunk[5][1], f"{mp_addr}.getDebt")
+                    exiting_validator_count = decode_word_uint256(
+                        chunk[5][1], f"{mp_addr}.getExitingValidatorCount"
+                    )
+                    debt_wei = decode_word_uint256(chunk[6][1], f"{mp_addr}.getDebt")
 
                     split_sum = (
                         node_rewards_wei + voter_rewards_wei + pdao_rewards_wei + reth_rewards_wei
@@ -1561,27 +1611,49 @@ def scan_saturn_inflows(
                         megapools_with_balance += 1
 
                     if reth_rewards_wei > 0:
-                        megapools_distributable += 1
-                        megapool_distributable_eth_wei += pending_rewards_wei
-                        megapool_protocol_share_eth_wei += reth_rewards_wei
-                        raw_candidates.append(
-                            {
-                                "address": mp_addr,
-                                "node_address": node_addr,
-                                "source_kind": "megapool",
-                                "eth_balance_wei": eth_balance_wei,
-                                "distributable_balance_wei": pending_rewards_wei,
-                                "protocol_share_eth_wei": reth_rewards_wei,
-                                "refund_value_wei": refund_value_wei,
-                                "active_validator_count": active_validator_count,
-                                "debt_wei": debt_wei,
-                                "gas_cost": megapool_gas_cost,
-                                "breakeven_base_fee_wei": compute_breakeven_base_fee_wei(
-                                    reth_rewards_wei, megapool_gas_cost
-                                ),
-                                "allowlisted": True,
-                            }
-                        )
+                        be_wei = compute_breakeven_base_fee_wei(reth_rewards_wei, megapool_gas_cost)
+                        if exiting_validator_count == 0:
+                            megapools_distributable += 1
+                            megapool_distributable_eth_wei += pending_rewards_wei
+                            megapool_protocol_share_eth_wei += reth_rewards_wei
+                            raw_candidates.append(
+                                {
+                                    "address": mp_addr,
+                                    "node_address": node_addr,
+                                    "source_kind": "megapool",
+                                    "eth_balance_wei": eth_balance_wei,
+                                    "distributable_balance_wei": pending_rewards_wei,
+                                    "protocol_share_eth_wei": reth_rewards_wei,
+                                    "refund_value_wei": refund_value_wei,
+                                    "active_validator_count": active_validator_count,
+                                    "exiting_validator_count": 0,
+                                    "debt_wei": debt_wei,
+                                    "gas_cost": megapool_gas_cost,
+                                    "breakeven_base_fee_wei": be_wei,
+                                    "allowlisted": True,
+                                }
+                            )
+                        else:
+                            megapools_exit_locked += 1
+                            megapool_exit_locked_distributable_eth_wei += pending_rewards_wei
+                            megapool_exit_locked_protocol_share_eth_wei += reth_rewards_wei
+                            raw_exit_locked.append(
+                                {
+                                    "address": mp_addr,
+                                    "node_address": node_addr,
+                                    "source_kind": "megapool",
+                                    "eth_balance_wei": eth_balance_wei,
+                                    "distributable_balance_wei": pending_rewards_wei,
+                                    "protocol_share_eth_wei": reth_rewards_wei,
+                                    "refund_value_wei": refund_value_wei,
+                                    "active_validator_count": active_validator_count,
+                                    "exiting_validator_count": exiting_validator_count,
+                                    "debt_wei": debt_wei,
+                                    "gas_cost": megapool_gas_cost,
+                                    "breakeven_base_fee_wei": be_wei,
+                                    "lock_reason": LOCK_REASON_PENDING_VALIDATOR_EXIT,
+                                }
+                            )
                     elif eth_balance_wei > 0 and pending_rewards_wei == 0 and refund_value_wei > 0:
                         megapools_refund_only += 1
             except MalformedResponse as exc:
@@ -1686,6 +1758,7 @@ def scan_saturn_inflows(
                                     "protocol_share_eth_wei": user_share_wei,
                                     "refund_value_wei": 0,
                                     "active_validator_count": 0,
+                                    "exiting_validator_count": 0,
                                     "debt_wei": 0,
                                     "gas_cost": node_distributor_gas_cost,
                                     "breakeven_base_fee_wei": compute_breakeven_base_fee_wei(
@@ -1736,6 +1809,7 @@ def scan_saturn_inflows(
 
     # Deterministic pure-integer rational sorting and serialization.
     ranked = sort_candidates(raw_candidates)
+    ranked_exit_locked = sort_exit_locked_megapools(raw_exit_locked)
     total_distributable_candidates = megapools_distributable + node_distributors_distributable
     total_protocol_share_eth_wei = (
         megapool_protocol_share_eth_wei + node_distributor_protocol_share_eth_wei
@@ -1754,12 +1828,31 @@ def scan_saturn_inflows(
             "protocol_share_eth_wei": str(row["protocol_share_eth_wei"]),
             "refund_value_wei": str(row["refund_value_wei"]),
             "active_validator_count": row["active_validator_count"],
+            "exiting_validator_count": row["exiting_validator_count"],
             "debt_wei": str(row["debt_wei"]),
             "gas_cost": row["gas_cost"],
             "breakeven_base_fee_wei": str(row["breakeven_base_fee_wei"]),
             "allowlisted": True,
         }
         for row in ranked[:MAX_RETAINED_CANDIDATES]
+    ]
+    exit_locked_out: list[dict[str, Any]] = [
+        {
+            "address": row["address"],
+            "node_address": row["node_address"],
+            "source_kind": "megapool",
+            "eth_balance_wei": str(row["eth_balance_wei"]),
+            "distributable_balance_wei": str(row["distributable_balance_wei"]),
+            "protocol_share_eth_wei": str(row["protocol_share_eth_wei"]),
+            "refund_value_wei": str(row["refund_value_wei"]),
+            "active_validator_count": row["active_validator_count"],
+            "exiting_validator_count": row["exiting_validator_count"],
+            "debt_wei": str(row["debt_wei"]),
+            "gas_cost": row["gas_cost"],
+            "breakeven_base_fee_wei": str(row["breakeven_base_fee_wei"]),
+            "lock_reason": LOCK_REASON_PENDING_VALIDATOR_EXIT,
+        }
+        for row in ranked_exit_locked
     ]
 
     evidence_list = list(rpc.evidence)
@@ -1803,6 +1896,13 @@ def scan_saturn_inflows(
         "megapools_distributable": megapools_distributable,
         "megapool_distributable_eth_wei": str(megapool_distributable_eth_wei),
         "megapool_protocol_share_eth_wei": str(megapool_protocol_share_eth_wei),
+        "megapools_exit_locked": megapools_exit_locked,
+        "megapool_exit_locked_distributable_eth_wei": str(
+            megapool_exit_locked_distributable_eth_wei
+        ),
+        "megapool_exit_locked_protocol_share_eth_wei": str(
+            megapool_exit_locked_protocol_share_eth_wei
+        ),
         "megapool_refund_balance_eth_wei": str(megapool_refund_balance_eth_wei),
         "node_distributors_initialised": len(initialised_distributors),
         "node_distributors_with_balance": node_distributors_with_balance,
@@ -1821,6 +1921,7 @@ def scan_saturn_inflows(
             "protocol_state": protocol_state,
             "summary": summary,
             "candidates": candidates_out,
+            "exit_locked_megapools": exit_locked_out,
             "evidence": evidence_list,
             **_authority_flags(),
         }
@@ -1953,6 +2054,7 @@ def _verify_protocol_state(ps: object) -> int | None:
 def _verify_summary_and_candidates(
     summary: object,
     candidates: object,
+    exit_locked_megapools: object,
     *,
     nodes_scanned: int,
     skip_node_distributors: bool,
@@ -1962,7 +2064,7 @@ def _verify_summary_and_candidates(
 ) -> bool:
     if not isinstance(summary, Mapping) or set(summary) != _SUMMARY_KEYS:
         return False
-    if not isinstance(candidates, list):
+    if not isinstance(candidates, list) or not isinstance(exit_locked_megapools, list):
         return False
 
     mp_dep = summary["megapools_deployed"]
@@ -1972,6 +2074,9 @@ def _verify_summary_and_candidates(
     mp_dist_cnt = summary["megapools_distributable"]
     mp_dist_s = summary["megapool_distributable_eth_wei"]
     mp_proto_s = summary["megapool_protocol_share_eth_wei"]
+    mp_lock_cnt = summary["megapools_exit_locked"]
+    mp_lock_dist_s = summary["megapool_exit_locked_distributable_eth_wei"]
+    mp_lock_proto_s = summary["megapool_exit_locked_protocol_share_eth_wei"]
     mp_ref_s = summary["megapool_refund_balance_eth_wei"]
     nd_init = summary["node_distributors_initialised"]
     nd_bal = summary["node_distributors_with_balance"]
@@ -1988,6 +2093,7 @@ def _verify_summary_and_candidates(
         or not _is_nonneg_int(mp_bal)
         or not _is_nonneg_int(mp_ref)
         or not _is_nonneg_int(mp_dist_cnt)
+        or not _is_nonneg_int(mp_lock_cnt)
         or not _is_nonneg_int(nd_init)
         or not _is_nonneg_int(nd_bal)
         or not _is_nonneg_int(nd_dist_cnt)
@@ -1995,6 +2101,8 @@ def _verify_summary_and_candidates(
         or not _is_nonneg_int(be_cnt)
         or not _is_nonneg_dec_str(mp_dist_s)
         or not _is_nonneg_dec_str(mp_proto_s)
+        or not _is_nonneg_dec_str(mp_lock_dist_s)
+        or not _is_nonneg_dec_str(mp_lock_proto_s)
         or not _is_nonneg_dec_str(mp_ref_s)
         or not _is_nonneg_dec_str(nd_dist_s)
         or not _is_nonneg_dec_str(nd_proto_s)
@@ -2005,7 +2113,7 @@ def _verify_summary_and_candidates(
     if (
         mp_dep > nodes_scanned
         or mp_bal > mp_dep
-        or mp_ref + mp_dist_cnt > mp_bal
+        or mp_ref + mp_dist_cnt + mp_lock_cnt > mp_bal
         or (skip_node_distributors and nd_init != 0)
         or nd_init > nodes_scanned
         or nd_bal > nd_init
@@ -2017,6 +2125,8 @@ def _verify_summary_and_candidates(
 
     mp_dist_wei = int(mp_dist_s, 10)
     mp_proto_wei = int(mp_proto_s, 10)
+    mp_lock_dist_wei = int(mp_lock_dist_s, 10)
+    mp_lock_proto_wei = int(mp_lock_proto_s, 10)
     mp_ref_wei = int(mp_ref_s, 10)
     nd_dist_wei = int(nd_dist_s, 10)
     nd_proto_wei = int(nd_proto_s, 10)
@@ -2024,11 +2134,17 @@ def _verify_summary_and_candidates(
 
     if mp_dep == 0 and (mp_val != 0 or mp_ref_wei != 0):
         return False
-    if mp_proto_wei > mp_dist_wei or nd_proto_wei > nd_dist_wei:
+    if mp_proto_wei > mp_dist_wei or mp_lock_proto_wei > mp_lock_dist_wei:
+        return False
+    if nd_proto_wei > nd_dist_wei:
         return False
     if mp_dist_cnt == 0 and (mp_dist_wei != 0 or mp_proto_wei != 0):
         return False
     if mp_dist_cnt > 0 and mp_proto_wei < mp_dist_cnt:
+        return False
+    if mp_lock_cnt == 0 and (mp_lock_dist_wei != 0 or mp_lock_proto_wei != 0):
+        return False
+    if mp_lock_cnt > 0 and mp_lock_proto_wei < mp_lock_cnt:
         return False
     if nd_dist_cnt == 0 and (nd_dist_wei != 0 or nd_proto_wei != 0):
         return False
@@ -2038,7 +2154,7 @@ def _verify_summary_and_candidates(
         return False
 
     expected_len = min(tot_cands, MAX_RETAINED_CANDIDATES)
-    if len(candidates) != expected_len:
+    if len(candidates) != expected_len or len(exit_locked_megapools) != mp_lock_cnt:
         return False
 
     seen_addrs: set[str] = set()
@@ -2064,6 +2180,7 @@ def _verify_summary_and_candidates(
         proto_s = row["protocol_share_eth_wei"]
         ref_s = row["refund_value_wei"]
         active_val = row["active_validator_count"]
+        exiting_val = row["exiting_validator_count"]
         debt_s = row["debt_wei"]
         gas_cost = row["gas_cost"]
         be_s = row["breakeven_base_fee_wei"]
@@ -2082,6 +2199,8 @@ def _verify_summary_and_candidates(
             or not _is_pos_dec_str(proto_s)
             or not _is_nonneg_dec_str(ref_s)
             or not _is_nonneg_int(active_val)
+            or type(exiting_val) is not int
+            or exiting_val != 0
             or not _is_nonneg_dec_str(debt_s)
             or not _is_pos_int(gas_cost)
             or not _is_nonneg_dec_str(be_s)
@@ -2139,7 +2258,74 @@ def _verify_summary_and_candidates(
         if be_wei >= base_fee_wei:
             pass_count += 1
 
-    if mp_val_sum > mp_val or mp_ref_sum + mp_ref > mp_ref_wei:
+    prev_lock: tuple[int, str] | None = None
+    lock_dist_sum = 0
+    lock_proto_sum = 0
+    lock_ref_sum = 0
+    lock_val_sum = 0
+
+    for row in exit_locked_megapools:
+        if not isinstance(row, Mapping) or set(row) != _EXIT_LOCKED_MEGAPOOL_KEYS:
+            return False
+        addr = row["address"]
+        node_addr = row["node_address"]
+        kind = row["source_kind"]
+        eth_s = row["eth_balance_wei"]
+        dist_s = row["distributable_balance_wei"]
+        proto_s = row["protocol_share_eth_wei"]
+        ref_s = row["refund_value_wei"]
+        active_val = row["active_validator_count"]
+        exiting_val = row["exiting_validator_count"]
+        debt_s = row["debt_wei"]
+        gas_cost = row["gas_cost"]
+        be_s = row["breakeven_base_fee_wei"]
+        lock_reason = row["lock_reason"]
+
+        if (
+            not _is_lower_addr(addr)
+            or addr == ZERO_ADDRESS
+            or addr in seen_addrs
+            or not _is_lower_addr(node_addr)
+            or node_addr == ZERO_ADDRESS
+            or kind != "megapool"
+            or not _is_pos_dec_str(eth_s)
+            or not _is_pos_dec_str(dist_s)
+            or not _is_pos_dec_str(proto_s)
+            or not _is_nonneg_dec_str(ref_s)
+            or not _is_nonneg_int(active_val)
+            or not _is_pos_int(exiting_val)
+            or not _is_nonneg_dec_str(debt_s)
+            or not _is_pos_int(gas_cost)
+            or gas_cost != megapool_gas_cost
+            or not _is_nonneg_dec_str(be_s)
+            or lock_reason != LOCK_REASON_PENDING_VALIDATOR_EXIT
+        ):
+            return False
+
+        eth_wei = int(eth_s, 10)
+        dist_wei = int(dist_s, 10)
+        proto_wei = int(proto_s, 10)
+        ref_wei = int(ref_s, 10)
+        be_wei = int(be_s, 10)
+        if not (1 <= proto_wei <= dist_wei <= eth_wei):
+            return False
+        if be_wei != compute_breakeven_base_fee_wei(proto_wei, gas_cost):
+            return False
+
+        if prev_lock is not None:
+            p_proto, p_addr = prev_lock
+            if not (p_proto > proto_wei or (p_proto == proto_wei and p_addr < addr)):
+                return False
+        prev_lock = (proto_wei, addr)
+        seen_addrs.add(addr)
+        lock_dist_sum += dist_wei
+        lock_proto_sum += proto_wei
+        lock_ref_sum += ref_wei
+        lock_val_sum += active_val
+
+    if lock_dist_sum != mp_lock_dist_wei or lock_proto_sum != mp_lock_proto_wei:
+        return False
+    if mp_val_sum + lock_val_sum > mp_val or mp_ref_sum + lock_ref_sum + mp_ref > mp_ref_wei:
         return False
 
     if tot_cands <= MAX_RETAINED_CANDIDATES:
@@ -2205,6 +2391,7 @@ def verify_saturn_inflow_scan_report(payload: object) -> bool:
     return _verify_summary_and_candidates(
         payload["summary"],
         payload["candidates"],
+        payload["exit_locked_megapools"],
         nodes_scanned=nodes_scanned,
         skip_node_distributors=skip_nd,
         base_fee_wei=base_fee_wei,
@@ -2242,6 +2429,7 @@ def render_saturn_inflow_scan_markdown(report: Mapping[str, Any]) -> str:
     ps = report["protocol_state"]
     s = report["summary"]
     candidates = report["candidates"]
+    exit_locked = report["exit_locked_megapools"]
 
     lines = [
         "# Rocket Pool Saturn-1 Megapool & NodeDistributor Live Pending-Rewards Scan",
@@ -2312,14 +2500,19 @@ def render_saturn_inflow_scan_markdown(report: Mapping[str, Any]) -> str:
             f"`{s['megapools_deployed']:,}` / `{s['megapools_active_validators_total']:,}` |"
         ),
         (
-            f"| Megapools With Balance / Refund-Only / Distributable | "
+            f"| Megapools With Balance / Refund-Only / Callable / Exit-Locked | "
             f"`{s['megapools_with_balance']:,}` / `{s['megapools_refund_only']:,}` / "
-            f"`{s['megapools_distributable']:,}` |"
+            f"`{s['megapools_distributable']:,}` / `{s['megapools_exit_locked']:,}` |"
         ),
         (
-            f"| Megapool Distributable / Protocol Share ETH | "
+            f"| Megapool Callable Distributable / Protocol Share ETH | "
             f"`{_fmt_wei_eth(s['megapool_distributable_eth_wei'])} ETH` / "
             f"`{_fmt_wei_eth(s['megapool_protocol_share_eth_wei'])} ETH` |"
+        ),
+        (
+            f"| Megapool Exit-Locked Watchlist Distributable / Protocol Share ETH | "
+            f"`{_fmt_wei_eth(s['megapool_exit_locked_distributable_eth_wei'])} ETH` / "
+            f"`{_fmt_wei_eth(s['megapool_exit_locked_protocol_share_eth_wei'])} ETH` |"
         ),
         (
             f"| Megapool Total Unclaimed Refund Balance | "
@@ -2337,7 +2530,7 @@ def render_saturn_inflow_scan_markdown(report: Mapping[str, Any]) -> str:
             f"`{_fmt_wei_eth(s['node_distributor_protocol_share_eth_wei'])} ETH` |"
         ),
         (
-            f"| Total Distributable Candidates / Protocol Share ETH | "
+            f"| Total Immediately Callable Candidates / Protocol Share ETH | "
             f"`{s['total_distributable_candidates']:,}` / "
             f"`{_fmt_wei_eth(s['total_protocol_share_eth_wei'])} ETH` |"
         ),
@@ -2348,12 +2541,16 @@ def render_saturn_inflow_scan_markdown(report: Mapping[str, Any]) -> str:
         ),
     ]
 
+    lines.extend(
+        [
+            "",
+            "## 4. Immediately Callable Candidates (Sorted by Protocol ETH / Gas)",
+            "",
+        ]
+    )
     if candidates:
         lines.extend(
             [
-                "",
-                "## 4. Top Ranked Distributable Candidates (Sorted by Protocol ETH / Gas)",
-                "",
                 (
                     "| Rank | Source | Address | Node | ETH Balance | Distributable | "
                     "Protocol Share | Gas | Breakeven Base Fee |"
@@ -2371,6 +2568,40 @@ def render_saturn_inflow_scan_markdown(report: Mapping[str, Any]) -> str:
                 f"`{row['gas_cost']:,}` | "
                 f"`{_fmt_wei_gwei(row['breakeven_base_fee_wei'])} gwei` |"
             )
+    else:
+        lines.append("_None immediately callable at pinned block._")
+
+    lines.extend(
+        [
+            "",
+            "## 5. Pending Validator Exit-Locked Unlock Watchlist (Sorted by Protocol Share)",
+            "",
+        ]
+    )
+    if exit_locked:
+        lines.extend(
+            [
+                (
+                    "| Rank | Address | Node | Exiting Vals | Active Vals | ETH Balance | "
+                    "Distributable | Protocol Share | Gas | Breakeven Base Fee | Lock Reason |"
+                ),
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for rank, row in enumerate(exit_locked[:20], start=1):
+            lines.append(
+                f"| {rank} | `{row['address']}` | `{row['node_address']}` | "
+                f"`{row['exiting_validator_count']:,}` | "
+                f"`{row['active_validator_count']:,}` | "
+                f"`{_fmt_wei_eth(row['eth_balance_wei'])} ETH` | "
+                f"`{_fmt_wei_eth(row['distributable_balance_wei'])} ETH` | "
+                f"`{_fmt_wei_eth(row['protocol_share_eth_wei'])} ETH` | "
+                f"`{row['gas_cost']:,}` | "
+                f"`{_fmt_wei_gwei(row['breakeven_base_fee_wei'])} gwei` | "
+                f"`{row['lock_reason']}` |"
+            )
+    else:
+        lines.append("_None locked by pending validator exits at pinned block._")
 
     return "\n".join(lines) + "\n"
 
@@ -2580,6 +2811,10 @@ def main(
                 "nodes_scanned": ps["nodes_scanned"],
                 "megapools_deployed": s["megapools_deployed"],
                 "megapools_distributable": s["megapools_distributable"],
+                "megapools_exit_locked": s["megapools_exit_locked"],
+                "megapool_exit_locked_protocol_share_eth_wei": s[
+                    "megapool_exit_locked_protocol_share_eth_wei"
+                ],
                 "node_distributors_initialised": s["node_distributors_initialised"],
                 "node_distributors_distributable": s["node_distributors_distributable"],
                 "total_distributable_candidates": s["total_distributable_candidates"],

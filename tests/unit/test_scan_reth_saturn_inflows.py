@@ -60,6 +60,7 @@ class _MockMegapool:
     reth_rewards_wei: int = 0
     refund_value_wei: int = 0
     active_validator_count: int = 0
+    exiting_validator_count: int = 0
     debt_wei: int = 0
     malformed_calc_bytes: bytes | None = None
     revert_state: bool = False
@@ -240,6 +241,8 @@ class _MockSaturnMainnetRpc:
                 return True, _word_uint(mp.refund_value_wei)
             if sel == scanner.SEL_GET_ACTIVE_VALIDATOR_COUNT:
                 return True, _word_uint(mp.active_validator_count)
+            if sel == scanner.SEL_GET_EXITING_VALIDATOR_COUNT:
+                return True, _word_uint(mp.exiting_validator_count)
             if sel == scanner.SEL_GET_DEBT:
                 return True, _word_uint(mp.debt_wei)
 
@@ -429,6 +432,41 @@ def _build_rich_mock_nodes() -> list[_MockNode]:
         ),
         # Node 8: No Megapool, no NodeDistributor.
         _MockNode(node_address=_addr(0x1008)),
+        # Node 9: Exit-locked Megapool (exiting=8, active=0, 2.0 ETH rETH share) — smaller share,
+        # lower address to verify desc protocol_share_eth_wei sorting in exit_locked_megapools.
+        _MockNode(
+            node_address=_addr(0x1009),
+            megapool=_MockMegapool(
+                address=_addr(0x2009),
+                eth_balance_wei=2_500_000_000_000_000_000,
+                pending_rewards_wei=2_500_000_000_000_000_000,
+                node_rewards_wei=500_000_000_000_000_000,
+                voter_rewards_wei=0,
+                pdao_rewards_wei=0,
+                reth_rewards_wei=2_000_000_000_000_000_000,
+                refund_value_wei=0,
+                active_validator_count=0,
+                exiting_validator_count=8,
+                debt_wei=0,
+            ),
+        ),
+        # Node 10: Exit-locked Megapool (exiting=50, active=120, 6.0 ETH rETH share + 0.5 ETH ref).
+        _MockNode(
+            node_address=_addr(0x100A),
+            megapool=_MockMegapool(
+                address=_addr(0x200A),
+                eth_balance_wei=8_500_000_000_000_000_000,
+                pending_rewards_wei=8_000_000_000_000_000_000,
+                node_rewards_wei=1_500_000_000_000_000_000,
+                voter_rewards_wei=250_000_000_000_000_000,
+                pdao_rewards_wei=250_000_000_000_000_000,
+                reth_rewards_wei=6_000_000_000_000_000_000,
+                refund_value_wei=500_000_000_000_000_000,
+                active_validator_count=120,
+                exiting_validator_count=50,
+                debt_wei=20_000_000_000_000_000,
+            ),
+        ),
     ]
 
 
@@ -458,6 +496,10 @@ def test_selectors_storage_keys_and_defaults_match_verified_specs() -> None:
     assert (
         "0x" + keccak(b"calculatePendingRewards()")[:4].hex()
         == scanner.SEL_CALCULATE_PENDING_REWARDS
+    )
+    assert (
+        "0x" + keccak(b"getExitingValidatorCount()")[:4].hex()
+        == scanner.SEL_GET_EXITING_VALIDATOR_COUNT
     )
     assert "0x" + keccak(b"getUserShare()")[:4].hex() == scanner.SEL_GET_USER_SHARE
     assert "0x" + keccak(b"getNodeShare()")[:4].hex() == scanner.SEL_GET_NODE_SHARE
@@ -534,15 +576,15 @@ def test_full_scan_classifies_ranks_rationally_and_skips_zero_bal_distributor_sh
     assert prov["requests_used"] == len(mock.calls) == prov["evidence_count"]
 
     ps = report["protocol_state"]
-    assert ps["total_nodes_onchain"] == 8
-    assert ps["nodes_scanned"] == 8
+    assert ps["total_nodes_onchain"] == 10
+    assert ps["nodes_scanned"] == 10
     assert ps["reth_total_collateral_wei"] == str(15 * ETH)
     assert ps["reth_exchange_rate_wad"] == str(EXCHANGE_RATE_WAD)
 
     s = report["summary"]
-    assert s["megapools_deployed"] == 7
-    assert s["megapools_active_validators_total"] == 185 + 2 + 12 + 4 + 1 + 3 + 1
-    assert s["megapools_with_balance"] == 6
+    assert s["megapools_deployed"] == 9
+    assert s["megapools_active_validators_total"] == 185 + 2 + 12 + 4 + 1 + 3 + 1 + 0 + 120
+    assert s["megapools_with_balance"] == 8
     assert s["megapools_refund_only"] == 1
     assert s["megapools_distributable"] == 3
     assert s["megapool_distributable_eth_wei"] == str(
@@ -551,7 +593,16 @@ def test_full_scan_classifies_ranks_rationally_and_skips_zero_bal_distributor_sh
     assert s["megapool_protocol_share_eth_wei"] == str(
         500_000_000_000_000_000 + 800_000_000_000_000 + 300_000_000_000_000_000
     )
-    assert s["megapool_refund_balance_eth_wei"] == str(700_000_000_000_000_000 + 2 * ETH)
+    assert s["megapools_exit_locked"] == 2
+    assert s["megapool_exit_locked_distributable_eth_wei"] == str(
+        8_000_000_000_000_000_000 + 2_500_000_000_000_000_000
+    )
+    assert s["megapool_exit_locked_protocol_share_eth_wei"] == str(
+        6_000_000_000_000_000_000 + 2_000_000_000_000_000_000
+    )
+    assert s["megapool_refund_balance_eth_wei"] == str(
+        700_000_000_000_000_000 + 2 * ETH + 500_000_000_000_000_000
+    )
     assert s["node_distributors_initialised"] == 3
     assert s["node_distributors_with_balance"] == 2
     assert s["node_distributors_distributable"] == 1
@@ -569,6 +620,7 @@ def test_full_scan_classifies_ranks_rationally_and_skips_zero_bal_distributor_sh
 
     # Rational ranking: Node 1 MP (0.50/154k) > Node 3 MP (0.30/154k) > Node 2 Dist (0.31/170k)
     # > Node 2 MP (0.0008/154k)! Notice Node 3 MP beats Node 2 Dist despite LOWER raw ETH share!
+    # Exit-locked Megapools (0x2009, 0x200a) MUST NOT appear in candidates!
     cands = report["candidates"]
     assert [c["address"] for c in cands] == [
         _addr(0x2001),
@@ -583,21 +635,88 @@ def test_full_scan_classifies_ranks_rationally_and_skips_zero_bal_distributor_sh
         "megapool",
     ]
     assert all(c["allowlisted"] is True for c in cands)
+    assert all(c["exiting_validator_count"] == 0 for c in cands)
     assert cands[2]["gas_cost"] == 170_405
     assert cands[2]["refund_value_wei"] == "0"
     assert cands[2]["active_validator_count"] == 0
     assert cands[2]["debt_wei"] == "0"
+
+    # Exit-locked watchlist sorted descending by protocol_share_eth_wei, then ascending address.
+    locked = report["exit_locked_megapools"]
+    assert [x["address"] for x in locked] == [_addr(0x200A), _addr(0x2009)]
+    assert [x["exiting_validator_count"] for x in locked] == [50, 8]
+    assert [x["active_validator_count"] for x in locked] == [120, 0]
+    assert all(x["source_kind"] == "megapool" for x in locked)
+    assert all(x["lock_reason"] == "pending_validator_exit" for x in locked)
+    assert all(x["gas_cost"] == 154_142 for x in locked)
 
     # Zero-balance NodeDistributor (_addr(0x3001)) must NEVER query getUserShare/getNodeShare!
     assert _addr(0x3001) not in mock.dist_share_queries
     assert _addr(0x3002) in mock.dist_share_queries
     assert _addr(0x3005) in mock.dist_share_queries
 
-    # Markdown renders cleanly without floats or errors.
+    # Markdown renders cleanly without floats and includes BOTH callable & exit-locked sections.
     md = scanner.render_saturn_inflow_scan_markdown(report)
     assert "Rocket Pool Saturn-1 Megapool & NodeDistributor" in md
+    assert "Immediately Callable Candidates" in md
+    assert "Pending Validator Exit-Locked Unlock Watchlist" in md
     assert _addr(0x2001) in md
     assert _addr(0x3002) in md
+    assert _addr(0x200A) in md
+    assert _addr(0x2009) in md
+    assert "pending_validator_exit" in md
+
+
+def test_all_megapools_exit_locked_zero_callable_candidates_and_tiebreak_sort(
+    tmp_path: Path,
+) -> None:
+    """Mirror live Mainnet block 26,744,427: 0 immediately callable, all reward-bearing MPs
+    locked by Pending validator exit, verifying exact tie-break (desc share, asc address)."""
+    nodes = [
+        _MockNode(
+            node_address=_addr(0x9002),
+            megapool=_MockMegapool(
+                address=_addr(0xA002),
+                eth_balance_wei=3 * ETH,
+                pending_rewards_wei=3 * ETH,
+                node_rewards_wei=1 * ETH,
+                reth_rewards_wei=2 * ETH,
+                active_validator_count=10,
+                exiting_validator_count=10,
+            ),
+        ),
+        _MockNode(
+            node_address=_addr(0x9001),
+            megapool=_MockMegapool(
+                address=_addr(0xA001),
+                eth_balance_wei=3 * ETH,
+                pending_rewards_wei=3 * ETH,
+                node_rewards_wei=1 * ETH,
+                reth_rewards_wei=2 * ETH,  # Equal share to 0xA002 -> lower address wins tie-break!
+                active_validator_count=0,
+                exiting_validator_count=1,
+            ),
+        ),
+    ]
+    clk = _FakeClock()
+    report = scanner.scan_saturn_inflows(
+        ledger_path=tmp_path / "l_all_locked.sqlite",
+        http_post=_MockSaturnMainnetRpc(nodes=nodes),
+        clock=clk,
+        sleep_ms=clk.sleep,
+    )
+    assert scanner.verify_saturn_inflow_scan_report(report)
+    assert report["candidates"] == []
+    assert report["summary"]["megapools_distributable"] == 0
+    assert report["summary"]["total_distributable_candidates"] == 0
+    assert report["summary"]["total_protocol_share_eth_wei"] == "0"
+    assert report["summary"]["megapools_exit_locked"] == 2
+    assert report["summary"]["megapool_exit_locked_protocol_share_eth_wei"] == str(4 * ETH)
+    assert [x["address"] for x in report["exit_locked_megapools"]] == [_addr(0xA001), _addr(0xA002)]
+    md = scanner.render_saturn_inflow_scan_markdown(report)
+    assert "_None immediately callable at pinned block._" in md
+    assert _addr(0xA001) in md
+    assert _addr(0xA002) in md
 
 
 def test_gas_cost_override_changes_rational_ranking_and_breakeven(tmp_path: Path) -> None:
@@ -967,6 +1086,17 @@ def test_cli_writes_exclusive_json_and_md_and_refuses_overwrite_or_symlink(tmp_p
         "nd_nonzero_validators",
         "skip_nd_with_nd_count",
         "refund_balance_too_low",
+        "candidate_nonzero_exiting",
+        "exit_locked_count_mismatch",
+        "exit_locked_zero_exiting",
+        "exit_locked_bad_reason",
+        "exit_locked_bad_source_kind",
+        "exit_locked_bad_sort_order",
+        "exit_locked_bad_proto_sum",
+        "exit_locked_bad_dist_sum",
+        "exit_locked_bad_gas_cost",
+        "exit_locked_bad_breakeven",
+        "exit_locked_addr_collides_with_candidate",
     ],
 )
 def test_verifier_rejects_all_tamper_mutations(tmp_path: Path, tamper_case: str) -> None:
@@ -1035,6 +1165,33 @@ def test_verifier_rejects_all_tamper_mutations(tmp_path: Path, tamper_case: str)
         body["provenance"]["skip_node_distributors"] = True
     elif tamper_case == "refund_balance_too_low":
         body["summary"]["megapool_refund_balance_eth_wei"] = "0"
+    elif tamper_case == "candidate_nonzero_exiting":
+        body["candidates"][0]["exiting_validator_count"] = 1
+    elif tamper_case == "exit_locked_count_mismatch":
+        body["summary"]["megapools_exit_locked"] = 1
+    elif tamper_case == "exit_locked_zero_exiting":
+        body["exit_locked_megapools"][0]["exiting_validator_count"] = 0
+    elif tamper_case == "exit_locked_bad_reason":
+        body["exit_locked_megapools"][0]["lock_reason"] = "other_reason"
+    elif tamper_case == "exit_locked_bad_source_kind":
+        body["exit_locked_megapools"][0]["source_kind"] = "node_distributor"
+    elif tamper_case == "exit_locked_bad_sort_order":
+        body["exit_locked_megapools"][0], body["exit_locked_megapools"][1] = (
+            body["exit_locked_megapools"][1],
+            body["exit_locked_megapools"][0],
+        )
+    elif tamper_case == "exit_locked_bad_proto_sum":
+        body["summary"]["megapool_exit_locked_protocol_share_eth_wei"] = "1"
+    elif tamper_case == "exit_locked_bad_dist_sum":
+        body["summary"]["megapool_exit_locked_distributable_eth_wei"] = str(
+            int(body["summary"]["megapool_exit_locked_distributable_eth_wei"], 10) + 1
+        )
+    elif tamper_case == "exit_locked_bad_gas_cost":
+        body["exit_locked_megapools"][0]["gas_cost"] = 55_000
+    elif tamper_case == "exit_locked_bad_breakeven":
+        body["exit_locked_megapools"][0]["breakeven_base_fee_wei"] = "1"
+    elif tamper_case == "exit_locked_addr_collides_with_candidate":
+        body["exit_locked_megapools"][0]["address"] = body["candidates"][0]["address"]
 
     resealed = scanner.seal_scan_report(body)
     assert not scanner.verify_saturn_inflow_scan_report(resealed)

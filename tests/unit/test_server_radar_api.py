@@ -7664,6 +7664,8 @@ def _sample_wave48_saturn_scan_cli_artifact() -> dict[str, Any]:
     mp2_proto = 300_000_000_000_000_000
     nd1_proto = 310_000_000_000_000_000
     mp3_proto = 800_000_000_000_000
+    lock1_proto = 6_000_000_000_000_000_000
+    lock2_proto = 2_000_000_000_000_000_000
 
     def _be(proto: int, gas: int) -> str:
         return str((proto * 100) // (10_000 * gas))
@@ -7709,7 +7711,10 @@ def _sample_wave48_saturn_scan_cli_artifact() -> dict[str, Any]:
             "megapools_distributable": 3,
             "megapool_distributable_eth_wei": str(1_201_000_000_000_000_000),
             "megapool_protocol_share_eth_wei": str(mp1_proto + mp2_proto + mp3_proto),
-            "megapool_refund_balance_eth_wei": str(2_700_000_000_000_000_000),
+            "megapools_exit_locked": 2,
+            "megapool_exit_locked_distributable_eth_wei": str(10_500_000_000_000_000_000),
+            "megapool_exit_locked_protocol_share_eth_wei": str(lock1_proto + lock2_proto),
+            "megapool_refund_balance_eth_wei": str(3_200_000_000_000_000_000),
             "node_distributors_initialised": 2_500,
             "node_distributors_with_balance": 5,
             "node_distributors_distributable": 1,
@@ -7729,6 +7734,7 @@ def _sample_wave48_saturn_scan_cli_artifact() -> dict[str, Any]:
                 "protocol_share_eth_wei": str(mp1_proto),
                 "refund_value_wei": str(700_000_000_000_000_000),
                 "active_validator_count": 185,
+                "exiting_validator_count": 0,
                 "debt_wei": str(10_000_000_000_000_000),
                 "gas_cost": mp_gas,
                 "breakeven_base_fee_wei": _be(mp1_proto, mp_gas),
@@ -7743,6 +7749,7 @@ def _sample_wave48_saturn_scan_cli_artifact() -> dict[str, Any]:
                 "protocol_share_eth_wei": str(mp2_proto),
                 "refund_value_wei": "0",
                 "active_validator_count": 12,
+                "exiting_validator_count": 0,
                 "debt_wei": "0",
                 "gas_cost": mp_gas,
                 "breakeven_base_fee_wei": _be(mp2_proto, mp_gas),
@@ -7757,6 +7764,7 @@ def _sample_wave48_saturn_scan_cli_artifact() -> dict[str, Any]:
                 "protocol_share_eth_wei": str(nd1_proto),
                 "refund_value_wei": "0",
                 "active_validator_count": 0,
+                "exiting_validator_count": 0,
                 "debt_wei": "0",
                 "gas_cost": nd_gas,
                 "breakeven_base_fee_wei": _be(nd1_proto, nd_gas),
@@ -7771,10 +7779,43 @@ def _sample_wave48_saturn_scan_cli_artifact() -> dict[str, Any]:
                 "protocol_share_eth_wei": str(mp3_proto),
                 "refund_value_wei": "0",
                 "active_validator_count": 2,
+                "exiting_validator_count": 0,
                 "debt_wei": "0",
                 "gas_cost": mp_gas,
                 "breakeven_base_fee_wei": _be(mp3_proto, mp_gas),
                 "allowlisted": True,
+            },
+        ],
+        "exit_locked_megapools": [
+            {
+                "address": "0x000000000000000000000000000000000000200a",
+                "node_address": "0x000000000000000000000000000000000000100a",
+                "source_kind": "megapool",
+                "eth_balance_wei": str(8_500_000_000_000_000_000),
+                "distributable_balance_wei": str(8_000_000_000_000_000_000),
+                "protocol_share_eth_wei": str(lock1_proto),
+                "refund_value_wei": str(500_000_000_000_000_000),
+                "active_validator_count": 120,
+                "exiting_validator_count": 50,
+                "debt_wei": str(20_000_000_000_000_000),
+                "gas_cost": mp_gas,
+                "breakeven_base_fee_wei": _be(lock1_proto, mp_gas),
+                "lock_reason": "pending_validator_exit",
+            },
+            {
+                "address": "0x0000000000000000000000000000000000002009",
+                "node_address": "0x0000000000000000000000000000000000001009",
+                "source_kind": "megapool",
+                "eth_balance_wei": str(2_500_000_000_000_000_000),
+                "distributable_balance_wei": str(2_500_000_000_000_000_000),
+                "protocol_share_eth_wei": str(lock2_proto),
+                "refund_value_wei": "0",
+                "active_validator_count": 0,
+                "exiting_validator_count": 8,
+                "debt_wei": "0",
+                "gas_cost": mp_gas,
+                "breakeven_base_fee_wei": _be(lock2_proto, mp_gas),
+                "lock_reason": "pending_validator_exit",
             },
         ],
         "evidence": evidence,
@@ -7796,6 +7837,7 @@ def _valid_reth_saturn_scan() -> dict[str, Any]:
         "protocol_state": copy.deepcopy(artifact["protocol_state"]),
         "summary": copy.deepcopy(artifact["summary"]),
         "candidates": copy.deepcopy(artifact["candidates"]),
+        "exit_locked_megapools": copy.deepcopy(artifact["exit_locked_megapools"]),
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -7863,6 +7905,11 @@ def test_wave48_saturn_scan_served_across_all_six_routes_and_etag(
             assert sat["report_sha256"] == digest
             assert sat["protocol_state"]["nodes_scanned"] == 4_177
             assert sat["summary"]["total_distributable_candidates"] == 4
+            assert sat["summary"]["megapools_exit_locked"] == 2
+            assert sat["summary"]["megapool_exit_locked_protocol_share_eth_wei"] == str(
+                8_000_000_000_000_000_000
+            )
+            assert len(sat["exit_locked_megapools"]) == 2
             assert sat["summary"]["candidates_exceeding_100bps_breakeven"] == 3
             assert sat["execution_eligible"] is False
             assert sat["release_permitted"] is False
@@ -7934,6 +7981,28 @@ def _corrupt_wave48_saturn_scan_cases() -> dict[str, dict[str, Any]]:
     _mut("bad_candidate_gas_cost", lambda c: c["candidates"][0].update({"gas_cost": 55_000}))
     _mut("bad_candidate_sort_order", lambda c: c["candidates"].reverse())
     _mut("nd_nonzero_refund", lambda c: c["candidates"][2].update({"refund_value_wei": "1"}))
+    _mut(
+        "candidate_nonzero_exiting",
+        lambda c: c["candidates"][0].update({"exiting_validator_count": 1}),
+    )
+    _mut("exit_locked_count_mismatch", lambda c: c["summary"].update({"megapools_exit_locked": 1}))
+    _mut(
+        "exit_locked_zero_exiting",
+        lambda c: c["exit_locked_megapools"][0].update({"exiting_validator_count": 0}),
+    )
+    _mut(
+        "exit_locked_bad_reason",
+        lambda c: c["exit_locked_megapools"][0].update({"lock_reason": "other"}),
+    )
+    _mut(
+        "exit_locked_proto_sum_mismatch",
+        lambda c: c["summary"].update({"megapool_exit_locked_protocol_share_eth_wei": "1"}),
+    )
+    _mut("exit_locked_sort_order", lambda c: c["exit_locked_megapools"].reverse())
+    _mut(
+        "exit_locked_addr_collision",
+        lambda c: c["exit_locked_megapools"][0].update({"address": c["candidates"][0]["address"]}),
+    )
     _mut("conflicting_unavailable", lambda c: c.update({"available": False}))
     return cases
 

@@ -4123,27 +4123,33 @@ const mutateOne = (src, routeName, key, fn) => {
 const w48Pattern = new RegExp([
   'Saturn-1 Live Scan \\(Nodes / Megapools / NodeDist\\)',
   'Saturn-1 Distributable rETH Share & 100 bps BE',
+  'Saturn-1 Exit-Locked Unlock Watchlist',
   'Saturn-1 Top Rational Candidate \\(ETH / Gas\\)',
 ].join('|'));
 
-// 1. Valid Wave 48 bundle renders all 3 Saturn-1 KPI cards, detail lines, and gate rows.
+// 1. Valid Wave 48 bundle renders all 4 Saturn-1 KPI cards, detail lines, and gate rows.
 await loadRadar();
 const stats = text('reth-stats');
 assert.match(stats, /Saturn-1 Live Scan \(Nodes \/ Megapools \/ NodeDist\)/);
 assert.match(
   stats,
-  /4,177\/4,177 nodes \(all\) · 120 MPs \(420 vals, 3 dist\) · 2,500 NDs \(1 dist\)/,
+  /4,177\/4,177 nodes \(all\) · 120 MPs \(420 vals, 3 dist, 2 exit-locked\) · 2,500 NDs \(1 dist\)/,
 );
 assert.match(stats, /Saturn-1 Distributable rETH Share & 100 bps BE/);
 assert.match(stats, /4 cands · 1\.110800 ETH \(MP 0\.800800 · ND 0\.310000\) · >=100bps BE: 3\/4/);
+assert.match(stats, /Saturn-1 Exit-Locked Unlock Watchlist/);
+assert.match(stats, /2 MPs · 8\.000000 ETH rETH \(10\.500000 ETH dist\) · top .* \(50 exiting\)/);
 assert.match(stats, /Saturn-1 Top Rational Candidate \(ETH \/ Gas\)/);
 assert.match(stats, /megapool .* · 0\.500000 ETH @ 154,142 gas/);
 assert.match(
   text('reth-detail'),
   /Saturn-1 Pending-Rewards Scan \[shadow_only \/ non-direct-gate\]/,
 );
+assert.match(text('reth-detail'), /exit_locked=2 \(8\.000000 ETH rETH \/ 10\.500000 ETH dist\)/);
 assert.match(text('reth-detail'), /Saturn-1 Distributable Economics & Breakeven:/);
 assert.match(text('reth-gates'), /Saturn-1 Pending-Rewards Scan \(Live Mainnet\)/);
+assert.match(text('reth-gates'), /lock=2/);
+assert.match(text('reth-gates'), /lock=8\.000000 ETH/);
 assert.match(text('reth-gates'), /Saturn-1 Distributable Economics &amp; Breakeven/);
 
 // 2. Legacy Wave 47 bundle omits all Wave 48 Saturn-1 scan labels.
@@ -4181,6 +4187,23 @@ const badBundles = [
   }),
   mutateAllThree(w48, 'reth_saturn_scan', s => { s.candidates.reverse(); }),
   mutateAllThree(w48, 'reth_saturn_scan', s => { s.candidates[2].refund_value_wei = '1'; }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => {
+    s.candidates[0].exiting_validator_count = 1;
+  }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => { s.summary.megapools_exit_locked = 1; }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => {
+    s.exit_locked_megapools[0].exiting_validator_count = 0;
+  }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => {
+    s.exit_locked_megapools[0].lock_reason = 'other';
+  }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => {
+    s.summary.megapool_exit_locked_protocol_share_eth_wei = '1';
+  }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => { s.exit_locked_megapools.reverse(); }),
+  mutateAllThree(w48, 'reth_saturn_scan', s => {
+    s.exit_locked_megapools[0].address = s.candidates[0].address;
+  }),
   mutateOne(w48, 'summary', 'reth_saturn_scan', s => {
     s.summary.megapools_deployed = 119;
   }),

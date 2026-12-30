@@ -777,6 +777,7 @@ _INFLOW_TAXONOMY_TOP_SENDER_KEYS = frozenset(
 _SATURN_SCAN_SCHEMA = "oasis.reth-saturn-inflow-scan.v1"
 _SATURN_SCAN_MODES = frozenset({"all", "latest", "strided"})
 _SATURN_SCAN_SOURCE_KINDS = frozenset({"megapool", "node_distributor"})
+_SATURN_SCAN_LOCK_REASON = "pending_validator_exit"
 _SATURN_SCAN_MAX_NODES_CAP = 10_000
 _SATURN_SCAN_MIN_GAS_COST = 1
 _SATURN_SCAN_MAX_GAS_COST = 1_000_000
@@ -825,6 +826,9 @@ _SATURN_SCAN_SUMMARY_KEYS = frozenset(
         "megapools_distributable",
         "megapool_distributable_eth_wei",
         "megapool_protocol_share_eth_wei",
+        "megapools_exit_locked",
+        "megapool_exit_locked_distributable_eth_wei",
+        "megapool_exit_locked_protocol_share_eth_wei",
         "megapool_refund_balance_eth_wei",
         "node_distributors_initialised",
         "node_distributors_with_balance",
@@ -846,10 +850,28 @@ _SATURN_SCAN_CANDIDATE_KEYS = frozenset(
         "protocol_share_eth_wei",
         "refund_value_wei",
         "active_validator_count",
+        "exiting_validator_count",
         "debt_wei",
         "gas_cost",
         "breakeven_base_fee_wei",
         "allowlisted",
+    }
+)
+_SATURN_SCAN_EXIT_LOCKED_KEYS = frozenset(
+    {
+        "address",
+        "node_address",
+        "source_kind",
+        "eth_balance_wei",
+        "distributable_balance_wei",
+        "protocol_share_eth_wei",
+        "refund_value_wei",
+        "active_validator_count",
+        "exiting_validator_count",
+        "debt_wei",
+        "gas_cost",
+        "breakeven_base_fee_wei",
+        "lock_reason",
     }
 )
 _GWEI_DECIMAL_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
@@ -7577,6 +7599,7 @@ def _validate_saturn_scan_protocol_state(raw: Any, label: str) -> dict[str, Any]
 def _validate_saturn_scan_body(
     raw_summary: Any,
     raw_candidates: Any,
+    raw_exit_locked: Any,
     *,
     nodes_scanned: int,
     skip_node_distributors: bool,
@@ -7584,13 +7607,16 @@ def _validate_saturn_scan_body(
     megapool_gas_cost: int,
     node_distributor_gas_cost: int,
     label: str,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     s_label = f"{label}.summary"
     c_label = f"{label}.candidates"
+    l_label = f"{label}.exit_locked_megapools"
     if not isinstance(raw_summary, dict) or set(raw_summary) != _SATURN_SCAN_SUMMARY_KEYS:
         raise ValueError(f"{s_label} must carry exact summary keys")
     if not isinstance(raw_candidates, list):
         raise ValueError(f"{c_label} must be a list")
+    if not isinstance(raw_exit_locked, list):
+        raise ValueError(f"{l_label} must be a list")
 
     mp_dep = _reth_req_nonneg_int(raw_summary, "megapools_deployed", s_label)
     mp_val = _reth_req_nonneg_int(raw_summary, "megapools_active_validators_total", s_label)
@@ -7599,6 +7625,13 @@ def _validate_saturn_scan_body(
     mp_dist_cnt = _reth_req_nonneg_int(raw_summary, "megapools_distributable", s_label)
     mp_dist_s = _reth_req_uint_str(raw_summary, "megapool_distributable_eth_wei", s_label)
     mp_proto_s = _reth_req_uint_str(raw_summary, "megapool_protocol_share_eth_wei", s_label)
+    mp_lock_cnt = _reth_req_nonneg_int(raw_summary, "megapools_exit_locked", s_label)
+    mp_lock_dist_s = _reth_req_uint_str(
+        raw_summary, "megapool_exit_locked_distributable_eth_wei", s_label
+    )
+    mp_lock_proto_s = _reth_req_uint_str(
+        raw_summary, "megapool_exit_locked_protocol_share_eth_wei", s_label
+    )
     mp_ref_s = _reth_req_uint_str(raw_summary, "megapool_refund_balance_eth_wei", s_label)
     nd_init = _reth_req_nonneg_int(raw_summary, "node_distributors_initialised", s_label)
     nd_bal = _reth_req_nonneg_int(raw_summary, "node_distributors_with_balance", s_label)
@@ -7611,6 +7644,8 @@ def _validate_saturn_scan_body(
 
     mp_dist_wei = int(mp_dist_s, 10)
     mp_proto_wei = int(mp_proto_s, 10)
+    mp_lock_dist_wei = int(mp_lock_dist_s, 10)
+    mp_lock_proto_wei = int(mp_lock_proto_s, 10)
     mp_ref_wei = int(mp_ref_s, 10)
     nd_dist_wei = int(nd_dist_s, 10)
     nd_proto_wei = int(nd_proto_s, 10)
@@ -7619,11 +7654,14 @@ def _validate_saturn_scan_body(
     if (
         mp_dep > nodes_scanned
         or mp_bal > mp_dep
-        or mp_ref + mp_dist_cnt > mp_bal
+        or mp_ref + mp_dist_cnt + mp_lock_cnt > mp_bal
         or (mp_dep == 0 and (mp_val != 0 or mp_ref_wei != 0))
         or mp_proto_wei > mp_dist_wei
         or (mp_dist_cnt == 0 and (mp_dist_wei != 0 or mp_proto_wei != 0))
         or (mp_dist_cnt > 0 and mp_proto_wei < mp_dist_cnt)
+        or mp_lock_proto_wei > mp_lock_dist_wei
+        or (mp_lock_cnt == 0 and (mp_lock_dist_wei != 0 or mp_lock_proto_wei != 0))
+        or (mp_lock_cnt > 0 and mp_lock_proto_wei < mp_lock_cnt)
         or (skip_node_distributors and nd_init != 0)
         or nd_init > nodes_scanned
         or nd_bal > nd_init
@@ -7640,6 +7678,8 @@ def _validate_saturn_scan_body(
     expected_len = min(tot_cands, _SATURN_SCAN_MAX_CANDIDATES)
     if len(raw_candidates) != expected_len:
         raise ValueError(f"{c_label} length {len(raw_candidates)} != expected {expected_len}")
+    if len(raw_exit_locked) != mp_lock_cnt:
+        raise ValueError(f"{l_label} length {len(raw_exit_locked)} != expected {mp_lock_cnt}")
 
     seen_addrs: set[str] = set()
     prev_tuple: tuple[int, int, str] | None = None
@@ -7680,9 +7720,13 @@ def _validate_saturn_scan_body(
         proto_s = _reth_req_uint_str(row, "protocol_share_eth_wei", r_label)
         ref_s = _reth_req_uint_str(row, "refund_value_wei", r_label)
         active_val = _reth_req_nonneg_int(row, "active_validator_count", r_label)
+        exiting_val = _reth_req_nonneg_int(row, "exiting_validator_count", r_label)
         debt_s = _reth_req_uint_str(row, "debt_wei", r_label)
         gas_cost = _reth_req_nonneg_int(row, "gas_cost", r_label)
         be_s = _reth_req_uint_str(row, "breakeven_base_fee_wei", r_label)
+
+        if exiting_val != 0:
+            raise ValueError(f"{r_label}.exiting_validator_count must be 0 for callable candidates")
 
         eth_wei = int(eth_s, 10)
         dist_wei = int(dist_s, 10)
@@ -7743,6 +7787,7 @@ def _validate_saturn_scan_body(
                 "protocol_share_eth_wei": proto_s,
                 "refund_value_wei": ref_s,
                 "active_validator_count": active_val,
+                "exiting_validator_count": 0,
                 "debt_wei": debt_s,
                 "gas_cost": gas_cost,
                 "breakeven_base_fee_wei": be_s,
@@ -7750,7 +7795,90 @@ def _validate_saturn_scan_body(
             }
         )
 
-    if mp_val_sum > mp_val or mp_ref_sum + mp_ref > mp_ref_wei:
+    prev_lock: tuple[int, str] | None = None
+    lock_dist_sum = 0
+    lock_proto_sum = 0
+    lock_ref_sum = 0
+    lock_val_sum = 0
+    exit_locked_out: list[dict[str, Any]] = []
+
+    for idx, row in enumerate(raw_exit_locked):
+        r_label = f"{l_label}[{idx}]"
+        if not isinstance(row, dict) or set(row) != _SATURN_SCAN_EXIT_LOCKED_KEYS:
+            raise ValueError(f"{r_label} must carry exact exit_locked_megapools keys")
+        addr = row.get("address")
+        node_addr = row.get("node_address")
+        if (
+            type(addr) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(addr) is None
+            or addr == _DEPOSIT_PROBE_ZERO_ADDR
+            or addr in seen_addrs
+            or type(node_addr) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(node_addr) is None
+            or node_addr == _DEPOSIT_PROBE_ZERO_ADDR
+            or row.get("source_kind") != "megapool"
+            or row.get("lock_reason") != _SATURN_SCAN_LOCK_REASON
+        ):
+            raise ValueError(f"{r_label} invalid address/source_kind/lock_reason")
+
+        eth_s = _reth_req_uint_str(row, "eth_balance_wei", r_label)
+        dist_s = _reth_req_uint_str(row, "distributable_balance_wei", r_label)
+        proto_s = _reth_req_uint_str(row, "protocol_share_eth_wei", r_label)
+        ref_s = _reth_req_uint_str(row, "refund_value_wei", r_label)
+        active_val = _reth_req_nonneg_int(row, "active_validator_count", r_label)
+        exiting_val = _reth_req_nonneg_int(row, "exiting_validator_count", r_label)
+        debt_s = _reth_req_uint_str(row, "debt_wei", r_label)
+        gas_cost = _reth_req_nonneg_int(row, "gas_cost", r_label)
+        be_s = _reth_req_uint_str(row, "breakeven_base_fee_wei", r_label)
+
+        eth_wei = int(eth_s, 10)
+        dist_wei = int(dist_s, 10)
+        proto_wei = int(proto_s, 10)
+        ref_wei = int(ref_s, 10)
+        be_wei = int(be_s, 10)
+        if (
+            exiting_val < 1
+            or gas_cost != megapool_gas_cost
+            or not (1 <= proto_wei <= dist_wei <= eth_wei)
+        ):
+            raise ValueError(f"{r_label} invalid exiting_validator_count/gas/balance bounds")
+        expected_be = (proto_wei * 100) // (10_000 * gas_cost)
+        if be_wei != expected_be:
+            raise ValueError(f"{r_label}.breakeven_base_fee_wei mismatch")
+
+        if prev_lock is not None:
+            p_proto, p_addr = prev_lock
+            if not (p_proto > proto_wei or (p_proto == proto_wei and p_addr < addr)):
+                raise ValueError(
+                    f"{l_label} is not strictly sorted by protocol_share_eth_wei desc, address asc"
+                )
+        prev_lock = (proto_wei, addr)
+        seen_addrs.add(addr)
+        lock_dist_sum += dist_wei
+        lock_proto_sum += proto_wei
+        lock_ref_sum += ref_wei
+        lock_val_sum += active_val
+        exit_locked_out.append(
+            {
+                "address": addr,
+                "node_address": node_addr,
+                "source_kind": "megapool",
+                "eth_balance_wei": eth_s,
+                "distributable_balance_wei": dist_s,
+                "protocol_share_eth_wei": proto_s,
+                "refund_value_wei": ref_s,
+                "active_validator_count": active_val,
+                "exiting_validator_count": exiting_val,
+                "debt_wei": debt_s,
+                "gas_cost": gas_cost,
+                "breakeven_base_fee_wei": be_s,
+                "lock_reason": _SATURN_SCAN_LOCK_REASON,
+            }
+        )
+
+    if lock_dist_sum != mp_lock_dist_wei or lock_proto_sum != mp_lock_proto_wei:
+        raise ValueError(f"{l_label} totals conflict with summary")
+    if mp_val_sum + lock_val_sum > mp_val or mp_ref_sum + lock_ref_sum + mp_ref > mp_ref_wei:
         raise ValueError(f"{c_label} validator/refund sums exceed summary")
     if tot_cands <= _SATURN_SCAN_MAX_CANDIDATES:
         if (
@@ -7787,6 +7915,9 @@ def _validate_saturn_scan_body(
         "megapools_distributable": mp_dist_cnt,
         "megapool_distributable_eth_wei": mp_dist_s,
         "megapool_protocol_share_eth_wei": mp_proto_s,
+        "megapools_exit_locked": mp_lock_cnt,
+        "megapool_exit_locked_distributable_eth_wei": mp_lock_dist_s,
+        "megapool_exit_locked_protocol_share_eth_wei": mp_lock_proto_s,
         "megapool_refund_balance_eth_wei": mp_ref_s,
         "node_distributors_initialised": nd_init,
         "node_distributors_with_balance": nd_bal,
@@ -7797,7 +7928,7 @@ def _validate_saturn_scan_body(
         "total_protocol_share_eth_wei": tot_proto_s,
         "candidates_exceeding_100bps_breakeven": be_cnt,
     }
-    return summary_out, candidates_out
+    return summary_out, candidates_out, exit_locked_out
 
 
 def _ingest_reth_saturn_scan(path: Path) -> dict[str, Any]:
@@ -7819,9 +7950,10 @@ def _ingest_reth_saturn_scan(path: Path) -> dict[str, Any]:
     protocol_state = _validate_saturn_scan_protocol_state(
         doc.get("protocol_state"), f"{label}.protocol_state"
     )
-    summary, candidates = _validate_saturn_scan_body(
+    summary, candidates, exit_locked_megapools = _validate_saturn_scan_body(
         doc.get("summary"),
         doc.get("candidates"),
+        doc.get("exit_locked_megapools"),
         nodes_scanned=protocol_state["nodes_scanned"],
         skip_node_distributors=provenance["skip_node_distributors"],
         base_fee_wei=int(provenance["base_fee_per_gas_wei"], 10),
@@ -7837,6 +7969,7 @@ def _ingest_reth_saturn_scan(path: Path) -> dict[str, Any]:
         "protocol_state": protocol_state,
         "summary": summary,
         "candidates": candidates,
+        "exit_locked_megapools": exit_locked_megapools,
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,

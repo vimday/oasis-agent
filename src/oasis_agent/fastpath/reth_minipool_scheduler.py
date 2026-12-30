@@ -4012,6 +4012,17 @@ def candidates_from_saturn_scan_report(
                 low=MIN_MINIPOOL_GAS_COST,
                 high=MAX_MINIPOOL_GAS_COST,
             )
+        if "exiting_validator_count" in row and row["exiting_validator_count"] is not None:
+            exiting_val = _require_strict_int(
+                row["exiting_validator_count"],
+                f"{row_label}.exiting_validator_count",
+                low=0,
+            )
+            if exiting_val != 0:
+                raise ValueError(
+                    f"{row_label}.exiting_validator_count must be 0 for callable candidates, "
+                    f"got {exiting_val}"
+                )
         allowlisted = (
             _require_strict_bool(row["allowlisted"], f"{row_label}.allowlisted")
             if "allowlisted" in row
@@ -4029,6 +4040,41 @@ def candidates_from_saturn_scan_report(
                 allowlisted=allowlisted,
             )
         )
+
+    if "exit_locked_megapools" in report:
+        raw_exit_locked = report["exit_locked_megapools"]
+        if not isinstance(raw_exit_locked, list):
+            raise ValueError("saturn_scan.exit_locked_megapools must be a list")
+        if "megapools_exit_locked" in summary:
+            declared_locked = _require_strict_int(
+                summary["megapools_exit_locked"],
+                "saturn_scan.summary.megapools_exit_locked",
+                low=0,
+            )
+            if len(raw_exit_locked) != declared_locked:
+                raise ValueError(
+                    f"saturn_scan.exit_locked_megapools length ({len(raw_exit_locked)}) != "
+                    f"summary.megapools_exit_locked ({declared_locked})"
+                )
+        for idx, row in enumerate(raw_exit_locked):
+            row_label = f"saturn_scan.exit_locked_megapools[{idx}]"
+            if not isinstance(row, Mapping):
+                raise ValueError(f"{row_label} must be a mapping")
+            addr = _normalize_nonzero_address(row.get("address"), f"{row_label}.address")
+            if addr in seen_addrs:
+                raise ValueError(f"duplicate or colliding exit_locked megapool address: {addr}")
+            seen_addrs.add(addr)
+            _require_strict_int(
+                row.get("exiting_validator_count"),
+                f"{row_label}.exiting_validator_count",
+                low=1,
+            )
+            if row.get("lock_reason") != "pending_validator_exit":
+                raise ValueError(
+                    f"{row_label}.lock_reason must be 'pending_validator_exit', "
+                    f"got {row.get('lock_reason')!r}"
+                )
+
     return tuple(out)
 
 
