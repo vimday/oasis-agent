@@ -7232,3 +7232,408 @@ def test_wave46_eip4895_probe_manifest_digest_mismatch_fails_closed(tmp_path: Pa
             resp = client.get(route)
             assert resp.status_code == 503
             assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _sample_wave47_inflow_taxonomy_cli_artifact() -> dict[str, Any]:
+    """Build an unsealed Wave 47 oasis.reth-inflow-taxonomy-probe.v1 CLI payload."""
+    eth = 10**18
+    mm_addr = "0xe54b8c6437f78979d4b587966f0c11b08e333c9e"
+    dp_addr = "0xdd3f50f8a6cafbe9b31a427582963f465e745af8"
+    sp_addr = "0xd4e96ef8eee8678dbff4d535e033ed1a4f7605b7"
+    mp_mgr = "0x7777777777777777777777777777777777777777"
+    from_blk = 26_742_001
+    to_blk = 26_744_000
+    to_hash = "0x" + sha256_hex(b"w47-api-blk-26744000")
+    evidence = [
+        {
+            "id": i,
+            "stage": "probe",
+            "method": "eth_call" if i in {4, 9} else "eth_getLogs",
+            "status_code": 200,
+            "request_sha256": sha256_hex(f"w47-api-req-{i}".encode()),
+            "response_sha256": sha256_hex(f"w47-api-resp-{i}".encode()),
+        }
+        for i in range(1, 10)
+    ]
+    tot_eth = 11 * eth
+    mega_eth = 12 * eth // 10
+    nd_eth = 3 * eth // 10
+    sw_eth = 2 * eth // 10
+    ex_eth = 8 * eth
+    dp_eth = 13 * eth // 10
+    noarg_eth = mega_eth + nd_eth
+
+    def _bps(n: int, d: int) -> int:
+        return 0 if d == 0 else (n * 10_000) // d
+
+    return {
+        "schema": "oasis.reth-inflow-taxonomy-probe.v1",
+        "provenance": {
+            "chain_id": 1,
+            "rpc_url_redacted": "https://ethereum-rpc.publicnode.com",
+            "rocket_storage_address": "0x1d8f8f00cfa6758d7be78336684788fb0ee0fa46",
+            "minipool_manager_address": mm_addr,
+            "deposit_pool_address": dp_addr,
+            "smoothing_pool_address": sp_addr,
+            "megapool_manager_address": mp_mgr,
+            "reth_address": "0xae78736cd615f374d3085123a210448e74fc6393",
+            "multicall3_address": "0xca11bde05977b3631167028862be2a173976ca11",
+            "from_block": from_blk,
+            "to_block": to_blk,
+            "to_block_hash": to_hash,
+            "to_block_timestamp": 1_795_200_000,
+            "block_span": 2_000,
+            "requests_used": 9,
+            "rpc_cost_usd_micros": 0,
+            "evidence_count": 9,
+            "evidence_digest_sha256": sha256_hex(canonical_json(evidence)),
+        },
+        "summary": {
+            "total_ether_deposited_events": 10,
+            "total_unique_senders": 6,
+            "total_deposited_eth_wei": str(tot_eth),
+            "total_tokens_burned_events": 8,
+            "total_burned_eth_wei": str(95 * eth // 10),
+            "same_tx_burn_bundled_events": 6,
+            "same_tx_burn_bundled_share_bps": _bps(6, 10),
+            "same_block_burn_events": 7,
+            "same_block_burn_share_bps": _bps(7, 10),
+            "distribute_noarg_events": 7,
+            "distribute_noarg_event_share_bps": _bps(7, 10),
+            "distribute_noarg_eth_wei": str(noarg_eth),
+            "distribute_noarg_eth_share_bps": _bps(noarg_eth, tot_eth),
+            "dominant_event_source": "megapool",
+            "dominant_eth_source": "minipool_full_exit",
+        },
+        "by_source_class": {
+            "megapool": {
+                "events_count": 6,
+                "unique_senders": 2,
+                "event_share_bps": _bps(6, 10),
+                "total_eth_wei": str(mega_eth),
+                "eth_share_bps": _bps(mega_eth, tot_eth),
+                "same_tx_burn_bundled_count": 4,
+                "same_tx_burn_share_bps": _bps(4, 6),
+                "same_block_burn_count": 4,
+                "max_event_eth_wei": str(25 * eth // 100),
+            },
+            "node_distributor": {
+                "events_count": 1,
+                "unique_senders": 1,
+                "event_share_bps": _bps(1, 10),
+                "total_eth_wei": str(nd_eth),
+                "eth_share_bps": _bps(nd_eth, tot_eth),
+                "same_tx_burn_bundled_count": 1,
+                "same_tx_burn_share_bps": _bps(1, 1),
+                "same_block_burn_count": 1,
+                "max_event_eth_wei": str(nd_eth),
+            },
+            "minipool_rewards_sweep": {
+                "events_count": 1,
+                "unique_senders": 1,
+                "event_share_bps": _bps(1, 10),
+                "total_eth_wei": str(sw_eth),
+                "eth_share_bps": _bps(sw_eth, tot_eth),
+                "same_tx_burn_bundled_count": 0,
+                "same_tx_burn_share_bps": 0,
+                "same_block_burn_count": 0,
+                "max_event_eth_wei": str(sw_eth),
+            },
+            "minipool_full_exit": {
+                "events_count": 1,
+                "unique_senders": 1,
+                "event_share_bps": _bps(1, 10),
+                "total_eth_wei": str(ex_eth),
+                "eth_share_bps": _bps(ex_eth, tot_eth),
+                "same_tx_burn_bundled_count": 1,
+                "same_tx_burn_share_bps": _bps(1, 1),
+                "same_block_burn_count": 1,
+                "max_event_eth_wei": str(ex_eth),
+            },
+            "deposit_pool": {
+                "events_count": 1,
+                "unique_senders": 1,
+                "event_share_bps": _bps(1, 10),
+                "total_eth_wei": str(dp_eth),
+                "eth_share_bps": _bps(dp_eth, tot_eth),
+                "same_tx_burn_bundled_count": 0,
+                "same_tx_burn_share_bps": 0,
+                "same_block_burn_count": 1,
+                "max_event_eth_wei": str(dp_eth),
+            },
+            "smoothing_pool": {
+                "events_count": 0,
+                "unique_senders": 0,
+                "event_share_bps": 0,
+                "total_eth_wei": "0",
+                "eth_share_bps": 0,
+                "same_tx_burn_bundled_count": 0,
+                "same_tx_burn_share_bps": 0,
+                "same_block_burn_count": 0,
+                "max_event_eth_wei": "0",
+            },
+            "other": {
+                "events_count": 0,
+                "unique_senders": 0,
+                "event_share_bps": 0,
+                "total_eth_wei": "0",
+                "eth_share_bps": 0,
+                "same_tx_burn_bundled_count": 0,
+                "same_tx_burn_share_bps": 0,
+                "same_block_burn_count": 0,
+                "max_event_eth_wei": "0",
+            },
+        },
+        "top_senders": [
+            {
+                "address": "0x" + "44" * 20,
+                "source_class": "minipool_full_exit",
+                "events_count": 1,
+                "total_eth_wei": str(ex_eth),
+                "same_tx_burn_bundled_count": 1,
+                "max_event_eth_wei": str(ex_eth),
+            },
+            {
+                "address": dp_addr,
+                "source_class": "deposit_pool",
+                "events_count": 1,
+                "total_eth_wei": str(dp_eth),
+                "same_tx_burn_bundled_count": 0,
+                "max_event_eth_wei": str(dp_eth),
+            },
+            {
+                "address": "0x" + "11" * 20,
+                "source_class": "megapool",
+                "events_count": 4,
+                "total_eth_wei": str(8 * eth // 10),
+                "same_tx_burn_bundled_count": 3,
+                "max_event_eth_wei": str(25 * eth // 100),
+            },
+            {
+                "address": "0x" + "12" * 20,
+                "source_class": "megapool",
+                "events_count": 2,
+                "total_eth_wei": str(4 * eth // 10),
+                "same_tx_burn_bundled_count": 1,
+                "max_event_eth_wei": str(2 * eth // 10),
+            },
+            {
+                "address": "0x" + "22" * 20,
+                "source_class": "node_distributor",
+                "events_count": 1,
+                "total_eth_wei": str(nd_eth),
+                "same_tx_burn_bundled_count": 1,
+                "max_event_eth_wei": str(nd_eth),
+            },
+            {
+                "address": "0x" + "33" * 20,
+                "source_class": "minipool_rewards_sweep",
+                "events_count": 1,
+                "total_eth_wei": str(sw_eth),
+                "same_tx_burn_bundled_count": 0,
+                "max_event_eth_wei": str(sw_eth),
+            },
+        ],
+        "evidence": evidence,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _valid_reth_inflow_taxonomy() -> dict[str, Any]:
+    artifact = _sample_wave47_inflow_taxonomy_cli_artifact()
+    digest = sha256_hex(canonical_json(artifact))
+    return {
+        "available": True,
+        "schema": "oasis.reth-inflow-taxonomy-probe.v1",
+        "report_sha256": digest,
+        "provenance": copy.deepcopy(artifact["provenance"]),
+        "summary": copy.deepcopy(artifact["summary"]),
+        "by_source_class": copy.deepcopy(artifact["by_source_class"]),
+        "top_senders": copy.deepcopy(artifact["top_senders"]),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def test_wave47_inflow_taxonomy_served_across_all_six_routes_and_etag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 47 14th inflow taxonomy artifact serves identically across summary/engines/reth-burn."""
+    artifact = _sample_wave47_inflow_taxonomy_cli_artifact()
+    digest = sha256_hex(canonical_json(artifact))
+    sealed = {**artifact, "report_sha256": digest}
+    artifact_path = tmp_path / "inflow_taxonomy.json"
+    artifact_path.write_bytes(canonical_json(sealed) + b"\n")
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    run_dir = tmp_path / "radar-w47-e2e"
+    rc = radar_cli.main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(run_dir),
+            "--now-ms",
+            str(NOW_MS),
+            "--reth-inflow-taxonomy-json",
+            str(artifact_path),
+        ]
+    )
+    assert rc == 0
+    manifest = json.loads((run_dir / "evidence_manifest.json").read_bytes())
+    assert manifest["reth_inflow_taxonomy_sha256"] == digest
+
+    with _radar_client(tmp_path, run_dir) as client:
+        responses = {route: client.get(route) for route in RADAR_ROUTES}
+        for route, resp in responses.items():
+            assert resp.status_code == 200, f"{route}: {resp.text}"
+        summary_it = responses["/api/v1/radar/summary"].json()["reth_inflow_taxonomy"]
+        engines_it = responses["/api/v1/radar/engines"].json()["engines"]["reth_inflow_taxonomy"]
+        burn_it = responses["/api/v1/radar/reth-burn"].json()["reth_inflow_taxonomy"]
+        assert summary_it == engines_it == burn_it
+        for it in (summary_it, engines_it, burn_it):
+            assert it["available"] is True
+            assert it["report_sha256"] == digest
+            assert it["summary"]["total_ether_deposited_events"] == 10
+            assert it["summary"]["distribute_noarg_events"] == 7
+            assert it["summary"]["dominant_event_source"] == "megapool"
+            assert it["summary"]["dominant_eth_source"] == "minipool_full_exit"
+            assert it["execution_eligible"] is False
+            assert it["release_permitted"] is False
+            assert it["promotion_evaluated"] is False
+            assert it["counts_toward_direct_5bps_gate"] is False
+        etag = responses["/api/v1/radar/reth-burn"].headers["etag"]
+        assert (
+            client.get("/api/v1/radar/reth-burn", headers={"If-None-Match": etag}).status_code
+            == 304
+        )
+
+
+def test_wave47_inflow_taxonomy_omitted_legacy_compat_all_six_routes_200(tmp_path: Path) -> None:
+    report = _v2_report()
+    report["reth_eip4895_probe"] = _valid_reth_eip4895_probe()
+    run_dir, _ = _write_radar_bundle(tmp_path / "radar-w47-legacy-no-taxonomy", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 200
+        assert "reth_inflow_taxonomy" not in client.get("/api/v1/radar/summary").json()
+        assert "reth_inflow_taxonomy" not in client.get("/api/v1/radar/reth-burn").json()
+
+
+def _corrupt_wave47_inflow_taxonomy_cases() -> dict[str, dict[str, Any]]:
+    base = _valid_reth_inflow_taxonomy()
+    cases: dict[str, dict[str, Any]] = {}
+
+    def _mut(name: str, fn: Any) -> None:
+        c = copy.deepcopy(base)
+        fn(c)
+        cases[name] = c
+
+    _mut("bad_schema", lambda c: c.update({"schema": "oasis.reth-inflow-taxonomy-probe.v99"}))
+    _mut("unlock_execution_eligible", lambda c: c.update({"execution_eligible": True}))
+    _mut("unlock_direct_gate", lambda c: c.update({"counts_toward_direct_5bps_gate": True}))
+    _mut("float_requests", lambda c: c["provenance"].update({"requests_used": 9.5}))
+    _mut("bool_block_span", lambda c: c["provenance"].update({"block_span": True}))
+    _mut(
+        "zero_megapool_mgr",
+        lambda c: c["provenance"].update(
+            {"megapool_manager_address": "0x0000000000000000000000000000000000000000"}
+        ),
+    )
+    _mut(
+        "equal_dp_sp",
+        lambda c: c["provenance"].update(
+            {"smoothing_pool_address": c["provenance"]["deposit_pool_address"]}
+        ),
+    )
+    _mut("nonzero_rpc_cost", lambda c: c["provenance"].update({"rpc_cost_usd_micros": 1}))
+    _mut("bad_noarg_events", lambda c: c["summary"].update({"distribute_noarg_events": 6}))
+    _mut(
+        "bad_noarg_eth_share",
+        lambda c: c["summary"].update({"distribute_noarg_eth_share_bps": 9_999}),
+    )
+    _mut("bad_dominant_event", lambda c: c["summary"].update({"dominant_event_source": "other"}))
+    _mut("bad_dominant_eth", lambda c: c["summary"].update({"dominant_eth_source": "megapool"}))
+    _mut(
+        "bad_class_event_share",
+        lambda c: c["by_source_class"]["megapool"].update({"event_share_bps": 9_999}),
+    )
+    _mut(
+        "bad_top_sender_order",
+        lambda c: c["top_senders"].reverse(),
+    )
+    _mut("conflicting_unavailable", lambda c: c.update({"available": False}))
+    return cases
+
+
+WAVE47_INFLOW_TAXONOMY_CORRUPT_CASES = _corrupt_wave47_inflow_taxonomy_cases()
+
+
+@pytest.mark.parametrize("case", sorted(WAVE47_INFLOW_TAXONOMY_CORRUPT_CASES))
+def test_wave47_inflow_taxonomy_corrupt_sections_fail_closed_across_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_inflow_taxonomy"] = WAVE47_INFLOW_TAXONOMY_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-w47-it-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def test_wave47_inflow_taxonomy_manifest_digest_mismatch_fails_closed(tmp_path: Path) -> None:
+    report = _v2_report()
+    report["reth_inflow_taxonomy"] = _valid_reth_inflow_taxonomy()
+    run_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w47-it-manifest",
+        report,
+        manifest_overrides={"reth_inflow_taxonomy_sha256": "0" * 64},
+    )
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+    # Manifest carries digest while section is absent from radar_report.json -> 503 on all routes!
+    report_missing = _v2_report()
+    run_dir_missing, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w47-it-missing-section",
+        report_missing,
+        manifest_overrides={
+            "reth_inflow_taxonomy_sha256": _valid_reth_inflow_taxonomy()["report_sha256"]
+        },
+    )
+    with _radar_client(tmp_path, run_dir_missing) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}

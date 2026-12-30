@@ -42,6 +42,7 @@ from .test_server_radar_api import (
     _valid_reth_deposit_probe,
     _valid_reth_eip4895_probe,
     _valid_reth_inflow_backtest,
+    _valid_reth_inflow_taxonomy,
     _valid_reth_minipool_oracle,
     _valid_reth_minipool_scan,
     _valid_reth_route_arbiter,
@@ -3825,6 +3826,193 @@ for (const bad of badBundles) {
         cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         text=True,
         input=json.dumps({"w46": w46_bundle, "w45": w45_bundle}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave47_inflow_taxonomy_renders_pure_dom_and_fails_closed_on_tamper(
+    tmp_path: Path,
+) -> None:
+    """Wave 47 14th inflow taxonomy renders pure DOM (0 innerHTML) & clears DOM on tamper."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    # 1. Wave 47 bundle with 14th inflow taxonomy artifact.
+    w47_report = _v2_report()
+    w47_report["reth_eip4895_probe"] = _valid_reth_eip4895_probe()
+    w47_report["reth_inflow_taxonomy"] = _valid_reth_inflow_taxonomy()
+    w47_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w47-inflow-taxonomy",
+        w47_report,
+        manifest_overrides={
+            "reth_eip4895_probe_sha256": w47_report["reth_eip4895_probe"]["report_sha256"],
+            "reth_inflow_taxonomy_sha256": w47_report["reth_inflow_taxonomy"]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w47_dir) as client:
+        w47_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Legacy Wave 46 bundle omitting reth_inflow_taxonomy.
+    w46_report = _v2_report()
+    w46_report["reth_eip4895_probe"] = _valid_reth_eip4895_probe()
+    w46_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w47-legacy-w46",
+        w46_report,
+        manifest_overrides={
+            "reth_eip4895_probe_sha256": w46_report["reth_eip4895_probe"]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w46_dir) as client:
+        w46_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w47, w46} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w47['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w47;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w47Pattern = new RegExp([
+  'Inflow Taxonomy \\(EtherDeposited / Burn Bundle\\)',
+  'Saturn-1 distribute\\(\\) Share \\(Megapool \\+ NodeDist\\)',
+  'Inflow Per-Class Breakdown \\(7 Classes\\)',
+].join('|'));
+
+// 1. Valid Wave 47 bundle renders all 3 inflow taxonomy KPI cards, detail lines, and gate rows.
+await loadRadar();
+const stats = text('reth-stats');
+assert.match(stats, /Inflow Taxonomy \(EtherDeposited \/ Burn Bundle\)/);
+assert.match(
+  stats,
+  /10 events · 6 senders · 11\.000000 ETH \(same-tx burn 60\.00% · same-blk 70\.00%/,
+);
+assert.match(stats, /Saturn-1 distribute\(\) Share \(Megapool \+ NodeDist\)/);
+assert.match(
+  stats,
+  /7\/10 events \(70\.00%\) · 1\.500000 ETH \(13\.63%\) · dom=megapool\/minipool_full_exit/,
+);
+assert.match(stats, /Inflow Per-Class Breakdown \(7 Classes\)/);
+assert.match(stats, /megapool:6 \(60\.00%\)/);
+assert.match(stats, /node_distributor:1 \(10\.00%\)/);
+assert.match(text('reth-detail'), /Inflow Taxonomy Probe \[shadow_only \/ non-direct-gate\]/);
+assert.match(text('reth-detail'), /Saturn-1 distribute\(\) & Source Classes:/);
+assert.match(text('reth-gates'), /Inflow Taxonomy Probe \(Live Mainnet\)/);
+assert.match(text('reth-gates'), /Saturn-1 distribute\(\) &amp; Source Classes/);
+
+// 2. Legacy Wave 46 bundle omits all Wave 47 inflow taxonomy labels.
+bundle = w46;
+await loadRadar();
+assert.doesNotMatch(details(), w47Pattern);
+
+// 3. Fail-closed tamper matrix wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w47, 'reth_inflow_taxonomy', it => {
+    it.schema = 'oasis.reth-inflow-taxonomy-probe.v99';
+  }),
+  mutateAllThree(w47, 'reth_inflow_taxonomy', it => { it.execution_eligible = true; }),
+  mutateAllThree(w47, 'reth_inflow_taxonomy', it => { it.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w47, 'reth_inflow_taxonomy', it => { it.provenance.requests_used = 9.5; }),
+  mutateAllThree(w47, 'reth_inflow_taxonomy', it => {
+    it.provenance.megapool_manager_address = '0x0000000000000000000000000000000000000000';
+  }),
+  mutateAllThree(w47, 'reth_inflow_taxonomy', it => {
+    it.provenance.smoothing_pool_address = it.provenance.deposit_pool_address;
+  }),
+  mutateAllThree(w47, 'reth_inflow_taxonomy', it => { it.provenance.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w47, 'reth_inflow_taxonomy', it => { it.summary.distribute_noarg_events = 6; }),
+  mutateAllThree(w47, 'reth_inflow_taxonomy', it => {
+    it.summary.distribute_noarg_eth_share_bps = 9999;
+  }),
+  mutateAllThree(w47, 'reth_inflow_taxonomy', it => {
+    it.summary.dominant_event_source = 'other';
+  }),
+  mutateAllThree(w47, 'reth_inflow_taxonomy', it => {
+    it.summary.dominant_eth_source = 'megapool';
+  }),
+  mutateAllThree(w47, 'reth_inflow_taxonomy', it => {
+    it.by_source_class.megapool.event_share_bps = 9999;
+  }),
+  mutateAllThree(w47, 'reth_inflow_taxonomy', it => { it.top_senders.reverse(); }),
+  mutateOne(w47, 'summary', 'reth_inflow_taxonomy', it => {
+    it.summary.total_ether_deposited_events = 9;
+  }),
+  {...w47, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w47;
+  await loadRadar();
+  assert.match(text('reth-stats'), /Inflow Taxonomy \(EtherDeposited \/ Burn Bundle\)/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w47Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps({"w47": w47_bundle, "w46": w46_bundle}),
         capture_output=True,
         timeout=10,
         check=False,
