@@ -45,6 +45,17 @@ from oasis_agent.fastpath.burn_competition import (
     load_burn_panel,
 )
 from oasis_agent.fastpath.ekubo_math import EKUBO_CORE
+from oasis_agent.fastpath.reth_minipool_scheduler import (
+    WAVE47_EKUBO_0D_CANONICAL_GAS,
+    WAVE47_INVENTORY_0D_RAW_FALLBACK_GAS,
+    WAVE47_MEGAPOOL_1D_GAS,
+    WAVE47_V3_MINIPOOL_1D_GAS,
+    WAVE47_V3_MINIPOOL_MARGINAL_GAS,
+    WAVE47_WSTETH_0D_CANONICAL_GAS,
+    WAVE48_MEGAPOOL_MARGINAL_GAS,
+    WAVE48_NODE_DISTRIBUTOR_1D_GAS,
+    WAVE48_NODE_DISTRIBUTOR_MARGINAL_GAS,
+)
 from oasis_agent.fastpath.reth_wsteth_hop import (
     UNIV3_SWAP_TOPIC0,
     UNIV4_POOL_MANAGER,
@@ -57,6 +68,7 @@ from scripts.analyze_reth_campaign_attribution import (
 )
 
 INFLOW_EVENT_BACKTEST_SCHEMA: Final[str] = "oasis.reth-inflow-event-backtest.v1"
+HETEROGENEOUS_GAS_COMPARISON_SCHEMA: Final[str] = "oasis.reth-heterogeneous-gas-comparison.v1"
 BURN_PANEL_SCHEMA: Final[str] = "oasis.reth-burn-panel.v1"
 PBS_DRILL_SCHEMA: Final[str] = "oasis.reth-dynamic-pbs-drill.v1"
 CHAIN_ID: Final[int] = 1
@@ -69,6 +81,50 @@ DEFAULT_EKUBO_0D_GAS: Final[int] = 192_766
 DEFAULT_WSTETH_0D_GAS: Final[int] = 264_310
 DEFAULT_MINIPOOL_GAS_INCREMENT: Final[int] = 51_481
 DEFAULT_ADDITIONAL_MINIPOOL_GAS_INCREMENT: Final[int] = 44_932
+
+INFLOW_SOURCE_PROFILES: Final[tuple[str, ...]] = (
+    "auto_from_drill",
+    "minipool_v3",
+    "megapool",
+    "node_distributor",
+)
+_INFLOW_SOURCE_PROFILE_SET: Final[frozenset[str]] = frozenset(INFLOW_SOURCE_PROFILES)
+COMPARISON_SOURCE_PROFILES: Final[tuple[str, ...]] = (
+    "minipool_v3",
+    "megapool",
+    "node_distributor",
+)
+_COMPARISON_SOURCE_PROFILE_SET: Final[frozenset[str]] = frozenset(COMPARISON_SOURCE_PROFILES)
+_MINIPOOL_PROVENANCE_KINDS: Final[frozenset[str]] = frozenset({"minipool_v3", "minipool_legacy"})
+_COMPARISON_CALIBRATION_SOURCES: Final[frozenset[str]] = frozenset(
+    {"pbs_drill", "wave48_canonical_default"}
+)
+
+# Exact Wave 47/48 empirically measured Ethereum Mainnet Osaka Anvil 3-class gas curves
+# (inv_0d, ekubo_0d, wsteth_0d, first_inflow_gas_increment, additional_inflow_gas_increment).
+WAVE48_SOURCE_PROFILE_GAS_DEFAULTS: Final[dict[str, tuple[int, int, int, int, int]]] = {
+    "minipool_v3": (
+        WAVE47_INVENTORY_0D_RAW_FALLBACK_GAS,
+        WAVE47_EKUBO_0D_CANONICAL_GAS,
+        WAVE47_WSTETH_0D_CANONICAL_GAS,
+        WAVE47_V3_MINIPOOL_1D_GAS,
+        WAVE47_V3_MINIPOOL_MARGINAL_GAS,
+    ),
+    "megapool": (
+        WAVE47_INVENTORY_0D_RAW_FALLBACK_GAS,
+        WAVE47_EKUBO_0D_CANONICAL_GAS,
+        WAVE47_WSTETH_0D_CANONICAL_GAS,
+        WAVE47_MEGAPOOL_1D_GAS,
+        WAVE48_MEGAPOOL_MARGINAL_GAS,
+    ),
+    "node_distributor": (
+        WAVE47_INVENTORY_0D_RAW_FALLBACK_GAS,
+        WAVE47_EKUBO_0D_CANONICAL_GAS,
+        WAVE47_WSTETH_0D_CANONICAL_GAS,
+        WAVE48_NODE_DISTRIBUTOR_1D_GAS,
+        WAVE48_NODE_DISTRIBUTOR_MARGINAL_GAS,
+    ),
+}
 
 MINIPOOL_BUCKETS: Final[tuple[str, ...]] = ("0d", "1d", "2d", "3d", "4d_plus")
 _MINIPOOL_BUCKET_SET: Final[frozenset[str]] = frozenset(MINIPOOL_BUCKETS)
@@ -234,6 +290,65 @@ _COUNTERFACTUAL_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
         "elevated_base_fee_ge_0_3_gwei_savings_wei",
     }
 )
+_COMPARISON_REPORT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "chain_id",
+        "requests_used",
+        "from_block",
+        "to_block",
+        "block_span",
+        "panel_sha256",
+        "input_digests",
+        "is_counterfactual",
+        "executable_profit_guarantee",
+        "disclaimer",
+        "elevated_base_fee_threshold_wei",
+        "total_panel_receipts",
+        "packed_0d_to_2d_receipts_evaluated",
+        "route_class_evaluated_counts",
+        "profiles",
+        "cross_profile_deltas_vs_minipool_v3",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+        "report_sha256",
+    }
+)
+_COMPARISON_INPUT_DIGESTS_KEYS: Final[frozenset[str]] = frozenset(
+    {"panel", "minipool_drill", "megapool_drill", "node_distributor_drill"}
+)
+_COMPARISON_PROFILE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "source_kind",
+        "calibration_source",
+        "inventory_0d_gas",
+        "ekubo_0d_gas",
+        "wsteth_0d_gas",
+        "first_inflow_gas_increment",
+        "additional_inflow_gas_increment",
+        "cold_first_overhead_gas",
+        "by_bucket",
+        "0d_to_2d_total",
+    }
+)
+_COMPARISON_DELTA_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "first_inflow_gas_gap",
+        "additional_inflow_gas_gap",
+        "two_inflow_cumulative_gas_gap",
+        "win_count_delta_0d_to_2d",
+        "win_share_bps_delta_0d_to_2d",
+        "win_count_delta_1d",
+        "win_share_bps_delta_1d",
+        "win_count_delta_2d",
+        "win_share_bps_delta_2d",
+        "median_gas_delta_gap_1d",
+        "median_gas_delta_gap_2d",
+        "base_fee_savings_delta_wei_0d_to_2d",
+    }
+)
 
 
 def _authority_flags() -> dict[str, bool]:
@@ -389,11 +504,16 @@ def _write_exclusive_bytes(out_path: Path, encoded: bytes, *, label: str, suffix
         os.link(staged.name, out_path)
 
 
-def write_exclusive_canonical_json(out_path: Path, payload: Mapping[str, Any]) -> None:
+def write_exclusive_canonical_json(
+    out_path: Path,
+    payload: Mapping[str, Any],
+    *,
+    label: str = "--out",
+) -> None:
     """Atomically write canonical JSON (0644) to a new path; refuse symlinks and overwrites."""
     _reject_floats(payload, "report")
     encoded = canonical_json(payload) + b"\n"
-    _write_exclusive_bytes(out_path, encoded, label="--out", suffix=".json")
+    _write_exclusive_bytes(out_path, encoded, label=label, suffix=".json")
 
 
 def write_exclusive_markdown(out_path: Path, content: str) -> None:
@@ -453,6 +573,10 @@ def _is_pos_int(value: object) -> bool:
 
 def _is_nonneg_dec_str(value: object) -> bool:
     return type(value) is str and _NONNEG_DEC_RE.fullmatch(value) is not None
+
+
+def _is_signed_dec_str(value: object) -> bool:
+    return type(value) is str and _SIGNED_DEC_RE.fullmatch(value) is not None
 
 
 def _share_bps(count: int, total: int) -> int:
@@ -813,42 +937,98 @@ def _extract_verified_minipool_gas_benchmark(
     return bench_0d, emp_1d, mp_add_inc
 
 
-def load_verified_pbs_drill(path: Path) -> tuple[dict[str, int | None], dict[str, Any]]:
-    """Load, verify ``report_sha256``, and extract verified Osaka packed 0d/1d/2d gas."""
-    raw_bytes = _read_bounded_file(path, "--pbs-drill-json")
+def _extract_drill_canonical_inflow_kind(
+    provenance: Mapping[str, Any],
+    *,
+    label: str,
+    expected_inflow_kinds: Sequence[str] | None,
+) -> str | None:
+    raw_mps = provenance.get("minipools_provenance")
+    if raw_mps is None:
+        if expected_inflow_kinds is not None:
+            raise ValueError(
+                f"{label} fork_provenance.minipools_provenance is required to verify "
+                f"canonical_inflow_kind in {tuple(expected_inflow_kinds)}"
+            )
+        return None
+    if not isinstance(raw_mps, list) or not raw_mps:
+        if expected_inflow_kinds is not None:
+            raise ValueError(
+                f"{label} fork_provenance.minipools_provenance must be a non-empty list"
+            )
+        return None
+
+    kinds: list[str | None] = []
+    for idx, entry in enumerate(raw_mps):
+        if not isinstance(entry, Mapping):
+            raise ValueError(
+                f"{label} fork_provenance.minipools_provenance[{idx}] must be a JSON object"
+            )
+        raw_kind = entry.get("canonical_inflow_kind")
+        if raw_kind is not None and type(raw_kind) is not str:
+            raise ValueError(
+                f"{label} fork_provenance.minipools_provenance[{idx}].canonical_inflow_kind "
+                "must be a string or null"
+            )
+        kinds.append(raw_kind)
+
+    if expected_inflow_kinds is not None:
+        allowed = frozenset(expected_inflow_kinds)
+        for idx, kind in enumerate(kinds):
+            if kind is None or kind not in allowed:
+                raise ValueError(
+                    f"{label} fork_provenance.minipools_provenance[{idx}].canonical_inflow_kind "
+                    f"must be one of {sorted(allowed)}, got {kind!r}"
+                )
+        return kinds[0]
+
+    unique_nonnull = {k for k in kinds if k is not None}
+    if len(unique_nonnull) == 1 and len(kinds) == sum(1 for k in kinds if k is not None):
+        return kinds[0]
+    return None
+
+
+def _load_verified_pbs_drill_with_kind(
+    path: Path,
+    *,
+    label: str = "--pbs-drill-json",
+    expected_inflow_kinds: Sequence[str] | None = None,
+) -> tuple[dict[str, int | None], dict[str, Any], str | None]:
+    """Load, verify ``report_sha256``, and extract verified Osaka packed 0d/1d/2d gas + kind."""
+    raw_bytes = _read_bounded_file(path, label)
     file_sha = sha256_hex(raw_bytes)
-    parsed = strict_json_loads(raw_bytes, "--pbs-drill-json")
+    parsed = strict_json_loads(raw_bytes, label)
     if not isinstance(parsed, Mapping):
-        raise ValueError("--pbs-drill-json root must be a JSON object")
-    _reject_floats(parsed, "--pbs-drill-json")
-    _require_nested_non_authority(parsed, "--pbs-drill-json")
+        raise ValueError(f"{label} root must be a JSON object")
+    _reject_floats(parsed, label)
+    _require_nested_non_authority(parsed, label)
 
     if parsed.get("schema") != PBS_DRILL_SCHEMA:
-        raise ValueError(f"--pbs-drill-json schema must be {PBS_DRILL_SCHEMA!r}")
+        raise ValueError(f"{label} schema must be {PBS_DRILL_SCHEMA!r}")
     for flag, expected in _authority_flags().items():
         if parsed.get(flag) is not expected:
-            raise ValueError(f"--pbs-drill-json {flag} must be {expected!r}")
+            raise ValueError(f"{label} {flag} must be {expected!r}")
     if parsed.get("raw_signed_tx_redacted") is not True:
-        raise ValueError("--pbs-drill-json raw_signed_tx_redacted must be true")
+        raise ValueError(f"{label} raw_signed_tx_redacted must be true")
 
     report_sha = _require_sha256(parsed.get("report_sha256"), "pbs_drill.report_sha256")
     body = {k: v for k, v in parsed.items() if k != "report_sha256"}
     if sha256_hex(canonical_json(body)) != report_sha:
-        raise ValueError("--pbs-drill-json report_sha256 mismatch")
+        raise ValueError(f"{label} report_sha256 mismatch")
 
     provenance = parsed.get("fork_provenance")
     summary = parsed.get("summary")
     scenarios = parsed.get("scenarios")
     if not isinstance(provenance, Mapping):
-        raise ValueError("--pbs-drill-json fork_provenance must be a JSON object")
+        raise ValueError(f"{label} fork_provenance must be a JSON object")
     if not isinstance(summary, Mapping):
-        raise ValueError("--pbs-drill-json summary must be a JSON object")
+        raise ValueError(f"{label} summary must be a JSON object")
     if not isinstance(scenarios, Mapping) or not scenarios:
-        raise ValueError("--pbs-drill-json scenarios must be a non-empty JSON object")
+        raise ValueError(f"{label} scenarios must be a non-empty JSON object")
 
     chain_id = _require_strict_int(provenance.get("chain_id"), "pbs_drill.fork_provenance.chain_id")
     if chain_id != CHAIN_ID:
-        raise ValueError(f"--pbs-drill-json chain_id must be {CHAIN_ID}, got {chain_id}")
+        raise ValueError(f"{label} chain_id must be {CHAIN_ID}, got {chain_id}")
     hardfork = _require_nonempty_str(
         provenance.get("hardfork"), "pbs_drill.fork_provenance.hardfork"
     )
@@ -856,6 +1036,11 @@ def load_verified_pbs_drill(path: Path) -> tuple[dict[str, int | None], dict[str
         provenance.get("fork_block_number"),
         "pbs_drill.fork_provenance.fork_block_number",
         low=0,
+    )
+    detected_kind = _extract_drill_canonical_inflow_kind(
+        provenance,
+        label=label,
+        expected_inflow_kinds=expected_inflow_kinds,
     )
 
     all_scenarios_passed = _require_bool(
@@ -868,15 +1053,13 @@ def load_verified_pbs_drill(path: Path) -> tuple[dict[str, int | None], dict[str
         parsed.get("self_bid_collisions_admitted"), "pbs_drill.self_bid_collisions_admitted"
     )
     if not all_scenarios_passed or not all_invariants_passed or collisions_admitted != 0:
-        raise ValueError(
-            "--pbs-drill-json must pass all scenarios/invariants with 0 self-bid collisions"
-        )
+        raise ValueError(f"{label} must pass all scenarios/invariants with 0 self-bid collisions")
     if summary.get("all_scenarios_passed") is not True:
-        raise ValueError("--pbs-drill-json summary.all_scenarios_passed must be true")
+        raise ValueError(f"{label} summary.all_scenarios_passed must be true")
     if summary.get("all_invariants_passed") is not True:
-        raise ValueError("--pbs-drill-json summary.all_invariants_passed must be true")
+        raise ValueError(f"{label} summary.all_invariants_passed must be true")
     if summary.get("self_bid_collisions_admitted") != 0:
-        raise ValueError("--pbs-drill-json summary.self_bid_collisions_admitted must be 0")
+        raise ValueError(f"{label} summary.self_bid_collisions_admitted must be 0")
 
     verified_gas_samples: dict[str, list[int]] = {mode: [] for mode in _PBS_EXECUTOR_MODES}
     inventory_scenario_gas: int | None = None
@@ -1094,6 +1277,10 @@ def load_verified_pbs_drill(path: Path) -> tuple[dict[str, int | None], dict[str
         for mode in _PBS_EXECUTOR_MODES:
             if bench_0d[mode] is not None:
                 extracted[mode] = bench_0d[mode]
+    elif expected_inflow_kinds is not None:
+        raise ValueError(
+            f"{label} must contain a passing minipool_gas_benchmark for source-class calibration"
+        )
 
     digest_entry: dict[str, Any] = {
         "filename": path.name,
@@ -1103,6 +1290,21 @@ def load_verified_pbs_drill(path: Path) -> tuple[dict[str, int | None], dict[str
         "hardfork": hardfork,
         "fork_block_number": fork_block_number,
     }
+    return extracted, digest_entry, detected_kind
+
+
+def load_verified_pbs_drill(
+    path: Path,
+    *,
+    label: str = "--pbs-drill-json",
+    expected_inflow_kinds: Sequence[str] | None = None,
+) -> tuple[dict[str, int | None], dict[str, Any]]:
+    """Load, verify ``report_sha256``, and extract verified Osaka packed 0d/1d/2d gas."""
+    extracted, digest_entry, _kind = _load_verified_pbs_drill_with_kind(
+        path,
+        label=label,
+        expected_inflow_kinds=expected_inflow_kinds,
+    )
     return extracted, digest_entry
 
 
@@ -1239,6 +1441,9 @@ def build_inflow_event_backtest(
     panel_json: Path,
     attribution_json: Path | None = None,
     pbs_drill_json: Path | None = None,
+    megapool_drill_json: Path | None = None,
+    node_distributor_drill_json: Path | None = None,
+    inflow_source_profile: str = "auto_from_drill",
     inventory_0d_gas: int | None = None,
     ekubo_0d_gas: int | None = None,
     wsteth_0d_gas: int | None = None,
@@ -1246,45 +1451,141 @@ def build_inflow_event_backtest(
     additional_minipool_gas_increment: int | None = None,
 ) -> dict[str, Any]:
     """Run zero-RPC pure-integer inflow-event stratification and counterfactual packed backtest."""
+    if type(inflow_source_profile) is not str or (
+        inflow_source_profile not in _INFLOW_SOURCE_PROFILE_SET
+    ):
+        raise ValueError(
+            f"--inflow-source-profile must be one of {INFLOW_SOURCE_PROFILES}, "
+            f"got {inflow_source_profile!r}"
+        )
+
     panel, panel_digest = load_verified_panel(panel_json)
 
     attribution_digest: dict[str, Any] | None = None
     if attribution_json is not None:
         _, attribution_digest = load_verified_attribution(attribution_json, panel=panel)
 
-    pbs_gas: dict[str, int | None] = {
+    empty_pbs_gas: dict[str, int | None] = {
         "inventory": None,
         "atomic_ekubo": None,
         "atomic_wsteth_two_hop": None,
         "minipool_gas_increment": None,
         "additional_minipool_gas_increment": None,
     }
-    pbs_digest: dict[str, Any] | None = None
+
+    primary_pbs: tuple[dict[str, int | None], dict[str, Any], str | None] | None = None
     if pbs_drill_json is not None:
-        pbs_gas, pbs_digest = load_verified_pbs_drill(pbs_drill_json)
+        primary_pbs = _load_verified_pbs_drill_with_kind(pbs_drill_json, label="--pbs-drill-json")
+
+    megapool_pbs: tuple[dict[str, int | None], dict[str, Any], str | None] | None = None
+    if megapool_drill_json is not None:
+        megapool_pbs = _load_verified_pbs_drill_with_kind(
+            megapool_drill_json,
+            label="--megapool-drill-json",
+            expected_inflow_kinds=("megapool",),
+        )
+
+    nd_pbs: tuple[dict[str, int | None], dict[str, Any], str | None] | None = None
+    if node_distributor_drill_json is not None:
+        nd_pbs = _load_verified_pbs_drill_with_kind(
+            node_distributor_drill_json,
+            label="--node-distributor-drill-json",
+            expected_inflow_kinds=("node_distributor",),
+        )
+
+    if inflow_source_profile == "auto_from_drill":
+        def_inv_0d = DEFAULT_INVENTORY_0D_GAS
+        def_ekubo_0d = DEFAULT_EKUBO_0D_GAS
+        def_wsteth_0d = DEFAULT_WSTETH_0D_GAS
+        def_first_inc = DEFAULT_MINIPOOL_GAS_INCREMENT
+        def_add_inc = DEFAULT_ADDITIONAL_MINIPOOL_GAS_INCREMENT
+        if primary_pbs is not None:
+            pbs_gas, pbs_digest = primary_pbs[0], primary_pbs[1]
+        elif megapool_pbs is not None and nd_pbs is None:
+            pbs_gas, pbs_digest = megapool_pbs[0], megapool_pbs[1]
+        elif nd_pbs is not None and megapool_pbs is None:
+            pbs_gas, pbs_digest = nd_pbs[0], nd_pbs[1]
+        else:
+            pbs_gas, pbs_digest = empty_pbs_gas, None
+    elif inflow_source_profile == "minipool_v3":
+        (
+            def_inv_0d,
+            def_ekubo_0d,
+            def_wsteth_0d,
+            def_first_inc,
+            def_add_inc,
+        ) = WAVE48_SOURCE_PROFILE_GAS_DEFAULTS["minipool_v3"]
+        if primary_pbs is not None:
+            if primary_pbs[2] is not None and primary_pbs[2] not in _MINIPOOL_PROVENANCE_KINDS:
+                raise ValueError(
+                    f"--pbs-drill-json canonical_inflow_kind ({primary_pbs[2]!r}) conflicts "
+                    "with --inflow-source-profile 'minipool_v3'"
+                )
+            pbs_gas, pbs_digest = primary_pbs[0], primary_pbs[1]
+        else:
+            pbs_gas, pbs_digest = empty_pbs_gas, None
+    elif inflow_source_profile == "megapool":
+        (
+            def_inv_0d,
+            def_ekubo_0d,
+            def_wsteth_0d,
+            def_first_inc,
+            def_add_inc,
+        ) = WAVE48_SOURCE_PROFILE_GAS_DEFAULTS["megapool"]
+        if megapool_pbs is not None:
+            pbs_gas, pbs_digest = megapool_pbs[0], megapool_pbs[1]
+        elif primary_pbs is not None:
+            if primary_pbs[2] != "megapool":
+                raise ValueError(
+                    f"--pbs-drill-json canonical_inflow_kind ({primary_pbs[2]!r}) conflicts "
+                    "with --inflow-source-profile 'megapool'; pass --megapool-drill-json"
+                )
+            pbs_gas, pbs_digest = primary_pbs[0], primary_pbs[1]
+        else:
+            pbs_gas, pbs_digest = empty_pbs_gas, None
+    else:
+        (
+            def_inv_0d,
+            def_ekubo_0d,
+            def_wsteth_0d,
+            def_first_inc,
+            def_add_inc,
+        ) = WAVE48_SOURCE_PROFILE_GAS_DEFAULTS["node_distributor"]
+        if nd_pbs is not None:
+            pbs_gas, pbs_digest = nd_pbs[0], nd_pbs[1]
+        elif primary_pbs is not None:
+            if primary_pbs[2] != "node_distributor":
+                raise ValueError(
+                    f"--pbs-drill-json canonical_inflow_kind ({primary_pbs[2]!r}) conflicts "
+                    "with --inflow-source-profile 'node_distributor'; pass "
+                    "--node-distributor-drill-json"
+                )
+            pbs_gas, pbs_digest = primary_pbs[0], primary_pbs[1]
+        else:
+            pbs_gas, pbs_digest = empty_pbs_gas, None
 
     inv_0d, inv_src = _resolve_gas_parameter(
         explicit_value=inventory_0d_gas,
         pbs_value=pbs_gas["inventory"],
-        default_value=DEFAULT_INVENTORY_0D_GAS,
+        default_value=def_inv_0d,
         label="--inventory-0d-gas",
     )
     ekubo_0d, ekubo_src = _resolve_gas_parameter(
         explicit_value=ekubo_0d_gas,
         pbs_value=pbs_gas["atomic_ekubo"],
-        default_value=DEFAULT_EKUBO_0D_GAS,
+        default_value=def_ekubo_0d,
         label="--ekubo-0d-gas",
     )
     wsteth_0d, wsteth_src = _resolve_gas_parameter(
         explicit_value=wsteth_0d_gas,
         pbs_value=pbs_gas["atomic_wsteth_two_hop"],
-        default_value=DEFAULT_WSTETH_0D_GAS,
+        default_value=def_wsteth_0d,
         label="--wsteth-0d-gas",
     )
     mp_inc, mp_inc_src = _resolve_gas_parameter(
         explicit_value=minipool_gas_increment,
         pbs_value=pbs_gas["minipool_gas_increment"],
-        default_value=DEFAULT_MINIPOOL_GAS_INCREMENT,
+        default_value=def_first_inc,
         label="--minipool-gas-increment",
         low=0,
     )
@@ -1306,7 +1607,7 @@ def build_inflow_event_backtest(
         )
         mp_add_inc_src = "pbs_drill"
     else:
-        mp_add_inc = DEFAULT_ADDITIONAL_MINIPOOL_GAS_INCREMENT
+        mp_add_inc = def_add_inc
         mp_add_inc_src = "default"
 
     gas_model: dict[str, Any] = {
@@ -2169,6 +2470,656 @@ def render_inflow_event_backtest_markdown(report: Mapping[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Wave 48 3-Class Heterogeneous Source Profile Gas Comparison Engine
+# ---------------------------------------------------------------------------
+
+
+def _evaluate_panel_0d_to_2d_for_curve(
+    panel: BurnPanel,
+    *,
+    inventory_0d_gas: int,
+    ekubo_0d_gas: int,
+    wsteth_0d_gas: int,
+    first_inflow_gas_increment: int,
+    additional_inflow_gas_increment: int,
+) -> tuple[dict[str, int], dict[str, dict[str, Any]], dict[str, Any]]:
+    burn_base_fee_by_hash: dict[str, int | None] = {}
+    for burn in panel.burns:
+        if burn.tx_hash not in burn_base_fee_by_hash or burn_base_fee_by_hash[burn.tx_hash] is None:
+            burn_base_fee_by_hash[burn.tx_hash] = burn.base_fee_wei
+
+    base_0d_by_route: dict[str, int] = {
+        "inventory_only": inventory_0d_gas,
+        "direct_eth_reth": ekubo_0d_gas,
+        "wsteth_two_hop": wsteth_0d_gas,
+    }
+    cf_rows_by_bucket: dict[str, list[tuple[int, int, int, int | None]]] = {
+        b: [] for b in PACKED_EVALUATED_BUCKETS
+    }
+    cf_rows_all: list[tuple[int, int, int, int | None]] = []
+    route_counts: dict[str, int] = dict.fromkeys(COUNTERFACTUAL_ROUTE_CLASSES, 0)
+
+    for receipt in panel.receipts:
+        minipool_count = count_minipool_inflows(receipt)
+        bucket = minipool_bucket_name(minipool_count)
+        base_fee = (
+            receipt.base_fee_wei
+            if receipt.base_fee_wei is not None
+            else burn_base_fee_by_hash.get(receipt.tx_hash)
+        )
+        if base_fee is not None and receipt.effective_gas_price_wei < base_fee:
+            raise ValueError(
+                f"receipt {receipt.tx_hash} effective_gas_price_wei "
+                f"({receipt.effective_gas_price_wei}) < base_fee_wei ({base_fee})"
+            )
+        if (
+            receipt.priority_fee_wei is not None
+            and base_fee is not None
+            and base_fee + receipt.priority_fee_wei != receipt.effective_gas_price_wei
+        ):
+            raise ValueError(
+                f"receipt {receipt.tx_hash} base_fee_wei ({base_fee}) + priority_fee_wei "
+                f"({receipt.priority_fee_wei}) != effective_gas_price_wei "
+                f"({receipt.effective_gas_price_wei})"
+            )
+        if bucket not in _PACKED_EVALUATED_BUCKET_SET:
+            continue
+        route_class = classify_receipt_route(receipt)
+        route_counts[route_class] += 1
+        our_gas = compute_packed_counterfactual_gas(
+            base_0d_by_route[route_class],
+            minipool_count,
+            minipool_gas_increment=first_inflow_gas_increment,
+            additional_minipool_gas_increment=additional_inflow_gas_increment,
+        )
+        row = (receipt.gas_used, our_gas, receipt.effective_gas_price_wei, base_fee)
+        cf_rows_by_bucket[bucket].append(row)
+        cf_rows_all.append(row)
+
+    by_bucket = {
+        b: _summarize_counterfactual_entries(cf_rows_by_bucket[b]) for b in PACKED_EVALUATED_BUCKETS
+    }
+    total_entry = _summarize_counterfactual_entries(cf_rows_all)
+    return route_counts, by_bucket, total_entry
+
+
+def heterogeneous_source_gas_comparison(
+    *,
+    panel_json: Path,
+    pbs_drill_json: Path | None = None,
+    megapool_drill_json: Path | None = None,
+    node_distributor_drill_json: Path | None = None,
+    inventory_0d_gas: int | None = None,
+    ekubo_0d_gas: int | None = None,
+    wsteth_0d_gas: int | None = None,
+) -> dict[str, Any]:
+    """Compare pure-integer counterfactual win rates & gas gaps across all 3 Rocket Pool
+    inflow classes (``minipool_v3``, ``megapool``, ``node_distributor``) over a sealed burn panel.
+
+    Emits a separate sealed ``oasis.reth-heterogeneous-gas-comparison.v1`` report without altering
+    any key of ``oasis.reth-inflow-event-backtest.v1``.
+    """
+    panel, panel_digest = load_verified_panel(panel_json)
+
+    minipool_drill: tuple[dict[str, int | None], dict[str, Any]] | None = None
+    megapool_drill: tuple[dict[str, int | None], dict[str, Any]] | None = None
+    nd_drill: tuple[dict[str, int | None], dict[str, Any]] | None = None
+
+    if megapool_drill_json is not None:
+        mp_gas, mp_dig, _ = _load_verified_pbs_drill_with_kind(
+            megapool_drill_json,
+            label="--megapool-drill-json",
+            expected_inflow_kinds=("megapool",),
+        )
+        megapool_drill = (mp_gas, mp_dig)
+
+    if node_distributor_drill_json is not None:
+        nd_gas, nd_dig, _ = _load_verified_pbs_drill_with_kind(
+            node_distributor_drill_json,
+            label="--node-distributor-drill-json",
+            expected_inflow_kinds=("node_distributor",),
+        )
+        nd_drill = (nd_gas, nd_dig)
+
+    if pbs_drill_json is not None:
+        p_gas, p_dig, p_kind = _load_verified_pbs_drill_with_kind(
+            pbs_drill_json,
+            label="--pbs-drill-json",
+        )
+        if p_kind == "megapool":
+            if megapool_drill is not None:
+                raise ValueError(
+                    "--pbs-drill-json has canonical_inflow_kind='megapool' which duplicates "
+                    "--megapool-drill-json"
+                )
+            megapool_drill = (p_gas, p_dig)
+        elif p_kind == "node_distributor":
+            if nd_drill is not None:
+                raise ValueError(
+                    "--pbs-drill-json has canonical_inflow_kind='node_distributor' which "
+                    "duplicates --node-distributor-drill-json"
+                )
+            nd_drill = (p_gas, p_dig)
+        else:
+            minipool_drill = (p_gas, p_dig)
+
+    drills_by_kind: dict[str, tuple[dict[str, int | None], dict[str, Any]] | None] = {
+        "minipool_v3": minipool_drill,
+        "megapool": megapool_drill,
+        "node_distributor": nd_drill,
+    }
+
+    override_inv = (
+        _require_strict_int(inventory_0d_gas, "--inventory-0d-gas", low=1)
+        if inventory_0d_gas is not None
+        else None
+    )
+    override_ekubo = (
+        _require_strict_int(ekubo_0d_gas, "--ekubo-0d-gas", low=1)
+        if ekubo_0d_gas is not None
+        else None
+    )
+    override_wsteth = (
+        _require_strict_int(wsteth_0d_gas, "--wsteth-0d-gas", low=1)
+        if wsteth_0d_gas is not None
+        else None
+    )
+
+    profiles_out: dict[str, dict[str, Any]] = {}
+    route_counts_ref: dict[str, int] | None = None
+
+    for source_kind in COMPARISON_SOURCE_PROFILES:
+        def_inv, def_ek, def_ws, def_1st, def_add = WAVE48_SOURCE_PROFILE_GAS_DEFAULTS[source_kind]
+        drill = drills_by_kind[source_kind]
+        if drill is not None:
+            d_gas = drill[0]
+            inv_0d = (
+                override_inv
+                if override_inv is not None
+                else (d_gas["inventory"] if d_gas["inventory"] is not None else def_inv)
+            )
+            ek_0d = (
+                override_ekubo
+                if override_ekubo is not None
+                else (d_gas["atomic_ekubo"] if d_gas["atomic_ekubo"] is not None else def_ek)
+            )
+            ws_0d = (
+                override_wsteth
+                if override_wsteth is not None
+                else (
+                    d_gas["atomic_wsteth_two_hop"]
+                    if d_gas["atomic_wsteth_two_hop"] is not None
+                    else def_ws
+                )
+            )
+            if d_gas["minipool_gas_increment"] is not None:
+                first_inc = d_gas["minipool_gas_increment"]
+                add_inc = (
+                    d_gas["additional_minipool_gas_increment"]
+                    if d_gas["additional_minipool_gas_increment"] is not None
+                    else first_inc
+                )
+            else:
+                first_inc = def_1st
+                add_inc = def_add
+            cal_src = "pbs_drill"
+        else:
+            inv_0d = def_inv if override_inv is None else override_inv
+            ek_0d = def_ek if override_ekubo is None else override_ekubo
+            ws_0d = def_ws if override_wsteth is None else override_wsteth
+            first_inc = def_1st
+            add_inc = def_add
+            cal_src = "wave48_canonical_default"
+
+        route_counts, by_bucket, total_entry = _evaluate_panel_0d_to_2d_for_curve(
+            panel,
+            inventory_0d_gas=inv_0d,
+            ekubo_0d_gas=ek_0d,
+            wsteth_0d_gas=ws_0d,
+            first_inflow_gas_increment=first_inc,
+            additional_inflow_gas_increment=add_inc,
+        )
+        if route_counts_ref is None:
+            route_counts_ref = route_counts
+
+        profiles_out[source_kind] = {
+            "source_kind": source_kind,
+            "calibration_source": cal_src,
+            "inventory_0d_gas": inv_0d,
+            "ekubo_0d_gas": ek_0d,
+            "wsteth_0d_gas": ws_0d,
+            "first_inflow_gas_increment": first_inc,
+            "additional_inflow_gas_increment": add_inc,
+            "cold_first_overhead_gas": max(0, first_inc - add_inc),
+            "by_bucket": by_bucket,
+            "0d_to_2d_total": total_entry,
+        }
+
+    v3 = profiles_out["minipool_v3"]
+    v3_tot = v3["0d_to_2d_total"]
+    v3_1d = v3["by_bucket"]["1d"]
+    v3_2d = v3["by_bucket"]["2d"]
+    v3_bf_wei = int(v3_tot["total_base_fee_savings_wei"], 10)
+
+    cross_deltas: dict[str, dict[str, Any]] = {}
+    for other_kind in ("megapool", "node_distributor"):
+        op = profiles_out[other_kind]
+        o_tot = op["0d_to_2d_total"]
+        o_1d = op["by_bucket"]["1d"]
+        o_2d = op["by_bucket"]["2d"]
+        med_gap_1d: int | None = (
+            None
+            if o_1d["median_gas_delta"] is None or v3_1d["median_gas_delta"] is None
+            else (o_1d["median_gas_delta"] - v3_1d["median_gas_delta"])
+        )
+        med_gap_2d: int | None = (
+            None
+            if o_2d["median_gas_delta"] is None or v3_2d["median_gas_delta"] is None
+            else (o_2d["median_gas_delta"] - v3_2d["median_gas_delta"])
+        )
+        cross_deltas[other_kind] = {
+            "first_inflow_gas_gap": (
+                op["first_inflow_gas_increment"] - v3["first_inflow_gas_increment"]
+            ),
+            "additional_inflow_gas_gap": (
+                op["additional_inflow_gas_increment"] - v3["additional_inflow_gas_increment"]
+            ),
+            "two_inflow_cumulative_gas_gap": (
+                (op["first_inflow_gas_increment"] + op["additional_inflow_gas_increment"])
+                - (v3["first_inflow_gas_increment"] + v3["additional_inflow_gas_increment"])
+            ),
+            "win_count_delta_0d_to_2d": (
+                o_tot["gas_beats_observed_count"] - v3_tot["gas_beats_observed_count"]
+            ),
+            "win_share_bps_delta_0d_to_2d": (
+                o_tot["gas_beats_observed_share_bps"] - v3_tot["gas_beats_observed_share_bps"]
+            ),
+            "win_count_delta_1d": (
+                o_1d["gas_beats_observed_count"] - v3_1d["gas_beats_observed_count"]
+            ),
+            "win_share_bps_delta_1d": (
+                o_1d["gas_beats_observed_share_bps"] - v3_1d["gas_beats_observed_share_bps"]
+            ),
+            "win_count_delta_2d": (
+                o_2d["gas_beats_observed_count"] - v3_2d["gas_beats_observed_count"]
+            ),
+            "win_share_bps_delta_2d": (
+                o_2d["gas_beats_observed_share_bps"] - v3_2d["gas_beats_observed_share_bps"]
+            ),
+            "median_gas_delta_gap_1d": med_gap_1d,
+            "median_gas_delta_gap_2d": med_gap_2d,
+            "base_fee_savings_delta_wei_0d_to_2d": str(
+                int(o_tot["total_base_fee_savings_wei"], 10) - v3_bf_wei
+            ),
+        }
+
+    block_span = panel.to_block - panel.from_block + 1
+    packed_eval_count = v3_tot["receipts_evaluated"]
+    report = seal_inflow_event_backtest_report(
+        {
+            "schema": HETEROGENEOUS_GAS_COMPARISON_SCHEMA,
+            "chain_id": CHAIN_ID,
+            "requests_used": 0,
+            "from_block": panel.from_block,
+            "to_block": panel.to_block,
+            "block_span": block_span,
+            "panel_sha256": panel.panel_sha256,
+            "input_digests": {
+                "panel": panel_digest,
+                "minipool_drill": None if minipool_drill is None else minipool_drill[1],
+                "megapool_drill": None if megapool_drill is None else megapool_drill[1],
+                "node_distributor_drill": None if nd_drill is None else nd_drill[1],
+            },
+            "is_counterfactual": True,
+            "executable_profit_guarantee": False,
+            "disclaimer": COUNTERFACTUAL_CAVEAT,
+            "elevated_base_fee_threshold_wei": ELEVATED_BASE_FEE_WEI,
+            "total_panel_receipts": len(panel.receipts),
+            "packed_0d_to_2d_receipts_evaluated": packed_eval_count,
+            "route_class_evaluated_counts": (
+                route_counts_ref
+                if route_counts_ref is not None
+                else dict.fromkeys(COUNTERFACTUAL_ROUTE_CLASSES, 0)
+            ),
+            "profiles": profiles_out,
+            "cross_profile_deltas_vs_minipool_v3": cross_deltas,
+            **_authority_flags(),
+        }
+    )
+    if not verify_heterogeneous_gas_comparison_report(report):
+        raise ValueError("internal self-verification of heterogeneous gas comparison failed")
+    return report
+
+
+def _verify_optional_pbs_digest(raw: object) -> bool:
+    if raw is None:
+        return True
+    return (
+        isinstance(raw, Mapping)
+        and set(raw) == _PBS_DIGEST_KEYS
+        and type(raw["filename"]) is str
+        and bool(raw["filename"].strip())
+        and raw["schema"] == PBS_DRILL_SCHEMA
+        and _is_sha256(raw["file_sha256"])
+        and _is_sha256(raw["report_sha256"])
+        and type(raw["hardfork"]) is str
+        and bool(raw["hardfork"].strip())
+        and _is_nonneg_int(raw["fork_block_number"])
+    )
+
+
+def verify_heterogeneous_gas_comparison_report(report: object) -> bool:
+    """Fail-closed verifier for ``oasis.reth-heterogeneous-gas-comparison.v1`` reports."""
+    if not isinstance(report, Mapping) or _contains_float(report):
+        return False
+    if _has_unlocked_nested_authority(report):
+        return False
+    if set(report) != _COMPARISON_REPORT_KEYS:
+        return False
+    if report["schema"] != HETEROGENEOUS_GAS_COMPARISON_SCHEMA:
+        return False
+    if type(report["chain_id"]) is not int or report["chain_id"] != CHAIN_ID:
+        return False
+    if type(report["requests_used"]) is not int or report["requests_used"] != 0:
+        return False
+    for flag, expected in _authority_flags().items():
+        if report[flag] is not expected:
+            return False
+
+    report_sha = report["report_sha256"]
+    panel_sha = report["panel_sha256"]
+    if not _is_sha256(report_sha) or not _is_sha256(panel_sha):
+        return False
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    if sha256_hex(canonical_json(body)) != report_sha:
+        return False
+
+    from_block = report["from_block"]
+    to_block = report["to_block"]
+    block_span = report["block_span"]
+    if (
+        not _is_nonneg_int(from_block)
+        or not _is_nonneg_int(to_block)
+        or not _is_pos_int(block_span)
+        or from_block > to_block
+        or block_span != to_block - from_block + 1
+    ):
+        return False
+
+    digests = report["input_digests"]
+    if not isinstance(digests, Mapping) or set(digests) != _COMPARISON_INPUT_DIGESTS_KEYS:
+        return False
+    p_dig = digests["panel"]
+    if (
+        not isinstance(p_dig, Mapping)
+        or set(p_dig) != _PANEL_DIGEST_KEYS
+        or type(p_dig["filename"]) is not str
+        or not p_dig["filename"].strip()
+        or p_dig["schema"] != BURN_PANEL_SCHEMA
+        or not _is_sha256(p_dig["file_sha256"])
+        or p_dig["panel_sha256"] != panel_sha
+    ):
+        return False
+    if not (
+        _verify_optional_pbs_digest(digests["minipool_drill"])
+        and _verify_optional_pbs_digest(digests["megapool_drill"])
+        and _verify_optional_pbs_digest(digests["node_distributor_drill"])
+    ):
+        return False
+
+    if (
+        report["is_counterfactual"] is not True
+        or report["executable_profit_guarantee"] is not False
+        or type(report["disclaimer"]) is not str
+        or not report["disclaimer"].strip()
+        or type(report["elevated_base_fee_threshold_wei"]) is not int
+        or report["elevated_base_fee_threshold_wei"] != ELEVATED_BASE_FEE_WEI
+    ):
+        return False
+
+    total_panel = report["total_panel_receipts"]
+    packed_eval = report["packed_0d_to_2d_receipts_evaluated"]
+    if (
+        not _is_nonneg_int(total_panel)
+        or not _is_nonneg_int(packed_eval)
+        or packed_eval > total_panel
+    ):
+        return False
+
+    rc_counts = report["route_class_evaluated_counts"]
+    if not isinstance(rc_counts, Mapping) or set(rc_counts) != _COUNTERFACTUAL_ROUTE_CLASS_SET:
+        return False
+    if any(not _is_nonneg_int(rc_counts[rc]) for rc in COUNTERFACTUAL_ROUTE_CLASSES):
+        return False
+    if sum(rc_counts[rc] for rc in COUNTERFACTUAL_ROUTE_CLASSES) != packed_eval:
+        return False
+
+    profiles = report["profiles"]
+    if not isinstance(profiles, Mapping) or set(profiles) != _COMPARISON_SOURCE_PROFILE_SET:
+        return False
+
+    bucket_eval_ref: dict[str, int] | None = None
+    for kind in COMPARISON_SOURCE_PROFILES:
+        prof = profiles[kind]
+        if not isinstance(prof, Mapping) or set(prof) != _COMPARISON_PROFILE_KEYS:
+            return False
+        if prof["source_kind"] != kind:
+            return False
+        if prof["calibration_source"] not in _COMPARISON_CALIBRATION_SOURCES:
+            return False
+        if not (
+            _is_pos_int(prof["inventory_0d_gas"])
+            and _is_pos_int(prof["ekubo_0d_gas"])
+            and _is_pos_int(prof["wsteth_0d_gas"])
+            and _is_nonneg_int(prof["first_inflow_gas_increment"])
+            and _is_nonneg_int(prof["additional_inflow_gas_increment"])
+            and _is_nonneg_int(prof["cold_first_overhead_gas"])
+            and prof["cold_first_overhead_gas"]
+            == max(0, prof["first_inflow_gas_increment"] - prof["additional_inflow_gas_increment"])
+        ):
+            return False
+
+        by_bucket = prof["by_bucket"]
+        if not isinstance(by_bucket, Mapping) or set(by_bucket) != _PACKED_EVALUATED_BUCKET_SET:
+            return False
+        sum_ev = 0
+        sum_bt = 0
+        sum_bf = 0
+        sum_eff = 0
+        sum_elev = 0
+        cur_bucket_eval: dict[str, int] = {}
+        for b_name in PACKED_EVALUATED_BUCKETS:
+            parsed = _verify_counterfactual_entry(by_bucket[b_name])
+            if parsed is None:
+                return False
+            ev, bt, bf, eff, elev = parsed
+            cur_bucket_eval[b_name] = ev
+            sum_ev += ev
+            sum_bt += bt
+            sum_bf += bf
+            sum_eff += eff
+            sum_elev += elev
+
+        if bucket_eval_ref is None:
+            bucket_eval_ref = cur_bucket_eval
+        elif cur_bucket_eval != bucket_eval_ref:
+            return False
+
+        parsed_tot = _verify_counterfactual_entry(prof["0d_to_2d_total"])
+        if parsed_tot is None:
+            return False
+        tot_ev, tot_bt, tot_bf, tot_eff, tot_elev = parsed_tot
+        if not (
+            tot_ev == packed_eval
+            and tot_ev == sum_ev
+            and tot_bt == sum_bt
+            and tot_bf == sum_bf
+            and tot_eff == sum_eff
+            and tot_elev == sum_elev
+        ):
+            return False
+
+    cross = report["cross_profile_deltas_vs_minipool_v3"]
+    if not isinstance(cross, Mapping) or set(cross) != {"megapool", "node_distributor"}:
+        return False
+
+    v3 = profiles["minipool_v3"]
+    v3_tot = v3["0d_to_2d_total"]
+    v3_1d = v3["by_bucket"]["1d"]
+    v3_2d = v3["by_bucket"]["2d"]
+    v3_bf_wei = int(v3_tot["total_base_fee_savings_wei"], 10)
+
+    for other_kind in ("megapool", "node_distributor"):
+        d = cross[other_kind]
+        if not isinstance(d, Mapping) or set(d) != _COMPARISON_DELTA_KEYS:
+            return False
+        op = profiles[other_kind]
+        o_tot = op["0d_to_2d_total"]
+        o_1d = op["by_bucket"]["1d"]
+        o_2d = op["by_bucket"]["2d"]
+        exp_med_1d = (
+            None
+            if o_1d["median_gas_delta"] is None or v3_1d["median_gas_delta"] is None
+            else (o_1d["median_gas_delta"] - v3_1d["median_gas_delta"])
+        )
+        exp_med_2d = (
+            None
+            if o_2d["median_gas_delta"] is None or v3_2d["median_gas_delta"] is None
+            else (o_2d["median_gas_delta"] - v3_2d["median_gas_delta"])
+        )
+        if (
+            type(d["first_inflow_gas_gap"]) is not int
+            or d["first_inflow_gas_gap"]
+            != op["first_inflow_gas_increment"] - v3["first_inflow_gas_increment"]
+            or type(d["additional_inflow_gas_gap"]) is not int
+            or d["additional_inflow_gas_gap"]
+            != op["additional_inflow_gas_increment"] - v3["additional_inflow_gas_increment"]
+            or type(d["two_inflow_cumulative_gas_gap"]) is not int
+            or d["two_inflow_cumulative_gas_gap"]
+            != (op["first_inflow_gas_increment"] + op["additional_inflow_gas_increment"])
+            - (v3["first_inflow_gas_increment"] + v3["additional_inflow_gas_increment"])
+            or type(d["win_count_delta_0d_to_2d"]) is not int
+            or d["win_count_delta_0d_to_2d"]
+            != o_tot["gas_beats_observed_count"] - v3_tot["gas_beats_observed_count"]
+            or type(d["win_share_bps_delta_0d_to_2d"]) is not int
+            or d["win_share_bps_delta_0d_to_2d"]
+            != o_tot["gas_beats_observed_share_bps"] - v3_tot["gas_beats_observed_share_bps"]
+            or type(d["win_count_delta_1d"]) is not int
+            or d["win_count_delta_1d"]
+            != o_1d["gas_beats_observed_count"] - v3_1d["gas_beats_observed_count"]
+            or type(d["win_share_bps_delta_1d"]) is not int
+            or d["win_share_bps_delta_1d"]
+            != o_1d["gas_beats_observed_share_bps"] - v3_1d["gas_beats_observed_share_bps"]
+            or type(d["win_count_delta_2d"]) is not int
+            or d["win_count_delta_2d"]
+            != o_2d["gas_beats_observed_count"] - v3_2d["gas_beats_observed_count"]
+            or type(d["win_share_bps_delta_2d"]) is not int
+            or d["win_share_bps_delta_2d"]
+            != o_2d["gas_beats_observed_share_bps"] - v3_2d["gas_beats_observed_share_bps"]
+            or (exp_med_1d is None and d["median_gas_delta_gap_1d"] is not None)
+            or (
+                exp_med_1d is not None
+                and (
+                    type(d["median_gas_delta_gap_1d"]) is not int
+                    or d["median_gas_delta_gap_1d"] != exp_med_1d
+                )
+            )
+            or (exp_med_2d is None and d["median_gas_delta_gap_2d"] is not None)
+            or (
+                exp_med_2d is not None
+                and (
+                    type(d["median_gas_delta_gap_2d"]) is not int
+                    or d["median_gas_delta_gap_2d"] != exp_med_2d
+                )
+            )
+            or not _is_signed_dec_str(d["base_fee_savings_delta_wei_0d_to_2d"])
+            or d["base_fee_savings_delta_wei_0d_to_2d"]
+            != str(int(o_tot["total_base_fee_savings_wei"], 10) - v3_bf_wei)
+        ):
+            return False
+
+    return True
+
+
+def render_heterogeneous_gas_comparison_markdown(report: Mapping[str, Any]) -> str:
+    """Render deterministic zero-float Markdown for heterogeneous gas comparison reports."""
+    if not verify_heterogeneous_gas_comparison_report(report):
+        raise ValueError(
+            "refusing to render Markdown for unverified heterogeneous gas comparison report"
+        )
+    profiles = report["profiles"]
+    cross = report["cross_profile_deltas_vs_minipool_v3"]
+    lines: list[str] = [
+        "# Rocket Pool rETH 3-Class Heterogeneous Inflow Gas Comparison",
+        "",
+        (
+            f"- Schema: `{report['schema']}` | Chain ID: `{report['chain_id']}` | "
+            f"Requests Used: `{report['requests_used']}` (Zero-RPC Offline)"
+        ),
+        (
+            f"- Block Window: `{report['from_block']:,}` .. `{report['to_block']:,}` "
+            f"(span: `{report['block_span']:,}` blocks, "
+            f"0d-2d evaluated: `{report['packed_0d_to_2d_receipts_evaluated']:,}` / "
+            f"`{report['total_panel_receipts']:,}`)"
+        ),
+        f"- Report SHA-256: `{report['report_sha256']}`",
+        (
+            "- Authority & Gate Boundary: `execution_eligible=false` | `release_permitted=false` | "
+            "`promotion_evaluated=false` | `counts_toward_direct_5bps_gate=false`"
+        ),
+        "",
+        (
+            "| Source Class | Calibration | 1st Gas | 2nd+ Gas | Cold Overhead | "
+            "0d-2d Win Rate | 1d Med Delta | 2d Med Delta | BaseFee Savings (ETH) |"
+        ),
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for kind in COMPARISON_SOURCE_PROFILES:
+        p = profiles[kind]
+        tot = p["0d_to_2d_total"]
+        b1 = p["by_bucket"]["1d"]
+        b2 = p["by_bucket"]["2d"]
+        lines.append(
+            f"| `{kind}` | `{p['calibration_source']}` | "
+            f"{p['first_inflow_gas_increment']:,} | {p['additional_inflow_gas_increment']:,} | "
+            f"{p['cold_first_overhead_gas']:,} | "
+            f"{tot['gas_beats_observed_count']:,}/{tot['receipts_evaluated']:,} "
+            f"({_fmt_bps_pct(tot['gas_beats_observed_share_bps'])}) | "
+            f"{_fmt_signed_int_or_na(b1['median_gas_delta'])} | "
+            f"{_fmt_signed_int_or_na(b2['median_gas_delta'])} | "
+            f"{_fmt_wei_eth(tot['total_base_fee_savings_wei'], display_decimals=6)} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Cross-Profile Gas & Win-Rate Gap vs `minipool_v3`",
+            "",
+            (
+                "| Source Class | 1st Gas Gap | 2nd+ Gas Gap | 2d Cumulative Gap | "
+                "0d-2d Win Delta | 1d Win Delta | 2d Win Delta |"
+            ),
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for kind in ("megapool", "node_distributor"):
+        d = cross[kind]
+        lines.append(
+            f"| `{kind}` | {_fmt_signed_int_or_na(d['first_inflow_gas_gap'])} | "
+            f"{_fmt_signed_int_or_na(d['additional_inflow_gas_gap'])} | "
+            f"{_fmt_signed_int_or_na(d['two_inflow_cumulative_gas_gap'])} | "
+            f"{_fmt_signed_int_or_na(d['win_count_delta_0d_to_2d'])} "
+            f"({_fmt_bps_pct(d['win_share_bps_delta_0d_to_2d'])}) | "
+            f"{_fmt_signed_int_or_na(d['win_count_delta_1d'])} "
+            f"({_fmt_bps_pct(d['win_share_bps_delta_1d'])}) | "
+            f"{_fmt_signed_int_or_na(d['win_count_delta_2d'])} "
+            f"({_fmt_bps_pct(d['win_share_bps_delta_2d'])}) |"
+        )
+
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
 
@@ -2204,6 +3155,33 @@ def build_parser() -> argparse.ArgumentParser:
             "Optional sealed oasis.reth-dynamic-pbs-drill.v1 JSON "
             "(report_sha256 verified; overrides default 0d gas and Wave 44 minipool_gas_benchmark "
             "1st/2nd+ increments unless explicit CLI gas flags are set)."
+        ),
+    )
+    parser.add_argument(
+        "--megapool-drill-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed oasis.reth-dynamic-pbs-drill.v1 JSON for Saturn-1 Megapool "
+            "(report_sha256 and canonical_inflow_kind='megapool' verified)."
+        ),
+    )
+    parser.add_argument(
+        "--node-distributor-drill-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed oasis.reth-dynamic-pbs-drill.v1 JSON for RocketNodeDistributor "
+            "(report_sha256 and canonical_inflow_kind='node_distributor' verified)."
+        ),
+    )
+    parser.add_argument(
+        "--inflow-source-profile",
+        choices=INFLOW_SOURCE_PROFILES,
+        default="auto_from_drill",
+        help=(
+            "Inflow source gas curve profile for the primary backtest report "
+            "(default: auto_from_drill, preserving exact Wave 46 behavior)."
         ),
     )
     parser.add_argument(
@@ -2265,6 +3243,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional new output path for deterministic zero-float Markdown executive summary.",
     )
+    parser.add_argument(
+        "--compare-source-profiles-out",
+        type=Path,
+        default=None,
+        help=(
+            "Optional new output path for a separate sealed "
+            "oasis.reth-heterogeneous-gas-comparison.v1 JSON report comparing minipool_v3, "
+            "megapool, and node_distributor win rates & gas gaps."
+        ),
+    )
     return parser
 
 
@@ -2275,15 +3263,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Preflight output paths before computation so overwrite/symlink refusals leave no partial
         # files behind.
         _preflight_exclusive_output(args.out, "--out")
+        out_resolved = args.out.resolve(strict=False)
         if args.markdown_out is not None:
-            if args.markdown_out.resolve(strict=False) == args.out.resolve(strict=False):
+            if args.markdown_out.resolve(strict=False) == out_resolved:
                 raise ValueError("--markdown-out must differ from --out")
             _preflight_exclusive_output(args.markdown_out, "--markdown-out")
+        if args.compare_source_profiles_out is not None:
+            cmp_resolved = args.compare_source_profiles_out.resolve(strict=False)
+            if cmp_resolved == out_resolved:
+                raise ValueError("--compare-source-profiles-out must differ from --out")
+            if args.markdown_out is not None and cmp_resolved == args.markdown_out.resolve(
+                strict=False
+            ):
+                raise ValueError("--compare-source-profiles-out must differ from --markdown-out")
+            _preflight_exclusive_output(
+                args.compare_source_profiles_out, "--compare-source-profiles-out"
+            )
 
         report = build_inflow_event_backtest(
             panel_json=args.panel_json,
             attribution_json=args.attribution_json,
             pbs_drill_json=args.pbs_drill_json,
+            megapool_drill_json=args.megapool_drill_json,
+            node_distributor_drill_json=args.node_distributor_drill_json,
+            inflow_source_profile=args.inflow_source_profile,
             inventory_0d_gas=args.inventory_0d_gas,
             ekubo_0d_gas=args.ekubo_0d_gas,
             wsteth_0d_gas=args.wsteth_0d_gas,
@@ -2293,37 +3296,54 @@ def main(argv: Sequence[str] | None = None) -> int:
         markdown_text = (
             render_inflow_event_backtest_markdown(report) if args.markdown_out is not None else None
         )
+        comparison_report: dict[str, Any] | None = (
+            heterogeneous_source_gas_comparison(
+                panel_json=args.panel_json,
+                pbs_drill_json=args.pbs_drill_json,
+                megapool_drill_json=args.megapool_drill_json,
+                node_distributor_drill_json=args.node_distributor_drill_json,
+                inventory_0d_gas=args.inventory_0d_gas,
+                ekubo_0d_gas=args.ekubo_0d_gas,
+                wsteth_0d_gas=args.wsteth_0d_gas,
+            )
+            if args.compare_source_profiles_out is not None
+            else None
+        )
         write_exclusive_canonical_json(args.out, report)
         if args.markdown_out is not None and markdown_text is not None:
             write_exclusive_markdown(args.markdown_out, markdown_text)
+        if args.compare_source_profiles_out is not None and comparison_report is not None:
+            write_exclusive_canonical_json(
+                args.compare_source_profiles_out,
+                comparison_report,
+                label="--compare-source-profiles-out",
+            )
     except (OSError, ValueError, TypeError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
 
     dom = report["inflow_dominance"]
     cf_tot = report["counterfactual_packed_gas_edge"]["0d_to_2d_total"]
-    print(
-        json.dumps(
-            {
-                "schema": report["schema"],
-                "out": str(args.out),
-                "markdown_out": None if args.markdown_out is None else str(args.markdown_out),
-                "from_block": report["from_block"],
-                "to_block": report["to_block"],
-                "total_receipts": dom["total_receipts"],
-                "bundled_minipool_share_bps": dom["bundled_minipool_share_bps"],
-                "packed_0d_1d_2d_coverage_bps": dom["packed_0d_1d_2d_coverage_bps"],
-                "dominant_minipool_bucket": dom["dominant_minipool_bucket"],
-                "gas_beats_observed_count": cf_tot["gas_beats_observed_count"],
-                "total_base_fee_savings_wei": cf_tot["total_base_fee_savings_wei"],
-                "report_sha256": report["report_sha256"],
-                "requests_used": 0,
-                **_authority_flags(),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-    )
+    stdout_summary: dict[str, Any] = {
+        "schema": report["schema"],
+        "out": str(args.out),
+        "markdown_out": None if args.markdown_out is None else str(args.markdown_out),
+        "from_block": report["from_block"],
+        "to_block": report["to_block"],
+        "total_receipts": dom["total_receipts"],
+        "bundled_minipool_share_bps": dom["bundled_minipool_share_bps"],
+        "packed_0d_1d_2d_coverage_bps": dom["packed_0d_1d_2d_coverage_bps"],
+        "dominant_minipool_bucket": dom["dominant_minipool_bucket"],
+        "gas_beats_observed_count": cf_tot["gas_beats_observed_count"],
+        "total_base_fee_savings_wei": cf_tot["total_base_fee_savings_wei"],
+        "report_sha256": report["report_sha256"],
+        "requests_used": 0,
+        **_authority_flags(),
+    }
+    if args.compare_source_profiles_out is not None and comparison_report is not None:
+        stdout_summary["compare_source_profiles_out"] = str(args.compare_source_profiles_out)
+        stdout_summary["compare_report_sha256"] = comparison_report["report_sha256"]
+    print(json.dumps(stdout_summary, sort_keys=True, separators=(",", ":")))
     return 0
 
 
