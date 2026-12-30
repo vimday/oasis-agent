@@ -40,24 +40,32 @@ from oasis_agent.fastpath.reth_burn_arbiter import (
     WAD,
 )
 from oasis_agent.fastpath.reth_minipool_scheduler import (
+    DEFAULT_ADDITIONAL_MINIPOOL_DISTRIBUTE_GAS,
     DEFAULT_BATCH_GAS_PROFILE,
     DEFAULT_EKUBO_0D_GAS,
     DEFAULT_EKUBO_PACKED_TO_STRUCT_OVERHEAD_GAS,
+    DEFAULT_FIRST_MINIPOOL_COLD_OVERHEAD_GAS,
+    DEFAULT_FIRST_MINIPOOL_DISTRIBUTE_GAS,
     DEFAULT_INVENTORY_0D_GAS,
     DEFAULT_INVENTORY_PACKED_TO_STRUCT_OVERHEAD_GAS,
     DEFAULT_MINIPOOL_DISTRIBUTE_GAS,
     DEFAULT_WSTETH_0D_GAS,
     DEFAULT_WSTETH_PACKED_TO_STRUCT_OVERHEAD_GAS,
     MAX_BASE_SWEEP_SIZES,
+    MAX_FIRST_MINIPOOL_GAS_STEP,
     MAX_MINIPOOL_GAS_COST,
+    MAX_PROFILE_OVERHEAD_GAS,
     MAX_SCHEDULABLE_MINIPOOLS,
+    MAX_TOTAL_MINIPOOL_BATCH_GAS,
     MINIPOOL_BATCH_SCHEDULE_SCHEMA,
+    PBS_DRILL_SCHEMA,
     RUST_SIZE_SWEEP_SCHEMA,
     ZERO_ADDRESS,
     BatchEvaluationPoint,
     BatchGasProfile,
     DistributableMinipool,
     MinipoolBatchScheduleResult,
+    gas_profile_from_pbs_drill_report,
     make_rust_size_sweep_batch_evaluator,
     rank_distributable_minipools,
     schedule_minipool_burn_batch,
@@ -359,6 +367,14 @@ def rust_bridge() -> FastpathBridge:
 
 def test_distributable_minipool_validation_and_normalization() -> None:
     assert MAX_SCHEDULABLE_MINIPOOLS == 8
+    assert DEFAULT_FIRST_MINIPOOL_DISTRIBUTE_GAS == 51_481
+    assert DEFAULT_ADDITIONAL_MINIPOOL_DISTRIBUTE_GAS == 44_932
+    assert DEFAULT_FIRST_MINIPOOL_COLD_OVERHEAD_GAS == 6_549
+    assert DEFAULT_MINIPOOL_DISTRIBUTE_GAS == DEFAULT_ADDITIONAL_MINIPOOL_DISTRIBUTE_GAS == 44_932
+    assert (
+        DEFAULT_FIRST_MINIPOOL_DISTRIBUTE_GAS
+        == DEFAULT_ADDITIONAL_MINIPOOL_DISTRIBUTE_GAS + DEFAULT_FIRST_MINIPOOL_COLD_OVERHEAD_GAS
+    )
 
     mp = DistributableMinipool(
         address="0xAbCdEf0123456789aBcDeF0123456789AbCdEf01",
@@ -366,7 +382,7 @@ def test_distributable_minipool_validation_and_normalization() -> None:
         protocol_share_eth_wei=712_500_000_000_000_000,
     )
     assert mp.address == "0xabcdef0123456789abcdef0123456789abcdef01"
-    assert mp.gas_cost == DEFAULT_MINIPOOL_DISTRIBUTE_GAS == 18_500
+    assert mp.gas_cost == DEFAULT_MINIPOOL_DISTRIBUTE_GAS == 44_932
     assert mp.allowlisted is True
     _assert_no_floats(mp.to_dict())
 
@@ -418,7 +434,7 @@ def test_batch_gas_profile_and_call_style_mapping() -> None:
     profile = BatchGasProfile()
     assert profile.inventory_0d_gas == DEFAULT_INVENTORY_0D_GAS == 147_475
     assert profile.ekubo_0d_gas == DEFAULT_EKUBO_0D_GAS == 192_766
-    assert profile.wsteth_0d_gas == DEFAULT_WSTETH_0D_GAS == 264_346
+    assert profile.wsteth_0d_gas == DEFAULT_WSTETH_0D_GAS == 264_310
     assert (
         profile.inventory_packed_to_struct_overhead_gas
         == DEFAULT_INVENTORY_PACKED_TO_STRUCT_OVERHEAD_GAS
@@ -434,7 +450,33 @@ def test_batch_gas_profile_and_call_style_mapping() -> None:
         == DEFAULT_WSTETH_PACKED_TO_STRUCT_OVERHEAD_GAS
         == 7_775
     )
-    _assert_no_floats(profile.to_dict())
+    assert (
+        profile.first_minipool_cold_overhead_gas
+        == DEFAULT_FIRST_MINIPOOL_COLD_OVERHEAD_GAS
+        == 6_549
+    )
+    profile_dict = profile.to_dict()
+    assert profile_dict["first_minipool_cold_overhead_gas"] == 6_549
+    _assert_no_floats(profile_dict)
+
+    assert profile.first_minipool_overhead_for_k(0) == 0
+    for k in range(1, MAX_SCHEDULABLE_MINIPOOLS + 1):
+        assert profile.first_minipool_overhead_for_k(k) == 6_549
+
+    assert profile.minipool_batch_gas(0, ()) == 0
+    assert profile.minipool_batch_gas(1, (44_932,)) == 51_481
+    assert profile.minipool_batch_gas(2, (44_932, 44_932)) == 96_413
+    assert profile.minipool_batch_gas(3, (44_932, 44_932, 44_932)) == 141_345
+    assert profile.minipool_batch_gas(2, (45_000, 44_000)) == 45_000 + 44_000 + 6_549
+
+    with pytest.raises(ValueError, match="length"):
+        profile.minipool_batch_gas(2, (44_932,))
+    with pytest.raises(TypeError, match="sequence"):
+        profile.minipool_batch_gas(1, "44932")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="strict int"):
+        profile.minipool_batch_gas(1, (True,))
+    with pytest.raises(ValueError, match="per_minipool_gas_costs\\[0\\]"):
+        profile.minipool_batch_gas(1, (0,))
 
     for k in range(MAX_SCHEDULABLE_MINIPOOLS + 1):
         assert profile.packed_to_struct_overhead_for_route("light_inventory", k) == (
@@ -448,11 +490,19 @@ def test_batch_gas_profile_and_call_style_mapping() -> None:
         )
         assert profile.packed_to_struct_overhead_for_route("direct_split", k) == 0
 
-    assert profile.total_estimated_gas("light_inventory", 2, 37_000) == 147_475 + 37_000
-    assert profile.total_estimated_gas("light_inventory", 3, 55_500) == 147_475 + 55_500 + 2_700
-    assert profile.total_estimated_gas("direct_single", 1, 18_500) == 192_766 + 18_500
-    assert profile.total_estimated_gas("direct_single", 2, 37_000) == 192_766 + 37_000 + 2_599
-    assert profile.total_estimated_gas("wsteth_two_hop", 2, 37_000) == 264_346 + 37_000 + 7_775
+    assert profile.total_estimated_gas("light_inventory", 0, 0) == 147_475
+    assert profile.total_estimated_gas("light_inventory", 1, 51_481) == 198_956
+    assert profile.total_estimated_gas("light_inventory", 2, 96_413) == 243_888
+    assert profile.total_estimated_gas("light_inventory", 3, 141_345) == 147_475 + 141_345 + 2_700
+    assert profile.total_estimated_gas("direct_single", 1, 51_481) == 192_766 + 51_481
+    assert profile.total_estimated_gas("direct_single", 2, 96_413) == 192_766 + 96_413 + 2_599
+    assert profile.total_estimated_gas("wsteth_two_hop", 2, 96_413) == 264_310 + 96_413 + 7_775
+    assert (
+        profile.total_estimated_gas("direct_single", 1, MAX_FIRST_MINIPOOL_GAS_STEP)
+        == 192_766 + MAX_FIRST_MINIPOOL_GAS_STEP
+    )
+    with pytest.raises(ValueError, match="extra_minipool_gas"):
+        profile.total_estimated_gas("direct_single", 1, MAX_FIRST_MINIPOOL_GAS_STEP + 1)
 
     assert [select_call_style_for_route_and_k("light_inventory", k) for k in range(9)] == [
         "packed_0d",
@@ -490,6 +540,12 @@ def test_batch_gas_profile_and_call_style_mapping() -> None:
         select_call_style_for_route_and_k("", 0)
     with pytest.raises(TypeError, match="strict int"):
         BatchGasProfile(inventory_0d_gas=147_475.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="first_minipool_cold_overhead_gas"):
+        BatchGasProfile(first_minipool_cold_overhead_gas=-1)
+    with pytest.raises(ValueError, match="first_minipool_cold_overhead_gas"):
+        BatchGasProfile(first_minipool_cold_overhead_gas=MAX_PROFILE_OVERHEAD_GAS + 1)
+    with pytest.raises(TypeError, match="strict int"):
+        BatchGasProfile(first_minipool_cold_overhead_gas=True)
 
 
 # ---------------------------------------------------------------------------
@@ -500,20 +556,23 @@ def test_batch_gas_profile_and_call_style_mapping() -> None:
 def test_rank_distributable_minipools_exact_rational_ties_filtering_and_duplicates() -> None:
     # Pair with >53-bit shares where IEEE-754 float division collides, proving exact integer
     # cross-multiplication separates them deterministically.
-    huge_base = (1 << 60) * 18_500
-    assert float(huge_base + 1) / 18_500 == float(huge_base) / 18_500
+    huge_base = (1 << 60) * DEFAULT_MINIPOOL_DISTRIBUTE_GAS
+    assert (
+        float(huge_base + 1) / DEFAULT_MINIPOOL_DISTRIBUTE_GAS
+        == float(huge_base) / DEFAULT_MINIPOOL_DISTRIBUTE_GAS
+    )
 
     mp_huge_lo = DistributableMinipool(
         address=_mp_addr(1),
         eth_balance_wei=huge_base + 100,
         protocol_share_eth_wei=huge_base,
-        gas_cost=18_500,
+        gas_cost=DEFAULT_MINIPOOL_DISTRIBUTE_GAS,
     )
     mp_huge_hi = DistributableMinipool(
         address=_mp_addr(2),
         eth_balance_wei=huge_base + 100,
         protocol_share_eth_wei=huge_base + 1,
-        gas_cost=18_500,
+        gas_cost=DEFAULT_MINIPOOL_DISTRIBUTE_GAS,
     )
     ranked_huge = rank_distributable_minipools([mp_huge_lo, mp_huge_hi])
     assert [m.address for m in ranked_huge] == [_mp_addr(2), _mp_addr(1)]
@@ -721,7 +780,7 @@ def _make_synthetic_concave_sweep_evaluator(
 
 
 def test_transitions_from_1wei_dust_through_packed_1d_2d_to_struct_4d_and_dust_cutoff() -> None:
-    base_fee = 2 * GWEI  # 2 Gwei -> 18_500 gas = 37e12 wei = 0.000037 ETH per minipool
+    base_fee = 2 * GWEI  # 2 Gwei -> 1st mp 51_481 gas = 102.962e12 wei, 2nd+ 44_932 = 89.864e12 wei
 
     # 0. Existing collateral with only a dust minipool -> k*=0 packed_0d!
     mp_dust_only = DistributableMinipool(_mp_addr(99), 5_000_000_000_000_000, 3_000_000_000_000_000)
@@ -739,6 +798,8 @@ def test_transitions_from_1wei_dust_through_packed_1d_2d_to_struct_4d_and_dust_c
     assert res_0d.optimal_k == 0
     assert res_0d.selected_call_style == "packed_0d"
     assert res_0d.selected_minipools == ()
+    assert res_0d.evaluations_by_k[0].extra_minipool_gas == 0
+    assert res_0d.evaluations_by_k[1].extra_minipool_gas == 51_481
     assert res_0d.evaluations_by_k[1].marginal_net_profit_delta_wei is not None
     assert res_0d.evaluations_by_k[1].marginal_net_profit_delta_wei < 0
     assert verify_minipool_batch_schedule(res_0d.to_dict()) is True
@@ -806,7 +867,7 @@ def test_transitions_from_1wei_dust_through_packed_1d_2d_to_struct_4d_and_dust_c
     #    + 6th unallowlisted + 7th zero-share -> picks k*=4 struct_multi_d and rejects 5th!
     mp3 = DistributableMinipool(_mp_addr(3), 500_000_000_000_000_000, 360_000_000_000_000_000)
     mp4 = DistributableMinipool(_mp_addr(4), 500_000_000_000_000_000, 340_000_000_000_000_000)
-    # 5th dust minipool: 0.005 ETH * 12 bps = 6e12 wei spread < 18_500 * 2 Gwei = 37e12 wei gas!
+    # 5th dust minipool: 0.005 ETH * 12 bps = 6e12 wei spread < 44_932 * 2 Gwei = 89.864e12 wei!
     mp5_dust = DistributableMinipool(_mp_addr(5), 10_000_000_000_000_000, 5_000_000_000_000_000)
     mp6_unallow = DistributableMinipool(_mp_addr(6), 10**19, 10**19, allowlisted=False)
     mp7_zero = DistributableMinipool(_mp_addr(7), 10**18, 0, allowlisted=True)
@@ -824,6 +885,14 @@ def test_transitions_from_1wei_dust_through_packed_1d_2d_to_struct_4d_and_dust_c
     assert res_4d.candidates_submitted == 7
     assert res_4d.candidates_eligible == 5
     assert res_4d.max_k_evaluated == 5
+    assert [pt.extra_minipool_gas for pt in res_4d.evaluations_by_k] == [
+        0,
+        51_481,
+        96_413,
+        141_345,
+        186_277,
+        231_209,
+    ]
     assert res_4d.has_optimal is True
     assert res_4d.optimal_k == 4
     assert res_4d.selected_call_style == "struct_multi_d"
@@ -856,11 +925,11 @@ def test_high_base_fee_regime_switching_shrinks_optimal_k() -> None:
         DistributableMinipool(_mp_addr(3), 120_000_000_000_000_000, 120_000_000_000_000_000),
         DistributableMinipool(_mp_addr(4), 40_000_000_000_000_000, 40_000_000_000_000_000),
     ]
-    # Spread = 12 bps (max_profitable_reth_wei = 5 rETH):
-    # mp1 (4.00 ETH): +4_800e12 spread -> covers base+mp1 gas up to > 22 Gwei
-    # mp2 (0.30 ETH): +360e12 spread   -> marginal breakeven ~17.1 Gwei (incl. +2_599 struct)
-    # mp3 (0.12 ETH): +144e12 spread   -> marginal breakeven ~7.8 Gwei
-    # mp4 (0.04 ETH): +48e12 spread    -> marginal breakeven ~2.6 Gwei
+    # Spread = 12 bps (max_profitable_reth_wei = 5 rETH) under true 51_481 / 44_932 dual-tier gas:
+    # mp1 (4.00 ETH): +4_800e12 spread -> covers 192_766 + 51_481 = 244_247 gas up to ~19.65 Gwei
+    # mp2 (0.30 ETH): +360e12 spread   -> marginal breakeven ~7.57 Gwei (44_932 + 2_599 struct)
+    # mp3 (0.12 ETH): +144e12 spread   -> marginal breakeven ~3.20 Gwei (44_932 marginal)
+    # mp4 (0.04 ETH): +48e12 spread    -> marginal breakeven ~1.07 Gwei (44_932 marginal)
     res_low = schedule_minipool_burn_batch(
         block_number=BLK_NUMBER,
         existing_collateral_eth_wei=1,
@@ -875,30 +944,30 @@ def test_high_base_fee_regime_switching_shrinks_optimal_k() -> None:
         block_number=BLK_NUMBER,
         existing_collateral_eth_wei=1,
         exchange_rate_wad=RATE_WAD,
-        base_fee_wei=5 * GWEI,  # 5 Gwei -> drops mp4
+        base_fee_wei=2 * GWEI,  # 2 Gwei -> drops mp4
         candidates=candidates,
         size_sweep_evaluator=_make_synthetic_concave_sweep_evaluator(
-            base_fee_wei=5 * GWEI, max_profitable_reth_wei=5 * WAD
+            base_fee_wei=2 * GWEI, max_profitable_reth_wei=5 * WAD
         ),
     )
     res_high = schedule_minipool_burn_batch(
         block_number=BLK_NUMBER,
         existing_collateral_eth_wei=1,
         exchange_rate_wad=RATE_WAD,
-        base_fee_wei=12 * GWEI,  # 12 Gwei -> drops mp3 & mp4
+        base_fee_wei=5 * GWEI,  # 5 Gwei -> drops mp3 & mp4
         candidates=candidates,
         size_sweep_evaluator=_make_synthetic_concave_sweep_evaluator(
-            base_fee_wei=12 * GWEI, max_profitable_reth_wei=5 * WAD
+            base_fee_wei=5 * GWEI, max_profitable_reth_wei=5 * WAD
         ),
     )
     res_extreme = schedule_minipool_burn_batch(
         block_number=BLK_NUMBER,
         existing_collateral_eth_wei=1,
         exchange_rate_wad=RATE_WAD,
-        base_fee_wei=20 * GWEI,  # 20 Gwei -> only mp1 survives (k*=1 packed_1d)
+        base_fee_wei=12 * GWEI,  # 12 Gwei -> only mp1 survives (k*=1 packed_1d)
         candidates=candidates,
         size_sweep_evaluator=_make_synthetic_concave_sweep_evaluator(
-            base_fee_wei=20 * GWEI, max_profitable_reth_wei=5 * WAD
+            base_fee_wei=12 * GWEI, max_profitable_reth_wei=5 * WAD
         ),
     )
 
@@ -1183,12 +1252,20 @@ def test_real_rust_bridge_k0_to_k5_e2e_parity_latency_and_tamper_verification(
     ) // WAD <= result.cumulative_collateral_eth_wei
 
     # 0-wei + exact decision_sha256 parity against direct Rust FFI calls for EVERY k=0..5!
+    assert [pt.extra_minipool_gas for pt in result.evaluations_by_k] == [
+        0,
+        51_481,
+        96_413,
+        141_345,
+        186_277,
+        231_209,
+    ]
     ranked = rank_distributable_minipools(candidates)
     direct_ids = [p["pool_id"].lower() for p in base_req["direct_pools"]]
     wsteth_ids = [p["pool_id"].lower() for p in base_req["wsteth_two_hop"]["v4_pools"]]
     for k_idx, pt in enumerate(result.evaluations_by_k):
         collat = 1 + sum(m.protocol_share_eth_wei for m in ranked[:k_idx])
-        extra_gas = sum(m.gas_cost for m in ranked[:k_idx])
+        extra_gas = gas_profile.minipool_batch_gas(k_idx, [m.gas_cost for m in ranked[:k_idx]])
         assert pt.cumulative_collateral_eth_wei == collat
         assert pt.extra_minipool_gas == extra_gas
         max_burn = (collat * WAD) // RATE_WAD
@@ -1710,12 +1787,26 @@ def test_verify_minipool_batch_schedule_exhaustive_invariant_tampers() -> None:
     t_upper["selected_minipools"] = [_mp_addr(0xAA), upper_mp2]
     assert verify_minipool_batch_schedule(_reseal_schedule_dict(t_upper)) is False
 
-    # 6. Invalid gas step (> MAX_MINIPOOL_GAS_COST)
+    # 6. Invalid gas step (> MAX_MINIPOOL_GAS_COST on k>=2; > MAX_FIRST_MINIPOOL_GAS_STEP on k=1)
     t_gas = copy.deepcopy(sealed)
     t_gas["evaluations_by_k"][2]["extra_minipool_gas"] = (
         t_gas["evaluations_by_k"][1]["extra_minipool_gas"] + MAX_MINIPOOL_GAS_COST + 1
     )
     assert verify_minipool_batch_schedule(_reseal_schedule_dict(t_gas)) is False
+
+    t_gas_k1_ok = copy.deepcopy(sealed)
+    t_gas_k1_ok["evaluations_by_k"][1]["extra_minipool_gas"] = MAX_FIRST_MINIPOOL_GAS_STEP
+    t_gas_k1_ok["evaluations_by_k"][2]["extra_minipool_gas"] = (
+        MAX_FIRST_MINIPOOL_GAS_STEP + DEFAULT_MINIPOOL_DISTRIBUTE_GAS
+    )
+    assert verify_minipool_batch_schedule(_reseal_schedule_dict(t_gas_k1_ok)) is True
+
+    t_gas_k1_bad = copy.deepcopy(sealed)
+    t_gas_k1_bad["evaluations_by_k"][1]["extra_minipool_gas"] = MAX_FIRST_MINIPOOL_GAS_STEP + 1
+    t_gas_k1_bad["evaluations_by_k"][2]["extra_minipool_gas"] = (
+        MAX_FIRST_MINIPOOL_GAS_STEP + 1 + DEFAULT_MINIPOOL_DISTRIBUTE_GAS
+    )
+    assert verify_minipool_batch_schedule(_reseal_schedule_dict(t_gas_k1_bad)) is False
 
     # 7. capacity_exhausted=False when max_burnable_reth_wei == 0
     t_exh = copy.deepcopy(sealed)
@@ -1783,3 +1874,670 @@ def test_real_rust_bridge_full_k0_to_k8_and_qcap_boundary_cases(
     # unbounded_would_exceed_capacity becomes False and q_cap == max(BASE_SWEEP_GRID_WEI) cleanly!
     assert res.evaluations_by_k[8].unbounded_would_exceed_capacity is False
     assert verify_minipool_batch_schedule(res.to_dict()) is True
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 45 Dual-Tier Empirical Gas Curve & PBS Drill Profile Loading
+# ---------------------------------------------------------------------------
+
+
+def _build_sealed_pbs_drill_report(
+    *,
+    inv_0d: int = 147_475,
+    inv_1d: int = 198_956,
+    inv_2d: int | None = 243_888,
+    ekubo_0d: int = 192_766,
+    ekubo_1d: int = 244_312,
+    ekubo_benchmarked: bool = True,
+    ekubo_passed: bool = True,
+    wsteth_0d: int = 264_310,
+    wsteth_1d: int = 315_868,
+    wsteth_benchmarked: bool = True,
+    wsteth_passed: bool = True,
+    include_step_records: bool = True,
+) -> dict[str, Any]:
+    """Build a canonical sealed ``oasis.reth-dynamic-pbs-drill.v1`` report fixture."""
+    emp_1d = inv_1d - inv_0d
+    emp_2d = None if inv_2d is None else (inv_2d - inv_0d)
+    avg_2d = None if emp_2d is None else (emp_2d // 2)
+    marginal_2nd = None if inv_2d is None else (inv_2d - inv_1d)
+
+    inv_entry: dict[str, Any] = {
+        "benchmarked": True,
+        "passed": True,
+        "base_fee_wei": 10_000_000,
+        "zero_d_gas": inv_0d,
+        "one_d_gas": inv_1d,
+        "two_d_gas": inv_2d,
+        "empirical_1d_increment_gas": emp_1d,
+        "empirical_2d_increment_gas": emp_2d,
+        "per_minipool_avg_2d_gas": avg_2d,
+        "marginal_2nd_minipool_gas": marginal_2nd,
+    }
+    if include_step_records:
+        inv_entry["zero_d"] = {"status": 1, "gas_used": inv_0d, "calldata_bytes": 68}
+        inv_entry["one_d"] = {"status": 1, "gas_used": inv_1d, "calldata_bytes": 100}
+        inv_entry["two_d"] = (
+            None if inv_2d is None else {"status": 1, "gas_used": inv_2d, "calldata_bytes": 132}
+        )
+
+    if ekubo_benchmarked:
+        ekubo_entry: dict[str, Any] = {
+            "benchmarked": True,
+            "passed": ekubo_passed,
+            "base_fee_wei": 10_000_000,
+            "zero_d_gas": ekubo_0d,
+            "one_d_gas": ekubo_1d,
+            "empirical_1d_increment_gas": ekubo_1d - ekubo_0d,
+        }
+        if include_step_records:
+            ekubo_entry["zero_d"] = {"status": 1, "gas_used": ekubo_0d, "calldata_bytes": 100}
+            ekubo_entry["one_d"] = {"status": 1, "gas_used": ekubo_1d, "calldata_bytes": 132}
+    else:
+        ekubo_entry = {
+            "benchmarked": False,
+            "passed": ekubo_passed,
+            "skipped_reason": "live_quote_not_profitable",
+        }
+
+    if wsteth_benchmarked:
+        wsteth_entry: dict[str, Any] = {
+            "benchmarked": True,
+            "passed": wsteth_passed,
+            "base_fee_wei": 10_000_000,
+            "zero_d_gas": wsteth_0d,
+            "one_d_gas": wsteth_1d,
+            "empirical_1d_increment_gas": wsteth_1d - wsteth_0d,
+        }
+        if include_step_records:
+            wsteth_entry["zero_d"] = {"status": 1, "gas_used": wsteth_0d, "calldata_bytes": 164}
+            wsteth_entry["one_d"] = {"status": 1, "gas_used": wsteth_1d, "calldata_bytes": 196}
+    else:
+        wsteth_entry = {
+            "benchmarked": False,
+            "passed": wsteth_passed,
+            "skipped_reason": "live_quote_not_profitable",
+        }
+
+    flags: dict[str, bool] = {
+        "shadow_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    report: dict[str, Any] = {
+        "schema": PBS_DRILL_SCHEMA,
+        "generated_at_utc": "2026-12-30T00:00:00Z",
+        "real_state_only": False,
+        "all_scenarios_passed": True,
+        "all_invariants_passed": True,
+        "raw_signed_tx_redacted": True,
+        **flags,
+        "minipool_gas_benchmark": {
+            "enabled": True,
+            "passed": True,
+            "snapshot_block_number": 26_742_106,
+            "minipool_count": 1 if inv_2d is None else 2,
+            "inventory": inv_entry,
+            "atomic_ekubo": ekubo_entry,
+            "atomic_wsteth_two_hop": wsteth_entry,
+            **flags,
+        },
+    }
+    report["report_sha256"] = sha256_hex(canonical_json(report))
+    return report
+
+
+def _reseal_pbs_drill_report(report: dict[str, Any]) -> dict[str, Any]:
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    out = dict(report)
+    out["report_sha256"] = sha256_hex(canonical_json(body))
+    return out
+
+
+def test_dual_tier_exact_gas_0d_1d_2d_3d_custom_profile_and_max_bounds() -> None:
+    """Verify exact dual-tier 0d/1d/2d/3d extra_minipool_gas (0 / 51,481 / 96,413 / 141,345),
+    custom ``gas_profile`` forwarding, and ``k=1`` max overhead boundary handling."""
+    base_fee = 1 * GWEI
+    mps = [
+        DistributableMinipool(_mp_addr(101), 600_000_000_000_000_000, 500_000_000_000_000_000),
+        DistributableMinipool(_mp_addr(102), 600_000_000_000_000_000, 450_000_000_000_000_000),
+        DistributableMinipool(_mp_addr(103), 600_000_000_000_000_000, 400_000_000_000_000_000),
+    ]
+    seen_gas_by_k: list[tuple[int, int]] = []
+    inner_eval = _make_synthetic_concave_sweep_evaluator(base_fee_wei=base_fee)
+
+    def _recording_eval(collat: int, extra_gas: int, k: int) -> Mapping[str, Any]:
+        seen_gas_by_k.append((k, extra_gas))
+        return inner_eval(collat, extra_gas, k)
+
+    res = schedule_minipool_burn_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=1,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=base_fee,
+        candidates=mps,
+        size_sweep_evaluator=_recording_eval,
+    )
+    assert seen_gas_by_k == [(0, 0), (1, 51_481), (2, 96_413), (3, 141_345)]
+    assert [pt.extra_minipool_gas for pt in res.evaluations_by_k] == [0, 51_481, 96_413, 141_345]
+    assert verify_minipool_batch_schedule(res.to_dict()) is True
+
+    # Custom profile with larger cold overhead + max gas_cost exercises MAX_FIRST_MINIPOOL_GAS_STEP.
+    max_profile = BatchGasProfile(first_minipool_cold_overhead_gas=MAX_PROFILE_OVERHEAD_GAS)
+    max_mp = DistributableMinipool(
+        _mp_addr(110),
+        2 * WAD,
+        2 * WAD,
+        gas_cost=MAX_MINIPOOL_GAS_COST,
+    )
+    max_mp2 = DistributableMinipool(
+        _mp_addr(111),
+        2 * WAD,
+        1_900_000_000_000_000_000,
+        gas_cost=MAX_MINIPOOL_GAS_COST,
+    )
+    res_max = schedule_minipool_burn_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=1,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=100_000,  # tiny base fee so max gas stays profitable
+        candidates=[max_mp, max_mp2],
+        size_sweep_evaluator=_make_synthetic_concave_sweep_evaluator(
+            base_fee_wei=100_000, gas_profile=max_profile
+        ),
+        gas_profile=max_profile,
+    )
+    assert [pt.extra_minipool_gas for pt in res_max.evaluations_by_k] == [
+        0,
+        MAX_FIRST_MINIPOOL_GAS_STEP,
+        MAX_FIRST_MINIPOOL_GAS_STEP + MAX_MINIPOOL_GAS_COST,
+    ]
+    assert verify_minipool_batch_schedule(res_max.to_dict()) is True
+
+    # BatchEvaluationPoint accepts MAX_FIRST_MINIPOOL_GAS_STEP at k=1 and rejects +1.
+    valid_pt1 = BatchEvaluationPoint(
+        k=1,
+        minipools=(_mp_addr(110),),
+        cumulative_collateral_eth_wei=WAD,
+        max_burnable_reth_wei=(WAD * WAD) // RATE_WAD,
+        extra_minipool_gas=MAX_FIRST_MINIPOOL_GAS_STEP,
+        has_optimal=False,
+        optimal_burn_size_reth_wei=None,
+        optimal_route_family=None,
+        selected_call_style=None,
+        expected_net_profit_wei=None,
+        marginal_net_profit_delta_wei=0,
+        policy_max_bribe_wei=None,
+        decision_sha256=None,
+        capacity_exhausted=False,
+        unbounded_would_exceed_capacity=False,
+    )
+    assert valid_pt1.extra_minipool_gas == MAX_FIRST_MINIPOOL_GAS_STEP
+    assert MAX_TOTAL_MINIPOOL_BATCH_GAS == (
+        MAX_SCHEDULABLE_MINIPOOLS * MAX_MINIPOOL_GAS_COST + MAX_PROFILE_OVERHEAD_GAS
+    )
+    with pytest.raises(ValueError, match="extra_minipool_gas"):
+        BatchEvaluationPoint(
+            k=1,
+            minipools=(_mp_addr(110),),
+            cumulative_collateral_eth_wei=WAD,
+            max_burnable_reth_wei=(WAD * WAD) // RATE_WAD,
+            extra_minipool_gas=MAX_FIRST_MINIPOOL_GAS_STEP + 1,
+            has_optimal=False,
+            optimal_burn_size_reth_wei=None,
+            optimal_route_family=None,
+            selected_call_style=None,
+            expected_net_profit_wei=None,
+            marginal_net_profit_delta_wei=0,
+            policy_max_bribe_wei=None,
+            decision_sha256=None,
+            capacity_exhausted=False,
+            unbounded_would_exceed_capacity=False,
+        )
+
+    # Non-BatchGasProfile rejected fail-closed by schedule_minipool_burn_batch.
+    with pytest.raises(TypeError, match="BatchGasProfile"):
+        schedule_minipool_burn_batch(
+            block_number=BLK_NUMBER,
+            existing_collateral_eth_wei=1,
+            exchange_rate_wad=RATE_WAD,
+            base_fee_wei=base_fee,
+            candidates=mps,
+            size_sweep_evaluator=inner_eval,
+            gas_profile={"first_minipool_cold_overhead_gas": 0},  # type: ignore[arg-type]
+        )
+
+    # make_rust_size_sweep_batch_evaluator accepts MAX_FIRST_MINIPOOL_GAS_STEP on k=1 and
+    # rejects +1 fail-closed.
+    class _StubBridge:
+        def evaluate_reth_joint_block_size_sweep(
+            self, request: Mapping[str, Any]
+        ) -> dict[str, Any]:
+            return {
+                "has_optimal": False,
+                "unbounded_would_exceed_capacity": False,
+                "max_collateral_eth_wei": request["max_collateral_eth_wei"],
+            }
+
+    rust_ev = make_rust_size_sweep_batch_evaluator(
+        _StubBridge(),
+        _build_rust_base_request(base_fee_wei=base_fee),
+        base_sweep_sizes_wei=BASE_SWEEP_GRID_WEI,
+        gas_profile=max_profile,
+    )
+    ok_resp = rust_ev(WAD, MAX_FIRST_MINIPOOL_GAS_STEP, 1)
+    assert ok_resp["has_optimal"] is False
+    with pytest.raises(ValueError, match="extra_minipool_gas"):
+        rust_ev(WAD, MAX_FIRST_MINIPOOL_GAS_STEP + 1, 1)
+
+
+def test_dust_minipool_cutoff_under_true_515k_vs_old_185k_gas() -> None:
+    """Prove true Osaka dual-tier gas (+51,481 1st / +44,932 2nd+) rejects dust minipools that
+    Wave 44's optimistic flat 18,500 assumption would have mistakenly admitted at a loss."""
+    base_fee = 1 * GWEI
+    legacy_flat_profile = BatchGasProfile(
+        wsteth_0d_gas=264_346,
+        first_minipool_cold_overhead_gas=0,
+    )
+    true_profile = BatchGasProfile()
+
+    # Case A: 1st-minipool cutoff (existing 0.60 ETH collateral + 0.030 ETH dust minipool).
+    # At 12 bps spread, +0.030 ETH yields +36.0e12 wei spread:
+    # - Under old flat 18,500 gas (18.5e12 wei cost): +17.5e12 wei -> admits k*=1!
+    # - Under true 51,481 gas (51.481e12 wei cost): -15.481e12 wei -> cuts off at k*=0!
+    dust_share = 30_000_000_000_000_000  # 0.030 ETH
+    legacy_1st = schedule_minipool_burn_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=600_000_000_000_000_000,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=base_fee,
+        candidates=[DistributableMinipool(_mp_addr(201), dust_share, dust_share, gas_cost=18_500)],
+        size_sweep_evaluator=_make_synthetic_concave_sweep_evaluator(
+            base_fee_wei=base_fee,
+            inventory_reth_wei=WAD,
+            inventory_refill_cost_bps=0,
+            gas_profile=legacy_flat_profile,
+        ),
+        gas_profile=legacy_flat_profile,
+    )
+    true_1st = schedule_minipool_burn_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=600_000_000_000_000_000,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=base_fee,
+        candidates=[DistributableMinipool(_mp_addr(201), dust_share, dust_share)],
+        size_sweep_evaluator=_make_synthetic_concave_sweep_evaluator(
+            base_fee_wei=base_fee,
+            inventory_reth_wei=WAD,
+            inventory_refill_cost_bps=0,
+            gas_profile=true_profile,
+        ),
+        gas_profile=true_profile,
+    )
+    assert legacy_1st.optimal_k == 1
+    assert legacy_1st.evaluations_by_k[1].extra_minipool_gas == 18_500
+    assert true_1st.optimal_k == 0
+    assert true_1st.selected_call_style == "packed_0d"
+    assert true_1st.evaluations_by_k[1].extra_minipool_gas == 51_481
+    assert true_1st.evaluations_by_k[1].marginal_net_profit_delta_wei is not None
+    assert true_1st.evaluations_by_k[1].marginal_net_profit_delta_wei < 0
+
+    # Case B: Exact cold-overhead separation! A 0.040 ETH minipool yields +48.0e12 wei at 12 bps:
+    # - Standing alone as 1st minipool (51,481 gas = 51.481e12 wei): REJECTED (k*=0)!
+    # - As 2nd minipool behind a 0.60 ETH anchor (44,932 marginal gas = 44.932e12 wei): ADMITTED!
+    mid_share = 40_000_000_000_000_000  # 0.040 ETH -> +48.0e12 wei spread
+    anchor_share = 600_000_000_000_000_000
+    res_alone = schedule_minipool_burn_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=anchor_share,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=base_fee,
+        candidates=[DistributableMinipool(_mp_addr(202), mid_share, mid_share)],
+        size_sweep_evaluator=_make_synthetic_concave_sweep_evaluator(
+            base_fee_wei=base_fee,
+            inventory_reth_wei=2 * WAD,
+            inventory_refill_cost_bps=0,
+            gas_profile=true_profile,
+        ),
+        gas_profile=true_profile,
+    )
+    assert res_alone.optimal_k == 0
+    assert res_alone.evaluations_by_k[1].marginal_net_profit_delta_wei is not None
+    assert res_alone.evaluations_by_k[1].marginal_net_profit_delta_wei < 0
+
+    res_second = schedule_minipool_burn_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=1,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=base_fee,
+        candidates=[
+            DistributableMinipool(_mp_addr(203), anchor_share, anchor_share),
+            DistributableMinipool(_mp_addr(202), mid_share, mid_share),
+        ],
+        size_sweep_evaluator=_make_synthetic_concave_sweep_evaluator(
+            base_fee_wei=base_fee,
+            inventory_reth_wei=2 * WAD,
+            inventory_refill_cost_bps=0,
+            gas_profile=true_profile,
+        ),
+        gas_profile=true_profile,
+    )
+    assert res_second.optimal_k == 2
+    assert res_second.selected_call_style == "packed_2d"
+    assert res_second.evaluations_by_k[2].extra_minipool_gas == 96_413
+    assert res_second.evaluations_by_k[2].marginal_net_profit_delta_wei is not None
+    assert res_second.evaluations_by_k[2].marginal_net_profit_delta_wei > 0
+    for r in (legacy_1st, true_1st, res_alone, res_second):
+        assert verify_minipool_batch_schedule(r.to_dict()) is True
+
+
+def test_pbs_drill_report_gas_profile_wave44_osaka_happy_paths_and_e2e() -> None:
+    """Verify Wave 44 Osaka Anvil block 26,742,094 PBS drill report loads into the exact
+    default dual-tier ``BatchGasProfile`` and ``44,932`` marginal gas, plus 1d-only, skipped
+    atomic routes, and cold-overhead clamping."""
+    # 1. Wave 44 Osaka block 26,742,094 full 0d/1d/2d report -> matches defaults bit-for-bit!
+    osaka_report = _build_sealed_pbs_drill_report()
+    profile, marginal_gas = gas_profile_from_pbs_drill_report(osaka_report)
+    assert profile == DEFAULT_BATCH_GAS_PROFILE
+    assert profile.inventory_0d_gas == 147_475
+    assert profile.ekubo_0d_gas == 192_766
+    assert profile.wsteth_0d_gas == 264_310
+    assert profile.first_minipool_cold_overhead_gas == 6_549
+    assert marginal_gas == 44_932
+    assert BatchGasProfile.from_pbs_drill_report(osaka_report) == profile
+    _assert_no_floats(profile.to_dict())
+
+    # Feed loaded (profile, marginal_gas) end-to-end into schedule_minipool_burn_batch.
+    mps = [
+        DistributableMinipool(
+            _mp_addr(300 + i),
+            600_000_000_000_000_000,
+            (50 - i * 5) * 10**16,
+            gas_cost=marginal_gas,
+        )
+        for i in range(3)
+    ]
+    sched = schedule_minipool_burn_batch(
+        block_number=26_742_106,
+        existing_collateral_eth_wei=1,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=1 * GWEI,
+        candidates=mps,
+        size_sweep_evaluator=_make_synthetic_concave_sweep_evaluator(
+            block_number=26_742_106,
+            base_fee_wei=1 * GWEI,
+            gas_profile=profile,
+        ),
+        gas_profile=profile,
+    )
+    assert [pt.extra_minipool_gas for pt in sched.evaluations_by_k] == [0, 51_481, 96_413, 141_345]
+    assert verify_minipool_batch_schedule(sched.to_dict()) is True
+
+    # 2. 1d-only report (two_d_gas is None) -> cold_overhead=0, marginal_gas=emp_1d.
+    report_1d = _build_sealed_pbs_drill_report(inv_0d=150_000, inv_1d=201_481, inv_2d=None)
+    prof_1d, marg_1d = gas_profile_from_pbs_drill_report(report_1d)
+    assert prof_1d.inventory_0d_gas == 150_000
+    assert prof_1d.first_minipool_cold_overhead_gas == 0
+    assert marg_1d == 51_481
+
+    # 3. Skipped/omitted atomic routes retain defaults while benchmarked inventory overrides 0d.
+    report_partial = _build_sealed_pbs_drill_report(
+        inv_0d=148_000,
+        inv_1d=199_000,
+        inv_2d=243_500,
+        ekubo_benchmarked=False,
+        ekubo_passed=False,
+        wsteth_0d=265_000,
+        wsteth_1d=316_500,
+    )
+    prof_partial, marg_partial = gas_profile_from_pbs_drill_report(report_partial)
+    assert prof_partial.inventory_0d_gas == 148_000
+    assert prof_partial.ekubo_0d_gas == DEFAULT_EKUBO_0D_GAS
+    assert prof_partial.wsteth_0d_gas == 265_000
+    assert prof_partial.first_minipool_cold_overhead_gas == (51_000 - 44_500) == 6_500
+    assert marg_partial == 44_500
+
+    # 4. Positive emp_1d < positive marginal_2nd clamps cold_overhead to 0.
+    report_clamp = _build_sealed_pbs_drill_report(
+        inv_0d=147_475,
+        inv_1d=192_475,  # emp_1d = 45_000
+        inv_2d=238_475,  # marginal_2nd = 46_000
+    )
+    prof_clamp, marg_clamp = gas_profile_from_pbs_drill_report(report_clamp)
+    assert prof_clamp.first_minipool_cold_overhead_gas == 0
+    assert marg_clamp == 46_000
+
+
+def test_pbs_drill_report_gas_profile_fail_closed_tamper_vectors() -> None:
+    """Exhaustively verify fail-closed rejection of tampered or malformed PBS drill reports."""
+    base = _build_sealed_pbs_drill_report()
+
+    # Non-mapping input
+    with pytest.raises(TypeError, match="mapping"):
+        gas_profile_from_pbs_drill_report("not-a-dict")  # type: ignore[arg-type]
+
+    # Float anywhere (even resealed)
+    float_rep = copy.deepcopy(base)
+    float_rep["minipool_gas_benchmark"]["inventory"]["zero_d_gas"] = 147_475.0
+    with pytest.raises(TypeError, match="float"):
+        gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(float_rep))
+
+    # Bad schema (even resealed)
+    bad_schema = copy.deepcopy(base)
+    bad_schema["schema"] = "oasis.reth-dynamic-pbs-drill.v999"
+    with pytest.raises(ValueError, match="schema"):
+        BatchGasProfile.from_pbs_drill_report(_reseal_pbs_drill_report(bad_schema))
+
+    # All 4 non-authority flags unlocked at root or nested inside minipool_gas_benchmark
+    for flag in (
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    ):
+        root_bad = copy.deepcopy(base)
+        root_bad[flag] = True
+        with pytest.raises(ValueError, match=flag):
+            gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(root_bad))
+
+        nested_bad = copy.deepcopy(base)
+        nested_bad["minipool_gas_benchmark"][flag] = True
+        with pytest.raises(ValueError, match=flag):
+            gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(nested_bad))
+
+    # shadow_only=False (root or nested)
+    shadow_bad = copy.deepcopy(base)
+    shadow_bad["minipool_gas_benchmark"]["shadow_only"] = False
+    with pytest.raises(ValueError, match="shadow_only"):
+        gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(shadow_bad))
+
+    # raw_signed_tx_redacted=False
+    unredacted = copy.deepcopy(base)
+    unredacted["raw_signed_tx_redacted"] = False
+    with pytest.raises(ValueError, match="raw_signed_tx_redacted"):
+        gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(unredacted))
+
+    # all_invariants_passed=False
+    failed_inv = copy.deepcopy(base)
+    failed_inv["all_invariants_passed"] = False
+    with pytest.raises(ValueError, match="all_invariants_passed"):
+        gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(failed_inv))
+
+    # Tampered report_sha256 or modified body without resealing
+    bad_sha = copy.deepcopy(base)
+    bad_sha["report_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="report_sha256 mismatch"):
+        gas_profile_from_pbs_drill_report(bad_sha)
+
+    unsealed_mod = copy.deepcopy(base)
+    unsealed_mod["minipool_gas_benchmark"]["inventory"]["zero_d_gas"] = 147_476
+    with pytest.raises(ValueError, match="report_sha256 mismatch"):
+        gas_profile_from_pbs_drill_report(unsealed_mod)
+
+    # Missing/disabled/failed minipool_gas_benchmark
+    no_bench = copy.deepcopy(base)
+    del no_bench["minipool_gas_benchmark"]
+    with pytest.raises(ValueError, match="minipool_gas_benchmark"):
+        gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(no_bench))
+
+    for bench_field in ("enabled", "passed"):
+        bad_bench = copy.deepcopy(base)
+        bad_bench["minipool_gas_benchmark"][bench_field] = False
+        with pytest.raises(ValueError, match=bench_field):
+            gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(bad_bench))
+
+    for inv_field in ("benchmarked", "passed"):
+        bad_inv = copy.deepcopy(base)
+        bad_inv["minipool_gas_benchmark"]["inventory"][inv_field] = False
+        with pytest.raises(ValueError, match=inv_field):
+            gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(bad_inv))
+
+    # Tampered empirical_1d_increment_gas != one_d_gas - zero_d_gas
+    bad_1d_inc = copy.deepcopy(base)
+    bad_1d_inc["minipool_gas_benchmark"]["inventory"]["empirical_1d_increment_gas"] = 51_480
+    with pytest.raises(ValueError, match="empirical_1d_increment_gas"):
+        gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(bad_1d_inc))
+
+    # Negative 1d increment (one_d_gas < zero_d_gas)
+    neg_1d = _build_sealed_pbs_drill_report(inv_0d=200_000, inv_1d=190_000, inv_2d=None)
+    with pytest.raises(ValueError, match="empirical_1d_increment_gas"):
+        gas_profile_from_pbs_drill_report(neg_1d)
+
+    # Tampered empirical_2d_increment_gas != two_d_gas - zero_d_gas
+    bad_2d_inc = copy.deepcopy(base)
+    bad_2d_inc["minipool_gas_benchmark"]["inventory"]["empirical_2d_increment_gas"] = 96_412
+    with pytest.raises(ValueError, match="empirical_2d_increment_gas"):
+        gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(bad_2d_inc))
+
+    # Tampered marginal_2nd_minipool_gas != two_d_gas - one_d_gas
+    bad_m2 = copy.deepcopy(base)
+    bad_m2["minipool_gas_benchmark"]["inventory"]["marginal_2nd_minipool_gas"] = 44_931
+    with pytest.raises(ValueError, match="marginal_2nd_minipool_gas"):
+        gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(bad_m2))
+
+    # Negative 2nd marginal increment (two_d_gas <= one_d_gas)
+    neg_2d = _build_sealed_pbs_drill_report(inv_0d=147_475, inv_1d=198_956, inv_2d=198_956)
+    with pytest.raises(ValueError, match="marginal_2nd_minipool_gas"):
+        gas_profile_from_pbs_drill_report(neg_2d)
+
+    # Inconsistent 2d fields when two_d_gas is None
+    half_2d = _build_sealed_pbs_drill_report(inv_0d=147_475, inv_1d=198_956, inv_2d=None)
+    half_2d["minipool_gas_benchmark"]["inventory"]["marginal_2nd_minipool_gas"] = 44_932
+    with pytest.raises(ValueError, match="marginal_2nd_minipool_gas"):
+        gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(half_2d))
+
+    # Tampered per_minipool_avg_2d_gas
+    bad_avg = copy.deepcopy(base)
+    bad_avg["minipool_gas_benchmark"]["inventory"]["per_minipool_avg_2d_gas"] = 48_207
+    with pytest.raises(ValueError, match="per_minipool_avg_2d_gas"):
+        gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(bad_avg))
+
+    # Step record gas_used mismatch or status != 1
+    bad_step_gas = copy.deepcopy(base)
+    bad_step_gas["minipool_gas_benchmark"]["inventory"]["one_d"]["gas_used"] = 198_957
+    with pytest.raises(ValueError, match="gas_used"):
+        gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(bad_step_gas))
+
+    bad_step_status = copy.deepcopy(base)
+    bad_step_status["minipool_gas_benchmark"]["inventory"]["two_d"]["status"] = 0
+    with pytest.raises(ValueError, match="status"):
+        gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(bad_step_status))
+
+    # Atomic section benchmarked=True, passed=False or tampered 1d increment
+    bad_ekubo_fail = _build_sealed_pbs_drill_report(ekubo_benchmarked=True, ekubo_passed=False)
+    with pytest.raises(ValueError, match="atomic_ekubo\\.passed"):
+        gas_profile_from_pbs_drill_report(bad_ekubo_fail)
+
+    bad_ekubo_inc = copy.deepcopy(base)
+    bad_ekubo_inc["minipool_gas_benchmark"]["atomic_ekubo"]["empirical_1d_increment_gas"] = 1
+    with pytest.raises(ValueError, match="atomic_ekubo\\.empirical_1d_increment_gas"):
+        gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(bad_ekubo_inc))
+
+    # Bool disguised as int
+    bool_gas = copy.deepcopy(base)
+    bool_gas["minipool_gas_benchmark"]["inventory"]["zero_d_gas"] = True
+    with pytest.raises(TypeError, match="strict int"):
+        gas_profile_from_pbs_drill_report(_reseal_pbs_drill_report(bool_gas))
+
+    # Excessively large cold overhead > MAX_PROFILE_OVERHEAD_GAS
+    huge_cold = _build_sealed_pbs_drill_report(
+        inv_0d=147_475,
+        inv_1d=147_475 + 44_932 + MAX_PROFILE_OVERHEAD_GAS + 1,
+        inv_2d=147_475 + 2 * 44_932 + MAX_PROFILE_OVERHEAD_GAS + 1,
+    )
+    with pytest.raises(ValueError, match="first_minipool_cold_overhead_gas"):
+        gas_profile_from_pbs_drill_report(huge_cold)
+
+
+def test_real_rust_bridge_dual_tier_cutoff_vs_legacy_18500(
+    rust_bridge: FastpathBridge,
+) -> None:
+    """Real compiled Rust FFI comparison proving true Wave 45 dual-tier gas (+51,481 / +44,932)
+    prunes a marginal 2nd minipool that Wave 44's flat 18,500 estimate wrongly admitted."""
+    base_fee_wei = 20 * GWEI
+    anchor_share = 900_000_000_000_000_000  # 0.90 ETH anchor
+    # Marginal 2nd minipool (0.050 ETH): ~0.000805 ETH spread covers 18_500 * 20 Gwei
+    # (0.000370 ETH) under the old model, but loses money vs true 44_932 * 20 Gwei (0.000899 ETH)!
+    marginal_share = 50_000_000_000_000_000
+
+    legacy_profile = BatchGasProfile(
+        wsteth_0d_gas=264_346,
+        first_minipool_cold_overhead_gas=0,
+    )
+    true_profile = BatchGasProfile()
+
+    base_req = _build_rust_base_request(
+        base_fee_wei=base_fee_wei,
+        inventory_reth_wei=WAD,
+        inventory_refill_cost_bps=2,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:rust-dual-vs-legacy",
+    )
+    legacy_res = schedule_minipool_burn_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=1,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=base_fee_wei,
+        candidates=[
+            DistributableMinipool(_mp_addr(401), anchor_share, anchor_share, gas_cost=18_500),
+            DistributableMinipool(_mp_addr(402), marginal_share, marginal_share, gas_cost=18_500),
+        ],
+        size_sweep_evaluator=make_rust_size_sweep_batch_evaluator(
+            rust_bridge,
+            base_req,
+            base_sweep_sizes_wei=BASE_SWEEP_GRID_WEI,
+            gas_profile=legacy_profile,
+        ),
+        gas_profile=legacy_profile,
+    )
+    true_res = schedule_minipool_burn_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=1,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=base_fee_wei,
+        candidates=[
+            DistributableMinipool(_mp_addr(401), anchor_share, anchor_share),
+            DistributableMinipool(_mp_addr(402), marginal_share, marginal_share),
+        ],
+        size_sweep_evaluator=make_rust_size_sweep_batch_evaluator(
+            rust_bridge,
+            base_req,
+            base_sweep_sizes_wei=BASE_SWEEP_GRID_WEI,
+            gas_profile=true_profile,
+        ),
+        gas_profile=true_profile,
+    )
+
+    assert legacy_res.has_optimal is True
+    assert legacy_res.optimal_k == 2
+    assert [pt.extra_minipool_gas for pt in legacy_res.evaluations_by_k] == [0, 18_500, 37_000]
+
+    assert true_res.has_optimal is True
+    assert true_res.optimal_k == 1
+    assert true_res.selected_call_style == "packed_1d"
+    assert [pt.extra_minipool_gas for pt in true_res.evaluations_by_k] == [0, 51_481, 96_413]
+    assert true_res.evaluations_by_k[2].marginal_net_profit_delta_wei is not None
+    assert true_res.evaluations_by_k[2].marginal_net_profit_delta_wei < 0
+    assert verify_minipool_batch_schedule(legacy_res.to_dict()) is True
+    assert verify_minipool_batch_schedule(true_res.to_dict()) is True

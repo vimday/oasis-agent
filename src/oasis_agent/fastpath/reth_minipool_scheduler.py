@@ -1,15 +1,21 @@
 """Pure-integer, deterministic, fail-closed ``k = 0..8`` multi-minipool greedy batch scheduler.
 
 Paired with Wave 42's capacity-bounded single-FFI Rust ``evaluate_reth_joint_block_size_sweep``
-kernel and Wave 43's ``0d/1d/2d`` packed vs ``3d..8d`` struct execution entrypoints to target the
-35.7% ``3d/4d+`` Ethereum Mainnet multi-minipool sweep volume segment while smoothly spanning
-``0d`` through ``8d`` batches.
+kernel, Wave 43's ``0d/1d/2d`` packed vs ``3d..8d`` struct execution entrypoints, and Wave 44's
+Osaka Anvil Mainnet block ``26,742,094`` empirical dual-tier minipool gas curve (``+51,481 gas``
+for the 1st minipool = ``44,932`` marginal + ``6,549`` first-minipool cold overhead, and
+``+44,932 gas`` marginal for each 2nd+ additional minipool) to target the 35.7% ``3d/4d+``
+Ethereum Mainnet multi-minipool sweep volume segment while smoothly spanning ``0d`` through ``8d``
+batches.
 
 Design invariants:
 - 100% pure Python ``int`` arithmetic (ZERO ``float``, ZERO ``bool``-as-``int``, ZERO ``assert``).
 - Exact rational ETH-per-gas greedy ordering via integer cross-multiplication
   (``a.protocol_share_eth_wei * b.gas_cost > b.protocol_share_eth_wei * a.gas_cost``),
   tie-breaking descending on ``protocol_share_eth_wei`` and ascending on normalized ``address``.
+- Empirical dual-tier minipool gas accounting: ``0`` at ``k = 0``,
+  ``ranked[0].gas_cost + first_minipool_cold_overhead_gas`` at ``k = 1``, and
+  ``+ranked[k - 1].gas_cost`` for each additional ``k >= 2`` minipool.
 - Fail-closed duplicate detection (case-insensitive across all submitted minipools), zero-address
   rejection, strict uint256 bounds, and exact burnable-capacity enforcement
   (``optimal_burn_size_reth_wei <= (cumulative_collateral_eth_wei * 10**18) // exchange_rate_wad``).
@@ -40,26 +46,36 @@ type CallStyle = Literal["packed_0d", "packed_1d", "packed_2d", "struct_multi_d"
 MINIPOOL_BATCH_SCHEDULE_SCHEMA: Final[Literal["oasis.reth-minipool-batch-schedule.v1"]] = (
     "oasis.reth-minipool-batch-schedule.v1"
 )
+PBS_DRILL_SCHEMA: Final[str] = "oasis.reth-dynamic-pbs-drill.v1"
 RUST_SIZE_SWEEP_SCHEMA: Final[str] = "oasis.rust-reth-joint-block-size-sweep.v1"
 
 # Matches Solidity `_MAX_MINIPOOLS = 8` on both OasisInventoryBurnExecutor and
 # OasisAtomicRethBurnExecutor.
 MAX_SCHEDULABLE_MINIPOOLS: Final[int] = 8
 
-DEFAULT_MINIPOOL_DISTRIBUTE_GAS: Final[int] = 18_500
+# Wave 44 Osaka Anvil Mainnet block 26,742,094 empirical dual-tier minipool gas curve:
+# 1st minipool = +51,481 gas (44,932 marginal + 6,549 cold overhead); 2nd+ = +44,932 gas each.
+DEFAULT_FIRST_MINIPOOL_DISTRIBUTE_GAS: Final[int] = 51_481
+DEFAULT_ADDITIONAL_MINIPOOL_DISTRIBUTE_GAS: Final[int] = 44_932
+DEFAULT_FIRST_MINIPOOL_COLD_OVERHEAD_GAS: Final[int] = 6_549
+DEFAULT_MINIPOOL_DISTRIBUTE_GAS: Final[int] = DEFAULT_ADDITIONAL_MINIPOOL_DISTRIBUTE_GAS
 MIN_MINIPOOL_GAS_COST: Final[int] = 1
 MAX_MINIPOOL_GAS_COST: Final[int] = 500_000
 
-# Wave 43 Osaka Anvil empirical 0d baseline gas and packed-to-struct transition overheads.
+# Wave 44 Osaka Anvil empirical 0d baseline gas and Wave 43 packed-to-struct transition overheads.
 DEFAULT_INVENTORY_0D_GAS: Final[int] = 147_475
 DEFAULT_EKUBO_0D_GAS: Final[int] = 192_766
-DEFAULT_WSTETH_0D_GAS: Final[int] = 264_346
+DEFAULT_WSTETH_0D_GAS: Final[int] = 264_310
 DEFAULT_INVENTORY_PACKED_TO_STRUCT_OVERHEAD_GAS: Final[int] = 2_700
 DEFAULT_EKUBO_PACKED_TO_STRUCT_OVERHEAD_GAS: Final[int] = 2_599
 DEFAULT_WSTETH_PACKED_TO_STRUCT_OVERHEAD_GAS: Final[int] = 7_775
 
 MAX_PROFILE_BASE_GAS: Final[int] = 10_000_000
 MAX_PROFILE_OVERHEAD_GAS: Final[int] = 1_000_000
+MAX_FIRST_MINIPOOL_GAS_STEP: Final[int] = MAX_MINIPOOL_GAS_COST + MAX_PROFILE_OVERHEAD_GAS
+MAX_TOTAL_MINIPOOL_BATCH_GAS: Final[int] = (
+    MAX_SCHEDULABLE_MINIPOOLS * MAX_MINIPOOL_GAS_COST + MAX_PROFILE_OVERHEAD_GAS
+)
 
 MAX_TOTAL_SWEEP_SIZES: Final[int] = 32
 MAX_BASE_SWEEP_SIZES: Final[int] = MAX_TOTAL_SWEEP_SIZES - 1
@@ -251,6 +267,253 @@ def _max_burnable_reth_wei(collateral_eth_wei: int, exchange_rate_wad: int) -> i
     return (collateral_eth_wei * WAD) // exchange_rate_wad
 
 
+def _require_nested_non_authority(value: object, path: str) -> None:
+    if isinstance(value, Mapping):
+        for flag in _AUTHORITY_FLAG_NAMES:
+            if flag in value and value[flag] is not False:
+                raise ValueError(f"{path}.{flag} must be locked to False")
+        if "shadow_only" in value and value["shadow_only"] is not True:
+            raise ValueError(f"{path}.shadow_only must be locked to True")
+        for key, item in value.items():
+            _require_nested_non_authority(item, f"{path}.{key}")
+    elif isinstance(value, list | tuple):
+        for idx, item in enumerate(value):
+            _require_nested_non_authority(item, f"{path}[{idx}]")
+
+
+def _verify_benchmark_step_record(
+    step: object,
+    *,
+    expected_gas: int,
+    label: str,
+) -> None:
+    if step is None:
+        return
+    if not isinstance(step, Mapping):
+        raise ValueError(f"{label} must be a mapping or None")
+    if "status" in step:
+        status = _require_strict_int(step["status"], f"{label}.status", low=0, high=1)
+        if status != 1:
+            raise ValueError(f"{label}.status must be 1, got {status}")
+    if "gas_used" in step:
+        gas_used = _require_strict_int(step["gas_used"], f"{label}.gas_used", low=1)
+        if gas_used != expected_gas:
+            raise ValueError(f"{label}.gas_used ({gas_used}) != expected ({expected_gas})")
+
+
+def _extract_optional_atomic_0d_gas(
+    raw_bench: Mapping[str, Any],
+    *,
+    section_name: str,
+    default_0d_gas: int,
+) -> int:
+    raw_sec = raw_bench.get(section_name)
+    if raw_sec is None:
+        return default_0d_gas
+    if not isinstance(raw_sec, Mapping):
+        raise ValueError(f"report.minipool_gas_benchmark.{section_name} must be a mapping or None")
+    label = f"report.minipool_gas_benchmark.{section_name}"
+    benchmarked = _require_strict_bool(raw_sec.get("benchmarked"), f"{label}.benchmarked")
+    passed = _require_strict_bool(raw_sec.get("passed"), f"{label}.passed")
+    if not benchmarked:
+        if passed:
+            raise ValueError(f"{label}.passed cannot be True when benchmarked is False")
+        return default_0d_gas
+    if not passed:
+        raise ValueError(f"{label}.passed must be True when benchmarked is True")
+
+    sec_0d_gas = _require_strict_int(
+        raw_sec.get("zero_d_gas"),
+        f"{label}.zero_d_gas",
+        low=1,
+        high=MAX_PROFILE_BASE_GAS,
+    )
+    _verify_benchmark_step_record(
+        raw_sec.get("zero_d"), expected_gas=sec_0d_gas, label=f"{label}.zero_d"
+    )
+    if "one_d_gas" in raw_sec or "empirical_1d_increment_gas" in raw_sec:
+        sec_1d_gas = _require_strict_int(raw_sec.get("one_d_gas"), f"{label}.one_d_gas", low=1)
+        sec_emp_1d = _require_strict_int(
+            raw_sec.get("empirical_1d_increment_gas"),
+            f"{label}.empirical_1d_increment_gas",
+        )
+        if sec_emp_1d != sec_1d_gas - sec_0d_gas:
+            raise ValueError(
+                f"{label}.empirical_1d_increment_gas ({sec_emp_1d}) != "
+                f"one_d_gas - zero_d_gas ({sec_1d_gas - sec_0d_gas})"
+            )
+        if sec_emp_1d < MIN_MINIPOOL_GAS_COST:
+            raise ValueError(
+                f"{label}.empirical_1d_increment_gas must be >= {MIN_MINIPOOL_GAS_COST}, "
+                f"got {sec_emp_1d}"
+            )
+        _verify_benchmark_step_record(
+            raw_sec.get("one_d"), expected_gas=sec_1d_gas, label=f"{label}.one_d"
+        )
+    return sec_0d_gas
+
+
+def _parse_pbs_drill_gas_profile(report: Mapping[str, Any]) -> tuple[int, int, int, int, int]:
+    """Fail-closed verify a sealed ``oasis.reth-dynamic-pbs-drill.v1`` report and extract
+    empirical ``(inventory_0d_gas, ekubo_0d_gas, wsteth_0d_gas, first_minipool_cold_overhead_gas,
+    marginal_per_minipool_gas)``.
+    """
+    if not isinstance(report, Mapping):
+        raise TypeError(f"report must be a mapping, got {type(report).__name__}")
+    _reject_floats(report, "report")
+
+    if report.get("schema") != PBS_DRILL_SCHEMA:
+        raise ValueError(
+            f"report.schema must be {PBS_DRILL_SCHEMA!r}, got {report.get('schema')!r}"
+        )
+    for flag in _AUTHORITY_FLAG_NAMES:
+        if report.get(flag) is not False:
+            raise ValueError(f"report.{flag} must be locked to False")
+    _require_nested_non_authority(report, "report")
+
+    if report.get("raw_signed_tx_redacted") is not True:
+        raise ValueError("report.raw_signed_tx_redacted must be True")
+    if "all_invariants_passed" in report and report["all_invariants_passed"] is not True:
+        raise ValueError("report.all_invariants_passed must be True")
+
+    report_sha = _require_sha256_hex(report.get("report_sha256"), "report.report_sha256")
+    unsigned_body = {key: value for key, value in report.items() if key != "report_sha256"}
+    if sha256_hex(canonical_json(unsigned_body)) != report_sha:
+        raise ValueError("report.report_sha256 mismatch")
+
+    raw_bench = report.get("minipool_gas_benchmark")
+    if not isinstance(raw_bench, Mapping):
+        raise ValueError("report.minipool_gas_benchmark must be a mapping")
+    if raw_bench.get("enabled") is not True:
+        raise ValueError("report.minipool_gas_benchmark.enabled must be True")
+    if raw_bench.get("passed") is not True:
+        raise ValueError("report.minipool_gas_benchmark.passed must be True")
+
+    raw_inv = raw_bench.get("inventory")
+    if not isinstance(raw_inv, Mapping):
+        raise ValueError("report.minipool_gas_benchmark.inventory must be a mapping")
+    if raw_inv.get("benchmarked") is not True:
+        raise ValueError("report.minipool_gas_benchmark.inventory.benchmarked must be True")
+    if raw_inv.get("passed") is not True:
+        raise ValueError("report.minipool_gas_benchmark.inventory.passed must be True")
+
+    inv_label = "report.minipool_gas_benchmark.inventory"
+    inv_0d_gas = _require_strict_int(
+        raw_inv.get("zero_d_gas"),
+        f"{inv_label}.zero_d_gas",
+        low=1,
+        high=MAX_PROFILE_BASE_GAS,
+    )
+    inv_1d_gas = _require_strict_int(raw_inv.get("one_d_gas"), f"{inv_label}.one_d_gas", low=1)
+    emp_1d = _require_strict_int(
+        raw_inv.get("empirical_1d_increment_gas"),
+        f"{inv_label}.empirical_1d_increment_gas",
+    )
+    if emp_1d != inv_1d_gas - inv_0d_gas:
+        raise ValueError(
+            f"{inv_label}.empirical_1d_increment_gas ({emp_1d}) != "
+            f"one_d_gas - zero_d_gas ({inv_1d_gas - inv_0d_gas})"
+        )
+    if emp_1d < MIN_MINIPOOL_GAS_COST:
+        raise ValueError(
+            f"{inv_label}.empirical_1d_increment_gas must be >= {MIN_MINIPOOL_GAS_COST}, "
+            f"got {emp_1d}"
+        )
+    _verify_benchmark_step_record(
+        raw_inv.get("zero_d"), expected_gas=inv_0d_gas, label=f"{inv_label}.zero_d"
+    )
+    _verify_benchmark_step_record(
+        raw_inv.get("one_d"), expected_gas=inv_1d_gas, label=f"{inv_label}.one_d"
+    )
+
+    raw_two_d_gas = raw_inv.get("two_d_gas")
+    if raw_two_d_gas is None:
+        if raw_inv.get("empirical_2d_increment_gas") is not None:
+            raise ValueError(
+                f"{inv_label}.empirical_2d_increment_gas must be None when two_d_gas is None"
+            )
+        if raw_inv.get("marginal_2nd_minipool_gas") is not None:
+            raise ValueError(
+                f"{inv_label}.marginal_2nd_minipool_gas must be None when two_d_gas is None"
+            )
+        if raw_inv.get("per_minipool_avg_2d_gas") is not None:
+            raise ValueError(
+                f"{inv_label}.per_minipool_avg_2d_gas must be None when two_d_gas is None"
+            )
+        if raw_inv.get("two_d") is not None:
+            raise ValueError(f"{inv_label}.two_d must be None when two_d_gas is None")
+        if emp_1d > MAX_MINIPOOL_GAS_COST:
+            raise ValueError(
+                f"{inv_label}.empirical_1d_increment_gas ({emp_1d}) exceeds "
+                f"MAX_MINIPOOL_GAS_COST ({MAX_MINIPOOL_GAS_COST})"
+            )
+        cold_overhead = 0
+        marginal_gas = emp_1d
+    else:
+        inv_2d_gas = _require_strict_int(raw_two_d_gas, f"{inv_label}.two_d_gas", low=1)
+        emp_2d = _require_strict_int(
+            raw_inv.get("empirical_2d_increment_gas"),
+            f"{inv_label}.empirical_2d_increment_gas",
+        )
+        marginal_2nd = _require_strict_int(
+            raw_inv.get("marginal_2nd_minipool_gas"),
+            f"{inv_label}.marginal_2nd_minipool_gas",
+        )
+        if emp_2d != inv_2d_gas - inv_0d_gas:
+            raise ValueError(
+                f"{inv_label}.empirical_2d_increment_gas ({emp_2d}) != "
+                f"two_d_gas - zero_d_gas ({inv_2d_gas - inv_0d_gas})"
+            )
+        if marginal_2nd != inv_2d_gas - inv_1d_gas:
+            raise ValueError(
+                f"{inv_label}.marginal_2nd_minipool_gas ({marginal_2nd}) != "
+                f"two_d_gas - one_d_gas ({inv_2d_gas - inv_1d_gas})"
+            )
+        if emp_2d < MIN_MINIPOOL_GAS_COST:
+            raise ValueError(
+                f"{inv_label}.empirical_2d_increment_gas must be >= {MIN_MINIPOOL_GAS_COST}, "
+                f"got {emp_2d}"
+            )
+        if not MIN_MINIPOOL_GAS_COST <= marginal_2nd <= MAX_MINIPOOL_GAS_COST:
+            raise ValueError(
+                f"{inv_label}.marginal_2nd_minipool_gas must be in "
+                f"{MIN_MINIPOOL_GAS_COST}..{MAX_MINIPOOL_GAS_COST}, got {marginal_2nd}"
+            )
+        if "per_minipool_avg_2d_gas" in raw_inv and raw_inv["per_minipool_avg_2d_gas"] is not None:
+            avg_2d = _require_strict_int(
+                raw_inv["per_minipool_avg_2d_gas"],
+                f"{inv_label}.per_minipool_avg_2d_gas",
+                low=1,
+            )
+            if avg_2d != emp_2d // 2:
+                raise ValueError(
+                    f"{inv_label}.per_minipool_avg_2d_gas ({avg_2d}) != "
+                    f"empirical_2d_increment_gas // 2 ({emp_2d // 2})"
+                )
+        _verify_benchmark_step_record(
+            raw_inv.get("two_d"), expected_gas=inv_2d_gas, label=f"{inv_label}.two_d"
+        )
+        cold_overhead = max(0, emp_1d - marginal_2nd)
+        if cold_overhead > MAX_PROFILE_OVERHEAD_GAS:
+            raise ValueError(
+                f"derived first_minipool_cold_overhead_gas ({cold_overhead}) exceeds "
+                f"MAX_PROFILE_OVERHEAD_GAS ({MAX_PROFILE_OVERHEAD_GAS})"
+            )
+        marginal_gas = marginal_2nd
+
+    ekubo_0d_gas = _extract_optional_atomic_0d_gas(
+        raw_bench,
+        section_name="atomic_ekubo",
+        default_0d_gas=DEFAULT_EKUBO_0D_GAS,
+    )
+    wsteth_0d_gas = _extract_optional_atomic_0d_gas(
+        raw_bench,
+        section_name="atomic_wsteth_two_hop",
+        default_0d_gas=DEFAULT_WSTETH_0D_GAS,
+    )
+    return (inv_0d_gas, ekubo_0d_gas, wsteth_0d_gas, cold_overhead, marginal_gas)
+
+
 # ---------------------------------------------------------------------------
 # Strict Pure-Integer Domain Models
 # ---------------------------------------------------------------------------
@@ -298,7 +561,7 @@ class DistributableMinipool:
 
 @dataclass(frozen=True, slots=True)
 class BatchGasProfile:
-    """Pure-integer empirical 0d gas baseline and packed-to-struct transition overheads."""
+    """Pure-integer 0d baseline, dual-tier minipool cold overhead, and struct overheads."""
 
     inventory_0d_gas: int = DEFAULT_INVENTORY_0D_GAS
     ekubo_0d_gas: int = DEFAULT_EKUBO_0D_GAS
@@ -306,6 +569,7 @@ class BatchGasProfile:
     inventory_packed_to_struct_overhead_gas: int = DEFAULT_INVENTORY_PACKED_TO_STRUCT_OVERHEAD_GAS
     ekubo_packed_to_struct_overhead_gas: int = DEFAULT_EKUBO_PACKED_TO_STRUCT_OVERHEAD_GAS
     wsteth_packed_to_struct_overhead_gas: int = DEFAULT_WSTETH_PACKED_TO_STRUCT_OVERHEAD_GAS
+    first_minipool_cold_overhead_gas: int = DEFAULT_FIRST_MINIPOOL_COLD_OVERHEAD_GAS
 
     def __post_init__(self) -> None:
         _require_strict_int(
@@ -330,6 +594,59 @@ class BatchGasProfile:
             "wsteth_packed_to_struct_overhead_gas",
             low=0,
             high=MAX_PROFILE_OVERHEAD_GAS,
+        )
+        _require_strict_int(
+            self.first_minipool_cold_overhead_gas,
+            "first_minipool_cold_overhead_gas",
+            low=0,
+            high=MAX_PROFILE_OVERHEAD_GAS,
+        )
+
+    def first_minipool_overhead_for_k(self, k: int) -> int:
+        """Return one-time first-minipool cold gas overhead (``0`` for ``k == 0``)."""
+        k_val = _require_strict_int(k, "k", low=0, high=MAX_SCHEDULABLE_MINIPOOLS)
+        return 0 if k_val == 0 else self.first_minipool_cold_overhead_gas
+
+    def minipool_batch_gas(self, k: int, per_minipool_gas_costs: Sequence[int]) -> int:
+        """Return exact dual-tier minipool batch gas for ``k`` minipools.
+
+        Returns ``0`` when ``k == 0``, otherwise
+        ``sum(per_minipool_gas_costs) + self.first_minipool_cold_overhead_gas``.
+        """
+        k_val = _require_strict_int(k, "k", low=0, high=MAX_SCHEDULABLE_MINIPOOLS)
+        if isinstance(per_minipool_gas_costs, str | bytes | bytearray | Mapping) or not isinstance(
+            per_minipool_gas_costs, Sequence
+        ):
+            raise TypeError("per_minipool_gas_costs must be a sequence of ints")
+        if len(per_minipool_gas_costs) != k_val:
+            raise ValueError(
+                f"per_minipool_gas_costs length ({len(per_minipool_gas_costs)}) must equal k "
+                f"({k_val})"
+            )
+        total_marginal = 0
+        for idx, cost in enumerate(per_minipool_gas_costs):
+            total_marginal += _require_strict_int(
+                cost,
+                f"per_minipool_gas_costs[{idx}]",
+                low=MIN_MINIPOOL_GAS_COST,
+                high=MAX_MINIPOOL_GAS_COST,
+            )
+        if k_val == 0:
+            return 0
+        return total_marginal + self.first_minipool_cold_overhead_gas
+
+    @classmethod
+    def from_pbs_drill_report(cls, report: Mapping[str, Any]) -> BatchGasProfile:
+        """Fail-closed construct a :class:`BatchGasProfile` from a sealed
+        ``oasis.reth-dynamic-pbs-drill.v1`` report containing a passing
+        ``minipool_gas_benchmark``.
+        """
+        inv_0d, ekubo_0d, wsteth_0d, cold_overhead, _marginal = _parse_pbs_drill_gas_profile(report)
+        return cls(
+            inventory_0d_gas=inv_0d,
+            ekubo_0d_gas=ekubo_0d,
+            wsteth_0d_gas=wsteth_0d,
+            first_minipool_cold_overhead_gas=cold_overhead,
         )
 
     def packed_to_struct_overhead_for_route(self, route_family: str, k: int) -> int:
@@ -357,16 +674,20 @@ class BatchGasProfile:
 
     def total_estimated_gas(self, route_family: str, k: int, extra_minipool_gas: int) -> int:
         """Return total estimated gas = 0d baseline + extra minipool gas + struct overhead."""
+        k_val = _require_strict_int(k, "k", low=0, high=MAX_SCHEDULABLE_MINIPOOLS)
+        max_extra_for_k = (
+            0 if k_val == 0 else k_val * MAX_MINIPOOL_GAS_COST + MAX_PROFILE_OVERHEAD_GAS
+        )
         extra_gas = _require_strict_int(
             extra_minipool_gas,
             "extra_minipool_gas",
             low=0,
-            high=MAX_SCHEDULABLE_MINIPOOLS * MAX_MINIPOOL_GAS_COST,
+            high=max_extra_for_k,
         )
         return (
             self.base_0d_gas_for_route(route_family)
             + extra_gas
-            + self.packed_to_struct_overhead_for_route(route_family, k)
+            + self.packed_to_struct_overhead_for_route(route_family, k_val)
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -379,10 +700,33 @@ class BatchGasProfile:
             ),
             "ekubo_packed_to_struct_overhead_gas": self.ekubo_packed_to_struct_overhead_gas,
             "wsteth_packed_to_struct_overhead_gas": self.wsteth_packed_to_struct_overhead_gas,
+            "first_minipool_cold_overhead_gas": self.first_minipool_cold_overhead_gas,
         }
 
 
 DEFAULT_BATCH_GAS_PROFILE: Final[BatchGasProfile] = BatchGasProfile()
+
+
+def gas_profile_from_pbs_drill_report(
+    report: Mapping[str, Any],
+) -> tuple[BatchGasProfile, int]:
+    """Fail-closed verify a sealed ``oasis.reth-dynamic-pbs-drill.v1`` report and return
+    ``(profile, marginal_per_minipool_gas)``.
+
+    When ``minipool_gas_benchmark.inventory.two_d_gas`` is present, ``marginal_per_minipool_gas``
+    is ``marginal_2nd_minipool_gas`` and ``profile.first_minipool_cold_overhead_gas`` is
+    ``max(0, empirical_1d_increment_gas - marginal_2nd_minipool_gas)``. When only 1d was
+    benchmarked, ``marginal_per_minipool_gas`` is ``empirical_1d_increment_gas`` with
+    ``first_minipool_cold_overhead_gas = 0``.
+    """
+    inv_0d, ekubo_0d, wsteth_0d, cold_overhead, marginal_gas = _parse_pbs_drill_gas_profile(report)
+    profile = BatchGasProfile(
+        inventory_0d_gas=inv_0d,
+        ekubo_0d_gas=ekubo_0d,
+        wsteth_0d_gas=wsteth_0d,
+        first_minipool_cold_overhead_gas=cold_overhead,
+    )
+    return (profile, marginal_gas)
 
 
 def select_call_style_for_route_and_k(route_family: str, k: int) -> CallStyle:
@@ -458,16 +802,24 @@ class BatchEvaluationPoint:
         max_burn = _require_strict_int(
             self.max_burnable_reth_wei, "max_burnable_reth_wei", low=0, high=UINT256_MAX
         )
+        max_extra_for_k = (
+            0 if k_val == 0 else k_val * MAX_MINIPOOL_GAS_COST + MAX_PROFILE_OVERHEAD_GAS
+        )
         extra_gas = _require_strict_int(
             self.extra_minipool_gas,
             "extra_minipool_gas",
             low=0,
-            high=MAX_SCHEDULABLE_MINIPOOLS * MAX_MINIPOOL_GAS_COST,
+            high=MAX_TOTAL_MINIPOOL_BATCH_GAS,
         )
         if k_val == 0 and extra_gas != 0:
             raise ValueError(f"extra_minipool_gas must be 0 when k == 0, got {extra_gas}")
         if k_val > 0 and extra_gas < k_val * MIN_MINIPOOL_GAS_COST:
             raise ValueError(f"extra_minipool_gas ({extra_gas}) is below minimum for k={k_val}")
+        if k_val > 0 and extra_gas > max_extra_for_k:
+            raise ValueError(
+                f"extra_minipool_gas ({extra_gas}) exceeds maximum ({max_extra_for_k}) for "
+                f"k={k_val}"
+            )
 
         has_opt = _require_strict_bool(self.has_optimal, "has_optimal")
         cap_exh = _require_strict_bool(self.capacity_exhausted, "capacity_exhausted")
@@ -1030,17 +1382,25 @@ def make_rust_size_sweep_batch_evaluator(
             low=0,
             high=UINT256_MAX,
         )
+        k_val = _require_strict_int(k, "k", low=0, high=MAX_SCHEDULABLE_MINIPOOLS)
+        max_extra_for_k = (
+            0 if k_val == 0 else k_val * MAX_MINIPOOL_GAS_COST + MAX_PROFILE_OVERHEAD_GAS
+        )
         extra_gas = _require_strict_int(
             extra_minipool_gas,
             "extra_minipool_gas",
             low=0,
-            high=MAX_SCHEDULABLE_MINIPOOLS * MAX_MINIPOOL_GAS_COST,
+            high=MAX_TOTAL_MINIPOOL_BATCH_GAS,
         )
-        k_val = _require_strict_int(k, "k", low=0, high=MAX_SCHEDULABLE_MINIPOOLS)
         if k_val == 0 and extra_gas != 0:
             raise ValueError(f"extra_minipool_gas must be 0 when k == 0, got {extra_gas}")
         if k_val > 0 and extra_gas < k_val * MIN_MINIPOOL_GAS_COST:
             raise ValueError(f"extra_minipool_gas ({extra_gas}) below minimum for k={k_val}")
+        if k_val > 0 and extra_gas > max_extra_for_k:
+            raise ValueError(
+                f"extra_minipool_gas ({extra_gas}) exceeds maximum ({max_extra_for_k}) for "
+                f"k={k_val}"
+            )
 
         max_burn = _max_burnable_reth_wei(collat, exchange_rate_wad)
         q_cap = min(max_burn, max_base_size)
@@ -1321,14 +1681,17 @@ def schedule_minipool_burn_batch(
     size_sweep_evaluator: BatchSizeSweepEvaluator,
     max_minipools: int = MAX_SCHEDULABLE_MINIPOOLS,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    gas_profile: BatchGasProfile = DEFAULT_BATCH_GAS_PROFILE,
 ) -> MinipoolBatchScheduleResult:
     """Greedily rank minipools and solve the joint ``(k*, q*)`` burn-batch optimum for ``k = 0..8``.
 
     Evaluates every prefix ``k = 0, 1, ..., min(max_minipools, len(ranked))`` against
-    ``size_sweep_evaluator(cumulative_collateral_eth_wei, extra_minipool_gas, k)`` and selects the
-    unique global optimum maximizing ``expected_net_profit_wei`` (meeting ``min_net_profit_wei``
-    and strictly positive), tie-breaking on lowest ``k*`` then lowest
-    ``optimal_burn_size_reth_wei``.
+    ``size_sweep_evaluator(cumulative_collateral_eth_wei, extra_minipool_gas, k)`` using
+    ``gas_profile``'s dual-tier minipool gas curve (``0`` at ``k = 0``,
+    ``ranked[0].gas_cost + gas_profile.first_minipool_cold_overhead_gas`` at ``k = 1``, and
+    ``+ranked[k - 1].gas_cost`` for each ``k >= 2``) and selects the unique global optimum
+    maximizing ``expected_net_profit_wei`` (meeting ``min_net_profit_wei`` and strictly positive),
+    tie-breaking on lowest ``k*`` then lowest ``optimal_burn_size_reth_wei``.
     """
     blk_num = _require_strict_int(block_number, "block_number", low=0, high=UINT64_MAX)
     existing_collat = _require_strict_int(
@@ -1347,6 +1710,8 @@ def schedule_minipool_burn_batch(
     )
     if not callable(size_sweep_evaluator):
         raise TypeError("size_sweep_evaluator must be callable")
+    if not isinstance(gas_profile, BatchGasProfile):
+        raise TypeError(f"gas_profile must be a BatchGasProfile, got {type(gas_profile).__name__}")
 
     ranked = rank_distributable_minipools(candidates)
     candidates_submitted = len(candidates)
@@ -1365,7 +1730,10 @@ def schedule_minipool_burn_batch(
             cumulative_collat += mp.protocol_share_eth_wei
             if cumulative_collat > UINT256_MAX:
                 raise ValueError("cumulative_collateral_eth_wei exceeds uint256")
-            extra_gas += mp.gas_cost
+            if k == 1:
+                extra_gas = mp.gas_cost + gas_profile.first_minipool_cold_overhead_gas
+            else:
+                extra_gas += mp.gas_cost
             prefix_addrs.append(mp.address)
 
         max_burn = _max_burnable_reth_wei(cumulative_collat, rate_wad)
@@ -1624,9 +1992,7 @@ def verify_minipool_batch_schedule(payload: Mapping[str, Any]) -> bool:
         if (
             not _is_strict_int_in_range(collat, low=0, high=UINT256_MAX)
             or not _is_strict_int_in_range(max_burn, low=0, high=UINT256_MAX)
-            or not _is_strict_int_in_range(
-                extra_gas, low=0, high=MAX_SCHEDULABLE_MINIPOOLS * MAX_MINIPOOL_GAS_COST
-            )
+            or not _is_strict_int_in_range(extra_gas, low=0, high=MAX_TOTAL_MINIPOOL_BATCH_GAS)
         ):
             return False
 
@@ -1639,7 +2005,8 @@ def verify_minipool_batch_schedule(payload: Mapping[str, Any]) -> bool:
             if collat <= prev_collat:
                 return False
             gas_step = extra_gas - prev_extra_gas
-            if not MIN_MINIPOOL_GAS_COST <= gas_step <= MAX_MINIPOOL_GAS_COST:
+            max_gas_step = MAX_FIRST_MINIPOOL_GAS_STEP if idx == 1 else MAX_MINIPOOL_GAS_COST
+            if not MIN_MINIPOOL_GAS_COST <= gas_step <= max_gas_step:
                 return False
 
         if max_burn != _max_burnable_reth_wei(collat, exchange_rate_wad):
@@ -1766,20 +2133,28 @@ def verify_minipool_batch_schedule(payload: Mapping[str, Any]) -> bool:
 
 __all__ = [
     "CALL_STYLES",
+    "DEFAULT_ADDITIONAL_MINIPOOL_DISTRIBUTE_GAS",
     "DEFAULT_BATCH_GAS_PROFILE",
     "DEFAULT_EKUBO_0D_GAS",
     "DEFAULT_EKUBO_PACKED_TO_STRUCT_OVERHEAD_GAS",
+    "DEFAULT_FIRST_MINIPOOL_COLD_OVERHEAD_GAS",
+    "DEFAULT_FIRST_MINIPOOL_DISTRIBUTE_GAS",
     "DEFAULT_INVENTORY_0D_GAS",
     "DEFAULT_INVENTORY_PACKED_TO_STRUCT_OVERHEAD_GAS",
     "DEFAULT_MINIPOOL_DISTRIBUTE_GAS",
     "DEFAULT_WSTETH_0D_GAS",
     "DEFAULT_WSTETH_PACKED_TO_STRUCT_OVERHEAD_GAS",
     "MAX_BASE_SWEEP_SIZES",
+    "MAX_FIRST_MINIPOOL_GAS_STEP",
     "MAX_MINIPOOL_GAS_COST",
+    "MAX_PROFILE_BASE_GAS",
+    "MAX_PROFILE_OVERHEAD_GAS",
     "MAX_SCHEDULABLE_MINIPOOLS",
+    "MAX_TOTAL_MINIPOOL_BATCH_GAS",
     "MAX_TOTAL_SWEEP_SIZES",
     "MINIPOOL_BATCH_SCHEDULE_SCHEMA",
     "MIN_MINIPOOL_GAS_COST",
+    "PBS_DRILL_SCHEMA",
     "RUST_SIZE_SWEEP_SCHEMA",
     "ZERO_ADDRESS",
     "BatchEvaluationPoint",
@@ -1789,6 +2164,7 @@ __all__ = [
     "DistributableMinipool",
     "MinipoolBatchScheduleResult",
     "RustSizeSweepBridge",
+    "gas_profile_from_pbs_drill_report",
     "make_rust_size_sweep_batch_evaluator",
     "rank_distributable_minipools",
     "schedule_minipool_burn_batch",
