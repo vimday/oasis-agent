@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity 0.8.26;
 
+import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { Test, console2 } from "forge-std/Test.sol";
 import { Vm } from "forge-std/Vm.sol";
 
@@ -408,6 +409,69 @@ contract ShortBalanceRethMock {
     }
 }
 
+/// @notice Distinct-bytecode legacy Rocket Pool minipool mock (differs from `MockRocketMinipool`).
+contract MockLegacyRocketMinipool is IRocketMinipool {
+    uint256 public constant LEGACY_MARKER = 1;
+    address payable public immutable RETH_TOKEN;
+    uint256 public rewardBalance;
+
+    constructor(address payable rethToken_) {
+        RETH_TOKEN = rethToken_;
+    }
+
+    receive() external payable { }
+
+    function setRewardBalance(uint256 amount) external payable {
+        rewardBalance = amount;
+    }
+
+    function distributeBalance(bool) external {
+        uint256 amount = rewardBalance;
+        if (amount > address(this).balance) {
+            amount = address(this).balance;
+        }
+        rewardBalance = 0;
+        if (amount > 0) {
+            (bool ok,) = RETH_TOKEN.call{ value: amount }("");
+            require(ok, "LEGACY_DISTRIBUTE_SEND");
+        }
+    }
+}
+
+/// @notice Malicious minipool mock that attempts reentrancy into raw-bytes `fallback()` modes.
+contract ReentrantFallbackMinipoolMock is IRocketMinipool {
+    address public immutable TARGET;
+    uint8 public immutable MODE;
+    address public immutable PARTNER;
+
+    constructor(address target_, uint8 mode_, address partner_) {
+        TARGET = target_;
+        MODE = mode_;
+        PARTNER = partner_;
+    }
+
+    function distributeBalance(bool) external {
+        uint80 burnAmt = uint80(1 ether);
+        uint80 minOut = 0;
+        uint64 bribe = 0;
+        uint32 dl = uint32(block.timestamp + 60);
+        bytes memory data;
+        if (MODE == 0) {
+            data = abi.encodePacked(uint8(0), burnAmt, minOut, bribe, dl);
+        } else if (MODE == 1) {
+            data = abi.encodePacked(uint8(1), burnAmt, minOut, bribe, dl, address(this));
+        } else {
+            data = abi.encodePacked(uint8(2), burnAmt, minOut, bribe, dl, address(this), PARTNER);
+        }
+        (bool ok, bytes memory ret) = TARGET.call(data);
+        if (!ok) {
+            assembly {
+                revert(add(ret, 0x20), mload(ret))
+            }
+        }
+    }
+}
+
 contract OasisInventoryBurnExecutorTest is Test {
     uint256 private constant _INITIAL_RATE_WAD = 1.12 ether;
     uint256 private constant _SWAP_DISCOUNT_PRICE_WAD = 1.1 ether;
@@ -514,6 +578,15 @@ contract OasisInventoryBurnExecutorTest is Test {
         assertEq(executor.REVENUE_SINK(), revenueSink);
         assertFalse(executor.paused());
         assertTrue(executor.enforceMinipoolAllowlist());
+        assertFalse(executor.allowCanonicalMinipoolCodehash());
+        assertEq(
+            executor.ROCKET_MINIPOOL_V3_CODEHASH(),
+            bytes32(0x26d864293ab640d5742c797a7a66b01cfea8120ebc91dcb773099e5c7dfbb543)
+        );
+        assertEq(
+            executor.ROCKET_MINIPOOL_LEGACY_CODEHASH(),
+            bytes32(0x1d30a769f76826622a936e725cb5d8eb20fa652d4253065a04e652b80656bea1)
+        );
         assertEq(executor.lastNonce(), 0);
         assertEq(executor.maxBribeWei(), 0.05 ether);
         assertEq(executor.minDustSentinelWei(), 1);
@@ -862,7 +935,7 @@ contract OasisInventoryBurnExecutorTest is Test {
         vm.prank(owner);
         executor.setMaxBribeWei(badBribe);
 
-        uint256 maxSentinel = (uint256(1) << 30) - 1;
+        uint256 maxSentinel = (uint256(1) << 29) - 1;
         uint256 badSentinel = maxSentinel + 1;
         vm.expectRevert(
             abi.encodeWithSelector(
@@ -2303,5 +2376,1429 @@ contract OasisInventoryBurnExecutorTest is Test {
                 vm.toString(exactRes.callGas - s0Res.callGas)
             )
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 46: Canonical EXTCODEHASH zero-SLOAD minipool verification & raw fallback()
+    // -------------------------------------------------------------------------
+
+    uint256 private constant _HOT_CONFIG_SLOT = 2;
+    uint256 private constant _APPROVED_MINIPOOLS_SLOT = 5;
+
+    function _encodeRawFallback0d(
+        uint80 rethBurnAmount,
+        uint80 minEthOut,
+        uint64 bribeWei,
+        uint32 deadline
+    ) private pure returns (bytes memory data) {
+        data = abi.encodePacked(uint8(0), rethBurnAmount, minEthOut, bribeWei, deadline);
+        assertEq(data.length, 33, "0d raw fallback calldata must be 33 bytes");
+    }
+
+    function _encodeRawFallback1d(
+        uint80 rethBurnAmount,
+        uint80 minEthOut,
+        uint64 bribeWei,
+        uint32 deadline,
+        address minipool0
+    ) private pure returns (bytes memory data) {
+        data = abi.encodePacked(uint8(1), rethBurnAmount, minEthOut, bribeWei, deadline, minipool0);
+        assertEq(data.length, 53, "1d raw fallback calldata must be 53 bytes");
+    }
+
+    function _encodeRawFallback2d(
+        uint80 rethBurnAmount,
+        uint80 minEthOut,
+        uint64 bribeWei,
+        uint32 deadline,
+        address minipool0,
+        address minipool1
+    ) private pure returns (bytes memory data) {
+        data = abi.encodePacked(
+            uint8(2), rethBurnAmount, minEthOut, bribeWei, deadline, minipool0, minipool1
+        );
+        assertEq(data.length, 73, "2d raw fallback calldata must be 73 bytes");
+    }
+
+    function _defaultRawFallback0d(uint256 burnAmount, uint256 bribeWei)
+        private
+        view
+        returns (bytes memory)
+    {
+        uint256 expectedEth = reth.getEthValue(burnAmount);
+        return _encodeRawFallback0d(
+            uint80(burnAmount),
+            uint80(expectedEth),
+            uint64(bribeWei),
+            uint32(vm.getBlockTimestamp() + 60)
+        );
+    }
+
+    function _defaultRawFallback1d(uint256 burnAmount, uint256 bribeWei, address mp0)
+        private
+        view
+        returns (bytes memory)
+    {
+        uint256 expectedEth = reth.getEthValue(burnAmount);
+        return _encodeRawFallback1d(
+            uint80(burnAmount),
+            uint80(expectedEth),
+            uint64(bribeWei),
+            uint32(vm.getBlockTimestamp() + 60),
+            mp0
+        );
+    }
+
+    function _defaultRawFallback2d(uint256 burnAmount, uint256 bribeWei, address mp0, address mp1_)
+        private
+        view
+        returns (bytes memory)
+    {
+        uint256 expectedEth = reth.getEthValue(burnAmount);
+        return _encodeRawFallback2d(
+            uint80(burnAmount),
+            uint80(expectedEth),
+            uint64(bribeWei),
+            uint32(vm.getBlockTimestamp() + 60),
+            mp0,
+            mp1_
+        );
+    }
+
+    function _calldataGas(bytes memory data) private pure returns (uint256 gasCost) {
+        uint256 len = data.length;
+        for (uint256 i = 0; i < len; ++i) {
+            gasCost += data[i] == 0 ? 4 : 16;
+        }
+    }
+
+    function _replaceBytes32InBytecode(bytes memory code, bytes32 needle, bytes32 replacement)
+        private
+        pure
+        returns (bytes memory patched, uint256 replacedCount)
+    {
+        patched = new bytes(code.length);
+        for (uint256 i = 0; i < code.length; ++i) {
+            patched[i] = code[i];
+        }
+        if (code.length < 32) return (patched, 0);
+        uint256 limit = code.length - 32;
+        for (uint256 i = 0; i <= limit; ++i) {
+            bytes32 chunk;
+            assembly {
+                chunk := mload(add(add(patched, 0x20), i))
+            }
+            if (chunk == needle) {
+                assembly {
+                    mstore(add(add(patched, 0x20), i), replacement)
+                }
+                ++replacedCount;
+                i += 31;
+            }
+        }
+    }
+
+    function _execFallback(address target, address caller, bytes memory data)
+        private
+        returns (bool ok, bytes memory ret)
+    {
+        vm.prank(caller);
+        (ok, ret) = target.call(data);
+    }
+
+    function _assertFallbackRevert(
+        address target,
+        address caller,
+        bytes memory data,
+        bytes memory expectedErr
+    ) private {
+        (bool ok, bytes memory ret) = _execFallback(target, caller, data);
+        assertFalse(ok, "fallback call must revert");
+        assertEq(ret, expectedErr, "unexpected fallback revert reason");
+    }
+
+    function _deployCanonicalCodehashPatchedExecutor(bytes32 v3Hash, bytes32 legacyHash)
+        private
+        returns (OasisInventoryBurnExecutor patchedExec)
+    {
+        patchedExec = new OasisInventoryBurnExecutor(
+            address(reth), owner, guardian, treasury, revenueSink
+        );
+        vm.prank(owner);
+        patchedExec.setOperator(operator, true);
+        reth.mint(address(patchedExec), 20 ether + 1);
+        vm.deal(address(patchedExec), 10 ether);
+
+        bytes memory runtime = address(patchedExec).code;
+        (bytes memory step1, uint256 v3Hits) =
+            _replaceBytes32InBytecode(runtime, patchedExec.ROCKET_MINIPOOL_V3_CODEHASH(), v3Hash);
+        (bytes memory step2, uint256 legacyHits) = _replaceBytes32InBytecode(
+            step1, patchedExec.ROCKET_MINIPOOL_LEGACY_CODEHASH(), legacyHash
+        );
+        assertGe(v3Hits, 1, "ROCKET_MINIPOOL_V3_CODEHASH must be present in runtime bytecode");
+        assertGe(
+            legacyHits, 1, "ROCKET_MINIPOOL_LEGACY_CODEHASH must be present in runtime bytecode"
+        );
+        vm.etch(address(patchedExec), step2);
+    }
+
+    function _containsSlot(bytes32[] memory slots, bytes32 target) private pure returns (bool) {
+        for (uint256 i = 0; i < slots.length; ++i) {
+            if (slots[i] == target) return true;
+        }
+        return false;
+    }
+
+    function test_setAllowCanonicalMinipoolCodehash_ownerOnlyEventNoStateChangeAndNoCrosstalk()
+        public
+    {
+        assertFalse(executor.allowCanonicalMinipoolCodehash());
+
+        // Non-owner callers (attacker, operator, guardian) revert OwnableUnauthorizedAccount.
+        address[3] memory nonOwners = [attacker, operator, guardian];
+        for (uint256 i = 0; i < nonOwners.length; ++i) {
+            vm.expectRevert(
+                abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, nonOwners[i])
+            );
+            vm.prank(nonOwners[i]);
+            executor.setAllowCanonicalMinipoolCodehash(true);
+        }
+
+        // Setting false when already false reverts NoStateChange().
+        vm.expectRevert(OasisInventoryBurnExecutor.NoStateChange.selector);
+        vm.prank(owner);
+        executor.setAllowCanonicalMinipoolCodehash(false);
+
+        // Enabling emits CanonicalMinipoolCodehashAllowedSet(true, owner).
+        vm.expectEmit(true, false, false, true, address(executor));
+        emit OasisInventoryBurnExecutor.CanonicalMinipoolCodehashAllowedSet(true, owner);
+        vm.prank(owner);
+        executor.setAllowCanonicalMinipoolCodehash(true);
+        assertTrue(executor.allowCanonicalMinipoolCodehash());
+
+        // Setting true when already true reverts NoStateChange().
+        vm.expectRevert(OasisInventoryBurnExecutor.NoStateChange.selector);
+        vm.prank(owner);
+        executor.setAllowCanonicalMinipoolCodehash(true);
+
+        // Pack ALL `_hotConfig` fields to max bit boundaries simultaneously -> zero crosstalk.
+        uint256 maxSentinel = (uint256(1) << 29) - 1;
+        assertEq(maxSentinel, 536_870_911);
+        vm.startPrank(owner);
+        executor.setMaxBribeWei(type(uint64).max);
+        executor.setMinDustSentinelWei(maxSentinel);
+        executor.setPaused(true);
+        vm.stopPrank();
+
+        assertTrue(executor.paused());
+        assertTrue(executor.enforceMinipoolAllowlist());
+        assertTrue(executor.allowCanonicalMinipoolCodehash());
+        assertEq(executor.maxBribeWei(), type(uint64).max);
+        assertEq(executor.minDustSentinelWei(), maxSentinel);
+
+        // Disabling canonical bit preserves maxBribeWei, maxSentinel, paused, allowlist, operator.
+        vm.expectEmit(true, false, false, true, address(executor));
+        emit OasisInventoryBurnExecutor.CanonicalMinipoolCodehashAllowedSet(false, owner);
+        vm.prank(owner);
+        executor.setAllowCanonicalMinipoolCodehash(false);
+
+        assertFalse(executor.allowCanonicalMinipoolCodehash());
+        assertTrue(executor.paused());
+        assertTrue(executor.enforceMinipoolAllowlist());
+        assertEq(executor.maxBribeWei(), type(uint64).max);
+        assertEq(executor.minDustSentinelWei(), maxSentinel);
+
+        // Toggling sentinel back to 0 and bribe back to 0 does not touch canonical bit.
+        vm.startPrank(owner);
+        executor.setAllowCanonicalMinipoolCodehash(true);
+        executor.setMinDustSentinelWei(0);
+        executor.setMaxBribeWei(0);
+        executor.setEnforceMinipoolAllowlist(false);
+        executor.setPaused(false);
+        vm.stopPrank();
+
+        assertTrue(executor.allowCanonicalMinipoolCodehash());
+        assertFalse(executor.paused());
+        assertFalse(executor.enforceMinipoolAllowlist());
+        assertEq(executor.maxBribeWei(), 0);
+        assertEq(executor.minDustSentinelWei(), 0);
+    }
+
+    function test_canonicalMinipoolCodehash_vmEtchV3AndLegacyBypassSloadAndRejectTampered() public {
+        // Unmodified production executor rejects non-canonical unapproved contracts even when enabled.
+        MockRocketMinipool unapprovedMock = new MockRocketMinipool(payable(address(reth)));
+        vm.prank(owner);
+        executor.setAllowCanonicalMinipoolCodehash(true);
+        _assertFallbackRevert(
+            address(executor),
+            operator,
+            _defaultRawFallback1d(1 ether, _BRIBE_WEI, address(unapprovedMock)),
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.UnapprovedMinipool.selector, address(unapprovedMock)
+            )
+        );
+        vm.prank(owner);
+        executor.setAllowCanonicalMinipoolCodehash(false);
+
+        // Build distinct V3 and Legacy minipool bytecodes + 1-byte tampered bytecode.
+        bytes memory v3Code = address(mp1).code;
+        MockLegacyRocketMinipool legacyProto = new MockLegacyRocketMinipool(payable(address(reth)));
+        bytes memory legacyCode = address(legacyProto).code;
+        bytes memory tamperedCode = bytes.concat(v3Code, hex"00");
+        assertTrue(keccak256(v3Code) != keccak256(legacyCode), "V3 and legacy hashes must differ");
+        assertTrue(
+            keccak256(tamperedCode) != keccak256(v3Code), "tampered hash must differ from V3"
+        );
+
+        address mpV3 = makeAddr("canonicalV3Mp");
+        address mpLegacy = makeAddr("canonicalLegacyMp");
+        address mpTampered = makeAddr("tamperedMp");
+        vm.etch(mpV3, v3Code);
+        vm.etch(mpLegacy, legacyCode);
+        vm.etch(mpTampered, tamperedCode);
+        vm.deal(mpV3, 5 ether);
+        vm.deal(mpLegacy, 5 ether);
+        vm.deal(mpTampered, 5 ether);
+        MockRocketMinipool(payable(mpV3)).setRewardBalance(0.5 ether);
+        MockLegacyRocketMinipool(payable(mpLegacy)).setRewardBalance(0.5 ether);
+        MockRocketMinipool(payable(mpTampered)).setRewardBalance(0.5 ether);
+
+        OasisInventoryBurnExecutor patchedExec =
+            _deployCanonicalCodehashPatchedExecutor(keccak256(v3Code), keccak256(legacyCode));
+
+        assertTrue(patchedExec.enforceMinipoolAllowlist());
+        assertFalse(patchedExec.allowCanonicalMinipoolCodehash());
+        assertFalse(patchedExec.approvedMinipools(mpV3));
+        assertFalse(patchedExec.approvedMinipools(mpLegacy));
+
+        // While canonical mode is OFF (default), unapproved V3/Legacy revert across all 5 paths.
+        {
+            (uint256 w0, uint256 w1) = _defaultPackedWords(1 ether, _BRIBE_WEI);
+            vm.expectRevert(
+                abi.encodeWithSelector(OasisInventoryBurnExecutor.UnapprovedMinipool.selector, mpV3)
+            );
+            vm.prank(operator);
+            patchedExec.executeInventoryBurnPacked1(w0, w1, mpV3);
+
+            _assertFallbackRevert(
+                address(patchedExec),
+                operator,
+                _defaultRawFallback1d(1 ether, _BRIBE_WEI, mpLegacy),
+                abi.encodeWithSelector(
+                    OasisInventoryBurnExecutor.UnapprovedMinipool.selector, mpLegacy
+                )
+            );
+        }
+
+        // Enable canonical codehash verification while keeping `enforceMinipoolAllowlist == true`.
+        vm.prank(owner);
+        patchedExec.setAllowCanonicalMinipoolCodehash(true);
+        uint256 canonicalSnap = vm.snapshotState();
+
+        _assertCanonicalAllFivePaths(patchedExec, canonicalSnap, mpV3, mpLegacy);
+        _assertCanonicalZeroSloadAccesses(patchedExec, canonicalSnap, mpV3, mpLegacy);
+        _assertTamperedMinipoolRejected(patchedExec, canonicalSnap, mpV3, mpTampered);
+    }
+
+    function _assertCanonicalAllFivePaths(
+        OasisInventoryBurnExecutor patchedExec,
+        uint256 canonicalSnap,
+        address mpV3,
+        address mpLegacy
+    ) private {
+        address[] memory pair = new address[](2);
+        pair[0] = mpV3;
+        pair[1] = mpLegacy;
+
+        // executeInventoryBurn (guarded)
+        vm.revertToState(canonicalSnap);
+        OasisInventoryBurnExecutor.BurnParams memory burnParams = _defaultParams(1, 1 ether, pair);
+        vm.prank(operator);
+        (bool executed,,) = patchedExec.executeInventoryBurn(burnParams);
+        assertTrue(executed);
+        assertEq(MockRocketMinipool(payable(mpV3)).rewardBalance(), 0);
+        assertEq(MockLegacyRocketMinipool(payable(mpLegacy)).rewardBalance(), 0);
+
+        // executeInventoryBurnExact
+        vm.revertToState(canonicalSnap);
+        OasisInventoryBurnExecutor.ExactBurnParams memory exactParams =
+            _defaultExactParams(1 ether, pair);
+        vm.prank(operator);
+        uint256 exactOut = patchedExec.executeInventoryBurnExact(exactParams);
+        assertEq(exactOut, reth.getEthValue(1 ether));
+        assertEq(MockRocketMinipool(payable(mpV3)).rewardBalance(), 0);
+        assertEq(MockLegacyRocketMinipool(payable(mpLegacy)).rewardBalance(), 0);
+
+        // executeInventoryBurnPacked1 (V3 and Legacy)
+        vm.revertToState(canonicalSnap);
+        (uint256 w0, uint256 w1) = _defaultPackedWords(1 ether, _BRIBE_WEI);
+        vm.prank(operator);
+        assertEq(patchedExec.executeInventoryBurnPacked1(w0, w1, mpV3), reth.getEthValue(1 ether));
+        vm.prank(operator);
+        assertEq(
+            patchedExec.executeInventoryBurnPacked1(w0, w1, mpLegacy), reth.getEthValue(1 ether)
+        );
+
+        // executeInventoryBurnPacked2 (V3 + Legacy)
+        vm.revertToState(canonicalSnap);
+        vm.prank(operator);
+        assertEq(
+            patchedExec.executeInventoryBurnPacked2(w0, w1, mpV3, mpLegacy),
+            reth.getEthValue(1 ether)
+        );
+    }
+
+    function _assertCanonicalZeroSloadAccesses(
+        OasisInventoryBurnExecutor patchedExec,
+        uint256 canonicalSnap,
+        address mpV3,
+        address mpLegacy
+    ) private {
+        bytes32 slotV3 = keccak256(abi.encode(mpV3, _APPROVED_MINIPOOLS_SLOT));
+        bytes32 slotLegacy = keccak256(abi.encode(mpLegacy, _APPROVED_MINIPOOLS_SLOT));
+
+        // Canonical 1d fallback: reads ONLY `_hotConfig` (slot 2), 0 writes, 0 allowlist SLOAD!
+        {
+            vm.revertToState(canonicalSnap);
+            vm.record();
+            (bool ok1, bytes memory ret1) = _execFallback(
+                address(patchedExec), operator, _defaultRawFallback1d(1 ether, _BRIBE_WEI, mpV3)
+            );
+            (bytes32[] memory reads1, bytes32[] memory writes1) = vm.accesses(address(patchedExec));
+            assertTrue(ok1);
+            assertEq(ret1.length, 0);
+            assertEq(reads1.length, 1, "canonical 1d must read ONLY _hotConfig slot");
+            assertEq(reads1[0], bytes32(_HOT_CONFIG_SLOT));
+            assertFalse(_containsSlot(reads1, slotV3), "canonical 1d must skip approvedMinipools");
+            assertEq(writes1.length, 0, "canonical 1d must perform zero persistent writes");
+        }
+
+        // Canonical 2d fallback: reads ONLY `_hotConfig` (slot 2), skips BOTH allowlist SLOADs!
+        {
+            vm.revertToState(canonicalSnap);
+            vm.record();
+            (bool ok2, bytes memory ret2) = _execFallback(
+                address(patchedExec),
+                operator,
+                _defaultRawFallback2d(1 ether, _BRIBE_WEI, mpV3, mpLegacy)
+            );
+            (bytes32[] memory reads2, bytes32[] memory writes2) = vm.accesses(address(patchedExec));
+            assertTrue(ok2);
+            assertEq(ret2.length, 0);
+            assertEq(reads2.length, 1, "canonical 2d must read ONLY _hotConfig slot");
+            assertEq(reads2[0], bytes32(_HOT_CONFIG_SLOT));
+            assertFalse(_containsSlot(reads2, slotV3), "canonical 2d must skip mpV3 SLOAD");
+            assertFalse(_containsSlot(reads2, slotLegacy), "canonical 2d must skip mpLegacy SLOAD");
+            assertEq(writes2.length, 0, "canonical 2d must perform zero persistent writes");
+        }
+
+        // Contrast: allowlist path (canonical OFF, vm.store cold allowlist slots) reads slots!
+        {
+            vm.revertToState(canonicalSnap);
+            vm.prank(owner);
+            patchedExec.setAllowCanonicalMinipoolCodehash(false);
+            vm.store(address(patchedExec), slotV3, bytes32(uint256(1)));
+            vm.store(address(patchedExec), slotLegacy, bytes32(uint256(1)));
+            vm.record();
+            (bool okAllow2,) = _execFallback(
+                address(patchedExec),
+                operator,
+                _defaultRawFallback2d(1 ether, _BRIBE_WEI, mpV3, mpLegacy)
+            );
+            (bytes32[] memory allowReads2,) = vm.accesses(address(patchedExec));
+            assertTrue(okAllow2);
+            assertTrue(_containsSlot(allowReads2, slotV3), "allowlist path must read mpV3 slot");
+            assertTrue(
+                _containsSlot(allowReads2, slotLegacy), "allowlist path must read mpLegacy slot"
+            );
+        }
+    }
+
+    function _assertTamperedMinipoolRejected(
+        OasisInventoryBurnExecutor patchedExec,
+        uint256 canonicalSnap,
+        address mpV3,
+        address mpTampered
+    ) private {
+        vm.revertToState(canonicalSnap);
+        bytes memory expectedTamperErr = abi.encodeWithSelector(
+            OasisInventoryBurnExecutor.UnapprovedMinipool.selector, mpTampered
+        );
+        address[] memory badArr = new address[](1);
+        badArr[0] = mpTampered;
+        (uint256 w0, uint256 w1) = _defaultPackedWords(1 ether, _BRIBE_WEI);
+
+        OasisInventoryBurnExecutor.BurnParams memory badBurnParams =
+            _defaultParams(1, 1 ether, badArr);
+        vm.expectRevert(expectedTamperErr);
+        vm.prank(operator);
+        patchedExec.executeInventoryBurn(badBurnParams);
+
+        OasisInventoryBurnExecutor.ExactBurnParams memory badExactParams =
+            _defaultExactParams(1 ether, badArr);
+        vm.expectRevert(expectedTamperErr);
+        vm.prank(operator);
+        patchedExec.executeInventoryBurnExact(badExactParams);
+
+        vm.expectRevert(expectedTamperErr);
+        vm.prank(operator);
+        patchedExec.executeInventoryBurnPacked1(w0, w1, mpTampered);
+
+        vm.expectRevert(expectedTamperErr);
+        vm.prank(operator);
+        patchedExec.executeInventoryBurnPacked2(w0, w1, mpV3, mpTampered);
+
+        _assertFallbackRevert(
+            address(patchedExec),
+            operator,
+            _defaultRawFallback1d(1 ether, _BRIBE_WEI, mpTampered),
+            expectedTamperErr
+        );
+        _assertFallbackRevert(
+            address(patchedExec),
+            operator,
+            _defaultRawFallback2d(1 ether, _BRIBE_WEI, mpV3, mpTampered),
+            expectedTamperErr
+        );
+
+        // Explicit allowlist fallback still authorizes non-canonical contracts.
+        vm.prank(owner);
+        patchedExec.setApprovedMinipool(mpTampered, true);
+        (bool okApproved, bytes memory retApproved) = _execFallback(
+            address(patchedExec), operator, _defaultRawFallback1d(1 ether, _BRIBE_WEI, mpTampered)
+        );
+        assertTrue(okApproved);
+        assertEq(retApproved.length, 0);
+        assertEq(MockRocketMinipool(payable(mpTampered)).rewardBalance(), 0);
+    }
+
+    function test_fallback_0d_1d_2d_happyPathsAndParityWithPacked() public {
+        // Leave rETH short of burn proceeds until both minipools distribute on 2d.
+        uint256 burnAmount = 3 ether;
+        uint256 expectedEth = reth.getEthValue(burnAmount);
+        vm.deal(address(reth), expectedEth - 1 ether);
+        mp1.setRewardBalance(0.6 ether);
+        mp2.setRewardBalance(0.7 ether);
+        uint256 snap = vm.snapshotState();
+
+        // 0d (33 B) happy path with sentinel == 1.
+        {
+            vm.revertToState(snap);
+            vm.deal(address(reth), 50 ether);
+            uint256 cbBefore = coinbase.balance;
+            uint256 execEthBefore = address(executor).balance;
+            uint256 execRethBefore = reth.balanceOf(address(executor));
+            uint64 nonceBefore = executor.lastNonce();
+
+            bytes memory cd0 = _defaultRawFallback0d(burnAmount, _BRIBE_WEI);
+            assertEq(cd0.length, 33);
+            (bool ok, bytes memory ret) = _execFallback(address(executor), operator, cd0);
+            assertTrue(ok);
+            assertEq(ret.length, 0, "fallback must return empty bytes");
+            assertEq(coinbase.balance - cbBefore, _BRIBE_WEI);
+            assertEq(address(executor).balance - execEthBefore, expectedEth - _BRIBE_WEI);
+            assertEq(execRethBefore - reth.balanceOf(address(executor)), burnAmount);
+            assertEq(executor.lastNonce(), nonceBefore);
+        }
+
+        // 1d (53 B) happy path distributing mp1 before burn.
+        {
+            vm.revertToState(snap);
+            vm.deal(address(reth), expectedEth - 0.5 ether);
+            mp1.setRewardBalance(1 ether);
+            uint256 cbBefore = coinbase.balance;
+            uint256 execEthBefore = address(executor).balance;
+            uint256 execRethBefore = reth.balanceOf(address(executor));
+
+            bytes memory cd1 = _defaultRawFallback1d(burnAmount, _BRIBE_WEI, address(mp1));
+            assertEq(cd1.length, 53);
+            (bool ok, bytes memory ret) = _execFallback(address(executor), operator, cd1);
+            assertTrue(ok);
+            assertEq(ret.length, 0);
+            assertEq(mp1.rewardBalance(), 0, "mp1 must be distributed before burn");
+            assertEq(coinbase.balance - cbBefore, _BRIBE_WEI);
+            assertEq(address(executor).balance - execEthBefore, expectedEth - _BRIBE_WEI);
+            assertEq(execRethBefore - reth.balanceOf(address(executor)), burnAmount);
+        }
+
+        // 2d (73 B) happy path distributing both mp1 & mp2 before burn + parity with Packed2.
+        {
+            vm.revertToState(snap);
+            (uint256 w0, uint256 w1) = _defaultPackedWords(burnAmount, _BRIBE_WEI);
+            uint256 cbPackedBefore = coinbase.balance;
+            uint256 execPackedBefore = address(executor).balance;
+            vm.prank(operator);
+            executor.executeInventoryBurnPacked2(w0, w1, address(mp1), address(mp2));
+            uint256 cbPackedGain = coinbase.balance - cbPackedBefore;
+            uint256 execPackedGain = address(executor).balance - execPackedBefore;
+            uint256 rethPackedAfter = reth.balanceOf(address(executor));
+
+            vm.revertToState(snap);
+            uint256 cbFbBefore = coinbase.balance;
+            uint256 execFbBefore = address(executor).balance;
+            bytes memory cd2 =
+                _defaultRawFallback2d(burnAmount, _BRIBE_WEI, address(mp1), address(mp2));
+            assertEq(cd2.length, 73);
+            (bool ok, bytes memory ret) = _execFallback(address(executor), operator, cd2);
+            assertTrue(ok);
+            assertEq(ret.length, 0);
+            assertEq(mp1.rewardBalance(), 0);
+            assertEq(mp2.rewardBalance(), 0);
+            assertEq(coinbase.balance - cbFbBefore, cbPackedGain);
+            assertEq(address(executor).balance - execFbBefore, execPackedGain);
+            assertEq(reth.balanceOf(address(executor)), rethPackedAfter);
+        }
+
+        // Secondary operator, owner fallback, operator revocation, and plain ETH receive().
+        {
+            vm.revertToState(snap);
+            vm.deal(address(reth), 50 ether);
+            address op2 = makeAddr("fallbackOp2");
+            vm.prank(owner);
+            executor.setOperator(op2, true);
+
+            bytes memory cd0 = _defaultRawFallback0d(1 ether, _BRIBE_WEI);
+            (bool okOp1,) = _execFallback(address(executor), operator, cd0);
+            assertTrue(okOp1, "secondary operator via isOperator must succeed");
+            (bool okOp2,) = _execFallback(address(executor), op2, cd0);
+            assertTrue(okOp2, "fast-path operator must succeed");
+            (bool okOwner,) = _execFallback(address(executor), owner, cd0);
+            assertTrue(okOwner, "owner fallback must succeed");
+
+            vm.prank(owner);
+            executor.setOperator(op2, false);
+            _assertFallbackRevert(
+                address(executor),
+                op2,
+                cd0,
+                abi.encodeWithSelector(
+                    OasisInventoryBurnExecutor.UnauthorizedOperator.selector, op2
+                )
+            );
+
+            // Plain ETH transfer (`calldatasize == 0`) still works via `receive()`.
+            uint256 balBefore = address(executor).balance;
+            vm.deal(attacker, 1 ether);
+            vm.prank(attacker);
+            (bool sent,) = address(executor).call{ value: 0.25 ether }("");
+            assertTrue(sent, "receive() must still accept plain ETH transfers");
+            assertEq(address(executor).balance - balBefore, 0.25 ether);
+        }
+    }
+
+    function test_fallback_0d_sentinelOneChecksBalanceOf() public {
+        uint256 burnAmount = 4 ether;
+        bytes memory cd0 = _defaultRawFallback0d(burnAmount, _BRIBE_WEI);
+        // 1 call inside fallback (sentinel > 0 guard) + 1 call in the post-assertion below.
+        vm.expectCall(
+            address(reth), abi.encodeCall(IRocketTokenRETH.balanceOf, (address(executor))), 2
+        );
+        (bool ok, bytes memory ret) = _execFallback(address(executor), operator, cd0);
+        assertTrue(ok);
+        assertEq(ret.length, 0);
+        assertEq(reth.balanceOf(address(executor)), 16 ether + 1);
+    }
+
+    function test_fallback_0d_sentinelZeroSkipsBalanceOf() public {
+        vm.prank(owner);
+        executor.setMinDustSentinelWei(0);
+        uint256 fullBal = reth.balanceOf(address(executor));
+        bytes memory cdFull = _defaultRawFallback0d(fullBal, 0);
+        // Expect 0 calls to `balanceOf(address(executor))` during fallback execution with sentinel 0.
+        vm.expectCall(
+            address(reth), abi.encodeCall(IRocketTokenRETH.balanceOf, (address(executor))), 0
+        );
+        (bool ok, bytes memory ret) = _execFallback(address(executor), operator, cdFull);
+        assertTrue(ok);
+        assertEq(ret.length, 0);
+
+        // Over-burning 1 wei confirms full balance was burned and bubbles `RETH_TOKEN.burn` revert.
+        _assertFallbackRevert(
+            address(executor),
+            operator,
+            _encodeRawFallback0d(1, 0, 0, uint32(block.timestamp + 60)),
+            abi.encodeWithSignature("Error(string)", "BALANCE")
+        );
+    }
+
+    function test_fallback_maxBitWidthBoundariesZeroTruncation() public {
+        vm.startPrank(owner);
+        executor.setMinDustSentinelWei(0);
+        executor.setMaxBribeWei(type(uint64).max);
+        vm.stopPrank();
+
+        // Warp to max uint32 timestamp so `deadline == type(uint32).max` passes exact boundary.
+        vm.warp(type(uint32).max);
+        reth.setExchangeRateWad(1e18);
+
+        uint80 maxBurn = type(uint80).max;
+        uint64 maxBribe = type(uint64).max;
+        uint256 currentReth = reth.balanceOf(address(executor));
+        reth.mint(address(executor), uint256(maxBurn) - currentReth);
+        vm.deal(address(reth), uint256(maxBurn));
+
+        bytes memory cd2 = _encodeRawFallback2d(
+            maxBurn, maxBurn, maxBribe, type(uint32).max, address(mp1), address(mp2)
+        );
+        assertEq(cd2.length, 73);
+
+        uint256 cbBefore = coinbase.balance;
+        uint256 execEthBefore = address(executor).balance;
+
+        (bool ok, bytes memory ret) = _execFallback(address(executor), operator, cd2);
+        assertTrue(ok);
+        assertEq(ret.length, 0);
+        assertEq(coinbase.balance - cbBefore, uint256(maxBribe));
+        assertEq(address(executor).balance - execEthBefore, uint256(maxBurn) - uint256(maxBribe));
+        assertEq(reth.balanceOf(address(executor)), 0);
+        assertEq(mp1.rewardBalance(), 0);
+        assertEq(mp2.rewardBalance(), 0);
+    }
+
+    function _assertFallbackBadLengthsModesAndValue() private {
+        bytes memory invalidErr =
+            abi.encodeWithSelector(OasisInventoryBurnExecutor.InvalidPackedParams.selector);
+
+        // Wrong lengths across all modes.
+        {
+            uint256[10] memory badLens = [uint256(1), 4, 32, 34, 52, 54, 72, 74, 93, 100];
+            for (uint256 i = 0; i < badLens.length; ++i) {
+                bytes memory bad = new bytes(badLens[i]);
+                // Use byte[0] = 0x00 so first 4 bytes cannot match any contract selector.
+                _assertFallbackRevert(address(executor), operator, bad, invalidErr);
+            }
+        }
+
+        // Bad mode bytes (0x03, 0xff) with 33B, 53B, 73B, 93B lengths.
+        {
+            uint8[2] memory badModes = [uint8(3), uint8(0xff)];
+            uint256[4] memory lens = [uint256(33), 53, 73, 93];
+            for (uint256 m = 0; m < badModes.length; ++m) {
+                for (uint256 l = 0; l < lens.length; ++l) {
+                    bytes memory payload = new bytes(lens[l]);
+                    payload[0] = bytes1(badModes[m]);
+                    _assertFallbackRevert(address(executor), operator, payload, invalidErr);
+                }
+            }
+        }
+
+        // Mode/length mismatches (0x00 w/ 53B/73B, 0x01 w/ 33B/73B, 0x02 w/ 33B/53B).
+        {
+            bytes memory cd0 = _defaultRawFallback0d(1 ether, _BRIBE_WEI);
+            _assertFallbackRevert(
+                address(executor), operator, bytes.concat(cd0, bytes20(address(mp1))), invalidErr
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                bytes.concat(cd0, bytes20(address(mp1)), bytes20(address(mp2))),
+                invalidErr
+            );
+        }
+        {
+            bytes memory cd1 = _defaultRawFallback1d(1 ether, _BRIBE_WEI, address(mp1));
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                abi.encodePacked(
+                    uint8(1),
+                    uint80(1 ether),
+                    uint80(1 ether),
+                    uint64(0),
+                    uint32(block.timestamp + 60)
+                ),
+                invalidErr
+            );
+            _assertFallbackRevert(
+                address(executor), operator, bytes.concat(cd1, bytes20(address(mp2))), invalidErr
+            );
+        }
+        {
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                abi.encodePacked(
+                    uint8(2),
+                    uint80(1 ether),
+                    uint80(1 ether),
+                    uint64(0),
+                    uint32(block.timestamp + 60)
+                ),
+                invalidErr
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                abi.encodePacked(
+                    uint8(2),
+                    uint80(1 ether),
+                    uint80(1 ether),
+                    uint64(0),
+                    uint32(block.timestamp + 60),
+                    address(mp1)
+                ),
+                invalidErr
+            );
+        }
+
+        // Non-zero msg.value on non-payable fallback reverts for 33B, 53B, 73B.
+        {
+            vm.deal(operator, 1 ether);
+            vm.prank(operator);
+            (bool okVal0,) =
+                address(executor).call{ value: 1 }(_defaultRawFallback0d(1 ether, _BRIBE_WEI));
+            assertFalse(okVal0, "non-payable fallback must reject msg.value > 0 on 33B");
+            vm.prank(operator);
+            (bool okVal1,) = address(executor).call{ value: 1 }(
+                _defaultRawFallback1d(1 ether, _BRIBE_WEI, address(mp1))
+            );
+            assertFalse(okVal1, "non-payable fallback must reject msg.value > 0 on 53B");
+            vm.prank(operator);
+            (bool okVal2,) = address(executor).call{ value: 1 }(
+                _defaultRawFallback2d(1 ether, _BRIBE_WEI, address(mp1), address(mp2))
+            );
+            assertFalse(okVal2, "non-payable fallback must reject msg.value > 0 on 73B");
+        }
+    }
+
+    function _assertFallbackAuthPauseParamsAndMinipools() private {
+        // Unauthorized caller and paused executor on 0d, 1d, 2d.
+        {
+            bytes memory cd0 = _defaultRawFallback0d(2 ether, _BRIBE_WEI);
+            bytes memory cd1 = _defaultRawFallback1d(2 ether, _BRIBE_WEI, address(mp1));
+            bytes memory cd2 =
+                _defaultRawFallback2d(2 ether, _BRIBE_WEI, address(mp1), address(mp2));
+
+            bytes memory unauthErr = abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.UnauthorizedOperator.selector, attacker
+            );
+            _assertFallbackRevert(address(executor), attacker, cd0, unauthErr);
+            _assertFallbackRevert(address(executor), attacker, cd1, unauthErr);
+            _assertFallbackRevert(address(executor), attacker, cd2, unauthErr);
+
+            vm.prank(guardian);
+            executor.setPaused(true);
+            bytes memory pauseErr =
+                abi.encodeWithSelector(OasisInventoryBurnExecutor.ExecutorPaused.selector);
+            _assertFallbackRevert(address(executor), operator, cd0, pauseErr);
+            _assertFallbackRevert(address(executor), operator, cd1, pauseErr);
+            _assertFallbackRevert(address(executor), operator, cd2, pauseErr);
+            vm.prank(owner);
+            executor.setPaused(false);
+        }
+
+        // Expired deadline, zero burn amount, bribe cap, and minEthOut < bribeWei.
+        {
+            uint32 expired = uint32(block.timestamp - 1);
+            bytes memory expErr = abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.DeadlinePassed.selector, uint64(expired)
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _encodeRawFallback0d(uint80(1 ether), uint80(1 ether), 0, expired),
+                expErr
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _encodeRawFallback1d(uint80(1 ether), uint80(1 ether), 0, expired, address(mp1)),
+                expErr
+            );
+
+            uint32 dl = uint32(block.timestamp + 60);
+            bytes memory zeroAmtErr =
+                abi.encodeWithSelector(OasisInventoryBurnExecutor.ZeroAmount.selector);
+            _assertFallbackRevert(
+                address(executor), operator, _encodeRawFallback0d(0, 0, 0, dl), zeroAmtErr
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _encodeRawFallback1d(0, 0, 0, dl, address(mp1)),
+                zeroAmtErr
+            );
+
+            uint64 overCap = uint64(0.05 ether + 1);
+            bytes memory bribeCapErr = abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.BribeExceedsCap.selector, uint256(overCap), 0.05 ether
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _encodeRawFallback0d(uint80(2 ether), 0, overCap, dl),
+                bribeCapErr
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _encodeRawFallback1d(uint80(2 ether), uint80(overCap), overCap, dl, address(mp1)),
+                bribeCapErr
+            );
+
+            bytes memory invalidErr =
+                abi.encodeWithSelector(OasisInventoryBurnExecutor.InvalidPackedParams.selector);
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _encodeRawFallback0d(
+                    uint80(2 ether), uint80(_BRIBE_WEI - 1), uint64(_BRIBE_WEI), dl
+                ),
+                invalidErr
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _encodeRawFallback2d(
+                    uint80(2 ether),
+                    uint80(_BRIBE_WEI - 1),
+                    uint64(_BRIBE_WEI),
+                    dl,
+                    address(mp1),
+                    address(mp2)
+                ),
+                invalidErr
+            );
+        }
+
+        // Zero minipool, duplicate minipool, and unapproved contract minipool.
+        {
+            bytes memory zeroAddrErr =
+                abi.encodeWithSelector(OasisInventoryBurnExecutor.ZeroAddress.selector);
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _defaultRawFallback1d(1 ether, _BRIBE_WEI, address(0)),
+                zeroAddrErr
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _defaultRawFallback2d(1 ether, _BRIBE_WEI, address(0), address(mp2)),
+                zeroAddrErr
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _defaultRawFallback2d(1 ether, _BRIBE_WEI, address(mp1), address(0)),
+                zeroAddrErr
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _defaultRawFallback2d(1 ether, _BRIBE_WEI, address(0), address(0)),
+                zeroAddrErr
+            );
+
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _defaultRawFallback2d(1 ether, _BRIBE_WEI, address(mp1), address(mp1)),
+                abi.encodeWithSelector(OasisInventoryBurnExecutor.InvalidPackedParams.selector)
+            );
+
+            MockRocketMinipool unapproved = new MockRocketMinipool(payable(address(reth)));
+            bytes memory unapprovedErr = abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.UnapprovedMinipool.selector, address(unapproved)
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _defaultRawFallback1d(1 ether, _BRIBE_WEI, address(unapproved)),
+                unapprovedErr
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _defaultRawFallback2d(1 ether, _BRIBE_WEI, address(mp1), address(unapproved)),
+                unapprovedErr
+            );
+        }
+    }
+
+    function test_fallback_enforcesAllNegativeGuards() public {
+        _assertFallbackBadLengthsModesAndValue();
+        _assertFallbackAuthPauseParamsAndMinipools();
+
+        uint32 dl = uint32(block.timestamp + 60);
+        uint256 rethBalBefore = address(reth).balance;
+
+        // Sentinel violation reverts BEFORE touching any minipool.
+        {
+            uint256 initialBal = reth.balanceOf(address(executor));
+            bytes memory cdFull = _encodeRawFallback2d(
+                uint80(initialBal),
+                uint80(reth.getEthValue(initialBal)),
+                0,
+                dl,
+                address(mp1),
+                address(mp2)
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                cdFull,
+                abi.encodeWithSelector(
+                    OasisInventoryBurnExecutor.InsufficientRethForSentinel.selector,
+                    initialBal,
+                    initialBal,
+                    1
+                )
+            );
+            assertEq(mp1.rewardBalance(), 1 ether);
+            assertEq(mp2.rewardBalance(), 1 ether);
+        }
+
+        // Empty EOA (`extcodehash == 0`) AND funded EOA (`extcodehash == _EMPTY_CODEHASH`) revert
+        // even when explicitly allowlisted OR when allowlist is disabled.
+        {
+            address emptyEoa = makeAddr("fallbackEmptyEoa");
+            address fundedEoa = makeAddr("fallbackFundedEoa");
+            vm.deal(fundedEoa, 1 ether);
+            assertEq(emptyEoa.codehash, bytes32(0));
+            assertEq(
+                fundedEoa.codehash,
+                bytes32(0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470)
+            );
+
+            vm.startPrank(owner);
+            executor.setApprovedMinipool(emptyEoa, true);
+            executor.setApprovedMinipool(fundedEoa, true);
+            vm.stopPrank();
+
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _defaultRawFallback1d(1 ether, _BRIBE_WEI, emptyEoa),
+                abi.encodeWithSelector(
+                    OasisInventoryBurnExecutor.UnapprovedMinipool.selector, emptyEoa
+                )
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _defaultRawFallback2d(1 ether, _BRIBE_WEI, address(mp1), fundedEoa),
+                abi.encodeWithSelector(
+                    OasisInventoryBurnExecutor.UnapprovedMinipool.selector, fundedEoa
+                )
+            );
+            assertEq(mp1.rewardBalance(), 1 ether, "mp1 must stay untouched when mp2 is EOA");
+
+            // Even with allowlist OFF and canonical ON, funded EOA still reverts!
+            vm.startPrank(owner);
+            executor.setEnforceMinipoolAllowlist(false);
+            executor.setAllowCanonicalMinipoolCodehash(true);
+            vm.stopPrank();
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _defaultRawFallback1d(1 ether, _BRIBE_WEI, fundedEoa),
+                abi.encodeWithSelector(
+                    OasisInventoryBurnExecutor.UnapprovedMinipool.selector, fundedEoa
+                )
+            );
+            vm.startPrank(owner);
+            executor.setAllowCanonicalMinipoolCodehash(false);
+            executor.setEnforceMinipoolAllowlist(true);
+            vm.stopPrank();
+        }
+
+        // InsufficientEthOut reverts and rolls back both minipool distributions.
+        {
+            uint256 expectedEth = reth.getEthValue(2 ether);
+            bytes memory cdSlip = _encodeRawFallback2d(
+                uint80(2 ether),
+                uint80(expectedEth + 1),
+                uint64(_BRIBE_WEI),
+                dl,
+                address(mp1),
+                address(mp2)
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                cdSlip,
+                abi.encodeWithSelector(
+                    OasisInventoryBurnExecutor.InsufficientEthOut.selector,
+                    expectedEth,
+                    expectedEth + 1
+                )
+            );
+            assertEq(mp1.rewardBalance(), 1 ether);
+            assertEq(mp2.rewardBalance(), 1 ether);
+            assertEq(address(reth).balance, rethBalBefore);
+        }
+
+        // Reverting minipool bubbles exact custom error and rolls back slot 0.
+        {
+            RevertingMinipoolMock revMp = new RevertingMinipoolMock();
+            vm.prank(owner);
+            executor.setApprovedMinipool(address(revMp), true);
+            bytes memory customErr =
+                abi.encodeWithSelector(RevertingMinipoolMock.CustomMinipoolFailure.selector, 777);
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _defaultRawFallback1d(1 ether, _BRIBE_WEI, address(revMp)),
+                customErr
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _defaultRawFallback2d(1 ether, _BRIBE_WEI, address(mp1), address(revMp)),
+                customErr
+            );
+            assertEq(mp1.rewardBalance(), 1 ether);
+            assertEq(address(reth).balance, rethBalBefore);
+        }
+
+        // Reverting coinbase triggers BribeTransferFailed and rolls back minipools & burn.
+        {
+            RevertingCoinbaseMock badCoinbase = new RevertingCoinbaseMock();
+            vm.coinbase(address(badCoinbase));
+            bytes memory bribeErr =
+                abi.encodeWithSelector(OasisInventoryBurnExecutor.BribeTransferFailed.selector);
+            _assertFallbackRevert(
+                address(executor), operator, _defaultRawFallback0d(1 ether, _BRIBE_WEI), bribeErr
+            );
+            _assertFallbackRevert(
+                address(executor),
+                operator,
+                _defaultRawFallback2d(1 ether, _BRIBE_WEI, address(mp1), address(mp2)),
+                bribeErr
+            );
+            vm.coinbase(coinbase);
+            assertEq(mp1.rewardBalance(), 1 ether);
+            assertEq(mp2.rewardBalance(), 1 ether);
+            assertEq(address(reth).balance, rethBalBefore);
+        }
+
+        // Reentrancy from minipool callback into fallback modes 0x00, 0x01, 0x02 reverts ReentrantCall.
+        {
+            bytes memory reentErr =
+                abi.encodeWithSelector(OasisInventoryBurnExecutor.ReentrantCall.selector);
+            for (uint8 mode = 0; mode < 3; ++mode) {
+                ReentrantFallbackMinipoolMock evilMp =
+                    new ReentrantFallbackMinipoolMock(address(executor), mode, address(mp2));
+                vm.startPrank(owner);
+                executor.setApprovedMinipool(address(evilMp), true);
+                executor.setOperator(address(evilMp), true);
+                vm.stopPrank();
+
+                _assertFallbackRevert(
+                    address(executor),
+                    operator,
+                    _defaultRawFallback1d(1 ether, _BRIBE_WEI, address(evilMp)),
+                    reentErr
+                );
+                _assertFallbackRevert(
+                    address(executor),
+                    operator,
+                    _defaultRawFallback2d(1 ether, _BRIBE_WEI, address(mp1), address(evilMp)),
+                    reentErr
+                );
+            }
+        }
+    }
+
+    function testFuzz_fallback_0d_1d_2d_executionAndProfitConservation(
+        uint8 modeRaw,
+        uint80 burnRaw,
+        uint64 bribeRaw,
+        uint32 deadlineDelta,
+        uint96 reward0Raw,
+        uint96 reward1Raw,
+        bool zeroSentinel
+    ) public {
+        if (zeroSentinel) {
+            vm.prank(owner);
+            executor.setMinDustSentinelWei(0);
+        }
+        uint8 mode = uint8(bound(uint256(modeRaw), 0, 2));
+        uint80 burnAmount =
+            uint80(bound(uint256(burnRaw), 1, zeroSentinel ? 20 ether + 1 : 20 ether));
+        uint256 expectedEth = reth.getEthValue(burnAmount);
+        uint64 bribeWei = uint64(
+            bound(uint256(bribeRaw), 0, expectedEth < 0.05 ether ? expectedEth : 0.05 ether)
+        );
+
+        bytes memory data;
+        {
+            uint32 deadline =
+                uint32(bound(uint256(deadlineDelta), block.timestamp, type(uint32).max));
+            if (mode == 0) {
+                data = _encodeRawFallback0d(burnAmount, uint80(expectedEth), bribeWei, deadline);
+            } else if (mode == 1) {
+                mp1.setRewardBalance(bound(uint256(reward0Raw), 0, 5 ether));
+                data = _encodeRawFallback1d(
+                    burnAmount, uint80(expectedEth), bribeWei, deadline, address(mp1)
+                );
+            } else {
+                mp1.setRewardBalance(bound(uint256(reward0Raw), 0, 5 ether));
+                mp2.setRewardBalance(bound(uint256(reward1Raw), 0, 5 ether));
+                data = _encodeRawFallback2d(
+                    burnAmount, uint80(expectedEth), bribeWei, deadline, address(mp1), address(mp2)
+                );
+            }
+        }
+
+        uint256 cbBefore = coinbase.balance;
+        uint256 execEthBefore = address(executor).balance;
+        uint256 execRethBefore = reth.balanceOf(address(executor));
+
+        (bool ok, bytes memory ret) = _execFallback(address(executor), operator, data);
+
+        assertTrue(ok, "valid fallback call must succeed");
+        assertEq(ret.length, 0, "fallback must return empty bytes");
+        assertEq(coinbase.balance - cbBefore, uint256(bribeWei));
+        assertEq(address(executor).balance - execEthBefore, expectedEth - uint256(bribeWei));
+        assertEq(execRethBefore - reth.balanceOf(address(executor)), uint256(burnAmount));
+        if (mode >= 1) assertEq(mp1.rewardBalance(), 0);
+        if (mode == 2) assertEq(mp2.rewardBalance(), 0);
+        if (!zeroSentinel) assertGe(reth.balanceOf(address(executor)), 1);
+    }
+
+    function testFuzz_fallback_invalidLengthOrModeAlwaysReverts(uint8 modeByte, uint8 lenRaw)
+        public
+    {
+        uint256 len = bound(uint256(lenRaw), 1, 120);
+        vm.assume(
+            !(modeByte == 0 && len == 33) && !(modeByte == 1 && len == 53)
+                && !(modeByte == 2 && len == 73)
+        );
+        // Zero bytes[1..3] guarantees bytes[0..3] never collide with any 4B ABI selector.
+        bytes memory data = new bytes(len);
+        data[0] = bytes1(modeByte);
+        _assertFallbackRevert(
+            address(executor),
+            operator,
+            data,
+            abi.encodeWithSelector(OasisInventoryBurnExecutor.InvalidPackedParams.selector)
+        );
+    }
+
+    struct FallbackGasRow {
+        uint256 packedExecGas;
+        uint256 packedTxGas;
+        uint256 fbAllowExecGas;
+        uint256 fbAllowTxGas;
+        uint256 fbCanonExecGas;
+        uint256 fbCanonTxGas;
+    }
+
+    function _measureFallbackVsPacked(
+        OasisInventoryBurnExecutor targetExec,
+        uint256 baseSnap,
+        uint8 mode,
+        uint256 burnAmount,
+        address mpA,
+        address mpB,
+        bool zeroSentinel
+    ) private returns (FallbackGasRow memory row) {
+        (uint256 w0, uint256 w1) = _defaultPackedWords(burnAmount, _BRIBE_WEI);
+        bytes memory packedCd;
+        bytes memory fbCd;
+        if (mode == 0) {
+            packedCd =
+                abi.encodeCall(OasisInventoryBurnExecutor.executeInventoryBurnPacked, (w0, w1));
+            fbCd = _defaultRawFallback0d(burnAmount, _BRIBE_WEI);
+        } else if (mode == 1) {
+            packedCd = abi.encodeCall(
+                OasisInventoryBurnExecutor.executeInventoryBurnPacked1, (w0, w1, mpA)
+            );
+            fbCd = _defaultRawFallback1d(burnAmount, _BRIBE_WEI, mpA);
+        } else {
+            packedCd = abi.encodeCall(
+                OasisInventoryBurnExecutor.executeInventoryBurnPacked2, (w0, w1, mpA, mpB)
+            );
+            fbCd = _defaultRawFallback2d(burnAmount, _BRIBE_WEI, mpA, mpB);
+        }
+
+        // 1. Packed baseline (allowlist mode with cold vm.store approval slots).
+        {
+            vm.revertToState(baseSnap);
+            if (zeroSentinel) {
+                vm.prank(owner);
+                targetExec.setMinDustSentinelWei(0);
+            }
+            if (mode >= 1) {
+                vm.store(
+                    address(targetExec),
+                    keccak256(abi.encode(mpA, _APPROVED_MINIPOOLS_SLOT)),
+                    bytes32(uint256(1))
+                );
+            }
+            if (mode == 2) {
+                vm.store(
+                    address(targetExec),
+                    keccak256(abi.encode(mpB, _APPROVED_MINIPOOLS_SLOT)),
+                    bytes32(uint256(1))
+                );
+            }
+            vm.prank(operator);
+            (bool ok,) = address(targetExec).call(packedCd);
+            assertTrue(ok);
+            row.packedExecGas = IFrameGasVm(address(vm)).lastFrameGas().gasTotalUsed;
+            row.packedTxGas = 21_000 + _calldataGas(packedCd) + row.packedExecGas;
+        }
+
+        // 2. Fallback allowlist mode (same cold vm.store approval slots).
+        {
+            vm.revertToState(baseSnap);
+            if (zeroSentinel) {
+                vm.prank(owner);
+                targetExec.setMinDustSentinelWei(0);
+            }
+            if (mode >= 1) {
+                vm.store(
+                    address(targetExec),
+                    keccak256(abi.encode(mpA, _APPROVED_MINIPOOLS_SLOT)),
+                    bytes32(uint256(1))
+                );
+            }
+            if (mode == 2) {
+                vm.store(
+                    address(targetExec),
+                    keccak256(abi.encode(mpB, _APPROVED_MINIPOOLS_SLOT)),
+                    bytes32(uint256(1))
+                );
+            }
+            (bool ok, bytes memory ret) = _execFallback(address(targetExec), operator, fbCd);
+            assertTrue(ok);
+            assertEq(ret.length, 0);
+            row.fbAllowExecGas = IFrameGasVm(address(vm)).lastFrameGas().gasTotalUsed;
+            row.fbAllowTxGas = 21_000 + _calldataGas(fbCd) + row.fbAllowExecGas;
+        }
+
+        // 3. Fallback canonical EXTCODEHASH zero-SLOAD mode (allowlist still ON, 0 approvals).
+        {
+            vm.revertToState(baseSnap);
+            vm.startPrank(owner);
+            if (zeroSentinel) {
+                targetExec.setMinDustSentinelWei(0);
+            }
+            targetExec.setAllowCanonicalMinipoolCodehash(true);
+            vm.stopPrank();
+            (bool ok, bytes memory ret) = _execFallback(address(targetExec), operator, fbCd);
+            assertTrue(ok);
+            assertEq(ret.length, 0);
+            row.fbCanonExecGas = IFrameGasVm(address(vm)).lastFrameGas().gasTotalUsed;
+            row.fbCanonTxGas = 21_000 + _calldataGas(fbCd) + row.fbCanonExecGas;
+        }
+    }
+
+    function test_fallback_gasSavingsVsPacked_0d_1d_2d() public {
+        uint256 burnAmount = 5 ether;
+
+        // Deploy patched canonical-codehash executor with fresh cold V3 + Legacy minipools.
+        bytes memory v3Code = address(mp1).code;
+        MockLegacyRocketMinipool legacyProto = new MockLegacyRocketMinipool(payable(address(reth)));
+        bytes memory legacyCode = address(legacyProto).code;
+        OasisInventoryBurnExecutor benchExec =
+            _deployCanonicalCodehashPatchedExecutor(keccak256(v3Code), keccak256(legacyCode));
+
+        address mpA = makeAddr("benchCanonicalV3");
+        address mpB = makeAddr("benchCanonicalLegacy");
+        vm.etch(mpA, v3Code);
+        vm.etch(mpB, legacyCode);
+        vm.deal(mpA, 5 ether);
+        vm.deal(mpB, 5 ether);
+        MockRocketMinipool(payable(mpA)).setRewardBalance(1 ether);
+        MockLegacyRocketMinipool(payable(mpB)).setRewardBalance(1 ether);
+
+        // Prime steady-state warm dust sentinel & nonzero coinbase.
+        {
+            address[] memory none = new address[](0);
+            OasisInventoryBurnExecutor.BurnParams memory primeParams =
+                _defaultParams(1, 1 ether, none);
+            vm.prank(operator);
+            benchExec.executeInventoryBurn(primeParams);
+        }
+
+        uint256 baseSnap = vm.snapshotState();
+
+        for (uint8 mode = 0; mode <= 2; ++mode) {
+            FallbackGasRow memory s1 =
+                _measureFallbackVsPacked(benchExec, baseSnap, mode, burnAmount, mpA, mpB, false);
+            FallbackGasRow memory s0 =
+                _measureFallbackVsPacked(benchExec, baseSnap, mode, burnAmount, mpA, mpB, true);
+
+            // Fallback strictly saves BOTH execGas and total txGas over Packed / Packed1 / Packed2.
+            assertLt(s1.fbAllowExecGas, s1.packedExecGas, "fallback(s=1) execGas must beat packed");
+            assertLt(s0.fbAllowExecGas, s0.packedExecGas, "fallback(s=0) execGas must beat packed");
+            assertLt(s1.fbAllowTxGas, s1.packedTxGas, "fallback(s=1) txGas must beat packed");
+            assertLt(s0.fbAllowTxGas, s0.packedTxGas, "fallback(s=0) txGas must beat packed");
+            assertLt(s1.fbCanonTxGas, s1.packedTxGas, "canonical fallback(s=1) must beat packed");
+            assertLt(s0.fbCanonTxGas, s0.packedTxGas, "canonical fallback(s=0) must beat packed");
+
+            if (mode == 1) {
+                assertGt(
+                    s1.packedExecGas,
+                    s1.fbCanonExecGas + 2_000,
+                    "1d canonical fallback must save > 2k execGas vs Packed1"
+                );
+                assertGt(
+                    s1.packedTxGas,
+                    s1.fbCanonTxGas + 2_500,
+                    "1d canonical fallback must save > 2.5k txGas vs Packed1"
+                );
+                assertGt(
+                    s0.packedTxGas,
+                    s0.fbCanonTxGas + 2_500,
+                    "1d canonical fallback(s=0) must save > 2.5k txGas vs Packed1(s=0)"
+                );
+            } else if (mode == 2) {
+                assertGt(
+                    s1.packedExecGas,
+                    s1.fbCanonExecGas + 4_500,
+                    "2d canonical fallback must save > 4.5k execGas vs Packed2"
+                );
+                assertGt(
+                    s1.packedTxGas,
+                    s1.fbCanonTxGas + 5_000,
+                    "2d canonical fallback must save > 5k txGas vs Packed2"
+                );
+                assertGt(
+                    s0.packedTxGas,
+                    s0.fbCanonTxGas + 5_000,
+                    "2d canonical fallback(s=0) must save > 5k txGas vs Packed2(s=0)"
+                );
+            }
+
+            console2.log(
+                string.concat(
+                    vm.toString(mode),
+                    "d(s=1) packedTx=",
+                    vm.toString(s1.packedTxGas),
+                    " fbAllowTx=",
+                    vm.toString(s1.fbAllowTxGas),
+                    " fbCanonTx=",
+                    vm.toString(s1.fbCanonTxGas),
+                    " canonSavedTx=",
+                    vm.toString(s1.packedTxGas - s1.fbCanonTxGas),
+                    " packedExec=",
+                    vm.toString(s1.packedExecGas),
+                    " fbCanonExec=",
+                    vm.toString(s1.fbCanonExecGas)
+                )
+            );
+            console2.log(
+                string.concat(
+                    vm.toString(mode),
+                    "d(s=0) packedTx=",
+                    vm.toString(s0.packedTxGas),
+                    " fbAllowTx=",
+                    vm.toString(s0.fbAllowTxGas),
+                    " fbCanonTx=",
+                    vm.toString(s0.fbCanonTxGas),
+                    " canonSavedTx=",
+                    vm.toString(s0.packedTxGas - s0.fbCanonTxGas),
+                    " packedExec=",
+                    vm.toString(s0.packedExecGas),
+                    " fbCanonExec=",
+                    vm.toString(s0.fbCanonExecGas)
+                )
+            );
+        }
     }
 }

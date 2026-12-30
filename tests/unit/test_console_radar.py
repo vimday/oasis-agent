@@ -40,6 +40,7 @@ from .test_server_radar_api import (
     _valid_reth_campaign_attribution,
     _valid_reth_campaign_closeout,
     _valid_reth_deposit_probe,
+    _valid_reth_eip4895_probe,
     _valid_reth_inflow_backtest,
     _valid_reth_minipool_oracle,
     _valid_reth_minipool_scan,
@@ -3643,6 +3644,187 @@ for (const bad of badBundles) {
         cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         text=True,
         input=json.dumps({"w45": w45_bundle, "w44": w44_bundle}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave46_eip4895_probe_renders_pure_dom_and_fails_closed_on_tamper(
+    tmp_path: Path,
+) -> None:
+    """Wave 46 13th EIP-4895 artifact renders pure DOM (0 innerHTML) & wipes stale DOM on tamper."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    # 1. Wave 46 bundle with 13th EIP-4895 withdrawal probe artifact.
+    w46_report = _v2_report()
+    w46_report["reth_minipool_scan"] = _valid_reth_minipool_scan()
+    w46_report["reth_eip4895_probe"] = _valid_reth_eip4895_probe()
+    w46_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w46-eip4895-probe",
+        w46_report,
+        manifest_overrides={
+            "reth_minipool_scan_sha256": w46_report["reth_minipool_scan"]["report_sha256"],
+            "reth_eip4895_probe_sha256": w46_report["reth_eip4895_probe"]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w46_dir) as client:
+        w46_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Legacy Wave 45 bundle omitting reth_eip4895_probe.
+    w45_report = _v2_report()
+    w45_report["reth_minipool_scan"] = _valid_reth_minipool_scan()
+    w45_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w46-legacy-w45",
+        w45_report,
+        manifest_overrides={
+            "reth_minipool_scan_sha256": w45_report["reth_minipool_scan"]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w45_dir) as client:
+        w45_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w46, w45} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w46['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w46;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w46Pattern = new RegExp([
+  'EIP-4895 Withdrawal Probe \\(Blocks / RP Sweeps\\)',
+  'RP Rewards Sweep Volume & Full Exits',
+  'Multi-Sweep Co-Occurrence \\(k>=2 Blocks\\)',
+  'EIP-4895 Causal Deposit\\+Burn Capture \\(H\\+0 / H\\+1\\)',
+].join('|'));
+
+// 1. Valid Wave 46 bundle renders all 4 EIP-4895 KPI cards, detail lines, and gate rows.
+await loadRadar();
+const stats = text('reth-stats');
+assert.match(stats, /EIP-4895 Withdrawal Probe \(Blocks \/ RP Sweeps\)/);
+assert.match(stats, /10 blks · 3 RP sweeps \(4\/160 withdrawals · 2\.50%\)/);
+assert.match(stats, /RP Rewards Sweep Volume & Full Exits/);
+assert.match(stats, /0\.420000 ETH \(max 0\.250000 ETH · full exits >=8 ETH: 1\)/);
+assert.match(stats, /Multi-Sweep Co-Occurrence \(k>=2 Blocks\)/);
+assert.match(stats, /1\/10 blks \(0:8 · 1:1 · 2:1 · 3:0 · 4\+:0 · max\/blk:2\)/);
+assert.match(stats, /EIP-4895 Causal Deposit\+Burn Capture \(H\+0 \/ H\+1\)/);
+assert.match(stats, /H\+0 33\.33% · H\+1 66\.66% · H\+5 66\.66% \(paired 2\/3 · same-tx burn 2\)/);
+assert.match(text('reth-detail'), /EIP-4895 Withdrawal Probe \[shadow_only \/ non-direct-gate\]/);
+assert.match(text('reth-detail'), /EIP-4895 Causal Deposit\+Burn Capture:/);
+assert.match(text('reth-gates'), /EIP-4895 Withdrawal Probe \(Live Mainnet\)/);
+assert.match(text('reth-gates'), /EIP-4895 Causal Deposit\+Burn Capture/);
+
+// 2. Legacy Wave 45 bundle omits all Wave 46 EIP-4895 labels.
+bundle = w45;
+await loadRadar();
+assert.doesNotMatch(details(), w46Pattern);
+
+// 3. Fail-closed tamper matrix wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w46, 'reth_eip4895_probe', ep => {
+    ep.schema = 'oasis.reth-eip4895-withdrawal-probe.v99';
+  }),
+  mutateAllThree(w46, 'reth_eip4895_probe', ep => { ep.execution_eligible = true; }),
+  mutateAllThree(w46, 'reth_eip4895_probe', ep => { ep.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w46, 'reth_eip4895_probe', ep => { ep.provenance.requests_used = 16.5; }),
+  mutateAllThree(w46, 'reth_eip4895_probe', ep => {
+    ep.provenance.minipool_manager_address = '0x0000000000000000000000000000000000000000';
+  }),
+  mutateAllThree(w46, 'reth_eip4895_probe', ep => { ep.provenance.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w46, 'reth_eip4895_probe', ep => {
+    ep.withdrawal_summary.rp_rewards_sweep_eth_wei = '420000000000000001';
+  }),
+  mutateAllThree(w46, 'reth_eip4895_probe', ep => {
+    ep.cooccurrence_summary.blocks_with_0_rp_sweeps = 9;
+  }),
+  mutateAllThree(w46, 'reth_eip4895_probe', ep => {
+    ep.cooccurrence_summary.multi_sweep_blocks_ge_2 = 0;
+  }),
+  mutateAllThree(w46, 'reth_eip4895_probe', ep => {
+    ep.capture_lag_summary.same_block_capture_share_bps = 9999;
+  }),
+  mutateAllThree(w46, 'reth_eip4895_probe', ep => {
+    ep.capture_lag_summary.lag_blocks_stats.max = 4;
+  }),
+  mutateOne(w46, 'summary', 'reth_eip4895_probe', ep => {
+    ep.withdrawal_summary.rp_rewards_sweep_count = 2;
+  }),
+  {...w46, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w46;
+  await loadRadar();
+  assert.match(text('reth-stats'), /EIP-4895 Withdrawal Probe \(Blocks \/ RP Sweeps\)/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w46Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps({"w46": w46_bundle, "w45": w45_bundle}),
         capture_output=True,
         timeout=10,
         check=False,

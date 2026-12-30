@@ -414,6 +414,64 @@ const minipoolScanCandidateKeys = [
   "user_deposit_wei",
   "node_fee_wad",
 ];
+const eip4895ProbeGweiToWei = 1_000_000_000n;
+const eip4895ProbeRewardsMaxWei = 8_000_000_000_000_000_000n;
+const eip4895ProbeMaxWithdrawalsPerBlock = 16;
+const eip4895ProbeProvenanceKeys = [
+  "chain_id",
+  "rpc_url_redacted",
+  "rocket_storage_address",
+  "minipool_manager_address",
+  "reth_address",
+  "multicall3_address",
+  "from_block",
+  "to_block",
+  "from_block_hash",
+  "to_block_hash",
+  "to_block_timestamp",
+  "block_count",
+  "requests_used",
+  "rpc_cost_usd_micros",
+  "evidence_count",
+  "evidence_digest_sha256",
+];
+const eip4895ProbeWithdrawalSummaryKeys = [
+  "total_eip4895_withdrawals",
+  "unique_withdrawal_addresses",
+  "rp_minipool_withdrawals",
+  "rp_unique_minipools_hit",
+  "rp_rewards_sweep_count",
+  "rp_full_exit_ge_8eth_count",
+  "rp_withdrawal_share_bps",
+  "total_rp_withdrawal_eth_wei",
+  "rp_rewards_sweep_eth_wei",
+  "median_rp_rewards_sweep_eth_wei",
+  "max_rp_rewards_sweep_eth_wei",
+  "total_ether_deposited_logs",
+  "total_tokens_burned_logs",
+];
+const eip4895ProbeCooccurrenceKeys = [
+  "blocks_with_0_rp_sweeps",
+  "blocks_with_1_rp_sweep",
+  "blocks_with_2_rp_sweeps",
+  "blocks_with_3_rp_sweeps",
+  "blocks_with_4plus_rp_sweeps",
+  "max_rp_sweeps_in_single_block",
+  "multi_sweep_blocks_ge_2",
+];
+const eip4895ProbeCaptureLagKeys = [
+  "max_lag_blocks",
+  "paired_rewards_sweeps",
+  "unpaired_rewards_sweeps",
+  "same_tx_burn_paired_count",
+  "paired_same_block_h0",
+  "paired_within_1_block",
+  "paired_within_5_blocks",
+  "same_block_capture_share_bps",
+  "within_1_block_capture_share_bps",
+  "within_5_block_capture_share_bps",
+  "lag_blocks_stats",
+];
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -2420,6 +2478,240 @@ function isValidMinipoolScan(section) {
   return true;
 }
 
+function isValidEip4895Probe(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.provenance == null &&
+      section.withdrawal_summary == null &&
+      section.cooccurrence_summary == null &&
+      section.capture_lag_summary == null;
+  }
+  if (
+    section.schema !== "oasis.reth-eip4895-withdrawal-probe.v1" ||
+    !isSha256(section.report_sha256)
+  ) {
+    return false;
+  }
+
+  const prov = section.provenance;
+  if (
+    !hasExactKeys(prov, eip4895ProbeProvenanceKeys) ||
+    prov.chain_id !== 1 ||
+    typeof prov.rpc_url_redacted !== "string" ||
+    !prov.rpc_url_redacted.startsWith("https://") ||
+    /[\s?#@]/.test(prov.rpc_url_redacted) ||
+    prov.rocket_storage_address !== depositProbeRocketStorage ||
+    typeof prov.minipool_manager_address !== "string" ||
+    !lowerAddrPattern.test(prov.minipool_manager_address) ||
+    prov.minipool_manager_address === depositProbeZeroAddr ||
+    prov.reth_address !== depositProbeRethAddress ||
+    prov.multicall3_address !== minipoolScanMulticall3 ||
+    !isNonNegSafeInt(prov.from_block) ||
+    !isNonNegSafeInt(prov.to_block) ||
+    prov.from_block > prov.to_block ||
+    typeof prov.from_block_hash !== "string" ||
+    !lowerHash32Pattern.test(prov.from_block_hash) ||
+    prov.from_block_hash === depositProbeZeroHash32 ||
+    typeof prov.to_block_hash !== "string" ||
+    !lowerHash32Pattern.test(prov.to_block_hash) ||
+    prov.to_block_hash === depositProbeZeroHash32 ||
+    (prov.from_block === prov.to_block && prov.from_block_hash !== prov.to_block_hash) ||
+    (prov.from_block < prov.to_block && prov.from_block_hash === prov.to_block_hash) ||
+    !isPosSafeInt(prov.to_block_timestamp) ||
+    !isPosSafeInt(prov.block_count) ||
+    prov.block_count > 240 ||
+    prov.block_count !== prov.to_block - prov.from_block + 1 ||
+    !isPosSafeInt(prov.requests_used) ||
+    prov.rpc_cost_usd_micros !== 0 ||
+    !isPosSafeInt(prov.evidence_count) ||
+    prov.evidence_count !== prov.requests_used ||
+    !isSha256(prov.evidence_digest_sha256)
+  ) {
+    return false;
+  }
+
+  const ws = section.withdrawal_summary;
+  const co = section.cooccurrence_summary;
+  const lag = section.capture_lag_summary;
+  if (
+    !hasExactKeys(ws, eip4895ProbeWithdrawalSummaryKeys) ||
+    !hasExactKeys(co, eip4895ProbeCooccurrenceKeys) ||
+    !hasExactKeys(lag, eip4895ProbeCaptureLagKeys) ||
+    !isNonNegSafeInt(ws.total_eip4895_withdrawals) ||
+    ws.total_eip4895_withdrawals > prov.block_count * eip4895ProbeMaxWithdrawalsPerBlock ||
+    !isNonNegSafeInt(ws.unique_withdrawal_addresses) ||
+    ws.unique_withdrawal_addresses > ws.total_eip4895_withdrawals ||
+    (ws.unique_withdrawal_addresses === 0) !== (ws.total_eip4895_withdrawals === 0) ||
+    !isNonNegSafeInt(ws.rp_minipool_withdrawals) ||
+    ws.rp_minipool_withdrawals > ws.total_eip4895_withdrawals ||
+    !isNonNegSafeInt(ws.rp_unique_minipools_hit) ||
+    ws.rp_unique_minipools_hit > ws.rp_minipool_withdrawals ||
+    ws.rp_unique_minipools_hit > ws.unique_withdrawal_addresses ||
+    (ws.rp_unique_minipools_hit === 0) !== (ws.rp_minipool_withdrawals === 0) ||
+    !isNonNegSafeInt(ws.rp_rewards_sweep_count) ||
+    !isNonNegSafeInt(ws.rp_full_exit_ge_8eth_count) ||
+    ws.rp_rewards_sweep_count + ws.rp_full_exit_ge_8eth_count > ws.rp_minipool_withdrawals ||
+    !isBpsInt(ws.rp_withdrawal_share_bps) ||
+    ws.rp_withdrawal_share_bps !==
+      inflowShareBps(ws.rp_minipool_withdrawals, ws.total_eip4895_withdrawals) ||
+    !isUintStr(ws.total_rp_withdrawal_eth_wei) ||
+    !isUintStr(ws.rp_rewards_sweep_eth_wei) ||
+    !isUintStr(ws.max_rp_rewards_sweep_eth_wei) ||
+    !isNonNegSafeInt(ws.total_ether_deposited_logs) ||
+    !isNonNegSafeInt(ws.total_tokens_burned_logs)
+  ) {
+    return false;
+  }
+
+  const totRpWei = BigInt(ws.total_rp_withdrawal_eth_wei);
+  const sweepWei = BigInt(ws.rp_rewards_sweep_eth_wei);
+  const maxSweepWei = BigInt(ws.max_rp_rewards_sweep_eth_wei);
+  if (
+    totRpWei % eip4895ProbeGweiToWei !== 0n ||
+    sweepWei % eip4895ProbeGweiToWei !== 0n ||
+    maxSweepWei % eip4895ProbeGweiToWei !== 0n ||
+    sweepWei > totRpWei ||
+    totRpWei - sweepWei < BigInt(ws.rp_full_exit_ge_8eth_count) * eip4895ProbeRewardsMaxWei ||
+    (ws.rp_full_exit_ge_8eth_count === 0 && totRpWei !== sweepWei)
+  ) {
+    return false;
+  }
+
+  if (ws.rp_rewards_sweep_count === 0) {
+    if (sweepWei !== 0n || ws.median_rp_rewards_sweep_eth_wei !== null || maxSweepWei !== 0n) {
+      return false;
+    }
+  } else {
+    if (
+      typeof ws.median_rp_rewards_sweep_eth_wei !== "string" ||
+      !posUintStrPattern.test(ws.median_rp_rewards_sweep_eth_wei) ||
+      maxSweepWei <= 0n
+    ) {
+      return false;
+    }
+    const medSweepWei = BigInt(ws.median_rp_rewards_sweep_eth_wei);
+    const sweepsBig = BigInt(ws.rp_rewards_sweep_count);
+    if (
+      medSweepWei % eip4895ProbeGweiToWei !== 0n ||
+      medSweepWei < eip4895ProbeGweiToWei ||
+      medSweepWei > maxSweepWei ||
+      maxSweepWei >= eip4895ProbeRewardsMaxWei ||
+      sweepWei < sweepsBig * eip4895ProbeGweiToWei ||
+      sweepWei < maxSweepWei ||
+      sweepWei > maxSweepWei * sweepsBig
+    ) {
+      return false;
+    }
+    if (
+      ws.rp_rewards_sweep_count === 1 &&
+      (medSweepWei !== maxSweepWei || maxSweepWei !== sweepWei)
+    ) {
+      return false;
+    }
+  }
+
+  if (
+    !isNonNegSafeInt(co.blocks_with_0_rp_sweeps) ||
+    !isNonNegSafeInt(co.blocks_with_1_rp_sweep) ||
+    !isNonNegSafeInt(co.blocks_with_2_rp_sweeps) ||
+    !isNonNegSafeInt(co.blocks_with_3_rp_sweeps) ||
+    !isNonNegSafeInt(co.blocks_with_4plus_rp_sweeps) ||
+    !isNonNegSafeInt(co.max_rp_sweeps_in_single_block) ||
+    !isNonNegSafeInt(co.multi_sweep_blocks_ge_2) ||
+    co.blocks_with_0_rp_sweeps +
+      co.blocks_with_1_rp_sweep +
+      co.blocks_with_2_rp_sweeps +
+      co.blocks_with_3_rp_sweeps +
+      co.blocks_with_4plus_rp_sweeps !==
+      prov.block_count ||
+    co.multi_sweep_blocks_ge_2 !==
+      co.blocks_with_2_rp_sweeps +
+        co.blocks_with_3_rp_sweeps +
+        co.blocks_with_4plus_rp_sweeps ||
+    co.max_rp_sweeps_in_single_block > eip4895ProbeMaxWithdrawalsPerBlock ||
+    co.max_rp_sweeps_in_single_block > ws.rp_rewards_sweep_count
+  ) {
+    return false;
+  }
+  const b4 = co.blocks_with_4plus_rp_sweeps;
+  const b3 = co.blocks_with_3_rp_sweeps;
+  const b2 = co.blocks_with_2_rp_sweeps;
+  const b1 = co.blocks_with_1_rp_sweep;
+  const maxBlk = co.max_rp_sweeps_in_single_block;
+  if (
+    (b4 > 0 && maxBlk < 4) ||
+    (b4 === 0 && b3 > 0 && maxBlk !== 3) ||
+    (b4 === 0 && b3 === 0 && b2 > 0 && maxBlk !== 2) ||
+    (b4 === 0 && b3 === 0 && b2 === 0 && b1 > 0 && maxBlk !== 1) ||
+    (b4 === 0 && b3 === 0 && b2 === 0 && b1 === 0 && maxBlk !== 0)
+  ) {
+    return false;
+  }
+  const baseSweeps = b1 + 2 * b2 + 3 * b3;
+  if (b4 === 0) {
+    if (ws.rp_rewards_sweep_count !== baseSweeps) return false;
+  } else {
+    if (
+      ws.rp_rewards_sweep_count < baseSweeps + 4 * b4 ||
+      ws.rp_rewards_sweep_count > baseSweeps + b4 * maxBlk
+    ) {
+      return false;
+    }
+    if (b4 === 1 && ws.rp_rewards_sweep_count !== baseSweeps + maxBlk) return false;
+  }
+
+  if (
+    !isPosSafeInt(lag.max_lag_blocks) ||
+    lag.max_lag_blocks > 240 ||
+    !isNonNegSafeInt(lag.paired_rewards_sweeps) ||
+    !isNonNegSafeInt(lag.unpaired_rewards_sweeps) ||
+    !isNonNegSafeInt(lag.same_tx_burn_paired_count) ||
+    !isNonNegSafeInt(lag.paired_same_block_h0) ||
+    !isNonNegSafeInt(lag.paired_within_1_block) ||
+    !isNonNegSafeInt(lag.paired_within_5_blocks) ||
+    !isBpsInt(lag.same_block_capture_share_bps) ||
+    !isBpsInt(lag.within_1_block_capture_share_bps) ||
+    !isBpsInt(lag.within_5_block_capture_share_bps) ||
+    lag.paired_same_block_h0 > lag.paired_within_1_block ||
+    lag.paired_within_1_block > lag.paired_within_5_blocks ||
+    lag.paired_within_5_blocks > lag.paired_rewards_sweeps ||
+    lag.paired_rewards_sweeps > ws.rp_rewards_sweep_count ||
+    lag.paired_rewards_sweeps + lag.unpaired_rewards_sweeps !== ws.rp_rewards_sweep_count ||
+    lag.same_tx_burn_paired_count > lag.paired_rewards_sweeps ||
+    (ws.total_ether_deposited_logs === 0 && lag.paired_rewards_sweeps !== 0) ||
+    (ws.total_tokens_burned_logs === 0 && lag.same_tx_burn_paired_count !== 0) ||
+    (lag.max_lag_blocks <= 1 && lag.paired_within_1_block !== lag.paired_rewards_sweeps) ||
+    (lag.max_lag_blocks <= 5 && lag.paired_within_5_blocks !== lag.paired_rewards_sweeps) ||
+    lag.same_block_capture_share_bps !==
+      inflowShareBps(lag.paired_same_block_h0, ws.rp_rewards_sweep_count) ||
+    lag.within_1_block_capture_share_bps !==
+      inflowShareBps(lag.paired_within_1_block, ws.rp_rewards_sweep_count) ||
+    lag.within_5_block_capture_share_bps !==
+      inflowShareBps(lag.paired_within_5_blocks, ws.rp_rewards_sweep_count) ||
+    !isValidCloseoutGasQuantiles(lag.lag_blocks_stats) ||
+    lag.lag_blocks_stats.n !== lag.paired_rewards_sweeps
+  ) {
+    return false;
+  }
+  if (lag.paired_rewards_sweeps > 0) {
+    const st = lag.lag_blocks_stats;
+    if (
+      st.max > lag.max_lag_blocks ||
+      (lag.paired_same_block_h0 > 0) !== (st.min === 0) ||
+      (lag.paired_same_block_h0 === lag.paired_rewards_sweeps) !== (st.max === 0) ||
+      (lag.paired_within_1_block > 0) !== (st.min <= 1) ||
+      (lag.paired_within_1_block === lag.paired_rewards_sweeps) !== (st.max <= 1) ||
+      (lag.paired_within_5_blocks > 0) !== (st.min <= 5) ||
+      (lag.paired_within_5_blocks === lag.paired_rewards_sweeps) !== (st.max <= 5)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -2431,6 +2723,7 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_inflow_backtest", isValidInflowBacktest],
     ["reth_deposit_probe", isValidDepositProbe],
     ["reth_minipool_scan", isValidMinipoolScan],
+    ["reth_eip4895_probe", isValidEip4895Probe],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -2833,6 +3126,7 @@ function renderRethBurn(rethBurn) {
   const ib = rethBurn.reth_inflow_backtest ?? null;
   const dp = rethBurn.reth_deposit_probe ?? null;
   const ms = rethBurn.reth_minipool_scan ?? null;
+  const ep = rethBurn.reth_eip4895_probe ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -2842,7 +3136,8 @@ function renderRethBurn(rethBurn) {
     cc?.available ||
     ib?.available ||
     dp?.available ||
-    ms?.available
+    ms?.available ||
+    ep?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -3116,6 +3411,30 @@ function renderRethBurn(rethBurn) {
       {
         label: "Empirical Minipool Gas (51.5k / 44.9k)",
         value: `51.5k/44.9k (${fmtInt(ss.empirical_first_minipool_gas)}/${fmtInt(ss.empirical_additional_minipool_gas)} gas) · >=100bps BE: ${fmtInt(ss.candidates_above_1st_mp_gas_breakeven_100bps)}/${fmtInt(ss.eligible_rewards_only_count)} (>=${formatWeiToEth6(ss.min_protocol_share_to_cover_1st_mp_gas_at_100bps_wei)} ETH)`,
+      },
+    );
+  }
+  if (ep?.available) {
+    const prov = ep.provenance;
+    const ws = ep.withdrawal_summary;
+    const co = ep.cooccurrence_summary;
+    const lag = ep.capture_lag_summary;
+    statsCards.push(
+      {
+        label: "EIP-4895 Withdrawal Probe (Blocks / RP Sweeps)",
+        value: `${fmtInt(prov.block_count)} blks · ${fmtInt(ws.rp_rewards_sweep_count)} RP sweeps (${fmtInt(ws.rp_minipool_withdrawals)}/${fmtInt(ws.total_eip4895_withdrawals)} withdrawals · ${formatBpsPct(ws.rp_withdrawal_share_bps)})`,
+      },
+      {
+        label: "RP Rewards Sweep Volume & Full Exits",
+        value: `${formatWeiToEth6(ws.rp_rewards_sweep_eth_wei)} ETH (max ${formatWeiToEth6(ws.max_rp_rewards_sweep_eth_wei)} ETH · full exits >=8 ETH: ${fmtInt(ws.rp_full_exit_ge_8eth_count)})`,
+      },
+      {
+        label: "Multi-Sweep Co-Occurrence (k>=2 Blocks)",
+        value: `${fmtInt(co.multi_sweep_blocks_ge_2)}/${fmtInt(prov.block_count)} blks (0:${fmtInt(co.blocks_with_0_rp_sweeps)} · 1:${fmtInt(co.blocks_with_1_rp_sweep)} · 2:${fmtInt(co.blocks_with_2_rp_sweeps)} · 3:${fmtInt(co.blocks_with_3_rp_sweeps)} · 4+:${fmtInt(co.blocks_with_4plus_rp_sweeps)} · max/blk:${fmtInt(co.max_rp_sweeps_in_single_block)})`,
+      },
+      {
+        label: "EIP-4895 Causal Deposit+Burn Capture (H+0 / H+1)",
+        value: `H+0 ${formatBpsPct(lag.same_block_capture_share_bps)} · H+1 ${formatBpsPct(lag.within_1_block_capture_share_bps)} · H+5 ${formatBpsPct(lag.within_5_block_capture_share_bps)} (paired ${fmtInt(lag.paired_rewards_sweeps)}/${fmtInt(ws.rp_rewards_sweep_count)} · same-tx burn ${fmtInt(lag.same_tx_burn_paired_count)})`,
       },
     );
   }
@@ -3791,6 +4110,63 @@ function renderRethBurn(rethBurn) {
     } else if (ms !== null) {
       detailLines.push("Active Minipool Scan: Not loaded");
       tableRows.push([esc("Active Minipool Scan"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (ep?.available) {
+      const prov = ep.provenance;
+      const ws = ep.withdrawal_summary;
+      const co = ep.cooccurrence_summary;
+      const lag = ep.capture_lag_summary;
+      const st = lag.lag_blocks_stats;
+      const lagStatsText = st.n === 0
+        ? "n=0"
+        : `n=${fmtInt(st.n)} (min=${fmtInt(st.min)}, p25=${fmtInt(st.p25)}, med=${fmtInt(st.median)}, p75=${fmtInt(st.p75)}, max=${fmtInt(st.max)})`;
+      const epSummary = [
+        `mgr=${prov.minipool_manager_address}`,
+        `blocks=${fmtInt(prov.from_block)}–${fmtInt(prov.to_block)} (${fmtInt(prov.block_count)} blks)`,
+        `rp_sweeps=${fmtInt(ws.rp_rewards_sweep_count)} (full_exits=${fmtInt(ws.rp_full_exit_ge_8eth_count)}, rp_share=${formatBpsPct(ws.rp_withdrawal_share_bps)})`,
+        `sweep_vol=${formatWeiToEth6(ws.rp_rewards_sweep_eth_wei)} ETH (max=${formatWeiToEth6(ws.max_rp_rewards_sweep_eth_wei)} ETH)`,
+        `k>=2=${fmtInt(co.multi_sweep_blocks_ge_2)}/${fmtInt(prov.block_count)} (max_blk=${fmtInt(co.max_rp_sweeps_in_single_block)})`,
+        `rpc_reqs=${fmtInt(prov.requests_used)} (cost=${fmtInt(prov.rpc_cost_usd_micros)} micros)`,
+      ].join(" · ");
+      const epCapture = [
+        `horizon=${fmtInt(lag.max_lag_blocks)} blks`,
+        `paired=${fmtInt(lag.paired_rewards_sweeps)}/${fmtInt(ws.rp_rewards_sweep_count)} (unpaired=${fmtInt(lag.unpaired_rewards_sweeps)})`,
+        `same_tx_burn=${fmtInt(lag.same_tx_burn_paired_count)}`,
+        `H+0=${fmtInt(lag.paired_same_block_h0)} (${formatBpsPct(lag.same_block_capture_share_bps)})`,
+        `H+1=${fmtInt(lag.paired_within_1_block)} (${formatBpsPct(lag.within_1_block_capture_share_bps)})`,
+        `H+5=${fmtInt(lag.paired_within_5_blocks)} (${formatBpsPct(lag.within_5_block_capture_share_bps)})`,
+        `lag=${lagStatsText}`,
+      ].join(" · ");
+      detailLines.push(
+        `EIP-4895 Withdrawal Probe [${shadowNonDirectBadge}] · ${epSummary} · sha256=${short(ep.report_sha256, 12)}`
+      );
+      detailLines.push(`EIP-4895 Causal Deposit+Burn Capture: ${epCapture}`);
+      tableRows.push(
+        [
+          esc("EIP-4895 Withdrawal Probe (Live Mainnet)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`blks=${fmtInt(prov.block_count)}`),
+            badgeHtml(`sweeps=${fmtInt(ws.rp_rewards_sweep_count)}`),
+            badgeHtml(`k>=2=${fmtInt(co.multi_sweep_blocks_ge_2)}`),
+          ].join(" "),
+          `${esc(epSummary)} · ${digestHtml(ep.report_sha256)}`,
+        ],
+        [
+          esc("EIP-4895 Causal Deposit+Burn Capture"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`H+0=${formatBpsPct(lag.same_block_capture_share_bps)}`),
+            badgeHtml(`H+1=${formatBpsPct(lag.within_1_block_capture_share_bps)}`),
+            badgeHtml(`burn=${fmtInt(lag.same_tx_burn_paired_count)}`),
+          ].join(" "),
+          esc(epCapture),
+        ],
+      );
+    } else if (ep !== null) {
+      detailLines.push("EIP-4895 Withdrawal Probe: Not loaded");
+      tableRows.push([esc("EIP-4895 Withdrawal Probe"), badgeHtml("Not loaded"), esc("Not loaded")]);
     }
   }
   $("radar-reth-detail").textContent = detailLines.join("\n");

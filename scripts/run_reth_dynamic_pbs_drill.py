@@ -132,10 +132,19 @@ from oasis_agent.fastpath.pbs_bundle import (
 from oasis_agent.fastpath.reth_arbiter_pbs import (
     DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
     DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
+    INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES,
+    INVENTORY_RAW_FALLBACK_1D_CALLDATA_BYTES,
+    INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES,
+    INVENTORY_RAW_FALLBACK_MAX_UINT64,
+    INVENTORY_RAW_FALLBACK_MAX_UINT80,
+    SUPPORTED_INVENTORY_CALL_STYLES,
     ArbiterPbsSelection,
     CompetingRouteBlockCheck,
+    InventoryCallStyle,
     RustArbiterBridge,
     apply_lifecycle_model_to_candidates,
+    decode_inventory_burn_raw_fallback_calldata,
+    encode_inventory_burn_raw_fallback_calldata,
     load_and_verify_lifecycle_model_json,
     resolve_verified_lifecycle_model,
     select_and_lock_pbs_route,
@@ -223,7 +232,7 @@ _MAX_INT128: Final[int] = (1 << 127) - 1
 _MAX_UINT96: Final[int] = (1 << 96) - 1
 _MAX_UINT64: Final[int] = (1 << 64) - 1
 _EKUBO_IS_TOKEN1_BIT: Final[int] = 1 << 31
-_SUPPORTED_INVENTORY_CALL_STYLES: Final[tuple[str, ...]] = ("exact", "packed")
+_SUPPORTED_INVENTORY_CALL_STYLES: Final[tuple[str, ...]] = SUPPORTED_INVENTORY_CALL_STYLES
 _SUPPORTED_ATOMIC_CALL_STYLES: Final[tuple[str, ...]] = ("struct", "packed")
 _MAX_INVENTORY_SENTINEL_WEI: Final[int] = 1_000_000_000
 _MAX_FUND_MINIPOOLS_WEI: Final[int] = 100_000_000_000_000_000_000
@@ -717,6 +726,14 @@ def _contract_abi_has_function(contract: Any, fn_name: str) -> bool:
     )
 
 
+def _contract_abi_has_fallback(contract: Any) -> bool:
+    """Return True iff ``contract.abi`` declares a ``fallback()`` entrypoint."""
+    abi = getattr(contract, "abi", None)
+    if not isinstance(abi, Sequence) or isinstance(abi, (str, bytes)):
+        return False
+    return any(isinstance(item, Mapping) and item.get("type") == "fallback" for item in abi)
+
+
 def select_non_dex_reth_donor(
     reth_contract: Any,
     *,
@@ -852,8 +869,14 @@ def deploy_and_configure_inventory_executor(
     checksum_minipools: Sequence[str],
     target_bribe_cap_wei: int,
     inventory_sentinel_wei: int = 1,
+    inventory_allow_canonical_minipool_codehash: bool = False,
+    require_fallback_abi: bool = False,
 ) -> tuple[Any, int]:
     """Load, deploy, and configure ``OasisInventoryBurnExecutor`` fail-closed."""
+    if type(inventory_allow_canonical_minipool_codehash) is not bool:
+        raise TypeError("inventory_allow_canonical_minipool_codehash must be a strict bool")
+    if type(require_fallback_abi) is not bool:
+        raise TypeError("require_fallback_abi must be a strict bool")
     target_sentinel = _require_strict_int(
         inventory_sentinel_wei,
         "inventory_sentinel_wei",
@@ -863,11 +886,30 @@ def deploy_and_configure_inventory_executor(
     inv_abi, inv_bin = load_executor_artifact(artifacts_dir)
     if len(inv_bin) <= 2:
         raise ValueError("OasisInventoryBurnExecutor deployment bytecode is empty")
-    fn_names = {item.get("name") for item in inv_abi if item.get("type") == "function"}
+    fn_names = {
+        item.get("name")
+        for item in inv_abi
+        if isinstance(item, Mapping) and item.get("type") == "function"
+    }
     missing_fns = sorted(_INVENTORY_REQUIRED_SETUP_FNS - fn_names)
     if missing_fns:
         raise ValueError(
             f"OasisInventoryBurnExecutor artifact missing required functions: {missing_fns}"
+        )
+    if (
+        inventory_allow_canonical_minipool_codehash
+        and "setAllowCanonicalMinipoolCodehash" not in fn_names
+    ):
+        raise RuntimeError(
+            "OasisInventoryBurnExecutor artifact missing setAllowCanonicalMinipoolCodehash "
+            "required for --inventory-allow-canonical-minipool-codehash"
+        )
+    if require_fallback_abi and not any(
+        isinstance(item, Mapping) and item.get("type") == "fallback" for item in inv_abi
+    ):
+        raise RuntimeError(
+            "OasisInventoryBurnExecutor artifact missing fallback() entrypoint "
+            "required for inventory_call_style='raw_fallback'"
         )
 
     inv_contract = _deploy_executor(
@@ -881,8 +923,33 @@ def deploy_and_configure_inventory_executor(
         revenue_sink_address=revenue_sink_cs,
     )
     _call_setup_fn(w3, owner, inv_contract.functions.setOperator(operator_cs, True))
+    if inventory_allow_canonical_minipool_codehash:
+        canonical_already_enabled = (
+            bool(inv_contract.functions.allowCanonicalMinipoolCodehash().call())
+            if _contract_abi_has_function(inv_contract, "allowCanonicalMinipoolCodehash")
+            else False
+        )
+        if not canonical_already_enabled:
+            _call_setup_fn(
+                w3,
+                owner,
+                inv_contract.functions.setAllowCanonicalMinipoolCodehash(True),
+            )
+        if _contract_abi_has_function(inv_contract, "allowCanonicalMinipoolCodehash") and not bool(
+            inv_contract.functions.allowCanonicalMinipoolCodehash().call()
+        ):
+            raise RuntimeError(
+                "OasisInventoryBurnExecutor allowCanonicalMinipoolCodehash readback was False "
+                "after setAllowCanonicalMinipoolCodehash(True)"
+            )
     allowlist_enforced = bool(inv_contract.functions.enforceMinipoolAllowlist().call())
-    if checksum_minipools:
+    if inventory_allow_canonical_minipool_codehash:
+        if not allowlist_enforced:
+            _call_setup_fn(w3, owner, inv_contract.functions.setEnforceMinipoolAllowlist(True))
+        # Intentionally skip setApprovedMinipool(mp, True) when canonical codehash mode is
+        # enabled so enforceMinipoolAllowlist stays True and canonical Rocket Pool minipools
+        # execute strictly through the zero-SLOAD EXTCODEHASH verification path.
+    elif checksum_minipools:
         if not allowlist_enforced:
             _call_setup_fn(w3, owner, inv_contract.functions.setEnforceMinipoolAllowlist(True))
         for mp in checksum_minipools:
@@ -1522,9 +1589,10 @@ def validate_dynamic_drill_params(
     revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
     verify_both_atomic_paths: bool = False,
     execute_inventory_onchain: bool = False,
-    inventory_call_style: Literal["exact", "packed"] = "exact",
+    inventory_call_style: InventoryCallStyle = "exact",
     atomic_call_style: Literal["struct", "packed"] = "struct",
     inventory_sentinel_wei: int = 1,
+    inventory_allow_canonical_minipool_codehash: bool = False,
     fund_minipools_wei: int = 0,
     benchmark_minipool_gas_increment: bool = False,
 ) -> dict[str, Any]:
@@ -1558,6 +1626,8 @@ def validate_dynamic_drill_params(
         raise TypeError("verify_both_atomic_paths must be a strict bool")
     if type(execute_inventory_onchain) is not bool:
         raise TypeError("execute_inventory_onchain must be a strict bool")
+    if type(inventory_allow_canonical_minipool_codehash) is not bool:
+        raise TypeError("inventory_allow_canonical_minipool_codehash must be a strict bool")
     if type(benchmark_minipool_gas_increment) is not bool:
         raise TypeError("benchmark_minipool_gas_increment must be a strict bool")
 
@@ -1630,13 +1700,16 @@ def validate_dynamic_drill_params(
             raise ValueError(
                 "benchmark_minipool_gas_increment minipools must not contain duplicates"
             )
-        has_packed_inv = execute_inventory_onchain and inventory_call_style == "packed"
+        has_packed_inv = execute_inventory_onchain and inventory_call_style in (
+            "packed",
+            "raw_fallback",
+        )
         has_packed_atomic = atomic_call_style == "packed"
         if not (has_packed_inv or has_packed_atomic):
             raise ValueError(
                 "benchmark_minipool_gas_increment requires either "
-                "(execute_inventory_onchain and inventory_call_style='packed') "
-                "or atomic_call_style='packed'"
+                "(execute_inventory_onchain and inventory_call_style in "
+                "('packed', 'raw_fallback')) or atomic_call_style='packed'"
             )
 
     if inventory_call_style == "packed":
@@ -1655,6 +1728,25 @@ def validate_dynamic_drill_params(
         if bribe > _MAX_UINT64:
             raise ValueError(
                 f"inventory_call_style='packed' requires bribe_wei < 2**64; got {bribe}"
+            )
+    elif inventory_call_style == "raw_fallback":
+        if len(normalized_minipools) > 2:
+            raise ValueError(
+                "inventory_call_style='raw_fallback' supports at most 2 minipools (0d/1d/2d); "
+                f"got {len(normalized_minipools)}"
+            )
+        if len(set(normalized_minipools)) != len(normalized_minipools):
+            raise ValueError(
+                "inventory_call_style='raw_fallback' minipools must not contain duplicates"
+            )
+        if probe_size > INVENTORY_RAW_FALLBACK_MAX_UINT80:
+            raise ValueError(
+                "inventory_call_style='raw_fallback' requires probe_size_reth_wei < 2**80; "
+                f"got {probe_size}"
+            )
+        if bribe > INVENTORY_RAW_FALLBACK_MAX_UINT64:
+            raise ValueError(
+                f"inventory_call_style='raw_fallback' requires bribe_wei < 2**64; got {bribe}"
             )
 
     if atomic_call_style == "packed":
@@ -1715,6 +1807,7 @@ def validate_dynamic_drill_params(
         "execute_inventory_onchain": execute_inventory_onchain,
         "inventory_call_style": inventory_call_style,
         "atomic_call_style": atomic_call_style,
+        "inventory_allow_canonical_minipool_codehash": inventory_allow_canonical_minipool_codehash,
         "fund_minipools_wei": fund_mp_wei,
         "benchmark_minipool_gas_increment": benchmark_minipool_gas_increment,
         "policy": policy,
@@ -2050,9 +2143,10 @@ def run_dynamic_pbs_drill_on_w3(
     revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
     verify_both_atomic_paths: bool = False,
     execute_inventory_onchain: bool = False,
-    inventory_call_style: Literal["exact", "packed"] = "exact",
+    inventory_call_style: InventoryCallStyle = "exact",
     atomic_call_style: Literal["struct", "packed"] = "struct",
     inventory_sentinel_wei: int = 1,
+    inventory_allow_canonical_minipool_codehash: bool = False,
     inventory_donor_candidates: Sequence[str] | None = None,
     fund_minipools_wei: int = 0,
     benchmark_minipool_gas_increment: bool = False,
@@ -2086,6 +2180,7 @@ def run_dynamic_pbs_drill_on_w3(
         inventory_call_style=inventory_call_style,
         atomic_call_style=atomic_call_style,
         inventory_sentinel_wei=inventory_sentinel_wei,
+        inventory_allow_canonical_minipool_codehash=inventory_allow_canonical_minipool_codehash,
         fund_minipools_wei=fund_minipools_wei,
         benchmark_minipool_gas_increment=benchmark_minipool_gas_increment,
     )
@@ -2301,6 +2396,10 @@ def run_dynamic_pbs_drill_on_w3(
             checksum_minipools=checksum_minipools,
             target_bribe_cap_wei=target_contract_bribe_cap,
             inventory_sentinel_wei=validated["inventory_sentinel_wei"],
+            inventory_allow_canonical_minipool_codehash=validated[
+                "inventory_allow_canonical_minipool_codehash"
+            ],
+            require_fallback_abi=validated["inventory_call_style"] == "raw_fallback",
         )
         inv_exec_addr_cs = Web3.to_checksum_address(inv_exec_contract.address)
         inv_executor_cs = inv_exec_addr_cs
@@ -2981,8 +3080,36 @@ def run_dynamic_pbs_drill_on_w3(
 
             if mode_str == "inventory":
                 min_net_inv = max(1, eth_redeemed_wei - resolved_bribe)
-                inv_call_style: Literal["exact", "packed"] = validated["inventory_call_style"]
-                if inv_call_style == "packed":
+                inv_call_style: InventoryCallStyle = validated["inventory_call_style"]
+                if inv_call_style == "raw_fallback":
+                    if len(resolved_minipools) > 2:
+                        raise ValueError(
+                            "inventory_call_style='raw_fallback' supports at most 2 minipools "
+                            f"(0d/1d/2d); got {len(resolved_minipools)}"
+                        )
+                    inv_path_name = f"fallback_raw_{len(resolved_minipools)}d"
+                    calldata = encode_inventory_burn_raw_fallback_calldata(
+                        deadline=deadline,
+                        reth_burn_wei=probe_size,
+                        min_eth_out_wei=eth_redeemed_wei,
+                        bribe_wei=resolved_bribe,
+                        min_net_eth_after_bribe_wei=min_net_inv,
+                        minipools=resolved_minipools,
+                    )
+                    expected_raw_len = (
+                        INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES,
+                        INVENTORY_RAW_FALLBACK_1D_CALLDATA_BYTES,
+                        INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES,
+                    )[len(resolved_minipools)]
+                    decoded_raw = decode_inventory_burn_raw_fallback_calldata(calldata)
+                    if int(decoded_raw["calldata_bytes"]) != expected_raw_len or int(
+                        decoded_raw["mode"]
+                    ) != len(resolved_minipools):
+                        raise RuntimeError(
+                            f"unexpected {inv_path_name} raw_fallback calldata: "
+                            f"len={decoded_raw['calldata_bytes']} (expected {expected_raw_len})"
+                        )
+                elif inv_call_style == "packed":
                     if len(resolved_minipools) == 0:
                         inv_path_name = "executeInventoryBurnPacked"
                     elif len(resolved_minipools) == 1:
@@ -3287,7 +3414,7 @@ def run_dynamic_pbs_drill_on_w3(
                 inv_access_list: list[dict[str, Any]] = built_state["access_list"]
                 inv_calldata_bytes = (
                     int(built_state["calldata_bytes"])
-                    if validated["inventory_call_style"] == "packed"
+                    if validated["inventory_call_style"] in ("packed", "raw_fallback")
                     else None
                 )
                 execution_dict, sim_verdict_dict, inv_exec_ok = (
@@ -3329,7 +3456,7 @@ def run_dynamic_pbs_drill_on_w3(
                     "path": built_state["path"],
                     **(
                         {"calldata_bytes": int(built_state["calldata_bytes"])}
-                        if validated["inventory_call_style"] == "packed"
+                        if validated["inventory_call_style"] in ("packed", "raw_fallback")
                         else {}
                     ),
                     "inventory_envelope_validated": True,
@@ -3589,59 +3716,97 @@ def run_dynamic_pbs_drill_on_w3(
                 )
             _revert_for_benchmark(f"inventory:{step_label}")
             step_cs_mps = [Web3.to_checksum_address(mp) for mp in step_mps]
-            if len(step_mps) == 0:
-                path_name = "executeInventoryBurnPacked"
-                expected_len = _INVENTORY_PACKED_0D_CALLDATA_BYTES
-                expected_sel = _INVENTORY_PACKED_SELECTOR
-            elif len(step_mps) == 1:
-                path_name = "executeInventoryBurnPacked1"
-                expected_len = _INVENTORY_PACKED_1D_CALLDATA_BYTES
-                expected_sel = _INVENTORY_PACKED1_SELECTOR
-            elif len(step_mps) == 2:
-                path_name = "executeInventoryBurnPacked2"
-                expected_len = _INVENTORY_PACKED2_CALLDATA_BYTES
-                expected_sel = _INVENTORY_PACKED2_SELECTOR
+            inv_bench_style: InventoryCallStyle = validated["inventory_call_style"]
+            min_net_inv = max(1, eth_redeemed_wei - resolved_bribe)
+            if inv_bench_style == "raw_fallback":
+                if len(step_mps) > 2:
+                    raise ValueError(
+                        "inventory raw_fallback benchmark supports 0/1/2 minipools; "
+                        f"got {len(step_mps)}"
+                    )
+                if not _contract_abi_has_fallback(inv_exec_contract):
+                    raise RuntimeError(
+                        "compiled OasisInventoryBurnExecutor artifact missing fallback() "
+                        "entrypoint required for inventory_call_style='raw_fallback'"
+                    )
+                path_name = f"fallback_raw_{len(step_mps)}d"
+                expected_len = (
+                    INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES,
+                    INVENTORY_RAW_FALLBACK_1D_CALLDATA_BYTES,
+                    INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES,
+                )[len(step_mps)]
+                calldata = encode_inventory_burn_raw_fallback_calldata(
+                    deadline=deadline,
+                    reth_burn_wei=probe_size,
+                    min_eth_out_wei=eth_redeemed_wei,
+                    bribe_wei=resolved_bribe,
+                    min_net_eth_after_bribe_wei=min_net_inv,
+                    minipools=step_mps,
+                )
+                raw_cd = bytes.fromhex(calldata.removeprefix("0x"))
+                decoded_raw = decode_inventory_burn_raw_fallback_calldata(calldata)
+                if len(raw_cd) != expected_len or int(decoded_raw["mode"]) != len(step_mps):
+                    raise RuntimeError(
+                        f"unexpected {path_name} raw_fallback calldata: len={len(raw_cd)} "
+                        f"(expected {expected_len})"
+                    )
+            elif inv_bench_style == "packed":
+                if len(step_mps) == 0:
+                    path_name = "executeInventoryBurnPacked"
+                    expected_len = _INVENTORY_PACKED_0D_CALLDATA_BYTES
+                    expected_sel = _INVENTORY_PACKED_SELECTOR
+                elif len(step_mps) == 1:
+                    path_name = "executeInventoryBurnPacked1"
+                    expected_len = _INVENTORY_PACKED_1D_CALLDATA_BYTES
+                    expected_sel = _INVENTORY_PACKED1_SELECTOR
+                elif len(step_mps) == 2:
+                    path_name = "executeInventoryBurnPacked2"
+                    expected_len = _INVENTORY_PACKED2_CALLDATA_BYTES
+                    expected_sel = _INVENTORY_PACKED2_SELECTOR
+                else:
+                    raise ValueError(
+                        f"inventory packed benchmark supports 0/1/2 minipools; got {len(step_mps)}"
+                    )
+                if not _contract_abi_has_function(inv_exec_contract, path_name):
+                    raise RuntimeError(
+                        f"compiled OasisInventoryBurnExecutor artifact missing {path_name}"
+                    )
+                word0, word1 = pack_inventory_burn_words(
+                    deadline=deadline,
+                    reth_burn_wei=probe_size,
+                    min_eth_out_wei=eth_redeemed_wei,
+                    bribe_wei=resolved_bribe,
+                    min_net_eth_after_bribe_wei=min_net_inv,
+                )
+                calldata = encode_inventory_burn_packed_calldata(
+                    deadline=deadline,
+                    reth_burn_wei=probe_size,
+                    min_eth_out_wei=eth_redeemed_wei,
+                    bribe_wei=resolved_bribe,
+                    min_net_eth_after_bribe_wei=min_net_inv,
+                    minipools=step_mps,
+                )
+                raw_cd = bytes.fromhex(calldata.removeprefix("0x"))
+                if len(raw_cd) != expected_len or raw_cd[:4] != expected_sel:
+                    raise RuntimeError(
+                        f"unexpected {path_name} packed calldata: len={len(raw_cd)} "
+                        f"(expected {expected_len})"
+                    )
+                fn_builder = getattr(inv_exec_contract.functions, path_name)
+                if len(step_cs_mps) == 2:
+                    contract_fn = fn_builder(word0, word1, step_cs_mps[0], step_cs_mps[1])
+                elif len(step_cs_mps) == 1:
+                    contract_fn = fn_builder(word0, word1, step_cs_mps[0])
+                else:
+                    contract_fn = fn_builder(word0, word1)
+                if _encode_calldata(contract_fn).lower() != calldata.lower():
+                    raise RuntimeError(
+                        "encode_inventory_burn_packed_calldata diverged from "
+                        f"Solidity ABI ({path_name})"
+                    )
             else:
                 raise ValueError(
-                    f"inventory packed benchmark supports 0/1/2 minipools; got {len(step_mps)}"
-                )
-            if not _contract_abi_has_function(inv_exec_contract, path_name):
-                raise RuntimeError(
-                    f"compiled OasisInventoryBurnExecutor artifact missing {path_name}"
-                )
-            min_net_inv = max(1, eth_redeemed_wei - resolved_bribe)
-            word0, word1 = pack_inventory_burn_words(
-                deadline=deadline,
-                reth_burn_wei=probe_size,
-                min_eth_out_wei=eth_redeemed_wei,
-                bribe_wei=resolved_bribe,
-                min_net_eth_after_bribe_wei=min_net_inv,
-            )
-            calldata = encode_inventory_burn_packed_calldata(
-                deadline=deadline,
-                reth_burn_wei=probe_size,
-                min_eth_out_wei=eth_redeemed_wei,
-                bribe_wei=resolved_bribe,
-                min_net_eth_after_bribe_wei=min_net_inv,
-                minipools=step_mps,
-            )
-            raw_cd = bytes.fromhex(calldata.removeprefix("0x"))
-            if len(raw_cd) != expected_len or raw_cd[:4] != expected_sel:
-                raise RuntimeError(
-                    f"unexpected {path_name} packed calldata: len={len(raw_cd)} "
-                    f"(expected {expected_len})"
-                )
-            fn_builder = getattr(inv_exec_contract.functions, path_name)
-            if len(step_cs_mps) == 2:
-                contract_fn = fn_builder(word0, word1, step_cs_mps[0], step_cs_mps[1])
-            elif len(step_cs_mps) == 1:
-                contract_fn = fn_builder(word0, word1, step_cs_mps[0])
-            else:
-                contract_fn = fn_builder(word0, word1)
-            if _encode_calldata(contract_fn).lower() != calldata.lower():
-                raise RuntimeError(
-                    "encode_inventory_burn_packed_calldata diverged from "
-                    f"Solidity ABI ({path_name})"
+                    f"unsupported inventory_call_style for benchmark: {inv_bench_style!r}"
                 )
 
             bench_max_fee = max(
@@ -4068,7 +4233,10 @@ def run_dynamic_pbs_drill_on_w3(
 
         bench_low_fee = int(regime_fees["regime_low_base_fee"]["scenario_base_fee_wei"])
         inv_bench_result: dict[str, Any] | None = None
-        if validated["execute_inventory_onchain"] and validated["inventory_call_style"] == "packed":
+        if validated["execute_inventory_onchain"] and validated["inventory_call_style"] in (
+            "packed",
+            "raw_fallback",
+        ):
             inv_bench_fee = bench_low_fee
             if inventory_candidate is not None:
                 max_p_inv = _max_profitable_base_fee_wei(inventory_candidate, eth_redeemed_wei)
@@ -4198,6 +4366,11 @@ def run_dynamic_pbs_drill_on_w3(
             "fund_minipools_wei": resolved_fund_minipools_wei,
             "minipools_provenance": minipools_provenance,
             "use_access_list": use_access_list,
+            **(
+                {"inventory_allow_canonical_minipool_codehash": True}
+                if validated["inventory_allow_canonical_minipool_codehash"]
+                else {}
+            ),
             "inventory": inv_bench_result,
             "atomic_ekubo": atomic_ekubo_bench_result,
             "atomic_wsteth_two_hop": atomic_twohop_bench_result,
@@ -4272,8 +4445,13 @@ def run_dynamic_pbs_drill_on_w3(
             "inventory_refill_cost_bps": refill_bps,
             "auto_bracket_crossover": validated["auto_bracket_crossover"],
             **(
-                {"inventory_call_style": "packed"}
-                if validated["inventory_call_style"] == "packed"
+                {"inventory_call_style": validated["inventory_call_style"]}
+                if validated["inventory_call_style"] in ("packed", "raw_fallback")
+                else {}
+            ),
+            **(
+                {"inventory_allow_canonical_minipool_codehash": True}
+                if validated["inventory_allow_canonical_minipool_codehash"]
                 else {}
             ),
             **(
@@ -4431,9 +4609,10 @@ def run_reth_dynamic_pbs_drill(
     revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
     verify_both_atomic_paths: bool = False,
     execute_inventory_onchain: bool = False,
-    inventory_call_style: Literal["exact", "packed"] = "exact",
+    inventory_call_style: InventoryCallStyle = "exact",
     atomic_call_style: Literal["struct", "packed"] = "struct",
     inventory_sentinel_wei: int = 1,
+    inventory_allow_canonical_minipool_codehash: bool = False,
     fund_minipools_wei: int = 0,
     benchmark_minipool_gas_increment: bool = False,
 ) -> dict[str, Any]:
@@ -4464,6 +4643,7 @@ def run_reth_dynamic_pbs_drill(
         inventory_call_style=inventory_call_style,
         atomic_call_style=atomic_call_style,
         inventory_sentinel_wei=inventory_sentinel_wei,
+        inventory_allow_canonical_minipool_codehash=inventory_allow_canonical_minipool_codehash,
         fund_minipools_wei=fund_minipools_wei,
         benchmark_minipool_gas_increment=benchmark_minipool_gas_increment,
     )
@@ -4524,6 +4704,9 @@ def run_reth_dynamic_pbs_drill(
             inventory_call_style=validated["inventory_call_style"],
             atomic_call_style=validated["atomic_call_style"],
             inventory_sentinel_wei=validated["inventory_sentinel_wei"],
+            inventory_allow_canonical_minipool_codehash=validated[
+                "inventory_allow_canonical_minipool_codehash"
+            ],
             fund_minipools_wei=validated["fund_minipools_wei"],
             benchmark_minipool_gas_increment=validated["benchmark_minipool_gas_increment"],
         )
@@ -4637,7 +4820,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Opt-in: deploy OasisInventoryBurnExecutor, fund from a non-DEX Ethereum Mainnet "
             "rETH vault before snapshotting, and execute executeInventoryBurnExact (or "
-            "executeInventoryBurnPacked / Packed1 / Packed2 with --inventory-call-style packed) "
+            "executeInventoryBurnPacked / Packed1 / Packed2 with --inventory-call-style packed, "
+            "or raw-bytes fallback() 33B/53B/73B with --inventory-call-style raw_fallback) "
             "on Osaka Anvil in regime_high_base_fee_inventory with 0-wei residual and warm dust "
             "sentinel verification."
         ),
@@ -4648,8 +4832,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="exact",
         help=(
             "Inventory burn calldata encoding: 'exact' (Wave 38 default, "
-            "executeInventoryBurnExact) or 'packed' (executeInventoryBurnPacked 68B 0d / "
-            "executeInventoryBurnPacked1 100B 1d / executeInventoryBurnPacked2 132B 2d)."
+            "executeInventoryBurnExact), 'packed' (executeInventoryBurnPacked 68B 0d / "
+            "executeInventoryBurnPacked1 100B 1d / executeInventoryBurnPacked2 132B 2d), or "
+            "'raw_fallback' (Wave 46 ultra-compact raw-bytes fallback() 33B 0d / 53B 1d / 73B 2d)."
+        ),
+    )
+    parser.add_argument(
+        "--inventory-allow-canonical-minipool-codehash",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: enable OasisInventoryBurnExecutor.setAllowCanonicalMinipoolCodehash(True) "
+            "while keeping enforceMinipoolAllowlist=True and skipping "
+            "setApprovedMinipool(mp, True) calls to exercise the zero-SLOAD canonical "
+            "Rocket Pool EXTCODEHASH verification path."
         ),
     )
     parser.add_argument(
@@ -4731,6 +4927,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         inventory_call_style=args.inventory_call_style,
         atomic_call_style=args.atomic_call_style,
         inventory_sentinel_wei=args.inventory_sentinel_wei,
+        inventory_allow_canonical_minipool_codehash=args.inventory_allow_canonical_minipool_codehash,
         fund_minipools_wei=args.fund_minipools_wei,
         benchmark_minipool_gas_increment=args.benchmark_minipool_gas_increment,
     )

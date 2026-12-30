@@ -37,6 +37,12 @@ from scripts.probe_reth_deposit_pool_inflows import (
     compute_max_burnable_reth_wei,
     verify_reth_deposit_pool_probe_report,
 )
+from scripts.probe_reth_eip4895_withdrawals import (
+    PROBE_SCHEMA as EIP4895_PROBE_SCHEMA,
+)
+from scripts.probe_reth_eip4895_withdrawals import (
+    verify_eip4895_withdrawal_probe_report,
+)
 from scripts.run_opportunity_radar import main as radar_main
 from scripts.run_opportunity_radar import run_radar
 from scripts.scan_reth_active_minipools import (
@@ -6450,6 +6456,316 @@ def test_opportunity_radar_refuses_tampered_wave45_minipool_scan(
             "--bench-iters",
             "5",
             "--reth-minipool-scan-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave46_eip4895_probe_body() -> dict[str, Any]:
+    """Build an unsealed Wave 46 oasis.reth-eip4895-withdrawal-probe.v1 report body."""
+    gwei = 10**9
+    eth = 10**18
+    mm_addr = "0xe54b8c6437f78979d4b587966f0c11b08e333c9e"
+    from_blk = 26_743_825
+    to_blk = 26_743_834
+    from_hash = "0x" + sha256_hex(b"w46-blk-26743825")
+    mid_hash = "0x" + sha256_hex(b"w46-blk-26743827")
+    to_hash = "0x" + sha256_hex(b"w46-blk-26743834")
+    evidence = [
+        {
+            "id": i,
+            "stage": "probe",
+            "method": "eth_getBlockByNumber" if i <= 12 else "eth_call",
+            "status_code": 200,
+            "request_sha256": sha256_hex(f"w46-eip-req-{i}".encode()),
+            "response_sha256": sha256_hex(f"w46-eip-resp-{i}".encode()),
+        }
+        for i in range(1, 17)
+    ]
+    w1_gwei = 50_000_000  # 0.05 ETH
+    w2_gwei = 120_000_000  # 0.12 ETH
+    w3_gwei = 250_000_000  # 0.25 ETH
+    w4_gwei = 8_000_000_000  # 8.0 ETH full exit
+    sweep_wei = (w1_gwei + w2_gwei + w3_gwei) * gwei
+    total_wei = sweep_wei + w4_gwei * gwei
+    return {
+        "schema": EIP4895_PROBE_SCHEMA,
+        "provenance": {
+            "chain_id": 1,
+            "rpc_url_redacted": "https://ethereum-rpc.publicnode.com",
+            "rocket_storage_address": ROCKET_STORAGE_ADDRESS,
+            "minipool_manager_address": mm_addr,
+            "reth_address": RETH_TOKEN_ADDRESS,
+            "multicall3_address": MULTICALL3_ADDRESS,
+            "from_block": from_blk,
+            "to_block": to_blk,
+            "from_block_hash": from_hash,
+            "to_block_hash": to_hash,
+            "to_block_timestamp": 1_795_100_120,
+            "block_count": 10,
+            "requests_used": 16,
+            "rpc_cost_usd_micros": 0,
+            "evidence_count": 16,
+            "evidence_digest_sha256": sha256_hex(canonical_json(evidence)),
+        },
+        "withdrawal_summary": {
+            "total_eip4895_withdrawals": 160,
+            "unique_withdrawal_addresses": 158,
+            "rp_minipool_withdrawals": 4,
+            "rp_unique_minipools_hit": 4,
+            "rp_rewards_sweep_count": 3,
+            "rp_full_exit_ge_8eth_count": 1,
+            "rp_withdrawal_share_bps": (4 * 10_000) // 160,
+            "total_rp_withdrawal_eth_wei": str(total_wei),
+            "rp_rewards_sweep_eth_wei": str(sweep_wei),
+            "median_rp_rewards_sweep_eth_wei": str(w2_gwei * gwei),
+            "max_rp_rewards_sweep_eth_wei": str(w3_gwei * gwei),
+            "total_ether_deposited_logs": 5,
+            "total_tokens_burned_logs": 3,
+        },
+        "cooccurrence_summary": {
+            "blocks_with_0_rp_sweeps": 8,
+            "blocks_with_1_rp_sweep": 1,
+            "blocks_with_2_rp_sweeps": 1,
+            "blocks_with_3_rp_sweeps": 0,
+            "blocks_with_4plus_rp_sweeps": 0,
+            "max_rp_sweeps_in_single_block": 2,
+            "multi_sweep_blocks_ge_2": 1,
+        },
+        "capture_lag_summary": {
+            "max_lag_blocks": 20,
+            "paired_rewards_sweeps": 2,
+            "unpaired_rewards_sweeps": 1,
+            "same_tx_burn_paired_count": 2,
+            "paired_same_block_h0": 1,
+            "paired_within_1_block": 2,
+            "paired_within_5_blocks": 2,
+            "same_block_capture_share_bps": (1 * 10_000) // 3,
+            "within_1_block_capture_share_bps": (2 * 10_000) // 3,
+            "within_5_block_capture_share_bps": (2 * 10_000) // 3,
+            "lag_blocks_stats": {
+                "n": 2,
+                "min": 0,
+                "p25": 0,
+                "median": 0,
+                "p75": 1,
+                "max": 1,
+            },
+        },
+        "withdrawal_events": [
+            {
+                "block_number": from_blk,
+                "block_hash": from_hash,
+                "withdrawal_index": 1001,
+                "validator_index": 50001,
+                "minipool_address": "0x" + "11" * 20,
+                "amount_gwei": str(w1_gwei),
+                "amount_wei": str(w1_gwei * gwei),
+                "is_rewards_sweep": True,
+                "paired_deposit_block": from_blk,
+                "paired_deposit_tx_hash": "0x" + sha256_hex(b"w46-tx-1"),
+                "paired_deposit_eth_wei": str(32_250_000 * gwei),
+                "same_tx_burn_paired": True,
+                "lag_blocks": 0,
+            },
+            {
+                "block_number": 26_743_827,
+                "block_hash": mid_hash,
+                "withdrawal_index": 1033,
+                "validator_index": 50002,
+                "minipool_address": "0x" + "22" * 20,
+                "amount_gwei": str(w2_gwei),
+                "amount_wei": str(w2_gwei * gwei),
+                "is_rewards_sweep": True,
+                "paired_deposit_block": 26_743_828,
+                "paired_deposit_tx_hash": "0x" + sha256_hex(b"w46-tx-2"),
+                "paired_deposit_eth_wei": str(77_400_000 * gwei),
+                "same_tx_burn_paired": True,
+                "lag_blocks": 1,
+            },
+            {
+                "block_number": 26_743_827,
+                "block_hash": mid_hash,
+                "withdrawal_index": 1034,
+                "validator_index": 50003,
+                "minipool_address": "0x" + "33" * 20,
+                "amount_gwei": str(w3_gwei),
+                "amount_wei": str(w3_gwei * gwei),
+                "is_rewards_sweep": True,
+                "paired_deposit_block": None,
+                "paired_deposit_tx_hash": None,
+                "paired_deposit_eth_wei": None,
+                "same_tx_burn_paired": False,
+                "lag_blocks": None,
+            },
+            {
+                "block_number": to_blk,
+                "block_hash": to_hash,
+                "withdrawal_index": 1140,
+                "validator_index": 50004,
+                "minipool_address": "0x" + "44" * 20,
+                "amount_gwei": str(w4_gwei),
+                "amount_wei": str(8 * eth),
+                "is_rewards_sweep": False,
+                "paired_deposit_block": None,
+                "paired_deposit_tx_hash": None,
+                "paired_deposit_eth_wei": None,
+                "same_tx_burn_paired": False,
+                "lag_blocks": None,
+            },
+        ],
+        "evidence": evidence,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def test_opportunity_radar_wave46_eip4895_probe_ingests_and_is_optional(tmp_path: Path) -> None:
+    now_ms = 1_795_100_000_000
+    body = _sample_wave46_eip4895_probe_body()
+    sealed_bytes = _seal_report(body)
+    sealed_doc = json.loads(sealed_bytes)
+    assert verify_eip4895_withdrawal_probe_report(sealed_doc) is True
+
+    artifact_path = tmp_path / "reth_eip4895_probe.json"
+    artifact_path.write_bytes(sealed_bytes)
+
+    out_with = tmp_path / "radar_with_eip4895_probe"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_with),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+            "--reth-eip4895-probe-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 0
+    report = json.loads((out_with / "radar_report.json").read_bytes())
+    manifest = json.loads((out_with / "evidence_manifest.json").read_bytes())
+    _assert_no_floats(report["reth_eip4895_probe"])
+    ep = report["reth_eip4895_probe"]
+    assert ep["available"] is True
+    assert ep["schema"] == EIP4895_PROBE_SCHEMA
+    assert ep["report_sha256"] == sealed_doc["report_sha256"]
+    assert manifest["reth_eip4895_probe_sha256"] == sealed_doc["report_sha256"]
+    assert ep["provenance"]["block_count"] == 10
+    assert ep["withdrawal_summary"]["rp_rewards_sweep_count"] == 3
+    assert ep["withdrawal_summary"]["rp_full_exit_ge_8eth_count"] == 1
+    assert ep["cooccurrence_summary"]["multi_sweep_blocks_ge_2"] == 1
+    assert ep["capture_lag_summary"]["paired_same_block_h0"] == 1
+    assert ep["capture_lag_summary"]["paired_within_1_block"] == 2
+    assert ep["capture_lag_summary"]["same_tx_burn_paired_count"] == 2
+    assert ep["execution_eligible"] is False
+    assert ep["release_permitted"] is False
+    assert ep["promotion_evaluated"] is False
+    assert ep["counts_toward_direct_5bps_gate"] is False
+
+    # Omission backward compatibility: no reth_eip4895_probe key in report or manifest.
+    out_without = tmp_path / "radar_without_eip4895_probe"
+    code_omitted = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_without),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+        ]
+    )
+    assert code_omitted == 0
+    rep_omitted = json.loads((out_without / "radar_report.json").read_bytes())
+    man_omitted = json.loads((out_without / "evidence_manifest.json").read_bytes())
+    assert "reth_eip4895_probe" not in rep_omitted
+    assert "reth_eip4895_probe_sha256" not in man_omitted
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_direct_gate",
+        "float_requests",
+        "zero_manager_addr",
+        "nonzero_rpc_cost",
+        "bad_gwei_wei_modulus",
+        "bad_cooccurrence_sum",
+        "bad_multi_sweep_ge_2",
+        "bad_capture_share_bps",
+        "bad_lag_quantiles",
+        "bad_evidence_digest",
+        "bad_event_gwei_math",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave46_eip4895_probe(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = copy.deepcopy(_sample_wave46_eip4895_probe_body())
+    artifact_path = tmp_path / f"bad_w46_ep_{tamper_case}.json"
+
+    if tamper_case == "float_requests":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(raw.replace(b'"requests_used":16', b'"requests_used":16.5'))
+    elif tamper_case == "bad_sha256":
+        sealed = json.loads(_seal_report(body))
+        sealed["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(sealed))
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-eip4895-withdrawal-probe.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "zero_manager_addr":
+            body["provenance"]["minipool_manager_address"] = ZERO_ADDRESS
+        elif tamper_case == "nonzero_rpc_cost":
+            body["provenance"]["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "bad_gwei_wei_modulus":
+            body["withdrawal_summary"]["rp_rewards_sweep_eth_wei"] = str(
+                int(body["withdrawal_summary"]["rp_rewards_sweep_eth_wei"], 10) + 1
+            )
+        elif tamper_case == "bad_cooccurrence_sum":
+            body["cooccurrence_summary"]["blocks_with_0_rp_sweeps"] = 99
+        elif tamper_case == "bad_multi_sweep_ge_2":
+            body["cooccurrence_summary"]["multi_sweep_blocks_ge_2"] = 0
+        elif tamper_case == "bad_capture_share_bps":
+            body["capture_lag_summary"]["same_block_capture_share_bps"] = 9_999
+        elif tamper_case == "bad_lag_quantiles":
+            body["capture_lag_summary"]["lag_blocks_stats"]["max"] = 5
+        elif tamper_case == "bad_evidence_digest":
+            body["provenance"]["evidence_digest_sha256"] = "f" * 64
+        elif tamper_case == "bad_event_gwei_math":
+            body["withdrawal_events"][0]["amount_wei"] = "50000000"
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w46_ep_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795100000000",
+            "--bench-iters",
+            "5",
+            "--reth-eip4895-probe-json",
             str(artifact_path),
         ]
     )

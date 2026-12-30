@@ -599,6 +599,95 @@ _MINIPOOL_SCAN_CANDIDATE_KEYS = frozenset(
         "node_fee_wad",
     }
 )
+_EIP4895_PROBE_SCHEMA = "oasis.reth-eip4895-withdrawal-probe.v1"
+_EIP4895_PROBE_GWEI_TO_WEI = 10**9
+_EIP4895_PROBE_REWARDS_MAX_WEI = 8 * 10**18
+_EIP4895_PROBE_MAX_WITHDRAWALS_PER_BLOCK = 16
+_EIP4895_PROBE_BLOCK_COUNT_MIN = 1
+_EIP4895_PROBE_BLOCK_COUNT_MAX = 240
+_EIP4895_PROBE_MAX_LAG_MIN = 1
+_EIP4895_PROBE_MAX_LAG_MAX = 240
+_EIP4895_PROBE_MAX_RETAINED_EVENTS = 256
+_EIP4895_PROBE_PROVENANCE_KEYS = frozenset(
+    {
+        "chain_id",
+        "rpc_url_redacted",
+        "rocket_storage_address",
+        "minipool_manager_address",
+        "reth_address",
+        "multicall3_address",
+        "from_block",
+        "to_block",
+        "from_block_hash",
+        "to_block_hash",
+        "to_block_timestamp",
+        "block_count",
+        "requests_used",
+        "rpc_cost_usd_micros",
+        "evidence_count",
+        "evidence_digest_sha256",
+    }
+)
+_EIP4895_PROBE_WITHDRAWAL_SUMMARY_KEYS = frozenset(
+    {
+        "total_eip4895_withdrawals",
+        "unique_withdrawal_addresses",
+        "rp_minipool_withdrawals",
+        "rp_unique_minipools_hit",
+        "rp_rewards_sweep_count",
+        "rp_full_exit_ge_8eth_count",
+        "rp_withdrawal_share_bps",
+        "total_rp_withdrawal_eth_wei",
+        "rp_rewards_sweep_eth_wei",
+        "median_rp_rewards_sweep_eth_wei",
+        "max_rp_rewards_sweep_eth_wei",
+        "total_ether_deposited_logs",
+        "total_tokens_burned_logs",
+    }
+)
+_EIP4895_PROBE_COOCCURRENCE_KEYS = frozenset(
+    {
+        "blocks_with_0_rp_sweeps",
+        "blocks_with_1_rp_sweep",
+        "blocks_with_2_rp_sweeps",
+        "blocks_with_3_rp_sweeps",
+        "blocks_with_4plus_rp_sweeps",
+        "max_rp_sweeps_in_single_block",
+        "multi_sweep_blocks_ge_2",
+    }
+)
+_EIP4895_PROBE_CAPTURE_LAG_KEYS = frozenset(
+    {
+        "max_lag_blocks",
+        "paired_rewards_sweeps",
+        "unpaired_rewards_sweeps",
+        "same_tx_burn_paired_count",
+        "paired_same_block_h0",
+        "paired_within_1_block",
+        "paired_within_5_blocks",
+        "same_block_capture_share_bps",
+        "within_1_block_capture_share_bps",
+        "within_5_block_capture_share_bps",
+        "lag_blocks_stats",
+    }
+)
+_EIP4895_PROBE_EVENT_ROW_KEYS = frozenset(
+    {
+        "block_number",
+        "block_hash",
+        "withdrawal_index",
+        "validator_index",
+        "minipool_address",
+        "amount_gwei",
+        "amount_wei",
+        "is_rewards_sweep",
+        "paired_deposit_block",
+        "paired_deposit_tx_hash",
+        "paired_deposit_eth_wei",
+        "same_tx_burn_paired",
+        "lag_blocks",
+    }
+)
 _GWEI_DECIMAL_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -6302,6 +6391,461 @@ def _ingest_reth_minipool_scan(path: Path) -> dict[str, Any]:
     }
 
 
+def _validate_eip4895_probe_provenance(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _EIP4895_PROBE_PROVENANCE_KEYS:
+        raise ValueError(f"{label} must carry exact provenance keys")
+    chain_id = _reth_req_nonneg_int(raw, "chain_id", label)
+    if chain_id != 1:
+        raise ValueError(f"{label}.chain_id must be 1")
+    rpc_url = _validate_clean_nonempty_str(raw.get("rpc_url_redacted"), f"{label}.rpc_url_redacted")
+    if not rpc_url.startswith("https://") or any(ch.isspace() or ch in "?#@" for ch in rpc_url):
+        raise ValueError(f"{label}.rpc_url_redacted must be a redacted https URL")
+    if raw.get("rocket_storage_address") != _DEPOSIT_PROBE_ROCKET_STORAGE:
+        raise ValueError(f"{label}.rocket_storage_address mismatch")
+    mm_addr = raw.get("minipool_manager_address")
+    if (
+        type(mm_addr) is not str
+        or _DEPOSIT_PROBE_ADDR_RE.fullmatch(mm_addr) is None
+        or mm_addr == _DEPOSIT_PROBE_ZERO_ADDR
+    ):
+        raise ValueError(
+            f"{label}.minipool_manager_address must be a non-zero lowercase hex address"
+        )
+    if raw.get("reth_address") != _DEPOSIT_PROBE_RETH_ADDRESS:
+        raise ValueError(f"{label}.reth_address mismatch")
+    if raw.get("multicall3_address") != _MINIPOOL_SCAN_MULTICALL3:
+        raise ValueError(f"{label}.multicall3_address mismatch")
+    from_block = _reth_req_nonneg_int(raw, "from_block", label)
+    to_block = _reth_req_nonneg_int(raw, "to_block", label)
+    if from_block > to_block:
+        raise ValueError(f"{label}.from_block exceeds to_block")
+    from_hash = raw.get("from_block_hash")
+    to_hash = raw.get("to_block_hash")
+    if (
+        type(from_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(from_hash) is None
+        or from_hash == _DEPOSIT_PROBE_ZERO_HASH32
+    ):
+        raise ValueError(f"{label}.from_block_hash must be a non-zero lowercase 32-byte hex hash")
+    if (
+        type(to_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(to_hash) is None
+        or to_hash == _DEPOSIT_PROBE_ZERO_HASH32
+    ):
+        raise ValueError(f"{label}.to_block_hash must be a non-zero lowercase 32-byte hex hash")
+    if from_block == to_block and from_hash != to_hash:
+        raise ValueError(f"{label}.from_block_hash must equal to_block_hash for 1-block window")
+    if from_block < to_block and from_hash == to_hash:
+        raise ValueError(f"{label}.from_block_hash must differ from to_block_hash across blocks")
+    to_ts = _reth_req_nonneg_int(raw, "to_block_timestamp", label)
+    if to_ts < 1:
+        raise ValueError(f"{label}.to_block_timestamp must be >= 1")
+    block_count = _reth_req_nonneg_int(raw, "block_count", label)
+    if (
+        not (_EIP4895_PROBE_BLOCK_COUNT_MIN <= block_count <= _EIP4895_PROBE_BLOCK_COUNT_MAX)
+        or block_count != to_block - from_block + 1
+    ):
+        raise ValueError(f"{label}.block_count invalid or conflicts with from_block..to_block")
+    requests_used = _reth_req_nonneg_int(raw, "requests_used", label)
+    if requests_used < 1:
+        raise ValueError(f"{label}.requests_used must be >= 1")
+    rpc_cost = _reth_req_nonneg_int(raw, "rpc_cost_usd_micros", label)
+    if rpc_cost != 0:
+        raise ValueError(f"{label}.rpc_cost_usd_micros must be 0")
+    evidence_count = _reth_req_nonneg_int(raw, "evidence_count", label)
+    if evidence_count != requests_used:
+        raise ValueError(f"{label}.evidence_count must equal requests_used")
+    evidence_digest = _reth_req_sha256(raw, "evidence_digest_sha256", label)
+    return {
+        "chain_id": 1,
+        "rpc_url_redacted": rpc_url,
+        "rocket_storage_address": _DEPOSIT_PROBE_ROCKET_STORAGE,
+        "minipool_manager_address": mm_addr,
+        "reth_address": _DEPOSIT_PROBE_RETH_ADDRESS,
+        "multicall3_address": _MINIPOOL_SCAN_MULTICALL3,
+        "from_block": from_block,
+        "to_block": to_block,
+        "from_block_hash": from_hash,
+        "to_block_hash": to_hash,
+        "to_block_timestamp": to_ts,
+        "block_count": block_count,
+        "requests_used": requests_used,
+        "rpc_cost_usd_micros": 0,
+        "evidence_count": evidence_count,
+        "evidence_digest_sha256": evidence_digest,
+    }
+
+
+def _validate_eip4895_probe_summaries(
+    raw_ws: Any,
+    raw_co: Any,
+    raw_lag: Any,
+    *,
+    block_count: int,
+    label: str,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    ws_label = f"{label}.withdrawal_summary"
+    co_label = f"{label}.cooccurrence_summary"
+    lag_label = f"{label}.capture_lag_summary"
+    if not isinstance(raw_ws, dict) or set(raw_ws) != _EIP4895_PROBE_WITHDRAWAL_SUMMARY_KEYS:
+        raise ValueError(f"{ws_label} must carry exact withdrawal_summary keys")
+    if not isinstance(raw_co, dict) or set(raw_co) != _EIP4895_PROBE_COOCCURRENCE_KEYS:
+        raise ValueError(f"{co_label} must carry exact cooccurrence_summary keys")
+    if not isinstance(raw_lag, dict) or set(raw_lag) != _EIP4895_PROBE_CAPTURE_LAG_KEYS:
+        raise ValueError(f"{lag_label} must carry exact capture_lag_summary keys")
+
+    total_w = _reth_req_nonneg_int(raw_ws, "total_eip4895_withdrawals", ws_label)
+    uniq_addr = _reth_req_nonneg_int(raw_ws, "unique_withdrawal_addresses", ws_label)
+    rp_w = _reth_req_nonneg_int(raw_ws, "rp_minipool_withdrawals", ws_label)
+    rp_uniq = _reth_req_nonneg_int(raw_ws, "rp_unique_minipools_hit", ws_label)
+    rp_sweeps = _reth_req_nonneg_int(raw_ws, "rp_rewards_sweep_count", ws_label)
+    rp_exits = _reth_req_nonneg_int(raw_ws, "rp_full_exit_ge_8eth_count", ws_label)
+    rp_share_bps = _reth_req_bps_int(raw_ws, "rp_withdrawal_share_bps", ws_label)
+    tot_rp_wei_s = _reth_req_uint_str(raw_ws, "total_rp_withdrawal_eth_wei", ws_label)
+    sweep_wei_s = _reth_req_uint_str(raw_ws, "rp_rewards_sweep_eth_wei", ws_label)
+    med_sweep_s = _reth_opt_uint_str(raw_ws, "median_rp_rewards_sweep_eth_wei", ws_label)
+    max_sweep_s = _reth_req_uint_str(raw_ws, "max_rp_rewards_sweep_eth_wei", ws_label)
+    dep_logs = _reth_req_nonneg_int(raw_ws, "total_ether_deposited_logs", ws_label)
+    burn_logs = _reth_req_nonneg_int(raw_ws, "total_tokens_burned_logs", ws_label)
+
+    if (
+        total_w > block_count * _EIP4895_PROBE_MAX_WITHDRAWALS_PER_BLOCK
+        or uniq_addr > total_w
+        or (uniq_addr == 0) != (total_w == 0)
+        or rp_w > total_w
+        or rp_uniq > rp_w
+        or rp_uniq > uniq_addr
+        or (rp_uniq == 0) != (rp_w == 0)
+        or rp_sweeps + rp_exits > rp_w
+        or rp_share_bps != _inflow_share_bps(rp_w, total_w)
+    ):
+        raise ValueError(f"{ws_label} count or share invariants violated")
+
+    tot_rp_wei = int(tot_rp_wei_s, 10)
+    sweep_wei = int(sweep_wei_s, 10)
+    max_sweep_wei = int(max_sweep_s, 10)
+    if (
+        tot_rp_wei % _EIP4895_PROBE_GWEI_TO_WEI != 0
+        or sweep_wei % _EIP4895_PROBE_GWEI_TO_WEI != 0
+        or max_sweep_wei % _EIP4895_PROBE_GWEI_TO_WEI != 0
+        or sweep_wei > tot_rp_wei
+        or tot_rp_wei - sweep_wei < rp_exits * _EIP4895_PROBE_REWARDS_MAX_WEI
+        or (rp_exits == 0 and tot_rp_wei != sweep_wei)
+    ):
+        raise ValueError(f"{ws_label} Gwei->Wei or sweep/exit volume invariants violated")
+
+    if rp_sweeps == 0:
+        if sweep_wei != 0 or med_sweep_s is not None or max_sweep_wei != 0:
+            raise ValueError(f"{ws_label} empty rewards sweep set must have zero totals and null")
+    else:
+        if med_sweep_s is None or max_sweep_wei <= 0:
+            raise ValueError(f"{ws_label} non-empty rewards sweep set requires median and max")
+        med_sweep_wei = int(med_sweep_s, 10)
+        if (
+            med_sweep_wei % _EIP4895_PROBE_GWEI_TO_WEI != 0
+            or not (
+                _EIP4895_PROBE_GWEI_TO_WEI
+                <= med_sweep_wei
+                <= max_sweep_wei
+                < _EIP4895_PROBE_REWARDS_MAX_WEI
+            )
+            or sweep_wei < rp_sweeps * _EIP4895_PROBE_GWEI_TO_WEI
+            or sweep_wei < max_sweep_wei
+            or sweep_wei > max_sweep_wei * rp_sweeps
+        ):
+            raise ValueError(f"{ws_label} rewards sweep median/max ordering violated")
+        if rp_sweeps == 1 and not (med_sweep_wei == max_sweep_wei == sweep_wei):
+            raise ValueError(f"{ws_label} single rewards sweep must have median == max == total")
+
+    b0 = _reth_req_nonneg_int(raw_co, "blocks_with_0_rp_sweeps", co_label)
+    b1 = _reth_req_nonneg_int(raw_co, "blocks_with_1_rp_sweep", co_label)
+    b2 = _reth_req_nonneg_int(raw_co, "blocks_with_2_rp_sweeps", co_label)
+    b3 = _reth_req_nonneg_int(raw_co, "blocks_with_3_rp_sweeps", co_label)
+    b4 = _reth_req_nonneg_int(raw_co, "blocks_with_4plus_rp_sweeps", co_label)
+    max_in_blk = _reth_req_nonneg_int(raw_co, "max_rp_sweeps_in_single_block", co_label)
+    multi_ge_2 = _reth_req_nonneg_int(raw_co, "multi_sweep_blocks_ge_2", co_label)
+
+    if (
+        b0 + b1 + b2 + b3 + b4 != block_count
+        or multi_ge_2 != b2 + b3 + b4
+        or max_in_blk > _EIP4895_PROBE_MAX_WITHDRAWALS_PER_BLOCK
+        or max_in_blk > rp_sweeps
+    ):
+        raise ValueError(f"{co_label} block partition or max_rp_sweeps_in_single_block violated")
+    if (
+        (b4 > 0 and max_in_blk < 4)
+        or (b4 == 0 and b3 > 0 and max_in_blk != 3)
+        or (b4 == 0 and b3 == 0 and b2 > 0 and max_in_blk != 2)
+        or (b4 == 0 and b3 == 0 and b2 == 0 and b1 > 0 and max_in_blk != 1)
+        or (b4 == 0 and b3 == 0 and b2 == 0 and b1 == 0 and max_in_blk != 0)
+    ):
+        raise ValueError(f"{co_label} max_rp_sweeps_in_single_block conflicts with buckets")
+    base_sweeps = b1 + 2 * b2 + 3 * b3
+    if b4 == 0:
+        if rp_sweeps != base_sweeps:
+            raise ValueError(f"{co_label} bucket sum conflicts with rp_rewards_sweep_count")
+    else:
+        if not (base_sweeps + 4 * b4 <= rp_sweeps <= base_sweeps + b4 * max_in_blk):
+            raise ValueError(f"{co_label} 4+ bucket bounds conflict with rp_rewards_sweep_count")
+        if b4 == 1 and rp_sweeps != base_sweeps + max_in_blk:
+            raise ValueError(f"{co_label} single 4+ bucket conflicts with max_rp_sweeps")
+
+    max_lag = _reth_req_nonneg_int(raw_lag, "max_lag_blocks", lag_label)
+    if not (_EIP4895_PROBE_MAX_LAG_MIN <= max_lag <= _EIP4895_PROBE_MAX_LAG_MAX):
+        raise ValueError(
+            f"{lag_label}.max_lag_blocks must be in "
+            f"{_EIP4895_PROBE_MAX_LAG_MIN}..{_EIP4895_PROBE_MAX_LAG_MAX}"
+        )
+    paired = _reth_req_nonneg_int(raw_lag, "paired_rewards_sweeps", lag_label)
+    unpaired = _reth_req_nonneg_int(raw_lag, "unpaired_rewards_sweeps", lag_label)
+    same_tx_burn = _reth_req_nonneg_int(raw_lag, "same_tx_burn_paired_count", lag_label)
+    h0 = _reth_req_nonneg_int(raw_lag, "paired_same_block_h0", lag_label)
+    w1 = _reth_req_nonneg_int(raw_lag, "paired_within_1_block", lag_label)
+    w5 = _reth_req_nonneg_int(raw_lag, "paired_within_5_blocks", lag_label)
+    h0_bps = _reth_req_bps_int(raw_lag, "same_block_capture_share_bps", lag_label)
+    w1_bps = _reth_req_bps_int(raw_lag, "within_1_block_capture_share_bps", lag_label)
+    w5_bps = _reth_req_bps_int(raw_lag, "within_5_block_capture_share_bps", lag_label)
+
+    if (
+        not (0 <= h0 <= w1 <= w5 <= paired <= rp_sweeps)
+        or paired + unpaired != rp_sweeps
+        or same_tx_burn > paired
+        or (dep_logs == 0 and paired != 0)
+        or (burn_logs == 0 and same_tx_burn != 0)
+        or (max_lag <= 1 and w1 != paired)
+        or (max_lag <= 5 and w5 != paired)
+        or h0_bps != _inflow_share_bps(h0, rp_sweeps)
+        or w1_bps != _inflow_share_bps(w1, rp_sweeps)
+        or w5_bps != _inflow_share_bps(w5, rp_sweeps)
+    ):
+        raise ValueError(f"{lag_label} count or share invariants violated")
+
+    lag_stats = _validate_closeout_gas_quantiles(
+        raw_lag.get("lag_blocks_stats"), f"{lag_label}.lag_blocks_stats"
+    )
+    if lag_stats["n"] != paired:
+        raise ValueError(f"{lag_label}.lag_blocks_stats.n conflicts with paired_rewards_sweeps")
+    if paired > 0:
+        s_min = lag_stats["min"]
+        s_max = lag_stats["max"]
+        if (
+            type(s_min) is not int
+            or type(s_max) is not int
+            or s_max > max_lag
+            or (h0 > 0) != (s_min == 0)
+            or (h0 == paired) != (s_max == 0)
+            or (w1 > 0) != (s_min <= 1)
+            or (w1 == paired) != (s_max <= 1)
+            or (w5 > 0) != (s_min <= 5)
+            or (w5 == paired) != (s_max <= 5)
+        ):
+            raise ValueError(f"{lag_label}.lag_blocks_stats conflicts with lag counts/horizon")
+
+    ws_out = {
+        "total_eip4895_withdrawals": total_w,
+        "unique_withdrawal_addresses": uniq_addr,
+        "rp_minipool_withdrawals": rp_w,
+        "rp_unique_minipools_hit": rp_uniq,
+        "rp_rewards_sweep_count": rp_sweeps,
+        "rp_full_exit_ge_8eth_count": rp_exits,
+        "rp_withdrawal_share_bps": rp_share_bps,
+        "total_rp_withdrawal_eth_wei": tot_rp_wei_s,
+        "rp_rewards_sweep_eth_wei": sweep_wei_s,
+        "median_rp_rewards_sweep_eth_wei": med_sweep_s,
+        "max_rp_rewards_sweep_eth_wei": max_sweep_s,
+        "total_ether_deposited_logs": dep_logs,
+        "total_tokens_burned_logs": burn_logs,
+    }
+    co_out = {
+        "blocks_with_0_rp_sweeps": b0,
+        "blocks_with_1_rp_sweep": b1,
+        "blocks_with_2_rp_sweeps": b2,
+        "blocks_with_3_rp_sweeps": b3,
+        "blocks_with_4plus_rp_sweeps": b4,
+        "max_rp_sweeps_in_single_block": max_in_blk,
+        "multi_sweep_blocks_ge_2": multi_ge_2,
+    }
+    lag_out = {
+        "max_lag_blocks": max_lag,
+        "paired_rewards_sweeps": paired,
+        "unpaired_rewards_sweeps": unpaired,
+        "same_tx_burn_paired_count": same_tx_burn,
+        "paired_same_block_h0": h0,
+        "paired_within_1_block": w1,
+        "paired_within_5_blocks": w5,
+        "same_block_capture_share_bps": h0_bps,
+        "within_1_block_capture_share_bps": w1_bps,
+        "within_5_block_capture_share_bps": w5_bps,
+        "lag_blocks_stats": lag_stats,
+    }
+    return ws_out, co_out, lag_out
+
+
+def _validate_eip4895_probe_events(
+    raw_events: Any,
+    *,
+    provenance: dict[str, Any],
+    ws: dict[str, Any],
+    co: dict[str, Any],
+    lag: dict[str, Any],
+    label: str,
+) -> None:
+    expected_len = min(ws["rp_minipool_withdrawals"], _EIP4895_PROBE_MAX_RETAINED_EVENTS)
+    if not isinstance(raw_events, list) or len(raw_events) != expected_len:
+        raise ValueError(f"{label} must be a list of length {expected_len}")
+    from_block = provenance["from_block"]
+    to_block = provenance["to_block"]
+    max_lag = lag["max_lag_blocks"]
+    seen_hashes: dict[int, str] = {
+        from_block: provenance["from_block_hash"],
+        to_block: provenance["to_block_hash"],
+    }
+    prev_key: tuple[int, int] | None = None
+    for pos, row in enumerate(raw_events):
+        rlabel = f"{label}[{pos}]"
+        if not isinstance(row, dict) or set(row) != _EIP4895_PROBE_EVENT_ROW_KEYS:
+            raise ValueError(f"{rlabel} must carry exact withdrawal_event keys")
+        blk = _reth_req_nonneg_int(row, "block_number", rlabel)
+        if not (from_block <= blk <= to_block):
+            raise ValueError(f"{rlabel}.block_number out of range")
+        blk_hash = row.get("block_hash")
+        if (
+            type(blk_hash) is not str
+            or _DEPOSIT_PROBE_HASH32_RE.fullmatch(blk_hash) is None
+            or blk_hash == _DEPOSIT_PROBE_ZERO_HASH32
+        ):
+            raise ValueError(f"{rlabel}.block_hash invalid")
+        known_hash = seen_hashes.get(blk)
+        if known_hash is not None and known_hash != blk_hash:
+            raise ValueError(f"{rlabel}.block_hash conflicts with block provenance")
+        seen_hashes[blk] = blk_hash
+        w_idx = _reth_req_nonneg_int(row, "withdrawal_index", rlabel)
+        _ = _reth_req_nonneg_int(row, "validator_index", rlabel)
+        key = (blk, w_idx)
+        if prev_key is not None and key <= prev_key:
+            raise ValueError(f"{rlabel} violates strict ascending (block_number, withdrawal_index)")
+        prev_key = key
+        mp_addr = row.get("minipool_address")
+        if (
+            type(mp_addr) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(mp_addr) is None
+            or mp_addr == _DEPOSIT_PROBE_ZERO_ADDR
+        ):
+            raise ValueError(f"{rlabel}.minipool_address invalid")
+        amt_gwei = int(_reth_req_uint_str(row, "amount_gwei", rlabel), 10)
+        amt_wei = int(_reth_req_uint_str(row, "amount_wei", rlabel), 10)
+        if amt_wei != amt_gwei * _EIP4895_PROBE_GWEI_TO_WEI:
+            raise ValueError(f"{rlabel}.amount_wei != amount_gwei * 10**9")
+        is_sweep = row.get("is_rewards_sweep")
+        same_tx_burn = row.get("same_tx_burn_paired")
+        if type(is_sweep) is not bool or type(same_tx_burn) is not bool:
+            raise ValueError(f"{rlabel} boolean flags must be strict bools")
+        if is_sweep is not (0 < amt_wei < _EIP4895_PROBE_REWARDS_MAX_WEI):
+            raise ValueError(f"{rlabel}.is_rewards_sweep conflicts with amount_wei")
+        p_blk = row.get("paired_deposit_block")
+        p_tx = row.get("paired_deposit_tx_hash")
+        p_eth = row.get("paired_deposit_eth_wei")
+        p_lag = row.get("lag_blocks")
+        if p_blk is None:
+            if p_tx is not None or p_eth is not None or p_lag is not None or same_tx_burn:
+                raise ValueError(f"{rlabel} unpaired row carries non-null pairing fields")
+        else:
+            if (
+                ws["total_ether_deposited_logs"] == 0
+                or type(p_blk) is not int
+                or not (blk <= p_blk <= to_block)
+                or type(p_tx) is not str
+                or _DEPOSIT_PROBE_HASH32_RE.fullmatch(p_tx) is None
+                or p_tx == _DEPOSIT_PROBE_ZERO_HASH32
+                or _reth_opt_uint_str(row, "paired_deposit_eth_wei", rlabel) is None
+                or type(p_lag) is not int
+                or p_lag != p_blk - blk
+                or p_lag > max_lag
+                or (ws["total_tokens_burned_logs"] == 0 and same_tx_burn)
+            ):
+                raise ValueError(f"{rlabel} paired fields invalid")
+    if ws["rp_minipool_withdrawals"] <= _EIP4895_PROBE_MAX_RETAINED_EVENTS:
+        sweeps_per_blk: dict[int, int] = dict.fromkeys(range(from_block, to_block + 1), 0)
+        tot_wei = 0
+        sweep_wei = 0
+        sweep_cnt = 0
+        exit_cnt = 0
+        paired_cnt = 0
+        burn_cnt = 0
+        for row in raw_events:
+            amt = int(row["amount_wei"], 10)
+            tot_wei += amt
+            if row["is_rewards_sweep"]:
+                sweep_cnt += 1
+                sweep_wei += amt
+                sweeps_per_blk[row["block_number"]] += 1
+                if row["lag_blocks"] is not None:
+                    paired_cnt += 1
+                    if row["same_tx_burn_paired"]:
+                        burn_cnt += 1
+            elif amt >= _EIP4895_PROBE_REWARDS_MAX_WEI:
+                exit_cnt += 1
+        if (
+            sweep_cnt != ws["rp_rewards_sweep_count"]
+            or exit_cnt != ws["rp_full_exit_ge_8eth_count"]
+            or str(tot_wei) != ws["total_rp_withdrawal_eth_wei"]
+            or str(sweep_wei) != ws["rp_rewards_sweep_eth_wei"]
+            or sum(1 for c in sweeps_per_blk.values() if c >= 2) != co["multi_sweep_blocks_ge_2"]
+            or paired_cnt != lag["paired_rewards_sweeps"]
+            or burn_cnt != lag["same_tx_burn_paired_count"]
+        ):
+            raise ValueError(f"{label} rows conflict with summaries")
+
+
+def _ingest_reth_eip4895_probe(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(path, hash_key="report_sha256", label="reth eip4895 probe")
+    _require_nested_non_authority(doc, "reth eip4895 probe", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth eip4895 probe")
+    label = "reth_eip4895_probe"
+    if doc.get("schema") != _EIP4895_PROBE_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_EIP4895_PROBE_SCHEMA!r}")
+    provenance = _validate_eip4895_probe_provenance(doc.get("provenance"), f"{label}.provenance")
+    if "evidence" in doc:
+        raw_ev = doc["evidence"]
+        if (
+            not isinstance(raw_ev, list)
+            or len(raw_ev) != provenance["evidence_count"]
+            or sha256_hex(canonical_json(raw_ev)) != provenance["evidence_digest_sha256"]
+        ):
+            raise ValueError(f"{label}.evidence conflicts with provenance evidence digest/count")
+    withdrawal_summary, cooccurrence_summary, capture_lag_summary = (
+        _validate_eip4895_probe_summaries(
+            doc.get("withdrawal_summary"),
+            doc.get("cooccurrence_summary"),
+            doc.get("capture_lag_summary"),
+            block_count=provenance["block_count"],
+            label=label,
+        )
+    )
+    if "withdrawal_events" in doc:
+        _validate_eip4895_probe_events(
+            doc["withdrawal_events"],
+            provenance=provenance,
+            ws=withdrawal_summary,
+            co=cooccurrence_summary,
+            lag=capture_lag_summary,
+            label=f"{label}.withdrawal_events",
+        )
+    return {
+        "available": True,
+        "schema": _EIP4895_PROBE_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "provenance": provenance,
+        "withdrawal_summary": withdrawal_summary,
+        "cooccurrence_summary": cooccurrence_summary,
+        "capture_lag_summary": capture_lag_summary,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -6328,6 +6872,7 @@ def run_radar(
     reth_inflow_backtest_json: Path | None = None,
     reth_deposit_probe_json: Path | None = None,
     reth_minipool_scan_json: Path | None = None,
+    reth_eip4895_probe_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -6392,6 +6937,11 @@ def run_radar(
     reth_minipool_scan_report = (
         _ingest_reth_minipool_scan(reth_minipool_scan_json)
         if reth_minipool_scan_json is not None
+        else None
+    )
+    reth_eip4895_probe_report = (
+        _ingest_reth_eip4895_probe(reth_eip4895_probe_json)
+        if reth_eip4895_probe_json is not None
         else None
     )
 
@@ -6462,6 +7012,8 @@ def run_radar(
         report["reth_deposit_probe"] = reth_deposit_probe_report
     if reth_minipool_scan_report is not None:
         report["reth_minipool_scan"] = reth_minipool_scan_report
+    if reth_eip4895_probe_report is not None:
+        report["reth_eip4895_probe"] = reth_eip4895_probe_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -6508,6 +7060,8 @@ def run_radar(
         manifest["reth_deposit_probe_sha256"] = reth_deposit_probe_report["report_sha256"]
     if reth_minipool_scan_report is not None:
         manifest["reth_minipool_scan_sha256"] = reth_minipool_scan_report["report_sha256"]
+    if reth_eip4895_probe_report is not None:
+        manifest["reth_eip4895_probe_sha256"] = reth_eip4895_probe_report["report_sha256"]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -6629,6 +7183,15 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-active-minipool-scan.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-eip4895-probe-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional read-only Ethereum Mainnet EIP-4895 Rocket Pool minipool withdrawal "
+            "probe report JSON (oasis.reth-eip4895-withdrawal-probe.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -6657,6 +7220,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_inflow_backtest_json=args.reth_inflow_backtest_json,
             reth_deposit_probe_json=args.reth_deposit_probe_json,
             reth_minipool_scan_json=args.reth_minipool_scan_json,
+            reth_eip4895_probe_json=args.reth_eip4895_probe_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)
