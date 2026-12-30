@@ -4925,3 +4925,303 @@ def test_wave38_three_path_closeout_corrupt_sections_fail_closed_across_all_rout
             resp = client.get(route)
             assert resp.status_code == 503
             assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _valid_joint_verdict_rust_parity(
+    *,
+    blocks: int = 45,
+    divergent: bool = False,
+    median_rust_us: int = 92,
+) -> dict[str, Any]:
+    mismatched = 1 if divergent else 0
+    total_mm = 2 if divergent else 0
+    total_py = 7_150 * blocks
+    total_rust = median_rust_us * blocks
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks,
+        "blocks_all_exact": blocks - mismatched,
+        "blocks_mismatched": mismatched,
+        "total_stress_verdicts_compared": blocks * 4,
+        "total_crossovers_compared": blocks * 3,
+        "total_mismatches": total_mm,
+        "all_exact_matched": not divergent,
+        "median_python_us": 7_150,
+        "median_rust_us": median_rust_us,
+        "total_python_us": total_py,
+        "total_rust_us": total_rust,
+        "speedup_ratio": {"numerator": 3_575, "denominator": 46},
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _valid_penta_rust_parity(
+    *,
+    blocks: int = 45,
+    joint_verdict_divergent: bool = False,
+    median_rust_us: int = 92,
+) -> dict[str, Any]:
+    quad = _valid_quad_rust_parity(blocks=blocks, joint_block_divergent=False)
+    jv = _valid_joint_verdict_rust_parity(
+        blocks=blocks, divergent=joint_verdict_divergent, median_rust_us=median_rust_us
+    )
+    return {
+        **quad,
+        "joint_verdict": jv,
+        "all_matched": quad["all_matched"] and jv["all_exact_matched"],
+        "total_mismatches": quad["total_mismatches"] + jv["total_mismatches"],
+    }
+
+
+def _sample_wave39_penta_rust_cli_artifacts(
+    *,
+    solo: bool = False,
+    divergent: bool = False,
+    in_summary: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    ra_joint, lc_body = _sample_wave37_single_ffi_cli_artifacts(solo=False, divergent=False)
+    if solo:
+        ra_joint.pop("rust_direct_shadow", None)
+        ra_joint.pop("rust_two_hop_shadow", None)
+        ra_joint.pop("rust_arbiter_shadow", None)
+        ra_joint.pop("rust_joint_block_shadow", None)
+    jv = _valid_joint_verdict_rust_parity(blocks=25, divergent=divergent)
+    if in_summary:
+        ra_joint["summary"] = {"rust_joint_verdict_shadow": jv}
+    else:
+        ra_joint["rust_joint_verdict_shadow"] = jv
+    return ra_joint, lc_body
+
+
+def test_wave39_six_kernel_penta_rust_joint_verdict_cli_to_api_e2e(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dash_body, direct_body, split_body = _sample_reth_artifacts()
+    mp_body, wf_body, _ = _sample_wave27_30_cli_artifacts()
+    ra_body, lc_body = _sample_wave39_penta_rust_cli_artifacts(solo=False)
+    ca_body = _sample_wave35_campaign_attribution_cli_artifact()
+    cc_body = _sample_campaign_closeout_cli_artifact(
+        runs_completed=84,
+        target_runs=84,
+        include_wave38_inventory=True,
+        inventory_gas=142_888,
+        large_volume_ratio=True,
+    )
+
+    paths = {
+        "dash": tmp_path / "w39_dash.json",
+        "direct": tmp_path / "w39_direct.json",
+        "split": tmp_path / "w39_split.json",
+        "mp": tmp_path / "w39_mp.json",
+        "wf": tmp_path / "w39_wf.json",
+        "ra": tmp_path / "w39_ra.json",
+        "lc": tmp_path / "w39_lc.json",
+        "ca": tmp_path / "w39_ca.json",
+        "cc": tmp_path / "w39_cc.json",
+    }
+    paths["dash"].write_bytes(_seal_artifact(dash_body, hash_key="dashboard_sha256"))
+    paths["direct"].write_bytes(_seal_artifact(direct_body, hash_key="report_sha256"))
+    paths["split"].write_bytes(_seal_artifact(split_body, hash_key="report_sha256"))
+    paths["mp"].write_bytes(_seal_artifact(mp_body, hash_key="report_sha256"))
+    paths["wf"].write_bytes(_seal_artifact(wf_body, hash_key="report_sha256"))
+    paths["ra"].write_bytes(_seal_artifact(ra_body, hash_key="report_sha256"))
+    paths["lc"].write_bytes(_seal_artifact(lc_body, hash_key="report_sha256"))
+    paths["ca"].write_bytes(_seal_artifact(ca_body, hash_key="report_sha256"))
+    paths["cc"].write_bytes(_seal_artifact(cc_body, hash_key="report_sha256"))
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    out_dir = tmp_path / "radar-wave39-6kernel"
+    assert (
+        radar_cli.main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_dir),
+                "--now-ms",
+                str(NOW_MS),
+                "--reth-dashboard-json",
+                str(paths["dash"]),
+                "--reth-direct-replay-json",
+                str(paths["direct"]),
+                "--reth-split-backtest-json",
+                str(paths["split"]),
+                "--reth-minipool-oracle-json",
+                str(paths["mp"]),
+                "--reth-wsteth-forward-json",
+                str(paths["wf"]),
+                "--reth-route-arbiter-json",
+                str(paths["ra"]),
+                "--opportunity-lifecycle-json",
+                str(paths["lc"]),
+                "--reth-campaign-attribution-json",
+                str(paths["ca"]),
+                "--reth-campaign-closeout-json",
+                str(paths["cc"]),
+            ]
+        )
+        == 0
+    )
+
+    with _radar_client(tmp_path, out_dir) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200
+        summary = client.get("/api/v1/radar/summary").json()
+        engines_body = client.get("/api/v1/radar/engines").json()
+        reth_resp = client.get("/api/v1/radar/reth-burn")
+        reth_body = reth_resp.json()
+
+        for container in (summary, engines_body["engines"], reth_body):
+            rp = container["reth_route_arbiter"]["rust_parity"]
+            assert rp["all_matched"] is True
+            assert rp["total_mismatches"] == 0
+            assert {"direct", "two_hop", "arbiter", "joint_block", "joint_verdict"}.issubset(rp)
+            jv = rp["joint_verdict"]
+            assert jv["mode"] == "shadow"
+            assert jv["blocks_compared"] == 25
+            assert jv["blocks_all_exact"] == 25
+            assert jv["total_stress_verdicts_compared"] == 100
+            assert jv["total_crossovers_compared"] == 75
+            assert jv["median_rust_us"] == 92
+            assert jv["all_exact_matched"] is True
+            assert jv["execution_eligible"] is False
+            assert jv["release_permitted"] is False
+            assert jv["promotion_evaluated"] is False
+            assert jv["counts_toward_direct_5bps_gate"] is False
+            assert (
+                container["opportunity_lifecycle"]["rust_parity"]["exact_model_sha256_matched"]
+                is True
+            )
+
+        etag = reth_resp.headers["etag"]
+        assert (
+            client.get("/api/v1/radar/reth-burn", headers={"If-None-Match": etag}).status_code
+            == 304
+        )
+
+
+def _corrupt_wave39_joint_verdict_cases() -> dict[str, dict[str, Any]]:
+    ra_base = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": _valid_penta_rust_parity(blocks=45, joint_verdict_divergent=False),
+    }
+    ra_div = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": _valid_penta_rust_parity(blocks=45, joint_verdict_divergent=True),
+    }
+    return {
+        "jv_bad_mode": _patch_wave_section(
+            ra_base, {"rust_parity": {"joint_verdict": {"mode": "live"}}}
+        ),
+        "jv_execution_eligible_true": _patch_wave_section(
+            ra_base, {"rust_parity": {"joint_verdict": {"execution_eligible": True}}}
+        ),
+        "jv_release_permitted_true": _patch_wave_section(
+            ra_base, {"rust_parity": {"joint_verdict": {"release_permitted": True}}}
+        ),
+        "jv_gate_true": _patch_wave_section(
+            ra_base, {"rust_parity": {"joint_verdict": {"counts_toward_direct_5bps_gate": True}}}
+        ),
+        "jv_float_us": _patch_wave_section(
+            ra_base, {"rust_parity": {"joint_verdict": {"median_rust_us": 92.5}}}
+        ),
+        "jv_bool_stress_verdicts": _patch_wave_section(
+            ra_base,
+            {"rust_parity": {"joint_verdict": {"total_stress_verdicts_compared": True}}},
+        ),
+        "jv_blocks_exceed_evaluated": _patch_wave_section(
+            ra_base,
+            {"rust_parity": {"joint_verdict": {"blocks_compared": 46, "blocks_all_exact": 46}}},
+        ),
+        "jv_blocks_mismatched_conflict": _patch_wave_section(
+            ra_base, {"rust_parity": {"joint_verdict": {"blocks_mismatched": 1}}}
+        ),
+        "jv_mismatches_below_blocks_mismatched": _patch_wave_section(
+            ra_div,
+            {
+                "rust_parity": {
+                    "joint_verdict": {
+                        "blocks_all_exact": 43,
+                        "blocks_mismatched": 2,
+                        "total_mismatches": 1,
+                    },
+                    "total_mismatches": 1,
+                }
+            },
+        ),
+        "jv_all_exact_matched_lies": _patch_wave_section(
+            ra_div, {"rust_parity": {"joint_verdict": {"all_exact_matched": True}}}
+        ),
+        "jv_median_gt_total_us": _patch_wave_section(
+            ra_base, {"rust_parity": {"joint_verdict": {"median_rust_us": 50_000}}}
+        ),
+        "jv_speedup_zero_den": _patch_wave_section(
+            ra_base,
+            {
+                "rust_parity": {
+                    "joint_verdict": {"speedup_ratio": {"numerator": 3_575, "denominator": 0}}
+                }
+            },
+        ),
+        "jv_speedup_null_with_pos_rust_us": _patch_wave_section(
+            ra_base, {"rust_parity": {"joint_verdict": {"speedup_ratio": None}}}
+        ),
+        "aggregate_ignores_jv_mismatch": _patch_wave_section(
+            ra_div, {"rust_parity": {"total_mismatches": 0}}
+        ),
+        "aggregate_ignores_jv_all_matched": _patch_wave_section(
+            ra_div, {"rust_parity": {"all_matched": True}}
+        ),
+        "all_five_engines_null": _patch_wave_section(
+            ra_base,
+            {
+                "rust_parity": {
+                    "direct": None,
+                    "two_hop": None,
+                    "arbiter": None,
+                    "joint_block": None,
+                    "joint_verdict": None,
+                }
+            },
+        ),
+    }
+
+
+WAVE39_JOINT_VERDICT_CORRUPT_CASES = _corrupt_wave39_joint_verdict_cases()
+
+
+@pytest.mark.parametrize("case", sorted(WAVE39_JOINT_VERDICT_CORRUPT_CASES))
+def test_wave39_joint_verdict_corrupt_sections_fail_closed_across_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_route_arbiter"] = WAVE39_JOINT_VERDICT_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-jv-rp-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}

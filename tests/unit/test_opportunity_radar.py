@@ -4292,3 +4292,402 @@ def test_opportunity_radar_refuses_tampered_wave38_three_path_closeout(
     assert code == 2
     assert not (out_dir / "radar_report.json").exists()
     assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_rust_joint_verdict_shadow(
+    *,
+    blocks_compared: int = 45,
+    blocks_mismatched: int = 0,
+    total_mismatches: int = 0,
+    total_rust_us: int | None = None,
+    median_rust_us: int = 92,
+) -> dict[str, Any]:
+    blocks_all_exact = blocks_compared - blocks_mismatched
+    median_py = 7_150 if blocks_compared > 0 else 0
+    total_py = median_py * blocks_compared
+    if total_rust_us is None:
+        med_rust = median_rust_us if blocks_compared > 0 else 0
+        total_rust = med_rust * blocks_compared
+    else:
+        total_rust = total_rust_us
+        med_rust = 0 if total_rust == 0 or blocks_compared == 0 else total_rust // blocks_compared
+    speedup: dict[str, int] | None = None
+    if total_rust > 0:
+        frac = Fraction(total_py, total_rust)
+        speedup = {"numerator": frac.numerator, "denominator": frac.denominator}
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_all_exact": blocks_all_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_stress_verdicts_compared": blocks_compared * 4,
+        "total_crossovers_compared": blocks_compared * 3,
+        "total_mismatches": total_mismatches,
+        "all_exact_matched": blocks_compared > 0
+        and blocks_mismatched == 0
+        and total_mismatches == 0,
+        "median_python_us": median_py,
+        "median_rust_us": med_rust,
+        "total_python_us": total_py,
+        "total_rust_us": total_rust,
+        "speedup_ratio": speedup,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def test_opportunity_radar_ingests_wave39_six_kernel_penta_rust_joint_verdict_and_compat(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_795_000_000_000
+
+    # 1. Full 5-kernel Route Arbiter Penta-Rust + 6th Lifecycle Rust kernel (6/6 Rust Parity).
+    penta_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    penta_body["rust_direct_shadow"] = _sample_rust_direct_shadow(blocks_compared=45)
+    penta_body["rust_two_hop_shadow"] = _sample_rust_two_hop_shadow(blocks_compared=45)
+    penta_body["rust_arbiter_shadow"] = _sample_rust_arbiter_shadow(blocks_compared=45)
+    penta_body["rust_joint_block_shadow"] = _sample_rust_joint_block_shadow(blocks_compared=45)
+    penta_body["rust_joint_verdict_shadow"] = _sample_rust_joint_verdict_shadow(blocks_compared=45)
+    penta_path = tmp_path / "joint_penta_rust.json"
+    penta_path.write_bytes(_seal_report(penta_body))
+
+    lc_body = copy.deepcopy(_sample_opportunity_lifecycle_body())
+    lc_body["rust_lifecycle_shadow"] = _sample_rust_lifecycle_shadow(
+        model_sha256=lc_body["lifecycle_model"]["model_sha256"],
+        pool_count=3,
+        observations_count=31,
+        divergent=False,
+    )
+    lc_path = tmp_path / "lifecycle_rust.json"
+    lc_path.write_bytes(_seal_report(lc_body))
+
+    out_penta = tmp_path / "radar-penta-rust"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_penta),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(penta_path),
+                "--opportunity-lifecycle-json",
+                str(lc_path),
+            ]
+        )
+        == 0
+    )
+    rep_penta = json.loads((out_penta / "radar_report.json").read_bytes())
+    ra_rp = rep_penta["reth_route_arbiter"]["rust_parity"]
+    _assert_no_floats(ra_rp)
+    assert ra_rp["all_matched"] is True
+    assert ra_rp["total_mismatches"] == 0
+    jv = ra_rp["joint_verdict"]
+    assert jv["mode"] == "shadow"
+    assert jv["blocks_compared"] == 45
+    assert jv["blocks_all_exact"] == 45
+    assert jv["blocks_mismatched"] == 0
+    assert jv["total_stress_verdicts_compared"] == 180
+    assert jv["total_crossovers_compared"] == 135
+    assert jv["total_mismatches"] == 0
+    assert jv["all_exact_matched"] is True
+    assert jv["median_rust_us"] == 92
+    assert jv["median_python_us"] == 7_150
+    assert jv["speedup_ratio"] == {"numerator": 3_575, "denominator": 46}
+    assert jv["execution_eligible"] is False
+    assert jv["release_permitted"] is False
+    assert jv["promotion_evaluated"] is False
+    assert jv["counts_toward_direct_5bps_gate"] is False
+    assert rep_penta["opportunity_lifecycle"]["rust_parity"]["exact_model_sha256_matched"] is True
+
+    cfg_path = tmp_path / "server_penta_rust.toml"
+    ops_db = tmp_path / "ops_penta_rust.db"
+    cfg_path.write_text(
+        f'ops_token_required = false\n[databases]\nops = "{ops_db}"\nradar_run = "{out_penta}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_server_config(cfg_path)
+    app = create_app(replace(cfg, databases=replace(cfg.databases, radar_run=out_penta)))
+    with TestClient(app) as client:
+        for route in ("/api/v1/radar/summary", "/api/v1/radar/reth-burn"):
+            resp = client.get(route)
+            assert resp.status_code == 200
+            assert resp.json()["reth_route_arbiter"]["rust_parity"] == ra_rp
+        assert (
+            client.get("/api/v1/radar/engines").json()["engines"]["reth_route_arbiter"][
+                "rust_parity"
+            ]
+            == ra_rp
+        )
+
+    # 2. Nested summary["rust_joint_verdict_shadow"] placement is also ingested & validated cleanly.
+    sum_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    sum_body["summary"] = {
+        "rust_joint_verdict_shadow": _sample_rust_joint_verdict_shadow(blocks_compared=45)
+    }
+    sum_path = tmp_path / "joint_verdict_in_summary.json"
+    sum_path.write_bytes(_seal_report(sum_body))
+    out_sum = tmp_path / "radar-jv-summary"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_sum),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(sum_path),
+            ]
+        )
+        == 0
+    )
+    sum_rp = json.loads((out_sum / "radar_report.json").read_bytes())["reth_route_arbiter"][
+        "rust_parity"
+    ]
+    assert sum_rp["all_matched"] is True
+    assert sum_rp["total_mismatches"] == 0
+    assert sum_rp["joint_verdict"] == jv
+    assert "direct" not in sum_rp
+    assert "joint_block" not in sum_rp
+    assert sum_rp["two_hop"] is None
+    assert sum_rp["arbiter"] is None
+
+    # 3. Solo joint_verdict with zero rust_us -> null speedup_ratio.
+    solo_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    solo_body["rust_joint_verdict_shadow"] = _sample_rust_joint_verdict_shadow(
+        blocks_compared=45, total_rust_us=0
+    )
+    solo_path = tmp_path / "joint_verdict_solo.json"
+    solo_path.write_bytes(_seal_report(solo_body))
+    out_solo = tmp_path / "radar-jv-solo"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_solo),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(solo_path),
+            ]
+        )
+        == 0
+    )
+    solo_rp = json.loads((out_solo / "radar_report.json").read_bytes())["reth_route_arbiter"][
+        "rust_parity"
+    ]
+    assert solo_rp["all_matched"] is True
+    assert solo_rp["joint_verdict"]["speedup_ratio"] is None
+
+    # 4. Honest joint_verdict divergence folds into rust_parity.all_matched & total_mismatches.
+    div_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    div_body["rust_direct_shadow"] = _sample_rust_direct_shadow(blocks_compared=45)
+    div_body["rust_two_hop_shadow"] = _sample_rust_two_hop_shadow(blocks_compared=45)
+    div_body["rust_arbiter_shadow"] = _sample_rust_arbiter_shadow(blocks_compared=45)
+    div_body["rust_joint_block_shadow"] = _sample_rust_joint_block_shadow(blocks_compared=45)
+    div_body["rust_joint_verdict_shadow"] = _sample_rust_joint_verdict_shadow(
+        blocks_compared=45, blocks_mismatched=1, total_mismatches=4
+    )
+    div_path = tmp_path / "joint_verdict_div.json"
+    div_path.write_bytes(_seal_report(div_body))
+    out_div = tmp_path / "radar-jv-div"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_div),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(div_path),
+            ]
+        )
+        == 0
+    )
+    div_rp = json.loads((out_div / "radar_report.json").read_bytes())["reth_route_arbiter"][
+        "rust_parity"
+    ]
+    assert div_rp["all_matched"] is False
+    assert div_rp["total_mismatches"] == 4
+    assert div_rp["joint_verdict"]["all_exact_matched"] is False
+    assert div_rp["joint_block"]["all_exact_matched"] is True
+
+    # 5. Wave 37/38 backward compatibility: joint_verdict omitted when absent.
+    w37_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    w37_body["rust_direct_shadow"] = _sample_rust_direct_shadow(blocks_compared=45)
+    w37_body["rust_two_hop_shadow"] = _sample_rust_two_hop_shadow(blocks_compared=45)
+    w37_body["rust_arbiter_shadow"] = _sample_rust_arbiter_shadow(blocks_compared=45)
+    w37_body["rust_joint_block_shadow"] = _sample_rust_joint_block_shadow(blocks_compared=45)
+    w37_path = tmp_path / "joint_w37_compat.json"
+    w37_path.write_bytes(_seal_report(w37_body))
+    out_w37 = tmp_path / "radar-w37-compat"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_w37),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(w37_path),
+            ]
+        )
+        == 0
+    )
+    w37_rp = json.loads((out_w37 / "radar_report.json").read_bytes())["reth_route_arbiter"][
+        "rust_parity"
+    ]
+    assert "joint_verdict" not in w37_rp
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_mode",
+        "execution_eligible_true",
+        "release_permitted_true",
+        "promotion_evaluated_true",
+        "direct_gate_true",
+        "blocks_exceed_evaluated",
+        "blocks_mismatched_conflict",
+        "zero_blocks_nonzero_stress_verdicts",
+        "zero_blocks_nonzero_crossovers",
+        "total_mismatches_below_blocks_mismatched",
+        "zero_mismatches_with_blocks_mismatched",
+        "all_exact_matched_lies",
+        "median_exceeds_total_us",
+        "speedup_null_with_pos_rust_us",
+        "speedup_nonnull_with_zero_rust_us",
+        "speedup_zero_num_with_pos_py_us",
+        "speedup_zero_den",
+        "bool_blocks_all_exact",
+        "float_median_rust_us",
+        "top_vs_summary_disagreement",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_rust_joint_verdict_shadow(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    body["rust_joint_verdict_shadow"] = _sample_rust_joint_verdict_shadow(blocks_compared=45)
+    jv = body["rust_joint_verdict_shadow"]
+    artifact_path = tmp_path / f"bad_jv_parity_{tamper_case}.json"
+
+    if tamper_case == "float_median_rust_us":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(raw.replace(b'"median_rust_us":92', b'"median_rust_us":92.5'))
+    else:
+        if tamper_case == "bad_mode":
+            jv["mode"] = "live"
+        elif tamper_case == "execution_eligible_true":
+            jv["execution_eligible"] = True
+        elif tamper_case == "release_permitted_true":
+            jv["release_permitted"] = True
+        elif tamper_case == "promotion_evaluated_true":
+            jv["promotion_evaluated"] = True
+        elif tamper_case == "direct_gate_true":
+            jv["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "blocks_exceed_evaluated":
+            jv["blocks_compared"] = 46
+            jv["blocks_all_exact"] = 46
+        elif tamper_case == "blocks_mismatched_conflict":
+            jv["blocks_mismatched"] = 1
+        elif tamper_case == "zero_blocks_nonzero_stress_verdicts":
+            jv["blocks_compared"] = 0
+            jv["blocks_all_exact"] = 0
+            jv["blocks_mismatched"] = 0
+            jv["all_exact_matched"] = False
+            jv["median_python_us"] = 0
+            jv["median_rust_us"] = 0
+            jv["total_python_us"] = 0
+            jv["total_rust_us"] = 0
+            jv["speedup_ratio"] = None
+            jv["total_stress_verdicts_compared"] = 1
+            jv["total_crossovers_compared"] = 0
+        elif tamper_case == "zero_blocks_nonzero_crossovers":
+            jv["blocks_compared"] = 0
+            jv["blocks_all_exact"] = 0
+            jv["blocks_mismatched"] = 0
+            jv["all_exact_matched"] = False
+            jv["median_python_us"] = 0
+            jv["median_rust_us"] = 0
+            jv["total_python_us"] = 0
+            jv["total_rust_us"] = 0
+            jv["speedup_ratio"] = None
+            jv["total_stress_verdicts_compared"] = 0
+            jv["total_crossovers_compared"] = 1
+        elif tamper_case == "total_mismatches_below_blocks_mismatched":
+            jv["blocks_all_exact"] = 43
+            jv["blocks_mismatched"] = 2
+            jv["total_mismatches"] = 1
+            jv["all_exact_matched"] = False
+        elif tamper_case == "zero_mismatches_with_blocks_mismatched":
+            jv["blocks_all_exact"] = 44
+            jv["blocks_mismatched"] = 1
+            jv["total_mismatches"] = 0
+            jv["all_exact_matched"] = False
+        elif tamper_case == "all_exact_matched_lies":
+            jv["blocks_all_exact"] = 44
+            jv["blocks_mismatched"] = 1
+            jv["total_mismatches"] = 1
+            jv["all_exact_matched"] = True
+        elif tamper_case == "median_exceeds_total_us":
+            jv["median_rust_us"] = jv["total_rust_us"] + 1
+        elif tamper_case == "speedup_null_with_pos_rust_us":
+            jv["speedup_ratio"] = None
+        elif tamper_case == "speedup_nonnull_with_zero_rust_us":
+            jv["median_rust_us"] = 0
+            jv["total_rust_us"] = 0
+        elif tamper_case == "speedup_zero_num_with_pos_py_us":
+            jv["speedup_ratio"] = {"numerator": 0, "denominator": 46}
+        elif tamper_case == "speedup_zero_den":
+            jv["speedup_ratio"] = {"numerator": 3_575, "denominator": 0}
+        elif tamper_case == "bool_blocks_all_exact":
+            jv["blocks_all_exact"] = True
+        elif tamper_case == "top_vs_summary_disagreement":
+            alt = copy.deepcopy(jv)
+            alt["median_rust_us"] = 91
+            body["summary"] = {"rust_joint_verdict_shadow": alt}
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused-jv-{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--reth-route-arbiter-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()

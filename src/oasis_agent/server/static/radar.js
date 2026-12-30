@@ -549,6 +549,51 @@ function isValidJointBlockRustParity(jb, blocksEvaluated) {
   return jb.all_exact_matched === expectedAll;
 }
 
+function isValidJointVerdictRustParity(jv, blocksEvaluated) {
+  if (!isLockedNonAuthority(jv) || jv.mode !== "shadow") return false;
+  if (
+    !isNonNegSafeInt(jv.blocks_compared) || jv.blocks_compared > blocksEvaluated ||
+    !isNonNegSafeInt(jv.blocks_all_exact) || jv.blocks_all_exact > jv.blocks_compared ||
+    !isNonNegSafeInt(jv.blocks_mismatched) ||
+    jv.blocks_mismatched !== jv.blocks_compared - jv.blocks_all_exact ||
+    !isNonNegSafeInt(jv.total_stress_verdicts_compared) ||
+    !isNonNegSafeInt(jv.total_crossovers_compared) ||
+    !isNonNegSafeInt(jv.total_mismatches) ||
+    (jv.blocks_mismatched > 0) !== (jv.total_mismatches > 0) ||
+    jv.total_mismatches < jv.blocks_mismatched ||
+    !isNonNegSafeInt(jv.median_python_us) ||
+    !isNonNegSafeInt(jv.median_rust_us) ||
+    !isNonNegSafeInt(jv.total_python_us) ||
+    !isNonNegSafeInt(jv.total_rust_us) ||
+    !isOptIntRatio(jv.speedup_ratio) ||
+    typeof jv.all_exact_matched !== "boolean"
+  ) {
+    return false;
+  }
+  if (
+    jv.blocks_compared === 0 &&
+    (jv.total_stress_verdicts_compared !== 0 || jv.total_crossovers_compared !== 0 ||
+      jv.median_python_us !== 0 || jv.median_rust_us !== 0 ||
+      jv.total_python_us !== 0 || jv.total_rust_us !== 0)
+  ) {
+    return false;
+  }
+  if (jv.median_python_us > jv.total_python_us || jv.median_rust_us > jv.total_rust_us) {
+    return false;
+  }
+  if (jv.total_rust_us === 0) {
+    if (jv.speedup_ratio !== null) return false;
+  } else {
+    if (jv.speedup_ratio === null) return false;
+    if (jv.total_python_us > 0 && jv.speedup_ratio.numerator < 1) return false;
+    if (jv.total_python_us === 0 && jv.speedup_ratio.numerator !== 0) return false;
+  }
+  const expectedAll = jv.blocks_compared > 0 &&
+    jv.blocks_mismatched === 0 &&
+    jv.total_mismatches === 0;
+  return jv.all_exact_matched === expectedAll;
+}
+
 function isValidRouteArbiterRustParity(rp, blocksEvaluated) {
   if (rp == null) return true;
   if (!isLockedNonAuthority(rp) || rp.mode !== "shadow") return false;
@@ -556,19 +601,23 @@ function isValidRouteArbiterRustParity(rp, blocksEvaluated) {
   const th = rp.two_hop ?? null;
   const ar = rp.arbiter ?? null;
   const jb = rp.joint_block ?? null;
-  if (dr === null && th === null && ar === null && jb === null) return false;
+  const jv = rp.joint_verdict ?? null;
+  if (dr === null && th === null && ar === null && jb === null && jv === null) return false;
   if (dr !== null && !isValidDirectRustParity(dr, blocksEvaluated)) return false;
   if (th !== null && !isValidTwoHopRustParity(th, blocksEvaluated)) return false;
   if (ar !== null && !isValidArbiterRustParityEngine(ar, blocksEvaluated)) return false;
   if (jb !== null && !isValidJointBlockRustParity(jb, blocksEvaluated)) return false;
+  if (jv !== null && !isValidJointVerdictRustParity(jv, blocksEvaluated)) return false;
   const expectedAll = (dr !== null ? dr.all_zero_wei_matched : true) &&
     (th !== null ? th.all_zero_wei_matched : true) &&
     (ar !== null ? ar.all_exact_sha256_matched : true) &&
-    (jb !== null ? jb.all_exact_matched : true);
+    (jb !== null ? jb.all_exact_matched : true) &&
+    (jv !== null ? jv.all_exact_matched : true);
   const expectedMismatches = (dr !== null ? dr.total_mismatches : 0) +
     (th !== null ? th.total_mismatches : 0) +
     (ar !== null ? ar.total_mismatches : 0) +
-    (jb !== null ? jb.total_mismatches : 0);
+    (jb !== null ? jb.total_mismatches : 0) +
+    (jv !== null ? jv.total_mismatches : 0);
   return typeof rp.all_matched === "boolean" &&
     rp.all_matched === expectedAll &&
     isNonNegSafeInt(rp.total_mismatches) &&
@@ -1645,10 +1694,27 @@ function formatRouteArbiterParityText(rp) {
       `median py=${fmtInt(jb.median_python_us)} µs / rust=${fmtInt(jb.median_rust_us)} µs, speedup=${formatSpeedupRatio(jb.speedup_ratio)})`
     );
   }
+  if (rp.joint_verdict) {
+    const jv = rp.joint_verdict;
+    parts.push(
+      `single_ffi_joint_verdict=${fmtInt(jv.blocks_all_exact)}/${fmtInt(jv.blocks_compared)} ` +
+      `(stress_verdicts=${fmtInt(jv.total_stress_verdicts_compared)}, ` +
+      `crossovers=${fmtInt(jv.total_crossovers_compared)}, ` +
+      `${fmtInt(jv.total_mismatches)} mismatches, ` +
+      `median py=${fmtInt(jv.median_python_us)} µs / rust=${fmtInt(jv.median_rust_us)} µs, speedup=${formatSpeedupRatio(jv.speedup_ratio)})`
+    );
+  }
   return parts.join(" · ");
 }
 
 function formatRouteArbiterParityCardLabel(rp) {
+  if (rp.joint_verdict) {
+    if (rp.direct && rp.two_hop && rp.arbiter && rp.joint_block) return "Penta-Rust Arbiter Parity";
+    if (!rp.direct && !rp.two_hop && !rp.arbiter && !rp.joint_block) {
+      return "1-FFI Verdict Parity (sub-100us)";
+    }
+    return "Rust + 1-FFI Verdict Arbiter Parity";
+  }
   if (rp.joint_block) {
     if (rp.direct && rp.two_hop && rp.arbiter) return "Tri-Rust + Single-FFI Arbiter Parity";
     if (!rp.direct && !rp.two_hop && !rp.arbiter) return "Single-FFI Joint-Block Parity";
@@ -1665,6 +1731,7 @@ function formatRouteArbiterParityCardValue(rp) {
   if (rp.two_hop) latParts.push(`2-hop ${fmtInt(rp.two_hop.median_rust_us)} µs`);
   if (rp.arbiter) latParts.push(`arbiter ${fmtInt(rp.arbiter.median_rust_us)} µs`);
   if (rp.joint_block) latParts.push(`single-ffi ${fmtInt(rp.joint_block.median_rust_us)} µs`);
+  if (rp.joint_verdict) latParts.push(`1-ffi-verdict ${fmtInt(rp.joint_verdict.median_rust_us)} µs`);
   const status = rp.all_matched
     ? "0 mismatches · exact SHA-256/0-wei"
     : `${fmtInt(rp.total_mismatches)} mismatches`;
@@ -1677,7 +1744,9 @@ function formatRouteArbiterParityBadges(rp) {
       ? `${badgeHtml("pass")} ${badgeHtml("0 mismatches")}`
       : `${badgeHtml("fail")} ${badgeHtml(`${fmtInt(rp.total_mismatches)} mismatches`)}`,
   ];
-  if (rp.direct && rp.two_hop && rp.arbiter) {
+  if (rp.direct && rp.two_hop && rp.arbiter && rp.joint_block && rp.joint_verdict) {
+    badges.push(badgeHtml("Penta-Rust"));
+  } else if (rp.direct && rp.two_hop && rp.arbiter) {
     badges.push(badgeHtml("Tri-Rust"));
   }
   if (rp.direct) {
@@ -1710,6 +1779,15 @@ function formatRouteArbiterParityBadges(rp) {
       jb.all_exact_matched
         ? `Single-FFI: exact (${fmtInt(jb.median_rust_us)} µs)`
         : `Single-FFI: ${fmtInt(jb.total_mismatches)} mismatches`
+    ));
+  }
+  if (rp.joint_verdict) {
+    const jv = rp.joint_verdict;
+    const verdictTag = jv.median_rust_us < 100 ? "1-FFI Verdict (sub-100us)" : "1-FFI Verdict";
+    badges.push(badgeHtml(
+      jv.all_exact_matched
+        ? `${verdictTag}: exact (${fmtInt(jv.median_rust_us)} µs)`
+        : `1-FFI Verdict: ${fmtInt(jv.total_mismatches)} mismatches`
     ));
   }
   return badges.join(" ");
@@ -1828,6 +1906,23 @@ function renderRethBurn(rethBurn) {
           ? `0 mismatches · exact SHA-256 · ${fmtInt(lp.rust_lifecycle_us)} µs`
           : `${fmtInt(lp.mismatches_count)} mismatches · ${fmtInt(lp.rust_lifecycle_us)} µs`,
       });
+      if (
+        ra?.available &&
+        ra.rust_parity?.direct &&
+        ra.rust_parity?.two_hop &&
+        ra.rust_parity?.arbiter &&
+        ra.rust_parity?.joint_block &&
+        ra.rust_parity?.joint_verdict
+      ) {
+        const allSixMatched = ra.rust_parity.all_matched && lpOk;
+        const totalSixMismatches = ra.rust_parity.total_mismatches + lp.mismatches_count;
+        statsCards.push({
+          label: "6/6 Rust Parity (Penta + Lifecycle)",
+          value: allSixMatched
+            ? `6/6 matched · 0 mismatches · 1-ffi-verdict ${fmtInt(ra.rust_parity.joint_verdict.median_rust_us)} µs`
+            : `${fmtInt(totalSixMismatches)} mismatches across 6 kernels`,
+        });
+      }
     }
   }
   if (ca?.available) {
@@ -1975,6 +2070,28 @@ function renderRethBurn(rethBurn) {
         raBadges,
         `${esc(raDetail)} · ${digestHtml(ra.report_sha256)}`,
       ]);
+      if (ra.rust_parity?.joint_verdict) {
+        const jv = ra.rust_parity.joint_verdict;
+        const verdictLabel = jv.median_rust_us < 100
+          ? "1-FFI Verdict (sub-100us)"
+          : "1-FFI Verdict";
+        const jvBadge = jv.all_exact_matched
+          ? `${badgeHtml("pass")} ${badgeHtml("0 mismatches")} ${badgeHtml(`${fmtInt(jv.median_rust_us)} µs`)}`
+          : `${badgeHtml("fail")} ${badgeHtml(`${fmtInt(jv.total_mismatches)} mismatches`)}`;
+        const jvDetail = [
+          `blocks=${fmtInt(jv.blocks_all_exact)}/${fmtInt(jv.blocks_compared)}`,
+          `stress_verdicts=${fmtInt(jv.total_stress_verdicts_compared)}`,
+          `crossovers=${fmtInt(jv.total_crossovers_compared)}`,
+          `mismatches=${fmtInt(jv.total_mismatches)}`,
+          `median py=${fmtInt(jv.median_python_us)} µs / rust=${fmtInt(jv.median_rust_us)} µs`,
+          `speedup=${formatSpeedupRatio(jv.speedup_ratio)}`,
+        ].join(" · ");
+        tableRows.push([
+          esc(`Route Arbiter · ${verdictLabel}`),
+          `${badgeHtml(shadowNonDirectBadge)} ${jvBadge}`,
+          esc(jvDetail),
+        ]);
+      }
     } else {
       detailLines.push("Route Arbiter: Not loaded");
       tableRows.push([esc("Route Arbiter"), badgeHtml("Not loaded"), esc("Not loaded")]);
