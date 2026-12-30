@@ -4,6 +4,7 @@ import copy
 import json
 from collections import Counter
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -3892,6 +3893,9 @@ def _valid_reth_campaign_closeout(
     include_wave38_inventory: bool = False,
     inventory_gas: int | None = 105_432,
     large_volume_ratio: bool = False,
+    include_wave41_window: bool = False,
+    forward_event_span_seconds: int | None = 604_800,
+    zero_gap_verified: bool = True,
 ) -> dict[str, Any]:
     completion_bps = min(10_000, (runs_completed * 10_000) // target_runs)
     campaign_complete = runs_completed >= target_runs
@@ -4024,30 +4028,40 @@ def _valid_reth_campaign_closeout(
         dir_wei = "2500000000000000000"
         vol_ratio = {"numerator": 2, "denominator": 5}
 
+    campaign_progress: dict[str, Any] = {
+        "runs_completed": runs_completed,
+        "target_runs": target_runs,
+        "completion_bps": completion_bps,
+        "campaign_complete": campaign_complete,
+        "from_block": from_block,
+        "to_block": to_block,
+        "blocks_span": blocks_span,
+        "zero_gap_verified": zero_gap_verified,
+        "unique_receipts": 20,
+        "conservation_verified_count": 20,
+        "attribution_runs_scanned": max(runs_completed, 1),
+        "attribution_raw_logs_verified_runs": max(runs_completed, 1),
+        "total_reth_burned_wei": "5900000000000000000",
+        "total_eth_redeemed_wei": "6608000000000000000",
+        "requests_used": 936,
+        "rpc_cost_usd_micros": 0,
+    }
+    if include_wave41_window:
+        campaign_progress["forward_event_span_seconds"] = forward_event_span_seconds
+        campaign_progress["seven_day_window_satisfied"] = (
+            runs_completed >= target_runs
+            and zero_gap_verified is True
+            and forward_event_span_seconds is not None
+            and forward_event_span_seconds >= 604_800
+        )
+
     return {
         "available": True,
         "schema": "oasis.reth-campaign-closeout.v1",
         "report_sha256": sha256_hex(b"valid-reth-campaign-closeout-w37"),
         "chain_id": 1,
         "requests_used": 0,
-        "campaign_progress": {
-            "runs_completed": runs_completed,
-            "target_runs": target_runs,
-            "completion_bps": completion_bps,
-            "campaign_complete": campaign_complete,
-            "from_block": from_block,
-            "to_block": to_block,
-            "blocks_span": blocks_span,
-            "zero_gap_verified": True,
-            "unique_receipts": 20,
-            "conservation_verified_count": 20,
-            "attribution_runs_scanned": max(runs_completed, 1),
-            "attribution_raw_logs_verified_runs": max(runs_completed, 1),
-            "total_reth_burned_wei": "5900000000000000000",
-            "total_eth_redeemed_wei": "6608000000000000000",
-            "requests_used": 936,
-            "rpc_cost_usd_micros": 0,
-        },
+        "campaign_progress": campaign_progress,
         "empirical_regime_validation": {
             "unknown_base_fee_count": 0,
             "low_base_fee_inventory_share_bps": 6_000,
@@ -4180,6 +4194,9 @@ def _sample_campaign_closeout_cli_artifact(
     include_wave38_inventory: bool = False,
     inventory_gas: int | None = 105_432,
     large_volume_ratio: bool = False,
+    include_wave41_window: bool = False,
+    forward_event_span_seconds: int | None = 604_800,
+    zero_gap_verified: bool = True,
 ) -> dict[str, Any]:
     sec = _valid_reth_campaign_closeout(
         runs_completed=runs_completed,
@@ -4192,6 +4209,9 @@ def _sample_campaign_closeout_cli_artifact(
         include_wave38_inventory=include_wave38_inventory,
         inventory_gas=inventory_gas,
         large_volume_ratio=large_volume_ratio,
+        include_wave41_window=include_wave41_window,
+        forward_event_span_seconds=forward_event_span_seconds,
+        zero_gap_verified=zero_gap_verified,
     )
     dash_sha = sha256_hex(b"cli-closeout-dash-w37")
     pbs_summary = sec["executor_gas_benchmarks"]["pbs_drill_summary"]
@@ -5220,6 +5240,396 @@ def test_wave39_joint_verdict_corrupt_sections_fail_closed_across_all_routes(
     report = _v2_report()
     report["reth_route_arbiter"] = WAVE39_JOINT_VERDICT_CORRUPT_CASES[case]
     run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-jv-rp-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _valid_size_sweep_rust_parity(
+    *,
+    blocks: int = 45,
+    divergent: bool = False,
+    median_rust_us: int = 138,
+    sizes_per_block: int = 7,
+) -> dict[str, Any]:
+    mismatched = 1 if divergent else 0
+    total_mm = 2 if divergent else 0
+    median_py = 9_660
+    total_py = median_py * blocks
+    total_rust = median_rust_us * blocks
+    inv_wins = blocks // 3
+    dir_wins = blocks // 3
+    wst_wins = blocks - inv_wins - dir_wins
+    frac = Fraction(total_py, total_rust)
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks,
+        "blocks_all_exact": blocks - mismatched,
+        "blocks_mismatched": mismatched,
+        "total_sizes_compared": blocks * sizes_per_block,
+        "total_mismatches": total_mm,
+        "all_exact_matched": not divergent,
+        "optimal_route_win_counts": {
+            "direct_single": dir_wins,
+            "direct_split": 0,
+            "light_inventory": inv_wins,
+            "none": 0,
+            "wsteth_two_hop": wst_wins,
+        },
+        "optimal_size_beats_fixed_probe_blocks": min(blocks, 11),
+        "eip4895_predicted_sizes_injected": 4,
+        "median_rust_us": median_rust_us,
+        "median_python_us": median_py,
+        "total_rust_us": total_rust,
+        "total_python_us": total_py,
+        "speedup_ratio": {"numerator": frac.numerator, "denominator": frac.denominator},
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _valid_hexa_rust_parity(
+    *,
+    blocks: int = 45,
+    size_sweep_divergent: bool = False,
+    median_rust_us: int = 138,
+) -> dict[str, Any]:
+    penta = _valid_penta_rust_parity(blocks=blocks, joint_verdict_divergent=False)
+    ss = _valid_size_sweep_rust_parity(
+        blocks=blocks, divergent=size_sweep_divergent, median_rust_us=median_rust_us
+    )
+    return {
+        **penta,
+        "size_sweep": ss,
+        "all_matched": penta["all_matched"] and ss["all_exact_matched"],
+        "total_mismatches": penta["total_mismatches"] + ss["total_mismatches"],
+    }
+
+
+def _sample_wave41_hexa_rust_cli_artifacts(
+    *,
+    solo: bool = False,
+    divergent: bool = False,
+    in_summary: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    ra_joint, lc_body = _sample_wave39_penta_rust_cli_artifacts(solo=False, divergent=False)
+    if solo:
+        ra_joint.pop("rust_direct_shadow", None)
+        ra_joint.pop("rust_two_hop_shadow", None)
+        ra_joint.pop("rust_arbiter_shadow", None)
+        ra_joint.pop("rust_joint_block_shadow", None)
+        ra_joint.pop("rust_joint_verdict_shadow", None)
+    ss = _valid_size_sweep_rust_parity(blocks=25, divergent=divergent)
+    if in_summary:
+        ra_joint["summary"] = {"rust_size_sweep_shadow": ss}
+    else:
+        ra_joint["rust_size_sweep_shadow"] = ss
+    return ra_joint, lc_body
+
+
+def test_wave41_seven_kernel_hexa_rust_size_sweep_and_7d_closeout_cli_to_api_e2e(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dash_body, direct_body, split_body = _sample_reth_artifacts()
+    mp_body, wf_body, _ = _sample_wave27_30_cli_artifacts()
+    ra_body, lc_body = _sample_wave41_hexa_rust_cli_artifacts(solo=False)
+    ca_body = _sample_wave35_campaign_attribution_cli_artifact()
+    cc_body = _sample_campaign_closeout_cli_artifact(
+        runs_completed=84,
+        target_runs=84,
+        include_wave38_inventory=True,
+        inventory_gas=146_900,
+        large_volume_ratio=True,
+        include_wave41_window=True,
+        forward_event_span_seconds=604_800,
+    )
+
+    paths = {
+        "dash": tmp_path / "w41_dash.json",
+        "direct": tmp_path / "w41_direct.json",
+        "split": tmp_path / "w41_split.json",
+        "mp": tmp_path / "w41_mp.json",
+        "wf": tmp_path / "w41_wf.json",
+        "ra": tmp_path / "w41_ra.json",
+        "lc": tmp_path / "w41_lc.json",
+        "ca": tmp_path / "w41_ca.json",
+        "cc": tmp_path / "w41_cc.json",
+    }
+    paths["dash"].write_bytes(_seal_artifact(dash_body, hash_key="dashboard_sha256"))
+    paths["direct"].write_bytes(_seal_artifact(direct_body, hash_key="report_sha256"))
+    paths["split"].write_bytes(_seal_artifact(split_body, hash_key="report_sha256"))
+    paths["mp"].write_bytes(_seal_artifact(mp_body, hash_key="report_sha256"))
+    paths["wf"].write_bytes(_seal_artifact(wf_body, hash_key="report_sha256"))
+    paths["ra"].write_bytes(_seal_artifact(ra_body, hash_key="report_sha256"))
+    paths["lc"].write_bytes(_seal_artifact(lc_body, hash_key="report_sha256"))
+    paths["ca"].write_bytes(_seal_artifact(ca_body, hash_key="report_sha256"))
+    paths["cc"].write_bytes(_seal_artifact(cc_body, hash_key="report_sha256"))
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    out_dir = tmp_path / "radar-wave41-7kernel"
+    assert (
+        radar_cli.main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_dir),
+                "--now-ms",
+                str(NOW_MS),
+                "--reth-dashboard-json",
+                str(paths["dash"]),
+                "--reth-direct-replay-json",
+                str(paths["direct"]),
+                "--reth-split-backtest-json",
+                str(paths["split"]),
+                "--reth-minipool-oracle-json",
+                str(paths["mp"]),
+                "--reth-wsteth-forward-json",
+                str(paths["wf"]),
+                "--reth-route-arbiter-json",
+                str(paths["ra"]),
+                "--opportunity-lifecycle-json",
+                str(paths["lc"]),
+                "--reth-campaign-attribution-json",
+                str(paths["ca"]),
+                "--reth-campaign-closeout-json",
+                str(paths["cc"]),
+            ]
+        )
+        == 0
+    )
+
+    with _radar_client(tmp_path, out_dir) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200
+        summary = client.get("/api/v1/radar/summary").json()
+        engines_body = client.get("/api/v1/radar/engines").json()
+        reth_resp = client.get("/api/v1/radar/reth-burn")
+        reth_body = reth_resp.json()
+
+        for container in (summary, engines_body["engines"], reth_body):
+            rp = container["reth_route_arbiter"]["rust_parity"]
+            assert rp["all_matched"] is True
+            assert rp["total_mismatches"] == 0
+            assert {
+                "direct",
+                "two_hop",
+                "arbiter",
+                "joint_block",
+                "joint_verdict",
+                "size_sweep",
+            }.issubset(rp)
+            ss = rp["size_sweep"]
+            assert ss["mode"] == "shadow"
+            assert ss["blocks_compared"] == 25
+            assert ss["blocks_all_exact"] == 25
+            assert ss["total_sizes_compared"] == 175
+            assert sum(ss["optimal_route_win_counts"].values()) == 25
+            assert ss["optimal_size_beats_fixed_probe_blocks"] == 11
+            assert ss["eip4895_predicted_sizes_injected"] == 4
+            assert ss["median_rust_us"] == 138
+            assert ss["all_exact_matched"] is True
+            assert ss["speedup_ratio"] == {"numerator": 70, "denominator": 1}
+            assert ss["execution_eligible"] is False
+            assert ss["release_permitted"] is False
+            assert ss["promotion_evaluated"] is False
+            assert ss["counts_toward_direct_5bps_gate"] is False
+            assert (
+                container["opportunity_lifecycle"]["rust_parity"]["exact_model_sha256_matched"]
+                is True
+            )
+            cp = container["reth_campaign_closeout"]["campaign_progress"]
+            assert cp["forward_event_span_seconds"] == 604_800
+            assert cp["seven_day_window_satisfied"] is True
+
+        etag = reth_resp.headers["etag"]
+        assert (
+            client.get("/api/v1/radar/reth-burn", headers={"If-None-Match": etag}).status_code
+            == 304
+        )
+
+
+def _corrupt_wave41_size_sweep_cases() -> dict[str, dict[str, Any]]:
+    ra_base = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": _valid_hexa_rust_parity(blocks=45, size_sweep_divergent=False),
+    }
+    ra_div = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": _valid_hexa_rust_parity(blocks=45, size_sweep_divergent=True),
+    }
+    missing_win_key = copy.deepcopy(ra_base)
+    del missing_win_key["rust_parity"]["size_sweep"]["optimal_route_win_counts"]["none"]
+    return {
+        "ss_bad_mode": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"mode": "live"}}}
+        ),
+        "ss_execution_eligible_true": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"execution_eligible": True}}}
+        ),
+        "ss_release_permitted_true": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"release_permitted": True}}}
+        ),
+        "ss_gate_true": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"counts_toward_direct_5bps_gate": True}}}
+        ),
+        "ss_float_us": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"median_rust_us": 138.5}}}
+        ),
+        "ss_bool_sizes": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"total_sizes_compared": True}}}
+        ),
+        "ss_blocks_exceed_evaluated": _patch_wave_section(
+            ra_base,
+            {"rust_parity": {"size_sweep": {"blocks_compared": 46, "blocks_all_exact": 46}}},
+        ),
+        "ss_blocks_mismatched_conflict": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"blocks_mismatched": 1}}}
+        ),
+        "ss_win_counts_sum_mismatch": _patch_wave_section(
+            ra_base,
+            {"rust_parity": {"size_sweep": {"optimal_route_win_counts": {"none": 1}}}},
+        ),
+        "ss_win_counts_missing_key": missing_win_key,
+        "ss_beats_fixed_exceeds_blocks": _patch_wave_section(
+            ra_base,
+            {"rust_parity": {"size_sweep": {"optimal_size_beats_fixed_probe_blocks": 46}}},
+        ),
+        "ss_all_exact_matched_lies": _patch_wave_section(
+            ra_div, {"rust_parity": {"size_sweep": {"all_exact_matched": True}}}
+        ),
+        "ss_speedup_unreduced": _patch_wave_section(
+            ra_base,
+            {
+                "rust_parity": {
+                    "size_sweep": {"speedup_ratio": {"numerator": 140, "denominator": 2}}
+                }
+            },
+        ),
+        "ss_speedup_wrong_fraction": _patch_wave_section(
+            ra_base,
+            {"rust_parity": {"size_sweep": {"speedup_ratio": {"numerator": 71, "denominator": 1}}}},
+        ),
+        "ss_speedup_null_with_pos_rust_us": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"speedup_ratio": None}}}
+        ),
+        "aggregate_ignores_ss_mismatch": _patch_wave_section(
+            ra_div, {"rust_parity": {"total_mismatches": 0}}
+        ),
+        "aggregate_ignores_ss_all_matched": _patch_wave_section(
+            ra_div, {"rust_parity": {"all_matched": True}}
+        ),
+        "all_six_engines_null": _patch_wave_section(
+            ra_base,
+            {
+                "rust_parity": {
+                    "direct": None,
+                    "two_hop": None,
+                    "arbiter": None,
+                    "joint_block": None,
+                    "joint_verdict": None,
+                    "size_sweep": None,
+                }
+            },
+        ),
+    }
+
+
+def _corrupt_wave41_closeout_window_cases() -> dict[str, dict[str, Any]]:
+    base = _valid_reth_campaign_closeout(
+        runs_completed=84,
+        target_runs=84,
+        include_wave38_inventory=True,
+        include_wave41_window=True,
+        forward_event_span_seconds=604_800,
+    )
+    half_missing_sat = copy.deepcopy(base)
+    del half_missing_sat["campaign_progress"]["seven_day_window_satisfied"]
+    half_missing_span = copy.deepcopy(base)
+    del half_missing_span["campaign_progress"]["forward_event_span_seconds"]
+    return {
+        "cc_satisfied_lies_false": _patch_wave_section(
+            base, {"campaign_progress": {"seven_day_window_satisfied": False}}
+        ),
+        "cc_satisfied_lies_true_under_7d": _patch_wave_section(
+            base, {"campaign_progress": {"forward_event_span_seconds": 604_799}}
+        ),
+        "cc_satisfied_lies_true_null_span": _patch_wave_section(
+            base, {"campaign_progress": {"forward_event_span_seconds": None}}
+        ),
+        "cc_satisfied_lies_true_with_gap": _patch_wave_section(
+            base, {"campaign_progress": {"zero_gap_verified": False}}
+        ),
+        "cc_float_span": _patch_wave_section(
+            base, {"campaign_progress": {"forward_event_span_seconds": 604_800.5}}
+        ),
+        "cc_bool_span": _patch_wave_section(
+            base, {"campaign_progress": {"forward_event_span_seconds": True}}
+        ),
+        "cc_neg_span": _patch_wave_section(
+            base,
+            {
+                "campaign_progress": {
+                    "forward_event_span_seconds": -5,
+                    "seven_day_window_satisfied": False,
+                }
+            },
+        ),
+        "cc_half_migrated_missing_sat": half_missing_sat,
+        "cc_half_migrated_missing_span": half_missing_span,
+    }
+
+
+WAVE41_SIZE_SWEEP_CORRUPT_CASES = _corrupt_wave41_size_sweep_cases()
+WAVE41_CLOSEOUT_WINDOW_CORRUPT_CASES = _corrupt_wave41_closeout_window_cases()
+
+
+@pytest.mark.parametrize("case", sorted(WAVE41_SIZE_SWEEP_CORRUPT_CASES))
+def test_wave41_size_sweep_corrupt_sections_fail_closed_across_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_route_arbiter"] = WAVE41_SIZE_SWEEP_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-ss-rp-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+@pytest.mark.parametrize("case", sorted(WAVE41_CLOSEOUT_WINDOW_CORRUPT_CASES))
+def test_wave41_closeout_window_corrupt_sections_fail_closed_across_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_campaign_closeout"] = WAVE41_CLOSEOUT_WINDOW_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-w41-cc-{case}", report)
     with _radar_client(tmp_path, run_dir) as client:
         for route in RADAR_ROUTES:
             resp = client.get(route)

@@ -89,7 +89,7 @@ _CLOSEOUT_EXECUTOR_MODE_TO_MAINNET_CLASS: dict[str, str] = {
     "atomic_wsteth_two_hop": "wsteth_two_hop",
     "inventory": "inventory_only",
 }
-_CLOSEOUT_PROGRESS_KEYS = frozenset(
+_CLOSEOUT_LEGACY_PROGRESS_KEYS = frozenset(
     {
         "runs_completed",
         "target_runs",
@@ -107,6 +107,22 @@ _CLOSEOUT_PROGRESS_KEYS = frozenset(
         "total_eth_redeemed_wei",
         "requests_used",
         "rpc_cost_usd_micros",
+    }
+)
+_CLOSEOUT_PROGRESS_KEYS = _CLOSEOUT_LEGACY_PROGRESS_KEYS | frozenset(
+    {
+        "forward_event_span_seconds",
+        "seven_day_window_satisfied",
+    }
+)
+_SEVEN_DAY_WINDOW_SECONDS = 604_800
+_SIZE_SWEEP_OPTIMAL_ROUTE_KEYS = frozenset(
+    {
+        "direct_single",
+        "direct_split",
+        "light_inventory",
+        "none",
+        "wsteth_two_hop",
     }
 )
 _CLOSEOUT_REGIME_KEYS = frozenset(
@@ -1329,6 +1345,125 @@ def _build_joint_verdict_rust_parity(
     }
 
 
+def _build_size_sweep_rust_parity(
+    raw: Any,
+    *,
+    blocks_evaluated: int,
+    label: str,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    if raw.get("mode") != "shadow":
+        raise ValueError(f"{label}.mode must be 'shadow'")
+    _require_wave_non_authority(raw, label)
+
+    blocks_compared = _req_nonneg_int(raw, "blocks_compared", label)
+    if blocks_compared > blocks_evaluated:
+        raise ValueError(f"{label}.blocks_compared exceeds blocks_evaluated")
+    blocks_all_exact = _req_nonneg_int(raw, "blocks_all_exact", label)
+    if blocks_all_exact > blocks_compared:
+        raise ValueError(f"{label}.blocks_all_exact exceeds blocks_compared")
+    expected_mismatched = blocks_compared - blocks_all_exact
+    blocks_mismatched = _req_nonneg_int(raw, "blocks_mismatched", label)
+    if blocks_mismatched != expected_mismatched:
+        raise ValueError(f"{label}.blocks_mismatched conflicts with blocks_compared")
+
+    total_sizes_compared = _req_nonneg_int(raw, "total_sizes_compared", label)
+    total_mismatches = _req_nonneg_int(raw, "total_mismatches", label)
+    if (blocks_mismatched > 0) != (total_mismatches > 0):
+        raise ValueError(f"{label}.total_mismatches conflicts with blocks_mismatched")
+    if total_mismatches < blocks_mismatched:
+        raise ValueError(f"{label}.total_mismatches is below blocks_mismatched")
+
+    all_exact_matched = _req_bool(raw, "all_exact_matched", label)
+    expected_all = blocks_compared > 0 and blocks_mismatched == 0 and total_mismatches == 0
+    if all_exact_matched is not expected_all:
+        raise ValueError(f"{label}.all_exact_matched conflicts with parity counts")
+
+    raw_wins = raw.get("optimal_route_win_counts")
+    if not isinstance(raw_wins, dict) or set(raw_wins) != _SIZE_SWEEP_OPTIMAL_ROUTE_KEYS:
+        raise ValueError(
+            f"{label}.optimal_route_win_counts must carry exact keys "
+            f"{sorted(_SIZE_SWEEP_OPTIMAL_ROUTE_KEYS)!r}"
+        )
+    optimal_route_win_counts: dict[str, int] = {}
+    for route_key in sorted(_SIZE_SWEEP_OPTIMAL_ROUTE_KEYS):
+        optimal_route_win_counts[route_key] = _req_nonneg_int(
+            raw_wins, route_key, f"{label}.optimal_route_win_counts"
+        )
+    if sum(optimal_route_win_counts.values()) != blocks_compared:
+        raise ValueError(f"{label}.optimal_route_win_counts sum disagrees with blocks_compared")
+
+    optimal_size_beats_fixed_probe_blocks = _req_nonneg_int(
+        raw, "optimal_size_beats_fixed_probe_blocks", label
+    )
+    if optimal_size_beats_fixed_probe_blocks > blocks_compared:
+        raise ValueError(f"{label}.optimal_size_beats_fixed_probe_blocks exceeds blocks_compared")
+    eip4895_predicted_sizes_injected = _req_nonneg_int(
+        raw, "eip4895_predicted_sizes_injected", label
+    )
+
+    median_python_us = _req_nonneg_int(raw, "median_python_us", label)
+    median_rust_us = _req_nonneg_int(raw, "median_rust_us", label)
+    total_python_us = _req_nonneg_int(raw, "total_python_us", label)
+    total_rust_us = _req_nonneg_int(raw, "total_rust_us", label)
+    if blocks_compared == 0 and any(
+        val != 0
+        for val in (
+            total_sizes_compared,
+            optimal_size_beats_fixed_probe_blocks,
+            eip4895_predicted_sizes_injected,
+            median_python_us,
+            median_rust_us,
+            total_python_us,
+            total_rust_us,
+        )
+    ):
+        raise ValueError(f"{label} counts and timings must be 0 when blocks_compared=0")
+    if median_python_us > total_python_us or median_rust_us > total_rust_us:
+        raise ValueError(f"{label} median latency exceeds total latency")
+
+    speedup_ratio = _parse_opt_int_speedup_ratio(raw.get("speedup_ratio"), f"{label}.speedup_ratio")
+    if total_rust_us == 0:
+        if speedup_ratio is not None:
+            raise ValueError(f"{label}.speedup_ratio must be null when total_rust_us=0")
+    else:
+        if speedup_ratio is None:
+            raise ValueError(f"{label}.speedup_ratio must be present when total_rust_us>0")
+        expected_ratio = Fraction(total_python_us, total_rust_us)
+        if (
+            math.gcd(speedup_ratio["numerator"], speedup_ratio["denominator"]) != 1
+            or speedup_ratio["numerator"] != expected_ratio.numerator
+            or speedup_ratio["denominator"] != expected_ratio.denominator
+        ):
+            raise ValueError(
+                f"{label}.speedup_ratio must be the exact reduced fraction "
+                "total_python_us / total_rust_us"
+            )
+
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_all_exact": blocks_all_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_sizes_compared": total_sizes_compared,
+        "total_mismatches": total_mismatches,
+        "all_exact_matched": all_exact_matched,
+        "optimal_route_win_counts": optimal_route_win_counts,
+        "optimal_size_beats_fixed_probe_blocks": optimal_size_beats_fixed_probe_blocks,
+        "eip4895_predicted_sizes_injected": eip4895_predicted_sizes_injected,
+        "median_rust_us": median_rust_us,
+        "median_python_us": median_python_us,
+        "total_rust_us": total_rust_us,
+        "total_python_us": total_python_us,
+        "speedup_ratio": speedup_ratio,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def _build_route_arbiter_rust_parity(
     raw: Any,
     *,
@@ -1348,16 +1483,18 @@ def _build_route_arbiter_rust_parity(
     raw_arbiter = raw.get("arbiter")
     raw_joint_block = raw.get("joint_block")
     raw_joint_verdict = raw.get("joint_verdict")
+    raw_size_sweep = raw.get("size_sweep")
     if (
         raw_direct is None
         and raw_two_hop is None
         and raw_arbiter is None
         and raw_joint_block is None
         and raw_joint_verdict is None
+        and raw_size_sweep is None
     ):
         raise ValueError(
-            f"{label} must include direct, two_hop, arbiter, joint_block, and/or joint_verdict "
-            "telemetry"
+            f"{label} must include direct, two_hop, arbiter, joint_block, joint_verdict, "
+            "and/or size_sweep telemetry"
         )
 
     direct = (
@@ -1395,12 +1532,20 @@ def _build_route_arbiter_rust_parity(
         if raw_joint_verdict is not None
         else None
     )
+    size_sweep = (
+        _build_size_sweep_rust_parity(
+            raw_size_sweep, blocks_evaluated=blocks_evaluated, label=f"{label}.size_sweep"
+        )
+        if raw_size_sweep is not None
+        else None
+    )
     expected_all_matched = (
         (direct["all_zero_wei_matched"] if direct is not None else True)
         and (two_hop["all_zero_wei_matched"] if two_hop is not None else True)
         and (arbiter["all_exact_sha256_matched"] if arbiter is not None else True)
         and (joint_block["all_exact_matched"] if joint_block is not None else True)
         and (joint_verdict["all_exact_matched"] if joint_verdict is not None else True)
+        and (size_sweep["all_exact_matched"] if size_sweep is not None else True)
     )
     expected_mismatches = (
         (direct["total_mismatches"] if direct is not None else 0)
@@ -1408,6 +1553,7 @@ def _build_route_arbiter_rust_parity(
         + (arbiter["total_mismatches"] if arbiter is not None else 0)
         + (joint_block["total_mismatches"] if joint_block is not None else 0)
         + (joint_verdict["total_mismatches"] if joint_verdict is not None else 0)
+        + (size_sweep["total_mismatches"] if size_sweep is not None else 0)
     )
     all_matched = _req_bool(raw, "all_matched", label)
     if all_matched is not expected_all_matched:
@@ -1433,6 +1579,8 @@ def _build_route_arbiter_rust_parity(
         out["joint_block"] = joint_block
     if joint_verdict is not None:
         out["joint_verdict"] = joint_verdict
+    if size_sweep is not None:
+        out["size_sweep"] = size_sweep
     return out
 
 
@@ -2559,7 +2707,10 @@ def _build_closeout_safety(raw: Any, label: str) -> dict[str, Any]:
 
 
 def _build_closeout_progress(raw: Any, label: str) -> dict[str, Any]:
-    if not isinstance(raw, dict) or set(raw) != _CLOSEOUT_PROGRESS_KEYS:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must carry exact campaign_progress keys")
+    raw_keys = set(raw)
+    if raw_keys not in (_CLOSEOUT_LEGACY_PROGRESS_KEYS, _CLOSEOUT_PROGRESS_KEYS):
         raise ValueError(f"{label} must carry exact campaign_progress keys")
     runs_completed = _req_nonneg_int(raw, "runs_completed", label)
     target_runs = _req_nonneg_int(raw, "target_runs", label)
@@ -2597,7 +2748,7 @@ def _build_closeout_progress(raw: Any, label: str) -> dict[str, Any]:
     total_eth_redeemed_wei = _req_uint_str(raw, "total_eth_redeemed_wei", label)
     requests_used = _req_nonneg_int(raw, "requests_used", label)
     rpc_cost_usd_micros = _req_nonneg_int(raw, "rpc_cost_usd_micros", label)
-    return {
+    out: dict[str, Any] = {
         "runs_completed": runs_completed,
         "target_runs": target_runs,
         "completion_bps": completion_bps,
@@ -2615,6 +2766,27 @@ def _build_closeout_progress(raw: Any, label: str) -> dict[str, Any]:
         "requests_used": requests_used,
         "rpc_cost_usd_micros": rpc_cost_usd_micros,
     }
+    if raw_keys == _CLOSEOUT_PROGRESS_KEYS:
+        raw_span = raw["forward_event_span_seconds"]
+        if raw_span is not None and (type(raw_span) is not int or raw_span < 0):
+            raise ValueError(
+                f"{label}.forward_event_span_seconds must be a non-negative strict integer or null"
+            )
+        seven_day_window_satisfied = _req_bool(raw, "seven_day_window_satisfied", label)
+        expected_seven_day = (
+            runs_completed >= target_runs
+            and zero_gap_verified is True
+            and raw_span is not None
+            and raw_span >= _SEVEN_DAY_WINDOW_SECONDS
+        )
+        if seven_day_window_satisfied is not expected_seven_day:
+            raise ValueError(
+                f"{label}.seven_day_window_satisfied conflicts with runs_completed, "
+                "zero_gap_verified, and forward_event_span_seconds"
+            )
+        out["forward_event_span_seconds"] = raw_span
+        out["seven_day_window_satisfied"] = seven_day_window_satisfied
+    return out
 
 
 def _build_closeout_empirical_regime(

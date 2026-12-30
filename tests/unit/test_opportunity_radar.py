@@ -3196,6 +3196,9 @@ def _sample_campaign_closeout_body(
     include_wave38_inventory: bool = False,
     inventory_gas: int | None = 105_432,
     inventory_mainnet_empty: bool = False,
+    include_wave41_window: bool = False,
+    forward_event_span_seconds: int | None = 604_800,
+    zero_gap_verified: bool = True,
 ) -> dict[str, Any]:
     completion_bps = min(10_000, (runs_completed * 10_000) // target_runs)
     campaign_complete = runs_completed >= target_runs
@@ -3318,28 +3321,38 @@ def _sample_campaign_closeout_body(
     dir_wei = "2500000000000000000"
     vol_frac = Fraction(int(wst_wei), int(dir_wei))
 
+    campaign_progress: dict[str, Any] = {
+        "runs_completed": runs_completed,
+        "target_runs": target_runs,
+        "completion_bps": completion_bps,
+        "campaign_complete": campaign_complete,
+        "from_block": from_block,
+        "to_block": to_block,
+        "blocks_span": blocks_span,
+        "zero_gap_verified": zero_gap_verified,
+        "unique_receipts": 20,
+        "conservation_verified_count": 20,
+        "attribution_runs_scanned": max(runs_completed, 1),
+        "attribution_raw_logs_verified_runs": max(runs_completed, 1),
+        "total_reth_burned_wei": "5900000000000000000",
+        "total_eth_redeemed_wei": "6608000000000000000",
+        "requests_used": 936,
+        "rpc_cost_usd_micros": 0,
+    }
+    if include_wave41_window:
+        campaign_progress["forward_event_span_seconds"] = forward_event_span_seconds
+        campaign_progress["seven_day_window_satisfied"] = (
+            runs_completed >= target_runs
+            and zero_gap_verified is True
+            and forward_event_span_seconds is not None
+            and forward_event_span_seconds >= 604_800
+        )
+
     body: dict[str, Any] = {
         "schema": "oasis.reth-campaign-closeout.v1",
         "chain_id": 1,
         "requests_used": 0,
-        "campaign_progress": {
-            "runs_completed": runs_completed,
-            "target_runs": target_runs,
-            "completion_bps": completion_bps,
-            "campaign_complete": campaign_complete,
-            "from_block": from_block,
-            "to_block": to_block,
-            "blocks_span": blocks_span,
-            "zero_gap_verified": True,
-            "unique_receipts": 20,
-            "conservation_verified_count": 20,
-            "attribution_runs_scanned": max(runs_completed, 1),
-            "attribution_raw_logs_verified_runs": max(runs_completed, 1),
-            "total_reth_burned_wei": "5900000000000000000",
-            "total_eth_redeemed_wei": "6608000000000000000",
-            "requests_used": 936,
-            "rpc_cost_usd_micros": 0,
-        },
+        "campaign_progress": campaign_progress,
         "empirical_regime_validation": {
             "unknown_base_fee_count": 0,
             "low_base_fee_inventory_share_bps": 6_000,
@@ -4685,6 +4698,543 @@ def test_opportunity_radar_refuses_tampered_rust_joint_verdict_shadow(
             "--bench-iters",
             "5",
             "--reth-route-arbiter-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_rust_size_sweep_shadow(
+    *,
+    blocks_compared: int = 45,
+    blocks_mismatched: int = 0,
+    total_mismatches: int = 0,
+    total_rust_us: int | None = None,
+    median_rust_us: int = 138,
+    sizes_per_block: int = 7,
+    beats_fixed: int | None = None,
+    eip4895_injected: int | None = None,
+) -> dict[str, Any]:
+    blocks_all_exact = blocks_compared - blocks_mismatched
+    median_py = 9_660 if blocks_compared > 0 else 0
+    total_py = median_py * blocks_compared
+    if total_rust_us is None:
+        med_rust = median_rust_us if blocks_compared > 0 else 0
+        total_rust = med_rust * blocks_compared
+    else:
+        total_rust = total_rust_us
+        med_rust = 0 if total_rust == 0 or blocks_compared == 0 else total_rust // blocks_compared
+    speedup: dict[str, int] | None = None
+    if total_rust > 0:
+        frac = Fraction(total_py, total_rust)
+        speedup = {"numerator": frac.numerator, "denominator": frac.denominator}
+    if blocks_compared == 0:
+        win_counts = {
+            "direct_single": 0,
+            "direct_split": 0,
+            "light_inventory": 0,
+            "none": 0,
+            "wsteth_two_hop": 0,
+        }
+        beats = 0
+        injected = 0
+    else:
+        inv_wins = blocks_compared // 3
+        dir_wins = blocks_compared // 3
+        wst_wins = blocks_compared - inv_wins - dir_wins
+        win_counts = {
+            "direct_single": dir_wins,
+            "direct_split": 0,
+            "light_inventory": inv_wins,
+            "none": 0,
+            "wsteth_two_hop": wst_wins,
+        }
+        beats = min(blocks_compared, 19) if beats_fixed is None else beats_fixed
+        injected = 5 if eip4895_injected is None else eip4895_injected
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_all_exact": blocks_all_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_sizes_compared": blocks_compared * sizes_per_block,
+        "total_mismatches": total_mismatches,
+        "all_exact_matched": (
+            blocks_compared > 0 and blocks_mismatched == 0 and total_mismatches == 0
+        ),
+        "optimal_route_win_counts": win_counts,
+        "optimal_size_beats_fixed_probe_blocks": beats,
+        "eip4895_predicted_sizes_injected": injected,
+        "median_rust_us": med_rust,
+        "median_python_us": median_py,
+        "total_rust_us": total_rust,
+        "total_python_us": total_py,
+        "speedup_ratio": speedup,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def test_opportunity_radar_ingests_wave41_seven_kernel_hexa_rust_size_sweep_and_7d_closeout(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_795_000_000_000
+
+    # 1. Full 6-kernel Route Arbiter Hexa-Rust + 7th Lifecycle Rust kernel (7/7 Rust Parity)
+    #    + Wave 41 7.00-Day Window Certified closeout (84/84, 604,800s, 0 gaps).
+    hexa_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    hexa_body["rust_direct_shadow"] = _sample_rust_direct_shadow(blocks_compared=45)
+    hexa_body["rust_two_hop_shadow"] = _sample_rust_two_hop_shadow(blocks_compared=45)
+    hexa_body["rust_arbiter_shadow"] = _sample_rust_arbiter_shadow(blocks_compared=45)
+    hexa_body["rust_joint_block_shadow"] = _sample_rust_joint_block_shadow(blocks_compared=45)
+    hexa_body["rust_joint_verdict_shadow"] = _sample_rust_joint_verdict_shadow(blocks_compared=45)
+    hexa_body["rust_size_sweep_shadow"] = _sample_rust_size_sweep_shadow(blocks_compared=45)
+    hexa_path = tmp_path / "joint_hexa_rust.json"
+    hexa_path.write_bytes(_seal_report(hexa_body))
+
+    lc_body = copy.deepcopy(_sample_opportunity_lifecycle_body())
+    lc_body["rust_lifecycle_shadow"] = _sample_rust_lifecycle_shadow(
+        model_sha256=lc_body["lifecycle_model"]["model_sha256"],
+        pool_count=3,
+        observations_count=31,
+        divergent=False,
+    )
+    lc_path = tmp_path / "lifecycle_rust_w41.json"
+    lc_path.write_bytes(_seal_report(lc_body))
+
+    cc_cert_body = _sample_campaign_closeout_body(
+        runs_completed=84,
+        target_runs=84,
+        include_wave38_inventory=True,
+        include_wave41_window=True,
+        forward_event_span_seconds=604_800,
+    )
+    cc_cert_path = tmp_path / "closeout_w41_cert.json"
+    cc_cert_path.write_bytes(_seal_report(cc_cert_body))
+
+    out_hexa = tmp_path / "radar-hexa-rust-w41"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_hexa),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(hexa_path),
+                "--opportunity-lifecycle-json",
+                str(lc_path),
+                "--reth-campaign-closeout-json",
+                str(cc_cert_path),
+            ]
+        )
+        == 0
+    )
+    rep_hexa = json.loads((out_hexa / "radar_report.json").read_bytes())
+    ra_rp = rep_hexa["reth_route_arbiter"]["rust_parity"]
+    _assert_no_floats(ra_rp)
+    assert ra_rp["all_matched"] is True
+    assert ra_rp["total_mismatches"] == 0
+    ss = ra_rp["size_sweep"]
+    assert ss["mode"] == "shadow"
+    assert ss["blocks_compared"] == 45
+    assert ss["blocks_all_exact"] == 45
+    assert ss["blocks_mismatched"] == 0
+    assert ss["total_sizes_compared"] == 315
+    assert ss["total_mismatches"] == 0
+    assert ss["all_exact_matched"] is True
+    assert sum(ss["optimal_route_win_counts"].values()) == 45
+    assert ss["optimal_size_beats_fixed_probe_blocks"] == 19
+    assert ss["eip4895_predicted_sizes_injected"] == 5
+    assert ss["median_rust_us"] == 138
+    assert ss["median_python_us"] == 9_660
+    assert ss["speedup_ratio"] == {"numerator": 70, "denominator": 1}
+    assert ss["execution_eligible"] is False
+    assert ss["release_permitted"] is False
+    assert ss["promotion_evaluated"] is False
+    assert ss["counts_toward_direct_5bps_gate"] is False
+
+    cc_prog = rep_hexa["reth_campaign_closeout"]["campaign_progress"]
+    assert cc_prog["forward_event_span_seconds"] == 604_800
+    assert cc_prog["seven_day_window_satisfied"] is True
+
+    cfg_path = tmp_path / "server_hexa_rust.toml"
+    ops_db = tmp_path / "ops_hexa_rust.db"
+    cfg_path.write_text(
+        f'ops_token_required = false\n[databases]\nops = "{ops_db}"\nradar_run = "{out_hexa}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_server_config(cfg_path)
+    app = create_app(replace(cfg, databases=replace(cfg.databases, radar_run=out_hexa)))
+    with TestClient(app) as client:
+        for route in ("/api/v1/radar/summary", "/api/v1/radar/reth-burn"):
+            resp = client.get(route)
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["reth_route_arbiter"]["rust_parity"] == ra_rp
+            assert body["reth_campaign_closeout"]["campaign_progress"] == cc_prog
+        eng = client.get("/api/v1/radar/engines").json()["engines"]
+        assert eng["reth_route_arbiter"]["rust_parity"] == ra_rp
+        assert eng["reth_campaign_closeout"]["campaign_progress"] == cc_prog
+
+    # 2. Nested summary["rust_size_sweep_shadow"] placement + IN_PROGRESS 7d closeout accepted.
+    sum_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    sum_body["summary"] = {
+        "rust_size_sweep_shadow": _sample_rust_size_sweep_shadow(blocks_compared=45)
+    }
+    sum_path = tmp_path / "size_sweep_in_summary.json"
+    sum_path.write_bytes(_seal_report(sum_body))
+    cc_prog_body = _sample_campaign_closeout_body(
+        runs_completed=83,
+        target_runs=84,
+        include_wave38_inventory=True,
+        include_wave41_window=True,
+        forward_event_span_seconds=603_900,
+    )
+    cc_prog_path = tmp_path / "closeout_w41_in_progress.json"
+    cc_prog_path.write_bytes(_seal_report(cc_prog_body))
+    out_sum = tmp_path / "radar-ss-summary"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_sum),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(sum_path),
+                "--reth-campaign-closeout-json",
+                str(cc_prog_path),
+            ]
+        )
+        == 0
+    )
+    rep_sum = json.loads((out_sum / "radar_report.json").read_bytes())
+    sum_rp = rep_sum["reth_route_arbiter"]["rust_parity"]
+    assert sum_rp["all_matched"] is True
+    assert sum_rp["total_mismatches"] == 0
+    assert sum_rp["size_sweep"] == ss
+    assert "joint_verdict" not in sum_rp
+    assert rep_sum["reth_campaign_closeout"]["campaign_progress"]["forward_event_span_seconds"] == (
+        603_900
+    )
+    assert rep_sum["reth_campaign_closeout"]["campaign_progress"]["seven_day_window_satisfied"] is (
+        False
+    )
+
+    # 3. Solo size_sweep with zero rust_us -> null speedup_ratio.
+    solo_body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    solo_body["rust_size_sweep_shadow"] = _sample_rust_size_sweep_shadow(
+        blocks_compared=45, total_rust_us=0
+    )
+    solo_path = tmp_path / "size_sweep_solo.json"
+    solo_path.write_bytes(_seal_report(solo_body))
+    out_solo = tmp_path / "radar-ss-solo"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_solo),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(solo_path),
+            ]
+        )
+        == 0
+    )
+    solo_rp = json.loads((out_solo / "radar_report.json").read_bytes())["reth_route_arbiter"][
+        "rust_parity"
+    ]
+    assert solo_rp["all_matched"] is True
+    assert solo_rp["size_sweep"]["speedup_ratio"] is None
+
+    # 4. Honest size_sweep divergence folds into rust_parity.all_matched & total_mismatches.
+    div_body = copy.deepcopy(hexa_body)
+    div_body["rust_size_sweep_shadow"] = _sample_rust_size_sweep_shadow(
+        blocks_compared=45, blocks_mismatched=1, total_mismatches=3
+    )
+    div_path = tmp_path / "size_sweep_div.json"
+    div_path.write_bytes(_seal_report(div_body))
+    out_div = tmp_path / "radar-ss-div"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_div),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(div_path),
+            ]
+        )
+        == 0
+    )
+    div_rp = json.loads((out_div / "radar_report.json").read_bytes())["reth_route_arbiter"][
+        "rust_parity"
+    ]
+    assert div_rp["all_matched"] is False
+    assert div_rp["total_mismatches"] == 3
+    assert div_rp["size_sweep"]["all_exact_matched"] is False
+    assert div_rp["joint_verdict"]["all_exact_matched"] is True
+
+    # 5. Wave 39/40 backward compatibility: size_sweep & Wave 41 window keys omitted when absent.
+    w39_body = copy.deepcopy(hexa_body)
+    del w39_body["rust_size_sweep_shadow"]
+    w39_path = tmp_path / "joint_w39_compat.json"
+    w39_path.write_bytes(_seal_report(w39_body))
+    cc_legacy = _sample_campaign_closeout_body(
+        runs_completed=83,
+        target_runs=84,
+        include_wave38_inventory=True,
+        include_wave41_window=False,
+    )
+    cc_legacy_path = tmp_path / "closeout_w39_compat.json"
+    cc_legacy_path.write_bytes(_seal_report(cc_legacy))
+    out_w39 = tmp_path / "radar-w39-compat"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_w39),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-route-arbiter-json",
+                str(w39_path),
+                "--reth-campaign-closeout-json",
+                str(cc_legacy_path),
+            ]
+        )
+        == 0
+    )
+    rep_w39 = json.loads((out_w39 / "radar_report.json").read_bytes())
+    assert "size_sweep" not in rep_w39["reth_route_arbiter"]["rust_parity"]
+    w39_cp = rep_w39["reth_campaign_closeout"]["campaign_progress"]
+    assert "forward_event_span_seconds" not in w39_cp
+    assert "seven_day_window_satisfied" not in w39_cp
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_mode",
+        "execution_eligible_true",
+        "release_permitted_true",
+        "promotion_evaluated_true",
+        "direct_gate_true",
+        "blocks_exceed_evaluated",
+        "blocks_mismatched_conflict",
+        "zero_blocks_nonzero_sizes",
+        "zero_blocks_nonzero_eip4895",
+        "win_counts_sum_mismatch",
+        "win_counts_missing_key",
+        "win_counts_extra_key",
+        "win_counts_bool_value",
+        "beats_fixed_exceeds_blocks",
+        "total_mismatches_below_blocks_mismatched",
+        "zero_mismatches_with_blocks_mismatched",
+        "all_exact_matched_lies",
+        "median_exceeds_total_us",
+        "speedup_null_with_pos_rust_us",
+        "speedup_nonnull_with_zero_rust_us",
+        "speedup_unreduced_fraction",
+        "speedup_wrong_fraction",
+        "speedup_zero_den",
+        "bool_total_sizes_compared",
+        "float_median_rust_us",
+        "top_vs_summary_disagreement",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_rust_size_sweep_shadow(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = copy.deepcopy(_sample_joint_arbiter_replay_body())
+    body["rust_size_sweep_shadow"] = _sample_rust_size_sweep_shadow(blocks_compared=45)
+    ss = body["rust_size_sweep_shadow"]
+    artifact_path = tmp_path / f"bad_ss_parity_{tamper_case}.json"
+
+    if tamper_case == "float_median_rust_us":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(raw.replace(b'"median_rust_us":138', b'"median_rust_us":138.5'))
+    else:
+        if tamper_case == "bad_mode":
+            ss["mode"] = "live"
+        elif tamper_case == "execution_eligible_true":
+            ss["execution_eligible"] = True
+        elif tamper_case == "release_permitted_true":
+            ss["release_permitted"] = True
+        elif tamper_case == "promotion_evaluated_true":
+            ss["promotion_evaluated"] = True
+        elif tamper_case == "direct_gate_true":
+            ss["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "blocks_exceed_evaluated":
+            ss["blocks_compared"] = 46
+            ss["blocks_all_exact"] = 46
+            ss["optimal_route_win_counts"]["direct_single"] += 1
+        elif tamper_case == "blocks_mismatched_conflict":
+            ss["blocks_mismatched"] = 1
+        elif tamper_case == "zero_blocks_nonzero_sizes":
+            body["rust_size_sweep_shadow"] = _sample_rust_size_sweep_shadow(blocks_compared=0)
+            body["rust_size_sweep_shadow"]["total_sizes_compared"] = 7
+        elif tamper_case == "zero_blocks_nonzero_eip4895":
+            body["rust_size_sweep_shadow"] = _sample_rust_size_sweep_shadow(blocks_compared=0)
+            body["rust_size_sweep_shadow"]["eip4895_predicted_sizes_injected"] = 1
+        elif tamper_case == "win_counts_sum_mismatch":
+            ss["optimal_route_win_counts"]["none"] += 1
+        elif tamper_case == "win_counts_missing_key":
+            del ss["optimal_route_win_counts"]["direct_split"]
+        elif tamper_case == "win_counts_extra_key":
+            ss["optimal_route_win_counts"]["unknown_route"] = 0
+        elif tamper_case == "win_counts_bool_value":
+            ss["optimal_route_win_counts"]["direct_split"] = False
+        elif tamper_case == "beats_fixed_exceeds_blocks":
+            ss["optimal_size_beats_fixed_probe_blocks"] = 46
+        elif tamper_case == "total_mismatches_below_blocks_mismatched":
+            ss["blocks_all_exact"] = 43
+            ss["blocks_mismatched"] = 2
+            ss["total_mismatches"] = 1
+            ss["all_exact_matched"] = False
+        elif tamper_case == "zero_mismatches_with_blocks_mismatched":
+            ss["blocks_all_exact"] = 44
+            ss["blocks_mismatched"] = 1
+            ss["total_mismatches"] = 0
+            ss["all_exact_matched"] = False
+        elif tamper_case == "all_exact_matched_lies":
+            ss["blocks_all_exact"] = 44
+            ss["blocks_mismatched"] = 1
+            ss["total_mismatches"] = 1
+            ss["all_exact_matched"] = True
+        elif tamper_case == "median_exceeds_total_us":
+            ss["median_rust_us"] = ss["total_rust_us"] + 1
+        elif tamper_case == "speedup_null_with_pos_rust_us":
+            ss["speedup_ratio"] = None
+        elif tamper_case == "speedup_nonnull_with_zero_rust_us":
+            ss["median_rust_us"] = 0
+            ss["total_rust_us"] = 0
+        elif tamper_case == "speedup_unreduced_fraction":
+            ss["speedup_ratio"] = {"numerator": 140, "denominator": 2}
+        elif tamper_case == "speedup_wrong_fraction":
+            ss["speedup_ratio"] = {"numerator": 71, "denominator": 1}
+        elif tamper_case == "speedup_zero_den":
+            ss["speedup_ratio"] = {"numerator": 70, "denominator": 0}
+        elif tamper_case == "bool_total_sizes_compared":
+            ss["total_sizes_compared"] = True
+        elif tamper_case == "top_vs_summary_disagreement":
+            alt = copy.deepcopy(ss)
+            alt["eip4895_predicted_sizes_injected"] = 6
+            body["summary"] = {"rust_size_sweep_shadow": alt}
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused-ss-{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--reth-route-arbiter-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "half_migrated_missing_satisfied",
+        "half_migrated_missing_span",
+        "satisfied_lies_false",
+        "satisfied_lies_true_under_7d",
+        "satisfied_lies_true_null_span",
+        "satisfied_lies_true_with_gap",
+        "bool_span",
+        "negative_span",
+        "float_span",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave41_closeout_window(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = _sample_campaign_closeout_body(
+        runs_completed=84,
+        target_runs=84,
+        include_wave38_inventory=True,
+        include_wave41_window=True,
+        forward_event_span_seconds=604_800,
+    )
+    cp = body["campaign_progress"]
+    artifact_path = tmp_path / f"bad_w41_cc_{tamper_case}.json"
+    if tamper_case == "float_span":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(
+            raw.replace(
+                b'"forward_event_span_seconds":604800', b'"forward_event_span_seconds":604800.5'
+            )
+        )
+    else:
+        if tamper_case == "half_migrated_missing_satisfied":
+            del cp["seven_day_window_satisfied"]
+        elif tamper_case == "half_migrated_missing_span":
+            del cp["forward_event_span_seconds"]
+        elif tamper_case == "satisfied_lies_false":
+            cp["seven_day_window_satisfied"] = False
+        elif tamper_case == "satisfied_lies_true_under_7d":
+            cp["forward_event_span_seconds"] = 604_799
+        elif tamper_case == "satisfied_lies_true_null_span":
+            cp["forward_event_span_seconds"] = None
+        elif tamper_case == "satisfied_lies_true_with_gap":
+            cp["zero_gap_verified"] = False
+        elif tamper_case == "bool_span":
+            cp["forward_event_span_seconds"] = True
+        elif tamper_case == "negative_span":
+            cp["forward_event_span_seconds"] = -1
+            cp["seven_day_window_satisfied"] = False
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused-w41-cc-{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--reth-campaign-closeout-json",
             str(artifact_path),
         ]
     )

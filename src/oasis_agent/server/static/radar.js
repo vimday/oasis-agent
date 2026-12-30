@@ -66,7 +66,15 @@ const closeoutExecutorModeToMainnetClass = {
   inventory: "inventory_only",
 };
 const closeoutStaticGateStatus = "unchanged_not_evaluated_here";
-const closeoutProgressKeys = [
+const sevenDayWindowSeconds = 604_800;
+const sizeSweepRouteKeys = [
+  "direct_single",
+  "direct_split",
+  "light_inventory",
+  "none",
+  "wsteth_two_hop",
+];
+const closeoutLegacyProgressKeys = [
   "runs_completed",
   "target_runs",
   "completion_bps",
@@ -83,6 +91,11 @@ const closeoutProgressKeys = [
   "total_eth_redeemed_wei",
   "requests_used",
   "rpc_cost_usd_micros",
+];
+const closeoutProgressKeys = [
+  ...closeoutLegacyProgressKeys,
+  "forward_event_span_seconds",
+  "seven_day_window_satisfied",
 ];
 const closeoutRegimeKeys = [
   "unknown_base_fee_count",
@@ -594,6 +607,64 @@ function isValidJointVerdictRustParity(jv, blocksEvaluated) {
   return jv.all_exact_matched === expectedAll;
 }
 
+function isValidSizeSweepRustParity(ss, blocksEvaluated) {
+  if (!isLockedNonAuthority(ss) || ss.mode !== "shadow") return false;
+  if (
+    !isNonNegSafeInt(ss.blocks_compared) || ss.blocks_compared > blocksEvaluated ||
+    !isNonNegSafeInt(ss.blocks_all_exact) || ss.blocks_all_exact > ss.blocks_compared ||
+    !isNonNegSafeInt(ss.blocks_mismatched) ||
+    ss.blocks_mismatched !== ss.blocks_compared - ss.blocks_all_exact ||
+    !isNonNegSafeInt(ss.total_sizes_compared) ||
+    !isNonNegSafeInt(ss.total_mismatches) ||
+    (ss.blocks_mismatched > 0) !== (ss.total_mismatches > 0) ||
+    ss.total_mismatches < ss.blocks_mismatched ||
+    !hasExactKeys(ss.optimal_route_win_counts, sizeSweepRouteKeys) ||
+    !isNonNegSafeInt(ss.optimal_size_beats_fixed_probe_blocks) ||
+    ss.optimal_size_beats_fixed_probe_blocks > ss.blocks_compared ||
+    !isNonNegSafeInt(ss.eip4895_predicted_sizes_injected) ||
+    !isNonNegSafeInt(ss.median_python_us) ||
+    !isNonNegSafeInt(ss.median_rust_us) ||
+    !isNonNegSafeInt(ss.total_python_us) ||
+    !isNonNegSafeInt(ss.total_rust_us) ||
+    !isOptIntRatio(ss.speedup_ratio) ||
+    typeof ss.all_exact_matched !== "boolean"
+  ) {
+    return false;
+  }
+  let winsSum = 0;
+  for (const key of sizeSweepRouteKeys) {
+    const count = ss.optimal_route_win_counts[key];
+    if (!isNonNegSafeInt(count)) return false;
+    winsSum += count;
+  }
+  if (winsSum !== ss.blocks_compared) return false;
+  if (
+    ss.blocks_compared === 0 &&
+    (ss.total_sizes_compared !== 0 || ss.optimal_size_beats_fixed_probe_blocks !== 0 ||
+      ss.eip4895_predicted_sizes_injected !== 0 ||
+      ss.median_python_us !== 0 || ss.median_rust_us !== 0 ||
+      ss.total_python_us !== 0 || ss.total_rust_us !== 0)
+  ) {
+    return false;
+  }
+  if (ss.median_python_us > ss.total_python_us || ss.median_rust_us > ss.total_rust_us) {
+    return false;
+  }
+  if (ss.total_rust_us === 0) {
+    if (ss.speedup_ratio !== null) return false;
+  } else {
+    if (ss.speedup_ratio === null) return false;
+    const num = BigInt(ss.speedup_ratio.numerator);
+    const den = BigInt(ss.speedup_ratio.denominator);
+    if (bigintGcd(num, den) !== 1n) return false;
+    if (num * BigInt(ss.total_rust_us) !== BigInt(ss.total_python_us) * den) return false;
+  }
+  const expectedAll = ss.blocks_compared > 0 &&
+    ss.blocks_mismatched === 0 &&
+    ss.total_mismatches === 0;
+  return ss.all_exact_matched === expectedAll;
+}
+
 function isValidRouteArbiterRustParity(rp, blocksEvaluated) {
   if (rp == null) return true;
   if (!isLockedNonAuthority(rp) || rp.mode !== "shadow") return false;
@@ -602,22 +673,28 @@ function isValidRouteArbiterRustParity(rp, blocksEvaluated) {
   const ar = rp.arbiter ?? null;
   const jb = rp.joint_block ?? null;
   const jv = rp.joint_verdict ?? null;
-  if (dr === null && th === null && ar === null && jb === null && jv === null) return false;
+  const ss = rp.size_sweep ?? null;
+  if (dr === null && th === null && ar === null && jb === null && jv === null && ss === null) {
+    return false;
+  }
   if (dr !== null && !isValidDirectRustParity(dr, blocksEvaluated)) return false;
   if (th !== null && !isValidTwoHopRustParity(th, blocksEvaluated)) return false;
   if (ar !== null && !isValidArbiterRustParityEngine(ar, blocksEvaluated)) return false;
   if (jb !== null && !isValidJointBlockRustParity(jb, blocksEvaluated)) return false;
   if (jv !== null && !isValidJointVerdictRustParity(jv, blocksEvaluated)) return false;
+  if (ss !== null && !isValidSizeSweepRustParity(ss, blocksEvaluated)) return false;
   const expectedAll = (dr !== null ? dr.all_zero_wei_matched : true) &&
     (th !== null ? th.all_zero_wei_matched : true) &&
     (ar !== null ? ar.all_exact_sha256_matched : true) &&
     (jb !== null ? jb.all_exact_matched : true) &&
-    (jv !== null ? jv.all_exact_matched : true);
+    (jv !== null ? jv.all_exact_matched : true) &&
+    (ss !== null ? ss.all_exact_matched : true);
   const expectedMismatches = (dr !== null ? dr.total_mismatches : 0) +
     (th !== null ? th.total_mismatches : 0) +
     (ar !== null ? ar.total_mismatches : 0) +
     (jb !== null ? jb.total_mismatches : 0) +
-    (jv !== null ? jv.total_mismatches : 0);
+    (jv !== null ? jv.total_mismatches : 0) +
+    (ss !== null ? ss.total_mismatches : 0);
   return typeof rp.all_matched === "boolean" &&
     rp.all_matched === expectedAll &&
     isNonNegSafeInt(rp.total_mismatches) &&
@@ -1249,8 +1326,10 @@ function isValidCampaignCloseout(section) {
   }
 
   const cp = section.campaign_progress;
+  const hasLegacyProgress = hasExactKeys(cp, closeoutLegacyProgressKeys);
+  const hasWave41Progress = hasExactKeys(cp, closeoutProgressKeys);
   if (
-    !hasExactKeys(cp, closeoutProgressKeys) ||
+    (!hasLegacyProgress && !hasWave41Progress) ||
     !isNonNegSafeInt(cp.runs_completed) ||
     !isPosSafeInt(cp.target_runs) ||
     !isBpsInt(cp.completion_bps) ||
@@ -1275,6 +1354,16 @@ function isValidCampaignCloseout(section) {
     !isNonNegSafeInt(cp.rpc_cost_usd_micros)
   ) {
     return false;
+  }
+  if (hasWave41Progress) {
+    const spanSec = cp.forward_event_span_seconds;
+    if (spanSec !== null && !isNonNegSafeInt(spanSec)) return false;
+    if (typeof cp.seven_day_window_satisfied !== "boolean") return false;
+    const expectedSevenDay = cp.runs_completed >= cp.target_runs &&
+      cp.zero_gap_verified === true &&
+      spanSec !== null &&
+      spanSec >= sevenDayWindowSeconds;
+    if (cp.seven_day_window_satisfied !== expectedSevenDay) return false;
   }
 
   const ev = section.empirical_regime_validation;
@@ -1704,10 +1793,30 @@ function formatRouteArbiterParityText(rp) {
       `median py=${fmtInt(jv.median_python_us)} µs / rust=${fmtInt(jv.median_rust_us)} µs, speedup=${formatSpeedupRatio(jv.speedup_ratio)})`
     );
   }
+  if (rp.size_sweep) {
+    const ss = rp.size_sweep;
+    parts.push(
+      `single_ffi_size_sweep=${fmtInt(ss.blocks_all_exact)}/${fmtInt(ss.blocks_compared)} ` +
+      `(sizes=${fmtInt(ss.total_sizes_compared)}, ` +
+      `beats_fixed=${fmtInt(ss.optimal_size_beats_fixed_probe_blocks)}, ` +
+      `eip4895_injected=${fmtInt(ss.eip4895_predicted_sizes_injected)}, ` +
+      `${fmtInt(ss.total_mismatches)} mismatches, ` +
+      `median py=${fmtInt(ss.median_python_us)} µs / rust=${fmtInt(ss.median_rust_us)} µs, speedup=${formatSpeedupRatio(ss.speedup_ratio)})`
+    );
+  }
   return parts.join(" · ");
 }
 
 function formatRouteArbiterParityCardLabel(rp) {
+  if (rp.size_sweep) {
+    if (rp.direct && rp.two_hop && rp.arbiter && rp.joint_block && rp.joint_verdict) {
+      return "Hexa-Rust Arbiter Parity";
+    }
+    if (!rp.direct && !rp.two_hop && !rp.arbiter && !rp.joint_block && !rp.joint_verdict) {
+      return "1-FFI Size Sweep (7-size)";
+    }
+    return "Rust + 1-FFI Size Sweep Arbiter Parity";
+  }
   if (rp.joint_verdict) {
     if (rp.direct && rp.two_hop && rp.arbiter && rp.joint_block) return "Penta-Rust Arbiter Parity";
     if (!rp.direct && !rp.two_hop && !rp.arbiter && !rp.joint_block) {
@@ -1732,6 +1841,7 @@ function formatRouteArbiterParityCardValue(rp) {
   if (rp.arbiter) latParts.push(`arbiter ${fmtInt(rp.arbiter.median_rust_us)} µs`);
   if (rp.joint_block) latParts.push(`single-ffi ${fmtInt(rp.joint_block.median_rust_us)} µs`);
   if (rp.joint_verdict) latParts.push(`1-ffi-verdict ${fmtInt(rp.joint_verdict.median_rust_us)} µs`);
+  if (rp.size_sweep) latParts.push(`1-ffi-sweep ${fmtInt(rp.size_sweep.median_rust_us)} µs`);
   const status = rp.all_matched
     ? "0 mismatches · exact SHA-256/0-wei"
     : `${fmtInt(rp.total_mismatches)} mismatches`;
@@ -1744,7 +1854,12 @@ function formatRouteArbiterParityBadges(rp) {
       ? `${badgeHtml("pass")} ${badgeHtml("0 mismatches")}`
       : `${badgeHtml("fail")} ${badgeHtml(`${fmtInt(rp.total_mismatches)} mismatches`)}`,
   ];
-  if (rp.direct && rp.two_hop && rp.arbiter && rp.joint_block && rp.joint_verdict) {
+  if (
+    rp.direct && rp.two_hop && rp.arbiter &&
+    rp.joint_block && rp.joint_verdict && rp.size_sweep
+  ) {
+    badges.push(badgeHtml("Hexa-Rust"));
+  } else if (rp.direct && rp.two_hop && rp.arbiter && rp.joint_block && rp.joint_verdict) {
     badges.push(badgeHtml("Penta-Rust"));
   } else if (rp.direct && rp.two_hop && rp.arbiter) {
     badges.push(badgeHtml("Tri-Rust"));
@@ -1788,6 +1903,14 @@ function formatRouteArbiterParityBadges(rp) {
       jv.all_exact_matched
         ? `${verdictTag}: exact (${fmtInt(jv.median_rust_us)} µs)`
         : `1-FFI Verdict: ${fmtInt(jv.total_mismatches)} mismatches`
+    ));
+  }
+  if (rp.size_sweep) {
+    const ss = rp.size_sweep;
+    badges.push(badgeHtml(
+      ss.all_exact_matched
+        ? `1-FFI Size Sweep (7-size): exact (${fmtInt(ss.median_rust_us)} µs)`
+        : `1-FFI Size Sweep (7-size): ${fmtInt(ss.total_mismatches)} mismatches`
     ));
   }
   return badges.join(" ");
@@ -1912,6 +2035,23 @@ function renderRethBurn(rethBurn) {
         ra.rust_parity?.two_hop &&
         ra.rust_parity?.arbiter &&
         ra.rust_parity?.joint_block &&
+        ra.rust_parity?.joint_verdict &&
+        ra.rust_parity?.size_sweep
+      ) {
+        const allSevenMatched = ra.rust_parity.all_matched && lpOk;
+        const totalSevenMismatches = ra.rust_parity.total_mismatches + lp.mismatches_count;
+        statsCards.push({
+          label: "7/7 Rust Parity (Hexa + Lifecycle)",
+          value: allSevenMatched
+            ? `7/7 matched · 0 mismatches · 1-ffi-sweep ${fmtInt(ra.rust_parity.size_sweep.median_rust_us)} µs`
+            : `${fmtInt(totalSevenMismatches)} mismatches across 7 kernels`,
+        });
+      } else if (
+        ra?.available &&
+        ra.rust_parity?.direct &&
+        ra.rust_parity?.two_hop &&
+        ra.rust_parity?.arbiter &&
+        ra.rust_parity?.joint_block &&
         ra.rust_parity?.joint_verdict
       ) {
         const allSixMatched = ra.rust_parity.all_matched && lpOk;
@@ -1951,6 +2091,17 @@ function renderRethBurn(rethBurn) {
       label: "7-Day Campaign Closeout (Runs / Target)",
       value: `${fmtInt(cp.runs_completed)} / ${fmtInt(cp.target_runs)} (${pctText})${cp.campaign_complete ? " · COMPLETE" : ""}`,
     });
+    if (Object.hasOwn(cp, "seven_day_window_satisfied")) {
+      const spanCardText = cp.forward_event_span_seconds == null
+        ? "span N/A"
+        : `${fmtInt(cp.forward_event_span_seconds)} s`;
+      statsCards.push({
+        label: "7.00-Day Window Certified",
+        value: cp.seven_day_window_satisfied
+          ? `YES (${spanCardText} · ${fmtInt(cp.runs_completed)}/${fmtInt(cp.target_runs)} runs · 0 gaps)`
+          : `IN_PROGRESS (${spanCardText} · ${fmtInt(cp.runs_completed)}/${fmtInt(cp.target_runs)} runs)`,
+      });
+    }
     const pbsCard = cc.executor_gas_benchmarks.pbs_drill_summary;
     if (pbsCard && Object.hasOwn(pbsCard, "all_three_paths_executed_onchain")) {
       const invGasText = pbsCard.executed_inventory_gas_used === null
@@ -2090,6 +2241,28 @@ function renderRethBurn(rethBurn) {
           esc(`Route Arbiter · ${verdictLabel}`),
           `${badgeHtml(shadowNonDirectBadge)} ${jvBadge}`,
           esc(jvDetail),
+        ]);
+      }
+      if (ra.rust_parity?.size_sweep) {
+        const ss = ra.rust_parity.size_sweep;
+        const ssBadge = ss.all_exact_matched
+          ? `${badgeHtml("pass")} ${badgeHtml("0 mismatches")} ${badgeHtml(`${fmtInt(ss.median_rust_us)} µs`)}`
+          : `${badgeHtml("fail")} ${badgeHtml(`${fmtInt(ss.total_mismatches)} mismatches`)}`;
+        const ssWinsText = formatRouteWins(ss.optimal_route_win_counts);
+        const ssDetail = [
+          `blocks=${fmtInt(ss.blocks_all_exact)}/${fmtInt(ss.blocks_compared)}`,
+          `sizes=${fmtInt(ss.total_sizes_compared)}`,
+          `wins=[${ssWinsText}]`,
+          `beats_fixed=${fmtInt(ss.optimal_size_beats_fixed_probe_blocks)}`,
+          `eip4895_injected=${fmtInt(ss.eip4895_predicted_sizes_injected)}`,
+          `mismatches=${fmtInt(ss.total_mismatches)}`,
+          `median py=${fmtInt(ss.median_python_us)} µs / rust=${fmtInt(ss.median_rust_us)} µs`,
+          `speedup=${formatSpeedupRatio(ss.speedup_ratio)}`,
+        ].join(" · ");
+        tableRows.push([
+          esc("Route Arbiter · 1-FFI Size Sweep (7-size)"),
+          `${badgeHtml(shadowNonDirectBadge)} ${ssBadge}`,
+          esc(ssDetail),
         ]);
       }
     } else {
@@ -2324,12 +2497,19 @@ function renderRethBurn(rethBurn) {
       const wstElimText = ev.wsteth_eliminated_above_0_6_gwei === null
         ? "Unknown"
         : String(ev.wsteth_eliminated_above_0_6_gwei);
-      const ccSummary = [
+      const ccSummaryParts = [
         `runs=${fmtInt(cp.runs_completed)}/${fmtInt(cp.target_runs)} (${pctText}, complete=${cp.campaign_complete})`,
         `blocks=${fmtInt(cp.from_block)}–${fmtInt(cp.to_block)} (span=${fmtInt(cp.blocks_span)}, zero_gap=${cp.zero_gap_verified})`,
         `receipts=${fmtInt(cp.unique_receipts)} (conservation=${fmtInt(cp.conservation_verified_count)})`,
         `gate=${cc.safety_and_gate_status.static_three_pool_5bps_gate_status}`,
-      ].join(" · ");
+      ];
+      if (Object.hasOwn(cp, "seven_day_window_satisfied")) {
+        ccSummaryParts.push(
+          `forward_event_span_seconds=${cp.forward_event_span_seconds == null ? "Unknown" : fmtInt(cp.forward_event_span_seconds)}`,
+          `seven_day_window_satisfied=${cp.seven_day_window_satisfied}`,
+        );
+      }
+      const ccSummary = ccSummaryParts.join(" · ");
       detailLines.push(
         `7-Day Campaign Closeout [${shadowNonDirectBadge}] · ${ccSummary} · sha256=${short(cc.report_sha256, 12)}`
       );
@@ -2344,6 +2524,15 @@ function renderRethBurn(rethBurn) {
       const ccRowBadges = [
         badgeHtml(shadowNonDirectBadge),
         badgeHtml(`${fmtInt(cp.runs_completed)}/${fmtInt(cp.target_runs)} (${pctText})`),
+        ...(Object.hasOwn(cp, "seven_day_window_satisfied")
+          ? [
+              badgeHtml(
+                cp.seven_day_window_satisfied
+                  ? "7.00-Day Window Certified"
+                  : "7.00-Day Window IN_PROGRESS"
+              ),
+            ]
+          : []),
         badgeHtml(`inventory_share_rises_with_base_fee=${invRisesText}`),
         badgeHtml(`wsteth_eliminated_above_0_6_gwei=${wstElimText}`),
       ];
