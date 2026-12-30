@@ -221,7 +221,7 @@ const inflowBuckets = ["0d", "1d", "2d", "3d", "4d_plus"];
 const inflowPackedBuckets = ["0d", "1d", "2d"];
 const inflowCfRouteClasses = ["inventory_only", "direct_eth_reth", "wsteth_two_hop"];
 const inflowGas0dSources = new Set(["default", "pbs_drill", "cli_override"]);
-const inflowGasIncSources = new Set(["default", "cli_override"]);
+const inflowGasIncSources = new Set(["default", "pbs_drill", "cli_override"]);
 const inflowElevatedBaseFeeWei = 300_000_000;
 const inflowGasModelKeys = [
   "inventory_0d_gas",
@@ -234,6 +234,11 @@ const inflowGasModelKeys = [
   "minipool_gas_increment_source",
   "elevated_base_fee_threshold_wei",
   "counterfactual_caveat",
+];
+const inflowGasModelDualTierKeys = [
+  ...inflowGasModelKeys,
+  "additional_minipool_gas_increment",
+  "additional_minipool_gas_increment_source",
 ];
 const inflowDominanceKeys = [
   "total_receipts",
@@ -343,6 +348,71 @@ const depositProbeCaptureLagKeys = [
   "whale_paired_same_block_h0",
   "whale_same_block_share_bps",
   "lag_blocks_stats",
+];
+const minipoolScanMulticall3 = "0xca11bde05977b3631167028862be2a173976ca11";
+const minipoolScanModes = new Set(["latest", "strided"]);
+const minipoolScanMaxTop = 32;
+const minipoolScanRewardsMaxWei = 8_000_000_000_000_000_000n;
+const minipoolScanEmpirical1stGas = 51_481;
+const minipoolScanEmpiricalAddGas = 44_932;
+const minipoolScanProvenanceKeys = [
+  "chain_id",
+  "rpc_url_redacted",
+  "rocket_storage_address",
+  "minipool_manager_address",
+  "deposit_pool_address",
+  "reth_address",
+  "multicall3_address",
+  "block_number",
+  "block_hash",
+  "block_timestamp",
+  "base_fee_per_gas_wei",
+  "scan_mode",
+  "sample_count_requested",
+  "requests_used",
+  "rpc_cost_usd_micros",
+  "evidence_count",
+  "evidence_digest_sha256",
+];
+const minipoolScanNetworkStateKeys = [
+  "total_minipools_on_chain",
+  "staking_minipools_on_chain",
+  "deposit_pool_balance_wei",
+  "deposit_pool_excess_balance_wei",
+  "reth_total_collateral_wei",
+  "exchange_rate_wad",
+  "existing_max_burnable_reth_wei",
+];
+const minipoolScanSummaryKeys = [
+  "minipools_sampled",
+  "multicall_failures",
+  "staking_sampled",
+  "non_finalised_staking_sampled",
+  "with_nonzero_eth_balance",
+  "excluded_refund_only_count",
+  "excluded_above_8eth_count",
+  "eligible_rewards_only_count",
+  "total_distributable_eth_wei",
+  "total_protocol_share_eth_wei",
+  "top_1_protocol_share_eth_wei",
+  "top_2_protocol_share_eth_wei",
+  "top_8_protocol_share_eth_wei",
+  "top_8_max_additional_burnable_reth_wei",
+  "empirical_first_minipool_gas",
+  "empirical_additional_minipool_gas",
+  "min_protocol_share_to_cover_1st_mp_gas_at_100bps_wei",
+  "candidates_above_1st_mp_gas_breakeven_100bps",
+];
+const minipoolScanCandidateKeys = [
+  "index",
+  "address",
+  "eth_balance_wei",
+  "node_refund_balance_wei",
+  "distributable_balance_wei",
+  "protocol_share_eth_wei",
+  "node_deposit_wei",
+  "user_deposit_wei",
+  "node_fee_wad",
 ];
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
@@ -1788,8 +1858,10 @@ function isValidInflowBacktest(section) {
   }
 
   const gm = section.gas_model;
+  const isLegacyGm = hasExactKeys(gm, inflowGasModelKeys);
+  const isDualTierGm = hasExactKeys(gm, inflowGasModelDualTierKeys);
   if (
-    !hasExactKeys(gm, inflowGasModelKeys) ||
+    (!isLegacyGm && !isDualTierGm) ||
     !isPosSafeInt(gm.inventory_0d_gas) ||
     !isPosSafeInt(gm.ekubo_0d_gas) ||
     !isPosSafeInt(gm.wsteth_0d_gas) ||
@@ -1801,6 +1873,13 @@ function isValidInflowBacktest(section) {
     gm.elevated_base_fee_threshold_wei !== inflowElevatedBaseFeeWei ||
     typeof gm.counterfactual_caveat !== "string" ||
     !gm.counterfactual_caveat.trim()
+  ) {
+    return false;
+  }
+  if (
+    isDualTierGm &&
+    (!isNonNegSafeInt(gm.additional_minipool_gas_increment) ||
+      !inflowGasIncSources.has(gm.additional_minipool_gas_increment_source))
   ) {
     return false;
   }
@@ -2117,6 +2196,230 @@ function isValidDepositProbe(section) {
   return true;
 }
 
+function isValidMinipoolScan(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.provenance == null &&
+      section.network_state == null &&
+      section.scan_summary == null &&
+      section.top_candidates == null;
+  }
+  if (
+    section.schema !== "oasis.reth-active-minipool-scan.v1" ||
+    !isSha256(section.report_sha256)
+  ) {
+    return false;
+  }
+
+  const prov = section.provenance;
+  if (
+    !hasExactKeys(prov, minipoolScanProvenanceKeys) ||
+    prov.chain_id !== 1 ||
+    typeof prov.rpc_url_redacted !== "string" ||
+    !prov.rpc_url_redacted.startsWith("https://") ||
+    /[\s?#@]/.test(prov.rpc_url_redacted) ||
+    prov.rocket_storage_address !== depositProbeRocketStorage ||
+    typeof prov.minipool_manager_address !== "string" ||
+    !lowerAddrPattern.test(prov.minipool_manager_address) ||
+    prov.minipool_manager_address === depositProbeZeroAddr ||
+    typeof prov.deposit_pool_address !== "string" ||
+    !lowerAddrPattern.test(prov.deposit_pool_address) ||
+    prov.deposit_pool_address === depositProbeZeroAddr ||
+    prov.reth_address !== depositProbeRethAddress ||
+    prov.multicall3_address !== minipoolScanMulticall3 ||
+    !isNonNegSafeInt(prov.block_number) ||
+    typeof prov.block_hash !== "string" ||
+    !lowerHash32Pattern.test(prov.block_hash) ||
+    prov.block_hash === depositProbeZeroHash32 ||
+    !isPosSafeInt(prov.block_timestamp) ||
+    !isUintStr(prov.base_fee_per_gas_wei) ||
+    !minipoolScanModes.has(prov.scan_mode) ||
+    !isPosSafeInt(prov.sample_count_requested) ||
+    prov.sample_count_requested > 512 ||
+    !isPosSafeInt(prov.requests_used) ||
+    prov.rpc_cost_usd_micros !== 0 ||
+    !isPosSafeInt(prov.evidence_count) ||
+    prov.evidence_count > prov.requests_used ||
+    !isSha256(prov.evidence_digest_sha256)
+  ) {
+    return false;
+  }
+
+  const ns = section.network_state;
+  if (
+    !hasExactKeys(ns, minipoolScanNetworkStateKeys) ||
+    !isNonNegSafeInt(ns.total_minipools_on_chain) ||
+    !isNonNegSafeInt(ns.staking_minipools_on_chain) ||
+    ns.staking_minipools_on_chain > ns.total_minipools_on_chain ||
+    !isUintStr(ns.deposit_pool_balance_wei) ||
+    !isUintStr(ns.deposit_pool_excess_balance_wei) ||
+    !isUintStr(ns.reth_total_collateral_wei) ||
+    typeof ns.exchange_rate_wad !== "string" ||
+    !posUintStrPattern.test(ns.exchange_rate_wad) ||
+    !isUintStr(ns.existing_max_burnable_reth_wei)
+  ) {
+    return false;
+  }
+  const rateWad = BigInt(ns.exchange_rate_wad);
+  const expectedExistingBurnable = (BigInt(ns.reth_total_collateral_wei) * depositProbeWad) /
+    rateWad;
+  if (BigInt(ns.existing_max_burnable_reth_wei) !== expectedExistingBurnable) return false;
+
+  const ss = section.scan_summary;
+  if (
+    !hasExactKeys(ss, minipoolScanSummaryKeys) ||
+    !isNonNegSafeInt(ss.minipools_sampled) ||
+    !isNonNegSafeInt(ss.multicall_failures) ||
+    !isNonNegSafeInt(ss.staking_sampled) ||
+    !isNonNegSafeInt(ss.non_finalised_staking_sampled) ||
+    !isNonNegSafeInt(ss.with_nonzero_eth_balance) ||
+    !isNonNegSafeInt(ss.excluded_refund_only_count) ||
+    !isNonNegSafeInt(ss.excluded_above_8eth_count) ||
+    !isNonNegSafeInt(ss.eligible_rewards_only_count) ||
+    ss.minipools_sampled > prov.sample_count_requested ||
+    ss.minipools_sampled > ns.total_minipools_on_chain ||
+    ss.multicall_failures > ss.minipools_sampled ||
+    ss.staking_sampled > ss.minipools_sampled - ss.multicall_failures ||
+    ss.non_finalised_staking_sampled > ss.staking_sampled ||
+    ss.with_nonzero_eth_balance > ss.non_finalised_staking_sampled ||
+    ss.excluded_refund_only_count +
+      ss.excluded_above_8eth_count +
+      ss.eligible_rewards_only_count !==
+      ss.with_nonzero_eth_balance ||
+    !isUintStr(ss.total_distributable_eth_wei) ||
+    !isUintStr(ss.total_protocol_share_eth_wei) ||
+    !isUintStr(ss.top_1_protocol_share_eth_wei) ||
+    !isUintStr(ss.top_2_protocol_share_eth_wei) ||
+    !isUintStr(ss.top_8_protocol_share_eth_wei) ||
+    !isUintStr(ss.top_8_max_additional_burnable_reth_wei) ||
+    ss.empirical_first_minipool_gas !== minipoolScanEmpirical1stGas ||
+    ss.empirical_additional_minipool_gas !== minipoolScanEmpiricalAddGas ||
+    !isUintStr(ss.min_protocol_share_to_cover_1st_mp_gas_at_100bps_wei) ||
+    !isNonNegSafeInt(ss.candidates_above_1st_mp_gas_breakeven_100bps) ||
+    ss.candidates_above_1st_mp_gas_breakeven_100bps > ss.eligible_rewards_only_count
+  ) {
+    return false;
+  }
+
+  const totDist = BigInt(ss.total_distributable_eth_wei);
+  const totProto = BigInt(ss.total_protocol_share_eth_wei);
+  const top1 = BigInt(ss.top_1_protocol_share_eth_wei);
+  const top2 = BigInt(ss.top_2_protocol_share_eth_wei);
+  const top8 = BigInt(ss.top_8_protocol_share_eth_wei);
+  const expectedTop8Reth = (top8 * depositProbeWad) / rateWad;
+  const expectedMinShare = BigInt(minipoolScanEmpirical1stGas) *
+    BigInt(prov.base_fee_per_gas_wei) *
+    100n;
+  if (
+    top1 > top2 ||
+    top2 > top8 ||
+    top8 > totProto ||
+    totProto > totDist ||
+    BigInt(ss.top_8_max_additional_burnable_reth_wei) !== expectedTop8Reth ||
+    BigInt(ss.min_protocol_share_to_cover_1st_mp_gas_at_100bps_wei) !== expectedMinShare
+  ) {
+    return false;
+  }
+  const eligible = ss.eligible_rewards_only_count;
+  if (eligible === 0) {
+    if (totDist !== 0n || totProto !== 0n || top1 !== 0n || top2 !== 0n || top8 !== 0n) {
+      return false;
+    }
+  } else {
+    if (totDist < BigInt(eligible) || totDist >= BigInt(eligible) * minipoolScanRewardsMaxWei) {
+      return false;
+    }
+    if (eligible === 1 && (top1 !== top2 || top2 !== top8 || top8 !== totProto)) return false;
+    if (eligible <= 2 && (top2 !== top8 || top8 !== totProto)) return false;
+    if (eligible <= 8 && top8 !== totProto) return false;
+  }
+
+  const top = section.top_candidates;
+  const expectedLen = Math.min(eligible, minipoolScanMaxTop);
+  if (!Array.isArray(top) || top.length !== expectedLen) return false;
+
+  const seenIdx = new Set();
+  const seenAddr = new Set();
+  let prevProto = null;
+  let prevAddr = null;
+  let sumTop1 = 0n;
+  let sumTop2 = 0n;
+  let sumTop8 = 0n;
+  let sumProto = 0n;
+  let sumDist = 0n;
+  let passCount = 0;
+
+  for (let i = 0; i < top.length; i += 1) {
+    const row = top[i];
+    if (
+      !hasExactKeys(row, minipoolScanCandidateKeys) ||
+      !isNonNegSafeInt(row.index) ||
+      row.index >= ns.total_minipools_on_chain ||
+      seenIdx.has(row.index) ||
+      typeof row.address !== "string" ||
+      !lowerAddrPattern.test(row.address) ||
+      row.address === depositProbeZeroAddr ||
+      seenAddr.has(row.address) ||
+      !posUintStrPattern.test(row.eth_balance_wei) ||
+      !isUintStr(row.node_refund_balance_wei) ||
+      !posUintStrPattern.test(row.distributable_balance_wei) ||
+      !isUintStr(row.protocol_share_eth_wei) ||
+      !isUintStr(row.node_deposit_wei) ||
+      !isUintStr(row.user_deposit_wei) ||
+      !isUintStr(row.node_fee_wad)
+    ) {
+      return false;
+    }
+    const ethBal = BigInt(row.eth_balance_wei);
+    const refund = BigInt(row.node_refund_balance_wei);
+    const dist = BigInt(row.distributable_balance_wei);
+    const proto = BigInt(row.protocol_share_eth_wei);
+    if (
+      refund >= ethBal ||
+      dist !== ethBal - refund ||
+      dist >= minipoolScanRewardsMaxWei ||
+      proto > dist
+    ) {
+      return false;
+    }
+    if (prevProto !== null) {
+      if (proto > prevProto) return false;
+      if (proto === prevProto && row.address <= prevAddr) return false;
+    }
+    prevProto = proto;
+    prevAddr = row.address;
+    seenIdx.add(row.index);
+    seenAddr.add(row.address);
+    if (i < 1) sumTop1 += proto;
+    if (i < 2) sumTop2 += proto;
+    if (i < 8) sumTop8 += proto;
+    sumProto += proto;
+    sumDist += dist;
+    if (proto > 0n && proto >= expectedMinShare) passCount += 1;
+  }
+
+  if (sumTop1 !== top1 || sumTop2 !== top2 || sumTop8 !== top8) return false;
+  if (eligible <= minipoolScanMaxTop) {
+    if (
+      sumDist !== totDist ||
+      sumProto !== totProto ||
+      passCount !== ss.candidates_above_1st_mp_gas_breakeven_100bps
+    ) {
+      return false;
+    }
+  } else {
+    if (sumDist > totDist || sumProto > totProto) return false;
+    if (passCount < minipoolScanMaxTop) {
+      if (ss.candidates_above_1st_mp_gas_breakeven_100bps !== passCount) return false;
+    } else if (ss.candidates_above_1st_mp_gas_breakeven_100bps < minipoolScanMaxTop) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -2127,6 +2430,7 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_campaign_closeout", isValidCampaignCloseout],
     ["reth_inflow_backtest", isValidInflowBacktest],
     ["reth_deposit_probe", isValidDepositProbe],
+    ["reth_minipool_scan", isValidMinipoolScan],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -2528,6 +2832,7 @@ function renderRethBurn(rethBurn) {
   const cc = rethBurn.reth_campaign_closeout ?? null;
   const ib = rethBurn.reth_inflow_backtest ?? null;
   const dp = rethBurn.reth_deposit_probe ?? null;
+  const ms = rethBurn.reth_minipool_scan ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -2536,7 +2841,8 @@ function renderRethBurn(rethBurn) {
     ca?.available ||
     cc?.available ||
     ib?.available ||
-    dp?.available
+    dp?.available ||
+    ms?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -2756,6 +3062,13 @@ function renderRethBurn(rethBurn) {
         value: `${formatWeiToEth6(edgeTot.total_base_fee_savings_wei)} ETH (eff: ${formatWeiToEth6(edgeTot.total_effective_fee_savings_wei)} ETH · >=0.3g: ${formatWeiToEth6(edgeTot.elevated_base_fee_ge_0_3_gwei_savings_wei)} ETH)`,
       },
     );
+    const gm = ib.gas_model;
+    if (gm && Object.hasOwn(gm, "additional_minipool_gas_increment")) {
+      statsCards.push({
+        label: "Dual-Tier Minipool Gas (1st / 2nd+)",
+        value: `+${fmtInt(gm.minipool_gas_increment)} (${gm.minipool_gas_increment_source}) / +${fmtInt(gm.additional_minipool_gas_increment)} (${gm.additional_minipool_gas_increment_source}) gas`,
+      });
+    }
   }
   if (dp?.available) {
     const prov = dp.provenance;
@@ -2782,6 +3095,27 @@ function renderRethBurn(rethBurn) {
       {
         label: "Current Burnable Collateral",
         value: `${formatWeiToEth6(cs.reth_total_collateral_wei)} ETH (${formatWeiToEth6(cs.max_burnable_reth_wei)} rETH)`,
+      },
+    );
+  }
+  if (ms?.available) {
+    const ss = ms.scan_summary;
+    statsCards.push(
+      {
+        label: "Active Minipool Scan (Sampled / Eligible)",
+        value: `${fmtInt(ss.minipools_sampled)} sampled · ${fmtInt(ss.eligible_rewards_only_count)} eligible (staking: ${fmtInt(ss.non_finalised_staking_sampled)} · fail: ${fmtInt(ss.multicall_failures)})`,
+      },
+      {
+        label: "Top-1 / Top-8 Distributable Protocol ETH",
+        value: `top1 ${formatWeiToEth6(ss.top_1_protocol_share_eth_wei)} ETH · top8 ${formatWeiToEth6(ss.top_8_protocol_share_eth_wei)} ETH (+${formatWeiToEth6(ss.top_8_max_additional_burnable_reth_wei)} rETH)`,
+      },
+      {
+        label: "Refund-Only & >=8 ETH Exclusions",
+        value: `refund-only: ${fmtInt(ss.excluded_refund_only_count)} · >=8 ETH: ${fmtInt(ss.excluded_above_8eth_count)} (nonzero bal: ${fmtInt(ss.with_nonzero_eth_balance)})`,
+      },
+      {
+        label: "Empirical Minipool Gas (51.5k / 44.9k)",
+        value: `51.5k/44.9k (${fmtInt(ss.empirical_first_minipool_gas)}/${fmtInt(ss.empirical_additional_minipool_gas)} gas) · >=100bps BE: ${fmtInt(ss.candidates_above_1st_mp_gas_breakeven_100bps)}/${fmtInt(ss.eligible_rewards_only_count)} (>=${formatWeiToEth6(ss.min_protocol_share_to_cover_1st_mp_gas_at_100bps_wei)} ETH)`,
       },
     );
   }
@@ -3309,7 +3643,8 @@ function renderRethBurn(rethBurn) {
           return `${bName}:${fmtInt(e.gas_beats_observed_count)}/${fmtInt(e.receipts_evaluated)} (${formatBpsPct(e.gas_beats_observed_share_bps)}, delta=${fmtSignedInt(e.median_gas_delta)})`;
         })
         .join(", ");
-      const cfSummary = [
+      const gmDetail = ib.gas_model;
+      const cfParts = [
         `counterfactual_only=true`,
         `executable_profit_guarantee=false`,
         `beats=${fmtInt(edgeTot.gas_beats_observed_count)}/${fmtInt(edgeTot.receipts_evaluated)} (${formatBpsPct(edgeTot.gas_beats_observed_share_bps)})`,
@@ -3318,7 +3653,13 @@ function renderRethBurn(rethBurn) {
         `eff_fee_savings=${formatWeiToEth6(edgeTot.total_effective_fee_savings_wei)} ETH`,
         `elevated_ge_0_3_gwei=${formatWeiToEth6(edgeTot.elevated_base_fee_ge_0_3_gwei_savings_wei)} ETH`,
         `buckets=[${bucketBreakdown}]`,
-      ].join(" · ");
+      ];
+      if (gmDetail && Object.hasOwn(gmDetail, "additional_minipool_gas_increment")) {
+        cfParts.push(
+          `dual_tier_gas=1st:+${fmtInt(gmDetail.minipool_gas_increment)}(${gmDetail.minipool_gas_increment_source}),2nd+:+${fmtInt(gmDetail.additional_minipool_gas_increment)}(${gmDetail.additional_minipool_gas_increment_source})`
+        );
+      }
+      const cfSummary = cfParts.join(" · ");
       detailLines.push(`Inflow Event Counterfactual Gas Edge (0d-2d): ${cfSummary}`);
       tableRows.push(
         [
@@ -3401,6 +3742,55 @@ function renderRethBurn(rethBurn) {
     } else if (dp !== null) {
       detailLines.push("0d Deposit Pool Probe: Not loaded");
       tableRows.push([esc("0d Deposit Pool Probe"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (ms?.available) {
+      const prov = ms.provenance;
+      const ns = ms.network_state;
+      const ss = ms.scan_summary;
+      const msSummary = [
+        `mgr=${prov.minipool_manager_address}`,
+        `blk=${fmtInt(prov.block_number)}`,
+        `mode=${prov.scan_mode}`,
+        `sampled=${fmtInt(ss.minipools_sampled)}/${fmtInt(ns.total_minipools_on_chain)} (staking_onchain=${fmtInt(ns.staking_minipools_on_chain)}, fail=${fmtInt(ss.multicall_failures)})`,
+        `eligible=${fmtInt(ss.eligible_rewards_only_count)} (refund_only=${fmtInt(ss.excluded_refund_only_count)}, >=8eth=${fmtInt(ss.excluded_above_8eth_count)})`,
+        `rpc_reqs=${fmtInt(prov.requests_used)} (cost=${fmtInt(prov.rpc_cost_usd_micros)} micros)`,
+      ].join(" · ");
+      const msEcon = [
+        `top1=${formatWeiToEth6(ss.top_1_protocol_share_eth_wei)} ETH`,
+        `top2=${formatWeiToEth6(ss.top_2_protocol_share_eth_wei)} ETH`,
+        `top8=${formatWeiToEth6(ss.top_8_protocol_share_eth_wei)} ETH (+${formatWeiToEth6(ss.top_8_max_additional_burnable_reth_wei)} rETH)`,
+        `total_proto=${formatWeiToEth6(ss.total_protocol_share_eth_wei)} ETH`,
+        `gas_ref=51.5k/44.9k (${fmtInt(ss.empirical_first_minipool_gas)}/${fmtInt(ss.empirical_additional_minipool_gas)} gas)`,
+        `be_100bps=${fmtInt(ss.candidates_above_1st_mp_gas_breakeven_100bps)}/${fmtInt(ss.eligible_rewards_only_count)} (>=${formatWeiToEth6(ss.min_protocol_share_to_cover_1st_mp_gas_at_100bps_wei)} ETH)`,
+      ].join(" · ");
+      detailLines.push(
+        `Active Minipool Scan [${shadowNonDirectBadge}] · ${msSummary} · sha256=${short(ms.report_sha256, 12)}`
+      );
+      detailLines.push(`Active Minipool Economics (51.5k/44.9k Gas Ref): ${msEcon}`);
+      tableRows.push(
+        [
+          esc("Active Minipool Scan (Live Multicall3)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`eligible=${fmtInt(ss.eligible_rewards_only_count)}/${fmtInt(ss.minipools_sampled)}`),
+            badgeHtml(`refund_only=${fmtInt(ss.excluded_refund_only_count)}`),
+          ].join(" "),
+          `${esc(msSummary)} · ${digestHtml(ms.report_sha256)}`,
+        ],
+        [
+          esc("Active Minipool Economics (51.5k/44.9k)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`top8=${formatWeiToEth6(ss.top_8_protocol_share_eth_wei)} ETH`),
+            badgeHtml(`BE=${fmtInt(ss.candidates_above_1st_mp_gas_breakeven_100bps)}/${fmtInt(ss.eligible_rewards_only_count)}`),
+          ].join(" "),
+          esc(msEcon),
+        ],
+      );
+    } else if (ms !== null) {
+      detailLines.push("Active Minipool Scan: Not loaded");
+      tableRows.push([esc("Active Minipool Scan"), badgeHtml("Not loaded"), esc("Not loaded")]);
     }
   }
   $("radar-reth-detail").textContent = detailLines.join("\n");

@@ -39,6 +39,13 @@ from scripts.probe_reth_deposit_pool_inflows import (
 )
 from scripts.run_opportunity_radar import main as radar_main
 from scripts.run_opportunity_radar import run_radar
+from scripts.scan_reth_active_minipools import (
+    MULTICALL3_ADDRESS,
+    verify_active_minipool_scan_report,
+)
+from scripts.scan_reth_active_minipools import (
+    SCAN_SCHEMA as MINIPOOL_SCAN_SCHEMA,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -6092,6 +6099,357 @@ def test_opportunity_radar_refuses_tampered_wave44_deposit_probe(
             "--bench-iters",
             "5",
             "--reth-deposit-probe-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave45_minipool_scan_body() -> dict[str, Any]:
+    """Build an unsealed Wave 45 oasis.reth-active-minipool-scan.v1 report body."""
+    wad = 10**18
+    coll = 12 * wad
+    rate = 1_125_000_000_000_000_000
+    existing_burnable = compute_max_burnable_reth_wei(coll, rate)
+    base_fee = 200_000_000
+    mm_addr = "0x6293b8abc1f36afb22406be5f96d893072a8cf3a"
+    dp_addr = "0xce15294273cfb9d9b628f4d61636623decdf4fdc"
+    evidence = [
+        {
+            "id": i,
+            "stage": "scan",
+            "method": "eth_call",
+            "status_code": 200,
+            "request_sha256": sha256_hex(f"w45-mp-req-{i}".encode()),
+            "response_sha256": sha256_hex(f"w45-mp-resp-{i}".encode()),
+        }
+        for i in range(1, 9)
+    ]
+    c0_dist = 3 * wad
+    c0_proto = 1_935_000_000_000_000_000
+    c1_dist = 500_000_000_000_000_000
+    c1_proto = 300_000_000_000_000_000
+    c2_dist = 500_000_000_000_000
+    c2_proto = 322_500_000_000_000
+    tot_dist = c0_dist + c1_dist + c2_dist
+    tot_proto = c0_proto + c1_proto + c2_proto
+    top8_reth = compute_max_burnable_reth_wei(tot_proto, rate)
+    min_share = 51_481 * base_fee * 100
+    return {
+        "schema": MINIPOOL_SCAN_SCHEMA,
+        "provenance": {
+            "chain_id": 1,
+            "rpc_url_redacted": "https://ethereum-rpc.publicnode.com",
+            "rocket_storage_address": ROCKET_STORAGE_ADDRESS,
+            "minipool_manager_address": mm_addr,
+            "deposit_pool_address": dp_addr,
+            "reth_address": RETH_TOKEN_ADDRESS,
+            "multicall3_address": MULTICALL3_ADDRESS,
+            "block_number": 26_742_100,
+            "block_hash": "0x" + sha256_hex(b"w45-blk-26742100"),
+            "block_timestamp": 1_795_001_200,
+            "base_fee_per_gas_wei": str(base_fee),
+            "scan_mode": "latest",
+            "sample_count_requested": 128,
+            "requests_used": 8,
+            "rpc_cost_usd_micros": 0,
+            "evidence_count": 8,
+            "evidence_digest_sha256": sha256_hex(canonical_json(evidence)),
+        },
+        "network_state": {
+            "total_minipools_on_chain": 32_000,
+            "staking_minipools_on_chain": 24_500,
+            "deposit_pool_balance_wei": str(25 * wad),
+            "deposit_pool_excess_balance_wei": "0",
+            "reth_total_collateral_wei": str(coll),
+            "exchange_rate_wad": str(rate),
+            "existing_max_burnable_reth_wei": str(existing_burnable),
+        },
+        "scan_summary": {
+            "minipools_sampled": 128,
+            "multicall_failures": 2,
+            "staking_sampled": 110,
+            "non_finalised_staking_sampled": 100,
+            "with_nonzero_eth_balance": 10,
+            "excluded_refund_only_count": 6,
+            "excluded_above_8eth_count": 1,
+            "eligible_rewards_only_count": 3,
+            "total_distributable_eth_wei": str(tot_dist),
+            "total_protocol_share_eth_wei": str(tot_proto),
+            "top_1_protocol_share_eth_wei": str(c0_proto),
+            "top_2_protocol_share_eth_wei": str(c0_proto + c1_proto),
+            "top_8_protocol_share_eth_wei": str(tot_proto),
+            "top_8_max_additional_burnable_reth_wei": str(top8_reth),
+            "empirical_first_minipool_gas": 51_481,
+            "empirical_additional_minipool_gas": 44_932,
+            "min_protocol_share_to_cover_1st_mp_gas_at_100bps_wei": str(min_share),
+            "candidates_above_1st_mp_gas_breakeven_100bps": 2,
+        },
+        "top_candidates": [
+            {
+                "index": 31_990,
+                "address": "0x" + "11" * 20,
+                "eth_balance_wei": str(10 * wad),
+                "node_refund_balance_wei": str(7 * wad),
+                "distributable_balance_wei": str(c0_dist),
+                "protocol_share_eth_wei": str(c0_proto),
+                "node_deposit_wei": str(8 * wad),
+                "user_deposit_wei": str(24 * wad),
+                "node_fee_wad": "140000000000000000",
+            },
+            {
+                "index": 31_991,
+                "address": "0x" + "22" * 20,
+                "eth_balance_wei": str(c1_dist),
+                "node_refund_balance_wei": "0",
+                "distributable_balance_wei": str(c1_dist),
+                "protocol_share_eth_wei": str(c1_proto),
+                "node_deposit_wei": str(8 * wad),
+                "user_deposit_wei": str(24 * wad),
+                "node_fee_wad": "140000000000000000",
+            },
+            {
+                "index": 31_992,
+                "address": "0x" + "33" * 20,
+                "eth_balance_wei": str(c2_dist),
+                "node_refund_balance_wei": "0",
+                "distributable_balance_wei": str(c2_dist),
+                "protocol_share_eth_wei": str(c2_proto),
+                "node_deposit_wei": str(8 * wad),
+                "user_deposit_wei": str(24 * wad),
+                "node_fee_wad": "140000000000000000",
+            },
+        ],
+        "evidence": evidence,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def test_opportunity_radar_wave45_dual_tier_inflow_gas_model_and_half_key_rejection(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_795_000_000_000
+    body = copy.deepcopy(_sample_wave43_inflow_backtest_body())
+    body["gas_model"]["minipool_gas_increment"] = 51_481
+    body["gas_model"]["minipool_gas_increment_source"] = "pbs_drill"
+    body["gas_model"]["additional_minipool_gas_increment"] = 44_932
+    body["gas_model"]["additional_minipool_gas_increment_source"] = "pbs_drill"
+
+    dual_path = tmp_path / "w45_dual_tier_inflow.json"
+    dual_bytes = _seal_report(body)
+    dual_sha = json.loads(dual_bytes)["report_sha256"]
+    dual_path.write_bytes(dual_bytes)
+
+    out_ok = tmp_path / "radar_w45_dual_inflow"
+    rc = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_ok),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+            "--reth-inflow-backtest-json",
+            str(dual_path),
+        ]
+    )
+    assert rc == 0
+    rep = json.loads((out_ok / "radar_report.json").read_bytes())
+    man = json.loads((out_ok / "evidence_manifest.json").read_bytes())
+    gm = rep["reth_inflow_backtest"]["gas_model"]
+    assert man["reth_inflow_backtest_sha256"] == dual_sha
+    assert gm["minipool_gas_increment"] == 51_481
+    assert gm["minipool_gas_increment_source"] == "pbs_drill"
+    assert gm["additional_minipool_gas_increment"] == 44_932
+    assert gm["additional_minipool_gas_increment_source"] == "pbs_drill"
+
+    # Fail closed if only ONE dual-tier key is present or source is invalid.
+    for bad_name, mutator in (
+        ("only_increment", lambda g: g.pop("additional_minipool_gas_increment_source")),
+        ("only_source", lambda g: g.pop("additional_minipool_gas_increment")),
+        ("bad_add_source", lambda g: g.update({"additional_minipool_gas_increment_source": "foo"})),
+        ("neg_add_inc", lambda g: g.update({"additional_minipool_gas_increment": -1})),
+        ("bool_add_inc", lambda g: g.update({"additional_minipool_gas_increment": True})),
+    ):
+        bad_body = copy.deepcopy(body)
+        mutator(bad_body["gas_model"])
+        bad_path = tmp_path / f"bad_dual_{bad_name}.json"
+        bad_path.write_bytes(_seal_report(bad_body))
+        bad_out = tmp_path / f"out_bad_dual_{bad_name}"
+        assert (
+            radar_main(
+                [
+                    "--mode",
+                    "synthetic",
+                    "--out",
+                    str(bad_out),
+                    "--now-ms",
+                    str(now_ms),
+                    "--bench-iters",
+                    "5",
+                    "--reth-inflow-backtest-json",
+                    str(bad_path),
+                ]
+            )
+            == 2
+        )
+        assert not (bad_out / "radar_report.json").exists()
+
+
+def test_opportunity_radar_wave45_minipool_scan_ingests_and_is_optional(tmp_path: Path) -> None:
+    now_ms = 1_795_000_000_000
+    body = _sample_wave45_minipool_scan_body()
+    sealed_bytes = _seal_report(body)
+    sealed_doc = json.loads(sealed_bytes)
+    assert verify_active_minipool_scan_report(sealed_doc) is True
+
+    artifact_path = tmp_path / "reth_minipool_scan.json"
+    artifact_path.write_bytes(sealed_bytes)
+
+    out_with = tmp_path / "radar_with_minipool_scan"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_with),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+            "--reth-minipool-scan-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 0
+    report = json.loads((out_with / "radar_report.json").read_bytes())
+    manifest = json.loads((out_with / "evidence_manifest.json").read_bytes())
+    _assert_no_floats(report["reth_minipool_scan"])
+    ms = report["reth_minipool_scan"]
+    assert ms["available"] is True
+    assert ms["schema"] == MINIPOOL_SCAN_SCHEMA
+    assert ms["report_sha256"] == sealed_doc["report_sha256"]
+    assert manifest["reth_minipool_scan_sha256"] == sealed_doc["report_sha256"]
+    assert ms["scan_summary"]["minipools_sampled"] == 128
+    assert ms["scan_summary"]["eligible_rewards_only_count"] == 3
+    assert ms["scan_summary"]["excluded_refund_only_count"] == 6
+    assert ms["scan_summary"]["empirical_first_minipool_gas"] == 51_481
+    assert ms["scan_summary"]["empirical_additional_minipool_gas"] == 44_932
+    assert len(ms["top_candidates"]) == 3
+    assert ms["execution_eligible"] is False
+    assert ms["release_permitted"] is False
+    assert ms["promotion_evaluated"] is False
+    assert ms["counts_toward_direct_5bps_gate"] is False
+
+    # Omission backward compatibility: no reth_minipool_scan key in report or manifest.
+    out_without = tmp_path / "radar_without_minipool_scan"
+    code_omitted = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_without),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+        ]
+    )
+    assert code_omitted == 0
+    rep_omitted = json.loads((out_without / "radar_report.json").read_bytes())
+    man_omitted = json.loads((out_without / "evidence_manifest.json").read_bytes())
+    assert "reth_minipool_scan" not in rep_omitted
+    assert "reth_minipool_scan_sha256" not in man_omitted
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_direct_gate",
+        "float_requests",
+        "zero_manager_addr",
+        "zero_deposit_pool",
+        "nonzero_rpc_cost",
+        "bad_existing_burnable",
+        "bad_partition_sum",
+        "bad_top8_burnable",
+        "wrong_empirical_gas",
+        "wrong_breakeven",
+        "misordered_candidates",
+        "bad_candidate_distributable",
+        "bad_evidence_digest",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave45_minipool_scan(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = copy.deepcopy(_sample_wave45_minipool_scan_body())
+    artifact_path = tmp_path / f"bad_w45_ms_{tamper_case}.json"
+
+    if tamper_case == "float_requests":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(raw.replace(b'"requests_used":8', b'"requests_used":8.5'))
+    elif tamper_case == "bad_sha256":
+        sealed = json.loads(_seal_report(body))
+        sealed["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(sealed))
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-active-minipool-scan.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "zero_manager_addr":
+            body["provenance"]["minipool_manager_address"] = ZERO_ADDRESS
+        elif tamper_case == "zero_deposit_pool":
+            body["provenance"]["deposit_pool_address"] = ZERO_ADDRESS
+        elif tamper_case == "nonzero_rpc_cost":
+            body["provenance"]["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "bad_existing_burnable":
+            body["network_state"]["existing_max_burnable_reth_wei"] = "0"
+        elif tamper_case == "bad_partition_sum":
+            body["scan_summary"]["excluded_refund_only_count"] = 5
+        elif tamper_case == "bad_top8_burnable":
+            body["scan_summary"]["top_8_max_additional_burnable_reth_wei"] = "0"
+        elif tamper_case == "wrong_empirical_gas":
+            body["scan_summary"]["empirical_first_minipool_gas"] = 18_500
+        elif tamper_case == "wrong_breakeven":
+            body["scan_summary"]["min_protocol_share_to_cover_1st_mp_gas_at_100bps_wei"] = "0"
+        elif tamper_case == "misordered_candidates":
+            body["top_candidates"][0], body["top_candidates"][1] = (
+                body["top_candidates"][1],
+                body["top_candidates"][0],
+            )
+        elif tamper_case == "bad_candidate_distributable":
+            body["top_candidates"][0]["distributable_balance_wei"] = str(2 * 10**18)
+        elif tamper_case == "bad_evidence_digest":
+            body["provenance"]["evidence_digest_sha256"] = "f" * 64
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w45_ms_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--reth-minipool-scan-json",
             str(artifact_path),
         ]
     )

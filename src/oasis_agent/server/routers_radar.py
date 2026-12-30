@@ -252,7 +252,7 @@ _INFLOW_PACKED_BUCKET_SET = frozenset(_INFLOW_PACKED_BUCKETS)
 _INFLOW_CF_ROUTE_CLASSES = ("inventory_only", "direct_eth_reth", "wsteth_two_hop")
 _INFLOW_CF_ROUTE_CLASS_SET = frozenset(_INFLOW_CF_ROUTE_CLASSES)
 _INFLOW_GAS_0D_SOURCES = frozenset({"default", "pbs_drill", "cli_override"})
-_INFLOW_GAS_INC_SOURCES = frozenset({"default", "cli_override"})
+_INFLOW_GAS_INC_SOURCES = frozenset({"default", "pbs_drill", "cli_override"})
 _INFLOW_ELEVATED_BASE_FEE_WEI = 300_000_000
 _INFLOW_GAS_MODEL_KEYS = frozenset(
     {
@@ -266,6 +266,12 @@ _INFLOW_GAS_MODEL_KEYS = frozenset(
         "minipool_gas_increment_source",
         "elevated_base_fee_threshold_wei",
         "counterfactual_caveat",
+    }
+)
+_INFLOW_GAS_MODEL_DUAL_TIER_KEYS = _INFLOW_GAS_MODEL_KEYS | frozenset(
+    {
+        "additional_minipool_gas_increment",
+        "additional_minipool_gas_increment_source",
     }
 )
 _INFLOW_DOMINANCE_KEYS = frozenset(
@@ -398,6 +404,82 @@ _DEPOSIT_PROBE_CAPTURE_LAG_KEYS = frozenset(
         "lag_blocks_stats",
     }
 )
+_MINIPOOL_SCAN_SCHEMA = "oasis.reth-active-minipool-scan.v1"
+_MINIPOOL_SCAN_MULTICALL3 = "0xca11bde05977b3631167028862be2a173976ca11"
+_MINIPOOL_SCAN_MODES = frozenset({"latest", "strided"})
+_MINIPOOL_SCAN_SAMPLE_MIN = 1
+_MINIPOOL_SCAN_SAMPLE_MAX = 512
+_MINIPOOL_SCAN_MAX_TOP = 32
+_MINIPOOL_SCAN_REWARDS_MAX_WEI = 8 * 10**18
+_MINIPOOL_SCAN_EMPIRICAL_1ST_GAS = 51_481
+_MINIPOOL_SCAN_EMPIRICAL_ADD_GAS = 44_932
+_MINIPOOL_SCAN_PROVENANCE_KEYS = frozenset(
+    {
+        "chain_id",
+        "rpc_url_redacted",
+        "rocket_storage_address",
+        "minipool_manager_address",
+        "deposit_pool_address",
+        "reth_address",
+        "multicall3_address",
+        "block_number",
+        "block_hash",
+        "block_timestamp",
+        "base_fee_per_gas_wei",
+        "scan_mode",
+        "sample_count_requested",
+        "requests_used",
+        "rpc_cost_usd_micros",
+        "evidence_count",
+        "evidence_digest_sha256",
+    }
+)
+_MINIPOOL_SCAN_NETWORK_STATE_KEYS = frozenset(
+    {
+        "total_minipools_on_chain",
+        "staking_minipools_on_chain",
+        "deposit_pool_balance_wei",
+        "deposit_pool_excess_balance_wei",
+        "reth_total_collateral_wei",
+        "exchange_rate_wad",
+        "existing_max_burnable_reth_wei",
+    }
+)
+_MINIPOOL_SCAN_SUMMARY_KEYS = frozenset(
+    {
+        "minipools_sampled",
+        "multicall_failures",
+        "staking_sampled",
+        "non_finalised_staking_sampled",
+        "with_nonzero_eth_balance",
+        "excluded_refund_only_count",
+        "excluded_above_8eth_count",
+        "eligible_rewards_only_count",
+        "total_distributable_eth_wei",
+        "total_protocol_share_eth_wei",
+        "top_1_protocol_share_eth_wei",
+        "top_2_protocol_share_eth_wei",
+        "top_8_protocol_share_eth_wei",
+        "top_8_max_additional_burnable_reth_wei",
+        "empirical_first_minipool_gas",
+        "empirical_additional_minipool_gas",
+        "min_protocol_share_to_cover_1st_mp_gas_at_100bps_wei",
+        "candidates_above_1st_mp_gas_breakeven_100bps",
+    }
+)
+_MINIPOOL_SCAN_CANDIDATE_KEYS = frozenset(
+    {
+        "index",
+        "address",
+        "eth_balance_wei",
+        "node_refund_balance_wei",
+        "distributable_balance_wei",
+        "protocol_share_eth_wei",
+        "node_deposit_wei",
+        "user_deposit_wei",
+        "node_fee_wad",
+    }
+)
 _BPS_DENOM = 10_000
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -411,6 +493,7 @@ _WAVE_RESEARCH_SECTION_KEYS = (
     "reth_campaign_closeout",
     "reth_inflow_backtest",
     "reth_deposit_probe",
+    "reth_minipool_scan",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -506,6 +589,8 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
         )
     if "reth_deposit_probe" in engines:
         engines["reth_deposit_probe"] = _build_reth_deposit_probe(engines["reth_deposit_probe"])
+    if "reth_minipool_scan" in engines:
+        engines["reth_minipool_scan"] = _build_reth_minipool_scan(engines["reth_minipool_scan"])
     return engines
 
 
@@ -1127,6 +1212,22 @@ def _empty_reth_deposit_probe() -> dict[str, Any]:
         "current_state": None,
         "deposit_summary": None,
         "capture_lag_summary": None,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_minipool_scan() -> dict[str, Any]:
+    return {
+        "available": False,
+        "schema": None,
+        "report_sha256": None,
+        "provenance": None,
+        "network_state": None,
+        "scan_summary": None,
+        "top_candidates": None,
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -3643,8 +3744,11 @@ def _req_clean_nonempty_str(value: Any, label: str) -> str:
 
 
 def _build_inflow_gas_model(raw: Any, label: str) -> dict[str, Any]:
-    if not isinstance(raw, dict) or set(raw) != _INFLOW_GAS_MODEL_KEYS:
-        raise ValueError(f"{label} must carry exact gas_model keys")
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be an object")
+    keys = set(raw)
+    if keys not in (_INFLOW_GAS_MODEL_KEYS, _INFLOW_GAS_MODEL_DUAL_TIER_KEYS):
+        raise ValueError(f"{label} must carry exact legacy 10-key or Wave 45 12-key gas_model keys")
     inv_gas = _req_nonneg_int(raw, "inventory_0d_gas", label)
     ekubo_gas = _req_nonneg_int(raw, "ekubo_0d_gas", label)
     wsteth_gas = _req_nonneg_int(raw, "wsteth_0d_gas", label)
@@ -3678,7 +3782,7 @@ def _build_inflow_gas_model(raw: Any, label: str) -> dict[str, Any]:
     caveat = _req_clean_nonempty_str(
         raw.get("counterfactual_caveat"), f"{label}.counterfactual_caveat"
     )
-    return {
+    out: dict[str, Any] = {
         "inventory_0d_gas": inv_gas,
         "ekubo_0d_gas": ekubo_gas,
         "wsteth_0d_gas": wsteth_gas,
@@ -3690,6 +3794,17 @@ def _build_inflow_gas_model(raw: Any, label: str) -> dict[str, Any]:
         "elevated_base_fee_threshold_wei": elev_thresh,
         "counterfactual_caveat": caveat,
     }
+    if keys == _INFLOW_GAS_MODEL_DUAL_TIER_KEYS:
+        add_inc = _req_nonneg_int(raw, "additional_minipool_gas_increment", label)
+        add_src = _req_clean_nonempty_str(
+            raw.get("additional_minipool_gas_increment_source"),
+            f"{label}.additional_minipool_gas_increment_source",
+        )
+        if add_src not in _INFLOW_GAS_INC_SOURCES:
+            raise ValueError(f"{label}.additional_minipool_gas_increment_source invalid")
+        out["additional_minipool_gas_increment"] = add_inc
+        out["additional_minipool_gas_increment_source"] = add_src
+    return out
 
 
 def _build_inflow_buckets_and_dominance(
@@ -4298,6 +4413,365 @@ def _build_reth_deposit_probe(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _build_minipool_scan_provenance(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _MINIPOOL_SCAN_PROVENANCE_KEYS:
+        raise ValueError(f"{label} must carry exact provenance keys")
+    chain_id = _req_nonneg_int(raw, "chain_id", label)
+    if chain_id != 1:
+        raise ValueError(f"{label}.chain_id must be 1")
+    rpc_url = _req_clean_nonempty_str(raw.get("rpc_url_redacted"), f"{label}.rpc_url_redacted")
+    if not rpc_url.startswith("https://") or any(ch.isspace() or ch in "?#@" for ch in rpc_url):
+        raise ValueError(f"{label}.rpc_url_redacted must be a redacted https URL")
+    if raw.get("rocket_storage_address") != _DEPOSIT_PROBE_ROCKET_STORAGE:
+        raise ValueError(f"{label}.rocket_storage_address mismatch")
+    mm_addr = raw.get("minipool_manager_address")
+    dp_addr = raw.get("deposit_pool_address")
+    if (
+        type(mm_addr) is not str
+        or _DEPOSIT_PROBE_ADDR_RE.fullmatch(mm_addr) is None
+        or mm_addr == _DEPOSIT_PROBE_ZERO_ADDR
+    ):
+        raise ValueError(
+            f"{label}.minipool_manager_address must be a non-zero lowercase hex address"
+        )
+    if (
+        type(dp_addr) is not str
+        or _DEPOSIT_PROBE_ADDR_RE.fullmatch(dp_addr) is None
+        or dp_addr == _DEPOSIT_PROBE_ZERO_ADDR
+    ):
+        raise ValueError(f"{label}.deposit_pool_address must be a non-zero lowercase hex address")
+    if raw.get("reth_address") != _DEPOSIT_PROBE_RETH_ADDRESS:
+        raise ValueError(f"{label}.reth_address mismatch")
+    if raw.get("multicall3_address") != _MINIPOOL_SCAN_MULTICALL3:
+        raise ValueError(f"{label}.multicall3_address mismatch")
+    block_number = _req_nonneg_int(raw, "block_number", label)
+    block_hash = raw.get("block_hash")
+    if (
+        type(block_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(block_hash) is None
+        or block_hash == _DEPOSIT_PROBE_ZERO_HASH32
+    ):
+        raise ValueError(f"{label}.block_hash must be a non-zero lowercase 32-byte hex hash")
+    block_ts = _req_nonneg_int(raw, "block_timestamp", label)
+    if block_ts < 1:
+        raise ValueError(f"{label}.block_timestamp must be >= 1")
+    base_fee_str = _req_uint_str(raw, "base_fee_per_gas_wei", label)
+    scan_mode = _req_clean_nonempty_str(raw.get("scan_mode"), f"{label}.scan_mode")
+    if scan_mode not in _MINIPOOL_SCAN_MODES:
+        raise ValueError(f"{label}.scan_mode must be 'latest' or 'strided'")
+    sample_req = _req_nonneg_int(raw, "sample_count_requested", label)
+    if not (_MINIPOOL_SCAN_SAMPLE_MIN <= sample_req <= _MINIPOOL_SCAN_SAMPLE_MAX):
+        raise ValueError(
+            f"{label}.sample_count_requested must be in "
+            f"{_MINIPOOL_SCAN_SAMPLE_MIN}..{_MINIPOOL_SCAN_SAMPLE_MAX}"
+        )
+    requests_used = _req_nonneg_int(raw, "requests_used", label)
+    if requests_used < 1:
+        raise ValueError(f"{label}.requests_used must be >= 1")
+    rpc_cost = _req_nonneg_int(raw, "rpc_cost_usd_micros", label)
+    if rpc_cost != 0:
+        raise ValueError(f"{label}.rpc_cost_usd_micros must be 0")
+    evidence_count = _req_nonneg_int(raw, "evidence_count", label)
+    if not (1 <= evidence_count <= requests_used):
+        raise ValueError(f"{label}.evidence_count out of bounds")
+    evidence_digest = _req_sha256(raw, "evidence_digest_sha256", label)
+    return {
+        "chain_id": 1,
+        "rpc_url_redacted": rpc_url,
+        "rocket_storage_address": _DEPOSIT_PROBE_ROCKET_STORAGE,
+        "minipool_manager_address": mm_addr,
+        "deposit_pool_address": dp_addr,
+        "reth_address": _DEPOSIT_PROBE_RETH_ADDRESS,
+        "multicall3_address": _MINIPOOL_SCAN_MULTICALL3,
+        "block_number": block_number,
+        "block_hash": block_hash,
+        "block_timestamp": block_ts,
+        "base_fee_per_gas_wei": base_fee_str,
+        "scan_mode": scan_mode,
+        "sample_count_requested": sample_req,
+        "requests_used": requests_used,
+        "rpc_cost_usd_micros": 0,
+        "evidence_count": evidence_count,
+        "evidence_digest_sha256": evidence_digest,
+    }
+
+
+def _build_minipool_scan_network_state(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _MINIPOOL_SCAN_NETWORK_STATE_KEYS:
+        raise ValueError(f"{label} must carry exact network_state keys")
+    total_mp = _req_nonneg_int(raw, "total_minipools_on_chain", label)
+    staking_mp = _req_nonneg_int(raw, "staking_minipools_on_chain", label)
+    if staking_mp > total_mp:
+        raise ValueError(f"{label}.staking_minipools_on_chain exceeds total_minipools_on_chain")
+    dp_bal = _req_uint_str(raw, "deposit_pool_balance_wei", label)
+    dp_exc = _req_uint_str(raw, "deposit_pool_excess_balance_wei", label)
+    coll = _req_uint_str(raw, "reth_total_collateral_wei", label)
+    rate = _req_uint_str(raw, "exchange_rate_wad", label)
+    burnable = _req_uint_str(raw, "existing_max_burnable_reth_wei", label)
+    rate_int = int(rate, 10)
+    if rate_int < 1:
+        raise ValueError(f"{label}.exchange_rate_wad must be >= 1")
+    expected_burnable = str((int(coll, 10) * _DEPOSIT_PROBE_WAD) // rate_int)
+    if burnable != expected_burnable:
+        raise ValueError(
+            f"{label}.existing_max_burnable_reth_wei conflicts with collateral/exchange_rate"
+        )
+    return {
+        "total_minipools_on_chain": total_mp,
+        "staking_minipools_on_chain": staking_mp,
+        "deposit_pool_balance_wei": dp_bal,
+        "deposit_pool_excess_balance_wei": dp_exc,
+        "reth_total_collateral_wei": coll,
+        "exchange_rate_wad": rate,
+        "existing_max_burnable_reth_wei": burnable,
+    }
+
+
+def _build_minipool_scan_summary_and_candidates(
+    raw_ss: Any,
+    raw_top: Any,
+    *,
+    sample_count_requested: int,
+    total_minipools_on_chain: int,
+    base_fee_wei: int,
+    exchange_rate_wad: int,
+    label: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    ss_label = f"{label}.scan_summary"
+    top_label = f"{label}.top_candidates"
+    if not isinstance(raw_ss, dict) or set(raw_ss) != _MINIPOOL_SCAN_SUMMARY_KEYS:
+        raise ValueError(f"{ss_label} must carry exact scan_summary keys")
+
+    sampled = _req_nonneg_int(raw_ss, "minipools_sampled", ss_label)
+    failures = _req_nonneg_int(raw_ss, "multicall_failures", ss_label)
+    staking = _req_nonneg_int(raw_ss, "staking_sampled", ss_label)
+    non_fin = _req_nonneg_int(raw_ss, "non_finalised_staking_sampled", ss_label)
+    nonzero = _req_nonneg_int(raw_ss, "with_nonzero_eth_balance", ss_label)
+    excl_refund = _req_nonneg_int(raw_ss, "excluded_refund_only_count", ss_label)
+    excl_8eth = _req_nonneg_int(raw_ss, "excluded_above_8eth_count", ss_label)
+    eligible = _req_nonneg_int(raw_ss, "eligible_rewards_only_count", ss_label)
+    emp_1st = _req_nonneg_int(raw_ss, "empirical_first_minipool_gas", ss_label)
+    emp_add = _req_nonneg_int(raw_ss, "empirical_additional_minipool_gas", ss_label)
+    above_be = _req_nonneg_int(raw_ss, "candidates_above_1st_mp_gas_breakeven_100bps", ss_label)
+
+    if (
+        sampled > sample_count_requested
+        or sampled > total_minipools_on_chain
+        or failures > sampled
+        or staking > sampled - failures
+        or non_fin > staking
+        or nonzero > non_fin
+        or excl_refund + excl_8eth + eligible != nonzero
+        or emp_1st != _MINIPOOL_SCAN_EMPIRICAL_1ST_GAS
+        or emp_add != _MINIPOOL_SCAN_EMPIRICAL_ADD_GAS
+        or above_be > eligible
+    ):
+        raise ValueError(f"{ss_label} funnel, gas constants, or breakeven invariants violated")
+
+    tot_dist_s = _req_uint_str(raw_ss, "total_distributable_eth_wei", ss_label)
+    tot_proto_s = _req_uint_str(raw_ss, "total_protocol_share_eth_wei", ss_label)
+    top_1_s = _req_uint_str(raw_ss, "top_1_protocol_share_eth_wei", ss_label)
+    top_2_s = _req_uint_str(raw_ss, "top_2_protocol_share_eth_wei", ss_label)
+    top_8_s = _req_uint_str(raw_ss, "top_8_protocol_share_eth_wei", ss_label)
+    top_8_reth_s = _req_uint_str(raw_ss, "top_8_max_additional_burnable_reth_wei", ss_label)
+    min_share_s = _req_uint_str(
+        raw_ss, "min_protocol_share_to_cover_1st_mp_gas_at_100bps_wei", ss_label
+    )
+
+    tot_dist = int(tot_dist_s, 10)
+    tot_proto = int(tot_proto_s, 10)
+    top_1 = int(top_1_s, 10)
+    top_2 = int(top_2_s, 10)
+    top_8 = int(top_8_s, 10)
+    expected_min_share = _MINIPOOL_SCAN_EMPIRICAL_1ST_GAS * base_fee_wei * 100
+    expected_top_8_reth = str((top_8 * _DEPOSIT_PROBE_WAD) // exchange_rate_wad)
+
+    if (
+        not (0 <= top_1 <= top_2 <= top_8 <= tot_proto <= tot_dist)
+        or top_8_reth_s != expected_top_8_reth
+        or min_share_s != str(expected_min_share)
+    ):
+        raise ValueError(f"{ss_label} protocol share ordering or derived values violated")
+    if eligible == 0:
+        if tot_dist != 0 or tot_proto != 0 or top_1 != 0 or top_2 != 0 or top_8 != 0:
+            raise ValueError(f"{ss_label} empty eligible set must have zero totals")
+    else:
+        if tot_dist < eligible or tot_dist >= eligible * _MINIPOOL_SCAN_REWARDS_MAX_WEI:
+            raise ValueError(f"{ss_label} total_distributable_eth_wei out of rewards-only bounds")
+        if eligible == 1 and not (top_1 == top_2 == top_8 == tot_proto):
+            raise ValueError(f"{ss_label} single eligible candidate must match top_1/top_2/top_8")
+        if eligible <= 2 and not (top_2 == top_8 == tot_proto):
+            raise ValueError(f"{ss_label} <=2 eligible candidates must match top_2/top_8")
+        if eligible <= 8 and top_8 != tot_proto:
+            raise ValueError(f"{ss_label} <=8 eligible candidates must match top_8")
+
+    expected_len = min(eligible, _MINIPOOL_SCAN_MAX_TOP)
+    if not isinstance(raw_top, list) or len(raw_top) != expected_len:
+        raise ValueError(f"{top_label} must be a list of length {expected_len}")
+
+    seen_indices: set[int] = set()
+    seen_addrs: set[str] = set()
+    prev_sort_key: tuple[int, str] | None = None
+    proto_shares: list[int] = []
+    dist_balances: list[int] = []
+    pass_count = 0
+    candidates_out: list[dict[str, Any]] = []
+
+    for pos, row in enumerate(raw_top):
+        row_label = f"{top_label}[{pos}]"
+        if not isinstance(row, dict) or set(row) != _MINIPOOL_SCAN_CANDIDATE_KEYS:
+            raise ValueError(f"{row_label} must carry exact candidate keys")
+        idx = _req_nonneg_int(row, "index", row_label)
+        addr = row.get("address")
+        if (
+            idx >= total_minipools_on_chain
+            or idx in seen_indices
+            or type(addr) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(addr) is None
+            or addr == _DEPOSIT_PROBE_ZERO_ADDR
+            or addr in seen_addrs
+        ):
+            raise ValueError(f"{row_label} invalid or duplicate index/address")
+        eth_s = _req_uint_str(row, "eth_balance_wei", row_label)
+        ref_s = _req_uint_str(row, "node_refund_balance_wei", row_label)
+        dist_s = _req_uint_str(row, "distributable_balance_wei", row_label)
+        proto_s = _req_uint_str(row, "protocol_share_eth_wei", row_label)
+        ndep_s = _req_uint_str(row, "node_deposit_wei", row_label)
+        udep_s = _req_uint_str(row, "user_deposit_wei", row_label)
+        fee_s = _req_uint_str(row, "node_fee_wad", row_label)
+        eth_bal = int(eth_s, 10)
+        refund = int(ref_s, 10)
+        dist = int(dist_s, 10)
+        proto = int(proto_s, 10)
+        if (
+            eth_bal < 1
+            or refund >= eth_bal
+            or dist != eth_bal - refund
+            or dist >= _MINIPOOL_SCAN_REWARDS_MAX_WEI
+            or proto > dist
+        ):
+            raise ValueError(f"{row_label} distributable/protocol share invariants violated")
+        sort_key = (-proto, addr)
+        if prev_sort_key is not None and sort_key <= prev_sort_key:
+            raise ValueError(f"{row_label} violates descending protocol_share_eth_wei ranking")
+        prev_sort_key = sort_key
+        seen_indices.add(idx)
+        seen_addrs.add(addr)
+        proto_shares.append(proto)
+        dist_balances.append(dist)
+        if proto > 0 and proto >= expected_min_share:
+            pass_count += 1
+        candidates_out.append(
+            {
+                "index": idx,
+                "address": addr,
+                "eth_balance_wei": eth_s,
+                "node_refund_balance_wei": ref_s,
+                "distributable_balance_wei": dist_s,
+                "protocol_share_eth_wei": proto_s,
+                "node_deposit_wei": ndep_s,
+                "user_deposit_wei": udep_s,
+                "node_fee_wad": fee_s,
+            }
+        )
+
+    if (
+        sum(proto_shares[:1]) != top_1
+        or sum(proto_shares[:2]) != top_2
+        or sum(proto_shares[:8]) != top_8
+    ):
+        raise ValueError(f"{top_label} top-k sums conflict with scan_summary")
+    if eligible <= _MINIPOOL_SCAN_MAX_TOP:
+        if (
+            sum(dist_balances) != tot_dist
+            or sum(proto_shares) != tot_proto
+            or pass_count != above_be
+        ):
+            raise ValueError(f"{top_label} aggregates conflict with scan_summary")
+    else:
+        if sum(dist_balances) > tot_dist or sum(proto_shares) > tot_proto:
+            raise ValueError(f"{top_label} sums exceed scan_summary totals")
+        if pass_count < _MINIPOOL_SCAN_MAX_TOP:
+            if above_be != pass_count:
+                raise ValueError(f"{ss_label} breakeven count conflicts with top_candidates")
+        elif not (_MINIPOOL_SCAN_MAX_TOP <= above_be <= eligible):
+            raise ValueError(f"{ss_label} breakeven count out of bounds")
+
+    summary_out = {
+        "minipools_sampled": sampled,
+        "multicall_failures": failures,
+        "staking_sampled": staking,
+        "non_finalised_staking_sampled": non_fin,
+        "with_nonzero_eth_balance": nonzero,
+        "excluded_refund_only_count": excl_refund,
+        "excluded_above_8eth_count": excl_8eth,
+        "eligible_rewards_only_count": eligible,
+        "total_distributable_eth_wei": tot_dist_s,
+        "total_protocol_share_eth_wei": tot_proto_s,
+        "top_1_protocol_share_eth_wei": top_1_s,
+        "top_2_protocol_share_eth_wei": top_2_s,
+        "top_8_protocol_share_eth_wei": top_8_s,
+        "top_8_max_additional_burnable_reth_wei": top_8_reth_s,
+        "empirical_first_minipool_gas": emp_1st,
+        "empirical_additional_minipool_gas": emp_add,
+        "min_protocol_share_to_cover_1st_mp_gas_at_100bps_wei": min_share_s,
+        "candidates_above_1st_mp_gas_breakeven_100bps": above_be,
+    }
+    return summary_out, candidates_out
+
+
+def _build_reth_minipool_scan(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_minipool_scan`` fail-closed."""
+    label = "reth_minipool_scan"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if any(
+            raw.get(field) is not None
+            for field in (
+                "schema",
+                "report_sha256",
+                "provenance",
+                "network_state",
+                "scan_summary",
+                "top_candidates",
+            )
+        ):
+            raise ValueError("conflicting reth_minipool_scan availability")
+        return _empty_reth_minipool_scan()
+
+    if raw.get("schema") != _MINIPOOL_SCAN_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_MINIPOOL_SCAN_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    provenance = _build_minipool_scan_provenance(raw.get("provenance"), f"{label}.provenance")
+    network_state = _build_minipool_scan_network_state(
+        raw.get("network_state"), f"{label}.network_state"
+    )
+    scan_summary, top_candidates = _build_minipool_scan_summary_and_candidates(
+        raw.get("scan_summary"),
+        raw.get("top_candidates"),
+        sample_count_requested=provenance["sample_count_requested"],
+        total_minipools_on_chain=network_state["total_minipools_on_chain"],
+        base_fee_wei=int(provenance["base_fee_per_gas_wei"], 10),
+        exchange_rate_wad=int(network_state["exchange_rate_wad"], 10),
+        label=label,
+    )
+    return {
+        "available": True,
+        "schema": _MINIPOOL_SCAN_SCHEMA,
+        "report_sha256": report_sha256,
+        "provenance": provenance,
+        "network_state": network_state,
+        "scan_summary": scan_summary,
+        "top_candidates": top_candidates,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -4332,6 +4806,7 @@ def _validate_manifest_reth_digests(
         ("reth_campaign_closeout_sha256", "reth_campaign_closeout"),
         ("reth_inflow_backtest_sha256", "reth_inflow_backtest"),
         ("reth_deposit_probe_sha256", "reth_deposit_probe"),
+        ("reth_minipool_scan_sha256", "reth_minipool_scan"),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:
