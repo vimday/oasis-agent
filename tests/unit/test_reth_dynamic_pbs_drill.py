@@ -20,6 +20,7 @@ Covers:
 
 import copy
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -38,6 +39,7 @@ from hexbytes import HexBytes
 from web3 import Web3
 from web3.types import RPCEndpoint
 
+from oasis_agent.fastpath import pbs_bundle
 from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS,
     DEFAULT_MAX_BRIBE_WEI,
@@ -52,6 +54,7 @@ from oasis_agent.fastpath.reth_wsteth_hop import (
     ERC20_TRANSFER_TOPIC0,
 )
 from oasis_agent.models.common import canonical_json, normalize_address, sha256_hex
+from scripts import run_reth_dynamic_pbs_drill as drill_mod
 from scripts.run_pbs_bundle_fork_drill import (
     EKUBO_CORE_ADDRESS,
     EKUBO_ETH_RETH_POOL_ID,
@@ -2444,6 +2447,11 @@ def test_run_dynamic_pbs_drill_on_w3_packed_0d_and_1d_mocked_and_abi_guards(
 
 
 def _resolve_compiled_artifacts_dir() -> Path:
+    env_out = os.environ.get("CONTRACTS_OUT", "").strip()
+    if env_out:
+        candidate = Path(env_out)
+        if candidate.is_dir():
+            return candidate
     return _REPO_ROOT / "contracts/out"
 
 
@@ -3671,3 +3679,249 @@ def test_run_dynamic_pbs_drill_on_w3_offline_osaka_anvil_packed_atomic_sentinel_
         if proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+def test_drill_packed_encoders_delegate_to_canonical_pbs_bundle_primitives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drill packed word/calldata helpers delegate bit-for-bit to fastpath.pbs_bundle."""
+    direct_pool_cfg = "0x00000000000000000000000000000000000000000020c49ba5e353f7800003e8"
+    twohop_pool_cfg = "0x0000000000000000000000000000000000000000000346dc5d63886680000064"
+    default_sqrt = int("0x00000000400065a8177fae27", 16)
+    minipool = "0x000000000000000000000000000000000000bEEF"
+    dl = _TIMESTAMP_S + 600
+
+    # 1. Bit-for-bit parity across all 3 executors (68B/100B inventory, 100B Ekubo, 164B 2-hop).
+    inv_intent_0d = pbs_bundle.InventoryBurnPackedIntent(
+        deadline=dl,
+        reth_burn_amount_wei=_PROBE_SIZE_WEI,
+        min_eth_out_wei=_ETH_REDEEMED_WEI,
+        bribe_wei=_BRIBE_WEI,
+        min_net_eth_after_bribe_wei=_ETH_REDEEMED_WEI - _BRIBE_WEI,
+    )
+    inv_intent_1d = pbs_bundle.InventoryBurnPackedIntent(
+        deadline=dl,
+        reth_burn_amount_wei=_PROBE_SIZE_WEI,
+        min_eth_out_wei=_ETH_REDEEMED_WEI,
+        bribe_wei=_BRIBE_WEI,
+        min_net_eth_after_bribe_wei=_ETH_REDEEMED_WEI - _BRIBE_WEI,
+        minipool=minipool,
+    )
+    assert pack_inventory_burn_words(
+        deadline=dl,
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        min_eth_out_wei=_ETH_REDEEMED_WEI,
+        bribe_wei=_BRIBE_WEI,
+        min_net_eth_after_bribe_wei=_ETH_REDEEMED_WEI - _BRIBE_WEI,
+    ) == pbs_bundle.pack_inventory_burn_words(inv_intent_0d)
+    assert (
+        encode_inventory_burn_packed_calldata(
+            deadline=dl,
+            reth_burn_wei=_PROBE_SIZE_WEI,
+            min_eth_out_wei=_ETH_REDEEMED_WEI,
+            bribe_wei=_BRIBE_WEI,
+            min_net_eth_after_bribe_wei=_ETH_REDEEMED_WEI - _BRIBE_WEI,
+        )
+        == "0x" + pbs_bundle.encode_inventory_burn_packed_calldata(inv_intent_0d).hex()
+    )
+    assert (
+        encode_inventory_burn_packed_calldata(
+            deadline=dl,
+            reth_burn_wei=_PROBE_SIZE_WEI,
+            min_eth_out_wei=_ETH_REDEEMED_WEI,
+            bribe_wei=_BRIBE_WEI,
+            min_net_eth_after_bribe_wei=_ETH_REDEEMED_WEI - _BRIBE_WEI,
+            minipools=(minipool,),
+        )
+        == "0x" + pbs_bundle.encode_inventory_burn_packed_calldata(inv_intent_1d).hex()
+    )
+
+    ekubo_intent = pbs_bundle.AtomicEkuboBurnPackedIntent(
+        pool_config=direct_pool_cfg,
+        abs_swap_amount_wei=_PROBE_SIZE_WEI,
+        sqrt_ratio_limit=default_sqrt,
+        bribe_wei=_BRIBE_WEI,
+        min_reth_out_wei=_PROBE_SIZE_WEI,
+        deadline=dl,
+        min_net_eth_after_bribe_wei=1,
+        skip_ahead=3,
+    )
+    assert pack_atomic_ekubo_words(
+        abs_swap_amount_wei=_PROBE_SIZE_WEI,
+        sqrt_ratio_limit=default_sqrt,
+        bribe_wei=_BRIBE_WEI,
+        min_reth_out_wei=_PROBE_SIZE_WEI,
+        deadline=dl,
+        min_net_eth_after_bribe_wei=1,
+        skip_ahead=3,
+    ) == pbs_bundle.pack_atomic_ekubo_burn_words(ekubo_intent)
+    assert (
+        encode_atomic_ekubo_packed_calldata(
+            pool_config=direct_pool_cfg,
+            abs_swap_amount_wei=_PROBE_SIZE_WEI,
+            sqrt_ratio_limit=default_sqrt,
+            bribe_wei=_BRIBE_WEI,
+            min_reth_out_wei=_PROBE_SIZE_WEI,
+            deadline=dl,
+            min_net_eth_after_bribe_wei=1,
+            skip_ahead=3,
+        )
+        == "0x" + pbs_bundle.encode_atomic_ekubo_burn_packed_calldata(ekubo_intent).hex()
+    )
+
+    twohop_intent = pbs_bundle.AtomicWstethTwoHopBurnPackedIntent(
+        ekubo_pool_config=twohop_pool_cfg,
+        intermediate_token=WSTETH_ADDRESS,
+        univ4_fee=DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+        univ4_tick_spacing=DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+        ekubo_skip_ahead=5,
+        reth_out_wei=_PROBE_SIZE_WEI,
+        ekubo_sqrt_ratio_limit=default_sqrt,
+        bribe_wei=_BRIBE_WEI,
+        max_eth_owed_wei=2 * _PROBE_SIZE_WEI,
+        min_reth_out_wei=_PROBE_SIZE_WEI,
+        deadline=dl,
+        univ4_sqrt_price_limit_x96=4295128740,
+        min_net_eth_after_bribe_wei=1,
+        reth_address=ROCKET_TOKEN_RETH_ADDRESS,
+    )
+    assert pack_atomic_wsteth_two_hop_words(
+        intermediate_token=WSTETH_ADDRESS,
+        univ4_fee=DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+        univ4_tick_spacing=DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+        ekubo_skip_ahead=5,
+        reth_out_wei=_PROBE_SIZE_WEI,
+        ekubo_sqrt_ratio_limit=default_sqrt,
+        bribe_wei=_BRIBE_WEI,
+        max_eth_owed_wei=2 * _PROBE_SIZE_WEI,
+        min_reth_out_wei=_PROBE_SIZE_WEI,
+        deadline=dl,
+        univ4_sqrt_price_limit_x96=4295128740,
+        min_net_eth_after_bribe_wei=1,
+    ) == pbs_bundle.pack_atomic_wsteth_two_hop_words(twohop_intent)
+    assert (
+        encode_atomic_wsteth_two_hop_packed_calldata(
+            ekubo_pool_config=twohop_pool_cfg,
+            intermediate_token=WSTETH_ADDRESS,
+            univ4_fee=DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+            univ4_tick_spacing=DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+            ekubo_skip_ahead=5,
+            reth_out_wei=_PROBE_SIZE_WEI,
+            ekubo_sqrt_ratio_limit=default_sqrt,
+            bribe_wei=_BRIBE_WEI,
+            max_eth_owed_wei=2 * _PROBE_SIZE_WEI,
+            min_reth_out_wei=_PROBE_SIZE_WEI,
+            deadline=dl,
+            univ4_sqrt_price_limit_x96=4295128740,
+            min_net_eth_after_bribe_wei=1,
+        )
+        == "0x" + pbs_bundle.encode_atomic_wsteth_two_hop_packed_calldata(twohop_intent).hex()
+    )
+
+    # 2. Prove live delegation (calls pass through canonical pbs_bundle functions, no duplication).
+    delegation_hits: list[str] = []
+
+    def _spy(name: str, orig: Any) -> Any:
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            delegation_hits.append(name)
+            return orig(*args, **kwargs)
+
+        return _wrapped
+
+    monkeypatch.setattr(
+        drill_mod,
+        "_pbs_pack_inventory_burn_words",
+        _spy("inv_words", pbs_bundle.pack_inventory_burn_words),
+    )
+    monkeypatch.setattr(
+        drill_mod,
+        "_pbs_encode_inventory_burn_packed_calldata",
+        _spy("inv_cd", pbs_bundle.encode_inventory_burn_packed_calldata),
+    )
+    monkeypatch.setattr(
+        drill_mod,
+        "_pbs_pack_atomic_ekubo_burn_words",
+        _spy("ekubo_words", pbs_bundle.pack_atomic_ekubo_burn_words),
+    )
+    monkeypatch.setattr(
+        drill_mod,
+        "_pbs_encode_atomic_ekubo_burn_packed_calldata",
+        _spy("ekubo_cd", pbs_bundle.encode_atomic_ekubo_burn_packed_calldata),
+    )
+    monkeypatch.setattr(
+        drill_mod,
+        "_pbs_pack_atomic_wsteth_two_hop_words",
+        _spy("twohop_words", pbs_bundle.pack_atomic_wsteth_two_hop_words),
+    )
+    monkeypatch.setattr(
+        drill_mod,
+        "_pbs_encode_atomic_twohop_packed_calldata",
+        _spy("twohop_cd", pbs_bundle.encode_atomic_wsteth_two_hop_packed_calldata),
+    )
+
+    pack_inventory_burn_words(
+        deadline=dl,
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        min_eth_out_wei=_ETH_REDEEMED_WEI,
+        bribe_wei=_BRIBE_WEI,
+        min_net_eth_after_bribe_wei=1,
+    )
+    encode_inventory_burn_packed_calldata(
+        deadline=dl,
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        min_eth_out_wei=_ETH_REDEEMED_WEI,
+        bribe_wei=_BRIBE_WEI,
+        min_net_eth_after_bribe_wei=1,
+    )
+    pack_atomic_ekubo_words(
+        abs_swap_amount_wei=_PROBE_SIZE_WEI,
+        sqrt_ratio_limit=default_sqrt,
+        bribe_wei=_BRIBE_WEI,
+        min_reth_out_wei=_PROBE_SIZE_WEI,
+        deadline=dl,
+        min_net_eth_after_bribe_wei=1,
+    )
+    encode_atomic_ekubo_packed_calldata(
+        pool_config=direct_pool_cfg,
+        abs_swap_amount_wei=_PROBE_SIZE_WEI,
+        sqrt_ratio_limit=default_sqrt,
+        bribe_wei=_BRIBE_WEI,
+        min_reth_out_wei=_PROBE_SIZE_WEI,
+        deadline=dl,
+        min_net_eth_after_bribe_wei=1,
+    )
+    pack_atomic_wsteth_two_hop_words(
+        intermediate_token=WSTETH_ADDRESS,
+        univ4_fee=DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+        univ4_tick_spacing=DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+        reth_out_wei=_PROBE_SIZE_WEI,
+        ekubo_sqrt_ratio_limit=default_sqrt,
+        bribe_wei=_BRIBE_WEI,
+        max_eth_owed_wei=2 * _PROBE_SIZE_WEI,
+        min_reth_out_wei=_PROBE_SIZE_WEI,
+        deadline=dl,
+        univ4_sqrt_price_limit_x96=4295128740,
+        min_net_eth_after_bribe_wei=1,
+    )
+    encode_atomic_wsteth_two_hop_packed_calldata(
+        ekubo_pool_config=twohop_pool_cfg,
+        intermediate_token=WSTETH_ADDRESS,
+        univ4_fee=DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+        univ4_tick_spacing=DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+        reth_out_wei=_PROBE_SIZE_WEI,
+        ekubo_sqrt_ratio_limit=default_sqrt,
+        bribe_wei=_BRIBE_WEI,
+        max_eth_owed_wei=2 * _PROBE_SIZE_WEI,
+        min_reth_out_wei=_PROBE_SIZE_WEI,
+        deadline=dl,
+        univ4_sqrt_price_limit_x96=4295128740,
+        min_net_eth_after_bribe_wei=1,
+    )
+    assert delegation_hits == [
+        "inv_words",
+        "inv_cd",
+        "ekubo_words",
+        "ekubo_cd",
+        "twohop_words",
+        "twohop_cd",
+    ]

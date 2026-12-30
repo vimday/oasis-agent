@@ -48,26 +48,50 @@ from oasis_agent.fastpath.opportunity_lifecycle import (
     verify_lifecycle_model_seal,
 )
 from oasis_agent.fastpath.pbs_bundle import (
+    ATOMIC_EKUBO_PACKED_CALLDATA_BYTES,
+    ATOMIC_EKUBO_PACKED_SELECTOR,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR,
+    ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MIN_SQRT_PRICE_X96,
     DEFAULT_PBS_BUILDER_CATALOG,
+    DEFAULT_WSTETH_TWO_HOP_EKUBO_POOL_CONFIG,
+    DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+    DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+    FORBIDDEN_SUBMISSION_METHODS,
+    INVENTORY_PACKED_0D_CALLDATA_BYTES,
+    INVENTORY_PACKED_0D_SELECTOR,
+    INVENTORY_PACKED_1D_CALLDATA_BYTES,
+    INVENTORY_PACKED_1D_SELECTOR,
+    AtomicEkuboBurnPackedIntent,
+    AtomicWstethTwoHopBurnPackedIntent,
     InventoryBurnPackedIntent,
     PbsBundleEnvelope,
     PbsBundlePolicy,
+    PbsExecutorMode,
     build_inventory_packed_bundle_envelope,
+    encode_atomic_ekubo_burn_packed_calldata,
+    encode_atomic_wsteth_two_hop_packed_calldata,
+    encode_inventory_burn_packed_calldata,
 )
 from oasis_agent.fastpath.reth_arbiter_pbs import (
     COMPETING_BLOCK_SCHEMA,
     DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
     DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
     LIFECYCLE_REPORT_SCHEMA,
+    PACKED_SUPPORTED_EXECUTOR_MODES,
     RUST_ARBITER_ENGINE_SCHEMA,
     RUST_JOINT_VERDICT_ENGINE_SCHEMA,
     SELECTION_SCHEMA,
     SUBMISSION_LOCKED_REASON,
     DualEngineArbitrationMismatchError,
+    InsufficientBurnCollateralError,
+    PackedBurnIntent,
     RustJointVerdictBridge,
     apply_lifecycle_model_to_candidates,
+    build_packed_bundle_envelope_for_decision,
     load_and_verify_lifecycle_model_json,
     map_route_to_pbs_executor_mode,
+    select_and_lock_packed_pbs_route,
     select_and_lock_pbs_route,
     verify_competing_route_blocked,
     verify_decision_with_rust_arbiter,
@@ -3339,3 +3363,645 @@ def test_verify_selection_seal_rejects_tampered_rust_joint_verdict_consensus() -
     for forged_rc in forged_values:
         forged_payload = _reseal_selection_dict({**good, "rust_consensus": forged_rc})
         assert verify_selection_seal(forged_payload) is False
+
+
+_DIRECT_EKUBO_PACKED_POOL_CONFIG = (
+    "0x00000000000000000000000000000000000000000020c49ba5e353f7800003e8"
+)
+_SAMPLE_SQRT_RATIO_LIMIT = int("0x00000000400065a8177fae27", 16)
+
+
+def _build_packed_intent_for_decision(
+    decision: RethBurnArbitrationDecision,
+    *,
+    deadline: int = _TIMESTAMP_S + 24,
+    bribe_override: int | None = None,
+    minipool: str | None = None,
+) -> PackedBurnIntent:
+    assert decision.selected is not None
+    winner = decision.selected
+    family = winner.candidate.route_family
+    bribe = (
+        min(_BRIBE_WEI, winner.policy_max_bribe_wei) if bribe_override is None else bribe_override
+    )
+    if family == "light_inventory":
+        return InventoryBurnPackedIntent(
+            deadline=deadline,
+            reth_burn_amount_wei=decision.reth_burn_wei,
+            min_eth_out_wei=decision.eth_redeemed_wei,
+            bribe_wei=bribe,
+            min_net_eth_after_bribe_wei=max(1, decision.eth_redeemed_wei - bribe),
+            minipool=minipool,
+        )
+    if family == "direct_single":
+        return AtomicEkuboBurnPackedIntent(
+            pool_config=_DIRECT_EKUBO_PACKED_POOL_CONFIG,
+            abs_swap_amount_wei=decision.reth_burn_wei,
+            sqrt_ratio_limit=_SAMPLE_SQRT_RATIO_LIMIT,
+            bribe_wei=bribe,
+            min_reth_out_wei=decision.reth_burn_wei,
+            deadline=deadline,
+            min_net_eth_after_bribe_wei=1,
+            skip_ahead=0,
+        )
+    if family == "wsteth_two_hop":
+        return AtomicWstethTwoHopBurnPackedIntent(
+            ekubo_pool_config=DEFAULT_WSTETH_TWO_HOP_EKUBO_POOL_CONFIG,
+            univ4_fee=DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+            univ4_tick_spacing=DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+            reth_out_wei=decision.reth_burn_wei,
+            ekubo_sqrt_ratio_limit=_SAMPLE_SQRT_RATIO_LIMIT,
+            bribe_wei=bribe,
+            max_eth_owed_wei=winner.candidate.eth_in_wei,
+            min_reth_out_wei=decision.reth_burn_wei,
+            deadline=deadline,
+            univ4_sqrt_price_limit_x96=ATOMIC_WSTETH_TWO_HOP_PACKED_UNIV4_MIN_SQRT_PRICE_X96 + 1,
+            min_net_eth_after_bribe_wei=1,
+            ekubo_skip_ahead=0,
+            intermediate_token=WSTETH_ADDRESS,
+            reth_address=ROCKET_TOKEN_RETH_ADDRESS,
+        )
+    raise AssertionError(f"unexpected route_family {family!r}")
+
+
+def test_build_packed_bundle_envelope_for_decision_all_3_routes_and_fail_closed_guards() -> None:
+    """Unified 3-route packed dispatch covers 68B/100B inventory, 100B Ekubo, 164B 2-hop."""
+    assert (
+        frozenset({"inventory", "atomic_ekubo", "atomic_wsteth_two_hop"})
+        == PACKED_SUPPORTED_EXECUTOR_MODES
+    )
+    direct, twohop, inventory = _sample_three_candidates()
+    candidates = (direct, twohop, inventory)
+    policy = PbsBundlePolicy()
+
+    regime_specs = (
+        ("low-2hop", 10_000_000, "wsteth_two_hop", "atomic_wsteth_two_hop"),
+        ("normal-ekubo", 500_000_000, "direct_single", "atomic_ekubo"),
+        ("high-inventory", 2_000_000_000, "light_inventory", "inventory"),
+    )
+    decisions: dict[str, RethBurnArbitrationDecision] = {}
+    intents: dict[str, PackedBurnIntent] = {}
+
+    for label, base_fee, expected_family, expected_mode in regime_specs:
+        dec = arbitrate_reth_burn_routes(
+            block_number=_BLOCK_NUMBER,
+            block_hash=_SYNTHETIC_BLOCK_HASH,
+            collateral_epoch_id=f"epoch:packed:{label}",
+            reth_burn_wei=_PROBE_SIZE_WEI,
+            exchange_rate_wad=_EXCHANGE_RATE_WAD,
+            base_fee_wei=base_fee,
+            candidates=candidates,
+            inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+        )
+        assert dec.has_eligible_route is True
+        assert dec.selected is not None
+        assert dec.selected.candidate.route_family == expected_family
+        intent = _build_packed_intent_for_decision(dec)
+        decisions[expected_mode] = dec
+        intents[expected_mode] = intent
+
+        # Verify canonical packed calldata size & selector per executor family.
+        if isinstance(intent, InventoryBurnPackedIntent):
+            cd_0d = encode_inventory_burn_packed_calldata(intent)
+            assert len(cd_0d) == INVENTORY_PACKED_0D_CALLDATA_BYTES == 68
+            assert cd_0d[:4] == INVENTORY_PACKED_0D_SELECTOR
+            intent_1d = _build_packed_intent_for_decision(
+                dec,
+                minipool="0x000000000000000000000000000000000000bEEF",
+            )
+            assert isinstance(intent_1d, InventoryBurnPackedIntent)
+            cd_1d = encode_inventory_burn_packed_calldata(intent_1d)
+            assert len(cd_1d) == INVENTORY_PACKED_1D_CALLDATA_BYTES == 100
+            assert cd_1d[:4] == INVENTORY_PACKED_1D_SELECTOR
+        elif isinstance(intent, AtomicEkuboBurnPackedIntent):
+            cd_ek = encode_atomic_ekubo_burn_packed_calldata(intent)
+            assert len(cd_ek) == ATOMIC_EKUBO_PACKED_CALLDATA_BYTES == 100
+            assert cd_ek[:4] == ATOMIC_EKUBO_PACKED_SELECTOR
+        else:
+            cd_2h = encode_atomic_wsteth_two_hop_packed_calldata(intent)
+            assert len(cd_2h) == ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES == 164
+            assert cd_2h[:4] == ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR
+
+        # Exact-boundary available_collateral_eth_wei == eth_redeemed_wei MUST pass.
+        env = build_packed_bundle_envelope_for_decision(
+            dec,
+            intent,
+            raw_txs=(_SYNTHETIC_TX_1,),
+            min_timestamp=_TIMESTAMP_S,
+            max_timestamp=_TIMESTAMP_S + 24,
+            max_fee_per_gas_wei=(base_fee * 11_250) // 10_000,
+            policy=policy,
+            simulation_method="eth_callBundle",
+            available_collateral_eth_wei=dec.eth_redeemed_wei,
+        )
+        assert env.executor_mode == expected_mode
+        assert env.state_block_number == dec.block_number
+        assert env.target_block == dec.block_number + 1
+        assert env.expected_bribe_wei == intent.bribe_wei
+        assert env.expected_gross_wei == dec.selected.gross_spread_wei
+        assert env.reverting_tx_hashes == ()
+        assert env.shadow_only is True
+        assert env.execution_eligible is False
+        assert env.release_permitted is False
+
+    # 1. Fail-closed on unsupported route families (direct_split and direct_single UniV4).
+    split_cand = RethBurnRouteCandidate(
+        route_id="direct_split:ekubo+univ4",
+        route_family="direct_split",
+        path_tier="fast",
+        venue="direct_split:ekubo+univ4",
+        pool_ids=(EKUBO_ETH_RETH_POOL_ID, UNIV4_C1ACF514_POOL_ID),
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        eth_in_wei=115_900_000_000_000_000,
+        gas_used=265_000,
+        bribe_wei=_BRIBE_WEI,
+    )
+    univ4_cand = RethBurnRouteCandidate(
+        route_id="direct_single:univ4_c1acf514",
+        route_family="direct_single",
+        path_tier="fast",
+        venue="univ4_c1acf514",
+        pool_ids=(UNIV4_C1ACF514_POOL_ID,),
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        eth_in_wei=115_900_000_000_000_000,
+        gas_used=207_000,
+        bribe_wei=_BRIBE_WEI,
+    )
+    for unsupported_cand in (split_cand, univ4_cand):
+        dec_unsup = arbitrate_reth_burn_routes(
+            block_number=_BLOCK_NUMBER,
+            block_hash=_SYNTHETIC_BLOCK_HASH,
+            collateral_epoch_id="epoch:unsupported",
+            reth_burn_wei=_PROBE_SIZE_WEI,
+            exchange_rate_wad=_EXCHANGE_RATE_WAD,
+            base_fee_wei=100_000_000,
+            candidates=(unsupported_cand,),
+        )
+        with pytest.raises(ValueError, match="unsupported route family / executor mode"):
+            build_packed_bundle_envelope_for_decision(
+                dec_unsup,
+                intents["atomic_ekubo"],
+                raw_txs=(_SYNTHETIC_TX_1,),
+                min_timestamp=_TIMESTAMP_S,
+                max_timestamp=_TIMESTAMP_S + 24,
+                max_fee_per_gas_wei=112_500_000,
+                policy=policy,
+            )
+
+    # 2. Fail-closed on every cross-route intent class mismatch.
+    for mode, dec in decisions.items():
+        for wrong_mode, wrong_intent in intents.items():
+            if wrong_mode == mode:
+                continue
+            with pytest.raises(ValueError, match="mismatched packed intent"):
+                build_packed_bundle_envelope_for_decision(
+                    dec,
+                    wrong_intent,
+                    raw_txs=(_SYNTHETIC_TX_1,),
+                    min_timestamp=_TIMESTAMP_S,
+                    max_timestamp=_TIMESTAMP_S + 24,
+                    max_fee_per_gas_wei=2_250_000_000,
+                    policy=policy,
+                )
+
+    # 3. Fail-closed on mismatched amounts, bribe > policy_max_bribe, and expired intent deadline.
+    dec_inv = decisions["inventory"]
+    dec_ek = decisions["atomic_ekubo"]
+    dec_2h = decisions["atomic_wsteth_two_hop"]
+    assert dec_inv.selected is not None
+    assert dec_ek.selected is not None
+    assert dec_2h.selected is not None
+
+    bad_intent_cases: list[tuple[RethBurnArbitrationDecision, PackedBurnIntent, str]] = [
+        (
+            dec_inv,
+            replace(
+                intents["inventory"],  # type: ignore[arg-type]
+                reth_burn_amount_wei=_PROBE_SIZE_WEI - 1,
+            ),
+            "reth_burn_amount_wei",
+        ),
+        (
+            dec_inv,
+            replace(
+                intents["inventory"],  # type: ignore[arg-type]
+                min_eth_out_wei=dec_inv.eth_redeemed_wei + 1,
+            ),
+            "min_eth_out_wei",
+        ),
+        (
+            dec_inv,
+            replace(
+                intents["inventory"],  # type: ignore[arg-type]
+                bribe_wei=dec_inv.selected.policy_max_bribe_wei + 1,
+            ),
+            "policy_max_bribe_wei",
+        ),
+        (
+            dec_ek,
+            replace(
+                intents["atomic_ekubo"],  # type: ignore[arg-type]
+                abs_swap_amount_wei=_PROBE_SIZE_WEI + 1,
+            ),
+            "abs_swap_amount_wei",
+        ),
+        (
+            dec_ek,
+            replace(
+                intents["atomic_ekubo"],  # type: ignore[arg-type]
+                min_reth_out_wei=_PROBE_SIZE_WEI + 1,
+            ),
+            "min_reth_out_wei",
+        ),
+        (
+            dec_ek,
+            replace(
+                intents["atomic_ekubo"],  # type: ignore[arg-type]
+                bribe_wei=dec_ek.selected.policy_max_bribe_wei + 1,
+            ),
+            "policy_max_bribe_wei",
+        ),
+        (
+            dec_ek,
+            replace(
+                intents["atomic_ekubo"],  # type: ignore[arg-type]
+                min_net_eth_after_bribe_wei=dec_ek.selected.gross_spread_wei,
+            ),
+            "gross_spread_wei",
+        ),
+        (
+            dec_2h,
+            replace(
+                intents["atomic_wsteth_two_hop"],  # type: ignore[arg-type]
+                reth_out_wei=_PROBE_SIZE_WEI - 1,
+            ),
+            "reth_out_wei",
+        ),
+        (
+            dec_2h,
+            replace(
+                intents["atomic_wsteth_two_hop"],  # type: ignore[arg-type]
+                max_eth_owed_wei=dec_2h.selected.candidate.eth_in_wei - 1,
+            ),
+            "max_eth_owed_wei",
+        ),
+        (
+            dec_2h,
+            replace(
+                intents["atomic_wsteth_two_hop"],  # type: ignore[arg-type]
+                bribe_wei=dec_2h.selected.policy_max_bribe_wei + 1,
+            ),
+            "policy_max_bribe_wei",
+        ),
+        (
+            dec_2h,
+            replace(
+                intents["atomic_wsteth_two_hop"],  # type: ignore[arg-type]
+                deadline=_TIMESTAMP_S - 1,
+            ),
+            "precedes min_timestamp",
+        ),
+    ]
+    for dec_case, bad_intent, pattern in bad_intent_cases:
+        with pytest.raises(ValueError, match=pattern):
+            build_packed_bundle_envelope_for_decision(
+                dec_case,
+                bad_intent,
+                raw_txs=(_SYNTHETIC_TX_1,),
+                min_timestamp=_TIMESTAMP_S,
+                max_timestamp=_TIMESTAMP_S + 24,
+                max_fee_per_gas_wei=2_250_000_000,
+                policy=policy,
+            )
+
+    # 4. Fail-closed on InsufficientBurnCollateralError (including 1-wei dust block!).
+    for dust_avail in (0, 1, dec_ek.eth_redeemed_wei - 1):
+        with pytest.raises(InsufficientBurnCollateralError) as exc_info:
+            build_packed_bundle_envelope_for_decision(
+                dec_ek,
+                intents["atomic_ekubo"],
+                raw_txs=(_SYNTHETIC_TX_1,),
+                min_timestamp=_TIMESTAMP_S,
+                max_timestamp=_TIMESTAMP_S + 24,
+                max_fee_per_gas_wei=600_000_000,
+                policy=policy,
+                available_collateral_eth_wei=dust_avail,
+            )
+        assert isinstance(exc_info.value, ValueError)
+        assert exc_info.value.required_eth_wei == dec_ek.eth_redeemed_wei
+        assert exc_info.value.available_collateral_eth_wei == dust_avail
+
+    # 5. Forbidden submission methods, non-authority flags, tampered seal, and non-int collateral.
+    for forbidden_method in sorted(FORBIDDEN_SUBMISSION_METHODS):
+        with pytest.raises(ValueError, match="forbidden"):
+            build_packed_bundle_envelope_for_decision(
+                dec_ek,
+                intents["atomic_ekubo"],
+                raw_txs=(_SYNTHETIC_TX_1,),
+                min_timestamp=_TIMESTAMP_S,
+                max_timestamp=_TIMESTAMP_S + 24,
+                max_fee_per_gas_wei=600_000_000,
+                policy=policy,
+                simulation_method=forbidden_method,  # type: ignore[arg-type]
+            )
+    for bad_collat in (True, 1.5, "100"):
+        with pytest.raises(TypeError):
+            build_packed_bundle_envelope_for_decision(
+                dec_ek,
+                intents["atomic_ekubo"],
+                raw_txs=(_SYNTHETIC_TX_1,),
+                min_timestamp=_TIMESTAMP_S,
+                max_timestamp=_TIMESTAMP_S + 24,
+                max_fee_per_gas_wei=600_000_000,
+                policy=policy,
+                available_collateral_eth_wei=bad_collat,  # type: ignore[arg-type]
+            )
+    with pytest.raises(ValueError, match="available_collateral_eth_wei"):
+        build_packed_bundle_envelope_for_decision(
+            dec_ek,
+            intents["atomic_ekubo"],
+            raw_txs=(_SYNTHETIC_TX_1,),
+            min_timestamp=_TIMESTAMP_S,
+            max_timestamp=_TIMESTAMP_S + 24,
+            max_fee_per_gas_wei=600_000_000,
+            policy=policy,
+            available_collateral_eth_wei=-1,
+        )
+    tampered_ek = replace(dec_ek, decision_sha256=_flip_last_hex_bit(dec_ek.decision_sha256))
+    with pytest.raises(ValueError, match="decision seal"):
+        build_packed_bundle_envelope_for_decision(
+            tampered_ek,
+            intents["atomic_ekubo"],
+            raw_txs=(_SYNTHETIC_TX_1,),
+            min_timestamp=_TIMESTAMP_S,
+            max_timestamp=_TIMESTAMP_S + 24,
+            max_fee_per_gas_wei=600_000_000,
+            policy=policy,
+        )
+
+
+def test_select_and_lock_packed_pbs_route_3_routes_e2e_zero_self_bid_and_guards() -> None:
+    """E2E 3-route packed pipeline: 68B inv, 100B Ekubo, 164B 2-hop, 0 self-bids, fail-closed."""
+    direct, twohop, inventory = _sample_three_candidates()
+    candidates = (direct, twohop, inventory)
+    policy = PbsBundlePolicy()
+    dummy_req = {"block_number": _BLOCK_NUMBER, "reth_burn_wei": _PROBE_SIZE_WEI}
+
+    regimes = (
+        (
+            "low-2hop",
+            10_000_000,
+            "wsteth_two_hop",
+            "atomic_wsteth_two_hop",
+            _SYNTHETIC_TX_1,
+            direct,
+        ),
+        ("normal-ekubo", 500_000_000, "direct_single", "atomic_ekubo", _SYNTHETIC_TX_2, twohop),
+        ("high-inv", 2_000_000_000, "light_inventory", "inventory", _SYNTHETIC_TX_3, direct),
+    )
+    self_bid_collisions = 0
+
+    for label, base_fee, expected_family, expected_mode, tx_hex, rival_cand in regimes:
+        epoch_id = f"epoch:packed-e2e:{label}"
+        dec = arbitrate_reth_burn_routes(
+            block_number=_BLOCK_NUMBER,
+            block_hash=_SYNTHETIC_BLOCK_HASH,
+            collateral_epoch_id=epoch_id,
+            reth_burn_wei=_PROBE_SIZE_WEI,
+            exchange_rate_wad=_EXCHANGE_RATE_WAD,
+            base_fee_wei=base_fee,
+            candidates=candidates,
+            inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+        )
+        assert dec.selected is not None
+        assert dec.selected.candidate.route_family == expected_family
+
+        # 1. Fail-closed on 1-wei dust block BEFORE invoking intent provider or locking ledger.
+        ledger_dust = AntiSelfBidLedger()
+        provider_calls = 0
+
+        def _guarded_intent_provider(
+            _dec_dict: dict[str, Any],
+            _mode: PbsExecutorMode,
+            _dec: RethBurnArbitrationDecision = dec,
+        ) -> PackedBurnIntent:
+            nonlocal provider_calls
+            provider_calls += 1
+            return _build_packed_intent_for_decision(_dec)
+
+        for dust_collateral in (0, 1, dec.eth_redeemed_wei - 1):
+            with pytest.raises(InsufficientBurnCollateralError):
+                select_and_lock_packed_pbs_route(
+                    dec,
+                    ledger_dust,
+                    policy,
+                    _guarded_intent_provider,
+                    (tx_hex,),
+                    base_fee,
+                    _TIMESTAMP_S,
+                    available_collateral_eth_wei=dust_collateral,
+                    rust_joint_verdict_bridge=_MockRustJointVerdictBridge(
+                        _make_matching_joint_verdict(dec)
+                    ),
+                    rust_joint_block_request=dummy_req,
+                )
+        assert provider_calls == 0
+        assert ledger_dust.summary()["active_reservations"] == 0
+        assert ledger_dust.summary()["locked_count"] == 0
+        assert ledger_dust.summary()["admitted_count"] == 0
+
+        # 2. Fail-closed on Rust consensus mismatch BEFORE collateral/intent/ledger mutation.
+        bad_verdict = copy.deepcopy(_make_matching_joint_verdict(dec))
+        bad_verdict["decision_sha256"] = _flip_last_hex_bit(dec.decision_sha256)
+        with pytest.raises(DualEngineArbitrationMismatchError):
+            select_and_lock_packed_pbs_route(
+                dec,
+                ledger_dust,
+                policy,
+                _guarded_intent_provider,
+                (tx_hex,),
+                base_fee,
+                _TIMESTAMP_S,
+                available_collateral_eth_wei=dec.eth_redeemed_wei * 2,
+                rust_joint_verdict_bridge=_MockRustJointVerdictBridge(bad_verdict),
+                rust_joint_block_request=dummy_req,
+            )
+        assert provider_calls == 0
+        assert ledger_dust.summary()["active_reservations"] == 0
+        assert ledger_dust.summary()["locked_count"] == 0
+        assert ledger_dust.summary()["admitted_count"] == 0
+
+        # 3. Happy path on the SAME clean ledger with exact sufficient collateral & Rust verdict.
+        sel = select_and_lock_packed_pbs_route(
+            dec,
+            ledger_dust,
+            policy,
+            _guarded_intent_provider,
+            lambda _d, _m, _i, _tx=tx_hex: (_tx,),
+            base_fee,
+            _TIMESTAMP_S,
+            executor_eth_before_wei=0 if expected_mode != "inventory" else None,
+            executor_reth_before_wei=0 if expected_mode != "inventory" else None,
+            executor_wsteth_before_wei=0 if expected_mode == "atomic_wsteth_two_hop" else None,
+            available_collateral_eth_wei=dec.eth_redeemed_wei,
+            simulation_method="mev_simBundle",
+            rust_joint_verdict_bridge=_MockRustJointVerdictBridge(
+                _make_matching_joint_verdict(dec)
+            ),
+            rust_joint_block_request=dummy_req,
+        )
+        assert provider_calls == 1
+        assert sel.admitted is True
+        assert sel.ledger_locked is True
+        assert sel.executor_mode == expected_mode
+        assert sel.selected_route_family == expected_family
+        assert sel.shadow_only is True
+        assert sel.execution_eligible is False
+        assert sel.release_permitted is False
+        assert sel.promotion_evaluated is False
+        assert sel.counts_toward_direct_5bps_gate is False
+        assert sel.rust_consensus is not None
+        assert sel.rust_consensus["verified"] is True
+        assert sel.rust_consensus["engine_schema"] == RUST_JOINT_VERDICT_ENGINE_SCHEMA
+        assert sel.eth_call_bundle is not None and sel.mev_sim_bundle is not None
+        sel_dict = sel.to_dict()
+        assert verify_selection_seal(sel_dict) is True
+        _assert_no_floats(sel_dict)
+        assert tx_hex[2:].lower().encode("ascii") not in canonical_json(sel_dict).lower()
+
+        # 4. Prove competing route on same locked epoch is blocked with 0 self-bid collisions.
+        rival_dec = arbitrate_reth_burn_routes(
+            block_number=_BLOCK_NUMBER,
+            block_hash=_SYNTHETIC_BLOCK_HASH,
+            collateral_epoch_id=epoch_id,
+            reth_burn_wei=_PROBE_SIZE_WEI,
+            exchange_rate_wad=_EXCHANGE_RATE_WAD,
+            base_fee_wei=base_fee,
+            candidates=(rival_cand,),
+            inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+        )
+        block_check = verify_competing_route_blocked(rival_dec, ledger_dust)
+        assert block_check.blocked is True
+        assert block_check.admitted is False
+        assert block_check.reason == SUBMISSION_LOCKED_REASON
+
+        sel_rival = select_and_lock_packed_pbs_route(
+            rival_dec,
+            ledger_dust,
+            policy,
+            _build_packed_intent_for_decision(rival_dec),
+            (_SYNTHETIC_TX_1,),
+            base_fee,
+            _TIMESTAMP_S,
+            available_collateral_eth_wei=rival_dec.eth_redeemed_wei,
+        )
+        if sel_rival.admitted:
+            self_bid_collisions += 1
+        assert sel_rival.admitted is False
+        assert sel_rival.ledger_locked is True
+        assert sel_rival.rejection_reasons == (SUBMISSION_LOCKED_REASON,)
+        assert verify_selection_seal(sel_rival.to_dict()) is True
+
+    assert self_bid_collisions == 0
+
+    # 5. Also verify select_and_lock_pbs_route enforces available_collateral_eth_wei fail-closed.
+    dec_direct = arbitrate_reth_burn_routes(
+        block_number=_BLOCK_NUMBER,
+        block_hash=_SYNTHETIC_BLOCK_HASH,
+        collateral_epoch_id="epoch:legacy-dust-guard",
+        reth_burn_wei=_PROBE_SIZE_WEI,
+        exchange_rate_wad=_EXCHANGE_RATE_WAD,
+        base_fee_wei=500_000_000,
+        candidates=candidates,
+        inventory_reth_wei=2 * _PROBE_SIZE_WEI,
+    )
+    ledger_direct = AntiSelfBidLedger()
+    legacy_builder_called = False
+
+    def _never_called(_d: dict[str, Any], _m: str) -> PbsBundleEnvelope:
+        nonlocal legacy_builder_called
+        legacy_builder_called = True
+        raise RuntimeError("must not run on 1-wei dust block")
+
+    with pytest.raises(InsufficientBurnCollateralError):
+        select_and_lock_pbs_route(
+            dec_direct,
+            ledger_direct,
+            policy,
+            _never_called,
+            500_000_000,
+            _TIMESTAMP_S,
+            available_collateral_eth_wei=1,
+        )
+    assert legacy_builder_called is False
+    assert ledger_direct.summary()["active_reservations"] == 0
+    assert ledger_direct.summary()["locked_count"] == 0
+
+
+def test_select_and_lock_packed_pbs_route_real_rust_joint_verdict_when_available() -> None:
+    """When liboasis_core is available, verify real Rust joint verdict + packed 3-route pipeline."""
+    bridge = _resolve_compiled_rust_bridge()
+    if bridge is None or not hasattr(bridge, "evaluate_reth_joint_block_verdict"):
+        pytest.skip("compiled liboasis_core with oasis_evaluate_reth_joint_block_verdict_json")
+
+    policy = PbsBundlePolicy()
+    for base_fee, inv_reth, epoch_id in (
+        (1_671_000, 0, "epoch:real-rust-packed:low"),
+        (2_000_000_000, 2 * _PROBE_SIZE_WEI, "epoch:real-rust-packed:high-inv"),
+    ):
+        dec, req = _build_real_joint_block_case(
+            base_fee_wei=base_fee,
+            inventory_reth_wei=inv_reth,
+            epoch_id=epoch_id,
+        )
+        assert dec.has_eligible_route is True
+        assert dec.selected is not None
+        mode = map_route_to_pbs_executor_mode(
+            dec.selected.candidate.route_family,
+            dec.selected.candidate.venue,
+        )
+        if mode not in PACKED_SUPPORTED_EXECUTOR_MODES:
+            continue
+
+        # Dust block (1 wei) fails closed with 0 ledger lock even with real Rust consensus passing.
+        ledger = AntiSelfBidLedger()
+        with pytest.raises(InsufficientBurnCollateralError):
+            select_and_lock_packed_pbs_route(
+                dec,
+                ledger,
+                policy,
+                _build_packed_intent_for_decision(dec),
+                (_SYNTHETIC_TX_1,),
+                base_fee,
+                _TIMESTAMP_S,
+                available_collateral_eth_wei=1,
+                rust_joint_verdict_bridge=bridge,
+                rust_joint_block_request=req,
+            )
+        assert ledger.summary()["active_reservations"] == 0
+
+        # Sufficient collateral locks cleanly with verified real Rust slim verdict.
+        sel = select_and_lock_packed_pbs_route(
+            dec,
+            ledger,
+            policy,
+            _build_packed_intent_for_decision(dec),
+            (_SYNTHETIC_TX_2,),
+            base_fee,
+            _TIMESTAMP_S,
+            executor_eth_before_wei=0 if mode != "inventory" else None,
+            executor_reth_before_wei=0 if mode != "inventory" else None,
+            executor_wsteth_before_wei=0 if mode == "atomic_wsteth_two_hop" else None,
+            available_collateral_eth_wei=dec.eth_redeemed_wei,
+            rust_joint_verdict_bridge=bridge,
+            rust_joint_block_request=req,
+        )
+        assert sel.admitted is True
+        assert sel.ledger_locked is True
+        assert sel.rust_consensus is not None
+        assert sel.rust_consensus["verified"] is True
+        assert sel.rust_consensus["engine_schema"] == RUST_JOINT_VERDICT_ENGINE_SCHEMA
+        assert sel.execution_eligible is False
+        assert sel.release_permitted is False
+        assert sel.counts_toward_direct_5bps_gate is False
+        assert verify_selection_seal(sel.to_dict()) is True

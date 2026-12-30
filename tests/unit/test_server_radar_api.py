@@ -5635,3 +5635,212 @@ def test_wave41_closeout_window_corrupt_sections_fail_closed_across_all_routes(
             resp = client.get(route)
             assert resp.status_code == 503
             assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _valid_wave42_capacity_size_sweep_rust_parity(
+    *,
+    blocks: int = 45,
+    capacity_mode: str = "collateral",
+    blocks_capacity_exhausted: int = 30,
+    blocks_unbounded_would_revert: int = 42,
+    capacity_cap_sizes_injected: int = 12,
+    total_sizes_filtered_by_capacity: int = 234,
+) -> dict[str, Any]:
+    ss = _valid_size_sweep_rust_parity(blocks=blocks, divergent=False)
+    active = blocks - blocks_capacity_exhausted
+    dir_wins = active // 2
+    wst_wins = active - dir_wins
+    ss["optimal_route_win_counts"] = {
+        "direct_single": dir_wins,
+        "direct_split": 0,
+        "light_inventory": 0,
+        "none": blocks_capacity_exhausted,
+        "wsteth_two_hop": wst_wins,
+    }
+    ss["capacity_mode"] = capacity_mode
+    ss["blocks_capacity_exhausted"] = blocks_capacity_exhausted
+    ss["blocks_unbounded_would_revert"] = blocks_unbounded_would_revert
+    ss["capacity_cap_sizes_injected"] = capacity_cap_sizes_injected
+    ss["total_sizes_filtered_by_capacity"] = total_sizes_filtered_by_capacity
+    return ss
+
+
+@pytest.mark.parametrize("capacity_mode", ["collateral", "collateral_plus_eip4895"])
+def test_wave42_capacity_bounded_size_sweep_cli_to_api_all_six_routes_200(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capacity_mode: str,
+) -> None:
+    dash_body, direct_body, split_body = _sample_reth_artifacts()
+    ra_body, lc_body = _sample_wave41_hexa_rust_cli_artifacts(solo=False)
+    ra_body["rust_size_sweep_shadow"] = _valid_wave42_capacity_size_sweep_rust_parity(
+        blocks=25,
+        capacity_mode=capacity_mode,
+        blocks_capacity_exhausted=15,
+        blocks_unbounded_would_revert=22,
+        capacity_cap_sizes_injected=7,
+        total_sizes_filtered_by_capacity=120,
+    )
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    dash_p = tmp_path / f"w42_{capacity_mode}_dash.json"
+    direct_p = tmp_path / f"w42_{capacity_mode}_direct.json"
+    split_p = tmp_path / f"w42_{capacity_mode}_split.json"
+    ra_p = tmp_path / f"w42_{capacity_mode}_ra.json"
+    lc_p = tmp_path / f"w42_{capacity_mode}_lc.json"
+    dash_p.write_bytes(_seal_artifact(dash_body, hash_key="dashboard_sha256"))
+    direct_p.write_bytes(_seal_artifact(direct_body, hash_key="report_sha256"))
+    split_p.write_bytes(_seal_artifact(split_body, hash_key="report_sha256"))
+    ra_p.write_bytes(_seal_artifact(ra_body, hash_key="report_sha256"))
+    lc_p.write_bytes(_seal_artifact(lc_body, hash_key="report_sha256"))
+
+    run_dir = tmp_path / f"radar_w42_api_{capacity_mode}"
+    rc = radar_cli.main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(run_dir),
+            "--now-ms",
+            str(NOW_MS),
+            "--reth-dashboard-json",
+            str(dash_p),
+            "--reth-direct-replay-json",
+            str(direct_p),
+            "--reth-split-backtest-json",
+            str(split_p),
+            "--reth-route-arbiter-json",
+            str(ra_p),
+            "--opportunity-lifecycle-json",
+            str(lc_p),
+        ]
+    )
+    assert rc == 0
+
+    with _radar_client(tmp_path, run_dir) as client:
+        responses = {route: client.get(route) for route in RADAR_ROUTES}
+        for route, resp in responses.items():
+            assert resp.status_code == 200, f"{route} failed: {resp.text}"
+        summary_data = responses["/api/v1/radar/summary"].json()
+        engines_data = responses["/api/v1/radar/engines"].json()
+        reth_data = responses["/api/v1/radar/reth-burn"].json()
+        for container in (summary_data, engines_data["engines"], reth_data):
+            ss = container["reth_route_arbiter"]["rust_parity"]["size_sweep"]
+            assert ss["capacity_mode"] == capacity_mode
+            assert ss["blocks_capacity_exhausted"] == 15
+            assert ss["blocks_unbounded_would_revert"] == 22
+            assert ss["capacity_cap_sizes_injected"] == 7
+            assert ss["total_sizes_filtered_by_capacity"] == 120
+            assert ss["execution_eligible"] is False
+            assert ss["release_permitted"] is False
+            assert ss["promotion_evaluated"] is False
+            assert ss["counts_toward_direct_5bps_gate"] is False
+        etag = responses["/api/v1/radar/reth-burn"].headers["etag"]
+        assert (
+            client.get("/api/v1/radar/reth-burn", headers={"If-None-Match": etag}).status_code
+            == 304
+        )
+
+
+def _corrupt_wave42_capacity_size_sweep_cases() -> dict[str, dict[str, Any]]:
+    ss_base = _valid_wave42_capacity_size_sweep_rust_parity(blocks=45)
+    penta = _valid_penta_rust_parity(blocks=45, joint_verdict_divergent=False)
+    ra_base = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": {
+            **penta,
+            "size_sweep": ss_base,
+            "all_matched": True,
+            "total_mismatches": 0,
+        },
+    }
+    missing_mode = copy.deepcopy(ra_base)
+    del missing_mode["rust_parity"]["size_sweep"]["capacity_mode"]
+    missing_filtered = copy.deepcopy(ra_base)
+    del missing_filtered["rust_parity"]["size_sweep"]["total_sizes_filtered_by_capacity"]
+    return {
+        "cap_bad_mode_unbounded": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"capacity_mode": "unbounded"}}}
+        ),
+        "cap_bad_mode_live": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"capacity_mode": "live"}}}
+        ),
+        "cap_partial_missing_mode": missing_mode,
+        "cap_partial_missing_filtered": missing_filtered,
+        "cap_float_filtered": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"total_sizes_filtered_by_capacity": 234.5}}}
+        ),
+        "cap_bool_exhausted": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"blocks_capacity_exhausted": True}}}
+        ),
+        "cap_exhausted_exceeds_blocks": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"blocks_capacity_exhausted": 46}}}
+        ),
+        "cap_exhausted_exceeds_reverts": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"blocks_unbounded_would_revert": 29}}}
+        ),
+        "cap_exhausted_exceeds_none": _patch_wave_section(
+            ra_base,
+            {
+                "rust_parity": {
+                    "size_sweep": {
+                        "optimal_route_win_counts": {
+                            "direct_single": 8,
+                            "direct_split": 0,
+                            "light_inventory": 0,
+                            "none": 29,
+                            "wsteth_two_hop": 8,
+                        }
+                    }
+                }
+            },
+        ),
+        "cap_reverts_exceeds_blocks": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"blocks_unbounded_would_revert": 46}}}
+        ),
+        "cap_qcap_exceeds_blocks": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"capacity_cap_sizes_injected": 46}}}
+        ),
+        "cap_filtered_exceeds_sizes": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"total_sizes_filtered_by_capacity": 316}}}
+        ),
+        "cap_filtered_below_reverts": _patch_wave_section(
+            ra_base, {"rust_parity": {"size_sweep": {"total_sizes_filtered_by_capacity": 41}}}
+        ),
+    }
+
+
+WAVE42_CAPACITY_SIZE_SWEEP_CORRUPT_CASES = _corrupt_wave42_capacity_size_sweep_cases()
+
+
+@pytest.mark.parametrize("case", sorted(WAVE42_CAPACITY_SIZE_SWEEP_CORRUPT_CASES))
+def test_wave42_capacity_size_sweep_corrupt_sections_fail_closed_across_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_route_arbiter"] = WAVE42_CAPACITY_SIZE_SWEEP_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-w42-cap-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}

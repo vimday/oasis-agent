@@ -835,6 +835,8 @@ pub struct RethJointBlockSizeSweepRequest {
     pub wsteth_two_hop: WstethTwoHopSweepInput,
     #[serde(default)]
     pub pool_lifecycle_adjustments: Option<BTreeMap<String, PoolLifecycleAdjustment>>,
+    #[serde(default, with = "serde_strict_opt_u256")]
+    pub max_collateral_eth_wei: Option<U256>,
 }
 
 /// Compact per-size arbitration entry inside [`RethJointBlockSizeSweepResponse`].
@@ -853,6 +855,7 @@ pub struct RethJointBlockSizeSweepEntry {
     pub direct_best_eth_in_wei: Option<U256>,
     pub two_hop_eth_in_wei: Option<U256>,
     pub eth_redeemed_wei: U256,
+    pub capacity_eligible: bool,
 }
 
 /// Single-FFI multi-size optimal burn-size & route sweep response
@@ -875,6 +878,13 @@ pub struct RethJointBlockSizeSweepResponse {
     pub best_route_id: Option<String>,
     pub best_expected_net_profit_wei: Option<SignedU512>,
     pub best_policy_max_bribe_wei: Option<U512>,
+    pub capacity_bounded: bool,
+    pub max_collateral_eth_wei: Option<U256>,
+    pub max_burnable_reth_wei: Option<U256>,
+    pub sizes_filtered_by_capacity: usize,
+    pub unbounded_best_size_reth_wei: Option<U256>,
+    pub unbounded_best_expected_net_profit_wei: Option<SignedU512>,
+    pub unbounded_would_exceed_capacity: bool,
     pub results: Vec<RethJointBlockSizeSweepEntry>,
     pub execution_eligible: bool,
     pub release_permitted: bool,
@@ -3080,6 +3090,7 @@ struct SweepEntryInternal {
     direct_best_eth_in_wei: Option<U256>,
     two_hop_eth_in_wei: Option<U256>,
     eth_redeemed_wei: U256,
+    capacity_eligible: bool,
 }
 
 struct ComputedSizeSweep {
@@ -3087,6 +3098,12 @@ struct ComputedSizeSweep {
     base_fee_wei: U256,
     eligible_sizes_count: usize,
     best_idx: Option<usize>,
+    capacity_bounded: bool,
+    max_collateral_eth_wei: Option<U256>,
+    max_burnable_reth_wei: Option<U256>,
+    sizes_filtered_by_capacity: usize,
+    unbounded_best_idx: Option<usize>,
+    unbounded_would_exceed_capacity: bool,
     results: Vec<SweepEntryInternal>,
 }
 
@@ -3179,6 +3196,14 @@ fn compute_reth_joint_block_size_sweep(
             "exchange_rate_wad must be >= 1".to_owned(),
         ));
     }
+    let capacity_bounded = req.max_collateral_eth_wei.is_some();
+    let max_burnable_reth_wei = match req.max_collateral_eth_wei {
+        None => None,
+        Some(cap_eth) => Some(
+            mul_div_down(cap_eth, WAD_U256, req.exchange_rate_wad)
+                .ok_or(RethJointBlockError::Overflow("max_burnable_reth_wei"))?,
+        ),
+    };
     if req.inventory_refill_cost_bps > BPS_DENOM {
         return Err(RethJointBlockError::InvalidInput(format!(
             "inventory_refill_cost_bps must be <= {BPS_DENOM}, got {}",
@@ -3318,7 +3343,9 @@ fn compute_reth_joint_block_size_sweep(
 
     let mut results: Vec<SweepEntryInternal> = Vec::with_capacity(sorted_sizes.len());
     let mut eligible_sizes_count: usize = 0;
+    let mut sizes_filtered_by_capacity: usize = 0;
     let mut best_idx: Option<usize> = None;
+    let mut unbounded_best_idx: Option<usize> = None;
 
     for (&size_q, wst_row) in sorted_sizes.iter().zip(wsteth_resp.results.iter()) {
         if wst_row.reth_out_wei != size_q {
@@ -3487,6 +3514,9 @@ fn compute_reth_joint_block_size_sweep(
         // Stage 3c per size: canonical arbitration + exact decision_sha256 seal.
         let eth_redeemed_wei = mul_div_down(size_q, req.exchange_rate_wad, WAD_U256)
             .ok_or(RethJointBlockError::Overflow("eth_redeemed_wei"))?;
+        let capacity_eligible = req
+            .max_collateral_eth_wei
+            .is_none_or(|cap_eth| eth_redeemed_wei <= cap_eth);
         for (idx, c) in candidates.iter().enumerate() {
             if let Some(slot) = precomps_pool.get_mut(idx) {
                 slot.refill(c, eth_redeemed_wei, req.inventory_reth_wei)?;
@@ -3545,6 +3575,7 @@ fn compute_reth_joint_block_size_sweep(
                 direct_best_eth_in_wei,
                 two_hop_eth_in_wei,
                 eth_redeemed_wei,
+                capacity_eligible,
             },
             Some(sel) => {
                 let cand = &candidates[sel.cand_idx];
@@ -3562,29 +3593,53 @@ fn compute_reth_joint_block_size_sweep(
                     direct_best_eth_in_wei,
                     two_hop_eth_in_wei,
                     eth_redeemed_wei,
+                    capacity_eligible,
                 }
             }
         };
 
         let cur_idx = results.len();
+        if !entry.capacity_eligible {
+            sizes_filtered_by_capacity += 1;
+        }
         if entry.has_winner {
-            eligible_sizes_count += 1;
-            let replace = match best_idx {
+            let replace_unbounded = match unbounded_best_idx {
                 None => true,
-                Some(b_idx) => is_better_sweep_winner(&entry, &results[b_idx]),
+                Some(ub_idx) => is_better_sweep_winner(&entry, &results[ub_idx]),
             };
-            if replace {
-                best_idx = Some(cur_idx);
+            if replace_unbounded {
+                unbounded_best_idx = Some(cur_idx);
+            }
+            if entry.capacity_eligible {
+                eligible_sizes_count += 1;
+                let replace = match best_idx {
+                    None => true,
+                    Some(b_idx) => is_better_sweep_winner(&entry, &results[b_idx]),
+                };
+                if replace {
+                    best_idx = Some(cur_idx);
+                }
             }
         }
         results.push(entry);
     }
+
+    let unbounded_would_exceed_capacity = match (req.max_collateral_eth_wei, unbounded_best_idx) {
+        (Some(cap_eth), Some(ub_idx)) => results[ub_idx].eth_redeemed_wei > cap_eth,
+        _ => false,
+    };
 
     Ok(ComputedSizeSweep {
         block_number: req.block_number,
         base_fee_wei: req.base_fee_wei,
         eligible_sizes_count,
         best_idx,
+        capacity_bounded,
+        max_collateral_eth_wei: req.max_collateral_eth_wei,
+        max_burnable_reth_wei,
+        sizes_filtered_by_capacity,
+        unbounded_best_idx,
+        unbounded_would_exceed_capacity,
         results,
     })
 }
@@ -3592,6 +3647,7 @@ fn compute_reth_joint_block_size_sweep(
 fn write_size_sweep_json(out: &mut String, sweep: &ComputedSizeSweep) {
     let sizes_evaluated = sweep.results.len();
     let best = sweep.best_idx.map(|i| &sweep.results[i]);
+    let unbounded_best = sweep.unbounded_best_idx.map(|i| &sweep.results[i]);
     let has_optimal = best.is_some();
 
     out.push_str("{\"schema\":\"");
@@ -3640,6 +3696,24 @@ fn write_size_sweep_json(out: &mut String, sweep: &ComputedSizeSweep) {
             push_compact_opt_u512(out, b.winner_policy_max_bribe_wei);
         }
     }
+
+    out.push_str(",\"capacity_bounded\":");
+    push_json_bool(out, sweep.capacity_bounded);
+    out.push_str(",\"max_collateral_eth_wei\":");
+    push_compact_opt_u256(out, sweep.max_collateral_eth_wei);
+    out.push_str(",\"max_burnable_reth_wei\":");
+    push_compact_opt_u256(out, sweep.max_burnable_reth_wei);
+    out.push_str(",\"sizes_filtered_by_capacity\":");
+    push_u64_dec(out, sweep.sizes_filtered_by_capacity as u64);
+    out.push_str(",\"unbounded_best_size_reth_wei\":");
+    push_compact_opt_u256(out, unbounded_best.map(|b| b.size_reth_wei));
+    out.push_str(",\"unbounded_best_expected_net_profit_wei\":");
+    push_compact_opt_signed_u512(
+        out,
+        unbounded_best.and_then(|b| b.winner_expected_net_profit_wei),
+    );
+    out.push_str(",\"unbounded_would_exceed_capacity\":");
+    push_json_bool(out, sweep.unbounded_would_exceed_capacity);
 
     out.push_str(",\"results\":[");
     for (idx, row) in sweep.results.iter().enumerate() {
@@ -3691,6 +3765,8 @@ fn write_size_sweep_json(out: &mut String, sweep: &ComputedSizeSweep) {
         push_compact_opt_u256(out, row.two_hop_eth_in_wei);
         out.push_str(",\"eth_redeemed_wei\":");
         push_compact_u256(out, row.eth_redeemed_wei);
+        out.push_str(",\"capacity_eligible\":");
+        push_json_bool(out, row.capacity_eligible);
         out.push('}');
     }
 
@@ -3725,9 +3801,11 @@ pub fn evaluate_reth_joint_block_size_sweep(
             direct_best_eth_in_wei: row.direct_best_eth_in_wei,
             two_hop_eth_in_wei: row.two_hop_eth_in_wei,
             eth_redeemed_wei: row.eth_redeemed_wei,
+            capacity_eligible: row.capacity_eligible,
         });
     }
     let best = sweep.best_idx.map(|i| &results[i]);
+    let unbounded_best = sweep.unbounded_best_idx.map(|i| &results[i]);
     let sizes_evaluated = results.len();
     Ok(RethJointBlockSizeSweepResponse {
         schema: RETH_JOINT_BLOCK_SIZE_SWEEP_SCHEMA,
@@ -3743,6 +3821,14 @@ pub fn evaluate_reth_joint_block_size_sweep(
         best_route_id: best.and_then(|b| b.winner_route_id.clone()),
         best_expected_net_profit_wei: best.and_then(|b| b.winner_expected_net_profit_wei),
         best_policy_max_bribe_wei: best.and_then(|b| b.winner_policy_max_bribe_wei),
+        capacity_bounded: sweep.capacity_bounded,
+        max_collateral_eth_wei: sweep.max_collateral_eth_wei,
+        max_burnable_reth_wei: sweep.max_burnable_reth_wei,
+        sizes_filtered_by_capacity: sweep.sizes_filtered_by_capacity,
+        unbounded_best_size_reth_wei: unbounded_best.map(|b| b.size_reth_wei),
+        unbounded_best_expected_net_profit_wei: unbounded_best
+            .and_then(|b| b.winner_expected_net_profit_wei),
+        unbounded_would_exceed_capacity: sweep.unbounded_would_exceed_capacity,
         results,
         execution_eligible: false,
         release_permitted: false,
@@ -3759,7 +3845,7 @@ pub fn evaluate_reth_joint_block_size_sweep_json(
     let req: RethJointBlockSizeSweepRequest = serde_json::from_str(request_json)
         .map_err(|err| RethJointBlockError::InvalidInput(err.to_string()))?;
     let sweep = compute_reth_joint_block_size_sweep(req)?;
-    let mut out = String::with_capacity(512 + sweep.results.len() * 448);
+    let mut out = String::with_capacity(800 + sweep.results.len() * 480);
     write_size_sweep_json(&mut out, &sweep);
     Ok(out)
 }
@@ -3771,7 +3857,7 @@ pub fn evaluate_reth_joint_block_size_sweep_wire_json(
     let req: RethJointBlockSizeSweepRequest = serde_json::from_str(request_json)
         .map_err(|err| RethJointBlockError::InvalidInput(err.to_string()))?;
     let sweep = compute_reth_joint_block_size_sweep(req)?;
-    let mut out = String::with_capacity(544 + sweep.results.len() * 448);
+    let mut out = String::with_capacity(832 + sweep.results.len() * 480);
     out.push_str("{\"ok\":true,\"result\":");
     write_size_sweep_json(&mut out, &sweep);
     out.push('}');
@@ -5132,6 +5218,17 @@ mod tests {
         assert_eq!(sweep.block_number, BLK_NUM);
         assert_eq!(sweep.sizes_evaluated, 5);
         assert!(sweep.has_optimal);
+        assert!(!sweep.capacity_bounded);
+        assert!(sweep.max_collateral_eth_wei.is_none());
+        assert!(sweep.max_burnable_reth_wei.is_none());
+        assert_eq!(sweep.sizes_filtered_by_capacity, 0);
+        assert!(!sweep.unbounded_would_exceed_capacity);
+        assert_eq!(sweep.unbounded_best_size_reth_wei, sweep.best_size_reth_wei);
+        assert_eq!(
+            sweep.unbounded_best_expected_net_profit_wei,
+            sweep.best_expected_net_profit_wei
+        );
+        assert!(sweep.results.iter().all(|e| e.capacity_eligible));
         assert!(!sweep.execution_eligible);
         assert!(!sweep.release_permitted);
         assert!(!sweep.promotion_evaluated);
@@ -5265,12 +5362,306 @@ mod tests {
         assert!(no_opt.best_route_id.is_none());
         assert!(no_opt.best_expected_net_profit_wei.is_none());
         assert!(no_opt.best_policy_max_bribe_wei.is_none());
+        assert!(!no_opt.capacity_bounded);
+        assert!(no_opt.max_collateral_eth_wei.is_none());
+        assert!(no_opt.max_burnable_reth_wei.is_none());
+        assert_eq!(no_opt.sizes_filtered_by_capacity, 0);
+        assert!(no_opt.unbounded_best_size_reth_wei.is_none());
+        assert!(no_opt.unbounded_best_expected_net_profit_wei.is_none());
+        assert!(!no_opt.unbounded_would_exceed_capacity);
+        assert!(no_opt.results.iter().all(|e| e.capacity_eligible));
         let no_opt_parsed: Value =
             serde_json::from_str(&evaluate_reth_joint_block_size_sweep_json(&no_opt_str).unwrap())
                 .unwrap();
         assert_eq!(no_opt_parsed["has_optimal"], false);
         assert!(no_opt_parsed["best_size_reth_wei"].is_null());
         assert!(no_opt_parsed["best_decision_sha256"].is_null());
+        assert_eq!(no_opt_parsed["capacity_bounded"], false);
+        assert!(no_opt_parsed["max_collateral_eth_wei"].is_null());
+        assert!(no_opt_parsed["max_burnable_reth_wei"].is_null());
+        assert_eq!(no_opt_parsed["sizes_filtered_by_capacity"], 0);
+        assert!(no_opt_parsed["unbounded_best_size_reth_wei"].is_null());
+        assert!(no_opt_parsed["unbounded_best_expected_net_profit_wei"].is_null());
+        assert_eq!(no_opt_parsed["unbounded_would_exceed_capacity"], false);
+    }
+
+    #[test]
+    fn joint_block_size_sweep_capacity_bounded_dust_qcap_u512_and_fail_closed() {
+        let base_7_sizes = [
+            "100000000000000000",  // 0.10 rETH
+            "250000000000000000",  // 0.25 rETH
+            "500000000000000000",  // 0.50 rETH
+            "1000000000000000000", // 1.00 rETH
+            "2000000000000000000", // 2.00 rETH
+            "3000000000000000000", // 3.00 rETH
+            "5000000000000000000", // 5.00 rETH
+        ];
+        let er = U256::from_dec_str("1178627113708307255").unwrap();
+
+        // 1. Omitted vs explicit null max_collateral_eth_wei -> identical unbounded Wave 40 behavior.
+        let unbounded_val = sample_size_sweep_json(&base_7_sizes);
+        let unbounded_str = serde_json::to_string(&unbounded_val).unwrap();
+        let unbounded_req: RethJointBlockSizeSweepRequest =
+            serde_json::from_str(&unbounded_str).unwrap();
+        let unbounded = evaluate_reth_joint_block_size_sweep(&unbounded_req).unwrap();
+        let unbounded_wire = evaluate_reth_joint_block_size_sweep_json(&unbounded_str).unwrap();
+
+        let mut null_cap_val = unbounded_val.clone();
+        null_cap_val["max_collateral_eth_wei"] = Value::Null;
+        let null_cap_wire = evaluate_reth_joint_block_size_sweep_json(
+            &serde_json::to_string(&null_cap_val).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unbounded_wire, null_cap_wire);
+        assert!(!unbounded.capacity_bounded);
+        assert!(unbounded.max_collateral_eth_wei.is_none());
+        assert!(unbounded.max_burnable_reth_wei.is_none());
+        assert_eq!(unbounded.sizes_filtered_by_capacity, 0);
+        assert!(!unbounded.unbounded_would_exceed_capacity);
+        assert!(unbounded.has_optimal);
+        assert_eq!(
+            unbounded.unbounded_best_size_reth_wei,
+            unbounded.best_size_reth_wei
+        );
+        assert_eq!(
+            unbounded.unbounded_best_expected_net_profit_wei,
+            unbounded.best_expected_net_profit_wei
+        );
+        assert!(unbounded.results.iter().all(|e| e.capacity_eligible));
+        let unbounded_best_size = unbounded.best_size_reth_wei.unwrap();
+        assert!(
+            unbounded_best_size >= U256::from_dec_str("2000000000000000000").unwrap(),
+            "expected unbounded optimal >= 2.0 rETH on 7-size grid, got {unbounded_best_size}"
+        );
+
+        // 2. Real Mainnet 1-wei dust block (and 0-wei block): all 7 filtered, 0 optimal,
+        //    unbounded_would_exceed_capacity=true, max_burnable_reth_wei=0.
+        for cap_str in ["0", "1"] {
+            let cap_u256 = U256::from_dec_str(cap_str).unwrap();
+            let mut dust_val = unbounded_val.clone();
+            dust_val["max_collateral_eth_wei"] = json!(cap_str);
+            let dust_str = serde_json::to_string(&dust_val).unwrap();
+            let dust_req: RethJointBlockSizeSweepRequest = serde_json::from_str(&dust_str).unwrap();
+            let dust = evaluate_reth_joint_block_size_sweep(&dust_req).unwrap();
+            let dust_wire = evaluate_reth_joint_block_size_sweep_json(&dust_str).unwrap();
+            assert!(!dust_wire.contains(".0") && !dust_wire.contains("e+"));
+            assert_eq!(dust.sizes_evaluated, 7);
+            assert_eq!(dust.results.len(), 7);
+            assert!(dust.capacity_bounded);
+            assert_eq!(dust.max_collateral_eth_wei, Some(cap_u256));
+            assert_eq!(dust.max_burnable_reth_wei, Some(U256::ZERO));
+            assert_eq!(dust.sizes_filtered_by_capacity, 7);
+            assert_eq!(dust.eligible_sizes_count, 0);
+            assert!(!dust.has_optimal);
+            assert!(dust.best_size_reth_wei.is_none());
+            assert!(dust.best_decision_sha256.is_none());
+            assert!(dust.best_route_family.is_none());
+            assert!(dust.best_route_id.is_none());
+            assert!(dust.best_expected_net_profit_wei.is_none());
+            assert!(dust.best_policy_max_bribe_wei.is_none());
+            assert_eq!(
+                dust.unbounded_best_size_reth_wei,
+                unbounded.best_size_reth_wei
+            );
+            assert_eq!(
+                dust.unbounded_best_expected_net_profit_wei,
+                unbounded.best_expected_net_profit_wei
+            );
+            assert!(dust.unbounded_would_exceed_capacity);
+            assert!(!dust.execution_eligible);
+            assert!(!dust.release_permitted);
+            assert!(!dust.promotion_evaluated);
+            assert!(!dust.counts_toward_direct_5bps_gate);
+            for (d_row, u_row) in dust.results.iter().zip(unbounded.results.iter()) {
+                assert!(!d_row.capacity_eligible);
+                assert_eq!(d_row.size_reth_wei, u_row.size_reth_wei);
+                assert_eq!(d_row.decision_sha256, u_row.decision_sha256);
+                assert_eq!(d_row.has_winner, u_row.has_winner);
+                assert_eq!(d_row.eth_redeemed_wei, u_row.eth_redeemed_wei);
+            }
+            let dust_json: Value = serde_json::from_str(&dust_wire).unwrap();
+            assert_eq!(dust_json["capacity_bounded"], true);
+            assert_eq!(dust_json["max_burnable_reth_wei"], 0);
+            assert_eq!(dust_json["sizes_filtered_by_capacity"], 7);
+            assert_eq!(dust_json["eligible_sizes_count"], 0);
+            assert_eq!(dust_json["has_optimal"], false);
+            assert_eq!(dust_json["unbounded_would_exceed_capacity"], true);
+        }
+
+        // 3. 1.5 ETH collateral cap with exact injected q_cap = floor(cap * 10^18 / er):
+        //    filters 2.0/3.0/5.0 rETH, selects non-reverting q* <= q_cap, seals exact sha256.
+        let cap_1_5_eth = U256::from_dec_str("1500000000000000000").unwrap();
+        let q_cap = mul_div_down(cap_1_5_eth, WAD_U256, er).unwrap();
+        let q_cap_eth = mul_div_down(q_cap, er, WAD_U256).unwrap();
+        assert!(q_cap_eth <= cap_1_5_eth);
+        let q_cap_str = q_cap.to_string();
+        let cap_grid = [
+            "100000000000000000",
+            "250000000000000000",
+            "500000000000000000",
+            "1000000000000000000",
+            q_cap_str.as_str(),
+            "2000000000000000000",
+            "3000000000000000000",
+            "5000000000000000000",
+        ];
+        let mut mid_val = sample_size_sweep_json(&cap_grid);
+        mid_val["max_collateral_eth_wei"] = json!("1500000000000000000");
+        let mid_str = serde_json::to_string(&mid_val).unwrap();
+        let mid_req: RethJointBlockSizeSweepRequest = serde_json::from_str(&mid_str).unwrap();
+        let mid = evaluate_reth_joint_block_size_sweep(&mid_req).unwrap();
+        assert_eq!(mid.sizes_evaluated, 8);
+        assert_eq!(mid.results.len(), 8);
+        assert!(mid.capacity_bounded);
+        assert_eq!(mid.max_collateral_eth_wei, Some(cap_1_5_eth));
+        assert_eq!(mid.max_burnable_reth_wei, Some(q_cap));
+        assert_eq!(mid.sizes_filtered_by_capacity, 3);
+        assert!(mid.has_optimal);
+        assert!(mid.unbounded_would_exceed_capacity);
+        let best_q = mid.best_size_reth_wei.unwrap();
+        assert!(best_q <= q_cap);
+        let best_entry = mid
+            .results
+            .iter()
+            .find(|e| e.size_reth_wei == best_q)
+            .unwrap();
+        assert!(best_entry.capacity_eligible);
+        assert!(best_entry.eth_redeemed_wei <= cap_1_5_eth);
+        assert_eq!(
+            mid.best_decision_sha256.as_deref(),
+            Some(best_entry.decision_sha256.as_str())
+        );
+        // Verify exact single-size decision_sha256 parity for q_cap.
+        let mut single_qcap = sample_request_json();
+        single_qcap["probe_size_reth_wei"] = json!(q_cap_str.as_str());
+        single_qcap["wsteth_two_hop"]["reth_out_sizes_wei"] = json!([q_cap_str.as_str()]);
+        let single_req: RethJointBlockRequest =
+            serde_json::from_str(&serde_json::to_string(&single_qcap).unwrap()).unwrap();
+        let single_verdict = evaluate_reth_joint_block_verdict(&single_req).unwrap();
+        let q_cap_entry = mid
+            .results
+            .iter()
+            .find(|e| e.size_reth_wei == q_cap)
+            .unwrap();
+        assert!(q_cap_entry.capacity_eligible);
+        assert_eq!(q_cap_entry.decision_sha256, single_verdict.decision_sha256);
+
+        // Exact 1-wei boundary around cap_1_5_eth:
+        // find smallest q whose eth_redeemed_wei > cap_1_5_eth and verify q-1 is eligible while q is not.
+        let mut q_over = q_cap.checked_add(U256::ONE).unwrap();
+        while mul_div_down(q_over, er, WAD_U256).unwrap() <= cap_1_5_eth {
+            q_over = q_over.checked_add(U256::ONE).unwrap();
+        }
+        let q_exact_max = q_over.checked_sub(U256::ONE).unwrap();
+        let q_exact_max_s = q_exact_max.to_string();
+        let q_over_s = q_over.to_string();
+        let mut boundary_val = sample_size_sweep_json(&[q_exact_max_s.as_str(), q_over_s.as_str()]);
+        boundary_val["max_collateral_eth_wei"] = json!("1500000000000000000");
+        let boundary_req: RethJointBlockSizeSweepRequest =
+            serde_json::from_str(&serde_json::to_string(&boundary_val).unwrap()).unwrap();
+        let boundary = evaluate_reth_joint_block_size_sweep(&boundary_req).unwrap();
+        assert!(boundary.results[0].capacity_eligible);
+        assert!(boundary.results[0].eth_redeemed_wei <= cap_1_5_eth);
+        assert!(!boundary.results[1].capacity_eligible);
+        assert!(boundary.results[1].eth_redeemed_wei > cap_1_5_eth);
+        assert_eq!(boundary.sizes_filtered_by_capacity, 1);
+
+        // 4. 100 ETH collateral cap (> u64::MAX): matches unbounded winner bit-for-bit.
+        let cap_100_eth = U256::from_dec_str("100000000000000000000").unwrap();
+        let mut high_val = unbounded_val.clone();
+        high_val["max_collateral_eth_wei"] = json!("100000000000000000000");
+        let high_req: RethJointBlockSizeSweepRequest =
+            serde_json::from_str(&serde_json::to_string(&high_val).unwrap()).unwrap();
+        let high = evaluate_reth_joint_block_size_sweep(&high_req).unwrap();
+        assert!(high.capacity_bounded);
+        assert_eq!(high.max_collateral_eth_wei, Some(cap_100_eth));
+        assert_eq!(
+            high.max_burnable_reth_wei,
+            mul_div_down(cap_100_eth, WAD_U256, er)
+        );
+        assert_eq!(high.sizes_filtered_by_capacity, 0);
+        assert!(!high.unbounded_would_exceed_capacity);
+        assert_eq!(high.eligible_sizes_count, unbounded.eligible_sizes_count);
+        assert_eq!(high.best_size_reth_wei, unbounded.best_size_reth_wei);
+        assert_eq!(high.best_decision_sha256, unbounded.best_decision_sha256);
+        assert_eq!(high.best_route_family, unbounded.best_route_family);
+        assert_eq!(high.best_route_id, unbounded.best_route_id);
+        assert_eq!(
+            high.best_expected_net_profit_wei,
+            unbounded.best_expected_net_profit_wei
+        );
+        assert_eq!(
+            high.best_policy_max_bribe_wei,
+            unbounded.best_policy_max_bribe_wei
+        );
+        assert!(high.results.iter().all(|e| e.capacity_eligible));
+
+        // 5. U256::MAX with er > 10^18 succeeds with zero U512 overflow; er < 10^18 fails closed.
+        let mut u256_max_val = sample_size_sweep_json(&["100000000000000000"]);
+        u256_max_val["max_collateral_eth_wei"] = json!(U256::MAX.to_string());
+        let u256_max_req: RethJointBlockSizeSweepRequest =
+            serde_json::from_str(&serde_json::to_string(&u256_max_val).unwrap()).unwrap();
+        let u256_max_res = evaluate_reth_joint_block_size_sweep(&u256_max_req).unwrap();
+        assert_eq!(
+            u256_max_res.max_burnable_reth_wei,
+            mul_div_down(U256::MAX, WAD_U256, er)
+        );
+        assert_eq!(u256_max_res.sizes_filtered_by_capacity, 0);
+        assert!(!u256_max_res.unbounded_would_exceed_capacity);
+
+        let mut overflow_val = sample_size_sweep_json(&["100000000000000000"]);
+        overflow_val["exchange_rate_wad"] = json!("1");
+        overflow_val["wsteth_two_hop"]["exchange_rate_wad"] = json!("1");
+        overflow_val["max_collateral_eth_wei"] = json!(U256::MAX.to_string());
+        let overflow_err = evaluate_reth_joint_block_size_sweep_json(
+            &serde_json::to_string(&overflow_val).unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            overflow_err.to_string().contains("max_burnable_reth_wei"),
+            "unexpected error: {overflow_err}"
+        );
+
+        // 6. Zero-optimal block + 1-wei cap -> unbounded_would_exceed_capacity=false.
+        let mut no_opt_cap = sample_size_sweep_json(&["50000000000000000", "100000000000000000"]);
+        no_opt_cap["min_net_profit_wei"] = json!("999999999999999999999999");
+        no_opt_cap["max_collateral_eth_wei"] = json!(1);
+        let no_opt_cap_req: RethJointBlockSizeSweepRequest =
+            serde_json::from_str(&serde_json::to_string(&no_opt_cap).unwrap()).unwrap();
+        let no_opt_cap_res = evaluate_reth_joint_block_size_sweep(&no_opt_cap_req).unwrap();
+        assert!(no_opt_cap_res.capacity_bounded);
+        assert_eq!(no_opt_cap_res.sizes_filtered_by_capacity, 2);
+        assert_eq!(no_opt_cap_res.eligible_sizes_count, 0);
+        assert!(!no_opt_cap_res.has_optimal);
+        assert!(no_opt_cap_res.unbounded_best_size_reth_wei.is_none());
+        assert!(!no_opt_cap_res.unbounded_would_exceed_capacity);
+
+        // 7. Fail-closed serde_strict_opt_u256 rejections: negative, float, bool, string garbage.
+        for bad_cap in [
+            json!(-1),
+            json!("-1"),
+            json!(1.5),
+            json!(1.0),
+            json!(true),
+            json!(false),
+            json!("abc"),
+            json!("01"),
+            json!(" 100"),
+            json!("1.5"),
+            json!("0x10"),
+            json!(""),
+            json!("115792089237316195423570985008687907853269984665640564039457584007913129639936"),
+        ] {
+            let mut bad = sample_size_sweep_json(&["100000000000000000"]);
+            bad["max_collateral_eth_wei"] = bad_cap.clone();
+            assert!(
+                evaluate_reth_joint_block_size_sweep_wire_json(
+                    &serde_json::to_string(&bad).unwrap()
+                )
+                .is_err(),
+                "expected fail-closed rejection for max_collateral_eth_wei={bad_cap}"
+            );
+        }
     }
 
     #[test]
@@ -5289,6 +5680,7 @@ mod tests {
             direct_best_eth_in_wei: Some(U256::from_u64(1000)),
             two_hop_eth_in_wei: None,
             eth_redeemed_wei: U256::from_u64(2000),
+            capacity_eligible: true,
         };
         // 1. Higher net profit wins.
         assert!(is_better_sweep_winner(

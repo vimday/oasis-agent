@@ -198,6 +198,24 @@ RUST_JOINT_VERDICT_SCHEMA: Final[str] = "oasis.rust-reth-joint-block-verdict.v1"
 RUST_JOINT_VERDICT_MODES: Final[frozenset[str]] = frozenset({"off", "shadow"})
 RUST_SIZE_SWEEP_SCHEMA: Final[str] = "oasis.rust-reth-joint-block-size-sweep.v1"
 RUST_SIZE_SWEEP_MODES: Final[frozenset[str]] = frozenset({"off", "shadow"})
+SIZE_SWEEP_CAPACITY_MODES: Final[frozenset[str]] = frozenset(
+    {"unbounded", "collateral", "collateral_plus_eip4895"}
+)
+BOUNDED_SIZE_SWEEP_CAPACITY_MODES: Final[frozenset[str]] = frozenset(
+    {"collateral", "collateral_plus_eip4895"}
+)
+DEFAULT_SIZE_SWEEP_CAPACITY_MODE: Final[str] = "unbounded"
+RUST_SIZE_SWEEP_CAPACITY_RESPONSE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "capacity_bounded",
+        "max_collateral_eth_wei",
+        "max_burnable_reth_wei",
+        "sizes_filtered_by_capacity",
+        "unbounded_best_size_reth_wei",
+        "unbounded_best_expected_net_profit_wei",
+        "unbounded_would_exceed_capacity",
+    }
+)
 DEFAULT_SWEEP_SIZES_RETH: Final[str] = "0.05,0.1,0.25,0.5,1,2,5"
 MAX_CONFIGURED_SWEEP_SIZES: Final[int] = 31
 MAX_TOTAL_SWEEP_SIZES: Final[int] = 32
@@ -603,6 +621,158 @@ def build_block_sweep_sizes_reth_wei(
     return tuple(sorted(size_set)), injected_wei, eip4895_injected
 
 
+def validate_size_sweep_capacity_mode(mode: object) -> str:
+    """Validate opt-in size-sweep capacity-bounding mode (fail-closed)."""
+    if type(mode) is not str or mode not in SIZE_SWEEP_CAPACITY_MODES:
+        raise ValueError(
+            "size_sweep_capacity_mode must be 'unbounded', 'collateral', or "
+            "'collateral_plus_eip4895'"
+        )
+    return mode
+
+
+def compute_max_burnable_reth_wei(
+    effective_collateral_eth_wei: int,
+    exchange_rate_wad: int,
+) -> int:
+    """Exact pure-integer floor division matching Rocket Pool burn capacity."""
+    if (
+        type(effective_collateral_eth_wei) is not int
+        or not 0 <= effective_collateral_eth_wei < UINT256_BOUND
+    ):
+        raise ValueError("effective_collateral_eth_wei must be a strict int in 0..2**256-1")
+    if type(exchange_rate_wad) is not int or not 1 <= exchange_rate_wad < UINT256_BOUND:
+        raise ValueError("exchange_rate_wad must be a strict int in 1..2**256-1")
+    max_burnable = (effective_collateral_eth_wei * WAD) // exchange_rate_wad
+    if max_burnable >= UINT256_BOUND:
+        raise ValueError("max_burnable_reth_wei exceeds uint256")
+    return max_burnable
+
+
+def resolve_effective_collateral_eth_wei(
+    capacity_mode: str,
+    *,
+    reth_total_collateral_wei: int,
+    minipool_prediction: Mapping[str, Any] | None = None,
+) -> int | None:
+    """Compute exact pure-integer ETH collateral cap for capacity-bounded size sweeps."""
+    checked_mode = validate_size_sweep_capacity_mode(capacity_mode)
+    if checked_mode == "unbounded":
+        return None
+    if (
+        type(reth_total_collateral_wei) is not int
+        or not 0 <= reth_total_collateral_wei < UINT256_BOUND
+    ):
+        raise ValueError("reth_total_collateral_wei must be a strict int in 0..2**256-1")
+    if checked_mode == "collateral":
+        return reth_total_collateral_wei
+
+    if minipool_prediction is None:
+        return reth_total_collateral_wei
+    if not isinstance(minipool_prediction, Mapping):
+        raise ValueError("minipool_prediction must be a mapping or None")
+
+    if "total_minipool_user_share_wei" in minipool_prediction:
+        mp_share = minipool_prediction["total_minipool_user_share_wei"]
+        if type(mp_share) is not int or not 0 <= mp_share < UINT256_BOUND:
+            raise ValueError(
+                "minipool_prediction.total_minipool_user_share_wei must be a uint256 int"
+            )
+        mp_count = minipool_prediction.get("minipool_count")
+        if mp_count is not None:
+            if type(mp_count) is not int or mp_count < 0:
+                raise ValueError("minipool_prediction.minipool_count must be a non-negative int")
+            if mp_count == 0 and mp_share != 0:
+                raise ValueError(
+                    "minipool_prediction.total_minipool_user_share_wei must be 0 when "
+                    "minipool_count == 0"
+                )
+        effective = reth_total_collateral_wei + mp_share
+        raw_total_eth = minipool_prediction.get("total_eth_wei")
+        if raw_total_eth is not None:
+            if type(raw_total_eth) is not int or not 0 <= raw_total_eth < UINT256_BOUND:
+                raise ValueError("minipool_prediction.total_eth_wei must be a uint256 int")
+            if (
+                minipool_prediction.get("parent_collateral_wei") == reth_total_collateral_wei
+                and raw_total_eth != effective
+            ):
+                raise ValueError(
+                    "minipool_prediction.total_eth_wei conflicts with "
+                    "reth_total_collateral_wei + total_minipool_user_share_wei"
+                )
+    elif "total_eth_wei" in minipool_prediction:
+        raw_total_eth = minipool_prediction["total_eth_wei"]
+        if type(raw_total_eth) is not int or not 0 <= raw_total_eth < UINT256_BOUND:
+            raise ValueError("minipool_prediction.total_eth_wei must be a uint256 int")
+        effective = max(reth_total_collateral_wei, raw_total_eth)
+    else:
+        effective = reth_total_collateral_wei
+
+    if effective >= UINT256_BOUND:
+        raise ValueError("effective_collateral_eth_wei exceeds uint256")
+    return effective
+
+
+def apply_capacity_cap_size_injection(
+    base_sweep_sizes_wei: Sequence[int],
+    *,
+    probe_size_reth_wei: int,
+    max_burnable_reth_wei: int,
+    eip4895_injected_wei: int | None = None,
+    eip4895_injected: bool = False,
+) -> tuple[tuple[int, ...], int | None, bool, int | None, bool]:
+    """Auto-inject boundary ``q_cap = min(max_burnable_reth_wei, max(base_sweep_sizes_wei))``.
+
+    Keeps the sorted unique sweep grid within ``<= MAX_TOTAL_SWEEP_SIZES`` (32) and always
+    preserves ``probe_size_reth_wei``. If the grid already has 32 sizes, drops the largest
+    non-probe size strictly above ``q_cap`` first so ``q_cap`` fits cleanly.
+    """
+    if not base_sweep_sizes_wei or len(base_sweep_sizes_wei) > MAX_TOTAL_SWEEP_SIZES:
+        raise ValueError(
+            f"base_sweep_sizes_wei must contain 1..{MAX_TOTAL_SWEEP_SIZES} sizes, "
+            f"got {len(base_sweep_sizes_wei)}"
+        )
+    if type(probe_size_reth_wei) is not int or not 0 < probe_size_reth_wei < INT128_BOUND:
+        raise ValueError("probe_size_reth_wei must be a positive int below 2**127")
+    if type(max_burnable_reth_wei) is not int or not 0 <= max_burnable_reth_wei < UINT256_BOUND:
+        raise ValueError("max_burnable_reth_wei must be a uint256 int")
+
+    size_set: set[int] = set(base_sweep_sizes_wei)
+    if probe_size_reth_wei not in size_set:
+        raise ValueError("base_sweep_sizes_wei must include probe_size_reth_wei")
+
+    q_cap = min(max_burnable_reth_wei, max(size_set))
+    cap_injected_wei: int | None = None
+    cap_injected = False
+    final_eip4895_wei = eip4895_injected_wei
+    final_eip4895_injected = eip4895_injected
+
+    if 0 < q_cap < INT128_BOUND and q_cap not in size_set:
+        if len(size_set) < MAX_TOTAL_SWEEP_SIZES:
+            size_set.add(q_cap)
+            cap_injected_wei = q_cap
+            cap_injected = True
+        else:
+            droppable_above = [s for s in size_set if s > q_cap and s != probe_size_reth_wei]
+            if droppable_above:
+                evicted = max(droppable_above)
+                size_set.remove(evicted)
+                if final_eip4895_injected and final_eip4895_wei == evicted:
+                    final_eip4895_wei = None
+                    final_eip4895_injected = False
+                size_set.add(q_cap)
+                cap_injected_wei = q_cap
+                cap_injected = True
+
+    return (
+        tuple(sorted(size_set)),
+        final_eip4895_wei,
+        final_eip4895_injected,
+        cap_injected_wei,
+        cap_injected,
+    )
+
+
 def format_exact_gwei_decimal(wei_exact: Fraction, *, places: int = 9) -> str:
     """Format an exact non-negative wei ``Fraction`` as a pure-integer Gwei decimal string."""
     if wei_exact < 0:
@@ -722,6 +892,7 @@ def build_joint_arbiter_plan(
     rust_joint_verdict_mode: str = "off",
     rust_size_sweep_mode: str = "off",
     sweep_sizes_reth_wei: Sequence[int] | None = None,
+    size_sweep_capacity_mode: str = DEFAULT_SIZE_SWEEP_CAPACITY_MODE,
     lifecycle_model_sha256: str | None = None,
     fast_inclusion_lag_blocks: int = DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
     slow_inclusion_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
@@ -773,6 +944,14 @@ def build_joint_arbiter_plan(
         raise ValueError("rust_joint_verdict_mode must be 'off' or 'shadow'")
     if type(rust_size_sweep_mode) is not str or rust_size_sweep_mode not in RUST_SIZE_SWEEP_MODES:
         raise ValueError("rust_size_sweep_mode must be 'off' or 'shadow'")
+    checked_capacity_mode = validate_size_sweep_capacity_mode(size_sweep_capacity_mode)
+    if (
+        rust_size_sweep_mode != "shadow"
+        and checked_capacity_mode != DEFAULT_SIZE_SWEEP_CAPACITY_MODE
+    ):
+        raise ValueError(
+            "size_sweep_capacity_mode other than 'unbounded' requires rust_size_sweep_mode='shadow'"
+        )
     validated_sweep_sizes: tuple[int, ...] | None = (
         None
         if sweep_sizes_reth_wei is None
@@ -835,6 +1014,8 @@ def build_joint_arbiter_plan(
         )
         body["rust_size_sweep_mode"] = "shadow"
         body["sweep_sizes_reth_wei"] = [str(s) for s in effective_sweep_sizes]
+        if checked_capacity_mode != DEFAULT_SIZE_SWEEP_CAPACITY_MODE:
+            body["size_sweep_capacity_mode"] = checked_capacity_mode
     return {**body, "plan_sha256": sha256_hex(canonical_json(body))}
 
 
@@ -5308,8 +5489,13 @@ def build_rust_size_sweep_request(
     competitor_gas: int,
     max_ticks_per_pool: int,
     pool_lifecycle_adjustments: Mapping[str, Mapping[str, int]] | None,
+    max_collateral_eth_wei: int | None = None,
 ) -> dict[str, Any]:
     """Build the canonical single-FFI Rust multi-size rETH burn-size sweep request payload."""
+    if max_collateral_eth_wei is not None and (
+        type(max_collateral_eth_wei) is not int or not 0 <= max_collateral_eth_wei < UINT256_BOUND
+    ):
+        raise ValueError("max_collateral_eth_wei must be None or a strict int in 0..2**256-1")
     sorted_sizes = list(sweep_sizes_reth_wei)
     req: dict[str, Any] = {
         "block_number": block_number,
@@ -5341,6 +5527,8 @@ def build_rust_size_sweep_request(
         req["pool_lifecycle_adjustments"] = {
             k: dict(v) for k, v in pool_lifecycle_adjustments.items()
         }
+    if max_collateral_eth_wei is not None:
+        req["max_collateral_eth_wei"] = max_collateral_eth_wei
     return req
 
 
@@ -5396,6 +5584,7 @@ def evaluate_python_size_sweep_reference(
     our_executor_gas: int,
     max_ticks_per_pool: int,
     pool_lifecycle_adjustments: Mapping[str, Mapping[str, int]] | None,
+    max_collateral_eth_wei: int | None = None,
 ) -> dict[str, Any]:
     """Pure-integer Python reference multi-size burn sweep matching Rust bit-for-bit."""
     if not 1 <= len(sweep_sizes_reth_wei) <= MAX_TOTAL_SWEEP_SIZES:
@@ -5405,9 +5594,22 @@ def evaluate_python_size_sweep_reference(
         )
     if probe_size_reth_wei not in sweep_sizes_reth_wei:
         raise ValueError("sweep_sizes_reth_wei must include probe_size_reth_wei")
+    if max_collateral_eth_wei is not None and (
+        type(max_collateral_eth_wei) is not int or not 0 <= max_collateral_eth_wei < UINT256_BOUND
+    ):
+        raise ValueError("max_collateral_eth_wei must be None or a strict int in 0..2**256-1")
+
+    capacity_bounded = max_collateral_eth_wei is not None
+    max_burnable_reth_wei: int | None = (
+        compute_max_burnable_reth_wei(max_collateral_eth_wei, exchange_rate_wad)
+        if max_collateral_eth_wei is not None
+        else None
+    )
 
     results: list[dict[str, Any]] = []
+    unbounded_eligible_entries: list[dict[str, Any]] = []
     eligible_entries: list[dict[str, Any]] = []
+    sizes_filtered_by_capacity = 0
     probe_entry: dict[str, Any] | None = None
 
     for size_q in sweep_sizes_reth_wei:
@@ -5517,10 +5719,18 @@ def evaluate_python_size_sweep_reference(
             max_bribe_share_bps=max_bribe_share_bps,
         )
         sel_q = dec_q.selected
+        capacity_eligible = (
+            True
+            if max_collateral_eth_wei is None
+            else dec_q.eth_redeemed_wei <= max_collateral_eth_wei
+        )
+        if not capacity_eligible:
+            sizes_filtered_by_capacity += 1
         entry: dict[str, Any] = {
             "size_reth_wei": size_q,
             "decision_sha256": dec_q.decision_sha256,
             "has_winner": dec_q.has_eligible_route,
+            "capacity_eligible": capacity_eligible,
             "winner_route_family": None if sel_q is None else sel_q.candidate.route_family,
             "winner_route_id": None if sel_q is None else sel_q.candidate.route_id,
             "winner_venue": None if sel_q is None else sel_q.candidate.venue,
@@ -5534,29 +5744,53 @@ def evaluate_python_size_sweep_reference(
         }
         results.append(entry)
         if entry["has_winner"] is True:
-            eligible_entries.append(entry)
+            unbounded_eligible_entries.append(entry)
+            if capacity_eligible:
+                eligible_entries.append(entry)
         if size_q == probe_size_reth_wei:
             probe_entry = entry
 
     if probe_entry is None:
         raise ValueError("probe_size_reth_wei missing from evaluated Python sweep results")
 
-    eligible_sizes_count = len(eligible_entries)
-    has_optimal = eligible_sizes_count > 0
-    if not eligible_entries:
-        best_entry: dict[str, Any] | None = None
-    else:
-        best_entry = min(
-            eligible_entries,
-            key=lambda e: (
-                -int(e["winner_expected_net_profit_wei"]),
-                -int(e["winner_max_bid_capacity_wei"]),
-                int(e["size_reth_wei"]),
-                str(e["winner_route_id"]),
-            ),
+    def _sweep_winner_rank(item: Mapping[str, Any]) -> tuple[int, int, int, str]:
+        return (
+            -int(item["winner_expected_net_profit_wei"]),
+            -int(item["winner_max_bid_capacity_wei"]),
+            int(item["size_reth_wei"]),
+            str(item["winner_route_id"]),
         )
 
-    probe_net_wei: int | None = probe_entry["winner_expected_net_profit_wei"]
+    unbounded_best_entry: dict[str, Any] | None = (
+        None
+        if not unbounded_eligible_entries
+        else min(unbounded_eligible_entries, key=_sweep_winner_rank)
+    )
+    unbounded_best_size_reth_wei: int | None = (
+        None if unbounded_best_entry is None else int(unbounded_best_entry["size_reth_wei"])
+    )
+    unbounded_best_expected_net_profit_wei: int | None = (
+        None
+        if unbounded_best_entry is None
+        else int(unbounded_best_entry["winner_expected_net_profit_wei"])
+    )
+    unbounded_would_exceed_capacity = (
+        capacity_bounded
+        and unbounded_best_entry is not None
+        and not bool(unbounded_best_entry["capacity_eligible"])
+    )
+
+    eligible_sizes_count = len(eligible_entries)
+    has_optimal = eligible_sizes_count > 0
+    best_entry: dict[str, Any] | None = (
+        None if not eligible_entries else min(eligible_entries, key=_sweep_winner_rank)
+    )
+
+    probe_net_wei: int | None = (
+        probe_entry["winner_expected_net_profit_wei"]
+        if probe_entry["capacity_eligible"] is True
+        else None
+    )
     baseline_probe_net = 0 if probe_net_wei is None else probe_net_wei
     if (
         best_entry is not None
@@ -5585,6 +5819,13 @@ def evaluate_python_size_sweep_reference(
         "best_policy_max_bribe_wei": (
             None if best_entry is None else best_entry["winner_policy_max_bribe_wei"]
         ),
+        "capacity_bounded": capacity_bounded,
+        "max_collateral_eth_wei": max_collateral_eth_wei,
+        "max_burnable_reth_wei": max_burnable_reth_wei,
+        "sizes_filtered_by_capacity": sizes_filtered_by_capacity,
+        "unbounded_best_size_reth_wei": unbounded_best_size_reth_wei,
+        "unbounded_best_expected_net_profit_wei": unbounded_best_expected_net_profit_wei,
+        "unbounded_would_exceed_capacity": unbounded_would_exceed_capacity,
         "fixed_probe_size_reth_wei": probe_size_reth_wei,
         "fixed_probe_expected_net_profit_wei": probe_net_wei,
         "optimal_beats_fixed_probe": optimal_beats_fixed_probe,
@@ -5615,17 +5856,54 @@ def evaluate_rust_size_sweep_shadow_parity(
     competitor_gas: int,
     max_ticks_per_pool: int,
     pool_lifecycle_adjustments: Mapping[str, Mapping[str, int]] | None,
+    size_sweep_capacity_mode: str = DEFAULT_SIZE_SWEEP_CAPACITY_MODE,
+    reth_total_collateral_wei: int | None = None,
 ) -> dict[str, Any]:
     """Run single-FFI Rust ``evaluate_reth_joint_block_size_sweep`` and verify exact parity."""
     if len(direct_pools) != len(CANONICAL_DIRECT_POOL_IDS):
         raise ValueError(
             f"expected {len(CANONICAL_DIRECT_POOL_IDS)} direct pools, got {len(direct_pools)}"
         )
+    checked_capacity_mode = validate_size_sweep_capacity_mode(size_sweep_capacity_mode)
+    effective_collateral_eth_wei: int | None = None
+    max_burnable_reth_wei: int | None = None
+    if checked_capacity_mode != DEFAULT_SIZE_SWEEP_CAPACITY_MODE:
+        if reth_total_collateral_wei is None:
+            raise ValueError(
+                "reth_total_collateral_wei is required when size_sweep_capacity_mode != 'unbounded'"
+            )
+        effective_collateral_eth_wei = resolve_effective_collateral_eth_wei(
+            checked_capacity_mode,
+            reth_total_collateral_wei=reth_total_collateral_wei,
+            minipool_prediction=minipool_prediction,
+        )
+        if effective_collateral_eth_wei is None:
+            raise ValueError("effective_collateral_eth_wei unexpectedly None in bounded mode")
+        max_burnable_reth_wei = compute_max_burnable_reth_wei(
+            effective_collateral_eth_wei, exchange_rate_wad
+        )
+
     sweep_sizes_wei, injected_eip4895_wei, eip4895_injected = build_block_sweep_sizes_reth_wei(
         configured_sweep_sizes_wei,
         probe_size_reth_wei=probe_size_reth_wei,
         minipool_prediction=minipool_prediction,
     )
+    capacity_cap_size_reth_wei: int | None = None
+    capacity_cap_size_injected = False
+    if max_burnable_reth_wei is not None:
+        (
+            sweep_sizes_wei,
+            injected_eip4895_wei,
+            eip4895_injected,
+            capacity_cap_size_reth_wei,
+            capacity_cap_size_injected,
+        ) = apply_capacity_cap_size_injection(
+            sweep_sizes_wei,
+            probe_size_reth_wei=probe_size_reth_wei,
+            max_burnable_reth_wei=max_burnable_reth_wei,
+            eip4895_injected_wei=injected_eip4895_wei,
+            eip4895_injected=eip4895_injected,
+        )
 
     t_py_start = time.perf_counter_ns()
     py_ref = evaluate_python_size_sweep_reference(
@@ -5646,6 +5924,7 @@ def evaluate_rust_size_sweep_shadow_parity(
         our_executor_gas=our_executor_gas,
         max_ticks_per_pool=max_ticks_per_pool,
         pool_lifecycle_adjustments=pool_lifecycle_adjustments,
+        max_collateral_eth_wei=effective_collateral_eth_wei,
     )
     python_us = max(0, (time.perf_counter_ns() - t_py_start) // 1_000)
 
@@ -5667,6 +5946,7 @@ def evaluate_rust_size_sweep_shadow_parity(
         competitor_gas=competitor_gas,
         max_ticks_per_pool=max_ticks_per_pool,
         pool_lifecycle_adjustments=pool_lifecycle_adjustments,
+        max_collateral_eth_wei=effective_collateral_eth_wei,
     )
 
     t_rust_start = time.perf_counter_ns()
@@ -5698,6 +5978,26 @@ def evaluate_rust_size_sweep_shadow_parity(
     if type(rust_results) is not list or len(rust_results) != len(sweep_sizes_wei):
         raise ValueError("rust_size_sweep_resp.results length disagrees with sweep_sizes_reth_wei")
 
+    present_cap_resp_keys = RUST_SIZE_SWEEP_CAPACITY_RESPONSE_KEYS.intersection(rust_resp.keys())
+    if checked_capacity_mode != DEFAULT_SIZE_SWEEP_CAPACITY_MODE:
+        if present_cap_resp_keys != RUST_SIZE_SWEEP_CAPACITY_RESPONSE_KEYS:
+            missing_cap = sorted(RUST_SIZE_SWEEP_CAPACITY_RESPONSE_KEYS - present_cap_resp_keys)
+            raise ValueError(
+                "rust_size_sweep_resp missing required capacity fields in bounded mode: "
+                f"{missing_cap!r}"
+            )
+        check_capacity_resp_parity = True
+    else:
+        if present_cap_resp_keys and (
+            present_cap_resp_keys != RUST_SIZE_SWEEP_CAPACITY_RESPONSE_KEYS
+        ):
+            missing_cap = sorted(RUST_SIZE_SWEEP_CAPACITY_RESPONSE_KEYS - present_cap_resp_keys)
+            raise ValueError(
+                "rust_size_sweep_resp carries partial Wave 42 capacity fields: "
+                f"missing {missing_cap!r}"
+            )
+        check_capacity_resp_parity = bool(present_cap_resp_keys)
+
     mismatches: list[dict[str, Any]] = []
     sizes_compared = len(sweep_sizes_wei)
     sizes_exact_matched = 0
@@ -5715,7 +6015,7 @@ def evaluate_rust_size_sweep_shadow_parity(
         e_fields: list[str] = []
         e_py_map: dict[str, str | bool | int | None] = {}
         e_rust_map: dict[str, str | bool | int | None] = {}
-        entry_comparisons: tuple[tuple[str, object, object, bool], ...] = (
+        entry_comparisons_list: list[tuple[str, object, object, bool]] = [
             (
                 "decision_sha256",
                 py_entry["decision_sha256"],
@@ -5809,8 +6109,19 @@ def evaluate_rust_size_sweep_shadow_parity(
                 ),
                 True,
             ),
-        )
-        for field_name, py_v, rust_v, is_wei in entry_comparisons:
+        ]
+        if check_capacity_resp_parity or "capacity_eligible" in rust_entry:
+            entry_comparisons_list.append(
+                (
+                    "capacity_eligible",
+                    py_entry["capacity_eligible"],
+                    _strict_verdict_bool(
+                        rust_entry.get("capacity_eligible"), f"{e_label}.capacity_eligible"
+                    ),
+                    False,
+                )
+            )
+        for field_name, py_v, rust_v, is_wei in entry_comparisons_list:
             _record_arbiter_diff(
                 e_fields, e_py_map, e_rust_map, field_name, py_v, rust_v, is_wei=is_wei
             )
@@ -5830,7 +6141,7 @@ def evaluate_rust_size_sweep_shadow_parity(
     opt_fields: list[str] = []
     opt_py_map: dict[str, str | bool | int | None] = {}
     opt_rust_map: dict[str, str | bool | int | None] = {}
-    optimal_comparisons: tuple[tuple[str, object, object, bool], ...] = (
+    optimal_comparisons_list: list[tuple[str, object, object, bool]] = [
         (
             "has_optimal",
             py_ref["has_optimal"],
@@ -5893,8 +6204,75 @@ def evaluate_rust_size_sweep_shadow_parity(
             ),
             True,
         ),
-    )
-    for field_name, py_v, rust_v, is_wei in optimal_comparisons:
+    ]
+    if check_capacity_resp_parity:
+        optimal_comparisons_list.extend(
+            (
+                (
+                    "capacity_bounded",
+                    py_ref["capacity_bounded"],
+                    _strict_verdict_bool(
+                        rust_resp.get("capacity_bounded"), "rust_size_sweep_resp.capacity_bounded"
+                    ),
+                    False,
+                ),
+                (
+                    "max_collateral_eth_wei",
+                    py_ref["max_collateral_eth_wei"],
+                    _strict_opt_nonneg_int(
+                        rust_resp.get("max_collateral_eth_wei"),
+                        "rust_size_sweep_resp.max_collateral_eth_wei",
+                    ),
+                    True,
+                ),
+                (
+                    "max_burnable_reth_wei",
+                    py_ref["max_burnable_reth_wei"],
+                    _strict_opt_nonneg_int(
+                        rust_resp.get("max_burnable_reth_wei"),
+                        "rust_size_sweep_resp.max_burnable_reth_wei",
+                    ),
+                    True,
+                ),
+                (
+                    "sizes_filtered_by_capacity",
+                    py_ref["sizes_filtered_by_capacity"],
+                    _strict_verdict_int(
+                        rust_resp.get("sizes_filtered_by_capacity"),
+                        "rust_size_sweep_resp.sizes_filtered_by_capacity",
+                    ),
+                    False,
+                ),
+                (
+                    "unbounded_best_size_reth_wei",
+                    py_ref["unbounded_best_size_reth_wei"],
+                    _strict_opt_nonneg_int(
+                        rust_resp.get("unbounded_best_size_reth_wei"),
+                        "rust_size_sweep_resp.unbounded_best_size_reth_wei",
+                    ),
+                    True,
+                ),
+                (
+                    "unbounded_best_expected_net_profit_wei",
+                    py_ref["unbounded_best_expected_net_profit_wei"],
+                    _strict_opt_int(
+                        rust_resp.get("unbounded_best_expected_net_profit_wei"),
+                        "rust_size_sweep_resp.unbounded_best_expected_net_profit_wei",
+                    ),
+                    True,
+                ),
+                (
+                    "unbounded_would_exceed_capacity",
+                    py_ref["unbounded_would_exceed_capacity"],
+                    _strict_verdict_bool(
+                        rust_resp.get("unbounded_would_exceed_capacity"),
+                        "rust_size_sweep_resp.unbounded_would_exceed_capacity",
+                    ),
+                    False,
+                ),
+            )
+        )
+    for field_name, py_v, rust_v, is_wei in optimal_comparisons_list:
         _record_arbiter_diff(
             opt_fields, opt_py_map, opt_rust_map, field_name, py_v, rust_v, is_wei=is_wei
         )
@@ -5917,7 +6295,7 @@ def evaluate_rust_size_sweep_shadow_parity(
         and optimal_matched
         and mismatches_count == 0
     )
-    return {
+    record: dict[str, Any] = {
         "mode": "shadow",
         "schema": RUST_SIZE_SWEEP_SCHEMA,
         "all_exact_matched": all_exact_matched,
@@ -5950,12 +6328,47 @@ def evaluate_rust_size_sweep_shadow_parity(
         "mismatches": mismatches,
         **authority_flags(),
     }
+    if checked_capacity_mode != DEFAULT_SIZE_SWEEP_CAPACITY_MODE:
+        if effective_collateral_eth_wei is None or max_burnable_reth_wei is None:
+            raise ValueError("bounded capacity telemetry missing effective collateral")
+        capacity_exhausted = (not py_ref["has_optimal"]) and bool(
+            py_ref["unbounded_would_exceed_capacity"]
+        )
+        record["capacity_mode"] = checked_capacity_mode
+        record["effective_collateral_eth_wei"] = str(effective_collateral_eth_wei)
+        record["max_burnable_reth_wei"] = str(max_burnable_reth_wei)
+        record["capacity_cap_size_injected"] = capacity_cap_size_injected
+        record["capacity_cap_size_reth_wei"] = (
+            None if capacity_cap_size_reth_wei is None else str(capacity_cap_size_reth_wei)
+        )
+        record["sizes_filtered_by_capacity"] = int(py_ref["sizes_filtered_by_capacity"])
+        record["capacity_exhausted"] = capacity_exhausted
+        record["unbounded_would_exceed_capacity"] = bool(py_ref["unbounded_would_exceed_capacity"])
+        record["unbounded_best_size_reth_wei"] = (
+            None
+            if py_ref["unbounded_best_size_reth_wei"] is None
+            else str(py_ref["unbounded_best_size_reth_wei"])
+        )
+        record["unbounded_best_expected_net_profit_wei"] = py_ref[
+            "unbounded_best_expected_net_profit_wei"
+        ]
+    return record
 
 
 def summarize_rust_size_sweep_shadow(
     parities: Sequence[Mapping[str, Any]],
+    *,
+    capacity_mode: str | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-block single-FFI multi-size Rust sweep shadow telemetry with zero floats."""
+    effective_capacity_mode: str
+    if capacity_mode is not None:
+        effective_capacity_mode = validate_size_sweep_capacity_mode(capacity_mode)
+    elif parities and "capacity_mode" in parities[0]:
+        effective_capacity_mode = validate_size_sweep_capacity_mode(parities[0]["capacity_mode"])
+    else:
+        effective_capacity_mode = DEFAULT_SIZE_SWEEP_CAPACITY_MODE
+
     blocks_compared = len(parities)
     blocks_all_exact = sum(1 for item in parities if item["all_exact_matched"] is True)
     blocks_mismatched = blocks_compared - blocks_all_exact
@@ -5964,6 +6377,10 @@ def summarize_rust_size_sweep_shadow(
     optimal_route_win_counts = empty_win_counts()
     optimal_size_beats_fixed_probe_blocks = 0
     eip4895_predicted_sizes_injected = 0
+    blocks_capacity_exhausted = 0
+    blocks_unbounded_would_revert = 0
+    capacity_cap_sizes_injected = 0
+    total_sizes_filtered_by_capacity = 0
     for item in parities:
         fam = item["best_route_family"]
         if fam is None:
@@ -5974,6 +6391,22 @@ def summarize_rust_size_sweep_shadow(
             optimal_size_beats_fixed_probe_blocks += 1
         if item["eip4895_predicted_size_injected"] is True:
             eip4895_predicted_sizes_injected += 1
+        if effective_capacity_mode != DEFAULT_SIZE_SWEEP_CAPACITY_MODE:
+            if item.get("capacity_mode") != effective_capacity_mode:
+                raise ValueError(
+                    "per-block rust_size_sweep_shadow capacity_mode disagrees with summary mode"
+                )
+            if item["capacity_exhausted"] is True:
+                blocks_capacity_exhausted += 1
+            if item["unbounded_would_exceed_capacity"] is True:
+                blocks_unbounded_would_revert += 1
+            if item["capacity_cap_size_injected"] is True:
+                capacity_cap_sizes_injected += 1
+            total_sizes_filtered_by_capacity += int(item["sizes_filtered_by_capacity"])
+        elif "capacity_mode" in item:
+            raise ValueError(
+                "per-block rust_size_sweep_shadow carries capacity_mode in unbounded summary"
+            )
     py_latencies = [int(item["python_us"]) for item in parities]
     rust_latencies = [int(item["rust_us"]) for item in parities]
     total_python_us = sum(py_latencies)
@@ -5982,7 +6415,7 @@ def summarize_rust_size_sweep_shadow(
     if total_rust_us > 0:
         ratio = Fraction(total_python_us, total_rust_us)
         speedup_ratio = {"numerator": ratio.numerator, "denominator": ratio.denominator}
-    return {
+    summary: dict[str, Any] = {
         "mode": "shadow",
         "blocks_compared": blocks_compared,
         "blocks_all_exact": blocks_all_exact,
@@ -6005,6 +6438,13 @@ def summarize_rust_size_sweep_shadow(
         "speedup_ratio": speedup_ratio,
         **authority_flags(),
     }
+    if effective_capacity_mode != DEFAULT_SIZE_SWEEP_CAPACITY_MODE:
+        summary["capacity_mode"] = effective_capacity_mode
+        summary["blocks_capacity_exhausted"] = blocks_capacity_exhausted
+        summary["blocks_unbounded_would_revert"] = blocks_unbounded_would_revert
+        summary["capacity_cap_sizes_injected"] = capacity_cap_sizes_injected
+        summary["total_sizes_filtered_by_capacity"] = total_sizes_filtered_by_capacity
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -6149,6 +6589,7 @@ def run_joint_arbiter_shadow(
     rust_joint_verdict_mode: str = "off",
     rust_size_sweep_mode: str = "off",
     sweep_sizes_reth: str | Sequence[int] = DEFAULT_SWEEP_SIZES_RETH,
+    size_sweep_capacity_mode: str = DEFAULT_SIZE_SWEEP_CAPACITY_MODE,
     stress_base_fees_gwei: str = DEFAULT_STRESS_BASE_FEES_GWEI,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
     max_bribe_share_bps: int = DEFAULT_MAX_BRIBE_SHARE_BPS,
@@ -6215,6 +6656,14 @@ def run_joint_arbiter_shadow(
         raise ValueError("rust_joint_verdict_mode must be 'off' or 'shadow'")
     if type(rust_size_sweep_mode) is not str or rust_size_sweep_mode not in RUST_SIZE_SWEEP_MODES:
         raise ValueError("rust_size_sweep_mode must be 'off' or 'shadow'")
+    checked_capacity_mode = validate_size_sweep_capacity_mode(size_sweep_capacity_mode)
+    if (
+        rust_size_sweep_mode != "shadow"
+        and checked_capacity_mode != DEFAULT_SIZE_SWEEP_CAPACITY_MODE
+    ):
+        raise ValueError(
+            "size_sweep_capacity_mode other than 'unbounded' requires rust_size_sweep_mode='shadow'"
+        )
 
     if isinstance(sweep_sizes_reth, str):
         configured_sweep_sizes_wei = parse_sweep_sizes_reth(sweep_sizes_reth)
@@ -6256,6 +6705,7 @@ def run_joint_arbiter_shadow(
         sweep_sizes_reth_wei=(
             configured_sweep_sizes_wei if rust_size_sweep_mode == "shadow" else None
         ),
+        size_sweep_capacity_mode=checked_capacity_mode,
         lifecycle_model_sha256=lifecycle_model_sha256,
         fast_inclusion_lag_blocks=checked_fast_lag,
         slow_inclusion_lag_blocks=checked_slow_lag,
@@ -6427,6 +6877,8 @@ def run_joint_arbiter_shadow(
     if rust_size_sweep_mode == "shadow":
         report_config["rust_size_sweep_mode"] = "shadow"
         report_config["sweep_sizes_reth_wei"] = [str(s) for s in configured_sweep_sizes_wei]
+        if checked_capacity_mode != DEFAULT_SIZE_SWEEP_CAPACITY_MODE:
+            report_config["size_sweep_capacity_mode"] = checked_capacity_mode
 
     client: httpx.Client | None = None
     if http_post is None:
@@ -6874,6 +7326,8 @@ def run_joint_arbiter_shadow(
                         competitor_gas=DEFAULT_COMPETITOR_WSTETH_MEDIAN_GAS,
                         max_ticks_per_pool=DEFAULT_MAX_TICKS_PER_POOL,
                         pool_lifecycle_adjustments=sweep_lifecycle_adjustments,
+                        size_sweep_capacity_mode=checked_capacity_mode,
+                        reth_total_collateral_wei=collateral_wei,
                     )
                 quoted_at_ms = clock()
             except JointShadowFault:
@@ -7114,7 +7568,8 @@ def run_joint_arbiter_shadow(
         )
     if rust_size_sweep_mode == "shadow":
         summary_fields["rust_size_sweep_shadow"] = summarize_rust_size_sweep_shadow(
-            rust_size_sweep_parities
+            rust_size_sweep_parities,
+            capacity_mode=checked_capacity_mode,
         )
     if lifecycle_model is not None and lifecycle_model_sha256 is not None:
         summary_fields["lifecycle_calibration"] = summarize_lifecycle_calibration(
@@ -7314,6 +7769,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--size-sweep-capacity-mode",
+        choices=("unbounded", "collateral", "collateral_plus_eip4895"),
+        default=DEFAULT_SIZE_SWEEP_CAPACITY_MODE,
+        help=(
+            "Capacity-bounding mode for --rust-size-sweep-mode shadow: 'unbounded' "
+            "(default Wave 41 behavior), 'collateral' (bound by on-chain rETH "
+            "getTotalCollateral()), or 'collateral_plus_eip4895' (add causal parent-block "
+            "EIP-4895 minipool user-share ETH inflow)"
+        ),
+    )
+    parser.add_argument(
         "--stress-base-fees-gwei",
         default=DEFAULT_STRESS_BASE_FEES_GWEI,
         help=(
@@ -7395,6 +7861,7 @@ def main(
             rust_joint_verdict_mode=args.rust_joint_verdict_mode,
             rust_size_sweep_mode=args.rust_size_sweep_mode,
             sweep_sizes_reth=args.sweep_sizes_reth,
+            size_sweep_capacity_mode=args.size_sweep_capacity_mode,
             stress_base_fees_gwei=args.stress_base_fees_gwei,
             lifecycle_model_json=args.lifecycle_model_json,
             fast_inclusion_lag_blocks=args.fast_inclusion_lag_blocks,
@@ -7470,6 +7937,20 @@ def main(
         stdout_record["rust_size_sweep_optimal_beats_fixed_blocks"] = rss[
             "optimal_size_beats_fixed_probe_blocks"
         ]
+        if "capacity_mode" in rss:
+            stdout_record["rust_size_sweep_capacity_mode"] = rss["capacity_mode"]
+            stdout_record["rust_size_sweep_blocks_capacity_exhausted"] = rss[
+                "blocks_capacity_exhausted"
+            ]
+            stdout_record["rust_size_sweep_blocks_unbounded_would_revert"] = rss[
+                "blocks_unbounded_would_revert"
+            ]
+            stdout_record["rust_size_sweep_capacity_cap_sizes_injected"] = rss[
+                "capacity_cap_sizes_injected"
+            ]
+            stdout_record["rust_size_sweep_total_sizes_filtered_by_capacity"] = rss[
+                "total_sizes_filtered_by_capacity"
+            ]
     if args.lifecycle_model_json is not None:
         lc = report["summary"]["lifecycle_calibration"]
         stdout_record["lifecycle_model_sha256"] = lc["model_sha256"]

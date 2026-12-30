@@ -72,6 +72,7 @@ def require_int(value: int, name: str, *, non_negative: bool = False) -> int:
 
 _I64_MIN: Final[int] = -(1 << 63)
 _U64_MAX: Final[int] = (1 << 64) - 1
+_U256_MAX: Final[int] = (1 << 256) - 1
 _RETH_BURN_BOOL_KEYS: Final[frozenset[str]] = frozenset({"use_lower_bound"})
 _RETH_BURN_REGIME_INT_STR_KEYS: Final[tuple[str, ...]] = (
     "recommended_inventory_reth_wei",
@@ -712,6 +713,13 @@ _RETH_JOINT_BLOCK_SIZE_SWEEP_ROOT_KEYS: Final[frozenset[str]] = frozenset(
         "best_route_id",
         "best_expected_net_profit_wei",
         "best_policy_max_bribe_wei",
+        "capacity_bounded",
+        "max_collateral_eth_wei",
+        "max_burnable_reth_wei",
+        "sizes_filtered_by_capacity",
+        "unbounded_best_size_reth_wei",
+        "unbounded_best_expected_net_profit_wei",
+        "unbounded_would_exceed_capacity",
         "results",
         *_RETH_ARBITER_ISOLATION_KEYS,
     }
@@ -731,6 +739,7 @@ _RETH_JOINT_BLOCK_SIZE_SWEEP_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
         "direct_best_eth_in_wei",
         "two_hop_eth_in_wei",
         "eth_redeemed_wei",
+        "capacity_eligible",
     }
 )
 _RETH_JOINT_BLOCK_BOOL_KEYS: Final[frozenset[str]] = frozenset(
@@ -7238,7 +7247,7 @@ def _decode_reth_joint_block_size_sweep(raw: Mapping[str, Any]) -> dict[str, Any
 
     if _type(raw) is not _dict and not isinstance(raw, Mapping):
         raise FastpathCallError("reth_joint_block size_sweep FFI response must be a JSON object")
-    if _len(raw) != 18 or not _RETH_JOINT_BLOCK_SIZE_SWEEP_ROOT_KEYS.issuperset(raw):
+    if _len(raw) != 25 or not _RETH_JOINT_BLOCK_SIZE_SWEEP_ROOT_KEYS.issuperset(raw):
         _require_joint_block_exact_keys(
             raw, _RETH_JOINT_BLOCK_SIZE_SWEEP_ROOT_KEYS, "size_sweep.root"
         )
@@ -7296,6 +7305,85 @@ def _decode_reth_joint_block_size_sweep(raw: Mapping[str, Any]) -> dict[str, Any
             "reth_joint_block size_sweep has_optimal inconsistent with eligible_sizes_count"
         )
 
+    capacity_bounded = raw["capacity_bounded"]
+    if _type(capacity_bounded) is not _bool:
+        raise FastpathCallError(
+            f"reth_joint_block size_sweep capacity_bounded must be bool, got {capacity_bounded!r}"
+        )
+
+    u256_max = _U256_MAX
+    max_collateral_eth_wei: int | None
+    max_burnable_reth_wei: int | None
+    raw_max_collat = raw["max_collateral_eth_wei"]
+    raw_max_burn = raw["max_burnable_reth_wei"]
+    if not capacity_bounded:
+        if raw_max_collat is not None or raw_max_burn is not None:
+            raise FastpathCallError(
+                "reth_joint_block size_sweep max_collateral_eth_wei and max_burnable_reth_wei "
+                "must be null when capacity_bounded is False"
+            )
+        max_collateral_eth_wei = None
+        max_burnable_reth_wei = None
+    else:
+        if raw_max_collat is None or raw_max_burn is None:
+            raise FastpathCallError(
+                "reth_joint_block size_sweep max_collateral_eth_wei and max_burnable_reth_wei "
+                "must be non-null when capacity_bounded is True"
+            )
+        if _type(raw_max_collat) is _int and 0 <= raw_max_collat <= u256_max:
+            max_collateral_eth_wei = raw_max_collat
+        else:
+            max_collateral_eth_wei = _jb_cu_slow(
+                raw_max_collat, "size_sweep.max_collateral_eth_wei"
+            )
+            if max_collateral_eth_wei > u256_max:
+                raise FastpathCallError(
+                    "reth_joint_block size_sweep max_collateral_eth_wei exceeds U256::MAX"
+                )
+            mutated = True
+        if _type(raw_max_burn) is _int and 0 <= raw_max_burn <= u256_max:
+            max_burnable_reth_wei = raw_max_burn
+        else:
+            max_burnable_reth_wei = _jb_cu_slow(raw_max_burn, "size_sweep.max_burnable_reth_wei")
+            if max_burnable_reth_wei > u256_max:
+                raise FastpathCallError(
+                    "reth_joint_block size_sweep max_burnable_reth_wei exceeds U256::MAX"
+                )
+            mutated = True
+        if max_collateral_eth_wei == 0 and max_burnable_reth_wei != 0:
+            raise FastpathCallError(
+                "reth_joint_block size_sweep max_burnable_reth_wei must be 0 when "
+                "max_collateral_eth_wei is 0"
+            )
+
+    sizes_filtered_by_capacity = raw["sizes_filtered_by_capacity"]
+    if (
+        _type(sizes_filtered_by_capacity) is not _int
+        or sizes_filtered_by_capacity < 0
+        or sizes_filtered_by_capacity > sizes_evaluated
+    ):
+        raise FastpathCallError(
+            "reth_joint_block size_sweep sizes_filtered_by_capacity out of range: "
+            f"{sizes_filtered_by_capacity!r}"
+        )
+    if not capacity_bounded and sizes_filtered_by_capacity != 0:
+        raise FastpathCallError(
+            "reth_joint_block size_sweep sizes_filtered_by_capacity must be 0 when "
+            "capacity_bounded is False"
+        )
+
+    unbounded_would_exceed_capacity = raw["unbounded_would_exceed_capacity"]
+    if _type(unbounded_would_exceed_capacity) is not _bool:
+        raise FastpathCallError(
+            "reth_joint_block size_sweep unbounded_would_exceed_capacity must be bool, "
+            f"got {unbounded_would_exceed_capacity!r}"
+        )
+    if not capacity_bounded and unbounded_would_exceed_capacity:
+        raise FastpathCallError(
+            "reth_joint_block size_sweep unbounded_would_exceed_capacity must be False when "
+            "capacity_bounded is False"
+        )
+
     raw_results = raw["results"]
     if _type(raw_results) is not _list or _len(raw_results) != sizes_evaluated:
         raise FastpathCallError(
@@ -7305,15 +7393,18 @@ def _decode_reth_joint_block_size_sweep(raw: Mapping[str, Any]) -> dict[str, Any
     results_out: list[dict[str, Any]] | None = None
     prev_size: int | None = None
     actual_eligible = 0
+    actual_filtered = 0
     # (size_reth_wei, decision_sha256, route_family, route_id, net_profit, max_bid_cap, max_bribe)
     expected_best: tuple[int, str, str, str, int, int, int] | None = None
+    # (size_reth_wei, route_id, net_profit, max_bid_cap, capacity_eligible)
+    expected_unbounded_best: tuple[int, str, int, int, bool] | None = None
 
     for idx, item in enumerate(raw_results):
         if _type(item) is not _dict and not isinstance(item, Mapping):
             raise FastpathCallError(
                 f"reth_joint_block size_sweep results[{idx}] must be a JSON object"
             )
-        if _len(item) != 13 or not _RETH_JOINT_BLOCK_SIZE_SWEEP_ENTRY_KEYS.issuperset(item):
+        if _len(item) != 14 or not _RETH_JOINT_BLOCK_SIZE_SWEEP_ENTRY_KEYS.issuperset(item):
             _require_joint_block_exact_keys(
                 item, _RETH_JOINT_BLOCK_SIZE_SWEEP_ENTRY_KEYS, f"size_sweep.results[{idx}]"
             )
@@ -7344,6 +7435,28 @@ def _decode_reth_joint_block_size_sweep(raw: Mapping[str, Any]) -> dict[str, Any
             raise FastpathCallError(
                 f"reth_joint_block size_sweep results[{idx}].has_winner must be bool"
             )
+        e_cap_elig = item["capacity_eligible"]
+        if _type(e_cap_elig) is not _bool:
+            raise FastpathCallError(
+                f"reth_joint_block size_sweep results[{idx}].capacity_eligible must be bool"
+            )
+
+        e_red = item["eth_redeemed_wei"]
+        if _type(e_red) is not _int or e_red < 0:
+            e_red = _jb_cu_slow(e_red, f"size_sweep.results[{idx}].eth_redeemed_wei")
+            e_mut = True
+
+        expected_cap_elig = (
+            True if max_collateral_eth_wei is None else (e_red <= max_collateral_eth_wei)
+        )
+        if e_cap_elig is not expected_cap_elig:
+            raise FastpathCallError(
+                f"reth_joint_block size_sweep results[{idx}].capacity_eligible ({e_cap_elig}) "
+                f"inconsistent with eth_redeemed_wei ({e_red}) and "
+                f"max_collateral_eth_wei ({max_collateral_eth_wei})"
+            )
+        if not e_cap_elig:
+            actual_filtered += 1
 
         e_fam = item["winner_route_family"]
         e_rid = item["winner_route_id"]
@@ -7401,23 +7514,41 @@ def _decode_reth_joint_block_size_sweep(raw: Mapping[str, Any]) -> dict[str, Any
                     )
                 e_mut = True
 
-            actual_eligible += 1
-            if expected_best is None:
-                expected_best = (e_size, e_sha, e_fam, e_rid, e_net, e_cap, e_bribe)
+            if expected_unbounded_best is None:
+                expected_unbounded_best = (e_size, e_rid, e_net, e_cap, e_cap_elig)
             else:
-                b_size_cur, _, _, b_rid_cur, b_net_cur, b_cap_cur, _ = expected_best
+                ub_size_cur, ub_rid_cur, ub_net_cur, ub_cap_cur, _ = expected_unbounded_best
                 if (
-                    e_net > b_net_cur
-                    or (e_net == b_net_cur and e_cap > b_cap_cur)
-                    or (e_net == b_net_cur and e_cap == b_cap_cur and e_size < b_size_cur)
+                    e_net > ub_net_cur
+                    or (e_net == ub_net_cur and e_cap > ub_cap_cur)
+                    or (e_net == ub_net_cur and e_cap == ub_cap_cur and e_size < ub_size_cur)
                     or (
-                        e_net == b_net_cur
-                        and e_cap == b_cap_cur
-                        and e_size == b_size_cur
-                        and e_rid < b_rid_cur
+                        e_net == ub_net_cur
+                        and e_cap == ub_cap_cur
+                        and e_size == ub_size_cur
+                        and e_rid < ub_rid_cur
                     )
                 ):
+                    expected_unbounded_best = (e_size, e_rid, e_net, e_cap, e_cap_elig)
+
+            if e_cap_elig:
+                actual_eligible += 1
+                if expected_best is None:
                     expected_best = (e_size, e_sha, e_fam, e_rid, e_net, e_cap, e_bribe)
+                else:
+                    b_size_cur, _, _, b_rid_cur, b_net_cur, b_cap_cur, _ = expected_best
+                    if (
+                        e_net > b_net_cur
+                        or (e_net == b_net_cur and e_cap > b_cap_cur)
+                        or (e_net == b_net_cur and e_cap == b_cap_cur and e_size < b_size_cur)
+                        or (
+                            e_net == b_net_cur
+                            and e_cap == b_cap_cur
+                            and e_size == b_size_cur
+                            and e_rid < b_rid_cur
+                        )
+                    ):
+                        expected_best = (e_size, e_sha, e_fam, e_rid, e_net, e_cap, e_bribe)
 
         e_dir = item["direct_best_eth_in_wei"]
         if e_dir is not None and (_type(e_dir) is not _int or e_dir <= 0):
@@ -7438,11 +7569,6 @@ def _decode_reth_joint_block_size_sweep(raw: Mapping[str, Any]) -> dict[str, Any
                 )
             e_mut = True
 
-        e_red = item["eth_redeemed_wei"]
-        if _type(e_red) is not _int or e_red < 0:
-            e_red = _jb_cu_slow(e_red, f"size_sweep.results[{idx}].eth_redeemed_wei")
-            e_mut = True
-
         if e_mut:
             if results_out is None:
                 results_out = list(raw_results[:idx])
@@ -7461,6 +7587,7 @@ def _decode_reth_joint_block_size_sweep(raw: Mapping[str, Any]) -> dict[str, Any
                     "direct_best_eth_in_wei": e_dir,
                     "two_hop_eth_in_wei": e_2h,
                     "eth_redeemed_wei": e_red,
+                    "capacity_eligible": e_cap_elig,
                 }
             )
             mutated = True
@@ -7471,6 +7598,11 @@ def _decode_reth_joint_block_size_sweep(raw: Mapping[str, Any]) -> dict[str, Any
         raise FastpathCallError(
             "reth_joint_block size_sweep eligible_sizes_count mismatch: "
             f"declared={eligible_sizes_count}, actual={actual_eligible}"
+        )
+    if actual_filtered != sizes_filtered_by_capacity:
+        raise FastpathCallError(
+            "reth_joint_block size_sweep sizes_filtered_by_capacity mismatch: "
+            f"declared={sizes_filtered_by_capacity}, actual={actual_filtered}"
         )
 
     b_size = raw["best_size_reth_wei"]
@@ -7528,6 +7660,40 @@ def _decode_reth_joint_block_size_sweep(raw: Mapping[str, Any]) -> dict[str, Any
                 "argmax over results"
             )
 
+    ub_size = raw["unbounded_best_size_reth_wei"]
+    ub_net = raw["unbounded_best_expected_net_profit_wei"]
+    if expected_unbounded_best is None:
+        if ub_size is not None or ub_net is not None:
+            raise FastpathCallError(
+                "reth_joint_block size_sweep unbounded_best_* fields must be null when "
+                "no size has a winner"
+            )
+        if unbounded_would_exceed_capacity:
+            raise FastpathCallError(
+                "reth_joint_block size_sweep unbounded_would_exceed_capacity must be False "
+                "when no size has a winner"
+            )
+    else:
+        exp_ub_size, _, exp_ub_net, _, exp_ub_cap_elig = expected_unbounded_best
+        if _type(ub_size) is not _int or ub_size <= 0:
+            ub_size = _jb_cu_slow(ub_size, "size_sweep.unbounded_best_size_reth_wei")
+            mutated = True
+        if _type(ub_net) is not _int:
+            ub_net = _jb_cs_slow(ub_net, "size_sweep.unbounded_best_expected_net_profit_wei")
+            mutated = True
+        if ub_size != exp_ub_size or ub_net != exp_ub_net:
+            raise FastpathCallError(
+                "reth_joint_block size_sweep unbounded_best_* fields inconsistent with "
+                "deterministic unbounded argmax over results"
+            )
+        exp_exceed = capacity_bounded and (not exp_ub_cap_elig)
+        if unbounded_would_exceed_capacity is not exp_exceed:
+            raise FastpathCallError(
+                "reth_joint_block size_sweep unbounded_would_exceed_capacity inconsistent "
+                f"with unbounded optimal capacity eligibility "
+                f"(got {unbounded_would_exceed_capacity}, expected {exp_exceed})"
+            )
+
     if not mutated and _type(raw) is _dict and isinstance(raw, dict):
         return raw
 
@@ -7545,6 +7711,13 @@ def _decode_reth_joint_block_size_sweep(raw: Mapping[str, Any]) -> dict[str, Any
         "best_route_id": b_rid,
         "best_expected_net_profit_wei": b_net,
         "best_policy_max_bribe_wei": b_bribe,
+        "capacity_bounded": capacity_bounded,
+        "max_collateral_eth_wei": max_collateral_eth_wei,
+        "max_burnable_reth_wei": max_burnable_reth_wei,
+        "sizes_filtered_by_capacity": sizes_filtered_by_capacity,
+        "unbounded_best_size_reth_wei": ub_size,
+        "unbounded_best_expected_net_profit_wei": ub_net,
+        "unbounded_would_exceed_capacity": unbounded_would_exceed_capacity,
         "results": raw_results if results_out is None else results_out,
         "execution_eligible": False,
         "release_permitted": False,
@@ -8984,6 +9157,16 @@ class FastpathBridge:
                 "unknown field `compact_wire` in reth_joint_block.wsteth_two_hop request"
             )
 
+        if "max_collateral_eth_wei" in request:
+            raw_cap = request["max_collateral_eth_wei"]
+            if raw_cap is not None and (
+                type(raw_cap) is not int or raw_cap < 0 or raw_cap > _U256_MAX
+            ):
+                raise FastpathCallError(
+                    "max_collateral_eth_wei must be a non-negative uint256 int or None, "
+                    f"got {raw_cap!r}"
+                )
+
         sanitized = _sanitize_reth_joint_block_value(request, "request")
         if type(sanitized) is not dict:
             raise TypeError("request must be a mapping")
@@ -9048,6 +9231,16 @@ class FastpathBridge:
                 "unknown field `compact_wire` in reth_joint_block.wsteth_two_hop request"
             )
 
+        if "max_collateral_eth_wei" in request:
+            raw_cap = request["max_collateral_eth_wei"]
+            if raw_cap is not None and (
+                type(raw_cap) is not int or raw_cap < 0 or raw_cap > _U256_MAX
+            ):
+                raise FastpathCallError(
+                    "max_collateral_eth_wei must be a non-negative uint256 int or None, "
+                    f"got {raw_cap!r}"
+                )
+
         sanitized = _sanitize_reth_joint_block_value(request, "request")
         if type(sanitized) is not dict:
             raise TypeError("request must be a mapping")
@@ -9111,6 +9304,16 @@ class FastpathBridge:
             raise FastpathCallError(
                 "unknown field `compact_wire` in reth_joint_block.wsteth_two_hop request"
             )
+
+        if "max_collateral_eth_wei" in request:
+            raw_cap = request["max_collateral_eth_wei"]
+            if raw_cap is not None and (
+                type(raw_cap) is not int or raw_cap < 0 or raw_cap > _U256_MAX
+            ):
+                raise FastpathCallError(
+                    "max_collateral_eth_wei must be a non-negative uint256 int or None, "
+                    f"got {raw_cap!r}"
+                )
 
         sanitized = _sanitize_reth_joint_block_value(request, "request")
         if type(sanitized) is not dict:

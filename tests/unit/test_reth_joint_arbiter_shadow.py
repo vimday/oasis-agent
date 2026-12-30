@@ -6,6 +6,7 @@ zero network calls, zero RPC spending, zero private keys, zero floats.
 
 import json
 import os
+import shutil
 from collections.abc import Callable, Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
@@ -6282,3 +6283,689 @@ def test_rust_size_sweep_single_size_and_zero_optimal_blocks_real_native_lib_e2e
         report["config"]["plan"]["plan_sha256"],
     )
     assert rep["rust_size_sweep_shadow"] == rss
+
+
+# ---------------------------------------------------------------------------
+# Wave 42: Capacity-Bounded Size Sweep + Boundary q_cap Injection + Replay
+# ---------------------------------------------------------------------------
+
+
+class _MockTrack1CapacitySizeSweepBridge:
+    """Deterministic mock implementing Track 1's exact Wave 42 wire contract."""
+
+    def __init__(
+        self,
+        *,
+        multicall_by_hash: Mapping[str, str],
+        headers_by_num: Mapping[int, Mapping[str, Any]],
+        probe_size_reth_wei: int = DEFAULT_PROBE_SIZE_RETH_WEI,
+        legacy_wave40_omit_capacity: bool = False,
+        tamper_fn: Callable[[int, dict[str, Any]], None] | None = None,
+    ) -> None:
+        self._multicall_by_hash = dict(multicall_by_hash)
+        self._headers_by_num = {k: dict(v) for k, v in headers_by_num.items()}
+        self._probe_size_reth_wei = probe_size_reth_wei
+        self._legacy_wave40_omit_capacity = legacy_wave40_omit_capacity
+        self._tamper_fn = tamper_fn
+        self.requests: list[dict[str, Any]] = []
+
+    def evaluate_reth_joint_block_size_sweep(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        call_idx = len(self.requests)
+        self.requests.append(dict(request))
+        block_number = int(request["block_number"])
+        block_hash = str(request["block_hash"])
+        header = self._headers_by_num[block_number]
+        withdrawals_wei = tuple(
+            (str(w["address"]).lower(), int(str(w["amount"]), 16) * GWEI)
+            for w in header.get("withdrawals", [])
+        )
+        subcalls = shadow.build_joint_block_subcalls(withdrawals_wei)
+        decoded = shadow.decode_aggregate3_raw(self._multicall_by_hash[block_hash], len(subcalls))
+        state = shadow.parse_joint_multicall_state(block_number, decoded, withdrawals_wei)
+        sweep_sizes = tuple(sorted(int(s) for s in request["sweep_sizes_reth_wei"]))
+        max_col = request.get("max_collateral_eth_wei")
+        if max_col is not None:
+            assert type(max_col) is int and max_col >= 0
+        py_ref = shadow.evaluate_python_size_sweep_reference(
+            block_number=block_number,
+            block_hash=block_hash,
+            target_epoch_id=str(request["collateral_epoch_id"]),
+            sweep_sizes_reth_wei=sweep_sizes,
+            probe_size_reth_wei=self._probe_size_reth_wei,
+            exchange_rate_wad=int(request["exchange_rate_wad"]),
+            base_fee_wei=int(request["base_fee_wei"]),
+            inventory_reth_wei=int(request["inventory_reth_wei"]),
+            inventory_refill_cost_bps=int(request["inventory_refill_cost_bps"]),
+            min_net_profit_wei=int(request["min_net_profit_wei"]),
+            max_bribe_share_bps=int(request["max_bribe_share_bps"]),
+            direct_pools=state["direct_pools"],
+            wsteth_ekubo=state["wsteth_ekubo_state"],
+            wsteth_v4=state["wsteth_v4_states"],
+            our_executor_gas=int(request["wsteth_two_hop"]["gas_used"]),
+            max_ticks_per_pool=int(request["wsteth_two_hop"]["max_ticks"]),
+            pool_lifecycle_adjustments=request.get("pool_lifecycle_adjustments"),
+            max_collateral_eth_wei=max_col,
+        )
+        results_wire: list[dict[str, Any]] = []
+        for row in py_ref["results"]:
+            wire_row = dict(row)
+            if self._legacy_wave40_omit_capacity:
+                wire_row.pop("capacity_eligible", None)
+            results_wire.append(wire_row)
+        resp: dict[str, Any] = {
+            "schema": shadow.RUST_SIZE_SWEEP_SCHEMA,
+            "chain_id": shadow.CHAIN_ID,
+            "block_number": block_number,
+            "base_fee_wei": int(request["base_fee_wei"]),
+            "sizes_evaluated": py_ref["sizes_evaluated"],
+            "eligible_sizes_count": py_ref["eligible_sizes_count"],
+            "has_optimal": py_ref["has_optimal"],
+            "best_size_reth_wei": py_ref["best_size_reth_wei"],
+            "best_decision_sha256": py_ref["best_decision_sha256"],
+            "best_route_family": py_ref["best_route_family"],
+            "best_route_id": py_ref["best_route_id"],
+            "best_expected_net_profit_wei": py_ref["best_expected_net_profit_wei"],
+            "best_policy_max_bribe_wei": py_ref["best_policy_max_bribe_wei"],
+            "results": results_wire,
+            **shadow.authority_flags(),
+        }
+        if not self._legacy_wave40_omit_capacity:
+            resp["capacity_bounded"] = py_ref["capacity_bounded"]
+            resp["max_collateral_eth_wei"] = py_ref["max_collateral_eth_wei"]
+            resp["max_burnable_reth_wei"] = py_ref["max_burnable_reth_wei"]
+            resp["sizes_filtered_by_capacity"] = py_ref["sizes_filtered_by_capacity"]
+            resp["unbounded_best_size_reth_wei"] = py_ref["unbounded_best_size_reth_wei"]
+            resp["unbounded_best_expected_net_profit_wei"] = py_ref[
+                "unbounded_best_expected_net_profit_wei"
+            ]
+            resp["unbounded_would_exceed_capacity"] = py_ref["unbounded_would_exceed_capacity"]
+        if self._tamper_fn is not None:
+            self._tamper_fn(call_idx, resp)
+        return resp
+
+
+def test_wave42_capacity_bounded_unbounded_compat_and_qcap_injection_edge_cases(
+    tmp_path: Path,
+) -> None:
+    # 1. Plan backward compatibility: unbounded omits size_sweep_capacity_mode & keeps Wave 41 sha.
+    stress = shadow.parse_stress_base_fees_gwei(shadow.DEFAULT_STRESS_BASE_FEES_GWEI)
+    plan_default = shadow.build_joint_arbiter_plan(
+        probe_size_reth_wei=DEFAULT_PROBE_SIZE_RETH_WEI,
+        inventory_reth_wei=0,
+        inventory_refill_cost_bps=5,
+        haircut_bps_candidates=(10,),
+        stress_base_fees=stress,
+        confirmations=0,
+        rust_size_sweep_mode="shadow",
+    )
+    plan_unbounded = shadow.build_joint_arbiter_plan(
+        probe_size_reth_wei=DEFAULT_PROBE_SIZE_RETH_WEI,
+        inventory_reth_wei=0,
+        inventory_refill_cost_bps=5,
+        haircut_bps_candidates=(10,),
+        stress_base_fees=stress,
+        confirmations=0,
+        rust_size_sweep_mode="shadow",
+        size_sweep_capacity_mode="unbounded",
+    )
+    assert plan_default == plan_unbounded
+    assert "size_sweep_capacity_mode" not in plan_default
+
+    plan_col = shadow.build_joint_arbiter_plan(
+        probe_size_reth_wei=DEFAULT_PROBE_SIZE_RETH_WEI,
+        inventory_reth_wei=0,
+        inventory_refill_cost_bps=5,
+        haircut_bps_candidates=(10,),
+        stress_base_fees=stress,
+        confirmations=0,
+        rust_size_sweep_mode="shadow",
+        size_sweep_capacity_mode="collateral",
+    )
+    assert plan_col["size_sweep_capacity_mode"] == "collateral"
+    assert plan_col["plan_sha256"] != plan_default["plan_sha256"]
+
+    with pytest.raises(ValueError, match="requires rust_size_sweep_mode='shadow'"):
+        shadow.build_joint_arbiter_plan(
+            probe_size_reth_wei=DEFAULT_PROBE_SIZE_RETH_WEI,
+            inventory_reth_wei=0,
+            inventory_refill_cost_bps=5,
+            haircut_bps_candidates=(10,),
+            stress_base_fees=stress,
+            confirmations=0,
+            rust_size_sweep_mode="off",
+            size_sweep_capacity_mode="collateral",
+        )
+
+    # 2. Pure-integer capacity & q_cap boundary injection edge cases (zero floats).
+    assert shadow.compute_max_burnable_reth_wei(1, _EXCHANGE_RATE_WAD) == 0
+    cap_1_5_eth = 1_500_000_000_000_000_000
+    expected_q_cap = (cap_1_5_eth * shadow.WAD) // _EXCHANGE_RATE_WAD
+    assert shadow.compute_max_burnable_reth_wei(cap_1_5_eth, _EXCHANGE_RATE_WAD) == expected_q_cap
+    assert (expected_q_cap * _EXCHANGE_RATE_WAD) // shadow.WAD <= cap_1_5_eth
+
+    # 1-wei dust -> q_cap=0 -> not injected.
+    sizes_dust, _, _, cap_wei_dust, cap_inj_dust = shadow.apply_capacity_cap_size_injection(
+        shadow.DEFAULT_SWEEP_SIZES_RETH_WEI,
+        probe_size_reth_wei=DEFAULT_PROBE_SIZE_RETH_WEI,
+        max_burnable_reth_wei=0,
+    )
+    assert sizes_dust == shadow.DEFAULT_SWEEP_SIZES_RETH_WEI
+    assert cap_wei_dust is None
+    assert cap_inj_dust is False
+
+    # Funded 1.5 ETH -> q_cap injected cleanly between 1 rETH and 2 rETH.
+    sizes_1_5, _, _, cap_wei_1_5, cap_inj_1_5 = shadow.apply_capacity_cap_size_injection(
+        shadow.DEFAULT_SWEEP_SIZES_RETH_WEI,
+        probe_size_reth_wei=DEFAULT_PROBE_SIZE_RETH_WEI,
+        max_burnable_reth_wei=expected_q_cap,
+    )
+    assert cap_inj_1_5 is True
+    assert cap_wei_1_5 == expected_q_cap
+    assert len(sizes_1_5) == len(shadow.DEFAULT_SWEEP_SIZES_RETH_WEI) + 1
+    assert expected_q_cap in sizes_1_5
+
+    # Huge 100 ETH -> q_cap clamps to max(base) == 5 rETH, already in grid -> not injected.
+    cap_100_eth = 100 * shadow.WAD
+    max_burn_100 = shadow.compute_max_burnable_reth_wei(cap_100_eth, _EXCHANGE_RATE_WAD)
+    sizes_100, _, _, cap_wei_100, cap_inj_100 = shadow.apply_capacity_cap_size_injection(
+        shadow.DEFAULT_SWEEP_SIZES_RETH_WEI,
+        probe_size_reth_wei=DEFAULT_PROBE_SIZE_RETH_WEI,
+        max_burnable_reth_wei=max_burn_100,
+    )
+    assert sizes_100 == shadow.DEFAULT_SWEEP_SIZES_RETH_WEI
+    assert cap_wei_100 is None
+    assert cap_inj_100 is False
+
+    # Full 32-size grid -> evicts largest size > q_cap so q_cap fits (<= 32) & keeps probe!
+    full_32 = tuple(sorted([DEFAULT_PROBE_SIZE_RETH_WEI, *(i * shadow.WAD for i in range(1, 32))]))
+    assert len(full_32) == 32
+    sizes_evict, _, _, cap_wei_evict, cap_inj_evict = shadow.apply_capacity_cap_size_injection(
+        full_32,
+        probe_size_reth_wei=DEFAULT_PROBE_SIZE_RETH_WEI,
+        max_burnable_reth_wei=expected_q_cap,
+    )
+    assert len(sizes_evict) == 32
+    assert cap_inj_evict is True
+    assert cap_wei_evict == expected_q_cap
+    assert expected_q_cap in sizes_evict
+    assert DEFAULT_PROBE_SIZE_RETH_WEI in sizes_evict
+    assert 31 * shadow.WAD not in sizes_evict
+
+    # 3. Unbounded mode works identically against BOTH legacy Wave 40 responses & Track 1 responses!
+    headers, multicalls, heads = _build_three_block_fixture()
+    for tag, omit_cap in (("legacy_wave40", True), ("wave42_track1", False)):
+        bridge = _MockTrack1CapacitySizeSweepBridge(
+            multicall_by_hash=multicalls,
+            headers_by_num=headers,
+            legacy_wave40_omit_capacity=omit_cap,
+        )
+        server = _DeterministicRpcServer(
+            head_sequence=heads[:2],
+            headers_by_num=headers,
+            multicall_by_hash=multicalls,
+        )
+        out_dir = tmp_path / f"unbounded_{tag}"
+        report = shadow.run_joint_arbiter_shadow(
+            out_dir,
+            max_blocks=2,
+            max_requests=30,
+            poll_interval_s=0,
+            min_interval_ms=0,
+            rust_size_sweep_mode="shadow",
+            size_sweep_capacity_mode="unbounded",
+            rust_size_sweep_bridge=bridge,
+            http_post=server,
+            clock=_make_step_clock(),
+        )
+        assert report["fault"] is None
+        assert "size_sweep_capacity_mode" not in report["config"]
+        assert "size_sweep_capacity_mode" not in report["config"]["plan"]
+        rss = report["summary"]["rust_size_sweep_shadow"]
+        assert rss["all_exact_matched"] is True
+        assert "capacity_mode" not in rss
+        assert "blocks_capacity_exhausted" not in rss
+        for req in bridge.requests:
+            assert "max_collateral_eth_wei" not in req
+        for blk in report["blocks"]:
+            assert "capacity_mode" not in blk["rust_size_sweep_shadow"]
+        rep = replay.replay_joint_arbiter(
+            out_dir / "shadow_report.json",
+            report["config"]["plan"]["plan_sha256"],
+        )
+        assert rep["rust_size_sweep_shadow"] == rss
+
+    # CLI refuses --size-sweep-capacity-mode collateral when --rust-size-sweep-mode off.
+    rc_bad = shadow.main(
+        [
+            "--out",
+            str(tmp_path / "bad_cli_cap_off"),
+            "--max-blocks",
+            "2",
+            "--size-sweep-capacity-mode",
+            "collateral",
+        ]
+    )
+    assert rc_bad == 2
+
+
+def test_wave42_capacity_bounded_collateral_dust_and_funded_e2e_and_replay(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    b0 = _BLOCK_BASE + 200
+    b1 = b0 + 1
+    b2 = b0 + 2
+    h0 = _make_header(b0, timestamp=_TS_BASE, base_fee_wei=50_000_000)
+    h1 = _make_header(b1, timestamp=_TS_BASE + 12, base_fee_wei=50_000_000)
+    h2 = _make_header(b2, timestamp=_TS_BASE + 24, base_fee_wei=50_000_000)
+    cap_dust = 1
+    cap_1_5_eth = 1_500_000_000_000_000_000
+    cap_100_eth = 100 * shadow.WAD
+    expected_q_cap = (cap_1_5_eth * shadow.WAD) // _EXCHANGE_RATE_WAD
+
+    headers = {b0: h0, b1: h1, b2: h2}
+    multicalls = {
+        h0["hash"]: _encode_joint_multicall_reply(b0, collateral_wei=cap_dust),
+        h1["hash"]: _encode_joint_multicall_reply(b1, collateral_wei=cap_1_5_eth),
+        h2["hash"]: _encode_joint_multicall_reply(b2, collateral_wei=cap_100_eth),
+    }
+    bridge = _MockTrack1CapacitySizeSweepBridge(
+        multicall_by_hash=multicalls,
+        headers_by_num=headers,
+    )
+    server = _DeterministicRpcServer(
+        head_sequence=[b0, b1, b2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    cap_dir = tmp_path / "cap_collateral_e2e"
+    rc = shadow.main(
+        [
+            "--out",
+            str(cap_dir),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "40",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "0",
+            "--rust-size-sweep-mode",
+            "shadow",
+            "--size-sweep-capacity-mode",
+            "collateral",
+        ],
+        http_post=server,
+        clock=_make_step_clock(),
+        rust_size_sweep_bridge=bridge,
+    )
+    assert rc == 0
+    stdout_doc = json.loads(capsys.readouterr().out.strip())
+    assert stdout_doc["rust_size_sweep_capacity_mode"] == "collateral"
+    assert stdout_doc["rust_size_sweep_blocks_capacity_exhausted"] == 1
+    assert stdout_doc["rust_size_sweep_blocks_unbounded_would_revert"] == 2
+    assert stdout_doc["rust_size_sweep_capacity_cap_sizes_injected"] == 1
+    assert stdout_doc["rust_size_sweep_total_sizes_filtered_by_capacity"] == 9
+
+    assert [req["max_collateral_eth_wei"] for req in bridge.requests] == [
+        cap_dust,
+        cap_1_5_eth,
+        cap_100_eth,
+    ]
+    assert expected_q_cap in bridge.requests[1]["sweep_sizes_reth_wei"]
+
+    report_doc = json.loads((cap_dir / "shadow_report.json").read_bytes())
+    _assert_no_floats(report_doc)
+    _assert_isolated(report_doc)
+    assert report_doc["config"]["size_sweep_capacity_mode"] == "collateral"
+    assert report_doc["config"]["plan"]["size_sweep_capacity_mode"] == "collateral"
+
+    # Block 0: 1-wei dust block -> 100% filtered (7/7), capacity_exhausted=True, reverts prevented!
+    sw0 = report_doc["blocks"][0]["rust_size_sweep_shadow"]
+    assert sw0["all_exact_matched"] is True
+    assert sw0["capacity_mode"] == "collateral"
+    assert sw0["effective_collateral_eth_wei"] == "1"
+    assert sw0["max_burnable_reth_wei"] == "0"
+    assert sw0["capacity_cap_size_injected"] is False
+    assert sw0["capacity_cap_size_reth_wei"] is None
+    assert sw0["sizes_filtered_by_capacity"] == 7
+    assert sw0["eligible_sizes_count"] == 0
+    assert sw0["has_optimal"] is False
+    assert sw0["best_size_reth_wei"] is None
+    assert sw0["capacity_exhausted"] is True
+    assert sw0["unbounded_would_exceed_capacity"] is True
+    assert sw0["unbounded_best_size_reth_wei"] == str(5 * shadow.WAD)
+    assert type(sw0["unbounded_best_expected_net_profit_wei"]) is int
+    assert sw0["unbounded_best_expected_net_profit_wei"] > 0
+
+    # Block 1: 1.5 ETH funded -> q_cap injected, 2 & 5 rETH filtered, non-reverting q* selected!
+    sw1 = report_doc["blocks"][1]["rust_size_sweep_shadow"]
+    assert sw1["all_exact_matched"] is True
+    assert sw1["effective_collateral_eth_wei"] == str(cap_1_5_eth)
+    assert sw1["max_burnable_reth_wei"] == str(expected_q_cap)
+    assert sw1["capacity_cap_size_injected"] is True
+    assert sw1["capacity_cap_size_reth_wei"] == str(expected_q_cap)
+    assert sw1["sizes_compared"] == 8
+    assert sw1["sizes_filtered_by_capacity"] == 2
+    assert sw1["has_optimal"] is True
+    assert sw1["capacity_exhausted"] is False
+    assert sw1["unbounded_would_exceed_capacity"] is True
+    best_q1 = int(sw1["best_size_reth_wei"])
+    assert best_q1 <= expected_q_cap
+    assert (best_q1 * _EXCHANGE_RATE_WAD) // shadow.WAD <= cap_1_5_eth
+
+    # Block 2: 100 ETH deep block -> 0 filtered, matches unbounded winner bit-for-bit!
+    sw2 = report_doc["blocks"][2]["rust_size_sweep_shadow"]
+    assert sw2["all_exact_matched"] is True
+    assert sw2["capacity_cap_size_injected"] is False
+    assert sw2["sizes_filtered_by_capacity"] == 0
+    assert sw2["has_optimal"] is True
+    assert sw2["capacity_exhausted"] is False
+    assert sw2["unbounded_would_exceed_capacity"] is False
+    assert sw2["best_size_reth_wei"] == sw2["unbounded_best_size_reth_wei"]
+
+    rss = report_doc["summary"]["rust_size_sweep_shadow"]
+    assert rss["capacity_mode"] == "collateral"
+    assert rss["blocks_compared"] == 3
+    assert rss["blocks_all_exact"] == 3
+    assert rss["total_sizes_compared"] == 22
+    assert rss["total_mismatches"] == 0
+    assert rss["all_exact_matched"] is True
+    assert rss["blocks_capacity_exhausted"] == 1
+    assert rss["blocks_unbounded_would_revert"] == 2
+    assert rss["capacity_cap_sizes_injected"] == 1
+    assert rss["total_sizes_filtered_by_capacity"] == 9
+    assert rss["optimal_route_win_counts"]["none"] == 1
+
+    # Offline zero-RPC replay verifies Wave 42 bounded capture cleanly!
+    rep_out = tmp_path / "cap_collateral_replay.json"
+    rc_rep = replay.main(
+        [
+            "--shadow",
+            str(cap_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            report_doc["config"]["plan"]["plan_sha256"],
+            "--out",
+            str(rep_out),
+        ]
+    )
+    assert rc_rep == 0
+    rep_stdout = json.loads(capsys.readouterr().out.strip())
+    assert rep_stdout["rust_size_sweep_capacity_mode"] == "collateral"
+    assert rep_stdout["rust_size_sweep_blocks_capacity_exhausted"] == 1
+    assert rep_stdout["rust_size_sweep_blocks_unbounded_would_revert"] == 2
+    rep_doc = json.loads(rep_out.read_bytes())
+    assert rep_doc["rust_size_sweep_shadow"] == rss
+
+    # Fail-closed replay tamper rejections on Wave 42 capacity summary & per-block fields!
+    for tamper_name, mutator in (
+        (
+            "tamper_exhausted_exceeds_blocks",
+            lambda d: d["summary"]["rust_size_sweep_shadow"].update(
+                {"blocks_capacity_exhausted": 4}
+            ),
+        ),
+        (
+            "tamper_reverts_exceeds_blocks",
+            lambda d: d["summary"]["rust_size_sweep_shadow"].update(
+                {"blocks_unbounded_would_revert": 4}
+            ),
+        ),
+        (
+            "tamper_filtered_exceeds_sizes",
+            lambda d: d["summary"]["rust_size_sweep_shadow"].update(
+                {"total_sizes_filtered_by_capacity": 99}
+            ),
+        ),
+        (
+            "tamper_bad_capacity_mode",
+            lambda d: d["summary"]["rust_size_sweep_shadow"].update({"capacity_mode": "unbounded"}),
+        ),
+        (
+            "tamper_block_capacity_exhausted",
+            lambda d: d["blocks"][0]["rust_size_sweep_shadow"].update(
+                {"capacity_exhausted": False}
+            ),
+        ),
+        (
+            "tamper_block_missing_cap_key",
+            lambda d: d["blocks"][0]["rust_size_sweep_shadow"].pop("sizes_filtered_by_capacity"),
+        ),
+    ):
+        t_dir = tmp_path / f"tamper_{tamper_name}"
+        shutil.copytree(cap_dir, t_dir)
+        t_doc = json.loads((t_dir / "shadow_report.json").read_bytes())
+        mutator(t_doc)
+        t_doc.pop("report_sha256", None)
+        (t_dir / "shadow_report.json").write_bytes(canonical_json(shadow.seal_report(t_doc)))
+        with pytest.raises(ValueError):
+            replay.replay_joint_arbiter(
+                t_dir / "shadow_report.json",
+                report_doc["config"]["plan"]["plan_sha256"],
+            )
+
+    # Parity mismatch on Track 1 capacity_eligible or sizes_filtered_by_capacity exits 3!
+    def _corrupt_capacity(call_idx: int, resp: dict[str, Any]) -> None:
+        if call_idx == 0:
+            resp["results"][0]["capacity_eligible"] = True
+            resp["sizes_filtered_by_capacity"] = 6
+
+    div_bridge = _MockTrack1CapacitySizeSweepBridge(
+        multicall_by_hash=multicalls,
+        headers_by_num=headers,
+        tamper_fn=_corrupt_capacity,
+    )
+    div_rep_out = tmp_path / "cap_div_replay.json"
+    rc_div = replay.main(
+        [
+            "--shadow",
+            str(cap_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            report_doc["config"]["plan"]["plan_sha256"],
+            "--rust-size-sweep-mode",
+            "shadow",
+            "--size-sweep-capacity-mode",
+            "collateral",
+            "--out",
+            str(div_rep_out),
+        ],
+        rust_size_sweep_bridge=div_bridge,
+    )
+    assert rc_div == 3
+    _ = capsys.readouterr()
+    div_doc = json.loads(div_rep_out.read_bytes())
+    assert div_doc["rust_size_sweep_shadow"]["all_exact_matched"] is False
+    assert div_doc["rust_size_sweep_shadow"]["blocks_mismatched"] == 1
+    assert div_doc["rust_size_sweep_shadow"]["total_mismatches"] == 2
+
+
+def test_wave42_collateral_plus_eip4895_and_offline_replay_upgrade_of_wave41_capture(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    b0 = _BLOCK_BASE + 300
+    b1 = b0 + 1
+    # Both blocks have 1-wei on-chain collateral dust; Block 1 has 2 ETH minipool withdrawal
+    # -> 1.425 ETH causal EIP-4895 user share inflow!
+    w_minipool_gwei = 2_000_000_000
+    minipool_user_share_wei = (w_minipool_gwei * GWEI * 57) // 80  # 1.425 ETH
+    h0 = _make_header(b0, timestamp=_TS_BASE, base_fee_wei=50_000_000)
+    h1 = _make_header(
+        b1,
+        timestamp=_TS_BASE + 12,
+        base_fee_wei=50_000_000,
+        withdrawals=[
+            {
+                "index": "0x1",
+                "validatorIndex": "0x10",
+                "address": _MINIPOOL_A,
+                "amount": hex(w_minipool_gwei),
+            }
+        ],
+    )
+    headers = {b0: h0, b1: h1}
+    multicalls = {
+        h0["hash"]: _encode_joint_multicall_reply(b0, collateral_wei=1),
+        h1["hash"]: _encode_joint_multicall_reply(
+            b1,
+            collateral_wei=1,
+            withdrawals_wei=((_MINIPOOL_A, w_minipool_gwei * GWEI),),
+            minipool_shares={_MINIPOOL_A: (True, minipool_user_share_wei)},
+        ),
+    }
+
+    # 1. Capture as Wave 41 unbounded shadow (NO --size-sweep-capacity-mode).
+    w41_dir = tmp_path / "wave41_unbounded_capture"
+    w41_bridge = _MockTrack1CapacitySizeSweepBridge(
+        multicall_by_hash=multicalls,
+        headers_by_num=headers,
+        legacy_wave40_omit_capacity=True,
+    )
+    w41_server = _DeterministicRpcServer(
+        head_sequence=[b0, b1],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    w41_report = shadow.run_joint_arbiter_shadow(
+        w41_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        rust_size_sweep_mode="shadow",
+        rust_size_sweep_bridge=w41_bridge,
+        http_post=w41_server,
+        clock=_make_step_clock(),
+    )
+    assert w41_report["fault"] is None
+    assert "size_sweep_capacity_mode" not in w41_report["config"]
+    assert "capacity_mode" not in w41_report["summary"]["rust_size_sweep_shadow"]
+    plan_sha = w41_report["config"]["plan"]["plan_sha256"]
+
+    # 2. Offline replay upgrading Wave 41 capture at 0 RPC to --size-sweep-capacity-mode collateral!
+    col_upgrade_out = tmp_path / "upgrade_collateral.json"
+    col_bridge = _MockTrack1CapacitySizeSweepBridge(
+        multicall_by_hash=multicalls,
+        headers_by_num=headers,
+    )
+    rc_col = replay.main(
+        [
+            "--shadow",
+            str(w41_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            plan_sha,
+            "--rust-size-sweep-mode",
+            "shadow",
+            "--size-sweep-capacity-mode",
+            "collateral",
+            "--out",
+            str(col_upgrade_out),
+        ],
+        rust_size_sweep_bridge=col_bridge,
+    )
+    assert rc_col == 0
+    _ = capsys.readouterr()
+    col_doc = json.loads(col_upgrade_out.read_bytes())
+    col_ss = col_doc["rust_size_sweep_shadow"]
+    assert col_doc["requests_used"] == 0
+    assert col_ss["all_exact_matched"] is True
+    assert col_ss["capacity_mode"] == "collateral"
+    assert col_ss["blocks_compared"] == 2
+    assert col_ss["blocks_capacity_exhausted"] == 2
+    assert col_ss["blocks_unbounded_would_revert"] == 2
+    assert col_ss["total_sizes_filtered_by_capacity"] == col_ss["total_sizes_compared"]
+    assert col_ss["optimal_route_win_counts"]["none"] == 2
+
+    # 3. Offline replay upgrading Wave 41 capture to collateral_plus_eip4895:
+    #    Block 0 stays dust (exhausted); Block 1 gains 1.425 ETH minipool inflow & unlocks burn!
+    eip_upgrade_out = tmp_path / "upgrade_collateral_plus_eip4895.json"
+    eip_bridge = _MockTrack1CapacitySizeSweepBridge(
+        multicall_by_hash=multicalls,
+        headers_by_num=headers,
+    )
+    rc_eip = replay.main(
+        [
+            "--shadow",
+            str(w41_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            plan_sha,
+            "--rust-size-sweep-mode",
+            "shadow",
+            "--size-sweep-capacity-mode",
+            "collateral_plus_eip4895",
+            "--out",
+            str(eip_upgrade_out),
+        ],
+        rust_size_sweep_bridge=eip_bridge,
+    )
+    assert rc_eip == 0
+    _ = capsys.readouterr()
+    assert [req["max_collateral_eth_wei"] for req in eip_bridge.requests] == [
+        1,
+        1 + minipool_user_share_wei,
+    ]
+    eip_doc = json.loads(eip_upgrade_out.read_bytes())
+    eip_ss = eip_doc["rust_size_sweep_shadow"]
+    assert eip_ss["all_exact_matched"] is True
+    assert eip_ss["capacity_mode"] == "collateral_plus_eip4895"
+    assert eip_ss["blocks_compared"] == 2
+    assert eip_ss["blocks_capacity_exhausted"] == 1
+    assert eip_ss["blocks_unbounded_would_revert"] == 2
+    assert eip_ss["optimal_route_win_counts"]["none"] == 1
+    assert eip_ss["total_sizes_filtered_by_capacity"] < eip_ss["total_sizes_compared"]
+
+    # 4. Direct live shadow in collateral_plus_eip4895 mode + offline replay verification!
+    eip_live_dir = tmp_path / "live_collateral_plus_eip4895"
+    eip_live_bridge = _MockTrack1CapacitySizeSweepBridge(
+        multicall_by_hash=multicalls,
+        headers_by_num=headers,
+    )
+    eip_live_server = _DeterministicRpcServer(
+        head_sequence=[b0, b1],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    eip_live_report = shadow.run_joint_arbiter_shadow(
+        eip_live_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        rust_size_sweep_mode="shadow",
+        size_sweep_capacity_mode="collateral_plus_eip4895",
+        rust_size_sweep_bridge=eip_live_bridge,
+        http_post=eip_live_server,
+        clock=_make_step_clock(),
+    )
+    assert eip_live_report["fault"] is None
+    assert eip_live_report["config"]["size_sweep_capacity_mode"] == "collateral_plus_eip4895"
+    assert eip_live_report["blocks"][0]["rust_size_sweep_shadow"]["capacity_exhausted"] is True
+    sw_b1 = eip_live_report["blocks"][1]["rust_size_sweep_shadow"]
+    assert sw_b1["effective_collateral_eth_wei"] == str(1 + minipool_user_share_wei)
+    assert sw_b1["capacity_exhausted"] is False
+    assert sw_b1["has_optimal"] is True
+
+    eip_live_rep = replay.replay_joint_arbiter(
+        eip_live_dir / "shadow_report.json",
+        eip_live_report["config"]["plan"]["plan_sha256"],
+    )
+    assert (
+        eip_live_rep["rust_size_sweep_shadow"]
+        == eip_live_report["summary"]["rust_size_sweep_shadow"]
+    )
+
+    # Replay refuses --size-sweep-capacity-mode override when --rust-size-sweep-mode is off.
+    rc_bad_rep = replay.main(
+        [
+            "--shadow",
+            str(w41_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            plan_sha,
+            "--size-sweep-capacity-mode",
+            "collateral",
+            "--out",
+            str(tmp_path / "bad_rep_override.json"),
+        ]
+    )
+    assert rc_bad_rep == 2

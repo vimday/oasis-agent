@@ -341,6 +341,58 @@ _RUST_SIZE_SWEEP_SHADOW_KEYS: Final[frozenset[str]] = frozenset(
         "promotion_evaluated",
     }
 )
+_RUST_SIZE_SWEEP_CAPACITY_EXTRA_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "capacity_mode",
+        "effective_collateral_eth_wei",
+        "max_burnable_reth_wei",
+        "capacity_cap_size_injected",
+        "capacity_cap_size_reth_wei",
+        "sizes_filtered_by_capacity",
+        "capacity_exhausted",
+        "unbounded_would_exceed_capacity",
+        "unbounded_best_size_reth_wei",
+        "unbounded_best_expected_net_profit_wei",
+    }
+)
+_RUST_SIZE_SWEEP_SHADOW_BOUNDED_KEYS: Final[frozenset[str]] = (
+    _RUST_SIZE_SWEEP_SHADOW_KEYS | _RUST_SIZE_SWEEP_CAPACITY_EXTRA_KEYS
+)
+_RUST_SIZE_SWEEP_SUMMARY_LEGACY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "mode",
+        "blocks_compared",
+        "blocks_all_exact",
+        "blocks_mismatched",
+        "total_sizes_compared",
+        "total_mismatches",
+        "all_exact_matched",
+        "optimal_route_win_counts",
+        "optimal_size_beats_fixed_probe_blocks",
+        "eip4895_predicted_sizes_injected",
+        "median_rust_us",
+        "median_python_us",
+        "total_rust_us",
+        "total_python_us",
+        "speedup_ratio",
+        "counts_toward_direct_5bps_gate",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+    }
+)
+_RUST_SIZE_SWEEP_SUMMARY_CAPACITY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "capacity_mode",
+        "blocks_capacity_exhausted",
+        "blocks_unbounded_would_revert",
+        "capacity_cap_sizes_injected",
+        "total_sizes_filtered_by_capacity",
+    }
+)
+_RUST_SIZE_SWEEP_SUMMARY_BOUNDED_KEYS: Final[frozenset[str]] = (
+    _RUST_SIZE_SWEEP_SUMMARY_LEGACY_KEYS | _RUST_SIZE_SWEEP_SUMMARY_CAPACITY_KEYS
+)
 _RUST_SIZE_SWEEP_MISMATCH_KEYS: Final[frozenset[str]] = frozenset(
     {
         "stage",
@@ -355,6 +407,7 @@ _RUST_SIZE_SWEEP_ENTRY_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "decision_sha256",
         "has_winner",
+        "capacity_eligible",
         "winner_route_family",
         "winner_route_id",
         "winner_venue",
@@ -387,6 +440,13 @@ _RUST_SIZE_SWEEP_OPTIMAL_FIELDS: Final[frozenset[str]] = frozenset(
         "best_route_id",
         "best_expected_net_profit_wei",
         "best_policy_max_bribe_wei",
+        "capacity_bounded",
+        "max_collateral_eth_wei",
+        "max_burnable_reth_wei",
+        "sizes_filtered_by_capacity",
+        "unbounded_best_size_reth_wei",
+        "unbounded_best_expected_net_profit_wei",
+        "unbounded_would_exceed_capacity",
     }
 )
 _RUST_SIZE_SWEEP_OPTIMAL_WEI_FIELDS: Final[frozenset[str]] = frozenset(
@@ -394,6 +454,10 @@ _RUST_SIZE_SWEEP_OPTIMAL_WEI_FIELDS: Final[frozenset[str]] = frozenset(
         "best_size_reth_wei",
         "best_expected_net_profit_wei",
         "best_policy_max_bribe_wei",
+        "max_collateral_eth_wei",
+        "max_burnable_reth_wei",
+        "unbounded_best_size_reth_wei",
+        "unbounded_best_expected_net_profit_wei",
     }
 )
 
@@ -1931,11 +1995,22 @@ def _validate_rust_size_sweep_shadow(
     expected_probe_size_reth_wei: int,
     expected_lifecycle_calibrated: bool,
     py_ref: Mapping[str, Any],
+    expected_capacity_mode: str = shadow.DEFAULT_SIZE_SWEEP_CAPACITY_MODE,
+    expected_effective_collateral_eth_wei: int | None = None,
+    expected_max_burnable_reth_wei: int | None = None,
+    expected_capacity_cap_size_injected: bool = False,
+    expected_capacity_cap_size_reth_wei: int | None = None,
 ) -> dict[str, Any]:
     prefix = f"block {block_number} rust_size_sweep_shadow"
+    checked_capacity_mode = shadow.validate_size_sweep_capacity_mode(expected_capacity_mode)
+    expected_keys = (
+        _RUST_SIZE_SWEEP_SHADOW_KEYS
+        if checked_capacity_mode == shadow.DEFAULT_SIZE_SWEEP_CAPACITY_MODE
+        else _RUST_SIZE_SWEEP_SHADOW_BOUNDED_KEYS
+    )
     if not isinstance(raw, dict):
         raise ValueError(f"{prefix} must be a JSON object")
-    if frozenset(raw.keys()) != _RUST_SIZE_SWEEP_SHADOW_KEYS:
+    if frozenset(raw.keys()) != expected_keys:
         raise ValueError(f"{prefix} carries missing or unexpected keys")
     shadow.reject_floats(raw, prefix)
     _require_authority_false(raw, prefix)
@@ -2010,6 +2085,37 @@ def _validate_rust_size_sweep_shadow(
         "optimal_beats_fixed_probe": py_ref["optimal_beats_fixed_probe"],
         "optimal_net_gain_over_fixed_wei": py_ref["optimal_net_gain_over_fixed_wei"],
     }
+    expected_capacity_exhausted = False
+    if checked_capacity_mode != shadow.DEFAULT_SIZE_SWEEP_CAPACITY_MODE:
+        if expected_effective_collateral_eth_wei is None or expected_max_burnable_reth_wei is None:
+            raise ValueError(f"{prefix} bounded validation requires effective collateral")
+        expected_capacity_exhausted = (not py_ref["has_optimal"]) and bool(
+            py_ref["unbounded_would_exceed_capacity"]
+        )
+        expected_canonical_fields.update(
+            {
+                "capacity_mode": checked_capacity_mode,
+                "effective_collateral_eth_wei": str(expected_effective_collateral_eth_wei),
+                "max_burnable_reth_wei": str(expected_max_burnable_reth_wei),
+                "capacity_cap_size_injected": expected_capacity_cap_size_injected,
+                "capacity_cap_size_reth_wei": (
+                    None
+                    if expected_capacity_cap_size_reth_wei is None
+                    else str(expected_capacity_cap_size_reth_wei)
+                ),
+                "sizes_filtered_by_capacity": int(py_ref["sizes_filtered_by_capacity"]),
+                "capacity_exhausted": expected_capacity_exhausted,
+                "unbounded_would_exceed_capacity": bool(py_ref["unbounded_would_exceed_capacity"]),
+                "unbounded_best_size_reth_wei": (
+                    None
+                    if py_ref["unbounded_best_size_reth_wei"] is None
+                    else str(py_ref["unbounded_best_size_reth_wei"])
+                ),
+                "unbounded_best_expected_net_profit_wei": py_ref[
+                    "unbounded_best_expected_net_profit_wei"
+                ],
+            }
+        )
     for field_name, expected_val in expected_canonical_fields.items():
         actual_val = raw.get(field_name)
         if type(actual_val) is not type(expected_val) or actual_val != expected_val:
@@ -2172,7 +2278,7 @@ def _validate_rust_size_sweep_shadow(
             f"optimal_matched={optimal_matched}, mismatches_count={mismatches_count}"
         )
 
-    return {
+    verified_entry: dict[str, Any] = {
         "all_exact_matched": all_exact_matched,
         "sizes_compared": sizes_compared,
         "mismatches_count": mismatches_count,
@@ -2182,6 +2288,100 @@ def _validate_rust_size_sweep_shadow(
         "python_us": python_us,
         "rust_us": rust_us,
     }
+    if checked_capacity_mode != shadow.DEFAULT_SIZE_SWEEP_CAPACITY_MODE:
+        verified_entry["capacity_mode"] = checked_capacity_mode
+        verified_entry["capacity_exhausted"] = expected_capacity_exhausted
+        verified_entry["unbounded_would_exceed_capacity"] = bool(
+            py_ref["unbounded_would_exceed_capacity"]
+        )
+        verified_entry["capacity_cap_size_injected"] = expected_capacity_cap_size_injected
+        verified_entry["sizes_filtered_by_capacity"] = int(py_ref["sizes_filtered_by_capacity"])
+    return verified_entry
+
+
+def _validate_rust_size_sweep_summary(
+    raw: object,
+    *,
+    expected_capacity_mode: str,
+    blocks_evaluated: int,
+    label: str = "summary.rust_size_sweep_shadow",
+) -> None:
+    """Fail-closed validation of Wave 41 legacy OR Wave 42 capacity-bounded sweep summary."""
+    checked_mode = shadow.validate_size_sweep_capacity_mode(expected_capacity_mode)
+    expected_keys = (
+        _RUST_SIZE_SWEEP_SUMMARY_LEGACY_KEYS
+        if checked_mode == shadow.DEFAULT_SIZE_SWEEP_CAPACITY_MODE
+        else _RUST_SIZE_SWEEP_SUMMARY_BOUNDED_KEYS
+    )
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    if frozenset(raw.keys()) != expected_keys:
+        raise ValueError(f"{label} carries missing or unexpected keys")
+    shadow.reject_floats(raw, label)
+    _require_authority_false(raw, label)
+    if raw.get("mode") != "shadow":
+        raise ValueError(f"{label}.mode must be 'shadow'")
+
+    blocks_compared = _strict_int(
+        raw.get("blocks_compared"), f"{label}.blocks_compared", low=0, high=blocks_evaluated
+    )
+    blocks_all_exact = _strict_int(
+        raw.get("blocks_all_exact"), f"{label}.blocks_all_exact", low=0, high=blocks_compared
+    )
+    blocks_mismatched = _strict_int(
+        raw.get("blocks_mismatched"), f"{label}.blocks_mismatched", low=0, high=blocks_compared
+    )
+    if blocks_mismatched != blocks_compared - blocks_all_exact:
+        raise ValueError(f"{label}.blocks_mismatched disagrees with blocks_compared")
+    total_sizes_compared = _strict_int(
+        raw.get("total_sizes_compared"), f"{label}.total_sizes_compared", low=0
+    )
+    total_mismatches = _strict_int(raw.get("total_mismatches"), f"{label}.total_mismatches", low=0)
+    if (blocks_mismatched > 0) != (total_mismatches > 0) or total_mismatches < blocks_mismatched:
+        raise ValueError(f"{label}.total_mismatches conflicts with blocks_mismatched")
+
+    if checked_mode != shadow.DEFAULT_SIZE_SWEEP_CAPACITY_MODE:
+        cap_mode = raw.get("capacity_mode")
+        if (
+            type(cap_mode) is not str
+            or cap_mode not in shadow.BOUNDED_SIZE_SWEEP_CAPACITY_MODES
+            or cap_mode != checked_mode
+        ):
+            raise ValueError(f"{label}.capacity_mode must be {checked_mode!r}, got {cap_mode!r}")
+        blocks_cap_exhausted = _strict_int(
+            raw.get("blocks_capacity_exhausted"),
+            f"{label}.blocks_capacity_exhausted",
+            low=0,
+            high=blocks_compared,
+        )
+        blocks_unbounded_revert = _strict_int(
+            raw.get("blocks_unbounded_would_revert"),
+            f"{label}.blocks_unbounded_would_revert",
+            low=0,
+            high=blocks_compared,
+        )
+        if blocks_cap_exhausted > blocks_unbounded_revert:
+            raise ValueError(
+                f"{label}.blocks_capacity_exhausted ({blocks_cap_exhausted}) exceeds "
+                f"blocks_unbounded_would_revert ({blocks_unbounded_revert})"
+            )
+        _strict_int(
+            raw.get("capacity_cap_sizes_injected"),
+            f"{label}.capacity_cap_sizes_injected",
+            low=0,
+            high=blocks_compared,
+        )
+        total_filtered = _strict_int(
+            raw.get("total_sizes_filtered_by_capacity"),
+            f"{label}.total_sizes_filtered_by_capacity",
+            low=0,
+            high=total_sizes_compared,
+        )
+        if total_filtered < blocks_unbounded_revert:
+            raise ValueError(
+                f"{label}.total_sizes_filtered_by_capacity ({total_filtered}) is below "
+                f"blocks_unbounded_would_revert ({blocks_unbounded_revert})"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -2474,10 +2674,15 @@ def _verify_plan(
         rust_joint_verdict_mode = "shadow"
 
     has_rust_size_sweep_cfg = any(
-        k in config for k in ("rust_size_sweep_mode", "sweep_sizes_reth_wei")
-    ) or any(k in raw_plan for k in ("rust_size_sweep_mode", "sweep_sizes_reth_wei"))
+        k in config
+        for k in ("rust_size_sweep_mode", "sweep_sizes_reth_wei", "size_sweep_capacity_mode")
+    ) or any(
+        k in raw_plan
+        for k in ("rust_size_sweep_mode", "sweep_sizes_reth_wei", "size_sweep_capacity_mode")
+    )
     rust_size_sweep_mode = "off"
     capture_sweep_sizes_wei: tuple[int, ...] | None = None
+    capture_size_sweep_capacity_mode = shadow.DEFAULT_SIZE_SWEEP_CAPACITY_MODE
     if has_rust_size_sweep_cfg:
         if config.get("rust_size_sweep_mode") != "shadow":
             raise ValueError("invalid config.rust_size_sweep_mode")
@@ -2495,6 +2700,14 @@ def _verify_plan(
         capture_sweep_sizes_wei = shadow.validate_sweep_sizes_reth_wei(parsed_sweep_ints)
         if [str(s) for s in capture_sweep_sizes_wei] != raw_sweep_list:
             raise ValueError("config.sweep_sizes_reth_wei must be strictly ascending canonical")
+        if "size_sweep_capacity_mode" in config or "size_sweep_capacity_mode" in raw_plan:
+            raw_cap_mode = config.get("size_sweep_capacity_mode")
+            if (
+                type(raw_cap_mode) is not str
+                or raw_cap_mode not in shadow.BOUNDED_SIZE_SWEEP_CAPACITY_MODES
+            ):
+                raise ValueError("invalid config.size_sweep_capacity_mode")
+            capture_size_sweep_capacity_mode = raw_cap_mode
         rust_size_sweep_mode = "shadow"
 
     rebuilt_plan = shadow.build_joint_arbiter_plan(
@@ -2514,6 +2727,7 @@ def _verify_plan(
         rust_joint_verdict_mode=rust_joint_verdict_mode,
         rust_size_sweep_mode=rust_size_sweep_mode,
         sweep_sizes_reth_wei=capture_sweep_sizes_wei,
+        size_sweep_capacity_mode=capture_size_sweep_capacity_mode,
         lifecycle_model_sha256=lifecycle_model_sha256,
         fast_inclusion_lag_blocks=fast_lag_blocks,
         slow_inclusion_lag_blocks=slow_lag_blocks,
@@ -2548,6 +2762,7 @@ def _verify_plan(
         "rust_joint_verdict_mode": rust_joint_verdict_mode,
         "rust_size_sweep_mode": rust_size_sweep_mode,
         "sweep_sizes_reth_wei": capture_sweep_sizes_wei,
+        "size_sweep_capacity_mode": capture_size_sweep_capacity_mode,
         "lifecycle_model": lifecycle_model,
         "lifecycle_model_sha256": lifecycle_model_sha256,
         "fast_inclusion_lag_blocks": fast_lag_blocks,
@@ -2570,6 +2785,7 @@ def replay_joint_arbiter(
     rust_joint_verdict_bridge: shadow.RethJointBlockVerdictBridge | None = None,
     rust_size_sweep_mode: str = "off",
     sweep_sizes_reth: str | Sequence[int] | None = None,
+    size_sweep_capacity_mode: str | None = None,
     rust_size_sweep_bridge: shadow.RethJointBlockSizeSweepBridge | None = None,
     rust_bridge: shadow.AnyRustShadowBridge | None = None,
 ) -> dict[str, Any]:
@@ -2586,6 +2802,13 @@ def replay_joint_arbiter(
         or rust_size_sweep_mode not in shadow.RUST_SIZE_SWEEP_MODES
     ):
         raise ValueError("rust_size_sweep_mode must be 'off' or 'shadow'")
+    override_capacity_mode: str | None = None
+    if size_sweep_capacity_mode is not None:
+        override_capacity_mode = shadow.validate_size_sweep_capacity_mode(size_sweep_capacity_mode)
+        if rust_size_sweep_mode != "shadow":
+            raise ValueError(
+                "size_sweep_capacity_mode override requires rust_size_sweep_mode='shadow'"
+            )
 
     override_sweep_sizes_wei: tuple[int, ...] | None = None
     if sweep_sizes_reth is not None:
@@ -2704,6 +2927,12 @@ def replay_joint_arbiter(
     capture_rust_joint_verdict_mode: str = verified_cfg["rust_joint_verdict_mode"]
     capture_rust_size_sweep_mode: str = verified_cfg["rust_size_sweep_mode"]
     capture_sweep_sizes_wei: tuple[int, ...] | None = verified_cfg["sweep_sizes_reth_wei"]
+    capture_size_sweep_capacity_mode: str = verified_cfg["size_sweep_capacity_mode"]
+    replay_size_sweep_capacity_mode: str = (
+        override_capacity_mode
+        if override_capacity_mode is not None
+        else capture_size_sweep_capacity_mode
+    )
     replay_sweep_sizes_wei: tuple[int, ...] = (
         override_sweep_sizes_wei
         if override_sweep_sizes_wei is not None
@@ -3268,6 +3497,34 @@ def replay_joint_arbiter(
                     minipool_prediction=rebuilt_minipool_prediction,
                 )
             )
+            capture_effective_collateral_eth_wei: int | None = None
+            capture_max_burnable_reth_wei: int | None = None
+            capture_cap_size_reth_wei: int | None = None
+            capture_cap_size_injected = False
+            if capture_size_sweep_capacity_mode != shadow.DEFAULT_SIZE_SWEEP_CAPACITY_MODE:
+                capture_effective_collateral_eth_wei = shadow.resolve_effective_collateral_eth_wei(
+                    capture_size_sweep_capacity_mode,
+                    reth_total_collateral_wei=collateral_wei,
+                    minipool_prediction=rebuilt_minipool_prediction,
+                )
+                if capture_effective_collateral_eth_wei is None:
+                    raise ValueError("bounded capture effective_collateral_eth_wei is None")
+                capture_max_burnable_reth_wei = shadow.compute_max_burnable_reth_wei(
+                    capture_effective_collateral_eth_wei, exchange_rate_wad
+                )
+                (
+                    expected_sweep_sizes,
+                    expected_eip4895_wei,
+                    expected_eip4895_injected,
+                    capture_cap_size_reth_wei,
+                    capture_cap_size_injected,
+                ) = shadow.apply_capacity_cap_size_injection(
+                    expected_sweep_sizes,
+                    probe_size_reth_wei=probe_size_reth_wei,
+                    max_burnable_reth_wei=capture_max_burnable_reth_wei,
+                    eip4895_injected_wei=expected_eip4895_wei,
+                    eip4895_injected=expected_eip4895_injected,
+                )
             rebuilt_py_sweep_ref = shadow.evaluate_python_size_sweep_reference(
                 block_number=block_number,
                 block_hash=block_hash,
@@ -3286,6 +3543,7 @@ def replay_joint_arbiter(
                 our_executor_gas=DEFAULT_WSTETH_TWO_HOP_GAS,
                 max_ticks_per_pool=max_ticks_per_pool,
                 pool_lifecycle_adjustments=sweep_lifecycle_adjustments,
+                max_collateral_eth_wei=capture_effective_collateral_eth_wei,
             )
             verified_rust_size_sweep_parities.append(
                 _validate_rust_size_sweep_shadow(
@@ -3297,6 +3555,11 @@ def replay_joint_arbiter(
                     expected_probe_size_reth_wei=probe_size_reth_wei,
                     expected_lifecycle_calibrated=lifecycle_model is not None,
                     py_ref=rebuilt_py_sweep_ref,
+                    expected_capacity_mode=capture_size_sweep_capacity_mode,
+                    expected_effective_collateral_eth_wei=capture_effective_collateral_eth_wei,
+                    expected_max_burnable_reth_wei=capture_max_burnable_reth_wei,
+                    expected_capacity_cap_size_injected=capture_cap_size_injected,
+                    expected_capacity_cap_size_reth_wei=capture_cap_size_reth_wei,
                 )
             )
             expected_block_body["rust_size_sweep_shadow"] = block_record["rust_size_sweep_shadow"]
@@ -3329,6 +3592,8 @@ def replay_joint_arbiter(
                     competitor_gas=DEFAULT_COMPETITOR_WSTETH_MEDIAN_GAS,
                     max_ticks_per_pool=max_ticks_per_pool,
                     pool_lifecycle_adjustments=sweep_lifecycle_adjustments,
+                    size_sweep_capacity_mode=replay_size_sweep_capacity_mode,
+                    reth_total_collateral_wei=collateral_wei,
                 )
             )
 
@@ -3579,8 +3844,20 @@ def replay_joint_arbiter(
 
     verified_rust_size_sweep_summary: dict[str, Any] | None = None
     if capture_rust_size_sweep_mode == "shadow":
+        raw_summary_ss = (
+            report["summary"].get("rust_size_sweep_shadow")
+            if isinstance(report.get("summary"), Mapping)
+            else None
+        )
+        _validate_rust_size_sweep_summary(
+            raw_summary_ss,
+            expected_capacity_mode=capture_size_sweep_capacity_mode,
+            blocks_evaluated=blocks_verified,
+            label="shadow_report.summary.rust_size_sweep_shadow",
+        )
         verified_rust_size_sweep_summary = shadow.summarize_rust_size_sweep_shadow(
-            verified_rust_size_sweep_parities
+            verified_rust_size_sweep_parities,
+            capacity_mode=capture_size_sweep_capacity_mode,
         )
         expected_summary["rust_size_sweep_shadow"] = verified_rust_size_sweep_summary
     elif (
@@ -3590,11 +3867,20 @@ def replay_joint_arbiter(
             "shadow_report summary carries rust_size_sweep_shadow while rust_size_sweep_mode=off"
         )
 
-    output_rust_size_sweep_summary: dict[str, Any] | None = (
-        shadow.summarize_rust_size_sweep_shadow(replay_rust_size_sweep_parities)
-        if active_replay_size_sweep_bridge is not None
-        else verified_rust_size_sweep_summary
-    )
+    output_rust_size_sweep_summary: dict[str, Any] | None = None
+    if active_replay_size_sweep_bridge is not None:
+        output_rust_size_sweep_summary = shadow.summarize_rust_size_sweep_shadow(
+            replay_rust_size_sweep_parities,
+            capacity_mode=replay_size_sweep_capacity_mode,
+        )
+        _validate_rust_size_sweep_summary(
+            output_rust_size_sweep_summary,
+            expected_capacity_mode=replay_size_sweep_capacity_mode,
+            blocks_evaluated=blocks_verified,
+            label="replay.rust_size_sweep_shadow",
+        )
+    else:
+        output_rust_size_sweep_summary = verified_rust_size_sweep_summary
 
     verified_lifecycle_summary: dict[str, Any] | None = None
     if lifecycle_model is not None and lifecycle_model_sha256 is not None:
@@ -3755,6 +4041,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"{shadow.DEFAULT_SWEEP_SIZES_RETH!r})"
         ),
     )
+    parser.add_argument(
+        "--size-sweep-capacity-mode",
+        choices=("unbounded", "collateral", "collateral_plus_eip4895"),
+        default=None,
+        help=(
+            "Optional capacity-bounding mode override for offline --rust-size-sweep-mode shadow "
+            "(defaults to capture size_sweep_capacity_mode or 'unbounded')"
+        ),
+    )
     return parser
 
 
@@ -3775,6 +4070,7 @@ def main(
             rust_joint_verdict_bridge=rust_joint_verdict_bridge,
             rust_size_sweep_mode=args.rust_size_sweep_mode,
             sweep_sizes_reth=args.sweep_sizes_reth,
+            size_sweep_capacity_mode=args.size_sweep_capacity_mode,
             rust_size_sweep_bridge=rust_size_sweep_bridge,
             rust_bridge=rust_bridge,
         )
@@ -3838,6 +4134,20 @@ def main(
         stdout_summary["rust_size_sweep_total_sizes_compared"] = rss["total_sizes_compared"]
         stdout_summary["rust_size_sweep_total_mismatches"] = rss["total_mismatches"]
         stdout_summary["rust_size_sweep_all_exact_matched"] = rss["all_exact_matched"]
+        if "capacity_mode" in rss:
+            stdout_summary["rust_size_sweep_capacity_mode"] = rss["capacity_mode"]
+            stdout_summary["rust_size_sweep_blocks_capacity_exhausted"] = rss[
+                "blocks_capacity_exhausted"
+            ]
+            stdout_summary["rust_size_sweep_blocks_unbounded_would_revert"] = rss[
+                "blocks_unbounded_would_revert"
+            ]
+            stdout_summary["rust_size_sweep_capacity_cap_sizes_injected"] = rss[
+                "capacity_cap_sizes_injected"
+            ]
+            stdout_summary["rust_size_sweep_total_sizes_filtered_by_capacity"] = rss[
+                "total_sizes_filtered_by_capacity"
+            ]
     if "lifecycle_calibration" in result:
         lc = result["lifecycle_calibration"]
         stdout_summary["lifecycle_model_sha256"] = lc["model_sha256"]
