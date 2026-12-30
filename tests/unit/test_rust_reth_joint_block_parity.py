@@ -10,7 +10,7 @@ import statistics
 import time
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
-from typing import Any
+from typing import Any, Final
 
 import pydantic_core
 import pytest
@@ -2113,6 +2113,9 @@ def _call_raw_size_sweep_c_abi(
     return parsed
 
 
+_OMIT_CAPACITY: Final[object] = object()
+
+
 def _build_size_sweep_request(
     *,
     direct_pools: Sequence[Mapping[str, Any]],
@@ -2128,6 +2131,7 @@ def _build_size_sweep_request(
     pool_lifecycle_adjustments: Mapping[str, Mapping[str, Any]] | None = None,
     collateral_epoch_id: str = f"block:{BLK_NUMBER}:sweep",
     include_wsteth_sizes: bool = False,
+    max_collateral_eth_wei: object = _OMIT_CAPACITY,
 ) -> dict[str, Any]:
     wsteth_payload: dict[str, Any] = {
         "ekubo_pool": shadow._rust_ekubo_pool_input(wsteth_ekubo),
@@ -2159,6 +2163,8 @@ def _build_size_sweep_request(
         req["pool_lifecycle_adjustments"] = {
             k: dict(v) for k, v in pool_lifecycle_adjustments.items()
         }
+    if max_collateral_eth_wei is not _OMIT_CAPACITY:
+        req["max_collateral_eth_wei"] = max_collateral_eth_wei
     return req
 
 
@@ -2178,10 +2184,11 @@ def _assert_size_sweep_verdict_and_python_parity(
     max_bribe_share_bps: int = DEFAULT_MAX_BRIBE_SHARE_BPS,
     pool_lifecycle_adjustments: Mapping[str, Mapping[str, Any]] | None = None,
     collateral_epoch_id: str = f"block:{BLK_NUMBER}:sweep",
+    max_collateral_eth_wei: int | None = None,
 ) -> None:
     """Assert 0-wei + exact decision_sha256 bit-for-bit parity of EVERY entry in the multi-size
     sweep against BOTH single-size Rust `evaluate_reth_joint_block_verdict` AND full Python
-    `_run_python_reference_pipeline`, plus exact global argmax parity."""
+    `_run_python_reference_pipeline`, plus exact capacity-bounded & unbounded argmax parity."""
     _assert_no_floats(sweep)
     _assert_locked_flags(sweep)
     sorted_sizes = sorted(sweep_sizes_reth_wei)
@@ -2190,10 +2197,20 @@ def _assert_size_sweep_verdict_and_python_parity(
     assert sweep["block_number"] == BLK_NUMBER
     assert sweep["base_fee_wei"] == base_fee_wei
     assert sweep["sizes_evaluated"] == len(sorted_sizes)
+    assert sweep["capacity_bounded"] is (max_collateral_eth_wei is not None)
+    assert sweep["max_collateral_eth_wei"] == max_collateral_eth_wei
+    expected_max_burn = (
+        None
+        if max_collateral_eth_wei is None
+        else (max_collateral_eth_wei * 10**18) // exchange_rate_wad
+    )
+    assert sweep["max_burnable_reth_wei"] == expected_max_burn
     results = sweep["results"]
     assert len(results) == len(sorted_sizes)
 
+    unbounded_winners: list[Mapping[str, Any]] = []
     eligible_entries: list[Mapping[str, Any]] = []
+    expected_filtered = 0
     for entry, size_q in zip(results, sorted_sizes, strict=True):
         assert entry["size_reth_wei"] == size_q
 
@@ -2255,6 +2272,15 @@ def _assert_size_sweep_verdict_and_python_parity(
         assert entry["two_hop_eth_in_wei"] == wq["two_hop_probe_eth_in_wei"] == py_two_hop
         assert entry["eth_redeemed_wei"] == wq["eth_redeemed_wei"] == py_dec.eth_redeemed_wei
 
+        exp_cap_elig = (
+            True
+            if max_collateral_eth_wei is None
+            else (entry["eth_redeemed_wei"] <= max_collateral_eth_wei)
+        )
+        assert entry["capacity_eligible"] is exp_cap_elig
+        if not exp_cap_elig:
+            expected_filtered += 1
+
         if not entry["has_winner"]:
             assert verdict["winner"] is None and py_dec.selected is None
             assert entry["winner_route_family"] is None
@@ -2288,8 +2314,11 @@ def _assert_size_sweep_verdict_and_python_parity(
                 == py_sel_d["policy_max_bribe_wei"]
             )
             assert entry["winner_estimated_gas"] == vw["estimated_gas"] == py_sel.candidate.gas_used
-            eligible_entries.append(entry)
+            unbounded_winners.append(entry)
+            if exp_cap_elig:
+                eligible_entries.append(entry)
 
+    assert sweep["sizes_filtered_by_capacity"] == expected_filtered
     assert sweep["eligible_sizes_count"] == len(eligible_entries)
     assert sweep["has_optimal"] is (len(eligible_entries) > 0)
     if not eligible_entries:
@@ -2315,6 +2344,30 @@ def _assert_size_sweep_verdict_and_python_parity(
         assert sweep["best_route_id"] == best["winner_route_id"]
         assert sweep["best_expected_net_profit_wei"] == best["winner_expected_net_profit_wei"]
         assert sweep["best_policy_max_bribe_wei"] == best["winner_policy_max_bribe_wei"]
+
+    if not unbounded_winners:
+        assert sweep["unbounded_best_size_reth_wei"] is None
+        assert sweep["unbounded_best_expected_net_profit_wei"] is None
+        assert sweep["unbounded_would_exceed_capacity"] is False
+    else:
+        ub_best = min(
+            unbounded_winners,
+            key=lambda e: (
+                -int(e["winner_expected_net_profit_wei"]),
+                -int(e["winner_max_bid_capacity_wei"]),
+                int(e["size_reth_wei"]),
+                str(e["winner_route_id"]),
+            ),
+        )
+        assert sweep["unbounded_best_size_reth_wei"] == ub_best["size_reth_wei"]
+        assert (
+            sweep["unbounded_best_expected_net_profit_wei"]
+            == ub_best["winner_expected_net_profit_wei"]
+        )
+        assert sweep["unbounded_would_exceed_capacity"] is (
+            max_collateral_eth_wei is not None
+            and ub_best["eth_redeemed_wei"] > max_collateral_eth_wei
+        )
 
 
 def test_joint_block_size_sweep_7size_parity_route_switching_and_lifecycle(
@@ -2486,6 +2539,282 @@ def test_joint_block_size_sweep_7size_parity_route_switching_and_lifecycle(
     assert sweep_none["best_size_reth_wei"] is None
 
 
+def test_joint_block_size_sweep_capacity_bounded_parity_and_boundaries(
+    bridge: FastpathBridge,
+) -> None:
+    """Capacity-bounded single-FFI size sweep enforces exact on-chain Rocket Pool burn capacity
+    math (pure integer U256/U512, zero floats) across None, 1-wei dust, 1.5 ETH + injected q_cap,
+    100 ETH, U256::MAX, and zero-optimal blocks with bit-for-bit Python parity."""
+    direct_pools = _build_direct_pools()
+    wsteth_ekubo, wsteth_v4 = _build_wsteth_states()
+    inv_cap = 100_000_000_000_000_000  # 0.10 rETH
+
+    # 1. max_collateral_eth_wei=None (both omitted and explicit None) -> 100% Wave 40 parity.
+    req_omitted = _build_size_sweep_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=SWEEP_7_SIZES_WEI,
+        inventory_reth_wei=inv_cap,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:cap-none",
+    )
+    req_explicit_none = _build_size_sweep_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=SWEEP_7_SIZES_WEI,
+        inventory_reth_wei=inv_cap,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:cap-none",
+        max_collateral_eth_wei=None,
+    )
+    sweep_omitted = bridge.evaluate_reth_joint_block_size_sweep(req_omitted)
+    sweep_explicit_none = bridge.evaluate_reth_joint_block_size_sweep(req_explicit_none)
+    assert sweep_explicit_none == sweep_omitted
+    _assert_size_sweep_verdict_and_python_parity(
+        bridge,
+        sweep_omitted,
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=SWEEP_7_SIZES_WEI,
+        inventory_reth_wei=inv_cap,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:cap-none",
+        max_collateral_eth_wei=None,
+    )
+    assert sweep_omitted["capacity_bounded"] is False
+    assert sweep_omitted["max_collateral_eth_wei"] is None
+    assert sweep_omitted["max_burnable_reth_wei"] is None
+    assert sweep_omitted["sizes_filtered_by_capacity"] == 0
+    assert sweep_omitted["unbounded_would_exceed_capacity"] is False
+    assert sweep_omitted["unbounded_best_size_reth_wei"] == sweep_omitted["best_size_reth_wei"]
+    assert (
+        sweep_omitted["unbounded_best_expected_net_profit_wei"]
+        == sweep_omitted["best_expected_net_profit_wei"]
+    )
+    assert all(e["capacity_eligible"] is True for e in sweep_omitted["results"])
+
+    # 2. Real Mainnet 1-wei dust block (and 0-wei block): all 7 sizes capacity_eligible=False,
+    #    sizes_filtered_by_capacity=7, eligible_sizes_count=0, has_optimal=False,
+    #    best_size_reth_wei=None, unbounded_would_exceed_capacity=True, max_burnable_reth_wei=0.
+    for dust_cap in (0, 1):
+        req_dust = _build_size_sweep_request(
+            direct_pools=direct_pools,
+            wsteth_ekubo=wsteth_ekubo,
+            wsteth_v4=wsteth_v4,
+            sweep_sizes_reth_wei=SWEEP_7_SIZES_WEI,
+            inventory_reth_wei=inv_cap,
+            collateral_epoch_id=f"block:{BLK_NUMBER}:cap-dust-{dust_cap}",
+            max_collateral_eth_wei=dust_cap,
+        )
+        sweep_dust = bridge.evaluate_reth_joint_block_size_sweep(req_dust)
+        _assert_size_sweep_verdict_and_python_parity(
+            bridge,
+            sweep_dust,
+            direct_pools=direct_pools,
+            wsteth_ekubo=wsteth_ekubo,
+            wsteth_v4=wsteth_v4,
+            sweep_sizes_reth_wei=SWEEP_7_SIZES_WEI,
+            inventory_reth_wei=inv_cap,
+            collateral_epoch_id=f"block:{BLK_NUMBER}:cap-dust-{dust_cap}",
+            max_collateral_eth_wei=dust_cap,
+        )
+        assert sweep_dust["capacity_bounded"] is True
+        assert sweep_dust["max_collateral_eth_wei"] == dust_cap
+        assert sweep_dust["max_burnable_reth_wei"] == 0
+        assert sweep_dust["sizes_evaluated"] == 7
+        assert len(sweep_dust["results"]) == 7
+        assert all(e["capacity_eligible"] is False for e in sweep_dust["results"])
+        assert sweep_dust["sizes_filtered_by_capacity"] == 7
+        assert sweep_dust["eligible_sizes_count"] == 0
+        assert sweep_dust["has_optimal"] is False
+        assert sweep_dust["best_size_reth_wei"] is None
+        assert sweep_dust["best_decision_sha256"] is None
+        assert sweep_dust["unbounded_would_exceed_capacity"] is True
+        assert (
+            sweep_dust["unbounded_best_size_reth_wei"]
+            == sweep_omitted["unbounded_best_size_reth_wei"]
+        )
+        assert (
+            sweep_dust["unbounded_best_expected_net_profit_wei"]
+            == sweep_omitted["unbounded_best_expected_net_profit_wei"]
+        )
+
+    # 3. 1.5 ETH collateral cap with exact injected q_cap = (cap * 10**18) // RATE_WAD
+    #    on a grid spanning 0.10..5.00 rETH: filters 2.0/3.0/5.0 rETH, selects non-reverting
+    #    q* <= q_cap matching Python bit-for-bit, unbounded_would_exceed_capacity=True.
+    cap_1_5_eth = 1_500_000_000_000_000_000
+    q_cap = (cap_1_5_eth * 10**18) // RATE_WAD
+    assert (q_cap * RATE_WAD) // 10**18 <= cap_1_5_eth
+    wide_grid_with_qcap: tuple[int, ...] = (
+        100_000_000_000_000_000,  # 0.10 rETH
+        250_000_000_000_000_000,  # 0.25 rETH
+        500_000_000_000_000_000,  # 0.50 rETH
+        1_000_000_000_000_000_000,  # 1.00 rETH
+        q_cap,  # ~1.272667 rETH (exact burn boundary)
+        2_000_000_000_000_000_000,  # 2.00 rETH (> 1.5 ETH)
+        3_000_000_000_000_000_000,  # 3.00 rETH (> 1.5 ETH)
+        5_000_000_000_000_000_000,  # 5.00 rETH (> 1.5 ETH)
+    )
+    req_wide_unbounded = _build_size_sweep_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=wide_grid_with_qcap,
+        inventory_reth_wei=inv_cap,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:cap-1p5eth",
+    )
+    sweep_wide_unbounded = bridge.evaluate_reth_joint_block_size_sweep(req_wide_unbounded)
+
+    req_1_5_eth = _build_size_sweep_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=wide_grid_with_qcap,
+        inventory_reth_wei=inv_cap,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:cap-1p5eth",
+        max_collateral_eth_wei=cap_1_5_eth,
+    )
+    sweep_1_5_eth = bridge.evaluate_reth_joint_block_size_sweep(req_1_5_eth)
+    _assert_size_sweep_verdict_and_python_parity(
+        bridge,
+        sweep_1_5_eth,
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=wide_grid_with_qcap,
+        inventory_reth_wei=inv_cap,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:cap-1p5eth",
+        max_collateral_eth_wei=cap_1_5_eth,
+    )
+    assert sweep_1_5_eth["capacity_bounded"] is True
+    assert sweep_1_5_eth["max_collateral_eth_wei"] == cap_1_5_eth
+    assert sweep_1_5_eth["max_burnable_reth_wei"] == q_cap
+    assert sweep_1_5_eth["sizes_filtered_by_capacity"] == 3
+    assert sweep_1_5_eth["has_optimal"] is True
+    assert sweep_1_5_eth["best_size_reth_wei"] is not None
+    assert sweep_1_5_eth["best_size_reth_wei"] <= q_cap
+    assert sweep_1_5_eth["unbounded_would_exceed_capacity"] is True
+    assert (
+        sweep_1_5_eth["unbounded_best_size_reth_wei"] == sweep_wide_unbounded["best_size_reth_wei"]
+    )
+    assert (
+        sweep_1_5_eth["unbounded_best_expected_net_profit_wei"]
+        == sweep_wide_unbounded["best_expected_net_profit_wei"]
+    )
+    best_row_1_5 = next(
+        e
+        for e in sweep_1_5_eth["results"]
+        if e["size_reth_wei"] == sweep_1_5_eth["best_size_reth_wei"]
+    )
+    assert best_row_1_5["capacity_eligible"] is True
+    assert best_row_1_5["eth_redeemed_wei"] <= cap_1_5_eth
+    # Permutation invariance holds under capacity bound too.
+    req_1_5_perm = _build_size_sweep_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=tuple(reversed(wide_grid_with_qcap)),
+        inventory_reth_wei=inv_cap,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:cap-1p5eth",
+        max_collateral_eth_wei=cap_1_5_eth,
+    )
+    assert bridge.evaluate_reth_joint_block_size_sweep(req_1_5_perm) == sweep_1_5_eth
+
+    # 4. 100 ETH collateral cap (> u64::MAX): matches unbounded winner bit-for-bit,
+    #    sizes_filtered_by_capacity=0, unbounded_would_exceed_capacity=False.
+    cap_100_eth = 100_000_000_000_000_000_000
+    req_100_eth = _build_size_sweep_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=wide_grid_with_qcap,
+        inventory_reth_wei=inv_cap,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:cap-1p5eth",
+        max_collateral_eth_wei=cap_100_eth,
+    )
+    sweep_100_eth = bridge.evaluate_reth_joint_block_size_sweep(req_100_eth)
+    _assert_size_sweep_verdict_and_python_parity(
+        bridge,
+        sweep_100_eth,
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=wide_grid_with_qcap,
+        inventory_reth_wei=inv_cap,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:cap-1p5eth",
+        max_collateral_eth_wei=cap_100_eth,
+    )
+    assert sweep_100_eth["capacity_bounded"] is True
+    assert sweep_100_eth["max_collateral_eth_wei"] == cap_100_eth
+    assert sweep_100_eth["max_burnable_reth_wei"] == (cap_100_eth * 10**18) // RATE_WAD
+    assert sweep_100_eth["sizes_filtered_by_capacity"] == 0
+    assert sweep_100_eth["unbounded_would_exceed_capacity"] is False
+    for key in (
+        "eligible_sizes_count",
+        "has_optimal",
+        "best_size_reth_wei",
+        "best_decision_sha256",
+        "best_route_family",
+        "best_route_id",
+        "best_expected_net_profit_wei",
+        "best_policy_max_bribe_wei",
+        "unbounded_best_size_reth_wei",
+        "unbounded_best_expected_net_profit_wei",
+        "results",
+    ):
+        assert sweep_100_eth[key] == sweep_wide_unbounded[key]
+
+    # 5. U256::MAX collateral cap passes full FFI + U512 floor division with zero floats.
+    u256_max = (1 << 256) - 1
+    req_u256_max = _build_size_sweep_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=(PROBE_RETH_WEI, 2 * PROBE_RETH_WEI),
+        inventory_reth_wei=inv_cap,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:cap-u256max",
+        max_collateral_eth_wei=u256_max,
+    )
+    sweep_u256_max = bridge.evaluate_reth_joint_block_size_sweep(req_u256_max)
+    _assert_no_floats(sweep_u256_max)
+    assert sweep_u256_max["capacity_bounded"] is True
+    assert sweep_u256_max["max_collateral_eth_wei"] == u256_max
+    assert sweep_u256_max["max_burnable_reth_wei"] == (u256_max * 10**18) // RATE_WAD
+    assert sweep_u256_max["sizes_filtered_by_capacity"] == 0
+    assert sweep_u256_max["unbounded_would_exceed_capacity"] is False
+
+    # 6. Zero-optimal block with 1-wei cap -> unbounded_would_exceed_capacity=False.
+    direct_unusable = [
+        {**p, "usable": False, "liquidity": 0, "status": "pool_unusable"} for p in direct_pools
+    ]
+    unusable_ekubo = {**wsteth_ekubo, "usable": False, "liquidity": 0, "status": "pool_unusable"}
+    unusable_v4 = [
+        {**p, "usable": False, "liquidity": 0, "status": "pool_unusable"} for p in wsteth_v4
+    ]
+    req_none_dust = _build_size_sweep_request(
+        direct_pools=direct_unusable,
+        wsteth_ekubo=unusable_ekubo,
+        wsteth_v4=unusable_v4,
+        sweep_sizes_reth_wei=(PROBE_RETH_WEI, 2 * PROBE_RETH_WEI),
+        collateral_epoch_id=f"block:{BLK_NUMBER}:cap-none-dust",
+        max_collateral_eth_wei=1,
+    )
+    sweep_none_dust = bridge.evaluate_reth_joint_block_size_sweep(req_none_dust)
+    _assert_size_sweep_verdict_and_python_parity(
+        bridge,
+        sweep_none_dust,
+        direct_pools=direct_unusable,
+        wsteth_ekubo=unusable_ekubo,
+        wsteth_v4=unusable_v4,
+        sweep_sizes_reth_wei=(PROBE_RETH_WEI, 2 * PROBE_RETH_WEI),
+        collateral_epoch_id=f"block:{BLK_NUMBER}:cap-none-dust",
+        max_collateral_eth_wei=1,
+    )
+    assert sweep_none_dust["sizes_filtered_by_capacity"] == 2
+    assert sweep_none_dust["unbounded_best_size_reth_wei"] is None
+    assert sweep_none_dust["unbounded_would_exceed_capacity"] is False
+
+
 def test_joint_block_size_sweep_fail_closed_hostile_and_decoder_rejections(
     bridge: FastpathBridge,
 ) -> None:
@@ -2538,6 +2867,18 @@ def test_joint_block_size_sweep_fail_closed_hostile_and_decoder_rejections(
         bridge.evaluate_reth_joint_block_size_sweep({**req, "rogue_field": 1})
     with pytest.raises(FastpathCallError, match="interior NUL"):
         bridge.evaluate_reth_joint_block_size_sweep({**req, "collateral_epoch_id": "bad\x00epoch"})
+
+    # 2b. Invalid max_collateral_eth_wei (negative, float, bool, string, >U256::MAX).
+    for bad_cap in (-1, -(1 << 100), 1.5, 1.0, True, False, "100", "abc", "", 1 << 256):
+        with pytest.raises(FastpathCallError, match="max_collateral_eth_wei"):
+            bridge.evaluate_reth_joint_block_size_sweep({**req, "max_collateral_eth_wei": bad_cap})
+
+    # Raw C-ABI rejects invalid max_collateral_eth_wei JSON payloads directly too.
+    for bad_raw_cap in (b"-1", b"1.5", b"true", b'"abc"', b'"-1"', b'"01"', b'"1.5"', b'"0x10"'):
+        raw_req_bytes = json.dumps({**req}).encode("utf-8")
+        # Inject max_collateral_eth_wei before closing brace.
+        patched = raw_req_bytes[:-1] + b',"max_collateral_eth_wei":' + bad_raw_cap + b"}"
+        assert _call_raw_size_sweep_c_abi(bridge, patched)["ok"] is False
 
     # 3. Decoder fail-closed checks on tampered sweep payloads.
     with pytest.raises(FastpathCallError, match="schema"):
@@ -2611,18 +2952,101 @@ def test_joint_block_size_sweep_fail_closed_hostile_and_decoder_rejections(
         half_null["results"][0]["has_winner"] = False
         _decode_reth_joint_block_size_sweep(half_null)
 
+    # Tampered capacity fields on unbounded payload MUST fail closed.
+    with pytest.raises(FastpathCallError, match="capacity_bounded"):
+        _decode_reth_joint_block_size_sweep({**valid_sweep, "capacity_bounded": 1})
+    with pytest.raises(FastpathCallError, match="must be null"):
+        _decode_reth_joint_block_size_sweep({**valid_sweep, "max_collateral_eth_wei": 1})
+    with pytest.raises(FastpathCallError, match="must be null"):
+        _decode_reth_joint_block_size_sweep({**valid_sweep, "max_burnable_reth_wei": 1})
+    with pytest.raises(FastpathCallError, match="sizes_filtered_by_capacity"):
+        _decode_reth_joint_block_size_sweep({**valid_sweep, "sizes_filtered_by_capacity": 1})
+    with pytest.raises(FastpathCallError, match="unbounded_would_exceed_capacity"):
+        _decode_reth_joint_block_size_sweep(
+            {**valid_sweep, "unbounded_would_exceed_capacity": True}
+        )
+    with pytest.raises(FastpathCallError, match="unbounded_best"):
+        _decode_reth_joint_block_size_sweep(
+            {**valid_sweep, "unbounded_best_size_reth_wei": other_size}
+        )
+    with pytest.raises(FastpathCallError, match="unbounded_best"):
+        _decode_reth_joint_block_size_sweep(
+            {
+                **valid_sweep,
+                "unbounded_best_expected_net_profit_wei": (
+                    valid_sweep["unbounded_best_expected_net_profit_wei"] + 1
+                ),
+            }
+        )
+    with pytest.raises(FastpathCallError, match="capacity_eligible"):
+        bad_elig = copy.deepcopy(valid_sweep)
+        bad_elig["results"][0]["capacity_eligible"] = False
+        _decode_reth_joint_block_size_sweep(bad_elig)
+
+    # Tampered capacity fields on capacity-bounded payload MUST fail closed.
+    # 0.50 ETH filters 0.50 & 1.00 rETH on SWEEP_7_SIZES_WEI.
+    bounded_cap = 500_000_000_000_000_000
+    valid_bounded = bridge.evaluate_reth_joint_block_size_sweep(
+        {**req, "max_collateral_eth_wei": bounded_cap}
+    )
+    assert valid_bounded["capacity_bounded"] is True
+    assert valid_bounded["sizes_filtered_by_capacity"] > 0
+    assert valid_bounded["unbounded_would_exceed_capacity"] is True
+    with pytest.raises(FastpathCallError, match="must be non-null"):
+        _decode_reth_joint_block_size_sweep({**valid_bounded, "max_collateral_eth_wei": None})
+    with pytest.raises(FastpathCallError, match="must be non-null"):
+        _decode_reth_joint_block_size_sweep({**valid_bounded, "max_burnable_reth_wei": None})
+    with pytest.raises(FastpathCallError):
+        _decode_reth_joint_block_size_sweep({**valid_bounded, "max_collateral_eth_wei": 1.5})
+    with pytest.raises(FastpathCallError):
+        _decode_reth_joint_block_size_sweep({**valid_bounded, "max_burnable_reth_wei": True})
+    with pytest.raises(FastpathCallError, match="sizes_filtered_by_capacity"):
+        _decode_reth_joint_block_size_sweep(
+            {
+                **valid_bounded,
+                "sizes_filtered_by_capacity": valid_bounded["sizes_filtered_by_capacity"] - 1,
+            }
+        )
+    with pytest.raises(FastpathCallError, match="unbounded_would_exceed_capacity"):
+        _decode_reth_joint_block_size_sweep(
+            {**valid_bounded, "unbounded_would_exceed_capacity": False}
+        )
+    with pytest.raises(FastpathCallError, match="capacity_eligible"):
+        flip_cap = copy.deepcopy(valid_bounded)
+        flip_cap["results"][-1]["capacity_eligible"] = True
+        _decode_reth_joint_block_size_sweep(flip_cap)
+    with pytest.raises(FastpathCallError, match="key mismatch"):
+        missing_key = dict(valid_bounded)
+        del missing_key["max_burnable_reth_wei"]
+        _decode_reth_joint_block_size_sweep(missing_key)
+
     # Canonical decimal string fallback decodes identically without mutating caller input.
     str_sweep = copy.deepcopy(valid_sweep)
     str_sweep["base_fee_wei"] = str(str_sweep["base_fee_wei"])
     str_sweep["best_size_reth_wei"] = str(str_sweep["best_size_reth_wei"])
     str_sweep["best_expected_net_profit_wei"] = str(str_sweep["best_expected_net_profit_wei"])
     str_sweep["best_policy_max_bribe_wei"] = str(str_sweep["best_policy_max_bribe_wei"])
+    str_sweep["unbounded_best_size_reth_wei"] = str(str_sweep["unbounded_best_size_reth_wei"])
+    str_sweep["unbounded_best_expected_net_profit_wei"] = str(
+        str_sweep["unbounded_best_expected_net_profit_wei"]
+    )
     str_sweep["results"][0]["size_reth_wei"] = str(str_sweep["results"][0]["size_reth_wei"])
     str_sweep["results"][0]["eth_redeemed_wei"] = str(str_sweep["results"][0]["eth_redeemed_wei"])
     snapshot_before = copy.deepcopy(str_sweep)
     decoded_str = _decode_reth_joint_block_size_sweep(str_sweep)
     assert decoded_str == valid_sweep
     assert str_sweep == snapshot_before
+
+    str_bounded = copy.deepcopy(valid_bounded)
+    str_bounded["max_collateral_eth_wei"] = str(str_bounded["max_collateral_eth_wei"])
+    str_bounded["max_burnable_reth_wei"] = str(str_bounded["max_burnable_reth_wei"])
+    str_bounded["unbounded_best_size_reth_wei"] = str(str_bounded["unbounded_best_size_reth_wei"])
+    str_bounded["unbounded_best_expected_net_profit_wei"] = str(
+        str_bounded["unbounded_best_expected_net_profit_wei"]
+    )
+    bounded_snap = copy.deepcopy(str_bounded)
+    assert _decode_reth_joint_block_size_sweep(str_bounded) == valid_bounded
+    assert str_bounded == bounded_snap
 
 
 def test_reth_joint_block_size_sweep_release_latency(bridge: FastpathBridge) -> None:
@@ -2774,4 +3198,53 @@ def test_reth_joint_block_size_sweep_release_latency(bridge: FastpathBridge) -> 
     assert speedup_vs_7x_verdict >= 1.5, (
         f"expected 7-size sweep >= 1.5x faster than 7x verdict calls, "
         f"got {speedup_vs_7x_verdict:.2f}x"
+    )
+
+    # Also verify capacity-bounded 7-size sweep (1.5 ETH cap + injected q_cap) release latency.
+    cap_1_5_eth = 1_500_000_000_000_000_000
+    q_cap = (cap_1_5_eth * 10**18) // RATE_WAD
+    bounded_7_sizes: tuple[int, ...] = (
+        100_000_000_000_000_000,
+        250_000_000_000_000_000,
+        500_000_000_000_000_000,
+        1_000_000_000_000_000_000,
+        q_cap,
+        2_000_000_000_000_000_000,
+        5_000_000_000_000_000_000,
+    )
+    bounded_req = _build_size_sweep_request(
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sweep_sizes_reth_wei=bounded_7_sizes,
+        inventory_reth_wei=inv_cap,
+        max_collateral_eth_wei=cap_1_5_eth,
+    )
+    for _ in range(30):
+        sw_cap = bridge.evaluate_reth_joint_block_size_sweep(bounded_req)
+        assert sw_cap["capacity_bounded"] is True
+        assert sw_cap["sizes_filtered_by_capacity"] == 2
+        assert sw_cap["has_optimal"] is True
+        assert sw_cap["release_permitted"] is False
+    cap_sweep_ns: list[int] = []
+    for _ in range(300):
+        t0 = time.perf_counter_ns()
+        sw_cap = bridge.evaluate_reth_joint_block_size_sweep(bounded_req)
+        cap_sweep_ns.append(time.perf_counter_ns() - t0)
+        assert sw_cap["unbounded_would_exceed_capacity"] is True
+    cap_sweep_ns.sort()
+    cap_p50_ms = statistics.median(cap_sweep_ns) / 1_000_000.0
+    cap_p95_ms = cap_sweep_ns[int(len(cap_sweep_ns) * 0.95) - 1] / 1_000_000.0
+    cap_speedup_vs_python = py_7x_p50_ms / cap_p50_ms if cap_p50_ms > 0 else 0.0
+    print(
+        f"reth_joint_block_size_sweep_7size_capacity_bounded_release_latency: "
+        f"p50_ms={cap_p50_ms:.4f}ms p95_ms={cap_p95_ms:.4f}ms "
+        f"speedup_vs_python={cap_speedup_vs_python:.2f}x"
+    )
+    assert cap_p50_ms < 2.0, (
+        f"expected capacity-bounded 7-size sweep p50 < 2.0ms, got p50={cap_p50_ms:.4f}ms"
+    )
+    assert cap_speedup_vs_python >= 30.0, (
+        f"expected capacity-bounded 7-size sweep >= 30.0x faster than Python, "
+        f"got {cap_speedup_vs_python:.2f}x"
     )
