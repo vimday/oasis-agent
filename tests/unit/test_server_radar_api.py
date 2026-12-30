@@ -1,5 +1,6 @@
 """Tests for the read-only opportunity radar API (/api/v1/radar/*)."""
 
+import copy
 import json
 from collections import Counter
 from dataclasses import replace
@@ -3887,6 +3888,9 @@ def _valid_reth_campaign_closeout(
     hardfork: str = "osaka",
     executed_scenarios_ekubo: list[str] | None = None,
     executed_scenarios_wsteth: list[str] | None = None,
+    executed_scenarios_inventory: list[str] | None = None,
+    include_wave38_inventory: bool = False,
+    inventory_gas: int | None = 105_432,
     large_volume_ratio: bool = False,
 ) -> dict[str, Any]:
     completion_bps = min(10_000, (runs_completed * 10_000) // target_runs)
@@ -3996,6 +4000,16 @@ def _valid_reth_campaign_closeout(
                 executed_scenarios_wsteth or ["low_base_fee_two_hop"],
             ),
         }
+        if include_wave38_inventory:
+            pbs_summary["all_three_paths_executed_onchain"] = inventory_gas is not None
+            pbs_summary["executed_inventory_gas_used"] = inventory_gas
+            if inventory_gas is not None:
+                osaka_vs_mainnet["inventory"] = _gas_cmp(
+                    "inventory",
+                    "inventory_only",
+                    inventory_gas,
+                    executed_scenarios_inventory or ["regime_high_base_fee_inventory"],
+                )
 
     # Optional large coprime wei values exceeding JS MAX_SAFE_INTEGER (2^53 - 1).
     if large_volume_ratio:
@@ -4162,6 +4176,9 @@ def _sample_campaign_closeout_cli_artifact(
     hardfork: str = "osaka",
     executed_scenarios_ekubo: list[str] | None = None,
     executed_scenarios_wsteth: list[str] | None = None,
+    executed_scenarios_inventory: list[str] | None = None,
+    include_wave38_inventory: bool = False,
+    inventory_gas: int | None = 105_432,
     large_volume_ratio: bool = False,
 ) -> dict[str, Any]:
     sec = _valid_reth_campaign_closeout(
@@ -4171,6 +4188,9 @@ def _sample_campaign_closeout_cli_artifact(
         hardfork=hardfork,
         executed_scenarios_ekubo=executed_scenarios_ekubo,
         executed_scenarios_wsteth=executed_scenarios_wsteth,
+        executed_scenarios_inventory=executed_scenarios_inventory,
+        include_wave38_inventory=include_wave38_inventory,
+        inventory_gas=inventory_gas,
         large_volume_ratio=large_volume_ratio,
     )
     dash_sha = sha256_hex(b"cli-closeout-dash-w37")
@@ -4667,6 +4687,239 @@ def test_wave37_single_ffi_joint_block_corrupt_sections_fail_closed_across_all_r
     report = _v2_report()
     report["reth_route_arbiter"] = SINGLE_FFI_JOINT_BLOCK_CORRUPT_CASES[case]
     run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-jb-rp-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def test_wave38_three_path_closeout_cli_to_api_and_manifest_tamper_e2e(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dash_body, direct_body, split_body = _sample_reth_artifacts()
+    mp_body, wf_body, _ = _sample_wave27_30_cli_artifacts()
+    ra_body, lc_body = _sample_wave37_single_ffi_cli_artifacts(solo=False)
+    ca_body = _sample_wave35_campaign_attribution_cli_artifact()
+    cc_body = _sample_campaign_closeout_cli_artifact(
+        runs_completed=84,
+        target_runs=84,
+        include_wave38_inventory=True,
+        inventory_gas=105_432,
+        large_volume_ratio=True,
+    )
+
+    paths = {
+        "dash": tmp_path / "w38_dash.json",
+        "direct": tmp_path / "w38_direct.json",
+        "split": tmp_path / "w38_split.json",
+        "mp": tmp_path / "w38_mp.json",
+        "wf": tmp_path / "w38_wf.json",
+        "ra": tmp_path / "w38_ra.json",
+        "lc": tmp_path / "w38_lc.json",
+        "ca": tmp_path / "w38_ca.json",
+        "cc": tmp_path / "w38_cc.json",
+    }
+    paths["dash"].write_bytes(_seal_artifact(dash_body, hash_key="dashboard_sha256"))
+    paths["direct"].write_bytes(_seal_artifact(direct_body, hash_key="report_sha256"))
+    paths["split"].write_bytes(_seal_artifact(split_body, hash_key="report_sha256"))
+    paths["mp"].write_bytes(_seal_artifact(mp_body, hash_key="report_sha256"))
+    paths["wf"].write_bytes(_seal_artifact(wf_body, hash_key="report_sha256"))
+    paths["ra"].write_bytes(_seal_artifact(ra_body, hash_key="report_sha256"))
+    paths["lc"].write_bytes(_seal_artifact(lc_body, hash_key="report_sha256"))
+    paths["ca"].write_bytes(_seal_artifact(ca_body, hash_key="report_sha256"))
+    cc_bytes = _seal_artifact(cc_body, hash_key="report_sha256")
+    paths["cc"].write_bytes(cc_bytes)
+    cc_sha = json.loads(cc_bytes)["report_sha256"]
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    out_dir = tmp_path / "radar-wave38-all8-3path"
+    assert (
+        radar_cli.main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_dir),
+                "--now-ms",
+                str(NOW_MS),
+                "--reth-dashboard-json",
+                str(paths["dash"]),
+                "--reth-direct-replay-json",
+                str(paths["direct"]),
+                "--reth-split-backtest-json",
+                str(paths["split"]),
+                "--reth-minipool-oracle-json",
+                str(paths["mp"]),
+                "--reth-wsteth-forward-json",
+                str(paths["wf"]),
+                "--reth-route-arbiter-json",
+                str(paths["ra"]),
+                "--opportunity-lifecycle-json",
+                str(paths["lc"]),
+                "--reth-campaign-attribution-json",
+                str(paths["ca"]),
+                "--reth-campaign-closeout-json",
+                str(paths["cc"]),
+            ]
+        )
+        == 0
+    )
+
+    with _radar_client(tmp_path, out_dir) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200
+        summary = client.get("/api/v1/radar/summary").json()
+        engines_body = client.get("/api/v1/radar/engines").json()
+        reth_resp = client.get("/api/v1/radar/reth-burn")
+        reth_body = reth_resp.json()
+
+        for container in (summary, engines_body["engines"], reth_body):
+            cc = container["reth_campaign_closeout"]
+            assert cc["report_sha256"] == cc_sha
+            pbs_sum = cc["executor_gas_benchmarks"]["pbs_drill_summary"]
+            assert pbs_sum["all_three_paths_executed_onchain"] is True
+            assert pbs_sum["executed_inventory_gas_used"] == 105_432
+            osaka = cc["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"]
+            assert set(osaka) == {"atomic_ekubo", "atomic_wsteth_two_hop", "inventory"}
+            assert osaka["inventory"]["mainnet_route_class"] == "inventory_only"
+            assert osaka["inventory"]["executed_gas_used"] == 105_432
+            assert osaka["inventory"]["savings_vs_median_bps"] == 5_696
+            assert osaka["inventory"]["savings_vs_min_bps"] == 2_312
+            assert osaka["inventory"]["beats_mainnet_min"] is True
+
+        etag = reth_resp.headers["etag"]
+        assert (
+            client.get("/api/v1/radar/reth-burn", headers={"If-None-Match": etag}).status_code
+            == 304
+        )
+
+    # Tampering manifest digest on Wave 38 3-path bundle returns HTTP 503 on all 6 routes.
+    manifest_path = out_dir / "evidence_manifest.json"
+    tampered_manifest = json.loads(manifest_path.read_bytes())
+    tampered_manifest["reth_campaign_closeout_sha256"] = sha256_hex(b"wrong-w38-digest")
+    manifest_path.write_bytes(canonical_json(tampered_manifest))
+    with _radar_client(tmp_path, out_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _corrupt_wave38_three_path_closeout_cases() -> dict[str, dict[str, Any]]:
+    base = _valid_reth_campaign_closeout(include_wave38_inventory=True, inventory_gas=105_432)
+    missing_inv = copy.deepcopy(base)
+    missing_inv["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"].pop("inventory")
+
+    half_pbs = copy.deepcopy(base)
+    half_pbs["executor_gas_benchmarks"]["pbs_drill_summary"].pop("all_three_paths_executed_onchain")
+
+    legacy_with_inv = copy.deepcopy(base)
+    legacy_with_inv["executor_gas_benchmarks"]["pbs_drill_summary"].pop(
+        "all_three_paths_executed_onchain"
+    )
+    legacy_with_inv["executor_gas_benchmarks"]["pbs_drill_summary"].pop(
+        "executed_inventory_gas_used"
+    )
+
+    null_gas_with_inv = copy.deepcopy(base)
+    null_gas_with_inv["executor_gas_benchmarks"]["pbs_drill_summary"][
+        "executed_inventory_gas_used"
+    ] = None
+    null_gas_with_inv["executor_gas_benchmarks"]["pbs_drill_summary"][
+        "all_three_paths_executed_onchain"
+    ] = False
+
+    return {
+        "inv_beats_min_lies": _patch_wave_section(
+            base,
+            {
+                "executor_gas_benchmarks": {
+                    "osaka_anvil_vs_mainnet": {"inventory": {"beats_mainnet_min": False}}
+                }
+            },
+        ),
+        "inv_savings_mismatch": _patch_wave_section(
+            base,
+            {
+                "executor_gas_benchmarks": {
+                    "osaka_anvil_vs_mainnet": {"inventory": {"savings_vs_min_bps": 2_311}}
+                }
+            },
+        ),
+        "inv_gas_mismatch": _patch_wave_section(
+            base,
+            {
+                "executor_gas_benchmarks": {
+                    "osaka_anvil_vs_mainnet": {"inventory": {"executed_gas_used": 105_000}}
+                }
+            },
+        ),
+        "all_three_lies_false": _patch_wave_section(
+            base,
+            {
+                "executor_gas_benchmarks": {
+                    "pbs_drill_summary": {"all_three_paths_executed_onchain": False}
+                }
+            },
+        ),
+        "inv_gas_zero": _patch_wave_section(
+            base,
+            {"executor_gas_benchmarks": {"pbs_drill_summary": {"executed_inventory_gas_used": 0}}},
+        ),
+        "inv_gas_bool": _patch_wave_section(
+            base,
+            {
+                "executor_gas_benchmarks": {
+                    "pbs_drill_summary": {"executed_inventory_gas_used": True}
+                }
+            },
+        ),
+        "inv_gas_float": _patch_wave_section(
+            base,
+            {
+                "executor_gas_benchmarks": {
+                    "pbs_drill_summary": {"executed_inventory_gas_used": 105_432.5}
+                }
+            },
+        ),
+        "inv_missing_when_expected": missing_inv,
+        "half_migrated_pbs": half_pbs,
+        "legacy_pbs_with_spurious_inv": legacy_with_inv,
+        "null_inv_gas_with_spurious_inv": null_gas_with_inv,
+    }
+
+
+WAVE38_THREE_PATH_CLOSEOUT_CORRUPT_CASES = _corrupt_wave38_three_path_closeout_cases()
+
+
+@pytest.mark.parametrize("case", sorted(WAVE38_THREE_PATH_CLOSEOUT_CORRUPT_CASES))
+def test_wave38_three_path_closeout_corrupt_sections_fail_closed_across_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_campaign_closeout"] = WAVE38_THREE_PATH_CLOSEOUT_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-w38-cc-{case}", report)
     with _radar_client(tmp_path, run_dir) as client:
         for route in RADAR_ROUTES:
             resp = client.get(route)

@@ -1979,3 +1979,273 @@ assert.doesNotMatch(details(), w37Pattern);
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_radar_view_wave38_three_path_closeout_rendering_xss_and_tamper_clearing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full 8-artifact Wave 38 3-path CLI->FastAPI->Node DOM E2E with zero innerHTML."""
+    node = shutil.which("node")
+    assert node, "Node.js is required"
+    sources = dashboard_sources()
+    assert len(sources) == 12
+    assert "innerHTML" not in sources["radar.js"]
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    dash_body, direct_body, split_body = _sample_reth_artifacts()
+    mp_body, wf_body, _ = _sample_wave27_30_cli_artifacts()
+    ra_body, lc_body = _sample_wave37_single_ffi_cli_artifacts(solo=False)
+    ca_body = _sample_wave35_campaign_attribution_cli_artifact()
+    cc_w38_body = _sample_campaign_closeout_cli_artifact(
+        runs_completed=84,
+        target_runs=84,
+        include_wave38_inventory=True,
+        inventory_gas=105_432,
+        large_volume_ratio=True,
+    )
+
+    paths = {
+        "dash": tmp_path / "ui38_dash.json",
+        "direct": tmp_path / "ui38_direct.json",
+        "split": tmp_path / "ui38_split.json",
+        "mp": tmp_path / "ui38_mp.json",
+        "wf": tmp_path / "ui38_wf.json",
+        "ra": tmp_path / "ui38_ra.json",
+        "lc": tmp_path / "ui38_lc.json",
+        "ca": tmp_path / "ui38_ca.json",
+        "cc": tmp_path / "ui38_cc.json",
+    }
+    paths["dash"].write_bytes(_seal_artifact(dash_body, hash_key="dashboard_sha256"))
+    paths["direct"].write_bytes(_seal_artifact(direct_body, hash_key="report_sha256"))
+    paths["split"].write_bytes(_seal_artifact(split_body, hash_key="report_sha256"))
+    paths["mp"].write_bytes(_seal_artifact(mp_body, hash_key="report_sha256"))
+    paths["wf"].write_bytes(_seal_artifact(wf_body, hash_key="report_sha256"))
+    paths["ra"].write_bytes(_seal_artifact(ra_body, hash_key="report_sha256"))
+    paths["lc"].write_bytes(_seal_artifact(lc_body, hash_key="report_sha256"))
+    paths["ca"].write_bytes(_seal_artifact(ca_body, hash_key="report_sha256"))
+    paths["cc"].write_bytes(_seal_artifact(cc_w38_body, hash_key="report_sha256"))
+
+    w38_dir = tmp_path / "radar-ui-w38"
+    assert (
+        radar_cli.main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(w38_dir),
+                "--now-ms",
+                str(NOW_MS),
+                "--reth-dashboard-json",
+                str(paths["dash"]),
+                "--reth-direct-replay-json",
+                str(paths["direct"]),
+                "--reth-split-backtest-json",
+                str(paths["split"]),
+                "--reth-minipool-oracle-json",
+                str(paths["mp"]),
+                "--reth-wsteth-forward-json",
+                str(paths["wf"]),
+                "--reth-route-arbiter-json",
+                str(paths["ra"]),
+                "--opportunity-lifecycle-json",
+                str(paths["lc"]),
+                "--reth-campaign-attribution-json",
+                str(paths["ca"]),
+                "--reth-campaign-closeout-json",
+                str(paths["cc"]),
+            ]
+        )
+        == 0
+    )
+    with _radar_client(tmp_path, w38_dir) as client:
+        w38_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # Legacy Wave 36/37 2-path closeout bundle (no inventory execution keys).
+    w36_report = _v2_report()
+    w36_report["reth_campaign_closeout"] = _valid_reth_campaign_closeout(
+        include_wave38_inventory=False
+    )
+    w36_dir, _ = _write_radar_bundle(tmp_path / "radar-ui-w36-compat", w36_report)
+    with _radar_client(tmp_path, w36_dir) as client:
+        w36_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # XSS payload inside inventory executed_scenarios is escaped cleanly.
+    xss_report = _v2_report()
+    xss_report["reth_campaign_closeout"] = _valid_reth_campaign_closeout(
+        include_wave38_inventory=True,
+        inventory_gas=105_432,
+        executed_scenarios_inventory=["<img src=x onerror=alert(3)>"],
+    )
+    xss_dir, _ = _write_radar_bundle(tmp_path / "radar-ui-w38-xss", xss_report)
+    with _radar_client(tmp_path, xss_dir) as client:
+        xss_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w38, w36, xss} = JSON.parse(readFileSync(0, 'utf8'));
+const capacity = JSON.parse(w38['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w38;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines'
+      ? parsed.engines.reth_campaign_closeout
+      : parsed.reth_campaign_closeout;
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+// 1. Wave 38 3-path bundle renders all 3 Osaka rows, OasisInventoryBurnExecutor badge,
+//    all_three_paths_executed_onchain=true, and 3-path execution card.
+await loadRadar();
+const stats38 = text('reth-stats');
+assert.match(stats38, /Osaka 3-Path Execution \(All 3 \/ Inventory Gas\)/);
+assert.match(stats38, /3\/3 ON-CHAIN · inv 105,432 gas/);
+
+const detail38 = text('reth-detail');
+assert.match(
+  detail38,
+  new RegExp(
+    'inventory=105,432 gas vs inventory_only ' +
+    '\\(vs_median=\\+56\\.96%, vs_min=\\+23\\.12%, beats_mainnet_min=true\\)',
+  ),
+);
+assert.match(
+  detail38,
+  /all_three_paths_executed_onchain=true · executed_inventory_gas_used=105,432/,
+);
+
+const gates38 = text('reth-gates');
+assert.match(gates38, /all_three_paths_executed_onchain=true/);
+assert.match(gates38, /Osaka Anvil vs Mainnet · atomic_ekubo \(direct_eth_reth\)/);
+assert.match(gates38, /Osaka Anvil vs Mainnet · atomic_wsteth_two_hop \(wsteth_two_hop\)/);
+assert.match(gates38, /Osaka Anvil vs Mainnet · inventory \(inventory_only\)/);
+assert.match(gates38, /OasisInventoryBurnExecutor/);
+assert.match(gates38, /vs_median=\+56\.96%/);
+assert.match(gates38, /vs_min=\+23\.12%/);
+
+// 2. Legacy Wave 36/37 2-path bundle omits 3-path card & inventory row cleanly.
+const invOnlyPattern = new RegExp([
+  'Osaka 3-Path Execution',
+  'OasisInventoryBurnExecutor',
+  'all_three_paths_executed_onchain',
+  'Osaka Anvil vs Mainnet · inventory',
+].join('|'));
+bundle = w36;
+await loadRadar();
+assert.match(text('reth-gates'), /Osaka Anvil vs Mainnet · atomic_ekubo \(direct_eth_reth\)/);
+assert.doesNotMatch(details(), invOnlyPattern);
+
+// 3. XSS payload in inventory executed_scenarios is escaped cleanly.
+bundle = xss;
+await loadRadar();
+const gatesXss = text('reth-gates');
+assert.doesNotMatch(gatesXss, /<img src=x onerror=alert\(3\)>/);
+assert.match(gatesXss, /&lt;img src=x onerror=alert\(3\)&gt;/);
+
+// 4. Wave 38 3-path fail-closed tamper matrix wipes ALL stale Wave 38 DOM.
+const w38Pattern = new RegExp([
+  'Osaka 3-Path Execution',
+  'OasisInventoryBurnExecutor',
+  'all_three_paths_executed_onchain',
+  'Osaka Anvil vs Mainnet',
+].join('|'));
+const badBundles = [
+  mutateAllThree(w38, cc => {
+    cc.executor_gas_benchmarks.osaka_anvil_vs_mainnet.inventory.beats_mainnet_min = false;
+  }),
+  mutateAllThree(w38, cc => {
+    cc.executor_gas_benchmarks.osaka_anvil_vs_mainnet.inventory.savings_vs_min_bps = 2313;
+  }),
+  mutateAllThree(w38, cc => {
+    cc.executor_gas_benchmarks.pbs_drill_summary.all_three_paths_executed_onchain = false;
+  }),
+  mutateAllThree(w38, cc => {
+    cc.executor_gas_benchmarks.pbs_drill_summary.executed_inventory_gas_used = 105432.5;
+  }),
+  mutateAllThree(w38, cc => {
+    delete cc.executor_gas_benchmarks.osaka_anvil_vs_mainnet.inventory;
+  }),
+  mutateAllThree(w38, cc => {
+    delete cc.executor_gas_benchmarks.pbs_drill_summary.all_three_paths_executed_onchain;
+  }),
+];
+for (const bad of badBundles) {
+  bundle = w38;
+  await loadRadar();
+  assert.match(text('reth-gates'), /OasisInventoryBurnExecutor/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w38Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps({"w38": w38_bundle, "w36": w36_bundle, "xss": xss_bundle}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

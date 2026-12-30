@@ -30,9 +30,13 @@ On the forked Anvil block, the drill:
      ``submission_in_flight_locked``.
    - ``regime_high_base_fee_inventory``: above ``direct_single vs light_inventory`` crossover;
      dynamically flips to ``light_inventory`` (``inventory``), builds & validates the redacted
-     ``inventory`` shadow PBS envelope, locks ``AntiSelfBidLedger``, and proves BOTH competing
+     ``inventory`` shadow PBS envelope, locks ``AntiSelfBidLedger``, proves BOTH competing
      ``atomic_ekubo`` and ``atomic_wsteth_two_hop`` routes are rejected with
-     ``submission_in_flight_locked``.
+     ``submission_in_flight_locked``, and when ``--execute-inventory-onchain`` is enabled deploys
+     ``OasisInventoryBurnExecutor``, funds it from a non-DEX Ethereum Mainnet ``rETH`` vault
+     before snapshotting, executes ``executeInventoryBurnExact`` on Osaka Anvil, and verifies
+     ``status == 1``, canonical ``TokensBurned``, ``1 wei`` warm dust sentinel preservation, and
+     ``0 wei`` residuals across executor ETH/rETH, coinbase, and operator.
 
 Security & authority invariants:
 - Uses ONLY runtime ephemeral keys (``Account.create()``), never reads ``.env``.
@@ -124,6 +128,7 @@ from oasis_agent.models.common import canonical_json, normalize_address, sha256_
 from scripts.run_pbs_bundle_fork_drill import (
     EKUBO_CORE_ADDRESS,
     ROCKET_TOKEN_RETH_ADDRESS,
+    UNIV3_100_POOL_ADDRESS,
     UNIV4_POOL_MANAGER_ADDRESS,
     WSTETH_ADDRESS,
     _assert_loopback_w3_provider,
@@ -133,6 +138,7 @@ from scripts.run_pbs_bundle_fork_drill import (
     _build_optimal_access_list,
     _call_setup_fn,
     _deploy_atomic_executor,
+    _deploy_executor,
     _encode_calldata,
     _find_free_port,
     _receipt_tx_hash_hex,
@@ -146,6 +152,7 @@ from scripts.run_pbs_bundle_fork_drill import (
     extract_erc20_transfer_event,
     extract_univ4_swap_event,
     load_atomic_executor_artifact,
+    load_executor_artifact,
     parse_minipools_arg,
     parse_pool_config,
     parse_sqrt_price_limit_x96,
@@ -196,6 +203,31 @@ _INVENTORY_EXACT_TUPLE_ABI: Final[str] = "(uint64,uint256,uint256,uint256,uint25
 _INVENTORY_EXACT_SELECTOR: Final[bytes] = keccak(
     f"executeInventoryBurnExact({_INVENTORY_EXACT_TUPLE_ABI})".encode("ascii")
 )[:4]
+_INVENTORY_MAX_MINIPOOLS: Final[int] = 8
+_INVENTORY_REQUIRED_SETUP_FNS: Final[frozenset[str]] = frozenset(
+    {
+        "executeInventoryBurn",
+        "executeInventoryBurnExact",
+        "setOperator",
+        "setApprovedMinipool",
+        "setEnforceMinipoolAllowlist",
+        "enforceMinipoolAllowlist",
+        "maxBribeWei",
+        "minDustSentinelWei",
+    }
+)
+
+# Real non-DEX Ethereum Mainnet rETH vaults probed in order when funding OasisInventoryBurnExecutor
+# before snapshotting. NEVER includes EKUBO_CORE, UNIV4_POOL_MANAGER, or UniV3 pools so DEX pool
+# state remains 100% untouched.
+NON_DEX_RETH_DONOR_CANDIDATES: Final[tuple[str, ...]] = (
+    "0xCc9EE9483f662091a1de4795249E24aC0aC2630f",  # Aave v3 aEthrETH
+    "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb",  # Morpho Blue
+    "0xA17581A9E3356d9A858b789D68B4d866e593aE94",  # Compound v3 cWETHv3
+    "0x1BeE69b7dFFfA4E2d53C2a2Df135C388AD25dCD2",  # EigenLayer rETH Strategy
+    "0xBA12222222228d8Ba445958a75a0704d566BF2C8",  # Balancer V2 Vault
+    "0x000000003f645570B6f04a9dB0F0623c96A2b081",  # Known non-DEX rETH holder
+)
 
 _RETH_QUOTE_ABI: Final[list[dict[str, Any]]] = [
     {
@@ -204,6 +236,16 @@ _RETH_QUOTE_ABI: Final[list[dict[str, Any]]] = [
         "stateMutability": "view",
         "inputs": [{"name": "account", "type": "address"}],
         "outputs": [{"name": "", "type": "uint256"}],
+    },
+    {
+        "type": "function",
+        "name": "transfer",
+        "stateMutability": "nonpayable",
+        "inputs": [
+            {"name": "to", "type": "address"},
+            {"name": "amount", "type": "uint256"},
+        ],
+        "outputs": [{"name": "", "type": "bool"}],
     },
     {
         "type": "function",
@@ -333,6 +375,362 @@ def encode_inventory_burn_exact_calldata(
     return "0x" + (_INVENTORY_EXACT_SELECTOR + encoded).hex()
 
 
+def select_non_dex_reth_donor(
+    reth_contract: Any,
+    *,
+    amount_wei: int,
+    donor_candidates: Sequence[str] = NON_DEX_RETH_DONOR_CANDIDATES,
+    forbidden_dex_addresses: Sequence[str] = (),
+) -> str:
+    """Select a non-DEX Ethereum Mainnet ``rETH`` donor holding at least ``amount_wei``.
+
+    Fail-closed rejects any candidate matching Ekubo Core, Uniswap v4 PoolManager, Uniswap v3
+    rETH/WETH pool, or any caller-specified DEX address so DEX pool state is 100% untouched.
+    """
+    required_wei = _require_strict_int(amount_wei, "amount_wei", low=1)
+    if not donor_candidates:
+        raise ValueError("donor_candidates must be non-empty")
+
+    forbidden_norm = {
+        normalize_address(EKUBO_CORE_ADDRESS),
+        normalize_address(UNIV4_POOL_MANAGER_ADDRESS),
+        normalize_address(UNIV3_100_POOL_ADDRESS),
+        *(normalize_address(addr) for addr in forbidden_dex_addresses),
+    }
+
+    checked: list[str] = []
+    for raw_candidate in donor_candidates:
+        cand_norm = normalize_address(raw_candidate)
+        if cand_norm == _ZERO_ADDRESS:
+            raise ValueError("rETH donor candidate must not be the zero address")
+        if cand_norm in forbidden_norm:
+            raise ValueError(f"forbidden DEX address cannot be used as rETH donor: {cand_norm}")
+        donor_cs = Web3.to_checksum_address(cand_norm)
+        bal = int(reth_contract.functions.balanceOf(donor_cs).call())
+        checked.append(f"{donor_cs}={bal}")
+        if bal >= required_wei:
+            return donor_cs
+
+    raise RuntimeError(
+        f"no non-DEX rETH donor holds >= {required_wei} wei on fork (checked: {', '.join(checked)})"
+    )
+
+
+def fund_inventory_executor_reth_from_non_dex_donor(
+    w3: Web3,
+    *,
+    reth_contract: Any,
+    inventory_executor_cs: str,
+    amount_wei: int,
+    donor_candidates: Sequence[str] = NON_DEX_RETH_DONOR_CANDIDATES,
+    forbidden_dex_addresses: Sequence[str] = (),
+) -> str:
+    """Fund ``OasisInventoryBurnExecutor`` with real ``rETH`` via non-DEX Anvil impersonation.
+
+    Leaves DEX pool balances strictly unchanged and verifies exact post-transfer rETH balance
+    before the caller captures ``evm_snapshot``.
+    """
+    required_wei = _require_strict_int(amount_wei, "amount_wei", low=1)
+    inv_exec_cs = Web3.to_checksum_address(normalize_address(inventory_executor_cs))
+    pre_inv_bal = int(reth_contract.functions.balanceOf(inv_exec_cs).call())
+    if pre_inv_bal != 0:
+        raise RuntimeError(
+            f"inventory executor must start with 0 wei rETH before funding, got {pre_inv_bal}"
+        )
+
+    dex_cs_list = [
+        Web3.to_checksum_address(normalize_address(addr)) for addr in forbidden_dex_addresses
+    ]
+    dex_pre_balances = {
+        dex_cs: int(reth_contract.functions.balanceOf(dex_cs).call()) for dex_cs in dex_cs_list
+    }
+
+    donor_cs = Web3.to_checksum_address(
+        select_non_dex_reth_donor(
+            reth_contract,
+            amount_wei=required_wei,
+            donor_candidates=donor_candidates,
+            forbidden_dex_addresses=forbidden_dex_addresses,
+        )
+    )
+
+    donor_eth_before = int(w3.eth.get_balance(donor_cs))
+    _rpc_request(w3, "anvil_setBalance", [donor_cs, hex(donor_eth_before + 10 * 10**18)])
+    _rpc_request(w3, "anvil_impersonateAccount", [donor_cs])
+    try:
+        latest_block = w3.eth.get_block("latest")
+        base_fee = int(latest_block.get("baseFeePerGas", 0))
+        tx = reth_contract.functions.transfer(inv_exec_cs, required_wei).build_transaction(
+            {
+                "from": donor_cs,
+                "chainId": ETHEREUM_MAINNET_CHAIN_ID,
+                "nonce": int(w3.eth.get_transaction_count(donor_cs)),
+                "gas": 250_000,
+                "maxFeePerGas": max(base_fee * 2 + 1_000_000_000, 2_000_000_000),
+                "maxPriorityFeePerGas": 0,
+            }
+        )
+        tx_hash = w3.eth.send_transaction(tx)
+        receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=30)
+        if int(receipt["status"]) != 1:
+            raise RuntimeError(
+                f"impersonated rETH funding transfer from {donor_cs} reverted "
+                f"(status={receipt['status']})"
+            )
+    finally:
+        _rpc_request(w3, "anvil_stopImpersonatingAccount", [donor_cs])
+
+    funded_bal = int(reth_contract.functions.balanceOf(inv_exec_cs).call())
+    if funded_bal != required_wei:
+        raise RuntimeError(
+            f"inventory executor rETH balance mismatch after funding: "
+            f"expected {required_wei}, got {funded_bal}"
+        )
+
+    for dex_cs, expected_bal in dex_pre_balances.items():
+        after_bal = int(reth_contract.functions.balanceOf(dex_cs).call())
+        if after_bal != expected_bal:
+            raise RuntimeError(
+                f"DEX pool {dex_cs} rETH balance contaminated during inventory funding: "
+                f"before={expected_bal}, after={after_bal}"
+            )
+    return donor_cs
+
+
+def deploy_and_configure_inventory_executor(
+    w3: Web3,
+    *,
+    owner: Any,
+    operator_cs: str,
+    guardian_cs: str,
+    treasury_cs: str,
+    revenue_sink_cs: str,
+    reth_cs: str,
+    artifacts_dir: Path,
+    checksum_minipools: Sequence[str],
+    target_bribe_cap_wei: int,
+) -> tuple[Any, int]:
+    """Load, deploy, and configure ``OasisInventoryBurnExecutor`` fail-closed."""
+    inv_abi, inv_bin = load_executor_artifact(artifacts_dir)
+    if len(inv_bin) <= 2:
+        raise ValueError("OasisInventoryBurnExecutor deployment bytecode is empty")
+    fn_names = {item.get("name") for item in inv_abi if item.get("type") == "function"}
+    missing_fns = sorted(_INVENTORY_REQUIRED_SETUP_FNS - fn_names)
+    if missing_fns:
+        raise ValueError(
+            f"OasisInventoryBurnExecutor artifact missing required functions: {missing_fns}"
+        )
+
+    inv_contract = _deploy_executor(
+        w3,
+        owner,
+        inv_abi,
+        inv_bin,
+        reth_address=reth_cs,
+        guardian_address=guardian_cs,
+        treasury_address=treasury_cs,
+        revenue_sink_address=revenue_sink_cs,
+    )
+    _call_setup_fn(w3, owner, inv_contract.functions.setOperator(operator_cs, True))
+    allowlist_enforced = bool(inv_contract.functions.enforceMinipoolAllowlist().call())
+    if checksum_minipools:
+        if not allowlist_enforced:
+            _call_setup_fn(w3, owner, inv_contract.functions.setEnforceMinipoolAllowlist(True))
+        for mp in checksum_minipools:
+            _call_setup_fn(w3, owner, inv_contract.functions.setApprovedMinipool(mp, True))
+    elif allowlist_enforced:
+        _call_setup_fn(w3, owner, inv_contract.functions.setEnforceMinipoolAllowlist(False))
+
+    default_max_bribe = int(inv_contract.functions.maxBribeWei().call())
+    if target_bribe_cap_wei <= _MAX_UINT64 and target_bribe_cap_wei != default_max_bribe:
+        _call_setup_fn(w3, owner, inv_contract.functions.setMaxBribeWei(target_bribe_cap_wei))
+
+    min_dust_sentinel_wei = int(inv_contract.functions.minDustSentinelWei().call())
+    if min_dust_sentinel_wei < 1:
+        raise RuntimeError(
+            "OasisInventoryBurnExecutor minDustSentinelWei must be >= 1, "
+            f"got {min_dust_sentinel_wei}"
+        )
+    return inv_contract, min_dust_sentinel_wei
+
+
+def _build_inventory_access_list(
+    w3: Web3,
+    *,
+    sender_cs: str,
+    target_cs: str,
+    calldata: str,
+    coinbase_cs: str,
+) -> list[dict[str, Any]]:
+    """Build optimal EIP-2930 access list, falling back to ``[]`` if RPC lacks support."""
+    try:
+        return _build_optimal_access_list(
+            w3,
+            sender_cs=sender_cs,
+            target_cs=target_cs,
+            calldata=calldata,
+            coinbase_cs=coinbase_cs,
+        )
+    except RuntimeError, Web3Exception, ValueError, KeyError, TypeError, AttributeError:
+        return []
+
+
+def execute_and_verify_inventory_burn_on_w3(
+    w3: Web3,
+    *,
+    reth_contract: Any,
+    reth_cs: str,
+    inventory_executor_cs: str,
+    operator_cs: str,
+    coinbase_cs: str,
+    raw_tx_bytes: bytes,
+    built_envelope: PbsBundleEnvelope,
+    policy: PbsBundlePolicy,
+    probe_size_reth_wei: int,
+    min_eth_out_wei: int,
+    bribe_wei: int,
+    min_dust_sentinel_wei: int,
+    scen_base_fee_wei: int,
+    access_list_used: Sequence[Mapping[str, Any]],
+    path_name: str = "executeInventoryBurnExact",
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Execute a signed ``executeInventoryBurnExact`` tx and verify 0-wei residuals & sentinel."""
+    probe_size = _require_strict_int(probe_size_reth_wei, "probe_size_reth_wei", low=1)
+    min_eth_out = _require_strict_int(min_eth_out_wei, "min_eth_out_wei", low=0)
+    resolved_bribe = _require_strict_int(bribe_wei, "bribe_wei", low=0)
+    sentinel_wei = _require_strict_int(min_dust_sentinel_wei, "min_dust_sentinel_wei", low=1)
+    scen_base_fee = _require_strict_int(scen_base_fee_wei, "scen_base_fee_wei", low=1)
+
+    inv_exec_cs = Web3.to_checksum_address(normalize_address(inventory_executor_cs))
+    op_cs = Web3.to_checksum_address(normalize_address(operator_cs))
+    cb_cs = Web3.to_checksum_address(normalize_address(coinbase_cs))
+
+    inv_eth_before = int(w3.eth.get_balance(inv_exec_cs))
+    inv_reth_before = int(reth_contract.functions.balanceOf(inv_exec_cs).call())
+    op_eth_before = int(w3.eth.get_balance(op_cs))
+    cb_eth_before = int(w3.eth.get_balance(cb_cs))
+
+    _rpc_request(w3, "anvil_setNextBlockBaseFeePerGas", [hex(scen_base_fee)])
+    tx_hash = w3.eth.send_raw_transaction(raw_tx_bytes)
+    receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=30)
+    mined_block = w3.eth.get_block(receipt["blockNumber"])
+
+    inv_eth_after = int(w3.eth.get_balance(inv_exec_cs))
+    inv_reth_after = int(reth_contract.functions.balanceOf(inv_exec_cs).call())
+    op_eth_after = int(w3.eth.get_balance(op_cs))
+    cb_eth_after = int(w3.eth.get_balance(cb_cs))
+
+    status = int(receipt["status"])
+    gas_used = int(receipt["gasUsed"])
+    eff_gas_price = int(receipt.get("effectiveGasPrice", 0))
+    block_base_fee = int(mined_block.get("baseFeePerGas", 0))
+    tx_gas_fee = gas_used * eff_gas_price
+    tx_hash_hex = _receipt_tx_hash_hex(receipt)
+
+    logs = list(receipt["logs"])
+    all_burned = extract_all_tokens_burned_events(
+        logs,
+        expected_reth_address=reth_cs,
+        expected_burner=inventory_executor_cs,
+    )
+    tokens_burned_count = len(all_burned)
+    burned_evt = all_burned[0] if tokens_burned_count == 1 else None
+    single_burn_ok = tokens_burned_count == 1 and burned_evt is not None
+    reth_burned_evt = int(burned_evt["reth_amount_wei"]) if burned_evt is not None else 0
+    eth_received_evt = int(burned_evt["eth_amount_wei"]) if burned_evt is not None else 0
+    tokens_burned_verified = bool(
+        single_burn_ok and reth_burned_evt == probe_size and eth_received_evt >= min_eth_out
+    )
+
+    bribe_paid = resolved_bribe if status == 1 else 0
+    eth_received = eth_received_evt if burned_evt is not None else 0
+    executor_eth_delta = inv_eth_after - inv_eth_before
+    executor_reth_delta = inv_reth_after - inv_reth_before
+    coinbase_eth_delta = cb_eth_after - cb_eth_before
+    operator_eth_delta = op_eth_after - op_eth_before
+
+    executor_eth_residual = executor_eth_delta - (eth_received - bribe_paid)
+    executor_reth_residual = executor_reth_delta + probe_size
+    coinbase_residual = coinbase_eth_delta - bribe_paid
+    operator_residual = operator_eth_delta + tx_gas_fee
+    dust_sentinel_preserved = bool(
+        inv_reth_after >= sentinel_wei and executor_reth_delta == -probe_size
+    )
+
+    sim_result = BundleSimulationResult(
+        status=status,
+        reverting=status != 1,
+        coinbase_diff_wei=coinbase_eth_delta,
+        gas_used=gas_used,
+        eth_received_wei=max(0, eth_received),
+        bribe_wei=bribe_paid,
+        tx_gas_fee_wei=tx_gas_fee,
+        tx_hash=tx_hash_hex,
+    )
+    sim_verdict = reconcile_bundle_simulation(
+        built_envelope,
+        sim_result,
+        policy=policy,
+        executor_mode="inventory",
+    )
+    sim_verdict_dict: dict[str, Any] = {
+        "admitted": sim_verdict.admitted,
+        "rejection_reasons": list(sim_verdict.rejection_reasons),
+        "coinbase_residual_wei": str(sim_verdict.coinbase_residual_wei),
+        "net_profit_wei": str(sim_verdict.net_profit_wei),
+        "execution_eligible": sim_verdict.execution_eligible,
+        "release_permitted": sim_verdict.release_permitted,
+    }
+
+    zero_wei_all_residuals = bool(
+        status == 1
+        and tokens_burned_verified
+        and dust_sentinel_preserved
+        and executor_eth_residual == 0
+        and executor_reth_residual == 0
+        and coinbase_residual == 0
+        and operator_residual == 0
+        and sim_verdict.coinbase_residual_wei == 0
+    )
+    execution_ok = bool(
+        sim_verdict.admitted and zero_wei_all_residuals and block_base_fee == scen_base_fee
+    )
+    execution_dict: dict[str, Any] = {
+        "executed_on_fork": True,
+        "path": path_name,
+        "tx_hash": tx_hash_hex,
+        "block_number": int(receipt["blockNumber"]),
+        "status": status,
+        "gas_used": gas_used,
+        "effective_gas_price_wei": eff_gas_price,
+        "block_base_fee_wei": block_base_fee,
+        "tx_gas_fee_wei": tx_gas_fee,
+        "inventory_executor": normalize_address(inventory_executor_cs),
+        "reth_burned_wei": (
+            reth_burned_evt if burned_evt is not None else max(0, inv_reth_before - inv_reth_after)
+        ),
+        "eth_received_wei": eth_received,
+        "bribe_paid_wei": bribe_paid,
+        "net_eth_retained_wei": eth_received - bribe_paid,
+        "remaining_reth_balance_wei": inv_reth_after,
+        "min_dust_sentinel_wei": sentinel_wei,
+        "dust_sentinel_preserved": dust_sentinel_preserved,
+        "tokens_burned_event_count": tokens_burned_count,
+        "single_burn_verified": single_burn_ok,
+        "tokens_burned_event_verified": tokens_burned_verified,
+        "inventory_envelope_validated": True,
+        "residuals_wei": {
+            "executor_eth": executor_eth_residual,
+            "executor_reth": executor_reth_residual,
+            "coinbase": coinbase_residual,
+            "operator": operator_residual,
+        },
+        "zero_wei_residuals": zero_wei_all_residuals,
+        "access_list_entries": len(access_list_used),
+    }
+    return execution_dict, sim_verdict_dict, execution_ok
+
+
 def validate_dynamic_drill_params(
     *,
     anvil_backend: str,
@@ -356,6 +754,7 @@ def validate_dynamic_drill_params(
     slow_inclusion_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
     revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
     verify_both_atomic_paths: bool = False,
+    execute_inventory_onchain: bool = False,
 ) -> dict[str, Any]:
     """Fail-closed validation of all dynamic drill CLI parameters before launching Anvil."""
     if anvil_backend not in ("local", "docker"):
@@ -372,6 +771,8 @@ def validate_dynamic_drill_params(
         raise TypeError("rust_arbiter_verify must be a strict bool")
     if type(verify_both_atomic_paths) is not bool:
         raise TypeError("verify_both_atomic_paths must be a strict bool")
+    if type(execute_inventory_onchain) is not bool:
+        raise TypeError("execute_inventory_onchain must be a strict bool")
 
     safe_fork_url = validate_fork_url(fork_url)
     blk = _require_strict_int(fork_block, "fork_block", low=1)
@@ -420,6 +821,19 @@ def validate_dynamic_drill_params(
             raise ValueError("minipools must not contain the zero address")
         normalized_minipools.append(addr)
 
+    if execute_inventory_onchain:
+        if inv_reth <= probe_size:
+            raise ValueError(
+                "execute_inventory_onchain requires inventory_reth_wei >= probe_size_reth_wei + 1 "
+                "to preserve the 1 wei warm dust sentinel; "
+                f"got inventory_reth_wei={inv_reth}, probe_size_reth_wei={probe_size}"
+            )
+        if len(normalized_minipools) > _INVENTORY_MAX_MINIPOOLS:
+            raise ValueError(
+                f"execute_inventory_onchain supports at most {_INVENTORY_MAX_MINIPOOLS} minipools; "
+                f"got {len(normalized_minipools)}"
+            )
+
     policy = PbsBundlePolicy(
         max_bribe_wei=DEFAULT_MAX_BRIBE_WEI,
         max_bribe_share_of_gross_bps=DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS,
@@ -447,6 +861,7 @@ def validate_dynamic_drill_params(
         "slow_inclusion_lag_blocks": slow_lag,
         "revert_share_of_miss_bps": revert_share,
         "verify_both_atomic_paths": verify_both_atomic_paths,
+        "execute_inventory_onchain": execute_inventory_onchain,
         "policy": policy,
     }
 
@@ -776,6 +1191,8 @@ def run_dynamic_pbs_drill_on_w3(
     slow_inclusion_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
     revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
     verify_both_atomic_paths: bool = False,
+    execute_inventory_onchain: bool = False,
+    inventory_donor_candidates: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Execute the multi-regime dynamic arbiter -> PBS Osaka Anvil drill on an active ``Web3``."""
     if lifecycle_model_json is not None and lifecycle_model is not None:
@@ -802,6 +1219,7 @@ def run_dynamic_pbs_drill_on_w3(
         slow_inclusion_lag_blocks=slow_inclusion_lag_blocks,
         revert_share_of_miss_bps=revert_share_of_miss_bps,
         verify_both_atomic_paths=verify_both_atomic_paths,
+        execute_inventory_onchain=execute_inventory_onchain,
     )
     fast_lag: int = validated["fast_inclusion_lag_blocks"]
     slow_lag: int = validated["slow_inclusion_lag_blocks"]
@@ -976,6 +1394,48 @@ def run_dynamic_pbs_drill_on_w3(
             f"atomic executor must start with 0 wei ETH/rETH/wstETH; "
             f"got eth={pre_eth}, reth={pre_reth}, wsteth={pre_wsteth}"
         )
+
+    inv_exec_contract: Any | None = None
+    inv_executor_cs: str | None = None
+    inv_donor_cs: str | None = None
+    inv_min_dust_sentinel_wei: int = 1
+    if validated["execute_inventory_onchain"]:
+        inv_exec_contract, inv_min_dust_sentinel_wei = deploy_and_configure_inventory_executor(
+            w3,
+            owner=owner,
+            operator_cs=operator_cs,
+            guardian_cs=Web3.to_checksum_address(guardian.address),
+            treasury_cs=Web3.to_checksum_address(treasury.address),
+            revenue_sink_cs=Web3.to_checksum_address(revenue_sink.address),
+            reth_cs=reth_cs,
+            artifacts_dir=resolved_artifacts,
+            checksum_minipools=checksum_minipools,
+            target_bribe_cap_wei=target_contract_bribe_cap,
+        )
+        inv_exec_addr_cs = Web3.to_checksum_address(inv_exec_contract.address)
+        inv_executor_cs = inv_exec_addr_cs
+        inv_reth_target: int = validated["inventory_reth_wei"]
+        if inv_reth_target < probe_size + inv_min_dust_sentinel_wei:
+            raise ValueError(
+                f"inventory_reth_wei ({inv_reth_target}) must be >= probe_size_reth_wei "
+                f"({probe_size}) + minDustSentinelWei ({inv_min_dust_sentinel_wei})"
+            )
+        inv_pre_eth = int(w3.eth.get_balance(inv_exec_addr_cs))
+        if inv_pre_eth != 0:
+            raise RuntimeError(f"inventory executor must start with 0 wei ETH, got {inv_pre_eth}")
+        inv_donor_cs = fund_inventory_executor_reth_from_non_dex_donor(
+            w3,
+            reth_contract=reth_contract,
+            inventory_executor_cs=inv_exec_addr_cs,
+            amount_wei=inv_reth_target,
+            donor_candidates=(
+                NON_DEX_RETH_DONOR_CANDIDATES
+                if inventory_donor_candidates is None
+                else inventory_donor_candidates
+            ),
+            forbidden_dex_addresses=(ekubo_cs, univ4_cs),
+        )
+        inventory_target_cs = inv_exec_addr_cs
 
     # Capture clean parent snapshot shared by all 3 isolated regime scenarios.
     active_snapshot = _rpc_request(w3, "evm_snapshot", [])
@@ -1486,6 +1946,32 @@ def run_dynamic_pbs_drill_on_w3(
                     min_net_eth_after_bribe_wei=min_net_inv,
                     minipools=resolved_minipools,
                 )
+                if inv_exec_contract is not None:
+                    expected_abi_calldata = _encode_calldata(
+                        inv_exec_contract.functions.executeInventoryBurnExact(
+                            (
+                                deadline,
+                                probe_size,
+                                eth_redeemed_wei,
+                                resolved_bribe,
+                                min_net_inv,
+                                checksum_minipools,
+                            )
+                        )
+                    )
+                    if expected_abi_calldata.lower() != calldata.lower():
+                        raise RuntimeError(
+                            "encode_inventory_burn_exact_calldata diverged from Solidity ABI"
+                        )
+                access_list = []
+                if validated["execute_inventory_onchain"] and use_access_list:
+                    access_list = _build_inventory_access_list(
+                        w3,
+                        sender_cs=operator_cs,
+                        target_cs=inventory_target_cs,
+                        calldata=calldata,
+                        coinbase_cs=coinbase_cs,
+                    )
                 raw_bytes, raw_hex = _sign_eip1559_tx(
                     operator,
                     chain_id=ETHEREUM_MAINNET_CHAIN_ID,
@@ -1495,6 +1981,7 @@ def run_dynamic_pbs_drill_on_w3(
                     gas_limit=_DEFAULT_BUNDLE_GAS_LIMIT,
                     max_fee_per_gas_wei=_max_fee,
                     max_priority_fee_per_gas_wei=0,
+                    access_list=access_list or None,
                 )
                 all_raw_txs.append(raw_hex)
                 env = PbsBundleEnvelope(
@@ -1520,7 +2007,7 @@ def run_dynamic_pbs_drill_on_w3(
                     {
                         "envelope": env,
                         "raw_bytes": raw_bytes,
-                        "access_list": [],
+                        "access_list": access_list,
                         "path": "executeInventoryBurnExact",
                         "intent_calldata_parity": None,
                     }
@@ -1634,6 +2121,7 @@ def run_dynamic_pbs_drill_on_w3(
         execution_dict: dict[str, Any]
         sim_verdict_dict: dict[str, Any] | None = None
         scenario_passed = False
+        inventory_execution_executed: bool | None = None
 
         if selection.admitted and selection.executor_mode in (
             "atomic_wsteth_two_hop",
@@ -1895,28 +2383,67 @@ def run_dynamic_pbs_drill_on_w3(
                 and block_base_fee == scen_base_fee
             )
         elif selection.admitted and selection.executor_mode == "inventory":
-            latest_after = int(w3.eth.get_block("latest")["number"])
-            state_unchanged = latest_after == state_block_number
             blocked_modes = {item.get("competing_executor_mode") for item in competing_checks}
             both_atomic_blocked = {
                 "atomic_ekubo",
                 "atomic_wsteth_two_hop",
             }.issubset(blocked_modes) and competing_all_blocked
-            execution_dict = {
-                "executed_on_fork": False,
-                "path": built_state["path"],
-                "inventory_envelope_validated": True,
-                "state_block_unchanged": state_unchanged,
-                "both_competing_atomic_routes_blocked": both_atomic_blocked,
-            }
-            scenario_passed = bool(
-                selection.admitted
-                and selection.ledger_locked
-                and selection_seal_ok
-                and state_unchanged
-                and both_atomic_blocked
-                and ledger_summary["self_bid_collisions_admitted"] == 0
-            )
+            if validated["execute_inventory_onchain"]:
+                if inv_executor_cs is None:
+                    raise RuntimeError(
+                        "inventory executor not deployed despite execute_inventory_onchain=True"
+                    )
+                inv_built_env: PbsBundleEnvelope = built_state["envelope"]
+                inv_raw_bytes: bytes = built_state["raw_bytes"]
+                inv_access_list: list[dict[str, Any]] = built_state["access_list"]
+                execution_dict, sim_verdict_dict, inv_exec_ok = (
+                    execute_and_verify_inventory_burn_on_w3(
+                        w3,
+                        reth_contract=reth_contract,
+                        reth_cs=reth_cs,
+                        inventory_executor_cs=inv_executor_cs,
+                        operator_cs=operator_cs,
+                        coinbase_cs=coinbase_cs,
+                        raw_tx_bytes=inv_raw_bytes,
+                        built_envelope=inv_built_env,
+                        policy=policy,
+                        probe_size_reth_wei=probe_size,
+                        min_eth_out_wei=eth_redeemed_wei,
+                        bribe_wei=resolved_bribe,
+                        min_dust_sentinel_wei=inv_min_dust_sentinel_wei,
+                        scen_base_fee_wei=scen_base_fee,
+                        access_list_used=inv_access_list,
+                        path_name=str(built_state["path"]),
+                    )
+                )
+                execution_dict["both_competing_atomic_routes_blocked"] = both_atomic_blocked
+                inventory_execution_executed = True
+                scenario_passed = bool(
+                    selection.admitted
+                    and selection.ledger_locked
+                    and selection_seal_ok
+                    and inv_exec_ok
+                    and both_atomic_blocked
+                    and ledger_summary["self_bid_collisions_admitted"] == 0
+                )
+            else:
+                latest_after = int(w3.eth.get_block("latest")["number"])
+                state_unchanged = latest_after == state_block_number
+                execution_dict = {
+                    "executed_on_fork": False,
+                    "path": built_state["path"],
+                    "inventory_envelope_validated": True,
+                    "state_block_unchanged": state_unchanged,
+                    "both_competing_atomic_routes_blocked": both_atomic_blocked,
+                }
+                scenario_passed = bool(
+                    selection.admitted
+                    and selection.ledger_locked
+                    and selection_seal_ok
+                    and state_unchanged
+                    and both_atomic_blocked
+                    and ledger_summary["self_bid_collisions_admitted"] == 0
+                )
         else:
             execution_dict = {
                 "executed_on_fork": False,
@@ -1927,6 +2454,11 @@ def run_dynamic_pbs_drill_on_w3(
                     else ["no_eligible_route"]
                 ),
             }
+            if (
+                validated["execute_inventory_onchain"]
+                and scenario_name == "regime_high_base_fee_inventory"
+            ):
+                inventory_execution_executed = False
             scenario_passed = False
 
         scenario_record: dict[str, Any] = {
@@ -1945,6 +2477,8 @@ def run_dynamic_pbs_drill_on_w3(
             "passed": scenario_passed,
             **_authority_flags(),
         }
+        if inventory_execution_executed is not None:
+            scenario_record["execution_executed"] = inventory_execution_executed
         if explicit_route_isolation:
             scenario_record["explicit_route_isolation"] = True
             scenario_record["natural_regime_winner"] = False
@@ -2065,6 +2599,7 @@ def run_dynamic_pbs_drill_on_w3(
         "atomic_ekubo": None,
         "atomic_wsteth_two_hop": None,
     }
+    executed_inventory_gas_used: int | None = None
     executed_modes: set[str] = set()
     for scen in scenarios_out.values():
         if (
@@ -2080,6 +2615,8 @@ def run_dynamic_pbs_drill_on_w3(
                     and executed_atomic_gas_used[exec_mode] is None
                 ):
                     executed_atomic_gas_used[exec_mode] = int(scen["execution"]["gas_used"])
+                elif exec_mode == "inventory" and executed_inventory_gas_used is None:
+                    executed_inventory_gas_used = int(scen["execution"]["gas_used"])
 
     selected_modes = [scen["pbs_selection"]["executor_mode"] for scen in scenarios_out.values()]
     total_collisions_admitted = sum(
@@ -2158,6 +2695,19 @@ def run_dynamic_pbs_drill_on_w3(
             "wsteth_address": normalize_address(wsteth_cs),
             "wsteth_code_sha256": sha256_hex(wsteth_code),
             "atomic_executor_address": normalize_address(executor_cs),
+            **(
+                {
+                    "inventory_executor_address": normalize_address(inv_executor_cs),
+                    "inventory_reth_donor_address": normalize_address(inv_donor_cs),
+                    "inventory_min_dust_sentinel_wei": inv_min_dust_sentinel_wei,
+                }
+                if (
+                    validated["execute_inventory_onchain"]
+                    and inv_executor_cs is not None
+                    and inv_donor_cs is not None
+                )
+                else {}
+            ),
             "exchange_rate_wad": str(exchange_rate_wad),
             "exchange_rate_source": rate_source,
             "probe_size_reth_wei": str(probe_size),
@@ -2167,6 +2717,16 @@ def run_dynamic_pbs_drill_on_w3(
             "inventory_refill_cost_bps": refill_bps,
             "auto_bracket_crossover": validated["auto_bracket_crossover"],
         },
+        **(
+            {
+                "deployed_contracts": {
+                    "atomic_executor": normalize_address(executor_cs),
+                    "inventory_executor": normalize_address(inv_executor_cs),
+                }
+            }
+            if validated["execute_inventory_onchain"] and inv_executor_cs is not None
+            else {}
+        ),
         "live_quotes_and_crossovers": {
             "direct_single_quote": direct_quote,
             "wsteth_two_hop_quote": twohop_quote,
@@ -2198,6 +2758,22 @@ def run_dynamic_pbs_drill_on_w3(
             "self_bid_collisions_admitted": total_collisions_admitted,
             "self_bid_collisions_prevented": total_collisions_prevented,
             "raw_signed_tx_redacted": True,
+            **(
+                {
+                    "all_three_paths_executed_onchain": {
+                        "atomic_wsteth_two_hop",
+                        "atomic_ekubo",
+                        "inventory",
+                    }.issubset(executed_modes),
+                    **(
+                        {"executed_inventory_gas_used": executed_inventory_gas_used}
+                        if executed_inventory_gas_used is not None
+                        else {}
+                    ),
+                }
+                if validated["execute_inventory_onchain"]
+                else {}
+            ),
             **(
                 {
                     "both_atomic_paths_selected_naturally": both_atomic_paths_selected_naturally,
@@ -2278,6 +2854,7 @@ def run_reth_dynamic_pbs_drill(
     slow_inclusion_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
     revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
     verify_both_atomic_paths: bool = False,
+    execute_inventory_onchain: bool = False,
 ) -> dict[str, Any]:
     """Validate parameters, spin up loopback Osaka Anvil fork, run regimes, write JSON."""
     validated = validate_dynamic_drill_params(
@@ -2302,6 +2879,7 @@ def run_reth_dynamic_pbs_drill(
         slow_inclusion_lag_blocks=slow_inclusion_lag_blocks,
         revert_share_of_miss_bps=revert_share_of_miss_bps,
         verify_both_atomic_paths=verify_both_atomic_paths,
+        execute_inventory_onchain=execute_inventory_onchain,
     )
     active_rust_bridge: RustArbiterBridge | None = (
         init_rust_arbiter_bridge() if validated["rust_arbiter_verify"] else None
@@ -2356,6 +2934,7 @@ def run_reth_dynamic_pbs_drill(
             slow_inclusion_lag_blocks=validated["slow_inclusion_lag_blocks"],
             revert_share_of_miss_bps=validated["revert_share_of_miss_bps"],
             verify_both_atomic_paths=validated["verify_both_atomic_paths"],
+            execute_inventory_onchain=validated["execute_inventory_onchain"],
         )
     finally:
         commands.stop_anvil(proc, container_name)
@@ -2460,6 +3039,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "to verify both atomic paths on Osaka Anvil without fabricating quotes."
         ),
     )
+    parser.add_argument(
+        "--execute-inventory-onchain",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: deploy OasisInventoryBurnExecutor, fund from a non-DEX Ethereum Mainnet "
+            "rETH vault before snapshotting, and execute executeInventoryBurnExact on Osaka "
+            "Anvil in regime_high_base_fee_inventory with 0-wei residual and warm dust sentinel "
+            "verification."
+        ),
+    )
     parser.add_argument("--out", type=Path, required=True)
     return parser
 
@@ -2494,6 +3084,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         slow_inclusion_lag_blocks=args.slow_inclusion_lag_blocks,
         revert_share_of_miss_bps=args.revert_share_of_miss_bps,
         verify_both_atomic_paths=args.verify_both_atomic_paths,
+        execute_inventory_onchain=args.execute_inventory_onchain,
     )
     print(
         f"Dynamic PBS drill complete: schema={report['schema']} "

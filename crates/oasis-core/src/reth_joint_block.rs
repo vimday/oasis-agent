@@ -50,6 +50,10 @@ use crate::wsteth_two_hop::{
 
 pub const RETH_JOINT_BLOCK_SCHEMA: &str = "oasis.rust-reth-joint-block.v1";
 pub const RETH_JOINT_BLOCK_COMPACT_SCHEMA: &str = "oasis.rust-reth-joint-block.compact.v1";
+pub const RETH_JOINT_BLOCK_VERDICT_SCHEMA: &str = "oasis.rust-reth-joint-block-verdict.v1";
+
+/// Canonical Ethereum Mainnet chain ID (all Rocket Pool rETH canonical pools live on L1).
+pub const ETHEREUM_MAINNET_CHAIN_ID: u64 = 1;
 
 /// Canonical Ethereum Mainnet Ekubo Core ETH/rETH 0.05% pool ID (`0x964a1828...`).
 pub const EKUBO_ETH_RETH_POOL_ID: &str =
@@ -586,6 +590,75 @@ pub struct RethJointBlockResponse {
     pub counts_toward_direct_5bps_gate: bool,
 }
 
+/// Compact primary winning route summary inside [`RethJointBlockVerdict`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RethJointBlockVerdictWinner {
+    pub route_family: RouteFamily,
+    pub route_id: String,
+    pub venue: String,
+    pub path_tier: PathTier,
+    pub gross_profit_wei: SignedU512,
+    pub gas_cost_wei: U512,
+    pub expected_net_profit_wei: SignedU512,
+    pub max_bid_capacity_wei: U512,
+    pub policy_max_bribe_wei: U512,
+    pub estimated_gas: u64,
+    pub is_eligible: bool,
+    pub lifecycle_calibrated: bool,
+}
+
+/// Compact direct + wstETH 2-hop probe quote summary inside [`RethJointBlockVerdict`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RethJointBlockWinningQuote {
+    pub direct_best_pool_id: Option<String>,
+    pub direct_best_eth_in_wei: Option<U256>,
+    pub direct_pools_quoted: usize,
+    pub two_hop_probe_eth_in_wei: Option<U256>,
+    pub two_hop_probe_wsteth_wei: Option<U256>,
+    pub two_hop_rungs_quoted: usize,
+    pub eth_redeemed_wei: U256,
+}
+
+/// Compact per-stress-regime verdict entry inside [`RethJointBlockVerdict`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RethJointBlockStressVerdict {
+    pub base_fee_wei: U256,
+    pub decision_sha256: String,
+    pub winner_route_family: Option<RouteFamily>,
+    pub winner_route_id: Option<String>,
+    pub winner_expected_net_profit_wei: Option<SignedU512>,
+    pub winner_policy_max_bribe_wei: Option<U512>,
+}
+
+/// Compact pairwise family base-fee crossover entry inside [`RethJointBlockVerdict`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RethJointBlockCrossoverVerdict {
+    pub family_a: &'static str,
+    pub family_b: &'static str,
+    pub crossover_base_fee_wei: Option<ExactRational>,
+}
+
+/// Hot-path slim verdict (`oasis.rust-reth-joint-block-verdict.v1`) emitted after executing
+/// the exact same 3-stage pure-integer Rust computation as [`RethJointBlockResponse`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RethJointBlockVerdict {
+    pub schema: &'static str,
+    pub chain_id: u64,
+    pub block_number: u64,
+    pub base_fee_wei: U256,
+    pub probe_size_reth_wei: U256,
+    pub decision_sha256: String,
+    pub has_winner: bool,
+    pub winner: Option<RethJointBlockVerdictWinner>,
+    pub winning_quote: RethJointBlockWinningQuote,
+    pub stress_verdicts: Vec<RethJointBlockStressVerdict>,
+    pub crossovers: Vec<RethJointBlockCrossoverVerdict>,
+    pub execution_eligible: bool,
+    pub release_permitted: bool,
+    pub promotion_evaluated: bool,
+    pub counts_toward_direct_5bps_gate: bool,
+}
+
 // --------------------------------------------------------------------------- core evaluator
 
 fn lifecycle_pool_key_for_candidate(cand: &RethBurnRouteCandidate) -> &str {
@@ -617,6 +690,7 @@ struct PreparedJointBlock {
     direct_quotes: Vec<DirectPoolQuote>,
     wsteth_resp: WstethTwoHopResponse,
     candidates: Vec<RethBurnRouteCandidate>,
+    candidate_lifecycle_calibrated: Vec<bool>,
     stress_base_fees_wei: Vec<StrictU256>,
     lifecycle_adjusted_pool_ids: Vec<String>,
 }
@@ -933,8 +1007,12 @@ fn prepare_reth_joint_block(
 
     // Apply optional pool_lifecycle_adjustments identically to `apply_lifecycle_to_candidate`.
     let mut adjusted_keys = BTreeSet::new();
+    let mut candidate_lifecycle_calibrated = vec![false; candidates.len()];
     if let Some(adjustments) = req.pool_lifecycle_adjustments.as_ref() {
-        for cand in &mut candidates {
+        for (cand, calibrated_flag) in candidates
+            .iter_mut()
+            .zip(candidate_lifecycle_calibrated.iter_mut())
+        {
             let key = lifecycle_pool_key_for_candidate(cand).to_owned();
             if let Some(adj) = adjustments.get(&key) {
                 cand.win_prob_bps = adj.win_prob_bps;
@@ -951,6 +1029,7 @@ fn prepare_reth_joint_block(
                     } else {
                         cand.revert_gas_used
                     };
+                *calibrated_flag = true;
                 adjusted_keys.insert(key);
             }
         }
@@ -971,6 +1050,7 @@ fn prepare_reth_joint_block(
         direct_quotes,
         wsteth_resp,
         candidates,
+        candidate_lifecycle_calibrated,
         stress_base_fees_wei: req.stress_base_fees_wei,
         lifecycle_adjusted_pool_ids: adjusted_keys.into_iter().collect(),
     })
@@ -2212,30 +2292,21 @@ fn push_compact_decision_hdr(out: &mut String, dec: &CompactDecisionSealed) {
 /// Evaluate request and serialize directly into `{"ok":true,"result":...}` JSON,
 /// emitting the turbo compact positional + string/crossover-interned wire format when
 /// `req.compact_wire == Some(true)`.
-pub fn evaluate_reth_joint_block_wire_json(
+/// Shared 3-stage evaluated core consumed by BOTH the full compact-wire serializer and the
+/// hot-path slim-verdict kernel so there is zero logic duplication and zero divergence.
+struct ComputedJointBlockCore {
+    prepared: PreparedJointBlock,
+    eth_redeemed_wei: U256,
+    precomps: Vec<CandPrecomp>,
+    xovers: XoverTab,
+    primary_dec: CompactDecisionSealed,
+    stress_decs: Vec<CompactDecisionSealed>,
+    family_crossovers: Vec<(&'static str, &'static str, usize)>,
+}
+
+fn compute_reth_joint_block_core(
     req: RethJointBlockRequest,
-) -> Result<String, RethJointBlockError> {
-    #[derive(Serialize)]
-    struct OkWrap<T: Serialize> {
-        ok: bool,
-        result: T,
-    }
-
-    let use_compact = req.compact_wire.unwrap_or(false);
-    if !use_compact {
-        let resp = evaluate_reth_joint_block_inner(req, false)?;
-        return serde_json::to_string(&OkWrap {
-            ok: true,
-            result: &resp,
-        })
-        .map_err(|_| {
-            RethJointBlockError::InvalidInput("response serialization failed".to_owned())
-        });
-    }
-
-    // Turbo single-pass compact wire path: zero intermediate JSON serialization,
-    // interned string & crossover tables, native arbitrary-precision JSON integers,
-    // zero-allocation Copy arbiter metrics, and single pre-sized SHA-256 buffer.
+) -> Result<ComputedJointBlockCore, RethJointBlockError> {
     let prepared = prepare_reth_joint_block(req, false)?;
     let validated_candidates = &prepared.candidates;
 
@@ -2320,7 +2391,7 @@ pub fn evaluate_reth_joint_block_wire_json(
         )?);
     }
 
-    let mut family_crossovers: Vec<(String, usize)> = Vec::new();
+    let mut family_crossovers: Vec<(&'static str, &'static str, usize)> = Vec::new();
     if prepared.include_crossovers {
         let mut best_idx_by_fam: BTreeMap<&'static str, (usize, U512)> = BTreeMap::new();
         for (idx, cand) in validated_candidates.iter().enumerate() {
@@ -2351,12 +2422,385 @@ pub fn evaluate_reth_joint_block_wire_json(
             for j in (i + 1)..families.len() {
                 let (fam_a, idx_a) = families[i];
                 let (fam_b, idx_b) = families[j];
-                let pair_key = format!("{fam_a}__vs__{fam_b}");
                 let x_idx = xovers.get_or_compute(idx_a, idx_b, validated_candidates, false)?;
-                family_crossovers.push((pair_key, x_idx));
+                family_crossovers.push((fam_a, fam_b, x_idx));
             }
         }
     }
+
+    Ok(ComputedJointBlockCore {
+        prepared,
+        eth_redeemed_wei,
+        precomps,
+        xovers,
+        primary_dec,
+        stress_decs,
+        family_crossovers,
+    })
+}
+
+struct WinningQuoteSummary<'a> {
+    direct_best_pool_id: Option<&'a str>,
+    direct_best_eth_in_wei: Option<U256>,
+    direct_pools_quoted: usize,
+    two_hop_probe_eth_in_wei: Option<U256>,
+    two_hop_probe_wsteth_wei: Option<U256>,
+    two_hop_rungs_quoted: usize,
+    eth_redeemed_wei: U256,
+}
+
+fn extract_winning_quote_summary<'a>(
+    prepared: &'a PreparedJointBlock,
+    eth_redeemed_wei: U256,
+) -> Result<WinningQuoteSummary<'a>, RethJointBlockError> {
+    let mut direct_pools_quoted: usize = 0;
+    let mut best_direct: Option<(&'a str, U256)> = None;
+    for dq in &prepared.direct_quotes {
+        if dq.status == "quoted"
+            && let Some(eth_in) = dq.eth_in_wei
+        {
+            direct_pools_quoted += 1;
+            let replace = match best_direct {
+                None => true,
+                Some((best_pid, best_eth)) => (eth_in, dq.pool_id.as_str()) < (best_eth, best_pid),
+            };
+            if replace {
+                best_direct = Some((dq.pool_id.as_str(), eth_in));
+            }
+        }
+    }
+
+    let mut two_hop_rungs_quoted: usize = 0;
+    let mut probe_eth_in: Option<U256> = None;
+    let mut probe_wsteth: Option<U256> = None;
+    let mut found_probe = false;
+    for row in &prepared.wsteth_resp.results {
+        if row.status == "quoted" {
+            two_hop_rungs_quoted += 1;
+        }
+        if !found_probe && row.reth_out_wei == prepared.probe_size_reth_wei {
+            found_probe = true;
+            probe_eth_in = row.eth_in_wei;
+            probe_wsteth = row.wsteth_intermediate_wei;
+        }
+    }
+    if !found_probe {
+        return Err(RethJointBlockError::InvalidInput(format!(
+            "wsteth_two_hop.reth_out_sizes_wei missing probe_size_reth_wei {}",
+            prepared.probe_size_reth_wei
+        )));
+    }
+
+    Ok(WinningQuoteSummary {
+        direct_best_pool_id: best_direct.map(|(pid, _)| pid),
+        direct_best_eth_in_wei: best_direct.map(|(_, eth)| eth),
+        direct_pools_quoted,
+        two_hop_probe_eth_in_wei: probe_eth_in,
+        two_hop_probe_wsteth_wei: probe_wsteth,
+        two_hop_rungs_quoted,
+        eth_redeemed_wei,
+    })
+}
+
+fn write_verdict_json(
+    out: &mut String,
+    core: &ComputedJointBlockCore,
+) -> Result<(), RethJointBlockError> {
+    let prepared = &core.prepared;
+    let wq = extract_winning_quote_summary(prepared, core.eth_redeemed_wei)?;
+    let primary_winner = core.primary_dec.ranked.first();
+    let has_winner = primary_winner.is_some();
+
+    out.push_str("{\"schema\":\"");
+    out.push_str(RETH_JOINT_BLOCK_VERDICT_SCHEMA);
+    out.push_str("\",\"chain_id\":");
+    push_u64_dec(out, ETHEREUM_MAINNET_CHAIN_ID);
+    out.push_str(",\"block_number\":");
+    push_u64_dec(out, prepared.block_number);
+    out.push_str(",\"base_fee_wei\":");
+    push_compact_u256(out, prepared.base_fee_wei);
+    out.push_str(",\"probe_size_reth_wei\":");
+    push_compact_u256(out, prepared.probe_size_reth_wei);
+    out.push_str(",\"decision_sha256\":\"");
+    if let Ok(hex) = std::str::from_utf8(&core.primary_dec.decision_sha256) {
+        out.push_str(hex);
+    }
+    out.push_str("\",\"has_winner\":");
+    push_json_bool(out, has_winner);
+    out.push_str(",\"winner\":");
+    match primary_winner {
+        None => out.push_str("null"),
+        Some(sel) => {
+            let cand = &prepared.candidates[sel.cand_idx];
+            let pre = &core.precomps[sel.cand_idx];
+            let cal = prepared.candidate_lifecycle_calibrated[sel.cand_idx];
+            out.push_str("{\"route_family\":");
+            push_json_escaped_str(out, cand.route_family.as_str());
+            out.push_str(",\"route_id\":");
+            push_json_escaped_str(out, &cand.route_id);
+            out.push_str(",\"venue\":");
+            push_json_escaped_str(out, &cand.venue);
+            out.push_str(",\"path_tier\":");
+            push_json_escaped_str(out, cand.path_tier.as_str());
+            out.push_str(",\"gross_profit_wei\":");
+            push_compact_signed_u512(out, pre.gross_spread_wei);
+            out.push_str(",\"gas_cost_wei\":");
+            push_compact_u512(out, sel.gas_cost_wei);
+            out.push_str(",\"expected_net_profit_wei\":");
+            push_compact_signed_u512(out, sel.ev_floor_wei);
+            out.push_str(",\"max_bid_capacity_wei\":");
+            push_compact_u512(out, sel.raw_max_bid_capacity_wei);
+            out.push_str(",\"policy_max_bribe_wei\":");
+            push_compact_u512(out, sel.policy_max_bribe_wei);
+            out.push_str(",\"estimated_gas\":");
+            push_u64_dec(out, cand.gas_used);
+            out.push_str(",\"is_eligible\":");
+            push_json_bool(out, sel.eligible);
+            out.push_str(",\"lifecycle_calibrated\":");
+            push_json_bool(out, cal);
+            out.push('}');
+        }
+    }
+
+    out.push_str(",\"winning_quote\":{\"direct_best_pool_id\":");
+    match wq.direct_best_pool_id {
+        Some(pid) => push_json_escaped_str(out, pid),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"direct_best_eth_in_wei\":");
+    push_compact_opt_u256(out, wq.direct_best_eth_in_wei);
+    out.push_str(",\"direct_pools_quoted\":");
+    push_u64_dec(out, wq.direct_pools_quoted as u64);
+    out.push_str(",\"two_hop_probe_eth_in_wei\":");
+    push_compact_opt_u256(out, wq.two_hop_probe_eth_in_wei);
+    out.push_str(",\"two_hop_probe_wsteth_wei\":");
+    push_compact_opt_u256(out, wq.two_hop_probe_wsteth_wei);
+    out.push_str(",\"two_hop_rungs_quoted\":");
+    push_u64_dec(out, wq.two_hop_rungs_quoted as u64);
+    out.push_str(",\"eth_redeemed_wei\":");
+    push_compact_u256(out, wq.eth_redeemed_wei);
+    out.push_str("},\"stress_verdicts\":[");
+
+    for (idx, sd) in core.stress_decs.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"base_fee_wei\":");
+        push_compact_u256(out, sd.base_fee_wei);
+        out.push_str(",\"decision_sha256\":\"");
+        if let Ok(hex) = std::str::from_utf8(&sd.decision_sha256) {
+            out.push_str(hex);
+        }
+        match sd.ranked.first() {
+            None => {
+                out.push_str(
+                    "\",\"winner_route_family\":null,\"winner_route_id\":null,\
+                     \"winner_expected_net_profit_wei\":null,\"winner_policy_max_bribe_wei\":null}",
+                );
+            }
+            Some(sel) => {
+                let cand = &prepared.candidates[sel.cand_idx];
+                out.push_str("\",\"winner_route_family\":");
+                push_json_escaped_str(out, cand.route_family.as_str());
+                out.push_str(",\"winner_route_id\":");
+                push_json_escaped_str(out, &cand.route_id);
+                out.push_str(",\"winner_expected_net_profit_wei\":");
+                push_compact_signed_u512(out, sel.ev_floor_wei);
+                out.push_str(",\"winner_policy_max_bribe_wei\":");
+                push_compact_u512(out, sel.policy_max_bribe_wei);
+                out.push('}');
+            }
+        }
+    }
+
+    out.push_str("],\"crossovers\":[");
+    for (idx, &(fam_a, fam_b, x_idx)) in core.family_crossovers.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let xover = &core.xovers.items[x_idx];
+        out.push_str("{\"family_a\":");
+        push_json_escaped_str(out, fam_a);
+        out.push_str(",\"family_b\":");
+        push_json_escaped_str(out, fam_b);
+        out.push_str(",\"crossover_base_fee_wei\":");
+        match xover.crossover_exact_wei {
+            None => out.push_str("null"),
+            Some(r) => {
+                out.push_str("{\"numerator\":");
+                push_compact_signed_u512(out, r.numerator);
+                out.push_str(",\"denominator\":");
+                push_u64_dec(out, r.denominator);
+                out.push('}');
+            }
+        }
+        out.push('}');
+    }
+    out.push_str(
+        "],\"execution_eligible\":false,\"release_permitted\":false,\
+         \"promotion_evaluated\":false,\"counts_toward_direct_5bps_gate\":false}",
+    );
+    Ok(())
+}
+
+/// Evaluate all three rETH joint-block stages and return a typed [`RethJointBlockVerdict`].
+pub fn evaluate_reth_joint_block_verdict(
+    req: &RethJointBlockRequest,
+) -> Result<RethJointBlockVerdict, RethJointBlockError> {
+    let core = compute_reth_joint_block_core(req.clone())?;
+    let prepared = &core.prepared;
+    let wq = extract_winning_quote_summary(prepared, core.eth_redeemed_wei)?;
+
+    let decision_sha256 = std::str::from_utf8(&core.primary_dec.decision_sha256)
+        .map_err(|_| RethJointBlockError::InvalidInput("invalid sha256 utf8".to_owned()))?
+        .to_owned();
+
+    let winner = core.primary_dec.ranked.first().map(|sel| {
+        let cand = &prepared.candidates[sel.cand_idx];
+        let pre = &core.precomps[sel.cand_idx];
+        RethJointBlockVerdictWinner {
+            route_family: cand.route_family,
+            route_id: cand.route_id.clone(),
+            venue: cand.venue.clone(),
+            path_tier: cand.path_tier,
+            gross_profit_wei: pre.gross_spread_wei,
+            gas_cost_wei: sel.gas_cost_wei,
+            expected_net_profit_wei: sel.ev_floor_wei,
+            max_bid_capacity_wei: sel.raw_max_bid_capacity_wei,
+            policy_max_bribe_wei: sel.policy_max_bribe_wei,
+            estimated_gas: cand.gas_used,
+            is_eligible: sel.eligible,
+            lifecycle_calibrated: prepared.candidate_lifecycle_calibrated[sel.cand_idx],
+        }
+    });
+
+    let mut stress_verdicts = Vec::with_capacity(core.stress_decs.len());
+    for sd in &core.stress_decs {
+        let s_sha = std::str::from_utf8(&sd.decision_sha256)
+            .map_err(|_| RethJointBlockError::InvalidInput("invalid sha256 utf8".to_owned()))?
+            .to_owned();
+        let (wf, wr, wnet, wbribe) = match sd.ranked.first() {
+            None => (None, None, None, None),
+            Some(sel) => {
+                let cand = &prepared.candidates[sel.cand_idx];
+                (
+                    Some(cand.route_family),
+                    Some(cand.route_id.clone()),
+                    Some(sel.ev_floor_wei),
+                    Some(sel.policy_max_bribe_wei),
+                )
+            }
+        };
+        stress_verdicts.push(RethJointBlockStressVerdict {
+            base_fee_wei: sd.base_fee_wei,
+            decision_sha256: s_sha,
+            winner_route_family: wf,
+            winner_route_id: wr,
+            winner_expected_net_profit_wei: wnet,
+            winner_policy_max_bribe_wei: wbribe,
+        });
+    }
+
+    let mut crossovers = Vec::with_capacity(core.family_crossovers.len());
+    for &(fam_a, fam_b, x_idx) in &core.family_crossovers {
+        crossovers.push(RethJointBlockCrossoverVerdict {
+            family_a: fam_a,
+            family_b: fam_b,
+            crossover_base_fee_wei: core.xovers.items[x_idx].crossover_exact_wei,
+        });
+    }
+
+    Ok(RethJointBlockVerdict {
+        schema: RETH_JOINT_BLOCK_VERDICT_SCHEMA,
+        chain_id: ETHEREUM_MAINNET_CHAIN_ID,
+        block_number: prepared.block_number,
+        base_fee_wei: prepared.base_fee_wei,
+        probe_size_reth_wei: prepared.probe_size_reth_wei,
+        decision_sha256,
+        has_winner: winner.is_some(),
+        winner,
+        winning_quote: RethJointBlockWinningQuote {
+            direct_best_pool_id: wq.direct_best_pool_id.map(str::to_owned),
+            direct_best_eth_in_wei: wq.direct_best_eth_in_wei,
+            direct_pools_quoted: wq.direct_pools_quoted,
+            two_hop_probe_eth_in_wei: wq.two_hop_probe_eth_in_wei,
+            two_hop_probe_wsteth_wei: wq.two_hop_probe_wsteth_wei,
+            two_hop_rungs_quoted: wq.two_hop_rungs_quoted,
+            eth_redeemed_wei: wq.eth_redeemed_wei,
+        },
+        stress_verdicts,
+        crossovers,
+        execution_eligible: false,
+        release_permitted: false,
+        promotion_evaluated: false,
+        counts_toward_direct_5bps_gate: false,
+    })
+}
+
+/// Evaluate all three rETH joint-block stages from raw request JSON and return ONLY the
+/// compact zero-float slim verdict JSON (`oasis.rust-reth-joint-block-verdict.v1`).
+pub fn evaluate_reth_joint_block_verdict_json(
+    request_json: &str,
+) -> Result<String, RethJointBlockError> {
+    let req: RethJointBlockRequest = serde_json::from_str(request_json)
+        .map_err(|err| RethJointBlockError::InvalidInput(err.to_string()))?;
+    let core = compute_reth_joint_block_core(req)?;
+    let mut out = String::with_capacity(2_560);
+    write_verdict_json(&mut out, &core)?;
+    Ok(out)
+}
+
+/// FFI wire wrapper emitting `{"ok":true,"result":<slim verdict JSON>}` in one pre-sized buffer.
+pub fn evaluate_reth_joint_block_verdict_wire_json(
+    request_json: &str,
+) -> Result<String, RethJointBlockError> {
+    let req: RethJointBlockRequest = serde_json::from_str(request_json)
+        .map_err(|err| RethJointBlockError::InvalidInput(err.to_string()))?;
+    let core = compute_reth_joint_block_core(req)?;
+    let mut out = String::with_capacity(2_600);
+    out.push_str("{\"ok\":true,\"result\":");
+    write_verdict_json(&mut out, &core)?;
+    out.push('}');
+    Ok(out)
+}
+
+pub fn evaluate_reth_joint_block_wire_json(
+    req: RethJointBlockRequest,
+) -> Result<String, RethJointBlockError> {
+    #[derive(Serialize)]
+    struct OkWrap<T: Serialize> {
+        ok: bool,
+        result: T,
+    }
+
+    let use_compact = req.compact_wire.unwrap_or(false);
+    if !use_compact {
+        let resp = evaluate_reth_joint_block_inner(req, false)?;
+        return serde_json::to_string(&OkWrap {
+            ok: true,
+            result: &resp,
+        })
+        .map_err(|_| {
+            RethJointBlockError::InvalidInput("response serialization failed".to_owned())
+        });
+    }
+
+    // Turbo single-pass compact wire path: zero intermediate JSON serialization,
+    // interned string & crossover tables, native arbitrary-precision JSON integers,
+    // zero-allocation Copy arbiter metrics, and single pre-sized SHA-256 buffer.
+    let core = compute_reth_joint_block_core(req)?;
+    let prepared = &core.prepared;
+    let validated_candidates = &prepared.candidates;
+    let eth_redeemed_wei = core.eth_redeemed_wei;
+    let precomps = &core.precomps;
+    let xovers = &core.xovers;
+    let primary_dec = &core.primary_dec;
+    let stress_decs = &core.stress_decs;
+    let family_crossovers: Vec<(String, usize)> = core
+        .family_crossovers
+        .iter()
+        .map(|&(fam_a, fam_b, x_idx)| (format!("{fam_a}__vs__{fam_b}"), x_idx))
+        .collect();
 
     let mut strtab = StrTab::with_capacity(32);
     let mut out = String::with_capacity(13_312);
@@ -2636,11 +3080,11 @@ pub fn evaluate_reth_joint_block_wire_json(
     let mut a_ef = String::with_capacity(total_evals * 6);
 
     out.push_str("],[");
-    push_compact_decision_hdr(&mut out, &primary_dec);
+    push_compact_decision_hdr(&mut out, primary_dec);
     for m in primary_dec.ranked.iter().chain(primary_dec.rejected.iter()) {
         push_flat_eval_metric(&mut a_eu, &mut a_es, &mut a_ef, m, &mut strtab);
     }
-    for sd in &stress_decs {
+    for sd in stress_decs {
         out.push(',');
         push_compact_decision_hdr(&mut out, sd);
         for m in sd.ranked.iter().chain(sd.rejected.iter()) {
@@ -3396,6 +3840,240 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("block_hash")
+        );
+    }
+
+    #[test]
+    fn joint_block_verdict_matches_full_response_and_json_bit_for_bit() {
+        let req_val = sample_request_json();
+        let req_str = serde_json::to_string(&req_val).unwrap();
+        let req: RethJointBlockRequest = serde_json::from_str(&req_str).unwrap();
+
+        let full = evaluate_reth_joint_block(&req).unwrap();
+        let verdict = evaluate_reth_joint_block_verdict(&req).unwrap();
+        let verdict_json = evaluate_reth_joint_block_verdict_json(&req_str).unwrap();
+        let wire_json = evaluate_reth_joint_block_verdict_wire_json(&req_str).unwrap();
+        assert_eq!(
+            wire_json,
+            format!("{{\"ok\":true,\"result\":{verdict_json}}}")
+        );
+
+        // Lock schema, chain_id, and authority flags.
+        assert_eq!(verdict.schema, RETH_JOINT_BLOCK_VERDICT_SCHEMA);
+        assert_eq!(verdict.chain_id, ETHEREUM_MAINNET_CHAIN_ID);
+        assert_eq!(verdict.block_number, full.block_number);
+        assert_eq!(verdict.base_fee_wei, full.base_fee_wei);
+        assert_eq!(verdict.probe_size_reth_wei, full.probe_size_reth_wei);
+        assert_eq!(verdict.decision_sha256, full.decision.decision_sha256);
+        assert!(!verdict.execution_eligible);
+        assert!(!verdict.release_permitted);
+        assert!(!verdict.promotion_evaluated);
+        assert!(!verdict.counts_toward_direct_5bps_gate);
+
+        // Winner matches full decision.selected bit-for-bit.
+        let full_sel = full.decision.selected.as_ref().unwrap();
+        let w = verdict.winner.as_ref().unwrap();
+        assert!(verdict.has_winner);
+        assert_eq!(w.route_family, full_sel.route_family);
+        assert_eq!(w.route_id, full_sel.route_id);
+        assert_eq!(w.venue, full_sel.venue);
+        assert_eq!(w.path_tier, full_sel.path_tier);
+        assert_eq!(w.gross_profit_wei, full_sel.gross_spread_wei);
+        assert_eq!(w.gas_cost_wei, full_sel.gas_cost_wei);
+        assert_eq!(w.expected_net_profit_wei, full_sel.ev_floor_wei);
+        assert_eq!(w.max_bid_capacity_wei, full_sel.max_bid_capacity_wei);
+        assert_eq!(w.policy_max_bribe_wei, full_sel.policy_max_bribe_wei);
+        assert_eq!(w.estimated_gas, full_sel.candidate.gas_used);
+        assert_eq!(w.is_eligible, full_sel.eligible);
+        assert!(!w.lifecycle_calibrated);
+
+        // Winning quote matches direct + 2-hop probe quotes.
+        let expected_best_direct = full
+            .direct_quotes
+            .iter()
+            .filter(|dq| dq.status == "quoted" && dq.eth_in_wei.is_some())
+            .min_by(|a, b| {
+                (a.eth_in_wei.unwrap(), a.pool_id.as_str())
+                    .cmp(&(b.eth_in_wei.unwrap(), b.pool_id.as_str()))
+            })
+            .unwrap();
+        assert_eq!(
+            verdict.winning_quote.direct_best_pool_id.as_deref(),
+            Some(expected_best_direct.pool_id.as_str())
+        );
+        assert_eq!(
+            verdict.winning_quote.direct_best_eth_in_wei,
+            expected_best_direct.eth_in_wei
+        );
+        assert_eq!(
+            verdict.winning_quote.direct_pools_quoted,
+            full.direct_quotes
+                .iter()
+                .filter(|dq| dq.status == "quoted")
+                .count()
+        );
+        let probe_row = full
+            .wsteth_two_hop
+            .results
+            .iter()
+            .find(|r| r.reth_out_wei == full.probe_size_reth_wei)
+            .unwrap();
+        assert_eq!(
+            verdict.winning_quote.two_hop_probe_eth_in_wei,
+            probe_row.eth_in_wei
+        );
+        assert_eq!(
+            verdict.winning_quote.two_hop_probe_wsteth_wei,
+            probe_row.wsteth_intermediate_wei
+        );
+        assert_eq!(
+            verdict.winning_quote.two_hop_rungs_quoted,
+            full.wsteth_two_hop
+                .results
+                .iter()
+                .filter(|r| r.status == "quoted")
+                .count()
+        );
+        assert_eq!(
+            verdict.winning_quote.eth_redeemed_wei,
+            full.decision.eth_redeemed_wei
+        );
+
+        // Stress verdicts match full.stress_regimes in exact order.
+        assert_eq!(verdict.stress_verdicts.len(), full.stress_regimes.len());
+        for (sv, sr) in verdict
+            .stress_verdicts
+            .iter()
+            .zip(full.stress_regimes.iter())
+        {
+            assert_eq!(sv.base_fee_wei, sr.base_fee_wei);
+            assert_eq!(sv.decision_sha256, sr.decision_sha256);
+            assert_eq!(sv.winner_route_family, sr.selected_route_family);
+            assert_eq!(sv.winner_route_id, sr.selected_route_id);
+            assert_eq!(
+                sv.winner_expected_net_profit_wei,
+                sr.selected.as_ref().map(|s| s.ev_floor_wei)
+            );
+            assert_eq!(
+                sv.winner_policy_max_bribe_wei,
+                sr.selected.as_ref().map(|s| s.policy_max_bribe_wei)
+            );
+        }
+
+        // Crossovers match full.family_crossovers bit-for-bit.
+        assert_eq!(verdict.crossovers.len(), full.family_crossovers.len());
+        for xv in &verdict.crossovers {
+            let pair_key = format!("{}__vs__{}", xv.family_a, xv.family_b);
+            let full_x = full.family_crossovers.get(&pair_key).unwrap();
+            assert_eq!(xv.crossover_base_fee_wei, full_x.crossover_exact_wei);
+        }
+
+        // JSON parses cleanly with exact schema, zero float literals, and matching fields.
+        assert!(
+            !verdict_json.contains(".0") && !verdict_json.contains("e+"),
+            "verdict JSON must not contain float literals: {verdict_json}"
+        );
+        let parsed: Value = serde_json::from_str(&verdict_json).unwrap();
+        assert_eq!(parsed["schema"], RETH_JOINT_BLOCK_VERDICT_SCHEMA);
+        assert_eq!(parsed["chain_id"], 1);
+        assert_eq!(parsed["block_number"], BLK_NUM);
+        assert_eq!(parsed["decision_sha256"], full.decision.decision_sha256);
+        assert_eq!(parsed["has_winner"], true);
+        assert_eq!(parsed["winner"]["route_id"], full_sel.route_id);
+        assert_eq!(parsed["winner"]["lifecycle_calibrated"], false);
+        assert_eq!(parsed["execution_eligible"], false);
+        assert_eq!(parsed["release_permitted"], false);
+        assert_eq!(parsed["promotion_evaluated"], false);
+        assert_eq!(parsed["counts_toward_direct_5bps_gate"], false);
+        assert_eq!(
+            parsed["stress_verdicts"].as_array().unwrap().len(),
+            full.stress_regimes.len()
+        );
+        assert_eq!(
+            parsed["crossovers"].as_array().unwrap().len(),
+            full.family_crossovers.len()
+        );
+    }
+
+    #[test]
+    fn joint_block_verdict_lifecycle_winner_flip_and_no_winner_edge_cases() {
+        // 1. Lifecycle adjustments flip winner & set lifecycle_calibrated = true.
+        let mut cal_val = sample_request_json();
+        cal_val["pool_lifecycle_adjustments"] = json!({
+            EKUBO_ETH_RETH_POOL_ID: {
+                "win_prob_bps": 9_500,
+                "revert_prob_bps": 100,
+                "revert_gas_used": 95_000,
+                "opportunity_cost_wei": "12345"
+            },
+            c1_pool_id(): { "win_prob_bps": 1_000, "revert_prob_bps": 500 },
+            e8_pool_id(): { "win_prob_bps": 1_000, "revert_prob_bps": 500 },
+            UNIV4_WSTETH_RETH_PRIMARY_POOL_ID: { "win_prob_bps": 1_000, "revert_prob_bps": 500 },
+            UNIV4_WSTETH_RETH_SECONDARY_POOL_ID: { "win_prob_bps": 1_000, "revert_prob_bps": 500 },
+            "light_inventory": { "win_prob_bps": 1_000, "revert_prob_bps": 500 }
+        });
+        let cal_req_str = serde_json::to_string(&cal_val).unwrap();
+        let cal_req: RethJointBlockRequest = serde_json::from_str(&cal_req_str).unwrap();
+        let full_cal = evaluate_reth_joint_block(&cal_req).unwrap();
+        let verdict_cal = evaluate_reth_joint_block_verdict(&cal_req).unwrap();
+        assert_eq!(
+            verdict_cal.decision_sha256,
+            full_cal.decision.decision_sha256
+        );
+        let w = verdict_cal.winner.as_ref().unwrap();
+        assert!(w.lifecycle_calibrated);
+        assert_eq!(
+            w.expected_net_profit_wei,
+            full_cal.decision.selected.as_ref().unwrap().ev_floor_wei
+        );
+        let cal_json = evaluate_reth_joint_block_verdict_json(&cal_req_str).unwrap();
+        let parsed_cal: Value = serde_json::from_str(&cal_json).unwrap();
+        assert_eq!(parsed_cal["winner"]["lifecycle_calibrated"], true);
+        assert_eq!(
+            parsed_cal["decision_sha256"],
+            full_cal.decision.decision_sha256
+        );
+
+        // 2. Zero-winner block (astronomical min_net_profit_wei) + include_crossovers=false.
+        let mut no_win_val = sample_request_json();
+        no_win_val["min_net_profit_wei"] = json!("999999999999999999999999");
+        no_win_val["include_crossovers"] = json!(false);
+        let no_win_str = serde_json::to_string(&no_win_val).unwrap();
+        let no_win_req: RethJointBlockRequest = serde_json::from_str(&no_win_str).unwrap();
+        let full_nw = evaluate_reth_joint_block(&no_win_req).unwrap();
+        let verdict_nw = evaluate_reth_joint_block_verdict(&no_win_req).unwrap();
+        assert!(!verdict_nw.has_winner);
+        assert!(verdict_nw.winner.is_none());
+        assert!(verdict_nw.crossovers.is_empty());
+        assert_eq!(verdict_nw.decision_sha256, full_nw.decision.decision_sha256);
+        for sv in &verdict_nw.stress_verdicts {
+            assert!(sv.winner_route_family.is_none());
+            assert!(sv.winner_route_id.is_none());
+            assert!(sv.winner_expected_net_profit_wei.is_none());
+            assert!(sv.winner_policy_max_bribe_wei.is_none());
+        }
+        let nw_json: Value =
+            serde_json::from_str(&evaluate_reth_joint_block_verdict_json(&no_win_str).unwrap())
+                .unwrap();
+        assert_eq!(nw_json["has_winner"], false);
+        assert!(nw_json["winner"].is_null());
+        assert!(nw_json["crossovers"].as_array().unwrap().is_empty());
+
+        // 3. Fail-closed on malformed JSON, float, and unknown fields.
+        assert!(evaluate_reth_joint_block_verdict_json("not-json").is_err());
+        let mut bad_float = sample_request_json();
+        bad_float["probe_size_reth_wei"] = json!(1.5);
+        assert!(
+            evaluate_reth_joint_block_verdict_json(&serde_json::to_string(&bad_float).unwrap())
+                .is_err()
+        );
+        let mut bad_unknown = sample_request_json();
+        bad_unknown["rogue"] = json!(1);
+        assert!(
+            evaluate_reth_joint_block_verdict_json(&serde_json::to_string(&bad_unknown).unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field")
         );
     }
 }

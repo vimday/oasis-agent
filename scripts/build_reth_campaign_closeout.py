@@ -13,8 +13,9 @@ zero-float Markdown executive summary (``--markdown-out``):
   ``true_base_fee_regime_matrix``, ``unknown_base_fee_count``, ``bidding_channel_matrix``, and
   ``gas_used_by_route_class``).
 - Optional ``--pbs-drill-json``: ``oasis.reth-dynamic-pbs-drill.v1`` (verified ``report_sha256``
-  and locked non-authority flags; extracts executed Osaka Anvil gas for ``atomic_ekubo`` and/or
-  ``atomic_wsteth_two_hop`` and compares with exact integer math against mainnet quantiles).
+  and locked non-authority flags; extracts executed Osaka Anvil gas for ``atomic_ekubo``,
+  ``atomic_wsteth_two_hop``, and optional ``inventory`` (`OasisInventoryBurnExecutor`) and compares
+  with exact integer math against mainnet quantiles).
 - Optional ``--lifecycle-json``: ``oasis.opportunity-lifecycle-report.v1`` (verified
   ``report_sha256``, ``verify_lifecycle_model_seal``, locked non-authority flags, pool churn,
   lag survival, fast-vs-slow EV flips, and optional Rust differential parity).
@@ -73,10 +74,17 @@ _CORE_GAS_ROUTE_CLASSES: Final[tuple[str, ...]] = (
 )
 _CORE_GAS_ROUTE_CLASS_SET: Final[frozenset[str]] = frozenset(_CORE_GAS_ROUTE_CLASSES)
 _ATOMIC_MODES: Final[tuple[str, ...]] = ("atomic_ekubo", "atomic_wsteth_two_hop")
-_ATOMIC_MODE_TO_MAINNET_CLASS: Final[dict[str, str]] = {
+_EXECUTOR_MODES: Final[tuple[str, ...]] = (
+    "atomic_ekubo",
+    "atomic_wsteth_two_hop",
+    "inventory",
+)
+_EXECUTOR_MODE_TO_MAINNET_CLASS: Final[dict[str, str]] = {
     "atomic_ekubo": "direct_eth_reth",
     "atomic_wsteth_two_hop": "wsteth_two_hop",
+    "inventory": "inventory_only",
 }
+_SIGNED_DEC_RE: Final[re.Pattern[str]] = re.compile(r"^(?:0|-?[1-9][0-9]*)$")
 _BASE_FEE_BUCKET_KEYS: Final[tuple[str, ...]] = tuple(
     name for name, _, _ in BASE_FEE_REGIME_BUCKETS
 )
@@ -209,7 +217,7 @@ _GAS_COMPARISON_KEYS: Final[frozenset[str]] = frozenset(
         "beats_mainnet_min",
     }
 )
-_PBS_SUMMARY_KEYS: Final[frozenset[str]] = frozenset(
+_LEGACY_PBS_SUMMARY_KEYS: Final[frozenset[str]] = frozenset(
     {
         "schema",
         "report_sha256",
@@ -227,6 +235,12 @@ _PBS_SUMMARY_KEYS: Final[frozenset[str]] = frozenset(
         "executed_atomic_gas_used",
         "rust_dual_engine_consensus",
         "lifecycle_calibration",
+    }
+)
+_PBS_SUMMARY_KEYS: Final[frozenset[str]] = _LEGACY_PBS_SUMMARY_KEYS | frozenset(
+    {
+        "all_three_paths_executed_onchain",
+        "executed_inventory_gas_used",
     }
 )
 _LIFECYCLE_SUMMARY_KEYS: Final[frozenset[str]] = frozenset(
@@ -988,8 +1002,9 @@ def load_verified_pbs_drill(
     if not isinstance(scenarios, Mapping) or not scenarios:
         raise ValueError("--pbs-drill-json scenarios must be a non-empty JSON object")
 
-    verified_gas_samples: dict[str, list[int]] = {mode: [] for mode in _ATOMIC_MODES}
-    verified_scenarios: dict[str, list[str]] = {mode: [] for mode in _ATOMIC_MODES}
+    verified_gas_samples: dict[str, list[int]] = {mode: [] for mode in _EXECUTOR_MODES}
+    verified_scenarios: dict[str, list[str]] = {mode: [] for mode in _EXECUTOR_MODES}
+    inventory_scenario_gas_used: int | None = None
     all_scen_passed_observed = True
 
     for scen_name, scen in sorted(scenarios.items()):
@@ -1012,10 +1027,46 @@ def load_verified_pbs_drill(
             raise ValueError(
                 f"pbs_drill.scenarios[{clean_name!r}].pbs_selection.executor_mode invalid"
             )
-        executed_on_fork = _require_bool(
-            execution.get("executed_on_fork"),
-            f"pbs_drill.scenarios[{clean_name!r}].execution.executed_on_fork",
+        scen_exec_executed = (
+            _require_bool(
+                scen["execution_executed"],
+                f"pbs_drill.scenarios[{clean_name!r}].execution_executed",
+            )
+            if "execution_executed" in scen
+            else None
         )
+        exec_on_fork = (
+            _require_bool(
+                execution["executed_on_fork"],
+                f"pbs_drill.scenarios[{clean_name!r}].execution.executed_on_fork",
+            )
+            if "executed_on_fork" in execution
+            else None
+        )
+        if (
+            scen_exec_executed is not None
+            and exec_on_fork is not None
+            and scen_exec_executed is not exec_on_fork
+        ):
+            raise ValueError(
+                f"pbs_drill.scenarios[{clean_name!r}] execution_executed conflicts with "
+                "execution.executed_on_fork"
+            )
+        if raw_mode == "inventory":
+            if exec_on_fork is None and scen_exec_executed is None:
+                raise ValueError(
+                    f"pbs_drill.scenarios[{clean_name!r}] missing execution.executed_on_fork "
+                    "or execution_executed"
+                )
+            executed_on_fork = (
+                exec_on_fork if exec_on_fork is not None else bool(scen_exec_executed)
+            )
+        else:
+            executed_on_fork = _require_bool(
+                execution.get("executed_on_fork"),
+                f"pbs_drill.scenarios[{clean_name!r}].execution.executed_on_fork",
+            )
+
         if executed_on_fork:
             status = _require_strict_int(
                 execution.get("status"),
@@ -1027,13 +1078,80 @@ def load_verified_pbs_drill(
                 f"pbs_drill.scenarios[{clean_name!r}].execution.gas_used",
                 low=1,
             )
-            zero_residuals = _require_bool(
-                execution.get("zero_wei_residuals"),
-                f"pbs_drill.scenarios[{clean_name!r}].execution.zero_wei_residuals",
+            if raw_mode == "inventory":
+                raw_zero_res = (
+                    _require_bool(
+                        execution["zero_wei_residuals"],
+                        f"pbs_drill.scenarios[{clean_name!r}].execution.zero_wei_residuals",
+                    )
+                    if "zero_wei_residuals" in execution
+                    else None
+                )
+                map_all_zero: bool | None = None
+                if "residuals_wei" in execution:
+                    raw_res_map = execution["residuals_wei"]
+                    if not isinstance(raw_res_map, Mapping) or not raw_res_map:
+                        raise ValueError(
+                            f"pbs_drill.scenarios[{clean_name!r}].execution.residuals_wei must "
+                            "be a non-empty JSON object"
+                        )
+                    parsed_res_vals: list[int] = []
+                    for r_key, r_val in raw_res_map.items():
+                        _require_nonempty_str(
+                            r_key,
+                            f"pbs_drill.scenarios[{clean_name!r}].execution.residuals_wei key",
+                        )
+                        if type(r_val) is int:
+                            parsed_res_vals.append(r_val)
+                        elif type(r_val) is str and _SIGNED_DEC_RE.fullmatch(r_val) is not None:
+                            parsed_res_vals.append(int(r_val, 10))
+                        else:
+                            raise ValueError(
+                                f"pbs_drill.scenarios[{clean_name!r}].execution.residuals_wei"
+                                f"[{r_key!r}] must be a strict integer"
+                            )
+                    map_all_zero = all(val == 0 for val in parsed_res_vals)
+                if (
+                    raw_zero_res is not None
+                    and map_all_zero is not None
+                    and raw_zero_res is not map_all_zero
+                ):
+                    raise ValueError(
+                        f"pbs_drill.scenarios[{clean_name!r}].execution.zero_wei_residuals "
+                        "conflicts with residuals_wei"
+                    )
+                if raw_zero_res is None and map_all_zero is None:
+                    raise ValueError(
+                        f"pbs_drill.scenarios[{clean_name!r}].execution missing "
+                        "zero_wei_residuals or residuals_wei"
+                    )
+                zero_residuals = raw_zero_res if raw_zero_res is not None else bool(map_all_zero)
+                dust_sentinel_ok = (
+                    _require_bool(
+                        execution["dust_sentinel_preserved"],
+                        f"pbs_drill.scenarios[{clean_name!r}].execution.dust_sentinel_preserved",
+                    )
+                    if "dust_sentinel_preserved" in execution
+                    else True
+                )
+                if status == 1 and zero_residuals and dust_sentinel_ok:
+                    verified_gas_samples["inventory"].append(gas_used)
+                    verified_scenarios["inventory"].append(clean_name)
+                    if clean_name == "regime_high_base_fee_inventory":
+                        inventory_scenario_gas_used = gas_used
+            else:
+                zero_residuals = _require_bool(
+                    execution.get("zero_wei_residuals"),
+                    f"pbs_drill.scenarios[{clean_name!r}].execution.zero_wei_residuals",
+                )
+                if raw_mode in _ATOMIC_MODES and status == 1 and zero_residuals:
+                    verified_gas_samples[raw_mode].append(gas_used)
+                    verified_scenarios[raw_mode].append(clean_name)
+        elif execution.get("gas_used") is not None:
+            raise ValueError(
+                f"pbs_drill.scenarios[{clean_name!r}].execution.gas_used must not be set "
+                "when not executed on fork"
             )
-            if raw_mode in _ATOMIC_MODES and status == 1 and zero_residuals:
-                verified_gas_samples[raw_mode].append(gas_used)
-                verified_scenarios[raw_mode].append(clean_name)
 
     if all_scenarios_passed is not all_scen_passed_observed:
         raise ValueError(
@@ -1081,6 +1199,56 @@ def load_verified_pbs_drill(
             f"with verified scenario executions ({expected_both_executed})"
         )
 
+    observed_inv = verified_gas_samples["inventory"]
+    executed_inventory_gas_used: int | None
+    if "executed_inventory_gas_used" in summary:
+        declared_inv = _require_opt_strict_int(
+            summary["executed_inventory_gas_used"],
+            "pbs_drill.summary.executed_inventory_gas_used",
+            low=1,
+        )
+        if declared_inv is None:
+            if observed_inv:
+                raise ValueError(
+                    "pbs_drill.summary.executed_inventory_gas_used is null despite verified "
+                    "on-chain inventory execution in scenarios"
+                )
+            executed_inventory_gas_used = None
+        else:
+            if not observed_inv or declared_inv not in observed_inv:
+                raise ValueError(
+                    f"pbs_drill.summary.executed_inventory_gas_used ({declared_inv}) does not "
+                    "match any verified inventory scenario execution"
+                )
+            if (
+                inventory_scenario_gas_used is not None
+                and declared_inv != inventory_scenario_gas_used
+            ):
+                raise ValueError(
+                    f"pbs_drill.summary.executed_inventory_gas_used ({declared_inv}) mismatches "
+                    "scenarios['regime_high_base_fee_inventory'].execution.gas_used "
+                    f"({inventory_scenario_gas_used})"
+                )
+            executed_inventory_gas_used = declared_inv
+    elif inventory_scenario_gas_used is not None:
+        executed_inventory_gas_used = inventory_scenario_gas_used
+    else:
+        executed_inventory_gas_used = _lower_median(observed_inv) if observed_inv else None
+
+    expected_all_three = expected_both_executed and (executed_inventory_gas_used is not None)
+    if "all_three_paths_executed_onchain" in summary:
+        all_three_executed = _require_bool(
+            summary["all_three_paths_executed_onchain"],
+            "pbs_drill.summary.all_three_paths_executed_onchain",
+        )
+        if all_three_executed is not expected_all_three:
+            raise ValueError(
+                f"pbs_drill.summary.all_three_paths_executed_onchain ({all_three_executed}) "
+                f"conflicts with verified scenario executions ({expected_all_three})"
+            )
+    else:
+        all_three_executed = expected_all_three
+
     rust_consensus = _parse_optional_pbs_rust_consensus(summary.get("rust_dual_engine_consensus"))
     lifecycle_cal = _parse_optional_pbs_lifecycle_calibration(summary.get("lifecycle_calibration"))
 
@@ -1098,7 +1266,9 @@ def load_verified_pbs_drill(
         "dynamic_regime_switching_verified": dynamic_switching,
         "both_atomic_paths_executed_onchain": both_executed,
         "both_atomic_paths_selected_naturally": both_natural,
+        "all_three_paths_executed_onchain": all_three_executed,
         "executed_atomic_gas_used": executed_atomic_gas_used,
+        "executed_inventory_gas_used": executed_inventory_gas_used,
         "rust_dual_engine_consensus": rust_consensus,
         "lifecycle_calibration": lifecycle_cal,
     }
@@ -1659,7 +1829,7 @@ def _build_executor_gas_benchmarks(
         if executed_gas is None:
             comparisons[mode] = None
         else:
-            mainnet_rc = _ATOMIC_MODE_TO_MAINNET_CLASS[mode]
+            mainnet_rc = _EXECUTOR_MODE_TO_MAINNET_CLASS[mode]
             comparisons[mode] = _build_gas_comparison(
                 executor_mode=mode,
                 mainnet_route_class=mainnet_rc,
@@ -1667,6 +1837,18 @@ def _build_executor_gas_benchmarks(
                 executed_scenarios=[] if pbs_scenarios is None else pbs_scenarios[mode],
                 mainnet_quantiles=mainnet_gas[mainnet_rc],
             )
+
+    executed_inv_gas = pbs_summary.get("executed_inventory_gas_used")
+    inv_quantiles = mainnet_gas["inventory_only"]
+    inv_n = inv_quantiles["n"]
+    if executed_inv_gas is not None and inv_n is not None and inv_n > 0:
+        comparisons["inventory"] = _build_gas_comparison(
+            executor_mode="inventory",
+            mainnet_route_class="inventory_only",
+            executed_gas=executed_inv_gas,
+            executed_scenarios=[] if pbs_scenarios is None else pbs_scenarios["inventory"],
+            mainnet_quantiles=inv_quantiles,
+        )
 
     return {
         "mainnet_gas_used_by_route_class": mainnet_gas,
@@ -2001,7 +2183,7 @@ def _verify_gas_comparison_entry(
 ) -> bool:
     if not isinstance(entry, Mapping) or set(entry) != _GAS_COMPARISON_KEYS:
         return False
-    expected_rc = _ATOMIC_MODE_TO_MAINNET_CLASS[mode]
+    expected_rc = _EXECUTOR_MODE_TO_MAINNET_CLASS[mode]
     if (
         entry["executor_mode"] != mode
         or entry["mainnet_route_class"] != expected_rc
@@ -2039,13 +2221,12 @@ def _verify_executor_gas_benchmarks(
     vs_mainnet = gas_bench["osaka_anvil_vs_mainnet"]
     if pbs_digest is None:
         return pbs_summary is None and vs_mainnet is None
-    if (
-        not isinstance(pbs_summary, Mapping)
-        or set(pbs_summary) != _PBS_SUMMARY_KEYS
-        or not isinstance(vs_mainnet, Mapping)
-        or set(vs_mainnet) != set(_ATOMIC_MODES)
-    ):
+    if not isinstance(pbs_summary, Mapping) or not isinstance(vs_mainnet, Mapping):
         return False
+    pbs_keys = set(pbs_summary)
+    if pbs_keys not in (_LEGACY_PBS_SUMMARY_KEYS, _PBS_SUMMARY_KEYS):
+        return False
+    has_wave38_pbs = pbs_keys == _PBS_SUMMARY_KEYS
     if (
         pbs_summary["schema"] != PBS_DRILL_SCHEMA
         or pbs_summary["report_sha256"] != pbs_digest["report_sha256"]
@@ -2071,6 +2252,29 @@ def _verify_executor_gas_benchmarks(
     exec_gas_map = pbs_summary["executed_atomic_gas_used"]
     if not isinstance(exec_gas_map, Mapping) or set(exec_gas_map) != set(_ATOMIC_MODES):
         return False
+    expected_both = all(exec_gas_map[m] is not None for m in _ATOMIC_MODES)
+    if pbs_summary["both_atomic_paths_executed_onchain"] is not expected_both:
+        return False
+
+    inv_gas: int | None = None
+    if has_wave38_pbs:
+        raw_all_three = pbs_summary["all_three_paths_executed_onchain"]
+        raw_inv_gas = pbs_summary["executed_inventory_gas_used"]
+        if type(raw_all_three) is not bool:
+            return False
+        if raw_inv_gas is not None:
+            if not _is_pos_int(raw_inv_gas):
+                return False
+            inv_gas = raw_inv_gas
+        if raw_all_three is not (expected_both and inv_gas is not None):
+            return False
+
+    inv_n = mainnet["inventory_only"]["n"]
+    expect_inventory_cmp = inv_gas is not None and inv_n is not None and inv_n > 0
+    expected_vs_keys = set(_EXECUTOR_MODES) if expect_inventory_cmp else set(_ATOMIC_MODES)
+    if set(vs_mainnet) != expected_vs_keys:
+        return False
+
     for mode in _ATOMIC_MODES:
         val = exec_gas_map[mode]
         if val is None:
@@ -2079,7 +2283,7 @@ def _verify_executor_gas_benchmarks(
         else:
             if not _is_pos_int(val):
                 return False
-            mainnet_rc = _ATOMIC_MODE_TO_MAINNET_CLASS[mode]
+            mainnet_rc = _EXECUTOR_MODE_TO_MAINNET_CLASS[mode]
             if not _verify_gas_comparison_entry(
                 vs_mainnet[mode],
                 mode=mode,
@@ -2087,8 +2291,15 @@ def _verify_executor_gas_benchmarks(
                 mainnet_quantiles=mainnet[mainnet_rc],
             ):
                 return False
-    expected_both = all(exec_gas_map[m] is not None for m in _ATOMIC_MODES)
-    if pbs_summary["both_atomic_paths_executed_onchain"] is not expected_both:
+    if expect_inventory_cmp and (
+        inv_gas is None
+        or not _verify_gas_comparison_entry(
+            vs_mainnet["inventory"],
+            mode="inventory",
+            expected_gas=inv_gas,
+            mainnet_quantiles=mainnet["inventory_only"],
+        )
+    ):
         return False
     try:
         parsed_rust = _parse_optional_pbs_rust_consensus(pbs_summary["rust_dual_engine_consensus"])
@@ -2625,6 +2836,8 @@ def render_campaign_closeout_markdown(report: Mapping[str, Any]) -> str:
     if pbs_summary is None or vs_mainnet is None:
         lines.append("PBS drill artifact was not provided (`--pbs-drill-json` omitted).")
     else:
+        all_three_exec = pbs_summary.get("all_three_paths_executed_onchain", False)
+        inv_gas = pbs_summary.get("executed_inventory_gas_used")
         lines.extend(
             [
                 (
@@ -2644,6 +2857,12 @@ def render_campaign_closeout_markdown(report: Mapping[str, Any]) -> str:
                     f"| Both Selected Naturally: "
                     f"`{_fmt_bool_or_na(pbs_summary['both_atomic_paths_selected_naturally'])}`"
                 ),
+                (
+                    f"- All Three Paths Executed On-Chain: "
+                    f"`{_fmt_bool_or_na(all_three_exec)}` "
+                    f"| `inventory` (`OasisInventoryBurnExecutor`) Executed Gas: "
+                    f"`{_fmt_int_or_na(inv_gas)}`"
+                ),
                 "",
                 (
                     "| Executor Mode | Mainnet Route | Executed Gas | Mainnet Median | "
@@ -2653,16 +2872,21 @@ def render_campaign_closeout_markdown(report: Mapping[str, Any]) -> str:
                 "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
             ]
         )
-        for mode in _ATOMIC_MODES:
+        modes_to_render = _EXECUTOR_MODES if "inventory" in vs_mainnet else _ATOMIC_MODES
+        for mode in modes_to_render:
             comp = vs_mainnet[mode]
-            mainnet_rc = _ATOMIC_MODE_TO_MAINNET_CLASS[mode]
+            mainnet_rc = _EXECUTOR_MODE_TO_MAINNET_CLASS[mode]
+            mode_label = (
+                "`inventory` (`OasisInventoryBurnExecutor`)" if mode == "inventory" else f"`{mode}`"
+            )
             if comp is None:
                 lines.append(
-                    f"| `{mode}` | `{mainnet_rc}` | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |"
+                    f"| {mode_label} | `{mainnet_rc}` | N/A | N/A | N/A | N/A | N/A | N/A | "
+                    "N/A | N/A |"
                 )
             else:
                 lines.append(
-                    f"| `{mode}` | `{mainnet_rc}` | {comp['executed_gas_used']:,} | "
+                    f"| {mode_label} | `{mainnet_rc}` | {comp['executed_gas_used']:,} | "
                     f"{_fmt_int_or_na(comp['mainnet_median_gas'])} | "
                     f"{_fmt_signed_int_or_na(comp['delta_vs_median_gas'])} | "
                     f"{_fmt_bps_pct(comp['savings_vs_median_bps'])} | "

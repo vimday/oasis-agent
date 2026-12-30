@@ -3193,6 +3193,9 @@ def _sample_campaign_closeout_body(
     include_pbs_drill: bool = True,
     include_input_digests: bool = True,
     hardfork: str = "osaka",
+    include_wave38_inventory: bool = False,
+    inventory_gas: int | None = 105_432,
+    inventory_mainnet_empty: bool = False,
 ) -> dict[str, Any]:
     completion_bps = min(10_000, (runs_completed * 10_000) // target_runs)
     campaign_complete = runs_completed >= target_runs
@@ -3200,14 +3203,18 @@ def _sample_campaign_closeout_body(
     to_block = 26_736_330
     blocks_span = to_block - from_block + 1
     mainnet_gas: dict[str, dict[str, int | None]] = {
-        "inventory_only": {
-            "n": 14,
-            "min": 137_149,
-            "p25": 180_000,
-            "median": 245_000,
-            "p75": 290_000,
-            "max": 350_000,
-        },
+        "inventory_only": (
+            {"n": 0, "min": None, "p25": None, "median": None, "p75": None, "max": None}
+            if inventory_mainnet_empty
+            else {
+                "n": 14,
+                "min": 137_149,
+                "p25": 180_000,
+                "median": 245_000,
+                "p75": 290_000,
+                "max": 350_000,
+            }
+        ),
         "direct_eth_reth": {
             "n": 3,
             "min": 204_416,
@@ -3296,6 +3303,16 @@ def _sample_campaign_closeout_body(
                 "atomic_wsteth_two_hop", "wsteth_two_hop", 272_391, ["low_base_fee_two_hop"]
             ),
         }
+        if include_wave38_inventory:
+            pbs_summary["all_three_paths_executed_onchain"] = inventory_gas is not None
+            pbs_summary["executed_inventory_gas_used"] = inventory_gas
+            if inventory_gas is not None and not inventory_mainnet_empty:
+                osaka_vs_mainnet["inventory"] = _gas_cmp(
+                    "inventory",
+                    "inventory_only",
+                    inventory_gas,
+                    ["regime_high_base_fee_inventory"],
+                )
 
     wst_wei = "1000000000000000000"
     dir_wei = "2500000000000000000"
@@ -4057,6 +4074,218 @@ def test_opportunity_radar_refuses_tampered_rust_joint_block_shadow(
             "--bench-iters",
             "5",
             "--reth-route-arbiter-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def test_opportunity_radar_ingests_wave38_three_path_closeout_and_compat(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_795_000_000_000
+
+    # 1. Full Wave 38 3-path closeout (all 3 modes executed on Osaka Anvil).
+    closeout_bytes = _seal_report(
+        _sample_campaign_closeout_body(include_wave38_inventory=True, inventory_gas=105_432)
+    )
+    closeout_doc = json.loads(closeout_bytes)
+    assert verify_campaign_closeout_report(closeout_doc) is True
+    closeout_path = tmp_path / "campaign_closeout_w38.json"
+    closeout_path.write_bytes(closeout_bytes)
+
+    out_dir = tmp_path / "radar-closeout-w38"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_dir),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-campaign-closeout-json",
+                str(closeout_path),
+            ]
+        )
+        == 0
+    )
+    report = json.loads((out_dir / "radar_report.json").read_bytes())
+    manifest = json.loads((out_dir / "evidence_manifest.json").read_bytes())
+    cc = report["reth_campaign_closeout"]
+    _assert_no_floats(cc)
+    assert manifest["reth_campaign_closeout_sha256"] == closeout_doc["report_sha256"]
+    pbs_sum = cc["executor_gas_benchmarks"]["pbs_drill_summary"]
+    assert pbs_sum["all_three_paths_executed_onchain"] is True
+    assert pbs_sum["executed_inventory_gas_used"] == 105_432
+    osaka = cc["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"]
+    assert set(osaka) == {"atomic_ekubo", "atomic_wsteth_two_hop", "inventory"}
+    assert osaka["inventory"]["mainnet_route_class"] == "inventory_only"
+    assert osaka["inventory"]["executed_gas_used"] == 105_432
+    assert osaka["inventory"]["savings_vs_median_bps"] == 5_696
+    assert osaka["inventory"]["savings_vs_min_bps"] == 2_312
+    assert osaka["inventory"]["beats_mainnet_min"] is True
+
+    cfg_path = tmp_path / "server_closeout_w38.toml"
+    ops_db = tmp_path / "ops_closeout_w38.db"
+    cfg_path.write_text(
+        f'ops_token_required = false\n[databases]\nops = "{ops_db}"\nradar_run = "{out_dir}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_server_config(cfg_path)
+    app = create_app(replace(cfg, databases=replace(cfg.databases, radar_run=out_dir)))
+    with TestClient(app) as client:
+        for route in ("/api/v1/radar/summary", "/api/v1/radar/reth-burn"):
+            resp = client.get(route)
+            assert resp.status_code == 200
+            assert resp.json()["reth_campaign_closeout"] == cc
+        eng = client.get("/api/v1/radar/engines", params={"name": "reth_campaign_closeout"})
+        assert eng.status_code == 200
+        assert eng.json()["engines"]["reth_campaign_closeout"] == cc
+
+    # 2. Wave 38 closeout with executed_inventory_gas_used=None (2 keys in osaka_anvil_vs_mainnet).
+    no_inv_bytes = _seal_report(
+        _sample_campaign_closeout_body(include_wave38_inventory=True, inventory_gas=None)
+    )
+    assert verify_campaign_closeout_report(json.loads(no_inv_bytes)) is True
+    no_inv_path = tmp_path / "campaign_closeout_w38_nullinv.json"
+    no_inv_path.write_bytes(no_inv_bytes)
+    out_null = tmp_path / "radar-closeout-w38-null"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_null),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-campaign-closeout-json",
+                str(no_inv_path),
+            ]
+        )
+        == 0
+    )
+    cc_null = json.loads((out_null / "radar_report.json").read_bytes())["reth_campaign_closeout"]
+    assert (
+        cc_null["executor_gas_benchmarks"]["pbs_drill_summary"]["all_three_paths_executed_onchain"]
+        is False
+    )
+    assert (
+        cc_null["executor_gas_benchmarks"]["pbs_drill_summary"]["executed_inventory_gas_used"]
+        is None
+    )
+    assert set(cc_null["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"]) == {
+        "atomic_ekubo",
+        "atomic_wsteth_two_hop",
+    }
+
+    # 3. Wave 38 closeout with inventory gas present but inventory_only.n == 0 omits inventory row.
+    empty_mainnet_bytes = _seal_report(
+        _sample_campaign_closeout_body(
+            include_wave38_inventory=True,
+            inventory_gas=105_432,
+            inventory_mainnet_empty=True,
+        )
+    )
+    assert verify_campaign_closeout_report(json.loads(empty_mainnet_bytes)) is True
+    empty_path = tmp_path / "campaign_closeout_w38_empty_inv_mainnet.json"
+    empty_path.write_bytes(empty_mainnet_bytes)
+    out_empty = tmp_path / "radar-closeout-w38-empty-inv"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_empty),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+                "--reth-campaign-closeout-json",
+                str(empty_path),
+            ]
+        )
+        == 0
+    )
+    cc_empty = json.loads((out_empty / "radar_report.json").read_bytes())["reth_campaign_closeout"]
+    assert (
+        cc_empty["executor_gas_benchmarks"]["pbs_drill_summary"]["executed_inventory_gas_used"]
+        == 105_432
+    )
+    assert set(cc_empty["executor_gas_benchmarks"]["osaka_anvil_vs_mainnet"]) == {
+        "atomic_ekubo",
+        "atomic_wsteth_two_hop",
+    }
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "inv_beats_mainnet_min_lies",
+        "inv_savings_bps_mismatch",
+        "inv_missing_when_expected",
+        "inv_present_when_null_gas",
+        "inv_present_on_legacy_pbs",
+        "all_three_lies_false",
+        "all_three_lies_true",
+        "half_migrated_pbs_keys",
+        "inv_gas_zero",
+        "inv_gas_bool",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave38_three_path_closeout(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = _sample_campaign_closeout_body(include_wave38_inventory=True, inventory_gas=105_432)
+    gb = body["executor_gas_benchmarks"]
+    if tamper_case == "inv_beats_mainnet_min_lies":
+        gb["osaka_anvil_vs_mainnet"]["inventory"]["beats_mainnet_min"] = False
+    elif tamper_case == "inv_savings_bps_mismatch":
+        gb["osaka_anvil_vs_mainnet"]["inventory"]["savings_vs_min_bps"] = 2_313
+    elif tamper_case == "inv_missing_when_expected":
+        gb["osaka_anvil_vs_mainnet"].pop("inventory")
+    elif tamper_case == "inv_present_when_null_gas":
+        gb["pbs_drill_summary"]["executed_inventory_gas_used"] = None
+        gb["pbs_drill_summary"]["all_three_paths_executed_onchain"] = False
+    elif tamper_case == "inv_present_on_legacy_pbs":
+        gb["pbs_drill_summary"].pop("all_three_paths_executed_onchain")
+        gb["pbs_drill_summary"].pop("executed_inventory_gas_used")
+    elif tamper_case == "all_three_lies_false":
+        gb["pbs_drill_summary"]["all_three_paths_executed_onchain"] = False
+    elif tamper_case == "all_three_lies_true":
+        gb["pbs_drill_summary"]["executed_inventory_gas_used"] = None
+        gb["pbs_drill_summary"]["all_three_paths_executed_onchain"] = True
+        gb["osaka_anvil_vs_mainnet"].pop("inventory")
+    elif tamper_case == "half_migrated_pbs_keys":
+        gb["pbs_drill_summary"].pop("all_three_paths_executed_onchain")
+    elif tamper_case == "inv_gas_zero":
+        gb["pbs_drill_summary"]["executed_inventory_gas_used"] = 0
+    elif tamper_case == "inv_gas_bool":
+        gb["pbs_drill_summary"]["executed_inventory_gas_used"] = True
+
+    artifact_path = tmp_path / f"bad_w38_closeout_{tamper_case}.json"
+    artifact_path.write_bytes(_seal_report(body))
+    out_dir = tmp_path / f"refused-w38-{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--reth-campaign-closeout-json",
             str(artifact_path),
         ]
     )

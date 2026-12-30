@@ -27,7 +27,10 @@ use crate::pool_math::{
 use crate::reth_arbiter::{RethArbiterRequest, evaluate_reth_arbiter_wire_json};
 use crate::reth_block::{RethBlockEvalRequest, evaluate_reth_block};
 use crate::reth_burn::{RethBurnRequest, evaluate_reth_burn_ev};
-use crate::reth_joint_block::{RethJointBlockRequest, evaluate_reth_joint_block_wire_json};
+use crate::reth_joint_block::{
+    RethJointBlockRequest, evaluate_reth_joint_block_verdict_wire_json,
+    evaluate_reth_joint_block_wire_json,
+};
 use crate::u256_math::U256;
 use crate::wsteth_two_hop::{WstethTwoHopRequest, evaluate_wsteth_two_hop};
 
@@ -1248,6 +1251,48 @@ fn evaluate_reth_joint_block_json_inner(raw: &str) -> anyhow::Result<String> {
     Ok(evaluate_reth_joint_block_wire_json(req)?)
 }
 
+fn evaluate_reth_joint_block_verdict_json_inner(raw: &str) -> anyhow::Result<String> {
+    Ok(evaluate_reth_joint_block_verdict_wire_json(raw)?)
+}
+
+/// Evaluate all three Rocket Pool rETH joint-block stages and emit ONLY the compact zero-float
+/// slim verdict JSON (`oasis.rust-reth-joint-block-verdict.v1`) with exact `decision_sha256`
+/// seals, primary winner, winning quote summary, stress verdicts, and exact rational family
+/// crossovers in ONE panic-safe C-ABI call.
+/// Callers must free the returned pointer with `oasis_core_free_str`.
+///
+/// # Safety
+/// If `req_len > 0`, `req_ptr` must point to `req_len` valid, readable bytes for the duration
+/// of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oasis_evaluate_reth_joint_block_verdict_json(
+    req_ptr: *const c_char,
+    req_len: usize,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if req_ptr.is_null() || req_len == 0 || req_len > MAX_FFI_JSON_BYTES {
+            return serialize_err("invalid_input: null, empty, or oversized buffer");
+        }
+        // SAFETY: Caller guarantees `req_ptr` points to `req_len` valid readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(req_ptr.cast::<u8>(), req_len) };
+        if bytes.contains(&0) {
+            return serialize_err("invalid_input: request contains interior NUL byte");
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => match evaluate_reth_joint_block_verdict_json_inner(text) {
+                Ok(json_out) => json_out,
+                Err(err) => serialize_err(&err.to_string()),
+            },
+            Err(err) => serialize_err(&format!("invalid_utf8: {err}")),
+        }
+    }));
+
+    match outcome {
+        Ok(json_out) => into_c_string_ptr(json_out),
+        Err(_) => into_c_string_ptr(String::from(r#"{"ok":false,"error":"internal_panic"}"#)),
+    }
+}
+
 /// Evaluate all three Rocket Pool rETH joint-block stages (direct CL depth pools,
 /// batched `ETH -> wstETH -> rETH` two-hop ladder, canonical candidate assembly with optional
 /// lifecycle adjustments, and unified route arbitration + stress sweep + family crossovers)
@@ -1373,7 +1418,8 @@ pub unsafe extern "C" fn oasis_calibrate_opportunity_lifecycle_json(
 /// `oasis_evaluate_reth_burn_json`, `oasis_evaluate_cl_depth_json`,
 /// `oasis_optimize_cl_split_json`, `oasis_optimize_cl_split_ladder_json`,
 /// `oasis_scan_tick_bitmaps_json`, `oasis_evaluate_reth_block_json`,
-/// `oasis_evaluate_wsteth_two_hop_json`, `oasis_arbitrate_reth_burn_json`,
+/// `oasis_evaluate_wsteth_two_hop_json`, `oasis_evaluate_reth_joint_block_json`,
+/// `oasis_evaluate_reth_joint_block_verdict_json`, `oasis_arbitrate_reth_burn_json`,
 /// or `oasis_calibrate_opportunity_lifecycle_json` that has not already been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oasis_core_free_str(ptr: *mut c_char) {
@@ -2742,5 +2788,94 @@ mod tests {
             res["decision"]["decision_sha256"].as_str().unwrap().len(),
             64
         );
+
+        // Slim verdict C-ABI export returns identical decision_sha256 & locked flags.
+        let valid_bytes = valid_req.as_bytes();
+        let verdict_ptr = unsafe {
+            oasis_evaluate_reth_joint_block_verdict_json(
+                valid_bytes.as_ptr().cast::<c_char>(),
+                valid_bytes.len(),
+            )
+        };
+        let verdict_resp: Value = serde_json::from_str(&read_and_free(verdict_ptr)).unwrap();
+        assert_eq!(verdict_resp["ok"], true, "{verdict_resp}");
+        let vres = &verdict_resp["result"];
+        assert_eq!(vres["schema"], "oasis.rust-reth-joint-block-verdict.v1");
+        assert_eq!(vres["chain_id"], 1);
+        assert_eq!(vres["decision_sha256"], res["decision"]["decision_sha256"]);
+        assert_eq!(vres["execution_eligible"], false);
+        assert_eq!(vres["release_permitted"], false);
+        assert_eq!(vres["promotion_evaluated"], false);
+        assert_eq!(vres["counts_toward_direct_5bps_gate"], false);
+        assert_eq!(vres["stress_verdicts"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            vres["stress_verdicts"][0]["decision_sha256"],
+            res["stress_regimes"][0]["decision_sha256"]
+        );
+        assert_eq!(
+            vres["stress_verdicts"][1]["decision_sha256"],
+            res["stress_regimes"][1]["decision_sha256"]
+        );
+    }
+
+    #[test]
+    fn ffi_evaluate_reth_joint_block_verdict_json_fail_closed_guards() {
+        let null_ptr =
+            unsafe { oasis_evaluate_reth_joint_block_verdict_json(std::ptr::null(), 10) };
+        let null_resp: Value = serde_json::from_str(&read_and_free(null_ptr)).unwrap();
+        assert_eq!(null_resp["ok"], false);
+
+        let sample = b"{}";
+        let zero_ptr = unsafe {
+            oasis_evaluate_reth_joint_block_verdict_json(sample.as_ptr().cast::<c_char>(), 0)
+        };
+        let zero_resp: Value = serde_json::from_str(&read_and_free(zero_ptr)).unwrap();
+        assert_eq!(zero_resp["ok"], false);
+
+        let over_ptr = unsafe {
+            oasis_evaluate_reth_joint_block_verdict_json(
+                sample.as_ptr().cast::<c_char>(),
+                MAX_FFI_JSON_BYTES + 1,
+            )
+        };
+        let over_resp: Value = serde_json::from_str(&read_and_free(over_ptr)).unwrap();
+        assert_eq!(over_resp["ok"], false);
+
+        let with_nul = b"{\"a\":\0}";
+        let nul_ptr = unsafe {
+            oasis_evaluate_reth_joint_block_verdict_json(
+                with_nul.as_ptr().cast::<c_char>(),
+                with_nul.len(),
+            )
+        };
+        let nul_resp: Value = serde_json::from_str(&read_and_free(nul_ptr)).unwrap();
+        assert_eq!(nul_resp["ok"], false);
+        assert!(nul_resp["error"].as_str().unwrap().contains("NUL"));
+
+        let bad_utf8: [u8; 4] = [0xFF, 0xFE, 0xFD, 0xFC];
+        let utf8_ptr = unsafe {
+            oasis_evaluate_reth_joint_block_verdict_json(
+                bad_utf8.as_ptr().cast::<c_char>(),
+                bad_utf8.len(),
+            )
+        };
+        let utf8_resp: Value = serde_json::from_str(&read_and_free(utf8_ptr)).unwrap();
+        assert_eq!(utf8_resp["ok"], false);
+        assert!(
+            utf8_resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid_utf8")
+        );
+
+        let float_bytes = br#"{"block_number":26734269,"block_hash":"0x000000000000000000000000000000000000000000000000000000000197e8ad","collateral_epoch_id":"e","probe_size_reth_wei":1.5,"exchange_rate_wad":"1178627113708307255","base_fee_wei":"1671000","direct_pools":[],"wsteth_two_hop":{}}"#;
+        let float_ptr = unsafe {
+            oasis_evaluate_reth_joint_block_verdict_json(
+                float_bytes.as_ptr().cast::<c_char>(),
+                float_bytes.len(),
+            )
+        };
+        let float_resp: Value = serde_json::from_str(&read_and_free(float_ptr)).unwrap();
+        assert_eq!(float_resp["ok"], false);
     }
 }
