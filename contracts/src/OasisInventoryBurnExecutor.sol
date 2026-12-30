@@ -436,35 +436,7 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         nonReentrant
         returns (uint256 ethReceived)
     {
-        uint256 cfg = _hotConfig;
-        if ((cfg & _OPERATOR_MASK) != uint256(uint160(msg.sender))) {
-            _checkOwnerOrOperator();
-        }
-        if ((cfg & _PAUSED_BIT) != 0) revert ExecutorPaused();
-        if ((word1 >> _PACKED_RESERVED_SHIFT) != 0) revert InvalidPackedParams();
-
-        {
-            uint256 deadline = word1 >> _PACKED_DEADLINE_SHIFT;
-            // Short-lived bundle expiry deadline against bounded block timestamps.
-            // forge-lint: disable-start(block-timestamp)
-            // slither-disable-start timestamp
-            if (block.timestamp > deadline) {
-                // Bounded to `uint64` because reserved upper bits `[160..255]` were verified zero.
-                // forge-lint: disable-next-line(unsafe-typecast)
-                revert DeadlinePassed(uint64(deadline));
-            }
-            // slither-disable-end timestamp
-            // forge-lint: disable-end(block-timestamp)
-        }
-
-        uint256 rethBurnAmount = word0 & _PACKED_UINT96_MASK;
-        if (rethBurnAmount == 0) revert ZeroAmount();
-
-        uint256 bribeWei = word0 >> _PACKED_BRIBE_SHIFT;
-        {
-            uint256 bribeCap = (cfg >> _MAX_BRIBE_SHIFT) & _MAX_BRIBE_MASK;
-            if (bribeWei > bribeCap) revert BribeExceedsCap(bribeWei, bribeCap);
-        }
+        (uint256 cfg, uint256 rethBurnAmount, uint256 bribeWei) = _validatePackedCore(word0, word1);
 
         address rethToken = address(RETH_TOKEN);
         uint256 sentinel = cfg >> _SENTINEL_SHIFT;
@@ -484,35 +456,7 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         nonReentrant
         returns (uint256 ethReceived)
     {
-        uint256 cfg = _hotConfig;
-        if ((cfg & _OPERATOR_MASK) != uint256(uint160(msg.sender))) {
-            _checkOwnerOrOperator();
-        }
-        if ((cfg & _PAUSED_BIT) != 0) revert ExecutorPaused();
-        if ((word1 >> _PACKED_RESERVED_SHIFT) != 0) revert InvalidPackedParams();
-
-        {
-            uint256 deadline = word1 >> _PACKED_DEADLINE_SHIFT;
-            // Short-lived bundle expiry deadline against bounded block timestamps.
-            // forge-lint: disable-start(block-timestamp)
-            // slither-disable-start timestamp
-            if (block.timestamp > deadline) {
-                // Bounded to `uint64` because reserved upper bits `[160..255]` were verified zero.
-                // forge-lint: disable-next-line(unsafe-typecast)
-                revert DeadlinePassed(uint64(deadline));
-            }
-            // slither-disable-end timestamp
-            // forge-lint: disable-end(block-timestamp)
-        }
-
-        uint256 rethBurnAmount = word0 & _PACKED_UINT96_MASK;
-        if (rethBurnAmount == 0) revert ZeroAmount();
-
-        uint256 bribeWei = word0 >> _PACKED_BRIBE_SHIFT;
-        {
-            uint256 bribeCap = (cfg >> _MAX_BRIBE_SHIFT) & _MAX_BRIBE_MASK;
-            if (bribeWei > bribeCap) revert BribeExceedsCap(bribeWei, bribeCap);
-        }
+        (uint256 cfg, uint256 rethBurnAmount, uint256 bribeWei) = _validatePackedCore(word0, word1);
 
         if (minipool == address(0)) revert ZeroAddress();
         if ((cfg & _ALLOWLIST_BIT) != 0 && !approvedMinipools[minipool]) {
@@ -526,6 +470,38 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         }
 
         _distributeMinipoolPacked(minipool);
+
+        ethReceived = _packedBurnAndPayBribe(rethToken, rethBurnAmount, bribeWei, word0, word1);
+    }
+
+    /// @notice Ultra-low-gas fixed-width (132B calldata) 2-minipool rETH inventory burn hot path.
+    /// @dev Enforces all `executeInventoryBurnPacked1` invariants plus non-zero & distinct
+    ///      `minipool0 != minipool1` (`InvalidPackedParams()`) and `approvedMinipools[...]` on
+    ///      both minipools when allowlist enforcement is active, then distributes `minipool0` and
+    ///      `minipool1` before burning rETH and paying the capped builder bribe.
+    function executeInventoryBurnPacked2(
+        uint256 word0,
+        uint256 word1,
+        address minipool0,
+        address minipool1
+    ) external nonReentrant returns (uint256 ethReceived) {
+        (uint256 cfg, uint256 rethBurnAmount, uint256 bribeWei) = _validatePackedCore(word0, word1);
+
+        if (minipool0 == address(0) || minipool1 == address(0)) revert ZeroAddress();
+        if (minipool0 == minipool1) revert InvalidPackedParams();
+        if ((cfg & _ALLOWLIST_BIT) != 0) {
+            if (!approvedMinipools[minipool0]) revert UnapprovedMinipool(minipool0);
+            if (!approvedMinipools[minipool1]) revert UnapprovedMinipool(minipool1);
+        }
+
+        address rethToken = address(RETH_TOKEN);
+        uint256 sentinel = cfg >> _SENTINEL_SHIFT;
+        if (sentinel != 0) {
+            _checkPackedSentinel(rethToken, rethBurnAmount, sentinel);
+        }
+
+        _distributeMinipoolPacked(minipool0);
+        _distributeMinipoolPacked(minipool1);
 
         ethReceived = _packedBurnAndPayBribe(rethToken, rethBurnAmount, bribeWei, word0, word1);
     }
@@ -773,6 +749,40 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         if (bribeWei > 0) {
             _sendEth(block.coinbase, bribeWei, true);
         }
+    }
+
+    function _validatePackedCore(uint256 word0, uint256 word1)
+        private
+        view
+        returns (uint256 cfg, uint256 rethBurnAmount, uint256 bribeWei)
+    {
+        cfg = _hotConfig;
+        if ((cfg & _OPERATOR_MASK) != uint256(uint160(msg.sender))) {
+            _checkOwnerOrOperator();
+        }
+        if ((cfg & _PAUSED_BIT) != 0) revert ExecutorPaused();
+        if ((word1 >> _PACKED_RESERVED_SHIFT) != 0) revert InvalidPackedParams();
+
+        {
+            uint256 deadline = word1 >> _PACKED_DEADLINE_SHIFT;
+            // Short-lived bundle expiry deadline against bounded block timestamps.
+            // forge-lint: disable-start(block-timestamp)
+            // slither-disable-start timestamp
+            if (block.timestamp > deadline) {
+                // Bounded to `uint64` because reserved upper bits `[160..255]` were verified zero.
+                // forge-lint: disable-next-line(unsafe-typecast)
+                revert DeadlinePassed(uint64(deadline));
+            }
+            // slither-disable-end timestamp
+            // forge-lint: disable-end(block-timestamp)
+        }
+
+        rethBurnAmount = word0 & _PACKED_UINT96_MASK;
+        if (rethBurnAmount == 0) revert ZeroAmount();
+
+        bribeWei = word0 >> _PACKED_BRIBE_SHIFT;
+        uint256 bribeCap = (cfg >> _MAX_BRIBE_SHIFT) & _MAX_BRIBE_MASK;
+        if (bribeWei > bribeCap) revert BribeExceedsCap(bribeWei, bribeCap);
     }
 
     function _checkPackedSentinel(address rethToken, uint256 rethBurnAmount, uint256 sentinel)

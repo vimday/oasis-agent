@@ -80,8 +80,12 @@ from oasis_agent.fastpath.opportunity_lifecycle import (
     OpportunityLifecycleModel,
 )
 from oasis_agent.fastpath.pbs_bundle import (
+    ATOMIC_EKUBO_BURN_PACKED1_CALLDATA_BYTES,
+    ATOMIC_EKUBO_BURN_PACKED1_SELECTOR,
     ATOMIC_EKUBO_PACKED_CALLDATA_BYTES,
     ATOMIC_EKUBO_PACKED_SELECTOR,
+    ATOMIC_WSTETH_TWO_HOP_PACKED1_CALLDATA_BYTES,
+    ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR,
     ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES,
     ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR,
     DEFAULT_MAX_BRIBE_SHARE_OF_GROSS_BPS,
@@ -91,6 +95,8 @@ from oasis_agent.fastpath.pbs_bundle import (
     DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
     DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
     ETHEREUM_MAINNET_CHAIN_ID,
+    INVENTORY_BURN_PACKED2_CALLDATA_BYTES,
+    INVENTORY_BURN_PACKED2_SELECTOR,
     INVENTORY_PACKED_0D_SELECTOR,
     INVENTORY_PACKED_1D_SELECTOR,
     AtomicEkuboBurnPackedIntent,
@@ -236,11 +242,19 @@ _INVENTORY_EXACT_SELECTOR: Final[bytes] = keccak(
 )[:4]
 _INVENTORY_PACKED_SELECTOR: Final[bytes] = INVENTORY_PACKED_0D_SELECTOR
 _INVENTORY_PACKED1_SELECTOR: Final[bytes] = INVENTORY_PACKED_1D_SELECTOR
+_INVENTORY_PACKED2_SELECTOR: Final[bytes] = INVENTORY_BURN_PACKED2_SELECTOR
+_INVENTORY_PACKED2_CALLDATA_BYTES: Final[int] = INVENTORY_BURN_PACKED2_CALLDATA_BYTES
 _ATOMIC_EKUBO_PACKED_SELECTOR: Final[bytes] = ATOMIC_EKUBO_PACKED_SELECTOR
 _ATOMIC_EKUBO_PACKED_CALLDATA_BYTES: Final[int] = ATOMIC_EKUBO_PACKED_CALLDATA_BYTES
+_ATOMIC_EKUBO_PACKED1_SELECTOR: Final[bytes] = ATOMIC_EKUBO_BURN_PACKED1_SELECTOR
+_ATOMIC_EKUBO_PACKED1_CALLDATA_BYTES: Final[int] = ATOMIC_EKUBO_BURN_PACKED1_CALLDATA_BYTES
 _ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR: Final[bytes] = ATOMIC_WSTETH_TWO_HOP_PACKED_SELECTOR
 _ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES: Final[int] = (
     ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES
+)
+_ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR: Final[bytes] = ATOMIC_WSTETH_TWO_HOP_PACKED1_SELECTOR
+_ATOMIC_WSTETH_TWO_HOP_PACKED1_CALLDATA_BYTES: Final[int] = (
+    ATOMIC_WSTETH_TWO_HOP_PACKED1_CALLDATA_BYTES
 )
 _INVENTORY_MAX_MINIPOOLS: Final[int] = 8
 _INVENTORY_REQUIRED_SETUP_FNS: Final[frozenset[str]] = frozenset(
@@ -460,24 +474,19 @@ def encode_inventory_burn_packed_calldata(
     min_net_eth_after_bribe_wei: int,
     minipools: Sequence[str] = (),
 ) -> str:
-    """Pure-integer ABI encoder for `executeInventoryBurnPacked` (68B) / `Packed1` (100B).
+    """Pure-integer ABI encoder for packed inventory burn (68B 0d / 100B 1d / 132B 2d).
 
     Delegates to ``oasis_agent.fastpath.pbs_bundle.encode_inventory_burn_packed_calldata``.
     """
     if isinstance(minipools, str | bytes):
         raise TypeError("minipools must be a sequence of addresses, not str/bytes")
-    mps = [Web3.to_checksum_address(normalize_address(addr)) for addr in minipools]
-    if len(mps) > 1:
-        raise ValueError(
-            f"packed inventory burn supports at most 1 minipool (0d or 1d); got {len(mps)}"
-        )
     intent = InventoryBurnPackedIntent(
         deadline=deadline,
         reth_burn_amount_wei=reth_burn_wei,
         min_eth_out_wei=min_eth_out_wei,
         bribe_wei=bribe_wei,
         min_net_eth_after_bribe_wei=min_net_eth_after_bribe_wei,
-        minipool=mps[0] if len(mps) == 1 else None,
+        minipools=tuple(minipools),
     )
     return "0x" + _pbs_encode_inventory_burn_packed_calldata(intent).hex()
 
@@ -521,7 +530,7 @@ def encode_atomic_ekubo_packed_calldata(
     skip_ahead: int = 0,
     minipools: Sequence[str] = (),
 ) -> str:
-    """Pure-integer ABI encoder for `executeAtomicBurnEkuboPacked` (100B, 0 minipools).
+    """Pure-integer ABI encoder for `executeAtomicBurnEkuboPacked` (100B 0d) / `Packed1` (132B 1d).
 
     Delegates to ``oasis_agent.fastpath.pbs_bundle.encode_atomic_ekubo_burn_packed_calldata``.
     """
@@ -604,7 +613,7 @@ def encode_atomic_wsteth_two_hop_packed_calldata(
     minipools: Sequence[str] = (),
     reth_address: str = ROCKET_TOKEN_RETH_ADDRESS,
 ) -> str:
-    """Pure-integer ABI encoder for `executeAtomicBurnWstethTwoHopPacked` (164B, 0 minipools).
+    """Pure-integer ABI encoder for packed wstETH two-hop burn (164B 0d / 196B 1d).
 
     Delegates to ``oasis_agent.fastpath.pbs_bundle.encode_atomic_wsteth_two_hop_packed_calldata``.
     """
@@ -1151,11 +1160,13 @@ def validate_dynamic_drill_params(
         normalized_minipools.append(addr)
 
     if inventory_call_style == "packed":
-        if len(normalized_minipools) > 1:
+        if len(normalized_minipools) > 2:
             raise ValueError(
-                "inventory_call_style='packed' supports at most 1 minipool (0d or 1d); "
+                "inventory_call_style='packed' supports at most 2 minipools (0d/1d/2d); "
                 f"got {len(normalized_minipools)}"
             )
+        if len(set(normalized_minipools)) != len(normalized_minipools):
+            raise ValueError("inventory_call_style='packed' minipools must not contain duplicates")
         if probe_size > _MAX_UINT96:
             raise ValueError(
                 "inventory_call_style='packed' requires probe_size_reth_wei < 2**96; "
@@ -1167,9 +1178,9 @@ def validate_dynamic_drill_params(
             )
 
     if atomic_call_style == "packed":
-        if len(normalized_minipools) > 0:
+        if len(normalized_minipools) > 1:
             raise ValueError(
-                "atomic_call_style='packed' supports 0 minipools only; "
+                "atomic_call_style='packed' supports at most 1 minipool (0d or 1d); "
                 f"got {len(normalized_minipools)}"
             )
         if probe_size > _MAX_UINT96:
@@ -2163,7 +2174,16 @@ def run_dynamic_pbs_drill_on_w3(
                     max_bribe_wei=max(policy.max_bribe_wei, resolved_bribe),
                 )
                 if twohop_call_style == "packed":
-                    twohop_path_name = "executeAtomicBurnWstethTwoHopPacked"
+                    if len(resolved_minipools) > 1:
+                        raise ValueError(
+                            "atomic_call_style='packed' supports at most 1 minipool (0d or 1d); "
+                            f"got {len(resolved_minipools)}"
+                        )
+                    twohop_path_name = (
+                        "executeAtomicBurnWstethTwoHopPacked1"
+                        if len(resolved_minipools) == 1
+                        else "executeAtomicBurnWstethTwoHopPacked"
+                    )
                     twohop_w0, twohop_w1, twohop_w2, twohop_w3 = pack_atomic_wsteth_two_hop_words(
                         intermediate_token=wsteth_cs,
                         univ4_fee=DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
@@ -2198,8 +2218,18 @@ def run_dynamic_pbs_drill_on_w3(
                     )
                     twohop_intent_parity: bool | None = None
                     if _contract_abi_has_function(exec_contract, twohop_path_name):
-                        expected_twohop_abi_cd = _encode_calldata(
-                            exec_contract.functions.executeAtomicBurnWstethTwoHopPacked(
+                        twohop_fn_builder = getattr(exec_contract.functions, twohop_path_name)
+                        twohop_contract_fn = (
+                            twohop_fn_builder(
+                                twohop_pool_config_bytes,
+                                checksum_minipools[0],
+                                twohop_w0,
+                                twohop_w1,
+                                twohop_w2,
+                                twohop_w3,
+                            )
+                            if len(checksum_minipools) == 1
+                            else twohop_fn_builder(
                                 twohop_pool_config_bytes,
                                 twohop_w0,
                                 twohop_w1,
@@ -2207,6 +2237,7 @@ def run_dynamic_pbs_drill_on_w3(
                                 twohop_w3,
                             )
                         )
+                        expected_twohop_abi_cd = _encode_calldata(twohop_contract_fn)
                         if expected_twohop_abi_cd.lower() != calldata.lower():
                             raise RuntimeError(
                                 "encode_atomic_wsteth_two_hop_packed_calldata diverged from "
@@ -2296,7 +2327,16 @@ def run_dynamic_pbs_drill_on_w3(
             if mode_str == "atomic_ekubo":
                 atomic_call_style: Literal["struct", "packed"] = validated["atomic_call_style"]
                 if atomic_call_style == "packed":
-                    atomic_path_name = "executeAtomicBurnEkuboPacked"
+                    if len(resolved_minipools) > 1:
+                        raise ValueError(
+                            "atomic_call_style='packed' supports at most 1 minipool (0d or 1d); "
+                            f"got {len(resolved_minipools)}"
+                        )
+                    atomic_path_name = (
+                        "executeAtomicBurnEkuboPacked1"
+                        if len(resolved_minipools) == 1
+                        else "executeAtomicBurnEkuboPacked"
+                    )
                     word0, word1 = pack_atomic_ekubo_words(
                         abs_swap_amount_wei=probe_size,
                         sqrt_ratio_limit=sqrt_ratio_limit,
@@ -2318,13 +2358,22 @@ def run_dynamic_pbs_drill_on_w3(
                         minipools=resolved_minipools,
                     )
                     if _contract_abi_has_function(exec_contract, atomic_path_name):
-                        expected_abi_calldata = _encode_calldata(
-                            exec_contract.functions.executeAtomicBurnEkuboPacked(
+                        ekubo_fn_builder = getattr(exec_contract.functions, atomic_path_name)
+                        ekubo_contract_fn = (
+                            ekubo_fn_builder(
+                                direct_pool_config_bytes,
+                                checksum_minipools[0],
+                                word0,
+                                word1,
+                            )
+                            if len(checksum_minipools) == 1
+                            else ekubo_fn_builder(
                                 direct_pool_config_bytes,
                                 word0,
                                 word1,
                             )
                         )
+                        expected_abi_calldata = _encode_calldata(ekubo_contract_fn)
                         if expected_abi_calldata.lower() != calldata.lower():
                             raise RuntimeError(
                                 "encode_atomic_ekubo_packed_calldata diverged from "
@@ -2408,11 +2457,17 @@ def run_dynamic_pbs_drill_on_w3(
                 min_net_inv = max(1, eth_redeemed_wei - resolved_bribe)
                 inv_call_style: Literal["exact", "packed"] = validated["inventory_call_style"]
                 if inv_call_style == "packed":
-                    inv_path_name = (
-                        "executeInventoryBurnPacked1"
-                        if len(resolved_minipools) == 1
-                        else "executeInventoryBurnPacked"
-                    )
+                    if len(resolved_minipools) == 0:
+                        inv_path_name = "executeInventoryBurnPacked"
+                    elif len(resolved_minipools) == 1:
+                        inv_path_name = "executeInventoryBurnPacked1"
+                    elif len(resolved_minipools) == 2:
+                        inv_path_name = "executeInventoryBurnPacked2"
+                    else:
+                        raise ValueError(
+                            "inventory_call_style='packed' supports at most 2 minipools "
+                            f"(0d/1d/2d); got {len(resolved_minipools)}"
+                        )
                     word0, word1 = pack_inventory_burn_words(
                         deadline=deadline,
                         reth_burn_wei=probe_size,
@@ -2432,11 +2487,17 @@ def run_dynamic_pbs_drill_on_w3(
                         inv_exec_contract, inv_path_name
                     ):
                         fn_builder = getattr(inv_exec_contract.functions, inv_path_name)
-                        contract_fn = (
-                            fn_builder(word0, word1, checksum_minipools[0])
-                            if len(checksum_minipools) == 1
-                            else fn_builder(word0, word1)
-                        )
+                        if len(checksum_minipools) == 2:
+                            contract_fn = fn_builder(
+                                word0,
+                                word1,
+                                checksum_minipools[0],
+                                checksum_minipools[1],
+                            )
+                        elif len(checksum_minipools) == 1:
+                            contract_fn = fn_builder(word0, word1, checksum_minipools[0])
+                        else:
+                            contract_fn = fn_builder(word0, word1)
                         expected_abi_calldata = _encode_calldata(contract_fn)
                         if expected_abi_calldata.lower() != calldata.lower():
                             raise RuntimeError(
@@ -3593,9 +3654,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Opt-in: deploy OasisInventoryBurnExecutor, fund from a non-DEX Ethereum Mainnet "
             "rETH vault before snapshotting, and execute executeInventoryBurnExact (or "
-            "executeInventoryBurnPacked / Packed1 with --inventory-call-style packed) on Osaka "
-            "Anvil in regime_high_base_fee_inventory with 0-wei residual and warm dust sentinel "
-            "verification."
+            "executeInventoryBurnPacked / Packed1 / Packed2 with --inventory-call-style packed) "
+            "on Osaka Anvil in regime_high_base_fee_inventory with 0-wei residual and warm dust "
+            "sentinel verification."
         ),
     )
     parser.add_argument(
@@ -3605,7 +3666,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Inventory burn calldata encoding: 'exact' (Wave 38 default, "
             "executeInventoryBurnExact) or 'packed' (executeInventoryBurnPacked 68B 0d / "
-            "executeInventoryBurnPacked1 100B 1d)."
+            "executeInventoryBurnPacked1 100B 1d / executeInventoryBurnPacked2 132B 2d)."
         ),
     )
     parser.add_argument(
@@ -3615,7 +3676,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Atomic burn calldata encoding: 'struct' (Wave 38/39 default, "
             "executeAtomicBurnEkubo 356B / executeAtomicBurnWstethTwoHop 580B) or 'packed' "
-            "(executeAtomicBurnEkuboPacked 100B 0d / executeAtomicBurnWstethTwoHopPacked 164B 0d)."
+            "(executeAtomicBurnEkuboPacked 100B 0d / Packed1 132B 1d / "
+            "executeAtomicBurnWstethTwoHopPacked 164B 0d / Packed1 196B 1d)."
         ),
     )
     parser.add_argument(

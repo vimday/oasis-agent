@@ -1,0 +1,1131 @@
+"""Unit tests for offline zero-RPC Rocket Pool rETH inflow-event (0d-4+d) backtest engine."""
+
+import copy
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from oasis_agent.fastpath.burn_competition import (
+    BURN_PANEL_SCHEMA,
+    ETHER_DEPOSITED_TOPIC0,
+    RETH_TOKEN,
+    TOKENS_BURNED_TOPIC0,
+    ReceiptLog,
+    ReceiptRecord,
+    compute_panel_sha256,
+)
+from oasis_agent.fastpath.ekubo_math import EKUBO_CORE
+from oasis_agent.fastpath.reth_wsteth_hop import (
+    ERC20_TRANSFER_TOPIC0,
+    UNIV3_SWAP_TOPIC0,
+    UNIV4_POOL_MANAGER,
+    UNIV4_SWAP_TOPIC0,
+    WSTETH_TOKEN,
+)
+from oasis_agent.models.common import canonical_json, sha256_hex
+from scripts.analyze_reth_campaign_attribution import (
+    CAMPAIGN_ATTRIBUTION_SCHEMA,
+    ROUTE_CLASSES,
+    seal_campaign_attribution_report,
+    verify_campaign_attribution_report,
+)
+from scripts.backtest_reth_inflow_events import (
+    DEFAULT_EKUBO_0D_GAS,
+    DEFAULT_INVENTORY_0D_GAS,
+    DEFAULT_MINIPOOL_GAS_INCREMENT,
+    DEFAULT_WSTETH_0D_GAS,
+    ELEVATED_BASE_FEE_WEI,
+    INFLOW_EVENT_BACKTEST_SCHEMA,
+    MINIPOOL_BUCKETS,
+    PBS_DRILL_SCHEMA,
+    build_inflow_event_backtest,
+    classify_receipt_route,
+    count_minipool_inflows,
+    main,
+    minipool_bucket_name,
+    render_inflow_event_backtest_markdown,
+    seal_inflow_event_backtest_report,
+    verify_reth_inflow_backtest_report,
+)
+
+_MINIPOOL_ADDR = "0x" + "11" * 20
+_MINIPOOL_DIST_TOPIC0 = "0x" + "22" * 32
+_UNIV3_POOL_ADDR = "0x" + "33" * 20
+_TRACKED_BURNER = "0x" + "aa" * 20
+_OTHER_BURNER = "0x" + "bb" * 20
+
+
+def _tx_hash(idx: int) -> str:
+    return f"0x{idx:064x}"
+
+
+def _assert_no_floats(value: object, path: str = "$") -> None:
+    assert not isinstance(value, float), f"float found at {path}"
+    if isinstance(value, dict):
+        for k, v in value.items():
+            assert not isinstance(k, float), f"float key found at {path}"
+            _assert_no_floats(v, f"{path}.{k}")
+    elif isinstance(value, list | tuple):
+        for i, item in enumerate(value):
+            _assert_no_floats(item, f"{path}[{i}]")
+
+
+def _make_panel_dict(
+    *,
+    from_block: int = 26_690_312,
+    to_block: int = 26_741_031,
+    burns: list[dict[str, Any]],
+    receipts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "schema": BURN_PANEL_SCHEMA,
+        "chain_id": 1,
+        "source": "drpc-public",
+        "head_block": to_block,
+        "head_block_hash": "0x" + "ab" * 32,
+        "from_block": from_block,
+        "to_block": to_block,
+        "retrieved_at": "2026-12-30T05:30:00Z",
+        "requests_used": 0,
+        "rpc_cost_usd": "0",
+        "fault": None,
+        "tracked_burner": _TRACKED_BURNER,
+        "burns": burns,
+        "receipts": receipts,
+        "trace_probe": {
+            "status": "skipped",
+            "tx_hash": None,
+            "coinbase_transfer_wei": None,
+            "detail": "offline fixture",
+        },
+        "evidence": [],
+        "execution_eligible": False,
+        "release_permitted": False,
+    }
+    return {**body, "panel_sha256": compute_panel_sha256(body)}
+
+
+def _build_rich_panel_dict() -> dict[str, Any]:
+    """Build a deterministic panel covering 0d-4d_plus, all routes, and burn clustering."""
+    from_block = 26_700_000
+    to_block = 26_700_999  # block_span = 1,000
+
+    # Receipts:
+    # 1) tx1 (blk 26_700_010, tx_index=0): 0d inventory, gas=180k, bf=80M, pf=0, eff=80M
+    #    decoy EtherDeposited from non-rETH contract must NOT count as minipool inflow!
+    # 2) tx2 (blk 26_700_020, tx_index=0): 1d inventory, gas=275k, bf=400M, pf=50M, eff=450M
+    # 3) tx3 (blk 26_700_020, tx_index=2): 1d Ekubo, gas=350k, bf=500M, pf=100M, eff=600M
+    #    (same block as tx2 -> multi_burn_blocks)
+    # 4) tx4 (blk 26_700_030, tx_index=5): 1d UniV4, gas=200k, bf=200M, pf=0, eff=200M
+    #    (our packed ekubo 1d = 192_672 + 18_500 = 211_172 > 200_000 -> does NOT beat observed!)
+    # 5) tx5 (blk 26_700_040, tx_index=1): 2d wstETH 2-hop, gas=450k, bf=350M, pf=25M, eff=375M
+    # 6) tx6 (blk 26_700_050, tx_index=12): 2d UniV3, gas=320k, bf=150M, pf=10M, eff=160M
+    #    (has TWO TokensBurned logs in same tx -> tests summing burns per tx + multi_burn_blocks)
+    # 7) tx7 (blk 26_700_060, tx_index=3): 3d inventory, gas=390k, bf=250M, pf=5M, eff=255M
+    # 8) tx8 (blk 26_700_070, tx_index=15): 5d (4d_plus) inv, gas=510k, bf=None, pf=None, eff=300M
+    # 9) tx9 (blk 26_700_080, tx_index=6): unsampled burn (no receipt) -> 10 burns > 8 receipts
+    burns = [
+        {
+            "block_number": 26_700_010,
+            "tx_hash": _tx_hash(1),
+            "tx_index": 0,
+            "log_index": 1,
+            "burner": _TRACKED_BURNER,
+            "reth_wei": str(10**17),
+            "eth_wei": str(11 * 10**16),
+            "base_fee_wei": "80000000",
+        },
+        {
+            "block_number": 26_700_020,
+            "tx_hash": _tx_hash(2),
+            "tx_index": 0,
+            "log_index": 2,
+            "burner": _TRACKED_BURNER,
+            "reth_wei": str(2 * 10**17),
+            "eth_wei": str(22 * 10**16),
+            "base_fee_wei": "400000000",
+        },
+        {
+            "block_number": 26_700_020,
+            "tx_hash": _tx_hash(3),
+            "tx_index": 2,
+            "log_index": 5,
+            "burner": _OTHER_BURNER,
+            "reth_wei": str(3 * 10**17),
+            "eth_wei": str(33 * 10**16),
+            "base_fee_wei": "500000000",
+        },
+        {
+            "block_number": 26_700_030,
+            "tx_hash": _tx_hash(4),
+            "tx_index": 5,
+            "log_index": 1,
+            "burner": _OTHER_BURNER,
+            "reth_wei": str(4 * 10**17),
+            "eth_wei": str(44 * 10**16),
+            "base_fee_wei": "200000000",
+        },
+        {
+            "block_number": 26_700_040,
+            "tx_hash": _tx_hash(5),
+            "tx_index": 1,
+            "log_index": 3,
+            "burner": _OTHER_BURNER,
+            "reth_wei": str(5 * 10**17),
+            "eth_wei": str(55 * 10**16),
+            "base_fee_wei": "350000000",
+        },
+        {
+            "block_number": 26_700_050,
+            "tx_hash": _tx_hash(6),
+            "tx_index": 12,
+            "log_index": 1,
+            "burner": _OTHER_BURNER,
+            "reth_wei": str(10**17),
+            "eth_wei": str(11 * 10**16),
+            "base_fee_wei": "150000000",
+        },
+        {
+            "block_number": 26_700_050,
+            "tx_hash": _tx_hash(6),
+            "tx_index": 12,
+            "log_index": 4,
+            "burner": _OTHER_BURNER,
+            "reth_wei": str(15 * 10**16),
+            "eth_wei": str(16 * 10**16),
+            "base_fee_wei": "150000000",
+        },
+        {
+            "block_number": 26_700_060,
+            "tx_hash": _tx_hash(7),
+            "tx_index": 3,
+            "log_index": 2,
+            "burner": _TRACKED_BURNER,
+            "reth_wei": str(6 * 10**17),
+            "eth_wei": str(66 * 10**16),
+            "base_fee_wei": "250000000",
+        },
+        {
+            "block_number": 26_700_070,
+            "tx_hash": _tx_hash(8),
+            "tx_index": 15,
+            "log_index": 2,
+            "burner": _TRACKED_BURNER,
+            "reth_wei": str(7 * 10**17),
+            "eth_wei": str(77 * 10**16),
+            "base_fee_wei": None,
+        },
+        {
+            "block_number": 26_700_080,
+            "tx_hash": _tx_hash(9),
+            "tx_index": 6,
+            "log_index": 0,
+            "burner": _OTHER_BURNER,
+            "reth_wei": str(5 * 10**16),
+            "eth_wei": str(55 * 10**15),
+            "base_fee_wei": "100000000",
+        },
+    ]
+
+    def _inflows(n: int) -> list[dict[str, str | None]]:
+        logs: list[dict[str, str | None]] = []
+        for _ in range(n):
+            logs.append({"address": _MINIPOOL_ADDR, "topic0": _MINIPOOL_DIST_TOPIC0})
+            logs.append({"address": RETH_TOKEN, "topic0": ETHER_DEPOSITED_TOPIC0})
+        return logs
+
+    receipts = [
+        {
+            "tx_hash": _tx_hash(1),
+            "block_number": 26_700_010,
+            "status": 1,
+            "from": _TRACKED_BURNER,
+            "to": RETH_TOKEN,
+            "gas_used": 180_000,
+            "effective_gas_price_wei": "80000000",
+            "base_fee_wei": "80000000",
+            "priority_fee_wei": "0",
+            "logs": [
+                # Decoy EtherDeposited on non-rETH address must be ignored.
+                {"address": _MINIPOOL_ADDR, "topic0": ETHER_DEPOSITED_TOPIC0},
+                {"address": RETH_TOKEN, "topic0": TOKENS_BURNED_TOPIC0},
+            ],
+        },
+        {
+            "tx_hash": _tx_hash(2),
+            "block_number": 26_700_020,
+            "status": 1,
+            "from": _TRACKED_BURNER,
+            "to": _TRACKED_BURNER,
+            "gas_used": 275_000,
+            "effective_gas_price_wei": "450000000",
+            "base_fee_wei": "400000000",
+            "priority_fee_wei": "50000000",
+            "logs": [
+                *_inflows(1),
+                {"address": RETH_TOKEN, "topic0": TOKENS_BURNED_TOPIC0},
+            ],
+        },
+        {
+            "tx_hash": _tx_hash(3),
+            "block_number": 26_700_020,
+            "status": 1,
+            "from": _OTHER_BURNER,
+            "to": _OTHER_BURNER,
+            "gas_used": 350_000,
+            "effective_gas_price_wei": "600000000",
+            "base_fee_wei": "500000000",
+            "priority_fee_wei": "100000000",
+            "logs": [
+                *_inflows(1),
+                {"address": EKUBO_CORE, "topic0": None},
+                {"address": RETH_TOKEN, "topic0": TOKENS_BURNED_TOPIC0},
+            ],
+        },
+        {
+            "tx_hash": _tx_hash(4),
+            "block_number": 26_700_030,
+            "status": 1,
+            "from": _OTHER_BURNER,
+            "to": _OTHER_BURNER,
+            "gas_used": 200_000,
+            "effective_gas_price_wei": "200000000",
+            "base_fee_wei": "200000000",
+            "priority_fee_wei": "0",
+            "logs": [
+                *_inflows(1),
+                {"address": UNIV4_POOL_MANAGER, "topic0": UNIV4_SWAP_TOPIC0},
+                {"address": RETH_TOKEN, "topic0": TOKENS_BURNED_TOPIC0},
+            ],
+        },
+        {
+            "tx_hash": _tx_hash(5),
+            "block_number": 26_700_040,
+            "status": 1,
+            "from": _OTHER_BURNER,
+            "to": _OTHER_BURNER,
+            "gas_used": 450_000,
+            "effective_gas_price_wei": "375000000",
+            "base_fee_wei": "350000000",
+            "priority_fee_wei": "25000000",
+            "logs": [
+                *_inflows(2),
+                {"address": EKUBO_CORE, "topic0": None},
+                {"address": WSTETH_TOKEN, "topic0": ERC20_TRANSFER_TOPIC0},
+                {"address": UNIV4_POOL_MANAGER, "topic0": UNIV4_SWAP_TOPIC0},
+                {"address": RETH_TOKEN, "topic0": TOKENS_BURNED_TOPIC0},
+            ],
+        },
+        {
+            "tx_hash": _tx_hash(6),
+            "block_number": 26_700_050,
+            "status": 1,
+            "from": _OTHER_BURNER,
+            "to": _OTHER_BURNER,
+            "gas_used": 320_000,
+            "effective_gas_price_wei": "160000000",
+            "base_fee_wei": "150000000",
+            "priority_fee_wei": "10000000",
+            "logs": [
+                *_inflows(2),
+                {"address": _UNIV3_POOL_ADDR, "topic0": UNIV3_SWAP_TOPIC0},
+                {"address": RETH_TOKEN, "topic0": TOKENS_BURNED_TOPIC0},
+            ],
+        },
+        {
+            "tx_hash": _tx_hash(7),
+            "block_number": 26_700_060,
+            "status": 1,
+            "from": _TRACKED_BURNER,
+            "to": _TRACKED_BURNER,
+            "gas_used": 390_000,
+            "effective_gas_price_wei": "255000000",
+            "base_fee_wei": "250000000",
+            "priority_fee_wei": "5000000",
+            "logs": [
+                *_inflows(3),
+                {"address": RETH_TOKEN, "topic0": TOKENS_BURNED_TOPIC0},
+            ],
+        },
+        {
+            "tx_hash": _tx_hash(8),
+            "block_number": 26_700_070,
+            "status": 1,
+            "from": _TRACKED_BURNER,
+            "to": _TRACKED_BURNER,
+            "gas_used": 510_000,
+            "effective_gas_price_wei": "300000000",
+            "base_fee_wei": None,
+            "priority_fee_wei": None,
+            "logs": [
+                *_inflows(5),
+                {"address": RETH_TOKEN, "topic0": TOKENS_BURNED_TOPIC0},
+            ],
+        },
+    ]
+    return _make_panel_dict(
+        from_block=from_block,
+        to_block=to_block,
+        burns=burns,
+        receipts=receipts,
+    )
+
+
+def _sample_attribution_doc(
+    *,
+    from_block: int = 26_700_000,
+    to_block: int = 26_700_999,
+) -> dict[str, Any]:
+    zero_rc = dict.fromkeys(ROUTE_CLASSES, 0)
+    zero_shares = {rc: {"numerator": 0, "denominator": 1, "share_bps": 0} for rc in ROUTE_CLASSES}
+    zero_burned = dict.fromkeys(ROUTE_CLASSES, "0")
+    bf_bounds = (
+        ("lt_0_1_gwei", "0", "100000000"),
+        ("0_1_to_0_3_gwei", "100000000", "300000000"),
+        ("0_3_to_0_6_gwei", "300000000", "600000000"),
+        ("0_6_to_1_5_gwei", "600000000", "1500000000"),
+        ("gte_1_5_gwei", "1500000000", None),
+    )
+    size_bounds = (
+        ("lt_0_05_reth", "0", "50000000000000000"),
+        ("0_05_to_0_2_reth", "50000000000000000", "200000000000000000"),
+        ("0_2_to_1_0_reth", "200000000000000000", "1000000000000000000"),
+        ("gte_1_0_reth", "1000000000000000000", None),
+    )
+    empty_bf = {
+        name: {
+            "min_wei": lo,
+            "max_wei_exclusive": hi,
+            "total_receipts": 0,
+            "route_class_counts": dict(zero_rc),
+            "route_class_share_bps": dict(zero_rc),
+            "total_reth_burned_wei": "0",
+        }
+        for name, lo, hi in bf_bounds
+    }
+    empty_sz = {
+        name: {
+            "min_wei": lo,
+            "max_wei_exclusive": hi,
+            "total_receipts": 0,
+            "route_class_counts": dict(zero_rc),
+            "route_class_share_bps": dict(zero_rc),
+            "total_reth_burned_wei": "0",
+        }
+        for name, lo, hi in size_bounds
+    }
+    report = seal_campaign_attribution_report(
+        {
+            "schema": CAMPAIGN_ATTRIBUTION_SCHEMA,
+            "chain_id": 1,
+            "requests_used": 0,
+            "campaign_dir": "/tmp/campaign",
+            "runs_scanned": 1,
+            "raw_logs_verified_runs": 1,
+            "from_block": from_block,
+            "to_block": to_block,
+            "run_digests": [
+                {
+                    "run_id": "0001",
+                    "panel_file_sha256": "a" * 64,
+                    "panel_sha256": "b" * 64,
+                    "receipts_count": 0,
+                    "raw_receipt_logs_available": True,
+                }
+            ],
+            "summary": {
+                "unique_receipts": 0,
+                "conservation_verified_count": 0,
+                "route_class_counts": dict(zero_rc),
+                "route_class_share_bps": dict(zero_rc),
+                "route_class_shares": zero_shares,
+                "route_class_reth_burned_wei": dict(zero_burned),
+                "total_reth_burned_wei": "0",
+                "total_eth_redeemed_wei": "0",
+                "direct_pool_counts": {},
+                "wsteth_pool_pair_counts": {},
+                "base_fee_regime_matrix": empty_bf,
+                "burn_size_matrix": empty_sz,
+                "unknown_burn_size_count": 0,
+                "top_burners": [],
+            },
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+            "counts_toward_direct_5bps_gate": False,
+        }
+    )
+    assert verify_campaign_attribution_report(report)
+    return report
+
+
+def _sample_pbs_drill_doc(
+    *,
+    inventory_gas: int | None = 145_000,
+    ekubo_gas: int = 190_000,
+    wsteth_gas: int = 260_000,
+) -> dict[str, Any]:
+    inv_exec: dict[str, Any] = (
+        {
+            "executed_on_fork": True,
+            "status": 1,
+            "gas_used": inventory_gas,
+            "zero_wei_residuals": True,
+            "dust_sentinel_preserved": True,
+        }
+        if inventory_gas is not None
+        else {"executed_on_fork": False}
+    )
+    summary: dict[str, Any] = {
+        "all_scenarios_passed": True,
+        "all_invariants_passed": True,
+        "self_bid_collisions_admitted": 0,
+        "self_bid_collisions_prevented": 6,
+        "executed_atomic_gas_used": {
+            "atomic_ekubo": ekubo_gas,
+            "atomic_wsteth_two_hop": wsteth_gas,
+        },
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    if inventory_gas is not None:
+        summary["executed_inventory_gas_used"] = inventory_gas
+        summary["all_three_paths_executed_onchain"] = True
+
+    body: dict[str, Any] = {
+        "schema": PBS_DRILL_SCHEMA,
+        "all_scenarios_passed": True,
+        "all_invariants_passed": True,
+        "self_bid_collisions_admitted": 0,
+        "self_bid_collisions_prevented": 6,
+        "raw_signed_tx_redacted": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+        "fork_provenance": {
+            "hardfork": "osaka",
+            "chain_id": 1,
+            "fork_block_number": 26_741_022,
+            "fork_block_hash": "0x" + "cd" * 32,
+        },
+        "scenarios": {
+            "regime_low_base_fee": {
+                "passed": True,
+                "pbs_selection": {"executor_mode": "atomic_wsteth_two_hop"},
+                "execution": {
+                    "executed_on_fork": True,
+                    "status": 1,
+                    "gas_used": wsteth_gas,
+                    "zero_wei_residuals": True,
+                },
+            },
+            "regime_normal_base_fee": {
+                "passed": True,
+                "pbs_selection": {"executor_mode": "atomic_ekubo"},
+                "execution": {
+                    "executed_on_fork": True,
+                    "status": 1,
+                    "gas_used": ekubo_gas,
+                    "zero_wei_residuals": True,
+                },
+            },
+            "regime_high_base_fee_inventory": {
+                "passed": True,
+                "pbs_selection": {"executor_mode": "inventory"},
+                "execution": inv_exec,
+            },
+        },
+        "summary": summary,
+    }
+    return {**body, "report_sha256": sha256_hex(canonical_json(body))}
+
+
+def _write_json(path: Path, doc: dict[str, Any]) -> Path:
+    path.write_bytes(canonical_json(doc) + b"\n")
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Classification & bucketing unit tests
+# ---------------------------------------------------------------------------
+
+
+def test_minipool_counting_bucketing_and_route_classification() -> None:
+    def _rec(logs: list[ReceiptLog]) -> ReceiptRecord:
+        return ReceiptRecord(
+            tx_hash=_tx_hash(99),
+            block_number=26_700_000,
+            status=1,
+            from_address=_TRACKED_BURNER,
+            to_address=RETH_TOKEN,
+            gas_used=200_000,
+            effective_gas_price_wei=100_000_000,
+            base_fee_wei=100_000_000,
+            priority_fee_wei=0,
+            logs=tuple(logs),
+        )
+
+    assert minipool_bucket_name(0) == "0d"
+    assert minipool_bucket_name(1) == "1d"
+    assert minipool_bucket_name(2) == "2d"
+    assert minipool_bucket_name(3) == "3d"
+    assert minipool_bucket_name(4) == "4d_plus"
+    assert minipool_bucket_name(19) == "4d_plus"
+    with pytest.raises(ValueError):
+        minipool_bucket_name(-1)
+
+    inv = _rec(
+        [
+            ReceiptLog(address=_MINIPOOL_ADDR, topic0=_MINIPOOL_DIST_TOPIC0),
+            ReceiptLog(address=_MINIPOOL_ADDR, topic0=ETHER_DEPOSITED_TOPIC0),  # decoy
+            ReceiptLog(address=RETH_TOKEN, topic0=ETHER_DEPOSITED_TOPIC0),
+            ReceiptLog(address=RETH_TOKEN, topic0=TOKENS_BURNED_TOPIC0),
+        ]
+    )
+    assert count_minipool_inflows(inv) == 1
+    assert classify_receipt_route(inv) == "inventory_only"
+
+    ekubo = _rec(
+        [
+            ReceiptLog(address=EKUBO_CORE, topic0=None),
+            ReceiptLog(address=RETH_TOKEN, topic0=TOKENS_BURNED_TOPIC0),
+        ]
+    )
+    assert count_minipool_inflows(ekubo) == 0
+    assert classify_receipt_route(ekubo) == "direct_eth_reth"
+
+    v4 = _rec(
+        [
+            ReceiptLog(address=UNIV4_POOL_MANAGER, topic0=UNIV4_SWAP_TOPIC0),
+            ReceiptLog(address=RETH_TOKEN, topic0=TOKENS_BURNED_TOPIC0),
+        ]
+    )
+    assert classify_receipt_route(v4) == "direct_eth_reth"
+
+    v3 = _rec(
+        [
+            ReceiptLog(address=_UNIV3_POOL_ADDR, topic0=UNIV3_SWAP_TOPIC0),
+            ReceiptLog(address=RETH_TOKEN, topic0=TOKENS_BURNED_TOPIC0),
+        ]
+    )
+    assert classify_receipt_route(v3) == "direct_eth_reth"
+
+    two_hop = _rec(
+        [
+            ReceiptLog(address=EKUBO_CORE, topic0=None),
+            ReceiptLog(address=WSTETH_TOKEN, topic0=ERC20_TRANSFER_TOPIC0),
+            ReceiptLog(address=UNIV4_POOL_MANAGER, topic0=UNIV4_SWAP_TOPIC0),
+            ReceiptLog(address=RETH_TOKEN, topic0=TOKENS_BURNED_TOPIC0),
+        ]
+    )
+    assert classify_receipt_route(two_hop) == "wsteth_two_hop"
+
+
+# ---------------------------------------------------------------------------
+# Exact pure-integer stratification, clustering & counterfactual savings tests
+# ---------------------------------------------------------------------------
+
+
+def test_build_inflow_event_backtest_exact_metrics(tmp_path: Path) -> None:
+    panel_path = _write_json(tmp_path / "panel.json", _build_rich_panel_dict())
+    report = build_inflow_event_backtest(panel_json=panel_path)
+
+    _assert_no_floats(report)
+    assert verify_reth_inflow_backtest_report(report) is True
+    assert report["schema"] == INFLOW_EVENT_BACKTEST_SCHEMA
+    assert report["chain_id"] == 1
+    assert report["requests_used"] == 0
+    assert report["from_block"] == 26_700_000
+    assert report["to_block"] == 26_700_999
+    assert report["block_span"] == 1_000
+    assert report["execution_eligible"] is False
+    assert report["release_permitted"] is False
+    assert report["promotion_evaluated"] is False
+    assert report["counts_toward_direct_5bps_gate"] is False
+
+    # Gas model defaults
+    gm = report["gas_model"]
+    assert gm["inventory_0d_gas"] == DEFAULT_INVENTORY_0D_GAS
+    assert gm["ekubo_0d_gas"] == DEFAULT_EKUBO_0D_GAS
+    assert gm["wsteth_0d_gas"] == DEFAULT_WSTETH_0D_GAS
+    assert gm["minipool_gas_increment"] == DEFAULT_MINIPOOL_GAS_INCREMENT
+    assert gm["inventory_0d_gas_source"] == "default"
+    assert gm["elevated_base_fee_threshold_wei"] == ELEVATED_BASE_FEE_WEI
+
+    # Headline dominance across 8 receipts: 0d=1, 1d=3, 2d=2, 3d=1, 4d_plus=1
+    dom = report["inflow_dominance"]
+    assert dom == {
+        "total_receipts": 8,
+        "zero_minipool_receipts": 1,
+        "zero_minipool_share_bps": 1_250,
+        "bundled_minipool_receipts": 7,
+        "bundled_minipool_share_bps": 8_750,
+        "single_minipool_receipts": 3,
+        "single_minipool_share_bps": 3_750,
+        "packed_0d_1d_coverage_receipts": 4,
+        "packed_0d_1d_coverage_bps": 5_000,
+        "packed_0d_1d_2d_coverage_receipts": 6,
+        "packed_0d_1d_2d_coverage_bps": 7_500,
+        "dominant_minipool_bucket": "1d",
+    }
+
+    # Per-bucket verification
+    buckets = report["inflow_buckets"]
+    assert tuple(buckets.keys()) == MINIPOOL_BUCKETS
+    assert buckets["0d"]["receipts_count"] == 1
+    assert buckets["0d"]["share_bps"] == 1_250
+    assert buckets["0d"]["gas_used_stats"] == {
+        "n": 1,
+        "min": 180_000,
+        "p25": 180_000,
+        "median": 180_000,
+        "p75": 180_000,
+        "max": 180_000,
+    }
+    assert buckets["0d"]["median_base_fee_wei"] == 80_000_000
+    assert buckets["0d"]["median_priority_fee_wei"] == 0
+    assert buckets["0d"]["total_priority_fee_wei"] == "0"
+    assert buckets["0d"]["top_of_block_tx_index_0_count"] == 1
+    assert buckets["0d"]["early_block_tx_index_le_3_count"] == 1
+
+    # 1d: gas [200_000, 275_000, 350_000], bf [200M, 400M, 500M], pf [0, 50M, 100M]
+    # total priority paid = 275_000*50M + 350_000*100M + 200_000*0 = 48_750_000_000_000
+    assert buckets["1d"]["receipts_count"] == 3
+    assert buckets["1d"]["gas_used_stats"] == {
+        "n": 3,
+        "min": 200_000,
+        "p25": 200_000,
+        "median": 275_000,
+        "p75": 350_000,
+        "max": 350_000,
+    }
+    assert buckets["1d"]["median_base_fee_wei"] == 400_000_000
+    assert buckets["1d"]["median_priority_fee_wei"] == 50_000_000
+    assert buckets["1d"]["total_priority_fee_wei"] == str(
+        275_000 * 50_000_000 + 350_000 * 100_000_000
+    )
+    assert buckets["1d"]["top_of_block_tx_index_0_count"] == 1
+    assert buckets["1d"]["early_block_tx_index_le_3_count"] == 2
+
+    # 2d: tx5 (0.5 rETH) + tx6 (0.1 + 0.15 = 0.25 rETH) = 0.75 rETH
+    assert buckets["2d"]["receipts_count"] == 2
+    assert buckets["2d"]["total_reth_burned_wei"] == str(75 * 10**16)
+    assert buckets["2d"]["total_eth_redeemed_wei"] == str(82 * 10**16)
+    assert buckets["4d_plus"]["receipts_count"] == 1
+    assert buckets["4d_plus"]["median_base_fee_wei"] is None
+    assert buckets["4d_plus"]["median_priority_fee_wei"] is None
+    assert buckets["4d_plus"]["total_priority_fee_wei"] == "0"
+
+    # Burn clustering: 10 burns in 8 unique blocks (blocks 26_700_020 and 26_700_050 have 2 each).
+    cl = report["burn_clustering"]
+    assert cl == {
+        "total_burns": 10,
+        "unique_burn_blocks": 8,
+        "multi_burn_blocks": 2,
+        "tx_index_0_count": 2,
+        "tx_index_1_to_3_count": 3,
+        "tx_index_4_to_10_count": 2,
+        "tx_index_gt_10_count": 3,
+        "block_span": 1_000,
+        "burns_per_1000_blocks_bps": 100_000,
+    }
+
+    # Counterfactual packed gas edge (0d / 1d / 2d = 6 receipts):
+    # tx1 (0d inv): our=147_395 vs obs=180_000 -> delta=-32_605, saved=32_605
+    #   bf_sav=32_605*80M, eff_sav=32_605*80M, elev=0
+    # tx2 (1d inv): our=165_895 vs obs=275_000 -> delta=-109_105, saved=109_105
+    #   bf_sav=109_105*400M, eff_sav=109_105*450M, elev=109_105*400M
+    # tx3 (1d ekubo): our=211_172 vs obs=350_000 -> delta=-138_828, saved=138_828
+    #   bf_sav=138_828*500M, eff_sav=138_828*600M, elev=138_828*500M
+    # tx4 (1d univ4->ekubo): our=211_172 vs obs=200_000 -> delta=+11_172, saved=0
+    # tx5 (2d wsteth): our=301_170 vs obs=450_000 -> delta=-148_830, saved=148_830
+    #   bf_sav=148_830*350M, eff_sav=148_830*375M, elev=148_830*350M
+    # tx6 (2d univ3->ekubo): our=229_672 vs obs=320_000 -> delta=-90_328, saved=90_328
+    #   bf_sav=90_328*150M, eff_sav=90_328*160M, elev=0
+    cf = report["counterfactual_packed_gas_edge"]
+    assert cf["is_counterfactual"] is True
+    assert cf["executable_profit_guarantee"] is False
+    assert cf["route_class_evaluated_counts"] == {
+        "inventory_only": 2,
+        "direct_eth_reth": 3,
+        "wsteth_two_hop": 1,
+    }
+
+    b0 = cf["by_bucket"]["0d"]
+    assert b0["receipts_evaluated"] == 1
+    assert b0["gas_beats_observed_count"] == 1
+    assert b0["gas_beats_observed_share_bps"] == 10_000
+    assert b0["median_gas_delta"] == -32_605
+    assert b0["total_base_fee_savings_wei"] == str(32_605 * 80_000_000)
+    assert b0["total_effective_fee_savings_wei"] == str(32_605 * 80_000_000)
+    assert b0["elevated_base_fee_ge_0_3_gwei_savings_wei"] == "0"
+
+    b1 = cf["by_bucket"]["1d"]
+    assert b1["receipts_evaluated"] == 3
+    assert b1["gas_beats_observed_count"] == 2
+    assert b1["gas_beats_observed_share_bps"] == 6_666
+    assert b1["median_gas_delta"] == -109_105
+    exp_1d_bf = 109_105 * 400_000_000 + 138_828 * 500_000_000
+    exp_1d_eff = 109_105 * 450_000_000 + 138_828 * 600_000_000
+    assert b1["total_base_fee_savings_wei"] == str(exp_1d_bf)
+    assert b1["total_effective_fee_savings_wei"] == str(exp_1d_eff)
+    assert b1["elevated_base_fee_ge_0_3_gwei_savings_wei"] == str(exp_1d_bf)
+
+    b2 = cf["by_bucket"]["2d"]
+    assert b2["receipts_evaluated"] == 2
+    assert b2["gas_beats_observed_count"] == 2
+    assert b2["gas_beats_observed_share_bps"] == 10_000
+    # Lower median of [-148_830, -90_328] is -148_830
+    assert b2["median_gas_delta"] == -148_830
+    exp_2d_bf = 148_830 * 350_000_000 + 90_328 * 150_000_000
+    exp_2d_eff = 148_830 * 375_000_000 + 90_328 * 160_000_000
+    exp_2d_elev = 148_830 * 350_000_000
+    assert b2["total_base_fee_savings_wei"] == str(exp_2d_bf)
+    assert b2["total_effective_fee_savings_wei"] == str(exp_2d_eff)
+    assert b2["elevated_base_fee_ge_0_3_gwei_savings_wei"] == str(exp_2d_elev)
+
+    tot = cf["0d_to_2d_total"]
+    assert tot["receipts_evaluated"] == 6
+    assert tot["gas_beats_observed_count"] == 5
+    assert tot["gas_beats_observed_share_bps"] == 8_333
+    # Sorted deltas: [-148_830, -138_828, -109_105, -90_328, -32_605, +11_172] -> rank 3 = -109_105
+    assert tot["median_gas_delta"] == -109_105
+    assert tot["total_base_fee_savings_wei"] == str(32_605 * 80_000_000 + exp_1d_bf + exp_2d_bf)
+    assert tot["total_effective_fee_savings_wei"] == str(
+        32_605 * 80_000_000 + exp_1d_eff + exp_2d_eff
+    )
+    assert tot["elevated_base_fee_ge_0_3_gwei_savings_wei"] == str(exp_1d_bf + exp_2d_elev)
+
+
+def test_empty_panel_and_markdown_determinism(tmp_path: Path) -> None:
+    empty_panel = _make_panel_dict(
+        from_block=26_700_000, to_block=26_700_099, burns=[], receipts=[]
+    )
+    panel_path = _write_json(tmp_path / "empty_panel.json", empty_panel)
+    report = build_inflow_event_backtest(panel_json=panel_path)
+
+    _assert_no_floats(report)
+    assert verify_reth_inflow_backtest_report(report) is True
+    assert report["inflow_dominance"]["total_receipts"] == 0
+    assert report["inflow_dominance"]["dominant_minipool_bucket"] is None
+    assert report["counterfactual_packed_gas_edge"]["0d_to_2d_total"]["median_gas_delta"] is None
+    assert report["burn_clustering"]["total_burns"] == 0
+
+    md1 = render_inflow_event_backtest_markdown(report)
+    md2 = render_inflow_event_backtest_markdown(report)
+    assert md1 == md2
+    assert "execution_eligible=false" in md1
+    assert "Counterfactual Disclaimer" in md1
+
+
+# ---------------------------------------------------------------------------
+# Optional attribution + PBS drill loading & gas override precedence
+# ---------------------------------------------------------------------------
+
+
+def test_attribution_and_pbs_drill_override_precedence(tmp_path: Path) -> None:
+    panel_path = _write_json(tmp_path / "panel.json", _build_rich_panel_dict())
+    attr_path = _write_json(tmp_path / "attr.json", _sample_attribution_doc())
+    pbs_path = _write_json(
+        tmp_path / "pbs.json",
+        _sample_pbs_drill_doc(inventory_gas=145_000, ekubo_gas=190_000, wsteth_gas=260_000),
+    )
+
+    # 1) PBS drill overrides all three 0d gas defaults cleanly.
+    rep_pbs = build_inflow_event_backtest(
+        panel_json=panel_path,
+        attribution_json=attr_path,
+        pbs_drill_json=pbs_path,
+    )
+    assert verify_reth_inflow_backtest_report(rep_pbs) is True
+    gm = rep_pbs["gas_model"]
+    assert gm["inventory_0d_gas"] == 145_000
+    assert gm["inventory_0d_gas_source"] == "pbs_drill"
+    assert gm["ekubo_0d_gas"] == 190_000
+    assert gm["ekubo_0d_gas_source"] == "pbs_drill"
+    assert gm["wsteth_0d_gas"] == 260_000
+    assert gm["wsteth_0d_gas_source"] == "pbs_drill"
+    assert gm["minipool_gas_increment"] == DEFAULT_MINIPOOL_GAS_INCREMENT
+    assert gm["minipool_gas_increment_source"] == "default"
+    assert rep_pbs["input_digests"]["attribution"]["exact_block_range_match"] is True
+    assert rep_pbs["input_digests"]["pbs_drill"]["hardfork"] == "osaka"
+
+    # 2) Explicit CLI overrides win over PBS drill values.
+    rep_cli = build_inflow_event_backtest(
+        panel_json=panel_path,
+        attribution_json=attr_path,
+        pbs_drill_json=pbs_path,
+        inventory_0d_gas=140_000,
+        minipool_gas_increment=17_000,
+    )
+    assert verify_reth_inflow_backtest_report(rep_cli) is True
+    gm_cli = rep_cli["gas_model"]
+    assert gm_cli["inventory_0d_gas"] == 140_000
+    assert gm_cli["inventory_0d_gas_source"] == "cli_override"
+    assert gm_cli["ekubo_0d_gas"] == 190_000
+    assert gm_cli["ekubo_0d_gas_source"] == "pbs_drill"
+    assert gm_cli["minipool_gas_increment"] == 17_000
+    assert gm_cli["minipool_gas_increment_source"] == "cli_override"
+
+    # 3) Legacy PBS drill without on-chain inventory execution falls back to default for inventory.
+    pbs_legacy = _write_json(
+        tmp_path / "pbs_legacy.json",
+        _sample_pbs_drill_doc(inventory_gas=None, ekubo_gas=191_000, wsteth_gas=261_000),
+    )
+    rep_leg = build_inflow_event_backtest(panel_json=panel_path, pbs_drill_json=pbs_legacy)
+    assert rep_leg["gas_model"]["inventory_0d_gas"] == DEFAULT_INVENTORY_0D_GAS
+    assert rep_leg["gas_model"]["inventory_0d_gas_source"] == "default"
+    assert rep_leg["gas_model"]["ekubo_0d_gas"] == 191_000
+    assert rep_leg["gas_model"]["ekubo_0d_gas_source"] == "pbs_drill"
+
+
+def test_refuses_mismatched_or_tampered_inputs(tmp_path: Path) -> None:
+    panel_path = _write_json(tmp_path / "panel.json", _build_rich_panel_dict())
+
+    # Attribution out of panel block range
+    bad_range_attr = _write_json(
+        tmp_path / "attr_bad_range.json",
+        _sample_attribution_doc(from_block=26_699_000, to_block=26_700_999),
+    )
+    with pytest.raises(ValueError, match="block range"):
+        build_inflow_event_backtest(panel_json=panel_path, attribution_json=bad_range_attr)
+
+    # Tampered attribution report_sha256
+    tampered_attr = _sample_attribution_doc()
+    tampered_attr["runs_scanned"] = 2
+    bad_sha_attr = _write_json(tmp_path / "attr_bad_sha.json", tampered_attr)
+    with pytest.raises(ValueError, match="verify_campaign_attribution_report"):
+        build_inflow_event_backtest(panel_json=panel_path, attribution_json=bad_sha_attr)
+
+    # Tampered PBS drill report_sha256
+    bad_pbs = _sample_pbs_drill_doc()
+    bad_pbs["self_bid_collisions_prevented"] = 99
+    bad_pbs_path = _write_json(tmp_path / "pbs_bad_sha.json", bad_pbs)
+    with pytest.raises(ValueError, match="report_sha256 mismatch"):
+        build_inflow_event_backtest(panel_json=panel_path, pbs_drill_json=bad_pbs_path)
+
+    # PBS drill with failed scenario
+    failed_pbs = _sample_pbs_drill_doc()
+    failed_pbs["all_scenarios_passed"] = False
+    failed_pbs["summary"]["all_scenarios_passed"] = False
+    failed_pbs["report_sha256"] = sha256_hex(
+        canonical_json({k: v for k, v in failed_pbs.items() if k != "report_sha256"})
+    )
+    failed_pbs_path = _write_json(tmp_path / "pbs_failed.json", failed_pbs)
+    with pytest.raises(ValueError, match="pass all scenarios"):
+        build_inflow_event_backtest(panel_json=panel_path, pbs_drill_json=failed_pbs_path)
+
+    # Tampered panel_sha256
+    bad_panel = _build_rich_panel_dict()
+    bad_panel["requests_used"] = 5
+    bad_panel_path = _write_json(tmp_path / "bad_panel.json", bad_panel)
+    with pytest.raises(ValueError, match="panel_sha256 mismatch"):
+        build_inflow_event_backtest(panel_json=bad_panel_path)
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed verifier tamper matrix
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "bad_chain_id",
+        "nonzero_requests",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "float_in_gas_model",
+        "bool_as_int_count",
+        "bad_block_span",
+        "bad_bucket_share_bps",
+        "bad_bucket_sum",
+        "bad_bundled_count",
+        "bad_cov_012",
+        "bad_dominant_bucket",
+        "non_monotonic_quantiles",
+        "tx0_exceeds_tx_le3",
+        "bad_burn_clustering_rate",
+        "bad_burn_clustering_pigeonhole",
+        "bad_tx_index_partition",
+        "cf_not_counterfactual",
+        "cf_profit_guarantee",
+        "cf_route_counts_mismatch",
+        "cf_bucket_eval_mismatch",
+        "cf_elevated_exceeds_base_fee",
+        "cf_base_fee_exceeds_effective",
+        "cf_total_savings_mismatch",
+        "extra_top_level_key",
+    ],
+)
+def test_verify_reth_inflow_backtest_report_refuses_tampering(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    panel_path = _write_json(tmp_path / "panel.json", _build_rich_panel_dict())
+    base = build_inflow_event_backtest(panel_json=panel_path)
+    doc = copy.deepcopy(base)
+
+    reseal = True
+    if tamper_case == "bad_sha256":
+        doc["report_sha256"] = "0" * 64
+        reseal = False
+    elif tamper_case == "bad_schema":
+        doc["schema"] = "oasis.reth-inflow-event-backtest.v999"
+    elif tamper_case == "bad_chain_id":
+        doc["chain_id"] = 8453
+    elif tamper_case == "nonzero_requests":
+        doc["requests_used"] = 1
+    elif tamper_case == "unlock_execution_eligible":
+        doc["execution_eligible"] = True
+    elif tamper_case == "unlock_release_permitted":
+        doc["release_permitted"] = True
+    elif tamper_case == "unlock_promotion_evaluated":
+        doc["promotion_evaluated"] = True
+    elif tamper_case == "unlock_direct_gate":
+        doc["counts_toward_direct_5bps_gate"] = True
+    elif tamper_case == "float_in_gas_model":
+        doc["gas_model"]["inventory_0d_gas"] = 147395.5
+        reseal = False
+    elif tamper_case == "bool_as_int_count":
+        doc["inflow_buckets"]["0d"]["receipts_count"] = True
+    elif tamper_case == "bad_block_span":
+        doc["block_span"] += 1
+    elif tamper_case == "bad_bucket_share_bps":
+        doc["inflow_buckets"]["1d"]["share_bps"] += 1
+    elif tamper_case == "bad_bucket_sum":
+        doc["inflow_dominance"]["total_receipts"] += 1
+    elif tamper_case == "bad_bundled_count":
+        doc["inflow_dominance"]["bundled_minipool_receipts"] -= 1
+    elif tamper_case == "bad_cov_012":
+        doc["inflow_dominance"]["packed_0d_1d_2d_coverage_receipts"] -= 1
+    elif tamper_case == "bad_dominant_bucket":
+        doc["inflow_dominance"]["dominant_minipool_bucket"] = "0d"
+    elif tamper_case == "non_monotonic_quantiles":
+        doc["inflow_buckets"]["1d"]["gas_used_stats"]["min"] = 999_999
+    elif tamper_case == "tx0_exceeds_tx_le3":
+        doc["inflow_buckets"]["1d"]["top_of_block_tx_index_0_count"] = 3
+    elif tamper_case == "bad_burn_clustering_rate":
+        doc["burn_clustering"]["burns_per_1000_blocks_bps"] += 1
+    elif tamper_case == "bad_burn_clustering_pigeonhole":
+        doc["burn_clustering"]["multi_burn_blocks"] = 0
+    elif tamper_case == "bad_tx_index_partition":
+        doc["burn_clustering"]["tx_index_gt_10_count"] += 1
+    elif tamper_case == "cf_not_counterfactual":
+        doc["counterfactual_packed_gas_edge"]["is_counterfactual"] = False
+    elif tamper_case == "cf_profit_guarantee":
+        doc["counterfactual_packed_gas_edge"]["executable_profit_guarantee"] = True
+    elif tamper_case == "cf_route_counts_mismatch":
+        doc["counterfactual_packed_gas_edge"]["route_class_evaluated_counts"]["inventory_only"] += 1
+    elif tamper_case == "cf_bucket_eval_mismatch":
+        doc["counterfactual_packed_gas_edge"]["by_bucket"]["0d"]["receipts_evaluated"] = 2
+    elif tamper_case == "cf_elevated_exceeds_base_fee":
+        doc["counterfactual_packed_gas_edge"]["by_bucket"]["0d"][
+            "elevated_base_fee_ge_0_3_gwei_savings_wei"
+        ] = str(
+            int(
+                doc["counterfactual_packed_gas_edge"]["by_bucket"]["0d"][
+                    "total_base_fee_savings_wei"
+                ]
+            )
+            + 1
+        )
+    elif tamper_case == "cf_base_fee_exceeds_effective":
+        doc["counterfactual_packed_gas_edge"]["by_bucket"]["0d"]["total_base_fee_savings_wei"] = (
+            str(
+                int(
+                    doc["counterfactual_packed_gas_edge"]["by_bucket"]["0d"][
+                        "total_effective_fee_savings_wei"
+                    ]
+                )
+                + 1
+            )
+        )
+    elif tamper_case == "cf_total_savings_mismatch":
+        doc["counterfactual_packed_gas_edge"]["0d_to_2d_total"]["total_base_fee_savings_wei"] = "0"
+    elif tamper_case == "extra_top_level_key":
+        doc["unexpected_field"] = 1
+
+    if reseal:
+        doc = seal_inflow_event_backtest_report(doc)
+    assert verify_reth_inflow_backtest_report(doc) is False
+    with pytest.raises(ValueError, match="unverified"):
+        render_inflow_event_backtest_markdown(doc)
+
+
+# ---------------------------------------------------------------------------
+# CLI end-to-end, overwrite refusal & symlink refusal
+# ---------------------------------------------------------------------------
+
+
+def test_cli_end_to_end_and_exclusive_write_safety(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    panel_path = _write_json(tmp_path / "panel.json", _build_rich_panel_dict())
+    attr_path = _write_json(tmp_path / "attr.json", _sample_attribution_doc())
+    pbs_path = _write_json(tmp_path / "pbs.json", _sample_pbs_drill_doc())
+    out_json = tmp_path / "out" / "inflow_backtest.json"
+    out_md = tmp_path / "out" / "inflow_backtest.md"
+
+    rc = main(
+        [
+            "--panel-json",
+            str(panel_path),
+            "--attribution-json",
+            str(attr_path),
+            "--pbs-drill-json",
+            str(pbs_path),
+            "--out",
+            str(out_json),
+            "--markdown-out",
+            str(out_md),
+        ]
+    )
+    assert rc == 0
+    stdout_doc = json.loads(capsys.readouterr().out)
+    assert stdout_doc["schema"] == INFLOW_EVENT_BACKTEST_SCHEMA
+    assert stdout_doc["requests_used"] == 0
+    assert stdout_doc["execution_eligible"] is False
+    assert stdout_doc["dominant_minipool_bucket"] == "1d"
+
+    written = json.loads(out_json.read_bytes())
+    assert verify_reth_inflow_backtest_report(written) is True
+    assert out_md.read_text(encoding="utf-8") == render_inflow_event_backtest_markdown(written)
+
+    # Refuse overwrite of existing --out
+    rc_dup = main(["--panel-json", str(panel_path), "--out", str(out_json)])
+    assert rc_dup == 2
+
+    # Refuse overwrite of existing --markdown-out without leaving partial --out
+    new_json = tmp_path / "out" / "should_not_be_created.json"
+    rc_md_dup = main(
+        [
+            "--panel-json",
+            str(panel_path),
+            "--out",
+            str(new_json),
+            "--markdown-out",
+            str(out_md),
+        ]
+    )
+    assert rc_md_dup == 2
+    assert not new_json.exists()
+
+    # Refuse symlink input & symlink ancestor output
+    sym_panel = tmp_path / "sym_panel.json"
+    sym_panel.symlink_to(panel_path)
+    assert main(["--panel-json", str(sym_panel), "--out", str(tmp_path / "a.json")]) == 2
+
+    sym_dir = tmp_path / "sym_out_dir"
+    sym_dir.symlink_to(tmp_path / "out")
+    assert main(["--panel-json", str(panel_path), "--out", str(sym_dir / "b.json")]) == 2

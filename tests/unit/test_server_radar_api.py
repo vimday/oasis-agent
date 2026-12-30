@@ -5844,3 +5844,408 @@ def test_wave42_capacity_size_sweep_corrupt_sections_fail_closed_across_all_rout
             resp = client.get(route)
             assert resp.status_code == 503
             assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _sample_wave43_inflow_backtest_cli_artifact() -> dict[str, Any]:
+    """Build an unsealed Wave 43 oasis.reth-inflow-event-backtest.v1 CLI payload."""
+    caveat = (
+        "Counterfactual gas-cost comparison assuming identical route, swap execution, and "
+        "bundled minipool inflow state; not an executable profit guarantee and confers zero "
+        "trading authority."
+    )
+    panel_sha = "1" * 64
+    return {
+        "schema": "oasis.reth-inflow-event-backtest.v1",
+        "chain_id": 1,
+        "requests_used": 0,
+        "from_block": 26_690_312,
+        "to_block": 26_741_031,
+        "block_span": 50_720,
+        "panel_sha256": panel_sha,
+        "input_digests": {
+            "panel": {
+                "filename": "panel.json",
+                "schema": "oasis.reth-burn-panel.v1",
+                "file_sha256": "2" * 64,
+                "panel_sha256": panel_sha,
+            },
+            "attribution": None,
+            "pbs_drill": None,
+        },
+        "gas_model": {
+            "inventory_0d_gas": 147_395,
+            "ekubo_0d_gas": 192_672,
+            "wsteth_0d_gas": 264_170,
+            "minipool_gas_increment": 18_500,
+            "inventory_0d_gas_source": "default",
+            "ekubo_0d_gas_source": "default",
+            "wsteth_0d_gas_source": "default",
+            "minipool_gas_increment_source": "default",
+            "elevated_base_fee_threshold_wei": 300_000_000,
+            "counterfactual_caveat": caveat,
+        },
+        "inflow_dominance": {
+            "total_receipts": 100,
+            "zero_minipool_receipts": 15,
+            "zero_minipool_share_bps": 1_500,
+            "bundled_minipool_receipts": 85,
+            "bundled_minipool_share_bps": 8_500,
+            "single_minipool_receipts": 55,
+            "single_minipool_share_bps": 5_500,
+            "packed_0d_1d_coverage_receipts": 70,
+            "packed_0d_1d_coverage_bps": 7_000,
+            "packed_0d_1d_2d_coverage_receipts": 90,
+            "packed_0d_1d_2d_coverage_bps": 9_000,
+            "dominant_minipool_bucket": "1d",
+        },
+        "inflow_buckets": {
+            "0d": {
+                "receipts_count": 15,
+                "share_bps": 1_500,
+                "total_reth_burned_wei": str(15 * 10**17),
+                "total_eth_redeemed_wei": str(17 * 10**17),
+                "gas_used_stats": {
+                    "n": 15,
+                    "min": 140_000,
+                    "p25": 175_000,
+                    "median": 210_000,
+                    "p75": 260_000,
+                    "max": 320_000,
+                },
+                "median_base_fee_wei": 90_000_000,
+                "median_priority_fee_wei": 10_000_000,
+                "total_priority_fee_wei": "31500000000000",
+                "top_of_block_tx_index_0_count": 3,
+                "early_block_tx_index_le_3_count": 7,
+            },
+            "1d": {
+                "receipts_count": 55,
+                "share_bps": 5_500,
+                "total_reth_burned_wei": str(110 * 10**17),
+                "total_eth_redeemed_wei": str(130 * 10**17),
+                "gas_used_stats": {
+                    "n": 55,
+                    "min": 180_000,
+                    "p25": 250_000,
+                    "median": 295_000,
+                    "p75": 350_000,
+                    "max": 480_000,
+                },
+                "median_base_fee_wei": 350_000_000,
+                "median_priority_fee_wei": 20_000_000,
+                "total_priority_fee_wei": "324500000000000",
+                "top_of_block_tx_index_0_count": 12,
+                "early_block_tx_index_le_3_count": 30,
+            },
+            "2d": {
+                "receipts_count": 20,
+                "share_bps": 2_000,
+                "total_reth_burned_wei": str(60 * 10**17),
+                "total_eth_redeemed_wei": str(70 * 10**17),
+                "gas_used_stats": {
+                    "n": 20,
+                    "min": 210_000,
+                    "p25": 300_000,
+                    "median": 360_000,
+                    "p75": 420_000,
+                    "max": 540_000,
+                },
+                "median_base_fee_wei": 310_000_000,
+                "median_priority_fee_wei": 15_000_000,
+                "total_priority_fee_wei": "108000000000000",
+                "top_of_block_tx_index_0_count": 4,
+                "early_block_tx_index_le_3_count": 11,
+            },
+            "3d": {
+                "receipts_count": 6,
+                "share_bps": 600,
+                "total_reth_burned_wei": str(24 * 10**17),
+                "total_eth_redeemed_wei": str(28 * 10**17),
+                "gas_used_stats": {
+                    "n": 6,
+                    "min": 310_000,
+                    "p25": 340_000,
+                    "median": 390_000,
+                    "p75": 450_000,
+                    "max": 510_000,
+                },
+                "median_base_fee_wei": 200_000_000,
+                "median_priority_fee_wei": 10_000_000,
+                "total_priority_fee_wei": "23400000000000",
+                "top_of_block_tx_index_0_count": 1,
+                "early_block_tx_index_le_3_count": 3,
+            },
+            "4d_plus": {
+                "receipts_count": 4,
+                "share_bps": 400,
+                "total_reth_burned_wei": str(20 * 10**17),
+                "total_eth_redeemed_wei": str(23 * 10**17),
+                "gas_used_stats": {
+                    "n": 4,
+                    "min": 400_000,
+                    "p25": 420_000,
+                    "median": 460_000,
+                    "p75": 520_000,
+                    "max": 600_000,
+                },
+                "median_base_fee_wei": 180_000_000,
+                "median_priority_fee_wei": 5_000_000,
+                "total_priority_fee_wei": "9200000000000",
+                "top_of_block_tx_index_0_count": 0,
+                "early_block_tx_index_le_3_count": 1,
+            },
+        },
+        "burn_clustering": {
+            "total_burns": 350,
+            "unique_burn_blocks": 280,
+            "multi_burn_blocks": 50,
+            "tx_index_0_count": 60,
+            "tx_index_1_to_3_count": 90,
+            "tx_index_4_to_10_count": 100,
+            "tx_index_gt_10_count": 100,
+            "block_span": 50_720,
+            "burns_per_1000_blocks_bps": (350 * 1_000 * 10_000) // 50_720,
+        },
+        "counterfactual_packed_gas_edge": {
+            "is_counterfactual": True,
+            "executable_profit_guarantee": False,
+            "disclaimer": caveat,
+            "elevated_base_fee_threshold_wei": 300_000_000,
+            "route_class_evaluated_counts": {
+                "inventory_only": 60,
+                "direct_eth_reth": 20,
+                "wsteth_two_hop": 10,
+            },
+            "by_bucket": {
+                "0d": {
+                    "receipts_evaluated": 15,
+                    "gas_beats_observed_count": 12,
+                    "gas_beats_observed_share_bps": 8_000,
+                    "median_gas_delta": -45_000,
+                    "total_base_fee_savings_wei": "100000000000000",
+                    "total_effective_fee_savings_wei": "120000000000000",
+                    "elevated_base_fee_ge_0_3_gwei_savings_wei": "40000000000000",
+                },
+                "1d": {
+                    "receipts_evaluated": 55,
+                    "gas_beats_observed_count": 50,
+                    "gas_beats_observed_share_bps": 9_090,
+                    "median_gas_delta": -110_000,
+                    "total_base_fee_savings_wei": "1500000000000000",
+                    "total_effective_fee_savings_wei": "1800000000000000",
+                    "elevated_base_fee_ge_0_3_gwei_savings_wei": "900000000000000",
+                },
+                "2d": {
+                    "receipts_evaluated": 20,
+                    "gas_beats_observed_count": 18,
+                    "gas_beats_observed_share_bps": 9_000,
+                    "median_gas_delta": -125_000,
+                    "total_base_fee_savings_wei": "600000000000000",
+                    "total_effective_fee_savings_wei": "700000000000000",
+                    "elevated_base_fee_ge_0_3_gwei_savings_wei": "350000000000000",
+                },
+            },
+            "0d_to_2d_total": {
+                "receipts_evaluated": 90,
+                "gas_beats_observed_count": 80,
+                "gas_beats_observed_share_bps": 8_888,
+                "median_gas_delta": -105_000,
+                "total_base_fee_savings_wei": "2200000000000000",
+                "total_effective_fee_savings_wei": "2620000000000000",
+                "elevated_base_fee_ge_0_3_gwei_savings_wei": "1290000000000000",
+            },
+        },
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _valid_reth_inflow_backtest() -> dict[str, Any]:
+    raw = _sample_wave43_inflow_backtest_cli_artifact()
+    sealed = json.loads(_seal_artifact(raw, hash_key="report_sha256"))
+    return {
+        "available": True,
+        "schema": sealed["schema"],
+        "report_sha256": sealed["report_sha256"],
+        "chain_id": sealed["chain_id"],
+        "requests_used": sealed["requests_used"],
+        "from_block": sealed["from_block"],
+        "to_block": sealed["to_block"],
+        "block_span": sealed["block_span"],
+        "panel_sha256": sealed["panel_sha256"],
+        "gas_model": sealed["gas_model"],
+        "inflow_dominance": sealed["inflow_dominance"],
+        "inflow_buckets": sealed["inflow_buckets"],
+        "burn_clustering": sealed["burn_clustering"],
+        "counterfactual_packed_gas_edge": sealed["counterfactual_packed_gas_edge"],
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def test_wave43_inflow_backtest_cli_to_api_all_six_routes_200(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ib_body = _sample_wave43_inflow_backtest_cli_artifact()
+    ib_bytes = _seal_artifact(ib_body, hash_key="report_sha256")
+    ib_sha = json.loads(ib_bytes)["report_sha256"]
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    ib_p = tmp_path / "w43_inflow_backtest.json"
+    ib_p.write_bytes(ib_bytes)
+
+    run_dir = tmp_path / "radar_w43_inflow_api"
+    rc = radar_cli.main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(run_dir),
+            "--now-ms",
+            str(NOW_MS),
+            "--reth-inflow-backtest-json",
+            str(ib_p),
+        ]
+    )
+    assert rc == 0
+
+    manifest = json.loads((run_dir / "evidence_manifest.json").read_bytes())
+    assert manifest["reth_inflow_backtest_sha256"] == ib_sha
+
+    with _radar_client(tmp_path, run_dir) as client:
+        responses = {route: client.get(route) for route in RADAR_ROUTES}
+        for route, resp in responses.items():
+            assert resp.status_code == 200, f"{route} failed: {resp.text}"
+        summary_data = responses["/api/v1/radar/summary"].json()
+        engines_data = responses["/api/v1/radar/engines"].json()
+        reth_data = responses["/api/v1/radar/reth-burn"].json()
+        for container in (summary_data, engines_data["engines"], reth_data):
+            ib = container["reth_inflow_backtest"]
+            assert ib["available"] is True
+            assert ib["report_sha256"] == ib_sha
+            assert ib["inflow_dominance"]["bundled_minipool_share_bps"] == 8_500
+            assert ib["inflow_dominance"]["packed_0d_1d_2d_coverage_bps"] == 9_000
+            assert ib["inflow_dominance"]["dominant_minipool_bucket"] == "1d"
+            assert (
+                ib["counterfactual_packed_gas_edge"]["0d_to_2d_total"]["gas_beats_observed_count"]
+                == 80
+            )
+            assert ib["execution_eligible"] is False
+            assert ib["release_permitted"] is False
+            assert ib["promotion_evaluated"] is False
+            assert ib["counts_toward_direct_5bps_gate"] is False
+        etag = responses["/api/v1/radar/reth-burn"].headers["etag"]
+        assert (
+            client.get("/api/v1/radar/reth-burn", headers={"If-None-Match": etag}).status_code
+            == 304
+        )
+
+
+def _corrupt_wave43_inflow_backtest_cases() -> dict[str, dict[str, Any]]:
+    base = _valid_reth_inflow_backtest()
+    cases: dict[str, dict[str, Any]] = {}
+
+    def _mut(name: str, fn: Any) -> None:
+        c = copy.deepcopy(base)
+        fn(c)
+        cases[name] = c
+
+    _mut("bad_schema", lambda c: c.update({"schema": "oasis.reth-inflow-event-backtest.v99"}))
+    _mut("unlock_execution_eligible", lambda c: c.update({"execution_eligible": True}))
+    _mut("unlock_direct_gate", lambda c: c.update({"counts_toward_direct_5bps_gate": True}))
+    _mut("float_gas", lambda c: c["gas_model"].update({"inventory_0d_gas": 147395.5}))
+    _mut("bool_count", lambda c: c["inflow_buckets"]["0d"].update({"receipts_count": True}))
+    _mut("bad_bucket_sum", lambda c: c["inflow_dominance"].update({"total_receipts": 101}))
+    _mut(
+        "bad_bundled_share",
+        lambda c: c["inflow_dominance"].update({"bundled_minipool_share_bps": 8_501}),
+    )
+    _mut(
+        "bad_cov_012",
+        lambda c: c["inflow_dominance"].update({"packed_0d_1d_2d_coverage_receipts": 89}),
+    )
+    _mut(
+        "bad_dominant_bucket",
+        lambda c: c["inflow_dominance"].update({"dominant_minipool_bucket": "0d"}),
+    )
+    _mut(
+        "bad_clustering_rate",
+        lambda c: c["burn_clustering"].update({"burns_per_1000_blocks_bps": 1}),
+    )
+    _mut(
+        "cf_not_counterfactual",
+        lambda c: c["counterfactual_packed_gas_edge"].update({"is_counterfactual": False}),
+    )
+    _mut(
+        "cf_profit_guarantee",
+        lambda c: c["counterfactual_packed_gas_edge"].update({"executable_profit_guarantee": True}),
+    )
+    _mut(
+        "cf_elevated_exceeds_bf",
+        lambda c: c["counterfactual_packed_gas_edge"]["by_bucket"]["0d"].update(
+            {"elevated_base_fee_ge_0_3_gwei_savings_wei": "100000000000001"}
+        ),
+    )
+    _mut(
+        "cf_total_mismatch",
+        lambda c: c["counterfactual_packed_gas_edge"]["0d_to_2d_total"].update(
+            {"total_base_fee_savings_wei": "0"}
+        ),
+    )
+    return cases
+
+
+WAVE43_INFLOW_BACKTEST_CORRUPT_CASES = _corrupt_wave43_inflow_backtest_cases()
+
+
+@pytest.mark.parametrize("case", sorted(WAVE43_INFLOW_BACKTEST_CORRUPT_CASES))
+def test_wave43_inflow_backtest_corrupt_sections_fail_closed_across_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_inflow_backtest"] = WAVE43_INFLOW_BACKTEST_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-w43-ib-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def test_wave43_inflow_backtest_manifest_digest_mismatch_fails_closed(tmp_path: Path) -> None:
+    report = _v2_report()
+    report["reth_inflow_backtest"] = _valid_reth_inflow_backtest()
+    run_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w43-ib-manifest",
+        report,
+        manifest_overrides={"reth_inflow_backtest_sha256": "0" * 64},
+    )
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
