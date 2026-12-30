@@ -19,10 +19,10 @@ using ZERO network calls (``requests_used: 0``):
    ``direct_single__vs__wsteth_two_hop`` median/min/max crossover Gwei), and base-fee stress
    regime sweeps.
 4. Validates ``rust_direct_parity``, ``rust_shadow_parity``, ``rust_arbiter_parity``,
-   ``rust_joint_block_parity``, and ``rust_joint_verdict_shadow`` fail-closed when their
-   respective Rust shadow modes are ``"shadow"`` (and rejects stray parity / summary fields
-   when ``"off"``). Optionally runs ``--rust-joint-verdict-mode shadow`` live offline against
-   raw-byte-replayed blocks.
+   ``rust_joint_block_parity``, ``rust_joint_verdict_shadow``, and ``rust_size_sweep_shadow``
+   fail-closed when their respective Rust shadow modes are ``"shadow"`` (and rejects stray parity
+   / summary fields when ``"off"``). Optionally runs ``--rust-joint-verdict-mode shadow`` and/or
+   ``--rust-size-sweep-mode shadow`` live offline against raw-byte-replayed blocks.
 5. Emits canonical sealed JSON (``schema = "oasis.reth-joint-arbiter-replay.v1"``) with
    ``requests_used: 0``, ``overlap_blocks_count == blocks_verified``, and locked zero-authority
    and direct-gate-isolation flags.
@@ -45,7 +45,7 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from oasis_agent.evidence.sqlite_snapshot import original_rollback_file
-from oasis_agent.fastpath.bridge import FastpathCallError, FastpathUnavailableError
+from oasis_agent.fastpath.bridge import FastpathBridge, FastpathCallError, FastpathUnavailableError
 from oasis_agent.fastpath.burn_competition import RETH_TOKEN, TOKENS_BURNED_TOPIC0, integer_stats
 from oasis_agent.fastpath.cl_tick_probe import UNIV4_STATE_VIEW
 from oasis_agent.fastpath.ekubo_math import EKUBO_CORE, EKUBO_ETH_RETH_POOL_ID
@@ -305,6 +305,95 @@ _RUST_JOINT_VERDICT_CROSSOVER_FIELDS: Final[frozenset[str]] = frozenset(
         "family_b",
         "crossover_base_fee_wei",
         "order_index",
+    }
+)
+_RUST_SIZE_SWEEP_SHADOW_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "mode",
+        "schema",
+        "all_exact_matched",
+        "lifecycle_calibrated",
+        "sweep_sizes_reth_wei",
+        "sizes_compared",
+        "sizes_exact_matched",
+        "optimal_matched",
+        "eip4895_predicted_size_injected",
+        "eip4895_predicted_size_wei",
+        "has_optimal",
+        "eligible_sizes_count",
+        "best_size_reth_wei",
+        "best_decision_sha256",
+        "best_route_family",
+        "best_route_id",
+        "best_expected_net_profit_wei",
+        "best_policy_max_bribe_wei",
+        "fixed_probe_size_reth_wei",
+        "fixed_probe_expected_net_profit_wei",
+        "optimal_beats_fixed_probe",
+        "optimal_net_gain_over_fixed_wei",
+        "mismatches_count",
+        "python_us",
+        "rust_us",
+        "mismatches",
+        "counts_toward_direct_5bps_gate",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+    }
+)
+_RUST_SIZE_SWEEP_MISMATCH_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "stage",
+        "target",
+        "fields",
+        "python",
+        "rust",
+    }
+)
+_RUST_SIZE_SWEEP_MISMATCH_STAGES: Final[frozenset[str]] = frozenset({"size_entry", "optimal"})
+_RUST_SIZE_SWEEP_ENTRY_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "decision_sha256",
+        "has_winner",
+        "winner_route_family",
+        "winner_route_id",
+        "winner_venue",
+        "winner_expected_net_profit_wei",
+        "winner_max_bid_capacity_wei",
+        "winner_policy_max_bribe_wei",
+        "winner_estimated_gas",
+        "direct_best_eth_in_wei",
+        "two_hop_eth_in_wei",
+        "eth_redeemed_wei",
+    }
+)
+_RUST_SIZE_SWEEP_ENTRY_WEI_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "winner_expected_net_profit_wei",
+        "winner_max_bid_capacity_wei",
+        "winner_policy_max_bribe_wei",
+        "direct_best_eth_in_wei",
+        "two_hop_eth_in_wei",
+        "eth_redeemed_wei",
+    }
+)
+_RUST_SIZE_SWEEP_OPTIMAL_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "has_optimal",
+        "eligible_sizes_count",
+        "best_size_reth_wei",
+        "best_decision_sha256",
+        "best_route_family",
+        "best_route_id",
+        "best_expected_net_profit_wei",
+        "best_policy_max_bribe_wei",
+    }
+)
+_RUST_SIZE_SWEEP_OPTIMAL_WEI_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "best_size_reth_wei",
+        "best_expected_net_profit_wei",
+        "best_policy_max_bribe_wei",
     }
 )
 
@@ -1832,6 +1921,269 @@ def _summarize_verified_rust_joint_verdict_shadow(
     }
 
 
+def _validate_rust_size_sweep_shadow(
+    raw: object,
+    *,
+    block_number: int,
+    expected_sweep_sizes_wei: Sequence[int],
+    expected_eip4895_injected: bool,
+    expected_eip4895_wei: int | None,
+    expected_probe_size_reth_wei: int,
+    expected_lifecycle_calibrated: bool,
+    py_ref: Mapping[str, Any],
+) -> dict[str, Any]:
+    prefix = f"block {block_number} rust_size_sweep_shadow"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{prefix} must be a JSON object")
+    if frozenset(raw.keys()) != _RUST_SIZE_SWEEP_SHADOW_KEYS:
+        raise ValueError(f"{prefix} carries missing or unexpected keys")
+    shadow.reject_floats(raw, prefix)
+    _require_authority_false(raw, prefix)
+
+    if raw.get("mode") != "shadow":
+        raise ValueError(f"{prefix}.mode must be 'shadow'")
+    if raw.get("schema") != shadow.RUST_SIZE_SWEEP_SCHEMA:
+        raise ValueError(f"{prefix}.schema must be {shadow.RUST_SIZE_SWEEP_SCHEMA!r}")
+
+    all_exact_matched = raw.get("all_exact_matched")
+    if type(all_exact_matched) is not bool:
+        raise ValueError(f"{prefix}.all_exact_matched must be a strict bool")
+    lifecycle_calibrated = raw.get("lifecycle_calibrated")
+    if type(lifecycle_calibrated) is not bool:
+        raise ValueError(f"{prefix}.lifecycle_calibrated must be a strict bool")
+    if lifecycle_calibrated is not expected_lifecycle_calibrated:
+        raise ValueError(
+            f"{prefix}.lifecycle_calibrated ({lifecycle_calibrated}) disagrees with capture "
+            f"lifecycle mode ({expected_lifecycle_calibrated})"
+        )
+
+    expected_size_strs = [str(s) for s in expected_sweep_sizes_wei]
+    if raw.get("sweep_sizes_reth_wei") != expected_size_strs:
+        raise ValueError(
+            f"{prefix}.sweep_sizes_reth_wei disagrees with deterministic raw-byte block sweep grid"
+        )
+    sizes_compared = _strict_int(
+        raw.get("sizes_compared"),
+        f"{prefix}.sizes_compared",
+        low=1,
+        high=shadow.MAX_TOTAL_SWEEP_SIZES,
+    )
+    if sizes_compared != len(expected_sweep_sizes_wei):
+        raise ValueError(
+            f"{prefix}.sizes_compared ({sizes_compared}) disagrees with sweep grid "
+            f"({len(expected_sweep_sizes_wei)})"
+        )
+    sizes_exact_matched = _strict_int(
+        raw.get("sizes_exact_matched"),
+        f"{prefix}.sizes_exact_matched",
+        low=0,
+        high=sizes_compared,
+    )
+    optimal_matched = raw.get("optimal_matched")
+    if type(optimal_matched) is not bool:
+        raise ValueError(f"{prefix}.optimal_matched must be a strict bool")
+
+    eip4895_injected = raw.get("eip4895_predicted_size_injected")
+    if type(eip4895_injected) is not bool or eip4895_injected is not expected_eip4895_injected:
+        raise ValueError(
+            f"{prefix}.eip4895_predicted_size_injected disagrees with raw-byte minipool prediction"
+        )
+    expected_eip4895_str = None if expected_eip4895_wei is None else str(expected_eip4895_wei)
+    if raw.get("eip4895_predicted_size_wei") != expected_eip4895_str:
+        raise ValueError(
+            f"{prefix}.eip4895_predicted_size_wei disagrees with raw-byte minipool prediction"
+        )
+
+    expected_canonical_fields: dict[str, object] = {
+        "has_optimal": py_ref["has_optimal"],
+        "eligible_sizes_count": py_ref["eligible_sizes_count"],
+        "best_size_reth_wei": (
+            None if py_ref["best_size_reth_wei"] is None else str(py_ref["best_size_reth_wei"])
+        ),
+        "best_decision_sha256": py_ref["best_decision_sha256"],
+        "best_route_family": py_ref["best_route_family"],
+        "best_route_id": py_ref["best_route_id"],
+        "best_expected_net_profit_wei": py_ref["best_expected_net_profit_wei"],
+        "best_policy_max_bribe_wei": py_ref["best_policy_max_bribe_wei"],
+        "fixed_probe_size_reth_wei": str(expected_probe_size_reth_wei),
+        "fixed_probe_expected_net_profit_wei": py_ref["fixed_probe_expected_net_profit_wei"],
+        "optimal_beats_fixed_probe": py_ref["optimal_beats_fixed_probe"],
+        "optimal_net_gain_over_fixed_wei": py_ref["optimal_net_gain_over_fixed_wei"],
+    }
+    for field_name, expected_val in expected_canonical_fields.items():
+        actual_val = raw.get(field_name)
+        if type(actual_val) is not type(expected_val) or actual_val != expected_val:
+            raise ValueError(
+                f"{prefix}.{field_name} ({actual_val!r}) disagrees with raw-byte Python "
+                f"sweep recomputation ({expected_val!r})"
+            )
+
+    mismatches_count = _strict_int(
+        raw.get("mismatches_count"),
+        f"{prefix}.mismatches_count",
+        low=0,
+        high=sizes_compared + 1,
+    )
+    python_us = _strict_int(
+        raw.get("python_us"),
+        f"{prefix}.python_us",
+        low=0,
+        high=(1 << 63) - 1,
+    )
+    rust_us = _strict_int(
+        raw.get("rust_us"),
+        f"{prefix}.rust_us",
+        low=0,
+        high=(1 << 63) - 1,
+    )
+
+    mismatches = raw.get("mismatches")
+    if type(mismatches) is not list:
+        raise ValueError(f"{prefix}.mismatches must be a list")
+    if len(mismatches) != mismatches_count:
+        raise ValueError(
+            f"{prefix}.mismatches length ({len(mismatches)}) disagrees with "
+            f"mismatches_count ({mismatches_count})"
+        )
+
+    py_entry_by_size_str: dict[str, Mapping[str, Any]] = {
+        str(entry["size_reth_wei"]): entry for entry in py_ref["results"]
+    }
+    seen_targets: set[tuple[str, str]] = set()
+    size_entry_mismatches = 0
+    optimal_mismatches = 0
+
+    for idx, entry in enumerate(mismatches):
+        m_prefix = f"{prefix}.mismatches[{idx}]"
+        if not isinstance(entry, dict) or frozenset(entry.keys()) != _RUST_SIZE_SWEEP_MISMATCH_KEYS:
+            raise ValueError(f"{m_prefix} must be a canonical mismatch object")
+        stage = entry.get("stage")
+        if type(stage) is not str or stage not in _RUST_SIZE_SWEEP_MISMATCH_STAGES:
+            raise ValueError(f"{m_prefix}.stage invalid")
+        target = entry.get("target")
+        if type(target) is not str or not target:
+            raise ValueError(f"{m_prefix}.target must be a non-empty str")
+        key = (stage, target)
+        if key in seen_targets:
+            raise ValueError(f"{m_prefix} duplicates mismatch target {key!r}")
+        seen_targets.add(key)
+
+        fields = entry.get("fields")
+        if (
+            type(fields) is not list
+            or not fields
+            or not all(type(f) is str and bool(f) for f in fields)
+            or len(set(fields)) != len(fields)
+        ):
+            raise ValueError(f"{m_prefix}.fields must be a non-empty list of unique strings")
+
+        py_map = entry.get("python")
+        rust_map = entry.get("rust")
+        field_set = set(fields)
+        if (
+            not isinstance(py_map, dict)
+            or not isinstance(rust_map, dict)
+            or set(py_map.keys()) != field_set
+            or set(rust_map.keys()) != field_set
+        ):
+            raise ValueError(f"{m_prefix}.python/rust keys must match fields")
+
+        for field_name in fields:
+            py_v = py_map[field_name]
+            rust_v = rust_map[field_name]
+            for side_name, side_v in (("python", py_v), ("rust", rust_v)):
+                if side_v is not None and type(side_v) not in (bool, int, str):
+                    raise ValueError(
+                        f"{m_prefix}.{side_name}[{field_name!r}] has unsupported type "
+                        f"{type(side_v).__name__}"
+                    )
+            if py_v == rust_v and type(py_v) is type(rust_v):
+                raise ValueError(f"{m_prefix} logged identical values for {field_name!r}")
+
+        if stage == "size_entry":
+            py_entry_ref = py_entry_by_size_str.get(target)
+            if py_entry_ref is None:
+                raise ValueError(f"{m_prefix}.target {target!r} is not in block sweep sizes")
+            if not field_set.issubset(_RUST_SIZE_SWEEP_ENTRY_FIELDS):
+                raise ValueError(f"{m_prefix}.fields invalid for size_entry stage")
+            for field_name in fields:
+                raw_expected = py_entry_ref[field_name]
+                expected_fmt = (
+                    str(raw_expected)
+                    if (
+                        field_name in _RUST_SIZE_SWEEP_ENTRY_WEI_FIELDS
+                        and type(raw_expected) is int
+                    )
+                    else raw_expected
+                )
+                if type(py_map[field_name]) is not type(expected_fmt) or (
+                    py_map[field_name] != expected_fmt
+                ):
+                    raise ValueError(
+                        f"{m_prefix}.python.{field_name} disagrees with raw-byte recomputation"
+                    )
+            size_entry_mismatches += 1
+        else:
+            if target != "optimal":
+                raise ValueError(f"{m_prefix}.target must be 'optimal' for optimal stage")
+            if not field_set.issubset(_RUST_SIZE_SWEEP_OPTIMAL_FIELDS):
+                raise ValueError(f"{m_prefix}.fields invalid for optimal stage")
+            for field_name in fields:
+                raw_expected = py_ref[field_name]
+                expected_fmt = (
+                    str(raw_expected)
+                    if (
+                        field_name in _RUST_SIZE_SWEEP_OPTIMAL_WEI_FIELDS
+                        and type(raw_expected) is int
+                    )
+                    else raw_expected
+                )
+                if type(py_map[field_name]) is not type(expected_fmt) or (
+                    py_map[field_name] != expected_fmt
+                ):
+                    raise ValueError(
+                        f"{m_prefix}.python.{field_name} disagrees with raw-byte recomputation"
+                    )
+            optimal_mismatches += 1
+
+    if size_entry_mismatches != sizes_compared - sizes_exact_matched:
+        raise ValueError(
+            f"{prefix} size_entry mismatch count ({size_entry_mismatches}) inconsistent with "
+            f"sizes_exact_matched={sizes_exact_matched}/{sizes_compared}"
+        )
+    expected_optimal_mismatches = 0 if optimal_matched else 1
+    if optimal_mismatches != expected_optimal_mismatches:
+        raise ValueError(
+            f"{prefix} optimal mismatch count ({optimal_mismatches}) inconsistent with "
+            f"optimal_matched={optimal_matched}"
+        )
+
+    expected_all_exact = (
+        sizes_compared > 0
+        and sizes_exact_matched == sizes_compared
+        and optimal_matched
+        and mismatches_count == 0
+        and len(mismatches) == 0
+    )
+    if all_exact_matched is not expected_all_exact:
+        raise ValueError(
+            f"{prefix}.all_exact_matched ({all_exact_matched}) inconsistent with "
+            f"sizes={sizes_exact_matched}/{sizes_compared}, "
+            f"optimal_matched={optimal_matched}, mismatches_count={mismatches_count}"
+        )
+
+    return {
+        "all_exact_matched": all_exact_matched,
+        "sizes_compared": sizes_compared,
+        "mismatches_count": mismatches_count,
+        "best_route_family": py_ref["best_route_family"],
+        "optimal_beats_fixed_probe": py_ref["optimal_beats_fixed_probe"],
+        "eip4895_predicted_size_injected": eip4895_injected,
+        "python_us": python_us,
+        "rust_us": rust_us,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Raw RPC stream cursor & SQLite ledger verification
 # ---------------------------------------------------------------------------
@@ -2121,6 +2473,30 @@ def _verify_plan(
             raise ValueError("invalid config.rust_joint_verdict_mode")
         rust_joint_verdict_mode = "shadow"
 
+    has_rust_size_sweep_cfg = any(
+        k in config for k in ("rust_size_sweep_mode", "sweep_sizes_reth_wei")
+    ) or any(k in raw_plan for k in ("rust_size_sweep_mode", "sweep_sizes_reth_wei"))
+    rust_size_sweep_mode = "off"
+    capture_sweep_sizes_wei: tuple[int, ...] | None = None
+    if has_rust_size_sweep_cfg:
+        if config.get("rust_size_sweep_mode") != "shadow":
+            raise ValueError("invalid config.rust_size_sweep_mode")
+        raw_sweep_list = config.get("sweep_sizes_reth_wei")
+        if (
+            type(raw_sweep_list) is not list
+            or not 1 <= len(raw_sweep_list) <= shadow.MAX_CONFIGURED_SWEEP_SIZES
+        ):
+            raise ValueError("invalid config.sweep_sizes_reth_wei")
+        parsed_sweep_ints: list[int] = []
+        for idx, item in enumerate(raw_sweep_list):
+            if type(item) is not str or _POS_DEC_RE.fullmatch(item) is None:
+                raise ValueError(f"invalid config.sweep_sizes_reth_wei[{idx}]")
+            parsed_sweep_ints.append(int(item, 10))
+        capture_sweep_sizes_wei = shadow.validate_sweep_sizes_reth_wei(parsed_sweep_ints)
+        if [str(s) for s in capture_sweep_sizes_wei] != raw_sweep_list:
+            raise ValueError("config.sweep_sizes_reth_wei must be strictly ascending canonical")
+        rust_size_sweep_mode = "shadow"
+
     rebuilt_plan = shadow.build_joint_arbiter_plan(
         probe_size_reth_wei=probe_wei,
         inventory_reth_wei=inventory_wei,
@@ -2136,6 +2512,8 @@ def _verify_plan(
         rust_arbiter_mode=rust_arbiter_mode,
         rust_joint_block_mode=rust_joint_block_mode,
         rust_joint_verdict_mode=rust_joint_verdict_mode,
+        rust_size_sweep_mode=rust_size_sweep_mode,
+        sweep_sizes_reth_wei=capture_sweep_sizes_wei,
         lifecycle_model_sha256=lifecycle_model_sha256,
         fast_inclusion_lag_blocks=fast_lag_blocks,
         slow_inclusion_lag_blocks=slow_lag_blocks,
@@ -2168,6 +2546,8 @@ def _verify_plan(
         "rust_arbiter_mode": rust_arbiter_mode,
         "rust_joint_block_mode": rust_joint_block_mode,
         "rust_joint_verdict_mode": rust_joint_verdict_mode,
+        "rust_size_sweep_mode": rust_size_sweep_mode,
+        "sweep_sizes_reth_wei": capture_sweep_sizes_wei,
         "lifecycle_model": lifecycle_model,
         "lifecycle_model_sha256": lifecycle_model_sha256,
         "fast_inclusion_lag_blocks": fast_lag_blocks,
@@ -2188,6 +2568,9 @@ def replay_joint_arbiter(
     expected_lifecycle_model_json: Path | None = None,
     rust_joint_verdict_mode: str = "off",
     rust_joint_verdict_bridge: shadow.RethJointBlockVerdictBridge | None = None,
+    rust_size_sweep_mode: str = "off",
+    sweep_sizes_reth: str | Sequence[int] | None = None,
+    rust_size_sweep_bridge: shadow.RethJointBlockSizeSweepBridge | None = None,
     rust_bridge: shadow.AnyRustShadowBridge | None = None,
 ) -> dict[str, Any]:
     """Verify one joint Direct + wstETH 2-hop arbiter capture completely offline (0 RPC)."""
@@ -2198,12 +2581,43 @@ def replay_joint_arbiter(
         or rust_joint_verdict_mode not in shadow.RUST_JOINT_VERDICT_MODES
     ):
         raise ValueError("rust_joint_verdict_mode must be 'off' or 'shadow'")
+    if (
+        type(rust_size_sweep_mode) is not str
+        or rust_size_sweep_mode not in shadow.RUST_SIZE_SWEEP_MODES
+    ):
+        raise ValueError("rust_size_sweep_mode must be 'off' or 'shadow'")
+
+    override_sweep_sizes_wei: tuple[int, ...] | None = None
+    if sweep_sizes_reth is not None:
+        if isinstance(sweep_sizes_reth, str):
+            override_sweep_sizes_wei = shadow.parse_sweep_sizes_reth(sweep_sizes_reth)
+        else:
+            override_sweep_sizes_wei = shadow.validate_sweep_sizes_reth_wei(sweep_sizes_reth)
+
+    shared_default_bridge: FastpathBridge | None = None
+
+    def _get_default_bridge() -> FastpathBridge:
+        nonlocal shared_default_bridge
+        if shared_default_bridge is None:
+            shared_default_bridge = shadow._load_default_fastpath_bridge()
+        return shared_default_bridge
+
     active_replay_verdict_bridge: shadow.RethJointBlockVerdictBridge | None = (
         shadow.resolve_rust_joint_verdict_bridge(
             rust_joint_verdict_bridge,
             rust_bridge,
+            default_factory=_get_default_bridge,
         )
         if rust_joint_verdict_mode == "shadow"
+        else None
+    )
+    active_replay_size_sweep_bridge: shadow.RethJointBlockSizeSweepBridge | None = (
+        shadow.resolve_rust_size_sweep_bridge(
+            rust_size_sweep_bridge,
+            rust_bridge,
+            default_factory=_get_default_bridge,
+        )
+        if rust_size_sweep_mode == "shadow"
         else None
     )
     shadow.reject_symlink_ancestors(shadow_report_path, "--shadow")
@@ -2288,6 +2702,17 @@ def replay_joint_arbiter(
     rust_arbiter_mode: str = verified_cfg["rust_arbiter_mode"]
     rust_joint_block_mode: str = verified_cfg["rust_joint_block_mode"]
     capture_rust_joint_verdict_mode: str = verified_cfg["rust_joint_verdict_mode"]
+    capture_rust_size_sweep_mode: str = verified_cfg["rust_size_sweep_mode"]
+    capture_sweep_sizes_wei: tuple[int, ...] | None = verified_cfg["sweep_sizes_reth_wei"]
+    replay_sweep_sizes_wei: tuple[int, ...] = (
+        override_sweep_sizes_wei
+        if override_sweep_sizes_wei is not None
+        else (
+            capture_sweep_sizes_wei
+            if capture_sweep_sizes_wei is not None
+            else shadow.DEFAULT_SWEEP_SIZES_RETH_WEI
+        )
+    )
     wsteth_two_hop_plan: dict[str, Any] = verified_cfg["plan"]["wsteth_two_hop_plan"]
     lifecycle_model: dict[str, Any] | None = verified_cfg["lifecycle_model"]
     lifecycle_model_sha256: str | None = verified_cfg["lifecycle_model_sha256"]
@@ -2360,6 +2785,8 @@ def replay_joint_arbiter(
     verified_rust_joint_block_parities: list[dict[str, Any]] = []
     verified_rust_joint_verdict_parities: list[dict[str, Any]] = []
     replay_rust_joint_verdict_parities: list[dict[str, Any]] = []
+    verified_rust_size_sweep_parities: list[dict[str, Any]] = []
+    replay_rust_size_sweep_parities: list[dict[str, Any]] = []
     stress_wei_strs = frozenset(str(wei) for _, wei in stress_base_fees)
     route_win_counts = shadow.empty_win_counts()
     calibrated_route_win_counts = shadow.empty_win_counts()
@@ -2815,6 +3242,96 @@ def replay_joint_arbiter(
                 )
             )
 
+        sweep_target_epoch_id = f"{epoch_id}:lifecycle" if lifecycle_model is not None else epoch_id
+        sweep_lifecycle_adjustments: dict[str, dict[str, int]] | None = (
+            shadow.build_sweep_pool_lifecycle_adjustments(
+                lifecycle_model=lifecycle_model,
+                fast_lag_blocks=fast_lag_blocks,
+                slow_lag_blocks=slow_lag_blocks,
+            )
+            if (
+                lifecycle_model is not None
+                and (
+                    capture_rust_size_sweep_mode == "shadow"
+                    or active_replay_size_sweep_bridge is not None
+                )
+            )
+            else None
+        )
+        if capture_rust_size_sweep_mode == "shadow":
+            if capture_sweep_sizes_wei is None:
+                raise ValueError("capture sweep_sizes_reth_wei missing while mode=shadow")
+            expected_sweep_sizes, expected_eip4895_wei, expected_eip4895_injected = (
+                shadow.build_block_sweep_sizes_reth_wei(
+                    capture_sweep_sizes_wei,
+                    probe_size_reth_wei=probe_size_reth_wei,
+                    minipool_prediction=rebuilt_minipool_prediction,
+                )
+            )
+            rebuilt_py_sweep_ref = shadow.evaluate_python_size_sweep_reference(
+                block_number=block_number,
+                block_hash=block_hash,
+                target_epoch_id=sweep_target_epoch_id,
+                sweep_sizes_reth_wei=expected_sweep_sizes,
+                probe_size_reth_wei=probe_size_reth_wei,
+                exchange_rate_wad=exchange_rate_wad,
+                base_fee_wei=base_fee_wei,
+                inventory_reth_wei=inventory_reth_wei,
+                inventory_refill_cost_bps=inventory_refill_cost_bps,
+                min_net_profit_wei=min_net_profit_wei,
+                max_bribe_share_bps=max_bribe_share_bps,
+                direct_pools=direct_pools,
+                wsteth_ekubo=wsteth_ekubo,
+                wsteth_v4=wsteth_v4,
+                our_executor_gas=DEFAULT_WSTETH_TWO_HOP_GAS,
+                max_ticks_per_pool=max_ticks_per_pool,
+                pool_lifecycle_adjustments=sweep_lifecycle_adjustments,
+            )
+            verified_rust_size_sweep_parities.append(
+                _validate_rust_size_sweep_shadow(
+                    block_record.get("rust_size_sweep_shadow"),
+                    block_number=block_number,
+                    expected_sweep_sizes_wei=expected_sweep_sizes,
+                    expected_eip4895_injected=expected_eip4895_injected,
+                    expected_eip4895_wei=expected_eip4895_wei,
+                    expected_probe_size_reth_wei=probe_size_reth_wei,
+                    expected_lifecycle_calibrated=lifecycle_model is not None,
+                    py_ref=rebuilt_py_sweep_ref,
+                )
+            )
+            expected_block_body["rust_size_sweep_shadow"] = block_record["rust_size_sweep_shadow"]
+        elif "rust_size_sweep_shadow" in block_record:
+            raise ValueError(
+                f"block {block_number} carries rust_size_sweep_shadow while "
+                "rust_size_sweep_mode=off"
+            )
+
+        if active_replay_size_sweep_bridge is not None:
+            replay_rust_size_sweep_parities.append(
+                shadow.evaluate_rust_size_sweep_shadow_parity(
+                    active_replay_size_sweep_bridge,
+                    block_number=block_number,
+                    block_hash=block_hash,
+                    target_epoch_id=sweep_target_epoch_id,
+                    configured_sweep_sizes_wei=replay_sweep_sizes_wei,
+                    probe_size_reth_wei=probe_size_reth_wei,
+                    minipool_prediction=rebuilt_minipool_prediction,
+                    exchange_rate_wad=exchange_rate_wad,
+                    base_fee_wei=base_fee_wei,
+                    inventory_reth_wei=inventory_reth_wei,
+                    inventory_refill_cost_bps=inventory_refill_cost_bps,
+                    min_net_profit_wei=min_net_profit_wei,
+                    max_bribe_share_bps=max_bribe_share_bps,
+                    direct_pools=direct_pools,
+                    wsteth_ekubo=wsteth_ekubo,
+                    wsteth_v4=wsteth_v4,
+                    our_executor_gas=DEFAULT_WSTETH_TWO_HOP_GAS,
+                    competitor_gas=DEFAULT_COMPETITOR_WSTETH_MEDIAN_GAS,
+                    max_ticks_per_pool=max_ticks_per_pool,
+                    pool_lifecycle_adjustments=sweep_lifecycle_adjustments,
+                )
+            )
+
         if capture_burn_receipts:
             raw_logs = cursor.take_result(
                 "eth_getLogs",
@@ -3060,6 +3577,25 @@ def replay_joint_arbiter(
         else verified_rust_joint_verdict_summary
     )
 
+    verified_rust_size_sweep_summary: dict[str, Any] | None = None
+    if capture_rust_size_sweep_mode == "shadow":
+        verified_rust_size_sweep_summary = shadow.summarize_rust_size_sweep_shadow(
+            verified_rust_size_sweep_parities
+        )
+        expected_summary["rust_size_sweep_shadow"] = verified_rust_size_sweep_summary
+    elif (
+        isinstance(report.get("summary"), Mapping) and "rust_size_sweep_shadow" in report["summary"]
+    ):
+        raise ValueError(
+            "shadow_report summary carries rust_size_sweep_shadow while rust_size_sweep_mode=off"
+        )
+
+    output_rust_size_sweep_summary: dict[str, Any] | None = (
+        shadow.summarize_rust_size_sweep_shadow(replay_rust_size_sweep_parities)
+        if active_replay_size_sweep_bridge is not None
+        else verified_rust_size_sweep_summary
+    )
+
     verified_lifecycle_summary: dict[str, Any] | None = None
     if lifecycle_model is not None and lifecycle_model_sha256 is not None:
         verified_lifecycle_summary = shadow.summarize_lifecycle_calibration(
@@ -3143,6 +3679,8 @@ def replay_joint_arbiter(
         output_body["rust_joint_block_shadow"] = verified_rust_joint_block_summary
     if output_rust_joint_verdict_summary is not None:
         output_body["rust_joint_verdict_shadow"] = output_rust_joint_verdict_summary
+    if output_rust_size_sweep_summary is not None:
+        output_body["rust_size_sweep_shadow"] = output_rust_size_sweep_summary
     if verified_lifecycle_summary is not None:
         output_body["lifecycle_calibration"] = verified_lifecycle_summary
     if verified_burn_receipt_summary is not None:
@@ -3198,6 +3736,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "shadow verification over raw-byte-replayed blocks (default: off)"
         ),
     )
+    parser.add_argument(
+        "--rust-size-sweep-mode",
+        choices=("off", "shadow"),
+        default="off",
+        help=(
+            "Opt-in offline single-FFI multi-size Rust "
+            "FastpathBridge.evaluate_reth_joint_block_size_sweep shadow verification over "
+            "raw-byte-replayed blocks (default: off)"
+        ),
+    )
+    parser.add_argument(
+        "--sweep-sizes-reth",
+        default=None,
+        help=(
+            "Optional comma-separated decimal rETH sizes (1..31 unique positive values) for "
+            "offline --rust-size-sweep-mode shadow (defaults to capture sweep sizes or "
+            f"{shadow.DEFAULT_SWEEP_SIZES_RETH!r})"
+        ),
+    )
     return parser
 
 
@@ -3205,6 +3762,7 @@ def main(
     argv: Sequence[str] | None = None,
     *,
     rust_joint_verdict_bridge: shadow.RethJointBlockVerdictBridge | None = None,
+    rust_size_sweep_bridge: shadow.RethJointBlockSizeSweepBridge | None = None,
     rust_bridge: shadow.AnyRustShadowBridge | None = None,
 ) -> int:
     args = build_arg_parser().parse_args(argv)
@@ -3215,6 +3773,9 @@ def main(
             expected_lifecycle_model_json=args.expected_lifecycle_model_json,
             rust_joint_verdict_mode=args.rust_joint_verdict_mode,
             rust_joint_verdict_bridge=rust_joint_verdict_bridge,
+            rust_size_sweep_mode=args.rust_size_sweep_mode,
+            sweep_sizes_reth=args.sweep_sizes_reth,
+            rust_size_sweep_bridge=rust_size_sweep_bridge,
             rust_bridge=rust_bridge,
         )
         shadow.write_json_exclusive(args.out, result)
@@ -3271,6 +3832,12 @@ def main(
         stdout_summary["rust_joint_verdict_blocks_all_exact"] = rjv["blocks_all_exact"]
         stdout_summary["rust_joint_verdict_total_mismatches"] = rjv["total_mismatches"]
         stdout_summary["rust_joint_verdict_all_exact_matched"] = rjv["all_exact_matched"]
+    if "rust_size_sweep_shadow" in result:
+        rss = result["rust_size_sweep_shadow"]
+        stdout_summary["rust_size_sweep_blocks_all_exact"] = rss["blocks_all_exact"]
+        stdout_summary["rust_size_sweep_total_sizes_compared"] = rss["total_sizes_compared"]
+        stdout_summary["rust_size_sweep_total_mismatches"] = rss["total_mismatches"]
+        stdout_summary["rust_size_sweep_all_exact_matched"] = rss["all_exact_matched"]
     if "lifecycle_calibration" in result:
         lc = result["lifecycle_calibration"]
         stdout_summary["lifecycle_model_sha256"] = lc["model_sha256"]
@@ -3302,6 +3869,10 @@ def main(
         and (
             "rust_joint_verdict_shadow" not in result
             or result["rust_joint_verdict_shadow"]["all_exact_matched"] is True
+        )
+        and (
+            "rust_size_sweep_shadow" not in result
+            or result["rust_size_sweep_shadow"]["all_exact_matched"] is True
         )
     )
     return 0 if rust_ok else 3

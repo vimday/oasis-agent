@@ -5076,3 +5076,1209 @@ def test_rust_joint_verdict_shadow_fail_closed_validation_and_replay_tamper_reje
     off_path.write_bytes(canonical_json(shadow.seal_report(off_doc3)))
     with pytest.raises(ValueError, match=r"invalid config\.rust_joint_verdict_mode"):
         replay.replay_joint_arbiter(off_path, off_plan_sha)
+
+
+# ---------------------------------------------------------------------------
+# 16. Hexa-Rust Single-FFI Multi-Size Optimal Burn-Size Sweep Shadow Mode
+#     (--rust-size-sweep-mode {off,shadow}, --sweep-sizes-reth)
+# ---------------------------------------------------------------------------
+
+
+def test_rust_size_sweep_default_off_compatibility_and_decimal_parser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Exact pure-integer decimal parsing of --sweep-sizes-reth (zero floats!).
+    assert shadow.parse_sweep_sizes_reth(shadow.DEFAULT_SWEEP_SIZES_RETH) == (
+        50_000_000_000_000_000,
+        100_000_000_000_000_000,
+        250_000_000_000_000_000,
+        500_000_000_000_000_000,
+        1_000_000_000_000_000_000,
+        2_000_000_000_000_000_000,
+        5_000_000_000_000_000_000,
+    )
+    assert shadow.parse_sweep_sizes_reth("2, 0.000000000000000001, 0.5") == (
+        1,
+        500_000_000_000_000_000,
+        2_000_000_000_000_000_000,
+    )
+    assert len(shadow.parse_sweep_sizes_reth(",".join(str(i) for i in range(1, 32)))) == 31
+
+    for bad_raw in (
+        "",
+        "   ",
+        "0",
+        "0.0",
+        "-1",
+        "01",
+        "1e-1",
+        "0.0000000000000000001",  # 19 decimal places
+        "1,1.0",  # duplicate
+        ",".join(str(i) for i in range(1, 33)),  # 32 > max 31
+        str(1 << 127),  # >= 2**127 wei
+    ):
+        with pytest.raises(ValueError):
+            shadow.parse_sweep_sizes_reth(bad_raw)
+
+    # 2. Per-block sweep grid builder: ensures probe_size_reth_wei + causal EIP-4895 injection
+    #    while strictly keeping total len <= 32.
+    base_3 = (50_000_000_000_000_000, 250_000_000_000_000_000, 1_000_000_000_000_000_000)
+    pred_ok = {
+        "minipool_count": 1,
+        "total_minipool_user_share_wei": 1_425_000_000_000_000_000,
+        "predicted_reth_floor_wei": 1_645_299_145_299_145_299,
+    }
+    sizes_with_probe_and_mp, inj_wei, inj_flag = shadow.build_block_sweep_sizes_reth_wei(
+        base_3,
+        probe_size_reth_wei=100_000_000_000_000_000,
+        minipool_prediction=pred_ok,
+    )
+    assert sizes_with_probe_and_mp == (
+        50_000_000_000_000_000,
+        100_000_000_000_000_000,
+        250_000_000_000_000_000,
+        1_000_000_000_000_000_000,
+        1_645_299_145_299_145_299,
+    )
+    assert inj_wei == 1_645_299_145_299_145_299
+    assert inj_flag is True
+
+    # Zero minipools -> no EIP-4895 injection even if parent_collateral_wei gave floor > 0.
+    sizes_no_mp, inj_wei_0, inj_flag_0 = shadow.build_block_sweep_sizes_reth_wei(
+        base_3,
+        probe_size_reth_wei=100_000_000_000_000_000,
+        minipool_prediction={
+            "minipool_count": 0,
+            "total_minipool_user_share_wei": 0,
+            "predicted_reth_floor_wei": 427_350_427_350_427_350,
+        },
+    )
+    assert len(sizes_no_mp) == 4
+    assert inj_wei_0 is None
+    assert inj_flag_0 is False
+
+    # 31 custom sizes excluding probe -> adding probe hits 32, so EIP-4895 does not exceed 32!
+    sizes_31 = tuple(i * 10**18 for i in range(1, 32))
+    sizes_capped, inj_wei_cap, inj_flag_cap = shadow.build_block_sweep_sizes_reth_wei(
+        sizes_31,
+        probe_size_reth_wei=100_000_000_000_000_000,
+        minipool_prediction=pred_ok,
+    )
+    assert len(sizes_capped) == 32
+    assert 100_000_000_000_000_000 in sizes_capped
+    assert inj_wei_cap is None
+    assert inj_flag_cap is False
+
+    # 3. Default off mode preserves 100% Wave 30-39 plan_sha256 & zero FastpathBridge loading!
+    plan_default = shadow.build_joint_arbiter_plan(
+        probe_size_reth_wei=DEFAULT_PROBE_SIZE_RETH_WEI,
+        inventory_reth_wei=0,
+        inventory_refill_cost_bps=5,
+        haircut_bps_candidates=(10,),
+        stress_base_fees=shadow.parse_stress_base_fees_gwei(shadow.DEFAULT_STRESS_BASE_FEES_GWEI),
+        confirmations=0,
+    )
+    plan_explicit_off = shadow.build_joint_arbiter_plan(
+        probe_size_reth_wei=DEFAULT_PROBE_SIZE_RETH_WEI,
+        inventory_reth_wei=0,
+        inventory_refill_cost_bps=5,
+        haircut_bps_candidates=(10,),
+        stress_base_fees=shadow.parse_stress_base_fees_gwei(shadow.DEFAULT_STRESS_BASE_FEES_GWEI),
+        confirmations=0,
+        rust_size_sweep_mode="off",
+    )
+    assert plan_default == plan_explicit_off
+    assert "rust_size_sweep_mode" not in plan_default
+    assert "sweep_sizes_reth_wei" not in plan_default
+
+    def _forbid_bridge_load(*_args: object, **_kwargs: object) -> FastpathBridge:
+        raise AssertionError("FastpathBridge must not be constructed when size sweep mode is off")
+
+    monkeypatch.setattr(shadow, "_load_default_fastpath_bridge", _forbid_bridge_load)
+    headers, multicalls, heads = _build_three_block_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads[:2],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    out_dir = tmp_path / "size_sweep_off"
+    report = shadow.run_joint_arbiter_shadow(
+        out_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        rust_size_sweep_mode="off",
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    assert "rust_size_sweep_mode" not in report["config"]
+    assert "sweep_sizes_reth_wei" not in report["config"]
+    assert "rust_size_sweep_shadow" not in report["summary"]
+    for blk in report["blocks"]:
+        assert "rust_size_sweep_shadow" not in blk
+
+    rep = replay.replay_joint_arbiter(
+        out_dir / "shadow_report.json",
+        report["config"]["plan"]["plan_sha256"],
+    )
+    assert "rust_size_sweep_shadow" not in rep
+
+
+def test_rust_size_sweep_shadow_hexa_rust_real_native_lib_e2e(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    real_bridge = FastpathBridge(lib_path=Path(lib_env))
+    if real_bridge._eval_reth_joint_block_size_sweep_fn is None:
+        pytest.skip(
+            "compiled liboasis_core lacks oasis_evaluate_reth_joint_block_size_sweep_json export"
+        )
+
+    init_calls = 0
+
+    def _counting_default_bridge() -> FastpathBridge:
+        nonlocal init_calls
+        init_calls += 1
+        return real_bridge
+
+    monkeypatch.setattr(shadow, "_load_default_fastpath_bridge", _counting_default_bridge)
+
+    headers, multicalls, heads = _build_three_block_fixture()
+    expected_sweep_summary_keys = {
+        "mode",
+        "blocks_compared",
+        "blocks_all_exact",
+        "blocks_mismatched",
+        "total_sizes_compared",
+        "total_mismatches",
+        "all_exact_matched",
+        "optimal_route_win_counts",
+        "optimal_size_beats_fixed_probe_blocks",
+        "eip4895_predicted_sizes_injected",
+        "median_rust_us",
+        "median_python_us",
+        "total_rust_us",
+        "total_python_us",
+        "speedup_ratio",
+        "counts_toward_direct_5bps_gate",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+    }
+
+    # 1. Standalone --rust-size-sweep-mode shadow with inventory straddling sweep sizes.
+    solo_server = _DeterministicRpcServer(
+        head_sequence=heads,
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    solo_dir = tmp_path / "capture_size_sweep_solo"
+    solo_replay_out = tmp_path / "replay_size_sweep_solo.json"
+    solo_replay_live_out = tmp_path / "replay_size_sweep_solo_live.json"
+
+    rc_solo = shadow.main(
+        [
+            "--out",
+            str(solo_dir),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "40",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "0",
+            "--inventory-reth-wei",
+            str(DEFAULT_PROBE_SIZE_RETH_WEI),
+            "--rust-size-sweep-mode",
+            "shadow",
+        ],
+        http_post=solo_server,
+        clock=_make_step_clock(),
+    )
+    assert rc_solo == 0
+    assert init_calls == 1
+
+    solo_stdout = json.loads(capsys.readouterr().out.strip())
+    assert solo_stdout["rust_size_sweep_blocks_all_exact"] == 3
+    assert solo_stdout["rust_size_sweep_total_sizes_compared"] == 22
+    assert solo_stdout["rust_size_sweep_total_mismatches"] == 0
+    assert solo_stdout["rust_size_sweep_optimal_beats_fixed_blocks"] == 3
+
+    solo_doc = json.loads((solo_dir / "shadow_report.json").read_bytes())
+    _assert_no_floats(solo_doc)
+    _assert_isolated(solo_doc)
+    assert solo_doc["config"]["rust_size_sweep_mode"] == "shadow"
+    assert solo_doc["config"]["plan"]["rust_size_sweep_mode"] == "shadow"
+    assert solo_doc["config"]["sweep_sizes_reth_wei"] == [
+        str(s) for s in shadow.DEFAULT_SWEEP_SIZES_RETH_WEI
+    ]
+    assert (
+        solo_doc["config"]["plan"]["sweep_sizes_reth_wei"]
+        == solo_doc["config"]["sweep_sizes_reth_wei"]
+    )
+    for absent in (
+        "rust_direct_shadow",
+        "rust_two_hop_shadow",
+        "rust_arbiter_shadow",
+        "rust_joint_block_shadow",
+        "rust_joint_verdict_shadow",
+    ):
+        assert absent not in solo_doc["summary"]
+
+    # Block 0 & 1: 7 canonical sizes; Block 2: 8 sizes (7 canonical + EIP-4895 predicted burn!).
+    for idx, blk in enumerate(solo_doc["blocks"]):
+        sw = blk["rust_size_sweep_shadow"]
+        assert sw["mode"] == "shadow"
+        assert sw["schema"] == shadow.RUST_SIZE_SWEEP_SCHEMA
+        assert sw["all_exact_matched"] is True
+        assert sw["lifecycle_calibrated"] is False
+        assert sw["optimal_matched"] is True
+        assert sw["mismatches_count"] == 0
+        assert sw["mismatches"] == []
+        assert sw["has_optimal"] is True
+        assert sw["optimal_beats_fixed_probe"] is True
+        assert type(sw["optimal_net_gain_over_fixed_wei"]) is int
+        assert sw["optimal_net_gain_over_fixed_wei"] > 0
+        _assert_isolated(sw)
+        if idx < 2:
+            assert sw["sizes_compared"] == 7
+            assert sw["sizes_exact_matched"] == 7
+            assert sw["eip4895_predicted_size_injected"] is False
+            assert sw["eip4895_predicted_size_wei"] is None
+        else:
+            expected_pred_str = str(blk["minipool_prediction"]["predicted_reth_floor_wei"])
+            assert sw["sizes_compared"] == 8
+            assert sw["sizes_exact_matched"] == 8
+            assert sw["eip4895_predicted_size_injected"] is True
+            assert sw["eip4895_predicted_size_wei"] == expected_pred_str
+            assert expected_pred_str in sw["sweep_sizes_reth_wei"]
+
+    rss_solo = solo_doc["summary"]["rust_size_sweep_shadow"]
+    assert set(rss_solo.keys()) == expected_sweep_summary_keys
+    assert rss_solo["mode"] == "shadow"
+    assert rss_solo["blocks_compared"] == 3
+    assert rss_solo["blocks_all_exact"] == 3
+    assert rss_solo["blocks_mismatched"] == 0
+    assert rss_solo["total_sizes_compared"] == 22
+    assert rss_solo["total_mismatches"] == 0
+    assert rss_solo["all_exact_matched"] is True
+    assert set(rss_solo["optimal_route_win_counts"].keys()) == {
+        "direct_single",
+        "direct_split",
+        "light_inventory",
+        "none",
+        "wsteth_two_hop",
+    }
+    assert sum(rss_solo["optimal_route_win_counts"].values()) == 3
+    assert rss_solo["optimal_size_beats_fixed_probe_blocks"] == 3
+    assert rss_solo["eip4895_predicted_sizes_injected"] == 1
+    _assert_isolated(rss_solo)
+
+    # Recorded offline replay (0 RPC, 0 Rust calls) verifies every sweep block & mirrors summary!
+    init_calls = 0
+    rc_solo_rep = replay.main(
+        [
+            "--shadow",
+            str(solo_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            solo_doc["config"]["plan"]["plan_sha256"],
+            "--out",
+            str(solo_replay_out),
+        ]
+    )
+    assert rc_solo_rep == 0
+    assert init_calls == 0
+    solo_rep_stdout = json.loads(capsys.readouterr().out.strip())
+    assert solo_rep_stdout["rust_size_sweep_all_exact_matched"] is True
+    assert solo_rep_stdout["rust_size_sweep_blocks_all_exact"] == 3
+    assert solo_rep_stdout["rust_size_sweep_total_sizes_compared"] == 22
+    assert solo_rep_stdout["rust_size_sweep_total_mismatches"] == 0
+    solo_rep_doc = json.loads(solo_replay_out.read_bytes())
+    _assert_no_floats(solo_rep_doc)
+    _assert_isolated(solo_rep_doc)
+    assert solo_rep_doc["requests_used"] == 0
+    assert solo_rep_doc["rust_size_sweep_shadow"] == rss_solo
+
+    # Live offline replay with BOTH --rust-joint-verdict-mode shadow AND --rust-size-sweep-mode
+    # shadow shares ONE FastpathBridge() (init_calls == 1)!
+    init_calls = 0
+    rc_solo_rep_live = replay.main(
+        [
+            "--shadow",
+            str(solo_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            solo_doc["config"]["plan"]["plan_sha256"],
+            "--rust-joint-verdict-mode",
+            "shadow",
+            "--rust-size-sweep-mode",
+            "shadow",
+            "--out",
+            str(solo_replay_live_out),
+        ]
+    )
+    assert rc_solo_rep_live == 0
+    assert init_calls == 1
+    _ = capsys.readouterr()
+    solo_rep_live_doc = json.loads(solo_replay_live_out.read_bytes())
+    assert set(solo_rep_live_doc["rust_size_sweep_shadow"].keys()) == expected_sweep_summary_keys
+    assert solo_rep_live_doc["rust_size_sweep_shadow"]["all_exact_matched"] is True
+    assert solo_rep_live_doc["rust_size_sweep_shadow"]["total_sizes_compared"] == 22
+    assert solo_rep_live_doc["rust_size_sweep_shadow"]["eip4895_predicted_sizes_injected"] == 1
+    assert solo_rep_live_doc["rust_joint_verdict_shadow"]["all_exact_matched"] is True
+
+    # 2. Offline --rust-size-sweep-mode shadow with custom --sweep-sizes-reth on legacy off capture.
+    off_cap_dir, off_plan_sha = _run_clean_two_block_capture(tmp_path, "legacy_off_for_sweep")
+    init_calls = 0
+    off_replay_sweep_out = tmp_path / "legacy_off_replay_sweep.json"
+    rc_off_sweep = replay.main(
+        [
+            "--shadow",
+            str(off_cap_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            off_plan_sha,
+            "--rust-size-sweep-mode",
+            "shadow",
+            "--sweep-sizes-reth",
+            "0.05,0.25,1,3",
+            "--out",
+            str(off_replay_sweep_out),
+        ]
+    )
+    assert rc_off_sweep == 0
+    assert init_calls == 1
+    _ = capsys.readouterr()
+    off_rep_doc = json.loads(off_replay_sweep_out.read_bytes())
+    assert set(off_rep_doc["rust_size_sweep_shadow"].keys()) == expected_sweep_summary_keys
+    assert off_rep_doc["rust_size_sweep_shadow"]["all_exact_matched"] is True
+    assert off_rep_doc["rust_size_sweep_shadow"]["blocks_compared"] == 2
+    # 4 custom sizes + probe (0.1 rETH auto-included) = 5 sizes * 2 blocks = 10 sizes compared!
+    assert off_rep_doc["rust_size_sweep_shadow"]["total_sizes_compared"] == 10
+
+    # 3. Hexa-Rust combined E2E: ALL SIX Rust shadow modes share ONE FastpathBridge()!
+    init_calls = 0
+    hexa_server = _DeterministicRpcServer(
+        head_sequence=heads,
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    hexa_dir = tmp_path / "capture_hexa_rust"
+    hexa_replay_out = tmp_path / "replay_hexa_rust.json"
+
+    rc_hexa = shadow.main(
+        [
+            "--out",
+            str(hexa_dir),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "40",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "0",
+            "--inventory-reth-wei",
+            str(DEFAULT_PROBE_SIZE_RETH_WEI),
+            "--rust-direct-mode",
+            "shadow",
+            "--rust-two-hop-mode",
+            "shadow",
+            "--rust-arbiter-mode",
+            "shadow",
+            "--rust-joint-block-mode",
+            "shadow",
+            "--rust-joint-verdict-mode",
+            "shadow",
+            "--rust-size-sweep-mode",
+            "shadow",
+        ],
+        http_post=hexa_server,
+        clock=_make_step_clock(),
+    )
+    assert rc_hexa == 0
+    assert init_calls == 1
+
+    hexa_stdout = json.loads(capsys.readouterr().out.strip())
+    assert hexa_stdout["rust_direct_blocks_exact_zero_wei"] == 3
+    assert hexa_stdout["rust_blocks_exact_zero_wei"] == 3
+    assert hexa_stdout["rust_arbiter_blocks_exact_sha256"] == 3
+    assert hexa_stdout["rust_joint_block_blocks_all_exact"] == 3
+    assert hexa_stdout["rust_joint_verdict_blocks_all_exact"] == 3
+    assert hexa_stdout["rust_size_sweep_blocks_all_exact"] == 3
+    assert hexa_stdout["rust_size_sweep_total_sizes_compared"] == 22
+    assert hexa_stdout["rust_size_sweep_total_mismatches"] == 0
+
+    hexa_doc = json.loads((hexa_dir / "shadow_report.json").read_bytes())
+    _assert_no_floats(hexa_doc)
+    _assert_isolated(hexa_doc)
+    assert hexa_doc["summary"]["rust_direct_shadow"]["all_zero_wei_matched"] is True
+    assert hexa_doc["summary"]["rust_two_hop_shadow"]["all_zero_wei_matched"] is True
+    assert hexa_doc["summary"]["rust_arbiter_shadow"]["all_exact_sha256_matched"] is True
+    assert hexa_doc["summary"]["rust_joint_block_shadow"]["all_exact_matched"] is True
+    assert hexa_doc["summary"]["rust_joint_verdict_shadow"]["all_exact_matched"] is True
+    assert hexa_doc["summary"]["rust_size_sweep_shadow"]["all_exact_matched"] is True
+
+    rc_hexa_rep = replay.main(
+        [
+            "--shadow",
+            str(hexa_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            hexa_doc["config"]["plan"]["plan_sha256"],
+            "--out",
+            str(hexa_replay_out),
+        ]
+    )
+    assert rc_hexa_rep == 0
+    hexa_rep_stdout = json.loads(capsys.readouterr().out.strip())
+    assert hexa_rep_stdout["rust_direct_all_zero_wei_matched"] is True
+    assert hexa_rep_stdout["rust_all_zero_wei_matched"] is True
+    assert hexa_rep_stdout["rust_arbiter_all_exact_sha256_matched"] is True
+    assert hexa_rep_stdout["rust_joint_block_all_exact_matched"] is True
+    assert hexa_rep_stdout["rust_joint_verdict_all_exact_matched"] is True
+    assert hexa_rep_stdout["rust_size_sweep_all_exact_matched"] is True
+    hexa_rep_doc = json.loads(hexa_replay_out.read_bytes())
+    assert hexa_rep_doc["rust_size_sweep_shadow"] == hexa_doc["summary"]["rust_size_sweep_shadow"]
+
+
+def test_rust_size_sweep_shadow_with_lifecycle_model_real_native_lib_e2e(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    real_bridge = FastpathBridge(lib_path=Path(lib_env))
+    if real_bridge._eval_reth_joint_block_size_sweep_fn is None:
+        pytest.skip(
+            "compiled liboasis_core lacks oasis_evaluate_reth_joint_block_size_sweep_json export"
+        )
+
+    model_payload = _build_calibrated_slow_decay_model()
+    model_path = tmp_path / "lifecycle_model_sweep.json"
+    model_path.write_bytes(canonical_json(model_payload))
+
+    headers, multicalls, heads = _build_three_block_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads,
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    cap_dir = tmp_path / "capture_size_sweep_lifecycle"
+    replay_out = tmp_path / "replay_size_sweep_lifecycle.json"
+    replay_live_out = tmp_path / "replay_size_sweep_lifecycle_live.json"
+
+    # Inventory 0.25 rETH straddles sweep sizes (0.05, 0.1, 0.5, 2) + EIP-4895 on block 2!
+    rc = shadow.main(
+        [
+            "--out",
+            str(cap_dir),
+            "--max-blocks",
+            "3",
+            "--max-requests",
+            "40",
+            "--poll-interval-s",
+            "0",
+            "--min-interval-ms",
+            "0",
+            "--inventory-reth-wei",
+            "250000000000000000",
+            "--lifecycle-model-json",
+            str(model_path),
+            "--fast-inclusion-lag-blocks",
+            "1",
+            "--slow-inclusion-lag-blocks",
+            "2",
+            "--rust-size-sweep-mode",
+            "shadow",
+            "--sweep-sizes-reth",
+            "0.05,0.1,0.5,2",
+        ],
+        http_post=server,
+        clock=_make_step_clock(),
+        rust_size_sweep_bridge=real_bridge,
+    )
+    assert rc == 0
+
+    stdout_doc = json.loads(capsys.readouterr().out.strip())
+    assert stdout_doc["rust_size_sweep_blocks_all_exact"] == 3
+    assert stdout_doc["rust_size_sweep_total_sizes_compared"] == 13  # 4 + 4 + 5 (EIP-4895)
+    assert stdout_doc["rust_size_sweep_total_mismatches"] == 0
+
+    shadow_doc = json.loads((cap_dir / "shadow_report.json").read_bytes())
+    _assert_no_floats(shadow_doc)
+    _assert_isolated(shadow_doc)
+    for blk in shadow_doc["blocks"]:
+        sw = blk["rust_size_sweep_shadow"]
+        assert sw["all_exact_matched"] is True
+        assert sw["lifecycle_calibrated"] is True
+        assert sw["mismatches_count"] == 0
+
+    rss = shadow_doc["summary"]["rust_size_sweep_shadow"]
+    assert rss["all_exact_matched"] is True
+    assert rss["blocks_all_exact"] == 3
+    assert rss["total_sizes_compared"] == 13
+    assert rss["eip4895_predicted_sizes_injected"] == 1
+
+    rc_rep = replay.main(
+        [
+            "--shadow",
+            str(cap_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            shadow_doc["config"]["plan"]["plan_sha256"],
+            "--expected-lifecycle-model-json",
+            str(model_path),
+            "--out",
+            str(replay_out),
+        ]
+    )
+    assert rc_rep == 0
+    _ = capsys.readouterr()
+    rep_doc = json.loads(replay_out.read_bytes())
+    assert rep_doc["rust_size_sweep_shadow"] == rss
+
+    # Live offline replay with --rust-size-sweep-mode shadow & lifecycle model!
+    rc_rep_live = replay.main(
+        [
+            "--shadow",
+            str(cap_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            shadow_doc["config"]["plan"]["plan_sha256"],
+            "--expected-lifecycle-model-json",
+            str(model_path),
+            "--rust-size-sweep-mode",
+            "shadow",
+            "--out",
+            str(replay_live_out),
+        ],
+        rust_size_sweep_bridge=real_bridge,
+    )
+    assert rc_rep_live == 0
+    _ = capsys.readouterr()
+    rep_live_doc = json.loads(replay_live_out.read_bytes())
+    assert rep_live_doc["rust_size_sweep_shadow"]["all_exact_matched"] is True
+    assert rep_live_doc["rust_size_sweep_shadow"]["total_sizes_compared"] == 13
+    assert rep_live_doc["rust_size_sweep_shadow"]["eip4895_predicted_sizes_injected"] == 1
+
+
+def test_rust_size_sweep_shadow_captures_mock_mismatches_and_exits_3(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    real_bridge = FastpathBridge(lib_path=Path(lib_env))
+    if real_bridge._eval_reth_joint_block_size_sweep_fn is None:
+        pytest.skip(
+            "compiled liboasis_core lacks oasis_evaluate_reth_joint_block_size_sweep_json export"
+        )
+
+    class _DivergentSizeSweepBridge:
+        def __init__(self, inner: FastpathBridge) -> None:
+            self._inner = inner
+            self._calls = 0
+
+        def evaluate_reth_joint_block_size_sweep(
+            self, request: Mapping[str, Any]
+        ) -> dict[str, Any]:
+            resp = json.loads(
+                canonical_json(self._inner.evaluate_reth_joint_block_size_sweep(request))
+            )
+            call_idx = self._calls
+            self._calls += 1
+            if call_idx == 0:
+                # Block 0: corrupt first size entry (decision_sha256 + direct_best_eth_in_wei).
+                row0 = resp["results"][0]
+                row0["decision_sha256"] = "0" * 64
+                if row0["direct_best_eth_in_wei"] is not None:
+                    row0["direct_best_eth_in_wei"] = int(row0["direct_best_eth_in_wei"]) + 1
+            elif call_idx == 1:
+                # Block 1: corrupt global optimal fields only.
+                resp["best_decision_sha256"] = "f" * 64
+                if resp["best_expected_net_profit_wei"] is not None:
+                    resp["best_expected_net_profit_wei"] = (
+                        int(resp["best_expected_net_profit_wei"]) + 7
+                    )
+            elif call_idx == 2:
+                # Block 2: corrupt BOTH a size entry (winner_expected_net_profit_wei) AND optimal.
+                last_row = resp["results"][-1]
+                assert last_row["winner_expected_net_profit_wei"] is not None
+                last_row["winner_expected_net_profit_wei"] = (
+                    int(last_row["winner_expected_net_profit_wei"]) - 1
+                )
+                resp["has_optimal"] = False
+                resp["eligible_sizes_count"] = 0
+                resp["best_size_reth_wei"] = None
+                resp["best_decision_sha256"] = None
+                resp["best_route_family"] = None
+                resp["best_route_id"] = None
+                resp["best_expected_net_profit_wei"] = None
+                resp["best_policy_max_bribe_wei"] = None
+            return resp
+
+    headers, multicalls, heads = _build_three_block_fixture()
+
+    ctrl_server = _DeterministicRpcServer(
+        head_sequence=heads,
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    ctrl_dir = tmp_path / "sw_ctrl_off"
+    ctrl_report = shadow.run_joint_arbiter_shadow(
+        ctrl_dir,
+        max_blocks=3,
+        max_requests=40,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        http_post=ctrl_server,
+        clock=_make_step_clock(),
+    )
+
+    div_server = _DeterministicRpcServer(
+        head_sequence=heads,
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    div_dir = tmp_path / "sw_div_shadow"
+    div_report = shadow.run_joint_arbiter_shadow(
+        div_dir,
+        max_blocks=3,
+        max_requests=40,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        rust_size_sweep_mode="shadow",
+        rust_size_sweep_bridge=_DivergentSizeSweepBridge(real_bridge),
+        http_post=div_server,
+        clock=_make_step_clock(),
+    )
+    assert div_report["fault"] is None
+    _assert_no_floats(div_report)
+
+    # Canonical Python outputs remain 100% unmutated!
+    for ctrl_blk, div_blk in zip(ctrl_report["blocks"], div_report["blocks"], strict=True):
+        assert div_blk["direct_quotes"] == ctrl_blk["direct_quotes"]
+        assert div_blk["wsteth_ladder"] == ctrl_blk["wsteth_ladder"]
+        assert div_blk["arbitration"] == ctrl_blk["arbitration"]
+        assert div_blk["decision_sha256"] == ctrl_blk["decision_sha256"]
+
+    sw0 = div_report["blocks"][0]["rust_size_sweep_shadow"]
+    assert sw0["all_exact_matched"] is False
+    assert sw0["sizes_exact_matched"] == 6
+    assert sw0["optimal_matched"] is True
+    assert sw0["mismatches_count"] == 1
+    assert sw0["mismatches"][0]["stage"] == "size_entry"
+
+    sw1 = div_report["blocks"][1]["rust_size_sweep_shadow"]
+    assert sw1["all_exact_matched"] is False
+    assert sw1["sizes_exact_matched"] == 7
+    assert sw1["optimal_matched"] is False
+    assert sw1["mismatches_count"] == 1
+    assert sw1["mismatches"][0]["stage"] == "optimal"
+
+    sw2 = div_report["blocks"][2]["rust_size_sweep_shadow"]
+    assert sw2["all_exact_matched"] is False
+    assert sw2["sizes_compared"] == 8
+    assert sw2["sizes_exact_matched"] == 7
+    assert sw2["optimal_matched"] is False
+    assert sw2["mismatches_count"] == 2
+    assert {m["stage"] for m in sw2["mismatches"]} == {"size_entry", "optimal"}
+
+    rss_sum = div_report["summary"]["rust_size_sweep_shadow"]
+    assert rss_sum["blocks_compared"] == 3
+    assert rss_sum["blocks_all_exact"] == 0
+    assert rss_sum["blocks_mismatched"] == 3
+    assert rss_sum["total_sizes_compared"] == 22
+    assert rss_sum["total_mismatches"] == 4
+    assert rss_sum["all_exact_matched"] is False
+
+    # Offline replay accepts honest un-tampered mismatch report and exits with code 3!
+    replay_out = tmp_path / "sw_div_replay.json"
+    rc_rep = replay.main(
+        [
+            "--shadow",
+            str(div_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            div_report["config"]["plan"]["plan_sha256"],
+            "--out",
+            str(replay_out),
+        ]
+    )
+    assert rc_rep == 3
+    rep_stdout = json.loads(capsys.readouterr().out.strip())
+    assert rep_stdout["rust_size_sweep_all_exact_matched"] is False
+    assert rep_stdout["rust_size_sweep_blocks_all_exact"] == 0
+    assert rep_stdout["rust_size_sweep_total_mismatches"] == 4
+    rep_doc = json.loads(replay_out.read_bytes())
+    assert rep_doc["rust_size_sweep_shadow"] == rss_sum
+
+    # Live offline replay with --rust-size-sweep-mode shadow & divergent bridge exits with code 3!
+    live_div_out = tmp_path / "sw_div_replay_live.json"
+    rc_live_div = replay.main(
+        [
+            "--shadow",
+            str(ctrl_dir / "shadow_report.json"),
+            "--expected-plan-sha256",
+            ctrl_report["config"]["plan"]["plan_sha256"],
+            "--rust-size-sweep-mode",
+            "shadow",
+            "--out",
+            str(live_div_out),
+        ],
+        rust_size_sweep_bridge=_DivergentSizeSweepBridge(real_bridge),
+    )
+    assert rc_live_div == 3
+    _ = capsys.readouterr()
+    live_div_doc = json.loads(live_div_out.read_bytes())
+    assert live_div_doc["rust_size_sweep_shadow"]["all_exact_matched"] is False
+    assert live_div_doc["rust_size_sweep_shadow"]["total_mismatches"] == 4
+
+
+def test_rust_size_sweep_shadow_fail_closed_validation_and_replay_tamper_rejections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Invalid rust_size_sweep_mode or invalid sweep_sizes_reth rejected BEFORE any I/O.
+    for bad_mode in ("invalid", True, 1, None):
+        with pytest.raises(ValueError, match="rust_size_sweep_mode"):
+            shadow.run_joint_arbiter_shadow(
+                tmp_path / f"bad_sw_mode_{bad_mode}",
+                max_blocks=2,
+                max_requests=20,
+                rust_size_sweep_mode=bad_mode,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="rust_size_sweep_mode"):
+            replay.replay_joint_arbiter(
+                tmp_path / "nonexistent_shadow.json",
+                "a" * 64,
+                rust_size_sweep_mode=bad_mode,  # type: ignore[arg-type]
+            )
+
+    bad_sizes_dir = tmp_path / "bad_sweep_sizes_out"
+    rc_bad_sizes = shadow.main(
+        [
+            "--out",
+            str(bad_sizes_dir),
+            "--max-blocks",
+            "2",
+            "--max-requests",
+            "20",
+            "--rust-size-sweep-mode",
+            "shadow",
+            "--sweep-sizes-reth",
+            "0,1",
+        ]
+    )
+    assert rc_bad_sizes == 2
+    assert not bad_sizes_dir.exists()
+
+    bad_rep_sizes_out = tmp_path / "bad_rep_sweep_sizes.json"
+    rc_bad_rep_sizes = replay.main(
+        [
+            "--shadow",
+            str(tmp_path / "nonexistent_shadow.json"),
+            "--expected-plan-sha256",
+            "a" * 64,
+            "--rust-size-sweep-mode",
+            "shadow",
+            "--sweep-sizes-reth",
+            "1,1.0",
+            "--out",
+            str(bad_rep_sizes_out),
+        ]
+    )
+    assert rc_bad_rep_sizes == 2
+    assert not bad_rep_sizes_out.exists()
+
+    # 2. Missing native library fails closed BEFORE creating out_dir or replay --out!
+    monkeypatch.setenv("OASIS_CORE_LIB_PATH", str(tmp_path / "missing_liboasis_core.dylib"))
+    monkeypatch.delenv("OASIS_FASTPATH_LIB", raising=False)
+    missing_dir = tmp_path / "missing_sw_lib_out"
+    rc_missing = shadow.main(
+        [
+            "--out",
+            str(missing_dir),
+            "--max-blocks",
+            "2",
+            "--max-requests",
+            "20",
+            "--rust-size-sweep-mode",
+            "shadow",
+        ]
+    )
+    assert rc_missing == 2
+    assert not missing_dir.exists()
+
+    missing_rep_out = tmp_path / "missing_sw_rep_out.json"
+    rc_missing_rep = replay.main(
+        [
+            "--shadow",
+            str(tmp_path / "nonexistent_shadow.json"),
+            "--expected-plan-sha256",
+            "a" * 64,
+            "--rust-size-sweep-mode",
+            "shadow",
+            "--out",
+            str(missing_rep_out),
+        ]
+    )
+    assert rc_missing_rep == 2
+    assert not missing_rep_out.exists()
+
+    class _NoSizeSweepMethod:
+        def evaluate_reth_joint_block_verdict(self, request: Mapping[str, Any]) -> dict[str, Any]:
+            raise AssertionError("should not be called")
+
+    with pytest.raises(FastpathUnavailableError, match="evaluate_reth_joint_block_size_sweep"):
+        shadow.run_joint_arbiter_shadow(
+            tmp_path / "no_sw_method",
+            max_blocks=2,
+            max_requests=20,
+            rust_size_sweep_mode="shadow",
+            rust_bridge=_NoSizeSweepMethod(),
+        )
+
+    # 3. Replay tamper rejections on a valid rust_size_sweep_mode="shadow" capture.
+    monkeypatch.undo()
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    real_bridge = FastpathBridge(lib_path=Path(lib_env))
+    if real_bridge._eval_reth_joint_block_size_sweep_fn is None:
+        pytest.skip(
+            "compiled liboasis_core lacks oasis_evaluate_reth_joint_block_size_sweep_json export"
+        )
+
+    headers, multicalls, heads = _build_three_block_fixture()
+    server = _DeterministicRpcServer(
+        head_sequence=heads,
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    cap_dir = tmp_path / "tamper_sw_cap"
+    report = shadow.run_joint_arbiter_shadow(
+        cap_dir,
+        max_blocks=3,
+        max_requests=40,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        rust_size_sweep_mode="shadow",
+        rust_bridge=real_bridge,
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    plan_sha = str(report["config"]["plan"]["plan_sha256"])
+    report_path = cap_dir / "shadow_report.json"
+    orig_bytes = report_path.read_bytes()
+
+    # 3a. all_exact_matched=True with non-empty mismatches -> rejected fail-closed (exit 2)!
+    doc_a = json.loads(orig_bytes)
+    doc_a["blocks"][0]["rust_size_sweep_shadow"]["mismatches_count"] = 1
+    doc_a["blocks"][0]["rust_size_sweep_shadow"]["optimal_matched"] = False
+    doc_a["blocks"][0]["rust_size_sweep_shadow"]["mismatches"] = [
+        {
+            "stage": "optimal",
+            "target": "optimal",
+            "fields": ["best_decision_sha256"],
+            "python": {
+                "best_decision_sha256": doc_a["blocks"][0]["rust_size_sweep_shadow"][
+                    "best_decision_sha256"
+                ]
+            },
+            "rust": {"best_decision_sha256": "0" * 64},
+        }
+    ]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_a)))
+    with pytest.raises(ValueError, match=r"all_exact_matched \(True\) inconsistent"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+    assert (
+        replay.main(
+            [
+                "--shadow",
+                str(report_path),
+                "--expected-plan-sha256",
+                plan_sha,
+                "--out",
+                str(tmp_path / "tamper_sw_cli_out.json"),
+            ]
+        )
+        == 2
+    )
+
+    # 3b. Forged best_route_family / optimal_beats_fixed_probe -> rejected!
+    doc_b = json.loads(orig_bytes)
+    doc_b["blocks"][0]["rust_size_sweep_shadow"]["optimal_beats_fixed_probe"] = False
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_b)))
+    with pytest.raises(ValueError, match="optimal_beats_fixed_probe"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3c. Forged eip4895_predicted_size_injected on block 2 -> rejected!
+    doc_c = json.loads(orig_bytes)
+    doc_c["blocks"][2]["rust_size_sweep_shadow"]["eip4895_predicted_size_injected"] = False
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_c)))
+    with pytest.raises(ValueError, match="eip4895_predicted_size_injected"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3d. Forged python side in size_entry mismatch AND optimal mismatch -> rejected!
+    doc_d = json.loads(orig_bytes)
+    size0_str = doc_d["blocks"][0]["rust_size_sweep_shadow"]["sweep_sizes_reth_wei"][0]
+    doc_d["blocks"][0]["rust_size_sweep_shadow"]["all_exact_matched"] = False
+    doc_d["blocks"][0]["rust_size_sweep_shadow"]["sizes_exact_matched"] = 6
+    doc_d["blocks"][0]["rust_size_sweep_shadow"]["mismatches_count"] = 1
+    doc_d["blocks"][0]["rust_size_sweep_shadow"]["mismatches"] = [
+        {
+            "stage": "size_entry",
+            "target": size0_str,
+            "fields": ["decision_sha256"],
+            "python": {"decision_sha256": "1" * 64},
+            "rust": {"decision_sha256": "0" * 64},
+        }
+    ]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_d)))
+    with pytest.raises(ValueError, match=r"python\.decision_sha256 disagrees"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    doc_d2 = json.loads(orig_bytes)
+    doc_d2["blocks"][0]["rust_size_sweep_shadow"]["all_exact_matched"] = False
+    doc_d2["blocks"][0]["rust_size_sweep_shadow"]["optimal_matched"] = False
+    doc_d2["blocks"][0]["rust_size_sweep_shadow"]["mismatches_count"] = 1
+    doc_d2["blocks"][0]["rust_size_sweep_shadow"]["mismatches"] = [
+        {
+            "stage": "optimal",
+            "target": "optimal",
+            "fields": ["best_decision_sha256"],
+            "python": {"best_decision_sha256": "1" * 64},
+            "rust": {"best_decision_sha256": "0" * 64},
+        }
+    ]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_d2)))
+    with pytest.raises(ValueError, match=r"python\.best_decision_sha256 disagrees"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3e. Counter mismatch (sizes_exact_matched inconsistent with mismatches) -> rejected!
+    doc_e = json.loads(orig_bytes)
+    doc_e["blocks"][0]["rust_size_sweep_shadow"]["sizes_exact_matched"] = 6
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_e)))
+    with pytest.raises(ValueError, match="size_entry mismatch count"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3f. lifecycle_calibrated=True on non-lifecycle capture -> rejected!
+    doc_f = json.loads(orig_bytes)
+    doc_f["blocks"][0]["rust_size_sweep_shadow"]["lifecycle_calibrated"] = True
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_f)))
+    with pytest.raises(ValueError, match="lifecycle_calibrated"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3g. Missing key in rust_size_sweep_shadow -> rejected!
+    doc_g = json.loads(orig_bytes)
+    del doc_g["blocks"][0]["rust_size_sweep_shadow"]["optimal_matched"]
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_g)))
+    with pytest.raises(ValueError, match="missing or unexpected keys"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3h. Bool latency & float latency -> rejected!
+    doc_h1 = json.loads(orig_bytes)
+    doc_h1["blocks"][0]["rust_size_sweep_shadow"]["rust_us"] = True
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_h1)))
+    with pytest.raises(ValueError, match="rust_us"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    doc_h2 = json.loads(orig_bytes)
+    py_us = doc_h2["blocks"][0]["rust_size_sweep_shadow"]["python_us"]
+    report_path.write_text(
+        orig_bytes.decode("utf-8").replace(f'"python_us":{py_us}', f'"python_us":{py_us}.5', 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="floating-point"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3i. Unlocked authority flag inside rust_size_sweep_shadow -> rejected!
+    doc_i = json.loads(orig_bytes)
+    doc_i["blocks"][0]["rust_size_sweep_shadow"]["release_permitted"] = True
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_i)))
+    with pytest.raises(ValueError, match="release_permitted"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3j. Tampered summary["rust_size_sweep_shadow"] -> rejected!
+    doc_j = json.loads(orig_bytes)
+    doc_j["summary"]["rust_size_sweep_shadow"]["total_rust_us"] = (
+        doc_j["summary"]["rust_size_sweep_shadow"]["total_rust_us"] + 1
+    )
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_j)))
+    with pytest.raises(ValueError, match="summary disagrees"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3k. Unsorted or stripped config.sweep_sizes_reth_wei -> rejected!
+    doc_k = json.loads(orig_bytes)
+    doc_k["config"]["sweep_sizes_reth_wei"] = list(
+        reversed(doc_k["config"]["sweep_sizes_reth_wei"])
+    )
+    report_path.write_bytes(canonical_json(shadow.seal_report(doc_k)))
+    with pytest.raises(ValueError, match="strictly ascending canonical"):
+        replay.replay_joint_arbiter(report_path, plan_sha)
+
+    # 3l. Tampered raw RPC evidence fails closed with exit 2 even in live size sweep replay!
+    report_path.write_bytes(orig_bytes)
+    rpc_file = cap_dir / report["evidence"][0]["response_path"]
+    orig_rpc_bytes = rpc_file.read_bytes()
+    try:
+        rpc_file.write_bytes(orig_rpc_bytes + b" ")
+        assert (
+            replay.main(
+                [
+                    "--shadow",
+                    str(report_path),
+                    "--expected-plan-sha256",
+                    plan_sha,
+                    "--rust-size-sweep-mode",
+                    "shadow",
+                    "--out",
+                    str(tmp_path / "tamper_rpc_sw_out.json"),
+                ],
+                rust_size_sweep_bridge=real_bridge,
+            )
+            == 2
+        )
+    finally:
+        rpc_file.write_bytes(orig_rpc_bytes)
+
+    # Restore valid bytes and confirm clean replay succeeds.
+    clean_rep = replay.replay_joint_arbiter(report_path, plan_sha)
+    assert clean_rep["rust_size_sweep_shadow"]["all_exact_matched"] is True
+
+    # 3m. Native FastpathBridge missing _eval_reth_joint_block_size_sweep_fn fails BEFORE I/O!
+    saved_fn = real_bridge._eval_reth_joint_block_size_sweep_fn
+    try:
+        real_bridge._eval_reth_joint_block_size_sweep_fn = None
+        missing_export_dir = tmp_path / "missing_sw_export"
+        with pytest.raises(
+            FastpathUnavailableError, match="oasis_evaluate_reth_joint_block_size_sweep_json"
+        ):
+            shadow.run_joint_arbiter_shadow(
+                missing_export_dir,
+                max_blocks=2,
+                max_requests=20,
+                rust_size_sweep_mode="shadow",
+                rust_bridge=real_bridge,
+            )
+        assert not missing_export_dir.exists()
+    finally:
+        real_bridge._eval_reth_joint_block_size_sweep_fn = saved_fn
+
+    # 4. Stray rust_size_sweep_shadow / mode="off" on default Wave 30-39 capture!
+    off_dir, off_plan_sha = _run_clean_two_block_capture(tmp_path, "stray_sw_off")
+    off_path = off_dir / "shadow_report.json"
+    off_orig = off_path.read_bytes()
+
+    off_doc = json.loads(off_orig)
+    off_doc["blocks"][0]["rust_size_sweep_shadow"] = {
+        "mode": "shadow",
+        "all_exact_matched": True,
+    }
+    off_path.write_bytes(canonical_json(shadow.seal_report(off_doc)))
+    with pytest.raises(ValueError, match="rust_size_sweep_shadow while rust_size_sweep_mode=off"):
+        replay.replay_joint_arbiter(off_path, off_plan_sha)
+
+    off_doc2 = json.loads(off_orig)
+    off_doc2["summary"]["rust_size_sweep_shadow"] = {
+        "mode": "shadow",
+        "all_exact_matched": True,
+        **shadow.authority_flags(),
+    }
+    off_path.write_bytes(canonical_json(shadow.seal_report(off_doc2)))
+    with pytest.raises(ValueError, match="rust_size_sweep_shadow while rust_size_sweep_mode=off"):
+        replay.replay_joint_arbiter(off_path, off_plan_sha)
+
+    off_doc3 = json.loads(off_orig)
+    off_doc3["config"]["rust_size_sweep_mode"] = "off"
+    off_path.write_bytes(canonical_json(shadow.seal_report(off_doc3)))
+    with pytest.raises(ValueError, match=r"invalid config\.rust_size_sweep_mode"):
+        replay.replay_joint_arbiter(off_path, off_plan_sha)
+
+
+def test_rust_size_sweep_single_size_and_zero_optimal_blocks_real_native_lib_e2e(
+    tmp_path: Path,
+) -> None:
+    lib_env = os.environ.get("OASIS_CORE_LIB_PATH") or os.environ.get("OASIS_FASTPATH_LIB")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("compiled native liboasis_core library not configured in environment")
+
+    real_bridge = FastpathBridge(lib_path=Path(lib_env))
+    if real_bridge._eval_reth_joint_block_size_sweep_fn is None:
+        pytest.skip(
+            "compiled liboasis_core lacks oasis_evaluate_reth_joint_block_size_sweep_json export"
+        )
+
+    b0 = _BLOCK_BASE + 100
+    b1 = b0 + 1
+    # Block 0: normal low base fee with 1-size sweep == probe -> has_optimal=True, beats_probe=False
+    # Block 1: extreme 500 Gwei base fee -> zero eligible sizes (has_optimal=False, route="none")!
+    h0 = _make_header(b0, timestamp=_TS_BASE, base_fee_wei=50_000_000)
+    h1 = _make_header(b1, timestamp=_TS_BASE + 12, base_fee_wei=500_000_000_000)
+    headers = {b0: h0, b1: h1}
+    multicalls = {
+        h0["hash"]: _encode_joint_multicall_reply(b0),
+        h1["hash"]: _encode_joint_multicall_reply(b1),
+    }
+    server = _DeterministicRpcServer(
+        head_sequence=[b0, b1],
+        headers_by_num=headers,
+        multicall_by_hash=multicalls,
+    )
+    cap_dir = tmp_path / "size_sweep_single_and_zero_opt"
+    report = shadow.run_joint_arbiter_shadow(
+        cap_dir,
+        max_blocks=2,
+        max_requests=30,
+        poll_interval_s=0,
+        min_interval_ms=0,
+        rust_size_sweep_mode="shadow",
+        sweep_sizes_reth="0.1",
+        rust_size_sweep_bridge=real_bridge,
+        http_post=server,
+        clock=_make_step_clock(),
+    )
+    assert report["fault"] is None
+    _assert_no_floats(report)
+
+    sw0 = report["blocks"][0]["rust_size_sweep_shadow"]
+    assert sw0["all_exact_matched"] is True
+    assert sw0["sizes_compared"] == 1
+    assert sw0["has_optimal"] is True
+    assert sw0["best_size_reth_wei"] == str(DEFAULT_PROBE_SIZE_RETH_WEI)
+    assert sw0["optimal_beats_fixed_probe"] is False
+    assert sw0["optimal_net_gain_over_fixed_wei"] == 0
+
+    sw1 = report["blocks"][1]["rust_size_sweep_shadow"]
+    assert sw1["all_exact_matched"] is True
+    assert sw1["sizes_compared"] == 1
+    assert sw1["has_optimal"] is False
+    assert sw1["eligible_sizes_count"] == 0
+    assert sw1["best_size_reth_wei"] is None
+    assert sw1["best_route_family"] is None
+    assert sw1["optimal_beats_fixed_probe"] is False
+    assert sw1["optimal_net_gain_over_fixed_wei"] == 0
+
+    rss = report["summary"]["rust_size_sweep_shadow"]
+    assert rss["all_exact_matched"] is True
+    assert rss["blocks_compared"] == 2
+    assert rss["total_sizes_compared"] == 2
+    assert rss["optimal_route_win_counts"]["none"] == 1
+    assert sum(rss["optimal_route_win_counts"].values()) == 2
+    assert rss["optimal_size_beats_fixed_probe_blocks"] == 0
+    assert rss["eip4895_predicted_sizes_injected"] == 0
+
+    rep = replay.replay_joint_arbiter(
+        cap_dir / "shadow_report.json",
+        report["config"]["plan"]["plan_sha256"],
+    )
+    assert rep["rust_size_sweep_shadow"] == rss
