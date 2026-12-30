@@ -192,6 +192,8 @@ RUST_RETH_ARBITER_SCHEMA: Final[str] = "oasis.rust-reth-arbiter-eval.v1"
 RUST_ARBITER_MODES: Final[frozenset[str]] = frozenset({"off", "shadow"})
 RUST_JOINT_BLOCK_SCHEMA: Final[str] = "oasis.rust-reth-joint-block.v1"
 RUST_JOINT_BLOCK_MODES: Final[frozenset[str]] = frozenset({"off", "shadow"})
+RUST_JOINT_VERDICT_SCHEMA: Final[str] = "oasis.rust-reth-joint-block-verdict.v1"
+RUST_JOINT_VERDICT_MODES: Final[frozenset[str]] = frozenset({"off", "shadow"})
 RUST_FASTPATH_LIB_ENV: Final[str] = "OASIS_FASTPATH_LIB"
 
 DEFAULT_MAX_BLOCKS: Final[int] = 45
@@ -607,6 +609,7 @@ def build_joint_arbiter_plan(
     rust_two_hop_mode: str = "off",
     rust_arbiter_mode: str = "off",
     rust_joint_block_mode: str = "off",
+    rust_joint_verdict_mode: str = "off",
     lifecycle_model_sha256: str | None = None,
     fast_inclusion_lag_blocks: int = DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
     slow_inclusion_lag_blocks: int = DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
@@ -651,6 +654,11 @@ def build_joint_arbiter_plan(
         or rust_joint_block_mode not in RUST_JOINT_BLOCK_MODES
     ):
         raise ValueError("rust_joint_block_mode must be 'off' or 'shadow'")
+    if (
+        type(rust_joint_verdict_mode) is not str
+        or rust_joint_verdict_mode not in RUST_JOINT_VERDICT_MODES
+    ):
+        raise ValueError("rust_joint_verdict_mode must be 'off' or 'shadow'")
     validated_haircuts = validate_haircut_bps_candidates(haircut_bps_candidates)
     if not stress_base_fees:
         raise ValueError("stress_base_fees must be non-empty")
@@ -700,6 +708,8 @@ def build_joint_arbiter_plan(
         body["rust_arbiter_mode"] = "shadow"
     if rust_joint_block_mode == "shadow":
         body["rust_joint_block_mode"] = "shadow"
+    if rust_joint_verdict_mode == "shadow":
+        body["rust_joint_verdict_mode"] = "shadow"
     return {**body, "plan_sha256": sha256_hex(canonical_json(body))}
 
 
@@ -1013,6 +1023,44 @@ def _evaluate_block_lifecycle_calibration_with_candidates(
     )
     flip_kind = classify_lifecycle_flip(raw_decision, cal_decision)
     return calibrated_candidates, cal_decision, flip_kind, uncalibrated_pools
+
+
+def evaluate_block_lifecycle_calibration_with_candidates(
+    *,
+    block_number: int,
+    block_hash: str,
+    epoch_id: str,
+    probe_size_reth_wei: int,
+    exchange_rate_wad: int,
+    base_fee_wei: int,
+    candidates: Sequence[RethBurnRouteCandidate],
+    raw_decision: RethBurnArbitrationDecision,
+    lifecycle_model: Mapping[str, Any],
+    fast_lag_blocks: int,
+    slow_lag_blocks: int,
+    inventory_reth_wei: int,
+    min_net_profit_wei: int,
+    max_bribe_share_bps: int,
+    revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
+) -> tuple[tuple[RethBurnRouteCandidate, ...], RethBurnArbitrationDecision, str, list[str]]:
+    """Apply lifecycle survival/decay and return calibrated candidates, decision, and flip kind."""
+    return _evaluate_block_lifecycle_calibration_with_candidates(
+        block_number=block_number,
+        block_hash=block_hash,
+        epoch_id=epoch_id,
+        probe_size_reth_wei=probe_size_reth_wei,
+        exchange_rate_wad=exchange_rate_wad,
+        base_fee_wei=base_fee_wei,
+        candidates=candidates,
+        raw_decision=raw_decision,
+        lifecycle_model=lifecycle_model,
+        fast_lag_blocks=fast_lag_blocks,
+        slow_lag_blocks=slow_lag_blocks,
+        inventory_reth_wei=inventory_reth_wei,
+        min_net_profit_wei=min_net_profit_wei,
+        max_bribe_share_bps=max_bribe_share_bps,
+        revert_share_of_miss_bps=revert_share_of_miss_bps,
+    )
 
 
 def evaluate_block_lifecycle_calibration(
@@ -2362,8 +2410,18 @@ class RethJointBlockBridge(Protocol):
     def evaluate_reth_joint_block(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
 
 
+class RethJointBlockVerdictBridge(Protocol):
+    """Minimal protocol for ``FastpathBridge.evaluate_reth_joint_block_verdict``."""
+
+    def evaluate_reth_joint_block_verdict(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
 type AnyRustShadowBridge = (
-    WstethTwoHopBridge | RethArbiterBridge | ClDepthBridge | RethJointBlockBridge
+    WstethTwoHopBridge
+    | RethArbiterBridge
+    | ClDepthBridge
+    | RethJointBlockBridge
+    | RethJointBlockVerdictBridge
 )
 
 
@@ -2490,6 +2548,40 @@ def _resolve_rust_joint_block_bridge(
     if getattr(bridge, "_eval_reth_joint_block_fn", None) is None:
         raise FastpathUnavailableError(
             f"native library {bridge.lib_path} lacks oasis_evaluate_reth_joint_block_json export"
+        )
+    return bridge
+
+
+def resolve_rust_joint_verdict_bridge(
+    rust_joint_verdict_bridge: RethJointBlockVerdictBridge | None,
+    fallback_bridge: AnyRustShadowBridge | None = None,
+    *,
+    default_factory: Callable[[], FastpathBridge] = _load_default_fastpath_bridge,
+) -> RethJointBlockVerdictBridge:
+    candidate: object = (
+        rust_joint_verdict_bridge if rust_joint_verdict_bridge is not None else fallback_bridge
+    )
+    if candidate is not None:
+        if not callable(getattr(candidate, "evaluate_reth_joint_block_verdict", None)):
+            raise FastpathUnavailableError(
+                "injected rust_joint_verdict_bridge lacks callable "
+                "evaluate_reth_joint_block_verdict"
+            )
+        if (
+            isinstance(candidate, FastpathBridge)
+            and getattr(candidate, "_eval_reth_joint_block_verdict_fn", None) is None
+        ):
+            raise FastpathUnavailableError(
+                f"native library {candidate.lib_path} lacks "
+                "oasis_evaluate_reth_joint_block_verdict_json export"
+            )
+        return cast(RethJointBlockVerdictBridge, candidate)
+
+    bridge = default_factory()
+    if getattr(bridge, "_eval_reth_joint_block_verdict_fn", None) is None:
+        raise FastpathUnavailableError(
+            f"native library {bridge.lib_path} lacks "
+            "oasis_evaluate_reth_joint_block_verdict_json export"
         )
     return bridge
 
@@ -3660,6 +3752,64 @@ def summarize_rust_arbiter_shadow(parities: Sequence[Mapping[str, Any]]) -> dict
     }
 
 
+def build_rust_joint_block_request(
+    *,
+    block_number: int,
+    block_hash: str,
+    target_epoch_id: str,
+    probe_size_reth_wei: int,
+    exchange_rate_wad: int,
+    base_fee_wei: int,
+    inventory_reth_wei: int,
+    inventory_refill_cost_bps: int,
+    min_net_profit_wei: int,
+    max_bribe_share_bps: int,
+    direct_pools: Sequence[Mapping[str, Any]],
+    wsteth_ekubo: Mapping[str, Any],
+    wsteth_v4: Sequence[Mapping[str, Any]],
+    sizes_wei: Sequence[int],
+    our_executor_gas: int,
+    competitor_gas: int,
+    max_ticks_per_pool: int,
+    stress_base_fees: Sequence[tuple[str, int]],
+    pool_lifecycle_adjustments: Mapping[str, Mapping[str, int]] | None,
+) -> dict[str, Any]:
+    """Build the canonical single-FFI Rust rETH joint-block / slim-verdict request payload."""
+    req: dict[str, Any] = {
+        "block_number": block_number,
+        "block_hash": block_hash,
+        "collateral_epoch_id": target_epoch_id,
+        "probe_size_reth_wei": probe_size_reth_wei,
+        "exchange_rate_wad": exchange_rate_wad,
+        "base_fee_wei": base_fee_wei,
+        "inventory_reth_wei": inventory_reth_wei,
+        "inventory_refill_cost_bps": inventory_refill_cost_bps,
+        "min_net_profit_wei": min_net_profit_wei,
+        "max_bribe_share_bps": max_bribe_share_bps,
+        "stress_base_fees_wei": [stress_wei for _, stress_wei in stress_base_fees],
+        "include_crossovers": True,
+        "direct_pools": [_rust_cl_depth_pool_input(pool) for pool in direct_pools],
+        "wsteth_two_hop": {
+            "ekubo_pool": _rust_ekubo_pool_input(wsteth_ekubo),
+            "v4_pools": [_rust_univ4_pool_input(pool) for pool in wsteth_v4],
+            "reth_out_sizes_wei": list(sizes_wei),
+            "ekubo_ticks": [],
+            "v4_ticks_by_pool": {},
+            "max_ticks": max_ticks_per_pool,
+            "exchange_rate_wad": exchange_rate_wad,
+            "gas_used": our_executor_gas,
+            "base_fee_wei": base_fee_wei,
+            "atomic_gas_used": our_executor_gas,
+            "competitor_gas_used": competitor_gas,
+        },
+    }
+    if pool_lifecycle_adjustments is not None:
+        req["pool_lifecycle_adjustments"] = {
+            k: dict(v) for k, v in pool_lifecycle_adjustments.items()
+        }
+    return req
+
+
 def evaluate_rust_joint_block_shadow_parity(
     bridge: RethJointBlockBridge,
     *,
@@ -3705,38 +3855,27 @@ def evaluate_rust_joint_block_shadow_parity(
         raise ValueError("canonical Python ladder has no levels")
     sizes_wei = [int(str(level["reth_out_wei"]), 10) for level in levels]
 
-    req: dict[str, Any] = {
-        "block_number": block_number,
-        "block_hash": block_hash,
-        "collateral_epoch_id": target_epoch_id,
-        "probe_size_reth_wei": probe_size_reth_wei,
-        "exchange_rate_wad": exchange_rate_wad,
-        "base_fee_wei": base_fee_wei,
-        "inventory_reth_wei": inventory_reth_wei,
-        "inventory_refill_cost_bps": inventory_refill_cost_bps,
-        "min_net_profit_wei": min_net_profit_wei,
-        "max_bribe_share_bps": max_bribe_share_bps,
-        "stress_base_fees_wei": [stress_wei for _, stress_wei in stress_base_fees],
-        "include_crossovers": True,
-        "direct_pools": [_rust_cl_depth_pool_input(pool) for pool in direct_pools],
-        "wsteth_two_hop": {
-            "ekubo_pool": _rust_ekubo_pool_input(wsteth_ekubo),
-            "v4_pools": [_rust_univ4_pool_input(pool) for pool in wsteth_v4],
-            "reth_out_sizes_wei": sizes_wei,
-            "ekubo_ticks": [],
-            "v4_ticks_by_pool": {},
-            "max_ticks": max_ticks_per_pool,
-            "exchange_rate_wad": exchange_rate_wad,
-            "gas_used": our_executor_gas,
-            "base_fee_wei": base_fee_wei,
-            "atomic_gas_used": our_executor_gas,
-            "competitor_gas_used": competitor_gas,
-        },
-    }
-    if pool_lifecycle_adjustments is not None:
-        req["pool_lifecycle_adjustments"] = {
-            k: dict(v) for k, v in pool_lifecycle_adjustments.items()
-        }
+    req = build_rust_joint_block_request(
+        block_number=block_number,
+        block_hash=block_hash,
+        target_epoch_id=target_epoch_id,
+        probe_size_reth_wei=probe_size_reth_wei,
+        exchange_rate_wad=exchange_rate_wad,
+        base_fee_wei=base_fee_wei,
+        inventory_reth_wei=inventory_reth_wei,
+        inventory_refill_cost_bps=inventory_refill_cost_bps,
+        min_net_profit_wei=min_net_profit_wei,
+        max_bribe_share_bps=max_bribe_share_bps,
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sizes_wei=sizes_wei,
+        our_executor_gas=our_executor_gas,
+        competitor_gas=competitor_gas,
+        max_ticks_per_pool=max_ticks_per_pool,
+        stress_base_fees=stress_base_fees,
+        pool_lifecycle_adjustments=pool_lifecycle_adjustments,
+    )
 
     t_rust_start = time.perf_counter_ns()
     rust_resp = bridge.evaluate_reth_joint_block(req)
@@ -4223,6 +4362,685 @@ def summarize_rust_joint_block_shadow(parities: Sequence[Mapping[str, Any]]) -> 
     }
 
 
+def _strict_verdict_int(value: object, label: str, *, allow_negative: bool = False) -> int:
+    if type(value) is not int:
+        raise ValueError(f"{label} must be a strict int, got {value!r}")
+    if not allow_negative and value < 0:
+        raise ValueError(f"{label} must be non-negative, got {value!r}")
+    return value
+
+
+def _strict_verdict_bool(value: object, label: str) -> bool:
+    if type(value) is not bool:
+        raise ValueError(f"{label} must be a strict bool, got {value!r}")
+    return value
+
+
+def _strict_verdict_nonempty_str(value: object, label: str) -> str:
+    if type(value) is not str or not value:
+        raise ValueError(f"{label} must be a non-empty str, got {value!r}")
+    return value
+
+
+def _strict_verdict_sha256(value: object, label: str) -> str:
+    if type(value) is not str or _SHA256_RE.fullmatch(value) is None:
+        raise ValueError(f"{label} must be a 64-character lowercase hex SHA-256, got {value!r}")
+    return value
+
+
+def evaluate_rust_joint_verdict_shadow_parity(
+    bridge: RethJointBlockVerdictBridge,
+    *,
+    block_number: int,
+    block_hash: str,
+    target_epoch_id: str,
+    probe_size_reth_wei: int,
+    exchange_rate_wad: int,
+    base_fee_wei: int,
+    inventory_reth_wei: int,
+    inventory_refill_cost_bps: int,
+    min_net_profit_wei: int,
+    max_bribe_share_bps: int,
+    direct_pools: Sequence[Mapping[str, Any]],
+    direct_quotes: Sequence[Mapping[str, Any]],
+    wsteth_ekubo: Mapping[str, Any],
+    wsteth_v4: Sequence[Mapping[str, Any]],
+    wsteth_ladder: Mapping[str, Any],
+    our_executor_gas: int,
+    competitor_gas: int,
+    max_ticks_per_pool: int,
+    target_candidates: Sequence[RethBurnRouteCandidate],
+    target_decision: RethBurnArbitrationDecision,
+    block_pair_crossovers: Mapping[str, Mapping[str, Any]],
+    stress_base_fees: Sequence[tuple[str, int]],
+    stress_decisions: Sequence[Mapping[str, Any]],
+    pool_lifecycle_adjustments: Mapping[str, Mapping[str, int]] | None,
+    python_us: int,
+) -> dict[str, Any]:
+    """Run sub-100us single-FFI Rust ``evaluate_reth_joint_block_verdict`` and verify parity."""
+    if type(python_us) is not int or python_us < 0:
+        raise ValueError("python_us must be a non-negative int")
+    if len(direct_pools) != len(CANONICAL_DIRECT_POOL_IDS):
+        raise ValueError(
+            f"expected {len(CANONICAL_DIRECT_POOL_IDS)} direct pools, got {len(direct_pools)}"
+        )
+    if len(direct_quotes) != len(direct_pools):
+        raise ValueError("direct_quotes length disagrees with direct_pools")
+    if len(stress_base_fees) != len(stress_decisions):
+        raise ValueError("stress_decisions length disagrees with stress_base_fees")
+    levels = wsteth_ladder.get("levels")
+    if type(levels) is not list or not levels:
+        raise ValueError("canonical Python ladder has no levels")
+    sizes_wei = [int(str(level["reth_out_wei"]), 10) for level in levels]
+
+    req = build_rust_joint_block_request(
+        block_number=block_number,
+        block_hash=block_hash,
+        target_epoch_id=target_epoch_id,
+        probe_size_reth_wei=probe_size_reth_wei,
+        exchange_rate_wad=exchange_rate_wad,
+        base_fee_wei=base_fee_wei,
+        inventory_reth_wei=inventory_reth_wei,
+        inventory_refill_cost_bps=inventory_refill_cost_bps,
+        min_net_profit_wei=min_net_profit_wei,
+        max_bribe_share_bps=max_bribe_share_bps,
+        direct_pools=direct_pools,
+        wsteth_ekubo=wsteth_ekubo,
+        wsteth_v4=wsteth_v4,
+        sizes_wei=sizes_wei,
+        our_executor_gas=our_executor_gas,
+        competitor_gas=competitor_gas,
+        max_ticks_per_pool=max_ticks_per_pool,
+        stress_base_fees=stress_base_fees,
+        pool_lifecycle_adjustments=pool_lifecycle_adjustments,
+    )
+
+    t_rust_start = time.perf_counter_ns()
+    rust_resp = bridge.evaluate_reth_joint_block_verdict(req)
+    rust_us = max(0, (time.perf_counter_ns() - t_rust_start) // 1_000)
+
+    if not isinstance(rust_resp, Mapping):
+        raise ValueError("rust evaluate_reth_joint_block_verdict response must be a mapping")
+    reject_floats(rust_resp, "rust_joint_verdict_resp")
+    if rust_resp.get("schema") != RUST_JOINT_VERDICT_SCHEMA:
+        raise ValueError(
+            f"unexpected rust joint-verdict response schema: {rust_resp.get('schema')!r}"
+        )
+    _require_rust_isolation_flags(rust_resp, "rust_joint_verdict_resp")
+    require_nested_non_authority(rust_resp, "rust_joint_verdict_resp")
+
+    for int_field, expected_int in (
+        ("chain_id", CHAIN_ID),
+        ("block_number", block_number),
+        ("base_fee_wei", base_fee_wei),
+        ("probe_size_reth_wei", probe_size_reth_wei),
+    ):
+        actual_val = rust_resp.get(int_field)
+        if type(actual_val) is not int or actual_val != expected_int:
+            raise ValueError(
+                f"rust_joint_verdict_resp.{int_field} disagrees with request "
+                f"(got {actual_val!r}, expected {expected_int!r})"
+            )
+
+    rust_decision_sha256 = _strict_verdict_sha256(
+        rust_resp.get("decision_sha256"), "rust_joint_verdict_resp.decision_sha256"
+    )
+    rust_has_winner = _strict_verdict_bool(
+        rust_resp.get("has_winner"), "rust_joint_verdict_resp.has_winner"
+    )
+    rust_winner = rust_resp.get("winner")
+    if not rust_has_winner:
+        if rust_winner is not None:
+            raise ValueError("rust_joint_verdict_resp.winner must be None when has_winner is False")
+    elif not isinstance(rust_winner, Mapping):
+        raise ValueError("rust_joint_verdict_resp.winner must be a mapping when has_winner is True")
+
+    rust_wq = rust_resp.get("winning_quote")
+    if not isinstance(rust_wq, Mapping):
+        raise ValueError("rust_joint_verdict_resp.winning_quote must be a mapping")
+    rust_stress = rust_resp.get("stress_verdicts")
+    if type(rust_stress) is not list or len(rust_stress) != len(stress_base_fees):
+        raise ValueError(
+            "rust_joint_verdict_resp.stress_verdicts length disagrees with stress regimes"
+        )
+    rust_crossovers_raw = rust_resp.get("crossovers")
+    if type(rust_crossovers_raw) is not list:
+        raise ValueError("rust_joint_verdict_resp.crossovers must be a list")
+
+    mismatches: list[dict[str, Any]] = []
+
+    # 1. Primary verdict: decision_sha256 + has_winner.
+    primary_fields: list[str] = []
+    primary_py_map: dict[str, str | bool | int | None] = {}
+    primary_rust_map: dict[str, str | bool | int | None] = {}
+    _record_arbiter_diff(
+        primary_fields,
+        primary_py_map,
+        primary_rust_map,
+        "decision_sha256",
+        target_decision.decision_sha256,
+        rust_decision_sha256,
+        is_wei=False,
+    )
+    _record_arbiter_diff(
+        primary_fields,
+        primary_py_map,
+        primary_rust_map,
+        "has_winner",
+        target_decision.has_eligible_route,
+        rust_has_winner,
+        is_wei=False,
+    )
+    decision_sha256_matched = "decision_sha256" not in primary_fields
+    has_winner_matched = "has_winner" not in primary_fields
+    if primary_fields:
+        mismatches.append(
+            {
+                "stage": "primary",
+                "target": "primary",
+                "fields": primary_fields,
+                "python": primary_py_map,
+                "rust": primary_rust_map,
+            }
+        )
+
+    # 2. Winner (12 fields exact match).
+    py_sel = target_decision.selected
+    winner_fields: list[str] = []
+    winner_py_map: dict[str, str | bool | int | None] = {}
+    winner_rust_map: dict[str, str | bool | int | None] = {}
+    if py_sel is None and rust_winner is None:
+        winner_matched = True
+    elif py_sel is None or rust_winner is None:
+        winner_matched = False
+        mismatches.append(
+            {
+                "stage": "winner",
+                "target": "winner",
+                "fields": ["present"],
+                "python": {"present": py_sel is not None},
+                "rust": {"present": rust_winner is not None},
+            }
+        )
+    else:
+        win_key = lifecycle_pool_key_for_candidate(py_sel.candidate).lower()
+        expected_win_cal = (
+            pool_lifecycle_adjustments is not None and win_key in pool_lifecycle_adjustments
+        )
+        w_label = "rust_joint_verdict_resp.winner"
+        for name, py_v, rust_v, is_wei in (
+            (
+                "route_family",
+                py_sel.candidate.route_family,
+                _strict_verdict_nonempty_str(
+                    rust_winner.get("route_family"), f"{w_label}.route_family"
+                ),
+                False,
+            ),
+            (
+                "route_id",
+                py_sel.candidate.route_id,
+                _strict_verdict_nonempty_str(rust_winner.get("route_id"), f"{w_label}.route_id"),
+                False,
+            ),
+            (
+                "venue",
+                py_sel.candidate.venue,
+                _strict_verdict_nonempty_str(rust_winner.get("venue"), f"{w_label}.venue"),
+                False,
+            ),
+            (
+                "path_tier",
+                py_sel.candidate.path_tier,
+                _strict_verdict_nonempty_str(rust_winner.get("path_tier"), f"{w_label}.path_tier"),
+                False,
+            ),
+            (
+                "gross_profit_wei",
+                py_sel.gross_spread_wei,
+                _strict_verdict_int(
+                    rust_winner.get("gross_profit_wei"),
+                    f"{w_label}.gross_profit_wei",
+                    allow_negative=True,
+                ),
+                True,
+            ),
+            (
+                "gas_cost_wei",
+                py_sel.gas_cost_wei,
+                _strict_verdict_int(rust_winner.get("gas_cost_wei"), f"{w_label}.gas_cost_wei"),
+                True,
+            ),
+            (
+                "expected_net_profit_wei",
+                py_sel.ev_floor_wei,
+                _strict_verdict_int(
+                    rust_winner.get("expected_net_profit_wei"),
+                    f"{w_label}.expected_net_profit_wei",
+                    allow_negative=True,
+                ),
+                True,
+            ),
+            (
+                "max_bid_capacity_wei",
+                py_sel.max_bid_capacity_wei,
+                _strict_verdict_int(
+                    rust_winner.get("max_bid_capacity_wei"), f"{w_label}.max_bid_capacity_wei"
+                ),
+                True,
+            ),
+            (
+                "policy_max_bribe_wei",
+                py_sel.policy_max_bribe_wei,
+                _strict_verdict_int(
+                    rust_winner.get("policy_max_bribe_wei"), f"{w_label}.policy_max_bribe_wei"
+                ),
+                True,
+            ),
+            (
+                "estimated_gas",
+                py_sel.candidate.gas_used,
+                _strict_verdict_int(rust_winner.get("estimated_gas"), f"{w_label}.estimated_gas"),
+                False,
+            ),
+            (
+                "is_eligible",
+                py_sel.eligible,
+                _strict_verdict_bool(rust_winner.get("is_eligible"), f"{w_label}.is_eligible"),
+                False,
+            ),
+            (
+                "lifecycle_calibrated",
+                expected_win_cal,
+                _strict_verdict_bool(
+                    rust_winner.get("lifecycle_calibrated"), f"{w_label}.lifecycle_calibrated"
+                ),
+                False,
+            ),
+        ):
+            _record_arbiter_diff(
+                winner_fields,
+                winner_py_map,
+                winner_rust_map,
+                name,
+                py_v,
+                rust_v,
+                is_wei=is_wei,
+            )
+        winner_matched = len(winner_fields) == 0
+        if winner_fields:
+            mismatches.append(
+                {
+                    "stage": "winner",
+                    "target": "winner",
+                    "fields": winner_fields,
+                    "python": winner_py_map,
+                    "rust": winner_rust_map,
+                }
+            )
+
+    # 3. Winning quote (7 fields exact match).
+    quoted_direct: list[tuple[int, str]] = []
+    for py_q in direct_quotes:
+        if str(py_q["status"]) == "quoted":
+            eth_in = _strict_opt_int(py_q.get("eth_in_wei"), "direct_quotes.eth_in_wei")
+            if eth_in is not None:
+                quoted_direct.append((eth_in, str(py_q["pool_id"]).lower()))
+    py_direct_pools_quoted = len(quoted_direct)
+    if not quoted_direct:
+        py_direct_best_pool_id: str | None = None
+        py_direct_best_eth_in_wei: int | None = None
+    else:
+        py_direct_best_eth_in_wei, py_direct_best_pool_id = min(quoted_direct)
+
+    probe_level = next(
+        (lvl for lvl in levels if int(str(lvl["reth_out_wei"]), 10) == probe_size_reth_wei),
+        None,
+    )
+    if probe_level is None:
+        raise ValueError(
+            f"canonical Python wsteth_ladder missing probe_size_reth_wei {probe_size_reth_wei}"
+        )
+    raw_probe_eth = probe_level.get("best_eth_in_wei")
+    py_two_hop_probe_eth_in_wei = None if raw_probe_eth is None else int(str(raw_probe_eth), 10)
+    raw_probe_wsteth = probe_level.get("best_wsteth_intermediate_wei")
+    py_two_hop_probe_wsteth_wei = (
+        None if raw_probe_wsteth is None else int(str(raw_probe_wsteth), 10)
+    )
+    py_two_hop_rungs_quoted = sum(1 for lvl in levels if str(lvl.get("best_status")) == "quoted")
+    py_eth_redeemed_wei = target_decision.eth_redeemed_wei
+
+    wq_label = "rust_joint_verdict_resp.winning_quote"
+    wq_fields: list[str] = []
+    wq_py_map: dict[str, str | bool | int | None] = {}
+    wq_rust_map: dict[str, str | bool | int | None] = {}
+    wq_comparisons: tuple[tuple[str, object, object, bool], ...] = (
+        (
+            "direct_best_pool_id",
+            py_direct_best_pool_id,
+            _strict_opt_str(rust_wq.get("direct_best_pool_id"), f"{wq_label}.direct_best_pool_id"),
+            False,
+        ),
+        (
+            "direct_best_eth_in_wei",
+            py_direct_best_eth_in_wei,
+            _strict_opt_int(
+                rust_wq.get("direct_best_eth_in_wei"), f"{wq_label}.direct_best_eth_in_wei"
+            ),
+            True,
+        ),
+        (
+            "direct_pools_quoted",
+            py_direct_pools_quoted,
+            _strict_verdict_int(
+                rust_wq.get("direct_pools_quoted"), f"{wq_label}.direct_pools_quoted"
+            ),
+            False,
+        ),
+        (
+            "two_hop_probe_eth_in_wei",
+            py_two_hop_probe_eth_in_wei,
+            _strict_opt_int(
+                rust_wq.get("two_hop_probe_eth_in_wei"), f"{wq_label}.two_hop_probe_eth_in_wei"
+            ),
+            True,
+        ),
+        (
+            "two_hop_probe_wsteth_wei",
+            py_two_hop_probe_wsteth_wei,
+            _strict_opt_int(
+                rust_wq.get("two_hop_probe_wsteth_wei"), f"{wq_label}.two_hop_probe_wsteth_wei"
+            ),
+            True,
+        ),
+        (
+            "two_hop_rungs_quoted",
+            py_two_hop_rungs_quoted,
+            _strict_verdict_int(
+                rust_wq.get("two_hop_rungs_quoted"), f"{wq_label}.two_hop_rungs_quoted"
+            ),
+            False,
+        ),
+        (
+            "eth_redeemed_wei",
+            py_eth_redeemed_wei,
+            _strict_verdict_int(rust_wq.get("eth_redeemed_wei"), f"{wq_label}.eth_redeemed_wei"),
+            True,
+        ),
+    )
+    for wq_name, wq_py_v, wq_rust_v, wq_is_wei in wq_comparisons:
+        _record_arbiter_diff(
+            wq_fields, wq_py_map, wq_rust_map, wq_name, wq_py_v, wq_rust_v, is_wei=wq_is_wei
+        )
+    winning_quote_matched = len(wq_fields) == 0
+    if wq_fields:
+        mismatches.append(
+            {
+                "stage": "winning_quote",
+                "target": "winning_quote",
+                "fields": wq_fields,
+                "python": wq_py_map,
+                "rust": wq_rust_map,
+            }
+        )
+
+    # 4. Stress verdicts (every entry, 6 fields exact match).
+    stress_verdicts_compared = len(stress_base_fees)
+    stress_verdicts_matched = 0
+    for idx, ((_, stress_wei), py_stress_row, rust_sv) in enumerate(
+        zip(stress_base_fees, stress_decisions, rust_stress, strict=True)
+    ):
+        s_label = f"rust_joint_verdict_resp.stress_verdicts[{idx}]"
+        if not isinstance(rust_sv, Mapping):
+            raise ValueError(f"{s_label} must be a mapping")
+        py_stress_full = arbitrate_reth_burn_routes(
+            block_number=block_number,
+            block_hash=block_hash,
+            collateral_epoch_id=target_epoch_id,
+            reth_burn_wei=probe_size_reth_wei,
+            exchange_rate_wad=exchange_rate_wad,
+            base_fee_wei=stress_wei,
+            candidates=target_candidates,
+            inventory_reth_wei=inventory_reth_wei,
+            min_net_profit_wei=min_net_profit_wei,
+            max_bribe_share_bps=max_bribe_share_bps,
+        )
+        if pool_lifecycle_adjustments is None:
+            expected_sel_id = (
+                None
+                if py_stress_full.selected is None
+                else py_stress_full.selected.candidate.route_id
+            )
+            if py_stress_row.get("selected_route_id") != expected_sel_id:
+                raise ValueError(
+                    f"canonical stress_decisions[{idx}] disagreed with Python arbitration "
+                    "recomputation"
+                )
+        py_s_sel = py_stress_full.selected
+        s_fields: list[str] = []
+        s_py_map: dict[str, str | bool | int | None] = {}
+        s_rust_map: dict[str, str | bool | int | None] = {}
+        stress_comparisons: tuple[tuple[str, object, object, bool], ...] = (
+            (
+                "base_fee_wei",
+                stress_wei,
+                _strict_verdict_int(rust_sv.get("base_fee_wei"), f"{s_label}.base_fee_wei"),
+                True,
+            ),
+            (
+                "decision_sha256",
+                py_stress_full.decision_sha256,
+                _strict_verdict_sha256(
+                    rust_sv.get("decision_sha256"), f"{s_label}.decision_sha256"
+                ),
+                False,
+            ),
+            (
+                "winner_route_family",
+                None if py_s_sel is None else py_s_sel.candidate.route_family,
+                _strict_opt_str(
+                    rust_sv.get("winner_route_family"), f"{s_label}.winner_route_family"
+                ),
+                False,
+            ),
+            (
+                "winner_route_id",
+                None if py_s_sel is None else py_s_sel.candidate.route_id,
+                _strict_opt_str(rust_sv.get("winner_route_id"), f"{s_label}.winner_route_id"),
+                False,
+            ),
+            (
+                "winner_expected_net_profit_wei",
+                None if py_s_sel is None else py_s_sel.ev_floor_wei,
+                _strict_opt_int(
+                    rust_sv.get("winner_expected_net_profit_wei"),
+                    f"{s_label}.winner_expected_net_profit_wei",
+                ),
+                True,
+            ),
+            (
+                "winner_policy_max_bribe_wei",
+                None if py_s_sel is None else py_s_sel.policy_max_bribe_wei,
+                _strict_opt_int(
+                    rust_sv.get("winner_policy_max_bribe_wei"),
+                    f"{s_label}.winner_policy_max_bribe_wei",
+                ),
+                True,
+            ),
+        )
+        for s_name, s_py_v, s_rust_v, s_is_wei in stress_comparisons:
+            _record_arbiter_diff(
+                s_fields, s_py_map, s_rust_map, s_name, s_py_v, s_rust_v, is_wei=s_is_wei
+            )
+
+        if not s_fields:
+            stress_verdicts_matched += 1
+        else:
+            mismatches.append(
+                {
+                    "stage": "stress",
+                    "target": str(stress_wei),
+                    "fields": s_fields,
+                    "python": s_py_map,
+                    "rust": s_rust_map,
+                }
+            )
+
+    # 5. Crossovers (every entry: family_a, family_b, exact {numerator, denominator} or None).
+    rust_crossovers_by_pair: dict[str, tuple[int, str, str, object]] = {}
+    for idx, rust_x in enumerate(rust_crossovers_raw):
+        x_label = f"rust_joint_verdict_resp.crossovers[{idx}]"
+        if not isinstance(rust_x, Mapping):
+            raise ValueError(f"{x_label} must be a mapping")
+        fa = _strict_verdict_nonempty_str(rust_x.get("family_a"), f"{x_label}.family_a")
+        fb = _strict_verdict_nonempty_str(rust_x.get("family_b"), f"{x_label}.family_b")
+        if fa == fb:
+            raise ValueError(f"{x_label} family_a equals family_b ({fa!r})")
+        pair_key = f"{fa}__vs__{fb}"
+        if pair_key in rust_crossovers_by_pair:
+            raise ValueError(f"{x_label} duplicates crossover pair {pair_key!r}")
+        rust_crossovers_by_pair[pair_key] = (
+            idx,
+            fa,
+            fb,
+            rust_x.get("crossover_base_fee_wei"),
+        )
+
+    crossovers_compared = len(block_pair_crossovers)
+    crossovers_matched = 0
+    for expected_idx, pair_key in enumerate(sorted(block_pair_crossovers)):
+        py_x = block_pair_crossovers[pair_key]
+        py_fam_a, py_fam_b = pair_key.split("__vs__", 1)
+        rust_entry = rust_crossovers_by_pair.get(pair_key)
+        if rust_entry is None:
+            mismatches.append(
+                {
+                    "stage": "crossover",
+                    "target": pair_key,
+                    "fields": ["present"],
+                    "python": {"present": True},
+                    "rust": {"present": False},
+                }
+            )
+            continue
+        actual_idx, rust_fa, rust_fb, rust_cb_raw = rust_entry
+        x_label = f"rust_joint_verdict_resp.crossovers[{pair_key}]"
+        x_fields: list[str] = []
+        x_py_map: dict[str, str | bool | int | None] = {}
+        x_rust_map: dict[str, str | bool | int | None] = {}
+        xover_comparisons: tuple[tuple[str, object, object], ...] = (
+            ("family_a", py_fam_a, rust_fa),
+            ("family_b", py_fam_b, rust_fb),
+            (
+                "crossover_base_fee_wei",
+                _fmt_rational_diff(
+                    py_x["crossover_exact_wei"], f"python.{pair_key}.crossover_exact_wei"
+                ),
+                _fmt_rational_diff(rust_cb_raw, f"{x_label}.crossover_base_fee_wei"),
+            ),
+            ("order_index", expected_idx, actual_idx),
+        )
+        for x_name, x_py_v, x_rust_v in xover_comparisons:
+            _record_arbiter_diff(
+                x_fields, x_py_map, x_rust_map, x_name, x_py_v, x_rust_v, is_wei=False
+            )
+        if not x_fields:
+            crossovers_matched += 1
+        else:
+            mismatches.append(
+                {
+                    "stage": "crossover",
+                    "target": pair_key,
+                    "fields": x_fields,
+                    "python": x_py_map,
+                    "rust": x_rust_map,
+                }
+            )
+
+    mismatches.extend(
+        {
+            "stage": "crossover_extra",
+            "target": extra_key,
+            "fields": ["present"],
+            "python": {"present": False},
+            "rust": {"present": True},
+        }
+        for extra_key in sorted(set(rust_crossovers_by_pair) - set(block_pair_crossovers))
+    )
+
+    mismatches_count = len(mismatches)
+    all_exact_matched = (
+        decision_sha256_matched
+        and has_winner_matched
+        and winner_matched
+        and winning_quote_matched
+        and stress_verdicts_matched == stress_verdicts_compared
+        and crossovers_matched == crossovers_compared
+        and mismatches_count == 0
+    )
+    return {
+        "mode": "shadow",
+        "schema": RUST_JOINT_VERDICT_SCHEMA,
+        "all_exact_matched": all_exact_matched,
+        "lifecycle_calibrated": pool_lifecycle_adjustments is not None,
+        "decision_sha256": rust_decision_sha256,
+        "decision_sha256_matched": decision_sha256_matched,
+        "has_winner_matched": has_winner_matched,
+        "winner_matched": winner_matched,
+        "winning_quote_matched": winning_quote_matched,
+        "stress_verdicts_compared": stress_verdicts_compared,
+        "stress_verdicts_matched": stress_verdicts_matched,
+        "crossovers_compared": crossovers_compared,
+        "crossovers_matched": crossovers_matched,
+        "mismatches_count": mismatches_count,
+        "python_us": python_us,
+        "rust_us": rust_us,
+        "mismatches": mismatches,
+        **authority_flags(),
+    }
+
+
+def summarize_rust_joint_verdict_shadow(
+    parities: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Aggregate per-block sub-100us Rust slim-verdict shadow telemetry with zero floats."""
+    blocks_compared = len(parities)
+    blocks_all_exact = sum(1 for item in parities if item["all_exact_matched"] is True)
+    blocks_mismatched = blocks_compared - blocks_all_exact
+    total_mismatches = sum(int(item["mismatches_count"]) for item in parities)
+    total_stress_verdicts_compared = sum(int(item["stress_verdicts_compared"]) for item in parities)
+    total_crossovers_compared = sum(int(item["crossovers_compared"]) for item in parities)
+    py_latencies = [int(item["python_us"]) for item in parities]
+    rust_latencies = [int(item["rust_us"]) for item in parities]
+    total_python_us = sum(py_latencies)
+    total_rust_us = sum(rust_latencies)
+    speedup_ratio: dict[str, int] | None = None
+    if total_rust_us > 0:
+        ratio = Fraction(total_python_us, total_rust_us)
+        speedup_ratio = {"numerator": ratio.numerator, "denominator": ratio.denominator}
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_all_exact": blocks_all_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_mismatches": total_mismatches,
+        "all_exact_matched": (
+            blocks_compared > 0
+            and blocks_mismatched == 0
+            and total_mismatches == 0
+            and all(item["all_exact_matched"] is True for item in parities)
+        ),
+        "total_stress_verdicts_compared": total_stress_verdicts_compared,
+        "total_crossovers_compared": total_crossovers_compared,
+        "median_rust_us": _floor_median_int(rust_latencies),
+        "median_python_us": _floor_median_int(py_latencies),
+        "total_rust_us": total_rust_us,
+        "total_python_us": total_python_us,
+        "speedup_ratio": speedup_ratio,
+        **authority_flags(),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Ledger-backed, pre-I/O budgeted JSON-RPC lane with raw byte retention
 # ---------------------------------------------------------------------------
@@ -4362,6 +5180,7 @@ def run_joint_arbiter_shadow(
     rust_two_hop_mode: str = "off",
     rust_arbiter_mode: str = "off",
     rust_joint_block_mode: str = "off",
+    rust_joint_verdict_mode: str = "off",
     stress_base_fees_gwei: str = DEFAULT_STRESS_BASE_FEES_GWEI,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
     max_bribe_share_bps: int = DEFAULT_MAX_BRIBE_SHARE_BPS,
@@ -4373,6 +5192,7 @@ def run_joint_arbiter_shadow(
     rust_direct_bridge: ClDepthBridge | None = None,
     rust_arbiter_bridge: RethArbiterBridge | None = None,
     rust_joint_block_bridge: RethJointBlockBridge | None = None,
+    rust_joint_verdict_bridge: RethJointBlockVerdictBridge | None = None,
     http_post: HttpPost | None = None,
     clock: Callable[[], int] = _wall_ms,
     sleep_ms: Callable[[int], None] | None = None,
@@ -4419,6 +5239,11 @@ def run_joint_arbiter_shadow(
         or rust_joint_block_mode not in RUST_JOINT_BLOCK_MODES
     ):
         raise ValueError("rust_joint_block_mode must be 'off' or 'shadow'")
+    if (
+        type(rust_joint_verdict_mode) is not str
+        or rust_joint_verdict_mode not in RUST_JOINT_VERDICT_MODES
+    ):
+        raise ValueError("rust_joint_verdict_mode must be 'off' or 'shadow'")
 
     if isinstance(haircut_bps, str):
         haircut_candidates = parse_haircut_bps_candidates(haircut_bps)
@@ -4450,6 +5275,7 @@ def run_joint_arbiter_shadow(
         rust_two_hop_mode=rust_two_hop_mode,
         rust_arbiter_mode=rust_arbiter_mode,
         rust_joint_block_mode=rust_joint_block_mode,
+        rust_joint_verdict_mode=rust_joint_verdict_mode,
         lifecycle_model_sha256=lifecycle_model_sha256,
         fast_inclusion_lag_blocks=checked_fast_lag,
         slow_inclusion_lag_blocks=checked_slow_lag,
@@ -4499,6 +5325,15 @@ def run_joint_arbiter_shadow(
         if rust_joint_block_mode == "shadow"
         else None
     )
+    active_rust_joint_verdict_bridge: RethJointBlockVerdictBridge | None = (
+        resolve_rust_joint_verdict_bridge(
+            rust_joint_verdict_bridge,
+            rust_bridge,
+            default_factory=_get_default_bridge,
+        )
+        if rust_joint_verdict_mode == "shadow"
+        else None
+    )
     budget_policy = BudgetPolicy(SOURCE_ALIAS, max_requests, min_interval_ms)
 
     reject_symlink_ancestors(out_dir, "--out")
@@ -4533,6 +5368,7 @@ def run_joint_arbiter_shadow(
     rust_shadow_parities: list[dict[str, Any]] = []
     rust_arbiter_parities: list[dict[str, Any]] = []
     rust_joint_block_parities: list[dict[str, Any]] = []
+    rust_joint_verdict_parities: list[dict[str, Any]] = []
     route_win_counts = empty_win_counts()
     calibrated_route_win_counts = empty_win_counts()
     lifecycle_flip_counts = empty_lifecycle_flip_counts()
@@ -4596,6 +5432,8 @@ def run_joint_arbiter_shadow(
         report_config["rust_arbiter_mode"] = "shadow"
     if rust_joint_block_mode == "shadow":
         report_config["rust_joint_block_mode"] = "shadow"
+    if rust_joint_verdict_mode == "shadow":
+        report_config["rust_joint_verdict_mode"] = "shadow"
 
     client: httpx.Client | None = None
     if http_post is None:
@@ -4930,7 +5768,11 @@ def run_joint_arbiter_shadow(
                     )
 
                 rust_joint_block_parity: dict[str, Any] | None = None
-                if active_rust_joint_block_bridge is not None:
+                rust_joint_verdict_shadow: dict[str, Any] | None = None
+                if (
+                    active_rust_joint_block_bridge is not None
+                    or active_rust_joint_verdict_bridge is not None
+                ):
                     if lifecycle_cal_candidates is not None and lifecycle_cal_decision is not None:
                         jb_target_epoch_id = f"{epoch_id}:lifecycle"
                         jb_target_candidates: Sequence[RethBurnRouteCandidate] = (
@@ -4945,36 +5787,65 @@ def run_joint_arbiter_shadow(
                         jb_target_candidates = candidates
                         jb_target_decision = decision
                         jb_lifecycle_adjustments = None
-                    rust_joint_block_parity = evaluate_rust_joint_block_shadow_parity(
-                        active_rust_joint_block_bridge,
-                        block_number=block_number,
-                        block_hash=block_hash,
-                        target_epoch_id=jb_target_epoch_id,
-                        probe_size_reth_wei=probe_size_reth_wei,
-                        exchange_rate_wad=exchange_rate_wad,
-                        base_fee_wei=header["base_fee_wei"],
-                        inventory_reth_wei=inventory_reth_wei,
-                        inventory_refill_cost_bps=inventory_refill_cost_bps,
-                        min_net_profit_wei=min_net_profit_wei,
-                        max_bribe_share_bps=max_bribe_share_bps,
-                        direct_pools=direct_pools,
-                        direct_quotes=direct_quotes,
-                        wsteth_ekubo=wsteth_ekubo,
-                        wsteth_v4=wsteth_v4,
-                        wsteth_ladder=wsteth_ladder,
-                        our_executor_gas=DEFAULT_WSTETH_TWO_HOP_GAS,
-                        competitor_gas=DEFAULT_COMPETITOR_WSTETH_MEDIAN_GAS,
-                        max_ticks_per_pool=DEFAULT_MAX_TICKS_PER_POOL,
-                        target_candidates=jb_target_candidates,
-                        target_decision=jb_target_decision,
-                        block_pair_crossovers=block_pair_crossovers,
-                        stress_base_fees=stress_base_fees,
-                        stress_decisions=stress_decisions,
-                        pool_lifecycle_adjustments=jb_lifecycle_adjustments,
-                        python_joint_block_us=(
-                            python_direct_us + python_quote_us + python_arbiter_us
-                        ),
-                    )
+                    full_block_python_us = python_direct_us + python_quote_us + python_arbiter_us
+                    if active_rust_joint_block_bridge is not None:
+                        rust_joint_block_parity = evaluate_rust_joint_block_shadow_parity(
+                            active_rust_joint_block_bridge,
+                            block_number=block_number,
+                            block_hash=block_hash,
+                            target_epoch_id=jb_target_epoch_id,
+                            probe_size_reth_wei=probe_size_reth_wei,
+                            exchange_rate_wad=exchange_rate_wad,
+                            base_fee_wei=header["base_fee_wei"],
+                            inventory_reth_wei=inventory_reth_wei,
+                            inventory_refill_cost_bps=inventory_refill_cost_bps,
+                            min_net_profit_wei=min_net_profit_wei,
+                            max_bribe_share_bps=max_bribe_share_bps,
+                            direct_pools=direct_pools,
+                            direct_quotes=direct_quotes,
+                            wsteth_ekubo=wsteth_ekubo,
+                            wsteth_v4=wsteth_v4,
+                            wsteth_ladder=wsteth_ladder,
+                            our_executor_gas=DEFAULT_WSTETH_TWO_HOP_GAS,
+                            competitor_gas=DEFAULT_COMPETITOR_WSTETH_MEDIAN_GAS,
+                            max_ticks_per_pool=DEFAULT_MAX_TICKS_PER_POOL,
+                            target_candidates=jb_target_candidates,
+                            target_decision=jb_target_decision,
+                            block_pair_crossovers=block_pair_crossovers,
+                            stress_base_fees=stress_base_fees,
+                            stress_decisions=stress_decisions,
+                            pool_lifecycle_adjustments=jb_lifecycle_adjustments,
+                            python_joint_block_us=full_block_python_us,
+                        )
+                    if active_rust_joint_verdict_bridge is not None:
+                        rust_joint_verdict_shadow = evaluate_rust_joint_verdict_shadow_parity(
+                            active_rust_joint_verdict_bridge,
+                            block_number=block_number,
+                            block_hash=block_hash,
+                            target_epoch_id=jb_target_epoch_id,
+                            probe_size_reth_wei=probe_size_reth_wei,
+                            exchange_rate_wad=exchange_rate_wad,
+                            base_fee_wei=header["base_fee_wei"],
+                            inventory_reth_wei=inventory_reth_wei,
+                            inventory_refill_cost_bps=inventory_refill_cost_bps,
+                            min_net_profit_wei=min_net_profit_wei,
+                            max_bribe_share_bps=max_bribe_share_bps,
+                            direct_pools=direct_pools,
+                            direct_quotes=direct_quotes,
+                            wsteth_ekubo=wsteth_ekubo,
+                            wsteth_v4=wsteth_v4,
+                            wsteth_ladder=wsteth_ladder,
+                            our_executor_gas=DEFAULT_WSTETH_TWO_HOP_GAS,
+                            competitor_gas=DEFAULT_COMPETITOR_WSTETH_MEDIAN_GAS,
+                            max_ticks_per_pool=DEFAULT_MAX_TICKS_PER_POOL,
+                            target_candidates=jb_target_candidates,
+                            target_decision=jb_target_decision,
+                            block_pair_crossovers=block_pair_crossovers,
+                            stress_base_fees=stress_base_fees,
+                            stress_decisions=stress_decisions,
+                            pool_lifecycle_adjustments=jb_lifecycle_adjustments,
+                            python_us=full_block_python_us,
+                        )
                 quoted_at_ms = clock()
             except JointShadowFault:
                 raise
@@ -5125,6 +5996,9 @@ def run_joint_arbiter_shadow(
             if rust_joint_block_parity is not None:
                 block_entry["rust_joint_block_parity"] = rust_joint_block_parity
                 rust_joint_block_parities.append(rust_joint_block_parity)
+            if rust_joint_verdict_shadow is not None:
+                block_entry["rust_joint_verdict_shadow"] = rust_joint_verdict_shadow
+                rust_joint_verdict_parities.append(rust_joint_verdict_shadow)
             if lifecycle_cal_decision is not None and lifecycle_flip_kind is not None:
                 block_entry["lifecycle_calibrated_decision"] = lifecycle_cal_decision.to_dict()
                 block_entry["lifecycle_calibrated_decision_sha256"] = (
@@ -5201,6 +6075,10 @@ def run_joint_arbiter_shadow(
     if rust_joint_block_mode == "shadow":
         summary_fields["rust_joint_block_shadow"] = summarize_rust_joint_block_shadow(
             rust_joint_block_parities
+        )
+    if rust_joint_verdict_mode == "shadow":
+        summary_fields["rust_joint_verdict_shadow"] = summarize_rust_joint_verdict_shadow(
+            rust_joint_verdict_parities
         )
     if lifecycle_model is not None and lifecycle_model_sha256 is not None:
         summary_fields["lifecycle_calibration"] = summarize_lifecycle_calibration(
@@ -5373,6 +6251,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--rust-joint-verdict-mode",
+        choices=("off", "shadow"),
+        default="off",
+        help=(
+            "Opt-in sub-100us single-FFI Rust FastpathBridge.evaluate_reth_joint_block_verdict "
+            "slim-verdict shadow mode (default: off)"
+        ),
+    )
+    parser.add_argument(
         "--stress-base-fees-gwei",
         default=DEFAULT_STRESS_BASE_FEES_GWEI,
         help=(
@@ -5430,6 +6317,7 @@ def main(
     rust_direct_bridge: ClDepthBridge | None = None,
     rust_arbiter_bridge: RethArbiterBridge | None = None,
     rust_joint_block_bridge: RethJointBlockBridge | None = None,
+    rust_joint_verdict_bridge: RethJointBlockVerdictBridge | None = None,
 ) -> int:
     args = build_arg_parser().parse_args(argv)
     try:
@@ -5449,6 +6337,7 @@ def main(
             rust_two_hop_mode=args.rust_two_hop_mode,
             rust_arbiter_mode=args.rust_arbiter_mode,
             rust_joint_block_mode=args.rust_joint_block_mode,
+            rust_joint_verdict_mode=args.rust_joint_verdict_mode,
             stress_base_fees_gwei=args.stress_base_fees_gwei,
             lifecycle_model_json=args.lifecycle_model_json,
             fast_inclusion_lag_blocks=args.fast_inclusion_lag_blocks,
@@ -5458,6 +6347,7 @@ def main(
             rust_direct_bridge=rust_direct_bridge,
             rust_arbiter_bridge=rust_arbiter_bridge,
             rust_joint_block_bridge=rust_joint_block_bridge,
+            rust_joint_verdict_bridge=rust_joint_verdict_bridge,
             http_post=http_post,
             clock=clock,
             sleep_ms=sleep_ms,
@@ -5510,6 +6400,10 @@ def main(
         rjb = report["summary"]["rust_joint_block_shadow"]
         stdout_record["rust_joint_block_blocks_all_exact"] = rjb["blocks_all_exact"]
         stdout_record["rust_joint_block_total_mismatches"] = rjb["total_mismatches"]
+    if args.rust_joint_verdict_mode == "shadow":
+        rjv = report["summary"]["rust_joint_verdict_shadow"]
+        stdout_record["rust_joint_verdict_blocks_all_exact"] = rjv["blocks_all_exact"]
+        stdout_record["rust_joint_verdict_total_mismatches"] = rjv["total_mismatches"]
     if args.lifecycle_model_json is not None:
         lc = report["summary"]["lifecycle_calibration"]
         stdout_record["lifecycle_model_sha256"] = lc["model_sha256"]
