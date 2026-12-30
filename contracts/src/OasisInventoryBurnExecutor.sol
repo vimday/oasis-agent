@@ -66,19 +66,32 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
     uint256 private constant _DEFAULT_MAX_BRIBE_WEI = 0.05 ether;
     uint256 private constant _DEFAULT_MIN_DUST_SENTINEL_WEI = 1;
 
+    /// @notice Canonical Ethereum Mainnet Rocket Pool v3 minipool proxy runtime bytecode hash.
+    bytes32 public constant ROCKET_MINIPOOL_V3_CODEHASH =
+        0x26d864293ab640d5742c797a7a66b01cfea8120ebc91dcb773099e5c7dfbb543;
+    /// @notice Canonical Ethereum Mainnet Rocket Pool legacy minipool proxy runtime bytecode hash.
+    bytes32 public constant ROCKET_MINIPOOL_LEGACY_CODEHASH =
+        0x1d30a769f76826622a936e725cb5d8eb20fa652d4253065a04e652b80656bea1;
+
+    // `keccak256("")` returned by `EXTCODEHASH` for existing accounts with empty runtime code.
+    bytes32 private constant _EMPTY_CODEHASH =
+        0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470;
+
     // Bit layout of single-slot `_hotConfig` (256 bits total — one cold SLOAD for all guards):
-    //   [0..159]   fastOperator             (address, 160 bits)
-    //   [160]      paused                   (bool, 1 bit)
-    //   [161]      enforceMinipoolAllowlist (bool, 1 bit)
-    //   [162..225] maxBribeWei              (uint64, 64 bits; <= ~18.44 ETH per tx)
-    //   [226..255] minDustSentinelWei       (uint30, 30 bits; <= ~1.07 Gwei sentinel)
+    //   [0..159]   fastOperator                   (address, 160 bits)
+    //   [160]      paused                         (bool, 1 bit)
+    //   [161]      enforceMinipoolAllowlist       (bool, 1 bit)
+    //   [162..225] maxBribeWei                    (uint64, 64 bits; <= ~18.44 ETH per tx)
+    //   [226]      allowCanonicalMinipoolCodehash (bool, 1 bit)
+    //   [227..255] minDustSentinelWei             (uint29, 29 bits; <= ~0.537 Gwei sentinel)
     uint256 private constant _OPERATOR_MASK = type(uint160).max;
     uint256 private constant _PAUSED_BIT = uint256(1) << 160;
     uint256 private constant _ALLOWLIST_BIT = uint256(1) << 161;
     uint256 private constant _MAX_BRIBE_SHIFT = 162;
     uint256 private constant _MAX_BRIBE_MASK = type(uint64).max;
-    uint256 private constant _SENTINEL_SHIFT = 226;
-    uint256 private constant _MAX_SENTINEL_WEI = (uint256(1) << 30) - 1;
+    uint256 private constant _CANONICAL_CODEHASH_BIT = uint256(1) << 226;
+    uint256 private constant _SENTINEL_SHIFT = 227;
+    uint256 private constant _MAX_SENTINEL_WEI = (uint256(1) << 29) - 1;
 
     // Bit layout of fixed-width packed burn words:
     //   word0: [0..95]   rethBurnAmount (uint96)
@@ -167,6 +180,7 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
     event ApprovedMinipoolSet(address indexed minipool, bool allowed, address indexed actor);
     event ApprovedAdapterSet(address indexed adapter, bool allowed, address indexed actor);
     event MinipoolAllowlistEnforcedSet(bool enforced, address indexed actor);
+    event CanonicalMinipoolCodehashAllowedSet(bool allowed, address indexed actor);
     event MaxBribeSet(uint256 oldMaxBribeWei, uint256 newMaxBribeWei, address indexed actor);
     event MinDustSentinelSet(uint256 oldSentinelWei, uint256 newSentinelWei, address indexed actor);
     event PausedSet(bool paused, address indexed actor);
@@ -238,6 +252,45 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
     /// @notice Accept ETH returned from `RETH_TOKEN.burn` or direct inventory funding.
     receive() external payable { }
 
+    /// @notice Non-payable ultra-compact raw-bytes rETH inventory burn fast path (`33B`/`53B`/`73B`).
+    /// @dev Wire layout (big-endian unsigned integers, zero ABI padding):
+    ///      - `[0]`      mode (`0x00` => 33B 0d, `0x01` => 53B 1d, `0x02` => 73B 2d)
+    ///      - `[1..10]`  `rethBurnAmount` (`uint80`, > 0)
+    ///      - `[11..20]` `minEthOut` (`uint80`, >= `bribeWei`)
+    ///      - `[21..28]` `bribeWei` (`uint64`, <= `maxBribeWei`)
+    ///      - `[29..32]` `deadline` (`uint32`, >= `block.timestamp`)
+    ///      - `[33..52]` `minipool0` (20B raw address, when `mode >= 1`)
+    ///      - `[53..72]` `minipool1` (20B raw address, when `mode == 2`, distinct from `minipool0`)
+    ///      Enforces every `_hotConfig` governance invariant (operator/owner auth, pause, deadline,
+    ///      bribe cap, canonical-codehash or allowlisted non-EOA minipools, dust sentinel when > 0,
+    ///      EIP-1153 reentrancy lock, `minEthOut >= bribeWei` principal protection, and coinbase
+    ///      bribe delivery) while returning empty bytes (zero return memory allocation).
+    fallback() external nonReentrant {
+        (uint256 cfg, uint256 mode, uint256 rethBurnAmount, uint256 minEthOut, uint256 bribeWei) =
+            _decodeAndValidateFallbackHeader();
+
+        address mp0 = address(0);
+        address mp1 = address(0);
+        if (mode != 0) {
+            (mp0, mp1) = _decodeAndValidateFallbackMinipools(mode, cfg);
+        }
+
+        address rethToken = address(RETH_TOKEN);
+        uint256 sentinel = cfg >> _SENTINEL_SHIFT;
+        if (sentinel != 0) {
+            _checkPackedSentinel(rethToken, rethBurnAmount, sentinel);
+        }
+
+        if (mode != 0) {
+            _distributeMinipoolPacked(mp0);
+            if (mode == 2) {
+                _distributeMinipoolPacked(mp1);
+            }
+        }
+
+        _fallbackBurnAndPayBribe(rethToken, rethBurnAmount, minEthOut, bribeWei);
+    }
+
     /// @notice Whether execution, rebalancing, and profit sweeps are currently paused.
     function paused() external view returns (bool) {
         return (_hotConfig & _PAUSED_BIT) != 0;
@@ -246,6 +299,11 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
     /// @notice Whether pre-burn minipool distribution requires explicit allowlisting.
     function enforceMinipoolAllowlist() external view returns (bool) {
         return (_hotConfig & _ALLOWLIST_BIT) != 0;
+    }
+
+    /// @notice Whether canonical Rocket Pool minipool codehashes bypass the allowlist SLOAD.
+    function allowCanonicalMinipoolCodehash() external view returns (bool) {
+        return (_hotConfig & _CANONICAL_CODEHASH_BIT) != 0;
     }
 
     /// @notice Maximum per-transaction builder bribe ceiling in wei.
@@ -319,6 +377,15 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         if (currentlyEnforced == enforced) revert NoStateChange();
         _hotConfig = enforced ? (cfg | _ALLOWLIST_BIT) : (cfg & ~_ALLOWLIST_BIT);
         emit MinipoolAllowlistEnforcedSet(enforced, msg.sender);
+    }
+
+    /// @notice Toggle whether canonical Rocket Pool minipool codehashes bypass the allowlist SLOAD.
+    function setAllowCanonicalMinipoolCodehash(bool allowed) external onlyOwner {
+        uint256 cfg = _hotConfig;
+        bool currentlyAllowed = (cfg & _CANONICAL_CODEHASH_BIT) != 0;
+        if (currentlyAllowed == allowed) revert NoStateChange();
+        _hotConfig = allowed ? (cfg | _CANONICAL_CODEHASH_BIT) : (cfg & ~_CANONICAL_CODEHASH_BIT);
+        emit CanonicalMinipoolCodehashAllowedSet(allowed, msg.sender);
     }
 
     /// @notice Update the per-transaction builder bribe ceiling in wei.
@@ -419,7 +486,7 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
             revert InsufficientRethForSentinel(rethBal, rethBurnAmount, sentinel);
         }
 
-        _validateAndDistributeMinipools(params.minipools, (cfg & _ALLOWLIST_BIT) != 0);
+        _validateAndDistributeMinipools(params.minipools, cfg);
 
         ethReceived = _burnAndPayBribe(
             rethBurnAmount, params.minEthOut, bribeWei, params.minNetEthAfterBribe
@@ -458,10 +525,7 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
     {
         (uint256 cfg, uint256 rethBurnAmount, uint256 bribeWei) = _validatePackedCore(word0, word1);
 
-        if (minipool == address(0)) revert ZeroAddress();
-        if ((cfg & _ALLOWLIST_BIT) != 0 && !approvedMinipools[minipool]) {
-            revert UnapprovedMinipool(minipool);
-        }
+        _validateMinipool(minipool, cfg);
 
         address rethToken = address(RETH_TOKEN);
         uint256 sentinel = cfg >> _SENTINEL_SHIFT;
@@ -476,9 +540,9 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
 
     /// @notice Ultra-low-gas fixed-width (132B calldata) 2-minipool rETH inventory burn hot path.
     /// @dev Enforces all `executeInventoryBurnPacked1` invariants plus non-zero & distinct
-    ///      `minipool0 != minipool1` (`InvalidPackedParams()`) and `approvedMinipools[...]` on
-    ///      both minipools when allowlist enforcement is active, then distributes `minipool0` and
-    ///      `minipool1` before burning rETH and paying the capped builder bribe.
+    ///      `minipool0 != minipool1` (`InvalidPackedParams()`) and canonical codehash or allowlist
+    ///      validation on both minipools, then distributes `minipool0` and `minipool1` before
+    ///      burning rETH and paying the capped builder bribe.
     function executeInventoryBurnPacked2(
         uint256 word0,
         uint256 word1,
@@ -489,10 +553,8 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
 
         if (minipool0 == address(0) || minipool1 == address(0)) revert ZeroAddress();
         if (minipool0 == minipool1) revert InvalidPackedParams();
-        if ((cfg & _ALLOWLIST_BIT) != 0) {
-            if (!approvedMinipools[minipool0]) revert UnapprovedMinipool(minipool0);
-            if (!approvedMinipools[minipool1]) revert UnapprovedMinipool(minipool1);
-        }
+        _validateMinipoolNonZero(minipool0, cfg);
+        _validateMinipoolNonZero(minipool1, cfg);
 
         address rethToken = address(RETH_TOKEN);
         uint256 sentinel = cfg >> _SENTINEL_SHIFT;
@@ -604,7 +666,6 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
     {
         uint256 cfg = _hotConfig;
         if ((cfg & _PAUSED_BIT) != 0) revert ExecutorPaused();
-        bool checkAllowlist = (cfg & _ALLOWLIST_BIT) != 0;
         uint256 bribeCap = (cfg >> _MAX_BRIBE_SHIFT) & _MAX_BRIBE_MASK;
         sentinel = cfg >> _SENTINEL_SHIFT;
         if (params.nonce <= lastNonce) revert StaleNonce(params.nonce, lastNonce);
@@ -621,18 +682,47 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         if (params.bribeWei > bribeCap) {
             revert BribeExceedsCap(params.bribeWei, bribeCap);
         }
-        _validateMinipools(params.minipools, checkAllowlist);
+        _validateMinipools(params.minipools, cfg);
     }
 
-    function _validateMinipools(address[] calldata minipools, bool checkAllowlist) private view {
+    function _validateMinipool(address minipool, uint256 cfg) private view {
+        // Called directly or from bounded `<= 8` minipool validation loops; any failure rolls back.
+        // forge-lint: disable-next-line(require-revert-in-loop)
+        if (minipool == address(0)) revert ZeroAddress();
+        _validateMinipoolNonZero(minipool, cfg);
+    }
+
+    function _validateMinipoolNonZero(address minipool, uint256 cfg) private view {
+        bytes32 ch;
+        // Memory-safe `EXTCODEHASH` warms `minipool` once, proves non-empty bytecode, and lets
+        // canonical Rocket Pool minipool proxies bypass the cold `approvedMinipools` SLOAD.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            ch := extcodehash(minipool)
+        }
+        if (
+            (cfg & _CANONICAL_CODEHASH_BIT) != 0
+                && (ch == ROCKET_MINIPOOL_V3_CODEHASH || ch == ROCKET_MINIPOOL_LEGACY_CODEHASH)
+        ) {
+            return;
+        }
+        if (
+            ch == bytes32(0) || ch == _EMPTY_CODEHASH
+                || ((cfg & _ALLOWLIST_BIT) != 0 && !approvedMinipools[minipool])
+        ) {
+            // Called directly or from bounded `<= 8` minipool validation loops; atomic rollback.
+            // forge-lint: disable-next-line(require-revert-in-loop)
+            revert UnapprovedMinipool(minipool);
+        }
+    }
+
+    function _validateMinipools(address[] calldata minipools, uint256 cfg) private view {
         uint256 count = minipools.length;
         if (count > _MAX_MINIPOOLS) revert TooManyMinipools(count);
         // Bounded loop (`<= 8` minipools); atomic pre-validation precedes any external call.
         // forge-lint: disable-start(require-revert-in-loop)
         for (uint256 i = 0; i < count;) {
-            address mp = minipools[i];
-            if (mp == address(0)) revert ZeroAddress();
-            if (checkAllowlist && !approvedMinipools[mp]) revert UnapprovedMinipool(mp);
+            _validateMinipool(minipools[i], cfg);
             unchecked {
                 ++i;
             }
@@ -654,17 +744,14 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         // forge-lint: disable-end(calls-loop)
     }
 
-    function _validateAndDistributeMinipools(address[] calldata minipools, bool checkAllowlist)
-        private
-    {
+    function _validateAndDistributeMinipools(address[] calldata minipools, uint256 cfg) private {
         uint256 count = minipools.length;
         if (count > _MAX_MINIPOOLS) revert TooManyMinipools(count);
         // Bounded single-pass loop (`<= 8` minipools); any revert rolls back the entire tx.
         // forge-lint: disable-start(calls-loop,require-revert-in-loop)
         for (uint256 i = 0; i < count;) {
             address mp = minipools[i];
-            if (mp == address(0)) revert ZeroAddress();
-            if (checkAllowlist && !approvedMinipools[mp]) revert UnapprovedMinipool(mp);
+            _validateMinipool(mp, cfg);
             IRocketMinipool(mp).distributeBalance(true);
             unchecked {
                 ++i;
@@ -811,16 +898,140 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
     }
 
     function _distributeMinipoolPacked(address minipool) private {
-        // Memory-safe scratch-space (`0x00..0x3f`) `distributeBalance(true)` on validated minipool.
+        // Memory-safe scratch-space (`0x00..0x3f`) `distributeBalance(true)` on a minipool whose
+        // non-empty bytecode was already verified via `extcodehash` in `_validateMinipool`.
         // slither-disable-next-line assembly
         assembly ("memory-safe") {
-            if iszero(extcodesize(minipool)) { revert(0x00, 0x00) }
             mstore(0x00, _SEL_DISTRIBUTE_BALANCE)
             mstore(0x20, 0x01)
             if iszero(call(gas(), minipool, 0x00, 0x1c, 0x24, 0x00, 0x00)) {
                 let rdsize := returndatasize()
                 returndatacopy(0x00, 0x00, rdsize)
                 revert(0x00, rdsize)
+            }
+        }
+    }
+
+    function _decodeAndValidateFallbackHeader()
+        private
+        view
+        returns (
+            uint256 cfg,
+            uint256 mode,
+            uint256 rethBurnAmount,
+            uint256 minEthOut,
+            uint256 bribeWei
+        )
+    {
+        uint256 cdSize;
+        // Memory-safe raw header inspection: enforces exact `33B`/`53B`/`73B` payload lengths.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            cdSize := calldatasize()
+            mode := byte(0, calldataload(0))
+        }
+        unchecked {
+            if (mode > 2 || cdSize != 33 + mode * 20) revert InvalidPackedParams();
+        }
+
+        cfg = _hotConfig;
+        if ((cfg & _OPERATOR_MASK) != uint256(uint160(msg.sender))) {
+            _checkOwnerOrOperator();
+        }
+        if ((cfg & _PAUSED_BIT) != 0) revert ExecutorPaused();
+
+        uint256 deadline;
+        // Memory-safe big-endian extraction of `[1..32]` without ABI decoding overhead.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            let w := calldataload(1)
+            rethBurnAmount := shr(176, w)
+            minEthOut := shr(176, calldataload(11))
+            bribeWei := shr(192, calldataload(21))
+            deadline := and(w, 0xffffffff)
+        }
+
+        // Short-lived bundle expiry deadline against bounded block timestamps.
+        // forge-lint: disable-start(block-timestamp)
+        // slither-disable-start timestamp
+        if (block.timestamp > deadline) {
+            // Bounded to `uint32` via `and(w, 0xffffffff)`.
+            // forge-lint: disable-next-line(unsafe-typecast)
+            revert DeadlinePassed(uint64(deadline));
+        }
+        // slither-disable-end timestamp
+        // forge-lint: disable-end(block-timestamp)
+
+        if (rethBurnAmount == 0) revert ZeroAmount();
+
+        uint256 bribeCap = (cfg >> _MAX_BRIBE_SHIFT) & _MAX_BRIBE_MASK;
+        if (bribeWei > bribeCap) revert BribeExceedsCap(bribeWei, bribeCap);
+        if (minEthOut < bribeWei) revert InvalidPackedParams();
+    }
+
+    function _decodeAndValidateFallbackMinipools(uint256 mode, uint256 cfg)
+        private
+        view
+        returns (address mp0, address mp1)
+    {
+        // Memory-safe raw 20B address extraction at byte offset `33`.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            mp0 := shr(96, calldataload(33))
+        }
+        if (mode == 1) {
+            _validateMinipool(mp0, cfg);
+            return (mp0, address(0));
+        }
+        // Memory-safe raw 20B address extraction at byte offset `53`.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            mp1 := shr(96, calldataload(53))
+        }
+        if (mp0 == address(0) || mp1 == address(0)) revert ZeroAddress();
+        if (mp0 == mp1) revert InvalidPackedParams();
+        _validateMinipoolNonZero(mp0, cfg);
+        _validateMinipoolNonZero(mp1, cfg);
+    }
+
+    function _fallbackBurnAndPayBribe(
+        address rethToken,
+        uint256 burnAmount,
+        uint256 minEthOut,
+        uint256 bribeWei
+    ) private {
+        uint256 ethReceived;
+        // `nonReentrant` guards the full burn and bribe settlement; scratch-space (`0x00..0x3f`)
+        // `burn(uint256)` call against immutable `RETH_TOKEN` avoids memory expansion and extra
+        // returndata decoding while bubbling any revert reason verbatim.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            let ethBefore := selfbalance()
+            mstore(0x00, _SEL_BURN)
+            mstore(0x20, burnAmount)
+            if iszero(call(gas(), rethToken, 0x00, 0x1c, 0x24, 0x00, 0x00)) {
+                let rdsize := returndatasize()
+                returndatacopy(0x00, 0x00, rdsize)
+                revert(0x00, rdsize)
+            }
+            let ethAfter := selfbalance()
+            ethReceived := mul(gt(ethAfter, ethBefore), sub(ethAfter, ethBefore))
+        }
+
+        // Upfront `minEthOut >= bribeWei` guarantees `ethReceived >= bribeWei` and
+        // `ethReceived - bribeWei >= minEthOut - bribeWei` whenever `ethReceived >= minEthOut`.
+        if (ethReceived < minEthOut) {
+            revert InsufficientEthOut(ethReceived, minEthOut);
+        }
+        if (bribeWei != 0) {
+            // Destination is strictly `block.coinbase` (capped builder bribe); `nonReentrant`
+            // blocks reentrancy; zero-length return avoids returnbomb memory expansion.
+            // slither-disable-next-line assembly
+            assembly ("memory-safe") {
+                if iszero(call(gas(), coinbase(), bribeWei, 0x00, 0x00, 0x00, 0x00)) {
+                    mstore(0x00, _SEL_BRIBE_TRANSFER_FAILED)
+                    revert(0x1c, 0x04)
+                }
             }
         }
     }
