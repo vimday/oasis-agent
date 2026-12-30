@@ -43,6 +43,12 @@ from scripts.probe_reth_eip4895_withdrawals import (
 from scripts.probe_reth_eip4895_withdrawals import (
     verify_eip4895_withdrawal_probe_report,
 )
+from scripts.probe_reth_inflow_taxonomy import (
+    PROBE_SCHEMA as INFLOW_TAXONOMY_SCHEMA,
+)
+from scripts.probe_reth_inflow_taxonomy import (
+    verify_inflow_taxonomy_probe_report,
+)
 from scripts.run_opportunity_radar import main as radar_main
 from scripts.run_opportunity_radar import run_radar
 from scripts.scan_reth_active_minipools import (
@@ -6766,6 +6772,369 @@ def test_opportunity_radar_refuses_tampered_wave46_eip4895_probe(
             "--bench-iters",
             "5",
             "--reth-eip4895-probe-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave47_inflow_taxonomy_body() -> dict[str, Any]:
+    """Build an unsealed Wave 47 oasis.reth-inflow-taxonomy-probe.v1 report body."""
+    eth = 10**18
+    mm_addr = "0xe54b8c6437f78979d4b587966f0c11b08e333c9e"
+    dp_addr = "0xdd3f50f8a6cafbe9b31a427582963f465e745af8"
+    sp_addr = "0xd4e96ef8eee8678dbff4d535e033ed1a4f7605b7"
+    mp_mgr = "0x7777777777777777777777777777777777777777"
+    from_blk = 26_742_001
+    to_blk = 26_744_000
+    to_hash = "0x" + sha256_hex(b"w47-blk-26744000")
+    evidence = [
+        {
+            "id": i,
+            "stage": "probe",
+            "method": "eth_call" if i in {4, 9} else "eth_getLogs",
+            "status_code": 200,
+            "request_sha256": sha256_hex(f"w47-tax-req-{i}".encode()),
+            "response_sha256": sha256_hex(f"w47-tax-resp-{i}".encode()),
+        }
+        for i in range(1, 10)
+    ]
+    tot_eth = 11 * eth
+    mega_eth = 12 * eth // 10
+    nd_eth = 3 * eth // 10
+    sw_eth = 2 * eth // 10
+    ex_eth = 8 * eth
+    dp_eth = 13 * eth // 10
+    noarg_eth = mega_eth + nd_eth
+
+    def _bps(n: int, d: int) -> int:
+        return 0 if d == 0 else (n * 10_000) // d
+
+    return {
+        "schema": INFLOW_TAXONOMY_SCHEMA,
+        "provenance": {
+            "chain_id": 1,
+            "rpc_url_redacted": "https://ethereum-rpc.publicnode.com",
+            "rocket_storage_address": ROCKET_STORAGE_ADDRESS,
+            "minipool_manager_address": mm_addr,
+            "deposit_pool_address": dp_addr,
+            "smoothing_pool_address": sp_addr,
+            "megapool_manager_address": mp_mgr,
+            "reth_address": RETH_TOKEN_ADDRESS,
+            "multicall3_address": MULTICALL3_ADDRESS,
+            "from_block": from_blk,
+            "to_block": to_blk,
+            "to_block_hash": to_hash,
+            "to_block_timestamp": 1_795_200_000,
+            "block_span": 2_000,
+            "requests_used": 9,
+            "rpc_cost_usd_micros": 0,
+            "evidence_count": 9,
+            "evidence_digest_sha256": sha256_hex(canonical_json(evidence)),
+        },
+        "summary": {
+            "total_ether_deposited_events": 10,
+            "total_unique_senders": 6,
+            "total_deposited_eth_wei": str(tot_eth),
+            "total_tokens_burned_events": 8,
+            "total_burned_eth_wei": str(95 * eth // 10),
+            "same_tx_burn_bundled_events": 6,
+            "same_tx_burn_bundled_share_bps": _bps(6, 10),
+            "same_block_burn_events": 7,
+            "same_block_burn_share_bps": _bps(7, 10),
+            "distribute_noarg_events": 7,
+            "distribute_noarg_event_share_bps": _bps(7, 10),
+            "distribute_noarg_eth_wei": str(noarg_eth),
+            "distribute_noarg_eth_share_bps": _bps(noarg_eth, tot_eth),
+            "dominant_event_source": "megapool",
+            "dominant_eth_source": "minipool_full_exit",
+        },
+        "by_source_class": {
+            "megapool": {
+                "events_count": 6,
+                "unique_senders": 2,
+                "event_share_bps": _bps(6, 10),
+                "total_eth_wei": str(mega_eth),
+                "eth_share_bps": _bps(mega_eth, tot_eth),
+                "same_tx_burn_bundled_count": 4,
+                "same_tx_burn_share_bps": _bps(4, 6),
+                "same_block_burn_count": 4,
+                "max_event_eth_wei": str(25 * eth // 100),
+            },
+            "node_distributor": {
+                "events_count": 1,
+                "unique_senders": 1,
+                "event_share_bps": _bps(1, 10),
+                "total_eth_wei": str(nd_eth),
+                "eth_share_bps": _bps(nd_eth, tot_eth),
+                "same_tx_burn_bundled_count": 1,
+                "same_tx_burn_share_bps": _bps(1, 1),
+                "same_block_burn_count": 1,
+                "max_event_eth_wei": str(nd_eth),
+            },
+            "minipool_rewards_sweep": {
+                "events_count": 1,
+                "unique_senders": 1,
+                "event_share_bps": _bps(1, 10),
+                "total_eth_wei": str(sw_eth),
+                "eth_share_bps": _bps(sw_eth, tot_eth),
+                "same_tx_burn_bundled_count": 0,
+                "same_tx_burn_share_bps": 0,
+                "same_block_burn_count": 0,
+                "max_event_eth_wei": str(sw_eth),
+            },
+            "minipool_full_exit": {
+                "events_count": 1,
+                "unique_senders": 1,
+                "event_share_bps": _bps(1, 10),
+                "total_eth_wei": str(ex_eth),
+                "eth_share_bps": _bps(ex_eth, tot_eth),
+                "same_tx_burn_bundled_count": 1,
+                "same_tx_burn_share_bps": _bps(1, 1),
+                "same_block_burn_count": 1,
+                "max_event_eth_wei": str(ex_eth),
+            },
+            "deposit_pool": {
+                "events_count": 1,
+                "unique_senders": 1,
+                "event_share_bps": _bps(1, 10),
+                "total_eth_wei": str(dp_eth),
+                "eth_share_bps": _bps(dp_eth, tot_eth),
+                "same_tx_burn_bundled_count": 0,
+                "same_tx_burn_share_bps": 0,
+                "same_block_burn_count": 1,
+                "max_event_eth_wei": str(dp_eth),
+            },
+            "smoothing_pool": {
+                "events_count": 0,
+                "unique_senders": 0,
+                "event_share_bps": 0,
+                "total_eth_wei": "0",
+                "eth_share_bps": 0,
+                "same_tx_burn_bundled_count": 0,
+                "same_tx_burn_share_bps": 0,
+                "same_block_burn_count": 0,
+                "max_event_eth_wei": "0",
+            },
+            "other": {
+                "events_count": 0,
+                "unique_senders": 0,
+                "event_share_bps": 0,
+                "total_eth_wei": "0",
+                "eth_share_bps": 0,
+                "same_tx_burn_bundled_count": 0,
+                "same_tx_burn_share_bps": 0,
+                "same_block_burn_count": 0,
+                "max_event_eth_wei": "0",
+            },
+        },
+        "top_senders": [
+            {
+                "address": "0x" + "44" * 20,
+                "source_class": "minipool_full_exit",
+                "events_count": 1,
+                "total_eth_wei": str(ex_eth),
+                "same_tx_burn_bundled_count": 1,
+                "max_event_eth_wei": str(ex_eth),
+            },
+            {
+                "address": dp_addr,
+                "source_class": "deposit_pool",
+                "events_count": 1,
+                "total_eth_wei": str(dp_eth),
+                "same_tx_burn_bundled_count": 0,
+                "max_event_eth_wei": str(dp_eth),
+            },
+            {
+                "address": "0x" + "11" * 20,
+                "source_class": "megapool",
+                "events_count": 4,
+                "total_eth_wei": str(8 * eth // 10),
+                "same_tx_burn_bundled_count": 3,
+                "max_event_eth_wei": str(25 * eth // 100),
+            },
+            {
+                "address": "0x" + "12" * 20,
+                "source_class": "megapool",
+                "events_count": 2,
+                "total_eth_wei": str(4 * eth // 10),
+                "same_tx_burn_bundled_count": 1,
+                "max_event_eth_wei": str(2 * eth // 10),
+            },
+            {
+                "address": "0x" + "22" * 20,
+                "source_class": "node_distributor",
+                "events_count": 1,
+                "total_eth_wei": str(nd_eth),
+                "same_tx_burn_bundled_count": 1,
+                "max_event_eth_wei": str(nd_eth),
+            },
+            {
+                "address": "0x" + "33" * 20,
+                "source_class": "minipool_rewards_sweep",
+                "events_count": 1,
+                "total_eth_wei": str(sw_eth),
+                "same_tx_burn_bundled_count": 0,
+                "max_event_eth_wei": str(sw_eth),
+            },
+        ],
+        "evidence": evidence,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def test_opportunity_radar_ingests_wave47_inflow_taxonomy_and_preserves_legacy_omission(
+    tmp_path: Path,
+) -> None:
+    """Wave 47 14th optional sealed inflow taxonomy artifact embeds cleanly & stays optional."""
+    body = _sample_wave47_inflow_taxonomy_body()
+    raw_bytes = _seal_report(body)
+    sealed = json.loads(raw_bytes)
+    assert verify_inflow_taxonomy_probe_report(sealed)
+
+    artifact_path = tmp_path / "inflow_taxonomy.json"
+    artifact_path.write_bytes(raw_bytes)
+
+    now_ms = 1_795_200_000_000
+    out_with = tmp_path / "radar_with_inflow_taxonomy"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_with),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+            "--reth-inflow-taxonomy-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 0
+
+    report = json.loads((out_with / "radar_report.json").read_bytes())
+    manifest = json.loads((out_with / "evidence_manifest.json").read_bytes())
+    assert manifest["reth_inflow_taxonomy_sha256"] == sealed["report_sha256"]
+    it = report["reth_inflow_taxonomy"]
+    assert it["available"] is True
+    assert it["schema"] == INFLOW_TAXONOMY_SCHEMA
+    assert it["report_sha256"] == sealed["report_sha256"]
+    assert it["summary"]["total_ether_deposited_events"] == 10
+    assert it["summary"]["distribute_noarg_events"] == 7
+    assert it["summary"]["dominant_event_source"] == "megapool"
+    assert it["summary"]["dominant_eth_source"] == "minipool_full_exit"
+    assert it["execution_eligible"] is False
+    assert it["release_permitted"] is False
+    assert it["promotion_evaluated"] is False
+    assert it["counts_toward_direct_5bps_gate"] is False
+
+    # Omission backward compatibility: no reth_inflow_taxonomy key in report or manifest.
+    out_without = tmp_path / "radar_without_inflow_taxonomy"
+    code_omitted = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_without),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+        ]
+    )
+    assert code_omitted == 0
+    rep_omitted = json.loads((out_without / "radar_report.json").read_bytes())
+    man_omitted = json.loads((out_without / "evidence_manifest.json").read_bytes())
+    assert "reth_inflow_taxonomy" not in rep_omitted
+    assert "reth_inflow_taxonomy_sha256" not in man_omitted
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_direct_gate",
+        "float_requests",
+        "zero_megapool_mgr",
+        "equal_dp_sp",
+        "nonzero_rpc_cost",
+        "bad_noarg_events",
+        "bad_noarg_eth_share",
+        "bad_dominant_event",
+        "bad_dominant_eth",
+        "bad_class_event_share",
+        "bad_top_sender_order",
+        "bad_evidence_digest",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave47_inflow_taxonomy(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = copy.deepcopy(_sample_wave47_inflow_taxonomy_body())
+    artifact_path = tmp_path / f"bad_w47_it_{tamper_case}.json"
+
+    if tamper_case == "float_requests":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(raw.replace(b'"requests_used":9', b'"requests_used":9.5'))
+    elif tamper_case == "bad_sha256":
+        sealed = json.loads(_seal_report(body))
+        sealed["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(sealed))
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-inflow-taxonomy-probe.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "zero_megapool_mgr":
+            body["provenance"]["megapool_manager_address"] = ZERO_ADDRESS
+        elif tamper_case == "equal_dp_sp":
+            body["provenance"]["smoothing_pool_address"] = body["provenance"][
+                "deposit_pool_address"
+            ]
+        elif tamper_case == "nonzero_rpc_cost":
+            body["provenance"]["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "bad_noarg_events":
+            body["summary"]["distribute_noarg_events"] = 5
+        elif tamper_case == "bad_noarg_eth_share":
+            body["summary"]["distribute_noarg_eth_share_bps"] = 9_999
+        elif tamper_case == "bad_dominant_event":
+            body["summary"]["dominant_event_source"] = "other"
+        elif tamper_case == "bad_dominant_eth":
+            body["summary"]["dominant_eth_source"] = "megapool"
+        elif tamper_case == "bad_class_event_share":
+            body["by_source_class"]["megapool"]["event_share_bps"] = 9_999
+        elif tamper_case == "bad_top_sender_order":
+            body["top_senders"][0], body["top_senders"][1] = (
+                body["top_senders"][1],
+                body["top_senders"][0],
+            )
+        elif tamper_case == "bad_evidence_digest":
+            body["provenance"]["evidence_digest_sha256"] = "f" * 64
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w47_it_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795200000000",
+            "--bench-iters",
+            "5",
+            "--reth-inflow-taxonomy-json",
             str(artifact_path),
         ]
     )

@@ -14,7 +14,7 @@ import { PoolKey } from "@uniswap/v4-core/src/types/PoolKey.sol";
 import { SwapParams } from "@uniswap/v4-core/src/types/PoolOperation.sol";
 
 import { IUniswapV3SwapCallback } from "./interfaces/IUniswapV3SwapCallback.sol";
-import { IRocketMinipool, IRocketTokenRETH } from "./OasisInventoryBurnExecutor.sol";
+import { IRocketTokenRETH } from "./OasisInventoryBurnExecutor.sol";
 
 /// @notice Minimal Ekubo Core singleton interface for flash-accounting locks.
 interface IEkuboCore {
@@ -166,17 +166,36 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     uint256 private constant _EKUBO_IS_TOKEN1_BIT = uint256(1) << 31;
     uint128 private constant _MAX_INT128_U128 = (uint128(1) << 127) - 1;
 
+    /// @notice Canonical Ethereum Mainnet Rocket Pool v3 minipool proxy runtime bytecode hash.
+    bytes32 public constant ROCKET_MINIPOOL_V3_CODEHASH =
+        0x26d864293ab640d5742c797a7a66b01cfea8120ebc91dcb773099e5c7dfbb543;
+    /// @notice Canonical Ethereum Mainnet Rocket Pool legacy minipool proxy runtime bytecode hash.
+    bytes32 public constant ROCKET_MINIPOOL_LEGACY_CODEHASH =
+        0x1d30a769f76826622a936e725cb5d8eb20fa652d4253065a04e652b80656bea1;
+    /// @notice Canonical Ethereum Mainnet Rocket Pool Saturn-1 Megapool proxy runtime bytecode hash.
+    bytes32 public constant ROCKET_MEGAPOOL_CODEHASH =
+        0xe8d97189e33a5a6c83d266e9d6c44cdaa1d95c32db285f27291e091f1f5c74e9;
+    /// @notice Canonical Ethereum Mainnet Rocket Pool Node Distributor proxy runtime bytecode hash.
+    bytes32 public constant ROCKET_NODE_DISTRIBUTOR_CODEHASH =
+        0x3b1aaa01cac7fbe54249b003e6e10ec7ba7c6c7247e8fd18220e455b62a20ea3;
+
+    // `keccak256("")` returned by `EXTCODEHASH` for existing accounts with empty runtime code.
+    bytes32 private constant _EMPTY_CODEHASH =
+        0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470;
+
     // Bit layout of single-slot `_hotConfig` (256 bits total — one cold SLOAD for all guards):
-    //   [0..159]   fastOperator             (address, 160 bits)
-    //   [160]      paused                   (bool, 1 bit)
-    //   [161]      enforceMinipoolAllowlist (bool, 1 bit)
-    //   [162..225] maxBribeWei              (uint64, 64 bits; <= ~18.44 ETH per tx)
-    //   [226..255] reserved                 (30 bits, 0)
+    //   [0..159]   fastOperator                   (address, 160 bits)
+    //   [160]      paused                         (bool, 1 bit)
+    //   [161]      enforceMinipoolAllowlist       (bool, 1 bit)
+    //   [162..225] maxBribeWei                    (uint64, 64 bits; <= ~18.44 ETH per tx)
+    //   [226]      allowCanonicalMinipoolCodehash (bool, 1 bit)
+    //   [227..255] reserved                       (29 bits, 0)
     uint256 private constant _OPERATOR_MASK = type(uint160).max;
     uint256 private constant _PAUSED_BIT = uint256(1) << 160;
     uint256 private constant _ALLOWLIST_BIT = uint256(1) << 161;
     uint256 private constant _MAX_BRIBE_SHIFT = 162;
     uint256 private constant _MAX_BRIBE_MASK = type(uint64).max;
+    uint256 private constant _CANONICAL_CODEHASH_BIT = uint256(1) << 226;
 
     // Bit layout of fixed-width (100B) packed Ekubo exact-out atomic burn words:
     //   word0: [0..95]    absSwapAmount       (uint96, exact-out rETH > 0, negated to int128 < 0)
@@ -223,6 +242,8 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     uint256 private constant _SEL_EKUBO_LOCK = 0xf83d08ba;
     // bytes4(keccak256("distributeBalance(bool)")) == IRocketMinipool.distributeBalance.selector
     uint256 private constant _SEL_DISTRIBUTE_BALANCE = 0x54efc6e5;
+    // bytes4(keccak256("distribute()")) for Rocket Pool Saturn-1 Megapools & Node Distributors.
+    uint256 private constant _SEL_DISTRIBUTE = 0xe4fc6b6d;
     // bytes4(keccak256("BribeTransferFailed()")) == BribeTransferFailed.selector
     uint256 private constant _SEL_BRIBE_TRANSFER_FAILED = 0x35001860;
 
@@ -344,6 +365,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     event OperatorSet(address indexed operator, bool allowed, address indexed actor);
     event ApprovedMinipoolSet(address indexed minipool, bool allowed, address indexed actor);
     event MinipoolAllowlistEnforcedSet(bool enforced, address indexed actor);
+    event CanonicalMinipoolCodehashAllowedSet(bool allowed, address indexed actor);
     event MaxBribeSet(uint256 oldMaxBribeWei, uint256 newMaxBribeWei, address indexed actor);
     event PausedSet(bool paused, address indexed actor);
     event ApprovedUniV3PoolSet(
@@ -460,6 +482,11 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     /// @notice Whether pre-burn minipool distribution requires explicit allowlisting.
     function enforceMinipoolAllowlist() external view returns (bool) {
         return (_hotConfig & _ALLOWLIST_BIT) != 0;
+    }
+
+    /// @notice Whether canonical Rocket Pool codehashes bypass the allowlist SLOAD.
+    function allowCanonicalMinipoolCodehash() external view returns (bool) {
+        return (_hotConfig & _CANONICAL_CODEHASH_BIT) != 0;
     }
 
     /// @notice Maximum per-transaction builder bribe ceiling in wei.
@@ -580,6 +607,15 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         emit MinipoolAllowlistEnforcedSet(enforced, msg.sender);
     }
 
+    /// @notice Toggle whether canonical Rocket Pool codehashes bypass the allowlist SLOAD.
+    function setAllowCanonicalMinipoolCodehash(bool allowed) external onlyOwner {
+        uint256 cfg = _hotConfig;
+        bool currentlyAllowed = (cfg & _CANONICAL_CODEHASH_BIT) != 0;
+        if (currentlyAllowed == allowed) revert NoStateChange();
+        _hotConfig = allowed ? (cfg | _CANONICAL_CODEHASH_BIT) : (cfg & ~_CANONICAL_CODEHASH_BIT);
+        emit CanonicalMinipoolCodehashAllowedSet(allowed, msg.sender);
+    }
+
     /// @notice Update the per-transaction builder bribe ceiling in wei.
     function setMaxBribeWei(uint256 newMaxBribeWei) external onlyOwner {
         if (newMaxBribeWei > _MAX_BRIBE_MASK) {
@@ -603,13 +639,13 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         nonReentrant
         returns (uint256 rethBurned, uint256 ethOwed, uint256 ethRedeemed, uint256 netEthProfit)
     {
-        bool checkAllowlist = _validateHotPath(params.deadline, params.bribeWei);
+        uint256 cfg = _validateHotPath(params.deadline, params.bribeWei);
 
         uint256 swapPacked = _validateAndPackEkuboSwap(
             params.poolConfig, params.sqrtRatioLimit, params.swapAmount, params.skipAhead
         );
 
-        _validateAndDistributeMinipools(params.minipools, checkAllowlist);
+        _validateAndDistributeMinipools(params.minipools, cfg);
 
         _tstore(_TSLOT_EKUBO_CONFIG, uint256(params.poolConfig));
         _tstore(_TSLOT_EKUBO_SWAP, swapPacked);
@@ -661,7 +697,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         // Bounded to `uint64` by `_PACKED_UINT64_MASK`.
         // forge-lint: disable-next-line(unsafe-typecast)
         uint64 deadline = uint64((word1 >> _PACKED_DEADLINE_SHIFT) & _PACKED_UINT64_MASK);
-        bool checkAllowlist = _validateHotPath(deadline, bribeWei);
+        uint256 cfg = _validateHotPath(deadline, bribeWei);
 
         uint256 minRethOut = word1 & _PACKED_UINT96_MASK;
         if (minRethOut == 0) revert ZeroAmount();
@@ -682,7 +718,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         );
 
         if (hasMinipool) {
-            _validateAndDistributeSingleMinipool(minipool, checkAllowlist);
+            _validateAndDistributeSingleMinipool(minipool, cfg);
         }
 
         _tstore(_TSLOT_EKUBO_CONFIG, uint256(poolConfig));
@@ -705,7 +741,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         nonReentrant
         returns (uint256 rethBurned, uint256 ethOwed, uint256 ethRedeemed, uint256 netEthProfit)
     {
-        bool checkAllowlist = _validateHotPath(params.deadline, params.bribeWei);
+        uint256 cfg = _validateHotPath(params.deadline, params.bribeWei);
 
         uint256 swapPacked = _validateAndPackEkuboSwap(
             params.ekuboPoolConfig,
@@ -717,7 +753,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
             params.uniV4PoolKey, params.uniV4AmountSpecified, params.uniV4SqrtPriceLimitX96
         );
 
-        _validateAndDistributeMinipools(params.minipools, checkAllowlist);
+        _validateAndDistributeMinipools(params.minipools, cfg);
 
         _tstore(_TSLOT_EKUBO_CONFIG, uint256(params.ekuboPoolConfig));
         _tstore(_TSLOT_EKUBO_SWAP, swapPacked);
@@ -746,7 +782,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         nonReentrant
         returns (uint256 rethBurned, uint256 ethOwed, uint256 ethRedeemed, uint256 netEthProfit)
     {
-        bool checkAllowlist = _validateHotPath(params.deadline, params.bribeWei);
+        uint256 cfg = _validateHotPath(params.deadline, params.bribeWei);
 
         uint256 swapPacked = _validateAndPackEkuboSwap(
             params.ekuboPoolConfig,
@@ -764,7 +800,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
             params.maxUniV3WethIn
         );
 
-        _validateAndDistributeMinipools(params.minipools, checkAllowlist);
+        _validateAndDistributeMinipools(params.minipools, cfg);
 
         _tstore(_TSLOT_EKUBO_CONFIG, uint256(params.ekuboPoolConfig));
         _tstore(_TSLOT_EKUBO_SWAP, swapPacked);
@@ -792,7 +828,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         nonReentrant
         returns (uint256 rethBurned, uint256 ethOwed, uint256 ethRedeemed, uint256 netEthProfit)
     {
-        bool checkAllowlist = _validateHotPath(params.deadline, params.bribeWei);
+        uint256 cfg = _validateHotPath(params.deadline, params.bribeWei);
 
         uint256 keyPacked = _validateAndPackUniV4Key(
             params.uniV4PoolKey, params.uniV4AmountSpecified, params.uniV4SqrtPriceLimitX96
@@ -804,7 +840,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
             params.maxUniV3WethIn
         );
 
-        _validateAndDistributeMinipools(params.minipools, checkAllowlist);
+        _validateAndDistributeMinipools(params.minipools, cfg);
 
         _tstore(_TSLOT_UNIV4_KEY, keyPacked);
         // Signed two's complement bit-pattern preserved identically across transient storage.
@@ -858,7 +894,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         private
         returns (address intermediateToken)
     {
-        bool checkAllowlist = _validateHotPath(params.deadline, params.bribeWei);
+        uint256 cfg = _validateHotPath(params.deadline, params.bribeWei);
 
         if (params.rethOut == 0 || params.maxEthOwed == 0) revert ZeroAmount();
         if (params.rethOut > _MAX_INT128_U128) {
@@ -875,7 +911,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
             params.ekuboSkipAhead
         );
 
-        _validateAndDistributeMinipools(params.minipools, checkAllowlist);
+        _validateAndDistributeMinipools(params.minipools, cfg);
 
         _armTwoHopTransient(
             params.ekuboPoolConfig,
@@ -942,7 +978,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         uint256 bribeWei = word1 >> _PACKED_BRIBE_SHIFT;
         // Bounded to `uint64` (`word2 >> 192` leaves top 64 bits only).
         // forge-lint: disable-next-line(unsafe-typecast)
-        bool checkAllowlist = _validateHotPath(uint64(word2 >> _PACKED_BRIBE_SHIFT), bribeWei);
+        uint256 cfg = _validateHotPath(uint64(word2 >> _PACKED_BRIBE_SHIFT), bribeWei);
 
         uint256 minRethOut = (word2 >> _PACKED_SQRT_SHIFT) & _PACKED_UINT96_MASK;
         uint256 maxEthOwed = word2 & _PACKED_UINT96_MASK;
@@ -959,7 +995,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         );
 
         if (hasMinipool) {
-            _validateAndDistributeSingleMinipool(minipool, checkAllowlist);
+            _validateAndDistributeSingleMinipool(minipool, cfg);
         }
         _tstore(_TSLOT_CALLBACK, _CB_TWOHOP_EKUBO);
 
@@ -1210,13 +1246,13 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         nonReentrant
         returns (uint256 rethBurned, uint256 ethOwed, uint256 ethRedeemed, uint256 netEthProfit)
     {
-        bool checkAllowlist = _validateHotPath(params.deadline, params.bribeWei);
+        uint256 cfg = _validateHotPath(params.deadline, params.bribeWei);
 
         uint256 keyPacked = _validateAndPackUniV4Key(
             params.poolKey, params.amountSpecified, params.sqrtPriceLimitX96
         );
 
-        _validateAndDistributeMinipools(params.minipools, checkAllowlist);
+        _validateAndDistributeMinipools(params.minipools, cfg);
 
         _tstore(_TSLOT_UNIV4_KEY, keyPacked);
         // Signed two's complement bit-pattern preserved identically across transient storage.
@@ -1632,9 +1668,9 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     function _validateHotPath(uint64 deadline, uint256 bribeWei)
         private
         view
-        returns (bool checkAllowlist)
+        returns (uint256 cfg)
     {
-        uint256 cfg = _hotConfig;
+        cfg = _hotConfig;
         if ((cfg & _OPERATOR_MASK) != uint256(uint160(msg.sender))) {
             _checkOwnerOrOperator();
         }
@@ -1651,7 +1687,6 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
             uint256 bribeCap = (cfg >> _MAX_BRIBE_SHIFT) & _MAX_BRIBE_MASK;
             if (bribeWei > bribeCap) revert BribeExceedsCap(bribeWei, bribeCap);
         }
-        checkAllowlist = (cfg & _ALLOWLIST_BIT) != 0;
     }
 
     function _validateEkuboPoolConfig(bytes32 poolConfig) private pure {
@@ -1803,36 +1838,67 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         _tstore(_TSLOT_UNIV3_AMOUNTS, uint256(uniV3RethOut) | (maxUniV3WethIn << 128));
     }
 
-    function _validateAndDistributeSingleMinipool(address minipool, bool checkAllowlist) internal {
+    function _validateAndDistributeSingleMinipool(address minipool, uint256 cfg) private {
+        // Called directly or from bounded `<= 8` target validation loops; any failure rolls back.
+        // forge-lint: disable-next-line(require-revert-in-loop)
         if (minipool == address(0)) revert ZeroAddress();
-        if (checkAllowlist && !approvedMinipools[minipool]) revert UnapprovedMinipool(minipool);
-        // Memory-safe scratch-space (`0x00..0x3f`) `distributeBalance(true)` on validated minipool.
-        // Verifies nonzero code size (EOA reverts closed) and bubbles exact revert data verbatim.
+        bytes32 ch;
+        // Memory-safe `EXTCODEHASH` warms `minipool` once, proves non-empty bytecode, detects
+        // Saturn-1 Megapool / Node Distributor `distribute()` vs classic minipool
+        // `distributeBalance(bool)`, and lets all 4 canonical Rocket Pool codehashes bypass the
+        // cold `approvedMinipools` SLOAD when `_CANONICAL_CODEHASH_BIT` is enabled.
         // slither-disable-next-line assembly
         assembly ("memory-safe") {
-            if iszero(extcodesize(minipool)) { revert(0x00, 0x00) }
-            mstore(0x00, _SEL_DISTRIBUTE_BALANCE)
-            mstore(0x20, 0x01)
-            if iszero(call(gas(), minipool, 0x00, 0x1c, 0x24, 0x00, 0x00)) {
+            ch := extcodehash(minipool)
+        }
+        bool isNoArg = ch == ROCKET_MEGAPOOL_CODEHASH || ch == ROCKET_NODE_DISTRIBUTOR_CODEHASH;
+        bool canonicalAuthorized = (cfg & _CANONICAL_CODEHASH_BIT) != 0
+            && (isNoArg
+                || ch == ROCKET_MINIPOOL_V3_CODEHASH
+                || ch == ROCKET_MINIPOOL_LEGACY_CODEHASH);
+        if (
+            !canonicalAuthorized
+                && (ch == bytes32(0)
+                    || ch == _EMPTY_CODEHASH
+                    || ((cfg & _ALLOWLIST_BIT) != 0 && !approvedMinipools[minipool]))
+        ) {
+            // Called directly or from bounded `<= 8` target validation loops; atomic rollback.
+            // forge-lint: disable-next-line(require-revert-in-loop)
+            revert UnapprovedMinipool(minipool);
+        }
+        // Memory-safe scratch-space (`0x00..0x3f`) dispatch on validated non-empty target:
+        // 4-byte `distribute()` (`0xe4fc6b6d`) for Saturn-1 Megapools & Node Distributors, or
+        // 36-byte `distributeBalance(true)` (`0x54efc6e5`) for classic Rocket Pool minipools.
+        // Bubbles exact revert data verbatim.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            let callSize := 0x24
+            switch isNoArg
+            case 0 {
+                mstore(0x00, _SEL_DISTRIBUTE_BALANCE)
+                mstore(0x20, 0x01)
+            }
+            default {
+                mstore(0x00, _SEL_DISTRIBUTE)
+                callSize := 0x04
+            }
+            if iszero(call(gas(), minipool, 0x00, 0x1c, callSize, 0x00, 0x00)) {
                 let rdsize := returndatasize()
                 returndatacopy(0x00, 0x00, rdsize)
+                // Called directly or from bounded `<= 8` target loops; atomic tx rollback.
+                // forge-lint: disable-next-line(require-revert-in-loop)
                 revert(0x00, rdsize)
             }
         }
     }
 
-    function _validateAndDistributeMinipools(address[] calldata minipools, bool checkAllowlist)
-        private
-    {
+    function _validateAndDistributeMinipools(address[] calldata minipools, uint256 cfg) private {
         uint256 count = minipools.length;
         if (count > _MAX_MINIPOOLS) revert TooManyMinipools(count);
-        // Bounded single-pass loop (`<= 8` minipools); any revert rolls back the entire tx.
+        // Bounded single-pass loop (`<= 8` targets); any revert rolls back the entire tx.
         // forge-lint: disable-start(calls-loop,require-revert-in-loop)
         for (uint256 i = 0; i < count;) {
-            address mp = minipools[i];
-            if (mp == address(0)) revert ZeroAddress();
-            if (checkAllowlist && !approvedMinipools[mp]) revert UnapprovedMinipool(mp);
-            IRocketMinipool(mp).distributeBalance(true);
+            _validateAndDistributeSingleMinipool(minipools[i], cfg);
             unchecked {
                 ++i;
             }

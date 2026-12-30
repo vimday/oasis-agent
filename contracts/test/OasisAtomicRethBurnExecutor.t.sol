@@ -144,6 +144,124 @@ contract MockAtomicRocketMinipool is IRocketMinipool {
     }
 }
 
+/// @notice Distinct-bytecode legacy Rocket Pool minipool mock for atomic 4-way canonical tests.
+contract MockAtomicLegacyRocketMinipool is IRocketMinipool {
+    uint256 public constant LEGACY_MARKER = 1;
+    address payable public immutable RETH_TOKEN;
+    uint256 public rewardBalance;
+
+    constructor(address payable rethToken_) {
+        RETH_TOKEN = rethToken_;
+    }
+
+    receive() external payable { }
+
+    function setRewardBalance(uint256 amount) external payable {
+        rewardBalance = amount;
+    }
+
+    function distributeBalance(bool) external {
+        uint256 amount = rewardBalance;
+        if (amount > address(this).balance) {
+            amount = address(this).balance;
+        }
+        rewardBalance = 0;
+        if (amount > 0) {
+            (bool ok,) = RETH_TOKEN.call{ value: amount }("");
+            require(ok, "LEGACY_DISTRIBUTE_SEND");
+        }
+    }
+}
+
+/// @notice Delegate implementation etched at Mainnet `RocketMegapoolProxy` target
+///         (`0x1b389d76a04d01026c5f5b0a125d4ccf26f9cd51`) for atomic 45B EIP-1167 Megapool tests.
+contract MockAtomicRocketMegapoolImpl {
+    error MegapoolRejectsDistributeBalance();
+    error CustomMegapoolDistributeFailure(uint256 code);
+
+    address payable public immutable RETH_TOKEN;
+    uint256 public rewardBalance;
+    uint256 public distributeCallCount;
+    bool public revertOnDistribute;
+
+    constructor(address payable rethToken_) {
+        RETH_TOKEN = rethToken_;
+    }
+
+    receive() external payable { }
+
+    function setRewardBalance(uint256 amount) external payable {
+        rewardBalance = amount;
+    }
+
+    function setRevertOnDistribute(bool shouldRevert) external {
+        revertOnDistribute = shouldRevert;
+    }
+
+    function distribute() external {
+        if (revertOnDistribute) revert CustomMegapoolDistributeFailure(4242);
+        ++distributeCallCount;
+        uint256 amount = rewardBalance;
+        if (amount > address(this).balance) {
+            amount = address(this).balance;
+        }
+        rewardBalance = 0;
+        if (amount > 0) {
+            (bool ok,) = RETH_TOKEN.call{ value: amount }("");
+            require(ok, "MEGAPOOL_DISTRIBUTE_SEND");
+        }
+    }
+
+    function distributeBalance(bool) external pure {
+        revert MegapoolRejectsDistributeBalance();
+    }
+}
+
+/// @notice Distinct-bytecode Rocket Pool Node Distributor mock (`distribute()` only).
+contract MockAtomicRocketNodeDistributor {
+    uint256 public constant NODE_DISTRIBUTOR_MARKER = 2;
+
+    error NodeDistributorRejectsDistributeBalance();
+    error CustomNodeDistributorFailure(uint256 code);
+
+    address payable public immutable RETH_TOKEN;
+    uint256 public rewardBalance;
+    uint256 public distributeCallCount;
+    bool public revertOnDistribute;
+
+    constructor(address payable rethToken_) {
+        RETH_TOKEN = rethToken_;
+    }
+
+    receive() external payable { }
+
+    function setRewardBalance(uint256 amount) external payable {
+        rewardBalance = amount;
+    }
+
+    function setRevertOnDistribute(bool shouldRevert) external {
+        revertOnDistribute = shouldRevert;
+    }
+
+    function distribute() external {
+        if (revertOnDistribute) revert CustomNodeDistributorFailure(5353);
+        ++distributeCallCount;
+        uint256 amount = rewardBalance;
+        if (amount > address(this).balance) {
+            amount = address(this).balance;
+        }
+        rewardBalance = 0;
+        if (amount > 0) {
+            (bool ok,) = RETH_TOKEN.call{ value: amount }("");
+            require(ok, "DISTRIBUTOR_SEND");
+        }
+    }
+
+    function distributeBalance(bool) external pure {
+        revert NodeDistributorRejectsDistributeBalance();
+    }
+}
+
 /// @notice Minimal non-rebasing ERC-20 mock matching Lido `wstETH` transfer semantics.
 contract MockWstETH is IERC20 {
     string public constant name = "Wrapped liquid staked Ether 2.0";
@@ -1483,7 +1601,24 @@ contract OasisAtomicRethBurnExecutorTest is Test {
         assertEq(executor.REVENUE_SINK(), revenueSink);
         assertFalse(executor.paused());
         assertTrue(executor.enforceMinipoolAllowlist());
+        assertFalse(executor.allowCanonicalMinipoolCodehash());
         assertEq(executor.maxBribeWei(), 0.05 ether);
+        assertEq(
+            executor.ROCKET_MINIPOOL_V3_CODEHASH(),
+            bytes32(0x26d864293ab640d5742c797a7a66b01cfea8120ebc91dcb773099e5c7dfbb543)
+        );
+        assertEq(
+            executor.ROCKET_MINIPOOL_LEGACY_CODEHASH(),
+            bytes32(0x1d30a769f76826622a936e725cb5d8eb20fa652d4253065a04e652b80656bea1)
+        );
+        assertEq(
+            executor.ROCKET_MEGAPOOL_CODEHASH(),
+            bytes32(0xe8d97189e33a5a6c83d266e9d6c44cdaa1d95c32db285f27291e091f1f5c74e9)
+        );
+        assertEq(
+            executor.ROCKET_NODE_DISTRIBUTOR_CODEHASH(),
+            bytes32(0x3b1aaa01cac7fbe54249b003e6e10ec7ba7c6c7247e8fd18220e455b62a20ea3)
+        );
 
         vm.expectRevert(OasisAtomicRethBurnExecutor.ZeroAddress.selector);
         new OasisAtomicRethBurnExecutor(
@@ -7269,6 +7404,709 @@ contract OasisAtomicRethBurnExecutorTest is Test {
                 vm.toString(pRes.callGas),
                 " callGasSaved=",
                 vm.toString(sRes.callGas - pRes.callGas)
+            )
+        );
+    }
+
+    uint256 private constant _HOT_CONFIG_SLOT = 2;
+    uint256 private constant _APPROVED_MINIPOOLS_SLOT = 5;
+    address private constant _ROCKET_MEGAPOOL_IMPL = 0x1B389D76a04d01026c5f5B0a125D4CCF26F9cd51;
+
+    function _megapoolProxyCode() private pure returns (bytes memory) {
+        return abi.encodePacked(
+            bytes10(0x363d3d373d3d3d363d73),
+            _ROCKET_MEGAPOOL_IMPL,
+            bytes15(0x5af43d82803e903d91602b57fd5bf3)
+        );
+    }
+
+    function _replaceBytes32InBytecode(bytes memory code, bytes32 needle, bytes32 replacement)
+        private
+        pure
+        returns (bytes memory patched, uint256 replacedCount)
+    {
+        patched = new bytes(code.length);
+        for (uint256 i = 0; i < code.length; ++i) {
+            patched[i] = code[i];
+        }
+        if (code.length < 32) return (patched, 0);
+        uint256 limit = code.length - 32;
+        for (uint256 i = 0; i <= limit; ++i) {
+            bytes32 chunk;
+            assembly {
+                chunk := mload(add(add(patched, 0x20), i))
+            }
+            if (chunk == needle) {
+                assembly {
+                    mstore(add(add(patched, 0x20), i), replacement)
+                }
+                ++replacedCount;
+                i += 31;
+            }
+        }
+    }
+
+    function _containsSlot(bytes32[] memory slots, bytes32 target) private pure returns (bool) {
+        for (uint256 i = 0; i < slots.length; ++i) {
+            if (slots[i] == target) return true;
+        }
+        return false;
+    }
+
+    function _installRealAtomicMegapoolProxy(string memory label, uint256 rewardWei)
+        private
+        returns (address proxy)
+    {
+        if (_ROCKET_MEGAPOOL_IMPL.code.length == 0) {
+            MockAtomicRocketMegapoolImpl impl =
+                new MockAtomicRocketMegapoolImpl(payable(address(reth)));
+            vm.etch(_ROCKET_MEGAPOOL_IMPL, address(impl).code);
+        }
+        proxy = makeAddr(label);
+        vm.etch(proxy, _megapoolProxyCode());
+        vm.deal(proxy, rewardWei + 1 ether);
+        vm.store(proxy, bytes32(uint256(0)), bytes32(rewardWei));
+    }
+
+    function _deployPatchedCanonicalAtomicExecutor(
+        bytes32 v3Hash,
+        bytes32 legacyHash,
+        bytes32 nodeDistributorHash
+    ) private returns (OasisAtomicRethBurnExecutor patchedExec) {
+        patchedExec = new OasisAtomicRethBurnExecutor(
+            address(reth),
+            address(ekuboCore),
+            address(v4Manager),
+            owner,
+            guardian,
+            treasury,
+            revenueSink
+        );
+        vm.startPrank(owner);
+        patchedExec.setOperator(operator, true);
+        patchedExec.setApprovedUniV3Pool(address(v3Pool), address(weth));
+        patchedExec.setApprovedEkuboTwoHopPool(address(wsteth), _EKUBO_ETH_WSTETH_CONFIG, true);
+        patchedExec.setApprovedUniV4Pool(v4TwoHopPoolKey, true);
+        vm.stopPrank();
+
+        bytes memory runtime = address(patchedExec).code;
+        (bytes memory step1, uint256 v3Hits) =
+            _replaceBytes32InBytecode(runtime, patchedExec.ROCKET_MINIPOOL_V3_CODEHASH(), v3Hash);
+        (bytes memory step2, uint256 legacyHits) = _replaceBytes32InBytecode(
+            step1, patchedExec.ROCKET_MINIPOOL_LEGACY_CODEHASH(), legacyHash
+        );
+        (bytes memory step3, uint256 distHits) = _replaceBytes32InBytecode(
+            step2, patchedExec.ROCKET_NODE_DISTRIBUTOR_CODEHASH(), nodeDistributorHash
+        );
+        assertGe(v3Hits, 1, "ROCKET_MINIPOOL_V3_CODEHASH must be present in runtime bytecode");
+        assertGe(
+            legacyHits, 1, "ROCKET_MINIPOOL_LEGACY_CODEHASH must be present in runtime bytecode"
+        );
+        assertGe(
+            distHits, 1, "ROCKET_NODE_DISTRIBUTOR_CODEHASH must be present in runtime bytecode"
+        );
+        vm.etch(address(patchedExec), step3);
+    }
+
+    function test_setAllowCanonicalMinipoolCodehash_ownerOnlyEventNoStateChangeAndNoCrosstalk()
+        public
+    {
+        assertFalse(executor.allowCanonicalMinipoolCodehash());
+
+        address[3] memory nonOwners = [attacker, operator, guardian];
+        for (uint256 i = 0; i < nonOwners.length; ++i) {
+            vm.expectRevert(
+                abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, nonOwners[i])
+            );
+            vm.prank(nonOwners[i]);
+            executor.setAllowCanonicalMinipoolCodehash(true);
+        }
+
+        vm.expectRevert(OasisAtomicRethBurnExecutor.NoStateChange.selector);
+        vm.prank(owner);
+        executor.setAllowCanonicalMinipoolCodehash(false);
+
+        vm.expectEmit(true, false, false, true, address(executor));
+        emit OasisAtomicRethBurnExecutor.CanonicalMinipoolCodehashAllowedSet(true, owner);
+        vm.prank(owner);
+        executor.setAllowCanonicalMinipoolCodehash(true);
+        assertTrue(executor.allowCanonicalMinipoolCodehash());
+
+        vm.expectRevert(OasisAtomicRethBurnExecutor.NoStateChange.selector);
+        vm.prank(owner);
+        executor.setAllowCanonicalMinipoolCodehash(true);
+
+        // Pack all `_hotConfig` fields simultaneously -> zero crosstalk across bit 226.
+        vm.startPrank(owner);
+        executor.setMaxBribeWei(type(uint64).max);
+        executor.setPaused(true);
+        vm.stopPrank();
+
+        assertTrue(executor.paused());
+        assertTrue(executor.enforceMinipoolAllowlist());
+        assertTrue(executor.allowCanonicalMinipoolCodehash());
+        assertEq(executor.maxBribeWei(), type(uint64).max);
+
+        vm.expectEmit(true, false, false, true, address(executor));
+        emit OasisAtomicRethBurnExecutor.CanonicalMinipoolCodehashAllowedSet(false, owner);
+        vm.prank(owner);
+        executor.setAllowCanonicalMinipoolCodehash(false);
+
+        assertFalse(executor.allowCanonicalMinipoolCodehash());
+        assertTrue(executor.paused());
+        assertTrue(executor.enforceMinipoolAllowlist());
+        assertEq(executor.maxBribeWei(), type(uint64).max);
+
+        vm.startPrank(owner);
+        executor.setAllowCanonicalMinipoolCodehash(true);
+        executor.setMaxBribeWei(0);
+        executor.setEnforceMinipoolAllowlist(false);
+        executor.setPaused(false);
+        vm.stopPrank();
+
+        assertTrue(executor.allowCanonicalMinipoolCodehash());
+        assertFalse(executor.paused());
+        assertFalse(executor.enforceMinipoolAllowlist());
+        assertEq(executor.maxBribeWei(), 0);
+    }
+
+    function test_saturnMegapool_realEip1167Codehash_allEightAtomicEntrypointsAndZeroSload()
+        public
+    {
+        address mega = _installRealAtomicMegapoolProxy("atomicMainnetMegapool", 0.5 ether);
+        assertEq(mega.code.length, 45);
+        assertEq(mega.codehash, executor.ROCKET_MEGAPOOL_CODEHASH());
+
+        // Prove distributeBalance(bool) reverts on real Saturn-1 Megapool.
+        vm.expectRevert(MockAtomicRocketMegapoolImpl.MegapoolRejectsDistributeBalance.selector);
+        IRocketMinipool(mega).distributeBalance(true);
+
+        uint256 initSnap = vm.snapshotState();
+
+        // 1. Canonical OFF + allowlist ON: unapproved Megapool reverts; explicitly allowlisted
+        //    Megapool auto-dispatches distribute()!
+        {
+            vm.revertToState(initSnap);
+            uint96 exactOut = uint96(0.5 ether);
+            (uint256 w0, uint256 w1) = _packEkuboWords(
+                exactOut,
+                _EKUBO_SQRT_RATIO_LIMIT,
+                uint64(_DEFAULT_BRIBE_WEI),
+                exactOut,
+                uint64(vm.getBlockTimestamp() + 60),
+                1,
+                0
+            );
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.UnapprovedMinipool.selector, mega
+                )
+            );
+            vm.prank(operator);
+            executor.executeAtomicBurnEkuboPacked1(_EKUBO_ETH_RETH_CONFIG, mega, w0, w1);
+
+            vm.prank(owner);
+            executor.setApprovedMinipool(mega, true);
+            vm.prank(operator);
+            (uint256 burned, uint256 profit) =
+                executor.executeAtomicBurnEkuboPacked1(_EKUBO_ETH_RETH_CONFIG, mega, w0, w1);
+            assertEq(burned, exactOut);
+            assertGt(profit, 0);
+            assertEq(MockAtomicRocketMegapoolImpl(payable(mega)).distributeCallCount(), 1);
+            assertEq(MockAtomicRocketMegapoolImpl(payable(mega)).rewardBalance(), 0);
+        }
+
+        // 2. Canonical OFF + allowlist OFF: unapproved Megapool still auto-dispatches distribute().
+        {
+            vm.revertToState(initSnap);
+            vm.prank(owner);
+            executor.setEnforceMinipoolAllowlist(false);
+            address[] memory arr = new address[](1);
+            arr[0] = mega;
+            vm.prank(operator);
+            (uint256 burned,,, uint256 profit) =
+                executor.executeAtomicBurnEkubo(_ekuboParams(1 ether, _DEFAULT_BRIBE_WEI, arr));
+            assertGt(burned, 0);
+            assertGt(profit, 0);
+            assertEq(MockAtomicRocketMegapoolImpl(payable(mega)).distributeCallCount(), 1);
+        }
+
+        // 3. Canonical ON + allowlist ON + 0 approvals on UNMODIFIED production executor across
+        //    ALL 8 atomic minipool entrypoints!
+        vm.revertToState(initSnap);
+        vm.prank(owner);
+        executor.setAllowCanonicalMinipoolCodehash(true);
+        assertFalse(executor.approvedMinipools(mega));
+        uint256 canonSnap = vm.snapshotState();
+
+        _assertMegapoolAllEightAtomicEntrypoints(canonSnap, mega);
+    }
+
+    function _assertMegapoolAllEightAtomicEntrypoints(uint256 canonSnap, address mega) private {
+        bytes32 slotMega = keccak256(abi.encode(mega, _APPROVED_MINIPOOLS_SLOT));
+        address[] memory oneMega = new address[](1);
+        oneMega[0] = mega;
+
+        // 1. executeAtomicBurnEkubo
+        {
+            vm.revertToState(canonSnap);
+            vm.prank(operator);
+            (uint256 b,,, uint256 p) =
+                executor.executeAtomicBurnEkubo(_ekuboParams(1 ether, _DEFAULT_BRIBE_WEI, oneMega));
+            assertGt(b, 0);
+            assertGt(p, 0);
+            assertEq(MockAtomicRocketMegapoolImpl(payable(mega)).distributeCallCount(), 1);
+        }
+
+        // 2. executeAtomicBurnEkuboPacked1 — EXACTLY 1 SLOAD (_hotConfig), 0 allowlist SLOADs!
+        {
+            vm.revertToState(canonSnap);
+            uint96 exactOut = uint96(0.5 ether);
+            (uint256 w0, uint256 w1) = _packEkuboWords(
+                exactOut,
+                _EKUBO_SQRT_RATIO_LIMIT,
+                uint64(_DEFAULT_BRIBE_WEI),
+                exactOut,
+                uint64(vm.getBlockTimestamp() + 60),
+                1,
+                0
+            );
+            vm.record();
+            vm.prank(operator);
+            (uint256 b, uint256 p) =
+                executor.executeAtomicBurnEkuboPacked1(_EKUBO_ETH_RETH_CONFIG, mega, w0, w1);
+            (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(executor));
+            assertEq(b, exactOut);
+            assertGt(p, 0);
+            assertEq(reads.length, 1, "EkuboPacked1 canonical Megapool must read ONLY _hotConfig");
+            assertEq(reads[0], bytes32(_HOT_CONFIG_SLOT));
+            assertFalse(_containsSlot(reads, slotMega));
+            assertEq(writes.length, 0);
+            assertEq(MockAtomicRocketMegapoolImpl(payable(mega)).distributeCallCount(), 1);
+        }
+
+        // 3. executeAtomicBurnUniV4
+        {
+            vm.revertToState(canonSnap);
+            vm.prank(operator);
+            (uint256 b,,, uint256 p) = executor.executeAtomicBurnUniV4(
+                _uniV4Params(-int256(1 ether), _DEFAULT_BRIBE_WEI, oneMega)
+            );
+            assertGt(b, 0);
+            assertGt(p, 0);
+            assertEq(MockAtomicRocketMegapoolImpl(payable(mega)).distributeCallCount(), 1);
+        }
+
+        // 4. executeAtomicBurnEkuboUniV4Split
+        {
+            vm.revertToState(canonSnap);
+            vm.prank(operator);
+            (uint256 b,,, uint256 p) = executor.executeAtomicBurnEkuboUniV4Split(
+                _splitParams(1 ether, -int256(1 ether), _DEFAULT_BRIBE_WEI, oneMega)
+            );
+            assertGt(b, 0);
+            assertGt(p, 0);
+            assertEq(MockAtomicRocketMegapoolImpl(payable(mega)).distributeCallCount(), 1);
+        }
+
+        // 5. executeAtomicBurnTriSplit
+        {
+            vm.revertToState(canonSnap);
+            vm.prank(operator);
+            (uint256 b,,, uint256 p) = executor.executeAtomicBurnTriSplit(
+                _triSplitParams(
+                    0.5 ether, -int256(0.5 ether), 0.5 ether, 1 ether, _DEFAULT_BRIBE_WEI, oneMega
+                )
+            );
+            assertGt(b, 0);
+            assertGt(p, 0);
+            assertEq(MockAtomicRocketMegapoolImpl(payable(mega)).distributeCallCount(), 1);
+        }
+
+        // 6. executeAtomicBurnUniV4UniV3Split
+        {
+            vm.revertToState(canonSnap);
+            vm.prank(operator);
+            (uint256 b,,, uint256 p) = executor.executeAtomicBurnUniV4UniV3Split(
+                _uniV4UniV3SplitParams(
+                    -int256(0.5 ether), 0.5 ether, 1 ether, _DEFAULT_BRIBE_WEI, oneMega
+                )
+            );
+            assertGt(b, 0);
+            assertGt(p, 0);
+            assertEq(MockAtomicRocketMegapoolImpl(payable(mega)).distributeCallCount(), 1);
+        }
+
+        // 7. executeAtomicBurnWstethTwoHop
+        {
+            vm.revertToState(canonSnap);
+            vm.prank(operator);
+            (uint256 b,,, uint256 p) = executor.executeAtomicBurnWstethTwoHop(
+                _twoHopParams(0.5 ether, 2 ether, _DEFAULT_BRIBE_WEI, oneMega)
+            );
+            assertEq(b, 0.5 ether);
+            assertGt(p, 0);
+            assertEq(MockAtomicRocketMegapoolImpl(payable(mega)).distributeCallCount(), 1);
+        }
+
+        // 8. executeAtomicBurnWstethTwoHopPacked1 — 0 approvedMinipools SLOADs, 0 writes!
+        {
+            vm.revertToState(canonSnap);
+            TwoHopPackInput memory pin = _defaultTwoHopPackInput(
+                uint96(0.5 ether), uint96(2 ether), uint64(_DEFAULT_BRIBE_WEI)
+            );
+            uint256[4] memory w = _packWstethTwoHopWordsArray(pin);
+            vm.record();
+            vm.prank(operator);
+            (uint256 b, uint256 p) = executor.executeAtomicBurnWstethTwoHopPacked1(
+                _EKUBO_ETH_WSTETH_CONFIG, mega, w[0], w[1], w[2], w[3]
+            );
+            (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(executor));
+            assertEq(b, 0.5 ether);
+            assertGt(p, 0);
+            assertTrue(_containsSlot(reads, bytes32(_HOT_CONFIG_SLOT)));
+            assertFalse(
+                _containsSlot(reads, slotMega), "TwoHopPacked1 canonical must skip allowlist SLOAD"
+            );
+            assertEq(writes.length, 0);
+            assertEq(MockAtomicRocketMegapoolImpl(payable(mega)).distributeCallCount(), 1);
+        }
+    }
+
+    function test_unifiedFourWayCanonicalDispatch_andNegativeGuards() public {
+        address mega = _installRealAtomicMegapoolProxy("atomicFourWayMega", 0.3 ether);
+        bytes memory v3Code = address(mp1).code;
+        MockAtomicLegacyRocketMinipool legacyProto =
+            new MockAtomicLegacyRocketMinipool(payable(address(reth)));
+        bytes memory legacyCode = address(legacyProto).code;
+        MockAtomicRocketNodeDistributor distProto =
+            new MockAtomicRocketNodeDistributor(payable(address(reth)));
+        bytes memory distCode = address(distProto).code;
+
+        address mpV3 = makeAddr("atomicFourWayV3");
+        address mpLegacy = makeAddr("atomicFourWayLegacy");
+        address nodeDist = makeAddr("atomicFourWayNodeDist");
+        vm.etch(mpV3, v3Code);
+        vm.etch(mpLegacy, legacyCode);
+        vm.etch(nodeDist, distCode);
+        vm.deal(mpV3, 2 ether);
+        vm.deal(mpLegacy, 2 ether);
+        vm.deal(nodeDist, 2 ether);
+        MockAtomicRocketMinipool(payable(mpV3)).setRewardBalance(0.2 ether);
+        MockAtomicLegacyRocketMinipool(payable(mpLegacy)).setRewardBalance(0.2 ether);
+        MockAtomicRocketNodeDistributor(payable(nodeDist)).setRewardBalance(0.4 ether);
+
+        OasisAtomicRethBurnExecutor patchedExec = _deployPatchedCanonicalAtomicExecutor(
+            keccak256(v3Code), keccak256(legacyCode), keccak256(distCode)
+        );
+        assertEq(patchedExec.ROCKET_MEGAPOOL_CODEHASH(), mega.codehash);
+
+        vm.prank(owner);
+        patchedExec.setAllowCanonicalMinipoolCodehash(true);
+        uint256 snap = vm.snapshotState();
+
+        // Mixed 4-target array [mega, mpV3, nodeDist, mpLegacy] across Ekubo, UniV4, TwoHop.
+        address[] memory allFour = new address[](4);
+        allFour[0] = mega;
+        allFour[1] = mpV3;
+        allFour[2] = nodeDist;
+        allFour[3] = mpLegacy;
+
+        {
+            vm.revertToState(snap);
+            vm.prank(operator);
+            (uint256 b,,, uint256 p) = patchedExec.executeAtomicBurnEkubo(
+                _ekuboParams(1 ether, _DEFAULT_BRIBE_WEI, allFour)
+            );
+            assertGt(b, 0);
+            assertGt(p, 0);
+            assertEq(MockAtomicRocketMegapoolImpl(payable(mega)).distributeCallCount(), 1);
+            assertEq(MockAtomicRocketMinipool(payable(mpV3)).rewardBalance(), 0);
+            assertEq(MockAtomicRocketNodeDistributor(payable(nodeDist)).distributeCallCount(), 1);
+            assertEq(MockAtomicLegacyRocketMinipool(payable(mpLegacy)).rewardBalance(), 0);
+        }
+
+        // All 4 canonical types individually on EkuboPacked1 with 1 SLOAD total (_hotConfig only).
+        {
+            uint96 exactOut = uint96(0.5 ether);
+            (uint256 w0, uint256 w1) = _packEkuboWords(
+                exactOut,
+                _EKUBO_SQRT_RATIO_LIMIT,
+                uint64(_DEFAULT_BRIBE_WEI),
+                exactOut,
+                uint64(vm.getBlockTimestamp() + 60),
+                1,
+                0
+            );
+            for (uint256 i = 0; i < 4; ++i) {
+                vm.revertToState(snap);
+                vm.record();
+                vm.prank(operator);
+                (uint256 b, uint256 p) = patchedExec.executeAtomicBurnEkuboPacked1(
+                    _EKUBO_ETH_RETH_CONFIG, allFour[i], w0, w1
+                );
+                (bytes32[] memory reads, bytes32[] memory writes) =
+                    vm.accesses(address(patchedExec));
+                assertEq(b, exactOut);
+                assertGt(p, 0);
+                assertEq(reads.length, 1, "All 4 canonical types must read ONLY _hotConfig");
+                assertEq(reads[0], bytes32(_HOT_CONFIG_SLOT));
+                assertEq(writes.length, 0);
+            }
+        }
+
+        _assertAtomicCanonicalNegativeGuards(patchedExec, snap, v3Code, mega, nodeDist);
+    }
+
+    function _assertAtomicCanonicalNegativeGuards(
+        OasisAtomicRethBurnExecutor patchedExec,
+        uint256 snap,
+        bytes memory v3Code,
+        address mega,
+        address nodeDist
+    ) private {
+        uint96 exactOut = uint96(0.5 ether);
+        (uint256 w0, uint256 w1) = _packEkuboWords(
+            exactOut,
+            _EKUBO_SQRT_RATIO_LIMIT,
+            uint64(_DEFAULT_BRIBE_WEI),
+            exactOut,
+            uint64(vm.getBlockTimestamp() + 60),
+            1,
+            0
+        );
+
+        // 1. Empty EOA (extcodehash == 0) AND funded EOA (extcodehash == _EMPTY_CODEHASH) revert
+        //    UnapprovedMinipool even when allowlisted OR when allowlist OFF + canonical ON!
+        vm.revertToState(snap);
+        address emptyEoa = makeAddr("atomicEmptyEoa");
+        address fundedEoa = makeAddr("atomicFundedEoa");
+        vm.deal(fundedEoa, 1 ether);
+        assertEq(emptyEoa.codehash, bytes32(0));
+        assertEq(
+            fundedEoa.codehash,
+            bytes32(0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470)
+        );
+        vm.startPrank(owner);
+        patchedExec.setApprovedMinipool(emptyEoa, true);
+        patchedExec.setApprovedMinipool(fundedEoa, true);
+        vm.stopPrank();
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.UnapprovedMinipool.selector, emptyEoa
+            )
+        );
+        vm.prank(operator);
+        patchedExec.executeAtomicBurnEkuboPacked1(_EKUBO_ETH_RETH_CONFIG, emptyEoa, w0, w1);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.UnapprovedMinipool.selector, fundedEoa
+            )
+        );
+        vm.prank(operator);
+        patchedExec.executeAtomicBurnEkuboPacked1(_EKUBO_ETH_RETH_CONFIG, fundedEoa, w0, w1);
+
+        vm.prank(owner);
+        patchedExec.setEnforceMinipoolAllowlist(false);
+        address[] memory fundedArr = new address[](1);
+        fundedArr[0] = fundedEoa;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.UnapprovedMinipool.selector, fundedEoa
+            )
+        );
+        vm.prank(operator);
+        patchedExec.executeAtomicBurnEkubo(_ekuboParams(1 ether, _DEFAULT_BRIBE_WEI, fundedArr));
+
+        // 2. 1-byte tampered Megapool AND tampered V3 revert UnapprovedMinipool when canonical ON.
+        vm.revertToState(snap);
+        address tamperedMega = makeAddr("atomicTamperedMega");
+        address tamperedV3 = makeAddr("atomicTamperedV3");
+        vm.etch(tamperedMega, bytes.concat(_megapoolProxyCode(), hex"00"));
+        vm.etch(tamperedV3, bytes.concat(v3Code, hex"00"));
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.UnapprovedMinipool.selector, tamperedMega
+            )
+        );
+        vm.prank(operator);
+        patchedExec.executeAtomicBurnEkuboPacked1(_EKUBO_ETH_RETH_CONFIG, tamperedMega, w0, w1);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.UnapprovedMinipool.selector, tamperedV3
+            )
+        );
+        vm.prank(operator);
+        patchedExec.executeAtomicBurnEkuboPacked1(_EKUBO_ETH_RETH_CONFIG, tamperedV3, w0, w1);
+
+        // 3. Reverting Megapool & Node Distributor bubble custom errors verbatim.
+        vm.revertToState(snap);
+        MockAtomicRocketMegapoolImpl(payable(mega)).setRevertOnDistribute(true);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                MockAtomicRocketMegapoolImpl.CustomMegapoolDistributeFailure.selector, 4242
+            )
+        );
+        vm.prank(operator);
+        patchedExec.executeAtomicBurnEkuboPacked1(_EKUBO_ETH_RETH_CONFIG, mega, w0, w1);
+
+        vm.revertToState(snap);
+        MockAtomicRocketNodeDistributor(payable(nodeDist)).setRevertOnDistribute(true);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                MockAtomicRocketNodeDistributor.CustomNodeDistributorFailure.selector, 5353
+            )
+        );
+        vm.prank(operator);
+        patchedExec.executeAtomicBurnEkuboPacked1(_EKUBO_ETH_RETH_CONFIG, nodeDist, w0, w1);
+    }
+
+    function test_canonicalCodehash_gasSavings_ekuboPacked1AndTwoHopPacked1() public {
+        address mega = _installRealAtomicMegapoolProxy("benchAtomicMegapool", 0.5 ether);
+        bytes memory v3Code = address(mp1).code;
+        MockAtomicLegacyRocketMinipool legacyProto =
+            new MockAtomicLegacyRocketMinipool(payable(address(reth)));
+        MockAtomicRocketNodeDistributor distProto =
+            new MockAtomicRocketNodeDistributor(payable(address(reth)));
+
+        OasisAtomicRethBurnExecutor benchExec = _deployPatchedCanonicalAtomicExecutor(
+            keccak256(v3Code),
+            keccak256(address(legacyProto).code),
+            keccak256(address(distProto).code)
+        );
+        address coldV3 = makeAddr("benchAtomicColdV3");
+        vm.etch(coldV3, v3Code);
+        vm.deal(coldV3, 2 ether);
+        vm.store(coldV3, bytes32(uint256(0)), bytes32(uint256(0.5 ether)));
+
+        // Prime steady-state nonzero executor & coinbase balances.
+        {
+            uint96 primeOut = uint96(0.1 ether);
+            (uint256 pw0, uint256 pw1) = _packEkuboWords(
+                primeOut,
+                _EKUBO_SQRT_RATIO_LIMIT,
+                uint64(_DEFAULT_BRIBE_WEI),
+                primeOut,
+                uint64(vm.getBlockTimestamp() + 60),
+                1,
+                0
+            );
+            vm.prank(operator);
+            benchExec.executeAtomicBurnEkuboPacked(_EKUBO_ETH_RETH_CONFIG, pw0, pw1);
+        }
+
+        uint256 baseSnap = vm.snapshotState();
+        _measureAtomicCanonicalGasSavings(benchExec, baseSnap, mega, "Megapool");
+        _measureAtomicCanonicalGasSavings(benchExec, baseSnap, coldV3, "V3Minipool");
+    }
+
+    function _measureAtomicCanonicalGasSavings(
+        OasisAtomicRethBurnExecutor benchExec,
+        uint256 baseSnap,
+        address target,
+        string memory label
+    ) private {
+        bytes32 allowSlot = keccak256(abi.encode(target, _APPROVED_MINIPOOLS_SLOT));
+        uint96 exactOut = uint96(0.1 ether);
+
+        uint256 ekuboAllowGas;
+        uint256 ekuboCanonGas;
+        {
+            (uint256 w0, uint256 w1) = _packEkuboWords(
+                exactOut,
+                _EKUBO_SQRT_RATIO_LIMIT,
+                uint64(_DEFAULT_BRIBE_WEI),
+                exactOut,
+                uint64(vm.getBlockTimestamp() + 60),
+                1,
+                0
+            );
+
+            vm.revertToState(baseSnap);
+            vm.store(address(benchExec), allowSlot, bytes32(uint256(1)));
+            vm.record();
+            vm.prank(operator);
+            benchExec.executeAtomicBurnEkuboPacked1(_EKUBO_ETH_RETH_CONFIG, target, w0, w1);
+            ekuboAllowGas = IFrameGasVm(address(vm)).lastFrameGas().gasTotalUsed;
+            (bytes32[] memory allowReadsEkubo,) = vm.accesses(address(benchExec));
+            assertTrue(_containsSlot(allowReadsEkubo, allowSlot));
+
+            vm.revertToState(baseSnap);
+            vm.prank(owner);
+            benchExec.setAllowCanonicalMinipoolCodehash(true);
+            vm.record();
+            vm.prank(operator);
+            benchExec.executeAtomicBurnEkuboPacked1(_EKUBO_ETH_RETH_CONFIG, target, w0, w1);
+            ekuboCanonGas = IFrameGasVm(address(vm)).lastFrameGas().gasTotalUsed;
+            (bytes32[] memory canonReadsEkubo,) = vm.accesses(address(benchExec));
+            assertFalse(_containsSlot(canonReadsEkubo, allowSlot));
+            assertGt(
+                ekuboAllowGas,
+                ekuboCanonGas + 2_000,
+                "Canonical EXTCODEHASH must save > 2k gas on EkuboPacked1"
+            );
+        }
+
+        uint256 twoHopAllowGas;
+        uint256 twoHopCanonGas;
+        {
+            TwoHopPackInput memory pin =
+                _defaultTwoHopPackInput(exactOut, uint96(2 ether), uint64(_DEFAULT_BRIBE_WEI));
+            uint256[4] memory tw = _packWstethTwoHopWordsArray(pin);
+
+            vm.revertToState(baseSnap);
+            vm.store(address(benchExec), allowSlot, bytes32(uint256(1)));
+            vm.record();
+            vm.prank(operator);
+            benchExec.executeAtomicBurnWstethTwoHopPacked1(
+                _EKUBO_ETH_WSTETH_CONFIG, target, tw[0], tw[1], tw[2], tw[3]
+            );
+            twoHopAllowGas = IFrameGasVm(address(vm)).lastFrameGas().gasTotalUsed;
+            (bytes32[] memory allowReadsTwoHop,) = vm.accesses(address(benchExec));
+            assertTrue(_containsSlot(allowReadsTwoHop, allowSlot));
+
+            vm.revertToState(baseSnap);
+            vm.prank(owner);
+            benchExec.setAllowCanonicalMinipoolCodehash(true);
+            vm.record();
+            vm.prank(operator);
+            benchExec.executeAtomicBurnWstethTwoHopPacked1(
+                _EKUBO_ETH_WSTETH_CONFIG, target, tw[0], tw[1], tw[2], tw[3]
+            );
+            twoHopCanonGas = IFrameGasVm(address(vm)).lastFrameGas().gasTotalUsed;
+            (bytes32[] memory canonReadsTwoHop,) = vm.accesses(address(benchExec));
+            assertFalse(_containsSlot(canonReadsTwoHop, allowSlot));
+            assertGt(
+                twoHopAllowGas,
+                twoHopCanonGas + 2_000,
+                "Canonical EXTCODEHASH must save > 2k gas on WstethTwoHopPacked1"
+            );
+        }
+
+        console2.log(
+            string.concat(
+                label,
+                " EkuboPacked1 allow=",
+                vm.toString(ekuboAllowGas),
+                " canon=",
+                vm.toString(ekuboCanonGas),
+                " saved=",
+                vm.toString(ekuboAllowGas - ekuboCanonGas)
+            )
+        );
+        console2.log(
+            string.concat(
+                label,
+                " TwoHopPacked1 allow=",
+                vm.toString(twoHopAllowGas),
+                " canon=",
+                vm.toString(twoHopCanonGas),
+                " saved=",
+                vm.toString(twoHopAllowGas - twoHopCanonGas)
             )
         );
     }

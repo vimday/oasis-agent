@@ -688,6 +688,92 @@ _EIP4895_PROBE_EVENT_ROW_KEYS = frozenset(
         "lag_blocks",
     }
 )
+_INFLOW_TAXONOMY_SCHEMA = "oasis.reth-inflow-taxonomy-probe.v1"
+_INFLOW_TAXONOMY_SOURCE_CLASSES = (
+    "megapool",
+    "node_distributor",
+    "minipool_rewards_sweep",
+    "minipool_full_exit",
+    "deposit_pool",
+    "smoothing_pool",
+    "other",
+)
+_INFLOW_TAXONOMY_SOURCE_CLASS_SET = frozenset(_INFLOW_TAXONOMY_SOURCE_CLASSES)
+_INFLOW_TAXONOMY_NON_MINIPOOL_CLASSES = (
+    "megapool",
+    "node_distributor",
+    "deposit_pool",
+    "smoothing_pool",
+    "other",
+)
+_INFLOW_TAXONOMY_BLOCK_SPAN_MIN = 1
+_INFLOW_TAXONOMY_BLOCK_SPAN_MAX = 20_000
+_INFLOW_TAXONOMY_REWARDS_MAX_WEI = 8 * 10**18
+_INFLOW_TAXONOMY_MAX_TOP_SENDERS = 20
+_INFLOW_TAXONOMY_PROVENANCE_KEYS = frozenset(
+    {
+        "chain_id",
+        "rpc_url_redacted",
+        "rocket_storage_address",
+        "minipool_manager_address",
+        "deposit_pool_address",
+        "smoothing_pool_address",
+        "megapool_manager_address",
+        "reth_address",
+        "multicall3_address",
+        "from_block",
+        "to_block",
+        "to_block_hash",
+        "to_block_timestamp",
+        "block_span",
+        "requests_used",
+        "rpc_cost_usd_micros",
+        "evidence_count",
+        "evidence_digest_sha256",
+    }
+)
+_INFLOW_TAXONOMY_SUMMARY_KEYS = frozenset(
+    {
+        "total_ether_deposited_events",
+        "total_unique_senders",
+        "total_deposited_eth_wei",
+        "total_tokens_burned_events",
+        "total_burned_eth_wei",
+        "same_tx_burn_bundled_events",
+        "same_tx_burn_bundled_share_bps",
+        "same_block_burn_events",
+        "same_block_burn_share_bps",
+        "distribute_noarg_events",
+        "distribute_noarg_event_share_bps",
+        "distribute_noarg_eth_wei",
+        "distribute_noarg_eth_share_bps",
+        "dominant_event_source",
+        "dominant_eth_source",
+    }
+)
+_INFLOW_TAXONOMY_CLASS_ROW_KEYS = frozenset(
+    {
+        "events_count",
+        "unique_senders",
+        "event_share_bps",
+        "total_eth_wei",
+        "eth_share_bps",
+        "same_tx_burn_bundled_count",
+        "same_tx_burn_share_bps",
+        "same_block_burn_count",
+        "max_event_eth_wei",
+    }
+)
+_INFLOW_TAXONOMY_TOP_SENDER_KEYS = frozenset(
+    {
+        "address",
+        "source_class",
+        "events_count",
+        "total_eth_wei",
+        "same_tx_burn_bundled_count",
+        "max_event_eth_wei",
+    }
+)
 _GWEI_DECIMAL_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -6846,6 +6932,455 @@ def _ingest_reth_eip4895_probe(path: Path) -> dict[str, Any]:
     }
 
 
+def _validate_inflow_taxonomy_provenance(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _INFLOW_TAXONOMY_PROVENANCE_KEYS:
+        raise ValueError(f"{label} must carry exact provenance keys")
+    chain_id = _reth_req_nonneg_int(raw, "chain_id", label)
+    if chain_id != 1:
+        raise ValueError(f"{label}.chain_id must be 1")
+    rpc_url = _validate_clean_nonempty_str(raw.get("rpc_url_redacted"), f"{label}.rpc_url_redacted")
+    if not rpc_url.startswith("https://") or any(ch.isspace() or ch in "?#@" for ch in rpc_url):
+        raise ValueError(f"{label}.rpc_url_redacted must be a redacted https URL")
+    if raw.get("rocket_storage_address") != _DEPOSIT_PROBE_ROCKET_STORAGE:
+        raise ValueError(f"{label}.rocket_storage_address mismatch")
+    resolved_out: dict[str, str] = {}
+    for field in (
+        "minipool_manager_address",
+        "deposit_pool_address",
+        "smoothing_pool_address",
+        "megapool_manager_address",
+    ):
+        addr = raw.get(field)
+        if (
+            type(addr) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(addr) is None
+            or addr == _DEPOSIT_PROBE_ZERO_ADDR
+        ):
+            raise ValueError(f"{label}.{field} must be a non-zero lowercase hex address")
+        resolved_out[field] = addr
+    if resolved_out["deposit_pool_address"] == resolved_out["smoothing_pool_address"]:
+        raise ValueError(f"{label} deposit_pool_address and smoothing_pool_address must differ")
+    if raw.get("reth_address") != _DEPOSIT_PROBE_RETH_ADDRESS:
+        raise ValueError(f"{label}.reth_address mismatch")
+    if raw.get("multicall3_address") != _MINIPOOL_SCAN_MULTICALL3:
+        raise ValueError(f"{label}.multicall3_address mismatch")
+    from_block = _reth_req_nonneg_int(raw, "from_block", label)
+    to_block = _reth_req_nonneg_int(raw, "to_block", label)
+    if from_block > to_block:
+        raise ValueError(f"{label}.from_block exceeds to_block")
+    to_hash = raw.get("to_block_hash")
+    if (
+        type(to_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(to_hash) is None
+        or to_hash == _DEPOSIT_PROBE_ZERO_HASH32
+    ):
+        raise ValueError(f"{label}.to_block_hash must be a non-zero lowercase 32-byte hex hash")
+    to_ts = _reth_req_nonneg_int(raw, "to_block_timestamp", label)
+    if to_ts < 1:
+        raise ValueError(f"{label}.to_block_timestamp must be >= 1")
+    block_span = _reth_req_nonneg_int(raw, "block_span", label)
+    if (
+        not (_INFLOW_TAXONOMY_BLOCK_SPAN_MIN <= block_span <= _INFLOW_TAXONOMY_BLOCK_SPAN_MAX)
+        or block_span != to_block - from_block + 1
+    ):
+        raise ValueError(f"{label}.block_span invalid or conflicts with from_block..to_block")
+    requests_used = _reth_req_nonneg_int(raw, "requests_used", label)
+    if requests_used < 1:
+        raise ValueError(f"{label}.requests_used must be >= 1")
+    rpc_cost = _reth_req_nonneg_int(raw, "rpc_cost_usd_micros", label)
+    if rpc_cost != 0:
+        raise ValueError(f"{label}.rpc_cost_usd_micros must be 0")
+    evidence_count = _reth_req_nonneg_int(raw, "evidence_count", label)
+    if evidence_count != requests_used:
+        raise ValueError(f"{label}.evidence_count must equal requests_used")
+    evidence_digest = _reth_req_sha256(raw, "evidence_digest_sha256", label)
+    return {
+        "chain_id": 1,
+        "rpc_url_redacted": rpc_url,
+        "rocket_storage_address": _DEPOSIT_PROBE_ROCKET_STORAGE,
+        "minipool_manager_address": resolved_out["minipool_manager_address"],
+        "deposit_pool_address": resolved_out["deposit_pool_address"],
+        "smoothing_pool_address": resolved_out["smoothing_pool_address"],
+        "megapool_manager_address": resolved_out["megapool_manager_address"],
+        "reth_address": _DEPOSIT_PROBE_RETH_ADDRESS,
+        "multicall3_address": _MINIPOOL_SCAN_MULTICALL3,
+        "from_block": from_block,
+        "to_block": to_block,
+        "to_block_hash": to_hash,
+        "to_block_timestamp": to_ts,
+        "block_span": block_span,
+        "requests_used": requests_used,
+        "rpc_cost_usd_micros": 0,
+        "evidence_count": evidence_count,
+        "evidence_digest_sha256": evidence_digest,
+    }
+
+
+def _inflow_taxonomy_dominant_sources(
+    by_source_class: dict[str, dict[str, Any]],
+) -> tuple[str | None, str | None]:
+    best_event_cls: str | None = None
+    best_event_cnt = 0
+    best_eth_cls: str | None = None
+    best_eth_wei = 0
+    for cls in _INFLOW_TAXONOMY_SOURCE_CLASSES:
+        row = by_source_class[cls]
+        ev_cnt = row["events_count"]
+        eth_wei = int(row["total_eth_wei"], 10)
+        if ev_cnt > best_event_cnt:
+            best_event_cnt = ev_cnt
+            best_event_cls = cls
+        if eth_wei > best_eth_wei:
+            best_eth_wei = eth_wei
+            best_eth_cls = cls
+    return best_event_cls, best_eth_cls
+
+
+def _validate_inflow_taxonomy_body(
+    raw_summary: Any,
+    raw_by_class: Any,
+    raw_top_senders: Any,
+    *,
+    deposit_pool_address: str,
+    smoothing_pool_address: str,
+    label: str,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    s_label = f"{label}.summary"
+    c_label = f"{label}.by_source_class"
+    t_label = f"{label}.top_senders"
+    if not isinstance(raw_summary, dict) or set(raw_summary) != _INFLOW_TAXONOMY_SUMMARY_KEYS:
+        raise ValueError(f"{s_label} must carry exact summary keys")
+    if not isinstance(raw_by_class, dict) or set(raw_by_class) != _INFLOW_TAXONOMY_SOURCE_CLASS_SET:
+        raise ValueError(f"{c_label} must carry exact 7 source_class keys")
+    if not isinstance(raw_top_senders, list):
+        raise ValueError(f"{t_label} must be a list")
+
+    total_events = _reth_req_nonneg_int(raw_summary, "total_ether_deposited_events", s_label)
+    total_unique = _reth_req_nonneg_int(raw_summary, "total_unique_senders", s_label)
+    total_dep_wei_s = _reth_req_uint_str(raw_summary, "total_deposited_eth_wei", s_label)
+    total_burn_events = _reth_req_nonneg_int(raw_summary, "total_tokens_burned_events", s_label)
+    total_burn_wei_s = _reth_req_uint_str(raw_summary, "total_burned_eth_wei", s_label)
+    same_tx_events = _reth_req_nonneg_int(raw_summary, "same_tx_burn_bundled_events", s_label)
+    same_tx_bps = _reth_req_bps_int(raw_summary, "same_tx_burn_bundled_share_bps", s_label)
+    same_blk_events = _reth_req_nonneg_int(raw_summary, "same_block_burn_events", s_label)
+    same_blk_bps = _reth_req_bps_int(raw_summary, "same_block_burn_share_bps", s_label)
+    noarg_events = _reth_req_nonneg_int(raw_summary, "distribute_noarg_events", s_label)
+    noarg_ev_bps = _reth_req_bps_int(raw_summary, "distribute_noarg_event_share_bps", s_label)
+    noarg_wei_s = _reth_req_uint_str(raw_summary, "distribute_noarg_eth_wei", s_label)
+    noarg_eth_bps = _reth_req_bps_int(raw_summary, "distribute_noarg_eth_share_bps", s_label)
+    dom_event = raw_summary.get("dominant_event_source")
+    dom_eth = raw_summary.get("dominant_eth_source")
+    if dom_event is not None and (
+        type(dom_event) is not str or dom_event not in _INFLOW_TAXONOMY_SOURCE_CLASS_SET
+    ):
+        raise ValueError(f"{s_label}.dominant_event_source invalid")
+    if dom_eth is not None and (
+        type(dom_eth) is not str or dom_eth not in _INFLOW_TAXONOMY_SOURCE_CLASS_SET
+    ):
+        raise ValueError(f"{s_label}.dominant_eth_source invalid")
+
+    total_dep_wei = int(total_dep_wei_s, 10)
+    total_burn_wei = int(total_burn_wei_s, 10)
+    noarg_wei = int(noarg_wei_s, 10)
+    if (
+        total_unique > total_events
+        or (total_unique == 0) != (total_events == 0)
+        or (total_events == 0 and total_dep_wei != 0)
+        or (total_burn_events == 0 and total_burn_wei != 0)
+        or not (0 <= same_tx_events <= same_blk_events <= total_events)
+        or (total_burn_events == 0 and (same_tx_events != 0 or same_blk_events != 0))
+        or same_tx_bps != _inflow_share_bps(same_tx_events, total_events)
+        or same_blk_bps != _inflow_share_bps(same_blk_events, total_events)
+        or noarg_events > total_events
+        or noarg_wei > total_dep_wei
+        or noarg_ev_bps != _inflow_share_bps(noarg_events, total_events)
+        or noarg_eth_bps != _inflow_share_bps(noarg_wei, total_dep_wei)
+    ):
+        raise ValueError(f"{s_label} summary invariants violated")
+
+    by_class_out: dict[str, dict[str, Any]] = {}
+    sum_events = 0
+    sum_eth_wei = 0
+    sum_same_tx = 0
+    sum_same_blk = 0
+
+    for cls in _INFLOW_TAXONOMY_SOURCE_CLASSES:
+        row = raw_by_class[cls]
+        r_label = f"{c_label}.{cls}"
+        if not isinstance(row, dict) or set(row) != _INFLOW_TAXONOMY_CLASS_ROW_KEYS:
+            raise ValueError(f"{r_label} must carry exact class row keys")
+        ev_cnt = _reth_req_nonneg_int(row, "events_count", r_label)
+        u_cnt = _reth_req_nonneg_int(row, "unique_senders", r_label)
+        ev_bps = _reth_req_bps_int(row, "event_share_bps", r_label)
+        eth_s = _reth_req_uint_str(row, "total_eth_wei", r_label)
+        eth_bps = _reth_req_bps_int(row, "eth_share_bps", r_label)
+        tx_cnt = _reth_req_nonneg_int(row, "same_tx_burn_bundled_count", r_label)
+        tx_bps = _reth_req_bps_int(row, "same_tx_burn_share_bps", r_label)
+        blk_cnt = _reth_req_nonneg_int(row, "same_block_burn_count", r_label)
+        max_s = _reth_req_uint_str(row, "max_event_eth_wei", r_label)
+
+        eth_val = int(eth_s, 10)
+        max_val = int(max_s, 10)
+        if (
+            u_cnt > ev_cnt
+            or (u_cnt == 0) != (ev_cnt == 0)
+            or ev_bps != _inflow_share_bps(ev_cnt, total_events)
+            or eth_bps != _inflow_share_bps(eth_val, total_dep_wei)
+            or not (0 <= tx_cnt <= blk_cnt <= ev_cnt)
+            or tx_bps != _inflow_share_bps(tx_cnt, ev_cnt)
+            or (ev_cnt == 0 and (eth_val != 0 or max_val != 0))
+            or (ev_cnt > 0 and not (max_val <= eth_val <= max_val * ev_cnt))
+            or (ev_cnt == 1 and max_val != eth_val)
+            or (cls in {"deposit_pool", "smoothing_pool"} and u_cnt > 1)
+            or (cls == "minipool_rewards_sweep" and max_val >= _INFLOW_TAXONOMY_REWARDS_MAX_WEI)
+            or (
+                cls == "minipool_full_exit"
+                and ev_cnt > 0
+                and (
+                    max_val < _INFLOW_TAXONOMY_REWARDS_MAX_WEI
+                    or eth_val < ev_cnt * _INFLOW_TAXONOMY_REWARDS_MAX_WEI
+                )
+            )
+        ):
+            raise ValueError(f"{r_label} invariants violated")
+
+        sum_events += ev_cnt
+        sum_eth_wei += eth_val
+        sum_same_tx += tx_cnt
+        sum_same_blk += blk_cnt
+        by_class_out[cls] = {
+            "events_count": ev_cnt,
+            "unique_senders": u_cnt,
+            "event_share_bps": ev_bps,
+            "total_eth_wei": eth_s,
+            "eth_share_bps": eth_bps,
+            "same_tx_burn_bundled_count": tx_cnt,
+            "same_tx_burn_share_bps": tx_bps,
+            "same_block_burn_count": blk_cnt,
+            "max_event_eth_wei": max_s,
+        }
+
+    if (
+        sum_events != total_events
+        or sum_eth_wei != total_dep_wei
+        or sum_same_tx != same_tx_events
+        or sum_same_blk != same_blk_events
+    ):
+        raise ValueError(f"{c_label} totals conflict with summary")
+
+    non_mp_unique = sum(
+        by_class_out[cls]["unique_senders"] for cls in _INFLOW_TAXONOMY_NON_MINIPOOL_CLASSES
+    )
+    mp_sweep_u = by_class_out["minipool_rewards_sweep"]["unique_senders"]
+    mp_exit_u = by_class_out["minipool_full_exit"]["unique_senders"]
+    if not (
+        non_mp_unique + max(mp_sweep_u, mp_exit_u)
+        <= total_unique
+        <= non_mp_unique + mp_sweep_u + mp_exit_u
+    ):
+        raise ValueError(f"{s_label}.total_unique_senders conflicts with by_source_class")
+
+    exp_noarg_events = (
+        by_class_out["megapool"]["events_count"] + by_class_out["node_distributor"]["events_count"]
+    )
+    exp_noarg_wei = int(by_class_out["megapool"]["total_eth_wei"], 10) + int(
+        by_class_out["node_distributor"]["total_eth_wei"], 10
+    )
+    if noarg_events != exp_noarg_events or noarg_wei != exp_noarg_wei:
+        raise ValueError(
+            f"{s_label} distribute_noarg totals conflict with megapool+node_distributor"
+        )
+
+    exp_dom_event, exp_dom_eth = _inflow_taxonomy_dominant_sources(by_class_out)
+    if dom_event != exp_dom_event or dom_eth != exp_dom_eth:
+        raise ValueError(f"{s_label} dominant sources conflict with by_source_class")
+
+    expected_top_len = min(total_unique, _INFLOW_TAXONOMY_MAX_TOP_SENDERS)
+    if len(raw_top_senders) != expected_top_len:
+        raise ValueError(f"{t_label} length {len(raw_top_senders)} != expected {expected_top_len}")
+
+    top_out: list[dict[str, Any]] = []
+    prev_key: tuple[int, int, str] | None = None
+    seen_addrs: set[str] = set()
+    t_sum_ev = 0
+    t_sum_eth = 0
+    t_sum_tx = 0
+    t_cnt_cls: dict[str, int] = dict.fromkeys(_INFLOW_TAXONOMY_SOURCE_CLASSES, 0)
+    t_ev_cls: dict[str, int] = dict.fromkeys(_INFLOW_TAXONOMY_SOURCE_CLASSES, 0)
+    t_eth_cls: dict[str, int] = dict.fromkeys(_INFLOW_TAXONOMY_SOURCE_CLASSES, 0)
+    t_tx_cls: dict[str, int] = dict.fromkeys(_INFLOW_TAXONOMY_SOURCE_CLASSES, 0)
+    t_max_cls: dict[str, int] = dict.fromkeys(_INFLOW_TAXONOMY_SOURCE_CLASSES, 0)
+
+    for idx, row in enumerate(raw_top_senders):
+        r_label = f"{t_label}[{idx}]"
+        if not isinstance(row, dict) or set(row) != _INFLOW_TAXONOMY_TOP_SENDER_KEYS:
+            raise ValueError(f"{r_label} must carry exact top_sender keys")
+        addr = row.get("address")
+        src_cls = row.get("source_class")
+        ev_cnt = _reth_req_nonneg_int(row, "events_count", r_label)
+        eth_s = _reth_req_uint_str(row, "total_eth_wei", r_label)
+        tx_cnt = _reth_req_nonneg_int(row, "same_tx_burn_bundled_count", r_label)
+        max_s = _reth_req_uint_str(row, "max_event_eth_wei", r_label)
+        eth_val = int(eth_s, 10)
+        max_val = int(max_s, 10)
+        if (
+            type(addr) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(addr) is None
+            or addr == _DEPOSIT_PROBE_ZERO_ADDR
+            or addr in seen_addrs
+            or type(src_cls) is not str
+            or src_cls not in _INFLOW_TAXONOMY_SOURCE_CLASS_SET
+            or ev_cnt < 1
+            or tx_cnt > ev_cnt
+            or (total_burn_events == 0 and tx_cnt != 0)
+            or (addr == deposit_pool_address) != (src_cls == "deposit_pool")
+            or (addr == smoothing_pool_address) != (src_cls == "smoothing_pool")
+            or not (max_val <= eth_val <= max_val * ev_cnt)
+            or (ev_cnt == 1 and max_val != eth_val)
+            or (src_cls == "minipool_full_exit" and max_val < _INFLOW_TAXONOMY_REWARDS_MAX_WEI)
+            or (src_cls == "minipool_rewards_sweep" and max_val >= _INFLOW_TAXONOMY_REWARDS_MAX_WEI)
+        ):
+            raise ValueError(f"{r_label} invariants violated")
+        sort_key = (-eth_val, -ev_cnt, addr)
+        if prev_key is not None and sort_key <= prev_key:
+            raise ValueError(f"{t_label} must be strictly ordered by (-total_eth_wei,-events,addr)")
+        prev_key = sort_key
+        seen_addrs.add(addr)
+        t_sum_ev += ev_cnt
+        t_sum_eth += eth_val
+        t_sum_tx += tx_cnt
+        t_cnt_cls[src_cls] += 1
+        t_ev_cls[src_cls] += ev_cnt
+        t_eth_cls[src_cls] += eth_val
+        t_tx_cls[src_cls] += tx_cnt
+        if max_val > t_max_cls[src_cls]:
+            t_max_cls[src_cls] = max_val
+        top_out.append(
+            {
+                "address": addr,
+                "source_class": src_cls,
+                "events_count": ev_cnt,
+                "total_eth_wei": eth_s,
+                "same_tx_burn_bundled_count": tx_cnt,
+                "max_event_eth_wei": max_s,
+            }
+        )
+
+    mp_tot_ev = (
+        by_class_out["minipool_rewards_sweep"]["events_count"]
+        + by_class_out["minipool_full_exit"]["events_count"]
+    )
+    mp_tot_eth = int(by_class_out["minipool_rewards_sweep"]["total_eth_wei"], 10) + int(
+        by_class_out["minipool_full_exit"]["total_eth_wei"], 10
+    )
+    mp_tot_tx = (
+        by_class_out["minipool_rewards_sweep"]["same_tx_burn_bundled_count"]
+        + by_class_out["minipool_full_exit"]["same_tx_burn_bundled_count"]
+    )
+    if total_unique <= _INFLOW_TAXONOMY_MAX_TOP_SENDERS:
+        if t_sum_ev != total_events or t_sum_eth != total_dep_wei or t_sum_tx != same_tx_events:
+            raise ValueError(f"{t_label} totals conflict with summary")
+        for cls in _INFLOW_TAXONOMY_NON_MINIPOOL_CLASSES:
+            c_row = by_class_out[cls]
+            if (
+                t_cnt_cls[cls] != c_row["unique_senders"]
+                or t_ev_cls[cls] != c_row["events_count"]
+                or t_eth_cls[cls] != int(c_row["total_eth_wei"], 10)
+                or t_tx_cls[cls] != c_row["same_tx_burn_bundled_count"]
+                or t_max_cls[cls] != int(c_row["max_event_eth_wei"], 10)
+            ):
+                raise ValueError(f"{t_label} class {cls} conflicts with by_source_class")
+        if (
+            t_cnt_cls["minipool_full_exit"] != by_class_out["minipool_full_exit"]["unique_senders"]
+            or t_cnt_cls["minipool_rewards_sweep"]
+            > by_class_out["minipool_rewards_sweep"]["unique_senders"]
+            or t_ev_cls["minipool_rewards_sweep"] + t_ev_cls["minipool_full_exit"] != mp_tot_ev
+            or t_eth_cls["minipool_rewards_sweep"] + t_eth_cls["minipool_full_exit"] != mp_tot_eth
+            or t_tx_cls["minipool_rewards_sweep"] + t_tx_cls["minipool_full_exit"] != mp_tot_tx
+        ):
+            raise ValueError(f"{t_label} minipool totals conflict with by_source_class")
+    else:
+        if t_sum_ev > total_events or t_sum_eth > total_dep_wei or t_sum_tx > same_tx_events:
+            raise ValueError(f"{t_label} sums exceed summary totals")
+        for cls in _INFLOW_TAXONOMY_NON_MINIPOOL_CLASSES:
+            c_row = by_class_out[cls]
+            if (
+                t_cnt_cls[cls] > c_row["unique_senders"]
+                or t_ev_cls[cls] > c_row["events_count"]
+                or t_eth_cls[cls] > int(c_row["total_eth_wei"], 10)
+                or t_tx_cls[cls] > c_row["same_tx_burn_bundled_count"]
+                or t_max_cls[cls] > int(c_row["max_event_eth_wei"], 10)
+            ):
+                raise ValueError(f"{t_label} class {cls} exceeds by_source_class")
+        if (
+            t_cnt_cls["minipool_full_exit"] > by_class_out["minipool_full_exit"]["unique_senders"]
+            or t_cnt_cls["minipool_rewards_sweep"]
+            > by_class_out["minipool_rewards_sweep"]["unique_senders"]
+            or t_ev_cls["minipool_rewards_sweep"] + t_ev_cls["minipool_full_exit"] > mp_tot_ev
+            or t_eth_cls["minipool_rewards_sweep"] + t_eth_cls["minipool_full_exit"] > mp_tot_eth
+            or t_tx_cls["minipool_rewards_sweep"] + t_tx_cls["minipool_full_exit"] > mp_tot_tx
+        ):
+            raise ValueError(f"{t_label} minipool totals exceed by_source_class")
+
+    summary_out = {
+        "total_ether_deposited_events": total_events,
+        "total_unique_senders": total_unique,
+        "total_deposited_eth_wei": total_dep_wei_s,
+        "total_tokens_burned_events": total_burn_events,
+        "total_burned_eth_wei": total_burn_wei_s,
+        "same_tx_burn_bundled_events": same_tx_events,
+        "same_tx_burn_bundled_share_bps": same_tx_bps,
+        "same_block_burn_events": same_blk_events,
+        "same_block_burn_share_bps": same_blk_bps,
+        "distribute_noarg_events": noarg_events,
+        "distribute_noarg_event_share_bps": noarg_ev_bps,
+        "distribute_noarg_eth_wei": noarg_wei_s,
+        "distribute_noarg_eth_share_bps": noarg_eth_bps,
+        "dominant_event_source": dom_event,
+        "dominant_eth_source": dom_eth,
+    }
+    return summary_out, by_class_out, top_out
+
+
+def _ingest_reth_inflow_taxonomy(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(path, hash_key="report_sha256", label="reth inflow taxonomy")
+    _require_nested_non_authority(doc, "reth inflow taxonomy", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth inflow taxonomy")
+    label = "reth_inflow_taxonomy"
+    if doc.get("schema") != _INFLOW_TAXONOMY_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_INFLOW_TAXONOMY_SCHEMA!r}")
+    provenance = _validate_inflow_taxonomy_provenance(doc.get("provenance"), f"{label}.provenance")
+    if "evidence" in doc:
+        raw_ev = doc["evidence"]
+        if (
+            not isinstance(raw_ev, list)
+            or len(raw_ev) != provenance["evidence_count"]
+            or sha256_hex(canonical_json(raw_ev)) != provenance["evidence_digest_sha256"]
+        ):
+            raise ValueError(f"{label}.evidence conflicts with provenance evidence digest/count")
+    summary, by_source_class, top_senders = _validate_inflow_taxonomy_body(
+        doc.get("summary"),
+        doc.get("by_source_class"),
+        doc.get("top_senders"),
+        deposit_pool_address=provenance["deposit_pool_address"],
+        smoothing_pool_address=provenance["smoothing_pool_address"],
+        label=label,
+    )
+    return {
+        "available": True,
+        "schema": _INFLOW_TAXONOMY_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "provenance": provenance,
+        "summary": summary,
+        "by_source_class": by_source_class,
+        "top_senders": top_senders,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -6873,6 +7408,7 @@ def run_radar(
     reth_deposit_probe_json: Path | None = None,
     reth_minipool_scan_json: Path | None = None,
     reth_eip4895_probe_json: Path | None = None,
+    reth_inflow_taxonomy_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -6942,6 +7478,11 @@ def run_radar(
     reth_eip4895_probe_report = (
         _ingest_reth_eip4895_probe(reth_eip4895_probe_json)
         if reth_eip4895_probe_json is not None
+        else None
+    )
+    reth_inflow_taxonomy_report = (
+        _ingest_reth_inflow_taxonomy(reth_inflow_taxonomy_json)
+        if reth_inflow_taxonomy_json is not None
         else None
     )
 
@@ -7014,6 +7555,8 @@ def run_radar(
         report["reth_minipool_scan"] = reth_minipool_scan_report
     if reth_eip4895_probe_report is not None:
         report["reth_eip4895_probe"] = reth_eip4895_probe_report
+    if reth_inflow_taxonomy_report is not None:
+        report["reth_inflow_taxonomy"] = reth_inflow_taxonomy_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -7062,6 +7605,8 @@ def run_radar(
         manifest["reth_minipool_scan_sha256"] = reth_minipool_scan_report["report_sha256"]
     if reth_eip4895_probe_report is not None:
         manifest["reth_eip4895_probe_sha256"] = reth_eip4895_probe_report["report_sha256"]
+    if reth_inflow_taxonomy_report is not None:
+        manifest["reth_inflow_taxonomy_sha256"] = reth_inflow_taxonomy_report["report_sha256"]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -7192,6 +7737,15 @@ def build_parser() -> argparse.ArgumentParser:
             "probe report JSON (oasis.reth-eip4895-withdrawal-probe.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-inflow-taxonomy-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional read-only Ethereum Mainnet rETH EtherDeposited multi-source inflow "
+            "taxonomy probe report JSON (oasis.reth-inflow-taxonomy-probe.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -7221,6 +7775,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_deposit_probe_json=args.reth_deposit_probe_json,
             reth_minipool_scan_json=args.reth_minipool_scan_json,
             reth_eip4895_probe_json=args.reth_eip4895_probe_json,
+            reth_inflow_taxonomy_json=args.reth_inflow_taxonomy_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)

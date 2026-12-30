@@ -472,6 +472,82 @@ const eip4895ProbeCaptureLagKeys = [
   "within_5_block_capture_share_bps",
   "lag_blocks_stats",
 ];
+const inflowTaxonomySourceClasses = [
+  "megapool",
+  "node_distributor",
+  "minipool_rewards_sweep",
+  "minipool_full_exit",
+  "deposit_pool",
+  "smoothing_pool",
+  "other",
+];
+const inflowTaxonomySourceClassSet = new Set(inflowTaxonomySourceClasses);
+const inflowTaxonomyNonMinipoolClasses = [
+  "megapool",
+  "node_distributor",
+  "deposit_pool",
+  "smoothing_pool",
+  "other",
+];
+const inflowTaxonomyRewardsMaxWei = 8_000_000_000_000_000_000n;
+const inflowTaxonomyMaxTopSenders = 20;
+const inflowTaxonomyMaxBlockSpan = 20_000;
+const inflowTaxonomyProvenanceKeys = [
+  "chain_id",
+  "rpc_url_redacted",
+  "rocket_storage_address",
+  "minipool_manager_address",
+  "deposit_pool_address",
+  "smoothing_pool_address",
+  "megapool_manager_address",
+  "reth_address",
+  "multicall3_address",
+  "from_block",
+  "to_block",
+  "to_block_hash",
+  "to_block_timestamp",
+  "block_span",
+  "requests_used",
+  "rpc_cost_usd_micros",
+  "evidence_count",
+  "evidence_digest_sha256",
+];
+const inflowTaxonomySummaryKeys = [
+  "total_ether_deposited_events",
+  "total_unique_senders",
+  "total_deposited_eth_wei",
+  "total_tokens_burned_events",
+  "total_burned_eth_wei",
+  "same_tx_burn_bundled_events",
+  "same_tx_burn_bundled_share_bps",
+  "same_block_burn_events",
+  "same_block_burn_share_bps",
+  "distribute_noarg_events",
+  "distribute_noarg_event_share_bps",
+  "distribute_noarg_eth_wei",
+  "distribute_noarg_eth_share_bps",
+  "dominant_event_source",
+  "dominant_eth_source",
+];
+const inflowTaxonomyClassRowKeys = [
+  "events_count",
+  "unique_senders",
+  "event_share_bps",
+  "total_eth_wei",
+  "eth_share_bps",
+  "same_tx_burn_bundled_count",
+  "same_tx_burn_share_bps",
+  "same_block_burn_count",
+  "max_event_eth_wei",
+];
+const inflowTaxonomyTopSenderKeys = [
+  "address",
+  "source_class",
+  "events_count",
+  "total_eth_wei",
+  "same_tx_burn_bundled_count",
+  "max_event_eth_wei",
+];
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -523,6 +599,10 @@ function closeoutShareBpsOrNull(count, total) {
 
 function inflowShareBps(count, total) {
   return total <= 0 ? 0 : Math.floor((count * 10_000) / total);
+}
+
+function inflowWeiShareBps(wei, totalWei) {
+  return totalWei <= 0n ? 0 : Number((wei * 10_000n) / totalWei);
 }
 
 function formatWeiToEth6(weiStr) {
@@ -2712,6 +2792,349 @@ function isValidEip4895Probe(section) {
   return true;
 }
 
+function isValidInflowTaxonomy(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.provenance == null &&
+      section.summary == null &&
+      section.by_source_class == null &&
+      section.top_senders == null;
+  }
+  if (
+    section.schema !== "oasis.reth-inflow-taxonomy-probe.v1" ||
+    !isSha256(section.report_sha256)
+  ) {
+    return false;
+  }
+
+  const prov = section.provenance;
+  if (
+    !hasExactKeys(prov, inflowTaxonomyProvenanceKeys) ||
+    prov.chain_id !== 1 ||
+    typeof prov.rpc_url_redacted !== "string" ||
+    !prov.rpc_url_redacted.startsWith("https://") ||
+    /[\s?#@]/.test(prov.rpc_url_redacted) ||
+    prov.rocket_storage_address !== depositProbeRocketStorage ||
+    prov.reth_address !== depositProbeRethAddress ||
+    prov.multicall3_address !== minipoolScanMulticall3 ||
+    !isNonNegSafeInt(prov.from_block) ||
+    !isNonNegSafeInt(prov.to_block) ||
+    prov.from_block > prov.to_block ||
+    typeof prov.to_block_hash !== "string" ||
+    !lowerHash32Pattern.test(prov.to_block_hash) ||
+    prov.to_block_hash === depositProbeZeroHash32 ||
+    !isPosSafeInt(prov.to_block_timestamp) ||
+    !isPosSafeInt(prov.block_span) ||
+    prov.block_span > inflowTaxonomyMaxBlockSpan ||
+    prov.block_span !== prov.to_block - prov.from_block + 1 ||
+    !isPosSafeInt(prov.requests_used) ||
+    prov.rpc_cost_usd_micros !== 0 ||
+    !isPosSafeInt(prov.evidence_count) ||
+    prov.evidence_count !== prov.requests_used ||
+    !isSha256(prov.evidence_digest_sha256)
+  ) {
+    return false;
+  }
+  for (const field of [
+    "minipool_manager_address",
+    "deposit_pool_address",
+    "smoothing_pool_address",
+    "megapool_manager_address",
+  ]) {
+    const addr = prov[field];
+    if (
+      typeof addr !== "string" ||
+      !lowerAddrPattern.test(addr) ||
+      addr === depositProbeZeroAddr
+    ) {
+      return false;
+    }
+  }
+  if (prov.deposit_pool_address === prov.smoothing_pool_address) return false;
+
+  const s = section.summary;
+  const byCls = section.by_source_class;
+  const top = section.top_senders;
+  if (
+    !hasExactKeys(s, inflowTaxonomySummaryKeys) ||
+    !hasExactKeys(byCls, inflowTaxonomySourceClasses) ||
+    !Array.isArray(top)
+  ) {
+    return false;
+  }
+
+  if (
+    !isNonNegSafeInt(s.total_ether_deposited_events) ||
+    !isNonNegSafeInt(s.total_unique_senders) ||
+    s.total_unique_senders > s.total_ether_deposited_events ||
+    (s.total_unique_senders === 0) !== (s.total_ether_deposited_events === 0) ||
+    !isUintStr(s.total_deposited_eth_wei) ||
+    !isNonNegSafeInt(s.total_tokens_burned_events) ||
+    !isUintStr(s.total_burned_eth_wei) ||
+    !isNonNegSafeInt(s.same_tx_burn_bundled_events) ||
+    !isBpsInt(s.same_tx_burn_bundled_share_bps) ||
+    !isNonNegSafeInt(s.same_block_burn_events) ||
+    !isBpsInt(s.same_block_burn_share_bps) ||
+    !isNonNegSafeInt(s.distribute_noarg_events) ||
+    !isBpsInt(s.distribute_noarg_event_share_bps) ||
+    !isUintStr(s.distribute_noarg_eth_wei) ||
+    !isBpsInt(s.distribute_noarg_eth_share_bps) ||
+    (s.dominant_event_source !== null &&
+      (typeof s.dominant_event_source !== "string" ||
+        !inflowTaxonomySourceClassSet.has(s.dominant_event_source))) ||
+    (s.dominant_eth_source !== null &&
+      (typeof s.dominant_eth_source !== "string" ||
+        !inflowTaxonomySourceClassSet.has(s.dominant_eth_source)))
+  ) {
+    return false;
+  }
+
+  const totalEvents = s.total_ether_deposited_events;
+  const totalUnique = s.total_unique_senders;
+  const totalDepWei = BigInt(s.total_deposited_eth_wei);
+  const totalBurnWei = BigInt(s.total_burned_eth_wei);
+  const noargWei = BigInt(s.distribute_noarg_eth_wei);
+  if (
+    (totalEvents === 0 && totalDepWei !== 0n) ||
+    (s.total_tokens_burned_events === 0 && totalBurnWei !== 0n) ||
+    s.same_tx_burn_bundled_events > s.same_block_burn_events ||
+    s.same_block_burn_events > totalEvents ||
+    (s.total_tokens_burned_events === 0 &&
+      (s.same_tx_burn_bundled_events !== 0 || s.same_block_burn_events !== 0)) ||
+    s.same_tx_burn_bundled_share_bps !==
+      inflowShareBps(s.same_tx_burn_bundled_events, totalEvents) ||
+    s.same_block_burn_share_bps !== inflowShareBps(s.same_block_burn_events, totalEvents) ||
+    s.distribute_noarg_events > totalEvents ||
+    noargWei > totalDepWei ||
+    s.distribute_noarg_event_share_bps !==
+      inflowShareBps(s.distribute_noarg_events, totalEvents) ||
+    s.distribute_noarg_eth_share_bps !== inflowWeiShareBps(noargWei, totalDepWei)
+  ) {
+    return false;
+  }
+
+  let sumEvents = 0;
+  let sumEthWei = 0n;
+  let sumSameTx = 0;
+  let sumSameBlk = 0;
+  let bestEventCls = null;
+  let bestEventCnt = 0;
+  let bestEthCls = null;
+  let bestEthWei = 0n;
+
+  for (const cls of inflowTaxonomySourceClasses) {
+    const row = byCls[cls];
+    if (
+      !hasExactKeys(row, inflowTaxonomyClassRowKeys) ||
+      !isNonNegSafeInt(row.events_count) ||
+      !isNonNegSafeInt(row.unique_senders) ||
+      row.unique_senders > row.events_count ||
+      (row.unique_senders === 0) !== (row.events_count === 0) ||
+      !isBpsInt(row.event_share_bps) ||
+      !isUintStr(row.total_eth_wei) ||
+      !isBpsInt(row.eth_share_bps) ||
+      !isNonNegSafeInt(row.same_tx_burn_bundled_count) ||
+      !isBpsInt(row.same_tx_burn_share_bps) ||
+      !isNonNegSafeInt(row.same_block_burn_count) ||
+      !isUintStr(row.max_event_eth_wei)
+    ) {
+      return false;
+    }
+    const evCnt = row.events_count;
+    const ethVal = BigInt(row.total_eth_wei);
+    const maxVal = BigInt(row.max_event_eth_wei);
+    if (
+      row.event_share_bps !== inflowShareBps(evCnt, totalEvents) ||
+      row.eth_share_bps !== inflowWeiShareBps(ethVal, totalDepWei) ||
+      row.same_tx_burn_bundled_count > row.same_block_burn_count ||
+      row.same_block_burn_count > evCnt ||
+      row.same_tx_burn_share_bps !== inflowShareBps(row.same_tx_burn_bundled_count, evCnt) ||
+      (evCnt === 0 && (ethVal !== 0n || maxVal !== 0n)) ||
+      (evCnt > 0 && (maxVal > ethVal || ethVal > maxVal * BigInt(evCnt))) ||
+      (evCnt === 1 && maxVal !== ethVal) ||
+      ((cls === "deposit_pool" || cls === "smoothing_pool") && row.unique_senders > 1) ||
+      (cls === "minipool_rewards_sweep" && maxVal >= inflowTaxonomyRewardsMaxWei) ||
+      (cls === "minipool_full_exit" &&
+        evCnt > 0 &&
+        (maxVal < inflowTaxonomyRewardsMaxWei ||
+          ethVal < BigInt(evCnt) * inflowTaxonomyRewardsMaxWei))
+    ) {
+      return false;
+    }
+    sumEvents += evCnt;
+    sumEthWei += ethVal;
+    sumSameTx += row.same_tx_burn_bundled_count;
+    sumSameBlk += row.same_block_burn_count;
+    if (evCnt > bestEventCnt) {
+      bestEventCnt = evCnt;
+      bestEventCls = cls;
+    }
+    if (ethVal > bestEthWei) {
+      bestEthWei = ethVal;
+      bestEthCls = cls;
+    }
+  }
+
+  if (
+    sumEvents !== totalEvents ||
+    sumEthWei !== totalDepWei ||
+    sumSameTx !== s.same_tx_burn_bundled_events ||
+    sumSameBlk !== s.same_block_burn_events ||
+    s.dominant_event_source !== bestEventCls ||
+    s.dominant_eth_source !== bestEthCls
+  ) {
+    return false;
+  }
+
+  let nonMpUnique = 0;
+  for (const cls of inflowTaxonomyNonMinipoolClasses) {
+    nonMpUnique += byCls[cls].unique_senders;
+  }
+  const mpSweepU = byCls.minipool_rewards_sweep.unique_senders;
+  const mpExitU = byCls.minipool_full_exit.unique_senders;
+  if (
+    totalUnique < nonMpUnique + Math.max(mpSweepU, mpExitU) ||
+    totalUnique > nonMpUnique + mpSweepU + mpExitU ||
+    s.distribute_noarg_events !== byCls.megapool.events_count + byCls.node_distributor.events_count ||
+    noargWei !== BigInt(byCls.megapool.total_eth_wei) + BigInt(byCls.node_distributor.total_eth_wei)
+  ) {
+    return false;
+  }
+
+  const expectedTopLen = Math.min(totalUnique, inflowTaxonomyMaxTopSenders);
+  if (top.length !== expectedTopLen) return false;
+  const seenAddrs = new Set();
+  let prevEth = null;
+  let prevEv = 0;
+  let prevAddr = "";
+  let tSumEv = 0;
+  let tSumEth = 0n;
+  let tSumTx = 0;
+  const tCnt = Object.fromEntries(inflowTaxonomySourceClasses.map(c => [c, 0]));
+  const tEv = Object.fromEntries(inflowTaxonomySourceClasses.map(c => [c, 0]));
+  const tEth = Object.fromEntries(inflowTaxonomySourceClasses.map(c => [c, 0n]));
+  const tTx = Object.fromEntries(inflowTaxonomySourceClasses.map(c => [c, 0]));
+  const tMax = Object.fromEntries(inflowTaxonomySourceClasses.map(c => [c, 0n]));
+
+  for (const row of top) {
+    if (
+      !hasExactKeys(row, inflowTaxonomyTopSenderKeys) ||
+      typeof row.address !== "string" ||
+      !lowerAddrPattern.test(row.address) ||
+      row.address === depositProbeZeroAddr ||
+      seenAddrs.has(row.address) ||
+      typeof row.source_class !== "string" ||
+      !inflowTaxonomySourceClassSet.has(row.source_class) ||
+      !isPosSafeInt(row.events_count) ||
+      !isUintStr(row.total_eth_wei) ||
+      !isNonNegSafeInt(row.same_tx_burn_bundled_count) ||
+      row.same_tx_burn_bundled_count > row.events_count ||
+      (s.total_tokens_burned_events === 0 && row.same_tx_burn_bundled_count !== 0) ||
+      !isUintStr(row.max_event_eth_wei)
+    ) {
+      return false;
+    }
+    if ((row.address === prov.deposit_pool_address) !== (row.source_class === "deposit_pool")) {
+      return false;
+    }
+    if ((row.address === prov.smoothing_pool_address) !== (row.source_class === "smoothing_pool")) {
+      return false;
+    }
+    const ethVal = BigInt(row.total_eth_wei);
+    const maxVal = BigInt(row.max_event_eth_wei);
+    if (
+      maxVal > ethVal ||
+      ethVal > maxVal * BigInt(row.events_count) ||
+      (row.events_count === 1 && maxVal !== ethVal) ||
+      (row.source_class === "minipool_full_exit" && maxVal < inflowTaxonomyRewardsMaxWei) ||
+      (row.source_class === "minipool_rewards_sweep" && maxVal >= inflowTaxonomyRewardsMaxWei)
+    ) {
+      return false;
+    }
+    if (prevEth !== null) {
+      const ordered =
+        ethVal < prevEth ||
+        (ethVal === prevEth && row.events_count < prevEv) ||
+        (ethVal === prevEth && row.events_count === prevEv && row.address > prevAddr);
+      if (!ordered) return false;
+    }
+    prevEth = ethVal;
+    prevEv = row.events_count;
+    prevAddr = row.address;
+    seenAddrs.add(row.address);
+    tSumEv += row.events_count;
+    tSumEth += ethVal;
+    tSumTx += row.same_tx_burn_bundled_count;
+    tCnt[row.source_class] += 1;
+    tEv[row.source_class] += row.events_count;
+    tEth[row.source_class] += ethVal;
+    tTx[row.source_class] += row.same_tx_burn_bundled_count;
+    if (maxVal > tMax[row.source_class]) tMax[row.source_class] = maxVal;
+  }
+
+  const mpTotEv = byCls.minipool_rewards_sweep.events_count + byCls.minipool_full_exit.events_count;
+  const mpTotEth =
+    BigInt(byCls.minipool_rewards_sweep.total_eth_wei) + BigInt(byCls.minipool_full_exit.total_eth_wei);
+  const mpTotTx =
+    byCls.minipool_rewards_sweep.same_tx_burn_bundled_count +
+    byCls.minipool_full_exit.same_tx_burn_bundled_count;
+
+  if (totalUnique <= inflowTaxonomyMaxTopSenders) {
+    if (tSumEv !== totalEvents || tSumEth !== totalDepWei || tSumTx !== s.same_tx_burn_bundled_events) {
+      return false;
+    }
+    for (const cls of inflowTaxonomyNonMinipoolClasses) {
+      const cRow = byCls[cls];
+      if (
+        tCnt[cls] !== cRow.unique_senders ||
+        tEv[cls] !== cRow.events_count ||
+        tEth[cls] !== BigInt(cRow.total_eth_wei) ||
+        tTx[cls] !== cRow.same_tx_burn_bundled_count ||
+        tMax[cls] !== BigInt(cRow.max_event_eth_wei)
+      ) {
+        return false;
+      }
+    }
+    if (
+      tCnt.minipool_full_exit !== byCls.minipool_full_exit.unique_senders ||
+      tCnt.minipool_rewards_sweep > byCls.minipool_rewards_sweep.unique_senders ||
+      tEv.minipool_rewards_sweep + tEv.minipool_full_exit !== mpTotEv ||
+      tEth.minipool_rewards_sweep + tEth.minipool_full_exit !== mpTotEth ||
+      tTx.minipool_rewards_sweep + tTx.minipool_full_exit !== mpTotTx
+    ) {
+      return false;
+    }
+  } else {
+    if (tSumEv > totalEvents || tSumEth > totalDepWei || tSumTx > s.same_tx_burn_bundled_events) {
+      return false;
+    }
+    for (const cls of inflowTaxonomyNonMinipoolClasses) {
+      const cRow = byCls[cls];
+      if (
+        tCnt[cls] > cRow.unique_senders ||
+        tEv[cls] > cRow.events_count ||
+        tEth[cls] > BigInt(cRow.total_eth_wei) ||
+        tTx[cls] > cRow.same_tx_burn_bundled_count ||
+        tMax[cls] > BigInt(cRow.max_event_eth_wei)
+      ) {
+        return false;
+      }
+    }
+    if (
+      tCnt.minipool_full_exit > byCls.minipool_full_exit.unique_senders ||
+      tCnt.minipool_rewards_sweep > byCls.minipool_rewards_sweep.unique_senders ||
+      tEv.minipool_rewards_sweep + tEv.minipool_full_exit > mpTotEv ||
+      tEth.minipool_rewards_sweep + tEth.minipool_full_exit > mpTotEth ||
+      tTx.minipool_rewards_sweep + tTx.minipool_full_exit > mpTotTx
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -2724,6 +3147,7 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_deposit_probe", isValidDepositProbe],
     ["reth_minipool_scan", isValidMinipoolScan],
     ["reth_eip4895_probe", isValidEip4895Probe],
+    ["reth_inflow_taxonomy", isValidInflowTaxonomy],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -3127,6 +3551,7 @@ function renderRethBurn(rethBurn) {
   const dp = rethBurn.reth_deposit_probe ?? null;
   const ms = rethBurn.reth_minipool_scan ?? null;
   const ep = rethBurn.reth_eip4895_probe ?? null;
+  const it = rethBurn.reth_inflow_taxonomy ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -3137,7 +3562,8 @@ function renderRethBurn(rethBurn) {
     ib?.available ||
     dp?.available ||
     ms?.available ||
-    ep?.available
+    ep?.available ||
+    it?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -3435,6 +3861,29 @@ function renderRethBurn(rethBurn) {
       {
         label: "EIP-4895 Causal Deposit+Burn Capture (H+0 / H+1)",
         value: `H+0 ${formatBpsPct(lag.same_block_capture_share_bps)} · H+1 ${formatBpsPct(lag.within_1_block_capture_share_bps)} · H+5 ${formatBpsPct(lag.within_5_block_capture_share_bps)} (paired ${fmtInt(lag.paired_rewards_sweeps)}/${fmtInt(ws.rp_rewards_sweep_count)} · same-tx burn ${fmtInt(lag.same_tx_burn_paired_count)})`,
+      },
+    );
+  }
+  if (it?.available) {
+    const prov = it.provenance;
+    const s = it.summary;
+    const byCls = it.by_source_class;
+    const domEvent = s.dominant_event_source ?? "N/A";
+    const domEth = s.dominant_eth_source ?? "N/A";
+    statsCards.push(
+      {
+        label: "Inflow Taxonomy (EtherDeposited / Burn Bundle)",
+        value: `${fmtInt(s.total_ether_deposited_events)} events · ${fmtInt(s.total_unique_senders)} senders · ${formatWeiToEth6(s.total_deposited_eth_wei)} ETH (same-tx burn ${formatBpsPct(s.same_tx_burn_bundled_share_bps)} · same-blk ${formatBpsPct(s.same_block_burn_share_bps)} · ${fmtInt(prov.block_span)} blks)`,
+      },
+      {
+        label: "Saturn-1 distribute() Share (Megapool + NodeDist)",
+        value: `${fmtInt(s.distribute_noarg_events)}/${fmtInt(s.total_ether_deposited_events)} events (${formatBpsPct(s.distribute_noarg_event_share_bps)}) · ${formatWeiToEth6(s.distribute_noarg_eth_wei)} ETH (${formatBpsPct(s.distribute_noarg_eth_share_bps)}) · dom=${domEvent}/${domEth}`,
+      },
+      {
+        label: "Inflow Per-Class Breakdown (7 Classes)",
+        value: inflowTaxonomySourceClasses
+          .map(cls => `${cls}:${fmtInt(byCls[cls].events_count)} (${formatBpsPct(byCls[cls].event_share_bps)})`)
+          .join(" · "),
       },
     );
   }
@@ -4167,6 +4616,60 @@ function renderRethBurn(rethBurn) {
     } else if (ep !== null) {
       detailLines.push("EIP-4895 Withdrawal Probe: Not loaded");
       tableRows.push([esc("EIP-4895 Withdrawal Probe"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (it?.available) {
+      const prov = it.provenance;
+      const s = it.summary;
+      const byCls = it.by_source_class;
+      const domEvent = s.dominant_event_source ?? "N/A";
+      const domEth = s.dominant_eth_source ?? "N/A";
+      const itSummary = [
+        `blocks=${fmtInt(prov.from_block)}–${fmtInt(prov.to_block)} (${fmtInt(prov.block_span)} blks)`,
+        `deposited=${fmtInt(s.total_ether_deposited_events)} (${fmtInt(s.total_unique_senders)} senders, ${formatWeiToEth6(s.total_deposited_eth_wei)} ETH)`,
+        `burned=${fmtInt(s.total_tokens_burned_events)} (${formatWeiToEth6(s.total_burned_eth_wei)} ETH)`,
+        `same_tx_burn=${fmtInt(s.same_tx_burn_bundled_events)} (${formatBpsPct(s.same_tx_burn_bundled_share_bps)})`,
+        `same_blk_burn=${fmtInt(s.same_block_burn_events)} (${formatBpsPct(s.same_block_burn_share_bps)})`,
+        `rpc_reqs=${fmtInt(prov.requests_used)} (cost=${fmtInt(prov.rpc_cost_usd_micros)} micros)`,
+      ].join(" · ");
+      const itClasses = [
+        `saturn1_distribute=${fmtInt(s.distribute_noarg_events)} (${formatBpsPct(s.distribute_noarg_event_share_bps)} ev / ${formatBpsPct(s.distribute_noarg_eth_share_bps)} ETH)`,
+        `dom_event=${domEvent}`,
+        `dom_eth=${domEth}`,
+        ...inflowTaxonomySourceClasses.map(
+          cls =>
+            `${cls}=${fmtInt(byCls[cls].events_count)}/${formatWeiToEth6(byCls[cls].total_eth_wei)}ETH`
+        ),
+      ].join(" · ");
+      detailLines.push(
+        `Inflow Taxonomy Probe [${shadowNonDirectBadge}] · ${itSummary} · sha256=${short(it.report_sha256, 12)}`
+      );
+      detailLines.push(`Saturn-1 distribute() & Source Classes: ${itClasses}`);
+      tableRows.push(
+        [
+          esc("Inflow Taxonomy Probe (Live Mainnet)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`events=${fmtInt(s.total_ether_deposited_events)}`),
+            badgeHtml(`senders=${fmtInt(s.total_unique_senders)}`),
+            badgeHtml(`dom=${domEvent}`),
+          ].join(" "),
+          `${esc(itSummary)} · ${digestHtml(it.report_sha256)}`,
+        ],
+        [
+          esc("Saturn-1 distribute() & Source Classes"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`noarg=${formatBpsPct(s.distribute_noarg_event_share_bps)}`),
+            badgeHtml(`eth=${formatBpsPct(s.distribute_noarg_eth_share_bps)}`),
+            badgeHtml(`tx_burn=${formatBpsPct(s.same_tx_burn_bundled_share_bps)}`),
+          ].join(" "),
+          esc(itClasses),
+        ],
+      );
+    } else if (it !== null) {
+      detailLines.push("Inflow Taxonomy Probe: Not loaded");
+      tableRows.push([esc("Inflow Taxonomy Probe"), badgeHtml("Not loaded"), esc("Not loaded")]);
     }
   }
   $("radar-reth-detail").textContent = detailLines.join("\n");
