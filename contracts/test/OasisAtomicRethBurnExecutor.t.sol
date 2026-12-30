@@ -618,6 +618,70 @@ contract ReentrantPackedCoinbaseMock {
     }
 }
 
+/// @notice Malicious Ekubo core attempting direct reentrancy into `executeAtomicBurnWstethTwoHopPacked`.
+contract ReentrantPackedTwoHopEkuboCoreMock is IEkuboCore {
+    bytes32 public immutable POOL_CONFIG;
+    uint256 public immutable WORD0;
+    uint256 public immutable WORD1;
+    uint256 public immutable WORD2;
+    uint256 public immutable WORD3;
+
+    constructor(
+        bytes32 poolConfig_,
+        uint256 word0_,
+        uint256 word1_,
+        uint256 word2_,
+        uint256 word3_
+    ) {
+        POOL_CONFIG = poolConfig_;
+        WORD0 = word0_;
+        WORD1 = word1_;
+        WORD2 = word2_;
+        WORD3 = word3_;
+    }
+
+    function lock() external {
+        OasisAtomicRethBurnExecutor(payable(msg.sender))
+            .executeAtomicBurnWstethTwoHopPacked(POOL_CONFIG, WORD0, WORD1, WORD2, WORD3);
+    }
+}
+
+/// @notice Malicious coinbase receiver attempting reentrancy into `executeAtomicBurnWstethTwoHopPacked`.
+contract ReentrantPackedTwoHopCoinbaseMock {
+    OasisAtomicRethBurnExecutor public immutable TARGET;
+    bytes32 public immutable POOL_CONFIG;
+    uint256 public immutable WORD0;
+    uint256 public immutable WORD1;
+    uint256 public immutable WORD2;
+    uint256 public immutable WORD3;
+    bool public reentrancyBlocked;
+
+    constructor(
+        OasisAtomicRethBurnExecutor target_,
+        bytes32 poolConfig_,
+        uint256 word0_,
+        uint256 word1_,
+        uint256 word2_,
+        uint256 word3_
+    ) {
+        TARGET = target_;
+        POOL_CONFIG = poolConfig_;
+        WORD0 = word0_;
+        WORD1 = word1_;
+        WORD2 = word2_;
+        WORD3 = word3_;
+    }
+
+    receive() external payable {
+        try TARGET.executeAtomicBurnWstethTwoHopPacked(POOL_CONFIG, WORD0, WORD1, WORD2, WORD3) {
+            revert("UNEXPECTED_REENTRY_SUCCESS");
+        } catch (bytes memory reason) {
+            reentrancyBlocked = bytes4(reason) == OasisAtomicRethBurnExecutor.ReentrantCall.selector;
+            revert("REENTRY_BLOCKED");
+        }
+    }
+}
+
 /// @notice Minimal canonical WETH9 mock supporting native ETH `deposit()` and ERC-20 transfers.
 contract MockWETH9 is IWETH9 {
     string public constant name = "Wrapped Ether";
@@ -5439,6 +5503,761 @@ contract OasisAtomicRethBurnExecutorTest is Test {
         console2.log(
             string.concat(
                 "Ekubo 0d structCallGas=",
+                vm.toString(structCallGas),
+                " packedCallGas=",
+                vm.toString(packedCallGas),
+                " callGasSaved=",
+                vm.toString(structCallGas - packedCallGas)
+            )
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 41: Fixed-width 164B packed hookless wstETH two-hop atomic burn tests
+    // -------------------------------------------------------------------------
+
+    struct TwoHopPackInput {
+        address intermediateToken;
+        uint24 uniV4Fee;
+        uint24 uniV4TickSpacing;
+        uint32 ekuboSkipAhead;
+        uint96 rethOut;
+        uint96 ekuboSqrtRatioLimit;
+        uint64 bribeWei;
+        uint96 maxEthOwed;
+        uint96 minRethOut;
+        uint64 deadline;
+        uint160 uniV4SqrtPriceLimitX96;
+        uint64 minNetEthAfterBribe;
+    }
+
+    function _packWstethTwoHopWords(TwoHopPackInput memory p)
+        private
+        pure
+        returns (uint256 word0, uint256 word1, uint256 word2, uint256 word3)
+    {
+        require(p.ekuboSkipAhead <= 0x7fffffff, "SKIP_AHEAD_OVERFLOW");
+        word0 = uint256(uint160(p.intermediateToken)) | (uint256(p.uniV4Fee) << 160)
+            | (uint256(p.uniV4TickSpacing) << 184) | (uint256(p.ekuboSkipAhead) << 208);
+        word1 = uint256(p.rethOut) | (uint256(p.ekuboSqrtRatioLimit) << 96)
+            | (uint256(p.bribeWei) << 192);
+        word2 = uint256(p.maxEthOwed) | (uint256(p.minRethOut) << 96) | (uint256(p.deadline) << 192);
+        word3 = uint256(p.uniV4SqrtPriceLimitX96) | (uint256(p.minNetEthAfterBribe) << 160);
+    }
+
+    function _defaultTwoHopPackInput(uint96 rethOut, uint96 maxEthOwed, uint64 bribeWei)
+        private
+        view
+        returns (TwoHopPackInput memory)
+    {
+        return TwoHopPackInput({
+            intermediateToken: address(wsteth),
+            uniV4Fee: _UNIV4_TWOHOP_FEE,
+            // Positive tick spacing (`1`).
+            // forge-lint: disable-next-line(unsafe-typecast)
+            uniV4TickSpacing: uint24(_UNIV4_TWOHOP_TICK_SPACING),
+            ekuboSkipAhead: 0,
+            rethOut: rethOut,
+            ekuboSqrtRatioLimit: _EKUBO_SQRT_RATIO_LIMIT,
+            bribeWei: bribeWei,
+            maxEthOwed: maxEthOwed,
+            minRethOut: rethOut,
+            deadline: uint64(vm.getBlockTimestamp() + 60),
+            uniV4SqrtPriceLimitX96: TickMath.MIN_SQRT_PRICE + 1,
+            minNetEthAfterBribe: 1
+        });
+    }
+
+    function _runTwoHopStructBaseline(
+        OasisAtomicRethBurnExecutor.WstethTwoHopBurnParams memory params
+    ) private returns (PackedParityBaseline memory out) {
+        uint256 cbBefore = coinbase.balance;
+        vm.prank(operator);
+        (uint256 r, uint256 owed, uint256 redeemed, uint256 profit) =
+            executor.executeAtomicBurnWstethTwoHop(params);
+        assertEq(profit, redeemed - owed - params.bribeWei);
+        out = PackedParityBaseline({
+            rethBurned: r,
+            netProfit: profit,
+            execBalance: address(executor).balance,
+            coinbaseGain: coinbase.balance - cbBefore,
+            swapHash: keccak256(ekuboCore.lastSwapCalldata()),
+            withdrawHash: keccak256(ekuboCore.lastWithdrawCalldata())
+        });
+    }
+
+    function test_executeAtomicBurnWstethTwoHopPacked_wireCalldataAndParityWithStruct() public {
+        assertEq(
+            OasisAtomicRethBurnExecutor.executeAtomicBurnWstethTwoHopPacked.selector,
+            bytes4(
+                keccak256(
+                    "executeAtomicBurnWstethTwoHopPacked(bytes32,uint256,uint256,uint256,uint256)"
+                )
+            )
+        );
+
+        uint96 exactRethOut = uint96(0.5 ether);
+        uint32 skipAhead = 7;
+        uint64 deadline = uint64(vm.getBlockTimestamp() + 60);
+
+        TwoHopPackInput memory pin =
+            _defaultTwoHopPackInput(exactRethOut, uint96(2 ether), uint64(_DEFAULT_BRIBE_WEI));
+        pin.ekuboSkipAhead = skipAhead;
+        pin.deadline = deadline;
+        uint256[4] memory w = _packWstethTwoHopWordsArray(pin);
+
+        assertEq(
+            abi.encodeCall(
+                OasisAtomicRethBurnExecutor.executeAtomicBurnWstethTwoHopPacked,
+                (_EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3])
+            )
+            .length,
+            164,
+            "packed two-hop calldata must be exactly 164 B"
+        );
+
+        OasisAtomicRethBurnExecutor.WstethTwoHopBurnParams memory structParams =
+            _twoHopParams(exactRethOut, 2 ether, _DEFAULT_BRIBE_WEI, new address[](0));
+        structParams.deadline = deadline;
+        structParams.ekuboSkipAhead = skipAhead;
+        structParams.minRethOut = exactRethOut;
+        assertEq(
+            abi.encodeCall(
+                OasisAtomicRethBurnExecutor.executeAtomicBurnWstethTwoHop, (structParams)
+            )
+            .length,
+            580
+        );
+
+        uint256 snap = vm.snapshotState();
+        PackedParityBaseline memory base = _runTwoHopStructBaseline(structParams);
+
+        vm.revertToState(snap);
+        uint256 cbBeforePacked = coinbase.balance;
+        vm.prank(operator);
+        (uint256 packedReth, uint256 packedNetProfit) = executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+        );
+
+        assertEq(packedReth, base.rethBurned);
+        assertEq(packedReth, exactRethOut);
+        assertEq(packedNetProfit, base.netProfit);
+        assertEq(address(executor).balance, base.execBalance);
+        assertEq(reth.balanceOf(address(executor)), 0);
+        assertEq(wsteth.balanceOf(address(executor)), 0);
+        assertEq(coinbase.balance - cbBeforePacked, base.coinbaseGain);
+        assertEq(keccak256(ekuboCore.lastSwapCalldata()), base.swapHash);
+        assertEq(keccak256(ekuboCore.lastWithdrawCalldata()), base.withdrawHash);
+    }
+
+    function test_executeAtomicBurnWstethTwoHopPacked_ownerFallbackZeroBribeAndConsecutiveCalls()
+        public
+    {
+        uint96 exactRethOut = uint96(0.25 ether);
+        {
+            uint256[4] memory w = _packWstethTwoHopWordsArray(
+                _defaultTwoHopPackInput(exactRethOut, uint96(2 ether), 0)
+            );
+            uint256 cbBeforeOwner = coinbase.balance;
+            vm.prank(owner);
+            (uint256 ownerReth, uint256 ownerProfit) = executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+            );
+            assertEq(ownerReth, exactRethOut);
+            assertGt(ownerProfit, 0);
+            assertEq(coinbase.balance, cbBeforeOwner);
+            assertEq(reth.balanceOf(address(executor)), 0);
+            assertEq(wsteth.balanceOf(address(executor)), 0);
+        }
+
+        // Follow immediately with struct two-hop AND packed Ekubo in same tx: zero transient leak.
+        {
+            OasisAtomicRethBurnExecutor.WstethTwoHopBurnParams memory structParams =
+                _twoHopParams(exactRethOut, 2 ether, _DEFAULT_BRIBE_WEI, new address[](0));
+            vm.prank(operator);
+            (uint256 structReth,,, uint256 structProfit) =
+                executor.executeAtomicBurnWstethTwoHop(structParams);
+            assertEq(structReth, exactRethOut);
+            assertGt(structProfit, 0);
+        }
+
+        {
+            (uint256 ekW0, uint256 ekW1) = _packEkuboWords(
+                exactRethOut,
+                _EKUBO_SQRT_RATIO_LIMIT,
+                uint64(_DEFAULT_BRIBE_WEI),
+                exactRethOut,
+                uint64(vm.getBlockTimestamp() + 60),
+                1,
+                0
+            );
+            vm.prank(operator);
+            (uint256 ekReth, uint256 ekProfit) =
+                executor.executeAtomicBurnEkuboPacked(_EKUBO_ETH_RETH_CONFIG, ekW0, ekW1);
+            assertEq(ekReth, exactRethOut);
+            assertGt(ekProfit, 0);
+            assertEq(reth.balanceOf(address(executor)), 0);
+            assertEq(wsteth.balanceOf(address(executor)), 0);
+        }
+    }
+
+    function _cloneTwoHopPackInput(TwoHopPackInput memory s)
+        private
+        pure
+        returns (TwoHopPackInput memory)
+    {
+        return TwoHopPackInput({
+            intermediateToken: s.intermediateToken,
+            uniV4Fee: s.uniV4Fee,
+            uniV4TickSpacing: s.uniV4TickSpacing,
+            ekuboSkipAhead: s.ekuboSkipAhead,
+            rethOut: s.rethOut,
+            ekuboSqrtRatioLimit: s.ekuboSqrtRatioLimit,
+            bribeWei: s.bribeWei,
+            maxEthOwed: s.maxEthOwed,
+            minRethOut: s.minRethOut,
+            deadline: s.deadline,
+            uniV4SqrtPriceLimitX96: s.uniV4SqrtPriceLimitX96,
+            minNetEthAfterBribe: s.minNetEthAfterBribe
+        });
+    }
+
+    function _assertTwoHopPackedReservedAndHotPathGuards(
+        uint256[4] memory w,
+        TwoHopPackInput memory baseIn
+    ) private {
+        // 1. Unauthorized caller.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisAtomicRethBurnExecutor.UnauthorizedOperator.selector, attacker
+            )
+        );
+        vm.prank(attacker);
+        executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+        );
+
+        // 2. Paused executor.
+        vm.prank(guardian);
+        executor.setPaused(true);
+        vm.expectRevert(OasisAtomicRethBurnExecutor.ExecutorPaused.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+        );
+        vm.prank(owner);
+        executor.setPaused(false);
+
+        // 3. Reserved bits in word0[239..255] and word3[224..255] -> InvalidPackedParams().
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, w[0] | (uint256(1) << 239), w[1], w[2], w[3]
+        );
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, w[0] | (uint256(1) << 255), w[1], w[2], w[3]
+        );
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3] | (uint256(1) << 224)
+        );
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3] | (uint256(1) << 255)
+        );
+
+        // 4. Expired deadline.
+        {
+            TwoHopPackInput memory expIn = _cloneTwoHopPackInput(baseIn);
+            expIn.deadline = uint64(vm.getBlockTimestamp() - 1);
+            uint256[4] memory ew = _packWstethTwoHopWordsArray(expIn);
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.DeadlinePassed.selector, expIn.deadline
+                )
+            );
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, ew[0], ew[1], ew[2], ew[3]
+            );
+        }
+
+        // 5. Bribe exceeds cap.
+        {
+            TwoHopPackInput memory capIn = _cloneTwoHopPackInput(baseIn);
+            capIn.bribeWei = uint64(0.05 ether + 1);
+            uint256[4] memory cw = _packWstethTwoHopWordsArray(capIn);
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.BribeExceedsCap.selector, capIn.bribeWei, 0.05 ether
+                )
+            );
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, cw[0], cw[1], cw[2], cw[3]
+            );
+        }
+
+        // 6. Zero amounts: rethOut, maxEthOwed, minRethOut.
+        {
+            TwoHopPackInput memory zIn = _cloneTwoHopPackInput(baseIn);
+            zIn.rethOut = 0;
+            uint256[4] memory zw = _packWstethTwoHopWordsArray(zIn);
+            vm.expectRevert(OasisAtomicRethBurnExecutor.ZeroAmount.selector);
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, zw[0], zw[1], zw[2], zw[3]
+            );
+
+            zIn = _cloneTwoHopPackInput(baseIn);
+            zIn.maxEthOwed = 0;
+            zw = _packWstethTwoHopWordsArray(zIn);
+            vm.expectRevert(OasisAtomicRethBurnExecutor.ZeroAmount.selector);
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, zw[0], zw[1], zw[2], zw[3]
+            );
+
+            zIn = _cloneTwoHopPackInput(baseIn);
+            zIn.minRethOut = 0;
+            zw = _packWstethTwoHopWordsArray(zIn);
+            vm.expectRevert(OasisAtomicRethBurnExecutor.ZeroAmount.selector);
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, zw[0], zw[1], zw[2], zw[3]
+            );
+        }
+    }
+
+    function _assertTwoHopPackedPoolAndLimitGuards(
+        uint256[4] memory w,
+        TwoHopPackInput memory baseIn
+    ) private {
+        // 7. Invalid intermediateToken (zero, == rETH, > rETH).
+        address[3] memory badTokens =
+            [address(0), address(reth), address(uint160(address(reth)) + 1)];
+        for (uint256 i = 0; i < 3; ++i) {
+            TwoHopPackInput memory badIn = _cloneTwoHopPackInput(baseIn);
+            badIn.intermediateToken = badTokens[i];
+            uint256[4] memory bw = _packWstethTwoHopWordsArray(badIn);
+            vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidUniV4PoolKey.selector);
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, bw[0], bw[1], bw[2], bw[3]
+            );
+        }
+
+        // 8. Invalid uniV4Fee (> 1_000_000) & invalid uniV4TickSpacing (0, 32768, 0x800000).
+        {
+            TwoHopPackInput memory badIn = _cloneTwoHopPackInput(baseIn);
+            badIn.uniV4Fee = 1_000_001;
+            uint256[4] memory bw = _packWstethTwoHopWordsArray(badIn);
+            vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidUniV4PoolKey.selector);
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, bw[0], bw[1], bw[2], bw[3]
+            );
+
+            uint24[3] memory badSpacings = [uint24(0), uint24(32_768), uint24(0x800000)];
+            for (uint256 i = 0; i < 3; ++i) {
+                badIn = _cloneTwoHopPackInput(baseIn);
+                badIn.uniV4TickSpacing = badSpacings[i];
+                bw = _packWstethTwoHopWordsArray(badIn);
+                vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidUniV4PoolKey.selector);
+                vm.prank(operator);
+                executor.executeAtomicBurnWstethTwoHopPacked(
+                    _EKUBO_ETH_WSTETH_CONFIG, bw[0], bw[1], bw[2], bw[3]
+                );
+            }
+        }
+
+        // 9. Invalid UniV4 sqrtPriceLimitX96 (<= MIN or >= MAX).
+        {
+            TwoHopPackInput memory limIn = _cloneTwoHopPackInput(baseIn);
+            limIn.uniV4SqrtPriceLimitX96 = TickMath.MIN_SQRT_PRICE;
+            uint256[4] memory lw = _packWstethTwoHopWordsArray(limIn);
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.InvalidSqrtPriceLimit.selector,
+                    TickMath.MIN_SQRT_PRICE
+                )
+            );
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, lw[0], lw[1], lw[2], lw[3]
+            );
+
+            limIn.uniV4SqrtPriceLimitX96 = TickMath.MAX_SQRT_PRICE;
+            lw = _packWstethTwoHopWordsArray(limIn);
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.InvalidSqrtPriceLimit.selector,
+                    TickMath.MAX_SQRT_PRICE
+                )
+            );
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, lw[0], lw[1], lw[2], lw[3]
+            );
+        }
+
+        // 10. Unapproved UniV4 pool (different fee tier).
+        {
+            TwoHopPackInput memory altIn = _cloneTwoHopPackInput(baseIn);
+            altIn.uniV4Fee = 500;
+            PoolKey memory altKey = v4TwoHopPoolKey;
+            altKey.fee = 500;
+            uint256[4] memory aw = _packWstethTwoHopWordsArray(altIn);
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.UnapprovedUniV4Pool.selector,
+                    keccak256(abi.encode(altKey))
+                )
+            );
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, aw[0], aw[1], aw[2], aw[3]
+            );
+        }
+
+        // 11. Ekubo poolConfig checks (zero, non-zero extension, zero sqrtRatioLimit, unapproved).
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidPoolConfig.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnWstethTwoHopPacked(bytes32(0), w[0], w[1], w[2], w[3]);
+
+        {
+            address badExt = address(0x1234567890AbcdEF1234567890aBcdef12345678);
+            bytes32 badCfg = bytes32(uint256(uint160(badExt)) << 96) | _EKUBO_ETH_WSTETH_CONFIG;
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.DisallowedEkuboExtension.selector, badExt
+                )
+            );
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(badCfg, w[0], w[1], w[2], w[3]);
+
+            TwoHopPackInput memory zSqrtIn = _cloneTwoHopPackInput(baseIn);
+            zSqrtIn.ekuboSqrtRatioLimit = 0;
+            uint256[4] memory sw = _packWstethTwoHopWordsArray(zSqrtIn);
+            vm.expectRevert(OasisAtomicRethBurnExecutor.ZeroSqrtRatioLimit.selector);
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, sw[0], sw[1], sw[2], sw[3]
+            );
+
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.UnapprovedEkuboTwoHopPool.selector,
+                    keccak256(abi.encode(address(0), address(wsteth), _EKUBO_ETH_RETH_CONFIG))
+                )
+            );
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_RETH_CONFIG, w[0], w[1], w[2], w[3]
+            );
+        }
+    }
+
+    function test_executeAtomicBurnWstethTwoHopPacked_validationAndAdversarialGuards() public {
+        uint96 exactRethOut = uint96(0.5 ether);
+        TwoHopPackInput memory baseIn =
+            _defaultTwoHopPackInput(exactRethOut, uint96(2 ether), uint64(_DEFAULT_BRIBE_WEI));
+        uint256[4] memory w = _packWstethTwoHopWordsArray(baseIn);
+
+        _assertTwoHopPackedReservedAndHotPathGuards(w, baseIn);
+        _assertTwoHopPackedPoolAndLimitGuards(w, baseIn);
+
+        // 12. Economic bounds: maxEthOwed, minRethOut, InsufficientNetEthAfterBribe, unprofitable.
+        {
+            TriQuote memory q =
+                _probeTwoHopQuote(_twoHopParams(exactRethOut, 2 ether, 0, new address[](0)));
+            TwoHopPackInput memory tightEth = _cloneTwoHopPackInput(baseIn);
+            // q.ethOwed well within uint96.
+            // forge-lint: disable-next-line(unsafe-typecast)
+            tightEth.maxEthOwed = uint96(q.ethOwed - 1);
+            uint256[4] memory tw = _packWstethTwoHopWordsArray(tightEth);
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.TwoHopEthOwedExceedsMax.selector,
+                    q.ethOwed,
+                    q.ethOwed - 1
+                )
+            );
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, tw[0], tw[1], tw[2], tw[3]
+            );
+
+            TwoHopPackInput memory highMin = _cloneTwoHopPackInput(baseIn);
+            highMin.minRethOut = exactRethOut + 1;
+            tw = _packWstethTwoHopWordsArray(highMin);
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.InsufficientRethOut.selector,
+                    exactRethOut,
+                    exactRethOut + 1
+                )
+            );
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, tw[0], tw[1], tw[2], tw[3]
+            );
+
+            TwoHopPackInput memory highFloor = _cloneTwoHopPackInput(baseIn);
+            highFloor.minNetEthAfterBribe = uint64(1 ether);
+            tw = _packWstethTwoHopWordsArray(highFloor);
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    OasisAtomicRethBurnExecutor.InsufficientNetEthAfterBribe.selector,
+                    q.grossProfit,
+                    _DEFAULT_BRIBE_WEI,
+                    1 ether
+                )
+            );
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, tw[0], tw[1], tw[2], tw[3]
+            );
+        }
+
+        // Unprofitable burn reverts even with pre-existing ETH balance (principal protection).
+        vm.deal(address(executor), 5 ether);
+        ekuboCore.setTwoHopToken(address(wsteth), _WSTETH_ETH_PRICE_WAD + 0.15 ether);
+        vm.expectRevert();
+        vm.prank(operator);
+        executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+        );
+        ekuboCore.setTwoHopToken(address(wsteth), _WSTETH_ETH_PRICE_WAD);
+
+        // 13. Reverting coinbase -> BribeTransferFailed().
+        {
+            RevertingAtomicCoinbaseMock badCoinbase = new RevertingAtomicCoinbaseMock();
+            vm.coinbase(address(badCoinbase));
+            vm.expectRevert(OasisAtomicRethBurnExecutor.BribeTransferFailed.selector);
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+            );
+            vm.coinbase(coinbase);
+        }
+
+        // 14. Adversarial Ekubo callbacks: skipCallback, doubleCallback, shortReturn, flipDeltas.
+        ekuboCore.setAdversarialFlags(true, false, false, false);
+        vm.expectRevert(OasisAtomicRethBurnExecutor.CallbackNotInvoked.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+        );
+
+        ekuboCore.setAdversarialFlags(false, true, false, false);
+        vm.expectRevert(OasisAtomicRethBurnExecutor.UnexpectedCallback.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+        );
+
+        ekuboCore.setAdversarialFlags(false, false, true, false);
+        vm.expectRevert(
+            abi.encodeWithSelector(OasisAtomicRethBurnExecutor.InvalidSwapReturnData.selector, 32)
+        );
+        vm.prank(operator);
+        executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+        );
+
+        ekuboCore.setAdversarialFlags(false, false, false, true);
+        vm.expectRevert();
+        vm.prank(operator);
+        executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+        );
+        ekuboCore.setAdversarialFlags(false, false, false, false);
+
+        // 15. Reentrancy blocked via malicious Ekubo core (`ReentrantCall`) & malicious coinbase.
+        {
+            ReentrantPackedTwoHopEkuboCoreMock evilEkubo = new ReentrantPackedTwoHopEkuboCoreMock(
+                _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+            );
+            OasisAtomicRethBurnExecutor evilExec = new OasisAtomicRethBurnExecutor(
+                address(reth),
+                address(evilEkubo),
+                address(v4Manager),
+                owner,
+                guardian,
+                treasury,
+                revenueSink
+            );
+            vm.startPrank(owner);
+            evilExec.setOperator(operator, true);
+            evilExec.setApprovedEkuboTwoHopPool(address(wsteth), _EKUBO_ETH_WSTETH_CONFIG, true);
+            evilExec.setApprovedUniV4Pool(v4TwoHopPoolKey, true);
+            vm.stopPrank();
+            vm.expectRevert(OasisAtomicRethBurnExecutor.ReentrantCall.selector);
+            vm.prank(operator);
+            evilExec.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+            );
+        }
+
+        {
+            ReentrantPackedTwoHopCoinbaseMock evilCoinbase = new ReentrantPackedTwoHopCoinbaseMock(
+                executor, _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+            );
+            vm.prank(owner);
+            executor.setOperator(address(evilCoinbase), true);
+            vm.coinbase(address(evilCoinbase));
+            vm.expectRevert(OasisAtomicRethBurnExecutor.BribeTransferFailed.selector);
+            vm.prank(operator);
+            executor.executeAtomicBurnWstethTwoHopPacked(
+                _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+            );
+            vm.coinbase(coinbase);
+        }
+    }
+
+    function _packWstethTwoHopWordsArray(TwoHopPackInput memory p)
+        private
+        pure
+        returns (uint256[4] memory words)
+    {
+        (words[0], words[1], words[2], words[3]) = _packWstethTwoHopWords(p);
+    }
+
+    function testFuzz_executeAtomicBurnWstethTwoHopPacked_profitConservationAndParity(
+        uint96 rawRethOut,
+        uint64 rawPreBalance,
+        uint48 rawBribe,
+        uint32 rawSkipAhead
+    ) public {
+        uint256[4] memory words;
+        uint256 expectedRethOut;
+        uint256 expectedProfit;
+        uint64 bribeWei;
+        {
+            uint96 rethOut = uint96(bound(uint256(rawRethOut), 0.01 ether, 5 ether));
+            TriQuote memory q =
+                _probeTwoHopQuote(_twoHopParams(rethOut, 10 ether, 0, new address[](0)));
+            assertEq(q.rethOut, rethOut);
+            assertGt(q.grossProfit, 0);
+
+            uint256 maxBribe = q.grossProfit < 0.05 ether ? q.grossProfit : 0.05 ether;
+            bribeWei = uint64(bound(uint256(rawBribe), 0, maxBribe));
+            expectedRethOut = q.rethOut;
+            expectedProfit = q.grossProfit - bribeWei;
+
+            TwoHopPackInput memory pin =
+                _defaultTwoHopPackInput(rethOut, uint96(q.ethOwed), bribeWei);
+            pin.ekuboSkipAhead = rawSkipAhead & 0x7fffffff;
+            pin.minNetEthAfterBribe =
+                uint64(expectedProfit > type(uint64).max ? type(uint64).max : expectedProfit);
+            words = _packWstethTwoHopWordsArray(pin);
+        }
+
+        if (rawPreBalance > 0) {
+            vm.deal(address(executor), uint256(rawPreBalance));
+        }
+        uint256 cbBefore = coinbase.balance;
+
+        vm.prank(operator);
+        (uint256 rethBurned, uint256 ethProfit) = executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, words[0], words[1], words[2], words[3]
+        );
+
+        assertEq(rethBurned, expectedRethOut);
+        assertEq(ethProfit, expectedProfit);
+        assertEq(address(executor).balance, uint256(rawPreBalance) + ethProfit);
+        assertEq(reth.balanceOf(address(executor)), 0);
+        assertEq(wsteth.balanceOf(address(executor)), 0);
+        assertEq(coinbase.balance - cbBefore, bribeWei);
+    }
+
+    function testFuzz_executeAtomicBurnWstethTwoHopPacked_reservedBitsAlwaysRevert(
+        uint256 rawWord0,
+        uint256 rawWord1,
+        uint256 rawWord2,
+        uint256 rawWord3,
+        bool taintWord0,
+        uint8 rawBitIdx
+    ) public {
+        uint256 w0 = rawWord0;
+        uint256 w3 = rawWord3;
+        if (taintWord0) {
+            uint256 shift = 239 + (uint256(rawBitIdx) % 17);
+            w0 |= uint256(1) << shift;
+        } else {
+            uint256 shift = 224 + (uint256(rawBitIdx) % 32);
+            w3 |= uint256(1) << shift;
+        }
+        vm.expectRevert(OasisAtomicRethBurnExecutor.InvalidPackedParams.selector);
+        vm.prank(operator);
+        executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, w0, rawWord1, rawWord2, w3
+        );
+    }
+
+    function test_executeAtomicBurnWstethTwoHopPacked_gasSavingsVsStruct() public {
+        uint96 exactRethOut = uint96(0.1 ether);
+        uint64 deadline = uint64(vm.getBlockTimestamp() + 60);
+
+        // Prime steady-state nonzero executor & coinbase balances (matches mainnet steady state).
+        OasisAtomicRethBurnExecutor.WstethTwoHopBurnParams memory primeParams =
+            _twoHopParams(exactRethOut, 2 ether, _DEFAULT_BRIBE_WEI, new address[](0));
+        primeParams.deadline = deadline;
+        primeParams.minRethOut = exactRethOut;
+        vm.prank(operator);
+        executor.executeAtomicBurnWstethTwoHop(primeParams);
+
+        uint256 snap = vm.snapshotState();
+
+        // Measure struct two-hop baseline.
+        vm.revertToState(snap);
+        vm.prank(operator);
+        uint256 g0Struct = gasleft();
+        (uint256 sReth,,, uint256 sProfit) = executor.executeAtomicBurnWstethTwoHop(primeParams);
+        uint256 structCallGas = g0Struct - gasleft();
+        uint256 structTxGas = IFrameGasVm(address(vm)).lastFrameGas().gasTotalUsed;
+
+        // Measure 164B packed two-hop entrypoint on identical snapshot.
+        vm.revertToState(snap);
+        uint256[4] memory w;
+        {
+            TwoHopPackInput memory pin =
+                _defaultTwoHopPackInput(exactRethOut, uint96(2 ether), uint64(_DEFAULT_BRIBE_WEI));
+            pin.deadline = deadline;
+            w = _packWstethTwoHopWordsArray(pin);
+        }
+        vm.prank(operator);
+        uint256 g0Packed = gasleft();
+        (uint256 pReth, uint256 pProfit) = executor.executeAtomicBurnWstethTwoHopPacked(
+            _EKUBO_ETH_WSTETH_CONFIG, w[0], w[1], w[2], w[3]
+        );
+        uint256 packedCallGas = g0Packed - gasleft();
+        uint256 packedTxGas = IFrameGasVm(address(vm)).lastFrameGas().gasTotalUsed;
+
+        assertEq(pReth, sReth);
+        assertEq(pProfit, sProfit);
+        assertLt(packedTxGas, structTxGas, "packed two-hop tx gas must beat struct tx gas");
+        assertGt(structTxGas, packedTxGas + 3_000, "packed two-hop must save > 3k tx gas");
+        assertLt(packedCallGas, structCallGas, "packed two-hop call gas must beat struct call gas");
+
+        console2.log(
+            string.concat(
+                "WstethTwoHop 0d structTxGas=",
+                vm.toString(structTxGas),
+                " packedTxGas=",
+                vm.toString(packedTxGas),
+                " txGasSaved=",
+                vm.toString(structTxGas - packedTxGas)
+            )
+        );
+        console2.log(
+            string.concat(
+                "WstethTwoHop 0d structCallGas=",
                 vm.toString(structCallGas),
                 " packedCallGas=",
                 vm.toString(packedCallGas),
