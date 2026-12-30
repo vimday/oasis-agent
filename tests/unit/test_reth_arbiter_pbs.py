@@ -14,10 +14,12 @@ from typing import Any
 
 import pytest
 from eth_account import Account
+from eth_hash.auto import keccak
 from web3 import Web3
 from web3.types import RPCEndpoint
 
 from oasis_agent import commands
+from oasis_agent.fastpath import reth_arbiter_pbs
 from oasis_agent.fastpath import reth_wsteth_quoter as q2
 from oasis_agent.fastpath.bridge import FastpathBridge, FastpathUnavailableError
 from oasis_agent.fastpath.burn_competition import RETH_TOKEN
@@ -80,6 +82,8 @@ from oasis_agent.fastpath.pbs_bundle import (
     encode_inventory_burn_packed_calldata,
 )
 from oasis_agent.fastpath.reth_arbiter_pbs import (
+    CANONICAL_ROCKET_DISTRIBUTE_NOARG_CODEHASHES,
+    CANONICAL_ROCKET_INFLOW_CODEHASHES,
     CANONICAL_ROCKET_MINIPOOL_CODEHASHES,
     COMPETING_BLOCK_SCHEMA,
     DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
@@ -92,8 +96,10 @@ from oasis_agent.fastpath.reth_arbiter_pbs import (
     INVENTORY_RAW_FALLBACK_MAX_UINT80,
     LIFECYCLE_REPORT_SCHEMA,
     PACKED_SUPPORTED_EXECUTOR_MODES,
+    ROCKET_MEGAPOOL_CODEHASH,
     ROCKET_MINIPOOL_LEGACY_CODEHASH,
     ROCKET_MINIPOOL_V3_CODEHASH,
+    ROCKET_NODE_DISTRIBUTOR_CODEHASH,
     RUST_ARBITER_ENGINE_SCHEMA,
     RUST_JOINT_VERDICT_ENGINE_SCHEMA,
     SELECTION_SCHEMA,
@@ -4661,3 +4667,79 @@ def test_select_and_lock_packed_pbs_route_raw_fallback_dispatch_and_fail_closed(
     assert sel_atomic.admitted is True
     assert sel_atomic.executor_mode == "atomic_wsteth_two_hop"
     assert verify_selection_seal(sel_atomic.to_dict()) is True
+
+
+def test_wave47_canonical_rocket_inflow_codehash_constants_and_exports() -> None:
+    """Wave 47 4-way canonical Rocket Pool EXTCODEHASH constants, partition, and exports."""
+    assert (
+        ROCKET_MINIPOOL_V3_CODEHASH
+        == "0x26d864293ab640d5742c797a7a66b01cfea8120ebc91dcb773099e5c7dfbb543"
+    )
+    assert (
+        ROCKET_MINIPOOL_LEGACY_CODEHASH
+        == "0x1d30a769f76826622a936e725cb5d8eb20fa652d4253065a04e652b80656bea1"
+    )
+    assert (
+        ROCKET_MEGAPOOL_CODEHASH
+        == "0xe8d97189e33a5a6c83d266e9d6c44cdaa1d95c32db285f27291e091f1f5c74e9"
+    )
+    assert (
+        ROCKET_NODE_DISTRIBUTOR_CODEHASH
+        == "0x3b1aaa01cac7fbe54249b003e6e10ec7ba7c6c7247e8fd18220e455b62a20ea3"
+    )
+
+    # Verify canonical 45-byte Saturn-1 Megapool EIP-1167 runtime proxy bytecode hashes exactly.
+    saturn1_megapool_impl = "0x1b389d76a04d01026c5f5b0a125d4ccf26f9cd51"
+    saturn1_megapool_proxy = (
+        bytes.fromhex("36 3d 3d 37 3d 3d 3d 36 3d 73")
+        + bytes.fromhex(saturn1_megapool_impl[2:])
+        + bytes.fromhex("5a f4 3d 82 80 3e 90 3d 91 60 2b 57 fd 5b f3")
+    )
+    assert len(saturn1_megapool_proxy) == 45
+    assert "0x" + keccak(saturn1_megapool_proxy).hex() == ROCKET_MEGAPOOL_CODEHASH
+
+    # Strict 32-byte lowercase hex formatting and 4-way disjointness.
+    all_four = (
+        ROCKET_MINIPOOL_V3_CODEHASH,
+        ROCKET_MINIPOOL_LEGACY_CODEHASH,
+        ROCKET_MEGAPOOL_CODEHASH,
+        ROCKET_NODE_DISTRIBUTOR_CODEHASH,
+    )
+    for codehash in all_four:
+        assert type(codehash) is str
+        assert len(codehash) == 66
+        assert codehash.startswith("0x")
+        assert codehash == codehash.lower()
+        assert len(bytes.fromhex(codehash[2:])) == 32
+    assert len(set(all_four)) == 4
+
+    # Exact disjoint partition: classic Minipools (distributeBalance(bool)) vs Saturn-1 no-arg
+    # distribute() contracts (Megapools + Node Distributors).
+    assert (
+        frozenset({ROCKET_MINIPOOL_V3_CODEHASH, ROCKET_MINIPOOL_LEGACY_CODEHASH})
+        == CANONICAL_ROCKET_MINIPOOL_CODEHASHES
+    )
+    assert (
+        frozenset({ROCKET_MEGAPOOL_CODEHASH, ROCKET_NODE_DISTRIBUTOR_CODEHASH})
+        == CANONICAL_ROCKET_DISTRIBUTE_NOARG_CODEHASHES
+    )
+    assert CANONICAL_ROCKET_MINIPOOL_CODEHASHES.isdisjoint(
+        CANONICAL_ROCKET_DISTRIBUTE_NOARG_CODEHASHES
+    )
+    assert CANONICAL_ROCKET_INFLOW_CODEHASHES == (
+        CANONICAL_ROCKET_MINIPOOL_CODEHASHES | CANONICAL_ROCKET_DISTRIBUTE_NOARG_CODEHASHES
+    )
+    assert len(CANONICAL_ROCKET_INFLOW_CODEHASHES) == 4
+
+    # All 4 new constants plus existing Wave 46 constants must be exported in __all__.
+    exported = set(reth_arbiter_pbs.__all__)
+    for symbol in (
+        "ROCKET_MINIPOOL_V3_CODEHASH",
+        "ROCKET_MINIPOOL_LEGACY_CODEHASH",
+        "CANONICAL_ROCKET_MINIPOOL_CODEHASHES",
+        "ROCKET_MEGAPOOL_CODEHASH",
+        "ROCKET_NODE_DISTRIBUTOR_CODEHASH",
+        "CANONICAL_ROCKET_DISTRIBUTE_NOARG_CODEHASHES",
+        "CANONICAL_ROCKET_INFLOW_CODEHASHES",
+    ):
+        assert symbol in exported

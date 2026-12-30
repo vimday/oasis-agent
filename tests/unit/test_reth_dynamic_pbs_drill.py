@@ -51,9 +51,15 @@ from oasis_agent.fastpath.pbs_bundle import (
     PbsBundlePolicy,
 )
 from oasis_agent.fastpath.reth_arbiter_pbs import (
+    CANONICAL_ROCKET_DISTRIBUTE_NOARG_CODEHASHES,
+    CANONICAL_ROCKET_INFLOW_CODEHASHES,
     INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES,
     INVENTORY_RAW_FALLBACK_1D_CALLDATA_BYTES,
     INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES,
+    ROCKET_MEGAPOOL_CODEHASH,
+    ROCKET_MINIPOOL_LEGACY_CODEHASH,
+    ROCKET_MINIPOOL_V3_CODEHASH,
+    ROCKET_NODE_DISTRIBUTOR_CODEHASH,
     decode_inventory_burn_raw_fallback_calldata,
     encode_inventory_burn_raw_fallback_calldata,
 )
@@ -66,6 +72,7 @@ from oasis_agent.fastpath.reth_wsteth_hop import (
 )
 from oasis_agent.models.common import canonical_json, normalize_address, sha256_hex
 from scripts import run_reth_dynamic_pbs_drill as drill_mod
+from scripts.backtest_reth_inflow_events import _extract_verified_minipool_gas_benchmark
 from scripts.run_pbs_bundle_fork_drill import (
     EKUBO_CORE_ADDRESS,
     EKUBO_ETH_RETH_POOL_ID,
@@ -83,9 +90,11 @@ from scripts.run_pbs_bundle_fork_drill import (
 from scripts.run_reth_dynamic_pbs_drill import (
     DRILL_SCHEMA,
     NON_DEX_RETH_DONOR_CANDIDATES,
+    _classify_canonical_rocket_inflow_codehash,
     build_arg_parser,
     decode_revert_reason,
     deploy_and_configure_inventory_executor,
+    deploy_atomic_executor_on_w3,
     encode_atomic_ekubo_packed_calldata,
     encode_atomic_wsteth_two_hop_packed_calldata,
     encode_inventory_burn_exact_calldata,
@@ -136,7 +145,12 @@ _INVENTORY_PACKED2_SELECTOR = keccak(
 )[:4]
 
 
-def _minimal_atomic_abi(*, include_packed: bool = False) -> list[dict[str, Any]]:
+def _minimal_atomic_abi(
+    *,
+    include_packed: bool = False,
+    include_allowlist_toggle: bool = False,
+    include_canonical_codehash: bool = False,
+) -> list[dict[str, Any]]:
     abi: list[dict[str, Any]] = [
         {
             "type": "constructor",
@@ -378,6 +392,44 @@ def _minimal_atomic_abi(*, include_packed: bool = False) -> list[dict[str, Any]]
                 "stateMutability": "nonpayable",
             }
         )
+    if include_allowlist_toggle or include_canonical_codehash:
+        abi.extend(
+            [
+                {
+                    "type": "function",
+                    "name": "setEnforceMinipoolAllowlist",
+                    "inputs": [{"name": "enforced", "type": "bool"}],
+                    "outputs": [],
+                    "stateMutability": "nonpayable",
+                },
+                {
+                    "type": "function",
+                    "name": "enforceMinipoolAllowlist",
+                    "inputs": [],
+                    "outputs": [{"name": "", "type": "bool"}],
+                    "stateMutability": "view",
+                },
+            ]
+        )
+    if include_canonical_codehash:
+        abi.extend(
+            [
+                {
+                    "type": "function",
+                    "name": "setAllowCanonicalMinipoolCodehash",
+                    "inputs": [{"name": "allowed", "type": "bool"}],
+                    "outputs": [],
+                    "stateMutability": "nonpayable",
+                },
+                {
+                    "type": "function",
+                    "name": "allowCanonicalMinipoolCodehash",
+                    "inputs": [],
+                    "outputs": [{"name": "", "type": "bool"}],
+                    "stateMutability": "view",
+                },
+            ]
+        )
     return abi
 
 
@@ -565,13 +617,19 @@ def _write_fake_artifacts(
     include_set_sentinel: bool = True,
     include_fallback_abi: bool = False,
     include_canonical_codehash_abi: bool = False,
+    include_atomic_allowlist_abi: bool = False,
+    include_atomic_canonical_codehash_abi: bool = False,
 ) -> None:
     atomic_path = root / "OasisAtomicRethBurnExecutor.sol" / "OasisAtomicRethBurnExecutor.json"
     atomic_path.parent.mkdir(parents=True, exist_ok=True)
     atomic_path.write_text(
         json.dumps(
             {
-                "abi": _minimal_atomic_abi(include_packed=include_atomic_packed_abi),
+                "abi": _minimal_atomic_abi(
+                    include_packed=include_atomic_packed_abi,
+                    include_allowlist_toggle=include_atomic_allowlist_abi,
+                    include_canonical_codehash=include_atomic_canonical_codehash_abi,
+                ),
                 "bytecode": {"object": "0x6080604052aa"},
             }
         ),
@@ -717,6 +775,9 @@ class _MockThreePathWeb3:
         minipool_distribute_on_burn: bool = False,
         reverting_minipools: dict[str, bytes] | None = None,
         canonical_codehash_minipools: Sequence[str] = (),
+        code_by_address: dict[str, bytes] | None = None,
+        atomic_allowlist_enforced: bool = True,
+        atomic_canonical_readback_false: bool = False,
     ) -> None:
         self._encoder_w3 = Web3()
         self.direct_eth_in_wei = direct_eth_in_wei
@@ -751,7 +812,17 @@ class _MockThreePathWeb3:
         self.canonical_codehash_minipools: set[str] = {
             normalize_address(a) for a in canonical_codehash_minipools
         }
+        self.code_by_address: dict[str, bytes] = (
+            {normalize_address(k): bytes(v) for k, v in code_by_address.items()}
+            if code_by_address
+            else {}
+        )
+        self.atomic_allowlist_enforced: bool = atomic_allowlist_enforced
+        self.atomic_allow_canonical_codehash: bool = False
+        self.atomic_canonical_readback_false: bool = atomic_canonical_readback_false
         self.atomic_approved_minipools: set[str] = set()
+        self.atomic_operators: set[str] = set()
+        self.atomic_setup_calls: list[str] = []
 
         self.eth_balances: dict[str, int] = {
             normalize_address(ROCKET_TOKEN_RETH_ADDRESS): 10 * 10**18,
@@ -993,6 +1064,26 @@ class _MockProvider:
                                 "data": "0x" + self._host.reverting_minipools[p_mp].hex(),
                             },
                         }
+                    if sel in (_ATOMIC_EKUBO_PACKED1_SELECTOR, _ATOMIC_TWOHOP_PACKED1_SELECTOR):
+                        canonical_ok = (
+                            self._host.atomic_allow_canonical_codehash
+                            and p_mp in self._host.canonical_codehash_minipools
+                        )
+                        allowlist_ok = p_mp in self._host.atomic_approved_minipools
+                        if self._host.atomic_allowlist_enforced and not (
+                            canonical_ok or allowlist_ok
+                        ):
+                            unapproved_sel = keccak(b"UnapprovedMinipool(address)")[:4]
+                            err_data = unapproved_sel + abi_encode(["address"], [p_mp])
+                            return {
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "error": {
+                                    "code": 3,
+                                    "message": "execution reverted",
+                                    "data": "0x" + err_data.hex(),
+                                },
+                            }
             if sel == _ATOMIC_EKUBO_SELECTOR:
                 owed = self._host.direct_eth_in_wei
                 if owed >= eth_redeemed:
@@ -1115,9 +1206,15 @@ class _MockFunctionCall:
                 return self._host.inv_max_bribe_wei
             return self._host.atomic_max_bribe_wei
         if self._fn_name == "enforceMinipoolAllowlist":
-            return self._host.inv_allowlist_enforced
+            if addr_norm == self._host.deployed_inventory_addr:
+                return self._host.inv_allowlist_enforced
+            return self._host.atomic_allowlist_enforced
         if self._fn_name == "allowCanonicalMinipoolCodehash":
-            return self._host.inv_allow_canonical_codehash
+            if addr_norm == self._host.deployed_inventory_addr:
+                return self._host.inv_allow_canonical_codehash
+            if self._host.atomic_canonical_readback_false:
+                return False
+            return self._host.atomic_allow_canonical_codehash
         if self._fn_name == "minDustSentinelWei":
             return self._host.inv_min_dust_sentinel_wei
         raise RuntimeError(f"unexpected mock call: {self._fn_name}")
@@ -1178,8 +1275,11 @@ class _MockEth:
         return self._host.blocks[int(block_id)]
 
     def get_code(self, addr: str) -> bytes:
-        if normalize_address(addr) in self._host.eoa_addresses:
+        addr_norm = normalize_address(addr)
+        if addr_norm in self._host.eoa_addresses:
             return b""
+        if addr_norm in self._host.code_by_address:
+            return self._host.code_by_address[addr_norm]
         return b"\x60\x80\x60\x40\x52"
 
     def get_balance(self, addr: str) -> int:
@@ -1347,7 +1447,18 @@ class _MockEth:
             )
             tx_fee = gas_used * base_fee
             self._host.eth_balances[sender] = self._host.eth_balances.get(sender, 0) - tx_fee
-            if any(mp in self._host.reverting_minipools for mp in mp_called):
+            twohop_unapproved = any(
+                self._host.atomic_allowlist_enforced
+                and not (
+                    (
+                        self._host.atomic_allow_canonical_codehash
+                        and mp in self._host.canonical_codehash_minipools
+                    )
+                    or mp in self._host.atomic_approved_minipools
+                )
+                for mp in mp_called
+            )
+            if twohop_unapproved or any(mp in self._host.reverting_minipools for mp in mp_called):
                 self._host.receipts[tx_hash] = {
                     "transactionHash": tx_hash,
                     "blockNumber": blk,
@@ -1475,7 +1586,18 @@ class _MockEth:
             )
             tx_fee = gas_used * base_fee
             self._host.eth_balances[sender] = self._host.eth_balances.get(sender, 0) - tx_fee
-            if any(mp in self._host.reverting_minipools for mp in mp_called):
+            ekubo_unapproved = any(
+                self._host.atomic_allowlist_enforced
+                and not (
+                    (
+                        self._host.atomic_allow_canonical_codehash
+                        and mp in self._host.canonical_codehash_minipools
+                    )
+                    or mp in self._host.atomic_approved_minipools
+                )
+                for mp in mp_called
+            )
+            if ekubo_unapproved or any(mp in self._host.reverting_minipools for mp in mp_called):
                 self._host.receipts[tx_hash] = {
                     "transactionHash": tx_hash,
                     "blockNumber": blk,
@@ -1731,13 +1853,29 @@ class _MockEth:
 
         # Setup transactions on deployed atomic / inventory contracts
         blk = self._host._mine_block(self._host.next_base_fee_wei)
-        if (
-            to_norm == self._host.deployed_atomic_addr
-            and sel == keccak(b"setApprovedMinipool(address,bool)")[:4]
-        ):
-            mp_addr, allowed = abi_decode(["address", "bool"], data_bytes[4:])
-            if allowed:
-                self._host.atomic_approved_minipools.add(normalize_address(str(mp_addr)))
+        if to_norm == self._host.deployed_atomic_addr:
+            if sel == keccak(b"setOperator(address,bool)")[:4]:
+                op_addr, allowed = abi_decode(["address", "bool"], data_bytes[4:])
+                self._host.atomic_setup_calls.append(f"setOperator:{allowed}")
+                if allowed:
+                    self._host.atomic_operators.add(normalize_address(str(op_addr)))
+            elif sel == keccak(b"setEnforceMinipoolAllowlist(bool)")[:4]:
+                (enforced,) = abi_decode(["bool"], data_bytes[4:])
+                self._host.atomic_setup_calls.append(f"setEnforceMinipoolAllowlist:{enforced}")
+                self._host.atomic_allowlist_enforced = bool(enforced)
+            elif sel == keccak(b"setAllowCanonicalMinipoolCodehash(bool)")[:4]:
+                (allowed,) = abi_decode(["bool"], data_bytes[4:])
+                self._host.atomic_setup_calls.append(f"setAllowCanonicalMinipoolCodehash:{allowed}")
+                self._host.atomic_allow_canonical_codehash = bool(allowed)
+            elif sel == keccak(b"setApprovedMinipool(address,bool)")[:4]:
+                mp_addr, allowed = abi_decode(["address", "bool"], data_bytes[4:])
+                self._host.atomic_setup_calls.append(f"setApprovedMinipool:{allowed}")
+                if allowed:
+                    self._host.atomic_approved_minipools.add(normalize_address(str(mp_addr)))
+            elif sel == keccak(b"setMaxBribeWei(uint256)")[:4]:
+                (new_cap,) = abi_decode(["uint256"], data_bytes[4:])
+                self._host.atomic_setup_calls.append(f"setMaxBribeWei:{int(new_cap)}")
+                self._host.atomic_max_bribe_wei = int(new_cap)
         if to_norm == self._host.deployed_inventory_addr:
             if sel == keccak(b"setOperator(address,bool)")[:4]:
                 op_addr, allowed = abi_decode(["address", "bool"], data_bytes[4:])
@@ -5990,3 +6128,543 @@ def test_run_dynamic_pbs_drill_on_w3_raw_fallback_0d_1d_2d_and_canonical_codehas
         )
         == 33
     )
+
+
+# ---------------------------------------------------------------------------
+# 10. Wave 47 4-way canonical Rocket Pool EXTCODEHASH & atomic canonical mode tests
+# ---------------------------------------------------------------------------
+
+_SATURN1_MEGAPOOL_IMPL_ADDRESS = "0x1b389d76a04d01026c5f5b0a125d4ccf26f9cd51"
+_SATURN1_MEGAPOOL_PROXY_BYTECODE = (
+    bytes.fromhex("36 3d 3d 37 3d 3d 3d 36 3d 73")
+    + bytes.fromhex(_SATURN1_MEGAPOOL_IMPL_ADDRESS[2:])
+    + bytes.fromhex("5a f4 3d 82 80 3e 90 3d 91 60 2b 57 fd 5b f3")
+)
+
+
+def test_cli_wave47_atomic_canonical_codehash_flag_and_main_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI parses --atomic-allow-canonical-minipool-codehash (default False) & wires main()."""
+    parser = build_arg_parser()
+    out_file = tmp_path / "drill_w47.json"
+
+    args_default = parser.parse_args(["--out", str(out_file)])
+    assert args_default.atomic_allow_canonical_minipool_codehash is False
+    assert args_default.inventory_allow_canonical_minipool_codehash is False
+
+    args_atomic_only = parser.parse_args(
+        [
+            "--atomic-call-style",
+            "packed",
+            "--atomic-allow-canonical-minipool-codehash",
+            "--out",
+            str(out_file),
+        ]
+    )
+    assert args_atomic_only.atomic_call_style == "packed"
+    assert args_atomic_only.atomic_allow_canonical_minipool_codehash is True
+    assert args_atomic_only.inventory_allow_canonical_minipool_codehash is False
+
+    captured: dict[str, Any] = {}
+
+    def _fake_runner(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {
+            "schema": DRILL_SCHEMA,
+            "all_scenarios_passed": True,
+            "all_invariants_passed": True,
+            "self_bid_collisions_admitted": 0,
+            "summary": {
+                "selected_executor_modes": ["atomic_wsteth_two_hop", "atomic_ekubo", "inventory"]
+            },
+            "report_sha256": "0" * 64,
+        }
+
+    monkeypatch.setattr(
+        "scripts.run_reth_dynamic_pbs_drill.run_reth_dynamic_pbs_drill", _fake_runner
+    )
+    rc = main(
+        [
+            "--execute-inventory-onchain",
+            "--inventory-call-style",
+            "raw_fallback",
+            "--inventory-allow-canonical-minipool-codehash",
+            "--atomic-call-style",
+            "packed",
+            "--atomic-allow-canonical-minipool-codehash",
+            "--benchmark-minipool-gas-increment",
+            "--minipools",
+            "0x000000000000000000000000000000000000bEEF",
+            "--out",
+            str(out_file),
+        ]
+    )
+    assert rc == 0
+    assert captured["atomic_call_style"] == "packed"
+    assert captured["atomic_allow_canonical_minipool_codehash"] is True
+    assert captured["inventory_allow_canonical_minipool_codehash"] is True
+    assert captured["benchmark_minipool_gas_increment"] is True
+
+
+def test_validate_dynamic_drill_params_atomic_canonical_codehash_fail_closed() -> None:
+    """validate_dynamic_drill_params enforces strict bool for atomic canonical codehash flag."""
+    base_kwargs: dict[str, Any] = {
+        "anvil_backend": "local",
+        "hardfork": "osaka",
+        "fork_url": "https://eth.drpc.org",
+        "fork_block": 26_715_160,
+        "fund_reth_collateral_wei": 200_000_000_000_000_000,
+        "probe_size_reth_wei": _PROBE_SIZE_WEI,
+        "bribe_wei": _BRIBE_WEI,
+        "inventory_reth_wei": _INVENTORY_RETH_WEI,
+        "inventory_refill_cost_bps": 5,
+        "low_base_fee_wei": 10_000_000,
+        "normal_base_fee_wei": 100_000_000,
+        "high_base_fee_wei": 2_000_000_000,
+        "auto_bracket_crossover": True,
+    }
+    res_default = validate_dynamic_drill_params(**base_kwargs)
+    assert res_default["atomic_allow_canonical_minipool_codehash"] is False
+
+    res_enabled = validate_dynamic_drill_params(
+        **base_kwargs,
+        atomic_call_style="packed",
+        atomic_allow_canonical_minipool_codehash=True,
+    )
+    assert res_enabled["atomic_allow_canonical_minipool_codehash"] is True
+    assert res_enabled["inventory_allow_canonical_minipool_codehash"] is False
+
+    for bad_flag in (1, 0, "true", None, 1.0):
+        with pytest.raises(TypeError, match="atomic_allow_canonical_minipool_codehash"):
+            validate_dynamic_drill_params(
+                **base_kwargs,
+                atomic_allow_canonical_minipool_codehash=bad_flag,  # type: ignore[arg-type]
+            )
+
+
+def test_deploy_atomic_executor_on_w3_canonical_codehash_and_fail_closed_abi(
+    tmp_path: Path,
+) -> None:
+    """deploy_atomic_executor_on_w3 enforces ABI, readbacks, and skips setApprovedMinipool."""
+    owner = Account.create()
+    op = Account.create()
+    guardian = Account.create()
+    treasury = Account.create()
+    revenue = Account.create()
+    mp0 = "0x000000000000000000000000000000000000bEEF"
+    mp1 = "0x000000000000000000000000000000000000cAFE"
+
+    common_kwargs: dict[str, Any] = {
+        "owner": owner,
+        "operator_cs": op.address,
+        "guardian_cs": guardian.address,
+        "treasury_cs": treasury.address,
+        "revenue_sink_cs": revenue.address,
+        "reth_cs": Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS),
+        "ekubo_cs": Web3.to_checksum_address(EKUBO_CORE_ADDRESS),
+        "univ4_cs": Web3.to_checksum_address(UNIV4_POOL_MANAGER_ADDRESS),
+        "wsteth_cs": Web3.to_checksum_address(WSTETH_ADDRESS),
+        "checksum_minipools": (Web3.to_checksum_address(mp0), Web3.to_checksum_address(mp1)),
+        "target_bribe_cap_wei": DEFAULT_MAX_BRIBE_WEI,
+    }
+
+    w47_dir = tmp_path / "w47_artifacts"
+    _write_fake_artifacts(
+        w47_dir,
+        include_inventory=False,
+        include_atomic_packed_abi=True,
+        include_atomic_canonical_codehash_abi=True,
+    )
+
+    # 1. Strict bool rejection.
+    with pytest.raises(TypeError, match="atomic_allow_canonical_minipool_codehash"):
+        deploy_atomic_executor_on_w3(
+            _MockThreePathWeb3(),  # type: ignore[arg-type]
+            artifacts_dir=w47_dir,
+            atomic_allow_canonical_minipool_codehash="yes",  # type: ignore[arg-type]
+            **common_kwargs,
+        )
+
+    # 2. Legacy artifact missing setAllowCanonicalMinipoolCodehash fails closed.
+    legacy_dir = tmp_path / "legacy_atomic_artifacts"
+    _write_fake_artifacts(
+        legacy_dir,
+        include_inventory=False,
+        include_atomic_packed_abi=True,
+        include_atomic_allowlist_abi=True,
+        include_atomic_canonical_codehash_abi=False,
+    )
+    with pytest.raises(RuntimeError, match="missing setAllowCanonicalMinipoolCodehash"):
+        deploy_atomic_executor_on_w3(
+            _MockThreePathWeb3(),  # type: ignore[arg-type]
+            artifacts_dir=legacy_dir,
+            atomic_allow_canonical_minipool_codehash=True,
+            **common_kwargs,
+        )
+
+    # 3. Canonical mode enabled with allowlist initially False -> calls BOTH
+    #    setAllowCanonicalMinipoolCodehash(True) and setEnforceMinipoolAllowlist(True),
+    #    and skips setApprovedMinipool completely!
+    mock_enforced_false = _MockThreePathWeb3(atomic_allowlist_enforced=False)
+    deploy_atomic_executor_on_w3(
+        mock_enforced_false,  # type: ignore[arg-type]
+        artifacts_dir=w47_dir,
+        atomic_allow_canonical_minipool_codehash=True,
+        **common_kwargs,
+    )
+    assert mock_enforced_false.atomic_allow_canonical_codehash is True
+    assert mock_enforced_false.atomic_allowlist_enforced is True
+    assert mock_enforced_false.atomic_approved_minipools == set()
+    assert "setAllowCanonicalMinipoolCodehash:True" in mock_enforced_false.atomic_setup_calls
+    assert "setEnforceMinipoolAllowlist:True" in mock_enforced_false.atomic_setup_calls
+    assert not any(
+        c.startswith("setApprovedMinipool:") for c in mock_enforced_false.atomic_setup_calls
+    )
+
+    # 4. Canonical mode enabled with allowlist already True (real constructor default) -> calls
+    #    setAllowCanonicalMinipoolCodehash(True), avoids redundant setEnforceMinipoolAllowlist(True)
+    #    NoStateChange revert, and skips setApprovedMinipool!
+    mock_enforced_true = _MockThreePathWeb3(atomic_allowlist_enforced=True)
+    deploy_atomic_executor_on_w3(
+        mock_enforced_true,  # type: ignore[arg-type]
+        artifacts_dir=w47_dir,
+        atomic_allow_canonical_minipool_codehash=True,
+        **common_kwargs,
+    )
+    assert mock_enforced_true.atomic_allow_canonical_codehash is True
+    assert mock_enforced_true.atomic_allowlist_enforced is True
+    assert mock_enforced_true.atomic_approved_minipools == set()
+    assert "setAllowCanonicalMinipoolCodehash:True" in mock_enforced_true.atomic_setup_calls
+    assert "setEnforceMinipoolAllowlist:True" not in mock_enforced_true.atomic_setup_calls
+    assert not any(
+        c.startswith("setApprovedMinipool:") for c in mock_enforced_true.atomic_setup_calls
+    )
+
+    # 5. Readback returning False after setAllowCanonicalMinipoolCodehash(True) fails closed.
+    mock_bad_readback = _MockThreePathWeb3(atomic_canonical_readback_false=True)
+    with pytest.raises(RuntimeError, match="allowCanonicalMinipoolCodehash readback was False"):
+        deploy_atomic_executor_on_w3(
+            mock_bad_readback,  # type: ignore[arg-type]
+            artifacts_dir=w47_dir,
+            atomic_allow_canonical_minipool_codehash=True,
+            **common_kwargs,
+        )
+
+    # 6. Default False keeps explicit setApprovedMinipool writes and does not enable canonical bit.
+    mock_default = _MockThreePathWeb3(atomic_allowlist_enforced=True)
+    deploy_atomic_executor_on_w3(
+        mock_default,  # type: ignore[arg-type]
+        artifacts_dir=w47_dir,
+        atomic_allow_canonical_minipool_codehash=False,
+        **common_kwargs,
+    )
+    assert mock_default.atomic_allow_canonical_codehash is False
+    assert mock_default.atomic_approved_minipools == {
+        normalize_address(mp0),
+        normalize_address(mp1),
+    }
+    assert not any(
+        c.startswith("setAllowCanonicalMinipoolCodehash:") for c in mock_default.atomic_setup_calls
+    )
+
+
+def test_verify_and_fund_minipools_accepts_megapool_and_node_distributor_provenance() -> None:
+    """verify_and_fund_minipools_on_w3 accepts Saturn-1 Megapools & records canonical metadata."""
+    megapool_addr = "0x000000000000000000000000000000000000bEEF"
+    custom_addr = "0x000000000000000000000000000000000000cAFE"
+    custom_code = b"\x60\x80\x60\x40\x52\x00"
+    fund_wei = 250_000_000_000_000_000
+
+    mock_w3 = _MockThreePathWeb3(
+        code_by_address={
+            megapool_addr: _SATURN1_MEGAPOOL_PROXY_BYTECODE,
+            custom_addr: custom_code,
+        }
+    )
+    recs = verify_and_fund_minipools_on_w3(
+        mock_w3,  # type: ignore[arg-type]
+        checksum_minipools=(
+            Web3.to_checksum_address(megapool_addr),
+            Web3.to_checksum_address(custom_addr),
+        ),
+        fund_minipools_wei=fund_wei,
+    )
+    assert len(recs) == 2
+
+    mp_rec = recs[0]
+    assert mp_rec["address"] == normalize_address(megapool_addr)
+    assert mp_rec["code_bytes"] == 45
+    assert mp_rec["code_sha256"] == sha256_hex(_SATURN1_MEGAPOOL_PROXY_BYTECODE)
+    assert mp_rec["code_keccak256"] == ROCKET_MEGAPOOL_CODEHASH
+    assert mp_rec["code_keccak256"] in CANONICAL_ROCKET_INFLOW_CODEHASHES
+    assert mp_rec["code_keccak256"] in CANONICAL_ROCKET_DISTRIBUTE_NOARG_CODEHASHES
+    assert mp_rec["is_canonical_rocket_inflow"] is True
+    assert mp_rec["uses_distribute_noarg"] is True
+    assert mp_rec["canonical_inflow_kind"] == "megapool"
+    assert mp_rec["funded_delta_wei"] == fund_wei
+
+    custom_rec = recs[1]
+    assert custom_rec["address"] == normalize_address(custom_addr)
+    assert custom_rec["code_bytes"] == len(custom_code)
+    assert custom_rec["code_sha256"] == sha256_hex(custom_code)
+    assert custom_rec["code_keccak256"] == "0x" + keccak(custom_code).hex()
+    assert custom_rec["is_canonical_rocket_inflow"] is False
+    assert custom_rec["uses_distribute_noarg"] is False
+    assert custom_rec["canonical_inflow_kind"] is None
+
+    # Verify helper classifies all 4 canonical Rocket Pool codehashes cleanly.
+    assert _classify_canonical_rocket_inflow_codehash(ROCKET_MINIPOOL_V3_CODEHASH) == "minipool_v3"
+    assert (
+        _classify_canonical_rocket_inflow_codehash(ROCKET_MINIPOOL_LEGACY_CODEHASH)
+        == "minipool_legacy"
+    )
+    assert _classify_canonical_rocket_inflow_codehash(ROCKET_MEGAPOOL_CODEHASH) == "megapool"
+    assert (
+        _classify_canonical_rocket_inflow_codehash(ROCKET_NODE_DISTRIBUTOR_CODEHASH)
+        == "node_distributor"
+    )
+    assert _classify_canonical_rocket_inflow_codehash("0x" + "11" * 32) is None
+
+
+def test_run_dynamic_pbs_drill_on_w3_atomic_canonical_codehash_e2e_and_backtest_compat(
+    tmp_path: Path,
+) -> None:
+    """Mock-Web3 E2E for Wave 47 --atomic-allow-canonical-minipool-codehash & schema compat."""
+    w47_dir = tmp_path / "w47_full_artifacts"
+    _write_fake_artifacts(
+        w47_dir,
+        include_inventory=True,
+        include_packed_abi=True,
+        include_atomic_packed_abi=True,
+        include_set_sentinel=True,
+        include_fallback_abi=True,
+        include_canonical_codehash_abi=True,
+        include_atomic_canonical_codehash_abi=True,
+    )
+    megapool_mp0 = "0x000000000000000000000000000000000000bEEF"
+    minipool_mp1 = "0x000000000000000000000000000000000000cAFE"
+    non_canonical_mp = "0x000000000000000000000000000000000000dEaD"
+    fund_wei = 500_000_000_000_000_000
+
+    # 1. Both atomic + inventory canonical EXTCODEHASH enabled on 0d/1d/2d benchmark.
+    mock_both = _MockThreePathWeb3(
+        inv_gas_used=141_500,
+        ekubo_gas_used=195_000,
+        twohop_gas_used=268_000,
+        minipool_gas_increment=40_000,
+        minipool_distribute_on_burn=True,
+        canonical_codehash_minipools=(megapool_mp0, minipool_mp1),
+        code_by_address={megapool_mp0: _SATURN1_MEGAPOOL_PROXY_BYTECODE},
+    )
+    rep_both = run_dynamic_pbs_drill_on_w3(
+        mock_both,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w47_dir,
+        fund_reth_collateral_wei=0,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        minipools=(megapool_mp0, minipool_mp1),
+        fund_minipools_wei=fund_wei,
+        benchmark_minipool_gas_increment=True,
+        execute_inventory_onchain=True,
+        inventory_call_style="raw_fallback",
+        atomic_call_style="packed",
+        inventory_allow_canonical_minipool_codehash=True,
+        atomic_allow_canonical_minipool_codehash=True,
+        use_access_list=True,
+    )
+    assert rep_both["all_scenarios_passed"] is True
+    assert rep_both["all_invariants_passed"] is True
+    assert rep_both["shadow_only"] is True
+    assert rep_both["execution_eligible"] is False
+    assert rep_both["release_permitted"] is False
+    assert rep_both["promotion_evaluated"] is False
+    assert rep_both["counts_toward_direct_5bps_gate"] is False
+
+    # Prove zero-SLOAD canonical EXTCODEHASH setup on BOTH atomic and inventory executors!
+    assert mock_both.atomic_allow_canonical_codehash is True
+    assert mock_both.atomic_allowlist_enforced is True
+    assert mock_both.atomic_approved_minipools == set()
+    assert "setAllowCanonicalMinipoolCodehash:True" in mock_both.atomic_setup_calls
+    assert not any(c.startswith("setApprovedMinipool:") for c in mock_both.atomic_setup_calls)
+    assert mock_both.inv_allow_canonical_codehash is True
+    assert mock_both.inv_allowlist_enforced is True
+    assert mock_both.inv_approved_minipools == set()
+    assert "setAllowCanonicalMinipoolCodehash:True" in mock_both.inv_setup_calls
+    assert not any(c.startswith("setApprovedMinipool:") for c in mock_both.inv_setup_calls)
+
+    # Provenance & benchmark metadata.
+    assert rep_both["fork_provenance"]["atomic_allow_canonical_minipool_codehash"] is True
+    assert rep_both["fork_provenance"]["inventory_allow_canonical_minipool_codehash"] is True
+    mp_prov = rep_both["fork_provenance"]["minipools_provenance"]
+    assert mp_prov[0]["code_keccak256"] == ROCKET_MEGAPOOL_CODEHASH
+    assert mp_prov[0]["canonical_inflow_kind"] == "megapool"
+    assert mp_prov[0]["uses_distribute_noarg"] is True
+
+    bench = rep_both["minipool_gas_benchmark"]
+    assert bench["enabled"] is True
+    assert bench["passed"] is True
+    assert bench["atomic_allow_canonical_minipool_codehash"] is True
+    assert bench["inventory_allow_canonical_minipool_codehash"] is True
+
+    ek_b = bench["atomic_ekubo"]
+    assert ek_b["benchmarked"] is True
+    assert ek_b["passed"] is True
+    assert ek_b["zero_d_gas"] == 195_000
+    assert ek_b["one_d_gas"] == 235_000
+    assert ek_b["empirical_1d_increment_gas"] == 40_000
+    assert ek_b["one_d"]["path"] == "executeAtomicBurnEkuboPacked1"
+    assert ek_b["one_d"]["calldata_bytes"] == 132
+    assert ek_b["one_d"]["reth_collateral_delta_wei"] == fund_wei
+
+    th_b = bench["atomic_wsteth_two_hop"]
+    assert th_b["benchmarked"] is True
+    assert th_b["passed"] is True
+    assert th_b["zero_d_gas"] == 268_000
+    assert th_b["one_d_gas"] == 308_000
+    assert th_b["empirical_1d_increment_gas"] == 40_000
+    assert th_b["one_d"]["path"] == "executeAtomicBurnWstethTwoHopPacked1"
+    assert th_b["one_d"]["calldata_bytes"] == 196
+    assert th_b["one_d"]["reth_collateral_delta_wei"] == fund_wei
+
+    # Zero floats, zero raw tx leak, valid report_sha256 seal, AND seamless ingestion by BOTH
+    # BatchGasProfile.from_pbs_drill_report AND backtest_reth_inflow_events!
+    _assert_no_floats(rep_both)
+    serialized = canonical_json(rep_both).decode("utf-8").lower()
+    for raw_hex in mock_both.sent_raw_txs:
+        assert raw_hex.lower() not in serialized
+        assert raw_hex.removeprefix("0x").lower() not in serialized
+    body = {k: v for k, v in rep_both.items() if k != "report_sha256"}
+    assert rep_both["report_sha256"] == sha256_hex(canonical_json(body))
+
+    profile = BatchGasProfile.from_pbs_drill_report(rep_both)
+    profile2, marginal_gas = gas_profile_from_pbs_drill_report(rep_both)
+    assert profile == profile2
+    assert profile.inventory_0d_gas == 141_500
+    assert profile.ekubo_0d_gas == 195_000
+    assert profile.wsteth_0d_gas == 268_000
+    assert marginal_gas == 40_000
+
+    bench_0d, emp_1d, mp_add_inc = _extract_verified_minipool_gas_benchmark(bench)
+    assert bench_0d["inventory"] == 141_500
+    assert bench_0d["atomic_ekubo"] == 195_000
+    assert bench_0d["atomic_wsteth_two_hop"] == 268_000
+    assert emp_1d == 40_000
+    assert mp_add_inc == 40_000
+
+    # 2. Atomic-only canonical mode omits inventory flag and uses explicit inventory allowlist.
+    mock_atomic_only = _MockThreePathWeb3(
+        inv_gas_used=141_500,
+        ekubo_gas_used=195_000,
+        twohop_gas_used=268_000,
+        minipool_gas_increment=40_000,
+        minipool_distribute_on_burn=True,
+        canonical_codehash_minipools=(megapool_mp0,),
+    )
+    rep_atomic_only = run_dynamic_pbs_drill_on_w3(
+        mock_atomic_only,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w47_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        minipools=(megapool_mp0,),
+        benchmark_minipool_gas_increment=True,
+        execute_inventory_onchain=True,
+        inventory_call_style="packed",
+        atomic_call_style="packed",
+        inventory_allow_canonical_minipool_codehash=False,
+        atomic_allow_canonical_minipool_codehash=True,
+    )
+    assert rep_atomic_only["all_invariants_passed"] is True
+    assert rep_atomic_only["fork_provenance"]["atomic_allow_canonical_minipool_codehash"] is True
+    assert "inventory_allow_canonical_minipool_codehash" not in rep_atomic_only["fork_provenance"]
+    assert (
+        rep_atomic_only["minipool_gas_benchmark"]["atomic_allow_canonical_minipool_codehash"]
+        is True
+    )
+    assert (
+        "inventory_allow_canonical_minipool_codehash"
+        not in rep_atomic_only["minipool_gas_benchmark"]
+    )
+    assert mock_atomic_only.atomic_approved_minipools == set()
+    assert normalize_address(megapool_mp0) in mock_atomic_only.inv_approved_minipools
+
+    # 3. Default False omits atomic_allow_canonical_minipool_codehash and populates allowlist.
+    mock_default = _MockThreePathWeb3(
+        ekubo_gas_used=195_000,
+        twohop_gas_used=268_000,
+        minipool_gas_increment=40_000,
+        minipool_distribute_on_burn=True,
+    )
+    rep_default = run_dynamic_pbs_drill_on_w3(
+        mock_default,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w47_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        minipools=(megapool_mp0,),
+        benchmark_minipool_gas_increment=True,
+        atomic_call_style="packed",
+        atomic_allow_canonical_minipool_codehash=False,
+    )
+    assert rep_default["all_invariants_passed"] is True
+    assert "atomic_allow_canonical_minipool_codehash" not in rep_default["fork_provenance"]
+    assert "atomic_allow_canonical_minipool_codehash" not in rep_default["minipool_gas_benchmark"]
+    assert normalize_address(megapool_mp0) in mock_default.atomic_approved_minipools
+
+    # 4. Non-canonical minipool fails closed with decoded UnapprovedMinipool on atomic 1d!
+    mock_non_canon = _MockThreePathWeb3(
+        ekubo_gas_used=195_000,
+        twohop_gas_used=268_000,
+        minipool_gas_increment=40_000,
+        canonical_codehash_minipools=(megapool_mp0,),
+    )
+    with pytest.raises(RuntimeError, match="UnapprovedMinipool"):
+        run_dynamic_pbs_drill_on_w3(
+            mock_non_canon,  # type: ignore[arg-type]
+            anvil_backend="local",
+            fork_url="https://eth.drpc.org",
+            hardfork="osaka",
+            artifacts_dir=w47_dir,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_INVENTORY_RETH_WEI,
+            minipools=(non_canonical_mp,),
+            benchmark_minipool_gas_increment=True,
+            atomic_call_style="packed",
+            atomic_allow_canonical_minipool_codehash=True,
+        )
+
+    # 5. Legacy atomic artifact missing setAllowCanonicalMinipoolCodehash fails closed early!
+    legacy_dir = tmp_path / "legacy_atomic_drill_artifacts"
+    _write_fake_artifacts(
+        legacy_dir,
+        include_inventory=True,
+        include_packed_abi=True,
+        include_atomic_packed_abi=True,
+        include_atomic_canonical_codehash_abi=False,
+    )
+    with pytest.raises(RuntimeError, match="missing setAllowCanonicalMinipoolCodehash"):
+        run_dynamic_pbs_drill_on_w3(
+            _MockThreePathWeb3(),  # type: ignore[arg-type]
+            anvil_backend="local",
+            fork_url="https://eth.drpc.org",
+            hardfork="osaka",
+            artifacts_dir=legacy_dir,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_INVENTORY_RETH_WEI,
+            atomic_call_style="packed",
+            atomic_allow_canonical_minipool_codehash=True,
+        )

@@ -130,6 +130,8 @@ from oasis_agent.fastpath.pbs_bundle import (
     pack_inventory_burn_words as _pbs_pack_inventory_burn_words,
 )
 from oasis_agent.fastpath.reth_arbiter_pbs import (
+    CANONICAL_ROCKET_DISTRIBUTE_NOARG_CODEHASHES,
+    CANONICAL_ROCKET_INFLOW_CODEHASHES,
     DEFAULT_FAST_INCLUSION_LAG_BLOCKS,
     DEFAULT_SLOW_INCLUSION_LAG_BLOCKS,
     INVENTORY_RAW_FALLBACK_0D_CALLDATA_BYTES,
@@ -137,6 +139,10 @@ from oasis_agent.fastpath.reth_arbiter_pbs import (
     INVENTORY_RAW_FALLBACK_2D_CALLDATA_BYTES,
     INVENTORY_RAW_FALLBACK_MAX_UINT64,
     INVENTORY_RAW_FALLBACK_MAX_UINT80,
+    ROCKET_MEGAPOOL_CODEHASH,
+    ROCKET_MINIPOOL_LEGACY_CODEHASH,
+    ROCKET_MINIPOOL_V3_CODEHASH,
+    ROCKET_NODE_DISTRIBUTOR_CODEHASH,
     SUPPORTED_INVENTORY_CALL_STYLES,
     ArbiterPbsSelection,
     CompetingRouteBlockCheck,
@@ -856,6 +862,201 @@ def fund_inventory_executor_reth_from_non_dex_donor(
     return donor_cs
 
 
+def _validate_atomic_executor_abi(
+    atomic_abi: Sequence[Mapping[str, Any]],
+    *,
+    atomic_allow_canonical_minipool_codehash: bool,
+) -> None:
+    """Fail-closed verify compiled ``OasisAtomicRethBurnExecutor`` ABI for enabled options."""
+    if type(atomic_allow_canonical_minipool_codehash) is not bool:
+        raise TypeError("atomic_allow_canonical_minipool_codehash must be a strict bool")
+    if not atomic_allow_canonical_minipool_codehash:
+        return
+    fn_names = {
+        item.get("name")
+        for item in atomic_abi
+        if isinstance(item, Mapping) and item.get("type") == "function"
+    }
+    if "setAllowCanonicalMinipoolCodehash" not in fn_names:
+        raise RuntimeError(
+            "OasisAtomicRethBurnExecutor artifact missing setAllowCanonicalMinipoolCodehash "
+            "required for --atomic-allow-canonical-minipool-codehash"
+        )
+    if "enforceMinipoolAllowlist" not in fn_names and "setEnforceMinipoolAllowlist" not in fn_names:
+        raise RuntimeError(
+            "OasisAtomicRethBurnExecutor artifact missing enforceMinipoolAllowlist/"
+            "setEnforceMinipoolAllowlist required for --atomic-allow-canonical-minipool-codehash"
+        )
+
+
+def deploy_atomic_executor_on_w3(
+    w3: Web3,
+    *,
+    owner: Any,
+    operator_cs: str,
+    guardian_cs: str,
+    treasury_cs: str,
+    revenue_sink_cs: str,
+    reth_cs: str,
+    ekubo_cs: str,
+    univ4_cs: str,
+    wsteth_cs: str,
+    artifacts_dir: Path,
+    checksum_minipools: Sequence[str],
+    target_bribe_cap_wei: int,
+    twohop_pool_config_bytes: bytes | None = None,
+    twohop_pool_key: tuple[str, str, int, int, str] | None = None,
+    atomic_allow_canonical_minipool_codehash: bool = False,
+    atomic_abi: Sequence[Mapping[str, Any]] | None = None,
+    atomic_bin: str | None = None,
+) -> Any:
+    """Load, deploy, and configure ``OasisAtomicRethBurnExecutor`` fail-closed."""
+    if type(atomic_allow_canonical_minipool_codehash) is not bool:
+        raise TypeError("atomic_allow_canonical_minipool_codehash must be a strict bool")
+    if atomic_abi is None or atomic_bin is None:
+        loaded_abi, loaded_bin = load_atomic_executor_artifact(
+            artifacts_dir,
+            require_wsteth_two_hop=True,
+        )
+    else:
+        loaded_abi = [dict(item) for item in atomic_abi]
+        loaded_bin = atomic_bin
+    if len(loaded_bin) <= 2:
+        raise ValueError("OasisAtomicRethBurnExecutor deployment bytecode is empty")
+    _validate_atomic_executor_abi(
+        loaded_abi,
+        atomic_allow_canonical_minipool_codehash=atomic_allow_canonical_minipool_codehash,
+    )
+
+    operator_norm_cs = Web3.to_checksum_address(normalize_address(operator_cs))
+    guardian_norm_cs = Web3.to_checksum_address(normalize_address(guardian_cs))
+    treasury_norm_cs = Web3.to_checksum_address(normalize_address(treasury_cs))
+    revenue_sink_norm_cs = Web3.to_checksum_address(normalize_address(revenue_sink_cs))
+    reth_norm_cs = Web3.to_checksum_address(normalize_address(reth_cs))
+    ekubo_norm_cs = Web3.to_checksum_address(normalize_address(ekubo_cs))
+    univ4_norm_cs = Web3.to_checksum_address(normalize_address(univ4_cs))
+    wsteth_norm_cs = Web3.to_checksum_address(normalize_address(wsteth_cs))
+
+    resolved_twohop_cfg = (
+        parse_pool_config(DEFAULT_WSTETH_TWO_HOP_EKUBO_POOL_CONFIG)
+        if twohop_pool_config_bytes is None
+        else twohop_pool_config_bytes
+    )
+    resolved_twohop_key = (
+        (
+            wsteth_norm_cs,
+            reth_norm_cs,
+            DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+            DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+            Web3.to_checksum_address(_ZERO_ADDRESS),
+        )
+        if twohop_pool_key is None
+        else twohop_pool_key
+    )
+
+    exec_contract = _deploy_atomic_executor(
+        w3,
+        owner,
+        loaded_abi,
+        loaded_bin,
+        reth_address=reth_norm_cs,
+        ekubo_core_address=ekubo_norm_cs,
+        univ4_pool_manager_address=univ4_norm_cs,
+        guardian_address=guardian_norm_cs,
+        treasury_address=treasury_norm_cs,
+        revenue_sink_address=revenue_sink_norm_cs,
+    )
+    _call_setup_fn(w3, owner, exec_contract.functions.setOperator(operator_norm_cs, True))
+    if atomic_allow_canonical_minipool_codehash:
+        canonical_already_enabled = (
+            bool(exec_contract.functions.allowCanonicalMinipoolCodehash().call())
+            if _contract_abi_has_function(exec_contract, "allowCanonicalMinipoolCodehash")
+            else False
+        )
+        if not canonical_already_enabled:
+            _call_setup_fn(
+                w3,
+                owner,
+                exec_contract.functions.setAllowCanonicalMinipoolCodehash(True),
+            )
+        if _contract_abi_has_function(exec_contract, "allowCanonicalMinipoolCodehash") and not bool(
+            exec_contract.functions.allowCanonicalMinipoolCodehash().call()
+        ):
+            raise RuntimeError(
+                "OasisAtomicRethBurnExecutor allowCanonicalMinipoolCodehash readback was False "
+                "after setAllowCanonicalMinipoolCodehash(True)"
+            )
+        if _contract_abi_has_function(exec_contract, "enforceMinipoolAllowlist"):
+            if not bool(exec_contract.functions.enforceMinipoolAllowlist().call()):
+                if not _contract_abi_has_function(exec_contract, "setEnforceMinipoolAllowlist"):
+                    raise RuntimeError(
+                        "OasisAtomicRethBurnExecutor artifact missing setEnforceMinipoolAllowlist "
+                        "required for --atomic-allow-canonical-minipool-codehash"
+                    )
+                _call_setup_fn(
+                    w3,
+                    owner,
+                    exec_contract.functions.setEnforceMinipoolAllowlist(True),
+                )
+            if not bool(exec_contract.functions.enforceMinipoolAllowlist().call()):
+                raise RuntimeError(
+                    "OasisAtomicRethBurnExecutor enforceMinipoolAllowlist readback was False "
+                    "after setEnforceMinipoolAllowlist(True)"
+                )
+        else:
+            _call_setup_fn(
+                w3,
+                owner,
+                exec_contract.functions.setEnforceMinipoolAllowlist(True),
+            )
+        # Intentionally skip setApprovedMinipool(mp, True) when canonical codehash mode is
+        # enabled so enforceMinipoolAllowlist stays True and canonical Rocket Pool minipools,
+        # Saturn-1 Megapools, and Node Distributors execute strictly through the zero-SLOAD
+        # EXTCODEHASH verification path.
+    else:
+        if (
+            checksum_minipools
+            and _contract_abi_has_function(exec_contract, "enforceMinipoolAllowlist")
+            and not bool(exec_contract.functions.enforceMinipoolAllowlist().call())
+        ):
+            _call_setup_fn(
+                w3,
+                owner,
+                exec_contract.functions.setEnforceMinipoolAllowlist(True),
+            )
+        for mp in checksum_minipools:
+            _call_setup_fn(
+                w3,
+                owner,
+                exec_contract.functions.setApprovedMinipool(
+                    Web3.to_checksum_address(normalize_address(mp)), True
+                ),
+            )
+
+    _call_setup_fn(
+        w3,
+        owner,
+        exec_contract.functions.setApprovedEkuboTwoHopPool(
+            wsteth_norm_cs,
+            resolved_twohop_cfg,
+            True,
+        ),
+    )
+    _call_setup_fn(
+        w3,
+        owner,
+        exec_contract.functions.setApprovedUniV4Pool(resolved_twohop_key, True),
+    )
+    default_max_bribe = int(exec_contract.functions.maxBribeWei().call())
+    if target_bribe_cap_wei <= _MAX_UINT64 and target_bribe_cap_wei != default_max_bribe:
+        _call_setup_fn(
+            w3,
+            owner,
+            exec_contract.functions.setMaxBribeWei(target_bribe_cap_wei),
+        )
+    return exec_contract
+
+
 def deploy_and_configure_inventory_executor(
     w3: Web3,
     *,
@@ -1001,17 +1202,32 @@ def _build_inventory_access_list(
         return []
 
 
+def _classify_canonical_rocket_inflow_codehash(code_keccak256: str) -> str | None:
+    """Classify a 32-byte ``0x``-prefixed runtime ``EXTCODEHASH`` across Wave 47 canonical kinds."""
+    if code_keccak256 == ROCKET_MINIPOOL_V3_CODEHASH:
+        return "minipool_v3"
+    if code_keccak256 == ROCKET_MINIPOOL_LEGACY_CODEHASH:
+        return "minipool_legacy"
+    if code_keccak256 == ROCKET_MEGAPOOL_CODEHASH:
+        return "megapool"
+    if code_keccak256 == ROCKET_NODE_DISTRIBUTOR_CODEHASH:
+        return "node_distributor"
+    return None
+
+
 def verify_and_fund_minipools_on_w3(
     w3: Web3,
     *,
     checksum_minipools: Sequence[str],
     fund_minipools_wei: int = 0,
 ) -> list[dict[str, Any]]:
-    """Verify non-empty bytecode on every minipool and optionally top up ETH before snapshot.
+    """Verify non-empty bytecode on every inflow target and optionally top up ETH before snapshot.
 
-    Fail-closed rejects any minipool address with empty runtime bytecode (EOA). When
-    ``fund_minipools_wei > 0``, adds ``fund_minipools_wei`` to each minipool's existing ETH
-    balance via ``anvil_setBalance`` and verifies the resulting balance before returning.
+    Fail-closed rejects any target address with empty runtime bytecode (EOA). Accepts classic
+    Rocket Pool Minipools, Saturn-1 Megapools, Node Distributors, and custom test contracts while
+    recording both ``code_sha256`` and ``code_keccak256`` canonical classification. When
+    ``fund_minipools_wei > 0``, adds ``fund_minipools_wei`` to each target's existing ETH balance
+    via ``anvil_setBalance`` and verifies the resulting balance before returning.
     """
     fund_wei = _require_strict_int(
         fund_minipools_wei,
@@ -1040,11 +1256,19 @@ def verify_and_fund_minipools_on_w3(
                 )
         else:
             post_balance_wei = pre_balance_wei
+        code_keccak256 = "0x" + keccak(mp_code).hex()
+        canonical_inflow_kind = _classify_canonical_rocket_inflow_codehash(code_keccak256)
         records.append(
             {
                 "address": mp_norm,
                 "code_bytes": len(mp_code),
                 "code_sha256": sha256_hex(mp_code),
+                "code_keccak256": code_keccak256,
+                "is_canonical_rocket_inflow": code_keccak256 in CANONICAL_ROCKET_INFLOW_CODEHASHES,
+                "uses_distribute_noarg": (
+                    code_keccak256 in CANONICAL_ROCKET_DISTRIBUTE_NOARG_CODEHASHES
+                ),
+                "canonical_inflow_kind": canonical_inflow_kind,
                 "pre_funding_balance_wei": pre_balance_wei,
                 "funded_delta_wei": post_balance_wei - pre_balance_wei,
                 "post_funding_balance_wei": post_balance_wei,
@@ -1593,6 +1817,7 @@ def validate_dynamic_drill_params(
     atomic_call_style: Literal["struct", "packed"] = "struct",
     inventory_sentinel_wei: int = 1,
     inventory_allow_canonical_minipool_codehash: bool = False,
+    atomic_allow_canonical_minipool_codehash: bool = False,
     fund_minipools_wei: int = 0,
     benchmark_minipool_gas_increment: bool = False,
 ) -> dict[str, Any]:
@@ -1628,6 +1853,8 @@ def validate_dynamic_drill_params(
         raise TypeError("execute_inventory_onchain must be a strict bool")
     if type(inventory_allow_canonical_minipool_codehash) is not bool:
         raise TypeError("inventory_allow_canonical_minipool_codehash must be a strict bool")
+    if type(atomic_allow_canonical_minipool_codehash) is not bool:
+        raise TypeError("atomic_allow_canonical_minipool_codehash must be a strict bool")
     if type(benchmark_minipool_gas_increment) is not bool:
         raise TypeError("benchmark_minipool_gas_increment must be a strict bool")
 
@@ -1808,6 +2035,7 @@ def validate_dynamic_drill_params(
         "inventory_call_style": inventory_call_style,
         "atomic_call_style": atomic_call_style,
         "inventory_allow_canonical_minipool_codehash": inventory_allow_canonical_minipool_codehash,
+        "atomic_allow_canonical_minipool_codehash": atomic_allow_canonical_minipool_codehash,
         "fund_minipools_wei": fund_mp_wei,
         "benchmark_minipool_gas_increment": benchmark_minipool_gas_increment,
         "policy": policy,
@@ -2147,6 +2375,7 @@ def run_dynamic_pbs_drill_on_w3(
     atomic_call_style: Literal["struct", "packed"] = "struct",
     inventory_sentinel_wei: int = 1,
     inventory_allow_canonical_minipool_codehash: bool = False,
+    atomic_allow_canonical_minipool_codehash: bool = False,
     inventory_donor_candidates: Sequence[str] | None = None,
     fund_minipools_wei: int = 0,
     benchmark_minipool_gas_increment: bool = False,
@@ -2181,6 +2410,7 @@ def run_dynamic_pbs_drill_on_w3(
         atomic_call_style=atomic_call_style,
         inventory_sentinel_wei=inventory_sentinel_wei,
         inventory_allow_canonical_minipool_codehash=inventory_allow_canonical_minipool_codehash,
+        atomic_allow_canonical_minipool_codehash=atomic_allow_canonical_minipool_codehash,
         fund_minipools_wei=fund_minipools_wei,
         benchmark_minipool_gas_increment=benchmark_minipool_gas_increment,
     )
@@ -2250,6 +2480,12 @@ def run_dynamic_pbs_drill_on_w3(
         resolved_artifacts,
         require_wsteth_two_hop=True,
     )
+    _validate_atomic_executor_abi(
+        atomic_abi,
+        atomic_allow_canonical_minipool_codehash=validated[
+            "atomic_allow_canonical_minipool_codehash"
+        ],
+    )
 
     owner = Account.create()
     operator = Account.create()
@@ -2305,18 +2541,6 @@ def run_dynamic_pbs_drill_on_w3(
         probe_size,
     )
 
-    exec_contract = _deploy_atomic_executor(
-        w3,
-        owner,
-        atomic_abi,
-        atomic_bin,
-        reth_address=reth_cs,
-        ekubo_core_address=ekubo_cs,
-        univ4_pool_manager_address=univ4_cs,
-        guardian_address=guardian.address,
-        treasury_address=treasury.address,
-        revenue_sink_address=revenue_sink.address,
-    )
     direct_pool_config_bytes = parse_pool_config(_DIRECT_EKUBO_POOL_CONFIG_HEX)
     twohop_pool_config_bytes = parse_pool_config(DEFAULT_WSTETH_TWO_HOP_EKUBO_POOL_CONFIG)
     sqrt_ratio_limit = parse_sqrt_ratio_limit(_DEFAULT_SQRT_RATIO_LIMIT_HEX)
@@ -2329,44 +2553,32 @@ def run_dynamic_pbs_drill_on_w3(
         DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
         Web3.to_checksum_address(_ZERO_ADDRESS),
     )
-    _call_setup_fn(w3, owner, exec_contract.functions.setOperator(operator.address, True))
-    if (
-        checksum_minipools
-        and _contract_abi_has_function(exec_contract, "enforceMinipoolAllowlist")
-        and not bool(exec_contract.functions.enforceMinipoolAllowlist().call())
-    ):
-        _call_setup_fn(
-            w3,
-            owner,
-            exec_contract.functions.setEnforceMinipoolAllowlist(True),
-        )
-    for mp in checksum_minipools:
-        _call_setup_fn(w3, owner, exec_contract.functions.setApprovedMinipool(mp, True))
-    _call_setup_fn(
-        w3,
-        owner,
-        exec_contract.functions.setApprovedEkuboTwoHopPool(
-            wsteth_cs,
-            twohop_pool_config_bytes,
-            True,
-        ),
-    )
-    _call_setup_fn(
-        w3,
-        owner,
-        exec_contract.functions.setApprovedUniV4Pool(twohop_pool_key, True),
-    )
     target_contract_bribe_cap = max(policy.max_bribe_wei, resolved_bribe)
-    default_max_bribe = int(exec_contract.functions.maxBribeWei().call())
-    if target_contract_bribe_cap <= _MAX_UINT64 and target_contract_bribe_cap != default_max_bribe:
-        _call_setup_fn(
-            w3,
-            owner,
-            exec_contract.functions.setMaxBribeWei(target_contract_bribe_cap),
-        )
+    operator_cs = Web3.to_checksum_address(operator.address)
+    exec_contract = deploy_atomic_executor_on_w3(
+        w3,
+        owner=owner,
+        operator_cs=operator_cs,
+        guardian_cs=Web3.to_checksum_address(guardian.address),
+        treasury_cs=Web3.to_checksum_address(treasury.address),
+        revenue_sink_cs=Web3.to_checksum_address(revenue_sink.address),
+        reth_cs=reth_cs,
+        ekubo_cs=ekubo_cs,
+        univ4_cs=univ4_cs,
+        wsteth_cs=wsteth_cs,
+        artifacts_dir=resolved_artifacts,
+        checksum_minipools=checksum_minipools,
+        target_bribe_cap_wei=target_contract_bribe_cap,
+        twohop_pool_config_bytes=twohop_pool_config_bytes,
+        twohop_pool_key=twohop_pool_key,
+        atomic_allow_canonical_minipool_codehash=validated[
+            "atomic_allow_canonical_minipool_codehash"
+        ],
+        atomic_abi=atomic_abi,
+        atomic_bin=atomic_bin,
+    )
 
     executor_cs = Web3.to_checksum_address(exec_contract.address)
-    operator_cs = Web3.to_checksum_address(operator.address)
     inventory_target_cs = Web3.to_checksum_address(inventory_shadow_target.address)
 
     # Enforce 0-wei starting inventory across ETH, rETH, and wstETH on atomic executor.
@@ -4371,6 +4583,11 @@ def run_dynamic_pbs_drill_on_w3(
                 if validated["inventory_allow_canonical_minipool_codehash"]
                 else {}
             ),
+            **(
+                {"atomic_allow_canonical_minipool_codehash": True}
+                if validated["atomic_allow_canonical_minipool_codehash"]
+                else {}
+            ),
             "inventory": inv_bench_result,
             "atomic_ekubo": atomic_ekubo_bench_result,
             "atomic_wsteth_two_hop": atomic_twohop_bench_result,
@@ -4452,6 +4669,11 @@ def run_dynamic_pbs_drill_on_w3(
             **(
                 {"inventory_allow_canonical_minipool_codehash": True}
                 if validated["inventory_allow_canonical_minipool_codehash"]
+                else {}
+            ),
+            **(
+                {"atomic_allow_canonical_minipool_codehash": True}
+                if validated["atomic_allow_canonical_minipool_codehash"]
                 else {}
             ),
             **(
@@ -4613,6 +4835,7 @@ def run_reth_dynamic_pbs_drill(
     atomic_call_style: Literal["struct", "packed"] = "struct",
     inventory_sentinel_wei: int = 1,
     inventory_allow_canonical_minipool_codehash: bool = False,
+    atomic_allow_canonical_minipool_codehash: bool = False,
     fund_minipools_wei: int = 0,
     benchmark_minipool_gas_increment: bool = False,
 ) -> dict[str, Any]:
@@ -4644,6 +4867,7 @@ def run_reth_dynamic_pbs_drill(
         atomic_call_style=atomic_call_style,
         inventory_sentinel_wei=inventory_sentinel_wei,
         inventory_allow_canonical_minipool_codehash=inventory_allow_canonical_minipool_codehash,
+        atomic_allow_canonical_minipool_codehash=atomic_allow_canonical_minipool_codehash,
         fund_minipools_wei=fund_minipools_wei,
         benchmark_minipool_gas_increment=benchmark_minipool_gas_increment,
     )
@@ -4706,6 +4930,9 @@ def run_reth_dynamic_pbs_drill(
             inventory_sentinel_wei=validated["inventory_sentinel_wei"],
             inventory_allow_canonical_minipool_codehash=validated[
                 "inventory_allow_canonical_minipool_codehash"
+            ],
+            atomic_allow_canonical_minipool_codehash=validated[
+                "atomic_allow_canonical_minipool_codehash"
             ],
             fund_minipools_wei=validated["fund_minipools_wei"],
             benchmark_minipool_gas_increment=validated["benchmark_minipool_gas_increment"],
@@ -4849,6 +5076,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--atomic-allow-canonical-minipool-codehash",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: enable OasisAtomicRethBurnExecutor.setAllowCanonicalMinipoolCodehash(True) "
+            "while keeping enforceMinipoolAllowlist=True and skipping "
+            "setApprovedMinipool(mp, True) calls to exercise the zero-SLOAD canonical "
+            "Rocket Pool EXTCODEHASH verification path (Minipools + Saturn-1 Megapools + "
+            "Node Distributors)."
+        ),
+    )
+    parser.add_argument(
         "--atomic-call-style",
         choices=_SUPPORTED_ATOMIC_CALL_STYLES,
         default="struct",
@@ -4928,6 +5167,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         atomic_call_style=args.atomic_call_style,
         inventory_sentinel_wei=args.inventory_sentinel_wei,
         inventory_allow_canonical_minipool_codehash=args.inventory_allow_canonical_minipool_codehash,
+        atomic_allow_canonical_minipool_codehash=args.atomic_allow_canonical_minipool_codehash,
         fund_minipools_wei=args.fund_minipools_wei,
         benchmark_minipool_gas_increment=args.benchmark_minipool_gas_increment,
     )
