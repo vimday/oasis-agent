@@ -452,6 +452,71 @@ _INFLOW_CF_ENTRY_KEYS = frozenset(
         "elevated_base_fee_ge_0_3_gwei_savings_wei",
     }
 )
+_DEPOSIT_PROBE_SCHEMA = "oasis.reth-deposit-pool-inflow-probe.v1"
+_DEPOSIT_PROBE_ROCKET_STORAGE = "0x1d8f8f00cfa6758d7be78336684788fb0ee0fa46"
+_DEPOSIT_PROBE_RETH_ADDRESS = "0xae78736cd615f374d3085123a210448e74fc6393"
+_DEPOSIT_PROBE_ZERO_ADDR = "0x0000000000000000000000000000000000000000"
+_DEPOSIT_PROBE_ZERO_HASH32 = "0x" + "0" * 64
+_DEPOSIT_PROBE_WAD = 10**18
+_DEPOSIT_PROBE_MAX_LAG_MIN = 1
+_DEPOSIT_PROBE_MAX_LAG_MAX = 500
+_DEPOSIT_PROBE_ADDR_RE = re.compile(r"^0x[0-9a-f]{40}$")
+_DEPOSIT_PROBE_HASH32_RE = re.compile(r"^0x[0-9a-f]{64}$")
+_DEPOSIT_PROBE_PROVENANCE_KEYS = frozenset(
+    {
+        "chain_id",
+        "rpc_url_redacted",
+        "rocket_storage_address",
+        "deposit_pool_address",
+        "reth_address",
+        "from_block",
+        "to_block",
+        "to_block_hash",
+        "to_block_timestamp",
+        "block_span",
+        "requests_used",
+        "rpc_cost_usd_micros",
+        "evidence_count",
+        "evidence_digest_sha256",
+    }
+)
+_DEPOSIT_PROBE_CURRENT_STATE_KEYS = frozenset(
+    {
+        "deposit_pool_balance_wei",
+        "deposit_pool_excess_balance_wei",
+        "reth_total_collateral_wei",
+        "exchange_rate_wad",
+        "max_burnable_reth_wei",
+    }
+)
+_DEPOSIT_PROBE_DEPOSIT_SUMMARY_KEYS = frozenset(
+    {
+        "total_deposits",
+        "whale_deposits_ge_threshold",
+        "whale_threshold_eth_wei",
+        "total_deposit_eth_wei",
+        "median_deposit_eth_wei",
+        "max_deposit_eth_wei",
+        "total_burns_in_window",
+        "total_burn_eth_wei",
+    }
+)
+_DEPOSIT_PROBE_CAPTURE_LAG_KEYS = frozenset(
+    {
+        "max_lag_blocks",
+        "paired_deposits",
+        "unpaired_beyond_horizon",
+        "paired_same_block_h0",
+        "paired_within_1_block",
+        "paired_within_5_blocks",
+        "same_block_backrun_share_bps",
+        "within_1_block_capture_share_bps",
+        "within_5_block_capture_share_bps",
+        "whale_paired_same_block_h0",
+        "whale_same_block_share_bps",
+        "lag_blocks_stats",
+    }
+)
 _GWEI_DECIMAL_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -5537,6 +5602,258 @@ def _ingest_reth_inflow_backtest(path: Path) -> dict[str, Any]:
     }
 
 
+def _validate_deposit_probe_provenance(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _DEPOSIT_PROBE_PROVENANCE_KEYS:
+        raise ValueError(f"{label} must carry exact provenance keys")
+    chain_id = _reth_req_nonneg_int(raw, "chain_id", label)
+    if chain_id != 1:
+        raise ValueError(f"{label}.chain_id must be 1")
+    rpc_url = _validate_clean_nonempty_str(raw.get("rpc_url_redacted"), f"{label}.rpc_url_redacted")
+    if not rpc_url.startswith("https://") or any(ch.isspace() or ch in "?#@" for ch in rpc_url):
+        raise ValueError(f"{label}.rpc_url_redacted must be a redacted https URL")
+    storage_addr = raw.get("rocket_storage_address")
+    if storage_addr != _DEPOSIT_PROBE_ROCKET_STORAGE:
+        raise ValueError(f"{label}.rocket_storage_address mismatch")
+    dp_addr = raw.get("deposit_pool_address")
+    if (
+        type(dp_addr) is not str
+        or _DEPOSIT_PROBE_ADDR_RE.fullmatch(dp_addr) is None
+        or dp_addr == _DEPOSIT_PROBE_ZERO_ADDR
+    ):
+        raise ValueError(f"{label}.deposit_pool_address must be a non-zero lowercase hex address")
+    reth_addr = raw.get("reth_address")
+    if reth_addr != _DEPOSIT_PROBE_RETH_ADDRESS:
+        raise ValueError(f"{label}.reth_address mismatch")
+    from_block = _reth_req_nonneg_int(raw, "from_block", label)
+    to_block = _reth_req_nonneg_int(raw, "to_block", label)
+    block_span = _reth_req_nonneg_int(raw, "block_span", label)
+    if from_block > to_block or block_span != to_block - from_block + 1:
+        raise ValueError(f"{label} invalid block bounds or block_span")
+    to_block_hash = raw.get("to_block_hash")
+    if (
+        type(to_block_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(to_block_hash) is None
+        or to_block_hash == _DEPOSIT_PROBE_ZERO_HASH32
+    ):
+        raise ValueError(f"{label}.to_block_hash must be a non-zero lowercase 32-byte hex hash")
+    to_block_ts = _reth_req_nonneg_int(raw, "to_block_timestamp", label)
+    if to_block_ts < 1:
+        raise ValueError(f"{label}.to_block_timestamp must be >= 1")
+    requests_used = _reth_req_nonneg_int(raw, "requests_used", label)
+    if requests_used < 1:
+        raise ValueError(f"{label}.requests_used must be >= 1")
+    rpc_cost = _reth_req_nonneg_int(raw, "rpc_cost_usd_micros", label)
+    if rpc_cost != 0:
+        raise ValueError(f"{label}.rpc_cost_usd_micros must be 0")
+    evidence_count = _reth_req_nonneg_int(raw, "evidence_count", label)
+    if not (1 <= evidence_count <= requests_used):
+        raise ValueError(f"{label}.evidence_count out of bounds")
+    evidence_digest = _reth_req_sha256(raw, "evidence_digest_sha256", label)
+    return {
+        "chain_id": 1,
+        "rpc_url_redacted": rpc_url,
+        "rocket_storage_address": _DEPOSIT_PROBE_ROCKET_STORAGE,
+        "deposit_pool_address": dp_addr,
+        "reth_address": _DEPOSIT_PROBE_RETH_ADDRESS,
+        "from_block": from_block,
+        "to_block": to_block,
+        "to_block_hash": to_block_hash,
+        "to_block_timestamp": to_block_ts,
+        "block_span": block_span,
+        "requests_used": requests_used,
+        "rpc_cost_usd_micros": 0,
+        "evidence_count": evidence_count,
+        "evidence_digest_sha256": evidence_digest,
+    }
+
+
+def _validate_deposit_probe_current_state(raw: Any, label: str) -> dict[str, str]:
+    if not isinstance(raw, dict) or set(raw) != _DEPOSIT_PROBE_CURRENT_STATE_KEYS:
+        raise ValueError(f"{label} must carry exact current_state keys")
+    bal = _reth_req_uint_str(raw, "deposit_pool_balance_wei", label)
+    exc = _reth_req_uint_str(raw, "deposit_pool_excess_balance_wei", label)
+    coll = _reth_req_uint_str(raw, "reth_total_collateral_wei", label)
+    rate = _reth_req_uint_str(raw, "exchange_rate_wad", label)
+    burnable = _reth_req_uint_str(raw, "max_burnable_reth_wei", label)
+    rate_int = int(rate, 10)
+    if rate_int < 1:
+        raise ValueError(f"{label}.exchange_rate_wad must be >= 1")
+    expected_burnable = str((int(coll, 10) * _DEPOSIT_PROBE_WAD) // rate_int)
+    if burnable != expected_burnable:
+        raise ValueError(f"{label}.max_burnable_reth_wei conflicts with collateral/exchange_rate")
+    return {
+        "deposit_pool_balance_wei": bal,
+        "deposit_pool_excess_balance_wei": exc,
+        "reth_total_collateral_wei": coll,
+        "exchange_rate_wad": rate,
+        "max_burnable_reth_wei": burnable,
+    }
+
+
+def _validate_deposit_probe_summaries(
+    raw_ds: Any, raw_lag: Any, label: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    ds_label = f"{label}.deposit_summary"
+    lag_label = f"{label}.capture_lag_summary"
+    if not isinstance(raw_ds, dict) or set(raw_ds) != _DEPOSIT_PROBE_DEPOSIT_SUMMARY_KEYS:
+        raise ValueError(f"{ds_label} must carry exact keys")
+    if not isinstance(raw_lag, dict) or set(raw_lag) != _DEPOSIT_PROBE_CAPTURE_LAG_KEYS:
+        raise ValueError(f"{lag_label} must carry exact keys")
+
+    total_dep = _reth_req_nonneg_int(raw_ds, "total_deposits", ds_label)
+    whale_dep = _reth_req_nonneg_int(raw_ds, "whale_deposits_ge_threshold", ds_label)
+    if whale_dep > total_dep:
+        raise ValueError(f"{ds_label}.whale_deposits_ge_threshold exceeds total_deposits")
+    whale_thresh_str = _reth_req_uint_str(raw_ds, "whale_threshold_eth_wei", ds_label)
+    whale_thresh = int(whale_thresh_str, 10)
+    if whale_thresh < 1:
+        raise ValueError(f"{ds_label}.whale_threshold_eth_wei must be >= 1")
+    total_dep_eth_str = _reth_req_uint_str(raw_ds, "total_deposit_eth_wei", ds_label)
+    total_dep_eth = int(total_dep_eth_str, 10)
+    med_dep_str = _reth_opt_uint_str(raw_ds, "median_deposit_eth_wei", ds_label)
+    max_dep_str = _reth_opt_uint_str(raw_ds, "max_deposit_eth_wei", ds_label)
+    total_burns = _reth_req_nonneg_int(raw_ds, "total_burns_in_window", ds_label)
+    total_burn_eth_str = _reth_req_uint_str(raw_ds, "total_burn_eth_wei", ds_label)
+
+    if total_dep == 0:
+        if (
+            total_dep_eth != 0
+            or med_dep_str is not None
+            or max_dep_str is not None
+            or whale_dep != 0
+        ):
+            raise ValueError(f"{ds_label} empty deposit summary must have zero totals and nulls")
+    else:
+        if med_dep_str is None or max_dep_str is None:
+            raise ValueError(f"{ds_label} non-empty deposit summary requires median and max")
+        med_dep = int(med_dep_str, 10)
+        max_dep = int(max_dep_str, 10)
+        if not (0 <= med_dep <= max_dep <= total_dep_eth):
+            raise ValueError(f"{ds_label} deposit size ordering violated")
+        if total_dep == 1 and not (med_dep == max_dep == total_dep_eth):
+            raise ValueError(f"{ds_label} single deposit must have median == max == total")
+        if whale_dep > 0 and (max_dep < whale_thresh or total_dep_eth < whale_dep * whale_thresh):
+            raise ValueError(f"{ds_label} whale count conflicts with deposit amounts")
+    if total_burns == 0 and total_burn_eth_str != "0":
+        raise ValueError(f"{ds_label} non-zero burn ETH with zero burns")
+
+    max_lag = _reth_req_nonneg_int(raw_lag, "max_lag_blocks", lag_label)
+    if not (_DEPOSIT_PROBE_MAX_LAG_MIN <= max_lag <= _DEPOSIT_PROBE_MAX_LAG_MAX):
+        raise ValueError(
+            f"{lag_label}.max_lag_blocks must be in "
+            f"{_DEPOSIT_PROBE_MAX_LAG_MIN}..{_DEPOSIT_PROBE_MAX_LAG_MAX}"
+        )
+    paired = _reth_req_nonneg_int(raw_lag, "paired_deposits", lag_label)
+    unpaired = _reth_req_nonneg_int(raw_lag, "unpaired_beyond_horizon", lag_label)
+    h0 = _reth_req_nonneg_int(raw_lag, "paired_same_block_h0", lag_label)
+    w1 = _reth_req_nonneg_int(raw_lag, "paired_within_1_block", lag_label)
+    w5 = _reth_req_nonneg_int(raw_lag, "paired_within_5_blocks", lag_label)
+    h0_bps = _reth_req_bps_int(raw_lag, "same_block_backrun_share_bps", lag_label)
+    w1_bps = _reth_req_bps_int(raw_lag, "within_1_block_capture_share_bps", lag_label)
+    w5_bps = _reth_req_bps_int(raw_lag, "within_5_block_capture_share_bps", lag_label)
+    whale_h0 = _reth_req_nonneg_int(raw_lag, "whale_paired_same_block_h0", lag_label)
+    whale_h0_bps = _reth_req_bps_int(raw_lag, "whale_same_block_share_bps", lag_label)
+
+    if (
+        not (0 <= h0 <= w1 <= w5 <= paired <= total_dep)
+        or paired + unpaired != total_dep
+        or whale_h0 > whale_dep
+        or whale_h0 > h0
+        or (total_burns == 0 and paired != 0)
+        or (max_lag <= 1 and w1 != paired)
+        or (max_lag <= 5 and w5 != paired)
+        or h0_bps != _inflow_share_bps(h0, total_dep)
+        or w1_bps != _inflow_share_bps(w1, total_dep)
+        or w5_bps != _inflow_share_bps(w5, total_dep)
+        or whale_h0_bps != _inflow_share_bps(whale_h0, whale_dep)
+    ):
+        raise ValueError(f"{lag_label} count or share invariants violated")
+
+    lag_stats = _validate_closeout_gas_quantiles(
+        raw_lag.get("lag_blocks_stats"), f"{lag_label}.lag_blocks_stats"
+    )
+    if lag_stats["n"] != paired:
+        raise ValueError(f"{lag_label}.lag_blocks_stats.n conflicts with paired_deposits")
+    if paired > 0:
+        s_min = lag_stats["min"]
+        s_max = lag_stats["max"]
+        if (
+            type(s_min) is not int
+            or type(s_max) is not int
+            or s_max > max_lag
+            or (h0 > 0) != (s_min == 0)
+            or (h0 == paired) != (s_max == 0)
+            or (w1 > 0) != (s_min <= 1)
+            or (w1 == paired) != (s_max <= 1)
+            or (w5 > 0) != (s_min <= 5)
+            or (w5 == paired) != (s_max <= 5)
+        ):
+            raise ValueError(f"{lag_label}.lag_blocks_stats conflicts with lag counts/horizon")
+
+    ds_out = {
+        "total_deposits": total_dep,
+        "whale_deposits_ge_threshold": whale_dep,
+        "whale_threshold_eth_wei": whale_thresh_str,
+        "total_deposit_eth_wei": total_dep_eth_str,
+        "median_deposit_eth_wei": med_dep_str,
+        "max_deposit_eth_wei": max_dep_str,
+        "total_burns_in_window": total_burns,
+        "total_burn_eth_wei": total_burn_eth_str,
+    }
+    lag_out = {
+        "max_lag_blocks": max_lag,
+        "paired_deposits": paired,
+        "unpaired_beyond_horizon": unpaired,
+        "paired_same_block_h0": h0,
+        "paired_within_1_block": w1,
+        "paired_within_5_blocks": w5,
+        "same_block_backrun_share_bps": h0_bps,
+        "within_1_block_capture_share_bps": w1_bps,
+        "within_5_block_capture_share_bps": w5_bps,
+        "whale_paired_same_block_h0": whale_h0,
+        "whale_same_block_share_bps": whale_h0_bps,
+        "lag_blocks_stats": lag_stats,
+    }
+    return ds_out, lag_out
+
+
+def _ingest_reth_deposit_probe(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(path, hash_key="report_sha256", label="reth deposit probe")
+    _require_nested_non_authority(doc, "reth deposit probe", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth deposit probe")
+    label = "reth_deposit_probe"
+    if doc.get("schema") != _DEPOSIT_PROBE_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_DEPOSIT_PROBE_SCHEMA!r}")
+    provenance = _validate_deposit_probe_provenance(doc.get("provenance"), f"{label}.provenance")
+    if "evidence" in doc:
+        raw_ev = doc["evidence"]
+        if (
+            not isinstance(raw_ev, list)
+            or len(raw_ev) != provenance["evidence_count"]
+            or sha256_hex(canonical_json(raw_ev)) != provenance["evidence_digest_sha256"]
+        ):
+            raise ValueError(f"{label}.evidence conflicts with provenance evidence digest/count")
+    current_state = _validate_deposit_probe_current_state(
+        doc.get("current_state"), f"{label}.current_state"
+    )
+    deposit_summary, capture_lag_summary = _validate_deposit_probe_summaries(
+        doc.get("deposit_summary"), doc.get("capture_lag_summary"), label
+    )
+    return {
+        "available": True,
+        "schema": _DEPOSIT_PROBE_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "provenance": provenance,
+        "current_state": current_state,
+        "deposit_summary": deposit_summary,
+        "capture_lag_summary": capture_lag_summary,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -5561,6 +5878,7 @@ def run_radar(
     reth_campaign_attribution_json: Path | None = None,
     reth_campaign_closeout_json: Path | None = None,
     reth_inflow_backtest_json: Path | None = None,
+    reth_deposit_probe_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -5615,6 +5933,11 @@ def run_radar(
     reth_inflow_backtest_report = (
         _ingest_reth_inflow_backtest(reth_inflow_backtest_json)
         if reth_inflow_backtest_json is not None
+        else None
+    )
+    reth_deposit_probe_report = (
+        _ingest_reth_deposit_probe(reth_deposit_probe_json)
+        if reth_deposit_probe_json is not None
         else None
     )
 
@@ -5681,6 +6004,8 @@ def run_radar(
         report["reth_campaign_closeout"] = reth_campaign_closeout_report
     if reth_inflow_backtest_report is not None:
         report["reth_inflow_backtest"] = reth_inflow_backtest_report
+    if reth_deposit_probe_report is not None:
+        report["reth_deposit_probe"] = reth_deposit_probe_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -5723,6 +6048,8 @@ def run_radar(
         manifest["reth_campaign_closeout_sha256"] = reth_campaign_closeout_report["report_sha256"]
     if reth_inflow_backtest_report is not None:
         manifest["reth_inflow_backtest_sha256"] = reth_inflow_backtest_report["report_sha256"]
+    if reth_deposit_probe_report is not None:
+        manifest["reth_deposit_probe_sha256"] = reth_deposit_probe_report["report_sha256"]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -5826,6 +6153,15 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-inflow-event-backtest.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-deposit-probe-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional read-only RocketDepositPool 0d DepositReceived shadow probe report JSON "
+            "(oasis.reth-deposit-pool-inflow-probe.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -5852,6 +6188,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_campaign_attribution_json=args.reth_campaign_attribution_json,
             reth_campaign_closeout_json=args.reth_campaign_closeout_json,
             reth_inflow_backtest_json=args.reth_inflow_backtest_json,
+            reth_deposit_probe_json=args.reth_deposit_probe_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)
