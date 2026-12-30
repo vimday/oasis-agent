@@ -27,6 +27,16 @@ from scripts.backtest_reth_inflow_events import (
     verify_reth_inflow_backtest_report,
 )
 from scripts.build_reth_campaign_closeout import verify_campaign_closeout_report
+from scripts.probe_reth_deposit_pool_inflows import (
+    PROBE_SCHEMA as DEPOSIT_PROBE_SCHEMA,
+)
+from scripts.probe_reth_deposit_pool_inflows import (
+    RETH_TOKEN_ADDRESS,
+    ROCKET_STORAGE_ADDRESS,
+    ZERO_ADDRESS,
+    compute_max_burnable_reth_wei,
+    verify_reth_deposit_pool_probe_report,
+)
 from scripts.run_opportunity_radar import main as radar_main
 from scripts.run_opportunity_radar import run_radar
 
@@ -5763,6 +5773,325 @@ def test_opportunity_radar_refuses_tampered_wave43_inflow_backtest(
             "--bench-iters",
             "5",
             "--reth-inflow-backtest-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave44_deposit_probe_body() -> dict[str, Any]:
+    """Construct a valid, pure-integer Wave 44 0d deposit pool probe body (unsealed)."""
+    wad = 10**18
+    coll = 12 * wad
+    rate = 1_125_000_000_000_000_000
+    burnable = compute_max_burnable_reth_wei(coll, rate)
+    dp_addr = "0xce15294273cfb9d9b628f4d61636623decdf4fdc"
+    evidence = [
+        {
+            "id": i,
+            "stage": "probe",
+            "method": "eth_call",
+            "status_code": 200,
+            "request_sha256": sha256_hex(f"req-{i}".encode()),
+            "response_sha256": sha256_hex(f"resp-{i}".encode()),
+        }
+        for i in range(1, 11)
+    ]
+    b_hash = "0x" + sha256_hex(b"blk-22001000")
+    dep_rows = [
+        {
+            "block_number": 22_000_910,
+            "block_hash": "0x" + sha256_hex(b"blk-22000910"),
+            "tx_hash": "0x" + sha256_hex(b"tx-d1"),
+            "tx_index": 2,
+            "log_index": 1,
+            "from_address": "0x" + "11" * 20,
+            "amount_eth_wei": str(2 * wad),
+            "event_time": 1_795_000_100,
+            "is_whale": True,
+            "paired": True,
+            "lag_blocks": 0,
+            "paired_burn_block": 22_000_910,
+            "paired_burn_tx_hash": "0x" + sha256_hex(b"tx-b1"),
+            "paired_burn_tx_index": 5,
+            "paired_burn_log_index": 0,
+            "paired_burn_eth_wei": str(2 * wad),
+            "paired_burn_reth_wei": str(17 * 10**17),
+            "paired_burner": "0x" + "22" * 20,
+        },
+        {
+            "block_number": 22_000_930,
+            "block_hash": "0x" + sha256_hex(b"blk-22000930"),
+            "tx_hash": "0x" + sha256_hex(b"tx-d2"),
+            "tx_index": 1,
+            "log_index": 0,
+            "from_address": "0x" + "11" * 20,
+            "amount_eth_wei": str(5 * 10**17),
+            "event_time": 1_795_000_340,
+            "is_whale": False,
+            "paired": True,
+            "lag_blocks": 1,
+            "paired_burn_block": 22_000_931,
+            "paired_burn_tx_hash": "0x" + sha256_hex(b"tx-b2"),
+            "paired_burn_tx_index": 0,
+            "paired_burn_log_index": 0,
+            "paired_burn_eth_wei": str(5 * 10**17),
+            "paired_burn_reth_wei": str(4 * 10**17),
+            "paired_burner": "0x" + "22" * 20,
+        },
+        {
+            "block_number": 22_000_950,
+            "block_hash": "0x" + sha256_hex(b"blk-22000950"),
+            "tx_hash": "0x" + sha256_hex(b"tx-d3"),
+            "tx_index": 0,
+            "log_index": 0,
+            "from_address": "0x" + "11" * 20,
+            "amount_eth_wei": str(3 * wad),
+            "event_time": 1_795_000_580,
+            "is_whale": True,
+            "paired": True,
+            "lag_blocks": 5,
+            "paired_burn_block": 22_000_955,
+            "paired_burn_tx_hash": "0x" + sha256_hex(b"tx-b3"),
+            "paired_burn_tx_index": 1,
+            "paired_burn_log_index": 0,
+            "paired_burn_eth_wei": str(3 * wad),
+            "paired_burn_reth_wei": str(26 * 10**17),
+            "paired_burner": "0x" + "22" * 20,
+        },
+        {
+            "block_number": 22_000_990,
+            "block_hash": "0x" + sha256_hex(b"blk-22000990"),
+            "tx_hash": "0x" + sha256_hex(b"tx-d4"),
+            "tx_index": 3,
+            "log_index": 0,
+            "from_address": "0x" + "11" * 20,
+            "amount_eth_wei": str(4 * wad),
+            "event_time": 1_795_001_060,
+            "is_whale": True,
+            "paired": False,
+            "lag_blocks": None,
+            "paired_burn_block": None,
+            "paired_burn_tx_hash": None,
+            "paired_burn_tx_index": None,
+            "paired_burn_log_index": None,
+            "paired_burn_eth_wei": None,
+            "paired_burn_reth_wei": None,
+            "paired_burner": None,
+        },
+    ]
+    return {
+        "schema": DEPOSIT_PROBE_SCHEMA,
+        "provenance": {
+            "chain_id": 1,
+            "rpc_url_redacted": "https://ethereum-rpc.publicnode.com",
+            "rocket_storage_address": ROCKET_STORAGE_ADDRESS,
+            "deposit_pool_address": dp_addr,
+            "reth_address": RETH_TOKEN_ADDRESS,
+            "from_block": 22_000_901,
+            "to_block": 22_001_000,
+            "to_block_hash": b_hash,
+            "to_block_timestamp": 1_795_001_200,
+            "block_span": 100,
+            "requests_used": 10,
+            "rpc_cost_usd_micros": 0,
+            "evidence_count": 10,
+            "evidence_digest_sha256": sha256_hex(canonical_json(evidence)),
+        },
+        "current_state": {
+            "deposit_pool_balance_wei": str(25 * wad),
+            "deposit_pool_excess_balance_wei": str(5 * wad),
+            "reth_total_collateral_wei": str(coll),
+            "exchange_rate_wad": str(rate),
+            "max_burnable_reth_wei": str(burnable),
+        },
+        "deposit_summary": {
+            "total_deposits": 4,
+            "whale_deposits_ge_threshold": 3,
+            "whale_threshold_eth_wei": str(wad),
+            "total_deposit_eth_wei": str(95 * 10**17),
+            "median_deposit_eth_wei": str(2 * wad),
+            "max_deposit_eth_wei": str(4 * wad),
+            "total_burns_in_window": 3,
+            "total_burn_eth_wei": str(55 * 10**17),
+        },
+        "capture_lag_summary": {
+            "max_lag_blocks": 50,
+            "paired_deposits": 3,
+            "unpaired_beyond_horizon": 1,
+            "paired_same_block_h0": 1,
+            "paired_within_1_block": 2,
+            "paired_within_5_blocks": 3,
+            "same_block_backrun_share_bps": 2_500,
+            "within_1_block_capture_share_bps": 5_000,
+            "within_5_block_capture_share_bps": 7_500,
+            "whale_paired_same_block_h0": 1,
+            "whale_same_block_share_bps": 3_333,
+            "lag_blocks_stats": {
+                "n": 3,
+                "min": 0,
+                "p25": 0,
+                "median": 1,
+                "p75": 5,
+                "max": 5,
+            },
+        },
+        "deposits": dep_rows,
+        "evidence": evidence,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def test_opportunity_radar_wave44_deposit_probe_ingests_and_is_optional(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_795_000_000_000
+    body = _sample_wave44_deposit_probe_body()
+    sealed_bytes = _seal_report(body)
+    sealed_doc = json.loads(sealed_bytes)
+    assert verify_reth_deposit_pool_probe_report(sealed_doc) is True
+
+    artifact_path = tmp_path / "reth_deposit_probe.json"
+    artifact_path.write_bytes(sealed_bytes)
+
+    out_with = tmp_path / "radar_with_deposit_probe"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_with),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+            "--reth-deposit-probe-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 0
+    report = json.loads((out_with / "radar_report.json").read_bytes())
+    manifest = json.loads((out_with / "evidence_manifest.json").read_bytes())
+    _assert_no_floats(report["reth_deposit_probe"])
+    dp = report["reth_deposit_probe"]
+    assert dp["available"] is True
+    assert dp["schema"] == DEPOSIT_PROBE_SCHEMA
+    assert dp["report_sha256"] == sealed_doc["report_sha256"]
+    assert manifest["reth_deposit_probe_sha256"] == sealed_doc["report_sha256"]
+    assert dp["provenance"]["deposit_pool_address"] == "0xce15294273cfb9d9b628f4d61636623decdf4fdc"
+    assert dp["deposit_summary"]["total_deposits"] == 4
+    assert dp["deposit_summary"]["whale_deposits_ge_threshold"] == 3
+    assert dp["capture_lag_summary"]["same_block_backrun_share_bps"] == 2_500
+    assert dp["capture_lag_summary"]["within_1_block_capture_share_bps"] == 5_000
+    assert dp["execution_eligible"] is False
+    assert dp["release_permitted"] is False
+    assert dp["promotion_evaluated"] is False
+    assert dp["counts_toward_direct_5bps_gate"] is False
+
+    # Omission backward compatibility: no reth_deposit_probe key in report or manifest.
+    out_without = tmp_path / "radar_without_deposit_probe"
+    code_omitted = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_without),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+        ]
+    )
+    assert code_omitted == 0
+    rep_omitted = json.loads((out_without / "radar_report.json").read_bytes())
+    man_omitted = json.loads((out_without / "evidence_manifest.json").read_bytes())
+    assert "reth_deposit_probe" not in rep_omitted
+    assert "reth_deposit_probe_sha256" not in man_omitted
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_direct_gate",
+        "float_requests",
+        "zero_deposit_pool",
+        "nonzero_rpc_cost",
+        "bad_max_burnable",
+        "bad_h0_gt_w1",
+        "bad_w1_gt_w5",
+        "bad_w5_gt_paired",
+        "bad_paired_plus_unpaired",
+        "bad_whale_gt_total",
+        "bad_share_bps",
+        "bad_lag_stats_n",
+        "bad_evidence_digest",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave44_deposit_probe(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = copy.deepcopy(_sample_wave44_deposit_probe_body())
+    artifact_path = tmp_path / f"bad_w44_dp_{tamper_case}.json"
+
+    if tamper_case == "float_requests":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(raw.replace(b'"requests_used":10', b'"requests_used":10.5'))
+    elif tamper_case == "bad_sha256":
+        sealed = json.loads(_seal_report(body))
+        sealed["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(sealed))
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-deposit-pool-inflow-probe.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "zero_deposit_pool":
+            body["provenance"]["deposit_pool_address"] = ZERO_ADDRESS
+        elif tamper_case == "nonzero_rpc_cost":
+            body["provenance"]["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "bad_max_burnable":
+            body["current_state"]["max_burnable_reth_wei"] = "0"
+        elif tamper_case == "bad_h0_gt_w1":
+            body["capture_lag_summary"]["paired_same_block_h0"] = 3
+        elif tamper_case == "bad_w1_gt_w5":
+            body["capture_lag_summary"]["paired_within_1_block"] = 4
+        elif tamper_case == "bad_w5_gt_paired":
+            body["capture_lag_summary"]["paired_within_5_blocks"] = 4
+        elif tamper_case == "bad_paired_plus_unpaired":
+            body["capture_lag_summary"]["unpaired_beyond_horizon"] = 2
+        elif tamper_case == "bad_whale_gt_total":
+            body["deposit_summary"]["whale_deposits_ge_threshold"] = 5
+        elif tamper_case == "bad_share_bps":
+            body["capture_lag_summary"]["same_block_backrun_share_bps"] = 2_501
+        elif tamper_case == "bad_lag_stats_n":
+            body["capture_lag_summary"]["lag_blocks_stats"]["n"] = 2
+        elif tamper_case == "bad_evidence_digest":
+            body["provenance"]["evidence_digest_sha256"] = "f" * 64
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w44_dp_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795000000000",
+            "--bench-iters",
+            "5",
+            "--reth-deposit-probe-json",
             str(artifact_path),
         ]
     )

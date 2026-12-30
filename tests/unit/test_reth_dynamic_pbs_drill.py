@@ -73,6 +73,7 @@ from scripts.run_reth_dynamic_pbs_drill import (
     DRILL_SCHEMA,
     NON_DEX_RETH_DONOR_CANDIDATES,
     build_arg_parser,
+    decode_revert_reason,
     deploy_and_configure_inventory_executor,
     encode_atomic_ekubo_packed_calldata,
     encode_atomic_wsteth_two_hop_packed_calldata,
@@ -87,6 +88,7 @@ from scripts.run_reth_dynamic_pbs_drill import (
     run_dynamic_pbs_drill_on_w3,
     select_non_dex_reth_donor,
     validate_dynamic_drill_params,
+    verify_and_fund_minipools_on_w3,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -672,6 +674,10 @@ class _MockThreePathWeb3:
         inv_tokens_burned_eth_override: int | None = None,
         inv_block_base_fee_override: int | None = None,
         contaminate_dex_on_fund: bool = False,
+        eoa_addresses: Sequence[str] = (),
+        minipool_gas_increment: int = 0,
+        minipool_distribute_on_burn: bool = False,
+        reverting_minipools: dict[str, bytes] | None = None,
     ) -> None:
         self._encoder_w3 = Web3()
         self.direct_eth_in_wei = direct_eth_in_wei
@@ -695,6 +701,15 @@ class _MockThreePathWeb3:
         self.inv_tokens_burned_eth_override = inv_tokens_burned_eth_override
         self.inv_block_base_fee_override = inv_block_base_fee_override
         self.contaminate_dex_on_fund = contaminate_dex_on_fund
+        self.eoa_addresses: set[str] = {normalize_address(a) for a in eoa_addresses}
+        self.minipool_gas_increment = minipool_gas_increment
+        self.minipool_distribute_on_burn = minipool_distribute_on_burn
+        self.reverting_minipools: dict[str, bytes] = (
+            {normalize_address(k): bytes(v) for k, v in reverting_minipools.items()}
+            if reverting_minipools
+            else {}
+        )
+        self.atomic_approved_minipools: set[str] = set()
 
         self.eth_balances: dict[str, int] = {
             normalize_address(ROCKET_TOKEN_RETH_ADDRESS): 10 * 10**18,
@@ -856,8 +871,57 @@ class _MockProvider:
             raw = bytes.fromhex(data_hex.removeprefix("0x"))
             sel = raw[:4]
             eth_redeemed = (_PROBE_SIZE_WEI * self._host.exchange_rate_wad) // 10**18
+            if sel in (
+                _INVENTORY_PACKED1_SELECTOR,
+                _INVENTORY_PACKED2_SELECTOR,
+                _ATOMIC_EKUBO_PACKED1_SELECTOR,
+                _ATOMIC_TWOHOP_PACKED1_SELECTOR,
+            ):
+                probe_mps: list[str] = []
+                if sel == _INVENTORY_PACKED1_SELECTOR:
+                    _, _, mp_r = abi_decode(["uint256", "uint256", "address"], raw[4:])
+                    probe_mps = [normalize_address(str(mp_r))]
+                elif sel == _INVENTORY_PACKED2_SELECTOR:
+                    _, _, mp0_r, mp1_r = abi_decode(
+                        ["uint256", "uint256", "address", "address"], raw[4:]
+                    )
+                    probe_mps = [normalize_address(str(mp0_r)), normalize_address(str(mp1_r))]
+                elif sel == _ATOMIC_EKUBO_PACKED1_SELECTOR:
+                    _, mp_r, _, _ = abi_decode(
+                        ["bytes32", "address", "uint256", "uint256"], raw[4:]
+                    )
+                    probe_mps = [normalize_address(str(mp_r))]
+                elif sel == _ATOMIC_TWOHOP_PACKED1_SELECTOR:
+                    _, mp_r, _, _, _, _ = abi_decode(
+                        ["bytes32", "address", "uint256", "uint256", "uint256", "uint256"],
+                        raw[4:],
+                    )
+                    probe_mps = [normalize_address(str(mp_r))]
+                for p_mp in probe_mps:
+                    if p_mp in self._host.reverting_minipools:
+                        return {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "error": {
+                                "code": 3,
+                                "message": "execution reverted",
+                                "data": "0x" + self._host.reverting_minipools[p_mp].hex(),
+                            },
+                        }
             if sel == _ATOMIC_EKUBO_SELECTOR:
                 owed = self._host.direct_eth_in_wei
+                if owed >= eth_redeemed:
+                    err_sel = keccak(b"InsufficientBurnProceeds(uint256,uint256)")[:4]
+                    err_data = err_sel + abi_encode(["uint256", "uint256"], [eth_redeemed, owed])
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "error": {
+                            "code": 3,
+                            "message": "execution reverted",
+                            "data": "0x" + err_data.hex(),
+                        },
+                    }
                 encoded = abi_encode(
                     ["uint256", "uint256", "uint256", "uint256"],
                     [_PROBE_SIZE_WEI, owed, eth_redeemed, max(0, eth_redeemed - owed)],
@@ -865,6 +929,18 @@ class _MockProvider:
                 return {"jsonrpc": "2.0", "id": 1, "result": "0x" + encoded.hex()}
             if sel == _ATOMIC_TWOHOP_SELECTOR:
                 owed = self._host.twohop_eth_in_wei
+                if owed >= eth_redeemed:
+                    err_sel = keccak(b"InsufficientBurnProceeds(uint256,uint256)")[:4]
+                    err_data = err_sel + abi_encode(["uint256", "uint256"], [eth_redeemed, owed])
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "error": {
+                            "code": 3,
+                            "message": "execution reverted",
+                            "data": "0x" + err_data.hex(),
+                        },
+                    }
                 encoded = abi_encode(
                     ["uint256", "uint256", "uint256", "uint256"],
                     [_PROBE_SIZE_WEI, owed, eth_redeemed, max(0, eth_redeemed - owed)],
@@ -1015,7 +1091,8 @@ class _MockEth:
         return self._host.blocks[int(block_id)]
 
     def get_code(self, addr: str) -> bytes:
-        del addr
+        if normalize_address(addr) in self._host.eoa_addresses:
+            return b""
         return b"\x60\x80\x60\x40\x52"
 
     def get_balance(self, addr: str) -> int:
@@ -1173,10 +1250,38 @@ class _MockEth:
                 bribe_twohop_i = _BRIBE_WEI
             base_fee = self._host.next_base_fee_wei
             blk = self._host._mine_block(base_fee)
-            gas_used = self._host.twohop_gas_used
+            mp_called = (
+                (self._host.last_atomic_twohop_packed_minipool,)
+                if self._host.last_atomic_twohop_packed_minipool is not None
+                else ()
+            )
+            gas_used = self._host.twohop_gas_used + (
+                len(mp_called) * self._host.minipool_gas_increment
+            )
             tx_fee = gas_used * base_fee
             self._host.eth_balances[sender] = self._host.eth_balances.get(sender, 0) - tx_fee
+            if any(mp in self._host.reverting_minipools for mp in mp_called):
+                self._host.receipts[tx_hash] = {
+                    "transactionHash": tx_hash,
+                    "blockNumber": blk,
+                    "status": 0,
+                    "gasUsed": gas_used,
+                    "effectiveGasPrice": base_fee,
+                    "logs": [],
+                }
+                return tx_hash
             eth_redeemed = (burn_twohop_i * self._host.exchange_rate_wad) // 10**18
+            if self._host.minipool_distribute_on_burn:
+                reth_norm = normalize_address(ROCKET_TOKEN_RETH_ADDRESS)
+                for mp in mp_called:
+                    mp_bal = self._host.eth_balances.get(mp, 0)
+                    self._host.eth_balances[mp] = 0
+                    self._host.eth_balances[reth_norm] = (
+                        self._host.eth_balances.get(reth_norm, 0) + mp_bal
+                    )
+                self._host.eth_balances[reth_norm] = (
+                    self._host.eth_balances.get(reth_norm, 0) - eth_redeemed
+                )
             gross = eth_redeemed - self._host.twohop_eth_in_wei
             self._host.eth_balances[to_norm] = (
                 self._host.eth_balances.get(to_norm, 0) + gross - bribe_twohop_i
@@ -1273,10 +1378,38 @@ class _MockEth:
                 bribe_i = _BRIBE_WEI
             base_fee = self._host.next_base_fee_wei
             blk = self._host._mine_block(base_fee)
-            gas_used = self._host.ekubo_gas_used
+            mp_called = (
+                (self._host.last_atomic_ekubo_packed_minipool,)
+                if self._host.last_atomic_ekubo_packed_minipool is not None
+                else ()
+            )
+            gas_used = self._host.ekubo_gas_used + (
+                len(mp_called) * self._host.minipool_gas_increment
+            )
             tx_fee = gas_used * base_fee
             self._host.eth_balances[sender] = self._host.eth_balances.get(sender, 0) - tx_fee
+            if any(mp in self._host.reverting_minipools for mp in mp_called):
+                self._host.receipts[tx_hash] = {
+                    "transactionHash": tx_hash,
+                    "blockNumber": blk,
+                    "status": 0,
+                    "gasUsed": gas_used,
+                    "effectiveGasPrice": base_fee,
+                    "logs": [],
+                }
+                return tx_hash
             eth_redeemed = (burn_i * self._host.exchange_rate_wad) // 10**18
+            if self._host.minipool_distribute_on_burn:
+                reth_norm = normalize_address(ROCKET_TOKEN_RETH_ADDRESS)
+                for mp in mp_called:
+                    mp_bal = self._host.eth_balances.get(mp, 0)
+                    self._host.eth_balances[mp] = 0
+                    self._host.eth_balances[reth_norm] = (
+                        self._host.eth_balances.get(reth_norm, 0) + mp_bal
+                    )
+                self._host.eth_balances[reth_norm] = (
+                    self._host.eth_balances.get(reth_norm, 0) - eth_redeemed
+                )
             gross = eth_redeemed - self._host.direct_eth_in_wei
             self._host.eth_balances[to_norm] = (
                 self._host.eth_balances.get(to_norm, 0) + gross - bribe_i
@@ -1388,15 +1521,39 @@ class _MockEth:
                 else self._host.inv_block_base_fee_override
             )
             blk = self._host._mine_block(base_fee)
-            gas_used = self._host.inv_gas_used
+            inv_mps_called = self._host.last_inv_packed_minipools
+            gas_used = self._host.inv_gas_used + (
+                len(inv_mps_called) * self._host.minipool_gas_increment
+            )
             eff_gas_price = self._host.next_base_fee_wei
             tx_fee = gas_used * eff_gas_price
             self._host.eth_balances[sender] = (
                 self._host.eth_balances.get(sender, 0) - tx_fee + self._host.inv_operator_tamper_wei
             )
+            if any(mp in self._host.reverting_minipools for mp in inv_mps_called):
+                self._host.receipts[tx_hash] = {
+                    "transactionHash": tx_hash,
+                    "blockNumber": blk,
+                    "status": 0,
+                    "gasUsed": gas_used,
+                    "effectiveGasPrice": eff_gas_price,
+                    "logs": [],
+                }
+                return tx_hash
             eth_redeemed = (burn_i * self._host.exchange_rate_wad) // 10**18
             logs = []
             if self._host.inv_status == 1:
+                if self._host.minipool_distribute_on_burn:
+                    reth_norm = normalize_address(ROCKET_TOKEN_RETH_ADDRESS)
+                    for mp in inv_mps_called:
+                        mp_bal = self._host.eth_balances.get(mp, 0)
+                        self._host.eth_balances[mp] = 0
+                        self._host.eth_balances[reth_norm] = (
+                            self._host.eth_balances.get(reth_norm, 0) + mp_bal
+                        )
+                    self._host.eth_balances[reth_norm] = (
+                        self._host.eth_balances.get(reth_norm, 0) - eth_redeemed
+                    )
                 self._host.reth_balances[to_norm] = (
                     self._host.reth_balances.get(to_norm, 0)
                     - burn_i
@@ -1441,6 +1598,13 @@ class _MockEth:
 
         # Setup transactions on deployed atomic / inventory contracts
         blk = self._host._mine_block(self._host.next_base_fee_wei)
+        if (
+            to_norm == self._host.deployed_atomic_addr
+            and sel == keccak(b"setApprovedMinipool(address,bool)")[:4]
+        ):
+            mp_addr, allowed = abi_decode(["address", "bool"], data_bytes[4:])
+            if allowed:
+                self._host.atomic_approved_minipools.add(normalize_address(str(mp_addr)))
         if to_norm == self._host.deployed_inventory_addr:
             if sel == keccak(b"setOperator(address,bool)")[:4]:
                 op_addr, allowed = abi_decode(["address", "bool"], data_bytes[4:])
@@ -4433,3 +4597,844 @@ def test_run_dynamic_pbs_drill_on_w3_packed_1d_and_2d_paths_mocked_and_abi_guard
         )
         == "0x" + pbs_bundle.encode_atomic_wsteth_two_hop_packed_calldata(th_1d_intent).hex()
     )
+
+
+def test_cli_parser_and_main_fund_minipools_and_benchmark_gas_increment_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI defaults and main() wiring for minipool funding and gas-increment benchmark flags."""
+    out_file = tmp_path / "drill.json"
+    parser = build_arg_parser()
+
+    default_args = parser.parse_args(["--out", str(out_file)])
+    assert default_args.fund_minipools_wei == 0
+    assert default_args.benchmark_minipool_gas_increment is False
+
+    mp0 = "0xCc9EE9483f662091a1de4795249E24aC0aC2630f"
+    mp1 = "0x1BeE69b7dFFfA4E2d53C2a2Df135C388AD25dCD2"
+    opt_args = parser.parse_args(
+        [
+            "--out",
+            str(out_file),
+            "--minipools",
+            f"{mp0},{mp1}",
+            "--fund-minipools-wei",
+            "500000000000000000",
+            "--benchmark-minipool-gas-increment",
+            "--execute-inventory-onchain",
+            "--inventory-call-style",
+            "packed",
+            "--atomic-call-style",
+            "packed",
+        ]
+    )
+    assert opt_args.fund_minipools_wei == 500_000_000_000_000_000
+    assert opt_args.benchmark_minipool_gas_increment is True
+
+    captured: dict[str, Any] = {}
+
+    def _fake_run(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {
+            "schema": DRILL_SCHEMA,
+            "all_scenarios_passed": True,
+            "all_invariants_passed": True,
+            "self_bid_collisions_admitted": 0,
+            "summary": {"selected_executor_modes": ["atomic_wsteth_two_hop"]},
+            "report_sha256": "a" * 64,
+        }
+
+    monkeypatch.setattr(drill_mod, "run_reth_dynamic_pbs_drill", _fake_run)
+    rc = main(
+        [
+            "--out",
+            str(out_file),
+            "--minipools",
+            f"{mp0},{mp1}",
+            "--fund-minipools-wei",
+            "500000000000000000",
+            "--benchmark-minipool-gas-increment",
+            "--execute-inventory-onchain",
+            "--inventory-call-style",
+            "packed",
+            "--atomic-call-style",
+            "packed",
+        ]
+    )
+    assert rc == 0
+    assert captured["fund_minipools_wei"] == 500_000_000_000_000_000
+    assert captured["benchmark_minipool_gas_increment"] is True
+    assert captured["minipools"] == (normalize_address(mp0), normalize_address(mp1))
+
+
+def test_validate_dynamic_drill_params_fund_minipools_and_benchmark_fail_closed() -> None:
+    """Fail-closed validation for fund_minipools_wei and benchmark_minipool_gas_increment."""
+    base_kwargs: dict[str, Any] = {
+        "anvil_backend": "local",
+        "hardfork": "osaka",
+        "fork_url": "https://eth.drpc.org",
+        "fork_block": 26_715_160,
+        "fund_reth_collateral_wei": 0,
+        "probe_size_reth_wei": _PROBE_SIZE_WEI,
+        "bribe_wei": _BRIBE_WEI,
+        "inventory_reth_wei": _INVENTORY_RETH_WEI,
+        "inventory_refill_cost_bps": 5,
+        "low_base_fee_wei": 10_000_000,
+        "normal_base_fee_wei": 100_000_000,
+        "high_base_fee_wei": 2_000_000_000,
+        "auto_bracket_crossover": True,
+    }
+    mp0 = "0x000000000000000000000000000000000000bEEF"
+    mp1 = "0x000000000000000000000000000000000000cAFE"
+    mp2 = "0x000000000000000000000000000000000000dEAD"
+
+    # Reject negative and > 100 ETH fund_minipools_wei.
+    for bad_fund in (-1, -(10**18), 100_000_000_000_000_000_001, 10**25):
+        with pytest.raises(ValueError, match="fund_minipools_wei"):
+            validate_dynamic_drill_params(**{**base_kwargs, "fund_minipools_wei": bad_fund})
+
+    # Reject float, bool, str, None for fund_minipools_wei.
+    for bad_fund_type in (True, False, 1.0, 0.0, "1000", None):
+        with pytest.raises(TypeError, match="fund_minipools_wei"):
+            validate_dynamic_drill_params(
+                **{**base_kwargs, "fund_minipools_wei": bad_fund_type}  # type: ignore[arg-type]
+            )
+
+    # Reject non-bool for benchmark_minipool_gas_increment.
+    for bad_flag in (1, 0, "true", None, 1.0):
+        with pytest.raises(TypeError, match="benchmark_minipool_gas_increment"):
+            validate_dynamic_drill_params(
+                **{
+                    **base_kwargs,
+                    "benchmark_minipool_gas_increment": bad_flag,  # type: ignore[arg-type]
+                }
+            )
+
+    # Accept exact boundary values 0 and 100 ETH.
+    ok_zero = validate_dynamic_drill_params(**{**base_kwargs, "fund_minipools_wei": 0})
+    assert ok_zero["fund_minipools_wei"] == 0
+    assert ok_zero["benchmark_minipool_gas_increment"] is False
+    ok_max = validate_dynamic_drill_params(
+        **{**base_kwargs, "fund_minipools_wei": 100_000_000_000_000_000_000}
+    )
+    assert ok_max["fund_minipools_wei"] == 100_000_000_000_000_000_000
+
+    # Reject benchmark_minipool_gas_increment with 0 minipools, >2 minipools, duplicates, zero addr.
+    with pytest.raises(ValueError, match="requires 1 or 2 unique non-zero minipools"):
+        validate_dynamic_drill_params(
+            **{
+                **base_kwargs,
+                "benchmark_minipool_gas_increment": True,
+                "atomic_call_style": "packed",
+                "minipools": (),
+            }
+        )
+    with pytest.raises(ValueError, match="requires 1 or 2 unique non-zero minipools"):
+        validate_dynamic_drill_params(
+            **{
+                **base_kwargs,
+                "benchmark_minipool_gas_increment": True,
+                "execute_inventory_onchain": True,
+                "inventory_call_style": "packed",
+                "minipools": (mp0, mp1, mp2),
+            }
+        )
+    with pytest.raises(ValueError, match="must not contain duplicates"):
+        validate_dynamic_drill_params(
+            **{
+                **base_kwargs,
+                "benchmark_minipool_gas_increment": True,
+                "atomic_call_style": "packed",
+                "minipools": (mp0, mp0.lower()),
+            }
+        )
+    with pytest.raises(ValueError, match="zero address"):
+        validate_dynamic_drill_params(
+            **{
+                **base_kwargs,
+                "benchmark_minipool_gas_increment": True,
+                "atomic_call_style": "packed",
+                "minipools": ("0x" + "00" * 20,),
+            }
+        )
+
+    # Reject benchmark_minipool_gas_increment if no packed execution path is enabled.
+    with pytest.raises(ValueError, match="benchmark_minipool_gas_increment requires either"):
+        validate_dynamic_drill_params(
+            **{
+                **base_kwargs,
+                "benchmark_minipool_gas_increment": True,
+                "minipools": (mp0,),
+            }
+        )
+    with pytest.raises(ValueError, match="benchmark_minipool_gas_increment requires either"):
+        validate_dynamic_drill_params(
+            **{
+                **base_kwargs,
+                "benchmark_minipool_gas_increment": True,
+                "execute_inventory_onchain": True,
+                "inventory_call_style": "exact",
+                "atomic_call_style": "struct",
+                "minipools": (mp0,),
+            }
+        )
+
+    # Accept 1 or 2 unique minipools with packed inventory + packed atomic simultaneously.
+    ok_bench_2d = validate_dynamic_drill_params(
+        **{
+            **base_kwargs,
+            "execute_inventory_onchain": True,
+            "inventory_call_style": "packed",
+            "atomic_call_style": "packed",
+            "minipools": (mp0, mp1),
+            "fund_minipools_wei": 500_000_000_000_000_000,
+            "benchmark_minipool_gas_increment": True,
+        }
+    )
+    assert ok_bench_2d["benchmark_minipool_gas_increment"] is True
+    assert ok_bench_2d["fund_minipools_wei"] == 500_000_000_000_000_000
+    assert ok_bench_2d["minipools"] == (normalize_address(mp0), normalize_address(mp1))
+
+    # Backward compatibility: without benchmark flag, atomic packed still rejects 2 minipools.
+    with pytest.raises(ValueError, match="at most 1 minipool"):
+        validate_dynamic_drill_params(
+            **{
+                **base_kwargs,
+                "atomic_call_style": "packed",
+                "minipools": (mp0, mp1),
+                "benchmark_minipool_gas_increment": False,
+            }
+        )
+
+
+def test_verify_and_fund_minipools_rejects_eoa_and_decode_revert_reason() -> None:
+    """EOA minipools fail closed; contract minipools record sha256/deltas; revert decoding."""
+    mp0 = "0xCc9EE9483f662091a1de4795249E24aC0aC2630f"
+    eoa = "0x1BeE69b7dFFfA4E2d53C2a2Df135C388AD25dCD2"
+    mock_w3 = _MockThreePathWeb3(eoa_addresses=(eoa,))
+    mock_w3.eth_balances[normalize_address(mp0)] = 250_000_000_000_000_000
+
+    # EOA (empty bytecode) fails closed before any funding mutation.
+    with pytest.raises(RuntimeError, match="empty runtime bytecode \\(EOA\\)"):
+        verify_and_fund_minipools_on_w3(
+            mock_w3,  # type: ignore[arg-type]
+            checksum_minipools=(Web3.to_checksum_address(eoa),),
+            fund_minipools_wei=500_000_000_000_000_000,
+        )
+
+    # Contract minipool succeeds and adds fund_minipools_wei to existing balance.
+    recs = verify_and_fund_minipools_on_w3(
+        mock_w3,  # type: ignore[arg-type]
+        checksum_minipools=(Web3.to_checksum_address(mp0),),
+        fund_minipools_wei=500_000_000_000_000_000,
+    )
+    assert len(recs) == 1
+    assert recs[0]["address"] == normalize_address(mp0)
+    assert recs[0]["code_bytes"] == 5
+    assert recs[0]["code_sha256"] == sha256_hex(b"\x60\x80\x60\x40\x52")
+    assert recs[0]["pre_funding_balance_wei"] == 250_000_000_000_000_000
+    assert recs[0]["funded_delta_wei"] == 500_000_000_000_000_000
+    assert recs[0]["post_funding_balance_wei"] == 750_000_000_000_000_000
+    assert mock_w3.eth_balances[normalize_address(mp0)] == 750_000_000_000_000_000
+
+    # Revert decoding covers Error(string), Panic(uint256), known custom errors, and unknown errors.
+    rp_msg = "Cannot distribute balance of a minipool with less than 8 ETH unless called by node"
+    err_hex = "0x08c379a0" + abi_encode(["string"], [rp_msg]).hex()
+    assert decode_revert_reason(err_hex) == f"Error({rp_msg!r})"
+
+    panic_hex = "0x4e487b71" + abi_encode(["uint256"], [0x11]).hex()
+    assert decode_revert_reason(panic_hex) == "Panic(0x11)"
+
+    unapproved_sel = keccak(b"UnapprovedMinipool(address)")[:4]
+    unapproved_hex = "0x" + (unapproved_sel + abi_encode(["address"], [mp0])).hex()
+    assert decode_revert_reason(unapproved_hex).startswith("UnapprovedMinipool(")
+
+    unknown_sel = keccak(b"CustomAtomicMinipoolFailure(uint256)")[:4]
+    unknown_hex = "0x" + (unknown_sel + abi_encode(["uint256"], [777])).hex()
+    decoded_unknown = decode_revert_reason(unknown_hex)
+    assert f"CustomError(selector=0x{unknown_sel.hex()}" in decoded_unknown
+
+    assert (
+        decode_revert_reason("", {"error": {"message": "execution reverted: custom"}})
+        == "RpcError('execution reverted: custom')"
+    )
+    assert decode_revert_reason("") == "EmptyRevert()"
+
+
+def test_run_dynamic_pbs_drill_on_w3_minipool_gas_benchmark_mocked_1d_2d_and_guards(
+    tmp_path: Path,
+) -> None:
+    """Mocked 0d/1d/2d benchmark, allowlist coverage, EOA/revert guards, and schema isolation."""
+    w44_dir = tmp_path / "w44_artifacts"
+    _write_fake_artifacts(
+        w44_dir,
+        include_inventory=True,
+        include_packed_abi=True,
+        include_atomic_packed_abi=True,
+        include_set_sentinel=True,
+    )
+    mp0 = "0x000000000000000000000000000000000000bEEF"
+    mp1 = "0x000000000000000000000000000000000000cAFE"
+    fund_wei = 500_000_000_000_000_000
+
+    # 1. Default off: no minipool_gas_benchmark or minipools_provenance keys added.
+    rep_off = run_dynamic_pbs_drill_on_w3(
+        _MockThreePathWeb3(),  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w44_dir,
+        fund_reth_collateral_wei=0,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        execute_inventory_onchain=True,
+        inventory_call_style="packed",
+        atomic_call_style="packed",
+    )
+    assert rep_off["all_invariants_passed"] is True
+    assert rep_off["real_state_only"] is True
+    assert "minipool_gas_benchmark" not in rep_off
+    assert "minipools_provenance" not in rep_off["fork_provenance"]
+    assert "synthetic_minipool_funding_wei" not in rep_off["fork_provenance"]
+
+    # 2. 1-minipool benchmark: Inventory 0d/1d (two_d=None) + Atomic Ekubo/TwoHop 0d/1d.
+    mock_1d = _MockThreePathWeb3(
+        inv_gas_used=102_000,
+        ekubo_gas_used=195_000,
+        twohop_gas_used=268_000,
+        minipool_gas_increment=18_500,
+        minipool_distribute_on_burn=True,
+    )
+    rep_1d = run_dynamic_pbs_drill_on_w3(
+        mock_1d,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w44_dir,
+        fund_reth_collateral_wei=0,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        minipools=(mp0,),
+        fund_minipools_wei=fund_wei,
+        benchmark_minipool_gas_increment=True,
+        execute_inventory_onchain=True,
+        inventory_call_style="packed",
+        atomic_call_style="packed",
+    )
+    assert rep_1d["all_invariants_passed"] is True
+    assert rep_1d["real_state_only"] is False
+    assert normalize_address(mp0) in mock_1d.atomic_approved_minipools
+    assert normalize_address(mp0) in mock_1d.inv_approved_minipools
+    bench_1d = rep_1d["minipool_gas_benchmark"]
+    assert bench_1d["enabled"] is True
+    assert bench_1d["passed"] is True
+    assert bench_1d["shadow_only"] is True
+    assert bench_1d["execution_eligible"] is False
+    assert bench_1d["release_permitted"] is False
+    assert bench_1d["promotion_evaluated"] is False
+    assert bench_1d["counts_toward_direct_5bps_gate"] is False
+    assert bench_1d["inventory"]["zero_d_gas"] == 102_000
+    assert bench_1d["inventory"]["one_d_gas"] == 120_500
+    assert bench_1d["inventory"]["two_d_gas"] is None
+    assert bench_1d["inventory"]["empirical_1d_increment_gas"] == 18_500
+    assert bench_1d["inventory"]["empirical_2d_increment_gas"] is None
+    assert bench_1d["inventory"]["per_minipool_avg_2d_gas"] is None
+    assert bench_1d["inventory"]["two_d"] is None
+    assert bench_1d["inventory"]["zero_d"]["reth_collateral_delta_wei"] == 0
+    assert bench_1d["inventory"]["one_d"]["reth_collateral_delta_wei"] == fund_wei
+
+    # 3. 2-minipool benchmark: Inventory 0d/1d/2d + Atomic Ekubo 0d/1d + Atomic TwoHop 0d/1d.
+    mock_2d = _MockThreePathWeb3(
+        inv_gas_used=102_000,
+        ekubo_gas_used=195_000,
+        twohop_gas_used=268_000,
+        minipool_gas_increment=18_500,
+        minipool_distribute_on_burn=True,
+    )
+    rep_2d = run_dynamic_pbs_drill_on_w3(
+        mock_2d,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w44_dir,
+        fund_reth_collateral_wei=0,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        minipools=(mp0, mp1),
+        fund_minipools_wei=fund_wei,
+        benchmark_minipool_gas_increment=True,
+        execute_inventory_onchain=True,
+        inventory_call_style="packed",
+        atomic_call_style="packed",
+    )
+    assert rep_2d["all_invariants_passed"] is True
+    assert rep_2d["real_state_only"] is False
+    for mp in (mp0, mp1):
+        assert normalize_address(mp) in mock_2d.atomic_approved_minipools
+        assert normalize_address(mp) in mock_2d.inv_approved_minipools
+    bench_2d = rep_2d["minipool_gas_benchmark"]
+    assert bench_2d["passed"] is True
+    assert bench_2d["minipool_count"] == 2
+    assert bench_2d["inventory"]["zero_d"]["calldata_bytes"] == 68
+    assert bench_2d["inventory"]["one_d"]["calldata_bytes"] == 100
+    assert bench_2d["inventory"]["two_d"]["calldata_bytes"] == 132
+    assert bench_2d["inventory"]["zero_d"]["path"] == "executeInventoryBurnPacked"
+    assert bench_2d["inventory"]["one_d"]["path"] == "executeInventoryBurnPacked1"
+    assert bench_2d["inventory"]["two_d"]["path"] == "executeInventoryBurnPacked2"
+    assert bench_2d["inventory"]["empirical_1d_increment_gas"] == 18_500
+    assert bench_2d["inventory"]["empirical_2d_increment_gas"] == 37_000
+    assert bench_2d["inventory"]["per_minipool_avg_2d_gas"] == 18_500
+    assert bench_2d["inventory"]["two_d"]["reth_collateral_delta_wei"] == 2 * fund_wei
+
+    assert bench_2d["atomic_ekubo"]["benchmarked"] is True
+    assert bench_2d["atomic_ekubo"]["zero_d"]["calldata_bytes"] == 100
+    assert bench_2d["atomic_ekubo"]["one_d"]["calldata_bytes"] == 132
+    assert bench_2d["atomic_ekubo"]["empirical_1d_increment_gas"] == 18_500
+    assert bench_2d["atomic_ekubo"]["one_d"]["reth_collateral_delta_wei"] == fund_wei
+
+    assert bench_2d["atomic_wsteth_two_hop"]["benchmarked"] is True
+    assert bench_2d["atomic_wsteth_two_hop"]["zero_d"]["calldata_bytes"] == 164
+    assert bench_2d["atomic_wsteth_two_hop"]["one_d"]["calldata_bytes"] == 196
+    assert bench_2d["atomic_wsteth_two_hop"]["empirical_1d_increment_gas"] == 18_500
+    assert bench_2d["atomic_wsteth_two_hop"]["one_d"]["reth_collateral_delta_wei"] == fund_wei
+    assert bench_2d["atomic_wsteth_two_hop"]["one_d"]["wsteth_conservation_verified"] is True
+
+    _assert_no_floats(rep_2d)
+    serialized = canonical_json(rep_2d).decode("utf-8").lower()
+    for raw_hex in mock_2d.sent_raw_txs:
+        assert raw_hex.lower() not in serialized
+    body = {k: v for k, v in rep_2d.items() if k != "report_sha256"}
+    assert rep_2d["report_sha256"] == sha256_hex(canonical_json(body))
+
+    # 4. EOA minipool rejected fail-closed inside run_dynamic_pbs_drill_on_w3.
+    with pytest.raises(RuntimeError, match="empty runtime bytecode \\(EOA\\)"):
+        run_dynamic_pbs_drill_on_w3(
+            _MockThreePathWeb3(eoa_addresses=(mp0,)),  # type: ignore[arg-type]
+            anvil_backend="local",
+            fork_url="https://eth.drpc.org",
+            hardfork="osaka",
+            artifacts_dir=w44_dir,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_INVENTORY_RETH_WEI,
+            minipools=(mp0,),
+            fund_minipools_wei=fund_wei,
+            benchmark_minipool_gas_increment=True,
+            execute_inventory_onchain=True,
+            inventory_call_style="packed",
+        )
+
+    # 5. Reverting minipool fails closed with exact decoded Error(string) reason.
+    rp_revert_bytes = bytes.fromhex("08c379a0") + abi_encode(
+        ["string"], ["Cannot distribute balance yet"]
+    )
+    with pytest.raises(RuntimeError, match="Cannot distribute balance yet"):
+        run_dynamic_pbs_drill_on_w3(
+            _MockThreePathWeb3(
+                minipool_gas_increment=18_500,
+                minipool_distribute_on_burn=True,
+                reverting_minipools={mp1: rp_revert_bytes},
+            ),  # type: ignore[arg-type]
+            anvil_backend="local",
+            fork_url="https://eth.drpc.org",
+            hardfork="osaka",
+            artifacts_dir=w44_dir,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_INVENTORY_RETH_WEI,
+            minipools=(mp0, mp1),
+            fund_minipools_wei=fund_wei,
+            benchmark_minipool_gas_increment=True,
+            execute_inventory_onchain=True,
+            inventory_call_style="packed",
+            atomic_call_style="packed",
+        )
+
+    # 6. Unprofitable single atomic route is recorded skipped cleanly while remaining paths pass.
+    mock_unprof = _MockThreePathWeb3(
+        direct_eth_in_wei=_ETH_REDEEMED_WEI + 10**15,
+        inv_gas_used=102_000,
+        twohop_gas_used=268_000,
+        minipool_gas_increment=18_500,
+        minipool_distribute_on_burn=True,
+    )
+    rep_unprof = run_dynamic_pbs_drill_on_w3(
+        mock_unprof,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w44_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        minipools=(mp0,),
+        fund_minipools_wei=fund_wei,
+        benchmark_minipool_gas_increment=True,
+        execute_inventory_onchain=True,
+        inventory_call_style="packed",
+        atomic_call_style="packed",
+    )
+    bench_unprof = rep_unprof["minipool_gas_benchmark"]
+    assert bench_unprof["passed"] is True
+    assert bench_unprof["atomic_ekubo"]["benchmarked"] is False
+    assert bench_unprof["atomic_ekubo"]["skipped_reason"] == "live_quote_not_profitable"
+    assert bench_unprof["atomic_wsteth_two_hop"]["benchmarked"] is True
+    assert bench_unprof["atomic_wsteth_two_hop"]["passed"] is True
+    assert bench_unprof["inventory"]["benchmarked"] is True
+    assert bench_unprof["inventory"]["passed"] is True
+
+
+@pytest.mark.skipif(
+    not _has_local_anvil_and_3path_artifacts(),
+    reason="requires local `anvil` binary and compiled Inventory + Atomic executors + mocks",
+)
+def test_run_dynamic_pbs_drill_on_w3_offline_osaka_anvil_0d_1d_2d_minipool_gas_benchmark_e2e() -> (
+    None
+):
+    """Compiled Osaka Anvil E2E benchmarking 0d vs 1d vs 2d packed entrypoints on 2 minipools."""
+    artifacts_dir = _resolve_compiled_artifacts_dir()
+    minipool_artifact = (
+        artifacts_dir / "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketMinipool.json"
+    )
+    reverting_mp_artifact = (
+        artifacts_dir / "OasisAtomicRethBurnExecutor.t.sol/RevertingAtomicMinipoolMock.json"
+    )
+    assert minipool_artifact.is_file()
+    assert reverting_mp_artifact.is_file()
+
+    port = _find_free_port()
+    rpc_url = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [
+            "anvil",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--hardfork",
+            "osaka",
+            "--chain-id",
+            "1",
+            "--base-fee",
+            "100000000",
+            "--silent",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 5}))
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not w3.is_connected():
+            time.sleep(0.05)
+        assert w3.is_connected()
+
+        deployer = Account.create()
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [deployer.address, hex(500 * 10**18)]
+        )
+
+        reth_impl = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketTokenRETH.json",
+            _EXCHANGE_RATE_WAD,
+        )
+        wsteth_impl = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockWstETH.json",
+        )
+        reth_cs = Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS)
+        wsteth_cs = Web3.to_checksum_address(WSTETH_ADDRESS)
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setCode"),
+            [reth_cs, "0x" + bytes(w3.eth.get_code(reth_impl.address)).hex()],
+        )
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setCode"),
+            [wsteth_cs, "0x" + bytes(w3.eth.get_code(wsteth_impl.address)).hex()],
+        )
+        mock_reth = w3.eth.contract(address=reth_cs, abi=reth_impl.abi)
+        mock_wsteth = w3.eth.contract(address=wsteth_cs, abi=wsteth_impl.abi)
+        _send_compiled_call(
+            w3, deployer, mock_reth.functions.setExchangeRateWad(_EXCHANGE_RATE_WAD)
+        )
+
+        mock_ekubo = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockEkuboCore.json",
+            reth_cs,
+            1_160_200_000_000_000_000,
+        )
+        _send_compiled_call(
+            w3,
+            deployer,
+            mock_ekubo.functions.setTwoHopToken(wsteth_cs, 1_220_000_000_000_000_000),
+        )
+        v4_manager = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "PoolManager.sol/PoolManager.json",
+            deployer.address,
+        )
+        v4_helper = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/TestV4LiquidityHelper.json",
+            v4_manager.address,
+            reth_cs,
+        )
+        twohop_pool_key = (
+            wsteth_cs,
+            reth_cs,
+            DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+            DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+            "0x0000000000000000000000000000000000000000",
+        )
+        _send_compiled_call(
+            w3,
+            deployer,
+            v4_manager.functions.initialize(
+                twohop_pool_key,
+                81_251_299_587_635_446_393_474_000_000,
+            ),
+        )
+        _send_compiled_call(
+            w3, deployer, mock_wsteth.functions.mint(v4_helper.address, 400 * 10**18)
+        )
+        _send_compiled_call(w3, deployer, mock_reth.functions.mint(v4_helper.address, 400 * 10**18))
+        _send_compiled_call(
+            w3, deployer, mock_wsteth.functions.mint(mock_ekubo.address, 200 * 10**18)
+        )
+        _send_compiled_call(
+            w3, deployer, mock_reth.functions.mint(mock_ekubo.address, 200 * 10**18)
+        )
+        _send_compiled_call(
+            w3,
+            deployer,
+            v4_helper.functions.addLiquidity(
+                twohop_pool_key,
+                (0, 1000, 5_000 * 10**18, b"\x00" * 32),
+            ),
+        )
+        aave_donor_cs = Web3.to_checksum_address(NON_DEX_RETH_DONOR_CANDIDATES[0])
+        _send_compiled_call(w3, deployer, mock_reth.functions.mint(aave_donor_cs, 10 * 10**18))
+        w3.provider.make_request(RPCEndpoint("anvil_setBalance"), [reth_cs, hex(1)])
+
+        # Deploy 2 compiled MockAtomicRocketMinipool contracts with 0 ETH initial balance
+        # and rewardBalance = 0.5 ETH so --fund-minipools-wei supplies the ETH distributed to rETH.
+        fund_mp_wei = 500_000_000_000_000_000
+        mp0 = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketMinipool.json",
+            reth_cs,
+        )
+        mp1 = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketMinipool.json",
+            reth_cs,
+        )
+        _send_compiled_call(w3, deployer, mp0.functions.setRewardBalance(fund_mp_wei))
+        _send_compiled_call(w3, deployer, mp1.functions.setRewardBalance(fund_mp_wei))
+        assert int(w3.eth.get_balance(mp0.address)) == 0
+        assert int(w3.eth.get_balance(mp1.address)) == 0
+
+        reverting_mp = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/RevertingAtomicMinipoolMock.json",
+        )
+        base_snap = w3.provider.make_request(RPCEndpoint("evm_snapshot"), [])["result"]
+
+        # 1. Full compiled Osaka Anvil 0d vs 1d vs 2d benchmark across all 3 packed executors.
+        report = run_dynamic_pbs_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            hardfork="osaka",
+            artifacts_dir=artifacts_dir,
+            reth_address=reth_cs,
+            ekubo_core_address=mock_ekubo.address,
+            univ4_pool_manager_address=v4_manager.address,
+            wsteth_address=wsteth_cs,
+            fund_reth_collateral_wei=200_000_000_000_000_000,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_INVENTORY_RETH_WEI,
+            inventory_refill_cost_bps=5,
+            low_base_fee_wei=10_000_000,
+            normal_base_fee_wei=100_000_000,
+            high_base_fee_wei=2_000_000_000,
+            auto_bracket_crossover=True,
+            minipools=(mp0.address, mp1.address),
+            fund_minipools_wei=fund_mp_wei,
+            benchmark_minipool_gas_increment=True,
+            execute_inventory_onchain=True,
+            inventory_call_style="packed",
+            atomic_call_style="packed",
+            inventory_sentinel_wei=1,
+        )
+        assert report["all_scenarios_passed"] is True
+        assert report["all_invariants_passed"] is True
+        assert report["real_state_only"] is False
+        assert report["fork_provenance"]["synthetic_minipool_funding_wei"] == fund_mp_wei
+        mp_prov = report["fork_provenance"]["minipools_provenance"]
+        assert len(mp_prov) == 2
+        for rec, expected_mp in zip(mp_prov, (mp0.address, mp1.address), strict=True):
+            assert rec["address"] == normalize_address(expected_mp)
+            assert len(rec["code_sha256"]) == 64
+            assert rec["code_bytes"] > 0
+            assert rec["pre_funding_balance_wei"] == 0
+            assert rec["funded_delta_wei"] == fund_mp_wei
+            assert rec["post_funding_balance_wei"] == fund_mp_wei
+
+        bench = report["minipool_gas_benchmark"]
+        assert bench["enabled"] is True
+        assert bench["passed"] is True
+        assert bench["shadow_only"] is True
+        assert bench["execution_eligible"] is False
+        assert bench["release_permitted"] is False
+        assert bench["promotion_evaluated"] is False
+        assert bench["counts_toward_direct_5bps_gate"] is False
+        assert bench["minipool_count"] == 2
+        assert bench["fund_minipools_wei"] == fund_mp_wei
+
+        inv_b = bench["inventory"]
+        assert inv_b["benchmarked"] is True
+        assert inv_b["passed"] is True
+        assert inv_b["zero_d"]["path"] == "executeInventoryBurnPacked"
+        assert inv_b["zero_d"]["calldata_bytes"] == 68
+        assert inv_b["zero_d"]["status"] == 1
+        assert inv_b["zero_d"]["zero_wei_residuals"] is True
+        assert inv_b["zero_d"]["dust_sentinel_preserved"] is True
+        assert inv_b["zero_d"]["reth_collateral_delta_wei"] == 0
+        assert inv_b["one_d"]["path"] == "executeInventoryBurnPacked1"
+        assert inv_b["one_d"]["calldata_bytes"] == 100
+        assert inv_b["one_d"]["status"] == 1
+        assert inv_b["one_d"]["zero_wei_residuals"] is True
+        assert inv_b["one_d"]["dust_sentinel_preserved"] is True
+        assert inv_b["one_d"]["reth_collateral_delta_wei"] == fund_mp_wei
+        assert inv_b["two_d"]["path"] == "executeInventoryBurnPacked2"
+        assert inv_b["two_d"]["calldata_bytes"] == 132
+        assert inv_b["two_d"]["status"] == 1
+        assert inv_b["two_d"]["zero_wei_residuals"] is True
+        assert inv_b["two_d"]["dust_sentinel_preserved"] is True
+        assert inv_b["two_d"]["reth_collateral_delta_wei"] == 2 * fund_mp_wei
+        assert inv_b["empirical_1d_increment_gas"] == inv_b["one_d_gas"] - inv_b["zero_d_gas"]
+        assert inv_b["empirical_1d_increment_gas"] > 0
+        assert inv_b["empirical_2d_increment_gas"] == inv_b["two_d_gas"] - inv_b["zero_d_gas"]
+        assert inv_b["empirical_2d_increment_gas"] > inv_b["empirical_1d_increment_gas"]
+        assert inv_b["per_minipool_avg_2d_gas"] == inv_b["empirical_2d_increment_gas"] // 2
+        assert inv_b["per_minipool_avg_2d_gas"] > 0
+
+        ek_b = bench["atomic_ekubo"]
+        assert ek_b["benchmarked"] is True
+        assert ek_b["passed"] is True
+        assert ek_b["zero_d"]["path"] == "executeAtomicBurnEkuboPacked"
+        assert ek_b["zero_d"]["calldata_bytes"] == 100
+        assert ek_b["zero_d"]["status"] == 1
+        assert ek_b["zero_d"]["zero_wei_residuals"] is True
+        assert ek_b["zero_d"]["reth_collateral_delta_wei"] == 0
+        assert ek_b["one_d"]["path"] == "executeAtomicBurnEkuboPacked1"
+        assert ek_b["one_d"]["calldata_bytes"] == 132
+        assert ek_b["one_d"]["status"] == 1
+        assert ek_b["one_d"]["zero_wei_residuals"] is True
+        assert ek_b["one_d"]["reth_collateral_delta_wei"] == fund_mp_wei
+        assert ek_b["empirical_1d_increment_gas"] == ek_b["one_d_gas"] - ek_b["zero_d_gas"]
+        assert ek_b["empirical_1d_increment_gas"] > 0
+
+        th_b = bench["atomic_wsteth_two_hop"]
+        assert th_b["benchmarked"] is True
+        assert th_b["passed"] is True
+        assert th_b["zero_d"]["path"] == "executeAtomicBurnWstethTwoHopPacked"
+        assert th_b["zero_d"]["calldata_bytes"] == 164
+        assert th_b["zero_d"]["status"] == 1
+        assert th_b["zero_d"]["zero_wei_residuals"] is True
+        assert th_b["zero_d"]["wsteth_conservation_verified"] is True
+        assert th_b["zero_d"]["reth_collateral_delta_wei"] == 0
+        assert th_b["one_d"]["path"] == "executeAtomicBurnWstethTwoHopPacked1"
+        assert th_b["one_d"]["calldata_bytes"] == 196
+        assert th_b["one_d"]["status"] == 1
+        assert th_b["one_d"]["zero_wei_residuals"] is True
+        assert th_b["one_d"]["wsteth_conservation_verified"] is True
+        assert th_b["one_d"]["reth_collateral_delta_wei"] == fund_mp_wei
+        assert th_b["empirical_1d_increment_gas"] == th_b["one_d_gas"] - th_b["zero_d_gas"]
+        assert th_b["empirical_1d_increment_gas"] > 0
+
+        # Verify pure integer report (zero floats) and exact report_sha256 seal integrity.
+        _assert_no_floats(report)
+        body = {k: v for k, v in report.items() if k != "report_sha256"}
+        assert report["report_sha256"] == sha256_hex(canonical_json(body))
+
+        # 2. Revert to base snapshot and verify EOA minipool fails closed on real Osaka Anvil.
+        w3.provider.make_request(RPCEndpoint("evm_revert"), [base_snap])
+        base_snap = w3.provider.make_request(RPCEndpoint("evm_snapshot"), [])["result"]
+        eoa_acct = Account.create()
+        with pytest.raises(RuntimeError, match="empty runtime bytecode \\(EOA\\)"):
+            run_dynamic_pbs_drill_on_w3(
+                w3,
+                anvil_backend="local",
+                fork_url=rpc_url,
+                hardfork="osaka",
+                artifacts_dir=artifacts_dir,
+                reth_address=reth_cs,
+                ekubo_core_address=mock_ekubo.address,
+                univ4_pool_manager_address=v4_manager.address,
+                wsteth_address=wsteth_cs,
+                fund_reth_collateral_wei=200_000_000_000_000_000,
+                probe_size_reth_wei=_PROBE_SIZE_WEI,
+                bribe_wei=_BRIBE_WEI,
+                inventory_reth_wei=_INVENTORY_RETH_WEI,
+                minipools=(eoa_acct.address,),
+                fund_minipools_wei=fund_mp_wei,
+                benchmark_minipool_gas_increment=True,
+                execute_inventory_onchain=True,
+                inventory_call_style="packed",
+            )
+
+        # 3. Revert to base snapshot and verify compiled RevertingAtomicMinipoolMock fails closed
+        #    with decoded CustomAtomicMinipoolFailure(777) selector.
+        w3.provider.make_request(RPCEndpoint("evm_revert"), [base_snap])
+        expected_custom_sel = "0x" + keccak(b"CustomAtomicMinipoolFailure(uint256)")[:4].hex()
+        with pytest.raises(RuntimeError, match=expected_custom_sel):
+            run_dynamic_pbs_drill_on_w3(
+                w3,
+                anvil_backend="local",
+                fork_url=rpc_url,
+                hardfork="osaka",
+                artifacts_dir=artifacts_dir,
+                reth_address=reth_cs,
+                ekubo_core_address=mock_ekubo.address,
+                univ4_pool_manager_address=v4_manager.address,
+                wsteth_address=wsteth_cs,
+                fund_reth_collateral_wei=200_000_000_000_000_000,
+                probe_size_reth_wei=_PROBE_SIZE_WEI,
+                bribe_wei=_BRIBE_WEI,
+                inventory_reth_wei=_INVENTORY_RETH_WEI,
+                minipools=(reverting_mp.address,),
+                fund_minipools_wei=fund_mp_wei,
+                benchmark_minipool_gas_increment=True,
+                execute_inventory_onchain=True,
+                inventory_call_style="packed",
+                atomic_call_style="packed",
+            )
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)

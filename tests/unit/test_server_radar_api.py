@@ -6249,3 +6249,266 @@ def test_wave43_inflow_backtest_manifest_digest_mismatch_fails_closed(tmp_path: 
             resp = client.get(route)
             assert resp.status_code == 503
             assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _sample_wave44_deposit_probe_cli_artifact() -> dict[str, Any]:
+    """Build an unsealed Wave 44 oasis.reth-deposit-pool-inflow-probe.v1 CLI payload."""
+    wad = 10**18
+    coll = 12 * wad
+    rate = 1_125_000_000_000_000_000
+    burnable = (coll * wad) // rate
+    evidence = [
+        {
+            "id": i,
+            "stage": "probe",
+            "method": "eth_call",
+            "status_code": 200,
+            "request_sha256": sha256_hex(f"w44-req-{i}".encode()),
+            "response_sha256": sha256_hex(f"w44-resp-{i}".encode()),
+        }
+        for i in range(1, 11)
+    ]
+    return {
+        "schema": "oasis.reth-deposit-pool-inflow-probe.v1",
+        "provenance": {
+            "chain_id": 1,
+            "rpc_url_redacted": "https://ethereum-rpc.publicnode.com",
+            "rocket_storage_address": "0x1d8f8f00cfa6758d7be78336684788fb0ee0fa46",
+            "deposit_pool_address": "0xce15294273cfb9d9b628f4d61636623decdf4fdc",
+            "reth_address": "0xae78736cd615f374d3085123a210448e74fc6393",
+            "from_block": 22_000_901,
+            "to_block": 22_001_000,
+            "to_block_hash": "0x" + sha256_hex(b"w44-blk-22001000"),
+            "to_block_timestamp": 1_795_001_200,
+            "block_span": 100,
+            "requests_used": 10,
+            "rpc_cost_usd_micros": 0,
+            "evidence_count": 10,
+            "evidence_digest_sha256": sha256_hex(canonical_json(evidence)),
+        },
+        "current_state": {
+            "deposit_pool_balance_wei": str(25 * wad),
+            "deposit_pool_excess_balance_wei": str(5 * wad),
+            "reth_total_collateral_wei": str(coll),
+            "exchange_rate_wad": str(rate),
+            "max_burnable_reth_wei": str(burnable),
+        },
+        "deposit_summary": {
+            "total_deposits": 4,
+            "whale_deposits_ge_threshold": 3,
+            "whale_threshold_eth_wei": str(wad),
+            "total_deposit_eth_wei": str(95 * 10**17),
+            "median_deposit_eth_wei": str(2 * wad),
+            "max_deposit_eth_wei": str(4 * wad),
+            "total_burns_in_window": 3,
+            "total_burn_eth_wei": str(55 * 10**17),
+        },
+        "capture_lag_summary": {
+            "max_lag_blocks": 50,
+            "paired_deposits": 3,
+            "unpaired_beyond_horizon": 1,
+            "paired_same_block_h0": 1,
+            "paired_within_1_block": 2,
+            "paired_within_5_blocks": 3,
+            "same_block_backrun_share_bps": 2_500,
+            "within_1_block_capture_share_bps": 5_000,
+            "within_5_block_capture_share_bps": 7_500,
+            "whale_paired_same_block_h0": 1,
+            "whale_same_block_share_bps": 3_333,
+            "lag_blocks_stats": {
+                "n": 3,
+                "min": 0,
+                "p25": 0,
+                "median": 1,
+                "p75": 5,
+                "max": 5,
+            },
+        },
+        "evidence": evidence,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _valid_reth_deposit_probe() -> dict[str, Any]:
+    """Build a valid normalized radar_report.json reth_deposit_probe section."""
+    sealed = json.loads(
+        _seal_artifact(_sample_wave44_deposit_probe_cli_artifact(), hash_key="report_sha256")
+    )
+    return {
+        "available": True,
+        "schema": sealed["schema"],
+        "report_sha256": sealed["report_sha256"],
+        "provenance": sealed["provenance"],
+        "current_state": sealed["current_state"],
+        "deposit_summary": sealed["deposit_summary"],
+        "capture_lag_summary": sealed["capture_lag_summary"],
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def test_wave44_deposit_probe_cli_to_api_all_six_routes_200(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dp_body = _sample_wave44_deposit_probe_cli_artifact()
+    dp_bytes = _seal_artifact(dp_body, hash_key="report_sha256")
+    dp_sha = json.loads(dp_bytes)["report_sha256"]
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    dp_p = tmp_path / "w44_deposit_probe.json"
+    dp_p.write_bytes(dp_bytes)
+
+    run_dir = tmp_path / "radar_w44_dp_api"
+    rc = radar_cli.main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(run_dir),
+            "--now-ms",
+            str(NOW_MS),
+            "--reth-deposit-probe-json",
+            str(dp_p),
+        ]
+    )
+    assert rc == 0
+
+    manifest = json.loads((run_dir / "evidence_manifest.json").read_bytes())
+    assert manifest["reth_deposit_probe_sha256"] == dp_sha
+
+    with _radar_client(tmp_path, run_dir) as client:
+        responses = {route: client.get(route) for route in RADAR_ROUTES}
+        for route, resp in responses.items():
+            assert resp.status_code == 200, f"{route} failed: {resp.text}"
+        summary_data = responses["/api/v1/radar/summary"].json()
+        engines_data = responses["/api/v1/radar/engines"].json()
+        reth_data = responses["/api/v1/radar/reth-burn"].json()
+        for container in (summary_data, engines_data["engines"], reth_data):
+            dp = container["reth_deposit_probe"]
+            assert dp["available"] is True
+            assert dp["report_sha256"] == dp_sha
+            assert (
+                dp["provenance"]["deposit_pool_address"]
+                == "0xce15294273cfb9d9b628f4d61636623decdf4fdc"
+            )
+            assert dp["deposit_summary"]["total_deposits"] == 4
+            assert dp["deposit_summary"]["whale_deposits_ge_threshold"] == 3
+            assert dp["capture_lag_summary"]["same_block_backrun_share_bps"] == 2_500
+            assert dp["capture_lag_summary"]["within_1_block_capture_share_bps"] == 5_000
+            assert dp["execution_eligible"] is False
+            assert dp["release_permitted"] is False
+            assert dp["promotion_evaluated"] is False
+            assert dp["counts_toward_direct_5bps_gate"] is False
+        etag = responses["/api/v1/radar/reth-burn"].headers["etag"]
+        assert (
+            client.get("/api/v1/radar/reth-burn", headers={"If-None-Match": etag}).status_code
+            == 304
+        )
+
+
+def _corrupt_wave44_deposit_probe_cases() -> dict[str, dict[str, Any]]:
+    base = _valid_reth_deposit_probe()
+    cases: dict[str, dict[str, Any]] = {}
+
+    def _mut(name: str, fn: Any) -> None:
+        c = copy.deepcopy(base)
+        fn(c)
+        cases[name] = c
+
+    _mut("bad_schema", lambda c: c.update({"schema": "oasis.reth-deposit-pool-inflow-probe.v99"}))
+    _mut("unlock_execution_eligible", lambda c: c.update({"execution_eligible": True}))
+    _mut("unlock_direct_gate", lambda c: c.update({"counts_toward_direct_5bps_gate": True}))
+    _mut("float_requests", lambda c: c["provenance"].update({"requests_used": 10.5}))
+    _mut("bool_count", lambda c: c["deposit_summary"].update({"total_deposits": True}))
+    _mut(
+        "zero_deposit_pool",
+        lambda c: c["provenance"].update(
+            {"deposit_pool_address": "0x0000000000000000000000000000000000000000"}
+        ),
+    )
+    _mut("nonzero_rpc_cost", lambda c: c["provenance"].update({"rpc_cost_usd_micros": 1}))
+    _mut(
+        "bad_max_burnable",
+        lambda c: c["current_state"].update({"max_burnable_reth_wei": "0"}),
+    )
+    _mut("h0_gt_w1", lambda c: c["capture_lag_summary"].update({"paired_same_block_h0": 3}))
+    _mut("w1_gt_w5", lambda c: c["capture_lag_summary"].update({"paired_within_1_block": 4}))
+    _mut("w5_gt_paired", lambda c: c["capture_lag_summary"].update({"paired_within_5_blocks": 4}))
+    _mut(
+        "paired_plus_unpaired_ne_total",
+        lambda c: c["capture_lag_summary"].update({"unpaired_beyond_horizon": 2}),
+    )
+    _mut(
+        "whale_gt_total",
+        lambda c: c["deposit_summary"].update({"whale_deposits_ge_threshold": 5}),
+    )
+    _mut(
+        "bad_share_bps",
+        lambda c: c["capture_lag_summary"].update({"same_block_backrun_share_bps": 2_501}),
+    )
+    _mut(
+        "bad_lag_stats_n",
+        lambda c: c["capture_lag_summary"]["lag_blocks_stats"].update({"n": 2}),
+    )
+    _mut(
+        "conflicting_unavailable",
+        lambda c: c.update({"available": False}),
+    )
+    return cases
+
+
+WAVE44_DEPOSIT_PROBE_CORRUPT_CASES = _corrupt_wave44_deposit_probe_cases()
+
+
+@pytest.mark.parametrize("case", sorted(WAVE44_DEPOSIT_PROBE_CORRUPT_CASES))
+def test_wave44_deposit_probe_corrupt_sections_fail_closed_across_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_deposit_probe"] = WAVE44_DEPOSIT_PROBE_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-w44-dp-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def test_wave44_deposit_probe_manifest_digest_mismatch_fails_closed(tmp_path: Path) -> None:
+    report = _v2_report()
+    report["reth_deposit_probe"] = _valid_reth_deposit_probe()
+    run_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w44-dp-manifest",
+        report,
+        manifest_overrides={"reth_deposit_probe_sha256": "0" * 64},
+    )
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}

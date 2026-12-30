@@ -39,6 +39,7 @@ from .test_server_radar_api import (
     _valid_penta_rust_parity,
     _valid_reth_campaign_attribution,
     _valid_reth_campaign_closeout,
+    _valid_reth_deposit_probe,
     _valid_reth_inflow_backtest,
     _valid_reth_minipool_oracle,
     _valid_reth_route_arbiter,
@@ -3287,6 +3288,175 @@ for (const bad of badBundles) {
         cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         text=True,
         input=json.dumps({"w43": w43_bundle, "w42": w42_bundle}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave44_deposit_probe_renders_pure_dom_and_clears_stale_on_tamper(
+    tmp_path: Path,
+) -> None:
+    """Wave 44 11th radar artifact renders pure DOM (0 innerHTML) & clears stale DOM on tamper."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    # 1. Wave 44 bundle with valid reth_deposit_probe.
+    w44_report = _v2_report()
+    w44_report["reth_deposit_probe"] = _valid_reth_deposit_probe()
+    w44_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w44-deposit-probe",
+        w44_report,
+        manifest_overrides={
+            "reth_deposit_probe_sha256": w44_report["reth_deposit_probe"]["report_sha256"]
+        },
+    )
+    with _radar_client(tmp_path, w44_dir) as client:
+        w44_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Legacy Wave 43 bundle omitting reth_deposit_probe.
+    w43_report = _v2_report()
+    w43_report["reth_inflow_backtest"] = _valid_reth_inflow_backtest()
+    w43_dir, _ = _write_radar_bundle(tmp_path / "radar-ui-w44-legacy-w43", w43_report)
+    with _radar_client(tmp_path, w43_dir) as client:
+        w43_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w44, w43} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w44['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w44;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines'
+      ? parsed.engines.reth_deposit_probe
+      : parsed.reth_deposit_probe;
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines'
+    ? parsed.engines.reth_deposit_probe
+    : parsed.reth_deposit_probe;
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w44Pattern = new RegExp([
+  '0d Deposit Pool \\(Live Resolved\\)',
+  'Deposits Observed \\(Whale >= 1 ETH\\)',
+  'Same-Block H\\+0 Backrun Share',
+  'Within H\\+1 Capture Share',
+  'Current Burnable Collateral',
+  '0d Deposit Capture Lag & Survival',
+].join('|'));
+
+// 1. Valid Wave 44 deposit probe renders all 5 KPI cards, details, and gate rows.
+await loadRadar();
+const stats = text('reth-stats');
+assert.match(stats, /0d Deposit Pool \(Live Resolved\)/);
+assert.match(stats, /0xce15294273cf/);
+assert.match(stats, /25\.000000 ETH/);
+assert.match(stats, /Deposits Observed \(Whale >= 1 ETH\)/);
+assert.match(stats, /4 \(whale: 3 · 9\.500000 ETH\)/);
+assert.match(stats, /Same-Block H\+0 Backrun Share/);
+assert.match(stats, /1 \/ 4 \(25\.00%\)/);
+assert.match(stats, /Within H\+1 Capture Share/);
+assert.match(stats, /2 \/ 4 \(50\.00%\)/);
+assert.match(stats, /Current Burnable Collateral/);
+assert.match(stats, /12\.000000 ETH \(10\.666666 rETH\)/);
+assert.match(text('reth-detail'), /0d Deposit Pool \(Live Resolved\)/);
+assert.match(text('reth-detail'), /0d Deposit Capture Lag & Survival/);
+assert.match(text('reth-gates'), /0d Deposit Pool \(Live Resolved\)/);
+assert.match(text('reth-gates'), /0d Deposit Capture Lag &amp; Survival/);
+
+// 2. Legacy Wave 43 bundle omitting reth_deposit_probe omits all Wave 44 probe labels.
+bundle = w43;
+await loadRadar();
+assert.doesNotMatch(details(), w44Pattern);
+
+// 3. Fail-closed tamper matrix wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w44, dp => { dp.schema = 'oasis.reth-deposit-pool-inflow-probe.v99'; }),
+  mutateAllThree(w44, dp => { dp.execution_eligible = true; }),
+  mutateAllThree(w44, dp => { dp.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w44, dp => { dp.provenance.requests_used = 10.5; }),
+  mutateAllThree(w44, dp => {
+    dp.provenance.deposit_pool_address = '0x0000000000000000000000000000000000000000';
+  }),
+  mutateAllThree(w44, dp => { dp.provenance.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w44, dp => { dp.current_state.max_burnable_reth_wei = '0'; }),
+  mutateAllThree(w44, dp => { dp.capture_lag_summary.paired_same_block_h0 = 3; }),
+  mutateAllThree(w44, dp => { dp.capture_lag_summary.unpaired_beyond_horizon = 2; }),
+  mutateAllThree(w44, dp => { dp.deposit_summary.whale_deposits_ge_threshold = 5; }),
+  mutateAllThree(w44, dp => { dp.capture_lag_summary.same_block_backrun_share_bps = 2501; }),
+  mutateAllThree(w44, dp => { dp.capture_lag_summary.lag_blocks_stats.n = 2; }),
+  mutateOne(w44, 'summary', dp => { dp.deposit_summary.total_deposits = 99; }),
+  {...w44, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w44;
+  await loadRadar();
+  assert.match(text('reth-stats'), /0d Deposit Pool \(Live Resolved\)/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w44Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps({"w44": w44_bundle, "w43": w43_bundle}),
         capture_output=True,
         timeout=10,
         check=False,

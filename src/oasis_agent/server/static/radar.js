@@ -290,6 +290,60 @@ const inflowCfEntryKeys = [
   "total_effective_fee_savings_wei",
   "elevated_base_fee_ge_0_3_gwei_savings_wei",
 ];
+const lowerAddrPattern = /^0x[0-9a-f]{40}$/;
+const lowerHash32Pattern = /^0x[0-9a-f]{64}$/;
+const depositProbeRocketStorage = "0x1d8f8f00cfa6758d7be78336684788fb0ee0fa46";
+const depositProbeRethAddress = "0xae78736cd615f374d3085123a210448e74fc6393";
+const depositProbeZeroAddr = "0x0000000000000000000000000000000000000000";
+const depositProbeZeroHash32 = "0x" + "0".repeat(64);
+const depositProbeWad = 1_000_000_000_000_000_000n;
+const depositProbeProvenanceKeys = [
+  "chain_id",
+  "rpc_url_redacted",
+  "rocket_storage_address",
+  "deposit_pool_address",
+  "reth_address",
+  "from_block",
+  "to_block",
+  "to_block_hash",
+  "to_block_timestamp",
+  "block_span",
+  "requests_used",
+  "rpc_cost_usd_micros",
+  "evidence_count",
+  "evidence_digest_sha256",
+];
+const depositProbeCurrentStateKeys = [
+  "deposit_pool_balance_wei",
+  "deposit_pool_excess_balance_wei",
+  "reth_total_collateral_wei",
+  "exchange_rate_wad",
+  "max_burnable_reth_wei",
+];
+const depositProbeDepositSummaryKeys = [
+  "total_deposits",
+  "whale_deposits_ge_threshold",
+  "whale_threshold_eth_wei",
+  "total_deposit_eth_wei",
+  "median_deposit_eth_wei",
+  "max_deposit_eth_wei",
+  "total_burns_in_window",
+  "total_burn_eth_wei",
+];
+const depositProbeCaptureLagKeys = [
+  "max_lag_blocks",
+  "paired_deposits",
+  "unpaired_beyond_horizon",
+  "paired_same_block_h0",
+  "paired_within_1_block",
+  "paired_within_5_blocks",
+  "same_block_backrun_share_bps",
+  "within_1_block_capture_share_bps",
+  "within_5_block_capture_share_bps",
+  "whale_paired_same_block_h0",
+  "whale_same_block_share_bps",
+  "lag_blocks_stats",
+];
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -1903,6 +1957,166 @@ function isValidInflowBacktest(section) {
   );
 }
 
+function isValidDepositProbe(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.provenance == null &&
+      section.current_state == null &&
+      section.deposit_summary == null &&
+      section.capture_lag_summary == null;
+  }
+  if (
+    section.schema !== "oasis.reth-deposit-pool-inflow-probe.v1" ||
+    !isSha256(section.report_sha256)
+  ) {
+    return false;
+  }
+
+  const prov = section.provenance;
+  if (
+    !hasExactKeys(prov, depositProbeProvenanceKeys) ||
+    prov.chain_id !== 1 ||
+    typeof prov.rpc_url_redacted !== "string" ||
+    !prov.rpc_url_redacted.startsWith("https://") ||
+    /[\s?#@]/.test(prov.rpc_url_redacted) ||
+    prov.rocket_storage_address !== depositProbeRocketStorage ||
+    typeof prov.deposit_pool_address !== "string" ||
+    !lowerAddrPattern.test(prov.deposit_pool_address) ||
+    prov.deposit_pool_address === depositProbeZeroAddr ||
+    prov.reth_address !== depositProbeRethAddress ||
+    !isNonNegSafeInt(prov.from_block) ||
+    !isNonNegSafeInt(prov.to_block) ||
+    prov.from_block > prov.to_block ||
+    typeof prov.to_block_hash !== "string" ||
+    !lowerHash32Pattern.test(prov.to_block_hash) ||
+    prov.to_block_hash === depositProbeZeroHash32 ||
+    !isPosSafeInt(prov.to_block_timestamp) ||
+    !isPosSafeInt(prov.block_span) ||
+    prov.block_span !== prov.to_block - prov.from_block + 1 ||
+    !isPosSafeInt(prov.requests_used) ||
+    prov.rpc_cost_usd_micros !== 0 ||
+    !isPosSafeInt(prov.evidence_count) ||
+    prov.evidence_count > prov.requests_used ||
+    !isSha256(prov.evidence_digest_sha256)
+  ) {
+    return false;
+  }
+
+  const cs = section.current_state;
+  if (
+    !hasExactKeys(cs, depositProbeCurrentStateKeys) ||
+    !isUintStr(cs.deposit_pool_balance_wei) ||
+    !isUintStr(cs.deposit_pool_excess_balance_wei) ||
+    !isUintStr(cs.reth_total_collateral_wei) ||
+    typeof cs.exchange_rate_wad !== "string" ||
+    !posUintStrPattern.test(cs.exchange_rate_wad) ||
+    !isUintStr(cs.max_burnable_reth_wei)
+  ) {
+    return false;
+  }
+  const expectedBurnable = (BigInt(cs.reth_total_collateral_wei) * depositProbeWad) /
+    BigInt(cs.exchange_rate_wad);
+  if (BigInt(cs.max_burnable_reth_wei) !== expectedBurnable) return false;
+
+  const ds = section.deposit_summary;
+  const lag = section.capture_lag_summary;
+  if (
+    !hasExactKeys(ds, depositProbeDepositSummaryKeys) ||
+    !hasExactKeys(lag, depositProbeCaptureLagKeys) ||
+    !isNonNegSafeInt(ds.total_deposits) ||
+    !isNonNegSafeInt(ds.whale_deposits_ge_threshold) ||
+    ds.whale_deposits_ge_threshold > ds.total_deposits ||
+    typeof ds.whale_threshold_eth_wei !== "string" ||
+    !posUintStrPattern.test(ds.whale_threshold_eth_wei) ||
+    !isUintStr(ds.total_deposit_eth_wei) ||
+    !isNonNegSafeInt(ds.total_burns_in_window) ||
+    !isUintStr(ds.total_burn_eth_wei)
+  ) {
+    return false;
+  }
+  const totalDepEth = BigInt(ds.total_deposit_eth_wei);
+  const whaleThresh = BigInt(ds.whale_threshold_eth_wei);
+  if (ds.total_deposits === 0) {
+    if (
+      totalDepEth !== 0n ||
+      ds.median_deposit_eth_wei !== null ||
+      ds.max_deposit_eth_wei !== null ||
+      ds.whale_deposits_ge_threshold !== 0
+    ) {
+      return false;
+    }
+  } else {
+    if (!isUintStr(ds.median_deposit_eth_wei) || !isUintStr(ds.max_deposit_eth_wei)) {
+      return false;
+    }
+    const medDep = BigInt(ds.median_deposit_eth_wei);
+    const maxDep = BigInt(ds.max_deposit_eth_wei);
+    if (medDep > maxDep || maxDep > totalDepEth) return false;
+    if (ds.total_deposits === 1 && (medDep !== maxDep || maxDep !== totalDepEth)) return false;
+    if (
+      ds.whale_deposits_ge_threshold > 0 &&
+      (maxDep < whaleThresh || totalDepEth < BigInt(ds.whale_deposits_ge_threshold) * whaleThresh)
+    ) {
+      return false;
+    }
+  }
+  if (ds.total_burns_in_window === 0 && ds.total_burn_eth_wei !== "0") return false;
+
+  if (
+    !isPosSafeInt(lag.max_lag_blocks) ||
+    lag.max_lag_blocks > 500 ||
+    !isNonNegSafeInt(lag.paired_deposits) ||
+    !isNonNegSafeInt(lag.unpaired_beyond_horizon) ||
+    !isNonNegSafeInt(lag.paired_same_block_h0) ||
+    !isNonNegSafeInt(lag.paired_within_1_block) ||
+    !isNonNegSafeInt(lag.paired_within_5_blocks) ||
+    !isBpsInt(lag.same_block_backrun_share_bps) ||
+    !isBpsInt(lag.within_1_block_capture_share_bps) ||
+    !isBpsInt(lag.within_5_block_capture_share_bps) ||
+    !isNonNegSafeInt(lag.whale_paired_same_block_h0) ||
+    !isBpsInt(lag.whale_same_block_share_bps) ||
+    lag.paired_same_block_h0 > lag.paired_within_1_block ||
+    lag.paired_within_1_block > lag.paired_within_5_blocks ||
+    lag.paired_within_5_blocks > lag.paired_deposits ||
+    lag.paired_deposits > ds.total_deposits ||
+    lag.paired_deposits + lag.unpaired_beyond_horizon !== ds.total_deposits ||
+    lag.whale_paired_same_block_h0 > ds.whale_deposits_ge_threshold ||
+    lag.whale_paired_same_block_h0 > lag.paired_same_block_h0 ||
+    (ds.total_burns_in_window === 0 && lag.paired_deposits !== 0) ||
+    (lag.max_lag_blocks <= 1 && lag.paired_within_1_block !== lag.paired_deposits) ||
+    (lag.max_lag_blocks <= 5 && lag.paired_within_5_blocks !== lag.paired_deposits) ||
+    lag.same_block_backrun_share_bps !==
+      inflowShareBps(lag.paired_same_block_h0, ds.total_deposits) ||
+    lag.within_1_block_capture_share_bps !==
+      inflowShareBps(lag.paired_within_1_block, ds.total_deposits) ||
+    lag.within_5_block_capture_share_bps !==
+      inflowShareBps(lag.paired_within_5_blocks, ds.total_deposits) ||
+    lag.whale_same_block_share_bps !==
+      inflowShareBps(lag.whale_paired_same_block_h0, ds.whale_deposits_ge_threshold) ||
+    !isValidCloseoutGasQuantiles(lag.lag_blocks_stats) ||
+    lag.lag_blocks_stats.n !== lag.paired_deposits
+  ) {
+    return false;
+  }
+  if (lag.paired_deposits > 0) {
+    const st = lag.lag_blocks_stats;
+    if (
+      st.max > lag.max_lag_blocks ||
+      (lag.paired_same_block_h0 > 0) !== (st.min === 0) ||
+      (lag.paired_same_block_h0 === lag.paired_deposits) !== (st.max === 0) ||
+      (lag.paired_within_1_block > 0) !== (st.min <= 1) ||
+      (lag.paired_within_1_block === lag.paired_deposits) !== (st.max <= 1) ||
+      (lag.paired_within_5_blocks > 0) !== (st.min <= 5) ||
+      (lag.paired_within_5_blocks === lag.paired_deposits) !== (st.max <= 5)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -1912,6 +2126,7 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_campaign_attribution", isValidCampaignAttribution],
     ["reth_campaign_closeout", isValidCampaignCloseout],
     ["reth_inflow_backtest", isValidInflowBacktest],
+    ["reth_deposit_probe", isValidDepositProbe],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -2312,6 +2527,7 @@ function renderRethBurn(rethBurn) {
   const ca = rethBurn.reth_campaign_attribution ?? null;
   const cc = rethBurn.reth_campaign_closeout ?? null;
   const ib = rethBurn.reth_inflow_backtest ?? null;
+  const dp = rethBurn.reth_deposit_probe ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -2319,7 +2535,8 @@ function renderRethBurn(rethBurn) {
     ol?.available ||
     ca?.available ||
     cc?.available ||
-    ib?.available
+    ib?.available ||
+    dp?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -2537,6 +2754,34 @@ function renderRethBurn(rethBurn) {
       {
         label: "7-Day Counterfactual BaseFee Gas Savings",
         value: `${formatWeiToEth6(edgeTot.total_base_fee_savings_wei)} ETH (eff: ${formatWeiToEth6(edgeTot.total_effective_fee_savings_wei)} ETH · >=0.3g: ${formatWeiToEth6(edgeTot.elevated_base_fee_ge_0_3_gwei_savings_wei)} ETH)`,
+      },
+    );
+  }
+  if (dp?.available) {
+    const prov = dp.provenance;
+    const cs = dp.current_state;
+    const ds = dp.deposit_summary;
+    const lag = dp.capture_lag_summary;
+    statsCards.push(
+      {
+        label: "0d Deposit Pool (Live Resolved)",
+        value: `${short(prov.deposit_pool_address, 14)} · bal ${formatWeiToEth6(cs.deposit_pool_balance_wei)} ETH (excess ${formatWeiToEth6(cs.deposit_pool_excess_balance_wei)} ETH)`,
+      },
+      {
+        label: "Deposits Observed (Whale >= 1 ETH)",
+        value: `${fmtInt(ds.total_deposits)} (whale: ${fmtInt(ds.whale_deposits_ge_threshold)} · ${formatWeiToEth6(ds.total_deposit_eth_wei)} ETH)`,
+      },
+      {
+        label: "Same-Block H+0 Backrun Share",
+        value: `${fmtInt(lag.paired_same_block_h0)} / ${fmtInt(ds.total_deposits)} (${formatBpsPct(lag.same_block_backrun_share_bps)}) · whale H+0: ${fmtInt(lag.whale_paired_same_block_h0)}/${fmtInt(ds.whale_deposits_ge_threshold)} (${formatBpsPct(lag.whale_same_block_share_bps)})`,
+      },
+      {
+        label: "Within H+1 Capture Share",
+        value: `${fmtInt(lag.paired_within_1_block)} / ${fmtInt(ds.total_deposits)} (${formatBpsPct(lag.within_1_block_capture_share_bps)}) · H+5: ${formatBpsPct(lag.within_5_block_capture_share_bps)}`,
+      },
+      {
+        label: "Current Burnable Collateral",
+        value: `${formatWeiToEth6(cs.reth_total_collateral_wei)} ETH (${formatWeiToEth6(cs.max_burnable_reth_wei)} rETH)`,
       },
     );
   }
@@ -3099,6 +3344,63 @@ function renderRethBurn(rethBurn) {
     } else if (ib !== null) {
       detailLines.push("Inflow Event Backtest: Not loaded");
       tableRows.push([esc("Inflow Event Backtest"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (dp?.available) {
+      const prov = dp.provenance;
+      const cs = dp.current_state;
+      const ds = dp.deposit_summary;
+      const lag = dp.capture_lag_summary;
+      const st = lag.lag_blocks_stats;
+      const lagStatsText = st.n === 0
+        ? "n=0"
+        : `n=${fmtInt(st.n)} (min=${fmtInt(st.min)}, p25=${fmtInt(st.p25)}, med=${fmtInt(st.median)}, p75=${fmtInt(st.p75)}, max=${fmtInt(st.max)})`;
+      const dpSummary = [
+        `pool=${prov.deposit_pool_address}`,
+        `blocks=${fmtInt(prov.from_block)}–${fmtInt(prov.to_block)} (span=${fmtInt(prov.block_span)})`,
+        `deposits=${fmtInt(ds.total_deposits)} (whale=${fmtInt(ds.whale_deposits_ge_threshold)}, vol=${formatWeiToEth6(ds.total_deposit_eth_wei)} ETH)`,
+        `burns=${fmtInt(ds.total_burns_in_window)} (${formatWeiToEth6(ds.total_burn_eth_wei)} ETH)`,
+        `collateral=${formatWeiToEth6(cs.reth_total_collateral_wei)} ETH (max_burnable=${formatWeiToEth6(cs.max_burnable_reth_wei)} rETH)`,
+        `rpc_reqs=${fmtInt(prov.requests_used)} (cost=${fmtInt(prov.rpc_cost_usd_micros)} micros)`,
+      ].join(" · ");
+      const lagSummary = [
+        `horizon=${fmtInt(lag.max_lag_blocks)} blks`,
+        `paired=${fmtInt(lag.paired_deposits)}/${fmtInt(ds.total_deposits)} (unpaired=${fmtInt(lag.unpaired_beyond_horizon)})`,
+        `H+0=${fmtInt(lag.paired_same_block_h0)} (${formatBpsPct(lag.same_block_backrun_share_bps)})`,
+        `H+1=${fmtInt(lag.paired_within_1_block)} (${formatBpsPct(lag.within_1_block_capture_share_bps)})`,
+        `H+5=${fmtInt(lag.paired_within_5_blocks)} (${formatBpsPct(lag.within_5_block_capture_share_bps)})`,
+        `whale_H+0=${fmtInt(lag.whale_paired_same_block_h0)}/${fmtInt(ds.whale_deposits_ge_threshold)} (${formatBpsPct(lag.whale_same_block_share_bps)})`,
+        `lag=${lagStatsText}`,
+      ].join(" · ");
+      detailLines.push(
+        `0d Deposit Pool (Live Resolved) [${shadowNonDirectBadge}] · ${dpSummary} · sha256=${short(dp.report_sha256, 12)}`
+      );
+      detailLines.push(`0d Deposit Capture Lag & Survival: ${lagSummary}`);
+      tableRows.push(
+        [
+          esc("0d Deposit Pool (Live Resolved)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`deposits=${fmtInt(ds.total_deposits)}`),
+            badgeHtml(`whale=${fmtInt(ds.whale_deposits_ge_threshold)}`),
+            badgeHtml(`H+0=${formatBpsPct(lag.same_block_backrun_share_bps)}`),
+          ].join(" "),
+          `${esc(dpSummary)} · ${digestHtml(dp.report_sha256)}`,
+        ],
+        [
+          esc("0d Deposit Capture Lag & Survival"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`H+1=${formatBpsPct(lag.within_1_block_capture_share_bps)}`),
+            badgeHtml(`H+5=${formatBpsPct(lag.within_5_block_capture_share_bps)}`),
+            badgeHtml(`whale_H+0=${formatBpsPct(lag.whale_same_block_share_bps)}`),
+          ].join(" "),
+          esc(lagSummary),
+        ],
+      );
+    } else if (dp !== null) {
+      detailLines.push("0d Deposit Pool Probe: Not loaded");
+      tableRows.push([esc("0d Deposit Pool Probe"), badgeHtml("Not loaded"), esc("Not loaded")]);
     }
   }
   $("radar-reth-detail").textContent = detailLines.join("\n");
