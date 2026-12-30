@@ -71,11 +71,13 @@ from scripts.run_reth_dynamic_pbs_drill import (
     NON_DEX_RETH_DONOR_CANDIDATES,
     build_arg_parser,
     deploy_and_configure_inventory_executor,
+    encode_atomic_ekubo_packed_calldata,
     encode_inventory_burn_exact_calldata,
     encode_inventory_burn_packed_calldata,
     execute_and_verify_inventory_burn_on_w3,
     fund_inventory_executor_reth_from_non_dex_donor,
     main,
+    pack_atomic_ekubo_words,
     pack_inventory_burn_words,
     run_dynamic_pbs_drill_on_w3,
     select_non_dex_reth_donor,
@@ -93,6 +95,7 @@ _TIMESTAMP_S = 1_766_500_000
 _ATOMIC_EKUBO_SELECTOR = keccak(
     b"executeAtomicBurnEkubo((uint64,bytes32,uint96,int128,uint32,uint256,uint256,uint256,address[]))"
 )[:4]
+_ATOMIC_EKUBO_PACKED_SELECTOR = keccak(b"executeAtomicBurnEkuboPacked(bytes32,uint256,uint256)")[:4]
 _ATOMIC_TWOHOP_SELECTOR = keccak(
     b"executeAtomicBurnWstethTwoHop((uint64,bytes32,uint96,uint32,(address,address,uint24,int24,address),uint128,uint160,uint256,uint256,uint256,uint256,address[]))"
 )[:4]
@@ -103,8 +106,8 @@ _INVENTORY_PACKED_SELECTOR = keccak(b"executeInventoryBurnPacked(uint256,uint256
 _INVENTORY_PACKED1_SELECTOR = keccak(b"executeInventoryBurnPacked1(uint256,uint256,address)")[:4]
 
 
-def _minimal_atomic_abi() -> list[dict[str, Any]]:
-    return [
+def _minimal_atomic_abi(*, include_packed: bool = False) -> list[dict[str, Any]]:
+    abi: list[dict[str, Any]] = [
         {
             "type": "constructor",
             "inputs": [
@@ -274,9 +277,31 @@ def _minimal_atomic_abi() -> list[dict[str, Any]]:
             "stateMutability": "nonpayable",
         },
     ]
+    if include_packed:
+        abi.append(
+            {
+                "type": "function",
+                "name": "executeAtomicBurnEkuboPacked",
+                "inputs": [
+                    {"name": "poolConfig", "type": "bytes32"},
+                    {"name": "word0", "type": "uint256"},
+                    {"name": "word1", "type": "uint256"},
+                ],
+                "outputs": [
+                    {"name": "rethBurned", "type": "uint256"},
+                    {"name": "ethProfit", "type": "uint256"},
+                ],
+                "stateMutability": "nonpayable",
+            }
+        )
+    return abi
 
 
-def _minimal_inventory_abi(*, include_packed: bool = False) -> list[dict[str, Any]]:
+def _minimal_inventory_abi(
+    *,
+    include_packed: bool = False,
+    include_set_sentinel: bool = True,
+) -> list[dict[str, Any]]:
     abi: list[dict[str, Any]] = [
         {
             "type": "constructor",
@@ -372,6 +397,16 @@ def _minimal_inventory_abi(*, include_packed: bool = False) -> list[dict[str, An
             "stateMutability": "nonpayable",
         },
     ]
+    if include_set_sentinel:
+        abi.append(
+            {
+                "type": "function",
+                "name": "setMinDustSentinelWei",
+                "inputs": [{"name": "newSentinelWei", "type": "uint256"}],
+                "outputs": [],
+                "stateMutability": "nonpayable",
+            }
+        )
     if include_packed:
         abi.extend(
             [
@@ -407,13 +442,15 @@ def _write_fake_artifacts(
     include_inventory: bool = True,
     inventory_bytecode: str = "0x6080604052",
     include_packed_abi: bool = False,
+    include_atomic_packed_abi: bool = False,
+    include_set_sentinel: bool = True,
 ) -> None:
     atomic_path = root / "OasisAtomicRethBurnExecutor.sol" / "OasisAtomicRethBurnExecutor.json"
     atomic_path.parent.mkdir(parents=True, exist_ok=True)
     atomic_path.write_text(
         json.dumps(
             {
-                "abi": _minimal_atomic_abi(),
+                "abi": _minimal_atomic_abi(include_packed=include_atomic_packed_abi),
                 "bytecode": {"object": "0x6080604052aa"},
             }
         ),
@@ -425,7 +462,10 @@ def _write_fake_artifacts(
         inv_path.write_text(
             json.dumps(
                 {
-                    "abi": _minimal_inventory_abi(include_packed=include_packed_abi),
+                    "abi": _minimal_inventory_abi(
+                        include_packed=include_packed_abi,
+                        include_set_sentinel=include_set_sentinel,
+                    ),
                     "bytecode": {"object": inventory_bytecode},
                 }
             ),
@@ -612,6 +652,9 @@ class _MockThreePathWeb3:
         self.last_inv_selector: bytes | None = None
         self.last_inv_calldata_bytes: int | None = None
         self.last_inv_packed_minipool: str | None = None
+        self.last_atomic_ekubo_selector: bytes | None = None
+        self.last_atomic_ekubo_calldata_bytes: int | None = None
+        self.last_atomic_ekubo_pool_config: bytes | None = None
 
         self.provider = _MockProvider(self)
         self.eth = _MockEth(self)
@@ -1038,20 +1081,52 @@ class _MockEth:
             }
             return tx_hash
 
-        # Atomic Ekubo execution
-        if to_norm == self._host.deployed_atomic_addr and sel == _ATOMIC_EKUBO_SELECTOR:
+        # Atomic Ekubo execution (356B struct or 100B packed)
+        if to_norm == self._host.deployed_atomic_addr and sel in (
+            _ATOMIC_EKUBO_SELECTOR,
+            _ATOMIC_EKUBO_PACKED_SELECTOR,
+        ):
+            self._host.last_atomic_ekubo_selector = sel
+            self._host.last_atomic_ekubo_calldata_bytes = len(data_bytes)
+            if sel == _ATOMIC_EKUBO_PACKED_SELECTOR:
+                if len(data_bytes) != 100:
+                    raise RuntimeError(
+                        f"packed atomic Ekubo calldata must be 100 bytes, got {len(data_bytes)}"
+                    )
+                pool_cfg_raw, word0_raw, word1_raw = abi_decode(
+                    ["bytes32", "uint256", "uint256"], data_bytes[4:]
+                )
+                pool_cfg_bytes = bytes(pool_cfg_raw)
+                if pool_cfg_bytes == b"\x00" * 32 or pool_cfg_bytes[:20] != b"\x00" * 20:
+                    raise RuntimeError("packed atomic Ekubo invalid poolConfig")
+                self._host.last_atomic_ekubo_pool_config = pool_cfg_bytes
+                word0 = int(word0_raw)
+                word1 = int(word1_raw)
+                if (word1 >> 255) != 0:
+                    raise RuntimeError("packed atomic Ekubo word1 bit 255 non-zero")
+                mask96 = (1 << 96) - 1
+                abs_swap = word0 & mask96
+                sqrt_lim = (word0 >> 96) & mask96
+                bribe_i = word0 >> 192
+                min_reth = word1 & mask96
+                if abs_swap <= 0 or sqrt_lim <= 0 or min_reth <= 0:
+                    raise RuntimeError("packed atomic Ekubo zero swap/sqrt/minReth")
+                burn_i = abs_swap
+            else:
+                burn_i = _PROBE_SIZE_WEI
+                bribe_i = _BRIBE_WEI
             base_fee = self._host.next_base_fee_wei
             blk = self._host._mine_block(base_fee)
             gas_used = self._host.ekubo_gas_used
             tx_fee = gas_used * base_fee
             self._host.eth_balances[sender] = self._host.eth_balances.get(sender, 0) - tx_fee
-            eth_redeemed = (_PROBE_SIZE_WEI * self._host.exchange_rate_wad) // 10**18
+            eth_redeemed = (burn_i * self._host.exchange_rate_wad) // 10**18
             gross = eth_redeemed - self._host.direct_eth_in_wei
             self._host.eth_balances[to_norm] = (
-                self._host.eth_balances.get(to_norm, 0) + gross - _BRIBE_WEI
+                self._host.eth_balances.get(to_norm, 0) + gross - bribe_i
             )
             self._host.eth_balances[self._host.coinbase_addr] = (
-                self._host.eth_balances.get(self._host.coinbase_addr, 0) + _BRIBE_WEI
+                self._host.eth_balances.get(self._host.coinbase_addr, 0) + bribe_i
             )
             logs = [
                 _make_ekubo_log(
@@ -1059,12 +1134,12 @@ class _MockEth:
                     sender_addr=to_norm,
                     pool_id_hex=EKUBO_ETH_RETH_POOL_ID,
                     delta0=self._host.direct_eth_in_wei,
-                    delta1=-_PROBE_SIZE_WEI,
+                    delta1=-burn_i,
                 ),
                 _make_tokens_burned_log(
                     reth_addr=ROCKET_TOKEN_RETH_ADDRESS,
                     burner_addr=to_norm,
-                    reth_amount_wei=_PROBE_SIZE_WEI,
+                    reth_amount_wei=burn_i,
                     eth_amount_wei=eth_redeemed,
                 ),
             ]
@@ -1204,6 +1279,10 @@ class _MockEth:
                 (new_cap,) = abi_decode(["uint256"], data_bytes[4:])
                 self._host.inv_setup_calls.append(f"setMaxBribeWei:{int(new_cap)}")
                 self._host.inv_max_bribe_wei = int(new_cap)
+            elif sel == keccak(b"setMinDustSentinelWei(uint256)")[:4]:
+                (new_sentinel,) = abi_decode(["uint256"], data_bytes[4:])
+                self._host.inv_setup_calls.append(f"setMinDustSentinelWei:{int(new_sentinel)}")
+                self._host.inv_min_dust_sentinel_wei = int(new_sentinel)
 
         self._host.receipts[tx_hash] = {
             "transactionHash": tx_hash,
@@ -2548,6 +2627,681 @@ def test_run_dynamic_pbs_drill_on_w3_offline_local_osaka_anvil_3path_e2e() -> No
             _INVENTORY_RETH_WEI - _PROBE_SIZE_WEI
         )
         _assert_no_floats(report)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 40: 100B Packed Atomic Ekubo + --inventory-sentinel-wei {0,1}
+# ---------------------------------------------------------------------------
+
+
+def test_cli_parser_and_main_atomic_call_style_and_inventory_sentinel_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI defaults keep Wave 38/39 compat; opt-in packed atomic & sentinel=0 forward cleanly."""
+    parser = build_arg_parser()
+    out_path = tmp_path / "drill.json"
+
+    default_args = parser.parse_args(["--out", str(out_path)])
+    assert default_args.atomic_call_style == "struct"
+    assert default_args.inventory_sentinel_wei == 1
+
+    opt_args = parser.parse_args(
+        [
+            "--out",
+            str(out_path),
+            "--execute-inventory-onchain",
+            "--inventory-call-style",
+            "packed",
+            "--atomic-call-style",
+            "packed",
+            "--inventory-sentinel-wei",
+            "0",
+        ]
+    )
+    assert opt_args.atomic_call_style == "packed"
+    assert opt_args.inventory_sentinel_wei == 0
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--out", str(out_path), "--atomic-call-style", "invalid"])
+
+    captured: dict[str, Any] = {}
+
+    def _fake_run(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {
+            "schema": DRILL_SCHEMA,
+            "all_scenarios_passed": True,
+            "all_invariants_passed": True,
+            "summary": {
+                "selected_executor_modes": ["atomic_wsteth_two_hop", "atomic_ekubo", "inventory"]
+            },
+            "self_bid_collisions_admitted": 0,
+            "report_sha256": "0" * 64,
+        }
+
+    monkeypatch.setattr("scripts.run_reth_dynamic_pbs_drill.run_reth_dynamic_pbs_drill", _fake_run)
+    rc = main(
+        [
+            "--out",
+            str(out_path),
+            "--execute-inventory-onchain",
+            "--atomic-call-style",
+            "packed",
+            "--inventory-sentinel-wei",
+            "0",
+        ]
+    )
+    assert rc == 0
+    assert captured["atomic_call_style"] == "packed"
+    assert captured["inventory_sentinel_wei"] == 0
+
+
+def test_validate_dynamic_drill_params_atomic_packed_and_inventory_sentinel() -> None:
+    """Fail-closed validation for atomic_call_style and inventory_sentinel_wei (0..1e9)."""
+    base_kwargs: dict[str, Any] = {
+        "anvil_backend": "local",
+        "hardfork": "osaka",
+        "fork_url": "https://eth.drpc.org",
+        "fork_block": 26_715_160,
+        "fund_reth_collateral_wei": 0,
+        "probe_size_reth_wei": _PROBE_SIZE_WEI,
+        "bribe_wei": _BRIBE_WEI,
+        "inventory_reth_wei": _PROBE_SIZE_WEI,
+        "inventory_refill_cost_bps": 5,
+        "low_base_fee_wei": 10_000_000,
+        "normal_base_fee_wei": 100_000_000,
+        "high_base_fee_wei": 2_000_000_000,
+        "auto_bracket_crossover": True,
+    }
+
+    # Invalid atomic_call_style rejected fail-closed.
+    for bad_style in ("exact", "packed1", "", 1, True):
+        with pytest.raises(ValueError, match="unsupported atomic_call_style"):
+            validate_dynamic_drill_params(**{**base_kwargs, "atomic_call_style": bad_style})  # type: ignore[arg-type]
+
+    # Packed atomic Ekubo requires 0 minipools and uint96 probe size.
+    mp = "0x000000000000000000000000000000000000bEEF"
+    with pytest.raises(ValueError, match="0 minipools only"):
+        validate_dynamic_drill_params(
+            **{**base_kwargs, "atomic_call_style": "packed", "minipools": (mp,)}
+        )
+    with pytest.raises(ValueError, match="probe_size_reth_wei < 2\\*\\*96"):
+        validate_dynamic_drill_params(
+            **{**base_kwargs, "atomic_call_style": "packed", "probe_size_reth_wei": 1 << 96}
+        )
+
+    ok_atomic = validate_dynamic_drill_params(**{**base_kwargs, "atomic_call_style": "packed"})
+    assert ok_atomic["atomic_call_style"] == "packed"
+    assert ok_atomic["inventory_sentinel_wei"] == 1
+
+    # inventory_sentinel_wei strict int bounds: 0..1_000_000_000.
+    for bad_sentinel in (-1, 1_000_000_001):
+        with pytest.raises(ValueError, match="inventory_sentinel_wei"):
+            validate_dynamic_drill_params(**{**base_kwargs, "inventory_sentinel_wei": bad_sentinel})
+    for bad_sentinel_type in (True, False, 1.0, "0"):
+        with pytest.raises(TypeError, match="inventory_sentinel_wei"):
+            validate_dynamic_drill_params(
+                **{**base_kwargs, "inventory_sentinel_wei": bad_sentinel_type}  # type: ignore[arg-type]
+            )
+
+    # sentinel=0 allows exact inventory_reth_wei == probe_size_reth_wei on-chain!
+    ok_s0 = validate_dynamic_drill_params(
+        **{
+            **base_kwargs,
+            "execute_inventory_onchain": True,
+            "inventory_sentinel_wei": 0,
+            "inventory_reth_wei": _PROBE_SIZE_WEI,
+        }
+    )
+    assert ok_s0["inventory_sentinel_wei"] == 0
+    assert ok_s0["inventory_reth_wei"] == _PROBE_SIZE_WEI
+
+    with pytest.raises(ValueError, match="warm dust sentinel"):
+        validate_dynamic_drill_params(
+            **{
+                **base_kwargs,
+                "execute_inventory_onchain": True,
+                "inventory_sentinel_wei": 0,
+                "inventory_reth_wei": _PROBE_SIZE_WEI - 1,
+            }
+        )
+
+    # Larger sentinel (e.g. 10 wei) requires inventory_reth_wei >= probe_size + 10.
+    with pytest.raises(ValueError, match="warm dust sentinel"):
+        validate_dynamic_drill_params(
+            **{
+                **base_kwargs,
+                "execute_inventory_onchain": True,
+                "inventory_sentinel_wei": 10,
+                "inventory_reth_wei": _PROBE_SIZE_WEI + 9,
+            }
+        )
+    ok_s10 = validate_dynamic_drill_params(
+        **{
+            **base_kwargs,
+            "execute_inventory_onchain": True,
+            "inventory_sentinel_wei": 10,
+            "inventory_reth_wei": _PROBE_SIZE_WEI + 10,
+        }
+    )
+    assert ok_s10["inventory_sentinel_wei"] == 10
+
+
+def test_pack_and_encode_atomic_ekubo_packed_calldata_exactness_and_bounds() -> None:
+    """100B exactness, bit-layout roundtrip, overflow/minipool bounds, and compiled ABI parity."""
+    mask96 = (1 << 96) - 1
+    mask64 = (1 << 64) - 1
+    max_skip = 0x7FFF_FFFF
+    pool_cfg_hex = "0x00000000000000000000000000000000000000000020c49ba5e353f7800003e8"
+    pool_cfg_bytes = bytes.fromhex(pool_cfg_hex[2:])
+    default_sqrt = int("0x00000000400065a8177fae27", 16)
+
+    cases = [
+        (_PROBE_SIZE_WEI, default_sqrt, _BRIBE_WEI, _PROBE_SIZE_WEI, _TIMESTAMP_S + 600, 1, 0),
+        (mask96, mask96, mask64, mask96, mask64, mask64, max_skip),
+        (1, 1, 0, 1, 0, 0, 7),
+    ]
+    contract = Web3().eth.contract(abi=_minimal_atomic_abi(include_packed=True))
+    compiled_artifact = (
+        _resolve_compiled_artifacts_dir()
+        / "OasisAtomicRethBurnExecutor.sol"
+        / "OasisAtomicRethBurnExecutor.json"
+    )
+    compiled_contract = (
+        Web3().eth.contract(abi=json.loads(compiled_artifact.read_text(encoding="utf-8"))["abi"])
+        if compiled_artifact.is_file()
+        else None
+    )
+
+    for abs_amt, sqrt_lim, bribe, min_reth, dl, min_net, skip in cases:
+        word0, word1 = pack_atomic_ekubo_words(
+            abs_swap_amount_wei=abs_amt,
+            sqrt_ratio_limit=sqrt_lim,
+            bribe_wei=bribe,
+            min_reth_out_wei=min_reth,
+            deadline=dl,
+            min_net_eth_after_bribe_wei=min_net,
+            skip_ahead=skip,
+        )
+        assert (word0 & mask96) == abs_amt
+        assert ((word0 >> 96) & mask96) == sqrt_lim
+        assert (word0 >> 192) == bribe
+        assert (word1 & mask96) == min_reth
+        assert ((word1 >> 96) & mask64) == dl
+        assert ((word1 >> 160) & mask64) == min_net
+        assert (word1 >> 224) == skip
+        assert (word1 >> 255) == 0
+
+        cd_bytes_in = encode_atomic_ekubo_packed_calldata(
+            pool_config=pool_cfg_bytes,
+            abs_swap_amount_wei=abs_amt,
+            sqrt_ratio_limit=sqrt_lim,
+            bribe_wei=bribe,
+            min_reth_out_wei=min_reth,
+            deadline=dl,
+            min_net_eth_after_bribe_wei=min_net,
+            skip_ahead=skip,
+        )
+        cd_hex_in = encode_atomic_ekubo_packed_calldata(
+            pool_config=pool_cfg_hex,
+            abs_swap_amount_wei=abs_amt,
+            sqrt_ratio_limit=sqrt_lim,
+            bribe_wei=bribe,
+            min_reth_out_wei=min_reth,
+            deadline=dl,
+            min_net_eth_after_bribe_wei=min_net,
+            skip_ahead=skip,
+        )
+        assert cd_bytes_in == cd_hex_in
+        raw = bytes.fromhex(cd_bytes_in.removeprefix("0x"))
+        assert len(raw) == 100
+        assert raw[:4] == _ATOMIC_EKUBO_PACKED_SELECTOR
+        dec_cfg, dec_w0, dec_w1 = abi_decode(["bytes32", "uint256", "uint256"], raw[4:])
+        assert (bytes(dec_cfg), int(dec_w0), int(dec_w1)) == (pool_cfg_bytes, word0, word1)
+
+        # Parity against minimal ABI AND compiled Solidity artifact ABI when present.
+        abi_cd = contract.functions.executeAtomicBurnEkuboPacked(
+            pool_cfg_bytes, word0, word1
+        )._encode_transaction_data()
+        abi_cd_hex = ("0x" + abi_cd.hex()) if isinstance(abi_cd, bytes) else str(abi_cd)
+        assert cd_bytes_in.lower() == abi_cd_hex.lower()
+
+        if compiled_contract is not None:
+            comp_cd = compiled_contract.functions.executeAtomicBurnEkuboPacked(
+                pool_cfg_bytes, word0, word1
+            )._encode_transaction_data()
+            comp_cd_hex = ("0x" + comp_cd.hex()) if isinstance(comp_cd, bytes) else str(comp_cd)
+            assert cd_bytes_in.lower() == comp_cd_hex.lower()
+
+    valid: dict[str, Any] = {
+        "pool_config": pool_cfg_bytes,
+        "abs_swap_amount_wei": _PROBE_SIZE_WEI,
+        "sqrt_ratio_limit": default_sqrt,
+        "bribe_wei": _BRIBE_WEI,
+        "min_reth_out_wei": _PROBE_SIZE_WEI,
+        "deadline": _TIMESTAMP_S + 600,
+        "min_net_eth_after_bribe_wei": 1,
+        "skip_ahead": 0,
+    }
+    for field, bad_val in (
+        ("abs_swap_amount_wei", 0),
+        ("abs_swap_amount_wei", -1),
+        ("abs_swap_amount_wei", 1 << 96),
+        ("sqrt_ratio_limit", 0),
+        ("sqrt_ratio_limit", 1 << 96),
+        ("bribe_wei", -1),
+        ("bribe_wei", 1 << 64),
+        ("min_reth_out_wei", 0),
+        ("min_reth_out_wei", 1 << 96),
+        ("deadline", -1),
+        ("deadline", 1 << 64),
+        ("min_net_eth_after_bribe_wei", -1),
+        ("min_net_eth_after_bribe_wei", 1 << 64),
+        ("skip_ahead", -1),
+        ("skip_ahead", 1 << 31),
+        ("pool_config", b"\x00" * 32),
+        ("pool_config", b"\x01" + b"\x00" * 31),
+        ("pool_config", b"\x00" * 31),
+    ):
+        with pytest.raises(ValueError):
+            encode_atomic_ekubo_packed_calldata(**{**valid, field: bad_val})
+
+    for field, bad_type in (
+        ("abs_swap_amount_wei", True),
+        ("bribe_wei", 1.5),
+        ("skip_ahead", "0"),
+        ("pool_config", 123),
+        ("minipools", "0x000000000000000000000000000000000000bEEF"),
+    ):
+        with pytest.raises(TypeError):
+            encode_atomic_ekubo_packed_calldata(**{**valid, field: bad_type})
+
+    with pytest.raises(ValueError, match="0 minipools only"):
+        encode_atomic_ekubo_packed_calldata(
+            **valid,
+            minipools=("0x000000000000000000000000000000000000bEEF",),
+        )
+
+
+def test_run_dynamic_pbs_drill_on_w3_atomic_packed_and_sentinel_zero_mocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mocked 100B packed atomic Ekubo + sentinel=0 execution, ABI guards, and default compat."""
+    w40_dir = tmp_path / "w40_artifacts"
+    _write_fake_artifacts(
+        w40_dir,
+        include_inventory=True,
+        include_packed_abi=True,
+        include_atomic_packed_abi=True,
+        include_set_sentinel=True,
+    )
+
+    # 1. Combined packed atomic Ekubo (100B) + packed inventory (68B) + sentinel=0 (drains to 0).
+    mock_w3 = _MockThreePathWeb3(
+        inv_access_list_supported=True,
+        ekubo_gas_used=188_900,
+        inv_gas_used=143_400,
+    )
+    rep = run_dynamic_pbs_drill_on_w3(
+        mock_w3,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w40_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_PROBE_SIZE_WEI,  # Exact probe_size allowed when sentinel=0!
+        use_access_list=True,
+        execute_inventory_onchain=True,
+        inventory_call_style="packed",
+        atomic_call_style="packed",
+        inventory_sentinel_wei=0,
+    )
+    assert rep["all_scenarios_passed"] is True
+    assert rep["all_invariants_passed"] is True
+    assert rep["fork_provenance"]["atomic_call_style"] == "packed"
+    assert rep["fork_provenance"]["inventory_call_style"] == "packed"
+    assert rep["fork_provenance"]["inventory_min_dust_sentinel_wei"] == 0
+    assert "setMinDustSentinelWei:0" in mock_w3.inv_setup_calls
+
+    ekubo_exec = rep["scenarios"]["regime_normal_base_fee"]["execution"]
+    assert ekubo_exec["path"] == "executeAtomicBurnEkuboPacked"
+    assert ekubo_exec["calldata_bytes"] == 100
+    assert ekubo_exec["status"] == 1
+    assert ekubo_exec["zero_wei_residuals"] is True
+    assert mock_w3.last_atomic_ekubo_selector == _ATOMIC_EKUBO_PACKED_SELECTOR
+    assert mock_w3.last_atomic_ekubo_calldata_bytes == 100
+
+    inv_exec = rep["scenarios"]["regime_high_base_fee_inventory"]["execution"]
+    assert inv_exec["path"] == "executeInventoryBurnPacked"
+    assert inv_exec["calldata_bytes"] == 68
+    assert inv_exec["min_dust_sentinel_wei"] == 0
+    assert inv_exec["remaining_reth_balance_wei"] == 0
+    assert inv_exec["dust_sentinel_preserved"] is True
+    assert inv_exec["zero_wei_residuals"] is True
+
+    serialized = canonical_json(rep).decode("utf-8").lower()
+    for raw_hex in mock_w3.sent_raw_txs:
+        assert raw_hex.lower() not in serialized
+        assert raw_hex.removeprefix("0x").lower() not in serialized
+    _assert_no_floats(rep)
+    body = {k: v for k, v in rep.items() if k != "report_sha256"}
+    assert rep["report_sha256"] == sha256_hex(canonical_json(body))
+
+    # 2. Default atomic_call_style="struct" & inventory_sentinel_wei=1 keep Wave 38/39 schema.
+    mock_w3_default = _MockThreePathWeb3()
+    rep_default = run_dynamic_pbs_drill_on_w3(
+        mock_w3_default,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w40_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_PROBE_SIZE_WEI + 1,
+        execute_inventory_onchain=True,
+    )
+    assert rep_default["all_invariants_passed"] is True
+    assert "atomic_call_style" not in rep_default["fork_provenance"]
+    assert rep_default["fork_provenance"]["inventory_min_dust_sentinel_wei"] == 1
+    assert not any(c.startswith("setMinDustSentinelWei:") for c in mock_w3_default.inv_setup_calls)
+    ekubo_default = rep_default["scenarios"]["regime_normal_base_fee"]["execution"]
+    assert ekubo_default["path"] == "executeAtomicBurnEkubo"
+    assert "calldata_bytes" not in ekubo_default
+
+    # 3. Clean fallback when atomic ABI lacks executeAtomicBurnEkuboPacked.
+    legacy_dir = tmp_path / "legacy_artifacts"
+    _write_fake_artifacts(
+        legacy_dir,
+        include_inventory=True,
+        include_atomic_packed_abi=False,
+        include_set_sentinel=False,
+    )
+    mock_w3_fb = _MockThreePathWeb3()
+    rep_fb = run_dynamic_pbs_drill_on_w3(
+        mock_w3_fb,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=legacy_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        atomic_call_style="packed",
+    )
+    assert rep_fb["all_invariants_passed"] is True
+    assert (
+        rep_fb["scenarios"]["regime_normal_base_fee"]["execution"]["path"]
+        == "executeAtomicBurnEkuboPacked"
+    )
+    assert rep_fb["scenarios"]["regime_normal_base_fee"]["execution"]["calldata_bytes"] == 100
+
+    # 4. Fail-closed if inventory_sentinel_wei=0 is requested on ABI missing setMinDustSentinelWei.
+    with pytest.raises(RuntimeError, match="missing setMinDustSentinelWei"):
+        run_dynamic_pbs_drill_on_w3(
+            _MockThreePathWeb3(),  # type: ignore[arg-type]
+            anvil_backend="local",
+            fork_url="https://eth.drpc.org",
+            hardfork="osaka",
+            artifacts_dir=legacy_dir,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_PROBE_SIZE_WEI,
+            execute_inventory_onchain=True,
+            inventory_sentinel_wei=0,
+        )
+
+    # 5. Fail-closed if atomic ABI exposes executeAtomicBurnEkuboPacked and encoded bytes diverge.
+    orig_encode = __import__(
+        "scripts.run_reth_dynamic_pbs_drill", fromlist=["_encode_calldata"]
+    )._encode_calldata
+
+    def _tampered_atomic_encode(fn: Any) -> str:
+        res = orig_encode(fn)
+        if getattr(fn, "_fn_name", "") == "executeAtomicBurnEkuboPacked":
+            return "0x" + ("aa" * 100)
+        return str(res)
+
+    monkeypatch.setattr(
+        "scripts.run_reth_dynamic_pbs_drill._encode_calldata", _tampered_atomic_encode
+    )
+    with pytest.raises(
+        RuntimeError,
+        match="encode_atomic_ekubo_packed_calldata diverged from Solidity ABI",
+    ):
+        run_dynamic_pbs_drill_on_w3(
+            _MockThreePathWeb3(),  # type: ignore[arg-type]
+            anvil_backend="local",
+            fork_url="https://eth.drpc.org",
+            hardfork="osaka",
+            artifacts_dir=w40_dir,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_INVENTORY_RETH_WEI,
+            atomic_call_style="packed",
+        )
+
+
+@pytest.mark.skipif(
+    not _has_local_anvil_and_3path_artifacts(),
+    reason="requires local `anvil` binary and compiled Inventory + Atomic executors + mocks",
+)
+def test_run_dynamic_pbs_drill_on_w3_offline_osaka_anvil_packed_atomic_sentinel_zero_e2e() -> None:
+    """Compiled Osaka Anvil E2E comparing struct vs 100B packed Ekubo and sentinel=1 vs 0."""
+    artifacts_dir = _resolve_compiled_artifacts_dir()
+    port = _find_free_port()
+    rpc_url = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [
+            "anvil",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--hardfork",
+            "osaka",
+            "--chain-id",
+            "1",
+            "--base-fee",
+            "100000000",
+            "--silent",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 5}))
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not w3.is_connected():
+            time.sleep(0.05)
+        assert w3.is_connected()
+
+        deployer = Account.create()
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setBalance"), [deployer.address, hex(500 * 10**18)]
+        )
+
+        reth_impl = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockAtomicRocketTokenRETH.json",
+            _EXCHANGE_RATE_WAD,
+        )
+        wsteth_impl = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockWstETH.json",
+        )
+        reth_cs = Web3.to_checksum_address(ROCKET_TOKEN_RETH_ADDRESS)
+        wsteth_cs = Web3.to_checksum_address(WSTETH_ADDRESS)
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setCode"),
+            [reth_cs, "0x" + bytes(w3.eth.get_code(reth_impl.address)).hex()],
+        )
+        w3.provider.make_request(
+            RPCEndpoint("anvil_setCode"),
+            [wsteth_cs, "0x" + bytes(w3.eth.get_code(wsteth_impl.address)).hex()],
+        )
+        mock_reth = w3.eth.contract(address=reth_cs, abi=reth_impl.abi)
+        mock_wsteth = w3.eth.contract(address=wsteth_cs, abi=wsteth_impl.abi)
+        _send_compiled_call(
+            w3, deployer, mock_reth.functions.setExchangeRateWad(_EXCHANGE_RATE_WAD)
+        )
+
+        mock_ekubo = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/MockEkuboCore.json",
+            reth_cs,
+            1_160_200_000_000_000_000,
+        )
+        _send_compiled_call(
+            w3,
+            deployer,
+            mock_ekubo.functions.setTwoHopToken(wsteth_cs, 1_220_000_000_000_000_000),
+        )
+        v4_manager = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "PoolManager.sol/PoolManager.json",
+            deployer.address,
+        )
+        v4_helper = _deploy_compiled_contract(
+            w3,
+            deployer,
+            artifacts_dir,
+            "OasisAtomicRethBurnExecutor.t.sol/TestV4LiquidityHelper.json",
+            v4_manager.address,
+            reth_cs,
+        )
+        twohop_pool_key = (
+            wsteth_cs,
+            reth_cs,
+            DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+            DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+            "0x0000000000000000000000000000000000000000",
+        )
+        _send_compiled_call(
+            w3,
+            deployer,
+            v4_manager.functions.initialize(
+                twohop_pool_key,
+                81_251_299_587_635_446_393_474_000_000,
+            ),
+        )
+        _send_compiled_call(
+            w3, deployer, mock_wsteth.functions.mint(v4_helper.address, 400 * 10**18)
+        )
+        _send_compiled_call(w3, deployer, mock_reth.functions.mint(v4_helper.address, 400 * 10**18))
+        _send_compiled_call(
+            w3, deployer, mock_wsteth.functions.mint(mock_ekubo.address, 200 * 10**18)
+        )
+        _send_compiled_call(
+            w3, deployer, mock_reth.functions.mint(mock_ekubo.address, 200 * 10**18)
+        )
+        _send_compiled_call(
+            w3,
+            deployer,
+            v4_helper.functions.addLiquidity(
+                twohop_pool_key,
+                (0, 1000, 5_000 * 10**18, b"\x00" * 32),
+            ),
+        )
+        aave_donor_cs = Web3.to_checksum_address(NON_DEX_RETH_DONOR_CANDIDATES[0])
+        _send_compiled_call(w3, deployer, mock_reth.functions.mint(aave_donor_cs, 10 * 10**18))
+        w3.provider.make_request(RPCEndpoint("anvil_setBalance"), [reth_cs, hex(1)])
+
+        base_snap = w3.provider.make_request(RPCEndpoint("evm_snapshot"), [])["result"]
+
+        # Run 1: struct atomic Ekubo (356B) + packed inventory with sentinel=1
+        rep_struct = run_dynamic_pbs_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            hardfork="osaka",
+            artifacts_dir=artifacts_dir,
+            reth_address=reth_cs,
+            ekubo_core_address=mock_ekubo.address,
+            univ4_pool_manager_address=v4_manager.address,
+            wsteth_address=wsteth_cs,
+            fund_reth_collateral_wei=200_000_000_000_000_000,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_INVENTORY_RETH_WEI,
+            inventory_refill_cost_bps=5,
+            low_base_fee_wei=10_000_000,
+            normal_base_fee_wei=100_000_000,
+            high_base_fee_wei=2_000_000_000,
+            auto_bracket_crossover=True,
+            execute_inventory_onchain=True,
+            inventory_call_style="packed",
+            atomic_call_style="struct",
+            inventory_sentinel_wei=1,
+        )
+        assert rep_struct["all_invariants_passed"] is True
+        struct_ekubo_gas = int(
+            rep_struct["scenarios"]["regime_normal_base_fee"]["execution"]["gas_used"]
+        )
+        s1_inv_gas = int(rep_struct["summary"]["executed_inventory_gas_used"])
+
+        # Revert to identical parent snapshot and run 100B packed atomic Ekubo + sentinel=0!
+        w3.provider.make_request(RPCEndpoint("evm_revert"), [base_snap])
+        rep_packed = run_dynamic_pbs_drill_on_w3(
+            w3,
+            anvil_backend="local",
+            fork_url=rpc_url,
+            hardfork="osaka",
+            artifacts_dir=artifacts_dir,
+            reth_address=reth_cs,
+            ekubo_core_address=mock_ekubo.address,
+            univ4_pool_manager_address=v4_manager.address,
+            wsteth_address=wsteth_cs,
+            fund_reth_collateral_wei=200_000_000_000_000_000,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_PROBE_SIZE_WEI,  # Exact drain to 0 wei under sentinel=0!
+            inventory_refill_cost_bps=5,
+            low_base_fee_wei=10_000_000,
+            normal_base_fee_wei=100_000_000,
+            high_base_fee_wei=2_000_000_000,
+            auto_bracket_crossover=True,
+            execute_inventory_onchain=True,
+            inventory_call_style="packed",
+            atomic_call_style="packed",
+            inventory_sentinel_wei=0,
+        )
+        assert rep_packed["all_scenarios_passed"] is True
+        assert rep_packed["all_invariants_passed"] is True
+        assert rep_packed["fork_provenance"]["atomic_call_style"] == "packed"
+        assert rep_packed["fork_provenance"]["inventory_min_dust_sentinel_wei"] == 0
+        ekubo_packed_exec = rep_packed["scenarios"]["regime_normal_base_fee"]["execution"]
+        assert ekubo_packed_exec["path"] == "executeAtomicBurnEkuboPacked"
+        assert ekubo_packed_exec["calldata_bytes"] == 100
+        assert ekubo_packed_exec["status"] == 1
+        assert ekubo_packed_exec["zero_wei_residuals"] is True
+        packed_ekubo_gas = int(ekubo_packed_exec["gas_used"])
+        assert packed_ekubo_gas < struct_ekubo_gas
+
+        inv_s0_exec = rep_packed["scenarios"]["regime_high_base_fee_inventory"]["execution"]
+        assert inv_s0_exec["path"] == "executeInventoryBurnPacked"
+        assert inv_s0_exec["calldata_bytes"] == 68
+        assert inv_s0_exec["min_dust_sentinel_wei"] == 0
+        assert inv_s0_exec["remaining_reth_balance_wei"] == 0
+        assert inv_s0_exec["dust_sentinel_preserved"] is True
+        assert inv_s0_exec["zero_wei_residuals"] is True
+        s0_inv_gas = int(rep_packed["summary"]["executed_inventory_gas_used"])
+        assert s0_inv_gas < s1_inv_gas
+        _assert_no_floats(rep_packed)
     finally:
         if proc.poll() is None:
             proc.terminate()

@@ -190,7 +190,10 @@ _MAX_INT128: Final[int] = (1 << 127) - 1
 _MAX_UINT96: Final[int] = (1 << 96) - 1
 _MAX_UINT64: Final[int] = (1 << 64) - 1
 _EKUBO_IS_TOKEN1_BIT: Final[int] = 1 << 31
+_EKUBO_MAX_SKIP_AHEAD: Final[int] = 0x7FFF_FFFF
 _SUPPORTED_INVENTORY_CALL_STYLES: Final[tuple[str, ...]] = ("exact", "packed")
+_SUPPORTED_ATOMIC_CALL_STYLES: Final[tuple[str, ...]] = ("struct", "packed")
+_MAX_INVENTORY_SENTINEL_WEI: Final[int] = 1_000_000_000
 
 _DIRECT_EKUBO_POOL_CONFIG_HEX: Final[str] = (
     "0x00000000000000000000000000000000000000000020c49ba5e353f7800003e8"
@@ -211,6 +214,10 @@ _INVENTORY_PACKED_SELECTOR: Final[bytes] = keccak(b"executeInventoryBurnPacked(u
 _INVENTORY_PACKED1_SELECTOR: Final[bytes] = keccak(
     b"executeInventoryBurnPacked1(uint256,uint256,address)"
 )[:4]
+_ATOMIC_EKUBO_PACKED_SELECTOR: Final[bytes] = keccak(
+    b"executeAtomicBurnEkuboPacked(bytes32,uint256,uint256)"
+)[:4]
+_ATOMIC_EKUBO_PACKED_CALLDATA_BYTES: Final[int] = 100
 _INVENTORY_MAX_MINIPOOLS: Final[int] = 8
 _INVENTORY_REQUIRED_SETUP_FNS: Final[frozenset[str]] = frozenset(
     {
@@ -448,6 +455,98 @@ def encode_inventory_burn_packed_calldata(
     return "0x" + (_INVENTORY_PACKED_SELECTOR + encoded).hex()
 
 
+def pack_atomic_ekubo_words(
+    *,
+    abs_swap_amount_wei: int,
+    sqrt_ratio_limit: int,
+    bribe_wei: int,
+    min_reth_out_wei: int,
+    deadline: int,
+    min_net_eth_after_bribe_wei: int,
+    skip_ahead: int = 0,
+) -> tuple[int, int]:
+    """Pack exact-out atomic Ekubo burn parameters into canonical ``(word0, word1)`` words.
+
+    Validates strict integer bit-width bounds fail-closed before shifting so zero truncation
+    can occur and reserved bit ``word1[255]`` is guaranteed zero:
+    - ``word0 = abs_swap_amount_wei | (sqrt_ratio_limit << 96) | (bribe_wei << 192)``
+    - ``word1 = min_reth_out_wei | (deadline << 96) | (min_net_eth_after_bribe_wei << 160)
+      | (skip_ahead << 224)``
+    """
+    abs_amt = _require_strict_int(
+        abs_swap_amount_wei, "abs_swap_amount_wei", low=1, high=_MAX_UINT96
+    )
+    sqrt_lim = _require_strict_int(sqrt_ratio_limit, "sqrt_ratio_limit", low=1, high=_MAX_UINT96)
+    bribe = _require_strict_int(bribe_wei, "bribe_wei", low=0, high=_MAX_UINT64)
+    min_reth = _require_strict_int(min_reth_out_wei, "min_reth_out_wei", low=1, high=_MAX_UINT96)
+    dl = _require_strict_int(deadline, "deadline", low=0, high=_MAX_UINT64)
+    min_net = _require_strict_int(
+        min_net_eth_after_bribe_wei,
+        "min_net_eth_after_bribe_wei",
+        low=0,
+        high=_MAX_UINT64,
+    )
+    skip = _require_strict_int(skip_ahead, "skip_ahead", low=0, high=_EKUBO_MAX_SKIP_AHEAD)
+    word0 = abs_amt | (sqrt_lim << 96) | (bribe << 192)
+    word1 = min_reth | (dl << 96) | (min_net << 160) | (skip << 224)
+    if (word1 >> 255) != 0:
+        raise ValueError("packed word1 reserved bit 255 must be zero")
+    return word0, word1
+
+
+def encode_atomic_ekubo_packed_calldata(
+    *,
+    pool_config: bytes | str,
+    abs_swap_amount_wei: int,
+    sqrt_ratio_limit: int,
+    bribe_wei: int,
+    min_reth_out_wei: int,
+    deadline: int,
+    min_net_eth_after_bribe_wei: int,
+    skip_ahead: int = 0,
+    minipools: Sequence[str] = (),
+) -> str:
+    """Pure-integer ABI encoder for `executeAtomicBurnEkuboPacked` (100B, 0 minipools)."""
+    if isinstance(minipools, (str, bytes)):
+        raise TypeError("minipools must be a sequence of addresses, not str/bytes")
+    if len(minipools) > 0:
+        raise ValueError(
+            f"packed atomic Ekubo burn supports 0 minipools only; got {len(minipools)}"
+        )
+    if isinstance(pool_config, str):
+        pool_cfg_bytes = parse_pool_config(pool_config)
+    elif isinstance(pool_config, (bytes, bytearray)):
+        pool_cfg_bytes = bytes(pool_config)
+        if len(pool_cfg_bytes) != 32:
+            raise ValueError(f"pool_config must be 32 bytes, got {len(pool_cfg_bytes)}")
+    else:
+        raise TypeError(
+            f"pool_config must be bytes or 32-byte hex str, got {type(pool_config).__name__}"
+        )
+    if pool_cfg_bytes == b"\x00" * 32:
+        raise ValueError("pool_config must be non-zero")
+    if pool_cfg_bytes[:20] != b"\x00" * 20:
+        raise ValueError("pool_config must have zero Ekubo extension address in upper 20 bytes")
+
+    word0, word1 = pack_atomic_ekubo_words(
+        abs_swap_amount_wei=abs_swap_amount_wei,
+        sqrt_ratio_limit=sqrt_ratio_limit,
+        bribe_wei=bribe_wei,
+        min_reth_out_wei=min_reth_out_wei,
+        deadline=deadline,
+        min_net_eth_after_bribe_wei=min_net_eth_after_bribe_wei,
+        skip_ahead=skip_ahead,
+    )
+    encoded = abi_encode(["bytes32", "uint256", "uint256"], [pool_cfg_bytes, word0, word1])
+    raw = _ATOMIC_EKUBO_PACKED_SELECTOR + encoded
+    if len(raw) != _ATOMIC_EKUBO_PACKED_CALLDATA_BYTES:
+        raise RuntimeError(
+            f"expected {_ATOMIC_EKUBO_PACKED_CALLDATA_BYTES}B packed atomic calldata, "
+            f"got {len(raw)}"
+        )
+    return "0x" + raw.hex()
+
+
 def _contract_abi_has_function(contract: Any, fn_name: str) -> bool:
     """Return True iff ``contract.abi`` declares a function named ``fn_name``."""
     abi = getattr(contract, "abi", None)
@@ -593,8 +692,15 @@ def deploy_and_configure_inventory_executor(
     artifacts_dir: Path,
     checksum_minipools: Sequence[str],
     target_bribe_cap_wei: int,
+    inventory_sentinel_wei: int = 1,
 ) -> tuple[Any, int]:
     """Load, deploy, and configure ``OasisInventoryBurnExecutor`` fail-closed."""
+    target_sentinel = _require_strict_int(
+        inventory_sentinel_wei,
+        "inventory_sentinel_wei",
+        low=0,
+        high=_MAX_INVENTORY_SENTINEL_WEI,
+    )
     inv_abi, inv_bin = load_executor_artifact(artifacts_dir)
     if len(inv_bin) <= 2:
         raise ValueError("OasisInventoryBurnExecutor deployment bytecode is empty")
@@ -629,11 +735,21 @@ def deploy_and_configure_inventory_executor(
     if target_bribe_cap_wei <= _MAX_UINT64 and target_bribe_cap_wei != default_max_bribe:
         _call_setup_fn(w3, owner, inv_contract.functions.setMaxBribeWei(target_bribe_cap_wei))
 
-    min_dust_sentinel_wei = int(inv_contract.functions.minDustSentinelWei().call())
-    if min_dust_sentinel_wei < 1:
+    current_sentinel = int(inv_contract.functions.minDustSentinelWei().call())
+    if current_sentinel != target_sentinel:
+        if not _contract_abi_has_function(inv_contract, "setMinDustSentinelWei"):
+            raise RuntimeError(
+                "OasisInventoryBurnExecutor artifact missing setMinDustSentinelWei required to "
+                f"update minDustSentinelWei from {current_sentinel} to {target_sentinel}"
+            )
+        _call_setup_fn(w3, owner, inv_contract.functions.setMinDustSentinelWei(target_sentinel))
+        min_dust_sentinel_wei = int(inv_contract.functions.minDustSentinelWei().call())
+    else:
+        min_dust_sentinel_wei = current_sentinel
+    if min_dust_sentinel_wei != target_sentinel:
         raise RuntimeError(
-            "OasisInventoryBurnExecutor minDustSentinelWei must be >= 1, "
-            f"got {min_dust_sentinel_wei}"
+            "OasisInventoryBurnExecutor minDustSentinelWei mismatch: "
+            f"expected {target_sentinel}, got {min_dust_sentinel_wei}"
         )
     return inv_contract, min_dust_sentinel_wei
 
@@ -683,7 +799,12 @@ def execute_and_verify_inventory_burn_on_w3(
     probe_size = _require_strict_int(probe_size_reth_wei, "probe_size_reth_wei", low=1)
     min_eth_out = _require_strict_int(min_eth_out_wei, "min_eth_out_wei", low=0)
     resolved_bribe = _require_strict_int(bribe_wei, "bribe_wei", low=0)
-    sentinel_wei = _require_strict_int(min_dust_sentinel_wei, "min_dust_sentinel_wei", low=1)
+    sentinel_wei = _require_strict_int(
+        min_dust_sentinel_wei,
+        "min_dust_sentinel_wei",
+        low=0,
+        high=_MAX_INVENTORY_SENTINEL_WEI,
+    )
     scen_base_fee = _require_strict_int(scen_base_fee_wei, "scen_base_fee_wei", low=1)
     validated_calldata_bytes = (
         None
@@ -851,6 +972,8 @@ def validate_dynamic_drill_params(
     verify_both_atomic_paths: bool = False,
     execute_inventory_onchain: bool = False,
     inventory_call_style: Literal["exact", "packed"] = "exact",
+    atomic_call_style: Literal["struct", "packed"] = "struct",
+    inventory_sentinel_wei: int = 1,
 ) -> dict[str, Any]:
     """Fail-closed validation of all dynamic drill CLI parameters before launching Anvil."""
     if anvil_backend not in ("local", "docker"):
@@ -869,6 +992,11 @@ def validate_dynamic_drill_params(
             f"unsupported inventory_call_style: {inventory_call_style!r}; "
             f"expected one of {_SUPPORTED_INVENTORY_CALL_STYLES}"
         )
+    if type(atomic_call_style) is not str or atomic_call_style not in _SUPPORTED_ATOMIC_CALL_STYLES:
+        raise ValueError(
+            f"unsupported atomic_call_style: {atomic_call_style!r}; "
+            f"expected one of {_SUPPORTED_ATOMIC_CALL_STYLES}"
+        )
     if type(auto_bracket_crossover) is not bool:
         raise TypeError("auto_bracket_crossover must be a strict bool")
     if type(rust_arbiter_verify) is not bool:
@@ -886,6 +1014,12 @@ def validate_dynamic_drill_params(
     )
     bribe = _require_strict_int(bribe_wei, "bribe_wei", low=0, high=DEFAULT_MAX_BRIBE_WEI)
     inv_reth = _require_strict_int(inventory_reth_wei, "inventory_reth_wei", low=0)
+    inv_sentinel = _require_strict_int(
+        inventory_sentinel_wei,
+        "inventory_sentinel_wei",
+        low=0,
+        high=_MAX_INVENTORY_SENTINEL_WEI,
+    )
     refill_bps = _require_strict_int(
         inventory_refill_cost_bps,
         "inventory_refill_cost_bps",
@@ -941,11 +1075,25 @@ def validate_dynamic_drill_params(
                 f"inventory_call_style='packed' requires bribe_wei < 2**64; got {bribe}"
             )
 
-    if execute_inventory_onchain:
-        if inv_reth <= probe_size:
+    if atomic_call_style == "packed":
+        if len(normalized_minipools) > 0:
             raise ValueError(
-                "execute_inventory_onchain requires inventory_reth_wei >= probe_size_reth_wei + 1 "
-                "to preserve the 1 wei warm dust sentinel; "
+                "atomic_call_style='packed' supports 0 minipools only; "
+                f"got {len(normalized_minipools)}"
+            )
+        if probe_size > _MAX_UINT96:
+            raise ValueError(
+                f"atomic_call_style='packed' requires probe_size_reth_wei < 2**96; got {probe_size}"
+            )
+        if bribe > _MAX_UINT64:
+            raise ValueError(f"atomic_call_style='packed' requires bribe_wei < 2**64; got {bribe}")
+
+    if execute_inventory_onchain:
+        if inv_reth < probe_size + inv_sentinel:
+            raise ValueError(
+                "execute_inventory_onchain requires inventory_reth_wei >= "
+                f"probe_size_reth_wei + {inv_sentinel} "
+                f"to preserve the {inv_sentinel} wei warm dust sentinel; "
                 f"got inventory_reth_wei={inv_reth}, probe_size_reth_wei={probe_size}"
             )
         if len(normalized_minipools) > _INVENTORY_MAX_MINIPOOLS:
@@ -967,6 +1115,7 @@ def validate_dynamic_drill_params(
         "probe_size_reth_wei": probe_size,
         "bribe_wei": bribe,
         "inventory_reth_wei": inv_reth,
+        "inventory_sentinel_wei": inv_sentinel,
         "inventory_refill_cost_bps": refill_bps,
         "low_base_fee_wei": low_fee,
         "normal_base_fee_wei": normal_fee,
@@ -983,6 +1132,7 @@ def validate_dynamic_drill_params(
         "verify_both_atomic_paths": verify_both_atomic_paths,
         "execute_inventory_onchain": execute_inventory_onchain,
         "inventory_call_style": inventory_call_style,
+        "atomic_call_style": atomic_call_style,
         "policy": policy,
     }
 
@@ -1314,6 +1464,8 @@ def run_dynamic_pbs_drill_on_w3(
     verify_both_atomic_paths: bool = False,
     execute_inventory_onchain: bool = False,
     inventory_call_style: Literal["exact", "packed"] = "exact",
+    atomic_call_style: Literal["struct", "packed"] = "struct",
+    inventory_sentinel_wei: int = 1,
     inventory_donor_candidates: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Execute the multi-regime dynamic arbiter -> PBS Osaka Anvil drill on an active ``Web3``."""
@@ -1343,6 +1495,8 @@ def run_dynamic_pbs_drill_on_w3(
         verify_both_atomic_paths=verify_both_atomic_paths,
         execute_inventory_onchain=execute_inventory_onchain,
         inventory_call_style=inventory_call_style,
+        atomic_call_style=atomic_call_style,
+        inventory_sentinel_wei=inventory_sentinel_wei,
     )
     fast_lag: int = validated["fast_inclusion_lag_blocks"]
     slow_lag: int = validated["slow_inclusion_lag_blocks"]
@@ -1521,7 +1675,7 @@ def run_dynamic_pbs_drill_on_w3(
     inv_exec_contract: Any | None = None
     inv_executor_cs: str | None = None
     inv_donor_cs: str | None = None
-    inv_min_dust_sentinel_wei: int = 1
+    inv_min_dust_sentinel_wei: int = validated["inventory_sentinel_wei"]
     if validated["execute_inventory_onchain"]:
         inv_exec_contract, inv_min_dust_sentinel_wei = deploy_and_configure_inventory_executor(
             w3,
@@ -1534,6 +1688,7 @@ def run_dynamic_pbs_drill_on_w3(
             artifacts_dir=resolved_artifacts,
             checksum_minipools=checksum_minipools,
             target_bribe_cap_wei=target_contract_bribe_cap,
+            inventory_sentinel_wei=validated["inventory_sentinel_wei"],
         )
         inv_exec_addr_cs = Web3.to_checksum_address(inv_exec_contract.address)
         inv_executor_cs = inv_exec_addr_cs
@@ -1989,25 +2144,64 @@ def run_dynamic_pbs_drill_on_w3(
                 return env
 
             if mode_str == "atomic_ekubo":
-                ekubo_fn = _build_atomic_contract_fn(
-                    exec_contract,
-                    executor_mode="atomic_ekubo",
-                    deadline=deadline,
-                    reth_cs=reth_cs,
-                    checksum_minipools=checksum_minipools,
-                    bribe_wei=resolved_bribe,
-                    min_reth_out_wei=probe_size,
-                    min_net_eth_wei=1,
-                    pool_config_bytes=direct_pool_config_bytes,
-                    sqrt_ratio_limit=sqrt_ratio_limit,
-                    eth_swap_in_wei=-probe_size,
-                    skip_ahead=_EKUBO_IS_TOKEN1_BIT,
-                    univ4_fee=DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
-                    univ4_tick_spacing=DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
-                    univ4_amount_specified=1,
-                    univ4_sqrt_price_limit_x96=univ4_sqrt_price_limit_x96,
-                )
-                calldata = _encode_calldata(ekubo_fn)
+                atomic_call_style: Literal["struct", "packed"] = validated["atomic_call_style"]
+                if atomic_call_style == "packed":
+                    atomic_path_name = "executeAtomicBurnEkuboPacked"
+                    word0, word1 = pack_atomic_ekubo_words(
+                        abs_swap_amount_wei=probe_size,
+                        sqrt_ratio_limit=sqrt_ratio_limit,
+                        bribe_wei=resolved_bribe,
+                        min_reth_out_wei=probe_size,
+                        deadline=deadline,
+                        min_net_eth_after_bribe_wei=1,
+                        skip_ahead=0,
+                    )
+                    calldata = encode_atomic_ekubo_packed_calldata(
+                        pool_config=direct_pool_config_bytes,
+                        abs_swap_amount_wei=probe_size,
+                        sqrt_ratio_limit=sqrt_ratio_limit,
+                        bribe_wei=resolved_bribe,
+                        min_reth_out_wei=probe_size,
+                        deadline=deadline,
+                        min_net_eth_after_bribe_wei=1,
+                        skip_ahead=0,
+                        minipools=resolved_minipools,
+                    )
+                    if _contract_abi_has_function(exec_contract, atomic_path_name):
+                        expected_abi_calldata = _encode_calldata(
+                            exec_contract.functions.executeAtomicBurnEkuboPacked(
+                                direct_pool_config_bytes,
+                                word0,
+                                word1,
+                            )
+                        )
+                        if expected_abi_calldata.lower() != calldata.lower():
+                            raise RuntimeError(
+                                "encode_atomic_ekubo_packed_calldata diverged from "
+                                f"Solidity ABI ({atomic_path_name})"
+                            )
+                else:
+                    atomic_path_name = "executeAtomicBurnEkubo"
+                    ekubo_fn = _build_atomic_contract_fn(
+                        exec_contract,
+                        executor_mode="atomic_ekubo",
+                        deadline=deadline,
+                        reth_cs=reth_cs,
+                        checksum_minipools=checksum_minipools,
+                        bribe_wei=resolved_bribe,
+                        min_reth_out_wei=probe_size,
+                        min_net_eth_wei=1,
+                        pool_config_bytes=direct_pool_config_bytes,
+                        sqrt_ratio_limit=sqrt_ratio_limit,
+                        eth_swap_in_wei=-probe_size,
+                        skip_ahead=_EKUBO_IS_TOKEN1_BIT,
+                        univ4_fee=DEFAULT_WSTETH_TWO_HOP_UNIV4_FEE,
+                        univ4_tick_spacing=DEFAULT_WSTETH_TWO_HOP_UNIV4_TICK_SPACING,
+                        univ4_amount_specified=1,
+                        univ4_sqrt_price_limit_x96=univ4_sqrt_price_limit_x96,
+                    )
+                    calldata = _encode_calldata(ekubo_fn)
+                calldata_byte_len = len(bytes.fromhex(calldata.removeprefix("0x")))
                 access_list = []
                 if use_access_list:
                     access_list = _build_optimal_access_list(
@@ -2053,7 +2247,8 @@ def run_dynamic_pbs_drill_on_w3(
                         "envelope": env,
                         "raw_bytes": raw_bytes,
                         "access_list": access_list,
-                        "path": "executeAtomicBurnEkubo",
+                        "path": atomic_path_name,
+                        "calldata_bytes": calldata_byte_len,
                         "intent_calldata_parity": None,
                     }
                 )
@@ -2487,6 +2682,13 @@ def run_dynamic_pbs_drill_on_w3(
             execution_dict = {
                 "executed_on_fork": True,
                 "path": built_state["path"],
+                **(
+                    {"calldata_bytes": int(built_state["calldata_bytes"])}
+                    if (
+                        active_mode == "atomic_ekubo" and validated["atomic_call_style"] == "packed"
+                    )
+                    else {}
+                ),
                 "tx_hash": _receipt_tx_hash_hex(receipt),
                 "block_number": int(receipt["blockNumber"]),
                 "status": status,
@@ -2896,6 +3098,11 @@ def run_dynamic_pbs_drill_on_w3(
                 if validated["inventory_call_style"] == "packed"
                 else {}
             ),
+            **(
+                {"atomic_call_style": "packed"}
+                if validated["atomic_call_style"] == "packed"
+                else {}
+            ),
         },
         **(
             {
@@ -3036,6 +3243,8 @@ def run_reth_dynamic_pbs_drill(
     verify_both_atomic_paths: bool = False,
     execute_inventory_onchain: bool = False,
     inventory_call_style: Literal["exact", "packed"] = "exact",
+    atomic_call_style: Literal["struct", "packed"] = "struct",
+    inventory_sentinel_wei: int = 1,
 ) -> dict[str, Any]:
     """Validate parameters, spin up loopback Osaka Anvil fork, run regimes, write JSON."""
     validated = validate_dynamic_drill_params(
@@ -3062,6 +3271,8 @@ def run_reth_dynamic_pbs_drill(
         verify_both_atomic_paths=verify_both_atomic_paths,
         execute_inventory_onchain=execute_inventory_onchain,
         inventory_call_style=inventory_call_style,
+        atomic_call_style=atomic_call_style,
+        inventory_sentinel_wei=inventory_sentinel_wei,
     )
     active_rust_bridge: RustArbiterBridge | None = (
         init_rust_arbiter_bridge() if validated["rust_arbiter_verify"] else None
@@ -3118,6 +3329,8 @@ def run_reth_dynamic_pbs_drill(
             verify_both_atomic_paths=validated["verify_both_atomic_paths"],
             execute_inventory_onchain=validated["execute_inventory_onchain"],
             inventory_call_style=validated["inventory_call_style"],
+            atomic_call_style=validated["atomic_call_style"],
+            inventory_sentinel_wei=validated["inventory_sentinel_wei"],
         )
     finally:
         commands.stop_anvil(proc, container_name)
@@ -3244,6 +3457,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "executeInventoryBurnPacked1 100B 1d)."
         ),
     )
+    parser.add_argument(
+        "--atomic-call-style",
+        choices=_SUPPORTED_ATOMIC_CALL_STYLES,
+        default="struct",
+        help=(
+            "Atomic Ekubo burn calldata encoding: 'struct' (Wave 38/39 default, "
+            "executeAtomicBurnEkubo 356B) or 'packed' (executeAtomicBurnEkuboPacked 100B 0d)."
+        ),
+    )
+    parser.add_argument(
+        "--inventory-sentinel-wei",
+        type=int,
+        default=1,
+        help=(
+            "Warm dust sentinel configured on OasisInventoryBurnExecutor before evm_snapshot "
+            "(0..1000000000 wei, default: 1; set 0 to benchmark sentinel=0 gas head-to-head)."
+        ),
+    )
     parser.add_argument("--out", type=Path, required=True)
     return parser
 
@@ -3280,6 +3511,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         verify_both_atomic_paths=args.verify_both_atomic_paths,
         execute_inventory_onchain=args.execute_inventory_onchain,
         inventory_call_style=args.inventory_call_style,
+        atomic_call_style=args.atomic_call_style,
+        inventory_sentinel_wei=args.inventory_sentinel_wei,
     )
     print(
         f"Dynamic PBS drill complete: schema={report['schema']} "

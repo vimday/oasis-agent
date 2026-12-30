@@ -19,6 +19,7 @@ Design invariants:
   and ``counts_toward_direct_5bps_gate = False``.
 """
 
+import copy
 import json
 import os
 import re
@@ -53,6 +54,7 @@ from oasis_agent.fastpath.pbs_bundle import (
 )
 from oasis_agent.fastpath.reth_burn_arbiter import (
     BPS_DENOM,
+    ROUTE_FAMILIES,
     AntiSelfBidAdmission,
     AntiSelfBidLedger,
     RethBurnArbitrationDecision,
@@ -67,6 +69,7 @@ type EnvelopeBuilder = Callable[[dict[str, Any], str], PbsBundleEnvelope]
 SELECTION_SCHEMA: Final[str] = "oasis.reth-arbiter-pbs-selection.v1"
 COMPETING_BLOCK_SCHEMA: Final[str] = "oasis.reth-arbiter-pbs-competing-block.v1"
 RUST_ARBITER_ENGINE_SCHEMA: Final[str] = "oasis.rust-reth-arbiter-eval.v1"
+RUST_JOINT_VERDICT_ENGINE_SCHEMA: Final[str] = "oasis.rust-reth-joint-block-verdict.v1"
 LIFECYCLE_REPORT_SCHEMA: Final[str] = "oasis.opportunity-lifecycle-report.v1"
 SUBMISSION_LOCKED_REASON: Final[str] = "submission_in_flight_locked"
 DEFAULT_FAST_INCLUSION_LAG_BLOCKS: Final[int] = 1
@@ -75,6 +78,8 @@ MAX_LIFECYCLE_MODEL_BYTES: Final[int] = 32 * 1024 * 1024
 
 _ETHEREUM_MAINNET_CHAIN_ID: Final[int] = 1
 _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+_HEX32_LOWER_RE: Final[re.Pattern[str]] = re.compile(r"^0x[0-9a-f]{64}$")
+_ROUTE_FAMILY_SET: Final[frozenset[str]] = frozenset(ROUTE_FAMILIES)
 _RUST_ARBITER_AUTHORITY_FLAGS: Final[tuple[str, ...]] = (
     "execution_eligible",
     "release_permitted",
@@ -91,6 +96,51 @@ _RUST_CONSENSUS_KEYS: Final[frozenset[str]] = frozenset(
         *_RUST_ARBITER_AUTHORITY_FLAGS,
     }
 )
+_RUST_JOINT_VERDICT_CONSENSUS_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "verified",
+        "engine_schema",
+        "python_decision_sha256",
+        "rust_decision_sha256",
+        "rust_verdict_us",
+        "winning_quote",
+        "crossovers",
+        *_RUST_ARBITER_AUTHORITY_FLAGS,
+    }
+)
+_JOINT_VERDICT_WINNER_REQUIRED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "route_family",
+        "route_id",
+        "venue",
+        "path_tier",
+        "gross_profit_wei",
+        "gas_cost_wei",
+        "expected_net_profit_wei",
+        "max_bid_capacity_wei",
+        "policy_max_bribe_wei",
+        "estimated_gas",
+        "is_eligible",
+    }
+)
+_JOINT_VERDICT_WINNER_ALLOWED_KEYS: Final[frozenset[str]] = _JOINT_VERDICT_WINNER_REQUIRED_KEYS | {
+    "lifecycle_calibrated"
+}
+_JOINT_VERDICT_WINNING_QUOTE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "direct_best_pool_id",
+        "direct_best_eth_in_wei",
+        "direct_pools_quoted",
+        "two_hop_probe_eth_in_wei",
+        "two_hop_probe_wsteth_wei",
+        "two_hop_rungs_quoted",
+        "eth_redeemed_wei",
+    }
+)
+_JOINT_VERDICT_CROSSOVER_KEYS: Final[frozenset[str]] = frozenset(
+    {"family_a", "family_b", "crossover_base_fee_wei"}
+)
+_RATIONAL_KEYS: Final[frozenset[str]] = frozenset({"numerator", "denominator"})
 
 
 class DualEngineArbitrationMismatchError(ValueError):
@@ -102,6 +152,13 @@ class RustArbiterBridge(Protocol):
     """Subset of :class:`FastpathBridge` used for dual-engine rETH arbitration verification."""
 
     def arbitrate_reth_burn(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class RustJointVerdictBridge(Protocol):
+    """Subset of :class:`FastpathBridge` used for sub-100us full-block slim-verdict verification."""
+
+    def evaluate_reth_joint_block_verdict(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
 
 
 def _authority_flags() -> dict[str, bool]:
@@ -621,6 +678,179 @@ def apply_lifecycle_model_to_candidates(
     return tuple(calibrated_candidates), metadata
 
 
+def _validate_joint_verdict_winning_quote(
+    raw_wq: object,
+    label: str,
+    *,
+    expected_eth_redeemed_wei: int | None = None,
+) -> dict[str, Any]:
+    """Fail-closed validation and deep copy of a slim-verdict `winning_quote` mapping."""
+    if not isinstance(raw_wq, Mapping):
+        raise DualEngineArbitrationMismatchError(
+            f"{label} must be a mapping, got {type(raw_wq).__name__}"
+        )
+    keys = frozenset(raw_wq.keys())
+    if keys != _JOINT_VERDICT_WINNING_QUOTE_KEYS:
+        missing = sorted(_JOINT_VERDICT_WINNING_QUOTE_KEYS - keys)
+        extra = sorted(keys - _JOINT_VERDICT_WINNING_QUOTE_KEYS)
+        raise DualEngineArbitrationMismatchError(
+            f"{label} key mismatch: missing={missing!r} extra={extra!r}"
+        )
+
+    direct_pools_quoted = raw_wq["direct_pools_quoted"]
+    if type(direct_pools_quoted) is not int or direct_pools_quoted < 0:
+        raise DualEngineArbitrationMismatchError(
+            f"{label}.direct_pools_quoted must be a strict int >= 0, got {direct_pools_quoted!r}"
+        )
+    two_hop_rungs_quoted = raw_wq["two_hop_rungs_quoted"]
+    if type(two_hop_rungs_quoted) is not int or two_hop_rungs_quoted < 0:
+        raise DualEngineArbitrationMismatchError(
+            f"{label}.two_hop_rungs_quoted must be a strict int >= 0, got {two_hop_rungs_quoted!r}"
+        )
+
+    direct_best_pool_id = raw_wq["direct_best_pool_id"]
+    direct_best_eth_in_wei = raw_wq["direct_best_eth_in_wei"]
+    if direct_pools_quoted == 0:
+        if direct_best_pool_id is not None or direct_best_eth_in_wei is not None:
+            raise DualEngineArbitrationMismatchError(
+                f"{label} direct_best_* must be None when direct_pools_quoted == 0"
+            )
+    else:
+        if (
+            type(direct_best_pool_id) is not str
+            or _HEX32_LOWER_RE.fullmatch(direct_best_pool_id) is None
+        ):
+            raise DualEngineArbitrationMismatchError(
+                f"{label}.direct_best_pool_id must be a lowercase 32-byte hex string, "
+                f"got {direct_best_pool_id!r}"
+            )
+        if type(direct_best_eth_in_wei) is not int or direct_best_eth_in_wei <= 0:
+            raise DualEngineArbitrationMismatchError(
+                f"{label}.direct_best_eth_in_wei must be a strict int > 0, "
+                f"got {direct_best_eth_in_wei!r}"
+            )
+
+    two_hop_probe_eth_in_wei = raw_wq["two_hop_probe_eth_in_wei"]
+    two_hop_probe_wsteth_wei = raw_wq["two_hop_probe_wsteth_wei"]
+    if two_hop_probe_eth_in_wei is None and two_hop_probe_wsteth_wei is None:
+        pass
+    elif two_hop_probe_eth_in_wei is not None and two_hop_probe_wsteth_wei is not None:
+        if two_hop_rungs_quoted <= 0:
+            raise DualEngineArbitrationMismatchError(
+                f"{label}.two_hop_rungs_quoted must be >= 1 when two_hop probe is populated"
+            )
+        if type(two_hop_probe_eth_in_wei) is not int or two_hop_probe_eth_in_wei <= 0:
+            raise DualEngineArbitrationMismatchError(
+                f"{label}.two_hop_probe_eth_in_wei must be a strict int > 0, "
+                f"got {two_hop_probe_eth_in_wei!r}"
+            )
+        if type(two_hop_probe_wsteth_wei) is not int or two_hop_probe_wsteth_wei <= 0:
+            raise DualEngineArbitrationMismatchError(
+                f"{label}.two_hop_probe_wsteth_wei must be a strict int > 0, "
+                f"got {two_hop_probe_wsteth_wei!r}"
+            )
+    else:
+        raise DualEngineArbitrationMismatchError(
+            f"{label} two_hop_probe_eth_in_wei and two_hop_probe_wsteth_wei must both be set "
+            "or both be None"
+        )
+
+    eth_redeemed_wei = raw_wq["eth_redeemed_wei"]
+    if type(eth_redeemed_wei) is not int or eth_redeemed_wei < 0:
+        raise DualEngineArbitrationMismatchError(
+            f"{label}.eth_redeemed_wei must be a strict int >= 0, got {eth_redeemed_wei!r}"
+        )
+    if expected_eth_redeemed_wei is not None and eth_redeemed_wei != expected_eth_redeemed_wei:
+        raise DualEngineArbitrationMismatchError(
+            f"{label}.eth_redeemed_wei mismatch: "
+            f"python={expected_eth_redeemed_wei} rust={eth_redeemed_wei}"
+        )
+
+    return {
+        "direct_best_pool_id": direct_best_pool_id,
+        "direct_best_eth_in_wei": direct_best_eth_in_wei,
+        "direct_pools_quoted": direct_pools_quoted,
+        "two_hop_probe_eth_in_wei": two_hop_probe_eth_in_wei,
+        "two_hop_probe_wsteth_wei": two_hop_probe_wsteth_wei,
+        "two_hop_rungs_quoted": two_hop_rungs_quoted,
+        "eth_redeemed_wei": eth_redeemed_wei,
+    }
+
+
+def _validate_joint_verdict_crossovers(raw_crossovers: object, label: str) -> list[dict[str, Any]]:
+    """Fail-closed validation and deep copy of a slim-verdict `crossovers` list."""
+    if type(raw_crossovers) is not list:
+        raise DualEngineArbitrationMismatchError(
+            f"{label} must be a list, got {type(raw_crossovers).__name__}"
+        )
+    validated: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for idx, entry in enumerate(raw_crossovers):
+        item_label = f"{label}[{idx}]"
+        if not isinstance(entry, Mapping):
+            raise DualEngineArbitrationMismatchError(
+                f"{item_label} must be a mapping, got {type(entry).__name__}"
+            )
+        keys = frozenset(entry.keys())
+        if keys != _JOINT_VERDICT_CROSSOVER_KEYS:
+            missing = sorted(_JOINT_VERDICT_CROSSOVER_KEYS - keys)
+            extra = sorted(keys - _JOINT_VERDICT_CROSSOVER_KEYS)
+            raise DualEngineArbitrationMismatchError(
+                f"{item_label} key mismatch: missing={missing!r} extra={extra!r}"
+            )
+        family_a = entry["family_a"]
+        family_b = entry["family_b"]
+        if (
+            type(family_a) is not str
+            or family_a not in _ROUTE_FAMILY_SET
+            or type(family_b) is not str
+            or family_b not in _ROUTE_FAMILY_SET
+            or family_a == family_b
+        ):
+            raise DualEngineArbitrationMismatchError(
+                f"{item_label} has invalid family pair: ({family_a!r}, {family_b!r})"
+            )
+        pair = (family_a, family_b)
+        if pair in seen_pairs:
+            raise DualEngineArbitrationMismatchError(
+                f"{item_label} contains duplicate family pair: {pair!r}"
+            )
+        seen_pairs.add(pair)
+
+        raw_cb = entry["crossover_base_fee_wei"]
+        cb_out: dict[str, int] | None
+        if raw_cb is None:
+            cb_out = None
+        else:
+            if not isinstance(raw_cb, Mapping):
+                raise DualEngineArbitrationMismatchError(
+                    f"{item_label}.crossover_base_fee_wei must be None or a mapping, "
+                    f"got {type(raw_cb).__name__}"
+                )
+            cb_keys = frozenset(raw_cb.keys())
+            if cb_keys != _RATIONAL_KEYS:
+                raise DualEngineArbitrationMismatchError(
+                    f"{item_label}.crossover_base_fee_wei keys must be {sorted(_RATIONAL_KEYS)}, "
+                    f"got {sorted(cb_keys)}"
+                )
+            num = raw_cb["numerator"]
+            den = raw_cb["denominator"]
+            if type(num) is not int or type(den) is not int or den <= 0:
+                raise DualEngineArbitrationMismatchError(
+                    f"{item_label}.crossover_base_fee_wei must have strict int numerator and "
+                    f"strict int denominator > 0, got numerator={num!r}, denominator={den!r}"
+                )
+            cb_out = {"numerator": num, "denominator": den}
+        validated.append(
+            {
+                "family_a": family_a,
+                "family_b": family_b,
+                "crossover_base_fee_wei": cb_out,
+            }
+        )
+    return validated
+
+
 def _validate_rust_consensus_check(
     rust_consensus_check: Mapping[str, Any],
     expected_decision_sha256: str,
@@ -637,10 +867,22 @@ def _validate_rust_consensus_check(
             f"rust_consensus_check violated pure-integer invariant: {exc}"
         ) from exc
 
+    engine_schema = rust_consensus_check.get("engine_schema")
+    if engine_schema == RUST_ARBITER_ENGINE_SCHEMA:
+        expected_keys = _RUST_CONSENSUS_KEYS
+    elif engine_schema == RUST_JOINT_VERDICT_ENGINE_SCHEMA:
+        expected_keys = _RUST_JOINT_VERDICT_CONSENSUS_KEYS
+    else:
+        raise DualEngineArbitrationMismatchError(
+            "rust_consensus_check.engine_schema must be "
+            f"{RUST_ARBITER_ENGINE_SCHEMA!r} or {RUST_JOINT_VERDICT_ENGINE_SCHEMA!r}, "
+            f"got {engine_schema!r}"
+        )
+
     keys = frozenset(rust_consensus_check.keys())
-    if keys != _RUST_CONSENSUS_KEYS:
-        missing = sorted(_RUST_CONSENSUS_KEYS - keys)
-        extra = sorted(keys - _RUST_CONSENSUS_KEYS)
+    if keys != expected_keys:
+        missing = sorted(expected_keys - keys)
+        extra = sorted(keys - expected_keys)
         raise DualEngineArbitrationMismatchError(
             f"rust_consensus_check key mismatch: missing={missing!r} extra={extra!r}"
         )
@@ -649,12 +891,6 @@ def _validate_rust_consensus_check(
         raise DualEngineArbitrationMismatchError(
             "rust_consensus_check.verified must be True, "
             f"got {rust_consensus_check.get('verified')!r}"
-        )
-    engine_schema = rust_consensus_check.get("engine_schema")
-    if engine_schema != RUST_ARBITER_ENGINE_SCHEMA:
-        raise DualEngineArbitrationMismatchError(
-            f"rust_consensus_check.engine_schema must be {RUST_ARBITER_ENGINE_SCHEMA!r}, "
-            f"got {engine_schema!r}"
         )
 
     py_sha = rust_consensus_check.get("python_decision_sha256")
@@ -679,21 +915,53 @@ def _validate_rust_consensus_check(
             f"expected={expected_decision_sha256} got={rust_sha}"
         )
 
-    rust_us = rust_consensus_check.get("rust_arbiter_us")
-    if type(rust_us) is not int or rust_us < 0:
-        raise DualEngineArbitrationMismatchError(
-            "rust_consensus_check.rust_arbiter_us must be a strict non-negative int, "
-            f"got {rust_us!r} ({type(rust_us).__name__})"
-        )
-
     _verify_rust_authority_flags(rust_consensus_check, "rust_consensus_check")
+    try:
+        _require_nested_non_authority(rust_consensus_check, "rust_consensus_check")
+    except ValueError as exc:
+        raise DualEngineArbitrationMismatchError(str(exc)) from exc
 
+    if engine_schema == RUST_ARBITER_ENGINE_SCHEMA:
+        rust_us = rust_consensus_check.get("rust_arbiter_us")
+        if type(rust_us) is not int or rust_us < 0:
+            raise DualEngineArbitrationMismatchError(
+                "rust_consensus_check.rust_arbiter_us must be a strict non-negative int, "
+                f"got {rust_us!r} ({type(rust_us).__name__})"
+            )
+        return {
+            "verified": True,
+            "engine_schema": RUST_ARBITER_ENGINE_SCHEMA,
+            "python_decision_sha256": py_sha,
+            "rust_decision_sha256": rust_sha,
+            "rust_arbiter_us": rust_us,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+            "counts_toward_direct_5bps_gate": False,
+        }
+
+    rust_verdict_us = rust_consensus_check.get("rust_verdict_us")
+    if type(rust_verdict_us) is not int or rust_verdict_us < 0:
+        raise DualEngineArbitrationMismatchError(
+            "rust_consensus_check.rust_verdict_us must be a strict non-negative int, "
+            f"got {rust_verdict_us!r} ({type(rust_verdict_us).__name__})"
+        )
+    winning_quote = _validate_joint_verdict_winning_quote(
+        rust_consensus_check.get("winning_quote"),
+        "rust_consensus_check.winning_quote",
+    )
+    crossovers = _validate_joint_verdict_crossovers(
+        rust_consensus_check.get("crossovers"),
+        "rust_consensus_check.crossovers",
+    )
     return {
         "verified": True,
-        "engine_schema": RUST_ARBITER_ENGINE_SCHEMA,
+        "engine_schema": RUST_JOINT_VERDICT_ENGINE_SCHEMA,
         "python_decision_sha256": py_sha,
         "rust_decision_sha256": rust_sha,
-        "rust_arbiter_us": rust_us,
+        "rust_verdict_us": rust_verdict_us,
+        "winning_quote": winning_quote,
+        "crossovers": crossovers,
         "execution_eligible": False,
         "release_permitted": False,
         "promotion_evaluated": False,
@@ -906,6 +1174,183 @@ def verify_decision_with_rust_arbiter(
     }
 
 
+def verify_decision_with_rust_joint_verdict(
+    decision: RethBurnArbitrationDecision,
+    *,
+    joint_block_request: Mapping[str, Any],
+    rust_bridge: RustJointVerdictBridge,
+) -> dict[str, Any]:
+    """Verify a sealed Python arbiter decision against compiled Rust full-block slim verdict.
+
+    Fail-closed sub-100us dual-engine consensus gate:
+    1. Validates the Python ``decision`` seal and pure-integer request inputs BEFORE calling FFI.
+    2. Invokes ``rust_bridge.evaluate_reth_joint_block_verdict(joint_block_request)`` and records
+       ``rust_verdict_us`` in strict integer microseconds via ``max(0, (t1 - t0) // 1000)``.
+    3. Strictly validates ``oasis.rust-reth-joint-block-verdict.v1`` schema, all 4 locked
+       non-authority flags (top-level and nested), zero floats, header binding
+       (``chain_id``, ``block_number``, ``base_fee_wei``, ``probe_size_reth_wei``), bit-for-bit
+       ``decision_sha256`` equality, exact ``has_winner`` and all 11 ``winner`` fields, and
+       validated ``winning_quote`` / ``crossovers`` provenance.
+    4. Raises :class:`DualEngineArbitrationMismatchError` on ANY mismatch before any PBS
+       envelope is built or :class:`AntiSelfBidLedger` is mutated.
+    """
+    if not isinstance(decision, RethBurnArbitrationDecision):
+        raise TypeError(
+            f"decision must be a RethBurnArbitrationDecision, got {type(decision).__name__}"
+        )
+    if not isinstance(joint_block_request, Mapping):
+        raise TypeError(
+            f"joint_block_request must be a mapping, got {type(joint_block_request).__name__}"
+        )
+    _assert_no_floats(joint_block_request, "joint_block_request")
+    if not callable(getattr(rust_bridge, "evaluate_reth_joint_block_verdict", None)):
+        raise TypeError(
+            "rust_bridge must expose callable evaluate_reth_joint_block_verdict(request), "
+            f"got {type(rust_bridge).__name__}"
+        )
+
+    decision_dict = decision.to_dict()
+    _assert_no_floats(decision_dict, "decision")
+    if not verify_decision_seal(decision_dict):
+        raise ValueError("decision seal verification failed: tampered or invalid decision_sha256")
+
+    t0_ns = time.perf_counter_ns()
+    rust_verdict = rust_bridge.evaluate_reth_joint_block_verdict(joint_block_request)
+    t1_ns = time.perf_counter_ns()
+    rust_verdict_us = max(0, (t1_ns - t0_ns) // 1000)
+
+    if not isinstance(rust_verdict, Mapping):
+        raise DualEngineArbitrationMismatchError(
+            f"Rust joint verdict returned non-mapping response: {type(rust_verdict).__name__}"
+        )
+    try:
+        _assert_no_floats(rust_verdict, "rust_verdict")
+    except TypeError as exc:
+        raise DualEngineArbitrationMismatchError(
+            f"Rust joint verdict violated pure-integer invariant: {exc}"
+        ) from exc
+
+    if rust_verdict.get("schema") != RUST_JOINT_VERDICT_ENGINE_SCHEMA:
+        raise DualEngineArbitrationMismatchError(
+            f"Rust joint verdict schema mismatch: expected {RUST_JOINT_VERDICT_ENGINE_SCHEMA!r}, "
+            f"got {rust_verdict.get('schema')!r}"
+        )
+    _verify_rust_authority_flags(rust_verdict, "rust_verdict")
+    try:
+        _require_nested_non_authority(rust_verdict, "rust_verdict")
+    except ValueError as exc:
+        raise DualEngineArbitrationMismatchError(str(exc)) from exc
+
+    for header_field, expected_val in (
+        ("chain_id", _ETHEREUM_MAINNET_CHAIN_ID),
+        ("block_number", decision.block_number),
+        ("base_fee_wei", decision.base_fee_wei),
+        ("probe_size_reth_wei", decision.reth_burn_wei),
+    ):
+        actual_val = rust_verdict.get(header_field)
+        if type(actual_val) is not int or actual_val != expected_val:
+            raise DualEngineArbitrationMismatchError(
+                f"dual-engine joint-verdict {header_field} mismatch: "
+                f"python={expected_val!r} rust={actual_val!r}"
+            )
+
+    rust_decision_sha256 = rust_verdict.get("decision_sha256")
+    if type(rust_decision_sha256) is not str or _SHA256_RE.fullmatch(rust_decision_sha256) is None:
+        raise DualEngineArbitrationMismatchError(
+            f"Rust joint verdict returned invalid decision_sha256: {rust_decision_sha256!r}"
+        )
+    if rust_decision_sha256 != decision.decision_sha256:
+        raise DualEngineArbitrationMismatchError(
+            "dual-engine joint-verdict decision_sha256 mismatch: "
+            f"python={decision.decision_sha256} rust={rust_decision_sha256}"
+        )
+
+    rust_has_winner = rust_verdict.get("has_winner")
+    if type(rust_has_winner) is not bool or rust_has_winner is not decision.has_eligible_route:
+        raise DualEngineArbitrationMismatchError(
+            "dual-engine joint-verdict has_winner mismatch: "
+            f"python={decision.has_eligible_route!r} rust={rust_has_winner!r}"
+        )
+
+    rust_winner = rust_verdict.get("winner")
+    if decision.selected is None:
+        if rust_winner is not None:
+            raise DualEngineArbitrationMismatchError(
+                f"dual-engine joint-verdict winner mismatch: python=None rust={rust_winner!r}"
+            )
+    else:
+        if not isinstance(rust_winner, Mapping):
+            raise DualEngineArbitrationMismatchError(
+                "dual-engine joint-verdict winner must be a mapping when has_winner is True, "
+                f"got {type(rust_winner).__name__}"
+            )
+        winner_keys = frozenset(rust_winner.keys())
+        missing_winner = sorted(_JOINT_VERDICT_WINNER_REQUIRED_KEYS - winner_keys)
+        extra_winner = sorted(winner_keys - _JOINT_VERDICT_WINNER_ALLOWED_KEYS)
+        if missing_winner or extra_winner:
+            raise DualEngineArbitrationMismatchError(
+                "dual-engine joint-verdict winner key mismatch: "
+                f"missing={missing_winner!r} extra={extra_winner!r}"
+            )
+        if (
+            "lifecycle_calibrated" in rust_winner
+            and type(rust_winner["lifecycle_calibrated"]) is not bool
+        ):
+            raise DualEngineArbitrationMismatchError(
+                "dual-engine joint-verdict winner.lifecycle_calibrated must be a strict bool, "
+                f"got {rust_winner['lifecycle_calibrated']!r}"
+            )
+        py_sel = decision.selected
+        expected_winner_fields: tuple[tuple[str, type[Any], Any], ...] = (
+            ("route_family", str, py_sel.candidate.route_family),
+            ("route_id", str, py_sel.candidate.route_id),
+            ("venue", str, py_sel.candidate.venue),
+            ("path_tier", str, py_sel.candidate.path_tier),
+            ("gross_profit_wei", int, py_sel.gross_spread_wei),
+            ("gas_cost_wei", int, py_sel.gas_cost_wei),
+            ("expected_net_profit_wei", int, py_sel.ev_floor_wei),
+            ("max_bid_capacity_wei", int, py_sel.max_bid_capacity_wei),
+            ("policy_max_bribe_wei", int, py_sel.policy_max_bribe_wei),
+            ("estimated_gas", int, py_sel.candidate.gas_used),
+            ("is_eligible", bool, py_sel.eligible),
+        )
+        for field_name, expected_type, py_value in expected_winner_fields:
+            rust_value = rust_winner.get(field_name)
+            if type(rust_value) is not expected_type or rust_value != py_value:
+                raise DualEngineArbitrationMismatchError(
+                    f"dual-engine joint-verdict winner.{field_name} mismatch: "
+                    f"python={py_value!r} rust={rust_value!r}"
+                )
+        if rust_winner["is_eligible"] is not True:
+            raise DualEngineArbitrationMismatchError(
+                "dual-engine joint-verdict winner.is_eligible must be True when has_winner is True"
+            )
+
+    winning_quote = _validate_joint_verdict_winning_quote(
+        rust_verdict.get("winning_quote"),
+        "rust_verdict.winning_quote",
+        expected_eth_redeemed_wei=decision.eth_redeemed_wei,
+    )
+    crossovers = _validate_joint_verdict_crossovers(
+        rust_verdict.get("crossovers"),
+        "rust_verdict.crossovers",
+    )
+
+    return {
+        "verified": True,
+        "engine_schema": RUST_JOINT_VERDICT_ENGINE_SCHEMA,
+        "python_decision_sha256": decision.decision_sha256,
+        "rust_decision_sha256": rust_decision_sha256,
+        "rust_verdict_us": rust_verdict_us,
+        "winning_quote": winning_quote,
+        "crossovers": crossovers,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def map_route_to_pbs_executor_mode(route_family: str, venue: str) -> PbsExecutorMode:
     """Map a canonical arbiter ``(route_family, venue)`` pair to a PBS ``PbsExecutorMode``.
 
@@ -1049,7 +1494,7 @@ class ArbiterPbsSelection:
             **_authority_flags(),
         }
         if self.rust_consensus is not None:
-            body["rust_consensus"] = dict(self.rust_consensus)
+            body["rust_consensus"] = copy.deepcopy(self.rust_consensus)
         return body
 
     def to_dict(self) -> dict[str, Any]:
@@ -1123,7 +1568,7 @@ def _seal_selection(
     mev_sim_bundle: dict[str, Any] | None,
     rust_consensus: dict[str, Any] | None = None,
 ) -> ArbiterPbsSelection:
-    consensus_copy = None if rust_consensus is None else dict(rust_consensus)
+    consensus_copy = None if rust_consensus is None else copy.deepcopy(rust_consensus)
     unsigned_body: dict[str, Any] = {
         "schema": SELECTION_SCHEMA,
         "admitted": admitted,
@@ -1159,7 +1604,7 @@ def _seal_selection(
         **_authority_flags(),
     }
     if consensus_copy is not None:
-        unsigned_body["rust_consensus"] = dict(consensus_copy)
+        unsigned_body["rust_consensus"] = copy.deepcopy(consensus_copy)
     _assert_no_floats(unsigned_body)
     canonical_bytes = canonical_json(unsigned_body)
     if envelope is not None:
@@ -1216,14 +1661,17 @@ def select_and_lock_pbs_route(
     executor_wsteth_before_wei: int | None = None,
     request_id_base: int = 1,
     rust_consensus_check: Mapping[str, Any] | None = None,
+    rust_joint_verdict_bridge: RustJointVerdictBridge | None = None,
+    rust_joint_block_request: Mapping[str, Any] | None = None,
 ) -> ArbiterPbsSelection:
     """Validate an arbiter decision, build & check its shadow PBS envelope, and lock the ledger.
 
     Fail-closed invariants:
     1. Rejects tampered ``decision_sha256``, invalid ``PbsBundlePolicy``, non-integer inputs,
-       tampered ``rust_consensus_check``, or unknown route family / venue immediately with
-       ``TypeError`` / ``ValueError`` / ``DualEngineArbitrationMismatchError`` before touching
-       ``envelope_builder`` or ``ledger``.
+       tampered ``rust_consensus_check``, mismatched or malformed slim-verdict consensus via
+       ``(rust_joint_verdict_bridge, rust_joint_block_request)``, or unknown route family / venue
+       immediately with ``TypeError`` / ``ValueError`` / ``DualEngineArbitrationMismatchError``
+       before touching ``envelope_builder`` or ``ledger``.
     2. If the decision has no eligible winner, returns a sealed rejected selection without calling
        ``envelope_builder`` or mutating ``ledger``.
     3. Validates the constructed shadow ``PbsBundleEnvelope`` against ``policy``, expected
@@ -1232,7 +1680,7 @@ def select_and_lock_pbs_route(
     4. Builds redacted ``eth_callBundle`` & ``mev_simBundle`` summaries (never exposing raw signed
        tx hex), atomically locks ``(block_number, collateral_epoch_id)`` in ``ledger``, and seals
        the output with ``selection_sha256`` (embedding ``rust_consensus`` when provided while
-       staying 100% byte-identical to Wave 31 when ``rust_consensus_check is None``).
+       staying 100% byte-identical to Wave 31 when all Rust consensus args are ``None``).
     """
     if not isinstance(decision, RethBurnArbitrationDecision):
         raise TypeError(
@@ -1248,6 +1696,17 @@ def select_and_lock_pbs_route(
         raise TypeError(
             "envelope_builder must be a PbsBundleEnvelope or callable(decision_dict, executor_mode)"
         )
+    if (rust_joint_verdict_bridge is None) != (rust_joint_block_request is None):
+        raise ValueError(
+            "rust_joint_verdict_bridge and rust_joint_block_request must both be provided "
+            "or both be None"
+        )
+    if rust_consensus_check is not None and rust_joint_verdict_bridge is not None:
+        raise ValueError(
+            "rust_consensus_check and rust_joint_verdict_bridge are mutually exclusive; "
+            "pass either a pre-verified rust_consensus_check or "
+            "(rust_joint_verdict_bridge, rust_joint_block_request)"
+        )
 
     decision_dict = decision.to_dict()
     _assert_no_floats(decision_dict, "decision")
@@ -1258,6 +1717,16 @@ def select_and_lock_pbs_route(
     if rust_consensus_check is not None:
         validated_consensus = _validate_rust_consensus_check(
             rust_consensus_check,
+            decision.decision_sha256,
+        )
+    elif rust_joint_verdict_bridge is not None and rust_joint_block_request is not None:
+        joint_consensus = verify_decision_with_rust_joint_verdict(
+            decision,
+            joint_block_request=rust_joint_block_request,
+            rust_bridge=rust_joint_verdict_bridge,
+        )
+        validated_consensus = _validate_rust_consensus_check(
+            joint_consensus,
             decision.decision_sha256,
         )
 
@@ -1536,6 +2005,7 @@ __all__ = [
     "LIFECYCLE_REPORT_SCHEMA",
     "MAX_LIFECYCLE_MODEL_BYTES",
     "RUST_ARBITER_ENGINE_SCHEMA",
+    "RUST_JOINT_VERDICT_ENGINE_SCHEMA",
     "SELECTION_SCHEMA",
     "SUBMISSION_LOCKED_REASON",
     "ArbiterPbsSelection",
@@ -1543,6 +2013,7 @@ __all__ = [
     "DualEngineArbitrationMismatchError",
     "EnvelopeBuilder",
     "RustArbiterBridge",
+    "RustJointVerdictBridge",
     "apply_lifecycle_model_to_candidates",
     "lifecycle_pool_key_for_candidate",
     "load_and_verify_lifecycle_model_json",
@@ -1551,6 +2022,7 @@ __all__ = [
     "select_and_lock_pbs_route",
     "verify_competing_route_blocked",
     "verify_decision_with_rust_arbiter",
+    "verify_decision_with_rust_joint_verdict",
     "verify_lifecycle_model_payload",
     "verify_selection_seal",
 ]

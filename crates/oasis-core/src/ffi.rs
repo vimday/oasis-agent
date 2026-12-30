@@ -28,8 +28,8 @@ use crate::reth_arbiter::{RethArbiterRequest, evaluate_reth_arbiter_wire_json};
 use crate::reth_block::{RethBlockEvalRequest, evaluate_reth_block};
 use crate::reth_burn::{RethBurnRequest, evaluate_reth_burn_ev};
 use crate::reth_joint_block::{
-    RethJointBlockRequest, evaluate_reth_joint_block_verdict_wire_json,
-    evaluate_reth_joint_block_wire_json,
+    RethJointBlockRequest, evaluate_reth_joint_block_size_sweep_wire_json,
+    evaluate_reth_joint_block_verdict_wire_json, evaluate_reth_joint_block_wire_json,
 };
 use crate::u256_math::U256;
 use crate::wsteth_two_hop::{WstethTwoHopRequest, evaluate_wsteth_two_hop};
@@ -1253,6 +1253,49 @@ fn evaluate_reth_joint_block_json_inner(raw: &str) -> anyhow::Result<String> {
 
 fn evaluate_reth_joint_block_verdict_json_inner(raw: &str) -> anyhow::Result<String> {
     Ok(evaluate_reth_joint_block_verdict_wire_json(raw)?)
+}
+
+fn evaluate_reth_joint_block_size_sweep_json_inner(raw: &str) -> anyhow::Result<String> {
+    Ok(evaluate_reth_joint_block_size_sweep_wire_json(raw)?)
+}
+
+/// Evaluate a multi-size Rocket Pool rETH burn-size & route sweep (`1..=32` unique sizes) in ONE
+/// panic-safe C-ABI call, parsing all direct + `wstETH` multi-tick pools ONCE, evaluating the
+/// full `wstETH` two-hop ladder ONCE, running exact canonical arbitration + `decision_sha256` at
+/// every size, and selecting the globally optimal `(size_reth_wei, route)` with locked
+/// non-authority flags (`oasis.rust-reth-joint-block-size-sweep.v1`).
+/// Callers must free the returned pointer with `oasis_core_free_str`.
+///
+/// # Safety
+/// If `req_len > 0`, `req_ptr` must point to `req_len` valid, readable bytes for the duration
+/// of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oasis_evaluate_reth_joint_block_size_sweep_json(
+    req_ptr: *const c_char,
+    req_len: usize,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if req_ptr.is_null() || req_len == 0 || req_len > MAX_FFI_JSON_BYTES {
+            return serialize_err("invalid_input: null, empty, or oversized buffer");
+        }
+        // SAFETY: Caller guarantees `req_ptr` points to `req_len` valid readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(req_ptr.cast::<u8>(), req_len) };
+        if bytes.contains(&0) {
+            return serialize_err("invalid_input: request contains interior NUL byte");
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => match evaluate_reth_joint_block_size_sweep_json_inner(text) {
+                Ok(json_out) => json_out,
+                Err(err) => serialize_err(&err.to_string()),
+            },
+            Err(err) => serialize_err(&format!("invalid_utf8: {err}")),
+        }
+    }));
+
+    match outcome {
+        Ok(json_out) => into_c_string_ptr(json_out),
+        Err(_) => into_c_string_ptr(String::from(r#"{"ok":false,"error":"internal_panic"}"#)),
+    }
 }
 
 /// Evaluate all three Rocket Pool rETH joint-block stages and emit ONLY the compact zero-float
@@ -2877,5 +2920,184 @@ mod tests {
         };
         let float_resp: Value = serde_json::from_str(&read_and_free(float_ptr)).unwrap();
         assert_eq!(float_resp["ok"], false);
+    }
+
+    #[test]
+    fn ffi_evaluate_reth_joint_block_size_sweep_json_parity_and_fail_closed_guards() {
+        let sweep_req = serde_json::to_vec(&serde_json::json!({
+            "block_number": 26_734_269u64,
+            "block_hash": "0x000000000000000000000000000000000000000000000000000000000197e8ad",
+            "collateral_epoch_id": "block:26734269:ffi-sweep",
+            "sweep_sizes_reth_wei": [
+                "137421900000000000",
+                "100000000000000000",
+                "500000000000000000"
+            ],
+            "exchange_rate_wad": "1178627113708307255",
+            "base_fee_wei": "1671000",
+            "inventory_reth_wei": "100000000000000000",
+            "direct_pools": [
+                {
+                    "venue": "ekubo_eth_reth",
+                    "protocol": "ekubo",
+                    "orientation": "eth_reth",
+                    "usable": true,
+                    "tick": -164_500,
+                    "tick_spacing": 1000,
+                    "liquidity": "3149251304998771085901",
+                    "sqrt_ratio_raw": "38196471971014548047673516972",
+                    "fee_u64": crate::cl_depth::EKUBO_ETH_RETH_FEE_U64.to_string(),
+                    "pool_id": crate::reth_joint_block::EKUBO_ETH_RETH_POOL_ID
+                }
+            ],
+            "wsteth_two_hop": {
+                "ekubo_pool": {
+                    "pool_id": crate::wsteth_two_hop::EKUBO_ETH_WSTETH_POOL_ID,
+                    "venue": crate::wsteth_two_hop::EKUBO_ETH_WSTETH_VENUE,
+                    "protocol": "ekubo",
+                    "address": crate::wsteth_two_hop::EKUBO_CORE,
+                    "orientation": "eth_wsteth",
+                    "token0": crate::wsteth_two_hop::ZERO_ADDRESS,
+                    "token1": crate::wsteth_two_hop::WSTETH_TOKEN,
+                    "pool_config": crate::wsteth_two_hop::EKUBO_ETH_WSTETH_POOL_CONFIG,
+                    "tick_spacing": 100,
+                    "fee_u64": "922337203685478",
+                    "sqrt_ratio_raw": "37507896968367369079062658470",
+                    "fixed_sqrt_ratio_x128": "304098396362563123369168418422101377024",
+                    "tick": -224_849,
+                    "liquidity": "1280718491661846044347444",
+                    "usable": true,
+                    "status": "ok"
+                },
+                "v4_pools": [
+                    {
+                        "pool_id": crate::wsteth_two_hop::UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+                        "venue": crate::wsteth_two_hop::UNIV4_WSTETH_RETH_PRIMARY_VENUE,
+                        "protocol": "univ4",
+                        "address": crate::wsteth_two_hop::UNIV4_POOL_MANAGER,
+                        "orientation": "wsteth_reth",
+                        "currency0": crate::wsteth_two_hop::WSTETH_TOKEN,
+                        "currency1": crate::wsteth_two_hop::RETH_TOKEN,
+                        "hooks": crate::wsteth_two_hop::ZERO_ADDRESS,
+                        "lp_fee_pips": 100,
+                        "protocol_fee": 102_425,
+                        "swap_fee_pips": 125,
+                        "tick_spacing": 1,
+                        "sqrt_price_x96": "82344928861601755522932526453",
+                        "tick": 771,
+                        "liquidity": "22736421999769337835184",
+                        "usable": true,
+                        "status": "ok"
+                    },
+                    {
+                        "pool_id": crate::wsteth_two_hop::UNIV4_WSTETH_RETH_SECONDARY_POOL_ID,
+                        "venue": crate::wsteth_two_hop::UNIV4_WSTETH_RETH_SECONDARY_VENUE,
+                        "protocol": "univ4",
+                        "address": crate::wsteth_two_hop::UNIV4_POOL_MANAGER,
+                        "orientation": "wsteth_reth",
+                        "currency0": crate::wsteth_two_hop::WSTETH_TOKEN,
+                        "currency1": crate::wsteth_two_hop::RETH_TOKEN,
+                        "hooks": crate::wsteth_two_hop::ZERO_ADDRESS,
+                        "lp_fee_pips": 2500,
+                        "protocol_fee": 1_638_800,
+                        "swap_fee_pips": 2899,
+                        "tick_spacing": 25,
+                        "sqrt_price_x96": "82381538302586703777898095756",
+                        "tick": 780,
+                        "liquidity": "6439470205406877788495",
+                        "usable": true,
+                        "status": "ok"
+                    }
+                ],
+                "exchange_rate_wad": "1178627113708307255",
+                "gas_used": 271_555,
+                "base_fee_wei": "1671000"
+            }
+        }))
+        .unwrap();
+
+        let ptr = unsafe {
+            oasis_evaluate_reth_joint_block_size_sweep_json(
+                sweep_req.as_ptr().cast::<c_char>(),
+                sweep_req.len(),
+            )
+        };
+        let resp: Value = serde_json::from_str(&read_and_free(ptr)).unwrap();
+        assert_eq!(resp["ok"], true, "{resp}");
+        let res = &resp["result"];
+        assert_eq!(res["schema"], "oasis.rust-reth-joint-block-size-sweep.v1");
+        assert_eq!(res["chain_id"], 1);
+        assert_eq!(res["sizes_evaluated"], 3);
+        assert_eq!(res["has_optimal"], true);
+        assert_eq!(res["execution_eligible"], false);
+        assert_eq!(res["release_permitted"], false);
+        assert_eq!(res["promotion_evaluated"], false);
+        assert_eq!(res["counts_toward_direct_5bps_gate"], false);
+        assert_eq!(res["results"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            res["results"][0]["size_reth_wei"],
+            100_000_000_000_000_000u64
+        );
+        assert_eq!(
+            res["results"][1]["size_reth_wei"],
+            137_421_900_000_000_000u64
+        );
+        assert_eq!(
+            res["results"][2]["size_reth_wei"],
+            500_000_000_000_000_000u64
+        );
+
+        // Fail-closed C-ABI boundary checks.
+        let null_ptr =
+            unsafe { oasis_evaluate_reth_joint_block_size_sweep_json(std::ptr::null(), 10) };
+        let null_resp: Value = serde_json::from_str(&read_and_free(null_ptr)).unwrap();
+        assert_eq!(null_resp["ok"], false);
+
+        let sample = b"{}";
+        let zero_ptr = unsafe {
+            oasis_evaluate_reth_joint_block_size_sweep_json(sample.as_ptr().cast::<c_char>(), 0)
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&read_and_free(zero_ptr)).unwrap()["ok"],
+            false
+        );
+
+        let over_ptr = unsafe {
+            oasis_evaluate_reth_joint_block_size_sweep_json(
+                sample.as_ptr().cast::<c_char>(),
+                MAX_FFI_JSON_BYTES + 1,
+            )
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&read_and_free(over_ptr)).unwrap()["ok"],
+            false
+        );
+
+        let with_nul = b"{\"a\":\0}";
+        let nul_ptr = unsafe {
+            oasis_evaluate_reth_joint_block_size_sweep_json(
+                with_nul.as_ptr().cast::<c_char>(),
+                with_nul.len(),
+            )
+        };
+        let nul_resp: Value = serde_json::from_str(&read_and_free(nul_ptr)).unwrap();
+        assert_eq!(nul_resp["ok"], false);
+        assert!(nul_resp["error"].as_str().unwrap().contains("NUL"));
+
+        let bad_utf8: [u8; 4] = [0xFF, 0xFE, 0xFD, 0xFC];
+        let utf8_ptr = unsafe {
+            oasis_evaluate_reth_joint_block_size_sweep_json(
+                bad_utf8.as_ptr().cast::<c_char>(),
+                bad_utf8.len(),
+            )
+        };
+        let utf8_resp: Value = serde_json::from_str(&read_and_free(utf8_ptr)).unwrap();
+        assert_eq!(utf8_resp["ok"], false);
+        assert!(
+            utf8_resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid_utf8")
+        );
     }
 }

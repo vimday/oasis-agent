@@ -177,6 +177,30 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     uint256 private constant _MAX_BRIBE_SHIFT = 162;
     uint256 private constant _MAX_BRIBE_MASK = type(uint64).max;
 
+    // Bit layout of fixed-width (100B) packed Ekubo exact-out atomic burn words:
+    //   word0: [0..95]    absSwapAmount       (uint96, exact-out rETH > 0, negated to int128 < 0)
+    //          [96..191]  sqrtRatioLimit      (uint96, full Ekubo sqrtRatioLimit != 0)
+    //          [192..255] bribeWei            (uint64, <= _hotConfig.maxBribeWei)
+    //   word1: [0..95]    minRethOut          (uint96, > 0)
+    //          [96..159]  deadline            (uint64)
+    //          [160..223] minNetEthAfterBribe (uint64)
+    //          [224..254] skipAhead           (uint31, <= 0x7fffffff == _EKUBO_MAX_SKIP_AHEAD)
+    //          [255]      reserved            (MUST be 0, else revert InvalidPackedParams())
+    uint256 private constant _PACKED_UINT96_MASK = type(uint96).max;
+    uint256 private constant _PACKED_UINT64_MASK = type(uint64).max;
+    uint256 private constant _PACKED_SQRT_SHIFT = 96;
+    uint256 private constant _PACKED_BRIBE_SHIFT = 192;
+    uint256 private constant _PACKED_DEADLINE_SHIFT = 96;
+    uint256 private constant _PACKED_MIN_NET_SHIFT = 160;
+    uint256 private constant _PACKED_SKIP_SHIFT = 224;
+    uint256 private constant _PACKED_RESERVED_SHIFT = 255;
+
+    // Right-aligned 4-byte selectors for scratch-space (`0x1c..0x1f`) inline assembly calls.
+    // bytes4(keccak256("lock()")) == IEkuboCore.lock.selector
+    uint256 private constant _SEL_EKUBO_LOCK = 0xf83d08ba;
+    // bytes4(keccak256("BribeTransferFailed()")) == BribeTransferFailed.selector
+    uint256 private constant _SEL_BRIBE_TRANSFER_FAILED = 0x35001860;
+
     uint256 private constant _UNLOCKED = 0;
     uint256 private constant _LOCKED = 1;
 
@@ -239,6 +263,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     error ZeroAddress();
     error ZeroAmount();
     error NoStateChange();
+    error InvalidPackedParams();
     error ConfigValueOutOfBounds(uint256 value, uint256 maxAllowed);
     error ExecutorPaused();
     error ReentrantCall();
@@ -573,6 +598,96 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         return _finalizeSettlement(
             ethBefore, ethAfter, params.minRethOut, params.bribeWei, params.minNetEthAfterBribe
         );
+    }
+
+    /// @notice Ultra-low-gas fixed-width (100B calldata) 0-minipool pure-atomic Ekubo exact-out
+    ///         rETH burn hot path.
+    /// @dev Zero persistent SSTOREs on the hot path. Enforces identical Two-Zone custody,
+    ///      single-SLOAD `_hotConfig` guards, EIP-1153 `nonReentrant`, single-use `_CB_EKUBO`
+    ///      callback gate (`EKUBO_CORE.lock()`), strict zero-extension `poolConfig`, nonzero
+    ///      `sqrtRatioLimit` / `absSwapAmount` / `minRethOut`, reserved bit 255 == 0, net ETH
+    ///      profit floor, and zero-alloc `block.coinbase` bribe delivery.
+    function executeAtomicBurnEkuboPacked(bytes32 poolConfig, uint256 word0, uint256 word1)
+        external
+        nonReentrant
+        returns (uint256 rethBurned, uint256 ethProfit)
+    {
+        if ((word1 >> _PACKED_RESERVED_SHIFT) != 0) revert InvalidPackedParams();
+
+        uint256 bribeWei = word0 >> _PACKED_BRIBE_SHIFT;
+        // Bounded to `uint64` by `_PACKED_UINT64_MASK`.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        _validateHotPath(uint64((word1 >> _PACKED_DEADLINE_SHIFT) & _PACKED_UINT64_MASK), bribeWei);
+
+        if ((word1 & _PACKED_UINT96_MASK) == 0) revert ZeroAmount();
+        uint256 absSwapAmount = word0 & _PACKED_UINT96_MASK;
+        uint256 swapPacked = _validateAndPackEkuboSwap(
+            poolConfig,
+            // Bounded to `uint96` by `_PACKED_UINT96_MASK`.
+            // forge-lint: disable-next-line(unsafe-typecast)
+            uint96((word0 >> _PACKED_SQRT_SHIFT) & _PACKED_UINT96_MASK),
+            // `0 <= absSwapAmount <= type(uint96).max < type(int128).max`; negation never
+            // overflows `int128` (`0` reverts `ZeroAmount()` inside `_validateAndPackEkuboSwap`).
+            // forge-lint: disable-next-line(unsafe-typecast)
+            int128(-int256(absSwapAmount)),
+            // Bit 255 of `word1` was verified zero above, so `word1 >> 224` fits in 31 bits
+            // (`<= _EKUBO_MAX_SKIP_AHEAD`) and is OR'd with `_EKUBO_IS_TOKEN1_BIT` (`isToken1=1`).
+            // forge-lint: disable-next-line(unsafe-typecast)
+            uint32(_EKUBO_IS_TOKEN1_BIT | (word1 >> _PACKED_SKIP_SHIFT))
+        );
+
+        uint256 ethBefore;
+        uint256 ethAfter;
+        uint256 cbRemaining;
+        uint256 resPacked;
+        address ekuboCore = EKUBO_CORE;
+        // Arm transient Ekubo parameters + single-use `_CB_EKUBO` gate, invoke
+        // `IEkuboCore.lock()` (`0xf83d08ba`) from scratch space (`0x1c..0x1f`) with zero memory
+        // expansion, then read callback state and packed result. `nonReentrant` and `_CB_EKUBO`
+        // guard execution; `selfbalance()` delta measures authoritative net ETH gain.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            tstore(_TSLOT_EKUBO_CONFIG, poolConfig)
+            tstore(_TSLOT_EKUBO_SWAP, swapPacked)
+            tstore(_TSLOT_CALLBACK, _CB_EKUBO)
+            ethBefore := selfbalance()
+            mstore(0x00, _SEL_EKUBO_LOCK)
+            if iszero(call(gas(), ekuboCore, 0x00, 0x1c, 0x04, 0x00, 0x00)) {
+                let rdsize := returndatasize()
+                returndatacopy(0x00, 0x00, rdsize)
+                revert(0x00, rdsize)
+            }
+            ethAfter := selfbalance()
+            cbRemaining := tload(_TSLOT_CALLBACK)
+            resPacked := tload(_TSLOT_RES_PACKED)
+        }
+
+        if (cbRemaining != _CB_NONE) revert CallbackNotInvoked();
+
+        rethBurned = resPacked & type(uint128).max;
+        uint256 minRethOut = word1 & _PACKED_UINT96_MASK;
+        if (rethBurned < minRethOut) revert InsufficientRethOut(rethBurned, minRethOut);
+
+        uint256 minNetEthAfterBribe = (word1 >> _PACKED_MIN_NET_SHIFT) & _PACKED_UINT64_MASK;
+        bool loss = ethAfter < ethBefore;
+        unchecked {
+            uint256 grossProfit = loss ? 0 : ethAfter - ethBefore;
+            if (loss || grossProfit < bribeWei || grossProfit - bribeWei < minNetEthAfterBribe) {
+                revert InsufficientNetEthAfterBribe(grossProfit, bribeWei, minNetEthAfterBribe);
+            }
+            ethProfit = grossProfit - bribeWei;
+        }
+        if (bribeWei != 0) {
+            // Destination is strictly `block.coinbase` (capped builder bribe); `nonReentrant`
+            // blocks reentrancy; zero-length return avoids returnbomb memory expansion.
+            // slither-disable-next-line assembly
+            assembly ("memory-safe") {
+                if iszero(call(gas(), coinbase(), bribeWei, 0x00, 0x00, 0x00, 0x00)) {
+                    mstore(0x00, _SEL_BRIBE_TRANSFER_FAILED)
+                    revert(0x1c, 0x04)
+                }
+            }
+        }
     }
 
     /// @notice Execute a zero-inventory, zero-flash-loan-fee pure-atomic split rETH burn across

@@ -42,15 +42,16 @@ use crate::reth_arbiter::{
 };
 use crate::u256_math::{U256, U512, mul_div_down, mul_div_up, mul_u256_to_u512};
 use crate::wsteth_two_hop::{
-    CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS, EKUBO_ETH_WSTETH_FEE_U64, EKUBO_ETH_WSTETH_VENUE,
-    SignedU256, UNIV4_WSTETH_RETH_PRIMARY_VENUE, UNIV4_WSTETH_RETH_SECONDARY_VENUE,
-    WstethTwoHopError, WstethTwoHopPoolQuote, WstethTwoHopRequest, WstethTwoHopResponse,
-    evaluate_wsteth_two_hop,
+    CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS, DEFAULT_MAX_TICKS_PER_POOL, EKUBO_ETH_WSTETH_FEE_U64,
+    EKUBO_ETH_WSTETH_VENUE, EkuboWstethPoolInput, SignedU256, UNIV4_WSTETH_RETH_PRIMARY_VENUE,
+    UNIV4_WSTETH_RETH_SECONDARY_VENUE, UniV4WstethPoolInput, WstethTickInput, WstethTwoHopError,
+    WstethTwoHopPoolQuote, WstethTwoHopRequest, WstethTwoHopResponse, evaluate_wsteth_two_hop,
 };
 
 pub const RETH_JOINT_BLOCK_SCHEMA: &str = "oasis.rust-reth-joint-block.v1";
 pub const RETH_JOINT_BLOCK_COMPACT_SCHEMA: &str = "oasis.rust-reth-joint-block.compact.v1";
 pub const RETH_JOINT_BLOCK_VERDICT_SCHEMA: &str = "oasis.rust-reth-joint-block-verdict.v1";
+pub const RETH_JOINT_BLOCK_SIZE_SWEEP_SCHEMA: &str = "oasis.rust-reth-joint-block-size-sweep.v1";
 
 /// Canonical Ethereum Mainnet chain ID (all Rocket Pool rETH canonical pools live on L1).
 pub const ETHEREUM_MAINNET_CHAIN_ID: u64 = 1;
@@ -62,6 +63,7 @@ pub const EKUBO_ETH_RETH_POOL_ID: &str =
 pub const DEFAULT_INVENTORY_REFILL_COST_BPS: u32 = 5;
 pub const MAX_DIRECT_POOLS: usize = 32;
 pub const MAX_LIFECYCLE_ADJUSTMENTS: usize = 256;
+pub const MAX_SWEEP_SIZES: usize = 32;
 
 const INT128_BOUND_U256: U256 = U256::from_u128(1u128 << 127);
 
@@ -377,6 +379,122 @@ mod serde_strict_opt_u256 {
     }
 }
 
+fn parse_strict_usize_str(s: &str) -> Result<usize, &'static str> {
+    if !is_canonical_unsigned_decimal(s) {
+        return Err("expected canonical unsigned base-10 integer string");
+    }
+    s.parse::<usize>().map_err(|_| "usize overflow")
+}
+
+fn parse_strict_u128_str(s: &str) -> Result<u128, &'static str> {
+    if !is_canonical_unsigned_decimal(s) {
+        return Err("expected canonical unsigned base-10 integer string");
+    }
+    s.parse::<u128>().map_err(|_| "u128 overflow")
+}
+
+mod serde_strict_usize {
+    use super::*;
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+        struct Visitor;
+        impl de::Visitor<'_> for Visitor {
+            type Value = usize;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a non-negative usize integer or canonical base-10 decimal string")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                usize::try_from(v).map_err(|_| E::custom("usize overflow"))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                usize::try_from(v).map_err(|_| E::custom("negative or out-of-range usize"))
+            }
+
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Err(E::custom("floating-point number not permitted"))
+            }
+
+            fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Err(E::custom("boolean not permitted where integer expected"))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                parse_strict_usize_str(v).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+mod serde_strict_u128 {
+    use super::*;
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
+        struct Visitor;
+        impl de::Visitor<'_> for Visitor {
+            type Value = u128;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a non-negative u128 integer or canonical base-10 decimal string")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(u128::from(v))
+            }
+
+            fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u128::try_from(v).map_err(|_| E::custom("negative integer not allowed for u128"))
+            }
+
+            fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+                u128::try_from(v).map_err(|_| E::custom("negative integer not allowed for u128"))
+            }
+
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Err(E::custom("floating-point number not permitted"))
+            }
+
+            fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Err(E::custom("boolean not permitted where integer expected"))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                parse_strict_u128_str(v).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+struct StrictU128Wrap(u128);
+
+impl<'de> Deserialize<'de> for StrictU128Wrap {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde_strict_u128::deserialize(deserializer).map(Self)
+    }
+}
+
+mod serde_strict_opt_u128 {
+    use super::*;
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u128>, D::Error> {
+        Option::<StrictU128Wrap>::deserialize(deserializer).map(|opt| opt.map(|v| v.0))
+    }
+}
+
+const fn default_wsteth_max_ticks() -> usize {
+    DEFAULT_MAX_TICKS_PER_POOL
+}
+
 const fn default_inventory_refill_cost_bps() -> u32 {
     DEFAULT_INVENTORY_REFILL_COST_BPS
 }
@@ -653,6 +771,111 @@ pub struct RethJointBlockVerdict {
     pub winning_quote: RethJointBlockWinningQuote,
     pub stress_verdicts: Vec<RethJointBlockStressVerdict>,
     pub crossovers: Vec<RethJointBlockCrossoverVerdict>,
+    pub execution_eligible: bool,
+    pub release_permitted: bool,
+    pub promotion_evaluated: bool,
+    pub counts_toward_direct_5bps_gate: bool,
+}
+
+/// Strict `wsteth_two_hop` pool-state input inside [`RethJointBlockSizeSweepRequest`].
+///
+/// Mirrors [`WstethTwoHopRequest`] except `reth_out_sizes_wei` is optional because the size-sweep
+/// kernel always evaluates [`evaluate_wsteth_two_hop`] ONCE on the strictly sorted unique
+/// `sweep_sizes_reth_wei`, and internal `compact_wire` is never accepted.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WstethTwoHopSweepInput {
+    pub ekubo_pool: EkuboWstethPoolInput,
+    pub v4_pools: Vec<UniV4WstethPoolInput>,
+    #[serde(default)]
+    pub reth_out_sizes_wei: Vec<StrictU256>,
+    #[serde(default)]
+    pub ekubo_ticks: Vec<WstethTickInput>,
+    #[serde(default)]
+    pub v4_ticks_by_pool: BTreeMap<String, Vec<WstethTickInput>>,
+    #[serde(default = "default_wsteth_max_ticks", with = "serde_strict_usize")]
+    pub max_ticks: usize,
+    #[serde(default, with = "serde_strict_opt_u256")]
+    pub exchange_rate_wad: Option<U256>,
+    #[serde(default, with = "serde_strict_opt_u64")]
+    pub gas_used: Option<u64>,
+    #[serde(default, with = "serde_strict_opt_u128")]
+    pub base_fee_wei: Option<u128>,
+    #[serde(default, with = "serde_strict_opt_u64")]
+    pub atomic_gas_used: Option<u64>,
+    #[serde(default, with = "serde_strict_opt_u64")]
+    pub competitor_gas_used: Option<u64>,
+}
+
+/// Single-FFI multi-size optimal burn-size & route sweep request.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RethJointBlockSizeSweepRequest {
+    #[serde(with = "serde_strict_u64")]
+    pub block_number: u64,
+    pub block_hash: String,
+    pub collateral_epoch_id: String,
+    pub sweep_sizes_reth_wei: Vec<StrictU256>,
+    #[serde(with = "serde_strict_u256")]
+    pub exchange_rate_wad: U256,
+    #[serde(with = "serde_strict_u256")]
+    pub base_fee_wei: U256,
+    #[serde(default, with = "serde_strict_u256")]
+    pub inventory_reth_wei: U256,
+    #[serde(
+        default = "default_inventory_refill_cost_bps",
+        with = "serde_strict_u32"
+    )]
+    pub inventory_refill_cost_bps: u32,
+    #[serde(default = "default_min_net_profit_wei", with = "serde_strict_u256")]
+    pub min_net_profit_wei: U256,
+    #[serde(default = "default_max_bribe_share_bps", with = "serde_strict_u32")]
+    pub max_bribe_share_bps: u32,
+    pub direct_pools: Vec<ClDepthPoolInput>,
+    pub wsteth_two_hop: WstethTwoHopSweepInput,
+    #[serde(default)]
+    pub pool_lifecycle_adjustments: Option<BTreeMap<String, PoolLifecycleAdjustment>>,
+}
+
+/// Compact per-size arbitration entry inside [`RethJointBlockSizeSweepResponse`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RethJointBlockSizeSweepEntry {
+    pub size_reth_wei: U256,
+    pub decision_sha256: String,
+    pub has_winner: bool,
+    pub winner_route_family: Option<RouteFamily>,
+    pub winner_route_id: Option<String>,
+    pub winner_venue: Option<String>,
+    pub winner_expected_net_profit_wei: Option<SignedU512>,
+    pub winner_max_bid_capacity_wei: Option<U512>,
+    pub winner_policy_max_bribe_wei: Option<U512>,
+    pub winner_estimated_gas: Option<u64>,
+    pub direct_best_eth_in_wei: Option<U256>,
+    pub two_hop_eth_in_wei: Option<U256>,
+    pub eth_redeemed_wei: U256,
+}
+
+/// Single-FFI multi-size optimal burn-size & route sweep response
+/// (`oasis.rust-reth-joint-block-size-sweep.v1`).
+///
+/// Results are emitted in strictly ascending `size_reth_wei` order for full input-permutation
+/// determinism.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RethJointBlockSizeSweepResponse {
+    pub schema: &'static str,
+    pub chain_id: u64,
+    pub block_number: u64,
+    pub base_fee_wei: U256,
+    pub sizes_evaluated: usize,
+    pub eligible_sizes_count: usize,
+    pub has_optimal: bool,
+    pub best_size_reth_wei: Option<U256>,
+    pub best_decision_sha256: Option<String>,
+    pub best_route_family: Option<RouteFamily>,
+    pub best_route_id: Option<String>,
+    pub best_expected_net_profit_wei: Option<SignedU512>,
+    pub best_policy_max_bribe_wei: Option<U512>,
+    pub results: Vec<RethJointBlockSizeSweepEntry>,
     pub execution_eligible: bool,
     pub release_permitted: bool,
     pub promotion_evaluated: bool,
@@ -1336,6 +1559,14 @@ fn push_compact_signed_u512(out: &mut String, v: SignedU512) {
 }
 
 #[inline]
+fn push_compact_opt_signed_u512(out: &mut String, v: Option<SignedU512>) {
+    match v {
+        Some(x) => push_compact_signed_u512(out, x),
+        None => out.push_str("null"),
+    }
+}
+
+#[inline]
 fn push_compact_i128(out: &mut String, v: i128) {
     if v >= 0 && (v as u128) <= u128::from(u64::MAX) {
         push_u64_dec(out, v as u64);
@@ -1537,6 +1768,62 @@ impl CandPrecomp {
             fam_j,
             rid_j,
         })
+    }
+
+    fn refill(
+        &mut self,
+        c: &RethBurnRouteCandidate,
+        eth_redeemed_wei: U256,
+        inventory_reth_wei: U256,
+    ) -> Result<(), RethArbiterError> {
+        self.gross_spread_wei = SignedU512::from_u256_diff(eth_redeemed_wei, c.eth_in_wei);
+        self.inventory_ok = c.requires_inventory_reth_wei <= inventory_reth_wei;
+        self.opp_term = checked_mul_u512_u64(c.opportunity_cost_wei.to_u512(), BPS_DENOM_U64)
+            .ok_or(RethArbiterError::Overflow("ev_opportunity_term"))?;
+
+        self.cand_mid.clear();
+        self.cand_mid.push_str(",\"candidate\":");
+        push_canonical_candidate_json(&mut self.cand_mid, c);
+        self.cand_mid.push_str(",\"effective_revert_gas_used\":");
+        push_u64_dec(&mut self.cand_mid, c.effective_revert_gas_used);
+        self.cand_mid.push_str(",\"eligible\":");
+
+        self.gs_inv.clear();
+        self.gs_inv.push_str(",\"gross_spread_wei\":");
+        push_signed_u512_dec(&mut self.gs_inv, self.gross_spread_wei);
+        self.gs_inv.push_str(",\"inventory_ok\":");
+        push_json_bool(&mut self.gs_inv, self.inventory_ok);
+        self.gs_inv.push_str(",\"max_bid_capacity_wei\":");
+
+        self.frag_path.clear();
+        self.frag_path.push_str(",\"path_tier\":");
+        push_json_escaped_str(&mut self.frag_path, c.path_tier.as_str());
+        self.frag_path.push_str(",\"policy_max_bribe_wei\":");
+
+        self.frag_pids.clear();
+        self.frag_pids.push_str(",\"pool_ids\":[");
+        for (idx, pid) in c.pool_ids.iter().enumerate() {
+            if idx > 0 {
+                self.frag_pids.push(',');
+            }
+            push_json_escaped_str(&mut self.frag_pids, pid);
+        }
+        self.frag_pids.push_str("],\"raw_max_bid_capacity_wei\":");
+
+        self.fam_j.clear();
+        push_json_escaped_str(&mut self.fam_j, c.route_family.as_str());
+        self.rid_j.clear();
+        push_json_escaped_str(&mut self.rid_j, &c.route_id);
+
+        self.frag_tail.clear();
+        self.frag_tail.push_str(",\"route_family\":");
+        self.frag_tail.push_str(&self.fam_j);
+        self.frag_tail.push_str(",\"route_id\":");
+        self.frag_tail.push_str(&self.rid_j);
+        self.frag_tail.push_str(",\"venue\":");
+        push_json_escaped_str(&mut self.frag_tail, &c.venue);
+        self.frag_tail.push('}');
+        Ok(())
     }
 }
 
@@ -1900,6 +2187,12 @@ impl XoverTab {
             jsons: Vec::with_capacity(cap),
             pair_cache: Vec::with_capacity(cap),
         }
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.jsons.clear();
+        self.pair_cache.clear();
     }
 
     fn get_or_compute(
@@ -2760,6 +3053,727 @@ pub fn evaluate_reth_joint_block_verdict_wire_json(
     let mut out = String::with_capacity(2_600);
     out.push_str("{\"ok\":true,\"result\":");
     write_verdict_json(&mut out, &core)?;
+    out.push('}');
+    Ok(out)
+}
+
+// --------------------------------------------------------------------------- multi-size sweep kernel
+
+struct DirectPoolSweepMeta {
+    pool_id: String,
+    venue: String,
+    route_id: String,
+    gas_used: u64,
+}
+
+struct SweepEntryInternal {
+    size_reth_wei: U256,
+    decision_sha256: [u8; 64],
+    has_winner: bool,
+    winner_route_family: Option<RouteFamily>,
+    winner_route_id: Option<String>,
+    winner_venue: Option<String>,
+    winner_expected_net_profit_wei: Option<SignedU512>,
+    winner_max_bid_capacity_wei: Option<U512>,
+    winner_policy_max_bribe_wei: Option<U512>,
+    winner_estimated_gas: Option<u64>,
+    direct_best_eth_in_wei: Option<U256>,
+    two_hop_eth_in_wei: Option<U256>,
+    eth_redeemed_wei: U256,
+}
+
+struct ComputedSizeSweep {
+    block_number: u64,
+    base_fee_wei: U256,
+    eligible_sizes_count: usize,
+    best_idx: Option<usize>,
+    results: Vec<SweepEntryInternal>,
+}
+
+/// Deterministic global optimal comparator across eligible sweep entries:
+/// 1. Higher `winner_expected_net_profit_wei` (strict `SignedU512`)
+/// 2. Higher `winner_max_bid_capacity_wei` (strict `U512`)
+/// 3. Smaller `size_reth_wei` (strict `U256`)
+/// 4. Lexicographically smaller `winner_route_id`
+fn is_better_sweep_winner(cand: &SweepEntryInternal, cur_best: &SweepEntryInternal) -> bool {
+    let (Some(c_net), Some(c_cap), Some(c_rid), Some(b_net), Some(b_cap), Some(b_rid)) = (
+        cand.winner_expected_net_profit_wei,
+        cand.winner_max_bid_capacity_wei,
+        cand.winner_route_id.as_deref(),
+        cur_best.winner_expected_net_profit_wei,
+        cur_best.winner_max_bid_capacity_wei,
+        cur_best.winner_route_id.as_deref(),
+    ) else {
+        return false;
+    };
+    match c_net.cmp(&b_net) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => match c_cap.cmp(&b_cap) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => match cand.size_reth_wei.cmp(&cur_best.size_reth_wei) {
+                Ordering::Less => true,
+                Ordering::Greater => false,
+                Ordering::Equal => c_rid < b_rid,
+            },
+        },
+    }
+}
+
+fn compute_reth_joint_block_size_sweep(
+    req: RethJointBlockSizeSweepRequest,
+) -> Result<ComputedSizeSweep, RethJointBlockError> {
+    let norm_hash = validate_hash32(&req.block_hash, "block_hash")?;
+    let clean_epoch = validate_nonempty_str(&req.collateral_epoch_id, "collateral_epoch_id")?;
+    if clean_epoch.chars().any(|c| (c as u32) < 32) {
+        return Err(RethJointBlockError::RethArbiter(
+            RethArbiterError::InvalidInput(
+                "collateral_epoch_id must not contain control characters".to_owned(),
+            ),
+        ));
+    }
+
+    if req.sweep_sizes_reth_wei.is_empty() || req.sweep_sizes_reth_wei.len() > MAX_SWEEP_SIZES {
+        return Err(RethJointBlockError::InvalidInput(format!(
+            "sweep_sizes_reth_wei must contain 1..={MAX_SWEEP_SIZES} sizes, got {}",
+            req.sweep_sizes_reth_wei.len()
+        )));
+    }
+    let mut sorted_sizes: Vec<U256> = Vec::with_capacity(req.sweep_sizes_reth_wei.len());
+    for (idx, item) in req.sweep_sizes_reth_wei.iter().enumerate() {
+        let size = item.0;
+        if size.is_zero() || size >= INT128_BOUND_U256 {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "sweep_sizes_reth_wei[{idx}] must be in 1..2^127"
+            )));
+        }
+        sorted_sizes.push(size);
+    }
+    sorted_sizes.sort();
+    for pair in sorted_sizes.windows(2) {
+        if pair[0] == pair[1] {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "duplicate size in sweep_sizes_reth_wei: {}",
+                pair[0]
+            )));
+        }
+    }
+
+    if req.wsteth_two_hop.reth_out_sizes_wei.len() > MAX_SWEEP_SIZES {
+        return Err(RethJointBlockError::InvalidInput(format!(
+            "wsteth_two_hop.reth_out_sizes_wei count ({}) exceeds limit ({MAX_SWEEP_SIZES})",
+            req.wsteth_two_hop.reth_out_sizes_wei.len()
+        )));
+    }
+    for (idx, item) in req.wsteth_two_hop.reth_out_sizes_wei.iter().enumerate() {
+        if item.0.is_zero() || item.0 >= INT128_BOUND_U256 {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "wsteth_two_hop.reth_out_sizes_wei[{idx}] must be in 1..2^127"
+            )));
+        }
+    }
+
+    if req.exchange_rate_wad.is_zero() {
+        return Err(RethJointBlockError::InvalidInput(
+            "exchange_rate_wad must be >= 1".to_owned(),
+        ));
+    }
+    if req.inventory_refill_cost_bps > BPS_DENOM {
+        return Err(RethJointBlockError::InvalidInput(format!(
+            "inventory_refill_cost_bps must be <= {BPS_DENOM}, got {}",
+            req.inventory_refill_cost_bps
+        )));
+    }
+    if req.max_bribe_share_bps > BPS_DENOM {
+        return Err(RethJointBlockError::InvalidInput(format!(
+            "max_bribe_share_bps must be <= {BPS_DENOM}, got {}",
+            req.max_bribe_share_bps
+        )));
+    }
+    if req.direct_pools.len() > MAX_DIRECT_POOLS {
+        return Err(RethJointBlockError::InvalidInput(format!(
+            "direct_pools count ({}) exceeds limit ({MAX_DIRECT_POOLS})",
+            req.direct_pools.len()
+        )));
+    }
+    if let Some(wst_rate) = req.wsteth_two_hop.exchange_rate_wad
+        && wst_rate != req.exchange_rate_wad
+    {
+        return Err(RethJointBlockError::InvalidInput(format!(
+            "wsteth_two_hop.exchange_rate_wad ({wst_rate}) disagrees with block exchange_rate_wad ({})",
+            req.exchange_rate_wad
+        )));
+    }
+    if let Some(adjustments) = req.pool_lifecycle_adjustments.as_ref() {
+        validate_lifecycle_adjustments(adjustments)?;
+    }
+
+    // Pre-validate direct pool metadata ONCE across all sweep sizes.
+    let mut direct_meta: Vec<DirectPoolSweepMeta> = Vec::with_capacity(req.direct_pools.len());
+    for (idx, pool) in req.direct_pools.iter().enumerate() {
+        let venue = validate_nonempty_str(&pool.venue, &format!("direct_pools[{idx}].venue"))?;
+        if venue != pool.venue {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "direct_pools[{idx}].venue must not have leading/trailing whitespace"
+            )));
+        }
+        if venue.chars().any(|c| (c as u32) < 32) {
+            return Err(RethJointBlockError::RethArbiter(
+                RethArbiterError::InvalidInput(format!(
+                    "direct_pools[{idx}].venue must not contain control characters"
+                )),
+            ));
+        }
+        let raw_pid = pool.pool_id.as_deref().ok_or_else(|| {
+            RethJointBlockError::InvalidInput(format!(
+                "direct_pools[{idx}].pool_id is required for joint block evaluation"
+            ))
+        })?;
+        let pool_id = validate_hash32(raw_pid, &format!("direct_pools[{idx}].pool_id"))?;
+        validate_direct_pool_protocol(pool.protocol.as_deref(), idx)?;
+
+        if direct_meta.iter().any(|m| m.pool_id == pool_id) {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "duplicate direct_pools pool_id {pool_id:?}"
+            )));
+        }
+        if direct_meta.iter().any(|m| m.venue == venue) {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "duplicate direct_pools venue {venue:?}"
+            )));
+        }
+        let gas_used = if pool_id == EKUBO_ETH_RETH_POOL_ID {
+            DEFAULT_DIRECT_EKUBO_GAS
+        } else {
+            DEFAULT_DIRECT_UNIV4_GAS
+        };
+        let mut route_id = String::with_capacity(14 + venue.len());
+        route_id.push_str("direct_single:");
+        route_id.push_str(&venue);
+        direct_meta.push(DirectPoolSweepMeta {
+            pool_id,
+            venue,
+            route_id,
+            gas_used,
+        });
+    }
+
+    // Stage 2 (ONCE): Evaluate the full multi-tick wstETH 2-hop ladder on sorted sweep sizes.
+    let wsteth_req = WstethTwoHopRequest {
+        ekubo_pool: req.wsteth_two_hop.ekubo_pool,
+        v4_pools: req.wsteth_two_hop.v4_pools,
+        reth_out_sizes_wei: sorted_sizes.clone(),
+        ekubo_ticks: req.wsteth_two_hop.ekubo_ticks,
+        v4_ticks_by_pool: req.wsteth_two_hop.v4_ticks_by_pool,
+        max_ticks: req.wsteth_two_hop.max_ticks,
+        exchange_rate_wad: req.wsteth_two_hop.exchange_rate_wad,
+        gas_used: req.wsteth_two_hop.gas_used,
+        base_fee_wei: req.wsteth_two_hop.base_fee_wei,
+        atomic_gas_used: req.wsteth_two_hop.atomic_gas_used,
+        competitor_gas_used: req.wsteth_two_hop.competitor_gas_used,
+        compact_wire: false,
+    };
+    let wsteth_resp = evaluate_wsteth_two_hop(&wsteth_req)?;
+    if wsteth_resp.results.len() != sorted_sizes.len() {
+        return Err(RethJointBlockError::InvalidInput(format!(
+            "wsteth_two_hop returned {} rows for {} sweep sizes",
+            wsteth_resp.results.len(),
+            sorted_sizes.len()
+        )));
+    }
+
+    // Pre-format block-invariant canonical decision_sha256 fragments ONCE.
+    let mut meta_block_head = String::with_capacity(192);
+    meta_block_head.push_str(",\"block_hash\":");
+    push_json_escaped_str(&mut meta_block_head, &norm_hash);
+    meta_block_head.push_str(",\"block_number\":");
+    push_u64_dec(&mut meta_block_head, req.block_number);
+    meta_block_head.push_str(",\"collateral_epoch_id\":");
+    push_json_escaped_str(&mut meta_block_head, &clean_epoch);
+    meta_block_head.push_str(",\"counts_toward_direct_5bps_gate\":false,\"eth_redeemed_wei\":");
+
+    let mut meta_rate_tail = String::with_capacity(96);
+    meta_rate_tail.push_str(",\"exchange_rate_wad\":");
+    push_u256_dec(&mut meta_rate_tail, req.exchange_rate_wad);
+    meta_rate_tail.push_str(",\"execution_eligible\":false,\"has_eligible_route\":");
+
+    let mut meta_mid = String::with_capacity(160);
+    meta_mid.push_str(",\"inventory_reth_wei\":");
+    push_u256_dec(&mut meta_mid, req.inventory_reth_wei);
+    meta_mid.push_str(",\"max_bribe_share_bps\":");
+    push_u64_dec(&mut meta_mid, u64::from(req.max_bribe_share_bps));
+    meta_mid.push_str(",\"min_net_profit_wei\":");
+    push_u256_dec(&mut meta_mid, req.min_net_profit_wei);
+    meta_mid.push_str(",\"promotion_evaluated\":false,\"ranked_eligible\":[");
+
+    let max_cands = direct_meta.len() + 3;
+    let mut candidates: Vec<RethBurnRouteCandidate> = Vec::with_capacity(max_cands);
+    let mut precomps_pool: Vec<CandPrecomp> = Vec::with_capacity(max_cands);
+    let mut xovers = XoverTab::with_capacity(1);
+    let mut eth_tail = String::with_capacity(64);
+    let mut meta_prefix = String::with_capacity(meta_block_head.len() + meta_rate_tail.len() + 48);
+    let mut meta_tail = String::with_capacity(96);
+    let mut sha_buf = String::with_capacity(12_288);
+
+    let mut results: Vec<SweepEntryInternal> = Vec::with_capacity(sorted_sizes.len());
+    let mut eligible_sizes_count: usize = 0;
+    let mut best_idx: Option<usize> = None;
+
+    for (&size_q, wst_row) in sorted_sizes.iter().zip(wsteth_resp.results.iter()) {
+        if wst_row.reth_out_wei != size_q {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "wsteth_two_hop row size {} disagrees with sweep size {size_q}",
+                wst_row.reth_out_wei
+            )));
+        }
+
+        candidates.clear();
+
+        // Stage 1 per size: quote every direct ETH/rETH pool at size_q.
+        let mut direct_best_eth_in_wei: Option<U256> = None;
+        for (idx, (pool, meta)) in req.direct_pools.iter().zip(direct_meta.iter()).enumerate() {
+            let quoted =
+                quote_pool_exact_out_eth_for_reth(pool, size_q, Some(req.exchange_rate_wad))?;
+            match quoted {
+                None => {}
+                Some(q) if q.executable_in_active_tick && !q.crosses_active_tick => {
+                    let eth_in = q.eth_in_wei.ok_or_else(|| {
+                        RethJointBlockError::InvalidInput(format!(
+                            "direct_pools[{idx}] executable quote missing eth_in_wei"
+                        ))
+                    })?;
+                    if eth_in.is_zero() {
+                        return Err(RethJointBlockError::InvalidInput(format!(
+                            "direct_pools[{idx}] executable quote eth_in_wei must be >= 1"
+                        )));
+                    }
+                    if direct_best_eth_in_wei.is_none_or(|cur| eth_in < cur) {
+                        direct_best_eth_in_wei = Some(eth_in);
+                    }
+                    candidates.push(RethBurnRouteCandidate {
+                        route_id: meta.route_id.clone(),
+                        route_family: RouteFamily::DirectSingle,
+                        path_tier: PathTier::Fast,
+                        venue: meta.venue.clone(),
+                        pool_ids: vec![meta.pool_id.clone()],
+                        reth_burn_wei: size_q,
+                        eth_in_wei: eth_in,
+                        gas_used: meta.gas_used,
+                        bribe_wei: U256::ZERO,
+                        extra_cost_wei: U256::ZERO,
+                        opportunity_cost_wei: U256::ZERO,
+                        win_prob_bps: BPS_DENOM,
+                        revert_prob_bps: 0,
+                        revert_gas_used: 0,
+                        effective_revert_gas_used: 0,
+                        requires_inventory_reth_wei: U256::ZERO,
+                    });
+                }
+                Some(q) if !q.executable_in_active_tick && q.crosses_active_tick => {
+                    if q.eth_in_wei.is_some() {
+                        return Err(RethJointBlockError::InvalidInput(format!(
+                            "direct_pools[{idx}] crossing quote must have eth_in_wei=None"
+                        )));
+                    }
+                }
+                Some(_) => {
+                    return Err(RethJointBlockError::InvalidInput(format!(
+                        "direct_pools[{idx}] produced inconsistent active-tick quote flags"
+                    )));
+                }
+            }
+        }
+
+        // Stage 2 per size: attach canonical wstETH 2-hop candidates from the single batched eval.
+        let two_hop_eth_in_wei = wst_row.eth_in_wei;
+        for row in wst_row.pool_quotes.values() {
+            if row.status != "quoted" {
+                continue;
+            }
+            let Some(eth_in_wei) = row.eth_in_wei else {
+                continue;
+            };
+            if eth_in_wei.is_zero() {
+                return Err(RethJointBlockError::RethArbiter(
+                    RethArbiterError::InvalidInput("eth_in_wei must be >= 1".to_owned()),
+                ));
+            }
+            let leg1_pid = row.leg1_pool_id.to_owned();
+            let leg2_pid = row.leg2_pool_id.to_owned();
+            let prefix = leg2_pid.get(..10).ok_or_else(|| {
+                RethJointBlockError::InvalidInput("leg2_pool_id shorter than 10 chars".to_owned())
+            })?;
+            let mut route_id = String::with_capacity(15 + prefix.len());
+            route_id.push_str("wsteth_two_hop:");
+            route_id.push_str(prefix);
+            candidates.push(RethBurnRouteCandidate {
+                route_id: route_id.clone(),
+                route_family: RouteFamily::WstethTwoHop,
+                path_tier: PathTier::Slow,
+                venue: route_id,
+                pool_ids: vec![leg1_pid, leg2_pid],
+                reth_burn_wei: size_q,
+                eth_in_wei,
+                gas_used: DEFAULT_WSTETH_TWO_HOP_GAS,
+                bribe_wei: U256::ZERO,
+                extra_cost_wei: U256::ZERO,
+                opportunity_cost_wei: U256::ZERO,
+                win_prob_bps: BPS_DENOM,
+                revert_prob_bps: 0,
+                revert_gas_used: 0,
+                effective_revert_gas_used: 0,
+                requires_inventory_reth_wei: U256::ZERO,
+            });
+        }
+
+        // Stage 3a per size: attach light_inventory candidate when inventory_reth_wei >= size_q.
+        if req.inventory_reth_wei >= size_q
+            && let Some(best_dex_eth_in_wei) = candidates.iter().map(|c| c.eth_in_wei).min()
+        {
+            let refill_cost_wei = if req.inventory_refill_cost_bps == 0 {
+                U256::ZERO
+            } else {
+                mul_div_up(
+                    best_dex_eth_in_wei,
+                    U256::from_u64(u64::from(req.inventory_refill_cost_bps)),
+                    U256::from_u64(BPS_DENOM_U64),
+                )
+                .ok_or(RethJointBlockError::Overflow("inventory_refill_cost_wei"))?
+            };
+            candidates.push(RethBurnRouteCandidate {
+                route_id: "light_inventory".to_owned(),
+                route_family: RouteFamily::LightInventory,
+                path_tier: PathTier::Fast,
+                venue: "light_inventory".to_owned(),
+                pool_ids: Vec::new(),
+                reth_burn_wei: size_q,
+                eth_in_wei: best_dex_eth_in_wei,
+                gas_used: DEFAULT_LIGHT_INVENTORY_GAS,
+                bribe_wei: U256::ZERO,
+                extra_cost_wei: refill_cost_wei,
+                opportunity_cost_wei: U256::ZERO,
+                win_prob_bps: BPS_DENOM,
+                revert_prob_bps: 0,
+                revert_gas_used: 0,
+                effective_revert_gas_used: 0,
+                requires_inventory_reth_wei: size_q,
+            });
+        }
+
+        // Stage 3b per size: apply optional pool_lifecycle_adjustments identically to core.
+        if let Some(adjustments) = req.pool_lifecycle_adjustments.as_ref() {
+            for cand in &mut candidates {
+                let key = lifecycle_pool_key_for_candidate(cand);
+                if let Some(adj) = adjustments.get(key) {
+                    cand.win_prob_bps = adj.win_prob_bps;
+                    cand.revert_prob_bps = adj.revert_prob_bps;
+                    if let Some(rg) = adj.revert_gas_used {
+                        cand.revert_gas_used = rg;
+                    }
+                    if let Some(oc) = adj.opportunity_cost_wei {
+                        cand.opportunity_cost_wei = oc;
+                    }
+                    cand.effective_revert_gas_used =
+                        if cand.revert_prob_bps > 0 && cand.revert_gas_used == 0 {
+                            cand.gas_used
+                        } else {
+                            cand.revert_gas_used
+                        };
+                }
+            }
+        }
+
+        // Stage 3c per size: canonical arbitration + exact decision_sha256 seal.
+        let eth_redeemed_wei = mul_div_down(size_q, req.exchange_rate_wad, WAD_U256)
+            .ok_or(RethJointBlockError::Overflow("eth_redeemed_wei"))?;
+        for (idx, c) in candidates.iter().enumerate() {
+            if let Some(slot) = precomps_pool.get_mut(idx) {
+                slot.refill(c, eth_redeemed_wei, req.inventory_reth_wei)?;
+            } else {
+                precomps_pool.push(CandPrecomp::build(
+                    c,
+                    eth_redeemed_wei,
+                    req.inventory_reth_wei,
+                )?);
+            }
+        }
+        let precomps = &precomps_pool[..candidates.len()];
+
+        eth_tail.clear();
+        eth_tail.push_str(",\"eth_redeemed_wei\":");
+        push_u256_dec(&mut eth_tail, eth_redeemed_wei);
+        eth_tail.push_str(",\"ev_exact\":{\"denominator\":");
+
+        meta_prefix.clear();
+        meta_prefix.push_str(&meta_block_head);
+        push_u256_dec(&mut meta_prefix, eth_redeemed_wei);
+        meta_prefix.push_str(&meta_rate_tail);
+
+        meta_tail.clear();
+        meta_tail.push_str("],\"release_permitted\":false,\"reth_burn_wei\":");
+        push_u256_dec(&mut meta_tail, size_q);
+        meta_tail.push_str(",\"runner_up_crossover\":");
+
+        xovers.clear();
+        let dec = arbitrate_joint_compact_decision(
+            req.base_fee_wei,
+            req.min_net_profit_wei,
+            req.max_bribe_share_bps,
+            &candidates,
+            precomps,
+            &eth_tail,
+            &meta_prefix,
+            &meta_mid,
+            &meta_tail,
+            &mut xovers,
+            &mut sha_buf,
+        )?;
+
+        let entry = match dec.ranked.first() {
+            None => SweepEntryInternal {
+                size_reth_wei: size_q,
+                decision_sha256: dec.decision_sha256,
+                has_winner: false,
+                winner_route_family: None,
+                winner_route_id: None,
+                winner_venue: None,
+                winner_expected_net_profit_wei: None,
+                winner_max_bid_capacity_wei: None,
+                winner_policy_max_bribe_wei: None,
+                winner_estimated_gas: None,
+                direct_best_eth_in_wei,
+                two_hop_eth_in_wei,
+                eth_redeemed_wei,
+            },
+            Some(sel) => {
+                let cand = &candidates[sel.cand_idx];
+                SweepEntryInternal {
+                    size_reth_wei: size_q,
+                    decision_sha256: dec.decision_sha256,
+                    has_winner: true,
+                    winner_route_family: Some(cand.route_family),
+                    winner_route_id: Some(cand.route_id.clone()),
+                    winner_venue: Some(cand.venue.clone()),
+                    winner_expected_net_profit_wei: Some(sel.ev_floor_wei),
+                    winner_max_bid_capacity_wei: Some(sel.raw_max_bid_capacity_wei),
+                    winner_policy_max_bribe_wei: Some(sel.policy_max_bribe_wei),
+                    winner_estimated_gas: Some(cand.gas_used),
+                    direct_best_eth_in_wei,
+                    two_hop_eth_in_wei,
+                    eth_redeemed_wei,
+                }
+            }
+        };
+
+        let cur_idx = results.len();
+        if entry.has_winner {
+            eligible_sizes_count += 1;
+            let replace = match best_idx {
+                None => true,
+                Some(b_idx) => is_better_sweep_winner(&entry, &results[b_idx]),
+            };
+            if replace {
+                best_idx = Some(cur_idx);
+            }
+        }
+        results.push(entry);
+    }
+
+    Ok(ComputedSizeSweep {
+        block_number: req.block_number,
+        base_fee_wei: req.base_fee_wei,
+        eligible_sizes_count,
+        best_idx,
+        results,
+    })
+}
+
+fn write_size_sweep_json(out: &mut String, sweep: &ComputedSizeSweep) {
+    let sizes_evaluated = sweep.results.len();
+    let best = sweep.best_idx.map(|i| &sweep.results[i]);
+    let has_optimal = best.is_some();
+
+    out.push_str("{\"schema\":\"");
+    out.push_str(RETH_JOINT_BLOCK_SIZE_SWEEP_SCHEMA);
+    out.push_str("\",\"chain_id\":");
+    push_u64_dec(out, ETHEREUM_MAINNET_CHAIN_ID);
+    out.push_str(",\"block_number\":");
+    push_u64_dec(out, sweep.block_number);
+    out.push_str(",\"base_fee_wei\":");
+    push_compact_u256(out, sweep.base_fee_wei);
+    out.push_str(",\"sizes_evaluated\":");
+    push_u64_dec(out, sizes_evaluated as u64);
+    out.push_str(",\"eligible_sizes_count\":");
+    push_u64_dec(out, sweep.eligible_sizes_count as u64);
+    out.push_str(",\"has_optimal\":");
+    push_json_bool(out, has_optimal);
+
+    match best {
+        None => {
+            out.push_str(
+                ",\"best_size_reth_wei\":null,\"best_decision_sha256\":null,\
+                 \"best_route_family\":null,\"best_route_id\":null,\
+                 \"best_expected_net_profit_wei\":null,\"best_policy_max_bribe_wei\":null",
+            );
+        }
+        Some(b) => {
+            out.push_str(",\"best_size_reth_wei\":");
+            push_compact_u256(out, b.size_reth_wei);
+            out.push_str(",\"best_decision_sha256\":\"");
+            if let Ok(hex) = std::str::from_utf8(&b.decision_sha256) {
+                out.push_str(hex);
+            }
+            out.push_str("\",\"best_route_family\":");
+            match b.winner_route_family {
+                Some(fam) => push_json_escaped_str(out, fam.as_str()),
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"best_route_id\":");
+            match b.winner_route_id.as_deref() {
+                Some(rid) => push_json_escaped_str(out, rid),
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"best_expected_net_profit_wei\":");
+            push_compact_opt_signed_u512(out, b.winner_expected_net_profit_wei);
+            out.push_str(",\"best_policy_max_bribe_wei\":");
+            push_compact_opt_u512(out, b.winner_policy_max_bribe_wei);
+        }
+    }
+
+    out.push_str(",\"results\":[");
+    for (idx, row) in sweep.results.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"size_reth_wei\":");
+        push_compact_u256(out, row.size_reth_wei);
+        out.push_str(",\"decision_sha256\":\"");
+        if let Ok(hex) = std::str::from_utf8(&row.decision_sha256) {
+            out.push_str(hex);
+        }
+        out.push_str("\",\"has_winner\":");
+        push_json_bool(out, row.has_winner);
+        if !row.has_winner {
+            out.push_str(
+                ",\"winner_route_family\":null,\"winner_route_id\":null,\"winner_venue\":null,\
+                 \"winner_expected_net_profit_wei\":null,\"winner_max_bid_capacity_wei\":null,\
+                 \"winner_policy_max_bribe_wei\":null,\"winner_estimated_gas\":null",
+            );
+        } else {
+            out.push_str(",\"winner_route_family\":");
+            match row.winner_route_family {
+                Some(fam) => push_json_escaped_str(out, fam.as_str()),
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"winner_route_id\":");
+            match row.winner_route_id.as_deref() {
+                Some(rid) => push_json_escaped_str(out, rid),
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"winner_venue\":");
+            match row.winner_venue.as_deref() {
+                Some(v) => push_json_escaped_str(out, v),
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"winner_expected_net_profit_wei\":");
+            push_compact_opt_signed_u512(out, row.winner_expected_net_profit_wei);
+            out.push_str(",\"winner_max_bid_capacity_wei\":");
+            push_compact_opt_u512(out, row.winner_max_bid_capacity_wei);
+            out.push_str(",\"winner_policy_max_bribe_wei\":");
+            push_compact_opt_u512(out, row.winner_policy_max_bribe_wei);
+            out.push_str(",\"winner_estimated_gas\":");
+            push_json_opt_u64(out, row.winner_estimated_gas);
+        }
+        out.push_str(",\"direct_best_eth_in_wei\":");
+        push_compact_opt_u256(out, row.direct_best_eth_in_wei);
+        out.push_str(",\"two_hop_eth_in_wei\":");
+        push_compact_opt_u256(out, row.two_hop_eth_in_wei);
+        out.push_str(",\"eth_redeemed_wei\":");
+        push_compact_u256(out, row.eth_redeemed_wei);
+        out.push('}');
+    }
+
+    out.push_str(
+        "],\"execution_eligible\":false,\"release_permitted\":false,\
+         \"promotion_evaluated\":false,\"counts_toward_direct_5bps_gate\":false}",
+    );
+}
+
+/// Evaluate a multi-size rETH burn sweep in ONE pass and return a typed
+/// [`RethJointBlockSizeSweepResponse`].
+pub fn evaluate_reth_joint_block_size_sweep(
+    req: &RethJointBlockSizeSweepRequest,
+) -> Result<RethJointBlockSizeSweepResponse, RethJointBlockError> {
+    let sweep = compute_reth_joint_block_size_sweep(req.clone())?;
+    let mut results = Vec::with_capacity(sweep.results.len());
+    for row in sweep.results {
+        let decision_sha256 = std::str::from_utf8(&row.decision_sha256)
+            .map_err(|_| RethJointBlockError::InvalidInput("invalid sha256 utf8".to_owned()))?
+            .to_owned();
+        results.push(RethJointBlockSizeSweepEntry {
+            size_reth_wei: row.size_reth_wei,
+            decision_sha256,
+            has_winner: row.has_winner,
+            winner_route_family: row.winner_route_family,
+            winner_route_id: row.winner_route_id,
+            winner_venue: row.winner_venue,
+            winner_expected_net_profit_wei: row.winner_expected_net_profit_wei,
+            winner_max_bid_capacity_wei: row.winner_max_bid_capacity_wei,
+            winner_policy_max_bribe_wei: row.winner_policy_max_bribe_wei,
+            winner_estimated_gas: row.winner_estimated_gas,
+            direct_best_eth_in_wei: row.direct_best_eth_in_wei,
+            two_hop_eth_in_wei: row.two_hop_eth_in_wei,
+            eth_redeemed_wei: row.eth_redeemed_wei,
+        });
+    }
+    let best = sweep.best_idx.map(|i| &results[i]);
+    let sizes_evaluated = results.len();
+    Ok(RethJointBlockSizeSweepResponse {
+        schema: RETH_JOINT_BLOCK_SIZE_SWEEP_SCHEMA,
+        chain_id: ETHEREUM_MAINNET_CHAIN_ID,
+        block_number: sweep.block_number,
+        base_fee_wei: sweep.base_fee_wei,
+        sizes_evaluated,
+        eligible_sizes_count: sweep.eligible_sizes_count,
+        has_optimal: best.is_some(),
+        best_size_reth_wei: best.map(|b| b.size_reth_wei),
+        best_decision_sha256: best.map(|b| b.decision_sha256.clone()),
+        best_route_family: best.and_then(|b| b.winner_route_family),
+        best_route_id: best.and_then(|b| b.winner_route_id.clone()),
+        best_expected_net_profit_wei: best.and_then(|b| b.winner_expected_net_profit_wei),
+        best_policy_max_bribe_wei: best.and_then(|b| b.winner_policy_max_bribe_wei),
+        results,
+        execution_eligible: false,
+        release_permitted: false,
+        promotion_evaluated: false,
+        counts_toward_direct_5bps_gate: false,
+    })
+}
+
+/// Evaluate a multi-size rETH burn sweep from raw request JSON and return ONLY the compact
+/// zero-float sweep JSON (`oasis.rust-reth-joint-block-size-sweep.v1`).
+pub fn evaluate_reth_joint_block_size_sweep_json(
+    request_json: &str,
+) -> Result<String, RethJointBlockError> {
+    let req: RethJointBlockSizeSweepRequest = serde_json::from_str(request_json)
+        .map_err(|err| RethJointBlockError::InvalidInput(err.to_string()))?;
+    let sweep = compute_reth_joint_block_size_sweep(req)?;
+    let mut out = String::with_capacity(512 + sweep.results.len() * 448);
+    write_size_sweep_json(&mut out, &sweep);
+    Ok(out)
+}
+
+/// FFI wire wrapper emitting `{"ok":true,"result":<size sweep JSON>}` in one pre-sized buffer.
+pub fn evaluate_reth_joint_block_size_sweep_wire_json(
+    request_json: &str,
+) -> Result<String, RethJointBlockError> {
+    let req: RethJointBlockSizeSweepRequest = serde_json::from_str(request_json)
+        .map_err(|err| RethJointBlockError::InvalidInput(err.to_string()))?;
+    let sweep = compute_reth_joint_block_size_sweep(req)?;
+    let mut out = String::with_capacity(544 + sweep.results.len() * 448);
+    out.push_str("{\"ok\":true,\"result\":");
+    write_size_sweep_json(&mut out, &sweep);
     out.push('}');
     Ok(out)
 }
@@ -4074,6 +5088,297 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("unknown field")
+        );
+    }
+
+    fn sample_size_sweep_json(sizes: &[&str]) -> Value {
+        let mut base = sample_request_json();
+        let obj = base.as_object_mut().unwrap();
+        obj.remove("probe_size_reth_wei");
+        obj.remove("stress_base_fees_wei");
+        obj.remove("include_crossovers");
+        obj.insert("sweep_sizes_reth_wei".to_owned(), json!(sizes));
+        obj["wsteth_two_hop"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reth_out_sizes_wei");
+        base
+    }
+
+    #[test]
+    fn joint_block_size_sweep_matches_single_size_verdict_bit_for_bit_and_permutation_invariant() {
+        let sizes_unsorted = [
+            "500000000000000000", // 0.50 rETH (> inventory)
+            "137421900000000000", // custom EIP-4895 predicted size (> inventory)
+            "50000000000000000",  // 0.05 rETH (< inventory)
+            "100000000000000000", // 0.10 rETH (== inventory)
+            "1000000000000000000",
+        ];
+        let mut sweep_val = sample_size_sweep_json(&sizes_unsorted);
+        sweep_val["inventory_reth_wei"] = json!("100000000000000000"); // 0.10 rETH
+        let sweep_json_str = serde_json::to_string(&sweep_val).unwrap();
+        let sweep_req: RethJointBlockSizeSweepRequest =
+            serde_json::from_str(&sweep_json_str).unwrap();
+
+        let sweep = evaluate_reth_joint_block_size_sweep(&sweep_req).unwrap();
+        let wire_json = evaluate_reth_joint_block_size_sweep_json(&sweep_json_str).unwrap();
+        assert!(
+            !wire_json.contains(".0") && !wire_json.contains("e+"),
+            "size sweep JSON must not contain float literals: {wire_json}"
+        );
+
+        assert_eq!(sweep.schema, RETH_JOINT_BLOCK_SIZE_SWEEP_SCHEMA);
+        assert_eq!(sweep.chain_id, ETHEREUM_MAINNET_CHAIN_ID);
+        assert_eq!(sweep.block_number, BLK_NUM);
+        assert_eq!(sweep.sizes_evaluated, 5);
+        assert!(sweep.has_optimal);
+        assert!(!sweep.execution_eligible);
+        assert!(!sweep.release_permitted);
+        assert!(!sweep.promotion_evaluated);
+        assert!(!sweep.counts_toward_direct_5bps_gate);
+
+        // Verify strictly ascending order and exact permutation invariance.
+        let mut sizes_sorted = sizes_unsorted;
+        sizes_sorted.sort_by_key(|s| U256::from_dec_str(s).unwrap());
+        let mut sorted_val = sample_size_sweep_json(&sizes_sorted);
+        sorted_val["inventory_reth_wei"] = json!("100000000000000000");
+        let sorted_wire_json =
+            evaluate_reth_joint_block_size_sweep_json(&serde_json::to_string(&sorted_val).unwrap())
+                .unwrap();
+        assert_eq!(wire_json, sorted_wire_json);
+
+        // Also identical when wsteth_two_hop.reth_out_sizes_wei is explicitly provided.
+        let mut with_wst_sizes = sorted_val.clone();
+        with_wst_sizes["wsteth_two_hop"]["reth_out_sizes_wei"] = json!(sizes_sorted);
+        assert_eq!(
+            wire_json,
+            evaluate_reth_joint_block_size_sweep_json(
+                &serde_json::to_string(&with_wst_sizes).unwrap()
+            )
+            .unwrap()
+        );
+
+        // Every size matches single-size evaluate_reth_joint_block_verdict BIT-FOR-BIT!
+        for (entry, &size_str) in sweep.results.iter().zip(sizes_sorted.iter()) {
+            let q = U256::from_dec_str(size_str).unwrap();
+            assert_eq!(entry.size_reth_wei, q);
+
+            let mut single_val = sample_request_json();
+            single_val["probe_size_reth_wei"] = json!(size_str);
+            single_val["inventory_reth_wei"] = json!("100000000000000000");
+            single_val["wsteth_two_hop"]["reth_out_sizes_wei"] = json!([size_str]);
+            let single_req: RethJointBlockRequest =
+                serde_json::from_str(&serde_json::to_string(&single_val).unwrap()).unwrap();
+            let verdict = evaluate_reth_joint_block_verdict(&single_req).unwrap();
+
+            assert_eq!(entry.decision_sha256, verdict.decision_sha256);
+            assert_eq!(entry.has_winner, verdict.has_winner);
+            assert_eq!(
+                entry.direct_best_eth_in_wei,
+                verdict.winning_quote.direct_best_eth_in_wei
+            );
+            assert_eq!(
+                entry.two_hop_eth_in_wei,
+                verdict.winning_quote.two_hop_probe_eth_in_wei
+            );
+            assert_eq!(
+                entry.eth_redeemed_wei,
+                verdict.winning_quote.eth_redeemed_wei
+            );
+            match verdict.winner {
+                None => {
+                    assert!(entry.winner_route_family.is_none());
+                    assert!(entry.winner_route_id.is_none());
+                    assert!(entry.winner_venue.is_none());
+                    assert!(entry.winner_expected_net_profit_wei.is_none());
+                    assert!(entry.winner_max_bid_capacity_wei.is_none());
+                    assert!(entry.winner_policy_max_bribe_wei.is_none());
+                    assert!(entry.winner_estimated_gas.is_none());
+                }
+                Some(w) => {
+                    assert_eq!(entry.winner_route_family, Some(w.route_family));
+                    assert_eq!(entry.winner_route_id.as_deref(), Some(w.route_id.as_str()));
+                    assert_eq!(entry.winner_venue.as_deref(), Some(w.venue.as_str()));
+                    assert_eq!(
+                        entry.winner_expected_net_profit_wei,
+                        Some(w.expected_net_profit_wei)
+                    );
+                    assert_eq!(
+                        entry.winner_max_bid_capacity_wei,
+                        Some(w.max_bid_capacity_wei)
+                    );
+                    assert_eq!(
+                        entry.winner_policy_max_bribe_wei,
+                        Some(w.policy_max_bribe_wei)
+                    );
+                    assert_eq!(entry.winner_estimated_gas, Some(w.estimated_gas));
+                }
+            }
+        }
+
+        // Verify global best matches deterministic argmax over eligible entries.
+        let best_entry = sweep
+            .results
+            .iter()
+            .filter(|e| e.has_winner)
+            .max_by(|a, b| {
+                a.winner_expected_net_profit_wei
+                    .unwrap()
+                    .cmp(&b.winner_expected_net_profit_wei.unwrap())
+                    .then_with(|| {
+                        a.winner_max_bid_capacity_wei
+                            .unwrap()
+                            .cmp(&b.winner_max_bid_capacity_wei.unwrap())
+                    })
+                    .then_with(|| b.size_reth_wei.cmp(&a.size_reth_wei))
+                    .then_with(|| b.winner_route_id.cmp(&a.winner_route_id))
+            })
+            .unwrap();
+        assert_eq!(sweep.best_size_reth_wei, Some(best_entry.size_reth_wei));
+        assert_eq!(
+            sweep.best_decision_sha256.as_deref(),
+            Some(best_entry.decision_sha256.as_str())
+        );
+        assert_eq!(sweep.best_route_family, best_entry.winner_route_family);
+        assert_eq!(sweep.best_route_id, best_entry.winner_route_id);
+        assert_eq!(
+            sweep.best_expected_net_profit_wei,
+            best_entry.winner_expected_net_profit_wei
+        );
+        assert_eq!(
+            sweep.best_policy_max_bribe_wei,
+            best_entry.winner_policy_max_bribe_wei
+        );
+
+        // Verify zero-optimal case (astronomical min_net_profit_wei).
+        let mut no_opt_val = sample_size_sweep_json(&["50000000000000000", "100000000000000000"]);
+        no_opt_val["min_net_profit_wei"] = json!("999999999999999999999999");
+        let no_opt_str = serde_json::to_string(&no_opt_val).unwrap();
+        let no_opt_req: RethJointBlockSizeSweepRequest = serde_json::from_str(&no_opt_str).unwrap();
+        let no_opt = evaluate_reth_joint_block_size_sweep(&no_opt_req).unwrap();
+        assert_eq!(no_opt.sizes_evaluated, 2);
+        assert_eq!(no_opt.eligible_sizes_count, 0);
+        assert!(!no_opt.has_optimal);
+        assert!(no_opt.best_size_reth_wei.is_none());
+        assert!(no_opt.best_decision_sha256.is_none());
+        assert!(no_opt.best_route_family.is_none());
+        assert!(no_opt.best_route_id.is_none());
+        assert!(no_opt.best_expected_net_profit_wei.is_none());
+        assert!(no_opt.best_policy_max_bribe_wei.is_none());
+        let no_opt_parsed: Value =
+            serde_json::from_str(&evaluate_reth_joint_block_size_sweep_json(&no_opt_str).unwrap())
+                .unwrap();
+        assert_eq!(no_opt_parsed["has_optimal"], false);
+        assert!(no_opt_parsed["best_size_reth_wei"].is_null());
+        assert!(no_opt_parsed["best_decision_sha256"].is_null());
+    }
+
+    #[test]
+    fn joint_block_size_sweep_tiebreak_and_fail_closed_validation() {
+        let mk_entry = |size: u64, net: u64, cap: u64, rid: &str| SweepEntryInternal {
+            size_reth_wei: U256::from_u64(size),
+            decision_sha256: [b'0'; 64],
+            has_winner: true,
+            winner_route_family: Some(RouteFamily::DirectSingle),
+            winner_route_id: Some(rid.to_owned()),
+            winner_venue: Some("v".to_owned()),
+            winner_expected_net_profit_wei: Some(SignedU512::from_u256(U256::from_u64(net))),
+            winner_max_bid_capacity_wei: Some(U512::from_u64(cap)),
+            winner_policy_max_bribe_wei: Some(U512::from_u64(cap)),
+            winner_estimated_gas: Some(150_000),
+            direct_best_eth_in_wei: Some(U256::from_u64(1000)),
+            two_hop_eth_in_wei: None,
+            eth_redeemed_wei: U256::from_u64(2000),
+        };
+        // 1. Higher net profit wins.
+        assert!(is_better_sweep_winner(
+            &mk_entry(200, 101, 50, "z"),
+            &mk_entry(100, 100, 999, "a")
+        ));
+        // 2. Tied net profit -> higher max_bid_capacity_wei wins.
+        assert!(is_better_sweep_winner(
+            &mk_entry(200, 100, 60, "z"),
+            &mk_entry(100, 100, 50, "a")
+        ));
+        // 3. Tied net & capacity -> smaller size_reth_wei wins.
+        assert!(is_better_sweep_winner(
+            &mk_entry(100, 100, 50, "z"),
+            &mk_entry(200, 100, 50, "a")
+        ));
+        assert!(!is_better_sweep_winner(
+            &mk_entry(200, 100, 50, "a"),
+            &mk_entry(100, 100, 50, "z")
+        ));
+        // 4. Tied net, capacity, size -> lexicographically smaller route_id wins.
+        assert!(is_better_sweep_winner(
+            &mk_entry(100, 100, 50, "direct_single:a"),
+            &mk_entry(100, 100, 50, "direct_single:b")
+        ));
+
+        // Fail-closed validation: empty, duplicate, >32, zero, >= 2^127, float, unknown field.
+        let empty = sample_size_sweep_json(&[]);
+        assert!(
+            evaluate_reth_joint_block_size_sweep_json(&serde_json::to_string(&empty).unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("1..=32")
+        );
+
+        let dup = sample_size_sweep_json(&["100000000000000000", "100000000000000000"]);
+        assert!(
+            evaluate_reth_joint_block_size_sweep_json(&serde_json::to_string(&dup).unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+
+        let too_many_owned: Vec<String> = (1..=33u64)
+            .map(|i| (u128::from(i) * 10_000_000_000_000_000u128).to_string())
+            .collect();
+        let too_many_refs: Vec<&str> = too_many_owned.iter().map(String::as_str).collect();
+        let too_many = sample_size_sweep_json(&too_many_refs);
+        assert!(
+            evaluate_reth_joint_block_size_sweep_json(&serde_json::to_string(&too_many).unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("1..=32")
+        );
+
+        let zero_sz = sample_size_sweep_json(&["0"]);
+        assert!(
+            evaluate_reth_joint_block_size_sweep_json(&serde_json::to_string(&zero_sz).unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("1..2^127")
+        );
+
+        let mut bad_float = sample_size_sweep_json(&["100000000000000000"]);
+        bad_float["sweep_sizes_reth_wei"] = json!([1.5]);
+        assert!(
+            evaluate_reth_joint_block_size_sweep_json(&serde_json::to_string(&bad_float).unwrap())
+                .is_err()
+        );
+
+        let mut bad_unknown = sample_size_sweep_json(&["100000000000000000"]);
+        bad_unknown["rogue"] = json!(1);
+        assert!(
+            evaluate_reth_joint_block_size_sweep_json(
+                &serde_json::to_string(&bad_unknown).unwrap()
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("unknown field")
+        );
+
+        let mut bad_compact = sample_size_sweep_json(&["100000000000000000"]);
+        bad_compact["wsteth_two_hop"]["compact_wire"] = json!(true);
+        assert!(
+            evaluate_reth_joint_block_size_sweep_json(
+                &serde_json::to_string(&bad_compact).unwrap()
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("unknown field")
         );
     }
 }
