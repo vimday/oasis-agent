@@ -1244,6 +1244,91 @@ def _build_joint_block_rust_parity(
     }
 
 
+def _build_joint_verdict_rust_parity(
+    raw: Any,
+    *,
+    blocks_evaluated: int,
+    label: str,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    if raw.get("mode") != "shadow":
+        raise ValueError(f"{label}.mode must be 'shadow'")
+    _require_wave_non_authority(raw, label)
+
+    blocks_compared = _req_nonneg_int(raw, "blocks_compared", label)
+    if blocks_compared > blocks_evaluated:
+        raise ValueError(f"{label}.blocks_compared exceeds blocks_evaluated")
+    blocks_all_exact = _req_nonneg_int(raw, "blocks_all_exact", label)
+    if blocks_all_exact > blocks_compared:
+        raise ValueError(f"{label}.blocks_all_exact exceeds blocks_compared")
+    expected_mismatched = blocks_compared - blocks_all_exact
+    blocks_mismatched = _req_nonneg_int(raw, "blocks_mismatched", label)
+    if blocks_mismatched != expected_mismatched:
+        raise ValueError(f"{label}.blocks_mismatched conflicts with blocks_compared")
+
+    total_stress_verdicts_compared = _req_nonneg_int(raw, "total_stress_verdicts_compared", label)
+    total_crossovers_compared = _req_nonneg_int(raw, "total_crossovers_compared", label)
+    if blocks_compared == 0 and (
+        total_stress_verdicts_compared != 0 or total_crossovers_compared != 0
+    ):
+        raise ValueError(f"{label} comparison counts must be 0 when blocks_compared=0")
+
+    total_mismatches = _req_nonneg_int(raw, "total_mismatches", label)
+    if (blocks_mismatched > 0) != (total_mismatches > 0):
+        raise ValueError(f"{label}.total_mismatches conflicts with blocks_mismatched")
+    if total_mismatches < blocks_mismatched:
+        raise ValueError(f"{label}.total_mismatches is below blocks_mismatched")
+
+    all_exact_matched = _req_bool(raw, "all_exact_matched", label)
+    expected_all = blocks_compared > 0 and blocks_mismatched == 0 and total_mismatches == 0
+    if all_exact_matched is not expected_all:
+        raise ValueError(f"{label}.all_exact_matched conflicts with parity counts")
+
+    median_python_us = _req_nonneg_int(raw, "median_python_us", label)
+    median_rust_us = _req_nonneg_int(raw, "median_rust_us", label)
+    total_python_us = _req_nonneg_int(raw, "total_python_us", label)
+    total_rust_us = _req_nonneg_int(raw, "total_rust_us", label)
+    if blocks_compared == 0 and any(
+        val != 0 for val in (median_python_us, median_rust_us, total_python_us, total_rust_us)
+    ):
+        raise ValueError(f"{label} timings must be 0 when blocks_compared=0")
+    if median_python_us > total_python_us or median_rust_us > total_rust_us:
+        raise ValueError(f"{label} median latency exceeds total latency")
+
+    speedup_ratio = _parse_opt_int_speedup_ratio(raw.get("speedup_ratio"), f"{label}.speedup_ratio")
+    if total_rust_us == 0:
+        if speedup_ratio is not None:
+            raise ValueError(f"{label}.speedup_ratio must be null when total_rust_us=0")
+    else:
+        if speedup_ratio is None:
+            raise ValueError(f"{label}.speedup_ratio must be present when total_rust_us>0")
+        if total_python_us > 0 and speedup_ratio["numerator"] < 1:
+            raise ValueError(f"{label}.speedup_ratio.numerator must be >= 1 when total_python_us>0")
+        if total_python_us == 0 and speedup_ratio["numerator"] != 0:
+            raise ValueError(f"{label}.speedup_ratio.numerator must be 0 when total_python_us=0")
+
+    return {
+        "mode": "shadow",
+        "blocks_compared": blocks_compared,
+        "blocks_all_exact": blocks_all_exact,
+        "blocks_mismatched": blocks_mismatched,
+        "total_stress_verdicts_compared": total_stress_verdicts_compared,
+        "total_crossovers_compared": total_crossovers_compared,
+        "total_mismatches": total_mismatches,
+        "all_exact_matched": all_exact_matched,
+        "median_python_us": median_python_us,
+        "median_rust_us": median_rust_us,
+        "total_python_us": total_python_us,
+        "total_rust_us": total_rust_us,
+        "speedup_ratio": speedup_ratio,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def _build_route_arbiter_rust_parity(
     raw: Any,
     *,
@@ -1262,14 +1347,17 @@ def _build_route_arbiter_rust_parity(
     raw_two_hop = raw.get("two_hop")
     raw_arbiter = raw.get("arbiter")
     raw_joint_block = raw.get("joint_block")
+    raw_joint_verdict = raw.get("joint_verdict")
     if (
         raw_direct is None
         and raw_two_hop is None
         and raw_arbiter is None
         and raw_joint_block is None
+        and raw_joint_verdict is None
     ):
         raise ValueError(
-            f"{label} must include direct, two_hop, arbiter, and/or joint_block telemetry"
+            f"{label} must include direct, two_hop, arbiter, joint_block, and/or joint_verdict "
+            "telemetry"
         )
 
     direct = (
@@ -1300,17 +1388,26 @@ def _build_route_arbiter_rust_parity(
         if raw_joint_block is not None
         else None
     )
+    joint_verdict = (
+        _build_joint_verdict_rust_parity(
+            raw_joint_verdict, blocks_evaluated=blocks_evaluated, label=f"{label}.joint_verdict"
+        )
+        if raw_joint_verdict is not None
+        else None
+    )
     expected_all_matched = (
         (direct["all_zero_wei_matched"] if direct is not None else True)
         and (two_hop["all_zero_wei_matched"] if two_hop is not None else True)
         and (arbiter["all_exact_sha256_matched"] if arbiter is not None else True)
         and (joint_block["all_exact_matched"] if joint_block is not None else True)
+        and (joint_verdict["all_exact_matched"] if joint_verdict is not None else True)
     )
     expected_mismatches = (
         (direct["total_mismatches"] if direct is not None else 0)
         + (two_hop["total_mismatches"] if two_hop is not None else 0)
         + (arbiter["total_mismatches"] if arbiter is not None else 0)
         + (joint_block["total_mismatches"] if joint_block is not None else 0)
+        + (joint_verdict["total_mismatches"] if joint_verdict is not None else 0)
     )
     all_matched = _req_bool(raw, "all_matched", label)
     if all_matched is not expected_all_matched:
@@ -1334,6 +1431,8 @@ def _build_route_arbiter_rust_parity(
         out["direct"] = direct
     if joint_block is not None:
         out["joint_block"] = joint_block
+    if joint_verdict is not None:
+        out["joint_verdict"] = joint_verdict
     return out
 
 

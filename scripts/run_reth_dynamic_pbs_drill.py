@@ -187,8 +187,10 @@ _DEFAULT_BUNDLE_GAS_LIMIT: Final[int] = 1_000_000
 _ADMITTED_FEE_MULTIPLIER_BPS: Final[int] = 11_250
 _ZERO_ADDRESS: Final[str] = "0x0000000000000000000000000000000000000000"
 _MAX_INT128: Final[int] = (1 << 127) - 1
+_MAX_UINT96: Final[int] = (1 << 96) - 1
 _MAX_UINT64: Final[int] = (1 << 64) - 1
 _EKUBO_IS_TOKEN1_BIT: Final[int] = 1 << 31
+_SUPPORTED_INVENTORY_CALL_STYLES: Final[tuple[str, ...]] = ("exact", "packed")
 
 _DIRECT_EKUBO_POOL_CONFIG_HEX: Final[str] = (
     "0x00000000000000000000000000000000000000000020c49ba5e353f7800003e8"
@@ -202,6 +204,12 @@ _ERR_INSUFFICIENT_BURN_PROCEEDS_SELECTOR: Final[str] = (
 _INVENTORY_EXACT_TUPLE_ABI: Final[str] = "(uint64,uint256,uint256,uint256,uint256,address[])"
 _INVENTORY_EXACT_SELECTOR: Final[bytes] = keccak(
     f"executeInventoryBurnExact({_INVENTORY_EXACT_TUPLE_ABI})".encode("ascii")
+)[:4]
+_INVENTORY_PACKED_SELECTOR: Final[bytes] = keccak(b"executeInventoryBurnPacked(uint256,uint256)")[
+    :4
+]
+_INVENTORY_PACKED1_SELECTOR: Final[bytes] = keccak(
+    b"executeInventoryBurnPacked1(uint256,uint256,address)"
 )[:4]
 _INVENTORY_MAX_MINIPOOLS: Final[int] = 8
 _INVENTORY_REQUIRED_SETUP_FNS: Final[frozenset[str]] = frozenset(
@@ -373,6 +381,82 @@ def encode_inventory_burn_exact_calldata(
         [(dl, burn, min_eth, bribe, min_net, mps)],
     )
     return "0x" + (_INVENTORY_EXACT_SELECTOR + encoded).hex()
+
+
+def pack_inventory_burn_words(
+    *,
+    deadline: int,
+    reth_burn_wei: int,
+    min_eth_out_wei: int,
+    bribe_wei: int,
+    min_net_eth_after_bribe_wei: int,
+) -> tuple[int, int]:
+    """Pack inventory burn parameters into canonical ``(word0, word1)`` uint256 words.
+
+    Validates strict integer bit-width bounds fail-closed before shifting so zero truncation
+    can occur and upper reserved bits ``word1[160..255]`` are guaranteed zero:
+    - ``word0 = reth_burn_wei | (min_eth_out_wei << 96) | (bribe_wei << 192)``
+    - ``word1 = min_net_eth_after_bribe_wei | (deadline << 96)``
+    """
+    burn = _require_strict_int(reth_burn_wei, "reth_burn_wei", low=1, high=_MAX_UINT96)
+    min_eth = _require_strict_int(min_eth_out_wei, "min_eth_out_wei", low=0, high=_MAX_UINT96)
+    bribe = _require_strict_int(bribe_wei, "bribe_wei", low=0, high=_MAX_UINT64)
+    min_net = _require_strict_int(
+        min_net_eth_after_bribe_wei,
+        "min_net_eth_after_bribe_wei",
+        low=0,
+        high=_MAX_UINT96,
+    )
+    dl = _require_strict_int(deadline, "deadline", low=0, high=_MAX_UINT64)
+    word0 = burn | (min_eth << 96) | (bribe << 192)
+    word1 = min_net | (dl << 96)
+    if (word1 >> 160) != 0:
+        raise ValueError("packed word1 reserved upper bits [160..255] must be zero")
+    return word0, word1
+
+
+def encode_inventory_burn_packed_calldata(
+    *,
+    deadline: int,
+    reth_burn_wei: int,
+    min_eth_out_wei: int,
+    bribe_wei: int,
+    min_net_eth_after_bribe_wei: int,
+    minipools: Sequence[str] = (),
+) -> str:
+    """Pure-integer ABI encoder for `executeInventoryBurnPacked` (68B) / `Packed1` (100B)."""
+    if isinstance(minipools, (str, bytes)):
+        raise TypeError("minipools must be a sequence of addresses, not str/bytes")
+    word0, word1 = pack_inventory_burn_words(
+        deadline=deadline,
+        reth_burn_wei=reth_burn_wei,
+        min_eth_out_wei=min_eth_out_wei,
+        bribe_wei=bribe_wei,
+        min_net_eth_after_bribe_wei=min_net_eth_after_bribe_wei,
+    )
+    mps = [Web3.to_checksum_address(normalize_address(addr)) for addr in minipools]
+    if len(mps) > 1:
+        raise ValueError(
+            f"packed inventory burn supports at most 1 minipool (0d or 1d); got {len(mps)}"
+        )
+    if len(mps) == 1:
+        if normalize_address(mps[0]) == _ZERO_ADDRESS:
+            raise ValueError("minipools must not contain the zero address")
+        encoded = abi_encode(["uint256", "uint256", "address"], [word0, word1, mps[0]])
+        return "0x" + (_INVENTORY_PACKED1_SELECTOR + encoded).hex()
+    encoded = abi_encode(["uint256", "uint256"], [word0, word1])
+    return "0x" + (_INVENTORY_PACKED_SELECTOR + encoded).hex()
+
+
+def _contract_abi_has_function(contract: Any, fn_name: str) -> bool:
+    """Return True iff ``contract.abi`` declares a function named ``fn_name``."""
+    abi = getattr(contract, "abi", None)
+    if not isinstance(abi, Sequence) or isinstance(abi, (str, bytes)):
+        return False
+    return any(
+        isinstance(item, Mapping) and item.get("type") == "function" and item.get("name") == fn_name
+        for item in abi
+    )
 
 
 def select_non_dex_reth_donor(
@@ -593,13 +677,19 @@ def execute_and_verify_inventory_burn_on_w3(
     scen_base_fee_wei: int,
     access_list_used: Sequence[Mapping[str, Any]],
     path_name: str = "executeInventoryBurnExact",
+    calldata_bytes: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], bool]:
-    """Execute a signed ``executeInventoryBurnExact`` tx and verify 0-wei residuals & sentinel."""
+    """Execute a signed inventory burn tx and verify 0-wei residuals & warm dust sentinel."""
     probe_size = _require_strict_int(probe_size_reth_wei, "probe_size_reth_wei", low=1)
     min_eth_out = _require_strict_int(min_eth_out_wei, "min_eth_out_wei", low=0)
     resolved_bribe = _require_strict_int(bribe_wei, "bribe_wei", low=0)
     sentinel_wei = _require_strict_int(min_dust_sentinel_wei, "min_dust_sentinel_wei", low=1)
     scen_base_fee = _require_strict_int(scen_base_fee_wei, "scen_base_fee_wei", low=1)
+    validated_calldata_bytes = (
+        None
+        if calldata_bytes is None
+        else _require_strict_int(calldata_bytes, "calldata_bytes", low=4)
+    )
 
     inv_exec_cs = Web3.to_checksum_address(normalize_address(inventory_executor_cs))
     op_cs = Web3.to_checksum_address(normalize_address(operator_cs))
@@ -698,6 +788,11 @@ def execute_and_verify_inventory_burn_on_w3(
     execution_dict: dict[str, Any] = {
         "executed_on_fork": True,
         "path": path_name,
+        **(
+            {"calldata_bytes": validated_calldata_bytes}
+            if validated_calldata_bytes is not None
+            else {}
+        ),
         "tx_hash": tx_hash_hex,
         "block_number": int(receipt["blockNumber"]),
         "status": status,
@@ -755,6 +850,7 @@ def validate_dynamic_drill_params(
     revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
     verify_both_atomic_paths: bool = False,
     execute_inventory_onchain: bool = False,
+    inventory_call_style: Literal["exact", "packed"] = "exact",
 ) -> dict[str, Any]:
     """Fail-closed validation of all dynamic drill CLI parameters before launching Anvil."""
     if anvil_backend not in ("local", "docker"):
@@ -764,6 +860,14 @@ def validate_dynamic_drill_params(
     if hardfork not in _SUPPORTED_HARDFORKS:
         raise ValueError(
             f"unsupported hardfork: {hardfork!r}; expected one of {_SUPPORTED_HARDFORKS}"
+        )
+    if (
+        type(inventory_call_style) is not str
+        or inventory_call_style not in _SUPPORTED_INVENTORY_CALL_STYLES
+    ):
+        raise ValueError(
+            f"unsupported inventory_call_style: {inventory_call_style!r}; "
+            f"expected one of {_SUPPORTED_INVENTORY_CALL_STYLES}"
         )
     if type(auto_bracket_crossover) is not bool:
         raise TypeError("auto_bracket_crossover must be a strict bool")
@@ -821,6 +925,22 @@ def validate_dynamic_drill_params(
             raise ValueError("minipools must not contain the zero address")
         normalized_minipools.append(addr)
 
+    if inventory_call_style == "packed":
+        if len(normalized_minipools) > 1:
+            raise ValueError(
+                "inventory_call_style='packed' supports at most 1 minipool (0d or 1d); "
+                f"got {len(normalized_minipools)}"
+            )
+        if probe_size > _MAX_UINT96:
+            raise ValueError(
+                "inventory_call_style='packed' requires probe_size_reth_wei < 2**96; "
+                f"got {probe_size}"
+            )
+        if bribe > _MAX_UINT64:
+            raise ValueError(
+                f"inventory_call_style='packed' requires bribe_wei < 2**64; got {bribe}"
+            )
+
     if execute_inventory_onchain:
         if inv_reth <= probe_size:
             raise ValueError(
@@ -862,6 +982,7 @@ def validate_dynamic_drill_params(
         "revert_share_of_miss_bps": revert_share,
         "verify_both_atomic_paths": verify_both_atomic_paths,
         "execute_inventory_onchain": execute_inventory_onchain,
+        "inventory_call_style": inventory_call_style,
         "policy": policy,
     }
 
@@ -1192,6 +1313,7 @@ def run_dynamic_pbs_drill_on_w3(
     revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
     verify_both_atomic_paths: bool = False,
     execute_inventory_onchain: bool = False,
+    inventory_call_style: Literal["exact", "packed"] = "exact",
     inventory_donor_candidates: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Execute the multi-regime dynamic arbiter -> PBS Osaka Anvil drill on an active ``Web3``."""
@@ -1220,6 +1342,7 @@ def run_dynamic_pbs_drill_on_w3(
         revert_share_of_miss_bps=revert_share_of_miss_bps,
         verify_both_atomic_paths=verify_both_atomic_paths,
         execute_inventory_onchain=execute_inventory_onchain,
+        inventory_call_style=inventory_call_style,
     )
     fast_lag: int = validated["fast_inclusion_lag_blocks"]
     slow_lag: int = validated["slow_inclusion_lag_blocks"]
@@ -1938,31 +2061,71 @@ def run_dynamic_pbs_drill_on_w3(
 
             if mode_str == "inventory":
                 min_net_inv = max(1, eth_redeemed_wei - resolved_bribe)
-                calldata = encode_inventory_burn_exact_calldata(
-                    deadline=deadline,
-                    reth_burn_wei=probe_size,
-                    min_eth_out_wei=eth_redeemed_wei,
-                    bribe_wei=resolved_bribe,
-                    min_net_eth_after_bribe_wei=min_net_inv,
-                    minipools=resolved_minipools,
-                )
-                if inv_exec_contract is not None:
-                    expected_abi_calldata = _encode_calldata(
-                        inv_exec_contract.functions.executeInventoryBurnExact(
-                            (
-                                deadline,
-                                probe_size,
-                                eth_redeemed_wei,
-                                resolved_bribe,
-                                min_net_inv,
-                                checksum_minipools,
+                inv_call_style: Literal["exact", "packed"] = validated["inventory_call_style"]
+                if inv_call_style == "packed":
+                    inv_path_name = (
+                        "executeInventoryBurnPacked1"
+                        if len(resolved_minipools) == 1
+                        else "executeInventoryBurnPacked"
+                    )
+                    word0, word1 = pack_inventory_burn_words(
+                        deadline=deadline,
+                        reth_burn_wei=probe_size,
+                        min_eth_out_wei=eth_redeemed_wei,
+                        bribe_wei=resolved_bribe,
+                        min_net_eth_after_bribe_wei=min_net_inv,
+                    )
+                    calldata = encode_inventory_burn_packed_calldata(
+                        deadline=deadline,
+                        reth_burn_wei=probe_size,
+                        min_eth_out_wei=eth_redeemed_wei,
+                        bribe_wei=resolved_bribe,
+                        min_net_eth_after_bribe_wei=min_net_inv,
+                        minipools=resolved_minipools,
+                    )
+                    if inv_exec_contract is not None and _contract_abi_has_function(
+                        inv_exec_contract, inv_path_name
+                    ):
+                        fn_builder = getattr(inv_exec_contract.functions, inv_path_name)
+                        contract_fn = (
+                            fn_builder(word0, word1, checksum_minipools[0])
+                            if len(checksum_minipools) == 1
+                            else fn_builder(word0, word1)
+                        )
+                        expected_abi_calldata = _encode_calldata(contract_fn)
+                        if expected_abi_calldata.lower() != calldata.lower():
+                            raise RuntimeError(
+                                "encode_inventory_burn_packed_calldata diverged from "
+                                f"Solidity ABI ({inv_path_name})"
+                            )
+                else:
+                    inv_path_name = "executeInventoryBurnExact"
+                    calldata = encode_inventory_burn_exact_calldata(
+                        deadline=deadline,
+                        reth_burn_wei=probe_size,
+                        min_eth_out_wei=eth_redeemed_wei,
+                        bribe_wei=resolved_bribe,
+                        min_net_eth_after_bribe_wei=min_net_inv,
+                        minipools=resolved_minipools,
+                    )
+                    if inv_exec_contract is not None:
+                        expected_abi_calldata = _encode_calldata(
+                            inv_exec_contract.functions.executeInventoryBurnExact(
+                                (
+                                    deadline,
+                                    probe_size,
+                                    eth_redeemed_wei,
+                                    resolved_bribe,
+                                    min_net_inv,
+                                    checksum_minipools,
+                                )
                             )
                         )
-                    )
-                    if expected_abi_calldata.lower() != calldata.lower():
-                        raise RuntimeError(
-                            "encode_inventory_burn_exact_calldata diverged from Solidity ABI"
-                        )
+                        if expected_abi_calldata.lower() != calldata.lower():
+                            raise RuntimeError(
+                                "encode_inventory_burn_exact_calldata diverged from Solidity ABI"
+                            )
+                calldata_byte_len = len(bytes.fromhex(calldata.removeprefix("0x")))
                 access_list = []
                 if validated["execute_inventory_onchain"] and use_access_list:
                     access_list = _build_inventory_access_list(
@@ -2008,7 +2171,8 @@ def run_dynamic_pbs_drill_on_w3(
                         "envelope": env,
                         "raw_bytes": raw_bytes,
                         "access_list": access_list,
-                        "path": "executeInventoryBurnExact",
+                        "path": inv_path_name,
+                        "calldata_bytes": calldata_byte_len,
                         "intent_calldata_parity": None,
                     }
                 )
@@ -2396,6 +2560,11 @@ def run_dynamic_pbs_drill_on_w3(
                 inv_built_env: PbsBundleEnvelope = built_state["envelope"]
                 inv_raw_bytes: bytes = built_state["raw_bytes"]
                 inv_access_list: list[dict[str, Any]] = built_state["access_list"]
+                inv_calldata_bytes = (
+                    int(built_state["calldata_bytes"])
+                    if validated["inventory_call_style"] == "packed"
+                    else None
+                )
                 execution_dict, sim_verdict_dict, inv_exec_ok = (
                     execute_and_verify_inventory_burn_on_w3(
                         w3,
@@ -2414,6 +2583,7 @@ def run_dynamic_pbs_drill_on_w3(
                         scen_base_fee_wei=scen_base_fee,
                         access_list_used=inv_access_list,
                         path_name=str(built_state["path"]),
+                        calldata_bytes=inv_calldata_bytes,
                     )
                 )
                 execution_dict["both_competing_atomic_routes_blocked"] = both_atomic_blocked
@@ -2432,6 +2602,11 @@ def run_dynamic_pbs_drill_on_w3(
                 execution_dict = {
                     "executed_on_fork": False,
                     "path": built_state["path"],
+                    **(
+                        {"calldata_bytes": int(built_state["calldata_bytes"])}
+                        if validated["inventory_call_style"] == "packed"
+                        else {}
+                    ),
                     "inventory_envelope_validated": True,
                     "state_block_unchanged": state_unchanged,
                     "both_competing_atomic_routes_blocked": both_atomic_blocked,
@@ -2716,6 +2891,11 @@ def run_dynamic_pbs_drill_on_w3(
             "inventory_reth_wei": str(inv_reth_avail),
             "inventory_refill_cost_bps": refill_bps,
             "auto_bracket_crossover": validated["auto_bracket_crossover"],
+            **(
+                {"inventory_call_style": "packed"}
+                if validated["inventory_call_style"] == "packed"
+                else {}
+            ),
         },
         **(
             {
@@ -2855,6 +3035,7 @@ def run_reth_dynamic_pbs_drill(
     revert_share_of_miss_bps: int = DEFAULT_REVERT_SHARE_OF_MISS_BPS,
     verify_both_atomic_paths: bool = False,
     execute_inventory_onchain: bool = False,
+    inventory_call_style: Literal["exact", "packed"] = "exact",
 ) -> dict[str, Any]:
     """Validate parameters, spin up loopback Osaka Anvil fork, run regimes, write JSON."""
     validated = validate_dynamic_drill_params(
@@ -2880,6 +3061,7 @@ def run_reth_dynamic_pbs_drill(
         revert_share_of_miss_bps=revert_share_of_miss_bps,
         verify_both_atomic_paths=verify_both_atomic_paths,
         execute_inventory_onchain=execute_inventory_onchain,
+        inventory_call_style=inventory_call_style,
     )
     active_rust_bridge: RustArbiterBridge | None = (
         init_rust_arbiter_bridge() if validated["rust_arbiter_verify"] else None
@@ -2935,6 +3117,7 @@ def run_reth_dynamic_pbs_drill(
             revert_share_of_miss_bps=validated["revert_share_of_miss_bps"],
             verify_both_atomic_paths=validated["verify_both_atomic_paths"],
             execute_inventory_onchain=validated["execute_inventory_onchain"],
+            inventory_call_style=validated["inventory_call_style"],
         )
     finally:
         commands.stop_anvil(proc, container_name)
@@ -3045,9 +3228,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help=(
             "Opt-in: deploy OasisInventoryBurnExecutor, fund from a non-DEX Ethereum Mainnet "
-            "rETH vault before snapshotting, and execute executeInventoryBurnExact on Osaka "
+            "rETH vault before snapshotting, and execute executeInventoryBurnExact (or "
+            "executeInventoryBurnPacked / Packed1 with --inventory-call-style packed) on Osaka "
             "Anvil in regime_high_base_fee_inventory with 0-wei residual and warm dust sentinel "
             "verification."
+        ),
+    )
+    parser.add_argument(
+        "--inventory-call-style",
+        choices=_SUPPORTED_INVENTORY_CALL_STYLES,
+        default="exact",
+        help=(
+            "Inventory burn calldata encoding: 'exact' (Wave 38 default, "
+            "executeInventoryBurnExact) or 'packed' (executeInventoryBurnPacked 68B 0d / "
+            "executeInventoryBurnPacked1 100B 1d)."
         ),
     )
     parser.add_argument("--out", type=Path, required=True)
@@ -3085,6 +3279,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         revert_share_of_miss_bps=args.revert_share_of_miss_bps,
         verify_both_atomic_paths=args.verify_both_atomic_paths,
         execute_inventory_onchain=args.execute_inventory_onchain,
+        inventory_call_style=args.inventory_call_style,
     )
     print(
         f"Dynamic PBS drill complete: schema={report['schema']} "

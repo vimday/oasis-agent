@@ -72,9 +72,11 @@ from scripts.run_reth_dynamic_pbs_drill import (
     build_arg_parser,
     deploy_and_configure_inventory_executor,
     encode_inventory_burn_exact_calldata,
+    encode_inventory_burn_packed_calldata,
     execute_and_verify_inventory_burn_on_w3,
     fund_inventory_executor_reth_from_non_dex_donor,
     main,
+    pack_inventory_burn_words,
     run_dynamic_pbs_drill_on_w3,
     select_non_dex_reth_donor,
     validate_dynamic_drill_params,
@@ -97,6 +99,8 @@ _ATOMIC_TWOHOP_SELECTOR = keccak(
 _INVENTORY_EXACT_SELECTOR = keccak(
     b"executeInventoryBurnExact((uint64,uint256,uint256,uint256,uint256,address[]))"
 )[:4]
+_INVENTORY_PACKED_SELECTOR = keccak(b"executeInventoryBurnPacked(uint256,uint256)")[:4]
+_INVENTORY_PACKED1_SELECTOR = keccak(b"executeInventoryBurnPacked1(uint256,uint256,address)")[:4]
 
 
 def _minimal_atomic_abi() -> list[dict[str, Any]]:
@@ -272,8 +276,8 @@ def _minimal_atomic_abi() -> list[dict[str, Any]]:
     ]
 
 
-def _minimal_inventory_abi() -> list[dict[str, Any]]:
-    return [
+def _minimal_inventory_abi(*, include_packed: bool = False) -> list[dict[str, Any]]:
+    abi: list[dict[str, Any]] = [
         {
             "type": "constructor",
             "inputs": [
@@ -368,6 +372,33 @@ def _minimal_inventory_abi() -> list[dict[str, Any]]:
             "stateMutability": "nonpayable",
         },
     ]
+    if include_packed:
+        abi.extend(
+            [
+                {
+                    "type": "function",
+                    "name": "executeInventoryBurnPacked",
+                    "inputs": [
+                        {"name": "word0", "type": "uint256"},
+                        {"name": "word1", "type": "uint256"},
+                    ],
+                    "outputs": [{"name": "ethReceived", "type": "uint256"}],
+                    "stateMutability": "nonpayable",
+                },
+                {
+                    "type": "function",
+                    "name": "executeInventoryBurnPacked1",
+                    "inputs": [
+                        {"name": "word0", "type": "uint256"},
+                        {"name": "word1", "type": "uint256"},
+                        {"name": "minipool", "type": "address"},
+                    ],
+                    "outputs": [{"name": "ethReceived", "type": "uint256"}],
+                    "stateMutability": "nonpayable",
+                },
+            ]
+        )
+    return abi
 
 
 def _write_fake_artifacts(
@@ -375,6 +406,7 @@ def _write_fake_artifacts(
     *,
     include_inventory: bool = True,
     inventory_bytecode: str = "0x6080604052",
+    include_packed_abi: bool = False,
 ) -> None:
     atomic_path = root / "OasisAtomicRethBurnExecutor.sol" / "OasisAtomicRethBurnExecutor.json"
     atomic_path.parent.mkdir(parents=True, exist_ok=True)
@@ -393,7 +425,7 @@ def _write_fake_artifacts(
         inv_path.write_text(
             json.dumps(
                 {
-                    "abi": _minimal_inventory_abi(),
+                    "abi": _minimal_inventory_abi(include_packed=include_packed_abi),
                     "bytecode": {"object": inventory_bytecode},
                 }
             ),
@@ -577,6 +609,9 @@ class _MockThreePathWeb3:
         self.inv_max_bribe_wei: int = DEFAULT_MAX_BRIBE_WEI
         self.atomic_max_bribe_wei: int = DEFAULT_MAX_BRIBE_WEI
         self.inv_setup_calls: list[str] = []
+        self.last_inv_selector: bytes | None = None
+        self.last_inv_calldata_bytes: int | None = None
+        self.last_inv_packed_minipool: str | None = None
 
         self.provider = _MockProvider(self)
         self.eth = _MockEth(self)
@@ -1043,15 +1078,54 @@ class _MockEth:
             }
             return tx_hash
 
-        # Inventory exact burn execution
-        if to_norm == self._host.deployed_inventory_addr and sel == _INVENTORY_EXACT_SELECTOR:
-            (decoded_tuple,) = abi_decode(
-                ["(uint64,uint256,uint256,uint256,uint256,address[])"],
-                data_bytes[4:],
-            )
-            _dl, burn_amt, _min_eth_out, bribe_amt, _min_net, _mps = decoded_tuple
-            burn_i = int(burn_amt)
-            bribe_i = int(bribe_amt)
+        # Inventory exact or packed burn execution
+        if to_norm == self._host.deployed_inventory_addr and sel in (
+            _INVENTORY_EXACT_SELECTOR,
+            _INVENTORY_PACKED_SELECTOR,
+            _INVENTORY_PACKED1_SELECTOR,
+        ):
+            self._host.last_inv_selector = sel
+            self._host.last_inv_calldata_bytes = len(data_bytes)
+            self._host.last_inv_packed_minipool = None
+            if sel == _INVENTORY_EXACT_SELECTOR:
+                (decoded_tuple,) = abi_decode(
+                    ["(uint64,uint256,uint256,uint256,uint256,address[])"],
+                    data_bytes[4:],
+                )
+                _dl, burn_amt, _min_eth_out, bribe_amt, _min_net, _mps = decoded_tuple
+                burn_i = int(burn_amt)
+                bribe_i = int(bribe_amt)
+            else:
+                if sel == _INVENTORY_PACKED_SELECTOR:
+                    if len(data_bytes) != 68:
+                        raise RuntimeError(
+                            f"packed 0d calldata must be 68 bytes, got {len(data_bytes)}"
+                        )
+                    word0_raw, word1_raw = abi_decode(["uint256", "uint256"], data_bytes[4:])
+                else:
+                    if len(data_bytes) != 100:
+                        raise RuntimeError(
+                            f"packed 1d calldata must be 100 bytes, got {len(data_bytes)}"
+                        )
+                    word0_raw, word1_raw, mp_raw = abi_decode(
+                        ["uint256", "uint256", "address"], data_bytes[4:]
+                    )
+                    mp_norm = normalize_address(str(mp_raw))
+                    if mp_norm == "0x0000000000000000000000000000000000000000":
+                        raise RuntimeError("packed 1d minipool must not be zero address")
+                    if (
+                        self._host.inv_allowlist_enforced
+                        and mp_norm not in self._host.inv_approved_minipools
+                    ):
+                        raise RuntimeError(f"packed 1d minipool {mp_norm} not approved")
+                    self._host.last_inv_packed_minipool = mp_norm
+                word0 = int(word0_raw)
+                word1 = int(word1_raw)
+                if (word1 >> 160) != 0:
+                    raise RuntimeError("packed word1 reserved upper bits [160..255] non-zero")
+                mask96 = (1 << 96) - 1
+                burn_i = word0 & mask96
+                bribe_i = word0 >> 192
             base_fee = (
                 self._host.next_base_fee_wei
                 if self._host.inv_block_base_fee_override is None
@@ -1806,6 +1880,421 @@ def test_run_dynamic_pbs_drill_on_w3_3path_fails_closed_on_inventory_residual_ta
     assert report["summary"]["all_three_paths_executed_onchain"] is False
     assert "executed_inventory_gas_used" not in report["summary"]
     assert report["summary"]["inventory_regime_validated"] is False
+
+
+# ---------------------------------------------------------------------------
+# 4b. Wave 39 --inventory-call-style packed (68B 0d / 100B 1d) tests
+# ---------------------------------------------------------------------------
+
+
+def test_cli_inventory_call_style_default_exact_and_main_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parser = build_arg_parser()
+    out_file = tmp_path / "drill_packed.json"
+
+    args_default = parser.parse_args(["--out", str(out_file)])
+    assert args_default.inventory_call_style == "exact"
+
+    args_packed = parser.parse_args(["--inventory-call-style", "packed", "--out", str(out_file)])
+    assert args_packed.inventory_call_style == "packed"
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--inventory-call-style", "legacy", "--out", str(out_file)])
+
+    captured: dict[str, Any] = {}
+
+    def _fake_runner(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {
+            "schema": DRILL_SCHEMA,
+            "all_scenarios_passed": True,
+            "all_invariants_passed": True,
+            "self_bid_collisions_admitted": 0,
+            "summary": {
+                "selected_executor_modes": ["atomic_wsteth_two_hop", "atomic_ekubo", "inventory"]
+            },
+            "report_sha256": "0" * 64,
+        }
+
+    monkeypatch.setattr(
+        "scripts.run_reth_dynamic_pbs_drill.run_reth_dynamic_pbs_drill", _fake_runner
+    )
+    rc = main(
+        [
+            "--execute-inventory-onchain",
+            "--inventory-call-style",
+            "packed",
+            "--out",
+            str(out_file),
+        ]
+    )
+    assert rc == 0
+    assert captured["execute_inventory_onchain"] is True
+    assert captured["inventory_call_style"] == "packed"
+
+
+def test_validate_dynamic_drill_params_inventory_call_style_fail_closed() -> None:
+    base_kwargs: dict[str, Any] = {
+        "anvil_backend": "local",
+        "hardfork": "osaka",
+        "fork_url": "https://eth.drpc.org",
+        "fork_block": 26_715_160,
+        "fund_reth_collateral_wei": 200_000_000_000_000_000,
+        "probe_size_reth_wei": _PROBE_SIZE_WEI,
+        "bribe_wei": _BRIBE_WEI,
+        "inventory_reth_wei": _INVENTORY_RETH_WEI,
+        "inventory_refill_cost_bps": 5,
+        "low_base_fee_wei": 10_000_000,
+        "normal_base_fee_wei": 100_000_000,
+        "high_base_fee_wei": 2_000_000_000,
+        "auto_bracket_crossover": True,
+    }
+    mp1 = "0x0000000000000000000000000000000000000001"
+    mp2 = "0x0000000000000000000000000000000000000002"
+
+    # Default exact allows 2 minipools.
+    ok_exact = validate_dynamic_drill_params(**base_kwargs, minipools=(mp1, mp2))
+    assert ok_exact["inventory_call_style"] == "exact"
+
+    # Packed allows 0 or 1 minipool.
+    assert (
+        validate_dynamic_drill_params(**base_kwargs, minipools=(), inventory_call_style="packed")[
+            "inventory_call_style"
+        ]
+        == "packed"
+    )
+    assert (
+        validate_dynamic_drill_params(
+            **base_kwargs, minipools=(mp1,), inventory_call_style="packed"
+        )["inventory_call_style"]
+        == "packed"
+    )
+
+    # Unsupported call style rejected fail-closed.
+    for bad_style in ("legacy", "", None, 1):
+        with pytest.raises(ValueError, match="unsupported inventory_call_style"):
+            validate_dynamic_drill_params(**base_kwargs, inventory_call_style=bad_style)  # type: ignore[arg-type]
+
+    # Packed with >1 minipool rejected fail-closed regardless of execute_inventory_onchain.
+    for onchain in (False, True):
+        with pytest.raises(ValueError, match="supports at most 1 minipool"):
+            validate_dynamic_drill_params(
+                **base_kwargs,
+                minipools=(mp1, mp2),
+                execute_inventory_onchain=onchain,
+                inventory_call_style="packed",
+            )
+
+    # Packed rejects probe_size >= 2**96 fail-closed.
+    with pytest.raises(ValueError, match=r"probe_size_reth_wei < 2\*\*96"):
+        validate_dynamic_drill_params(
+            **{**base_kwargs, "probe_size_reth_wei": 1 << 96},
+            inventory_call_style="packed",
+        )
+
+
+def test_pack_and_encode_inventory_burn_packed_calldata_exact_and_overflow_rejection() -> None:
+    mask96 = (1 << 96) - 1
+    mask64 = (1 << 64) - 1
+    mp_addr = "0x000000000000000000000000000000000000bEEF"
+    mp_cs = Web3.to_checksum_address(normalize_address(mp_addr))
+
+    # 1. Exact bit-packing roundtrip on realistic + max boundary + min boundary values.
+    cases = [
+        (
+            _PROBE_SIZE_WEI,
+            _ETH_REDEEMED_WEI,
+            _BRIBE_WEI,
+            _ETH_REDEEMED_WEI - _BRIBE_WEI,
+            _TIMESTAMP_S + 600,
+        ),
+        (mask96, mask96, mask64, mask96, mask64),
+        (1, 0, 0, 0, 0),
+    ]
+    contract = Web3().eth.contract(abi=_minimal_inventory_abi(include_packed=True))
+    for burn, min_eth, bribe, min_net, dl in cases:
+        word0, word1 = pack_inventory_burn_words(
+            deadline=dl,
+            reth_burn_wei=burn,
+            min_eth_out_wei=min_eth,
+            bribe_wei=bribe,
+            min_net_eth_after_bribe_wei=min_net,
+        )
+        assert (word0 & mask96) == burn
+        assert ((word0 >> 96) & mask96) == min_eth
+        assert (word0 >> 192) == bribe
+        assert (word1 & mask96) == min_net
+        assert ((word1 >> 96) & mask64) == dl
+        assert (word1 >> 160) == 0
+
+        # 0d -> 68 bytes & exact ABI parity with Web3 contract encoding.
+        cd0 = encode_inventory_burn_packed_calldata(
+            deadline=dl,
+            reth_burn_wei=burn,
+            min_eth_out_wei=min_eth,
+            bribe_wei=bribe,
+            min_net_eth_after_bribe_wei=min_net,
+            minipools=(),
+        )
+        raw0 = bytes.fromhex(cd0.removeprefix("0x"))
+        assert len(raw0) == 68
+        assert raw0[:4] == _INVENTORY_PACKED_SELECTOR
+        assert abi_decode(["uint256", "uint256"], raw0[4:]) == (word0, word1)
+        abi_cd0 = contract.functions.executeInventoryBurnPacked(
+            word0, word1
+        )._encode_transaction_data()
+        abi_cd0_hex = ("0x" + abi_cd0.hex()) if isinstance(abi_cd0, bytes) else str(abi_cd0)
+        assert cd0.lower() == abi_cd0_hex.lower()
+
+        # 1d -> 100 bytes & exact ABI parity with Web3 contract encoding.
+        cd1 = encode_inventory_burn_packed_calldata(
+            deadline=dl,
+            reth_burn_wei=burn,
+            min_eth_out_wei=min_eth,
+            bribe_wei=bribe,
+            min_net_eth_after_bribe_wei=min_net,
+            minipools=(mp_addr,),
+        )
+        raw1 = bytes.fromhex(cd1.removeprefix("0x"))
+        assert len(raw1) == 100
+        assert raw1[:4] == _INVENTORY_PACKED1_SELECTOR
+        dec_w0, dec_w1, dec_mp = abi_decode(["uint256", "uint256", "address"], raw1[4:])
+        assert (dec_w0, dec_w1, normalize_address(str(dec_mp))) == (
+            word0,
+            word1,
+            normalize_address(mp_addr),
+        )
+        abi_cd1 = contract.functions.executeInventoryBurnPacked1(
+            word0, word1, mp_cs
+        )._encode_transaction_data()
+        abi_cd1_hex = ("0x" + abi_cd1.hex()) if isinstance(abi_cd1, bytes) else str(abi_cd1)
+        assert cd1.lower() == abi_cd1_hex.lower()
+
+    # 2. Strict overflow, underflow, type, and minipool rejections fail closed.
+    valid = {
+        "deadline": _TIMESTAMP_S + 600,
+        "reth_burn_wei": _PROBE_SIZE_WEI,
+        "min_eth_out_wei": _ETH_REDEEMED_WEI,
+        "bribe_wei": _BRIBE_WEI,
+        "min_net_eth_after_bribe_wei": _ETH_REDEEMED_WEI - _BRIBE_WEI,
+    }
+    for field, bad_val in (
+        ("reth_burn_wei", 0),
+        ("reth_burn_wei", -1),
+        ("reth_burn_wei", 1 << 96),
+        ("min_eth_out_wei", -1),
+        ("min_eth_out_wei", 1 << 96),
+        ("bribe_wei", -1),
+        ("bribe_wei", 1 << 64),
+        ("min_net_eth_after_bribe_wei", -1),
+        ("min_net_eth_after_bribe_wei", 1 << 96),
+        ("deadline", -1),
+        ("deadline", 1 << 64),
+    ):
+        with pytest.raises(ValueError):
+            encode_inventory_burn_packed_calldata(**{**valid, field: bad_val})
+
+    for field, bad_type in (
+        ("reth_burn_wei", True),
+        ("bribe_wei", 1.5),
+        ("deadline", "100"),
+    ):
+        with pytest.raises(TypeError):
+            encode_inventory_burn_packed_calldata(**{**valid, field: bad_type})  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="at most 1 minipool"):
+        encode_inventory_burn_packed_calldata(
+            **valid,
+            minipools=(
+                "0x0000000000000000000000000000000000000001",
+                "0x0000000000000000000000000000000000000002",
+            ),
+        )
+    with pytest.raises(ValueError, match="zero address"):
+        encode_inventory_burn_packed_calldata(
+            **valid,
+            minipools=("0x0000000000000000000000000000000000000000",),
+        )
+    with pytest.raises(TypeError, match="sequence of addresses"):
+        encode_inventory_burn_packed_calldata(**valid, minipools=mp_addr)
+
+
+def test_run_dynamic_pbs_drill_on_w3_packed_0d_and_1d_mocked_and_abi_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Packed 0d (68B) & 1d (100B) mocked execution, ABI parity/fallback, and exact compat."""
+    # 1. Wave 39 artifact WITH packed ABI: 0d (68B) execution + EIP-2930 access list + redaction.
+    w39_dir = tmp_path / "w39_artifacts"
+    _write_fake_artifacts(w39_dir, include_inventory=True, include_packed_abi=True)
+    mock_w3_0d = _MockThreePathWeb3(inv_access_list_supported=True, inv_gas_used=142_888)
+    rep_0d = run_dynamic_pbs_drill_on_w3(
+        mock_w3_0d,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w39_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_PROBE_SIZE_WEI + 1,
+        use_access_list=True,
+        execute_inventory_onchain=True,
+        inventory_call_style="packed",
+    )
+    assert rep_0d["all_scenarios_passed"] is True
+    assert rep_0d["all_invariants_passed"] is True
+    assert rep_0d["fork_provenance"]["inventory_call_style"] == "packed"
+    assert rep_0d["summary"]["all_three_paths_executed_onchain"] is True
+    assert rep_0d["summary"]["executed_inventory_gas_used"] == 142_888
+    inv_exec_0d = rep_0d["scenarios"]["regime_high_base_fee_inventory"]["execution"]
+    assert inv_exec_0d["path"] == "executeInventoryBurnPacked"
+    assert inv_exec_0d["calldata_bytes"] == 68
+    assert inv_exec_0d["status"] == 1
+    assert inv_exec_0d["dust_sentinel_preserved"] is True
+    assert inv_exec_0d["tokens_burned_event_verified"] is True
+    assert inv_exec_0d["residuals_wei"] == {
+        "executor_eth": 0,
+        "executor_reth": 0,
+        "coinbase": 0,
+        "operator": 0,
+    }
+    assert inv_exec_0d["zero_wei_residuals"] is True
+    assert inv_exec_0d["access_list_entries"] == 1
+    assert mock_w3_0d.last_inv_selector == _INVENTORY_PACKED_SELECTOR
+    assert mock_w3_0d.last_inv_calldata_bytes == 68
+    serialized_0d = canonical_json(rep_0d).decode("utf-8").lower()
+    for raw_hex in mock_w3_0d.sent_raw_txs:
+        assert raw_hex.lower() not in serialized_0d
+        assert raw_hex.removeprefix("0x").lower() not in serialized_0d
+    _assert_no_floats(rep_0d)
+    body_0d = {k: v for k, v in rep_0d.items() if k != "report_sha256"}
+    assert rep_0d["report_sha256"] == sha256_hex(canonical_json(body_0d))
+
+    # 2. Wave 39 artifact WITH packed ABI: 1d (100B) execution with approved minipool!
+    mp = "0x000000000000000000000000000000000000bEEF"
+    mock_w3_1d = _MockThreePathWeb3(inv_access_list_supported=True, inv_gas_used=161_234)
+    rep_1d = run_dynamic_pbs_drill_on_w3(
+        mock_w3_1d,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w39_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        minipools=(mp,),
+        use_access_list=True,
+        execute_inventory_onchain=True,
+        inventory_call_style="packed",
+    )
+    assert rep_1d["all_scenarios_passed"] is True
+    assert rep_1d["all_invariants_passed"] is True
+    assert rep_1d["fork_provenance"]["inventory_call_style"] == "packed"
+    inv_exec_1d = rep_1d["scenarios"]["regime_high_base_fee_inventory"]["execution"]
+    assert inv_exec_1d["path"] == "executeInventoryBurnPacked1"
+    assert inv_exec_1d["calldata_bytes"] == 100
+    assert inv_exec_1d["zero_wei_residuals"] is True
+    assert mock_w3_1d.last_inv_selector == _INVENTORY_PACKED1_SELECTOR
+    assert mock_w3_1d.last_inv_calldata_bytes == 100
+    assert mock_w3_1d.last_inv_packed_minipool == normalize_address(mp)
+    assert mock_w3_1d.inv_allowlist_enforced is True
+    assert normalize_address(mp) in mock_w3_1d.inv_approved_minipools
+
+    # 3. Clean fallback against Wave 38 artifact WITHOUT packed methods in ABI.
+    w38_dir = tmp_path / "w38_artifacts"
+    _write_fake_artifacts(w38_dir, include_inventory=True, include_packed_abi=False)
+    mock_w3_fb = _MockThreePathWeb3(inv_gas_used=143_111)
+    rep_fb = run_dynamic_pbs_drill_on_w3(
+        mock_w3_fb,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w38_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        execute_inventory_onchain=True,
+        inventory_call_style="packed",
+    )
+    assert rep_fb["all_invariants_passed"] is True
+    assert (
+        rep_fb["scenarios"]["regime_high_base_fee_inventory"]["execution"]["path"]
+        == "executeInventoryBurnPacked"
+    )
+    assert (
+        rep_fb["scenarios"]["regime_high_base_fee_inventory"]["execution"]["calldata_bytes"] == 68
+    )
+    assert mock_w3_fb.last_inv_calldata_bytes == 68
+
+    # 4. Shadow-only (execute_inventory_onchain=False) packed envelope preserves 68B metadata.
+    rep_shadow = run_dynamic_pbs_drill_on_w3(
+        _MockThreePathWeb3(),  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w38_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        execute_inventory_onchain=False,
+        inventory_call_style="packed",
+    )
+    assert rep_shadow["all_invariants_passed"] is True
+    assert rep_shadow["fork_provenance"]["inventory_call_style"] == "packed"
+    shadow_exec = rep_shadow["scenarios"]["regime_high_base_fee_inventory"]["execution"]
+    assert shadow_exec["executed_on_fork"] is False
+    assert shadow_exec["path"] == "executeInventoryBurnPacked"
+    assert shadow_exec["calldata_bytes"] == 68
+
+    # 5. Default "exact" keeps 100% Wave 38 JSON schema (no inventory_call_style/calldata_bytes).
+    mock_w3_exact = _MockThreePathWeb3(inv_gas_used=150_211)
+    rep_exact = run_dynamic_pbs_drill_on_w3(
+        mock_w3_exact,  # type: ignore[arg-type]
+        anvil_backend="local",
+        fork_url="https://eth.drpc.org",
+        hardfork="osaka",
+        artifacts_dir=w39_dir,
+        probe_size_reth_wei=_PROBE_SIZE_WEI,
+        bribe_wei=_BRIBE_WEI,
+        inventory_reth_wei=_INVENTORY_RETH_WEI,
+        execute_inventory_onchain=True,
+    )
+    assert rep_exact["all_invariants_passed"] is True
+    assert "inventory_call_style" not in rep_exact["fork_provenance"]
+    inv_exec_exact = rep_exact["scenarios"]["regime_high_base_fee_inventory"]["execution"]
+    assert inv_exec_exact["path"] == "executeInventoryBurnExact"
+    assert "calldata_bytes" not in inv_exec_exact
+
+    # 6. Fail-closed if compiled ABI DOES expose executeInventoryBurnPacked and bytes differ!
+    orig_encode = __import__(
+        "scripts.run_reth_dynamic_pbs_drill", fromlist=["_encode_calldata"]
+    )._encode_calldata
+
+    def _tampered_encode(fn: Any) -> str:
+        res = orig_encode(fn)
+        if getattr(fn, "_fn_name", "") == "executeInventoryBurnPacked":
+            return "0x" + ("ff" * 68)
+        return str(res)
+
+    monkeypatch.setattr("scripts.run_reth_dynamic_pbs_drill._encode_calldata", _tampered_encode)
+    with pytest.raises(
+        RuntimeError,
+        match="encode_inventory_burn_packed_calldata diverged from Solidity ABI",
+    ):
+        run_dynamic_pbs_drill_on_w3(
+            _MockThreePathWeb3(),  # type: ignore[arg-type]
+            anvil_backend="local",
+            fork_url="https://eth.drpc.org",
+            hardfork="osaka",
+            artifacts_dir=w39_dir,
+            probe_size_reth_wei=_PROBE_SIZE_WEI,
+            bribe_wei=_BRIBE_WEI,
+            inventory_reth_wei=_INVENTORY_RETH_WEI,
+            execute_inventory_onchain=True,
+            inventory_call_style="packed",
+        )
 
 
 # ---------------------------------------------------------------------------
