@@ -65,6 +65,7 @@ CHAIN_ID: Final[int] = 1
 BPS_SCALE: Final[int] = 10_000
 USD_MICROS_SCALE: Final[int] = 1_000_000
 DEFAULT_TARGET_RUNS: Final[int] = 84
+SEVEN_DAY_WINDOW_SECONDS: Final[int] = 604_800
 MAX_DOCUMENT_BYTES: Final[int] = 128 * 1024 * 1024
 
 _CORE_GAS_ROUTE_CLASSES: Final[tuple[str, ...]] = (
@@ -123,7 +124,7 @@ _REPORT_KEYS: Final[frozenset[str]] = frozenset(
         "report_sha256",
     }
 )
-_PROGRESS_KEYS: Final[frozenset[str]] = frozenset(
+_LEGACY_PROGRESS_KEYS: Final[frozenset[str]] = frozenset(
     {
         "runs_completed",
         "target_runs",
@@ -141,6 +142,12 @@ _PROGRESS_KEYS: Final[frozenset[str]] = frozenset(
         "total_eth_redeemed_wei",
         "requests_used",
         "rpc_cost_usd_micros",
+    }
+)
+_PROGRESS_KEYS: Final[frozenset[str]] = _LEGACY_PROGRESS_KEYS | frozenset(
+    {
+        "forward_event_span_seconds",
+        "seven_day_window_satisfied",
     }
 )
 _REGIME_KEYS: Final[frozenset[str]] = frozenset(
@@ -637,6 +644,21 @@ def _completion_bps(runs_completed: int, target_runs: int) -> int:
     return min(BPS_SCALE, (runs_completed * BPS_SCALE) // target_runs)
 
 
+def _seven_day_window_satisfied(
+    *,
+    runs_completed: int,
+    target_runs: int,
+    zero_gap_verified: bool,
+    forward_event_span_seconds: int | None,
+) -> bool:
+    return (
+        runs_completed >= target_runs
+        and zero_gap_verified is True
+        and forward_event_span_seconds is not None
+        and forward_event_span_seconds >= SEVEN_DAY_WINDOW_SECONDS
+    )
+
+
 def _lower_median(values: Sequence[int]) -> int:
     ordered = sorted(values)
     return ordered[(len(ordered) - 1) // 2]
@@ -789,12 +811,38 @@ def load_verified_dashboard(path: Path) -> tuple[dict[str, Any], dict[str, Any]]
         if ok_runs != runs_completed:
             raise ValueError("dashboard campaign_runs_completed.current disagrees with ok_runs")
 
+    span_candidates: list[tuple[str, int | None]] = []
+    for section_obj, section_label in (
+        (runs_gate, "dashboard.phase1_gates.gates.campaign_runs_completed"),
+        (phase1, "dashboard.phase1_gates"),
+        (panel, "dashboard.panel_summary"),
+        (doc, "dashboard"),
+    ):
+        if "forward_event_span_seconds" in section_obj:
+            parsed_span = _require_opt_strict_int(
+                section_obj["forward_event_span_seconds"],
+                f"{section_label}.forward_event_span_seconds",
+                low=0,
+            )
+            span_candidates.append((section_label, parsed_span))
+    forward_event_span_seconds: int | None = None
+    if span_candidates:
+        first_label, first_val = span_candidates[0]
+        for other_label, other_val in span_candidates[1:]:
+            if other_val != first_val:
+                raise ValueError(
+                    f"{first_label}.forward_event_span_seconds ({first_val!r}) disagrees with "
+                    f"{other_label}.forward_event_span_seconds ({other_val!r})"
+                )
+        forward_event_span_seconds = first_val
+
     parsed_dashboard = {
         "runs_completed": runs_completed,
         "from_block": from_block,
         "to_block": to_block,
         "blocks_span": expected_span,
         "zero_gap_verified": zero_gap_verified,
+        "forward_event_span_seconds": forward_event_span_seconds,
         "requests_used": requests_used,
         "rpc_cost_usd_micros": rpc_cost_usd_micros,
     }
@@ -1068,6 +1116,17 @@ def load_verified_pbs_drill(
             )
 
         if executed_on_fork:
+            if "path" in execution and execution["path"] is not None:
+                _require_nonempty_str(
+                    execution["path"],
+                    f"pbs_drill.scenarios[{clean_name!r}].execution.path",
+                )
+            if "calldata_bytes" in execution and execution["calldata_bytes"] is not None:
+                _require_strict_int(
+                    execution["calldata_bytes"],
+                    f"pbs_drill.scenarios[{clean_name!r}].execution.calldata_bytes",
+                    low=4,
+                )
             status = _require_strict_int(
                 execution.get("status"),
                 f"pbs_drill.scenarios[{clean_name!r}].execution.status",
@@ -1890,6 +1949,14 @@ def build_campaign_closeout(
 
     attr_summary = attribution_doc["summary"]
     runs_completed = dashboard_data["runs_completed"]
+    forward_event_span_seconds = dashboard_data["forward_event_span_seconds"]
+    zero_gap_verified = dashboard_data["zero_gap_verified"]
+    seven_day_window_satisfied = _seven_day_window_satisfied(
+        runs_completed=runs_completed,
+        target_runs=checked_target,
+        zero_gap_verified=zero_gap_verified,
+        forward_event_span_seconds=forward_event_span_seconds,
+    )
     campaign_progress = {
         "runs_completed": runs_completed,
         "target_runs": checked_target,
@@ -1898,7 +1965,9 @@ def build_campaign_closeout(
         "from_block": dashboard_data["from_block"],
         "to_block": dashboard_data["to_block"],
         "blocks_span": dashboard_data["blocks_span"],
-        "zero_gap_verified": dashboard_data["zero_gap_verified"],
+        "zero_gap_verified": zero_gap_verified,
+        "forward_event_span_seconds": forward_event_span_seconds,
+        "seven_day_window_satisfied": seven_day_window_satisfied,
         "unique_receipts": attr_summary["unique_receipts"],
         "conservation_verified_count": attr_summary["conservation_verified_count"],
         "attribution_runs_scanned": attribution_doc["runs_scanned"],
@@ -1961,7 +2030,10 @@ def _is_nonneg_dec_str(value: object) -> bool:
 
 
 def _verify_progress(progress: object) -> bool:
-    if not isinstance(progress, Mapping) or set(progress) != _PROGRESS_KEYS:
+    if not isinstance(progress, Mapping):
+        return False
+    prog_keys = set(progress)
+    if prog_keys not in (_LEGACY_PROGRESS_KEYS, _PROGRESS_KEYS):
         return False
     runs = progress["runs_completed"]
     target = progress["target_runs"]
@@ -1977,7 +2049,7 @@ def _verify_progress(progress: object) -> bool:
     attr_raw = progress["attribution_raw_logs_verified_runs"]
     reqs = progress["requests_used"]
     cost = progress["rpc_cost_usd_micros"]
-    return (
+    base_ok = (
         _is_nonneg_int(runs)
         and _is_pos_int(target)
         and type(comp_bps) is int
@@ -2001,6 +2073,24 @@ def _verify_progress(progress: object) -> bool:
         and _is_nonneg_int(reqs)
         and _is_nonneg_int(cost)
     )
+    if not base_ok:
+        return False
+    if prog_keys == _PROGRESS_KEYS:
+        span_sec = progress["forward_event_span_seconds"]
+        seven_day = progress["seven_day_window_satisfied"]
+        if span_sec is not None and not _is_nonneg_int(span_sec):
+            return False
+        if type(seven_day) is not bool:
+            return False
+        expected_seven_day = _seven_day_window_satisfied(
+            runs_completed=runs,
+            target_runs=target,
+            zero_gap_verified=zero_gap,
+            forward_event_span_seconds=span_sec,
+        )
+        if seven_day is not expected_seven_day:
+            return False
+    return True
 
 
 def _verify_empirical_regime(regime: object, *, unique_receipts: int) -> bool:
@@ -2668,6 +2758,20 @@ def _fmt_ratio(ratio: Mapping[str, int] | None) -> str:
     return f"{whole}.{frac:04d}x ({num}/{den})"
 
 
+def _fmt_duration_days_hours(seconds: int | None) -> str:
+    """Format non-negative integer seconds as exact days/hours/minutes (zero floats)."""
+    if seconds is None:
+        return "N/A"
+    days, rem = divmod(seconds, 86_400)
+    hours, rem = divmod(rem, 3_600)
+    minutes, secs = divmod(rem, 60)
+    centi_days = (seconds * 100) // 86_400
+    d_whole, d_frac = divmod(centi_days, 100)
+    if secs == 0:
+        return f"{days}d {hours}h {minutes}m ({d_whole}.{d_frac:02d} days, {seconds:,} s)"
+    return f"{days}d {hours}h {minutes}m {secs}s ({d_whole}.{d_frac:02d} days, {seconds:,} s)"
+
+
 def render_campaign_closeout_markdown(report: Mapping[str, Any]) -> str:
     """Render a deterministic, zero-float Markdown executive summary from a verified report."""
     if not verify_campaign_closeout_report(report):
@@ -2680,6 +2784,19 @@ def render_campaign_closeout_markdown(report: Mapping[str, Any]) -> str:
     digests = report["input_digests"]
     safety = report["safety_and_gate_status"]
 
+    span_sec = prog.get("forward_event_span_seconds")
+    seven_day = prog.get("seven_day_window_satisfied")
+    span_display = _fmt_duration_days_hours(span_sec)
+    if seven_day is True:
+        window_cert_display = (
+            f"YES (604,800+ s, {prog['runs_completed']}/{prog['target_runs']} runs, 0 gaps)"
+        )
+    else:
+        window_cert_display = (
+            f"IN_PROGRESS ({prog['runs_completed']}/{prog['target_runs']} runs, "
+            f"span {span_display}, zero_gap={_fmt_bool_or_na(prog['zero_gap_verified'])})"
+        )
+
     lines: list[str] = [
         "# Rocket Pool rETH Burn 7-Day Campaign Closeout Executive Report",
         "",
@@ -2687,6 +2804,7 @@ def render_campaign_closeout_markdown(report: Mapping[str, Any]) -> str:
         f"- Chain ID: `{report['chain_id']}` (Ethereum Mainnet)",
         f"- Closeout Report SHA-256: `{report['report_sha256']}`",
         f"- Closeout Builder RPC Requests Used: `{report['requests_used']}` (offline synthesis)",
+        f"- 7.00-Day Window Certified: {window_cert_display}",
         "",
         "## 1. Campaign Progress",
         "",
@@ -2697,6 +2815,8 @@ def render_campaign_closeout_markdown(report: Mapping[str, Any]) -> str:
             f"({_fmt_bps_pct(prog['completion_bps'])}, `{prog['completion_bps']}` bps) |"
         ),
         f"| Campaign Complete | `{_fmt_bool_or_na(prog['campaign_complete'])}` |",
+        f"| Forward Event Span | {span_display} |",
+        f"| 7.00-Day Window Certified | {window_cert_display} |",
         (
             f"| Mainnet Block Range | `{prog['from_block']:,}` .. `{prog['to_block']:,}` "
             f"({prog['blocks_span']:,} blocks) |"
@@ -3113,6 +3233,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "target_runs": prog["target_runs"],
         "completion_bps": prog["completion_bps"],
         "campaign_complete": prog["campaign_complete"],
+        "forward_event_span_seconds": prog["forward_event_span_seconds"],
+        "seven_day_window_satisfied": prog["seven_day_window_satisfied"],
         "unique_receipts": prog["unique_receipts"],
         **_authority_flags(),
     }

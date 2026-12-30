@@ -1691,3 +1691,298 @@ def test_wave38_three_path_fail_closed_tamper_and_mismatch_matrix(tmp_path: Path
         )
         is False
     )
+
+
+# ---------------------------------------------------------------------------
+# Wave 41: Full 7.00-Day (84/84) Window Certification & Packed PBS Drill Paths
+# ---------------------------------------------------------------------------
+
+
+def test_wave41_seven_day_window_certification_true_and_in_progress_and_markdown(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rows = _make_receipt_rows()
+    attr_path = _write_json(tmp_path / "attr_w41.json", _make_attribution_report(rows))
+
+    # 1. Exact 604,800s boundary + 84/84 runs + 0 gaps -> CERTIFIED YES!
+    dash_cert = _make_dashboard(runs_completed=84, dashboard_target=84, zero_gap_passed=True)
+    del dash_cert["dashboard_sha256"]
+    dash_cert["phase1_gates"]["gates"]["campaign_runs_completed"]["forward_event_span_seconds"] = (
+        604_800
+    )
+    dash_cert["dashboard_sha256"] = compute_dashboard_sha256(dash_cert)
+    dash_cert_path = _write_json(tmp_path / "dash_cert_604800.json", dash_cert)
+
+    out_json = tmp_path / "closeout_w41_cert.json"
+    out_md = tmp_path / "closeout_w41_cert.md"
+    assert (
+        main(
+            [
+                "--dashboard-json",
+                str(dash_cert_path),
+                "--attribution-json",
+                str(attr_path),
+                "--out",
+                str(out_json),
+                "--markdown-out",
+                str(out_md),
+            ]
+        )
+        == 0
+    )
+    stdout_doc = json.loads(capsys.readouterr().out)
+    assert stdout_doc["forward_event_span_seconds"] == 604_800
+    assert stdout_doc["seven_day_window_satisfied"] is True
+
+    rep_cert = json.loads(out_json.read_bytes())
+    assert verify_campaign_closeout_report(rep_cert) is True
+    prog = rep_cert["campaign_progress"]
+    assert prog["runs_completed"] == 84
+    assert prog["target_runs"] == 84
+    assert prog["zero_gap_verified"] is True
+    assert prog["forward_event_span_seconds"] == 604_800
+    assert prog["seven_day_window_satisfied"] is True
+
+    md_cert = out_md.read_text(encoding="utf-8")
+    assert "7.00-Day Window Certified: YES (604,800+ s, 84/84 runs, 0 gaps)" in md_cert
+    assert "| 7.00-Day Window Certified | YES (604,800+ s, 84/84 runs, 0 gaps) |" in md_cert
+    assert "| Forward Event Span | 7d 0h 0m (7.00 days, 604,800 s) |" in md_cert
+    assert md_cert == render_campaign_closeout_markdown(rep_cert)
+
+    # 2. 1 second shy (604,799s) with 84/84 runs -> IN_PROGRESS (seven_day_window_satisfied=False).
+    dash_shy = _make_dashboard(runs_completed=84, dashboard_target=84, zero_gap_passed=True)
+    del dash_shy["dashboard_sha256"]
+    dash_shy["panel_summary"]["forward_event_span_seconds"] = 604_799
+    dash_shy["dashboard_sha256"] = compute_dashboard_sha256(dash_shy)
+    dash_shy_path = _write_json(tmp_path / "dash_shy_604799.json", dash_shy)
+    rep_shy = build_campaign_closeout(dashboard_json=dash_shy_path, attribution_json=attr_path)
+    assert verify_campaign_closeout_report(rep_shy) is True
+    assert rep_shy["campaign_progress"]["forward_event_span_seconds"] == 604_799
+    assert rep_shy["campaign_progress"]["seven_day_window_satisfied"] is False
+    md_shy = render_campaign_closeout_markdown(rep_shy)
+    assert "7.00-Day Window Certified: IN_PROGRESS" in md_shy
+    assert "6d 23h 59m 59s (6.99 days, 604,799 s)" in md_shy
+
+    # 3. 83/84 runs with 603,900s (Run 83 Wave 40 snapshot) -> IN_PROGRESS.
+    dash_83 = _make_dashboard(runs_completed=83, dashboard_target=84, zero_gap_passed=True)
+    del dash_83["dashboard_sha256"]
+    dash_83["forward_event_span_seconds"] = 603_900
+    dash_83["dashboard_sha256"] = compute_dashboard_sha256(dash_83)
+    dash_83_path = _write_json(tmp_path / "dash_83.json", dash_83)
+    rep_83 = build_campaign_closeout(dashboard_json=dash_83_path, attribution_json=attr_path)
+    assert verify_campaign_closeout_report(rep_83) is True
+    assert rep_83["campaign_progress"]["forward_event_span_seconds"] == 603_900
+    assert rep_83["campaign_progress"]["seven_day_window_satisfied"] is False
+    assert "6d 23h 45m (6.98 days, 603,900 s)" in render_campaign_closeout_markdown(rep_83)
+
+    # 4. 84/84 runs + 610,000s span BUT zero_gap_verified=False -> NOT certified!
+    dash_gap = _make_dashboard(
+        runs_completed=84, dashboard_target=84, zero_gap_passed=False, gap_count=1
+    )
+    del dash_gap["dashboard_sha256"]
+    dash_gap["phase1_gates"]["gates"]["campaign_runs_completed"]["forward_event_span_seconds"] = (
+        610_000
+    )
+    dash_gap["dashboard_sha256"] = compute_dashboard_sha256(dash_gap)
+    dash_gap_path = _write_json(tmp_path / "dash_gap.json", dash_gap)
+    rep_gap = build_campaign_closeout(dashboard_json=dash_gap_path, attribution_json=attr_path)
+    assert verify_campaign_closeout_report(rep_gap) is True
+    assert rep_gap["campaign_progress"]["forward_event_span_seconds"] == 610_000
+    assert rep_gap["campaign_progress"]["seven_day_window_satisfied"] is False
+
+    # 5. Legacy synthetic dashboard omitting forward_event_span_seconds -> None & False.
+    dash_legacy_path = _write_json(
+        tmp_path / "dash_legacy_84.json",
+        _make_dashboard(runs_completed=84, dashboard_target=84, zero_gap_passed=True),
+    )
+    rep_no_span = build_campaign_closeout(
+        dashboard_json=dash_legacy_path, attribution_json=attr_path
+    )
+    assert verify_campaign_closeout_report(rep_no_span) is True
+    assert rep_no_span["campaign_progress"]["forward_event_span_seconds"] is None
+    assert rep_no_span["campaign_progress"]["seven_day_window_satisfied"] is False
+
+    # 6. Legacy sealed Wave 36-40 16-key campaign_progress verifies & renders cleanly!
+    legacy_16 = copy.deepcopy(rep_no_span)
+    del legacy_16["campaign_progress"]["forward_event_span_seconds"]
+    del legacy_16["campaign_progress"]["seven_day_window_satisfied"]
+    legacy_16 = seal_campaign_closeout_report(legacy_16)
+    assert verify_campaign_closeout_report(legacy_16) is True
+    md_legacy = render_campaign_closeout_markdown(legacy_16)
+    assert "7.00-Day Window Certified: IN_PROGRESS" in md_legacy
+    assert "| Forward Event Span | N/A |" in md_legacy
+
+
+def test_wave41_seven_day_window_fail_closed_tamper_and_packed_pbs_paths(tmp_path: Path) -> None:
+    rows = _make_receipt_rows()
+    attr_path = _write_json(tmp_path / "attr_w41_t.json", _make_attribution_report(rows))
+
+    # 1. Conflicting forward_event_span_seconds across dashboard sections fails closed.
+    dash_conflict = _make_dashboard(runs_completed=84, dashboard_target=84, zero_gap_passed=True)
+    del dash_conflict["dashboard_sha256"]
+    dash_conflict["phase1_gates"]["gates"]["campaign_runs_completed"][
+        "forward_event_span_seconds"
+    ] = 604_800
+    dash_conflict["panel_summary"]["forward_event_span_seconds"] = 603_900
+    dash_conflict["dashboard_sha256"] = compute_dashboard_sha256(dash_conflict)
+    dash_conflict_path = _write_json(tmp_path / "dash_conflict.json", dash_conflict)
+    with pytest.raises(ValueError, match="disagrees with"):
+        build_campaign_closeout(dashboard_json=dash_conflict_path, attribution_json=attr_path)
+
+    # 2. Invalid types (bool, negative) in dashboard forward_event_span_seconds fail closed.
+    for bad_label, bad_val in (("bool", True), ("neg", -1)):
+        dash_bad = _make_dashboard(runs_completed=84, dashboard_target=84, zero_gap_passed=True)
+        del dash_bad["dashboard_sha256"]
+        dash_bad["phase1_gates"]["gates"]["campaign_runs_completed"][
+            "forward_event_span_seconds"
+        ] = bad_val
+        dash_bad["dashboard_sha256"] = compute_dashboard_sha256(dash_bad)
+        bad_path = _write_json(tmp_path / f"dash_bad_{bad_label}.json", dash_bad)
+        with pytest.raises(ValueError, match="forward_event_span_seconds"):
+            build_campaign_closeout(dashboard_json=bad_path, attribution_json=attr_path)
+
+    # 3. Track 1 packed atomic & inventory PBS drill paths + calldata_bytes accepted cleanly!
+    dash_cert = _make_dashboard(runs_completed=84, dashboard_target=84, zero_gap_passed=True)
+    del dash_cert["dashboard_sha256"]
+    dash_cert["phase1_gates"]["gates"]["campaign_runs_completed"]["forward_event_span_seconds"] = (
+        606_600
+    )
+    dash_cert["dashboard_sha256"] = compute_dashboard_sha256(dash_cert)
+    dash_cert_path = _write_json(tmp_path / "dash_cert_packed.json", dash_cert)
+
+    pbs_packed = _make_pbs_drill_report(
+        ekubo_gas=191_800,
+        wsteth_gas=254_100,
+        inventory_gas=146_900,
+        include_wave38_summary_keys=True,
+        use_execution_executed_shape=True,
+        dust_sentinel_preserved=True,
+    )
+    del pbs_packed["report_sha256"]
+    pbs_packed["scenarios"]["regime_normal_base_fee"]["execution"]["path"] = (
+        "executeAtomicBurnEkuboPacked"
+    )
+    pbs_packed["scenarios"]["regime_normal_base_fee"]["execution"]["calldata_bytes"] = 100
+    pbs_packed["scenarios"]["regime_explicit_secondary_atomic"]["execution"]["path"] = (
+        "executeAtomicBurnWstethTwoHopPacked"
+    )
+    pbs_packed["scenarios"]["regime_explicit_secondary_atomic"]["execution"]["calldata_bytes"] = 196
+    pbs_packed["scenarios"]["regime_high_base_fee_inventory"]["execution"]["path"] = (
+        "executeInventoryBurnPacked"
+    )
+    pbs_packed["scenarios"]["regime_high_base_fee_inventory"]["execution"]["calldata_bytes"] = 68
+    pbs_packed["report_sha256"] = sha256_hex(canonical_json(pbs_packed))
+    pbs_packed_path = _write_json(tmp_path / "pbs_packed.json", pbs_packed)
+
+    rep_packed = build_campaign_closeout(
+        dashboard_json=dash_cert_path,
+        attribution_json=attr_path,
+        pbs_drill_json=pbs_packed_path,
+    )
+    assert verify_campaign_closeout_report(rep_packed) is True
+    assert rep_packed["campaign_progress"]["seven_day_window_satisfied"] is True
+    assert (
+        rep_packed["executor_gas_benchmarks"]["pbs_drill_summary"][
+            "all_three_paths_executed_onchain"
+        ]
+        is True
+    )
+    assert (
+        rep_packed["executor_gas_benchmarks"]["pbs_drill_summary"]["executed_atomic_gas_used"][
+            "atomic_ekubo"
+        ]
+        == 191_800
+    )
+    assert (
+        rep_packed["executor_gas_benchmarks"]["pbs_drill_summary"]["executed_atomic_gas_used"][
+            "atomic_wsteth_two_hop"
+        ]
+        == 254_100
+    )
+    assert (
+        rep_packed["executor_gas_benchmarks"]["pbs_drill_summary"]["executed_inventory_gas_used"]
+        == 146_900
+    )
+
+    # 4. Malformed calldata_bytes (< 4) or empty path fails closed.
+    bad_calldata = copy.deepcopy(pbs_packed)
+    del bad_calldata["report_sha256"]
+    bad_calldata["scenarios"]["regime_explicit_secondary_atomic"]["execution"]["calldata_bytes"] = 3
+    bad_calldata["report_sha256"] = sha256_hex(canonical_json(bad_calldata))
+    bad_calldata_path = _write_json(tmp_path / "pbs_bad_calldata.json", bad_calldata)
+    with pytest.raises(ValueError, match="calldata_bytes"):
+        build_campaign_closeout(
+            dashboard_json=dash_cert_path,
+            attribution_json=attr_path,
+            pbs_drill_json=bad_calldata_path,
+        )
+
+    # 5. Re-sealed Wave 41 campaign_progress tamper matrix fails verify_campaign_closeout_report.
+    def _reseal_w41(mutator: Any) -> dict[str, Any]:
+        clone = copy.deepcopy(rep_packed)
+        mutator(clone)
+        return seal_campaign_closeout_report(clone)
+
+    # Lie seven_day_window_satisfied=False when satisfied
+    assert (
+        verify_campaign_closeout_report(
+            _reseal_w41(
+                lambda r: r["campaign_progress"].__setitem__("seven_day_window_satisfied", False)
+            )
+        )
+        is False
+    )
+    # Lie seven_day_window_satisfied=True when span < 604,800
+    assert (
+        verify_campaign_closeout_report(
+            _reseal_w41(
+                lambda r: r["campaign_progress"].__setitem__("forward_event_span_seconds", 604_799)
+            )
+        )
+        is False
+    )
+    # Lie seven_day_window_satisfied=True when span is None
+    assert (
+        verify_campaign_closeout_report(
+            _reseal_w41(
+                lambda r: r["campaign_progress"].__setitem__("forward_event_span_seconds", None)
+            )
+        )
+        is False
+    )
+    # Lie seven_day_window_satisfied=True when zero_gap_verified=False
+    assert (
+        verify_campaign_closeout_report(
+            _reseal_w41(lambda r: r["campaign_progress"].__setitem__("zero_gap_verified", False))
+        )
+        is False
+    )
+    # Half-migrated 17-key campaign_progress (missing seven_day_window_satisfied)
+    assert (
+        verify_campaign_closeout_report(
+            _reseal_w41(lambda r: r["campaign_progress"].pop("seven_day_window_satisfied"))
+        )
+        is False
+    )
+    # Bool forward_event_span_seconds
+    assert (
+        verify_campaign_closeout_report(
+            _reseal_w41(
+                lambda r: r["campaign_progress"].__setitem__("forward_event_span_seconds", True)
+            )
+        )
+        is False
+    )
+    # Negative forward_event_span_seconds
+    assert (
+        verify_campaign_closeout_report(
+            _reseal_w41(
+                lambda r: (
+                    r["campaign_progress"].__setitem__("forward_event_span_seconds", -10),
+                    r["campaign_progress"].__setitem__("seven_day_window_satisfied", False),
+                )
+            )
+        )
+        is False
+    )

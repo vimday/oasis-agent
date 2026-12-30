@@ -26,6 +26,7 @@ from .test_server_radar_api import (
     _sample_wave35_tri_rust_cli_artifacts,
     _sample_wave37_single_ffi_cli_artifacts,
     _sample_wave39_penta_rust_cli_artifacts,
+    _sample_wave41_hexa_rust_cli_artifacts,
     _seal_artifact,
     _v1_report,
     _v2_report,
@@ -40,6 +41,7 @@ from .test_server_radar_api import (
     _valid_reth_route_arbiter,
     _valid_reth_wsteth_forward,
     _valid_route_arbiter_rust_parity,
+    _valid_size_sweep_rust_parity,
     _valid_tri_rust_parity,
     _valid_wave35_reth_campaign_attribution,
     _write_radar_bundle,
@@ -2533,6 +2535,347 @@ for (const bad of badBundles) {
         cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         text=True,
         input=json.dumps({"w39": w39_bundle, "soloDiv": solo_div_bundle, "w37": w37_bundle}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_radar_view_wave41_seven_kernel_hexa_rust_size_sweep_and_7d_window_dom_and_tamper_clearing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full 7/7 Rust parity (Hexa + Lifecycle) + 7.00-Day Window Certified E2E with 0 innerHTML."""
+    node = shutil.which("node")
+    assert node, "Node.js is required"
+    sources = dashboard_sources()
+    assert len(sources) == 12
+    assert "innerHTML" not in sources["radar.js"]
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    # 1. Full Wave 41 bundle: 7/7 Rust Parity (Hexa + Lifecycle) + 7.00-Day Window Certified.
+    dash_body, direct_body, split_body = _sample_reth_artifacts()
+    mp_body, wf_body, _ = _sample_wave27_30_cli_artifacts()
+    ra_body, lc_body = _sample_wave41_hexa_rust_cli_artifacts(solo=False)
+    ca_body = _sample_wave35_campaign_attribution_cli_artifact()
+    cc_body = _sample_campaign_closeout_cli_artifact(
+        runs_completed=84,
+        target_runs=84,
+        include_wave38_inventory=True,
+        inventory_gas=146_900,
+        large_volume_ratio=True,
+        include_wave41_window=True,
+        forward_event_span_seconds=604_800,
+    )
+
+    paths = {
+        "dash": tmp_path / "ui41_dash.json",
+        "direct": tmp_path / "ui41_direct.json",
+        "split": tmp_path / "ui41_split.json",
+        "mp": tmp_path / "ui41_mp.json",
+        "wf": tmp_path / "ui41_wf.json",
+        "ra": tmp_path / "ui41_ra.json",
+        "lc": tmp_path / "ui41_lc.json",
+        "ca": tmp_path / "ui41_ca.json",
+        "cc": tmp_path / "ui41_cc.json",
+    }
+    paths["dash"].write_bytes(_seal_artifact(dash_body, hash_key="dashboard_sha256"))
+    paths["direct"].write_bytes(_seal_artifact(direct_body, hash_key="report_sha256"))
+    paths["split"].write_bytes(_seal_artifact(split_body, hash_key="report_sha256"))
+    paths["mp"].write_bytes(_seal_artifact(mp_body, hash_key="report_sha256"))
+    paths["wf"].write_bytes(_seal_artifact(wf_body, hash_key="report_sha256"))
+    paths["ra"].write_bytes(_seal_artifact(ra_body, hash_key="report_sha256"))
+    paths["lc"].write_bytes(_seal_artifact(lc_body, hash_key="report_sha256"))
+    paths["ca"].write_bytes(_seal_artifact(ca_body, hash_key="report_sha256"))
+    paths["cc"].write_bytes(_seal_artifact(cc_body, hash_key="report_sha256"))
+
+    w41_dir = tmp_path / "radar-ui-w41"
+    assert (
+        radar_cli.main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(w41_dir),
+                "--now-ms",
+                str(NOW_MS),
+                "--reth-dashboard-json",
+                str(paths["dash"]),
+                "--reth-direct-replay-json",
+                str(paths["direct"]),
+                "--reth-split-backtest-json",
+                str(paths["split"]),
+                "--reth-minipool-oracle-json",
+                str(paths["mp"]),
+                "--reth-wsteth-forward-json",
+                str(paths["wf"]),
+                "--reth-route-arbiter-json",
+                str(paths["ra"]),
+                "--opportunity-lifecycle-json",
+                str(paths["lc"]),
+                "--reth-campaign-attribution-json",
+                str(paths["ca"]),
+                "--reth-campaign-closeout-json",
+                str(paths["cc"]),
+            ]
+        )
+        == 0
+    )
+    with _radar_client(tmp_path, w41_dir) as client:
+        w41_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Wave 41 IN_PROGRESS closeout + solo divergent 1-FFI Size Sweep bundle.
+    solo_report = _v2_report()
+    solo_report["reth_route_arbiter"] = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": {
+            "mode": "shadow",
+            "two_hop": None,
+            "arbiter": None,
+            "size_sweep": _valid_size_sweep_rust_parity(blocks=45, divergent=True),
+            "all_matched": False,
+            "total_mismatches": 2,
+            "counts_toward_direct_5bps_gate": False,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+        },
+    }
+    solo_report["reth_campaign_closeout"] = _valid_reth_campaign_closeout(
+        runs_completed=83,
+        target_runs=84,
+        include_wave38_inventory=True,
+        include_wave41_window=True,
+        forward_event_span_seconds=603_900,
+    )
+    solo_dir, _ = _write_radar_bundle(tmp_path / "radar-ui-w41-solo-div", solo_report)
+    with _radar_client(tmp_path, solo_dir) as client:
+        solo_div_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Legacy Wave 39 bundle (6/6 Penta-Rust + 16-key closeout without Wave 41 fields).
+    w39_report = _v2_report()
+    w39_report["reth_route_arbiter"] = {
+        **_valid_reth_route_arbiter(joint=True),
+        "rust_parity": _valid_penta_rust_parity(blocks=45, joint_verdict_divergent=False),
+    }
+    w39_lc = _valid_opportunity_lifecycle()
+    w39_report["opportunity_lifecycle"] = {
+        **w39_lc,
+        "rust_parity": _valid_lifecycle_rust_parity(
+            model_sha256=w39_lc["model_sha256"], divergent=False
+        ),
+    }
+    w39_report["reth_campaign_closeout"] = _valid_reth_campaign_closeout(
+        runs_completed=84,
+        target_runs=84,
+        include_wave38_inventory=True,
+        include_wave41_window=False,
+    )
+    w39_dir, _ = _write_radar_bundle(tmp_path / "radar-ui-w41-w39-compat", w39_report)
+    with _radar_client(tmp_path, w39_dir) as client:
+        w39_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w41, soloDiv, w39} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w41['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w41;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, sectionKey, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines'
+      ? parsed.engines[sectionKey]
+      : parsed[sectionKey];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, sectionKey, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines'
+    ? parsed.engines[sectionKey]
+    : parsed[sectionKey];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+// 1. Full 7/7 Rust parity (Hexa + Lifecycle) + 7.00-Day Window Certified renders cleanly.
+await loadRadar();
+const stats41 = text('reth-stats');
+assert.match(stats41, /Hexa-Rust Arbiter Parity/);
+assert.match(
+  stats41,
+  new RegExp(
+    'direct 90 µs / 2-hop 44 µs / arbiter 156 µs / ' +
+    'single-ffi 420 µs / 1-ffi-verdict 92 µs / 1-ffi-sweep 138 µs',
+  ),
+);
+assert.match(stats41, /7\/7 Rust Parity \(Hexa \+ Lifecycle\)/);
+assert.match(stats41, /7\/7 matched · 0 mismatches · 1-ffi-sweep 138 µs/);
+assert.match(stats41, /7\.00-Day Window Certified/);
+assert.match(stats41, /YES \(604,800 s · 84\/84 runs · 0 gaps\)/);
+
+const detail41 = text('reth-detail');
+assert.match(
+  detail41,
+  /single_ffi_size_sweep=25\/25 \(sizes=175, beats_fixed=11, eip4895_injected=4, 0 mismatches/,
+);
+assert.match(detail41, /forward_event_span_seconds=604,800 · seven_day_window_satisfied=true/);
+
+const gates41 = text('reth-gates');
+assert.match(gates41, /Hexa-Rust/);
+assert.match(gates41, /1-FFI Size Sweep \(7-size\): exact \(138 µs\)/);
+assert.match(gates41, /Route Arbiter · 1-FFI Size Sweep \(7-size\)/);
+assert.match(gates41, /7\.00-Day Window Certified/);
+
+// 2. Solo divergent 1-FFI Size Sweep + 7.00-Day Window IN_PROGRESS renders cleanly.
+bundle = soloDiv;
+await loadRadar();
+assert.match(text('reth-stats'), /1-FFI Size Sweep \(7-size\)/);
+assert.match(text('reth-stats'), /2 mismatches · 1-ffi-sweep 138 µs/);
+assert.match(text('reth-stats'), /IN_PROGRESS \(603,900 s · 83\/84 runs\)/);
+assert.match(text('reth-gates'), /1-FFI Size Sweep \(7-size\): 2 mismatches/);
+assert.match(text('reth-gates'), /7\.00-Day Window IN_PROGRESS/);
+assert.doesNotMatch(
+  text('reth-gates'),
+  /Hexa-Rust|Penta-Rust|Tri-Rust|Direct Rust:|2-hop Rust:|arbiter Rust:|Single-FFI:/,
+);
+
+// 3. Wave 39 backward compatibility omits Hexa-Rust, 7/7, Size Sweep, & 7.00-Day Window Certified.
+const w41Pattern = new RegExp([
+  'Hexa-Rust',
+  '1-FFI Size Sweep',
+  '1-ffi-sweep',
+  'single_ffi_size_sweep',
+  '7/7 Rust Parity',
+  '7\\.00-Day Window',
+].join('|'));
+bundle = w39;
+await loadRadar();
+assert.match(text('reth-stats'), /Penta-Rust Arbiter Parity/);
+assert.match(text('reth-stats'), /6\/6 Rust Parity \(Penta \+ Lifecycle\)/);
+assert.doesNotMatch(details(), w41Pattern);
+
+// 4. Fail-closed tamper matrix on size_sweep & 7d window wipes ALL stale Wave 41 DOM!
+const badBundles = [
+  mutateAllThree(w41, 'reth_route_arbiter', ra => {
+    ra.rust_parity.size_sweep.execution_eligible = true;
+  }),
+  mutateAllThree(w41, 'reth_route_arbiter', ra => {
+    ra.rust_parity.size_sweep.release_permitted = true;
+  }),
+  mutateAllThree(w41, 'reth_route_arbiter', ra => {
+    ra.rust_parity.size_sweep.median_rust_us = 138.5;
+  }),
+  mutateAllThree(w41, 'reth_route_arbiter', ra => {
+    ra.rust_parity.size_sweep.speedup_ratio = {numerator: 140, denominator: 2};
+  }),
+  mutateAllThree(w41, 'reth_route_arbiter', ra => {
+    ra.rust_parity.size_sweep.optimal_route_win_counts.none += 1;
+  }),
+  mutateAllThree(w41, 'reth_route_arbiter', ra => {
+    ra.rust_parity.size_sweep.optimal_size_beats_fixed_probe_blocks = 26;
+  }),
+  mutateAllThree(w41, 'reth_route_arbiter', ra => {
+    ra.rust_parity.total_mismatches = 1;
+  }),
+  mutateOne(w41, 'summary', 'reth_route_arbiter', ra => {
+    ra.rust_parity.size_sweep.median_rust_us = 139;
+  }),
+  mutateAllThree(w41, 'reth_campaign_closeout', cc => {
+    cc.campaign_progress.seven_day_window_satisfied = false;
+  }),
+  mutateAllThree(w41, 'reth_campaign_closeout', cc => {
+    cc.campaign_progress.forward_event_span_seconds = 604799;
+  }),
+  mutateAllThree(w41, 'reth_campaign_closeout', cc => {
+    cc.campaign_progress.forward_event_span_seconds = 604800.5;
+  }),
+  mutateAllThree(w41, 'reth_campaign_closeout', cc => {
+    delete cc.campaign_progress.seven_day_window_satisfied;
+  }),
+  mutateOne(w41, 'reth-burn', 'reth_campaign_closeout', cc => {
+    cc.campaign_progress.forward_event_span_seconds = 604801;
+  }),
+  {...w41, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w41;
+  await loadRadar();
+  assert.match(text('reth-gates'), /1-FFI Size Sweep \(7-size\): exact \(138 µs\)/);
+  assert.match(text('reth-gates'), /7\.00-Day Window Certified/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w41Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps({"w41": w41_bundle, "soloDiv": solo_div_bundle, "w39": w39_bundle}),
         capture_output=True,
         timeout=10,
         check=False,
