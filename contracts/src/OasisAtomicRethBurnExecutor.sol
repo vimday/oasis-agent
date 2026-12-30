@@ -218,9 +218,11 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
     uint256 private constant _TWOHOP_W3_MIN_NET_SHIFT = 160;
     uint256 private constant _TWOHOP_W3_RESERVED_SHIFT = 224;
 
-    // Right-aligned 4-byte selectors for scratch-space (`0x1c..0x1f`) inline assembly calls.
+    // Right-aligned 4-byte selectors for scratch-space (`0x1c..0x3f`) inline assembly calls.
     // bytes4(keccak256("lock()")) == IEkuboCore.lock.selector
     uint256 private constant _SEL_EKUBO_LOCK = 0xf83d08ba;
+    // bytes4(keccak256("distributeBalance(bool)")) == IRocketMinipool.distributeBalance.selector
+    uint256 private constant _SEL_DISTRIBUTE_BALANCE = 0x54efc6e5;
     // bytes4(keccak256("BribeTransferFailed()")) == BribeTransferFailed.selector
     uint256 private constant _SEL_BRIBE_TRANSFER_FAILED = 0x35001860;
 
@@ -629,14 +631,40 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         nonReentrant
         returns (uint256 rethBurned, uint256 ethProfit)
     {
+        return _executeAtomicBurnEkuboPacked(poolConfig, address(0), false, word0, word1);
+    }
+
+    /// @notice Ultra-low-gas fixed-width (132B calldata) 1-minipool pure-atomic Ekubo exact-out
+    ///         rETH burn hot path.
+    /// @dev Enforces all `executeAtomicBurnEkuboPacked` invariants plus `minipool != address(0)`
+    ///      and `approvedMinipools[minipool]` when allowlist enforcement is active, then executes
+    ///      `minipool.distributeBalance(true)` before opening `EKUBO_CORE.lock()`.
+    function executeAtomicBurnEkuboPacked1(
+        bytes32 poolConfig,
+        address minipool,
+        uint256 word0,
+        uint256 word1
+    ) external nonReentrant returns (uint256 rethBurned, uint256 ethProfit) {
+        return _executeAtomicBurnEkuboPacked(poolConfig, minipool, true, word0, word1);
+    }
+
+    function _executeAtomicBurnEkuboPacked(
+        bytes32 poolConfig,
+        address minipool,
+        bool hasMinipool,
+        uint256 word0,
+        uint256 word1
+    ) private returns (uint256 rethBurned, uint256 ethProfit) {
         if ((word1 >> _PACKED_RESERVED_SHIFT) != 0) revert InvalidPackedParams();
 
         uint256 bribeWei = word0 >> _PACKED_BRIBE_SHIFT;
         // Bounded to `uint64` by `_PACKED_UINT64_MASK`.
         // forge-lint: disable-next-line(unsafe-typecast)
-        _validateHotPath(uint64((word1 >> _PACKED_DEADLINE_SHIFT) & _PACKED_UINT64_MASK), bribeWei);
+        uint64 deadline = uint64((word1 >> _PACKED_DEADLINE_SHIFT) & _PACKED_UINT64_MASK);
+        bool checkAllowlist = _validateHotPath(deadline, bribeWei);
 
-        if ((word1 & _PACKED_UINT96_MASK) == 0) revert ZeroAmount();
+        uint256 minRethOut = word1 & _PACKED_UINT96_MASK;
+        if (minRethOut == 0) revert ZeroAmount();
         uint256 absSwapAmount = word0 & _PACKED_UINT96_MASK;
         uint256 swapPacked = _validateAndPackEkuboSwap(
             poolConfig,
@@ -653,14 +681,16 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
             uint32(_EKUBO_IS_TOKEN1_BIT | (word1 >> _PACKED_SKIP_SHIFT))
         );
 
+        if (hasMinipool) {
+            _validateAndDistributeSingleMinipool(minipool, checkAllowlist);
+        }
+
         _tstore(_TSLOT_EKUBO_CONFIG, uint256(poolConfig));
         _tstore(_TSLOT_EKUBO_SWAP, swapPacked);
         _tstore(_TSLOT_CALLBACK, _CB_EKUBO);
 
         return _executePackedEkuboLockAndSettle(
-            word1 & _PACKED_UINT96_MASK,
-            bribeWei,
-            (word1 >> _PACKED_MIN_NET_SHIFT) & _PACKED_UINT64_MASK
+            minRethOut, bribeWei, (word1 >> _PACKED_MIN_NET_SHIFT) & _PACKED_UINT64_MASK
         );
     }
 
@@ -872,6 +902,39 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         uint256 word2,
         uint256 word3
     ) external nonReentrant returns (uint256 rethBurned, uint256 ethProfit) {
+        return _executeAtomicBurnWstethTwoHopPacked(
+                ekuboPoolConfig, address(0), false, word0, word1, word2, word3
+            );
+    }
+
+    /// @notice Ultra-low-gas fixed-width (196B calldata) 1-minipool pure-atomic hookless two-hop
+    ///         rETH burn hot path (`Ekubo Core ETH -> intermediateToken -> UniV4 -> rETH.burn()`).
+    /// @dev Enforces all `executeAtomicBurnWstethTwoHopPacked` invariants plus
+    ///      `minipool != address(0)` and `approvedMinipools[minipool]` when allowlist enforcement
+    ///      is active, then executes `minipool.distributeBalance(true)` before opening
+    ///      `EKUBO_CORE.lock()`.
+    function executeAtomicBurnWstethTwoHopPacked1(
+        bytes32 ekuboPoolConfig,
+        address minipool,
+        uint256 word0,
+        uint256 word1,
+        uint256 word2,
+        uint256 word3
+    ) external nonReentrant returns (uint256 rethBurned, uint256 ethProfit) {
+        return _executeAtomicBurnWstethTwoHopPacked(
+                ekuboPoolConfig, minipool, true, word0, word1, word2, word3
+            );
+    }
+
+    function _executeAtomicBurnWstethTwoHopPacked(
+        bytes32 ekuboPoolConfig,
+        address minipool,
+        bool hasMinipool,
+        uint256 word0,
+        uint256 word1,
+        uint256 word2,
+        uint256 word3
+    ) private returns (uint256 rethBurned, uint256 ethProfit) {
         if (((word0 >> _TWOHOP_W0_RESERVED_SHIFT) | (word3 >> _TWOHOP_W3_RESERVED_SHIFT)) != 0) {
             revert InvalidPackedParams();
         }
@@ -879,13 +942,13 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         uint256 bribeWei = word1 >> _PACKED_BRIBE_SHIFT;
         // Bounded to `uint64` (`word2 >> 192` leaves top 64 bits only).
         // forge-lint: disable-next-line(unsafe-typecast)
-        _validateHotPath(uint64(word2 >> _PACKED_BRIBE_SHIFT), bribeWei);
+        bool checkAllowlist = _validateHotPath(uint64(word2 >> _PACKED_BRIBE_SHIFT), bribeWei);
 
         uint256 minRethOut = (word2 >> _PACKED_SQRT_SHIFT) & _PACKED_UINT96_MASK;
         uint256 maxEthOwed = word2 & _PACKED_UINT96_MASK;
         if (minRethOut == 0 || maxEthOwed == 0) revert ZeroAmount();
 
-        _validateAndArmTwoHopPacked(
+        _validateAndPrepareTwoHopPacked(
             ekuboPoolConfig,
             word0,
             word1,
@@ -895,6 +958,11 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
             uint160(word3)
         );
 
+        if (hasMinipool) {
+            _validateAndDistributeSingleMinipool(minipool, checkAllowlist);
+        }
+        _tstore(_TSLOT_CALLBACK, _CB_TWOHOP_EKUBO);
+
         // Reserved bits `[224..255]` of `word3` verified zero above, so `word3 >> 160` holds
         // the exact 64-bit `minNetEthAfterBribe`.
         return
@@ -903,7 +971,7 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
             );
     }
 
-    function _validateAndArmTwoHopPacked(
+    function _validateAndPrepareTwoHopPacked(
         bytes32 ekuboPoolConfig,
         uint256 word0,
         uint256 word1,
@@ -947,12 +1015,12 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
             uint32(word0 >> _TWOHOP_W0_SKIP_SHIFT)
         );
 
-        _armTwoHopTransient(
+        _storeTwoHopTransientParams(
             ekuboPoolConfig, ekuboMeta, keyPacked, rethOut, intermediateToken, maxEthOwed
         );
     }
 
-    function _armTwoHopTransient(
+    function _storeTwoHopTransientParams(
         bytes32 ekuboPoolConfig,
         uint256 ekuboMeta,
         uint256 keyPacked,
@@ -966,6 +1034,19 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
         _tstore(_TSLOT_UNIV4_AMOUNT, rethOut);
         _tstore(_TSLOT_TWOHOP_TOKEN, uint256(uint160(intermediateToken)));
         _tstore(_TSLOT_TWOHOP_MAX_ETH, maxEthOwed);
+    }
+
+    function _armTwoHopTransient(
+        bytes32 ekuboPoolConfig,
+        uint256 ekuboMeta,
+        uint256 keyPacked,
+        uint256 rethOut,
+        address intermediateToken,
+        uint256 maxEthOwed
+    ) private {
+        _storeTwoHopTransientParams(
+            ekuboPoolConfig, ekuboMeta, keyPacked, rethOut, intermediateToken, maxEthOwed
+        );
         _tstore(_TSLOT_CALLBACK, _CB_TWOHOP_EKUBO);
     }
 
@@ -1720,6 +1801,24 @@ contract OasisAtomicRethBurnExecutor is Ownable2Step, IUnlockCallback, IUniswapV
             uint256(uint160(wethToken)) | ((limitBits & type(uint64).max) << 160)
         );
         _tstore(_TSLOT_UNIV3_AMOUNTS, uint256(uniV3RethOut) | (maxUniV3WethIn << 128));
+    }
+
+    function _validateAndDistributeSingleMinipool(address minipool, bool checkAllowlist) internal {
+        if (minipool == address(0)) revert ZeroAddress();
+        if (checkAllowlist && !approvedMinipools[minipool]) revert UnapprovedMinipool(minipool);
+        // Memory-safe scratch-space (`0x00..0x3f`) `distributeBalance(true)` on validated minipool.
+        // Verifies nonzero code size (EOA reverts closed) and bubbles exact revert data verbatim.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            if iszero(extcodesize(minipool)) { revert(0x00, 0x00) }
+            mstore(0x00, _SEL_DISTRIBUTE_BALANCE)
+            mstore(0x20, 0x01)
+            if iszero(call(gas(), minipool, 0x00, 0x1c, 0x24, 0x00, 0x00)) {
+                let rdsize := returndatasize()
+                returndatacopy(0x00, 0x00, rdsize)
+                revert(0x00, rdsize)
+            }
+        }
     }
 
     function _validateAndDistributeMinipools(address[] calldata minipools, bool checkAllowlist)

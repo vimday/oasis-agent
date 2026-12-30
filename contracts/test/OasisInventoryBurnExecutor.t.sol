@@ -360,6 +360,35 @@ contract ReentrantPackedMinipoolMock is IRocketMinipool {
     }
 }
 
+/// @notice Malicious minipool mock that attempts reentrancy into Packed / Packed1 / Packed2.
+contract ReentrantPacked2MinipoolMock is IRocketMinipool {
+    OasisInventoryBurnExecutor public immutable TARGET;
+    uint8 public immutable MODE; // 0 = Packed, 1 = Packed1, 2 = Packed2
+    address public immutable PARTNER;
+
+    constructor(OasisInventoryBurnExecutor target_, uint8 mode_, address partner_) {
+        TARGET = target_;
+        MODE = mode_;
+        PARTNER = partner_;
+    }
+
+    function distributeBalance(
+        bool /*_rewardsOnly*/
+    )
+        external
+    {
+        uint256 word0 = uint256(1 ether);
+        uint256 word1 = uint256(uint64(block.timestamp + 60)) << 96;
+        if (MODE == 0) {
+            TARGET.executeInventoryBurnPacked(word0, word1);
+        } else if (MODE == 1) {
+            TARGET.executeInventoryBurnPacked1(word0, word1, address(this));
+        } else {
+            TARGET.executeInventoryBurnPacked2(word0, word1, address(this), PARTNER);
+        }
+    }
+}
+
 /// @notice Minipool mock that reverts with a custom error to verify revert-data bubbling.
 contract RevertingMinipoolMock is IRocketMinipool {
     error CustomMinipoolFailure(uint256 code);
@@ -1198,6 +1227,13 @@ contract OasisInventoryBurnExecutorTest is Test {
             OasisInventoryBurnExecutor.executeInventoryBurnPacked1.selector,
             bytes4(keccak256("executeInventoryBurnPacked1(uint256,uint256,address)"))
         );
+        assertEq(
+            OasisInventoryBurnExecutor.executeInventoryBurnPacked2.selector,
+            bytes4(keccak256("executeInventoryBurnPacked2(uint256,uint256,address,address)"))
+        );
+        assertEq(
+            OasisInventoryBurnExecutor.executeInventoryBurnPacked2.selector, bytes4(0xab51cbcb)
+        );
 
         (uint256 word0, uint256 word1) = _defaultPackedWords(1 ether, _BRIBE_WEI);
         bytes memory cd0 =
@@ -1205,8 +1241,13 @@ contract OasisInventoryBurnExecutorTest is Test {
         bytes memory cd1 = abi.encodeCall(
             OasisInventoryBurnExecutor.executeInventoryBurnPacked1, (word0, word1, address(mp1))
         );
+        bytes memory cd2 = abi.encodeCall(
+            OasisInventoryBurnExecutor.executeInventoryBurnPacked2,
+            (word0, word1, address(mp1), address(mp2))
+        );
         assertEq(cd0.length, 68, "0d packed calldata must be exactly 68 bytes");
         assertEq(cd1.length, 100, "1d packed calldata must be exactly 100 bytes");
+        assertEq(cd2.length, 132, "2d packed calldata must be exactly 132 bytes");
     }
 
     function test_packedBurn_0d_happyPath_sentinelOne() public {
@@ -1342,6 +1383,14 @@ contract OasisInventoryBurnExecutorTest is Test {
         );
         vm.prank(operator2);
         executor.executeInventoryBurnPacked1(w0, w1, address(mp1));
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.UnauthorizedOperator.selector, operator2
+            )
+        );
+        vm.prank(operator2);
+        executor.executeInventoryBurnPacked2(w0, w1, address(mp1), address(mp2));
     }
 
     function test_packedBurn_preservesOneWeiDustSentinel() public {
@@ -1786,5 +1835,473 @@ contract OasisInventoryBurnExecutorTest is Test {
         uint256 baseSnapshot = vm.snapshotState();
         _benchmarkPackedVsExact(baseSnapshot, burnAmount, false);
         _benchmarkPackedVsExact(baseSnapshot, burnAmount, true);
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 43: Fixed-width 132B 2-minipool packed inventory burn tests
+    // -------------------------------------------------------------------------
+
+    function test_packedBurn2_happyPath_distributesBothMinipoolsAndParityWithExact() public {
+        // Leave rETH short of burn proceeds until BOTH mp1 (0.6 ETH) AND mp2 (0.7 ETH) distribute.
+        uint256 burnAmount = 3 ether;
+        uint256 expectedEth = reth.getEthValue(burnAmount); // 3.36 ETH
+        vm.deal(address(reth), expectedEth - 1 ether);
+        mp1.setRewardBalance(0.6 ether);
+        mp2.setRewardBalance(0.7 ether);
+
+        uint256 snap = vm.snapshotState();
+
+        // Exact 2d baseline.
+        uint256 exactEthOut;
+        uint256 exactCbGain;
+        uint256 exactExecEthGain;
+        uint256 exactRethAfter;
+        {
+            address[] memory twoMps = new address[](2);
+            twoMps[0] = address(mp1);
+            twoMps[1] = address(mp2);
+            OasisInventoryBurnExecutor.ExactBurnParams memory exactParams =
+                _defaultExactParams(burnAmount, twoMps);
+            uint256 cbBeforeExact = coinbase.balance;
+            uint256 execEthBeforeExact = address(executor).balance;
+            vm.prank(operator);
+            exactEthOut = executor.executeInventoryBurnExact(exactParams);
+            exactCbGain = coinbase.balance - cbBeforeExact;
+            exactExecEthGain = address(executor).balance - execEthBeforeExact;
+            exactRethAfter = reth.balanceOf(address(executor));
+        }
+
+        // Packed2 2d on identical snapshot.
+        {
+            vm.revertToState(snap);
+            (uint256 word0, uint256 word1) = _defaultPackedWords(burnAmount, _BRIBE_WEI);
+            uint256 cbBeforePacked = coinbase.balance;
+            uint256 execEthBeforePacked = address(executor).balance;
+            uint64 nonceBefore = executor.lastNonce();
+
+            vm.prank(operator);
+            uint256 packedEthOut =
+                executor.executeInventoryBurnPacked2(word0, word1, address(mp1), address(mp2));
+
+            assertEq(packedEthOut, exactEthOut);
+            assertEq(packedEthOut, expectedEth);
+            assertEq(mp1.rewardBalance(), 0, "minipool0 must be distributed before burn");
+            assertEq(mp2.rewardBalance(), 0, "minipool1 must be distributed before burn");
+            assertEq(coinbase.balance - cbBeforePacked, exactCbGain);
+            assertEq(address(executor).balance - execEthBeforePacked, exactExecEthGain);
+            assertEq(reth.balanceOf(address(executor)), exactRethAfter);
+            assertEq(executor.lastNonce(), nonceBefore, "packed2 path must not write lastNonce");
+        }
+
+        // Owner fallback & allowlist OFF with two non-allowlisted contract minipools.
+        {
+            MockRocketMinipool mp3 = new MockRocketMinipool(payable(address(reth)));
+            MockRocketMinipool mp4 = new MockRocketMinipool(payable(address(reth)));
+            vm.deal(address(mp3), 2 ether);
+            vm.deal(address(mp4), 2 ether);
+            mp3.setRewardBalance(0.4 ether);
+            mp4.setRewardBalance(0.5 ether);
+            vm.deal(address(reth), 50 ether);
+
+            vm.prank(owner);
+            executor.setEnforceMinipoolAllowlist(false);
+
+            (uint256 w0b, uint256 w1b) = _defaultPackedWords(1 ether, 0);
+            vm.prank(owner);
+            uint256 ethOutOpen =
+                executor.executeInventoryBurnPacked2(w0b, w1b, address(mp3), address(mp4));
+            assertEq(ethOutOpen, reth.getEthValue(1 ether));
+            assertEq(mp3.rewardBalance(), 0);
+            assertEq(mp4.rewardBalance(), 0);
+
+            // Duplicate non-allowlisted minipools STILL revert InvalidPackedParams() with allowlist OFF.
+            vm.expectRevert(OasisInventoryBurnExecutor.InvalidPackedParams.selector);
+            vm.prank(operator);
+            executor.executeInventoryBurnPacked2(w0b, w1b, address(mp3), address(mp3));
+        }
+
+        // Sentinel == 0 skips balanceOf and allows burning remaining rETH down to 0 wei.
+        {
+            vm.prank(owner);
+            executor.setMinDustSentinelWei(0);
+            uint256 remainingReth = reth.balanceOf(address(executor));
+            uint256 expectedFullEth = reth.getEthValue(remainingReth);
+            (uint256 fullW0, uint256 fullW1) = _packWords(
+                remainingReth, expectedFullEth, 0, expectedFullEth, uint64(block.timestamp + 60)
+            );
+            vm.expectCall(
+                address(reth), abi.encodeCall(IRocketTokenRETH.balanceOf, (address(executor))), 0
+            );
+            vm.prank(operator);
+            uint256 fullEthOut =
+                executor.executeInventoryBurnPacked2(fullW0, fullW1, address(mp1), address(mp2));
+            assertEq(fullEthOut, expectedFullEth);
+        }
+    }
+
+    function _assertPacked2HotPathAndMinipoolValidation(uint256 w0, uint256 w1) private {
+        // Unauthorized caller.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.UnauthorizedOperator.selector, attacker
+            )
+        );
+        vm.prank(attacker);
+        executor.executeInventoryBurnPacked2(w0, w1, address(mp1), address(mp2));
+
+        // Paused executor.
+        vm.prank(guardian);
+        executor.setPaused(true);
+        vm.expectRevert(OasisInventoryBurnExecutor.ExecutorPaused.selector);
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(w0, w1, address(mp1), address(mp2));
+        vm.prank(owner);
+        executor.setPaused(false);
+
+        // Non-zero reserved upper bits [160..255] -> InvalidPackedParams().
+        vm.expectRevert(OasisInventoryBurnExecutor.InvalidPackedParams.selector);
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(
+            w0, w1 | (uint256(1) << 160), address(mp1), address(mp2)
+        );
+
+        // Expired deadline.
+        uint64 expired = uint64(block.timestamp - 1);
+        (uint256 expW0, uint256 expW1) = _packWords(2 ether, 0, 0, 0, expired);
+        vm.expectRevert(
+            abi.encodeWithSelector(OasisInventoryBurnExecutor.DeadlinePassed.selector, expired)
+        );
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(expW0, expW1, address(mp1), address(mp2));
+
+        // Zero burn amount.
+        (uint256 zeroW0, uint256 zeroW1) = _packWords(0, 0, 0, 0, uint64(block.timestamp + 60));
+        vm.expectRevert(OasisInventoryBurnExecutor.ZeroAmount.selector);
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(zeroW0, zeroW1, address(mp1), address(mp2));
+
+        // Bribe cap exceeded.
+        uint256 overCap = 0.05 ether + 1;
+        (uint256 capW0, uint256 capW1) =
+            _packWords(2 ether, 0, overCap, 0, uint64(block.timestamp + 60));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                OasisInventoryBurnExecutor.BribeExceedsCap.selector, overCap, 0.05 ether
+            )
+        );
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(capW0, capW1, address(mp1), address(mp2));
+
+        // ZeroAddress in slot 0, slot 1, or both.
+        vm.expectRevert(OasisInventoryBurnExecutor.ZeroAddress.selector);
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(w0, w1, address(0), address(mp2));
+
+        vm.expectRevert(OasisInventoryBurnExecutor.ZeroAddress.selector);
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(w0, w1, address(mp1), address(0));
+
+        vm.expectRevert(OasisInventoryBurnExecutor.ZeroAddress.selector);
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(w0, w1, address(0), address(0));
+
+        // Duplicate minipool -> InvalidPackedParams().
+        vm.expectRevert(OasisInventoryBurnExecutor.InvalidPackedParams.selector);
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(w0, w1, address(mp1), address(mp1));
+
+        // Unapproved minipool in slot 0 or slot 1 when allowlist is enforced.
+        address fakeMp = makeAddr("unapprovedMpPacked2");
+        vm.expectRevert(
+            abi.encodeWithSelector(OasisInventoryBurnExecutor.UnapprovedMinipool.selector, fakeMp)
+        );
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(w0, w1, fakeMp, address(mp2));
+
+        vm.expectRevert(
+            abi.encodeWithSelector(OasisInventoryBurnExecutor.UnapprovedMinipool.selector, fakeMp)
+        );
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(w0, w1, address(mp1), fakeMp);
+    }
+
+    function test_packedBurn2_enforcesAllGuardsDuplicatesRollbackAndReentrancy() public {
+        (uint256 w0, uint256 w1) = _defaultPackedWords(2 ether, _BRIBE_WEI);
+        _assertPacked2HotPathAndMinipoolValidation(w0, w1);
+
+        // Dust sentinel breach reverts BEFORE touching either minipool.
+        {
+            uint256 initialBal = reth.balanceOf(address(executor));
+            (uint256 fullW0, uint256 fullW1) = _packWords(
+                initialBal,
+                reth.getEthValue(initialBal),
+                0,
+                reth.getEthValue(initialBal),
+                uint64(block.timestamp + 60)
+            );
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    OasisInventoryBurnExecutor.InsufficientRethForSentinel.selector,
+                    initialBal,
+                    initialBal,
+                    1
+                )
+            );
+            vm.prank(operator);
+            executor.executeInventoryBurnPacked2(fullW0, fullW1, address(mp1), address(mp2));
+            assertEq(mp1.rewardBalance(), 1 ether);
+            assertEq(mp2.rewardBalance(), 1 ether);
+        }
+
+        // EOA/empty-code minipool in slot 0 or slot 1 reverts (and rolls back slot 0 distribution).
+        address eoaMp = makeAddr("eoaPacked2");
+        vm.prank(owner);
+        executor.setApprovedMinipool(eoaMp, true);
+        uint256 rethBalBefore = address(reth).balance;
+        vm.expectRevert();
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(w0, w1, eoaMp, address(mp2));
+        vm.expectRevert();
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(w0, w1, address(mp1), eoaMp);
+        assertEq(mp1.rewardBalance(), 1 ether, "slot 0 must roll back when slot 1 is EOA");
+        assertEq(address(reth).balance, rethBalBefore);
+
+        // Reverting minipool in slot 0 or slot 1 bubbles exact custom error and rolls back slot 0.
+        RevertingMinipoolMock revMp = new RevertingMinipoolMock();
+        vm.prank(owner);
+        executor.setApprovedMinipool(address(revMp), true);
+        vm.expectRevert(
+            abi.encodeWithSelector(RevertingMinipoolMock.CustomMinipoolFailure.selector, 777)
+        );
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(w0, w1, address(revMp), address(mp2));
+        vm.expectRevert(
+            abi.encodeWithSelector(RevertingMinipoolMock.CustomMinipoolFailure.selector, 777)
+        );
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(w0, w1, address(mp1), address(revMp));
+        assertEq(mp1.rewardBalance(), 1 ether, "slot 0 must roll back when slot 1 reverts");
+        assertEq(address(reth).balance, rethBalBefore);
+
+        // Reverting coinbase, InsufficientEthOut, and InsufficientNetEthAfterBribe roll back BOTH.
+        RevertingCoinbaseMock badCoinbase = new RevertingCoinbaseMock();
+        vm.coinbase(address(badCoinbase));
+        vm.expectRevert(OasisInventoryBurnExecutor.BribeTransferFailed.selector);
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(w0, w1, address(mp1), address(mp2));
+        vm.coinbase(coinbase);
+        assertEq(mp1.rewardBalance(), 1 ether);
+        assertEq(mp2.rewardBalance(), 1 ether);
+        assertEq(address(reth).balance, rethBalBefore);
+
+        {
+            uint256 expectedEth = reth.getEthValue(2 ether);
+            (uint256 slipW0, uint256 slipW1) =
+                _packWords(2 ether, expectedEth + 1, 0, 0, uint64(block.timestamp + 60));
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    OasisInventoryBurnExecutor.InsufficientEthOut.selector,
+                    expectedEth,
+                    expectedEth + 1
+                )
+            );
+            vm.prank(operator);
+            executor.executeInventoryBurnPacked2(slipW0, slipW1, address(mp1), address(mp2));
+            assertEq(mp1.rewardBalance(), 1 ether);
+            assertEq(mp2.rewardBalance(), 1 ether);
+            assertEq(address(reth).balance, rethBalBefore);
+
+            uint256 badMinNet = expectedEth - _BRIBE_WEI + 1;
+            (uint256 netW0, uint256 netW1) = _packWords(
+                2 ether, expectedEth, _BRIBE_WEI, badMinNet, uint64(block.timestamp + 60)
+            );
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    OasisInventoryBurnExecutor.InsufficientNetEthAfterBribe.selector,
+                    expectedEth,
+                    _BRIBE_WEI,
+                    badMinNet
+                )
+            );
+            vm.prank(operator);
+            executor.executeInventoryBurnPacked2(netW0, netW1, address(mp1), address(mp2));
+            assertEq(mp1.rewardBalance(), 1 ether);
+            assertEq(mp2.rewardBalance(), 1 ether);
+            assertEq(address(reth).balance, rethBalBefore);
+        }
+
+        // Malicious minipool in slot 0 or slot 1 reentering Packed / Packed1 / Packed2.
+        for (uint8 mode = 0; mode < 3; ++mode) {
+            ReentrantPacked2MinipoolMock evilMp =
+                new ReentrantPacked2MinipoolMock(executor, mode, address(mp2));
+            vm.startPrank(owner);
+            executor.setApprovedMinipool(address(evilMp), true);
+            executor.setOperator(address(evilMp), true);
+            vm.stopPrank();
+
+            vm.expectRevert(OasisInventoryBurnExecutor.ReentrantCall.selector);
+            vm.prank(operator);
+            executor.executeInventoryBurnPacked2(w0, w1, address(evilMp), address(mp2));
+
+            vm.expectRevert(OasisInventoryBurnExecutor.ReentrantCall.selector);
+            vm.prank(operator);
+            executor.executeInventoryBurnPacked2(w0, w1, address(mp1), address(evilMp));
+        }
+    }
+
+    function testFuzz_packed2ExecutionAndProfitConservation(
+        uint96 burnRaw,
+        uint64 bribeRaw,
+        uint96 reward0Raw,
+        uint96 reward1Raw,
+        bool zeroSentinel
+    ) public {
+        if (zeroSentinel) {
+            vm.prank(owner);
+            executor.setMinDustSentinelWei(0);
+        }
+        uint256 maxBurn = zeroSentinel ? 20 ether + 1 : 20 ether;
+        uint256 burnAmount = bound(uint256(burnRaw), 1, maxBurn);
+        uint256 expectedEth = reth.getEthValue(burnAmount);
+        uint256 maxBribe = expectedEth < 0.05 ether ? expectedEth : 0.05 ether;
+        uint256 bribeWei = bound(uint256(bribeRaw), 0, maxBribe);
+        uint256 reward0Eth = bound(uint256(reward0Raw), 0, 5 ether);
+        uint256 reward1Eth = bound(uint256(reward1Raw), 0, 5 ether);
+
+        mp1.setRewardBalance(reward0Eth);
+        mp2.setRewardBalance(reward1Eth);
+
+        (uint256 word0, uint256 word1) = _packWords(
+            burnAmount, expectedEth, bribeWei, expectedEth - bribeWei, uint64(block.timestamp + 60)
+        );
+
+        uint256 cbBefore = coinbase.balance;
+        uint256 execEthBefore = address(executor).balance;
+        uint256 execRethBefore = reth.balanceOf(address(executor));
+
+        vm.prank(operator);
+        uint256 ethOut =
+            executor.executeInventoryBurnPacked2(word0, word1, address(mp1), address(mp2));
+
+        assertEq(ethOut, expectedEth);
+        assertEq(mp1.rewardBalance(), 0);
+        assertEq(mp2.rewardBalance(), 0);
+        assertEq(coinbase.balance - cbBefore, bribeWei);
+        assertEq(address(executor).balance - execEthBefore, expectedEth - bribeWei);
+        assertEq(execRethBefore - reth.balanceOf(address(executor)), burnAmount);
+        if (!zeroSentinel) {
+            assertGe(reth.balanceOf(address(executor)), 1);
+        }
+    }
+
+    function testFuzz_packed2ReservedBitsAlwaysRevert(uint96 highBits, address mp0, address mp1_)
+        public
+    {
+        vm.assume(highBits != 0);
+        (uint256 w0, uint256 w1) = _defaultPackedWords(1 ether, _BRIBE_WEI);
+        uint256 taintedW1 = w1 | (uint256(highBits) << 160);
+
+        vm.expectRevert(OasisInventoryBurnExecutor.InvalidPackedParams.selector);
+        vm.prank(operator);
+        executor.executeInventoryBurnPacked2(w0, taintedW1, mp0, mp1_);
+    }
+
+    struct Packed2GasResult {
+        uint256 ethOut;
+        uint256 callGas;
+        uint256 txGas;
+    }
+
+    function test_packedBurn2_gasSavingsVsExact() public {
+        uint256 burnAmount = 5 ether;
+
+        // Prime steady-state warm dust sentinel & nonzero coinbase (matches live steady state).
+        {
+            address[] memory none = new address[](0);
+            OasisInventoryBurnExecutor.BurnParams memory primeParams =
+                _defaultParams(1, 1 ether, none);
+            vm.prank(operator);
+            executor.executeInventoryBurn(primeParams);
+        }
+
+        uint256 baseSnapshot = vm.snapshotState();
+
+        Packed2GasResult memory exactRes;
+        {
+            vm.revertToState(baseSnapshot);
+            address[] memory twoMps = new address[](2);
+            twoMps[0] = address(mp1);
+            twoMps[1] = address(mp2);
+            OasisInventoryBurnExecutor.ExactBurnParams memory exactParams =
+                _defaultExactParams(burnAmount, twoMps);
+            vm.prank(operator);
+            uint256 g0 = gasleft();
+            exactRes.ethOut = executor.executeInventoryBurnExact(exactParams);
+            exactRes.callGas = g0 - gasleft();
+            exactRes.txGas = IFrameGasVm(address(vm)).lastFrameGas().gasTotalUsed;
+        }
+
+        (uint256 w0, uint256 w1) = _defaultPackedWords(burnAmount, _BRIBE_WEI);
+
+        Packed2GasResult memory s1Res;
+        {
+            vm.revertToState(baseSnapshot);
+            vm.prank(operator);
+            uint256 g0 = gasleft();
+            s1Res.ethOut = executor.executeInventoryBurnPacked2(w0, w1, address(mp1), address(mp2));
+            s1Res.callGas = g0 - gasleft();
+            s1Res.txGas = IFrameGasVm(address(vm)).lastFrameGas().gasTotalUsed;
+        }
+
+        Packed2GasResult memory s0Res;
+        {
+            vm.revertToState(baseSnapshot);
+            vm.prank(owner);
+            executor.setMinDustSentinelWei(0);
+            vm.prank(operator);
+            uint256 g0 = gasleft();
+            s0Res.ethOut = executor.executeInventoryBurnPacked2(w0, w1, address(mp1), address(mp2));
+            s0Res.callGas = g0 - gasleft();
+            s0Res.txGas = IFrameGasVm(address(vm)).lastFrameGas().gasTotalUsed;
+        }
+
+        assertEq(s1Res.ethOut, exactRes.ethOut);
+        assertEq(s0Res.ethOut, exactRes.ethOut);
+        assertLt(s1Res.txGas, exactRes.txGas, "2d packed2(s=1) txGas must beat 2d exact");
+        assertGt(exactRes.txGas, s1Res.txGas + 2_000, "2d packed2(s=1) must save > 2k txGas");
+        assertLt(s0Res.txGas, s1Res.txGas, "2d packed2(s=0) txGas must beat s=1");
+        assertGt(s1Res.txGas, s0Res.txGas + 500, "2d packed2(s=0) must save > 500 txGas vs s=1");
+        assertLt(s1Res.callGas, exactRes.callGas, "2d packed2(s=1) callGas must beat 2d exact");
+        assertLt(s0Res.callGas, s1Res.callGas, "2d packed2(s=0) callGas must beat s=1");
+
+        console2.log(
+            string.concat(
+                "2d exactTxGas=",
+                vm.toString(exactRes.txGas),
+                " packed2TxGas(s=1)=",
+                vm.toString(s1Res.txGas),
+                " txSaved(s=1)=",
+                vm.toString(exactRes.txGas - s1Res.txGas),
+                " packed2TxGas(s=0)=",
+                vm.toString(s0Res.txGas),
+                " txSaved(s=0)=",
+                vm.toString(exactRes.txGas - s0Res.txGas)
+            )
+        );
+        console2.log(
+            string.concat(
+                "2d exactCallGas=",
+                vm.toString(exactRes.callGas),
+                " packed2CallGas(s=1)=",
+                vm.toString(s1Res.callGas),
+                " callSaved(s=1)=",
+                vm.toString(exactRes.callGas - s1Res.callGas),
+                " packed2CallGas(s=0)=",
+                vm.toString(s0Res.callGas),
+                " callSaved(s=0)=",
+                vm.toString(exactRes.callGas - s0Res.callGas)
+            )
+        );
     }
 }
