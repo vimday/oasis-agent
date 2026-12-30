@@ -80,6 +80,32 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
     uint256 private constant _SENTINEL_SHIFT = 226;
     uint256 private constant _MAX_SENTINEL_WEI = (uint256(1) << 30) - 1;
 
+    // Bit layout of fixed-width packed burn words:
+    //   word0: [0..95]   rethBurnAmount (uint96)
+    //          [96..191] minEthOut      (uint96)
+    //          [192..255] bribeWei      (uint64)
+    //   word1: [0..95]   minNetEthAfterBribe (uint96)
+    //          [96..159] deadline            (uint64)
+    //          [160..255] reserved (MUST be 0)
+    uint256 private constant _PACKED_UINT96_MASK = type(uint96).max;
+    uint256 private constant _PACKED_MIN_ETH_SHIFT = 96;
+    uint256 private constant _PACKED_BRIBE_SHIFT = 192;
+    uint256 private constant _PACKED_DEADLINE_SHIFT = 96;
+    uint256 private constant _PACKED_RESERVED_SHIFT = 160;
+
+    // Right-aligned 4-byte selectors for scratch-space (`0x1c..0x3f`) inline assembly calls
+    // without SHL or memory expansion beyond `0x40`.
+    // bytes4(keccak256("balanceOf(address)")) == IRocketTokenRETH.balanceOf.selector
+    uint256 private constant _SEL_BALANCE_OF = 0x70a08231;
+    // bytes4(keccak256("burn(uint256)")) == IRocketTokenRETH.burn.selector
+    uint256 private constant _SEL_BURN = 0x42966c68;
+    // bytes4(keccak256("distributeBalance(bool)")) == IRocketMinipool.distributeBalance.selector
+    uint256 private constant _SEL_DISTRIBUTE_BALANCE = 0x54efc6e5;
+    // bytes4(keccak256("ReentrantCall()")) == ReentrantCall.selector
+    uint256 private constant _SEL_REENTRANT_CALL = 0x37ed32e8;
+    // bytes4(keccak256("BribeTransferFailed()")) == BribeTransferFailed.selector
+    uint256 private constant _SEL_BRIBE_TRANSFER_FAILED = 0x35001860;
+
     uint256 private constant _UNLOCKED = 0;
     uint256 private constant _LOCKED = 1;
 
@@ -90,6 +116,7 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
     error ZeroAddress();
     error ZeroAmount();
     error NoStateChange();
+    error InvalidPackedParams();
     error ConfigValueOutOfBounds(uint256 value, uint256 maxAllowed);
     error ExecutorPaused();
     error ReentrantCall();
@@ -171,10 +198,22 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
     }
 
     modifier nonReentrant() {
-        if (_tload(_TSLOT_LOCK) != _UNLOCKED) revert ReentrantCall();
-        _tstore(_TSLOT_LOCK, _LOCKED);
+        uint256 lockSlot = _TSLOT_LOCK;
+        // EIP-1153 transient reentrancy mutex on Cancun EVM; scratch-space revert avoids 0x40
+        // memory allocation and avoids repeated 32-byte constant codecopy loads.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            if tload(lockSlot) {
+                mstore(0x00, _SEL_REENTRANT_CALL)
+                revert(0x1c, 0x04)
+            }
+            tstore(lockSlot, _LOCKED)
+        }
         _;
-        _tstore(_TSLOT_LOCK, _UNLOCKED);
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            tstore(lockSlot, _UNLOCKED)
+        }
     }
 
     constructor(
@@ -385,6 +424,110 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         ethReceived = _burnAndPayBribe(
             rethBurnAmount, params.minEthOut, bribeWei, params.minNetEthAfterBribe
         );
+    }
+
+    /// @notice Ultra-low-gas fixed-width (68B calldata) 0-minipool rETH inventory burn hot path.
+    /// @dev Enforces all `_hotConfig` guards (fast operator / owner-or-operator fallback, pause,
+    ///      deadline, nonzero burn, bribe cap, warm dust sentinel when `sentinel > 0`), EIP-1153
+    ///      reentrancy mutex, principal protection, and `block.coinbase` bribe delivery with zero
+    ///      persistent SSTOREs and scratch-space (`0x00..0x3f`) external calls.
+    function executeInventoryBurnPacked(uint256 word0, uint256 word1)
+        external
+        nonReentrant
+        returns (uint256 ethReceived)
+    {
+        uint256 cfg = _hotConfig;
+        if ((cfg & _OPERATOR_MASK) != uint256(uint160(msg.sender))) {
+            _checkOwnerOrOperator();
+        }
+        if ((cfg & _PAUSED_BIT) != 0) revert ExecutorPaused();
+        if ((word1 >> _PACKED_RESERVED_SHIFT) != 0) revert InvalidPackedParams();
+
+        {
+            uint256 deadline = word1 >> _PACKED_DEADLINE_SHIFT;
+            // Short-lived bundle expiry deadline against bounded block timestamps.
+            // forge-lint: disable-start(block-timestamp)
+            // slither-disable-start timestamp
+            if (block.timestamp > deadline) {
+                // Bounded to `uint64` because reserved upper bits `[160..255]` were verified zero.
+                // forge-lint: disable-next-line(unsafe-typecast)
+                revert DeadlinePassed(uint64(deadline));
+            }
+            // slither-disable-end timestamp
+            // forge-lint: disable-end(block-timestamp)
+        }
+
+        uint256 rethBurnAmount = word0 & _PACKED_UINT96_MASK;
+        if (rethBurnAmount == 0) revert ZeroAmount();
+
+        uint256 bribeWei = word0 >> _PACKED_BRIBE_SHIFT;
+        {
+            uint256 bribeCap = (cfg >> _MAX_BRIBE_SHIFT) & _MAX_BRIBE_MASK;
+            if (bribeWei > bribeCap) revert BribeExceedsCap(bribeWei, bribeCap);
+        }
+
+        address rethToken = address(RETH_TOKEN);
+        uint256 sentinel = cfg >> _SENTINEL_SHIFT;
+        if (sentinel != 0) {
+            _checkPackedSentinel(rethToken, rethBurnAmount, sentinel);
+        }
+
+        ethReceived = _packedBurnAndPayBribe(rethToken, rethBurnAmount, bribeWei, word0, word1);
+    }
+
+    /// @notice Ultra-low-gas fixed-width (100B calldata) 1-minipool rETH inventory burn hot path.
+    /// @dev Enforces all `executeInventoryBurnPacked` invariants plus `minipool != address(0)` and
+    ///      `approvedMinipools[minipool]` when allowlist enforcement is active, then executes
+    ///      `minipool.distributeBalance(true)` before burning rETH.
+    function executeInventoryBurnPacked1(uint256 word0, uint256 word1, address minipool)
+        external
+        nonReentrant
+        returns (uint256 ethReceived)
+    {
+        uint256 cfg = _hotConfig;
+        if ((cfg & _OPERATOR_MASK) != uint256(uint160(msg.sender))) {
+            _checkOwnerOrOperator();
+        }
+        if ((cfg & _PAUSED_BIT) != 0) revert ExecutorPaused();
+        if ((word1 >> _PACKED_RESERVED_SHIFT) != 0) revert InvalidPackedParams();
+
+        {
+            uint256 deadline = word1 >> _PACKED_DEADLINE_SHIFT;
+            // Short-lived bundle expiry deadline against bounded block timestamps.
+            // forge-lint: disable-start(block-timestamp)
+            // slither-disable-start timestamp
+            if (block.timestamp > deadline) {
+                // Bounded to `uint64` because reserved upper bits `[160..255]` were verified zero.
+                // forge-lint: disable-next-line(unsafe-typecast)
+                revert DeadlinePassed(uint64(deadline));
+            }
+            // slither-disable-end timestamp
+            // forge-lint: disable-end(block-timestamp)
+        }
+
+        uint256 rethBurnAmount = word0 & _PACKED_UINT96_MASK;
+        if (rethBurnAmount == 0) revert ZeroAmount();
+
+        uint256 bribeWei = word0 >> _PACKED_BRIBE_SHIFT;
+        {
+            uint256 bribeCap = (cfg >> _MAX_BRIBE_SHIFT) & _MAX_BRIBE_MASK;
+            if (bribeWei > bribeCap) revert BribeExceedsCap(bribeWei, bribeCap);
+        }
+
+        if (minipool == address(0)) revert ZeroAddress();
+        if ((cfg & _ALLOWLIST_BIT) != 0 && !approvedMinipools[minipool]) {
+            revert UnapprovedMinipool(minipool);
+        }
+
+        address rethToken = address(RETH_TOKEN);
+        uint256 sentinel = cfg >> _SENTINEL_SHIFT;
+        if (sentinel != 0) {
+            _checkPackedSentinel(rethToken, rethBurnAmount, sentinel);
+        }
+
+        _distributeMinipoolPacked(minipool);
+
+        ethReceived = _packedBurnAndPayBribe(rethToken, rethBurnAmount, bribeWei, word0, word1);
     }
 
     /// @notice Replenish rETH inventory via an allowlisted adapter while keeping ETH sentinel.
@@ -632,6 +775,93 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         }
     }
 
+    function _checkPackedSentinel(address rethToken, uint256 rethBurnAmount, uint256 sentinel)
+        private
+        view
+    {
+        uint256 rethBal;
+        // Memory-safe scratch-space (`0x00..0x3f`) staticcall to immutable `RETH_TOKEN`.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            mstore(0x00, _SEL_BALANCE_OF)
+            mstore(0x20, address())
+            if iszero(staticcall(gas(), rethToken, 0x1c, 0x24, 0x00, 0x20)) {
+                let rdsize := returndatasize()
+                returndatacopy(0x00, 0x00, rdsize)
+                revert(0x00, rdsize)
+            }
+            if lt(returndatasize(), 0x20) { revert(0x00, 0x00) }
+            rethBal := mload(0x00)
+        }
+        unchecked {
+            if (rethBal <= sentinel || rethBurnAmount > rethBal - sentinel) {
+                revert InsufficientRethForSentinel(rethBal, rethBurnAmount, sentinel);
+            }
+        }
+    }
+
+    function _distributeMinipoolPacked(address minipool) private {
+        // Memory-safe scratch-space (`0x00..0x3f`) `distributeBalance(true)` on validated minipool.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            if iszero(extcodesize(minipool)) { revert(0x00, 0x00) }
+            mstore(0x00, _SEL_DISTRIBUTE_BALANCE)
+            mstore(0x20, 0x01)
+            if iszero(call(gas(), minipool, 0x00, 0x1c, 0x24, 0x00, 0x00)) {
+                let rdsize := returndatasize()
+                returndatacopy(0x00, 0x00, rdsize)
+                revert(0x00, rdsize)
+            }
+        }
+    }
+
+    function _packedBurnAndPayBribe(
+        address rethToken,
+        uint256 burnAmount,
+        uint256 bribeWei,
+        uint256 word0,
+        uint256 word1
+    ) private returns (uint256 ethReceived) {
+        // `nonReentrant` guards the full burn and bribe settlement; scratch-space (`0x00..0x3f`)
+        // `burn(uint256)` call against immutable `RETH_TOKEN` avoids memory expansion and extra
+        // returndata decoding while bubbling any revert reason verbatim.
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            let ethBefore := selfbalance()
+            mstore(0x00, _SEL_BURN)
+            mstore(0x20, burnAmount)
+            if iszero(call(gas(), rethToken, 0x00, 0x1c, 0x24, 0x00, 0x00)) {
+                let rdsize := returndatasize()
+                returndatacopy(0x00, 0x00, rdsize)
+                revert(0x00, rdsize)
+            }
+            let ethAfter := selfbalance()
+            ethReceived := mul(gt(ethAfter, ethBefore), sub(ethAfter, ethBefore))
+        }
+
+        uint256 minEthOut = (word0 >> _PACKED_MIN_ETH_SHIFT) & _PACKED_UINT96_MASK;
+        if (ethReceived < minEthOut) {
+            revert InsufficientEthOut(ethReceived, minEthOut);
+        }
+        uint256 minNetEthAfterBribe = word1 & _PACKED_UINT96_MASK;
+        unchecked {
+            if (ethReceived < bribeWei || ethReceived - bribeWei < minNetEthAfterBribe) {
+                revert InsufficientNetEthAfterBribe(ethReceived, bribeWei, minNetEthAfterBribe);
+            }
+        }
+        if (bribeWei != 0) {
+            // Destination is strictly `block.coinbase` (capped builder bribe); `nonReentrant`
+            // blocks reentrancy; zero-length return avoids returnbomb memory expansion.
+            // slither-disable-next-line assembly
+            assembly ("memory-safe") {
+                if iszero(call(gas(), coinbase(), bribeWei, 0x00, 0x00, 0x00, 0x00)) {
+                    mstore(0x00, _SEL_BRIBE_TRANSFER_FAILED)
+                    revert(0x1c, 0x04)
+                }
+            }
+        }
+    }
+
     function _sendEth(address recipient, uint256 amount, bool isBribe) private {
         // Recipient is strictly constrained to immutable `REVENUE_SINK`, immutable `TREASURY`, or
         // `block.coinbase` (for capped builder bribes). `nonReentrant` blocks reentrancy.
@@ -642,22 +872,6 @@ contract OasisInventoryBurnExecutor is Ownable2Step {
         if (!ok) {
             if (isBribe) revert BribeTransferFailed();
             revert EthTransferFailed();
-        }
-    }
-
-    function _tload(uint256 slot) private view returns (uint256 value) {
-        // EIP-1153 transient storage read on Cancun EVM; memory-safe single-opcode load.
-        // slither-disable-next-line assembly
-        assembly ("memory-safe") {
-            value := tload(slot)
-        }
-    }
-
-    function _tstore(uint256 slot, uint256 value) private {
-        // EIP-1153 transient storage write on Cancun EVM; memory-safe single-opcode store.
-        // slither-disable-next-line assembly
-        assembly ("memory-safe") {
-            tstore(slot, value)
         }
     }
 }
