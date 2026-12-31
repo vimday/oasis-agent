@@ -12,6 +12,36 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query
 
+from ..fastpath.reth_dual_deep_multiblock import (
+    DRILL_SCHEMA as _DUAL_DEEP_MB_DRILL_SCHEMA,
+)
+from ..fastpath.reth_dual_deep_multiblock import (
+    MAX_BLOCKS as _DUAL_DEEP_MB_MAX_BLOCKS,
+)
+from ..fastpath.reth_dual_deep_multiblock import (
+    MAX_SURGE_COUNT as _DUAL_DEEP_MB_MAX_SURGES,
+)
+from ..fastpath.reth_dual_deep_multiblock import (
+    MEDIAN_FORMULA as _DUAL_DEEP_MB_MEDIAN_FORMULA,
+)
+from ..fastpath.reth_dual_deep_multiblock import (
+    MIN_BLOCKS as _DUAL_DEEP_MB_MIN_BLOCKS,
+)
+from ..fastpath.reth_dual_deep_multiblock import (
+    MIN_TX_GAS as _DUAL_DEEP_MB_MIN_TX_GAS,
+)
+from ..fastpath.reth_dual_deep_multiblock import (
+    MULTIBLOCK_REPLAY_SCHEMA as _DUAL_DEEP_MULTIBLOCK_SCHEMA,
+)
+from ..fastpath.reth_dual_deep_multiblock import (
+    VERDICT_PRESERVE_EIP170_USE_2TX as _DUAL_DEEP_MB_VERDICT_PRESERVE,
+)
+from ..fastpath.reth_dual_deep_multiblock import (
+    VERDICT_REVIEW_1TX_ENTRYPOINT as _DUAL_DEEP_MB_VERDICT_REVIEW,
+)
+from ..fastpath.reth_dual_deep_multiblock import (
+    WIN_RATE_BPS_FORMULA as _DUAL_DEEP_MB_WIN_RATE_FORMULA,
+)
 from ..fastpath.reth_saturn_unlock_calendar import (
     ALERT_INFO as _SATURN_CAL_ALERT_INFO,
 )
@@ -87,7 +117,7 @@ from ..fastpath.reth_saturn_unlock_calendar import (
     format_utc_timestamp,
     megapool_calendar_sort_key,
 )
-from ..models.common import sha256_hex
+from ..models.common import canonical_json, sha256_hex
 from .console_contract import validate_projection
 from .deps import AppState, State
 
@@ -1583,6 +1613,95 @@ _SATURN_CAL_DRIFT_KEYS = frozenset(
         "epoch_delta",
     }
 )
+_DUAL_DEEP_MB_VALID_VERDICTS = frozenset(
+    {_DUAL_DEEP_MB_VERDICT_PRESERVE, _DUAL_DEEP_MB_VERDICT_REVIEW}
+)
+_DUAL_DEEP_MB_SECTION_KEYS = frozenset(
+    {
+        "available",
+        "schema",
+        "report_sha256",
+        "real_state_only",
+        "shadow_only",
+        "raw_signed_tx_redacted",
+        "provenance",
+        "per_block_summaries",
+        "summary",
+        "counts_toward_direct_5bps_gate",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+    }
+)
+_DUAL_DEEP_MB_PROVENANCE_KEYS = frozenset(
+    {
+        "chain_id",
+        "source_drill_schema",
+        "source_drill_count",
+        "source_drill_sha256s",
+        "source_drill_file_sha256s",
+        "source_drills_digest_sha256",
+        "surge_deposits_eth_wei",
+        "base_fees_wei",
+        "counterfactual_1tx_gas_estimate",
+        "counterfactual_only",
+        "median_formula",
+        "win_rate_bps_formula",
+    }
+)
+_DUAL_DEEP_MB_BLOCK_SUMMARY_KEYS = frozenset(
+    {
+        "fork_block_number",
+        "fork_block_hash",
+        "source_drill_sha256",
+        "source_drill_file_sha256",
+        "hardfork",
+        "anvil_backend",
+        "exchange_rate_wad",
+        "surges_passed_count",
+        "dual_splits_executed_count",
+        "dual_2tx_wins_count",
+        "ekubo_1tx_wins_count",
+        "wsteth_1tx_wins_count",
+        "none_profitable_count",
+        "total_cells_count",
+        "dual_2tx_win_rate_bps",
+        "max_dual_2tx_gain_vs_best_single_wei",
+        "min_dual_2tx_gain_vs_best_single_wei",
+        "max_counterfactual_1tx_gas_savings_wei",
+        "combined_gas_min",
+        "combined_gas_max",
+    }
+)
+_DUAL_DEEP_MB_SUMMARY_KEYS = frozenset(
+    {
+        "blocks_evaluated_count",
+        "block_number_min",
+        "block_number_max",
+        "block_span",
+        "surge_count",
+        "base_fee_count",
+        "total_cells_evaluated",
+        "dual_2tx_wins_total",
+        "dual_2tx_win_rate_bps",
+        "ekubo_1tx_wins_total",
+        "wsteth_1tx_wins_total",
+        "none_profitable_total",
+        "all_blocks_invariants_passed",
+        "combined_gas_min",
+        "combined_gas_median",
+        "combined_gas_max",
+        "worst_case_dual_2tx_gain_wei",
+        "best_case_dual_2tx_gain_wei",
+        "counterfactual_only",
+        "counterfactual_1tx_gas_estimate",
+        "max_counterfactual_1tx_gas_savings_wei",
+        "recommend_1tx_savings_threshold_wei",
+        "recommend_new_1tx_contract_entrypoint",
+        "architectural_verdict",
+        "architectural_verdict_rationale",
+    }
+)
 _BPS_DENOM = 10_000
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -1608,6 +1727,7 @@ _WAVE_RESEARCH_SECTION_KEYS = (
     "reth_dual_deep_2tx_drill",
     "reth_wsteth_pools_snapshot",
     "reth_saturn_unlock_calendar",
+    "reth_dual_deep_multiblock",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -1744,6 +1864,10 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if "reth_saturn_unlock_calendar" in engines:
         engines["reth_saturn_unlock_calendar"] = _build_reth_saturn_unlock_calendar(
             engines["reth_saturn_unlock_calendar"]
+        )
+    if "reth_dual_deep_multiblock" in engines:
+        engines["reth_dual_deep_multiblock"] = _build_reth_dual_deep_multiblock(
+            engines["reth_dual_deep_multiblock"]
         )
     return engines
 
@@ -2571,6 +2695,24 @@ def _empty_reth_saturn_unlock_calendar() -> dict[str, Any]:
         "summary": None,
         "megapools": None,
         "transitions": None,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_dual_deep_multiblock() -> dict[str, Any]:
+    return {
+        "available": False,
+        "schema": None,
+        "report_sha256": None,
+        "real_state_only": None,
+        "shadow_only": None,
+        "raw_signed_tx_redacted": None,
+        "provenance": None,
+        "per_block_summaries": None,
+        "summary": None,
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -10462,6 +10604,378 @@ def _build_reth_saturn_unlock_calendar(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _check_ordered_triplet(lo: int, med: int, hi: int, *, n: int) -> bool:
+    if not (lo <= med <= hi):
+        return False
+    if n == 1 and not (lo == med == hi):
+        return False
+    return not (n == 2 and med != (lo + hi) // 2)
+
+
+def _build_reth_dual_deep_multiblock(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_dual_deep_multiblock`` fail-closed."""
+    label = "reth_dual_deep_multiblock"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if any(
+            raw.get(field) is not None
+            for field in (
+                "schema",
+                "report_sha256",
+                "real_state_only",
+                "shadow_only",
+                "raw_signed_tx_redacted",
+                "provenance",
+                "per_block_summaries",
+                "summary",
+            )
+        ):
+            raise ValueError("conflicting reth_dual_deep_multiblock availability")
+        return _empty_reth_dual_deep_multiblock()
+    if available is not True:
+        raise ValueError(f"{label}.available must be a boolean")
+    if set(raw) != _DUAL_DEEP_MB_SECTION_KEYS:
+        raise ValueError(f"{label} must carry exact section keys")
+
+    if raw.get("schema") != _DUAL_DEEP_MULTIBLOCK_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_DUAL_DEEP_MULTIBLOCK_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    if raw.get("real_state_only") is not False:
+        raise ValueError(f"{label}.real_state_only must be false")
+    if raw.get("shadow_only") is not True:
+        raise ValueError(f"{label}.shadow_only must be true")
+    if raw.get("raw_signed_tx_redacted") is not True:
+        raise ValueError(f"{label}.raw_signed_tx_redacted must be true")
+
+    prov = raw.get("provenance")
+    plabel = f"{label}.provenance"
+    if not isinstance(prov, dict) or set(prov) != _DUAL_DEEP_MB_PROVENANCE_KEYS:
+        raise ValueError(f"{plabel} must carry exact provenance keys")
+    if (
+        _req_nonneg_int(prov, "chain_id", plabel) != 1
+        or prov.get("source_drill_schema") != _DUAL_DEEP_MB_DRILL_SCHEMA
+        or prov.get("counterfactual_only") is not True
+        or prov.get("median_formula") != _DUAL_DEEP_MB_MEDIAN_FORMULA
+        or prov.get("win_rate_bps_formula") != _DUAL_DEEP_MB_WIN_RATE_FORMULA
+    ):
+        raise ValueError(f"{plabel} chain/schema/formula/counterfactual invariants failed")
+
+    n_blocks = _req_nonneg_int(prov, "source_drill_count", plabel)
+    if not (_DUAL_DEEP_MB_MIN_BLOCKS <= n_blocks <= _DUAL_DEEP_MB_MAX_BLOCKS):
+        raise ValueError(f"{plabel}.source_drill_count out of bounds")
+    cf_gas = _req_nonneg_int(prov, "counterfactual_1tx_gas_estimate", plabel)
+    if cf_gas < _DUAL_DEEP_MB_MIN_TX_GAS:
+        raise ValueError(f"{plabel}.counterfactual_1tx_gas_estimate below minimum")
+
+    drill_shas = prov.get("source_drill_sha256s")
+    if (
+        not isinstance(drill_shas, list)
+        or len(drill_shas) != n_blocks
+        or not all(type(s) is str and _SHA256_RE.fullmatch(s) is not None for s in drill_shas)
+        or len(set(drill_shas)) != n_blocks
+    ):
+        raise ValueError(f"{plabel}.source_drill_sha256s invalid")
+    drills_digest = _req_sha256(prov, "source_drills_digest_sha256", plabel)
+    if drills_digest != sha256_hex(canonical_json(drill_shas)):
+        raise ValueError(f"{plabel}.source_drills_digest_sha256 mismatch")
+
+    file_shas = prov.get("source_drill_file_sha256s")
+    if file_shas is not None and (
+        not isinstance(file_shas, list)
+        or len(file_shas) != n_blocks
+        or not all(type(s) is str and _SHA256_RE.fullmatch(s) is not None for s in file_shas)
+    ):
+        raise ValueError(f"{plabel}.source_drill_file_sha256s invalid")
+
+    raw_surges = prov.get("surge_deposits_eth_wei")
+    raw_bfs = prov.get("base_fees_wei")
+    if (
+        not isinstance(raw_surges, list)
+        or not (1 <= len(raw_surges) <= _DUAL_DEEP_MB_MAX_SURGES)
+        or not all(
+            type(x) is str and _CANONICAL_POS_UINT_STR_RE.fullmatch(x) is not None
+            for x in raw_surges
+        )
+    ):
+        raise ValueError(f"{plabel}.surge_deposits_eth_wei invalid")
+    if (
+        not isinstance(raw_bfs, list)
+        or not raw_bfs
+        or not all(
+            type(x) is str and _CANONICAL_POS_UINT_STR_RE.fullmatch(x) is not None for x in raw_bfs
+        )
+    ):
+        raise ValueError(f"{plabel}.base_fees_wei invalid")
+    surges_ints = [int(x, 10) for x in raw_surges]
+    bfs_ints = [int(x, 10) for x in raw_bfs]
+    if surges_ints != sorted(set(surges_ints)) or bfs_ints != sorted(set(bfs_ints)):
+        raise ValueError(f"{plabel} surges/base_fees must be strictly ascending")
+
+    surge_count = len(surges_ints)
+    bf_count = len(bfs_ints)
+    cells_per_block = surge_count * bf_count
+    total_cells_expected = n_blocks * cells_per_block
+
+    raw_blocks = raw.get("per_block_summaries")
+    if not isinstance(raw_blocks, list) or len(raw_blocks) != n_blocks:
+        raise ValueError(f"{label}.per_block_summaries length mismatch")
+
+    prev_blk: int | None = None
+    blk_dual_sum = 0
+    blk_ek_sum = 0
+    blk_ws_sum = 0
+    blk_none_sum = 0
+    blk_exec_splits_sum = 0
+    blk_gain_mins: list[int] = []
+    blk_gain_maxs: list[int] = []
+    blk_cf_maxs: list[int] = []
+    blk_gas_mins: list[int] = []
+    blk_gas_maxs: list[int] = []
+    blocks_out: list[dict[str, Any]] = []
+
+    for idx, row in enumerate(raw_blocks):
+        blabel = f"{label}.per_block_summaries[{idx}]"
+        if not isinstance(row, dict) or set(row) != _DUAL_DEEP_MB_BLOCK_SUMMARY_KEYS:
+            raise ValueError(f"{blabel} must carry exact block summary keys")
+        blk_num = _req_nonneg_int(row, "fork_block_number", blabel)
+        if blk_num < 1 or (prev_blk is not None and blk_num <= prev_blk):
+            raise ValueError(f"{blabel}.fork_block_number must be strictly ascending >= 1")
+        prev_blk = blk_num
+
+        blk_hash = row.get("fork_block_hash")
+        if (
+            type(blk_hash) is not str
+            or _DEPOSIT_PROBE_HASH32_RE.fullmatch(blk_hash) is None
+            or blk_hash == _DEPOSIT_PROBE_ZERO_HASH32
+        ):
+            raise ValueError(f"{blabel}.fork_block_hash invalid")
+        if row.get("source_drill_sha256") != drill_shas[idx]:
+            raise ValueError(f"{blabel}.source_drill_sha256 mismatch")
+        exp_fsha = None if file_shas is None else file_shas[idx]
+        if row.get("source_drill_file_sha256") != exp_fsha:
+            raise ValueError(f"{blabel}.source_drill_file_sha256 mismatch")
+        hardfork = row.get("hardfork")
+        anvil_backend = row.get("anvil_backend")
+        if (
+            type(hardfork) is not str
+            or hardfork not in _WHALE_OSAKA_DRILL_HARDFORKS
+            or type(anvil_backend) is not str
+            or anvil_backend not in _WHALE_OSAKA_DRILL_BACKENDS
+        ):
+            raise ValueError(f"{blabel} hardfork/anvil_backend invalid")
+        rate_s = _req_pos_uint_str(row, "exchange_rate_wad", blabel)
+
+        surges_passed = _req_nonneg_int(row, "surges_passed_count", blabel)
+        dual_exec = _req_nonneg_int(row, "dual_splits_executed_count", blabel)
+        dual_wins = _req_nonneg_int(row, "dual_2tx_wins_count", blabel)
+        ek_wins = _req_nonneg_int(row, "ekubo_1tx_wins_count", blabel)
+        ws_wins = _req_nonneg_int(row, "wsteth_1tx_wins_count", blabel)
+        none_cnt = _req_nonneg_int(row, "none_profitable_count", blabel)
+        tot_cells = _req_nonneg_int(row, "total_cells_count", blabel)
+        win_bps = _req_nonneg_int(row, "dual_2tx_win_rate_bps", blabel)
+        g_lo = _req_nonneg_int(row, "combined_gas_min", blabel)
+        g_hi = _req_nonneg_int(row, "combined_gas_max", blabel)
+
+        if (
+            surges_passed != surge_count
+            or not (1 <= dual_exec <= surge_count)
+            or tot_cells != cells_per_block
+            or dual_wins + ek_wins + ws_wins + none_cnt != cells_per_block
+            or win_bps != (dual_wins * _BPS_DENOM) // cells_per_block
+        ):
+            raise ValueError(f"{blabel} block counts/win-rate invariant failed")
+
+        gmin_s = _req_signed_int_str(row, "min_dual_2tx_gain_vs_best_single_wei", blabel)
+        gmax_s = _req_signed_int_str(row, "max_dual_2tx_gain_vs_best_single_wei", blabel)
+        cf_s = _req_uint_str(row, "max_counterfactual_1tx_gas_savings_wei", blabel)
+        b_gmin = int(gmin_s, 10)
+        b_gmax = int(gmax_s, 10)
+        b_cf = int(cf_s, 10)
+        if b_gmin > b_gmax:
+            raise ValueError(f"{blabel} min gain exceeds max gain")
+        if g_lo < 2 * _DUAL_DEEP_MB_MIN_TX_GAS or g_lo > g_hi or (dual_exec == 1 and g_lo != g_hi):
+            raise ValueError(f"{blabel} combined gas bounds invalid")
+        exp_blk_cf = max(0, (g_hi - cf_gas) * bfs_ints[-1])
+        if b_cf != exp_blk_cf:
+            raise ValueError(f"{blabel}.max_counterfactual_1tx_gas_savings_wei mismatch")
+
+        blk_dual_sum += dual_wins
+        blk_ek_sum += ek_wins
+        blk_ws_sum += ws_wins
+        blk_none_sum += none_cnt
+        blk_exec_splits_sum += dual_exec
+        blk_gain_mins.append(b_gmin)
+        blk_gain_maxs.append(b_gmax)
+        blk_cf_maxs.append(b_cf)
+        blk_gas_mins.append(g_lo)
+        blk_gas_maxs.append(g_hi)
+        blocks_out.append(
+            {
+                "fork_block_number": blk_num,
+                "fork_block_hash": blk_hash,
+                "source_drill_sha256": drill_shas[idx],
+                "source_drill_file_sha256": exp_fsha,
+                "hardfork": hardfork,
+                "anvil_backend": anvil_backend,
+                "exchange_rate_wad": rate_s,
+                "surges_passed_count": surges_passed,
+                "dual_splits_executed_count": dual_exec,
+                "dual_2tx_wins_count": dual_wins,
+                "ekubo_1tx_wins_count": ek_wins,
+                "wsteth_1tx_wins_count": ws_wins,
+                "none_profitable_count": none_cnt,
+                "total_cells_count": tot_cells,
+                "dual_2tx_win_rate_bps": win_bps,
+                "max_dual_2tx_gain_vs_best_single_wei": gmax_s,
+                "min_dual_2tx_gain_vs_best_single_wei": gmin_s,
+                "max_counterfactual_1tx_gas_savings_wei": cf_s,
+                "combined_gas_min": g_lo,
+                "combined_gas_max": g_hi,
+            }
+        )
+
+    s = raw.get("summary")
+    slabel = f"{label}.summary"
+    if not isinstance(s, dict) or set(s) != _DUAL_DEEP_MB_SUMMARY_KEYS:
+        raise ValueError(f"{slabel} must carry exact summary keys")
+    if (
+        s.get("all_blocks_invariants_passed") is not True
+        or s.get("counterfactual_only") is not True
+    ):
+        raise ValueError(f"{slabel} all_blocks_invariants_passed/counterfactual_only must be true")
+
+    s_blocks = _req_nonneg_int(s, "blocks_evaluated_count", slabel)
+    s_bmin = _req_nonneg_int(s, "block_number_min", slabel)
+    s_bmax = _req_nonneg_int(s, "block_number_max", slabel)
+    s_bspan = _req_nonneg_int(s, "block_span", slabel)
+    s_surges = _req_nonneg_int(s, "surge_count", slabel)
+    s_bfs = _req_nonneg_int(s, "base_fee_count", slabel)
+    s_total = _req_nonneg_int(s, "total_cells_evaluated", slabel)
+    s_dual = _req_nonneg_int(s, "dual_2tx_wins_total", slabel)
+    s_wbps = _req_nonneg_int(s, "dual_2tx_win_rate_bps", slabel)
+    s_ek = _req_nonneg_int(s, "ekubo_1tx_wins_total", slabel)
+    s_ws = _req_nonneg_int(s, "wsteth_1tx_wins_total", slabel)
+    s_none = _req_nonneg_int(s, "none_profitable_total", slabel)
+    s_gmin = _req_nonneg_int(s, "combined_gas_min", slabel)
+    s_gmed = _req_nonneg_int(s, "combined_gas_median", slabel)
+    s_gmax = _req_nonneg_int(s, "combined_gas_max", slabel)
+    s_cf_gas = _req_nonneg_int(s, "counterfactual_1tx_gas_estimate", slabel)
+
+    exp_bmin = blocks_out[0]["fork_block_number"]
+    exp_bmax = blocks_out[-1]["fork_block_number"]
+    exp_gmin = min(blk_gas_mins)
+    exp_gmax = max(blk_gas_maxs)
+    exp_wbps = (blk_dual_sum * _BPS_DENOM) // total_cells_expected
+    if (
+        s_blocks != n_blocks
+        or s_bmin != exp_bmin
+        or s_bmax != exp_bmax
+        or s_bspan != s_bmax - s_bmin
+        or s_surges != surge_count
+        or s_bfs != bf_count
+        or s_total != total_cells_expected
+        or s_dual != blk_dual_sum
+        or s_ek != blk_ek_sum
+        or s_ws != blk_ws_sum
+        or s_none != blk_none_sum
+        or s_dual + s_ek + s_ws + s_none != s_total
+        or s_wbps != exp_wbps
+        or s_gmin != exp_gmin
+        or s_gmax != exp_gmax
+        or not _check_ordered_triplet(s_gmin, s_gmed, s_gmax, n=blk_exec_splits_sum)
+        or s_cf_gas != cf_gas
+    ):
+        raise ValueError(f"{slabel} summary metrics conflict with per_block_summaries")
+
+    worst_s = _req_signed_int_str(s, "worst_case_dual_2tx_gain_wei", slabel)
+    best_s = _req_signed_int_str(s, "best_case_dual_2tx_gain_wei", slabel)
+    max_cf_s = _req_uint_str(s, "max_counterfactual_1tx_gas_savings_wei", slabel)
+    thresh_s = _req_pos_uint_str(s, "recommend_1tx_savings_threshold_wei", slabel)
+    worst_i = int(worst_s, 10)
+    best_i = int(best_s, 10)
+    max_cf_i = int(max_cf_s, 10)
+    thresh_i = int(thresh_s, 10)
+    if (
+        worst_i > best_i
+        or worst_i != min(blk_gain_mins)
+        or best_i != max(blk_gain_maxs)
+        or max_cf_i != max(blk_cf_maxs)
+    ):
+        raise ValueError(f"{slabel} tail gains or counterfactual max mismatch")
+
+    rec_1tx = _req_bool(s, "recommend_new_1tx_contract_entrypoint", slabel)
+    exp_rec = max_cf_i >= thresh_i
+    verdict = s.get("architectural_verdict")
+    exp_verdict = _DUAL_DEEP_MB_VERDICT_REVIEW if exp_rec else _DUAL_DEEP_MB_VERDICT_PRESERVE
+    if (
+        rec_1tx is not exp_rec
+        or type(verdict) is not str
+        or verdict not in _DUAL_DEEP_MB_VALID_VERDICTS
+        or verdict != exp_verdict
+    ):
+        raise ValueError(f"{slabel} recommend_new_1tx_contract_entrypoint/verdict conflict")
+    rationale = _req_clean_nonempty_str(
+        s.get("architectural_verdict_rationale"), f"{slabel}.architectural_verdict_rationale"
+    )
+
+    return {
+        "available": True,
+        "schema": _DUAL_DEEP_MULTIBLOCK_SCHEMA,
+        "report_sha256": report_sha256,
+        "real_state_only": False,
+        "shadow_only": True,
+        "raw_signed_tx_redacted": True,
+        "provenance": {
+            "chain_id": 1,
+            "source_drill_schema": _DUAL_DEEP_MB_DRILL_SCHEMA,
+            "source_drill_count": n_blocks,
+            "source_drill_sha256s": list(drill_shas),
+            "source_drill_file_sha256s": None if file_shas is None else list(file_shas),
+            "source_drills_digest_sha256": drills_digest,
+            "surge_deposits_eth_wei": list(raw_surges),
+            "base_fees_wei": list(raw_bfs),
+            "counterfactual_1tx_gas_estimate": cf_gas,
+            "counterfactual_only": True,
+            "median_formula": _DUAL_DEEP_MB_MEDIAN_FORMULA,
+            "win_rate_bps_formula": _DUAL_DEEP_MB_WIN_RATE_FORMULA,
+        },
+        "per_block_summaries": blocks_out,
+        "summary": {
+            "blocks_evaluated_count": s_blocks,
+            "block_number_min": s_bmin,
+            "block_number_max": s_bmax,
+            "block_span": s_bspan,
+            "surge_count": s_surges,
+            "base_fee_count": s_bfs,
+            "total_cells_evaluated": s_total,
+            "dual_2tx_wins_total": s_dual,
+            "dual_2tx_win_rate_bps": s_wbps,
+            "ekubo_1tx_wins_total": s_ek,
+            "wsteth_1tx_wins_total": s_ws,
+            "none_profitable_total": s_none,
+            "all_blocks_invariants_passed": True,
+            "combined_gas_min": s_gmin,
+            "combined_gas_median": s_gmed,
+            "combined_gas_max": s_gmax,
+            "worst_case_dual_2tx_gain_wei": worst_s,
+            "best_case_dual_2tx_gain_wei": best_s,
+            "counterfactual_only": True,
+            "counterfactual_1tx_gas_estimate": cf_gas,
+            "max_counterfactual_1tx_gas_savings_wei": max_cf_s,
+            "recommend_1tx_savings_threshold_wei": thresh_s,
+            "recommend_new_1tx_contract_entrypoint": rec_1tx,
+            "architectural_verdict": verdict,
+            "architectural_verdict_rationale": rationale,
+        },
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -10508,6 +11022,7 @@ def _validate_manifest_reth_digests(
         ("reth_dual_deep_2tx_drill_sha256", "reth_dual_deep_2tx_drill"),
         ("reth_wsteth_pools_snapshot_sha256", "reth_wsteth_pools_snapshot"),
         ("reth_saturn_unlock_calendar_sha256", "reth_saturn_unlock_calendar"),
+        ("reth_dual_deep_multiblock_sha256", "reth_dual_deep_multiblock"),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:
