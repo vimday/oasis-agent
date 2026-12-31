@@ -140,6 +140,16 @@ from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
     determine_el_watch_verdict,
     verify_saturn_el_balance_watch_report,
 )
+from oasis_agent.fastpath.reth_saturn_joint_watch import (
+    JOINT_WATCH_SCHEMA as _SATURN_JOINT_WATCH_SCHEMA,
+)
+from oasis_agent.fastpath.reth_saturn_joint_watch import (
+    VERDICT_QUIET_COUNTDOWN as _SATURN_JOINT_WATCH_VERDICT_QUIET,
+)
+from oasis_agent.fastpath.reth_saturn_joint_watch import (
+    determine_joint_watch_verdict,
+    verify_saturn_joint_watch_report,
+)
 from oasis_agent.fastpath.reth_saturn_unlock_calendar import (
     CALENDAR_SCHEMA as _SATURN_UNLOCK_CALENDAR_SCHEMA,
 )
@@ -11584,6 +11594,127 @@ def _ingest_reth_saturn_el_balance_watch(path: Path) -> dict[str, Any]:
     }
 
 
+def _build_saturn_joint_watch_expected_summary(doc: Mapping[str, Any]) -> dict[str, Any]:
+    cl_snap = doc["cl_snapshot"]
+    el_snap = doc["el_snapshot"]
+    deltas = doc["rolling_deltas"]
+    history = doc["rolling_history"]
+    megapools = doc["megapools"]
+
+    total_base = sum(int(str(r["el_baseline_eth_balance_wei"]), 10) for r in megapools)
+    total_curr = sum(int(str(r["el_current_eth_balance_wei"]), 10) for r in megapools)
+    credited_cnt = sum(1 for r in megapools if r["el_early_credit_detected"] is True)
+    distributed_cnt = sum(1 for r in megapools if r["el_early_distribution_detected"] is True)
+    trigger_cnt = sum(1 for r in megapools if r["el_early_unlock_credit_trigger"] is True)
+    pre_window_cnt = sum(1 for r in megapools if r["early_pre_window_activity"] is True)
+
+    expected_verdict = determine_joint_watch_verdict(
+        cl_watcher_verdict=str(cl_snap["watcher_status_verdict"]),
+        el_watch_verdict=str(el_snap["el_watch_verdict"]),
+        deposit_pool_surge_detected=bool(el_snap["deposit_pool_surge_detected"]),
+        credited_megapool_count=credited_cnt,
+        distributed_megapool_count=distributed_cnt,
+        horizon_crossing_count=int(cl_snap["horizon_crossing_count"]),
+    )
+    earliest_row = next(
+        (r for r in megapools if r["earliest_unlock_utc_timestamp_s"] is not None),
+        None,
+    )
+    return {
+        "joint_verdict": expected_verdict,
+        "material_activity_detected": expected_verdict != _SATURN_JOINT_WATCH_VERDICT_QUIET,
+        "sequence_index": int(doc["sequence_index"]),
+        "rolling_history_count": len(history),
+        "tracked_megapool_count": len(megapools),
+        "cl_watcher_verdict": str(cl_snap["watcher_status_verdict"]),
+        "el_watch_verdict": str(el_snap["el_watch_verdict"]),
+        "deposit_pool_balance_wei": str(el_snap["deposit_pool_balance_wei"]),
+        "deposit_pool_surge_detected": bool(el_snap["deposit_pool_surge_detected"]),
+        "total_baseline_megapool_balance_wei": str(total_base),
+        "total_current_megapool_balance_wei": str(total_curr),
+        "total_megapool_balance_delta_vs_baseline_wei": str(total_curr - total_base),
+        "tick_deposit_pool_delta_wei": deltas["tick_deposit_pool_delta_wei"],
+        "tick_megapool_balance_delta_wei": deltas["tick_megapool_balance_delta_wei"],
+        "cumulative_head_slot_delta": int(deltas["cumulative_head_slot_delta"]),
+        "cumulative_el_block_delta": int(deltas["cumulative_el_block_delta"]),
+        "cumulative_deposit_pool_delta_wei": str(deltas["cumulative_deposit_pool_delta_wei"]),
+        "cumulative_megapool_balance_delta_wei": str(
+            deltas["cumulative_megapool_balance_delta_wei"]
+        ),
+        "credited_megapool_count": credited_cnt,
+        "distributed_megapool_count": distributed_cnt,
+        "early_unlock_credit_trigger_count": trigger_cnt,
+        "early_pre_window_activity_count": pre_window_cnt,
+        "horizon_crossing_count": int(cl_snap["horizon_crossing_count"]),
+        "validator_transition_count": int(cl_snap["validator_transition_count"]),
+        "earliest_megapool": None if earliest_row is None else str(earliest_row["megapool"]),
+        "earliest_unlock_utc_timestamp_s": (
+            None if earliest_row is None else int(earliest_row["earliest_unlock_utc_timestamp_s"])
+        ),
+        "earliest_unlock_utc": (
+            None if earliest_row is None else str(earliest_row["earliest_unlock_utc"])
+        ),
+        "earliest_countdown_s": (
+            None
+            if earliest_row is None or earliest_row["seconds_until_unlock"] is None
+            else int(earliest_row["seconds_until_unlock"])
+        ),
+        "next_recommended_check_seconds": int(cl_snap["next_recommended_check_seconds"]),
+        "next_recommended_check_utc": str(cl_snap["next_recommended_check_utc"]),
+    }
+
+
+def _verify_saturn_joint_watch_summary_strict(doc: Mapping[str, Any], label: str) -> None:
+    prov = doc.get("provenance")
+    origin = doc.get("series_origin")
+    if (
+        not isinstance(prov, Mapping)
+        or type(prov.get("chain_id")) is not int
+        or prov.get("chain_id") != 1
+        or not isinstance(origin, Mapping)
+        or type(origin.get("sequence_index")) is not int
+        or origin.get("sequence_index") != 1
+    ):
+        raise ValueError(f"{label} strict integer provenance/origin guard failed")
+    raw_summary = doc.get("summary")
+    expected = _build_saturn_joint_watch_expected_summary(doc)
+    if (
+        not isinstance(raw_summary, Mapping)
+        or set(raw_summary) != set(expected)
+        or any(
+            type(raw_summary[k]) is not type(exp_v) or raw_summary[k] != exp_v
+            for k, exp_v in expected.items()
+        )
+    ):
+        raise ValueError(f"{label}.summary conflicts with verified Saturn joint watch payload")
+
+
+def _ingest_reth_saturn_joint_watch(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth saturn joint watch"
+    )
+    _require_nested_non_authority(doc, "reth saturn joint watch", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth saturn joint watch")
+    label = "reth_saturn_joint_watch"
+    if doc.get("schema") != _SATURN_JOINT_WATCH_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_SATURN_JOINT_WATCH_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("observation_only") is not True
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+    if not verify_saturn_joint_watch_report(doc):
+        raise ValueError(f"{label} failed fail-closed Saturn joint watch verification")
+    _verify_saturn_joint_watch_summary_strict(doc, label)
+
+    return {
+        "available": True,
+        **copy.deepcopy(doc),
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -11626,6 +11757,7 @@ def run_radar(
     reth_dual_deep_shadow_monitor_json: Path | None = None,
     reth_saturn_unlock_watcher_json: Path | None = None,
     reth_saturn_el_balance_watch_json: Path | None = None,
+    reth_saturn_joint_watch_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -11772,6 +11904,11 @@ def run_radar(
         if reth_saturn_el_balance_watch_json is not None
         else None
     )
+    reth_saturn_joint_watch_report = (
+        _ingest_reth_saturn_joint_watch(reth_saturn_joint_watch_json)
+        if reth_saturn_joint_watch_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -11872,6 +12009,8 @@ def run_radar(
         report["reth_saturn_unlock_watcher"] = reth_saturn_unlock_watcher_report
     if reth_saturn_el_balance_watch_report is not None:
         report["reth_saturn_el_balance_watch"] = reth_saturn_el_balance_watch_report
+    if reth_saturn_joint_watch_report is not None:
+        report["reth_saturn_joint_watch"] = reth_saturn_joint_watch_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -11968,6 +12107,8 @@ def run_radar(
         manifest["reth_saturn_el_balance_watch_sha256"] = reth_saturn_el_balance_watch_report[
             "report_sha256"
         ]
+    if reth_saturn_joint_watch_report is not None:
+        manifest["reth_saturn_joint_watch_sha256"] = reth_saturn_joint_watch_report["report_sha256"]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -12242,6 +12383,16 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-saturn-el-balance-watch.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-saturn-joint-watch-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed observation-only Rocket Pool Saturn-1 unified CL + EL joint rolling "
+            "time-series watch report JSON "
+            "(oasis.reth-saturn-joint-watch.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -12286,6 +12437,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_dual_deep_shadow_monitor_json=args.reth_dual_deep_shadow_monitor_json,
             reth_saturn_unlock_watcher_json=args.reth_saturn_unlock_watcher_json,
             reth_saturn_el_balance_watch_json=args.reth_saturn_el_balance_watch_json,
+            reth_saturn_joint_watch_json=args.reth_saturn_joint_watch_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)

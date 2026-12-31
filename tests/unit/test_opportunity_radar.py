@@ -93,12 +93,37 @@ from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
     build_saturn_el_balance_watch_report,
     verify_saturn_el_balance_watch_report,
 )
+from oasis_agent.fastpath.reth_saturn_joint_watch import (
+    CAPTURE_MODE_LIVE_JOINT_REFRESH as SATURN_JOINT_WATCH_CAPTURE_LIVE,
+)
+from oasis_agent.fastpath.reth_saturn_joint_watch import (
+    CAPTURE_MODE_OFFLINE_COMPOSITION as SATURN_JOINT_WATCH_CAPTURE_OFFLINE,
+)
+from oasis_agent.fastpath.reth_saturn_joint_watch import (
+    JOINT_WATCH_SCHEMA as SATURN_JOINT_WATCH_SCHEMA,
+)
+from oasis_agent.fastpath.reth_saturn_joint_watch import (
+    VERDICT_DEPOSIT_POOL_SURGE_OBSERVED as SATURN_JOINT_WATCH_VERDICT_DP_SURGE,
+)
+from oasis_agent.fastpath.reth_saturn_joint_watch import (
+    VERDICT_MEGAPOOL_BALANCE_ACTIVITY as SATURN_JOINT_WATCH_VERDICT_MP_ACTIVITY,
+)
+from oasis_agent.fastpath.reth_saturn_joint_watch import (
+    VERDICT_QUIET_COUNTDOWN as SATURN_JOINT_WATCH_VERDICT_QUIET,
+)
+from oasis_agent.fastpath.reth_saturn_joint_watch import (
+    build_saturn_joint_watch_report,
+    verify_saturn_joint_watch_report,
+)
 from oasis_agent.fastpath.reth_saturn_unlock_calendar import (
     CALENDAR_SCHEMA as SATURN_UNLOCK_CALENDAR_SCHEMA,
 )
 from oasis_agent.fastpath.reth_saturn_unlock_calendar import (
     build_saturn_unlock_calendar,
     verify_saturn_unlock_calendar_report,
+)
+from oasis_agent.fastpath.reth_saturn_unlock_watcher import (
+    CAPTURE_MODE_LIVE_BEACON_REFRESH as SATURN_WATCHER_CAPTURE_LIVE,
 )
 from oasis_agent.fastpath.reth_saturn_unlock_watcher import (
     VERDICT_HORIZON_CROSSED as SATURN_WATCHER_VERDICT_HORIZON_CROSSED,
@@ -148,6 +173,7 @@ from scripts.probe_reth_beacon_unlock_countdown import (
     PROBE_SCHEMA as BEACON_COUNTDOWN_SCHEMA,
 )
 from scripts.probe_reth_beacon_unlock_countdown import (
+    probe_beacon_unlock_countdown,
     verify_beacon_unlock_countdown_report,
 )
 from scripts.probe_reth_deposit_pool_inflows import (
@@ -283,6 +309,42 @@ from .test_reth_saturn_el_balance_watch import (
 )
 from .test_reth_saturn_el_balance_watch import (
     _make_el_snapshot as _make_w56_el_snapshot,
+)
+from .test_reth_saturn_joint_watch import (
+    BASE_RATE_WAD as _W57_JOINT_BASE_RATE_WAD,
+)
+from .test_reth_saturn_joint_watch import (
+    ETH as _W57_JOINT_ETH,
+)
+from .test_reth_saturn_joint_watch import (
+    HEAD_SLOT_T0 as _W57_JOINT_HEAD_SLOT_T0,
+)
+from .test_reth_saturn_joint_watch import (
+    HEAD_SLOT_T1 as _W57_JOINT_HEAD_SLOT_T1,
+)
+from .test_reth_saturn_joint_watch import (
+    HEAD_SLOT_T2 as _W57_JOINT_HEAD_SLOT_T2,
+)
+from .test_reth_saturn_joint_watch import (
+    MP_JAN12 as _W57_JOINT_MP_JAN12,
+)
+from .test_reth_saturn_joint_watch import (
+    _default_4mp_beacon_vals as _w57_joint_4mp_beacon_vals,
+)
+from .test_reth_saturn_joint_watch import (
+    _default_4mp_specs as _w57_joint_4mp_specs,
+)
+from .test_reth_saturn_joint_watch import (
+    _FakeClock as _W57JointFakeClock,
+)
+from .test_reth_saturn_joint_watch import (
+    _make_el_snapshot as _make_w57_joint_el_snapshot,
+)
+from .test_reth_saturn_joint_watch import (
+    _make_exit_unlocks_report as _make_w57_joint_exit_unlocks,
+)
+from .test_reth_saturn_joint_watch import (
+    _make_mock_beacon_http as _make_w57_joint_beacon_http,
 )
 from .test_reth_saturn_unlock_calendar import (
     MAINNET_HEAD_SLOT as _CAL_HEAD_SLOT,
@@ -11245,7 +11307,7 @@ def test_opportunity_radar_ingests_wave56_28th_saturn_el_balance_watch(tmp_path:
         for opt in action.option_strings
         if opt.endswith("-json")
     ]
-    assert len(parser_flags) == 28
+    assert len(parser_flags) >= 28
     assert "--reth-saturn-el-balance-watch-json" in parser_flags
 
     # 2. Ingest 28th alongside 27th and verify manifest expands cleanly by +1 key.
@@ -11454,6 +11516,486 @@ def test_opportunity_radar_refuses_tampered_wave56_saturn_el_balance_watch(
             "--bench-iters",
             "5",
             "--reth-saturn-el-balance-watch-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave57_saturn_joint_watch_reports(
+    tmp_path: Path,
+) -> dict[str, dict[str, Any]]:
+    """Build genuine sealed Wave 57 29th Saturn-1 CL+EL joint rolling watch reports."""
+    specs, pks = _w57_joint_4mp_specs()
+    exit_report = _make_w57_joint_exit_unlocks(specs)
+    exit_path = tmp_path / "w57_joint_exit_unlocks.json"
+    exit_path.write_bytes(canonical_json(exit_report) + b"\n")
+
+    vals = _w57_joint_4mp_beacon_vals(pks)
+    clock = _W57JointFakeClock()
+    b0 = probe_beacon_unlock_countdown(
+        exit_unlocks_json=exit_path,
+        ledger_path=tmp_path / "w57_b0.sqlite3",
+        http_request=_make_w57_joint_beacon_http(vals, head_slot=_W57_JOINT_HEAD_SLOT_T0),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    cal_t0 = build_saturn_unlock_calendar(exit_unlocks=exit_report, beacon_countdown=b0)
+
+    b1 = probe_beacon_unlock_countdown(
+        exit_unlocks_json=exit_path,
+        ledger_path=tmp_path / "w57_b1.sqlite3",
+        http_request=_make_w57_joint_beacon_http(vals, head_slot=_W57_JOINT_HEAD_SLOT_T1),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    cal_t1 = build_saturn_unlock_calendar(
+        exit_unlocks=exit_report, beacon_countdown=b1, previous_calendar=cal_t0
+    )
+    b2 = probe_beacon_unlock_countdown(
+        exit_unlocks_json=exit_path,
+        ledger_path=tmp_path / "w57_b2.sqlite3",
+        http_request=_make_w57_joint_beacon_http(vals, head_slot=_W57_JOINT_HEAD_SLOT_T2),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    cal_t2 = build_saturn_unlock_calendar(
+        exit_unlocks=exit_report, beacon_countdown=b2, previous_calendar=cal_t1
+    )
+
+    beacon_url = "https://ethereum-beacon-api.publicnode.com"
+    el_url = "https://ethereum-rpc.publicnode.com"
+    el_ev_t1 = [
+        {
+            "id": 1,
+            "stage": "header",
+            "method": "eth_getBlockByNumber",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"w57-joint-t1-req-1"),
+            "response_sha256": sha256_hex(b"w57-joint-t1-resp-1"),
+        },
+        {
+            "id": 2,
+            "stage": "multicall3_el_state",
+            "method": "eth_call",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"w57-joint-t1-req-2"),
+            "response_sha256": sha256_hex(b"w57-joint-t1-resp-2"),
+        },
+    ]
+    el_ev_t2 = [
+        {
+            "id": 1,
+            "stage": "header",
+            "method": "eth_getBlockByNumber",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"w57-joint-t2-req-1"),
+            "response_sha256": sha256_hex(b"w57-joint-t2-resp-1"),
+        },
+        {
+            "id": 2,
+            "stage": "multicall3_el_state",
+            "method": "eth_call",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"w57-joint-t2-req-2"),
+            "response_sha256": sha256_hex(b"w57-joint-t2-resp-2"),
+        },
+    ]
+
+    # Offline Tick #1 (quiet_countdown, 0 calls).
+    cl_off_t1 = build_saturn_unlock_watcher_report(cal_t0, cal_t1)
+    el_off_snap_t1 = _make_w57_joint_el_snapshot(
+        exit_report,
+        block_offset=50,
+        ts_offset=600,
+        deposit_pool_balance_wei=5 * 10**17,
+        reth_exchange_rate_wad=_W57_JOINT_BASE_RATE_WAD + 5 * 10**11,
+        include_parent_hash=False,
+    )
+    el_off_t1 = build_saturn_el_balance_watch_report(
+        baseline_exit_unlocks=exit_report,
+        current_el_snapshot=el_off_snap_t1,
+        optional_unlock_watcher=cl_off_t1,
+        capture_mode=SATURN_EL_WATCH_CAPTURE_OFFLINE,
+        el_requests_used=0,
+    )
+    quiet_offline_t1 = build_saturn_joint_watch_report(
+        cl_off_t1,
+        el_off_t1,
+        capture_mode=SATURN_JOINT_WATCH_CAPTURE_OFFLINE,
+    )
+    assert verify_saturn_joint_watch_report(quiet_offline_t1) is True
+    assert quiet_offline_t1["joint_verdict"] == SATURN_JOINT_WATCH_VERDICT_QUIET
+    assert quiet_offline_t1["sequence_index"] == 1
+    assert quiet_offline_t1["provenance"]["total_requests_used"] == 0
+
+    # Live 6-call Tick #1 (4 CL + 2 EL) -> foundation for chained Tick #2.
+    cl_live_t1 = build_saturn_unlock_watcher_report(
+        cal_t0,
+        cal_t1,
+        capture_mode=SATURN_WATCHER_CAPTURE_LIVE,
+        beacon_requests_used=4,
+        beacon_url_redacted=beacon_url,
+    )
+    el_live_snap_t1 = _make_w57_joint_el_snapshot(
+        exit_report,
+        block_offset=50,
+        ts_offset=600,
+        deposit_pool_balance_wei=1 * _W57_JOINT_ETH,
+        reth_exchange_rate_wad=_W57_JOINT_BASE_RATE_WAD + 5 * 10**11,
+        include_parent_hash=True,
+    )
+    el_live_t1 = build_saturn_el_balance_watch_report(
+        baseline_exit_unlocks=exit_report,
+        current_el_snapshot=el_live_snap_t1,
+        optional_unlock_watcher=cl_live_t1,
+        baseline_deposit_pool_balance_wei=5 * 10**17,
+        baseline_reth_exchange_rate_wad=_W57_JOINT_BASE_RATE_WAD,
+        capture_mode=SATURN_EL_WATCH_CAPTURE_LIVE,
+        el_requests_used=2,
+        rpc_url_redacted=el_url,
+        rpc_evidence=el_ev_t1,
+    )
+    joint_live_t1 = build_saturn_joint_watch_report(
+        cl_live_t1,
+        el_live_t1,
+        capture_mode=SATURN_JOINT_WATCH_CAPTURE_LIVE,
+        beacon_requests_used=4,
+        el_requests_used=2,
+        beacon_url_redacted=beacon_url,
+        el_rpc_url_redacted=el_url,
+    )
+    assert verify_saturn_joint_watch_report(joint_live_t1) is True
+
+    # Live 6-call Tick #2 (chained): DepositPool surge + 4-MP credited activity.
+    cl_live_t2 = build_saturn_unlock_watcher_report(
+        cal_t0,
+        cal_t2,
+        capture_mode=SATURN_WATCHER_CAPTURE_LIVE,
+        beacon_requests_used=4,
+        beacon_url_redacted=beacon_url,
+    )
+    el_live_snap_surge = _make_w57_joint_el_snapshot(
+        exit_report,
+        block_offset=170,
+        ts_offset=2_040,
+        deposit_pool_balance_wei=6 * _W57_JOINT_ETH,
+        reth_exchange_rate_wad=_W57_JOINT_BASE_RATE_WAD + 2 * 10**12,
+        include_parent_hash=True,
+    )
+    el_live_surge_t2 = build_saturn_el_balance_watch_report(
+        baseline_exit_unlocks=exit_report,
+        current_el_snapshot=el_live_snap_surge,
+        optional_unlock_watcher=cl_live_t2,
+        optional_prior_el_watch=el_live_t1,
+        capture_mode=SATURN_EL_WATCH_CAPTURE_LIVE,
+        el_requests_used=2,
+        rpc_url_redacted=el_url,
+        rpc_evidence=el_ev_t2,
+    )
+    live_dp_surge_t2 = build_saturn_joint_watch_report(
+        cl_live_t2,
+        el_live_surge_t2,
+        prior_joint_watch_report=joint_live_t1,
+        capture_mode=SATURN_JOINT_WATCH_CAPTURE_LIVE,
+        beacon_requests_used=4,
+        el_requests_used=2,
+        beacon_url_redacted=beacon_url,
+        el_rpc_url_redacted=el_url,
+    )
+    assert verify_saturn_joint_watch_report(live_dp_surge_t2) is True
+    assert live_dp_surge_t2["joint_verdict"] == SATURN_JOINT_WATCH_VERDICT_DP_SURGE
+    assert live_dp_surge_t2["sequence_index"] == 2
+    assert live_dp_surge_t2["provenance"]["total_requests_used"] == 6
+
+    el_live_snap_activity = _make_w57_joint_el_snapshot(
+        exit_report,
+        block_offset=170,
+        ts_offset=2_040,
+        deposit_pool_balance_wei=6 * _W57_JOINT_ETH,
+        reth_exchange_rate_wad=_W57_JOINT_BASE_RATE_WAD + 2 * 10**12,
+        balance_deltas_wei={_W57_JOINT_MP_JAN12: 2 * 10**17},
+        include_parent_hash=True,
+    )
+    el_live_activity_t2 = build_saturn_el_balance_watch_report(
+        baseline_exit_unlocks=exit_report,
+        current_el_snapshot=el_live_snap_activity,
+        optional_unlock_watcher=cl_live_t2,
+        optional_prior_el_watch=el_live_t1,
+        capture_mode=SATURN_EL_WATCH_CAPTURE_LIVE,
+        el_requests_used=2,
+        rpc_url_redacted=el_url,
+        rpc_evidence=el_ev_t2,
+    )
+    live_activity_t2 = build_saturn_joint_watch_report(
+        cl_live_t2,
+        el_live_activity_t2,
+        prior_joint_watch_report=joint_live_t1,
+        capture_mode=SATURN_JOINT_WATCH_CAPTURE_LIVE,
+        beacon_requests_used=4,
+        el_requests_used=2,
+        beacon_url_redacted=beacon_url,
+        el_rpc_url_redacted=el_url,
+    )
+    assert verify_saturn_joint_watch_report(live_activity_t2) is True
+    assert live_activity_t2["joint_verdict"] == SATURN_JOINT_WATCH_VERDICT_MP_ACTIVITY
+    assert live_activity_t2["sequence_index"] == 2
+    assert live_activity_t2["summary"]["rolling_history_count"] == 2
+    assert live_activity_t2["summary"]["cumulative_head_slot_delta"] == 640
+    assert live_activity_t2["summary"]["cumulative_el_block_delta"] == 120
+    assert live_activity_t2["provenance"]["total_requests_used"] == 6
+
+    return {
+        "live_activity_t2": live_activity_t2,
+        "live_dp_surge_t2": live_dp_surge_t2,
+        "quiet_offline_t1": quiet_offline_t1,
+    }
+
+
+def test_opportunity_radar_ingests_wave57_29th_saturn_joint_watch(tmp_path: Path) -> None:
+    """Wave 57 expands parser flags 28 -> 29 & manifest keys 37 -> 38 with full verification."""
+    joint_samples = _sample_wave57_saturn_joint_watch_reports(tmp_path)
+    el_samples = _sample_wave56_saturn_el_balance_watch_reports(tmp_path)
+
+    # 1. Verify parser exposes all 29 optional artifact flags (9 base + 29 = 38 manifest keys max).
+    parser_flags = [
+        opt
+        for action in radar_mod.build_parser()._actions
+        for opt in action.option_strings
+        if opt.endswith("-json")
+    ]
+    assert len(parser_flags) == 29
+    assert "--reth-saturn-joint-watch-json" in parser_flags
+
+    # 2. Ingest 29th alongside 28th and verify manifest expands cleanly by +1 key (37 -> 38 max).
+    el_path = tmp_path / "saturn_el_balance_watch_28.json"
+    el_path.write_bytes(canonical_json(el_samples["dp_surge_live"]))
+    joint_path = tmp_path / "saturn_joint_watch_29.json"
+    joint_path.write_bytes(canonical_json(joint_samples["live_activity_t2"]))
+
+    out_28 = tmp_path / "radar-w57-with-28th-only"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_28),
+                "--now-ms",
+                "1795700000000",
+                "--bench-iters",
+                "5",
+                "--reth-saturn-el-balance-watch-json",
+                str(el_path),
+            ]
+        )
+        == 0
+    )
+    manifest_28 = json.loads((out_28 / "evidence_manifest.json").read_bytes())
+
+    out_29 = tmp_path / "radar-w57-with-28th-and-29th"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_29),
+                "--now-ms",
+                "1795700000000",
+                "--bench-iters",
+                "5",
+                "--reth-saturn-el-balance-watch-json",
+                str(el_path),
+                "--reth-saturn-joint-watch-json",
+                str(joint_path),
+            ]
+        )
+        == 0
+    )
+    manifest_29 = json.loads((out_29 / "evidence_manifest.json").read_bytes())
+    report_29 = json.loads((out_29 / "radar_report.json").read_bytes())
+    assert len(manifest_29) == len(manifest_28) + 1
+    assert (
+        manifest_29["reth_saturn_joint_watch_sha256"]
+        == joint_samples["live_activity_t2"]["report_sha256"]
+    )
+
+    # Verify 29th section payload, verifier round-trip, locked flags & canonical decimal summary.
+    jw_sec = report_29["reth_saturn_joint_watch"]
+    assert jw_sec["available"] is True
+    assert jw_sec["schema"] == SATURN_JOINT_WATCH_SCHEMA
+    assert jw_sec["report_sha256"] == joint_samples["live_activity_t2"]["report_sha256"]
+    assert jw_sec["shadow_only"] is True
+    assert jw_sec["observation_only"] is True
+    assert jw_sec["rpc_cost_usd_micros"] == 0
+    assert jw_sec["execution_eligible"] is False
+    assert jw_sec["release_permitted"] is False
+    assert jw_sec["promotion_evaluated"] is False
+    assert jw_sec["counts_toward_direct_5bps_gate"] is False
+    jw_underlying = {k: v for k, v in jw_sec.items() if k != "available"}
+    assert verify_saturn_joint_watch_report(jw_underlying) is True
+    assert jw_sec["joint_verdict"] == SATURN_JOINT_WATCH_VERDICT_MP_ACTIVITY
+    assert jw_sec["material_activity_detected"] is True
+    assert jw_sec["sequence_index"] == 2
+    assert jw_sec["summary"]["rolling_history_count"] == 2
+    assert jw_sec["summary"]["tracked_megapool_count"] == 4
+    assert jw_sec["summary"]["cumulative_head_slot_delta"] == 640
+    assert jw_sec["summary"]["cumulative_el_block_delta"] == 120
+    assert jw_sec["summary"]["deposit_pool_balance_wei"] == str(6 * _W57_JOINT_ETH)
+    assert jw_sec["summary"]["tick_deposit_pool_delta_wei"] == str(5 * _W57_JOINT_ETH)
+    assert jw_sec["summary"]["cumulative_deposit_pool_delta_wei"] == str(5 * _W57_JOINT_ETH)
+    assert jw_sec["summary"]["total_megapool_balance_delta_vs_baseline_wei"] == str(2 * 10**17)
+    assert jw_sec["summary"]["earliest_megapool"] == _W57_JOINT_MP_JAN12
+    assert jw_sec["provenance"]["total_requests_used"] == 6
+
+    # 3. Alternate variants (live_dp_surge_t2, quiet_offline_t1) ingest cleanly.
+    for variant_name, expected_verdict in (
+        ("live_dp_surge_t2", SATURN_JOINT_WATCH_VERDICT_DP_SURGE),
+        ("quiet_offline_t1", SATURN_JOINT_WATCH_VERDICT_QUIET),
+    ):
+        jp = tmp_path / f"joint_watch_{variant_name}.json"
+        jp.write_bytes(canonical_json(joint_samples[variant_name]))
+        out_var = tmp_path / f"radar-w57-{variant_name}"
+        assert (
+            radar_main(
+                [
+                    "--mode",
+                    "synthetic",
+                    "--out",
+                    str(out_var),
+                    "--now-ms",
+                    "1795700000000",
+                    "--bench-iters",
+                    "5",
+                    "--reth-saturn-joint-watch-json",
+                    str(jp),
+                ]
+            )
+            == 0
+        )
+        rep_var = json.loads((out_var / "radar_report.json").read_bytes())
+        assert rep_var["reth_saturn_joint_watch"]["joint_verdict"] == expected_verdict
+
+    # 4. Legacy Wave 56 omission: omitting 29th flag keeps keys cleanly absent.
+    assert "reth_saturn_joint_watch_sha256" not in manifest_28
+    report_28 = json.loads((out_28 / "radar_report.json").read_bytes())
+    assert "reth_saturn_joint_watch" not in report_28
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "missing_file",
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "shadow_false",
+        "observation_only_false",
+        "nonzero_rpc_cost",
+        "float_cumulative_el_block_delta",
+        "resealed_joint_verdict",
+        "resealed_sequence_index",
+        "resealed_rolling_history_count",
+        "resealed_cumulative_head_slot_delta",
+        "resealed_cumulative_el_block_delta",
+        "resealed_deposit_pool_balance_wei",
+        "resealed_earliest_countdown_s",
+        "resealed_summary_bool_for_int_credited",
+        "resealed_summary_bool_for_int_seq_t1",
+        "resealed_origin_bool_for_int_seq",
+        "resealed_prov_bool_for_int_chain_id",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave57_saturn_joint_watch(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    samples = _sample_wave57_saturn_joint_watch_reports(tmp_path)
+    base_key = (
+        "quiet_offline_t1"
+        if tamper_case == "resealed_summary_bool_for_int_seq_t1"
+        else "live_activity_t2"
+    )
+    report = copy.deepcopy(samples[base_key])
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    artifact_path = tmp_path / f"bad_w57_joint_{tamper_case}.json"
+
+    if tamper_case == "missing_file":
+        pass
+    elif tamper_case == "bad_sha256":
+        report["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(report))
+    elif tamper_case == "float_cumulative_el_block_delta":
+        raw = canonical_json(report)
+        delta = report["rolling_deltas"]["cumulative_el_block_delta"]
+        artifact_path.write_bytes(
+            raw.replace(
+                f'"cumulative_el_block_delta":{delta}'.encode(),
+                f'"cumulative_el_block_delta":{delta}.5'.encode(),
+                1,
+            )
+        )
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-saturn-joint-watch.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_release_permitted":
+            body["release_permitted"] = True
+        elif tamper_case == "unlock_promotion_evaluated":
+            body["promotion_evaluated"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "shadow_false":
+            body["shadow_only"] = False
+        elif tamper_case == "observation_only_false":
+            body["observation_only"] = False
+        elif tamper_case == "nonzero_rpc_cost":
+            body["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "resealed_joint_verdict":
+            body["joint_verdict"] = SATURN_JOINT_WATCH_VERDICT_QUIET
+            body["summary"]["joint_verdict"] = SATURN_JOINT_WATCH_VERDICT_QUIET
+        elif tamper_case == "resealed_sequence_index":
+            body["sequence_index"] = 3
+            body["summary"]["sequence_index"] = 3
+        elif tamper_case == "resealed_rolling_history_count":
+            body["summary"]["rolling_history_count"] = 1
+        elif tamper_case == "resealed_cumulative_head_slot_delta":
+            body["summary"]["cumulative_head_slot_delta"] += 1
+        elif tamper_case == "resealed_cumulative_el_block_delta":
+            body["summary"]["cumulative_el_block_delta"] += 1
+        elif tamper_case == "resealed_deposit_pool_balance_wei":
+            body["summary"]["deposit_pool_balance_wei"] = str(7 * _W57_JOINT_ETH)
+        elif tamper_case == "resealed_earliest_countdown_s":
+            body["summary"]["earliest_countdown_s"] = 0
+        elif tamper_case == "resealed_summary_bool_for_int_credited":
+            body["summary"]["credited_megapool_count"] = True
+        elif tamper_case == "resealed_summary_bool_for_int_seq_t1":
+            body["summary"]["sequence_index"] = True
+        elif tamper_case == "resealed_origin_bool_for_int_seq":
+            body["series_origin"]["sequence_index"] = True
+        elif tamper_case == "resealed_prov_bool_for_int_chain_id":
+            body["provenance"]["chain_id"] = True
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w57_joint_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795700000000",
+            "--bench-iters",
+            "5",
+            "--reth-saturn-joint-watch-json",
             str(artifact_path),
         ]
     )

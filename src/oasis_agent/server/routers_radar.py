@@ -79,6 +79,16 @@ from ..fastpath.reth_saturn_el_balance_watch import (
     determine_el_watch_verdict,
     verify_saturn_el_balance_watch_report,
 )
+from ..fastpath.reth_saturn_joint_watch import (
+    JOINT_WATCH_SCHEMA as _SATURN_JOINT_WATCH_SCHEMA,
+)
+from ..fastpath.reth_saturn_joint_watch import (
+    VERDICT_QUIET_COUNTDOWN as _SATURN_JOINT_WATCH_VERDICT_QUIET,
+)
+from ..fastpath.reth_saturn_joint_watch import (
+    determine_joint_watch_verdict,
+    verify_saturn_joint_watch_report,
+)
 from ..fastpath.reth_saturn_unlock_calendar import (
     ALERT_INFO as _SATURN_CAL_ALERT_INFO,
 )
@@ -1963,6 +1973,55 @@ _SATURN_EL_BALANCE_WATCH_EMPTY_NON_AUTH_FIELDS = (
     "summary",
     "megapools",
 )
+_SATURN_JOINT_WATCH_REPORT_KEYS = frozenset(
+    {
+        "schema",
+        "disclaimer",
+        "sequence_index",
+        "provenance",
+        "parameters",
+        "cl_snapshot",
+        "el_snapshot",
+        "series_origin",
+        "prior_joint",
+        "rolling_deltas",
+        "rolling_history",
+        "joint_verdict",
+        "material_activity_detected",
+        "summary",
+        "megapools",
+        "rpc_cost_usd_micros",
+        "shadow_only",
+        "observation_only",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+        "report_sha256",
+    }
+)
+_SATURN_JOINT_WATCH_SECTION_KEYS = frozenset({"available"}) | _SATURN_JOINT_WATCH_REPORT_KEYS
+_SATURN_JOINT_WATCH_EMPTY_NON_AUTH_FIELDS = (
+    "schema",
+    "disclaimer",
+    "report_sha256",
+    "shadow_only",
+    "observation_only",
+    "rpc_cost_usd_micros",
+    "sequence_index",
+    "provenance",
+    "parameters",
+    "cl_snapshot",
+    "el_snapshot",
+    "series_origin",
+    "prior_joint",
+    "rolling_deltas",
+    "rolling_history",
+    "joint_verdict",
+    "material_activity_detected",
+    "summary",
+    "megapools",
+)
 _BPS_DENOM = 10_000
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -1993,6 +2052,7 @@ _WAVE_RESEARCH_SECTION_KEYS = (
     "reth_dual_deep_shadow_monitor",
     "reth_saturn_unlock_watcher",
     "reth_saturn_el_balance_watch",
+    "reth_saturn_joint_watch",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -2149,6 +2209,10 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if "reth_saturn_el_balance_watch" in engines:
         engines["reth_saturn_el_balance_watch"] = _build_reth_saturn_el_balance_watch(
             engines["reth_saturn_el_balance_watch"]
+        )
+    if "reth_saturn_joint_watch" in engines:
+        engines["reth_saturn_joint_watch"] = _build_reth_saturn_joint_watch(
+            engines["reth_saturn_joint_watch"]
         )
     return engines
 
@@ -3100,6 +3164,35 @@ def _empty_reth_saturn_el_balance_watch() -> dict[str, Any]:
         "cl_context": None,
         "el_delta": None,
         "el_watch_verdict": None,
+        "material_activity_detected": None,
+        "summary": None,
+        "megapools": None,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_saturn_joint_watch() -> dict[str, Any]:
+    return {
+        "available": False,
+        "schema": None,
+        "disclaimer": None,
+        "report_sha256": None,
+        "shadow_only": None,
+        "observation_only": None,
+        "rpc_cost_usd_micros": None,
+        "sequence_index": None,
+        "provenance": None,
+        "parameters": None,
+        "cl_snapshot": None,
+        "el_snapshot": None,
+        "series_origin": None,
+        "prior_joint": None,
+        "rolling_deltas": None,
+        "rolling_history": None,
+        "joint_verdict": None,
         "material_activity_detected": None,
         "summary": None,
         "megapools": None,
@@ -12056,6 +12149,135 @@ def _build_reth_saturn_el_balance_watch(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _build_saturn_joint_watch_expected_summary(doc: Mapping[str, Any]) -> dict[str, Any]:
+    cl_snap = doc["cl_snapshot"]
+    el_snap = doc["el_snapshot"]
+    deltas = doc["rolling_deltas"]
+    history = doc["rolling_history"]
+    megapools = doc["megapools"]
+
+    total_base = sum(int(str(r["el_baseline_eth_balance_wei"]), 10) for r in megapools)
+    total_curr = sum(int(str(r["el_current_eth_balance_wei"]), 10) for r in megapools)
+    credited_cnt = sum(1 for r in megapools if r["el_early_credit_detected"] is True)
+    distributed_cnt = sum(1 for r in megapools if r["el_early_distribution_detected"] is True)
+    trigger_cnt = sum(1 for r in megapools if r["el_early_unlock_credit_trigger"] is True)
+    pre_window_cnt = sum(1 for r in megapools if r["early_pre_window_activity"] is True)
+
+    expected_verdict = determine_joint_watch_verdict(
+        cl_watcher_verdict=str(cl_snap["watcher_status_verdict"]),
+        el_watch_verdict=str(el_snap["el_watch_verdict"]),
+        deposit_pool_surge_detected=bool(el_snap["deposit_pool_surge_detected"]),
+        credited_megapool_count=credited_cnt,
+        distributed_megapool_count=distributed_cnt,
+        horizon_crossing_count=int(cl_snap["horizon_crossing_count"]),
+    )
+    earliest_row = next(
+        (r for r in megapools if r["earliest_unlock_utc_timestamp_s"] is not None),
+        None,
+    )
+    return {
+        "joint_verdict": expected_verdict,
+        "material_activity_detected": expected_verdict != _SATURN_JOINT_WATCH_VERDICT_QUIET,
+        "sequence_index": int(doc["sequence_index"]),
+        "rolling_history_count": len(history),
+        "tracked_megapool_count": len(megapools),
+        "cl_watcher_verdict": str(cl_snap["watcher_status_verdict"]),
+        "el_watch_verdict": str(el_snap["el_watch_verdict"]),
+        "deposit_pool_balance_wei": str(el_snap["deposit_pool_balance_wei"]),
+        "deposit_pool_surge_detected": bool(el_snap["deposit_pool_surge_detected"]),
+        "total_baseline_megapool_balance_wei": str(total_base),
+        "total_current_megapool_balance_wei": str(total_curr),
+        "total_megapool_balance_delta_vs_baseline_wei": str(total_curr - total_base),
+        "tick_deposit_pool_delta_wei": deltas["tick_deposit_pool_delta_wei"],
+        "tick_megapool_balance_delta_wei": deltas["tick_megapool_balance_delta_wei"],
+        "cumulative_head_slot_delta": int(deltas["cumulative_head_slot_delta"]),
+        "cumulative_el_block_delta": int(deltas["cumulative_el_block_delta"]),
+        "cumulative_deposit_pool_delta_wei": str(deltas["cumulative_deposit_pool_delta_wei"]),
+        "cumulative_megapool_balance_delta_wei": str(
+            deltas["cumulative_megapool_balance_delta_wei"]
+        ),
+        "credited_megapool_count": credited_cnt,
+        "distributed_megapool_count": distributed_cnt,
+        "early_unlock_credit_trigger_count": trigger_cnt,
+        "early_pre_window_activity_count": pre_window_cnt,
+        "horizon_crossing_count": int(cl_snap["horizon_crossing_count"]),
+        "validator_transition_count": int(cl_snap["validator_transition_count"]),
+        "earliest_megapool": None if earliest_row is None else str(earliest_row["megapool"]),
+        "earliest_unlock_utc_timestamp_s": (
+            None if earliest_row is None else int(earliest_row["earliest_unlock_utc_timestamp_s"])
+        ),
+        "earliest_unlock_utc": (
+            None if earliest_row is None else str(earliest_row["earliest_unlock_utc"])
+        ),
+        "earliest_countdown_s": (
+            None
+            if earliest_row is None or earliest_row["seconds_until_unlock"] is None
+            else int(earliest_row["seconds_until_unlock"])
+        ),
+        "next_recommended_check_seconds": int(cl_snap["next_recommended_check_seconds"]),
+        "next_recommended_check_utc": str(cl_snap["next_recommended_check_utc"]),
+    }
+
+
+def _build_reth_saturn_joint_watch(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_saturn_joint_watch`` fail-closed."""
+    label = "reth_saturn_joint_watch"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if any(raw.get(field) is not None for field in _SATURN_JOINT_WATCH_EMPTY_NON_AUTH_FIELDS):
+            raise ValueError("conflicting reth_saturn_joint_watch availability")
+        return _empty_reth_saturn_joint_watch()
+    if available is not True:
+        raise ValueError(f"{label}.available must be a boolean")
+    if set(raw) != _SATURN_JOINT_WATCH_SECTION_KEYS:
+        raise ValueError(f"{label} must carry exact section keys")
+
+    if raw.get("schema") != _SATURN_JOINT_WATCH_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_SATURN_JOINT_WATCH_SCHEMA!r}")
+    if (
+        raw.get("shadow_only") is not True
+        or raw.get("observation_only") is not True
+        or type(raw.get("rpc_cost_usd_micros")) is not int
+        or raw.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+
+    underlying = {k: v for k, v in raw.items() if k != "available"}
+    if not verify_saturn_joint_watch_report(underlying):
+        raise ValueError(f"{label} failed fail-closed Saturn joint watch verification")
+
+    prov = underlying.get("provenance")
+    origin = underlying.get("series_origin")
+    if (
+        not isinstance(prov, Mapping)
+        or type(prov.get("chain_id")) is not int
+        or prov.get("chain_id") != 1
+        or not isinstance(origin, Mapping)
+        or type(origin.get("sequence_index")) is not int
+        or origin.get("sequence_index") != 1
+    ):
+        raise ValueError(f"{label} strict integer provenance/origin guard failed")
+
+    raw_summary = underlying.get("summary")
+    expected_summary = _build_saturn_joint_watch_expected_summary(underlying)
+    if (
+        not isinstance(raw_summary, dict)
+        or set(raw_summary) != set(expected_summary)
+        or any(
+            type(raw_summary[k]) is not type(exp_v) or raw_summary[k] != exp_v
+            for k, exp_v in expected_summary.items()
+        )
+    ):
+        raise ValueError(f"{label}.summary conflicts with verified Saturn joint watch payload")
+
+    return {
+        "available": True,
+        **copy.deepcopy(underlying),
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -12107,6 +12329,7 @@ def _validate_manifest_reth_digests(
         ("reth_dual_deep_shadow_monitor_sha256", "reth_dual_deep_shadow_monitor"),
         ("reth_saturn_unlock_watcher_sha256", "reth_saturn_unlock_watcher"),
         ("reth_saturn_el_balance_watch_sha256", "reth_saturn_el_balance_watch"),
+        ("reth_saturn_joint_watch_sha256", "reth_saturn_joint_watch"),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:
