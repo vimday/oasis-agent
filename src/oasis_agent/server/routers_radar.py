@@ -71,6 +71,14 @@ from ..fastpath.reth_dual_deep_whale import (
 from ..fastpath.reth_dual_deep_whale import (
     WINNER_NONE_PROFITABLE as _DUAL_DEEP_SHADOW_PLAN_NONE,
 )
+from ..fastpath.reth_saturn_el_balance_watch import (
+    EL_BALANCE_WATCH_SCHEMA as _SATURN_EL_BALANCE_WATCH_SCHEMA,
+)
+from ..fastpath.reth_saturn_el_balance_watch import (
+    compute_cl_window_approaching_or_crossed,
+    determine_el_watch_verdict,
+    verify_saturn_el_balance_watch_report,
+)
 from ..fastpath.reth_saturn_unlock_calendar import (
     ALERT_INFO as _SATURN_CAL_ALERT_INFO,
 )
@@ -1908,6 +1916,53 @@ _SATURN_UNLOCK_WATCHER_EMPTY_NON_AUTH_FIELDS = (
     "megapool_diffs",
     "imminent_unlock_clusters",
 )
+_SATURN_EL_BALANCE_WATCH_REPORT_KEYS = frozenset(
+    {
+        "schema",
+        "disclaimer",
+        "provenance",
+        "parameters",
+        "baseline_el",
+        "current_el",
+        "prior_el",
+        "cl_context",
+        "el_delta",
+        "el_watch_verdict",
+        "material_activity_detected",
+        "summary",
+        "megapools",
+        "rpc_cost_usd_micros",
+        "shadow_only",
+        "observation_only",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+        "report_sha256",
+    }
+)
+_SATURN_EL_BALANCE_WATCH_SECTION_KEYS = (
+    frozenset({"available"}) | _SATURN_EL_BALANCE_WATCH_REPORT_KEYS
+)
+_SATURN_EL_BALANCE_WATCH_EMPTY_NON_AUTH_FIELDS = (
+    "schema",
+    "disclaimer",
+    "report_sha256",
+    "shadow_only",
+    "observation_only",
+    "rpc_cost_usd_micros",
+    "provenance",
+    "parameters",
+    "baseline_el",
+    "current_el",
+    "prior_el",
+    "cl_context",
+    "el_delta",
+    "el_watch_verdict",
+    "material_activity_detected",
+    "summary",
+    "megapools",
+)
 _BPS_DENOM = 10_000
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -1937,6 +1992,7 @@ _WAVE_RESEARCH_SECTION_KEYS = (
     "reth_dual_deep_shadow_bundle",
     "reth_dual_deep_shadow_monitor",
     "reth_saturn_unlock_watcher",
+    "reth_saturn_el_balance_watch",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -2089,6 +2145,10 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if "reth_saturn_unlock_watcher" in engines:
         engines["reth_saturn_unlock_watcher"] = _build_reth_saturn_unlock_watcher(
             engines["reth_saturn_unlock_watcher"]
+        )
+    if "reth_saturn_el_balance_watch" in engines:
+        engines["reth_saturn_el_balance_watch"] = _build_reth_saturn_el_balance_watch(
+            engines["reth_saturn_el_balance_watch"]
         )
     return engines
 
@@ -3016,6 +3076,33 @@ def _empty_reth_saturn_unlock_watcher() -> dict[str, Any]:
         "horizon_crossings": None,
         "megapool_diffs": None,
         "imminent_unlock_clusters": None,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_saturn_el_balance_watch() -> dict[str, Any]:
+    return {
+        "available": False,
+        "schema": None,
+        "disclaimer": None,
+        "report_sha256": None,
+        "shadow_only": None,
+        "observation_only": None,
+        "rpc_cost_usd_micros": None,
+        "provenance": None,
+        "parameters": None,
+        "baseline_el": None,
+        "current_el": None,
+        "prior_el": None,
+        "cl_context": None,
+        "el_delta": None,
+        "el_watch_verdict": None,
+        "material_activity_detected": None,
+        "summary": None,
+        "megapools": None,
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -11831,6 +11918,144 @@ def _build_reth_saturn_unlock_watcher(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _build_saturn_el_balance_watch_expected_summary(doc: Mapping[str, Any]) -> dict[str, Any]:
+    params = doc["parameters"]
+    curr_el = doc["current_el"]
+    prior_el = doc["prior_el"]
+    cl_context = doc["cl_context"]
+    el_delta = doc["el_delta"]
+    megapools = doc["megapools"]
+
+    total_base = sum(int(str(r["baseline_eth_balance_wei"]), 10) for r in megapools)
+    total_curr = sum(int(str(r["current_eth_balance_wei"]), 10) for r in megapools)
+    total_delta = total_curr - total_base
+    total_prior_delta: int | None = (
+        None
+        if prior_el is None
+        else sum(int(str(r["prior_balance_delta_wei"]), 10) for r in megapools)
+    )
+    credited_cnt = sum(1 for r in megapools if r["early_credit_detected"] is True)
+    distributed_cnt = sum(1 for r in megapools if r["early_distribution_detected"] is True)
+    trigger_cnt = sum(1 for r in megapools if r["early_unlock_credit_trigger"] is True)
+    pre_window_cnt = sum(1 for r in megapools if r["early_pre_window_activity"] is True)
+
+    curr_dp_wei = int(str(curr_el["deposit_pool_balance_wei"]), 10)
+    dp_delta_raw = el_delta["deposit_pool_delta_wei"]
+    dp_delta_wei = None if dp_delta_raw is None else int(str(dp_delta_raw), 10)
+    prior_dp_delta_raw = el_delta["prior_deposit_pool_delta_wei"]
+    prior_dp_delta_wei = None if prior_dp_delta_raw is None else int(str(prior_dp_delta_raw), 10)
+    curr_rate_wad = int(str(curr_el["reth_exchange_rate_wad"]), 10)
+    rate_delta_raw = el_delta["reth_exchange_rate_delta_wad"]
+    rate_delta_wad = None if rate_delta_raw is None else int(str(rate_delta_raw), 10)
+
+    cl_approaching = compute_cl_window_approaching_or_crossed(
+        megapools,
+        cl_approaching_window_s=int(params["cl_approaching_window_s"]),
+    )
+    expected_verdict, expected_surge = determine_el_watch_verdict(
+        deposit_pool_balance_wei=curr_dp_wei,
+        deposit_pool_delta_wei=dp_delta_wei,
+        deposit_pool_surge_threshold_wei=int(str(params["deposit_pool_surge_threshold_wei"]), 10),
+        early_unlock_trigger_threshold_wei=int(
+            str(params["early_unlock_trigger_threshold_wei"]), 10
+        ),
+        credited_megapool_count=credited_cnt,
+        distributed_megapool_count=distributed_cnt,
+        early_unlock_credit_trigger_count=trigger_cnt,
+        cl_window_approaching_or_crossed=cl_approaching,
+    )
+    earliest_cl = next(
+        (r for r in megapools if r["cl_earliest_unlock_utc_timestamp_s"] is not None),
+        None,
+    )
+    return {
+        "el_watch_verdict": expected_verdict,
+        "material_activity_detected": expected_verdict != "quiet_locked",
+        "tracked_megapool_count": len(megapools),
+        "total_baseline_megapool_balance_wei": str(total_base),
+        "total_current_megapool_balance_wei": str(total_curr),
+        "total_megapool_balance_delta_wei": str(total_delta),
+        "total_prior_megapool_balance_delta_wei": (
+            None if total_prior_delta is None else str(total_prior_delta)
+        ),
+        "credited_megapool_count": credited_cnt,
+        "distributed_megapool_count": distributed_cnt,
+        "early_unlock_credit_trigger_count": trigger_cnt,
+        "early_pre_window_activity_count": pre_window_cnt,
+        "deposit_pool_balance_wei": str(curr_dp_wei),
+        "deposit_pool_delta_wei": None if dp_delta_wei is None else str(dp_delta_wei),
+        "prior_deposit_pool_delta_wei": (
+            None if prior_dp_delta_wei is None else str(prior_dp_delta_wei)
+        ),
+        "deposit_pool_surge_detected": expected_surge,
+        "reth_exchange_rate_wad": str(curr_rate_wad),
+        "reth_exchange_rate_delta_wad": None if rate_delta_wad is None else str(rate_delta_wad),
+        "cl_joined": cl_context is not None,
+        "cl_window_approaching_or_crossed": cl_approaching,
+        "earliest_cl_megapool": None if earliest_cl is None else str(earliest_cl["megapool"]),
+        "earliest_cl_unlock_utc_timestamp_s": (
+            None if earliest_cl is None else int(earliest_cl["cl_earliest_unlock_utc_timestamp_s"])
+        ),
+        "earliest_cl_unlock_utc": (
+            None if earliest_cl is None else str(earliest_cl["cl_earliest_unlock_utc"])
+        ),
+        "earliest_cl_seconds_until_unlock": (
+            None
+            if earliest_cl is None or earliest_cl["cl_seconds_until_unlock"] is None
+            else int(earliest_cl["cl_seconds_until_unlock"])
+        ),
+    }
+
+
+def _build_reth_saturn_el_balance_watch(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_saturn_el_balance_watch`` fail-closed."""
+    label = "reth_saturn_el_balance_watch"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if any(
+            raw.get(field) is not None for field in _SATURN_EL_BALANCE_WATCH_EMPTY_NON_AUTH_FIELDS
+        ):
+            raise ValueError("conflicting reth_saturn_el_balance_watch availability")
+        return _empty_reth_saturn_el_balance_watch()
+    if available is not True:
+        raise ValueError(f"{label}.available must be a boolean")
+    if set(raw) != _SATURN_EL_BALANCE_WATCH_SECTION_KEYS:
+        raise ValueError(f"{label} must carry exact section keys")
+
+    if raw.get("schema") != _SATURN_EL_BALANCE_WATCH_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_SATURN_EL_BALANCE_WATCH_SCHEMA!r}")
+    if (
+        raw.get("shadow_only") is not True
+        or raw.get("observation_only") is not True
+        or type(raw.get("rpc_cost_usd_micros")) is not int
+        or raw.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+
+    underlying = {k: v for k, v in raw.items() if k != "available"}
+    if not verify_saturn_el_balance_watch_report(underlying):
+        raise ValueError(f"{label} failed fail-closed Saturn EL balance watch verification")
+
+    raw_summary = underlying.get("summary")
+    expected_summary = _build_saturn_el_balance_watch_expected_summary(underlying)
+    if (
+        not isinstance(raw_summary, dict)
+        or set(raw_summary) != set(expected_summary)
+        or any(
+            type(raw_summary[k]) is not type(exp_v) or raw_summary[k] != exp_v
+            for k, exp_v in expected_summary.items()
+        )
+    ):
+        raise ValueError(f"{label}.summary conflicts with verified EL balance watch payload")
+
+    return {
+        "available": True,
+        **copy.deepcopy(underlying),
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -11881,6 +12106,7 @@ def _validate_manifest_reth_digests(
         ("reth_dual_deep_shadow_bundle_sha256", "reth_dual_deep_shadow_bundle"),
         ("reth_dual_deep_shadow_monitor_sha256", "reth_dual_deep_shadow_monitor"),
         ("reth_saturn_unlock_watcher_sha256", "reth_saturn_unlock_watcher"),
+        ("reth_saturn_el_balance_watch_sha256", "reth_saturn_el_balance_watch"),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:

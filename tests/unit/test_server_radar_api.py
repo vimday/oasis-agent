@@ -43,6 +43,25 @@ from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
     verify_dual_deep_2tx_shadow_monitor_report,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import analyze_dual_deep_whale_splits
+from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
+    CAPTURE_MODE_LIVE_EL_PROBE as SATURN_EL_WATCH_CAPTURE_LIVE,
+)
+from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
+    CAPTURE_MODE_OFFLINE_SNAPSHOT as SATURN_EL_WATCH_CAPTURE_OFFLINE,
+)
+from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
+    VERDICT_DEPOSIT_POOL_SURGE_OBSERVED as SATURN_EL_WATCH_VERDICT_DP_SURGE,
+)
+from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
+    VERDICT_MEGAPOOL_BALANCE_CREDITED as SATURN_EL_WATCH_VERDICT_CREDITED,
+)
+from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
+    VERDICT_QUIET_LOCKED as SATURN_EL_WATCH_VERDICT_QUIET,
+)
+from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
+    build_saturn_el_balance_watch_report,
+    verify_saturn_el_balance_watch_report,
+)
 from oasis_agent.fastpath.reth_saturn_unlock_calendar import build_saturn_unlock_calendar
 from oasis_agent.fastpath.reth_saturn_unlock_watcher import (
     VERDICT_HORIZON_CROSSED as SATURN_WATCHER_VERDICT_HORIZON_CROSSED,
@@ -118,6 +137,21 @@ from .test_reth_dual_deep_shadow_monitor import (
 )
 from .test_reth_dual_deep_shadow_monitor import (
     _make_shadow_bundle as _make_w55_monitor_shadow_bundle,
+)
+from .test_reth_saturn_el_balance_watch import (
+    BASE_RATE_WAD as _W56_EL_BASE_RATE_WAD,
+)
+from .test_reth_saturn_el_balance_watch import (
+    ETH as _W56_EL_ETH,
+)
+from .test_reth_saturn_el_balance_watch import (
+    MP_JAN12 as _W56_EL_MP_JAN12,
+)
+from .test_reth_saturn_el_balance_watch import (
+    _build_baseline_and_cl_artifacts as _build_w56_el_baseline_and_cl,
+)
+from .test_reth_saturn_el_balance_watch import (
+    _make_el_snapshot as _make_w56_el_snapshot,
 )
 from .test_reth_saturn_unlock_calendar import (
     MAINNET_HEAD_SLOT as _CAL_HEAD_SLOT,
@@ -11934,3 +11968,409 @@ def test_wave55_raw_and_manifest_digest_tamper_fail_closed_all_six_routes(
                 resp = client.get(route)
                 assert resp.status_code == 503
                 assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _sample_wave56_saturn_el_balance_watch_cli_artifacts() -> dict[str, dict[str, Any]]:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        exit_report, _, watcher_t1 = _build_w56_el_baseline_and_cl(tmp_dir, tag="w56_api_el")
+        snap_t1 = _make_w56_el_snapshot(
+            exit_report,
+            block_offset=50,
+            ts_offset=600,
+            deposit_pool_balance_wei=1 * _W56_EL_ETH,
+            reth_exchange_rate_wad=_W56_EL_BASE_RATE_WAD + 5 * 10**11,
+            include_parent_hash=True,
+        )
+        prior_watch = build_saturn_el_balance_watch_report(
+            baseline_exit_unlocks=exit_report,
+            current_el_snapshot=snap_t1,
+            optional_unlock_watcher=watcher_t1,
+            baseline_deposit_pool_balance_wei=5 * 10**17,
+            baseline_reth_exchange_rate_wad=_W56_EL_BASE_RATE_WAD,
+        )
+        live_evidence = [
+            {
+                "id": 1,
+                "stage": "header",
+                "method": "eth_getBlockByNumber",
+                "status_code": 200,
+                "request_sha256": sha256_hex(b"w56-api-el-req-1"),
+                "response_sha256": sha256_hex(b"w56-api-el-resp-1"),
+            },
+            {
+                "id": 2,
+                "stage": "multicall3_el_state",
+                "method": "eth_call",
+                "status_code": 200,
+                "request_sha256": sha256_hex(b"w56-api-el-req-2"),
+                "response_sha256": sha256_hex(b"w56-api-el-resp-2"),
+            },
+        ]
+        snap_surge = _make_w56_el_snapshot(
+            exit_report,
+            block_offset=120,
+            ts_offset=1_440,
+            deposit_pool_balance_wei=6 * _W56_EL_ETH,
+            reth_exchange_rate_wad=_W56_EL_BASE_RATE_WAD + 2 * 10**12,
+            include_parent_hash=True,
+        )
+        dp_surge_live = build_saturn_el_balance_watch_report(
+            baseline_exit_unlocks=exit_report,
+            current_el_snapshot=snap_surge,
+            optional_unlock_watcher=watcher_t1,
+            optional_prior_el_watch=prior_watch,
+            capture_mode=SATURN_EL_WATCH_CAPTURE_LIVE,
+            el_requests_used=2,
+            rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+            rpc_evidence=live_evidence,
+        )
+        snap_credited = _make_w56_el_snapshot(
+            exit_report,
+            block_offset=120,
+            ts_offset=1_440,
+            deposit_pool_balance_wei=6 * _W56_EL_ETH,
+            reth_exchange_rate_wad=_W56_EL_BASE_RATE_WAD + 2 * 10**12,
+            balance_deltas_wei={_W56_EL_MP_JAN12: 2 * 10**17},
+            include_parent_hash=True,
+        )
+        credited_pre_window = build_saturn_el_balance_watch_report(
+            baseline_exit_unlocks=exit_report,
+            current_el_snapshot=snap_credited,
+            optional_unlock_watcher=watcher_t1,
+            optional_prior_el_watch=prior_watch,
+            capture_mode=SATURN_EL_WATCH_CAPTURE_LIVE,
+            el_requests_used=2,
+            rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+            rpc_evidence=live_evidence,
+        )
+        snap_quiet = _make_w56_el_snapshot(
+            exit_report,
+            block_offset=60,
+            ts_offset=720,
+            deposit_pool_balance_wei=5 * 10**17,
+            reth_exchange_rate_wad=_W56_EL_BASE_RATE_WAD + 5 * 10**11,
+            include_parent_hash=False,
+        )
+        quiet_locked_offline = build_saturn_el_balance_watch_report(
+            baseline_exit_unlocks=exit_report,
+            current_el_snapshot=snap_quiet,
+            capture_mode=SATURN_EL_WATCH_CAPTURE_OFFLINE,
+            el_requests_used=0,
+        )
+    return {
+        "dp_surge_live": dp_surge_live,
+        "credited_pre_window": credited_pre_window,
+        "quiet_locked_offline": quiet_locked_offline,
+    }
+
+
+def _valid_reth_saturn_el_balance_watch(*, variant: str = "dp_surge_live") -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "saturn_el_balance_watch.json"
+        path.write_bytes(
+            canonical_json(_sample_wave56_saturn_el_balance_watch_cli_artifacts()[variant])
+        )
+        return radar_cli._ingest_reth_saturn_el_balance_watch(path)
+
+
+_W56_BASE_EL_WATCH = _valid_reth_saturn_el_balance_watch(variant="credited_pre_window")
+
+
+def _reseal_w56_el_watch_section(
+    base: dict[str, Any],
+    mutate_fn: Callable[[dict[str, Any]], Any],
+    *,
+    reseal_report: bool = True,
+) -> dict[str, Any]:
+    sec = copy.deepcopy(base)
+    mutate_fn(sec)
+    if reseal_report:
+        underlying_body = {k: v for k, v in sec.items() if k not in ("available", "report_sha256")}
+        sec["report_sha256"] = sha256_hex(canonical_json(underlying_body))
+    return sec
+
+
+WAVE56_SATURN_EL_BALANCE_WATCH_CORRUPT_CASES: dict[str, dict[str, Any]] = {
+    "stale_report_sha_verdict": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH,
+        lambda s: s.update({"el_watch_verdict": SATURN_EL_WATCH_VERDICT_QUIET}),
+        reseal_report=False,
+    ),
+    "bad_report_sha256_digest": _mutate_wave52_section(
+        _W56_BASE_EL_WATCH, lambda s: s.update({"report_sha256": "0" * 64})
+    ),
+    "resealed_bad_schema": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH, lambda s: s.update({"schema": "oasis.reth-saturn-el-balance-watch.v99"})
+    ),
+    "resealed_unlock_execution_eligible": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH, lambda s: s.update({"execution_eligible": True})
+    ),
+    "resealed_unlock_release_permitted": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH, lambda s: s.update({"release_permitted": True})
+    ),
+    "resealed_unlock_promotion_evaluated": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH, lambda s: s.update({"promotion_evaluated": True})
+    ),
+    "resealed_unlock_direct_gate": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH, lambda s: s.update({"counts_toward_direct_5bps_gate": True})
+    ),
+    "resealed_shadow_false": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH, lambda s: s.update({"shadow_only": False})
+    ),
+    "resealed_observation_only_false": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH, lambda s: s.update({"observation_only": False})
+    ),
+    "resealed_nonzero_rpc_cost": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH, lambda s: s.update({"rpc_cost_usd_micros": 1})
+    ),
+    "resealed_el_watch_verdict": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH,
+        lambda s: (
+            s.update({"el_watch_verdict": SATURN_EL_WATCH_VERDICT_QUIET}),
+            s["summary"].update({"el_watch_verdict": SATURN_EL_WATCH_VERDICT_QUIET}),
+        ),
+    ),
+    "resealed_deposit_pool_balance_wei": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH,
+        lambda s: s["summary"].update({"deposit_pool_balance_wei": str(7 * _W56_EL_ETH)}),
+    ),
+    "resealed_deposit_pool_surge_detected": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH,
+        lambda s: s["summary"].update({"deposit_pool_surge_detected": False}),
+    ),
+    "resealed_total_megapool_balance_delta_wei": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH,
+        lambda s: s["summary"].update({"total_megapool_balance_delta_wei": "0"}),
+    ),
+    "resealed_early_pre_window_activity_count": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH,
+        lambda s: s["summary"].update({"early_pre_window_activity_count": 0}),
+    ),
+    "resealed_current_block_number": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH,
+        lambda s: s["current_el"].update({"block_number": s["current_el"]["block_number"] + 1}),
+    ),
+    "resealed_el_requests_used": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH,
+        lambda s: s["provenance"].update({"el_requests_used": 3}),
+    ),
+    "resealed_summary_bool_for_int_credited": _reseal_w56_el_watch_section(
+        _W56_BASE_EL_WATCH,
+        lambda s: s["summary"].update({"credited_megapool_count": True}),
+    ),
+    "float_block_delta": _mutate_wave52_section(
+        _W56_BASE_EL_WATCH,
+        lambda s: s["el_delta"].update({"block_delta": float(s["el_delta"]["block_delta"])}),
+    ),
+    "extra_top_level_key": _mutate_wave52_section(
+        _W56_BASE_EL_WATCH, lambda s: s.update({"unexpected": 1})
+    ),
+    "conflicting_unavailable_with_payload": _mutate_wave52_section(
+        _W56_BASE_EL_WATCH, lambda s: s.update({"available": False})
+    ),
+}
+
+
+def test_wave56_28th_saturn_el_balance_watch_e2e_api_routes(tmp_path: Path) -> None:
+    """E2E: 28th artifact serves identically across summary/engines/reth-burn (6/6 HTTP 200)."""
+    el_samples = _sample_wave56_saturn_el_balance_watch_cli_artifacts()
+    watch_samples = _sample_wave55_saturn_unlock_watcher_cli_artifacts()
+
+    watch_path = tmp_path / "saturn_watcher_27.json"
+    watch_path.write_bytes(canonical_json(watch_samples["horizon_crossed"]))
+    el_path = tmp_path / "saturn_el_watch_28.json"
+    el_path.write_bytes(canonical_json(el_samples["dp_surge_live"]))
+
+    # 1. Full Wave 56 bundle with 27th + 28th serves 6/6 HTTP 200 with exact parity.
+    run_dir = tmp_path / "radar-w56-e2e-full"
+    manifest = radar_cli.run_radar(
+        mode="synthetic",
+        out_dir=run_dir,
+        now_ms=NOW_MS,
+        bench_iters=5,
+        reth_saturn_unlock_watcher_json=watch_path,
+        reth_saturn_el_balance_watch_json=el_path,
+    )
+    assert (
+        manifest["reth_saturn_el_balance_watch_sha256"]
+        == el_samples["dp_surge_live"]["report_sha256"]
+    )
+
+    with _radar_client(tmp_path, run_dir) as client:
+        responses = {route: client.get(route) for route in RADAR_ROUTES}
+        for route, resp in responses.items():
+            assert resp.status_code == 200, route
+        summary_j = responses["/api/v1/radar/summary"].json()
+        engines_j = responses["/api/v1/radar/engines"].json()["engines"]
+        reth_j = responses["/api/v1/radar/reth-burn"].json()
+
+        el_key = "reth_saturn_el_balance_watch"
+        assert summary_j[el_key] == engines_j[el_key] == reth_j[el_key]
+        el_sec = reth_j[el_key]
+        assert el_sec["available"] is True
+        assert el_sec["shadow_only"] is True
+        assert el_sec["observation_only"] is True
+        assert el_sec["rpc_cost_usd_micros"] == 0
+        assert el_sec["execution_eligible"] is False
+        assert el_sec["release_permitted"] is False
+        assert el_sec["promotion_evaluated"] is False
+        assert el_sec["counts_toward_direct_5bps_gate"] is False
+        el_underlying = {k: v for k, v in el_sec.items() if k != "available"}
+        assert verify_saturn_el_balance_watch_report(el_underlying) is True
+        assert el_sec["el_watch_verdict"] == SATURN_EL_WATCH_VERDICT_DP_SURGE
+        assert el_sec["summary"]["deposit_pool_surge_detected"] is True
+        assert el_sec["provenance"]["el_requests_used"] == 2
+        assert el_sec["summary"]["earliest_cl_megapool"] == _W56_EL_MP_JAN12
+
+    # 2. Alternate variants (credited_pre_window / quiet_locked_offline) serve 6/6 HTTP 200.
+    for variant_name, expected_verdict in (
+        ("credited_pre_window", SATURN_EL_WATCH_VERDICT_CREDITED),
+        ("quiet_locked_offline", SATURN_EL_WATCH_VERDICT_QUIET),
+    ):
+        el_alt = tmp_path / f"saturn_el_watch_{variant_name}.json"
+        el_alt.write_bytes(canonical_json(el_samples[variant_name]))
+        run_alt = tmp_path / f"radar-w56-e2e-{variant_name}"
+        radar_cli.run_radar(
+            mode="synthetic",
+            out_dir=run_alt,
+            now_ms=NOW_MS,
+            bench_iters=5,
+            reth_saturn_el_balance_watch_json=el_alt,
+        )
+        with _radar_client(tmp_path, run_alt) as client:
+            for route in RADAR_ROUTES:
+                assert client.get(route).status_code == 200, (variant_name, route)
+            reth_alt = client.get("/api/v1/radar/reth-burn").json()
+            assert reth_alt["reth_saturn_el_balance_watch"]["el_watch_verdict"] == expected_verdict
+
+    # 3. Explicit available=False empty section & legacy Wave 55 omission remain 6/6 HTTP 200.
+    report_empty = _v2_report()
+    report_empty["reth_saturn_el_balance_watch"] = {
+        "available": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    run_empty, _ = _write_radar_bundle(tmp_path / "radar-w56-empty", report_empty)
+    with _radar_client(tmp_path, run_empty) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200, route
+        reth_empty = client.get("/api/v1/radar/reth-burn").json()
+        assert reth_empty["reth_saturn_el_balance_watch"]["available"] is False
+
+    run_w55_legacy = tmp_path / "radar-w56-legacy-w55"
+    radar_cli.run_radar(
+        mode="synthetic",
+        out_dir=run_w55_legacy,
+        now_ms=NOW_MS,
+        bench_iters=5,
+        reth_saturn_unlock_watcher_json=watch_path,
+    )
+    with _radar_client(tmp_path, run_w55_legacy) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200, route
+        reth_leg = client.get("/api/v1/radar/reth-burn").json()
+        assert "reth_saturn_unlock_watcher" in reth_leg
+        assert "reth_saturn_el_balance_watch" not in reth_leg
+
+
+@pytest.mark.parametrize("case", sorted(WAVE56_SATURN_EL_BALANCE_WATCH_CORRUPT_CASES))
+def test_wave56_saturn_el_balance_watch_corrupt_sections_fail_closed_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """Manifest-resealed semantic tampers on 28th MUST return HTTP 503 across all 6 routes."""
+    corrupt_sec = WAVE56_SATURN_EL_BALANCE_WATCH_CORRUPT_CASES[case]
+    report = _v2_report()
+    report["reth_saturn_el_balance_watch"] = corrupt_sec
+    manifest_overrides: dict[str, Any] = {}
+    if isinstance(corrupt_sec.get("report_sha256"), str):
+        manifest_overrides["reth_saturn_el_balance_watch_sha256"] = corrupt_sec["report_sha256"]
+    run_dir, _ = _write_radar_bundle(
+        tmp_path / f"radar-bad-w56-el-{case}",
+        report,
+        manifest_overrides=manifest_overrides,
+    )
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503, (case, route)
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def test_wave56_raw_and_manifest_digest_tamper_fail_closed_all_six_routes(
+    tmp_path: Path,
+) -> None:
+    """Raw un-resealed tampers & manifest digest mismatches on 28th fail closed 6/6."""
+    report = _v2_report()
+    report["reth_saturn_el_balance_watch"] = copy.deepcopy(_W56_BASE_EL_WATCH)
+    base_manifest = {
+        "reth_saturn_el_balance_watch_sha256": _W56_BASE_EL_WATCH["report_sha256"],
+    }
+
+    # 1. Raw un-resealed tamper on el_watch_verdict.
+    run_raw_verdict, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w56-raw-verdict",
+        report,
+        manifest_overrides=base_manifest,
+    )
+    raw_bytes = (run_raw_verdict / "radar_report.json").read_bytes()
+    tampered_verdict = raw_bytes.replace(
+        b'"el_watch_verdict":"megapool_balance_credited"',
+        b'"el_watch_verdict":"quiet_locked"',
+        1,
+    )
+    assert tampered_verdict != raw_bytes
+    (run_raw_verdict / "radar_report.json").write_bytes(tampered_verdict)
+    with _radar_client(tmp_path, run_raw_verdict) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+    # 2. Raw un-resealed tamper on deposit_pool_balance_wei.
+    run_raw_dp, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w56-raw-dp",
+        report,
+        manifest_overrides=base_manifest,
+    )
+    raw_dp_bytes = (run_raw_dp / "radar_report.json").read_bytes()
+    dp_str = f'"deposit_pool_balance_wei":"{6 * _W56_EL_ETH}"'.encode()
+    tampered_dp = raw_dp_bytes.replace(
+        dp_str,
+        f'"deposit_pool_balance_wei":"{7 * _W56_EL_ETH}"'.encode(),
+        1,
+    )
+    assert tampered_dp != raw_dp_bytes
+    (run_raw_dp / "radar_report.json").write_bytes(tampered_dp)
+    with _radar_client(tmp_path, run_raw_dp) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+    # 3. Manifest digest mismatch for 28th.
+    run_mm, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w56-mm",
+        report,
+        manifest_overrides={"reth_saturn_el_balance_watch_sha256": "0" * 64},
+    )
+    with _radar_client(tmp_path, run_mm) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+    # 4. Orphan manifest digest when section is absent from radar_report.json.
+    run_orphan, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w56-orphan",
+        _v2_report(),
+        manifest_overrides=base_manifest,
+    )
+    with _radar_client(tmp_path, run_orphan) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
