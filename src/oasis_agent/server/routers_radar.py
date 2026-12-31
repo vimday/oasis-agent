@@ -12,6 +12,81 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query
 
+from ..fastpath.reth_saturn_unlock_calendar import (
+    ALERT_INFO as _SATURN_CAL_ALERT_INFO,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    ALERT_LEVEL_SET as _SATURN_CAL_ALERT_SET,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    ALERT_LEVELS_LOW_TO_HIGH as _SATURN_CAL_ALERT_LEVELS,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    BREAKEVEN_SPREAD_BPS as _SATURN_CAL_BREAKEVEN_SPREAD_BPS,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    CALENDAR_SCHEMA as _SATURN_UNLOCK_CALENDAR_SCHEMA,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    FAR_FUTURE_EPOCH as _SATURN_CAL_FAR_FUTURE_EPOCH,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    JS_MAX_SAFE_INT as _SATURN_CAL_JS_MAX_SAFE_INT,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    LIFECYCLE_STATE_SET as _SATURN_CAL_LIFECYCLE_SET,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    LIFECYCLE_STATES_ORDERED as _SATURN_CAL_LIFECYCLE_STATES,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    LOCKED_LIFECYCLE_STATES as _SATURN_CAL_LOCKED_STATES,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    MAX_ALLOWED_PROJECTED_ADDITIONAL_ETH_WEI as _SATURN_CAL_MAX_PROJ_ADD_WEI,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    MAX_ALLOWED_PROJECTION_HORIZON_SECONDS as _SATURN_CAL_MAX_PROJ_HORIZON_S,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    MAX_MEGAPOOL_1D_GAS as _SATURN_CAL_MAX_MP_1D_GAS,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    MILLIGWEI_WEI as _SATURN_CAL_MILLIGWEI_WEI,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    MIN_MEGAPOOL_1D_GAS as _SATURN_CAL_MIN_MP_1D_GAS,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    POLL_INTERVAL_DRAINED_S as _SATURN_CAL_POLL_DRAINED_S,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    STATE_BEACON_WITHDRAWABLE_AWAITING_FINAL_PROOF as _SATURN_CAL_STATE_AWAITING_PROOF,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    STATE_DISTRIBUTED_OR_DRAINED as _SATURN_CAL_STATE_DRAINED,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    STATE_EXECUTION_UNLOCKED_CALLABLE as _SATURN_CAL_STATE_UNLOCKED_CALLABLE,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    UINT64_MAX as _SATURN_CAL_UINT64_MAX,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    UNLOCKED_LIFECYCLE_STATES as _SATURN_CAL_UNLOCKED_STATES,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    ZERO_PUBKEY48 as _SATURN_CAL_ZERO_PUBKEY48,
+)
+from ..fastpath.reth_saturn_unlock_calendar import (
+    classify_megapool_lifecycle_state,
+    compute_bounded_accrual_projection,
+    compute_breakeven_base_fee_wei,
+    determine_alert_level,
+    determine_recommended_poll_interval_s,
+    format_utc_timestamp,
+    megapool_calendar_sort_key,
+)
 from ..models.common import sha256_hex
 from .console_contract import validate_projection
 from .deps import AppState, State
@@ -1227,6 +1302,287 @@ _DUAL_DEEP_2TX_MEASURED_GAS_KEYS = frozenset(
         "dual_split_executed",
     }
 )
+_WSTETH_POOLS_SNAPSHOT_SCHEMA = "oasis.reth-wsteth-pools-snapshot.v1"
+_WSTETH_POOLS_SNAPSHOT_HEX_QTY_RE = re.compile(r"^0x[0-9a-fA-F]{1,64}$")
+_WSTETH_POOLS_SNAPSHOT_EKUBO_MIN_TICK = -88_722_883
+_WSTETH_POOLS_SNAPSHOT_EKUBO_MAX_TICK = 88_722_883
+_WSTETH_POOLS_SNAPSHOT_UNIV4_MIN_TICK = -887_272
+_WSTETH_POOLS_SNAPSHOT_UNIV4_MAX_TICK = 887_272
+_WSTETH_POOLS_SNAPSHOT_REQUIRED_REQS = 4
+_WSTETH_POOLS_SNAPSHOT_PASS1_SUBCALLS = 9
+_WSTETH_POOLS_SNAPSHOT_MAX_REQS = 1_000
+_WSTETH_POOLS_SNAPSHOT_MAX_WORDS = 32
+_WSTETH_POOLS_SNAPSHOT_MAX_TICKS = 64
+_WSTETH_POOLS_SNAPSHOT_MAX_EKUBO_STEPS = 64
+_WSTETH_POOLS_SNAPSHOT_UNIV4_SPECS: dict[str, tuple[str, int]] = {
+    "0xf24af07c4397096fc200645ae2f8b2676428fdea5e52bdef7772827b095b4f4d": (
+        "univ4_wsteth_reth_f24af07c",
+        1,
+    ),
+    "0x5a28ed79bed5ce2fd1eb1ba211e7bcba143f0e51df390366a69a60ace80b43cc": (
+        "univ4_wsteth_reth_5a28ed79",
+        25,
+    ),
+}
+_WSTETH_POOLS_SNAPSHOT_SAMPLE_SIZES = (
+    "1000000000000000000",
+    "10000000000000000000",
+    "20000000000000000000",
+    "50000000000000000000",
+    "80000000000000000000",
+)
+_WSTETH_POOLS_SNAPSHOT_PROVENANCE_KEYS = frozenset(
+    {
+        "chain_id",
+        "rpc_url_redacted",
+        "block_tag_requested",
+        "block_number",
+        "block_hash",
+        "parent_hash",
+        "block_timestamp",
+        "base_fee_per_gas_wei",
+        "exchange_rate_wad",
+        "words_per_pool",
+        "requested_max_ticks_per_pool",
+        "ekubo_steps",
+        "subcall_counts",
+        "requests_used",
+        "max_requests",
+        "rpc_cost_usd_micros",
+        "evidence_count",
+        "evidence_digest_sha256",
+    }
+)
+_WSTETH_POOLS_SNAPSHOT_SUBCALL_KEYS = frozenset({"pass1_state", "pass2_bitmap", "pass3_ticks"})
+_WSTETH_POOLS_SNAPSHOT_SUMMARY_KEYS = frozenset(
+    {
+        "ekubo_pool_usable",
+        "ekubo_active_tick",
+        "ekubo_active_liquidity",
+        "ekubo_ticks_probed",
+        "ekubo_initialized_ticks_found",
+        "univ4_usable_pool_count",
+        "univ4_bitmap_summary",
+        "total_univ4_initialized_ticks_discovered",
+        "total_univ4_ticks_fetched",
+        "sample_quote_sizes_reth_wei",
+        "sample_quote_ladder",
+        "sample_ladder_quoted_count",
+        "max_sample_quoted_reth_wei",
+    }
+)
+_WSTETH_POOLS_SNAPSHOT_BITMAP_KEYS = frozenset(
+    {
+        "venue",
+        "usable",
+        "tick_spacing",
+        "active_tick",
+        "active_liquidity",
+        "words_scanned",
+        "total_initialized_ticks_in_window",
+        "ticks_fetched",
+        "window_start_tick",
+        "window_end_tick",
+    }
+)
+_WSTETH_POOLS_SNAPSHOT_LADDER_KEYS = frozenset(
+    {
+        "reth_out_wei",
+        "status",
+        "selected_v4_pool_id",
+        "selected_v4_venue",
+        "eth_in_wei",
+        "wsteth_intermediate_wei",
+        "effective_eth_per_reth_wad",
+        "eth_redeemed_wei",
+        "gross_spread_wei",
+        "gross_spread_bps",
+        "leg1_ticks_crossed",
+        "leg2_ticks_crossed",
+        "total_ticks_crossed",
+    }
+)
+_SATURN_CAL_LOWER_PUBKEY48_RE = re.compile(r"^0x[0-9a-f]{96}$")
+_SATURN_CAL_ALERT_RANK: dict[str, int] = {
+    level: idx for idx, level in enumerate(_SATURN_CAL_ALERT_LEVELS)
+}
+_SATURN_CAL_PROVENANCE_KEYS = frozenset(
+    {
+        "chain_id",
+        "rpc_cost_usd_micros",
+        "exit_unlocks_schema",
+        "exit_unlocks_sha256",
+        "exit_unlocks_block_number",
+        "exit_unlocks_block_hash",
+        "exit_unlocks_block_timestamp",
+        "exit_unlocks_base_fee_per_gas_wei",
+        "beacon_countdown_schema",
+        "beacon_countdown_sha256",
+        "beacon_state_id",
+        "beacon_genesis_time",
+        "beacon_genesis_validators_root",
+        "beacon_source_exit_unlocks_sha256",
+        "beacon_source_exit_unlocks_block_number",
+        "beacon_head_slot",
+        "beacon_head_epoch",
+        "beacon_head_root",
+        "beacon_head_timestamp_s",
+        "beacon_head_utc",
+        "allow_independent_snapshots",
+        "snapshots_strictly_linked",
+        "previous_calendar_schema",
+        "previous_calendar_sha256",
+        "previous_head_slot",
+        "previous_head_epoch",
+        "previous_head_timestamp_s",
+        "previous_exit_unlocks_block_number",
+    }
+)
+_SATURN_CAL_PARAMETERS_KEYS = frozenset(
+    {
+        "megapool_1d_gas",
+        "breakeven_spread_bps",
+        "accrual_projection_enabled",
+        "max_projection_horizon_seconds",
+        "max_projected_additional_eth_wei",
+    }
+)
+_SATURN_CAL_SCHEDULE_KEYS = frozenset(
+    {
+        "global_alert_level",
+        "recommended_next_poll_seconds",
+        "recommended_next_poll_timestamp_s",
+        "recommended_next_poll_utc",
+        "next_unlock_window",
+    }
+)
+_SATURN_CAL_NEXT_WINDOW_KEYS = frozenset(
+    {
+        "address",
+        "lifecycle_state",
+        "alert_level",
+        "earliest_unlock_timestamp_s",
+        "earliest_unlock_utc",
+        "seconds_until_unlock",
+        "max_withdrawable_epoch",
+        "exiting_validator_count",
+        "slashed_validator_count",
+        "pending_protocol_share_eth_wei",
+        "current_locked_protocol_share_eth_wei",
+        "projected_protocol_share_at_unlock_wei",
+        "current_breakeven_base_fee_gwei_x1000",
+        "recommended_poll_interval_s",
+    }
+)
+_SATURN_CAL_SUMMARY_KEYS = frozenset(
+    {
+        "megapools_tracked",
+        "active_megapools_count",
+        "state_counts",
+        "alert_level_counts",
+        "total_exiting_validators",
+        "total_resolved_validators",
+        "total_slashed_validators",
+        "total_validators_ready_for_final_balance",
+        "total_far_future_validators",
+        "total_pending_protocol_share_eth_wei",
+        "total_locked_protocol_share_eth_wei",
+        "total_callable_protocol_share_eth_wei",
+        "total_projected_additional_protocol_share_wei",
+        "total_projected_protocol_share_at_unlock_wei",
+        "global_alert_level",
+        "recommended_next_poll_seconds",
+        "recommended_next_poll_utc",
+    }
+)
+_SATURN_CAL_MEGAPOOL_KEYS = frozenset(
+    {
+        "address",
+        "node_address",
+        "execution_watch_status",
+        "beacon_unlock_readiness",
+        "lifecycle_state",
+        "alert_level",
+        "recommended_poll_interval_s",
+        "pending_protocol_share_eth_wei",
+        "current_locked_protocol_share_eth_wei",
+        "current_callable_protocol_share_eth_wei",
+        "distributable_balance_wei",
+        "eth_balance_wei",
+        "protocol_share_per_1000_blocks_wei",
+        "projected_additional_protocol_share_wei",
+        "projected_protocol_share_at_unlock_wei",
+        "accrual_projection",
+        "megapool_1d_gas",
+        "current_breakeven_base_fee_wei",
+        "current_breakeven_base_fee_gwei_x1000",
+        "exiting_validator_count",
+        "locked_validator_count",
+        "validator_count",
+        "exiting_pubkeys_captured",
+        "exiting_validators_resolved",
+        "all_exiting_pubkeys_resolved",
+        "slashed_validator_count",
+        "validators_ready_for_final_balance",
+        "far_future_validator_count",
+        "max_withdrawable_epoch",
+        "earliest_unlock_slot",
+        "epochs_until_unlock",
+        "seconds_until_unlock",
+        "earliest_unlock_timestamp_s",
+        "earliest_unlock_utc",
+    }
+)
+_SATURN_CAL_ACCRUAL_KEYS = frozenset(
+    {
+        "projection_only",
+        "enabled",
+        "remaining_blocks_estimate",
+        "effective_blocks_used",
+        "clamped",
+        "projected_additional_protocol_share_wei",
+        "projected_protocol_share_at_unlock_wei",
+    }
+)
+_SATURN_CAL_TRANSITIONS_KEYS = frozenset(
+    {
+        "previous_calendar_sha256",
+        "previous_head_slot",
+        "current_head_slot",
+        "elapsed_slots",
+        "elapsed_seconds",
+        "elapsed_execution_blocks",
+        "state_changes",
+        "newly_ready_for_final_balance_validators",
+        "newly_unlocked_megapools",
+        "newly_slashed_validators",
+        "added_megapools",
+        "removed_megapools",
+        "total_protocol_share_delta_wei",
+        "total_locked_protocol_share_delta_wei",
+        "countdown_drift_detected",
+        "countdown_drifts",
+    }
+)
+_SATURN_CAL_STATE_CHANGE_KEYS = frozenset({"megapool", "from_state", "to_state"})
+_SATURN_CAL_VAL_EVENT_KEYS = frozenset(
+    {
+        "megapool",
+        "validator_id",
+        "pubkey_hex",
+        "beacon_index",
+        "status",
+        "withdrawable_epoch",
+    }
+)
+_SATURN_CAL_DRIFT_KEYS = frozenset(
+    {
+        "megapool",
+        "previous_max_withdrawable_epoch",
+        "current_max_withdrawable_epoch",
+        "epoch_delta",
+    }
+)
 _BPS_DENOM = 10_000
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -1250,6 +1606,8 @@ _WAVE_RESEARCH_SECTION_KEYS = (
     "reth_beacon_countdown",
     "reth_dual_deep_whale",
     "reth_dual_deep_2tx_drill",
+    "reth_wsteth_pools_snapshot",
+    "reth_saturn_unlock_calendar",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -1378,6 +1736,14 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if "reth_dual_deep_2tx_drill" in engines:
         engines["reth_dual_deep_2tx_drill"] = _build_reth_dual_deep_2tx_drill(
             engines["reth_dual_deep_2tx_drill"]
+        )
+    if "reth_wsteth_pools_snapshot" in engines:
+        engines["reth_wsteth_pools_snapshot"] = _build_reth_wsteth_pools_snapshot(
+            engines["reth_wsteth_pools_snapshot"]
+        )
+    if "reth_saturn_unlock_calendar" in engines:
+        engines["reth_saturn_unlock_calendar"] = _build_reth_saturn_unlock_calendar(
+            engines["reth_saturn_unlock_calendar"]
         )
     return engines
 
@@ -2165,6 +2531,46 @@ def _empty_reth_dual_deep_2tx_drill() -> dict[str, Any]:
         "raw_signed_tx_redacted": None,
         "provenance": None,
         "summary": None,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_wsteth_pools_snapshot() -> dict[str, Any]:
+    return {
+        "available": False,
+        "schema": None,
+        "report_sha256": None,
+        "chain_id": None,
+        "shadow_only": None,
+        "block_number": None,
+        "block_hash": None,
+        "max_ticks_per_pool": None,
+        "provenance": None,
+        "summary": None,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_saturn_unlock_calendar() -> dict[str, Any]:
+    return {
+        "available": False,
+        "schema": None,
+        "report_sha256": None,
+        "chain_id": None,
+        "shadow_only": None,
+        "rpc_cost_usd_micros": None,
+        "provenance": None,
+        "parameters": None,
+        "schedule": None,
+        "summary": None,
+        "megapools": None,
+        "transitions": None,
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -8823,6 +9229,1239 @@ def _build_reth_dual_deep_2tx_drill(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _build_reth_wsteth_pools_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_wsteth_pools_snapshot`` fail-closed."""
+    label = "reth_wsteth_pools_snapshot"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if any(
+            raw.get(field) is not None
+            for field in (
+                "schema",
+                "report_sha256",
+                "chain_id",
+                "shadow_only",
+                "block_number",
+                "block_hash",
+                "max_ticks_per_pool",
+                "provenance",
+                "summary",
+            )
+        ):
+            raise ValueError("conflicting reth_wsteth_pools_snapshot availability")
+        return _empty_reth_wsteth_pools_snapshot()
+
+    if raw.get("schema") != _WSTETH_POOLS_SNAPSHOT_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_WSTETH_POOLS_SNAPSHOT_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    if _req_nonneg_int(raw, "chain_id", label) != 1:
+        raise ValueError(f"{label}.chain_id must be 1")
+    if raw.get("shadow_only") is not True:
+        raise ValueError(f"{label}.shadow_only must be true")
+    block_number = _req_nonneg_int(raw, "block_number", label)
+    if block_number < 1:
+        raise ValueError(f"{label}.block_number must be >= 1")
+    block_hash = raw.get("block_hash")
+    if (
+        type(block_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(block_hash) is None
+        or block_hash == _DEPOSIT_PROBE_ZERO_HASH32
+    ):
+        raise ValueError(f"{label}.block_hash must be non-zero lowercase 32-byte hex")
+    max_ticks = _req_nonneg_int(raw, "max_ticks_per_pool", label)
+    if not (1 <= max_ticks <= _WSTETH_POOLS_SNAPSHOT_MAX_TICKS):
+        raise ValueError(f"{label}.max_ticks_per_pool out of bounds")
+
+    prov = raw.get("provenance")
+    plabel = f"{label}.provenance"
+    if not isinstance(prov, dict) or set(prov) != _WSTETH_POOLS_SNAPSHOT_PROVENANCE_KEYS:
+        raise ValueError(f"{plabel} must carry exact provenance keys")
+    if _req_nonneg_int(prov, "chain_id", plabel) != 1:
+        raise ValueError(f"{plabel}.chain_id must be 1")
+    rpc_url = prov.get("rpc_url_redacted")
+    if (
+        type(rpc_url) is not str
+        or not rpc_url.startswith("https://")
+        or any(ch.isspace() or ch in "?#@" for ch in rpc_url)
+    ):
+        raise ValueError(f"{plabel}.rpc_url_redacted invalid")
+    req_tag = prov.get("block_tag_requested")
+    if type(req_tag) is not str or (
+        req_tag != "latest" and _WSTETH_POOLS_SNAPSHOT_HEX_QTY_RE.fullmatch(req_tag) is None
+    ):
+        raise ValueError(f"{plabel}.block_tag_requested invalid")
+    parent_hash = prov.get("parent_hash")
+    if (
+        prov.get("block_number") != block_number
+        or type(prov.get("block_number")) is not int
+        or prov.get("block_hash") != block_hash
+        or type(parent_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(parent_hash) is None
+        or parent_hash == _DEPOSIT_PROBE_ZERO_HASH32
+    ):
+        raise ValueError(f"{plabel} block binding mismatch")
+    block_ts = _req_nonneg_int(prov, "block_timestamp", plabel)
+    if block_ts < 1:
+        raise ValueError(f"{plabel}.block_timestamp must be >= 1")
+    base_fee_s = _req_uint_str(prov, "base_fee_per_gas_wei", plabel)
+    rate_s = _req_pos_uint_str(prov, "exchange_rate_wad", plabel)
+    rate_i = int(rate_s, 10)
+    words_per_pool = _req_nonneg_int(prov, "words_per_pool", plabel)
+    req_max_ticks = _req_nonneg_int(prov, "requested_max_ticks_per_pool", plabel)
+    ekubo_steps = _req_nonneg_int(prov, "ekubo_steps", plabel)
+    if (
+        not (1 <= words_per_pool <= _WSTETH_POOLS_SNAPSHOT_MAX_WORDS)
+        or not (1 <= req_max_ticks <= _WSTETH_POOLS_SNAPSHOT_MAX_TICKS)
+        or not (1 <= ekubo_steps <= _WSTETH_POOLS_SNAPSHOT_MAX_EKUBO_STEPS)
+    ):
+        raise ValueError(f"{plabel} discovery bounds invalid")
+    subcalls = prov.get("subcall_counts")
+    if not isinstance(subcalls, dict) or set(subcalls) != _WSTETH_POOLS_SNAPSHOT_SUBCALL_KEYS:
+        raise ValueError(f"{plabel}.subcall_counts invalid keys")
+    pass1_sc = _req_nonneg_int(subcalls, "pass1_state", f"{plabel}.subcall_counts")
+    pass2_sc = _req_nonneg_int(subcalls, "pass2_bitmap", f"{plabel}.subcall_counts")
+    pass3_sc = _req_nonneg_int(subcalls, "pass3_ticks", f"{plabel}.subcall_counts")
+    if pass1_sc != _WSTETH_POOLS_SNAPSHOT_PASS1_SUBCALLS:
+        raise ValueError(f"{plabel}.subcall_counts.pass1_state mismatch")
+    reqs_used = _req_nonneg_int(prov, "requests_used", plabel)
+    max_reqs = _req_nonneg_int(prov, "max_requests", plabel)
+    rpc_cost = _req_nonneg_int(prov, "rpc_cost_usd_micros", plabel)
+    ev_cnt = _req_nonneg_int(prov, "evidence_count", plabel)
+    ev_sha = _req_sha256(prov, "evidence_digest_sha256", plabel)
+    if (
+        reqs_used != _WSTETH_POOLS_SNAPSHOT_REQUIRED_REQS
+        or not (reqs_used <= max_reqs <= _WSTETH_POOLS_SNAPSHOT_MAX_REQS)
+        or rpc_cost != 0
+        or ev_cnt != reqs_used
+    ):
+        raise ValueError(f"{plabel} request budget/cost/evidence invariants failed")
+
+    s = raw.get("summary")
+    slabel = f"{label}.summary"
+    if not isinstance(s, dict) or set(s) != _WSTETH_POOLS_SNAPSHOT_SUMMARY_KEYS:
+        raise ValueError(f"{slabel} must carry exact summary keys")
+    if s.get("ekubo_pool_usable") is not True:
+        raise ValueError(f"{slabel}.ekubo_pool_usable must be true")
+    ek_tick = s.get("ekubo_active_tick")
+    if type(ek_tick) is not int or not (
+        _WSTETH_POOLS_SNAPSHOT_EKUBO_MIN_TICK <= ek_tick < _WSTETH_POOLS_SNAPSHOT_EKUBO_MAX_TICK
+    ):
+        raise ValueError(f"{slabel}.ekubo_active_tick out of bounds")
+    ek_liq = _req_uint_str(s, "ekubo_active_liquidity", slabel)
+    ek_probed = _req_nonneg_int(s, "ekubo_ticks_probed", slabel)
+    ek_init = _req_nonneg_int(s, "ekubo_initialized_ticks_found", slabel)
+    if ek_probed > ekubo_steps or ek_init > ek_probed or max_ticks != max(req_max_ticks, ek_probed):
+        raise ValueError(f"{slabel} Ekubo tick count invariants failed")
+
+    bm_raw = s.get("univ4_bitmap_summary")
+    if not isinstance(bm_raw, dict) or set(bm_raw) != set(_WSTETH_POOLS_SNAPSHOT_UNIV4_SPECS):
+        raise ValueError(f"{slabel}.univ4_bitmap_summary must contain exact canonical UniV4 pools")
+    bm_out: dict[str, dict[str, Any]] = {}
+    usable_v4_cnt = 0
+    total_words_scanned = 0
+    total_disc = 0
+    total_fetched = 0
+    usable_v4_pids: set[str] = set()
+    for pid in sorted(_WSTETH_POOLS_SNAPSHOT_UNIV4_SPECS):
+        exp_venue, exp_spacing = _WSTETH_POOLS_SNAPSHOT_UNIV4_SPECS[pid]
+        blabel = f"{slabel}.univ4_bitmap_summary[{pid}]"
+        bm = bm_raw[pid]
+        if not isinstance(bm, dict) or set(bm) != _WSTETH_POOLS_SNAPSHOT_BITMAP_KEYS:
+            raise ValueError(f"{blabel} invalid keys")
+        if bm.get("venue") != exp_venue or bm.get("tick_spacing") != exp_spacing:
+            raise ValueError(f"{blabel} venue/tick_spacing mismatch")
+        usable = _req_bool(bm, "usable", blabel)
+        act_tick = bm.get("active_tick")
+        act_liq = _req_uint_str(bm, "active_liquidity", blabel)
+        w_scanned = _req_nonneg_int(bm, "words_scanned", blabel)
+        init_in_win = _req_nonneg_int(bm, "total_initialized_ticks_in_window", blabel)
+        t_fetched = _req_nonneg_int(bm, "ticks_fetched", blabel)
+        win_start = bm.get("window_start_tick")
+        win_end = bm.get("window_end_tick")
+        if t_fetched > init_in_win or t_fetched > req_max_ticks:
+            raise ValueError(f"{blabel} ticks_fetched exceeds discovered or max_ticks")
+        if usable:
+            usable_v4_cnt += 1
+            usable_v4_pids.add(pid)
+            if (
+                type(act_tick) is not int
+                or not (
+                    _WSTETH_POOLS_SNAPSHOT_UNIV4_MIN_TICK
+                    <= act_tick
+                    < _WSTETH_POOLS_SNAPSHOT_UNIV4_MAX_TICK
+                )
+                or w_scanned > words_per_pool
+                or type(win_start) is not int
+                or not (
+                    _WSTETH_POOLS_SNAPSHOT_UNIV4_MIN_TICK
+                    <= win_start
+                    <= _WSTETH_POOLS_SNAPSHOT_UNIV4_MAX_TICK
+                )
+            ):
+                raise ValueError(f"{blabel} usable pool bitmap bounds invalid")
+            if w_scanned > 0:
+                if type(win_end) is not int or not (
+                    _WSTETH_POOLS_SNAPSHOT_UNIV4_MIN_TICK <= win_end <= win_start
+                ):
+                    raise ValueError(f"{blabel}.window_end_tick invalid")
+            elif win_end is not None:
+                raise ValueError(f"{blabel}.window_end_tick must be null when words_scanned=0")
+        else:
+            if (
+                (act_tick is not None and type(act_tick) is not int)
+                or w_scanned != 0
+                or init_in_win != 0
+                or t_fetched != 0
+                or win_start is not None
+                or win_end is not None
+            ):
+                raise ValueError(f"{blabel} unusable pool carries non-empty bitmap stats")
+        total_words_scanned += w_scanned
+        total_disc += init_in_win
+        total_fetched += t_fetched
+        bm_out[pid] = {
+            "venue": exp_venue,
+            "usable": usable,
+            "tick_spacing": exp_spacing,
+            "active_tick": act_tick,
+            "active_liquidity": act_liq,
+            "words_scanned": w_scanned,
+            "total_initialized_ticks_in_window": init_in_win,
+            "ticks_fetched": t_fetched,
+            "window_start_tick": win_start,
+            "window_end_tick": win_end,
+        }
+
+    v4_usable_reported = _req_nonneg_int(s, "univ4_usable_pool_count", slabel)
+    disc_reported = _req_nonneg_int(s, "total_univ4_initialized_ticks_discovered", slabel)
+    fetched_reported = _req_nonneg_int(s, "total_univ4_ticks_fetched", slabel)
+    if (
+        usable_v4_cnt < 1
+        or v4_usable_reported != usable_v4_cnt
+        or disc_reported != total_disc
+        or fetched_reported != total_fetched
+        or pass2_sc != 2 + total_words_scanned
+        or pass3_sc != 2 + total_fetched + (1 if ek_probed else 0)
+    ):
+        raise ValueError(f"{slabel} UniV4 bitmap / subcall count totals mismatch")
+
+    sizes_raw = s.get("sample_quote_sizes_reth_wei")
+    if sizes_raw != list(_WSTETH_POOLS_SNAPSHOT_SAMPLE_SIZES):
+        raise ValueError(f"{slabel}.sample_quote_sizes_reth_wei mismatch")
+
+    ladder_raw = s.get("sample_quote_ladder")
+    if not isinstance(ladder_raw, list) or len(ladder_raw) != len(
+        _WSTETH_POOLS_SNAPSHOT_SAMPLE_SIZES
+    ):
+        raise ValueError(f"{slabel}.sample_quote_ladder length mismatch")
+    ladder_out: list[dict[str, Any]] = []
+    quoted_sizes: list[str] = []
+    for idx, (row, exp_size_s) in enumerate(
+        zip(ladder_raw, _WSTETH_POOLS_SNAPSHOT_SAMPLE_SIZES, strict=True)
+    ):
+        rlabel = f"{slabel}.sample_quote_ladder[{idx}]"
+        if not isinstance(row, dict) or set(row) != _WSTETH_POOLS_SNAPSHOT_LADDER_KEYS:
+            raise ValueError(f"{rlabel} invalid keys")
+        if row.get("reth_out_wei") != exp_size_s:
+            raise ValueError(f"{rlabel}.reth_out_wei mismatch")
+        status = _req_clean_nonempty_str(row.get("status"), f"{rlabel}.status")
+        l1_cross = _req_nonneg_int(row, "leg1_ticks_crossed", rlabel)
+        l2_cross = _req_nonneg_int(row, "leg2_ticks_crossed", rlabel)
+        tot_cross = _req_nonneg_int(row, "total_ticks_crossed", rlabel)
+        if status == "quoted":
+            sel_pid = row.get("selected_v4_pool_id")
+            sel_venue = row.get("selected_v4_venue")
+            if (
+                type(sel_pid) is not str
+                or sel_pid not in usable_v4_pids
+                or sel_venue != _WSTETH_POOLS_SNAPSHOT_UNIV4_SPECS[sel_pid][0]
+            ):
+                raise ValueError(f"{rlabel} selected_v4 pool/venue invalid")
+            eth_in_s = _req_pos_uint_str(row, "eth_in_wei", rlabel)
+            wsteth_s = _req_pos_uint_str(row, "wsteth_intermediate_wei", rlabel)
+            eff_wad_s = _req_pos_uint_str(row, "effective_eth_per_reth_wad", rlabel)
+            eth_red_s = _req_pos_uint_str(row, "eth_redeemed_wei", rlabel)
+            spread_s = _req_signed_int_str(row, "gross_spread_wei", rlabel)
+            spread_bps = row.get("gross_spread_bps")
+            if type(spread_bps) is not int:
+                raise ValueError(f"{rlabel}.gross_spread_bps must be strict int")
+            size_i = int(exp_size_s, 10)
+            eth_in_i = int(eth_in_s, 10)
+            exp_red_i = (size_i * rate_i) // _DEPOSIT_PROBE_WAD
+            exp_spread_i = exp_red_i - eth_in_i
+            exp_bps_i = (exp_spread_i * _BPS_DENOM) // eth_in_i
+            if (
+                int(eth_red_s, 10) != exp_red_i
+                or int(spread_s, 10) != exp_spread_i
+                or spread_bps != exp_bps_i
+                or tot_cross != l1_cross + l2_cross
+            ):
+                raise ValueError(f"{rlabel} quote arithmetic or ticks_crossed mismatch")
+            quoted_sizes.append(exp_size_s)
+            ladder_out.append(
+                {
+                    "reth_out_wei": exp_size_s,
+                    "status": "quoted",
+                    "selected_v4_pool_id": sel_pid,
+                    "selected_v4_venue": sel_venue,
+                    "eth_in_wei": eth_in_s,
+                    "wsteth_intermediate_wei": wsteth_s,
+                    "effective_eth_per_reth_wad": eff_wad_s,
+                    "eth_redeemed_wei": eth_red_s,
+                    "gross_spread_wei": spread_s,
+                    "gross_spread_bps": spread_bps,
+                    "leg1_ticks_crossed": l1_cross,
+                    "leg2_ticks_crossed": l2_cross,
+                    "total_ticks_crossed": tot_cross,
+                }
+            )
+        else:
+            if (
+                any(
+                    row.get(k) is not None
+                    for k in (
+                        "selected_v4_pool_id",
+                        "selected_v4_venue",
+                        "eth_in_wei",
+                        "wsteth_intermediate_wei",
+                        "effective_eth_per_reth_wad",
+                        "eth_redeemed_wei",
+                        "gross_spread_wei",
+                        "gross_spread_bps",
+                    )
+                )
+                or l1_cross != 0
+                or l2_cross != 0
+                or tot_cross != 0
+            ):
+                raise ValueError(f"{rlabel} unquoted row carries quoted fields")
+            ladder_out.append(
+                {
+                    "reth_out_wei": exp_size_s,
+                    "status": status,
+                    "selected_v4_pool_id": None,
+                    "selected_v4_venue": None,
+                    "eth_in_wei": None,
+                    "wsteth_intermediate_wei": None,
+                    "effective_eth_per_reth_wad": None,
+                    "eth_redeemed_wei": None,
+                    "gross_spread_wei": None,
+                    "gross_spread_bps": None,
+                    "leg1_ticks_crossed": 0,
+                    "leg2_ticks_crossed": 0,
+                    "total_ticks_crossed": 0,
+                }
+            )
+
+    quoted_cnt = _req_nonneg_int(s, "sample_ladder_quoted_count", slabel)
+    max_quoted = s.get("max_sample_quoted_reth_wei")
+    exp_max_quoted = quoted_sizes[-1] if quoted_sizes else None
+    if quoted_cnt != len(quoted_sizes) or max_quoted != exp_max_quoted:
+        raise ValueError(f"{slabel} sample ladder quoted summary mismatch")
+
+    return {
+        "available": True,
+        "schema": _WSTETH_POOLS_SNAPSHOT_SCHEMA,
+        "report_sha256": report_sha256,
+        "chain_id": 1,
+        "shadow_only": True,
+        "block_number": block_number,
+        "block_hash": block_hash,
+        "max_ticks_per_pool": max_ticks,
+        "provenance": {
+            "chain_id": 1,
+            "rpc_url_redacted": rpc_url,
+            "block_tag_requested": req_tag,
+            "block_number": block_number,
+            "block_hash": block_hash,
+            "parent_hash": parent_hash,
+            "block_timestamp": block_ts,
+            "base_fee_per_gas_wei": base_fee_s,
+            "exchange_rate_wad": rate_s,
+            "words_per_pool": words_per_pool,
+            "requested_max_ticks_per_pool": req_max_ticks,
+            "ekubo_steps": ekubo_steps,
+            "subcall_counts": {
+                "pass1_state": pass1_sc,
+                "pass2_bitmap": pass2_sc,
+                "pass3_ticks": pass3_sc,
+            },
+            "requests_used": reqs_used,
+            "max_requests": max_reqs,
+            "rpc_cost_usd_micros": 0,
+            "evidence_count": ev_cnt,
+            "evidence_digest_sha256": ev_sha,
+        },
+        "summary": {
+            "ekubo_pool_usable": True,
+            "ekubo_active_tick": ek_tick,
+            "ekubo_active_liquidity": ek_liq,
+            "ekubo_ticks_probed": ek_probed,
+            "ekubo_initialized_ticks_found": ek_init,
+            "univ4_usable_pool_count": usable_v4_cnt,
+            "univ4_bitmap_summary": bm_out,
+            "total_univ4_initialized_ticks_discovered": total_disc,
+            "total_univ4_ticks_fetched": total_fetched,
+            "sample_quote_sizes_reth_wei": list(_WSTETH_POOLS_SNAPSHOT_SAMPLE_SIZES),
+            "sample_quote_ladder": ladder_out,
+            "sample_ladder_quoted_count": quoted_cnt,
+            "max_sample_quoted_reth_wei": exp_max_quoted,
+        },
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _saturn_cal_safe_utc(ts_s: int, label: str) -> str:
+    if ts_s < 1 or ts_s > 253_402_300_799:
+        raise ValueError(f"{label} timestamp out of ISO-8601 UTC range")
+    return format_utc_timestamp(ts_s)
+
+
+def _saturn_cal_next_unlock_sort_key(row: dict[str, Any]) -> tuple[int, int, int, str]:
+    state = str(row["lifecycle_state"])
+    if state == _SATURN_CAL_STATE_UNLOCKED_CALLABLE:
+        tier = 0
+    elif state == _SATURN_CAL_STATE_AWAITING_PROOF:
+        tier = 1
+    elif row["seconds_until_unlock"] is not None:
+        tier = 2
+    else:
+        tier = 3
+    secs = row["seconds_until_unlock"]
+    secs_key = 0 if tier in (0, 1) else (_BEACON_COUNTDOWN_NONE_SECS if secs is None else int(secs))
+    return (
+        tier,
+        secs_key,
+        -int(str(row["pending_protocol_share_eth_wei"]), 10),
+        str(row["address"]),
+    )
+
+
+def _validate_saturn_cal_transitions(
+    raw_tr: Any,
+    *,
+    prev_sha: str | None,
+    prev_head_slot: int | None,
+    prev_head_ts: int | None,
+    prev_exit_blk: int | None,
+    head_slot: int,
+    head_ts: int,
+    exit_blk: int,
+    megapools_by_addr: dict[str, dict[str, Any]],
+    label: str,
+) -> dict[str, Any] | None:
+    if prev_sha is None:
+        if raw_tr is not None:
+            raise ValueError(f"{label} must be null when previous_calendar_sha256 is null")
+        return None
+    if (
+        prev_head_slot is None
+        or prev_head_ts is None
+        or prev_exit_blk is None
+        or not isinstance(raw_tr, dict)
+        or set(raw_tr) != _SATURN_CAL_TRANSITIONS_KEYS
+    ):
+        raise ValueError(f"{label} invalid keys or missing previous provenance")
+
+    elapsed_slots = _req_nonneg_int(raw_tr, "elapsed_slots", label)
+    elapsed_secs = _req_nonneg_int(raw_tr, "elapsed_seconds", label)
+    elapsed_blks = _req_nonneg_int(raw_tr, "elapsed_execution_blocks", label)
+    if (
+        raw_tr.get("previous_calendar_sha256") != prev_sha
+        or raw_tr.get("previous_head_slot") != prev_head_slot
+        or type(raw_tr.get("previous_head_slot")) is not int
+        or raw_tr.get("current_head_slot") != head_slot
+        or type(raw_tr.get("current_head_slot")) is not int
+        or elapsed_slots != head_slot - prev_head_slot
+        or elapsed_secs != head_ts - prev_head_ts
+        or elapsed_secs != elapsed_slots * _BEACON_COUNTDOWN_SECONDS_PER_SLOT
+        or elapsed_blks != exit_blk - prev_exit_blk
+    ):
+        raise ValueError(f"{label} slot/time/block elapsed invariants failed")
+    tot_delta_s = _req_signed_int_str(raw_tr, "total_protocol_share_delta_wei", label)
+    locked_delta_s = _req_signed_int_str(raw_tr, "total_locked_protocol_share_delta_wei", label)
+    drift_detected = _req_bool(raw_tr, "countdown_drift_detected", label)
+
+    raw_sc = raw_tr.get("state_changes")
+    raw_ready = raw_tr.get("newly_ready_for_final_balance_validators")
+    raw_unlk = raw_tr.get("newly_unlocked_megapools")
+    raw_slash = raw_tr.get("newly_slashed_validators")
+    raw_add = raw_tr.get("added_megapools")
+    raw_rem = raw_tr.get("removed_megapools")
+    raw_drifts = raw_tr.get("countdown_drifts")
+    if (
+        not isinstance(raw_sc, list)
+        or not isinstance(raw_ready, list)
+        or not isinstance(raw_unlk, list)
+        or not isinstance(raw_slash, list)
+        or not isinstance(raw_add, list)
+        or not isinstance(raw_rem, list)
+        or not isinstance(raw_drifts, list)
+    ):
+        raise ValueError(f"{label} list fields must be lists")
+
+    prev_sc_addr: str | None = None
+    expected_unlocked: list[str] = []
+    sc_out: list[dict[str, str]] = []
+    for sc in raw_sc:
+        if not isinstance(sc, dict) or set(sc) != _SATURN_CAL_STATE_CHANGE_KEYS:
+            raise ValueError(f"{label}.state_changes entry invalid")
+        mp = sc["megapool"]
+        frm = sc["from_state"]
+        to = sc["to_state"]
+        if (
+            type(mp) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(mp) is None
+            or mp not in megapools_by_addr
+            or (prev_sc_addr is not None and not (prev_sc_addr < mp))
+            or type(frm) is not str
+            or frm not in _SATURN_CAL_LIFECYCLE_SET
+            or type(to) is not str
+            or to not in _SATURN_CAL_LIFECYCLE_SET
+            or frm == to
+            or to != megapools_by_addr[mp]["lifecycle_state"]
+        ):
+            raise ValueError(f"{label}.state_changes semantic mismatch")
+        if frm in _SATURN_CAL_LOCKED_STATES and to in _SATURN_CAL_UNLOCKED_STATES:
+            expected_unlocked.append(mp)
+        prev_sc_addr = mp
+        sc_out.append({"megapool": mp, "from_state": frm, "to_state": to})
+
+    if raw_unlk != expected_unlocked:
+        raise ValueError(f"{label}.newly_unlocked_megapools mismatch")
+
+    ev_lists_out: list[list[dict[str, Any]]] = []
+    for ev_name, ev_list, mp_count_key in (
+        (
+            "newly_ready_for_final_balance_validators",
+            raw_ready,
+            "validators_ready_for_final_balance",
+        ),
+        ("newly_slashed_validators", raw_slash, "slashed_validator_count"),
+    ):
+        prev_ev_key: tuple[str, int, str] | None = None
+        counts_by_mp: Counter[str] = Counter()
+        cleaned: list[dict[str, Any]] = []
+        for ev in ev_list:
+            if not isinstance(ev, dict) or set(ev) != _SATURN_CAL_VAL_EVENT_KEYS:
+                raise ValueError(f"{label}.{ev_name} entry invalid")
+            mp = ev["megapool"]
+            vid = _req_nonneg_int(ev, "validator_id", f"{label}.{ev_name}")
+            pk = ev["pubkey_hex"]
+            b_idx = _req_nonneg_int(ev, "beacon_index", f"{label}.{ev_name}")
+            v_st = ev["status"]
+            w_s = _req_uint_str(ev, "withdrawable_epoch", f"{label}.{ev_name}")
+            w_i = int(w_s, 10)
+            if (
+                type(mp) is not str
+                or _DEPOSIT_PROBE_ADDR_RE.fullmatch(mp) is None
+                or mp not in megapools_by_addr
+                or vid >= megapools_by_addr[mp]["validator_count"]
+                or type(pk) is not str
+                or _SATURN_CAL_LOWER_PUBKEY48_RE.fullmatch(pk) is None
+                or pk == _SATURN_CAL_ZERO_PUBKEY48
+                or b_idx > _SATURN_CAL_JS_MAX_SAFE_INT
+                or type(v_st) is not str
+                or v_st not in _BEACON_COUNTDOWN_VAL_STATUSES
+                or w_i > _SATURN_CAL_UINT64_MAX
+                or (
+                    w_i != _SATURN_CAL_FAR_FUTURE_EPOCH and w_i > _BEACON_COUNTDOWN_MAX_FINITE_EPOCH
+                )
+            ):
+                raise ValueError(f"{label}.{ev_name} validator event invalid")
+            ev_key = (mp, vid, pk)
+            if prev_ev_key is not None and not (prev_ev_key < ev_key):
+                raise ValueError(f"{label}.{ev_name} not strictly sorted")
+            prev_ev_key = ev_key
+            counts_by_mp[mp] += 1
+            cleaned.append(
+                {
+                    "megapool": mp,
+                    "validator_id": vid,
+                    "pubkey_hex": pk,
+                    "beacon_index": b_idx,
+                    "status": v_st,
+                    "withdrawable_epoch": w_s,
+                }
+            )
+        for mp, cnt in counts_by_mp.items():
+            if cnt > megapools_by_addr[mp][mp_count_key]:
+                raise ValueError(f"{label}.{ev_name} exceeds megapool count")
+        ev_lists_out.append(cleaned)
+
+    sc_addrs = {item["megapool"] for item in sc_out}
+    prev_add: str | None = None
+    added_out: list[str] = []
+    for addr in raw_add:
+        if (
+            type(addr) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(addr) is None
+            or addr == _DEPOSIT_PROBE_ZERO_ADDR
+            or addr not in megapools_by_addr
+            or addr in sc_addrs
+            or (prev_add is not None and not (prev_add < addr))
+        ):
+            raise ValueError(f"{label}.added_megapools invalid")
+        prev_add = addr
+        added_out.append(addr)
+    added_set = set(added_out)
+
+    prev_rem: str | None = None
+    removed_out: list[str] = []
+    for addr in raw_rem:
+        if (
+            type(addr) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(addr) is None
+            or addr == _DEPOSIT_PROBE_ZERO_ADDR
+            or addr in megapools_by_addr
+            or (prev_rem is not None and not (prev_rem < addr))
+        ):
+            raise ValueError(f"{label}.removed_megapools invalid")
+        prev_rem = addr
+        removed_out.append(addr)
+
+    prev_dr_addr: str | None = None
+    drifts_out: list[dict[str, Any]] = []
+    for dr in raw_drifts:
+        if not isinstance(dr, dict) or set(dr) != _SATURN_CAL_DRIFT_KEYS:
+            raise ValueError(f"{label}.countdown_drifts entry invalid")
+        mp = dr["megapool"]
+        p_ep = dr["previous_max_withdrawable_epoch"]
+        c_ep = dr["current_max_withdrawable_epoch"]
+        delta = dr["epoch_delta"]
+        if (
+            type(mp) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(mp) is None
+            or mp not in megapools_by_addr
+            or mp in added_set
+            or (prev_dr_addr is not None and not (prev_dr_addr < mp))
+            or megapools_by_addr[mp]["exiting_validator_count"] == 0
+            or (
+                p_ep is not None
+                and (type(p_ep) is not int or p_ep < 0 or p_ep > _BEACON_COUNTDOWN_MAX_FINITE_EPOCH)
+            )
+            or (
+                c_ep is not None
+                and (type(c_ep) is not int or c_ep < 0 or c_ep > _BEACON_COUNTDOWN_MAX_FINITE_EPOCH)
+            )
+            or p_ep == c_ep
+            or c_ep != megapools_by_addr[mp]["max_withdrawable_epoch"]
+        ):
+            raise ValueError(f"{label}.countdown_drifts semantic mismatch")
+        exp_delta: int | None = None if p_ep is None or c_ep is None else c_ep - p_ep
+        if delta != exp_delta or type(delta) is not type(exp_delta):
+            raise ValueError(f"{label}.countdown_drifts epoch_delta mismatch")
+        prev_dr_addr = mp
+        drifts_out.append(
+            {
+                "megapool": mp,
+                "previous_max_withdrawable_epoch": p_ep,
+                "current_max_withdrawable_epoch": c_ep,
+                "epoch_delta": exp_delta,
+            }
+        )
+
+    if drift_detected is not bool(drifts_out):
+        raise ValueError(f"{label}.countdown_drift_detected conflicts with countdown_drifts")
+
+    return {
+        "previous_calendar_sha256": prev_sha,
+        "previous_head_slot": prev_head_slot,
+        "current_head_slot": head_slot,
+        "elapsed_slots": elapsed_slots,
+        "elapsed_seconds": elapsed_secs,
+        "elapsed_execution_blocks": elapsed_blks,
+        "state_changes": sc_out,
+        "newly_ready_for_final_balance_validators": ev_lists_out[0],
+        "newly_unlocked_megapools": expected_unlocked,
+        "newly_slashed_validators": ev_lists_out[1],
+        "added_megapools": added_out,
+        "removed_megapools": removed_out,
+        "total_protocol_share_delta_wei": tot_delta_s,
+        "total_locked_protocol_share_delta_wei": locked_delta_s,
+        "countdown_drift_detected": drift_detected,
+        "countdown_drifts": drifts_out,
+    }
+
+
+def _build_reth_saturn_unlock_calendar(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_saturn_unlock_calendar`` fail-closed."""
+    label = "reth_saturn_unlock_calendar"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if any(
+            raw.get(field) is not None
+            for field in (
+                "schema",
+                "report_sha256",
+                "chain_id",
+                "shadow_only",
+                "rpc_cost_usd_micros",
+                "provenance",
+                "parameters",
+                "schedule",
+                "summary",
+                "megapools",
+                "transitions",
+            )
+        ):
+            raise ValueError("conflicting reth_saturn_unlock_calendar availability")
+        return _empty_reth_saturn_unlock_calendar()
+
+    if raw.get("schema") != _SATURN_UNLOCK_CALENDAR_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_SATURN_UNLOCK_CALENDAR_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    if _req_nonneg_int(raw, "chain_id", label) != 1:
+        raise ValueError(f"{label}.chain_id must be 1")
+    if raw.get("shadow_only") is not True:
+        raise ValueError(f"{label}.shadow_only must be true")
+    if _req_nonneg_int(raw, "rpc_cost_usd_micros", label) != 0:
+        raise ValueError(f"{label}.rpc_cost_usd_micros must be 0")
+
+    prov = raw.get("provenance")
+    plabel = f"{label}.provenance"
+    if not isinstance(prov, dict) or set(prov) != _SATURN_CAL_PROVENANCE_KEYS:
+        raise ValueError(f"{plabel} must carry exact provenance keys")
+    if (
+        _req_nonneg_int(prov, "chain_id", plabel) != 1
+        or _req_nonneg_int(prov, "rpc_cost_usd_micros", plabel) != 0
+        or prov.get("exit_unlocks_schema") != _SATURN_EXIT_UNLOCKS_SCHEMA
+        or prov.get("beacon_countdown_schema") != _BEACON_COUNTDOWN_SCHEMA
+    ):
+        raise ValueError(f"{plabel} chain/cost/upstream schemas invalid")
+    exit_sha = _req_sha256(prov, "exit_unlocks_sha256", plabel)
+    exit_blk = _req_nonneg_int(prov, "exit_unlocks_block_number", plabel)
+    exit_hash = prov.get("exit_unlocks_block_hash")
+    if (
+        type(exit_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(exit_hash) is None
+        or exit_hash == _DEPOSIT_PROBE_ZERO_HASH32
+    ):
+        raise ValueError(f"{plabel}.exit_unlocks_block_hash invalid")
+    exit_ts = _req_nonneg_int(prov, "exit_unlocks_block_timestamp", plabel)
+    if exit_ts < 1:
+        raise ValueError(f"{plabel}.exit_unlocks_block_timestamp must be >= 1")
+    exit_bf_s = _req_uint_str(prov, "exit_unlocks_base_fee_per_gas_wei", plabel)
+    beacon_sha = _req_sha256(prov, "beacon_countdown_sha256", plabel)
+    beacon_state_id = prov.get("beacon_state_id")
+    if type(beacon_state_id) is not str or beacon_state_id not in _BEACON_COUNTDOWN_STATE_IDS:
+        raise ValueError(f"{plabel}.beacon_state_id invalid")
+    genesis_time = _req_nonneg_int(prov, "beacon_genesis_time", plabel)
+    if (
+        genesis_time != _BEACON_COUNTDOWN_GENESIS_TIME
+        or prov.get("beacon_genesis_validators_root") != _BEACON_COUNTDOWN_GENESIS_ROOT
+    ):
+        raise ValueError(f"{plabel} Beacon genesis mismatch")
+    beacon_src_exit_sha = _req_sha256(prov, "beacon_source_exit_unlocks_sha256", plabel)
+    beacon_src_exit_blk = _req_nonneg_int(prov, "beacon_source_exit_unlocks_block_number", plabel)
+    head_slot = _req_nonneg_int(prov, "beacon_head_slot", plabel)
+    head_epoch = _req_nonneg_int(prov, "beacon_head_epoch", plabel)
+    head_root = prov.get("beacon_head_root")
+    head_ts = _req_nonneg_int(prov, "beacon_head_timestamp_s", plabel)
+    head_utc = prov.get("beacon_head_utc")
+    if (
+        head_slot > _BEACON_COUNTDOWN_MAX_FINITE_EPOCH * _BEACON_COUNTDOWN_SLOTS_PER_EPOCH
+        or head_epoch != head_slot // _BEACON_COUNTDOWN_SLOTS_PER_EPOCH
+        or type(head_root) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(head_root) is None
+        or head_root == _DEPOSIT_PROBE_ZERO_HASH32
+        or head_ts != genesis_time + head_slot * _BEACON_COUNTDOWN_SECONDS_PER_SLOT
+        or head_utc != _saturn_cal_safe_utc(head_ts, f"{plabel}.beacon_head_timestamp_s")
+    ):
+        raise ValueError(f"{plabel} Beacon head invariants failed")
+    allow_indep = _req_bool(prov, "allow_independent_snapshots", plabel)
+    strictly_linked = _req_bool(prov, "snapshots_strictly_linked", plabel)
+    if strictly_linked:
+        if beacon_src_exit_sha != exit_sha or beacon_src_exit_blk != exit_blk:
+            raise ValueError(f"{plabel} strictly linked snapshots mismatch")
+    elif not allow_indep:
+        raise ValueError(f"{plabel} unlinked snapshots require allow_independent_snapshots=true")
+
+    prev_schema = prov["previous_calendar_schema"]
+    prev_sha_raw = prov["previous_calendar_sha256"]
+    prev_head_slot_raw = prov["previous_head_slot"]
+    prev_head_epoch_raw = prov["previous_head_epoch"]
+    prev_head_ts_raw = prov["previous_head_timestamp_s"]
+    prev_exit_blk_raw = prov["previous_exit_unlocks_block_number"]
+    prev_core = (
+        prev_schema,
+        prev_sha_raw,
+        prev_head_slot_raw,
+        prev_head_epoch_raw,
+        prev_head_ts_raw,
+        prev_exit_blk_raw,
+    )
+    if all(item is None for item in prev_core):
+        prev_sha: str | None = None
+        prev_head_slot: int | None = None
+        prev_head_epoch: int | None = None
+        prev_head_ts: int | None = None
+        prev_exit_blk: int | None = None
+    elif all(item is not None for item in prev_core):
+        if prev_schema != _SATURN_UNLOCK_CALENDAR_SCHEMA:
+            raise ValueError(f"{plabel}.previous_calendar_schema invalid")
+        prev_sha = _req_sha256(prov, "previous_calendar_sha256", plabel)
+        prev_head_slot = _req_nonneg_int(prov, "previous_head_slot", plabel)
+        prev_head_epoch = _req_nonneg_int(prov, "previous_head_epoch", plabel)
+        prev_head_ts = _req_nonneg_int(prov, "previous_head_timestamp_s", plabel)
+        prev_exit_blk = _req_nonneg_int(prov, "previous_exit_unlocks_block_number", plabel)
+        if (
+            prev_head_slot > head_slot
+            or prev_head_epoch != prev_head_slot // _BEACON_COUNTDOWN_SLOTS_PER_EPOCH
+            or prev_head_ts != genesis_time + prev_head_slot * _BEACON_COUNTDOWN_SECONDS_PER_SLOT
+            or prev_exit_blk > exit_blk
+        ):
+            raise ValueError(f"{plabel} previous calendar provenance non-monotonic or invalid")
+    else:
+        raise ValueError(f"{plabel} partial previous_calendar provenance")
+
+    params = raw.get("parameters")
+    pmlabel = f"{label}.parameters"
+    if not isinstance(params, dict) or set(params) != _SATURN_CAL_PARAMETERS_KEYS:
+        raise ValueError(f"{pmlabel} must carry exact parameters keys")
+    mp_1d_gas = _req_nonneg_int(params, "megapool_1d_gas", pmlabel)
+    be_bps = _req_nonneg_int(params, "breakeven_spread_bps", pmlabel)
+    proj_enabled = _req_bool(params, "accrual_projection_enabled", pmlabel)
+    max_horizon_s = _req_nonneg_int(params, "max_projection_horizon_seconds", pmlabel)
+    max_add_s = _req_uint_str(params, "max_projected_additional_eth_wei", pmlabel)
+    max_add_wei = int(max_add_s, 10)
+    if (
+        not (_SATURN_CAL_MIN_MP_1D_GAS <= mp_1d_gas <= _SATURN_CAL_MAX_MP_1D_GAS)
+        or be_bps != _SATURN_CAL_BREAKEVEN_SPREAD_BPS
+        or max_horizon_s > _SATURN_CAL_MAX_PROJ_HORIZON_S
+        or max_add_wei > _SATURN_CAL_MAX_PROJ_ADD_WEI
+    ):
+        raise ValueError(f"{pmlabel} parameter bounds failed")
+
+    raw_mps = raw.get("megapools")
+    if not isinstance(raw_mps, list) or len(raw_mps) > _BEACON_COUNTDOWN_MAX_MEGAPOOLS:
+        raise ValueError(f"{label}.megapools must be a bounded list")
+
+    mps_out: list[dict[str, Any]] = []
+    megapools_by_addr: dict[str, dict[str, Any]] = {}
+    seen_addrs: set[str] = set()
+    prev_sort: tuple[int, int, int, str] | None = None
+    for idx, row in enumerate(raw_mps):
+        rlabel = f"{label}.megapools[{idx}]"
+        if not isinstance(row, dict) or set(row) != _SATURN_CAL_MEGAPOOL_KEYS:
+            raise ValueError(f"{rlabel} must carry exact megapool keys")
+        addr = row["address"]
+        node_addr = row["node_address"]
+        ex_status = row["execution_watch_status"]
+        bc_ready = row["beacon_unlock_readiness"]
+        lc_state = row["lifecycle_state"]
+        alert_lvl = row["alert_level"]
+        poll_s = _req_nonneg_int(row, "recommended_poll_interval_s", rlabel)
+        if (
+            type(addr) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(addr) is None
+            or addr == _DEPOSIT_PROBE_ZERO_ADDR
+            or addr in seen_addrs
+            or (
+                node_addr is not None
+                and (
+                    type(node_addr) is not str
+                    or _DEPOSIT_PROBE_ADDR_RE.fullmatch(node_addr) is None
+                    or node_addr == _DEPOSIT_PROBE_ZERO_ADDR
+                )
+            )
+            or type(ex_status) is not str
+            or ex_status not in _SATURN_EXIT_UNLOCKS_STATUSES
+            or (
+                bc_ready is not None
+                and (
+                    type(bc_ready) is not str or bc_ready not in _BEACON_COUNTDOWN_READINESS_STATES
+                )
+            )
+            or (strictly_linked and bc_ready is None)
+            or type(lc_state) is not str
+            or lc_state not in _SATURN_CAL_LIFECYCLE_SET
+            or type(alert_lvl) is not str
+            or alert_lvl not in _SATURN_CAL_ALERT_SET
+            or poll_s < 1
+        ):
+            raise ValueError(f"{rlabel} identity/status/alert invalid")
+
+        pending_s = _req_uint_str(row, "pending_protocol_share_eth_wei", rlabel)
+        locked_s = _req_uint_str(row, "current_locked_protocol_share_eth_wei", rlabel)
+        callable_s = _req_uint_str(row, "current_callable_protocol_share_eth_wei", rlabel)
+        dist_s = _req_uint_str(row, "distributable_balance_wei", rlabel)
+        eth_s = _req_uint_str(row, "eth_balance_wei", rlabel)
+        vel_raw = row["protocol_share_per_1000_blocks_wei"]
+        if vel_raw is not None and (
+            type(vel_raw) is not str or _CANONICAL_SIGNED_INT_STR_RE.fullmatch(vel_raw) is None
+        ):
+            raise ValueError(f"{rlabel}.protocol_share_per_1000_blocks_wei invalid")
+        proj_add_s = _req_uint_str(row, "projected_additional_protocol_share_wei", rlabel)
+        proj_unlk_s = _req_uint_str(row, "projected_protocol_share_at_unlock_wei", rlabel)
+        accrual = row["accrual_projection"]
+        if not isinstance(accrual, dict) or set(accrual) != _SATURN_CAL_ACCRUAL_KEYS:
+            raise ValueError(f"{rlabel}.accrual_projection invalid keys")
+        if row.get("megapool_1d_gas") != mp_1d_gas or type(row.get("megapool_1d_gas")) is not int:
+            raise ValueError(f"{rlabel}.megapool_1d_gas mismatch")
+        be_wei_s = _req_uint_str(row, "current_breakeven_base_fee_wei", rlabel)
+        be_gwei_x1000 = _req_nonneg_int(row, "current_breakeven_base_fee_gwei_x1000", rlabel)
+        exiting_cnt = _req_nonneg_int(row, "exiting_validator_count", rlabel)
+        locked_cnt = _req_nonneg_int(row, "locked_validator_count", rlabel)
+        val_cnt = _req_nonneg_int(row, "validator_count", rlabel)
+        cap_cnt = _req_nonneg_int(row, "exiting_pubkeys_captured", rlabel)
+        res_cnt = _req_nonneg_int(row, "exiting_validators_resolved", rlabel)
+        all_res = _req_bool(row, "all_exiting_pubkeys_resolved", rlabel)
+        slash_cnt = _req_nonneg_int(row, "slashed_validator_count", rlabel)
+        ready_cnt = _req_nonneg_int(row, "validators_ready_for_final_balance", rlabel)
+        ff_cnt = _req_nonneg_int(row, "far_future_validator_count", rlabel)
+
+        if (
+            val_cnt > _BEACON_COUNTDOWN_MAX_VALIDATORS
+            or exiting_cnt > val_cnt
+            or locked_cnt > val_cnt
+            or not (0 <= res_cnt <= cap_cnt <= exiting_cnt)
+            or all_res is not (res_cnt == exiting_cnt)
+            or slash_cnt > res_cnt
+            or ready_cnt > res_cnt
+            or ff_cnt > res_cnt
+        ):
+            raise ValueError(f"{rlabel} validator count bounds invalid")
+
+        pending_wei = int(pending_s, 10)
+        locked_wei = int(locked_s, 10)
+        callable_wei = int(callable_s, 10)
+        dist_wei = int(dist_s, 10)
+        eth_wei = int(eth_s, 10)
+        if (
+            not (0 <= pending_wei <= dist_wei <= eth_wei)
+            or locked_wei + callable_wei != pending_wei
+        ):
+            raise ValueError(f"{rlabel} balance/share conservation failed")
+        if exiting_cnt > 0:
+            if locked_wei != pending_wei or callable_wei != 0 or ex_status != "exit_locked":
+                raise ValueError(f"{rlabel} exit_locked accounting mismatch")
+        else:
+            if locked_wei != 0 or callable_wei != pending_wei:
+                raise ValueError(f"{rlabel} unlocked accounting mismatch")
+            if pending_wei > 0:
+                if ex_status != "unlocked_callable":
+                    raise ValueError(f"{rlabel} expected unlocked_callable")
+            elif ex_status not in ("unlocked_swept", "idle"):
+                raise ValueError(f"{rlabel} expected unlocked_swept or idle")
+
+        exp_be_wei = compute_breakeven_base_fee_wei(pending_wei, mp_1d_gas)
+        if (
+            int(be_wei_s, 10) != exp_be_wei
+            or be_gwei_x1000 != exp_be_wei // _SATURN_CAL_MILLIGWEI_WEI
+        ):
+            raise ValueError(f"{rlabel} breakeven base fee mismatch")
+
+        max_w = row["max_withdrawable_epoch"]
+        e_slot = row["earliest_unlock_slot"]
+        ep_u = row["epochs_until_unlock"]
+        secs_u = row["seconds_until_unlock"]
+        e_ts = row["earliest_unlock_timestamp_s"]
+        e_utc = row["earliest_unlock_utc"]
+        if exiting_cnt == 0 or res_cnt == 0 or ff_cnt > 0:
+            if any(x is not None for x in (max_w, e_slot, ep_u, secs_u, e_ts, e_utc)):
+                raise ValueError(f"{rlabel} horizon fields must be null")
+            chk_max_w: int | None = None
+            chk_slot: int | None = None
+            chk_ep_u: int | None = None
+            chk_secs: int | None = None
+            chk_ts: int | None = None
+            chk_utc: str | None = None
+        else:
+            chk_max_w = _req_nonneg_int(row, "max_withdrawable_epoch", rlabel)
+            if chk_max_w > _BEACON_COUNTDOWN_MAX_FINITE_EPOCH:
+                raise ValueError(f"{rlabel}.max_withdrawable_epoch out of bounds")
+            chk_slot = chk_max_w * _BEACON_COUNTDOWN_SLOTS_PER_EPOCH
+            chk_ep_u = max(0, chk_max_w - head_epoch)
+            chk_secs = max(0, chk_slot - head_slot) * _BEACON_COUNTDOWN_SECONDS_PER_SLOT
+            chk_ts = genesis_time + chk_slot * _BEACON_COUNTDOWN_SECONDS_PER_SLOT
+            chk_utc = _saturn_cal_safe_utc(chk_ts, f"{rlabel}.earliest_unlock_timestamp_s")
+            for k_name, actual, expected in (
+                ("earliest_unlock_slot", e_slot, chk_slot),
+                ("epochs_until_unlock", ep_u, chk_ep_u),
+                ("seconds_until_unlock", secs_u, chk_secs),
+                ("earliest_unlock_timestamp_s", e_ts, chk_ts),
+                ("earliest_unlock_utc", e_utc, chk_utc),
+            ):
+                if actual != expected or type(actual) is not type(expected):
+                    raise ValueError(f"{rlabel}.{k_name} mismatch")
+            if chk_max_w <= head_epoch and ready_cnt != res_cnt:
+                raise ValueError(f"{rlabel} ready_for_final_balance mismatch at epoch <= head")
+
+        exp_lc = classify_megapool_lifecycle_state(
+            exiting_validator_count=exiting_cnt,
+            pending_protocol_share_eth_wei=pending_wei,
+            resolved_validator_count=res_cnt,
+            all_exiting_pubkeys_resolved=all_res,
+            far_future_validator_count=ff_cnt,
+            slashed_validator_count=slash_cnt,
+            max_withdrawable_epoch=chk_max_w,
+            head_epoch=head_epoch,
+            seconds_until_unlock=chk_secs,
+        )
+        exp_alert = determine_alert_level(lifecycle_state=exp_lc, seconds_until_unlock=chk_secs)
+        exp_poll = determine_recommended_poll_interval_s(
+            lifecycle_state=exp_lc, seconds_until_unlock=chk_secs
+        )
+        if lc_state != exp_lc or alert_lvl != exp_alert or poll_s != exp_poll:
+            raise ValueError(f"{rlabel} lifecycle_state/alert_level/poll_interval mismatch")
+
+        vel_int: int | None = None if vel_raw is None else int(vel_raw, 10)
+        exp_accrual = compute_bounded_accrual_projection(
+            pending_protocol_share_eth_wei=pending_wei,
+            exiting_validator_count=exiting_cnt,
+            seconds_until_unlock=chk_secs,
+            velocity_per_1000_blocks_wei=vel_int,
+            accrual_projection_enabled=proj_enabled,
+            max_projection_horizon_seconds=max_horizon_s,
+            max_projected_additional_eth_wei=max_add_wei,
+        )
+        if (
+            accrual != exp_accrual
+            or accrual.get("projection_only") is not True
+            or proj_add_s != exp_accrual["projected_additional_protocol_share_wei"]
+            or proj_unlk_s != exp_accrual["projected_protocol_share_at_unlock_wei"]
+        ):
+            raise ValueError(f"{rlabel}.accrual_projection mismatch")
+
+        mp_clean: dict[str, Any] = {
+            "address": addr,
+            "node_address": node_addr,
+            "execution_watch_status": ex_status,
+            "beacon_unlock_readiness": bc_ready,
+            "lifecycle_state": exp_lc,
+            "alert_level": exp_alert,
+            "recommended_poll_interval_s": exp_poll,
+            "pending_protocol_share_eth_wei": pending_s,
+            "current_locked_protocol_share_eth_wei": locked_s,
+            "current_callable_protocol_share_eth_wei": callable_s,
+            "distributable_balance_wei": dist_s,
+            "eth_balance_wei": eth_s,
+            "protocol_share_per_1000_blocks_wei": vel_raw,
+            "projected_additional_protocol_share_wei": proj_add_s,
+            "projected_protocol_share_at_unlock_wei": proj_unlk_s,
+            "accrual_projection": exp_accrual,
+            "megapool_1d_gas": mp_1d_gas,
+            "current_breakeven_base_fee_wei": be_wei_s,
+            "current_breakeven_base_fee_gwei_x1000": be_gwei_x1000,
+            "exiting_validator_count": exiting_cnt,
+            "locked_validator_count": locked_cnt,
+            "validator_count": val_cnt,
+            "exiting_pubkeys_captured": cap_cnt,
+            "exiting_validators_resolved": res_cnt,
+            "all_exiting_pubkeys_resolved": all_res,
+            "slashed_validator_count": slash_cnt,
+            "validators_ready_for_final_balance": ready_cnt,
+            "far_future_validator_count": ff_cnt,
+            "max_withdrawable_epoch": chk_max_w,
+            "earliest_unlock_slot": chk_slot,
+            "epochs_until_unlock": chk_ep_u,
+            "seconds_until_unlock": chk_secs,
+            "earliest_unlock_timestamp_s": chk_ts,
+            "earliest_unlock_utc": chk_utc,
+        }
+        sort_key = megapool_calendar_sort_key(mp_clean)
+        if prev_sort is not None and not (prev_sort < sort_key):
+            raise ValueError(f"{rlabel} megapools not sorted by operational urgency")
+        prev_sort = sort_key
+        seen_addrs.add(addr)
+        mps_out.append(mp_clean)
+        megapools_by_addr[addr] = mp_clean
+
+    # Recompute exact schedule & summary from validated megapools and reject any drift.
+    if not mps_out:
+        exp_global_alert = _SATURN_CAL_ALERT_INFO
+        exp_next_poll_s = _SATURN_CAL_POLL_DRAINED_S
+        exp_next_win: dict[str, Any] | None = None
+    else:
+        exp_global_alert = max(
+            (str(m["alert_level"]) for m in mps_out),
+            key=lambda lvl: _SATURN_CAL_ALERT_RANK[lvl],
+        )
+        active_mps = [m for m in mps_out if m["lifecycle_state"] != _SATURN_CAL_STATE_DRAINED]
+        if active_mps:
+            exp_next_poll_s = min(int(m["recommended_poll_interval_s"]) for m in active_mps)
+            soonest = min(active_mps, key=_saturn_cal_next_unlock_sort_key)
+            exp_next_win = {
+                "address": soonest["address"],
+                "lifecycle_state": soonest["lifecycle_state"],
+                "alert_level": soonest["alert_level"],
+                "earliest_unlock_timestamp_s": soonest["earliest_unlock_timestamp_s"],
+                "earliest_unlock_utc": soonest["earliest_unlock_utc"],
+                "seconds_until_unlock": soonest["seconds_until_unlock"],
+                "max_withdrawable_epoch": soonest["max_withdrawable_epoch"],
+                "exiting_validator_count": soonest["exiting_validator_count"],
+                "slashed_validator_count": soonest["slashed_validator_count"],
+                "pending_protocol_share_eth_wei": soonest["pending_protocol_share_eth_wei"],
+                "current_locked_protocol_share_eth_wei": soonest[
+                    "current_locked_protocol_share_eth_wei"
+                ],
+                "projected_protocol_share_at_unlock_wei": soonest[
+                    "projected_protocol_share_at_unlock_wei"
+                ],
+                "current_breakeven_base_fee_gwei_x1000": soonest[
+                    "current_breakeven_base_fee_gwei_x1000"
+                ],
+                "recommended_poll_interval_s": soonest["recommended_poll_interval_s"],
+            }
+        else:
+            exp_next_poll_s = _SATURN_CAL_POLL_DRAINED_S
+            exp_next_win = None
+
+    exp_next_poll_ts = head_ts + exp_next_poll_s
+    exp_next_poll_utc = _saturn_cal_safe_utc(
+        exp_next_poll_ts, f"{label}.schedule.recommended_next_poll_timestamp_s"
+    )
+    expected_schedule: dict[str, Any] = {
+        "global_alert_level": exp_global_alert,
+        "recommended_next_poll_seconds": exp_next_poll_s,
+        "recommended_next_poll_timestamp_s": exp_next_poll_ts,
+        "recommended_next_poll_utc": exp_next_poll_utc,
+        "next_unlock_window": exp_next_win,
+    }
+    raw_sched = raw.get("schedule")
+    if (
+        not isinstance(raw_sched, dict)
+        or set(raw_sched) != _SATURN_CAL_SCHEDULE_KEYS
+        or raw_sched != expected_schedule
+    ):
+        raise ValueError(f"{label}.schedule conflicts with megapools")
+    if exp_next_win is not None and set(raw_sched["next_unlock_window"]) != (
+        _SATURN_CAL_NEXT_WINDOW_KEYS
+    ):
+        raise ValueError(f"{label}.schedule.next_unlock_window invalid keys")
+
+    state_counts = dict.fromkeys(_SATURN_CAL_LIFECYCLE_STATES, 0)
+    alert_counts = dict.fromkeys(_SATURN_CAL_ALERT_LEVELS, 0)
+    active_cnt = 0
+    tot_ex = 0
+    tot_res = 0
+    tot_sl = 0
+    tot_rd = 0
+    tot_ff = 0
+    tot_pend = 0
+    tot_lock = 0
+    tot_call = 0
+    tot_padd = 0
+    tot_punlk = 0
+    for mp in mps_out:
+        state_counts[mp["lifecycle_state"]] += 1
+        alert_counts[mp["alert_level"]] += 1
+        if mp["lifecycle_state"] != _SATURN_CAL_STATE_DRAINED:
+            active_cnt += 1
+        tot_ex += mp["exiting_validator_count"]
+        tot_res += mp["exiting_validators_resolved"]
+        tot_sl += mp["slashed_validator_count"]
+        tot_rd += mp["validators_ready_for_final_balance"]
+        tot_ff += mp["far_future_validator_count"]
+        tot_pend += int(mp["pending_protocol_share_eth_wei"], 10)
+        tot_lock += int(mp["current_locked_protocol_share_eth_wei"], 10)
+        tot_call += int(mp["current_callable_protocol_share_eth_wei"], 10)
+        tot_padd += int(mp["projected_additional_protocol_share_wei"], 10)
+        tot_punlk += int(mp["projected_protocol_share_at_unlock_wei"], 10)
+
+    expected_summary: dict[str, Any] = {
+        "megapools_tracked": len(mps_out),
+        "active_megapools_count": active_cnt,
+        "state_counts": state_counts,
+        "alert_level_counts": alert_counts,
+        "total_exiting_validators": tot_ex,
+        "total_resolved_validators": tot_res,
+        "total_slashed_validators": tot_sl,
+        "total_validators_ready_for_final_balance": tot_rd,
+        "total_far_future_validators": tot_ff,
+        "total_pending_protocol_share_eth_wei": str(tot_pend),
+        "total_locked_protocol_share_eth_wei": str(tot_lock),
+        "total_callable_protocol_share_eth_wei": str(tot_call),
+        "total_projected_additional_protocol_share_wei": str(tot_padd),
+        "total_projected_protocol_share_at_unlock_wei": str(tot_punlk),
+        "global_alert_level": exp_global_alert,
+        "recommended_next_poll_seconds": exp_next_poll_s,
+        "recommended_next_poll_utc": exp_next_poll_utc,
+    }
+    raw_summary = raw.get("summary")
+    if (
+        not isinstance(raw_summary, dict)
+        or set(raw_summary) != _SATURN_CAL_SUMMARY_KEYS
+        or raw_summary != expected_summary
+    ):
+        raise ValueError(f"{label}.summary conflicts with megapools and schedule")
+
+    transitions_out = _validate_saturn_cal_transitions(
+        raw.get("transitions"),
+        prev_sha=prev_sha,
+        prev_head_slot=prev_head_slot,
+        prev_head_ts=prev_head_ts,
+        prev_exit_blk=prev_exit_blk,
+        head_slot=head_slot,
+        head_ts=head_ts,
+        exit_blk=exit_blk,
+        megapools_by_addr=megapools_by_addr,
+        label=f"{label}.transitions",
+    )
+
+    return {
+        "available": True,
+        "schema": _SATURN_UNLOCK_CALENDAR_SCHEMA,
+        "report_sha256": report_sha256,
+        "chain_id": 1,
+        "shadow_only": True,
+        "rpc_cost_usd_micros": 0,
+        "provenance": {
+            "chain_id": 1,
+            "rpc_cost_usd_micros": 0,
+            "exit_unlocks_schema": _SATURN_EXIT_UNLOCKS_SCHEMA,
+            "exit_unlocks_sha256": exit_sha,
+            "exit_unlocks_block_number": exit_blk,
+            "exit_unlocks_block_hash": exit_hash,
+            "exit_unlocks_block_timestamp": exit_ts,
+            "exit_unlocks_base_fee_per_gas_wei": exit_bf_s,
+            "beacon_countdown_schema": _BEACON_COUNTDOWN_SCHEMA,
+            "beacon_countdown_sha256": beacon_sha,
+            "beacon_state_id": beacon_state_id,
+            "beacon_genesis_time": genesis_time,
+            "beacon_genesis_validators_root": _BEACON_COUNTDOWN_GENESIS_ROOT,
+            "beacon_source_exit_unlocks_sha256": beacon_src_exit_sha,
+            "beacon_source_exit_unlocks_block_number": beacon_src_exit_blk,
+            "beacon_head_slot": head_slot,
+            "beacon_head_epoch": head_epoch,
+            "beacon_head_root": head_root,
+            "beacon_head_timestamp_s": head_ts,
+            "beacon_head_utc": head_utc,
+            "allow_independent_snapshots": allow_indep,
+            "snapshots_strictly_linked": strictly_linked,
+            "previous_calendar_schema": prev_schema,
+            "previous_calendar_sha256": prev_sha,
+            "previous_head_slot": prev_head_slot,
+            "previous_head_epoch": prev_head_epoch,
+            "previous_head_timestamp_s": prev_head_ts,
+            "previous_exit_unlocks_block_number": prev_exit_blk,
+        },
+        "parameters": {
+            "megapool_1d_gas": mp_1d_gas,
+            "breakeven_spread_bps": be_bps,
+            "accrual_projection_enabled": proj_enabled,
+            "max_projection_horizon_seconds": max_horizon_s,
+            "max_projected_additional_eth_wei": max_add_s,
+        },
+        "schedule": expected_schedule,
+        "summary": expected_summary,
+        "megapools": mps_out,
+        "transitions": transitions_out,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -8867,6 +10506,8 @@ def _validate_manifest_reth_digests(
         ("reth_beacon_countdown_sha256", "reth_beacon_countdown"),
         ("reth_dual_deep_whale_sha256", "reth_dual_deep_whale"),
         ("reth_dual_deep_2tx_drill_sha256", "reth_dual_deep_2tx_drill"),
+        ("reth_wsteth_pools_snapshot_sha256", "reth_wsteth_pools_snapshot"),
+        ("reth_saturn_unlock_calendar_sha256", "reth_saturn_unlock_calendar"),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:

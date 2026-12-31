@@ -23,6 +23,13 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
     analyze_dual_deep_whale_splits,
     verify_dual_deep_whale_report,
 )
+from oasis_agent.fastpath.reth_saturn_unlock_calendar import (
+    CALENDAR_SCHEMA as SATURN_UNLOCK_CALENDAR_SCHEMA,
+)
+from oasis_agent.fastpath.reth_saturn_unlock_calendar import (
+    build_saturn_unlock_calendar,
+    verify_saturn_unlock_calendar_report,
+)
 from oasis_agent.fastpath.reth_split_backtest import (
     PROBE_SCHEMA as CL_PROBE_SCHEMA,
 )
@@ -88,6 +95,13 @@ from scripts.probe_reth_saturn_exit_unlocks import (
 from scripts.probe_reth_saturn_exit_unlocks import (
     verify_saturn_exit_unlock_report,
 )
+from scripts.probe_reth_wsteth_pools_snapshot import (
+    SNAPSHOT_SCHEMA as WSTETH_POOLS_SNAPSHOT_SCHEMA,
+)
+from scripts.probe_reth_wsteth_pools_snapshot import (
+    probe_wsteth_pools_snapshot,
+    verify_wsteth_pools_snapshot_report,
+)
 from scripts.run_opportunity_radar import main as radar_main
 from scripts.run_opportunity_radar import run_radar
 from scripts.run_reth_dual_deep_2tx_osaka_drill import (
@@ -128,6 +142,37 @@ from scripts.scan_reth_saturn_inflows import (
 )
 from scripts.scan_reth_saturn_inflows import (
     verify_saturn_inflow_scan_report,
+)
+
+from .test_probe_reth_wsteth_pools_snapshot import (
+    _make_tick_clock as _make_wsteth_tick_clock,
+)
+from .test_probe_reth_wsteth_pools_snapshot import (
+    _MockMainnetRpc as _MockWstethMainnetRpc,
+)
+from .test_reth_saturn_unlock_calendar import (
+    MAINNET_HEAD_SLOT as _CAL_HEAD_SLOT,
+)
+from .test_reth_saturn_unlock_calendar import (
+    _addr as _cal_addr,
+)
+from .test_reth_saturn_unlock_calendar import (
+    _beacon_val as _cal_beacon_val,
+)
+from .test_reth_saturn_unlock_calendar import (
+    _cred_01 as _cal_cred_01,
+)
+from .test_reth_saturn_unlock_calendar import (
+    _exit_val as _cal_exit_val,
+)
+from .test_reth_saturn_unlock_calendar import (
+    _make_beacon_countdown_report as _make_cal_beacon_report,
+)
+from .test_reth_saturn_unlock_calendar import (
+    _make_exit_unlocks_report as _make_cal_exit_report,
+)
+from .test_reth_saturn_unlock_calendar import (
+    _pubkey as _cal_pubkey,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -9436,6 +9481,399 @@ def test_opportunity_radar_refuses_tampered_wave51_dual_deep_2tx_drill(
             "--bench-iters",
             "5",
             "--reth-dual-deep-2tx-drill-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave52_wsteth_pools_snapshot_report(tmp_path: Path) -> dict[str, Any]:
+    """Build a real verified Wave 51 oasis.reth-wsteth-pools-snapshot.v1 report."""
+    rpc = _MockWstethMainnetRpc()
+    ledger = tmp_path / "w52_wsteth_ledger.sqlite3"
+    report = probe_wsteth_pools_snapshot(
+        ledger_path=ledger,
+        http_post=rpc,
+        clock=_make_wsteth_tick_clock(),
+        sleep_ms=lambda _ms: None,
+    )
+    assert verify_wsteth_pools_snapshot_report(report)
+    return report
+
+
+def _sample_wave52_saturn_unlock_calendar_reports(
+    tmp_path: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build real verified Wave 51 initial and transitioned Saturn-1 unlock calendars."""
+    eth = 10**18
+    head_slot_0 = _CAL_HEAD_SLOT
+    head_epoch_0 = head_slot_0 // 32
+    mp_imm = _cal_addr(0x5201)
+    mp_sched = _cal_addr(0x5202)
+    pk_imm = _cal_pubkey(5201)
+    pk_sched = _cal_pubkey(5202)
+
+    exit_0 = _make_cal_exit_report(
+        [
+            {
+                "address": mp_imm,
+                "node_address": _cal_addr(0x9501),
+                "protocol_share_eth_wei": 6 * eth,
+                "baseline_exiting_validator_count": 1,
+                "baseline_pending_rewards_wei": 5 * eth,
+                "baseline_protocol_share_eth_wei": 5 * eth,
+                "exiting_validators": [_cal_exit_val(0, pk_imm)],
+            },
+            {
+                "address": mp_sched,
+                "node_address": _cal_addr(0x9502),
+                "protocol_share_eth_wei": 4 * eth,
+                "baseline_exiting_validator_count": 1,
+                "baseline_pending_rewards_wei": 3 * eth,
+                "baseline_protocol_share_eth_wei": 3 * eth,
+                "exiting_validators": [_cal_exit_val(0, pk_sched)],
+            },
+        ],
+        block_number=26_747_144,
+        baseline_block_number=26_746_144,
+    )
+    beacon_0 = _make_cal_beacon_report(
+        tmp_path,
+        exit_0,
+        {
+            pk_imm: _cal_beacon_val(
+                index=52_001,
+                pubkey=pk_imm,
+                withdrawal_credentials=_cal_cred_01(mp_imm),
+                status="active_exiting",
+                withdrawable_epoch=head_epoch_0 + 20,
+            ),
+            pk_sched: _cal_beacon_val(
+                index=52_002,
+                pubkey=pk_sched,
+                withdrawal_credentials=_cal_cred_01(mp_sched),
+                status="active_exiting",
+                withdrawable_epoch=head_epoch_0 + 500,
+            ),
+        },
+        head_slot=head_slot_0,
+        tag="w52_cal0",
+    )
+    cal_initial = build_saturn_unlock_calendar(
+        exit_unlocks=exit_0,
+        beacon_countdown=beacon_0,
+    )
+    assert verify_saturn_unlock_calendar_report(cal_initial)
+
+    head_slot_1 = head_slot_0 + 640
+    exit_1 = _make_cal_exit_report(
+        [
+            {
+                "address": mp_imm,
+                "node_address": _cal_addr(0x9501),
+                "protocol_share_eth_wei": 6 * eth,
+                "baseline_exiting_validator_count": 1,
+                "baseline_pending_rewards_wei": 5 * eth,
+                "baseline_protocol_share_eth_wei": 5 * eth,
+                "exiting_validators": [],
+            },
+            {
+                "address": mp_sched,
+                "node_address": _cal_addr(0x9502),
+                "protocol_share_eth_wei": 4 * eth + 2 * 10**17,
+                "baseline_exiting_validator_count": 1,
+                "baseline_pending_rewards_wei": 3 * eth,
+                "baseline_protocol_share_eth_wei": 3 * eth,
+                "exiting_validators": [_cal_exit_val(0, pk_sched)],
+            },
+        ],
+        block_number=26_747_784,
+        baseline_block_number=26_746_144,
+    )
+    beacon_1 = _make_cal_beacon_report(
+        tmp_path,
+        exit_1,
+        {
+            pk_sched: _cal_beacon_val(
+                index=52_002,
+                pubkey=pk_sched,
+                withdrawal_credentials=_cal_cred_01(mp_sched),
+                status="active_exiting",
+                withdrawable_epoch=head_epoch_0 + 500,
+            ),
+        },
+        head_slot=head_slot_1,
+        tag="w52_cal1",
+    )
+    cal_transitioned = build_saturn_unlock_calendar(
+        exit_unlocks=exit_1,
+        beacon_countdown=beacon_1,
+        previous_calendar=cal_initial,
+    )
+    assert verify_saturn_unlock_calendar_report(cal_transitioned)
+    assert cal_transitioned["transitions"] is not None
+    assert cal_transitioned["transitions"]["newly_unlocked_megapools"] == [mp_imm]
+    return cal_initial, cal_transitioned
+
+
+def test_opportunity_radar_ingests_wave52_22nd_and_23rd_artifacts(tmp_path: Path) -> None:
+    snap_report = _sample_wave52_wsteth_pools_snapshot_report(tmp_path)
+    snap_path = tmp_path / "wsteth_pools_snapshot.json"
+    snap_path.write_bytes(canonical_json(snap_report))
+
+    cal_initial, cal_transitioned = _sample_wave52_saturn_unlock_calendar_reports(tmp_path)
+    cal_init_path = tmp_path / "saturn_unlock_calendar_initial.json"
+    cal_init_path.write_bytes(canonical_json(cal_initial))
+    cal_tr_path = tmp_path / "saturn_unlock_calendar_transitioned.json"
+    cal_tr_path.write_bytes(canonical_json(cal_transitioned))
+
+    # 1. Both 22nd & 23rd (with transitions) ingested and manifest-bound.
+    out_dir = tmp_path / "radar-w52-both"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795600000000",
+            "--bench-iters",
+            "5",
+            "--reth-wsteth-pools-snapshot-json",
+            str(snap_path),
+            "--reth-saturn-unlock-calendar-json",
+            str(cal_tr_path),
+        ]
+    )
+    assert code == 0
+
+    manifest = json.loads((out_dir / "evidence_manifest.json").read_bytes())
+    report = json.loads((out_dir / "radar_report.json").read_bytes())
+    assert manifest["reth_wsteth_pools_snapshot_sha256"] == snap_report["report_sha256"]
+    assert manifest["reth_saturn_unlock_calendar_sha256"] == cal_transitioned["report_sha256"]
+
+    sec_snap = report["reth_wsteth_pools_snapshot"]
+    assert sec_snap["schema"] == WSTETH_POOLS_SNAPSHOT_SCHEMA
+    assert sec_snap["chain_id"] == 1
+    assert sec_snap["shadow_only"] is True
+    assert sec_snap["block_number"] == snap_report["block_number"]
+    assert sec_snap["provenance"]["requests_used"] == 4
+    assert sec_snap["provenance"]["rpc_cost_usd_micros"] == 0
+    assert (
+        sec_snap["summary"]["total_univ4_ticks_fetched"]
+        == (snap_report["summary"]["total_univ4_ticks_fetched"])
+    )
+    assert sec_snap["execution_eligible"] is False
+    assert sec_snap["release_permitted"] is False
+    assert sec_snap["promotion_evaluated"] is False
+    assert sec_snap["counts_toward_direct_5bps_gate"] is False
+
+    sec_cal = report["reth_saturn_unlock_calendar"]
+    assert sec_cal["schema"] == SATURN_UNLOCK_CALENDAR_SCHEMA
+    assert sec_cal["chain_id"] == 1
+    assert sec_cal["shadow_only"] is True
+    assert sec_cal["rpc_cost_usd_micros"] == 0
+    assert sec_cal["schedule"]["global_alert_level"] == "unlocked_shadow_trigger"
+    assert sec_cal["summary"]["megapools_tracked"] == 2
+    assert sec_cal["transitions"] is not None
+    assert len(sec_cal["transitions"]["newly_unlocked_megapools"]) == 1
+    assert sec_cal["execution_eligible"] is False
+    assert sec_cal["release_permitted"] is False
+    assert sec_cal["promotion_evaluated"] is False
+    assert sec_cal["counts_toward_direct_5bps_gate"] is False
+
+    # 2. Initial calendar (transitions=None) also ingests cleanly.
+    out_init = tmp_path / "radar-w52-cal-initial"
+    code_init = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_init),
+            "--now-ms",
+            "1795600000000",
+            "--bench-iters",
+            "5",
+            "--reth-saturn-unlock-calendar-json",
+            str(cal_init_path),
+        ]
+    )
+    assert code_init == 0
+    init_report = json.loads((out_init / "radar_report.json").read_bytes())
+    assert init_report["reth_saturn_unlock_calendar"]["transitions"] is None
+    assert "reth_wsteth_pools_snapshot" not in init_report
+
+    # 3. Legacy omission: omitting both flags leaves both keys absent from report & manifest.
+    out_legacy = tmp_path / "radar-w52-legacy-omitted"
+    code_legacy = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_legacy),
+            "--now-ms",
+            "1795600000000",
+            "--bench-iters",
+            "5",
+        ]
+    )
+    assert code_legacy == 0
+    legacy_manifest = json.loads((out_legacy / "evidence_manifest.json").read_bytes())
+    legacy_report = json.loads((out_legacy / "radar_report.json").read_bytes())
+    assert "reth_wsteth_pools_snapshot_sha256" not in legacy_manifest
+    assert "reth_saturn_unlock_calendar_sha256" not in legacy_manifest
+    assert "reth_wsteth_pools_snapshot" not in legacy_report
+    assert "reth_saturn_unlock_calendar" not in legacy_report
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_direct_gate",
+        "shadow_false",
+        "bad_chain_id",
+        "nonzero_rpc_cost",
+        "float_ticks",
+        "bad_univ4_ticks_fetched",
+        "bad_ekubo_init_ticks",
+        "bad_max_quoted",
+        "bad_subcall_pass3",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave52_wsteth_pools_snapshot(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    report = copy.deepcopy(_sample_wave52_wsteth_pools_snapshot_report(tmp_path))
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    artifact_path = tmp_path / f"bad_w52_snap_{tamper_case}.json"
+    if tamper_case == "bad_sha256":
+        report["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(report))
+    elif tamper_case == "float_ticks":
+        raw = canonical_json(report)
+        artifact_path.write_bytes(
+            raw.replace(b'"ekubo_ticks_probed":32', b'"ekubo_ticks_probed":32.5')
+        )
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-wsteth-pools-snapshot.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "shadow_false":
+            body["shadow_only"] = False
+        elif tamper_case == "bad_chain_id":
+            body["chain_id"] = 8453
+        elif tamper_case == "nonzero_rpc_cost":
+            body["provenance"]["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "bad_univ4_ticks_fetched":
+            body["summary"]["total_univ4_ticks_fetched"] = 999
+        elif tamper_case == "bad_ekubo_init_ticks":
+            body["summary"]["ekubo_initialized_ticks_found"] = 999
+        elif tamper_case == "bad_max_quoted":
+            body["summary"]["max_sample_quoted_reth_wei"] = "999999999999999999999"
+        elif tamper_case == "bad_subcall_pass3":
+            body["provenance"]["subcall_counts"]["pass3_ticks"] = 999
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w52_snap_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795600000000",
+            "--bench-iters",
+            "5",
+            "--reth-wsteth-pools-snapshot-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_direct_gate",
+        "shadow_false",
+        "nonzero_rpc_cost",
+        "float_poll",
+        "bad_global_alert_level",
+        "bad_megapools_tracked",
+        "bad_locked_total",
+        "bad_projection_only_false",
+        "bad_transitions_elapsed_slots",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave52_saturn_unlock_calendar(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    _, report = _sample_wave52_saturn_unlock_calendar_reports(tmp_path)
+    report = copy.deepcopy(report)
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    artifact_path = tmp_path / f"bad_w52_cal_{tamper_case}.json"
+    if tamper_case == "bad_sha256":
+        report["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(report))
+    elif tamper_case == "float_poll":
+        raw = canonical_json(report)
+        artifact_path.write_bytes(
+            raw.replace(
+                b'"recommended_next_poll_seconds":12',
+                b'"recommended_next_poll_seconds":12.5',
+            )
+        )
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-saturn-unlock-calendar.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "shadow_false":
+            body["shadow_only"] = False
+        elif tamper_case == "nonzero_rpc_cost":
+            body["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "bad_global_alert_level":
+            body["schedule"]["global_alert_level"] = "info"
+        elif tamper_case == "bad_megapools_tracked":
+            body["summary"]["megapools_tracked"] = 99
+        elif tamper_case == "bad_locked_total":
+            body["summary"]["total_locked_protocol_share_eth_wei"] = "0"
+        elif tamper_case == "bad_projection_only_false":
+            body["megapools"][0]["accrual_projection"]["projection_only"] = False
+        elif tamper_case == "bad_transitions_elapsed_slots":
+            body["transitions"]["elapsed_slots"] = 999_999
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w52_cal_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795600000000",
+            "--bench-iters",
+            "5",
+            "--reth-saturn-unlock-calendar-json",
             str(artifact_path),
         ]
     )
