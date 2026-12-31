@@ -17,6 +17,7 @@ external hosts) across:
 """
 
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -26,7 +27,7 @@ import stat
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from fractions import Fraction
 from pathlib import Path
@@ -98,8 +99,29 @@ from oasis_agent.fastpath.reth_dual_deep_multiblock import (
 from oasis_agent.fastpath.reth_dual_deep_multiblock import (
     verify_dual_deep_multiblock_replay_report,
 )
+from oasis_agent.fastpath.reth_dual_deep_shadow import (
+    SHADOW_BUNDLE_SCHEMA as _DUAL_DEEP_SHADOW_BUNDLE_SCHEMA,
+)
+from oasis_agent.fastpath.reth_dual_deep_shadow import (
+    verify_dual_deep_2tx_shadow_bundle_report,
+)
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     REPORT_SCHEMA as _DUAL_DEEP_WHALE_SCHEMA,
+)
+from oasis_agent.fastpath.reth_dual_deep_whale import (
+    STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX as _DUAL_DEEP_SHADOW_PLAN_2TX,
+)
+from oasis_agent.fastpath.reth_dual_deep_whale import (
+    STRATEGY_EKUBO_DIRECT_ONLY as _DUAL_DEEP_SHADOW_PLAN_EKUBO,
+)
+from oasis_agent.fastpath.reth_dual_deep_whale import (
+    STRATEGY_WSTETH_TWO_HOP_ONLY as _DUAL_DEEP_SHADOW_PLAN_WSTETH,
+)
+from oasis_agent.fastpath.reth_dual_deep_whale import (
+    WAD as _DUAL_DEEP_SHADOW_WAD,
+)
+from oasis_agent.fastpath.reth_dual_deep_whale import (
+    WINNER_NONE_PROFITABLE as _DUAL_DEEP_SHADOW_PLAN_NONE,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     verify_dual_deep_whale_report,
@@ -10874,6 +10896,284 @@ def _ingest_reth_dual_deep_multiblock(path: Path) -> dict[str, Any]:
     }
 
 
+_DUAL_DEEP_SHADOW_PLAN_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "shadow_only",
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+        "surge_deposit_eth_wei",
+        "base_fee_wei",
+        "max_burnable_reth_wei",
+        "selected_plan",
+        "tx_count",
+        "selected_net_profit_wei",
+        "policy_max_bribe_wei",
+        "ekubo_reth_wei",
+        "wsteth_reth_wei",
+        "total_reth_wei",
+        "ekubo_share_bps",
+        "wsteth_share_bps",
+        "incumbent_single_tx_route",
+        "incumbent_single_tx_net_profit_wei",
+        "dual_2tx_feasible",
+        "dual_2tx_profitable",
+        "dual_2tx_net_profit_wei",
+        "dual_2tx_ekubo_reth_wei",
+        "dual_2tx_wsteth_reth_wei",
+        "dual_2tx_gain_vs_incumbent_wei",
+        "anti_self_bid_passed",
+        "anti_self_bid_reason",
+        "rust_result_sha256",
+        "plan_sha256",
+    }
+)
+
+
+def _verify_dual_deep_shadow_plan_semantics(doc: Mapping[str, Any], label: str) -> None:
+    """Enforce plan & bundle economic conservation even against resealed plan_sha256 tampers."""
+    plan = doc["plan"]
+    params = doc["parameters"]
+    blk = doc["block_binding"]
+    bundle = doc["shadow_bundle"]
+    if not isinstance(plan, dict) or set(plan) != _DUAL_DEEP_SHADOW_PLAN_KEYS:
+        raise ValueError(f"{label}.plan must carry exact canonical keys")
+
+    nonneg_keys = (
+        "max_burnable_reth_wei",
+        "tx_count",
+        "selected_net_profit_wei",
+        "policy_max_bribe_wei",
+        "ekubo_reth_wei",
+        "wsteth_reth_wei",
+        "total_reth_wei",
+        "ekubo_share_bps",
+        "wsteth_share_bps",
+        "incumbent_single_tx_net_profit_wei",
+        "dual_2tx_net_profit_wei",
+        "dual_2tx_ekubo_reth_wei",
+        "dual_2tx_wsteth_reth_wei",
+    )
+    for key in nonneg_keys:
+        val = plan[key]
+        if type(val) is not int or val < 0:
+            raise ValueError(f"{label}.plan.{key} must be a non-negative strict integer")
+    if type(plan["dual_2tx_gain_vs_incumbent_wei"]) is not int:
+        raise ValueError(f"{label}.plan.dual_2tx_gain_vs_incumbent_wei must be a strict integer")
+    if type(plan["dual_2tx_feasible"]) is not bool or type(plan["dual_2tx_profitable"]) is not bool:
+        raise ValueError(f"{label}.plan feasibility/profitability flags must be booleans")
+    for key in ("selected_plan", "incumbent_single_tx_route", "anti_self_bid_reason"):
+        sval = plan[key]
+        if type(sval) is not str or not sval:
+            raise ValueError(f"{label}.plan.{key} must be a non-empty string")
+
+    exp_max_burn = (params["surge_deposit_eth_wei"] * _DUAL_DEEP_SHADOW_WAD) // blk[
+        "exchange_rate_wad"
+    ]
+    if plan["max_burnable_reth_wei"] != exp_max_burn:
+        raise ValueError(f"{label}.plan.max_burnable_reth_wei mismatch")
+
+    ek_reth: int = plan["ekubo_reth_wei"]
+    ws_reth: int = plan["wsteth_reth_wei"]
+    tot_reth: int = plan["total_reth_wei"]
+    if ek_reth + ws_reth != tot_reth:
+        raise ValueError(f"{label}.plan rETH split sum mismatch")
+    if tot_reth == 0:
+        exp_ek_bps, exp_ws_bps = 0, 0
+    elif ws_reth == 0:
+        exp_ek_bps, exp_ws_bps = 10_000, 0
+    elif ek_reth == 0:
+        exp_ek_bps, exp_ws_bps = 0, 10_000
+    else:
+        exp_ek_bps = (ek_reth * 10_000) // tot_reth
+        exp_ws_bps = 10_000 - exp_ek_bps
+    if plan["ekubo_share_bps"] != exp_ek_bps or plan["wsteth_share_bps"] != exp_ws_bps:
+        raise ValueError(f"{label}.plan split share bps mismatch")
+
+    selected: str = plan["selected_plan"]
+    inc_route: str = plan["incumbent_single_tx_route"]
+    inc_net: int = plan["incumbent_single_tx_net_profit_wei"]
+    dual_feasible: bool = plan["dual_2tx_feasible"]
+    dual_profitable: bool = plan["dual_2tx_profitable"]
+    dual_net: int = plan["dual_2tx_net_profit_wei"]
+    selected_net: int = plan["selected_net_profit_wei"]
+    min_profit: int = params["min_net_profit_wei"]
+    bribe_bps: int = params["bribe_share_bps"]
+    inc_profitable = inc_route != _DUAL_DEEP_SHADOW_PLAN_NONE
+
+    if not inc_profitable and inc_net != 0:
+        raise ValueError(f"{label}.plan non-profitable incumbent must have 0 net profit")
+    if dual_profitable and (not dual_feasible or dual_net < min_profit):
+        raise ValueError(f"{label}.plan dual_2tx_profitable conflicts with feasibility/min_profit")
+    if not dual_profitable and dual_net != 0:
+        raise ValueError(f"{label}.plan unprofitable dual_2tx must report 0 net profit")
+    exp_gain = dual_net - (inc_net if inc_profitable else 0)
+    if plan["dual_2tx_gain_vs_incumbent_wei"] != exp_gain:
+        raise ValueError(f"{label}.plan.dual_2tx_gain_vs_incumbent_wei mismatch")
+
+    exp_bribe = min(max(0, selected_net - min_profit), (selected_net * bribe_bps) // 10_000)
+    gas_cost: int = bundle["total_estimated_gas"] * params["base_fee_wei"]
+    if selected == _DUAL_DEEP_SHADOW_PLAN_2TX:
+        joint_redeemed = (bundle["total_reth_amount_wei"] * blk["exchange_rate_wad"]) // (
+            _DUAL_DEEP_SHADOW_WAD
+        )
+        exp_net = joint_redeemed - bundle["total_quoted_eth_in_wei"] - gas_cost
+        if (
+            plan["tx_count"] != 2
+            or not dual_profitable
+            or (inc_profitable and dual_net <= inc_net)
+            or selected_net != dual_net
+            or selected_net != exp_net
+            or plan["policy_max_bribe_wei"] != exp_bribe
+            or ek_reth <= 0
+            or ws_reth <= 0
+            or ek_reth != plan["dual_2tx_ekubo_reth_wei"]
+            or ws_reth != plan["dual_2tx_wsteth_reth_wei"]
+            or tot_reth != bundle["total_reth_amount_wei"]
+            or plan["anti_self_bid_reason"] != "dual_2tx_strictly_dominates_incumbent"
+        ):
+            raise ValueError(f"{label}.plan dual_2tx semantic invariants failed")
+    elif selected in (_DUAL_DEEP_SHADOW_PLAN_EKUBO, _DUAL_DEEP_SHADOW_PLAN_WSTETH):
+        exp_net = bundle["total_eth_redeemed_wei"] - bundle["total_quoted_eth_in_wei"] - gas_cost
+        exp_reason = (
+            "single_tx_incumbent_tie_preserved"
+            if (dual_profitable and dual_net == inc_net)
+            else "single_tx_incumbent_dominates_dual_2tx"
+        )
+        ek_ok = (
+            (ek_reth == bundle["total_reth_amount_wei"] and ek_reth > 0 and ws_reth == 0)
+            if (selected == _DUAL_DEEP_SHADOW_PLAN_EKUBO)
+            else (ws_reth == bundle["total_reth_amount_wei"] and ws_reth > 0 and ek_reth == 0)
+        )
+        if (
+            plan["tx_count"] != 1
+            or inc_route != selected
+            or selected_net != inc_net
+            or selected_net < min_profit
+            or selected_net != exp_net
+            or plan["policy_max_bribe_wei"] != exp_bribe
+            or (dual_profitable and dual_net > inc_net)
+            or not ek_ok
+            or plan["anti_self_bid_reason"] != exp_reason
+        ):
+            raise ValueError(f"{label}.plan single-tx semantic invariants failed")
+    elif selected == _DUAL_DEEP_SHADOW_PLAN_NONE:
+        if (
+            plan["tx_count"] != 0
+            or inc_profitable
+            or dual_profitable
+            or selected_net != 0
+            or plan["policy_max_bribe_wei"] != 0
+            or tot_reth != 0
+            or plan["anti_self_bid_reason"] != "no_profitable_plan"
+        ):
+            raise ValueError(f"{label}.plan none_profitable semantic invariants failed")
+    else:
+        ext_net = params["single_tx_best_net_profit_wei"]
+        exp_reason = (
+            "single_tx_incumbent_tie_preserved"
+            if (dual_profitable and dual_net == inc_net)
+            else "single_tx_incumbent_dominates_dual_2tx"
+        )
+        if (
+            plan["tx_count"] != 1
+            or selected != inc_route
+            or selected != params["single_tx_incumbent_route"]
+            or ext_net is None
+            or selected_net != inc_net
+            or selected_net != ext_net
+            or selected_net < min_profit
+            or (dual_profitable and dual_net > inc_net)
+            or tot_reth != 0
+            or bundle["skip_reason"] != f"external_incumbent_preserved:{selected}"
+            or plan["anti_self_bid_reason"] != exp_reason
+        ):
+            raise ValueError(f"{label}.plan external incumbent semantic invariants failed")
+
+
+def _build_dual_deep_shadow_summary(doc: Mapping[str, Any]) -> dict[str, Any]:
+    blk = doc["block_binding"]
+    prov = doc["provenance"]
+    params = doc["parameters"]
+    plan = doc["plan"]
+    bundle = doc["shadow_bundle"]
+    tel = doc["telemetry"]
+    return {
+        "chain_id": blk["chain_id"],
+        "block_number": blk["block_number"],
+        "block_hash": blk["block_hash"],
+        "same_block_verified": True,
+        "effective_base_fee_wei": str(blk["effective_base_fee_wei"]),
+        "exchange_rate_wad": str(blk["exchange_rate_wad"]),
+        "deadline": blk["deadline"],
+        "capture_mode": prov["capture_mode"],
+        "capture_requests_used": prov["capture_requests_used"],
+        "rpc_cost_usd_micros": 0,
+        "compute_backend": prov["compute_backend"],
+        "rust_kernel_used": prov["rust_kernel_used"],
+        "python_parity_verified": prov["python_parity_verified"],
+        "surge_deposit_eth_wei": str(params["surge_deposit_eth_wei"]),
+        "selected_plan": plan["selected_plan"],
+        "tx_count": bundle["tx_count"],
+        "selected_net_profit_wei": str(plan["selected_net_profit_wei"]),
+        "dual_2tx_gain_vs_incumbent_wei": str(plan["dual_2tx_gain_vs_incumbent_wei"]),
+        "incumbent_single_tx_route": plan["incumbent_single_tx_route"],
+        "ekubo_share_bps": plan["ekubo_share_bps"],
+        "wsteth_share_bps": plan["wsteth_share_bps"],
+        "policy_max_bribe_wei": str(plan["policy_max_bribe_wei"]),
+        "bribe_allocation_policy": bundle["bribe_allocation_policy"],
+        "total_bribe_wei": str(bundle["total_bribe_wei"]),
+        "disjoint_pools_verified": True,
+        "pool_intersection_count": 0,
+        "anti_self_bid_passed": True,
+        "self_bid_collisions_admitted": 0,
+        "total_estimated_gas": bundle["total_estimated_gas"],
+        "total_calldata_bytes": bundle["total_calldata_bytes"],
+        "bundle_calldata_sha256": bundle["bundle_calldata_sha256"],
+        "skip_reason": bundle["skip_reason"],
+        "unsigned_only": True,
+        "raw_signed_tx_present": False,
+        "broadcast_attempted": False,
+        "rust_plan_us": tel["rust_plan_us"],
+        "ledger_admit_us": tel["ledger_admit_us"],
+        "calldata_encode_us": tel["calldata_encode_us"],
+        "total_compute_us": tel["total_compute_us"],
+    }
+
+
+def _ingest_reth_dual_deep_shadow_bundle(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth dual deep shadow bundle"
+    )
+    _require_nested_non_authority(
+        doc, "reth dual deep shadow bundle", require_direct_gate_false=True
+    )
+    _require_locked_non_authority(doc, "reth dual deep shadow bundle")
+    label = "reth_dual_deep_shadow_bundle"
+    if doc.get("schema") != _DUAL_DEEP_SHADOW_BUNDLE_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_DUAL_DEEP_SHADOW_BUNDLE_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("unsigned_only") is not True
+        or doc.get("raw_signed_tx_present") is not False
+        or doc.get("broadcast_attempted") is not False
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock unsigned/shadow/zero-broadcast/USD-0")
+    if not verify_dual_deep_2tx_shadow_bundle_report(doc):
+        raise ValueError(f"{label} failed fail-closed 2-tx shadow bundle verification")
+    _verify_dual_deep_shadow_plan_semantics(doc, label)
+
+    return {
+        "available": True,
+        **copy.deepcopy(doc),
+        "summary": _build_dual_deep_shadow_summary(doc),
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -10912,6 +11212,7 @@ def run_radar(
     reth_wsteth_pools_snapshot_json: Path | None = None,
     reth_saturn_unlock_calendar_json: Path | None = None,
     reth_dual_deep_multiblock_json: Path | None = None,
+    reth_dual_deep_shadow_bundle_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -11038,6 +11339,11 @@ def run_radar(
         if reth_dual_deep_multiblock_json is not None
         else None
     )
+    reth_dual_deep_shadow_bundle_report = (
+        _ingest_reth_dual_deep_shadow_bundle(reth_dual_deep_shadow_bundle_json)
+        if reth_dual_deep_shadow_bundle_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -11130,6 +11436,8 @@ def run_radar(
         report["reth_saturn_unlock_calendar"] = reth_saturn_unlock_calendar_report
     if reth_dual_deep_multiblock_report is not None:
         report["reth_dual_deep_multiblock"] = reth_dual_deep_multiblock_report
+    if reth_dual_deep_shadow_bundle_report is not None:
+        report["reth_dual_deep_shadow_bundle"] = reth_dual_deep_shadow_bundle_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -11208,6 +11516,10 @@ def run_radar(
         ]
     if reth_dual_deep_multiblock_report is not None:
         manifest["reth_dual_deep_multiblock_sha256"] = reth_dual_deep_multiblock_report[
+            "report_sha256"
+        ]
+    if reth_dual_deep_shadow_bundle_report is not None:
+        manifest["reth_dual_deep_shadow_bundle_sha256"] = reth_dual_deep_shadow_bundle_report[
             "report_sha256"
         ]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
@@ -11445,6 +11757,15 @@ def build_parser() -> argparse.ArgumentParser:
             "report JSON (oasis.reth-dual-deep-multiblock-replay.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-dual-deep-shadow-bundle-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed read-only single-block disjoint dual-deep 2-tx unsigned shadow "
+            "bundle report JSON (oasis.reth-dual-deep-2tx-shadow-bundle.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -11485,6 +11806,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_wsteth_pools_snapshot_json=args.reth_wsteth_pools_snapshot_json,
             reth_saturn_unlock_calendar_json=args.reth_saturn_unlock_calendar_json,
             reth_dual_deep_multiblock_json=args.reth_dual_deep_multiblock_json,
+            reth_dual_deep_shadow_bundle_json=args.reth_dual_deep_shadow_bundle_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)

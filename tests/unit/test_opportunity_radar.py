@@ -23,8 +23,33 @@ from oasis_agent.fastpath.reth_dual_deep_multiblock import (
     aggregate_dual_deep_2tx_drills,
     verify_dual_deep_multiblock_replay_report,
 )
+from oasis_agent.fastpath.reth_dual_deep_shadow import (
+    CAPTURE_MODE_LIVE_MULTICALL3 as DUAL_DEEP_SHADOW_CAPTURE_LIVE,
+)
+from oasis_agent.fastpath.reth_dual_deep_shadow import (
+    CAPTURE_MODE_OFFLINE as DUAL_DEEP_SHADOW_CAPTURE_OFFLINE,
+)
+from oasis_agent.fastpath.reth_dual_deep_shadow import (
+    SHADOW_BUNDLE_SCHEMA as DUAL_DEEP_SHADOW_BUNDLE_SCHEMA,
+)
+from oasis_agent.fastpath.reth_dual_deep_shadow import (
+    build_dual_deep_2tx_shadow_bundle,
+    verify_dual_deep_2tx_shadow_bundle_report,
+)
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     REPORT_SCHEMA as DUAL_DEEP_WHALE_SCHEMA,
+)
+from oasis_agent.fastpath.reth_dual_deep_whale import (
+    STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX as DUAL_DEEP_SHADOW_PLAN_2TX,
+)
+from oasis_agent.fastpath.reth_dual_deep_whale import (
+    STRATEGY_EKUBO_DIRECT_ONLY as DUAL_DEEP_SHADOW_PLAN_EKUBO,
+)
+from oasis_agent.fastpath.reth_dual_deep_whale import (
+    STRATEGY_WSTETH_TWO_HOP_ONLY as DUAL_DEEP_SHADOW_PLAN_WSTETH,
+)
+from oasis_agent.fastpath.reth_dual_deep_whale import (
+    WINNER_NONE_PROFITABLE as DUAL_DEEP_SHADOW_PLAN_NONE,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     analyze_dual_deep_whale_splits,
@@ -159,6 +184,27 @@ from .test_probe_reth_wsteth_pools_snapshot import (
 )
 from .test_reth_dual_deep_multiblock import (
     _build_verified_drill_report as _build_w53_verified_drill,
+)
+from .test_reth_dual_deep_shadow import (
+    PINNED_BASE_FEE_WEI as _W54_PINNED_BASE_FEE_WEI,
+)
+from .test_reth_dual_deep_shadow import (
+    PINNED_BLOCK as _W54_PINNED_BLOCK,
+)
+from .test_reth_dual_deep_shadow import (
+    PINNED_BLOCK_HASH as _W54_PINNED_BLOCK_HASH,
+)
+from .test_reth_dual_deep_shadow import (
+    _make_cl_probe as _make_w54_cl_probe,
+)
+from .test_reth_dual_deep_shadow import (
+    _make_osaka_whale_drill as _make_w54_osaka_drill,
+)
+from .test_reth_dual_deep_shadow import (
+    _make_perf_clock as _make_w54_perf_clock,
+)
+from .test_reth_dual_deep_shadow import (
+    _make_wsteth_pools_snapshot as _make_w54_wsteth_pools,
 )
 from .test_reth_saturn_unlock_calendar import (
     MAINNET_HEAD_SLOT as _CAL_HEAD_SLOT,
@@ -10117,6 +10163,387 @@ def test_opportunity_radar_refuses_tampered_wave53_dual_deep_multiblock(
             "--bench-iters",
             "5",
             "--reth-dual-deep-multiblock-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave54_dual_deep_shadow_bundle_reports() -> dict[str, dict[str, Any]]:
+    """Build genuine sealed Wave 54 25th shadow bundle reports across all plan modes."""
+    eth = 10**18
+    gwei = 10**9
+    ek_tick = -145_500
+    active_lower = (ek_tick // 1_000) * 1_000
+    deltas = [
+        {"tick": active_lower - 2_000, "liquidity_net": str(10_000 * eth)},
+        {"tick": active_lower - 1_000, "liquidity_net": str(10_000 * eth)},
+        {"tick": active_lower, "liquidity_net": str(40_000 * eth)},
+    ]
+    probe = _make_w54_cl_probe(
+        ekubo_liquidity=60_000 * eth,
+        ekubo_tick=ek_tick,
+        ekubo_tick_deltas=deltas,
+    )
+    pools = _make_w54_wsteth_pools(multi_v4=True)
+    drill = _make_w54_osaka_drill(ekubo_0d_gas=221_400, wsteth_0d_gas=331_800)
+
+    dual_live = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        osaka_whale_drill=drill,
+        bridge=None,
+        allow_python_fallback=True,
+        surge_deposit_eth_wei=109 * eth,
+        deadline_offset_s=36,
+        slippage_bps=25,
+        bribe_share_bps=9_000,
+        capture_mode=DUAL_DEEP_SHADOW_CAPTURE_LIVE,
+        capture_requests_used=8,
+        capture_rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        perf_counter_ns=_make_w54_perf_clock(),
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(dual_live)
+    assert dual_live["plan"]["selected_plan"] == DUAL_DEEP_SHADOW_PLAN_2TX
+    assert dual_live["shadow_bundle"]["total_calldata_bytes"] == 264
+
+    ekubo_1tx = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        bridge=None,
+        allow_python_fallback=True,
+        surge_deposit_eth_wei=5 * eth,
+        base_fee_wei=20 * gwei,
+        capture_mode=DUAL_DEEP_SHADOW_CAPTURE_OFFLINE,
+        capture_requests_used=0,
+        perf_counter_ns=_make_w54_perf_clock(),
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(ekubo_1tx)
+    assert ekubo_1tx["plan"]["selected_plan"] == DUAL_DEEP_SHADOW_PLAN_EKUBO
+    assert ekubo_1tx["shadow_bundle"]["total_calldata_bytes"] == 100
+
+    probe_exp_ek = _make_w54_cl_probe(ekubo_tick=-168_000, ekubo_liquidity=5_000 * eth)
+    wsteth_1tx = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe_exp_ek,
+        wsteth_pools=pools,
+        bridge=None,
+        allow_python_fallback=True,
+        surge_deposit_eth_wei=10 * eth,
+        base_fee_wei=_W54_PINNED_BASE_FEE_WEI,
+        perf_counter_ns=_make_w54_perf_clock(),
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(wsteth_1tx)
+    assert wsteth_1tx["plan"]["selected_plan"] == DUAL_DEEP_SHADOW_PLAN_WSTETH
+    assert wsteth_1tx["shadow_bundle"]["total_calldata_bytes"] == 164
+
+    dual_net = dual_live["plan"]["dual_2tx_net_profit_wei"]
+    ext_tie = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        osaka_whale_drill=drill,
+        bridge=None,
+        allow_python_fallback=True,
+        surge_deposit_eth_wei=109 * eth,
+        single_tx_best_net_profit_wei=dual_net,
+        single_tx_incumbent_route="light_inventory",
+        perf_counter_ns=_make_w54_perf_clock(),
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(ext_tie)
+    assert ext_tie["plan"]["selected_plan"] == "light_inventory"
+    assert ext_tie["shadow_bundle"]["tx_count"] == 0
+
+    none_prof = build_dual_deep_2tx_shadow_bundle(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        bridge=None,
+        allow_python_fallback=True,
+        surge_deposit_eth_wei=24 * eth,
+        base_fee_wei=50_000 * gwei,
+        perf_counter_ns=_make_w54_perf_clock(),
+    )
+    assert verify_dual_deep_2tx_shadow_bundle_report(none_prof)
+    assert none_prof["plan"]["selected_plan"] == DUAL_DEEP_SHADOW_PLAN_NONE
+    assert none_prof["shadow_bundle"]["tx_count"] == 0
+
+    return {
+        "dual_live": dual_live,
+        "ekubo_1tx": ekubo_1tx,
+        "wsteth_1tx": wsteth_1tx,
+        "ext_tie": ext_tie,
+        "none_prof": none_prof,
+    }
+
+
+def test_opportunity_radar_ingests_wave54_25th_dual_deep_shadow_bundle_artifact(
+    tmp_path: Path,
+) -> None:
+    samples = _sample_wave54_dual_deep_shadow_bundle_reports()
+    mb_preserve, _ = _sample_wave53_dual_deep_multiblock_reports()
+    mb_path = tmp_path / "dual_deep_multiblock.json"
+    mb_path.write_bytes(canonical_json(mb_preserve))
+
+    # 1. Verify parser exposes all 25 optional artifact flags (9 base + 25 = 34 manifest keys max).
+    parser_flags = [
+        opt
+        for action in radar_mod.build_parser()._actions
+        for opt in action.option_strings
+        if opt.endswith("-json")
+    ]
+    assert len(parser_flags) == 25
+    assert "--reth-dual-deep-shadow-bundle-json" in parser_flags
+
+    # 2. Ingest 25th artifact (live_same_block_multicall3, 8 RPCs, dual_deep_sequential_2tx, 264 B)
+    #    alongside 24th multiblock artifact and verify manifest expands cleanly by +1 key.
+    live_path = tmp_path / "shadow_bundle_live.json"
+    live_path.write_bytes(canonical_json(samples["dual_live"]))
+
+    out_24 = tmp_path / "radar-w54-with-24th-only"
+    code_24 = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_24),
+            "--now-ms",
+            "1795700000000",
+            "--bench-iters",
+            "5",
+            "--reth-dual-deep-multiblock-json",
+            str(mb_path),
+        ]
+    )
+    assert code_24 == 0
+    manifest_24 = json.loads((out_24 / "evidence_manifest.json").read_bytes())
+
+    out_25 = tmp_path / "radar-w54-with-24th-and-25th"
+    code_25 = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_25),
+            "--now-ms",
+            "1795700000000",
+            "--bench-iters",
+            "5",
+            "--reth-dual-deep-multiblock-json",
+            str(mb_path),
+            "--reth-dual-deep-shadow-bundle-json",
+            str(live_path),
+        ]
+    )
+    assert code_25 == 0
+    manifest_25 = json.loads((out_25 / "evidence_manifest.json").read_bytes())
+    report_25 = json.loads((out_25 / "radar_report.json").read_bytes())
+    assert len(manifest_25) == len(manifest_24) + 1
+    assert (
+        manifest_25["reth_dual_deep_shadow_bundle_sha256"] == samples["dual_live"]["report_sha256"]
+    )
+
+    sec = report_25["reth_dual_deep_shadow_bundle"]
+    assert sec["available"] is True
+    assert sec["schema"] == DUAL_DEEP_SHADOW_BUNDLE_SCHEMA
+    assert sec["report_sha256"] == samples["dual_live"]["report_sha256"]
+    assert sec["shadow_only"] is True
+    assert sec["unsigned_only"] is True
+    assert sec["raw_signed_tx_present"] is False
+    assert sec["broadcast_attempted"] is False
+    assert sec["rpc_cost_usd_micros"] == 0
+    assert sec["execution_eligible"] is False
+    assert sec["release_permitted"] is False
+    assert sec["promotion_evaluated"] is False
+    assert sec["counts_toward_direct_5bps_gate"] is False
+    underlying = {k: v for k, v in sec.items() if k not in ("available", "summary")}
+    assert verify_dual_deep_2tx_shadow_bundle_report(underlying) is True
+
+    summary = sec["summary"]
+    assert summary["block_number"] == _W54_PINNED_BLOCK
+    assert summary["block_hash"] == _W54_PINNED_BLOCK_HASH
+    assert summary["capture_mode"] == DUAL_DEEP_SHADOW_CAPTURE_LIVE
+    assert summary["capture_requests_used"] == 8
+    assert summary["rpc_cost_usd_micros"] == 0
+    assert summary["selected_plan"] == DUAL_DEEP_SHADOW_PLAN_2TX
+    assert summary["tx_count"] == 2
+    assert summary["total_calldata_bytes"] == 264
+    assert summary["disjoint_pools_verified"] is True
+    assert summary["self_bid_collisions_admitted"] == 0
+    assert summary["unsigned_only"] is True
+    assert summary["raw_signed_tx_present"] is False
+    assert summary["broadcast_attempted"] is False
+    assert summary["total_compute_us"] >= (
+        summary["rust_plan_us"] + summary["ledger_admit_us"] + summary["calldata_encode_us"]
+    )
+
+    # 3. Single-tx (100 B / 164 B), external incumbent tie, and none_profitable all ingest cleanly.
+    for variant_name, expected_bytes in (
+        ("ekubo_1tx", 100),
+        ("wsteth_1tx", 164),
+        ("ext_tie", 0),
+        ("none_prof", 0),
+    ):
+        var_path = tmp_path / f"shadow_{variant_name}.json"
+        var_path.write_bytes(canonical_json(samples[variant_name]))
+        out_var = tmp_path / f"radar-w54-{variant_name}"
+        code_var = radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_var),
+                "--now-ms",
+                "1795700000000",
+                "--bench-iters",
+                "5",
+                "--reth-dual-deep-shadow-bundle-json",
+                str(var_path),
+            ]
+        )
+        assert code_var == 0, variant_name
+        rep_var = json.loads((out_var / "radar_report.json").read_bytes())
+        assert (
+            rep_var["reth_dual_deep_shadow_bundle"]["summary"]["total_calldata_bytes"]
+            == expected_bytes
+        )
+
+    # 4. Legacy omission: omitting 25th flag leaves keys absent from report & manifest.
+    out_legacy = tmp_path / "radar-w54-legacy-omitted"
+    code_legacy = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_legacy),
+            "--now-ms",
+            "1795700000000",
+            "--bench-iters",
+            "5",
+        ]
+    )
+    assert code_legacy == 0
+    legacy_manifest = json.loads((out_legacy / "evidence_manifest.json").read_bytes())
+    legacy_report = json.loads((out_legacy / "radar_report.json").read_bytes())
+    assert "reth_dual_deep_shadow_bundle_sha256" not in legacy_manifest
+    assert "reth_dual_deep_shadow_bundle" not in legacy_report
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "missing_file",
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "unlock_nested_bundle_exec_eligible",
+        "shadow_false",
+        "unsigned_false",
+        "raw_signed_tx_true",
+        "broadcast_attempted_true",
+        "nonzero_rpc_cost",
+        "float_total_compute_us",
+        "resealed_selected_net_profit_wei",
+        "resealed_disjoint_pools_false",
+        "resealed_self_bid_collision_admitted",
+        "resealed_total_calldata_bytes",
+        "resealed_total_compute_us_underflow",
+        "resealed_tx1_calldata_byte_flip",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave54_dual_deep_shadow_bundle(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    samples = _sample_wave54_dual_deep_shadow_bundle_reports()
+    report = copy.deepcopy(samples["dual_live"])
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    artifact_path = tmp_path / f"bad_w54_sb_{tamper_case}.json"
+
+    if tamper_case == "missing_file":
+        pass
+    elif tamper_case == "bad_sha256":
+        report["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(report))
+    elif tamper_case == "float_total_compute_us":
+        raw = canonical_json(report)
+        tot_us = report["telemetry"]["total_compute_us"]
+        artifact_path.write_bytes(
+            raw.replace(
+                f'"total_compute_us":{tot_us}'.encode(),
+                f'"total_compute_us":{tot_us}.5'.encode(),
+                1,
+            )
+        )
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-dual-deep-2tx-shadow-bundle.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_release_permitted":
+            body["release_permitted"] = True
+        elif tamper_case == "unlock_promotion_evaluated":
+            body["promotion_evaluated"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "unlock_nested_bundle_exec_eligible":
+            body["shadow_bundle"]["execution_eligible"] = True
+        elif tamper_case == "shadow_false":
+            body["shadow_only"] = False
+        elif tamper_case == "unsigned_false":
+            body["unsigned_only"] = False
+        elif tamper_case == "raw_signed_tx_true":
+            body["raw_signed_tx_present"] = True
+        elif tamper_case == "broadcast_attempted_true":
+            body["broadcast_attempted"] = True
+        elif tamper_case == "nonzero_rpc_cost":
+            body["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "resealed_selected_net_profit_wei":
+            plan = body["plan"]
+            plan["selected_net_profit_wei"] += 1
+            plan["dual_2tx_net_profit_wei"] += 1
+            plan["dual_2tx_gain_vs_incumbent_wei"] += 1
+            body["anti_self_bid_ledger"]["incumbent_dominance_check"][
+                "challenger_net_profit_wei"
+            ] += 1
+            plan_body = {k: v for k, v in plan.items() if k != "plan_sha256"}
+            new_plan_sha = sha256_hex(canonical_json(plan_body))
+            plan["plan_sha256"] = new_plan_sha
+            body["provenance"]["plan_sha256"] = new_plan_sha
+        elif tamper_case == "resealed_disjoint_pools_false":
+            body["anti_self_bid_ledger"]["disjoint_pools_verified"] = False
+        elif tamper_case == "resealed_self_bid_collision_admitted":
+            body["anti_self_bid_ledger"]["self_bid_collisions_admitted"] = 1
+        elif tamper_case == "resealed_total_calldata_bytes":
+            body["shadow_bundle"]["total_calldata_bytes"] = 260
+        elif tamper_case == "resealed_total_compute_us_underflow":
+            body["telemetry"]["rust_plan_us"] = body["telemetry"]["total_compute_us"] + 1
+        elif tamper_case == "resealed_tx1_calldata_byte_flip":
+            raw1 = bytearray.fromhex(body["shadow_bundle"]["transactions"][0]["calldata_hex"][2:])
+            raw1[-1] ^= 0x01
+            body["shadow_bundle"]["transactions"][0]["calldata_hex"] = "0x" + raw1.hex()
+            body["shadow_bundle"]["transactions"][0]["calldata_sha256"] = sha256_hex(bytes(raw1))
+            body["shadow_bundle"]["bundle_calldata_sha256"] = sha256_hex(
+                canonical_json(
+                    [tx["calldata_sha256"] for tx in body["shadow_bundle"]["transactions"]]
+                )
+            )
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w54_sb_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795700000000",
+            "--bench-iters",
+            "5",
+            "--reth-dual-deep-shadow-bundle-json",
             str(artifact_path),
         ]
     )

@@ -43,6 +43,7 @@ from .test_server_radar_api import (
     _valid_reth_deposit_probe,
     _valid_reth_dual_deep_2tx_drill,
     _valid_reth_dual_deep_multiblock,
+    _valid_reth_dual_deep_shadow_bundle,
     _valid_reth_dual_deep_whale,
     _valid_reth_eip4895_probe,
     _valid_reth_inflow_backtest,
@@ -5326,6 +5327,285 @@ for (const bad of badBundles) {
         text=True,
         input=json.dumps(
             {"w53": w53_bundle, "w53Rev": w53_rev_bundle, "w52Legacy": w52_legacy_bundle}
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave54_dual_deep_shadow_bundle_renders_pure_dom_and_clears_on_tamper(
+    tmp_path: Path,
+) -> None:
+    """Wave 54 25th artifact passes node --check, 0 innerHTML, renders card & clears stale DOM."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    radar_js_path = Path(__file__).parents[2] / "src/oasis_agent/server/static/radar.js"
+    syntax = subprocess.run(
+        [node, "--check", str(radar_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 1. Wave 54 bundle with live 8-call 2-tx shadow bundle (264 B) alongside Wave 53 multiblock.
+    w54_report = _v2_report()
+    w54_report["reth_dual_deep_multiblock"] = _valid_reth_dual_deep_multiblock(review_verdict=False)
+    w54_report["reth_dual_deep_shadow_bundle"] = _valid_reth_dual_deep_shadow_bundle(
+        variant="dual_live"
+    )
+    w54_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w54-live",
+        w54_report,
+        manifest_overrides={
+            "reth_dual_deep_multiblock_sha256": w54_report["reth_dual_deep_multiblock"][
+                "report_sha256"
+            ],
+            "reth_dual_deep_shadow_bundle_sha256": w54_report["reth_dual_deep_shadow_bundle"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w54_dir) as client:
+        w54_live_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Wave 54 offline single-tx Ekubo (100 B) variant.
+    w54_ek_report = _v2_report()
+    w54_ek_report["reth_dual_deep_shadow_bundle"] = _valid_reth_dual_deep_shadow_bundle(
+        variant="ekubo_1tx"
+    )
+    w54_ek_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w54-ekubo",
+        w54_ek_report,
+        manifest_overrides={
+            "reth_dual_deep_shadow_bundle_sha256": w54_ek_report["reth_dual_deep_shadow_bundle"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w54_ek_dir) as client:
+        w54_ek_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Wave 54 none_profitable (0 tx, 0 B, bundle_calldata_sha256=null) variant.
+    w54_none_report = _v2_report()
+    w54_none_report["reth_dual_deep_shadow_bundle"] = _valid_reth_dual_deep_shadow_bundle(
+        variant="none_prof"
+    )
+    w54_none_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w54-none",
+        w54_none_report,
+        manifest_overrides={
+            "reth_dual_deep_shadow_bundle_sha256": w54_none_report["reth_dual_deep_shadow_bundle"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w54_none_dir) as client:
+        w54_none_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 4. Legacy Wave 53 bundle omitting 25th artifact.
+    w53_legacy_report = _v2_report()
+    w53_legacy_report["reth_dual_deep_multiblock"] = _valid_reth_dual_deep_multiblock(
+        review_verdict=False
+    )
+    w53_legacy_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w54-legacy-w53",
+        w53_legacy_report,
+        manifest_overrides={
+            "reth_dual_deep_multiblock_sha256": w53_legacy_report["reth_dual_deep_multiblock"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w53_legacy_dir) as client:
+        w53_legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {parseJsonExact} from './core.js';
+import {loadRadar} from './radar.js';
+
+const {w54Live, w54Ek, w54None, w53Legacy} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = parseJsonExact(w54Live['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalyst-status', 'catalysts', 'portfolio', 'engines',
+].map(text).join('\n');
+
+let bundle = w54Live;
+globalThis.fetch = async path => {
+  const payload = bundle[path];
+  if (payload === 503) {
+    return new Response(
+      JSON.stringify({detail: 'opportunity radar bundle unavailable or corrupt'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}},
+    );
+  }
+  return new Response(payload, {status: 200, headers: {'Content-Type': 'application/json'}});
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = parseJsonExact(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = parseJsonExact(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w54Pattern = new RegExp([
+  'Dual-Deep 2-tx Shadow Bundle \\(Block / Plan / Profit\\)',
+  'Dual-Deep 2-tx Shadow Bundle \\(Split / Ledger / Calldata\\)',
+  'Dual-Deep 2-tx Shadow Bundle \\(Hot-Path Compute\\)',
+  'Dual-Deep 2-tx Shadow Bundle Calldata',
+].join('|'));
+
+// 1. Valid Wave 54 live 8-call 2-tx shadow bundle renders pure-DOM cards, details, and rows.
+await loadRadar();
+const stats = text('reth-stats');
+assert.match(stats, /Dual-Deep 2-tx Shadow Bundle \(Block \/ Plan \/ Profit\)/);
+assert.match(stats, /blk 26,747,144 \(0xcecececece/);
+assert.match(stats, /live_same_block_multicall3 \(8 RPCs, USD 0\)/);
+assert.match(stats, /plan=dual_deep_sequential_2tx \(2 tx\)/);
+assert.match(stats, /Dual-Deep 2-tx Shadow Bundle \(Split \/ Ledger \/ Calldata\)/);
+assert.match(stats, /Ekubo \/ .* wstETH/);
+assert.match(stats, /AntiSelfBidLedger disjoint=true \(collisions=0\)/);
+assert.match(stats, /264 B unsigned/);
+assert.match(stats, /unsigned_only=true, raw_signed_tx_present=false, broadcast_attempted=false/);
+assert.match(stats, /Dual-Deep 2-tx Shadow Bundle \(Hot-Path Compute\)/);
+assert.match(stats, /rust_plan_us=\d+, ledger_admit_us=\d+, calldata_encode_us=\d+/);
+assert.match(
+  text('reth-detail'),
+  /Dual-Deep 2-tx Shadow Bundle \[shadow_only \/ non-direct-gate\]/,
+);
+assert.match(
+  text('reth-detail'),
+  /Dual-Deep 2-tx Shadow Bundle Calldata, Ledger & Compute:/,
+);
+assert.match(text('reth-gates'), /Dual-Deep 2-tx Shadow Bundle \(Block \/ Plan \/ Profit\)/);
+assert.match(text('reth-gates'), /264 B unsigned/);
+
+// 2. Offline 1-tx Ekubo (100 B) variant renders cleanly.
+bundle = w54Ek;
+await loadRadar();
+assert.match(text('reth-stats'), /offline_snapshots \(0 RPCs, USD 0\)/);
+assert.match(text('reth-stats'), /plan=ekubo_direct_only \(1 tx\)/);
+assert.match(text('reth-stats'), /100 B unsigned/);
+
+// 3. none_profitable (0 tx, 0 B) variant renders cleanly.
+bundle = w54None;
+await loadRadar();
+assert.match(text('reth-stats'), /plan=none_profitable \(0 tx\)/);
+assert.match(text('reth-stats'), /0 B unsigned/);
+
+// 4. Legacy Wave 53 bundle omits all 25th shadow bundle labels cleanly (no stale DOM).
+bundle = w53Legacy;
+await loadRadar();
+assert.doesNotMatch(details(), w54Pattern);
+assert.match(text('reth-stats'), /Dual-Deep 2-tx Multi-Block/);
+
+// 5. Fail-closed tamper & 503 matrix wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => {
+    m.schema = 'oasis.reth-dual-deep-2tx-shadow-bundle.v99';
+  }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => { m.execution_eligible = true; }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => { m.release_permitted = true; }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => { m.promotion_evaluated = true; }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => {
+    m.counts_toward_direct_5bps_gate = true;
+  }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => { m.shadow_only = false; }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => { m.unsigned_only = false; }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => { m.raw_signed_tx_present = true; }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => { m.broadcast_attempted = true; }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => {
+    m.plan.selected_net_profit_wei = '999999999999999999999';
+  }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => {
+    m.anti_self_bid_ledger.disjoint_pools_verified = false;
+  }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => {
+    m.anti_self_bid_ledger.self_bid_collisions_admitted = 1;
+  }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => {
+    m.shadow_bundle.total_calldata_bytes = 260;
+  }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => {
+    m.telemetry.rust_plan_us = m.telemetry.total_compute_us + 1;
+  }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => {
+    m.telemetry.total_compute_us = m.telemetry.total_compute_us + 0.5;
+  }),
+  mutateAllThree(w54Live, 'reth_dual_deep_shadow_bundle', m => {
+    m.summary.total_calldata_bytes = 260;
+  }),
+  mutateOne(w54Live, 'summary', 'reth_dual_deep_shadow_bundle', m => {
+    m.summary.selected_plan = 'ekubo_direct_only';
+  }),
+  {...w54Live, [rethBurnPath]: 503},
+];
+for (const bad of badBundles) {
+  bundle = w54Live;
+  await loadRadar();
+  assert.match(text('reth-stats'), /Dual-Deep 2-tx Shadow Bundle \(Block \/ Plan \/ Profit\)/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w54Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w54Live": w54_live_bundle,
+                "w54Ek": w54_ek_bundle,
+                "w54None": w54_none_bundle,
+                "w53Legacy": w53_legacy_bundle,
+            }
         ),
         capture_output=True,
         timeout=10,
