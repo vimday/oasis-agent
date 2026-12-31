@@ -33,13 +33,16 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
     DEFAULT_BASE_FEES_WEI,
     DEFAULT_BRIBE_SHARE_BPS,
     DEFAULT_EKUBO_0D_GAS,
+    DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
     DEFAULT_MIN_NET_PROFIT_WEI,
     DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI,
     DEFAULT_SEQUENTIAL_2TX_GAS,
     DEFAULT_SPLIT_GRID_STEPS,
     DEFAULT_SURGE_DEPOSITS_ETH_WEI,
+    DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
     DEFAULT_WSTETH_TWO_HOP_0D_GAS,
     DUAL_DEEP_2TX_PLAN_SCHEMA,
+    MAX_PER_CROSSED_TICK_GAS,
     OSAKA_WHALE_DRILL_SCHEMA,
     RUST_DUAL_DEEP_2TX_SCHEMA,
     STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL,
@@ -50,8 +53,10 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
     analyze_dual_deep_whale_splits,
     build_rust_dual_deep_2tx_request,
     evaluate_dual_deep_whale_splits_rust,
+    render_dual_deep_whale_markdown,
     seal_wsteth_pools_snapshot,
     select_single_vs_dual_deep_2tx_plan,
+    verify_dual_deep_whale_report,
 )
 from oasis_agent.fastpath.reth_split_backtest import PROBE_SCHEMA, compute_probe_report_sha256
 from oasis_agent.fastpath.reth_wsteth_hop import (
@@ -1171,3 +1176,550 @@ def test_rust_vs_python_0_wei_parity_32_ekubo_30_univ4_multitick_and_latency(
     assert ffi_30cell_ms < 2.5, (
         f"expected 30-cell matrix pure Rust FFI p50 < 2.5 ms, got {ffi_30cell_ms:.3f} ms"
     )
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 56 Track 2: Cross-tick sensitive dynamic gas calibration (0-wei parity)
+# ---------------------------------------------------------------------------
+
+
+def test_cross_tick_dynamic_gas_default_zero_bit_identical_and_no_extra_keys(
+    bridge: FastpathBridge,
+) -> None:
+    """Default 0 (omitted or explicit) produces bit-identical JSON and hashes with zero new keys."""
+    assert DEFAULT_EKUBO_PER_CROSSED_TICK_GAS == 0
+    assert DEFAULT_WSTETH_PER_CROSSED_TICK_GAS == 0
+    assert MAX_PER_CROSSED_TICK_GAS == 200_000
+
+    probe, pools = _make_32_ekubo_30_univ4_fixtures()
+
+    rust_omitted = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=probe,
+        wsteth_pools=pools,
+        verify_python_parity=True,
+    )
+    rust_explicit_zero = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=probe,
+        wsteth_pools=pools,
+        ekubo_per_crossed_tick_gas=0,
+        wsteth_per_crossed_tick_gas=0,
+        verify_python_parity=True,
+    )
+    assert rust_explicit_zero == rust_omitted
+    assert rust_explicit_zero["result_sha256"] == rust_omitted["result_sha256"]
+
+    # Direct FFI call passing explicit 0 values must ALSO produce bit-identical output & hash.
+    wire_explicit = build_rust_dual_deep_2tx_request(cl_probe=probe, wsteth_pools=pools)
+    assert "ekubo_per_crossed_tick_gas" not in wire_explicit
+    assert "wsteth_per_crossed_tick_gas" not in wire_explicit
+    wire_with_zeros = {
+        **wire_explicit,
+        "ekubo_per_crossed_tick_gas": 0,
+        "wsteth_per_crossed_tick_gas": 0,
+    }
+    direct_zero = bridge.evaluate_reth_dual_deep_2tx(wire_with_zeros)
+    assert direct_zero == rust_omitted
+    assert direct_zero["result_sha256"] == rust_omitted["result_sha256"]
+
+    py_omitted = analyze_dual_deep_whale_splits(cl_probe=probe, wsteth_pools=pools)
+    py_explicit_zero = analyze_dual_deep_whale_splits(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        ekubo_per_crossed_tick_gas=0,
+        wsteth_per_crossed_tick_gas=0,
+    )
+    assert py_explicit_zero == py_omitted
+    assert py_explicit_zero["report_sha256"] == py_omitted["report_sha256"]
+    assert verify_dual_deep_whale_report(py_omitted) is True
+
+    # Zero new serialized keys when both per-tick gas params are 0.
+    assert "ekubo_per_crossed_tick_gas" not in rust_omitted["parameters"]
+    assert "wsteth_per_crossed_tick_gas" not in rust_omitted["parameters"]
+    assert "ekubo_per_crossed_tick_gas" not in py_omitted["parameters"]
+    assert "wsteth_per_crossed_tick_gas" not in py_omitted["parameters"]
+    assert "ekubo_per_crossed_tick_gas" not in py_omitted["provenance"]["gas_calibration_source"]
+    assert "wsteth_per_crossed_tick_gas" not in py_omitted["provenance"]["gas_calibration_source"]
+    sample_strats = rust_omitted["per_surge_results"][0]["regimes"][0]["strategies"]
+    for s_entry in sample_strats.values():
+        assert "wsteth_ticks_crossed" not in s_entry
+
+    plan_omitted = select_single_vs_dual_deep_2tx_plan(
+        bridge,
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposit_eth_wei=72 * WAD,
+        base_fee_wei=200_000_000,
+    )
+    plan_zero = select_single_vs_dual_deep_2tx_plan(
+        bridge,
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposit_eth_wei=72 * WAD,
+        base_fee_wei=200_000_000,
+        ekubo_per_crossed_tick_gas=0,
+        wsteth_per_crossed_tick_gas=0,
+    )
+    assert plan_zero == plan_omitted
+    assert plan_zero["plan_sha256"] == plan_omitted["plan_sha256"]
+
+
+@pytest.mark.parametrize(
+    ("ek_tick_gas", "ws_tick_gas"),
+    [
+        (15_000, 18_000),
+        (15_000, 0),
+        (0, 18_000),
+    ],
+)
+def test_rust_vs_python_0_wei_parity_dynamic_cross_tick_gas_all_30_cells_and_plan(
+    bridge: FastpathBridge, ek_tick_gas: int, ws_tick_gas: int
+) -> None:
+    """Calibrated positive per-crossed-tick gas achieves 0-wei Rust == Python parity on 30 cells."""
+    probe, pools = _make_32_ekubo_30_univ4_fixtures()
+
+    rust_res = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=DEFAULT_SURGE_DEPOSITS_ETH_WEI,
+        base_fees_wei=DEFAULT_BASE_FEES_WEI,
+        ekubo_per_crossed_tick_gas=ek_tick_gas,
+        wsteth_per_crossed_tick_gas=ws_tick_gas,
+        verify_python_parity=True,
+    )
+    py_report = analyze_dual_deep_whale_splits(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=DEFAULT_SURGE_DEPOSITS_ETH_WEI,
+        base_fees_wei=DEFAULT_BASE_FEES_WEI,
+        ekubo_per_crossed_tick_gas=ek_tick_gas,
+        wsteth_per_crossed_tick_gas=ws_tick_gas,
+    )
+
+    _assert_no_floats(rust_res)
+    _assert_no_floats(py_report)
+    _assert_locked_flags(rust_res)
+    _assert_locked_flags(rust_res["summary"])
+    assert verify_dual_deep_whale_report(py_report) is True
+
+    md = render_dual_deep_whale_markdown(py_report)
+    assert f"+{ek_tick_gas:,}" in md
+    assert f"+{ws_tick_gas:,}" in md
+
+    assert rust_res["parameters"]["ekubo_per_crossed_tick_gas"] == ek_tick_gas
+    assert rust_res["parameters"]["wsteth_per_crossed_tick_gas"] == ws_tick_gas
+    assert py_report["parameters"]["ekubo_per_crossed_tick_gas"] == ek_tick_gas
+    assert py_report["parameters"]["wsteth_per_crossed_tick_gas"] == ws_tick_gas
+    assert rust_res["capacity_diagnostics"] == py_report["capacity_diagnostics"]
+    assert rust_res["per_surge_results"] == py_report["per_surge_results"]
+    assert rust_res["summary"] == py_report["summary"]
+
+    body = {k: v for k, v in rust_res.items() if k != "result_sha256"}
+    assert sha256_hex(canonical_json(body)) == rust_res["result_sha256"]
+
+    # Order-invariance check across reversed surge & base-fee inputs.
+    rust_rev = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=tuple(reversed(DEFAULT_SURGE_DEPOSITS_ETH_WEI)),
+        base_fees_wei=tuple(reversed(DEFAULT_BASE_FEES_WEI)),
+        ekubo_per_crossed_tick_gas=ek_tick_gas,
+        wsteth_per_crossed_tick_gas=ws_tick_gas,
+    )
+    assert rust_rev["result_sha256"] == rust_res["result_sha256"]
+    assert rust_rev == rust_res
+
+    # Verify exact effective gas formula on every cell & strategy.
+    saw_ek_multitick = False
+    saw_ws_multitick = False
+    for surge in rust_res["per_surge_results"]:
+        for reg in surge["regimes"]:
+            strats = reg["strategies"]
+            s_ek = strats[STRATEGY_EKUBO_DIRECT_ONLY]
+            s_ws = strats[STRATEGY_WSTETH_TWO_HOP_ONLY]
+            s_2tx = strats[STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]
+            s_1tx = strats[STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL]
+
+            assert s_ek["wsteth_ticks_crossed"] == 0
+            assert s_ws["ekubo_ticks_crossed"] == 0
+            assert s_ek["gas_used"] == (
+                DEFAULT_EKUBO_0D_GAS + s_ek["ekubo_ticks_crossed"] * ek_tick_gas
+            )
+            assert s_ws["gas_used"] == (
+                DEFAULT_WSTETH_TWO_HOP_0D_GAS + s_ws["wsteth_ticks_crossed"] * ws_tick_gas
+            )
+            assert s_2tx["ekubo_ticks_crossed"] == s_1tx["ekubo_ticks_crossed"]
+            assert s_2tx["wsteth_ticks_crossed"] == s_1tx["wsteth_ticks_crossed"]
+            extra_dual = (
+                s_2tx["ekubo_ticks_crossed"] * ek_tick_gas
+                + s_2tx["wsteth_ticks_crossed"] * ws_tick_gas
+            )
+            assert s_2tx["gas_used"] == DEFAULT_SEQUENTIAL_2TX_GAS + extra_dual
+            assert s_1tx["gas_used"] == DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS + extra_dual
+            if s_2tx["ekubo_ticks_crossed"] > 0:
+                saw_ek_multitick = True
+            if s_2tx["wsteth_ticks_crossed"] > 0:
+                saw_ws_multitick = True
+
+    assert saw_ek_multitick is True
+    assert saw_ws_multitick is True
+
+    # Parity on base_fee=0 with positive per-tick gas: effective gas still increases, gas_cost=0.
+    rust_bf0 = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=(72 * WAD,),
+        base_fees_wei=(0,),
+        ekubo_per_crossed_tick_gas=ek_tick_gas,
+        wsteth_per_crossed_tick_gas=ws_tick_gas,
+        verify_python_parity=True,
+    )
+    s2_bf0 = rust_bf0["per_surge_results"][0]["regimes"][0]["strategies"][
+        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    ]
+    assert s2_bf0["gas_cost_wei"] == "0"
+    assert s2_bf0["gas_used"] == (
+        DEFAULT_SEQUENTIAL_2TX_GAS
+        + s2_bf0["ekubo_ticks_crossed"] * ek_tick_gas
+        + s2_bf0["wsteth_ticks_crossed"] * ws_tick_gas
+    )
+
+    # Parity on select_single_vs_dual_deep_2tx_plan.
+    plan = select_single_vs_dual_deep_2tx_plan(
+        bridge,
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposit_eth_wei=72 * WAD,
+        base_fee_wei=2 * GWEI,
+        ekubo_per_crossed_tick_gas=ek_tick_gas,
+        wsteth_per_crossed_tick_gas=ws_tick_gas,
+        verify_python_parity=True,
+    )
+    _assert_no_floats(plan)
+    _assert_locked_flags(plan)
+    assert plan["schema"] == DUAL_DEEP_2TX_PLAN_SCHEMA
+    assert plan["anti_self_bid_passed"] is True
+    plan_body = {k: v for k, v in plan.items() if k != "plan_sha256"}
+    assert sha256_hex(canonical_json(plan_body)) == plan["plan_sha256"]
+
+
+def test_cross_tick_dynamic_gas_monotonicity_single_tick_invariance_and_boundary_avoidance(
+    bridge: FastpathBridge,
+) -> None:
+    """Verify single-tick invariance, multi-tick monotonicity, and tick-boundary avoidance."""
+    # 1. Single-tick fills (ticks_crossed == 0 on BOTH legs) are 100% untouched even at max gas.
+    deep_probe = _make_cl_probe(ekubo_liquidity=500_000 * WAD, ekubo_tick=-145_500)
+    deep_pools = _make_wsteth_pools_snapshot(
+        multi_v4=False, ekubo_liq=500_000 * WAD, v4_liq=500_000 * WAD
+    )
+    res_zero = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=deep_probe,
+        wsteth_pools=deep_pools,
+        surge_deposits_eth_wei=(5 * WAD,),
+        base_fees_wei=(2 * GWEI,),
+        ekubo_per_crossed_tick_gas=0,
+        wsteth_per_crossed_tick_gas=0,
+        verify_python_parity=True,
+    )
+    res_max = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=deep_probe,
+        wsteth_pools=deep_pools,
+        surge_deposits_eth_wei=(5 * WAD,),
+        base_fees_wei=(2 * GWEI,),
+        ekubo_per_crossed_tick_gas=MAX_PER_CROSSED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=MAX_PER_CROSSED_TICK_GAS,
+        verify_python_parity=True,
+    )
+    for s_name in (
+        STRATEGY_EKUBO_DIRECT_ONLY,
+        STRATEGY_WSTETH_TWO_HOP_ONLY,
+        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
+        STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL,
+    ):
+        e0 = res_zero["per_surge_results"][0]["regimes"][0]["strategies"][s_name]
+        em = res_max["per_surge_results"][0]["regimes"][0]["strategies"][s_name]
+        assert e0["ekubo_ticks_crossed"] == 0
+        assert em["ekubo_ticks_crossed"] == 0
+        assert em["wsteth_ticks_crossed"] == 0
+        assert em["gas_used"] == e0["gas_used"]
+        assert em["gas_cost_wei"] == e0["gas_cost_wei"]
+        assert em["net_profit_wei"] == e0["net_profit_wei"]
+        assert em["ekubo_reth_burned_wei"] == e0["ekubo_reth_burned_wei"]
+        assert em["wsteth_reth_burned_wei"] == e0["wsteth_reth_burned_wei"]
+
+    # 2. Multi-tick monotonicity across increasing per-crossed-tick gas schedule.
+    probe_mt, pools_mt = _make_32_ekubo_30_univ4_fixtures()
+    bf = 2 * GWEI
+    levels = (0, 15_000, 60_000, 200_000)
+    runs = [
+        evaluate_dual_deep_whale_splits_rust(
+            bridge,
+            cl_probe=probe_mt,
+            wsteth_pools=pools_mt,
+            surge_deposits_eth_wei=(72 * WAD, 120 * WAD),
+            base_fees_wei=(bf,),
+            ekubo_per_crossed_tick_gas=lvl,
+            wsteth_per_crossed_tick_gas=lvl,
+            verify_python_parity=True,
+        )
+        for lvl in levels
+    ]
+    for s_idx in range(2):
+        for i in range(len(levels) - 1):
+            lvl_a = levels[i]
+            lvl_b = levels[i + 1]
+            delta_g = lvl_b - lvl_a
+            s2_a = runs[i]["per_surge_results"][s_idx]["regimes"][0]["strategies"][
+                STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+            ]
+            s2_b = runs[i + 1]["per_surge_results"][s_idx]["regimes"][0]["strategies"][
+                STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+            ]
+            net_a = int(s2_a["net_profit_wei"], 10)
+            net_b = int(s2_b["net_profit_wei"], 10)
+            ek_b = s2_b["ekubo_ticks_crossed"]
+            ws_b = s2_b["wsteth_ticks_crossed"]
+            assert ek_b + ws_b > 0
+            assert s2_b["gas_used"] > DEFAULT_SEQUENTIAL_2TX_GAS
+            # Economic soundness: net_b <= net_a - (ek_b + ws_b) * delta_g * bf
+            # (exact equality when split is fixed; strict decrease >= new ticks if re-optimized).
+            assert net_b <= net_a - (ek_b + ws_b) * delta_g * bf
+            if (
+                s2_a["ekubo_reth_burned_wei"] == s2_b["ekubo_reth_burned_wei"]
+                and s2_a["wsteth_reth_burned_wei"] == s2_b["wsteth_reth_burned_wei"]
+            ):
+                assert net_a - net_b == (ek_b + ws_b) * delta_g * bf
+
+    # 3. Tick-gas-aware re-optimization: at high base fee, avoids uneconomic tick crossings!
+    high_bf = 500 * GWEI
+    res_no_tgas = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=probe_mt,
+        wsteth_pools=pools_mt,
+        surge_deposits_eth_wei=(72 * WAD,),
+        base_fees_wei=(high_bf,),
+        ekubo_per_crossed_tick_gas=0,
+        wsteth_per_crossed_tick_gas=0,
+        verify_python_parity=True,
+    )
+    res_hi_tgas = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=probe_mt,
+        wsteth_pools=pools_mt,
+        surge_deposits_eth_wei=(72 * WAD,),
+        base_fees_wei=(high_bf,),
+        ekubo_per_crossed_tick_gas=MAX_PER_CROSSED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=MAX_PER_CROSSED_TICK_GAS,
+        verify_python_parity=True,
+    )
+    ek0 = res_no_tgas["per_surge_results"][0]["regimes"][0]["strategies"][
+        STRATEGY_EKUBO_DIRECT_ONLY
+    ]
+    ek_hi = res_hi_tgas["per_surge_results"][0]["regimes"][0]["strategies"][
+        STRATEGY_EKUBO_DIRECT_ONLY
+    ]
+    assert ek_hi["ekubo_ticks_crossed"] < ek0["ekubo_ticks_crossed"]
+    # Re-optimized Ekubo allocation strictly beats holding the old tick-heavy allocation!
+    old_alloc_at_hi_net = (
+        int(ek0["gross_profit_wei"], 10)
+        - (DEFAULT_EKUBO_0D_GAS + ek0["ekubo_ticks_crossed"] * MAX_PER_CROSSED_TICK_GAS) * high_bf
+    )
+    assert int(ek_hi["net_profit_wei"], 10) > old_alloc_at_hi_net
+
+    s2_0 = res_no_tgas["per_surge_results"][0]["regimes"][0]["strategies"][
+        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    ]
+    s2_hi = res_hi_tgas["per_surge_results"][0]["regimes"][0]["strategies"][
+        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    ]
+    assert s2_hi["profitable"] is True
+    assert s2_hi["ekubo_ticks_crossed"] < s2_0["ekubo_ticks_crossed"]
+
+    # 4. Release-mode single-cell latency guard for calibrated dynamic cross-tick gas.
+    if "release" in bridge.lib_path.parts and bridge._eval_reth_dual_deep_2tx_fn is not None:
+        raw_fn = bridge._eval_reth_dual_deep_2tx_fn
+        wire_dyn = build_rust_dual_deep_2tx_request(
+            cl_probe=probe_mt,
+            wsteth_pools=pools_mt,
+            surge_deposits_eth_wei=(72 * WAD,),
+            base_fees_wei=(2 * GWEI,),
+            ekubo_per_crossed_tick_gas=15_000,
+            wsteth_per_crossed_tick_gas=18_000,
+        )
+        raw_bytes = json.dumps(
+            _sanitize_reth_dual_deep_2tx_value(wire_dyn, "request"),
+            separators=(",", ":"),
+        ).encode("utf-8")
+        for _ in range(20):
+            ptr = raw_fn(raw_bytes)
+            assert ptr
+            bridge._free_fn(ptr)
+        timings_ns: list[int] = []
+        for _ in range(25):
+            t0 = time.perf_counter_ns()
+            ptr = raw_fn(raw_bytes)
+            assert ptr
+            try:
+                _ = ctypes.cast(ptr, ctypes.c_char_p).value
+            finally:
+                bridge._free_fn(ptr)
+            timings_ns.append(time.perf_counter_ns() - t0)
+        dyn_1cell_ms = statistics.median(timings_ns) / 1_000_000.0
+        assert dyn_1cell_ms < 1.0, (
+            f"expected dynamic 1-cell pure Rust FFI p50 < 1.0 ms, got {dyn_1cell_ms:.3f} ms"
+        )
+
+
+def test_cross_tick_dynamic_gas_fail_closed_inputs_and_tamper_matrix(
+    bridge: FastpathBridge,
+) -> None:
+    """Reject negative, float, bool, and >200_000 per-tick gas inputs and dynamic tampers."""
+    probe, pools = _make_32_ekubo_30_univ4_fixtures()
+    valid_wire = build_rust_dual_deep_2tx_request(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=(72 * WAD,),
+        base_fees_wei=(2 * GWEI,),
+    )
+
+    bad_values: tuple[tuple[object, type[Exception]], ...] = (
+        (-1, ValueError),
+        (MAX_PER_CROSSED_TICK_GAS + 1, ValueError),
+        (True, TypeError),
+        (False, TypeError),
+        (1.5, TypeError),
+        (0.0, TypeError),
+        ("15000", TypeError),
+    )
+    for field in ("ekubo_per_crossed_tick_gas", "wsteth_per_crossed_tick_gas"):
+        for bad_val, expected_exc in bad_values:
+            kwargs: dict[str, Any] = {field: bad_val}
+            with pytest.raises(expected_exc):
+                analyze_dual_deep_whale_splits(cl_probe=probe, wsteth_pools=pools, **kwargs)
+            with pytest.raises(expected_exc):
+                build_rust_dual_deep_2tx_request(cl_probe=probe, wsteth_pools=pools, **kwargs)
+            with pytest.raises(expected_exc):
+                evaluate_dual_deep_whale_splits_rust(
+                    bridge, cl_probe=probe, wsteth_pools=pools, **kwargs
+                )
+            with pytest.raises(expected_exc):
+                select_single_vs_dual_deep_2tx_plan(
+                    bridge,
+                    cl_probe=probe,
+                    wsteth_pools=pools,
+                    surge_deposit_eth_wei=72 * WAD,
+                    base_fee_wei=2 * GWEI,
+                    **kwargs,
+                )
+
+        # Direct Rust FFI & sanitizer rejection.
+        for ffi_bad in (-1, MAX_PER_CROSSED_TICK_GAS + 1, "15000.0", "-5"):
+            with pytest.raises(FastpathCallError):
+                bridge.evaluate_reth_dual_deep_2tx({**valid_wire, field: ffi_bad})
+        for san_bad in (True, False, 1.5, 0.0):
+            with pytest.raises(TypeError):
+                _sanitize_reth_dual_deep_2tx_value({**valid_wire, field: san_bad}, "request")
+
+    # Tamper matrix on dynamic cross-tick gas Rust response & Python report.
+    dyn_wire = build_rust_dual_deep_2tx_request(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=(72 * WAD,),
+        base_fees_wei=(2 * GWEI,),
+        ekubo_per_crossed_tick_gas=15_000,
+        wsteth_per_crossed_tick_gas=18_000,
+    )
+    clean_rust = bridge.evaluate_reth_dual_deep_2tx(dyn_wire)
+    clean_py = analyze_dual_deep_whale_splits(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=(72 * WAD,),
+        base_fees_wei=(2 * GWEI,),
+        ekubo_per_crossed_tick_gas=15_000,
+        wsteth_per_crossed_tick_gas=18_000,
+    )
+    assert verify_dual_deep_whale_report(clean_py) is True
+
+    def _reseal_py(doc: Mapping[str, Any]) -> dict[str, Any]:
+        body = {k: v for k, v in doc.items() if k != "report_sha256"}
+        return {**body, "report_sha256": sha256_hex(canonical_json(body))}
+
+    # 1. Both dynamic param fields set to 0 while present -> rejected by decoder & verifier.
+    m_both_zero_rust = copy.deepcopy(clean_rust)
+    m_both_zero_rust["parameters"]["ekubo_per_crossed_tick_gas"] = 0
+    m_both_zero_rust["parameters"]["wsteth_per_crossed_tick_gas"] = 0
+    with pytest.raises(FastpathCallError, match="at least one > 0"):
+        _decode_reth_dual_deep_2tx_result(_reseal_rust_response(m_both_zero_rust))
+
+    m_both_zero_py = copy.deepcopy(clean_py)
+    m_both_zero_py["parameters"]["ekubo_per_crossed_tick_gas"] = 0
+    m_both_zero_py["parameters"]["wsteth_per_crossed_tick_gas"] = 0
+    assert verify_dual_deep_whale_report(_reseal_py(m_both_zero_py)) is False
+
+    # 2. Mixed keyset: missing wsteth_ticks_crossed on a dynamic strategy -> rejected.
+    m_mixed_rust = copy.deepcopy(clean_rust)
+    del m_mixed_rust["per_surge_results"][0]["regimes"][0]["strategies"][
+        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    ]["wsteth_ticks_crossed"]
+    with pytest.raises(FastpathCallError):
+        _decode_reth_dual_deep_2tx_result(_reseal_rust_response(m_mixed_rust))
+
+    m_mixed_py = copy.deepcopy(clean_py)
+    del m_mixed_py["per_surge_results"][0]["regimes"][0]["strategies"][
+        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    ]["wsteth_ticks_crossed"]
+    assert verify_dual_deep_whale_report(_reseal_py(m_mixed_py)) is False
+
+    # 3. Missing per-tick keys in gas_calibration_source -> rejected.
+    m_gsrc_py = copy.deepcopy(clean_py)
+    del m_gsrc_py["provenance"]["gas_calibration_source"]["ekubo_per_crossed_tick_gas"]
+    assert verify_dual_deep_whale_report(_reseal_py(m_gsrc_py)) is False
+
+    # 4. Tampered gas_used (recomputed gas_cost & net_profit but wrong tick gas) -> rejected!
+    m_gas_py = copy.deepcopy(clean_py)
+    s2 = m_gas_py["per_surge_results"][0]["regimes"][0]["strategies"][
+        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    ]
+    s2["gas_used"] = DEFAULT_SEQUENTIAL_2TX_GAS  # dropped tick gas!
+    s2["gas_cost_wei"] = str(DEFAULT_SEQUENTIAL_2TX_GAS * 2 * GWEI)
+    s2["net_profit_wei"] = str(int(s2["gross_profit_wei"], 10) - int(s2["gas_cost_wei"], 10))
+    assert verify_dual_deep_whale_report(_reseal_py(m_gas_py)) is False
+
+    # 5. Non-zero wsteth_ticks_crossed on ekubo_direct_only -> rejected!
+    m_ek_ws = copy.deepcopy(clean_py)
+    m_ek_ws["per_surge_results"][0]["regimes"][0]["strategies"][STRATEGY_EKUBO_DIRECT_ONLY][
+        "wsteth_ticks_crossed"
+    ] = 1
+    assert verify_dual_deep_whale_report(_reseal_py(m_ek_ws)) is False
+
+    # 6. Wrapper catches dynamic gas_used tamper even after resealing result_sha256!
+    class _StaticBridge:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def evaluate_reth_dual_deep_2tx(self, _request: Mapping[str, Any]) -> dict[str, Any]:
+            return self._payload
+
+    m_gas_rust = copy.deepcopy(clean_rust)
+    rs2 = m_gas_rust["per_surge_results"][0]["regimes"][0]["strategies"][
+        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    ]
+    rs2["gas_used"] = DEFAULT_SEQUENTIAL_2TX_GAS
+    rs2["gas_cost_wei"] = str(DEFAULT_SEQUENTIAL_2TX_GAS * 2 * GWEI)
+    rs2["net_profit_wei"] = str(int(rs2["gross_profit_wei"], 10) - int(rs2["gas_cost_wei"], 10))
+    with pytest.raises(ValueError, match="failed accounting check"):
+        evaluate_dual_deep_whale_splits_rust(
+            _StaticBridge(_reseal_rust_response(m_gas_rust)),
+            cl_probe=probe,
+            wsteth_pools=pools,
+            surge_deposits_eth_wei=(72 * WAD,),
+            base_fees_wei=(2 * GWEI,),
+            ekubo_per_crossed_tick_gas=15_000,
+            wsteth_per_crossed_tick_gas=18_000,
+        )

@@ -67,6 +67,9 @@ pub const DEFAULT_EKUBO_0D_GAS: u64 = 225_950;
 pub const DEFAULT_WSTETH_TWO_HOP_0D_GAS: u64 = 334_495;
 pub const DEFAULT_SEQUENTIAL_2TX_GAS: u64 = DEFAULT_EKUBO_0D_GAS + DEFAULT_WSTETH_TWO_HOP_0D_GAS;
 pub const DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS: u64 = 395_000;
+pub const DEFAULT_EKUBO_PER_CROSSED_TICK_GAS: u64 = 0;
+pub const DEFAULT_WSTETH_PER_CROSSED_TICK_GAS: u64 = 0;
+pub const MAX_PER_CROSSED_TICK_GAS: u64 = 200_000;
 pub const DEFAULT_MIN_NET_PROFIT_WEI: u64 = 1;
 pub const DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI: u64 = 1_000_000_000_000_000;
 
@@ -422,6 +425,10 @@ pub struct RethDualDeep2TxRequest {
         deserialize_with = "serde_strict_u64::deserialize"
     )]
     pub atomic_1tx_counterfactual_gas: u64,
+    #[serde(default, deserialize_with = "serde_strict_u64::deserialize")]
+    pub ekubo_per_crossed_tick_gas: u64,
+    #[serde(default, deserialize_with = "serde_strict_u64::deserialize")]
+    pub wsteth_per_crossed_tick_gas: u64,
     #[serde(
         default = "default_bribe_share_bps",
         deserialize_with = "serde_strict_u64::deserialize"
@@ -452,6 +459,8 @@ pub struct DualDeep2TxParameters {
     pub base_fees_wei: Vec<String>,
     pub bribe_share_bps: u64,
     pub ekubo_0d_gas: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ekubo_per_crossed_tick_gas: Option<u64>,
     pub exchange_rate_wad: String,
     pub max_ticks_per_pool: usize,
     pub min_net_profit_wei: String,
@@ -459,6 +468,8 @@ pub struct DualDeep2TxParameters {
     pub sequential_2tx_gas: u64,
     pub split_grid_steps: usize,
     pub surge_deposits_eth_wei: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wsteth_per_crossed_tick_gas: Option<u64>,
     pub wsteth_two_hop_0d_gas: u64,
 }
 
@@ -499,6 +510,8 @@ pub struct StrategyEvaluation {
     pub wsteth_leg2_venue: Option<&'static str>,
     pub wsteth_reth_burned_wei: String,
     pub wsteth_share_bps: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wsteth_ticks_crossed: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1860,6 +1873,7 @@ struct WstethQuotedPoint {
     eth_in_wei: U256,
     wsteth_intermediate_wei: U256,
     leg2_venue_idx: usize,
+    total_ticks_crossed: usize,
 }
 
 struct WstethTwoHopOracle {
@@ -1916,6 +1930,7 @@ impl WstethTwoHopOracle {
                 eth_in_wei: q.eth_in_wei,
                 wsteth_intermediate_wei: q.wsteth_intermediate_wei,
                 leg2_venue_idx: q.selected_v4_venue_idx,
+                total_ticks_crossed: q.total_ticks_crossed,
             });
         self.cache.insert(reth_out_wei, entry);
         Ok(entry)
@@ -1944,6 +1959,106 @@ impl WstethTwoHopOracle {
 
 // --------------------------------------------------------------------------- pure-integer optimization (0-wei match to Python)
 
+#[inline]
+fn checked_cross_tick_gas(
+    ekubo_ticks_crossed: usize,
+    ekubo_per_crossed_tick_gas: u64,
+    wsteth_ticks_crossed: usize,
+    wsteth_per_crossed_tick_gas: u64,
+) -> Result<u64, RethDualDeep2TxError> {
+    let ek_extra = if ekubo_per_crossed_tick_gas == 0 || ekubo_ticks_crossed == 0 {
+        0u64
+    } else {
+        let ek_ticks_u64 = u64::try_from(ekubo_ticks_crossed)
+            .map_err(|_| RethDualDeep2TxError::Overflow("ekubo_ticks_crossed_u64"))?;
+        ek_ticks_u64
+            .checked_mul(ekubo_per_crossed_tick_gas)
+            .ok_or(RethDualDeep2TxError::Overflow("ekubo_cross_tick_gas"))?
+    };
+    let ws_extra = if wsteth_per_crossed_tick_gas == 0 || wsteth_ticks_crossed == 0 {
+        0u64
+    } else {
+        let ws_ticks_u64 = u64::try_from(wsteth_ticks_crossed)
+            .map_err(|_| RethDualDeep2TxError::Overflow("wsteth_ticks_crossed_u64"))?;
+        ws_ticks_u64
+            .checked_mul(wsteth_per_crossed_tick_gas)
+            .ok_or(RethDualDeep2TxError::Overflow("wsteth_cross_tick_gas"))?
+    };
+    ek_extra
+        .checked_add(ws_extra)
+        .ok_or(RethDualDeep2TxError::Overflow("total_cross_tick_gas"))
+}
+
+#[inline]
+fn checked_effective_gas(
+    base_gas: u64,
+    ekubo_ticks_crossed: usize,
+    ekubo_per_crossed_tick_gas: u64,
+    wsteth_ticks_crossed: usize,
+    wsteth_per_crossed_tick_gas: u64,
+) -> Result<u64, RethDualDeep2TxError> {
+    let extra = checked_cross_tick_gas(
+        ekubo_ticks_crossed,
+        ekubo_per_crossed_tick_gas,
+        wsteth_ticks_crossed,
+        wsteth_per_crossed_tick_gas,
+    )?;
+    base_gas
+        .checked_add(extra)
+        .ok_or(RethDualDeep2TxError::Overflow("effective_gas_used"))
+}
+
+#[inline]
+fn checked_objective_wei(
+    gross_profit_wei: SignedU512,
+    ekubo_ticks_crossed: usize,
+    ekubo_per_crossed_tick_gas: u64,
+    wsteth_ticks_crossed: usize,
+    wsteth_per_crossed_tick_gas: u64,
+    base_fee_wei: U256,
+) -> Result<SignedU512, RethDualDeep2TxError> {
+    if (ekubo_per_crossed_tick_gas == 0 && wsteth_per_crossed_tick_gas == 0)
+        || base_fee_wei.is_zero()
+    {
+        return Ok(gross_profit_wei);
+    }
+    let extra_gas = checked_cross_tick_gas(
+        ekubo_ticks_crossed,
+        ekubo_per_crossed_tick_gas,
+        wsteth_ticks_crossed,
+        wsteth_per_crossed_tick_gas,
+    )?;
+    if extra_gas == 0 {
+        return Ok(gross_profit_wei);
+    }
+    let extra_cost = mul_u256_to_u512_fast(U256::from_u64(extra_gas), base_fee_wei);
+    gross_profit_wei
+        .checked_sub_u512(extra_cost)
+        .ok_or(RethDualDeep2TxError::Overflow("tick_gas_objective_wei"))
+}
+
+#[inline]
+fn checked_effective_leg_cost_u512(
+    eth_in_wei: U256,
+    ticks_crossed: usize,
+    per_crossed_tick_gas: u64,
+    base_fee_wei: U256,
+) -> Result<U512, RethDualDeep2TxError> {
+    if per_crossed_tick_gas == 0 || ticks_crossed == 0 || base_fee_wei.is_zero() {
+        return Ok(eth_in_wei.to_u512());
+    }
+    let ticks_u64 = u64::try_from(ticks_crossed)
+        .map_err(|_| RethDualDeep2TxError::Overflow("leg_ticks_crossed_u64"))?;
+    let extra_gas = ticks_u64
+        .checked_mul(per_crossed_tick_gas)
+        .ok_or(RethDualDeep2TxError::Overflow("leg_cross_tick_gas"))?;
+    let extra_cost = mul_u256_to_u512_fast(U256::from_u64(extra_gas), base_fee_wei);
+    eth_in_wei
+        .to_u512()
+        .checked_add(extra_cost)
+        .ok_or(RethDualDeep2TxError::Overflow("leg_effective_cost_wei"))
+}
+
 #[derive(Clone, Copy, Debug)]
 struct RawAllocation {
     feasible: bool,
@@ -1956,7 +2071,9 @@ struct RawAllocation {
     wsteth_leg2_venue: Option<&'static str>,
     eth_redeemed_wei: U256,
     gross_profit_wei: SignedU512,
+    objective_wei: SignedU512,
     ekubo_ticks_crossed: usize,
+    wsteth_ticks_crossed: usize,
 }
 
 impl RawAllocation {
@@ -1972,7 +2089,9 @@ impl RawAllocation {
             wsteth_leg2_venue: None,
             eth_redeemed_wei: U256::ZERO,
             gross_profit_wei: SignedU512::ZERO,
+            objective_wei: SignedU512::ZERO,
             ekubo_ticks_crossed: 0,
+            wsteth_ticks_crossed: 0,
         }
     }
 
@@ -1991,7 +2110,7 @@ impl RawAllocation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AllocRank {
-    gross_profit_wei: SignedU512,
+    objective_wei: SignedU512,
     total_reth_burned_wei: U256,
     ekubo_reth_burned_wei: U256,
 }
@@ -1999,8 +2118,8 @@ struct AllocRank {
 impl Ord for AllocRank {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.gross_profit_wei
-            .cmp(&other.gross_profit_wei)
+        self.objective_wei
+            .cmp(&other.objective_wei)
             .then_with(|| other.total_reth_burned_wei.cmp(&self.total_reth_burned_wei))
             .then_with(|| self.ekubo_reth_burned_wei.cmp(&other.ekubo_reth_burned_wei))
     }
@@ -2016,7 +2135,7 @@ impl PartialOrd for AllocRank {
 #[inline]
 fn alloc_rank(alloc: RawAllocation) -> Result<AllocRank, RethDualDeep2TxError> {
     Ok(AllocRank {
-        gross_profit_wei: alloc.gross_profit_wei,
+        objective_wei: alloc.objective_wei,
         total_reth_burned_wei: alloc.total_reth_burned_wei()?,
         ekubo_reth_burned_wei: alloc.ekubo_reth_burned_wei,
     })
@@ -2053,11 +2172,22 @@ fn eval_ekubo_single(
     ekubo: &mut EkuboDirectOracle,
     q_e: U256,
     exchange_rate_wad: U256,
+    ekubo_per_crossed_tick_gas: u64,
+    base_fee_wei: U256,
 ) -> Result<Option<RawAllocation>, RethDualDeep2TxError> {
     let Some(quote) = ekubo.quote_filled(q_e)? else {
         return Ok(None);
     };
     let redeemed = eth_redeemed_for_reth(q_e, exchange_rate_wad)?;
+    let gross = SignedU512::from_u256_diff(redeemed, quote.eth_in_wei);
+    let objective = checked_objective_wei(
+        gross,
+        quote.ticks_crossed,
+        ekubo_per_crossed_tick_gas,
+        0,
+        0,
+        base_fee_wei,
+    )?;
     Ok(Some(RawAllocation {
         feasible: true,
         infeasible_reason: None,
@@ -2068,8 +2198,10 @@ fn eval_ekubo_single(
         wsteth_intermediate_wei: None,
         wsteth_leg2_venue: None,
         eth_redeemed_wei: redeemed,
-        gross_profit_wei: SignedU512::from_u256_diff(redeemed, quote.eth_in_wei),
+        gross_profit_wei: gross,
+        objective_wei: objective,
         ekubo_ticks_crossed: quote.ticks_crossed,
+        wsteth_ticks_crossed: 0,
     }))
 }
 
@@ -2079,6 +2211,8 @@ fn optimize_ekubo_single(
     ekubo_max_fillable_wei: U256,
     exchange_rate_wad: U256,
     grid_steps: usize,
+    ekubo_per_crossed_tick_gas: u64,
+    base_fee_wei: U256,
 ) -> Result<RawAllocation, RethDualDeep2TxError> {
     let cap = max_burn.min(ekubo_max_fillable_wei);
     if cap.is_zero() {
@@ -2092,7 +2226,14 @@ fn optimize_ekubo_single(
     let mut best_idx: usize = 0;
     let mut evaluated: Vec<U256> = Vec::with_capacity(grid.len());
     for q_e in grid {
-        let Some(cand) = eval_ekubo_single(ekubo, q_e, exchange_rate_wad)? else {
+        let Some(cand) = eval_ekubo_single(
+            ekubo,
+            q_e,
+            exchange_rate_wad,
+            ekubo_per_crossed_tick_gas,
+            base_fee_wei,
+        )?
+        else {
             continue;
         };
         let rank = alloc_rank(cand)?;
@@ -2129,7 +2270,13 @@ fn optimize_ekubo_single(
             .checked_sub(third)
             .ok_or(RethDualDeep2TxError::Overflow("ternary_m2"))?;
 
-        let r1 = match eval_ekubo_single(ekubo, m1, exchange_rate_wad)? {
+        let r1 = match eval_ekubo_single(
+            ekubo,
+            m1,
+            exchange_rate_wad,
+            ekubo_per_crossed_tick_gas,
+            base_fee_wei,
+        )? {
             Some(a) => {
                 let r = alloc_rank(a)?;
                 if r > best_rank {
@@ -2140,7 +2287,13 @@ fn optimize_ekubo_single(
             }
             None => None,
         };
-        let r2 = match eval_ekubo_single(ekubo, m2, exchange_rate_wad)? {
+        let r2 = match eval_ekubo_single(
+            ekubo,
+            m2,
+            exchange_rate_wad,
+            ekubo_per_crossed_tick_gas,
+            base_fee_wei,
+        )? {
             Some(a) => {
                 let r = alloc_rank(a)?;
                 if r > best_rank {
@@ -2165,7 +2318,13 @@ fn optimize_ekubo_single(
     for edge in [lo, mid, hi] {
         if edge >= U256::ONE
             && edge <= cap
-            && let Some(cand) = eval_ekubo_single(ekubo, edge, exchange_rate_wad)?
+            && let Some(cand) = eval_ekubo_single(
+                ekubo,
+                edge,
+                exchange_rate_wad,
+                ekubo_per_crossed_tick_gas,
+                base_fee_wei,
+            )?
         {
             let rank = alloc_rank(cand)?;
             if rank > best_rank {
@@ -2183,12 +2342,23 @@ fn eval_wsteth_single(
     wsteth: &mut WstethTwoHopOracle,
     q_w: U256,
     exchange_rate_wad: U256,
+    wsteth_per_crossed_tick_gas: u64,
+    base_fee_wei: U256,
 ) -> Result<Option<RawAllocation>, RethDualDeep2TxError> {
     let Some(pt) = wsteth.quote_exact_out(q_w)? else {
         return Ok(None);
     };
     let leg2_venue = wsteth.venue_name(pt.leg2_venue_idx);
     let redeemed = eth_redeemed_for_reth(q_w, exchange_rate_wad)?;
+    let gross = SignedU512::from_u256_diff(redeemed, pt.eth_in_wei);
+    let objective = checked_objective_wei(
+        gross,
+        0,
+        0,
+        pt.total_ticks_crossed,
+        wsteth_per_crossed_tick_gas,
+        base_fee_wei,
+    )?;
     Ok(Some(RawAllocation {
         feasible: true,
         infeasible_reason: None,
@@ -2199,8 +2369,10 @@ fn eval_wsteth_single(
         wsteth_intermediate_wei: Some(pt.wsteth_intermediate_wei),
         wsteth_leg2_venue: Some(leg2_venue),
         eth_redeemed_wei: redeemed,
-        gross_profit_wei: SignedU512::from_u256_diff(redeemed, pt.eth_in_wei),
+        gross_profit_wei: gross,
+        objective_wei: objective,
         ekubo_ticks_crossed: 0,
+        wsteth_ticks_crossed: pt.total_ticks_crossed,
     }))
 }
 
@@ -2210,6 +2382,8 @@ fn optimize_wsteth_single(
     wsteth_max_fillable_wei: U256,
     exchange_rate_wad: U256,
     grid_steps: usize,
+    wsteth_per_crossed_tick_gas: u64,
+    base_fee_wei: U256,
 ) -> Result<RawAllocation, RethDualDeep2TxError> {
     let cap = max_burn.min(wsteth_max_fillable_wei);
     if cap.is_zero() {
@@ -2223,7 +2397,14 @@ fn optimize_wsteth_single(
     let mut best_idx: usize = 0;
     let mut evaluated: Vec<U256> = Vec::with_capacity(grid.len());
     for q_w in grid {
-        let Some(cand) = eval_wsteth_single(wsteth, q_w, exchange_rate_wad)? else {
+        let Some(cand) = eval_wsteth_single(
+            wsteth,
+            q_w,
+            exchange_rate_wad,
+            wsteth_per_crossed_tick_gas,
+            base_fee_wei,
+        )?
+        else {
             continue;
         };
         let rank = alloc_rank(cand)?;
@@ -2260,7 +2441,13 @@ fn optimize_wsteth_single(
             .checked_sub(third)
             .ok_or(RethDualDeep2TxError::Overflow("ws_ternary_m2"))?;
 
-        let r1 = match eval_wsteth_single(wsteth, m1, exchange_rate_wad)? {
+        let r1 = match eval_wsteth_single(
+            wsteth,
+            m1,
+            exchange_rate_wad,
+            wsteth_per_crossed_tick_gas,
+            base_fee_wei,
+        )? {
             Some(a) => {
                 let r = alloc_rank(a)?;
                 if r > best_rank {
@@ -2271,7 +2458,13 @@ fn optimize_wsteth_single(
             }
             None => None,
         };
-        let r2 = match eval_wsteth_single(wsteth, m2, exchange_rate_wad)? {
+        let r2 = match eval_wsteth_single(
+            wsteth,
+            m2,
+            exchange_rate_wad,
+            wsteth_per_crossed_tick_gas,
+            base_fee_wei,
+        )? {
             Some(a) => {
                 let r = alloc_rank(a)?;
                 if r > best_rank {
@@ -2296,7 +2489,13 @@ fn optimize_wsteth_single(
     for edge in [lo, mid, hi] {
         if edge >= U256::ONE
             && edge <= cap
-            && let Some(cand) = eval_wsteth_single(wsteth, edge, exchange_rate_wad)?
+            && let Some(cand) = eval_wsteth_single(
+                wsteth,
+                edge,
+                exchange_rate_wad,
+                wsteth_per_crossed_tick_gas,
+                base_fee_wei,
+            )?
         {
             let rank = alloc_rank(cand)?;
             if rank > best_rank {
@@ -2320,6 +2519,9 @@ fn eval_dual_pair(
     cap_w: U256,
     max_burnable_reth_wei: U256,
     exchange_rate_wad: U256,
+    ekubo_per_crossed_tick_gas: u64,
+    wsteth_per_crossed_tick_gas: u64,
+    base_fee_wei: U256,
 ) -> Result<Option<RawAllocation>, RethDualDeep2TxError> {
     if q_e.is_zero() || q_w.is_zero() || q_e > cap_e || q_w > cap_w {
         return Ok(None);
@@ -2342,6 +2544,15 @@ fn eval_dual_pair(
         .eth_in_wei
         .checked_add(wq.eth_in_wei)
         .ok_or(RethDualDeep2TxError::Overflow("dual_total_eth_in"))?;
+    let gross = SignedU512::from_u256_diff(redeemed, total_eth_in);
+    let objective = checked_objective_wei(
+        gross,
+        eq.ticks_crossed,
+        ekubo_per_crossed_tick_gas,
+        wq.total_ticks_crossed,
+        wsteth_per_crossed_tick_gas,
+        base_fee_wei,
+    )?;
     Ok(Some(RawAllocation {
         feasible: true,
         infeasible_reason: None,
@@ -2352,8 +2563,10 @@ fn eval_dual_pair(
         wsteth_intermediate_wei: Some(wq.wsteth_intermediate_wei),
         wsteth_leg2_venue: Some(leg2_venue),
         eth_redeemed_wei: redeemed,
-        gross_profit_wei: SignedU512::from_u256_diff(redeemed, total_eth_in),
+        gross_profit_wei: gross,
+        objective_wei: objective,
         ekubo_ticks_crossed: eq.ticks_crossed,
+        wsteth_ticks_crossed: wq.total_ticks_crossed,
     }))
 }
 
@@ -2421,6 +2634,9 @@ fn optimize_dual_disjoint_split(
     wsteth_single_opt: RawAllocation,
     exchange_rate_wad: U256,
     grid_steps: usize,
+    ekubo_per_crossed_tick_gas: u64,
+    wsteth_per_crossed_tick_gas: u64,
+    base_fee_wei: U256,
 ) -> Result<RawAllocation, RethDualDeep2TxError> {
     if max_burnable_reth_wei < U256::from_u64(2) {
         return Ok(RawAllocation::infeasible(
@@ -2511,8 +2727,16 @@ fn optimize_dual_disjoint_split(
                 .checked_add(wq.eth_in_wei)
                 .ok_or(RethDualDeep2TxError::Overflow("grid_total_in"))?;
             let gross = SignedU512::from_u256_diff(redeemed, total_in);
+            let objective = checked_objective_wei(
+                gross,
+                eq.ticks_crossed,
+                ekubo_per_crossed_tick_gas,
+                wq.total_ticks_crossed,
+                wsteth_per_crossed_tick_gas,
+                base_fee_wei,
+            )?;
             let rank = AllocRank {
-                gross_profit_wei: gross,
+                objective_wei: objective,
                 total_reth_burned_wei: total_q,
                 ekubo_reth_burned_wei: q_e,
             };
@@ -2532,6 +2756,9 @@ fn optimize_dual_disjoint_split(
             cap_w,
             max_burnable_reth_wei,
             exchange_rate_wad,
+            ekubo_per_crossed_tick_gas,
+            wsteth_per_crossed_tick_gas,
+            base_fee_wei,
         )?;
         consider(cand)?;
     }
@@ -2552,6 +2779,9 @@ fn optimize_dual_disjoint_split(
             cap_w,
             max_burnable_reth_wei,
             exchange_rate_wad,
+            ekubo_per_crossed_tick_gas,
+            wsteth_per_crossed_tick_gas,
+            base_fee_wei,
         )?;
         consider(init_cand)?;
 
@@ -2563,13 +2793,37 @@ fn optimize_dual_disjoint_split(
             }
             let mc_e = match (next_e, ek_grid[k_e]) {
                 (Some(nv), Some(cv)) => {
-                    Some(SignedU512::from_u256_diff(nv.eth_in_wei, cv.eth_in_wei))
+                    let c_next = checked_effective_leg_cost_u512(
+                        nv.eth_in_wei,
+                        nv.ticks_crossed,
+                        ekubo_per_crossed_tick_gas,
+                        base_fee_wei,
+                    )?;
+                    let c_cur = checked_effective_leg_cost_u512(
+                        cv.eth_in_wei,
+                        cv.ticks_crossed,
+                        ekubo_per_crossed_tick_gas,
+                        base_fee_wei,
+                    )?;
+                    Some(SignedU512::from_u512_diff(c_next, c_cur))
                 }
                 _ => None,
             };
             let mc_w = match (next_w, ws_grid[k_w]) {
                 (Some(nv), Some(cv)) => {
-                    Some(SignedU512::from_u256_diff(nv.eth_in_wei, cv.eth_in_wei))
+                    let c_next = checked_effective_leg_cost_u512(
+                        nv.eth_in_wei,
+                        nv.total_ticks_crossed,
+                        wsteth_per_crossed_tick_gas,
+                        base_fee_wei,
+                    )?;
+                    let c_cur = checked_effective_leg_cost_u512(
+                        cv.eth_in_wei,
+                        cv.total_ticks_crossed,
+                        wsteth_per_crossed_tick_gas,
+                        base_fee_wei,
+                    )?;
+                    Some(SignedU512::from_u512_diff(c_next, c_cur))
                 }
                 _ => None,
             };
@@ -2610,6 +2864,9 @@ fn optimize_dual_disjoint_split(
                 cap_w,
                 max_burnable_reth_wei,
                 exchange_rate_wad,
+                ekubo_per_crossed_tick_gas,
+                wsteth_per_crossed_tick_gas,
+                base_fee_wei,
             )?;
             consider(cand)?;
         }
@@ -2630,6 +2887,9 @@ fn optimize_dual_disjoint_split(
                     cap_w,
                     max_burnable_reth_wei,
                     exchange_rate_wad,
+                    ekubo_per_crossed_tick_gas,
+                    wsteth_per_crossed_tick_gas,
+                    base_fee_wei,
                 )?;
                 consider(c)?;
             }
@@ -2643,6 +2903,9 @@ fn optimize_dual_disjoint_split(
                     cap_w,
                     max_burnable_reth_wei,
                     exchange_rate_wad,
+                    ekubo_per_crossed_tick_gas,
+                    wsteth_per_crossed_tick_gas,
+                    base_fee_wei,
                 )?;
                 consider(c)?;
             }
@@ -2664,6 +2927,9 @@ fn optimize_dual_disjoint_split(
             cap_w,
             max_burnable_reth_wei,
             exchange_rate_wad,
+            ekubo_per_crossed_tick_gas,
+            wsteth_per_crossed_tick_gas,
+            base_fee_wei,
         )?;
         consider(c)
     };
@@ -2754,6 +3020,9 @@ fn optimize_dual_disjoint_split(
                 cap_w,
                 max_burnable_reth_wei,
                 exchange_rate_wad,
+                ekubo_per_crossed_tick_gas,
+                wsteth_per_crossed_tick_gas,
+                base_fee_wei,
             )? {
                 let rank = alloc_rank(cand)?;
                 if rank > best_rank {
@@ -2879,6 +3148,7 @@ struct StrategyBaseTemplate {
     tx_count: u8,
     gas_used: u64,
     alloc: RawAllocation,
+    include_wsteth_ticks: bool,
     capacity_utilization_bps: u64,
     ekubo_share_bps: u64,
     wsteth_share_bps: u64,
@@ -2901,6 +3171,7 @@ impl StrategyBaseTemplate {
         max_burnable_reth_wei: U256,
         gas_used: u64,
         min_net_profit_wei: U256,
+        include_wsteth_ticks: bool,
     ) -> Result<Self, RethDualDeep2TxError> {
         let counterfactual_only = strategy == STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL;
         let deployable_today = !counterfactual_only;
@@ -2935,6 +3206,7 @@ impl StrategyBaseTemplate {
             tx_count,
             gas_used,
             alloc,
+            include_wsteth_ticks,
             capacity_utilization_bps: util_bps,
             ekubo_share_bps: ek_bps,
             wsteth_share_bps: ws_bps,
@@ -3002,6 +3274,9 @@ impl StrategyBaseTemplate {
             wsteth_leg2_venue: self.alloc.wsteth_leg2_venue,
             wsteth_reth_burned_wei: self.wsteth_reth_burned_wei.clone(),
             wsteth_share_bps: self.wsteth_share_bps,
+            wsteth_ticks_crossed: self
+                .include_wsteth_ticks
+                .then_some(self.alloc.wsteth_ticks_crossed),
         };
         Ok(BuiltStrategy {
             dto,
@@ -3101,6 +3376,20 @@ fn compute_reth_dual_deep_2tx(
             req.atomic_1tx_counterfactual_gas
         )));
     }
+    if req.ekubo_per_crossed_tick_gas > MAX_PER_CROSSED_TICK_GAS {
+        return Err(RethDualDeep2TxError::InvalidInput(format!(
+            "ekubo_per_crossed_tick_gas must be in 0..={MAX_PER_CROSSED_TICK_GAS}, got {}",
+            req.ekubo_per_crossed_tick_gas
+        )));
+    }
+    if req.wsteth_per_crossed_tick_gas > MAX_PER_CROSSED_TICK_GAS {
+        return Err(RethDualDeep2TxError::InvalidInput(format!(
+            "wsteth_per_crossed_tick_gas must be in 0..={MAX_PER_CROSSED_TICK_GAS}, got {}",
+            req.wsteth_per_crossed_tick_gas
+        )));
+    }
+    let dynamic_tick_gas =
+        req.ekubo_per_crossed_tick_gas > 0 || req.wsteth_per_crossed_tick_gas > 0;
     if !(MIN_TICKS_PER_POOL..=MAX_TICKS_PER_POOL).contains(&req.max_ticks_per_pool) {
         return Err(RethDualDeep2TxError::InvalidInput(format!(
             "max_ticks_per_pool must be in {MIN_TICKS_PER_POOL}..={MAX_TICKS_PER_POOL}, got {}",
@@ -3239,69 +3528,227 @@ fn compute_reth_dual_deep_2tx(
     let mut per_surge_results: Vec<SurgeResult> = Vec::with_capacity(sorted_surges.len());
     for (idx, (&dep_wei, &max_burn)) in sorted_surges.iter().zip(max_burnables.iter()).enumerate() {
         let dep_str = u256_to_dec_string_fast(dep_wei);
-        let ek_opt = optimize_ekubo_single(
-            &mut ekubo_oracle,
-            max_burn,
-            ekubo_max_fillable,
-            req.exchange_rate_wad,
-            req.split_grid_steps,
-        )?;
-        let ws_opt = optimize_wsteth_single(
-            &mut wsteth_oracle,
-            max_burn,
-            wsteth_max_fillable,
-            req.exchange_rate_wad,
-            req.split_grid_steps,
-        )?;
-        let dual_opt = optimize_dual_disjoint_split(
-            &mut ekubo_oracle,
-            &mut wsteth_oracle,
-            max_burn,
-            ekubo_max_fillable,
-            wsteth_max_fillable,
-            ek_opt,
-            ws_opt,
-            req.exchange_rate_wad,
-            req.split_grid_steps,
-        )?;
+        let static_templates = if !dynamic_tick_gas {
+            let ek_opt = optimize_ekubo_single(
+                &mut ekubo_oracle,
+                max_burn,
+                ekubo_max_fillable,
+                req.exchange_rate_wad,
+                req.split_grid_steps,
+                0,
+                U256::ZERO,
+            )?;
+            let ws_opt = optimize_wsteth_single(
+                &mut wsteth_oracle,
+                max_burn,
+                wsteth_max_fillable,
+                req.exchange_rate_wad,
+                req.split_grid_steps,
+                0,
+                U256::ZERO,
+            )?;
+            let dual_opt = optimize_dual_disjoint_split(
+                &mut ekubo_oracle,
+                &mut wsteth_oracle,
+                max_burn,
+                ekubo_max_fillable,
+                wsteth_max_fillable,
+                ek_opt,
+                ws_opt,
+                req.exchange_rate_wad,
+                req.split_grid_steps,
+                0,
+                0,
+                U256::ZERO,
+            )?;
+            Some((
+                StrategyBaseTemplate::new(
+                    STRATEGY_EKUBO_DIRECT_ONLY,
+                    ek_opt,
+                    max_burn,
+                    req.ekubo_0d_gas,
+                    req.min_net_profit_wei,
+                    false,
+                )?,
+                StrategyBaseTemplate::new(
+                    STRATEGY_WSTETH_TWO_HOP_ONLY,
+                    ws_opt,
+                    max_burn,
+                    req.wsteth_two_hop_0d_gas,
+                    req.min_net_profit_wei,
+                    false,
+                )?,
+                StrategyBaseTemplate::new(
+                    STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
+                    dual_opt,
+                    max_burn,
+                    sequential_2tx_gas,
+                    req.min_net_profit_wei,
+                    false,
+                )?,
+                StrategyBaseTemplate::new(
+                    STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL,
+                    dual_opt,
+                    max_burn,
+                    req.atomic_1tx_counterfactual_gas,
+                    req.min_net_profit_wei,
+                    false,
+                )?,
+                dual_opt.feasible,
+            ))
+        } else {
+            None
+        };
 
-        let tmpl_ek = StrategyBaseTemplate::new(
-            STRATEGY_EKUBO_DIRECT_ONLY,
-            ek_opt,
-            max_burn,
-            req.ekubo_0d_gas,
-            req.min_net_profit_wei,
-        )?;
-        let tmpl_ws = StrategyBaseTemplate::new(
-            STRATEGY_WSTETH_TWO_HOP_ONLY,
-            ws_opt,
-            max_burn,
-            req.wsteth_two_hop_0d_gas,
-            req.min_net_profit_wei,
-        )?;
-        let tmpl_2tx = StrategyBaseTemplate::new(
-            STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
-            dual_opt,
-            max_burn,
-            sequential_2tx_gas,
-            req.min_net_profit_wei,
-        )?;
-        let tmpl_1tx = StrategyBaseTemplate::new(
-            STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL,
-            dual_opt,
-            max_burn,
-            req.atomic_1tx_counterfactual_gas,
-            req.min_net_profit_wei,
-        )?;
+        let ek_opt_const = if dynamic_tick_gas && req.ekubo_per_crossed_tick_gas == 0 {
+            Some(optimize_ekubo_single(
+                &mut ekubo_oracle,
+                max_burn,
+                ekubo_max_fillable,
+                req.exchange_rate_wad,
+                req.split_grid_steps,
+                0,
+                U256::ZERO,
+            )?)
+        } else {
+            None
+        };
+        let ws_opt_const = if dynamic_tick_gas && req.wsteth_per_crossed_tick_gas == 0 {
+            Some(optimize_wsteth_single(
+                &mut wsteth_oracle,
+                max_burn,
+                wsteth_max_fillable,
+                req.exchange_rate_wad,
+                req.split_grid_steps,
+                0,
+                U256::ZERO,
+            )?)
+        } else {
+            None
+        };
 
         let mut regimes: Vec<RegimeResult> = Vec::with_capacity(sorted_fees.len());
         for (&fee, bf_str) in sorted_fees.iter().zip(fee_strings.iter()) {
             total_cells += 1;
 
-            let s_ek = tmpl_ek.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?;
-            let s_ws = tmpl_ws.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?;
-            let s_2tx = tmpl_2tx.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?;
-            let s_1tx = tmpl_1tx.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?;
+            let (s_ek, s_ws, s_2tx, s_1tx, dual_feasible) =
+                if let Some((ref tmpl_ek, ref tmpl_ws, ref tmpl_2tx, ref tmpl_1tx, d_feas)) =
+                    static_templates
+                {
+                    (
+                        tmpl_ek.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?,
+                        tmpl_ws.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?,
+                        tmpl_2tx.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?,
+                        tmpl_1tx.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?,
+                        d_feas,
+                    )
+                } else {
+                    let ek_opt = match ek_opt_const {
+                        Some(fixed) => fixed,
+                        None => optimize_ekubo_single(
+                            &mut ekubo_oracle,
+                            max_burn,
+                            ekubo_max_fillable,
+                            req.exchange_rate_wad,
+                            req.split_grid_steps,
+                            req.ekubo_per_crossed_tick_gas,
+                            fee,
+                        )?,
+                    };
+                    let ws_opt = match ws_opt_const {
+                        Some(fixed) => fixed,
+                        None => optimize_wsteth_single(
+                            &mut wsteth_oracle,
+                            max_burn,
+                            wsteth_max_fillable,
+                            req.exchange_rate_wad,
+                            req.split_grid_steps,
+                            req.wsteth_per_crossed_tick_gas,
+                            fee,
+                        )?,
+                    };
+                    let dual_opt = optimize_dual_disjoint_split(
+                        &mut ekubo_oracle,
+                        &mut wsteth_oracle,
+                        max_burn,
+                        ekubo_max_fillable,
+                        wsteth_max_fillable,
+                        ek_opt,
+                        ws_opt,
+                        req.exchange_rate_wad,
+                        req.split_grid_steps,
+                        req.ekubo_per_crossed_tick_gas,
+                        req.wsteth_per_crossed_tick_gas,
+                        fee,
+                    )?;
+                    let ek_eff_gas = checked_effective_gas(
+                        req.ekubo_0d_gas,
+                        ek_opt.ekubo_ticks_crossed,
+                        req.ekubo_per_crossed_tick_gas,
+                        0,
+                        0,
+                    )?;
+                    let ws_eff_gas = checked_effective_gas(
+                        req.wsteth_two_hop_0d_gas,
+                        0,
+                        0,
+                        ws_opt.wsteth_ticks_crossed,
+                        req.wsteth_per_crossed_tick_gas,
+                    )?;
+                    let dual_2tx_eff_gas = checked_effective_gas(
+                        sequential_2tx_gas,
+                        dual_opt.ekubo_ticks_crossed,
+                        req.ekubo_per_crossed_tick_gas,
+                        dual_opt.wsteth_ticks_crossed,
+                        req.wsteth_per_crossed_tick_gas,
+                    )?;
+                    let dual_1tx_eff_gas = checked_effective_gas(
+                        req.atomic_1tx_counterfactual_gas,
+                        dual_opt.ekubo_ticks_crossed,
+                        req.ekubo_per_crossed_tick_gas,
+                        dual_opt.wsteth_ticks_crossed,
+                        req.wsteth_per_crossed_tick_gas,
+                    )?;
+                    let t_ek = StrategyBaseTemplate::new(
+                        STRATEGY_EKUBO_DIRECT_ONLY,
+                        ek_opt,
+                        max_burn,
+                        ek_eff_gas,
+                        req.min_net_profit_wei,
+                        true,
+                    )?;
+                    let t_ws = StrategyBaseTemplate::new(
+                        STRATEGY_WSTETH_TWO_HOP_ONLY,
+                        ws_opt,
+                        max_burn,
+                        ws_eff_gas,
+                        req.min_net_profit_wei,
+                        true,
+                    )?;
+                    let t_2tx = StrategyBaseTemplate::new(
+                        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
+                        dual_opt,
+                        max_burn,
+                        dual_2tx_eff_gas,
+                        req.min_net_profit_wei,
+                        true,
+                    )?;
+                    let t_1tx = StrategyBaseTemplate::new(
+                        STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL,
+                        dual_opt,
+                        max_burn,
+                        dual_1tx_eff_gas,
+                        req.min_net_profit_wei,
+                        true,
+                    )?;
+                    (
+                        t_ek.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?,
+                        t_ws.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?,
+                        t_2tx.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?,
+                        t_1tx.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?,
+                        dual_opt.feasible,
+                    )
+                };
 
             let (best_single_venue, best_single_net, _) = select_winner(&[&s_ek, &s_ws]);
             let (w_dep, w_dep_net, w_dep_bribe) = select_winner(&[&s_ek, &s_ws, &s_2tx]);
@@ -3315,7 +3762,7 @@ fn compute_reth_dual_deep_2tx(
             let dual_1tx_gain = act_1tx
                 .checked_sub(best_single_net)
                 .ok_or(RethDualDeep2TxError::Overflow("dual_1tx_gain"))?;
-            let gas_savings_1tx = if dual_opt.feasible {
+            let gas_savings_1tx = if dual_feasible {
                 SignedU512::from_u512_diff(s_2tx.gas_cost_wei, s_1tx.gas_cost_wei)
             } else {
                 SignedU512::ZERO
@@ -3440,6 +3887,7 @@ fn compute_reth_dual_deep_2tx(
         base_fees_wei: fee_strings,
         bribe_share_bps: req.bribe_share_bps,
         ekubo_0d_gas: req.ekubo_0d_gas,
+        ekubo_per_crossed_tick_gas: dynamic_tick_gas.then_some(req.ekubo_per_crossed_tick_gas),
         exchange_rate_wad: u256_to_dec_string_fast(req.exchange_rate_wad),
         max_ticks_per_pool: req.max_ticks_per_pool,
         min_net_profit_wei: u256_to_dec_string_fast(req.min_net_profit_wei),
@@ -3452,6 +3900,7 @@ fn compute_reth_dual_deep_2tx(
             .iter()
             .map(|&s| u256_to_dec_string_fast(s))
             .collect(),
+        wsteth_per_crossed_tick_gas: dynamic_tick_gas.then_some(req.wsteth_per_crossed_tick_gas),
         wsteth_two_hop_0d_gas: req.wsteth_two_hop_0d_gas,
     };
 
@@ -3833,6 +4282,8 @@ mod tests {
             wsteth_two_hop_0d_gas: DEFAULT_WSTETH_TWO_HOP_0D_GAS,
             sequential_2tx_gas: Some(DEFAULT_SEQUENTIAL_2TX_GAS),
             atomic_1tx_counterfactual_gas: DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS,
+            ekubo_per_crossed_tick_gas: DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
+            wsteth_per_crossed_tick_gas: DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
             bribe_share_bps: DEFAULT_BRIBE_SHARE_BPS,
             split_grid_steps: DEFAULT_SPLIT_GRID_STEPS,
             min_net_profit_wei: U256::from_u64(DEFAULT_MIN_NET_PROFIT_WEI),
@@ -4163,5 +4614,152 @@ mod tests {
         let resp_worse = evaluate_reth_dual_deep_2tx(req_worse_1tx).unwrap();
         let sav = &resp_worse.per_surge_results[2].regimes[1].atomic_1tx_vs_2tx_gas_savings_wei;
         assert!(sav.starts_with('-'), "expected negative savings, got {sav}");
+    }
+
+    #[test]
+    fn cross_tick_dynamic_gas_canonical_hash_monotonicity_and_bounds() {
+        // 1. Default 0 omits dynamic keys completely and preserves exact canonical JSON SHA-256.
+        let req0 = sample_request(true);
+        let resp0 = evaluate_reth_dual_deep_2tx(req0.clone()).unwrap();
+        assert_eq!(resp0.parameters.ekubo_per_crossed_tick_gas, None);
+        assert_eq!(resp0.parameters.wsteth_per_crossed_tick_gas, None);
+        let val0 = serde_json::to_value(&resp0).unwrap();
+        assert!(
+            val0["parameters"]
+                .get("ekubo_per_crossed_tick_gas")
+                .is_none()
+        );
+        assert!(
+            val0["parameters"]
+                .get("wsteth_per_crossed_tick_gas")
+                .is_none()
+        );
+        assert!(
+            val0["per_surge_results"][0]["regimes"][0]["strategies"]["dual_deep_sequential_2tx"]
+                .get("wsteth_ticks_crossed")
+                .is_none()
+        );
+
+        // 2. Positive per-crossed-tick gas preserves exact sorted-key canonical JSON SHA-256
+        //    and applies exact dynamic effective gas on every strategy entry.
+        let mut req_cal = req0.clone();
+        req_cal.ekubo_per_crossed_tick_gas = 15_000;
+        req_cal.wsteth_per_crossed_tick_gas = 18_000;
+        let resp_cal = evaluate_reth_dual_deep_2tx(req_cal.clone()).unwrap();
+        assert_eq!(resp_cal.parameters.ekubo_per_crossed_tick_gas, Some(15_000));
+        assert_eq!(
+            resp_cal.parameters.wsteth_per_crossed_tick_gas,
+            Some(18_000)
+        );
+
+        let mut val_cal = serde_json::to_value(&resp_cal).unwrap();
+        let obj = val_cal.as_object_mut().unwrap();
+        let reported_sha = obj.remove("result_sha256").unwrap();
+        let canonical_str = serde_json::to_string(&sort_json_value(&val_cal)).unwrap();
+        let expected_sha = hex::encode(Sha256::digest(canonical_str.as_bytes()));
+        assert_eq!(reported_sha.as_str(), Some(expected_sha.as_str()));
+
+        let wire_cal =
+            evaluate_reth_dual_deep_2tx_wire_json(&serde_json::to_string(&serde_json::json!({
+                "ekubo_direct_pool": req_cal.ekubo_direct_pool,
+                "ekubo_direct_ticks": req_cal.ekubo_direct_ticks,
+                "ekubo_eth_wsteth_pool": req_cal.ekubo_eth_wsteth_pool,
+                "ekubo_eth_wsteth_ticks": req_cal.ekubo_eth_wsteth_ticks,
+                "univ4_wsteth_reth_pools": req_cal.univ4_wsteth_reth_pools,
+                "univ4_wsteth_reth_ticks_by_pool": req_cal.univ4_wsteth_reth_ticks_by_pool,
+                "max_ticks_per_pool": req_cal.max_ticks_per_pool,
+                "exchange_rate_wad": req_cal.exchange_rate_wad.to_dec_string(),
+                "surge_deposits_eth_wei": req_cal.surge_deposits_eth_wei.iter().map(|v| v.to_dec_string()).collect::<Vec<_>>(),
+                "base_fees_wei": req_cal.base_fees_wei.iter().map(|v| v.to_dec_string()).collect::<Vec<_>>(),
+                "ekubo_0d_gas": req_cal.ekubo_0d_gas,
+                "wsteth_two_hop_0d_gas": req_cal.wsteth_two_hop_0d_gas,
+                "sequential_2tx_gas": req_cal.sequential_2tx_gas,
+                "atomic_1tx_counterfactual_gas": req_cal.atomic_1tx_counterfactual_gas,
+                "ekubo_per_crossed_tick_gas": 15_000,
+                "wsteth_per_crossed_tick_gas": 18_000,
+                "bribe_share_bps": req_cal.bribe_share_bps,
+                "split_grid_steps": req_cal.split_grid_steps,
+                "min_net_profit_wei": req_cal.min_net_profit_wei.to_dec_string(),
+                "recommend_1tx_savings_threshold_wei": req_cal.recommend_1tx_savings_threshold_wei.to_dec_string(),
+            })).unwrap())
+            .unwrap();
+        let parsed_wire: Value = serde_json::from_str(&wire_cal).unwrap();
+        assert_eq!(parsed_wire["ok"].as_bool(), Some(true));
+        assert_eq!(
+            parsed_wire["result"]["result_sha256"].as_str(),
+            Some(resp_cal.result_sha256.as_str())
+        );
+
+        for (s0, sc) in resp0
+            .per_surge_results
+            .iter()
+            .zip(resp_cal.per_surge_results.iter())
+        {
+            for (r0, rc) in s0.regimes.iter().zip(sc.regimes.iter()) {
+                let s2_c = &rc.strategies.dual_deep_sequential_2tx;
+                let s1_c = &rc.strategies.dual_deep_atomic_1tx_counterfactual;
+                let ek_c = &rc.strategies.ekubo_direct_only;
+                let ws_c = &rc.strategies.wsteth_two_hop_only;
+                assert_eq!(ek_c.wsteth_ticks_crossed, Some(0));
+                assert_eq!(ws_c.ekubo_ticks_crossed, 0);
+                let ws_ticks = ws_c.wsteth_ticks_crossed.unwrap();
+                let d_ws_ticks = s2_c.wsteth_ticks_crossed.unwrap();
+                assert_eq!(s1_c.wsteth_ticks_crossed, Some(d_ws_ticks));
+                assert_eq!(s1_c.ekubo_ticks_crossed, s2_c.ekubo_ticks_crossed);
+                assert_eq!(
+                    ek_c.gas_used,
+                    DEFAULT_EKUBO_0D_GAS + (ek_c.ekubo_ticks_crossed as u64) * 15_000
+                );
+                assert_eq!(
+                    ws_c.gas_used,
+                    DEFAULT_WSTETH_TWO_HOP_0D_GAS + (ws_ticks as u64) * 18_000
+                );
+                assert_eq!(
+                    s2_c.gas_used,
+                    DEFAULT_SEQUENTIAL_2TX_GAS
+                        + (s2_c.ekubo_ticks_crossed as u64) * 15_000
+                        + (d_ws_ticks as u64) * 18_000
+                );
+                assert_eq!(
+                    s1_c.gas_used,
+                    DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS
+                        + (s1_c.ekubo_ticks_crossed as u64) * 15_000
+                        + (d_ws_ticks as u64) * 18_000
+                );
+                // Net profit under positive per-tick gas must be <= default-0 net profit.
+                let net0: i128 = r0
+                    .strategies
+                    .dual_deep_sequential_2tx
+                    .net_profit_wei
+                    .parse()
+                    .unwrap();
+                let netc: i128 = s2_c.net_profit_wei.parse().unwrap();
+                assert!(netc <= net0);
+                if s2_c.ekubo_ticks_crossed == 0 && d_ws_ticks == 0 {
+                    assert_eq!(s2_c.gas_used, DEFAULT_SEQUENTIAL_2TX_GAS);
+                    assert_eq!(netc, net0);
+                }
+            }
+        }
+
+        // 3. Fail-closed on > MAX_PER_CROSSED_TICK_GAS, negative, float, and bool inputs.
+        let mut over_ek = req0.clone();
+        over_ek.ekubo_per_crossed_tick_gas = MAX_PER_CROSSED_TICK_GAS + 1;
+        assert!(evaluate_reth_dual_deep_2tx(over_ek).is_err());
+
+        let mut over_ws = req0;
+        over_ws.wsteth_per_crossed_tick_gas = MAX_PER_CROSSED_TICK_GAS + 1;
+        assert!(evaluate_reth_dual_deep_2tx(over_ws).is_err());
+
+        assert!(
+            evaluate_reth_dual_deep_2tx_wire_json(r#"{"ekubo_per_crossed_tick_gas":-1}"#).is_err()
+        );
+        assert!(
+            evaluate_reth_dual_deep_2tx_wire_json(r#"{"ekubo_per_crossed_tick_gas":1.5}"#).is_err()
+        );
+        assert!(
+            evaluate_reth_dual_deep_2tx_wire_json(r#"{"wsteth_per_crossed_tick_gas":true}"#)
+                .is_err()
+        );
     }
 }

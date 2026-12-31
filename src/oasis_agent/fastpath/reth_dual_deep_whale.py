@@ -111,6 +111,9 @@ DEFAULT_EKUBO_0D_GAS: Final[int] = 225_950
 DEFAULT_WSTETH_TWO_HOP_0D_GAS: Final[int] = 334_495
 DEFAULT_SEQUENTIAL_2TX_GAS: Final[int] = DEFAULT_EKUBO_0D_GAS + DEFAULT_WSTETH_TWO_HOP_0D_GAS
 DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS: Final[int] = 395_000
+DEFAULT_EKUBO_PER_CROSSED_TICK_GAS: Final[int] = 0
+DEFAULT_WSTETH_PER_CROSSED_TICK_GAS: Final[int] = 0
+MAX_PER_CROSSED_TICK_GAS: Final[int] = 200_000
 
 DEFAULT_SURGE_DEPOSITS_ETH_STR: Final[str] = "24,48,72,96,109,120"
 DEFAULT_SURGE_DEPOSITS_ETH_WEI: Final[tuple[int, ...]] = (
@@ -282,6 +285,22 @@ _PARAMETERS_KEYS: Final[frozenset[str]] = frozenset(
         "recommend_1tx_savings_threshold_wei",
     }
 )
+_PARAMETERS_KEYS_DYNAMIC_TICK_GAS: Final[frozenset[str]] = _PARAMETERS_KEYS | {
+    "ekubo_per_crossed_tick_gas",
+    "wsteth_per_crossed_tick_gas",
+}
+_GAS_CAL_SRC_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "ekubo_0d_gas",
+        "wsteth_two_hop_0d_gas",
+        "sequential_2tx_gas",
+        "atomic_1tx_counterfactual_gas",
+    }
+)
+_GAS_CAL_SRC_KEYS_DYNAMIC_TICK_GAS: Final[frozenset[str]] = _GAS_CAL_SRC_KEYS | {
+    "ekubo_per_crossed_tick_gas",
+    "wsteth_per_crossed_tick_gas",
+}
 _CAPACITY_DIAG_KEYS: Final[frozenset[str]] = frozenset(
     {
         "max_surge_deposit_eth_wei",
@@ -348,6 +367,9 @@ _STRATEGY_KEYS: Final[frozenset[str]] = frozenset(
         "ekubo_ticks_crossed",
     }
 )
+_STRATEGY_KEYS_DYNAMIC_TICK_GAS: Final[frozenset[str]] = _STRATEGY_KEYS | {
+    "wsteth_ticks_crossed",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -843,6 +865,7 @@ class WstethDeepOracle:
         self._max_ticks_per_pool = max_ticks_per_pool
         self.osaka_anchor = osaka_anchor
         self._cache: dict[int, WstethQuotePoint | None] = {}
+        self._ticks_cache: dict[int, int] = {}
 
     def quote_exact_out(self, reth_out_wei: int) -> WstethQuotePoint | None:
         size = _strict_int(reth_out_wei, "reth_out_wei", low=1)
@@ -850,6 +873,7 @@ class WstethDeepOracle:
             return self._cache[size]
 
         result: WstethQuotePoint | None = None
+        ticks_crossed = 0
         if self._ekubo_pool is not None:
             sel = select_best_wsteth_two_hop_quote(
                 self._ekubo_pool,
@@ -868,6 +892,11 @@ class WstethDeepOracle:
                     if type(raw_venue) is str and raw_venue
                     else UNIV4_WSTETH_RETH_PRIMARY_VENUE
                 )
+                sel_quote = sel.get("selected_quote")
+                if isinstance(sel_quote, Mapping):
+                    raw_ticks = sel_quote.get("total_ticks_crossed")
+                    if type(raw_ticks) is int and raw_ticks >= 0:
+                        ticks_crossed = raw_ticks
                 result = WstethQuotePoint(
                     reth_out_wei=size,
                     eth_in_wei=sel["eth_in_wei"],
@@ -887,7 +916,14 @@ class WstethDeepOracle:
                 )
 
         self._cache[size] = result
+        self._ticks_cache[size] = ticks_crossed
         return result
+
+    def quote_exact_out_with_ticks(self, reth_out_wei: int) -> tuple[WstethQuotePoint, int] | None:
+        pt = self.quote_exact_out(reth_out_wei)
+        if pt is None:
+            return None
+        return pt, self._ticks_cache.get(pt.reth_out_wei, 0)
 
     def discrete_sizes_up_to(self, max_reth_wei: int) -> tuple[int, ...]:
         if self._forward_oracle is None:
@@ -1302,7 +1338,7 @@ class _EkuboDirectOracle:
 
 @dataclass(frozen=True, slots=True)
 class _RawAllocation:
-    """Base-fee-invariant optimal allocation maximizing gross profit on a surge deposit."""
+    """Optimal allocation maximizing gross profit minus dynamic cross-tick gas cost."""
 
     feasible: bool
     infeasible_reason: str | None
@@ -1314,7 +1350,9 @@ class _RawAllocation:
     wsteth_leg2_venue: str | None
     eth_redeemed_wei: int
     gross_profit_wei: int
+    objective_wei: int
     ekubo_ticks_crossed: int
+    wsteth_ticks_crossed: int
 
     @property
     def total_reth_burned_wei(self) -> int:
@@ -1337,13 +1375,15 @@ def _infeasible_allocation(reason: str) -> _RawAllocation:
         wsteth_leg2_venue=None,
         eth_redeemed_wei=0,
         gross_profit_wei=0,
+        objective_wei=0,
         ekubo_ticks_crossed=0,
+        wsteth_ticks_crossed=0,
     )
 
 
 def _alloc_rank(alloc: _RawAllocation) -> tuple[int, int, int]:
-    """Deterministic ranking: max gross_profit, then smaller total volume, then larger Ekubo."""
-    return (alloc.gross_profit_wei, -alloc.total_reth_burned_wei, alloc.ekubo_reth_burned_wei)
+    """Deterministic ranking: max objective_wei, then smaller total volume, then larger Ekubo."""
+    return (alloc.objective_wei, -alloc.total_reth_burned_wei, alloc.ekubo_reth_burned_wei)
 
 
 def _optimize_ekubo_single(
@@ -1353,6 +1393,8 @@ def _optimize_ekubo_single(
     ekubo_max_fillable_wei: int,
     exchange_rate_wad: int,
     grid_steps: int,
+    ekubo_per_crossed_tick_gas: int = 0,
+    base_fee_wei: int = 0,
 ) -> _RawAllocation:
     cap = min(max_burnable_reth_wei, ekubo_max_fillable_wei)
     if cap <= 0:
@@ -1363,6 +1405,8 @@ def _optimize_ekubo_single(
         if quote is None:
             return None
         redeemed = (q_e * exchange_rate_wad) // WAD
+        gross = redeemed - quote.eth_in_wei
+        extra_cost = quote.ticks_crossed * ekubo_per_crossed_tick_gas * base_fee_wei
         return _RawAllocation(
             feasible=True,
             infeasible_reason=None,
@@ -1373,8 +1417,10 @@ def _optimize_ekubo_single(
             wsteth_intermediate_wei=None,
             wsteth_leg2_venue=None,
             eth_redeemed_wei=redeemed,
-            gross_profit_wei=redeemed - quote.eth_in_wei,
+            gross_profit_wei=gross,
+            objective_wei=gross - extra_cost,
             ekubo_ticks_crossed=quote.ticks_crossed,
+            wsteth_ticks_crossed=0,
         )
 
     grid: list[int] = sorted(
@@ -1438,16 +1484,21 @@ def _optimize_wsteth_single(
     wsteth_max_fillable_wei: int,
     exchange_rate_wad: int,
     grid_steps: int,
+    wsteth_per_crossed_tick_gas: int = 0,
+    base_fee_wei: int = 0,
 ) -> _RawAllocation:
     cap = min(max_burnable_reth_wei, wsteth_max_fillable_wei)
     if cap <= 0:
         return _infeasible_allocation("wsteth_two_hop_zero_fillable_depth")
 
     def _eval(q_w: int) -> _RawAllocation | None:
-        pt = wsteth.quote_exact_out(q_w)
-        if pt is None:
+        quoted = wsteth.quote_exact_out_with_ticks(q_w)
+        if quoted is None:
             return None
+        pt, ws_ticks = quoted
         redeemed = (q_w * exchange_rate_wad) // WAD
+        gross = redeemed - pt.eth_in_wei
+        extra_cost = ws_ticks * wsteth_per_crossed_tick_gas * base_fee_wei
         return _RawAllocation(
             feasible=True,
             infeasible_reason=None,
@@ -1458,8 +1509,10 @@ def _optimize_wsteth_single(
             wsteth_intermediate_wei=pt.wsteth_intermediate_wei,
             wsteth_leg2_venue=pt.leg2_venue,
             eth_redeemed_wei=redeemed,
-            gross_profit_wei=redeemed - pt.eth_in_wei,
+            gross_profit_wei=gross,
+            objective_wei=gross - extra_cost,
             ekubo_ticks_crossed=0,
+            wsteth_ticks_crossed=ws_ticks,
         )
 
     if not wsteth.is_continuous:
@@ -1542,6 +1595,9 @@ def _optimize_dual_disjoint_split(
     wsteth_single_opt: _RawAllocation,
     exchange_rate_wad: int,
     grid_steps: int,
+    ekubo_per_crossed_tick_gas: int = 0,
+    wsteth_per_crossed_tick_gas: int = 0,
+    base_fee_wei: int = 0,
 ) -> _RawAllocation:
     """Exact pure-integer optimization over disjoint ``(q_e > 0, q_w > 0, q_e + q_w <= max)``."""
     if max_burnable_reth_wei < 2:
@@ -1557,12 +1613,17 @@ def _optimize_dual_disjoint_split(
         eq = ekubo.quote_filled(q_e)
         if eq is None:
             return None
-        wq = wsteth.quote_exact_out(q_w)
-        if wq is None:
+        wq_pair = wsteth.quote_exact_out_with_ticks(q_w)
+        if wq_pair is None:
             return None
+        wq, ws_ticks = wq_pair
         total_reth = q_e + q_w
         redeemed = (total_reth * exchange_rate_wad) // WAD
         total_eth_in = eq.eth_in_wei + wq.eth_in_wei
+        gross = redeemed - total_eth_in
+        extra_tick_gas = (
+            eq.ticks_crossed * ekubo_per_crossed_tick_gas + ws_ticks * wsteth_per_crossed_tick_gas
+        )
         return _RawAllocation(
             feasible=True,
             infeasible_reason=None,
@@ -1573,8 +1634,10 @@ def _optimize_dual_disjoint_split(
             wsteth_intermediate_wei=wq.wsteth_intermediate_wei,
             wsteth_leg2_venue=wq.leg2_venue,
             eth_redeemed_wei=redeemed,
-            gross_profit_wei=redeemed - total_eth_in,
+            gross_profit_wei=gross,
+            objective_wei=gross - extra_tick_gas * base_fee_wei,
             ekubo_ticks_crossed=eq.ticks_crossed,
+            wsteth_ticks_crossed=ws_ticks,
         )
 
     best: _RawAllocation | None = None
@@ -1599,6 +1662,8 @@ def _optimize_dual_disjoint_split(
                 ekubo_max_fillable_wei=cap_e,
                 exchange_rate_wad=exchange_rate_wad,
                 grid_steps=grid_steps,
+                ekubo_per_crossed_tick_gas=ekubo_per_crossed_tick_gas,
+                base_fee_wei=base_fee_wei,
             )
             if ek_partner.feasible:
                 _consider(_eval_pair(ek_partner.ekubo_reth_burned_wei, q_w))
@@ -1613,7 +1678,7 @@ def _optimize_dual_disjoint_split(
     max_k = min(grid_steps, max_burnable_reth_wei // step)
 
     ek_grid: dict[int, ClMultiTickQuote] = {}
-    ws_grid: dict[int, WstethQuotePoint] = {}
+    ws_grid: dict[int, tuple[WstethQuotePoint, int]] = {}
     for k in range(1, max_k):
         q = k * step
         if q <= cap_e:
@@ -1621,16 +1686,16 @@ def _optimize_dual_disjoint_split(
             if eq is not None:
                 ek_grid[k] = eq
         if q <= cap_w:
-            wq = wsteth.quote_exact_out(q)
-            if wq is not None:
-                ws_grid[k] = wq
+            wq_pair = wsteth.quote_exact_out_with_ticks(q)
+            if wq_pair is not None:
+                ws_grid[k] = wq_pair
 
     # 1a. Full (k_e, k_w) grid scan over precomputed O(N) cost tables (pure int arithmetic).
     best_grid_pair: tuple[int, int] | None = None
     best_grid_rank: tuple[int, int, int] | None = None
     for k_e, eq in ek_grid.items():
         q_e = k_e * step
-        for k_w, wq in ws_grid.items():
+        for k_w, (wq, ws_ticks) in ws_grid.items():
             if k_e + k_w > max_k:
                 break
             q_w = k_w * step
@@ -1639,7 +1704,12 @@ def _optimize_dual_disjoint_split(
                 break
             redeemed = (total_q * exchange_rate_wad) // WAD
             gross = redeemed - eq.eth_in_wei - wq.eth_in_wei
-            rank = (gross, -total_q, q_e)
+            extra_tick_gas = (
+                eq.ticks_crossed * ekubo_per_crossed_tick_gas
+                + ws_ticks * wsteth_per_crossed_tick_gas
+            )
+            objective = gross - extra_tick_gas * base_fee_wei
+            rank = (objective, -total_q, q_e)
             if best_grid_rank is None or rank > best_grid_rank:
                 best_grid_rank = rank
                 best_grid_pair = (q_e, q_w)
@@ -1657,8 +1727,26 @@ def _optimize_dual_disjoint_split(
             cand_w = (k_w + 1) in ws_grid
             if not cand_e and not cand_w:
                 break
-            mc_e = (ek_grid[k_e + 1].eth_in_wei - ek_grid[k_e].eth_in_wei) if cand_e else None
-            mc_w = (ws_grid[k_w + 1].eth_in_wei - ws_grid[k_w].eth_in_wei) if cand_w else None
+            if cand_e:
+                e_next = ek_grid[k_e + 1]
+                e_cur = ek_grid[k_e]
+                mc_e: int | None = (
+                    e_next.eth_in_wei
+                    + e_next.ticks_crossed * ekubo_per_crossed_tick_gas * base_fee_wei
+                ) - (
+                    e_cur.eth_in_wei
+                    + e_cur.ticks_crossed * ekubo_per_crossed_tick_gas * base_fee_wei
+                )
+            else:
+                mc_e = None
+            if cand_w:
+                w_next_pt, w_next_ticks = ws_grid[k_w + 1]
+                w_cur_pt, w_cur_ticks = ws_grid[k_w]
+                mc_w: int | None = (
+                    w_next_pt.eth_in_wei + w_next_ticks * wsteth_per_crossed_tick_gas * base_fee_wei
+                ) - (w_cur_pt.eth_in_wei + w_cur_ticks * wsteth_per_crossed_tick_gas * base_fee_wei)
+            else:
+                mc_w = None
             cur_tot = (k_e + k_w) * step
             next_tot = cur_tot + step
             if next_tot > max_burnable_reth_wei:
@@ -1803,6 +1891,7 @@ def _build_strategy_entry(
     base_fee_wei: int,
     bribe_share_bps: int,
     min_net_profit_wei: int,
+    include_wsteth_ticks_crossed: bool = False,
 ) -> dict[str, Any]:
     counterfactual_only = strategy == STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL
     deployable_today = not counterfactual_only
@@ -1835,7 +1924,7 @@ def _build_strategy_entry(
         min_net_profit_wei=min_net_profit_wei,
     )
 
-    return {
+    entry: dict[str, Any] = {
         "strategy": strategy,
         "deployable_today": deployable_today,
         "counterfactual_only": counterfactual_only,
@@ -1865,6 +1954,9 @@ def _build_strategy_entry(
         "breakeven_base_fee_wei": str(breakeven_bf),
         "ekubo_ticks_crossed": alloc.ekubo_ticks_crossed,
     }
+    if include_wsteth_ticks_crossed:
+        entry["wsteth_ticks_crossed"] = alloc.wsteth_ticks_crossed
+    return entry
 
 
 def _actionable_net(entry: Mapping[str, Any]) -> int:
@@ -2039,6 +2131,8 @@ def analyze_dual_deep_whale_splits(
     wsteth_two_hop_0d_gas_override: int | None = None,
     sequential_2tx_gas_override: int | None = None,
     atomic_1tx_counterfactual_gas: int = DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS,
+    ekubo_per_crossed_tick_gas: int = DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
+    wsteth_per_crossed_tick_gas: int = DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
     bribe_share_bps: int = DEFAULT_BRIBE_SHARE_BPS,
     split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
@@ -2081,6 +2175,19 @@ def analyze_dual_deep_whale_splits(
         "atomic_1tx_counterfactual_gas",
         low=MIN_TX_GAS,
     )
+    checked_ek_tick_gas = _strict_int(
+        ekubo_per_crossed_tick_gas,
+        "ekubo_per_crossed_tick_gas",
+        low=0,
+        high=MAX_PER_CROSSED_TICK_GAS,
+    )
+    checked_ws_tick_gas = _strict_int(
+        wsteth_per_crossed_tick_gas,
+        "wsteth_per_crossed_tick_gas",
+        low=0,
+        high=MAX_PER_CROSSED_TICK_GAS,
+    )
+    dynamic_tick_gas = checked_ek_tick_gas > 0 or checked_ws_tick_gas > 0
 
     if not surge_deposits_eth_wei:
         raise ValueError("surge_deposits_eth_wei must be non-empty")
@@ -2208,70 +2315,153 @@ def analyze_dual_deep_whale_splits(
 
     per_surge_results: list[dict[str, Any]] = []
     for idx, (dep_wei, max_burn) in enumerate(zip(sorted_surges, max_burnables, strict=True), 1):
-        # Optimal gross-profit allocations are base-fee-invariant; solve ONCE per surge!
-        ek_opt = _optimize_ekubo_single(
-            ekubo_oracle,
-            max_burnable_reth_wei=max_burn,
-            ekubo_max_fillable_wei=ekubo_max_fillable,
-            exchange_rate_wad=effective_rate,
-            grid_steps=checked_grid_steps,
-        )
-        ws_opt = _optimize_wsteth_single(
-            wsteth_oracle,
-            max_burnable_reth_wei=max_burn,
-            wsteth_max_fillable_wei=wsteth_max_fillable,
-            exchange_rate_wad=effective_rate,
-            grid_steps=checked_grid_steps,
-        )
-        dual_opt = _optimize_dual_disjoint_split(
-            ekubo_oracle,
-            wsteth_oracle,
-            max_burnable_reth_wei=max_burn,
-            ekubo_max_fillable_wei=ekubo_max_fillable,
-            wsteth_max_fillable_wei=wsteth_max_fillable,
-            ekubo_single_opt=ek_opt,
-            wsteth_single_opt=ws_opt,
-            exchange_rate_wad=effective_rate,
-            grid_steps=checked_grid_steps,
-        )
+        # When both per-crossed-tick gas params are 0, optimal allocations are base-fee-invariant;
+        # solve ONCE per surge. Otherwise re-optimize tick-gas-aware allocations per base_fee!
+        static_allocs: tuple[_RawAllocation, _RawAllocation, _RawAllocation] | None = None
+        ek_opt_const: _RawAllocation | None = None
+        ws_opt_const: _RawAllocation | None = None
+        if not dynamic_tick_gas:
+            ek_s = _optimize_ekubo_single(
+                ekubo_oracle,
+                max_burnable_reth_wei=max_burn,
+                ekubo_max_fillable_wei=ekubo_max_fillable,
+                exchange_rate_wad=effective_rate,
+                grid_steps=checked_grid_steps,
+            )
+            ws_s = _optimize_wsteth_single(
+                wsteth_oracle,
+                max_burnable_reth_wei=max_burn,
+                wsteth_max_fillable_wei=wsteth_max_fillable,
+                exchange_rate_wad=effective_rate,
+                grid_steps=checked_grid_steps,
+            )
+            dual_s = _optimize_dual_disjoint_split(
+                ekubo_oracle,
+                wsteth_oracle,
+                max_burnable_reth_wei=max_burn,
+                ekubo_max_fillable_wei=ekubo_max_fillable,
+                wsteth_max_fillable_wei=wsteth_max_fillable,
+                ekubo_single_opt=ek_s,
+                wsteth_single_opt=ws_s,
+                exchange_rate_wad=effective_rate,
+                grid_steps=checked_grid_steps,
+            )
+            static_allocs = (ek_s, ws_s, dual_s)
+        else:
+            if checked_ek_tick_gas == 0:
+                ek_opt_const = _optimize_ekubo_single(
+                    ekubo_oracle,
+                    max_burnable_reth_wei=max_burn,
+                    ekubo_max_fillable_wei=ekubo_max_fillable,
+                    exchange_rate_wad=effective_rate,
+                    grid_steps=checked_grid_steps,
+                )
+            if checked_ws_tick_gas == 0:
+                ws_opt_const = _optimize_wsteth_single(
+                    wsteth_oracle,
+                    max_burnable_reth_wei=max_burn,
+                    wsteth_max_fillable_wei=wsteth_max_fillable,
+                    exchange_rate_wad=effective_rate,
+                    grid_steps=checked_grid_steps,
+                )
 
         regimes: list[dict[str, Any]] = []
         for fee in sorted_fees:
+            if static_allocs is not None:
+                ek_opt, ws_opt, dual_opt = static_allocs
+                ek_eff_gas = ekubo_gas
+                ws_eff_gas = wsteth_gas
+                dual_2tx_eff_gas = seq_2tx_gas
+                dual_1tx_eff_gas = checked_1tx_gas
+            else:
+                ek_opt = (
+                    ek_opt_const
+                    if ek_opt_const is not None
+                    else _optimize_ekubo_single(
+                        ekubo_oracle,
+                        max_burnable_reth_wei=max_burn,
+                        ekubo_max_fillable_wei=ekubo_max_fillable,
+                        exchange_rate_wad=effective_rate,
+                        grid_steps=checked_grid_steps,
+                        ekubo_per_crossed_tick_gas=checked_ek_tick_gas,
+                        base_fee_wei=fee,
+                    )
+                )
+                ws_opt = (
+                    ws_opt_const
+                    if ws_opt_const is not None
+                    else _optimize_wsteth_single(
+                        wsteth_oracle,
+                        max_burnable_reth_wei=max_burn,
+                        wsteth_max_fillable_wei=wsteth_max_fillable,
+                        exchange_rate_wad=effective_rate,
+                        grid_steps=checked_grid_steps,
+                        wsteth_per_crossed_tick_gas=checked_ws_tick_gas,
+                        base_fee_wei=fee,
+                    )
+                )
+                dual_opt = _optimize_dual_disjoint_split(
+                    ekubo_oracle,
+                    wsteth_oracle,
+                    max_burnable_reth_wei=max_burn,
+                    ekubo_max_fillable_wei=ekubo_max_fillable,
+                    wsteth_max_fillable_wei=wsteth_max_fillable,
+                    ekubo_single_opt=ek_opt,
+                    wsteth_single_opt=ws_opt,
+                    exchange_rate_wad=effective_rate,
+                    grid_steps=checked_grid_steps,
+                    ekubo_per_crossed_tick_gas=checked_ek_tick_gas,
+                    wsteth_per_crossed_tick_gas=checked_ws_tick_gas,
+                    base_fee_wei=fee,
+                )
+                ek_eff_gas = ekubo_gas + ek_opt.ekubo_ticks_crossed * checked_ek_tick_gas
+                ws_eff_gas = wsteth_gas + ws_opt.wsteth_ticks_crossed * checked_ws_tick_gas
+                dual_extra_gas = (
+                    dual_opt.ekubo_ticks_crossed * checked_ek_tick_gas
+                    + dual_opt.wsteth_ticks_crossed * checked_ws_tick_gas
+                )
+                dual_2tx_eff_gas = seq_2tx_gas + dual_extra_gas
+                dual_1tx_eff_gas = checked_1tx_gas + dual_extra_gas
+
             s_ek = _build_strategy_entry(
                 strategy=STRATEGY_EKUBO_DIRECT_ONLY,
                 alloc=ek_opt,
                 max_burnable_reth_wei=max_burn,
-                gas_used=ekubo_gas,
+                gas_used=ek_eff_gas,
                 base_fee_wei=fee,
                 bribe_share_bps=checked_bribe_bps,
                 min_net_profit_wei=checked_min_profit,
+                include_wsteth_ticks_crossed=dynamic_tick_gas,
             )
             s_ws = _build_strategy_entry(
                 strategy=STRATEGY_WSTETH_TWO_HOP_ONLY,
                 alloc=ws_opt,
                 max_burnable_reth_wei=max_burn,
-                gas_used=wsteth_gas,
+                gas_used=ws_eff_gas,
                 base_fee_wei=fee,
                 bribe_share_bps=checked_bribe_bps,
                 min_net_profit_wei=checked_min_profit,
+                include_wsteth_ticks_crossed=dynamic_tick_gas,
             )
             s_2tx = _build_strategy_entry(
                 strategy=STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
                 alloc=dual_opt,
                 max_burnable_reth_wei=max_burn,
-                gas_used=seq_2tx_gas,
+                gas_used=dual_2tx_eff_gas,
                 base_fee_wei=fee,
                 bribe_share_bps=checked_bribe_bps,
                 min_net_profit_wei=checked_min_profit,
+                include_wsteth_ticks_crossed=dynamic_tick_gas,
             )
             s_1tx = _build_strategy_entry(
                 strategy=STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL,
                 alloc=dual_opt,
                 max_burnable_reth_wei=max_burn,
-                gas_used=checked_1tx_gas,
+                gas_used=dual_1tx_eff_gas,
                 base_fee_wei=fee,
                 bribe_share_bps=checked_bribe_bps,
                 min_net_profit_wei=checked_min_profit,
+                include_wsteth_ticks_crossed=dynamic_tick_gas,
             )
             strats: dict[str, dict[str, Any]] = {
                 STRATEGY_EKUBO_DIRECT_ONLY: s_ek,
@@ -2335,6 +2525,35 @@ def analyze_dual_deep_whale_splits(
         recommend_1tx_savings_threshold_wei=checked_rec_thresh,
     )
 
+    gas_cal_src: dict[str, str] = {
+        "ekubo_0d_gas": ekubo_gas_src,
+        "wsteth_two_hop_0d_gas": wsteth_gas_src,
+        "sequential_2tx_gas": seq_2tx_gas_src,
+        "atomic_1tx_counterfactual_gas": atomic_1tx_gas_src,
+    }
+    params_doc: dict[str, Any] = {
+        "surge_deposits_eth_wei": [str(d) for d in sorted_surges],
+        "base_fees_wei": [str(f) for f in sorted_fees],
+        "ekubo_0d_gas": ekubo_gas,
+        "wsteth_two_hop_0d_gas": wsteth_gas,
+        "sequential_2tx_gas": seq_2tx_gas,
+        "atomic_1tx_counterfactual_gas": checked_1tx_gas,
+        "bribe_share_bps": checked_bribe_bps,
+        "split_grid_steps": checked_grid_steps,
+        "min_net_profit_wei": str(checked_min_profit),
+        "osaka_anchor_impact_bps": used_anchor_impact_bps,
+        "recommend_1tx_savings_threshold_wei": str(checked_rec_thresh),
+    }
+    if dynamic_tick_gas:
+        gas_cal_src["ekubo_per_crossed_tick_gas"] = (
+            "explicit_per_tick_calibration" if checked_ek_tick_gas > 0 else "disabled_zero"
+        )
+        gas_cal_src["wsteth_per_crossed_tick_gas"] = (
+            "explicit_per_tick_calibration" if checked_ws_tick_gas > 0 else "disabled_zero"
+        )
+        params_doc["ekubo_per_crossed_tick_gas"] = checked_ek_tick_gas
+        params_doc["wsteth_per_crossed_tick_gas"] = checked_ws_tick_gas
+
     body: dict[str, Any] = {
         "schema": REPORT_SCHEMA,
         "disclaimer": DISCLAIMER,
@@ -2371,12 +2590,7 @@ def analyze_dual_deep_whale_splits(
             "osaka_anchor_calibration": (
                 None if wsteth_oracle.osaka_anchor is None else wsteth_oracle.osaka_anchor.to_dict()
             ),
-            "gas_calibration_source": {
-                "ekubo_0d_gas": ekubo_gas_src,
-                "wsteth_two_hop_0d_gas": wsteth_gas_src,
-                "sequential_2tx_gas": seq_2tx_gas_src,
-                "atomic_1tx_counterfactual_gas": atomic_1tx_gas_src,
-            },
+            "gas_calibration_source": gas_cal_src,
         },
         "evaluation_scope": {
             "zero_rpc_offline_analysis": True,
@@ -2390,19 +2604,7 @@ def analyze_dual_deep_whale_splits(
             "base_fee_count": len(sorted_fees),
             "total_cells": len(sorted_surges) * len(sorted_fees),
         },
-        "parameters": {
-            "surge_deposits_eth_wei": [str(d) for d in sorted_surges],
-            "base_fees_wei": [str(f) for f in sorted_fees],
-            "ekubo_0d_gas": ekubo_gas,
-            "wsteth_two_hop_0d_gas": wsteth_gas,
-            "sequential_2tx_gas": seq_2tx_gas,
-            "atomic_1tx_counterfactual_gas": checked_1tx_gas,
-            "bribe_share_bps": checked_bribe_bps,
-            "split_grid_steps": checked_grid_steps,
-            "min_net_profit_wei": str(checked_min_profit),
-            "osaka_anchor_impact_bps": used_anchor_impact_bps,
-            "recommend_1tx_savings_threshold_wei": str(checked_rec_thresh),
-        },
+        "parameters": params_doc,
         "capacity_diagnostics": {
             "max_surge_deposit_eth_wei": str(sorted_surges[-1]),
             "max_surge_burnable_reth_wei": str(max_global_burnable),
@@ -2433,8 +2635,12 @@ def _verify_strategy_entry(
     base_fee_wei: int,
     bribe_share_bps: int,
     min_net_profit_wei: int,
+    ekubo_per_crossed_tick_gas: int = 0,
+    wsteth_per_crossed_tick_gas: int = 0,
+    expect_dynamic_tick_gas: bool = False,
 ) -> bool:
-    if not isinstance(entry, Mapping) or set(entry) != _STRATEGY_KEYS:
+    expected_keys = _STRATEGY_KEYS_DYNAMIC_TICK_GAS if expect_dynamic_tick_gas else _STRATEGY_KEYS
+    if not isinstance(entry, Mapping) or set(entry) != expected_keys:
         return False
     if entry["strategy"] != expected_strategy:
         return False
@@ -2492,7 +2698,38 @@ def _verify_strategy_entry(
         if type(entry[int_key]) is not int:
             return False
 
-    if entry["gas_used"] != expected_gas or entry["ekubo_ticks_crossed"] < 0:
+    ek_ticks = entry["ekubo_ticks_crossed"]
+    if ek_ticks < 0:
+        return False
+
+    ws_ticks = 0
+    if expect_dynamic_tick_gas:
+        raw_ws_ticks = entry["wsteth_ticks_crossed"]
+        if type(raw_ws_ticks) is not int or raw_ws_ticks < 0:
+            return False
+        ws_ticks = raw_ws_ticks
+
+    if expected_strategy == STRATEGY_EKUBO_DIRECT_ONLY and ws_ticks != 0:
+        return False
+    if expected_strategy == STRATEGY_WSTETH_TWO_HOP_ONLY and ek_ticks != 0:
+        return False
+    if not feasible and (ek_ticks != 0 or ws_ticks != 0):
+        return False
+
+    effective_expected_gas = expected_gas
+    if expect_dynamic_tick_gas:
+        if expected_strategy == STRATEGY_EKUBO_DIRECT_ONLY:
+            effective_expected_gas = expected_gas + ek_ticks * ekubo_per_crossed_tick_gas
+        elif expected_strategy == STRATEGY_WSTETH_TWO_HOP_ONLY:
+            effective_expected_gas = expected_gas + ws_ticks * wsteth_per_crossed_tick_gas
+        else:
+            effective_expected_gas = (
+                expected_gas
+                + ek_ticks * ekubo_per_crossed_tick_gas
+                + ws_ticks * wsteth_per_crossed_tick_gas
+            )
+
+    if entry["gas_used"] != effective_expected_gas:
         return False
 
     q_e = int(entry["ekubo_reth_burned_wei"], 10)
@@ -2512,7 +2749,7 @@ def _verify_strategy_entry(
         return False
     if e_tot != e_e + e_w:
         return False
-    if gas_cost != expected_gas * base_fee_wei:
+    if gas_cost != effective_expected_gas * base_fee_wei:
         return False
 
     if expected_strategy == STRATEGY_EKUBO_DIRECT_ONLY and (q_w != 0 or e_w != 0):
@@ -2568,7 +2805,7 @@ def _verify_strategy_entry(
     exp_be = _compute_breakeven_base_fee_wei(
         feasible=feasible,
         gross_profit_wei=gross,
-        gas_used=expected_gas,
+        gas_used=effective_expected_gas,
         min_net_profit_wei=min_net_profit_wei,
     )
     return bribe == exp_bribe and be_bf == exp_be
@@ -2609,11 +2846,12 @@ def verify_dual_deep_whale_report(payload: object) -> bool:
         or not isinstance(scope, Mapping)
         or set(scope) != _EVAL_SCOPE_KEYS
         or not isinstance(params, Mapping)
-        or set(params) != _PARAMETERS_KEYS
+        or set(params) not in (_PARAMETERS_KEYS, _PARAMETERS_KEYS_DYNAMIC_TICK_GAS)
         or not isinstance(cap_diag, Mapping)
         or set(cap_diag) != _CAPACITY_DIAG_KEYS
     ):
         return False
+    dynamic_tick_gas = set(params) == _PARAMETERS_KEYS_DYNAMIC_TICK_GAS
 
     curve_source = prov["wsteth_curve_source"]
     if (
@@ -2694,15 +2932,29 @@ def verify_dual_deep_whale_report(payload: object) -> bool:
         return False
 
     gas_src = prov["gas_calibration_source"]
-    if not isinstance(gas_src, Mapping) or set(gas_src) != {
-        "ekubo_0d_gas",
-        "wsteth_two_hop_0d_gas",
-        "sequential_2tx_gas",
-        "atomic_1tx_counterfactual_gas",
-    }:
+    expected_gas_src_keys = (
+        _GAS_CAL_SRC_KEYS_DYNAMIC_TICK_GAS if dynamic_tick_gas else _GAS_CAL_SRC_KEYS
+    )
+    if not isinstance(gas_src, Mapping) or set(gas_src) != expected_gas_src_keys:
         return False
     if any(type(v) is not str or not v for v in gas_src.values()):
         return False
+
+    ek_tick_gas = 0
+    ws_tick_gas = 0
+    if dynamic_tick_gas:
+        raw_ek_tg = params["ekubo_per_crossed_tick_gas"]
+        raw_ws_tg = params["wsteth_per_crossed_tick_gas"]
+        if (
+            type(raw_ek_tg) is not int
+            or not 0 <= raw_ek_tg <= MAX_PER_CROSSED_TICK_GAS
+            or type(raw_ws_tg) is not int
+            or not 0 <= raw_ws_tg <= MAX_PER_CROSSED_TICK_GAS
+            or (raw_ek_tg == 0 and raw_ws_tg == 0)
+        ):
+            return False
+        ek_tick_gas = raw_ek_tg
+        ws_tick_gas = raw_ws_tg
 
     effective_rate = int(prov["effective_exchange_rate_wad"], 10)
 
@@ -2849,20 +3101,26 @@ def verify_dual_deep_whale_report(payload: object) -> bool:
                     base_fee_wei=exp_fee,
                     bribe_share_bps=bribe_bps,
                     min_net_profit_wei=min_profit,
+                    ekubo_per_crossed_tick_gas=ek_tick_gas,
+                    wsteth_per_crossed_tick_gas=ws_tick_gas,
+                    expect_dynamic_tick_gas=dynamic_tick_gas,
                 ):
                     return False
 
             # Dual 2-tx and counterfactual 1-tx share exact underlying disjoint split allocation.
             s2 = strats[STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]
             s1 = strats[STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL]
-            for shared_key in (
+            shared_keys: tuple[str, ...] = (
                 "feasible",
                 "ekubo_reth_burned_wei",
                 "wsteth_reth_burned_wei",
                 "ekubo_eth_in_wei",
                 "wsteth_eth_in_wei",
                 "gross_profit_wei",
-            ):
+                "ekubo_ticks_crossed",
+                *(("wsteth_ticks_crossed",) if dynamic_tick_gas else ()),
+            )
+            for shared_key in shared_keys:
                 if s2[shared_key] != s1[shared_key]:
                     return False
 
@@ -2983,6 +3241,12 @@ def render_dual_deep_whale_markdown(report: Mapping[str, Any]) -> str:
             f"Sequential 2-tx `{params['sequential_2tx_gas']:,}` | "
             f"Counterfactual 1-tx `{params['atomic_1tx_counterfactual_gas']:,}` "
             "(`counterfactual_only`)"
+            + (
+                f" | Per-Crossed-Tick Gas: Ekubo `+{params['ekubo_per_crossed_tick_gas']:,}`, "
+                f"wstETH `+{params['wsteth_per_crossed_tick_gas']:,}`"
+                if "ekubo_per_crossed_tick_gas" in params
+                else ""
+            )
         ),
         "",
         f"> **Disclaimer**: {report['disclaimer']}",
@@ -3205,6 +3469,8 @@ def build_rust_dual_deep_2tx_request(
     wsteth_two_hop_0d_gas_override: int | None = None,
     sequential_2tx_gas_override: int | None = None,
     atomic_1tx_counterfactual_gas: int = DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS,
+    ekubo_per_crossed_tick_gas: int = DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
+    wsteth_per_crossed_tick_gas: int = DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
     bribe_share_bps: int = DEFAULT_BRIBE_SHARE_BPS,
     split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
@@ -3233,6 +3499,18 @@ def build_rust_dual_deep_2tx_request(
     )
     checked_1tx_gas = _strict_int(
         atomic_1tx_counterfactual_gas, "atomic_1tx_counterfactual_gas", low=MIN_TX_GAS
+    )
+    checked_ek_tick_gas = _strict_int(
+        ekubo_per_crossed_tick_gas,
+        "ekubo_per_crossed_tick_gas",
+        low=0,
+        high=MAX_PER_CROSSED_TICK_GAS,
+    )
+    checked_ws_tick_gas = _strict_int(
+        wsteth_per_crossed_tick_gas,
+        "wsteth_per_crossed_tick_gas",
+        low=0,
+        high=MAX_PER_CROSSED_TICK_GAS,
     )
 
     if not surge_deposits_eth_wei or len(surge_deposits_eth_wei) > MAX_RUST_DUAL_DEEP_SURGES:
@@ -3319,7 +3597,7 @@ def build_rust_dual_deep_2tx_request(
         for pid, ticks in sorted(wsteth_oracle._v4_ticks_by_pool.items()):
             v4_ticks_wire[pid] = [_serialize_wsteth_tick_wire(t) for t in ticks]
 
-    return {
+    wire: dict[str, Any] = {
         "ekubo_direct_pool": ekubo_direct_pool,
         "ekubo_direct_ticks": ekubo_direct_ticks,
         "ekubo_eth_wsteth_pool": _pick_wire_fields(ek_ws_pool, _EKUBO_WSTETH_WIRE_KEYS),
@@ -3343,6 +3621,10 @@ def build_rust_dual_deep_2tx_request(
         "min_net_profit_wei": str(checked_min_profit),
         "recommend_1tx_savings_threshold_wei": str(checked_rec_thresh),
     }
+    if checked_ek_tick_gas > 0 or checked_ws_tick_gas > 0:
+        wire["ekubo_per_crossed_tick_gas"] = checked_ek_tick_gas
+        wire["wsteth_per_crossed_tick_gas"] = checked_ws_tick_gas
+    return wire
 
 
 def _verify_rust_dual_deep_2tx_result(
@@ -3373,6 +3655,42 @@ def _verify_rust_dual_deep_2tx_result(
         raise ValueError("rust dual-deep 2-tx result_sha256 mismatch")
 
     params = _require_mapping(result["parameters"], "rust_dual_deep_2tx.parameters")
+    ek_tick_gas = _strict_int(
+        wire_request.get("ekubo_per_crossed_tick_gas", 0),
+        "wire_request.ekubo_per_crossed_tick_gas",
+        low=0,
+        high=MAX_PER_CROSSED_TICK_GAS,
+    )
+    ws_tick_gas = _strict_int(
+        wire_request.get("wsteth_per_crossed_tick_gas", 0),
+        "wire_request.wsteth_per_crossed_tick_gas",
+        low=0,
+        high=MAX_PER_CROSSED_TICK_GAS,
+    )
+    dynamic_tick_gas = ek_tick_gas > 0 or ws_tick_gas > 0
+    expected_param_keys: frozenset[str] = frozenset(
+        {
+            "exchange_rate_wad",
+            "max_ticks_per_pool",
+            "surge_deposits_eth_wei",
+            "base_fees_wei",
+            "ekubo_0d_gas",
+            "wsteth_two_hop_0d_gas",
+            "sequential_2tx_gas",
+            "atomic_1tx_counterfactual_gas",
+            "bribe_share_bps",
+            "split_grid_steps",
+            "min_net_profit_wei",
+            "recommend_1tx_savings_threshold_wei",
+            *(
+                ("ekubo_per_crossed_tick_gas", "wsteth_per_crossed_tick_gas")
+                if dynamic_tick_gas
+                else ()
+            ),
+        }
+    )
+    if set(params) != expected_param_keys:
+        raise ValueError("rust dual-deep 2-tx parameters keys mismatch")
     for key in (
         "exchange_rate_wad",
         "max_ticks_per_pool",
@@ -3389,6 +3707,13 @@ def _verify_rust_dual_deep_2tx_result(
     ):
         if params.get(key) != wire_request[key]:
             raise ValueError(f"rust dual-deep 2-tx parameters.{key} disagrees with request")
+    if dynamic_tick_gas and (
+        params.get("ekubo_per_crossed_tick_gas") != ek_tick_gas
+        or params.get("wsteth_per_crossed_tick_gas") != ws_tick_gas
+    ):
+        raise ValueError(
+            "rust dual-deep 2-tx parameters per-crossed-tick gas disagrees with request"
+        )
 
     effective_rate = int(wire_request["exchange_rate_wad"], 10)
     surges = [int(s, 10) for s in wire_request["surge_deposits_eth_wei"]]
@@ -3456,6 +3781,9 @@ def _verify_rust_dual_deep_2tx_result(
                     base_fee_wei=exp_fee,
                     bribe_share_bps=bribe_bps,
                     min_net_profit_wei=min_profit,
+                    ekubo_per_crossed_tick_gas=ek_tick_gas,
+                    wsteth_per_crossed_tick_gas=ws_tick_gas,
+                    expect_dynamic_tick_gas=dynamic_tick_gas,
                 ):
                     raise ValueError(
                         f"rust dual-deep 2-tx strategy {s_name!r} failed accounting check"
@@ -3465,6 +3793,18 @@ def _verify_rust_dual_deep_2tx_result(
             exp_wc, exp_wc_net, exp_wc_br = _select_winner(strats, ALL_STRATEGIES)
             s2 = strats[STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]
             s1 = strats[STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL]
+            for shared_key in (
+                "feasible",
+                "ekubo_reth_burned_wei",
+                "wsteth_reth_burned_wei",
+                "ekubo_eth_in_wei",
+                "wsteth_eth_in_wei",
+                "gross_profit_wei",
+                "ekubo_ticks_crossed",
+                *(("wsteth_ticks_crossed",) if dynamic_tick_gas else ()),
+            ):
+                if s2[shared_key] != s1[shared_key]:
+                    raise ValueError(f"rust dual-deep 2-tx dual 1tx/2tx mismatch on {shared_key!r}")
             exp_g2 = _actionable_net(s2) - exp_bs_net
             exp_g1 = _actionable_net(s1) - exp_bs_net
             exp_sav = (
@@ -3519,6 +3859,8 @@ def evaluate_dual_deep_whale_splits_rust(
     wsteth_two_hop_0d_gas_override: int | None = None,
     sequential_2tx_gas_override: int | None = None,
     atomic_1tx_counterfactual_gas: int = DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS,
+    ekubo_per_crossed_tick_gas: int = DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
+    wsteth_per_crossed_tick_gas: int = DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
     bribe_share_bps: int = DEFAULT_BRIBE_SHARE_BPS,
     split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
@@ -3550,6 +3892,8 @@ def evaluate_dual_deep_whale_splits_rust(
         wsteth_two_hop_0d_gas_override=wsteth_two_hop_0d_gas_override,
         sequential_2tx_gas_override=sequential_2tx_gas_override,
         atomic_1tx_counterfactual_gas=atomic_1tx_counterfactual_gas,
+        ekubo_per_crossed_tick_gas=ekubo_per_crossed_tick_gas,
+        wsteth_per_crossed_tick_gas=wsteth_per_crossed_tick_gas,
         bribe_share_bps=bribe_share_bps,
         split_grid_steps=split_grid_steps,
         min_net_profit_wei=min_net_profit_wei,
@@ -3571,6 +3915,8 @@ def evaluate_dual_deep_whale_splits_rust(
             wsteth_two_hop_0d_gas_override=wsteth_two_hop_0d_gas_override,
             sequential_2tx_gas_override=sequential_2tx_gas_override,
             atomic_1tx_counterfactual_gas=atomic_1tx_counterfactual_gas,
+            ekubo_per_crossed_tick_gas=ekubo_per_crossed_tick_gas,
+            wsteth_per_crossed_tick_gas=wsteth_per_crossed_tick_gas,
             bribe_share_bps=bribe_share_bps,
             split_grid_steps=split_grid_steps,
             min_net_profit_wei=min_net_profit_wei,
@@ -3600,6 +3946,8 @@ def select_single_vs_dual_deep_2tx_plan(
     wsteth_two_hop_0d_gas_override: int | None = None,
     sequential_2tx_gas_override: int | None = None,
     atomic_1tx_counterfactual_gas: int = DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS,
+    ekubo_per_crossed_tick_gas: int = DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
+    wsteth_per_crossed_tick_gas: int = DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
     bribe_share_bps: int = DEFAULT_BRIBE_SHARE_BPS,
     split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
@@ -3619,6 +3967,18 @@ def select_single_vs_dual_deep_2tx_plan(
     checked_bribe_bps = _strict_int(bribe_share_bps, "bribe_share_bps", low=0, high=BPS_SCALE)
     checked_min_profit = _strict_int(
         min_net_profit_wei, "min_net_profit_wei", low=0, high=UINT256_MAX
+    )
+    checked_ek_tick_gas = _strict_int(
+        ekubo_per_crossed_tick_gas,
+        "ekubo_per_crossed_tick_gas",
+        low=0,
+        high=MAX_PER_CROSSED_TICK_GAS,
+    )
+    checked_ws_tick_gas = _strict_int(
+        wsteth_per_crossed_tick_gas,
+        "wsteth_per_crossed_tick_gas",
+        low=0,
+        high=MAX_PER_CROSSED_TICK_GAS,
     )
     if type(single_tx_incumbent_route) is not str or not single_tx_incumbent_route:
         raise ValueError("single_tx_incumbent_route must be a non-empty string")
@@ -3650,6 +4010,8 @@ def select_single_vs_dual_deep_2tx_plan(
         wsteth_two_hop_0d_gas_override=wsteth_two_hop_0d_gas_override,
         sequential_2tx_gas_override=sequential_2tx_gas_override,
         atomic_1tx_counterfactual_gas=atomic_1tx_counterfactual_gas,
+        ekubo_per_crossed_tick_gas=checked_ek_tick_gas,
+        wsteth_per_crossed_tick_gas=checked_ws_tick_gas,
         bribe_share_bps=checked_bribe_bps,
         split_grid_steps=split_grid_steps,
         min_net_profit_wei=checked_min_profit,
@@ -3793,6 +4155,7 @@ __all__ = [
     "DEFAULT_BASE_FEES_WEI",
     "DEFAULT_BRIBE_SHARE_BPS",
     "DEFAULT_EKUBO_0D_GAS",
+    "DEFAULT_EKUBO_PER_CROSSED_TICK_GAS",
     "DEFAULT_MIN_NET_PROFIT_WEI",
     "DEFAULT_OSAKA_ANCHOR_IMPACT_BPS",
     "DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI",
@@ -3800,11 +4163,13 @@ __all__ = [
     "DEFAULT_SPLIT_GRID_STEPS",
     "DEFAULT_SURGE_DEPOSITS_ETH_STR",
     "DEFAULT_SURGE_DEPOSITS_ETH_WEI",
+    "DEFAULT_WSTETH_PER_CROSSED_TICK_GAS",
     "DEFAULT_WSTETH_TWO_HOP_0D_GAS",
     "DEPLOYABLE_STRATEGIES",
     "DUAL_DEEP_2TX_PLAN_SCHEMA",
     "EXTERNAL_SINGLE_TX_INCUMBENT",
     "MAX_OSAKA_ANCHOR_IMPACT_BPS",
+    "MAX_PER_CROSSED_TICK_GAS",
     "MAX_RUST_DUAL_DEEP_BASE_FEES",
     "MAX_RUST_DUAL_DEEP_SURGES",
     "MAX_SPLIT_GRID_STEPS",

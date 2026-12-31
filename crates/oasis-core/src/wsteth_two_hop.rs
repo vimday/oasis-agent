@@ -3637,12 +3637,13 @@ fn walk_segments_exact_out_core(
         return Ok(WalkResult::Unavailable("amount_out_of_range"));
     }
 
+    if p_next == seg.sqrt_price_end && seg.crosses_initialized {
+        ticks_crossed += 1;
+    }
+
     let final_tick = if !compute_final_tick {
         0
     } else if p_next == seg.sqrt_price_end {
-        if seg.crosses_initialized {
-            ticks_crossed += 1;
-        }
         seg.tick_lower - 1
     } else {
         tick_at_sqrt_price_bounded(
@@ -3688,6 +3689,9 @@ pub struct PreparedWstethQuote {
     pub eth_in_wei: U256,
     pub wsteth_intermediate_wei: U256,
     pub selected_v4_venue_idx: usize,
+    pub leg1_ticks_crossed: usize,
+    pub leg2_ticks_crossed: usize,
+    pub total_ticks_crossed: usize,
 }
 
 /// Pre-validated and pre-segmented Ekubo (`ETH/wstETH`) + canonical Uniswap v4 (`wstETH/rETH`)
@@ -3903,11 +3907,18 @@ impl PreparedWstethTwoHopPools {
                 continue;
             };
             let eth_in = leg1.amount_in_wei;
+            let total_ticks_crossed = leg1
+                .ticks_crossed
+                .checked_add(leg2.ticks_crossed)
+                .ok_or(WstethTwoHopError::Overflow("total_ticks_crossed"))?;
             if best.is_none_or(|cur| eth_in < cur.eth_in_wei) {
                 best = Some(PreparedWstethQuote {
                     eth_in_wei: eth_in,
                     wsteth_intermediate_wei: wsteth_intermediate,
                     selected_v4_venue_idx: slot_idx,
+                    leg1_ticks_crossed: leg1.ticks_crossed,
+                    leg2_ticks_crossed: leg2.ticks_crossed,
+                    total_ticks_crossed,
                 });
             }
         }
@@ -5674,6 +5685,11 @@ mod tests {
                     Some(prepared.venue_name(pq.selected_v4_venue_idx)),
                     sel.selected_v4_venue
                 );
+                let sel_pid = sel.selected_v4_pool_id.expect("selected pool id");
+                let sel_q = sel.pool_quotes.get(sel_pid).expect("selected pool quote");
+                assert_eq!(pq.leg1_ticks_crossed, sel_q.leg1_ticks_crossed);
+                assert_eq!(pq.leg2_ticks_crossed, sel_q.leg2_ticks_crossed);
+                assert_eq!(pq.total_ticks_crossed, sel_q.total_ticks_crossed);
             } else {
                 assert_eq!(q, None);
             }
@@ -5771,6 +5787,11 @@ mod tests {
                     Some(prepared_mt.venue_name(pq.selected_v4_venue_idx)),
                     sel.selected_v4_venue
                 );
+                let sel_pid = sel.selected_v4_pool_id.expect("selected pool id");
+                let sel_q = sel.pool_quotes.get(sel_pid).expect("selected pool quote");
+                assert_eq!(pq.leg1_ticks_crossed, sel_q.leg1_ticks_crossed);
+                assert_eq!(pq.leg2_ticks_crossed, sel_q.leg2_ticks_crossed);
+                assert_eq!(pq.total_ticks_crossed, sel_q.total_ticks_crossed);
             } else {
                 assert_eq!(q, None);
             }

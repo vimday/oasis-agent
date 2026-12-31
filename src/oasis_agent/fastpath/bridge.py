@@ -869,6 +869,14 @@ _RETH_DUAL_DEEP_2TX_PARAM_KEYS: Final[frozenset[str]] = frozenset(
         "recommend_1tx_savings_threshold_wei",
     }
 )
+_RETH_DUAL_DEEP_2TX_MAX_PER_CROSSED_TICK_GAS: Final[int] = 200_000
+_RETH_DUAL_DEEP_2TX_PARAM_KEYS_DYNAMIC_TICK_GAS: Final[frozenset[str]] = (
+    _RETH_DUAL_DEEP_2TX_PARAM_KEYS
+    | {
+        "ekubo_per_crossed_tick_gas",
+        "wsteth_per_crossed_tick_gas",
+    }
+)
 _RETH_DUAL_DEEP_2TX_CAP_KEYS: Final[frozenset[str]] = frozenset(
     {
         "max_surge_deposit_eth_wei",
@@ -956,6 +964,9 @@ _RETH_DUAL_DEEP_2TX_STRATEGY_KEYS: Final[frozenset[str]] = frozenset(
         "breakeven_base_fee_wei",
         "ekubo_ticks_crossed",
     }
+)
+_RETH_DUAL_DEEP_2TX_STRATEGY_KEYS_DYNAMIC_TICK_GAS: Final[frozenset[str]] = (
+    _RETH_DUAL_DEEP_2TX_STRATEGY_KEYS | {"wsteth_ticks_crossed"}
 )
 _RETH_DUAL_DEEP_2TX_BEST_CELL_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -8462,14 +8473,21 @@ def _dual_deep_require_bool(value: object, name: str) -> bool:
 
 
 def _decode_reth_dual_deep_2tx_strategy(
-    raw: object, expected_name: str, prefix: str
+    raw: object,
+    expected_name: str,
+    prefix: str,
+    *,
+    expect_dynamic_tick_gas: bool = False,
 ) -> dict[str, Any]:
     if type(raw) is not dict and not isinstance(raw, Mapping):
         raise FastpathCallError(f"reth_dual_deep_2tx {prefix} must be a JSON object")
-    if len(raw) != len(_RETH_DUAL_DEEP_2TX_STRATEGY_KEYS) or not (
-        _RETH_DUAL_DEEP_2TX_STRATEGY_KEYS.issuperset(raw)
-    ):
-        _require_joint_block_exact_keys(raw, _RETH_DUAL_DEEP_2TX_STRATEGY_KEYS, prefix)
+    expected_keys = (
+        _RETH_DUAL_DEEP_2TX_STRATEGY_KEYS_DYNAMIC_TICK_GAS
+        if expect_dynamic_tick_gas
+        else _RETH_DUAL_DEEP_2TX_STRATEGY_KEYS
+    )
+    if len(raw) != len(expected_keys) or not expected_keys.issuperset(raw):
+        _require_joint_block_exact_keys(raw, expected_keys, prefix)
     if raw["strategy"] != expected_name:
         raise FastpathCallError(
             f"reth_dual_deep_2tx {prefix}.strategy mismatch: "
@@ -8526,7 +8544,7 @@ def _decode_reth_dual_deep_2tx_strategy(
         raw["ekubo_ticks_crossed"], f"{prefix}.ekubo_ticks_crossed", low=0
     )
 
-    return {
+    decoded: dict[str, Any] = {
         "breakeven_base_fee_wei": _dual_deep_require_dec_str(
             raw["breakeven_base_fee_wei"], f"{prefix}.breakeven_base_fee_wei"
         ),
@@ -8576,6 +8594,11 @@ def _decode_reth_dual_deep_2tx_strategy(
         ),
         "wsteth_share_bps": ws_bps,
     }
+    if expect_dynamic_tick_gas:
+        decoded["wsteth_ticks_crossed"] = _dual_deep_require_strict_int(
+            raw["wsteth_ticks_crossed"], f"{prefix}.wsteth_ticks_crossed", low=0
+        )
+    return decoded
 
 
 def _decode_reth_dual_deep_2tx_result(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -8600,16 +8623,25 @@ def _decode_reth_dual_deep_2tx_result(raw: Mapping[str, Any]) -> dict[str, Any]:
         raise FastpathCallError(f"reth_dual_deep_2tx invalid result_sha256: {result_sha!r}")
 
     raw_params = raw["parameters"]
-    if (
-        not isinstance(raw_params, Mapping)
-        or len(raw_params) != len(_RETH_DUAL_DEEP_2TX_PARAM_KEYS)
-        or not _RETH_DUAL_DEEP_2TX_PARAM_KEYS.issuperset(raw_params)
-    ):
+    if not isinstance(raw_params, Mapping):
         _require_joint_block_exact_keys(
-            raw_params if isinstance(raw_params, Mapping) else {},
+            {}, _RETH_DUAL_DEEP_2TX_PARAM_KEYS, "dual_deep_2tx.parameters"
+        )
+    if len(raw_params) == len(_RETH_DUAL_DEEP_2TX_PARAM_KEYS) and (
+        _RETH_DUAL_DEEP_2TX_PARAM_KEYS.issuperset(raw_params)
+    ):
+        dynamic_tick_gas = False
+    elif len(raw_params) == len(_RETH_DUAL_DEEP_2TX_PARAM_KEYS_DYNAMIC_TICK_GAS) and (
+        _RETH_DUAL_DEEP_2TX_PARAM_KEYS_DYNAMIC_TICK_GAS.issuperset(raw_params)
+    ):
+        dynamic_tick_gas = True
+    else:
+        _require_joint_block_exact_keys(
+            raw_params,
             _RETH_DUAL_DEEP_2TX_PARAM_KEYS,
             "dual_deep_2tx.parameters",
         )
+        dynamic_tick_gas = False
     raw_surges_p = raw_params["surge_deposits_eth_wei"]
     raw_fees_p = raw_params["base_fees_wei"]
     if type(raw_surges_p) is not list or not (1 <= len(raw_surges_p) <= 32):
@@ -8624,6 +8656,7 @@ def _decode_reth_dual_deep_2tx_result(raw: Mapping[str, Any]) -> dict[str, Any]:
         _dual_deep_require_dec_str(f, f"parameters.base_fees_wei[{i}]")
         for i, f in enumerate(raw_fees_p)
     ]
+    # Strict A-Z key insertion order for canonical `_PYDANTIC_TO_JSON` SHA-256 verification.
     parameters: dict[str, Any] = {
         "atomic_1tx_counterfactual_gas": _dual_deep_require_strict_int(
             raw_params["atomic_1tx_counterfactual_gas"],
@@ -8638,37 +8671,59 @@ def _decode_reth_dual_deep_2tx_result(raw: Mapping[str, Any]) -> dict[str, Any]:
         "ekubo_0d_gas": _dual_deep_require_strict_int(
             raw_params["ekubo_0d_gas"], "parameters.ekubo_0d_gas", low=21_000, high=_U64_MAX
         ),
-        "exchange_rate_wad": _dual_deep_require_dec_str(
-            raw_params["exchange_rate_wad"], "parameters.exchange_rate_wad", positive=True
-        ),
-        "max_ticks_per_pool": _dual_deep_require_strict_int(
-            raw_params["max_ticks_per_pool"], "parameters.max_ticks_per_pool", low=1, high=64
-        ),
-        "min_net_profit_wei": _dual_deep_require_dec_str(
-            raw_params["min_net_profit_wei"], "parameters.min_net_profit_wei"
-        ),
-        "recommend_1tx_savings_threshold_wei": _dual_deep_require_dec_str(
-            raw_params["recommend_1tx_savings_threshold_wei"],
-            "parameters.recommend_1tx_savings_threshold_wei",
-            positive=True,
-        ),
-        "sequential_2tx_gas": _dual_deep_require_strict_int(
-            raw_params["sequential_2tx_gas"],
-            "parameters.sequential_2tx_gas",
-            low=42_000,
-            high=_U64_MAX,
-        ),
-        "split_grid_steps": _dual_deep_require_strict_int(
-            raw_params["split_grid_steps"], "parameters.split_grid_steps", low=4, high=100
-        ),
-        "surge_deposits_eth_wei": param_surges,
-        "wsteth_two_hop_0d_gas": _dual_deep_require_strict_int(
-            raw_params["wsteth_two_hop_0d_gas"],
-            "parameters.wsteth_two_hop_0d_gas",
-            low=21_000,
-            high=_U64_MAX,
-        ),
     }
+    ek_tick_gas = 0
+    ws_tick_gas = 0
+    if dynamic_tick_gas:
+        ek_tick_gas = _dual_deep_require_strict_int(
+            raw_params["ekubo_per_crossed_tick_gas"],
+            "parameters.ekubo_per_crossed_tick_gas",
+            low=0,
+            high=_RETH_DUAL_DEEP_2TX_MAX_PER_CROSSED_TICK_GAS,
+        )
+        parameters["ekubo_per_crossed_tick_gas"] = ek_tick_gas
+    parameters["exchange_rate_wad"] = _dual_deep_require_dec_str(
+        raw_params["exchange_rate_wad"], "parameters.exchange_rate_wad", positive=True
+    )
+    parameters["max_ticks_per_pool"] = _dual_deep_require_strict_int(
+        raw_params["max_ticks_per_pool"], "parameters.max_ticks_per_pool", low=1, high=64
+    )
+    parameters["min_net_profit_wei"] = _dual_deep_require_dec_str(
+        raw_params["min_net_profit_wei"], "parameters.min_net_profit_wei"
+    )
+    parameters["recommend_1tx_savings_threshold_wei"] = _dual_deep_require_dec_str(
+        raw_params["recommend_1tx_savings_threshold_wei"],
+        "parameters.recommend_1tx_savings_threshold_wei",
+        positive=True,
+    )
+    parameters["sequential_2tx_gas"] = _dual_deep_require_strict_int(
+        raw_params["sequential_2tx_gas"],
+        "parameters.sequential_2tx_gas",
+        low=42_000,
+        high=_U64_MAX,
+    )
+    parameters["split_grid_steps"] = _dual_deep_require_strict_int(
+        raw_params["split_grid_steps"], "parameters.split_grid_steps", low=4, high=100
+    )
+    parameters["surge_deposits_eth_wei"] = param_surges
+    if dynamic_tick_gas:
+        ws_tick_gas = _dual_deep_require_strict_int(
+            raw_params["wsteth_per_crossed_tick_gas"],
+            "parameters.wsteth_per_crossed_tick_gas",
+            low=0,
+            high=_RETH_DUAL_DEEP_2TX_MAX_PER_CROSSED_TICK_GAS,
+        )
+        if ek_tick_gas == 0 and ws_tick_gas == 0:
+            raise FastpathCallError(
+                "reth_dual_deep_2tx dynamic per-crossed-tick gas fields require at least one > 0"
+            )
+        parameters["wsteth_per_crossed_tick_gas"] = ws_tick_gas
+    parameters["wsteth_two_hop_0d_gas"] = _dual_deep_require_strict_int(
+        raw_params["wsteth_two_hop_0d_gas"],
+        "parameters.wsteth_two_hop_0d_gas",
+        low=21_000,
+        high=_U64_MAX,
+    )
 
     raw_cap = raw["capacity_diagnostics"]
     if (
@@ -8768,7 +8823,10 @@ def _decode_reth_dual_deep_2tx_result(raw: Mapping[str, Any]) -> dict[str, Any]:
                 )
             strategies = {
                 s_name: _decode_reth_dual_deep_2tx_strategy(
-                    raw_strats[s_name], s_name, f"{r_pref}.strategies.{s_name}"
+                    raw_strats[s_name],
+                    s_name,
+                    f"{r_pref}.strategies.{s_name}",
+                    expect_dynamic_tick_gas=dynamic_tick_gas,
                 )
                 for s_name in (
                     "dual_deep_atomic_1tx_counterfactual",
