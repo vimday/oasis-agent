@@ -4,17 +4,20 @@
 //!
 //! Maintains 0-wei bit-for-bit parity against Python
 //! `src/oasis_agent/fastpath/reth_dual_deep_whale.py` (`explicit_pool_snapshot` mode):
-//! - Reuses `crate::cl_multitick::{quote_pool_multitick_exact_out, optimize_cl_split_ladder}`
-//!   for Ekubo Direct (`ETH -> rETH`) with ZERO duplicated concentrated-liquidity math.
-//! - Reuses `crate::wsteth_two_hop::evaluate_wsteth_two_hop` for disjoint `wstETH` Two-Hop
-//!   (`ETH -> wstETH` on Ekubo + `wstETH -> rETH` on Uniswap v4) with ZERO duplicated math
-//!   and ZERO intermediate FFI round-trips.
-//! - Memoizes per-size quotes in RAM (`HashMap<U256, Option<...>>`) and pre-warms Stage-1
-//!   grid points across all surges in full 32-size batches so multi-surge & multi-base-fee
-//!   sweeps run in microseconds/milliseconds.
+//! - Pre-parses and pre-segments Ekubo Direct (`ETH -> rETH`) ONCE via
+//!   `PreparedEkuboDirectMultiTick` (precomputing tick-boundary `fixed_sqrt_ratio_x128`,
+//!   segment prefix capacities/costs, and Möller-Granlund reciprocals) for ZERO-allocation
+//!   O(1)/O(log T) exact-output stepping matching `crate::cl_multitick::quote_pool_multitick_exact_out`
+//!   to 0 wei.
+//! - Pre-parses and pre-segments disjoint `wstETH` Two-Hop (`ETH -> wstETH` on Ekubo +
+//!   `wstETH -> rETH` on Uniswap v4) ONCE via `crate::wsteth_two_hop::PreparedWstethTwoHopPools`,
+//!   quoting directly via `quote_best_exact_out` with ZERO intermediate `WstethTwoHopResponse`
+//!   or `String` allocations.
+//! - Memoizes per-size quotes in RAM (`HashMap<U256, Option<...>>`) using compact `Copy` values
+//!   (`usize` venue index instead of `String`) and fast checked arithmetic across all surges.
 //! - Exact pure-integer 2D grid + marginal water-fill + capacity/peak boundaries + 128-iter
 //!   coordinate/transfer refinement, exact `_STRATEGY_TIE_RANK` tie-breaking, exact summary
-//!   aggregation, locked authority flags, and canonical sorted-key `result_sha256`.
+//!   aggregation, locked authority flags, and single-pass canonical sorted-key `result_sha256`.
 //!
 //! Safety invariants:
 //! - Zero floating-point arithmetic (`f32`/`f64` are never used; JSON floats fail closed).
@@ -26,23 +29,27 @@
 //!   `promotion_evaluated = false`, and `counts_toward_direct_5bps_gate = false`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasher, Hasher};
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::cl_depth::{BPS_SCALE, ClDepthError, ClDepthPoolInput, EKUBO_ETH_RETH_VENUE, WAD};
-use crate::cl_multitick::{
-    ClSplitLadderRequest, DEFAULT_MAX_TICK_STEPS, MAX_SPLIT_LADDER_PROBE_SIZES, TickLiquidityDelta,
-    optimize_cl_split_ladder, quote_pool_multitick_exact_out,
+use crate::cl_depth::{
+    BPS_SCALE, ClDepthError, ClDepthPoolInput, EKUBO_ETH_RETH_FEE_U64, EKUBO_ETH_RETH_VENUE,
+    EKUBO_MAX_TICK, EKUBO_MIN_TICK, Orientation, Protocol, Q64, WAD, decode_ekubo_pool_state_word,
+    default_venue_orientation, default_venue_tick_spacing, ekubo_to_fixed_x128,
 };
+use crate::cl_multitick::{DEFAULT_MAX_TICK_STEPS, TickLiquidityDelta};
 use crate::reth_arbiter::{SignedU512, checked_mul_u512_u64, div_rem_u512_by_u64};
-use crate::u256_math::{U256, U512, div_rem_u256, mul_div_down, mul_u256_to_u512};
+use crate::u256_math::{U256, U512, div_rem_u256};
 use crate::wsteth_two_hop::{
-    EkuboWstethPoolInput, MAX_SIZES_PER_BATCH, MAX_TICKS_PER_POOL, MIN_TICKS_PER_POOL,
+    EkuboWstethPoolInput, MAX_TICKS_PER_POOL, MIN_TICKS_PER_POOL, PreparedWstethTwoHopPools,
     UNIV4_WSTETH_RETH_PRIMARY_VENUE, UniV4WstethPoolInput, WstethTickInput, WstethTwoHopError,
-    WstethTwoHopRequest, evaluate_wsteth_two_hop,
+    div2by1, div3by2, ekubo_tick_to_fixed_sqrt_ratio_x128_fast, format_u256_into,
+    mul_div_down_fast, mul_div_up_fast, mul_u128_limbs_to_u256, mul_u256_to_u512_fast,
+    reciprocal_2by1, reciprocal_3by2, u512_ceil_div_u256_fast, u512_div_core,
 };
 
 pub const RETH_DUAL_DEEP_2TX_SCHEMA: &str = "oasis.rust-reth-dual-deep-2tx.v1";
@@ -89,6 +96,44 @@ pub enum RethDualDeep2TxError {
     Serialization(String),
 }
 
+// --------------------------------------------------------------------------- fast deterministic U256 cache hasher
+
+#[derive(Clone, Copy, Default)]
+struct FastU256Hasher(u64);
+
+impl Hasher for FastU256Hasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FastU256HasherBuilder;
+
+impl BuildHasher for FastU256HasherBuilder {
+    type Hasher = FastU256Hasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastU256Hasher(0x9e37_79b9_7f4a_7c15)
+    }
+}
+
 // --------------------------------------------------------------------------- strict serde helpers
 
 fn is_canonical_unsigned_decimal(s: &str) -> bool {
@@ -119,6 +164,10 @@ fn parse_strict_usize_str(s: &str) -> Result<usize, &'static str> {
 fn parse_strict_u256_str(s: &str) -> Result<U256, &'static str> {
     if !is_canonical_unsigned_decimal(s) {
         return Err("expected canonical unsigned base-10 integer string");
+    }
+    if s.len() <= 38 {
+        let v = s.parse::<u128>().map_err(|_| "U256 overflow")?;
+        return Ok(U256::from_u128(v));
     }
     U256::from_dec_str(s).map_err(|_| "U256 overflow")
 }
@@ -526,9 +575,9 @@ pub struct DualDeep2TxSummary {
     pub wsteth_curve_source: &'static str,
 }
 
-/// Canonical response body (exact alphabetical key order for SHA-256 sealing).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct RethDualDeep2TxCanonicalBody<'a> {
+/// First 7 canonical body fields (strictly before `result_sha256` in A-Z order).
+#[derive(Serialize)]
+struct RethDualDeep2TxCanonicalPrefix<'a> {
     capacity_diagnostics: &'a CapacityDiagnostics,
     counts_toward_direct_5bps_gate: bool,
     execution_eligible: bool,
@@ -536,6 +585,11 @@ struct RethDualDeep2TxCanonicalBody<'a> {
     per_surge_results: &'a [SurgeResult],
     promotion_evaluated: bool,
     release_permitted: bool,
+}
+
+/// Final 3 canonical body fields (strictly after `result_sha256` in A-Z order).
+#[derive(Serialize)]
+struct RethDualDeep2TxCanonicalSuffix<'a> {
     schema: &'static str,
     shadow_only: bool,
     summary: &'a DualDeep2TxSummary,
@@ -559,48 +613,105 @@ pub struct RethDualDeep2TxResponse {
 
 // --------------------------------------------------------------------------- checked formatting & integer helpers
 
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+const E19_U128: u128 = 10_000_000_000_000_000_000;
+
+#[inline(always)]
+fn write_u64_unpadded(mut n: u64, buf: &mut [u8], mut idx: usize) -> usize {
+    while n >= 100 {
+        let d = ((n % 100) as usize) * 2;
+        n /= 100;
+        idx -= 2;
+        buf[idx] = DEC_DIGITS_LUT[d];
+        buf[idx + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    if n >= 10 {
+        let d = (n as usize) * 2;
+        idx -= 2;
+        buf[idx] = DEC_DIGITS_LUT[d];
+        buf[idx + 1] = DEC_DIGITS_LUT[d + 1];
+    } else {
+        idx -= 1;
+        buf[idx] = b'0' + (n as u8);
+    }
+    idx
+}
+
+#[inline(always)]
+fn write_u64_padded19(mut n: u64, buf: &mut [u8], mut idx: usize) -> usize {
+    for _ in 0..9 {
+        let d = ((n % 100) as usize) * 2;
+        n /= 100;
+        idx -= 2;
+        buf[idx] = DEC_DIGITS_LUT[d];
+        buf[idx + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    idx -= 1;
+    buf[idx] = b'0' + (n as u8);
+    idx
+}
+
+#[inline]
+fn u256_to_dec_string_fast(val: U256) -> String {
+    let mut buf = [0u8; 80];
+    let idx = format_u256_into(val, &mut buf);
+    std::str::from_utf8(&buf[idx..]).unwrap_or("0").to_owned()
+}
+
+#[inline]
+fn format_u512_into(val: U512, buf: &mut [u8; 160]) -> usize {
+    if (val.0[4] | val.0[5] | val.0[6] | val.0[7]) == 0 {
+        return format_u256_into(U256([val.0[0], val.0[1], val.0[2], val.0[3]]), buf);
+    }
+    let mut limbs = val.0;
+    let mut idx = buf.len();
+    loop {
+        let mut rem = 0u128;
+        for limb in limbs.iter_mut().rev() {
+            let cur = (rem << 64) | u128::from(*limb);
+            *limb = (cur / E19_U128) as u64;
+            rem = cur % E19_U128;
+        }
+        let all_zero =
+            (limbs[0] | limbs[1] | limbs[2] | limbs[3] | limbs[4] | limbs[5] | limbs[6] | limbs[7])
+                == 0;
+        if all_zero {
+            return write_u64_unpadded(rem as u64, buf, idx);
+        }
+        idx = write_u64_padded19(rem as u64, buf, idx);
+    }
+}
+
+#[inline]
 fn u512_to_dec_string(val: U512) -> String {
     if val.is_zero() {
         return String::from("0");
     }
-    if (val.0[2] | val.0[3] | val.0[4] | val.0[5] | val.0[6] | val.0[7]) == 0 {
-        let lo = u128::from(val.0[0]) | (u128::from(val.0[1]) << 64);
-        return lo.to_string();
-    }
-    const E19: u64 = 10_000_000_000_000_000_000;
-    let mut cur = val;
-    let mut chunks: Vec<u64> = Vec::with_capacity(9);
-    while !cur.is_zero() {
-        match div_rem_u512_by_u64(cur, E19) {
-            Some((q, r)) => {
-                chunks.push(r);
-                cur = q;
-            }
-            None => break,
-        }
-    }
-    let mut out = String::with_capacity(chunks.len() * 19);
-    if let Some((&last, rest)) = chunks.split_last() {
-        out.push_str(&last.to_string());
-        for &chunk in rest.iter().rev() {
-            out.push_str(&format!("{chunk:019}"));
-        }
-    }
-    out
+    let mut buf = [0u8; 160];
+    let idx = format_u512_into(val, &mut buf);
+    std::str::from_utf8(&buf[idx..]).unwrap_or("0").to_owned()
 }
 
+#[inline]
 fn signed_u512_to_dec_string(val: SignedU512) -> String {
     if val.is_zero() {
         return String::from("0");
     }
-    let digits = u512_to_dec_string(val.mag);
+    let mut buf = [0u8; 161];
+    let mut inner = [0u8; 160];
+    let idx = format_u512_into(val.mag, &mut inner);
+    let len = 160 - idx;
     if val.neg {
-        let mut out = String::with_capacity(digits.len() + 1);
-        out.push('-');
-        out.push_str(&digits);
-        out
+        buf[0] = b'-';
+        buf[1..=len].copy_from_slice(&inner[idx..]);
+        std::str::from_utf8(&buf[..=len]).unwrap_or("0").to_owned()
     } else {
-        digits
+        std::str::from_utf8(&inner[idx..]).unwrap_or("0").to_owned()
     }
 }
 
@@ -611,15 +722,22 @@ fn fmt_wei_eth_6(val: U512) -> Result<String, RethDualDeep2TxError> {
     Ok(format!("{}.{frac:06}", u512_to_dec_string(whole)))
 }
 
-#[inline]
+#[inline(always)]
 fn div_u256_by_u64(val: U256, d: u64) -> Result<U256, RethDualDeep2TxError> {
+    if d == 0 {
+        return Err(RethDualDeep2TxError::Overflow("div_u256_by_u64"));
+    }
+    if (val.0[2] | val.0[3]) == 0 {
+        let v128 = u128::from(val.0[0]) | (u128::from(val.0[1]) << 64);
+        return Ok(U256::from_u128(v128 / u128::from(d)));
+    }
     let (q, _) = div_rem_u512_by_u64(val.to_u512(), d)
         .ok_or(RethDualDeep2TxError::Overflow("div_u256_by_u64"))?;
     q.to_u256()
         .ok_or(RethDualDeep2TxError::Overflow("div_u256_by_u64_narrow"))
 }
 
-#[inline]
+#[inline(always)]
 fn midpoint_u256(lo: U256, hi: U256) -> Result<U256, RethDualDeep2TxError> {
     let diff = hi
         .checked_sub(lo)
@@ -631,97 +749,1036 @@ fn midpoint_u256(lo: U256, hi: U256) -> Result<U256, RethDualDeep2TxError> {
         .ok_or(RethDualDeep2TxError::Overflow("midpoint_add"))
 }
 
-#[inline]
-fn mul_u256_by_usize(val: U256, k: usize) -> Result<U256, RethDualDeep2TxError> {
-    let k_u64 = u64::try_from(k).map_err(|_| RethDualDeep2TxError::Overflow("usize_to_u64"))?;
-    val.checked_mul(U256::from_u64(k_u64))
-        .ok_or(RethDualDeep2TxError::Overflow("mul_u256_by_usize"))
-}
-
-#[inline]
+#[inline(always)]
 fn eth_redeemed_for_reth(
     reth_wei: U256,
     exchange_rate_wad: U256,
 ) -> Result<U256, RethDualDeep2TxError> {
-    mul_div_down(reth_wei, exchange_rate_wad, WAD_U256)
+    if (reth_wei.0[2] | reth_wei.0[3] | exchange_rate_wad.0[2] | exchange_rate_wad.0[3]) == 0 {
+        let r128 = u128::from(reth_wei.0[0]) | (u128::from(reth_wei.0[1]) << 64);
+        let e128 = u128::from(exchange_rate_wad.0[0]) | (u128::from(exchange_rate_wad.0[1]) << 64);
+        if let Some(prod) = r128.checked_mul(e128) {
+            return Ok(U256::from_u128(prod / WAD));
+        }
+    }
+    let prod = mul_u256_to_u512_fast(reth_wei, exchange_rate_wad);
+    let (q, _) = div_rem_u512_by_u64(prod, WAD_U64)
+        .ok_or(RethDualDeep2TxError::Overflow("eth_redeemed_wei"))?;
+    q.to_u256()
         .ok_or(RethDualDeep2TxError::Overflow("eth_redeemed_wei"))
 }
 
-// --------------------------------------------------------------------------- memoized oracles (zero duplicated CL math!)
+// --------------------------------------------------------------------------- pre-parsed zero-alloc Ekubo Direct multi-tick stepper
 
+/// Register-only exact `ceil((r0 << 256 | r1 << 320) / [d0, d1, d2, d3])` when `d3 != 0`.
+#[inline(always)]
+fn ceil_div_shl256_by_4limb(r0: u64, r1: u64, d0: u64, d1: u64, d2: u64, d3: u64) -> Option<U256> {
+    let shift = d3.leading_zeros();
+    let (v0, v1, v2, v3, u4, u5, u6) = if shift == 0 {
+        (d0, d1, d2, d3, r0, r1, 0u64)
+    } else {
+        let rshift = 64 - shift;
+        (
+            d0 << shift,
+            (d1 << shift) | (d0 >> rshift),
+            (d2 << shift) | (d1 >> rshift),
+            (d3 << shift) | (d2 >> rshift),
+            r0 << shift,
+            (r1 << shift) | (r0 >> rshift),
+            r1 >> rshift,
+        )
+    };
+    if u6 == 0 && u5 == 0 && u4 < v3 {
+        let v_recip = reciprocal_2by1(v3);
+        let (mut qhat, rhat_u64) = div2by1(u4, 0, v3, v_recip);
+        let mut rhat = u128::from(rhat_u64);
+        while rhat < (1u128 << 64) && u128::from(qhat) * u128::from(v2) > (rhat << 64) {
+            qhat -= 1;
+            rhat += u128::from(v3);
+        }
+        let q128 = u128::from(qhat);
+        let m0 = q128 * u128::from(v0);
+        let m1 = q128 * u128::from(v1) + (m0 >> 64);
+        let m2 = q128 * u128::from(v2) + (m1 >> 64);
+        let m3 = q128 * u128::from(v3) + (m2 >> 64);
+        let p0 = m0 as u64;
+        let p1 = m1 as u64;
+        let p2 = m2 as u64;
+        let p3 = m3 as u64;
+        let p4 = (m3 >> 64) as u64;
+        if p4 > u4 || (p4 == u4 && (p3 | p2 | p1 | p0) != 0) {
+            let exact = p0 == v0 && p1 == v1 && p2 == v2 && p3 == v3 && p4 == u4;
+            return Some(U256::from_u64(if exact { qhat - 1 } else { qhat }));
+        }
+        let exact = p4 == u4 && (p3 | p2 | p1 | p0) == 0;
+        return if exact {
+            Some(U256::from_u64(qhat))
+        } else {
+            U256::from_u64(qhat).checked_add(U256::ONE)
+        };
+    }
+    u512_ceil_div_u256_fast(
+        U512([0, 0, 0, 0, r0, r1, 0, 0]),
+        U512([d0, d1, d2, d3, 0, 0, 0, 0]),
+    )
+}
+
+#[inline(always)]
+fn u512_ceil_shr128(val: U512) -> Option<U256> {
+    let q = val.checked_shr(128)?.to_u256()?;
+    if (val.0[0] | val.0[1]) != 0 {
+        q.checked_add(U256::ONE)
+    } else {
+        Some(q)
+    }
+}
+
+/// Precomputed reciprocal divisor for a constant Ekubo segment liquidity (`> 0`).
 #[derive(Clone, Copy, Debug)]
+enum PrecompEkuboLiqDiv {
+    U64 {
+        shift: u32,
+        d_norm: u64,
+        v_recip: u64,
+    },
+    U128 {
+        shift: u32,
+        d1: u64,
+        d0: u64,
+        v_recip: u64,
+    },
+}
+
+impl PrecompEkuboLiqDiv {
+    #[inline]
+    const fn new(cur_liq: u128) -> Self {
+        let hi = (cur_liq >> 64) as u64;
+        let lo = cur_liq as u64;
+        if hi == 0 {
+            let shift = lo.leading_zeros();
+            let d_norm = lo << shift;
+            Self::U64 {
+                shift,
+                d_norm,
+                v_recip: reciprocal_2by1(d_norm),
+            }
+        } else {
+            let shift = hi.leading_zeros();
+            let (d1, d0) = if shift == 0 {
+                (hi, lo)
+            } else {
+                ((hi << shift) | (lo >> (64 - shift)), lo << shift)
+            };
+            Self::U128 {
+                shift,
+                d1,
+                d0,
+                v_recip: reciprocal_3by2(d1, d0),
+            }
+        }
+    }
+
+    /// Exact `ceil((rem << 128) / cur_liq)` as `Option<U256>` (register-only fast path).
+    #[inline(always)]
+    fn ceil_div_shl128(self, rem: U256) -> Option<U256> {
+        if rem.is_zero() {
+            return Some(U256::ZERO);
+        }
+        if (rem.0[2] | rem.0[3]) == 0 {
+            let r0 = rem.0[0];
+            let r1 = rem.0[1];
+            match self {
+                Self::U64 {
+                    shift,
+                    d_norm,
+                    v_recip,
+                } => {
+                    let (u4, u3, u2) = if shift == 0 {
+                        (0u64, r1, r0)
+                    } else {
+                        let rs = 64 - shift;
+                        (r1 >> rs, (r1 << shift) | (r0 >> rs), r0 << shift)
+                    };
+                    if u4 < d_norm {
+                        let (q3, r) = if u4 == 0 && u3 < d_norm {
+                            (0, u3)
+                        } else {
+                            div2by1(u4, u3, d_norm, v_recip)
+                        };
+                        let (q2, r) = if r == 0 && u2 < d_norm {
+                            (0, u2)
+                        } else {
+                            div2by1(r, u2, d_norm, v_recip)
+                        };
+                        let (q1, r) = if r == 0 {
+                            (0, 0)
+                        } else {
+                            div2by1(r, 0, d_norm, v_recip)
+                        };
+                        let (q0, r) = if r == 0 {
+                            (0, 0)
+                        } else {
+                            div2by1(r, 0, d_norm, v_recip)
+                        };
+                        let q = U256([q0, q1, q2, q3]);
+                        return if r == 0 {
+                            Some(q)
+                        } else {
+                            q.checked_add(U256::ONE)
+                        };
+                    }
+                }
+                Self::U128 {
+                    shift,
+                    d1,
+                    d0,
+                    v_recip,
+                } => {
+                    let (u4, u3, u2) = if shift == 0 {
+                        (0u64, r1, r0)
+                    } else {
+                        let rs = 64 - shift;
+                        (r1 >> rs, (r1 << shift) | (r0 >> rs), r0 << shift)
+                    };
+                    if u4 < d1 {
+                        let (q2, rem1, rem0) = if u4 == 0 && (u3 < d1 || (u3 == d1 && u2 < d0)) {
+                            (0, u3, u2)
+                        } else {
+                            div3by2(u4, u3, u2, d1, d0, v_recip)
+                        };
+                        let (q1, rem1, rem0) =
+                            if rem1 == 0 && (rem0 < d1 || (rem0 == d1 && d0 != 0)) {
+                                (0, rem0, 0)
+                            } else {
+                                div3by2(rem1, rem0, 0, d1, d0, v_recip)
+                            };
+                        let (q0, rem1, rem0) =
+                            if rem1 == 0 && (rem0 < d1 || (rem0 == d1 && d0 != 0)) {
+                                (0, rem0, 0)
+                            } else {
+                                div3by2(rem1, rem0, 0, d1, d0, v_recip)
+                            };
+                        let q = U256([q0, q1, q2, 0]);
+                        return if (rem1 | rem0) == 0 {
+                            Some(q)
+                        } else {
+                            q.checked_add(U256::ONE)
+                        };
+                    }
+                }
+            }
+        }
+        let num = rem.to_u512().checked_shl(128)?;
+        let den = match self {
+            Self::U64 { shift, d_norm, .. } => U512::from_u64(d_norm >> shift),
+            Self::U128 { shift, d1, d0, .. } => {
+                U512::from_u128(((u128::from(d1) << 64) | u128::from(d0)) >> shift)
+            }
+        };
+        u512_ceil_div_u256_fast(num, den)
+    }
+}
+
+/// Precomputed exact Ekubo fee ceiling divider `ceil((no_fee << 64) / (2^64 - fee_u64))`.
+#[derive(Clone, Copy, Debug)]
+enum PrecompEkuboFeeDiv {
+    ZeroFee,
+    Shift64ByU64 {
+        shift: u32,
+        d_norm: u64,
+        v_recip: u64,
+    },
+}
+
+impl PrecompEkuboFeeDiv {
+    #[inline]
+    const fn new(fee_u64: u64) -> Self {
+        if fee_u64 == 0 {
+            return Self::ZeroFee;
+        }
+        let fee_comp = (Q64 - (fee_u64 as u128)) as u64;
+        let shift = fee_comp.leading_zeros();
+        let d_norm = fee_comp << shift;
+        Self::Shift64ByU64 {
+            shift,
+            d_norm,
+            v_recip: reciprocal_2by1(d_norm),
+        }
+    }
+
+    #[inline(always)]
+    fn ceil_div(self, no_fee: U256) -> Option<U256> {
+        if no_fee.is_zero() {
+            return Some(U256::ZERO);
+        }
+        match self {
+            Self::ZeroFee => Some(no_fee),
+            Self::Shift64ByU64 {
+                shift,
+                d_norm,
+                v_recip,
+            } => {
+                if (no_fee.0[2] | no_fee.0[3]) == 0 {
+                    let a0 = no_fee.0[0];
+                    let a1 = no_fee.0[1];
+                    if shift == 0 {
+                        if a1 == 0 {
+                            if a0 < d_norm {
+                                let (q0, r) = div2by1(a0, 0, d_norm, v_recip);
+                                let res = U256::from_u64(q0);
+                                return if r == 0 {
+                                    Some(res)
+                                } else {
+                                    res.checked_add(U256::ONE)
+                                };
+                            }
+                            let (q1, r1) = div2by1(0, a0, d_norm, v_recip);
+                            let (q0, r0) = div2by1(r1, 0, d_norm, v_recip);
+                            let res = U256([q0, q1, 0, 0]);
+                            return if r0 == 0 {
+                                Some(res)
+                            } else {
+                                res.checked_add(U256::ONE)
+                            };
+                        }
+                        let (q2, r2) = div2by1(0, a1, d_norm, v_recip);
+                        let (q1, r1) = div2by1(r2, a0, d_norm, v_recip);
+                        let (q0, r0) = div2by1(r1, 0, d_norm, v_recip);
+                        let res = U256([q0, q1, q2, 0]);
+                        return if r0 == 0 {
+                            Some(res)
+                        } else {
+                            res.checked_add(U256::ONE)
+                        };
+                    }
+                    let rshift = 64 - shift;
+                    let u3 = a1 >> rshift;
+                    let u2 = (a1 << shift) | (a0 >> rshift);
+                    let u1 = a0 << shift;
+                    let (q2, r2) = div2by1(u3, u2, d_norm, v_recip);
+                    let (q1, r1) = div2by1(r2, u1, d_norm, v_recip);
+                    let (q0, r0) = div2by1(r1, 0, d_norm, v_recip);
+                    let res = U256([q0, q1, q2, 0]);
+                    return if r0 == 0 {
+                        Some(res)
+                    } else {
+                        res.checked_add(U256::ONE)
+                    };
+                }
+                let fee_comp = u128::from(d_norm >> shift);
+                mul_div_up_fast(no_fee, U256::from_u128(Q64), U256::from_u128(fee_comp))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EkuboFilledQuote {
     eth_in_wei: U256,
     ticks_crossed: usize,
 }
 
-struct EkuboDirectOracle<'a> {
-    pool: &'a ClDepthPoolInput,
-    ticks: &'a [TickLiquidityDelta],
-    max_tick_steps: usize,
-    exchange_rate_wad: U256,
-    batch_req: ClSplitLadderRequest,
-    cache: HashMap<U256, Option<EkuboFilledQuote>>,
+#[derive(Clone, Copy, Debug)]
+struct EkuboSegmentPrefix {
+    sqrt_start: U256,
+    liquidity: u128,
+    liq_div: PrecompEkuboLiqDiv,
+    liq_q: U256,
+    liq_q_times_sqrt: U512,
+    cum_reth_before: U256,
+    cum_reth_after: U256,
+    cum_eth_in_before: U256,
+    ticks_crossed: usize,
+    exact_cap_eth_in: Option<U256>,
 }
 
-impl<'a> EkuboDirectOracle<'a> {
-    fn new(
-        pool: &'a ClDepthPoolInput,
-        ticks: &'a [TickLiquidityDelta],
-        exchange_rate_wad: U256,
-    ) -> Self {
-        let max_tick_steps = DEFAULT_MAX_TICK_STEPS.max(ticks.len().saturating_add(1));
-        let mut tick_map = BTreeMap::new();
-        tick_map.insert(pool.venue.clone(), ticks.to_vec());
-        let batch_req = ClSplitLadderRequest {
-            exchange_rate_wad,
-            base_fee_wei: U256::ZERO,
-            pools: vec![pool.clone()],
-            probe_sizes_reth_wei: Vec::with_capacity(MAX_SPLIT_LADDER_PROBE_SIZES),
-            incremental_leg_gas: U256::ZERO,
-            route_gas: None,
-            max_legs: 1,
-            grid_chunks: 2,
-            max_tick_steps,
-            tick_deltas_by_venue: Some(tick_map),
+/// Pre-validated and pre-segmented Ekubo Direct (`ETH/rETH`) multi-tick prefix table.
+///
+/// Constructed ONCE per request (matching `cl_multitick::parse_usable_pool` and
+/// `cl_multitick::TickPrefixTable` bit-for-bit to 0 wei), enabling ZERO-allocation O(1)/O(log T)
+/// exact-output queries without re-parsing pools/ticks or constructing `ClSplitLadderRequest`.
+struct PreparedEkuboDirectMultiTick {
+    is_down: bool,
+    fee_div: PrecompEkuboFeeDiv,
+    segments: Vec<EkuboSegmentPrefix>,
+    total_max_reth_out: U256,
+    terminal_error: Option<ClDepthError>,
+}
+
+fn parse_hash32_hex(text: &str, field_name: &str) -> Result<(String, [u8; 32]), ClDepthError> {
+    let Some(hex_body) = text.strip_prefix("0x") else {
+        return Err(ClDepthError::InvalidInput(format!(
+            "{field_name} must be a 32-byte 0x-prefixed hex string"
+        )));
+    };
+    if hex_body.len() != 64 || !hex_body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ClDepthError::InvalidInput(format!(
+            "{field_name} must be a 32-byte 0x-prefixed hex string"
+        )));
+    }
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(hex_body, &mut bytes).map_err(|_| {
+        ClDepthError::InvalidInput(format!(
+            "{field_name} must be a 32-byte 0x-prefixed hex string"
+        ))
+    })?;
+    Ok((format!("0x{}", hex_body.to_ascii_lowercase()), bytes))
+}
+
+fn parse_orientation_strict(s: &str) -> Result<Orientation, ClDepthError> {
+    match s {
+        "eth_reth" => Ok(Orientation::EthReth),
+        "reth_weth" => Ok(Orientation::RethWeth),
+        _ => Err(ClDepthError::InvalidInput(format!(
+            "orientation must be 'eth_reth' or 'reth_weth', got '{s}'"
+        ))),
+    }
+}
+
+fn parse_protocol_strict(s: &str) -> Result<Protocol, ClDepthError> {
+    match s {
+        "ekubo" => Ok(Protocol::Ekubo),
+        "univ4" => Ok(Protocol::Univ4),
+        "univ3" => Ok(Protocol::Univ3),
+        _ => Err(ClDepthError::InvalidInput(format!(
+            "protocol must be 'ekubo', 'univ4', or 'univ3', got '{s}'"
+        ))),
+    }
+}
+
+fn ekubo_tick_sqrt_cl(tick: i32) -> Result<U256, ClDepthError> {
+    ekubo_tick_to_fixed_sqrt_ratio_x128_fast(tick)
+        .map_err(|e| ClDepthError::InvalidInput(e.to_string()))
+}
+
+fn compute_ekubo_segment_cap(
+    is_down: bool,
+    cur_liq: u128,
+    sqrt_curr: U256,
+    sqrt_target: U256,
+) -> Result<U256, ClDepthError> {
+    if is_down {
+        if cur_liq == 0 || sqrt_curr <= sqrt_target {
+            Ok(U256::ZERO)
+        } else {
+            let delta_p = sqrt_curr
+                .checked_sub(sqrt_target)
+                .ok_or(ClDepthError::Overflow("multitick_eth_reth_cap_delta"))?;
+            mul_u256_to_u512_fast(U256::from_u128(cur_liq), delta_p)
+                .checked_shr(128)
+                .and_then(|v| v.to_u256())
+                .ok_or(ClDepthError::Overflow("multitick_eth_reth_cap"))
+        }
+    } else if cur_liq == 0 || sqrt_target <= sqrt_curr {
+        Ok(U256::ZERO)
+    } else {
+        let delta_p = sqrt_target
+            .checked_sub(sqrt_curr)
+            .ok_or(ClDepthError::Overflow("multitick_reth_weth_cap_delta"))?;
+        let liq_q = U256([0, 0, cur_liq as u64, (cur_liq >> 64) as u64]);
+        let cap_num = mul_u256_to_u512_fast(liq_q, delta_p);
+        let cap_den = mul_u256_to_u512_fast(sqrt_curr, sqrt_target);
+        let (q, _, _) = u512_div_core(cap_num, cap_den, false)
+            .ok_or(ClDepthError::DivisionByZero("multitick_reth_weth_cap"))?;
+        q.to_u256()
+            .ok_or(ClDepthError::Overflow("multitick_reth_weth_cap_u256"))
+    }
+}
+
+#[inline(always)]
+fn eval_ekubo_partial_segment(
+    is_down: bool,
+    seg: &EkuboSegmentPrefix,
+    residual: U256,
+) -> Result<Option<U256>, ClDepthError> {
+    let sqrt_curr = seg.sqrt_start;
+    if is_down {
+        let Some(delta_sqrt) = seg.liq_div.ceil_div_shl128(residual) else {
+            return Ok(None);
         };
-        Self {
-            pool,
-            ticks,
-            max_tick_steps,
-            exchange_rate_wad,
-            batch_req,
-            cache: HashMap::with_capacity(512),
+        if delta_sqrt >= sqrt_curr {
+            return Ok(None);
         }
+        let next_p = sqrt_curr
+            .checked_sub(delta_sqrt)
+            .ok_or(ClDepthError::Overflow("multitick_eth_reth_sqrt_next"))?;
+        let no_fee = if (sqrt_curr.0[2]
+            | sqrt_curr.0[3]
+            | next_p.0[2]
+            | next_p.0[3]
+            | residual.0[2]
+            | residual.0[3])
+            == 0
+        {
+            let den =
+                mul_u128_limbs_to_u256(sqrt_curr.0[0], sqrt_curr.0[1], next_p.0[0], next_p.0[1]);
+            if den.0[3] != 0 {
+                ceil_div_shl256_by_4limb(
+                    residual.0[0],
+                    residual.0[1],
+                    den.0[0],
+                    den.0[1],
+                    den.0[2],
+                    den.0[3],
+                )
+            } else {
+                u512_ceil_div_u256_fast(
+                    U512([0, 0, 0, 0, residual.0[0], residual.0[1], 0, 0]),
+                    den.to_u512(),
+                )
+            }
+        } else {
+            let no_fee_num = residual
+                .to_u512()
+                .checked_shl(256)
+                .ok_or(ClDepthError::Overflow("multitick_eth_reth_no_fee_num"))?;
+            let no_fee_den = mul_u256_to_u512_fast(sqrt_curr, next_p);
+            u512_ceil_div_u256_fast(no_fee_num, no_fee_den)
+        }
+        .ok_or(ClDepthError::Overflow("multitick_eth_reth_no_fee_u256"))?;
+        Ok(Some(no_fee))
+    } else {
+        let rem_sqrt = mul_u256_to_u512_fast(residual, sqrt_curr);
+        let liq_q_u512 = seg.liq_q.to_u512();
+        if rem_sqrt >= liq_q_u512 {
+            return Ok(None);
+        }
+        let denom = liq_q_u512
+            .checked_sub(rem_sqrt)
+            .ok_or(ClDepthError::Overflow("multitick_reth_weth_denom"))?;
+        let mut next_p = u512_ceil_div_u256_fast(seg.liq_q_times_sqrt, denom)
+            .ok_or(ClDepthError::Overflow("multitick_reth_weth_sqrt_next_u256"))?;
+        if next_p <= sqrt_curr {
+            next_p = sqrt_curr
+                .checked_add(U256::ONE)
+                .ok_or(ClDepthError::Overflow("multitick_reth_weth_sqrt_next_inc"))?;
+        }
+        let delta_p = next_p
+            .checked_sub(sqrt_curr)
+            .ok_or(ClDepthError::Overflow("multitick_reth_weth_delta_p"))?;
+        let no_fee_num = mul_u256_to_u512_fast(U256::from_u128(seg.liquidity), delta_p);
+        let no_fee = u512_ceil_shr128(no_fee_num)
+            .ok_or(ClDepthError::Overflow("multitick_reth_weth_no_fee"))?;
+        Ok(Some(no_fee))
     }
+}
 
-    fn prefetch_batch(&mut self, sizes: &[U256]) -> Result<(), RethDualDeep2TxError> {
-        let mut pending: Vec<U256> = Vec::new();
-        let mut seen: HashSet<U256> = HashSet::new();
-        for &size in sizes {
-            if !size.is_zero() && !self.cache.contains_key(&size) && seen.insert(size) {
-                pending.push(size);
+fn apply_ekubo_liquidity_net(
+    cur_liq: u128,
+    liquidity_net: i128,
+    is_down: bool,
+    target_tick: i32,
+    orientation: Orientation,
+) -> Result<u128, ClDepthError> {
+    let next = if is_down {
+        if liquidity_net >= 0 {
+            cur_liq.checked_sub(liquidity_net as u128)
+        } else {
+            cur_liq.checked_add(liquidity_net.unsigned_abs())
+        }
+    } else if liquidity_net >= 0 {
+        cur_liq.checked_add(liquidity_net as u128)
+    } else {
+        cur_liq.checked_sub(liquidity_net.unsigned_abs())
+    };
+    next.ok_or_else(|| {
+        ClDepthError::InvalidInput(format!(
+            "invalid liquidity after crossing tick {target_tick} (orientation={orientation:?}, liquidity_net={liquidity_net})"
+        ))
+    })
+}
+
+impl PreparedEkuboDirectMultiTick {
+    fn new(
+        pool: &ClDepthPoolInput,
+        tick_deltas: &[TickLiquidityDelta],
+        max_tick_steps: usize,
+    ) -> Result<Option<Self>, ClDepthError> {
+        let validated_pool_id = match pool.pool_id.as_deref() {
+            Some(pid) => Some(parse_hash32_hex(pid, "pool.pool_id")?.0),
+            None => None,
+        };
+        let decoded_ekubo_word = match pool.ekubo_state_word_hex.as_deref() {
+            Some(word_hex) => {
+                let (_, word_bytes) = parse_hash32_hex(word_hex, "pool.ekubo_state_word_hex")?;
+                let pid = validated_pool_id.as_deref().unwrap_or(
+                    "0x0000000000000000000000000000000000000000000000000000000000000000",
+                );
+                let fee = pool.fee_u64.unwrap_or(EKUBO_ETH_RETH_FEE_U64);
+                Some(decode_ekubo_pool_state_word(&word_bytes, pid, fee)?)
+            }
+            None => None,
+        };
+
+        if !pool.usable {
+            return Ok(None);
+        }
+        if pool.venue.is_empty() {
+            return Err(ClDepthError::InvalidInput(String::from(
+                "pool.venue must be a non-empty string",
+            )));
+        }
+
+        let liq = match (pool.liquidity, decoded_ekubo_word.as_ref()) {
+            (Some(explicit), Some(decoded)) => {
+                if explicit != decoded.liquidity {
+                    return Err(ClDepthError::InvalidInput(String::from(
+                        "pool.liquidity disagrees with ekubo_state_word_hex",
+                    )));
+                }
+                explicit
+            }
+            (Some(explicit), None) => explicit,
+            (None, Some(decoded)) => decoded.liquidity,
+            (None, None) => {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "{}.liquidity is required for usable pool",
+                    pool.venue
+                )));
+            }
+        };
+
+        let tick_spacing = match pool
+            .tick_spacing
+            .or_else(|| default_venue_tick_spacing(&pool.venue))
+        {
+            Some(ts) if ts >= 1 => ts,
+            Some(_) => {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "{}.tick_spacing must be >= 1",
+                    pool.venue
+                )));
+            }
+            None => {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "unknown tick_spacing for venue '{}'",
+                    pool.venue
+                )));
+            }
+        };
+
+        let orientation = match pool.orientation.as_deref() {
+            Some(raw) => parse_orientation_strict(raw)?,
+            None => default_venue_orientation(&pool.venue).ok_or_else(|| {
+                ClDepthError::InvalidInput(format!(
+                    "invalid orientation for venue '{}'",
+                    pool.venue
+                ))
+            })?,
+        };
+
+        let explicit_protocol = match pool.protocol.as_deref() {
+            Some(raw) => Some(parse_protocol_strict(raw)?),
+            None => None,
+        };
+        if matches!(explicit_protocol, Some(Protocol::Univ3 | Protocol::Univ4)) {
+            return Err(ClDepthError::InvalidInput(format!(
+                "{} protocol mismatch for Ekubo pool",
+                pool.venue
+            )));
+        }
+        if pool.sqrt_price_x96.is_some() || pool.fee_pips.is_some() {
+            return Err(ClDepthError::InvalidInput(format!(
+                "{} cannot mix Ekubo and Uniswap price/fee fields",
+                pool.venue
+            )));
+        }
+
+        let tick = match (pool.tick, decoded_ekubo_word.as_ref()) {
+            (Some(explicit), Some(decoded)) => {
+                if explicit != decoded.tick {
+                    return Err(ClDepthError::InvalidInput(String::from(
+                        "pool.tick disagrees with ekubo_state_word_hex",
+                    )));
+                }
+                explicit
+            }
+            (Some(explicit), None) => explicit,
+            (None, Some(decoded)) => decoded.tick,
+            (None, None) => {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "{}.tick is required for usable pool",
+                    pool.venue
+                )));
+            }
+        };
+
+        let mut resolved_fixed = decoded_ekubo_word.as_ref().map(|d| d.fixed_sqrt_ratio_x128);
+        if let Some(raw_sqrt) = pool.sqrt_ratio_raw {
+            let from_raw = ekubo_to_fixed_x128(raw_sqrt)?;
+            if let Some(word_fixed) = resolved_fixed
+                && word_fixed != from_raw
+            {
+                return Err(ClDepthError::InvalidInput(String::from(
+                    "pool.sqrt_ratio_raw disagrees with ekubo_state_word_hex",
+                )));
+            }
+            resolved_fixed = Some(from_raw);
+        }
+        let sqrt_price = match (pool.fixed_sqrt_ratio_x128, resolved_fixed) {
+            (Some(explicit), Some(derived)) => {
+                if explicit != derived {
+                    return Err(ClDepthError::InvalidInput(String::from(
+                        "pool.fixed_sqrt_ratio_x128 disagrees with sqrt_ratio_raw / state word",
+                    )));
+                }
+                explicit
+            }
+            (Some(explicit), None) => explicit,
+            (None, Some(derived)) => derived,
+            (None, None) => {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "{}.fixed_sqrt_ratio_x128 is required",
+                    pool.venue
+                )));
+            }
+        };
+
+        let fee_u64 = pool.fee_u64.ok_or_else(|| {
+            ClDepthError::InvalidInput(format!("{}.fee_u64 is required", pool.venue))
+        })?;
+
+        if !(EKUBO_MIN_TICK..=EKUBO_MAX_TICK).contains(&tick) {
+            return Err(ClDepthError::InvalidInput(format!(
+                "{}.tick must be in {EKUBO_MIN_TICK}..={EKUBO_MAX_TICK}, got {tick}",
+                pool.venue
+            )));
+        }
+        if sqrt_price.is_zero() || !sqrt_price.fits_bits(192) {
+            return Err(ClDepthError::InvalidInput(format!(
+                "{} sqrt_price must be in 1..=(2^192 - 1)",
+                pool.venue
+            )));
+        }
+
+        // Validate tick deltas strictly ascending, aligned, and within Ekubo bounds.
+        let spacing_i128 = i128::from(tick_spacing);
+        let mut prev_tick: Option<i32> = None;
+        for (idx, entry) in tick_deltas.iter().enumerate() {
+            if !(EKUBO_MIN_TICK..=EKUBO_MAX_TICK).contains(&entry.tick) {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "tick_deltas[{idx}].tick {} outside protocol bounds [{EKUBO_MIN_TICK}, {EKUBO_MAX_TICK}]",
+                    entry.tick
+                )));
+            }
+            if i128::from(entry.tick).rem_euclid(spacing_i128) != 0 {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "tick_deltas[{idx}].tick {} violates tick_spacing {tick_spacing}",
+                    entry.tick
+                )));
+            }
+            if let Some(prev) = prev_tick {
+                if entry.tick == prev {
+                    return Err(ClDepthError::InvalidInput(format!(
+                        "duplicate tick {} in tick_deltas",
+                        entry.tick
+                    )));
+                }
+                if entry.tick < prev {
+                    return Err(ClDepthError::InvalidInput(format!(
+                        "tick_deltas must be strictly ascending by tick ({prev} -> {})",
+                        entry.tick
+                    )));
+                }
+            }
+            prev_tick = Some(entry.tick);
+        }
+
+        let is_down = orientation == Orientation::EthReth;
+        let tick_i128 = i128::from(tick);
+        let active_bound = if is_down {
+            (tick_i128.div_euclid(spacing_i128) * spacing_i128).max(i128::from(EKUBO_MIN_TICK))
+                as i32
+        } else {
+            ((tick_i128.div_euclid(spacing_i128) + 1) * spacing_i128)
+                .min(i128::from(EKUBO_MAX_TICK)) as i32
+        };
+        let active_bound_sqrt = ekubo_tick_sqrt_cl(active_bound)?;
+
+        // Precompute directional tick-boundary sqrt ratios ONCE.
+        let mut directional: Vec<(TickLiquidityDelta, U256)> =
+            Vec::with_capacity(tick_deltas.len());
+        if is_down {
+            for &delta in tick_deltas.iter().rev() {
+                if delta.tick <= active_bound {
+                    directional.push((delta, ekubo_tick_sqrt_cl(delta.tick)?));
+                }
+            }
+        } else {
+            for &delta in tick_deltas {
+                if delta.tick >= active_bound {
+                    directional.push((delta, ekubo_tick_sqrt_cl(delta.tick)?));
+                }
             }
         }
-        for chunk in pending.chunks(MAX_SPLIT_LADDER_PROBE_SIZES) {
-            self.batch_req.probe_sizes_reth_wei.clear();
-            self.batch_req.probe_sizes_reth_wei.extend_from_slice(chunk);
-            let resp = optimize_cl_split_ladder(&self.batch_req)?;
-            for (&size, plan) in chunk.iter().zip(resp.ladder.iter()) {
-                let entry = if plan.feasible {
-                    plan.legs.first().map(|leg| EkuboFilledQuote {
-                        eth_in_wei: leg.eth_in_wei,
-                        ticks_crossed: leg.ticks_crossed,
-                    })
+
+        let tail_target = if let Some(&(last, _)) = directional.last() {
+            let last_tick = last.tick;
+            let next_tick = if is_down {
+                (i128::from(last_tick) - spacing_i128).max(i128::from(EKUBO_MIN_TICK)) as i32
+            } else {
+                (i128::from(last_tick) + spacing_i128).min(i128::from(EKUBO_MAX_TICK)) as i32
+            };
+            if next_tick == last_tick {
+                None
+            } else {
+                Some((next_tick, ekubo_tick_sqrt_cl(next_tick)?))
+            }
+        } else {
+            None
+        };
+
+        if liq == 0 && directional.is_empty() {
+            return Ok(None);
+        }
+
+        let fee_div = PrecompEkuboFeeDiv::new(fee_u64);
+        let mut cur_liq = liq;
+        let mut sqrt_curr = sqrt_price;
+        let mut cum_reth = U256::ZERO;
+        let mut total_eth_in = U256::ZERO;
+        let mut ticks_crossed: usize = 0;
+        let mut delta_idx: usize = 0;
+        let num_deltas = directional.len();
+        let mut segments = Vec::with_capacity(num_deltas.min(max_tick_steps) + 2);
+        let mut terminal_error: Option<ClDepthError> = None;
+
+        loop {
+            let (next_delta, target_tick, sqrt_target, has_boundary_delta) =
+                if let Some(&(entry, sqrt_p)) = directional.get(delta_idx) {
+                    (Some(entry), entry.tick, sqrt_p, true)
+                } else if ticks_crossed == 0 {
+                    (None, active_bound, active_bound_sqrt, false)
                 } else {
-                    None
+                    if cur_liq == 0 {
+                        break;
+                    }
+                    let Some((tail_tick, tail_sqrt)) = tail_target else {
+                        break;
+                    };
+                    (None, tail_tick, tail_sqrt, false)
                 };
-                self.cache.insert(size, entry);
+
+            let step_cap = match compute_ekubo_segment_cap(is_down, cur_liq, sqrt_curr, sqrt_target)
+            {
+                Ok(cap) => cap,
+                Err(err) => {
+                    terminal_error = Some(err);
+                    break;
+                }
+            };
+
+            if cur_liq > 0 && !step_cap.is_zero() {
+                let Some(cum_reth_after) = cum_reth.checked_add(step_cap) else {
+                    terminal_error = Some(ClDepthError::Overflow("multitick_prefix_cum_reth"));
+                    break;
+                };
+                let liq_div = PrecompEkuboLiqDiv::new(cur_liq);
+                let liq_q = U256([0, 0, cur_liq as u64, (cur_liq >> 64) as u64]);
+                let liq_q_times_sqrt = if is_down {
+                    U512::ZERO
+                } else {
+                    mul_u256_to_u512_fast(liq_q, sqrt_curr)
+                };
+                let mut seg = EkuboSegmentPrefix {
+                    sqrt_start: sqrt_curr,
+                    liquidity: cur_liq,
+                    liq_div,
+                    liq_q,
+                    liq_q_times_sqrt,
+                    cum_reth_before: cum_reth,
+                    cum_reth_after,
+                    cum_eth_in_before: total_eth_in,
+                    ticks_crossed,
+                    exact_cap_eth_in: None,
+                };
+                if let Ok(Some(cap_step_no_fee)) =
+                    eval_ekubo_partial_segment(is_down, &seg, step_cap)
+                    && let Some(cap_step_eth_in) = fee_div.ceil_div(cap_step_no_fee)
+                    && let Some(cap_total_eth_in) = total_eth_in.checked_add(cap_step_eth_in)
+                {
+                    seg.exact_cap_eth_in = Some(cap_total_eth_in);
+                }
+                segments.push(seg);
             }
+
+            let can_cross =
+                has_boundary_delta && next_delta.is_some() && ticks_crossed < max_tick_steps;
+            if step_cap.is_zero() && !can_cross {
+                break;
+            }
+            if cur_liq > 0 {
+                if is_down && sqrt_curr > sqrt_target {
+                    let exhaust_res = (|| -> Result<(), ClDepthError> {
+                        let liq_q = U256([0, 0, cur_liq as u64, (cur_liq >> 64) as u64]);
+                        let delta_p = sqrt_curr
+                            .checked_sub(sqrt_target)
+                            .ok_or(ClDepthError::Overflow("multitick_seg_eth_reth_delta_p"))?;
+                        let num = mul_u256_to_u512_fast(liq_q, delta_p);
+                        let den = mul_u256_to_u512_fast(sqrt_curr, sqrt_target);
+                        let step_no_fee = u512_ceil_div_u256_fast(num, den)
+                            .ok_or(ClDepthError::Overflow("multitick_seg_eth_reth_u256"))?;
+                        let step_eth_in = fee_div
+                            .ceil_div(step_no_fee)
+                            .ok_or(ClDepthError::Overflow("multitick_seg_eth_in"))?;
+                        total_eth_in = total_eth_in
+                            .checked_add(step_eth_in)
+                            .ok_or(ClDepthError::Overflow("multitick_total_eth_in"))?;
+                        cum_reth = cum_reth
+                            .checked_add(step_cap)
+                            .ok_or(ClDepthError::Overflow("multitick_prefix_cum_reth"))?;
+                        sqrt_curr = sqrt_target;
+                        Ok(())
+                    })();
+                    if let Err(err) = exhaust_res {
+                        terminal_error = Some(err);
+                        break;
+                    }
+                } else if !is_down && sqrt_target > sqrt_curr {
+                    let exhaust_res = (|| -> Result<(), ClDepthError> {
+                        let delta_p = sqrt_target
+                            .checked_sub(sqrt_curr)
+                            .ok_or(ClDepthError::Overflow("multitick_seg_reth_weth_delta_p"))?;
+                        let num = mul_u256_to_u512_fast(U256::from_u128(cur_liq), delta_p);
+                        let step_no_fee = u512_ceil_shr128(num)
+                            .ok_or(ClDepthError::Overflow("multitick_seg_reth_weth"))?;
+                        let step_eth_in = fee_div
+                            .ceil_div(step_no_fee)
+                            .ok_or(ClDepthError::Overflow("multitick_seg_eth_in"))?;
+                        total_eth_in = total_eth_in
+                            .checked_add(step_eth_in)
+                            .ok_or(ClDepthError::Overflow("multitick_total_eth_in"))?;
+                        cum_reth = cum_reth
+                            .checked_add(step_cap)
+                            .ok_or(ClDepthError::Overflow("multitick_prefix_cum_reth"))?;
+                        sqrt_curr = sqrt_target;
+                        Ok(())
+                    })();
+                    if let Err(err) = exhaust_res {
+                        terminal_error = Some(err);
+                        break;
+                    }
+                }
+            } else if can_cross
+                && ((is_down && sqrt_curr > sqrt_target) || (!is_down && sqrt_target > sqrt_curr))
+            {
+                sqrt_curr = sqrt_target;
+            }
+
+            let Some(delta_entry) = next_delta else {
+                break;
+            };
+            if !can_cross {
+                break;
+            }
+
+            match apply_ekubo_liquidity_net(
+                cur_liq,
+                delta_entry.liquidity_net,
+                is_down,
+                target_tick,
+                orientation,
+            ) {
+                Ok(next_liq) => cur_liq = next_liq,
+                Err(err) => {
+                    terminal_error = Some(err);
+                    break;
+                }
+            }
+            ticks_crossed += 1;
+            delta_idx += 1;
         }
-        Ok(())
+
+        let total_max_reth_out = segments.last().map_or(U256::ZERO, |s| s.cum_reth_after);
+        Ok(Some(Self {
+            is_down,
+            fee_div,
+            segments,
+            total_max_reth_out,
+            terminal_error,
+        }))
     }
 
+    #[inline(always)]
+    fn locate_segment(&self, reth_out_wei: U256) -> Option<&EkuboSegmentPrefix> {
+        let first = self.segments.first()?;
+        if self.segments.len() == 1 || reth_out_wei <= first.cum_reth_after {
+            return Some(first);
+        }
+        let idx = self
+            .segments
+            .partition_point(|s| s.cum_reth_after < reth_out_wei);
+        self.segments.get(idx)
+    }
+
+    /// Zero-allocation O(1) / O(log T) exact-output quote matching `cl_multitick` to 0 wei.
+    #[inline(always)]
+    fn quote_cost_and_ticks(
+        &self,
+        reth_out_wei: U256,
+    ) -> Result<Option<EkuboFilledQuote>, ClDepthError> {
+        if reth_out_wei.is_zero() {
+            return Ok(None);
+        }
+        if reth_out_wei > self.total_max_reth_out {
+            if let Some(ref err) = self.terminal_error {
+                return Err(err.clone());
+            }
+            return Ok(None);
+        }
+        let Some(seg) = self.locate_segment(reth_out_wei) else {
+            return Ok(None);
+        };
+        if reth_out_wei == seg.cum_reth_after
+            && let Some(exact_eth_in) = seg.exact_cap_eth_in
+        {
+            return Ok(Some(EkuboFilledQuote {
+                eth_in_wei: exact_eth_in,
+                ticks_crossed: seg.ticks_crossed,
+            }));
+        }
+        let residual = reth_out_wei
+            .checked_sub(seg.cum_reth_before)
+            .ok_or(ClDepthError::Overflow("multitick_prefix_residual"))?;
+        let Some(step_no_fee) = eval_ekubo_partial_segment(self.is_down, seg, residual)? else {
+            return Ok(None);
+        };
+        let step_eth_in = self
+            .fee_div
+            .ceil_div(step_no_fee)
+            .ok_or(ClDepthError::Overflow("multitick_step_eth_in"))?;
+        let total_eth_in = seg
+            .cum_eth_in_before
+            .checked_add(step_eth_in)
+            .ok_or(ClDepthError::Overflow("multitick_total_eth_in"))?;
+        Ok(Some(EkuboFilledQuote {
+            eth_in_wei: total_eth_in,
+            ticks_crossed: seg.ticks_crossed,
+        }))
+    }
+}
+
+// --------------------------------------------------------------------------- memoized pre-parsed oracles
+
+struct EkuboDirectOracle {
+    prepared: Option<PreparedEkuboDirectMultiTick>,
+    cache: HashMap<U256, Option<EkuboFilledQuote>, FastU256HasherBuilder>,
+}
+
+impl EkuboDirectOracle {
+    fn new(
+        pool: &ClDepthPoolInput,
+        ticks: &[TickLiquidityDelta],
+    ) -> Result<Self, RethDualDeep2TxError> {
+        let max_tick_steps = DEFAULT_MAX_TICK_STEPS.max(ticks.len().saturating_add(1));
+        let prepared = PreparedEkuboDirectMultiTick::new(pool, ticks, max_tick_steps)?;
+        Ok(Self {
+            prepared,
+            cache: HashMap::with_capacity_and_hasher(512, FastU256HasherBuilder),
+        })
+    }
+
+    #[inline]
     fn quote_filled(
         &mut self,
         reth_out_wei: U256,
@@ -732,38 +1789,55 @@ impl<'a> EkuboDirectOracle<'a> {
         if let Some(&cached) = self.cache.get(&reth_out_wei) {
             return Ok(cached);
         }
-        self.prefetch_batch(&[reth_out_wei])?;
-        Ok(self.cache.get(&reth_out_wei).copied().flatten())
+        let Some(ref prepared) = self.prepared else {
+            return Ok(None);
+        };
+        let entry = prepared.quote_cost_and_ticks(reth_out_wei)?;
+        self.cache.insert(reth_out_wei, entry);
+        Ok(entry)
     }
 
     fn max_fillable_up_to(&mut self, cap: U256) -> Result<U256, RethDualDeep2TxError> {
-        let raw = quote_pool_multitick_exact_out(
-            self.pool,
-            cap,
-            self.ticks,
-            self.max_tick_steps,
-            Some(self.exchange_rate_wad),
-        )?;
-        let Some(probe) = raw else {
+        let Some(ref prepared) = self.prepared else {
             self.cache.insert(cap, None);
             return Ok(U256::ZERO);
         };
-        if probe.filled_reth_wei.is_zero() {
+        if cap > prepared.total_max_reth_out {
+            if let Some(ref err) = prepared.terminal_error {
+                return Err(err.clone().into());
+            }
             self.cache.insert(cap, None);
-            return Ok(U256::ZERO);
+            let filled = prepared.total_max_reth_out;
+            if filled.is_zero() {
+                return Ok(U256::ZERO);
+            }
+            if self.quote_filled(filled)?.is_some() {
+                return Ok(filled);
+            }
+            let mut lo = U256::ZERO;
+            let mut hi = filled;
+            while hi.checked_sub(lo).is_some_and(|d| d > U256::ONE) {
+                let mid = midpoint_u256(lo, hi)?;
+                if self.quote_filled(mid)?.is_some() {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Ok(lo);
         }
-        if probe.fully_filled {
-            self.cache.insert(
-                cap,
-                Some(EkuboFilledQuote {
-                    eth_in_wei: probe.eth_in_wei,
-                    ticks_crossed: probe.ticks_crossed,
-                }),
-            );
+
+        if let Some(quote) = prepared.quote_cost_and_ticks(cap)? {
+            self.cache.insert(cap, Some(quote));
             return Ok(cap);
         }
         self.cache.insert(cap, None);
-        let filled = probe.filled_reth_wei;
+        let filled = prepared
+            .locate_segment(cap)
+            .map_or(U256::ZERO, |s| s.cum_reth_before);
+        if filled.is_zero() {
+            return Ok(U256::ZERO);
+        }
         if self.quote_filled(filled)?.is_some() {
             return Ok(filled);
         }
@@ -784,78 +1858,47 @@ impl<'a> EkuboDirectOracle<'a> {
 #[derive(Clone, Copy, Debug)]
 struct WstethQuotedPoint {
     eth_in_wei: U256,
-    wsteth_intermediate_wei: Option<U256>,
-    leg2_venue: &'static str,
+    wsteth_intermediate_wei: U256,
+    leg2_venue_idx: usize,
 }
 
 struct WstethTwoHopOracle {
-    batch_req: WstethTwoHopRequest,
-    cache: HashMap<U256, Option<WstethQuotedPoint>>,
+    prepared: PreparedWstethTwoHopPools,
+    cache: HashMap<U256, Option<WstethQuotedPoint>, FastU256HasherBuilder>,
 }
 
 impl WstethTwoHopOracle {
     fn new(
-        ekubo_pool: EkuboWstethPoolInput,
-        ekubo_ticks: Vec<WstethTickInput>,
-        v4_pools: Vec<UniV4WstethPoolInput>,
-        v4_ticks_by_pool: BTreeMap<String, Vec<WstethTickInput>>,
+        ekubo_pool: &EkuboWstethPoolInput,
+        ekubo_ticks: &[WstethTickInput],
+        v4_pools: &[UniV4WstethPoolInput],
+        v4_ticks_by_pool: &BTreeMap<String, Vec<WstethTickInput>>,
         max_ticks_per_pool: usize,
-    ) -> Self {
-        let batch_req = WstethTwoHopRequest {
+    ) -> Result<Self, RethDualDeep2TxError> {
+        let prepared = PreparedWstethTwoHopPools::new(
             ekubo_pool,
-            v4_pools,
-            reth_out_sizes_wei: Vec::with_capacity(MAX_SIZES_PER_BATCH),
             ekubo_ticks,
+            v4_pools,
             v4_ticks_by_pool,
-            max_ticks: max_ticks_per_pool,
-            exchange_rate_wad: None,
-            gas_used: None,
-            base_fee_wei: None,
-            atomic_gas_used: None,
-            competitor_gas_used: None,
-            compact_wire: false,
-        };
-        Self {
-            batch_req,
-            cache: HashMap::with_capacity(512),
+            max_ticks_per_pool,
+        )?;
+        Ok(Self {
+            prepared,
+            cache: HashMap::with_capacity_and_hasher(512, FastU256HasherBuilder),
+        })
+    }
+
+    #[inline]
+    fn venue_name(&self, idx: usize) -> &'static str {
+        let name = self.prepared.venue_name(idx);
+        if name.is_empty() {
+            UNIV4_WSTETH_RETH_PRIMARY_VENUE
+        } else {
+            name
         }
     }
 
-    fn prefetch_batch(&mut self, sizes: &[U256]) -> Result<(), RethDualDeep2TxError> {
-        let mut pending: Vec<U256> = Vec::new();
-        let mut seen: HashSet<U256> = HashSet::new();
-        for &size in sizes {
-            if size.is_zero() || size >= INT128_BOUND_U256 {
-                self.cache.insert(size, None);
-                continue;
-            }
-            if !self.cache.contains_key(&size) && seen.insert(size) {
-                pending.push(size);
-            }
-        }
-        for chunk in pending.chunks(MAX_SIZES_PER_BATCH) {
-            self.batch_req.reth_out_sizes_wei.clear();
-            self.batch_req.reth_out_sizes_wei.extend_from_slice(chunk);
-            let resp = evaluate_wsteth_two_hop(&self.batch_req)?;
-            for (&size, sel) in chunk.iter().zip(resp.results.iter()) {
-                let entry = if sel.status == "quoted" {
-                    sel.eth_in_wei.map(|eth_in| WstethQuotedPoint {
-                        eth_in_wei: eth_in,
-                        wsteth_intermediate_wei: sel.wsteth_intermediate_wei,
-                        leg2_venue: sel
-                            .selected_v4_venue
-                            .filter(|v| !v.is_empty())
-                            .unwrap_or(UNIV4_WSTETH_RETH_PRIMARY_VENUE),
-                    })
-                } else {
-                    None
-                };
-                self.cache.insert(size, entry);
-            }
-        }
-        Ok(())
-    }
-
+    #[inline]
     fn quote_exact_out(
         &mut self,
         reth_out_wei: U256,
@@ -866,12 +1909,19 @@ impl WstethTwoHopOracle {
         if let Some(&cached) = self.cache.get(&reth_out_wei) {
             return Ok(cached);
         }
-        self.prefetch_batch(&[reth_out_wei])?;
-        Ok(self.cache.get(&reth_out_wei).copied().flatten())
+        let entry = self
+            .prepared
+            .quote_best_exact_out(reth_out_wei)?
+            .map(|q| WstethQuotedPoint {
+                eth_in_wei: q.eth_in_wei,
+                wsteth_intermediate_wei: q.wsteth_intermediate_wei,
+                leg2_venue_idx: q.selected_v4_venue_idx,
+            });
+        self.cache.insert(reth_out_wei, entry);
+        Ok(entry)
     }
 
     fn max_fillable_up_to(&mut self, cap: U256) -> Result<U256, RethDualDeep2TxError> {
-        // Validate pool config even if `cap >= INT128_BOUND_U256` by always quoting at least `1`.
         if cap < INT128_BOUND_U256 && self.quote_exact_out(cap)?.is_some() {
             return Ok(cap);
         }
@@ -947,6 +1997,7 @@ struct AllocRank {
 }
 
 impl Ord for AllocRank {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         self.gross_profit_wei
             .cmp(&other.gross_profit_wei)
@@ -956,11 +2007,13 @@ impl Ord for AllocRank {
 }
 
 impl PartialOrd for AllocRank {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
+#[inline]
 fn alloc_rank(alloc: RawAllocation) -> Result<AllocRank, RethDualDeep2TxError> {
     Ok(AllocRank {
         gross_profit_wei: alloc.gross_profit_wei,
@@ -969,33 +2022,35 @@ fn alloc_rank(alloc: RawAllocation) -> Result<AllocRank, RethDualDeep2TxError> {
     })
 }
 
+/// Strictly sorted unique 1D grid points matching `sorted({1, cap, floor(cap * k / grid_steps)})`.
 fn build_1d_grid(cap: U256, grid_steps: usize) -> Result<Vec<U256>, RethDualDeep2TxError> {
-    let mut set = BTreeSet::new();
-    set.insert(U256::ONE);
-    set.insert(cap);
     let denom =
         u64::try_from(grid_steps).map_err(|_| RethDualDeep2TxError::Overflow("grid_steps_u64"))?;
+    let mut out: Vec<U256> = Vec::with_capacity(grid_steps + 2);
+    out.push(U256::ONE);
+    let mut last = U256::ONE;
     for k in 1..=grid_steps {
-        let num = mul_u256_to_u512(
-            cap,
-            U256::from_u64(
-                u64::try_from(k).map_err(|_| RethDualDeep2TxError::Overflow("grid_k_u64"))?,
-            ),
-        );
+        let k_u64 = u64::try_from(k).map_err(|_| RethDualDeep2TxError::Overflow("grid_k_u64"))?;
+        let num = mul_u256_to_u512_fast(cap, U256::from_u64(k_u64));
         let (q_u512, _) =
             div_rem_u512_by_u64(num, denom).ok_or(RethDualDeep2TxError::Overflow("grid_div"))?;
         let q = q_u512
             .to_u256()
             .ok_or(RethDualDeep2TxError::Overflow("grid_q_u256"))?;
-        if !q.is_zero() {
-            set.insert(q);
+        if q > last {
+            out.push(q);
+            last = q;
         }
     }
-    Ok(set.into_iter().collect())
+    if cap > last {
+        out.push(cap);
+    }
+    Ok(out)
 }
 
+#[inline]
 fn eval_ekubo_single(
-    ekubo: &mut EkuboDirectOracle<'_>,
+    ekubo: &mut EkuboDirectOracle,
     q_e: U256,
     exchange_rate_wad: U256,
 ) -> Result<Option<RawAllocation>, RethDualDeep2TxError> {
@@ -1018,202 +2073,112 @@ fn eval_ekubo_single(
     }))
 }
 
-struct SingleOptState {
-    cap: U256,
-    best_alloc: RawAllocation,
-    best_rank: AllocRank,
-    lo: U256,
-    hi: U256,
-    tol: U256,
-    active: bool,
-}
-
-fn optimize_ekubo_single_all(
-    ekubo: &mut EkuboDirectOracle<'_>,
-    max_burnables: &[U256],
+fn optimize_ekubo_single(
+    ekubo: &mut EkuboDirectOracle,
+    max_burn: U256,
     ekubo_max_fillable_wei: U256,
     exchange_rate_wad: U256,
     grid_steps: usize,
-) -> Result<Vec<RawAllocation>, RethDualDeep2TxError> {
-    let n = max_burnables.len();
-    let mut results: Vec<Option<RawAllocation>> = vec![None; n];
-    let mut states: Vec<Option<SingleOptState>> = Vec::with_capacity(n);
-
-    for (idx, &max_burn) in max_burnables.iter().enumerate() {
-        let cap = max_burn.min(ekubo_max_fillable_wei);
-        if cap.is_zero() {
-            if let Some(slot) = results.get_mut(idx) {
-                *slot = Some(RawAllocation::infeasible(
-                    "ekubo_direct_zero_fillable_depth",
-                ));
-            }
-            states.push(None);
-            continue;
-        }
-        let grid = build_1d_grid(cap, grid_steps)?;
-        ekubo.prefetch_batch(&grid)?;
-
-        let mut best: Option<(RawAllocation, AllocRank)> = None;
-        let mut best_idx: usize = 0;
-        let mut evaluated: Vec<U256> = Vec::with_capacity(grid.len());
-        for q_e in grid {
-            let Some(cand) = eval_ekubo_single(ekubo, q_e, exchange_rate_wad)? else {
-                continue;
-            };
-            let rank = alloc_rank(cand)?;
-            evaluated.push(q_e);
-            if best.is_none_or(|(_, br)| rank > br) {
-                best = Some((cand, rank));
-                best_idx = evaluated.len().saturating_sub(1);
-            }
-        }
-        let Some((best_alloc, best_rank)) = best else {
-            if let Some(slot) = results.get_mut(idx) {
-                *slot = Some(RawAllocation::infeasible("ekubo_direct_unfillable"));
-            }
-            states.push(None);
-            continue;
-        };
-        let lo = if best_idx > 0 {
-            evaluated.get(best_idx - 1).copied().unwrap_or(U256::ONE)
-        } else {
-            U256::ONE
-        };
-        let hi = evaluated
-            .get((best_idx + 1).min(evaluated.len().saturating_sub(1)))
-            .copied()
-            .unwrap_or(cap);
-        let tol = div_u256_by_u64(cap, BPS_SCALE)?.max(U256::ONE);
-        let active = hi.checked_sub(lo).is_some_and(|d| d > tol);
-        states.push(Some(SingleOptState {
-            cap,
-            best_alloc,
-            best_rank,
-            lo,
-            hi,
-            tol,
-            active,
-        }));
+) -> Result<RawAllocation, RethDualDeep2TxError> {
+    let cap = max_burn.min(ekubo_max_fillable_wei);
+    if cap.is_zero() {
+        return Ok(RawAllocation::infeasible(
+            "ekubo_direct_zero_fillable_depth",
+        ));
     }
+    let grid = build_1d_grid(cap, grid_steps)?;
 
-    let mut batch: Vec<U256> = Vec::with_capacity(n * 2);
-    loop {
-        batch.clear();
-        for st in states.iter().flatten() {
-            if !st.active {
-                continue;
-            }
-            let span = st
-                .hi
-                .checked_sub(st.lo)
-                .ok_or(RethDualDeep2TxError::Overflow("ternary_span"))?;
-            let third = div_u256_by_u64(span, 3)?;
-            let m1 = st
-                .lo
-                .checked_add(third)
-                .ok_or(RethDualDeep2TxError::Overflow("ternary_m1"))?;
-            let m2 = st
-                .hi
-                .checked_sub(third)
-                .ok_or(RethDualDeep2TxError::Overflow("ternary_m2"))?;
-            batch.push(m1);
-            batch.push(m2);
+    let mut best: Option<(RawAllocation, AllocRank)> = None;
+    let mut best_idx: usize = 0;
+    let mut evaluated: Vec<U256> = Vec::with_capacity(grid.len());
+    for q_e in grid {
+        let Some(cand) = eval_ekubo_single(ekubo, q_e, exchange_rate_wad)? else {
+            continue;
+        };
+        let rank = alloc_rank(cand)?;
+        evaluated.push(q_e);
+        if best.is_none_or(|(_, br)| rank > br) {
+            best = Some((cand, rank));
+            best_idx = evaluated.len().saturating_sub(1);
         }
-        if batch.is_empty() {
+    }
+    let Some((mut best_alloc, mut best_rank)) = best else {
+        return Ok(RawAllocation::infeasible("ekubo_direct_unfillable"));
+    };
+
+    let mut lo = if best_idx > 0 {
+        evaluated.get(best_idx - 1).copied().unwrap_or(U256::ONE)
+    } else {
+        U256::ONE
+    };
+    let mut hi = evaluated
+        .get((best_idx + 1).min(evaluated.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(cap);
+    let tol = div_u256_by_u64(cap, BPS_SCALE)?.max(U256::ONE);
+
+    while hi.checked_sub(lo).is_some_and(|d| d > tol) {
+        let span = hi
+            .checked_sub(lo)
+            .ok_or(RethDualDeep2TxError::Overflow("ternary_span"))?;
+        let third = div_u256_by_u64(span, 3)?;
+        let m1 = lo
+            .checked_add(third)
+            .ok_or(RethDualDeep2TxError::Overflow("ternary_m1"))?;
+        let m2 = hi
+            .checked_sub(third)
+            .ok_or(RethDualDeep2TxError::Overflow("ternary_m2"))?;
+
+        let r1 = match eval_ekubo_single(ekubo, m1, exchange_rate_wad)? {
+            Some(a) => {
+                let r = alloc_rank(a)?;
+                if r > best_rank {
+                    best_alloc = a;
+                    best_rank = r;
+                }
+                Some(r)
+            }
+            None => None,
+        };
+        let r2 = match eval_ekubo_single(ekubo, m2, exchange_rate_wad)? {
+            Some(a) => {
+                let r = alloc_rank(a)?;
+                if r > best_rank {
+                    best_alloc = a;
+                    best_rank = r;
+                }
+                Some(r)
+            }
+            None => None,
+        };
+        if r1.is_none() && r2.is_none() {
             break;
         }
-        ekubo.prefetch_batch(&batch)?;
-        for st in states.iter_mut().flatten() {
-            if !st.active {
-                continue;
-            }
-            let span = st
-                .hi
-                .checked_sub(st.lo)
-                .ok_or(RethDualDeep2TxError::Overflow("ternary_span"))?;
-            let third = div_u256_by_u64(span, 3)?;
-            let m1 = st
-                .lo
-                .checked_add(third)
-                .ok_or(RethDualDeep2TxError::Overflow("ternary_m1"))?;
-            let m2 = st
-                .hi
-                .checked_sub(third)
-                .ok_or(RethDualDeep2TxError::Overflow("ternary_m2"))?;
-            let c1 = eval_ekubo_single(ekubo, m1, exchange_rate_wad)?;
-            let c2 = eval_ekubo_single(ekubo, m2, exchange_rate_wad)?;
-            let r1 = match c1 {
-                Some(a) => {
-                    let r = alloc_rank(a)?;
-                    if r > st.best_rank {
-                        st.best_alloc = a;
-                        st.best_rank = r;
-                    }
-                    Some(r)
-                }
-                None => None,
-            };
-            let r2 = match c2 {
-                Some(a) => {
-                    let r = alloc_rank(a)?;
-                    if r > st.best_rank {
-                        st.best_alloc = a;
-                        st.best_rank = r;
-                    }
-                    Some(r)
-                }
-                None => None,
-            };
-            if r1.is_none() && r2.is_none() {
-                st.active = false;
-                continue;
-            }
-            match (r1, r2) {
-                (_, None) => st.hi = m2,
-                (Some(rv1), Some(rv2)) if rv1 >= rv2 => st.hi = m2,
-                _ => st.lo = m1,
-            }
-            st.active = st.hi.checked_sub(st.lo).is_some_and(|d| d > st.tol);
+        match (r1, r2) {
+            (_, None) => hi = m2,
+            (Some(rv1), Some(rv2)) if rv1 >= rv2 => hi = m2,
+            _ => lo = m1,
         }
     }
 
-    batch.clear();
-    for st in states.iter().flatten() {
-        let mid = midpoint_u256(st.lo, st.hi)?;
-        for edge in [st.lo, mid, st.hi] {
-            if edge >= U256::ONE && edge <= st.cap {
-                batch.push(edge);
-            }
-        }
-    }
-    ekubo.prefetch_batch(&batch)?;
-    for (idx, st_opt) in states.into_iter().enumerate() {
-        if let Some(mut st) = st_opt {
-            let mid = midpoint_u256(st.lo, st.hi)?;
-            for edge in [st.lo, mid, st.hi] {
-                if edge >= U256::ONE
-                    && edge <= st.cap
-                    && let Some(cand) = eval_ekubo_single(ekubo, edge, exchange_rate_wad)?
-                {
-                    let rank = alloc_rank(cand)?;
-                    if rank > st.best_rank {
-                        st.best_alloc = cand;
-                        st.best_rank = rank;
-                    }
-                }
-            }
-            if let Some(slot) = results.get_mut(idx) {
-                *slot = Some(st.best_alloc);
+    let mid = midpoint_u256(lo, hi)?;
+    for edge in [lo, mid, hi] {
+        if edge >= U256::ONE
+            && edge <= cap
+            && let Some(cand) = eval_ekubo_single(ekubo, edge, exchange_rate_wad)?
+        {
+            let rank = alloc_rank(cand)?;
+            if rank > best_rank {
+                best_alloc = cand;
+                best_rank = rank;
             }
         }
     }
 
-    Ok(results
-        .into_iter()
-        .map(|opt| opt.unwrap_or_else(|| RawAllocation::infeasible("ekubo_direct_unfillable")))
-        .collect())
+    Ok(best_alloc)
 }
 
+#[inline]
 fn eval_wsteth_single(
     wsteth: &mut WstethTwoHopOracle,
     q_w: U256,
@@ -1222,6 +2187,7 @@ fn eval_wsteth_single(
     let Some(pt) = wsteth.quote_exact_out(q_w)? else {
         return Ok(None);
     };
+    let leg2_venue = wsteth.venue_name(pt.leg2_venue_idx);
     let redeemed = eth_redeemed_for_reth(q_w, exchange_rate_wad)?;
     Ok(Some(RawAllocation {
         feasible: true,
@@ -1230,203 +2196,123 @@ fn eval_wsteth_single(
         wsteth_reth_burned_wei: q_w,
         ekubo_eth_in_wei: U256::ZERO,
         wsteth_eth_in_wei: pt.eth_in_wei,
-        wsteth_intermediate_wei: pt.wsteth_intermediate_wei,
-        wsteth_leg2_venue: Some(pt.leg2_venue),
+        wsteth_intermediate_wei: Some(pt.wsteth_intermediate_wei),
+        wsteth_leg2_venue: Some(leg2_venue),
         eth_redeemed_wei: redeemed,
         gross_profit_wei: SignedU512::from_u256_diff(redeemed, pt.eth_in_wei),
         ekubo_ticks_crossed: 0,
     }))
 }
 
-fn optimize_wsteth_single_all(
+fn optimize_wsteth_single(
     wsteth: &mut WstethTwoHopOracle,
-    max_burnables: &[U256],
+    max_burn: U256,
     wsteth_max_fillable_wei: U256,
     exchange_rate_wad: U256,
     grid_steps: usize,
-) -> Result<Vec<RawAllocation>, RethDualDeep2TxError> {
-    let n = max_burnables.len();
-    let mut results: Vec<Option<RawAllocation>> = vec![None; n];
-    let mut states: Vec<Option<SingleOptState>> = Vec::with_capacity(n);
-
-    for (idx, &max_burn) in max_burnables.iter().enumerate() {
-        let cap = max_burn.min(wsteth_max_fillable_wei);
-        if cap.is_zero() {
-            if let Some(slot) = results.get_mut(idx) {
-                *slot = Some(RawAllocation::infeasible(
-                    "wsteth_two_hop_zero_fillable_depth",
-                ));
-            }
-            states.push(None);
-            continue;
-        }
-        let grid = build_1d_grid(cap, grid_steps)?;
-        wsteth.prefetch_batch(&grid)?;
-
-        let mut best: Option<(RawAllocation, AllocRank)> = None;
-        let mut best_idx: usize = 0;
-        let mut evaluated: Vec<U256> = Vec::with_capacity(grid.len());
-        for q_w in grid {
-            let Some(cand) = eval_wsteth_single(wsteth, q_w, exchange_rate_wad)? else {
-                continue;
-            };
-            let rank = alloc_rank(cand)?;
-            evaluated.push(q_w);
-            if best.is_none_or(|(_, br)| rank > br) {
-                best = Some((cand, rank));
-                best_idx = evaluated.len().saturating_sub(1);
-            }
-        }
-        let Some((best_alloc, best_rank)) = best else {
-            if let Some(slot) = results.get_mut(idx) {
-                *slot = Some(RawAllocation::infeasible("wsteth_two_hop_unfillable"));
-            }
-            states.push(None);
-            continue;
-        };
-        let lo = if best_idx > 0 {
-            evaluated.get(best_idx - 1).copied().unwrap_or(U256::ONE)
-        } else {
-            U256::ONE
-        };
-        let hi = evaluated
-            .get((best_idx + 1).min(evaluated.len().saturating_sub(1)))
-            .copied()
-            .unwrap_or(cap);
-        let tol = div_u256_by_u64(cap, BPS_SCALE)?.max(U256::ONE);
-        let active = hi.checked_sub(lo).is_some_and(|d| d > tol);
-        states.push(Some(SingleOptState {
-            cap,
-            best_alloc,
-            best_rank,
-            lo,
-            hi,
-            tol,
-            active,
-        }));
+) -> Result<RawAllocation, RethDualDeep2TxError> {
+    let cap = max_burn.min(wsteth_max_fillable_wei);
+    if cap.is_zero() {
+        return Ok(RawAllocation::infeasible(
+            "wsteth_two_hop_zero_fillable_depth",
+        ));
     }
+    let grid = build_1d_grid(cap, grid_steps)?;
 
-    let mut batch: Vec<U256> = Vec::with_capacity(n * 2);
-    loop {
-        batch.clear();
-        for st in states.iter().flatten() {
-            if !st.active {
-                continue;
-            }
-            let span = st
-                .hi
-                .checked_sub(st.lo)
-                .ok_or(RethDualDeep2TxError::Overflow("ws_ternary_span"))?;
-            let third = div_u256_by_u64(span, 3)?;
-            let m1 = st
-                .lo
-                .checked_add(third)
-                .ok_or(RethDualDeep2TxError::Overflow("ws_ternary_m1"))?;
-            let m2 = st
-                .hi
-                .checked_sub(third)
-                .ok_or(RethDualDeep2TxError::Overflow("ws_ternary_m2"))?;
-            batch.push(m1);
-            batch.push(m2);
+    let mut best: Option<(RawAllocation, AllocRank)> = None;
+    let mut best_idx: usize = 0;
+    let mut evaluated: Vec<U256> = Vec::with_capacity(grid.len());
+    for q_w in grid {
+        let Some(cand) = eval_wsteth_single(wsteth, q_w, exchange_rate_wad)? else {
+            continue;
+        };
+        let rank = alloc_rank(cand)?;
+        evaluated.push(q_w);
+        if best.is_none_or(|(_, br)| rank > br) {
+            best = Some((cand, rank));
+            best_idx = evaluated.len().saturating_sub(1);
         }
-        if batch.is_empty() {
+    }
+    let Some((mut best_alloc, mut best_rank)) = best else {
+        return Ok(RawAllocation::infeasible("wsteth_two_hop_unfillable"));
+    };
+
+    let mut lo = if best_idx > 0 {
+        evaluated.get(best_idx - 1).copied().unwrap_or(U256::ONE)
+    } else {
+        U256::ONE
+    };
+    let mut hi = evaluated
+        .get((best_idx + 1).min(evaluated.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(cap);
+    let tol = div_u256_by_u64(cap, BPS_SCALE)?.max(U256::ONE);
+
+    while hi.checked_sub(lo).is_some_and(|d| d > tol) {
+        let span = hi
+            .checked_sub(lo)
+            .ok_or(RethDualDeep2TxError::Overflow("ws_ternary_span"))?;
+        let third = div_u256_by_u64(span, 3)?;
+        let m1 = lo
+            .checked_add(third)
+            .ok_or(RethDualDeep2TxError::Overflow("ws_ternary_m1"))?;
+        let m2 = hi
+            .checked_sub(third)
+            .ok_or(RethDualDeep2TxError::Overflow("ws_ternary_m2"))?;
+
+        let r1 = match eval_wsteth_single(wsteth, m1, exchange_rate_wad)? {
+            Some(a) => {
+                let r = alloc_rank(a)?;
+                if r > best_rank {
+                    best_alloc = a;
+                    best_rank = r;
+                }
+                Some(r)
+            }
+            None => None,
+        };
+        let r2 = match eval_wsteth_single(wsteth, m2, exchange_rate_wad)? {
+            Some(a) => {
+                let r = alloc_rank(a)?;
+                if r > best_rank {
+                    best_alloc = a;
+                    best_rank = r;
+                }
+                Some(r)
+            }
+            None => None,
+        };
+        if r1.is_none() && r2.is_none() {
             break;
         }
-        wsteth.prefetch_batch(&batch)?;
-        for st in states.iter_mut().flatten() {
-            if !st.active {
-                continue;
-            }
-            let span = st
-                .hi
-                .checked_sub(st.lo)
-                .ok_or(RethDualDeep2TxError::Overflow("ws_ternary_span"))?;
-            let third = div_u256_by_u64(span, 3)?;
-            let m1 = st
-                .lo
-                .checked_add(third)
-                .ok_or(RethDualDeep2TxError::Overflow("ws_ternary_m1"))?;
-            let m2 = st
-                .hi
-                .checked_sub(third)
-                .ok_or(RethDualDeep2TxError::Overflow("ws_ternary_m2"))?;
-            let c1 = eval_wsteth_single(wsteth, m1, exchange_rate_wad)?;
-            let c2 = eval_wsteth_single(wsteth, m2, exchange_rate_wad)?;
-            let r1 = match c1 {
-                Some(a) => {
-                    let r = alloc_rank(a)?;
-                    if r > st.best_rank {
-                        st.best_alloc = a;
-                        st.best_rank = r;
-                    }
-                    Some(r)
-                }
-                None => None,
-            };
-            let r2 = match c2 {
-                Some(a) => {
-                    let r = alloc_rank(a)?;
-                    if r > st.best_rank {
-                        st.best_alloc = a;
-                        st.best_rank = r;
-                    }
-                    Some(r)
-                }
-                None => None,
-            };
-            if r1.is_none() && r2.is_none() {
-                st.active = false;
-                continue;
-            }
-            match (r1, r2) {
-                (_, None) => st.hi = m2,
-                (Some(rv1), Some(rv2)) if rv1 >= rv2 => st.hi = m2,
-                _ => st.lo = m1,
-            }
-            st.active = st.hi.checked_sub(st.lo).is_some_and(|d| d > st.tol);
+        match (r1, r2) {
+            (_, None) => hi = m2,
+            (Some(rv1), Some(rv2)) if rv1 >= rv2 => hi = m2,
+            _ => lo = m1,
         }
     }
 
-    batch.clear();
-    for st in states.iter().flatten() {
-        let mid = midpoint_u256(st.lo, st.hi)?;
-        for edge in [st.lo, mid, st.hi] {
-            if edge >= U256::ONE && edge <= st.cap {
-                batch.push(edge);
-            }
-        }
-    }
-    wsteth.prefetch_batch(&batch)?;
-    for (idx, st_opt) in states.into_iter().enumerate() {
-        if let Some(mut st) = st_opt {
-            let mid = midpoint_u256(st.lo, st.hi)?;
-            for edge in [st.lo, mid, st.hi] {
-                if edge >= U256::ONE
-                    && edge <= st.cap
-                    && let Some(cand) = eval_wsteth_single(wsteth, edge, exchange_rate_wad)?
-                {
-                    let rank = alloc_rank(cand)?;
-                    if rank > st.best_rank {
-                        st.best_alloc = cand;
-                        st.best_rank = rank;
-                    }
-                }
-            }
-            if let Some(slot) = results.get_mut(idx) {
-                *slot = Some(st.best_alloc);
+    let mid = midpoint_u256(lo, hi)?;
+    for edge in [lo, mid, hi] {
+        if edge >= U256::ONE
+            && edge <= cap
+            && let Some(cand) = eval_wsteth_single(wsteth, edge, exchange_rate_wad)?
+        {
+            let rank = alloc_rank(cand)?;
+            if rank > best_rank {
+                best_alloc = cand;
+                best_rank = rank;
             }
         }
     }
 
-    Ok(results
-        .into_iter()
-        .map(|opt| opt.unwrap_or_else(|| RawAllocation::infeasible("wsteth_two_hop_unfillable")))
-        .collect())
+    Ok(best_alloc)
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn eval_dual_pair(
-    ekubo: &mut EkuboDirectOracle<'_>,
+    ekubo: &mut EkuboDirectOracle,
     wsteth: &mut WstethTwoHopOracle,
     q_e: U256,
     q_w: U256,
@@ -1450,6 +2336,7 @@ fn eval_dual_pair(
     let Some(wq) = wsteth.quote_exact_out(q_w)? else {
         return Ok(None);
     };
+    let leg2_venue = wsteth.venue_name(wq.leg2_venue_idx);
     let redeemed = eth_redeemed_for_reth(total_reth, exchange_rate_wad)?;
     let total_eth_in = eq
         .eth_in_wei
@@ -1462,200 +2349,263 @@ fn eval_dual_pair(
         wsteth_reth_burned_wei: q_w,
         ekubo_eth_in_wei: eq.eth_in_wei,
         wsteth_eth_in_wei: wq.eth_in_wei,
-        wsteth_intermediate_wei: wq.wsteth_intermediate_wei,
-        wsteth_leg2_venue: Some(wq.leg2_venue),
+        wsteth_intermediate_wei: Some(wq.wsteth_intermediate_wei),
+        wsteth_leg2_venue: Some(leg2_venue),
         eth_redeemed_wei: redeemed,
         gross_profit_wei: SignedU512::from_u256_diff(redeemed, total_eth_in),
         ekubo_ticks_crossed: eq.ticks_crossed,
     }))
 }
 
-struct DualRefineState {
-    max_burnable: U256,
-    cap_e: U256,
-    cap_w: U256,
-    best_alloc: RawAllocation,
-    best_rank: AllocRank,
-    delta: U256,
-    min_delta: U256,
-    active: bool,
-}
-
-fn collect_dual_neighbors(
+/// Stack-allocated 8-neighbor collector (zero heap allocations in 128-iter refinement loop).
+#[inline]
+fn collect_dual_neighbors_stack(
     cur_e: U256,
     cur_w: U256,
     delta: U256,
     cap_e: U256,
     cap_w: U256,
     max_burnable: U256,
-) -> Vec<(U256, U256)> {
-    let mut neighbors: Vec<(U256, U256)> = Vec::with_capacity(8);
+) -> ([(U256, U256); 8], usize) {
+    let mut out = [(U256::ZERO, U256::ZERO); 8];
+    let mut len = 0usize;
+    let mut push = |pair: (U256, U256)| {
+        if len < out.len() {
+            out[len] = pair;
+            len += 1;
+        }
+    };
     if let Some(ep) = cur_e.checked_add(delta) {
-        neighbors.push((ep, cur_w));
+        push((ep, cur_w));
     }
     if let Some(em) = cur_e.checked_sub(delta)
         && !em.is_zero()
     {
-        neighbors.push((em, cur_w));
+        push((em, cur_w));
     }
     if let Some(wp) = cur_w.checked_add(delta) {
-        neighbors.push((cur_e, wp));
+        push((cur_e, wp));
     }
     if let Some(wm) = cur_w.checked_sub(delta)
         && !wm.is_zero()
     {
-        neighbors.push((cur_e, wm));
+        push((cur_e, wm));
     }
     if let (Some(ep), Some(wm)) = (cur_e.checked_add(delta), cur_w.checked_sub(delta))
         && !wm.is_zero()
     {
-        neighbors.push((ep, wm));
+        push((ep, wm));
     }
     if let (Some(em), Some(wp)) = (cur_e.checked_sub(delta), cur_w.checked_add(delta))
         && !em.is_zero()
     {
-        neighbors.push((em, wp));
+        push((em, wp));
     }
     if let Some(rem_e) = max_burnable.checked_sub(cur_e) {
-        neighbors.push((cur_e, cap_w.min(rem_e)));
+        push((cur_e, cap_w.min(rem_e)));
     }
     if let Some(rem_w) = max_burnable.checked_sub(cur_w) {
-        neighbors.push((cap_e.min(rem_w), cur_w));
+        push((cap_e.min(rem_w), cur_w));
     }
-    neighbors
+    (out, len)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn optimize_dual_disjoint_split_all(
-    ekubo: &mut EkuboDirectOracle<'_>,
+fn optimize_dual_disjoint_split(
+    ekubo: &mut EkuboDirectOracle,
     wsteth: &mut WstethTwoHopOracle,
-    max_burnables: &[U256],
+    max_burnable_reth_wei: U256,
     ekubo_max_fillable_wei: U256,
     wsteth_max_fillable_wei: U256,
-    ekubo_single_opts: &[RawAllocation],
-    wsteth_single_opts: &[RawAllocation],
+    ekubo_single_opt: RawAllocation,
+    wsteth_single_opt: RawAllocation,
     exchange_rate_wad: U256,
     grid_steps: usize,
-) -> Result<Vec<RawAllocation>, RethDualDeep2TxError> {
-    let n = max_burnables.len();
-    let grid_steps_u64 =
-        u64::try_from(grid_steps).map_err(|_| RethDualDeep2TxError::Overflow("grid_steps_u64"))?;
-    let mut results: Vec<Option<RawAllocation>> = vec![None; n];
-
-    struct Stage1Work {
-        idx: usize,
-        max_burnable: U256,
-        cap_e: U256,
-        cap_w: U256,
-        step: U256,
-        extra_pairs: Vec<(U256, U256)>,
-        best: Option<(RawAllocation, AllocRank)>,
+) -> Result<RawAllocation, RethDualDeep2TxError> {
+    if max_burnable_reth_wei < U256::from_u64(2) {
+        return Ok(RawAllocation::infeasible(
+            "max_burnable_too_small_for_dual_split",
+        ));
+    }
+    let max_minus_1 = max_burnable_reth_wei
+        .checked_sub(U256::ONE)
+        .ok_or(RethDualDeep2TxError::Overflow("max_burn_minus_1"))?;
+    let cap_e = max_minus_1.min(ekubo_max_fillable_wei);
+    let cap_w = max_minus_1.min(wsteth_max_fillable_wei);
+    if cap_e.is_zero() || cap_w.is_zero() {
+        return Ok(RawAllocation::infeasible(
+            "one_or_both_venues_zero_fillable_depth",
+        ));
     }
 
-    let mut stage1_list: Vec<Stage1Work> = Vec::with_capacity(n);
-    let mut all_extra_ek: Vec<U256> = Vec::new();
-    let mut all_extra_ws: Vec<U256> = Vec::new();
+    let grid_steps_u64 =
+        u64::try_from(grid_steps).map_err(|_| RethDualDeep2TxError::Overflow("grid_steps_u64"))?;
+    let step = div_u256_by_u64(max_burnable_reth_wei, grid_steps_u64)?.max(U256::ONE);
+    let (quot_steps, _) = div_rem_u256(max_burnable_reth_wei, step)
+        .ok_or(RethDualDeep2TxError::Overflow("max_k_div"))?;
+    let max_k: usize = match quot_steps.to_u64() {
+        Some(v) => usize::try_from(v).unwrap_or(grid_steps).min(grid_steps),
+        None => grid_steps,
+    };
 
-    for (idx, (&max_burnable_reth_wei, (&ekubo_single_opt, &wsteth_single_opt))) in max_burnables
-        .iter()
-        .zip(ekubo_single_opts.iter().zip(wsteth_single_opts.iter()))
-        .enumerate()
-    {
-        if max_burnable_reth_wei < U256::from_u64(2) {
-            if let Some(slot) = results.get_mut(idx) {
-                *slot = Some(RawAllocation::infeasible(
-                    "max_burnable_too_small_for_dual_split",
-                ));
+    // Stack arrays sized by `MAX_SPLIT_GRID_STEPS + 1` (101) eliminate BTreeMap allocations
+    // and precompute `q_by_k[k] = step * k` and `redeemed_by_k[k]` ONCE per surge!
+    let mut q_by_k = [U256::ZERO; MAX_SPLIT_GRID_STEPS + 1];
+    let mut redeemed_by_k = [U256::ZERO; MAX_SPLIT_GRID_STEPS + 1];
+    let mut ek_grid: [Option<EkuboFilledQuote>; MAX_SPLIT_GRID_STEPS + 1] =
+        [None; MAX_SPLIT_GRID_STEPS + 1];
+    let mut ws_grid: [Option<WstethQuotedPoint>; MAX_SPLIT_GRID_STEPS + 1] =
+        [None; MAX_SPLIT_GRID_STEPS + 1];
+
+    let mut cur_q = U256::ZERO;
+    for k in 1..=max_k {
+        cur_q = cur_q
+            .checked_add(step)
+            .ok_or(RethDualDeep2TxError::Overflow("grid_step_acc"))?;
+        q_by_k[k] = cur_q;
+        if cur_q <= max_burnable_reth_wei {
+            redeemed_by_k[k] = eth_redeemed_for_reth(cur_q, exchange_rate_wad)?;
+        }
+        if k < max_k {
+            if cur_q <= cap_e {
+                ek_grid[k] = ekubo.quote_filled(cur_q)?;
             }
+            if cur_q <= cap_w {
+                ws_grid[k] = wsteth.quote_exact_out(cur_q)?;
+            }
+        }
+    }
+
+    let mut best: Option<(RawAllocation, AllocRank)> = None;
+    let mut consider = |cand: Option<RawAllocation>| -> Result<(), RethDualDeep2TxError> {
+        if let Some(alloc) = cand {
+            let rank = alloc_rank(alloc)?;
+            if best.is_none_or(|(_, br)| rank > br) {
+                best = Some((alloc, rank));
+            }
+        }
+        Ok(())
+    };
+
+    // 1. Exact 2D grid scan over `k_e + k_w <= max_k` with O(1) precomputed `redeemed_by_k`.
+    let mut best_grid_pair: Option<(U256, U256)> = None;
+    let mut best_grid_rank: Option<AllocRank> = None;
+    for k_e in 1..max_k {
+        let Some(eq) = ek_grid[k_e] else {
             continue;
-        }
-        let max_minus_1 = max_burnable_reth_wei
-            .checked_sub(U256::ONE)
-            .ok_or(RethDualDeep2TxError::Overflow("max_burn_minus_1"))?;
-        let cap_e = max_minus_1.min(ekubo_max_fillable_wei);
-        let cap_w = max_minus_1.min(wsteth_max_fillable_wei);
-        if cap_e.is_zero() || cap_w.is_zero() {
-            if let Some(slot) = results.get_mut(idx) {
-                *slot = Some(RawAllocation::infeasible(
-                    "one_or_both_venues_zero_fillable_depth",
-                ));
-            }
-            continue;
-        }
-
-        let step = div_u256_by_u64(max_burnable_reth_wei, grid_steps_u64)?.max(U256::ONE);
-        let (quot_steps, _) = div_rem_u256(max_burnable_reth_wei, step)
-            .ok_or(RethDualDeep2TxError::Overflow("max_k_div"))?;
-        let max_k: usize = match quot_steps.to_u64() {
-            Some(v) => usize::try_from(v).unwrap_or(grid_steps).min(grid_steps),
-            None => grid_steps,
         };
-
-        let mut ek_grid: BTreeMap<usize, EkuboFilledQuote> = BTreeMap::new();
-        let mut ws_grid: BTreeMap<usize, WstethQuotedPoint> = BTreeMap::new();
-        for k in 1..max_k {
-            let q = mul_u256_by_usize(step, k)?;
-            if q <= cap_e
-                && let Some(eq) = ekubo.quote_filled(q)?
-            {
-                ek_grid.insert(k, eq);
+        let q_e = q_by_k[k_e];
+        let max_kw = max_k - k_e;
+        for k_w in 1..=max_kw {
+            let Some(wq) = ws_grid[k_w] else {
+                continue;
+            };
+            let k_tot = k_e + k_w;
+            let total_q = q_by_k[k_tot];
+            if total_q > max_burnable_reth_wei {
+                break;
             }
-            if q <= cap_w
-                && let Some(wq) = wsteth.quote_exact_out(q)?
-            {
-                ws_grid.insert(k, wq);
-            }
-        }
-
-        let mut best: Option<(RawAllocation, AllocRank)> = None;
-        let mut consider = |cand: Option<RawAllocation>| -> Result<(), RethDualDeep2TxError> {
-            if let Some(alloc) = cand {
-                let rank = alloc_rank(alloc)?;
-                if best.is_none_or(|(_, br)| rank > br) {
-                    best = Some((alloc, rank));
-                }
-            }
-            Ok(())
-        };
-
-        let mut best_grid_pair: Option<(U256, U256)> = None;
-        let mut best_grid_rank: Option<AllocRank> = None;
-        for (&k_e, &eq) in &ek_grid {
-            let q_e = mul_u256_by_usize(step, k_e)?;
-            for (&k_w, &wq) in &ws_grid {
-                if k_e + k_w > max_k {
-                    break;
-                }
-                let q_w = mul_u256_by_usize(step, k_w)?;
-                let total_q = q_e
-                    .checked_add(q_w)
-                    .ok_or(RethDualDeep2TxError::Overflow("grid_total_q"))?;
-                if total_q > max_burnable_reth_wei {
-                    break;
-                }
-                let redeemed = eth_redeemed_for_reth(total_q, exchange_rate_wad)?;
-                let total_in = eq
-                    .eth_in_wei
-                    .checked_add(wq.eth_in_wei)
-                    .ok_or(RethDualDeep2TxError::Overflow("grid_total_in"))?;
-                let gross = SignedU512::from_u256_diff(redeemed, total_in);
-                let rank = AllocRank {
-                    gross_profit_wei: gross,
-                    total_reth_burned_wei: total_q,
-                    ekubo_reth_burned_wei: q_e,
-                };
-                if best_grid_rank.is_none_or(|br| rank > br) {
-                    best_grid_rank = Some(rank);
-                    best_grid_pair = Some((q_e, q_w));
-                }
+            let redeemed = redeemed_by_k[k_tot];
+            let total_in = eq
+                .eth_in_wei
+                .checked_add(wq.eth_in_wei)
+                .ok_or(RethDualDeep2TxError::Overflow("grid_total_in"))?;
+            let gross = SignedU512::from_u256_diff(redeemed, total_in);
+            let rank = AllocRank {
+                gross_profit_wei: gross,
+                total_reth_burned_wei: total_q,
+                ekubo_reth_burned_wei: q_e,
+            };
+            if best_grid_rank.is_none_or(|br| rank > br) {
+                best_grid_rank = Some(rank);
+                best_grid_pair = Some((q_e, q_by_k[k_w]));
             }
         }
-        if let Some((q_e, q_w)) = best_grid_pair {
+    }
+    if let Some((q_e, q_w)) = best_grid_pair {
+        let cand = eval_dual_pair(
+            ekubo,
+            wsteth,
+            q_e,
+            q_w,
+            cap_e,
+            cap_w,
+            max_burnable_reth_wei,
+            exchange_rate_wad,
+        )?;
+        consider(cand)?;
+    }
+
+    // 2. Exact greedy marginal water-fill along grid steps.
+    let two_step = step
+        .checked_add(step)
+        .ok_or(RethDualDeep2TxError::Overflow("two_step"))?;
+    if ek_grid[1].is_some() && ws_grid[1].is_some() && two_step <= max_burnable_reth_wei {
+        let mut k_e: usize = 1;
+        let mut k_w: usize = 1;
+        let init_cand = eval_dual_pair(
+            ekubo,
+            wsteth,
+            step,
+            step,
+            cap_e,
+            cap_w,
+            max_burnable_reth_wei,
+            exchange_rate_wad,
+        )?;
+        consider(init_cand)?;
+
+        while k_e + k_w < max_k {
+            let next_e = ek_grid[k_e + 1];
+            let next_w = ws_grid[k_w + 1];
+            if next_e.is_none() && next_w.is_none() {
+                break;
+            }
+            let mc_e = match (next_e, ek_grid[k_e]) {
+                (Some(nv), Some(cv)) => {
+                    Some(SignedU512::from_u256_diff(nv.eth_in_wei, cv.eth_in_wei))
+                }
+                _ => None,
+            };
+            let mc_w = match (next_w, ws_grid[k_w]) {
+                (Some(nv), Some(cv)) => {
+                    Some(SignedU512::from_u256_diff(nv.eth_in_wei, cv.eth_in_wei))
+                }
+                _ => None,
+            };
+            let k_tot = k_e + k_w;
+            let next_tot = q_by_k[k_tot + 1];
+            if next_tot > max_burnable_reth_wei {
+                break;
+            }
+            let mv = SignedU512::from_u256_diff(redeemed_by_k[k_tot + 1], redeemed_by_k[k_tot]);
+
+            match (mc_e, mc_w) {
+                (Some(me), None) => {
+                    if me >= mv {
+                        break;
+                    }
+                    k_e += 1;
+                }
+                (Some(me), Some(mw)) if me <= mw => {
+                    if me >= mv {
+                        break;
+                    }
+                    k_e += 1;
+                }
+                (_, Some(mw)) => {
+                    if mw >= mv {
+                        break;
+                    }
+                    k_w += 1;
+                }
+                (None, None) => break,
+            }
             let cand = eval_dual_pair(
                 ekubo,
                 wsteth,
-                q_e,
-                q_w,
+                q_by_k[k_e],
+                q_by_k[k_w],
                 cap_e,
                 cap_w,
                 max_burnable_reth_wei,
@@ -1664,338 +2614,168 @@ fn optimize_dual_disjoint_split_all(
             consider(cand)?;
         }
 
-        let mut extra_pairs: Vec<(U256, U256)> =
-            Vec::with_capacity(ek_grid.len() + ws_grid.len() + 8);
-        let two_step = step
-            .checked_add(step)
-            .ok_or(RethDualDeep2TxError::Overflow("two_step"))?;
-        if ek_grid.contains_key(&1) && ws_grid.contains_key(&1) && two_step <= max_burnable_reth_wei
+        let tot_wf = q_by_k[k_e + k_w];
+        if let Some(rem) = max_burnable_reth_wei.checked_sub(tot_wf)
+            && !rem.is_zero()
         {
-            let mut k_e: usize = 1;
-            let mut k_w: usize = 1;
-            let init_cand = eval_dual_pair(
-                ekubo,
-                wsteth,
-                step,
-                step,
-                cap_e,
-                cap_w,
-                max_burnable_reth_wei,
-                exchange_rate_wad,
-            )?;
-            consider(init_cand)?;
-
-            while k_e + k_w < max_k {
-                let next_e = ek_grid.get(&(k_e + 1)).copied();
-                let next_w = ws_grid.get(&(k_w + 1)).copied();
-                if next_e.is_none() && next_w.is_none() {
-                    break;
-                }
-                let mc_e = match (next_e, ek_grid.get(&k_e).copied()) {
-                    (Some(nv), Some(cv)) => {
-                        Some(SignedU512::from_u256_diff(nv.eth_in_wei, cv.eth_in_wei))
-                    }
-                    _ => None,
-                };
-                let mc_w = match (next_w, ws_grid.get(&k_w).copied()) {
-                    (Some(nv), Some(cv)) => {
-                        Some(SignedU512::from_u256_diff(nv.eth_in_wei, cv.eth_in_wei))
-                    }
-                    _ => None,
-                };
-                let cur_tot = mul_u256_by_usize(step, k_e + k_w)?;
-                let next_tot = cur_tot
-                    .checked_add(step)
-                    .ok_or(RethDualDeep2TxError::Overflow("wf_next_tot"))?;
-                if next_tot > max_burnable_reth_wei {
-                    break;
-                }
-                let cur_red = eth_redeemed_for_reth(cur_tot, exchange_rate_wad)?;
-                let next_red = eth_redeemed_for_reth(next_tot, exchange_rate_wad)?;
-                let mv = SignedU512::from_u256_diff(next_red, cur_red);
-
-                match (mc_e, mc_w) {
-                    (Some(me), None) => {
-                        if me >= mv {
-                            break;
-                        }
-                        k_e += 1;
-                    }
-                    (Some(me), Some(mw)) if me <= mw => {
-                        if me >= mv {
-                            break;
-                        }
-                        k_e += 1;
-                    }
-                    (_, Some(mw)) => {
-                        if mw >= mv {
-                            break;
-                        }
-                        k_w += 1;
-                    }
-                    (None, None) => break,
-                }
-                let q_e = mul_u256_by_usize(step, k_e)?;
-                let q_w = mul_u256_by_usize(step, k_w)?;
-                let cand = eval_dual_pair(
+            let base_e = q_by_k[k_e];
+            let base_w = q_by_k[k_w];
+            if let Some(e_plus) = base_e.checked_add(rem) {
+                let c = eval_dual_pair(
                     ekubo,
                     wsteth,
-                    q_e,
-                    q_w,
+                    e_plus,
+                    base_w,
                     cap_e,
                     cap_w,
                     max_burnable_reth_wei,
                     exchange_rate_wad,
                 )?;
-                consider(cand)?;
+                consider(c)?;
             }
-
-            let tot_wf = mul_u256_by_usize(step, k_e + k_w)?;
-            if let Some(rem) = max_burnable_reth_wei.checked_sub(tot_wf)
-                && !rem.is_zero()
-            {
-                let base_e = mul_u256_by_usize(step, k_e)?;
-                let base_w = mul_u256_by_usize(step, k_w)?;
-                if let Some(e_plus) = base_e.checked_add(rem) {
-                    extra_pairs.push((e_plus, base_w));
-                }
-                if let Some(w_plus) = base_w.checked_add(rem) {
-                    extra_pairs.push((base_e, w_plus));
-                }
+            if let Some(w_plus) = base_w.checked_add(rem) {
+                let c = eval_dual_pair(
+                    ekubo,
+                    wsteth,
+                    base_e,
+                    w_plus,
+                    cap_e,
+                    cap_w,
+                    max_burnable_reth_wei,
+                    exchange_rate_wad,
+                )?;
+                consider(c)?;
             }
         }
+    }
 
-        if let Some(rem_from_e) = max_burnable_reth_wei.checked_sub(cap_e) {
-            extra_pairs.push((cap_e, cap_w.min(rem_from_e)));
-        }
-        if let Some(rem_from_w) = max_burnable_reth_wei.checked_sub(cap_w) {
-            extra_pairs.push((cap_e.min(rem_from_w), cap_w));
-        }
-        for &k_w in ws_grid.keys() {
-            let q_w = mul_u256_by_usize(step, k_w)?;
+    // 3. Capacity boundary & single-venue peak seed pairs.
+    let mut eval_extra = |b_e: U256,
+                          b_w: U256,
+                          ekubo: &mut EkuboDirectOracle,
+                          wsteth: &mut WstethTwoHopOracle|
+     -> Result<(), RethDualDeep2TxError> {
+        let c = eval_dual_pair(
+            ekubo,
+            wsteth,
+            b_e,
+            b_w,
+            cap_e,
+            cap_w,
+            max_burnable_reth_wei,
+            exchange_rate_wad,
+        )?;
+        consider(c)
+    };
+
+    if let Some(rem_from_e) = max_burnable_reth_wei.checked_sub(cap_e) {
+        eval_extra(cap_e, cap_w.min(rem_from_e), ekubo, wsteth)?;
+    }
+    if let Some(rem_from_w) = max_burnable_reth_wei.checked_sub(cap_w) {
+        eval_extra(cap_e.min(rem_from_w), cap_w, ekubo, wsteth)?;
+    }
+    for k_w in 1..max_k {
+        if ws_grid[k_w].is_some() {
+            let q_w = q_by_k[k_w];
             if cap_e
                 .checked_add(q_w)
                 .is_some_and(|t| t <= max_burnable_reth_wei)
             {
-                extra_pairs.push((cap_e, q_w));
+                eval_extra(cap_e, q_w, ekubo, wsteth)?;
             }
         }
-        for &k_e in ek_grid.keys() {
-            let q_e = mul_u256_by_usize(step, k_e)?;
+    }
+    for k_e in 1..max_k {
+        if ek_grid[k_e].is_some() {
+            let q_e = q_by_k[k_e];
             if q_e
                 .checked_add(cap_w)
                 .is_some_and(|t| t <= max_burnable_reth_wei)
             {
-                extra_pairs.push((q_e, cap_w));
+                eval_extra(q_e, cap_w, ekubo, wsteth)?;
             }
         }
-        if ekubo_single_opt.feasible && wsteth_single_opt.feasible {
-            let pe = cap_e.min(ekubo_single_opt.ekubo_reth_burned_wei);
-            let pw = cap_w.min(wsteth_single_opt.wsteth_reth_burned_wei);
-            if pe
-                .checked_add(pw)
-                .is_some_and(|t| t <= max_burnable_reth_wei)
-            {
-                extra_pairs.push((pe, pw));
-            } else {
-                if let Some(rem_e) = max_burnable_reth_wei.checked_sub(pe) {
-                    extra_pairs.push((pe, cap_w.min(rem_e)));
-                }
-                if let Some(rem_w) = max_burnable_reth_wei.checked_sub(pw) {
-                    extra_pairs.push((cap_e.min(rem_w), pw));
-                }
-            }
-        } else if ekubo_single_opt.feasible {
-            let pe = cap_e.min(ekubo_single_opt.ekubo_reth_burned_wei);
+    }
+    if ekubo_single_opt.feasible && wsteth_single_opt.feasible {
+        let pe = cap_e.min(ekubo_single_opt.ekubo_reth_burned_wei);
+        let pw = cap_w.min(wsteth_single_opt.wsteth_reth_burned_wei);
+        if pe
+            .checked_add(pw)
+            .is_some_and(|t| t <= max_burnable_reth_wei)
+        {
+            eval_extra(pe, pw, ekubo, wsteth)?;
+        } else {
             if let Some(rem_e) = max_burnable_reth_wei.checked_sub(pe) {
-                extra_pairs.push((pe, cap_w.min(rem_e)));
+                eval_extra(pe, cap_w.min(rem_e), ekubo, wsteth)?;
             }
-        } else if wsteth_single_opt.feasible {
-            let pw = cap_w.min(wsteth_single_opt.wsteth_reth_burned_wei);
             if let Some(rem_w) = max_burnable_reth_wei.checked_sub(pw) {
-                extra_pairs.push((cap_e.min(rem_w), pw));
+                eval_extra(cap_e.min(rem_w), pw, ekubo, wsteth)?;
             }
         }
-
-        for &(b_e, b_w) in &extra_pairs {
-            if !b_e.is_zero()
-                && !b_w.is_zero()
-                && b_e <= cap_e
-                && b_w <= cap_w
-                && b_e
-                    .checked_add(b_w)
-                    .is_some_and(|t| t <= max_burnable_reth_wei)
-            {
-                all_extra_ek.push(b_e);
-                all_extra_ws.push(b_w);
-            }
+    } else if ekubo_single_opt.feasible {
+        let pe = cap_e.min(ekubo_single_opt.ekubo_reth_burned_wei);
+        if let Some(rem_e) = max_burnable_reth_wei.checked_sub(pe) {
+            eval_extra(pe, cap_w.min(rem_e), ekubo, wsteth)?;
         }
-
-        stage1_list.push(Stage1Work {
-            idx,
-            max_burnable: max_burnable_reth_wei,
-            cap_e,
-            cap_w,
-            step,
-            extra_pairs,
-            best,
-        });
+    } else if wsteth_single_opt.feasible {
+        let pw = cap_w.min(wsteth_single_opt.wsteth_reth_burned_wei);
+        if let Some(rem_w) = max_burnable_reth_wei.checked_sub(pw) {
+            eval_extra(cap_e.min(rem_w), pw, ekubo, wsteth)?;
+        }
     }
 
-    ekubo.prefetch_batch(&all_extra_ek)?;
-    wsteth.prefetch_batch(&all_extra_ws)?;
+    let Some((mut best_alloc, mut best_rank)) = best else {
+        return Ok(RawAllocation::infeasible("dual_split_no_feasible_pair"));
+    };
 
-    let mut refine_states: Vec<Option<DualRefineState>> = Vec::with_capacity(n);
-    refine_states.resize_with(n, || None);
-    for mut work in stage1_list {
-        for (b_e, b_w) in work.extra_pairs {
+    // 4. Stage 2: 2D coordinate & transfer refinement (zero heap allocations).
+    let mut delta = step
+        .checked_shr(1)
+        .ok_or(RethDualDeep2TxError::Overflow("delta_init"))?
+        .max(U256::ONE);
+    let min_delta = div_u256_by_u64(max_burnable_reth_wei, BPS_SCALE)?.max(U256::ONE);
+
+    for _ in 0..MAX_REFINE_ITERS {
+        let cur_e = best_alloc.ekubo_reth_burned_wei;
+        let cur_w = best_alloc.wsteth_reth_burned_wei;
+        let (neighbors, n_len) =
+            collect_dual_neighbors_stack(cur_e, cur_w, delta, cap_e, cap_w, max_burnable_reth_wei);
+        let mut improved = false;
+        for &(n_e, n_w) in &neighbors[..n_len] {
+            if n_e == cur_e && n_w == cur_w {
+                continue;
+            }
             if let Some(cand) = eval_dual_pair(
                 ekubo,
                 wsteth,
-                b_e,
-                b_w,
-                work.cap_e,
-                work.cap_w,
-                work.max_burnable,
+                n_e,
+                n_w,
+                cap_e,
+                cap_w,
+                max_burnable_reth_wei,
                 exchange_rate_wad,
             )? {
                 let rank = alloc_rank(cand)?;
-                if work.best.is_none_or(|(_, br)| rank > br) {
-                    work.best = Some((cand, rank));
+                if rank > best_rank {
+                    best_alloc = cand;
+                    best_rank = rank;
+                    improved = true;
                 }
             }
         }
-        let Some((best_alloc, best_rank)) = work.best else {
-            if let Some(slot) = results.get_mut(work.idx) {
-                *slot = Some(RawAllocation::infeasible("dual_split_no_feasible_pair"));
-            }
+        if improved {
             continue;
-        };
-        let delta = work
-            .step
-            .checked_shr(1)
-            .ok_or(RethDualDeep2TxError::Overflow("delta_init"))?
-            .max(U256::ONE);
-        let min_delta = div_u256_by_u64(work.max_burnable, BPS_SCALE)?.max(U256::ONE);
-        if let Some(slot) = refine_states.get_mut(work.idx) {
-            *slot = Some(DualRefineState {
-                max_burnable: work.max_burnable,
-                cap_e: work.cap_e,
-                cap_w: work.cap_w,
-                best_alloc,
-                best_rank,
-                delta,
-                min_delta,
-                active: true,
-            });
         }
-    }
-
-    // Stage 2: lockstep 2D coordinate & transfer refinement across all active surges.
-    let mut batch_ek: Vec<U256> = Vec::with_capacity(n * 8);
-    let mut batch_ws: Vec<U256> = Vec::with_capacity(n * 8);
-    let mut cached_neighbors: Vec<Vec<(U256, U256)>> = vec![Vec::new(); n];
-
-    for _ in 0..MAX_REFINE_ITERS {
-        batch_ek.clear();
-        batch_ws.clear();
-        let mut any_active = false;
-
-        for (idx, st_opt) in refine_states.iter().enumerate() {
-            let Some(st) = st_opt else {
-                continue;
-            };
-            if !st.active {
-                continue;
-            }
-            any_active = true;
-            let cur_e = st.best_alloc.ekubo_reth_burned_wei;
-            let cur_w = st.best_alloc.wsteth_reth_burned_wei;
-            let neighbors =
-                collect_dual_neighbors(cur_e, cur_w, st.delta, st.cap_e, st.cap_w, st.max_burnable);
-            for &(n_e, n_w) in &neighbors {
-                if (n_e != cur_e || n_w != cur_w)
-                    && !n_e.is_zero()
-                    && !n_w.is_zero()
-                    && n_e <= st.cap_e
-                    && n_w <= st.cap_w
-                    && n_e.checked_add(n_w).is_some_and(|t| t <= st.max_burnable)
-                {
-                    batch_ek.push(n_e);
-                    batch_ws.push(n_w);
-                }
-            }
-            if let Some(slot) = cached_neighbors.get_mut(idx) {
-                *slot = neighbors;
-            }
-        }
-        if !any_active {
+        if delta <= min_delta {
             break;
         }
-        ekubo.prefetch_batch(&batch_ek)?;
-        wsteth.prefetch_batch(&batch_ws)?;
-
-        for (idx, st_opt) in refine_states.iter_mut().enumerate() {
-            let Some(st) = st_opt else {
-                continue;
-            };
-            if !st.active {
-                continue;
-            }
-            let cur_e = st.best_alloc.ekubo_reth_burned_wei;
-            let cur_w = st.best_alloc.wsteth_reth_burned_wei;
-            let mut improved = false;
-            if let Some(neighbors) = cached_neighbors.get(idx) {
-                for &(n_e, n_w) in neighbors {
-                    if n_e == cur_e && n_w == cur_w {
-                        continue;
-                    }
-                    if let Some(cand) = eval_dual_pair(
-                        ekubo,
-                        wsteth,
-                        n_e,
-                        n_w,
-                        st.cap_e,
-                        st.cap_w,
-                        st.max_burnable,
-                        exchange_rate_wad,
-                    )? {
-                        let rank = alloc_rank(cand)?;
-                        if rank > st.best_rank {
-                            st.best_alloc = cand;
-                            st.best_rank = rank;
-                            improved = true;
-                        }
-                    }
-                }
-            }
-            if improved {
-                continue;
-            }
-            if st.delta <= st.min_delta {
-                st.active = false;
-                continue;
-            }
-            let half = st
-                .delta
-                .checked_shr(1)
-                .ok_or(RethDualDeep2TxError::Overflow("delta_half"))?;
-            st.delta = half.max(st.min_delta);
-        }
+        let half = delta
+            .checked_shr(1)
+            .ok_or(RethDualDeep2TxError::Overflow("delta_half"))?;
+        delta = half.max(min_delta);
     }
 
-    for (idx, st_opt) in refine_states.into_iter().enumerate() {
-        if let Some(st) = st_opt
-            && let Some(slot) = results.get_mut(idx)
-        {
-            *slot = Some(st.best_alloc);
-        }
-    }
-
-    Ok(results
-        .into_iter()
-        .map(|opt| opt.unwrap_or_else(|| RawAllocation::infeasible("dual_split_no_feasible_pair")))
-        .collect())
+    Ok(best_alloc)
 }
 
 // --------------------------------------------------------------------------- strategy & regime evaluation
@@ -2026,7 +2806,7 @@ fn compute_shares_bps(
     if ekubo_reth.is_zero() {
         return Ok((0, BPS_SCALE));
     }
-    let ek_bps = mul_div_down(ekubo_reth, U256::from_u64(BPS_SCALE), total)
+    let ek_bps = mul_div_down_fast(ekubo_reth, U256::from_u64(BPS_SCALE), total)
         .and_then(U256::to_u64)
         .ok_or(RethDualDeep2TxError::Overflow("ekubo_share_bps"))?;
     let ws_bps = BPS_SCALE
@@ -2091,92 +2871,145 @@ impl BuiltStrategy {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_strategy_entry(
+/// Base-fee-invariant fields pre-formatted ONCE per `(surge, strategy)` and reused across base fees.
+struct StrategyBaseTemplate {
     strategy: &'static str,
-    alloc: RawAllocation,
-    max_burnable_reth_wei: U256,
+    counterfactual_only: bool,
+    deployable_today: bool,
+    tx_count: u8,
     gas_used: u64,
-    base_fee_wei: U256,
-    bribe_share_bps: u64,
-    min_net_profit_wei: U256,
-) -> Result<BuiltStrategy, RethDualDeep2TxError> {
-    let counterfactual_only = strategy == STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL;
-    let deployable_today = !counterfactual_only;
-    let tx_count: u8 = if strategy == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX {
-        2
-    } else {
-        1
-    };
+    alloc: RawAllocation,
+    capacity_utilization_bps: u64,
+    ekubo_share_bps: u64,
+    wsteth_share_bps: u64,
+    breakeven_base_fee_wei: String,
+    ekubo_eth_in_wei: String,
+    ekubo_reth_burned_wei: String,
+    eth_redeemed_wei: String,
+    gross_profit_wei: String,
+    total_eth_in_wei: String,
+    total_reth_burned_wei: String,
+    wsteth_eth_in_wei: String,
+    wsteth_intermediate_wei: Option<String>,
+    wsteth_reth_burned_wei: String,
+}
 
-    let total_reth = alloc.total_reth_burned_wei()?;
-    let total_eth_in = alloc.total_eth_in_wei()?;
-    let gas_cost_wei = mul_u256_to_u512(U256::from_u64(gas_used), base_fee_wei);
+impl StrategyBaseTemplate {
+    fn new(
+        strategy: &'static str,
+        alloc: RawAllocation,
+        max_burnable_reth_wei: U256,
+        gas_used: u64,
+        min_net_profit_wei: U256,
+    ) -> Result<Self, RethDualDeep2TxError> {
+        let counterfactual_only = strategy == STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL;
+        let deployable_today = !counterfactual_only;
+        let tx_count: u8 = if strategy == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX {
+            2
+        } else {
+            1
+        };
+        let total_reth = alloc.total_reth_burned_wei()?;
+        let total_eth_in = alloc.total_eth_in_wei()?;
+        let (ek_bps, ws_bps, util_bps) = if alloc.feasible {
+            let (ek_b, ws_b) =
+                compute_shares_bps(alloc.ekubo_reth_burned_wei, alloc.wsteth_reth_burned_wei)?;
+            let util =
+                mul_div_down_fast(total_reth, U256::from_u64(BPS_SCALE), max_burnable_reth_wei)
+                    .and_then(U256::to_u64)
+                    .ok_or(RethDualDeep2TxError::Overflow("capacity_utilization_bps"))?;
+            (ek_b, ws_b, util)
+        } else {
+            (0, 0, 0)
+        };
+        let breakeven_bf = compute_breakeven_base_fee_wei(
+            alloc.feasible,
+            alloc.gross_profit_wei,
+            gas_used,
+            min_net_profit_wei,
+        )?;
+        Ok(Self {
+            strategy,
+            counterfactual_only,
+            deployable_today,
+            tx_count,
+            gas_used,
+            alloc,
+            capacity_utilization_bps: util_bps,
+            ekubo_share_bps: ek_bps,
+            wsteth_share_bps: ws_bps,
+            breakeven_base_fee_wei: u512_to_dec_string(breakeven_bf),
+            ekubo_eth_in_wei: u256_to_dec_string_fast(alloc.ekubo_eth_in_wei),
+            ekubo_reth_burned_wei: u256_to_dec_string_fast(alloc.ekubo_reth_burned_wei),
+            eth_redeemed_wei: u256_to_dec_string_fast(alloc.eth_redeemed_wei),
+            gross_profit_wei: signed_u512_to_dec_string(alloc.gross_profit_wei),
+            total_eth_in_wei: u256_to_dec_string_fast(total_eth_in),
+            total_reth_burned_wei: u256_to_dec_string_fast(total_reth),
+            wsteth_eth_in_wei: u256_to_dec_string_fast(alloc.wsteth_eth_in_wei),
+            wsteth_intermediate_wei: alloc.wsteth_intermediate_wei.map(u256_to_dec_string_fast),
+            wsteth_reth_burned_wei: u256_to_dec_string_fast(alloc.wsteth_reth_burned_wei),
+        })
+    }
 
-    let (net_profit_wei, profitable, ek_bps, ws_bps, util_bps) = if alloc.feasible {
-        let net = alloc
-            .gross_profit_wei
-            .checked_sub_u512(gas_cost_wei)
-            .ok_or(RethDualDeep2TxError::Overflow("net_profit_wei"))?;
-        let prof = net >= SignedU512::from_u256(min_net_profit_wei);
-        let (ek_b, ws_b) =
-            compute_shares_bps(alloc.ekubo_reth_burned_wei, alloc.wsteth_reth_burned_wei)?;
-        let util = mul_div_down(total_reth, U256::from_u64(BPS_SCALE), max_burnable_reth_wei)
-            .and_then(U256::to_u64)
-            .ok_or(RethDualDeep2TxError::Overflow("capacity_utilization_bps"))?;
-        (net, prof, ek_b, ws_b, util)
-    } else {
-        (SignedU512::new(true, gas_cost_wei), false, 0, 0, 0)
-    };
-
-    let max_bribe = compute_policy_max_bribe_wei(
-        profitable,
-        net_profit_wei,
-        bribe_share_bps,
-        min_net_profit_wei,
-    )?;
-    let breakeven_bf = compute_breakeven_base_fee_wei(
-        alloc.feasible,
-        alloc.gross_profit_wei,
-        gas_used,
-        min_net_profit_wei,
-    )?;
-
-    let dto = StrategyEvaluation {
-        breakeven_base_fee_wei: u512_to_dec_string(breakeven_bf),
-        capacity_utilization_bps: util_bps,
-        counterfactual_only,
-        deployable_today,
-        ekubo_eth_in_wei: alloc.ekubo_eth_in_wei.to_dec_string(),
-        ekubo_reth_burned_wei: alloc.ekubo_reth_burned_wei.to_dec_string(),
-        ekubo_share_bps: ek_bps,
-        ekubo_ticks_crossed: alloc.ekubo_ticks_crossed,
-        eth_redeemed_wei: alloc.eth_redeemed_wei.to_dec_string(),
-        feasible: alloc.feasible,
-        gas_cost_wei: u512_to_dec_string(gas_cost_wei),
-        gas_used,
-        gross_profit_wei: signed_u512_to_dec_string(alloc.gross_profit_wei),
-        infeasible_reason: alloc.infeasible_reason,
-        net_profit_wei: signed_u512_to_dec_string(net_profit_wei),
-        policy_max_bribe_wei: u512_to_dec_string(max_bribe),
-        profitable,
-        strategy,
-        total_eth_in_wei: total_eth_in.to_dec_string(),
-        total_reth_burned_wei: total_reth.to_dec_string(),
-        tx_count,
-        wsteth_eth_in_wei: alloc.wsteth_eth_in_wei.to_dec_string(),
-        wsteth_intermediate_wei: alloc.wsteth_intermediate_wei.map(U256::to_dec_string),
-        wsteth_leg2_venue: alloc.wsteth_leg2_venue,
-        wsteth_reth_burned_wei: alloc.wsteth_reth_burned_wei.to_dec_string(),
-        wsteth_share_bps: ws_bps,
-    };
-
-    Ok(BuiltStrategy {
-        dto,
-        gas_cost_wei,
-        net_profit_wei,
-        policy_max_bribe_wei: max_bribe,
-    })
+    fn instantiate(
+        &self,
+        base_fee_wei: U256,
+        bribe_share_bps: u64,
+        min_net_profit_wei: U256,
+    ) -> Result<BuiltStrategy, RethDualDeep2TxError> {
+        let gas_cost_wei = mul_u256_to_u512_fast(U256::from_u64(self.gas_used), base_fee_wei);
+        let (net_profit_wei, profitable) = if self.alloc.feasible {
+            let net = self
+                .alloc
+                .gross_profit_wei
+                .checked_sub_u512(gas_cost_wei)
+                .ok_or(RethDualDeep2TxError::Overflow("net_profit_wei"))?;
+            let prof = net >= SignedU512::from_u256(min_net_profit_wei);
+            (net, prof)
+        } else {
+            (SignedU512::new(true, gas_cost_wei), false)
+        };
+        let max_bribe = compute_policy_max_bribe_wei(
+            profitable,
+            net_profit_wei,
+            bribe_share_bps,
+            min_net_profit_wei,
+        )?;
+        let dto = StrategyEvaluation {
+            breakeven_base_fee_wei: self.breakeven_base_fee_wei.clone(),
+            capacity_utilization_bps: self.capacity_utilization_bps,
+            counterfactual_only: self.counterfactual_only,
+            deployable_today: self.deployable_today,
+            ekubo_eth_in_wei: self.ekubo_eth_in_wei.clone(),
+            ekubo_reth_burned_wei: self.ekubo_reth_burned_wei.clone(),
+            ekubo_share_bps: self.ekubo_share_bps,
+            ekubo_ticks_crossed: self.alloc.ekubo_ticks_crossed,
+            eth_redeemed_wei: self.eth_redeemed_wei.clone(),
+            feasible: self.alloc.feasible,
+            gas_cost_wei: u512_to_dec_string(gas_cost_wei),
+            gas_used: self.gas_used,
+            gross_profit_wei: self.gross_profit_wei.clone(),
+            infeasible_reason: self.alloc.infeasible_reason,
+            net_profit_wei: signed_u512_to_dec_string(net_profit_wei),
+            policy_max_bribe_wei: u512_to_dec_string(max_bribe),
+            profitable,
+            strategy: self.strategy,
+            total_eth_in_wei: self.total_eth_in_wei.clone(),
+            total_reth_burned_wei: self.total_reth_burned_wei.clone(),
+            tx_count: self.tx_count,
+            wsteth_eth_in_wei: self.wsteth_eth_in_wei.clone(),
+            wsteth_intermediate_wei: self.wsteth_intermediate_wei.clone(),
+            wsteth_leg2_venue: self.alloc.wsteth_leg2_venue,
+            wsteth_reth_burned_wei: self.wsteth_reth_burned_wei.clone(),
+            wsteth_share_bps: self.wsteth_share_bps,
+        };
+        Ok(BuiltStrategy {
+            dto,
+            gas_cost_wei,
+            net_profit_wei,
+            policy_max_bribe_wei: max_bribe,
+        })
+    }
 }
 
 fn select_winner(candidates: &[&BuiltStrategy]) -> (&'static str, SignedU512, U512) {
@@ -2202,11 +3035,16 @@ fn select_winner(candidates: &[&BuiltStrategy]) -> (&'static str, SignedU512, U5
 
 // --------------------------------------------------------------------------- top-level kernel
 
-/// Evaluate all `(surge × base_fee)` cells for disjoint dual-deep whale splits
-/// (`explicit_pool_snapshot` mode) in ONE pure checked-integer Rust call.
-pub fn evaluate_reth_dual_deep_2tx(
-    req: RethDualDeep2TxRequest,
-) -> Result<RethDualDeep2TxResponse, RethDualDeep2TxError> {
+struct ComputedDualDeep2Tx {
+    capacity_diagnostics: CapacityDiagnostics,
+    parameters: DualDeep2TxParameters,
+    per_surge_results: Vec<SurgeResult>,
+    summary: DualDeep2TxSummary,
+}
+
+fn compute_reth_dual_deep_2tx(
+    req: &RethDualDeep2TxRequest,
+) -> Result<ComputedDualDeep2Tx, RethDualDeep2TxError> {
     // 1. Fail-closed parameter validation matching Python `analyze_dual_deep_whale_splits`.
     if req.exchange_rate_wad.is_zero() {
         return Err(RethDualDeep2TxError::InvalidInput(String::from(
@@ -2325,13 +3163,13 @@ pub fn evaluate_reth_dual_deep_2tx(
 
     let mut max_burnables: Vec<U256> = Vec::with_capacity(sorted_surges.len());
     for &dep in &sorted_surges {
-        let max_b = mul_div_down(dep, WAD_U256, req.exchange_rate_wad)
+        let max_b = mul_div_down_fast(dep, WAD_U256, req.exchange_rate_wad)
             .ok_or(RethDualDeep2TxError::Overflow("max_burnable_reth_wei"))?;
         if max_b.is_zero() {
             return Err(RethDualDeep2TxError::InvalidInput(format!(
                 "surge deposit {} yields 0 max_burnable_reth_wei at rate {}",
-                dep.to_dec_string(),
-                req.exchange_rate_wad.to_dec_string()
+                u256_to_dec_string_fast(dep),
+                u256_to_dec_string_fast(req.exchange_rate_wad)
             )));
         }
         max_burnables.push(max_b);
@@ -2347,19 +3185,15 @@ pub fn evaluate_reth_dual_deep_2tx(
         .max()
         .ok_or_else(|| RethDualDeep2TxError::InvalidInput(String::from("empty surges")))?;
 
-    // 2. Build memoized oracles reusing `cl_multitick` & `wsteth_two_hop` directly in RAM.
-    let mut ekubo_oracle = EkuboDirectOracle::new(
-        &req.ekubo_direct_pool,
-        &req.ekubo_direct_ticks,
-        req.exchange_rate_wad,
-    );
+    // 2. Pre-parse & pre-segment BOTH venues ONCE into zero-alloc RAM steppers + caches.
+    let mut ekubo_oracle = EkuboDirectOracle::new(&req.ekubo_direct_pool, &req.ekubo_direct_ticks)?;
     let mut wsteth_oracle = WstethTwoHopOracle::new(
-        req.ekubo_eth_wsteth_pool,
-        req.ekubo_eth_wsteth_ticks,
-        req.univ4_wsteth_reth_pools,
-        req.univ4_wsteth_reth_ticks_by_pool,
+        &req.ekubo_eth_wsteth_pool,
+        &req.ekubo_eth_wsteth_ticks,
+        &req.univ4_wsteth_reth_pools,
+        &req.univ4_wsteth_reth_ticks_by_pool,
         req.max_ticks_per_pool,
-    );
+    )?;
 
     let ekubo_max_fillable = ekubo_oracle.max_fillable_up_to(max_global_burnable)?;
     let wsteth_max_fillable = wsteth_oracle.max_fillable_up_to(max_global_burnable)?;
@@ -2368,82 +3202,11 @@ pub fn evaluate_reth_dual_deep_2tx(
         .checked_add(wsteth_max_fillable.to_u512())
         .ok_or(RethDualDeep2TxError::Overflow("combined_max_fillable"))?;
 
-    // 3. Pre-warm Stage-1 grid sizes across ALL surges in full 32-size batches so repeated
-    //    grid calls across surges share minimal pool-parse overhead.
-    let mut prewarm_ek: Vec<U256> =
-        Vec::with_capacity(sorted_surges.len() * (req.split_grid_steps + 2));
-    let mut prewarm_ws: Vec<U256> =
-        Vec::with_capacity(sorted_surges.len() * (req.split_grid_steps + 2));
-    let grid_steps_u64 = u64::try_from(req.split_grid_steps)
-        .map_err(|_| RethDualDeep2TxError::Overflow("grid_steps_u64"))?;
-    for &max_burn in &max_burnables {
-        let cap_e_single = max_burn.min(ekubo_max_fillable);
-        if !cap_e_single.is_zero() {
-            prewarm_ek.extend(build_1d_grid(cap_e_single, req.split_grid_steps)?);
-        }
-        let cap_w_single = max_burn.min(wsteth_max_fillable);
-        if !cap_w_single.is_zero() {
-            prewarm_ws.extend(build_1d_grid(cap_w_single, req.split_grid_steps)?);
-        }
-        if max_burn >= U256::from_u64(2) {
-            let max_m1 = max_burn
-                .checked_sub(U256::ONE)
-                .ok_or(RethDualDeep2TxError::Overflow("prewarm_max_m1"))?;
-            let cap_e_dual = max_m1.min(ekubo_max_fillable);
-            let cap_w_dual = max_m1.min(wsteth_max_fillable);
-            if !cap_e_dual.is_zero() && !cap_w_dual.is_zero() {
-                let step = div_u256_by_u64(max_burn, grid_steps_u64)?.max(U256::ONE);
-                let (q_steps, _) = div_rem_u256(max_burn, step)
-                    .ok_or(RethDualDeep2TxError::Overflow("prewarm_max_k"))?;
-                let max_k: usize = match q_steps.to_u64() {
-                    Some(v) => usize::try_from(v)
-                        .unwrap_or(req.split_grid_steps)
-                        .min(req.split_grid_steps),
-                    None => req.split_grid_steps,
-                };
-                for k in 1..max_k {
-                    let q = mul_u256_by_usize(step, k)?;
-                    if q <= cap_e_dual {
-                        prewarm_ek.push(q);
-                    }
-                    if q <= cap_w_dual {
-                        prewarm_ws.push(q);
-                    }
-                }
-            }
-        }
-    }
-    ekubo_oracle.prefetch_batch(&prewarm_ek)?;
-    wsteth_oracle.prefetch_batch(&prewarm_ws)?;
-
-    // 4. Optimize across all surges in lockstep (base-fee-invariant) & evaluate all base fees.
-    let ek_opts = optimize_ekubo_single_all(
-        &mut ekubo_oracle,
-        &max_burnables,
-        ekubo_max_fillable,
-        req.exchange_rate_wad,
-        req.split_grid_steps,
-    )?;
-    let ws_opts = optimize_wsteth_single_all(
-        &mut wsteth_oracle,
-        &max_burnables,
-        wsteth_max_fillable,
-        req.exchange_rate_wad,
-        req.split_grid_steps,
-    )?;
-    let dual_opts = optimize_dual_disjoint_split_all(
-        &mut ekubo_oracle,
-        &mut wsteth_oracle,
-        &max_burnables,
-        ekubo_max_fillable,
-        wsteth_max_fillable,
-        &ek_opts,
-        &ws_opts,
-        req.exchange_rate_wad,
-        req.split_grid_steps,
-    )?;
-
-    let fee_strings: Vec<String> = sorted_fees.iter().map(|f| f.to_dec_string()).collect();
+    // 3. Optimize every surge directly against the pre-parsed zero-alloc oracles + RAM caches.
+    let fee_strings: Vec<String> = sorted_fees
+        .iter()
+        .map(|&f| u256_to_dec_string_fast(f))
+        .collect();
 
     let mut deployable_counts: BTreeMap<&'static str, usize> = BTreeMap::from([
         (STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX, 0),
@@ -2475,60 +3238,70 @@ pub fn evaluate_reth_dual_deep_2tx(
 
     let mut per_surge_results: Vec<SurgeResult> = Vec::with_capacity(sorted_surges.len());
     for (idx, (&dep_wei, &max_burn)) in sorted_surges.iter().zip(max_burnables.iter()).enumerate() {
-        let dep_str = dep_wei.to_dec_string();
-        let ek_opt = ek_opts
-            .get(idx)
-            .copied()
-            .unwrap_or_else(|| RawAllocation::infeasible("ekubo_direct_unfillable"));
-        let ws_opt = ws_opts
-            .get(idx)
-            .copied()
-            .unwrap_or_else(|| RawAllocation::infeasible("wsteth_two_hop_unfillable"));
-        let dual_opt = dual_opts
-            .get(idx)
-            .copied()
-            .unwrap_or_else(|| RawAllocation::infeasible("dual_split_no_feasible_pair"));
+        let dep_str = u256_to_dec_string_fast(dep_wei);
+        let ek_opt = optimize_ekubo_single(
+            &mut ekubo_oracle,
+            max_burn,
+            ekubo_max_fillable,
+            req.exchange_rate_wad,
+            req.split_grid_steps,
+        )?;
+        let ws_opt = optimize_wsteth_single(
+            &mut wsteth_oracle,
+            max_burn,
+            wsteth_max_fillable,
+            req.exchange_rate_wad,
+            req.split_grid_steps,
+        )?;
+        let dual_opt = optimize_dual_disjoint_split(
+            &mut ekubo_oracle,
+            &mut wsteth_oracle,
+            max_burn,
+            ekubo_max_fillable,
+            wsteth_max_fillable,
+            ek_opt,
+            ws_opt,
+            req.exchange_rate_wad,
+            req.split_grid_steps,
+        )?;
+
+        let tmpl_ek = StrategyBaseTemplate::new(
+            STRATEGY_EKUBO_DIRECT_ONLY,
+            ek_opt,
+            max_burn,
+            req.ekubo_0d_gas,
+            req.min_net_profit_wei,
+        )?;
+        let tmpl_ws = StrategyBaseTemplate::new(
+            STRATEGY_WSTETH_TWO_HOP_ONLY,
+            ws_opt,
+            max_burn,
+            req.wsteth_two_hop_0d_gas,
+            req.min_net_profit_wei,
+        )?;
+        let tmpl_2tx = StrategyBaseTemplate::new(
+            STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
+            dual_opt,
+            max_burn,
+            sequential_2tx_gas,
+            req.min_net_profit_wei,
+        )?;
+        let tmpl_1tx = StrategyBaseTemplate::new(
+            STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL,
+            dual_opt,
+            max_burn,
+            req.atomic_1tx_counterfactual_gas,
+            req.min_net_profit_wei,
+        )?;
 
         let mut regimes: Vec<RegimeResult> = Vec::with_capacity(sorted_fees.len());
         for (&fee, bf_str) in sorted_fees.iter().zip(fee_strings.iter()) {
             total_cells += 1;
 
-            let s_ek = build_strategy_entry(
-                STRATEGY_EKUBO_DIRECT_ONLY,
-                ek_opt,
-                max_burn,
-                req.ekubo_0d_gas,
-                fee,
-                req.bribe_share_bps,
-                req.min_net_profit_wei,
-            )?;
-            let s_ws = build_strategy_entry(
-                STRATEGY_WSTETH_TWO_HOP_ONLY,
-                ws_opt,
-                max_burn,
-                req.wsteth_two_hop_0d_gas,
-                fee,
-                req.bribe_share_bps,
-                req.min_net_profit_wei,
-            )?;
-            let s_2tx = build_strategy_entry(
-                STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
-                dual_opt,
-                max_burn,
-                sequential_2tx_gas,
-                fee,
-                req.bribe_share_bps,
-                req.min_net_profit_wei,
-            )?;
-            let s_1tx = build_strategy_entry(
-                STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL,
-                dual_opt,
-                max_burn,
-                req.atomic_1tx_counterfactual_gas,
-                fee,
-                req.bribe_share_bps,
-                req.min_net_profit_wei,
-            )?;
+            let s_ek = tmpl_ek.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?;
+            let s_ws = tmpl_ws.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?;
+            let s_2tx = tmpl_2tx.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?;
+            let s_1tx = tmpl_1tx.instantiate(fee, req.bribe_share_bps, req.min_net_profit_wei)?;
 
             let (best_single_venue, best_single_net, _) = select_winner(&[&s_ek, &s_ws]);
             let (w_dep, w_dep_net, w_dep_bribe) = select_winner(&[&s_ek, &s_ws, &s_2tx]);
@@ -2627,7 +3400,7 @@ pub fn evaluate_reth_dual_deep_2tx(
         }
 
         per_surge_results.push(SurgeResult {
-            max_burnable_reth_wei: max_burn.to_dec_string(),
+            max_burnable_reth_wei: u256_to_dec_string_fast(max_burn),
             regimes,
             surge_deposit_eth_wei: dep_str,
             surge_id: format!("surge_{:02}", idx + 1),
@@ -2667,24 +3440,27 @@ pub fn evaluate_reth_dual_deep_2tx(
         base_fees_wei: fee_strings,
         bribe_share_bps: req.bribe_share_bps,
         ekubo_0d_gas: req.ekubo_0d_gas,
-        exchange_rate_wad: req.exchange_rate_wad.to_dec_string(),
+        exchange_rate_wad: u256_to_dec_string_fast(req.exchange_rate_wad),
         max_ticks_per_pool: req.max_ticks_per_pool,
-        min_net_profit_wei: req.min_net_profit_wei.to_dec_string(),
-        recommend_1tx_savings_threshold_wei: req
-            .recommend_1tx_savings_threshold_wei
-            .to_dec_string(),
+        min_net_profit_wei: u256_to_dec_string_fast(req.min_net_profit_wei),
+        recommend_1tx_savings_threshold_wei: u256_to_dec_string_fast(
+            req.recommend_1tx_savings_threshold_wei,
+        ),
         sequential_2tx_gas,
         split_grid_steps: req.split_grid_steps,
-        surge_deposits_eth_wei: sorted_surges.iter().map(|s| s.to_dec_string()).collect(),
+        surge_deposits_eth_wei: sorted_surges
+            .iter()
+            .map(|&s| u256_to_dec_string_fast(s))
+            .collect(),
         wsteth_two_hop_0d_gas: req.wsteth_two_hop_0d_gas,
     };
 
     let capacity_diagnostics = CapacityDiagnostics {
         combined_disjoint_max_fillable_reth_wei: u512_to_dec_string(combined_max_fillable),
-        ekubo_direct_max_fillable_reth_wei: ekubo_max_fillable.to_dec_string(),
-        max_surge_burnable_reth_wei: max_global_burnable.to_dec_string(),
-        max_surge_deposit_eth_wei: max_surge_deposit.to_dec_string(),
-        wsteth_two_hop_max_fillable_reth_wei: wsteth_max_fillable.to_dec_string(),
+        ekubo_direct_max_fillable_reth_wei: u256_to_dec_string_fast(ekubo_max_fillable),
+        max_surge_burnable_reth_wei: u256_to_dec_string_fast(max_global_burnable),
+        max_surge_deposit_eth_wei: u256_to_dec_string_fast(max_surge_deposit),
+        wsteth_two_hop_max_fillable_reth_wei: u256_to_dec_string_fast(wsteth_max_fillable),
     };
 
     let summary = DualDeep2TxSummary {
@@ -2702,9 +3478,9 @@ pub fn evaluate_reth_dual_deep_2tx(
         max_dual_2tx_gain_vs_single_wei: signed_u512_to_dec_string(max_dual_2tx_gain),
         max_feasible_1tx_gas_savings_wei: signed_u512_to_dec_string(max_feasible_1tx_savings),
         promotion_evaluated: false,
-        recommend_1tx_savings_threshold_wei: req
-            .recommend_1tx_savings_threshold_wei
-            .to_dec_string(),
+        recommend_1tx_savings_threshold_wei: u256_to_dec_string_fast(
+            req.recommend_1tx_savings_threshold_wei,
+        ),
         recommend_new_1tx_contract_entrypoint: recommend_1tx,
         recommendation_rationale: rationale,
         release_permitted: false,
@@ -2716,54 +3492,98 @@ pub fn evaluate_reth_dual_deep_2tx(
         wsteth_curve_source: CURVE_SOURCE_EXPLICIT_POOL_SNAPSHOT,
     };
 
-    let canonical_body = RethDualDeep2TxCanonicalBody {
-        capacity_diagnostics: &capacity_diagnostics,
-        counts_toward_direct_5bps_gate: false,
-        execution_eligible: false,
-        parameters: &parameters,
-        per_surge_results: &per_surge_results,
-        promotion_evaluated: false,
-        release_permitted: false,
-        schema: RETH_DUAL_DEEP_2TX_SCHEMA,
-        shadow_only: true,
-        summary: &summary,
-    };
-    let canonical_json = serde_json::to_string(&canonical_body)
-        .map_err(|e| RethDualDeep2TxError::Serialization(e.to_string()))?;
-    let result_sha256 = hex::encode(Sha256::digest(canonical_json.as_bytes()));
-
-    Ok(RethDualDeep2TxResponse {
+    Ok(ComputedDualDeep2Tx {
         capacity_diagnostics,
-        counts_toward_direct_5bps_gate: false,
-        execution_eligible: false,
         parameters,
         per_surge_results,
+        summary,
+    })
+}
+
+fn serialize_and_seal_canonical(
+    computed: &ComputedDualDeep2Tx,
+) -> Result<(String, String, String), RethDualDeep2TxError> {
+    let prefix = RethDualDeep2TxCanonicalPrefix {
+        capacity_diagnostics: &computed.capacity_diagnostics,
+        counts_toward_direct_5bps_gate: false,
+        execution_eligible: false,
+        parameters: &computed.parameters,
+        per_surge_results: &computed.per_surge_results,
+        promotion_evaluated: false,
+        release_permitted: false,
+    };
+    let suffix = RethDualDeep2TxCanonicalSuffix {
+        schema: RETH_DUAL_DEEP_2TX_SCHEMA,
+        shadow_only: true,
+        summary: &computed.summary,
+    };
+    let prefix_json = serde_json::to_string(&prefix)
+        .map_err(|e| RethDualDeep2TxError::Serialization(e.to_string()))?;
+    let suffix_json = serde_json::to_string(&suffix)
+        .map_err(|e| RethDualDeep2TxError::Serialization(e.to_string()))?;
+    let prefix_open = prefix_json.strip_suffix('}').ok_or_else(|| {
+        RethDualDeep2TxError::Serialization(String::from("canonical prefix missing closing brace"))
+    })?;
+    let suffix_tail = suffix_json.strip_prefix('{').ok_or_else(|| {
+        RethDualDeep2TxError::Serialization(String::from("canonical suffix missing opening brace"))
+    })?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(prefix_open.as_bytes());
+    hasher.update(b",");
+    hasher.update(suffix_tail.as_bytes());
+    let result_sha256 = hex::encode(hasher.finalize());
+    Ok((prefix_json, suffix_json, result_sha256))
+}
+
+/// Evaluate all `(surge × base_fee)` cells for disjoint dual-deep whale splits
+/// (`explicit_pool_snapshot` mode) in ONE pure checked-integer Rust call.
+pub fn evaluate_reth_dual_deep_2tx(
+    req: RethDualDeep2TxRequest,
+) -> Result<RethDualDeep2TxResponse, RethDualDeep2TxError> {
+    let computed = compute_reth_dual_deep_2tx(&req)?;
+    let (_, _, result_sha256) = serialize_and_seal_canonical(&computed)?;
+
+    Ok(RethDualDeep2TxResponse {
+        capacity_diagnostics: computed.capacity_diagnostics,
+        counts_toward_direct_5bps_gate: false,
+        execution_eligible: false,
+        parameters: computed.parameters,
+        per_surge_results: computed.per_surge_results,
         promotion_evaluated: false,
         release_permitted: false,
         result_sha256,
         schema: RETH_DUAL_DEEP_2TX_SCHEMA,
         shadow_only: true,
-        summary,
+        summary: computed.summary,
     })
 }
 
 /// Wire JSON entrypoint invoked by `oasis_evaluate_reth_dual_deep_2tx_json`.
+///
+/// Uses single-pass canonical JSON assembly so the response payload is serialized ONCE for both
+/// SHA-256 sealing and FFI output (byte-for-byte identical to serializing `RethDualDeep2TxResponse`).
 pub fn evaluate_reth_dual_deep_2tx_wire_json(raw: &str) -> Result<String, RethDualDeep2TxError> {
     let req: RethDualDeep2TxRequest =
         serde_json::from_str(raw).map_err(|e| RethDualDeep2TxError::InvalidInput(e.to_string()))?;
-    let resp = evaluate_reth_dual_deep_2tx(req)?;
+    let computed = compute_reth_dual_deep_2tx(&req)?;
+    let (prefix_json, suffix_json, result_sha256) = serialize_and_seal_canonical(&computed)?;
+    let prefix_open = prefix_json.strip_suffix('}').ok_or_else(|| {
+        RethDualDeep2TxError::Serialization(String::from("canonical prefix missing closing brace"))
+    })?;
+    let suffix_tail = suffix_json.strip_prefix('{').ok_or_else(|| {
+        RethDualDeep2TxError::Serialization(String::from("canonical suffix missing opening brace"))
+    })?;
 
-    #[derive(Serialize)]
-    struct WireOk<'a> {
-        ok: bool,
-        result: &'a RethDualDeep2TxResponse,
-    }
-
-    serde_json::to_string(&WireOk {
-        ok: true,
-        result: &resp,
-    })
-    .map_err(|e| RethDualDeep2TxError::Serialization(e.to_string()))
+    let mut out = String::with_capacity(prefix_open.len() + suffix_tail.len() + 128);
+    out.push_str(r#"{"ok":true,"result":"#);
+    out.push_str(prefix_open);
+    out.push_str(r#","result_sha256":""#);
+    out.push_str(&result_sha256);
+    out.push_str(r#"","#);
+    out.push_str(suffix_tail);
+    out.push('}');
+    Ok(out)
 }
 
 // --------------------------------------------------------------------------- unit tests
@@ -2773,6 +3593,10 @@ mod tests {
     use super::*;
     use crate::cl_depth::{
         EKUBO_ETH_RETH_FEE_U64, ekubo_tick_to_fixed_sqrt_ratio_x128, ekubo_to_fixed_x128,
+        encode_ekubo_pool_state_word,
+    };
+    use crate::cl_multitick::{
+        ClSplitLadderRequest, optimize_cl_split_ladder, quote_pool_multitick_exact_out,
     };
     use crate::wsteth_two_hop::{
         EKUBO_CORE, EKUBO_ETH_WSTETH_FEE_U64, EKUBO_ETH_WSTETH_POOL_CONFIG,
@@ -3036,7 +3860,8 @@ mod tests {
 
     #[test]
     fn canonical_sha256_and_authority_locks_verified() {
-        let resp = evaluate_reth_dual_deep_2tx(sample_request(true)).unwrap();
+        let req = sample_request(true);
+        let resp = evaluate_reth_dual_deep_2tx(req.clone()).unwrap();
         assert_eq!(resp.schema, RETH_DUAL_DEEP_2TX_SCHEMA);
         assert!(resp.shadow_only);
         assert!(!resp.execution_eligible);
@@ -3054,6 +3879,29 @@ mod tests {
         let expected_sha = hex::encode(Sha256::digest(canonical_str.as_bytes()));
         assert_eq!(reported_sha, json!(expected_sha));
 
+        // Verify single-pass wire JSON assembly is byte-for-byte identical to standard serialization.
+        #[derive(Serialize)]
+        struct WireOkRef<'a> {
+            ok: bool,
+            result: &'a RethDualDeep2TxResponse,
+        }
+        let expected_wire = serde_json::to_string(&WireOkRef {
+            ok: true,
+            result: &resp,
+        })
+        .unwrap();
+        let computed = compute_reth_dual_deep_2tx(&req).unwrap();
+        let (prefix_json, suffix_json, sha) = serialize_and_seal_canonical(&computed).unwrap();
+        let mut single_pass_wire = String::new();
+        single_pass_wire.push_str(r#"{"ok":true,"result":"#);
+        single_pass_wire.push_str(prefix_json.strip_suffix('}').unwrap());
+        single_pass_wire.push_str(r#","result_sha256":""#);
+        single_pass_wire.push_str(&sha);
+        single_pass_wire.push_str(r#"","#);
+        single_pass_wire.push_str(suffix_json.strip_prefix('{').unwrap());
+        single_pass_wire.push('}');
+        assert_eq!(single_pass_wire, expected_wire);
+
         // Verify deterministic repeatability & surge/base_fee sorting invariance.
         let mut req_unsorted = sample_request(true);
         req_unsorted.surge_deposits_eth_wei.reverse();
@@ -3061,6 +3909,144 @@ mod tests {
         let resp2 = evaluate_reth_dual_deep_2tx(req_unsorted).unwrap();
         assert_eq!(resp.result_sha256, resp2.result_sha256);
         assert_eq!(resp, resp2);
+    }
+
+    #[test]
+    fn prepared_ekubo_direct_multitick_matches_cl_multitick_zero_wei() {
+        // 32 Ekubo Direct ticks including a zero-liquidity gap and exact boundary probes.
+        let ek_tick = -145_500;
+        let ek_raw = encode_ekubo_raw_mid(ek_tick);
+        let ek_fixed = ekubo_to_fixed_x128(ek_raw).unwrap();
+        let ek_lower = ek_tick.div_euclid(1_000) * 1_000;
+        let mut liqs: Vec<u128> = (0..32)
+            .map(|i| {
+                if i == 5 {
+                    0 // deliberate zero-liquidity gap
+                } else {
+                    (24_000u128.saturating_sub((i as u128) * 650)).max(2_000) * WAD
+                }
+            })
+            .collect();
+        liqs[0] = 24_000 * WAD;
+        let mut deltas: Vec<TickLiquidityDelta> = Vec::with_capacity(32);
+        for i in (0..32).rev() {
+            let t = ek_lower - (i as i32) * 1_000;
+            let l_above = liqs[i];
+            let l_below = if i + 1 < 32 { liqs[i + 1] } else { 0 };
+            deltas.push(TickLiquidityDelta::new(
+                t,
+                (l_above as i128) - (l_below as i128),
+            ));
+        }
+        let state_word = encode_ekubo_pool_state_word(ek_raw, ek_tick, liqs[0]).unwrap();
+        let pool = ClDepthPoolInput {
+            venue: String::from(EKUBO_ETH_RETH_VENUE),
+            usable: true,
+            orientation: Some(String::from("eth_reth")),
+            protocol: Some(String::from("ekubo")),
+            tick: Some(ek_tick),
+            tick_spacing: Some(1_000),
+            liquidity: Some(liqs[0]),
+            sqrt_price_x96: None,
+            fee_pips: None,
+            protocol_fee: None,
+            fixed_sqrt_ratio_x128: Some(ek_fixed),
+            sqrt_ratio_raw: Some(ek_raw),
+            fee_u64: Some(EKUBO_ETH_RETH_FEE_U64),
+            ekubo_state_word_hex: Some(format!("0x{}", hex::encode(state_word))),
+            pool_id: Some(String::from(EKUBO_DIRECT_POOL_ID)),
+        };
+
+        let max_steps = DEFAULT_MAX_TICK_STEPS.max(deltas.len() + 1);
+        let prepared = PreparedEkuboDirectMultiTick::new(&pool, &deltas, max_steps)
+            .unwrap()
+            .unwrap();
+        let mut oracle = EkuboDirectOracle::new(&pool, &deltas).unwrap();
+
+        // Collect boundary probes: exact segment boundaries +/- 1 wei, small, mid, large, overflow.
+        let mut probes: Vec<U256> =
+            vec![U256::ONE, U256::from_u128(WAD), U256::from_u128(50 * WAD)];
+        for seg in &prepared.segments {
+            if seg.cum_reth_after > U256::ONE {
+                probes.push(seg.cum_reth_after.checked_sub(U256::ONE).unwrap());
+            }
+            probes.push(seg.cum_reth_after);
+            probes.push(seg.cum_reth_after.checked_add(U256::ONE).unwrap());
+        }
+        probes.push(
+            prepared
+                .total_max_reth_out
+                .checked_add(U256::from_u128(WAD))
+                .unwrap(),
+        );
+
+        for &sz in &probes {
+            let ref_q = quote_pool_multitick_exact_out(
+                &pool,
+                sz,
+                &deltas,
+                max_steps,
+                Some(U256::from_u128(WAVE49_EXCHANGE_RATE_WAD)),
+            )
+            .unwrap()
+            .unwrap();
+            let fast_q = prepared.quote_cost_and_ticks(sz).unwrap();
+            if ref_q.fully_filled {
+                let fq = fast_q.expect("prepared must fill when reference fills");
+                assert_eq!(fq.eth_in_wei, ref_q.eth_in_wei, "size={sz}");
+                assert_eq!(fq.ticks_crossed, ref_q.ticks_crossed, "size={sz}");
+            } else {
+                assert_eq!(fast_q, None, "size={sz}");
+            }
+        }
+
+        // Cross-check batch against `optimize_cl_split_ladder`.
+        let mut tick_map = BTreeMap::new();
+        tick_map.insert(pool.venue.clone(), deltas.clone());
+        let ladder_sizes: Vec<U256> = probes.iter().copied().take(32).collect();
+        let ladder_req = ClSplitLadderRequest {
+            exchange_rate_wad: U256::from_u128(WAVE49_EXCHANGE_RATE_WAD),
+            base_fee_wei: U256::ZERO,
+            pools: vec![pool.clone()],
+            probe_sizes_reth_wei: ladder_sizes.clone(),
+            incremental_leg_gas: U256::ZERO,
+            route_gas: None,
+            max_legs: 1,
+            grid_chunks: 2,
+            max_tick_steps: max_steps,
+            tick_deltas_by_venue: Some(tick_map),
+        };
+        let ladder_resp = optimize_cl_split_ladder(&ladder_req).unwrap();
+        for (&sz, plan) in ladder_sizes.iter().zip(ladder_resp.ladder.iter()) {
+            let got = oracle.quote_filled(sz).unwrap();
+            if plan.feasible {
+                let leg = plan.legs.first().unwrap();
+                let fq = got.unwrap();
+                assert_eq!(fq.eth_in_wei, leg.eth_in_wei);
+                assert_eq!(fq.ticks_crossed, leg.ticks_crossed);
+            } else {
+                assert_eq!(got, None);
+            }
+        }
+
+        // Check max_fillable_up_to exactness below and above total depth.
+        assert_eq!(
+            oracle
+                .max_fillable_up_to(
+                    prepared
+                        .total_max_reth_out
+                        .checked_add(U256::from_u128(10 * WAD))
+                        .unwrap()
+                )
+                .unwrap(),
+            prepared.total_max_reth_out
+        );
+        assert_eq!(
+            oracle
+                .max_fillable_up_to(U256::from_u128(25 * WAD))
+                .unwrap(),
+            U256::from_u128(25 * WAD)
+        );
     }
 
     #[test]
