@@ -1478,6 +1478,8 @@ def test_cli_offline_composition_and_exclusive_output_protection(
     assert stdout_doc["sample_count"] == 2
     assert stdout_doc["total_capture_requests_used"] == 0
     assert stdout_doc["osaka_parity_status"] == PARITY_STATUS_VERIFIED
+    assert stdout_doc["live_osaka_verified_block"] is None
+    assert stdout_doc["live_osaka_drill_json"] is None
     _assert_locked_flags(stdout_doc)
 
     disk_report = strict_json_loads(out_json.read_bytes())
@@ -2066,3 +2068,764 @@ def test_seal_rejects_floats_existing_sha_and_unlocked_authority() -> None:
         seal_dual_deep_2tx_shadow_monitor_report({"report_sha256": "0" * 64})
     with pytest.raises(ValueError, match="unlocked authority"):
         seal_dual_deep_2tx_shadow_monitor_report({"nested": {"execution_eligible": True}})
+
+
+# ---------------------------------------------------------------------------
+# 6. Automated live head-block Osaka Anvil parity verification (--live-osaka-verify-latest)
+# ---------------------------------------------------------------------------
+
+
+def _build_matching_live_drill_for_block(
+    *,
+    evidence_dir: Path,
+    fork_block_number: int,
+    surges_eth_wei: Sequence[int],
+    extra_gross_delta_wei: int = 0,
+    override_block_hash: str | None = None,
+    override_fork_block_number: int | None = None,
+    override_surges_wei: Sequence[int] | None = None,
+) -> dict[str, Any]:
+    """Build a verified Osaka 2-tx drill calibrated against the captured live shadow bundle."""
+    bundle_path = evidence_dir / f"shadow_bundle_block_{fork_block_number}.json"
+    bundle = strict_json_loads(bundle_path.read_bytes())
+    assert isinstance(bundle, Mapping)
+    effective_bf = int(bundle["block_binding"]["effective_base_fee_wei"])
+    offline_net = int(bundle["plan"]["dual_2tx_net_profit_wei"])
+    tx1_gas = 210_328
+    tx2_gas = 331_800
+    exact_gross = offline_net + (tx1_gas + tx2_gas) * effective_bf + extra_gross_delta_wei
+    surges_to_build = list(surges_eth_wei if override_surges_wei is None else override_surges_wei)
+    return _make_osaka_2tx_drill(
+        fork_block_number=(
+            fork_block_number if override_fork_block_number is None else override_fork_block_number
+        ),
+        fork_block_hash=(
+            str(bundle["block_binding"]["block_hash"])
+            if override_block_hash is None
+            else override_block_hash
+        ),
+        exchange_rate_wad=int(bundle["block_binding"]["exchange_rate_wad"]),
+        surges_wei=surges_to_build,
+        dual_gross_by_surge=[exact_gross for _ in surges_to_build],
+        tx1_gas=tx1_gas,
+        tx2_gas=tx2_gas,
+    )
+
+
+def test_live_osaka_verify_latest_cli_validation_and_backend_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject --live-osaka-verify-latest without live mode; verify backend & runner wiring."""
+    existing_b = _make_shadow_bundle(block_number=BASE_BLOCK + 5)
+    existing_path = tmp_path / "existing_b.json"
+    existing_path.write_bytes(canonical_json(existing_b))
+    whale_drill_path = tmp_path / "whale_drill.json"
+    whale_drill_path.write_bytes(canonical_json(_make_osaka_whale_drill()))
+
+    runner_calls: list[dict[str, Any]] = []
+
+    def _forbid_runner(**kwargs: Any) -> Mapping[str, Any]:
+        runner_calls.append(kwargs)
+        raise AssertionError("Osaka drill runner must not be invoked when preflight fails")
+
+    # 1. Reject --live-osaka-verify-latest with offline-only bundle input (no live capture mode).
+    rc_offline = monitor_cli.main(
+        [
+            "--existing-shadow-bundle-json",
+            str(existing_path),
+            "--live-osaka-verify-latest",
+            "--output-json",
+            str(tmp_path / "out_offline.json"),
+        ],
+        osaka_drill_runner=_forbid_runner,
+    )
+    assert rc_offline == 2
+    assert len(runner_calls) == 0
+    assert not (tmp_path / "out_offline.json").exists()
+
+    # 2. Reject invalid --live-osaka-timeout-s (> 600), bad base fees, bad docker image, huge surge.
+    rpc = _MultiBlockMainnetRpc(head_sequence=[BASE_BLOCK + 50])
+    for extra_flags in (
+        ["--live-osaka-timeout-s", "601"],
+        ["--live-osaka-base-fees-gwei", "0,0.2"],
+        ["--live-osaka-docker-image", "bad image ref"],
+        ["--surge-eth", "10001"],
+    ):
+        rc_bad = monitor_cli.main(
+            [
+                "--live-sample-offsets",
+                "0",
+                "--live-osaka-verify-latest",
+                "--osaka-whale-drill-json",
+                str(whale_drill_path),
+                "--ledger-path",
+                str(tmp_path / "bad_ledger.sqlite3"),
+                "--evidence-dir",
+                str(tmp_path / "bad_ev"),
+                "--output-json",
+                str(tmp_path / "bad_out.json"),
+                *extra_flags,
+            ],
+            http_post=rpc.http_post,
+            osaka_drill_runner=_forbid_runner,
+        )
+        assert rc_bad == 2
+    assert len(rpc.rpc_calls) == 0
+    assert len(runner_calls) == 0
+
+    # 3. Backend resolution across host, docker, auto, and missing binaries.
+    assert (
+        monitor_cli.resolve_live_osaka_anvil_backend("host", which_fn=lambda name: f"/bin/{name}")
+        == "local"
+    )
+    assert (
+        monitor_cli.resolve_live_osaka_anvil_backend("docker", which_fn=lambda name: f"/bin/{name}")
+        == "docker"
+    )
+    assert (
+        monitor_cli.resolve_live_osaka_anvil_backend("auto", which_fn=lambda name: f"/bin/{name}")
+        == "local"
+    )
+    assert (
+        monitor_cli.resolve_live_osaka_anvil_backend(
+            "auto",
+            which_fn=lambda name: "/usr/bin/docker" if name == "docker" else None,
+        )
+        == "docker"
+    )
+    with pytest.raises(RuntimeError, match="anvil"):
+        monitor_cli.resolve_live_osaka_anvil_backend("host", which_fn=lambda _: None)
+    with pytest.raises(RuntimeError, match="docker"):
+        monitor_cli.resolve_live_osaka_anvil_backend("docker", which_fn=lambda _: None)
+    with pytest.raises(RuntimeError, match="neither"):
+        monitor_cli.resolve_live_osaka_anvil_backend("auto", which_fn=lambda _: None)
+    with pytest.raises(ValueError, match="--live-osaka-anvil-mode"):
+        monitor_cli.resolve_live_osaka_anvil_backend("bogus", which_fn=lambda _: "/bin/x")
+
+    # 4. Pure-integer wei->decimal ETH formatter round-trip.
+    assert monitor_cli._format_wei_as_decimal_eth(72 * WAD) == "72"
+    assert monitor_cli._format_wei_as_decimal_eth(24_004_459_450_665_000_000) == "24.004459450665"
+    assert monitor_cli._format_wei_as_decimal_eth(1) == "0.000000000000000001"
+    with pytest.raises(ValueError, match="positive"):
+        monitor_cli._format_wei_as_decimal_eth(0)
+
+    # 5. Default runner wires exact arguments through to run_dual_deep_2tx_osaka_drill.
+    captured_drill_kwargs: list[dict[str, Any]] = []
+
+    def _fake_run_drill(**kwargs: Any) -> dict[str, Any]:
+        captured_drill_kwargs.append(kwargs)
+        return {"stub": True}
+
+    monkeypatch.setattr(monitor_cli, "run_dual_deep_2tx_osaka_drill", _fake_run_drill)
+    monkeypatch.setattr(
+        monitor_cli.shutil,
+        "which",
+        lambda name: "/usr/bin/docker" if name == "docker" else None,
+    )
+    out_j = tmp_path / "live_osaka_drill_blk99.json"
+    out_m = tmp_path / "live_osaka_drill_blk99.md"
+    res = monitor_cli._default_live_osaka_drill_runner(
+        fork_block_number=BASE_BLOCK + 99,
+        rpc_url="https://ethereum-rpc.publicnode.com",
+        surges_eth_wei=(SURGE_72_WEI,),
+        anvil_mode="auto",
+        docker_image="ghcr.io/foundry-rs/foundry:latest",
+        base_fees_gwei="0.05,0.1,0.3,0.6,2.0",
+        timeout_s=240,
+        output_json=out_j,
+        output_md=out_m,
+    )
+    assert res == {"stub": True}
+    assert len(captured_drill_kwargs) == 1
+    assert captured_drill_kwargs[0] == {
+        "out_path": out_j,
+        "markdown_out_path": out_m,
+        "anvil_backend": "docker",
+        "hardfork": "osaka",
+        "docker_image": "ghcr.io/foundry-rs/foundry:latest",
+        "fork_url": "https://ethereum-rpc.publicnode.com",
+        "fork_block": BASE_BLOCK + 99,
+        "surge_deposits_eth": "72",
+        "base_fees_gwei": "0.05,0.1,0.3,0.6,2.0",
+        "startup_timeout_s": 240,
+    }
+
+
+def test_cli_live_osaka_verify_latest_offsets_composition_and_two_block_parity(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Mocked live Osaka drill on highest live block composes with existing drill -> 2 matched."""
+    earlier_blk = BASE_BLOCK + 5
+    head = BASE_BLOCK + 50
+    whale_drill_path = tmp_path / "whale_drill.json"
+    whale_drill_path.write_bytes(canonical_json(_make_osaka_whale_drill()))
+
+    existing_b = _make_shadow_bundle(
+        block_number=earlier_blk,
+        base_fee_wei=100_000_000,
+        exchange_rate_wad=RATE_REGIME_1,
+    )
+    existing_offline_net = int(existing_b["plan"]["dual_2tx_net_profit_wei"])
+    existing_comb_gas = 210_328 + 331_800
+    existing_exact_gross = existing_offline_net + existing_comb_gas * 100_000_000
+    existing_drill = _make_osaka_2tx_drill(
+        fork_block_number=earlier_blk,
+        fork_block_hash=existing_b["block_binding"]["block_hash"],
+        exchange_rate_wad=RATE_REGIME_1,
+        surges_wei=(SURGE_72_WEI,),
+        dual_gross_by_surge=[existing_exact_gross],
+    )
+
+    existing_b_path = tmp_path / "existing_b.json"
+    existing_drill_path = tmp_path / "existing_drill.json"
+    existing_b_path.write_bytes(canonical_json(existing_b))
+    existing_drill_path.write_bytes(canonical_json(existing_drill))
+
+    rpc = _MultiBlockMainnetRpc(
+        head_sequence=[head],
+        rate_by_block={head - 20: RATE_REGIME_1, head: RATE_REGIME_2},
+        base_fee_by_block={head - 20: 90_000_000, head: 140_000_000},
+    )
+    ledger_path = tmp_path / "monitor_ledger.sqlite3"
+    evidence_dir = tmp_path / "live_evidence"
+    out_json = tmp_path / "live_monitor_osaka.json"
+    out_md = tmp_path / "live_monitor_osaka.md"
+
+    runner_calls: list[dict[str, Any]] = []
+
+    def _mock_osaka_runner(
+        *,
+        fork_block_number: int,
+        rpc_url: str,
+        surges_eth_wei: tuple[int, ...],
+        anvil_mode: str,
+        docker_image: str,
+        base_fees_gwei: str,
+        timeout_s: int,
+        output_json: Path,
+        output_md: Path,
+    ) -> Mapping[str, Any]:
+        runner_calls.append(
+            {
+                "fork_block_number": fork_block_number,
+                "rpc_url": rpc_url,
+                "surges_eth_wei": surges_eth_wei,
+                "anvil_mode": anvil_mode,
+                "docker_image": docker_image,
+                "base_fees_gwei": base_fees_gwei,
+                "timeout_s": timeout_s,
+                "output_json": output_json,
+                "output_md": output_md,
+            }
+        )
+        drill = _build_matching_live_drill_for_block(
+            evidence_dir=evidence_dir,
+            fork_block_number=fork_block_number,
+            surges_eth_wei=surges_eth_wei,
+        )
+        output_json.write_bytes(canonical_json(drill) + b"\n")
+        output_md.write_text("# Live Osaka Drill\n", encoding="utf-8")
+        return drill
+
+    rc = monitor_cli.main(
+        [
+            "--existing-shadow-bundle-json",
+            str(existing_b_path),
+            "--existing-osaka-drill-json",
+            str(existing_drill_path),
+            "--live-sample-offsets",
+            "20,0",
+            "--live-osaka-verify-latest",
+            "--live-osaka-anvil-mode",
+            "docker",
+            "--live-osaka-docker-image",
+            "ghcr.io/foundry-rs/foundry:stable",
+            "--live-osaka-base-fees-gwei",
+            "0.05,0.1,0.3,0.6,2.0",
+            "--live-osaka-timeout-s",
+            "180",
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(ledger_path),
+            "--evidence-dir",
+            str(evidence_dir),
+            "--max-requests",
+            "20",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(out_json),
+            "--output-md",
+            str(out_md),
+        ],
+        http_post=rpc.http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        perf_counter_ns=_make_perf_clock(step_ns=300_000),
+        osaka_drill_runner=_mock_osaka_runner,
+    )
+    assert rc == 0
+    assert len(runner_calls) == 1
+    expected_drill_json = evidence_dir / f"live_osaka_drill_blk{head}.json"
+    expected_drill_md = evidence_dir / f"live_osaka_drill_blk{head}.md"
+    assert runner_calls[0] == {
+        "fork_block_number": head,
+        "rpc_url": monitor_cli.DEFAULT_RPC_URL,
+        "surges_eth_wei": (SURGE_72_WEI,),
+        "anvil_mode": "docker",
+        "docker_image": "ghcr.io/foundry-rs/foundry:stable",
+        "base_fees_gwei": "0.05,0.1,0.3,0.6,2.0",
+        "timeout_s": 180,
+        "output_json": expected_drill_json,
+        "output_md": expected_drill_md,
+    }
+    assert expected_drill_json.is_file()
+    assert expected_drill_md.is_file()
+
+    stdout_doc = strict_json_loads(capsys.readouterr().out)
+    assert isinstance(stdout_doc, Mapping)
+    assert stdout_doc["schema"] == SHADOW_MONITOR_SCHEMA
+    assert stdout_doc["osaka_matched_blocks"] == 2
+    assert stdout_doc["osaka_parity_status"] == PARITY_STATUS_VERIFIED
+    assert stdout_doc["live_osaka_verified_block"] == head
+    assert stdout_doc["live_osaka_drill_json"] == str(expected_drill_json)
+    _assert_locked_flags(stdout_doc)
+
+    disk_report = strict_json_loads(out_json.read_bytes())
+    assert isinstance(disk_report, Mapping)
+    assert verify_dual_deep_2tx_shadow_monitor_report(disk_report) is True
+    _assert_no_floats(disk_report)
+    _assert_locked_flags(disk_report)
+    parity = disk_report["osaka_anvil_parity"]
+    assert parity["supplied_drill_count"] == 2
+    assert parity["matched_block_count"] == 2
+    assert parity["unmatched_drill_count"] == 0
+    assert parity["all_matched_within_drift_threshold"] is True
+    assert parity["parity_status"] == PARITY_STATUS_VERIFIED
+    assert [c["block_number"] for c in parity["matched_checks"]] == [earlier_blk, head]
+    assert disk_report["provenance"]["source_osaka_drill_count"] == 2
+    assert disk_report["provenance"]["source_osaka_drill_file_sha256s"] == [
+        sha256_hex(existing_drill_path.read_bytes()),
+        sha256_hex(expected_drill_json.read_bytes()),
+    ]
+    assert out_md.is_file()
+
+    # Also verify --live-poll-blocks selects the highest polled block and persists JSON+MD even
+    # when the injectable runner returns the verified dict without writing files itself.
+    poll_ev = tmp_path / "poll_ev"
+    poll_out = tmp_path / "poll_out.json"
+    poll_rpc = _MultiBlockMainnetRpc(head_sequence=[BASE_BLOCK + 100, BASE_BLOCK + 101])
+    poll_calls: list[int] = []
+
+    def _poll_runner(**kwargs: Any) -> Mapping[str, Any]:
+        poll_calls.append(int(kwargs["fork_block_number"]))
+        return _build_matching_live_drill_for_block(
+            evidence_dir=poll_ev,
+            fork_block_number=int(kwargs["fork_block_number"]),
+            surges_eth_wei=kwargs["surges_eth_wei"],
+        )
+
+    rc_poll = monitor_cli.main(
+        [
+            "--live-poll-blocks",
+            "2",
+            "--poll-interval-s",
+            "0",
+            "--max-polls",
+            "4",
+            "--live-osaka-verify-latest",
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "poll_ledger.sqlite3"),
+            "--evidence-dir",
+            str(poll_ev),
+            "--max-requests",
+            "30",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(poll_out),
+        ],
+        http_post=poll_rpc.http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        sleep_s=lambda _: None,
+        osaka_drill_runner=_poll_runner,
+    )
+    assert rc_poll == 0
+    assert poll_calls == [BASE_BLOCK + 101]
+    assert (poll_ev / f"live_osaka_drill_blk{BASE_BLOCK + 101}.json").is_file()
+    assert (poll_ev / f"live_osaka_drill_blk{BASE_BLOCK + 101}.md").is_file()
+    poll_stdout = strict_json_loads(capsys.readouterr().out)
+    assert isinstance(poll_stdout, Mapping)
+    assert poll_stdout["live_osaka_verified_block"] == BASE_BLOCK + 101
+    assert poll_stdout["osaka_matched_blocks"] == 1
+    assert poll_stdout["osaka_parity_status"] == PARITY_STATUS_VERIFIED
+
+
+def test_cli_live_osaka_verify_latest_preflight_duplicate_block_and_existing_output_refusal(
+    tmp_path: Path,
+) -> None:
+    """Refuse duplicate fork_block_number and pre-existing/symlink live drill files pre-Anvil."""
+    head = BASE_BLOCK + 60
+    whale_drill_path = tmp_path / "whale_drill.json"
+    whale_drill_path.write_bytes(canonical_json(_make_osaka_whale_drill()))
+
+    dup_drill = _make_osaka_2tx_drill(
+        fork_block_number=head,
+        fork_block_hash=_h32(f"block:{head}"),
+        surges_wei=(SURGE_72_WEI,),
+        dual_gross_by_surge=[10**18],
+    )
+    dup_drill_path = tmp_path / "dup_drill.json"
+    dup_drill_path.write_bytes(canonical_json(dup_drill))
+
+    runner_calls: list[int] = []
+
+    def _forbid_runner(**kwargs: Any) -> Mapping[str, Any]:
+        runner_calls.append(int(kwargs["fork_block_number"]))
+        raise AssertionError("runner must not be called when preflight refuses")
+
+    # 1. Duplicate block in --live-sample-offsets caught right after eth_blockNumber (1 RPC only!).
+    rpc_dup_off = _MultiBlockMainnetRpc(head_sequence=[head])
+    rc_dup_off = monitor_cli.main(
+        [
+            "--existing-osaka-drill-json",
+            str(dup_drill_path),
+            "--live-sample-offsets",
+            "10,0",
+            "--live-osaka-verify-latest",
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "dup_off_ledger.sqlite3"),
+            "--evidence-dir",
+            str(tmp_path / "dup_off_ev"),
+            "--max-requests",
+            "20",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(tmp_path / "dup_off_out.json"),
+        ],
+        http_post=rpc_dup_off.http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        osaka_drill_runner=_forbid_runner,
+    )
+    assert rc_dup_off == 2
+    assert len(runner_calls) == 0
+    assert len(rpc_dup_off.rpc_calls) == 1
+    assert not (tmp_path / "dup_off_out.json").exists()
+
+    # 2. Duplicate block in --live-poll-blocks caught before launching Anvil runner.
+    rpc_dup_poll = _MultiBlockMainnetRpc(head_sequence=[head - 1, head])
+    rc_dup_poll = monitor_cli.main(
+        [
+            "--existing-osaka-drill-json",
+            str(dup_drill_path),
+            "--live-poll-blocks",
+            "2",
+            "--poll-interval-s",
+            "0",
+            "--max-polls",
+            "4",
+            "--live-osaka-verify-latest",
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "dup_poll_ledger.sqlite3"),
+            "--evidence-dir",
+            str(tmp_path / "dup_poll_ev"),
+            "--max-requests",
+            "30",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(tmp_path / "dup_poll_out.json"),
+        ],
+        http_post=rpc_dup_poll.http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        sleep_s=lambda _: None,
+        osaka_drill_runner=_forbid_runner,
+    )
+    assert rc_dup_poll == 2
+    assert len(runner_calls) == 0
+    assert not (tmp_path / "dup_poll_out.json").exists()
+
+    # 3. Pre-existing JSON, pre-existing MD, and symlink JSON inside --evidence-dir all refused!
+    for idx, kind in enumerate(("existing_json", "existing_md", "symlink_json")):
+        ev_dir = tmp_path / f"preexist_ev_{idx}"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        if kind == "existing_json":
+            (ev_dir / f"live_osaka_drill_blk{head}.json").write_text("{}", encoding="utf-8")
+        elif kind == "existing_md":
+            (ev_dir / f"live_osaka_drill_blk{head}.md").write_text("old", encoding="utf-8")
+        else:
+            (ev_dir / f"live_osaka_drill_blk{head}.json").symlink_to(tmp_path / "target.json")
+
+        rpc_pre = _MultiBlockMainnetRpc(head_sequence=[head])
+        rc_pre = monitor_cli.main(
+            [
+                "--live-sample-offsets",
+                "0",
+                "--live-osaka-verify-latest",
+                "--osaka-whale-drill-json",
+                str(whale_drill_path),
+                "--ledger-path",
+                str(tmp_path / f"pre_ledger_{idx}.sqlite3"),
+                "--evidence-dir",
+                str(ev_dir),
+                "--max-requests",
+                "20",
+                "--min-interval-ms",
+                "0",
+                "--allow-python-fallback",
+                "--output-json",
+                str(tmp_path / f"pre_out_{idx}.json"),
+            ],
+            http_post=rpc_pre.http_post,
+            clock=_make_ms_clock(),
+            sleep_ms=lambda _: None,
+            osaka_drill_runner=_forbid_runner,
+        )
+        assert rc_pre == 2, f"expected refusal for {kind}"
+        assert len(runner_calls) == 0
+        assert len(rpc_pre.rpc_calls) == 1
+        assert not (tmp_path / f"pre_out_{idx}.json").exists()
+
+
+def test_cli_live_osaka_verify_latest_fail_closed_corrupt_hash_mismatch_and_drift_exceeded(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Fail closed on corrupt drill invariants, hash/block mismatch, and drift_exceeded."""
+    head = BASE_BLOCK + 80
+    whale_drill_path = tmp_path / "whale_drill.json"
+    whale_drill_path.write_bytes(canonical_json(_make_osaka_whale_drill()))
+
+    # 1. Corrupt invariants (all_invariants_passed=False) -> refused (exit 2), no output JSON.
+    ev_corrupt = tmp_path / "ev_corrupt"
+    out_corrupt = tmp_path / "out_corrupt.json"
+
+    def _corrupt_invariants_runner(**kwargs: Any) -> Mapping[str, Any]:
+        drill = _build_matching_live_drill_for_block(
+            evidence_dir=ev_corrupt,
+            fork_block_number=int(kwargs["fork_block_number"]),
+            surges_eth_wei=kwargs["surges_eth_wei"],
+        )
+        bad = copy.deepcopy(drill)
+        bad["all_invariants_passed"] = False
+        bad["summary"]["all_invariants_passed"] = False
+        return _reseal(bad)
+
+    rc_corrupt = monitor_cli.main(
+        [
+            "--live-sample-offsets",
+            "0",
+            "--live-osaka-verify-latest",
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "corrupt_ledger.sqlite3"),
+            "--evidence-dir",
+            str(ev_corrupt),
+            "--max-requests",
+            "20",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(out_corrupt),
+        ],
+        http_post=_MultiBlockMainnetRpc(head_sequence=[head]).http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        osaka_drill_runner=_corrupt_invariants_runner,
+    )
+    assert rc_corrupt == 2
+    assert not out_corrupt.exists()
+
+    # 2. Mismatched fork_block_hash -> refused (exit 2), no output JSON.
+    ev_hash = tmp_path / "ev_hash"
+    out_hash = tmp_path / "out_hash.json"
+
+    def _bad_hash_runner(**kwargs: Any) -> Mapping[str, Any]:
+        return _build_matching_live_drill_for_block(
+            evidence_dir=ev_hash,
+            fork_block_number=int(kwargs["fork_block_number"]),
+            surges_eth_wei=kwargs["surges_eth_wei"],
+            override_block_hash=_h32("wrong_fork_block_hash"),
+        )
+
+    rc_hash = monitor_cli.main(
+        [
+            "--live-sample-offsets",
+            "0",
+            "--live-osaka-verify-latest",
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "hash_ledger.sqlite3"),
+            "--evidence-dir",
+            str(ev_hash),
+            "--max-requests",
+            "20",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(out_hash),
+        ],
+        http_post=_MultiBlockMainnetRpc(head_sequence=[head]).http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        osaka_drill_runner=_bad_hash_runner,
+    )
+    assert rc_hash == 2
+    assert not out_hash.exists()
+
+    # 3. Mismatched fork_block_number -> refused (exit 2), no output JSON.
+    ev_blk = tmp_path / "ev_blk"
+    out_blk = tmp_path / "out_blk.json"
+
+    def _bad_block_runner(**kwargs: Any) -> Mapping[str, Any]:
+        return _build_matching_live_drill_for_block(
+            evidence_dir=ev_blk,
+            fork_block_number=int(kwargs["fork_block_number"]),
+            surges_eth_wei=kwargs["surges_eth_wei"],
+            override_fork_block_number=int(kwargs["fork_block_number"]) - 1,
+        )
+
+    rc_blk = monitor_cli.main(
+        [
+            "--live-sample-offsets",
+            "0",
+            "--live-osaka-verify-latest",
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "blk_ledger.sqlite3"),
+            "--evidence-dir",
+            str(ev_blk),
+            "--max-requests",
+            "20",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(out_blk),
+        ],
+        http_post=_MultiBlockMainnetRpc(head_sequence=[head]).http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        osaka_drill_runner=_bad_block_runner,
+    )
+    assert rc_blk == 2
+    assert not out_blk.exists()
+
+    # 4. Missing required surge level -> refused (exit 2), no output JSON.
+    ev_surge = tmp_path / "ev_surge"
+    out_surge = tmp_path / "out_surge.json"
+
+    def _wrong_surge_runner(**kwargs: Any) -> Mapping[str, Any]:
+        return _build_matching_live_drill_for_block(
+            evidence_dir=ev_surge,
+            fork_block_number=int(kwargs["fork_block_number"]),
+            surges_eth_wei=kwargs["surges_eth_wei"],
+            override_surges_wei=(24 * WAD,),
+        )
+
+    rc_surge = monitor_cli.main(
+        [
+            "--live-sample-offsets",
+            "0",
+            "--live-osaka-verify-latest",
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "surge_ledger.sqlite3"),
+            "--evidence-dir",
+            str(ev_surge),
+            "--max-requests",
+            "20",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(out_surge),
+        ],
+        http_post=_MultiBlockMainnetRpc(head_sequence=[head]).http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        osaka_drill_runner=_wrong_surge_runner,
+    )
+    assert rc_surge == 2
+    assert not out_surge.exists()
+
+    # 5. Valid live Osaka drill drifting beyond threshold -> parity_status == drift_exceeded.
+    ev_drift = tmp_path / "ev_drift"
+    out_drift = tmp_path / "out_drift.json"
+
+    def _drifted_runner(**kwargs: Any) -> Mapping[str, Any]:
+        drill = _build_matching_live_drill_for_block(
+            evidence_dir=ev_drift,
+            fork_block_number=int(kwargs["fork_block_number"]),
+            surges_eth_wei=kwargs["surges_eth_wei"],
+            extra_gross_delta_wei=1 * WAD,  # 1 ETH divergence >> 50 bps threshold
+        )
+        kwargs["output_json"].write_bytes(canonical_json(drill) + b"\n")
+        kwargs["output_md"].write_text("# Drifted Osaka Drill\n", encoding="utf-8")
+        return drill
+
+    capsys.readouterr()
+    rc_drift = monitor_cli.main(
+        [
+            "--live-sample-offsets",
+            "0",
+            "--live-osaka-verify-latest",
+            "--max-anvil-parity-drift-bps",
+            "50",
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "drift_ledger.sqlite3"),
+            "--evidence-dir",
+            str(ev_drift),
+            "--max-requests",
+            "20",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(out_drift),
+        ],
+        http_post=_MultiBlockMainnetRpc(head_sequence=[head]).http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        osaka_drill_runner=_drifted_runner,
+    )
+    assert rc_drift == 0
+    drift_stdout = strict_json_loads(capsys.readouterr().out)
+    assert isinstance(drift_stdout, Mapping)
+    assert drift_stdout["osaka_parity_status"] == PARITY_STATUS_EXCEEDED
+    assert drift_stdout["osaka_matched_blocks"] == 1
+    assert drift_stdout["live_osaka_verified_block"] == head
+
+    drift_report = strict_json_loads(out_drift.read_bytes())
+    assert isinstance(drift_report, Mapping)
+    assert verify_dual_deep_2tx_shadow_monitor_report(drift_report) is True
+    parity = drift_report["osaka_anvil_parity"]
+    assert parity["parity_status"] == PARITY_STATUS_EXCEEDED
+    assert parity["all_matched_within_drift_threshold"] is False
+    assert parity["matched_block_count"] == 1
+    assert parity["matched_checks"][0]["within_drift_threshold"] is False

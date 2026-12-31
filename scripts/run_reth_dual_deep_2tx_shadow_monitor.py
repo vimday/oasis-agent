@@ -14,6 +14,12 @@ Supports composable, strictly read-only, USD 0 modes:
    ``--live-poll-blocks N --poll-interval-s S [--max-polls P]`` polls ``eth_blockNumber`` with
    strict ``max_polls`` bound and zero retries on error/429 until ``N`` distinct new live blocks
    are captured and sealed.
+4. **Optional live head-block Osaka Anvil parity verification (`--live-osaka-verify-latest`)**:
+   When enabled alongside live capture, runs an unmodified-bytecode Osaka Anvil ``2-tx`` drill on
+   the highest live-captured block number for the exact monitored ``--surge-eth``, verifies all
+   invariants and ``fork_block_hash`` fail-closed, writes ``live_osaka_drill_blk<block>.json``
+   and ``live_osaka_drill_blk<block>.md`` exclusively into ``--evidence-dir``, and feeds the drill
+   into ``aggregate_dual_deep_2tx_shadow_bundles`` without altering the sealed monitor schema.
 
 Modes compose freely (e.g. retained Wave 53 bundles + live window offsets + retained Osaka drills).
 
@@ -32,13 +38,15 @@ import argparse
 import os
 import re
 import secrets
+import shutil
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal, Protocol
 
 import httpx
+from web3.exceptions import ContractLogicError, Web3Exception
 
 # Keep the direct script entry point usable outside the repository working directory.
 if __name__ == "__main__" and not __package__:
@@ -81,6 +89,7 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
     parse_decimal_scaled_int,
     parse_osaka_whale_drill,
 )
+from oasis_agent.fastpath.reth_whale_exit_split import parse_decimal_sweep
 from oasis_agent.models.common import canonical_json, sha256_hex
 from oasis_agent.rpc.budget import BudgetPolicy, RpcBudget
 from oasis_agent.rpc.reth_public import HttpPost, bounded_post, validate_rpc_url
@@ -104,9 +113,20 @@ from scripts.probe_reth_wsteth_pools_snapshot import (
     SOURCE_ALIAS,
     redact_rpc_url,
 )
+from scripts.run_reth_dual_deep_2tx_osaka_drill import (
+    MAX_SURGE_DEPOSIT_ETH_WEI,
+    render_dual_deep_2tx_osaka_drill_markdown,
+    run_dual_deep_2tx_osaka_drill,
+    verify_dual_deep_2tx_osaka_drill_report,
+)
 from scripts.run_reth_dual_deep_2tx_shadow import (
     LiveCaptureFault,
     _capture_live_same_block_snapshots,
+)
+from scripts.run_reth_whale_exit_osaka_drill import (
+    DEFAULT_BASE_FEES_GWEI_STR,
+    DEFAULT_DOCKER_IMAGE,
+    DEFAULT_HARDFORK,
 )
 
 DEFAULT_SURGE_ETH_STR: Final[str] = "72"
@@ -115,6 +135,15 @@ MIN_MONITOR_MAX_REQUESTS: Final[int] = 9
 DEFAULT_POLL_INTERVAL_S: Final[int] = 12
 MAX_POLL_INTERVAL_S: Final[int] = 300
 MAX_POLLS_CAP: Final[int] = 128
+
+LIVE_OSAKA_ANVIL_MODES: Final[tuple[str, ...]] = ("auto", "docker", "host")
+DEFAULT_LIVE_OSAKA_ANVIL_MODE: Final[str] = "auto"
+DEFAULT_LIVE_OSAKA_DOCKER_IMAGE: Final[str] = DEFAULT_DOCKER_IMAGE
+DEFAULT_LIVE_OSAKA_BASE_FEES_GWEI: Final[str] = DEFAULT_BASE_FEES_GWEI_STR
+DEFAULT_LIVE_OSAKA_TIMEOUT_S: Final[int] = 300
+MIN_LIVE_OSAKA_TIMEOUT_S: Final[int] = 1
+MAX_LIVE_OSAKA_TIMEOUT_S: Final[int] = 600
+_WEI_PER_ETH: Final[int] = 10**18
 
 CL_PROBE_CALLS_PER_BLOCK: Final[int] = 4
 WSTETH_POOLS_CALLS_PER_BLOCK: Final[int] = 4
@@ -131,6 +160,103 @@ class LiveMonitorFault(RuntimeError):
 
 class _HeadRpcSizeError(ValueError):
     """Raised when an ``eth_blockNumber`` reply exceeds the bounded byte limit."""
+
+
+class LiveOsakaDrillRunner(Protocol):
+    """Injectable runner executing an unmodified-bytecode Osaka Anvil 2-tx drill."""
+
+    def __call__(
+        self,
+        *,
+        fork_block_number: int,
+        rpc_url: str,
+        surges_eth_wei: tuple[int, ...],
+        anvil_mode: str,
+        docker_image: str,
+        base_fees_gwei: str,
+        timeout_s: int,
+        output_json: Path,
+        output_md: Path,
+    ) -> Mapping[str, Any]: ...
+
+
+def _format_wei_as_decimal_eth(wei: int) -> str:
+    """Format a strictly positive wei integer as an exact canonical decimal ETH string."""
+    if type(wei) is not int or wei <= 0:
+        raise ValueError(f"wei must be a positive strict int, got {wei!r}")
+    whole, frac = divmod(wei, _WEI_PER_ETH)
+    if frac == 0:
+        return str(whole)
+    frac_str = f"{frac:018d}".rstrip("0")
+    return f"{whole}.{frac_str}"
+
+
+def resolve_live_osaka_anvil_backend(
+    mode: str,
+    *,
+    which_fn: Callable[[str], str | None] | None = None,
+) -> Literal["local", "docker"]:
+    """Resolve ``auto|docker|host`` into ``run_dual_deep_2tx_osaka_drill``'s ``local|docker``."""
+    if mode not in LIVE_OSAKA_ANVIL_MODES:
+        raise ValueError(
+            f"--live-osaka-anvil-mode must be one of {LIVE_OSAKA_ANVIL_MODES}, got {mode!r}"
+        )
+    resolver = shutil.which if which_fn is None else which_fn
+    has_anvil = resolver("anvil") is not None
+    has_docker = resolver("docker") is not None
+    if mode == "host":
+        if not has_anvil:
+            raise RuntimeError("requested --live-osaka-anvil-mode host, but `anvil` is not on PATH")
+        return "local"
+    if mode == "docker":
+        if not has_docker:
+            raise RuntimeError(
+                "requested --live-osaka-anvil-mode docker, but `docker` is not on PATH"
+            )
+        return "docker"
+    if has_anvil:
+        return "local"
+    if has_docker:
+        return "docker"
+    raise RuntimeError(
+        "requested --live-osaka-anvil-mode auto, but neither `anvil` nor `docker` is on PATH"
+    )
+
+
+def _default_live_osaka_drill_runner(
+    *,
+    fork_block_number: int,
+    rpc_url: str,
+    surges_eth_wei: tuple[int, ...],
+    anvil_mode: str,
+    docker_image: str,
+    base_fees_gwei: str,
+    timeout_s: int,
+    output_json: Path,
+    output_md: Path,
+) -> Mapping[str, Any]:
+    """Execute unmodified-bytecode Osaka Anvil 2-tx drill via ``run_dual_deep_2tx_osaka_drill``."""
+    if not surges_eth_wei:
+        raise ValueError("surges_eth_wei must be non-empty")
+    surge_deposits_eth = ",".join(_format_wei_as_decimal_eth(wei) for wei in surges_eth_wei)
+    anvil_backend = resolve_live_osaka_anvil_backend(anvil_mode)
+    try:
+        return run_dual_deep_2tx_osaka_drill(
+            out_path=output_json,
+            markdown_out_path=output_md,
+            anvil_backend=anvil_backend,
+            hardfork=DEFAULT_HARDFORK,
+            docker_image=docker_image,
+            fork_url=rpc_url,
+            fork_block=fork_block_number,
+            surge_deposits_eth=surge_deposits_eth,
+            base_fees_gwei=base_fees_gwei,
+            startup_timeout_s=timeout_s,
+        )
+    except (ContractLogicError, Web3Exception) as exc:
+        raise RuntimeError(
+            f"live Osaka drill web3 failure at block {fork_block_number}: {exc}"
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +642,53 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "constants (required when live capture is enabled)."
         ),
     )
+    # Automated live head-block unmodified-bytecode Osaka Anvil parity verification
+    parser.add_argument(
+        "--live-osaka-verify-latest",
+        action="store_true",
+        default=False,
+        help=(
+            "Live mode only: automatically run an unmodified-bytecode Osaka Anvil 2-tx drill on "
+            "the highest live-captured block number matching --surge-eth and cross-check parity."
+        ),
+    )
+    parser.add_argument(
+        "--live-osaka-anvil-mode",
+        choices=LIVE_OSAKA_ANVIL_MODES,
+        default=DEFAULT_LIVE_OSAKA_ANVIL_MODE,
+        help=(
+            "Osaka Anvil execution backend for --live-osaka-verify-latest "
+            f"(default: {DEFAULT_LIVE_OSAKA_ANVIL_MODE})."
+        ),
+    )
+    parser.add_argument(
+        "--live-osaka-docker-image",
+        type=str,
+        default=DEFAULT_LIVE_OSAKA_DOCKER_IMAGE,
+        help=(
+            "Pinned Foundry/Osaka Docker image for --live-osaka-verify-latest "
+            f"(default: {DEFAULT_LIVE_OSAKA_DOCKER_IMAGE})."
+        ),
+    )
+    parser.add_argument(
+        "--live-osaka-base-fees-gwei",
+        type=str,
+        default=DEFAULT_LIVE_OSAKA_BASE_FEES_GWEI,
+        help=(
+            "Comma-separated positive decimal base fees in Gwei for --live-osaka-verify-latest "
+            f"(default: {DEFAULT_LIVE_OSAKA_BASE_FEES_GWEI})."
+        ),
+    )
+    parser.add_argument(
+        "--live-osaka-timeout-s",
+        type=_pos_int_arg,
+        default=DEFAULT_LIVE_OSAKA_TIMEOUT_S,
+        help=(
+            "Positive integer Anvil startup timeout in seconds for --live-osaka-verify-latest "
+            f"({MIN_LIVE_OSAKA_TIMEOUT_S}..{MAX_LIVE_OSAKA_TIMEOUT_S}, "
+            f"default: {DEFAULT_LIVE_OSAKA_TIMEOUT_S})."
+        ),
+    )
     # Strategy & parity parameters (pure integer)
     parser.add_argument(
         "--surge-eth",
@@ -803,7 +976,166 @@ def _capture_and_build_live_bundle(
     return bundle, bundle_file_sha
 
 
-def execute_cli(
+def _preflight_live_osaka_outputs(
+    *,
+    evidence_dir: Path,
+    block_number: int,
+    out_resolved: Path,
+    md_resolved: Path | None,
+    ledger_res: Path,
+    input_resolved: set[Path],
+) -> tuple[Path, Path]:
+    """Preflight exclusive live Osaka drill JSON & Markdown output paths inside evidence_dir."""
+    live_drill_json = evidence_dir.joinpath(f"live_osaka_drill_blk{block_number}.json")
+    live_drill_md = evidence_dir.joinpath(f"live_osaka_drill_blk{block_number}.md")
+    _preflight_exclusive_output(live_drill_json, "live Osaka drill JSON output")
+    _preflight_exclusive_output(live_drill_md, "live Osaka drill Markdown output")
+    json_res = live_drill_json.resolve(strict=False)
+    md_res = live_drill_md.resolve(strict=False)
+    protected = {out_resolved, ledger_res, *input_resolved}
+    if md_resolved is not None:
+        protected.add(md_resolved)
+    if json_res in protected or md_res in protected or json_res == md_res:
+        raise ValueError(
+            f"live Osaka drill output paths for block {block_number} collide with protected paths"
+        )
+    return live_drill_json, live_drill_md
+
+
+def _run_and_verify_live_osaka_drill(
+    *,
+    latest_live_block: int,
+    latest_live_bundle: Mapping[str, Any],
+    seen_drill_blocks: set[int],
+    surge_deposit_eth_wei: int,
+    rpc_url: str,
+    anvil_mode: str,
+    docker_image: str,
+    base_fees_gwei: str,
+    timeout_s: int,
+    evidence_dir: Path,
+    out_resolved: Path,
+    md_resolved: Path | None,
+    ledger_res: Path,
+    input_resolved: set[Path],
+    osaka_drill_runner: LiveOsakaDrillRunner | None,
+) -> tuple[Mapping[str, Any], str, Path]:
+    """Run, exclusively store, and fail-closed verify live Osaka Anvil 2-tx drill on head block."""
+    if latest_live_block in seen_drill_blocks:
+        raise ValueError(
+            f"duplicate fork_block_number ({latest_live_block}): "
+            "--existing-osaka-drill-json already covers the latest live-captured block"
+        )
+
+    live_drill_json_path, live_drill_md_path = _preflight_live_osaka_outputs(
+        evidence_dir=evidence_dir,
+        block_number=latest_live_block,
+        out_resolved=out_resolved,
+        md_resolved=md_resolved,
+        ledger_res=ledger_res,
+        input_resolved=input_resolved,
+    )
+
+    runner: LiveOsakaDrillRunner = (
+        _default_live_osaka_drill_runner if osaka_drill_runner is None else osaka_drill_runner
+    )
+    live_drill_raw = runner(
+        fork_block_number=latest_live_block,
+        rpc_url=rpc_url,
+        surges_eth_wei=(surge_deposit_eth_wei,),
+        anvil_mode=anvil_mode,
+        docker_image=docker_image,
+        base_fees_gwei=base_fees_gwei,
+        timeout_s=timeout_s,
+        output_json=live_drill_json_path,
+        output_md=live_drill_md_path,
+    )
+    if not isinstance(live_drill_raw, Mapping):
+        raise RuntimeError(
+            f"live Osaka drill runner at block {latest_live_block} did not return a JSON object"
+        )
+
+    if not verify_input_dual_deep_2tx_drill_report(
+        live_drill_raw, require_all_invariants_passed=True
+    ):
+        raise RuntimeError(
+            f"live Osaka drill at block {latest_live_block} failed fail-closed verification "
+            "or invariants"
+        )
+
+    prov = live_drill_raw["fork_provenance"]
+    actual_drill_blk = int(prov["fork_block_number"])
+    if actual_drill_blk != latest_live_block:
+        raise RuntimeError(
+            f"live Osaka drill fork_block_number mismatch: expected {latest_live_block}, "
+            f"got {actual_drill_blk}"
+        )
+
+    expected_live_hash = str(latest_live_bundle["block_binding"]["block_hash"])
+    actual_drill_hash = str(prov["fork_block_hash"])
+    if actual_drill_hash != expected_live_hash:
+        raise RuntimeError(
+            f"live Osaka drill fork_block_hash mismatch at block {latest_live_block}: "
+            f"drill={actual_drill_hash} != shadow_bundle={expected_live_hash}"
+        )
+
+    matched_surge = any(
+        int(rec["synthetic_surge_deposit_eth_wei"], 10) == surge_deposit_eth_wei
+        for rec in live_drill_raw["per_surge_results"]
+    )
+    if not matched_surge:
+        raise RuntimeError(
+            f"live Osaka drill at block {latest_live_block} is missing required surge "
+            f"{surge_deposit_eth_wei} wei"
+        )
+
+    _reject_symlink_ancestors(live_drill_md_path, "live Osaka drill Markdown output")
+    if live_drill_md_path.is_symlink():
+        raise ValueError(f"refusing symlink live Osaka drill Markdown output: {live_drill_md_path}")
+    _reject_symlink_ancestors(live_drill_json_path, "live Osaka drill JSON output")
+    if live_drill_json_path.is_symlink():
+        raise ValueError(f"refusing symlink live Osaka drill JSON output: {live_drill_json_path}")
+
+    verified_drill: Mapping[str, Any]
+    if live_drill_json_path.exists():
+        disk_drill, live_drill_file_sha = _load_strict_regular_json(
+            live_drill_json_path, "live Osaka drill JSON output"
+        )
+        if not verify_input_dual_deep_2tx_drill_report(
+            disk_drill, require_all_invariants_passed=True
+        ):
+            raise RuntimeError(
+                f"on-disk live Osaka drill failed verification: {live_drill_json_path}"
+            )
+        if str(disk_drill["report_sha256"]) != str(live_drill_raw["report_sha256"]):
+            raise RuntimeError(
+                f"on-disk live Osaka drill report_sha256 disagrees with returned drill: "
+                f"{live_drill_json_path}"
+            )
+        verified_drill = disk_drill
+    else:
+        _write_exclusive_bytes(
+            live_drill_json_path,
+            canonical_json(live_drill_raw) + b"\n",
+            label="live Osaka drill JSON output",
+            suffix=".json",
+        )
+        live_drill_file_sha = sha256_hex(live_drill_json_path.read_bytes())
+        verified_drill = live_drill_raw
+
+    if not live_drill_md_path.exists() and verify_dual_deep_2tx_osaka_drill_report(verified_drill):
+        md_text = render_dual_deep_2tx_osaka_drill_markdown(verified_drill)
+        _write_exclusive_bytes(
+            live_drill_md_path,
+            md_text.encode("utf-8"),
+            label="live Osaka drill Markdown output",
+            suffix=".md",
+        )
+
+    return verified_drill, live_drill_file_sha, live_drill_json_path
+
+
+def _execute_cli_with_metadata(
     args: argparse.Namespace,
     *,
     bridge: RustDualDeep2TxBridge | None = None,
@@ -812,7 +1144,8 @@ def execute_cli(
     sleep_ms: Callable[[int], None] | None = None,
     sleep_s: Callable[[int], None] | None = None,
     perf_counter_ns: Callable[[], int] = time.perf_counter_ns,
-) -> dict[str, Any]:
+    osaka_drill_runner: LiveOsakaDrillRunner | None = None,
+) -> tuple[dict[str, Any], int | None, Path | None]:
     """Validate inputs & budget BEFORE I/O, gather shadow bundles, verify parity, and write."""
     existing_bundle_paths: list[Path] = list(args.existing_shadow_bundle_json or ())
     existing_drill_paths: list[Path] = list(args.existing_osaka_drill_json or ())
@@ -881,6 +1214,48 @@ def execute_cli(
             raise ValueError("--output-md must differ from --output-json and all input paths")
 
     needs_live = bool(live_offsets or live_poll_blocks is not None)
+    live_osaka_verify_latest = bool(getattr(args, "live_osaka_verify_latest", False))
+    live_osaka_anvil_mode = str(
+        getattr(args, "live_osaka_anvil_mode", DEFAULT_LIVE_OSAKA_ANVIL_MODE)
+    )
+    live_osaka_docker_image = str(
+        getattr(args, "live_osaka_docker_image", DEFAULT_LIVE_OSAKA_DOCKER_IMAGE)
+    )
+    live_osaka_base_fees_gwei = str(
+        getattr(args, "live_osaka_base_fees_gwei", DEFAULT_LIVE_OSAKA_BASE_FEES_GWEI)
+    )
+    live_osaka_timeout_s = getattr(args, "live_osaka_timeout_s", DEFAULT_LIVE_OSAKA_TIMEOUT_S)
+
+    if live_osaka_anvil_mode not in LIVE_OSAKA_ANVIL_MODES:
+        raise ValueError(
+            f"--live-osaka-anvil-mode must be one of {LIVE_OSAKA_ANVIL_MODES}, "
+            f"got {live_osaka_anvil_mode!r}"
+        )
+    if not live_osaka_docker_image.strip() or any(ch.isspace() for ch in live_osaka_docker_image):
+        raise ValueError("--live-osaka-docker-image must be a non-empty image reference")
+    parsed_live_osaka_bfs = parse_decimal_sweep(
+        live_osaka_base_fees_gwei, decimals=9, name="--live-osaka-base-fees-gwei"
+    )
+    if any(bf <= 0 for bf in parsed_live_osaka_bfs):
+        raise ValueError("--live-osaka-base-fees-gwei must contain strictly positive values")
+    if type(live_osaka_timeout_s) is not int or not (
+        MIN_LIVE_OSAKA_TIMEOUT_S <= live_osaka_timeout_s <= MAX_LIVE_OSAKA_TIMEOUT_S
+    ):
+        raise ValueError(
+            f"--live-osaka-timeout-s must be an integer in "
+            f"{MIN_LIVE_OSAKA_TIMEOUT_S}..{MAX_LIVE_OSAKA_TIMEOUT_S}, got {live_osaka_timeout_s!r}"
+        )
+
+    if live_osaka_verify_latest and not needs_live:
+        raise ValueError(
+            "--live-osaka-verify-latest requires live capture "
+            "(--live-sample-offsets or --live-poll-blocks) plus --evidence-dir and --rpc-url"
+        )
+    if live_osaka_verify_latest and surge_deposit_eth_wei > MAX_SURGE_DEPOSIT_ETH_WEI:
+        raise ValueError(
+            f"--surge-eth ({surge_deposit_eth_wei} wei) exceeds Osaka drill limit "
+            f"({MAX_SURGE_DEPOSIT_ETH_WEI} wei)"
+        )
     if not needs_live and (args.ledger_path is not None or args.evidence_dir is not None):
         raise ValueError(
             "--ledger-path and --evidence-dir are only valid with "
@@ -952,6 +1327,8 @@ def execute_cli(
 
     head_query_requests_used = 0
     monitor_rpc_url_redacted: str | None = None
+    live_osaka_verified_block: int | None = None
+    live_osaka_drill_json_path: Path | None = None
 
     if needs_live:
         ledger_path: Path | None = args.ledger_path
@@ -966,6 +1343,9 @@ def execute_cli(
 
         validate_rpc_url(args.rpc_url)
         monitor_rpc_url_redacted = redact_rpc_url(args.rpc_url)
+
+        if live_osaka_verify_latest and osaka_drill_runner is None:
+            resolve_live_osaka_anvil_backend(live_osaka_anvil_mode)
 
         if not (MIN_MONITOR_MAX_REQUESTS <= args.max_requests <= MAX_MAX_REQUESTS):
             raise ValueError(
@@ -1027,6 +1407,7 @@ def execute_cli(
             effective_sleep_s = _sleep_s_int
 
         evidence_dir.mkdir(parents=True, exist_ok=True)
+        live_captured_by_block: dict[int, Mapping[str, Any]] = {}
 
         # Live Mode A: --live-sample-offsets (single eth_blockNumber + 8 calls per offset).
         if live_offsets:
@@ -1053,6 +1434,22 @@ def execute_cli(
                     )
                 offset_targets.append(target_blk)
 
+            if live_osaka_verify_latest and live_poll_blocks is None:
+                planned_latest_live_blk = max(offset_targets)
+                if planned_latest_live_blk in seen_drill_blocks:
+                    raise ValueError(
+                        f"duplicate fork_block_number ({planned_latest_live_blk}): "
+                        "--existing-osaka-drill-json already covers the latest live-captured block"
+                    )
+                _preflight_live_osaka_outputs(
+                    evidence_dir=evidence_dir,
+                    block_number=planned_latest_live_blk,
+                    out_resolved=out_resolved,
+                    md_resolved=md_resolved,
+                    ledger_res=ledger_res,
+                    input_resolved=input_resolved,
+                )
+
             for target_blk in sorted(offset_targets):
                 seen_blocks.add(target_blk)
                 bundle, bundle_fsha = _capture_and_build_live_bundle(
@@ -1072,6 +1469,7 @@ def execute_cli(
                 )
                 all_bundles.append(bundle)
                 all_bundle_fshas.append(bundle_fsha)
+                live_captured_by_block[target_blk] = bundle
 
         # Live Mode B: --live-poll-blocks N (bounded sequential head polling, zero retries).
         if live_poll_blocks is not None:
@@ -1125,7 +1523,39 @@ def execute_cli(
                 )
                 all_bundles.append(bundle)
                 all_bundle_fshas.append(bundle_fsha)
+                live_captured_by_block[head] = bundle
                 polled_captured += 1
+
+        if live_osaka_verify_latest:
+            if not live_captured_by_block:
+                raise RuntimeError(
+                    "--live-osaka-verify-latest enabled, but no live blocks were captured"
+                )
+            latest_live_block = max(live_captured_by_block)
+            latest_live_bundle = live_captured_by_block[latest_live_block]
+            live_drill, live_drill_fsha, live_osaka_drill_json_path = (
+                _run_and_verify_live_osaka_drill(
+                    latest_live_block=latest_live_block,
+                    latest_live_bundle=latest_live_bundle,
+                    seen_drill_blocks=seen_drill_blocks,
+                    surge_deposit_eth_wei=surge_deposit_eth_wei,
+                    rpc_url=args.rpc_url,
+                    anvil_mode=live_osaka_anvil_mode,
+                    docker_image=live_osaka_docker_image,
+                    base_fees_gwei=live_osaka_base_fees_gwei,
+                    timeout_s=live_osaka_timeout_s,
+                    evidence_dir=evidence_dir,
+                    out_resolved=out_resolved,
+                    md_resolved=md_resolved,
+                    ledger_res=ledger_res,
+                    input_resolved=input_resolved,
+                    osaka_drill_runner=osaka_drill_runner,
+                )
+            )
+            seen_drill_blocks.add(latest_live_block)
+            osaka_drills.append(live_drill)
+            osaka_drill_fshas.append(live_drill_fsha)
+            live_osaka_verified_block = latest_live_block
 
     report = aggregate_dual_deep_2tx_shadow_bundles(
         all_bundles,
@@ -1145,6 +1575,31 @@ def execute_cli(
     write_exclusive_canonical_json(args.output_json, report)
     if args.output_md is not None and md_content is not None:
         write_exclusive_markdown(args.output_md, md_content)
+    return report, live_osaka_verified_block, live_osaka_drill_json_path
+
+
+def execute_cli(
+    args: argparse.Namespace,
+    *,
+    bridge: RustDualDeep2TxBridge | None = None,
+    http_post: HttpPost | None = None,
+    clock: Callable[[], int] | None = None,
+    sleep_ms: Callable[[int], None] | None = None,
+    sleep_s: Callable[[int], None] | None = None,
+    perf_counter_ns: Callable[[], int] = time.perf_counter_ns,
+    osaka_drill_runner: LiveOsakaDrillRunner | None = None,
+) -> dict[str, Any]:
+    """Validate inputs & budget BEFORE I/O, gather shadow bundles, verify parity, and write."""
+    report, _, _ = _execute_cli_with_metadata(
+        args,
+        bridge=bridge,
+        http_post=http_post,
+        clock=clock,
+        sleep_ms=sleep_ms,
+        sleep_s=sleep_s,
+        perf_counter_ns=perf_counter_ns,
+        osaka_drill_runner=osaka_drill_runner,
+    )
     return report
 
 
@@ -1157,11 +1612,12 @@ def main(
     sleep_ms: Callable[[int], None] | None = None,
     sleep_s: Callable[[int], None] | None = None,
     perf_counter_ns: Callable[[], int] = time.perf_counter_ns,
+    osaka_drill_runner: LiveOsakaDrillRunner | None = None,
 ) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
-        report = execute_cli(
+        report, live_osaka_verified_block, live_osaka_drill_json_path = _execute_cli_with_metadata(
             args,
             bridge=bridge,
             http_post=http_post,
@@ -1169,6 +1625,7 @@ def main(
             sleep_ms=sleep_ms,
             sleep_s=sleep_s,
             perf_counter_ns=perf_counter_ns,
+            osaka_drill_runner=osaka_drill_runner,
         )
     except LiveMonitorFault as exc:
         print(f"live monitor fault: {exc}", file=sys.stderr)
@@ -1219,6 +1676,10 @@ def main(
                 "all_safety_invariants_passed": si["all_safety_invariants_passed"],
                 "osaka_parity_status": parity["parity_status"],
                 "osaka_matched_blocks": parity["matched_block_count"],
+                "live_osaka_verified_block": live_osaka_verified_block,
+                "live_osaka_drill_json": (
+                    None if live_osaka_drill_json_path is None else str(live_osaka_drill_json_path)
+                ),
                 "report_sha256": report["report_sha256"],
                 "shadow_only": report["shadow_only"],
                 "unsigned_only": report["unsigned_only"],
@@ -1237,20 +1698,29 @@ def main(
 
 __all__ = [
     "CL_PROBE_CALLS_PER_BLOCK",
+    "DEFAULT_LIVE_OSAKA_ANVIL_MODE",
+    "DEFAULT_LIVE_OSAKA_BASE_FEES_GWEI",
+    "DEFAULT_LIVE_OSAKA_DOCKER_IMAGE",
+    "DEFAULT_LIVE_OSAKA_TIMEOUT_S",
     "DEFAULT_MONITOR_MAX_REQUESTS",
     "DEFAULT_POLL_INTERVAL_S",
     "DEFAULT_SURGE_ETH_STR",
+    "LIVE_OSAKA_ANVIL_MODES",
+    "MAX_LIVE_OSAKA_TIMEOUT_S",
     "MAX_POLLS_CAP",
     "MAX_POLL_INTERVAL_S",
+    "MIN_LIVE_OSAKA_TIMEOUT_S",
     "MIN_MONITOR_MAX_REQUESTS",
     "TOTAL_CALLS_PER_BLOCK",
     "WSTETH_POOLS_CALLS_PER_BLOCK",
     "LiveMonitorFault",
+    "LiveOsakaDrillRunner",
     "build_arg_parser",
     "execute_cli",
     "fetch_latest_block_number_budgeted",
     "main",
     "parse_csv_nonneg_int_list",
+    "resolve_live_osaka_anvil_backend",
     "write_exclusive_canonical_json",
     "write_exclusive_markdown",
 ]
