@@ -46,7 +46,9 @@ from .test_server_radar_api import (
     _valid_reth_minipool_oracle,
     _valid_reth_minipool_scan,
     _valid_reth_route_arbiter,
+    _valid_reth_saturn_exit_unlocks,
     _valid_reth_saturn_scan,
+    _valid_reth_whale_exit_split,
     _valid_reth_wsteth_forward,
     _valid_route_arbiter_rust_parity,
     _valid_size_sweep_rust_parity,
@@ -4224,6 +4226,211 @@ for (const bad of badBundles) {
         cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         text=True,
         input=json.dumps({"w48": w48_bundle, "w47": w47_bundle}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave49_whale_split_and_saturn_exit_unlocks_render_pure_dom_and_clear_on_tamper(
+    tmp_path: Path,
+) -> None:
+    """Wave 49 16th & 17th artifacts render pure DOM (0 innerHTML) & wipe DOM on tamper."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    # 1. Wave 49 bundle with both 16th (whale split) & 17th (saturn exit unlocks) artifacts.
+    w49_report = _v2_report()
+    w49_report["reth_saturn_scan"] = _valid_reth_saturn_scan()
+    w49_report["reth_whale_exit_split"] = _valid_reth_whale_exit_split()
+    w49_report["reth_saturn_exit_unlocks"] = _valid_reth_saturn_exit_unlocks()
+    w49_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w49-both",
+        w49_report,
+        manifest_overrides={
+            "reth_saturn_scan_sha256": w49_report["reth_saturn_scan"]["report_sha256"],
+            "reth_whale_exit_split_sha256": w49_report["reth_whale_exit_split"]["report_sha256"],
+            "reth_saturn_exit_unlocks_sha256": w49_report["reth_saturn_exit_unlocks"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w49_dir) as client:
+        w49_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Legacy Wave 48 bundle omitting both 16th & 17th artifacts.
+    w48_report = _v2_report()
+    w48_report["reth_saturn_scan"] = _valid_reth_saturn_scan()
+    w48_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w49-legacy-w48",
+        w48_report,
+        manifest_overrides={
+            "reth_saturn_scan_sha256": w48_report["reth_saturn_scan"]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w48_dir) as client:
+        w48_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w49, w48} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w49['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w49;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w49Pattern = new RegExp([
+  'Whale 0d Exit Split \\(Events / Collateral\\)',
+  'Multi-Venue Split vs Single & Inv Dominance',
+  'Whale Optimal Cap & Hybrid Gain',
+  'Saturn-1 Exit Unlocks \\(Watched / Locked / Unlocked\\)',
+  'Saturn-1 Unlock Value & Baseline Delta',
+  'Saturn-1 Top Imminent Unlock',
+].join('|'));
+
+// 1. Valid Wave 49 bundle renders all 6 new KPI cards, detail lines, and gate rows.
+await loadRadar();
+const stats = text('reth-stats');
+assert.match(stats, /Whale 0d Exit Split \(Events \/ Collateral\)/);
+assert.match(stats, /2 events · 48\.004459 ETH/);
+assert.match(stats, /Multi-Venue Split vs Single & Inv Dominance/);
+assert.match(stats, /Whale Optimal Cap & Hybrid Gain/);
+assert.match(stats, /Saturn-1 Exit Unlocks \(Watched \/ Locked \/ Unlocked\)/);
+assert.match(stats, /3 watched · 1 exit-locked · 1 callable · 1 swept · 2 exiting \(2 pubkeys\)/);
+assert.match(stats, /Saturn-1 Unlock Value & Baseline Delta/);
+assert.match(
+  stats,
+  /locked 6\.000000 ETH · callable 4\.300000 ETH · delta -1\.700000 ETH · unlock events 1/,
+);
+assert.match(stats, /Saturn-1 Top Imminent Unlock/);
+assert.match(stats, /unlocked_callable .* · 0 exiting · 4\.300000 ETH/);
+assert.match(
+  text('reth-detail'),
+  /Whale 0d Exit Split Analysis \[shadow_only \/ non-direct-gate\]/,
+);
+assert.match(
+  text('reth-detail'),
+  /Saturn-1 Exit Unlock Monitor \[shadow_only \/ non-direct-gate\]/,
+);
+assert.match(text('reth-gates'), /Whale 0d Exit Split Analysis \(CL Counterfactual\)/);
+assert.match(text('reth-gates'), /Saturn-1 Exit Unlock Monitor \(Live Mainnet\)/);
+
+// 2. Legacy Wave 48 bundle omits all Wave 49 labels.
+bundle = w48;
+await loadRadar();
+assert.doesNotMatch(details(), w49Pattern);
+
+// 3. Fail-closed tamper matrix across BOTH 16th & 17th artifacts wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w49, 'reth_whale_exit_split', w => {
+    w.schema = 'oasis.reth-whale-exit-split-analysis.v99';
+  }),
+  mutateAllThree(w49, 'reth_whale_exit_split', w => { w.execution_eligible = true; }),
+  mutateAllThree(w49, 'reth_whale_exit_split', w => { w.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w49, 'reth_whale_exit_split', w => { w.summary.events_modeled = 2.5; }),
+  mutateAllThree(w49, 'reth_whale_exit_split', w => { w.provenance.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w49, 'reth_whale_exit_split', w => { w.summary.wsteth_two_hop_enabled = true; }),
+  mutateAllThree(w49, 'reth_whale_exit_split', w => {
+    w.dominant_strategy_by_base_fee.reverse();
+  }),
+  mutateOne(w49, 'summary', 'reth_whale_exit_split', w => { w.summary.total_regime_cells = 8; }),
+  mutateAllThree(w49, 'reth_saturn_exit_unlocks', u => {
+    u.schema = 'oasis.reth-saturn-exit-unlock-probe.v99';
+  }),
+  mutateAllThree(w49, 'reth_saturn_exit_unlocks', u => { u.execution_eligible = true; }),
+  mutateAllThree(w49, 'reth_saturn_exit_unlocks', u => {
+    u.counts_toward_direct_5bps_gate = true;
+  }),
+  mutateAllThree(w49, 'reth_saturn_exit_unlocks', u => { u.provenance.requests_used = 6.5; }),
+  mutateAllThree(w49, 'reth_saturn_exit_unlocks', u => { u.provenance.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w49, 'reth_saturn_exit_unlocks', u => { u.watched_megapools.reverse(); }),
+  mutateAllThree(w49, 'reth_saturn_exit_unlocks', u => {
+    u.watched_megapools[0].protocol_share_per_1000_blocks_wei = '1';
+  }),
+  mutateAllThree(w49, 'reth_saturn_exit_unlocks', u => {
+    u.top_imminent_unlock.status = 'idle';
+  }),
+  mutateAllThree(w49, 'reth_saturn_exit_unlocks', u => {
+    u.summary.total_protocol_share_delta_wei = '0';
+  }),
+  mutateOne(w49, 'summary', 'reth_saturn_exit_unlocks', u => {
+    u.summary.watched_count = 2;
+  }),
+  {...w49, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w49;
+  await loadRadar();
+  assert.match(text('reth-stats'), /Whale 0d Exit Split \(Events \/ Collateral\)/);
+  assert.match(text('reth-stats'), /Saturn-1 Exit Unlocks \(Watched \/ Locked \/ Unlocked\)/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w49Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps({"w49": w49_bundle, "w48": w48_bundle}),
         capture_output=True,
         timeout=10,
         check=False,
