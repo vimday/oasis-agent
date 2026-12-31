@@ -88,6 +88,12 @@ from oasis_agent.fastpath.pool_graph import (
     PoolNode,
     TickLiquidity,
 )
+from oasis_agent.fastpath.reth_whale_exit_split import (
+    REPORT_SCHEMA as _WHALE_EXIT_SPLIT_SCHEMA,
+)
+from oasis_agent.fastpath.reth_whale_exit_split import (
+    verify_whale_exit_split_report,
+)
 from oasis_agent.fastpath.state_sync import (
     V2_SYNC_TOPIC,
     V3_SWAP_TOPIC,
@@ -146,6 +152,9 @@ _RETH_ARTIFACT_JSON_LIMIT = 32 * 1024 * 1024
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CANONICAL_UINT_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 _CANONICAL_POS_UINT_STR_RE = re.compile(r"^[1-9][0-9]*$")
+_CANONICAL_SIGNED_INT_STR_RE = re.compile(r"^(?:0|-?[1-9][0-9]*)$")
+_PUBKEY48_RE = re.compile(r"^0x[0-9a-f]{96}$")
+_ZERO_PUBKEY48 = "0x" + "0" * 96
 _MINIPOOL_ORACLE_SCHEMA = "oasis.reth-minipool-oracle-backtest.v1"
 _WSTETH_FORWARD_SCHEMA = "oasis.reth-wsteth-forward-replay.v1"
 _ROUTE_ARBITER_ANALYSIS_SCHEMA = "oasis.reth-route-arbiter-analysis.v1"
@@ -872,6 +881,117 @@ _SATURN_SCAN_EXIT_LOCKED_KEYS = frozenset(
         "gas_cost",
         "breakeven_base_fee_wei",
         "lock_reason",
+    }
+)
+_WHALE_EXIT_SPLIT_EXIT_MODES = frozenset({"inflow_taxonomy_probe", "explicit_exit_deposits"})
+_WHALE_EXIT_SPLIT_WINNER_STRATEGIES = frozenset(
+    {
+        "single_venue_direct",
+        "multivenue_cl_split",
+        "wsteth_two_hop_atomic",
+        "light_inventory_0d",
+        "hybrid_inventory_plus_split",
+        "none_profitable",
+    }
+)
+_WHALE_EXIT_SPLIT_MAX_EVENTS = 256
+_SATURN_EXIT_UNLOCKS_SCHEMA = "oasis.reth-saturn-exit-unlock-probe.v1"
+_SATURN_EXIT_UNLOCKS_STATUSES = frozenset(
+    {"unlocked_callable", "exit_locked", "unlocked_swept", "idle"}
+)
+_SATURN_EXIT_UNLOCKS_MAX_LOOKBACK = 20_000
+_SATURN_EXIT_UNLOCKS_MAX_WATCHED = 256
+_SATURN_EXIT_UNLOCKS_MAX_VALIDATORS = 10_000
+_SATURN_EXIT_UNLOCKS_MAX_VAL_BATCH = 256
+_SATURN_EXIT_UNLOCKS_MAX_PUBKEYS = 256
+_SATURN_EXIT_UNLOCKS_PROVENANCE_KEYS = frozenset(
+    {
+        "chain_id",
+        "rpc_url_redacted",
+        "reth_address",
+        "multicall3_address",
+        "block_number",
+        "block_hash",
+        "block_timestamp",
+        "base_fee_per_gas_wei",
+        "baseline_scan_schema",
+        "baseline_scan_sha256",
+        "baseline_block_number",
+        "baseline_block_hash",
+        "log_from_block",
+        "log_to_block",
+        "log_scan_blocks",
+        "megapool_gas_cost",
+        "validator_batch_size",
+        "max_pubkeys_per_megapool",
+        "requests_used",
+        "rpc_cost_usd_micros",
+        "evidence_count",
+        "evidence_digest_sha256",
+    }
+)
+_SATURN_EXIT_UNLOCKS_SUMMARY_KEYS = frozenset(
+    {
+        "watched_count",
+        "still_exit_locked_count",
+        "unlocked_callable_count",
+        "unlocked_swept_count",
+        "total_exiting_validators",
+        "total_pubkeys_captured",
+        "total_locked_distributable_eth_wei",
+        "total_locked_protocol_share_eth_wei",
+        "total_callable_protocol_share_eth_wei",
+        "total_protocol_share_delta_wei",
+        "unlock_deposit_events_observed",
+        "unlock_same_tx_bundled_burns_observed",
+    }
+)
+_SATURN_EXIT_UNLOCKS_WATCHED_RAW_KEYS = frozenset(
+    {
+        "address",
+        "node_address",
+        "eth_balance_wei",
+        "distributable_balance_wei",
+        "protocol_share_eth_wei",
+        "refund_value_wei",
+        "active_validator_count",
+        "validator_count",
+        "exiting_validator_count",
+        "locked_validator_count",
+        "debt_wei",
+        "gas_cost",
+        "breakeven_base_fee_wei",
+        "status",
+        "unlocked_since_baseline",
+        "baseline_exiting_validator_count",
+        "baseline_pending_rewards_wei",
+        "baseline_protocol_share_eth_wei",
+        "blocks_elapsed",
+        "pending_rewards_delta_wei",
+        "protocol_share_delta_wei",
+        "exiting_validator_count_delta",
+        "protocol_share_per_1000_blocks_wei",
+        "exiting_validators",
+    }
+)
+_SATURN_EXIT_UNLOCKS_VALIDATOR_KEYS = frozenset(
+    {
+        "validator_id",
+        "pubkey_hex",
+        "exiting",
+        "locked",
+        "exit_balance",
+        "withdrawable_epoch",
+    }
+)
+_SATURN_EXIT_UNLOCKS_EVENT_KEYS = frozenset(
+    {
+        "block_number",
+        "log_index",
+        "tx_hash",
+        "megapool_address",
+        "eth_deposited_wei",
+        "same_tx_burn_bundled",
     }
 )
 _GWEI_DECIMAL_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
@@ -7977,6 +8097,610 @@ def _ingest_reth_saturn_scan(path: Path) -> dict[str, Any]:
     }
 
 
+def _reth_req_signed_int_str(section: dict[str, Any], key: str, label: str) -> str:
+    value = section.get(key)
+    if type(value) is not str or _CANONICAL_SIGNED_INT_STR_RE.fullmatch(value) is None:
+        raise ValueError(f"{label}.{key} must be a canonical signed decimal integer string")
+    return value
+
+
+def _ingest_reth_whale_exit_split(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth whale exit split"
+    )
+    _require_nested_non_authority(doc, "reth whale exit split", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth whale exit split")
+    label = "reth_whale_exit_split"
+    if not verify_whale_exit_split_report(doc):
+        raise ValueError(f"{label} failed fail-closed {_WHALE_EXIT_SPLIT_SCHEMA} verification")
+
+    prov = doc["provenance"]
+    summary = doc["summary"]
+    inflection = summary["optimal_inventory_cap_inflection_point"]
+    dom_rows = summary["dominant_strategy_by_base_fee"]
+
+    normalized_dom: list[dict[str, Any]] = []
+    max_split_gain: int | None = None
+    max_hybrid_gain: int | None = None
+    for row in dom_rows:
+        sp_s = str(row["max_multivenue_split_gain_vs_single_wei"])
+        hy_s = str(row["max_hybrid_gain_vs_inventory_only_wei"])
+        sp_v = int(sp_s, 10)
+        hy_v = int(hy_s, 10)
+        max_split_gain = sp_v if max_split_gain is None else max(max_split_gain, sp_v)
+        max_hybrid_gain = hy_v if max_hybrid_gain is None else max(max_hybrid_gain, hy_v)
+        normalized_dom.append(
+            {
+                "base_fee_wei": str(row["base_fee_wei"]),
+                "dominant_strategy": str(row["dominant_strategy"]),
+                "best_cell_inventory_cap_reth_wei": str(row["best_cell_inventory_cap_reth_wei"]),
+                "best_cell_total_net_profit_wei": str(row["best_cell_total_net_profit_wei"]),
+                "max_multivenue_split_gain_vs_single_wei": sp_s,
+                "max_hybrid_gain_vs_inventory_only_wei": hy_s,
+            }
+        )
+    if max_split_gain is None or max_hybrid_gain is None:
+        raise ValueError(f"{label}.dominant_strategy_by_base_fee must be non-empty")
+
+    return {
+        "available": True,
+        "schema": _WHALE_EXIT_SPLIT_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "provenance": {
+            "chain_id": 1,
+            "cl_probe_block_number": prov["cl_probe_block_number"],
+            "cl_probe_block_hash": prov["cl_probe_block_hash"],
+            "cl_probe_report_sha256": prov["cl_probe_report_sha256"],
+            "effective_exchange_rate_wad": prov["effective_exchange_rate_wad"],
+            "exit_input_mode": prov["exit_input_mode"],
+            "inflow_taxonomy_report_sha256": prov["inflow_taxonomy_report_sha256"],
+            "wsteth_source_sha256": prov["wsteth_source_sha256"],
+            "pbs_drill_report_sha256": prov["pbs_drill_report_sha256"],
+            "rpc_cost_usd_micros": 0,
+        },
+        "summary": {
+            "events_modeled": summary["events_modeled"],
+            "total_eth_collateral_modeled_wei": summary["total_eth_collateral_modeled_wei"],
+            "total_max_burnable_reth_wei": summary["total_max_burnable_reth_wei"],
+            "multivenue_split_beats_single_cells": inflection[
+                "multivenue_split_beats_single_cells"
+            ],
+            "total_regime_cells": inflection["total_regime_cells"],
+            "inventory_dominates_cells": inflection["inventory_dominates_cells"],
+            "hybrid_beats_inventory_only_cells": inflection["hybrid_beats_inventory_only_cells"],
+            "hybrid_beats_all_single_tx_cells": inflection["hybrid_beats_all_single_tx_cells"],
+            "optimal_winner_inventory_cap_reth_wei": inflection[
+                "optimal_winner_inventory_cap_reth_wei"
+            ],
+            "optimal_winner_aggregate_net_profit_wei": inflection[
+                "optimal_winner_aggregate_net_profit_wei"
+            ],
+            "max_multivenue_split_gain_vs_single_wei": str(max_split_gain),
+            "max_hybrid_gain_vs_inventory_only_wei": str(max_hybrid_gain),
+            "average_optimal_burn_utilization_bps": summary["average_optimal_burn_utilization_bps"],
+            "wsteth_two_hop_enabled": summary["wsteth_two_hop_enabled"],
+        },
+        "dominant_strategy_by_base_fee": normalized_dom,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _validate_saturn_exit_unlocks_provenance(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _SATURN_EXIT_UNLOCKS_PROVENANCE_KEYS:
+        raise ValueError(f"{label} must carry exact provenance keys")
+    if _reth_req_nonneg_int(raw, "chain_id", label) != 1:
+        raise ValueError(f"{label}.chain_id must be 1")
+    rpc_url = _validate_clean_nonempty_str(raw.get("rpc_url_redacted"), f"{label}.rpc_url_redacted")
+    if not rpc_url.startswith("https://") or any(ch.isspace() or ch in "?#@" for ch in rpc_url):
+        raise ValueError(f"{label}.rpc_url_redacted must be a redacted https URL")
+    if raw.get("reth_address") != _DEPOSIT_PROBE_RETH_ADDRESS:
+        raise ValueError(f"{label}.reth_address mismatch")
+    if raw.get("multicall3_address") != _MINIPOOL_SCAN_MULTICALL3:
+        raise ValueError(f"{label}.multicall3_address mismatch")
+
+    block_number = _reth_req_nonneg_int(raw, "block_number", label)
+    block_hash = raw.get("block_hash")
+    if (
+        type(block_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(block_hash) is None
+        or block_hash == _DEPOSIT_PROBE_ZERO_HASH32
+    ):
+        raise ValueError(f"{label}.block_hash must be a non-zero lowercase 32-byte hex string")
+    block_timestamp = _reth_req_nonneg_int(raw, "block_timestamp", label)
+    if block_timestamp < 1:
+        raise ValueError(f"{label}.block_timestamp must be >= 1")
+    base_fee_str = _reth_req_uint_str(raw, "base_fee_per_gas_wei", label)
+
+    mp_gas = _reth_req_nonneg_int(raw, "megapool_gas_cost", label)
+    if not (_SATURN_SCAN_MIN_GAS_COST <= mp_gas <= _SATURN_SCAN_MAX_GAS_COST):
+        raise ValueError(f"{label}.megapool_gas_cost out of range")
+    val_batch = _reth_req_nonneg_int(raw, "validator_batch_size", label)
+    if not (1 <= val_batch <= _SATURN_EXIT_UNLOCKS_MAX_VAL_BATCH):
+        raise ValueError(f"{label}.validator_batch_size out of range")
+    max_pk = _reth_req_nonneg_int(raw, "max_pubkeys_per_megapool", label)
+    if max_pk > _SATURN_EXIT_UNLOCKS_MAX_PUBKEYS:
+        raise ValueError(f"{label}.max_pubkeys_per_megapool out of range")
+
+    requests_used = _reth_req_nonneg_int(raw, "requests_used", label)
+    if requests_used < 1:
+        raise ValueError(f"{label}.requests_used must be >= 1")
+    if _reth_req_nonneg_int(raw, "rpc_cost_usd_micros", label) != 0:
+        raise ValueError(f"{label}.rpc_cost_usd_micros must be 0")
+    evidence_count = _reth_req_nonneg_int(raw, "evidence_count", label)
+    if evidence_count != requests_used:
+        raise ValueError(f"{label}.evidence_count must equal requests_used")
+    evidence_digest = _reth_req_sha256(raw, "evidence_digest_sha256", label)
+
+    base_schema = raw.get("baseline_scan_schema")
+    base_sha = raw.get("baseline_scan_sha256")
+    base_blk = raw.get("baseline_block_number")
+    base_hash = raw.get("baseline_block_hash")
+    base_tuple = (base_schema, base_sha, base_blk, base_hash)
+    if all(item is None for item in base_tuple):
+        checked_base_schema: str | None = None
+        checked_base_sha: str | None = None
+        checked_base_blk: int | None = None
+        checked_base_hash: str | None = None
+    elif all(item is not None for item in base_tuple):
+        if base_schema != _SATURN_SCAN_SCHEMA:
+            raise ValueError(f"{label}.baseline_scan_schema mismatch")
+        checked_base_sha = _reth_req_sha256(raw, "baseline_scan_sha256", label)
+        checked_base_blk = _reth_req_nonneg_int(raw, "baseline_block_number", label)
+        if checked_base_blk > block_number:
+            raise ValueError(f"{label}.baseline_block_number exceeds block_number")
+        if (
+            type(base_hash) is not str
+            or _DEPOSIT_PROBE_HASH32_RE.fullmatch(base_hash) is None
+            or base_hash == _DEPOSIT_PROBE_ZERO_HASH32
+        ):
+            raise ValueError(f"{label}.baseline_block_hash must be non-zero 32-byte hex")
+        if checked_base_blk == block_number and base_hash != block_hash:
+            raise ValueError(f"{label}.baseline_block_hash disagrees with block_hash")
+        checked_base_schema = _SATURN_SCAN_SCHEMA
+        checked_base_hash = base_hash
+    else:
+        raise ValueError(f"{label} baseline fields must be all present or all null")
+
+    log_from = raw.get("log_from_block")
+    log_to = raw.get("log_to_block")
+    log_span = _reth_req_nonneg_int(raw, "log_scan_blocks", label)
+    if log_span > _SATURN_EXIT_UNLOCKS_MAX_LOOKBACK:
+        raise ValueError(f"{label}.log_scan_blocks exceeds limit")
+    if log_span == 0:
+        if log_from is not None or log_to is not None:
+            raise ValueError(f"{label} log_from_block/log_to_block must be null when span == 0")
+        checked_log_from: int | None = None
+        checked_log_to: int | None = None
+    else:
+        checked_log_from = _reth_req_nonneg_int(raw, "log_from_block", label)
+        checked_log_to = _reth_req_nonneg_int(raw, "log_to_block", label)
+        if (
+            checked_log_from > checked_log_to
+            or checked_log_to > block_number
+            or checked_log_to - checked_log_from + 1 != log_span
+        ):
+            raise ValueError(f"{label} invalid log block range")
+
+    return {
+        "chain_id": 1,
+        "rpc_url_redacted": rpc_url,
+        "reth_address": _DEPOSIT_PROBE_RETH_ADDRESS,
+        "multicall3_address": _MINIPOOL_SCAN_MULTICALL3,
+        "block_number": block_number,
+        "block_hash": block_hash,
+        "block_timestamp": block_timestamp,
+        "base_fee_per_gas_wei": base_fee_str,
+        "baseline_scan_schema": checked_base_schema,
+        "baseline_scan_sha256": checked_base_sha,
+        "baseline_block_number": checked_base_blk,
+        "baseline_block_hash": checked_base_hash,
+        "log_from_block": checked_log_from,
+        "log_to_block": checked_log_to,
+        "log_scan_blocks": log_span,
+        "megapool_gas_cost": mp_gas,
+        "validator_batch_size": val_batch,
+        "max_pubkeys_per_megapool": max_pk,
+        "requests_used": requests_used,
+        "rpc_cost_usd_micros": 0,
+        "evidence_count": evidence_count,
+        "evidence_digest_sha256": evidence_digest,
+    }
+
+
+def _validate_saturn_exit_unlocks_validators(
+    raw_entries: Any,
+    *,
+    validator_count: int,
+    exiting_count: int,
+    locked_count: int,
+    max_pubkeys: int,
+    label: str,
+) -> int:
+    if not isinstance(raw_entries, list):
+        raise ValueError(f"{label} must be a list")
+    if exiting_count == 0 and locked_count == 0:
+        if raw_entries:
+            raise ValueError(f"{label} must be empty when exiting and locked counts are 0")
+        return 0
+    prev_vid = -1
+    exiting_seen = 0
+    locked_seen = 0
+    pubkeys_captured = 0
+    expected_pk = min(len(raw_entries), max_pubkeys)
+    for idx, item in enumerate(raw_entries):
+        ilabel = f"{label}[{idx}]"
+        if not isinstance(item, dict) or set(item) != _SATURN_EXIT_UNLOCKS_VALIDATOR_KEYS:
+            raise ValueError(f"{ilabel} must carry exact validator keys")
+        vid = _reth_req_nonneg_int(item, "validator_id", ilabel)
+        if vid >= validator_count or vid <= prev_vid:
+            raise ValueError(f"{ilabel}.validator_id invalid or unsorted")
+        is_exiting = _reth_req_bool(item, "exiting", ilabel)
+        is_locked = _reth_req_bool(item, "locked", ilabel)
+        if not (is_exiting or is_locked):
+            raise ValueError(f"{ilabel} must be exiting or locked")
+        _reth_req_uint_str(item, "exit_balance", ilabel)
+        _reth_req_uint_str(item, "withdrawable_epoch", ilabel)
+        pk = item.get("pubkey_hex")
+        if idx < expected_pk:
+            if type(pk) is not str or _PUBKEY48_RE.fullmatch(pk) is None or pk == _ZERO_PUBKEY48:
+                raise ValueError(f"{ilabel}.pubkey_hex must be non-zero 48-byte lowercase hex")
+            pubkeys_captured += 1
+        elif pk is not None:
+            raise ValueError(f"{ilabel}.pubkey_hex must be null beyond max_pubkeys_per_megapool")
+        if is_exiting:
+            exiting_seen += 1
+        if is_locked:
+            locked_seen += 1
+        prev_vid = vid
+    if exiting_seen != exiting_count or locked_seen != locked_count:
+        raise ValueError(f"{label} exiting/locked counts disagree with megapool state")
+    return pubkeys_captured
+
+
+def _ingest_reth_saturn_exit_unlocks(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth saturn exit unlocks"
+    )
+    _require_nested_non_authority(doc, "reth saturn exit unlocks", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth saturn exit unlocks")
+    label = "reth_saturn_exit_unlocks"
+    if doc.get("schema") != _SATURN_EXIT_UNLOCKS_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_SATURN_EXIT_UNLOCKS_SCHEMA!r}")
+
+    prov = _validate_saturn_exit_unlocks_provenance(doc.get("provenance"), f"{label}.provenance")
+    if "evidence" in doc:
+        raw_ev = doc["evidence"]
+        if (
+            not isinstance(raw_ev, list)
+            or len(raw_ev) != prov["evidence_count"]
+            or sha256_hex(canonical_json(raw_ev)) != prov["evidence_digest_sha256"]
+        ):
+            raise ValueError(f"{label}.evidence conflicts with provenance evidence digest/count")
+
+    raw_summary = doc.get("summary")
+    raw_watched = doc.get("watched_megapools")
+    raw_events = doc.get("unlock_events")
+    if not isinstance(raw_summary, dict) or set(raw_summary) != _SATURN_EXIT_UNLOCKS_SUMMARY_KEYS:
+        raise ValueError(f"{label}.summary must carry exact summary keys")
+    if not isinstance(raw_watched, list) or len(raw_watched) > _SATURN_EXIT_UNLOCKS_MAX_WATCHED:
+        raise ValueError(f"{label}.watched_megapools invalid")
+    if not isinstance(raw_events, list):
+        raise ValueError(f"{label}.unlock_events must be a list")
+    if not raw_watched and prov["log_scan_blocks"] != 0:
+        raise ValueError(f"{label} log_scan_blocks must be 0 when watched_megapools is empty")
+
+    block_number = prov["block_number"]
+    baseline_block = prov["baseline_block_number"]
+    mp_gas = prov["megapool_gas_cost"]
+    max_pk = prov["max_pubkeys_per_megapool"]
+
+    seen_addrs: set[str] = set()
+    prev_sort: tuple[int, int, int, str] | None = None
+    watched_out: list[dict[str, Any]] = []
+    still_locked = 0
+    unlocked_callable = 0
+    unlocked_swept = 0
+    total_exiting = 0
+    total_pubkeys = 0
+    locked_dist_sum = 0
+    locked_proto_sum = 0
+    callable_proto_sum = 0
+    total_proto_delta = 0
+
+    for idx, row in enumerate(raw_watched):
+        rlabel = f"{label}.watched_megapools[{idx}]"
+        if not isinstance(row, dict) or set(row) != _SATURN_EXIT_UNLOCKS_WATCHED_RAW_KEYS:
+            raise ValueError(f"{rlabel} must carry exact watched megapool keys")
+        addr = row.get("address")
+        if (
+            type(addr) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(addr) is None
+            or addr == _DEPOSIT_PROBE_ZERO_ADDR
+            or addr in seen_addrs
+        ):
+            raise ValueError(f"{rlabel}.address invalid or duplicate")
+        node_addr = row.get("node_address")
+        if node_addr is not None and (
+            type(node_addr) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(node_addr) is None
+            or node_addr == _DEPOSIT_PROBE_ZERO_ADDR
+        ):
+            raise ValueError(f"{rlabel}.node_address invalid")
+
+        eth_s = _reth_req_uint_str(row, "eth_balance_wei", rlabel)
+        dist_s = _reth_req_uint_str(row, "distributable_balance_wei", rlabel)
+        proto_s = _reth_req_uint_str(row, "protocol_share_eth_wei", rlabel)
+        ref_s = _reth_req_uint_str(row, "refund_value_wei", rlabel)
+        debt_s = _reth_req_uint_str(row, "debt_wei", rlabel)
+        be_s = _reth_req_uint_str(row, "breakeven_base_fee_wei", rlabel)
+        active_cnt = _reth_req_nonneg_int(row, "active_validator_count", rlabel)
+        val_cnt = _reth_req_nonneg_int(row, "validator_count", rlabel)
+        exiting_cnt = _reth_req_nonneg_int(row, "exiting_validator_count", rlabel)
+        locked_cnt = _reth_req_nonneg_int(row, "locked_validator_count", rlabel)
+        gas_cost = _reth_req_nonneg_int(row, "gas_cost", rlabel)
+        status = row.get("status")
+        unlocked_flag = _reth_req_bool(row, "unlocked_since_baseline", rlabel)
+
+        eth_wei = int(eth_s, 10)
+        dist_wei = int(dist_s, 10)
+        proto_wei = int(proto_s, 10)
+        if not (0 <= proto_wei <= dist_wei <= eth_wei):
+            raise ValueError(f"{rlabel} invalid reward hierarchy")
+        if (
+            val_cnt > _SATURN_EXIT_UNLOCKS_MAX_VALIDATORS
+            or active_cnt > val_cnt
+            or exiting_cnt > val_cnt
+            or locked_cnt > val_cnt
+        ):
+            raise ValueError(f"{rlabel} validator count out of bounds")
+        if gas_cost != mp_gas:
+            raise ValueError(f"{rlabel}.gas_cost must equal provenance.megapool_gas_cost")
+        if int(be_s, 10) != (proto_wei * 100) // (10_000 * gas_cost):
+            raise ValueError(f"{rlabel}.breakeven_base_fee_wei mismatch")
+        if type(status) is not str or status not in _SATURN_EXIT_UNLOCKS_STATUSES:
+            raise ValueError(f"{rlabel}.status invalid")
+
+        base_exit = row.get("baseline_exiting_validator_count")
+        base_pend = row.get("baseline_pending_rewards_wei")
+        base_proto = row.get("baseline_protocol_share_eth_wei")
+        blk_elapsed = row.get("blocks_elapsed")
+        pend_delta = row.get("pending_rewards_delta_wei")
+        proto_delta = row.get("protocol_share_delta_wei")
+        exit_delta = row.get("exiting_validator_count_delta")
+        vel_s = row.get("protocol_share_per_1000_blocks_wei")
+        base_bundle = (
+            base_exit,
+            base_pend,
+            base_proto,
+            blk_elapsed,
+            pend_delta,
+            proto_delta,
+            exit_delta,
+        )
+        if all(x is None for x in base_bundle):
+            if vel_s is not None or unlocked_flag is not False:
+                raise ValueError(f"{rlabel} conflicting null baseline fields")
+            checked_base_exit: int | None = None
+            checked_base_pend: str | None = None
+            checked_base_proto: str | None = None
+            checked_elapsed: int | None = None
+            checked_pend_delta: str | None = None
+            checked_proto_delta: str | None = None
+            checked_exit_delta: int | None = None
+            checked_vel: str | None = None
+        elif all(x is not None for x in base_bundle):
+            if baseline_block is None:
+                raise ValueError(f"{rlabel} has baseline fields without provenance baseline_block")
+            checked_base_exit = _reth_req_nonneg_int(
+                row, "baseline_exiting_validator_count", rlabel
+            )
+            if checked_base_exit < 1:
+                raise ValueError(f"{rlabel}.baseline_exiting_validator_count must be >= 1")
+            checked_base_pend = _reth_req_uint_str(row, "baseline_pending_rewards_wei", rlabel)
+            checked_base_proto = _reth_req_uint_str(row, "baseline_protocol_share_eth_wei", rlabel)
+            checked_elapsed = _reth_req_nonneg_int(row, "blocks_elapsed", rlabel)
+            if checked_elapsed != block_number - baseline_block:
+                raise ValueError(f"{rlabel}.blocks_elapsed mismatch")
+            checked_pend_delta = _reth_req_signed_int_str(row, "pending_rewards_delta_wei", rlabel)
+            checked_proto_delta = _reth_req_signed_int_str(row, "protocol_share_delta_wei", rlabel)
+            if type(exit_delta) is not int:
+                raise ValueError(f"{rlabel}.exiting_validator_count_delta must be strict int")
+            checked_exit_delta = exit_delta
+            exp_pd = dist_wei - int(checked_base_pend, 10)
+            exp_prd = proto_wei - int(checked_base_proto, 10)
+            if (
+                int(checked_pend_delta, 10) != exp_pd
+                or int(checked_proto_delta, 10) != exp_prd
+                or checked_exit_delta != exiting_cnt - checked_base_exit
+                or unlocked_flag is not (exiting_cnt == 0)
+            ):
+                raise ValueError(f"{rlabel} baseline deltas mismatch")
+            if checked_elapsed == 0:
+                if vel_s is not None:
+                    raise ValueError(f"{rlabel}.protocol_share_per_1000_blocks_wei must be null")
+                checked_vel = None
+            else:
+                checked_vel = _reth_req_signed_int_str(
+                    row, "protocol_share_per_1000_blocks_wei", rlabel
+                )
+                if int(checked_vel, 10) != (exp_prd * 1_000) // checked_elapsed:
+                    raise ValueError(f"{rlabel}.protocol_share_per_1000_blocks_wei mismatch")
+            total_proto_delta += exp_prd
+        else:
+            raise ValueError(f"{rlabel} partial baseline fields")
+
+        exp_status = (
+            "exit_locked"
+            if exiting_cnt > 0
+            else "unlocked_callable"
+            if proto_wei > 0
+            else "unlocked_swept"
+            if (checked_base_exit is not None and checked_base_exit > 0)
+            else "idle"
+        )
+        if status != exp_status:
+            raise ValueError(f"{rlabel}.status expected {exp_status!r}, got {status!r}")
+
+        pk_cnt = _validate_saturn_exit_unlocks_validators(
+            row.get("exiting_validators"),
+            validator_count=val_cnt,
+            exiting_count=exiting_cnt,
+            locked_count=locked_cnt,
+            max_pubkeys=max_pk,
+            label=f"{rlabel}.exiting_validators",
+        )
+
+        rank = 0 if status == "unlocked_callable" else 1 if status == "exit_locked" else 2
+        sort_key = (rank, exiting_cnt, -proto_wei, addr)
+        if prev_sort is not None and not (prev_sort < sort_key):
+            raise ValueError(f"{rlabel} watched_megapools not sorted by unlock imminence")
+        prev_sort = sort_key
+        seen_addrs.add(addr)
+
+        if status == "exit_locked":
+            still_locked += 1
+            locked_dist_sum += dist_wei
+            locked_proto_sum += proto_wei
+        elif status == "unlocked_callable":
+            unlocked_callable += 1
+            callable_proto_sum += proto_wei
+        elif status == "unlocked_swept":
+            unlocked_swept += 1
+        total_exiting += exiting_cnt
+        total_pubkeys += pk_cnt
+
+        watched_out.append(
+            {
+                "address": addr,
+                "node_address": node_addr,
+                "eth_balance_wei": eth_s,
+                "distributable_balance_wei": dist_s,
+                "protocol_share_eth_wei": proto_s,
+                "refund_value_wei": ref_s,
+                "active_validator_count": active_cnt,
+                "validator_count": val_cnt,
+                "exiting_validator_count": exiting_cnt,
+                "locked_validator_count": locked_cnt,
+                "debt_wei": debt_s,
+                "gas_cost": gas_cost,
+                "breakeven_base_fee_wei": be_s,
+                "status": status,
+                "unlocked_since_baseline": unlocked_flag,
+                "baseline_exiting_validator_count": checked_base_exit,
+                "baseline_pending_rewards_wei": checked_base_pend,
+                "baseline_protocol_share_eth_wei": checked_base_proto,
+                "blocks_elapsed": checked_elapsed,
+                "pending_rewards_delta_wei": checked_pend_delta,
+                "protocol_share_delta_wei": checked_proto_delta,
+                "exiting_validator_count_delta": checked_exit_delta,
+                "protocol_share_per_1000_blocks_wei": checked_vel,
+                "pubkeys_captured_count": pk_cnt,
+            }
+        )
+
+    if prov["log_scan_blocks"] == 0 and raw_events:
+        raise ValueError(f"{label}.unlock_events must be empty when log_scan_blocks == 0")
+
+    events_out: list[dict[str, Any]] = []
+    prev_ev: tuple[int, int] | None = None
+    bundled_burns = 0
+    for idx, ev in enumerate(raw_events):
+        elabel = f"{label}.unlock_events[{idx}]"
+        if not isinstance(ev, dict) or set(ev) != _SATURN_EXIT_UNLOCKS_EVENT_KEYS:
+            raise ValueError(f"{elabel} must carry exact unlock event keys")
+        ev_blk = _reth_req_nonneg_int(ev, "block_number", elabel)
+        ev_log_idx = _reth_req_nonneg_int(ev, "log_index", elabel)
+        if (
+            prov["log_from_block"] is None
+            or prov["log_to_block"] is None
+            or not (prov["log_from_block"] <= ev_blk <= prov["log_to_block"])
+        ):
+            raise ValueError(f"{elabel}.block_number outside log scan window")
+        ev_tx = ev.get("tx_hash")
+        if (
+            type(ev_tx) is not str
+            or _DEPOSIT_PROBE_HASH32_RE.fullmatch(ev_tx) is None
+            or ev_tx == _DEPOSIT_PROBE_ZERO_HASH32
+        ):
+            raise ValueError(f"{elabel}.tx_hash invalid")
+        ev_mp = ev.get("megapool_address")
+        if type(ev_mp) is not str or ev_mp not in seen_addrs:
+            raise ValueError(f"{elabel}.megapool_address not in watched_megapools")
+        ev_eth = _reth_req_uint_str(ev, "eth_deposited_wei", elabel)
+        ev_bundled = _reth_req_bool(ev, "same_tx_burn_bundled", elabel)
+        ev_key = (ev_blk, ev_log_idx)
+        if prev_ev is not None and not (prev_ev < ev_key):
+            raise ValueError(f"{elabel} unlock_events not sorted ascending")
+        prev_ev = ev_key
+        if ev_bundled:
+            bundled_burns += 1
+        events_out.append(
+            {
+                "block_number": ev_blk,
+                "log_index": ev_log_idx,
+                "tx_hash": ev_tx,
+                "megapool_address": ev_mp,
+                "eth_deposited_wei": ev_eth,
+                "same_tx_burn_bundled": ev_bundled,
+            }
+        )
+
+    expected_summary = {
+        "watched_count": len(watched_out),
+        "still_exit_locked_count": still_locked,
+        "unlocked_callable_count": unlocked_callable,
+        "unlocked_swept_count": unlocked_swept,
+        "total_exiting_validators": total_exiting,
+        "total_pubkeys_captured": total_pubkeys,
+        "total_locked_distributable_eth_wei": str(locked_dist_sum),
+        "total_locked_protocol_share_eth_wei": str(locked_proto_sum),
+        "total_callable_protocol_share_eth_wei": str(callable_proto_sum),
+        "total_protocol_share_delta_wei": str(total_proto_delta),
+        "unlock_deposit_events_observed": len(events_out),
+        "unlock_same_tx_bundled_burns_observed": bundled_burns,
+    }
+    if raw_summary != expected_summary:
+        raise ValueError(f"{label}.summary conflicts with watched_megapools/unlock_events")
+
+    top0 = watched_out[0] if watched_out else None
+    top_imminent: dict[str, Any] | None = (
+        None
+        if top0 is None
+        else {
+            "address": top0["address"],
+            "node_address": top0["node_address"],
+            "exiting_validator_count": top0["exiting_validator_count"],
+            "locked_validator_count": top0["locked_validator_count"],
+            "distributable_balance_wei": top0["distributable_balance_wei"],
+            "protocol_share_eth_wei": top0["protocol_share_eth_wei"],
+            "breakeven_base_fee_wei": top0["breakeven_base_fee_wei"],
+            "status": top0["status"],
+            "unlocked_since_baseline": top0["unlocked_since_baseline"],
+            "protocol_share_delta_wei": top0["protocol_share_delta_wei"],
+            "protocol_share_per_1000_blocks_wei": top0["protocol_share_per_1000_blocks_wei"],
+            "pubkeys_captured_count": top0["pubkeys_captured_count"],
+        }
+    )
+
+    return {
+        "available": True,
+        "schema": _SATURN_EXIT_UNLOCKS_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "provenance": prov,
+        "summary": expected_summary,
+        "top_imminent_unlock": top_imminent,
+        "watched_megapools": watched_out,
+        "unlock_events": events_out,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -8006,6 +8730,8 @@ def run_radar(
     reth_eip4895_probe_json: Path | None = None,
     reth_inflow_taxonomy_json: Path | None = None,
     reth_saturn_scan_json: Path | None = None,
+    reth_whale_exit_split_json: Path | None = None,
+    reth_saturn_exit_unlocks_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -8087,6 +8813,16 @@ def run_radar(
         if reth_saturn_scan_json is not None
         else None
     )
+    reth_whale_exit_split_report = (
+        _ingest_reth_whale_exit_split(reth_whale_exit_split_json)
+        if reth_whale_exit_split_json is not None
+        else None
+    )
+    reth_saturn_exit_unlocks_report = (
+        _ingest_reth_saturn_exit_unlocks(reth_saturn_exit_unlocks_json)
+        if reth_saturn_exit_unlocks_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -8161,6 +8897,10 @@ def run_radar(
         report["reth_inflow_taxonomy"] = reth_inflow_taxonomy_report
     if reth_saturn_scan_report is not None:
         report["reth_saturn_scan"] = reth_saturn_scan_report
+    if reth_whale_exit_split_report is not None:
+        report["reth_whale_exit_split"] = reth_whale_exit_split_report
+    if reth_saturn_exit_unlocks_report is not None:
+        report["reth_saturn_exit_unlocks"] = reth_saturn_exit_unlocks_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -8213,6 +8953,12 @@ def run_radar(
         manifest["reth_inflow_taxonomy_sha256"] = reth_inflow_taxonomy_report["report_sha256"]
     if reth_saturn_scan_report is not None:
         manifest["reth_saturn_scan_sha256"] = reth_saturn_scan_report["report_sha256"]
+    if reth_whale_exit_split_report is not None:
+        manifest["reth_whale_exit_split_sha256"] = reth_whale_exit_split_report["report_sha256"]
+    if reth_saturn_exit_unlocks_report is not None:
+        manifest["reth_saturn_exit_unlocks_sha256"] = reth_saturn_exit_unlocks_report[
+            "report_sha256"
+        ]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -8362,6 +9108,25 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-saturn-inflow-scan.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-whale-exit-split-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional offline 0d whale minipool full-exit split backrun & capital-efficiency "
+            "analysis report JSON (oasis.reth-whale-exit-split-analysis.v1, self-hash verified)."
+        ),
+    )
+    parser.add_argument(
+        "--reth-saturn-exit-unlocks-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional read-only Ethereum Mainnet Saturn-1 Pending validator exit unlock & "
+            "validator-pubkey monitor report JSON "
+            "(oasis.reth-saturn-exit-unlock-probe.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -8393,6 +9158,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_eip4895_probe_json=args.reth_eip4895_probe_json,
             reth_inflow_taxonomy_json=args.reth_inflow_taxonomy_json,
             reth_saturn_scan_json=args.reth_saturn_scan_json,
+            reth_whale_exit_split_json=args.reth_whale_exit_split_json,
+            reth_saturn_exit_unlocks_json=args.reth_saturn_exit_unlocks_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)

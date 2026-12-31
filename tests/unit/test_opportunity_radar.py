@@ -15,6 +15,19 @@ from oasis_agent.fastpath.opportunity_lifecycle import (
     PoolBlockObservation,
     calibrate_pool_lifecycle,
 )
+from oasis_agent.fastpath.reth_split_backtest import (
+    PROBE_SCHEMA as CL_PROBE_SCHEMA,
+)
+from oasis_agent.fastpath.reth_split_backtest import (
+    compute_probe_report_sha256,
+)
+from oasis_agent.fastpath.reth_whale_exit_split import (
+    REPORT_SCHEMA as WHALE_EXIT_SPLIT_SCHEMA,
+)
+from oasis_agent.fastpath.reth_whale_exit_split import (
+    analyze_whale_exit_splits,
+    verify_whale_exit_split_report,
+)
 from oasis_agent.intelligence.eqn_client import EqnClient
 from oasis_agent.intents.uniswapx_client import UniswapXOrderbookClient
 from oasis_agent.models.common import canonical_json, sha256_hex
@@ -48,6 +61,12 @@ from scripts.probe_reth_inflow_taxonomy import (
 )
 from scripts.probe_reth_inflow_taxonomy import (
     verify_inflow_taxonomy_probe_report,
+)
+from scripts.probe_reth_saturn_exit_unlocks import (
+    PROBE_SCHEMA as SATURN_EXIT_UNLOCKS_SCHEMA,
+)
+from scripts.probe_reth_saturn_exit_unlocks import (
+    verify_saturn_exit_unlock_report,
 )
 from scripts.run_opportunity_radar import main as radar_main
 from scripts.run_opportunity_radar import run_radar
@@ -7561,6 +7580,495 @@ def test_opportunity_radar_refuses_tampered_wave48_saturn_scan(
             "--bench-iters",
             "5",
             "--reth-saturn-scan-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave49_whale_exit_split_report() -> dict[str, Any]:
+    """Build a real verified Wave 48 oasis.reth-whale-exit-split-analysis.v1 report."""
+    cl_probe: dict[str, Any] = {
+        "schema": CL_PROBE_SCHEMA,
+        "chain_id": 1,
+        "shadow_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "fault": None,
+        "block": {
+            "block_number": 26_744_162,
+            "block_hash": "0x" + "14" * 32,
+            "parent_hash": "0x" + "cd" * 32,
+            "base_fee_wei": "180903106",
+            "timestamp": 1_798_133_015,
+        },
+        "exchange_rate_wad": "1178845000000000000",
+        "pools": [
+            {
+                "address": "0x553e9c493678d8606d6a5ba284643db2110df823",
+                "effective_cost_wad": "1170225758251795544",
+                "fee_pips": 100,
+                "liquidity": "207231076146990996711",
+                "orientation": "reth_weth",
+                "spot_rate_wad": "1170108735675970363",
+                "sqrt_price_x96": "85702342881059841580779280873",
+                "status": "ok",
+                "tick": 1571,
+                "tick_spacing": 1,
+                "usable": True,
+                "venue": "univ3_100",
+            },
+            {
+                "address": "0x00000000000014aa86c5d3c41765bb24e11bd701",
+                "effective_cost_wad": "1171956018363864356",
+                "fee_u64": "9223372036854775",
+                "fixed_sqrt_ratio_x128": "314407131969620132676481290300135833600",
+                "liquidity": "2998579885061731080014",
+                "orientation": "eth_reth",
+                "pool_id": "0x964a1828ae0e55c939c302b3647a65d77f93f950f14723c0ddbc9e7479758116",
+                "spot_rate_wad": "1171370040354682423",
+                "sqrt_ratio_raw": "38107944355029531064202071734",
+                "status": "ok",
+                "tick": -158175,
+                "tick_spacing": 1000,
+                "usable": True,
+                "venue": "ekubo_eth_reth_964a1828",
+            },
+        ],
+        "tick_deltas_by_venue": {
+            "ekubo_eth_reth_964a1828": [
+                {"tick": -165000, "liquidity_net": "663471091074101103983"},
+                {"tick": -164000, "liquidity_net": "1231518171624183143352"},
+                {"tick": -162000, "liquidity_net": "107122770778636906343"},
+            ],
+            "univ3_100": [
+                {"tick": 1572, "liquidity_net": "-207230842049758324360"},
+                {"tick": 1604, "liquidity_net": "467414764884382081086822"},
+                {"tick": 1609, "liquidity_net": "-467414764884382081086822"},
+            ],
+        },
+    }
+    cl_probe["report_sha256"] = compute_probe_report_sha256(cl_probe)
+    report = analyze_whale_exit_splits(
+        cl_probe=cl_probe,
+        exit_deposits_eth_wei=[24_004_459_000_000_000_000, 24_000_000_000_000_000_000],
+        base_fees_wei=(50_000_000, 500_000_000),
+        inventory_caps_reth_wei=(1_230_000_000_000_000_000, 25 * 10**18),
+    )
+    assert verify_whale_exit_split_report(report)
+    return report
+
+
+def _sample_wave49_saturn_exit_unlocks_body() -> dict[str, Any]:
+    """Build an unsealed Wave 49 oasis.reth-saturn-exit-unlock-probe.v1 report body."""
+    eth = 10**18
+    mp_gas = SATURN_DEFAULT_MP_GAS
+    blk = 26_748_000
+    base_blk = 26_747_000
+    blk_hash = "0x" + sha256_hex(b"w49-unlock-blk-26748000")
+    base_hash = "0x" + sha256_hex(b"w49-base-blk-26747000")
+    base_sha = sha256_hex(b"w49-base-saturn-scan")
+    evidence = [
+        {
+            "id": i,
+            "stage": "probe",
+            "method": "eth_call" if i >= 4 else "eth_getBlockByNumber",
+            "status_code": 200,
+            "request_sha256": sha256_hex(f"w49-unlk-req-{i}".encode()),
+            "response_sha256": sha256_hex(f"w49-unlk-resp-{i}".encode()),
+        }
+        for i in range(1, 7)
+    ]
+    pk1 = "0x" + "ab" * 48
+    pk2 = "0x" + "cd" * 48
+    mp_call = "0x0000000000000000000000000000000000002003"
+    mp_lock = "0x0000000000000000000000000000000000002001"
+    mp_swept = "0x0000000000000000000000000000000000002004"
+
+    def _be(proto: int) -> str:
+        return str((proto * 100) // (10_000 * mp_gas))
+
+    return {
+        "schema": SATURN_EXIT_UNLOCKS_SCHEMA,
+        "provenance": {
+            "chain_id": 1,
+            "rpc_url_redacted": "https://ethereum-rpc.publicnode.com",
+            "reth_address": RETH_TOKEN_ADDRESS,
+            "multicall3_address": MULTICALL3_ADDRESS,
+            "block_number": blk,
+            "block_hash": blk_hash,
+            "block_timestamp": 1_795_400_000,
+            "base_fee_per_gas_wei": "100000000",
+            "baseline_scan_schema": SATURN_SCAN_SCHEMA,
+            "baseline_scan_sha256": base_sha,
+            "baseline_block_number": base_blk,
+            "baseline_block_hash": base_hash,
+            "log_from_block": base_blk + 1,
+            "log_to_block": blk,
+            "log_scan_blocks": 1_000,
+            "megapool_gas_cost": mp_gas,
+            "validator_batch_size": 128,
+            "max_pubkeys_per_megapool": 64,
+            "requests_used": 6,
+            "rpc_cost_usd_micros": 0,
+            "evidence_count": 6,
+            "evidence_digest_sha256": sha256_hex(canonical_json(evidence)),
+        },
+        "summary": {
+            "watched_count": 3,
+            "still_exit_locked_count": 1,
+            "unlocked_callable_count": 1,
+            "unlocked_swept_count": 1,
+            "total_exiting_validators": 2,
+            "total_pubkeys_captured": 2,
+            "total_locked_distributable_eth_wei": str(7 * eth),
+            "total_locked_protocol_share_eth_wei": str(6 * eth),
+            "total_callable_protocol_share_eth_wei": str(43 * eth // 10),
+            "total_protocol_share_delta_wei": str(-17 * eth // 10),
+            "unlock_deposit_events_observed": 1,
+            "unlock_same_tx_bundled_burns_observed": 1,
+        },
+        "watched_megapools": [
+            {
+                "address": mp_call,
+                "node_address": "0x0000000000000000000000000000000000001003",
+                "eth_balance_wei": str(55 * eth // 10),
+                "distributable_balance_wei": str(55 * eth // 10),
+                "protocol_share_eth_wei": str(43 * eth // 10),
+                "refund_value_wei": "0",
+                "active_validator_count": 3,
+                "validator_count": 3,
+                "exiting_validator_count": 0,
+                "locked_validator_count": 0,
+                "debt_wei": "0",
+                "gas_cost": mp_gas,
+                "breakeven_base_fee_wei": _be(43 * eth // 10),
+                "status": "unlocked_callable",
+                "unlocked_since_baseline": True,
+                "baseline_exiting_validator_count": 2,
+                "baseline_pending_rewards_wei": str(5 * eth),
+                "baseline_protocol_share_eth_wei": str(4 * eth),
+                "blocks_elapsed": 1_000,
+                "pending_rewards_delta_wei": str(5 * eth // 10),
+                "protocol_share_delta_wei": str(3 * eth // 10),
+                "exiting_validator_count_delta": -2,
+                "protocol_share_per_1000_blocks_wei": str(3 * eth // 10),
+                "exiting_validators": [],
+            },
+            {
+                "address": mp_lock,
+                "node_address": "0x0000000000000000000000000000000000001001",
+                "eth_balance_wei": str(8 * eth),
+                "distributable_balance_wei": str(7 * eth),
+                "protocol_share_eth_wei": str(6 * eth),
+                "refund_value_wei": str(1 * eth),
+                "active_validator_count": 2,
+                "validator_count": 4,
+                "exiting_validator_count": 2,
+                "locked_validator_count": 0,
+                "debt_wei": "0",
+                "gas_cost": mp_gas,
+                "breakeven_base_fee_wei": _be(6 * eth),
+                "status": "exit_locked",
+                "unlocked_since_baseline": False,
+                "baseline_exiting_validator_count": 3,
+                "baseline_pending_rewards_wei": str(6 * eth),
+                "baseline_protocol_share_eth_wei": str(5 * eth),
+                "blocks_elapsed": 1_000,
+                "pending_rewards_delta_wei": str(1 * eth),
+                "protocol_share_delta_wei": str(1 * eth),
+                "exiting_validator_count_delta": -1,
+                "protocol_share_per_1000_blocks_wei": str(1 * eth),
+                "exiting_validators": [
+                    {
+                        "validator_id": 1,
+                        "pubkey_hex": pk1,
+                        "exiting": True,
+                        "locked": False,
+                        "exit_balance": "32000000000",
+                        "withdrawable_epoch": "410000",
+                    },
+                    {
+                        "validator_id": 3,
+                        "pubkey_hex": pk2,
+                        "exiting": True,
+                        "locked": False,
+                        "exit_balance": "32000000000",
+                        "withdrawable_epoch": "410050",
+                    },
+                ],
+            },
+            {
+                "address": mp_swept,
+                "node_address": "0x0000000000000000000000000000000000001004",
+                "eth_balance_wei": "0",
+                "distributable_balance_wei": "0",
+                "protocol_share_eth_wei": "0",
+                "refund_value_wei": "0",
+                "active_validator_count": 2,
+                "validator_count": 2,
+                "exiting_validator_count": 0,
+                "locked_validator_count": 0,
+                "debt_wei": "0",
+                "gas_cost": mp_gas,
+                "breakeven_base_fee_wei": "0",
+                "status": "unlocked_swept",
+                "unlocked_since_baseline": True,
+                "baseline_exiting_validator_count": 1,
+                "baseline_pending_rewards_wei": str(4 * eth),
+                "baseline_protocol_share_eth_wei": str(3 * eth),
+                "blocks_elapsed": 1_000,
+                "pending_rewards_delta_wei": str(-4 * eth),
+                "protocol_share_delta_wei": str(-3 * eth),
+                "exiting_validator_count_delta": -1,
+                "protocol_share_per_1000_blocks_wei": str(-3 * eth),
+                "exiting_validators": [],
+            },
+        ],
+        "unlock_events": [
+            {
+                "block_number": base_blk + 500,
+                "log_index": 7,
+                "tx_hash": "0x" + "77" * 32,
+                "megapool_address": mp_swept,
+                "eth_deposited_wei": str(3 * eth),
+                "same_tx_burn_bundled": True,
+            }
+        ],
+        "evidence": evidence,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def test_opportunity_radar_ingests_wave49_16th_and_17th_artifacts_and_preserves_legacy_omission(
+    tmp_path: Path,
+) -> None:
+    """Wave 49 16th (whale split) & 17th (exit unlocks) sealed artifacts embed cleanly."""
+    wes_sealed = _sample_wave49_whale_exit_split_report()
+    wes_path = tmp_path / "whale_exit_split.json"
+    wes_path.write_bytes(canonical_json(wes_sealed) + b"\n")
+
+    seu_raw = _seal_report(_sample_wave49_saturn_exit_unlocks_body())
+    seu_sealed = json.loads(seu_raw)
+    assert verify_saturn_exit_unlock_report(seu_sealed)
+    seu_path = tmp_path / "saturn_exit_unlocks.json"
+    seu_path.write_bytes(seu_raw)
+
+    now_ms = 1_795_400_000_000
+    out_with = tmp_path / "radar_with_w49"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_with),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+            "--reth-whale-exit-split-json",
+            str(wes_path),
+            "--reth-saturn-exit-unlocks-json",
+            str(seu_path),
+        ]
+    )
+    assert code == 0
+
+    report = json.loads((out_with / "radar_report.json").read_bytes())
+    manifest = json.loads((out_with / "evidence_manifest.json").read_bytes())
+    assert manifest["reth_whale_exit_split_sha256"] == wes_sealed["report_sha256"]
+    assert manifest["reth_saturn_exit_unlocks_sha256"] == seu_sealed["report_sha256"]
+
+    wes = report["reth_whale_exit_split"]
+    assert wes["available"] is True
+    assert wes["schema"] == WHALE_EXIT_SPLIT_SCHEMA
+    assert wes["report_sha256"] == wes_sealed["report_sha256"]
+    assert wes["summary"]["events_modeled"] == 2
+    assert wes["summary"]["total_regime_cells"] == 4
+    assert wes["summary"]["wsteth_two_hop_enabled"] is False
+    assert wes["execution_eligible"] is False
+    assert wes["release_permitted"] is False
+    assert wes["promotion_evaluated"] is False
+    assert wes["counts_toward_direct_5bps_gate"] is False
+
+    seu = report["reth_saturn_exit_unlocks"]
+    assert seu["available"] is True
+    assert seu["schema"] == SATURN_EXIT_UNLOCKS_SCHEMA
+    assert seu["report_sha256"] == seu_sealed["report_sha256"]
+    assert seu["summary"]["watched_count"] == 3
+    assert seu["summary"]["still_exit_locked_count"] == 1
+    assert seu["summary"]["unlocked_callable_count"] == 1
+    assert seu["summary"]["unlocked_swept_count"] == 1
+    assert seu["summary"]["total_exiting_validators"] == 2
+    assert seu["summary"]["total_pubkeys_captured"] == 2
+    assert seu["summary"]["unlock_deposit_events_observed"] == 1
+    assert seu["top_imminent_unlock"]["status"] == "unlocked_callable"
+    assert seu["top_imminent_unlock"]["address"] == "0x0000000000000000000000000000000000002003"
+    assert seu["execution_eligible"] is False
+    assert seu["release_permitted"] is False
+    assert seu["promotion_evaluated"] is False
+    assert seu["counts_toward_direct_5bps_gate"] is False
+
+    # Omission backward compatibility.
+    out_without = tmp_path / "radar_without_w49"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_without),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+            ]
+        )
+        == 0
+    )
+    rep_omitted = json.loads((out_without / "radar_report.json").read_bytes())
+    man_omitted = json.loads((out_without / "evidence_manifest.json").read_bytes())
+    assert "reth_whale_exit_split" not in rep_omitted
+    assert "reth_whale_exit_split_sha256" not in man_omitted
+    assert "reth_saturn_exit_unlocks" not in rep_omitted
+    assert "reth_saturn_exit_unlocks_sha256" not in man_omitted
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_direct_gate",
+        "nonzero_rpc_cost",
+        "float_events",
+        "bad_events_modeled",
+        "bad_split_beats_cells",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave49_whale_exit_split(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    sealed = copy.deepcopy(_sample_wave49_whale_exit_split_report())
+    artifact_path = tmp_path / f"bad_w49_wes_{tamper_case}.json"
+    if tamper_case == "float_events":
+        raw = canonical_json(sealed)
+        artifact_path.write_bytes(raw.replace(b'"events_modeled":2', b'"events_modeled":2.5'))
+    elif tamper_case == "bad_sha256":
+        sealed["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(sealed))
+    else:
+        body = {k: v for k, v in sealed.items() if k != "report_sha256"}
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-whale-exit-split-analysis.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "nonzero_rpc_cost":
+            body["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "bad_events_modeled":
+            body["summary"]["events_modeled"] = 3
+        elif tamper_case == "bad_split_beats_cells":
+            body["summary"]["optimal_inventory_cap_inflection_point"][
+                "multivenue_split_beats_single_cells"
+            ] = 99
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w49_wes_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795400000000",
+            "--bench-iters",
+            "5",
+            "--reth-whale-exit-split-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_direct_gate",
+        "float_requests",
+        "nonzero_rpc_cost",
+        "bad_evidence_digest",
+        "bad_sort_order",
+        "bad_velocity",
+        "bad_pubkey",
+        "bad_summary_delta",
+        "bad_unlock_event_mp",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave49_saturn_exit_unlocks(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = copy.deepcopy(_sample_wave49_saturn_exit_unlocks_body())
+    artifact_path = tmp_path / f"bad_w49_seu_{tamper_case}.json"
+    if tamper_case == "float_requests":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(raw.replace(b'"requests_used":6', b'"requests_used":6.5'))
+    elif tamper_case == "bad_sha256":
+        sealed = json.loads(_seal_report(body))
+        sealed["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(sealed))
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-saturn-exit-unlock-probe.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "nonzero_rpc_cost":
+            body["provenance"]["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "bad_evidence_digest":
+            body["provenance"]["evidence_digest_sha256"] = "f" * 64
+        elif tamper_case == "bad_sort_order":
+            body["watched_megapools"].reverse()
+        elif tamper_case == "bad_velocity":
+            body["watched_megapools"][0]["protocol_share_per_1000_blocks_wei"] = "1"
+        elif tamper_case == "bad_pubkey":
+            body["watched_megapools"][1]["exiting_validators"][0]["pubkey_hex"] = "0x" + "0" * 96
+        elif tamper_case == "bad_summary_delta":
+            body["summary"]["total_protocol_share_delta_wei"] = "0"
+        elif tamper_case == "bad_unlock_event_mp":
+            body["unlock_events"][0]["megapool_address"] = (
+                "0x0000000000000000000000000000000000009999"
+            )
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w49_seu_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795400000000",
+            "--bench-iters",
+            "5",
+            "--reth-saturn-exit-unlocks-json",
             str(artifact_path),
         ]
     )
