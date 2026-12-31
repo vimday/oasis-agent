@@ -1447,6 +1447,90 @@ const dualDeepMbSummaryKeys = [
   "architectural_verdict",
   "architectural_verdict_rationale",
 ];
+const dualDeepShadowCaptureModes = new Set([
+  "offline_snapshots",
+  "live_same_block_multicall3",
+]);
+const dualDeepShadowComputeBackends = new Set([
+  "rust_compiled_ffi",
+  "python_fallback",
+]);
+const dualDeepShadowBribePolicies = new Set([
+  "tx2_backloaded_full",
+  "tx2_backloaded_solvent_split",
+  "single_tx_full",
+  "none",
+]);
+const dualDeepShadowSectionKeys = [
+  "available",
+  "schema",
+  "disclaimer",
+  "shadow_only",
+  "unsigned_only",
+  "raw_signed_tx_present",
+  "broadcast_attempted",
+  "rpc_cost_usd_micros",
+  "execution_eligible",
+  "release_permitted",
+  "promotion_evaluated",
+  "counts_toward_direct_5bps_gate",
+  "block_binding",
+  "provenance",
+  "parameters",
+  "plan",
+  "anti_self_bid_ledger",
+  "shadow_bundle",
+  "telemetry",
+  "report_sha256",
+  "summary",
+];
+const dualDeepShadowSummaryKeys = [
+  "chain_id",
+  "block_number",
+  "block_hash",
+  "same_block_verified",
+  "effective_base_fee_wei",
+  "exchange_rate_wad",
+  "deadline",
+  "capture_mode",
+  "capture_requests_used",
+  "rpc_cost_usd_micros",
+  "compute_backend",
+  "rust_kernel_used",
+  "python_parity_verified",
+  "surge_deposit_eth_wei",
+  "selected_plan",
+  "tx_count",
+  "selected_net_profit_wei",
+  "dual_2tx_gain_vs_incumbent_wei",
+  "incumbent_single_tx_route",
+  "ekubo_share_bps",
+  "wsteth_share_bps",
+  "policy_max_bribe_wei",
+  "bribe_allocation_policy",
+  "total_bribe_wei",
+  "disjoint_pools_verified",
+  "pool_intersection_count",
+  "anti_self_bid_passed",
+  "self_bid_collisions_admitted",
+  "total_estimated_gas",
+  "total_calldata_bytes",
+  "bundle_calldata_sha256",
+  "skip_reason",
+  "unsigned_only",
+  "raw_signed_tx_present",
+  "broadcast_attempted",
+  "rust_plan_us",
+  "ledger_admit_us",
+  "calldata_encode_us",
+  "total_compute_us",
+];
+const dualDeepShadowTelemetryKeys = [
+  "rust_plan_us",
+  "calldata_encode_us",
+  "ledger_admit_us",
+  "total_compute_us",
+];
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -1483,6 +1567,24 @@ function isNonNegIntOrUintStr(value) {
 
 function isPosIntOrUintStr(value) {
   return isPosSafeInt(value) || (typeof value === "string" && posUintStrPattern.test(value));
+}
+
+function isSignedIntOrIntStr(value) {
+  return Number.isSafeInteger(value) || isSignedIntStr(value);
+}
+
+function hasUnlockedNestedAuthority(value) {
+  if (Array.isArray(value)) return value.some(hasUnlockedNestedAuthority);
+  if (!isPlainObject(value)) return false;
+  for (const flag of [
+    "execution_eligible",
+    "release_permitted",
+    "promotion_evaluated",
+    "counts_toward_direct_5bps_gate",
+  ]) {
+    if (Object.hasOwn(value, flag) && value[flag] !== false) return true;
+  }
+  return Object.values(value).some(hasUnlockedNestedAuthority);
 }
 
 function hasExactKeys(obj, keys) {
@@ -6856,6 +6958,294 @@ function isValidDualDeepMultiblock(section) {
   );
 }
 
+function isValidDualDeepShadowBundle(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (hasUnlockedNestedAuthority(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.disclaimer == null &&
+      section.report_sha256 == null &&
+      section.shadow_only == null &&
+      section.unsigned_only == null &&
+      section.raw_signed_tx_present == null &&
+      section.broadcast_attempted == null &&
+      section.rpc_cost_usd_micros == null &&
+      section.block_binding == null &&
+      section.provenance == null &&
+      section.parameters == null &&
+      section.plan == null &&
+      section.anti_self_bid_ledger == null &&
+      section.shadow_bundle == null &&
+      section.telemetry == null &&
+      section.summary == null;
+  }
+  if (
+    !hasExactKeys(section, dualDeepShadowSectionKeys) ||
+    section.schema !== "oasis.reth-dual-deep-2tx-shadow-bundle.v1" ||
+    typeof section.disclaimer !== "string" ||
+    section.disclaimer.trim() === "" ||
+    !isSha256(section.report_sha256) ||
+    section.shadow_only !== true ||
+    section.unsigned_only !== true ||
+    section.raw_signed_tx_present !== false ||
+    section.broadcast_attempted !== false ||
+    section.rpc_cost_usd_micros !== 0
+  ) {
+    return false;
+  }
+
+  const blk = section.block_binding;
+  const prov = section.provenance;
+  const params = section.parameters;
+  const plan = section.plan;
+  const ledger = section.anti_self_bid_ledger;
+  const bundle = section.shadow_bundle;
+  const tel = section.telemetry;
+  const s = section.summary;
+
+  if (
+    !isPlainObject(blk) ||
+    blk.chain_id !== 1 ||
+    !isPosSafeInt(blk.block_number) ||
+    typeof blk.block_hash !== "string" ||
+    !lowerHash32Pattern.test(blk.block_hash) ||
+    blk.block_hash === depositProbeZeroHash32 ||
+    blk.same_block_verified !== true ||
+    !isNonNegIntOrUintStr(blk.effective_base_fee_wei) ||
+    !isPosIntOrUintStr(blk.exchange_rate_wad) ||
+    !isPosSafeInt(blk.deadline)
+  ) {
+    return false;
+  }
+  if (
+    !isPlainObject(prov) ||
+    typeof prov.capture_mode !== "string" ||
+    !dualDeepShadowCaptureModes.has(prov.capture_mode) ||
+    !isNonNegSafeInt(prov.capture_requests_used) ||
+    (prov.capture_mode === "offline_snapshots" && prov.capture_requests_used !== 0) ||
+    typeof prov.compute_backend !== "string" ||
+    !dualDeepShadowComputeBackends.has(prov.compute_backend) ||
+    typeof prov.rust_kernel_used !== "boolean" ||
+    prov.rust_kernel_used !== (prov.compute_backend === "rust_compiled_ffi") ||
+    typeof prov.python_parity_verified !== "boolean" ||
+    !isSha256(prov.rust_result_sha256) ||
+    !isSha256(prov.plan_sha256)
+  ) {
+    return false;
+  }
+  if (
+    !isPlainObject(params) ||
+    !isPosIntOrUintStr(params.surge_deposit_eth_wei) ||
+    !isNonNegIntOrUintStr(params.base_fee_wei) ||
+    BigInt(params.base_fee_wei) !== BigInt(blk.effective_base_fee_wei) ||
+    !isPosIntOrUintStr(params.min_net_profit_wei)
+  ) {
+    return false;
+  }
+  if (
+    !isLockedNonAuthority(plan) ||
+    plan.schema !== "oasis.reth-dual-deep-2tx-plan.v1" ||
+    plan.shadow_only !== true ||
+    plan.anti_self_bid_passed !== true ||
+    !isSha256(plan.plan_sha256) ||
+    plan.plan_sha256 !== prov.plan_sha256 ||
+    plan.rust_result_sha256 !== prov.rust_result_sha256 ||
+    typeof plan.selected_plan !== "string" ||
+    plan.selected_plan === "" ||
+    !isNonNegSafeInt(plan.tx_count) ||
+    plan.tx_count > 2 ||
+    !isNonNegIntOrUintStr(plan.selected_net_profit_wei) ||
+    !isNonNegIntOrUintStr(plan.policy_max_bribe_wei) ||
+    !isNonNegIntOrUintStr(plan.ekubo_reth_wei) ||
+    !isNonNegIntOrUintStr(plan.wsteth_reth_wei) ||
+    !isNonNegIntOrUintStr(plan.total_reth_wei) ||
+    BigInt(plan.ekubo_reth_wei) + BigInt(plan.wsteth_reth_wei) !== BigInt(plan.total_reth_wei) ||
+    !isBpsInt(plan.ekubo_share_bps) ||
+    !isBpsInt(plan.wsteth_share_bps) ||
+    plan.ekubo_share_bps + plan.wsteth_share_bps !== (BigInt(plan.total_reth_wei) > 0n ? 10_000 : 0) ||
+    typeof plan.incumbent_single_tx_route !== "string" ||
+    plan.incumbent_single_tx_route === "" ||
+    !isNonNegIntOrUintStr(plan.incumbent_single_tx_net_profit_wei) ||
+    typeof plan.dual_2tx_feasible !== "boolean" ||
+    typeof plan.dual_2tx_profitable !== "boolean" ||
+    !isNonNegIntOrUintStr(plan.dual_2tx_net_profit_wei) ||
+    !isSignedIntOrIntStr(plan.dual_2tx_gain_vs_incumbent_wei)
+  ) {
+    return false;
+  }
+  const incProfitable = plan.incumbent_single_tx_route !== "none_profitable";
+  const incNet = BigInt(plan.incumbent_single_tx_net_profit_wei);
+  const dualNet = BigInt(plan.dual_2tx_net_profit_wei);
+  const selectedNet = BigInt(plan.selected_net_profit_wei);
+  const expGain = dualNet - (incProfitable ? incNet : 0n);
+  if (BigInt(plan.dual_2tx_gain_vs_incumbent_wei) !== expGain) return false;
+  if (plan.selected_plan === "dual_deep_sequential_2tx") {
+    if (!plan.dual_2tx_profitable || selectedNet !== dualNet || (incProfitable && dualNet <= incNet)) {
+      return false;
+    }
+  } else if (plan.selected_plan === "none_profitable") {
+    if (selectedNet !== 0n || incProfitable || plan.dual_2tx_profitable) return false;
+  } else if (selectedNet !== incNet || (plan.dual_2tx_profitable && dualNet > incNet)) {
+    return false;
+  }
+
+  if (
+    !isLockedNonAuthority(ledger) ||
+    ledger.disjoint_pools_verified !== true ||
+    !Array.isArray(ledger.tx1_pools) ||
+    ledger.tx1_pools.length !== 1 ||
+    !Array.isArray(ledger.tx2_pools) ||
+    ledger.tx2_pools.length !== 2 ||
+    ledger.tx2_pools.includes(ledger.tx1_pools[0]) ||
+    ledger.pool_intersection_count !== 0 ||
+    !Array.isArray(ledger.pool_intersection) ||
+    ledger.pool_intersection.length !== 0 ||
+    ledger.anti_self_bid_passed !== true ||
+    ledger.self_bid_collisions_admitted !== 0 ||
+    !isPlainObject(ledger.disjoint_leg_admission) ||
+    !isPlainObject(ledger.disjoint_leg_admission.ledger_summary) ||
+    ledger.disjoint_leg_admission.ledger_summary.self_bid_collisions_admitted !== 0 ||
+    !isPlainObject(ledger.incumbent_dominance_check) ||
+    !isPlainObject(ledger.incumbent_dominance_check.ledger_summary) ||
+    ledger.incumbent_dominance_check.ledger_summary.self_bid_collisions_admitted !== 0 ||
+    ledger.incumbent_dominance_check.active_winner_route !== plan.selected_plan
+  ) {
+    return false;
+  }
+
+  if (
+    !isLockedNonAuthority(bundle) ||
+    bundle.selected_plan !== plan.selected_plan ||
+    bundle.unsigned_only !== true ||
+    bundle.raw_signed_tx_present !== false ||
+    bundle.broadcast_attempted !== false ||
+    bundle.shadow_only !== true ||
+    typeof bundle.bribe_allocation_policy !== "string" ||
+    !dualDeepShadowBribePolicies.has(bundle.bribe_allocation_policy) ||
+    !isNonNegSafeInt(bundle.tx_count) ||
+    !Array.isArray(bundle.transactions) ||
+    bundle.transactions.length !== bundle.tx_count ||
+    !isNonNegSafeInt(bundle.total_estimated_gas) ||
+    !isNonNegSafeInt(bundle.total_calldata_bytes) ||
+    !isNonNegIntOrUintStr(bundle.policy_max_bribe_wei) ||
+    BigInt(bundle.policy_max_bribe_wei) !== BigInt(plan.policy_max_bribe_wei) ||
+    !isNonNegIntOrUintStr(bundle.total_bribe_wei)
+  ) {
+    return false;
+  }
+  if (plan.selected_plan === "dual_deep_sequential_2tx") {
+    if (bundle.tx_count !== 2 || bundle.total_calldata_bytes !== 264 || bundle.skip_reason !== null) {
+      return false;
+    }
+  } else if (plan.selected_plan === "ekubo_direct_only") {
+    if (bundle.tx_count !== 1 || bundle.total_calldata_bytes !== 100 || bundle.skip_reason !== null) {
+      return false;
+    }
+  } else if (plan.selected_plan === "wsteth_two_hop_only") {
+    if (bundle.tx_count !== 1 || bundle.total_calldata_bytes !== 164 || bundle.skip_reason !== null) {
+      return false;
+    }
+  } else if (
+    bundle.tx_count !== 0 ||
+    bundle.total_calldata_bytes !== 0 ||
+    bundle.bundle_calldata_sha256 !== null ||
+    typeof bundle.skip_reason !== "string" ||
+    bundle.skip_reason === ""
+  ) {
+    return false;
+  }
+  let txBytesSum = 0;
+  let txBribeSum = 0n;
+  for (const tx of bundle.transactions) {
+    if (
+      !isPlainObject(tx) ||
+      tx.unsigned_only !== true ||
+      tx.raw_signed_tx_present !== false ||
+      !isPosSafeInt(tx.calldata_bytes) ||
+      !isSha256(tx.calldata_sha256) ||
+      !isNonNegIntOrUintStr(tx.bribe_wei)
+    ) {
+      return false;
+    }
+    txBytesSum += tx.calldata_bytes;
+    txBribeSum += BigInt(tx.bribe_wei);
+  }
+  if (txBytesSum !== bundle.total_calldata_bytes || txBribeSum !== BigInt(bundle.total_bribe_wei)) {
+    return false;
+  }
+  if (bundle.tx_count > 0) {
+    if (
+      !isSha256(bundle.bundle_calldata_sha256) ||
+      BigInt(bundle.total_bribe_wei) !== BigInt(plan.policy_max_bribe_wei)
+    ) {
+      return false;
+    }
+  }
+
+  if (
+    !hasExactKeys(tel, dualDeepShadowTelemetryKeys) ||
+    !isNonNegSafeInt(tel.rust_plan_us) ||
+    !isNonNegSafeInt(tel.calldata_encode_us) ||
+    !isNonNegSafeInt(tel.ledger_admit_us) ||
+    !isNonNegSafeInt(tel.total_compute_us) ||
+    tel.total_compute_us < tel.rust_plan_us + tel.calldata_encode_us + tel.ledger_admit_us
+  ) {
+    return false;
+  }
+
+  if (!hasExactKeys(s, dualDeepShadowSummaryKeys)) return false;
+  return (
+    s.chain_id === blk.chain_id &&
+    s.block_number === blk.block_number &&
+    s.block_hash === blk.block_hash &&
+    s.same_block_verified === true &&
+    isUintStr(s.effective_base_fee_wei) &&
+    BigInt(s.effective_base_fee_wei) === BigInt(blk.effective_base_fee_wei) &&
+    typeof s.exchange_rate_wad === "string" &&
+    posUintStrPattern.test(s.exchange_rate_wad) &&
+    BigInt(s.exchange_rate_wad) === BigInt(blk.exchange_rate_wad) &&
+    s.deadline === blk.deadline &&
+    s.capture_mode === prov.capture_mode &&
+    s.capture_requests_used === prov.capture_requests_used &&
+    s.rpc_cost_usd_micros === 0 &&
+    s.compute_backend === prov.compute_backend &&
+    s.rust_kernel_used === prov.rust_kernel_used &&
+    s.python_parity_verified === prov.python_parity_verified &&
+    typeof s.surge_deposit_eth_wei === "string" &&
+    posUintStrPattern.test(s.surge_deposit_eth_wei) &&
+    BigInt(s.surge_deposit_eth_wei) === BigInt(params.surge_deposit_eth_wei) &&
+    s.selected_plan === plan.selected_plan &&
+    s.tx_count === bundle.tx_count &&
+    isUintStr(s.selected_net_profit_wei) &&
+    BigInt(s.selected_net_profit_wei) === selectedNet &&
+    isSignedIntStr(s.dual_2tx_gain_vs_incumbent_wei) &&
+    BigInt(s.dual_2tx_gain_vs_incumbent_wei) === expGain &&
+    s.incumbent_single_tx_route === plan.incumbent_single_tx_route &&
+    s.ekubo_share_bps === plan.ekubo_share_bps &&
+    s.wsteth_share_bps === plan.wsteth_share_bps &&
+    isUintStr(s.policy_max_bribe_wei) &&
+    BigInt(s.policy_max_bribe_wei) === BigInt(plan.policy_max_bribe_wei) &&
+    s.bribe_allocation_policy === bundle.bribe_allocation_policy &&
+    isUintStr(s.total_bribe_wei) &&
+    BigInt(s.total_bribe_wei) === BigInt(bundle.total_bribe_wei) &&
+    s.disjoint_pools_verified === true &&
+    s.pool_intersection_count === 0 &&
+    s.anti_self_bid_passed === true &&
+    s.self_bid_collisions_admitted === 0 &&
+    s.total_estimated_gas === bundle.total_estimated_gas &&
+    s.total_calldata_bytes === bundle.total_calldata_bytes &&
+    s.bundle_calldata_sha256 === bundle.bundle_calldata_sha256 &&
+    s.skip_reason === bundle.skip_reason &&
+    s.unsigned_only === true &&
+    s.raw_signed_tx_present === false &&
+    s.broadcast_attempted === false &&
+    s.rust_plan_us === tel.rust_plan_us &&
+    s.ledger_admit_us === tel.ledger_admit_us &&
+    s.calldata_encode_us === tel.calldata_encode_us &&
+    s.total_compute_us === tel.total_compute_us
+  );
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -6879,6 +7269,7 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_wsteth_pools_snapshot", isValidWstethPoolsSnapshot],
     ["reth_saturn_unlock_calendar", isValidSaturnUnlockCalendar],
     ["reth_dual_deep_multiblock", isValidDualDeepMultiblock],
+    ["reth_dual_deep_shadow_bundle", isValidDualDeepShadowBundle],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -7293,6 +7684,7 @@ function renderRethBurn(rethBurn) {
   const wps = rethBurn.reth_wsteth_pools_snapshot ?? null;
   const suc = rethBurn.reth_saturn_unlock_calendar ?? null;
   const ddmb = rethBurn.reth_dual_deep_multiblock ?? null;
+  const ddsb = rethBurn.reth_dual_deep_shadow_bundle ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -7314,7 +7706,8 @@ function renderRethBurn(rethBurn) {
     dd2?.available ||
     wps?.available ||
     suc?.available ||
-    ddmb?.available
+    ddmb?.available ||
+    ddsb?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -7832,6 +8225,24 @@ function renderRethBurn(rethBurn) {
       {
         label: "Dual-Deep 2-tx Multi-Block (Tail Gain / Gas / CF 1-tx)",
         value: `tail ${formatSignedWeiToEth6(s.worst_case_dual_2tx_gain_wei)}..${formatSignedWeiToEth6(s.best_case_dual_2tx_gain_wei)} ETH · gas ${fmtInt(s.combined_gas_min)}/${fmtInt(s.combined_gas_median)}/${fmtInt(s.combined_gas_max)} · cf_1tx_max=${formatWeiToEth6(s.max_counterfactual_1tx_gas_savings_wei)} ETH (counterfactual_only=${s.counterfactual_only})`,
+      },
+    );
+  }
+  if (ddsb?.available) {
+    const s = ddsb.summary;
+    const calldataShaText = s.bundle_calldata_sha256 ? short(s.bundle_calldata_sha256, 12) : "none";
+    statsCards.push(
+      {
+        label: "Dual-Deep 2-tx Shadow Bundle (Block / Plan / Profit)",
+        value: `blk ${fmtInt(s.block_number)} (${short(s.block_hash, 12)}) · ${s.capture_mode} (${fmtInt(s.capture_requests_used)} RPCs, USD 0) · plan=${s.selected_plan} (${fmtInt(s.tx_count)} tx) · net=${formatWeiToEth6(s.selected_net_profit_wei)} ETH (gain vs ${s.incumbent_single_tx_route}=${formatSignedWeiToEth6(s.dual_2tx_gain_vs_incumbent_wei)} ETH)`,
+      },
+      {
+        label: "Dual-Deep 2-tx Shadow Bundle (Split / Ledger / Calldata)",
+        value: `split ${formatBpsPct(s.ekubo_share_bps)} Ekubo / ${formatBpsPct(s.wsteth_share_bps)} wstETH · AntiSelfBidLedger disjoint=${s.disjoint_pools_verified} (collisions=${fmtInt(s.self_bid_collisions_admitted)}) · ${fmtInt(s.total_calldata_bytes)} B unsigned (hash=${calldataShaText}, unsigned_only=${s.unsigned_only}, raw_signed_tx_present=${s.raw_signed_tx_present}, broadcast_attempted=${s.broadcast_attempted})`,
+      },
+      {
+        label: "Dual-Deep 2-tx Shadow Bundle (Hot-Path Compute)",
+        value: `${s.compute_backend} · total=${fmtInt(s.total_compute_us)} µs (rust_plan_us=${fmtInt(s.rust_plan_us)}, ledger_admit_us=${fmtInt(s.ledger_admit_us)}, calldata_encode_us=${fmtInt(s.calldata_encode_us)}) · bribe=${formatWeiToEth6(s.total_bribe_wei)} ETH (${s.bribe_allocation_policy})`,
       },
     );
   }
@@ -9135,6 +9546,63 @@ function renderRethBurn(rethBurn) {
       detailLines.push("Dual-Deep 2-tx Multi-Block Replay: Not loaded");
       tableRows.push([
         esc("Dual-Deep 2-tx Multi-Block Replay"),
+        badgeHtml("Not loaded"),
+        esc("Not loaded"),
+      ]);
+    }
+
+    if (ddsb?.available) {
+      const s = ddsb.summary;
+      const calldataShaText = s.bundle_calldata_sha256 ? short(s.bundle_calldata_sha256, 12) : "none";
+      const ddsbPlanText = [
+        `block=${fmtInt(s.block_number)} (${short(s.block_hash, 12)})`,
+        `capture=${s.capture_mode} (${fmtInt(s.capture_requests_used)} RPCs, USD 0)`,
+        `plan=${s.selected_plan} (${fmtInt(s.tx_count)} tx)`,
+        `net=${formatWeiToEth6(s.selected_net_profit_wei)} ETH`,
+        `gain_vs_${s.incumbent_single_tx_route}=${formatSignedWeiToEth6(s.dual_2tx_gain_vs_incumbent_wei)} ETH`,
+        `split=${formatBpsPct(s.ekubo_share_bps)} Ekubo / ${formatBpsPct(s.wsteth_share_bps)} wstETH`,
+      ].join(" · ");
+      const ddsbAuditText = [
+        `AntiSelfBidLedger disjoint_pools_verified=${s.disjoint_pools_verified}`,
+        `self_bid_collisions_admitted=${fmtInt(s.self_bid_collisions_admitted)}`,
+        `calldata=${fmtInt(s.total_calldata_bytes)} B (sha256=${calldataShaText})`,
+        `unsigned_only=${s.unsigned_only}`,
+        `raw_signed_tx_present=${s.raw_signed_tx_present}`,
+        `broadcast_attempted=${s.broadcast_attempted}`,
+        `compute_us: rust_plan_us=${fmtInt(s.rust_plan_us)}, ledger_admit_us=${fmtInt(s.ledger_admit_us)}, calldata_encode_us=${fmtInt(s.calldata_encode_us)}, total_compute_us=${fmtInt(s.total_compute_us)}`,
+      ].join(" · ");
+      detailLines.push(
+        `Dual-Deep 2-tx Shadow Bundle [${shadowNonDirectBadge}] · ${ddsbPlanText} · sha256=${short(ddsb.report_sha256, 12)}`
+      );
+      detailLines.push(`Dual-Deep 2-tx Shadow Bundle Calldata, Ledger & Compute: ${ddsbAuditText}`);
+      tableRows.push(
+        [
+          esc("Dual-Deep 2-tx Shadow Bundle (Block / Plan / Profit)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(s.capture_mode),
+            badgeHtml(s.selected_plan),
+            badgeHtml(`unsigned_only=${s.unsigned_only}`),
+          ].join(" "),
+          `${esc(ddsbPlanText)} · ${digestHtml(ddsb.report_sha256)}`,
+        ],
+        [
+          esc("Dual-Deep 2-tx Shadow Bundle (Calldata / AntiSelfBidLedger / Compute)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`${fmtInt(s.total_calldata_bytes)} B unsigned`),
+            badgeHtml(`collisions=${fmtInt(s.self_bid_collisions_admitted)}`),
+            badgeHtml(`${fmtInt(s.total_compute_us)} µs`),
+          ].join(" "),
+          s.bundle_calldata_sha256
+            ? `${esc(ddsbAuditText)} · ${digestHtml(s.bundle_calldata_sha256)}`
+            : esc(ddsbAuditText),
+        ],
+      );
+    } else if (ddsb !== null) {
+      detailLines.push("Dual-Deep 2-tx Shadow Bundle: Not loaded");
+      tableRows.push([
+        esc("Dual-Deep 2-tx Shadow Bundle"),
         badgeHtml("Not loaded"),
         esc("Not loaded"),
       ]);
