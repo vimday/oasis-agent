@@ -1077,6 +1077,156 @@ _BEACON_COUNTDOWN_MEGAPOOL_KEYS = frozenset(
         "unlock_readiness",
     }
 )
+_DUAL_DEEP_WHALE_SCHEMA = "oasis.reth-dual-deep-whale-split.v1"
+_DUAL_DEEP_WHALE_CURVE_SOURCES = frozenset(
+    {
+        "explicit_pool_snapshot",
+        "quote_table",
+        "osaka_drill_anchored_constant_product",
+    }
+)
+_DUAL_DEEP_WHALE_DEPLOYABLE_WINNERS = frozenset(
+    {
+        "ekubo_direct_only",
+        "wsteth_two_hop_only",
+        "dual_deep_sequential_2tx",
+        "none_profitable",
+    }
+)
+_DUAL_DEEP_WHALE_CF_WINNERS = frozenset(
+    {
+        "ekubo_direct_only",
+        "wsteth_two_hop_only",
+        "dual_deep_sequential_2tx",
+        "dual_deep_atomic_1tx_counterfactual",
+        "none_profitable",
+    }
+)
+_DUAL_DEEP_WHALE_PROVENANCE_KEYS = frozenset(
+    {
+        "chain_id",
+        "cl_probe_block_number",
+        "cl_probe_block_hash",
+        "cl_probe_report_sha256",
+        "effective_exchange_rate_wad",
+        "ekubo_direct_pool_id",
+        "wsteth_curve_source",
+        "wsteth_source_schema",
+        "wsteth_source_sha256",
+        "osaka_whale_drill_report_sha256",
+    }
+)
+_DUAL_DEEP_WHALE_PARAMETERS_KEYS = frozenset(
+    {
+        "surge_deposits_eth_wei",
+        "base_fees_wei",
+        "ekubo_0d_gas",
+        "wsteth_two_hop_0d_gas",
+        "sequential_2tx_gas",
+        "atomic_1tx_counterfactual_gas",
+        "bribe_share_bps",
+        "split_grid_steps",
+    }
+)
+_DUAL_DEEP_WHALE_CAPACITY_KEYS = frozenset(
+    {
+        "max_surge_deposit_eth_wei",
+        "max_surge_burnable_reth_wei",
+        "ekubo_direct_max_fillable_reth_wei",
+        "wsteth_two_hop_max_fillable_reth_wei",
+        "combined_disjoint_max_fillable_reth_wei",
+    }
+)
+_DUAL_DEEP_WHALE_SUMMARY_KEYS = frozenset(
+    {
+        "wsteth_curve_source",
+        "surge_count",
+        "base_fee_count",
+        "total_cells",
+        "winner_deployable_today_counts",
+        "winner_with_counterfactual_1tx_counts",
+        "first_crossover_surge_eth_wei_by_base_fee",
+        "first_counterfactual_1tx_crossover_surge_eth_wei_by_base_fee",
+        "dual_2tx_wins_count",
+        "dual_1tx_wins_count",
+        "counterfactual_1tx_winner_flip_count",
+        "max_dual_2tx_gain_vs_single_wei",
+        "max_dual_1tx_gain_vs_single_wei",
+        "max_atomic_1tx_gas_savings_wei",
+        "max_feasible_1tx_gas_savings_wei",
+        "recommend_1tx_savings_threshold_wei",
+        "recommend_new_1tx_contract_entrypoint",
+        "recommendation_rationale",
+    }
+)
+_DUAL_DEEP_2TX_DRILL_SCHEMA = "oasis.reth-dual-deep-2tx-osaka-drill.v1"
+_DUAL_DEEP_2TX_MAX_SURGES = 16
+_DUAL_DEEP_2TX_WINNERS = frozenset(
+    {
+        "ekubo_direct_only_1tx",
+        "wsteth_two_hop_only_1tx",
+        "dual_deep_sequential_2tx",
+        "none_profitable",
+    }
+)
+_DUAL_DEEP_2TX_PROVENANCE_KEYS = frozenset(
+    {
+        "chain_id",
+        "hardfork",
+        "anvil_backend",
+        "fork_block_number",
+        "fork_block_hash",
+        "state_block_number",
+        "state_block_hash",
+        "execution_base_fee_wei",
+        "exchange_rate_wad",
+        "ekubo_direct_pool_id",
+        "wsteth_leg1_pool_id",
+        "wsteth_leg2_pool_id",
+        "pool_disjointness_verified",
+        "surge_deposits_eth_wei",
+        "base_fees_wei",
+        "bribe_share_bps",
+        "counterfactual_1tx_gas_estimate",
+        "counterfactual_only",
+    }
+)
+_DUAL_DEEP_2TX_SUMMARY_KEYS = frozenset(
+    {
+        "all_surges_passed",
+        "all_invariants_passed",
+        "surge_count",
+        "base_fee_count",
+        "total_cells",
+        "surges_passed_count",
+        "dual_splits_executed_count",
+        "dual_splits_passed_count",
+        "all_zero_wei_residuals",
+        "all_pool_disjointness_verified",
+        "all_same_block_verified",
+        "all_two_tokens_burned_verified",
+        "dual_2tx_wins_count",
+        "winner_counts_by_strategy",
+        "first_2tx_crossover_surge_eth_wei_by_base_fee",
+        "max_dual_2tx_gain_vs_best_single_wei",
+        "counterfactual_1tx_gas_estimate",
+        "counterfactual_only",
+        "max_counterfactual_1tx_gas_savings_wei",
+        "measured_gas_by_surge",
+    }
+)
+_DUAL_DEEP_2TX_MEASURED_GAS_KEYS = frozenset(
+    {
+        "surge_id",
+        "synthetic_surge_deposit_eth_wei",
+        "ekubo_1tx_gas_used",
+        "wsteth_1tx_gas_used",
+        "dual_2tx_tx1_gas_used",
+        "dual_2tx_tx2_gas_used",
+        "dual_2tx_combined_gas_used",
+        "dual_split_executed",
+    }
+)
 _BPS_DENOM = 10_000
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -1098,6 +1248,8 @@ _WAVE_RESEARCH_SECTION_KEYS = (
     "reth_saturn_exit_unlocks",
     "reth_whale_osaka_drill",
     "reth_beacon_countdown",
+    "reth_dual_deep_whale",
+    "reth_dual_deep_2tx_drill",
 )
 _DIRECT_QUOTE_STATUSES = frozenset(
     {"within_threshold", "outside_threshold", "insufficient_evidence"}
@@ -1218,6 +1370,14 @@ def _extract_engines(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if "reth_beacon_countdown" in engines:
         engines["reth_beacon_countdown"] = _build_reth_beacon_countdown(
             engines["reth_beacon_countdown"]
+        )
+    if "reth_dual_deep_whale" in engines:
+        engines["reth_dual_deep_whale"] = _build_reth_dual_deep_whale(
+            engines["reth_dual_deep_whale"]
+        )
+    if "reth_dual_deep_2tx_drill" in engines:
+        engines["reth_dual_deep_2tx_drill"] = _build_reth_dual_deep_2tx_drill(
+            engines["reth_dual_deep_2tx_drill"]
         )
     return engines
 
@@ -1970,6 +2130,41 @@ def _empty_reth_beacon_countdown() -> dict[str, Any]:
         "summary": None,
         "next_unlock": None,
         "megapools": None,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_dual_deep_whale() -> dict[str, Any]:
+    return {
+        "available": False,
+        "schema": None,
+        "report_sha256": None,
+        "shadow_only": None,
+        "rpc_cost_usd_micros": None,
+        "provenance": None,
+        "parameters": None,
+        "capacity_diagnostics": None,
+        "summary": None,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _empty_reth_dual_deep_2tx_drill() -> dict[str, Any]:
+    return {
+        "available": False,
+        "schema": None,
+        "report_sha256": None,
+        "real_state_only": None,
+        "shadow_only": None,
+        "raw_signed_tx_redacted": None,
+        "provenance": None,
+        "summary": None,
         "counts_toward_direct_5bps_gate": False,
         "execution_eligible": False,
         "release_permitted": False,
@@ -8098,6 +8293,536 @@ def _build_reth_beacon_countdown(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _build_reth_dual_deep_whale(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_dual_deep_whale`` fail-closed."""
+    label = "reth_dual_deep_whale"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if any(
+            raw.get(field) is not None
+            for field in (
+                "schema",
+                "report_sha256",
+                "shadow_only",
+                "rpc_cost_usd_micros",
+                "provenance",
+                "parameters",
+                "capacity_diagnostics",
+                "summary",
+            )
+        ):
+            raise ValueError("conflicting reth_dual_deep_whale availability")
+        return _empty_reth_dual_deep_whale()
+
+    if raw.get("schema") != _DUAL_DEEP_WHALE_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_DUAL_DEEP_WHALE_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    if raw.get("shadow_only") is not True:
+        raise ValueError(f"{label}.shadow_only must be true")
+    if _req_nonneg_int(raw, "rpc_cost_usd_micros", label) != 0:
+        raise ValueError(f"{label}.rpc_cost_usd_micros must be 0")
+
+    prov = raw.get("provenance")
+    plabel = f"{label}.provenance"
+    if not isinstance(prov, dict) or set(prov) != _DUAL_DEEP_WHALE_PROVENANCE_KEYS:
+        raise ValueError(f"{plabel} must carry exact provenance keys")
+    if _req_nonneg_int(prov, "chain_id", plabel) != 1:
+        raise ValueError(f"{plabel}.chain_id must be 1")
+    cl_blk = _req_nonneg_int(prov, "cl_probe_block_number", plabel)
+    cl_hash = prov.get("cl_probe_block_hash")
+    ek_pid = prov.get("ekubo_direct_pool_id")
+    for hname, hval in (("cl_probe_block_hash", cl_hash), ("ekubo_direct_pool_id", ek_pid)):
+        if (
+            type(hval) is not str
+            or _DEPOSIT_PROBE_HASH32_RE.fullmatch(hval) is None
+            or hval == _DEPOSIT_PROBE_ZERO_HASH32
+        ):
+            raise ValueError(f"{plabel}.{hname} must be non-zero lowercase 32-byte hex")
+    cl_sha = _req_sha256(prov, "cl_probe_report_sha256", plabel)
+    rate_s = _req_pos_uint_str(prov, "effective_exchange_rate_wad", plabel)
+    rate_i = int(rate_s, 10)
+    curve_src = prov.get("wsteth_curve_source")
+    if type(curve_src) is not str or curve_src not in _DUAL_DEEP_WHALE_CURVE_SOURCES:
+        raise ValueError(f"{plabel}.wsteth_curve_source invalid")
+    ws_schema = _req_clean_nonempty_str(
+        prov.get("wsteth_source_schema"), f"{plabel}.wsteth_source_schema"
+    )
+    ws_sha = _req_sha256(prov, "wsteth_source_sha256", plabel)
+    osaka_sha = prov.get("osaka_whale_drill_report_sha256")
+    if osaka_sha is not None and (
+        type(osaka_sha) is not str or _SHA256_RE.fullmatch(osaka_sha) is None
+    ):
+        raise ValueError(f"{plabel}.osaka_whale_drill_report_sha256 must be SHA-256 or null")
+    if curve_src == "osaka_drill_anchored_constant_product" and osaka_sha != ws_sha:
+        raise ValueError(f"{plabel} anchored wstETH source SHA must equal osaka drill SHA")
+
+    params = raw.get("parameters")
+    pmlabel = f"{label}.parameters"
+    if not isinstance(params, dict) or set(params) != _DUAL_DEEP_WHALE_PARAMETERS_KEYS:
+        raise ValueError(f"{pmlabel} must carry exact parameters keys")
+    raw_surges = params.get("surge_deposits_eth_wei")
+    raw_bfs = params.get("base_fees_wei")
+    if (
+        not isinstance(raw_surges, list)
+        or not raw_surges
+        or not all(
+            type(x) is str and _CANONICAL_POS_UINT_STR_RE.fullmatch(x) is not None
+            for x in raw_surges
+        )
+    ):
+        raise ValueError(f"{pmlabel}.surge_deposits_eth_wei invalid")
+    if (
+        not isinstance(raw_bfs, list)
+        or not raw_bfs
+        or not all(
+            type(x) is str and _CANONICAL_UINT_STR_RE.fullmatch(x) is not None for x in raw_bfs
+        )
+    ):
+        raise ValueError(f"{pmlabel}.base_fees_wei invalid")
+    surges_ints = [int(x, 10) for x in raw_surges]
+    bfs_ints = [int(x, 10) for x in raw_bfs]
+    if surges_ints != sorted(set(surges_ints)) or bfs_ints != sorted(set(bfs_ints)):
+        raise ValueError(f"{pmlabel} surges/base_fees must be strictly ascending")
+    ek_gas = _req_nonneg_int(params, "ekubo_0d_gas", pmlabel)
+    ws_gas = _req_nonneg_int(params, "wsteth_two_hop_0d_gas", pmlabel)
+    seq_gas = _req_nonneg_int(params, "sequential_2tx_gas", pmlabel)
+    cf_gas = _req_nonneg_int(params, "atomic_1tx_counterfactual_gas", pmlabel)
+    if (
+        ek_gas < _WHALE_OSAKA_DRILL_MIN_TX_GAS
+        or ws_gas < _WHALE_OSAKA_DRILL_MIN_TX_GAS
+        or seq_gas < 2 * _WHALE_OSAKA_DRILL_MIN_TX_GAS
+        or cf_gas < _WHALE_OSAKA_DRILL_MIN_TX_GAS
+    ):
+        raise ValueError(f"{pmlabel} gas schedule below minimum")
+    bribe_bps = _req_bps_int(params, "bribe_share_bps", pmlabel)
+    grid_steps = _req_nonneg_int(params, "split_grid_steps", pmlabel)
+    if not (4 <= grid_steps <= 100):
+        raise ValueError(f"{pmlabel}.split_grid_steps out of range")
+
+    cap = raw.get("capacity_diagnostics")
+    clabel = f"{label}.capacity_diagnostics"
+    if not isinstance(cap, dict) or set(cap) != _DUAL_DEEP_WHALE_CAPACITY_KEYS:
+        raise ValueError(f"{clabel} must carry exact capacity_diagnostics keys")
+    max_dep_s = _req_pos_uint_str(cap, "max_surge_deposit_eth_wei", clabel)
+    max_burn_s = _req_pos_uint_str(cap, "max_surge_burnable_reth_wei", clabel)
+    ek_fill_s = _req_uint_str(cap, "ekubo_direct_max_fillable_reth_wei", clabel)
+    ws_fill_s = _req_uint_str(cap, "wsteth_two_hop_max_fillable_reth_wei", clabel)
+    comb_fill_s = _req_uint_str(cap, "combined_disjoint_max_fillable_reth_wei", clabel)
+    if (
+        int(max_dep_s, 10) != surges_ints[-1]
+        or int(max_burn_s, 10) != (surges_ints[-1] * _DEPOSIT_PROBE_WAD) // rate_i
+        or int(comb_fill_s, 10) != int(ek_fill_s, 10) + int(ws_fill_s, 10)
+    ):
+        raise ValueError(f"{clabel} capacity arithmetic mismatch")
+
+    s = raw.get("summary")
+    slabel = f"{label}.summary"
+    if not isinstance(s, dict) or set(s) != _DUAL_DEEP_WHALE_SUMMARY_KEYS:
+        raise ValueError(f"{slabel} must carry exact summary keys")
+    if s.get("wsteth_curve_source") != curve_src:
+        raise ValueError(f"{slabel}.wsteth_curve_source conflicts with provenance")
+    surge_cnt = _req_nonneg_int(s, "surge_count", slabel)
+    bf_cnt = _req_nonneg_int(s, "base_fee_count", slabel)
+    tot_cells = _req_nonneg_int(s, "total_cells", slabel)
+    if surge_cnt != len(surges_ints) or bf_cnt != len(bfs_ints) or tot_cells != surge_cnt * bf_cnt:
+        raise ValueError(f"{slabel} surge/base_fee/total_cells mismatch")
+
+    dep_counts = s.get("winner_deployable_today_counts")
+    cf_counts = s.get("winner_with_counterfactual_1tx_counts")
+    if (
+        not isinstance(dep_counts, dict)
+        or set(dep_counts) != _DUAL_DEEP_WHALE_DEPLOYABLE_WINNERS
+        or not isinstance(cf_counts, dict)
+        or set(cf_counts) != _DUAL_DEEP_WHALE_CF_WINNERS
+    ):
+        raise ValueError(f"{slabel} winner count maps have invalid keys")
+    dep_counts_out = {
+        k: _req_nonneg_int(dep_counts, k, f"{slabel}.winner_deployable_today_counts")
+        for k in sorted(dep_counts)
+    }
+    cf_counts_out = {
+        k: _req_nonneg_int(cf_counts, k, f"{slabel}.winner_with_counterfactual_1tx_counts")
+        for k in sorted(cf_counts)
+    }
+    if sum(dep_counts_out.values()) != tot_cells or sum(cf_counts_out.values()) != tot_cells:
+        raise ValueError(f"{slabel} winner counts must sum to total_cells")
+
+    dual_2tx_wins = _req_nonneg_int(s, "dual_2tx_wins_count", slabel)
+    dual_1tx_wins = _req_nonneg_int(s, "dual_1tx_wins_count", slabel)
+    flips = _req_nonneg_int(s, "counterfactual_1tx_winner_flip_count", slabel)
+    if (
+        dual_2tx_wins != dep_counts_out["dual_deep_sequential_2tx"]
+        or dual_1tx_wins != cf_counts_out["dual_deep_atomic_1tx_counterfactual"]
+        or flips > dual_1tx_wins
+    ):
+        raise ValueError(f"{slabel} dual win/flip counts inconsistent")
+
+    surge_str_set = set(raw_surges)
+    bf_str_set = set(raw_bfs)
+    fc2_raw = s.get("first_crossover_surge_eth_wei_by_base_fee")
+    fc1_raw = s.get("first_counterfactual_1tx_crossover_surge_eth_wei_by_base_fee")
+    if not isinstance(fc2_raw, dict) or not isinstance(fc1_raw, dict):
+        raise ValueError(f"{slabel} first crossover maps must be objects")
+    for fname, fmap, win_cnt in (
+        ("first_crossover_surge_eth_wei_by_base_fee", fc2_raw, dual_2tx_wins),
+        ("first_counterfactual_1tx_crossover_surge_eth_wei_by_base_fee", fc1_raw, dual_1tx_wins),
+    ):
+        if set(fmap) != bf_str_set:
+            raise ValueError(f"{slabel}.{fname} keys must match base_fees_wei")
+        non_null = 0
+        for fv in fmap.values():
+            if fv is not None:
+                if type(fv) is not str or fv not in surge_str_set:
+                    raise ValueError(f"{slabel}.{fname} value must be in surge_deposits_eth_wei")
+                non_null += 1
+        if (win_cnt == 0 and non_null > 0) or (win_cnt > 0 and non_null == 0):
+            raise ValueError(f"{slabel}.{fname} conflicts with win count")
+
+    max_g2_s = _req_uint_str(s, "max_dual_2tx_gain_vs_single_wei", slabel)
+    max_g1_s = _req_uint_str(s, "max_dual_1tx_gain_vs_single_wei", slabel)
+    max_win_sav_s = _req_uint_str(s, "max_atomic_1tx_gas_savings_wei", slabel)
+    max_feas_sav_s = _req_uint_str(s, "max_feasible_1tx_gas_savings_wei", slabel)
+    thresh_s = _req_pos_uint_str(s, "recommend_1tx_savings_threshold_wei", slabel)
+    rec_1tx = _req_bool(s, "recommend_new_1tx_contract_entrypoint", slabel)
+    rationale = _req_clean_nonempty_str(
+        s.get("recommendation_rationale"), f"{slabel}.recommendation_rationale"
+    )
+    max_win_sav_i = int(max_win_sav_s, 10)
+    if max_win_sav_i > int(max_feas_sav_s, 10):
+        raise ValueError(f"{slabel}.max_atomic_1tx_gas_savings_wei exceeds feasible max")
+    exp_rec = bool(max_win_sav_i > 0 and (flips > 0 or max_win_sav_i >= int(thresh_s, 10)))
+    if rec_1tx is not exp_rec:
+        raise ValueError(f"{slabel}.recommend_new_1tx_contract_entrypoint conflicts with savings")
+
+    return {
+        "available": True,
+        "schema": _DUAL_DEEP_WHALE_SCHEMA,
+        "report_sha256": report_sha256,
+        "shadow_only": True,
+        "rpc_cost_usd_micros": 0,
+        "provenance": {
+            "chain_id": 1,
+            "cl_probe_block_number": cl_blk,
+            "cl_probe_block_hash": cl_hash,
+            "cl_probe_report_sha256": cl_sha,
+            "effective_exchange_rate_wad": rate_s,
+            "ekubo_direct_pool_id": ek_pid,
+            "wsteth_curve_source": curve_src,
+            "wsteth_source_schema": ws_schema,
+            "wsteth_source_sha256": ws_sha,
+            "osaka_whale_drill_report_sha256": osaka_sha,
+        },
+        "parameters": {
+            "surge_deposits_eth_wei": list(raw_surges),
+            "base_fees_wei": list(raw_bfs),
+            "ekubo_0d_gas": ek_gas,
+            "wsteth_two_hop_0d_gas": ws_gas,
+            "sequential_2tx_gas": seq_gas,
+            "atomic_1tx_counterfactual_gas": cf_gas,
+            "bribe_share_bps": bribe_bps,
+            "split_grid_steps": grid_steps,
+        },
+        "capacity_diagnostics": {
+            "max_surge_deposit_eth_wei": max_dep_s,
+            "max_surge_burnable_reth_wei": max_burn_s,
+            "ekubo_direct_max_fillable_reth_wei": ek_fill_s,
+            "wsteth_two_hop_max_fillable_reth_wei": ws_fill_s,
+            "combined_disjoint_max_fillable_reth_wei": comb_fill_s,
+        },
+        "summary": {
+            "wsteth_curve_source": curve_src,
+            "surge_count": surge_cnt,
+            "base_fee_count": bf_cnt,
+            "total_cells": tot_cells,
+            "winner_deployable_today_counts": dep_counts_out,
+            "winner_with_counterfactual_1tx_counts": cf_counts_out,
+            "first_crossover_surge_eth_wei_by_base_fee": dict(fc2_raw),
+            "first_counterfactual_1tx_crossover_surge_eth_wei_by_base_fee": dict(fc1_raw),
+            "dual_2tx_wins_count": dual_2tx_wins,
+            "dual_1tx_wins_count": dual_1tx_wins,
+            "counterfactual_1tx_winner_flip_count": flips,
+            "max_dual_2tx_gain_vs_single_wei": max_g2_s,
+            "max_dual_1tx_gain_vs_single_wei": max_g1_s,
+            "max_atomic_1tx_gas_savings_wei": max_win_sav_s,
+            "max_feasible_1tx_gas_savings_wei": max_feas_sav_s,
+            "recommend_1tx_savings_threshold_wei": thresh_s,
+            "recommend_new_1tx_contract_entrypoint": rec_1tx,
+            "recommendation_rationale": rationale,
+        },
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _build_reth_dual_deep_2tx_drill(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize ``reth_dual_deep_2tx_drill`` fail-closed."""
+    label = "reth_dual_deep_2tx_drill"
+    _reject_floats_and_authority(raw, label, require_direct_gate_false=True)
+    _require_wave_non_authority(raw, label)
+    available = _opt_bool(raw, "available")
+    if available is False:
+        if any(
+            raw.get(field) is not None
+            for field in (
+                "schema",
+                "report_sha256",
+                "real_state_only",
+                "shadow_only",
+                "raw_signed_tx_redacted",
+                "provenance",
+                "summary",
+            )
+        ):
+            raise ValueError("conflicting reth_dual_deep_2tx_drill availability")
+        return _empty_reth_dual_deep_2tx_drill()
+
+    if raw.get("schema") != _DUAL_DEEP_2TX_DRILL_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_DUAL_DEEP_2TX_DRILL_SCHEMA!r}")
+    report_sha256 = _req_sha256(raw, "report_sha256", label)
+    if raw.get("real_state_only") is not False:
+        raise ValueError(f"{label}.real_state_only must be false")
+    if raw.get("shadow_only") is not True:
+        raise ValueError(f"{label}.shadow_only must be true")
+    if raw.get("raw_signed_tx_redacted") is not True:
+        raise ValueError(f"{label}.raw_signed_tx_redacted must be true")
+
+    prov = raw.get("provenance")
+    plabel = f"{label}.provenance"
+    if not isinstance(prov, dict) or set(prov) != _DUAL_DEEP_2TX_PROVENANCE_KEYS:
+        raise ValueError(f"{plabel} must carry exact provenance keys")
+    if _req_nonneg_int(prov, "chain_id", plabel) != 1:
+        raise ValueError(f"{plabel}.chain_id must be 1")
+    hardfork = prov.get("hardfork")
+    if type(hardfork) is not str or hardfork not in _WHALE_OSAKA_DRILL_HARDFORKS:
+        raise ValueError(f"{plabel}.hardfork invalid")
+    anvil_backend = prov.get("anvil_backend")
+    if type(anvil_backend) is not str or anvil_backend not in _WHALE_OSAKA_DRILL_BACKENDS:
+        raise ValueError(f"{plabel}.anvil_backend invalid")
+    fork_block = _req_nonneg_int(prov, "fork_block_number", plabel)
+    state_block = _req_nonneg_int(prov, "state_block_number", plabel)
+    if fork_block < 1 or state_block < 1:
+        raise ValueError(f"{plabel} block numbers must be >= 1")
+    for h_k in (
+        "fork_block_hash",
+        "state_block_hash",
+        "ekubo_direct_pool_id",
+        "wsteth_leg1_pool_id",
+        "wsteth_leg2_pool_id",
+    ):
+        hv = prov.get(h_k)
+        if (
+            type(hv) is not str
+            or _DEPOSIT_PROBE_HASH32_RE.fullmatch(hv) is None
+            or hv == _DEPOSIT_PROBE_ZERO_HASH32
+        ):
+            raise ValueError(f"{plabel}.{h_k} must be non-zero lowercase 32-byte hex")
+    p_ek = str(prov["ekubo_direct_pool_id"])
+    p_ws1 = str(prov["wsteth_leg1_pool_id"])
+    p_ws2 = str(prov["wsteth_leg2_pool_id"])
+    if prov.get("pool_disjointness_verified") is not True or len({p_ek, p_ws1, p_ws2}) != 3:
+        raise ValueError(f"{plabel} pool disjointness proof invalid")
+    exec_bf_s = _req_pos_uint_str(prov, "execution_base_fee_wei", plabel)
+    rate_s = _req_pos_uint_str(prov, "exchange_rate_wad", plabel)
+    bribe_bps = _req_bps_int(prov, "bribe_share_bps", plabel)
+    cf_1tx_gas = _req_nonneg_int(prov, "counterfactual_1tx_gas_estimate", plabel)
+    if cf_1tx_gas < _WHALE_OSAKA_DRILL_MIN_TX_GAS or prov.get("counterfactual_only") is not True:
+        raise ValueError(f"{plabel} counterfactual 1-tx gas settings invalid")
+
+    raw_surges = prov.get("surge_deposits_eth_wei")
+    raw_bfs = prov.get("base_fees_wei")
+    if (
+        not isinstance(raw_surges, list)
+        or not raw_surges
+        or len(raw_surges) > _DUAL_DEEP_2TX_MAX_SURGES
+        or not all(
+            type(x) is str and _CANONICAL_POS_UINT_STR_RE.fullmatch(x) is not None
+            for x in raw_surges
+        )
+    ):
+        raise ValueError(f"{plabel}.surge_deposits_eth_wei invalid")
+    if (
+        not isinstance(raw_bfs, list)
+        or not raw_bfs
+        or not all(
+            type(x) is str and _CANONICAL_POS_UINT_STR_RE.fullmatch(x) is not None for x in raw_bfs
+        )
+    ):
+        raise ValueError(f"{plabel}.base_fees_wei invalid")
+    surges_ints = [int(x, 10) for x in raw_surges]
+    bfs_ints = [int(x, 10) for x in raw_bfs]
+    if surges_ints != sorted(set(surges_ints)) or bfs_ints != sorted(set(bfs_ints)):
+        raise ValueError(f"{plabel} surges/base_fees must be strictly ascending")
+
+    s = raw.get("summary")
+    slabel = f"{label}.summary"
+    if not isinstance(s, dict) or set(s) != _DUAL_DEEP_2TX_SUMMARY_KEYS:
+        raise ValueError(f"{slabel} must carry exact summary keys")
+
+    all_passed = _req_bool(s, "all_surges_passed", slabel)
+    all_inv = _req_bool(s, "all_invariants_passed", slabel)
+    surge_cnt = _req_nonneg_int(s, "surge_count", slabel)
+    bf_cnt = _req_nonneg_int(s, "base_fee_count", slabel)
+    tot_cells = _req_nonneg_int(s, "total_cells", slabel)
+    passed_cnt = _req_nonneg_int(s, "surges_passed_count", slabel)
+    dual_exec = _req_nonneg_int(s, "dual_splits_executed_count", slabel)
+    dual_pass = _req_nonneg_int(s, "dual_splits_passed_count", slabel)
+    all_zres = _req_bool(s, "all_zero_wei_residuals", slabel)
+    all_disj = _req_bool(s, "all_pool_disjointness_verified", slabel)
+    all_same = _req_bool(s, "all_same_block_verified", slabel)
+    all_two = _req_bool(s, "all_two_tokens_burned_verified", slabel)
+    dual_wins = _req_nonneg_int(s, "dual_2tx_wins_count", slabel)
+    max_gain_s = _req_uint_str(s, "max_dual_2tx_gain_vs_best_single_wei", slabel)
+    s_cf_gas = _req_nonneg_int(s, "counterfactual_1tx_gas_estimate", slabel)
+    max_cf_sav_s = _req_uint_str(s, "max_counterfactual_1tx_gas_savings_wei", slabel)
+
+    if (
+        surge_cnt != len(surges_ints)
+        or bf_cnt != len(bfs_ints)
+        or tot_cells != surge_cnt * bf_cnt
+        or passed_cnt > surge_cnt
+        or dual_pass > dual_exec
+        or dual_exec > surge_cnt
+        or all_passed is not (passed_cnt == surge_cnt)
+        or (dual_exec == 0 and (all_same or all_two))
+        or all_inv is not (all_passed and all_zres and all_disj and all_same and all_two)
+        or s.get("counterfactual_only") is not True
+        or s_cf_gas != cf_1tx_gas
+    ):
+        raise ValueError(f"{slabel} summary invariant mismatch")
+
+    w_counts = s.get("winner_counts_by_strategy")
+    if not isinstance(w_counts, dict) or set(w_counts) != _DUAL_DEEP_2TX_WINNERS:
+        raise ValueError(f"{slabel}.winner_counts_by_strategy invalid keys")
+    w_counts_out = {
+        k: _req_nonneg_int(w_counts, k, f"{slabel}.winner_counts_by_strategy")
+        for k in sorted(w_counts)
+    }
+    if (
+        sum(w_counts_out.values()) != tot_cells
+        or w_counts_out["dual_deep_sequential_2tx"] != dual_wins
+    ):
+        raise ValueError(f"{slabel}.winner_counts_by_strategy totals mismatch")
+
+    fc = s.get("first_2tx_crossover_surge_eth_wei_by_base_fee")
+    if not isinstance(fc, dict) or set(fc) != set(raw_bfs):
+        raise ValueError(
+            f"{slabel}.first_2tx_crossover_surge_eth_wei_by_base_fee keys must match base_fees_wei"
+        )
+    surge_str_set = set(raw_surges)
+    fc_non_null = 0
+    for fv in fc.values():
+        if fv is not None:
+            if type(fv) is not str or fv not in surge_str_set:
+                raise ValueError(f"{slabel} crossover surge must be in surge_deposits_eth_wei")
+            fc_non_null += 1
+    if (dual_wins == 0 and fc_non_null > 0) or (dual_wins > 0 and fc_non_null == 0):
+        raise ValueError(f"{slabel} crossover map conflicts with dual_2tx_wins_count")
+
+    raw_gas_rows = s.get("measured_gas_by_surge")
+    if not isinstance(raw_gas_rows, list) or len(raw_gas_rows) != surge_cnt:
+        raise ValueError(f"{slabel}.measured_gas_by_surge length mismatch")
+    gas_rows_out: list[dict[str, Any]] = []
+    counted_dual_exec = 0
+    for idx, (grow, exp_dep_s) in enumerate(zip(raw_gas_rows, raw_surges, strict=True), 1):
+        glabel = f"{slabel}.measured_gas_by_surge[{idx - 1}]"
+        if not isinstance(grow, dict) or set(grow) != _DUAL_DEEP_2TX_MEASURED_GAS_KEYS:
+            raise ValueError(f"{glabel} invalid keys")
+        if (
+            grow.get("surge_id") != f"surge_{idx:02d}"
+            or grow.get("synthetic_surge_deposit_eth_wei") != exp_dep_s
+        ):
+            raise ValueError(f"{glabel} surge_id or deposit mismatch")
+        ek_g = _req_nonneg_int(grow, "ekubo_1tx_gas_used", glabel)
+        ws_g = _req_nonneg_int(grow, "wsteth_1tx_gas_used", glabel)
+        t1_g = _req_nonneg_int(grow, "dual_2tx_tx1_gas_used", glabel)
+        t2_g = _req_nonneg_int(grow, "dual_2tx_tx2_gas_used", glabel)
+        cb_g = _req_nonneg_int(grow, "dual_2tx_combined_gas_used", glabel)
+        d_ex = _req_bool(grow, "dual_split_executed", glabel)
+        if cb_g != t1_g + t2_g:
+            raise ValueError(f"{glabel}.dual_2tx_combined_gas_used mismatch")
+        if d_ex:
+            counted_dual_exec += 1
+            if t1_g < _WHALE_OSAKA_DRILL_MIN_TX_GAS or t2_g < _WHALE_OSAKA_DRILL_MIN_TX_GAS:
+                raise ValueError(f"{glabel} executed 2-tx gas below minimum")
+        elif t1_g != 0 or t2_g != 0 or cb_g != 0:
+            raise ValueError(f"{glabel} skipped 2-tx gas must be 0")
+        gas_rows_out.append(
+            {
+                "surge_id": f"surge_{idx:02d}",
+                "synthetic_surge_deposit_eth_wei": exp_dep_s,
+                "ekubo_1tx_gas_used": ek_g,
+                "wsteth_1tx_gas_used": ws_g,
+                "dual_2tx_tx1_gas_used": t1_g,
+                "dual_2tx_tx2_gas_used": t2_g,
+                "dual_2tx_combined_gas_used": cb_g,
+                "dual_split_executed": d_ex,
+            }
+        )
+    if counted_dual_exec != dual_exec:
+        raise ValueError(
+            f"{slabel}.measured_gas_by_surge conflicts with dual_splits_executed_count"
+        )
+
+    return {
+        "available": True,
+        "schema": _DUAL_DEEP_2TX_DRILL_SCHEMA,
+        "report_sha256": report_sha256,
+        "real_state_only": False,
+        "shadow_only": True,
+        "raw_signed_tx_redacted": True,
+        "provenance": {
+            "chain_id": 1,
+            "hardfork": hardfork,
+            "anvil_backend": anvil_backend,
+            "fork_block_number": fork_block,
+            "fork_block_hash": str(prov["fork_block_hash"]),
+            "state_block_number": state_block,
+            "state_block_hash": str(prov["state_block_hash"]),
+            "execution_base_fee_wei": exec_bf_s,
+            "exchange_rate_wad": rate_s,
+            "ekubo_direct_pool_id": p_ek,
+            "wsteth_leg1_pool_id": p_ws1,
+            "wsteth_leg2_pool_id": p_ws2,
+            "pool_disjointness_verified": True,
+            "surge_deposits_eth_wei": list(raw_surges),
+            "base_fees_wei": list(raw_bfs),
+            "bribe_share_bps": bribe_bps,
+            "counterfactual_1tx_gas_estimate": cf_1tx_gas,
+            "counterfactual_only": True,
+        },
+        "summary": {
+            "all_surges_passed": all_passed,
+            "all_invariants_passed": all_inv,
+            "surge_count": surge_cnt,
+            "base_fee_count": bf_cnt,
+            "total_cells": tot_cells,
+            "surges_passed_count": passed_cnt,
+            "dual_splits_executed_count": dual_exec,
+            "dual_splits_passed_count": dual_pass,
+            "all_zero_wei_residuals": all_zres,
+            "all_pool_disjointness_verified": all_disj,
+            "all_same_block_verified": all_same,
+            "all_two_tokens_burned_verified": all_two,
+            "dual_2tx_wins_count": dual_wins,
+            "winner_counts_by_strategy": w_counts_out,
+            "first_2tx_crossover_surge_eth_wei_by_base_fee": dict(fc),
+            "max_dual_2tx_gain_vs_best_single_wei": max_gain_s,
+            "counterfactual_1tx_gas_estimate": cf_1tx_gas,
+            "counterfactual_only": True,
+            "max_counterfactual_1tx_gas_savings_wei": max_cf_sav_s,
+            "measured_gas_by_surge": gas_rows_out,
+        },
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def _validate_manifest_reth_digests(
     manifest: dict[str, Any],
     engines: dict[str, dict[str, Any]],
@@ -8140,6 +8865,8 @@ def _validate_manifest_reth_digests(
         ("reth_saturn_exit_unlocks_sha256", "reth_saturn_exit_unlocks"),
         ("reth_whale_osaka_drill_sha256", "reth_whale_osaka_drill"),
         ("reth_beacon_countdown_sha256", "reth_beacon_countdown"),
+        ("reth_dual_deep_whale_sha256", "reth_dual_deep_whale"),
+        ("reth_dual_deep_2tx_drill_sha256", "reth_dual_deep_2tx_drill"),
     )
     for manifest_key, section_key in wave_digest_checks:
         if manifest_key not in manifest:

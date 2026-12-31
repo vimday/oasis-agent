@@ -41,6 +41,8 @@ from .test_server_radar_api import (
     _valid_reth_campaign_attribution,
     _valid_reth_campaign_closeout,
     _valid_reth_deposit_probe,
+    _valid_reth_dual_deep_2tx_drill,
+    _valid_reth_dual_deep_whale,
     _valid_reth_eip4895_probe,
     _valid_reth_inflow_backtest,
     _valid_reth_inflow_taxonomy,
@@ -4644,6 +4646,207 @@ for (const bad of badBundles) {
         cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         text=True,
         input=json.dumps({"w50": w50_bundle, "w49": w49_bundle}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave51_dual_deep_whale_and_2tx_drill_render_pure_dom_and_clear_on_tamper(
+    tmp_path: Path,
+) -> None:
+    """Wave 51 20th & 21st artifacts render pure DOM (0 innerHTML) & wipe DOM on tamper."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    # 1. Wave 51 bundle with both 20th (dual-deep whale) & 21st (dual-deep 2-tx drill) artifacts.
+    w51_report = _v2_report()
+    w51_report["reth_whale_osaka_drill"] = _valid_reth_whale_osaka_drill()
+    w51_report["reth_dual_deep_whale"] = _valid_reth_dual_deep_whale()
+    w51_report["reth_dual_deep_2tx_drill"] = _valid_reth_dual_deep_2tx_drill()
+    w51_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w51-both",
+        w51_report,
+        manifest_overrides={
+            "reth_whale_osaka_drill_sha256": w51_report["reth_whale_osaka_drill"]["report_sha256"],
+            "reth_dual_deep_whale_sha256": w51_report["reth_dual_deep_whale"]["report_sha256"],
+            "reth_dual_deep_2tx_drill_sha256": w51_report["reth_dual_deep_2tx_drill"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w51_dir) as client:
+        w51_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Legacy Wave 50 bundle omitting both 20th & 21st artifacts.
+    w50_report = _v2_report()
+    w50_report["reth_whale_osaka_drill"] = _valid_reth_whale_osaka_drill()
+    w50_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w51-legacy-w50",
+        w50_report,
+        manifest_overrides={
+            "reth_whale_osaka_drill_sha256": w50_report["reth_whale_osaka_drill"]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w50_dir) as client:
+        w50_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w51, w50} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w51['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w51;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w51Pattern = new RegExp([
+  'Dual-Deep Whale Split \\(2-tx / 1-tx Wins\\)',
+  'Dual-Deep Whale Gain & 1-tx Entrypoint',
+  'Dual-Deep 2-tx Osaka Drill \\(Surges / Disjoint\\)',
+  'Dual-Deep 2-tx Osaka Gain & CF 1-tx Bound',
+].join('|'));
+
+// 1. Valid Wave 51 bundle renders all 4 new KPI cards, detail lines, and gate rows.
+await loadRadar();
+const stats = text('reth-stats');
+assert.match(stats, /Dual-Deep Whale Split \(2-tx \/ 1-tx Wins\)/);
+assert.match(stats, /Dual-Deep Whale Gain & 1-tx Entrypoint/);
+assert.match(stats, /Dual-Deep 2-tx Osaka Drill \(Surges \/ Disjoint\)/);
+assert.match(stats, /3\/3 surges · 2-tx exec=3 · wins=6\/9 · disjoint=true/);
+assert.match(stats, /Dual-Deep 2-tx Osaka Gain & CF 1-tx Bound/);
+assert.match(stats, /counterfactual_only=true.*real_state_only=false/);
+assert.match(
+  text('reth-detail'),
+  /Dual-Deep Whale Split Analysis \[shadow_only \/ non-direct-gate\]/,
+);
+assert.match(
+  text('reth-detail'),
+  /Dual-Deep 2-tx Osaka Drill \[shadow_only \/ non-direct-gate\]/,
+);
+assert.match(text('reth-gates'), /Dual-Deep Whale Split \(Zero-RPC\)/);
+assert.match(text('reth-gates'), /Dual-Deep 2-tx Osaka Drill \(Synthetic\)/);
+
+// 2. Legacy Wave 50 bundle omits all Wave 51 labels.
+bundle = w50;
+await loadRadar();
+assert.doesNotMatch(details(), w51Pattern);
+
+// 3. Fail-closed tamper matrix across BOTH 20th & 21st artifacts wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w51, 'reth_dual_deep_whale', w => {
+    w.schema = 'oasis.reth-dual-deep-whale-split.v99';
+  }),
+  mutateAllThree(w51, 'reth_dual_deep_whale', w => { w.execution_eligible = true; }),
+  mutateAllThree(w51, 'reth_dual_deep_whale', w => { w.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w51, 'reth_dual_deep_whale', w => { w.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w51, 'reth_dual_deep_whale', w => { w.parameters.ekubo_0d_gas = 175000.5; }),
+  mutateAllThree(w51, 'reth_dual_deep_whale', w => {
+    w.capacity_diagnostics.combined_disjoint_max_fillable_reth_wei = '0';
+  }),
+  mutateAllThree(w51, 'reth_dual_deep_whale', w => {
+    w.summary.recommend_new_1tx_contract_entrypoint =
+      !w.summary.recommend_new_1tx_contract_entrypoint;
+  }),
+  mutateOne(w51, 'summary', 'reth_dual_deep_whale', w => { w.summary.dual_2tx_wins_count = 99; }),
+  mutateAllThree(w51, 'reth_dual_deep_2tx_drill', d => {
+    d.schema = 'oasis.reth-dual-deep-2tx-osaka-drill.v99';
+  }),
+  mutateAllThree(w51, 'reth_dual_deep_2tx_drill', d => { d.execution_eligible = true; }),
+  mutateAllThree(w51, 'reth_dual_deep_2tx_drill', d => {
+    d.counts_toward_direct_5bps_gate = true;
+  }),
+  mutateAllThree(w51, 'reth_dual_deep_2tx_drill', d => { d.real_state_only = true; }),
+  mutateAllThree(w51, 'reth_dual_deep_2tx_drill', d => { d.shadow_only = false; }),
+  mutateAllThree(w51, 'reth_dual_deep_2tx_drill', d => {
+    d.provenance.wsteth_leg1_pool_id = d.provenance.ekubo_direct_pool_id;
+  }),
+  mutateAllThree(w51, 'reth_dual_deep_2tx_drill', d => {
+    d.provenance.counterfactual_only = false;
+  }),
+  mutateAllThree(w51, 'reth_dual_deep_2tx_drill', d => {
+    d.summary.measured_gas_by_surge[0].dual_2tx_tx1_gas_used = 225950.5;
+  }),
+  mutateAllThree(w51, 'reth_dual_deep_2tx_drill', d => {
+    d.summary.measured_gas_by_surge[0].dual_2tx_combined_gas_used = 999999;
+  }),
+  mutateOne(w51, 'summary', 'reth_dual_deep_2tx_drill', d => {
+    d.summary.dual_2tx_wins_count = 0;
+  }),
+  {...w51, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w51;
+  await loadRadar();
+  assert.match(text('reth-stats'), /Dual-Deep Whale Split \(2-tx \/ 1-tx Wins\)/);
+  assert.match(text('reth-stats'), /Dual-Deep 2-tx Osaka Drill \(Surges \/ Disjoint\)/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w51Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps({"w51": w51_bundle, "w50": w50_bundle}),
         capture_output=True,
         timeout=10,
         check=False,
