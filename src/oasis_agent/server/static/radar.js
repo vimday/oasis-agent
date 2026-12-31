@@ -784,6 +784,166 @@ const saturnExitUnlocksEventKeys = [
   "eth_deposited_wei",
   "same_tx_burn_bundled",
 ];
+const whaleOsakaDrillHardforks = new Set(["osaka", "prague", "cancun"]);
+const whaleOsakaDrillBackends = new Set(["local", "docker"]);
+const whaleOsakaDrillAtomicStrategies = [
+  "atomic_ekubo_single_0d",
+  "atomic_wsteth_two_hop_0d",
+  "atomic_tri_split_0d",
+];
+const whaleOsakaDrillInventoryStrategies = [
+  "inventory_light_1_23_reth_0d",
+  "inventory_full_whale_0d",
+];
+const whaleOsakaDrillStrategies = [
+  ...whaleOsakaDrillAtomicStrategies,
+  ...whaleOsakaDrillInventoryStrategies,
+];
+const whaleOsakaDrillAtomicSet = new Set(whaleOsakaDrillAtomicStrategies);
+const whaleOsakaDrillWinnerSet = new Set([...whaleOsakaDrillStrategies, "none_profitable"]);
+const whaleOsakaDrillEntrypointVenues = {
+  executeAtomicBurnTriSplit: ["ekubo", "univ4", "univ3"],
+  executeAtomicBurnEkuboUniV4Split: ["ekubo", "univ4"],
+  executeAtomicBurnUniV4UniV3Split: ["univ4", "univ3"],
+  executeAtomicBurnEkubo: ["ekubo"],
+  executeAtomicBurnUniV4: ["univ4"],
+};
+const whaleOsakaDrillMinTxGas = 21_000;
+const whaleOsakaDrillProvenanceKeys = [
+  "chain_id",
+  "hardfork",
+  "anvil_backend",
+  "fork_block_number",
+  "fork_block_hash",
+  "state_block_number",
+  "state_block_hash",
+  "execution_base_fee_wei",
+  "synthetic_whale_deposit_eth_wei",
+  "exchange_rate_wad",
+  "max_burnable_reth_wei",
+  "inventory_refill_cost_bps",
+  "bribe_share_bps",
+];
+const whaleOsakaDrillSummaryKeys = [
+  "all_strategies_passed",
+  "all_invariants_passed",
+  "strategies_executed_count",
+  "strategies_passed_count",
+  "all_zero_wei_residuals",
+  "all_single_tokens_burned_verified",
+  "tri_split_active_entrypoint",
+  "tri_split_active_venues",
+  "tri_split_beats_ekubo_single_all_base_fees",
+  "tri_split_beats_inventory_light_all_base_fees",
+  "gas_used_by_strategy",
+  "calldata_bytes_by_strategy",
+  "reth_burned_wei_by_strategy",
+  "capital_deployed_reth_wei_by_strategy",
+  "winners_by_base_fee_wei",
+];
+const beaconCountdownStateIds = new Set(["finalized", "head"]);
+const beaconCountdownGenesisTime = 1_606_824_023;
+const beaconCountdownGenesisRoot =
+  "0x4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95";
+const beaconCountdownSlotsPerEpoch = 32;
+const beaconCountdownSecondsPerSlot = 12;
+const beaconCountdownMaxFiniteEpoch = 100_000_000_000;
+const beaconCountdownMaxBatch = 128;
+const beaconCountdownMaxMegapools = 256;
+const beaconCountdownMaxValidators = 10_000;
+const beaconCountdownSeconds24h = 86_400;
+const beaconCountdownSeconds7d = 604_800;
+const beaconCountdownNoneSecs = 1_000_000_000_000_000_000n;
+const beaconCountdownValStatuses = new Set([
+  "pending_initialized",
+  "pending_queued",
+  "active_ongoing",
+  "active_exiting",
+  "active_slashed",
+  "exited_unslashed",
+  "exited_slashed",
+  "withdrawal_possible",
+  "withdrawal_done",
+]);
+const beaconCountdownReadinessStates = new Set([
+  "already_unlocked",
+  "ready_now",
+  "imminent_lt_24h",
+  "near_lt_7d",
+  "delayed_gt_7d",
+  "delayed_slashed",
+  "unknown_far_future",
+]);
+const beaconCountdownProvenanceKeys = [
+  "chain_id",
+  "beacon_url_redacted",
+  "state_id",
+  "genesis_time",
+  "genesis_validators_root",
+  "slots_per_epoch",
+  "seconds_per_slot",
+  "head_slot",
+  "head_epoch",
+  "head_root",
+  "head_timestamp_s",
+  "exit_unlocks_schema",
+  "exit_unlocks_sha256",
+  "exit_unlocks_block_number",
+  "exit_unlocks_block_hash",
+  "validator_batch_size",
+  "requests_used",
+  "rpc_cost_usd_micros",
+  "evidence_count",
+  "evidence_digest_sha256",
+];
+const beaconCountdownSummaryKeys = [
+  "megapools_tracked",
+  "validators_requested",
+  "validators_resolved",
+  "slashed_validators_total",
+  "ready_for_final_balance_total",
+  "far_future_validators_total",
+  "megapools_ready_now",
+  "megapools_imminent_lt_24h",
+  "megapools_near_lt_7d",
+  "megapools_delayed_slashed",
+  "megapools_delayed_gt_7d",
+  "megapools_unknown_far_future",
+  "total_locked_protocol_share_eth_wei",
+  "ready_now_protocol_share_eth_wei",
+  "imminent_24h_protocol_share_eth_wei",
+];
+const beaconCountdownNextKeys = [
+  "address",
+  "unlock_readiness",
+  "epochs_until_unlock",
+  "seconds_until_unlock",
+  "max_withdrawable_epoch",
+  "slashed_count",
+  "protocol_share_eth_wei",
+];
+const beaconCountdownMegapoolKeys = [
+  "address",
+  "node_address",
+  "watch_status",
+  "protocol_share_eth_wei",
+  "distributable_balance_wei",
+  "exiting_validator_count",
+  "exiting_pubkeys_captured",
+  "exiting_validators_resolved",
+  "all_exiting_pubkeys_resolved",
+  "status_counts",
+  "slashed_count",
+  "ready_for_final_balance_count",
+  "far_future_exit_count",
+  "total_validator_balance_gwei",
+  "max_withdrawable_epoch",
+  "earliest_unlock_slot",
+  "epochs_until_unlock",
+  "seconds_until_unlock",
+  "earliest_unlock_timestamp_s",
+  "unlock_readiness",
+];
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -874,6 +1034,21 @@ function formatWeiToGwei3(weiStr) {
     .toString()
     .padStart(3, "0");
   return `${whole.toString()}.${frac}`;
+}
+
+function formatCountdownSeconds(secs) {
+  if (secs === null || secs === undefined) return "unknown";
+  if (secs === 0) return "0s (ready)";
+  const days = Math.floor(secs / 86_400);
+  const remAfterDays = secs % 86_400;
+  const hours = Math.floor(remAfterDays / 3_600);
+  const remAfterHours = remAfterDays % 3_600;
+  const minutes = Math.floor(remAfterHours / 60);
+  const seconds = remAfterHours % 60;
+  if (days > 0) return `${days}d ${String(hours).padStart(2, "0")}h ${String(minutes).padStart(2, "0")}m`;
+  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+  if (minutes > 0) return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+  return `${seconds}s`;
 }
 
 function fmtSignedInt(value) {
@@ -4218,6 +4393,451 @@ function isValidSaturnExitUnlocks(section) {
   return true;
 }
 
+function isValidWhaleOsakaDrill(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.real_state_only == null &&
+      section.shadow_only == null &&
+      section.raw_signed_tx_redacted == null &&
+      section.provenance == null &&
+      section.summary == null;
+  }
+  if (
+    section.schema !== "oasis.reth-whale-exit-osaka-drill.v1" ||
+    !isSha256(section.report_sha256) ||
+    section.real_state_only !== false ||
+    section.shadow_only !== true ||
+    section.raw_signed_tx_redacted !== true
+  ) {
+    return false;
+  }
+
+  const prov = section.provenance;
+  if (
+    !hasExactKeys(prov, whaleOsakaDrillProvenanceKeys) ||
+    prov.chain_id !== 1 ||
+    typeof prov.hardfork !== "string" ||
+    !whaleOsakaDrillHardforks.has(prov.hardfork) ||
+    typeof prov.anvil_backend !== "string" ||
+    !whaleOsakaDrillBackends.has(prov.anvil_backend) ||
+    !isPosSafeInt(prov.fork_block_number) ||
+    typeof prov.fork_block_hash !== "string" ||
+    !lowerHash32Pattern.test(prov.fork_block_hash) ||
+    prov.fork_block_hash === depositProbeZeroHash32 ||
+    !isPosSafeInt(prov.state_block_number) ||
+    typeof prov.state_block_hash !== "string" ||
+    !lowerHash32Pattern.test(prov.state_block_hash) ||
+    prov.state_block_hash === depositProbeZeroHash32 ||
+    typeof prov.execution_base_fee_wei !== "string" ||
+    !posUintStrPattern.test(prov.execution_base_fee_wei) ||
+    typeof prov.synthetic_whale_deposit_eth_wei !== "string" ||
+    !posUintStrPattern.test(prov.synthetic_whale_deposit_eth_wei) ||
+    typeof prov.exchange_rate_wad !== "string" ||
+    !posUintStrPattern.test(prov.exchange_rate_wad) ||
+    typeof prov.max_burnable_reth_wei !== "string" ||
+    !posUintStrPattern.test(prov.max_burnable_reth_wei) ||
+    !isNonNegSafeInt(prov.inventory_refill_cost_bps) ||
+    prov.inventory_refill_cost_bps > 10_000 ||
+    !isNonNegSafeInt(prov.bribe_share_bps) ||
+    prov.bribe_share_bps > 10_000
+  ) {
+    return false;
+  }
+
+  const s = section.summary;
+  if (!hasExactKeys(s, whaleOsakaDrillSummaryKeys)) return false;
+  if (
+    typeof s.all_strategies_passed !== "boolean" ||
+    typeof s.all_invariants_passed !== "boolean" ||
+    !isNonNegSafeInt(s.strategies_executed_count) ||
+    s.strategies_executed_count > whaleOsakaDrillStrategies.length ||
+    !isNonNegSafeInt(s.strategies_passed_count) ||
+    s.strategies_passed_count > s.strategies_executed_count ||
+    typeof s.all_zero_wei_residuals !== "boolean" ||
+    typeof s.all_single_tokens_burned_verified !== "boolean" ||
+    typeof s.tri_split_beats_ekubo_single_all_base_fees !== "boolean" ||
+    typeof s.tri_split_beats_inventory_light_all_base_fees !== "boolean"
+  ) {
+    return false;
+  }
+  if (s.all_strategies_passed !== (s.strategies_passed_count === whaleOsakaDrillStrategies.length)) {
+    return false;
+  }
+  if (
+    s.all_invariants_passed !==
+      (s.all_strategies_passed && s.all_zero_wei_residuals && s.all_single_tokens_burned_verified)
+  ) {
+    return false;
+  }
+
+  if (
+    typeof s.tri_split_active_entrypoint !== "string" ||
+    !Object.hasOwn(whaleOsakaDrillEntrypointVenues, s.tri_split_active_entrypoint) ||
+    !Array.isArray(s.tri_split_active_venues)
+  ) {
+    return false;
+  }
+  const expVenues = whaleOsakaDrillEntrypointVenues[s.tri_split_active_entrypoint];
+  if (
+    s.tri_split_active_venues.length !== expVenues.length ||
+    s.tri_split_active_venues.some((v, idx) => v !== expVenues[idx])
+  ) {
+    return false;
+  }
+
+  if (
+    !hasExactKeys(s.gas_used_by_strategy, whaleOsakaDrillStrategies) ||
+    !hasExactKeys(s.calldata_bytes_by_strategy, whaleOsakaDrillStrategies) ||
+    !hasExactKeys(s.reth_burned_wei_by_strategy, whaleOsakaDrillStrategies) ||
+    !hasExactKeys(s.capital_deployed_reth_wei_by_strategy, whaleOsakaDrillStrategies)
+  ) {
+    return false;
+  }
+  const maxBurn = BigInt(prov.max_burnable_reth_wei);
+  for (const name of whaleOsakaDrillStrategies) {
+    const g = s.gas_used_by_strategy[name];
+    const cd = s.calldata_bytes_by_strategy[name];
+    const burnS = s.reth_burned_wei_by_strategy[name];
+    const capS = s.capital_deployed_reth_wei_by_strategy[name];
+    if (
+      !isNonNegSafeInt(g) ||
+      !isNonNegSafeInt(cd) ||
+      !isUintStr(burnS) ||
+      !isUintStr(capS) ||
+      (s.all_strategies_passed && (g < whaleOsakaDrillMinTxGas || cd < 4)) ||
+      BigInt(burnS) > maxBurn
+    ) {
+      return false;
+    }
+    if (whaleOsakaDrillAtomicSet.has(name)) {
+      if (capS !== "0") return false;
+    } else if (capS !== burnS) {
+      return false;
+    }
+  }
+
+  const winners = s.winners_by_base_fee_wei;
+  if (!isPlainObject(winners)) return false;
+  const wEntries = Object.entries(winners);
+  if (wEntries.length === 0) return false;
+  for (const [bfK, wV] of wEntries) {
+    if (!posUintStrPattern.test(bfK) || typeof wV !== "string" || !whaleOsakaDrillWinnerSet.has(wV)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidBeaconCountdown(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.provenance == null &&
+      section.summary == null &&
+      section.next_unlock == null &&
+      section.megapools == null;
+  }
+  if (
+    section.schema !== "oasis.reth-beacon-unlock-countdown.v1" ||
+    !isSha256(section.report_sha256)
+  ) {
+    return false;
+  }
+
+  const prov = section.provenance;
+  if (
+    !hasExactKeys(prov, beaconCountdownProvenanceKeys) ||
+    prov.chain_id !== 1 ||
+    typeof prov.beacon_url_redacted !== "string" ||
+    !prov.beacon_url_redacted.startsWith("https://") ||
+    /[\s?#@]/.test(prov.beacon_url_redacted) ||
+    typeof prov.state_id !== "string" ||
+    !beaconCountdownStateIds.has(prov.state_id) ||
+    prov.genesis_time !== beaconCountdownGenesisTime ||
+    prov.genesis_validators_root !== beaconCountdownGenesisRoot ||
+    prov.slots_per_epoch !== beaconCountdownSlotsPerEpoch ||
+    prov.seconds_per_slot !== beaconCountdownSecondsPerSlot ||
+    !isNonNegSafeInt(prov.head_slot) ||
+    prov.head_slot > beaconCountdownMaxFiniteEpoch * beaconCountdownSlotsPerEpoch ||
+    !isNonNegSafeInt(prov.head_epoch) ||
+    prov.head_epoch !== Math.floor(prov.head_slot / beaconCountdownSlotsPerEpoch) ||
+    typeof prov.head_root !== "string" ||
+    !lowerHash32Pattern.test(prov.head_root) ||
+    prov.head_root === depositProbeZeroHash32 ||
+    !isPosSafeInt(prov.head_timestamp_s) ||
+    BigInt(prov.head_timestamp_s) !==
+      BigInt(beaconCountdownGenesisTime) +
+        BigInt(prov.head_slot) * BigInt(beaconCountdownSecondsPerSlot) ||
+    prov.exit_unlocks_schema !== "oasis.reth-saturn-exit-unlock-probe.v1" ||
+    !isSha256(prov.exit_unlocks_sha256) ||
+    !isNonNegSafeInt(prov.exit_unlocks_block_number) ||
+    typeof prov.exit_unlocks_block_hash !== "string" ||
+    !lowerHash32Pattern.test(prov.exit_unlocks_block_hash) ||
+    prov.exit_unlocks_block_hash === depositProbeZeroHash32 ||
+    !isPosSafeInt(prov.validator_batch_size) ||
+    prov.validator_batch_size > beaconCountdownMaxBatch ||
+    !isPosSafeInt(prov.requests_used) ||
+    prov.requests_used < 2 ||
+    prov.rpc_cost_usd_micros !== 0 ||
+    prov.evidence_count !== prov.requests_used ||
+    !isSha256(prov.evidence_digest_sha256)
+  ) {
+    return false;
+  }
+
+  const s = section.summary;
+  const mps = section.megapools;
+  if (
+    !hasExactKeys(s, beaconCountdownSummaryKeys) ||
+    !Array.isArray(mps) ||
+    mps.length > beaconCountdownMaxMegapools
+  ) {
+    return false;
+  }
+
+  const seenAddrs = new Set();
+  let prevSort = null;
+  let valsReq = 0;
+  let valsRes = 0;
+  let slashedTot = 0;
+  let readyTot = 0;
+  let farTot = 0;
+  let readyNowC = 0;
+  let immC = 0;
+  let nearC = 0;
+  let delSlC = 0;
+  let delGt7dC = 0;
+  let unkFarC = 0;
+  let lockedProto = 0n;
+  let readyProto = 0n;
+  let immProto = 0n;
+
+  for (const row of mps) {
+    if (
+      !hasExactKeys(row, beaconCountdownMegapoolKeys) ||
+      typeof row.address !== "string" ||
+      !lowerAddrPattern.test(row.address) ||
+      row.address === depositProbeZeroAddr ||
+      seenAddrs.has(row.address) ||
+      (row.node_address !== null && (
+        typeof row.node_address !== "string" ||
+        !lowerAddrPattern.test(row.node_address) ||
+        row.node_address === depositProbeZeroAddr
+      )) ||
+      typeof row.watch_status !== "string" ||
+      !saturnExitUnlocksStatuses.has(row.watch_status) ||
+      !isUintStr(row.protocol_share_eth_wei) ||
+      !isUintStr(row.distributable_balance_wei) ||
+      !isNonNegSafeInt(row.exiting_validator_count) ||
+      row.exiting_validator_count > beaconCountdownMaxValidators ||
+      !isNonNegSafeInt(row.exiting_pubkeys_captured) ||
+      !isNonNegSafeInt(row.exiting_validators_resolved) ||
+      row.exiting_validators_resolved > row.exiting_pubkeys_captured ||
+      row.exiting_pubkeys_captured > row.exiting_validator_count ||
+      (row.watch_status === "exit_locked") !== (row.exiting_validator_count > 0) ||
+      typeof row.all_exiting_pubkeys_resolved !== "boolean" ||
+      row.all_exiting_pubkeys_resolved !==
+        (row.exiting_validators_resolved === row.exiting_validator_count) ||
+      !isPlainObject(row.status_counts) ||
+      !isNonNegSafeInt(row.slashed_count) ||
+      !isNonNegSafeInt(row.ready_for_final_balance_count) ||
+      !isNonNegSafeInt(row.far_future_exit_count) ||
+      !isUintStr(row.total_validator_balance_gwei) ||
+      typeof row.unlock_readiness !== "string" ||
+      !beaconCountdownReadinessStates.has(row.unlock_readiness)
+    ) {
+      return false;
+    }
+
+    const protoWei = BigInt(row.protocol_share_eth_wei);
+    if (protoWei > BigInt(row.distributable_balance_wei)) return false;
+
+    const scKeys = Object.keys(row.status_counts);
+    const scSorted = [...scKeys].sort();
+    if (scKeys.some((k, i) => k !== scSorted[i])) return false;
+    let scSum = 0;
+    for (const sk of scKeys) {
+      const sv = row.status_counts[sk];
+      if (!beaconCountdownValStatuses.has(sk) || !isPosSafeInt(sv)) return false;
+      scSum += sv;
+    }
+    if (scSum !== row.exiting_validators_resolved) return false;
+
+    const minSl = (row.status_counts.active_slashed ?? 0) + (row.status_counts.exited_slashed ?? 0);
+    const minRd =
+      (row.status_counts.withdrawal_possible ?? 0) + (row.status_counts.withdrawal_done ?? 0);
+    if (
+      row.slashed_count < minSl ||
+      row.slashed_count > row.exiting_validators_resolved ||
+      row.ready_for_final_balance_count < minRd ||
+      row.ready_for_final_balance_count > row.exiting_validators_resolved ||
+      row.far_future_exit_count > row.exiting_validators_resolved ||
+      (row.exiting_validators_resolved === 0 && row.total_validator_balance_gwei !== "0")
+    ) {
+      return false;
+    }
+
+    let expSecsBig = beaconCountdownNoneSecs;
+    let expReadiness;
+    if (
+      row.exiting_validator_count === 0 ||
+      row.exiting_validators_resolved === 0 ||
+      row.far_future_exit_count > 0
+    ) {
+      if (
+        row.max_withdrawable_epoch !== null ||
+        row.earliest_unlock_slot !== null ||
+        row.epochs_until_unlock !== null ||
+        row.seconds_until_unlock !== null ||
+        row.earliest_unlock_timestamp_s !== null
+      ) {
+        return false;
+      }
+      expReadiness = row.exiting_validator_count === 0 ? "already_unlocked" : "unknown_far_future";
+    } else {
+      if (
+        !isNonNegSafeInt(row.max_withdrawable_epoch) ||
+        row.max_withdrawable_epoch > beaconCountdownMaxFiniteEpoch ||
+        !isNonNegSafeInt(row.earliest_unlock_slot) ||
+        !isNonNegSafeInt(row.epochs_until_unlock) ||
+        !isNonNegSafeInt(row.seconds_until_unlock) ||
+        !isPosSafeInt(row.earliest_unlock_timestamp_s)
+      ) {
+        return false;
+      }
+      const expSlot = BigInt(row.max_withdrawable_epoch) * BigInt(beaconCountdownSlotsPerEpoch);
+      const expEp = row.max_withdrawable_epoch > prov.head_epoch
+        ? row.max_withdrawable_epoch - prov.head_epoch
+        : 0;
+      const slotDiff = expSlot > BigInt(prov.head_slot) ? expSlot - BigInt(prov.head_slot) : 0n;
+      expSecsBig = slotDiff * BigInt(beaconCountdownSecondsPerSlot);
+      const expTs =
+        BigInt(beaconCountdownGenesisTime) + expSlot * BigInt(beaconCountdownSecondsPerSlot);
+      if (
+        BigInt(row.earliest_unlock_slot) !== expSlot ||
+        row.epochs_until_unlock !== expEp ||
+        BigInt(row.seconds_until_unlock) !== expSecsBig ||
+        BigInt(row.earliest_unlock_timestamp_s) !== expTs
+      ) {
+        return false;
+      }
+      if (
+        row.max_withdrawable_epoch <= prov.head_epoch &&
+        row.ready_for_final_balance_count !== row.exiting_validators_resolved
+      ) {
+        return false;
+      }
+      if (expEp === 0 && row.all_exiting_pubkeys_resolved) {
+        expReadiness = "ready_now";
+      } else if (row.seconds_until_unlock <= beaconCountdownSeconds24h) {
+        expReadiness = "imminent_lt_24h";
+      } else if (row.seconds_until_unlock <= beaconCountdownSeconds7d) {
+        expReadiness = "near_lt_7d";
+      } else if (row.slashed_count > 0) {
+        expReadiness = "delayed_slashed";
+      } else {
+        expReadiness = "delayed_gt_7d";
+      }
+    }
+    if (row.unlock_readiness !== expReadiness) return false;
+
+    const rank = expReadiness === "ready_now"
+      ? 0
+      : expReadiness === "imminent_lt_24h"
+        ? 1
+        : expReadiness === "near_lt_7d"
+          ? 2
+          : expReadiness === "delayed_gt_7d"
+            ? 3
+            : expReadiness === "delayed_slashed"
+              ? 4
+              : 5;
+    const curSort = [rank, expSecsBig, protoWei, row.address];
+    if (prevSort !== null) {
+      const ordered =
+        prevSort[0] < curSort[0] ||
+        (prevSort[0] === curSort[0] && prevSort[1] < curSort[1]) ||
+        (prevSort[0] === curSort[0] && prevSort[1] === curSort[1] && prevSort[2] > curSort[2]) ||
+        (prevSort[0] === curSort[0] &&
+          prevSort[1] === curSort[1] &&
+          prevSort[2] === curSort[2] &&
+          prevSort[3] < curSort[3]);
+      if (!ordered) return false;
+    }
+    prevSort = curSort;
+    seenAddrs.add(row.address);
+
+    valsReq += row.exiting_pubkeys_captured;
+    valsRes += row.exiting_validators_resolved;
+    slashedTot += row.slashed_count;
+    readyTot += row.ready_for_final_balance_count;
+    farTot += row.far_future_exit_count;
+    if (row.exiting_validator_count > 0) lockedProto += protoWei;
+    if (expReadiness === "ready_now") {
+      readyNowC += 1;
+      readyProto += protoWei;
+    } else if (expReadiness === "imminent_lt_24h") {
+      immC += 1;
+      immProto += protoWei;
+    } else if (expReadiness === "near_lt_7d") {
+      nearC += 1;
+    } else if (expReadiness === "delayed_slashed") {
+      delSlC += 1;
+    } else if (expReadiness === "delayed_gt_7d") {
+      delGt7dC += 1;
+    } else if (expReadiness === "unknown_far_future") {
+      unkFarC += 1;
+    }
+  }
+
+  const expReqs =
+    2 + (valsReq > 0 ? Math.floor((valsReq + prov.validator_batch_size - 1) / prov.validator_batch_size) : 0);
+  if (prov.requests_used !== expReqs) return false;
+
+  if (
+    s.megapools_tracked !== mps.length ||
+    s.validators_requested !== valsReq ||
+    s.validators_resolved !== valsRes ||
+    s.slashed_validators_total !== slashedTot ||
+    s.ready_for_final_balance_total !== readyTot ||
+    s.far_future_validators_total !== farTot ||
+    s.megapools_ready_now !== readyNowC ||
+    s.megapools_imminent_lt_24h !== immC ||
+    s.megapools_near_lt_7d !== nearC ||
+    s.megapools_delayed_slashed !== delSlC ||
+    s.megapools_delayed_gt_7d !== delGt7dC ||
+    s.megapools_unknown_far_future !== unkFarC ||
+    s.total_locked_protocol_share_eth_wei !== lockedProto.toString() ||
+    s.ready_now_protocol_share_eth_wei !== readyProto.toString() ||
+    s.imminent_24h_protocol_share_eth_wei !== immProto.toString()
+  ) {
+    return false;
+  }
+
+  const nxt = section.next_unlock;
+  if (mps.length === 0) {
+    if (nxt !== null) return false;
+  } else {
+    const m0 = mps[0];
+    if (
+      !hasExactKeys(nxt, beaconCountdownNextKeys) ||
+      nxt.address !== m0.address ||
+      nxt.unlock_readiness !== m0.unlock_readiness ||
+      nxt.epochs_until_unlock !== m0.epochs_until_unlock ||
+      nxt.seconds_until_unlock !== m0.seconds_until_unlock ||
+      nxt.max_withdrawable_epoch !== m0.max_withdrawable_epoch ||
+      nxt.slashed_count !== m0.slashed_count ||
+      nxt.protocol_share_eth_wei !== m0.protocol_share_eth_wei
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -4234,6 +4854,8 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_saturn_scan", isValidSaturnInflowScan],
     ["reth_whale_exit_split", isValidWhaleExitSplit],
     ["reth_saturn_exit_unlocks", isValidSaturnExitUnlocks],
+    ["reth_whale_osaka_drill", isValidWhaleOsakaDrill],
+    ["reth_beacon_countdown", isValidBeaconCountdown],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -4641,6 +5263,8 @@ function renderRethBurn(rethBurn) {
   const sat = rethBurn.reth_saturn_scan ?? null;
   const wes = rethBurn.reth_whale_exit_split ?? null;
   const seu = rethBurn.reth_saturn_exit_unlocks ?? null;
+  const wod = rethBurn.reth_whale_osaka_drill ?? null;
+  const bcd = rethBurn.reth_beacon_countdown ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -4655,7 +5279,9 @@ function renderRethBurn(rethBurn) {
     it?.available ||
     sat?.available ||
     wes?.available ||
-    seu?.available
+    seu?.available ||
+    wod?.available ||
+    bcd?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -5045,6 +5671,49 @@ function renderRethBurn(rethBurn) {
       {
         label: "Saturn-1 Top Imminent Unlock",
         value: topText,
+      },
+    );
+  }
+  if (wod?.available) {
+    const prov = wod.provenance;
+    const s = wod.summary;
+    const winnerSummary = Object.entries(s.winners_by_base_fee_wei)
+      .map(([bf, w]) => `${formatWeiToGwei3(bf)}g:${w}`)
+      .join(", ");
+    statsCards.push(
+      {
+        label: "Whale 24-ETH Osaka Drill (Strategies / Residuals)",
+        value: `blk ${fmtInt(prov.fork_block_number)} (${prov.hardfork}) · ${fmtInt(s.strategies_passed_count)}/${fmtInt(s.strategies_executed_count)} passed · zero_wei_residuals=${s.all_zero_wei_residuals} · real_state_only=${wod.real_state_only}`,
+      },
+      {
+        label: "Osaka Drill Tri-Split & Collateral",
+        value: `${formatWeiToEth6(prov.synthetic_whale_deposit_eth_wei)} ETH (${formatWeiToEth6(prov.max_burnable_reth_wei)} rETH max burn) · ${s.tri_split_active_entrypoint} · beats_light=${s.tri_split_beats_inventory_light_all_base_fees}`,
+      },
+      {
+        label: "Osaka Drill Winners by Base Fee",
+        value: winnerSummary,
+      },
+    );
+  }
+  if (bcd?.available) {
+    const prov = bcd.provenance;
+    const s = bcd.summary;
+    const nxt = bcd.next_unlock;
+    const nextText = nxt
+      ? `${nxt.unlock_readiness} ${short(nxt.address, 12)} · ${formatCountdownSeconds(nxt.seconds_until_unlock)} (ep ${nxt.epochs_until_unlock === null ? "N/A" : fmtInt(nxt.epochs_until_unlock)}, slashed ${fmtInt(nxt.slashed_count)}) · ${formatWeiToEth6(nxt.protocol_share_eth_wei)} ETH`
+      : "None";
+    statsCards.push(
+      {
+        label: "Beacon Unlock Countdown (Head / Validators)",
+        value: `slot ${fmtInt(prov.head_slot)} (epoch ${fmtInt(prov.head_epoch)}) · ${fmtInt(s.megapools_tracked)} MPs · ${fmtInt(s.validators_resolved)}/${fmtInt(s.validators_requested)} vals · ready_fb=${fmtInt(s.ready_for_final_balance_total)} · slashed=${fmtInt(s.slashed_validators_total)}`,
+      },
+      {
+        label: "Beacon Unlock Readiness & Value",
+        value: `ready_now ${fmtInt(s.megapools_ready_now)} (${formatWeiToEth6(s.ready_now_protocol_share_eth_wei)} ETH) · <24h ${fmtInt(s.megapools_imminent_lt_24h)} · locked ${formatWeiToEth6(s.total_locked_protocol_share_eth_wei)} ETH`,
+      },
+      {
+        label: "Beacon Next Megapool Unlock",
+        value: nextText,
       },
     );
   }
@@ -5990,6 +6659,108 @@ function renderRethBurn(rethBurn) {
     } else if (seu !== null) {
       detailLines.push("Saturn-1 Exit Unlock Monitor: Not loaded");
       tableRows.push([esc("Saturn-1 Exit Unlock Monitor"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (wod?.available) {
+      const prov = wod.provenance;
+      const s = wod.summary;
+      const wodSummary = [
+        `fork_blk=${fmtInt(prov.fork_block_number)}`,
+        `hardfork=${prov.hardfork}`,
+        `deposit=${formatWeiToEth6(prov.synthetic_whale_deposit_eth_wei)} ETH`,
+        `max_burn=${formatWeiToEth6(prov.max_burnable_reth_wei)} rETH`,
+        `passed=${fmtInt(s.strategies_passed_count)}/${fmtInt(s.strategies_executed_count)}`,
+        `zero_residuals=${s.all_zero_wei_residuals}`,
+        `real_state_only=${wod.real_state_only}`,
+      ].join(" · ");
+      const gasSummary = Object.entries(s.gas_used_by_strategy)
+        .map(([k, v]) => `${k}=${fmtInt(v)}`)
+        .join(", ");
+      const wodEcon = [
+        `tri_entrypoint=${s.tri_split_active_entrypoint}`,
+        `tri_beats_light_all=${s.tri_split_beats_inventory_light_all_base_fees}`,
+        `gas=[${gasSummary}]`,
+      ].join(" · ");
+      detailLines.push(
+        `Whale 24-ETH Osaka Fork Drill [${shadowNonDirectBadge}] · ${wodSummary} · sha256=${short(wod.report_sha256, 12)}`
+      );
+      detailLines.push(`Osaka Drill Tri-Split & Gas Profile: ${wodEcon}`);
+      tableRows.push(
+        [
+          esc("Whale 24-ETH Osaka Fork Drill (Synthetic)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`real_state_only=${wod.real_state_only}`),
+            badgeHtml(`passed=${fmtInt(s.strategies_passed_count)}/${fmtInt(s.strategies_executed_count)}`),
+            badgeHtml(`zero_res=${s.all_zero_wei_residuals}`),
+          ].join(" "),
+          `${esc(wodSummary)} · ${digestHtml(wod.report_sha256)}`,
+        ],
+        [
+          esc("Osaka Drill Tri-Split & Gas Profile"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(s.tri_split_active_entrypoint),
+            badgeHtml(`beats_light=${s.tri_split_beats_inventory_light_all_base_fees}`),
+          ].join(" "),
+          esc(wodEcon),
+        ],
+      );
+    } else if (wod !== null) {
+      detailLines.push("Whale 24-ETH Osaka Fork Drill: Not loaded");
+      tableRows.push([esc("Whale 24-ETH Osaka Fork Drill"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (bcd?.available) {
+      const prov = bcd.provenance;
+      const s = bcd.summary;
+      const nxt = bcd.next_unlock;
+      const bcdSummary = [
+        `head_slot=${fmtInt(prov.head_slot)}`,
+        `head_epoch=${fmtInt(prov.head_epoch)}`,
+        `state=${prov.state_id}`,
+        `mps=${fmtInt(s.megapools_tracked)}`,
+        `vals=${fmtInt(s.validators_resolved)}/${fmtInt(s.validators_requested)}`,
+        `slashed=${fmtInt(s.slashed_validators_total)}`,
+        `ready_fb=${fmtInt(s.ready_for_final_balance_total)}`,
+        `rpc_reqs=${fmtInt(prov.requests_used)}`,
+      ].join(" · ");
+      const bcdEcon = [
+        `ready_now=${fmtInt(s.megapools_ready_now)} (${formatWeiToEth6(s.ready_now_protocol_share_eth_wei)} ETH)`,
+        `imminent_24h=${fmtInt(s.megapools_imminent_lt_24h)} (${formatWeiToEth6(s.imminent_24h_protocol_share_eth_wei)} ETH)`,
+        `locked=${formatWeiToEth6(s.total_locked_protocol_share_eth_wei)} ETH`,
+        nxt
+          ? `next=${nxt.unlock_readiness}:${short(nxt.address, 12)} (${formatCountdownSeconds(nxt.seconds_until_unlock)}, max_ep=${nxt.max_withdrawable_epoch === null ? "N/A" : fmtInt(nxt.max_withdrawable_epoch)})`
+          : "next=none",
+      ].join(" · ");
+      detailLines.push(
+        `Beacon Unlock Countdown [${shadowNonDirectBadge}] · ${bcdSummary} · sha256=${short(bcd.report_sha256, 12)}`
+      );
+      detailLines.push(`Beacon Readiness & Next Unlock Horizon: ${bcdEcon}`);
+      tableRows.push(
+        [
+          esc("Beacon Unlock Countdown (Eth2 REST API)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`epoch=${fmtInt(prov.head_epoch)}`),
+            badgeHtml(`ready_now=${fmtInt(s.megapools_ready_now)}`),
+            badgeHtml(`slashed=${fmtInt(s.slashed_validators_total)}`),
+          ].join(" "),
+          `${esc(bcdSummary)} · ${digestHtml(bcd.report_sha256)}`,
+        ],
+        [
+          esc("Beacon Readiness & Next Unlock Horizon"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`<24h=${fmtInt(s.megapools_imminent_lt_24h)}`),
+            badgeHtml(`locked=${formatWeiToEth6(s.total_locked_protocol_share_eth_wei)} ETH`),
+          ].join(" "),
+          esc(bcdEcon),
+        ],
+      );
+    } else if (bcd !== null) {
+      detailLines.push("Beacon Unlock Countdown: Not loaded");
+      tableRows.push([esc("Beacon Unlock Countdown"), badgeHtml("Not loaded"), esc("Not loaded")]);
     }
   }
   $("radar-reth-detail").textContent = detailLines.join("\n");

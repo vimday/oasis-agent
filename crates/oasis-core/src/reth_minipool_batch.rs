@@ -37,8 +37,9 @@ use crate::reth_arbiter::{
 };
 use crate::reth_joint_block::{
     DEFAULT_INVENTORY_REFILL_COST_BPS, MAX_DIRECT_POOLS, MAX_LIFECYCLE_ADJUSTMENTS,
-    PoolLifecycleAdjustment, RethJointBlockError, RethJointBlockSizeSweepRequest,
-    WstethTwoHopSweepInput, evaluate_reth_joint_block_size_sweep,
+    PoolLifecycleAdjustment, PreparedJointBlockSizeSweep, RethJointBlockError,
+    RethJointBlockSizeSweepRequest, RouteFamilyOpportunityDeltas, WstethTwoHopSweepInput,
+    u256_to_sweep_size_u128,
 };
 use crate::u256_math::{U256, U512, mul_div_down, mul_u256_to_u512};
 
@@ -77,7 +78,6 @@ pub const WAVE48_NODE_DISTRIBUTOR_MARGINAL_GAS: u64 = 118_817;
 pub const WAVE48_NODE_DISTRIBUTOR_COLD_OVERHEAD_GAS: u64 = 51_588;
 
 const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
-const INT128_BOUND_U256: U256 = U256::from_u128(1u128 << 127);
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RethHeterogeneousBatchError {
@@ -864,6 +864,65 @@ impl BatchGasProfileInput {
                 "heterogeneous_batch_gas",
             ))
     }
+
+    /// Zero-allocation version of [`Self::heterogeneous_batch_gas`] operating directly on
+    /// indices into `ranked` (for stack-allocated subset enumeration).
+    fn heterogeneous_batch_gas_for_indices(
+        &self,
+        ranked: &[ValidatedCandidate],
+        indices: &[usize],
+    ) -> Result<u64, RethHeterogeneousBatchError> {
+        if indices.len() > MAX_SCHEDULABLE_MINIPOOLS {
+            return Err(RethHeterogeneousBatchError::InvalidInput(format!(
+                "subset length ({}) exceeds MAX_SCHEDULABLE_MINIPOOLS ({MAX_SCHEDULABLE_MINIPOOLS})",
+                indices.len()
+            )));
+        }
+        if indices.is_empty() {
+            return Ok(0);
+        }
+        let mut total_marginal: u64 = 0;
+        let mut has_minipool = false;
+        let mut has_megapool = false;
+        let mut has_node_distributor = false;
+
+        for &idx in indices {
+            let item = &ranked[idx];
+            total_marginal = total_marginal
+                .checked_add(item.gas_cost)
+                .ok_or(RethHeterogeneousBatchError::Overflow("total_marginal_gas"))?;
+            if item.source_kind.is_minipool_class() {
+                has_minipool = true;
+            } else if item.source_kind == InflowSourceKind::Megapool {
+                has_megapool = true;
+            } else {
+                has_node_distributor = true;
+            }
+        }
+
+        let mut cold_total: u64 = 0;
+        if has_minipool {
+            cold_total = cold_total
+                .checked_add(self.first_minipool_cold_overhead_gas)
+                .ok_or(RethHeterogeneousBatchError::Overflow("cold_total_gas"))?;
+        }
+        if has_megapool {
+            cold_total = cold_total
+                .checked_add(self.megapool_cold_overhead_gas)
+                .ok_or(RethHeterogeneousBatchError::Overflow("cold_total_gas"))?;
+        }
+        if has_node_distributor {
+            cold_total = cold_total
+                .checked_add(self.node_distributor_cold_overhead_gas)
+                .ok_or(RethHeterogeneousBatchError::Overflow("cold_total_gas"))?;
+        }
+
+        total_marginal
+            .checked_add(cold_total)
+            .ok_or(RethHeterogeneousBatchError::Overflow(
+                "heterogeneous_batch_gas",
+            ))
+    }
 }
 
 /// Candidate inflow source input (`minipool_v3`, `minipool_legacy`, `megapool`, `node_distributor`).
@@ -1269,9 +1328,28 @@ fn apply_lifecycle_delta(
     Ok(())
 }
 
+fn check_lifecycle_delta_overflow(
+    base_lifecycle: &BTreeMap<String, PoolLifecycleAdjustment>,
+    key: &str,
+    delta_wei: U256,
+) -> Result<(), RethHeterogeneousBatchError> {
+    if delta_wei.is_zero() {
+        return Ok(());
+    }
+    if let Some(existing) = base_lifecycle.get(key) {
+        let prev = existing.opportunity_cost_wei.unwrap_or(U256::ZERO);
+        prev.checked_add(delta_wei).ok_or_else(|| {
+            RethHeterogeneousBatchError::InvalidInput(format!(
+                "adjusted opportunity_cost_wei for {key:?} exceeds uint256"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 // --------------------------------------------------------------------------- per-subset evaluation
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct ParsedSubsetSweep {
     has_optimal: bool,
     optimal_burn_size_reth_wei: Option<U256>,
@@ -1279,7 +1357,6 @@ struct ParsedSubsetSweep {
     selected_call_style: Option<CallStyle>,
     expected_net_profit_wei: Option<U512>,
     policy_max_bribe_wei: Option<U512>,
-    decision_sha256: Option<String>,
     capacity_exhausted: bool,
     unbounded_would_exceed_capacity: bool,
 }
@@ -1299,76 +1376,28 @@ const fn max_extra_gas_for_k(k: usize) -> u64 {
 }
 
 struct InProcessSweepContext {
-    sweep_req: RethJointBlockSizeSweepRequest,
-    sorted_base_sizes: Vec<U256>,
+    prepared: PreparedJointBlockSizeSweep,
+    exchange_rate_wad: U256,
+    base_fee_wei: U256,
+    base_min_profit: U256,
+    max_bribe_share_bps: u32,
+    sorted_base_sizes_u128: Vec<u128>,
+    max_base_size: U256,
     direct_pool_keys: Vec<String>,
     wsteth_pool_keys: Vec<String>,
     base_lifecycle: BTreeMap<String, PoolLifecycleAdjustment>,
     gas_profile: BatchGasProfileInput,
     scheduler_min_net_profit_wei: U256,
     cache: HashMap<(U256, u64, usize), ParsedSubsetSweep>,
+    effective_sizes_scratch: Vec<u128>,
 }
 
 impl InProcessSweepContext {
-    fn eval_cached(
-        &mut self,
-        collat: U256,
+    fn route_deltas_for(
+        &self,
         extra_gas: u64,
         k: usize,
-    ) -> Result<ParsedSubsetSweep, RethHeterogeneousBatchError> {
-        let cache_key = (collat, extra_gas, k);
-        if let Some(cached) = self.cache.get(&cache_key) {
-            return Ok(cached.clone());
-        }
-
-        let max_extra = max_extra_gas_for_k(k);
-        if k == 0 && extra_gas != 0 {
-            return Err(RethHeterogeneousBatchError::InvalidInput(format!(
-                "extra_inflow_gas must be 0 when k == 0, got {extra_gas}"
-            )));
-        }
-        if k > 0 && extra_gas < (k as u64) * MIN_MINIPOOL_GAS_COST {
-            return Err(RethHeterogeneousBatchError::InvalidInput(format!(
-                "extra_inflow_gas ({extra_gas}) below minimum for k={k}"
-            )));
-        }
-        if extra_gas > max_extra {
-            return Err(RethHeterogeneousBatchError::InvalidInput(format!(
-                "extra_inflow_gas ({extra_gas}) exceeds maximum ({max_extra}) for k={k}"
-            )));
-        }
-
-        let exchange_rate_wad = self.sweep_req.exchange_rate_wad;
-        let base_fee_wei = self.sweep_req.base_fee_wei;
-        let base_min_profit = self.sweep_req.min_net_profit_wei;
-        let max_bribe_share_bps = self.sweep_req.max_bribe_share_bps;
-
-        let max_burn = mul_div_down(collat, WAD_U256, exchange_rate_wad).ok_or(
-            RethHeterogeneousBatchError::Overflow("max_burnable_reth_wei"),
-        )?;
-        let max_base_size = *self
-            .sorted_base_sizes
-            .last()
-            .ok_or_else(|| RethHeterogeneousBatchError::InvalidInput("empty base sweep".into()))?;
-        let q_cap = max_burn.min(max_base_size);
-
-        let mut effective_sizes: Vec<StrictU256> =
-            Vec::with_capacity(self.sorted_base_sizes.len() + 1);
-        let inject_q_cap = q_cap >= U256::ONE
-            && q_cap < INT128_BOUND_U256
-            && self.sorted_base_sizes.binary_search(&q_cap).is_err();
-        let mut injected = false;
-        for &sz in &self.sorted_base_sizes {
-            if inject_q_cap && !injected && q_cap < sz {
-                effective_sizes.push(StrictU256(q_cap));
-                injected = true;
-            }
-            effective_sizes.push(StrictU256(sz));
-        }
-        if inject_q_cap && !injected {
-            effective_sizes.push(StrictU256(q_cap));
-        }
-
+    ) -> Result<RouteFamilyOpportunityDeltas, RethHeterogeneousBatchError> {
         let inv_gas = extra_gas
             .checked_add(
                 self.gas_profile
@@ -1389,33 +1418,114 @@ impl InProcessSweepContext {
             .ok_or(RethHeterogeneousBatchError::Overflow("wst_extra_gas"))?;
 
         let inv_delta_wei = U256::from_u64(inv_gas)
-            .checked_mul(base_fee_wei)
+            .checked_mul(self.base_fee_wei)
             .ok_or(RethHeterogeneousBatchError::Overflow("inv_delta_wei"))?;
         let dir_delta_wei = U256::from_u64(dir_gas)
-            .checked_mul(base_fee_wei)
+            .checked_mul(self.base_fee_wei)
             .ok_or(RethHeterogeneousBatchError::Overflow("dir_delta_wei"))?;
         let wst_delta_wei = U256::from_u64(wst_gas)
-            .checked_mul(base_fee_wei)
+            .checked_mul(self.base_fee_wei)
             .ok_or(RethHeterogeneousBatchError::Overflow("wst_delta_wei"))?;
 
-        let mut adjustments = self.base_lifecycle.clone();
-        apply_lifecycle_delta(&mut adjustments, "light_inventory", inv_delta_wei)?;
-        for pid in &self.direct_pool_keys {
-            apply_lifecycle_delta(&mut adjustments, pid, dir_delta_wei)?;
-        }
-        for pid in &self.wsteth_pool_keys {
-            apply_lifecycle_delta(&mut adjustments, pid, wst_delta_wei)?;
+        Ok(RouteFamilyOpportunityDeltas {
+            light_inventory_delta_wei: inv_delta_wei,
+            direct_single_delta_wei: dir_delta_wei,
+            wsteth_two_hop_delta_wei: wst_delta_wei,
+        })
+    }
+
+    fn eval_cached(
+        &mut self,
+        collat: U256,
+        extra_gas: u64,
+        k: usize,
+    ) -> Result<ParsedSubsetSweep, RethHeterogeneousBatchError> {
+        let cache_key = (collat, extra_gas, k);
+        if let Some(&cached) = self.cache.get(&cache_key) {
+            return Ok(cached);
         }
 
-        self.sweep_req.sweep_sizes_reth_wei = effective_sizes;
-        self.sweep_req.max_collateral_eth_wei = Some(collat);
-        self.sweep_req.pool_lifecycle_adjustments = if adjustments.is_empty() {
+        let max_extra = max_extra_gas_for_k(k);
+        if k == 0 && extra_gas != 0 {
+            return Err(RethHeterogeneousBatchError::InvalidInput(format!(
+                "extra_inflow_gas must be 0 when k == 0, got {extra_gas}"
+            )));
+        }
+        if k > 0 && extra_gas < (k as u64) * MIN_MINIPOOL_GAS_COST {
+            return Err(RethHeterogeneousBatchError::InvalidInput(format!(
+                "extra_inflow_gas ({extra_gas}) below minimum for k={k}"
+            )));
+        }
+        if extra_gas > max_extra {
+            return Err(RethHeterogeneousBatchError::InvalidInput(format!(
+                "extra_inflow_gas ({extra_gas}) exceeds maximum ({max_extra}) for k={k}"
+            )));
+        }
+
+        let exchange_rate_wad = self.exchange_rate_wad;
+        let base_fee_wei = self.base_fee_wei;
+        let base_min_profit = self.base_min_profit;
+        let max_bribe_share_bps = self.max_bribe_share_bps;
+
+        let max_burn = mul_div_down(collat, WAD_U256, exchange_rate_wad).ok_or(
+            RethHeterogeneousBatchError::Overflow("max_burnable_reth_wei"),
+        )?;
+        let q_cap = max_burn.min(self.max_base_size);
+
+        self.effective_sizes_scratch.clear();
+        let q_cap_u128 = u256_to_sweep_size_u128(q_cap)
+            .filter(|v| self.sorted_base_sizes_u128.binary_search(v).is_err());
+        let mut injected = false;
+        for &sz in &self.sorted_base_sizes_u128 {
+            if let Some(qc) = q_cap_u128
+                && !injected
+                && qc < sz
+            {
+                self.effective_sizes_scratch.push(qc);
+                injected = true;
+            }
+            self.effective_sizes_scratch.push(sz);
+        }
+        if let Some(qc) = q_cap_u128
+            && !injected
+        {
+            self.effective_sizes_scratch.push(qc);
+        }
+
+        let route_deltas = self.route_deltas_for(extra_gas, k)?;
+        if !self.base_lifecycle.is_empty() {
+            check_lifecycle_delta_overflow(
+                &self.base_lifecycle,
+                "light_inventory",
+                route_deltas.light_inventory_delta_wei,
+            )?;
+            for pid in &self.direct_pool_keys {
+                check_lifecycle_delta_overflow(
+                    &self.base_lifecycle,
+                    pid,
+                    route_deltas.direct_single_delta_wei,
+                )?;
+            }
+            for pid in &self.wsteth_pool_keys {
+                check_lifecycle_delta_overflow(
+                    &self.base_lifecycle,
+                    pid,
+                    route_deltas.wsteth_two_hop_delta_wei,
+                )?;
+            }
+        }
+
+        let base_lc_opt = if self.base_lifecycle.is_empty() {
             None
         } else {
-            Some(adjustments)
+            Some(&self.base_lifecycle)
         };
-
-        let sweep = evaluate_reth_joint_block_size_sweep(&self.sweep_req)?;
+        let sweep = self.prepared.evaluate_for_batch_subset(
+            &self.effective_sizes_scratch,
+            Some(collat),
+            base_lc_opt,
+            route_deltas,
+        )?;
 
         let capacity_exhausted =
             max_burn.is_zero() || sweep.sizes_filtered_by_capacity == sweep.sizes_evaluated;
@@ -1429,7 +1539,6 @@ impl InProcessSweepContext {
                 selected_call_style: None,
                 expected_net_profit_wei: None,
                 policy_max_bribe_wei: None,
-                decision_sha256: None,
                 capacity_exhausted,
                 unbounded_would_exceed_capacity: unbounded_exceeds,
             }
@@ -1450,11 +1559,6 @@ impl InProcessSweepContext {
             let best_size = sweep.best_size_reth_wei.ok_or_else(|| {
                 RethHeterogeneousBatchError::InvalidInput("sweep missing best_size_reth_wei".into())
             })?;
-            let best_decision_sha = sweep.best_decision_sha256.ok_or_else(|| {
-                RethHeterogeneousBatchError::InvalidInput(
-                    "sweep missing best_decision_sha256".into(),
-                )
-            })?;
 
             let winner_gas = extra_gas
                 .checked_add(
@@ -1466,19 +1570,15 @@ impl InProcessSweepContext {
                 .checked_mul(base_fee_wei)
                 .ok_or(RethHeterogeneousBatchError::Overflow("winner_delta_wei"))?;
 
-            let mut net_before_adj: Option<SignedU512> = None;
-            for row in &sweep.results {
-                if row.size_reth_wei == best_size {
-                    if let Some(raw_bid_cap) = row.winner_max_bid_capacity_wei {
-                        let sum = raw_bid_cap
-                            .checked_add(base_min_profit.to_u512())
-                            .ok_or(RethHeterogeneousBatchError::Overflow("net_before_adj_sum"))?;
-                        net_before_adj =
-                            Some(SignedU512::from_u512_diff(sum, winner_delta_wei.to_u512()));
-                    }
-                    break;
-                }
-            }
+            let net_before_adj: Option<SignedU512> =
+                if let Some(raw_bid_cap) = sweep.best_winner_max_bid_capacity_wei {
+                    let sum = raw_bid_cap
+                        .checked_add(base_min_profit.to_u512())
+                        .ok_or(RethHeterogeneousBatchError::Overflow("net_before_adj_sum"))?;
+                    Some(SignedU512::from_u512_diff(sum, winner_delta_wei.to_u512()))
+                } else {
+                    None
+                };
 
             let base_floor_signed = SignedU512::from_u256(base_min_profit);
             let sched_floor_signed = SignedU512::from_u256(self.scheduler_min_net_profit_wei);
@@ -1496,7 +1596,6 @@ impl InProcessSweepContext {
                     selected_call_style: None,
                     expected_net_profit_wei: None,
                     policy_max_bribe_wei: None,
-                    decision_sha256: None,
                     capacity_exhausted,
                     unbounded_would_exceed_capacity: unbounded_exceeds,
                 }
@@ -1543,38 +1642,92 @@ impl InProcessSweepContext {
                     selected_call_style: Some(CallStyle::for_route_and_k(best_family, k)),
                     expected_net_profit_wei: Some(best_profit.mag),
                     policy_max_bribe_wei: Some(best_bribe),
-                    decision_sha256: Some(best_decision_sha),
                     capacity_exhausted,
                     unbounded_would_exceed_capacity: unbounded_exceeds,
                 }
             }
         };
 
-        self.cache.insert(cache_key, parsed.clone());
+        self.cache.insert(cache_key, parsed);
         Ok(parsed)
+    }
+
+    /// Compute the exact canonical `decision_sha256` ONLY for the single winning `(k)` subset.
+    fn compute_winner_decision_sha256(
+        &mut self,
+        best_size_reth_wei: U256,
+        extra_gas: u64,
+        k: usize,
+    ) -> Result<String, RethHeterogeneousBatchError> {
+        let size_u128 = u256_to_sweep_size_u128(best_size_reth_wei).ok_or_else(|| {
+            RethHeterogeneousBatchError::InvalidInput(format!(
+                "best_size_reth_wei ({best_size_reth_wei}) out of 1..2^127"
+            ))
+        })?;
+        let route_deltas = self.route_deltas_for(extra_gas, k)?;
+        let mut adjustments = self.base_lifecycle.clone();
+        apply_lifecycle_delta(
+            &mut adjustments,
+            "light_inventory",
+            route_deltas.light_inventory_delta_wei,
+        )?;
+        for pid in &self.direct_pool_keys {
+            apply_lifecycle_delta(&mut adjustments, pid, route_deltas.direct_single_delta_wei)?;
+        }
+        for pid in &self.wsteth_pool_keys {
+            apply_lifecycle_delta(&mut adjustments, pid, route_deltas.wsteth_two_hop_delta_wei)?;
+        }
+        let adj_opt = if adjustments.is_empty() {
+            None
+        } else {
+            Some(&adjustments)
+        };
+        Ok(self
+            .prepared
+            .compute_decision_sha256_for_size(size_u128, adj_opt)?)
     }
 }
 
 // --------------------------------------------------------------------------- comparison keys
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SubsetOptKey {
+#[inline]
+fn compare_stack_subset_addrs(ranked: &[ValidatedCandidate], a: &[u16], b: &[u16]) -> Ordering {
+    for (&ia, &ib) in a.iter().zip(b.iter()) {
+        let ord = ranked[usize::from(ia)]
+            .address
+            .cmp(&ranked[usize::from(ib)].address);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StackSubsetOptKey {
     profit: U512,
     extra_gas: u64,
     burn_size: U256,
-    addresses: Vec<String>,
+    k: usize,
+    ranked_indices: [u16; MAX_SCHEDULABLE_MINIPOOLS],
 }
 
-impl SubsetOptKey {
+impl StackSubsetOptKey {
     /// Returns `true` iff `self` is strictly better than `other` under exact deterministic order
     /// `(-expected_net_profit_wei, extra_inflow_gas, optimal_burn_size_reth_wei, selected_addresses)`.
-    fn is_better_than(&self, other: &Self) -> bool {
+    fn is_better_than(&self, other: &Self, ranked: &[ValidatedCandidate]) -> bool {
         other
             .profit
             .cmp(&self.profit)
             .then_with(|| self.extra_gas.cmp(&other.extra_gas))
             .then_with(|| self.burn_size.cmp(&other.burn_size))
-            .then_with(|| self.addresses.cmp(&other.addresses))
+            .then_with(|| {
+                compare_stack_subset_addrs(
+                    ranked,
+                    &self.ranked_indices[..self.k],
+                    &other.ranked_indices[..other.k],
+                )
+            })
             == Ordering::Less
     }
 }
@@ -1902,7 +2055,13 @@ fn write_heterogeneous_batch_json(out: &mut String, resp: &RethHeterogeneousBatc
 pub fn schedule_reth_heterogeneous_batch(
     req: &RethHeterogeneousBatchRequest,
 ) -> Result<RethHeterogeneousBatchResponse, RethHeterogeneousBatchError> {
-    let base = &req.base_request;
+    schedule_reth_heterogeneous_batch_owned(req.clone())
+}
+
+fn schedule_reth_heterogeneous_batch_owned(
+    req: RethHeterogeneousBatchRequest,
+) -> Result<RethHeterogeneousBatchResponse, RethHeterogeneousBatchError> {
+    let base = req.base_request;
 
     // 1. Validate top-level bounds & gas profile.
     req.gas_profile.validate()?;
@@ -1958,18 +2117,18 @@ pub fn schedule_reth_heterogeneous_batch(
             req.base_sweep_sizes_reth_wei.len()
         )));
     }
-    let mut sorted_base_sizes: Vec<U256> = Vec::with_capacity(req.base_sweep_sizes_reth_wei.len());
+    let mut sorted_base_sizes_u128: Vec<u128> =
+        Vec::with_capacity(req.base_sweep_sizes_reth_wei.len());
     for (idx, item) in req.base_sweep_sizes_reth_wei.iter().enumerate() {
-        let size = item.0;
-        if size.is_zero() || size >= INT128_BOUND_U256 {
-            return Err(RethHeterogeneousBatchError::InvalidInput(format!(
+        let size_u128 = u256_to_sweep_size_u128(item.0).ok_or_else(|| {
+            RethHeterogeneousBatchError::InvalidInput(format!(
                 "base_sweep_sizes_reth_wei[{idx}] must be in 1..2^127"
-            )));
-        }
-        sorted_base_sizes.push(size);
+            ))
+        })?;
+        sorted_base_sizes_u128.push(size_u128);
     }
-    sorted_base_sizes.sort();
-    for pair in sorted_base_sizes.windows(2) {
+    sorted_base_sizes_u128.sort_unstable();
+    for pair in sorted_base_sizes_u128.windows(2) {
         if pair[0] == pair[1] {
             return Err(RethHeterogeneousBatchError::InvalidInput(format!(
                 "duplicate size in base_sweep_sizes_reth_wei: {}",
@@ -1977,6 +2136,11 @@ pub fn schedule_reth_heterogeneous_batch(
             )));
         }
     }
+    let max_base_size = U256::from_u128(
+        *sorted_base_sizes_u128
+            .last()
+            .ok_or_else(|| RethHeterogeneousBatchError::InvalidInput("empty base sweep".into()))?,
+    );
 
     // 3. Validate direct & wstETH pool IDs (no duplicates, no cross-family overlap).
     let mut direct_pool_keys: Vec<String> = Vec::with_capacity(base.direct_pools.len());
@@ -2034,102 +2198,122 @@ pub fn schedule_reth_heterogeneous_batch(
         &req.gas_profile,
     );
 
-    // 5. Build reusable in-process sweep request template (clearing any incoming reth_out_sizes_wei).
-    let mut wsteth_template = base.wsteth_two_hop.clone();
+    // 5. Construct pre-parsed, block-level size-cached sweep engine ONCE (moving owned pools).
+    let block_number = base.block_number;
+    let exchange_rate_wad = base.exchange_rate_wad;
+    let base_fee_wei = base.base_fee_wei;
+    let base_min_profit = base.min_net_profit_wei;
+    let max_bribe_share_bps = base.max_bribe_share_bps;
+
+    let mut wsteth_template = base.wsteth_two_hop;
     wsteth_template.reth_out_sizes_wei.clear();
-    let sweep_req = RethJointBlockSizeSweepRequest {
-        block_number: base.block_number,
+    let sweep_template = RethJointBlockSizeSweepRequest {
+        block_number,
         block_hash: norm_block_hash,
-        collateral_epoch_id: base.collateral_epoch_id.clone(),
+        collateral_epoch_id: base.collateral_epoch_id,
         sweep_sizes_reth_wei: Vec::new(),
-        exchange_rate_wad: base.exchange_rate_wad,
-        base_fee_wei: base.base_fee_wei,
+        exchange_rate_wad,
+        base_fee_wei,
         inventory_reth_wei: base.inventory_reth_wei,
         inventory_refill_cost_bps: base.inventory_refill_cost_bps,
-        min_net_profit_wei: base.min_net_profit_wei,
-        max_bribe_share_bps: base.max_bribe_share_bps,
-        direct_pools: base.direct_pools.clone(),
+        min_net_profit_wei: base_min_profit,
+        max_bribe_share_bps,
+        direct_pools: base.direct_pools,
         wsteth_two_hop: wsteth_template,
         pool_lifecycle_adjustments: None,
         max_collateral_eth_wei: None,
     };
+    let prepared = PreparedJointBlockSizeSweep::from_owned(sweep_template)?;
 
+    let effective_cap = sorted_base_sizes_u128.len() + 1;
     let mut ctx = InProcessSweepContext {
-        sweep_req,
-        sorted_base_sizes,
+        prepared,
+        exchange_rate_wad,
+        base_fee_wei,
+        base_min_profit,
+        max_bribe_share_bps,
+        sorted_base_sizes_u128,
+        max_base_size,
         direct_pool_keys,
         wsteth_pool_keys,
         base_lifecycle,
         gas_profile: req.gas_profile,
         scheduler_min_net_profit_wei: req.min_net_profit_wei,
-        cache: HashMap::with_capacity(64),
+        cache: HashMap::with_capacity(96),
+        effective_sizes_scratch: Vec::with_capacity(effective_cap),
     };
 
     let existing_collat = req.existing_collateral_eth_wei;
-    let rate_wad = base.exchange_rate_wad;
+    let rate_wad = exchange_rate_wad;
 
-    // 6. Evaluate k = 0..=max_k with exact Pareto dominance pruning and greedy baseline tracking.
-    let mut evaluations: Vec<HeterogeneousBatchEvalPoint> = Vec::with_capacity(max_k + 1);
-    let mut total_considered: usize = 0;
-    let mut total_pareto: usize = 0;
+    // 6a. Pre-compute compact stack-allocated Pareto frontiers for k = 0..=max_k (zero Vec/String
+    //     allocs per combination) and collect all unique burn sizes for batched wsteth_two_hop warming.
+    #[derive(Clone, Copy)]
+    struct StackSubsetRow {
+        collat: U256,
+        extra_gas: u64,
+        ranked_indices: [u16; MAX_SCHEDULABLE_MINIPOOLS],
+    }
 
+    struct PreparedKLevel {
+        k: usize,
+        greedy_collat: U256,
+        greedy_gas: u64,
+        subsets_considered: usize,
+        pareto_frontier: Vec<StackSubsetRow>,
+    }
+
+    let mut levels: Vec<PreparedKLevel> = Vec::with_capacity(max_k + 1);
+    let mut warm_sizes: Vec<u128> = Vec::with_capacity(ctx.sorted_base_sizes_u128.len() + 96);
+    warm_sizes.extend_from_slice(&ctx.sorted_base_sizes_u128);
+
+    let push_q_cap = |collat: U256, warm: &mut Vec<u128>| {
+        if let Some(mb) = mul_div_down(collat, WAD_U256, rate_wad) {
+            let qc = mb.min(max_base_size);
+            if let Some(qc_u128) = u256_to_sweep_size_u128(qc) {
+                warm.push(qc_u128);
+            }
+        }
+    };
+
+    let gas_profile = req.gas_profile;
+    let mut raw_subsets: Vec<StackSubsetRow> = Vec::new();
     for k in 0..=max_k {
-        let greedy_refs: Vec<&ValidatedCandidate> = ranked[..k].iter().collect();
-        let greedy_addrs: Vec<String> = greedy_refs.iter().map(|c| c.address.clone()).collect();
+        let mut greedy_idxs = [0usize; MAX_SCHEDULABLE_MINIPOOLS];
         let mut greedy_collat = existing_collat;
-        for c in &greedy_refs {
+        for (slot, cand) in ranked[..k].iter().enumerate() {
+            greedy_idxs[slot] = slot;
             greedy_collat = greedy_collat
-                .checked_add(c.protocol_share_eth_wei)
+                .checked_add(cand.protocol_share_eth_wei)
                 .ok_or_else(|| {
                     RethHeterogeneousBatchError::InvalidInput(
                         "cumulative_collateral_eth_wei exceeds uint256".into(),
                     )
                 })?;
         }
-        let greedy_gas = req.gas_profile.heterogeneous_batch_gas(&greedy_refs)?;
-        let greedy_parsed = ctx.eval_cached(greedy_collat, greedy_gas, k)?;
-        let greedy_profit = if greedy_parsed.has_optimal {
-            greedy_parsed.expected_net_profit_wei
-        } else {
-            None
-        };
+        let greedy_gas =
+            gas_profile.heterogeneous_batch_gas_for_indices(&ranked, &greedy_idxs[..k])?;
+        push_q_cap(greedy_collat, &mut warm_sizes);
 
-        let (
-            subsets_considered,
-            pareto_evaluated,
-            best_indices,
-            best_collat,
-            best_gas,
-            best_parsed,
-        ) = if k == 0 || k > search_pool_indices.len() {
-            (
-                1usize,
-                1usize,
-                (0..k).collect::<Vec<usize>>(),
-                greedy_collat,
-                greedy_gas,
-                greedy_parsed,
-            )
+        let (subsets_considered, pareto_frontier) = if k == 0 || k > search_pool_indices.len() {
+            (1usize, Vec::new())
         } else {
-            struct SubsetRow {
-                collat: U256,
-                extra_gas: u64,
-                addrs: Vec<String>,
-                ranked_indices: Vec<usize>,
-            }
-
             let pool_n = search_pool_indices.len();
-            let mut combo_pos: Vec<usize> = (0..k).collect();
-            let mut raw_subsets: Vec<SubsetRow> = Vec::new();
-            let mut subset_refs: Vec<&ValidatedCandidate> = Vec::with_capacity(k);
+            let mut combo_pos: [usize; MAX_SCHEDULABLE_MINIPOOLS] = [0; MAX_SCHEDULABLE_MINIPOOLS];
+            for (slot, item) in combo_pos.iter_mut().enumerate().take(k) {
+                *item = slot;
+            }
+            raw_subsets.clear();
 
             loop {
-                subset_refs.clear();
                 let mut sub_collat = existing_collat;
-                let mut ranked_idxs = Vec::with_capacity(k);
-                let mut addrs = Vec::with_capacity(k);
-                for &p in &combo_pos {
-                    let r_idx = search_pool_indices[p];
+                let mut ranked_idxs = [0u16; MAX_SCHEDULABLE_MINIPOOLS];
+                let mut total_marginal: u64 = 0;
+                let mut has_minipool = false;
+                let mut has_megapool = false;
+                let mut has_node_distributor = false;
+                for slot in 0..k {
+                    let r_idx = search_pool_indices[combo_pos[slot]];
                     let cand = &ranked[r_idx];
                     sub_collat = sub_collat
                         .checked_add(cand.protocol_share_eth_wei)
@@ -2138,18 +2322,43 @@ pub fn schedule_reth_heterogeneous_batch(
                                 "cumulative_collateral_eth_wei exceeds uint256".into(),
                             )
                         })?;
-                    subset_refs.push(cand);
-                    ranked_idxs.push(r_idx);
-                    addrs.push(cand.address.clone());
+                    total_marginal = total_marginal
+                        .checked_add(cand.gas_cost)
+                        .ok_or(RethHeterogeneousBatchError::Overflow("total_marginal_gas"))?;
+                    if cand.source_kind.is_minipool_class() {
+                        has_minipool = true;
+                    } else if cand.source_kind == InflowSourceKind::Megapool {
+                        has_megapool = true;
+                    } else {
+                        has_node_distributor = true;
+                    }
+                    ranked_idxs[slot] = r_idx as u16;
                 }
-                let sub_gas = req.gas_profile.heterogeneous_batch_gas(&subset_refs)?;
-                raw_subsets.push(SubsetRow {
+                let mut cold_total: u64 = 0;
+                if has_minipool {
+                    cold_total = cold_total
+                        .checked_add(gas_profile.first_minipool_cold_overhead_gas)
+                        .ok_or(RethHeterogeneousBatchError::Overflow("cold_total_gas"))?;
+                }
+                if has_megapool {
+                    cold_total = cold_total
+                        .checked_add(gas_profile.megapool_cold_overhead_gas)
+                        .ok_or(RethHeterogeneousBatchError::Overflow("cold_total_gas"))?;
+                }
+                if has_node_distributor {
+                    cold_total = cold_total
+                        .checked_add(gas_profile.node_distributor_cold_overhead_gas)
+                        .ok_or(RethHeterogeneousBatchError::Overflow("cold_total_gas"))?;
+                }
+                let sub_gas = total_marginal.checked_add(cold_total).ok_or(
+                    RethHeterogeneousBatchError::Overflow("heterogeneous_batch_gas"),
+                )?;
+                raw_subsets.push(StackSubsetRow {
                     collat: sub_collat,
                     extra_gas: sub_gas,
-                    addrs,
                     ranked_indices: ranked_idxs,
                 });
-                if !next_combination(&mut combo_pos, pool_n) {
+                if !next_combination(&mut combo_pos[..k], pool_n) {
                     break;
                 }
             }
@@ -2160,76 +2369,135 @@ pub fn schedule_reth_heterogeneous_batch(
                 b.collat
                     .cmp(&a.collat)
                     .then_with(|| a.extra_gas.cmp(&b.extra_gas))
-                    .then_with(|| a.addrs.cmp(&b.addrs))
+                    .then_with(|| {
+                        compare_stack_subset_addrs(
+                            &ranked,
+                            &a.ranked_indices[..k],
+                            &b.ranked_indices[..k],
+                        )
+                    })
             });
-            let mut pareto_frontier: Vec<SubsetRow> = Vec::new();
+            let mut frontier: Vec<StackSubsetRow> = Vec::with_capacity(16);
             let mut min_gas_seen: Option<u64> = None;
-            for row in raw_subsets {
+            for &row in &raw_subsets {
                 if min_gas_seen.is_none_or(|min_g| row.extra_gas < min_g) {
                     min_gas_seen = Some(row.extra_gas);
-                    pareto_frontier.push(row);
+                    push_q_cap(row.collat, &mut warm_sizes);
+                    frontier.push(row);
                 }
             }
-            let pareto_count = pareto_frontier.len();
+            (considered, frontier)
+        };
 
-            // Seed with greedy prefix so exact search is guaranteed >= greedy at every k.
-            let mut best_idxs: Vec<usize> = (0..k).collect();
-            let mut best_collat = greedy_collat;
-            let mut best_gas = greedy_gas;
-            let mut best_parsed = greedy_parsed;
-            let mut best_key: Option<SubsetOptKey> = if best_parsed.has_optimal {
-                match (
-                    best_parsed.expected_net_profit_wei,
-                    best_parsed.optimal_burn_size_reth_wei,
-                ) {
-                    (Some(profit), Some(burn_size)) => Some(SubsetOptKey {
-                        profit,
-                        extra_gas: greedy_gas,
-                        burn_size,
-                        addresses: greedy_addrs.clone(),
-                    }),
-                    _ => None,
-                }
+        levels.push(PreparedKLevel {
+            k,
+            greedy_collat,
+            greedy_gas,
+            subsets_considered,
+            pareto_frontier,
+        });
+    }
+
+    // 6b. Batch-warm ALL unique burn sizes (base grid + all distinct q_caps across k=0..=max_k)
+    //     in ceil(N / 32) calls to `evaluate_wsteth_two_hop` + pre-parsed direct quotes.
+    ctx.prepared.warm_sizes(&warm_sizes)?;
+
+    // 6c. Evaluate k = 0..=max_k from the pre-warmed cache with deferred winner-only SHA-256.
+    let mut evaluations: Vec<HeterogeneousBatchEvalPoint> = Vec::with_capacity(max_k + 1);
+    let mut total_considered: usize = 0;
+    let mut total_pareto: usize = 0;
+
+    for level in levels {
+        let k = level.k;
+        let greedy_collat = level.greedy_collat;
+        let greedy_gas = level.greedy_gas;
+        let greedy_addrs: Vec<String> = ranked[..k].iter().map(|c| c.address.clone()).collect();
+        let greedy_parsed = ctx.eval_cached(greedy_collat, greedy_gas, k)?;
+        let greedy_profit = if greedy_parsed.has_optimal {
+            greedy_parsed.expected_net_profit_wei
+        } else {
+            None
+        };
+
+        let mut greedy_idxs = [0u16; MAX_SCHEDULABLE_MINIPOOLS];
+        for (slot, item) in greedy_idxs.iter_mut().enumerate().take(k) {
+            *item = slot as u16;
+        }
+
+        let (subsets_considered, pareto_evaluated, best_idxs, best_collat, best_gas, best_parsed) =
+            if k == 0 || k > search_pool_indices.len() {
+                (
+                    1usize,
+                    1usize,
+                    greedy_idxs,
+                    greedy_collat,
+                    greedy_gas,
+                    greedy_parsed,
+                )
             } else {
-                None
-            };
+                let considered = level.subsets_considered;
+                let pareto_count = level.pareto_frontier.len();
 
-            for row in pareto_frontier {
-                let parsed = ctx.eval_cached(row.collat, row.extra_gas, k)?;
-                if parsed.has_optimal
-                    && let (Some(profit), Some(burn_size)) = (
-                        parsed.expected_net_profit_wei,
-                        parsed.optimal_burn_size_reth_wei,
-                    )
-                {
-                    let cand_key = SubsetOptKey {
-                        profit,
-                        extra_gas: row.extra_gas,
-                        burn_size,
-                        addresses: row.addrs,
-                    };
-                    if best_key
-                        .as_ref()
-                        .is_none_or(|bk| cand_key.is_better_than(bk))
+                // Seed with greedy prefix so exact search is guaranteed >= greedy at every k.
+                let mut best_idxs = greedy_idxs;
+                let mut best_collat = greedy_collat;
+                let mut best_gas = greedy_gas;
+                let mut best_parsed = greedy_parsed;
+                let mut best_key: Option<StackSubsetOptKey> = if best_parsed.has_optimal {
+                    match (
+                        best_parsed.expected_net_profit_wei,
+                        best_parsed.optimal_burn_size_reth_wei,
+                    ) {
+                        (Some(profit), Some(burn_size)) => Some(StackSubsetOptKey {
+                            profit,
+                            extra_gas: greedy_gas,
+                            burn_size,
+                            k,
+                            ranked_indices: greedy_idxs,
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                for row in level.pareto_frontier {
+                    let parsed = ctx.eval_cached(row.collat, row.extra_gas, k)?;
+                    if parsed.has_optimal
+                        && let (Some(profit), Some(burn_size)) = (
+                            parsed.expected_net_profit_wei,
+                            parsed.optimal_burn_size_reth_wei,
+                        )
                     {
-                        best_key = Some(cand_key);
-                        best_idxs = row.ranked_indices;
-                        best_collat = row.collat;
-                        best_gas = row.extra_gas;
-                        best_parsed = parsed;
+                        let cand_key = StackSubsetOptKey {
+                            profit,
+                            extra_gas: row.extra_gas,
+                            burn_size,
+                            k,
+                            ranked_indices: row.ranked_indices,
+                        };
+                        if best_key
+                            .as_ref()
+                            .is_none_or(|bk| cand_key.is_better_than(bk, &ranked))
+                        {
+                            best_key = Some(cand_key);
+                            best_idxs = row.ranked_indices;
+                            best_collat = row.collat;
+                            best_gas = row.extra_gas;
+                            best_parsed = parsed;
+                        }
                     }
                 }
-            }
 
-            (
-                considered,
-                pareto_count,
-                best_idxs,
-                best_collat,
-                best_gas,
-                best_parsed,
-            )
-        };
+                (
+                    considered,
+                    pareto_count,
+                    best_idxs,
+                    best_collat,
+                    best_gas,
+                    best_parsed,
+                )
+            };
 
         total_considered = total_considered
             .checked_add(subsets_considered)
@@ -2238,13 +2506,24 @@ pub fn schedule_reth_heterogeneous_batch(
             .checked_add(pareto_evaluated)
             .ok_or(RethHeterogeneousBatchError::Overflow("total_pareto"))?;
 
-        let selected_addresses: Vec<String> = best_indices
+        let decision_sha256 = if best_parsed.has_optimal {
+            let best_size = best_parsed.optimal_burn_size_reth_wei.ok_or_else(|| {
+                RethHeterogeneousBatchError::InvalidInput(
+                    "optimal subset missing optimal_burn_size_reth_wei".into(),
+                )
+            })?;
+            Some(ctx.compute_winner_decision_sha256(best_size, best_gas, k)?)
+        } else {
+            None
+        };
+
+        let selected_addresses: Vec<String> = best_idxs[..k]
             .iter()
-            .map(|&idx| ranked[idx].address.clone())
+            .map(|&idx| ranked[usize::from(idx)].address.clone())
             .collect();
-        let selected_source_kinds: Vec<InflowSourceKind> = best_indices
+        let selected_source_kinds: Vec<InflowSourceKind> = best_idxs[..k]
             .iter()
-            .map(|&idx| ranked[idx].source_kind)
+            .map(|&idx| ranked[usize::from(idx)].source_kind)
             .collect();
         let source_kind_counts = SourceKindCounts::from_kinds(&selected_source_kinds);
         let max_burn = mul_div_down(best_collat, WAD_U256, rate_wad).ok_or(
@@ -2273,7 +2552,7 @@ pub fn schedule_reth_heterogeneous_batch(
             selected_call_style: best_parsed.selected_call_style,
             expected_net_profit_wei: best_profit,
             policy_max_bribe_wei: best_parsed.policy_max_bribe_wei,
-            decision_sha256: best_parsed.decision_sha256,
+            decision_sha256,
             capacity_exhausted: best_parsed.capacity_exhausted,
             unbounded_would_exceed_capacity: best_parsed.unbounded_would_exceed_capacity,
             greedy_prefix_addresses: greedy_addrs,
@@ -2332,10 +2611,10 @@ pub fn schedule_reth_heterogeneous_batch(
                 schema: RETH_HETEROGENEOUS_BATCH_SCHEMA,
                 schedule_schema: HETEROGENEOUS_INFLOW_SCHEDULE_SCHEMA,
                 schedule_sha256: String::new(),
-                block_number: base.block_number,
+                block_number,
                 existing_collateral_eth_wei: existing_collat,
                 exchange_rate_wad: rate_wad,
-                base_fee_wei: base.base_fee_wei,
+                base_fee_wei,
                 gas_profile: req.gas_profile,
                 candidates_submitted,
                 candidates_eligible,
@@ -2373,10 +2652,10 @@ pub fn schedule_reth_heterogeneous_batch(
             schema: RETH_HETEROGENEOUS_BATCH_SCHEMA,
             schedule_schema: HETEROGENEOUS_INFLOW_SCHEDULE_SCHEMA,
             schedule_sha256: String::new(),
-            block_number: base.block_number,
+            block_number,
             existing_collateral_eth_wei: existing_collat,
             exchange_rate_wad: rate_wad,
-            base_fee_wei: base.base_fee_wei,
+            base_fee_wei,
             gas_profile: req.gas_profile,
             candidates_submitted,
             candidates_eligible,
@@ -2421,7 +2700,7 @@ pub fn schedule_reth_heterogeneous_batch_json(
 ) -> Result<String, RethHeterogeneousBatchError> {
     let req: RethHeterogeneousBatchRequest = serde_json::from_str(request_json)
         .map_err(|err| RethHeterogeneousBatchError::InvalidInput(err.to_string()))?;
-    let resp = schedule_reth_heterogeneous_batch(&req)?;
+    let resp = schedule_reth_heterogeneous_batch_owned(req)?;
     let mut out = String::with_capacity(2048 + resp.evaluations_by_k.len() * 1024);
     write_heterogeneous_batch_json(&mut out, &resp);
     Ok(out)
@@ -2433,7 +2712,7 @@ pub fn schedule_reth_heterogeneous_batch_wire_json(
 ) -> Result<String, RethHeterogeneousBatchError> {
     let req: RethHeterogeneousBatchRequest = serde_json::from_str(request_json)
         .map_err(|err| RethHeterogeneousBatchError::InvalidInput(err.to_string()))?;
-    let resp = schedule_reth_heterogeneous_batch(&req)?;
+    let resp = schedule_reth_heterogeneous_batch_owned(req)?;
     let mut out = String::with_capacity(2080 + resp.evaluations_by_k.len() * 1024);
     out.push_str("{\"ok\":true,\"result\":");
     write_heterogeneous_batch_json(&mut out, &resp);

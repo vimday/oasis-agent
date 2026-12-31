@@ -40,6 +40,18 @@ from scripts.backtest_reth_inflow_events import (
     verify_reth_inflow_backtest_report,
 )
 from scripts.build_reth_campaign_closeout import verify_campaign_closeout_report
+from scripts.probe_reth_beacon_unlock_countdown import (
+    MAINNET_GENESIS_TIME as BEACON_MAINNET_GENESIS_TIME,
+)
+from scripts.probe_reth_beacon_unlock_countdown import (
+    MAINNET_GENESIS_VALIDATORS_ROOT as BEACON_MAINNET_GENESIS_ROOT,
+)
+from scripts.probe_reth_beacon_unlock_countdown import (
+    PROBE_SCHEMA as BEACON_COUNTDOWN_SCHEMA,
+)
+from scripts.probe_reth_beacon_unlock_countdown import (
+    verify_beacon_unlock_countdown_report,
+)
 from scripts.probe_reth_deposit_pool_inflows import (
     PROBE_SCHEMA as DEPOSIT_PROBE_SCHEMA,
 )
@@ -70,6 +82,14 @@ from scripts.probe_reth_saturn_exit_unlocks import (
 )
 from scripts.run_opportunity_radar import main as radar_main
 from scripts.run_opportunity_radar import run_radar
+from scripts.run_reth_whale_exit_osaka_drill import (
+    DRILL_SCHEMA as WHALE_OSAKA_DRILL_SCHEMA,
+)
+from scripts.run_reth_whale_exit_osaka_drill import (
+    compute_inventory_replacement_metrics,
+    compute_multi_base_fee_comparison,
+    verify_whale_exit_osaka_drill_report,
+)
 from scripts.scan_reth_active_minipools import (
     MULTICALL3_ADDRESS,
     verify_active_minipool_scan_report,
@@ -8069,6 +8089,697 @@ def test_opportunity_radar_refuses_tampered_wave49_saturn_exit_unlocks(
             "--bench-iters",
             "5",
             "--reth-saturn-exit-unlocks-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave50_whale_osaka_drill_body() -> dict[str, Any]:
+    """Build an unsealed Wave 49/50 oasis.reth-whale-exit-osaka-drill.v1 report body."""
+    eth = 10**18
+    wad = 10**18
+    rate = 1_178_845_000_000_000_000
+    before = 5 * eth // 10
+    whale_dep = 24_004_459_450_665_000_000
+    after = before + whale_dep
+    max_burn = (after * wad) // rate
+    exec_bf = 200_000_000
+    base_fees = [50_000_000, 200_000_000, 1_000_000_000]
+    refill_bps = 5
+    bribe_share_bps = 9_000
+
+    def _atomic_rec(
+        name: str,
+        path_name: str,
+        gas: int,
+        cd: int,
+        burn_w: int,
+        owed_w: int,
+        idx: int,
+    ) -> dict[str, Any]:
+        red_w = (burn_w * rate) // wad
+        gross_w = red_w - owed_w
+        tx_fee = gas * exec_bf
+        return {
+            "strategy": name,
+            "kind": "atomic",
+            "path": path_name,
+            "executed_on_fork": True,
+            "passed": True,
+            "status": 1,
+            "tx_hash": "0x" + sha256_hex(f"w50-osaka-tx-{idx}".encode()),
+            "gas_used": gas,
+            "calldata_bytes": cd,
+            "access_list_entries": 4,
+            "tx_gas_fee_wei": str(tx_fee),
+            "capital_deployed_reth_wei": "0",
+            "reth_burned_wei": str(burn_w),
+            "eth_redeemed_wei": str(red_w),
+            "eth_owed_wei": str(owed_w),
+            "gross_profit_wei": str(gross_w),
+            "net_profit_at_execution_wei": str(gross_w - tx_fee),
+            "zero_wei_residuals": True,
+            "single_burn_verified": True,
+            "tokens_burned_event_count": 1,
+            "residuals_wei": {"reth": "0", "weth": "0", "wsteth": "0"},
+            "zero_inventory_start": True,
+            "executor_reth_after_wei": "0",
+            "executor_weth_after_wei": "0",
+            "executor_wsteth_after_wei": "0",
+        }
+
+    def _inv_rec(
+        name: str,
+        gas: int,
+        burn_w: int,
+        repl_cost_w: int,
+        idx: int,
+    ) -> dict[str, Any]:
+        red_w = (burn_w * rate) // wad
+        tx_fee = gas * exec_bf
+        metrics = compute_inventory_replacement_metrics(
+            eth_redeemed_wei=red_w,
+            best_atomic_replacement_eth_cost_wei=repl_cost_w,
+            refill_cost_bps=refill_bps,
+            gas_cost_wei=tx_fee,
+        )
+        return {
+            "strategy": name,
+            "kind": "inventory",
+            "path": "raw_fallback",
+            "executed_on_fork": True,
+            "passed": True,
+            "status": 1,
+            "tx_hash": "0x" + sha256_hex(f"w50-osaka-tx-{idx}".encode()),
+            "gas_used": gas,
+            "calldata_bytes": 33,
+            "access_list_entries": 2,
+            "tx_gas_fee_wei": str(tx_fee),
+            "capital_deployed_reth_wei": str(burn_w),
+            "reth_burned_wei": str(burn_w),
+            "eth_redeemed_wei": str(red_w),
+            "best_atomic_replacement_eth_cost_wei": str(repl_cost_w),
+            "raw_net_profit_at_execution_wei": str(metrics["raw_net_profit_wei"]),
+            "replacement_gross_spread_wei": str(metrics["replacement_gross_spread_wei"]),
+            "refill_surcharge_wei": str(metrics["refill_surcharge_wei"]),
+            "replacement_adjusted_net_profit_0bps_at_execution_wei": str(
+                metrics["replacement_adjusted_net_profit_0bps_wei"]
+            ),
+            "replacement_adjusted_net_profit_at_execution_wei": str(
+                metrics["replacement_adjusted_net_profit_wei"]
+            ),
+            "zero_wei_residuals": True,
+            "single_burn_verified": True,
+            "tokens_burned_event_count": 1,
+            "residuals_wei": {"reth": "0", "weth": "0"},
+            "dust_sentinel_preserved": True,
+        }
+
+    ek_burn = 8 * eth
+    th_burn = 6 * eth
+    tri_burn = 18 * eth
+    light_burn = 1_230_000_000_000_000_000
+    full_burn = max_burn
+
+    strategies: dict[str, dict[str, Any]] = {
+        "atomic_ekubo_single_0d": _atomic_rec(
+            "atomic_ekubo_single_0d",
+            "executeAtomicBurnEkuboPacked",
+            175_000,
+            100,
+            ek_burn,
+            (ek_burn * rate) // wad - 30 * 10**15,
+            1,
+        ),
+        "atomic_wsteth_two_hop_0d": _atomic_rec(
+            "atomic_wsteth_two_hop_0d",
+            "executeAtomicBurnWstethTwoHopPacked",
+            260_000,
+            164,
+            th_burn,
+            (th_burn * rate) // wad - 25 * 10**15,
+            2,
+        ),
+        "atomic_tri_split_0d": _atomic_rec(
+            "atomic_tri_split_0d",
+            "executeAtomicBurnTriSplit",
+            345_000,
+            516,
+            tri_burn,
+            (tri_burn * rate) // wad - 85 * 10**15,
+            3,
+        ),
+        "inventory_light_1_23_reth_0d": _inv_rec(
+            "inventory_light_1_23_reth_0d",
+            98_000,
+            light_burn,
+            (light_burn * rate) // wad - 9 * 10**15,
+            4,
+        ),
+        "inventory_full_whale_0d": _inv_rec(
+            "inventory_full_whale_0d",
+            98_500,
+            full_burn,
+            (full_burn * rate) // wad - 75 * 10**15,
+            5,
+        ),
+    }
+    table = compute_multi_base_fee_comparison(
+        strategies=strategies,
+        base_fees_wei=base_fees,
+        bribe_share_bps=bribe_share_bps,
+        inventory_refill_cost_bps=refill_bps,
+    )
+    tri_beats_ek = all(int(row["tri_split_vs_ekubo_single_net_delta_wei"]) > 0 for row in table)
+    tri_beats_lt = all(int(row["tri_split_vs_inventory_light_net_delta_wei"]) > 0 for row in table)
+
+    return {
+        "schema": WHALE_OSAKA_DRILL_SCHEMA,
+        "generated_at_utc": "2026-12-31T03:00:00Z",
+        "disclaimer": "Synthetic loopback Osaka Anvil drill (shadow-only, zero authority).",
+        "real_state_only": False,
+        "synthetic_whale_exit_deposit_wei": str(whale_dep),
+        "raw_signed_tx_redacted": True,
+        "all_strategies_passed": True,
+        "all_invariants_passed": True,
+        "shadow_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+        "fork_provenance": {
+            "anvil_backend": "local",
+            "hardfork": "osaka",
+            "fork_url_redacted": "https://eth.drpc.org",
+            "chain_id": 1,
+            "fork_block_number": 26_715_160,
+            "fork_block_hash": "0x" + sha256_hex(b"w50-fork-blk"),
+            "fork_block_timestamp": 1_795_400_000,
+            "fork_base_fee_wei": str(exec_bf),
+            "state_block_number": 26_715_161,
+            "state_block_hash": "0x" + sha256_hex(b"w50-state-blk"),
+            "state_timestamp": 1_795_400_012,
+            "execution_base_fee_wei": str(exec_bf),
+            "reth_address": RETH_TOKEN_ADDRESS,
+            "reth_code_sha256": sha256_hex(b"code-reth"),
+            "ekubo_core_address": "0x00000000000014aa86c5d3c41765bb24e11bd701",
+            "ekubo_code_sha256": sha256_hex(b"code-ekubo"),
+            "univ4_pool_manager_address": "0x000000000004444c5dc75cb358380d2e3de08a90",
+            "univ4_code_sha256": sha256_hex(b"code-univ4"),
+            "univ3_pool_address": "0x553e9c493678d8606d6a5ba284643db2110df823",
+            "univ3_code_sha256": sha256_hex(b"code-univ3"),
+            "weth_address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+            "weth_code_sha256": sha256_hex(b"code-weth"),
+            "wsteth_address": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0",
+            "wsteth_code_sha256": sha256_hex(b"code-wsteth"),
+            "atomic_executor_address": "0x000000000000000000000000000000000000a001",
+            "inventory_executor_address": "0x000000000000000000000000000000000000a002",
+            "inventory_reth_donor_address": "0x000000000000000000000000000000000000a003",
+            "inventory_funding_reth_wei": str(full_burn),
+            "inventory_min_dust_sentinel_wei": 1,
+            "reth_eth_balance_before_injection_wei": str(before),
+            "synthetic_whale_exit_deposit_wei": str(whale_dep),
+            "reth_eth_balance_after_injection_wei": str(after),
+            "exchange_rate_wad": str(rate),
+            "exchange_rate_source": "reth_getExchangeRate",
+            "max_burnable_reth_wei": str(max_burn),
+            "light_inventory_cap_reth_wei": str(light_burn),
+            "full_inventory_cap_reth_wei": str(25 * eth),
+            "inventory_refill_cost_bps": refill_bps,
+            "bribe_wei": "100000000000000",
+            "bribe_share_bps": bribe_share_bps,
+            "base_fees_wei": [str(bf) for bf in base_fees],
+            "tri_split_shares_bps_override": None,
+            "sizing_grid_steps": 20,
+        },
+        "sizing_quotes": {
+            "atomic_ekubo_single_0d": {"feasible": True},
+            "atomic_wsteth_two_hop_0d": {"feasible": True},
+            "atomic_tri_split_0d": {"feasible": True},
+            "inventory_light_replacement": {"feasible": True},
+            "inventory_full_whale_replacement": {"feasible": True},
+        },
+        "strategies": strategies,
+        "multi_base_fee_comparison": table,
+        "summary": {
+            "all_strategies_passed": True,
+            "all_invariants_passed": True,
+            "strategies_executed_count": 5,
+            "strategies_passed_count": 5,
+            "all_zero_wei_residuals": True,
+            "all_single_tokens_burned_verified": True,
+            "tri_split_active_entrypoint": "executeAtomicBurnTriSplit",
+            "tri_split_active_venues": ["ekubo", "univ4", "univ3"],
+            "tri_split_beats_ekubo_single_all_base_fees": tri_beats_ek,
+            "tri_split_beats_inventory_light_all_base_fees": tri_beats_lt,
+            "gas_used_by_strategy": {k: int(v["gas_used"]) for k, v in strategies.items()},
+            "calldata_bytes_by_strategy": {
+                k: int(v["calldata_bytes"]) for k, v in strategies.items()
+            },
+            "reth_burned_wei_by_strategy": {
+                k: str(v["reth_burned_wei"]) for k, v in strategies.items()
+            },
+            "capital_deployed_reth_wei_by_strategy": {
+                k: str(v["capital_deployed_reth_wei"]) for k, v in strategies.items()
+            },
+            "winners_by_base_fee_wei": {
+                str(r["base_fee_wei"]): str(r["winner_strategy"]) for r in table
+            },
+            "shadow_only": True,
+            "execution_eligible": False,
+            "release_permitted": False,
+            "promotion_evaluated": False,
+            "counts_toward_direct_5bps_gate": False,
+        },
+    }
+
+
+def _sample_wave50_beacon_countdown_body() -> dict[str, Any]:
+    """Build an unsealed Wave 50 oasis.reth-beacon-unlock-countdown.v1 report body."""
+    eth = 10**18
+    gwei = 10**9
+    head_epoch = 410_000
+    head_slot = head_epoch * 32 + 10
+    head_ts = BEACON_MAINNET_GENESIS_TIME + head_slot * 12
+    mp_ready = "0x0000000000000000000000000000000000003001"
+    mp_imm = "0x0000000000000000000000000000000000003002"
+    pk1 = "0x" + "11" * 48
+    pk2 = "0x" + "22" * 48
+    evidence = [
+        {
+            "id": 1,
+            "stage": "genesis",
+            "method": "GET",
+            "endpoint": "/eth/v1/beacon/genesis",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"w50-bc-req-1"),
+            "response_sha256": sha256_hex(b"w50-bc-resp-1"),
+        },
+        {
+            "id": 2,
+            "stage": "head_header",
+            "method": "GET",
+            "endpoint": "/eth/v1/beacon/headers/head",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"w50-bc-req-2"),
+            "response_sha256": sha256_hex(b"w50-bc-resp-2"),
+        },
+        {
+            "id": 3,
+            "stage": "validators",
+            "method": "POST",
+            "endpoint": "/eth/v1/beacon/states/finalized/validators",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"w50-bc-req-3"),
+            "response_sha256": sha256_hex(b"w50-bc-resp-3"),
+        },
+    ]
+    imm_epoch = head_epoch + 50
+    imm_slot = imm_epoch * 32
+    imm_secs = (imm_slot - head_slot) * 12
+    imm_ts = BEACON_MAINNET_GENESIS_TIME + imm_slot * 12
+    ready_slot = head_epoch * 32
+    ready_ts = BEACON_MAINNET_GENESIS_TIME + ready_slot * 12
+
+    return {
+        "schema": BEACON_COUNTDOWN_SCHEMA,
+        "provenance": {
+            "chain_id": 1,
+            "beacon_url_redacted": "https://ethereum-beacon-api.publicnode.com",
+            "state_id": "finalized",
+            "genesis_time": BEACON_MAINNET_GENESIS_TIME,
+            "genesis_validators_root": BEACON_MAINNET_GENESIS_ROOT,
+            "slots_per_epoch": 32,
+            "seconds_per_slot": 12,
+            "head_slot": head_slot,
+            "head_epoch": head_epoch,
+            "head_root": "0x" + sha256_hex(b"w50-beacon-head-root"),
+            "head_timestamp_s": head_ts,
+            "exit_unlocks_schema": SATURN_EXIT_UNLOCKS_SCHEMA,
+            "exit_unlocks_sha256": sha256_hex(b"w50-exit-unlocks-src"),
+            "exit_unlocks_block_number": 26_748_500,
+            "exit_unlocks_block_hash": "0x" + sha256_hex(b"w50-exit-unlocks-blk"),
+            "validator_batch_size": 64,
+            "requests_used": 3,
+            "rpc_cost_usd_micros": 0,
+            "evidence_count": 3,
+            "evidence_digest_sha256": sha256_hex(canonical_json(evidence)),
+        },
+        "summary": {
+            "megapools_tracked": 2,
+            "validators_requested": 2,
+            "validators_resolved": 2,
+            "slashed_validators_total": 0,
+            "ready_for_final_balance_total": 1,
+            "far_future_validators_total": 0,
+            "megapools_ready_now": 1,
+            "megapools_imminent_lt_24h": 1,
+            "megapools_near_lt_7d": 0,
+            "megapools_delayed_slashed": 0,
+            "megapools_delayed_gt_7d": 0,
+            "megapools_unknown_far_future": 0,
+            "total_locked_protocol_share_eth_wei": str(11 * eth),
+            "ready_now_protocol_share_eth_wei": str(6 * eth),
+            "imminent_24h_protocol_share_eth_wei": str(5 * eth),
+        },
+        "megapools": [
+            {
+                "address": mp_ready,
+                "node_address": "0x0000000000000000000000000000000000009001",
+                "watch_status": "exit_locked",
+                "protocol_share_eth_wei": str(6 * eth),
+                "distributable_balance_wei": str(7 * eth),
+                "exiting_validator_count": 1,
+                "exiting_pubkeys_captured": 1,
+                "exiting_validators_resolved": 1,
+                "all_exiting_pubkeys_resolved": True,
+                "status_counts": {"withdrawal_possible": 1},
+                "slashed_count": 0,
+                "ready_for_final_balance_count": 1,
+                "far_future_exit_count": 0,
+                "total_validator_balance_gwei": str(32 * gwei),
+                "max_withdrawable_epoch": head_epoch,
+                "earliest_unlock_slot": ready_slot,
+                "epochs_until_unlock": 0,
+                "seconds_until_unlock": 0,
+                "earliest_unlock_timestamp_s": ready_ts,
+                "unlock_readiness": "ready_now",
+                "validators": [
+                    {
+                        "validator_id": 0,
+                        "pubkey_hex": pk1,
+                        "beacon_index": 5001,
+                        "status": "withdrawal_possible",
+                        "balance_gwei": str(32 * gwei),
+                        "effective_balance_gwei": str(32 * gwei),
+                        "withdrawal_credentials": f"0x01{'0' * 22}{mp_ready[2:]}",
+                        "withdrawal_credentials_verified": True,
+                        "slashed": False,
+                        "activation_epoch": "200000",
+                        "exit_epoch": str(head_epoch - 256),
+                        "withdrawable_epoch": str(head_epoch),
+                        "ready_for_final_balance": True,
+                        "epochs_until_withdrawable": 0,
+                        "withdrawable_slot": ready_slot,
+                        "seconds_until_withdrawable": 0,
+                        "withdrawable_timestamp_s": ready_ts,
+                    }
+                ],
+            },
+            {
+                "address": mp_imm,
+                "node_address": "0x0000000000000000000000000000000000009002",
+                "watch_status": "exit_locked",
+                "protocol_share_eth_wei": str(5 * eth),
+                "distributable_balance_wei": str(6 * eth),
+                "exiting_validator_count": 1,
+                "exiting_pubkeys_captured": 1,
+                "exiting_validators_resolved": 1,
+                "all_exiting_pubkeys_resolved": True,
+                "status_counts": {"active_exiting": 1},
+                "slashed_count": 0,
+                "ready_for_final_balance_count": 0,
+                "far_future_exit_count": 0,
+                "total_validator_balance_gwei": str(64 * gwei),
+                "max_withdrawable_epoch": imm_epoch,
+                "earliest_unlock_slot": imm_slot,
+                "epochs_until_unlock": 50,
+                "seconds_until_unlock": imm_secs,
+                "earliest_unlock_timestamp_s": imm_ts,
+                "unlock_readiness": "imminent_lt_24h",
+                "validators": [
+                    {
+                        "validator_id": 1,
+                        "pubkey_hex": pk2,
+                        "beacon_index": 5002,
+                        "status": "active_exiting",
+                        "balance_gwei": str(64 * gwei),
+                        "effective_balance_gwei": str(64 * gwei),
+                        "withdrawal_credentials": f"0x02{'0' * 22}{mp_imm[2:]}",
+                        "withdrawal_credentials_verified": True,
+                        "slashed": False,
+                        "activation_epoch": "210000",
+                        "exit_epoch": str(imm_epoch - 256),
+                        "withdrawable_epoch": str(imm_epoch),
+                        "ready_for_final_balance": False,
+                        "epochs_until_withdrawable": 50,
+                        "withdrawable_slot": imm_slot,
+                        "seconds_until_withdrawable": imm_secs,
+                        "withdrawable_timestamp_s": imm_ts,
+                    }
+                ],
+            },
+        ],
+        "evidence": evidence,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def test_opportunity_radar_ingests_wave50_18th_and_19th_artifacts_and_preserves_legacy_omission(
+    tmp_path: Path,
+) -> None:
+    """Wave 50 18th (Osaka drill) & 19th (Beacon countdown) sealed artifacts embed cleanly."""
+    wod_raw = _seal_report(_sample_wave50_whale_osaka_drill_body())
+    wod_sealed = json.loads(wod_raw)
+    assert verify_whale_exit_osaka_drill_report(wod_sealed)
+    wod_path = tmp_path / "whale_osaka_drill.json"
+    wod_path.write_bytes(wod_raw)
+
+    bcd_raw = _seal_report(_sample_wave50_beacon_countdown_body())
+    bcd_sealed = json.loads(bcd_raw)
+    assert verify_beacon_unlock_countdown_report(bcd_sealed)
+    bcd_path = tmp_path / "beacon_countdown.json"
+    bcd_path.write_bytes(bcd_raw)
+
+    now_ms = 1_795_500_000_000
+    out_with = tmp_path / "radar_with_w50"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_with),
+            "--now-ms",
+            str(now_ms),
+            "--bench-iters",
+            "5",
+            "--reth-whale-osaka-drill-json",
+            str(wod_path),
+            "--reth-beacon-countdown-json",
+            str(bcd_path),
+        ]
+    )
+    assert code == 0
+
+    report = json.loads((out_with / "radar_report.json").read_bytes())
+    manifest = json.loads((out_with / "evidence_manifest.json").read_bytes())
+    assert manifest["reth_whale_osaka_drill_sha256"] == wod_sealed["report_sha256"]
+    assert manifest["reth_beacon_countdown_sha256"] == bcd_sealed["report_sha256"]
+
+    wod = report["reth_whale_osaka_drill"]
+    assert wod["available"] is True
+    assert wod["schema"] == WHALE_OSAKA_DRILL_SCHEMA
+    assert wod["report_sha256"] == wod_sealed["report_sha256"]
+    assert wod["real_state_only"] is False
+    assert wod["provenance"]["fork_block_number"] == 26_715_160
+    assert wod["provenance"]["synthetic_whale_deposit_eth_wei"] == "24004459450665000000"
+    assert wod["summary"]["strategies_executed_count"] == 5
+    assert wod["summary"]["strategies_passed_count"] == 5
+    assert wod["summary"]["all_zero_wei_residuals"] is True
+    assert wod["summary"]["tri_split_active_entrypoint"] == "executeAtomicBurnTriSplit"
+    assert wod["summary"]["tri_split_beats_inventory_light_all_base_fees"] is True
+    assert wod["execution_eligible"] is False
+    assert wod["release_permitted"] is False
+    assert wod["promotion_evaluated"] is False
+    assert wod["counts_toward_direct_5bps_gate"] is False
+
+    bcd = report["reth_beacon_countdown"]
+    assert bcd["available"] is True
+    assert bcd["schema"] == BEACON_COUNTDOWN_SCHEMA
+    assert bcd["report_sha256"] == bcd_sealed["report_sha256"]
+    assert bcd["provenance"]["head_epoch"] == 410_000
+    assert bcd["summary"]["megapools_tracked"] == 2
+    assert bcd["summary"]["validators_resolved"] == 2
+    assert bcd["summary"]["megapools_ready_now"] == 1
+    assert bcd["summary"]["megapools_imminent_lt_24h"] == 1
+    assert bcd["next_unlock"]["address"] == "0x0000000000000000000000000000000000003001"
+    assert bcd["next_unlock"]["unlock_readiness"] == "ready_now"
+    assert bcd["next_unlock"]["epochs_until_unlock"] == 0
+    assert bcd["next_unlock"]["seconds_until_unlock"] == 0
+    assert bcd["execution_eligible"] is False
+    assert bcd["release_permitted"] is False
+    assert bcd["promotion_evaluated"] is False
+    assert bcd["counts_toward_direct_5bps_gate"] is False
+
+    # Legacy omission backward compatibility.
+    out_without = tmp_path / "radar_without_w50"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_without),
+                "--now-ms",
+                str(now_ms),
+                "--bench-iters",
+                "5",
+            ]
+        )
+        == 0
+    )
+    rep_omitted = json.loads((out_without / "radar_report.json").read_bytes())
+    man_omitted = json.loads((out_without / "evidence_manifest.json").read_bytes())
+    assert "reth_whale_osaka_drill" not in rep_omitted
+    assert "reth_whale_osaka_drill_sha256" not in man_omitted
+    assert "reth_beacon_countdown" not in rep_omitted
+    assert "reth_beacon_countdown_sha256" not in man_omitted
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_direct_gate",
+        "real_state_true",
+        "shadow_only_false",
+        "float_gas",
+        "atomic_nonzero_capital",
+        "bad_entrypoint_venues",
+        "bad_winner",
+        "bad_passed_count",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave50_whale_osaka_drill(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = copy.deepcopy(_sample_wave50_whale_osaka_drill_body())
+    artifact_path = tmp_path / f"bad_w50_wod_{tamper_case}.json"
+    if tamper_case == "float_gas":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(raw.replace(b'"gas_used":175000', b'"gas_used":175000.5'))
+    elif tamper_case == "bad_sha256":
+        sealed = json.loads(_seal_report(body))
+        sealed["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(sealed))
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-whale-exit-osaka-drill.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "real_state_true":
+            body["real_state_only"] = True
+        elif tamper_case == "shadow_only_false":
+            body["shadow_only"] = False
+        elif tamper_case == "atomic_nonzero_capital":
+            body["strategies"]["atomic_ekubo_single_0d"]["capital_deployed_reth_wei"] = "1"
+            body["summary"]["capital_deployed_reth_wei_by_strategy"]["atomic_ekubo_single_0d"] = "1"
+        elif tamper_case == "bad_entrypoint_venues":
+            body["summary"]["tri_split_active_venues"] = ["ekubo"]
+        elif tamper_case == "bad_winner":
+            body["summary"]["winners_by_base_fee_wei"]["50000000"] = "bogus_strategy"
+        elif tamper_case == "bad_passed_count":
+            body["summary"]["strategies_passed_count"] = 4
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w50_wod_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795500000000",
+            "--bench-iters",
+            "5",
+            "--reth-whale-osaka-drill-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_direct_gate",
+        "float_head_slot",
+        "nonzero_rpc_cost",
+        "bad_head_epoch",
+        "bad_evidence_digest",
+        "bad_sort_order",
+        "bad_withdrawal_creds",
+        "bad_readiness",
+        "bad_summary_locked",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave50_beacon_countdown(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = copy.deepcopy(_sample_wave50_beacon_countdown_body())
+    artifact_path = tmp_path / f"bad_w50_bcd_{tamper_case}.json"
+    if tamper_case == "float_head_slot":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(raw.replace(b'"head_slot":13120010', b'"head_slot":13120010.5'))
+    elif tamper_case == "bad_sha256":
+        sealed = json.loads(_seal_report(body))
+        sealed["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(sealed))
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-beacon-unlock-countdown.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "nonzero_rpc_cost":
+            body["provenance"]["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "bad_head_epoch":
+            body["provenance"]["head_epoch"] = 410_001
+        elif tamper_case == "bad_evidence_digest":
+            body["provenance"]["evidence_digest_sha256"] = "f" * 64
+        elif tamper_case == "bad_sort_order":
+            body["megapools"].reverse()
+        elif tamper_case == "bad_withdrawal_creds":
+            body["megapools"][0]["validators"][0]["withdrawal_credentials"] = (
+                "0x01" + "0" * 22 + "000000000000000000000000000000000000dead"
+            )
+        elif tamper_case == "bad_readiness":
+            body["megapools"][1]["unlock_readiness"] = "ready_now"
+        elif tamper_case == "bad_summary_locked":
+            body["summary"]["total_locked_protocol_share_eth_wei"] = "0"
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w50_bcd_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795500000000",
+            "--bench-iters",
+            "5",
+            "--reth-beacon-countdown-json",
             str(artifact_path),
         ]
     )

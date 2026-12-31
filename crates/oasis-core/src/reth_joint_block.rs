@@ -30,7 +30,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::cl_depth::{ClDepthError, ClDepthPoolInput, quote_pool_exact_out_eth_for_reth};
+use crate::cl_depth::{
+    ClDepthError, ClDepthPoolInput, EKUBO_ETH_RETH_FEE_U64, EKUBO_MAX_TICK, EKUBO_MIN_TICK,
+    FEE_PIPS_DENOMINATOR, Orientation, Protocol, Q64, Q96, Q128, UNISWAP_MAX_TICK,
+    UNISWAP_MIN_TICK, calculate_univ4_swap_fee, decode_ekubo_pool_state_word,
+    default_venue_orientation, default_venue_tick_spacing, ekubo_tick_to_fixed_sqrt_ratio_x128,
+    ekubo_to_fixed_x128, quote_pool_exact_out_eth_for_reth, uniswap_tick_to_sqrt_price_x96,
+};
 use crate::reth_arbiter::{
     BPS_DENOM, BPS_DENOM_U64, CrossoverResult, DEFAULT_DIRECT_EKUBO_GAS, DEFAULT_DIRECT_UNIV4_GAS,
     DEFAULT_LIGHT_INVENTORY_GAS, DEFAULT_MAX_BRIBE_SHARE_BPS, DEFAULT_MIN_NET_PROFIT_WEI,
@@ -40,7 +46,7 @@ use crate::reth_arbiter::{
     arbitrate_reth_burn_routes, checked_mul_u512_u64, compute_base_fee_crossover_wei,
     div_rem_u512_by_u64,
 };
-use crate::u256_math::{U256, U512, mul_div_down, mul_div_up, mul_u256_to_u512};
+use crate::u256_math::{U256, U512, div_rem_u512, mul_div_down, mul_div_up, mul_u256_to_u512};
 use crate::wsteth_two_hop::{
     CANONICAL_UNIV4_WSTETH_RETH_POOL_IDS, DEFAULT_MAX_TICKS_PER_POOL, EKUBO_ETH_WSTETH_FEE_U64,
     EKUBO_ETH_WSTETH_VENUE, EkuboWstethPoolInput, SignedU256, UNIV4_WSTETH_RETH_PRIMARY_VENUE,
@@ -3138,105 +3144,34 @@ fn is_better_sweep_winner(cand: &SweepEntryInternal, cur_best: &SweepEntryIntern
     }
 }
 
-fn compute_reth_joint_block_size_sweep(
-    req: RethJointBlockSizeSweepRequest,
-) -> Result<ComputedSizeSweep, RethJointBlockError> {
-    let norm_hash = validate_hash32(&req.block_hash, "block_hash")?;
-    let clean_epoch = validate_nonempty_str(&req.collateral_epoch_id, "collateral_epoch_id")?;
-    if clean_epoch.chars().any(|c| (c as u32) < 32) {
-        return Err(RethJointBlockError::RethArbiter(
-            RethArbiterError::InvalidInput(
-                "collateral_epoch_id must not contain control characters".to_owned(),
-            ),
-        ));
+#[inline]
+fn u256_to_valid_sweep_size_u128(size: U256) -> Option<u128> {
+    if size.0[2] != 0 || size.0[3] != 0 {
+        return None;
     }
+    let val = u128::from(size.0[0]) | (u128::from(size.0[1]) << 64);
+    if val == 0 || val >= (1u128 << 127) {
+        return None;
+    }
+    Some(val)
+}
 
-    if req.sweep_sizes_reth_wei.is_empty() || req.sweep_sizes_reth_wei.len() > MAX_SWEEP_SIZES {
-        return Err(RethJointBlockError::InvalidInput(format!(
-            "sweep_sizes_reth_wei must contain 1..={MAX_SWEEP_SIZES} sizes, got {}",
-            req.sweep_sizes_reth_wei.len()
-        )));
-    }
-    let mut sorted_sizes: Vec<U256> = Vec::with_capacity(req.sweep_sizes_reth_wei.len());
-    for (idx, item) in req.sweep_sizes_reth_wei.iter().enumerate() {
-        let size = item.0;
-        if size.is_zero() || size >= INT128_BOUND_U256 {
-            return Err(RethJointBlockError::InvalidInput(format!(
-                "sweep_sizes_reth_wei[{idx}] must be in 1..2^127"
-            )));
-        }
-        sorted_sizes.push(size);
-    }
-    sorted_sizes.sort();
-    for pair in sorted_sizes.windows(2) {
-        if pair[0] == pair[1] {
-            return Err(RethJointBlockError::InvalidInput(format!(
-                "duplicate size in sweep_sizes_reth_wei: {}",
-                pair[0]
-            )));
-        }
-    }
+#[inline]
+const fn is_valid_sweep_size_u128(size: u128) -> bool {
+    size > 0 && size < (1u128 << 127)
+}
 
-    if req.wsteth_two_hop.reth_out_sizes_wei.len() > MAX_SWEEP_SIZES {
-        return Err(RethJointBlockError::InvalidInput(format!(
-            "wsteth_two_hop.reth_out_sizes_wei count ({}) exceeds limit ({MAX_SWEEP_SIZES})",
-            req.wsteth_two_hop.reth_out_sizes_wei.len()
-        )));
-    }
-    for (idx, item) in req.wsteth_two_hop.reth_out_sizes_wei.iter().enumerate() {
-        if item.0.is_zero() || item.0 >= INT128_BOUND_U256 {
-            return Err(RethJointBlockError::InvalidInput(format!(
-                "wsteth_two_hop.reth_out_sizes_wei[{idx}] must be in 1..2^127"
-            )));
-        }
-    }
-
-    if req.exchange_rate_wad.is_zero() {
-        return Err(RethJointBlockError::InvalidInput(
-            "exchange_rate_wad must be >= 1".to_owned(),
-        ));
-    }
-    let capacity_bounded = req.max_collateral_eth_wei.is_some();
-    let max_burnable_reth_wei = match req.max_collateral_eth_wei {
-        None => None,
-        Some(cap_eth) => Some(
-            mul_div_down(cap_eth, WAD_U256, req.exchange_rate_wad)
-                .ok_or(RethJointBlockError::Overflow("max_burnable_reth_wei"))?,
-        ),
-    };
-    if req.inventory_refill_cost_bps > BPS_DENOM {
-        return Err(RethJointBlockError::InvalidInput(format!(
-            "inventory_refill_cost_bps must be <= {BPS_DENOM}, got {}",
-            req.inventory_refill_cost_bps
-        )));
-    }
-    if req.max_bribe_share_bps > BPS_DENOM {
-        return Err(RethJointBlockError::InvalidInput(format!(
-            "max_bribe_share_bps must be <= {BPS_DENOM}, got {}",
-            req.max_bribe_share_bps
-        )));
-    }
-    if req.direct_pools.len() > MAX_DIRECT_POOLS {
+fn validate_direct_pools_sweep_meta(
+    direct_pools: &[ClDepthPoolInput],
+) -> Result<Vec<DirectPoolSweepMeta>, RethJointBlockError> {
+    if direct_pools.len() > MAX_DIRECT_POOLS {
         return Err(RethJointBlockError::InvalidInput(format!(
             "direct_pools count ({}) exceeds limit ({MAX_DIRECT_POOLS})",
-            req.direct_pools.len()
+            direct_pools.len()
         )));
     }
-    if let Some(wst_rate) = req.wsteth_two_hop.exchange_rate_wad
-        && wst_rate != req.exchange_rate_wad
-    {
-        return Err(RethJointBlockError::InvalidInput(format!(
-            "wsteth_two_hop.exchange_rate_wad ({wst_rate}) disagrees with block exchange_rate_wad ({})",
-            req.exchange_rate_wad
-        )));
-    }
-    if let Some(adjustments) = req.pool_lifecycle_adjustments.as_ref() {
-        validate_lifecycle_adjustments(adjustments)?;
-    }
-
-    // Pre-validate direct pool metadata ONCE across all sweep sizes.
-    let mut direct_meta: Vec<DirectPoolSweepMeta> = Vec::with_capacity(req.direct_pools.len());
-    for (idx, pool) in req.direct_pools.iter().enumerate() {
+    let mut direct_meta: Vec<DirectPoolSweepMeta> = Vec::with_capacity(direct_pools.len());
+    for (idx, pool) in direct_pools.iter().enumerate() {
         let venue = validate_nonempty_str(&pool.venue, &format!("direct_pools[{idx}].venue"))?;
         if venue != pool.venue {
             return Err(RethJointBlockError::InvalidInput(format!(
@@ -3283,20 +3218,167 @@ fn compute_reth_joint_block_size_sweep(
             gas_used,
         });
     }
+    Ok(direct_meta)
+}
+
+fn format_sweep_decision_meta_fragments(
+    norm_hash: &str,
+    block_number: u64,
+    clean_epoch: &str,
+    exchange_rate_wad: U256,
+    inventory_reth_wei: U256,
+    max_bribe_share_bps: u32,
+    min_net_profit_wei: U256,
+) -> (String, String, String) {
+    let mut meta_block_head = String::with_capacity(192);
+    meta_block_head.push_str(",\"block_hash\":");
+    push_json_escaped_str(&mut meta_block_head, norm_hash);
+    meta_block_head.push_str(",\"block_number\":");
+    push_u64_dec(&mut meta_block_head, block_number);
+    meta_block_head.push_str(",\"collateral_epoch_id\":");
+    push_json_escaped_str(&mut meta_block_head, clean_epoch);
+    meta_block_head.push_str(",\"counts_toward_direct_5bps_gate\":false,\"eth_redeemed_wei\":");
+
+    let mut meta_rate_tail = String::with_capacity(96);
+    meta_rate_tail.push_str(",\"exchange_rate_wad\":");
+    push_u256_dec(&mut meta_rate_tail, exchange_rate_wad);
+    meta_rate_tail.push_str(",\"execution_eligible\":false,\"has_eligible_route\":");
+
+    let mut meta_mid = String::with_capacity(160);
+    meta_mid.push_str(",\"inventory_reth_wei\":");
+    push_u256_dec(&mut meta_mid, inventory_reth_wei);
+    meta_mid.push_str(",\"max_bribe_share_bps\":");
+    push_u64_dec(&mut meta_mid, u64::from(max_bribe_share_bps));
+    meta_mid.push_str(",\"min_net_profit_wei\":");
+    push_u256_dec(&mut meta_mid, min_net_profit_wei);
+    meta_mid.push_str(",\"promotion_evaluated\":false,\"ranked_eligible\":[");
+
+    (meta_block_head, meta_rate_tail, meta_mid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_reth_joint_block_size_sweep_parts(
+    block_number: u64,
+    block_hash: &str,
+    collateral_epoch_id: &str,
+    sweep_sizes_reth_wei: &[StrictU256],
+    exchange_rate_wad: U256,
+    base_fee_wei: U256,
+    inventory_reth_wei: U256,
+    inventory_refill_cost_bps: u32,
+    min_net_profit_wei: U256,
+    max_bribe_share_bps: u32,
+    direct_pools: &[ClDepthPoolInput],
+    wsteth_two_hop: WstethTwoHopSweepInput,
+    pool_lifecycle_adjustments: Option<&BTreeMap<String, PoolLifecycleAdjustment>>,
+    max_collateral_eth_wei: Option<U256>,
+) -> Result<ComputedSizeSweep, RethJointBlockError> {
+    let norm_hash = validate_hash32(block_hash, "block_hash")?;
+    let clean_epoch = validate_nonempty_str(collateral_epoch_id, "collateral_epoch_id")?;
+    if clean_epoch.chars().any(|c| (c as u32) < 32) {
+        return Err(RethJointBlockError::RethArbiter(
+            RethArbiterError::InvalidInput(
+                "collateral_epoch_id must not contain control characters".to_owned(),
+            ),
+        ));
+    }
+
+    if sweep_sizes_reth_wei.is_empty() || sweep_sizes_reth_wei.len() > MAX_SWEEP_SIZES {
+        return Err(RethJointBlockError::InvalidInput(format!(
+            "sweep_sizes_reth_wei must contain 1..={MAX_SWEEP_SIZES} sizes, got {}",
+            sweep_sizes_reth_wei.len()
+        )));
+    }
+    let mut sorted_sizes: Vec<U256> = Vec::with_capacity(sweep_sizes_reth_wei.len());
+    for (idx, item) in sweep_sizes_reth_wei.iter().enumerate() {
+        let size = item.0;
+        if size.is_zero() || size >= INT128_BOUND_U256 {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "sweep_sizes_reth_wei[{idx}] must be in 1..2^127"
+            )));
+        }
+        sorted_sizes.push(size);
+    }
+    sorted_sizes.sort();
+    for pair in sorted_sizes.windows(2) {
+        if pair[0] == pair[1] {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "duplicate size in sweep_sizes_reth_wei: {}",
+                pair[0]
+            )));
+        }
+    }
+
+    if wsteth_two_hop.reth_out_sizes_wei.len() > MAX_SWEEP_SIZES {
+        return Err(RethJointBlockError::InvalidInput(format!(
+            "wsteth_two_hop.reth_out_sizes_wei count ({}) exceeds limit ({MAX_SWEEP_SIZES})",
+            wsteth_two_hop.reth_out_sizes_wei.len()
+        )));
+    }
+    for (idx, item) in wsteth_two_hop.reth_out_sizes_wei.iter().enumerate() {
+        if item.0.is_zero() || item.0 >= INT128_BOUND_U256 {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "wsteth_two_hop.reth_out_sizes_wei[{idx}] must be in 1..2^127"
+            )));
+        }
+    }
+
+    if exchange_rate_wad.is_zero() {
+        return Err(RethJointBlockError::InvalidInput(
+            "exchange_rate_wad must be >= 1".to_owned(),
+        ));
+    }
+    let capacity_bounded = max_collateral_eth_wei.is_some();
+    let max_burnable_reth_wei = match max_collateral_eth_wei {
+        None => None,
+        Some(cap_eth) => Some(
+            mul_div_down(cap_eth, WAD_U256, exchange_rate_wad)
+                .ok_or(RethJointBlockError::Overflow("max_burnable_reth_wei"))?,
+        ),
+    };
+    if inventory_refill_cost_bps > BPS_DENOM {
+        return Err(RethJointBlockError::InvalidInput(format!(
+            "inventory_refill_cost_bps must be <= {BPS_DENOM}, got {inventory_refill_cost_bps}"
+        )));
+    }
+    if max_bribe_share_bps > BPS_DENOM {
+        return Err(RethJointBlockError::InvalidInput(format!(
+            "max_bribe_share_bps must be <= {BPS_DENOM}, got {max_bribe_share_bps}"
+        )));
+    }
+    if direct_pools.len() > MAX_DIRECT_POOLS {
+        return Err(RethJointBlockError::InvalidInput(format!(
+            "direct_pools count ({}) exceeds limit ({MAX_DIRECT_POOLS})",
+            direct_pools.len()
+        )));
+    }
+    if let Some(wst_rate) = wsteth_two_hop.exchange_rate_wad
+        && wst_rate != exchange_rate_wad
+    {
+        return Err(RethJointBlockError::InvalidInput(format!(
+            "wsteth_two_hop.exchange_rate_wad ({wst_rate}) disagrees with block exchange_rate_wad ({exchange_rate_wad})"
+        )));
+    }
+    if let Some(adjustments) = pool_lifecycle_adjustments {
+        validate_lifecycle_adjustments(adjustments)?;
+    }
+
+    // Pre-validate direct pool metadata ONCE across all sweep sizes.
+    let direct_meta = validate_direct_pools_sweep_meta(direct_pools)?;
 
     // Stage 2 (ONCE): Evaluate the full multi-tick wstETH 2-hop ladder on sorted sweep sizes.
     let wsteth_req = WstethTwoHopRequest {
-        ekubo_pool: req.wsteth_two_hop.ekubo_pool,
-        v4_pools: req.wsteth_two_hop.v4_pools,
+        ekubo_pool: wsteth_two_hop.ekubo_pool,
+        v4_pools: wsteth_two_hop.v4_pools,
         reth_out_sizes_wei: sorted_sizes.clone(),
-        ekubo_ticks: req.wsteth_two_hop.ekubo_ticks,
-        v4_ticks_by_pool: req.wsteth_two_hop.v4_ticks_by_pool,
-        max_ticks: req.wsteth_two_hop.max_ticks,
-        exchange_rate_wad: req.wsteth_two_hop.exchange_rate_wad,
-        gas_used: req.wsteth_two_hop.gas_used,
-        base_fee_wei: req.wsteth_two_hop.base_fee_wei,
-        atomic_gas_used: req.wsteth_two_hop.atomic_gas_used,
-        competitor_gas_used: req.wsteth_two_hop.competitor_gas_used,
+        ekubo_ticks: wsteth_two_hop.ekubo_ticks,
+        v4_ticks_by_pool: wsteth_two_hop.v4_ticks_by_pool,
+        max_ticks: wsteth_two_hop.max_ticks,
+        exchange_rate_wad: wsteth_two_hop.exchange_rate_wad,
+        gas_used: wsteth_two_hop.gas_used,
+        base_fee_wei: wsteth_two_hop.base_fee_wei,
+        atomic_gas_used: wsteth_two_hop.atomic_gas_used,
+        competitor_gas_used: wsteth_two_hop.competitor_gas_used,
         compact_wire: false,
     };
     let wsteth_resp = evaluate_wsteth_two_hop(&wsteth_req)?;
@@ -3309,28 +3391,15 @@ fn compute_reth_joint_block_size_sweep(
     }
 
     // Pre-format block-invariant canonical decision_sha256 fragments ONCE.
-    let mut meta_block_head = String::with_capacity(192);
-    meta_block_head.push_str(",\"block_hash\":");
-    push_json_escaped_str(&mut meta_block_head, &norm_hash);
-    meta_block_head.push_str(",\"block_number\":");
-    push_u64_dec(&mut meta_block_head, req.block_number);
-    meta_block_head.push_str(",\"collateral_epoch_id\":");
-    push_json_escaped_str(&mut meta_block_head, &clean_epoch);
-    meta_block_head.push_str(",\"counts_toward_direct_5bps_gate\":false,\"eth_redeemed_wei\":");
-
-    let mut meta_rate_tail = String::with_capacity(96);
-    meta_rate_tail.push_str(",\"exchange_rate_wad\":");
-    push_u256_dec(&mut meta_rate_tail, req.exchange_rate_wad);
-    meta_rate_tail.push_str(",\"execution_eligible\":false,\"has_eligible_route\":");
-
-    let mut meta_mid = String::with_capacity(160);
-    meta_mid.push_str(",\"inventory_reth_wei\":");
-    push_u256_dec(&mut meta_mid, req.inventory_reth_wei);
-    meta_mid.push_str(",\"max_bribe_share_bps\":");
-    push_u64_dec(&mut meta_mid, u64::from(req.max_bribe_share_bps));
-    meta_mid.push_str(",\"min_net_profit_wei\":");
-    push_u256_dec(&mut meta_mid, req.min_net_profit_wei);
-    meta_mid.push_str(",\"promotion_evaluated\":false,\"ranked_eligible\":[");
+    let (meta_block_head, meta_rate_tail, meta_mid) = format_sweep_decision_meta_fragments(
+        &norm_hash,
+        block_number,
+        &clean_epoch,
+        exchange_rate_wad,
+        inventory_reth_wei,
+        max_bribe_share_bps,
+        min_net_profit_wei,
+    );
 
     let max_cands = direct_meta.len() + 3;
     let mut candidates: Vec<RethBurnRouteCandidate> = Vec::with_capacity(max_cands);
@@ -3359,9 +3428,8 @@ fn compute_reth_joint_block_size_sweep(
 
         // Stage 1 per size: quote every direct ETH/rETH pool at size_q.
         let mut direct_best_eth_in_wei: Option<U256> = None;
-        for (idx, (pool, meta)) in req.direct_pools.iter().zip(direct_meta.iter()).enumerate() {
-            let quoted =
-                quote_pool_exact_out_eth_for_reth(pool, size_q, Some(req.exchange_rate_wad))?;
+        for (idx, (pool, meta)) in direct_pools.iter().zip(direct_meta.iter()).enumerate() {
+            let quoted = quote_pool_exact_out_eth_for_reth(pool, size_q, Some(exchange_rate_wad))?;
             match quoted {
                 None => {}
                 Some(q) if q.executable_in_active_tick && !q.crosses_active_tick => {
@@ -3455,15 +3523,15 @@ fn compute_reth_joint_block_size_sweep(
         }
 
         // Stage 3a per size: attach light_inventory candidate when inventory_reth_wei >= size_q.
-        if req.inventory_reth_wei >= size_q
+        if inventory_reth_wei >= size_q
             && let Some(best_dex_eth_in_wei) = candidates.iter().map(|c| c.eth_in_wei).min()
         {
-            let refill_cost_wei = if req.inventory_refill_cost_bps == 0 {
+            let refill_cost_wei = if inventory_refill_cost_bps == 0 {
                 U256::ZERO
             } else {
                 mul_div_up(
                     best_dex_eth_in_wei,
-                    U256::from_u64(u64::from(req.inventory_refill_cost_bps)),
+                    U256::from_u64(u64::from(inventory_refill_cost_bps)),
                     U256::from_u64(BPS_DENOM_U64),
                 )
                 .ok_or(RethJointBlockError::Overflow("inventory_refill_cost_wei"))?
@@ -3489,7 +3557,7 @@ fn compute_reth_joint_block_size_sweep(
         }
 
         // Stage 3b per size: apply optional pool_lifecycle_adjustments identically to core.
-        if let Some(adjustments) = req.pool_lifecycle_adjustments.as_ref() {
+        if let Some(adjustments) = pool_lifecycle_adjustments {
             for cand in &mut candidates {
                 let key = lifecycle_pool_key_for_candidate(cand);
                 if let Some(adj) = adjustments.get(key) {
@@ -3512,20 +3580,15 @@ fn compute_reth_joint_block_size_sweep(
         }
 
         // Stage 3c per size: canonical arbitration + exact decision_sha256 seal.
-        let eth_redeemed_wei = mul_div_down(size_q, req.exchange_rate_wad, WAD_U256)
+        let eth_redeemed_wei = mul_div_down(size_q, exchange_rate_wad, WAD_U256)
             .ok_or(RethJointBlockError::Overflow("eth_redeemed_wei"))?;
-        let capacity_eligible = req
-            .max_collateral_eth_wei
-            .is_none_or(|cap_eth| eth_redeemed_wei <= cap_eth);
+        let capacity_eligible =
+            max_collateral_eth_wei.is_none_or(|cap_eth| eth_redeemed_wei <= cap_eth);
         for (idx, c) in candidates.iter().enumerate() {
             if let Some(slot) = precomps_pool.get_mut(idx) {
-                slot.refill(c, eth_redeemed_wei, req.inventory_reth_wei)?;
+                slot.refill(c, eth_redeemed_wei, inventory_reth_wei)?;
             } else {
-                precomps_pool.push(CandPrecomp::build(
-                    c,
-                    eth_redeemed_wei,
-                    req.inventory_reth_wei,
-                )?);
+                precomps_pool.push(CandPrecomp::build(c, eth_redeemed_wei, inventory_reth_wei)?);
             }
         }
         let precomps = &precomps_pool[..candidates.len()];
@@ -3547,9 +3610,9 @@ fn compute_reth_joint_block_size_sweep(
 
         xovers.clear();
         let dec = arbitrate_joint_compact_decision(
-            req.base_fee_wei,
-            req.min_net_profit_wei,
-            req.max_bribe_share_bps,
+            base_fee_wei,
+            min_net_profit_wei,
+            max_bribe_share_bps,
             &candidates,
             precomps,
             &eth_tail,
@@ -3624,24 +3687,1611 @@ fn compute_reth_joint_block_size_sweep(
         results.push(entry);
     }
 
-    let unbounded_would_exceed_capacity = match (req.max_collateral_eth_wei, unbounded_best_idx) {
+    let unbounded_would_exceed_capacity = match (max_collateral_eth_wei, unbounded_best_idx) {
         (Some(cap_eth), Some(ub_idx)) => results[ub_idx].eth_redeemed_wei > cap_eth,
         _ => false,
     };
 
     Ok(ComputedSizeSweep {
-        block_number: req.block_number,
-        base_fee_wei: req.base_fee_wei,
+        block_number,
+        base_fee_wei,
         eligible_sizes_count,
         best_idx,
         capacity_bounded,
-        max_collateral_eth_wei: req.max_collateral_eth_wei,
+        max_collateral_eth_wei,
         max_burnable_reth_wei,
         sizes_filtered_by_capacity,
         unbounded_best_idx,
         unbounded_would_exceed_capacity,
         results,
     })
+}
+
+fn compute_reth_joint_block_size_sweep(
+    req: RethJointBlockSizeSweepRequest,
+) -> Result<ComputedSizeSweep, RethJointBlockError> {
+    compute_reth_joint_block_size_sweep_parts(
+        req.block_number,
+        &req.block_hash,
+        &req.collateral_epoch_id,
+        &req.sweep_sizes_reth_wei,
+        req.exchange_rate_wad,
+        req.base_fee_wei,
+        req.inventory_reth_wei,
+        req.inventory_refill_cost_bps,
+        req.min_net_profit_wei,
+        req.max_bribe_share_bps,
+        &req.direct_pools,
+        req.wsteth_two_hop,
+        req.pool_lifecycle_adjustments.as_ref(),
+        req.max_collateral_eth_wei,
+    )
+}
+
+fn sweep_internal_to_response(
+    sweep: ComputedSizeSweep,
+) -> Result<RethJointBlockSizeSweepResponse, RethJointBlockError> {
+    let mut results = Vec::with_capacity(sweep.results.len());
+    for row in sweep.results {
+        let decision_sha256 = std::str::from_utf8(&row.decision_sha256)
+            .map_err(|_| RethJointBlockError::InvalidInput("invalid sha256 utf8".to_owned()))?
+            .to_owned();
+        results.push(RethJointBlockSizeSweepEntry {
+            size_reth_wei: row.size_reth_wei,
+            decision_sha256,
+            has_winner: row.has_winner,
+            winner_route_family: row.winner_route_family,
+            winner_route_id: row.winner_route_id,
+            winner_venue: row.winner_venue,
+            winner_expected_net_profit_wei: row.winner_expected_net_profit_wei,
+            winner_max_bid_capacity_wei: row.winner_max_bid_capacity_wei,
+            winner_policy_max_bribe_wei: row.winner_policy_max_bribe_wei,
+            winner_estimated_gas: row.winner_estimated_gas,
+            direct_best_eth_in_wei: row.direct_best_eth_in_wei,
+            two_hop_eth_in_wei: row.two_hop_eth_in_wei,
+            eth_redeemed_wei: row.eth_redeemed_wei,
+            capacity_eligible: row.capacity_eligible,
+        });
+    }
+    let best = sweep.best_idx.map(|i| &results[i]);
+    let unbounded_best = sweep.unbounded_best_idx.map(|i| &results[i]);
+    let sizes_evaluated = results.len();
+    Ok(RethJointBlockSizeSweepResponse {
+        schema: RETH_JOINT_BLOCK_SIZE_SWEEP_SCHEMA,
+        chain_id: ETHEREUM_MAINNET_CHAIN_ID,
+        block_number: sweep.block_number,
+        base_fee_wei: sweep.base_fee_wei,
+        sizes_evaluated,
+        eligible_sizes_count: sweep.eligible_sizes_count,
+        has_optimal: best.is_some(),
+        best_size_reth_wei: best.map(|b| b.size_reth_wei),
+        best_decision_sha256: best.map(|b| b.decision_sha256.clone()),
+        best_route_family: best.and_then(|b| b.winner_route_family),
+        best_route_id: best.and_then(|b| b.winner_route_id.clone()),
+        best_expected_net_profit_wei: best.and_then(|b| b.winner_expected_net_profit_wei),
+        best_policy_max_bribe_wei: best.and_then(|b| b.winner_policy_max_bribe_wei),
+        capacity_bounded: sweep.capacity_bounded,
+        max_collateral_eth_wei: sweep.max_collateral_eth_wei,
+        max_burnable_reth_wei: sweep.max_burnable_reth_wei,
+        sizes_filtered_by_capacity: sweep.sizes_filtered_by_capacity,
+        unbounded_best_size_reth_wei: unbounded_best.map(|b| b.size_reth_wei),
+        unbounded_best_expected_net_profit_wei: unbounded_best
+            .and_then(|b| b.winner_expected_net_profit_wei),
+        unbounded_would_exceed_capacity: sweep.unbounded_would_exceed_capacity,
+        results,
+        execution_eligible: false,
+        release_permitted: false,
+        promotion_evaluated: false,
+        counts_toward_direct_5bps_gate: false,
+    })
+}
+
+// --------------------------------------------------------------------------- pre-parsed size-cached sweep
+
+#[inline]
+fn u512_ceil_div_exact(num: U512, den: U512) -> Option<U512> {
+    let (q, r) = div_rem_u512(num, den)?;
+    if r.is_zero() {
+        Some(q)
+    } else {
+        q.checked_add(U512::ONE)
+    }
+}
+
+fn parse_direct_hash32_bytes(raw: &str, label: &str) -> Result<[u8; 32], ClDepthError> {
+    let hex_part = raw.strip_prefix("0x").ok_or_else(|| {
+        ClDepthError::InvalidInput(format!("{label} must be a 32-byte 0x hex string"))
+    })?;
+    if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ClDepthError::InvalidInput(format!(
+            "{label} must be a 32-byte 0x hex string"
+        )));
+    }
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(hex_part, &mut bytes).map_err(|_| {
+        ClDepthError::InvalidInput(format!("{label} must be a 32-byte 0x hex string"))
+    })?;
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy)]
+struct PreparedDirectPool {
+    orientation: Orientation,
+    liquidity: u128,
+    sqrt_price: U256,
+    q_scale: U256,
+    q_sq_shift: u32,
+    fee_denom: u128,
+    fee_complement: u128,
+    max_in_tick: U256,
+    /// Precomputed for `Orientation::RethWeth` (`liq << q_shift` and `liq_q * sqrt_price`).
+    reth_weth_liq_q: U256,
+    reth_weth_next_num: U512,
+}
+
+impl PreparedDirectPool {
+    /// Pre-validate and precompute all size-invariant pool constants (`max_in_tick`, decoded
+    /// Ekubo state word, tick boundary sqrt price, Uniswap v4 effective swap fee) ONCE per block,
+    /// returning `Ok(None)` for unusable or zero-liquidity pools and preserving 100% bit-exact
+    /// 0-wei parity with [`quote_pool_exact_out_eth_for_reth`].
+    fn prepare(
+        pool: &ClDepthPoolInput,
+        pool_id_norm: &str,
+    ) -> Result<Option<Self>, RethJointBlockError> {
+        let decoded_ekubo_word = match pool.ekubo_state_word_hex.as_deref() {
+            Some(word_hex) => {
+                let word_bytes = parse_direct_hash32_bytes(word_hex, "pool.ekubo_state_word_hex")?;
+                let fee = pool.fee_u64.unwrap_or(EKUBO_ETH_RETH_FEE_U64);
+                Some(decode_ekubo_pool_state_word(
+                    &word_bytes,
+                    pool_id_norm,
+                    fee,
+                )?)
+            }
+            None => None,
+        };
+
+        if !pool.usable {
+            return Ok(None);
+        }
+        if pool.venue.is_empty() {
+            return Err(ClDepthError::InvalidInput(String::from(
+                "pool.venue must be a non-empty string",
+            ))
+            .into());
+        }
+
+        let liq = match (pool.liquidity, decoded_ekubo_word.as_ref()) {
+            (Some(explicit), Some(decoded)) => {
+                if explicit != decoded.liquidity {
+                    return Err(ClDepthError::InvalidInput(String::from(
+                        "pool.liquidity disagrees with ekubo_state_word_hex",
+                    ))
+                    .into());
+                }
+                explicit
+            }
+            (Some(explicit), None) => explicit,
+            (None, Some(decoded)) => decoded.liquidity,
+            (None, None) => {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "{}.liquidity is required for usable pool",
+                    pool.venue
+                ))
+                .into());
+            }
+        };
+        if liq == 0 {
+            return Ok(None);
+        }
+
+        let tick_spacing = match pool
+            .tick_spacing
+            .or_else(|| default_venue_tick_spacing(&pool.venue))
+        {
+            Some(ts) if ts >= 1 => ts,
+            Some(_) => {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "{}.tick_spacing must be >= 1",
+                    pool.venue
+                ))
+                .into());
+            }
+            None => {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "unknown tick_spacing for venue '{}'",
+                    pool.venue
+                ))
+                .into());
+            }
+        };
+
+        let orientation = match pool.orientation.as_deref() {
+            Some("eth_reth") => Orientation::EthReth,
+            Some("reth_weth") => Orientation::RethWeth,
+            Some(other) => {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "invalid orientation '{other}': expected 'eth_reth' or 'reth_weth'"
+                ))
+                .into());
+            }
+            None => default_venue_orientation(&pool.venue).ok_or_else(|| {
+                ClDepthError::InvalidInput(format!(
+                    "invalid orientation for venue '{}'",
+                    pool.venue
+                ))
+            })?,
+        };
+
+        let explicit_protocol = match pool.protocol.as_deref() {
+            Some("ekubo") => Some(Protocol::Ekubo),
+            Some("univ3") => Some(Protocol::Univ3),
+            Some("univ4") => Some(Protocol::Univ4),
+            Some(other) => {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "invalid protocol '{other}': expected 'ekubo', 'univ3', or 'univ4'"
+                ))
+                .into());
+            }
+            None => None,
+        };
+
+        let is_ekubo = pool.fixed_sqrt_ratio_x128.is_some()
+            || pool.sqrt_ratio_raw.is_some()
+            || decoded_ekubo_word.is_some()
+            || pool.fee_u64.is_some()
+            || pool.venue.starts_with("ekubo")
+            || matches!(explicit_protocol, Some(Protocol::Ekubo));
+
+        let tick = match (pool.tick, decoded_ekubo_word.as_ref()) {
+            (Some(explicit), Some(decoded)) => {
+                if explicit != decoded.tick {
+                    return Err(ClDepthError::InvalidInput(String::from(
+                        "pool.tick disagrees with ekubo_state_word_hex",
+                    ))
+                    .into());
+                }
+                explicit
+            }
+            (Some(explicit), None) => explicit,
+            (None, Some(decoded)) => decoded.tick,
+            (None, None) => {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "{}.tick is required for usable pool",
+                    pool.venue
+                ))
+                .into());
+            }
+        };
+
+        let (sqrt_price, fee_num, fee_denom) = if is_ekubo {
+            if pool.sqrt_price_x96.is_some() || pool.fee_pips.is_some() {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "{} cannot mix Ekubo and Uniswap price/fee fields",
+                    pool.venue
+                ))
+                .into());
+            }
+            if matches!(explicit_protocol, Some(Protocol::Univ3 | Protocol::Univ4)) {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "{} protocol mismatch for Ekubo pool",
+                    pool.venue
+                ))
+                .into());
+            }
+            let mut resolved_fixed = decoded_ekubo_word.as_ref().map(|d| d.fixed_sqrt_ratio_x128);
+            if let Some(raw_sqrt) = pool.sqrt_ratio_raw {
+                let from_raw = ekubo_to_fixed_x128(raw_sqrt)?;
+                if let Some(word_fixed) = resolved_fixed
+                    && word_fixed != from_raw
+                {
+                    return Err(ClDepthError::InvalidInput(String::from(
+                        "pool.sqrt_ratio_raw disagrees with ekubo_state_word_hex",
+                    ))
+                    .into());
+                }
+                resolved_fixed = Some(from_raw);
+            }
+            let fixed_x128 = match (pool.fixed_sqrt_ratio_x128, resolved_fixed) {
+                (Some(explicit), Some(derived)) => {
+                    if explicit != derived {
+                        return Err(ClDepthError::InvalidInput(String::from(
+                            "pool.fixed_sqrt_ratio_x128 disagrees with sqrt_ratio_raw / state word",
+                        ))
+                        .into());
+                    }
+                    explicit
+                }
+                (Some(explicit), None) => explicit,
+                (None, Some(derived)) => derived,
+                (None, None) => {
+                    return Err(ClDepthError::InvalidInput(format!(
+                        "{}.fixed_sqrt_ratio_x128 is required",
+                        pool.venue
+                    ))
+                    .into());
+                }
+            };
+            let fee_u64 = pool.fee_u64.ok_or_else(|| {
+                ClDepthError::InvalidInput(format!("{}.fee_u64 is required", pool.venue))
+            })?;
+            (fixed_x128, u128::from(fee_u64), Q64)
+        } else {
+            let sqrt_p = pool.sqrt_price_x96.ok_or_else(|| {
+                ClDepthError::InvalidInput(format!("{}.sqrt_price_x96 is required", pool.venue))
+            })?;
+            let fee_pips = pool.fee_pips.ok_or_else(|| {
+                ClDepthError::InvalidInput(format!("{}.fee_pips is required", pool.venue))
+            })?;
+            if u128::from(fee_pips) >= FEE_PIPS_DENOMINATOR {
+                return Err(ClDepthError::InvalidInput(format!(
+                    "{}.fee_pips must be < {FEE_PIPS_DENOMINATOR}",
+                    pool.venue
+                ))
+                .into());
+            }
+            let proto = explicit_protocol.unwrap_or_else(|| {
+                if pool.venue.starts_with("univ3") {
+                    Protocol::Univ3
+                } else {
+                    Protocol::Univ4
+                }
+            });
+            let effective_fee_pips = if proto == Protocol::Univ4
+                && let Some(pf) = pool.protocol_fee
+                && pf > 0
+            {
+                let lp_fee_u32 = u32::try_from(fee_pips).map_err(|_| {
+                    ClDepthError::InvalidInput(format!(
+                        "{}.fee_pips must be < {FEE_PIPS_DENOMINATOR}",
+                        pool.venue
+                    ))
+                })?;
+                let swap_fee =
+                    calculate_univ4_swap_fee(lp_fee_u32, pf, orientation == Orientation::EthReth)?;
+                if u128::from(swap_fee) >= FEE_PIPS_DENOMINATOR {
+                    return Err(ClDepthError::InvalidInput(format!(
+                        "{} effective swap_fee {swap_fee} must be < {FEE_PIPS_DENOMINATOR}",
+                        pool.venue
+                    ))
+                    .into());
+                }
+                u64::from(swap_fee)
+            } else {
+                fee_pips
+            };
+            (sqrt_p, u128::from(effective_fee_pips), FEE_PIPS_DENOMINATOR)
+        };
+
+        if fee_num >= fee_denom {
+            return Err(
+                ClDepthError::InvalidInput(String::from("fee_num must be < fee_denom")).into(),
+            );
+        }
+
+        let (q_scale, q_shift, q_sq_shift, min_tick, max_tick, max_sqrt_bits) = if is_ekubo {
+            (Q128, 128u32, 256u32, EKUBO_MIN_TICK, EKUBO_MAX_TICK, 192u32)
+        } else {
+            (
+                Q96,
+                96u32,
+                192u32,
+                UNISWAP_MIN_TICK,
+                UNISWAP_MAX_TICK,
+                160u32,
+            )
+        };
+
+        if !(min_tick..=max_tick).contains(&tick) {
+            return Err(ClDepthError::InvalidInput(format!(
+                "tick must be in {min_tick}..={max_tick}, got {tick}"
+            ))
+            .into());
+        }
+        if sqrt_price.is_zero() || !sqrt_price.fits_bits(max_sqrt_bits) {
+            return Err(ClDepthError::InvalidInput(format!(
+                "sqrt_price must be in 1..=(2^{max_sqrt_bits} - 1)"
+            ))
+            .into());
+        }
+
+        let fee_complement = fee_denom - fee_num;
+        let spacing_i128 = i128::from(tick_spacing);
+        let tick_i128 = i128::from(tick);
+
+        let (max_in_tick, reth_weth_liq_q, reth_weth_next_num) = match orientation {
+            Orientation::EthReth => {
+                let floored = tick_i128.div_euclid(spacing_i128) * spacing_i128;
+                let tick_lower = floored.max(i128::from(min_tick)) as i32;
+                let sqrt_lower = if is_ekubo {
+                    ekubo_tick_to_fixed_sqrt_ratio_x128(tick_lower)
+                        .map_err(ClDepthError::InvalidInput)?
+                } else {
+                    uniswap_tick_to_sqrt_price_x96(tick_lower)
+                        .map_err(ClDepthError::InvalidInput)?
+                };
+                let cap = if sqrt_price <= sqrt_lower {
+                    U256::ZERO
+                } else {
+                    let delta = sqrt_price
+                        .checked_sub(sqrt_lower)
+                        .ok_or(ClDepthError::Overflow("eth_reth_cap_delta"))?;
+                    mul_u256_to_u512(U256::from_u128(liq), delta)
+                        .checked_shr(q_shift)
+                        .and_then(|v| v.to_u256())
+                        .ok_or(ClDepthError::Overflow("eth_reth_cap"))?
+                };
+                (cap, U256::ZERO, U512::ZERO)
+            }
+            Orientation::RethWeth => {
+                let upper = (tick_i128.div_euclid(spacing_i128) + 1) * spacing_i128;
+                let tick_upper = upper.min(i128::from(max_tick)) as i32;
+                let sqrt_upper = if is_ekubo {
+                    ekubo_tick_to_fixed_sqrt_ratio_x128(tick_upper)
+                        .map_err(ClDepthError::InvalidInput)?
+                } else {
+                    uniswap_tick_to_sqrt_price_x96(tick_upper)
+                        .map_err(ClDepthError::InvalidInput)?
+                };
+                let liq_q = U256::from_u128(liq)
+                    .checked_shl(q_shift)
+                    .ok_or(ClDepthError::Overflow("reth_weth_cap_liq_q"))?;
+                let cap = if sqrt_upper <= sqrt_price {
+                    U256::ZERO
+                } else {
+                    let delta = sqrt_upper
+                        .checked_sub(sqrt_price)
+                        .ok_or(ClDepthError::Overflow("reth_weth_cap_delta"))?;
+                    let cap_num = mul_u256_to_u512(liq_q, delta);
+                    let cap_den = mul_u256_to_u512(sqrt_price, sqrt_upper);
+                    div_rem_u512(cap_num, cap_den)
+                        .map(|(q, _)| q)
+                        .ok_or(ClDepthError::DivisionByZero("reth_weth_cap"))?
+                        .to_u256()
+                        .ok_or(ClDepthError::Overflow("reth_weth_cap_u256"))?
+                };
+                let next_num = mul_u256_to_u512(liq_q, sqrt_price);
+                (cap, liq_q, next_num)
+            }
+        };
+
+        Ok(Some(Self {
+            orientation,
+            liquidity: liq,
+            sqrt_price,
+            q_scale,
+            q_sq_shift,
+            fee_denom,
+            fee_complement,
+            max_in_tick,
+            reth_weth_liq_q,
+            reth_weth_next_num,
+        }))
+    }
+
+    /// Quote exact-out ETH input in wei for `out_wei` rETH using precomputed active-tick bounds
+    /// (returns `Ok(None)` when crossing active tick). Bit-exact with
+    /// [`quote_pool_exact_out_eth_for_reth`].
+    #[inline]
+    fn quote_exact_out_eth_in(&self, out_wei: U256) -> Result<Option<U256>, RethJointBlockError> {
+        let p = self;
+        if out_wei > p.max_in_tick {
+            return Ok(None);
+        }
+
+        let eth_in_no_fee = match p.orientation {
+            Orientation::EthReth => {
+                let delta_num = mul_u256_to_u512(out_wei, p.q_scale);
+                let delta_u512 = u512_ceil_div_exact(delta_num, U512::from_u128(p.liquidity))
+                    .ok_or(ClDepthError::DivisionByZero("eth_reth_delta_sqrt"))?;
+                if delta_u512 >= p.sqrt_price.to_u512() {
+                    return Ok(None);
+                }
+                let delta_sqrt = delta_u512
+                    .to_u256()
+                    .ok_or(ClDepthError::Overflow("eth_reth_delta_sqrt_u256"))?;
+                let next_p = p
+                    .sqrt_price
+                    .checked_sub(delta_sqrt)
+                    .ok_or(ClDepthError::Overflow("eth_reth_sqrt_next"))?;
+                let no_fee_num = out_wei
+                    .to_u512()
+                    .checked_shl(p.q_sq_shift)
+                    .ok_or(ClDepthError::Overflow("eth_reth_no_fee_num"))?;
+                let no_fee_den = mul_u256_to_u512(p.sqrt_price, next_p);
+                u512_ceil_div_exact(no_fee_num, no_fee_den)
+                    .ok_or(ClDepthError::DivisionByZero("eth_reth_no_fee"))?
+                    .to_u256()
+                    .ok_or(ClDepthError::Overflow("eth_reth_no_fee_u256"))?
+            }
+            Orientation::RethWeth => {
+                let out_sqrt = mul_u256_to_u512(out_wei, p.sqrt_price);
+                if out_sqrt >= p.reth_weth_liq_q.to_u512() {
+                    return Ok(None);
+                }
+                let denom = p
+                    .reth_weth_liq_q
+                    .to_u512()
+                    .checked_sub(out_sqrt)
+                    .ok_or(ClDepthError::Overflow("reth_weth_denom"))?;
+                let mut next_p = u512_ceil_div_exact(p.reth_weth_next_num, denom)
+                    .ok_or(ClDepthError::DivisionByZero("reth_weth_sqrt_next"))?
+                    .to_u256()
+                    .ok_or(ClDepthError::Overflow("reth_weth_sqrt_next_u256"))?;
+                if next_p <= p.sqrt_price {
+                    next_p = p
+                        .sqrt_price
+                        .checked_add(U256::ONE)
+                        .ok_or(ClDepthError::Overflow("reth_weth_sqrt_next_inc"))?;
+                }
+                let delta_p = next_p
+                    .checked_sub(p.sqrt_price)
+                    .ok_or(ClDepthError::Overflow("reth_weth_delta_p"))?;
+                let no_fee_num = mul_u256_to_u512(U256::from_u128(p.liquidity), delta_p);
+                u512_ceil_div_exact(no_fee_num, p.q_scale.to_u512())
+                    .ok_or(ClDepthError::DivisionByZero("reth_weth_no_fee"))?
+                    .to_u256()
+                    .ok_or(ClDepthError::Overflow("reth_weth_no_fee_u256"))?
+            }
+        };
+
+        let eth_in_wei = mul_div_up(
+            eth_in_no_fee,
+            U256::from_u128(p.fee_denom),
+            U256::from_u128(p.fee_complement),
+        )
+        .ok_or(ClDepthError::Overflow("eth_in_wei"))?;
+        if eth_in_no_fee.is_zero() || eth_in_wei.is_zero() {
+            return Err(ClDepthError::InvalidInput(String::from(
+                "executable quote must produce positive ETH input and cost",
+            ))
+            .into());
+        }
+        Ok(Some(eth_in_wei))
+    }
+}
+
+/// Static pre-arbitration candidate data for one cached burn size.
+///
+/// Everything stored here depends ONLY on the block state (`direct_pools`, `wsteth_two_hop`,
+/// `exchange_rate_wad`, `base_fee_wei`, `inventory_reth_wei`, `inventory_refill_cost_bps`,
+/// `min_net_profit_wei`, `max_bribe_share_bps`) and `size_reth_wei` — NEVER on
+/// `max_collateral_eth_wei` or `pool_lifecycle_adjustments`.
+struct CachedBaseCandidate {
+    candidate: RethBurnRouteCandidate,
+    inventory_ok: bool,
+    net_after_bribe_wei: SignedU512,
+    raw_max_bid_capacity_wei: U512,
+    policy_max_bribe_wei: U512,
+    net_before_ok: bool,
+    net_after_ok: bool,
+}
+
+/// Cached pre-arbitration venue quote outputs for a single exact `size_reth_wei`.
+struct CachedSizeVenueQuotes {
+    size_reth_wei: U256,
+    eth_redeemed_wei: U256,
+    direct_best_eth_in_wei: Option<U256>,
+    two_hop_eth_in_wei: Option<U256>,
+    base_candidates: Vec<CachedBaseCandidate>,
+}
+
+/// Per-route-family opportunity-cost deltas applied by `reth_minipool_batch` on top of
+/// optional static `base_lifecycle` adjustments (zero `BTreeMap` cloning on hot subset loops).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RouteFamilyOpportunityDeltas {
+    pub light_inventory_delta_wei: U256,
+    pub direct_single_delta_wei: U256,
+    pub wsteth_two_hop_delta_wei: U256,
+}
+
+impl RouteFamilyOpportunityDeltas {
+    #[inline]
+    const fn delta_for_family(self, family: RouteFamily) -> U256 {
+        match family {
+            RouteFamily::LightInventory => self.light_inventory_delta_wei,
+            RouteFamily::DirectSingle => self.direct_single_delta_wei,
+            RouteFamily::WstethTwoHop => self.wsteth_two_hop_delta_wei,
+            RouteFamily::DirectSplit => U256::ZERO,
+        }
+    }
+}
+
+/// Compact per-subset sweep result returned to `reth_minipool_batch` without allocating
+/// per-size `decision_sha256` digests on non-winning sizes or non-winning subsets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BatchSubsetSweepSummary {
+    pub sizes_evaluated: usize,
+    pub sizes_filtered_by_capacity: usize,
+    pub unbounded_would_exceed_capacity: bool,
+    pub has_optimal: bool,
+    pub best_size_reth_wei: Option<U256>,
+    pub best_route_family: Option<RouteFamily>,
+    pub best_expected_net_profit_wei: Option<SignedU512>,
+    pub best_policy_max_bribe_wei: Option<U512>,
+    pub best_winner_max_bid_capacity_wei: Option<U512>,
+}
+
+#[derive(Clone, Copy)]
+struct FastCandWinner<'a> {
+    ev_floor_wei: SignedU512,
+    ev_exact: ExactRational,
+    raw_max_bid_capacity_wei: U512,
+    policy_max_bribe_wei: U512,
+    gas_used: u64,
+    path_tier_rank: u8,
+    route_id: &'a str,
+    route_family: RouteFamily,
+}
+
+#[inline]
+fn is_better_fast_cand(
+    cand: &FastCandWinner<'_>,
+    cur_best: &FastCandWinner<'_>,
+) -> Result<bool, RethArbiterError> {
+    match cur_best.ev_floor_wei.cmp(&cand.ev_floor_wei) {
+        Ordering::Less => return Ok(true),
+        Ordering::Greater => return Ok(false),
+        Ordering::Equal => {}
+    }
+    match cur_best
+        .ev_exact
+        .checked_cmp(cand.ev_exact)
+        .ok_or(RethArbiterError::Overflow("ev_exact_cmp"))?
+    {
+        Ordering::Less => return Ok(true),
+        Ordering::Greater => return Ok(false),
+        Ordering::Equal => {}
+    }
+    match cur_best
+        .raw_max_bid_capacity_wei
+        .cmp(&cand.raw_max_bid_capacity_wei)
+    {
+        Ordering::Less => return Ok(true),
+        Ordering::Greater => return Ok(false),
+        Ordering::Equal => {}
+    }
+    match cur_best
+        .policy_max_bribe_wei
+        .cmp(&cand.policy_max_bribe_wei)
+    {
+        Ordering::Less => return Ok(true),
+        Ordering::Greater => return Ok(false),
+        Ordering::Equal => {}
+    }
+    match cand.gas_used.cmp(&cur_best.gas_used) {
+        Ordering::Less => return Ok(true),
+        Ordering::Greater => return Ok(false),
+        Ordering::Equal => {}
+    }
+    match cand.path_tier_rank.cmp(&cur_best.path_tier_rank) {
+        Ordering::Less => return Ok(true),
+        Ordering::Greater => return Ok(false),
+        Ordering::Equal => {}
+    }
+    Ok(cand.route_id < cur_best.route_id)
+}
+
+#[inline]
+fn is_better_fast_sweep_winner(
+    cand_size: U256,
+    cand: &FastCandWinner<'_>,
+    best_size: U256,
+    best: &FastCandWinner<'_>,
+) -> bool {
+    match cand.ev_floor_wei.cmp(&best.ev_floor_wei) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => match cand
+            .raw_max_bid_capacity_wei
+            .cmp(&best.raw_max_bid_capacity_wei)
+        {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => match cand_size.cmp(&best_size) {
+                Ordering::Less => true,
+                Ordering::Greater => false,
+                Ordering::Equal => cand.route_id < best.route_id,
+            },
+        },
+    }
+}
+
+/// Pre-parsed, block-level cached rETH joint-block size-sweep engine.
+///
+/// Constructed ONCE per block snapshot; caches exact pre-arbitration direct-pool (`cl_depth`),
+/// `wsteth_two_hop`, and `light_inventory` quotes by exact `size_reth_wei: u128` across all
+/// subsequent subset sweeps with different `max_collateral_eth_wei`, `q_cap` injections, and
+/// `pool_lifecycle_adjustments` — guaranteeing 100% bit-exact 0-wei & `decision_sha256` parity
+/// against [`evaluate_reth_joint_block_size_sweep`].
+pub(crate) struct PreparedJointBlockSizeSweep {
+    #[allow(dead_code)]
+    block_number: u64,
+    exchange_rate_wad: U256,
+    base_fee_wei: U256,
+    inventory_reth_wei: U256,
+    inventory_refill_cost_bps: u32,
+    min_net_profit_wei: U256,
+    max_bribe_share_bps: u32,
+    active_direct_pools: Vec<(PreparedDirectPool, DirectPoolSweepMeta)>,
+    wsteth_two_hop: WstethTwoHopSweepInput,
+    meta_block_head: String,
+    meta_rate_tail: String,
+    meta_mid: String,
+    size_cache: HashMap<u128, CachedSizeVenueQuotes>,
+    work_candidates: Vec<RethBurnRouteCandidate>,
+    work_precomps: Vec<CandPrecomp>,
+    work_xovers: XoverTab,
+    work_eth_tail: String,
+    work_meta_prefix: String,
+    work_meta_tail: String,
+    work_sha_buf: String,
+}
+
+impl PreparedJointBlockSizeSweep {
+    /// Construct and pre-validate all static block-level state ONCE from a template request.
+    #[allow(dead_code)]
+    pub(crate) fn new(
+        template_req: &RethJointBlockSizeSweepRequest,
+    ) -> Result<Self, RethJointBlockError> {
+        Self::from_owned(template_req.clone())
+    }
+
+    /// Construct from an owned template request without re-cloning `direct_pools` or `wsteth_two_hop`.
+    pub(crate) fn from_owned(
+        template_req: RethJointBlockSizeSweepRequest,
+    ) -> Result<Self, RethJointBlockError> {
+        let norm_hash = validate_hash32(&template_req.block_hash, "block_hash")?;
+        let clean_epoch =
+            validate_nonempty_str(&template_req.collateral_epoch_id, "collateral_epoch_id")?;
+        if clean_epoch.chars().any(|c| (c as u32) < 32) {
+            return Err(RethJointBlockError::RethArbiter(
+                RethArbiterError::InvalidInput(
+                    "collateral_epoch_id must not contain control characters".to_owned(),
+                ),
+            ));
+        }
+
+        if template_req.wsteth_two_hop.reth_out_sizes_wei.len() > MAX_SWEEP_SIZES {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "wsteth_two_hop.reth_out_sizes_wei count ({}) exceeds limit ({MAX_SWEEP_SIZES})",
+                template_req.wsteth_two_hop.reth_out_sizes_wei.len()
+            )));
+        }
+        for (idx, item) in template_req
+            .wsteth_two_hop
+            .reth_out_sizes_wei
+            .iter()
+            .enumerate()
+        {
+            if item.0.is_zero() || item.0 >= INT128_BOUND_U256 {
+                return Err(RethJointBlockError::InvalidInput(format!(
+                    "wsteth_two_hop.reth_out_sizes_wei[{idx}] must be in 1..2^127"
+                )));
+            }
+        }
+
+        if template_req.exchange_rate_wad.is_zero() {
+            return Err(RethJointBlockError::InvalidInput(
+                "exchange_rate_wad must be >= 1".to_owned(),
+            ));
+        }
+        if template_req.inventory_refill_cost_bps > BPS_DENOM {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "inventory_refill_cost_bps must be <= {BPS_DENOM}, got {}",
+                template_req.inventory_refill_cost_bps
+            )));
+        }
+        if template_req.max_bribe_share_bps > BPS_DENOM {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "max_bribe_share_bps must be <= {BPS_DENOM}, got {}",
+                template_req.max_bribe_share_bps
+            )));
+        }
+        if let Some(wst_rate) = template_req.wsteth_two_hop.exchange_rate_wad
+            && wst_rate != template_req.exchange_rate_wad
+        {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "wsteth_two_hop.exchange_rate_wad ({wst_rate}) disagrees with block exchange_rate_wad ({})",
+                template_req.exchange_rate_wad
+            )));
+        }
+        if let Some(adjustments) = template_req.pool_lifecycle_adjustments.as_ref() {
+            validate_lifecycle_adjustments(adjustments)?;
+        }
+
+        let direct_meta = validate_direct_pools_sweep_meta(&template_req.direct_pools)?;
+        let mut active_direct_pools = Vec::with_capacity(direct_meta.len());
+        for (pool, meta) in template_req.direct_pools.iter().zip(direct_meta) {
+            if let Some(prepared_pool) = PreparedDirectPool::prepare(pool, &meta.pool_id)? {
+                active_direct_pools.push((prepared_pool, meta));
+            }
+        }
+
+        let (meta_block_head, meta_rate_tail, meta_mid) = format_sweep_decision_meta_fragments(
+            &norm_hash,
+            template_req.block_number,
+            &clean_epoch,
+            template_req.exchange_rate_wad,
+            template_req.inventory_reth_wei,
+            template_req.max_bribe_share_bps,
+            template_req.min_net_profit_wei,
+        );
+
+        let max_cands = active_direct_pools.len() + 3;
+        let meta_prefix_cap = meta_block_head.len() + meta_rate_tail.len() + 48;
+        Ok(Self {
+            block_number: template_req.block_number,
+            exchange_rate_wad: template_req.exchange_rate_wad,
+            base_fee_wei: template_req.base_fee_wei,
+            inventory_reth_wei: template_req.inventory_reth_wei,
+            inventory_refill_cost_bps: template_req.inventory_refill_cost_bps,
+            min_net_profit_wei: template_req.min_net_profit_wei,
+            max_bribe_share_bps: template_req.max_bribe_share_bps,
+            active_direct_pools,
+            wsteth_two_hop: template_req.wsteth_two_hop,
+            meta_block_head,
+            meta_rate_tail,
+            meta_mid,
+            size_cache: HashMap::with_capacity(96),
+            work_candidates: Vec::with_capacity(max_cands),
+            work_precomps: Vec::with_capacity(max_cands),
+            work_xovers: XoverTab::with_capacity(1),
+            work_eth_tail: String::with_capacity(64),
+            work_meta_prefix: String::with_capacity(meta_prefix_cap),
+            work_meta_tail: String::with_capacity(96),
+            work_sha_buf: String::with_capacity(12_288),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_size_count(&self) -> usize {
+        self.size_cache.len()
+    }
+
+    /// Batch-populate the per-size venue quote cache for every uncached size in `sizes_reth_wei`,
+    /// chunking into batches of up to `MAX_SWEEP_SIZES` (32) so `evaluate_wsteth_two_hop` only
+    /// builds Ekubo + UniV4 multi-tick segment schedules once per 32 distinct sizes.
+    pub(crate) fn warm_sizes(
+        &mut self,
+        sizes_reth_wei: &[u128],
+    ) -> Result<(), RethJointBlockError> {
+        let mut missing: Vec<u128> = Vec::new();
+        for (idx, &size) in sizes_reth_wei.iter().enumerate() {
+            if !is_valid_sweep_size_u128(size) {
+                return Err(RethJointBlockError::InvalidInput(format!(
+                    "sweep_sizes_reth_wei[{idx}] must be in 1..2^127"
+                )));
+            }
+            if !self.size_cache.contains_key(&size) {
+                missing.push(size);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        missing.sort_unstable();
+        missing.dedup();
+
+        let min_profit_u512 = self.min_net_profit_wei.to_u512();
+        let min_profit_signed = SignedU512::from_u256(self.min_net_profit_wei);
+
+        for chunk in missing.chunks(MAX_SWEEP_SIZES) {
+            let chunk_u256: Vec<U256> = chunk.iter().map(|&s| U256::from_u128(s)).collect();
+            let wsteth_req = WstethTwoHopRequest {
+                ekubo_pool: self.wsteth_two_hop.ekubo_pool.clone(),
+                v4_pools: self.wsteth_two_hop.v4_pools.clone(),
+                reth_out_sizes_wei: chunk_u256.clone(),
+                ekubo_ticks: self.wsteth_two_hop.ekubo_ticks.clone(),
+                v4_ticks_by_pool: self.wsteth_two_hop.v4_ticks_by_pool.clone(),
+                max_ticks: self.wsteth_two_hop.max_ticks,
+                exchange_rate_wad: self.wsteth_two_hop.exchange_rate_wad,
+                gas_used: self.wsteth_two_hop.gas_used,
+                base_fee_wei: self.wsteth_two_hop.base_fee_wei,
+                atomic_gas_used: self.wsteth_two_hop.atomic_gas_used,
+                competitor_gas_used: self.wsteth_two_hop.competitor_gas_used,
+                compact_wire: false,
+            };
+            let wsteth_resp = evaluate_wsteth_two_hop(&wsteth_req)?;
+            if wsteth_resp.results.len() != chunk.len() {
+                return Err(RethJointBlockError::InvalidInput(format!(
+                    "wsteth_two_hop returned {} rows for {} sweep sizes",
+                    wsteth_resp.results.len(),
+                    chunk.len()
+                )));
+            }
+
+            for ((&size_u128, &size_q), wst_row) in chunk
+                .iter()
+                .zip(chunk_u256.iter())
+                .zip(wsteth_resp.results.iter())
+            {
+                if wst_row.reth_out_wei != size_q {
+                    return Err(RethJointBlockError::InvalidInput(format!(
+                        "wsteth_two_hop row size {} disagrees with sweep size {size_q}",
+                        wst_row.reth_out_wei
+                    )));
+                }
+
+                let mut raw_candidates: Vec<RethBurnRouteCandidate> =
+                    Vec::with_capacity(self.active_direct_pools.len() + 3);
+
+                // Stage 1: pre-parsed direct ETH/rETH pools at size_q (zero tick-math / hex re-parse).
+                let mut direct_best_eth_in_wei: Option<U256> = None;
+                for (pool, meta) in &self.active_direct_pools {
+                    if let Some(eth_in) = pool.quote_exact_out_eth_in(size_q)? {
+                        if direct_best_eth_in_wei.is_none_or(|cur| eth_in < cur) {
+                            direct_best_eth_in_wei = Some(eth_in);
+                        }
+                        raw_candidates.push(RethBurnRouteCandidate {
+                            route_id: meta.route_id.clone(),
+                            route_family: RouteFamily::DirectSingle,
+                            path_tier: PathTier::Fast,
+                            venue: meta.venue.clone(),
+                            pool_ids: vec![meta.pool_id.clone()],
+                            reth_burn_wei: size_q,
+                            eth_in_wei: eth_in,
+                            gas_used: meta.gas_used,
+                            bribe_wei: U256::ZERO,
+                            extra_cost_wei: U256::ZERO,
+                            opportunity_cost_wei: U256::ZERO,
+                            win_prob_bps: BPS_DENOM,
+                            revert_prob_bps: 0,
+                            revert_gas_used: 0,
+                            effective_revert_gas_used: 0,
+                            requires_inventory_reth_wei: U256::ZERO,
+                        });
+                    }
+                }
+
+                // Stage 2: canonical wstETH 2-hop candidates.
+                let two_hop_eth_in_wei = wst_row.eth_in_wei;
+                for row in wst_row.pool_quotes.values() {
+                    if row.status != "quoted" {
+                        continue;
+                    }
+                    let Some(eth_in_wei) = row.eth_in_wei else {
+                        continue;
+                    };
+                    if eth_in_wei.is_zero() {
+                        return Err(RethJointBlockError::RethArbiter(
+                            RethArbiterError::InvalidInput("eth_in_wei must be >= 1".to_owned()),
+                        ));
+                    }
+                    let leg1_pid = row.leg1_pool_id.to_owned();
+                    let leg2_pid = row.leg2_pool_id.to_owned();
+                    let prefix = leg2_pid.get(..10).ok_or_else(|| {
+                        RethJointBlockError::InvalidInput(
+                            "leg2_pool_id shorter than 10 chars".to_owned(),
+                        )
+                    })?;
+                    let mut route_id = String::with_capacity(15 + prefix.len());
+                    route_id.push_str("wsteth_two_hop:");
+                    route_id.push_str(prefix);
+                    raw_candidates.push(RethBurnRouteCandidate {
+                        route_id: route_id.clone(),
+                        route_family: RouteFamily::WstethTwoHop,
+                        path_tier: PathTier::Slow,
+                        venue: route_id,
+                        pool_ids: vec![leg1_pid, leg2_pid],
+                        reth_burn_wei: size_q,
+                        eth_in_wei,
+                        gas_used: DEFAULT_WSTETH_TWO_HOP_GAS,
+                        bribe_wei: U256::ZERO,
+                        extra_cost_wei: U256::ZERO,
+                        opportunity_cost_wei: U256::ZERO,
+                        win_prob_bps: BPS_DENOM,
+                        revert_prob_bps: 0,
+                        revert_gas_used: 0,
+                        effective_revert_gas_used: 0,
+                        requires_inventory_reth_wei: U256::ZERO,
+                    });
+                }
+
+                // Stage 3a: light_inventory candidate when inventory_reth_wei >= size_q.
+                if self.inventory_reth_wei >= size_q
+                    && let Some(best_dex_eth_in_wei) =
+                        raw_candidates.iter().map(|c| c.eth_in_wei).min()
+                {
+                    let refill_cost_wei = if self.inventory_refill_cost_bps == 0 {
+                        U256::ZERO
+                    } else {
+                        mul_div_up(
+                            best_dex_eth_in_wei,
+                            U256::from_u64(u64::from(self.inventory_refill_cost_bps)),
+                            U256::from_u64(BPS_DENOM_U64),
+                        )
+                        .ok_or(RethJointBlockError::Overflow("inventory_refill_cost_wei"))?
+                    };
+                    raw_candidates.push(RethBurnRouteCandidate {
+                        route_id: "light_inventory".to_owned(),
+                        route_family: RouteFamily::LightInventory,
+                        path_tier: PathTier::Fast,
+                        venue: "light_inventory".to_owned(),
+                        pool_ids: Vec::new(),
+                        reth_burn_wei: size_q,
+                        eth_in_wei: best_dex_eth_in_wei,
+                        gas_used: DEFAULT_LIGHT_INVENTORY_GAS,
+                        bribe_wei: U256::ZERO,
+                        extra_cost_wei: refill_cost_wei,
+                        opportunity_cost_wei: U256::ZERO,
+                        win_prob_bps: BPS_DENOM,
+                        revert_prob_bps: 0,
+                        revert_gas_used: 0,
+                        effective_revert_gas_used: 0,
+                        requires_inventory_reth_wei: size_q,
+                    });
+                }
+
+                // Precompute static per-candidate arbitration terms ONCE per size.
+                let eth_redeemed_wei = mul_div_down(size_q, self.exchange_rate_wad, WAD_U256)
+                    .ok_or(RethJointBlockError::Overflow("eth_redeemed_wei"))?;
+                let mut base_candidates = Vec::with_capacity(raw_candidates.len());
+                for c in raw_candidates {
+                    let gross_spread_wei =
+                        SignedU512::from_u256_diff(eth_redeemed_wei, c.eth_in_wei);
+                    let inventory_ok = c.requires_inventory_reth_wei <= self.inventory_reth_wei;
+                    let gas_cost_wei =
+                        mul_u256_to_u512(U256::from_u64(c.gas_used), self.base_fee_wei);
+                    let net_before_bribe_wei = gross_spread_wei
+                        .checked_sub_u512(gas_cost_wei)
+                        .and_then(|v| v.checked_sub_u512(c.extra_cost_wei.to_u512()))
+                        .ok_or(RethArbiterError::Overflow("net_before_bribe_wei"))?;
+                    // Size-sweep candidates always have bribe_wei == 0.
+                    let net_after_bribe_wei = net_before_bribe_wei;
+                    let raw_max_bid_capacity_wei = if !net_before_bribe_wei.is_negative()
+                        && net_before_bribe_wei.mag >= min_profit_u512
+                    {
+                        net_before_bribe_wei
+                            .mag
+                            .checked_sub(min_profit_u512)
+                            .ok_or(RethArbiterError::Overflow("raw_max_bid_capacity_wei"))?
+                    } else {
+                        U512::ZERO
+                    };
+                    let share_capped_bribe_wei = if !net_before_bribe_wei.is_negative() {
+                        let scaled = checked_mul_u512_u64(
+                            net_before_bribe_wei.mag,
+                            u64::from(self.max_bribe_share_bps),
+                        )
+                        .ok_or(RethArbiterError::Overflow("share_capped_bribe_wei"))?;
+                        let (q, _) = div_rem_u512_by_u64(scaled, BPS_DENOM_U64)
+                            .ok_or(RethArbiterError::DivisionByZero("BPS_DENOM"))?;
+                        q
+                    } else {
+                        U512::ZERO
+                    };
+                    let policy_max_bribe_wei = raw_max_bid_capacity_wei.min(share_capped_bribe_wei);
+                    let net_before_ok = net_before_bribe_wei >= min_profit_signed;
+                    let net_after_ok = net_after_bribe_wei >= min_profit_signed;
+
+                    base_candidates.push(CachedBaseCandidate {
+                        candidate: c,
+                        inventory_ok,
+                        net_after_bribe_wei,
+                        raw_max_bid_capacity_wei,
+                        policy_max_bribe_wei,
+                        net_before_ok,
+                        net_after_ok,
+                    });
+                }
+
+                self.size_cache.insert(
+                    size_u128,
+                    CachedSizeVenueQuotes {
+                        size_reth_wei: size_q,
+                        eth_redeemed_wei,
+                        direct_best_eth_in_wei,
+                        two_hop_eth_in_wei,
+                        base_candidates,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Arbitrate a single cached size with full canonical `decision_sha256` sealing using
+    /// pre-allocated scratch buffers.
+    fn arbitrate_cached_size_sealed(
+        &mut self,
+        size_u128: u128,
+        max_collateral_eth_wei: Option<U256>,
+        pool_lifecycle_adjustments: Option<&BTreeMap<String, PoolLifecycleAdjustment>>,
+    ) -> Result<SweepEntryInternal, RethJointBlockError> {
+        let cached = self.size_cache.get(&size_u128).ok_or_else(|| {
+            RethJointBlockError::InvalidInput(format!("size {size_u128} missing from size cache"))
+        })?;
+        let size_q = cached.size_reth_wei;
+        let eth_redeemed_wei = cached.eth_redeemed_wei;
+        let direct_best_eth_in_wei = cached.direct_best_eth_in_wei;
+        let two_hop_eth_in_wei = cached.two_hop_eth_in_wei;
+        let capacity_eligible =
+            max_collateral_eth_wei.is_none_or(|cap_eth| eth_redeemed_wei <= cap_eth);
+
+        self.work_candidates.clear();
+        for bc in &cached.base_candidates {
+            let mut cand = bc.candidate.clone();
+            if let Some(adjustments) = pool_lifecycle_adjustments
+                && let Some(adj) = adjustments.get(lifecycle_pool_key_for_candidate(&cand))
+            {
+                cand.win_prob_bps = adj.win_prob_bps;
+                cand.revert_prob_bps = adj.revert_prob_bps;
+                if let Some(rg) = adj.revert_gas_used {
+                    cand.revert_gas_used = rg;
+                }
+                if let Some(oc) = adj.opportunity_cost_wei {
+                    cand.opportunity_cost_wei = oc;
+                }
+                cand.effective_revert_gas_used =
+                    if cand.revert_prob_bps > 0 && cand.revert_gas_used == 0 {
+                        cand.gas_used
+                    } else {
+                        cand.revert_gas_used
+                    };
+            }
+            self.work_candidates.push(cand);
+        }
+
+        for (idx, c) in self.work_candidates.iter().enumerate() {
+            if let Some(slot) = self.work_precomps.get_mut(idx) {
+                slot.refill(c, eth_redeemed_wei, self.inventory_reth_wei)?;
+            } else {
+                self.work_precomps.push(CandPrecomp::build(
+                    c,
+                    eth_redeemed_wei,
+                    self.inventory_reth_wei,
+                )?);
+            }
+        }
+        let precomps = &self.work_precomps[..self.work_candidates.len()];
+
+        self.work_eth_tail.clear();
+        self.work_eth_tail.push_str(",\"eth_redeemed_wei\":");
+        push_u256_dec(&mut self.work_eth_tail, eth_redeemed_wei);
+        self.work_eth_tail
+            .push_str(",\"ev_exact\":{\"denominator\":");
+
+        self.work_meta_prefix.clear();
+        self.work_meta_prefix.push_str(&self.meta_block_head);
+        push_u256_dec(&mut self.work_meta_prefix, eth_redeemed_wei);
+        self.work_meta_prefix.push_str(&self.meta_rate_tail);
+
+        self.work_meta_tail.clear();
+        self.work_meta_tail
+            .push_str("],\"release_permitted\":false,\"reth_burn_wei\":");
+        push_u256_dec(&mut self.work_meta_tail, size_q);
+        self.work_meta_tail.push_str(",\"runner_up_crossover\":");
+
+        self.work_xovers.clear();
+        let dec = arbitrate_joint_compact_decision(
+            self.base_fee_wei,
+            self.min_net_profit_wei,
+            self.max_bribe_share_bps,
+            &self.work_candidates,
+            precomps,
+            &self.work_eth_tail,
+            &self.work_meta_prefix,
+            &self.meta_mid,
+            &self.work_meta_tail,
+            &mut self.work_xovers,
+            &mut self.work_sha_buf,
+        )?;
+
+        Ok(match dec.ranked.first() {
+            None => SweepEntryInternal {
+                size_reth_wei: size_q,
+                decision_sha256: dec.decision_sha256,
+                has_winner: false,
+                winner_route_family: None,
+                winner_route_id: None,
+                winner_venue: None,
+                winner_expected_net_profit_wei: None,
+                winner_max_bid_capacity_wei: None,
+                winner_policy_max_bribe_wei: None,
+                winner_estimated_gas: None,
+                direct_best_eth_in_wei,
+                two_hop_eth_in_wei,
+                eth_redeemed_wei,
+                capacity_eligible,
+            },
+            Some(sel) => {
+                let cand = &self.work_candidates[sel.cand_idx];
+                SweepEntryInternal {
+                    size_reth_wei: size_q,
+                    decision_sha256: dec.decision_sha256,
+                    has_winner: true,
+                    winner_route_family: Some(cand.route_family),
+                    winner_route_id: Some(cand.route_id.clone()),
+                    winner_venue: Some(cand.venue.clone()),
+                    winner_expected_net_profit_wei: Some(sel.ev_floor_wei),
+                    winner_max_bid_capacity_wei: Some(sel.raw_max_bid_capacity_wei),
+                    winner_policy_max_bribe_wei: Some(sel.policy_max_bribe_wei),
+                    winner_estimated_gas: Some(cand.gas_used),
+                    direct_best_eth_in_wei,
+                    two_hop_eth_in_wei,
+                    eth_redeemed_wei,
+                    capacity_eligible,
+                }
+            }
+        })
+    }
+
+    /// Evaluate a full multi-size sweep returning a bit-exact [`RethJointBlockSizeSweepResponse`],
+    /// reusing cached direct-pool & `wsteth_two_hop` quotes for every previously seen size.
+    #[allow(dead_code)]
+    pub(crate) fn evaluate(
+        &mut self,
+        sweep_sizes_reth_wei: &[u128],
+        max_collateral_eth_wei: Option<U256>,
+        pool_lifecycle_adjustments: Option<&BTreeMap<String, PoolLifecycleAdjustment>>,
+    ) -> Result<RethJointBlockSizeSweepResponse, RethJointBlockError> {
+        if sweep_sizes_reth_wei.is_empty() || sweep_sizes_reth_wei.len() > MAX_SWEEP_SIZES {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "sweep_sizes_reth_wei must contain 1..={MAX_SWEEP_SIZES} sizes, got {}",
+                sweep_sizes_reth_wei.len()
+            )));
+        }
+        let mut sorted_sizes: Vec<u128> = Vec::with_capacity(sweep_sizes_reth_wei.len());
+        for (idx, &size) in sweep_sizes_reth_wei.iter().enumerate() {
+            if !is_valid_sweep_size_u128(size) {
+                return Err(RethJointBlockError::InvalidInput(format!(
+                    "sweep_sizes_reth_wei[{idx}] must be in 1..2^127"
+                )));
+            }
+            sorted_sizes.push(size);
+        }
+        sorted_sizes.sort_unstable();
+        for pair in sorted_sizes.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(RethJointBlockError::InvalidInput(format!(
+                    "duplicate size in sweep_sizes_reth_wei: {}",
+                    pair[0]
+                )));
+            }
+        }
+
+        let capacity_bounded = max_collateral_eth_wei.is_some();
+        let max_burnable_reth_wei = match max_collateral_eth_wei {
+            None => None,
+            Some(cap_eth) => Some(
+                mul_div_down(cap_eth, WAD_U256, self.exchange_rate_wad)
+                    .ok_or(RethJointBlockError::Overflow("max_burnable_reth_wei"))?,
+            ),
+        };
+        if let Some(adjustments) = pool_lifecycle_adjustments {
+            validate_lifecycle_adjustments(adjustments)?;
+        }
+
+        self.warm_sizes(&sorted_sizes)?;
+
+        let mut results: Vec<SweepEntryInternal> = Vec::with_capacity(sorted_sizes.len());
+        let mut eligible_sizes_count: usize = 0;
+        let mut sizes_filtered_by_capacity: usize = 0;
+        let mut best_idx: Option<usize> = None;
+        let mut unbounded_best_idx: Option<usize> = None;
+
+        for &size_u128 in &sorted_sizes {
+            let entry = self.arbitrate_cached_size_sealed(
+                size_u128,
+                max_collateral_eth_wei,
+                pool_lifecycle_adjustments,
+            )?;
+            let cur_idx = results.len();
+            if !entry.capacity_eligible {
+                sizes_filtered_by_capacity += 1;
+            }
+            if entry.has_winner {
+                let replace_unbounded = match unbounded_best_idx {
+                    None => true,
+                    Some(ub_idx) => is_better_sweep_winner(&entry, &results[ub_idx]),
+                };
+                if replace_unbounded {
+                    unbounded_best_idx = Some(cur_idx);
+                }
+                if entry.capacity_eligible {
+                    eligible_sizes_count += 1;
+                    let replace = match best_idx {
+                        None => true,
+                        Some(b_idx) => is_better_sweep_winner(&entry, &results[b_idx]),
+                    };
+                    if replace {
+                        best_idx = Some(cur_idx);
+                    }
+                }
+            }
+            results.push(entry);
+        }
+
+        let unbounded_would_exceed_capacity = match (max_collateral_eth_wei, unbounded_best_idx) {
+            (Some(cap_eth), Some(ub_idx)) => results[ub_idx].eth_redeemed_wei > cap_eth,
+            _ => false,
+        };
+
+        sweep_internal_to_response(ComputedSizeSweep {
+            block_number: self.block_number,
+            base_fee_wei: self.base_fee_wei,
+            eligible_sizes_count,
+            best_idx,
+            capacity_bounded,
+            max_collateral_eth_wei,
+            max_burnable_reth_wei,
+            sizes_filtered_by_capacity,
+            unbounded_best_idx,
+            unbounded_would_exceed_capacity,
+            results,
+        })
+    }
+
+    /// Zero-allocation fast-path subset sweep for `reth_minipool_batch`.
+    ///
+    /// Executes exact pre-cached integer arbitration across all sizes in
+    /// `sorted_unique_sizes_reth_wei` without computing `decision_sha256` digests on losing sizes
+    /// or non-winning subsets. Call [`Self::compute_decision_sha256_for_size`] afterwards for the
+    /// single winning size of each winning `k`-subset to obtain the 100% bit-exact canonical seal.
+    pub(crate) fn evaluate_for_batch_subset(
+        &mut self,
+        sorted_unique_sizes_reth_wei: &[u128],
+        max_collateral_eth_wei: Option<U256>,
+        base_lifecycle: Option<&BTreeMap<String, PoolLifecycleAdjustment>>,
+        route_deltas: RouteFamilyOpportunityDeltas,
+    ) -> Result<BatchSubsetSweepSummary, RethJointBlockError> {
+        if sorted_unique_sizes_reth_wei.is_empty()
+            || sorted_unique_sizes_reth_wei.len() > MAX_SWEEP_SIZES
+        {
+            return Err(RethJointBlockError::InvalidInput(format!(
+                "sweep_sizes_reth_wei must contain 1..={MAX_SWEEP_SIZES} sizes, got {}",
+                sorted_unique_sizes_reth_wei.len()
+            )));
+        }
+        let mut prev: Option<u128> = None;
+        for (idx, &size) in sorted_unique_sizes_reth_wei.iter().enumerate() {
+            if !is_valid_sweep_size_u128(size) {
+                return Err(RethJointBlockError::InvalidInput(format!(
+                    "sweep_sizes_reth_wei[{idx}] must be in 1..2^127"
+                )));
+            }
+            if let Some(p) = prev {
+                if size == p {
+                    return Err(RethJointBlockError::InvalidInput(format!(
+                        "duplicate size in sweep_sizes_reth_wei: {size}"
+                    )));
+                }
+                if size < p {
+                    return Err(RethJointBlockError::InvalidInput(
+                        "sorted_unique_sizes_reth_wei must be strictly ascending".to_owned(),
+                    ));
+                }
+            }
+            prev = Some(size);
+        }
+        if let Some(cap_eth) = max_collateral_eth_wei {
+            let _ = mul_div_down(cap_eth, WAD_U256, self.exchange_rate_wad)
+                .ok_or(RethJointBlockError::Overflow("max_burnable_reth_wei"))?;
+        }
+        if let Some(adjustments) = base_lifecycle {
+            validate_lifecycle_adjustments(adjustments)?;
+        }
+
+        // Fast check before allocating a missing vec in warm_sizes.
+        if sorted_unique_sizes_reth_wei
+            .iter()
+            .any(|s| !self.size_cache.contains_key(s))
+        {
+            self.warm_sizes(sorted_unique_sizes_reth_wei)?;
+        }
+
+        let base_lc_nonempty = base_lifecycle.filter(|m| !m.is_empty());
+        let mut sizes_filtered_by_capacity: usize = 0;
+        let mut best: Option<(U256, FastCandWinner<'_>)> = None;
+        let mut unbounded_best: Option<(U256, U256, FastCandWinner<'_>)> = None;
+
+        for &size_u128 in sorted_unique_sizes_reth_wei {
+            let cached = self.size_cache.get(&size_u128).ok_or_else(|| {
+                RethJointBlockError::InvalidInput(format!(
+                    "size {size_u128} missing from size cache"
+                ))
+            })?;
+            let capacity_eligible =
+                max_collateral_eth_wei.is_none_or(|cap_eth| cached.eth_redeemed_wei <= cap_eth);
+            if !capacity_eligible {
+                sizes_filtered_by_capacity += 1;
+            }
+
+            let mut size_best: Option<FastCandWinner<'_>> = None;
+            for bc in &cached.base_candidates {
+                let delta_wei = route_deltas.delta_for_family(bc.candidate.route_family);
+                let (
+                    win_prob_bps,
+                    revert_prob_bps,
+                    effective_revert_gas_used,
+                    opportunity_cost_wei,
+                ) = match base_lc_nonempty
+                    .and_then(|m| m.get(lifecycle_pool_key_for_candidate(&bc.candidate)))
+                {
+                    Some(adj) => {
+                        let rg = adj.revert_gas_used.unwrap_or(0);
+                        let eff_rg = if adj.revert_prob_bps > 0 && rg == 0 {
+                            bc.candidate.gas_used
+                        } else {
+                            rg
+                        };
+                        let base_oc = adj.opportunity_cost_wei.unwrap_or(U256::ZERO);
+                        let total_oc = base_oc.checked_add(delta_wei).ok_or_else(|| {
+                            RethJointBlockError::InvalidInput(format!(
+                                "adjusted opportunity_cost_wei for {:?} exceeds uint256",
+                                lifecycle_pool_key_for_candidate(&bc.candidate)
+                            ))
+                        })?;
+                        (adj.win_prob_bps, adj.revert_prob_bps, eff_rg, total_oc)
+                    }
+                    None => (BPS_DENOM, 0, 0, delta_wei),
+                };
+
+                // Exact zero-division fast path when win_prob_bps == 10_000 and revert_prob_bps == 0
+                // and |net_after_bribe_wei| < 2^448 (so scaling by BPS_DENOM cannot overflow U512):
+                // (net * 10000 - opp * 10000) / 10000 == net - opp identically with denominator 1.
+                let (ev_exact, ev_floor_wei) = if win_prob_bps == BPS_DENOM
+                    && revert_prob_bps == 0
+                    && bc.net_after_bribe_wei.mag.0[7] == 0
+                {
+                    let ev = if opportunity_cost_wei.is_zero() {
+                        bc.net_after_bribe_wei
+                    } else {
+                        bc.net_after_bribe_wei
+                            .checked_sub_u512(opportunity_cost_wei.to_u512())
+                            .ok_or(RethArbiterError::Overflow("ev_exact_numerator"))?
+                    };
+                    (
+                        ExactRational {
+                            numerator: ev,
+                            denominator: 1,
+                        },
+                        ev,
+                    )
+                } else {
+                    let opp_term =
+                        checked_mul_u512_u64(opportunity_cost_wei.to_u512(), BPS_DENOM_U64)
+                            .ok_or(RethArbiterError::Overflow("ev_opportunity_term"))?;
+                    let revert_gas_cost_wei = if effective_revert_gas_used == 0 {
+                        U512::ZERO
+                    } else {
+                        mul_u256_to_u512(
+                            U256::from_u64(effective_revert_gas_used),
+                            self.base_fee_wei,
+                        )
+                    };
+                    let win_term = bc
+                        .net_after_bribe_wei
+                        .checked_mul_u64(u64::from(win_prob_bps))
+                        .ok_or(RethArbiterError::Overflow("ev_win_term"))?;
+                    let revert_term =
+                        checked_mul_u512_u64(revert_gas_cost_wei, u64::from(revert_prob_bps))
+                            .ok_or(RethArbiterError::Overflow("ev_revert_term"))?;
+                    let ev_raw_num = win_term
+                        .checked_sub_u512(revert_term)
+                        .and_then(|v| v.checked_sub_u512(opp_term))
+                        .ok_or(RethArbiterError::Overflow("ev_exact_numerator"))?;
+                    let ev_exact =
+                        ExactRational::from_signed_u512_over_u64(ev_raw_num, BPS_DENOM_U64)
+                            .ok_or(RethArbiterError::DivisionByZero("BPS_DENOM"))?;
+                    let ev_floor_wei = ev_exact
+                        .floor_signed_u512()
+                        .ok_or(RethArbiterError::Overflow("ev_floor_wei"))?;
+                    (ev_exact, ev_floor_wei)
+                };
+
+                if !(bc.inventory_ok
+                    && bc.net_before_ok
+                    && bc.net_after_ok
+                    && ev_floor_wei.is_positive())
+                {
+                    continue;
+                }
+
+                let cand_win = FastCandWinner {
+                    ev_floor_wei,
+                    ev_exact,
+                    raw_max_bid_capacity_wei: bc.raw_max_bid_capacity_wei,
+                    policy_max_bribe_wei: bc.policy_max_bribe_wei,
+                    gas_used: bc.candidate.gas_used,
+                    path_tier_rank: bc.candidate.path_tier.rank(),
+                    route_id: bc.candidate.route_id.as_str(),
+                    route_family: bc.candidate.route_family,
+                };
+                let replace = match size_best.as_ref() {
+                    None => true,
+                    Some(cur) => is_better_fast_cand(&cand_win, cur)?,
+                };
+                if replace {
+                    size_best = Some(cand_win);
+                }
+            }
+
+            if let Some(win) = size_best {
+                let replace_unbounded = match unbounded_best.as_ref() {
+                    None => true,
+                    Some(&(ub_size, _, ref ub_win)) => {
+                        is_better_fast_sweep_winner(cached.size_reth_wei, &win, ub_size, ub_win)
+                    }
+                };
+                if replace_unbounded {
+                    unbounded_best = Some((cached.size_reth_wei, cached.eth_redeemed_wei, win));
+                }
+                if capacity_eligible {
+                    let replace = match best.as_ref() {
+                        None => true,
+                        Some(&(b_size, ref b_win)) => {
+                            is_better_fast_sweep_winner(cached.size_reth_wei, &win, b_size, b_win)
+                        }
+                    };
+                    if replace {
+                        best = Some((cached.size_reth_wei, win));
+                    }
+                }
+            }
+        }
+
+        let unbounded_would_exceed_capacity = match (max_collateral_eth_wei, unbounded_best) {
+            (Some(cap_eth), Some((_, ub_eth_redeemed, _))) => ub_eth_redeemed > cap_eth,
+            _ => false,
+        };
+
+        Ok(match best {
+            None => BatchSubsetSweepSummary {
+                sizes_evaluated: sorted_unique_sizes_reth_wei.len(),
+                sizes_filtered_by_capacity,
+                unbounded_would_exceed_capacity,
+                has_optimal: false,
+                best_size_reth_wei: None,
+                best_route_family: None,
+                best_expected_net_profit_wei: None,
+                best_policy_max_bribe_wei: None,
+                best_winner_max_bid_capacity_wei: None,
+            },
+            Some((best_size, win)) => BatchSubsetSweepSummary {
+                sizes_evaluated: sorted_unique_sizes_reth_wei.len(),
+                sizes_filtered_by_capacity,
+                unbounded_would_exceed_capacity,
+                has_optimal: true,
+                best_size_reth_wei: Some(best_size),
+                best_route_family: Some(win.route_family),
+                best_expected_net_profit_wei: Some(win.ev_floor_wei),
+                best_policy_max_bribe_wei: Some(win.policy_max_bribe_wei),
+                best_winner_max_bid_capacity_wei: Some(win.raw_max_bid_capacity_wei),
+            },
+        })
+    }
+
+    /// Compute the exact canonical `decision_sha256` hex digest for a single cached burn size
+    /// under `pool_lifecycle_adjustments` (bit-exact with [`evaluate_reth_joint_block_size_sweep`]).
+    pub(crate) fn compute_decision_sha256_for_size(
+        &mut self,
+        size_reth_wei: u128,
+        pool_lifecycle_adjustments: Option<&BTreeMap<String, PoolLifecycleAdjustment>>,
+    ) -> Result<String, RethJointBlockError> {
+        if !is_valid_sweep_size_u128(size_reth_wei) {
+            return Err(RethJointBlockError::InvalidInput(
+                "size_reth_wei must be in 1..2^127".to_owned(),
+            ));
+        }
+        if let Some(adjustments) = pool_lifecycle_adjustments {
+            validate_lifecycle_adjustments(adjustments)?;
+        }
+        if !self.size_cache.contains_key(&size_reth_wei) {
+            self.warm_sizes(&[size_reth_wei])?;
+        }
+        let entry =
+            self.arbitrate_cached_size_sealed(size_reth_wei, None, pool_lifecycle_adjustments)?;
+        let hex = std::str::from_utf8(&entry.decision_sha256)
+            .map_err(|_| RethJointBlockError::InvalidInput("invalid sha256 utf8".to_owned()))?
+            .to_owned();
+        Ok(hex)
+    }
+}
+
+pub(crate) fn u256_to_sweep_size_u128(size: U256) -> Option<u128> {
+    u256_to_valid_sweep_size_u128(size)
 }
 
 fn write_size_sweep_json(out: &mut String, sweep: &ComputedSizeSweep) {
@@ -3781,60 +5431,23 @@ fn write_size_sweep_json(out: &mut String, sweep: &ComputedSizeSweep) {
 pub fn evaluate_reth_joint_block_size_sweep(
     req: &RethJointBlockSizeSweepRequest,
 ) -> Result<RethJointBlockSizeSweepResponse, RethJointBlockError> {
-    let sweep = compute_reth_joint_block_size_sweep(req.clone())?;
-    let mut results = Vec::with_capacity(sweep.results.len());
-    for row in sweep.results {
-        let decision_sha256 = std::str::from_utf8(&row.decision_sha256)
-            .map_err(|_| RethJointBlockError::InvalidInput("invalid sha256 utf8".to_owned()))?
-            .to_owned();
-        results.push(RethJointBlockSizeSweepEntry {
-            size_reth_wei: row.size_reth_wei,
-            decision_sha256,
-            has_winner: row.has_winner,
-            winner_route_family: row.winner_route_family,
-            winner_route_id: row.winner_route_id,
-            winner_venue: row.winner_venue,
-            winner_expected_net_profit_wei: row.winner_expected_net_profit_wei,
-            winner_max_bid_capacity_wei: row.winner_max_bid_capacity_wei,
-            winner_policy_max_bribe_wei: row.winner_policy_max_bribe_wei,
-            winner_estimated_gas: row.winner_estimated_gas,
-            direct_best_eth_in_wei: row.direct_best_eth_in_wei,
-            two_hop_eth_in_wei: row.two_hop_eth_in_wei,
-            eth_redeemed_wei: row.eth_redeemed_wei,
-            capacity_eligible: row.capacity_eligible,
-        });
-    }
-    let best = sweep.best_idx.map(|i| &results[i]);
-    let unbounded_best = sweep.unbounded_best_idx.map(|i| &results[i]);
-    let sizes_evaluated = results.len();
-    Ok(RethJointBlockSizeSweepResponse {
-        schema: RETH_JOINT_BLOCK_SIZE_SWEEP_SCHEMA,
-        chain_id: ETHEREUM_MAINNET_CHAIN_ID,
-        block_number: sweep.block_number,
-        base_fee_wei: sweep.base_fee_wei,
-        sizes_evaluated,
-        eligible_sizes_count: sweep.eligible_sizes_count,
-        has_optimal: best.is_some(),
-        best_size_reth_wei: best.map(|b| b.size_reth_wei),
-        best_decision_sha256: best.map(|b| b.decision_sha256.clone()),
-        best_route_family: best.and_then(|b| b.winner_route_family),
-        best_route_id: best.and_then(|b| b.winner_route_id.clone()),
-        best_expected_net_profit_wei: best.and_then(|b| b.winner_expected_net_profit_wei),
-        best_policy_max_bribe_wei: best.and_then(|b| b.winner_policy_max_bribe_wei),
-        capacity_bounded: sweep.capacity_bounded,
-        max_collateral_eth_wei: sweep.max_collateral_eth_wei,
-        max_burnable_reth_wei: sweep.max_burnable_reth_wei,
-        sizes_filtered_by_capacity: sweep.sizes_filtered_by_capacity,
-        unbounded_best_size_reth_wei: unbounded_best.map(|b| b.size_reth_wei),
-        unbounded_best_expected_net_profit_wei: unbounded_best
-            .and_then(|b| b.winner_expected_net_profit_wei),
-        unbounded_would_exceed_capacity: sweep.unbounded_would_exceed_capacity,
-        results,
-        execution_eligible: false,
-        release_permitted: false,
-        promotion_evaluated: false,
-        counts_toward_direct_5bps_gate: false,
-    })
+    let sweep = compute_reth_joint_block_size_sweep_parts(
+        req.block_number,
+        &req.block_hash,
+        &req.collateral_epoch_id,
+        &req.sweep_sizes_reth_wei,
+        req.exchange_rate_wad,
+        req.base_fee_wei,
+        req.inventory_reth_wei,
+        req.inventory_refill_cost_bps,
+        req.min_net_profit_wei,
+        req.max_bribe_share_bps,
+        &req.direct_pools,
+        req.wsteth_two_hop.clone(),
+        req.pool_lifecycle_adjustments.as_ref(),
+        req.max_collateral_eth_wei,
+    )?;
+    sweep_internal_to_response(sweep)
 }
 
 /// Evaluate a multi-size rETH burn sweep from raw request JSON and return ONLY the compact
@@ -5772,5 +7385,348 @@ mod tests {
             .to_string()
             .contains("unknown field")
         );
+    }
+
+    #[test]
+    fn prepared_joint_block_size_sweep_bit_exact_parity_across_caps_qcap_and_lifecycle() {
+        let base_grid_u128: [u128; 7] = [
+            100_000_000_000_000_000,
+            250_000_000_000_000_000,
+            500_000_000_000_000_000,
+            1_000_000_000_000_000_000,
+            2_000_000_000_000_000_000,
+            3_000_000_000_000_000_000,
+            5_000_000_000_000_000_000,
+        ];
+        let base_grid_strs: Vec<String> = base_grid_u128.iter().map(ToString::to_string).collect();
+        let base_grid_refs: Vec<&str> = base_grid_strs.iter().map(String::as_str).collect();
+        let template_val = sample_size_sweep_json(&base_grid_refs);
+        let template_req: RethJointBlockSizeSweepRequest =
+            serde_json::from_str(&serde_json::to_string(&template_val).unwrap()).unwrap();
+
+        let mut prepared = PreparedJointBlockSizeSweep::new(&template_req).unwrap();
+        assert_eq!(prepared.cached_size_count(), 0);
+
+        let er = U256::from_u128(RATE_WAD);
+
+        // Scenario 1: Unbounded 7-size base grid -> bit-exact equality & 7 sizes cached.
+        let uncached_1 = evaluate_reth_joint_block_size_sweep(&template_req).unwrap();
+        let cached_1 = prepared.evaluate(&base_grid_u128, None, None).unwrap();
+        assert_eq!(cached_1, uncached_1);
+        assert_eq!(prepared.cached_size_count(), 7);
+
+        // Scenario 2: 1.5 ETH collateral cap + injected q_cap -> only 1 new size computed.
+        let cap_1_5_eth = U256::from_u128(1_500_000_000_000_000_000);
+        let q_cap_1 = mul_div_down(cap_1_5_eth, WAD_U256, er)
+            .unwrap()
+            .to_u128()
+            .unwrap();
+        let mut grid_2 = base_grid_u128.to_vec();
+        grid_2.push(q_cap_1);
+        let grid_2_strs: Vec<String> = grid_2.iter().map(ToString::to_string).collect();
+        let grid_2_refs: Vec<&str> = grid_2_strs.iter().map(String::as_str).collect();
+        let mut req_2_val = sample_size_sweep_json(&grid_2_refs);
+        req_2_val["max_collateral_eth_wei"] = json!("1500000000000000000");
+        let req_2: RethJointBlockSizeSweepRequest =
+            serde_json::from_str(&serde_json::to_string(&req_2_val).unwrap()).unwrap();
+        let uncached_2 = evaluate_reth_joint_block_size_sweep(&req_2).unwrap();
+        // Pass unsorted order to verify deterministic sorting parity.
+        let mut grid_2_rev = grid_2.clone();
+        grid_2_rev.reverse();
+        let cached_2 = prepared
+            .evaluate(&grid_2_rev, Some(cap_1_5_eth), None)
+            .unwrap();
+        assert_eq!(cached_2, uncached_2);
+        assert_eq!(prepared.cached_size_count(), 8);
+
+        // Scenario 3: Zero and 1-wei collateral caps (zero new cache entries).
+        for cap_val in [U256::ZERO, U256::ONE] {
+            let mut req_dust = template_req.clone();
+            req_dust.max_collateral_eth_wei = Some(cap_val);
+            let uncached_dust = evaluate_reth_joint_block_size_sweep(&req_dust).unwrap();
+            let cached_dust = prepared
+                .evaluate(&base_grid_u128, Some(cap_val), None)
+                .unwrap();
+            assert_eq!(cached_dust, uncached_dust);
+        }
+        assert_eq!(prepared.cached_size_count(), 8);
+
+        // Scenario 4: Non-trivial pool_lifecycle_adjustments (win_prob < 10000, revert_prob > 0,
+        // both explicit and None revert_gas_used, and opportunity_cost_wei > 0) + 2nd q_cap.
+        let cap_2_7_eth = U256::from_u128(2_700_000_000_000_000_000);
+        let q_cap_2 = mul_div_down(cap_2_7_eth, WAD_U256, er)
+            .unwrap()
+            .to_u128()
+            .unwrap();
+        let mut grid_4 = base_grid_u128.to_vec();
+        grid_4.push(q_cap_2);
+        grid_4.sort_unstable();
+
+        let mut base_lc: BTreeMap<String, PoolLifecycleAdjustment> = BTreeMap::new();
+        base_lc.insert(
+            "light_inventory".to_owned(),
+            PoolLifecycleAdjustment {
+                win_prob_bps: 9_200,
+                revert_prob_bps: 250,
+                revert_gas_used: Some(72_000),
+                opportunity_cost_wei: Some(U256::from_u128(300_000_000_000)),
+            },
+        );
+        base_lc.insert(
+            EKUBO_ETH_RETH_POOL_ID.to_owned(),
+            PoolLifecycleAdjustment {
+                win_prob_bps: 9_600,
+                revert_prob_bps: 100,
+                revert_gas_used: None,
+                opportunity_cost_wei: Some(U256::from_u128(150_000_000_000)),
+            },
+        );
+        base_lc.insert(
+            UNIV4_WSTETH_RETH_PRIMARY_POOL_ID.to_owned(),
+            PoolLifecycleAdjustment {
+                win_prob_bps: 8_800,
+                revert_prob_bps: 400,
+                revert_gas_used: Some(110_000),
+                opportunity_cost_wei: Some(U256::from_u128(500_000_000_000)),
+            },
+        );
+
+        let mut req_4 = template_req.clone();
+        req_4.sweep_sizes_reth_wei = grid_4
+            .iter()
+            .map(|&s| StrictU256(U256::from_u128(s)))
+            .collect();
+        req_4.max_collateral_eth_wei = Some(cap_2_7_eth);
+        req_4.pool_lifecycle_adjustments = Some(base_lc.clone());
+        let uncached_4 = evaluate_reth_joint_block_size_sweep(&req_4).unwrap();
+        let cached_4 = prepared
+            .evaluate(&grid_4, Some(cap_2_7_eth), Some(&base_lc))
+            .unwrap();
+        assert_eq!(cached_4, uncached_4);
+        assert_eq!(prepared.cached_size_count(), 9);
+
+        // Scenario 5: Fast batch-subset path with non-empty base_lifecycle + RouteFamilyOpportunityDeltas
+        // AND deferred compute_decision_sha256_for_size matches uncached sweep bit-for-bit.
+        let deltas = RouteFamilyOpportunityDeltas {
+            light_inventory_delta_wei: U256::from_u128(1_200_000_000_000),
+            direct_single_delta_wei: U256::from_u128(1_450_000_000_000),
+            wsteth_two_hop_delta_wei: U256::from_u128(2_100_000_000_000),
+        };
+        let mut merged_lc = base_lc.clone();
+        for (key, delta) in [
+            ("light_inventory", deltas.light_inventory_delta_wei),
+            (EKUBO_ETH_RETH_POOL_ID, deltas.direct_single_delta_wei),
+            (c1_pool_id().as_str(), deltas.direct_single_delta_wei),
+            (e8_pool_id().as_str(), deltas.direct_single_delta_wei),
+            (
+                UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+                deltas.wsteth_two_hop_delta_wei,
+            ),
+            (
+                UNIV4_WSTETH_RETH_SECONDARY_POOL_ID,
+                deltas.wsteth_two_hop_delta_wei,
+            ),
+        ] {
+            if let Some(existing) = merged_lc.get_mut(key) {
+                existing.opportunity_cost_wei = Some(
+                    existing
+                        .opportunity_cost_wei
+                        .unwrap_or(U256::ZERO)
+                        .checked_add(delta)
+                        .unwrap(),
+                );
+            } else {
+                merged_lc.insert(
+                    key.to_owned(),
+                    PoolLifecycleAdjustment {
+                        win_prob_bps: BPS_DENOM,
+                        revert_prob_bps: 0,
+                        revert_gas_used: None,
+                        opportunity_cost_wei: Some(delta),
+                    },
+                );
+            }
+        }
+        let mut req_5 = req_4.clone();
+        req_5.pool_lifecycle_adjustments = Some(merged_lc.clone());
+        let uncached_5 = evaluate_reth_joint_block_size_sweep(&req_5).unwrap();
+        let fast_5 = prepared
+            .evaluate_for_batch_subset(&grid_4, Some(cap_2_7_eth), Some(&base_lc), deltas)
+            .unwrap();
+        assert_eq!(fast_5.sizes_evaluated, uncached_5.sizes_evaluated);
+        assert_eq!(
+            fast_5.sizes_filtered_by_capacity,
+            uncached_5.sizes_filtered_by_capacity
+        );
+        assert_eq!(
+            fast_5.unbounded_would_exceed_capacity,
+            uncached_5.unbounded_would_exceed_capacity
+        );
+        assert_eq!(fast_5.has_optimal, uncached_5.has_optimal);
+        assert_eq!(fast_5.best_size_reth_wei, uncached_5.best_size_reth_wei);
+        assert_eq!(fast_5.best_route_family, uncached_5.best_route_family);
+        assert_eq!(
+            fast_5.best_expected_net_profit_wei,
+            uncached_5.best_expected_net_profit_wei
+        );
+        assert_eq!(
+            fast_5.best_policy_max_bribe_wei,
+            uncached_5.best_policy_max_bribe_wei
+        );
+        let best_sz_5 = fast_5.best_size_reth_wei.unwrap();
+        let expected_bid_cap_5 = uncached_5
+            .results
+            .iter()
+            .find(|r| r.size_reth_wei == best_sz_5)
+            .unwrap()
+            .winner_max_bid_capacity_wei;
+        assert_eq!(fast_5.best_winner_max_bid_capacity_wei, expected_bid_cap_5);
+        let sha_5 = prepared
+            .compute_decision_sha256_for_size(best_sz_5.to_u128().unwrap(), Some(&merged_lc))
+            .unwrap();
+        assert_eq!(Some(sha_5), uncached_5.best_decision_sha256);
+
+        // Scenario 6: Zero-division fast path (base_lifecycle = None, route_deltas > 0).
+        let mut pure_delta_lc: BTreeMap<String, PoolLifecycleAdjustment> = BTreeMap::new();
+        for (key, delta) in [
+            ("light_inventory", deltas.light_inventory_delta_wei),
+            (EKUBO_ETH_RETH_POOL_ID, deltas.direct_single_delta_wei),
+            (c1_pool_id().as_str(), deltas.direct_single_delta_wei),
+            (e8_pool_id().as_str(), deltas.direct_single_delta_wei),
+            (
+                UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+                deltas.wsteth_two_hop_delta_wei,
+            ),
+            (
+                UNIV4_WSTETH_RETH_SECONDARY_POOL_ID,
+                deltas.wsteth_two_hop_delta_wei,
+            ),
+        ] {
+            pure_delta_lc.insert(
+                key.to_owned(),
+                PoolLifecycleAdjustment {
+                    win_prob_bps: BPS_DENOM,
+                    revert_prob_bps: 0,
+                    revert_gas_used: None,
+                    opportunity_cost_wei: Some(delta),
+                },
+            );
+        }
+        let mut req_6 = req_4.clone();
+        req_6.pool_lifecycle_adjustments = Some(pure_delta_lc.clone());
+        let uncached_6 = evaluate_reth_joint_block_size_sweep(&req_6).unwrap();
+        let fast_6 = prepared
+            .evaluate_for_batch_subset(&grid_4, Some(cap_2_7_eth), None, deltas)
+            .unwrap();
+        assert_eq!(fast_6.has_optimal, uncached_6.has_optimal);
+        assert_eq!(fast_6.best_size_reth_wei, uncached_6.best_size_reth_wei);
+        assert_eq!(fast_6.best_route_family, uncached_6.best_route_family);
+        assert_eq!(
+            fast_6.best_expected_net_profit_wei,
+            uncached_6.best_expected_net_profit_wei
+        );
+        assert_eq!(
+            fast_6.best_policy_max_bribe_wei,
+            uncached_6.best_policy_max_bribe_wei
+        );
+        let best_sz_6 = fast_6.best_size_reth_wei.unwrap();
+        let sha_6 = prepared
+            .compute_decision_sha256_for_size(best_sz_6.to_u128().unwrap(), Some(&pure_delta_lc))
+            .unwrap();
+        assert_eq!(Some(sha_6), uncached_6.best_decision_sha256);
+
+        // Scenario 7: Direct pool pre-parsing 0-wei parity across EthReth, RethWeth, unusable, and crossing.
+        let rw_lo = uniswap_tick_to_sqrt_price_x96(1_520).unwrap();
+        let rw_hi = uniswap_tick_to_sqrt_price_x96(1_521).unwrap();
+        let rw_mid = rw_lo.checked_add(rw_hi).unwrap().checked_shr(1).unwrap();
+        let rw_pool: ClDepthPoolInput = serde_json::from_value(json!({
+            "venue": "univ3_reth_weth_synthetic",
+            "usable": true,
+            "orientation": "reth_weth",
+            "protocol": "univ3",
+            "tick": 1_520,
+            "tick_spacing": 10,
+            "liquidity": "800000000000000000000",
+            "sqrt_price_x96": rw_mid.to_dec_string(),
+            "fee_pips": 500,
+            "pool_id": e8_pool_id()
+        }))
+        .unwrap();
+        let prep_rw = PreparedDirectPool::prepare(&rw_pool, &e8_pool_id())
+            .unwrap()
+            .unwrap();
+        for sz in [
+            10_000_000_000_000_000u128,
+            100_000_000_000_000_000,
+            1_000_000_000_000_000_000,
+            50_000_000_000_000_000_000,
+        ] {
+            let sz_u256 = U256::from_u128(sz);
+            let ref_q = quote_pool_exact_out_eth_for_reth(&rw_pool, sz_u256, Some(er)).unwrap();
+            let ref_eth_in = ref_q.and_then(|q| {
+                if q.executable_in_active_tick && !q.crosses_active_tick {
+                    q.eth_in_wei
+                } else {
+                    None
+                }
+            });
+            let fast_eth_in = prep_rw.quote_exact_out_eth_in(sz_u256).unwrap();
+            assert_eq!(fast_eth_in, ref_eth_in, "mismatch at RethWeth size {sz}");
+        }
+    }
+
+    #[test]
+    fn prepared_joint_block_size_sweep_fail_closed_validation() {
+        let base_val = sample_size_sweep_json(&["100000000000000000"]);
+        let base_req: RethJointBlockSizeSweepRequest =
+            serde_json::from_str(&serde_json::to_string(&base_val).unwrap()).unwrap();
+        let mut prepared = PreparedJointBlockSizeSweep::new(&base_req).unwrap();
+
+        assert!(prepared.evaluate(&[], None, None).is_err());
+        assert!(prepared.evaluate(&[0], None, None).is_err());
+        assert!(prepared.evaluate(&[1u128 << 127], None, None).is_err());
+        assert!(prepared.evaluate(&[100, 100], None, None).is_err());
+        let too_many: Vec<u128> = (1..=33u128).map(|i| i * 1_000_000_000_000_000).collect();
+        assert!(prepared.evaluate(&too_many, None, None).is_err());
+
+        // evaluate_for_batch_subset rejects unsorted slices fail-closed.
+        assert!(
+            prepared
+                .evaluate_for_batch_subset(
+                    &[200_000_000_000_000_000, 100_000_000_000_000_000],
+                    None,
+                    None,
+                    RouteFamilyOpportunityDeltas::default(),
+                )
+                .is_err()
+        );
+
+        // Invalid lifecycle adjustment rejected fail-closed.
+        let mut bad_lc: BTreeMap<String, PoolLifecycleAdjustment> = BTreeMap::new();
+        bad_lc.insert(
+            "light_inventory".to_owned(),
+            PoolLifecycleAdjustment {
+                win_prob_bps: 7_000,
+                revert_prob_bps: 4_000,
+                revert_gas_used: None,
+                opportunity_cost_wei: None,
+            },
+        );
+        assert!(
+            prepared
+                .evaluate(&[100_000_000_000_000_000], None, Some(&bad_lc))
+                .is_err()
+        );
+        assert!(
+            prepared
+                .compute_decision_sha256_for_size(100_000_000_000_000_000, Some(&bad_lc))
+                .is_err()
+        );
+
+        // Malformed ekubo_state_word_hex on an unusable pool still fails closed in new().
+        let mut bad_pool_req = base_req.clone();
+        bad_pool_req.direct_pools[0].usable = false;
+        bad_pool_req.direct_pools[0].ekubo_state_word_hex = Some("0x1234".to_owned());
+        assert!(PreparedJointBlockSizeSweep::new(&bad_pool_req).is_err());
     }
 }
