@@ -15,6 +15,7 @@ from eth_abi.abi import decode as abi_decode
 from eth_abi.abi import encode as abi_encode
 
 from oasis_agent.fastpath import reth_wsteth_quoter as q2
+from oasis_agent.fastpath.bridge import FastpathBridge
 from oasis_agent.fastpath.burn_competition import RETH_TOKEN, WETH
 from oasis_agent.fastpath.cl_depth_quote import (
     calculate_univ4_swap_fee,
@@ -89,6 +90,7 @@ from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
     verify_dual_deep_2tx_shadow_monitor_report,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import (
+    MAX_PER_CROSSED_TICK_GAS,
     OSAKA_WHALE_DRILL_SCHEMA,
     STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
     seal_wsteth_pools_snapshot,
@@ -453,6 +455,9 @@ def _make_shadow_bundle(
     capture_requests_used: int = 0,
     perf_step_ns: int = 200_000,
     single_tx_best_net_profit_wei: int | None = None,
+    ekubo_per_crossed_tick_gas: int = 0,
+    wsteth_per_crossed_tick_gas: int = 0,
+    bridge: FastpathBridge | None = None,
 ) -> dict[str, Any]:
     bhash = _h32(f"blk:{block_number}") if block_hash is None else block_hash
     probe = _make_cl_probe(
@@ -474,7 +479,10 @@ def _make_shadow_bundle(
         wsteth_pools=pools,
         surge_deposit_eth_wei=surge_deposit_eth_wei,
         osaka_whale_drill=whale_drill,
-        allow_python_fallback=True,
+        bridge=bridge,
+        allow_python_fallback=bridge is None,
+        ekubo_per_crossed_tick_gas=ekubo_per_crossed_tick_gas,
+        wsteth_per_crossed_tick_gas=wsteth_per_crossed_tick_gas,
         verify_python_parity=verify_python_parity,
         capture_mode=capture_mode,
         capture_requests_used=capture_requests_used,
@@ -2829,3 +2837,348 @@ def test_cli_live_osaka_verify_latest_fail_closed_corrupt_hash_mismatch_and_drif
     assert parity["all_matched_within_drift_threshold"] is False
     assert parity["matched_block_count"] == 1
     assert parity["matched_checks"][0]["within_drift_threshold"] is False
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 57: Optional zero-default cross-tick dynamic gas in shadow monitor
+# ---------------------------------------------------------------------------
+
+
+def test_dynamic_cross_tick_gas_monitor_bit_identical_default_and_calibrated_osaka_parity() -> None:
+    """Default (0, 0) monitor is bit-identical; calibrated (3305, 3305) aligns gas_diff to +4."""
+    rust_bridge = FastpathBridge()
+    assert rust_bridge._eval_reth_dual_deep_2tx_fn is not None
+
+    blk1 = BASE_BLOCK + 501
+    blk2 = BASE_BLOCK + 511
+    bf1 = 200_000_000
+
+    # 1. Default omitted vs explicit (0, 0): 100% bit-identical JSON, report_sha256, and Markdown.
+    b1_def = _make_shadow_bundle(
+        block_number=blk1, base_fee_wei=bf1, bridge=rust_bridge, verify_python_parity=True
+    )
+    b1_zero = _make_shadow_bundle(
+        block_number=blk1,
+        base_fee_wei=bf1,
+        ekubo_per_crossed_tick_gas=0,
+        wsteth_per_crossed_tick_gas=0,
+        bridge=rust_bridge,
+        verify_python_parity=True,
+    )
+    mon_def = aggregate_dual_deep_2tx_shadow_bundles([b1_def])
+    mon_zero = aggregate_dual_deep_2tx_shadow_bundles([b1_zero])
+    assert verify_dual_deep_2tx_shadow_monitor_report(mon_def) is True
+    assert "ekubo_per_crossed_tick_gas" not in mon_def["per_block_samples"][0]
+    assert "wsteth_per_crossed_tick_gas" not in mon_def["per_block_samples"][0]
+    assert canonical_json(mon_def) == canonical_json(mon_zero)
+    assert mon_def["report_sha256"] == mon_zero["report_sha256"]
+    md_def = render_dual_deep_2tx_shadow_monitor_markdown(mon_def)
+    assert md_def == render_dual_deep_2tx_shadow_monitor_markdown(mon_zero)
+    assert "Cross-Tick Gas Calibration" not in md_def
+
+    # 2. Calibrated (3_305, 3_305) with compiled Rust + verify_python_parity=True!
+    b1_cal = _make_shadow_bundle(
+        block_number=blk1,
+        base_fee_wei=bf1,
+        ekubo_per_crossed_tick_gas=3_305,
+        wsteth_per_crossed_tick_gas=3_305,
+        bridge=rust_bridge,
+        verify_python_parity=True,
+    )
+    b2_cal = _make_shadow_bundle(
+        block_number=blk2,
+        base_fee_wei=bf1,
+        ekubo_per_crossed_tick_gas=3_305,
+        wsteth_per_crossed_tick_gas=3_305,
+        bridge=rust_bridge,
+        verify_python_parity=False,
+    )
+    assert b1_cal["plan"]["selected_plan"] == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    cal_total_gas = int(b1_cal["shadow_bundle"]["total_estimated_gas"])
+    base_seq_gas = int(b1_cal["parameters"]["sequential_2tx_gas"])
+    assert cal_total_gas > base_seq_gas
+
+    # Match real EVM Osaka drill with +4 gas residual (offline = evm + 4)!
+    evm_total_gas = cal_total_gas - 4
+    evm_tx1_gas = int(b1_cal["shadow_bundle"]["transactions"][0]["estimated_gas"]) - 2
+    evm_tx2_gas = evm_total_gas - evm_tx1_gas
+    cal_offline_net = int(b1_cal["plan"]["dual_2tx_net_profit_wei"])
+    exact_gross = cal_offline_net + cal_total_gas * bf1
+    drill_cal = _make_osaka_2tx_drill(
+        fork_block_number=blk1,
+        fork_block_hash=b1_cal["block_binding"]["block_hash"],
+        exchange_rate_wad=RATE_REGIME_1,
+        dual_gross_by_surge=[exact_gross // 3, (exact_gross * 2) // 3, exact_gross],
+        tx1_gas=evm_tx1_gas,
+        tx2_gas=evm_tx2_gas,
+    )
+
+    mon_cal = aggregate_dual_deep_2tx_shadow_bundles(
+        [b1_cal, b2_cal],
+        osaka_drills=[drill_cal],
+        max_anvil_parity_drift_bps=DEFAULT_MAX_ANVIL_PARITY_DRIFT_BPS,
+    )
+    _assert_no_floats(mon_cal)
+    _assert_locked_flags(mon_cal)
+    assert verify_dual_deep_2tx_shadow_monitor_report(mon_cal) is True
+
+    sample1 = mon_cal["per_block_samples"][0]
+    assert sample1["ekubo_per_crossed_tick_gas"] == 3_305
+    assert sample1["wsteth_per_crossed_tick_gas"] == 3_305
+    assert sample1["total_estimated_gas"] == cal_total_gas
+    assert sample1["sequential_2tx_gas"] == cal_total_gas
+
+    chk = mon_cal["osaka_anvil_parity"]["matched_checks"][0]
+    assert chk["offline_sequential_2tx_gas"] == cal_total_gas
+    assert chk["evm_combined_gas_used"] == evm_total_gas
+    assert chk["gas_diff"] == 4
+    assert chk["abs_diff_wei"] == 4 * bf1
+    assert mon_cal["osaka_anvil_parity"]["parity_status"] == PARITY_STATUS_VERIFIED
+
+    md_cal = render_dual_deep_2tx_shadow_monitor_markdown(mon_cal)
+    assert "Cross-Tick Gas Calibration" in md_cal
+    assert "+3,305" in md_cal
+
+    # 3. Mixed window combining a retained default-0 bundle and a calibrated dynamic bundle.
+    mon_mixed = aggregate_dual_deep_2tx_shadow_bundles([b1_def, b2_cal])
+    assert verify_dual_deep_2tx_shadow_monitor_report(mon_mixed) is True
+    assert "ekubo_per_crossed_tick_gas" not in mon_mixed["per_block_samples"][0]
+    assert mon_mixed["per_block_samples"][1]["ekubo_per_crossed_tick_gas"] == 3_305
+
+
+def test_monitor_cli_dynamic_cross_tick_gas_flags_and_live_osaka_verify_latest(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Monitor CLI wires --ekubo/wsteth-per-crossed-tick-gas into live bundles + Osaka parity."""
+    rust_bridge = FastpathBridge()
+    assert rust_bridge._eval_reth_dual_deep_2tx_fn is not None
+
+    whale_drill_path = tmp_path / "whale_drill.json"
+    whale_drill_path.write_bytes(canonical_json(_make_osaka_whale_drill()) + b"\n")
+
+    head = BASE_BLOCK + 777
+    ev_dir = tmp_path / "ev_cal"
+    out_json = tmp_path / "monitor_cal.json"
+    out_md = tmp_path / "monitor_cal.md"
+
+    def _calibrated_live_drill_runner(**kwargs: Any) -> Mapping[str, Any]:
+        blk_num = int(kwargs["fork_block_number"])
+        bundle_path = ev_dir / f"shadow_bundle_block_{blk_num}.json"
+        bundle = strict_json_loads(bundle_path.read_bytes())
+        assert isinstance(bundle, Mapping)
+        assert bundle["parameters"]["ekubo_per_crossed_tick_gas"] == 3_305
+        assert bundle["parameters"]["wsteth_per_crossed_tick_gas"] == 3_305
+        cal_total_gas = int(bundle["shadow_bundle"]["total_estimated_gas"])
+        assert cal_total_gas > int(bundle["parameters"]["sequential_2tx_gas"])
+        evm_tx1_gas = int(bundle["shadow_bundle"]["transactions"][0]["estimated_gas"]) - 2
+        evm_tx2_gas = cal_total_gas - 4 - evm_tx1_gas
+        bf = int(bundle["block_binding"]["effective_base_fee_wei"])
+        offline_net = int(bundle["plan"]["dual_2tx_net_profit_wei"])
+        exact_gross = offline_net + cal_total_gas * bf
+        drill = _make_osaka_2tx_drill(
+            fork_block_number=blk_num,
+            fork_block_hash=str(bundle["block_binding"]["block_hash"]),
+            exchange_rate_wad=int(bundle["block_binding"]["exchange_rate_wad"]),
+            surges_wei=tuple(kwargs["surges_eth_wei"]),
+            dual_gross_by_surge=[exact_gross for _ in kwargs["surges_eth_wei"]],
+            tx1_gas=evm_tx1_gas,
+            tx2_gas=evm_tx2_gas,
+        )
+        kwargs["output_json"].write_bytes(canonical_json(drill) + b"\n")
+        kwargs["output_md"].write_text("# Calibrated Live Osaka Drill\n", encoding="utf-8")
+        return drill
+
+    rc = monitor_cli.main(
+        [
+            "--live-sample-offsets",
+            "0",
+            "--live-osaka-verify-latest",
+            "--ekubo-per-crossed-tick-gas",
+            "3305",
+            "--wsteth-per-crossed-tick-gas",
+            "3305",
+            "--verify-python-parity",
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "cal_ledger.sqlite3"),
+            "--evidence-dir",
+            str(ev_dir),
+            "--max-requests",
+            "20",
+            "--min-interval-ms",
+            "0",
+            "--output-json",
+            str(out_json),
+            "--output-md",
+            str(out_md),
+        ],
+        bridge=rust_bridge,
+        http_post=_MultiBlockMainnetRpc(head_sequence=[head]).http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        osaka_drill_runner=_calibrated_live_drill_runner,
+    )
+    assert rc == 0
+    capsys.readouterr()
+
+    report = strict_json_loads(out_json.read_bytes())
+    assert isinstance(report, Mapping)
+    assert verify_dual_deep_2tx_shadow_monitor_report(report) is True
+    sample = report["per_block_samples"][0]
+    assert sample["ekubo_per_crossed_tick_gas"] == 3_305
+    assert sample["wsteth_per_crossed_tick_gas"] == 3_305
+    chk = report["osaka_anvil_parity"]["matched_checks"][0]
+    assert chk["offline_sequential_2tx_gas"] == sample["total_estimated_gas"]
+    assert chk["gas_diff"] == 4
+    assert report["osaka_anvil_parity"]["parity_status"] == PARITY_STATUS_VERIFIED
+    assert "+3,305" in out_md.read_text(encoding="utf-8")
+
+    # Reject negative, > 200_000, float, and non-int CLI values fail-closed (SystemExit 2).
+    for flag in ("--ekubo-per-crossed-tick-gas", "--wsteth-per-crossed-tick-gas"):
+        for bad_arg in ("-1", str(MAX_PER_CROSSED_TICK_GAS + 1), "3305.5", "bad"):
+            bad_out = tmp_path / f"bad_mon_{flag.strip('-')}_{bad_arg}.json"
+            with pytest.raises(SystemExit) as exc_info:
+                monitor_cli.main(
+                    [
+                        "--live-sample-offsets",
+                        "0",
+                        flag,
+                        bad_arg,
+                        "--output-json",
+                        str(bad_out),
+                    ]
+                )
+            assert exc_info.value.code == 2
+            assert not bad_out.exists()
+    capsys.readouterr()
+
+    # Crafted Namespace invalid tick gas refused BEFORE any RPC call.
+    rpc_calls = 0
+
+    def _counting_http(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal rpc_calls
+        rpc_calls += 1
+        raise AssertionError("RPC must not be called on invalid cross-tick gas arguments")
+
+    parser = monitor_cli.build_arg_parser()
+    for attr in ("ekubo_per_crossed_tick_gas", "wsteth_per_crossed_tick_gas"):
+        for bad_ns_val in (-1, MAX_PER_CROSSED_TICK_GAS + 1, True, 3305.0):
+            ns = parser.parse_args(
+                [
+                    "--live-sample-offsets",
+                    "0",
+                    "--osaka-whale-drill-json",
+                    str(whale_drill_path),
+                    "--ledger-path",
+                    str(tmp_path / f"ns_ledger_{attr}_{type(bad_ns_val).__name__}.sqlite3"),
+                    "--evidence-dir",
+                    str(tmp_path / f"ns_ev_{attr}_{type(bad_ns_val).__name__}"),
+                    "--output-json",
+                    str(tmp_path / f"ns_out_{attr}_{type(bad_ns_val).__name__}.json"),
+                ]
+            )
+            setattr(ns, attr, bad_ns_val)
+            with pytest.raises(ValueError, match="0\\.\\.200000"):
+                monitor_cli.execute_cli(ns, http_post=_counting_http)
+    assert rpc_calls == 0
+
+
+def test_monitor_dynamic_cross_tick_gas_tamper_matrix() -> None:
+    """Monitor verifier rejects forged dynamic tick gas, 0/0 keys, and gas parity tampering."""
+    rust_bridge = FastpathBridge()
+    assert rust_bridge._eval_reth_dual_deep_2tx_fn is not None
+
+    blk1 = BASE_BLOCK + 801
+    bf1 = 200_000_000
+    b1_def = _make_shadow_bundle(block_number=blk1, base_fee_wei=bf1, bridge=rust_bridge)
+    b1_cal = _make_shadow_bundle(
+        block_number=blk1,
+        base_fee_wei=bf1,
+        ekubo_per_crossed_tick_gas=3_305,
+        wsteth_per_crossed_tick_gas=3_305,
+        bridge=rust_bridge,
+    )
+    cal_gas = int(b1_cal["shadow_bundle"]["total_estimated_gas"])
+    evm_tx1_gas = int(b1_cal["shadow_bundle"]["transactions"][0]["estimated_gas"]) - 2
+    evm_tx2_gas = cal_gas - 4 - evm_tx1_gas
+    exact_gross = int(b1_cal["plan"]["dual_2tx_net_profit_wei"]) + cal_gas * bf1
+    drill = _make_osaka_2tx_drill(
+        fork_block_number=blk1,
+        fork_block_hash=b1_cal["block_binding"]["block_hash"],
+        exchange_rate_wad=RATE_REGIME_1,
+        dual_gross_by_surge=[exact_gross // 3, (exact_gross * 2) // 3, exact_gross],
+        tx1_gas=evm_tx1_gas,
+        tx2_gas=evm_tx2_gas,
+    )
+
+    clean_def = aggregate_dual_deep_2tx_shadow_bundles([b1_def])
+    clean_cal = aggregate_dual_deep_2tx_shadow_bundles([b1_cal], osaka_drills=[drill])
+    assert verify_dual_deep_2tx_shadow_monitor_report(clean_def) is True
+    assert verify_dual_deep_2tx_shadow_monitor_report(clean_cal) is True
+
+    tamper_cases: list[tuple[str, dict[str, Any]]] = []
+
+    # 1. Explicit both-zero keys injected into default-0 monitor sample.
+    m1 = copy.deepcopy(clean_def)
+    m1["per_block_samples"][0]["ekubo_per_crossed_tick_gas"] = 0
+    m1["per_block_samples"][0]["wsteth_per_crossed_tick_gas"] = 0
+    tamper_cases.append(("default_sample_explicit_both_zero", _reseal(m1)))
+
+    # 2. Both-zero forged on calibrated sample.
+    m2 = copy.deepcopy(clean_cal)
+    m2["per_block_samples"][0]["ekubo_per_crossed_tick_gas"] = 0
+    m2["per_block_samples"][0]["wsteth_per_crossed_tick_gas"] = 0
+    tamper_cases.append(("calibrated_sample_forged_both_zero", _reseal(m2)))
+
+    # 3-4. Partial dynamic key present.
+    m3 = copy.deepcopy(clean_cal)
+    del m3["per_block_samples"][0]["wsteth_per_crossed_tick_gas"]
+    tamper_cases.append(("sample_missing_wsteth_tick_gas", _reseal(m3)))
+
+    m4 = copy.deepcopy(clean_cal)
+    del m4["per_block_samples"][0]["ekubo_per_crossed_tick_gas"]
+    tamper_cases.append(("sample_missing_ekubo_tick_gas", _reseal(m4)))
+
+    # 5-10. Invalid types / bounds on sample per-crossed-tick gas.
+    for label, key, bad_val in (
+        ("sample_ek_tick_gas_negative", "ekubo_per_crossed_tick_gas", -1),
+        ("sample_ws_tick_gas_negative", "wsteth_per_crossed_tick_gas", -1),
+        (
+            "sample_ek_tick_gas_above_max",
+            "ekubo_per_crossed_tick_gas",
+            MAX_PER_CROSSED_TICK_GAS + 1,
+        ),
+        (
+            "sample_ws_tick_gas_above_max",
+            "wsteth_per_crossed_tick_gas",
+            MAX_PER_CROSSED_TICK_GAS + 1,
+        ),
+        ("sample_ek_tick_gas_bool", "ekubo_per_crossed_tick_gas", True),
+        ("sample_ws_tick_gas_float", "wsteth_per_crossed_tick_gas", 3305.0),
+    ):
+        mut = copy.deepcopy(clean_cal)
+        mut["per_block_samples"][0][key] = bad_val
+        tamper_cases.append((label, _reseal(mut)))
+
+    # 11. Forged total_estimated_gas mismatching sequential_2tx_gas on dual_2tx sample.
+    m11 = copy.deepcopy(clean_cal)
+    m11["per_block_samples"][0]["total_estimated_gas"] += 1
+    tamper_cases.append(("sample_forged_total_estimated_gas", _reseal(m11)))
+
+    # 12. Forged offline_sequential_2tx_gas in parity check.
+    m12 = copy.deepcopy(clean_cal)
+    m12["osaka_anvil_parity"]["matched_checks"][0]["offline_sequential_2tx_gas"] -= 10
+    m12["osaka_anvil_parity"]["matched_checks"][0]["gas_diff"] -= 10
+    tamper_cases.append(("parity_forged_offline_sequential_2tx_gas", _reseal(m12)))
+
+    # 13. Forged gas_diff in parity check.
+    m13 = copy.deepcopy(clean_cal)
+    m13["osaka_anvil_parity"]["matched_checks"][0]["gas_diff"] = 0
+    tamper_cases.append(("parity_forged_gas_diff", _reseal(m13)))
+
+    for name, mutated in tamper_cases:
+        assert verify_dual_deep_2tx_shadow_monitor_report(mutated) is False, (
+            f"monitor dynamic tick gas tamper case {name!r} unexpectedly passed verification"
+        )

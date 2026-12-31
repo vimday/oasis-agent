@@ -84,11 +84,14 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
     BPS_SCALE,
     DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS,
     DEFAULT_BRIBE_SHARE_BPS,
+    DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
     DEFAULT_MIN_NET_PROFIT_WEI,
     DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI,
     DEFAULT_SPLIT_GRID_STEPS,
+    DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
     DUAL_DEEP_2TX_PLAN_SCHEMA,
     EXTERNAL_SINGLE_TX_INCUMBENT,
+    MAX_PER_CROSSED_TICK_GAS,
     MAX_SPLIT_GRID_STEPS,
     MIN_SPLIT_GRID_STEPS,
     MIN_TX_GAS,
@@ -317,6 +320,13 @@ _PARAMETERS_KEYS: Final[frozenset[str]] = frozenset(
         "sequential_2tx_gas",
         "single_tx_best_net_profit_wei",
         "single_tx_incumbent_route",
+    }
+)
+_PARAMETERS_KEYS_DYNAMIC_TICK_GAS: Final[frozenset[str]] = frozenset(
+    {
+        *_PARAMETERS_KEYS,
+        "ekubo_per_crossed_tick_gas",
+        "wsteth_per_crossed_tick_gas",
     }
 )
 _LEDGER_KEYS: Final[frozenset[str]] = frozenset(
@@ -580,6 +590,21 @@ def _is_hash32(value: object) -> bool:
     return type(value) is str and _HASH32_RE.fullmatch(value) is not None and value != _ZERO_HASH32
 
 
+def _is_valid_effective_tx_gas(
+    actual_gas: object,
+    *,
+    base_gas: int,
+    per_crossed_tick_gas: int,
+) -> bool:
+    if type(actual_gas) is not int or actual_gas < 1:
+        return False
+    if per_crossed_tick_gas == 0:
+        return actual_gas == base_gas
+    if actual_gas < base_gas:
+        return False
+    return (actual_gas - base_gas) % per_crossed_tick_gas == 0
+
+
 def _validate_executor_address(executor_address: str | None) -> tuple[str, bool]:
     if executor_address is None:
         return DEFAULT_SHADOW_EXECUTOR_ADDRESS, True
@@ -628,6 +653,19 @@ class _PythonFallbackDualDeep2TxBridge:
     def evaluate_reth_dual_deep_2tx(self, request: Mapping[str, Any]) -> dict[str, Any]:
         surges = tuple(int(item, 10) for item in request["surge_deposits_eth_wei"])
         fees = tuple(int(item, 10) for item in request["base_fees_wei"])
+        ek_tick_gas = _strict_int(
+            request.get("ekubo_per_crossed_tick_gas", 0),
+            "request.ekubo_per_crossed_tick_gas",
+            low=0,
+            high=MAX_PER_CROSSED_TICK_GAS,
+        )
+        ws_tick_gas = _strict_int(
+            request.get("wsteth_per_crossed_tick_gas", 0),
+            "request.wsteth_per_crossed_tick_gas",
+            low=0,
+            high=MAX_PER_CROSSED_TICK_GAS,
+        )
+        dynamic_tick_gas = ek_tick_gas > 0 or ws_tick_gas > 0
         py_report = analyze_dual_deep_whale_splits(
             cl_probe=self._cl_probe,
             wsteth_pools=self._wsteth_pools,
@@ -639,6 +677,8 @@ class _PythonFallbackDualDeep2TxBridge:
             wsteth_two_hop_0d_gas_override=int(request["wsteth_two_hop_0d_gas"]),
             sequential_2tx_gas_override=int(request["sequential_2tx_gas"]),
             atomic_1tx_counterfactual_gas=int(request["atomic_1tx_counterfactual_gas"]),
+            ekubo_per_crossed_tick_gas=ek_tick_gas,
+            wsteth_per_crossed_tick_gas=ws_tick_gas,
             bribe_share_bps=int(request["bribe_share_bps"]),
             split_grid_steps=int(request["split_grid_steps"]),
             min_net_profit_wei=int(request["min_net_profit_wei"], 10),
@@ -647,26 +687,30 @@ class _PythonFallbackDualDeep2TxBridge:
             ),
             verify_input_sha256=self._verify_input_sha256,
         )
+        params_body: dict[str, Any] = {
+            "exchange_rate_wad": str(request["exchange_rate_wad"]),
+            "max_ticks_per_pool": int(request["max_ticks_per_pool"]),
+            "surge_deposits_eth_wei": list(request["surge_deposits_eth_wei"]),
+            "base_fees_wei": list(request["base_fees_wei"]),
+            "ekubo_0d_gas": int(request["ekubo_0d_gas"]),
+            "wsteth_two_hop_0d_gas": int(request["wsteth_two_hop_0d_gas"]),
+            "sequential_2tx_gas": int(request["sequential_2tx_gas"]),
+            "atomic_1tx_counterfactual_gas": int(request["atomic_1tx_counterfactual_gas"]),
+            "bribe_share_bps": int(request["bribe_share_bps"]),
+            "split_grid_steps": int(request["split_grid_steps"]),
+            "min_net_profit_wei": str(request["min_net_profit_wei"]),
+            "recommend_1tx_savings_threshold_wei": str(
+                request["recommend_1tx_savings_threshold_wei"]
+            ),
+        }
+        if dynamic_tick_gas:
+            params_body["ekubo_per_crossed_tick_gas"] = ek_tick_gas
+            params_body["wsteth_per_crossed_tick_gas"] = ws_tick_gas
         body: dict[str, Any] = {
             "schema": RUST_DUAL_DEEP_2TX_SCHEMA,
             "shadow_only": True,
             **_authority_flags(),
-            "parameters": {
-                "exchange_rate_wad": str(request["exchange_rate_wad"]),
-                "max_ticks_per_pool": int(request["max_ticks_per_pool"]),
-                "surge_deposits_eth_wei": list(request["surge_deposits_eth_wei"]),
-                "base_fees_wei": list(request["base_fees_wei"]),
-                "ekubo_0d_gas": int(request["ekubo_0d_gas"]),
-                "wsteth_two_hop_0d_gas": int(request["wsteth_two_hop_0d_gas"]),
-                "sequential_2tx_gas": int(request["sequential_2tx_gas"]),
-                "atomic_1tx_counterfactual_gas": int(request["atomic_1tx_counterfactual_gas"]),
-                "bribe_share_bps": int(request["bribe_share_bps"]),
-                "split_grid_steps": int(request["split_grid_steps"]),
-                "min_net_profit_wei": str(request["min_net_profit_wei"]),
-                "recommend_1tx_savings_threshold_wei": str(
-                    request["recommend_1tx_savings_threshold_wei"]
-                ),
-            },
+            "parameters": params_body,
             "capacity_diagnostics": py_report["capacity_diagnostics"],
             "per_surge_results": py_report["per_surge_results"],
             "summary": py_report["summary"],
@@ -1208,9 +1252,11 @@ def _run_anti_self_bid_ledger_checks(
     bribe_share_bps: int,
     plan: Mapping[str, Any],
     strategies: Mapping[str, Mapping[str, Any]],
-    ekubo_0d_gas: int,
-    wsteth_two_hop_0d_gas: int,
-    sequential_2tx_gas: int,
+    ekubo_single_gas: int,
+    wsteth_single_gas: int,
+    dual_tx1_gas: int,
+    dual_tx2_gas: int,
+    dual_2tx_gas: int,
     leg2_venue: str,
     leg2_pool_id: str,
     ws_single_leg2_venue: str,
@@ -1252,7 +1298,7 @@ def _run_anti_self_bid_ledger_checks(
             pool_ids=(EKUBO_ETH_RETH_POOL_ID,),
             reth_burn_wei=ek_reth,
             eth_in_wei=ek_eth_in,
-            gas_used=ekubo_0d_gas,
+            gas_used=dual_tx1_gas,
         )
         tx1_dec = arbitrate_reth_burn_routes(
             block_number=block_number,
@@ -1279,7 +1325,7 @@ def _run_anti_self_bid_ledger_checks(
             pool_ids=(EKUBO_ETH_WSTETH_POOL_ID, leg2_pool_id),
             reth_burn_wei=ws_reth,
             eth_in_wei=ws_eth_in,
-            gas_used=wsteth_two_hop_0d_gas,
+            gas_used=dual_tx2_gas,
         )
         tx2_dec = arbitrate_reth_burn_routes(
             block_number=block_number,
@@ -1310,7 +1356,7 @@ def _run_anti_self_bid_ledger_checks(
             pool_ids=(EKUBO_ETH_RETH_POOL_ID,),
             reth_burn_wei=ek_reth,
             eth_in_wei=ek_eth_in,
-            gas_used=ekubo_0d_gas,
+            gas_used=ekubo_single_gas,
         )
         tx1_dec = arbitrate_reth_burn_routes(
             block_number=block_number,
@@ -1338,7 +1384,7 @@ def _run_anti_self_bid_ledger_checks(
             pool_ids=(EKUBO_ETH_WSTETH_POOL_ID, ws_single_leg2_pool_id),
             reth_burn_wei=ws_reth,
             eth_in_wei=ws_eth_in,
-            gas_used=wsteth_two_hop_0d_gas,
+            gas_used=wsteth_single_gas,
         )
         tx2_dec = arbitrate_reth_burn_routes(
             block_number=block_number,
@@ -1392,7 +1438,7 @@ def _run_anti_self_bid_ledger_checks(
                 pool_ids=(EKUBO_ETH_RETH_POOL_ID,),
                 reth_burn_wei=inc_burn,
                 eth_in_wei=int(s_ek["ekubo_eth_in_wei"], 10),
-                gas_used=ekubo_0d_gas,
+                gas_used=ekubo_single_gas,
             )
             inc_inv = 0
         elif inc_route == STRATEGY_WSTETH_TWO_HOP_ONLY:
@@ -1405,7 +1451,7 @@ def _run_anti_self_bid_ledger_checks(
                 pool_ids=(EKUBO_ETH_WSTETH_POOL_ID, ws_single_leg2_pool_id),
                 reth_burn_wei=inc_burn,
                 eth_in_wei=int(s_ws["wsteth_eth_in_wei"], 10),
-                gas_used=wsteth_two_hop_0d_gas,
+                gas_used=wsteth_single_gas,
             )
             inc_inv = 0
         else:
@@ -1461,7 +1507,7 @@ def _run_anti_self_bid_ledger_checks(
             pool_ids=(EKUBO_ETH_RETH_POOL_ID, EKUBO_ETH_WSTETH_POOL_ID, leg2_pool_id),
             reth_burn_wei=dual_burn,
             eth_in_wei=int(s_2tx["total_eth_in_wei"], 10),
-            gas_used=sequential_2tx_gas,
+            gas_used=dual_2tx_gas,
         )
         dual_dec = arbitrate_reth_burn_routes(
             block_number=block_number,
@@ -1556,6 +1602,8 @@ def build_dual_deep_2tx_shadow_bundle(
     ekubo_0d_gas_override: int | None = None,
     wsteth_two_hop_0d_gas_override: int | None = None,
     sequential_2tx_gas_override: int | None = None,
+    ekubo_per_crossed_tick_gas: int = DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
+    wsteth_per_crossed_tick_gas: int = DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
     split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
     reference_timestamp_override: int | None = None,
@@ -1592,6 +1640,19 @@ def build_dual_deep_2tx_shadow_bundle(
     checked_min_profit = _strict_int(
         min_net_profit_wei, "min_net_profit_wei", low=1, high=UINT256_MAX
     )
+    checked_ek_tick_gas = _strict_int(
+        ekubo_per_crossed_tick_gas,
+        "ekubo_per_crossed_tick_gas",
+        low=0,
+        high=MAX_PER_CROSSED_TICK_GAS,
+    )
+    checked_ws_tick_gas = _strict_int(
+        wsteth_per_crossed_tick_gas,
+        "wsteth_per_crossed_tick_gas",
+        low=0,
+        high=MAX_PER_CROSSED_TICK_GAS,
+    )
+    dynamic_tick_gas = checked_ek_tick_gas > 0 or checked_ws_tick_gas > 0
     _strict_bool(allow_python_fallback, "allow_python_fallback")
     _strict_bool(verify_input_sha256, "verify_input_sha256")
     _strict_bool(verify_python_parity, "verify_python_parity")
@@ -1679,6 +1740,8 @@ def build_dual_deep_2tx_shadow_bundle(
         wsteth_two_hop_0d_gas_override=wsteth_two_hop_0d_gas_override,
         sequential_2tx_gas_override=sequential_2tx_gas_override,
         atomic_1tx_counterfactual_gas=DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS,
+        ekubo_per_crossed_tick_gas=checked_ek_tick_gas,
+        wsteth_per_crossed_tick_gas=checked_ws_tick_gas,
         bribe_share_bps=checked_bribe_bps,
         split_grid_steps=checked_grid_steps,
         min_net_profit_wei=checked_min_profit,
@@ -1701,6 +1764,18 @@ def build_dual_deep_2tx_shadow_bundle(
     s_ek = strategies[STRATEGY_EKUBO_DIRECT_ONLY]
     s_ws = strategies[STRATEGY_WSTETH_TWO_HOP_ONLY]
     s_2tx = strategies[STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]
+
+    ek_single_effective_gas = int(s_ek["gas_used"])
+    ws_single_effective_gas = int(s_ws["gas_used"])
+    dual_2tx_effective_gas = int(s_2tx["gas_used"])
+    dual_tx1_effective_gas = ekubo_0d_gas + int(s_2tx["ekubo_ticks_crossed"]) * checked_ek_tick_gas
+    dual_tx2_effective_gas = (
+        wsteth_two_hop_0d_gas + int(s_2tx.get("wsteth_ticks_crossed", 0)) * checked_ws_tick_gas
+    )
+    if dual_2tx_effective_gas != sequential_2tx_gas + (dual_tx1_effective_gas - ekubo_0d_gas) + (
+        dual_tx2_effective_gas - wsteth_two_hop_0d_gas
+    ):
+        raise RuntimeError("internal invariant violated: dynamic 2-tx gas accounting mismatch")
 
     ws_single_venue, ws_single_pid, ws_single_fee, ws_single_ts = _resolve_leg2_pool_spec(
         s_ws.get("wsteth_leg2_venue"), default_v4_venue
@@ -1729,9 +1804,11 @@ def build_dual_deep_2tx_shadow_bundle(
         bribe_share_bps=checked_bribe_bps,
         plan=plan,
         strategies=strategies,
-        ekubo_0d_gas=ekubo_0d_gas,
-        wsteth_two_hop_0d_gas=wsteth_two_hop_0d_gas,
-        sequential_2tx_gas=sequential_2tx_gas,
+        ekubo_single_gas=ek_single_effective_gas,
+        wsteth_single_gas=ws_single_effective_gas,
+        dual_tx1_gas=dual_tx1_effective_gas,
+        dual_tx2_gas=dual_tx2_effective_gas,
+        dual_2tx_gas=dual_2tx_effective_gas,
         leg2_venue=active_leg2_venue,
         leg2_pool_id=active_leg2_pid,
         ws_single_leg2_venue=ws_single_venue,
@@ -1775,7 +1852,7 @@ def build_dual_deep_2tx_shadow_bundle(
             exchange_rate_wad=effective_rate,
             bribe_wei=tx1_bribe,
             deadline=deadline,
-            estimated_gas=ekubo_0d_gas,
+            estimated_gas=dual_tx1_effective_gas,
         )
         tx2 = _build_wsteth_packed_tx(
             tx_index=1,
@@ -1792,10 +1869,10 @@ def build_dual_deep_2tx_shadow_bundle(
             exchange_rate_wad=effective_rate,
             bribe_wei=tx2_bribe,
             deadline=deadline,
-            estimated_gas=wsteth_two_hop_0d_gas,
+            estimated_gas=dual_tx2_effective_gas,
         )
         transactions = [tx1, tx2]
-        total_estimated_gas = sequential_2tx_gas
+        total_estimated_gas = dual_2tx_effective_gas
     elif selected_plan == STRATEGY_EKUBO_DIRECT_ONLY:
         ek_reth = int(plan["ekubo_reth_wei"])
         ek_eth_in = int(s_ek["ekubo_eth_in_wei"], 10)
@@ -1810,10 +1887,10 @@ def build_dual_deep_2tx_shadow_bundle(
             exchange_rate_wad=effective_rate,
             bribe_wei=policy_max_bribe_wei,
             deadline=deadline,
-            estimated_gas=ekubo_0d_gas,
+            estimated_gas=ek_single_effective_gas,
         )
         transactions = [tx1]
-        total_estimated_gas = ekubo_0d_gas
+        total_estimated_gas = ek_single_effective_gas
     elif selected_plan == STRATEGY_WSTETH_TWO_HOP_ONLY:
         ws_reth = int(plan["wsteth_reth_wei"])
         ws_eth_in = int(s_ws["wsteth_eth_in_wei"], 10)
@@ -1835,10 +1912,10 @@ def build_dual_deep_2tx_shadow_bundle(
             exchange_rate_wad=effective_rate,
             bribe_wei=policy_max_bribe_wei,
             deadline=deadline,
-            estimated_gas=wsteth_two_hop_0d_gas,
+            estimated_gas=ws_single_effective_gas,
         )
         transactions = [tx1]
-        total_estimated_gas = wsteth_two_hop_0d_gas
+        total_estimated_gas = ws_single_effective_gas
     elif selected_plan == WINNER_NONE_PROFITABLE:
         skip_reason = "no_profitable_plan"
     else:
@@ -1888,6 +1965,26 @@ def build_dual_deep_2tx_shadow_bundle(
         "total_compute_us": total_compute_us,
     }
 
+    parameters_doc: dict[str, Any] = {
+        "surge_deposit_eth_wei": dep,
+        "base_fee_wei": effective_base_fee,
+        "executor_address": norm_executor,
+        "executor_shadow_placeholder": is_shadow_placeholder,
+        "deadline_offset_s": checked_deadline_offset,
+        "slippage_bps": checked_slippage_bps,
+        "bribe_share_bps": checked_bribe_bps,
+        "split_grid_steps": checked_grid_steps,
+        "min_net_profit_wei": checked_min_profit,
+        "ekubo_0d_gas": ekubo_0d_gas,
+        "wsteth_two_hop_0d_gas": wsteth_two_hop_0d_gas,
+        "sequential_2tx_gas": sequential_2tx_gas,
+        "single_tx_best_net_profit_wei": single_tx_best_net_profit_wei,
+        "single_tx_incumbent_route": single_tx_incumbent_route,
+    }
+    if dynamic_tick_gas:
+        parameters_doc["ekubo_per_crossed_tick_gas"] = checked_ek_tick_gas
+        parameters_doc["wsteth_per_crossed_tick_gas"] = checked_ws_tick_gas
+
     body: dict[str, Any] = {
         "schema": SHADOW_BUNDLE_SCHEMA,
         "disclaimer": DISCLAIMER,
@@ -1919,22 +2016,7 @@ def build_dual_deep_2tx_shadow_bundle(
             "rust_result_sha256": plan["rust_result_sha256"],
             "plan_sha256": plan["plan_sha256"],
         },
-        "parameters": {
-            "surge_deposit_eth_wei": dep,
-            "base_fee_wei": effective_base_fee,
-            "executor_address": norm_executor,
-            "executor_shadow_placeholder": is_shadow_placeholder,
-            "deadline_offset_s": checked_deadline_offset,
-            "slippage_bps": checked_slippage_bps,
-            "bribe_share_bps": checked_bribe_bps,
-            "split_grid_steps": checked_grid_steps,
-            "min_net_profit_wei": checked_min_profit,
-            "ekubo_0d_gas": ekubo_0d_gas,
-            "wsteth_two_hop_0d_gas": wsteth_two_hop_0d_gas,
-            "sequential_2tx_gas": sequential_2tx_gas,
-            "single_tx_best_net_profit_wei": single_tx_best_net_profit_wei,
-            "single_tx_incumbent_route": single_tx_incumbent_route,
-        },
+        "parameters": parameters_doc,
         "plan": plan,
         "anti_self_bid_ledger": anti_self_bid_ledger,
         "shadow_bundle": shadow_bundle,
@@ -1964,7 +2046,8 @@ def _verify_ekubo_tx(
     expected_deadline: int,
     expected_slippage_bps: int,
     expected_rate: int,
-    expected_gas: int,
+    base_gas: int,
+    per_crossed_tick_gas: int,
 ) -> bool:
     if not isinstance(tx, Mapping) or set(tx.keys()) != _EKUBO_TX_KEYS:
         return False
@@ -1992,7 +2075,11 @@ def _verify_ekubo_tx(
         or not _is_nonneg_int(tx["min_net_eth_after_bribe_wei"])
         or tx["min_net_eth_after_bribe_wei"] > ATOMIC_EKUBO_PACKED_MAX_UINT64
         or tx["deadline"] != expected_deadline
-        or tx["estimated_gas"] != expected_gas
+        or not _is_valid_effective_tx_gas(
+            tx["estimated_gas"],
+            base_gas=base_gas,
+            per_crossed_tick_gas=per_crossed_tick_gas,
+        )
         or tx["sqrt_ratio_limit"] != DEFAULT_EKUBO_SQRT_RATIO_LIMIT
         or tx["skip_ahead"] != 0
         or type(tx["skip_ahead"]) is not int
@@ -2010,6 +2097,8 @@ def _verify_ekubo_tx(
     if tx["eth_redeemed_wei"] != (tx["reth_amount_wei"] * expected_rate) // WAD:
         return False
     if tx["expected_gross_profit_wei"] != tx["eth_redeemed_wei"] - tx["quoted_eth_in_wei"]:
+        return False
+    if tx["bribe_wei"] > max(0, tx["expected_gross_profit_wei"]):
         return False
     expected_min_net = _compute_min_net_eth_after_bribe(
         eth_redeemed_wei=tx["eth_redeemed_wei"],
@@ -2072,7 +2161,8 @@ def _verify_wsteth_tx(
     expected_deadline: int,
     expected_slippage_bps: int,
     expected_rate: int,
-    expected_gas: int,
+    base_gas: int,
+    per_crossed_tick_gas: int,
     expected_tx2_pools: list[str],
 ) -> bool:
     if not isinstance(tx, Mapping) or set(tx.keys()) != _WSTETH_TX_KEYS:
@@ -2116,7 +2206,11 @@ def _verify_wsteth_tx(
         or not _is_nonneg_int(tx["min_net_eth_after_bribe_wei"])
         or tx["min_net_eth_after_bribe_wei"] > ATOMIC_WSTETH_TWO_HOP_PACKED_MAX_UINT64
         or tx["deadline"] != expected_deadline
-        or tx["estimated_gas"] != expected_gas
+        or not _is_valid_effective_tx_gas(
+            tx["estimated_gas"],
+            base_gas=base_gas,
+            per_crossed_tick_gas=per_crossed_tick_gas,
+        )
         or tx["ekubo_sqrt_ratio_limit"] != DEFAULT_EKUBO_SQRT_RATIO_LIMIT
         or tx["univ4_sqrt_price_limit_x96"] != DEFAULT_UNIV4_SQRT_PRICE_LIMIT_X96
         or not (
@@ -2140,6 +2234,8 @@ def _verify_wsteth_tx(
     if tx["eth_redeemed_wei"] != (tx["reth_amount_wei"] * expected_rate) // WAD:
         return False
     if tx["expected_gross_profit_wei"] != tx["eth_redeemed_wei"] - tx["quoted_eth_in_wei"]:
+        return False
+    if tx["bribe_wei"] > max(0, tx["expected_gross_profit_wei"]):
         return False
     expected_min_net = _compute_min_net_eth_after_bribe(
         eth_redeemed_wei=tx["eth_redeemed_wei"],
@@ -2271,8 +2367,30 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
 
     # 2. parameters
     params = payload["parameters"]
-    if not isinstance(params, Mapping) or set(params.keys()) != _PARAMETERS_KEYS:
+    if not isinstance(params, Mapping):
         return False
+    param_keys = set(params.keys())
+    if param_keys == _PARAMETERS_KEYS:
+        dynamic_tick_gas = False
+    elif param_keys == _PARAMETERS_KEYS_DYNAMIC_TICK_GAS:
+        dynamic_tick_gas = True
+    else:
+        return False
+    ek_tick_gas = 0
+    ws_tick_gas = 0
+    if dynamic_tick_gas:
+        raw_ek_tg = params["ekubo_per_crossed_tick_gas"]
+        raw_ws_tg = params["wsteth_per_crossed_tick_gas"]
+        if (
+            type(raw_ek_tg) is not int
+            or not (0 <= raw_ek_tg <= MAX_PER_CROSSED_TICK_GAS)
+            or type(raw_ws_tg) is not int
+            or not (0 <= raw_ws_tg <= MAX_PER_CROSSED_TICK_GAS)
+            or (raw_ek_tg == 0 and raw_ws_tg == 0)
+        ):
+            return False
+        ek_tick_gas = raw_ek_tg
+        ws_tick_gas = raw_ws_tg
     raw_exec = params["executor_address"]
     if type(raw_exec) is not str:
         return False
@@ -2466,7 +2584,7 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
             or bundle["bribe_allocation_policy"]
             not in (BRIBE_POLICY_TX2_FULL, BRIBE_POLICY_TX2_SOLVENT_SPLIT)
             or bundle["total_calldata_bytes"] != DUAL_2TX_TOTAL_CALLDATA_BYTES
-            or bundle["total_estimated_gas"] != params["sequential_2tx_gas"]
+            or not _is_pos_int(bundle["total_estimated_gas"])
         ):
             return False
         if not _verify_ekubo_tx(
@@ -2478,7 +2596,8 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
             expected_deadline=blk["deadline"],
             expected_slippage_bps=params["slippage_bps"],
             expected_rate=blk["exchange_rate_wad"],
-            expected_gas=params["ekubo_0d_gas"],
+            base_gas=params["ekubo_0d_gas"],
+            per_crossed_tick_gas=ek_tick_gas,
         ):
             return False
         if not _verify_wsteth_tx(
@@ -2490,9 +2609,17 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
             expected_deadline=blk["deadline"],
             expected_slippage_bps=params["slippage_bps"],
             expected_rate=blk["exchange_rate_wad"],
-            expected_gas=params["wsteth_two_hop_0d_gas"],
+            base_gas=params["wsteth_two_hop_0d_gas"],
+            per_crossed_tick_gas=ws_tick_gas,
             expected_tx2_pools=tx2_pools,
         ):
+            return False
+        expected_total_gas = (
+            params["sequential_2tx_gas"]
+            + (txs[0]["estimated_gas"] - params["ekubo_0d_gas"])
+            + (txs[1]["estimated_gas"] - params["wsteth_two_hop_0d_gas"])
+        )
+        if bundle["total_estimated_gas"] != expected_total_gas:
             return False
         if bundle["bribe_allocation_policy"] == BRIBE_POLICY_TX2_FULL and txs[0]["bribe_wei"] != 0:
             return False
@@ -2504,7 +2631,7 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
             or bundle["skip_reason"] is not None
             or bundle["bribe_allocation_policy"] != BRIBE_POLICY_SINGLE_TX
             or bundle["total_calldata_bytes"] != ATOMIC_EKUBO_PACKED_CALLDATA_BYTES
-            or bundle["total_estimated_gas"] != params["ekubo_0d_gas"]
+            or not _is_pos_int(bundle["total_estimated_gas"])
         ):
             return False
         if not _verify_ekubo_tx(
@@ -2516,8 +2643,11 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
             expected_deadline=blk["deadline"],
             expected_slippage_bps=params["slippage_bps"],
             expected_rate=blk["exchange_rate_wad"],
-            expected_gas=params["ekubo_0d_gas"],
+            base_gas=params["ekubo_0d_gas"],
+            per_crossed_tick_gas=ek_tick_gas,
         ):
+            return False
+        if bundle["total_estimated_gas"] != txs[0]["estimated_gas"]:
             return False
         if txs[0]["bribe_wei"] != bundle["policy_max_bribe_wei"]:
             return False
@@ -2527,7 +2657,7 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
             or bundle["skip_reason"] is not None
             or bundle["bribe_allocation_policy"] != BRIBE_POLICY_SINGLE_TX
             or bundle["total_calldata_bytes"] != ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES
-            or bundle["total_estimated_gas"] != params["wsteth_two_hop_0d_gas"]
+            or not _is_pos_int(bundle["total_estimated_gas"])
         ):
             return False
         if not _verify_wsteth_tx(
@@ -2539,9 +2669,12 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
             expected_deadline=blk["deadline"],
             expected_slippage_bps=params["slippage_bps"],
             expected_rate=blk["exchange_rate_wad"],
-            expected_gas=params["wsteth_two_hop_0d_gas"],
+            base_gas=params["wsteth_two_hop_0d_gas"],
+            per_crossed_tick_gas=ws_tick_gas,
             expected_tx2_pools=tx2_pools,
         ):
+            return False
+        if bundle["total_estimated_gas"] != txs[0]["estimated_gas"]:
             return False
         if txs[0]["bribe_wei"] != bundle["policy_max_bribe_wei"]:
             return False
@@ -2571,6 +2704,33 @@ def verify_dual_deep_2tx_shadow_bundle_report(payload: object) -> bool:
     if txs:
         expected_bundle_sha = sha256_hex(canonical_json([tx["calldata_sha256"] for tx in txs]))
         if bundle["bundle_calldata_sha256"] != expected_bundle_sha:
+            return False
+
+        gas_cost_wei = bundle["total_estimated_gas"] * params["base_fee_wei"]
+        if selected_plan == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX:
+            joint_redeemed = (bundle["total_reth_amount_wei"] * blk["exchange_rate_wad"]) // WAD
+            expected_net = joint_redeemed - bundle["total_quoted_eth_in_wei"] - gas_cost_wei
+            if (
+                plan.get("selected_net_profit_wei") != expected_net
+                or plan.get("dual_2tx_net_profit_wei") != expected_net
+                or expected_net < params["min_net_profit_wei"]
+            ):
+                return False
+        else:
+            expected_net = (
+                bundle["total_eth_redeemed_wei"] - bundle["total_quoted_eth_in_wei"] - gas_cost_wei
+            )
+            if (
+                plan.get("selected_net_profit_wei") != expected_net
+                or plan.get("incumbent_single_tx_net_profit_wei") != expected_net
+                or expected_net < params["min_net_profit_wei"]
+            ):
+                return False
+        expected_bribe = min(
+            max(0, expected_net - params["min_net_profit_wei"]),
+            (expected_net * params["bribe_share_bps"]) // BPS_SCALE,
+        )
+        if plan["policy_max_bribe_wei"] != expected_bribe:
             return False
 
     # 7. telemetry
@@ -2710,6 +2870,21 @@ def render_dual_deep_2tx_shadow_bundle_markdown(report: Mapping[str, Any]) -> st
         ),
         f"| Bribe Allocation Policy | `{bundle['bribe_allocation_policy']}` |",
         f"| Total Bribe | `{_fmt_eth(bundle['total_bribe_wei'])} ETH` |",
+        *(
+            (
+                (
+                    f"| Dynamic Cross-Tick Gas Calibration | "
+                    f"Ekubo `+{params['ekubo_per_crossed_tick_gas']:,} gas/tick`, "
+                    f"wstETH `+{params['wsteth_per_crossed_tick_gas']:,} gas/tick` |"
+                ),
+                (
+                    f"| Total Estimated Gas | `{bundle['total_estimated_gas']:,}` "
+                    f"(base 2-tx `{params['sequential_2tx_gas']:,}`) |"
+                ),
+            )
+            if "ekubo_per_crossed_tick_gas" in params
+            else ()
+        ),
         f"| Total Calldata Bytes | `{bundle['total_calldata_bytes']} B` |",
         f"| Bundle Calldata SHA-256 | `{bundle['bundle_calldata_sha256']}` |",
         f"| Skip Reason | `{bundle['skip_reason']}` |",

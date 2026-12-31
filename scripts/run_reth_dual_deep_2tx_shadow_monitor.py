@@ -80,9 +80,12 @@ from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     DEFAULT_BRIBE_SHARE_BPS,
+    DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
     DEFAULT_MIN_NET_PROFIT_WEI,
     DEFAULT_SPLIT_GRID_STEPS,
+    DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
     EXTERNAL_SINGLE_TX_INCUMBENT,
+    MAX_PER_CROSSED_TICK_GAS,
     MAX_SPLIT_GRID_STEPS,
     MIN_SPLIT_GRID_STEPS,
     RustDualDeep2TxBridge,
@@ -308,6 +311,15 @@ def _signed_int_arg(text: str) -> int:
     if not body or not body.isdigit():
         raise argparse.ArgumentTypeError(f"expected base-10 integer, got {text!r}")
     return int(text, 10)
+
+
+def _per_crossed_tick_gas_arg(text: str) -> int:
+    value = _nonneg_int_arg(text)
+    if value > MAX_PER_CROSSED_TICK_GAS:
+        raise argparse.ArgumentTypeError(
+            f"expected integer in 0..{MAX_PER_CROSSED_TICK_GAS}, got {text!r}"
+        )
+    return value
 
 
 def parse_csv_nonneg_int_list(raw: str, *, name: str) -> tuple[int, ...]:
@@ -847,6 +859,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Minimum net profit floor in wei (default: {DEFAULT_MIN_NET_PROFIT_WEI}).",
     )
     parser.add_argument(
+        "--ekubo-per-crossed-tick-gas",
+        type=_per_crossed_tick_gas_arg,
+        default=DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
+        help=(
+            "Optional dynamic gas added per crossed Ekubo tick for live shadow bundles "
+            f"(0..{MAX_PER_CROSSED_TICK_GAS}, default: {DEFAULT_EKUBO_PER_CROSSED_TICK_GAS})."
+        ),
+    )
+    parser.add_argument(
+        "--wsteth-per-crossed-tick-gas",
+        type=_per_crossed_tick_gas_arg,
+        default=DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
+        help=(
+            "Optional dynamic gas added per crossed wstETH two-hop tick for live shadow bundles "
+            f"(0..{MAX_PER_CROSSED_TICK_GAS}, default: {DEFAULT_WSTETH_PER_CROSSED_TICK_GAS})."
+        ),
+    )
+    parser.add_argument(
         "--single-tx-best-net-profit-wei",
         type=_signed_int_arg,
         default=None,
@@ -956,6 +986,12 @@ def _capture_and_build_live_bundle(
         bribe_share_bps=args.bribe_share_bps,
         single_tx_best_net_profit_wei=args.single_tx_best_net_profit_wei,
         single_tx_incumbent_route=args.single_tx_incumbent_route,
+        ekubo_per_crossed_tick_gas=getattr(
+            args, "ekubo_per_crossed_tick_gas", DEFAULT_EKUBO_PER_CROSSED_TICK_GAS
+        ),
+        wsteth_per_crossed_tick_gas=getattr(
+            args, "wsteth_per_crossed_tick_gas", DEFAULT_WSTETH_PER_CROSSED_TICK_GAS
+        ),
         split_grid_steps=args.split_grid_steps,
         min_net_profit_wei=args.min_net_profit_wei,
         verify_input_sha256=True,
@@ -1174,6 +1210,27 @@ def _execute_cli_with_metadata(
         )
     if not (0 <= args.poll_interval_s <= MAX_POLL_INTERVAL_S):
         raise ValueError(f"--poll-interval-s must be in 0..{MAX_POLL_INTERVAL_S}")
+
+    ekubo_per_crossed_tick_gas = getattr(
+        args, "ekubo_per_crossed_tick_gas", DEFAULT_EKUBO_PER_CROSSED_TICK_GAS
+    )
+    wsteth_per_crossed_tick_gas = getattr(
+        args, "wsteth_per_crossed_tick_gas", DEFAULT_WSTETH_PER_CROSSED_TICK_GAS
+    )
+    if type(ekubo_per_crossed_tick_gas) is not int or not (
+        0 <= ekubo_per_crossed_tick_gas <= MAX_PER_CROSSED_TICK_GAS
+    ):
+        raise ValueError(
+            f"--ekubo-per-crossed-tick-gas must be an integer in "
+            f"0..{MAX_PER_CROSSED_TICK_GAS}, got {ekubo_per_crossed_tick_gas!r}"
+        )
+    if type(wsteth_per_crossed_tick_gas) is not int or not (
+        0 <= wsteth_per_crossed_tick_gas <= MAX_PER_CROSSED_TICK_GAS
+    ):
+        raise ValueError(
+            f"--wsteth-per-crossed-tick-gas must be an integer in "
+            f"0..{MAX_PER_CROSSED_TICK_GAS}, got {wsteth_per_crossed_tick_gas!r}"
+        )
 
     surge_deposit_eth_wei = parse_decimal_scaled_int(
         args.surge_eth, decimals=18, name="--surge-eth"
