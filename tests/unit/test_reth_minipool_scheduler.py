@@ -4,7 +4,7 @@ import copy
 import os
 import statistics
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +40,7 @@ from oasis_agent.fastpath.reth_burn_arbiter import (
     WAD,
 )
 from oasis_agent.fastpath.reth_minipool_scheduler import (
+    ACTIVE_MINIPOOL_SCAN_SCHEMA,
     DEFAULT_ADDITIONAL_MINIPOOL_DISTRIBUTE_GAS,
     DEFAULT_BATCH_GAS_PROFILE,
     DEFAULT_EKUBO_0D_GAS,
@@ -51,8 +52,11 @@ from oasis_agent.fastpath.reth_minipool_scheduler import (
     DEFAULT_MINIPOOL_DISTRIBUTE_GAS,
     DEFAULT_WSTETH_0D_GAS,
     DEFAULT_WSTETH_PACKED_TO_STRUCT_OVERHEAD_GAS,
+    HETEROGENEOUS_INFLOW_SCHEDULE_SCHEMA,
+    INFLOW_SOURCE_KINDS,
     MAX_BASE_SWEEP_SIZES,
     MAX_FIRST_MINIPOOL_GAS_STEP,
+    MAX_HETEROGENEOUS_EXACT_SEARCH_POOL,
     MAX_MINIPOOL_GAS_COST,
     MAX_PROFILE_OVERHEAD_GAS,
     MAX_SCHEDULABLE_MINIPOOLS,
@@ -60,16 +64,37 @@ from oasis_agent.fastpath.reth_minipool_scheduler import (
     MINIPOOL_BATCH_SCHEDULE_SCHEMA,
     PBS_DRILL_SCHEMA,
     RUST_SIZE_SWEEP_SCHEMA,
+    SATURN_INFLOW_SCAN_SCHEMA,
+    WAVE47_EKUBO_0D_CANONICAL_GAS,
+    WAVE47_INVENTORY_0D_RAW_FALLBACK_GAS,
+    WAVE47_MEGAPOOL_1D_GAS,
+    WAVE47_V3_MINIPOOL_1D_GAS,
+    WAVE47_V3_MINIPOOL_COLD_OVERHEAD_GAS,
+    WAVE47_V3_MINIPOOL_MARGINAL_GAS,
+    WAVE47_WSTETH_0D_CANONICAL_GAS,
+    WAVE48_CANONICAL_BATCH_GAS_PROFILE,
+    WAVE48_MEGAPOOL_COLD_OVERHEAD_GAS,
+    WAVE48_MEGAPOOL_MARGINAL_GAS,
+    WAVE48_NODE_DISTRIBUTOR_1D_GAS,
+    WAVE48_NODE_DISTRIBUTOR_COLD_OVERHEAD_GAS,
+    WAVE48_NODE_DISTRIBUTOR_MARGINAL_GAS,
     ZERO_ADDRESS,
     BatchEvaluationPoint,
     BatchGasProfile,
     DistributableMinipool,
+    HeterogeneousBatchEvaluationPoint,
+    HeterogeneousInflowScheduleResult,
+    InflowSourceKind,
     MinipoolBatchScheduleResult,
+    candidates_from_active_minipool_scan_report,
+    candidates_from_saturn_scan_report,
     gas_profile_from_pbs_drill_report,
     make_rust_size_sweep_batch_evaluator,
     rank_distributable_minipools,
+    schedule_heterogeneous_inflow_batch,
     schedule_minipool_burn_batch,
     select_call_style_for_route_and_k,
+    verify_heterogeneous_inflow_schedule,
     verify_minipool_batch_schedule,
 )
 from oasis_agent.fastpath.reth_wsteth_hop import UNIV4_POOL_MANAGER, WSTETH_TOKEN
@@ -2541,3 +2566,1017 @@ def test_real_rust_bridge_dual_tier_cutoff_vs_legacy_18500(
     assert true_res.evaluations_by_k[2].marginal_net_profit_delta_wei < 0
     assert verify_minipool_batch_schedule(legacy_res.to_dict()) is True
     assert verify_minipool_batch_schedule(true_res.to_dict()) is True
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 48 Heterogeneous 3-Class Gas Curve, Exact Subset Search & Scan Loaders
+# ---------------------------------------------------------------------------
+
+
+def _build_sealed_wave48_pbs_drill_report(
+    *,
+    inflow_kind: InflowSourceKind | None,
+    inv_0d: int,
+    inv_1d: int,
+    inv_2d: int | None,
+    ekubo_0d: int = WAVE47_EKUBO_0D_CANONICAL_GAS,
+    ekubo_benchmarked: bool = True,
+    wsteth_0d: int = WAVE47_WSTETH_0D_CANONICAL_GAS,
+    wsteth_benchmarked: bool = True,
+    extra_provenance_kinds: Sequence[str | None] = (),
+) -> dict[str, Any]:
+    emp_1d = inv_1d - inv_0d
+    base = _build_sealed_pbs_drill_report(
+        inv_0d=inv_0d,
+        inv_1d=inv_1d,
+        inv_2d=inv_2d,
+        ekubo_0d=ekubo_0d,
+        ekubo_1d=ekubo_0d + emp_1d,
+        ekubo_benchmarked=ekubo_benchmarked,
+        ekubo_passed=ekubo_benchmarked,
+        wsteth_0d=wsteth_0d,
+        wsteth_1d=wsteth_0d + emp_1d,
+        wsteth_benchmarked=wsteth_benchmarked,
+        wsteth_passed=wsteth_benchmarked,
+    )
+    prov_entries: list[dict[str, Any]] = [
+        {
+            "address": _mp_addr(900),
+            "canonical_inflow_kind": inflow_kind,
+            "is_canonical_rocket_inflow": inflow_kind is not None,
+            "uses_distribute_noarg": inflow_kind in ("megapool", "node_distributor"),
+        }
+    ]
+    if inv_2d is not None and not extra_provenance_kinds:
+        prov_entries.append(
+            {
+                "address": _mp_addr(901),
+                "canonical_inflow_kind": inflow_kind,
+                "is_canonical_rocket_inflow": inflow_kind is not None,
+                "uses_distribute_noarg": inflow_kind in ("megapool", "node_distributor"),
+            }
+        )
+    for offset, extra_kind in enumerate(extra_provenance_kinds, start=1):
+        prov_entries.append(
+            {
+                "address": _mp_addr(910 + offset),
+                "canonical_inflow_kind": extra_kind,
+                "is_canonical_rocket_inflow": extra_kind is not None,
+                "uses_distribute_noarg": extra_kind in ("megapool", "node_distributor"),
+            }
+        )
+    base["fork_provenance"] = {
+        "chain_id": 1,
+        "hardfork": "osaka",
+        "fork_block_number": 26_744_310,
+        "minipools_provenance": prov_entries,
+    }
+    return _reseal_pbs_drill_report(base)
+
+
+def _build_sealed_saturn_scan_report(
+    candidates: list[dict[str, Any]],
+    *,
+    total_override: int | None = None,
+) -> dict[str, Any]:
+    evidence = [
+        {
+            "id": 1,
+            "stage": "phase0_head",
+            "method": "eth_chainId",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"req:1"),
+            "response_sha256": sha256_hex(b"resp:1"),
+        }
+    ]
+    body: dict[str, Any] = {
+        "schema": SATURN_INFLOW_SCAN_SCHEMA,
+        "provenance": {
+            "chain_id": 1,
+            "block_number": 26_744_310,
+            "block_hash": "0x" + "ab" * 32,
+            "block_timestamp": 1_798_000_000,
+            "rpc_url_redacted": "https://ethereum-rpc.publicnode.com",
+            "requests_used": 1,
+            "rpc_cost_usd_micros": 0,
+            "evidence_count": len(evidence),
+            "evidence_digest_sha256": sha256_hex(canonical_json(evidence)),
+            "scan_mode": "all",
+            "megapool_gas_cost": WAVE47_MEGAPOOL_1D_GAS,
+            "node_distributor_gas_cost": WAVE48_NODE_DISTRIBUTOR_1D_GAS,
+        },
+        "protocol_state": {
+            "reth_total_collateral_wei": str(10**18),
+            "reth_exchange_rate_wad": str(RATE_WAD),
+            "deposit_pool_balance_wei": "0",
+            "deposit_pool_excess_wei": "0",
+            "total_nodes_onchain": 4_177,
+            "nodes_scanned": 4_177,
+        },
+        "summary": {
+            "total_distributable_candidates": (
+                len(candidates) if total_override is None else total_override
+            ),
+            "total_protocol_share_eth_wei": str(
+                sum(int(str(c["protocol_share_eth_wei"]), 10) for c in candidates)
+            ),
+        },
+        "candidates": candidates,
+        "evidence": evidence,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    return {**body, "report_sha256": sha256_hex(canonical_json(body))}
+
+
+def _build_sealed_active_minipool_scan_report(
+    top_candidates: list[dict[str, Any]],
+) -> dict[str, Any]:
+    evidence = [
+        {
+            "id": 1,
+            "stage": "chain_id",
+            "method": "eth_chainId",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"mp_req:1"),
+            "response_sha256": sha256_hex(b"mp_resp:1"),
+        }
+    ]
+    body: dict[str, Any] = {
+        "schema": ACTIVE_MINIPOOL_SCAN_SCHEMA,
+        "provenance": {
+            "chain_id": 1,
+            "rpc_url_redacted": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26_744_310,
+            "block_hash": "0x" + "cd" * 32,
+            "block_timestamp": 1_798_000_000,
+            "requests_used": 1,
+            "rpc_cost_usd_micros": 0,
+            "evidence_count": 1,
+            "evidence_digest_sha256": sha256_hex(canonical_json(evidence)),
+        },
+        "network_state": {
+            "total_minipools_on_chain": 20_000,
+            "staking_minipools_on_chain": 15_000,
+            "exchange_rate_wad": str(RATE_WAD),
+        },
+        "scan_summary": {
+            "eligible_rewards_only_count": len(top_candidates),
+        },
+        "top_candidates": top_candidates,
+        "evidence": evidence,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    return {**body, "report_sha256": sha256_hex(canonical_json(body))}
+
+
+def test_wave48_empirical_constants_source_kinds_and_heterogeneous_batch_gas() -> None:
+    """Verify exact Wave 47/48 Osaka 3-class gas constants, ``for_source_kind``, and
+    ``BatchGasProfile.heterogeneous_batch_gas`` single-payment cold-overhead accounting."""
+    assert INFLOW_SOURCE_KINDS == ("minipool_v3", "minipool_legacy", "megapool", "node_distributor")
+    assert WAVE47_INVENTORY_0D_RAW_FALLBACK_GAS == 147_104
+    assert WAVE47_EKUBO_0D_CANONICAL_GAS == 192_718
+    assert WAVE47_WSTETH_0D_CANONICAL_GAS == 264_322
+    assert WAVE47_V3_MINIPOOL_1D_GAS == 49_607
+    assert WAVE47_V3_MINIPOOL_MARGINAL_GAS == 42_731
+    assert WAVE47_V3_MINIPOOL_COLD_OVERHEAD_GAS == 6_876
+    assert WAVE47_V3_MINIPOOL_MARGINAL_GAS + WAVE47_V3_MINIPOOL_COLD_OVERHEAD_GAS == 49_607
+    assert WAVE47_MEGAPOOL_1D_GAS == 154_142
+    assert WAVE48_MEGAPOOL_MARGINAL_GAS == 99_254
+    assert WAVE48_MEGAPOOL_COLD_OVERHEAD_GAS == 54_888
+    assert WAVE48_MEGAPOOL_MARGINAL_GAS + WAVE48_MEGAPOOL_COLD_OVERHEAD_GAS == 154_142
+    assert WAVE48_NODE_DISTRIBUTOR_1D_GAS == 170_405
+    assert WAVE48_NODE_DISTRIBUTOR_MARGINAL_GAS == 118_817
+    assert WAVE48_NODE_DISTRIBUTOR_COLD_OVERHEAD_GAS == 51_588
+    assert WAVE48_NODE_DISTRIBUTOR_MARGINAL_GAS + WAVE48_NODE_DISTRIBUTOR_COLD_OVERHEAD_GAS == (
+        170_405
+    )
+
+    profile = BatchGasProfile.wave48_canonical_profile()
+    assert profile == WAVE48_CANONICAL_BATCH_GAS_PROFILE
+    assert profile.inventory_0d_gas == 147_104
+    assert profile.ekubo_0d_gas == 192_718
+    assert profile.wsteth_0d_gas == 264_322
+    assert profile.marginal_gas_for_source_kind("minipool_v3") == 42_731
+    assert profile.cold_overhead_for_source_kind("minipool_v3") == 6_876
+    assert profile.first_call_gas_for_source_kind("minipool_v3") == 49_607
+    assert profile.marginal_gas_for_source_kind("minipool_legacy") == 42_731
+    assert profile.cold_overhead_for_source_kind("minipool_legacy") == 6_876
+    assert profile.marginal_gas_for_source_kind("megapool") == 99_254
+    assert profile.cold_overhead_for_source_kind("megapool") == 54_888
+    assert profile.first_call_gas_for_source_kind("megapool") == 154_142
+    assert profile.marginal_gas_for_source_kind("node_distributor") == 118_817
+    assert profile.cold_overhead_for_source_kind("node_distributor") == 51_588
+    assert profile.first_call_gas_for_source_kind("node_distributor") == 170_405
+    _assert_no_floats(profile.to_dict())
+
+    v3_a = DistributableMinipool.for_source_kind(
+        _mp_addr(501), WAD, 500_000_000_000_000_000, source_kind="minipool_v3"
+    )
+    v3_b = DistributableMinipool.for_source_kind(
+        _mp_addr(502), WAD, 400_000_000_000_000_000, source_kind="minipool_legacy"
+    )
+    mp_a = DistributableMinipool.for_source_kind(
+        _mp_addr(503), WAD, 600_000_000_000_000_000, source_kind="megapool"
+    )
+    mp_b = DistributableMinipool.for_source_kind(
+        _mp_addr(504), WAD, 550_000_000_000_000_000, source_kind="megapool"
+    )
+    nd_a = DistributableMinipool.for_source_kind(
+        _mp_addr(505), WAD, 700_000_000_000_000_000, source_kind="node_distributor"
+    )
+    nd_b = DistributableMinipool.for_source_kind(
+        _mp_addr(506), WAD, 650_000_000_000_000_000, source_kind="node_distributor"
+    )
+    assert v3_a.gas_cost == 42_731 and v3_a.source_kind == "minipool_v3"
+    assert v3_b.gas_cost == 42_731 and v3_b.source_kind == "minipool_legacy"
+    assert mp_a.gas_cost == 99_254 and mp_a.source_kind == "megapool"
+    assert nd_a.gas_cost == 118_817 and nd_a.source_kind == "node_distributor"
+    assert v3_a.to_dict()["source_kind"] == "minipool_v3"
+    assert mp_a.to_dict()["source_kind"] == "megapool"
+
+    # Empty batch = 0
+    assert profile.heterogeneous_batch_gas(()) == 0
+    # Homogeneous minipool_v3 matches minipool_batch_gas identically
+    assert (
+        profile.heterogeneous_batch_gas((v3_a,))
+        == 49_607
+        == profile.minipool_batch_gas(1, (v3_a.gas_cost,))
+    )
+    # minipool_v3 + minipool_legacy share first_minipool_cold_overhead_gas ONCE
+    assert profile.heterogeneous_batch_gas((v3_a, v3_b)) == 42_731 + 42_731 + 6_876 == 92_338
+    assert profile.heterogeneous_batch_gas((v3_a, v3_b)) == profile.minipool_batch_gas(
+        2, (v3_a.gas_cost, v3_b.gas_cost)
+    )
+    # 1d & 2d Megapool exact Osaka measurements (154,142 -> 253,396)
+    assert profile.heterogeneous_batch_gas((mp_a,)) == 154_142
+    assert profile.heterogeneous_batch_gas((mp_a, mp_b)) == 154_142 + 99_254 == 253_396
+    # 1d & 2d NodeDistributor exact Osaka measurements (170,405 -> 289,222)
+    assert profile.heterogeneous_batch_gas((nd_a,)) == 170_405
+    assert profile.heterogeneous_batch_gas((nd_a, nd_b)) == 170_405 + 118_817 == 289_222
+    # 3-class mixed batch pays each class's cold overhead exactly ONCE
+    assert profile.heterogeneous_batch_gas((v3_a, mp_a, nd_a)) == 49_607 + 154_142 + 170_405
+    # 2 of each class pays each cold overhead ONCE + 6 marginals
+    assert profile.heterogeneous_batch_gas((v3_a, v3_b, mp_a, mp_b, nd_a, nd_b)) == (
+        92_338 + 253_396 + 289_222
+    )
+
+    # Validation guards
+    with pytest.raises(ValueError, match="source_kind"):
+        DistributableMinipool(
+            _mp_addr(510),
+            WAD,
+            WAD,
+            source_kind="smoothing_pool",  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="BatchGasProfile"):
+        DistributableMinipool.for_source_kind(
+            _mp_addr(510),
+            WAD,
+            WAD,
+            source_kind="megapool",
+            gas_profile={"megapool_marginal_gas": 99_254},  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="sequence"):
+        profile.heterogeneous_batch_gas("bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="MAX_SCHEDULABLE_MINIPOOLS"):
+        profile.heterogeneous_batch_gas(tuple(v3_a for _ in range(9)))
+    with pytest.raises(TypeError, match="DistributableMinipool"):
+        profile.heterogeneous_batch_gas(["bad"])  # type: ignore[list-item]
+
+
+def test_batch_gas_profile_from_pbs_drill_reports_composition_and_fail_closed() -> None:
+    """Compose all 3 empirical Osaka Anvil drills into one unified ``BatchGasProfile`` and
+    verify fail-closed rejection on wrong/missing/mixed ``canonical_inflow_kind``."""
+    v3_drill = _build_sealed_wave48_pbs_drill_report(
+        inflow_kind="minipool_v3",
+        inv_0d=147_104,
+        inv_1d=196_711,  # +49_607
+        inv_2d=239_442,  # +42_731 marginal, cold 6_876
+        ekubo_0d=192_718,
+        wsteth_0d=264_322,
+    )
+    mp_drill = _build_sealed_wave48_pbs_drill_report(
+        inflow_kind="megapool",
+        inv_0d=147_873,
+        inv_1d=302_015,  # +154_142
+        inv_2d=401_269,  # +99_254 marginal, cold 54_888
+        ekubo_0d=192_750,
+        wsteth_0d=264_350,
+    )
+    nd_drill = _build_sealed_wave48_pbs_drill_report(
+        inflow_kind="node_distributor",
+        inv_0d=147_873,
+        inv_1d=318_278,  # +170_405
+        inv_2d=437_095,  # +118_817 marginal, cold 51_588
+        ekubo_0d=192_780,
+        wsteth_0d=264_380,
+    )
+
+    unified = BatchGasProfile.from_pbs_drill_reports(
+        minipool_report=v3_drill,
+        megapool_report=mp_drill,
+        node_distributor_report=nd_drill,
+    )
+    assert unified == BatchGasProfile.wave48_canonical_profile()
+
+    # Partial composition: megapool 1d-only + v3 skipped ekubo falls back to megapool's ekubo 0d
+    v3_skip_ek = _build_sealed_wave48_pbs_drill_report(
+        inflow_kind="minipool_v3",
+        inv_0d=147_104,
+        inv_1d=196_711,
+        inv_2d=239_442,
+        ekubo_benchmarked=False,
+        wsteth_0d=264_322,
+    )
+    mp_1d_only = _build_sealed_wave48_pbs_drill_report(
+        inflow_kind="megapool",
+        inv_0d=147_104,
+        inv_1d=301_246,  # +154_142
+        inv_2d=None,
+        ekubo_0d=192_799,
+    )
+    partial = BatchGasProfile.from_pbs_drill_reports(
+        minipool_report=v3_skip_ek,
+        megapool_report=mp_1d_only,
+    )
+    assert partial.inventory_0d_gas == 147_104
+    assert partial.ekubo_0d_gas == 192_799
+    assert partial.wsteth_0d_gas == 264_322
+    assert partial.megapool_marginal_gas == 154_142
+    assert partial.megapool_cold_overhead_gas == 0
+    # Unprovided node_distributor retains Wave 48 canonical curve
+    assert partial.node_distributor_marginal_gas == 118_817
+    assert partial.node_distributor_cold_overhead_gas == 51_588
+
+    # Fail-closed rejections:
+    with pytest.raises(ValueError, match="at least one"):
+        BatchGasProfile.from_pbs_drill_reports()
+    with pytest.raises(ValueError, match="canonical_inflow_kind"):
+        BatchGasProfile.from_pbs_drill_reports(megapool_report=v3_drill)
+    with pytest.raises(ValueError, match="canonical_inflow_kind"):
+        BatchGasProfile.from_pbs_drill_reports(node_distributor_report=mp_drill)
+    with pytest.raises(ValueError, match="canonical_inflow_kind"):
+        BatchGasProfile.from_pbs_drill_reports(minipool_report=nd_drill)
+
+    # Missing fork_provenance rejected
+    no_prov = _build_sealed_pbs_drill_report()
+    with pytest.raises(ValueError, match="fork_provenance"):
+        BatchGasProfile.from_pbs_drill_reports(minipool_report=no_prov)
+
+    # Mixed provenance inside a single report rejected
+    mixed = _build_sealed_wave48_pbs_drill_report(
+        inflow_kind="megapool",
+        inv_0d=147_873,
+        inv_1d=302_015,
+        inv_2d=401_269,
+        extra_provenance_kinds=("minipool_v3",),
+    )
+    with pytest.raises(ValueError, match="canonical_inflow_kind"):
+        BatchGasProfile.from_pbs_drill_reports(megapool_report=mixed)
+
+    # Non-mainnet chain_id rejected
+    bad_chain = copy.deepcopy(mp_drill)
+    bad_chain["fork_provenance"]["chain_id"] = 8453
+    with pytest.raises(ValueError, match="chain_id"):
+        BatchGasProfile.from_pbs_drill_reports(megapool_report=_reseal_pbs_drill_report(bad_chain))
+
+
+def test_schedule_minipool_burn_batch_with_heterogeneous_prefix_gas() -> None:
+    """Verify ``schedule_minipool_burn_batch`` uses ``heterogeneous_batch_gas`` seamlessly
+    when submitted candidates span all 3 Rocket Pool inflow classes."""
+    profile = BatchGasProfile.wave48_canonical_profile()
+    base_fee = 500_000_000  # 0.5 Gwei
+    # Ranked order by protocol_share / marginal_gas:
+    # 1. v3_1 (0.50 ETH / 42_731) -> extra_gas = 49_607
+    # 2. mp_1 (0.90 ETH / 99_254) -> extra_gas = 49_607 + 154_142 = 203_749
+    # 3. mp_2 (0.80 ETH / 99_254) -> extra_gas = 203_749 + 99_254 = 303_003 (cold amortized!)
+    # 4. nd_1 (0.90 ETH / 118_817) -> extra_gas = 303_003 + 170_405 = 473_408
+    # 5. nd_2 (0.80 ETH / 118_817) -> extra_gas = 473_408 + 118_817 = 592_225 (nd cold amortized!)
+    cands = [
+        DistributableMinipool.for_source_kind(
+            _mp_addr(601), WAD, 500_000_000_000_000_000, source_kind="minipool_v3"
+        ),
+        DistributableMinipool.for_source_kind(
+            _mp_addr(602), WAD, 900_000_000_000_000_000, source_kind="megapool"
+        ),
+        DistributableMinipool.for_source_kind(
+            _mp_addr(603), WAD, 800_000_000_000_000_000, source_kind="megapool"
+        ),
+        DistributableMinipool.for_source_kind(
+            _mp_addr(604), WAD, 900_000_000_000_000_000, source_kind="node_distributor"
+        ),
+        DistributableMinipool.for_source_kind(
+            _mp_addr(605), WAD, 800_000_000_000_000_000, source_kind="node_distributor"
+        ),
+    ]
+    res = schedule_minipool_burn_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=1,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=base_fee,
+        candidates=list(reversed(cands)),
+        size_sweep_evaluator=_make_synthetic_concave_sweep_evaluator(
+            base_fee_wei=base_fee,
+            max_profitable_reth_wei=5 * WAD,
+            gas_profile=profile,
+        ),
+        gas_profile=profile,
+    )
+    assert [pt.extra_minipool_gas for pt in res.evaluations_by_k] == [
+        0,
+        49_607,
+        203_749,
+        303_003,
+        473_408,
+        592_225,
+    ]
+    assert verify_minipool_batch_schedule(res.to_dict()) is True
+
+
+def test_schedule_heterogeneous_inflow_batch_beats_greedy_and_verifies() -> None:
+    """Prove exact subset search beats greedy ETH/marginal-gas prefix selection in BOTH:
+    1) Skipping a high-cold-overhead 154k Megapool for a cheaper 49.6k V3 Minipool, AND
+    2) Pairing two same-class inflows (amortizing 51.6k NodeDistributor cold overhead ONCE)
+       over a mixed [NodeDistributor, Megapool] greedy prefix."""
+    profile = BatchGasProfile.wave48_canonical_profile()
+
+    # Case 1: Skipping a high-cold-overhead 154k Megapool for a cheaper 49.6k V3 Minipool!
+    # Existing 0.50 ETH collateral (inventory covers up to 1 rETH, 12 bps spread, 2.5 Gwei).
+    # - Megapool A: 0.25 ETH share, marginal 99_254 -> marginal ratio 2.519e12 wei/gas (RANK #1!)
+    #   BUT 1st-call gas is 154_142 -> marginal cost = 154_142 * 2.5 Gwei = 385.355e12 wei
+    #   > spread 0.25 ETH * 12 bps = 300.0e12 wei -> LOSES -85.355e12 wei vs k=0!
+    # - Minipool B: 0.105 ETH share, marginal 42_731 -> marginal ratio 2.457e12 wei/gas (RANK #2!)
+    #   1st-call gas is ONLY 49_607 -> marginal cost = 49_607 * 2.5 Gwei = 124.0175e12 wei
+    #   < spread 0.105 ETH * 12 bps = 126.0e12 wei -> GAINS +1.9825e12 wei over k=0!
+    base_fee_1 = 2_500_000_000  # 2.5 Gwei
+    mp_megapool = DistributableMinipool.for_source_kind(
+        _mp_addr(701), WAD, 250_000_000_000_000_000, source_kind="megapool"
+    )
+    mp_v3 = DistributableMinipool.for_source_kind(
+        _mp_addr(702), WAD, 105_000_000_000_000_000, source_kind="minipool_v3"
+    )
+    ranked_1 = rank_distributable_minipools([mp_v3, mp_megapool])
+    assert [c.address for c in ranked_1] == [_mp_addr(701), _mp_addr(702)]
+
+    ev_1 = _make_synthetic_concave_sweep_evaluator(
+        base_fee_wei=base_fee_1,
+        inventory_reth_wei=2 * WAD,
+        inventory_refill_cost_bps=0,
+        spread_bps=12,
+        max_profitable_reth_wei=2 * WAD,
+        gas_profile=profile,
+    )
+    res_1 = schedule_heterogeneous_inflow_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=500_000_000_000_000_000,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=base_fee_1,
+        candidates=[mp_v3, mp_megapool],
+        size_sweep_evaluator=ev_1,
+        gas_profile=profile,
+    )
+    assert res_1.schema == HETEROGENEOUS_INFLOW_SCHEDULE_SCHEMA
+    assert res_1.has_optimal is True
+    assert res_1.greedy_optimal_k == 0  # Greedy prefix k=1 (Megapool) is worse than k=0!
+    assert res_1.optimal_k == 1
+    assert res_1.selected_addresses == (_mp_addr(702),)  # Skipped Megapool #701 for V3 #702!
+    assert res_1.selected_source_kinds == ("minipool_v3",)
+    assert res_1.extra_inflow_gas == 49_607
+    assert res_1.skipped_higher_ranked_candidate is True
+    assert res_1.exact_vs_greedy_profit_gain_wei > 0
+    assert res_1.evaluations_by_k[1].subset_beats_greedy is True
+    assert res_1.evaluations_by_k[1].greedy_prefix_addresses == (_mp_addr(701),)
+    assert res_1.evaluations_by_k[1].greedy_prefix_extra_inflow_gas == 154_142
+    assert res_1.execution_eligible is False
+    assert res_1.release_permitted is False
+    assert res_1.promotion_evaluated is False
+    assert res_1.counts_toward_direct_5bps_gate is False
+    _assert_no_floats(res_1.to_dict())
+    assert verify_heterogeneous_inflow_schedule(res_1.to_dict()) is True
+
+    # Permutation invariance: reversed input produces bit-for-bit identical schedule_sha256!
+    res_1_rev = schedule_heterogeneous_inflow_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=500_000_000_000_000_000,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=base_fee_1,
+        candidates=[mp_megapool, mp_v3],
+        size_sweep_evaluator=ev_1,
+        gas_profile=profile,
+    )
+    assert res_1.schedule_sha256 == res_1_rev.schedule_sha256
+    assert res_1.to_dict() == res_1_rev.to_dict()
+
+    # Case 2: Same-class cold-overhead amortization!
+    # At max_minipools=2, base_fee=3 Gwei, 12 bps spread:
+    # - ND1: 0.70 ETH (ratio 5.89e12 -> RANK #1)
+    # - MP1: 0.50 ETH (ratio 5.04e12 -> RANK #2) -> greedy k=2 [ND1, MP1]: 1.20 ETH, gas=324_547
+    # - ND2: 0.58 ETH (ratio 4.88e12 -> RANK #3) -> exact k=2 [ND1, ND2]: 1.28 ETH, gas=289_222!
+    # Exact k=2 [ND1, ND2] has BOTH +0.08 ETH MORE collateral AND -35,325 LESS gas than greedy!
+    base_fee_2 = 3 * GWEI
+    nd_1 = DistributableMinipool.for_source_kind(
+        _mp_addr(711), WAD, 700_000_000_000_000_000, source_kind="node_distributor"
+    )
+    mp_1 = DistributableMinipool.for_source_kind(
+        _mp_addr(712), WAD, 500_000_000_000_000_000, source_kind="megapool"
+    )
+    nd_2 = DistributableMinipool.for_source_kind(
+        _mp_addr(713), WAD, 580_000_000_000_000_000, source_kind="node_distributor"
+    )
+    ev_2 = _make_synthetic_concave_sweep_evaluator(
+        base_fee_wei=base_fee_2,
+        inventory_reth_wei=3 * WAD,
+        inventory_refill_cost_bps=0,
+        spread_bps=12,
+        max_profitable_reth_wei=3 * WAD,
+        gas_profile=profile,
+    )
+    res_2 = schedule_heterogeneous_inflow_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=1,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=base_fee_2,
+        candidates=[nd_2, mp_1, nd_1],
+        size_sweep_evaluator=ev_2,
+        max_minipools=2,
+        gas_profile=profile,
+    )
+    assert res_2.optimal_k == 2
+    assert res_2.selected_addresses == (_mp_addr(711), _mp_addr(713))
+    assert res_2.selected_source_kinds == ("node_distributor", "node_distributor")
+    assert res_2.extra_inflow_gas == 289_222
+    assert res_2.evaluations_by_k[2].greedy_prefix_addresses == (_mp_addr(711), _mp_addr(712))
+    assert res_2.evaluations_by_k[2].greedy_prefix_extra_inflow_gas == 324_547
+    assert res_2.evaluations_by_k[2].subset_beats_greedy is True
+    assert res_2.skipped_higher_ranked_candidate is True
+    assert res_2.exact_vs_greedy_profit_gain_wei > 0
+    assert verify_heterogeneous_inflow_schedule(res_2.to_dict()) is True
+
+    # Case 3: Large M=12 heterogeneous pool proves Pareto pruning keeps sweep calls lean!
+    twelve_mixed = [
+        DistributableMinipool.for_source_kind(
+            _mp_addr(720 + i),
+            2 * WAD,
+            (15 + i * 3) * 10**16,
+            source_kind=("minipool_v3", "megapool", "node_distributor")[i % 3],
+        )
+        for i in range(12)
+    ]
+    sweep_call_count = 0
+    inner_12 = _make_synthetic_concave_sweep_evaluator(
+        base_fee_wei=GWEI,
+        inventory_reth_wei=5 * WAD,
+        inventory_refill_cost_bps=0,
+        max_profitable_reth_wei=5 * WAD,
+        gas_profile=profile,
+    )
+
+    def _counting_eval(collat: int, extra_gas: int, k: int) -> Mapping[str, Any]:
+        nonlocal sweep_call_count
+        sweep_call_count += 1
+        return inner_12(collat, extra_gas, k)
+
+    res_12 = schedule_heterogeneous_inflow_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=1,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=GWEI,
+        candidates=twelve_mixed,
+        size_sweep_evaluator=_counting_eval,
+        max_minipools=MAX_SCHEDULABLE_MINIPOOLS,
+        max_exact_search_pool=MAX_HETEROGENEOUS_EXACT_SEARCH_POOL,
+        gas_profile=profile,
+    )
+    assert res_12.exact_search_pool_size == 12
+    assert res_12.max_k_evaluated == 8
+    assert res_12.total_subsets_considered == 3_797
+    assert res_12.total_pareto_subsets_evaluated < 250
+    assert sweep_call_count <= res_12.total_pareto_subsets_evaluated + 9
+    assert verify_heterogeneous_inflow_schedule(res_12.to_dict()) is True
+
+    # Empty candidates / no-optimal case seals and verifies cleanly
+    res_empty = schedule_heterogeneous_inflow_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=0,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=base_fee_1,
+        candidates=(),
+        size_sweep_evaluator=ev_1,
+        gas_profile=profile,
+    )
+    assert res_empty.has_optimal is False
+    assert res_empty.optimal_k is None
+    assert res_empty.exact_vs_greedy_profit_gain_wei == 0
+    assert res_empty.skipped_higher_ranked_candidate is False
+    assert verify_heterogeneous_inflow_schedule(res_empty.to_dict()) is True
+
+
+def test_verify_heterogeneous_inflow_schedule_tamper_matrix() -> None:
+    """Exhaustively verify fail-closed rejection of tampered heterogeneous schedules."""
+    profile = BatchGasProfile.wave48_canonical_profile()
+    base_fee = 2_500_000_000
+    cands = [
+        DistributableMinipool.for_source_kind(
+            _mp_addr(751), WAD, 250_000_000_000_000_000, source_kind="megapool"
+        ),
+        DistributableMinipool.for_source_kind(
+            _mp_addr(752), WAD, 105_000_000_000_000_000, source_kind="minipool_v3"
+        ),
+    ]
+    res = schedule_heterogeneous_inflow_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=500_000_000_000_000_000,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=base_fee,
+        candidates=cands,
+        size_sweep_evaluator=_make_synthetic_concave_sweep_evaluator(
+            base_fee_wei=base_fee,
+            inventory_reth_wei=2 * WAD,
+            inventory_refill_cost_bps=0,
+            spread_bps=12,
+            max_profitable_reth_wei=2 * WAD,
+            gas_profile=profile,
+        ),
+        gas_profile=profile,
+    )
+    sealed = res.to_dict()
+    assert verify_heterogeneous_inflow_schedule(sealed) is True
+
+    # 1. Bad sha256
+    t = copy.deepcopy(sealed)
+    t["schedule_sha256"] = "0" * 64
+    assert verify_heterogeneous_inflow_schedule(t) is False
+
+    # 2. Bad schema (even resealed)
+    t = copy.deepcopy(sealed)
+    t["schema"] = "oasis.reth-heterogeneous-inflow-schedule.v999"
+    assert verify_heterogeneous_inflow_schedule(_reseal_schedule_dict(t)) is False
+
+    # 3. Unlocked authority flags
+    for flag in (
+        "execution_eligible",
+        "release_permitted",
+        "promotion_evaluated",
+        "counts_toward_direct_5bps_gate",
+    ):
+        t = copy.deepcopy(sealed)
+        t[flag] = True
+        assert verify_heterogeneous_inflow_schedule(_reseal_schedule_dict(t)) is False
+
+    # 4. Float injection
+    t = copy.deepcopy(sealed)
+    t["gas_profile"]["megapool_marginal_gas"] = 99_254.0
+    assert verify_heterogeneous_inflow_schedule(_reseal_schedule_dict(t)) is False
+
+    # 5. Bool disguised as int in selected_source_kind_counts
+    t = copy.deepcopy(sealed)
+    t["selected_source_kind_counts"]["minipool_v3"] = True
+    assert verify_heterogeneous_inflow_schedule(_reseal_schedule_dict(t)) is False
+
+    # 6. Tampered source_kind_counts mismatch
+    t = copy.deepcopy(sealed)
+    t["evaluations_by_k"][1]["source_kind_counts"]["megapool"] = 1
+    assert verify_heterogeneous_inflow_schedule(_reseal_schedule_dict(t)) is False
+
+    # 7. Tampered exact_vs_greedy_profit_gain_wei
+    t = copy.deepcopy(sealed)
+    t["exact_vs_greedy_profit_gain_wei"] += 1
+    assert verify_heterogeneous_inflow_schedule(_reseal_schedule_dict(t)) is False
+
+    # 8. Tampered skipped_higher_ranked_candidate
+    t = copy.deepcopy(sealed)
+    t["skipped_higher_ranked_candidate"] = False
+    assert verify_heterogeneous_inflow_schedule(_reseal_schedule_dict(t)) is False
+
+    # 9. Tampered subset_beats_greedy
+    t = copy.deepcopy(sealed)
+    t["evaluations_by_k"][1]["subset_beats_greedy"] = False
+    assert verify_heterogeneous_inflow_schedule(_reseal_schedule_dict(t)) is False
+
+    # 10. Broken greedy_prefix_addresses chain
+    t = copy.deepcopy(sealed)
+    t["evaluations_by_k"][2]["greedy_prefix_addresses"] = [_mp_addr(752), _mp_addr(751)]
+    assert verify_heterogeneous_inflow_schedule(_reseal_schedule_dict(t)) is False
+
+    # 11. Tampered total_subsets_considered
+    t = copy.deepcopy(sealed)
+    t["total_subsets_considered"] += 1
+    assert verify_heterogeneous_inflow_schedule(_reseal_schedule_dict(t)) is False
+
+    # 12. Direct dataclass construction guards
+    with pytest.raises(ValueError, match="selected_addresses"):
+        HeterogeneousBatchEvaluationPoint(
+            k=1,
+            selected_addresses=(),
+            selected_source_kinds=("megapool",),
+            cumulative_collateral_eth_wei=WAD,
+            max_burnable_reth_wei=(WAD * WAD) // RATE_WAD,
+            extra_inflow_gas=154_142,
+            subsets_considered=1,
+            pareto_subsets_evaluated=1,
+            has_optimal=False,
+            optimal_burn_size_reth_wei=None,
+            optimal_route_family=None,
+            selected_call_style=None,
+            expected_net_profit_wei=None,
+            policy_max_bribe_wei=None,
+            decision_sha256=None,
+            capacity_exhausted=False,
+            unbounded_would_exceed_capacity=False,
+            greedy_prefix_addresses=(_mp_addr(751),),
+            greedy_prefix_extra_inflow_gas=154_142,
+            greedy_prefix_expected_net_profit_wei=None,
+            subset_beats_greedy=False,
+        )
+    with pytest.raises(ValueError, match="execution_eligible"):
+        HeterogeneousInflowScheduleResult(
+            schema=HETEROGENEOUS_INFLOW_SCHEDULE_SCHEMA,
+            schedule_sha256="a" * 64,
+            block_number=BLK_NUMBER,
+            existing_collateral_eth_wei=0,
+            exchange_rate_wad=RATE_WAD,
+            base_fee_wei=GWEI,
+            gas_profile=profile,
+            candidates_submitted=0,
+            candidates_eligible=0,
+            exact_search_pool_size=0,
+            max_k_evaluated=0,
+            total_subsets_considered=1,
+            total_pareto_subsets_evaluated=1,
+            has_optimal=False,
+            optimal_k=None,
+            selected_addresses=(),
+            selected_source_kinds=(),
+            selected_call_style=None,
+            cumulative_collateral_eth_wei=0,
+            max_burnable_reth_wei=0,
+            extra_inflow_gas=0,
+            optimal_burn_size_reth_wei=None,
+            optimal_route_family=None,
+            expected_net_profit_wei=None,
+            policy_max_bribe_wei=None,
+            decision_sha256=None,
+            greedy_optimal_k=None,
+            greedy_expected_net_profit_wei=None,
+            exact_vs_greedy_profit_gain_wei=0,
+            skipped_higher_ranked_candidate=False,
+            evaluations_by_k=res.evaluations_by_k[:1],
+            execution_eligible=True,  # type: ignore[arg-type]
+        )
+
+
+def test_candidates_from_saturn_and_active_minipool_scan_reports_and_fail_closed() -> None:
+    """Verify fail-closed extraction from both ``oasis.reth-saturn-inflow-scan.v1`` and
+    ``oasis.reth-active-minipool-scan.v1``, unified 3-class scheduling, and tamper rejection."""
+    saturn_report = _build_sealed_saturn_scan_report(
+        [
+            {
+                "address": _mp_addr(801),
+                "node_address": _mp_addr(851),
+                "source_kind": "megapool",
+                "eth_balance_wei": str(2 * WAD),
+                "distributable_balance_wei": str(WAD),
+                "protocol_share_eth_wei": str(600_000_000_000_000_000),
+                "gas_cost": WAVE47_MEGAPOOL_1D_GAS,
+                "allowlisted": True,
+            },
+            {
+                "address": _mp_addr(802),
+                "node_address": _mp_addr(852),
+                "source_kind": "node_distributor",
+                "eth_balance_wei": 800_000_000_000_000_000,
+                "distributable_balance_wei": 800_000_000_000_000_000,
+                "protocol_share_eth_wei": 500_000_000_000_000_000,
+                "gas_cost": WAVE48_NODE_DISTRIBUTOR_1D_GAS,
+                "allowlisted": True,
+            },
+            {
+                "address": _mp_addr(803),
+                "node_address": _mp_addr(853),
+                "source_kind": "megapool",
+                "eth_balance_wei": "1000",
+                "distributable_balance_wei": "1000",
+                "protocol_share_eth_wei": "0",  # skipped cleanly
+                "gas_cost": WAVE47_MEGAPOOL_1D_GAS,
+                "allowlisted": True,
+            },
+        ]
+    )
+    saturn_cands = candidates_from_saturn_scan_report(saturn_report)
+    assert len(saturn_cands) == 2
+    assert saturn_cands[0].address == _mp_addr(801)
+    assert saturn_cands[0].source_kind == "megapool"
+    assert saturn_cands[0].eth_balance_wei == WAD
+    assert saturn_cands[0].protocol_share_eth_wei == 600_000_000_000_000_000
+    assert saturn_cands[0].gas_cost == WAVE48_MEGAPOOL_MARGINAL_GAS == 99_254
+    assert saturn_cands[1].address == _mp_addr(802)
+    assert saturn_cands[1].source_kind == "node_distributor"
+    assert saturn_cands[1].gas_cost == WAVE48_NODE_DISTRIBUTOR_MARGINAL_GAS == 118_817
+
+    active_mp_report = _build_sealed_active_minipool_scan_report(
+        [
+            {
+                "index": 0,
+                "address": _mp_addr(804),
+                "eth_balance_wei": str(2 * WAD),
+                "node_refund_balance_wei": str(WAD),
+                "distributable_balance_wei": str(WAD),
+                "protocol_share_eth_wei": str(450_000_000_000_000_000),
+            },
+        ]
+    )
+    mp_cands = candidates_from_active_minipool_scan_report(active_mp_report)
+    assert len(mp_cands) == 1
+    assert mp_cands[0].address == _mp_addr(804)
+    assert mp_cands[0].source_kind == "minipool_v3"
+    assert mp_cands[0].eth_balance_wei == WAD
+    assert mp_cands[0].gas_cost == WAVE47_V3_MINIPOOL_MARGINAL_GAS == 42_731
+
+    # Combine candidates from BOTH scanners seamlessly into a 3-class heterogeneous schedule!
+    profile = BatchGasProfile.wave48_canonical_profile()
+    combined = (*saturn_cands, *mp_cands)
+    sched = schedule_heterogeneous_inflow_batch(
+        block_number=26_744_310,
+        existing_collateral_eth_wei=1,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=500_000_000,
+        candidates=combined,
+        size_sweep_evaluator=_make_synthetic_concave_sweep_evaluator(
+            block_number=26_744_310,
+            base_fee_wei=500_000_000,
+            max_profitable_reth_wei=5 * WAD,
+            gas_profile=profile,
+        ),
+        gas_profile=profile,
+    )
+    assert sched.has_optimal is True
+    assert sched.optimal_k == 3
+    assert set(sched.selected_source_kinds) == {"minipool_v3", "megapool", "node_distributor"}
+    assert sched.extra_inflow_gas == 49_607 + 154_142 + 170_405
+    assert verify_heterogeneous_inflow_schedule(sched.to_dict()) is True
+
+    # Fail-closed tamper vectors for saturn scan loader:
+    def _reseal(doc: dict[str, Any]) -> dict[str, Any]:
+        body = {k: v for k, v in doc.items() if k != "report_sha256"}
+        return {**body, "report_sha256": sha256_hex(canonical_json(body))}
+
+    bad_sha = copy.deepcopy(saturn_report)
+    bad_sha["report_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="report_sha256 mismatch"):
+        candidates_from_saturn_scan_report(bad_sha)
+
+    bad_schema = copy.deepcopy(saturn_report)
+    bad_schema["schema"] = "oasis.reth-saturn-inflow-scan.v99"
+    with pytest.raises(ValueError, match="schema"):
+        candidates_from_saturn_scan_report(_reseal(bad_schema))
+
+    bad_flag = copy.deepcopy(saturn_report)
+    bad_flag["execution_eligible"] = True
+    with pytest.raises(ValueError, match="execution_eligible"):
+        candidates_from_saturn_scan_report(_reseal(bad_flag))
+
+    bad_kind = copy.deepcopy(saturn_report)
+    bad_kind["candidates"][0]["source_kind"] = "minipool_v3"
+    with pytest.raises(ValueError, match="source_kind"):
+        candidates_from_saturn_scan_report(_reseal(bad_kind))
+
+    bad_dup = copy.deepcopy(saturn_report)
+    bad_dup["candidates"][1]["address"] = bad_dup["candidates"][0]["address"]
+    with pytest.raises(ValueError, match="duplicate"):
+        candidates_from_saturn_scan_report(_reseal(bad_dup))
+
+    bad_share = copy.deepcopy(saturn_report)
+    bad_share["candidates"][0]["protocol_share_eth_wei"] = str(2 * WAD)
+    with pytest.raises(ValueError, match="protocol_share_eth_wei"):
+        candidates_from_saturn_scan_report(_reseal(bad_share))
+
+    bad_rpc_cost = copy.deepcopy(saturn_report)
+    bad_rpc_cost["provenance"]["rpc_cost_usd_micros"] = 1
+    with pytest.raises(ValueError, match="rpc_cost_usd_micros"):
+        candidates_from_saturn_scan_report(_reseal(bad_rpc_cost))
+
+    bad_ev = copy.deepcopy(saturn_report)
+    bad_ev["provenance"]["evidence_digest_sha256"] = "f" * 64
+    with pytest.raises(ValueError, match="evidence_digest_sha256"):
+        candidates_from_saturn_scan_report(_reseal(bad_ev))
+
+    # Full exit-locked schema compatibility: callable candidates extract cleanly,
+    # exit_locked_megapools are never admitted, and tamper fails closed.
+    saturn_with_exit_locked = copy.deepcopy(saturn_report)
+    for row in saturn_with_exit_locked["candidates"]:
+        row["exiting_validator_count"] = 0
+    saturn_with_exit_locked["summary"]["megapools_exit_locked"] = 1
+    saturn_with_exit_locked["summary"]["megapool_exit_locked_distributable_eth_wei"] = str(4 * WAD)
+    saturn_with_exit_locked["summary"]["megapool_exit_locked_protocol_share_eth_wei"] = str(3 * WAD)
+    saturn_with_exit_locked["exit_locked_megapools"] = [
+        {
+            "address": _mp_addr(899),
+            "node_address": _mp_addr(898),
+            "source_kind": "megapool",
+            "eth_balance_wei": str(4 * WAD),
+            "distributable_balance_wei": str(4 * WAD),
+            "protocol_share_eth_wei": str(3 * WAD),
+            "refund_value_wei": "0",
+            "active_validator_count": 50,
+            "exiting_validator_count": 50,
+            "debt_wei": "0",
+            "gas_cost": WAVE47_MEGAPOOL_1D_GAS,
+            "breakeven_base_fee_wei": str((3 * WAD * 100) // (10_000 * WAVE47_MEGAPOOL_1D_GAS)),
+            "lock_reason": "pending_validator_exit",
+        }
+    ]
+    extracted_locked_compat = candidates_from_saturn_scan_report(_reseal(saturn_with_exit_locked))
+    assert len(extracted_locked_compat) == 2
+    assert _mp_addr(899) not in {c.address for c in extracted_locked_compat}
+
+    bad_cand_exiting = copy.deepcopy(saturn_with_exit_locked)
+    bad_cand_exiting["candidates"][0]["exiting_validator_count"] = 1
+    with pytest.raises(ValueError, match="exiting_validator_count"):
+        candidates_from_saturn_scan_report(_reseal(bad_cand_exiting))
+
+    bad_locked_exiting = copy.deepcopy(saturn_with_exit_locked)
+    bad_locked_exiting["exit_locked_megapools"][0]["exiting_validator_count"] = 0
+    with pytest.raises(ValueError, match="exiting_validator_count"):
+        candidates_from_saturn_scan_report(_reseal(bad_locked_exiting))
+
+    bad_locked_reason = copy.deepcopy(saturn_with_exit_locked)
+    bad_locked_reason["exit_locked_megapools"][0]["lock_reason"] = "other"
+    with pytest.raises(ValueError, match="lock_reason"):
+        candidates_from_saturn_scan_report(_reseal(bad_locked_reason))
+
+    bad_locked_collision = copy.deepcopy(saturn_with_exit_locked)
+    bad_locked_collision["exit_locked_megapools"][0]["address"] = _mp_addr(801)
+    with pytest.raises(ValueError, match="duplicate or colliding"):
+        candidates_from_saturn_scan_report(_reseal(bad_locked_collision))
+
+    # Fail-closed tamper vectors for active minipool scan loader:
+    with pytest.raises(ValueError, match="source_kind"):
+        candidates_from_active_minipool_scan_report(active_mp_report, source_kind="megapool")
+
+    bad_mp_diff = copy.deepcopy(active_mp_report)
+    bad_mp_diff["top_candidates"][0]["distributable_balance_wei"] = str(WAD + 1)
+    with pytest.raises(ValueError, match="distributable_balance_wei"):
+        candidates_from_active_minipool_scan_report(_reseal(bad_mp_diff))
+
+    bad_mp_sha = copy.deepcopy(active_mp_report)
+    bad_mp_sha["report_sha256"] = "1" * 64
+    with pytest.raises(ValueError, match="report_sha256 mismatch"):
+        candidates_from_active_minipool_scan_report(bad_mp_sha)
+
+
+def test_real_rust_bridge_heterogeneous_inflow_batch_skips_megapool_for_v3(
+    rust_bridge: FastpathBridge,
+) -> None:
+    """Real compiled Rust FFI E2E test proving exact heterogeneous subset search skips a
+    greedily higher-ranked 154k Saturn-1 Megapool in favor of a cheaper 49.6k V3 Minipool."""
+    profile = BatchGasProfile.wave48_canonical_profile()
+    base_fee_wei = 30 * GWEI
+    base_req = _build_rust_base_request(
+        base_fee_wei=base_fee_wei,
+        inventory_reth_wei=2 * WAD,
+        inventory_refill_cost_bps=2,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:rust-hetero-skip-megapool",
+    )
+    mp_megapool = DistributableMinipool.for_source_kind(
+        _mp_addr(881), WAD, 250_000_000_000_000_000, source_kind="megapool"
+    )
+    mp_v3 = DistributableMinipool.for_source_kind(
+        _mp_addr(882), WAD, 105_000_000_000_000_000, source_kind="minipool_v3"
+    )
+    # Confirm greedy marginal-ratio ordering puts Megapool #881 ahead of V3 Minipool #882.
+    assert [c.address for c in rank_distributable_minipools([mp_v3, mp_megapool])] == [
+        _mp_addr(881),
+        _mp_addr(882),
+    ]
+
+    evaluator = make_rust_size_sweep_batch_evaluator(
+        rust_bridge,
+        base_req,
+        base_sweep_sizes_wei=BASE_SWEEP_GRID_WEI,
+        gas_profile=profile,
+    )
+    res = schedule_heterogeneous_inflow_batch(
+        block_number=BLK_NUMBER,
+        existing_collateral_eth_wei=600_000_000_000_000_000,
+        exchange_rate_wad=RATE_WAD,
+        base_fee_wei=base_fee_wei,
+        candidates=[mp_v3, mp_megapool],
+        size_sweep_evaluator=evaluator,
+        gas_profile=profile,
+    )
+    assert res.has_optimal is True
+    assert res.greedy_optimal_k == 0
+    assert res.optimal_k == 1
+    assert res.selected_addresses == (_mp_addr(882),)
+    assert res.selected_source_kinds == ("minipool_v3",)
+    assert res.extra_inflow_gas == 49_607
+    assert res.skipped_higher_ranked_candidate is True
+    assert res.exact_vs_greedy_profit_gain_wei > 0
+    assert res.evaluations_by_k[1].subset_beats_greedy is True
+    assert verify_heterogeneous_inflow_schedule(res.to_dict()) is True

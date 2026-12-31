@@ -1,6 +1,6 @@
 # 当前实现与验证边界
 
-更新于 2026-12-30。这里记录已实现能力、已验证结果和待解决问题。发布资格以具体代码、
+更新于 2026-12-31。这里记录已实现能力、已验证结果和待解决问题。发布资格以具体代码、
 配置、当前证据和授权为准。历史验收记录适用于其原始范围。
 
 ## 当前工作
@@ -83,6 +83,12 @@
 没有已验证的持续净盈利。合成测试、冻结文件回放和真实签名或广播属于不同验收层次。
 
 ## 证据导航
+
+- 12 月 31 日，[Wave 48 · PR #15 主干合入、全网 4,177 节点 Saturn-1 退锁感知扫描器（`10.82 ETH` 退出锁定解锁雷达）、三类异构 Osaka Gas 批量调度器、24 ETH 鲸鱼退出拆分模型与 15 产物雷达](verification/WAVE48_SATURN1_SCANNER_HETERO_SCHEDULER_AND_WHALE_SPLIT_20261231.md)。
+  在 Wave 47 经 PR #15 正式合入 `origin/main`（`47eab8c`，PR 检查 8/8 全绿）基础上零冲突落地四项提交（`d35364b`、`fa70fcc`、`7fb27e6`、`f0ce95c`，分支 `wave48/saturn-scanner-hetero-scheduler-and-whale-split`，CI `52799691168` **4/4 全绿**，连续 **22 个 Wave 27–48 全绿**；本地全量 **10,469** 项 Python + 138 个子测试 / **286** 项合约 / 130 项 Rust / 12 前端模块通过，Bandit 293,316 行 / Slither 0 告警）：
+  （1）在 Aleph Docker Osaka Anvil 补齐真实主网 `RocketNodeDistributor` `1d/2d`（块 `26,744,280`，`c126213f…`：`+170,405` / 次座边际 `+118,817`，首冷 `51,588`）与 `Saturn-1 Megapool` `1d/2d`（块 `26,744,310`，`015e71c6…`：`+154,142` / 次座边际 `+99,254`，首冷 `54,888`）零写盘规范 `EXTCODEHASH` 全三执行器实测，建成完整三类异构 Gas 矩阵并升级 [reth_minipool_scheduler.py](../src/oasis_agent/fastpath/reth_minipool_scheduler.py) 与 [backtest_reth_inflow_events.py](../scripts/backtest_reth_inflow_events.py)，零 RPC 7.07 天 997 收据对比（`61b1d148…`）实证三类 `0d-2d` 胜率为 `minipool_v3` `55.03%`（`-38,145 gas`）vs `megapool` `36.02%`（`+41,514`）vs `node_distributor` `26.80%`（`+77,340`）；
+  （2）新增全网退锁感知 Saturn-1 扫描器 [scan_reth_saturn_inflows.py](../scripts/scan_reth_saturn_inflows.py) 并作为第 15 类封签产物接入 [run_opportunity_radar.py](../scripts/run_opportunity_radar.py)、[routers_radar.py](../src/oasis_agent/server/routers_radar.py) 与 [radar.js](../src/oasis_agent/server/static/radar.js)，在主网块 `26,744,517`（`afd1d4fb…`，`113` 次免费 RPC / `USD 0`）扫完 **`4,177/4,177` 节点、`393` Megapool（`4,468` 活跃验证者）与 `4,073` NodeDistributor**，经 `eth_call distribute()` 取证即时引入 `getExitingValidatorCount()` 分离真可调用（`0` 座，`0` 假阳性）与 **`Pending validator exit` 锁定观察名单（`4` 座锁仓 `14.3748 ETH` / `10.8170 ETH` `rETH` 份额，其中 `0x5061840c…` 仅剩 `1` 位退出验证者）**，以及 `204` 座纯 `refundValue`（`57.8151 ETH`）；Aleph 15 产物雷达（`7248d3bc…`，24 项清单）FastAPI **6/6** HTTP `200`，篡改 `reth_saturn_scan.summary.megapools_exit_locked` 返回 **6/6** fail-closed HTTP `503`；
+  （3）新增零 RPC `24 ETH` 鲸鱼退出拆分分析器 [reth_whale_exit_split.py](../src/oasis_agent/fastpath/reth_whale_exit_split.py) 与 [analyze_reth_whale_exit_split.py](../scripts/analyze_reth_whale_exit_split.py)，在 20 笔真实主网 `minipool_full_exit`（`480.0117 ETH` / `407.3346 rETH`，`5ba64382…`）上实证 `multivenue_cl_split` 在 **`20/20`（`100%`）** 单元击败单池直连（省滑点 `+0.0900–+0.0938 ETH`），并在 `<= 10 rETH` 全部 `15/20` 单元压制轻库存直烧（最高领先 `+1.6909 ETH`），仅 `25 rETH`（占用 `29.46 ETH`）时 `light_inventory_0d` 反超（`2.0 Gwei` 领先 `+0.00661 ETH`）。全链路维持 `execution_eligible = false`、`release_permitted = false`、`promotion_evaluated = false`、`counts_toward_direct_5bps_gate = false` 与原三池 5 bps 门禁隔离。
 
 - 12 月 30 日，[Wave 47 · PR #14 主干合入、全双执行器四路 Saturn-1 `EXTCODEHASH` 统一分发（真 Megapool `+154.1k gas` 实链通关）、6,000 块 100% 分类 `EtherDeposited` 资金谱系实证与 14 产物雷达](verification/WAVE47_SATURN1_MEGAPOOL_EXTCODEHASH_AND_INFLOW_TAXONOMY_20261230.md)。
   在 Wave 46 经 PR #14 正式合入 `origin/main`（`8a4ddba`，PR 检查 8/8 全绿）基础上零冲突落地四项提交（`d65d99d`、`1825bd4`、`2af5a7a`、`0457fdd`，分支 `wave47/saturn-megapool-extcodehash-and-inflow-taxonomy`，CI `52786297224` **首次推送 4/4 全绿**，连续 **21 个 Wave 27–47 全绿**；**10,362** 项 Python / 138 个子测试 / **286** 项合约 / 130 项 Rust / 12 前端模块 **0 跳过全通过**，Bandit 283,358 行 / Slither 0 告警）：

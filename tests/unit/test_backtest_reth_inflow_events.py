@@ -32,24 +32,31 @@ from scripts.analyze_reth_campaign_attribution import (
     verify_campaign_attribution_report,
 )
 from scripts.backtest_reth_inflow_events import (
+    COMPARISON_SOURCE_PROFILES,
     DEFAULT_ADDITIONAL_MINIPOOL_GAS_INCREMENT,
     DEFAULT_EKUBO_0D_GAS,
     DEFAULT_INVENTORY_0D_GAS,
     DEFAULT_MINIPOOL_GAS_INCREMENT,
     DEFAULT_WSTETH_0D_GAS,
     ELEVATED_BASE_FEE_WEI,
+    HETEROGENEOUS_GAS_COMPARISON_SCHEMA,
     INFLOW_EVENT_BACKTEST_SCHEMA,
+    INFLOW_SOURCE_PROFILES,
     MINIPOOL_BUCKETS,
     PBS_DRILL_SCHEMA,
+    WAVE48_SOURCE_PROFILE_GAS_DEFAULTS,
     build_inflow_event_backtest,
     classify_receipt_route,
     compute_packed_counterfactual_gas,
     count_minipool_inflows,
+    heterogeneous_source_gas_comparison,
     load_verified_pbs_drill,
     main,
     minipool_bucket_name,
+    render_heterogeneous_gas_comparison_markdown,
     render_inflow_event_backtest_markdown,
     seal_inflow_event_backtest_report,
+    verify_heterogeneous_gas_comparison_report,
     verify_reth_inflow_backtest_report,
 )
 
@@ -1749,3 +1756,474 @@ def test_cli_dual_tier_flags_and_wave44_pbs_benchmark(
     )
     assert rc_neg == 2
     assert not (tmp_path / "neg.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Wave 48 3-Class Source Profiles & Heterogeneous Gas Comparison Engine
+# ---------------------------------------------------------------------------
+
+
+def _sample_class_pbs_drill_doc(
+    *,
+    canonical_inflow_kind: str,
+    inv_0d: int,
+    inv_1d: int,
+    inv_2d: int | None,
+    ekubo_0d: int = 192_718,
+    wsteth_0d: int = 264_322,
+) -> dict[str, Any]:
+    emp_1d = inv_1d - inv_0d
+    bench = _sample_minipool_gas_benchmark(
+        inv_0d=inv_0d,
+        inv_1d=inv_1d,
+        inv_2d=inv_2d,
+        ekubo_0d=ekubo_0d,
+        ekubo_1d=ekubo_0d + emp_1d,
+        wsteth_0d=wsteth_0d,
+        wsteth_1d=wsteth_0d + emp_1d,
+    )
+    doc = _sample_pbs_drill_doc(
+        inventory_gas=inv_1d if inv_2d is None else inv_2d,
+        ekubo_gas=ekubo_0d + emp_1d,
+        wsteth_gas=wsteth_0d + emp_1d,
+        minipool_gas_benchmark=bench,
+    )
+    body = {k: v for k, v in doc.items() if k != "report_sha256"}
+    prov = dict(body["fork_provenance"])
+    mp_entries: list[dict[str, Any]] = [
+        {
+            "address": "0x" + "11" * 20,
+            "canonical_inflow_kind": canonical_inflow_kind,
+            "is_canonical_rocket_inflow": True,
+            "uses_distribute_noarg": canonical_inflow_kind in ("megapool", "node_distributor"),
+        }
+    ]
+    if inv_2d is not None:
+        mp_entries.append(
+            {
+                "address": "0x" + "22" * 20,
+                "canonical_inflow_kind": canonical_inflow_kind,
+                "is_canonical_rocket_inflow": True,
+                "uses_distribute_noarg": canonical_inflow_kind in ("megapool", "node_distributor"),
+            }
+        )
+    prov["minipools_provenance"] = mp_entries
+    body["fork_provenance"] = prov
+    return {**body, "report_sha256": sha256_hex(canonical_json(body))}
+
+
+def test_wave48_inflow_source_profiles_and_drill_selection(tmp_path: Path) -> None:
+    """Verify Wave 48 source profiles preserve 100% Wave 46 schema compatibility and fail closed
+    on drill/profile provenance mismatches."""
+    assert INFLOW_SOURCE_PROFILES == (
+        "auto_from_drill",
+        "minipool_v3",
+        "megapool",
+        "node_distributor",
+    )
+    assert COMPARISON_SOURCE_PROFILES == ("minipool_v3", "megapool", "node_distributor")
+    assert WAVE48_SOURCE_PROFILE_GAS_DEFAULTS["minipool_v3"] == (
+        147_104,
+        192_718,
+        264_322,
+        49_607,
+        42_731,
+    )
+    assert WAVE48_SOURCE_PROFILE_GAS_DEFAULTS["megapool"] == (
+        147_104,
+        192_718,
+        264_322,
+        154_142,
+        99_254,
+    )
+    assert WAVE48_SOURCE_PROFILE_GAS_DEFAULTS["node_distributor"] == (
+        147_104,
+        192_718,
+        264_322,
+        170_405,
+        118_817,
+    )
+
+    panel_path = _write_json(tmp_path / "panel.json", _build_rich_panel_dict())
+    v3_drill = _write_json(
+        tmp_path / "v3_drill.json",
+        _sample_class_pbs_drill_doc(
+            canonical_inflow_kind="minipool_v3",
+            inv_0d=147_104,
+            inv_1d=196_711,
+            inv_2d=239_442,
+        ),
+    )
+    mp_drill = _write_json(
+        tmp_path / "mp_drill.json",
+        _sample_class_pbs_drill_doc(
+            canonical_inflow_kind="megapool",
+            inv_0d=147_873,
+            inv_1d=302_015,
+            inv_2d=401_269,
+        ),
+    )
+    nd_drill = _write_json(
+        tmp_path / "nd_drill.json",
+        _sample_class_pbs_drill_doc(
+            canonical_inflow_kind="node_distributor",
+            inv_0d=147_873,
+            inv_1d=318_278,
+            inv_2d=437_095,
+        ),
+    )
+
+    # 1) auto_from_drill with --pbs-drill-json alone is bit-for-bit identical to Wave 46!
+    rep_default = build_inflow_event_backtest(panel_json=panel_path, pbs_drill_json=v3_drill)
+    rep_auto = build_inflow_event_backtest(
+        panel_json=panel_path,
+        pbs_drill_json=v3_drill,
+        inflow_source_profile="auto_from_drill",
+    )
+    assert rep_default == rep_auto
+    assert verify_reth_inflow_backtest_report(rep_auto) is True
+
+    # 2) Explicit profile defaults without drills keep exact oasis.reth-inflow-event-backtest.v1
+    for prof_name, expected_tuple in WAVE48_SOURCE_PROFILE_GAS_DEFAULTS.items():
+        rep_prof = build_inflow_event_backtest(
+            panel_json=panel_path, inflow_source_profile=prof_name
+        )
+        _assert_no_floats(rep_prof)
+        assert verify_reth_inflow_backtest_report(rep_prof) is True
+        gm = rep_prof["gas_model"]
+        assert (
+            gm["inventory_0d_gas"],
+            gm["ekubo_0d_gas"],
+            gm["wsteth_0d_gas"],
+            gm["minipool_gas_increment"],
+            gm["additional_minipool_gas_increment"],
+        ) == expected_tuple
+        assert gm["minipool_gas_increment_source"] == "default"
+        assert gm["additional_minipool_gas_increment_source"] == "default"
+
+    # 3) Explicit megapool & node_distributor drills calibrate exact increments
+    rep_mp = build_inflow_event_backtest(
+        panel_json=panel_path,
+        pbs_drill_json=v3_drill,
+        megapool_drill_json=mp_drill,
+        node_distributor_drill_json=nd_drill,
+        inflow_source_profile="megapool",
+    )
+    assert verify_reth_inflow_backtest_report(rep_mp) is True
+    assert rep_mp["gas_model"]["inventory_0d_gas"] == 147_873
+    assert rep_mp["gas_model"]["minipool_gas_increment"] == 154_142
+    assert rep_mp["gas_model"]["additional_minipool_gas_increment"] == 99_254
+    assert rep_mp["gas_model"]["minipool_gas_increment_source"] == "pbs_drill"
+    assert rep_mp["input_digests"]["pbs_drill"]["filename"] == "mp_drill.json"
+
+    rep_nd = build_inflow_event_backtest(
+        panel_json=panel_path,
+        node_distributor_drill_json=nd_drill,
+        inflow_source_profile="node_distributor",
+    )
+    assert verify_reth_inflow_backtest_report(rep_nd) is True
+    assert rep_nd["gas_model"]["minipool_gas_increment"] == 170_405
+    assert rep_nd["gas_model"]["additional_minipool_gas_increment"] == 118_817
+    assert rep_nd["gas_model"]["minipool_gas_increment_source"] == "pbs_drill"
+
+    # 4) Fail-closed rejections: wrong drill kind or invalid profile
+    with pytest.raises(ValueError, match="canonical_inflow_kind"):
+        build_inflow_event_backtest(panel_json=panel_path, megapool_drill_json=v3_drill)
+    with pytest.raises(ValueError, match="canonical_inflow_kind"):
+        build_inflow_event_backtest(panel_json=panel_path, node_distributor_drill_json=mp_drill)
+    with pytest.raises(ValueError, match="conflicts with --inflow-source-profile 'megapool'"):
+        build_inflow_event_backtest(
+            panel_json=panel_path,
+            pbs_drill_json=v3_drill,
+            inflow_source_profile="megapool",
+        )
+    with pytest.raises(ValueError, match="--inflow-source-profile"):
+        build_inflow_event_backtest(panel_json=panel_path, inflow_source_profile="unknown")
+
+    # Drill without minipool_gas_benchmark rejected for --megapool-drill-json
+    no_bench_mp = _sample_pbs_drill_doc()
+    body = {k: v for k, v in no_bench_mp.items() if k != "report_sha256"}
+    body["fork_provenance"]["minipools_provenance"] = [
+        {"address": "0x" + "11" * 20, "canonical_inflow_kind": "megapool"}
+    ]
+    no_bench_path = _write_json(
+        tmp_path / "no_bench_mp.json",
+        {**body, "report_sha256": sha256_hex(canonical_json(body))},
+    )
+    with pytest.raises(ValueError, match="minipool_gas_benchmark"):
+        build_inflow_event_backtest(panel_json=panel_path, megapool_drill_json=no_bench_path)
+
+
+def test_heterogeneous_source_gas_comparison_exact_metrics_drills_and_tampers(
+    tmp_path: Path,
+) -> None:
+    """Verify exact 3-class comparison metrics, win-rate degradation across higher inflow gas,
+    drill calibration, Markdown determinism, and fail-closed tamper matrix."""
+    panel_path = _write_json(tmp_path / "panel.json", _build_rich_panel_dict())
+
+    # 1) Canonical Wave 48 default comparison (zero drills)
+    cmp_def = heterogeneous_source_gas_comparison(panel_json=panel_path)
+    _assert_no_floats(cmp_def)
+    assert verify_heterogeneous_gas_comparison_report(cmp_def) is True
+    assert cmp_def["schema"] == HETEROGENEOUS_GAS_COMPARISON_SCHEMA
+    assert cmp_def["requests_used"] == 0
+    assert cmp_def["execution_eligible"] is False
+    assert cmp_def["release_permitted"] is False
+    assert cmp_def["promotion_evaluated"] is False
+    assert cmp_def["counts_toward_direct_5bps_gate"] is False
+    assert cmp_def["total_panel_receipts"] == 8
+    assert cmp_def["packed_0d_to_2d_receipts_evaluated"] == 6
+
+    p_v3 = cmp_def["profiles"]["minipool_v3"]
+    p_mp = cmp_def["profiles"]["megapool"]
+    p_nd = cmp_def["profiles"]["node_distributor"]
+
+    assert p_v3["calibration_source"] == "wave48_canonical_default"
+    assert p_v3["first_inflow_gas_increment"] == 49_607
+    assert p_v3["additional_inflow_gas_increment"] == 42_731
+    assert p_v3["cold_first_overhead_gas"] == 6_876
+    assert p_mp["first_inflow_gas_increment"] == 154_142
+    assert p_mp["additional_inflow_gas_increment"] == 99_254
+    assert p_mp["cold_first_overhead_gas"] == 54_888
+    assert p_nd["first_inflow_gas_increment"] == 170_405
+    assert p_nd["additional_inflow_gas_increment"] == 118_817
+    assert p_nd["cold_first_overhead_gas"] == 51_588
+
+    # Check exact win counts on the rich fixture panel:
+    # - minipool_v3: beats 5/6 (tx1 0d inv, tx2 1d inv, tx3 1d ekubo, tx5 2d wsteth, tx6 2d v3)
+    # - megapool (1d +154,142, 2d +253,396):
+    #     tx1 0d inv (147_104 < 180_000 -> WIN)
+    #     tx2 1d inv (147_104+154_142=301_246 > 275_000 -> LOSS)
+    #     tx3 1d ekubo (192_718+154_142=346_860 < 350_000 -> WIN)
+    #     tx4 1d v4 (346_860 > 200_000 -> LOSS)
+    #     tx5 2d wsteth (264_322+253_396=517_718 > 450_000 -> LOSS)
+    #     tx6 2d v3 (192_718+253_396=446_114 > 320_000 -> LOSS)
+    #   -> 2/6 wins!
+    # - node_distributor (1d +170,405, 2d +289,222): only tx1 0d inv wins -> 1/6 wins!
+    assert p_v3["0d_to_2d_total"]["gas_beats_observed_count"] == 5
+    assert p_mp["0d_to_2d_total"]["gas_beats_observed_count"] == 2
+    assert p_nd["0d_to_2d_total"]["gas_beats_observed_count"] == 1
+
+    d_mp = cmp_def["cross_profile_deltas_vs_minipool_v3"]["megapool"]
+    assert d_mp["first_inflow_gas_gap"] == 154_142 - 49_607 == 104_535
+    assert d_mp["additional_inflow_gas_gap"] == 99_254 - 42_731 == 56_523
+    assert d_mp["two_inflow_cumulative_gas_gap"] == 161_058
+    assert d_mp["win_count_delta_0d_to_2d"] == -3
+    assert d_mp["win_count_delta_1d"] == -1
+    assert d_mp["win_count_delta_2d"] == -2
+
+    d_nd = cmp_def["cross_profile_deltas_vs_minipool_v3"]["node_distributor"]
+    assert d_nd["first_inflow_gas_gap"] == 170_405 - 49_607 == 120_798
+    assert d_nd["additional_inflow_gas_gap"] == 118_817 - 42_731 == 76_086
+    assert d_nd["two_inflow_cumulative_gas_gap"] == 196_884
+    assert d_nd["win_count_delta_0d_to_2d"] == -4
+
+    # Deterministic zero-float Markdown rendering
+    md1 = render_heterogeneous_gas_comparison_markdown(cmp_def)
+    md2 = render_heterogeneous_gas_comparison_markdown(cmp_def)
+    assert md1 == md2
+    assert "`minipool_v3`" in md1
+    assert "`megapool`" in md1
+    assert "`node_distributor`" in md1
+    assert "execution_eligible=false" in md1
+
+    # 2) Calibrated from all 3 sealed Osaka drills
+    v3_drill = _write_json(
+        tmp_path / "v3_drill.json",
+        _sample_class_pbs_drill_doc(
+            canonical_inflow_kind="minipool_v3",
+            inv_0d=147_104,
+            inv_1d=196_711,
+            inv_2d=239_442,
+        ),
+    )
+    mp_drill = _write_json(
+        tmp_path / "mp_drill.json",
+        _sample_class_pbs_drill_doc(
+            canonical_inflow_kind="megapool",
+            inv_0d=147_873,
+            inv_1d=302_015,
+            inv_2d=401_269,
+        ),
+    )
+    nd_drill = _write_json(
+        tmp_path / "nd_drill.json",
+        _sample_class_pbs_drill_doc(
+            canonical_inflow_kind="node_distributor",
+            inv_0d=147_873,
+            inv_1d=318_278,
+            inv_2d=437_095,
+        ),
+    )
+    cmp_cal = heterogeneous_source_gas_comparison(
+        panel_json=panel_path,
+        pbs_drill_json=v3_drill,
+        megapool_drill_json=mp_drill,
+        node_distributor_drill_json=nd_drill,
+    )
+    assert verify_heterogeneous_gas_comparison_report(cmp_cal) is True
+    for k in COMPARISON_SOURCE_PROFILES:
+        assert cmp_cal["profiles"][k]["calibration_source"] == "pbs_drill"
+    assert cmp_cal["input_digests"]["minipool_drill"]["filename"] == "v3_drill.json"
+    assert cmp_cal["input_digests"]["megapool_drill"]["filename"] == "mp_drill.json"
+    assert cmp_cal["input_digests"]["node_distributor_drill"]["filename"] == "nd_drill.json"
+
+    # Duplicate megapool drill via both --pbs-drill-json and --megapool-drill-json refused
+    with pytest.raises(ValueError, match="duplicates --megapool-drill-json"):
+        heterogeneous_source_gas_comparison(
+            panel_json=panel_path,
+            pbs_drill_json=mp_drill,
+            megapool_drill_json=mp_drill,
+        )
+
+    # Empty panel comparison works cleanly with None median gaps
+    empty_path = _write_json(
+        tmp_path / "empty.json",
+        _make_panel_dict(from_block=26_700_000, to_block=26_700_099, burns=[], receipts=[]),
+    )
+    cmp_empty = heterogeneous_source_gas_comparison(panel_json=empty_path)
+    assert verify_heterogeneous_gas_comparison_report(cmp_empty) is True
+    assert (
+        cmp_empty["cross_profile_deltas_vs_minipool_v3"]["megapool"]["median_gas_delta_gap_1d"]
+        is None
+    )
+
+    # 3) Fail-closed tamper matrix on verify_heterogeneous_gas_comparison_report
+    for case in (
+        "bad_sha256",
+        "bad_schema",
+        "unlock_exec",
+        "float_val",
+        "bool_gas",
+        "bad_cold",
+        "bad_first_gap",
+        "bad_win_delta",
+        "bad_bf_delta",
+        "extra_key",
+    ):
+        doc = copy.deepcopy(cmp_def)
+        reseal = True
+        if case == "bad_sha256":
+            doc["report_sha256"] = "0" * 64
+            reseal = False
+        elif case == "bad_schema":
+            doc["schema"] = "oasis.reth-heterogeneous-gas-comparison.v99"
+        elif case == "unlock_exec":
+            doc["execution_eligible"] = True
+        elif case == "float_val":
+            doc["profiles"]["megapool"]["inventory_0d_gas"] = 147104.0
+            reseal = False
+        elif case == "bool_gas":
+            doc["profiles"]["megapool"]["first_inflow_gas_increment"] = True
+        elif case == "bad_cold":
+            doc["profiles"]["megapool"]["cold_first_overhead_gas"] += 1
+        elif case == "bad_first_gap":
+            doc["cross_profile_deltas_vs_minipool_v3"]["megapool"]["first_inflow_gas_gap"] += 1
+        elif case == "bad_win_delta":
+            doc["cross_profile_deltas_vs_minipool_v3"]["megapool"]["win_count_delta_0d_to_2d"] += 1
+        elif case == "bad_bf_delta":
+            doc["cross_profile_deltas_vs_minipool_v3"]["megapool"][
+                "base_fee_savings_delta_wei_0d_to_2d"
+            ] = "0"
+        elif case == "extra_key":
+            doc["unexpected"] = 1
+        if reseal:
+            doc = seal_inflow_event_backtest_report(doc)
+        assert verify_heterogeneous_gas_comparison_report(doc) is False
+        with pytest.raises(ValueError, match="unverified"):
+            render_heterogeneous_gas_comparison_markdown(doc)
+
+
+def test_cli_wave48_source_profile_and_compare_out(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify Wave 48 CLI flags emit sealed backtest + separate 3-class comparison reports
+    with exclusive-write and path-collision safety."""
+    panel_path = _write_json(tmp_path / "panel.json", _build_rich_panel_dict())
+    v3_drill = _write_json(
+        tmp_path / "v3.json",
+        _sample_class_pbs_drill_doc(
+            canonical_inflow_kind="minipool_v3",
+            inv_0d=147_104,
+            inv_1d=196_711,
+            inv_2d=239_442,
+        ),
+    )
+    mp_drill = _write_json(
+        tmp_path / "mp.json",
+        _sample_class_pbs_drill_doc(
+            canonical_inflow_kind="megapool",
+            inv_0d=147_873,
+            inv_1d=302_015,
+            inv_2d=401_269,
+        ),
+    )
+    nd_drill = _write_json(
+        tmp_path / "nd.json",
+        _sample_class_pbs_drill_doc(
+            canonical_inflow_kind="node_distributor",
+            inv_0d=147_873,
+            inv_1d=318_278,
+            inv_2d=437_095,
+        ),
+    )
+    out_main = tmp_path / "out" / "backtest.json"
+    out_cmp = tmp_path / "out" / "compare.json"
+
+    rc = main(
+        [
+            "--panel-json",
+            str(panel_path),
+            "--pbs-drill-json",
+            str(v3_drill),
+            "--megapool-drill-json",
+            str(mp_drill),
+            "--node-distributor-drill-json",
+            str(nd_drill),
+            "--inflow-source-profile",
+            "minipool_v3",
+            "--out",
+            str(out_main),
+            "--compare-source-profiles-out",
+            str(out_cmp),
+        ]
+    )
+    assert rc == 0
+    stdout_doc = json.loads(capsys.readouterr().out)
+    assert stdout_doc["schema"] == INFLOW_EVENT_BACKTEST_SCHEMA
+    assert stdout_doc["compare_source_profiles_out"] == str(out_cmp)
+
+    main_doc = json.loads(out_main.read_bytes())
+    cmp_doc = json.loads(out_cmp.read_bytes())
+    assert verify_reth_inflow_backtest_report(main_doc) is True
+    assert verify_heterogeneous_gas_comparison_report(cmp_doc) is True
+    assert stdout_doc["compare_report_sha256"] == cmp_doc["report_sha256"]
+
+    # Refuse colliding --compare-source-profiles-out == --out without leaving partial files
+    rc_col = main(
+        [
+            "--panel-json",
+            str(panel_path),
+            "--out",
+            str(tmp_path / "col.json"),
+            "--compare-source-profiles-out",
+            str(tmp_path / "col.json"),
+        ]
+    )
+    assert rc_col == 2
+    assert not (tmp_path / "col.json").exists()
+
+    # Refuse overwriting existing --compare-source-profiles-out without creating --out
+    rc_ow = main(
+        [
+            "--panel-json",
+            str(panel_path),
+            "--out",
+            str(tmp_path / "new_main.json"),
+            "--compare-source-profiles-out",
+            str(out_cmp),
+        ]
+    )
+    assert rc_ow == 2
+    assert not (tmp_path / "new_main.json").exists()

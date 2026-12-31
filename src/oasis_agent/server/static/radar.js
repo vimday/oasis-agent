@@ -548,6 +548,95 @@ const inflowTaxonomyTopSenderKeys = [
   "same_tx_burn_bundled_count",
   "max_event_eth_wei",
 ];
+const saturnScanModes = new Set(["all", "latest", "strided"]);
+const saturnScanSourceKinds = new Set(["megapool", "node_distributor"]);
+const saturnScanLockReason = "pending_validator_exit";
+const saturnScanMaxNodesCap = 10_000;
+const saturnScanMinGasCost = 1;
+const saturnScanMaxGasCost = 1_000_000;
+const saturnScanMaxCandidates = 256;
+const saturnScanProvenanceKeys = [
+  "chain_id",
+  "rpc_url_redacted",
+  "rocket_storage_address",
+  "node_manager_address",
+  "megapool_factory_address",
+  "node_distributor_factory_address",
+  "deposit_pool_address",
+  "reth_address",
+  "multicall3_address",
+  "block_number",
+  "block_hash",
+  "block_timestamp",
+  "base_fee_per_gas_wei",
+  "scan_mode",
+  "skip_node_distributors",
+  "megapool_gas_cost",
+  "node_distributor_gas_cost",
+  "requests_used",
+  "rpc_cost_usd_micros",
+  "evidence_count",
+  "evidence_digest_sha256",
+];
+const saturnScanProtocolStateKeys = [
+  "reth_total_collateral_wei",
+  "reth_exchange_rate_wad",
+  "deposit_pool_balance_wei",
+  "deposit_pool_excess_wei",
+  "total_nodes_onchain",
+  "nodes_scanned",
+];
+const saturnScanSummaryKeys = [
+  "megapools_deployed",
+  "megapools_active_validators_total",
+  "megapools_with_balance",
+  "megapools_refund_only",
+  "megapools_distributable",
+  "megapool_distributable_eth_wei",
+  "megapool_protocol_share_eth_wei",
+  "megapools_exit_locked",
+  "megapool_exit_locked_distributable_eth_wei",
+  "megapool_exit_locked_protocol_share_eth_wei",
+  "megapool_refund_balance_eth_wei",
+  "node_distributors_initialised",
+  "node_distributors_with_balance",
+  "node_distributors_distributable",
+  "node_distributor_distributable_eth_wei",
+  "node_distributor_protocol_share_eth_wei",
+  "total_distributable_candidates",
+  "total_protocol_share_eth_wei",
+  "candidates_exceeding_100bps_breakeven",
+];
+const saturnScanCandidateKeys = [
+  "address",
+  "node_address",
+  "source_kind",
+  "eth_balance_wei",
+  "distributable_balance_wei",
+  "protocol_share_eth_wei",
+  "refund_value_wei",
+  "active_validator_count",
+  "exiting_validator_count",
+  "debt_wei",
+  "gas_cost",
+  "breakeven_base_fee_wei",
+  "allowlisted",
+];
+const saturnScanExitLockedKeys = [
+  "address",
+  "node_address",
+  "source_kind",
+  "eth_balance_wei",
+  "distributable_balance_wei",
+  "protocol_share_eth_wei",
+  "refund_value_wei",
+  "active_validator_count",
+  "exiting_validator_count",
+  "debt_wei",
+  "gas_cost",
+  "breakeven_base_fee_wei",
+  "lock_reason",
+];
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -611,6 +700,15 @@ function formatWeiToEth6(weiStr) {
   const frac = ((wei % 1_000_000_000_000_000_000n) / 1_000_000_000_000n)
     .toString()
     .padStart(6, "0");
+  return `${whole.toString()}.${frac}`;
+}
+
+function formatWeiToGwei3(weiStr) {
+  const wei = BigInt(weiStr);
+  const whole = wei / 1_000_000_000n;
+  const frac = ((wei % 1_000_000_000n) / 1_000_000n)
+    .toString()
+    .padStart(3, "0");
   return `${whole.toString()}.${frac}`;
 }
 
@@ -3135,6 +3233,364 @@ function isValidInflowTaxonomy(section) {
   return true;
 }
 
+function isValidSaturnInflowScan(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.provenance == null &&
+      section.protocol_state == null &&
+      section.summary == null &&
+      section.candidates == null &&
+      section.exit_locked_megapools == null;
+  }
+  if (
+    section.schema !== "oasis.reth-saturn-inflow-scan.v1" ||
+    !isSha256(section.report_sha256)
+  ) {
+    return false;
+  }
+
+  const prov = section.provenance;
+  if (
+    !hasExactKeys(prov, saturnScanProvenanceKeys) ||
+    prov.chain_id !== 1 ||
+    typeof prov.rpc_url_redacted !== "string" ||
+    !prov.rpc_url_redacted.startsWith("https://") ||
+    /[\s?#@]/.test(prov.rpc_url_redacted) ||
+    prov.rocket_storage_address !== depositProbeRocketStorage ||
+    prov.reth_address !== depositProbeRethAddress ||
+    prov.multicall3_address !== minipoolScanMulticall3 ||
+    !isNonNegSafeInt(prov.block_number) ||
+    typeof prov.block_hash !== "string" ||
+    !lowerHash32Pattern.test(prov.block_hash) ||
+    prov.block_hash === depositProbeZeroHash32 ||
+    !isPosSafeInt(prov.block_timestamp) ||
+    !isUintStr(prov.base_fee_per_gas_wei) ||
+    typeof prov.scan_mode !== "string" ||
+    !saturnScanModes.has(prov.scan_mode) ||
+    typeof prov.skip_node_distributors !== "boolean" ||
+    !isPosSafeInt(prov.megapool_gas_cost) ||
+    prov.megapool_gas_cost < saturnScanMinGasCost ||
+    prov.megapool_gas_cost > saturnScanMaxGasCost ||
+    !isPosSafeInt(prov.node_distributor_gas_cost) ||
+    prov.node_distributor_gas_cost < saturnScanMinGasCost ||
+    prov.node_distributor_gas_cost > saturnScanMaxGasCost ||
+    !isPosSafeInt(prov.requests_used) ||
+    prov.rpc_cost_usd_micros !== 0 ||
+    !isPosSafeInt(prov.evidence_count) ||
+    prov.evidence_count !== prov.requests_used ||
+    !isSha256(prov.evidence_digest_sha256)
+  ) {
+    return false;
+  }
+  const resolvedSet = new Set();
+  for (const field of [
+    "node_manager_address",
+    "megapool_factory_address",
+    "node_distributor_factory_address",
+    "deposit_pool_address",
+  ]) {
+    const addr = prov[field];
+    if (
+      typeof addr !== "string" ||
+      !lowerAddrPattern.test(addr) ||
+      addr === depositProbeZeroAddr
+    ) {
+      return false;
+    }
+    resolvedSet.add(addr);
+  }
+  if (resolvedSet.size !== 4) return false;
+
+  const ps = section.protocol_state;
+  if (
+    !hasExactKeys(ps, saturnScanProtocolStateKeys) ||
+    !isUintStr(ps.reth_total_collateral_wei) ||
+    typeof ps.reth_exchange_rate_wad !== "string" ||
+    !posUintStrPattern.test(ps.reth_exchange_rate_wad) ||
+    !isUintStr(ps.deposit_pool_balance_wei) ||
+    !isUintStr(ps.deposit_pool_excess_wei) ||
+    !isNonNegSafeInt(ps.total_nodes_onchain) ||
+    !isNonNegSafeInt(ps.nodes_scanned) ||
+    ps.nodes_scanned > ps.total_nodes_onchain ||
+    ps.nodes_scanned > saturnScanMaxNodesCap
+  ) {
+    return false;
+  }
+
+  const s = section.summary;
+  const cands = section.candidates;
+  const locked = section.exit_locked_megapools;
+  if (
+    !hasExactKeys(s, saturnScanSummaryKeys) ||
+    !Array.isArray(cands) ||
+    !Array.isArray(locked)
+  ) {
+    return false;
+  }
+
+  if (
+    !isNonNegSafeInt(s.megapools_deployed) ||
+    !isNonNegSafeInt(s.megapools_active_validators_total) ||
+    !isNonNegSafeInt(s.megapools_with_balance) ||
+    !isNonNegSafeInt(s.megapools_refund_only) ||
+    !isNonNegSafeInt(s.megapools_distributable) ||
+    !isUintStr(s.megapool_distributable_eth_wei) ||
+    !isUintStr(s.megapool_protocol_share_eth_wei) ||
+    !isNonNegSafeInt(s.megapools_exit_locked) ||
+    !isUintStr(s.megapool_exit_locked_distributable_eth_wei) ||
+    !isUintStr(s.megapool_exit_locked_protocol_share_eth_wei) ||
+    !isUintStr(s.megapool_refund_balance_eth_wei) ||
+    !isNonNegSafeInt(s.node_distributors_initialised) ||
+    !isNonNegSafeInt(s.node_distributors_with_balance) ||
+    !isNonNegSafeInt(s.node_distributors_distributable) ||
+    !isUintStr(s.node_distributor_distributable_eth_wei) ||
+    !isUintStr(s.node_distributor_protocol_share_eth_wei) ||
+    !isNonNegSafeInt(s.total_distributable_candidates) ||
+    !isUintStr(s.total_protocol_share_eth_wei) ||
+    !isNonNegSafeInt(s.candidates_exceeding_100bps_breakeven)
+  ) {
+    return false;
+  }
+
+  const mpDistWei = BigInt(s.megapool_distributable_eth_wei);
+  const mpProtoWei = BigInt(s.megapool_protocol_share_eth_wei);
+  const mpLockDistWei = BigInt(s.megapool_exit_locked_distributable_eth_wei);
+  const mpLockProtoWei = BigInt(s.megapool_exit_locked_protocol_share_eth_wei);
+  const mpRefWei = BigInt(s.megapool_refund_balance_eth_wei);
+  const ndDistWei = BigInt(s.node_distributor_distributable_eth_wei);
+  const ndProtoWei = BigInt(s.node_distributor_protocol_share_eth_wei);
+  const totProtoWei = BigInt(s.total_protocol_share_eth_wei);
+
+  if (
+    s.megapools_deployed > ps.nodes_scanned ||
+    s.megapools_with_balance > s.megapools_deployed ||
+    s.megapools_refund_only + s.megapools_distributable + s.megapools_exit_locked >
+      s.megapools_with_balance ||
+    (s.megapools_deployed === 0 && (s.megapools_active_validators_total !== 0 || mpRefWei !== 0n)) ||
+    mpProtoWei > mpDistWei ||
+    (s.megapools_distributable === 0 && (mpDistWei !== 0n || mpProtoWei !== 0n)) ||
+    (s.megapools_distributable > 0 && mpProtoWei < BigInt(s.megapools_distributable)) ||
+    mpLockProtoWei > mpLockDistWei ||
+    (s.megapools_exit_locked === 0 && (mpLockDistWei !== 0n || mpLockProtoWei !== 0n)) ||
+    (s.megapools_exit_locked > 0 && mpLockProtoWei < BigInt(s.megapools_exit_locked)) ||
+    (prov.skip_node_distributors && s.node_distributors_initialised !== 0) ||
+    s.node_distributors_initialised > ps.nodes_scanned ||
+    s.node_distributors_with_balance > s.node_distributors_initialised ||
+    s.node_distributors_distributable > s.node_distributors_with_balance ||
+    ndProtoWei > ndDistWei ||
+    (s.node_distributors_distributable === 0 && (ndDistWei !== 0n || ndProtoWei !== 0n)) ||
+    (s.node_distributors_distributable > 0 &&
+      ndProtoWei < BigInt(s.node_distributors_distributable)) ||
+    s.total_distributable_candidates !==
+      s.megapools_distributable + s.node_distributors_distributable ||
+    totProtoWei !== mpProtoWei + ndProtoWei ||
+    s.candidates_exceeding_100bps_breakeven > s.total_distributable_candidates
+  ) {
+    return false;
+  }
+
+  const expectedLen = Math.min(s.total_distributable_candidates, saturnScanMaxCandidates);
+  if (cands.length !== expectedLen || locked.length !== s.megapools_exit_locked) return false;
+
+  const baseFeeWei = BigInt(prov.base_fee_per_gas_wei);
+  const seenAddrs = new Set();
+  let prevProto = null;
+  let prevGas = null;
+  let prevAddr = null;
+  let mpSeen = 0;
+  let mpDistSum = 0n;
+  let mpProtoSum = 0n;
+  let mpRefSum = 0n;
+  let mpValSum = 0;
+  let ndSeen = 0;
+  let ndDistSum = 0n;
+  let ndProtoSum = 0n;
+  let passCount = 0;
+
+  for (const row of cands) {
+    if (
+      !hasExactKeys(row, saturnScanCandidateKeys) ||
+      typeof row.address !== "string" ||
+      !lowerAddrPattern.test(row.address) ||
+      row.address === depositProbeZeroAddr ||
+      seenAddrs.has(row.address) ||
+      typeof row.node_address !== "string" ||
+      !lowerAddrPattern.test(row.node_address) ||
+      row.node_address === depositProbeZeroAddr ||
+      typeof row.source_kind !== "string" ||
+      !saturnScanSourceKinds.has(row.source_kind) ||
+      typeof row.eth_balance_wei !== "string" ||
+      !posUintStrPattern.test(row.eth_balance_wei) ||
+      typeof row.distributable_balance_wei !== "string" ||
+      !posUintStrPattern.test(row.distributable_balance_wei) ||
+      typeof row.protocol_share_eth_wei !== "string" ||
+      !posUintStrPattern.test(row.protocol_share_eth_wei) ||
+      !isUintStr(row.refund_value_wei) ||
+      !isNonNegSafeInt(row.active_validator_count) ||
+      row.exiting_validator_count !== 0 ||
+      !isUintStr(row.debt_wei) ||
+      !isPosSafeInt(row.gas_cost) ||
+      !isUintStr(row.breakeven_base_fee_wei) ||
+      row.allowlisted !== true
+    ) {
+      return false;
+    }
+
+    const ethWei = BigInt(row.eth_balance_wei);
+    const distWei = BigInt(row.distributable_balance_wei);
+    const protoWei = BigInt(row.protocol_share_eth_wei);
+    const refWei = BigInt(row.refund_value_wei);
+    const beWei = BigInt(row.breakeven_base_fee_wei);
+    const gasBi = BigInt(row.gas_cost);
+    if (protoWei < 1n || protoWei > distWei || distWei > ethWei) return false;
+
+    if (row.source_kind === "megapool") {
+      if (row.gas_cost !== prov.megapool_gas_cost) return false;
+      mpSeen += 1;
+      mpDistSum += distWei;
+      mpProtoSum += protoWei;
+      mpRefSum += refWei;
+      mpValSum += row.active_validator_count;
+    } else {
+      if (
+        prov.skip_node_distributors ||
+        row.gas_cost !== prov.node_distributor_gas_cost ||
+        distWei !== ethWei ||
+        refWei !== 0n ||
+        row.active_validator_count !== 0 ||
+        row.debt_wei !== "0"
+      ) {
+        return false;
+      }
+      ndSeen += 1;
+      ndDistSum += distWei;
+      ndProtoSum += protoWei;
+    }
+
+    const expectedBe = (protoWei * 100n) / (10_000n * gasBi);
+    if (beWei !== expectedBe) return false;
+
+    if (prevProto !== null) {
+      const lhs = prevProto * gasBi;
+      const rhs = protoWei * prevGas;
+      const ordered =
+        lhs > rhs ||
+        (lhs === rhs && prevProto > protoWei) ||
+        (lhs === rhs && prevProto === protoWei && prevAddr < row.address);
+      if (!ordered) return false;
+    }
+    prevProto = protoWei;
+    prevGas = gasBi;
+    prevAddr = row.address;
+    seenAddrs.add(row.address);
+    if (beWei >= baseFeeWei) passCount += 1;
+  }
+
+  let prevLockProto = null;
+  let prevLockAddr = null;
+  let lockDistSum = 0n;
+  let lockProtoSum = 0n;
+  let lockRefSum = 0n;
+  let lockValSum = 0;
+
+  for (const row of locked) {
+    if (
+      !hasExactKeys(row, saturnScanExitLockedKeys) ||
+      typeof row.address !== "string" ||
+      !lowerAddrPattern.test(row.address) ||
+      row.address === depositProbeZeroAddr ||
+      seenAddrs.has(row.address) ||
+      typeof row.node_address !== "string" ||
+      !lowerAddrPattern.test(row.node_address) ||
+      row.node_address === depositProbeZeroAddr ||
+      row.source_kind !== "megapool" ||
+      typeof row.eth_balance_wei !== "string" ||
+      !posUintStrPattern.test(row.eth_balance_wei) ||
+      typeof row.distributable_balance_wei !== "string" ||
+      !posUintStrPattern.test(row.distributable_balance_wei) ||
+      typeof row.protocol_share_eth_wei !== "string" ||
+      !posUintStrPattern.test(row.protocol_share_eth_wei) ||
+      !isUintStr(row.refund_value_wei) ||
+      !isNonNegSafeInt(row.active_validator_count) ||
+      !isPosSafeInt(row.exiting_validator_count) ||
+      !isUintStr(row.debt_wei) ||
+      row.gas_cost !== prov.megapool_gas_cost ||
+      !isUintStr(row.breakeven_base_fee_wei) ||
+      row.lock_reason !== saturnScanLockReason
+    ) {
+      return false;
+    }
+
+    const ethWei = BigInt(row.eth_balance_wei);
+    const distWei = BigInt(row.distributable_balance_wei);
+    const protoWei = BigInt(row.protocol_share_eth_wei);
+    const refWei = BigInt(row.refund_value_wei);
+    const beWei = BigInt(row.breakeven_base_fee_wei);
+    const gasBi = BigInt(row.gas_cost);
+    if (protoWei < 1n || protoWei > distWei || distWei > ethWei) return false;
+    if (beWei !== (protoWei * 100n) / (10_000n * gasBi)) return false;
+
+    if (prevLockProto !== null) {
+      const ordered =
+        prevLockProto > protoWei ||
+        (prevLockProto === protoWei && prevLockAddr < row.address);
+      if (!ordered) return false;
+    }
+    prevLockProto = protoWei;
+    prevLockAddr = row.address;
+    seenAddrs.add(row.address);
+    lockDistSum += distWei;
+    lockProtoSum += protoWei;
+    lockRefSum += refWei;
+    lockValSum += row.active_validator_count;
+  }
+
+  if (lockDistSum !== mpLockDistWei || lockProtoSum !== mpLockProtoWei) {
+    return false;
+  }
+  if (
+    mpValSum + lockValSum > s.megapools_active_validators_total ||
+    mpRefSum + lockRefSum + BigInt(s.megapools_refund_only) > mpRefWei
+  ) {
+    return false;
+  }
+  if (s.total_distributable_candidates <= saturnScanMaxCandidates) {
+    if (
+      mpSeen !== s.megapools_distributable ||
+      mpDistSum !== mpDistWei ||
+      mpProtoSum !== mpProtoWei ||
+      ndSeen !== s.node_distributors_distributable ||
+      ndDistSum !== ndDistWei ||
+      ndProtoSum !== ndProtoWei ||
+      passCount !== s.candidates_exceeding_100bps_breakeven
+    ) {
+      return false;
+    }
+  } else {
+    if (
+      mpSeen > s.megapools_distributable ||
+      mpDistSum > mpDistWei ||
+      mpProtoSum > mpProtoWei ||
+      ndSeen > s.node_distributors_distributable ||
+      ndDistSum > ndDistWei ||
+      ndProtoSum > ndProtoWei
+    ) {
+      return false;
+    }
+    if (passCount < saturnScanMaxCandidates) {
+      if (s.candidates_exceeding_100bps_breakeven !== passCount) return false;
+    } else if (
+      s.candidates_exceeding_100bps_breakeven < saturnScanMaxCandidates ||
+      s.candidates_exceeding_100bps_breakeven > s.total_distributable_candidates
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -3148,6 +3604,7 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_minipool_scan", isValidMinipoolScan],
     ["reth_eip4895_probe", isValidEip4895Probe],
     ["reth_inflow_taxonomy", isValidInflowTaxonomy],
+    ["reth_saturn_scan", isValidSaturnInflowScan],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -3552,6 +4009,7 @@ function renderRethBurn(rethBurn) {
   const ms = rethBurn.reth_minipool_scan ?? null;
   const ep = rethBurn.reth_eip4895_probe ?? null;
   const it = rethBurn.reth_inflow_taxonomy ?? null;
+  const sat = rethBurn.reth_saturn_scan ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -3563,7 +4021,8 @@ function renderRethBurn(rethBurn) {
     dp?.available ||
     ms?.available ||
     ep?.available ||
-    it?.available
+    it?.available ||
+    sat?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -3884,6 +4343,37 @@ function renderRethBurn(rethBurn) {
         value: inflowTaxonomySourceClasses
           .map(cls => `${cls}:${fmtInt(byCls[cls].events_count)} (${formatBpsPct(byCls[cls].event_share_bps)})`)
           .join(" · "),
+      },
+    );
+  }
+  if (sat?.available) {
+    const prov = sat.provenance;
+    const ps = sat.protocol_state;
+    const s = sat.summary;
+    const top0 = sat.candidates[0] ?? null;
+    const topLocked = sat.exit_locked_megapools[0] ?? null;
+    const topText = top0
+      ? `${top0.source_kind} ${short(top0.address, 12)} · ${formatWeiToEth6(top0.protocol_share_eth_wei)} ETH @ ${fmtInt(top0.gas_cost)} gas (BE ${formatWeiToGwei3(top0.breakeven_base_fee_wei)} gwei)`
+      : "None";
+    const lockText = topLocked
+      ? `${fmtInt(s.megapools_exit_locked)} MPs · ${formatWeiToEth6(s.megapool_exit_locked_protocol_share_eth_wei)} ETH rETH (${formatWeiToEth6(s.megapool_exit_locked_distributable_eth_wei)} ETH dist) · top ${short(topLocked.address, 12)} (${fmtInt(topLocked.exiting_validator_count)} exiting)`
+      : "0 locked MPs · 0.000000 ETH";
+    statsCards.push(
+      {
+        label: "Saturn-1 Live Scan (Nodes / Megapools / NodeDist)",
+        value: `${fmtInt(ps.nodes_scanned)}/${fmtInt(ps.total_nodes_onchain)} nodes (${prov.scan_mode}) · ${fmtInt(s.megapools_deployed)} MPs (${fmtInt(s.megapools_active_validators_total)} vals, ${fmtInt(s.megapools_distributable)} dist, ${fmtInt(s.megapools_exit_locked)} exit-locked) · ${fmtInt(s.node_distributors_initialised)} NDs (${fmtInt(s.node_distributors_distributable)} dist)`,
+      },
+      {
+        label: "Saturn-1 Distributable rETH Share & 100 bps BE",
+        value: `${fmtInt(s.total_distributable_candidates)} cands · ${formatWeiToEth6(s.total_protocol_share_eth_wei)} ETH (MP ${formatWeiToEth6(s.megapool_protocol_share_eth_wei)} · ND ${formatWeiToEth6(s.node_distributor_protocol_share_eth_wei)}) · >=100bps BE: ${fmtInt(s.candidates_exceeding_100bps_breakeven)}/${fmtInt(s.total_distributable_candidates)}`,
+      },
+      {
+        label: "Saturn-1 Exit-Locked Unlock Watchlist",
+        value: lockText,
+      },
+      {
+        label: "Saturn-1 Top Rational Candidate (ETH / Gas)",
+        value: topText,
       },
     );
   }
@@ -4670,6 +5160,65 @@ function renderRethBurn(rethBurn) {
     } else if (it !== null) {
       detailLines.push("Inflow Taxonomy Probe: Not loaded");
       tableRows.push([esc("Inflow Taxonomy Probe"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (sat?.available) {
+      const prov = sat.provenance;
+      const ps = sat.protocol_state;
+      const s = sat.summary;
+      const top0 = sat.candidates[0] ?? null;
+      const topLocked = sat.exit_locked_megapools[0] ?? null;
+      const satSummary = [
+        `block=${fmtInt(prov.block_number)} (${prov.scan_mode})`,
+        `nodes=${fmtInt(ps.nodes_scanned)}/${fmtInt(ps.total_nodes_onchain)}`,
+        `megapools=${fmtInt(s.megapools_deployed)} (vals=${fmtInt(s.megapools_active_validators_total)}, bal=${fmtInt(s.megapools_with_balance)}, refund_only=${fmtInt(s.megapools_refund_only)}, dist=${fmtInt(s.megapools_distributable)}, exit_locked=${fmtInt(s.megapools_exit_locked)})`,
+        `node_dist=${fmtInt(s.node_distributors_initialised)} (bal=${fmtInt(s.node_distributors_with_balance)}, dist=${fmtInt(s.node_distributors_distributable)})`,
+        `rpc_reqs=${fmtInt(prov.requests_used)} (cost=${fmtInt(prov.rpc_cost_usd_micros)} micros)`,
+      ].join(" · ");
+      const satEcon = [
+        `total_proto=${formatWeiToEth6(s.total_protocol_share_eth_wei)} ETH`,
+        `mp_proto=${formatWeiToEth6(s.megapool_protocol_share_eth_wei)} ETH (refund=${formatWeiToEth6(s.megapool_refund_balance_eth_wei)} ETH)`,
+        `nd_proto=${formatWeiToEth6(s.node_distributor_protocol_share_eth_wei)} ETH`,
+        `exit_locked=${fmtInt(s.megapools_exit_locked)} (${formatWeiToEth6(s.megapool_exit_locked_protocol_share_eth_wei)} ETH rETH / ${formatWeiToEth6(s.megapool_exit_locked_distributable_eth_wei)} ETH dist)`,
+        `gas=${fmtInt(prov.megapool_gas_cost)}/${fmtInt(prov.node_distributor_gas_cost)}`,
+        `be_100bps=${fmtInt(s.candidates_exceeding_100bps_breakeven)}/${fmtInt(s.total_distributable_candidates)} (base_fee=${formatWeiToGwei3(prov.base_fee_per_gas_wei)} gwei)`,
+        top0
+          ? `top1=${top0.source_kind}:${short(top0.address, 12)} (${formatWeiToEth6(top0.protocol_share_eth_wei)} ETH, BE ${formatWeiToGwei3(top0.breakeven_base_fee_wei)} gwei)`
+          : "top1=none",
+        topLocked
+          ? `top_locked=${short(topLocked.address, 12)} (${formatWeiToEth6(topLocked.protocol_share_eth_wei)} ETH, exiting=${fmtInt(topLocked.exiting_validator_count)})`
+          : "top_locked=none",
+      ].join(" · ");
+      detailLines.push(
+        `Saturn-1 Pending-Rewards Scan [${shadowNonDirectBadge}] · ${satSummary} · sha256=${short(sat.report_sha256, 12)}`
+      );
+      detailLines.push(`Saturn-1 Distributable Economics & Breakeven: ${satEcon}`);
+      tableRows.push(
+        [
+          esc("Saturn-1 Pending-Rewards Scan (Live Mainnet)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`MP=${fmtInt(s.megapools_distributable)}/${fmtInt(s.megapools_deployed)}`),
+            badgeHtml(`lock=${fmtInt(s.megapools_exit_locked)}`),
+            badgeHtml(`ND=${fmtInt(s.node_distributors_distributable)}/${fmtInt(s.node_distributors_initialised)}`),
+            badgeHtml(`cands=${fmtInt(s.total_distributable_candidates)}`),
+          ].join(" "),
+          `${esc(satSummary)} · ${digestHtml(sat.report_sha256)}`,
+        ],
+        [
+          esc("Saturn-1 Distributable Economics & Breakeven"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`proto=${formatWeiToEth6(s.total_protocol_share_eth_wei)} ETH`),
+            badgeHtml(`lock=${formatWeiToEth6(s.megapool_exit_locked_protocol_share_eth_wei)} ETH`),
+            badgeHtml(`BE=${fmtInt(s.candidates_exceeding_100bps_breakeven)}/${fmtInt(s.total_distributable_candidates)}`),
+          ].join(" "),
+          esc(satEcon),
+        ],
+      );
+    } else if (sat !== null) {
+      detailLines.push("Saturn-1 Pending-Rewards Scan: Not loaded");
+      tableRows.push([esc("Saturn-1 Pending-Rewards Scan"), badgeHtml("Not loaded"), esc("Not loaded")]);
     }
   }
   $("radar-reth-detail").textContent = detailLines.join("\n");

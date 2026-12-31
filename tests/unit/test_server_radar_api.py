@@ -7637,3 +7637,417 @@ def test_wave47_inflow_taxonomy_manifest_digest_mismatch_fails_closed(tmp_path: 
             resp = client.get(route)
             assert resp.status_code == 503
             assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _sample_wave48_saturn_scan_cli_artifact() -> dict[str, Any]:
+    """Build an unsealed Wave 48 oasis.reth-saturn-inflow-scan.v1 CLI payload."""
+    eth = 10**18
+    mp_gas = 154_142
+    nd_gas = 170_405
+    nm_addr = "0xcf2d76a7499d3acb5a22ce83c027651e8d76e250"
+    mpf_addr = "0xd5bffeaa9f373b9c367132772faa0b88e3f0e38b"
+    ndf_addr = "0xe228017f77b3e0785e794e4c0a8a6b935bb4037c"
+    dp_addr = "0xce15294273cfb9d9b628f4d61636623decdf4fdc"
+    block_hash = "0x" + sha256_hex(b"w48-api-saturn-blk-26744300")
+    evidence = [
+        {
+            "id": i,
+            "stage": "scan",
+            "method": "eth_call" if i >= 4 else "eth_getBlockByNumber",
+            "status_code": 200,
+            "request_sha256": sha256_hex(f"w48-api-sat-req-{i}".encode()),
+            "response_sha256": sha256_hex(f"w48-api-sat-resp-{i}".encode()),
+        }
+        for i in range(1, 11)
+    ]
+    mp1_proto = 500_000_000_000_000_000
+    mp2_proto = 300_000_000_000_000_000
+    nd1_proto = 310_000_000_000_000_000
+    mp3_proto = 800_000_000_000_000
+    lock1_proto = 6_000_000_000_000_000_000
+    lock2_proto = 2_000_000_000_000_000_000
+
+    def _be(proto: int, gas: int) -> str:
+        return str((proto * 100) // (10_000 * gas))
+
+    return {
+        "schema": "oasis.reth-saturn-inflow-scan.v1",
+        "provenance": {
+            "chain_id": 1,
+            "rpc_url_redacted": "https://ethereum-rpc.publicnode.com",
+            "rocket_storage_address": "0x1d8f8f00cfa6758d7be78336684788fb0ee0fa46",
+            "node_manager_address": nm_addr,
+            "megapool_factory_address": mpf_addr,
+            "node_distributor_factory_address": ndf_addr,
+            "deposit_pool_address": dp_addr,
+            "reth_address": "0xae78736cd615f374d3085123a210448e74fc6393",
+            "multicall3_address": "0xca11bde05977b3631167028862be2a173976ca11",
+            "block_number": 26_744_300,
+            "block_hash": block_hash,
+            "block_timestamp": 1_795_300_000,
+            "base_fee_per_gas_wei": "100000000",
+            "scan_mode": "all",
+            "skip_node_distributors": False,
+            "megapool_gas_cost": mp_gas,
+            "node_distributor_gas_cost": nd_gas,
+            "requests_used": 10,
+            "rpc_cost_usd_micros": 0,
+            "evidence_count": 10,
+            "evidence_digest_sha256": sha256_hex(canonical_json(evidence)),
+        },
+        "protocol_state": {
+            "reth_total_collateral_wei": str(15 * eth),
+            "reth_exchange_rate_wad": str(1_130_000_000_000_000_000),
+            "deposit_pool_balance_wei": str(20 * eth),
+            "deposit_pool_excess_wei": "0",
+            "total_nodes_onchain": 4_177,
+            "nodes_scanned": 4_177,
+        },
+        "summary": {
+            "megapools_deployed": 120,
+            "megapools_active_validators_total": 420,
+            "megapools_with_balance": 10,
+            "megapools_refund_only": 2,
+            "megapools_distributable": 3,
+            "megapool_distributable_eth_wei": str(1_201_000_000_000_000_000),
+            "megapool_protocol_share_eth_wei": str(mp1_proto + mp2_proto + mp3_proto),
+            "megapools_exit_locked": 2,
+            "megapool_exit_locked_distributable_eth_wei": str(10_500_000_000_000_000_000),
+            "megapool_exit_locked_protocol_share_eth_wei": str(lock1_proto + lock2_proto),
+            "megapool_refund_balance_eth_wei": str(3_200_000_000_000_000_000),
+            "node_distributors_initialised": 2_500,
+            "node_distributors_with_balance": 5,
+            "node_distributors_distributable": 1,
+            "node_distributor_distributable_eth_wei": str(400_000_000_000_000_000),
+            "node_distributor_protocol_share_eth_wei": str(nd1_proto),
+            "total_distributable_candidates": 4,
+            "total_protocol_share_eth_wei": str(mp1_proto + mp2_proto + mp3_proto + nd1_proto),
+            "candidates_exceeding_100bps_breakeven": 3,
+        },
+        "candidates": [
+            {
+                "address": "0x0000000000000000000000000000000000002001",
+                "node_address": "0x0000000000000000000000000000000000001001",
+                "source_kind": "megapool",
+                "eth_balance_wei": str(1_500_000_000_000_000_000),
+                "distributable_balance_wei": str(800_000_000_000_000_000),
+                "protocol_share_eth_wei": str(mp1_proto),
+                "refund_value_wei": str(700_000_000_000_000_000),
+                "active_validator_count": 185,
+                "exiting_validator_count": 0,
+                "debt_wei": str(10_000_000_000_000_000),
+                "gas_cost": mp_gas,
+                "breakeven_base_fee_wei": _be(mp1_proto, mp_gas),
+                "allowlisted": True,
+            },
+            {
+                "address": "0x0000000000000000000000000000000000002003",
+                "node_address": "0x0000000000000000000000000000000000001003",
+                "source_kind": "megapool",
+                "eth_balance_wei": str(400_000_000_000_000_000),
+                "distributable_balance_wei": str(400_000_000_000_000_000),
+                "protocol_share_eth_wei": str(mp2_proto),
+                "refund_value_wei": "0",
+                "active_validator_count": 12,
+                "exiting_validator_count": 0,
+                "debt_wei": "0",
+                "gas_cost": mp_gas,
+                "breakeven_base_fee_wei": _be(mp2_proto, mp_gas),
+                "allowlisted": True,
+            },
+            {
+                "address": "0x0000000000000000000000000000000000003002",
+                "node_address": "0x0000000000000000000000000000000000001002",
+                "source_kind": "node_distributor",
+                "eth_balance_wei": str(400_000_000_000_000_000),
+                "distributable_balance_wei": str(400_000_000_000_000_000),
+                "protocol_share_eth_wei": str(nd1_proto),
+                "refund_value_wei": "0",
+                "active_validator_count": 0,
+                "exiting_validator_count": 0,
+                "debt_wei": "0",
+                "gas_cost": nd_gas,
+                "breakeven_base_fee_wei": _be(nd1_proto, nd_gas),
+                "allowlisted": True,
+            },
+            {
+                "address": "0x0000000000000000000000000000000000002002",
+                "node_address": "0x0000000000000000000000000000000000001002",
+                "source_kind": "megapool",
+                "eth_balance_wei": str(1_000_000_000_000_000),
+                "distributable_balance_wei": str(1_000_000_000_000_000),
+                "protocol_share_eth_wei": str(mp3_proto),
+                "refund_value_wei": "0",
+                "active_validator_count": 2,
+                "exiting_validator_count": 0,
+                "debt_wei": "0",
+                "gas_cost": mp_gas,
+                "breakeven_base_fee_wei": _be(mp3_proto, mp_gas),
+                "allowlisted": True,
+            },
+        ],
+        "exit_locked_megapools": [
+            {
+                "address": "0x000000000000000000000000000000000000200a",
+                "node_address": "0x000000000000000000000000000000000000100a",
+                "source_kind": "megapool",
+                "eth_balance_wei": str(8_500_000_000_000_000_000),
+                "distributable_balance_wei": str(8_000_000_000_000_000_000),
+                "protocol_share_eth_wei": str(lock1_proto),
+                "refund_value_wei": str(500_000_000_000_000_000),
+                "active_validator_count": 120,
+                "exiting_validator_count": 50,
+                "debt_wei": str(20_000_000_000_000_000),
+                "gas_cost": mp_gas,
+                "breakeven_base_fee_wei": _be(lock1_proto, mp_gas),
+                "lock_reason": "pending_validator_exit",
+            },
+            {
+                "address": "0x0000000000000000000000000000000000002009",
+                "node_address": "0x0000000000000000000000000000000000001009",
+                "source_kind": "megapool",
+                "eth_balance_wei": str(2_500_000_000_000_000_000),
+                "distributable_balance_wei": str(2_500_000_000_000_000_000),
+                "protocol_share_eth_wei": str(lock2_proto),
+                "refund_value_wei": "0",
+                "active_validator_count": 0,
+                "exiting_validator_count": 8,
+                "debt_wei": "0",
+                "gas_cost": mp_gas,
+                "breakeven_base_fee_wei": _be(lock2_proto, mp_gas),
+                "lock_reason": "pending_validator_exit",
+            },
+        ],
+        "evidence": evidence,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
+def _valid_reth_saturn_scan() -> dict[str, Any]:
+    artifact = _sample_wave48_saturn_scan_cli_artifact()
+    digest = sha256_hex(canonical_json(artifact))
+    return {
+        "available": True,
+        "schema": "oasis.reth-saturn-inflow-scan.v1",
+        "report_sha256": digest,
+        "provenance": copy.deepcopy(artifact["provenance"]),
+        "protocol_state": copy.deepcopy(artifact["protocol_state"]),
+        "summary": copy.deepcopy(artifact["summary"]),
+        "candidates": copy.deepcopy(artifact["candidates"]),
+        "exit_locked_megapools": copy.deepcopy(artifact["exit_locked_megapools"]),
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def test_wave48_saturn_scan_served_across_all_six_routes_and_etag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 48 15th Saturn-1 scan artifact serves identically across summary/engines/reth-burn."""
+    artifact = _sample_wave48_saturn_scan_cli_artifact()
+    digest = sha256_hex(canonical_json(artifact))
+    sealed = {**artifact, "report_sha256": digest}
+    artifact_path = tmp_path / "saturn_scan.json"
+    artifact_path.write_bytes(canonical_json(sealed) + b"\n")
+
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_rust_and_executor_engine",
+        lambda **_kw: {"cycles_evaluated": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_evm_sync_and_liquidation_engine",
+        lambda **_kw: {"sync_events_applied": 1, "execution_eligible": False},
+    )
+    monkeypatch.setattr(
+        radar_cli,
+        "_run_cross_venue_and_aleph_engine",
+        lambda **_kw: {
+            "aleph_shm_v12": {"file_sha256": sha256_hex(b"stub-shm")},
+            "execution_eligible": False,
+        },
+    )
+
+    run_dir = tmp_path / "radar-w48-e2e"
+    rc = radar_cli.main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(run_dir),
+            "--now-ms",
+            str(NOW_MS),
+            "--reth-saturn-scan-json",
+            str(artifact_path),
+        ]
+    )
+    assert rc == 0
+    manifest = json.loads((run_dir / "evidence_manifest.json").read_bytes())
+    assert manifest["reth_saturn_scan_sha256"] == digest
+
+    with _radar_client(tmp_path, run_dir) as client:
+        responses = {route: client.get(route) for route in RADAR_ROUTES}
+        for route, resp in responses.items():
+            assert resp.status_code == 200, f"{route}: {resp.text}"
+        summary_sat = responses["/api/v1/radar/summary"].json()["reth_saturn_scan"]
+        engines_sat = responses["/api/v1/radar/engines"].json()["engines"]["reth_saturn_scan"]
+        burn_sat = responses["/api/v1/radar/reth-burn"].json()["reth_saturn_scan"]
+        assert summary_sat == engines_sat == burn_sat
+        for sat in (summary_sat, engines_sat, burn_sat):
+            assert sat["available"] is True
+            assert sat["report_sha256"] == digest
+            assert sat["protocol_state"]["nodes_scanned"] == 4_177
+            assert sat["summary"]["total_distributable_candidates"] == 4
+            assert sat["summary"]["megapools_exit_locked"] == 2
+            assert sat["summary"]["megapool_exit_locked_protocol_share_eth_wei"] == str(
+                8_000_000_000_000_000_000
+            )
+            assert len(sat["exit_locked_megapools"]) == 2
+            assert sat["summary"]["candidates_exceeding_100bps_breakeven"] == 3
+            assert sat["execution_eligible"] is False
+            assert sat["release_permitted"] is False
+            assert sat["promotion_evaluated"] is False
+            assert sat["counts_toward_direct_5bps_gate"] is False
+        etag = responses["/api/v1/radar/reth-burn"].headers["etag"]
+        assert (
+            client.get("/api/v1/radar/reth-burn", headers={"If-None-Match": etag}).status_code
+            == 304
+        )
+
+
+def test_wave48_saturn_scan_omitted_legacy_compat_all_six_routes_200(tmp_path: Path) -> None:
+    report = _v2_report()
+    report["reth_inflow_taxonomy"] = _valid_reth_inflow_taxonomy()
+    run_dir, _ = _write_radar_bundle(tmp_path / "radar-w48-legacy-no-saturn", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 200
+        assert "reth_saturn_scan" not in client.get("/api/v1/radar/summary").json()
+        assert "reth_saturn_scan" not in client.get("/api/v1/radar/reth-burn").json()
+
+
+def _corrupt_wave48_saturn_scan_cases() -> dict[str, dict[str, Any]]:
+    base = _valid_reth_saturn_scan()
+    cases: dict[str, dict[str, Any]] = {}
+
+    def _mut(name: str, fn: Any) -> None:
+        c = copy.deepcopy(base)
+        fn(c)
+        cases[name] = c
+
+    _mut("bad_schema", lambda c: c.update({"schema": "oasis.reth-saturn-inflow-scan.v99"}))
+    _mut("unlock_execution_eligible", lambda c: c.update({"execution_eligible": True}))
+    _mut("unlock_direct_gate", lambda c: c.update({"counts_toward_direct_5bps_gate": True}))
+    _mut("float_requests", lambda c: c["provenance"].update({"requests_used": 10.5}))
+    _mut("bool_gas", lambda c: c["provenance"].update({"megapool_gas_cost": True}))
+    _mut(
+        "zero_megapool_factory",
+        lambda c: c["provenance"].update(
+            {"megapool_factory_address": "0x0000000000000000000000000000000000000000"}
+        ),
+    )
+    _mut(
+        "colliding_registry_addrs",
+        lambda c: c["provenance"].update(
+            {"deposit_pool_address": c["provenance"]["node_manager_address"]}
+        ),
+    )
+    _mut("nonzero_rpc_cost", lambda c: c["provenance"].update({"rpc_cost_usd_micros": 1}))
+    _mut("nodes_scanned_gt_total", lambda c: c["protocol_state"].update({"nodes_scanned": 4_178}))
+    _mut(
+        "bad_total_candidates",
+        lambda c: c["summary"].update({"total_distributable_candidates": 5}),
+    )
+    _mut(
+        "bad_total_protocol_share",
+        lambda c: c["summary"].update({"total_protocol_share_eth_wei": "1"}),
+    )
+    _mut(
+        "bad_breakeven_count",
+        lambda c: c["summary"].update({"candidates_exceeding_100bps_breakeven": 4}),
+    )
+    _mut(
+        "bad_candidate_breakeven",
+        lambda c: c["candidates"][0].update({"breakeven_base_fee_wei": "1"}),
+    )
+    _mut("bad_candidate_gas_cost", lambda c: c["candidates"][0].update({"gas_cost": 55_000}))
+    _mut("bad_candidate_sort_order", lambda c: c["candidates"].reverse())
+    _mut("nd_nonzero_refund", lambda c: c["candidates"][2].update({"refund_value_wei": "1"}))
+    _mut(
+        "candidate_nonzero_exiting",
+        lambda c: c["candidates"][0].update({"exiting_validator_count": 1}),
+    )
+    _mut("exit_locked_count_mismatch", lambda c: c["summary"].update({"megapools_exit_locked": 1}))
+    _mut(
+        "exit_locked_zero_exiting",
+        lambda c: c["exit_locked_megapools"][0].update({"exiting_validator_count": 0}),
+    )
+    _mut(
+        "exit_locked_bad_reason",
+        lambda c: c["exit_locked_megapools"][0].update({"lock_reason": "other"}),
+    )
+    _mut(
+        "exit_locked_proto_sum_mismatch",
+        lambda c: c["summary"].update({"megapool_exit_locked_protocol_share_eth_wei": "1"}),
+    )
+    _mut("exit_locked_sort_order", lambda c: c["exit_locked_megapools"].reverse())
+    _mut(
+        "exit_locked_addr_collision",
+        lambda c: c["exit_locked_megapools"][0].update({"address": c["candidates"][0]["address"]}),
+    )
+    _mut("conflicting_unavailable", lambda c: c.update({"available": False}))
+    return cases
+
+
+WAVE48_SATURN_SCAN_CORRUPT_CASES = _corrupt_wave48_saturn_scan_cases()
+
+
+@pytest.mark.parametrize("case", sorted(WAVE48_SATURN_SCAN_CORRUPT_CASES))
+def test_wave48_saturn_scan_corrupt_sections_fail_closed_across_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_saturn_scan"] = WAVE48_SATURN_SCAN_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-w48-sat-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def test_wave48_saturn_scan_manifest_digest_mismatch_fails_closed(tmp_path: Path) -> None:
+    report = _v2_report()
+    report["reth_saturn_scan"] = _valid_reth_saturn_scan()
+    run_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w48-sat-manifest",
+        report,
+        manifest_overrides={"reth_saturn_scan_sha256": "0" * 64},
+    )
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+    # Manifest carries digest while section is absent from radar_report.json -> 503 on all routes!
+    report_missing = _v2_report()
+    run_dir_missing, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w48-sat-missing-section",
+        report_missing,
+        manifest_overrides={"reth_saturn_scan_sha256": _valid_reth_saturn_scan()["report_sha256"]},
+    )
+    with _radar_client(tmp_path, run_dir_missing) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
