@@ -1,6 +1,6 @@
 # 当前实现与验证边界
 
-更新于 2026-12-31。这里记录已实现能力、已验证结果和待解决问题。发布资格以具体代码、
+更新于 2027-01-01。这里记录已实现能力、已验证结果和待解决问题。发布资格以具体代码、
 配置、当前证据和授权为准。历史验收记录适用于其原始范围。
 
 ## 当前工作
@@ -83,6 +83,12 @@
 没有已验证的持续净盈利。合成测试、冻结文件回放和真实签名或广播属于不同验收层次。
 
 ## 证据导航
+
+- 2027 年 1 月 1 日，[Wave 55 · PR #22 主干合入、最新主网头部块自动 Docker Osaka EVM 双块闭环对拍（`<= 1 bps`）、2 次免费 RPC 执行层 Saturn-1 余额与 `16.34 ETH` 存款池异动联查及 27 产物 / 36 键监控雷达](verification/WAVE55_27ARTIFACT_RADAR_LIVE_OSAKA_PARITY_AND_SATURN_EL_WATCH_20270101.md)。
+  在 Wave 54 经 PR #22 正式合入 `origin/main`（`632a663`，PR 检查 8/8 全绿）基础上零冲突落地三项提交（`e225e03`、`6d39124`、`ff5489d`，分支 `wave55/radar-27artifacts-live-osaka-sample-parity-and-saturn-el-balance-watch`，CI `53006733934` **首次推送 4/4 全绿**，连续 **29 个 Wave 27–55 全绿**；本地全量 **11,219** 项 Python + 138 个子测试 / **286** 项合约 / **148** 项 Rust / 12 前端模块通过，Bandit **340,793** 行 / Slither 0 告警）：
+  （1）在 [run_reth_dual_deep_2tx_shadow_monitor.py](../scripts/run_reth_dual_deep_2tx_shadow_monitor.py) 新增 `--live-osaka-verify-latest` 自动联动未改字节码 Docker Osaka Anvil 对最新主网头部块做同块实链对拍，在 Aleph 实测跨 `3,381` 块（~11.3 小时，`26,748,313 .. 26,751,694`，`e6b0e2b4…`，`17` 次免费 RPC，`USD 0`）达成 **`4/4`（`100%`）全胜**、相对单池增量中位 `+0.247978 ETH`（最高 **`+0.316844 ETH`**）、纯热路径 **`p50 = 6.814 ms`**，且双块自动对拍（`26,748,313` + 2027-01-01 头部块 `26,751,694` `dbd4677f…`，离线 `1.419404 ETH` vs 实时 Osaka EVM `1.419387 ETH`）误差仅 **`0.000016346 ETH`（`<= 1 bps`）**通过 `verified_within_threshold`；
+  （2）新增 2 次免费 RPC 执行层 Saturn-1 余额与存款池联合巡检器 [reth_saturn_el_balance_watch.py](../src/oasis_agent/fastpath/reth_saturn_el_balance_watch.py) 与 [run_reth_saturn_el_balance_watch.py](../scripts/run_reth_saturn_el_balance_watch.py)（schema `oasis.reth-saturn-el-balance-watch.v1`），在 Aleph 实采 2027-01-01 主网块 `26,751,701`（`bafe3591…`，`2` 次免费 RPC，`USD 0`），捕获 `RocketDepositPool` 实时余额 **`16.336320 ETH`**（`deposit_pool_surge_observed`）及大额 Megapool `0x39c3911c…` 自然累积 `+0.015425 ETH`（`early_pre_window_activity_count = 0`）；
+  （3）将第 **26** 类（`oasis.reth-dual-deep-2tx-shadow-monitor.v1`）与第 **27** 类（`oasis.reth-saturn-unlock-watcher.v1`）接入 Opportunity Radar（清单扩至 **36** 项，`radar_report_sha256 = 2c88c997…`），在 Aleph 完成 FastAPI **6/6** HTTP `200` 与两类产物共 4 组原始+重签语义篡改 **6/6** fail-closed HTTP `503` 核验。全程零密钥、零签名广播、零付费 RPC，四项非授权标志永久锁 `false`、直连三池静态 **5 bps** 门禁严格未变。
 
 - 12 月 31 日，[Wave 54 · PR #21 主干合入、多块实时 `2-tx` 影子漂移观察与 Osaka 对拍（`6.50 ms` P50 / 5/5 全胜）、Saturn-1 实链 8 小时信标链 `<=14d` 阈值跨越捕获与 25 产物 / 34 键影子捆绑雷达](verification/WAVE54_25ARTIFACT_RADAR_MULTIBLOCK_SHADOW_DRIFT_AND_SATURN_WATCHER_20261231.md)。
   在 Wave 53 经 PR #21 正式合入 `origin/main`（`8f3835e`，PR 检查 8/8 全绿）基础上零冲突落地三项提交（`d626e1a`、`e5d3845`、`b1bffba`，分支 `wave54/radar-25th-shadow-bundle-multiblock-drift-monitor-and-saturn-watcher`，CI `52977732737` **首次推送 4/4 全绿**，连续 **28 个 Wave 27–54 全绿**；本地全量 **11,076** 项 Python + 138 个子测试 / **286** 项合约 / **148** 项 Rust / 12 前端模块通过，Bandit **336,349** 行 / Slither 0 告警）：
