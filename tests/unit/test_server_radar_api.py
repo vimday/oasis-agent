@@ -2,6 +2,7 @@
 
 import copy
 import json
+import tempfile
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
@@ -18,6 +19,7 @@ from oasis_agent.fastpath.opportunity_lifecycle import (
     calibrate_pool_lifecycle,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import analyze_dual_deep_whale_splits
+from oasis_agent.fastpath.reth_saturn_unlock_calendar import build_saturn_unlock_calendar
 from oasis_agent.fastpath.reth_split_backtest import (
     PROBE_SCHEMA as CL_PROBE_SCHEMA,
 )
@@ -31,6 +33,7 @@ from oasis_agent.server.config import load_server_config
 from oasis_agent.server.console_contract import CONSOLE_VIEWS
 from oasis_agent.server.routers_radar import _RADAR_JSON_LIMIT
 from scripts import run_opportunity_radar as radar_cli
+from scripts.probe_reth_wsteth_pools_snapshot import probe_wsteth_pools_snapshot
 from scripts.run_reth_dual_deep_2tx_osaka_drill import (
     compute_drill_summary as compute_dual_2tx_drill_summary,
 )
@@ -43,6 +46,36 @@ from scripts.run_reth_whale_exit_osaka_drill import (
 )
 
 from .server_helpers import make_server_config
+from .test_probe_reth_wsteth_pools_snapshot import (
+    _make_tick_clock as _make_wsteth_tick_clock,
+)
+from .test_probe_reth_wsteth_pools_snapshot import (
+    _MockMainnetRpc as _MockWstethMainnetRpc,
+)
+from .test_reth_saturn_unlock_calendar import (
+    MAINNET_HEAD_SLOT as _CAL_HEAD_SLOT,
+)
+from .test_reth_saturn_unlock_calendar import (
+    _addr as _cal_addr,
+)
+from .test_reth_saturn_unlock_calendar import (
+    _beacon_val as _cal_beacon_val,
+)
+from .test_reth_saturn_unlock_calendar import (
+    _cred_01 as _cal_cred_01,
+)
+from .test_reth_saturn_unlock_calendar import (
+    _exit_val as _cal_exit_val,
+)
+from .test_reth_saturn_unlock_calendar import (
+    _make_beacon_countdown_report as _make_cal_beacon_report,
+)
+from .test_reth_saturn_unlock_calendar import (
+    _make_exit_unlocks_report as _make_cal_exit_report,
+)
+from .test_reth_saturn_unlock_calendar import (
+    _pubkey as _cal_pubkey,
+)
 
 RADAR_ROUTES = (
     "/api/v1/radar/summary",
@@ -10171,6 +10204,399 @@ def test_wave51_manifest_digest_tamper_fails_closed_all_six_routes(
     report_missing = _v2_report()
     run_dir_missing, _ = _write_radar_bundle(
         tmp_path / f"radar-bad-w51-missing-{section_key}",
+        report_missing,
+        manifest_overrides={manifest_key: section["report_sha256"]},
+    )
+    with _radar_client(tmp_path, run_dir_missing) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _sample_wave52_wsteth_pools_snapshot_cli_artifact(tmp_path: Path) -> dict[str, Any]:
+    """Build a real sealed Wave 51 oasis.reth-wsteth-pools-snapshot.v1 CLI payload."""
+    rpc = _MockWstethMainnetRpc()
+    return probe_wsteth_pools_snapshot(
+        ledger_path=tmp_path / "w52_api_wsteth_ledger.sqlite3",
+        http_post=rpc,
+        clock=_make_wsteth_tick_clock(),
+        sleep_ms=lambda _ms: None,
+    )
+
+
+def _sample_wave52_saturn_unlock_calendar_cli_artifacts(
+    tmp_path: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build real sealed Wave 51 initial and transitioned Saturn unlock calendars."""
+    eth = 10**18
+    head_slot_0 = _CAL_HEAD_SLOT
+    head_epoch_0 = head_slot_0 // 32
+    mp_imm = _cal_addr(0x5211)
+    mp_sched = _cal_addr(0x5212)
+    pk_imm = _cal_pubkey(5211)
+    pk_sched = _cal_pubkey(5212)
+
+    exit_0 = _make_cal_exit_report(
+        [
+            {
+                "address": mp_imm,
+                "node_address": _cal_addr(0x9511),
+                "protocol_share_eth_wei": 6 * eth,
+                "baseline_exiting_validator_count": 1,
+                "baseline_pending_rewards_wei": 5 * eth,
+                "baseline_protocol_share_eth_wei": 5 * eth,
+                "exiting_validators": [_cal_exit_val(0, pk_imm)],
+            },
+            {
+                "address": mp_sched,
+                "node_address": _cal_addr(0x9512),
+                "protocol_share_eth_wei": 4 * eth,
+                "baseline_exiting_validator_count": 1,
+                "baseline_pending_rewards_wei": 3 * eth,
+                "baseline_protocol_share_eth_wei": 3 * eth,
+                "exiting_validators": [_cal_exit_val(0, pk_sched)],
+            },
+        ],
+        block_number=26_747_144,
+        baseline_block_number=26_746_144,
+    )
+    beacon_0 = _make_cal_beacon_report(
+        tmp_path,
+        exit_0,
+        {
+            pk_imm: _cal_beacon_val(
+                index=52_101,
+                pubkey=pk_imm,
+                withdrawal_credentials=_cal_cred_01(mp_imm),
+                status="active_exiting",
+                withdrawable_epoch=head_epoch_0 + 20,
+            ),
+            pk_sched: _cal_beacon_val(
+                index=52_102,
+                pubkey=pk_sched,
+                withdrawal_credentials=_cal_cred_01(mp_sched),
+                status="active_exiting",
+                withdrawable_epoch=head_epoch_0 + 500,
+            ),
+        },
+        head_slot=head_slot_0,
+        tag="w52_api_cal0",
+    )
+    cal_initial = build_saturn_unlock_calendar(
+        exit_unlocks=exit_0,
+        beacon_countdown=beacon_0,
+    )
+
+    head_slot_1 = head_slot_0 + 640
+    exit_1 = _make_cal_exit_report(
+        [
+            {
+                "address": mp_imm,
+                "node_address": _cal_addr(0x9511),
+                "protocol_share_eth_wei": 6 * eth,
+                "baseline_exiting_validator_count": 1,
+                "baseline_pending_rewards_wei": 5 * eth,
+                "baseline_protocol_share_eth_wei": 5 * eth,
+                "exiting_validators": [],
+            },
+            {
+                "address": mp_sched,
+                "node_address": _cal_addr(0x9512),
+                "protocol_share_eth_wei": 4 * eth + 2 * 10**17,
+                "baseline_exiting_validator_count": 1,
+                "baseline_pending_rewards_wei": 3 * eth,
+                "baseline_protocol_share_eth_wei": 3 * eth,
+                "exiting_validators": [_cal_exit_val(0, pk_sched)],
+            },
+        ],
+        block_number=26_747_784,
+        baseline_block_number=26_746_144,
+    )
+    beacon_1 = _make_cal_beacon_report(
+        tmp_path,
+        exit_1,
+        {
+            pk_sched: _cal_beacon_val(
+                index=52_102,
+                pubkey=pk_sched,
+                withdrawal_credentials=_cal_cred_01(mp_sched),
+                status="active_exiting",
+                withdrawable_epoch=head_epoch_0 + 500,
+            ),
+        },
+        head_slot=head_slot_1,
+        tag="w52_api_cal1",
+    )
+    cal_transitioned = build_saturn_unlock_calendar(
+        exit_unlocks=exit_1,
+        beacon_countdown=beacon_1,
+        previous_calendar=cal_initial,
+    )
+    return cal_initial, cal_transitioned
+
+
+def _valid_reth_wsteth_pools_snapshot() -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        raw = _sample_wave52_wsteth_pools_snapshot_cli_artifact(tmp_dir)
+        path = tmp_dir / "snap.json"
+        path.write_bytes(canonical_json(raw))
+        return radar_cli._ingest_reth_wsteth_pools_snapshot(path)
+
+
+def _valid_reth_saturn_unlock_calendar(*, with_transitions: bool = True) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        cal_init, cal_tr = _sample_wave52_saturn_unlock_calendar_cli_artifacts(tmp_dir)
+        chosen = cal_tr if with_transitions else cal_init
+        path = tmp_dir / "cal.json"
+        path.write_bytes(canonical_json(chosen))
+        return radar_cli._ingest_reth_saturn_unlock_calendar(path)
+
+
+def _mutate_wave52_section(
+    base: dict[str, Any], fn: Callable[[dict[str, Any]], Any]
+) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    fn(out)
+    return out
+
+
+_W52_BASE_SNAP = _valid_reth_wsteth_pools_snapshot()
+_W52_BASE_CAL_TR = _valid_reth_saturn_unlock_calendar(with_transitions=True)
+_W52_BASE_CAL_INIT = _valid_reth_saturn_unlock_calendar(with_transitions=False)
+
+WAVE52_WSTETH_POOLS_SNAPSHOT_CORRUPT_CASES: dict[str, dict[str, Any]] = {
+    "bad_schema": _mutate_wave52_section(
+        _W52_BASE_SNAP,
+        lambda s: s.update({"schema": "oasis.reth-wsteth-pools-snapshot.v99"}),
+    ),
+    "unlock_execution_eligible": _mutate_wave52_section(
+        _W52_BASE_SNAP, lambda s: s.update({"execution_eligible": True})
+    ),
+    "unlock_direct_gate": _mutate_wave52_section(
+        _W52_BASE_SNAP, lambda s: s.update({"counts_toward_direct_5bps_gate": True})
+    ),
+    "shadow_false": _mutate_wave52_section(
+        _W52_BASE_SNAP, lambda s: s.update({"shadow_only": False})
+    ),
+    "bad_chain_id": _mutate_wave52_section(_W52_BASE_SNAP, lambda s: s.update({"chain_id": 8453})),
+    "nonzero_rpc_cost": _mutate_wave52_section(
+        _W52_BASE_SNAP, lambda s: s["provenance"].update({"rpc_cost_usd_micros": 1})
+    ),
+    "float_ticks": _mutate_wave52_section(
+        _W52_BASE_SNAP, lambda s: s["summary"].update({"ekubo_ticks_probed": 32.5})
+    ),
+    "bad_total_univ4_ticks_fetched": _mutate_wave52_section(
+        _W52_BASE_SNAP, lambda s: s["summary"].update({"total_univ4_ticks_fetched": 999})
+    ),
+    "bad_subcall_pass3": _mutate_wave52_section(
+        _W52_BASE_SNAP,
+        lambda s: s["provenance"]["subcall_counts"].update({"pass3_ticks": 999}),
+    ),
+    "bad_ekubo_init_exceeds_probed": _mutate_wave52_section(
+        _W52_BASE_SNAP, lambda s: s["summary"].update({"ekubo_initialized_ticks_found": 999})
+    ),
+    "bad_ladder_quoted_count": _mutate_wave52_section(
+        _W52_BASE_SNAP, lambda s: s["summary"].update({"sample_ladder_quoted_count": 0})
+    ),
+    "bad_max_sample_quoted": _mutate_wave52_section(
+        _W52_BASE_SNAP, lambda s: s["summary"].update({"max_sample_quoted_reth_wei": None})
+    ),
+    "bad_ladder_spread_wei": _mutate_wave52_section(
+        _W52_BASE_SNAP,
+        lambda s: s["summary"]["sample_quote_ladder"][0].update({"gross_spread_wei": "123456789"}),
+    ),
+}
+
+WAVE52_SATURN_UNLOCK_CALENDAR_CORRUPT_CASES: dict[str, dict[str, Any]] = {
+    "bad_schema": _mutate_wave52_section(
+        _W52_BASE_CAL_TR,
+        lambda s: s.update({"schema": "oasis.reth-saturn-unlock-calendar.v99"}),
+    ),
+    "unlock_execution_eligible": _mutate_wave52_section(
+        _W52_BASE_CAL_TR, lambda s: s.update({"execution_eligible": True})
+    ),
+    "unlock_direct_gate": _mutate_wave52_section(
+        _W52_BASE_CAL_TR, lambda s: s.update({"counts_toward_direct_5bps_gate": True})
+    ),
+    "shadow_false": _mutate_wave52_section(
+        _W52_BASE_CAL_TR, lambda s: s.update({"shadow_only": False})
+    ),
+    "bad_chain_id": _mutate_wave52_section(_W52_BASE_CAL_TR, lambda s: s.update({"chain_id": 10})),
+    "nonzero_rpc_cost": _mutate_wave52_section(
+        _W52_BASE_CAL_TR, lambda s: s.update({"rpc_cost_usd_micros": 1})
+    ),
+    "float_poll": _mutate_wave52_section(
+        _W52_BASE_CAL_TR,
+        lambda s: s["schedule"].update({"recommended_next_poll_seconds": 12.5}),
+    ),
+    "bad_global_alert_level": _mutate_wave52_section(
+        _W52_BASE_CAL_TR, lambda s: s["schedule"].update({"global_alert_level": "info"})
+    ),
+    "bad_megapools_tracked": _mutate_wave52_section(
+        _W52_BASE_CAL_TR, lambda s: s["summary"].update({"megapools_tracked": 99})
+    ),
+    "bad_next_poll_utc": _mutate_wave52_section(
+        _W52_BASE_CAL_TR,
+        lambda s: s["schedule"].update({"recommended_next_poll_utc": "2099-01-01T00:00:00Z"}),
+    ),
+    "bad_state_counts": _mutate_wave52_section(
+        _W52_BASE_CAL_TR,
+        lambda s: s["summary"]["state_counts"].update({"distributed_or_drained": 9}),
+    ),
+    "bad_total_locked_wei": _mutate_wave52_section(
+        _W52_BASE_CAL_TR,
+        lambda s: s["summary"].update({"total_locked_protocol_share_eth_wei": "0"}),
+    ),
+    "bad_accrual_projection_only_false": _mutate_wave52_section(
+        _W52_BASE_CAL_TR,
+        lambda s: s["megapools"][0]["accrual_projection"].update({"projection_only": False}),
+    ),
+    "bad_transitions_elapsed_slots": _mutate_wave52_section(
+        _W52_BASE_CAL_TR,
+        lambda s: s["transitions"].update({"elapsed_slots": 999_999}),
+    ),
+    "bad_transitions_drift_flag": _mutate_wave52_section(
+        _W52_BASE_CAL_TR,
+        lambda s: s["transitions"].update({"countdown_drift_detected": True}),
+    ),
+    "bad_transitions_non_null_without_prev": _mutate_wave52_section(
+        _W52_BASE_CAL_INIT,
+        lambda s: s.update({"transitions": copy.deepcopy(_W52_BASE_CAL_TR["transitions"])}),
+    ),
+}
+
+
+def test_wave52_wsteth_pools_snapshot_and_saturn_calendar_cli_to_api_all_six_routes(
+    tmp_path: Path,
+) -> None:
+    snap_art = _sample_wave52_wsteth_pools_snapshot_cli_artifact(tmp_path)
+    snap_path = tmp_path / "w52_snap.json"
+    snap_path.write_bytes(canonical_json(snap_art))
+
+    cal_init, cal_tr = _sample_wave52_saturn_unlock_calendar_cli_artifacts(tmp_path)
+    cal_tr_path = tmp_path / "w52_cal_tr.json"
+    cal_tr_path.write_bytes(canonical_json(cal_tr))
+
+    run_dir = tmp_path / "radar-w52-e2e"
+    manifest = radar_cli.run_radar(
+        mode="synthetic",
+        out_dir=run_dir,
+        now_ms=NOW_MS,
+        bench_iters=5,
+        reth_wsteth_pools_snapshot_json=snap_path,
+        reth_saturn_unlock_calendar_json=cal_tr_path,
+    )
+    assert manifest["reth_wsteth_pools_snapshot_sha256"] == snap_art["report_sha256"]
+    assert manifest["reth_saturn_unlock_calendar_sha256"] == cal_tr["report_sha256"]
+
+    with _radar_client(tmp_path, run_dir) as client:
+        responses = {route: client.get(route) for route in RADAR_ROUTES}
+        for route, resp in responses.items():
+            assert resp.status_code == 200, route
+        summary_j = responses["/api/v1/radar/summary"].json()
+        engines_j = responses["/api/v1/radar/engines"].json()["engines"]
+        reth_j = responses["/api/v1/radar/reth-burn"].json()
+        for key in ("reth_wsteth_pools_snapshot", "reth_saturn_unlock_calendar"):
+            assert summary_j[key] == engines_j[key] == reth_j[key]
+            assert summary_j[key]["available"] is True
+            assert summary_j[key]["chain_id"] == 1
+            assert summary_j[key]["shadow_only"] is True
+            assert summary_j[key]["execution_eligible"] is False
+            assert summary_j[key]["release_permitted"] is False
+            assert summary_j[key]["promotion_evaluated"] is False
+            assert summary_j[key]["counts_toward_direct_5bps_gate"] is False
+        assert summary_j["reth_saturn_unlock_calendar"]["transitions"] is not None
+
+    # Initial calendar (transitions=None) also serves cleanly across all 6 routes.
+    cal_init_path = tmp_path / "w52_cal_init.json"
+    cal_init_path.write_bytes(canonical_json(cal_init))
+    run_init = tmp_path / "radar-w52-init"
+    radar_cli.run_radar(
+        mode="synthetic",
+        out_dir=run_init,
+        now_ms=NOW_MS,
+        bench_iters=5,
+        reth_saturn_unlock_calendar_json=cal_init_path,
+    )
+    with _radar_client(tmp_path, run_init) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 200, route
+        reth_init = client.get("/api/v1/radar/reth-burn").json()
+        assert reth_init["reth_saturn_unlock_calendar"]["transitions"] is None
+        assert "reth_wsteth_pools_snapshot" not in reth_init
+
+
+@pytest.mark.parametrize("case", sorted(WAVE52_WSTETH_POOLS_SNAPSHOT_CORRUPT_CASES))
+def test_wave52_wsteth_pools_snapshot_corrupt_sections_fail_closed_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_wsteth_pools_snapshot"] = WAVE52_WSTETH_POOLS_SNAPSHOT_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-w52-snap-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+@pytest.mark.parametrize("case", sorted(WAVE52_SATURN_UNLOCK_CALENDAR_CORRUPT_CASES))
+def test_wave52_saturn_unlock_calendar_corrupt_sections_fail_closed_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_saturn_unlock_calendar"] = WAVE52_SATURN_UNLOCK_CALENDAR_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-w52-cal-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+@pytest.mark.parametrize(
+    ("section_key", "manifest_key", "section"),
+    [
+        (
+            "reth_wsteth_pools_snapshot",
+            "reth_wsteth_pools_snapshot_sha256",
+            _W52_BASE_SNAP,
+        ),
+        (
+            "reth_saturn_unlock_calendar",
+            "reth_saturn_unlock_calendar_sha256",
+            _W52_BASE_CAL_TR,
+        ),
+    ],
+)
+def test_wave52_manifest_digest_tamper_fails_closed_all_six_routes(
+    tmp_path: Path,
+    section_key: str,
+    manifest_key: str,
+    section: dict[str, Any],
+) -> None:
+    report = _v2_report()
+    report[section_key] = copy.deepcopy(section)
+    run_dir, _ = _write_radar_bundle(
+        tmp_path / f"radar-bad-w52-man-{section_key}",
+        report,
+        manifest_overrides={manifest_key: "0" * 64},
+    )
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+    report_missing = _v2_report()
+    run_dir_missing, _ = _write_radar_bundle(
+        tmp_path / f"radar-bad-w52-missing-{section_key}",
         report_missing,
         manifest_overrides={manifest_key: section["report_sha256"]},
     )

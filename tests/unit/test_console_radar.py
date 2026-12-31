@@ -51,9 +51,11 @@ from .test_server_radar_api import (
     _valid_reth_route_arbiter,
     _valid_reth_saturn_exit_unlocks,
     _valid_reth_saturn_scan,
+    _valid_reth_saturn_unlock_calendar,
     _valid_reth_whale_exit_split,
     _valid_reth_whale_osaka_drill,
     _valid_reth_wsteth_forward,
+    _valid_reth_wsteth_pools_snapshot,
     _valid_route_arbiter_rust_parity,
     _valid_size_sweep_rust_parity,
     _valid_tri_rust_parity,
@@ -4847,6 +4849,251 @@ for (const bad of badBundles) {
         cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         text=True,
         input=json.dumps({"w51": w51_bundle, "w50": w50_bundle}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave52_wsteth_pools_snapshot_and_saturn_calendar_render_pure_dom_and_clear_on_tamper(
+    tmp_path: Path,
+) -> None:
+    """Wave 52 22nd & 23rd artifacts render pure DOM (0 innerHTML) & wipe DOM on tamper."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    # 1. Wave 52 bundle with BOTH 22nd (wstETH snapshot) & 23rd (Saturn calendar w/ transitions).
+    w52_report = _v2_report()
+    w52_report["reth_dual_deep_2tx_drill"] = _valid_reth_dual_deep_2tx_drill()
+    w52_report["reth_wsteth_pools_snapshot"] = _valid_reth_wsteth_pools_snapshot()
+    w52_report["reth_saturn_unlock_calendar"] = _valid_reth_saturn_unlock_calendar(
+        with_transitions=True
+    )
+    w52_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w52-both",
+        w52_report,
+        manifest_overrides={
+            "reth_dual_deep_2tx_drill_sha256": w52_report["reth_dual_deep_2tx_drill"][
+                "report_sha256"
+            ],
+            "reth_wsteth_pools_snapshot_sha256": w52_report["reth_wsteth_pools_snapshot"][
+                "report_sha256"
+            ],
+            "reth_saturn_unlock_calendar_sha256": w52_report["reth_saturn_unlock_calendar"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w52_dir) as client:
+        w52_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Wave 52 bundle with initial Saturn calendar (transitions=None).
+    w52_init_report = _v2_report()
+    w52_init_report["reth_saturn_unlock_calendar"] = _valid_reth_saturn_unlock_calendar(
+        with_transitions=False
+    )
+    w52_init_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w52-init-cal",
+        w52_init_report,
+        manifest_overrides={
+            "reth_saturn_unlock_calendar_sha256": w52_init_report["reth_saturn_unlock_calendar"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w52_init_dir) as client:
+        w52_init_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Legacy Wave 51 bundle omitting both 22nd & 23rd artifacts.
+    w51_report = _v2_report()
+    w51_report["reth_dual_deep_2tx_drill"] = _valid_reth_dual_deep_2tx_drill()
+    w51_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w52-legacy-w51",
+        w51_report,
+        manifest_overrides={
+            "reth_dual_deep_2tx_drill_sha256": w51_report["reth_dual_deep_2tx_drill"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w51_dir) as client:
+        w51_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w52, w52Init, w51} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w52['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w52;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w52Pattern = new RegExp([
+  'wstETH Multi-Tick Pool Snapshot \\(Block / Ticks\\)',
+  'wstETH Multi-Tick Pool Snapshot \\(Ladder / RPC\\)',
+  'Saturn-1 Unlock Calendar \\(Alert / Poll Cadence\\)',
+  'Saturn-1 Unlock Calendar \\(Next Window / Value\\)',
+  'Saturn-1 Unlock Calendar \\(Transitions\\)',
+].join('|'));
+
+// 1. Valid Wave 52 bundle renders all 5 new KPI cards, detail lines, and gate rows.
+await loadRadar();
+const stats = text('reth-stats');
+assert.match(stats, /wstETH Multi-Tick Pool Snapshot \(Block \/ Ticks\)/);
+assert.match(stats, /wstETH Multi-Tick Pool Snapshot \(Ladder \/ RPC\)/);
+assert.match(stats, /4 reqs · USD 0 RPC/);
+assert.match(stats, /Saturn-1 Unlock Calendar \(Alert \/ Poll Cadence\)/);
+assert.match(stats, /alert=unlocked_shadow_trigger/);
+assert.match(stats, /Saturn-1 Unlock Calendar \(Next Window \/ Value\)/);
+assert.match(stats, /\(projection_only\)/);
+assert.match(stats, /Saturn-1 Unlock Calendar \(Transitions\)/);
+assert.match(stats, /Δslots=640 · changes=1 · unlocked=1 · drift=false/);
+assert.match(
+  text('reth-detail'),
+  /wstETH Multi-Tick Pool Snapshot \[shadow_only \/ non-direct-gate\]/,
+);
+assert.match(
+  text('reth-detail'),
+  /Saturn-1 Unlock Calendar \[shadow_only \/ non-direct-gate\]/,
+);
+assert.match(text('reth-gates'), /wstETH Multi-Tick Pool Snapshot \(4-Call Multicall3\)/);
+assert.match(text('reth-gates'), /Saturn-1 Unlock Calendar \(Zero-RPC\)/);
+
+// 2. Initial calendar (transitions=null) renders cleanly with initial snapshot badge.
+bundle = w52Init;
+await loadRadar();
+assert.match(text('reth-stats'), /initial snapshot \(no prior calendar\)/);
+assert.doesNotMatch(details(), /wstETH Multi-Tick Pool Snapshot/);
+
+// 3. Legacy Wave 51 bundle omits all Wave 52 labels.
+bundle = w51;
+await loadRadar();
+assert.doesNotMatch(details(), w52Pattern);
+
+// 4. Fail-closed tamper matrix across BOTH 22nd & 23rd artifacts wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w52, 'reth_wsteth_pools_snapshot', s => {
+    s.schema = 'oasis.reth-wsteth-pools-snapshot.v99';
+  }),
+  mutateAllThree(w52, 'reth_wsteth_pools_snapshot', s => { s.execution_eligible = true; }),
+  mutateAllThree(w52, 'reth_wsteth_pools_snapshot', s => {
+    s.counts_toward_direct_5bps_gate = true;
+  }),
+  mutateAllThree(w52, 'reth_wsteth_pools_snapshot', s => { s.shadow_only = false; }),
+  mutateAllThree(w52, 'reth_wsteth_pools_snapshot', s => { s.provenance.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w52, 'reth_wsteth_pools_snapshot', s => {
+    s.summary.ekubo_ticks_probed = 32.5;
+  }),
+  mutateAllThree(w52, 'reth_wsteth_pools_snapshot', s => {
+    s.summary.total_univ4_ticks_fetched = 999;
+  }),
+  mutateAllThree(w52, 'reth_wsteth_pools_snapshot', s => {
+    s.summary.max_sample_quoted_reth_wei = null;
+  }),
+  mutateOne(w52, 'summary', 'reth_wsteth_pools_snapshot', s => {
+    s.summary.total_univ4_ticks_fetched = 0;
+  }),
+  mutateAllThree(w52, 'reth_saturn_unlock_calendar', c => {
+    c.schema = 'oasis.reth-saturn-unlock-calendar.v99';
+  }),
+  mutateAllThree(w52, 'reth_saturn_unlock_calendar', c => { c.execution_eligible = true; }),
+  mutateAllThree(w52, 'reth_saturn_unlock_calendar', c => {
+    c.counts_toward_direct_5bps_gate = true;
+  }),
+  mutateAllThree(w52, 'reth_saturn_unlock_calendar', c => { c.shadow_only = false; }),
+  mutateAllThree(w52, 'reth_saturn_unlock_calendar', c => { c.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w52, 'reth_saturn_unlock_calendar', c => {
+    c.schedule.recommended_next_poll_seconds = 12.5;
+  }),
+  mutateAllThree(w52, 'reth_saturn_unlock_calendar', c => {
+    c.schedule.global_alert_level = 'info';
+  }),
+  mutateAllThree(w52, 'reth_saturn_unlock_calendar', c => {
+    c.summary.megapools_tracked = 99;
+  }),
+  mutateAllThree(w52, 'reth_saturn_unlock_calendar', c => {
+    c.megapools[0].accrual_projection.projection_only = false;
+  }),
+  mutateAllThree(w52, 'reth_saturn_unlock_calendar', c => {
+    c.transitions.elapsed_slots = 999999;
+  }),
+  mutateOne(w52, 'summary', 'reth_saturn_unlock_calendar', c => {
+    c.schedule.global_alert_level = 'watch';
+  }),
+  {...w52, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w52;
+  await loadRadar();
+  assert.match(text('reth-stats'), /wstETH Multi-Tick Pool Snapshot \(Block \/ Ticks\)/);
+  assert.match(text('reth-stats'), /Saturn-1 Unlock Calendar \(Alert \/ Poll Cadence\)/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w52Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps({"w52": w52_bundle, "w52Init": w52_init_bundle, "w51": w51_bundle}),
         capture_output=True,
         timeout=10,
         check=False,

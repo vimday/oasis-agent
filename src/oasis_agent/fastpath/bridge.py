@@ -839,6 +839,159 @@ _RETH_HETERO_BATCH_ROOT_KEYS: Final[frozenset[str]] = frozenset(
         *_RETH_ARBITER_ISOLATION_KEYS,
     }
 )
+_RETH_DUAL_DEEP_2TX_SCHEMA: Final[str] = "oasis.rust-reth-dual-deep-2tx.v1"
+_RETH_DUAL_DEEP_2TX_BOOL_KEYS: Final[frozenset[str]] = frozenset({"usable", "initialized"})
+_RETH_DUAL_DEEP_2TX_ROOT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "shadow_only",
+        "parameters",
+        "capacity_diagnostics",
+        "per_surge_results",
+        "summary",
+        "result_sha256",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
+_RETH_DUAL_DEEP_2TX_PARAM_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "exchange_rate_wad",
+        "max_ticks_per_pool",
+        "surge_deposits_eth_wei",
+        "base_fees_wei",
+        "ekubo_0d_gas",
+        "wsteth_two_hop_0d_gas",
+        "sequential_2tx_gas",
+        "atomic_1tx_counterfactual_gas",
+        "bribe_share_bps",
+        "split_grid_steps",
+        "min_net_profit_wei",
+        "recommend_1tx_savings_threshold_wei",
+    }
+)
+_RETH_DUAL_DEEP_2TX_CAP_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "max_surge_deposit_eth_wei",
+        "max_surge_burnable_reth_wei",
+        "ekubo_direct_max_fillable_reth_wei",
+        "wsteth_two_hop_max_fillable_reth_wei",
+        "combined_disjoint_max_fillable_reth_wei",
+    }
+)
+_RETH_DUAL_DEEP_2TX_SURGE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "surge_id",
+        "surge_deposit_eth_wei",
+        "max_burnable_reth_wei",
+        "regimes",
+    }
+)
+_RETH_DUAL_DEEP_2TX_REGIME_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "base_fee_wei",
+        "strategies",
+        "best_single_venue",
+        "best_single_net_profit_wei",
+        "dual_2tx_gain_vs_best_single_wei",
+        "dual_1tx_gain_vs_best_single_wei",
+        "atomic_1tx_vs_2tx_gas_savings_wei",
+        "atomic_1tx_vs_2tx_actionable_net_gain_wei",
+        "winner_deployable_today",
+        "winner_deployable_today_net_profit_wei",
+        "winner_deployable_today_policy_max_bribe_wei",
+        "winner_with_counterfactual_1tx",
+        "winner_with_counterfactual_1tx_net_profit_wei",
+        "winner_with_counterfactual_1tx_policy_max_bribe_wei",
+        "counterfactual_1tx_flips_winner",
+    }
+)
+_RETH_DUAL_DEEP_2TX_STRATEGY_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "ekubo_direct_only",
+        "wsteth_two_hop_only",
+        "dual_deep_sequential_2tx",
+        "dual_deep_atomic_1tx_counterfactual",
+    }
+)
+_RETH_DUAL_DEEP_2TX_DEPLOYABLE_WINNERS: Final[frozenset[str]] = frozenset(
+    {
+        "ekubo_direct_only",
+        "wsteth_two_hop_only",
+        "dual_deep_sequential_2tx",
+        "none_profitable",
+    }
+)
+_RETH_DUAL_DEEP_2TX_CF_WINNERS: Final[frozenset[str]] = _RETH_DUAL_DEEP_2TX_DEPLOYABLE_WINNERS | {
+    "dual_deep_atomic_1tx_counterfactual"
+}
+_RETH_DUAL_DEEP_2TX_SINGLE_WINNERS: Final[frozenset[str]] = frozenset(
+    {"ekubo_direct_only", "wsteth_two_hop_only", "none_profitable"}
+)
+_RETH_DUAL_DEEP_2TX_STRATEGY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "strategy",
+        "deployable_today",
+        "counterfactual_only",
+        "tx_count",
+        "feasible",
+        "profitable",
+        "infeasible_reason",
+        "ekubo_reth_burned_wei",
+        "wsteth_reth_burned_wei",
+        "total_reth_burned_wei",
+        "ekubo_share_bps",
+        "wsteth_share_bps",
+        "capacity_utilization_bps",
+        "ekubo_eth_in_wei",
+        "wsteth_eth_in_wei",
+        "wsteth_intermediate_wei",
+        "wsteth_leg2_venue",
+        "total_eth_in_wei",
+        "eth_redeemed_wei",
+        "gross_profit_wei",
+        "gas_used",
+        "gas_cost_wei",
+        "net_profit_wei",
+        "policy_max_bribe_wei",
+        "breakeven_base_fee_wei",
+        "ekubo_ticks_crossed",
+    }
+)
+_RETH_DUAL_DEEP_2TX_BEST_CELL_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "surge_deposit_eth_wei",
+        "base_fee_wei",
+        "dual_2tx_gain_vs_best_single_wei",
+        "net_profit_wei",
+        "ekubo_share_bps",
+        "wsteth_share_bps",
+    }
+)
+_RETH_DUAL_DEEP_2TX_SUMMARY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "shadow_only",
+        "wsteth_curve_source",
+        "surge_count",
+        "base_fee_count",
+        "total_cells",
+        "winner_deployable_today_counts",
+        "winner_with_counterfactual_1tx_counts",
+        "first_crossover_surge_eth_wei_by_base_fee",
+        "first_counterfactual_1tx_crossover_surge_eth_wei_by_base_fee",
+        "dual_2tx_wins_count",
+        "dual_1tx_wins_count",
+        "counterfactual_1tx_winner_flip_count",
+        "max_dual_2tx_gain_vs_single_wei",
+        "max_dual_1tx_gain_vs_single_wei",
+        "max_atomic_1tx_gas_savings_wei",
+        "max_feasible_1tx_gas_savings_wei",
+        "best_dual_2tx_cell",
+        "recommend_1tx_savings_threshold_wei",
+        "recommend_new_1tx_contract_entrypoint",
+        "recommendation_rationale",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
 _RETH_JOINT_BLOCK_DIRECT_STATUSES: Final[frozenset[str]] = frozenset(
     {"quoted", "multi_tick_boundary", "pool_unusable"}
 )
@@ -8270,6 +8423,624 @@ def _decode_reth_heterogeneous_batch(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sanitize_reth_dual_deep_2tx_value(
+    value: object, path: str, *, key_name: str | None = None
+) -> object:
+    """Validate strict non-float dual-deep 2-tx inputs and stringify >u64/<i64 ints."""
+    return _sanitize_strict(value, path, _RETH_DUAL_DEEP_2TX_BOOL_KEYS, key_name=key_name)
+
+
+def _dual_deep_require_dec_str(
+    value: object, name: str, *, signed: bool = False, positive: bool = False
+) -> str:
+    parsed = _parse_canonical_dec_str(value, name, non_negative=not signed)
+    if positive and parsed <= 0:
+        raise FastpathCallError(f"reth_dual_deep_2tx {name} must be positive, got {value!r}")
+    return str(value)
+
+
+def _dual_deep_require_strict_int(
+    value: object, name: str, *, low: int = 0, high: int | None = None
+) -> int:
+    if type(value) is not int:
+        raise FastpathCallError(
+            f"reth_dual_deep_2tx {name} must be a strict int, got {type(value).__name__}"
+        )
+    if value < low:
+        raise FastpathCallError(f"reth_dual_deep_2tx {name} must be >= {low}, got {value}")
+    if high is not None and value > high:
+        raise FastpathCallError(f"reth_dual_deep_2tx {name} must be <= {high}, got {value}")
+    return value
+
+
+def _dual_deep_require_bool(value: object, name: str) -> bool:
+    if type(value) is not bool:
+        raise FastpathCallError(
+            f"reth_dual_deep_2tx {name} must be a bool, got {type(value).__name__}"
+        )
+    return value
+
+
+def _decode_reth_dual_deep_2tx_strategy(
+    raw: object, expected_name: str, prefix: str
+) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError(f"reth_dual_deep_2tx {prefix} must be a JSON object")
+    if len(raw) != len(_RETH_DUAL_DEEP_2TX_STRATEGY_KEYS) or not (
+        _RETH_DUAL_DEEP_2TX_STRATEGY_KEYS.issuperset(raw)
+    ):
+        _require_joint_block_exact_keys(raw, _RETH_DUAL_DEEP_2TX_STRATEGY_KEYS, prefix)
+    if raw["strategy"] != expected_name:
+        raise FastpathCallError(
+            f"reth_dual_deep_2tx {prefix}.strategy mismatch: "
+            f"{raw['strategy']!r} != {expected_name!r}"
+        )
+    expected_cf = expected_name == "dual_deep_atomic_1tx_counterfactual"
+    expected_tx = 2 if expected_name == "dual_deep_sequential_2tx" else 1
+    if (
+        raw["counterfactual_only"] is not expected_cf
+        or raw["deployable_today"] is not (not expected_cf)
+        or _dual_deep_require_strict_int(raw["tx_count"], f"{prefix}.tx_count", low=1, high=2)
+        != expected_tx
+    ):
+        raise FastpathCallError(f"reth_dual_deep_2tx {prefix} metadata mismatch")
+
+    feasible = _dual_deep_require_bool(raw["feasible"], f"{prefix}.feasible")
+    profitable = _dual_deep_require_bool(raw["profitable"], f"{prefix}.profitable")
+    reason = raw["infeasible_reason"]
+    if feasible:
+        if reason is not None:
+            raise FastpathCallError(f"reth_dual_deep_2tx {prefix}.infeasible_reason must be null")
+    elif type(reason) is not str or not reason:
+        raise FastpathCallError(
+            f"reth_dual_deep_2tx {prefix}.infeasible_reason must be non-empty str"
+        )
+
+    raw_inter = raw["wsteth_intermediate_wei"]
+    inter_str = (
+        None
+        if raw_inter is None
+        else _dual_deep_require_dec_str(
+            raw_inter, f"{prefix}.wsteth_intermediate_wei", positive=True
+        )
+    )
+    raw_venue = raw["wsteth_leg2_venue"]
+    if raw_venue is not None and (type(raw_venue) is not str or not raw_venue):
+        raise FastpathCallError(
+            f"reth_dual_deep_2tx {prefix}.wsteth_leg2_venue must be str or null"
+        )
+
+    ek_bps = _dual_deep_require_strict_int(
+        raw["ekubo_share_bps"], f"{prefix}.ekubo_share_bps", low=0, high=10_000
+    )
+    ws_bps = _dual_deep_require_strict_int(
+        raw["wsteth_share_bps"], f"{prefix}.wsteth_share_bps", low=0, high=10_000
+    )
+    util_bps = _dual_deep_require_strict_int(
+        raw["capacity_utilization_bps"], f"{prefix}.capacity_utilization_bps", low=0, high=10_000
+    )
+    gas_used = _dual_deep_require_strict_int(
+        raw["gas_used"], f"{prefix}.gas_used", low=21_000, high=_U64_MAX
+    )
+    ticks_crossed = _dual_deep_require_strict_int(
+        raw["ekubo_ticks_crossed"], f"{prefix}.ekubo_ticks_crossed", low=0
+    )
+
+    return {
+        "breakeven_base_fee_wei": _dual_deep_require_dec_str(
+            raw["breakeven_base_fee_wei"], f"{prefix}.breakeven_base_fee_wei"
+        ),
+        "capacity_utilization_bps": util_bps,
+        "counterfactual_only": expected_cf,
+        "deployable_today": not expected_cf,
+        "ekubo_eth_in_wei": _dual_deep_require_dec_str(
+            raw["ekubo_eth_in_wei"], f"{prefix}.ekubo_eth_in_wei"
+        ),
+        "ekubo_reth_burned_wei": _dual_deep_require_dec_str(
+            raw["ekubo_reth_burned_wei"], f"{prefix}.ekubo_reth_burned_wei"
+        ),
+        "ekubo_share_bps": ek_bps,
+        "ekubo_ticks_crossed": ticks_crossed,
+        "eth_redeemed_wei": _dual_deep_require_dec_str(
+            raw["eth_redeemed_wei"], f"{prefix}.eth_redeemed_wei"
+        ),
+        "feasible": feasible,
+        "gas_cost_wei": _dual_deep_require_dec_str(raw["gas_cost_wei"], f"{prefix}.gas_cost_wei"),
+        "gas_used": gas_used,
+        "gross_profit_wei": _dual_deep_require_dec_str(
+            raw["gross_profit_wei"], f"{prefix}.gross_profit_wei", signed=True
+        ),
+        "infeasible_reason": reason,
+        "net_profit_wei": _dual_deep_require_dec_str(
+            raw["net_profit_wei"], f"{prefix}.net_profit_wei", signed=True
+        ),
+        "policy_max_bribe_wei": _dual_deep_require_dec_str(
+            raw["policy_max_bribe_wei"], f"{prefix}.policy_max_bribe_wei"
+        ),
+        "profitable": profitable,
+        "strategy": expected_name,
+        "total_eth_in_wei": _dual_deep_require_dec_str(
+            raw["total_eth_in_wei"], f"{prefix}.total_eth_in_wei"
+        ),
+        "total_reth_burned_wei": _dual_deep_require_dec_str(
+            raw["total_reth_burned_wei"], f"{prefix}.total_reth_burned_wei"
+        ),
+        "tx_count": expected_tx,
+        "wsteth_eth_in_wei": _dual_deep_require_dec_str(
+            raw["wsteth_eth_in_wei"], f"{prefix}.wsteth_eth_in_wei"
+        ),
+        "wsteth_intermediate_wei": inter_str,
+        "wsteth_leg2_venue": raw_venue,
+        "wsteth_reth_burned_wei": _dual_deep_require_dec_str(
+            raw["wsteth_reth_burned_wei"], f"{prefix}.wsteth_reth_burned_wei"
+        ),
+        "wsteth_share_bps": ws_bps,
+    }
+
+
+def _decode_reth_dual_deep_2tx_result(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode, validate fail-closed, and SHA-256 verify `oasis.rust-reth-dual-deep-2tx.v1`."""
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError("reth_dual_deep_2tx FFI response must be a JSON object")
+    if len(raw) != len(_RETH_DUAL_DEEP_2TX_ROOT_KEYS) or not (
+        _RETH_DUAL_DEEP_2TX_ROOT_KEYS.issuperset(raw)
+    ):
+        _require_joint_block_exact_keys(raw, _RETH_DUAL_DEEP_2TX_ROOT_KEYS, "dual_deep_2tx.root")
+    _require_joint_block_isolation_flags(raw, "dual_deep_2tx.root")
+    if raw["schema"] != _RETH_DUAL_DEEP_2TX_SCHEMA:
+        raise FastpathCallError(
+            f"reth_dual_deep_2tx schema must be {_RETH_DUAL_DEEP_2TX_SCHEMA!r}, "
+            f"got {raw['schema']!r}"
+        )
+    if raw["shadow_only"] is not True:
+        raise FastpathCallError("reth_dual_deep_2tx shadow_only must be True")
+
+    result_sha = raw["result_sha256"]
+    if type(result_sha) is not str or _LIFECYCLE_SHA256_RE.fullmatch(result_sha) is None:
+        raise FastpathCallError(f"reth_dual_deep_2tx invalid result_sha256: {result_sha!r}")
+
+    raw_params = raw["parameters"]
+    if (
+        not isinstance(raw_params, Mapping)
+        or len(raw_params) != len(_RETH_DUAL_DEEP_2TX_PARAM_KEYS)
+        or not _RETH_DUAL_DEEP_2TX_PARAM_KEYS.issuperset(raw_params)
+    ):
+        _require_joint_block_exact_keys(
+            raw_params if isinstance(raw_params, Mapping) else {},
+            _RETH_DUAL_DEEP_2TX_PARAM_KEYS,
+            "dual_deep_2tx.parameters",
+        )
+    raw_surges_p = raw_params["surge_deposits_eth_wei"]
+    raw_fees_p = raw_params["base_fees_wei"]
+    if type(raw_surges_p) is not list or not (1 <= len(raw_surges_p) <= 32):
+        raise FastpathCallError("reth_dual_deep_2tx parameters.surge_deposits_eth_wei invalid")
+    if type(raw_fees_p) is not list or not (1 <= len(raw_fees_p) <= 16):
+        raise FastpathCallError("reth_dual_deep_2tx parameters.base_fees_wei invalid")
+    param_surges = [
+        _dual_deep_require_dec_str(s, f"parameters.surge_deposits_eth_wei[{i}]", positive=True)
+        for i, s in enumerate(raw_surges_p)
+    ]
+    param_fees = [
+        _dual_deep_require_dec_str(f, f"parameters.base_fees_wei[{i}]")
+        for i, f in enumerate(raw_fees_p)
+    ]
+    parameters: dict[str, Any] = {
+        "atomic_1tx_counterfactual_gas": _dual_deep_require_strict_int(
+            raw_params["atomic_1tx_counterfactual_gas"],
+            "parameters.atomic_1tx_counterfactual_gas",
+            low=21_000,
+            high=_U64_MAX,
+        ),
+        "base_fees_wei": param_fees,
+        "bribe_share_bps": _dual_deep_require_strict_int(
+            raw_params["bribe_share_bps"], "parameters.bribe_share_bps", low=0, high=10_000
+        ),
+        "ekubo_0d_gas": _dual_deep_require_strict_int(
+            raw_params["ekubo_0d_gas"], "parameters.ekubo_0d_gas", low=21_000, high=_U64_MAX
+        ),
+        "exchange_rate_wad": _dual_deep_require_dec_str(
+            raw_params["exchange_rate_wad"], "parameters.exchange_rate_wad", positive=True
+        ),
+        "max_ticks_per_pool": _dual_deep_require_strict_int(
+            raw_params["max_ticks_per_pool"], "parameters.max_ticks_per_pool", low=1, high=64
+        ),
+        "min_net_profit_wei": _dual_deep_require_dec_str(
+            raw_params["min_net_profit_wei"], "parameters.min_net_profit_wei"
+        ),
+        "recommend_1tx_savings_threshold_wei": _dual_deep_require_dec_str(
+            raw_params["recommend_1tx_savings_threshold_wei"],
+            "parameters.recommend_1tx_savings_threshold_wei",
+            positive=True,
+        ),
+        "sequential_2tx_gas": _dual_deep_require_strict_int(
+            raw_params["sequential_2tx_gas"],
+            "parameters.sequential_2tx_gas",
+            low=42_000,
+            high=_U64_MAX,
+        ),
+        "split_grid_steps": _dual_deep_require_strict_int(
+            raw_params["split_grid_steps"], "parameters.split_grid_steps", low=4, high=100
+        ),
+        "surge_deposits_eth_wei": param_surges,
+        "wsteth_two_hop_0d_gas": _dual_deep_require_strict_int(
+            raw_params["wsteth_two_hop_0d_gas"],
+            "parameters.wsteth_two_hop_0d_gas",
+            low=21_000,
+            high=_U64_MAX,
+        ),
+    }
+
+    raw_cap = raw["capacity_diagnostics"]
+    if (
+        not isinstance(raw_cap, Mapping)
+        or len(raw_cap) != len(_RETH_DUAL_DEEP_2TX_CAP_KEYS)
+        or not _RETH_DUAL_DEEP_2TX_CAP_KEYS.issuperset(raw_cap)
+    ):
+        _require_joint_block_exact_keys(
+            raw_cap if isinstance(raw_cap, Mapping) else {},
+            _RETH_DUAL_DEEP_2TX_CAP_KEYS,
+            "dual_deep_2tx.capacity_diagnostics",
+        )
+    capacity_diagnostics: dict[str, Any] = {
+        "combined_disjoint_max_fillable_reth_wei": _dual_deep_require_dec_str(
+            raw_cap["combined_disjoint_max_fillable_reth_wei"],
+            "capacity_diagnostics.combined_disjoint_max_fillable_reth_wei",
+        ),
+        "ekubo_direct_max_fillable_reth_wei": _dual_deep_require_dec_str(
+            raw_cap["ekubo_direct_max_fillable_reth_wei"],
+            "capacity_diagnostics.ekubo_direct_max_fillable_reth_wei",
+        ),
+        "max_surge_burnable_reth_wei": _dual_deep_require_dec_str(
+            raw_cap["max_surge_burnable_reth_wei"],
+            "capacity_diagnostics.max_surge_burnable_reth_wei",
+            positive=True,
+        ),
+        "max_surge_deposit_eth_wei": _dual_deep_require_dec_str(
+            raw_cap["max_surge_deposit_eth_wei"],
+            "capacity_diagnostics.max_surge_deposit_eth_wei",
+            positive=True,
+        ),
+        "wsteth_two_hop_max_fillable_reth_wei": _dual_deep_require_dec_str(
+            raw_cap["wsteth_two_hop_max_fillable_reth_wei"],
+            "capacity_diagnostics.wsteth_two_hop_max_fillable_reth_wei",
+        ),
+    }
+
+    raw_per_surge = raw["per_surge_results"]
+    if type(raw_per_surge) is not list or len(raw_per_surge) != len(param_surges):
+        raise FastpathCallError("reth_dual_deep_2tx per_surge_results length mismatch")
+
+    per_surge_results: list[dict[str, Any]] = []
+    for s_idx, s_raw in enumerate(raw_per_surge):
+        s_pref = f"per_surge_results[{s_idx}]"
+        if (
+            not isinstance(s_raw, Mapping)
+            or len(s_raw) != len(_RETH_DUAL_DEEP_2TX_SURGE_KEYS)
+            or not _RETH_DUAL_DEEP_2TX_SURGE_KEYS.issuperset(s_raw)
+        ):
+            _require_joint_block_exact_keys(
+                s_raw if isinstance(s_raw, Mapping) else {}, _RETH_DUAL_DEEP_2TX_SURGE_KEYS, s_pref
+            )
+        surge_id = s_raw["surge_id"]
+        if type(surge_id) is not str or not surge_id:
+            raise FastpathCallError(f"reth_dual_deep_2tx {s_pref}.surge_id must be non-empty str")
+        raw_regs = s_raw["regimes"]
+        if type(raw_regs) is not list or len(raw_regs) != len(param_fees):
+            raise FastpathCallError(f"reth_dual_deep_2tx {s_pref}.regimes length mismatch")
+
+        regimes: list[dict[str, Any]] = []
+        for r_idx, r_raw in enumerate(raw_regs):
+            r_pref = f"{s_pref}.regimes[{r_idx}]"
+            if (
+                not isinstance(r_raw, Mapping)
+                or len(r_raw) != len(_RETH_DUAL_DEEP_2TX_REGIME_KEYS)
+                or not _RETH_DUAL_DEEP_2TX_REGIME_KEYS.issuperset(r_raw)
+            ):
+                _require_joint_block_exact_keys(
+                    r_raw if isinstance(r_raw, Mapping) else {},
+                    _RETH_DUAL_DEEP_2TX_REGIME_KEYS,
+                    r_pref,
+                )
+            bs_venue = r_raw["best_single_venue"]
+            w_dep = r_raw["winner_deployable_today"]
+            w_cf = r_raw["winner_with_counterfactual_1tx"]
+            if type(bs_venue) is not str or bs_venue not in _RETH_DUAL_DEEP_2TX_SINGLE_WINNERS:
+                raise FastpathCallError(f"reth_dual_deep_2tx {r_pref}.best_single_venue invalid")
+            if type(w_dep) is not str or w_dep not in _RETH_DUAL_DEEP_2TX_DEPLOYABLE_WINNERS:
+                raise FastpathCallError(
+                    f"reth_dual_deep_2tx {r_pref}.winner_deployable_today invalid"
+                )
+            if type(w_cf) is not str or w_cf not in _RETH_DUAL_DEEP_2TX_CF_WINNERS:
+                raise FastpathCallError(
+                    f"reth_dual_deep_2tx {r_pref}.winner_with_counterfactual_1tx invalid"
+                )
+
+            raw_strats = r_raw["strategies"]
+            if (
+                not isinstance(raw_strats, Mapping)
+                or len(raw_strats) != len(_RETH_DUAL_DEEP_2TX_STRATEGY_NAMES)
+                or not _RETH_DUAL_DEEP_2TX_STRATEGY_NAMES.issuperset(raw_strats)
+            ):
+                _require_joint_block_exact_keys(
+                    raw_strats if isinstance(raw_strats, Mapping) else {},
+                    _RETH_DUAL_DEEP_2TX_STRATEGY_NAMES,
+                    f"{r_pref}.strategies",
+                )
+            strategies = {
+                s_name: _decode_reth_dual_deep_2tx_strategy(
+                    raw_strats[s_name], s_name, f"{r_pref}.strategies.{s_name}"
+                )
+                for s_name in (
+                    "dual_deep_atomic_1tx_counterfactual",
+                    "dual_deep_sequential_2tx",
+                    "ekubo_direct_only",
+                    "wsteth_two_hop_only",
+                )
+            }
+            regimes.append(
+                {
+                    "atomic_1tx_vs_2tx_actionable_net_gain_wei": _dual_deep_require_dec_str(
+                        r_raw["atomic_1tx_vs_2tx_actionable_net_gain_wei"],
+                        f"{r_pref}.atomic_1tx_vs_2tx_actionable_net_gain_wei",
+                        signed=True,
+                    ),
+                    "atomic_1tx_vs_2tx_gas_savings_wei": _dual_deep_require_dec_str(
+                        r_raw["atomic_1tx_vs_2tx_gas_savings_wei"],
+                        f"{r_pref}.atomic_1tx_vs_2tx_gas_savings_wei",
+                        signed=True,
+                    ),
+                    "base_fee_wei": _dual_deep_require_dec_str(
+                        r_raw["base_fee_wei"], f"{r_pref}.base_fee_wei"
+                    ),
+                    "best_single_net_profit_wei": _dual_deep_require_dec_str(
+                        r_raw["best_single_net_profit_wei"],
+                        f"{r_pref}.best_single_net_profit_wei",
+                    ),
+                    "best_single_venue": bs_venue,
+                    "counterfactual_1tx_flips_winner": _dual_deep_require_bool(
+                        r_raw["counterfactual_1tx_flips_winner"],
+                        f"{r_pref}.counterfactual_1tx_flips_winner",
+                    ),
+                    "dual_1tx_gain_vs_best_single_wei": _dual_deep_require_dec_str(
+                        r_raw["dual_1tx_gain_vs_best_single_wei"],
+                        f"{r_pref}.dual_1tx_gain_vs_best_single_wei",
+                        signed=True,
+                    ),
+                    "dual_2tx_gain_vs_best_single_wei": _dual_deep_require_dec_str(
+                        r_raw["dual_2tx_gain_vs_best_single_wei"],
+                        f"{r_pref}.dual_2tx_gain_vs_best_single_wei",
+                        signed=True,
+                    ),
+                    "strategies": strategies,
+                    "winner_deployable_today": w_dep,
+                    "winner_deployable_today_net_profit_wei": _dual_deep_require_dec_str(
+                        r_raw["winner_deployable_today_net_profit_wei"],
+                        f"{r_pref}.winner_deployable_today_net_profit_wei",
+                    ),
+                    "winner_deployable_today_policy_max_bribe_wei": _dual_deep_require_dec_str(
+                        r_raw["winner_deployable_today_policy_max_bribe_wei"],
+                        f"{r_pref}.winner_deployable_today_policy_max_bribe_wei",
+                    ),
+                    "winner_with_counterfactual_1tx": w_cf,
+                    "winner_with_counterfactual_1tx_net_profit_wei": _dual_deep_require_dec_str(
+                        r_raw["winner_with_counterfactual_1tx_net_profit_wei"],
+                        f"{r_pref}.winner_with_counterfactual_1tx_net_profit_wei",
+                    ),
+                    "winner_with_counterfactual_1tx_policy_max_bribe_wei": (
+                        _dual_deep_require_dec_str(
+                            r_raw["winner_with_counterfactual_1tx_policy_max_bribe_wei"],
+                            f"{r_pref}.winner_with_counterfactual_1tx_policy_max_bribe_wei",
+                        )
+                    ),
+                }
+            )
+        per_surge_results.append(
+            {
+                "max_burnable_reth_wei": _dual_deep_require_dec_str(
+                    s_raw["max_burnable_reth_wei"],
+                    f"{s_pref}.max_burnable_reth_wei",
+                    positive=True,
+                ),
+                "regimes": regimes,
+                "surge_deposit_eth_wei": _dual_deep_require_dec_str(
+                    s_raw["surge_deposit_eth_wei"],
+                    f"{s_pref}.surge_deposit_eth_wei",
+                    positive=True,
+                ),
+                "surge_id": surge_id,
+            }
+        )
+
+    raw_sum = raw["summary"]
+    if (
+        not isinstance(raw_sum, Mapping)
+        or len(raw_sum) != len(_RETH_DUAL_DEEP_2TX_SUMMARY_KEYS)
+        or not _RETH_DUAL_DEEP_2TX_SUMMARY_KEYS.issuperset(raw_sum)
+    ):
+        _require_joint_block_exact_keys(
+            raw_sum if isinstance(raw_sum, Mapping) else {},
+            _RETH_DUAL_DEEP_2TX_SUMMARY_KEYS,
+            "dual_deep_2tx.summary",
+        )
+    _require_joint_block_isolation_flags(raw_sum, "dual_deep_2tx.summary")
+    if raw_sum["shadow_only"] is not True:
+        raise FastpathCallError("reth_dual_deep_2tx summary.shadow_only must be True")
+    if raw_sum["wsteth_curve_source"] != "explicit_pool_snapshot":
+        raise FastpathCallError(
+            "reth_dual_deep_2tx summary.wsteth_curve_source must be 'explicit_pool_snapshot'"
+        )
+
+    def _decode_counts(val: object, expected_keys: frozenset[str], name: str) -> dict[str, int]:
+        if (
+            not isinstance(val, Mapping)
+            or len(val) != len(expected_keys)
+            or not expected_keys.issuperset(val)
+        ):
+            raise FastpathCallError(f"reth_dual_deep_2tx {name} keys mismatch")
+        return {
+            k: _dual_deep_require_strict_int(val[k], f"{name}.{k}", low=0)
+            for k in sorted(expected_keys)
+        }
+
+    sorted_fee_keys = sorted(param_fees)
+
+    def _decode_crossover_map(val: object, name: str) -> dict[str, str | None]:
+        if not isinstance(val, Mapping) or set(val.keys()) != set(sorted_fee_keys):
+            raise FastpathCallError(f"reth_dual_deep_2tx {name} keys mismatch")
+        out: dict[str, str | None] = {}
+        for bf_k in sorted_fee_keys:
+            v = val[bf_k]
+            out[bf_k] = (
+                None
+                if v is None
+                else _dual_deep_require_dec_str(v, f"{name}[{bf_k}]", positive=True)
+            )
+        return out
+
+    raw_best_cell = raw_sum["best_dual_2tx_cell"]
+    best_dual_2tx_cell: dict[str, Any] | None
+    if raw_best_cell is None:
+        best_dual_2tx_cell = None
+    elif (
+        isinstance(raw_best_cell, Mapping)
+        and len(raw_best_cell) == len(_RETH_DUAL_DEEP_2TX_BEST_CELL_KEYS)
+        and _RETH_DUAL_DEEP_2TX_BEST_CELL_KEYS.issuperset(raw_best_cell)
+    ):
+        best_dual_2tx_cell = {
+            "base_fee_wei": _dual_deep_require_dec_str(
+                raw_best_cell["base_fee_wei"], "summary.best_dual_2tx_cell.base_fee_wei"
+            ),
+            "dual_2tx_gain_vs_best_single_wei": _dual_deep_require_dec_str(
+                raw_best_cell["dual_2tx_gain_vs_best_single_wei"],
+                "summary.best_dual_2tx_cell.dual_2tx_gain_vs_best_single_wei",
+                positive=True,
+            ),
+            "ekubo_share_bps": _dual_deep_require_strict_int(
+                raw_best_cell["ekubo_share_bps"],
+                "summary.best_dual_2tx_cell.ekubo_share_bps",
+                low=0,
+                high=10_000,
+            ),
+            "net_profit_wei": _dual_deep_require_dec_str(
+                raw_best_cell["net_profit_wei"],
+                "summary.best_dual_2tx_cell.net_profit_wei",
+                signed=True,
+            ),
+            "surge_deposit_eth_wei": _dual_deep_require_dec_str(
+                raw_best_cell["surge_deposit_eth_wei"],
+                "summary.best_dual_2tx_cell.surge_deposit_eth_wei",
+                positive=True,
+            ),
+            "wsteth_share_bps": _dual_deep_require_strict_int(
+                raw_best_cell["wsteth_share_bps"],
+                "summary.best_dual_2tx_cell.wsteth_share_bps",
+                low=0,
+                high=10_000,
+            ),
+        }
+    else:
+        raise FastpathCallError("reth_dual_deep_2tx summary.best_dual_2tx_cell invalid")
+
+    rationale = raw_sum["recommendation_rationale"]
+    if type(rationale) is not str or not rationale:
+        raise FastpathCallError(
+            "reth_dual_deep_2tx summary.recommendation_rationale must be non-empty str"
+        )
+
+    summary: dict[str, Any] = {
+        "base_fee_count": _dual_deep_require_strict_int(
+            raw_sum["base_fee_count"], "summary.base_fee_count", low=1, high=16
+        ),
+        "best_dual_2tx_cell": best_dual_2tx_cell,
+        "counterfactual_1tx_winner_flip_count": _dual_deep_require_strict_int(
+            raw_sum["counterfactual_1tx_winner_flip_count"],
+            "summary.counterfactual_1tx_winner_flip_count",
+            low=0,
+        ),
+        "counts_toward_direct_5bps_gate": False,
+        "dual_1tx_wins_count": _dual_deep_require_strict_int(
+            raw_sum["dual_1tx_wins_count"], "summary.dual_1tx_wins_count", low=0
+        ),
+        "dual_2tx_wins_count": _dual_deep_require_strict_int(
+            raw_sum["dual_2tx_wins_count"], "summary.dual_2tx_wins_count", low=0
+        ),
+        "execution_eligible": False,
+        "first_counterfactual_1tx_crossover_surge_eth_wei_by_base_fee": _decode_crossover_map(
+            raw_sum["first_counterfactual_1tx_crossover_surge_eth_wei_by_base_fee"],
+            "summary.first_counterfactual_1tx_crossover_surge_eth_wei_by_base_fee",
+        ),
+        "first_crossover_surge_eth_wei_by_base_fee": _decode_crossover_map(
+            raw_sum["first_crossover_surge_eth_wei_by_base_fee"],
+            "summary.first_crossover_surge_eth_wei_by_base_fee",
+        ),
+        "max_atomic_1tx_gas_savings_wei": _dual_deep_require_dec_str(
+            raw_sum["max_atomic_1tx_gas_savings_wei"],
+            "summary.max_atomic_1tx_gas_savings_wei",
+        ),
+        "max_dual_1tx_gain_vs_single_wei": _dual_deep_require_dec_str(
+            raw_sum["max_dual_1tx_gain_vs_single_wei"],
+            "summary.max_dual_1tx_gain_vs_single_wei",
+        ),
+        "max_dual_2tx_gain_vs_single_wei": _dual_deep_require_dec_str(
+            raw_sum["max_dual_2tx_gain_vs_single_wei"],
+            "summary.max_dual_2tx_gain_vs_single_wei",
+        ),
+        "max_feasible_1tx_gas_savings_wei": _dual_deep_require_dec_str(
+            raw_sum["max_feasible_1tx_gas_savings_wei"],
+            "summary.max_feasible_1tx_gas_savings_wei",
+        ),
+        "promotion_evaluated": False,
+        "recommend_1tx_savings_threshold_wei": _dual_deep_require_dec_str(
+            raw_sum["recommend_1tx_savings_threshold_wei"],
+            "summary.recommend_1tx_savings_threshold_wei",
+            positive=True,
+        ),
+        "recommend_new_1tx_contract_entrypoint": _dual_deep_require_bool(
+            raw_sum["recommend_new_1tx_contract_entrypoint"],
+            "summary.recommend_new_1tx_contract_entrypoint",
+        ),
+        "recommendation_rationale": rationale,
+        "release_permitted": False,
+        "shadow_only": True,
+        "surge_count": _dual_deep_require_strict_int(
+            raw_sum["surge_count"], "summary.surge_count", low=1, high=32
+        ),
+        "total_cells": _dual_deep_require_strict_int(
+            raw_sum["total_cells"], "summary.total_cells", low=1
+        ),
+        "winner_deployable_today_counts": _decode_counts(
+            raw_sum["winner_deployable_today_counts"],
+            _RETH_DUAL_DEEP_2TX_DEPLOYABLE_WINNERS,
+            "summary.winner_deployable_today_counts",
+        ),
+        "winner_with_counterfactual_1tx_counts": _decode_counts(
+            raw_sum["winner_with_counterfactual_1tx_counts"],
+            _RETH_DUAL_DEEP_2TX_CF_WINNERS,
+            "summary.winner_with_counterfactual_1tx_counts",
+        ),
+        "wsteth_curve_source": "explicit_pool_snapshot",
+    }
+
+    body: dict[str, Any] = {
+        "capacity_diagnostics": capacity_diagnostics,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "parameters": parameters,
+        "per_surge_results": per_surge_results,
+        "promotion_evaluated": False,
+        "release_permitted": False,
+        "schema": _RETH_DUAL_DEEP_2TX_SCHEMA,
+        "shadow_only": True,
+        "summary": summary,
+    }
+    expected_sha = hashlib.sha256(_PYDANTIC_TO_JSON(body)).hexdigest()
+    if expected_sha != result_sha:
+        raise FastpathCallError(
+            f"reth_dual_deep_2tx result_sha256 mismatch: expected {expected_sha}, got {result_sha}"
+        )
+    return {**body, "result_sha256": result_sha}
+
+
 def _sanitize_opportunity_lifecycle_value(
     value: object,
     path: str,
@@ -9070,6 +9841,11 @@ class FastpathBridge:
             schedule_reth_heterogeneous_batch_fn.argtypes = [ctypes.c_char_p]
             schedule_reth_heterogeneous_batch_fn.restype = ctypes.c_void_p
 
+        eval_reth_dual_deep_2tx_fn = getattr(cdll, "oasis_evaluate_reth_dual_deep_2tx_json", None)
+        if eval_reth_dual_deep_2tx_fn is not None:
+            eval_reth_dual_deep_2tx_fn.argtypes = [ctypes.c_char_p]
+            eval_reth_dual_deep_2tx_fn.restype = ctypes.c_void_p
+
         self._cdll = cdll
         self._eval_fn = eval_fn
         self._free_fn = free_fn
@@ -9086,6 +9862,7 @@ class FastpathBridge:
         self._eval_reth_joint_block_verdict_fn = eval_reth_joint_block_verdict_fn
         self._eval_reth_joint_block_size_sweep_fn = eval_reth_joint_block_size_sweep_fn
         self._schedule_reth_heterogeneous_batch_fn = schedule_reth_heterogeneous_batch_fn
+        self._eval_reth_dual_deep_2tx_fn = eval_reth_dual_deep_2tx_fn
         self._v4_bitmap_steps_confirmed = False
         self._legacy_bitmap_steps_confirmed = False
 
@@ -9978,3 +10755,56 @@ class FastpathBridge:
             raise FastpathCallError(f"{symbol} response result must be a JSON object")
 
         return _decode_reth_heterogeneous_batch(result)
+
+    def evaluate_reth_dual_deep_2tx(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Evaluate all (surge x base_fee) disjoint dual-deep 2-tx whale splits in ONE
+        compiled pure-integer Rust C-ABI call (`oasis.rust-reth-dual-deep-2tx.v1`)."""
+        symbol = "oasis_evaluate_reth_dual_deep_2tx_json"
+        eval_fn = self._eval_reth_dual_deep_2tx_fn
+        if eval_fn is None:
+            raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
+        if type(request) is not dict and not isinstance(request, Mapping):
+            raise TypeError("request must be a mapping")
+
+        sanitized = _sanitize_reth_dual_deep_2tx_value(request, "request")
+        if type(sanitized) is not dict:
+            raise TypeError("request must be a mapping")
+        try:
+            encoded = _PYDANTIC_TO_JSON(sanitized)
+        except (TypeError, ValueError) as exc:
+            raise FastpathCallError(
+                f"invalid rETH dual-deep 2-tx FFI request payload: {exc}"
+            ) from exc
+
+        if b"\x00" in encoded or b"\\u0000" in encoded:
+            raise FastpathCallError(f"{symbol} request payload contains interior NUL byte")
+
+        ptr: int | None = eval_fn(encoded)
+        if not ptr:
+            raise FastpathCallError(f"{symbol} returned null pointer")
+
+        try:
+            raw_bytes = _CTYPES_CAST(ptr, _CTYPES_CHAR_P).value
+        finally:
+            self._free_fn(ptr)
+
+        if raw_bytes is None:
+            raise FastpathCallError(f"{symbol} returned empty C string")
+
+        try:
+            decoded: object = _PYDANTIC_FROM_JSON(
+                raw_bytes, allow_inf_nan=False, cache_strings="keys"
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid JSON from {symbol}: {exc}") from exc
+
+        if type(decoded) is not dict:
+            raise FastpathCallError(f"{symbol} response must be a JSON object")
+        if decoded.get("ok") is not True:
+            raise FastpathCallError(str(decoded.get("error", f"unknown {symbol} error")))
+
+        result = decoded.get("result")
+        if type(result) is not dict:
+            raise FastpathCallError(f"{symbol} response result must be a JSON object")
+
+        return _decode_reth_dual_deep_2tx_result(result)

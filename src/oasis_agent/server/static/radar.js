@@ -1070,6 +1070,296 @@ const dualDeep2txMeasuredGasKeys = [
   "dual_split_executed",
 ];
 const dualDeep2txMaxSurges = 16;
+const wstethPoolsSnapshotHexQtyPattern = /^0x[0-9a-fA-F]{1,64}$/;
+const wstethPoolsSnapshotEkuboMinTick = -88_722_883;
+const wstethPoolsSnapshotEkuboMaxTick = 88_722_883;
+const wstethPoolsSnapshotUniV4MinTick = -887_272;
+const wstethPoolsSnapshotUniV4MaxTick = 887_272;
+const wstethPoolsSnapshotRequiredReqs = 4;
+const wstethPoolsSnapshotPass1Subcalls = 9;
+const wstethPoolsSnapshotMaxReqs = 1_000;
+const wstethPoolsSnapshotMaxWords = 32;
+const wstethPoolsSnapshotMaxTicks = 64;
+const wstethPoolsSnapshotMaxEkuboSteps = 64;
+const wstethPoolsSnapshotUniV4Specs = {
+  "0xf24af07c4397096fc200645ae2f8b2676428fdea5e52bdef7772827b095b4f4d": [
+    "univ4_wsteth_reth_f24af07c",
+    1,
+  ],
+  "0x5a28ed79bed5ce2fd1eb1ba211e7bcba143f0e51df390366a69a60ace80b43cc": [
+    "univ4_wsteth_reth_5a28ed79",
+    25,
+  ],
+};
+const wstethPoolsSnapshotUniV4Ids = Object.keys(wstethPoolsSnapshotUniV4Specs);
+const wstethPoolsSnapshotSampleSizes = [
+  "1000000000000000000",
+  "10000000000000000000",
+  "20000000000000000000",
+  "50000000000000000000",
+  "80000000000000000000",
+];
+const wstethPoolsSnapshotProvenanceKeys = [
+  "chain_id",
+  "rpc_url_redacted",
+  "block_tag_requested",
+  "block_number",
+  "block_hash",
+  "parent_hash",
+  "block_timestamp",
+  "base_fee_per_gas_wei",
+  "exchange_rate_wad",
+  "words_per_pool",
+  "requested_max_ticks_per_pool",
+  "ekubo_steps",
+  "subcall_counts",
+  "requests_used",
+  "max_requests",
+  "rpc_cost_usd_micros",
+  "evidence_count",
+  "evidence_digest_sha256",
+];
+const wstethPoolsSnapshotSubcallKeys = ["pass1_state", "pass2_bitmap", "pass3_ticks"];
+const wstethPoolsSnapshotSummaryKeys = [
+  "ekubo_pool_usable",
+  "ekubo_active_tick",
+  "ekubo_active_liquidity",
+  "ekubo_ticks_probed",
+  "ekubo_initialized_ticks_found",
+  "univ4_usable_pool_count",
+  "univ4_bitmap_summary",
+  "total_univ4_initialized_ticks_discovered",
+  "total_univ4_ticks_fetched",
+  "sample_quote_sizes_reth_wei",
+  "sample_quote_ladder",
+  "sample_ladder_quoted_count",
+  "max_sample_quoted_reth_wei",
+];
+const wstethPoolsSnapshotBitmapKeys = [
+  "venue",
+  "usable",
+  "tick_spacing",
+  "active_tick",
+  "active_liquidity",
+  "words_scanned",
+  "total_initialized_ticks_in_window",
+  "ticks_fetched",
+  "window_start_tick",
+  "window_end_tick",
+];
+const wstethPoolsSnapshotLadderKeys = [
+  "reth_out_wei",
+  "status",
+  "selected_v4_pool_id",
+  "selected_v4_venue",
+  "eth_in_wei",
+  "wsteth_intermediate_wei",
+  "effective_eth_per_reth_wad",
+  "eth_redeemed_wei",
+  "gross_spread_wei",
+  "gross_spread_bps",
+  "leg1_ticks_crossed",
+  "leg2_ticks_crossed",
+  "total_ticks_crossed",
+];
+const saturnCalLowerPubkey48Pattern = /^0x[0-9a-f]{96}$/;
+const saturnCalZeroPubkey48 = "0x" + "0".repeat(96);
+const saturnCalUint64Max = (1n << 64n) - 1n;
+const saturnCalFarFutureEpoch = (1n << 64n) - 1n;
+const saturnCalMaxMp1dGas = 5_000_000;
+const saturnCalMaxProjHorizonS = 365 * 86_400;
+const saturnCalMaxProjAddWei = 1_000n * 10n ** 18n;
+const saturnCalPollTransientOrUnlockedS = 12;
+const saturnCalPollLt24hS = 300;
+const saturnCalPoll24hTo7dS = 3_600;
+const saturnCalPollGt7dS = 21_600;
+const saturnCalPollDrainedS = 86_400;
+const saturnCalLifecycleStates = [
+  "execution_unlocked_callable",
+  "beacon_withdrawable_awaiting_final_proof",
+  "imminent_window_lt_24h",
+  "exiting_scheduled",
+  "slashed_long_delay",
+  "unknown_far_future",
+  "distributed_or_drained",
+];
+const saturnCalLifecycleSet = new Set(saturnCalLifecycleStates);
+const saturnCalLockedStates = new Set([
+  "beacon_withdrawable_awaiting_final_proof",
+  "imminent_window_lt_24h",
+  "exiting_scheduled",
+  "slashed_long_delay",
+  "unknown_far_future",
+]);
+const saturnCalUnlockedStates = new Set([
+  "execution_unlocked_callable",
+  "distributed_or_drained",
+]);
+const saturnCalAlertLevels = [
+  "info",
+  "watch",
+  "imminent",
+  "transient_awaiting_proof",
+  "unlocked_shadow_trigger",
+];
+const saturnCalAlertSet = new Set(saturnCalAlertLevels);
+const saturnCalProvenanceKeys = [
+  "chain_id",
+  "rpc_cost_usd_micros",
+  "exit_unlocks_schema",
+  "exit_unlocks_sha256",
+  "exit_unlocks_block_number",
+  "exit_unlocks_block_hash",
+  "exit_unlocks_block_timestamp",
+  "exit_unlocks_base_fee_per_gas_wei",
+  "beacon_countdown_schema",
+  "beacon_countdown_sha256",
+  "beacon_state_id",
+  "beacon_genesis_time",
+  "beacon_genesis_validators_root",
+  "beacon_source_exit_unlocks_sha256",
+  "beacon_source_exit_unlocks_block_number",
+  "beacon_head_slot",
+  "beacon_head_epoch",
+  "beacon_head_root",
+  "beacon_head_timestamp_s",
+  "beacon_head_utc",
+  "allow_independent_snapshots",
+  "snapshots_strictly_linked",
+  "previous_calendar_schema",
+  "previous_calendar_sha256",
+  "previous_head_slot",
+  "previous_head_epoch",
+  "previous_head_timestamp_s",
+  "previous_exit_unlocks_block_number",
+];
+const saturnCalParametersKeys = [
+  "megapool_1d_gas",
+  "breakeven_spread_bps",
+  "accrual_projection_enabled",
+  "max_projection_horizon_seconds",
+  "max_projected_additional_eth_wei",
+];
+const saturnCalScheduleKeys = [
+  "global_alert_level",
+  "recommended_next_poll_seconds",
+  "recommended_next_poll_timestamp_s",
+  "recommended_next_poll_utc",
+  "next_unlock_window",
+];
+const saturnCalNextWindowKeys = [
+  "address",
+  "lifecycle_state",
+  "alert_level",
+  "earliest_unlock_timestamp_s",
+  "earliest_unlock_utc",
+  "seconds_until_unlock",
+  "max_withdrawable_epoch",
+  "exiting_validator_count",
+  "slashed_validator_count",
+  "pending_protocol_share_eth_wei",
+  "current_locked_protocol_share_eth_wei",
+  "projected_protocol_share_at_unlock_wei",
+  "current_breakeven_base_fee_gwei_x1000",
+  "recommended_poll_interval_s",
+];
+const saturnCalSummaryKeys = [
+  "megapools_tracked",
+  "active_megapools_count",
+  "state_counts",
+  "alert_level_counts",
+  "total_exiting_validators",
+  "total_resolved_validators",
+  "total_slashed_validators",
+  "total_validators_ready_for_final_balance",
+  "total_far_future_validators",
+  "total_pending_protocol_share_eth_wei",
+  "total_locked_protocol_share_eth_wei",
+  "total_callable_protocol_share_eth_wei",
+  "total_projected_additional_protocol_share_wei",
+  "total_projected_protocol_share_at_unlock_wei",
+  "global_alert_level",
+  "recommended_next_poll_seconds",
+  "recommended_next_poll_utc",
+];
+const saturnCalMegapoolKeys = [
+  "address",
+  "node_address",
+  "execution_watch_status",
+  "beacon_unlock_readiness",
+  "lifecycle_state",
+  "alert_level",
+  "recommended_poll_interval_s",
+  "pending_protocol_share_eth_wei",
+  "current_locked_protocol_share_eth_wei",
+  "current_callable_protocol_share_eth_wei",
+  "distributable_balance_wei",
+  "eth_balance_wei",
+  "protocol_share_per_1000_blocks_wei",
+  "projected_additional_protocol_share_wei",
+  "projected_protocol_share_at_unlock_wei",
+  "accrual_projection",
+  "megapool_1d_gas",
+  "current_breakeven_base_fee_wei",
+  "current_breakeven_base_fee_gwei_x1000",
+  "exiting_validator_count",
+  "locked_validator_count",
+  "validator_count",
+  "exiting_pubkeys_captured",
+  "exiting_validators_resolved",
+  "all_exiting_pubkeys_resolved",
+  "slashed_validator_count",
+  "validators_ready_for_final_balance",
+  "far_future_validator_count",
+  "max_withdrawable_epoch",
+  "earliest_unlock_slot",
+  "epochs_until_unlock",
+  "seconds_until_unlock",
+  "earliest_unlock_timestamp_s",
+  "earliest_unlock_utc",
+];
+const saturnCalAccrualKeys = [
+  "projection_only",
+  "enabled",
+  "remaining_blocks_estimate",
+  "effective_blocks_used",
+  "clamped",
+  "projected_additional_protocol_share_wei",
+  "projected_protocol_share_at_unlock_wei",
+];
+const saturnCalTransitionsKeys = [
+  "previous_calendar_sha256",
+  "previous_head_slot",
+  "current_head_slot",
+  "elapsed_slots",
+  "elapsed_seconds",
+  "elapsed_execution_blocks",
+  "state_changes",
+  "newly_ready_for_final_balance_validators",
+  "newly_unlocked_megapools",
+  "newly_slashed_validators",
+  "added_megapools",
+  "removed_megapools",
+  "total_protocol_share_delta_wei",
+  "total_locked_protocol_share_delta_wei",
+  "countdown_drift_detected",
+  "countdown_drifts",
+];
+const saturnCalStateChangeKeys = ["megapool", "from_state", "to_state"];
+const saturnCalValEventKeys = [
+  "megapool",
+  "validator_id",
+  "pubkey_hex",
+  "beacon_index",
+  "status",
+  "withdrawable_epoch",
+];
+const saturnCalDriftKeys = [
+  "megapool",
+  "previous_max_withdrawable_epoch",
+  "current_max_withdrawable_epoch",
+  "epoch_delta",
+];
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -5320,6 +5610,947 @@ function isValidDualDeep2txDrill(section) {
   return countedDualExec === s.dual_splits_executed_count;
 }
 
+function formatUtcTimestampFromSec(tsSec) {
+  if (!isPosSafeInt(tsSec) || tsSec > 253_402_300_799) return null;
+  return new Date(tsSec * 1000).toISOString().replace(".000Z", "Z");
+}
+
+function isValidWstethPoolsSnapshot(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.chain_id == null &&
+      section.shadow_only == null &&
+      section.block_number == null &&
+      section.block_hash == null &&
+      section.max_ticks_per_pool == null &&
+      section.provenance == null &&
+      section.summary == null;
+  }
+  if (
+    section.schema !== "oasis.reth-wsteth-pools-snapshot.v1" ||
+    !isSha256(section.report_sha256) ||
+    section.chain_id !== 1 ||
+    section.shadow_only !== true ||
+    !isPosSafeInt(section.block_number) ||
+    typeof section.block_hash !== "string" ||
+    !lowerHash32Pattern.test(section.block_hash) ||
+    section.block_hash === depositProbeZeroHash32 ||
+    !isPosSafeInt(section.max_ticks_per_pool) ||
+    section.max_ticks_per_pool > wstethPoolsSnapshotMaxTicks
+  ) {
+    return false;
+  }
+
+  const prov = section.provenance;
+  if (
+    !hasExactKeys(prov, wstethPoolsSnapshotProvenanceKeys) ||
+    prov.chain_id !== 1 ||
+    typeof prov.rpc_url_redacted !== "string" ||
+    !prov.rpc_url_redacted.startsWith("https://") ||
+    /[\s?#@]/.test(prov.rpc_url_redacted) ||
+    typeof prov.block_tag_requested !== "string" ||
+    (prov.block_tag_requested !== "latest" &&
+      !wstethPoolsSnapshotHexQtyPattern.test(prov.block_tag_requested)) ||
+    prov.block_number !== section.block_number ||
+    prov.block_hash !== section.block_hash ||
+    typeof prov.parent_hash !== "string" ||
+    !lowerHash32Pattern.test(prov.parent_hash) ||
+    prov.parent_hash === depositProbeZeroHash32 ||
+    !isPosSafeInt(prov.block_timestamp) ||
+    !isUintStr(prov.base_fee_per_gas_wei) ||
+    typeof prov.exchange_rate_wad !== "string" ||
+    !posUintStrPattern.test(prov.exchange_rate_wad) ||
+    !isPosSafeInt(prov.words_per_pool) ||
+    prov.words_per_pool > wstethPoolsSnapshotMaxWords ||
+    !isPosSafeInt(prov.requested_max_ticks_per_pool) ||
+    prov.requested_max_ticks_per_pool > wstethPoolsSnapshotMaxTicks ||
+    !isPosSafeInt(prov.ekubo_steps) ||
+    prov.ekubo_steps > wstethPoolsSnapshotMaxEkuboSteps ||
+    !hasExactKeys(prov.subcall_counts, wstethPoolsSnapshotSubcallKeys) ||
+    prov.subcall_counts.pass1_state !== wstethPoolsSnapshotPass1Subcalls ||
+    !isPosSafeInt(prov.subcall_counts.pass2_bitmap) ||
+    !isPosSafeInt(prov.subcall_counts.pass3_ticks) ||
+    prov.requests_used !== wstethPoolsSnapshotRequiredReqs ||
+    !isPosSafeInt(prov.max_requests) ||
+    prov.max_requests < prov.requests_used ||
+    prov.max_requests > wstethPoolsSnapshotMaxReqs ||
+    prov.rpc_cost_usd_micros !== 0 ||
+    prov.evidence_count !== prov.requests_used ||
+    !isSha256(prov.evidence_digest_sha256)
+  ) {
+    return false;
+  }
+
+  const s = section.summary;
+  if (
+    !hasExactKeys(s, wstethPoolsSnapshotSummaryKeys) ||
+    s.ekubo_pool_usable !== true ||
+    !Number.isSafeInteger(s.ekubo_active_tick) ||
+    s.ekubo_active_tick < wstethPoolsSnapshotEkuboMinTick ||
+    s.ekubo_active_tick >= wstethPoolsSnapshotEkuboMaxTick ||
+    !isUintStr(s.ekubo_active_liquidity) ||
+    !isNonNegSafeInt(s.ekubo_ticks_probed) ||
+    s.ekubo_ticks_probed > prov.ekubo_steps ||
+    !isNonNegSafeInt(s.ekubo_initialized_ticks_found) ||
+    s.ekubo_initialized_ticks_found > s.ekubo_ticks_probed ||
+    section.max_ticks_per_pool !== Math.max(prov.requested_max_ticks_per_pool, s.ekubo_ticks_probed) ||
+    !hasExactKeys(s.univ4_bitmap_summary, wstethPoolsSnapshotUniV4Ids)
+  ) {
+    return false;
+  }
+
+  let usableV4 = 0;
+  let totalWords = 0;
+  let totalDisc = 0;
+  let totalFetched = 0;
+  const usablePids = new Set();
+  for (const pid of wstethPoolsSnapshotUniV4Ids) {
+    const [expVenue, expSpacing] = wstethPoolsSnapshotUniV4Specs[pid];
+    const bm = s.univ4_bitmap_summary[pid];
+    if (
+      !hasExactKeys(bm, wstethPoolsSnapshotBitmapKeys) ||
+      bm.venue !== expVenue ||
+      typeof bm.usable !== "boolean" ||
+      bm.tick_spacing !== expSpacing ||
+      !isUintStr(bm.active_liquidity) ||
+      !isNonNegSafeInt(bm.words_scanned) ||
+      !isNonNegSafeInt(bm.total_initialized_ticks_in_window) ||
+      !isNonNegSafeInt(bm.ticks_fetched) ||
+      bm.ticks_fetched > bm.total_initialized_ticks_in_window ||
+      bm.ticks_fetched > prov.requested_max_ticks_per_pool
+    ) {
+      return false;
+    }
+    if (bm.usable) {
+      usableV4 += 1;
+      usablePids.add(pid);
+      if (
+        !Number.isSafeInteger(bm.active_tick) ||
+        bm.active_tick < wstethPoolsSnapshotUniV4MinTick ||
+        bm.active_tick >= wstethPoolsSnapshotUniV4MaxTick ||
+        bm.words_scanned > prov.words_per_pool ||
+        !Number.isSafeInteger(bm.window_start_tick) ||
+        bm.window_start_tick < wstethPoolsSnapshotUniV4MinTick ||
+        bm.window_start_tick > wstethPoolsSnapshotUniV4MaxTick
+      ) {
+        return false;
+      }
+      if (bm.words_scanned > 0) {
+        if (
+          !Number.isSafeInteger(bm.window_end_tick) ||
+          bm.window_end_tick < wstethPoolsSnapshotUniV4MinTick ||
+          bm.window_end_tick > bm.window_start_tick
+        ) {
+          return false;
+        }
+      } else if (bm.window_end_tick !== null) {
+        return false;
+      }
+    } else if (
+      (bm.active_tick !== null && !Number.isSafeInteger(bm.active_tick)) ||
+      bm.words_scanned !== 0 ||
+      bm.total_initialized_ticks_in_window !== 0 ||
+      bm.ticks_fetched !== 0 ||
+      bm.window_start_tick !== null ||
+      bm.window_end_tick !== null
+    ) {
+      return false;
+    }
+    totalWords += bm.words_scanned;
+    totalDisc += bm.total_initialized_ticks_in_window;
+    totalFetched += bm.ticks_fetched;
+  }
+
+  if (
+    usableV4 < 1 ||
+    s.univ4_usable_pool_count !== usableV4 ||
+    s.total_univ4_initialized_ticks_discovered !== totalDisc ||
+    s.total_univ4_ticks_fetched !== totalFetched ||
+    prov.subcall_counts.pass2_bitmap !== 2 + totalWords ||
+    prov.subcall_counts.pass3_ticks !== 2 + totalFetched + (s.ekubo_ticks_probed > 0 ? 1 : 0)
+  ) {
+    return false;
+  }
+
+  if (
+    !Array.isArray(s.sample_quote_sizes_reth_wei) ||
+    s.sample_quote_sizes_reth_wei.length !== wstethPoolsSnapshotSampleSizes.length ||
+    !s.sample_quote_sizes_reth_wei.every((v, i) => v === wstethPoolsSnapshotSampleSizes[i]) ||
+    !Array.isArray(s.sample_quote_ladder) ||
+    s.sample_quote_ladder.length !== wstethPoolsSnapshotSampleSizes.length
+  ) {
+    return false;
+  }
+
+  const rateBig = BigInt(prov.exchange_rate_wad);
+  const quotedSizes = [];
+  for (let i = 0; i < wstethPoolsSnapshotSampleSizes.length; i++) {
+    const expSize = wstethPoolsSnapshotSampleSizes[i];
+    const row = s.sample_quote_ladder[i];
+    if (
+      !hasExactKeys(row, wstethPoolsSnapshotLadderKeys) ||
+      row.reth_out_wei !== expSize ||
+      typeof row.status !== "string" ||
+      row.status.trim() === "" ||
+      !isNonNegSafeInt(row.leg1_ticks_crossed) ||
+      !isNonNegSafeInt(row.leg2_ticks_crossed) ||
+      !isNonNegSafeInt(row.total_ticks_crossed)
+    ) {
+      return false;
+    }
+    if (row.status === "quoted") {
+      if (
+        typeof row.selected_v4_pool_id !== "string" ||
+        !usablePids.has(row.selected_v4_pool_id) ||
+        row.selected_v4_venue !== wstethPoolsSnapshotUniV4Specs[row.selected_v4_pool_id][0] ||
+        typeof row.eth_in_wei !== "string" ||
+        !posUintStrPattern.test(row.eth_in_wei) ||
+        typeof row.wsteth_intermediate_wei !== "string" ||
+        !posUintStrPattern.test(row.wsteth_intermediate_wei) ||
+        typeof row.effective_eth_per_reth_wad !== "string" ||
+        !posUintStrPattern.test(row.effective_eth_per_reth_wad) ||
+        typeof row.eth_redeemed_wei !== "string" ||
+        !posUintStrPattern.test(row.eth_redeemed_wei) ||
+        !isSignedIntStr(row.gross_spread_wei) ||
+        !Number.isSafeInteger(row.gross_spread_bps) ||
+        row.total_ticks_crossed !== row.leg1_ticks_crossed + row.leg2_ticks_crossed
+      ) {
+        return false;
+      }
+      const ethInBig = BigInt(row.eth_in_wei);
+      const expRed = (BigInt(expSize) * rateBig) / 10n ** 18n;
+      const expSpread = expRed - ethInBig;
+      const expBps = floorDivBigInt(expSpread * 10_000n, ethInBig);
+      if (
+        BigInt(row.eth_redeemed_wei) !== expRed ||
+        BigInt(row.gross_spread_wei) !== expSpread ||
+        BigInt(row.gross_spread_bps) !== expBps
+      ) {
+        return false;
+      }
+      quotedSizes.push(expSize);
+    } else if (
+      row.selected_v4_pool_id !== null ||
+      row.selected_v4_venue !== null ||
+      row.eth_in_wei !== null ||
+      row.wsteth_intermediate_wei !== null ||
+      row.effective_eth_per_reth_wad !== null ||
+      row.eth_redeemed_wei !== null ||
+      row.gross_spread_wei !== null ||
+      row.gross_spread_bps !== null ||
+      row.leg1_ticks_crossed !== 0 ||
+      row.leg2_ticks_crossed !== 0 ||
+      row.total_ticks_crossed !== 0
+    ) {
+      return false;
+    }
+  }
+
+  const expMaxQuoted = quotedSizes.length > 0 ? quotedSizes[quotedSizes.length - 1] : null;
+  return (
+    s.sample_ladder_quoted_count === quotedSizes.length &&
+    s.max_sample_quoted_reth_wei === expMaxQuoted
+  );
+}
+
+function classifySaturnCalLifecycleState(
+  exitingCnt,
+  pendingWei,
+  resolvedCnt,
+  allResolved,
+  farFutureCnt,
+  slashedCnt,
+  maxWithdrawableEpoch,
+  headEpoch,
+  secondsUntilUnlock
+) {
+  if (exitingCnt === 0) {
+    return pendingWei > 0n ? "execution_unlocked_callable" : "distributed_or_drained";
+  }
+  if (
+    resolvedCnt === 0 ||
+    farFutureCnt > 0 ||
+    maxWithdrawableEpoch === null ||
+    secondsUntilUnlock === null
+  ) {
+    return "unknown_far_future";
+  }
+  if (secondsUntilUnlock === 0) {
+    return allResolved && maxWithdrawableEpoch <= headEpoch
+      ? "beacon_withdrawable_awaiting_final_proof"
+      : "unknown_far_future";
+  }
+  if (secondsUntilUnlock <= beaconCountdownSeconds24h) return "imminent_window_lt_24h";
+  if (slashedCnt > 0 && maxWithdrawableEpoch > headEpoch) return "slashed_long_delay";
+  return "exiting_scheduled";
+}
+
+function determineSaturnCalAlertLevel(lcState, secsUntil) {
+  if (lcState === "execution_unlocked_callable") return "unlocked_shadow_trigger";
+  if (lcState === "beacon_withdrawable_awaiting_final_proof") return "transient_awaiting_proof";
+  if (lcState === "imminent_window_lt_24h") return "imminent";
+  if (
+    (lcState === "exiting_scheduled" || lcState === "slashed_long_delay") &&
+    secsUntil !== null &&
+    secsUntil <= beaconCountdownSeconds7d
+  ) {
+    return "watch";
+  }
+  return "info";
+}
+
+function determineSaturnCalPollIntervalS(lcState, secsUntil) {
+  if (
+    lcState === "execution_unlocked_callable" ||
+    lcState === "beacon_withdrawable_awaiting_final_proof"
+  ) {
+    return saturnCalPollTransientOrUnlockedS;
+  }
+  if (lcState === "distributed_or_drained") return saturnCalPollDrainedS;
+  if (lcState === "imminent_window_lt_24h") return saturnCalPollLt24hS;
+  if (
+    (lcState === "exiting_scheduled" || lcState === "slashed_long_delay") &&
+    secsUntil !== null
+  ) {
+    if (secsUntil <= beaconCountdownSeconds24h) return saturnCalPollLt24hS;
+    if (secsUntil <= beaconCountdownSeconds7d) return saturnCalPoll24hTo7dS;
+    return saturnCalPollGt7dS;
+  }
+  return saturnCalPollGt7dS;
+}
+
+function saturnCalCompareTuple(a, b) {
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] < b[i]) return -1;
+    if (a[i] > b[i]) return 1;
+  }
+  return 0;
+}
+
+function saturnCalNextWindowSortKey(mp) {
+  const tier =
+    mp.lifecycle_state === "execution_unlocked_callable"
+      ? 0
+      : mp.lifecycle_state === "beacon_withdrawable_awaiting_final_proof"
+        ? 1
+        : mp.seconds_until_unlock !== null
+          ? 2
+          : 3;
+  const secsKey =
+    tier <= 1
+      ? 0n
+      : mp.seconds_until_unlock === null
+        ? beaconCountdownNoneSecs
+        : BigInt(mp.seconds_until_unlock);
+  return [tier, secsKey, -BigInt(mp.pending_protocol_share_eth_wei), mp.address];
+}
+
+function isValidSaturnUnlockCalendar(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.chain_id == null &&
+      section.shadow_only == null &&
+      section.rpc_cost_usd_micros == null &&
+      section.provenance == null &&
+      section.parameters == null &&
+      section.schedule == null &&
+      section.summary == null &&
+      section.megapools == null &&
+      section.transitions == null;
+  }
+  if (
+    section.schema !== "oasis.reth-saturn-unlock-calendar.v1" ||
+    !isSha256(section.report_sha256) ||
+    section.chain_id !== 1 ||
+    section.shadow_only !== true ||
+    section.rpc_cost_usd_micros !== 0
+  ) {
+    return false;
+  }
+
+  const prov = section.provenance;
+  if (
+    !hasExactKeys(prov, saturnCalProvenanceKeys) ||
+    prov.chain_id !== 1 ||
+    prov.rpc_cost_usd_micros !== 0 ||
+    prov.exit_unlocks_schema !== "oasis.reth-saturn-exit-unlock-probe.v1" ||
+    !isSha256(prov.exit_unlocks_sha256) ||
+    !isNonNegSafeInt(prov.exit_unlocks_block_number) ||
+    typeof prov.exit_unlocks_block_hash !== "string" ||
+    !lowerHash32Pattern.test(prov.exit_unlocks_block_hash) ||
+    prov.exit_unlocks_block_hash === depositProbeZeroHash32 ||
+    !isPosSafeInt(prov.exit_unlocks_block_timestamp) ||
+    !isUintStr(prov.exit_unlocks_base_fee_per_gas_wei) ||
+    prov.beacon_countdown_schema !== "oasis.reth-beacon-unlock-countdown.v1" ||
+    !isSha256(prov.beacon_countdown_sha256) ||
+    typeof prov.beacon_state_id !== "string" ||
+    !beaconCountdownStateIds.has(prov.beacon_state_id) ||
+    prov.beacon_genesis_time !== beaconCountdownGenesisTime ||
+    prov.beacon_genesis_validators_root !== beaconCountdownGenesisRoot ||
+    !isSha256(prov.beacon_source_exit_unlocks_sha256) ||
+    !isNonNegSafeInt(prov.beacon_source_exit_unlocks_block_number) ||
+    !isNonNegSafeInt(prov.beacon_head_slot) ||
+    prov.beacon_head_slot > beaconCountdownMaxFiniteEpoch * beaconCountdownSlotsPerEpoch ||
+    prov.beacon_head_epoch !== Math.floor(prov.beacon_head_slot / beaconCountdownSlotsPerEpoch) ||
+    typeof prov.beacon_head_root !== "string" ||
+    !lowerHash32Pattern.test(prov.beacon_head_root) ||
+    prov.beacon_head_root === depositProbeZeroHash32 ||
+    prov.beacon_head_timestamp_s !==
+      beaconCountdownGenesisTime + prov.beacon_head_slot * beaconCountdownSecondsPerSlot ||
+    typeof prov.beacon_head_utc !== "string" ||
+    prov.beacon_head_utc !== formatUtcTimestampFromSec(prov.beacon_head_timestamp_s) ||
+    typeof prov.allow_independent_snapshots !== "boolean" ||
+    typeof prov.snapshots_strictly_linked !== "boolean"
+  ) {
+    return false;
+  }
+  if (prov.snapshots_strictly_linked) {
+    if (
+      prov.beacon_source_exit_unlocks_sha256 !== prov.exit_unlocks_sha256 ||
+      prov.beacon_source_exit_unlocks_block_number !== prov.exit_unlocks_block_number
+    ) {
+      return false;
+    }
+  } else if (!prov.allow_independent_snapshots) {
+    return false;
+  }
+
+  const prevFields = [
+    prov.previous_calendar_schema,
+    prov.previous_calendar_sha256,
+    prov.previous_head_slot,
+    prov.previous_head_epoch,
+    prov.previous_head_timestamp_s,
+    prov.previous_exit_unlocks_block_number,
+  ];
+  const hasPrev = prevFields.some(v => v !== null);
+  if (hasPrev) {
+    if (
+      prevFields.some(v => v === null) ||
+      prov.previous_calendar_schema !== "oasis.reth-saturn-unlock-calendar.v1" ||
+      !isSha256(prov.previous_calendar_sha256) ||
+      !isNonNegSafeInt(prov.previous_head_slot) ||
+      prov.previous_head_slot > prov.beacon_head_slot ||
+      prov.previous_head_epoch !==
+        Math.floor(prov.previous_head_slot / beaconCountdownSlotsPerEpoch) ||
+      prov.previous_head_timestamp_s !==
+        beaconCountdownGenesisTime + prov.previous_head_slot * beaconCountdownSecondsPerSlot ||
+      !isNonNegSafeInt(prov.previous_exit_unlocks_block_number) ||
+      prov.previous_exit_unlocks_block_number > prov.exit_unlocks_block_number
+    ) {
+      return false;
+    }
+  }
+
+  const params = section.parameters;
+  if (
+    !hasExactKeys(params, saturnCalParametersKeys) ||
+    !isPosSafeInt(params.megapool_1d_gas) ||
+    params.megapool_1d_gas > saturnCalMaxMp1dGas ||
+    params.breakeven_spread_bps !== 100 ||
+    typeof params.accrual_projection_enabled !== "boolean" ||
+    !isNonNegSafeInt(params.max_projection_horizon_seconds) ||
+    params.max_projection_horizon_seconds > saturnCalMaxProjHorizonS ||
+    !isUintStr(params.max_projected_additional_eth_wei) ||
+    BigInt(params.max_projected_additional_eth_wei) > saturnCalMaxProjAddWei
+  ) {
+    return false;
+  }
+
+  const mps = section.megapools;
+  if (!Array.isArray(mps) || mps.length > beaconCountdownMaxMegapools) return false;
+  const seenAddrs = new Set();
+  const mpByAddr = new Map();
+  let prevSort = null;
+  const stateCounts = Object.fromEntries(saturnCalLifecycleStates.map(st => [st, 0]));
+  const alertCounts = Object.fromEntries(saturnCalAlertLevels.map(al => [al, 0]));
+  let activeCnt = 0;
+  let totEx = 0;
+  let totRes = 0;
+  let totSl = 0;
+  let totRd = 0;
+  let totFf = 0;
+  let totPend = 0n;
+  let totLock = 0n;
+  let totCall = 0n;
+  let totPadd = 0n;
+  let totPunlk = 0n;
+
+  const mpGasBig = BigInt(params.megapool_1d_gas);
+  const maxAddBig = BigInt(params.max_projected_additional_eth_wei);
+  const maxHorizonBlocks = Math.floor(
+    params.max_projection_horizon_seconds / beaconCountdownSecondsPerSlot
+  );
+
+  for (const mp of mps) {
+    if (
+      !hasExactKeys(mp, saturnCalMegapoolKeys) ||
+      typeof mp.address !== "string" ||
+      !lowerAddrPattern.test(mp.address) ||
+      mp.address === depositProbeZeroAddr ||
+      seenAddrs.has(mp.address) ||
+      (mp.node_address !== null &&
+        (typeof mp.node_address !== "string" ||
+          !lowerAddrPattern.test(mp.node_address) ||
+          mp.node_address === depositProbeZeroAddr)) ||
+      typeof mp.execution_watch_status !== "string" ||
+      !saturnExitUnlocksStatuses.has(mp.execution_watch_status) ||
+      (mp.beacon_unlock_readiness !== null &&
+        (typeof mp.beacon_unlock_readiness !== "string" ||
+          !beaconCountdownReadinessStates.has(mp.beacon_unlock_readiness))) ||
+      (prov.snapshots_strictly_linked && mp.beacon_unlock_readiness === null) ||
+      typeof mp.lifecycle_state !== "string" ||
+      !saturnCalLifecycleSet.has(mp.lifecycle_state) ||
+      typeof mp.alert_level !== "string" ||
+      !saturnCalAlertSet.has(mp.alert_level) ||
+      !isPosSafeInt(mp.recommended_poll_interval_s) ||
+      !isUintStr(mp.pending_protocol_share_eth_wei) ||
+      !isUintStr(mp.current_locked_protocol_share_eth_wei) ||
+      !isUintStr(mp.current_callable_protocol_share_eth_wei) ||
+      !isUintStr(mp.distributable_balance_wei) ||
+      !isUintStr(mp.eth_balance_wei) ||
+      (mp.protocol_share_per_1000_blocks_wei !== null &&
+        !isSignedIntStr(mp.protocol_share_per_1000_blocks_wei)) ||
+      !isUintStr(mp.projected_additional_protocol_share_wei) ||
+      !isUintStr(mp.projected_protocol_share_at_unlock_wei) ||
+      !hasExactKeys(mp.accrual_projection, saturnCalAccrualKeys) ||
+      mp.megapool_1d_gas !== params.megapool_1d_gas ||
+      !isUintStr(mp.current_breakeven_base_fee_wei) ||
+      !isNonNegSafeInt(mp.current_breakeven_base_fee_gwei_x1000) ||
+      !isNonNegSafeInt(mp.exiting_validator_count) ||
+      !isNonNegSafeInt(mp.locked_validator_count) ||
+      !isNonNegSafeInt(mp.validator_count) ||
+      mp.validator_count > beaconCountdownMaxValidators ||
+      mp.exiting_validator_count > mp.validator_count ||
+      mp.locked_validator_count > mp.validator_count ||
+      !isNonNegSafeInt(mp.exiting_pubkeys_captured) ||
+      !isNonNegSafeInt(mp.exiting_validators_resolved) ||
+      mp.exiting_validators_resolved > mp.exiting_pubkeys_captured ||
+      mp.exiting_pubkeys_captured > mp.exiting_validator_count ||
+      mp.all_exiting_pubkeys_resolved !==
+        (mp.exiting_validators_resolved === mp.exiting_validator_count) ||
+      !isNonNegSafeInt(mp.slashed_validator_count) ||
+      mp.slashed_validator_count > mp.exiting_validators_resolved ||
+      !isNonNegSafeInt(mp.validators_ready_for_final_balance) ||
+      mp.validators_ready_for_final_balance > mp.exiting_validators_resolved ||
+      !isNonNegSafeInt(mp.far_future_validator_count) ||
+      mp.far_future_validator_count > mp.exiting_validators_resolved
+    ) {
+      return false;
+    }
+
+    const pendBig = BigInt(mp.pending_protocol_share_eth_wei);
+    const lockBig = BigInt(mp.current_locked_protocol_share_eth_wei);
+    const callBig = BigInt(mp.current_callable_protocol_share_eth_wei);
+    const distBig = BigInt(mp.distributable_balance_wei);
+    const ethBig = BigInt(mp.eth_balance_wei);
+    if (pendBig > distBig || distBig > ethBig || lockBig + callBig !== pendBig) return false;
+    if (mp.exiting_validator_count > 0) {
+      if (lockBig !== pendBig || callBig !== 0n || mp.execution_watch_status !== "exit_locked") {
+        return false;
+      }
+    } else {
+      if (lockBig !== 0n || callBig !== pendBig) return false;
+      if (pendBig > 0n) {
+        if (mp.execution_watch_status !== "unlocked_callable") return false;
+      } else if (
+        mp.execution_watch_status !== "unlocked_swept" &&
+        mp.execution_watch_status !== "idle"
+      ) {
+        return false;
+      }
+    }
+
+    const expBeWei = (pendBig * 100n) / (10_000n * mpGasBig);
+    if (
+      BigInt(mp.current_breakeven_base_fee_wei) !== expBeWei ||
+      BigInt(mp.current_breakeven_base_fee_gwei_x1000) !== expBeWei / 1_000_000n
+    ) {
+      return false;
+    }
+
+    if (
+      mp.exiting_validator_count === 0 ||
+      mp.exiting_validators_resolved === 0 ||
+      mp.far_future_validator_count > 0
+    ) {
+      if (
+        mp.max_withdrawable_epoch !== null ||
+        mp.earliest_unlock_slot !== null ||
+        mp.epochs_until_unlock !== null ||
+        mp.seconds_until_unlock !== null ||
+        mp.earliest_unlock_timestamp_s !== null ||
+        mp.earliest_unlock_utc !== null
+      ) {
+        return false;
+      }
+    } else {
+      if (
+        !isNonNegSafeInt(mp.max_withdrawable_epoch) ||
+        mp.max_withdrawable_epoch > beaconCountdownMaxFiniteEpoch
+      ) {
+        return false;
+      }
+      const expSlot = mp.max_withdrawable_epoch * beaconCountdownSlotsPerEpoch;
+      const expEp = Math.max(0, mp.max_withdrawable_epoch - prov.beacon_head_epoch);
+      const expSecs = Math.max(0, expSlot - prov.beacon_head_slot) * beaconCountdownSecondsPerSlot;
+      const expTs = beaconCountdownGenesisTime + expSlot * beaconCountdownSecondsPerSlot;
+      if (
+        mp.earliest_unlock_slot !== expSlot ||
+        mp.epochs_until_unlock !== expEp ||
+        mp.seconds_until_unlock !== expSecs ||
+        mp.earliest_unlock_timestamp_s !== expTs ||
+        typeof mp.earliest_unlock_utc !== "string" ||
+        mp.earliest_unlock_utc !== formatUtcTimestampFromSec(expTs) ||
+        (mp.max_withdrawable_epoch <= prov.beacon_head_epoch &&
+          mp.validators_ready_for_final_balance !== mp.exiting_validators_resolved)
+      ) {
+        return false;
+      }
+    }
+
+    const expLc = classifySaturnCalLifecycleState(
+      mp.exiting_validator_count,
+      pendBig,
+      mp.exiting_validators_resolved,
+      mp.all_exiting_pubkeys_resolved,
+      mp.far_future_validator_count,
+      mp.slashed_validator_count,
+      mp.max_withdrawable_epoch,
+      prov.beacon_head_epoch,
+      mp.seconds_until_unlock
+    );
+    const expAlert = determineSaturnCalAlertLevel(expLc, mp.seconds_until_unlock);
+    const expPoll = determineSaturnCalPollIntervalS(expLc, mp.seconds_until_unlock);
+    if (
+      mp.lifecycle_state !== expLc ||
+      mp.alert_level !== expAlert ||
+      mp.recommended_poll_interval_s !== expPoll
+    ) {
+      return false;
+    }
+
+    const remBlocks =
+      mp.exiting_validator_count === 0 || mp.seconds_until_unlock === null
+        ? 0
+        : Math.floor(mp.seconds_until_unlock / beaconCountdownSecondsPerSlot);
+    const velBig =
+      mp.protocol_share_per_1000_blocks_wei === null
+        ? null
+        : BigInt(mp.protocol_share_per_1000_blocks_wei);
+    let expEffBlocks = 0;
+    let expClamped = false;
+    let expProjAdd = 0n;
+    let expProjUnlk = pendBig;
+    if (
+      params.accrual_projection_enabled &&
+      mp.exiting_validator_count > 0 &&
+      mp.seconds_until_unlock !== null &&
+      mp.seconds_until_unlock > 0 &&
+      velBig !== null &&
+      velBig > 0n
+    ) {
+      expEffBlocks = Math.min(remBlocks, maxHorizonBlocks);
+      const unclamped = (velBig * BigInt(remBlocks)) / 1000n;
+      const horizonAdd = (velBig * BigInt(expEffBlocks)) / 1000n;
+      expProjAdd = horizonAdd < maxAddBig ? horizonAdd : maxAddBig;
+      expClamped = expProjAdd < unclamped;
+      expProjUnlk = pendBig + expProjAdd;
+    }
+    const ap = mp.accrual_projection;
+    if (
+      ap.projection_only !== true ||
+      ap.enabled !== params.accrual_projection_enabled ||
+      ap.remaining_blocks_estimate !== remBlocks ||
+      ap.effective_blocks_used !== expEffBlocks ||
+      ap.clamped !== expClamped ||
+      ap.projected_additional_protocol_share_wei !== expProjAdd.toString() ||
+      ap.projected_protocol_share_at_unlock_wei !== expProjUnlk.toString() ||
+      mp.projected_additional_protocol_share_wei !== expProjAdd.toString() ||
+      mp.projected_protocol_share_at_unlock_wei !== expProjUnlk.toString()
+    ) {
+      return false;
+    }
+
+    const sortKey = [
+      saturnCalLifecycleStates.indexOf(expLc),
+      mp.seconds_until_unlock === null ? beaconCountdownNoneSecs : BigInt(mp.seconds_until_unlock),
+      -pendBig,
+      mp.address,
+    ];
+    if (prevSort !== null && saturnCalCompareTuple(prevSort, sortKey) >= 0) return false;
+    prevSort = sortKey;
+    seenAddrs.add(mp.address);
+    mpByAddr.set(mp.address, mp);
+
+    stateCounts[expLc] += 1;
+    alertCounts[expAlert] += 1;
+    if (expLc !== "distributed_or_drained") activeCnt += 1;
+    totEx += mp.exiting_validator_count;
+    totRes += mp.exiting_validators_resolved;
+    totSl += mp.slashed_validator_count;
+    totRd += mp.validators_ready_for_final_balance;
+    totFf += mp.far_future_validator_count;
+    totPend += pendBig;
+    totLock += lockBig;
+    totCall += callBig;
+    totPadd += expProjAdd;
+    totPunlk += expProjUnlk;
+  }
+
+  let expGlobalAlert = "info";
+  let expNextPollS = saturnCalPollDrainedS;
+  let expNextWin = null;
+  if (mps.length > 0) {
+    let maxRank = 0;
+    for (const mp of mps) {
+      const r = saturnCalAlertLevels.indexOf(mp.alert_level);
+      if (r > maxRank) maxRank = r;
+    }
+    expGlobalAlert = saturnCalAlertLevels[maxRank];
+    const activeMps = mps.filter(mp => mp.lifecycle_state !== "distributed_or_drained");
+    if (activeMps.length > 0) {
+      expNextPollS = Math.min(...activeMps.map(mp => mp.recommended_poll_interval_s));
+      let soonest = activeMps[0];
+      let soonestKey = saturnCalNextWindowSortKey(soonest);
+      for (let i = 1; i < activeMps.length; i++) {
+        const k = saturnCalNextWindowSortKey(activeMps[i]);
+        if (saturnCalCompareTuple(k, soonestKey) < 0) {
+          soonest = activeMps[i];
+          soonestKey = k;
+        }
+      }
+      expNextWin = {
+        address: soonest.address,
+        lifecycle_state: soonest.lifecycle_state,
+        alert_level: soonest.alert_level,
+        earliest_unlock_timestamp_s: soonest.earliest_unlock_timestamp_s,
+        earliest_unlock_utc: soonest.earliest_unlock_utc,
+        seconds_until_unlock: soonest.seconds_until_unlock,
+        max_withdrawable_epoch: soonest.max_withdrawable_epoch,
+        exiting_validator_count: soonest.exiting_validator_count,
+        slashed_validator_count: soonest.slashed_validator_count,
+        pending_protocol_share_eth_wei: soonest.pending_protocol_share_eth_wei,
+        current_locked_protocol_share_eth_wei: soonest.current_locked_protocol_share_eth_wei,
+        projected_protocol_share_at_unlock_wei: soonest.projected_protocol_share_at_unlock_wei,
+        current_breakeven_base_fee_gwei_x1000: soonest.current_breakeven_base_fee_gwei_x1000,
+        recommended_poll_interval_s: soonest.recommended_poll_interval_s,
+      };
+    }
+  }
+  const expNextPollTs = prov.beacon_head_timestamp_s + expNextPollS;
+  const expNextPollUtc = formatUtcTimestampFromSec(expNextPollTs);
+
+  const sched = section.schedule;
+  if (
+    !hasExactKeys(sched, saturnCalScheduleKeys) ||
+    sched.global_alert_level !== expGlobalAlert ||
+    sched.recommended_next_poll_seconds !== expNextPollS ||
+    sched.recommended_next_poll_timestamp_s !== expNextPollTs ||
+    typeof sched.recommended_next_poll_utc !== "string" ||
+    sched.recommended_next_poll_utc !== expNextPollUtc
+  ) {
+    return false;
+  }
+  if (expNextWin === null) {
+    if (sched.next_unlock_window !== null) return false;
+  } else {
+    const nw = sched.next_unlock_window;
+    if (
+      !hasExactKeys(nw, saturnCalNextWindowKeys) ||
+      saturnCalNextWindowKeys.some(k => nw[k] !== expNextWin[k])
+    ) {
+      return false;
+    }
+  }
+
+  const s = section.summary;
+  if (
+    !hasExactKeys(s, saturnCalSummaryKeys) ||
+    s.megapools_tracked !== mps.length ||
+    s.active_megapools_count !== activeCnt ||
+    !hasExactKeys(s.state_counts, saturnCalLifecycleStates) ||
+    saturnCalLifecycleStates.some(st => s.state_counts[st] !== stateCounts[st]) ||
+    !hasExactKeys(s.alert_level_counts, saturnCalAlertLevels) ||
+    saturnCalAlertLevels.some(al => s.alert_level_counts[al] !== alertCounts[al]) ||
+    s.total_exiting_validators !== totEx ||
+    s.total_resolved_validators !== totRes ||
+    s.total_slashed_validators !== totSl ||
+    s.total_validators_ready_for_final_balance !== totRd ||
+    s.total_far_future_validators !== totFf ||
+    s.total_pending_protocol_share_eth_wei !== totPend.toString() ||
+    s.total_locked_protocol_share_eth_wei !== totLock.toString() ||
+    s.total_callable_protocol_share_eth_wei !== totCall.toString() ||
+    s.total_projected_additional_protocol_share_wei !== totPadd.toString() ||
+    s.total_projected_protocol_share_at_unlock_wei !== totPunlk.toString() ||
+    s.global_alert_level !== expGlobalAlert ||
+    s.recommended_next_poll_seconds !== expNextPollS ||
+    s.recommended_next_poll_utc !== expNextPollUtc
+  ) {
+    return false;
+  }
+
+  const tr = section.transitions;
+  if (!hasPrev) return tr === null;
+  if (
+    !hasExactKeys(tr, saturnCalTransitionsKeys) ||
+    tr.previous_calendar_sha256 !== prov.previous_calendar_sha256 ||
+    tr.previous_head_slot !== prov.previous_head_slot ||
+    tr.current_head_slot !== prov.beacon_head_slot ||
+    tr.elapsed_slots !== prov.beacon_head_slot - prov.previous_head_slot ||
+    tr.elapsed_seconds !== prov.beacon_head_timestamp_s - prov.previous_head_timestamp_s ||
+    tr.elapsed_seconds !== tr.elapsed_slots * beaconCountdownSecondsPerSlot ||
+    tr.elapsed_execution_blocks !==
+      prov.exit_unlocks_block_number - prov.previous_exit_unlocks_block_number ||
+    !isSignedIntStr(tr.total_protocol_share_delta_wei) ||
+    !isSignedIntStr(tr.total_locked_protocol_share_delta_wei) ||
+    typeof tr.countdown_drift_detected !== "boolean" ||
+    !Array.isArray(tr.state_changes) ||
+    !Array.isArray(tr.newly_ready_for_final_balance_validators) ||
+    !Array.isArray(tr.newly_unlocked_megapools) ||
+    !Array.isArray(tr.newly_slashed_validators) ||
+    !Array.isArray(tr.added_megapools) ||
+    !Array.isArray(tr.removed_megapools) ||
+    !Array.isArray(tr.countdown_drifts)
+  ) {
+    return false;
+  }
+
+  let prevSc = null;
+  const expUnlocked = [];
+  const scAddrs = new Set();
+  for (const sc of tr.state_changes) {
+    if (
+      !hasExactKeys(sc, saturnCalStateChangeKeys) ||
+      typeof sc.megapool !== "string" ||
+      !mpByAddr.has(sc.megapool) ||
+      (prevSc !== null && !(prevSc < sc.megapool)) ||
+      !saturnCalLifecycleSet.has(sc.from_state) ||
+      !saturnCalLifecycleSet.has(sc.to_state) ||
+      sc.from_state === sc.to_state ||
+      sc.to_state !== mpByAddr.get(sc.megapool).lifecycle_state
+    ) {
+      return false;
+    }
+    if (saturnCalLockedStates.has(sc.from_state) && saturnCalUnlockedStates.has(sc.to_state)) {
+      expUnlocked.push(sc.megapool);
+    }
+    prevSc = sc.megapool;
+    scAddrs.add(sc.megapool);
+  }
+  if (
+    tr.newly_unlocked_megapools.length !== expUnlocked.length ||
+    !tr.newly_unlocked_megapools.every((a, i) => a === expUnlocked[i])
+  ) {
+    return false;
+  }
+
+  for (const [evList, mpCountKey] of [
+    [tr.newly_ready_for_final_balance_validators, "validators_ready_for_final_balance"],
+    [tr.newly_slashed_validators, "slashed_validator_count"],
+  ]) {
+    let prevEv = null;
+    const perMp = new Map();
+    for (const ev of evList) {
+      if (
+        !hasExactKeys(ev, saturnCalValEventKeys) ||
+        typeof ev.megapool !== "string" ||
+        !mpByAddr.has(ev.megapool) ||
+        !isNonNegSafeInt(ev.validator_id) ||
+        ev.validator_id >= mpByAddr.get(ev.megapool).validator_count ||
+        typeof ev.pubkey_hex !== "string" ||
+        !saturnCalLowerPubkey48Pattern.test(ev.pubkey_hex) ||
+        ev.pubkey_hex === saturnCalZeroPubkey48 ||
+        !isNonNegSafeInt(ev.beacon_index) ||
+        typeof ev.status !== "string" ||
+        !beaconCountdownValStatuses.has(ev.status) ||
+        !isUintStr(ev.withdrawable_epoch)
+      ) {
+        return false;
+      }
+      const wBig = BigInt(ev.withdrawable_epoch);
+      if (
+        wBig > saturnCalUint64Max ||
+        (wBig !== saturnCalFarFutureEpoch && wBig > BigInt(beaconCountdownMaxFiniteEpoch))
+      ) {
+        return false;
+      }
+      const evKey = [ev.megapool, ev.validator_id, ev.pubkey_hex];
+      if (prevEv !== null && saturnCalCompareTuple(prevEv, evKey) >= 0) return false;
+      prevEv = evKey;
+      perMp.set(ev.megapool, (perMp.get(ev.megapool) ?? 0) + 1);
+    }
+    for (const [mpAddr, cnt] of perMp.entries()) {
+      if (cnt > mpByAddr.get(mpAddr)[mpCountKey]) return false;
+    }
+  }
+
+  let prevAdd = null;
+  const addedSet = new Set();
+  for (const addr of tr.added_megapools) {
+    if (
+      typeof addr !== "string" ||
+      !lowerAddrPattern.test(addr) ||
+      addr === depositProbeZeroAddr ||
+      !mpByAddr.has(addr) ||
+      scAddrs.has(addr) ||
+      (prevAdd !== null && !(prevAdd < addr))
+    ) {
+      return false;
+    }
+    prevAdd = addr;
+    addedSet.add(addr);
+  }
+
+  let prevRem = null;
+  for (const addr of tr.removed_megapools) {
+    if (
+      typeof addr !== "string" ||
+      !lowerAddrPattern.test(addr) ||
+      addr === depositProbeZeroAddr ||
+      mpByAddr.has(addr) ||
+      (prevRem !== null && !(prevRem < addr))
+    ) {
+      return false;
+    }
+    prevRem = addr;
+  }
+
+  let prevDr = null;
+  for (const dr of tr.countdown_drifts) {
+    if (
+      !hasExactKeys(dr, saturnCalDriftKeys) ||
+      typeof dr.megapool !== "string" ||
+      !mpByAddr.has(dr.megapool) ||
+      addedSet.has(dr.megapool) ||
+      (prevDr !== null && !(prevDr < dr.megapool)) ||
+      mpByAddr.get(dr.megapool).exiting_validator_count === 0 ||
+      (dr.previous_max_withdrawable_epoch !== null &&
+        (!isNonNegSafeInt(dr.previous_max_withdrawable_epoch) ||
+          dr.previous_max_withdrawable_epoch > beaconCountdownMaxFiniteEpoch)) ||
+      (dr.current_max_withdrawable_epoch !== null &&
+        (!isNonNegSafeInt(dr.current_max_withdrawable_epoch) ||
+          dr.current_max_withdrawable_epoch > beaconCountdownMaxFiniteEpoch)) ||
+      dr.previous_max_withdrawable_epoch === dr.current_max_withdrawable_epoch ||
+      dr.current_max_withdrawable_epoch !== mpByAddr.get(dr.megapool).max_withdrawable_epoch
+    ) {
+      return false;
+    }
+    const expDelta =
+      dr.previous_max_withdrawable_epoch === null || dr.current_max_withdrawable_epoch === null
+        ? null
+        : dr.current_max_withdrawable_epoch - dr.previous_max_withdrawable_epoch;
+    if (dr.epoch_delta !== expDelta) return false;
+    prevDr = dr.megapool;
+  }
+
+  return tr.countdown_drift_detected === (tr.countdown_drifts.length > 0);
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -5340,6 +6571,8 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_beacon_countdown", isValidBeaconCountdown],
     ["reth_dual_deep_whale", isValidDualDeepWhale],
     ["reth_dual_deep_2tx_drill", isValidDualDeep2txDrill],
+    ["reth_wsteth_pools_snapshot", isValidWstethPoolsSnapshot],
+    ["reth_saturn_unlock_calendar", isValidSaturnUnlockCalendar],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -5751,6 +6984,8 @@ function renderRethBurn(rethBurn) {
   const bcd = rethBurn.reth_beacon_countdown ?? null;
   const ddw = rethBurn.reth_dual_deep_whale ?? null;
   const dd2 = rethBurn.reth_dual_deep_2tx_drill ?? null;
+  const wps = rethBurn.reth_wsteth_pools_snapshot ?? null;
+  const suc = rethBurn.reth_saturn_unlock_calendar ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -5769,7 +7004,9 @@ function renderRethBurn(rethBurn) {
     wod?.available ||
     bcd?.available ||
     ddw?.available ||
-    dd2?.available
+    dd2?.available ||
+    wps?.available ||
+    suc?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -6230,6 +7467,50 @@ function renderRethBurn(rethBurn) {
       {
         label: "Dual-Deep 2-tx Osaka Gain & CF 1-tx Bound",
         value: `max_2tx_gain=+${formatWeiToEth6(s.max_dual_2tx_gain_vs_best_single_wei)} ETH · cf_1tx_save_max=${formatWeiToEth6(s.max_counterfactual_1tx_gas_savings_wei)} ETH (counterfactual_only=${s.counterfactual_only}) · real_state_only=${dd2.real_state_only}`,
+      },
+    );
+  }
+  if (wps?.available) {
+    const prov = wps.provenance;
+    const s = wps.summary;
+    const maxQuotedText =
+      s.max_sample_quoted_reth_wei === null
+        ? "none"
+        : `${formatWeiToEth6(s.max_sample_quoted_reth_wei)} rETH`;
+    statsCards.push(
+      {
+        label: "wstETH Multi-Tick Pool Snapshot (Block / Ticks)",
+        value: `blk ${fmtInt(wps.block_number)} · Ekubo ${fmtInt(s.ekubo_initialized_ticks_found)}/${fmtInt(s.ekubo_ticks_probed)} init · UniV4 ${fmtInt(s.total_univ4_ticks_fetched)}/${fmtInt(s.total_univ4_initialized_ticks_discovered)} fetched (${fmtInt(s.univ4_usable_pool_count)} pools)`,
+      },
+      {
+        label: "wstETH Multi-Tick Pool Snapshot (Ladder / RPC)",
+        value: `quoted ${fmtInt(s.sample_ladder_quoted_count)}/${fmtInt(s.sample_quote_sizes_reth_wei.length)} · max=${maxQuotedText} · ${fmtInt(prov.requests_used)} reqs · USD 0 RPC`,
+      },
+    );
+  }
+  if (suc?.available) {
+    const sched = suc.schedule;
+    const s = suc.summary;
+    const nw = sched.next_unlock_window;
+    const tr = suc.transitions;
+    const nextText = nw
+      ? `${short(nw.address, 12)} (${nw.lifecycle_state}, ${formatCountdownSeconds(nw.seconds_until_unlock)})`
+      : "none";
+    const transitionText = tr
+      ? `Δslots=${fmtInt(tr.elapsed_slots)} · changes=${fmtInt(tr.state_changes.length)} · unlocked=${fmtInt(tr.newly_unlocked_megapools.length)} · drift=${tr.countdown_drift_detected}`
+      : "initial snapshot (no prior calendar)";
+    statsCards.push(
+      {
+        label: "Saturn-1 Unlock Calendar (Alert / Poll Cadence)",
+        value: `alert=${sched.global_alert_level} · poll ${formatCountdownSeconds(sched.recommended_next_poll_seconds)} (${sched.recommended_next_poll_utc}) · ${fmtInt(s.active_megapools_count)}/${fmtInt(s.megapools_tracked)} active MPs`,
+      },
+      {
+        label: "Saturn-1 Unlock Calendar (Next Window / Value)",
+        value: `next ${nextText} · locked ${formatWeiToEth6(s.total_locked_protocol_share_eth_wei)} ETH · proj ${formatWeiToEth6(s.total_projected_protocol_share_at_unlock_wei)} ETH (projection_only)`,
+      },
+      {
+        label: "Saturn-1 Unlock Calendar (Transitions)",
+        value: transitionText,
       },
     );
   }
@@ -7373,6 +8654,119 @@ function renderRethBurn(rethBurn) {
     } else if (dd2 !== null) {
       detailLines.push("Dual-Deep 2-tx Osaka Drill: Not loaded");
       tableRows.push([esc("Dual-Deep 2-tx Osaka Drill"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (wps?.available) {
+      const prov = wps.provenance;
+      const s = wps.summary;
+      const maxQuotedText =
+        s.max_sample_quoted_reth_wei === null
+          ? "none"
+          : `${formatWeiToEth6(s.max_sample_quoted_reth_wei)} rETH`;
+      const wpsSummary = [
+        `blk=${fmtInt(wps.block_number)}`,
+        `ekubo_init=${fmtInt(s.ekubo_initialized_ticks_found)}/${fmtInt(s.ekubo_ticks_probed)}`,
+        `univ4_ticks=${fmtInt(s.total_univ4_ticks_fetched)}/${fmtInt(s.total_univ4_initialized_ticks_discovered)}`,
+        `univ4_usable=${fmtInt(s.univ4_usable_pool_count)}`,
+        `reqs=${fmtInt(prov.requests_used)}`,
+        "USD 0 RPC",
+      ].join(" · ");
+      const wpsEcon = [
+        `rate=${formatWeiToEth6(prov.exchange_rate_wad)} ETH/rETH`,
+        `base_fee=${formatWeiToGwei3(prov.base_fee_per_gas_wei)} gwei`,
+        `ladder_quoted=${fmtInt(s.sample_ladder_quoted_count)}/${fmtInt(s.sample_quote_sizes_reth_wei.length)}`,
+        `max_quoted=${maxQuotedText}`,
+      ].join(" · ");
+      detailLines.push(
+        `wstETH Multi-Tick Pool Snapshot [${shadowNonDirectBadge}] · ${wpsSummary} · sha256=${short(wps.report_sha256, 12)}`
+      );
+      detailLines.push(`wstETH Multi-Tick Pool Snapshot Ladder: ${wpsEcon}`);
+      tableRows.push(
+        [
+          esc("wstETH Multi-Tick Pool Snapshot (4-Call Multicall3)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`ekubo=${fmtInt(s.ekubo_initialized_ticks_found)}/${fmtInt(s.ekubo_ticks_probed)}`),
+            badgeHtml(`univ4=${fmtInt(s.total_univ4_ticks_fetched)}/${fmtInt(s.total_univ4_initialized_ticks_discovered)}`),
+            badgeHtml("USD 0 RPC"),
+          ].join(" "),
+          `${esc(wpsSummary)} · ${digestHtml(wps.report_sha256)}`,
+        ],
+        [
+          esc("wstETH Multi-Tick Sample Quote Ladder"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`quoted=${fmtInt(s.sample_ladder_quoted_count)}/${fmtInt(s.sample_quote_sizes_reth_wei.length)}`),
+            badgeHtml(`max=${maxQuotedText}`),
+          ].join(" "),
+          esc(wpsEcon),
+        ],
+      );
+    } else if (wps !== null) {
+      detailLines.push("wstETH Multi-Tick Pool Snapshot: Not loaded");
+      tableRows.push([
+        esc("wstETH Multi-Tick Pool Snapshot"),
+        badgeHtml("Not loaded"),
+        esc("Not loaded"),
+      ]);
+    }
+
+    if (suc?.available) {
+      const sched = suc.schedule;
+      const s = suc.summary;
+      const nw = sched.next_unlock_window;
+      const tr = suc.transitions;
+      const nextSummary = nw
+        ? `${short(nw.address, 12)} (${nw.lifecycle_state}, ${formatCountdownSeconds(nw.seconds_until_unlock)}, utc=${nw.earliest_unlock_utc ?? "N/A"})`
+        : "none";
+      const sucSummary = [
+        `alert=${sched.global_alert_level}`,
+        `next_poll=${formatCountdownSeconds(sched.recommended_next_poll_seconds)} (${sched.recommended_next_poll_utc})`,
+        `active=${fmtInt(s.active_megapools_count)}/${fmtInt(s.megapools_tracked)}`,
+        `next=${nextSummary}`,
+        "USD 0 RPC",
+      ].join(" · ");
+      const trSummary = tr
+        ? `transitions: Δslots=${fmtInt(tr.elapsed_slots)} · state_changes=${fmtInt(tr.state_changes.length)} · newly_unlocked=${fmtInt(tr.newly_unlocked_megapools.length)} · drift=${tr.countdown_drift_detected}`
+        : "transitions: initial_snapshot";
+      const sucValue = [
+        `locked=${formatWeiToEth6(s.total_locked_protocol_share_eth_wei)} ETH`,
+        `callable=${formatWeiToEth6(s.total_callable_protocol_share_eth_wei)} ETH`,
+        `projected_at_unlock=${formatWeiToEth6(s.total_projected_protocol_share_at_unlock_wei)} ETH (projection_only)`,
+        trSummary,
+      ].join(" · ");
+      detailLines.push(
+        `Saturn-1 Unlock Calendar [${shadowNonDirectBadge}] · ${sucSummary} · sha256=${short(suc.report_sha256, 12)}`
+      );
+      detailLines.push(`Saturn-1 Unlock Calendar Value & Transitions: ${sucValue}`);
+      tableRows.push(
+        [
+          esc("Saturn-1 Unlock Calendar (Zero-RPC)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`alert=${sched.global_alert_level}`),
+            badgeHtml(`poll=${formatCountdownSeconds(sched.recommended_next_poll_seconds)}`),
+            badgeHtml("USD 0 RPC"),
+          ].join(" "),
+          `${esc(sucSummary)} · ${digestHtml(suc.report_sha256)}`,
+        ],
+        [
+          esc("Saturn-1 Unlock Calendar Value & Transitions"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml("projection_only"),
+            badgeHtml(
+              tr
+                ? `changes=${fmtInt(tr.state_changes.length)} drift=${tr.countdown_drift_detected}`
+                : "initial_snapshot"
+            ),
+          ].join(" "),
+          esc(sucValue),
+        ],
+      );
+    } else if (suc !== null) {
+      detailLines.push("Saturn-1 Unlock Calendar: Not loaded");
+      tableRows.push([esc("Saturn-1 Unlock Calendar"), badgeHtml("Not loaded"), esc("Not loaded")]);
     }
   }
   $("radar-reth-detail").textContent = detailLines.join("\n");

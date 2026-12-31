@@ -32,6 +32,10 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+# Keep the direct script entry point usable outside the repository working directory.
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from oasis_agent import commands
 from oasis_agent.cross_venue.aleph_bridge import (
     AlephShmReader,
@@ -94,6 +98,12 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     verify_dual_deep_whale_report,
 )
+from oasis_agent.fastpath.reth_saturn_unlock_calendar import (
+    CALENDAR_SCHEMA as _SATURN_UNLOCK_CALENDAR_SCHEMA,
+)
+from oasis_agent.fastpath.reth_saturn_unlock_calendar import (
+    verify_saturn_unlock_calendar_report,
+)
 from oasis_agent.fastpath.reth_whale_exit_split import (
     REPORT_SCHEMA as _WHALE_EXIT_SPLIT_SCHEMA,
 )
@@ -151,6 +161,12 @@ from oasis_agent.risk.revert_budget import (
     classify_execution_receipt,
 )
 from oasis_agent.uniswap_v4 import liquidity_math
+from scripts.probe_reth_wsteth_pools_snapshot import (
+    SNAPSHOT_SCHEMA as _WSTETH_POOLS_SNAPSHOT_SCHEMA,
+)
+from scripts.probe_reth_wsteth_pools_snapshot import (
+    verify_wsteth_pools_snapshot_report,
+)
 
 RADAR_SCHEMA_VERSION = "oasis-opportunity-radar-v2"
 DEFAULT_BASE_RPC_URL = "https://base-rpc.publicnode.com"
@@ -10462,6 +10478,295 @@ def _ingest_reth_dual_deep_2tx_drill(path: Path) -> dict[str, Any]:
     }
 
 
+def _ingest_reth_wsteth_pools_snapshot(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth wsteth pools snapshot"
+    )
+    _require_nested_non_authority(doc, "reth wsteth pools snapshot", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth wsteth pools snapshot")
+    label = "reth_wsteth_pools_snapshot"
+    if doc.get("schema") != _WSTETH_POOLS_SNAPSHOT_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_WSTETH_POOLS_SNAPSHOT_SCHEMA!r}")
+    if not verify_wsteth_pools_snapshot_report(doc):
+        raise ValueError(f"{label} failed fail-closed wstETH pools snapshot verification")
+
+    prov = doc["provenance"]
+    summary = doc["summary"]
+    return {
+        "available": True,
+        "schema": _WSTETH_POOLS_SNAPSHOT_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "chain_id": 1,
+        "shadow_only": True,
+        "block_number": doc["block_number"],
+        "block_hash": doc["block_hash"],
+        "max_ticks_per_pool": doc["max_ticks_per_pool"],
+        "provenance": {
+            "chain_id": prov["chain_id"],
+            "rpc_url_redacted": prov["rpc_url_redacted"],
+            "block_tag_requested": prov["block_tag_requested"],
+            "block_number": prov["block_number"],
+            "block_hash": prov["block_hash"],
+            "parent_hash": prov["parent_hash"],
+            "block_timestamp": prov["block_timestamp"],
+            "base_fee_per_gas_wei": prov["base_fee_per_gas_wei"],
+            "exchange_rate_wad": prov["exchange_rate_wad"],
+            "words_per_pool": prov["words_per_pool"],
+            "requested_max_ticks_per_pool": prov["requested_max_ticks_per_pool"],
+            "ekubo_steps": prov["ekubo_steps"],
+            "subcall_counts": {
+                "pass1_state": prov["subcall_counts"]["pass1_state"],
+                "pass2_bitmap": prov["subcall_counts"]["pass2_bitmap"],
+                "pass3_ticks": prov["subcall_counts"]["pass3_ticks"],
+            },
+            "requests_used": prov["requests_used"],
+            "max_requests": prov["max_requests"],
+            "rpc_cost_usd_micros": prov["rpc_cost_usd_micros"],
+            "evidence_count": prov["evidence_count"],
+            "evidence_digest_sha256": prov["evidence_digest_sha256"],
+        },
+        "summary": {
+            "ekubo_pool_usable": summary["ekubo_pool_usable"],
+            "ekubo_active_tick": summary["ekubo_active_tick"],
+            "ekubo_active_liquidity": summary["ekubo_active_liquidity"],
+            "ekubo_ticks_probed": summary["ekubo_ticks_probed"],
+            "ekubo_initialized_ticks_found": summary["ekubo_initialized_ticks_found"],
+            "univ4_usable_pool_count": summary["univ4_usable_pool_count"],
+            "univ4_bitmap_summary": {
+                pid: {
+                    "venue": bm["venue"],
+                    "usable": bm["usable"],
+                    "tick_spacing": bm["tick_spacing"],
+                    "active_tick": bm["active_tick"],
+                    "active_liquidity": bm["active_liquidity"],
+                    "words_scanned": bm["words_scanned"],
+                    "total_initialized_ticks_in_window": bm["total_initialized_ticks_in_window"],
+                    "ticks_fetched": bm["ticks_fetched"],
+                    "window_start_tick": bm["window_start_tick"],
+                    "window_end_tick": bm["window_end_tick"],
+                }
+                for pid, bm in sorted(summary["univ4_bitmap_summary"].items())
+            },
+            "total_univ4_initialized_ticks_discovered": summary[
+                "total_univ4_initialized_ticks_discovered"
+            ],
+            "total_univ4_ticks_fetched": summary["total_univ4_ticks_fetched"],
+            "sample_quote_sizes_reth_wei": list(summary["sample_quote_sizes_reth_wei"]),
+            "sample_quote_ladder": [
+                {
+                    "reth_out_wei": row["reth_out_wei"],
+                    "status": row["status"],
+                    "selected_v4_pool_id": row["selected_v4_pool_id"],
+                    "selected_v4_venue": row["selected_v4_venue"],
+                    "eth_in_wei": row["eth_in_wei"],
+                    "wsteth_intermediate_wei": row["wsteth_intermediate_wei"],
+                    "effective_eth_per_reth_wad": row["effective_eth_per_reth_wad"],
+                    "eth_redeemed_wei": row["eth_redeemed_wei"],
+                    "gross_spread_wei": row["gross_spread_wei"],
+                    "gross_spread_bps": row["gross_spread_bps"],
+                    "leg1_ticks_crossed": row["leg1_ticks_crossed"],
+                    "leg2_ticks_crossed": row["leg2_ticks_crossed"],
+                    "total_ticks_crossed": row["total_ticks_crossed"],
+                }
+                for row in summary["sample_quote_ladder"]
+            ],
+            "sample_ladder_quoted_count": summary["sample_ladder_quoted_count"],
+            "max_sample_quoted_reth_wei": summary["max_sample_quoted_reth_wei"],
+        },
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _ingest_reth_saturn_unlock_calendar(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth saturn unlock calendar"
+    )
+    _require_nested_non_authority(
+        doc, "reth saturn unlock calendar", require_direct_gate_false=True
+    )
+    _require_locked_non_authority(doc, "reth saturn unlock calendar")
+    label = "reth_saturn_unlock_calendar"
+    if doc.get("schema") != _SATURN_UNLOCK_CALENDAR_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_SATURN_UNLOCK_CALENDAR_SCHEMA!r}")
+    if not verify_saturn_unlock_calendar_report(doc):
+        raise ValueError(f"{label} failed fail-closed Saturn unlock calendar verification")
+
+    prov = doc["provenance"]
+    params = doc["parameters"]
+    sched = doc["schedule"]
+    summary = doc["summary"]
+    raw_transitions = doc["transitions"]
+    transitions_out: dict[str, Any] | None = (
+        None
+        if raw_transitions is None
+        else {
+            "previous_calendar_sha256": raw_transitions["previous_calendar_sha256"],
+            "previous_head_slot": raw_transitions["previous_head_slot"],
+            "current_head_slot": raw_transitions["current_head_slot"],
+            "elapsed_slots": raw_transitions["elapsed_slots"],
+            "elapsed_seconds": raw_transitions["elapsed_seconds"],
+            "elapsed_execution_blocks": raw_transitions["elapsed_execution_blocks"],
+            "state_changes": [dict(sc) for sc in raw_transitions["state_changes"]],
+            "newly_ready_for_final_balance_validators": [
+                dict(ev) for ev in raw_transitions["newly_ready_for_final_balance_validators"]
+            ],
+            "newly_unlocked_megapools": list(raw_transitions["newly_unlocked_megapools"]),
+            "newly_slashed_validators": [
+                dict(ev) for ev in raw_transitions["newly_slashed_validators"]
+            ],
+            "added_megapools": list(raw_transitions["added_megapools"]),
+            "removed_megapools": list(raw_transitions["removed_megapools"]),
+            "total_protocol_share_delta_wei": raw_transitions["total_protocol_share_delta_wei"],
+            "total_locked_protocol_share_delta_wei": raw_transitions[
+                "total_locked_protocol_share_delta_wei"
+            ],
+            "countdown_drift_detected": raw_transitions["countdown_drift_detected"],
+            "countdown_drifts": [dict(dr) for dr in raw_transitions["countdown_drifts"]],
+        }
+    )
+
+    return {
+        "available": True,
+        "schema": _SATURN_UNLOCK_CALENDAR_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "chain_id": 1,
+        "shadow_only": True,
+        "rpc_cost_usd_micros": 0,
+        "provenance": {
+            "chain_id": prov["chain_id"],
+            "rpc_cost_usd_micros": prov["rpc_cost_usd_micros"],
+            "exit_unlocks_schema": prov["exit_unlocks_schema"],
+            "exit_unlocks_sha256": prov["exit_unlocks_sha256"],
+            "exit_unlocks_block_number": prov["exit_unlocks_block_number"],
+            "exit_unlocks_block_hash": prov["exit_unlocks_block_hash"],
+            "exit_unlocks_block_timestamp": prov["exit_unlocks_block_timestamp"],
+            "exit_unlocks_base_fee_per_gas_wei": prov["exit_unlocks_base_fee_per_gas_wei"],
+            "beacon_countdown_schema": prov["beacon_countdown_schema"],
+            "beacon_countdown_sha256": prov["beacon_countdown_sha256"],
+            "beacon_state_id": prov["beacon_state_id"],
+            "beacon_genesis_time": prov["beacon_genesis_time"],
+            "beacon_genesis_validators_root": prov["beacon_genesis_validators_root"],
+            "beacon_source_exit_unlocks_sha256": prov["beacon_source_exit_unlocks_sha256"],
+            "beacon_source_exit_unlocks_block_number": prov[
+                "beacon_source_exit_unlocks_block_number"
+            ],
+            "beacon_head_slot": prov["beacon_head_slot"],
+            "beacon_head_epoch": prov["beacon_head_epoch"],
+            "beacon_head_root": prov["beacon_head_root"],
+            "beacon_head_timestamp_s": prov["beacon_head_timestamp_s"],
+            "beacon_head_utc": prov["beacon_head_utc"],
+            "allow_independent_snapshots": prov["allow_independent_snapshots"],
+            "snapshots_strictly_linked": prov["snapshots_strictly_linked"],
+            "previous_calendar_schema": prov["previous_calendar_schema"],
+            "previous_calendar_sha256": prov["previous_calendar_sha256"],
+            "previous_head_slot": prov["previous_head_slot"],
+            "previous_head_epoch": prov["previous_head_epoch"],
+            "previous_head_timestamp_s": prov["previous_head_timestamp_s"],
+            "previous_exit_unlocks_block_number": prov["previous_exit_unlocks_block_number"],
+        },
+        "parameters": {
+            "megapool_1d_gas": params["megapool_1d_gas"],
+            "breakeven_spread_bps": params["breakeven_spread_bps"],
+            "accrual_projection_enabled": params["accrual_projection_enabled"],
+            "max_projection_horizon_seconds": params["max_projection_horizon_seconds"],
+            "max_projected_additional_eth_wei": params["max_projected_additional_eth_wei"],
+        },
+        "schedule": {
+            "global_alert_level": sched["global_alert_level"],
+            "recommended_next_poll_seconds": sched["recommended_next_poll_seconds"],
+            "recommended_next_poll_timestamp_s": sched["recommended_next_poll_timestamp_s"],
+            "recommended_next_poll_utc": sched["recommended_next_poll_utc"],
+            "next_unlock_window": (
+                None if sched["next_unlock_window"] is None else dict(sched["next_unlock_window"])
+            ),
+        },
+        "summary": {
+            "megapools_tracked": summary["megapools_tracked"],
+            "active_megapools_count": summary["active_megapools_count"],
+            "state_counts": dict(summary["state_counts"]),
+            "alert_level_counts": dict(summary["alert_level_counts"]),
+            "total_exiting_validators": summary["total_exiting_validators"],
+            "total_resolved_validators": summary["total_resolved_validators"],
+            "total_slashed_validators": summary["total_slashed_validators"],
+            "total_validators_ready_for_final_balance": summary[
+                "total_validators_ready_for_final_balance"
+            ],
+            "total_far_future_validators": summary["total_far_future_validators"],
+            "total_pending_protocol_share_eth_wei": summary["total_pending_protocol_share_eth_wei"],
+            "total_locked_protocol_share_eth_wei": summary["total_locked_protocol_share_eth_wei"],
+            "total_callable_protocol_share_eth_wei": summary[
+                "total_callable_protocol_share_eth_wei"
+            ],
+            "total_projected_additional_protocol_share_wei": summary[
+                "total_projected_additional_protocol_share_wei"
+            ],
+            "total_projected_protocol_share_at_unlock_wei": summary[
+                "total_projected_protocol_share_at_unlock_wei"
+            ],
+            "global_alert_level": summary["global_alert_level"],
+            "recommended_next_poll_seconds": summary["recommended_next_poll_seconds"],
+            "recommended_next_poll_utc": summary["recommended_next_poll_utc"],
+        },
+        "megapools": [
+            {
+                "address": mp["address"],
+                "node_address": mp["node_address"],
+                "execution_watch_status": mp["execution_watch_status"],
+                "beacon_unlock_readiness": mp["beacon_unlock_readiness"],
+                "lifecycle_state": mp["lifecycle_state"],
+                "alert_level": mp["alert_level"],
+                "recommended_poll_interval_s": mp["recommended_poll_interval_s"],
+                "pending_protocol_share_eth_wei": mp["pending_protocol_share_eth_wei"],
+                "current_locked_protocol_share_eth_wei": mp[
+                    "current_locked_protocol_share_eth_wei"
+                ],
+                "current_callable_protocol_share_eth_wei": mp[
+                    "current_callable_protocol_share_eth_wei"
+                ],
+                "distributable_balance_wei": mp["distributable_balance_wei"],
+                "eth_balance_wei": mp["eth_balance_wei"],
+                "protocol_share_per_1000_blocks_wei": mp["protocol_share_per_1000_blocks_wei"],
+                "projected_additional_protocol_share_wei": mp[
+                    "projected_additional_protocol_share_wei"
+                ],
+                "projected_protocol_share_at_unlock_wei": mp[
+                    "projected_protocol_share_at_unlock_wei"
+                ],
+                "accrual_projection": dict(mp["accrual_projection"]),
+                "megapool_1d_gas": mp["megapool_1d_gas"],
+                "current_breakeven_base_fee_wei": mp["current_breakeven_base_fee_wei"],
+                "current_breakeven_base_fee_gwei_x1000": mp[
+                    "current_breakeven_base_fee_gwei_x1000"
+                ],
+                "exiting_validator_count": mp["exiting_validator_count"],
+                "locked_validator_count": mp["locked_validator_count"],
+                "validator_count": mp["validator_count"],
+                "exiting_pubkeys_captured": mp["exiting_pubkeys_captured"],
+                "exiting_validators_resolved": mp["exiting_validators_resolved"],
+                "all_exiting_pubkeys_resolved": mp["all_exiting_pubkeys_resolved"],
+                "slashed_validator_count": mp["slashed_validator_count"],
+                "validators_ready_for_final_balance": mp["validators_ready_for_final_balance"],
+                "far_future_validator_count": mp["far_future_validator_count"],
+                "max_withdrawable_epoch": mp["max_withdrawable_epoch"],
+                "earliest_unlock_slot": mp["earliest_unlock_slot"],
+                "epochs_until_unlock": mp["epochs_until_unlock"],
+                "seconds_until_unlock": mp["seconds_until_unlock"],
+                "earliest_unlock_timestamp_s": mp["earliest_unlock_timestamp_s"],
+                "earliest_unlock_utc": mp["earliest_unlock_utc"],
+            }
+            for mp in doc["megapools"]
+        ],
+        "transitions": transitions_out,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -10497,6 +10802,8 @@ def run_radar(
     reth_beacon_countdown_json: Path | None = None,
     reth_dual_deep_whale_json: Path | None = None,
     reth_dual_deep_2tx_drill_json: Path | None = None,
+    reth_wsteth_pools_snapshot_json: Path | None = None,
+    reth_saturn_unlock_calendar_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -10608,6 +10915,16 @@ def run_radar(
         if reth_dual_deep_2tx_drill_json is not None
         else None
     )
+    reth_wsteth_pools_snapshot_report = (
+        _ingest_reth_wsteth_pools_snapshot(reth_wsteth_pools_snapshot_json)
+        if reth_wsteth_pools_snapshot_json is not None
+        else None
+    )
+    reth_saturn_unlock_calendar_report = (
+        _ingest_reth_saturn_unlock_calendar(reth_saturn_unlock_calendar_json)
+        if reth_saturn_unlock_calendar_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -10694,6 +11011,10 @@ def run_radar(
         report["reth_dual_deep_whale"] = reth_dual_deep_whale_report
     if reth_dual_deep_2tx_drill_report is not None:
         report["reth_dual_deep_2tx_drill"] = reth_dual_deep_2tx_drill_report
+    if reth_wsteth_pools_snapshot_report is not None:
+        report["reth_wsteth_pools_snapshot"] = reth_wsteth_pools_snapshot_report
+    if reth_saturn_unlock_calendar_report is not None:
+        report["reth_saturn_unlock_calendar"] = reth_saturn_unlock_calendar_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -10760,6 +11081,14 @@ def run_radar(
         manifest["reth_dual_deep_whale_sha256"] = reth_dual_deep_whale_report["report_sha256"]
     if reth_dual_deep_2tx_drill_report is not None:
         manifest["reth_dual_deep_2tx_drill_sha256"] = reth_dual_deep_2tx_drill_report[
+            "report_sha256"
+        ]
+    if reth_wsteth_pools_snapshot_report is not None:
+        manifest["reth_wsteth_pools_snapshot_sha256"] = reth_wsteth_pools_snapshot_report[
+            "report_sha256"
+        ]
+    if reth_saturn_unlock_calendar_report is not None:
+        manifest["reth_saturn_unlock_calendar_sha256"] = reth_saturn_unlock_calendar_report[
             "report_sha256"
         ]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
@@ -10968,6 +11297,26 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-dual-deep-2tx-osaka-drill.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-wsteth-pools-snapshot-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional read-only Ethereum Mainnet 4-call Multicall3 wstETH two-hop multi-tick "
+            "pool snapshot report JSON "
+            "(oasis.reth-wsteth-pools-snapshot.v1, self-hash verified)."
+        ),
+    )
+    parser.add_argument(
+        "--reth-saturn-unlock-calendar-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional zero-RPC pure-integer Rocket Pool Saturn-1 Megapool unlock calendar & "
+            "alert schedule report JSON "
+            "(oasis.reth-saturn-unlock-calendar.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -11005,6 +11354,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_beacon_countdown_json=args.reth_beacon_countdown_json,
             reth_dual_deep_whale_json=args.reth_dual_deep_whale_json,
             reth_dual_deep_2tx_drill_json=args.reth_dual_deep_2tx_drill_json,
+            reth_wsteth_pools_snapshot_json=args.reth_wsteth_pools_snapshot_json,
+            reth_saturn_unlock_calendar_json=args.reth_saturn_unlock_calendar_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)

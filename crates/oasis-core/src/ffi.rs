@@ -27,6 +27,7 @@ use crate::pool_math::{
 use crate::reth_arbiter::{RethArbiterRequest, evaluate_reth_arbiter_wire_json};
 use crate::reth_block::{RethBlockEvalRequest, evaluate_reth_block};
 use crate::reth_burn::{RethBurnRequest, evaluate_reth_burn_ev};
+use crate::reth_dual_deep_2tx::evaluate_reth_dual_deep_2tx_wire_json;
 use crate::reth_joint_block::{
     RethJointBlockRequest, evaluate_reth_joint_block_size_sweep_wire_json,
     evaluate_reth_joint_block_verdict_wire_json, evaluate_reth_joint_block_wire_json,
@@ -68,6 +69,7 @@ static GRAPH_SESSION_BUILD_ID: LazyLock<String> = LazyLock::new(|| {
         include_bytes!("lib.rs"),
         include_bytes!("pool_math.rs"),
         include_bytes!("reth_burn.rs"),
+        include_bytes!("reth_dual_deep_2tx.rs"),
         include_bytes!("reth_minipool_batch.rs"),
         include_bytes!("u256_math.rs"),
         std::env::consts::ARCH.as_bytes(),
@@ -1263,6 +1265,47 @@ fn evaluate_reth_joint_block_size_sweep_json_inner(raw: &str) -> anyhow::Result<
 
 fn schedule_reth_heterogeneous_batch_json_inner(raw: &str) -> anyhow::Result<String> {
     Ok(schedule_reth_heterogeneous_batch_wire_json(raw)?)
+}
+
+fn evaluate_reth_dual_deep_2tx_json_inner(raw: &str) -> anyhow::Result<String> {
+    Ok(evaluate_reth_dual_deep_2tx_wire_json(raw)?)
+}
+
+/// Evaluate all `(surge x base_fee)` cells for disjoint dual-deep whale splits
+/// (`Ekubo Direct ETH/rETH` + disjoint `wstETH Two-Hop ETH->wstETH->rETH`) in ONE panic-safe
+/// pure checked-integer Rust C-ABI call with ZERO intermediate FFI round-trips, returning a
+/// canonically sealed `oasis.rust-reth-dual-deep-2tx.v1` response with locked authority flags.
+/// Callers must free the returned pointer with `oasis_core_free_str`.
+///
+/// # Safety
+/// `request_json` must either be null or point to a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oasis_evaluate_reth_dual_deep_2tx_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if request_json.is_null() {
+            return serialize_err("invalid_input: null request_json");
+        }
+        // SAFETY: Caller guarantees `request_json` points to a valid NUL-terminated C string.
+        let cstr = unsafe { std::ffi::CStr::from_ptr(request_json) };
+        let bytes = cstr.to_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_FFI_JSON_BYTES {
+            return serialize_err("invalid_input: empty or oversized buffer");
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => match evaluate_reth_dual_deep_2tx_json_inner(text) {
+                Ok(json_out) => json_out,
+                Err(err) => serialize_err(&err.to_string()),
+            },
+            Err(err) => serialize_err(&format!("invalid_utf8: {err}")),
+        }
+    }));
+
+    match outcome {
+        Ok(json_out) => into_c_string_ptr(json_out),
+        Err(_) => into_c_string_ptr(String::from(r#"{"ok":false,"error":"internal_panic"}"#)),
+    }
 }
 
 /// Execute the full 3-class heterogeneous (`minipool_v3`/`minipool_legacy`, `megapool`,
@@ -3303,5 +3346,117 @@ mod tests {
         assert_eq!(res["release_permitted"], false);
         assert_eq!(res["promotion_evaluated"], false);
         assert_eq!(res["counts_toward_direct_5bps_gate"], false);
+    }
+
+    #[test]
+    fn ffi_evaluate_reth_dual_deep_2tx_json_roundtrip_and_fail_closed() {
+        let null_ptr = unsafe { oasis_evaluate_reth_dual_deep_2tx_json(std::ptr::null()) };
+        let null_resp: Value = serde_json::from_str(&read_and_free(null_ptr)).unwrap();
+        assert_eq!(null_resp["ok"], false);
+
+        let empty = CString::new("").unwrap();
+        let empty_ptr = unsafe { oasis_evaluate_reth_dual_deep_2tx_json(empty.as_ptr()) };
+        let empty_resp: Value = serde_json::from_str(&read_and_free(empty_ptr)).unwrap();
+        assert_eq!(empty_resp["ok"], false);
+
+        let bad_utf8: [u8; 5] = [0xFF, 0xFE, 0xFD, 0xFC, 0x00];
+        let utf8_ptr =
+            unsafe { oasis_evaluate_reth_dual_deep_2tx_json(bad_utf8.as_ptr().cast::<c_char>()) };
+        let utf8_resp: Value = serde_json::from_str(&read_and_free(utf8_ptr)).unwrap();
+        assert_eq!(utf8_resp["ok"], false);
+        assert!(
+            utf8_resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid_utf8")
+        );
+
+        let unknown_req = CString::new(r#"{"rogue":1}"#).unwrap();
+        let unknown_ptr = unsafe { oasis_evaluate_reth_dual_deep_2tx_json(unknown_req.as_ptr()) };
+        let unknown_resp: Value = serde_json::from_str(&read_and_free(unknown_ptr)).unwrap();
+        assert_eq!(unknown_resp["ok"], false);
+        assert!(
+            unknown_resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown field")
+        );
+
+        let req_str = serde_json::to_string(&json!({
+            "ekubo_direct_pool": {
+                "venue": crate::cl_depth::EKUBO_ETH_RETH_VENUE,
+                "usable": true,
+                "orientation": "eth_reth",
+                "protocol": "ekubo",
+                "tick": -145_500,
+                "tick_spacing": 1_000,
+                "liquidity": "24000000000000000000000",
+                "fixed_sqrt_ratio_x128": "316375176385861378067311441391003598848",
+                "fee_u64": crate::cl_depth::EKUBO_ETH_RETH_FEE_U64.to_string(),
+                "pool_id": crate::reth_joint_block::EKUBO_ETH_RETH_POOL_ID
+            },
+            "ekubo_direct_ticks": [
+                {"tick": -146_000, "liquidity_net": "24000000000000000000000"}
+            ],
+            "ekubo_eth_wsteth_pool": {
+                "pool_id": crate::wsteth_two_hop::EKUBO_ETH_WSTETH_POOL_ID,
+                "venue": crate::wsteth_two_hop::EKUBO_ETH_WSTETH_VENUE,
+                "protocol": "ekubo",
+                "address": crate::wsteth_two_hop::EKUBO_CORE,
+                "orientation": "eth_wsteth",
+                "token0": crate::wsteth_two_hop::ZERO_ADDRESS,
+                "token1": crate::wsteth_two_hop::WSTETH_TOKEN,
+                "pool_config": crate::wsteth_two_hop::EKUBO_ETH_WSTETH_POOL_CONFIG,
+                "tick_spacing": 100,
+                "fee_u64": "922337203685478",
+                "sqrt_ratio_raw": "37507896968367369079062658470",
+                "fixed_sqrt_ratio_x128": "304098396362563123369168418422101377024",
+                "tick": -224_849,
+                "liquidity": "1280718491661846044347444",
+                "usable": true,
+                "status": "ok"
+            },
+            "ekubo_eth_wsteth_ticks": [],
+            "univ4_wsteth_reth_pools": [
+                {
+                    "pool_id": crate::wsteth_two_hop::UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+                    "venue": crate::wsteth_two_hop::UNIV4_WSTETH_RETH_PRIMARY_VENUE,
+                    "protocol": "univ4",
+                    "address": crate::wsteth_two_hop::UNIV4_POOL_MANAGER,
+                    "orientation": "wsteth_reth",
+                    "currency0": crate::wsteth_two_hop::WSTETH_TOKEN,
+                    "currency1": crate::wsteth_two_hop::RETH_TOKEN,
+                    "hooks": crate::wsteth_two_hop::ZERO_ADDRESS,
+                    "lp_fee_pips": 100,
+                    "protocol_fee": 102_425,
+                    "swap_fee_pips": 125,
+                    "tick_spacing": 1,
+                    "sqrt_price_x96": "81864668802076715727670314381",
+                    "tick": 654,
+                    "liquidity": "120000000000000000000000",
+                    "usable": true,
+                    "status": "ok"
+                }
+            ],
+            "univ4_wsteth_reth_ticks_by_pool": {},
+            "max_ticks_per_pool": 64,
+            "exchange_rate_wad": "1178845000000000000",
+            "surge_deposits_eth_wei": ["24000000000000000000", "72000000000000000000"],
+            "base_fees_wei": ["50000000", "1000000000"]
+        }))
+        .unwrap();
+        let req_cstr = CString::new(req_str).unwrap();
+        let ptr = unsafe { oasis_evaluate_reth_dual_deep_2tx_json(req_cstr.as_ptr()) };
+        let resp: Value = serde_json::from_str(&read_and_free(ptr)).unwrap();
+        assert_eq!(resp["ok"], true, "{resp}");
+        let res = &resp["result"];
+        assert_eq!(res["schema"], "oasis.rust-reth-dual-deep-2tx.v1");
+        assert_eq!(res["shadow_only"], true);
+        assert_eq!(res["execution_eligible"], false);
+        assert_eq!(res["release_permitted"], false);
+        assert_eq!(res["promotion_evaluated"], false);
+        assert_eq!(res["counts_toward_direct_5bps_gate"], false);
+        assert_eq!(res["result_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(res["summary"]["total_cells"], 4);
     }
 }
