@@ -36,6 +36,22 @@ from oasis_agent.fastpath.reth_dual_deep_shadow import (
     build_dual_deep_2tx_shadow_bundle,
     verify_dual_deep_2tx_shadow_bundle_report,
 )
+from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
+    PARITY_STATUS_EXCEEDED as DUAL_DEEP_SHADOW_MONITOR_PARITY_EXCEEDED,
+)
+from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
+    PARITY_STATUS_NOT_EVALUATED as DUAL_DEEP_SHADOW_MONITOR_PARITY_NONE,
+)
+from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
+    PARITY_STATUS_VERIFIED as DUAL_DEEP_SHADOW_MONITOR_PARITY_OK,
+)
+from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
+    SHADOW_MONITOR_SCHEMA as DUAL_DEEP_SHADOW_MONITOR_SCHEMA,
+)
+from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
+    aggregate_dual_deep_2tx_shadow_bundles,
+    verify_dual_deep_2tx_shadow_monitor_report,
+)
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     REPORT_SCHEMA as DUAL_DEEP_WHALE_SCHEMA,
 )
@@ -61,6 +77,19 @@ from oasis_agent.fastpath.reth_saturn_unlock_calendar import (
 from oasis_agent.fastpath.reth_saturn_unlock_calendar import (
     build_saturn_unlock_calendar,
     verify_saturn_unlock_calendar_report,
+)
+from oasis_agent.fastpath.reth_saturn_unlock_watcher import (
+    VERDICT_HORIZON_CROSSED as SATURN_WATCHER_VERDICT_HORIZON_CROSSED,
+)
+from oasis_agent.fastpath.reth_saturn_unlock_watcher import (
+    VERDICT_STEADY_COUNTDOWN as SATURN_WATCHER_VERDICT_STEADY,
+)
+from oasis_agent.fastpath.reth_saturn_unlock_watcher import (
+    WATCHER_SCHEMA as SATURN_UNLOCK_WATCHER_SCHEMA,
+)
+from oasis_agent.fastpath.reth_saturn_unlock_watcher import (
+    build_saturn_unlock_watcher_report,
+    verify_saturn_unlock_watcher_report,
 )
 from oasis_agent.fastpath.reth_split_backtest import (
     PROBE_SCHEMA as CL_PROBE_SCHEMA,
@@ -206,6 +235,18 @@ from .test_reth_dual_deep_shadow import (
 from .test_reth_dual_deep_shadow import (
     _make_wsteth_pools_snapshot as _make_w54_wsteth_pools,
 )
+from .test_reth_dual_deep_shadow_monitor import (
+    BASE_BLOCK as _W55_MON_BASE_BLOCK,
+)
+from .test_reth_dual_deep_shadow_monitor import (
+    RATE_REGIME_1 as _W55_MON_RATE_1,
+)
+from .test_reth_dual_deep_shadow_monitor import (
+    _build_baseline_monitor_report_with_parity as _build_w55_monitor_with_parity,
+)
+from .test_reth_dual_deep_shadow_monitor import (
+    _make_shadow_bundle as _make_w55_monitor_shadow_bundle,
+)
 from .test_reth_saturn_unlock_calendar import (
     MAINNET_HEAD_SLOT as _CAL_HEAD_SLOT,
 )
@@ -229,6 +270,21 @@ from .test_reth_saturn_unlock_calendar import (
 )
 from .test_reth_saturn_unlock_calendar import (
     _pubkey as _cal_pubkey,
+)
+from .test_reth_saturn_unlock_watcher import (
+    MAINNET_HEAD_SLOT_T0 as _W55_SAT_SLOT_T0,
+)
+from .test_reth_saturn_unlock_watcher import (
+    MAINNET_HEAD_SLOT_T1 as _W55_SAT_SLOT_T1,
+)
+from .test_reth_saturn_unlock_watcher import (
+    MP_JAN12 as _W55_SAT_MP_JAN12,
+)
+from .test_reth_saturn_unlock_watcher import (
+    MP_JAN14 as _W55_SAT_MP_JAN14,
+)
+from .test_reth_saturn_unlock_watcher import (
+    _build_saturn_three_cluster_pair as _build_w55_saturn_three_cluster_pair,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -10284,14 +10340,14 @@ def test_opportunity_radar_ingests_wave54_25th_dual_deep_shadow_bundle_artifact(
     mb_path = tmp_path / "dual_deep_multiblock.json"
     mb_path.write_bytes(canonical_json(mb_preserve))
 
-    # 1. Verify parser exposes all 25 optional artifact flags (9 base + 25 = 34 manifest keys max).
+    # 1. Verify parser exposes all Wave 54+ optional artifact flags.
     parser_flags = [
         opt
         for action in radar_mod.build_parser()._actions
         for opt in action.option_strings
         if opt.endswith("-json")
     ]
-    assert len(parser_flags) == 25
+    assert len(parser_flags) >= 25
     assert "--reth-dual-deep-shadow-bundle-json" in parser_flags
 
     # 2. Ingest 25th artifact (live_same_block_multicall3, 8 RPCs, dual_deep_sequential_2tx, 264 B)
@@ -10544,6 +10600,481 @@ def test_opportunity_radar_refuses_tampered_wave54_dual_deep_shadow_bundle(
             "--bench-iters",
             "5",
             "--reth-dual-deep-shadow-bundle-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave55_dual_deep_shadow_monitor_reports() -> dict[str, dict[str, Any]]:
+    """Build genuine sealed Wave 55 26th shadow drift monitor reports across modes."""
+    with_parity = _build_w55_monitor_with_parity()
+    assert verify_dual_deep_2tx_shadow_monitor_report(with_parity) is True
+
+    b1 = _make_w55_monitor_shadow_bundle(
+        block_number=_W55_MON_BASE_BLOCK + 100,
+        base_fee_wei=90_000_000,
+        exchange_rate_wad=_W55_MON_RATE_1,
+        verify_python_parity=False,
+        perf_step_ns=1_000_000,
+    )
+    b2 = _make_w55_monitor_shadow_bundle(
+        block_number=_W55_MON_BASE_BLOCK + 115,
+        base_fee_wei=140_000_000,
+        exchange_rate_wad=_W55_MON_RATE_1,
+        verify_python_parity=False,
+        perf_step_ns=1_200_000,
+    )
+    no_parity = aggregate_dual_deep_2tx_shadow_bundles([b1, b2])
+    assert verify_dual_deep_2tx_shadow_monitor_report(no_parity) is True
+    assert no_parity["osaka_anvil_parity"]["parity_status"] == DUAL_DEEP_SHADOW_MONITOR_PARITY_NONE
+
+    p1 = _make_w55_monitor_shadow_bundle(
+        block_number=_W55_MON_BASE_BLOCK + 200,
+        base_fee_wei=100_000_000,
+        exchange_rate_wad=_W55_MON_RATE_1,
+        verify_python_parity=True,
+        perf_step_ns=12_000_000,
+    )
+    all_parity_checked = aggregate_dual_deep_2tx_shadow_bundles([p1])
+    assert verify_dual_deep_2tx_shadow_monitor_report(all_parity_checked) is True
+    assert all_parity_checked["latency_telemetry"]["hotpath_only_samples"]["sample_count"] == 0
+
+    return {
+        "with_parity": with_parity,
+        "no_parity": no_parity,
+        "all_parity_checked": all_parity_checked,
+    }
+
+
+def _sample_wave55_saturn_unlock_watcher_reports(tmp_path: Path) -> dict[str, dict[str, Any]]:
+    """Build genuine sealed Wave 55 27th Saturn-1 unlock watcher reports."""
+    cal_t1, cal_t2, _, _ = _build_w55_saturn_three_cluster_pair(
+        tmp_path,
+        slot_t0=_W55_SAT_SLOT_T1,
+        slot_t1=15_991_812,
+        tag="w55_horizon",
+    )
+    horizon_crossed = build_saturn_unlock_watcher_report(
+        baseline_calendar=cal_t1,
+        current_calendar=cal_t2,
+    )
+    assert verify_saturn_unlock_watcher_report(horizon_crossed) is True
+    assert horizon_crossed["watcher_status_verdict"] == SATURN_WATCHER_VERDICT_HORIZON_CROSSED
+    assert horizon_crossed["material_change_detected"] is True
+    assert horizon_crossed["summary"]["horizon_crossing_count"] == 1
+    assert horizon_crossed["horizon_crossings"][0]["megapool"] == _W55_SAT_MP_JAN14
+    assert horizon_crossed["horizon_crossings"][0]["threshold_label"] == "le_14d"
+
+    cal_s0, cal_s1, _, _ = _build_w55_saturn_three_cluster_pair(
+        tmp_path,
+        slot_t0=_W55_SAT_SLOT_T0,
+        slot_t1=_W55_SAT_SLOT_T1,
+        tag="w55_steady",
+    )
+    steady = build_saturn_unlock_watcher_report(
+        baseline_calendar=cal_s0,
+        current_calendar=cal_s1,
+    )
+    assert verify_saturn_unlock_watcher_report(steady) is True
+    assert steady["watcher_status_verdict"] == SATURN_WATCHER_VERDICT_STEADY
+    assert steady["material_change_detected"] is False
+    assert steady["summary"]["horizon_crossing_count"] == 0
+
+    return {
+        "horizon_crossed": horizon_crossed,
+        "steady_countdown": steady,
+    }
+
+
+def test_opportunity_radar_ingests_wave55_26th_and_27th_artifacts(tmp_path: Path) -> None:
+    """Wave 55 expands parser flags 25 -> 27 & manifest keys 34 -> 36 with full verification."""
+    mon_samples = _sample_wave55_dual_deep_shadow_monitor_reports()
+    watch_samples = _sample_wave55_saturn_unlock_watcher_reports(tmp_path)
+    sb_samples = _sample_wave54_dual_deep_shadow_bundle_reports()
+
+    # 1. Verify parser exposes all 27 optional artifact flags (9 base + 27 = 36 manifest keys max).
+    parser_flags = [
+        opt
+        for action in radar_mod.build_parser()._actions
+        for opt in action.option_strings
+        if opt.endswith("-json")
+    ]
+    assert len(parser_flags) == 27
+    assert "--reth-dual-deep-shadow-monitor-json" in parser_flags
+    assert "--reth-saturn-unlock-watcher-json" in parser_flags
+
+    # 2. Ingest 26th + 27th alongside 25th and verify manifest expands cleanly by +2 keys.
+    sb_path = tmp_path / "shadow_bundle_25.json"
+    sb_path.write_bytes(canonical_json(sb_samples["dual_live"]))
+    mon_path = tmp_path / "shadow_monitor_26.json"
+    mon_path.write_bytes(canonical_json(mon_samples["with_parity"]))
+    watch_path = tmp_path / "saturn_watcher_27.json"
+    watch_path.write_bytes(canonical_json(watch_samples["horizon_crossed"]))
+
+    out_25 = tmp_path / "radar-w55-with-25th-only"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_25),
+                "--now-ms",
+                "1795700000000",
+                "--bench-iters",
+                "5",
+                "--reth-dual-deep-shadow-bundle-json",
+                str(sb_path),
+            ]
+        )
+        == 0
+    )
+    manifest_25 = json.loads((out_25 / "evidence_manifest.json").read_bytes())
+
+    out_27 = tmp_path / "radar-w55-with-25th-26th-27th"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_27),
+                "--now-ms",
+                "1795700000000",
+                "--bench-iters",
+                "5",
+                "--reth-dual-deep-shadow-bundle-json",
+                str(sb_path),
+                "--reth-dual-deep-shadow-monitor-json",
+                str(mon_path),
+                "--reth-saturn-unlock-watcher-json",
+                str(watch_path),
+            ]
+        )
+        == 0
+    )
+    manifest_27 = json.loads((out_27 / "evidence_manifest.json").read_bytes())
+    report_27 = json.loads((out_27 / "radar_report.json").read_bytes())
+    assert len(manifest_27) == len(manifest_25) + 2
+    assert (
+        manifest_27["reth_dual_deep_shadow_monitor_sha256"]
+        == mon_samples["with_parity"]["report_sha256"]
+    )
+    assert (
+        manifest_27["reth_saturn_unlock_watcher_sha256"]
+        == watch_samples["horizon_crossed"]["report_sha256"]
+    )
+
+    # Verify 26th section payload, verifier round-trip, locked flags & canonical summary.
+    mon_sec = report_27["reth_dual_deep_shadow_monitor"]
+    assert mon_sec["available"] is True
+    assert mon_sec["schema"] == DUAL_DEEP_SHADOW_MONITOR_SCHEMA
+    assert mon_sec["report_sha256"] == mon_samples["with_parity"]["report_sha256"]
+    assert mon_sec["shadow_only"] is True
+    assert mon_sec["unsigned_only"] is True
+    assert mon_sec["raw_signed_tx_present"] is False
+    assert mon_sec["broadcast_attempted"] is False
+    assert mon_sec["rpc_cost_usd_micros"] == 0
+    assert mon_sec["execution_eligible"] is False
+    assert mon_sec["release_permitted"] is False
+    assert mon_sec["promotion_evaluated"] is False
+    assert mon_sec["counts_toward_direct_5bps_gate"] is False
+    mon_underlying = {k: v for k, v in mon_sec.items() if k not in ("available", "summary")}
+    assert verify_dual_deep_2tx_shadow_monitor_report(mon_underlying) is True
+    ms = mon_sec["summary"]
+    assert ms["sample_count"] == 3
+    assert ms["block_span"] == 25
+    assert ms["dual_2tx_selected_count"] == 3
+    assert ms["dual_2tx_win_rate_bps"] == 10_000
+    assert ms["hotpath_sample_count"] == 2
+    assert ms["hotpath_total_compute_p50_us"] is not None
+    assert ms["osaka_parity_status"] == DUAL_DEEP_SHADOW_MONITOR_PARITY_OK
+    assert ms["osaka_matched_block_count"] == 1
+    assert ms["total_self_bid_collisions_admitted"] == 0
+    assert ms["all_unsigned_only"] is True
+
+    # Verify 27th section payload, verifier round-trip, locked flags & canonical summary.
+    watch_sec = report_27["reth_saturn_unlock_watcher"]
+    assert watch_sec["available"] is True
+    assert watch_sec["schema"] == SATURN_UNLOCK_WATCHER_SCHEMA
+    assert watch_sec["report_sha256"] == watch_samples["horizon_crossed"]["report_sha256"]
+    assert watch_sec["shadow_only"] is True
+    assert watch_sec["observation_only"] is True
+    assert watch_sec["rpc_cost_usd_micros"] == 0
+    assert watch_sec["execution_eligible"] is False
+    assert watch_sec["release_permitted"] is False
+    assert watch_sec["promotion_evaluated"] is False
+    assert watch_sec["counts_toward_direct_5bps_gate"] is False
+    watch_underlying = {k: v for k, v in watch_sec.items() if k != "available"}
+    assert verify_saturn_unlock_watcher_report(watch_underlying) is True
+    assert watch_sec["beacon_delta"]["head_slot_delta"] == 2_436
+    assert watch_sec["beacon_delta"]["elapsed_wall_seconds"] == 29_232
+    assert watch_sec["beacon_delta"]["slot_clock_drift_s"] == 0
+    assert watch_sec["watcher_status_verdict"] == SATURN_WATCHER_VERDICT_HORIZON_CROSSED
+    assert watch_sec["material_change_detected"] is True
+    assert watch_sec["summary"]["horizon_crossing_count"] == 1
+    assert watch_sec["summary"]["earliest_cluster_megapool"] == _W55_SAT_MP_JAN12
+
+    # 3. Alternate variants (no_parity, all_parity_checked, steady_countdown) all ingest cleanly.
+    for variant_name, mon_key, watch_key in (
+        ("no_parity_steady", "no_parity", "steady_countdown"),
+        ("all_parity_checked_steady", "all_parity_checked", "steady_countdown"),
+    ):
+        mp = tmp_path / f"mon_{variant_name}.json"
+        mp.write_bytes(canonical_json(mon_samples[mon_key]))
+        wp = tmp_path / f"watch_{variant_name}.json"
+        wp.write_bytes(canonical_json(watch_samples[watch_key]))
+        out_var = tmp_path / f"radar-w55-{variant_name}"
+        assert (
+            radar_main(
+                [
+                    "--mode",
+                    "synthetic",
+                    "--out",
+                    str(out_var),
+                    "--now-ms",
+                    "1795700000000",
+                    "--bench-iters",
+                    "5",
+                    "--reth-dual-deep-shadow-monitor-json",
+                    str(mp),
+                    "--reth-saturn-unlock-watcher-json",
+                    str(wp),
+                ]
+            )
+            == 0
+        )
+        rep_var = json.loads((out_var / "radar_report.json").read_bytes())
+        assert (
+            rep_var["reth_dual_deep_shadow_monitor"]["summary"]["osaka_parity_status"]
+            == DUAL_DEEP_SHADOW_MONITOR_PARITY_NONE
+        )
+        if mon_key == "all_parity_checked":
+            assert (
+                rep_var["reth_dual_deep_shadow_monitor"]["summary"]["hotpath_total_compute_p50_us"]
+                is None
+            )
+        assert (
+            rep_var["reth_saturn_unlock_watcher"]["watcher_status_verdict"]
+            == SATURN_WATCHER_VERDICT_STEADY
+        )
+
+    # 4. Legacy omission: omitting 26th & 27th flags keeps keys cleanly absent.
+    out_legacy = tmp_path / "radar-w55-legacy-omitted"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_legacy),
+                "--now-ms",
+                "1795700000000",
+                "--bench-iters",
+                "5",
+            ]
+        )
+        == 0
+    )
+    legacy_manifest = json.loads((out_legacy / "evidence_manifest.json").read_bytes())
+    legacy_report = json.loads((out_legacy / "radar_report.json").read_bytes())
+    assert "reth_dual_deep_shadow_monitor_sha256" not in legacy_manifest
+    assert "reth_saturn_unlock_watcher_sha256" not in legacy_manifest
+    assert "reth_dual_deep_shadow_monitor" not in legacy_report
+    assert "reth_saturn_unlock_watcher" not in legacy_report
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "missing_file",
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "shadow_false",
+        "unsigned_false",
+        "raw_signed_tx_true",
+        "broadcast_attempted_true",
+        "nonzero_rpc_cost",
+        "float_block_span",
+        "resealed_dual_2tx_win_rate_bps",
+        "resealed_ekubo_share_drift_bps",
+        "resealed_hotpath_total_compute_p50_us",
+        "resealed_osaka_parity_status",
+        "resealed_self_bid_collision_admitted",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave55_dual_deep_shadow_monitor(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    report = copy.deepcopy(_sample_wave55_dual_deep_shadow_monitor_reports()["with_parity"])
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    artifact_path = tmp_path / f"bad_w55_mon_{tamper_case}.json"
+
+    if tamper_case == "missing_file":
+        pass
+    elif tamper_case == "bad_sha256":
+        report["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(report))
+    elif tamper_case == "float_block_span":
+        raw = canonical_json(report)
+        span = report["window_summary"]["block_span"]
+        artifact_path.write_bytes(
+            raw.replace(
+                f'"block_span":{span}'.encode(),
+                f'"block_span":{span}.5'.encode(),
+                1,
+            )
+        )
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-dual-deep-2tx-shadow-monitor.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_release_permitted":
+            body["release_permitted"] = True
+        elif tamper_case == "unlock_promotion_evaluated":
+            body["promotion_evaluated"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "shadow_false":
+            body["shadow_only"] = False
+        elif tamper_case == "unsigned_false":
+            body["unsigned_only"] = False
+        elif tamper_case == "raw_signed_tx_true":
+            body["raw_signed_tx_present"] = True
+        elif tamper_case == "broadcast_attempted_true":
+            body["broadcast_attempted"] = True
+        elif tamper_case == "nonzero_rpc_cost":
+            body["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "resealed_dual_2tx_win_rate_bps":
+            body["window_summary"]["dual_2tx_win_rate_bps"] = 5_000
+        elif tamper_case == "resealed_ekubo_share_drift_bps":
+            body["drift_metrics"]["ekubo_share_bps"]["drift_bps"] += 1
+        elif tamper_case == "resealed_hotpath_total_compute_p50_us":
+            body["latency_telemetry"]["hotpath_only_samples"]["total_compute_us"]["p50"] += 1
+        elif tamper_case == "resealed_osaka_parity_status":
+            body["osaka_anvil_parity"]["parity_status"] = DUAL_DEEP_SHADOW_MONITOR_PARITY_EXCEEDED
+        elif tamper_case == "resealed_self_bid_collision_admitted":
+            body["safety_invariants"]["total_self_bid_collisions_admitted"] = 1
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w55_mon_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795700000000",
+            "--bench-iters",
+            "5",
+            "--reth-dual-deep-shadow-monitor-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "missing_file",
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "shadow_false",
+        "observation_only_false",
+        "nonzero_rpc_cost",
+        "float_head_slot_delta",
+        "resealed_watcher_status_verdict",
+        "resealed_head_slot_delta",
+        "resealed_horizon_crossing_count",
+        "resealed_material_change_detected",
+        "resealed_summary_bool_for_int_crossings",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave55_saturn_unlock_watcher(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    report = copy.deepcopy(
+        _sample_wave55_saturn_unlock_watcher_reports(tmp_path)["horizon_crossed"]
+    )
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    artifact_path = tmp_path / f"bad_w55_watch_{tamper_case}.json"
+
+    if tamper_case == "missing_file":
+        pass
+    elif tamper_case == "bad_sha256":
+        report["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(report))
+    elif tamper_case == "float_head_slot_delta":
+        raw = canonical_json(report)
+        delta = report["beacon_delta"]["head_slot_delta"]
+        artifact_path.write_bytes(
+            raw.replace(
+                f'"head_slot_delta":{delta}'.encode(),
+                f'"head_slot_delta":{delta}.5'.encode(),
+                1,
+            )
+        )
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-saturn-unlock-watcher.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_release_permitted":
+            body["release_permitted"] = True
+        elif tamper_case == "unlock_promotion_evaluated":
+            body["promotion_evaluated"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "shadow_false":
+            body["shadow_only"] = False
+        elif tamper_case == "observation_only_false":
+            body["observation_only"] = False
+        elif tamper_case == "nonzero_rpc_cost":
+            body["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "resealed_watcher_status_verdict":
+            body["watcher_status_verdict"] = SATURN_WATCHER_VERDICT_STEADY
+            body["summary"]["watcher_status_verdict"] = SATURN_WATCHER_VERDICT_STEADY
+        elif tamper_case == "resealed_head_slot_delta":
+            body["beacon_delta"]["head_slot_delta"] += 1
+        elif tamper_case == "resealed_horizon_crossing_count":
+            body["summary"]["horizon_crossing_count"] = 0
+        elif tamper_case == "resealed_material_change_detected":
+            body["material_change_detected"] = False
+            body["summary"]["material_change_detected"] = False
+        elif tamper_case == "resealed_summary_bool_for_int_crossings":
+            body["summary"]["horizon_crossing_count"] = True
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w55_watch_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795700000000",
+            "--bench-iters",
+            "5",
+            "--reth-saturn-unlock-watcher-json",
             str(artifact_path),
         ]
     )

@@ -44,6 +44,7 @@ from .test_server_radar_api import (
     _valid_reth_dual_deep_2tx_drill,
     _valid_reth_dual_deep_multiblock,
     _valid_reth_dual_deep_shadow_bundle,
+    _valid_reth_dual_deep_shadow_monitor,
     _valid_reth_dual_deep_whale,
     _valid_reth_eip4895_probe,
     _valid_reth_inflow_backtest,
@@ -54,6 +55,7 @@ from .test_server_radar_api import (
     _valid_reth_saturn_exit_unlocks,
     _valid_reth_saturn_scan,
     _valid_reth_saturn_unlock_calendar,
+    _valid_reth_saturn_unlock_watcher,
     _valid_reth_whale_exit_split,
     _valid_reth_whale_osaka_drill,
     _valid_reth_wsteth_forward,
@@ -5605,6 +5607,312 @@ for (const bad of badBundles) {
                 "w54Ek": w54_ek_bundle,
                 "w54None": w54_none_bundle,
                 "w53Legacy": w53_legacy_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave55_shadow_monitor_and_saturn_watcher_pure_dom_and_tamper_wipe(
+    tmp_path: Path,
+) -> None:
+    """Wave 55 26th & 27th cards pass node --check, 0 innerHTML, render & wipe stale DOM."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    radar_js_path = Path(__file__).parents[2] / "src/oasis_agent/server/static/radar.js"
+    syntax = subprocess.run(
+        [node, "--check", str(radar_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 1. Full Wave 55 bundle (25th + 26th with Osaka parity + 27th horizon_crossed <= 14d).
+    w55_report = _v2_report()
+    w55_report["reth_dual_deep_shadow_bundle"] = _valid_reth_dual_deep_shadow_bundle(
+        variant="dual_live"
+    )
+    w55_report["reth_dual_deep_shadow_monitor"] = _valid_reth_dual_deep_shadow_monitor(
+        variant="with_parity"
+    )
+    w55_report["reth_saturn_unlock_watcher"] = _valid_reth_saturn_unlock_watcher(
+        variant="horizon_crossed"
+    )
+    w55_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w55-full",
+        w55_report,
+        manifest_overrides={
+            "reth_dual_deep_shadow_bundle_sha256": w55_report["reth_dual_deep_shadow_bundle"][
+                "report_sha256"
+            ],
+            "reth_dual_deep_shadow_monitor_sha256": w55_report["reth_dual_deep_shadow_monitor"][
+                "report_sha256"
+            ],
+            "reth_saturn_unlock_watcher_sha256": w55_report["reth_saturn_unlock_watcher"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w55_dir) as client:
+        w55_full_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Alternate Wave 55 bundle (26th all_parity_checked/not_evaluated + 27th steady_countdown).
+    w55_alt_report = _v2_report()
+    w55_alt_report["reth_dual_deep_shadow_monitor"] = _valid_reth_dual_deep_shadow_monitor(
+        variant="all_parity_checked"
+    )
+    w55_alt_report["reth_saturn_unlock_watcher"] = _valid_reth_saturn_unlock_watcher(
+        variant="steady_countdown"
+    )
+    w55_alt_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w55-alt",
+        w55_alt_report,
+        manifest_overrides={
+            "reth_dual_deep_shadow_monitor_sha256": w55_alt_report["reth_dual_deep_shadow_monitor"][
+                "report_sha256"
+            ],
+            "reth_saturn_unlock_watcher_sha256": w55_alt_report["reth_saturn_unlock_watcher"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w55_alt_dir) as client:
+        w55_alt_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Legacy Wave 54 bundle omitting 26th & 27th artifacts.
+    w54_legacy_report = _v2_report()
+    w54_legacy_report["reth_dual_deep_shadow_bundle"] = _valid_reth_dual_deep_shadow_bundle(
+        variant="dual_live"
+    )
+    w54_legacy_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w55-legacy-w54",
+        w54_legacy_report,
+        manifest_overrides={
+            "reth_dual_deep_shadow_bundle_sha256": w54_legacy_report[
+                "reth_dual_deep_shadow_bundle"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w54_legacy_dir) as client:
+        w54_legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {parseJsonExact} from './core.js';
+import {loadRadar} from './radar.js';
+
+const {w55Full, w55Alt, w54Legacy} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = parseJsonExact(w55Full['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalyst-status', 'catalysts', 'portfolio', 'engines',
+].map(text).join('\n');
+
+let bundle = w55Full;
+globalThis.fetch = async path => {
+  const payload = bundle[path];
+  if (payload === 503) {
+    return new Response(
+      JSON.stringify({detail: 'opportunity radar bundle unavailable or corrupt'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}},
+    );
+  }
+  return new Response(payload, {status: 200, headers: {'Content-Type': 'application/json'}});
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = parseJsonExact(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = parseJsonExact(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w55Pattern = new RegExp([
+  'Dual-Deep 2-tx Shadow Drift Monitor',
+  'Saturn-1 Exit-Queue Unlock Watcher',
+].join('|'));
+
+// 1. Valid Wave 55 bundle renders pure-DOM cards, details, and gate rows for BOTH 26th & 27th.
+await loadRadar();
+const stats = text('reth-stats');
+const detail = text('reth-detail');
+const gates = text('reth-gates');
+
+// 26th assertions: window/span, win rate, Ekubo drift, gain, hot-path p50/p95, Osaka, safety.
+assert.match(stats, /Dual-Deep 2-tx Shadow Drift Monitor \(Window \/ Win Rate \/ Drift\)/);
+assert.match(stats, /span 25, 3 samples/);
+assert.match(stats, /2-tx 3\/3 \(100\.00%\)/);
+assert.match(stats, /Ekubo drift=\d+ bps/);
+assert.match(stats, /gain vs incumbent med=.* \/ max=.* ETH/);
+assert.match(stats, /Dual-Deep 2-tx Shadow Drift Monitor \(Hot-Path Latency\)/);
+assert.match(
+  stats,
+  /hotpath \(2\/3\): rust_plan_us p50=[\d,]+ \/ p95=[\d,]+ µs · total_compute_us p50=[\d,]+/,
+);
+assert.match(stats, /total_compute_us p50=[\d,]+ \/ p95=[\d,]+ µs/);
+assert.match(stats, /Dual-Deep 2-tx Shadow Drift Monitor \(Osaka Parity \/ Safety\)/);
+assert.match(stats, /Osaka parity=verified_within_threshold \(1\/1 matched, max_diff=0 wei/);
+assert.match(
+  stats,
+  /collisions=0 · unsigned_only=true · raw_signed_tx=false · broadcast=false · USD 0/,
+);
+assert.match(detail, /Dual-Deep 2-tx Shadow Drift Monitor \[shadow_only \/ non-direct-gate\]/);
+assert.match(gates, /Dual-Deep 2-tx Shadow Drift Monitor \(Hot-Path Latency \/ Osaka Parity\)/);
+
+// 27th assertions: Beacon delta, verdict, crossing <= 14d, earliest cluster, next check.
+assert.match(stats, /Saturn-1 Exit-Queue Unlock Watcher \(Beacon Delta \/ Verdict\)/);
+assert.match(
+  stats,
+  /slot 15,989,376 -> 15,991,812 \(\+2,436 slots, 29,232 s \/ 8h 07m, slot_clock_drift_s=0\)/,
+);
+assert.match(stats, /verdict=horizon_crossed · material_change_detected=true/);
+assert.match(stats, /Saturn-1 Exit-Queue Unlock Watcher \(Horizon Crossings\)/);
+assert.match(stats, /1 crossings: 0x39c3911c00… <= 14d/);
+assert.match(stats, /Saturn-1 Exit-Queue Unlock Watcher \(Earliest Cluster \/ Next Check\)/);
+assert.match(stats, /earliest 0x3fe49eae00… @ 2027-01-12T23:44:23Z/);
+assert.match(stats, /next_check=2026-12-31T20:02:47Z.*USD 0 · observation_only=true/);
+assert.match(detail, /Saturn-1 Exit-Queue Unlock Watcher \[shadow_only \/ non-direct-gate\]/);
+assert.match(
+  gates,
+  /Saturn-1 Exit-Queue Unlock Watcher \(Crossings \/ Earliest Cluster \/ Schedule\)/,
+);
+
+// 2. Alternate Wave 55 bundle (all_parity_checked / not_evaluated + steady_countdown).
+bundle = w55Alt;
+await loadRadar();
+assert.match(text('reth-stats'), /hotpath \(0\/1, all parity-verified\)/);
+assert.match(text('reth-stats'), /Osaka parity=not_evaluated \(0\/0 matched, no matched drills\)/);
+assert.match(text('reth-stats'), /verdict=steady_countdown · material_change_detected=false/);
+assert.match(text('reth-stats'), /0 crossings/);
+
+// 3. Legacy Wave 54 bundle omits all 26th & 27th labels cleanly (no stale DOM), preserving 25th.
+bundle = w54Legacy;
+await loadRadar();
+assert.doesNotMatch(details(), w55Pattern);
+assert.match(text('reth-stats'), /Dual-Deep 2-tx Shadow Bundle \(Block \/ Plan \/ Profit\)/);
+
+// 4. Fail-closed tamper & 503 matrix across BOTH 26th & 27th wipes ALL stale DOM!
+const badBundles = [
+  // 26th tampers
+  mutateAllThree(w55Full, 'reth_dual_deep_shadow_monitor', m => {
+    m.schema = 'oasis.reth-dual-deep-2tx-shadow-monitor.v99';
+  }),
+  mutateAllThree(w55Full, 'reth_dual_deep_shadow_monitor', m => { m.execution_eligible = true; }),
+  mutateAllThree(w55Full, 'reth_dual_deep_shadow_monitor', m => { m.unsigned_only = false; }),
+  mutateAllThree(w55Full, 'reth_dual_deep_shadow_monitor', m => {
+    m.window_summary.dual_2tx_win_rate_bps = 5000;
+  }),
+  mutateAllThree(w55Full, 'reth_dual_deep_shadow_monitor', m => {
+    m.drift_metrics.ekubo_share_bps.drift_bps += 1;
+  }),
+  mutateAllThree(w55Full, 'reth_dual_deep_shadow_monitor', m => {
+    m.summary.hotpath_total_compute_p50_us += 1;
+  }),
+  mutateAllThree(w55Full, 'reth_dual_deep_shadow_monitor', m => {
+    m.osaka_anvil_parity.parity_status = 'drift_threshold_exceeded';
+  }),
+  mutateAllThree(w55Full, 'reth_dual_deep_shadow_monitor', m => {
+    m.safety_invariants.total_self_bid_collisions_admitted = 1;
+  }),
+  mutateAllThree(w55Full, 'reth_dual_deep_shadow_monitor', m => {
+    m.window_summary.block_span = 25.5;
+  }),
+  mutateOne(w55Full, 'summary', 'reth_dual_deep_shadow_monitor', m => {
+    m.summary.osaka_parity_status = 'not_evaluated';
+  }),
+  // 27th tampers
+  mutateAllThree(w55Full, 'reth_saturn_unlock_watcher', m => {
+    m.schema = 'oasis.reth-saturn-unlock-watcher.v99';
+  }),
+  mutateAllThree(w55Full, 'reth_saturn_unlock_watcher', m => { m.execution_eligible = true; }),
+  mutateAllThree(w55Full, 'reth_saturn_unlock_watcher', m => { m.observation_only = false; }),
+  mutateAllThree(w55Full, 'reth_saturn_unlock_watcher', m => {
+    m.watcher_status_verdict = 'steady_countdown';
+    m.summary.watcher_status_verdict = 'steady_countdown';
+  }),
+  mutateAllThree(w55Full, 'reth_saturn_unlock_watcher', m => {
+    m.beacon_delta.head_slot_delta += 1;
+  }),
+  mutateAllThree(w55Full, 'reth_saturn_unlock_watcher', m => {
+    m.summary.horizon_crossing_count = 0;
+  }),
+  mutateAllThree(w55Full, 'reth_saturn_unlock_watcher', m => {
+    m.material_change_detected = false;
+    m.summary.material_change_detected = false;
+  }),
+  mutateAllThree(w55Full, 'reth_saturn_unlock_watcher', m => {
+    m.beacon_delta.head_slot_delta = 2436.5;
+  }),
+  mutateOne(w55Full, 'summary', 'reth_saturn_unlock_watcher', m => {
+    m.watcher_status_verdict = 'steady_countdown';
+  }),
+  // HTTP 503
+  {...w55Full, [rethBurnPath]: 503},
+];
+for (const bad of badBundles) {
+  bundle = w55Full;
+  await loadRadar();
+  assert.match(text('reth-stats'), /Dual-Deep 2-tx Shadow Drift Monitor/);
+  assert.match(text('reth-stats'), /Saturn-1 Exit-Queue Unlock Watcher/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w55Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w55Full": w55_full_bundle,
+                "w55Alt": w55_alt_bundle,
+                "w54Legacy": w54_legacy_bundle,
             }
         ),
         capture_output=True,
