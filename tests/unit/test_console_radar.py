@@ -37,6 +37,7 @@ from .test_server_radar_api import (
     _valid_lifecycle_rust_parity,
     _valid_opportunity_lifecycle,
     _valid_penta_rust_parity,
+    _valid_reth_beacon_countdown,
     _valid_reth_campaign_attribution,
     _valid_reth_campaign_closeout,
     _valid_reth_deposit_probe,
@@ -49,6 +50,7 @@ from .test_server_radar_api import (
     _valid_reth_saturn_exit_unlocks,
     _valid_reth_saturn_scan,
     _valid_reth_whale_exit_split,
+    _valid_reth_whale_osaka_drill,
     _valid_reth_wsteth_forward,
     _valid_route_arbiter_rust_parity,
     _valid_size_sweep_rust_parity,
@@ -4431,6 +4433,217 @@ for (const bad of badBundles) {
         cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         text=True,
         input=json.dumps({"w49": w49_bundle, "w48": w48_bundle}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave50_whale_osaka_drill_and_beacon_countdown_render_pure_dom_and_clear_on_tamper(
+    tmp_path: Path,
+) -> None:
+    """Wave 50 18th & 19th artifacts render pure DOM (0 innerHTML) & wipe DOM on tamper."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    # 1. Wave 50 bundle with both 18th (Osaka drill) & 19th (Beacon countdown) artifacts.
+    w50_report = _v2_report()
+    w50_report["reth_saturn_exit_unlocks"] = _valid_reth_saturn_exit_unlocks()
+    w50_report["reth_whale_osaka_drill"] = _valid_reth_whale_osaka_drill()
+    w50_report["reth_beacon_countdown"] = _valid_reth_beacon_countdown()
+    w50_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w50-both",
+        w50_report,
+        manifest_overrides={
+            "reth_saturn_exit_unlocks_sha256": w50_report["reth_saturn_exit_unlocks"][
+                "report_sha256"
+            ],
+            "reth_whale_osaka_drill_sha256": w50_report["reth_whale_osaka_drill"]["report_sha256"],
+            "reth_beacon_countdown_sha256": w50_report["reth_beacon_countdown"]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w50_dir) as client:
+        w50_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Legacy Wave 49 bundle omitting both 18th & 19th artifacts.
+    w49_report = _v2_report()
+    w49_report["reth_saturn_exit_unlocks"] = _valid_reth_saturn_exit_unlocks()
+    w49_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w50-legacy-w49",
+        w49_report,
+        manifest_overrides={
+            "reth_saturn_exit_unlocks_sha256": w49_report["reth_saturn_exit_unlocks"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w49_dir) as client:
+        w49_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w50, w49} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w50['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w50;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w50Pattern = new RegExp([
+  'Whale 24-ETH Osaka Drill \\(Strategies / Residuals\\)',
+  'Osaka Drill Tri-Split & Collateral',
+  'Osaka Drill Winners by Base Fee',
+  'Beacon Unlock Countdown \\(Head / Validators\\)',
+  'Beacon Unlock Readiness & Value',
+  'Beacon Next Megapool Unlock',
+].join('|'));
+
+// 1. Valid Wave 50 bundle renders all 6 new KPI cards, detail lines, and gate rows.
+await loadRadar();
+const stats = text('reth-stats');
+assert.match(stats, /Whale 24-ETH Osaka Drill \(Strategies \/ Residuals\)/);
+assert.match(stats, /5\/5 passed · zero_wei_residuals=true · real_state_only=false/);
+assert.match(stats, /Osaka Drill Tri-Split & Collateral/);
+assert.match(stats, /24\.004459 ETH .* executeAtomicBurnTriSplit · beats_light=true/);
+assert.match(stats, /Osaka Drill Winners by Base Fee/);
+assert.match(stats, /Beacon Unlock Countdown \(Head \/ Validators\)/);
+assert.match(stats, /2 MPs · 2\/2 vals · ready_fb=1 · slashed=0/);
+assert.match(stats, /Beacon Unlock Readiness & Value/);
+assert.match(stats, /ready_now 1 \(6\.000000 ETH\) · <24h 1 · locked 11\.000000 ETH/);
+assert.match(stats, /Beacon Next Megapool Unlock/);
+assert.match(stats, /ready_now .* · 0s \(ready\)/);
+assert.match(
+  text('reth-detail'),
+  /Whale 24-ETH Osaka Fork Drill \[shadow_only \/ non-direct-gate\]/,
+);
+assert.match(
+  text('reth-detail'),
+  /Beacon Unlock Countdown \[shadow_only \/ non-direct-gate\]/,
+);
+assert.match(text('reth-gates'), /Whale 24-ETH Osaka Fork Drill \(Synthetic\)/);
+assert.match(text('reth-gates'), /Beacon Unlock Countdown \(Eth2 REST API\)/);
+
+// 2. Legacy Wave 49 bundle omits all Wave 50 labels.
+bundle = w49;
+await loadRadar();
+assert.doesNotMatch(details(), w50Pattern);
+
+// 3. Fail-closed tamper matrix across BOTH 18th & 19th artifacts wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w50, 'reth_whale_osaka_drill', w => {
+    w.schema = 'oasis.reth-whale-exit-osaka-drill.v99';
+  }),
+  mutateAllThree(w50, 'reth_whale_osaka_drill', w => { w.execution_eligible = true; }),
+  mutateAllThree(w50, 'reth_whale_osaka_drill', w => { w.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w50, 'reth_whale_osaka_drill', w => { w.real_state_only = true; }),
+  mutateAllThree(w50, 'reth_whale_osaka_drill', w => { w.shadow_only = false; }),
+  mutateAllThree(w50, 'reth_whale_osaka_drill', w => {
+    w.summary.gas_used_by_strategy.atomic_ekubo_single_0d = 175000.5;
+  }),
+  mutateAllThree(w50, 'reth_whale_osaka_drill', w => {
+    w.summary.capital_deployed_reth_wei_by_strategy.atomic_tri_split_0d = '1';
+  }),
+  mutateAllThree(w50, 'reth_whale_osaka_drill', w => {
+    w.summary.tri_split_active_venues = ['ekubo'];
+  }),
+  mutateOne(w50, 'summary', 'reth_whale_osaka_drill', w => {
+    w.summary.strategies_passed_count = 4;
+  }),
+  mutateAllThree(w50, 'reth_beacon_countdown', b => {
+    b.schema = 'oasis.reth-beacon-unlock-countdown.v99';
+  }),
+  mutateAllThree(w50, 'reth_beacon_countdown', b => { b.execution_eligible = true; }),
+  mutateAllThree(w50, 'reth_beacon_countdown', b => { b.counts_toward_direct_5bps_gate = true; }),
+  mutateAllThree(w50, 'reth_beacon_countdown', b => { b.provenance.head_slot = 13120010.5; }),
+  mutateAllThree(w50, 'reth_beacon_countdown', b => { b.provenance.rpc_cost_usd_micros = 1; }),
+  mutateAllThree(w50, 'reth_beacon_countdown', b => { b.provenance.head_epoch = 410001; }),
+  mutateAllThree(w50, 'reth_beacon_countdown', b => { b.megapools.reverse(); }),
+  mutateAllThree(w50, 'reth_beacon_countdown', b => {
+    b.megapools[1].unlock_readiness = 'ready_now';
+  }),
+  mutateAllThree(w50, 'reth_beacon_countdown', b => {
+    b.next_unlock.unlock_readiness = 'near_lt_7d';
+  }),
+  mutateAllThree(w50, 'reth_beacon_countdown', b => {
+    b.summary.total_locked_protocol_share_eth_wei = '0';
+  }),
+  mutateOne(w50, 'summary', 'reth_beacon_countdown', b => {
+    b.summary.megapools_tracked = 1;
+  }),
+  {...w50, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w50;
+  await loadRadar();
+  assert.match(text('reth-stats'), /Whale 24-ETH Osaka Drill \(Strategies \/ Residuals\)/);
+  assert.match(text('reth-stats'), /Beacon Unlock Countdown \(Head \/ Validators\)/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w50Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps({"w50": w50_bundle, "w49": w49_bundle}),
         capture_output=True,
         timeout=10,
         check=False,

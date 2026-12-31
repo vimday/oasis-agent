@@ -994,6 +994,164 @@ _SATURN_EXIT_UNLOCKS_EVENT_KEYS = frozenset(
         "same_tx_burn_bundled",
     }
 )
+_WHALE_OSAKA_DRILL_SCHEMA = "oasis.reth-whale-exit-osaka-drill.v1"
+_WHALE_OSAKA_DRILL_HARDFORKS = frozenset({"osaka", "prague", "cancun"})
+_WHALE_OSAKA_DRILL_BACKENDS = frozenset({"local", "docker"})
+_WHALE_OSAKA_DRILL_ATOMIC_STRATEGIES = (
+    "atomic_ekubo_single_0d",
+    "atomic_wsteth_two_hop_0d",
+    "atomic_tri_split_0d",
+)
+_WHALE_OSAKA_DRILL_INVENTORY_STRATEGIES = (
+    "inventory_light_1_23_reth_0d",
+    "inventory_full_whale_0d",
+)
+_WHALE_OSAKA_DRILL_STRATEGY_NAMES = (
+    *_WHALE_OSAKA_DRILL_ATOMIC_STRATEGIES,
+    *_WHALE_OSAKA_DRILL_INVENTORY_STRATEGIES,
+)
+_WHALE_OSAKA_DRILL_STRATEGY_SET = frozenset(_WHALE_OSAKA_DRILL_STRATEGY_NAMES)
+_WHALE_OSAKA_DRILL_WINNERS = frozenset((*_WHALE_OSAKA_DRILL_STRATEGY_NAMES, "none_profitable"))
+_WHALE_OSAKA_DRILL_ENTRYPOINT_VENUES: dict[str, list[str]] = {
+    "executeAtomicBurnTriSplit": ["ekubo", "univ4", "univ3"],
+    "executeAtomicBurnEkuboUniV4Split": ["ekubo", "univ4"],
+    "executeAtomicBurnUniV4UniV3Split": ["univ4", "univ3"],
+    "executeAtomicBurnEkubo": ["ekubo"],
+    "executeAtomicBurnUniV4": ["univ4"],
+}
+_WHALE_OSAKA_DRILL_MIN_TX_GAS = 21_000
+_WHALE_OSAKA_DRILL_MAX_SENTINEL = 1_000_000_000
+_BEACON_COUNTDOWN_SCHEMA = "oasis.reth-beacon-unlock-countdown.v1"
+_BEACON_COUNTDOWN_STATE_IDS = frozenset({"finalized", "head"})
+_BEACON_COUNTDOWN_GENESIS_TIME = 1_606_824_023
+_BEACON_COUNTDOWN_GENESIS_ROOT = (
+    "0x4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95"
+)
+_BEACON_COUNTDOWN_SLOTS_PER_EPOCH = 32
+_BEACON_COUNTDOWN_SECONDS_PER_SLOT = 12
+_BEACON_COUNTDOWN_FAR_FUTURE_EPOCH = (1 << 64) - 1
+_BEACON_COUNTDOWN_UINT64_MAX = (1 << 64) - 1
+_BEACON_COUNTDOWN_JS_MAX_SAFE_INT = (1 << 53) - 1
+_BEACON_COUNTDOWN_MAX_FINITE_EPOCH = 100_000_000_000
+_BEACON_COUNTDOWN_MAX_BATCH = 128
+_BEACON_COUNTDOWN_MAX_MEGAPOOLS = 256
+_BEACON_COUNTDOWN_MAX_VALIDATORS = 10_000
+_BEACON_COUNTDOWN_SECONDS_24H = 86_400
+_BEACON_COUNTDOWN_SECONDS_7D = 604_800
+_BEACON_COUNTDOWN_NONE_SECS = 10**18
+_BEACON_COUNTDOWN_VAL_STATUSES = frozenset(
+    {
+        "pending_initialized",
+        "pending_queued",
+        "active_ongoing",
+        "active_exiting",
+        "active_slashed",
+        "exited_unslashed",
+        "exited_slashed",
+        "withdrawal_possible",
+        "withdrawal_done",
+    }
+)
+_BEACON_COUNTDOWN_READINESS_STATES = frozenset(
+    {
+        "already_unlocked",
+        "ready_now",
+        "imminent_lt_24h",
+        "near_lt_7d",
+        "delayed_gt_7d",
+        "delayed_slashed",
+        "unknown_far_future",
+    }
+)
+_BEACON_COUNTDOWN_PROVENANCE_KEYS = frozenset(
+    {
+        "chain_id",
+        "beacon_url_redacted",
+        "state_id",
+        "genesis_time",
+        "genesis_validators_root",
+        "slots_per_epoch",
+        "seconds_per_slot",
+        "head_slot",
+        "head_epoch",
+        "head_root",
+        "head_timestamp_s",
+        "exit_unlocks_schema",
+        "exit_unlocks_sha256",
+        "exit_unlocks_block_number",
+        "exit_unlocks_block_hash",
+        "validator_batch_size",
+        "requests_used",
+        "rpc_cost_usd_micros",
+        "evidence_count",
+        "evidence_digest_sha256",
+    }
+)
+_BEACON_COUNTDOWN_SUMMARY_KEYS = frozenset(
+    {
+        "megapools_tracked",
+        "validators_requested",
+        "validators_resolved",
+        "slashed_validators_total",
+        "ready_for_final_balance_total",
+        "far_future_validators_total",
+        "megapools_ready_now",
+        "megapools_imminent_lt_24h",
+        "megapools_near_lt_7d",
+        "megapools_delayed_slashed",
+        "megapools_delayed_gt_7d",
+        "megapools_unknown_far_future",
+        "total_locked_protocol_share_eth_wei",
+        "ready_now_protocol_share_eth_wei",
+        "imminent_24h_protocol_share_eth_wei",
+    }
+)
+_BEACON_COUNTDOWN_MEGAPOOL_RAW_KEYS = frozenset(
+    {
+        "address",
+        "node_address",
+        "watch_status",
+        "protocol_share_eth_wei",
+        "distributable_balance_wei",
+        "exiting_validator_count",
+        "exiting_pubkeys_captured",
+        "exiting_validators_resolved",
+        "all_exiting_pubkeys_resolved",
+        "status_counts",
+        "slashed_count",
+        "ready_for_final_balance_count",
+        "far_future_exit_count",
+        "total_validator_balance_gwei",
+        "max_withdrawable_epoch",
+        "earliest_unlock_slot",
+        "epochs_until_unlock",
+        "seconds_until_unlock",
+        "earliest_unlock_timestamp_s",
+        "unlock_readiness",
+        "validators",
+    }
+)
+_BEACON_COUNTDOWN_VALIDATOR_KEYS = frozenset(
+    {
+        "validator_id",
+        "pubkey_hex",
+        "beacon_index",
+        "status",
+        "balance_gwei",
+        "effective_balance_gwei",
+        "withdrawal_credentials",
+        "withdrawal_credentials_verified",
+        "slashed",
+        "activation_epoch",
+        "exit_epoch",
+        "withdrawable_epoch",
+        "ready_for_final_balance",
+        "epochs_until_withdrawable",
+        "withdrawable_slot",
+        "seconds_until_withdrawable",
+        "withdrawable_timestamp_s",
+    }
+)
 _GWEI_DECIMAL_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -8701,6 +8859,844 @@ def _ingest_reth_saturn_exit_unlocks(path: Path) -> dict[str, Any]:
     }
 
 
+def _reth_req_pos_uint_str(section: dict[str, Any], key: str, label: str) -> str:
+    value = section.get(key)
+    if type(value) is not str or _CANONICAL_POS_UINT_STR_RE.fullmatch(value) is None:
+        raise ValueError(f"{label}.{key} must be a canonical positive decimal uint string")
+    return value
+
+
+def _ingest_reth_whale_osaka_drill(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth whale osaka drill"
+    )
+    _require_nested_non_authority(doc, "reth whale osaka drill", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth whale osaka drill")
+    label = "reth_whale_osaka_drill"
+    if doc.get("schema") != _WHALE_OSAKA_DRILL_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_WHALE_OSAKA_DRILL_SCHEMA!r}")
+    if doc.get("shadow_only") is not True:
+        raise ValueError(f"{label}.shadow_only must be true")
+    if doc.get("real_state_only") is not False:
+        raise ValueError(f"{label}.real_state_only must be false")
+    if doc.get("raw_signed_tx_redacted") is not True:
+        raise ValueError(f"{label}.raw_signed_tx_redacted must be true")
+
+    top_dep_s = _reth_req_pos_uint_str(doc, "synthetic_whale_exit_deposit_wei", label)
+    top_dep = int(top_dep_s, 10)
+
+    prov = doc.get("fork_provenance")
+    plabel = f"{label}.fork_provenance"
+    if not isinstance(prov, dict):
+        raise ValueError(f"{plabel} must be an object")
+    if _reth_req_nonneg_int(prov, "chain_id", plabel) != 1:
+        raise ValueError(f"{plabel}.chain_id must be 1")
+    hardfork = prov.get("hardfork")
+    if type(hardfork) is not str or hardfork not in _WHALE_OSAKA_DRILL_HARDFORKS:
+        raise ValueError(f"{plabel}.hardfork invalid")
+    anvil_backend = prov.get("anvil_backend")
+    if type(anvil_backend) is not str or anvil_backend not in _WHALE_OSAKA_DRILL_BACKENDS:
+        raise ValueError(f"{plabel}.anvil_backend invalid")
+    fork_block = _reth_req_nonneg_int(prov, "fork_block_number", plabel)
+    state_block = _reth_req_nonneg_int(prov, "state_block_number", plabel)
+    if fork_block < 1 or state_block < 1:
+        raise ValueError(f"{plabel} block numbers must be >= 1")
+    fork_hash = prov.get("fork_block_hash")
+    state_hash = prov.get("state_block_hash")
+    for hname, hval in (("fork_block_hash", fork_hash), ("state_block_hash", state_hash)):
+        if (
+            type(hval) is not str
+            or _DEPOSIT_PROBE_HASH32_RE.fullmatch(hval) is None
+            or hval == _DEPOSIT_PROBE_ZERO_HASH32
+        ):
+            raise ValueError(f"{plabel}.{hname} must be non-zero lowercase 32-byte hex")
+    if _reth_req_pos_uint_str(prov, "synthetic_whale_exit_deposit_wei", plabel) != top_dep_s:
+        raise ValueError(f"{plabel}.synthetic_whale_exit_deposit_wei conflicts with top-level")
+    before_s = _reth_req_uint_str(prov, "reth_eth_balance_before_injection_wei", plabel)
+    after_s = _reth_req_uint_str(prov, "reth_eth_balance_after_injection_wei", plabel)
+    if int(after_s, 10) != int(before_s, 10) + top_dep:
+        raise ValueError(f"{plabel} rETH balance after injection conflicts with synthetic deposit")
+    rate_s = _reth_req_pos_uint_str(prov, "exchange_rate_wad", plabel)
+    max_burn_s = _reth_req_pos_uint_str(prov, "max_burnable_reth_wei", plabel)
+    exec_bf_s = _reth_req_pos_uint_str(prov, "execution_base_fee_wei", plabel)
+    if int(max_burn_s, 10) > (int(after_s, 10) * _DEPOSIT_PROBE_WAD) // int(rate_s, 10):
+        raise ValueError(f"{plabel}.max_burnable_reth_wei exceeds collateral / exchange_rate")
+    _reth_req_uint_str(prov, "light_inventory_cap_reth_wei", plabel)
+    _reth_req_uint_str(prov, "full_inventory_cap_reth_wei", plabel)
+    _reth_req_uint_str(prov, "inventory_funding_reth_wei", plabel)
+    sentinel_val = _reth_req_nonneg_int(prov, "inventory_min_dust_sentinel_wei", plabel)
+    if sentinel_val > _WHALE_OSAKA_DRILL_MAX_SENTINEL:
+        raise ValueError(f"{plabel}.inventory_min_dust_sentinel_wei out of range")
+    refill_bps = _reth_req_bps_int(prov, "inventory_refill_cost_bps", plabel)
+    bribe_share_bps = _reth_req_bps_int(prov, "bribe_share_bps", plabel)
+
+    for sha_k in (
+        "reth_code_sha256",
+        "ekubo_code_sha256",
+        "univ4_code_sha256",
+        "univ3_code_sha256",
+        "weth_code_sha256",
+        "wsteth_code_sha256",
+    ):
+        _reth_req_sha256(prov, sha_k, plabel)
+    for addr_k in (
+        "reth_address",
+        "ekubo_core_address",
+        "univ4_pool_manager_address",
+        "univ3_pool_address",
+        "weth_address",
+        "wsteth_address",
+        "atomic_executor_address",
+        "inventory_executor_address",
+        "inventory_reth_donor_address",
+    ):
+        aval = prov.get(addr_k)
+        if type(aval) is not str or _DEPOSIT_PROBE_ADDR_RE.fullmatch(aval) is None:
+            raise ValueError(f"{plabel}.{addr_k} must be a lowercase 20-byte hex address")
+
+    raw_bfs = prov.get("base_fees_wei")
+    if not isinstance(raw_bfs, list) or not raw_bfs:
+        raise ValueError(f"{plabel}.base_fees_wei must be a non-empty list")
+    bf_ints: list[int] = []
+    for idx, bf_item in enumerate(raw_bfs):
+        if type(bf_item) is not str or _CANONICAL_POS_UINT_STR_RE.fullmatch(bf_item) is None:
+            raise ValueError(f"{plabel}.base_fees_wei[{idx}] invalid")
+        bf_ints.append(int(bf_item, 10))
+    if bf_ints != sorted(set(bf_ints)):
+        raise ValueError(f"{plabel}.base_fees_wei must be strictly ascending")
+
+    sizing_quotes = doc.get("sizing_quotes")
+    expected_q_keys = {
+        *_WHALE_OSAKA_DRILL_ATOMIC_STRATEGIES,
+        "inventory_light_replacement",
+        "inventory_full_whale_replacement",
+    }
+    if not isinstance(sizing_quotes, dict) or set(sizing_quotes) != expected_q_keys:
+        raise ValueError(f"{label}.sizing_quotes keys mismatch")
+
+    strategies = doc.get("strategies")
+    if not isinstance(strategies, dict) or set(strategies) != _WHALE_OSAKA_DRILL_STRATEGY_SET:
+        raise ValueError(f"{label}.strategies must carry exact 5 strategy keys")
+
+    max_burn_int = int(max_burn_s, 10)
+    gas_by_s: dict[str, int] = {}
+    cd_by_s: dict[str, int] = {}
+    burn_by_s: dict[str, str] = {}
+    cap_by_s: dict[str, str] = {}
+    executed_cnt = 0
+    passed_cnt = 0
+    all_zero_res = True
+    all_single_burn = True
+
+    for name in _WHALE_OSAKA_DRILL_STRATEGY_NAMES:
+        rec = strategies[name]
+        slabel = f"{label}.strategies.{name}"
+        if not isinstance(rec, dict) or rec.get("strategy") != name:
+            raise ValueError(f"{slabel} invalid strategy entry")
+        is_atomic = name in _WHALE_OSAKA_DRILL_ATOMIC_STRATEGIES
+        if rec.get("kind") != ("atomic" if is_atomic else "inventory"):
+            raise ValueError(f"{slabel}.kind mismatch")
+        executed = _reth_req_bool(rec, "executed_on_fork", slabel)
+        passed = _reth_req_bool(rec, "passed", slabel)
+        zero_res = _reth_req_bool(rec, "zero_wei_residuals", slabel)
+        single_burn = _reth_req_bool(rec, "single_burn_verified", slabel)
+        cap_s = _reth_req_uint_str(rec, "capital_deployed_reth_wei", slabel)
+        burn_s = _reth_req_uint_str(rec, "reth_burned_wei", slabel)
+        eth_red_s = _reth_req_uint_str(rec, "eth_redeemed_wei", slabel)
+        tx_fee_s = _reth_req_uint_str(rec, "tx_gas_fee_wei", slabel)
+        gas_u = _reth_req_nonneg_int(rec, "gas_used", slabel)
+        cd_b = _reth_req_nonneg_int(rec, "calldata_bytes", slabel)
+        _reth_req_nonneg_int(rec, "access_list_entries", slabel)
+
+        if executed:
+            tx_h = rec.get("tx_hash")
+            if type(tx_h) is not str or _DEPOSIT_PROBE_HASH32_RE.fullmatch(tx_h) is None:
+                raise ValueError(f"{slabel}.tx_hash invalid")
+            tx_st = rec.get("status")
+            if type(tx_st) is not int or tx_st not in (0, 1):
+                raise ValueError(f"{slabel}.status invalid")
+            if gas_u < _WHALE_OSAKA_DRILL_MIN_TX_GAS or cd_b < 4:
+                raise ValueError(f"{slabel} gas_used/calldata_bytes below minimum")
+            burn_i = int(burn_s, 10)
+            eth_red_i = int(eth_red_s, 10)
+            tx_fee_i = int(tx_fee_s, 10)
+            if burn_i > max_burn_int:
+                raise ValueError(f"{slabel}.reth_burned_wei exceeds max_burnable_reth_wei")
+            if passed:
+                if tx_st != 1 or not zero_res or not single_burn:
+                    raise ValueError(f"{slabel} passed=True conflicts with execution invariants")
+                if rec.get("tokens_burned_event_count") != 1:
+                    raise ValueError(f"{slabel}.tokens_burned_event_count must be 1")
+                res_map = rec.get("residuals_wei")
+                if not isinstance(res_map, dict) or not res_map:
+                    raise ValueError(f"{slabel}.residuals_wei must be non-empty")
+                if any(v != "0" for v in res_map.values()):
+                    raise ValueError(f"{slabel}.residuals_wei contains non-zero residual")
+            if is_atomic:
+                if cap_s != "0":
+                    raise ValueError(f"{slabel} atomic strategy must have 0 capital deployed")
+                owed_i = int(_reth_req_uint_str(rec, "eth_owed_wei", slabel), 10)
+                gross_i = int(_reth_req_signed_int_str(rec, "gross_profit_wei", slabel), 10)
+                net_i = int(
+                    _reth_req_signed_int_str(rec, "net_profit_at_execution_wei", slabel), 10
+                )
+                if passed and (gross_i != eth_red_i - owed_i or net_i != gross_i - tx_fee_i):
+                    raise ValueError(f"{slabel} atomic profit accounting mismatch")
+            else:
+                if int(cap_s, 10) != burn_i:
+                    raise ValueError(f"{slabel} inventory capital must equal reth_burned_wei")
+                repl_i = int(
+                    _reth_req_uint_str(rec, "best_atomic_replacement_eth_cost_wei", slabel), 10
+                )
+                surcharge = 0 if refill_bps == 0 else (repl_i * refill_bps + 9_999) // 10_000
+                raw_net = int(
+                    _reth_req_signed_int_str(rec, "raw_net_profit_at_execution_wei", slabel), 10
+                )
+                repl_gross = int(
+                    _reth_req_signed_int_str(rec, "replacement_gross_spread_wei", slabel), 10
+                )
+                ref_sur = int(_reth_req_uint_str(rec, "refill_surcharge_wei", slabel), 10)
+                adj0 = int(
+                    _reth_req_signed_int_str(
+                        rec, "replacement_adjusted_net_profit_0bps_at_execution_wei", slabel
+                    ),
+                    10,
+                )
+                adj = int(
+                    _reth_req_signed_int_str(
+                        rec, "replacement_adjusted_net_profit_at_execution_wei", slabel
+                    ),
+                    10,
+                )
+                if (
+                    raw_net != eth_red_i - tx_fee_i
+                    or repl_gross != eth_red_i - repl_i
+                    or ref_sur != surcharge
+                    or adj0 != (eth_red_i - repl_i) - tx_fee_i
+                    or adj != (eth_red_i - repl_i) - surcharge - tx_fee_i
+                ):
+                    raise ValueError(f"{slabel} inventory replacement profit accounting mismatch")
+        elif passed:
+            raise ValueError(f"{slabel} cannot pass without executed_on_fork=True")
+
+        if executed:
+            executed_cnt += 1
+        if passed:
+            passed_cnt += 1
+        all_zero_res = all_zero_res and zero_res
+        all_single_burn = all_single_burn and single_burn
+        gas_by_s[name] = gas_u
+        cd_by_s[name] = cd_b
+        burn_by_s[name] = burn_s
+        cap_by_s[name] = cap_s
+
+    all_passed = passed_cnt == len(_WHALE_OSAKA_DRILL_STRATEGY_NAMES)
+    all_inv = bool(all_passed and all_zero_res and all_single_burn)
+
+    table = doc.get("multi_base_fee_comparison")
+    if not isinstance(table, list) or len(table) != len(bf_ints):
+        raise ValueError(f"{label}.multi_base_fee_comparison length mismatch")
+    winners_from_table: dict[str, str] = {}
+    tri_beats_ek_all = True
+    tri_beats_light_all = True
+    for row, exp_bf in zip(table, bf_ints, strict=True):
+        if not isinstance(row, dict):
+            raise ValueError(f"{label}.multi_base_fee_comparison row must be an object")
+        bf_s = _reth_req_pos_uint_str(row, "base_fee_wei", f"{label}.multi_base_fee_comparison")
+        if int(bf_s, 10) != exp_bf:
+            raise ValueError(f"{label}.multi_base_fee_comparison base_fee_wei mismatch")
+        winner = row.get("winner_strategy")
+        if type(winner) is not str or winner not in _WHALE_OSAKA_DRILL_WINNERS:
+            raise ValueError(f"{label}.multi_base_fee_comparison invalid winner_strategy")
+        winners_from_table[bf_s] = winner
+        tri_ek_d = int(
+            _reth_req_signed_int_str(
+                row,
+                "tri_split_vs_ekubo_single_net_delta_wei",
+                f"{label}.multi_base_fee_comparison",
+            ),
+            10,
+        )
+        tri_lt_d = int(
+            _reth_req_signed_int_str(
+                row,
+                "tri_split_vs_inventory_light_net_delta_wei",
+                f"{label}.multi_base_fee_comparison",
+            ),
+            10,
+        )
+        tri_beats_ek_all = tri_beats_ek_all and (tri_ek_d > 0)
+        tri_beats_light_all = tri_beats_light_all and (tri_lt_d > 0)
+
+    raw_summary = doc.get("summary")
+    sum_label = f"{label}.summary"
+    if not isinstance(raw_summary, dict):
+        raise ValueError(f"{sum_label} must be an object")
+    if raw_summary.get("shadow_only") is not True:
+        raise ValueError(f"{sum_label}.shadow_only must be true")
+    _require_locked_non_authority(raw_summary, sum_label)
+    if (
+        doc.get("all_strategies_passed") is not all_passed
+        or doc.get("all_invariants_passed") is not all_inv
+        or raw_summary.get("all_strategies_passed") is not all_passed
+        or raw_summary.get("all_invariants_passed") is not all_inv
+        or raw_summary.get("strategies_executed_count") != executed_cnt
+        or raw_summary.get("strategies_passed_count") != passed_cnt
+        or raw_summary.get("all_zero_wei_residuals") is not all_zero_res
+        or raw_summary.get("all_single_tokens_burned_verified") is not all_single_burn
+        or raw_summary.get("gas_used_by_strategy") != gas_by_s
+        or raw_summary.get("calldata_bytes_by_strategy") != cd_by_s
+        or raw_summary.get("reth_burned_wei_by_strategy") != burn_by_s
+        or raw_summary.get("capital_deployed_reth_wei_by_strategy") != cap_by_s
+        or raw_summary.get("winners_by_base_fee_wei") != winners_from_table
+        or raw_summary.get("tri_split_beats_ekubo_single_all_base_fees") is not tri_beats_ek_all
+        or raw_summary.get("tri_split_beats_inventory_light_all_base_fees")
+        is not tri_beats_light_all
+    ):
+        raise ValueError(f"{sum_label} conflicts with strategies or multi_base_fee_comparison")
+
+    tri_ep = raw_summary.get("tri_split_active_entrypoint")
+    if type(tri_ep) is not str or tri_ep not in _WHALE_OSAKA_DRILL_ENTRYPOINT_VENUES:
+        raise ValueError(f"{sum_label}.tri_split_active_entrypoint invalid")
+    tri_venues = raw_summary.get("tri_split_active_venues")
+    if tri_venues != _WHALE_OSAKA_DRILL_ENTRYPOINT_VENUES[tri_ep]:
+        raise ValueError(f"{sum_label}.tri_split_active_venues conflicts with entrypoint")
+
+    return {
+        "available": True,
+        "schema": _WHALE_OSAKA_DRILL_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "real_state_only": False,
+        "shadow_only": True,
+        "raw_signed_tx_redacted": True,
+        "provenance": {
+            "chain_id": 1,
+            "hardfork": hardfork,
+            "anvil_backend": anvil_backend,
+            "fork_block_number": fork_block,
+            "fork_block_hash": fork_hash,
+            "state_block_number": state_block,
+            "state_block_hash": state_hash,
+            "execution_base_fee_wei": exec_bf_s,
+            "synthetic_whale_deposit_eth_wei": top_dep_s,
+            "exchange_rate_wad": rate_s,
+            "max_burnable_reth_wei": max_burn_s,
+            "inventory_refill_cost_bps": refill_bps,
+            "bribe_share_bps": bribe_share_bps,
+        },
+        "summary": {
+            "all_strategies_passed": all_passed,
+            "all_invariants_passed": all_inv,
+            "strategies_executed_count": executed_cnt,
+            "strategies_passed_count": passed_cnt,
+            "all_zero_wei_residuals": all_zero_res,
+            "all_single_tokens_burned_verified": all_single_burn,
+            "tri_split_active_entrypoint": tri_ep,
+            "tri_split_active_venues": list(tri_venues),
+            "tri_split_beats_ekubo_single_all_base_fees": tri_beats_ek_all,
+            "tri_split_beats_inventory_light_all_base_fees": tri_beats_light_all,
+            "gas_used_by_strategy": gas_by_s,
+            "calldata_bytes_by_strategy": cd_by_s,
+            "reth_burned_wei_by_strategy": burn_by_s,
+            "capital_deployed_reth_wei_by_strategy": cap_by_s,
+            "winners_by_base_fee_wei": winners_from_table,
+        },
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _validate_beacon_countdown_provenance(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != _BEACON_COUNTDOWN_PROVENANCE_KEYS:
+        raise ValueError(f"{label} must carry exact provenance keys")
+    if _reth_req_nonneg_int(raw, "chain_id", label) != 1:
+        raise ValueError(f"{label}.chain_id must be 1")
+    beacon_url = _validate_clean_nonempty_str(
+        raw.get("beacon_url_redacted"), f"{label}.beacon_url_redacted"
+    )
+    if not beacon_url.startswith("https://") or any(
+        ch.isspace() or ch in "?#@" for ch in beacon_url
+    ):
+        raise ValueError(f"{label}.beacon_url_redacted must be a redacted https URL")
+    state_id = raw.get("state_id")
+    if type(state_id) is not str or state_id not in _BEACON_COUNTDOWN_STATE_IDS:
+        raise ValueError(f"{label}.state_id invalid")
+    if _reth_req_nonneg_int(raw, "genesis_time", label) != _BEACON_COUNTDOWN_GENESIS_TIME:
+        raise ValueError(f"{label}.genesis_time mismatch")
+    if raw.get("genesis_validators_root") != _BEACON_COUNTDOWN_GENESIS_ROOT:
+        raise ValueError(f"{label}.genesis_validators_root mismatch")
+    if _reth_req_nonneg_int(raw, "slots_per_epoch", label) != _BEACON_COUNTDOWN_SLOTS_PER_EPOCH:
+        raise ValueError(f"{label}.slots_per_epoch mismatch")
+    if _reth_req_nonneg_int(raw, "seconds_per_slot", label) != _BEACON_COUNTDOWN_SECONDS_PER_SLOT:
+        raise ValueError(f"{label}.seconds_per_slot mismatch")
+
+    head_slot = _reth_req_nonneg_int(raw, "head_slot", label)
+    if head_slot > _BEACON_COUNTDOWN_MAX_FINITE_EPOCH * _BEACON_COUNTDOWN_SLOTS_PER_EPOCH:
+        raise ValueError(f"{label}.head_slot out of range")
+    head_epoch = _reth_req_nonneg_int(raw, "head_epoch", label)
+    if head_epoch != head_slot // _BEACON_COUNTDOWN_SLOTS_PER_EPOCH:
+        raise ValueError(f"{label}.head_epoch mismatch")
+    head_root = raw.get("head_root")
+    if (
+        type(head_root) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(head_root) is None
+        or head_root == _DEPOSIT_PROBE_ZERO_HASH32
+    ):
+        raise ValueError(f"{label}.head_root must be non-zero lowercase 32-byte hex")
+    head_ts = _reth_req_nonneg_int(raw, "head_timestamp_s", label)
+    if head_ts != _BEACON_COUNTDOWN_GENESIS_TIME + head_slot * _BEACON_COUNTDOWN_SECONDS_PER_SLOT:
+        raise ValueError(f"{label}.head_timestamp_s mismatch")
+
+    if raw.get("exit_unlocks_schema") != _SATURN_EXIT_UNLOCKS_SCHEMA:
+        raise ValueError(f"{label}.exit_unlocks_schema mismatch")
+    ex_sha = _reth_req_sha256(raw, "exit_unlocks_sha256", label)
+    ex_blk = _reth_req_nonneg_int(raw, "exit_unlocks_block_number", label)
+    ex_hash = raw.get("exit_unlocks_block_hash")
+    if (
+        type(ex_hash) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(ex_hash) is None
+        or ex_hash == _DEPOSIT_PROBE_ZERO_HASH32
+    ):
+        raise ValueError(f"{label}.exit_unlocks_block_hash must be non-zero lowercase 32-byte hex")
+
+    val_batch = _reth_req_nonneg_int(raw, "validator_batch_size", label)
+    if not (1 <= val_batch <= _BEACON_COUNTDOWN_MAX_BATCH):
+        raise ValueError(f"{label}.validator_batch_size out of range")
+    reqs_used = _reth_req_nonneg_int(raw, "requests_used", label)
+    if reqs_used < 2:
+        raise ValueError(f"{label}.requests_used must be >= 2")
+    if _reth_req_nonneg_int(raw, "rpc_cost_usd_micros", label) != 0:
+        raise ValueError(f"{label}.rpc_cost_usd_micros must be 0")
+    ev_cnt = _reth_req_nonneg_int(raw, "evidence_count", label)
+    if ev_cnt != reqs_used:
+        raise ValueError(f"{label}.evidence_count must equal requests_used")
+    ev_digest = _reth_req_sha256(raw, "evidence_digest_sha256", label)
+
+    return {
+        "chain_id": 1,
+        "beacon_url_redacted": beacon_url,
+        "state_id": state_id,
+        "genesis_time": _BEACON_COUNTDOWN_GENESIS_TIME,
+        "genesis_validators_root": _BEACON_COUNTDOWN_GENESIS_ROOT,
+        "slots_per_epoch": _BEACON_COUNTDOWN_SLOTS_PER_EPOCH,
+        "seconds_per_slot": _BEACON_COUNTDOWN_SECONDS_PER_SLOT,
+        "head_slot": head_slot,
+        "head_epoch": head_epoch,
+        "head_root": head_root,
+        "head_timestamp_s": head_ts,
+        "exit_unlocks_schema": _SATURN_EXIT_UNLOCKS_SCHEMA,
+        "exit_unlocks_sha256": ex_sha,
+        "exit_unlocks_block_number": ex_blk,
+        "exit_unlocks_block_hash": ex_hash,
+        "validator_batch_size": val_batch,
+        "requests_used": reqs_used,
+        "rpc_cost_usd_micros": 0,
+        "evidence_count": ev_cnt,
+        "evidence_digest_sha256": ev_digest,
+    }
+
+
+def _validate_beacon_countdown_validators(
+    raw_vals: Any,
+    *,
+    megapool_addr: str,
+    head_slot: int,
+    head_epoch: int,
+    seen_pubkeys: set[str],
+    label: str,
+) -> tuple[dict[str, int], int, int, int, int, list[int]]:
+    if not isinstance(raw_vals, list):
+        raise ValueError(f"{label} must be a list")
+    expected_creds = (
+        f"0x01{'0' * 22}{megapool_addr[2:]}",
+        f"0x02{'0' * 22}{megapool_addr[2:]}",
+    )
+    prev_vid = -1
+    status_counts: dict[str, int] = {}
+    slashed_cnt = 0
+    ready_cnt = 0
+    far_future_cnt = 0
+    bal_sum = 0
+    finite_epochs: list[int] = []
+
+    for idx, item in enumerate(raw_vals):
+        vlabel = f"{label}[{idx}]"
+        if not isinstance(item, dict) or set(item) != _BEACON_COUNTDOWN_VALIDATOR_KEYS:
+            raise ValueError(f"{vlabel} must carry exact validator keys")
+        vid = _reth_req_nonneg_int(item, "validator_id", vlabel)
+        if vid >= _BEACON_COUNTDOWN_MAX_VALIDATORS or vid <= prev_vid:
+            raise ValueError(f"{vlabel}.validator_id invalid or unsorted")
+        pk = item.get("pubkey_hex")
+        if (
+            type(pk) is not str
+            or _PUBKEY48_RE.fullmatch(pk) is None
+            or pk == _ZERO_PUBKEY48
+            or pk in seen_pubkeys
+        ):
+            raise ValueError(f"{vlabel}.pubkey_hex invalid or duplicate")
+        b_idx = _reth_req_nonneg_int(item, "beacon_index", vlabel)
+        if b_idx > _BEACON_COUNTDOWN_JS_MAX_SAFE_INT:
+            raise ValueError(f"{vlabel}.beacon_index out of JS safe range")
+        status = item.get("status")
+        if type(status) is not str or status not in _BEACON_COUNTDOWN_VAL_STATUSES:
+            raise ValueError(f"{vlabel}.status invalid")
+        bal_i = int(_reth_req_uint_str(item, "balance_gwei", vlabel), 10)
+        eff_i = int(_reth_req_uint_str(item, "effective_balance_gwei", vlabel), 10)
+        if bal_i > _BEACON_COUNTDOWN_UINT64_MAX or eff_i > _BEACON_COUNTDOWN_UINT64_MAX:
+            raise ValueError(f"{vlabel} Gwei balance exceeds uint64")
+        wc = item.get("withdrawal_credentials")
+        if (
+            type(wc) is not str
+            or wc not in expected_creds
+            or item.get("withdrawal_credentials_verified") is not True
+        ):
+            raise ValueError(f"{vlabel}.withdrawal_credentials mismatch against Megapool")
+        slashed = _reth_req_bool(item, "slashed", vlabel)
+        if status in ("active_slashed", "exited_slashed") and not slashed:
+            raise ValueError(f"{vlabel} slashed status conflicts with slashed=False")
+
+        act_i = int(_reth_req_uint_str(item, "activation_epoch", vlabel), 10)
+        exit_i = int(_reth_req_uint_str(item, "exit_epoch", vlabel), 10)
+        w_i = int(_reth_req_uint_str(item, "withdrawable_epoch", vlabel), 10)
+        for ep_v in (act_i, exit_i, w_i):
+            if ep_v > _BEACON_COUNTDOWN_UINT64_MAX or (
+                ep_v != _BEACON_COUNTDOWN_FAR_FUTURE_EPOCH
+                and ep_v > _BEACON_COUNTDOWN_MAX_FINITE_EPOCH
+            ):
+                raise ValueError(f"{vlabel} epoch out of range")
+
+        exp_ready = status in ("withdrawal_possible", "withdrawal_done") or (
+            w_i != _BEACON_COUNTDOWN_FAR_FUTURE_EPOCH and w_i <= head_epoch
+        )
+        if _reth_req_bool(item, "ready_for_final_balance", vlabel) is not exp_ready:
+            raise ValueError(f"{vlabel}.ready_for_final_balance mismatch")
+        if w_i == _BEACON_COUNTDOWN_FAR_FUTURE_EPOCH:
+            exp_ep_u: int | None = None
+            exp_slot: int | None = None
+            exp_secs: int | None = None
+            exp_ts: int | None = None
+            far_future_cnt += 1
+        else:
+            exp_ep_u = max(0, w_i - head_epoch)
+            exp_slot = w_i * _BEACON_COUNTDOWN_SLOTS_PER_EPOCH
+            exp_secs = max(0, exp_slot - head_slot) * _BEACON_COUNTDOWN_SECONDS_PER_SLOT
+            exp_ts = _BEACON_COUNTDOWN_GENESIS_TIME + exp_slot * _BEACON_COUNTDOWN_SECONDS_PER_SLOT
+            finite_epochs.append(w_i)
+        for k_name, exp_v in (
+            ("epochs_until_withdrawable", exp_ep_u),
+            ("withdrawable_slot", exp_slot),
+            ("seconds_until_withdrawable", exp_secs),
+            ("withdrawable_timestamp_s", exp_ts),
+        ):
+            act_v = item.get(k_name)
+            if act_v != exp_v or type(act_v) is not type(exp_v):
+                raise ValueError(f"{vlabel}.{k_name} mismatch")
+
+        prev_vid = vid
+        seen_pubkeys.add(pk)
+        status_counts[status] = status_counts.get(status, 0) + 1
+        if slashed:
+            slashed_cnt += 1
+        if exp_ready:
+            ready_cnt += 1
+        bal_sum += bal_i
+
+    return (
+        {k: status_counts[k] for k in sorted(status_counts)},
+        slashed_cnt,
+        ready_cnt,
+        far_future_cnt,
+        bal_sum,
+        finite_epochs,
+    )
+
+
+def _ingest_reth_beacon_countdown(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth beacon countdown"
+    )
+    _require_nested_non_authority(doc, "reth beacon countdown", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth beacon countdown")
+    label = "reth_beacon_countdown"
+    if doc.get("schema") != _BEACON_COUNTDOWN_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_BEACON_COUNTDOWN_SCHEMA!r}")
+
+    prov = _validate_beacon_countdown_provenance(doc.get("provenance"), f"{label}.provenance")
+    raw_ev = doc.get("evidence")
+    if (
+        not isinstance(raw_ev, list)
+        or len(raw_ev) != prov["evidence_count"]
+        or sha256_hex(canonical_json(raw_ev)) != prov["evidence_digest_sha256"]
+    ):
+        raise ValueError(f"{label}.evidence conflicts with provenance evidence digest/count")
+
+    raw_summary = doc.get("summary")
+    raw_mps = doc.get("megapools")
+    if not isinstance(raw_summary, dict) or set(raw_summary) != _BEACON_COUNTDOWN_SUMMARY_KEYS:
+        raise ValueError(f"{label}.summary must carry exact summary keys")
+    if not isinstance(raw_mps, list) or len(raw_mps) > _BEACON_COUNTDOWN_MAX_MEGAPOOLS:
+        raise ValueError(f"{label}.megapools invalid")
+
+    head_slot = prov["head_slot"]
+    head_epoch = prov["head_epoch"]
+    seen_addrs: set[str] = set()
+    seen_pubkeys: set[str] = set()
+    prev_sort: tuple[int, int, int, str] | None = None
+    mps_out: list[dict[str, Any]] = []
+
+    vals_req = 0
+    vals_res = 0
+    slashed_tot = 0
+    ready_tot = 0
+    far_tot = 0
+    ready_now_c = 0
+    imm_c = 0
+    near_c = 0
+    del_sl_c = 0
+    del_gt7d_c = 0
+    unk_far_c = 0
+    locked_proto = 0
+    ready_proto = 0
+    imm_proto = 0
+
+    for idx, row in enumerate(raw_mps):
+        rlabel = f"{label}.megapools[{idx}]"
+        if not isinstance(row, dict) or set(row) != _BEACON_COUNTDOWN_MEGAPOOL_RAW_KEYS:
+            raise ValueError(f"{rlabel} must carry exact megapool keys")
+        addr = row.get("address")
+        if (
+            type(addr) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(addr) is None
+            or addr == _DEPOSIT_PROBE_ZERO_ADDR
+            or addr in seen_addrs
+        ):
+            raise ValueError(f"{rlabel}.address invalid or duplicate")
+        node_addr = row.get("node_address")
+        if node_addr is not None and (
+            type(node_addr) is not str
+            or _DEPOSIT_PROBE_ADDR_RE.fullmatch(node_addr) is None
+            or node_addr == _DEPOSIT_PROBE_ZERO_ADDR
+        ):
+            raise ValueError(f"{rlabel}.node_address invalid")
+        watch_status = row.get("watch_status")
+        if type(watch_status) is not str or watch_status not in _SATURN_EXIT_UNLOCKS_STATUSES:
+            raise ValueError(f"{rlabel}.watch_status invalid")
+        proto_s = _reth_req_uint_str(row, "protocol_share_eth_wei", rlabel)
+        dist_s = _reth_req_uint_str(row, "distributable_balance_wei", rlabel)
+        proto_wei = int(proto_s, 10)
+        if proto_wei > int(dist_s, 10):
+            raise ValueError(f"{rlabel}.protocol_share_eth_wei exceeds distributable")
+        ex_cnt = _reth_req_nonneg_int(row, "exiting_validator_count", rlabel)
+        cap_cnt = _reth_req_nonneg_int(row, "exiting_pubkeys_captured", rlabel)
+        res_cnt = _reth_req_nonneg_int(row, "exiting_validators_resolved", rlabel)
+        if (
+            ex_cnt > _BEACON_COUNTDOWN_MAX_VALIDATORS
+            or not (0 <= res_cnt <= cap_cnt <= ex_cnt)
+            or (watch_status == "exit_locked") != (ex_cnt > 0)
+        ):
+            raise ValueError(f"{rlabel} validator counts or watch_status inconsistent")
+        all_res = _reth_req_bool(row, "all_exiting_pubkeys_resolved", rlabel)
+        if all_res is not (res_cnt == ex_cnt):
+            raise ValueError(f"{rlabel}.all_exiting_pubkeys_resolved mismatch")
+
+        (
+            exp_sc,
+            exp_sl,
+            exp_rd,
+            exp_ff,
+            exp_bal,
+            finite_epochs,
+        ) = _validate_beacon_countdown_validators(
+            row.get("validators"),
+            megapool_addr=addr,
+            head_slot=head_slot,
+            head_epoch=head_epoch,
+            seen_pubkeys=seen_pubkeys,
+            label=f"{rlabel}.validators",
+        )
+        sc = row.get("status_counts")
+        if (
+            len(row["validators"]) != res_cnt
+            or not isinstance(sc, dict)
+            or sc != exp_sc
+            or list(sc.keys()) != sorted(exp_sc.keys())
+            or _reth_req_nonneg_int(row, "slashed_count", rlabel) != exp_sl
+            or _reth_req_nonneg_int(row, "ready_for_final_balance_count", rlabel) != exp_rd
+            or _reth_req_nonneg_int(row, "far_future_exit_count", rlabel) != exp_ff
+            or int(_reth_req_uint_str(row, "total_validator_balance_gwei", rlabel), 10) != exp_bal
+        ):
+            raise ValueError(f"{rlabel} validator aggregates conflict with validators list")
+
+        if ex_cnt == 0 or res_cnt == 0 or exp_ff > 0:
+            exp_max_w: int | None = None
+            exp_slot: int | None = None
+            exp_ep_u: int | None = None
+            exp_secs: int | None = None
+            exp_ts: int | None = None
+        else:
+            exp_max_w = max(finite_epochs)
+            exp_slot = exp_max_w * _BEACON_COUNTDOWN_SLOTS_PER_EPOCH
+            exp_ep_u = max(0, exp_max_w - head_epoch)
+            exp_secs = max(0, exp_slot - head_slot) * _BEACON_COUNTDOWN_SECONDS_PER_SLOT
+            exp_ts = _BEACON_COUNTDOWN_GENESIS_TIME + exp_slot * _BEACON_COUNTDOWN_SECONDS_PER_SLOT
+
+        for k_name, exp_v in (
+            ("max_withdrawable_epoch", exp_max_w),
+            ("earliest_unlock_slot", exp_slot),
+            ("epochs_until_unlock", exp_ep_u),
+            ("seconds_until_unlock", exp_secs),
+            ("earliest_unlock_timestamp_s", exp_ts),
+        ):
+            act_v = row.get(k_name)
+            if act_v != exp_v or type(act_v) is not type(exp_v):
+                raise ValueError(f"{rlabel}.{k_name} mismatch")
+
+        if ex_cnt == 0:
+            exp_readiness = "already_unlocked"
+        elif res_cnt == 0 or exp_ff > 0 or exp_ep_u is None or exp_secs is None:
+            exp_readiness = "unknown_far_future"
+        elif exp_ep_u == 0 and all_res:
+            exp_readiness = "ready_now"
+        elif exp_secs <= _BEACON_COUNTDOWN_SECONDS_24H:
+            exp_readiness = "imminent_lt_24h"
+        elif exp_secs <= _BEACON_COUNTDOWN_SECONDS_7D:
+            exp_readiness = "near_lt_7d"
+        elif exp_sl > 0:
+            exp_readiness = "delayed_slashed"
+        else:
+            exp_readiness = "delayed_gt_7d"
+
+        if row.get("unlock_readiness") != exp_readiness:
+            raise ValueError(f"{rlabel}.unlock_readiness expected {exp_readiness!r}")
+
+        rank = (
+            0
+            if exp_readiness == "ready_now"
+            else 1
+            if exp_readiness == "imminent_lt_24h"
+            else 2
+            if exp_readiness == "near_lt_7d"
+            else 3
+            if exp_readiness == "delayed_gt_7d"
+            else 4
+            if exp_readiness == "delayed_slashed"
+            else 5
+        )
+        sort_key = (
+            rank,
+            _BEACON_COUNTDOWN_NONE_SECS if exp_secs is None else exp_secs,
+            -proto_wei,
+            addr,
+        )
+        if prev_sort is not None and not (prev_sort < sort_key):
+            raise ValueError(f"{rlabel} megapools not sorted by soonest unlock")
+        prev_sort = sort_key
+        seen_addrs.add(addr)
+
+        vals_req += cap_cnt
+        vals_res += res_cnt
+        slashed_tot += exp_sl
+        ready_tot += exp_rd
+        far_tot += exp_ff
+        if ex_cnt > 0:
+            locked_proto += proto_wei
+        if exp_readiness == "ready_now":
+            ready_now_c += 1
+            ready_proto += proto_wei
+        elif exp_readiness == "imminent_lt_24h":
+            imm_c += 1
+            imm_proto += proto_wei
+        elif exp_readiness == "near_lt_7d":
+            near_c += 1
+        elif exp_readiness == "delayed_slashed":
+            del_sl_c += 1
+        elif exp_readiness == "delayed_gt_7d":
+            del_gt7d_c += 1
+        elif exp_readiness == "unknown_far_future":
+            unk_far_c += 1
+
+        mps_out.append(
+            {
+                "address": addr,
+                "node_address": node_addr,
+                "watch_status": watch_status,
+                "protocol_share_eth_wei": proto_s,
+                "distributable_balance_wei": dist_s,
+                "exiting_validator_count": ex_cnt,
+                "exiting_pubkeys_captured": cap_cnt,
+                "exiting_validators_resolved": res_cnt,
+                "all_exiting_pubkeys_resolved": all_res,
+                "status_counts": exp_sc,
+                "slashed_count": exp_sl,
+                "ready_for_final_balance_count": exp_rd,
+                "far_future_exit_count": exp_ff,
+                "total_validator_balance_gwei": str(exp_bal),
+                "max_withdrawable_epoch": exp_max_w,
+                "earliest_unlock_slot": exp_slot,
+                "epochs_until_unlock": exp_ep_u,
+                "seconds_until_unlock": exp_secs,
+                "earliest_unlock_timestamp_s": exp_ts,
+                "unlock_readiness": exp_readiness,
+            }
+        )
+
+    val_batch = prov["validator_batch_size"]
+    exp_reqs = 2 + ((vals_req + val_batch - 1) // val_batch if vals_req > 0 else 0)
+    if prov["requests_used"] != exp_reqs:
+        raise ValueError(f"{label}.provenance.requests_used conflicts with validator batching")
+
+    expected_summary = {
+        "megapools_tracked": len(mps_out),
+        "validators_requested": vals_req,
+        "validators_resolved": vals_res,
+        "slashed_validators_total": slashed_tot,
+        "ready_for_final_balance_total": ready_tot,
+        "far_future_validators_total": far_tot,
+        "megapools_ready_now": ready_now_c,
+        "megapools_imminent_lt_24h": imm_c,
+        "megapools_near_lt_7d": near_c,
+        "megapools_delayed_slashed": del_sl_c,
+        "megapools_delayed_gt_7d": del_gt7d_c,
+        "megapools_unknown_far_future": unk_far_c,
+        "total_locked_protocol_share_eth_wei": str(locked_proto),
+        "ready_now_protocol_share_eth_wei": str(ready_proto),
+        "imminent_24h_protocol_share_eth_wei": str(imm_proto),
+    }
+    if raw_summary != expected_summary:
+        raise ValueError(f"{label}.summary conflicts with megapools")
+
+    mp0 = mps_out[0] if mps_out else None
+    next_unlock: dict[str, Any] | None = (
+        None
+        if mp0 is None
+        else {
+            "address": mp0["address"],
+            "unlock_readiness": mp0["unlock_readiness"],
+            "epochs_until_unlock": mp0["epochs_until_unlock"],
+            "seconds_until_unlock": mp0["seconds_until_unlock"],
+            "max_withdrawable_epoch": mp0["max_withdrawable_epoch"],
+            "slashed_count": mp0["slashed_count"],
+            "protocol_share_eth_wei": mp0["protocol_share_eth_wei"],
+        }
+    )
+
+    return {
+        "available": True,
+        "schema": _BEACON_COUNTDOWN_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "provenance": prov,
+        "summary": expected_summary,
+        "next_unlock": next_unlock,
+        "megapools": mps_out,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -8732,6 +9728,8 @@ def run_radar(
     reth_saturn_scan_json: Path | None = None,
     reth_whale_exit_split_json: Path | None = None,
     reth_saturn_exit_unlocks_json: Path | None = None,
+    reth_whale_osaka_drill_json: Path | None = None,
+    reth_beacon_countdown_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -8823,6 +9821,16 @@ def run_radar(
         if reth_saturn_exit_unlocks_json is not None
         else None
     )
+    reth_whale_osaka_drill_report = (
+        _ingest_reth_whale_osaka_drill(reth_whale_osaka_drill_json)
+        if reth_whale_osaka_drill_json is not None
+        else None
+    )
+    reth_beacon_countdown_report = (
+        _ingest_reth_beacon_countdown(reth_beacon_countdown_json)
+        if reth_beacon_countdown_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -8901,6 +9909,10 @@ def run_radar(
         report["reth_whale_exit_split"] = reth_whale_exit_split_report
     if reth_saturn_exit_unlocks_report is not None:
         report["reth_saturn_exit_unlocks"] = reth_saturn_exit_unlocks_report
+    if reth_whale_osaka_drill_report is not None:
+        report["reth_whale_osaka_drill"] = reth_whale_osaka_drill_report
+    if reth_beacon_countdown_report is not None:
+        report["reth_beacon_countdown"] = reth_beacon_countdown_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -8959,6 +9971,10 @@ def run_radar(
         manifest["reth_saturn_exit_unlocks_sha256"] = reth_saturn_exit_unlocks_report[
             "report_sha256"
         ]
+    if reth_whale_osaka_drill_report is not None:
+        manifest["reth_whale_osaka_drill_sha256"] = reth_whale_osaka_drill_report["report_sha256"]
+    if reth_beacon_countdown_report is not None:
+        manifest["reth_beacon_countdown_sha256"] = reth_beacon_countdown_report["report_sha256"]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -9127,6 +10143,25 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-saturn-exit-unlock-probe.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-whale-osaka-drill-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional shadow synthetic 24 ETH whale full-exit head-to-head Osaka Anvil drill "
+            "report JSON (oasis.reth-whale-exit-osaka-drill.v1, self-hash verified)."
+        ),
+    )
+    parser.add_argument(
+        "--reth-beacon-countdown-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional read-only Ethereum Mainnet Beacon Chain validator exit-epoch & UTC unlock "
+            "countdown probe report JSON "
+            "(oasis.reth-beacon-unlock-countdown.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -9160,6 +10195,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_saturn_scan_json=args.reth_saturn_scan_json,
             reth_whale_exit_split_json=args.reth_whale_exit_split_json,
             reth_saturn_exit_unlocks_json=args.reth_saturn_exit_unlocks_json,
+            reth_whale_osaka_drill_json=args.reth_whale_osaka_drill_json,
+            reth_beacon_countdown_json=args.reth_beacon_countdown_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)
