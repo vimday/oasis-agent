@@ -37,7 +37,7 @@ Hard invariants:
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 from oasis_agent.fastpath.burn_competition import MAINNET_CHAIN_ID
 from oasis_agent.fastpath.cl_multitick_router import (
@@ -81,6 +81,11 @@ from oasis_agent.fastpath.reth_wsteth_quoter import (
 from oasis_agent.models.common import canonical_json, sha256_hex
 
 REPORT_SCHEMA: Final[str] = "oasis.reth-dual-deep-whale-split.v1"
+RUST_DUAL_DEEP_2TX_SCHEMA: Final[str] = "oasis.rust-reth-dual-deep-2tx.v1"
+DUAL_DEEP_2TX_PLAN_SCHEMA: Final[str] = "oasis.reth-dual-deep-2tx-plan.v1"
+EXTERNAL_SINGLE_TX_INCUMBENT: Final[str] = "external_single_tx_incumbent"
+MAX_RUST_DUAL_DEEP_SURGES: Final[int] = 32
+MAX_RUST_DUAL_DEEP_BASE_FEES: Final[int] = 16
 OSAKA_WHALE_DRILL_SCHEMA: Final[str] = "oasis.reth-whale-exit-osaka-drill.v1"
 WSTETH_FORWARD_REPLAY_SCHEMA: Final[str] = "oasis.reth-wsteth-forward-replay.v1"
 WSTETH_POOLS_SNAPSHOT_SCHEMA: Final[str] = "oasis.reth-wsteth-pools-snapshot.v1"
@@ -3085,6 +3090,699 @@ def render_dual_deep_whale_markdown(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Compiled Rust single-FFI dual-deep 2-tx kernel integration & plan arbitrator
+# ---------------------------------------------------------------------------
+
+
+_CL_DEPTH_POOL_WIRE_KEYS: Final[tuple[str, ...]] = (
+    "venue",
+    "usable",
+    "orientation",
+    "protocol",
+    "tick",
+    "tick_spacing",
+    "liquidity",
+    "sqrt_price_x96",
+    "fee_pips",
+    "protocol_fee",
+    "fixed_sqrt_ratio_x128",
+    "sqrt_ratio_raw",
+    "fee_u64",
+    "ekubo_state_word_hex",
+    "pool_id",
+)
+_EKUBO_WSTETH_WIRE_KEYS: Final[tuple[str, ...]] = (
+    "pool_id",
+    "venue",
+    "protocol",
+    "address",
+    "orientation",
+    "token0",
+    "token1",
+    "pool_config",
+    "tick_spacing",
+    "fee_u64",
+    "sqrt_ratio_raw",
+    "fixed_sqrt_ratio_x128",
+    "tick",
+    "liquidity",
+    "protocol_fee",
+    "usable",
+    "status",
+)
+_UNIV4_WSTETH_WIRE_KEYS: Final[tuple[str, ...]] = (
+    "pool_id",
+    "venue",
+    "protocol",
+    "address",
+    "orientation",
+    "currency0",
+    "currency1",
+    "token0",
+    "token1",
+    "hooks",
+    "lp_fee_pips",
+    "fee_pips",
+    "lp_fee",
+    "protocol_fee",
+    "swap_fee_pips",
+    "tick_spacing",
+    "sqrt_price_x96",
+    "tick",
+    "liquidity",
+    "usable",
+    "status",
+)
+_RUST_DUAL_DEEP_ROOT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "shadow_only",
+        *_AUTHORITY_FLAG_KEYS,
+        "parameters",
+        "capacity_diagnostics",
+        "per_surge_results",
+        "summary",
+        "result_sha256",
+    }
+)
+
+
+class RustDualDeep2TxBridge(Protocol):
+    """Structural typing contract for ``FastpathBridge.evaluate_reth_dual_deep_2tx``."""
+
+    def evaluate_reth_dual_deep_2tx(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
+
+
+def _pick_wire_fields(source: Mapping[str, Any], allowed: tuple[str, ...]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in allowed:
+        if key in source and source[key] is not None:
+            out[key] = source[key]
+    return out
+
+
+def _serialize_wsteth_tick_wire(tick: Mapping[str, Any]) -> dict[str, Any]:
+    rec: dict[str, Any] = {
+        "tick": tick["tick"],
+        "liquidity_net": str(tick["liquidity_net"]),
+        "initialized": tick["initialized"],
+    }
+    if "liquidity_gross" in tick and tick["liquidity_gross"] is not None:
+        rec["liquidity_gross"] = str(tick["liquidity_gross"])
+    return rec
+
+
+def build_rust_dual_deep_2tx_request(
+    *,
+    cl_probe: Mapping[str, Any],
+    wsteth_pools: Mapping[str, Any],
+    osaka_whale_drill: Mapping[str, Any] | None = None,
+    exchange_rate_wad_override: int | None = None,
+    surge_deposits_eth_wei: Sequence[int] = DEFAULT_SURGE_DEPOSITS_ETH_WEI,
+    base_fees_wei: Sequence[int] = DEFAULT_BASE_FEES_WEI,
+    ekubo_0d_gas_override: int | None = None,
+    wsteth_two_hop_0d_gas_override: int | None = None,
+    sequential_2tx_gas_override: int | None = None,
+    atomic_1tx_counterfactual_gas: int = DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS,
+    bribe_share_bps: int = DEFAULT_BRIBE_SHARE_BPS,
+    split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
+    min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    recommend_1tx_savings_threshold_wei: int = DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI,
+    verify_input_sha256: bool = True,
+) -> dict[str, Any]:
+    """Validate snapshot inputs and construct a strict pure-integer Rust FFI request."""
+    if type(verify_input_sha256) is not bool:
+        raise TypeError("verify_input_sha256 must be a bool")
+
+    checked_bribe_bps = _strict_int(bribe_share_bps, "bribe_share_bps", low=0, high=BPS_SCALE)
+    checked_grid_steps = _strict_int(
+        split_grid_steps,
+        "split_grid_steps",
+        low=MIN_SPLIT_GRID_STEPS,
+        high=MAX_SPLIT_GRID_STEPS,
+    )
+    checked_min_profit = _strict_int(
+        min_net_profit_wei, "min_net_profit_wei", low=0, high=UINT256_MAX
+    )
+    checked_rec_thresh = _strict_int(
+        recommend_1tx_savings_threshold_wei,
+        "recommend_1tx_savings_threshold_wei",
+        low=1,
+        high=UINT256_MAX,
+    )
+    checked_1tx_gas = _strict_int(
+        atomic_1tx_counterfactual_gas, "atomic_1tx_counterfactual_gas", low=MIN_TX_GAS
+    )
+
+    if not surge_deposits_eth_wei or len(surge_deposits_eth_wei) > MAX_RUST_DUAL_DEEP_SURGES:
+        raise ValueError(
+            f"surge_deposits_eth_wei must contain 1..={MAX_RUST_DUAL_DEEP_SURGES} entries"
+        )
+    checked_surges = tuple(
+        _strict_int(dep, f"surge_deposits_eth_wei[{idx}]", low=1, high=UINT256_MAX)
+        for idx, dep in enumerate(surge_deposits_eth_wei)
+    )
+    if len(set(checked_surges)) != len(checked_surges):
+        raise ValueError("surge_deposits_eth_wei must contain unique values")
+    sorted_surges = tuple(sorted(checked_surges))
+
+    if not base_fees_wei or len(base_fees_wei) > MAX_RUST_DUAL_DEEP_BASE_FEES:
+        raise ValueError(f"base_fees_wei must contain 1..={MAX_RUST_DUAL_DEEP_BASE_FEES} entries")
+    checked_fees = tuple(
+        _strict_int(fee, f"base_fees_wei[{idx}]", low=0, high=UINT256_MAX)
+        for idx, fee in enumerate(base_fees_wei)
+    )
+    if len(set(checked_fees)) != len(checked_fees):
+        raise ValueError("base_fees_wei must contain unique values")
+    sorted_fees = tuple(sorted(checked_fees))
+
+    book = parse_probe_orderbook(cl_probe, verify_report_sha256=verify_input_sha256)
+    effective_rate = (
+        book.exchange_rate_wad
+        if exchange_rate_wad_override is None
+        else _strict_int(
+            exchange_rate_wad_override,
+            "exchange_rate_wad_override",
+            low=1,
+            high=UINT256_MAX,
+        )
+    )
+
+    ekubo_pools = [p for p in book.pools if p.get("venue") == EKUBO_ETH_RETH_VENUE]
+    if len(ekubo_pools) != 1:
+        raise ValueError(f"cl_probe must contain exactly one usable {EKUBO_ETH_RETH_VENUE!r} pool")
+    ekubo_direct_pool = _pick_wire_fields(ekubo_pools[0], _CL_DEPTH_POOL_WIRE_KEYS)
+    ekubo_direct_deltas = book.tick_deltas_by_venue.get(EKUBO_ETH_RETH_VENUE, ())
+    ekubo_direct_ticks = [
+        {"tick": d.tick, "liquidity_net": str(d.liquidity_net)} for d in ekubo_direct_deltas
+    ]
+
+    wsteth_oracle = parse_wsteth_pools_snapshot(
+        wsteth_pools, verify_report_sha256=verify_input_sha256
+    )
+    ek_ws_pool = wsteth_oracle._ekubo_pool
+    if ek_ws_pool is None:
+        raise ValueError("wsteth_pools missing ekubo_eth_wsteth_pool")
+
+    parsed_drill = (
+        None
+        if osaka_whale_drill is None
+        else parse_osaka_whale_drill(osaka_whale_drill, verify_report_sha256=verify_input_sha256)
+    )
+
+    if ekubo_0d_gas_override is not None:
+        ekubo_gas = _strict_int(ekubo_0d_gas_override, "ekubo_0d_gas_override", low=MIN_TX_GAS)
+    elif parsed_drill is not None:
+        ekubo_gas = parsed_drill.ekubo_0d_gas
+    else:
+        ekubo_gas = DEFAULT_EKUBO_0D_GAS
+
+    if wsteth_two_hop_0d_gas_override is not None:
+        wsteth_gas = _strict_int(
+            wsteth_two_hop_0d_gas_override, "wsteth_two_hop_0d_gas_override", low=MIN_TX_GAS
+        )
+    elif parsed_drill is not None:
+        wsteth_gas = parsed_drill.wsteth_two_hop_0d_gas
+    else:
+        wsteth_gas = DEFAULT_WSTETH_TWO_HOP_0D_GAS
+
+    if sequential_2tx_gas_override is not None:
+        seq_2tx_gas = _strict_int(
+            sequential_2tx_gas_override, "sequential_2tx_gas_override", low=2 * MIN_TX_GAS
+        )
+    else:
+        seq_2tx_gas = ekubo_gas + wsteth_gas
+
+    v4_ticks_wire: dict[str, list[dict[str, Any]]] = {}
+    if wsteth_oracle._v4_ticks_by_pool is not None:
+        for pid, ticks in sorted(wsteth_oracle._v4_ticks_by_pool.items()):
+            v4_ticks_wire[pid] = [_serialize_wsteth_tick_wire(t) for t in ticks]
+
+    return {
+        "ekubo_direct_pool": ekubo_direct_pool,
+        "ekubo_direct_ticks": ekubo_direct_ticks,
+        "ekubo_eth_wsteth_pool": _pick_wire_fields(ek_ws_pool, _EKUBO_WSTETH_WIRE_KEYS),
+        "ekubo_eth_wsteth_ticks": [
+            _serialize_wsteth_tick_wire(t) for t in wsteth_oracle._ekubo_ticks
+        ],
+        "univ4_wsteth_reth_pools": [
+            _pick_wire_fields(p, _UNIV4_WSTETH_WIRE_KEYS) for p in wsteth_oracle._v4_pools
+        ],
+        "univ4_wsteth_reth_ticks_by_pool": v4_ticks_wire,
+        "max_ticks_per_pool": wsteth_oracle._max_ticks_per_pool,
+        "exchange_rate_wad": str(effective_rate),
+        "surge_deposits_eth_wei": [str(dep) for dep in sorted_surges],
+        "base_fees_wei": [str(fee) for fee in sorted_fees],
+        "ekubo_0d_gas": ekubo_gas,
+        "wsteth_two_hop_0d_gas": wsteth_gas,
+        "sequential_2tx_gas": seq_2tx_gas,
+        "atomic_1tx_counterfactual_gas": checked_1tx_gas,
+        "bribe_share_bps": checked_bribe_bps,
+        "split_grid_steps": checked_grid_steps,
+        "min_net_profit_wei": str(checked_min_profit),
+        "recommend_1tx_savings_threshold_wei": str(checked_rec_thresh),
+    }
+
+
+def _verify_rust_dual_deep_2tx_result(
+    result: object,
+    wire_request: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Fail-closed verify a Rust ``oasis.rust-reth-dual-deep-2tx.v1`` response."""
+    if not isinstance(result, Mapping):
+        raise ValueError("rust dual-deep 2-tx response must be a mapping")
+    if _contains_float(result) or _has_unlocked_nested_authority(result):
+        raise ValueError("rust dual-deep 2-tx response contains floats or unlocked authority flags")
+    if set(result) != _RUST_DUAL_DEEP_ROOT_KEYS:
+        raise ValueError("rust dual-deep 2-tx response root keys mismatch")
+    if result["schema"] != RUST_DUAL_DEEP_2TX_SCHEMA:
+        raise ValueError(
+            f"rust dual-deep 2-tx schema mismatch: expected {RUST_DUAL_DEEP_2TX_SCHEMA!r}, "
+            f"got {result['schema']!r}"
+        )
+    if result["shadow_only"] is not True:
+        raise ValueError("rust dual-deep 2-tx response shadow_only must be True")
+    for flag in _AUTHORITY_FLAG_KEYS:
+        if result[flag] is not False:
+            raise ValueError(f"rust dual-deep 2-tx response {flag} must be False")
+
+    result_sha = _require_sha256(result["result_sha256"], "rust_dual_deep_2tx.result_sha256")
+    body = {k: v for k, v in result.items() if k != "result_sha256"}
+    if sha256_hex(canonical_json(body)) != result_sha:
+        raise ValueError("rust dual-deep 2-tx result_sha256 mismatch")
+
+    params = _require_mapping(result["parameters"], "rust_dual_deep_2tx.parameters")
+    for key in (
+        "exchange_rate_wad",
+        "max_ticks_per_pool",
+        "surge_deposits_eth_wei",
+        "base_fees_wei",
+        "ekubo_0d_gas",
+        "wsteth_two_hop_0d_gas",
+        "sequential_2tx_gas",
+        "atomic_1tx_counterfactual_gas",
+        "bribe_share_bps",
+        "split_grid_steps",
+        "min_net_profit_wei",
+        "recommend_1tx_savings_threshold_wei",
+    ):
+        if params.get(key) != wire_request[key]:
+            raise ValueError(f"rust dual-deep 2-tx parameters.{key} disagrees with request")
+
+    effective_rate = int(wire_request["exchange_rate_wad"], 10)
+    surges = [int(s, 10) for s in wire_request["surge_deposits_eth_wei"]]
+    fees = [int(f, 10) for f in wire_request["base_fees_wei"]]
+    ek_gas = int(wire_request["ekubo_0d_gas"])
+    ws_gas = int(wire_request["wsteth_two_hop_0d_gas"])
+    seq_gas = int(wire_request["sequential_2tx_gas"])
+    cf_1tx_gas = int(wire_request["atomic_1tx_counterfactual_gas"])
+    bribe_bps = int(wire_request["bribe_share_bps"])
+    min_profit = int(wire_request["min_net_profit_wei"], 10)
+    rec_thresh = int(wire_request["recommend_1tx_savings_threshold_wei"], 10)
+
+    cap_diag = _require_mapping(
+        result["capacity_diagnostics"], "rust_dual_deep_2tx.capacity_diagnostics"
+    )
+    if set(cap_diag) != _CAPACITY_DIAG_KEYS:
+        raise ValueError("rust dual-deep 2-tx capacity_diagnostics keys mismatch")
+    max_surge_burn = (surges[-1] * WAD) // effective_rate
+    if (
+        int(cap_diag["max_surge_deposit_eth_wei"], 10) != surges[-1]
+        or int(cap_diag["max_surge_burnable_reth_wei"], 10) != max_surge_burn
+        or int(cap_diag["combined_disjoint_max_fillable_reth_wei"], 10)
+        != int(cap_diag["ekubo_direct_max_fillable_reth_wei"], 10)
+        + int(cap_diag["wsteth_two_hop_max_fillable_reth_wei"], 10)
+    ):
+        raise ValueError("rust dual-deep 2-tx capacity_diagnostics accounting mismatch")
+
+    per_surges = result["per_surge_results"]
+    if not isinstance(per_surges, list) or len(per_surges) != len(surges):
+        raise ValueError("rust dual-deep 2-tx per_surge_results length mismatch")
+
+    gas_by_strategy = {
+        STRATEGY_EKUBO_DIRECT_ONLY: ek_gas,
+        STRATEGY_WSTETH_TWO_HOP_ONLY: ws_gas,
+        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX: seq_gas,
+        STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL: cf_1tx_gas,
+    }
+    for surge_rec, exp_dep in zip(per_surges, surges, strict=True):
+        if not isinstance(surge_rec, Mapping) or set(surge_rec) != _SURGE_KEYS:
+            raise ValueError("rust dual-deep 2-tx surge record keys mismatch")
+        exp_max_burn = (exp_dep * WAD) // effective_rate
+        if (
+            int(surge_rec["surge_deposit_eth_wei"], 10) != exp_dep
+            or int(surge_rec["max_burnable_reth_wei"], 10) != exp_max_burn
+        ):
+            raise ValueError("rust dual-deep 2-tx surge capacity mismatch")
+        regimes = surge_rec["regimes"]
+        if not isinstance(regimes, list) or len(regimes) != len(fees):
+            raise ValueError("rust dual-deep 2-tx regimes length mismatch")
+        for reg, exp_fee in zip(regimes, fees, strict=True):
+            if not isinstance(reg, Mapping) or set(reg) != _REGIME_KEYS:
+                raise ValueError("rust dual-deep 2-tx regime keys mismatch")
+            if reg["base_fee_wei"] != str(exp_fee):
+                raise ValueError("rust dual-deep 2-tx regime base_fee_wei mismatch")
+            strats = _require_mapping(reg["strategies"], "regime.strategies")
+            if set(strats) != _ALL_STRATEGY_SET:
+                raise ValueError("rust dual-deep 2-tx strategies keys mismatch")
+            for s_name in ALL_STRATEGIES:
+                if not _verify_strategy_entry(
+                    strats[s_name],
+                    expected_strategy=s_name,
+                    expected_gas=gas_by_strategy[s_name],
+                    max_burnable_reth_wei=exp_max_burn,
+                    exchange_rate_wad=effective_rate,
+                    base_fee_wei=exp_fee,
+                    bribe_share_bps=bribe_bps,
+                    min_net_profit_wei=min_profit,
+                ):
+                    raise ValueError(
+                        f"rust dual-deep 2-tx strategy {s_name!r} failed accounting check"
+                    )
+            exp_bs, exp_bs_net, _ = _select_winner(strats, SINGLE_VENUES)
+            exp_wd, exp_wd_net, exp_wd_br = _select_winner(strats, DEPLOYABLE_STRATEGIES)
+            exp_wc, exp_wc_net, exp_wc_br = _select_winner(strats, ALL_STRATEGIES)
+            s2 = strats[STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]
+            s1 = strats[STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL]
+            exp_g2 = _actionable_net(s2) - exp_bs_net
+            exp_g1 = _actionable_net(s1) - exp_bs_net
+            exp_sav = (
+                int(s2["gas_cost_wei"], 10) - int(s1["gas_cost_wei"], 10)
+                if s2["feasible"] is True
+                else 0
+            )
+            exp_act_1tx = _actionable_net(s1) - _actionable_net(s2)
+            exp_flips = bool(
+                exp_wd != STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+                and exp_wc == STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL
+            )
+            if (
+                reg["best_single_venue"] != exp_bs
+                or int(reg["best_single_net_profit_wei"], 10) != exp_bs_net
+                or int(reg["dual_2tx_gain_vs_best_single_wei"], 10) != exp_g2
+                or int(reg["dual_1tx_gain_vs_best_single_wei"], 10) != exp_g1
+                or int(reg["atomic_1tx_vs_2tx_gas_savings_wei"], 10) != exp_sav
+                or int(reg["atomic_1tx_vs_2tx_actionable_net_gain_wei"], 10) != exp_act_1tx
+                or reg["winner_deployable_today"] != exp_wd
+                or int(reg["winner_deployable_today_net_profit_wei"], 10) != exp_wd_net
+                or int(reg["winner_deployable_today_policy_max_bribe_wei"], 10) != exp_wd_br
+                or reg["winner_with_counterfactual_1tx"] != exp_wc
+                or int(reg["winner_with_counterfactual_1tx_net_profit_wei"], 10) != exp_wc_net
+                or int(reg["winner_with_counterfactual_1tx_policy_max_bribe_wei"], 10) != exp_wc_br
+                or reg["counterfactual_1tx_flips_winner"] is not exp_flips
+            ):
+                raise ValueError("rust dual-deep 2-tx regime winner/gain accounting mismatch")
+
+    expected_summary = _compute_summary(
+        per_surge_results=per_surges,
+        base_fees_wei=fees,
+        wsteth_curve_source=CURVE_SOURCE_EXPLICIT_POOL_SNAPSHOT,
+        recommend_1tx_savings_threshold_wei=rec_thresh,
+    )
+    if result["summary"] != expected_summary:
+        raise ValueError("rust dual-deep 2-tx summary disagrees with recomputed summary")
+
+    return dict(result)
+
+
+def evaluate_dual_deep_whale_splits_rust(
+    bridge: RustDualDeep2TxBridge,
+    *,
+    cl_probe: Mapping[str, Any],
+    wsteth_pools: Mapping[str, Any],
+    osaka_whale_drill: Mapping[str, Any] | None = None,
+    exchange_rate_wad_override: int | None = None,
+    surge_deposits_eth_wei: Sequence[int] = DEFAULT_SURGE_DEPOSITS_ETH_WEI,
+    base_fees_wei: Sequence[int] = DEFAULT_BASE_FEES_WEI,
+    ekubo_0d_gas_override: int | None = None,
+    wsteth_two_hop_0d_gas_override: int | None = None,
+    sequential_2tx_gas_override: int | None = None,
+    atomic_1tx_counterfactual_gas: int = DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS,
+    bribe_share_bps: int = DEFAULT_BRIBE_SHARE_BPS,
+    split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
+    min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    recommend_1tx_savings_threshold_wei: int = DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI,
+    verify_input_sha256: bool = True,
+    verify_python_parity: bool = False,
+) -> dict[str, Any]:
+    """Evaluate disjoint dual-deep whale splits in ONE compiled Rust FFI call.
+
+    Validates all input snapshots, invokes ``bridge.evaluate_reth_dual_deep_2tx``, independently
+    verifies canonical ``result_sha256`` + locked authority flags + cell/summary accounting, and
+    optionally cross-checks 0-wei bit-exact parity against Python
+    :func:`analyze_dual_deep_whale_splits`.
+    """
+    eval_fn = getattr(bridge, "evaluate_reth_dual_deep_2tx", None)
+    if not callable(eval_fn):
+        raise TypeError("bridge must expose callable evaluate_reth_dual_deep_2tx")
+    if type(verify_python_parity) is not bool:
+        raise TypeError("verify_python_parity must be a bool")
+
+    wire_request = build_rust_dual_deep_2tx_request(
+        cl_probe=cl_probe,
+        wsteth_pools=wsteth_pools,
+        osaka_whale_drill=osaka_whale_drill,
+        exchange_rate_wad_override=exchange_rate_wad_override,
+        surge_deposits_eth_wei=surge_deposits_eth_wei,
+        base_fees_wei=base_fees_wei,
+        ekubo_0d_gas_override=ekubo_0d_gas_override,
+        wsteth_two_hop_0d_gas_override=wsteth_two_hop_0d_gas_override,
+        sequential_2tx_gas_override=sequential_2tx_gas_override,
+        atomic_1tx_counterfactual_gas=atomic_1tx_counterfactual_gas,
+        bribe_share_bps=bribe_share_bps,
+        split_grid_steps=split_grid_steps,
+        min_net_profit_wei=min_net_profit_wei,
+        recommend_1tx_savings_threshold_wei=recommend_1tx_savings_threshold_wei,
+        verify_input_sha256=verify_input_sha256,
+    )
+    raw_result = bridge.evaluate_reth_dual_deep_2tx(wire_request)
+    verified = _verify_rust_dual_deep_2tx_result(raw_result, wire_request)
+
+    if verify_python_parity:
+        py_report = analyze_dual_deep_whale_splits(
+            cl_probe=cl_probe,
+            wsteth_pools=wsteth_pools,
+            osaka_whale_drill=osaka_whale_drill,
+            exchange_rate_wad_override=exchange_rate_wad_override,
+            surge_deposits_eth_wei=surge_deposits_eth_wei,
+            base_fees_wei=base_fees_wei,
+            ekubo_0d_gas_override=ekubo_0d_gas_override,
+            wsteth_two_hop_0d_gas_override=wsteth_two_hop_0d_gas_override,
+            sequential_2tx_gas_override=sequential_2tx_gas_override,
+            atomic_1tx_counterfactual_gas=atomic_1tx_counterfactual_gas,
+            bribe_share_bps=bribe_share_bps,
+            split_grid_steps=split_grid_steps,
+            min_net_profit_wei=min_net_profit_wei,
+            recommend_1tx_savings_threshold_wei=recommend_1tx_savings_threshold_wei,
+            verify_input_sha256=verify_input_sha256,
+        )
+        for section in ("capacity_diagnostics", "per_surge_results", "summary"):
+            if verified[section] != py_report[section]:
+                raise ValueError(f"rust vs python 0-wei parity mismatch in section {section!r}")
+
+    return verified
+
+
+def select_single_vs_dual_deep_2tx_plan(
+    bridge: RustDualDeep2TxBridge,
+    *,
+    cl_probe: Mapping[str, Any],
+    wsteth_pools: Mapping[str, Any],
+    surge_deposit_eth_wei: int,
+    base_fee_wei: int,
+    single_tx_best_net_profit_wei: int | None = None,
+    single_tx_incumbent_route: str = EXTERNAL_SINGLE_TX_INCUMBENT,
+    single_tx_incumbent_policy_max_bribe_wei: int | None = None,
+    osaka_whale_drill: Mapping[str, Any] | None = None,
+    exchange_rate_wad_override: int | None = None,
+    ekubo_0d_gas_override: int | None = None,
+    wsteth_two_hop_0d_gas_override: int | None = None,
+    sequential_2tx_gas_override: int | None = None,
+    atomic_1tx_counterfactual_gas: int = DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS,
+    bribe_share_bps: int = DEFAULT_BRIBE_SHARE_BPS,
+    split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
+    min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    recommend_1tx_savings_threshold_wei: int = DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI,
+    verify_input_sha256: bool = True,
+    verify_python_parity: bool = False,
+) -> dict[str, Any]:
+    """Select single-tx incumbent vs ``dual_deep_sequential_2tx`` with strict anti-self-bid.
+
+    Enforces strict dominance: ``dual_deep_sequential_2tx`` is admitted ONLY when its actionable
+    net profit is **strictly greater** than the best single-tx incumbent across Ekubo Direct,
+    ``wstETH`` Two-Hop, and any optional external single-tx incumbent (e.g. ``light_inventory``).
+    On equal or lower net profit, the single-tx incumbent is preserved to prevent self-bidding.
+    """
+    dep = _strict_int(surge_deposit_eth_wei, "surge_deposit_eth_wei", low=1, high=UINT256_MAX)
+    fee = _strict_int(base_fee_wei, "base_fee_wei", low=0, high=UINT256_MAX)
+    checked_bribe_bps = _strict_int(bribe_share_bps, "bribe_share_bps", low=0, high=BPS_SCALE)
+    checked_min_profit = _strict_int(
+        min_net_profit_wei, "min_net_profit_wei", low=0, high=UINT256_MAX
+    )
+    if type(single_tx_incumbent_route) is not str or not single_tx_incumbent_route:
+        raise ValueError("single_tx_incumbent_route must be a non-empty string")
+    if single_tx_best_net_profit_wei is not None:
+        ext_net: int | None = _strict_int(
+            single_tx_best_net_profit_wei, "single_tx_best_net_profit_wei"
+        )
+    else:
+        ext_net = None
+    if single_tx_incumbent_policy_max_bribe_wei is not None:
+        ext_bribe_override: int | None = _strict_int(
+            single_tx_incumbent_policy_max_bribe_wei,
+            "single_tx_incumbent_policy_max_bribe_wei",
+            low=0,
+            high=UINT256_MAX,
+        )
+    else:
+        ext_bribe_override = None
+
+    rust_eval = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=cl_probe,
+        wsteth_pools=wsteth_pools,
+        osaka_whale_drill=osaka_whale_drill,
+        exchange_rate_wad_override=exchange_rate_wad_override,
+        surge_deposits_eth_wei=(dep,),
+        base_fees_wei=(fee,),
+        ekubo_0d_gas_override=ekubo_0d_gas_override,
+        wsteth_two_hop_0d_gas_override=wsteth_two_hop_0d_gas_override,
+        sequential_2tx_gas_override=sequential_2tx_gas_override,
+        atomic_1tx_counterfactual_gas=atomic_1tx_counterfactual_gas,
+        bribe_share_bps=checked_bribe_bps,
+        split_grid_steps=split_grid_steps,
+        min_net_profit_wei=checked_min_profit,
+        recommend_1tx_savings_threshold_wei=recommend_1tx_savings_threshold_wei,
+        verify_input_sha256=verify_input_sha256,
+        verify_python_parity=verify_python_parity,
+    )
+
+    surge_rec = rust_eval["per_surge_results"][0]
+    reg = surge_rec["regimes"][0]
+    strats = reg["strategies"]
+    s_2tx = strats[STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]
+
+    internal_single_venue = str(reg["best_single_venue"])
+    internal_single_net = int(reg["best_single_net_profit_wei"], 10)
+    if internal_single_venue in SINGLE_VENUES:
+        internal_entry = strats[internal_single_venue]
+        inc_route = internal_single_venue
+        inc_net = internal_single_net
+        inc_bribe = int(internal_entry["policy_max_bribe_wei"], 10)
+        inc_ek_reth = int(internal_entry["ekubo_reth_burned_wei"], 10)
+        inc_ws_reth = int(internal_entry["wsteth_reth_burned_wei"], 10)
+        inc_tot_reth = int(internal_entry["total_reth_burned_wei"], 10)
+        inc_ek_bps = int(internal_entry["ekubo_share_bps"])
+        inc_ws_bps = int(internal_entry["wsteth_share_bps"])
+    else:
+        inc_route = WINNER_NONE_PROFITABLE
+        inc_net = 0
+        inc_bribe = 0
+        inc_ek_reth = 0
+        inc_ws_reth = 0
+        inc_tot_reth = 0
+        inc_ek_bps = 0
+        inc_ws_bps = 0
+
+    if (
+        ext_net is not None
+        and ext_net >= checked_min_profit
+        and (inc_route == WINNER_NONE_PROFITABLE or ext_net >= inc_net)
+    ):
+        inc_route = single_tx_incumbent_route
+        inc_net = ext_net
+        inc_bribe = (
+            ext_bribe_override
+            if ext_bribe_override is not None
+            else _compute_policy_max_bribe_wei(
+                profitable=True,
+                net_profit_wei=ext_net,
+                bribe_share_bps=checked_bribe_bps,
+                min_net_profit_wei=checked_min_profit,
+            )
+        )
+        inc_ek_reth = 0
+        inc_ws_reth = 0
+        inc_tot_reth = 0
+        inc_ek_bps = 0
+        inc_ws_bps = 0
+
+    incumbent_profitable = inc_route != WINNER_NONE_PROFITABLE
+    dual_profitable = s_2tx["profitable"] is True
+    dual_net = int(s_2tx["net_profit_wei"], 10) if dual_profitable else 0
+    dual_gain_vs_incumbent = dual_net - (inc_net if incumbent_profitable else 0)
+    dual_strictly_beats = bool(dual_profitable and (not incumbent_profitable or dual_net > inc_net))
+
+    if dual_strictly_beats:
+        selected_plan = STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+        tx_count = 2
+        selected_net = dual_net
+        policy_max_bribe = int(s_2tx["policy_max_bribe_wei"], 10)
+        ekubo_reth_wei = int(s_2tx["ekubo_reth_burned_wei"], 10)
+        wsteth_reth_wei = int(s_2tx["wsteth_reth_burned_wei"], 10)
+        total_reth_wei = int(s_2tx["total_reth_burned_wei"], 10)
+        ekubo_share_bps = int(s_2tx["ekubo_share_bps"])
+        wsteth_share_bps = int(s_2tx["wsteth_share_bps"])
+        anti_self_bid_reason = "dual_2tx_strictly_dominates_incumbent"
+    elif incumbent_profitable:
+        selected_plan = inc_route
+        tx_count = 1
+        selected_net = inc_net
+        policy_max_bribe = inc_bribe
+        ekubo_reth_wei = inc_ek_reth
+        wsteth_reth_wei = inc_ws_reth
+        total_reth_wei = inc_tot_reth
+        ekubo_share_bps = inc_ek_bps
+        wsteth_share_bps = inc_ws_bps
+        anti_self_bid_reason = (
+            "single_tx_incumbent_tie_preserved"
+            if (dual_profitable and dual_net == inc_net)
+            else "single_tx_incumbent_dominates_dual_2tx"
+        )
+    else:
+        selected_plan = WINNER_NONE_PROFITABLE
+        tx_count = 0
+        selected_net = 0
+        policy_max_bribe = 0
+        ekubo_reth_wei = 0
+        wsteth_reth_wei = 0
+        total_reth_wei = 0
+        ekubo_share_bps = 0
+        wsteth_share_bps = 0
+        anti_self_bid_reason = "no_profitable_plan"
+
+    plan_body: dict[str, Any] = {
+        "schema": DUAL_DEEP_2TX_PLAN_SCHEMA,
+        "shadow_only": True,
+        **_authority_flags(),
+        "surge_deposit_eth_wei": dep,
+        "base_fee_wei": fee,
+        "max_burnable_reth_wei": int(surge_rec["max_burnable_reth_wei"], 10),
+        "selected_plan": selected_plan,
+        "tx_count": tx_count,
+        "selected_net_profit_wei": selected_net,
+        "policy_max_bribe_wei": policy_max_bribe,
+        "ekubo_reth_wei": ekubo_reth_wei,
+        "wsteth_reth_wei": wsteth_reth_wei,
+        "total_reth_wei": total_reth_wei,
+        "ekubo_share_bps": ekubo_share_bps,
+        "wsteth_share_bps": wsteth_share_bps,
+        "incumbent_single_tx_route": inc_route,
+        "incumbent_single_tx_net_profit_wei": inc_net,
+        "dual_2tx_feasible": bool(s_2tx["feasible"]),
+        "dual_2tx_profitable": dual_profitable,
+        "dual_2tx_net_profit_wei": dual_net,
+        "dual_2tx_ekubo_reth_wei": int(s_2tx["ekubo_reth_burned_wei"], 10),
+        "dual_2tx_wsteth_reth_wei": int(s_2tx["wsteth_reth_burned_wei"], 10),
+        "dual_2tx_gain_vs_incumbent_wei": dual_gain_vs_incumbent,
+        "anti_self_bid_passed": True,
+        "anti_self_bid_reason": anti_self_bid_reason,
+        "rust_result_sha256": rust_eval["result_sha256"],
+    }
+    return {**plan_body, "plan_sha256": sha256_hex(canonical_json(plan_body))}
+
+
 __all__ = [
     "ALL_STRATEGIES",
     "CURVE_SOURCE_EXPLICIT_POOL_SNAPSHOT",
@@ -3104,12 +3802,17 @@ __all__ = [
     "DEFAULT_SURGE_DEPOSITS_ETH_WEI",
     "DEFAULT_WSTETH_TWO_HOP_0D_GAS",
     "DEPLOYABLE_STRATEGIES",
+    "DUAL_DEEP_2TX_PLAN_SCHEMA",
+    "EXTERNAL_SINGLE_TX_INCUMBENT",
     "MAX_OSAKA_ANCHOR_IMPACT_BPS",
+    "MAX_RUST_DUAL_DEEP_BASE_FEES",
+    "MAX_RUST_DUAL_DEEP_SURGES",
     "MAX_SPLIT_GRID_STEPS",
     "MIN_OSAKA_ANCHOR_IMPACT_BPS",
     "MIN_SPLIT_GRID_STEPS",
     "OSAKA_WHALE_DRILL_SCHEMA",
     "REPORT_SCHEMA",
+    "RUST_DUAL_DEEP_2TX_SCHEMA",
     "STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL",
     "STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX",
     "STRATEGY_EKUBO_DIRECT_ONLY",
@@ -3120,9 +3823,12 @@ __all__ = [
     "WSTETH_POOLS_SNAPSHOT_SCHEMA",
     "OsakaAnchorCalibration",
     "ParsedOsakaWhaleDrill",
+    "RustDualDeep2TxBridge",
     "WstethDeepOracle",
     "analyze_dual_deep_whale_splits",
     "build_osaka_anchored_wsteth_oracle",
+    "build_rust_dual_deep_2tx_request",
+    "evaluate_dual_deep_whale_splits_rust",
     "parse_decimal_scaled_int",
     "parse_decimal_sweep",
     "parse_osaka_whale_drill",
@@ -3133,5 +3839,6 @@ __all__ = [
     "seal_dual_deep_whale_report",
     "seal_wsteth_pools_snapshot",
     "seal_wsteth_quote_table",
+    "select_single_vs_dual_deep_2tx_plan",
     "verify_dual_deep_whale_report",
 ]

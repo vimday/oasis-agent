@@ -10,6 +10,7 @@ pub mod pool_math;
 pub mod reth_arbiter;
 pub mod reth_block;
 pub mod reth_burn;
+pub mod reth_dual_deep_2tx;
 pub mod reth_joint_block;
 pub mod reth_minipool_batch;
 pub mod u256_math;
