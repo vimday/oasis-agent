@@ -4,6 +4,9 @@ the compiled single-FFI Rust Disjoint Dual-Deep 2-tx Whale Split & Arbitrator ke
 """
 
 import copy
+import ctypes
+import json
+import statistics
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -882,3 +885,289 @@ def test_rust_dual_deep_2tx_is_faster_than_python(bridge: FastpathBridge) -> Non
     assert rust_timed["per_surge_results"] == py_report["per_surge_results"]
     assert rust_timed["summary"] == py_report["summary"]
     assert rust_ns < py_ns, f"expected Rust ({rust_ns} ns) < Python ({py_ns} ns)"
+
+
+def _make_32_ekubo_30_univ4_fixtures() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build realistic 32-tick Ekubo Direct + 30-tick UniV4 wstETH/rETH snapshot fixtures."""
+    ek_tick = -145_500
+    ek_raw = _encode_ekubo_raw_mid(ek_tick)
+    ek_fixed = ekubo_to_fixed_x128(ek_raw)
+    ek_lower = (ek_tick // 1_000) * 1_000
+    ek_liqs = [max(2_000 * WAD, (24_000 - i * 650) * WAD) for i in range(32)]
+    ek_deltas: list[dict[str, Any]] = []
+    for i in range(31, -1, -1):
+        tick_val = ek_lower - i * 1_000
+        l_above = ek_liqs[i]
+        l_below = ek_liqs[i + 1] if i + 1 < 32 else 0
+        ek_deltas.append({"tick": tick_val, "liquidity_net": str(l_above - l_below)})
+    assert len(ek_deltas) == 32
+
+    probe: dict[str, Any] = {
+        "schema": PROBE_SCHEMA,
+        "chain_id": 1,
+        "shadow_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "fault": None,
+        "block": {
+            "block_number": 26_748_313,
+            "block_hash": "0x" + "ab" * 32,
+            "base_fee_wei": "50000000",
+        },
+        "exchange_rate_wad": str(WAVE49_EXCHANGE_RATE_WAD),
+        "pools": [
+            {
+                "address": EKUBO_CORE,
+                "effective_cost_wad": "1157200000000000000",
+                "fee_u64": "9223372036854775",
+                "fixed_sqrt_ratio_x128": str(ek_fixed),
+                "liquidity": str(ek_liqs[0]),
+                "orientation": "eth_reth",
+                "pool_id": EKUBO_DIRECT_POOL_ID,
+                "spot_rate_wad": "1156600000000000000",
+                "sqrt_ratio_raw": str(ek_raw),
+                "status": "ok",
+                "tick": ek_tick,
+                "tick_spacing": 1_000,
+                "usable": True,
+                "venue": EKUBO_ETH_RETH_VENUE,
+            }
+        ],
+        "tick_deltas_by_venue": {EKUBO_ETH_RETH_VENUE: ek_deltas},
+    }
+    probe["report_sha256"] = compute_probe_report_sha256(probe)
+
+    ws_ek_tick = -216_750
+    ws_ek_raw = _encode_ekubo_raw_mid(ws_ek_tick)
+    ws_ek_fixed = ekubo_to_fixed_x128(ws_ek_raw)
+    ws_ek_lower = (ws_ek_tick // 100) * 100
+    ws_ek_liqs = [(80_000 + i * 5_000) * WAD for i in range(16)]
+    ws_ek_ticks: list[dict[str, Any]] = []
+    for i in range(16):
+        l_above = ws_ek_liqs[i]
+        l_below = ws_ek_liqs[i + 1] if i + 1 < 16 else 0
+        ws_ek_ticks.append(
+            {
+                "tick": ws_ek_lower - i * 100,
+                "liquidity_net": l_above - l_below,
+                "initialized": True,
+            }
+        )
+    ek_state: dict[str, Any] = {
+        "pool_id": q2.EKUBO_ETH_WSTETH_POOL_ID,
+        "venue": q2.EKUBO_ETH_WSTETH_VENUE,
+        "protocol": "ekubo",
+        "address": EKUBO_CORE,
+        "orientation": "eth_wsteth",
+        "token0": ZERO_ADDRESS,
+        "token1": WSTETH_TOKEN,
+        "pool_config": q2.EKUBO_ETH_WSTETH_POOL_CONFIG,
+        "tick_spacing": q2.EKUBO_ETH_WSTETH_TICK_SPACING,
+        "fee_u64": q2.EKUBO_ETH_WSTETH_FEE_U64,
+        "sqrt_ratio_raw": str(ws_ek_raw),
+        "fixed_sqrt_ratio_x128": str(ws_ek_fixed),
+        "tick": ws_ek_tick,
+        "liquidity": str(ws_ek_liqs[0]),
+        "usable": True,
+        "status": "ok",
+    }
+
+    primary_proto = 102_425
+    primary_swap_fee = calculate_univ4_swap_fee(
+        q2.UNIV4_WSTETH_RETH_PRIMARY_LP_FEE, primary_proto, zero_for_one=True
+    )
+    v4_liqs = [max(5_000 * WAD, (120_000 - i * 3_500) * WAD) for i in range(30)]
+    v4_prim_ticks: list[TickLiquidityDelta] = []
+    for i in range(30):
+        l_above = v4_liqs[i]
+        l_below = v4_liqs[i + 1] if i + 1 < 30 else 0
+        v4_prim_ticks.append(TickLiquidityDelta(tick=654 - i * 2, liquidity_net=l_above - l_below))
+    assert len(v4_prim_ticks) == 30
+
+    v4_primary: dict[str, Any] = {
+        "pool_id": q2.UNIV4_WSTETH_RETH_PRIMARY_POOL_ID,
+        "venue": q2.UNIV4_WSTETH_RETH_PRIMARY_VENUE,
+        "protocol": "univ4",
+        "address": UNIV4_POOL_MANAGER,
+        "orientation": "wsteth_reth",
+        "currency0": WSTETH_TOKEN,
+        "currency1": RETH_TOKEN,
+        "hooks": ZERO_ADDRESS,
+        "lp_fee_pips": q2.UNIV4_WSTETH_RETH_PRIMARY_LP_FEE,
+        "fee_pips": q2.UNIV4_WSTETH_RETH_PRIMARY_LP_FEE,
+        "protocol_fee": primary_proto,
+        "swap_fee_pips": primary_swap_fee,
+        "tick_spacing": q2.UNIV4_WSTETH_RETH_PRIMARY_TICK_SPACING,
+        "sqrt_price_x96": "81864668802076715727670314381",
+        "tick": 654,
+        "liquidity": str(v4_liqs[0]),
+        "usable": True,
+        "status": "ok",
+    }
+    secondary_proto = 1_638_800
+    secondary_swap_fee = calculate_univ4_swap_fee(
+        q2.UNIV4_WSTETH_RETH_SECONDARY_LP_FEE, secondary_proto, zero_for_one=True
+    )
+    v4_secondary: dict[str, Any] = {
+        "pool_id": q2.UNIV4_WSTETH_RETH_SECONDARY_POOL_ID,
+        "venue": q2.UNIV4_WSTETH_RETH_SECONDARY_VENUE,
+        "protocol": "univ4",
+        "address": UNIV4_POOL_MANAGER,
+        "orientation": "wsteth_reth",
+        "currency0": WSTETH_TOKEN,
+        "currency1": RETH_TOKEN,
+        "hooks": ZERO_ADDRESS,
+        "lp_fee_pips": q2.UNIV4_WSTETH_RETH_SECONDARY_LP_FEE,
+        "fee_pips": q2.UNIV4_WSTETH_RETH_SECONDARY_LP_FEE,
+        "protocol_fee": secondary_proto,
+        "swap_fee_pips": secondary_swap_fee,
+        "tick_spacing": q2.UNIV4_WSTETH_RETH_SECONDARY_TICK_SPACING,
+        "sqrt_price_x96": "81878401383083203901138180977",
+        "tick": 658,
+        "liquidity": str(8_000 * WAD),
+        "usable": True,
+        "status": "ok",
+    }
+    pools = seal_wsteth_pools_snapshot(
+        ekubo_eth_wsteth_pool=ek_state,
+        univ4_wsteth_reth_pools=[v4_primary, v4_secondary],
+        ekubo_eth_wsteth_ticks=ws_ek_ticks,
+        univ4_wsteth_reth_ticks_by_pool={
+            q2.UNIV4_WSTETH_RETH_PRIMARY_POOL_ID: v4_prim_ticks,
+            q2.UNIV4_WSTETH_RETH_SECONDARY_POOL_ID: [
+                TickLiquidityDelta(tick=650, liquidity_net=4_000 * WAD),
+                TickLiquidityDelta(tick=625, liquidity_net=2_000 * WAD),
+                TickLiquidityDelta(tick=600, liquidity_net=2_000 * WAD),
+            ],
+        },
+        block_number=26_748_313,
+        block_hash="0x" + "ab" * 32,
+    )
+    return probe, pools
+
+
+def test_rust_vs_python_0_wei_parity_32_ekubo_30_univ4_multitick_and_latency(
+    bridge: FastpathBridge,
+) -> None:
+    """Verify 0-wei bit-exact parity, canonical SHA-256 & sub-ms release FFI latency
+    on a 32-Ekubo-tick + 30-UniV4-tick multi-tick snapshot (single-cell 72 ETH + 30-cell matrix).
+    """
+    probe, pools = _make_32_ekubo_30_univ4_fixtures()
+
+    # 1. Exact 0-wei parity on single-cell 72 ETH @ 0.05 Gwei and full 30-cell matrix.
+    rust_1cell = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=(72 * WAD,),
+        base_fees_wei=(50_000_000,),
+        verify_python_parity=True,
+    )
+    py_1cell = analyze_dual_deep_whale_splits(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=(72 * WAD,),
+        base_fees_wei=(50_000_000,),
+    )
+    _assert_no_floats(rust_1cell)
+    _assert_locked_flags(rust_1cell)
+    _assert_locked_flags(rust_1cell["summary"])
+    assert rust_1cell["capacity_diagnostics"] == py_1cell["capacity_diagnostics"]
+    assert rust_1cell["per_surge_results"] == py_1cell["per_surge_results"]
+    assert rust_1cell["summary"] == py_1cell["summary"]
+    body_1 = {k: v for k, v in rust_1cell.items() if k != "result_sha256"}
+    assert sha256_hex(canonical_json(body_1)) == rust_1cell["result_sha256"]
+    reg_1 = rust_1cell["per_surge_results"][0]["regimes"][0]
+    assert reg_1["winner_deployable_today"] == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    assert reg_1["strategies"][STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]["ekubo_ticks_crossed"] >= 3
+
+    rust_30cell = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=DEFAULT_SURGE_DEPOSITS_ETH_WEI,
+        base_fees_wei=DEFAULT_BASE_FEES_WEI,
+        verify_python_parity=True,
+    )
+    py_30cell = analyze_dual_deep_whale_splits(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=DEFAULT_SURGE_DEPOSITS_ETH_WEI,
+        base_fees_wei=DEFAULT_BASE_FEES_WEI,
+    )
+    _assert_no_floats(rust_30cell)
+    _assert_locked_flags(rust_30cell)
+    assert rust_30cell["capacity_diagnostics"] == py_30cell["capacity_diagnostics"]
+    assert rust_30cell["per_surge_results"] == py_30cell["per_surge_results"]
+    assert rust_30cell["summary"] == py_30cell["summary"]
+    body_30 = {k: v for k, v in rust_30cell.items() if k != "result_sha256"}
+    assert sha256_hex(canonical_json(body_30)) == rust_30cell["result_sha256"]
+
+    # Order-invariance check on full 30-cell matrix.
+    rust_30cell_rev = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=tuple(reversed(DEFAULT_SURGE_DEPOSITS_ETH_WEI)),
+        base_fees_wei=tuple(reversed(DEFAULT_BASE_FEES_WEI)),
+    )
+    assert rust_30cell_rev["result_sha256"] == rust_30cell["result_sha256"]
+
+    # 2. Release-mode pure C-FFI latency regression assertions (single-cell & 30-cell).
+    if "release" not in bridge.lib_path.parts:
+        return
+
+    raw_fn = bridge._eval_reth_dual_deep_2tx_fn
+    assert raw_fn is not None
+
+    def _measure_ffi_median_ms(
+        surges: tuple[int, ...],
+        fees: tuple[int, ...],
+        expected_sha: str,
+        runs: int = 25,
+    ) -> float:
+        wire = build_rust_dual_deep_2tx_request(
+            cl_probe=probe,
+            wsteth_pools=pools,
+            surge_deposits_eth_wei=surges,
+            base_fees_wei=fees,
+        )
+        sanitized = _sanitize_reth_dual_deep_2tx_value(wire, "request")
+        raw_bytes = json.dumps(sanitized, separators=(",", ":")).encode("utf-8")
+        # Warmup and verify ok + exact sha256.
+        for _ in range(30):
+            ptr = raw_fn(raw_bytes)
+            assert ptr
+            try:
+                out_bytes = ctypes.cast(ptr, ctypes.c_char_p).value
+            finally:
+                bridge._free_fn(ptr)
+            assert out_bytes is not None
+        parsed = json.loads(out_bytes)
+        assert parsed["ok"] is True
+        assert parsed["result"]["result_sha256"] == expected_sha
+
+        timings_ns: list[int] = []
+        for _ in range(runs):
+            t0 = time.perf_counter_ns()
+            ptr = raw_fn(raw_bytes)
+            assert ptr
+            try:
+                _ = ctypes.cast(ptr, ctypes.c_char_p).value
+            finally:
+                bridge._free_fn(ptr)
+            timings_ns.append(time.perf_counter_ns() - t0)
+        return statistics.median(timings_ns) / 1_000_000.0
+
+    ffi_1cell_ms = _measure_ffi_median_ms((72 * WAD,), (50_000_000,), rust_1cell["result_sha256"])
+    ffi_30cell_ms = _measure_ffi_median_ms(
+        DEFAULT_SURGE_DEPOSITS_ETH_WEI,
+        DEFAULT_BASE_FEES_WEI,
+        rust_30cell["result_sha256"],
+    )
+    assert ffi_1cell_ms < 1.0, (
+        f"expected single-cell 72 ETH pure Rust FFI p50 < 1.0 ms, got {ffi_1cell_ms:.3f} ms"
+    )
+    assert ffi_30cell_ms < 2.5, (
+        f"expected 30-cell matrix pure Rust FFI p50 < 2.5 ms, got {ffi_30cell_ms:.3f} ms"
+    )

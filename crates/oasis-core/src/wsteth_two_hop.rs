@@ -271,7 +271,7 @@ fn format_u128_into(val: u128, buf: &mut [u8]) -> usize {
 }
 
 #[inline]
-fn format_u256_into(val: U256, buf: &mut [u8]) -> usize {
+pub(crate) fn format_u256_into(val: U256, buf: &mut [u8]) -> usize {
     if val.0[2] == 0 && val.0[3] == 0 {
         let v128 = u128::from(val.0[0]) | (u128::from(val.0[1]) << 64);
         return format_u128_into(v128, buf);
@@ -1449,6 +1449,8 @@ struct TickSegment {
     sqrt_price_end: U256,
     sqrt_price_tick_upper: U256,
     liquidity: u128,
+    liq_div: Option<PrecompDivU128>,
+    sqrt_start_div: Option<PrecompDivU128>,
     fee_num: u128,
     fee_den: u128,
     fraction_bits: u32,
@@ -1518,6 +1520,19 @@ fn make_segment(spec: SegmentSpec) -> Result<TickSegment, WstethTwoHopError> {
         };
         (cap, full_cost)
     };
+    let liq_div = if liquidity > 0 {
+        Some(PrecompDivU128::new(liquidity))
+    } else {
+        None
+    };
+    let sqrt_start_div = if !is_ekubo {
+        sqrt_price_start
+            .to_u128()
+            .filter(|&v| v > 0)
+            .map(PrecompDivU128::new)
+    } else {
+        None
+    };
     Ok(TickSegment {
         tick_lower,
         tick_upper,
@@ -1525,6 +1540,8 @@ fn make_segment(spec: SegmentSpec) -> Result<TickSegment, WstethTwoHopError> {
         sqrt_price_end,
         sqrt_price_tick_upper,
         liquidity,
+        liq_div,
+        sqrt_start_div,
         fee_num,
         fee_den,
         fraction_bits: if is_ekubo { 128 } else { 96 },
@@ -1806,7 +1823,7 @@ const EKUBO_TICK_RATIOS_Q192: [U256; 27] = [
 
 /// Möller-Granlund Algorithm 3: exact `floor((2^128 - 1) / d) - 2^64` for normalized `d >= 2^63`.
 #[inline(always)]
-const fn reciprocal_2by1(d: u64) -> u64 {
+pub(crate) const fn reciprocal_2by1(d: u64) -> u64 {
     let d32 = (d >> 32) + 1;
     let v0 = u64::MAX / d32;
     let d128 = d as u128;
@@ -1826,7 +1843,7 @@ const fn reciprocal_2by1(d: u64) -> u64 {
 
 /// Möller-Granlund Algorithm 4: exact `(q, r)` for `((u1 << 64) | u0) / d` (`u1 < d`, `d >= 2^63`).
 #[inline(always)]
-const fn div2by1(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+pub(crate) const fn div2by1(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
     let q_wide = (v as u128) * (u1 as u128) + (((u1 as u128) << 64) | (u0 as u128));
     let mut q1 = ((q_wide >> 64) as u64).wrapping_add(1);
     let q0 = q_wide as u64;
@@ -1842,8 +1859,380 @@ const fn div2by1(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
     (q1, r)
 }
 
+/// Möller-Granlund Algorithm 6: exact `floor((2^192 - 1) / ((d1 << 64) | d0)) - 2^64`
+/// for normalized `(d1, d0)` (`d1 >= 2^63`).
 #[inline(always)]
-const fn mul_u128_limbs_to_u256(a0: u64, a1: u64, b0: u64, b1: u64) -> U256 {
+pub(crate) const fn reciprocal_3by2(d1: u64, d0: u64) -> u64 {
+    let mut v = reciprocal_2by1(d1);
+    let (mut p, c1) = d1.wrapping_mul(v).overflowing_add(d0);
+    if c1 {
+        v = v.wrapping_sub(1);
+        if p >= d1 {
+            v = v.wrapping_sub(1);
+            p = p.wrapping_sub(d1);
+        }
+        p = p.wrapping_sub(d1);
+    }
+    let t = (v as u128) * (d0 as u128);
+    let (p_sum, c2) = ((p as u128) << 64).overflowing_add(t);
+    if c2 {
+        v = v.wrapping_sub(1);
+        let d_wide = ((d1 as u128) << 64) | (d0 as u128);
+        if p_sum >= d_wide {
+            v = v.wrapping_sub(1);
+        }
+    }
+    v
+}
+
+/// Möller-Granlund Algorithm 5: exact `(q, r1, r0)` for `((u2 << 128) | (u1 << 64) | u0) / ((d1 << 64) | d0)`.
+#[inline(always)]
+pub(crate) const fn div3by2(
+    u2: u64,
+    u1: u64,
+    u0: u64,
+    d1: u64,
+    d0: u64,
+    v: u64,
+) -> (u64, u64, u64) {
+    let q_wide = (v as u128) * (u2 as u128) + (((u2 as u128) << 64) | (u1 as u128));
+    let mut q1 = (q_wide >> 64) as u64;
+    let q0 = q_wide as u64;
+    let mut r1 = u1.wrapping_sub(q1.wrapping_mul(d1));
+    let t = (d0 as u128) * (q1 as u128);
+    let r_pair = (((r1 as u128) << 64) | (u0 as u128)).wrapping_sub(t);
+    let d_pair = ((d1 as u128) << 64) | (d0 as u128);
+    let mut r = r_pair.wrapping_sub(d_pair);
+    q1 = q1.wrapping_add(1);
+    r1 = (r >> 64) as u64;
+    if r1 >= q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(d_pair);
+    }
+    if r >= d_pair {
+        q1 = q1.wrapping_add(1);
+        r = r.wrapping_sub(d_pair);
+    }
+    (q1, (r >> 64) as u64, r as u64)
+}
+
+/// Precomputed Möller-Granlund reciprocal divisor for a constant non-zero `u128`.
+#[derive(Clone, Copy, Debug)]
+enum PrecompDivU128 {
+    U64 {
+        shift: u32,
+        d_norm: u64,
+        v_recip: u64,
+    },
+    U128 {
+        shift: u32,
+        d1: u64,
+        d0: u64,
+        v_recip: u64,
+    },
+}
+
+impl PrecompDivU128 {
+    #[inline]
+    const fn new(d: u128) -> Self {
+        let hi = (d >> 64) as u64;
+        let lo = d as u64;
+        if hi == 0 {
+            let shift = lo.leading_zeros();
+            let d_norm = lo << shift;
+            Self::U64 {
+                shift,
+                d_norm,
+                v_recip: reciprocal_2by1(d_norm),
+            }
+        } else {
+            let shift = hi.leading_zeros();
+            let (d1, d0) = if shift == 0 {
+                (hi, lo)
+            } else {
+                ((hi << shift) | (lo >> (64 - shift)), lo << shift)
+            };
+            Self::U128 {
+                shift,
+                d1,
+                d0,
+                v_recip: reciprocal_3by2(d1, d0),
+            }
+        }
+    }
+
+    /// Register-only exact `ceil(([r0, r1] << fraction_bits) / d)` for `fraction_bits in {96, 128}`.
+    #[inline(always)]
+    fn ceil_div_shl_u128(self, r0: u64, r1: u64, fraction_bits: u32) -> Option<U256> {
+        if r0 == 0 && r1 == 0 {
+            return Some(U256::ZERO);
+        }
+        match self {
+            Self::U64 {
+                shift,
+                d_norm,
+                v_recip,
+            } => {
+                if fraction_bits == 96 {
+                    let a1 = r0 << 32;
+                    let a2 = (r0 >> 32) | (r1 << 32);
+                    let a3 = r1 >> 32;
+                    let (u4, u3, u2, u1) = if shift == 0 {
+                        (0u64, a3, a2, a1)
+                    } else {
+                        let rs = 64 - shift;
+                        (
+                            a3 >> rs,
+                            (a3 << shift) | (a2 >> rs),
+                            (a2 << shift) | (a1 >> rs),
+                            a1 << shift,
+                        )
+                    };
+                    if u4 < d_norm {
+                        let (q3, r) = if u4 == 0 && u3 < d_norm {
+                            (0, u3)
+                        } else {
+                            div2by1(u4, u3, d_norm, v_recip)
+                        };
+                        let (q2, r) = if r == 0 && u2 < d_norm {
+                            (0, u2)
+                        } else {
+                            div2by1(r, u2, d_norm, v_recip)
+                        };
+                        let (q1, r) = if r == 0 && u1 < d_norm {
+                            (0, u1)
+                        } else {
+                            div2by1(r, u1, d_norm, v_recip)
+                        };
+                        let (q0, r) = if r == 0 {
+                            (0, 0)
+                        } else {
+                            div2by1(r, 0, d_norm, v_recip)
+                        };
+                        let q = U256([q0, q1, q2, q3]);
+                        return if r == 0 {
+                            Some(q)
+                        } else {
+                            q.checked_add(U256::ONE)
+                        };
+                    }
+                } else if fraction_bits == 128 {
+                    let (u4, u3, u2) = if shift == 0 {
+                        (0u64, r1, r0)
+                    } else {
+                        let rs = 64 - shift;
+                        (r1 >> rs, (r1 << shift) | (r0 >> rs), r0 << shift)
+                    };
+                    if u4 < d_norm {
+                        let (q3, r) = if u4 == 0 && u3 < d_norm {
+                            (0, u3)
+                        } else {
+                            div2by1(u4, u3, d_norm, v_recip)
+                        };
+                        let (q2, r) = if r == 0 && u2 < d_norm {
+                            (0, u2)
+                        } else {
+                            div2by1(r, u2, d_norm, v_recip)
+                        };
+                        let (q1, r) = if r == 0 {
+                            (0, 0)
+                        } else {
+                            div2by1(r, 0, d_norm, v_recip)
+                        };
+                        let (q0, r) = if r == 0 {
+                            (0, 0)
+                        } else {
+                            div2by1(r, 0, d_norm, v_recip)
+                        };
+                        let q = U256([q0, q1, q2, q3]);
+                        return if r == 0 {
+                            Some(q)
+                        } else {
+                            q.checked_add(U256::ONE)
+                        };
+                    }
+                }
+            }
+            Self::U128 {
+                shift,
+                d1,
+                d0,
+                v_recip,
+            } => {
+                if fraction_bits == 96 {
+                    let a1 = r0 << 32;
+                    let a2 = (r0 >> 32) | (r1 << 32);
+                    let a3 = r1 >> 32;
+                    let (u4, u3, u2, u1) = if shift == 0 {
+                        (0u64, a3, a2, a1)
+                    } else {
+                        let rs = 64 - shift;
+                        (
+                            a3 >> rs,
+                            (a3 << shift) | (a2 >> rs),
+                            (a2 << shift) | (a1 >> rs),
+                            a1 << shift,
+                        )
+                    };
+                    if u4 < d1 {
+                        let (q2, rem1, rem0) = if u4 == 0 && (u3 < d1 || (u3 == d1 && u2 < d0)) {
+                            (0, u3, u2)
+                        } else {
+                            div3by2(u4, u3, u2, d1, d0, v_recip)
+                        };
+                        let (q1, rem1, rem0) =
+                            if rem1 == 0 && (rem0 < d1 || (rem0 == d1 && u1 < d0)) {
+                                (0, rem0, u1)
+                            } else {
+                                div3by2(rem1, rem0, u1, d1, d0, v_recip)
+                            };
+                        let (q0, rem1, rem0) =
+                            if rem1 == 0 && (rem0 < d1 || (rem0 == d1 && d0 != 0)) {
+                                (0, rem0, 0)
+                            } else {
+                                div3by2(rem1, rem0, 0, d1, d0, v_recip)
+                            };
+                        let q = U256([q0, q1, q2, 0]);
+                        return if (rem1 | rem0) == 0 {
+                            Some(q)
+                        } else {
+                            q.checked_add(U256::ONE)
+                        };
+                    }
+                } else if fraction_bits == 128 {
+                    let (u4, u3, u2) = if shift == 0 {
+                        (0u64, r1, r0)
+                    } else {
+                        let rs = 64 - shift;
+                        (r1 >> rs, (r1 << shift) | (r0 >> rs), r0 << shift)
+                    };
+                    if u4 < d1 {
+                        let (q2, rem1, rem0) = if u4 == 0 && (u3 < d1 || (u3 == d1 && u2 < d0)) {
+                            (0, u3, u2)
+                        } else {
+                            div3by2(u4, u3, u2, d1, d0, v_recip)
+                        };
+                        let (q1, rem1, rem0) =
+                            if rem1 == 0 && (rem0 < d1 || (rem0 == d1 && d0 != 0)) {
+                                (0, rem0, 0)
+                            } else {
+                                div3by2(rem1, rem0, 0, d1, d0, v_recip)
+                            };
+                        let (q0, rem1, rem0) =
+                            if rem1 == 0 && (rem0 < d1 || (rem0 == d1 && d0 != 0)) {
+                                (0, rem0, 0)
+                            } else {
+                                div3by2(rem1, rem0, 0, d1, d0, v_recip)
+                            };
+                        let q = U256([q0, q1, q2, 0]);
+                        return if (rem1 | rem0) == 0 {
+                            Some(q)
+                        } else {
+                            q.checked_add(U256::ONE)
+                        };
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Exact `ceil(num / d)` returning `Option<U256>` (zero hardware divisions).
+    #[inline]
+    fn ceil_div_u512(self, num: U512) -> Option<U256> {
+        let mut top = 8usize;
+        while top > 0 && num.0[top - 1] == 0 {
+            top -= 1;
+        }
+        if top == 0 {
+            return Some(U256::ZERO);
+        }
+        match self {
+            Self::U64 {
+                shift,
+                d_norm,
+                v_recip,
+            } => {
+                let mut u = [0u64; 9];
+                if shift == 0 {
+                    u[..top].copy_from_slice(&num.0[..top]);
+                } else {
+                    let rshift = 64 - shift;
+                    u[top] = num.0[top - 1] >> rshift;
+                    for i in (1..top).rev() {
+                        u[i] = (num.0[i] << shift) | (num.0[i - 1] >> rshift);
+                    }
+                    u[0] = num.0[0] << shift;
+                }
+                let mut r = u[top];
+                let mut q = [0u64; 8];
+                for i in (0..top).rev() {
+                    let (qi, ri) = div2by1(r, u[i], d_norm, v_recip);
+                    q[i] = qi;
+                    r = ri;
+                }
+                if (q[4] | q[5] | q[6] | q[7]) != 0 {
+                    return None;
+                }
+                let q_u256 = U256([q[0], q[1], q[2], q[3]]);
+                if r == 0 {
+                    Some(q_u256)
+                } else {
+                    q_u256.checked_add(U256::ONE)
+                }
+            }
+            Self::U128 {
+                shift,
+                d1,
+                d0,
+                v_recip,
+            } => {
+                let mut u = [0u64; 9];
+                let u_len = if shift == 0 {
+                    u[..top].copy_from_slice(&num.0[..top]);
+                    top
+                } else {
+                    let rshift = 64 - shift;
+                    let carry = num.0[top - 1] >> rshift;
+                    u[top] = carry;
+                    for i in (1..top).rev() {
+                        u[i] = (num.0[i] << shift) | (num.0[i - 1] >> rshift);
+                    }
+                    u[0] = num.0[0] << shift;
+                    if carry != 0 { top + 1 } else { top }
+                };
+                if u_len < 2 {
+                    return Some(U256::ONE);
+                }
+                let mut r1 = 0u64;
+                let mut r0 = u[u_len - 1];
+                let mut q = [0u64; 8];
+                for i in (0..(u_len - 1)).rev() {
+                    let (qi, nr1, nr0) = if r1 == 0 && (r0 < d1 || (r0 == d1 && u[i] < d0)) {
+                        (0, r0, u[i])
+                    } else {
+                        div3by2(r1, r0, u[i], d1, d0, v_recip)
+                    };
+                    q[i] = qi;
+                    r1 = nr1;
+                    r0 = nr0;
+                }
+                if (q[4] | q[5] | q[6] | q[7]) != 0 {
+                    return None;
+                }
+                let q_u256 = U256([q[0], q[1], q[2], q[3]]);
+                if (r1 | r0) == 0 {
+                    Some(q_u256)
+                } else {
+                    q_u256.checked_add(U256::ONE)
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) const fn mul_u128_limbs_to_u256(a0: u64, a1: u64, b0: u64, b1: u64) -> U256 {
     let p00 = (a0 as u128) * (b0 as u128);
     let p01 = (a0 as u128) * (b1 as u128);
     let p10 = (a1 as u128) * (b0 as u128);
@@ -1855,9 +2244,41 @@ const fn mul_u128_limbs_to_u256(a0: u64, a1: u64, b0: u64, b1: u64) -> U256 {
 }
 
 #[inline(always)]
-const fn mul_u256_to_u512_fast(a: U256, b: U256) -> U512 {
+const fn mul_u256_by_u128_to_u512(a: U256, b0: u64, b1: u64) -> U512 {
+    let mut out = [0u64; 8];
+    let mut carry = 0u128;
+    let mut i = 0;
+    while i < 4 {
+        let p = (a.0[i] as u128) * (b0 as u128) + carry;
+        out[i] = p as u64;
+        carry = p >> 64;
+        i += 1;
+    }
+    out[4] = carry as u64;
+    if b1 != 0 {
+        let mut carry_hi = 0u128;
+        let mut j = 0;
+        while j < 4 {
+            let p = (a.0[j] as u128) * (b1 as u128) + (out[j + 1] as u128) + carry_hi;
+            out[j + 1] = p as u64;
+            carry_hi = p >> 64;
+            j += 1;
+        }
+        out[5] = carry_hi as u64;
+    }
+    U512(out)
+}
+
+#[inline(always)]
+pub(crate) const fn mul_u256_to_u512_fast(a: U256, b: U256) -> U512 {
     if (a.0[2] | a.0[3] | b.0[2] | b.0[3]) == 0 {
         return mul_u128_limbs_to_u256(a.0[0], a.0[1], b.0[0], b.0[1]).to_u512();
+    }
+    if (b.0[2] | b.0[3]) == 0 {
+        return mul_u256_by_u128_to_u512(a, b.0[0], b.0[1]);
+    }
+    if (a.0[2] | a.0[3]) == 0 {
+        return mul_u256_by_u128_to_u512(b, a.0[0], a.0[1]);
     }
     mul_u256_to_u512(a, b)
 }
@@ -1885,7 +2306,7 @@ const fn mul_u192_shr192(a: U256, b: U256) -> U256 {
 /// Core base-`2^64` Knuth Algorithm D with Möller-Granlund `reciprocal_2by1` + `div2by1`.
 /// Bit-for-bit identical to `crate::u256_math::div_rem_u512`.
 #[inline]
-fn u512_div_core(
+pub(crate) fn u512_div_core(
     numerator: U512,
     divisor: U512,
     compute_remainder: bool,
@@ -2045,7 +2466,7 @@ fn u512_div_core(
 
 #[inline]
 #[must_use]
-fn u512_ceil_div_u256_fast(num: U512, den: U512) -> Option<U256> {
+pub(crate) fn u512_ceil_div_u256_fast(num: U512, den: U512) -> Option<U256> {
     let (q, _, rem_nonzero) = u512_div_core(num, den, false)?;
     let q_u256 = q.to_u256()?;
     if rem_nonzero {
@@ -2077,6 +2498,9 @@ fn u256_ceil_div_fast(num: U256, den: U256) -> Option<U256> {
     if let (Some(n128), Some(d128)) = (num.to_u128(), den.to_u128()) {
         return Some(U256::from_u128(n128.div_ceil(d128)));
     }
+    if let Some(d128) = den.to_u128() {
+        return PrecompDivU128::new(d128).ceil_div_u512(num.to_u512());
+    }
     let (q, _, rem_nonzero) = u512_div_core(num.to_u512(), den.to_u512(), false)?;
     let q_u256 = q.to_u256()?;
     if rem_nonzero {
@@ -2088,7 +2512,7 @@ fn u256_ceil_div_fast(num: U256, den: U256) -> Option<U256> {
 
 #[inline]
 #[must_use]
-fn mul_div_down_fast(a: U256, b: U256, denom: U256) -> Option<U256> {
+pub(crate) fn mul_div_down_fast(a: U256, b: U256, denom: U256) -> Option<U256> {
     if denom.is_zero() {
         return None;
     }
@@ -2107,7 +2531,7 @@ fn mul_div_down_fast(a: U256, b: U256, denom: U256) -> Option<U256> {
 
 #[inline]
 #[must_use]
-fn mul_div_up_fast(a: U256, b: U256, denom: U256) -> Option<U256> {
+pub(crate) fn mul_div_up_fast(a: U256, b: U256, denom: U256) -> Option<U256> {
     if denom.is_zero() {
         return None;
     }
@@ -2221,7 +2645,9 @@ fn uniswap_tick_to_sqrt_price_x96_fast(tick: i32) -> Result<U256, WstethTwoHopEr
 }
 
 /// Bit-exact fast Ekubo `1.000001^(tick / 2) * 2^128` using 3x3-limb mul and Knuth division.
-fn ekubo_tick_to_fixed_sqrt_ratio_x128_fast(tick: i32) -> Result<U256, WstethTwoHopError> {
+pub(crate) fn ekubo_tick_to_fixed_sqrt_ratio_x128_fast(
+    tick: i32,
+) -> Result<U256, WstethTwoHopError> {
     if !(EKUBO_MIN_TICK..=EKUBO_MAX_TICK).contains(&tick) {
         return Err(WstethTwoHopError::InvalidInput(format!(
             "tick must be in {EKUBO_MIN_TICK}..={EKUBO_MAX_TICK}, got {tick}"
@@ -2959,23 +3385,51 @@ fn tick_at_sqrt_price_bounded(
     Ok(low)
 }
 
-fn step_segment_cost(
+fn step_segment_cost_with_div(
     is_ekubo: bool,
     sqrt_start: U256,
     sqrt_next: U256,
     liquidity: u128,
     fee_num: u128,
     fee_den: u128,
+    sqrt_start_div: Option<PrecompDivU128>,
 ) -> Result<U256, WstethTwoHopError> {
     let net = if is_ekubo {
         let diff = sqrt_start
             .checked_sub(sqrt_next)
             .ok_or(WstethTwoHopError::Overflow("ekubo_sqrt_diff"))?;
-        let liq_q128 = U256([0, 0, liquidity as u64, (liquidity >> 64) as u64]);
-        let num = mul_u256_to_u512_fast(liq_q128, diff);
+        let num = if (diff.0[2] | diff.0[3]) == 0 {
+            let p = mul_u128_limbs_to_u256(
+                liquidity as u64,
+                (liquidity >> 64) as u64,
+                diff.0[0],
+                diff.0[1],
+            );
+            U512([0, 0, p.0[0], p.0[1], p.0[2], p.0[3], 0, 0])
+        } else {
+            let liq_q128 = U256([0, 0, liquidity as u64, (liquidity >> 64) as u64]);
+            mul_u256_to_u512_fast(liq_q128, diff)
+        };
         let den = mul_u256_to_u512_fast(sqrt_start, sqrt_next);
         u512_ceil_div_u256_fast(num, den)
             .ok_or(WstethTwoHopError::DivisionByZero("ekubo_step_cost_net"))?
+    } else if let Some(sd) = sqrt_start_div
+        && sqrt_next <= sqrt_start
+        && !sqrt_next.is_zero()
+        && sqrt_start.fits_bits(160)
+    {
+        let lo = liquidity as u64;
+        let hi = (liquidity >> 64) as u64;
+        let numerator1 = U256([0, lo << 32, (lo >> 32) | (hi << 32), hi >> 32]);
+        let numerator2 = sqrt_start
+            .checked_sub(sqrt_next)
+            .ok_or(WstethTwoHopError::Overflow("amount0_delta_diff"))?;
+        let prod = mul_u256_to_u512_fast(numerator1, numerator2);
+        let intermediate = sd
+            .ceil_div_u512(prod)
+            .ok_or(WstethTwoHopError::Overflow("amount0_delta_intermediate"))?;
+        u256_ceil_div_fast(intermediate, sqrt_next)
+            .ok_or(WstethTwoHopError::Overflow("amount0_delta_div"))?
     } else {
         amount0_delta_up_fast(sqrt_next, sqrt_start, liquidity)?
     };
@@ -2988,6 +3442,19 @@ fn step_segment_cost(
         .ok_or(WstethTwoHopError::Overflow("step_fee_amount"))?;
     net.checked_add(fee_amount)
         .ok_or(WstethTwoHopError::Overflow("step_total_cost"))
+}
+
+fn step_segment_cost(
+    is_ekubo: bool,
+    sqrt_start: U256,
+    sqrt_next: U256,
+    liquidity: u128,
+    fee_num: u128,
+    fee_den: u128,
+) -> Result<U256, WstethTwoHopError> {
+    step_segment_cost_with_div(
+        is_ekubo, sqrt_start, sqrt_next, liquidity, fee_num, fee_den, None,
+    )
 }
 
 struct WalkOutcome {
@@ -3003,12 +3470,14 @@ enum WalkResult {
     Unavailable(&'static str),
 }
 
-fn walk_segments_exact_out(
+#[inline(always)]
+fn walk_segments_exact_out_core(
     segments: &[TickSegment],
     amount_out_wei: U256,
     is_ekubo: bool,
     initial_ticks_crossed: usize,
     total_cost_overflowed: bool,
+    compute_final_tick: bool,
 ) -> Result<WalkResult, WstethTwoHopError> {
     if segments.is_empty() {
         return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
@@ -3024,35 +3493,48 @@ fn walk_segments_exact_out(
         if liq == 0 || amount_out_wei >= seg.step_cap {
             return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
         }
-        let shifted = amount_out_wei
-            .checked_shl(seg.fraction_bits)
-            .ok_or(WstethTwoHopError::Overflow("unverified_delta_shl"))?;
-        let delta = u256_ceil_div_fast(shifted, U256::from_u128(liq))
-            .ok_or(WstethTwoHopError::DivisionByZero("unverified_delta_div"))?;
+        let delta = if (amount_out_wei.0[2] | amount_out_wei.0[3]) == 0
+            && let Some(ld) = seg.liq_div
+            && let Some(d) =
+                ld.ceil_div_shl_u128(amount_out_wei.0[0], amount_out_wei.0[1], seg.fraction_bits)
+        {
+            d
+        } else {
+            let shifted = amount_out_wei
+                .checked_shl(seg.fraction_bits)
+                .ok_or(WstethTwoHopError::Overflow("unverified_delta_shl"))?;
+            u256_ceil_div_fast(shifted, U256::from_u128(liq))
+                .ok_or(WstethTwoHopError::DivisionByZero("unverified_delta_div"))?
+        };
         let Some(p_next) = seg.sqrt_price_start.checked_sub(delta) else {
             return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
         };
         if p_next <= seg.sqrt_price_end {
             return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
         }
-        let total_in = step_segment_cost(
+        let total_in = step_segment_cost_with_div(
             is_ekubo,
             seg.sqrt_price_start,
             p_next,
             liq,
             seg.fee_num,
             seg.fee_den,
+            seg.sqrt_start_div,
         )?;
         if total_in.is_zero() || total_in >= INT128_BOUND_U256 {
             return Ok(WalkResult::Unavailable("amount_out_of_range"));
         }
-        let final_tick = tick_at_sqrt_price_bounded(
-            p_next,
-            is_ekubo,
-            seg.tick_lower,
-            seg.tick_upper,
-            seg.sqrt_price_tick_upper,
-        )?;
+        let final_tick = if compute_final_tick {
+            tick_at_sqrt_price_bounded(
+                p_next,
+                is_ekubo,
+                seg.tick_lower,
+                seg.tick_upper,
+                seg.sqrt_price_tick_upper,
+            )?
+        } else {
+            0
+        };
         return Ok(WalkResult::Quoted(WalkOutcome {
             amount_in_wei: total_in,
             ticks_crossed: initial_ticks_crossed,
@@ -3112,11 +3594,18 @@ fn walk_segments_exact_out(
         };
         (seg.sqrt_price_end, cost)
     } else {
-        let shifted = remaining
-            .checked_shl(seg.fraction_bits)
-            .ok_or(WstethTwoHopError::Overflow("verified_delta_shl"))?;
-        let delta = u256_ceil_div_fast(shifted, U256::from_u128(seg.liquidity))
-            .ok_or(WstethTwoHopError::DivisionByZero("verified_delta_div"))?;
+        let delta = if (remaining.0[2] | remaining.0[3]) == 0
+            && let Some(ld) = seg.liq_div
+            && let Some(d) = ld.ceil_div_shl_u128(remaining.0[0], remaining.0[1], seg.fraction_bits)
+        {
+            d
+        } else {
+            let shifted = remaining
+                .checked_shl(seg.fraction_bits)
+                .ok_or(WstethTwoHopError::Overflow("verified_delta_shl"))?;
+            u256_ceil_div_fast(shifted, U256::from_u128(seg.liquidity))
+                .ok_or(WstethTwoHopError::DivisionByZero("verified_delta_div"))?
+        };
         let Some(next) = seg.sqrt_price_start.checked_sub(delta) else {
             return Ok(WalkResult::Unavailable(MULTITICK_BOUNDARY_STATUS));
         };
@@ -3128,13 +3617,14 @@ fn walk_segments_exact_out(
         {
             c
         } else {
-            step_segment_cost(
+            step_segment_cost_with_div(
                 is_ekubo,
                 seg.sqrt_price_start,
                 next,
                 seg.liquidity,
                 seg.fee_num,
                 seg.fee_den,
+                seg.sqrt_start_div,
             )?
         };
         (next, cost)
@@ -3147,7 +3637,9 @@ fn walk_segments_exact_out(
         return Ok(WalkResult::Unavailable("amount_out_of_range"));
     }
 
-    let final_tick = if p_next == seg.sqrt_price_end {
+    let final_tick = if !compute_final_tick {
+        0
+    } else if p_next == seg.sqrt_price_end {
         if seg.crosses_initialized {
             ticks_crossed += 1;
         }
@@ -3169,6 +3661,258 @@ fn walk_segments_exact_out(
         final_sqrt_price: p_next,
         segments_used,
     }))
+}
+
+fn walk_segments_exact_out(
+    segments: &[TickSegment],
+    amount_out_wei: U256,
+    is_ekubo: bool,
+    initial_ticks_crossed: usize,
+    total_cost_overflowed: bool,
+) -> Result<WalkResult, WstethTwoHopError> {
+    walk_segments_exact_out_core(
+        segments,
+        amount_out_wei,
+        is_ekubo,
+        initial_ticks_crossed,
+        total_cost_overflowed,
+        true,
+    )
+}
+
+// --------------------------------------------------------------------------- prepared reusable pool schedule
+
+/// Compact copy-value two-hop quote returned by [`PreparedWstethTwoHopPools::quote_best_exact_out`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreparedWstethQuote {
+    pub eth_in_wei: U256,
+    pub wsteth_intermediate_wei: U256,
+    pub selected_v4_venue_idx: usize,
+}
+
+/// Pre-validated and pre-segmented Ekubo (`ETH/wstETH`) + canonical Uniswap v4 (`wstETH/rETH`)
+/// pool schedules for zero-allocation repeated exact-output quoting.
+///
+/// Constructed ONCE per snapshot (validating all pool invariants, tick ordering/alignment,
+/// tick-boundary sqrt prices, combined swap fees, and prefix segment tables). Both
+/// [`Self::quote_best_exact_out`] and [`evaluate_wsteth_two_hop`] share this exact representation
+/// and the same checked integer segment stepper (`walk_segments_exact_out_core`) for guaranteed
+/// 0-wei bit-exact parity.
+pub struct PreparedWstethTwoHopPools {
+    ekubo: PreparedEkubo,
+    v4_pools: [PreparedV4; 2],
+}
+
+impl PreparedWstethTwoHopPools {
+    /// Validate and pre-build Leg 1 (Ekubo `ETH/wstETH`) and Leg 2 (canonical UniV4 `wstETH/rETH`)
+    /// tick-segment schedules ONCE.
+    pub fn new(
+        ekubo_pool: &EkuboWstethPoolInput,
+        ekubo_ticks: &[WstethTickInput],
+        v4_pools: &[UniV4WstethPoolInput],
+        v4_ticks_by_pool: &BTreeMap<String, Vec<WstethTickInput>>,
+        max_ticks_per_pool: usize,
+    ) -> Result<Self, WstethTwoHopError> {
+        if !(MIN_TICKS_PER_POOL..=MAX_TICKS_PER_POOL).contains(&max_ticks_per_pool) {
+            return Err(WstethTwoHopError::InvalidInput(format!(
+                "max_ticks must be in {MIN_TICKS_PER_POOL}..={MAX_TICKS_PER_POOL}, got {max_ticks_per_pool}"
+            )));
+        }
+
+        for pid in v4_ticks_by_pool.keys() {
+            validate_lower_hex_fixed(pid, 64, "v4_ticks_by_pool key")?;
+            if lookup_canonical_v4_pool(pid).is_none() {
+                return Err(WstethTwoHopError::InvalidInput(format!(
+                    "unknown v4 pool_id in v4_ticks_by_pool: {pid}"
+                )));
+            }
+        }
+
+        // 1. Pre-validate Ekubo Leg 1 pool and ticks ONCE.
+        let ekubo = match validate_ekubo_pool(ekubo_pool)? {
+            Some(valid_ekubo) => {
+                let parsed_ekubo_ticks = parse_initialized_ticks(
+                    valid_ekubo.tick,
+                    EKUBO_ETH_WSTETH_TICK_SPACING,
+                    valid_ekubo.liquidity,
+                    true,
+                    ekubo_ticks,
+                    max_ticks_per_pool,
+                )?;
+                build_ekubo_segments(&valid_ekubo, &parsed_ekubo_ticks)?
+            }
+            None => {
+                validate_orphan_ticks_basic(
+                    EKUBO_ETH_WSTETH_TICK_SPACING,
+                    true,
+                    ekubo_ticks,
+                    max_ticks_per_pool,
+                )?;
+                PreparedEkubo::Unavailable {
+                    fee_u64: None,
+                    status: "pool_unusable",
+                }
+            }
+        };
+
+        // 2. Group and pre-validate all canonical UniV4 Leg 2 pools ONCE (zero-alloc slot tracking).
+        let mut slot_counts = [0usize; 2];
+        let mut slot_first: [Option<&UniV4WstethPoolInput>; 2] = [None, None];
+        for pool in v4_pools {
+            validate_lower_hex_fixed(&pool.pool_id, 64, "v4_pool.pool_id")?;
+            let Some(slot_idx) = CANONICAL_V4_SPECS
+                .iter()
+                .position(|spec| spec.pool_id == pool.pool_id)
+            else {
+                return Err(WstethTwoHopError::InvalidInput(format!(
+                    "unknown_pool: {}",
+                    pool.pool_id
+                )));
+            };
+            if slot_counts[slot_idx] == 0 {
+                slot_first[slot_idx] = Some(pool);
+            }
+            slot_counts[slot_idx] += 1;
+        }
+
+        let mut prepared_v4 = [
+            PreparedV4::Missing(CANONICAL_V4_SPECS[0]),
+            PreparedV4::Missing(CANONICAL_V4_SPECS[1]),
+        ];
+        for (slot_idx, &spec) in CANONICAL_V4_SPECS.iter().enumerate() {
+            let ticks_for_pool = v4_ticks_by_pool
+                .get(spec.pool_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            prepared_v4[slot_idx] = match (slot_counts[slot_idx], slot_first[slot_idx]) {
+                (0, _) => {
+                    validate_orphan_ticks_basic(
+                        spec.tick_spacing,
+                        false,
+                        ticks_for_pool,
+                        max_ticks_per_pool,
+                    )?;
+                    PreparedV4::Missing(spec)
+                }
+                (1, Some(single)) => {
+                    let (_, validated_opt) = validate_univ4_pool(single)?;
+                    match validated_opt {
+                        Some(valid_v4) => {
+                            let parsed_ticks = parse_initialized_ticks(
+                                valid_v4.tick,
+                                spec.tick_spacing,
+                                valid_v4.liquidity,
+                                false,
+                                ticks_for_pool,
+                                max_ticks_per_pool,
+                            )?;
+                            build_univ4_segments(&valid_v4, &parsed_ticks)?
+                        }
+                        None => {
+                            validate_orphan_ticks_basic(
+                                spec.tick_spacing,
+                                false,
+                                ticks_for_pool,
+                                max_ticks_per_pool,
+                            )?;
+                            PreparedV4::Unavailable {
+                                spec,
+                                swap_fee: None,
+                                status: "pool_unusable",
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    validate_orphan_ticks_basic(
+                        spec.tick_spacing,
+                        false,
+                        ticks_for_pool,
+                        max_ticks_per_pool,
+                    )?;
+                    PreparedV4::Duplicate(spec)
+                }
+            };
+        }
+
+        Ok(Self {
+            ekubo,
+            v4_pools: prepared_v4,
+        })
+    }
+
+    /// Resolve a canonical Leg 2 venue name from its `selected_v4_venue_idx` without allocation.
+    #[inline]
+    #[must_use]
+    pub fn venue_name(&self, idx: usize) -> &'static str {
+        CANONICAL_V4_SPECS.get(idx).map_or("", |spec| spec.venue)
+    }
+
+    /// Zero-allocation exact-output best two-hop quote across canonical UniV4 Leg 2 pools +
+    /// Ekubo Leg 1, matching [`evaluate_wsteth_two_hop`] to 0 wei and preserving deterministic
+    /// tie-breaking (strictly smaller `eth_in_wei` wins; ties keep canonical slot 0 before 1).
+    #[inline]
+    pub fn quote_best_exact_out(
+        &self,
+        reth_out_wei: U256,
+    ) -> Result<Option<PreparedWstethQuote>, WstethTwoHopError> {
+        if reth_out_wei.is_zero() || reth_out_wei >= INT128_BOUND_U256 {
+            return Ok(None);
+        }
+
+        let mut best: Option<PreparedWstethQuote> = None;
+        for (slot_idx, prep) in self.v4_pools.iter().enumerate() {
+            let PreparedV4::Ready {
+                segments: v4_segments,
+                init_crossed: v4_init_crossed,
+                total_cost_overflowed: v4_overflowed,
+                ..
+            } = prep
+            else {
+                continue;
+            };
+            let WalkResult::Quoted(leg2) = walk_segments_exact_out_core(
+                v4_segments,
+                reth_out_wei,
+                false,
+                *v4_init_crossed,
+                *v4_overflowed,
+                false,
+            )?
+            else {
+                continue;
+            };
+            let wsteth_intermediate = leg2.amount_in_wei;
+            let PreparedEkubo::Ready {
+                segments: ek_segments,
+                init_crossed: ek_init_crossed,
+                total_cost_overflowed: ek_overflowed,
+            } = &self.ekubo
+            else {
+                continue;
+            };
+            let WalkResult::Quoted(leg1) = walk_segments_exact_out_core(
+                ek_segments,
+                wsteth_intermediate,
+                true,
+                *ek_init_crossed,
+                *ek_overflowed,
+                false,
+            )?
+            else {
+                continue;
+            };
+            let eth_in = leg1.amount_in_wei;
+            if best.is_none_or(|cur| eth_in < cur.eth_in_wei) {
+                best = Some(PreparedWstethQuote {
+                    eth_in_wei: eth_in,
+                    wsteth_intermediate_wei: wsteth_intermediate,
+                    selected_v4_venue_idx: slot_idx,
+                });
+            }
+        }
+        Ok(best)
+    }
 }
 
 // --------------------------------------------------------------------------- gas break-even evaluator
@@ -3716,119 +4460,14 @@ pub fn evaluate_wsteth_two_hop(
         )));
     }
 
-    for pid in req.v4_ticks_by_pool.keys() {
-        validate_lower_hex_fixed(pid, 64, "v4_ticks_by_pool key")?;
-        if lookup_canonical_v4_pool(pid).is_none() {
-            return Err(WstethTwoHopError::InvalidInput(format!(
-                "unknown v4 pool_id in v4_ticks_by_pool: {pid}"
-            )));
-        }
-    }
-
-    // 1. Pre-validate Ekubo Leg 1 pool and ticks ONCE.
-    let prepared_ekubo = match validate_ekubo_pool(&req.ekubo_pool)? {
-        Some(valid_ekubo) => {
-            let parsed_ekubo_ticks = parse_initialized_ticks(
-                valid_ekubo.tick,
-                EKUBO_ETH_WSTETH_TICK_SPACING,
-                valid_ekubo.liquidity,
-                true,
-                &req.ekubo_ticks,
-                req.max_ticks,
-            )?;
-            build_ekubo_segments(&valid_ekubo, &parsed_ekubo_ticks)?
-        }
-        None => {
-            validate_orphan_ticks_basic(
-                EKUBO_ETH_WSTETH_TICK_SPACING,
-                true,
-                &req.ekubo_ticks,
-                req.max_ticks,
-            )?;
-            PreparedEkubo::Unavailable {
-                fee_u64: None,
-                status: "pool_unusable",
-            }
-        }
-    };
-
-    // 2. Group and pre-validate all canonical UniV4 Leg 2 pools ONCE (zero-alloc slot tracking).
-    let mut slot_counts = [0usize; 2];
-    let mut slot_first: [Option<&UniV4WstethPoolInput>; 2] = [None, None];
-    for pool in &req.v4_pools {
-        validate_lower_hex_fixed(&pool.pool_id, 64, "v4_pool.pool_id")?;
-        let Some(slot_idx) = CANONICAL_V4_SPECS
-            .iter()
-            .position(|spec| spec.pool_id == pool.pool_id)
-        else {
-            return Err(WstethTwoHopError::InvalidInput(format!(
-                "unknown_pool: {}",
-                pool.pool_id
-            )));
-        };
-        if slot_counts[slot_idx] == 0 {
-            slot_first[slot_idx] = Some(pool);
-        }
-        slot_counts[slot_idx] += 1;
-    }
-
-    let mut prepared_v4: Vec<PreparedV4> = Vec::with_capacity(CANONICAL_V4_SPECS.len());
-    for (slot_idx, &spec) in CANONICAL_V4_SPECS.iter().enumerate() {
-        let ticks_for_pool = req
-            .v4_ticks_by_pool
-            .get(spec.pool_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        match (slot_counts[slot_idx], slot_first[slot_idx]) {
-            (0, _) => {
-                validate_orphan_ticks_basic(
-                    spec.tick_spacing,
-                    false,
-                    ticks_for_pool,
-                    req.max_ticks,
-                )?;
-                prepared_v4.push(PreparedV4::Missing(spec));
-            }
-            (1, Some(single)) => {
-                let (_, validated_opt) = validate_univ4_pool(single)?;
-                match validated_opt {
-                    Some(valid_v4) => {
-                        let parsed_ticks = parse_initialized_ticks(
-                            valid_v4.tick,
-                            spec.tick_spacing,
-                            valid_v4.liquidity,
-                            false,
-                            ticks_for_pool,
-                            req.max_ticks,
-                        )?;
-                        prepared_v4.push(build_univ4_segments(&valid_v4, &parsed_ticks)?);
-                    }
-                    None => {
-                        validate_orphan_ticks_basic(
-                            spec.tick_spacing,
-                            false,
-                            ticks_for_pool,
-                            req.max_ticks,
-                        )?;
-                        prepared_v4.push(PreparedV4::Unavailable {
-                            spec,
-                            swap_fee: None,
-                            status: "pool_unusable",
-                        });
-                    }
-                }
-            }
-            _ => {
-                validate_orphan_ticks_basic(
-                    spec.tick_spacing,
-                    false,
-                    ticks_for_pool,
-                    req.max_ticks,
-                )?;
-                prepared_v4.push(PreparedV4::Duplicate(spec));
-            }
-        }
-    }
+    // 1-2. Pre-validate Ekubo Leg 1 + canonical UniV4 Leg 2 pools & ticks ONCE via PreparedWstethTwoHopPools.
+    let prepared = PreparedWstethTwoHopPools::new(
+        &req.ekubo_pool,
+        &req.ekubo_ticks,
+        &req.v4_pools,
+        &req.v4_ticks_by_pool,
+        req.max_ticks,
+    )?;
 
     // 3. Evaluate all sizes in one pass over the prebuilt segment schedules.
     let atomic_gas = req.atomic_gas_used.unwrap_or(DEFAULT_ATOMIC_TWO_HOP_GAS);
@@ -3853,10 +4492,10 @@ pub fn evaluate_wsteth_two_hop(
         let mut quoted_count = 0usize;
         let mut saw_boundary = false;
 
-        for (slot_idx, prep) in prepared_v4.iter().enumerate() {
+        for (slot_idx, prep) in prepared.v4_pools.iter().enumerate() {
             let pid = CANONICAL_V4_SPECS[slot_idx].pool_id;
             let quote = evaluate_pair_for_size(
-                &prepared_ekubo,
+                &prepared.ekubo,
                 prep,
                 size_wei,
                 req.exchange_rate_wad,
@@ -4926,5 +5565,237 @@ mod tests {
             };
             assert_eq!(neg_s.to_dec_string(), expected_neg);
         }
+        // 5. PrecompDivU128 exact bit-for-bit parity against div_rem_u512 across u64 & u128 divisors.
+        let divs: [u128; 10] = [
+            1,
+            3,
+            (1u128 << 63) - 1,
+            1u128 << 63,
+            u64::MAX as u128,
+            (u64::MAX as u128) + 1,
+            22_736_421_999_769_337_835_184,
+            81_864_668_802_076_715_727_670_314_381,
+            (1u128 << 127) + 123_456_789,
+            u128::MAX,
+        ];
+        let rems: [u128; 7] = [
+            0,
+            1,
+            999_999_999_999_999_999,
+            72 * WAD,
+            120 * WAD,
+            u64::MAX as u128,
+            (1u128 << 127) - 1,
+        ];
+        for &d in &divs {
+            let pd = PrecompDivU128::new(d);
+            let d_u512 = U512::from_u128(d);
+            for &r in &rems {
+                let r_u256 = U256::from_u128(r);
+                for bits in [96u32, 128u32] {
+                    if let Some(got) = pd.ceil_div_shl_u128(r_u256.0[0], r_u256.0[1], bits) {
+                        let num = r_u256.to_u512().checked_shl(bits).unwrap();
+                        let (q_ref, rem_ref) = div_rem_u512(num, d_u512).unwrap();
+                        let expected = if rem_ref.is_zero() {
+                            q_ref.to_u256().unwrap()
+                        } else {
+                            q_ref.to_u256().unwrap().checked_add(U256::ONE).unwrap()
+                        };
+                        assert_eq!(
+                            got, expected,
+                            "ceil_div_shl_u128(r={r}, bits={bits}, d={d})"
+                        );
+                    }
+                }
+                for mult in [U256::ONE, U256::from_u128(WAD), U256::Q96, U256::Q128] {
+                    let prod = mul_u256_to_u512(r_u256, mult);
+                    let got = pd.ceil_div_u512(prod);
+                    let (q_ref, rem_ref) = div_rem_u512(prod, d_u512).unwrap();
+                    let expected = q_ref.to_u256().and_then(|q| {
+                        if rem_ref.is_zero() {
+                            Some(q)
+                        } else {
+                            q.checked_add(U256::ONE)
+                        }
+                    });
+                    assert_eq!(got, expected, "ceil_div_u512(r={r}, mult={mult}, d={d})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_wsteth_two_hop_pools_matches_evaluate_wsteth_two_hop_zero_wei() {
+        // 1. Single-tick mainnet block 26,725,708 (including primary boundary -> secondary fallback & tie-break).
+        let ekubo = blk_26725708_ekubo();
+        let v4_pools = vec![blk_26725708_primary(), blk_26725708_secondary()];
+        let empty_v4_ticks: BTreeMap<String, Vec<WstethTickInput>> = BTreeMap::new();
+        let prepared = PreparedWstethTwoHopPools::new(
+            &ekubo,
+            &[],
+            &v4_pools,
+            &empty_v4_ticks,
+            DEFAULT_MAX_TICKS_PER_POOL,
+        )
+        .unwrap();
+
+        let sizes = vec![
+            U256::ONE,                                  // 1 wei tie -> secondary slot 0 wins
+            U256::from_u128(1_000_000_000_000_000),     // 0.001 rETH -> primary wins
+            U256::from_u128(100_000_000_000_000_000),   // 0.100 rETH -> primary wins
+            U256::from_u128(1_000_000_000_000_000_000), // 1.000 rETH -> primary boundary, secondary wins
+            U256::from_u128(5_000_000_000_000_000_000), // 5.000 rETH -> both boundary -> None
+        ];
+        let req = WstethTwoHopRequest {
+            ekubo_pool: ekubo.clone(),
+            v4_pools: v4_pools.clone(),
+            reth_out_sizes_wei: sizes.clone(),
+            ekubo_ticks: vec![],
+            v4_ticks_by_pool: empty_v4_ticks.clone(),
+            max_ticks: DEFAULT_MAX_TICKS_PER_POOL,
+            exchange_rate_wad: None,
+            gas_used: None,
+            base_fee_wei: None,
+            atomic_gas_used: None,
+            competitor_gas_used: None,
+            compact_wire: false,
+        };
+        let batch = evaluate_wsteth_two_hop(&req).unwrap();
+        for (&size, sel) in sizes.iter().zip(batch.results.iter()) {
+            let q = prepared.quote_best_exact_out(size).unwrap();
+            if sel.status == "quoted" {
+                let pq = q.expect("expected Some quote");
+                assert_eq!(Some(pq.eth_in_wei), sel.eth_in_wei);
+                assert_eq!(
+                    Some(pq.wsteth_intermediate_wei),
+                    sel.wsteth_intermediate_wei
+                );
+                assert_eq!(
+                    Some(prepared.venue_name(pq.selected_v4_venue_idx)),
+                    sel.selected_v4_venue
+                );
+            } else {
+                assert_eq!(q, None);
+            }
+        }
+        assert_eq!(prepared.quote_best_exact_out(U256::ZERO).unwrap(), None);
+        assert_eq!(
+            prepared.quote_best_exact_out(INT128_BOUND_U256).unwrap(),
+            None
+        );
+        assert_eq!(prepared.venue_name(99), "");
+
+        // 2. Multi-tick (16 Ekubo ticks + 30 UniV4 primary ticks + 3 secondary ticks) exact parity!
+        let ek_lower = ekubo.tick.div_euclid(100) * 100;
+        let ek_ticks: Vec<WstethTickInput> = (0..16)
+            .map(|i| WstethTickInput {
+                tick: ek_lower - i * 100,
+                liquidity_net: if i == 15 { ekubo.liquidity as i128 } else { 0 },
+                initialized: true,
+                liquidity_gross: None,
+            })
+            .collect();
+        let prim = w23_primary();
+        let mut v4_prim_ticks = Vec::with_capacity(30);
+        let step_drop = prim.liquidity / 30;
+        let mut rem_liq = prim.liquidity;
+        for i in 0..30 {
+            let drop = if i == 29 { rem_liq } else { step_drop };
+            rem_liq -= drop;
+            v4_prim_ticks.push(WstethTickInput {
+                tick: prim.tick - i * 2,
+                liquidity_net: drop as i128,
+                initialized: true,
+                liquidity_gross: None,
+            });
+        }
+        let sec = w23_secondary();
+        let v4_sec_ticks = vec![
+            WstethTickInput {
+                tick: 650,
+                liquidity_net: (sec.liquidity / 2) as i128,
+                initialized: true,
+                liquidity_gross: None,
+            },
+            WstethTickInput {
+                tick: 625,
+                liquidity_net: (sec.liquidity - sec.liquidity / 2) as i128,
+                initialized: true,
+                liquidity_gross: None,
+            },
+        ];
+        let mut v4_ticks_map = BTreeMap::new();
+        v4_ticks_map.insert(
+            String::from(UNIV4_WSTETH_RETH_PRIMARY_POOL_ID),
+            v4_prim_ticks,
+        );
+        v4_ticks_map.insert(
+            String::from(UNIV4_WSTETH_RETH_SECONDARY_POOL_ID),
+            v4_sec_ticks,
+        );
+        let mt_v4_pools = vec![prim, sec];
+        let prepared_mt = PreparedWstethTwoHopPools::new(
+            &ekubo,
+            &ek_ticks,
+            &mt_v4_pools,
+            &v4_ticks_map,
+            MAX_TICKS_PER_POOL,
+        )
+        .unwrap();
+        let mt_sizes: Vec<U256> = (1u128..=20).map(|k| U256::from_u128(k * 5 * WAD)).collect();
+        let mt_req = WstethTwoHopRequest {
+            ekubo_pool: ekubo.clone(),
+            v4_pools: mt_v4_pools.clone(),
+            reth_out_sizes_wei: mt_sizes.clone(),
+            ekubo_ticks: ek_ticks.clone(),
+            v4_ticks_by_pool: v4_ticks_map.clone(),
+            max_ticks: MAX_TICKS_PER_POOL,
+            exchange_rate_wad: None,
+            gas_used: None,
+            base_fee_wei: None,
+            atomic_gas_used: None,
+            competitor_gas_used: None,
+            compact_wire: false,
+        };
+        let mt_batch = evaluate_wsteth_two_hop(&mt_req).unwrap();
+        for (&size, sel) in mt_sizes.iter().zip(mt_batch.results.iter()) {
+            let q = prepared_mt.quote_best_exact_out(size).unwrap();
+            if sel.status == "quoted" {
+                let pq = q.expect("expected Some multi-tick quote");
+                assert_eq!(Some(pq.eth_in_wei), sel.eth_in_wei);
+                assert_eq!(
+                    Some(pq.wsteth_intermediate_wei),
+                    sel.wsteth_intermediate_wei
+                );
+                assert_eq!(
+                    Some(prepared_mt.venue_name(pq.selected_v4_venue_idx)),
+                    sel.selected_v4_venue
+                );
+            } else {
+                assert_eq!(q, None);
+            }
+        }
+
+        // 3. Unusable Ekubo returns Ok(None), invalid max_ticks fails closed.
+        let mut unusable_ek = ekubo;
+        unusable_ek.usable = false;
+        let prep_unusable = PreparedWstethTwoHopPools::new(
+            &unusable_ek,
+            &[],
+            &mt_v4_pools,
+            &v4_ticks_map,
+            MAX_TICKS_PER_POOL,
+        )
+        .unwrap();
+        assert_eq!(
+            prep_unusable
+                .quote_best_exact_out(U256::from_u128(WAD))
+                .unwrap(),
+            None
+        );
+        assert!(
+            PreparedWstethTwoHopPools::new(&unusable_ek, &[], &mt_v4_pools, &v4_ticks_map, 0,)
+                .is_err()
+        );
     }
 }

@@ -18,6 +18,7 @@ from oasis_agent.fastpath.opportunity_lifecycle import (
     PoolBlockObservation,
     calibrate_pool_lifecycle,
 )
+from oasis_agent.fastpath.reth_dual_deep_multiblock import aggregate_dual_deep_2tx_drills
 from oasis_agent.fastpath.reth_dual_deep_whale import analyze_dual_deep_whale_splits
 from oasis_agent.fastpath.reth_saturn_unlock_calendar import build_saturn_unlock_calendar
 from oasis_agent.fastpath.reth_split_backtest import (
@@ -51,6 +52,9 @@ from .test_probe_reth_wsteth_pools_snapshot import (
 )
 from .test_probe_reth_wsteth_pools_snapshot import (
     _MockMainnetRpc as _MockWstethMainnetRpc,
+)
+from .test_reth_dual_deep_multiblock import (
+    _build_verified_drill_report as _build_w53_verified_drill,
 )
 from .test_reth_saturn_unlock_calendar import (
     MAINNET_HEAD_SLOT as _CAL_HEAD_SLOT,
@@ -10599,6 +10603,286 @@ def test_wave52_manifest_digest_tamper_fails_closed_all_six_routes(
         tmp_path / f"radar-bad-w52-missing-{section_key}",
         report_missing,
         manifest_overrides={manifest_key: section["report_sha256"]},
+    )
+    with _radar_client(tmp_path, run_dir_missing) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def _sample_wave53_dual_deep_multiblock_cli_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build real sealed Wave 52 multiblock replay reports (preserve & review verdicts)."""
+    eth = 10**18
+    drills_preserve = [
+        _build_w53_verified_drill(
+            fork_block_number=blk,
+            per_surge_specs=[
+                {
+                    "ek_gross": (450 + b_idx * 5) * 10**15 + s_idx * 350 * 10**15,
+                    "ws_gross": (420 + b_idx * 4) * 10**15 + s_idx * 360 * 10**15,
+                    "du_gross": (485 + b_idx * 8) * 10**15 + s_idx * 425 * 10**15,
+                    "ek_gas": 210_328,
+                    "ws_gas": 301_124 + s_idx * 15_000,
+                    "tx1_gas": 210_328,
+                    "tx2_gas": 301_124 + s_idx * 15_000 + b_idx * 1_000,
+                    "ek_share_num": 45 - s_idx * 7,
+                    "du_executed": True,
+                }
+                for s_idx in range(3)
+            ],
+        )
+        for b_idx, blk in enumerate((24_700_000, 24_700_010, 24_700_025, 24_700_040))
+    ]
+    file_shas = [sha256_hex(canonical_json(d)) for d in drills_preserve]
+    mb_preserve = aggregate_dual_deep_2tx_drills(
+        drills_preserve,
+        source_file_sha256s=file_shas,
+        recommend_1tx_savings_threshold_wei=eth // 1_000,
+    )
+    mb_review = aggregate_dual_deep_2tx_drills(
+        drills_preserve[:2],
+        source_file_sha256s=None,
+        recommend_1tx_savings_threshold_wei=1,
+    )
+    return mb_preserve, mb_review
+
+
+def _valid_reth_dual_deep_multiblock(*, review_verdict: bool = False) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        mb_preserve, mb_review = _sample_wave53_dual_deep_multiblock_cli_artifacts()
+        chosen = mb_review if review_verdict else mb_preserve
+        path = tmp_dir / "mb.json"
+        path.write_bytes(canonical_json(chosen))
+        return radar_cli._ingest_reth_dual_deep_multiblock(path)
+
+
+_W53_BASE_MB = _valid_reth_dual_deep_multiblock(review_verdict=False)
+
+
+def _tamper_sum_preserving_wins(sec: dict[str, Any]) -> None:
+    sec["summary"]["dual_2tx_wins_total"] -= 1
+    sec["summary"]["none_profitable_total"] += 1
+    tot = sec["summary"]["total_cells_evaluated"]
+    sec["summary"]["dual_2tx_win_rate_bps"] = (
+        sec["summary"]["dual_2tx_wins_total"] * 10_000
+    ) // tot
+
+
+WAVE53_DUAL_DEEP_MULTIBLOCK_CORRUPT_CASES: dict[str, dict[str, Any]] = {
+    "bad_schema": _mutate_wave52_section(
+        _W53_BASE_MB,
+        lambda s: s.update({"schema": "oasis.reth-dual-deep-multiblock-replay.v99"}),
+    ),
+    "unlock_execution_eligible": _mutate_wave52_section(
+        _W53_BASE_MB, lambda s: s.update({"execution_eligible": True})
+    ),
+    "unlock_release_permitted": _mutate_wave52_section(
+        _W53_BASE_MB, lambda s: s.update({"release_permitted": True})
+    ),
+    "unlock_promotion_evaluated": _mutate_wave52_section(
+        _W53_BASE_MB, lambda s: s.update({"promotion_evaluated": True})
+    ),
+    "unlock_direct_gate": _mutate_wave52_section(
+        _W53_BASE_MB, lambda s: s.update({"counts_toward_direct_5bps_gate": True})
+    ),
+    "shadow_false": _mutate_wave52_section(
+        _W53_BASE_MB, lambda s: s.update({"shadow_only": False})
+    ),
+    "real_state_true": _mutate_wave52_section(
+        _W53_BASE_MB, lambda s: s.update({"real_state_only": True})
+    ),
+    "raw_tx_unredacted": _mutate_wave52_section(
+        _W53_BASE_MB, lambda s: s.update({"raw_signed_tx_redacted": False})
+    ),
+    "float_combined_gas_median": _mutate_wave52_section(
+        _W53_BASE_MB,
+        lambda s: s["summary"].update(
+            {"combined_gas_median": s["summary"]["combined_gas_median"] + 0.5}
+        ),
+    ),
+    "all_blocks_invariants_false": _mutate_wave52_section(
+        _W53_BASE_MB,
+        lambda s: s["summary"].update({"all_blocks_invariants_passed": False}),
+    ),
+    "bad_block_span": _mutate_wave52_section(
+        _W53_BASE_MB, lambda s: s["summary"].update({"block_span": 41})
+    ),
+    "bad_total_cells_evaluated": _mutate_wave52_section(
+        _W53_BASE_MB, lambda s: s["summary"].update({"total_cells_evaluated": 61})
+    ),
+    "bad_dual_2tx_wins_total": _mutate_wave52_section(
+        _W53_BASE_MB, lambda s: s["summary"].update({"dual_2tx_wins_total": 0})
+    ),
+    "bad_dual_2tx_wins_sum_preserving_vs_blocks": _mutate_wave52_section(
+        _W53_BASE_MB, _tamper_sum_preserving_wins
+    ),
+    "bad_dual_2tx_win_rate_bps": _mutate_wave52_section(
+        _W53_BASE_MB, lambda s: s["summary"].update({"dual_2tx_win_rate_bps": 1})
+    ),
+    "bad_worst_case_gain_exceeds_best": _mutate_wave52_section(
+        _W53_BASE_MB,
+        lambda s: s["summary"].update({"worst_case_dual_2tx_gain_wei": "9999999999999999999999"}),
+    ),
+    "bad_worst_case_gain_mismatch_blocks": _mutate_wave52_section(
+        _W53_BASE_MB,
+        lambda s: s["summary"].update({"worst_case_dual_2tx_gain_wei": "-1"}),
+    ),
+    "bad_combined_gas_median_out_of_range": _mutate_wave52_section(
+        _W53_BASE_MB,
+        lambda s: s["summary"].update(
+            {"combined_gas_median": s["summary"]["combined_gas_max"] + 1}
+        ),
+    ),
+    "bad_counterfactual_only_false": _mutate_wave52_section(
+        _W53_BASE_MB, lambda s: s["summary"].update({"counterfactual_only": False})
+    ),
+    "bad_architectural_verdict_flipped": _mutate_wave52_section(
+        _W53_BASE_MB,
+        lambda s: s["summary"].update({"architectural_verdict": "review_1tx_entrypoint"}),
+    ),
+    "bad_architectural_verdict_unknown": _mutate_wave52_section(
+        _W53_BASE_MB,
+        lambda s: s["summary"].update({"architectural_verdict": "deploy_1tx_now"}),
+    ),
+    "bad_recommend_1tx_mismatch": _mutate_wave52_section(
+        _W53_BASE_MB,
+        lambda s: s["summary"].update({"recommend_new_1tx_contract_entrypoint": True}),
+    ),
+    "bad_source_drills_digest_sha256": _mutate_wave52_section(
+        _W53_BASE_MB,
+        lambda s: s["provenance"].update({"source_drills_digest_sha256": "a" * 64}),
+    ),
+    "bad_non_ascending_blocks": _mutate_wave52_section(
+        _W53_BASE_MB,
+        lambda s: s["per_block_summaries"][1].update({"fork_block_number": 24_700_000}),
+    ),
+    "bad_extra_top_level_key": _mutate_wave52_section(
+        _W53_BASE_MB, lambda s: s.update({"unexpected_key": 1})
+    ),
+    "bad_unavailable_with_payload": {
+        "available": False,
+        "schema": _W53_BASE_MB["schema"],
+        "report_sha256": None,
+        "real_state_only": None,
+        "shadow_only": None,
+        "raw_signed_tx_redacted": None,
+        "provenance": None,
+        "per_block_summaries": None,
+        "summary": None,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    },
+}
+
+
+def test_wave53_dual_deep_multiblock_cli_to_api_all_six_routes(tmp_path: Path) -> None:
+    mb_preserve, mb_review = _sample_wave53_dual_deep_multiblock_cli_artifacts()
+    preserve_path = tmp_path / "w53_mb_preserve.json"
+    preserve_path.write_bytes(canonical_json(mb_preserve))
+    review_path = tmp_path / "w53_mb_review.json"
+    review_path.write_bytes(canonical_json(mb_review))
+
+    # 1. preserve_eip170_use_2tx (4 blocks, file sha256s populated) serves across all 6 routes.
+    run_dir = tmp_path / "radar-w53-e2e-preserve"
+    manifest = radar_cli.run_radar(
+        mode="synthetic",
+        out_dir=run_dir,
+        now_ms=NOW_MS,
+        bench_iters=5,
+        reth_dual_deep_multiblock_json=preserve_path,
+    )
+    assert manifest["reth_dual_deep_multiblock_sha256"] == mb_preserve["report_sha256"]
+
+    with _radar_client(tmp_path, run_dir) as client:
+        responses = {route: client.get(route) for route in RADAR_ROUTES}
+        for route, resp in responses.items():
+            assert resp.status_code == 200, route
+        summary_j = responses["/api/v1/radar/summary"].json()
+        engines_j = responses["/api/v1/radar/engines"].json()["engines"]
+        reth_j = responses["/api/v1/radar/reth-burn"].json()
+        key = "reth_dual_deep_multiblock"
+        assert summary_j[key] == engines_j[key] == reth_j[key]
+        sec = summary_j[key]
+        assert sec["available"] is True
+        assert sec["shadow_only"] is True
+        assert sec["real_state_only"] is False
+        assert sec["raw_signed_tx_redacted"] is True
+        assert sec["execution_eligible"] is False
+        assert sec["release_permitted"] is False
+        assert sec["promotion_evaluated"] is False
+        assert sec["counts_toward_direct_5bps_gate"] is False
+        assert sec["summary"]["blocks_evaluated_count"] == 4
+        assert sec["summary"]["block_span"] == 40
+        assert sec["summary"]["total_cells_evaluated"] == 60
+        assert sec["summary"]["architectural_verdict"] == "preserve_eip170_use_2tx"
+
+    # 2. review_1tx_entrypoint (2 blocks, source_drill_file_sha256s=None) also serves cleanly.
+    run_rev = tmp_path / "radar-w53-e2e-review"
+    radar_cli.run_radar(
+        mode="synthetic",
+        out_dir=run_rev,
+        now_ms=NOW_MS,
+        bench_iters=5,
+        reth_dual_deep_multiblock_json=review_path,
+    )
+    with _radar_client(tmp_path, run_rev) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200, route
+        reth_rev = client.get("/api/v1/radar/reth-burn").json()
+        assert reth_rev["reth_dual_deep_multiblock"]["summary"]["architectural_verdict"] == (
+            "review_1tx_entrypoint"
+        )
+        assert (
+            reth_rev["reth_dual_deep_multiblock"]["provenance"]["source_drill_file_sha256s"] is None
+        )
+
+    # 3. Legacy bundle omitting 24th artifact remains 100% backwards-compatible.
+    run_legacy = tmp_path / "radar-w53-legacy"
+    radar_cli.run_radar(mode="synthetic", out_dir=run_legacy, now_ms=NOW_MS, bench_iters=5)
+    with _radar_client(tmp_path, run_legacy) as client:
+        for route in RADAR_ROUTES:
+            assert client.get(route).status_code == 200, route
+        assert "reth_dual_deep_multiblock" not in client.get("/api/v1/radar/reth-burn").json()
+
+
+@pytest.mark.parametrize("case", sorted(WAVE53_DUAL_DEEP_MULTIBLOCK_CORRUPT_CASES))
+def test_wave53_dual_deep_multiblock_corrupt_sections_fail_closed_all_routes(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    report = _v2_report()
+    report["reth_dual_deep_multiblock"] = WAVE53_DUAL_DEEP_MULTIBLOCK_CORRUPT_CASES[case]
+    run_dir, _ = _write_radar_bundle(tmp_path / f"radar-bad-w53-mb-{case}", report)
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def test_wave53_manifest_digest_tamper_fails_closed_all_six_routes(tmp_path: Path) -> None:
+    report = _v2_report()
+    report["reth_dual_deep_multiblock"] = copy.deepcopy(_W53_BASE_MB)
+    run_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w53-man-mismatch",
+        report,
+        manifest_overrides={"reth_dual_deep_multiblock_sha256": "0" * 64},
+    )
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+    report_missing = _v2_report()
+    run_dir_missing, _ = _write_radar_bundle(
+        tmp_path / "radar-bad-w53-man-missing",
+        report_missing,
+        manifest_overrides={"reth_dual_deep_multiblock_sha256": _W53_BASE_MB["report_sha256"]},
     )
     with _radar_client(tmp_path, run_dir_missing) as client:
         for route in RADAR_ROUTES:

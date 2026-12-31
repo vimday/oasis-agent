@@ -16,6 +16,13 @@ from oasis_agent.fastpath.opportunity_lifecycle import (
     PoolBlockObservation,
     calibrate_pool_lifecycle,
 )
+from oasis_agent.fastpath.reth_dual_deep_multiblock import (
+    MULTIBLOCK_REPLAY_SCHEMA as DUAL_DEEP_MULTIBLOCK_SCHEMA,
+)
+from oasis_agent.fastpath.reth_dual_deep_multiblock import (
+    aggregate_dual_deep_2tx_drills,
+    verify_dual_deep_multiblock_replay_report,
+)
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     REPORT_SCHEMA as DUAL_DEEP_WHALE_SCHEMA,
 )
@@ -149,6 +156,9 @@ from .test_probe_reth_wsteth_pools_snapshot import (
 )
 from .test_probe_reth_wsteth_pools_snapshot import (
     _MockMainnetRpc as _MockWstethMainnetRpc,
+)
+from .test_reth_dual_deep_multiblock import (
+    _build_verified_drill_report as _build_w53_verified_drill,
 )
 from .test_reth_saturn_unlock_calendar import (
     MAINNET_HEAD_SLOT as _CAL_HEAD_SLOT,
@@ -9874,6 +9884,239 @@ def test_opportunity_radar_refuses_tampered_wave52_saturn_unlock_calendar(
             "--bench-iters",
             "5",
             "--reth-saturn-unlock-calendar-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave53_dual_deep_multiblock_reports() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build two genuine sealed Wave 52 multiblock replay reports (preserve & review verdicts)."""
+    eth = 10**18
+    drills_preserve = [
+        _build_w53_verified_drill(
+            fork_block_number=blk,
+            per_surge_specs=[
+                {
+                    "ek_gross": (450 + b_idx * 5) * 10**15 + s_idx * 350 * 10**15,
+                    "ws_gross": (420 + b_idx * 4) * 10**15 + s_idx * 360 * 10**15,
+                    "du_gross": (485 + b_idx * 8) * 10**15 + s_idx * 425 * 10**15,
+                    "ek_gas": 210_328,
+                    "ws_gas": 301_124 + s_idx * 15_000,
+                    "tx1_gas": 210_328,
+                    "tx2_gas": 301_124 + s_idx * 15_000 + b_idx * 1_000,
+                    "ek_share_num": 45 - s_idx * 7,
+                    "du_executed": True,
+                }
+                for s_idx in range(3)
+            ],
+        )
+        for b_idx, blk in enumerate((24_700_000, 24_700_010, 24_700_025, 24_700_040))
+    ]
+    file_shas = [sha256_hex(canonical_json(d)) for d in drills_preserve]
+    mb_preserve = aggregate_dual_deep_2tx_drills(
+        drills_preserve,
+        source_file_sha256s=file_shas,
+        recommend_1tx_savings_threshold_wei=eth // 1_000,
+    )
+    assert verify_dual_deep_multiblock_replay_report(mb_preserve)
+    assert mb_preserve["summary"]["architectural_verdict"] == "preserve_eip170_use_2tx"
+
+    mb_review = aggregate_dual_deep_2tx_drills(
+        drills_preserve[:2],
+        source_file_sha256s=None,
+        recommend_1tx_savings_threshold_wei=1,
+    )
+    assert verify_dual_deep_multiblock_replay_report(mb_review)
+    assert mb_review["summary"]["architectural_verdict"] == "review_1tx_entrypoint"
+    return mb_preserve, mb_review
+
+
+def test_opportunity_radar_ingests_wave53_24th_dual_deep_multiblock_artifact(
+    tmp_path: Path,
+) -> None:
+    mb_preserve, mb_review = _sample_wave53_dual_deep_multiblock_reports()
+    preserve_path = tmp_path / "dual_deep_multiblock_preserve.json"
+    preserve_path.write_bytes(canonical_json(mb_preserve))
+    review_path = tmp_path / "dual_deep_multiblock_review.json"
+    review_path.write_bytes(canonical_json(mb_review))
+
+    # 1. Ingest 24th artifact (preserve_eip170_use_2tx, 4 blocks, file sha256s populated).
+    out_dir = tmp_path / "radar-w53-preserve"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795700000000",
+            "--bench-iters",
+            "5",
+            "--reth-dual-deep-multiblock-json",
+            str(preserve_path),
+        ]
+    )
+    assert code == 0
+
+    manifest = json.loads((out_dir / "evidence_manifest.json").read_bytes())
+    report = json.loads((out_dir / "radar_report.json").read_bytes())
+    assert manifest["reth_dual_deep_multiblock_sha256"] == mb_preserve["report_sha256"]
+
+    sec = report["reth_dual_deep_multiblock"]
+    assert sec["available"] is True
+    assert sec["schema"] == DUAL_DEEP_MULTIBLOCK_SCHEMA
+    assert sec["report_sha256"] == mb_preserve["report_sha256"]
+    assert sec["shadow_only"] is True
+    assert sec["real_state_only"] is False
+    assert sec["raw_signed_tx_redacted"] is True
+    assert sec["execution_eligible"] is False
+    assert sec["release_permitted"] is False
+    assert sec["promotion_evaluated"] is False
+    assert sec["counts_toward_direct_5bps_gate"] is False
+    assert sec["provenance"]["source_drill_count"] == 4
+    assert len(sec["per_block_summaries"]) == 4
+    assert sec["summary"]["blocks_evaluated_count"] == 4
+    assert sec["summary"]["block_span"] == 40
+    assert sec["summary"]["total_cells_evaluated"] == 60
+    assert sec["summary"]["all_blocks_invariants_passed"] is True
+    assert sec["summary"]["counterfactual_only"] is True
+    assert sec["summary"]["recommend_new_1tx_contract_entrypoint"] is False
+    assert sec["summary"]["architectural_verdict"] == "preserve_eip170_use_2tx"
+
+    # 2. Ingest review_1tx_entrypoint variant (2 blocks, source_drill_file_sha256s=None).
+    out_review = tmp_path / "radar-w53-review"
+    code_rev = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_review),
+            "--now-ms",
+            "1795700000000",
+            "--bench-iters",
+            "5",
+            "--reth-dual-deep-multiblock-json",
+            str(review_path),
+        ]
+    )
+    assert code_rev == 0
+    rev_report = json.loads((out_review / "radar_report.json").read_bytes())
+    assert (
+        rev_report["reth_dual_deep_multiblock"]["provenance"]["source_drill_file_sha256s"] is None
+    )
+    assert rev_report["reth_dual_deep_multiblock"]["summary"]["architectural_verdict"] == (
+        "review_1tx_entrypoint"
+    )
+
+    # 3. Legacy omission: omitting 24th flag leaves keys absent from report & manifest.
+    out_legacy = tmp_path / "radar-w53-legacy-omitted"
+    code_legacy = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_legacy),
+            "--now-ms",
+            "1795700000000",
+            "--bench-iters",
+            "5",
+        ]
+    )
+    assert code_legacy == 0
+    legacy_manifest = json.loads((out_legacy / "evidence_manifest.json").read_bytes())
+    legacy_report = json.loads((out_legacy / "radar_report.json").read_bytes())
+    assert "reth_dual_deep_multiblock_sha256" not in legacy_manifest
+    assert "reth_dual_deep_multiblock" not in legacy_report
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "shadow_false",
+        "real_state_true",
+        "raw_tx_unredacted",
+        "float_combined_gas_median",
+        "bad_dual_2tx_wins_total",
+        "bad_architectural_verdict",
+        "bad_worst_case_gain",
+        "bad_combined_gas_median",
+        "bad_all_blocks_invariants_false",
+        "bad_counterfactual_only_false",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave53_dual_deep_multiblock(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    mb_preserve, _ = _sample_wave53_dual_deep_multiblock_reports()
+    report = copy.deepcopy(mb_preserve)
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    artifact_path = tmp_path / f"bad_w53_mb_{tamper_case}.json"
+    if tamper_case == "bad_sha256":
+        report["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(report))
+    elif tamper_case == "float_combined_gas_median":
+        raw = canonical_json(report)
+        med = report["summary"]["combined_gas_median"]
+        artifact_path.write_bytes(
+            raw.replace(
+                f'"combined_gas_median":{med}'.encode(),
+                f'"combined_gas_median":{med}.5'.encode(),
+                1,
+            )
+        )
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-dual-deep-multiblock-replay.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_release_permitted":
+            body["release_permitted"] = True
+        elif tamper_case == "unlock_promotion_evaluated":
+            body["promotion_evaluated"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "shadow_false":
+            body["shadow_only"] = False
+        elif tamper_case == "real_state_true":
+            body["real_state_only"] = True
+        elif tamper_case == "raw_tx_unredacted":
+            body["raw_signed_tx_redacted"] = False
+        elif tamper_case == "bad_dual_2tx_wins_total":
+            body["summary"]["dual_2tx_wins_total"] = 0
+        elif tamper_case == "bad_architectural_verdict":
+            body["summary"]["architectural_verdict"] = "review_1tx_entrypoint"
+        elif tamper_case == "bad_worst_case_gain":
+            body["summary"]["worst_case_dual_2tx_gain_wei"] = "999999999999999999999"
+        elif tamper_case == "bad_combined_gas_median":
+            body["summary"]["combined_gas_median"] = 999_999_999
+        elif tamper_case == "bad_all_blocks_invariants_false":
+            body["summary"]["all_blocks_invariants_passed"] = False
+        elif tamper_case == "bad_counterfactual_only_false":
+            body["summary"]["counterfactual_only"] = False
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w53_mb_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795700000000",
+            "--bench-iters",
+            "5",
+            "--reth-dual-deep-multiblock-json",
             str(artifact_path),
         ]
     )

@@ -92,6 +92,12 @@ from oasis_agent.fastpath.pool_graph import (
     PoolNode,
     TickLiquidity,
 )
+from oasis_agent.fastpath.reth_dual_deep_multiblock import (
+    MULTIBLOCK_REPLAY_SCHEMA as _DUAL_DEEP_MULTIBLOCK_SCHEMA,
+)
+from oasis_agent.fastpath.reth_dual_deep_multiblock import (
+    verify_dual_deep_multiblock_replay_report,
+)
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     REPORT_SCHEMA as _DUAL_DEEP_WHALE_SCHEMA,
 )
@@ -10767,6 +10773,107 @@ def _ingest_reth_saturn_unlock_calendar(path: Path) -> dict[str, Any]:
     }
 
 
+def _ingest_reth_dual_deep_multiblock(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth dual deep multiblock"
+    )
+    _require_nested_non_authority(doc, "reth dual deep multiblock", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth dual deep multiblock")
+    label = "reth_dual_deep_multiblock"
+    if doc.get("schema") != _DUAL_DEEP_MULTIBLOCK_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_DUAL_DEEP_MULTIBLOCK_SCHEMA!r}")
+    if not verify_dual_deep_multiblock_replay_report(doc):
+        raise ValueError(f"{label} failed fail-closed multiblock replay verification")
+
+    prov = doc["provenance"]
+    summary = doc["summary"]
+    file_shas = prov["source_drill_file_sha256s"]
+    return {
+        "available": True,
+        "schema": _DUAL_DEEP_MULTIBLOCK_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "real_state_only": False,
+        "shadow_only": True,
+        "raw_signed_tx_redacted": True,
+        "provenance": {
+            "chain_id": prov["chain_id"],
+            "source_drill_schema": prov["source_drill_schema"],
+            "source_drill_count": prov["source_drill_count"],
+            "source_drill_sha256s": list(prov["source_drill_sha256s"]),
+            "source_drill_file_sha256s": None if file_shas is None else list(file_shas),
+            "source_drills_digest_sha256": prov["source_drills_digest_sha256"],
+            "surge_deposits_eth_wei": list(prov["surge_deposits_eth_wei"]),
+            "base_fees_wei": list(prov["base_fees_wei"]),
+            "counterfactual_1tx_gas_estimate": prov["counterfactual_1tx_gas_estimate"],
+            "counterfactual_only": True,
+            "median_formula": prov["median_formula"],
+            "win_rate_bps_formula": prov["win_rate_bps_formula"],
+        },
+        "per_block_summaries": [
+            {
+                "fork_block_number": blk["fork_block_number"],
+                "fork_block_hash": blk["fork_block_hash"],
+                "source_drill_sha256": blk["source_drill_sha256"],
+                "source_drill_file_sha256": blk["source_drill_file_sha256"],
+                "hardfork": blk["hardfork"],
+                "anvil_backend": blk["anvil_backend"],
+                "exchange_rate_wad": blk["exchange_rate_wad"],
+                "surges_passed_count": blk["surges_passed_count"],
+                "dual_splits_executed_count": blk["dual_splits_executed_count"],
+                "dual_2tx_wins_count": blk["dual_2tx_wins_count"],
+                "ekubo_1tx_wins_count": blk["ekubo_1tx_wins_count"],
+                "wsteth_1tx_wins_count": blk["wsteth_1tx_wins_count"],
+                "none_profitable_count": blk["none_profitable_count"],
+                "total_cells_count": blk["total_cells_count"],
+                "dual_2tx_win_rate_bps": blk["dual_2tx_win_rate_bps"],
+                "max_dual_2tx_gain_vs_best_single_wei": blk["max_dual_2tx_gain_vs_best_single_wei"],
+                "min_dual_2tx_gain_vs_best_single_wei": blk["min_dual_2tx_gain_vs_best_single_wei"],
+                "max_counterfactual_1tx_gas_savings_wei": blk[
+                    "max_counterfactual_1tx_gas_savings_wei"
+                ],
+                "combined_gas_min": blk["combined_gas_min"],
+                "combined_gas_max": blk["combined_gas_max"],
+            }
+            for blk in doc["per_block_summaries"]
+        ],
+        "summary": {
+            "blocks_evaluated_count": summary["blocks_evaluated_count"],
+            "block_number_min": summary["block_number_min"],
+            "block_number_max": summary["block_number_max"],
+            "block_span": summary["block_span"],
+            "surge_count": summary["surge_count"],
+            "base_fee_count": summary["base_fee_count"],
+            "total_cells_evaluated": summary["total_cells_evaluated"],
+            "dual_2tx_wins_total": summary["dual_2tx_wins_total"],
+            "dual_2tx_win_rate_bps": summary["dual_2tx_win_rate_bps"],
+            "ekubo_1tx_wins_total": summary["ekubo_1tx_wins_total"],
+            "wsteth_1tx_wins_total": summary["wsteth_1tx_wins_total"],
+            "none_profitable_total": summary["none_profitable_total"],
+            "all_blocks_invariants_passed": summary["all_blocks_invariants_passed"],
+            "combined_gas_min": summary["combined_gas_min"],
+            "combined_gas_median": summary["combined_gas_median"],
+            "combined_gas_max": summary["combined_gas_max"],
+            "worst_case_dual_2tx_gain_wei": summary["worst_case_dual_2tx_gain_wei"],
+            "best_case_dual_2tx_gain_wei": summary["best_case_dual_2tx_gain_wei"],
+            "counterfactual_only": True,
+            "counterfactual_1tx_gas_estimate": summary["counterfactual_1tx_gas_estimate"],
+            "max_counterfactual_1tx_gas_savings_wei": summary[
+                "max_counterfactual_1tx_gas_savings_wei"
+            ],
+            "recommend_1tx_savings_threshold_wei": summary["recommend_1tx_savings_threshold_wei"],
+            "recommend_new_1tx_contract_entrypoint": summary[
+                "recommend_new_1tx_contract_entrypoint"
+            ],
+            "architectural_verdict": summary["architectural_verdict"],
+            "architectural_verdict_rationale": summary["architectural_verdict_rationale"],
+        },
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -10804,6 +10911,7 @@ def run_radar(
     reth_dual_deep_2tx_drill_json: Path | None = None,
     reth_wsteth_pools_snapshot_json: Path | None = None,
     reth_saturn_unlock_calendar_json: Path | None = None,
+    reth_dual_deep_multiblock_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -10925,6 +11033,11 @@ def run_radar(
         if reth_saturn_unlock_calendar_json is not None
         else None
     )
+    reth_dual_deep_multiblock_report = (
+        _ingest_reth_dual_deep_multiblock(reth_dual_deep_multiblock_json)
+        if reth_dual_deep_multiblock_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -11015,6 +11128,8 @@ def run_radar(
         report["reth_wsteth_pools_snapshot"] = reth_wsteth_pools_snapshot_report
     if reth_saturn_unlock_calendar_report is not None:
         report["reth_saturn_unlock_calendar"] = reth_saturn_unlock_calendar_report
+    if reth_dual_deep_multiblock_report is not None:
+        report["reth_dual_deep_multiblock"] = reth_dual_deep_multiblock_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -11089,6 +11204,10 @@ def run_radar(
         ]
     if reth_saturn_unlock_calendar_report is not None:
         manifest["reth_saturn_unlock_calendar_sha256"] = reth_saturn_unlock_calendar_report[
+            "report_sha256"
+        ]
+    if reth_dual_deep_multiblock_report is not None:
+        manifest["reth_dual_deep_multiblock_sha256"] = reth_dual_deep_multiblock_report[
             "report_sha256"
         ]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
@@ -11317,6 +11436,15 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-saturn-unlock-calendar.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-dual-deep-multiblock-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional pure-integer multi-block cross-regime 2-tx Osaka replay aggregation "
+            "report JSON (oasis.reth-dual-deep-multiblock-replay.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -11356,6 +11484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_dual_deep_2tx_drill_json=args.reth_dual_deep_2tx_drill_json,
             reth_wsteth_pools_snapshot_json=args.reth_wsteth_pools_snapshot_json,
             reth_saturn_unlock_calendar_json=args.reth_saturn_unlock_calendar_json,
+            reth_dual_deep_multiblock_json=args.reth_dual_deep_multiblock_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)

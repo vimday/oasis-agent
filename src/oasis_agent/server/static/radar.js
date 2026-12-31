@@ -1360,6 +1360,93 @@ const saturnCalDriftKeys = [
   "current_max_withdrawable_epoch",
   "epoch_delta",
 ];
+const dualDeepMbMinBlocks = 1;
+const dualDeepMbMaxBlocks = 32;
+const dualDeepMbMaxSurges = 16;
+const dualDeepMbMedianFormula = "odd: s[n//2]; even: (s[n//2 - 1] + s[n//2]) // 2";
+const dualDeepMbWinRateFormula = "(wins * 10000) // total";
+const dualDeepMbValidVerdicts = new Set([
+  "preserve_eip170_use_2tx",
+  "review_1tx_entrypoint",
+]);
+const dualDeepMbSectionKeys = [
+  "available",
+  "schema",
+  "report_sha256",
+  "real_state_only",
+  "shadow_only",
+  "raw_signed_tx_redacted",
+  "provenance",
+  "per_block_summaries",
+  "summary",
+  "counts_toward_direct_5bps_gate",
+  "execution_eligible",
+  "release_permitted",
+  "promotion_evaluated",
+];
+const dualDeepMbProvenanceKeys = [
+  "chain_id",
+  "source_drill_schema",
+  "source_drill_count",
+  "source_drill_sha256s",
+  "source_drill_file_sha256s",
+  "source_drills_digest_sha256",
+  "surge_deposits_eth_wei",
+  "base_fees_wei",
+  "counterfactual_1tx_gas_estimate",
+  "counterfactual_only",
+  "median_formula",
+  "win_rate_bps_formula",
+];
+const dualDeepMbBlockSummaryKeys = [
+  "fork_block_number",
+  "fork_block_hash",
+  "source_drill_sha256",
+  "source_drill_file_sha256",
+  "hardfork",
+  "anvil_backend",
+  "exchange_rate_wad",
+  "surges_passed_count",
+  "dual_splits_executed_count",
+  "dual_2tx_wins_count",
+  "ekubo_1tx_wins_count",
+  "wsteth_1tx_wins_count",
+  "none_profitable_count",
+  "total_cells_count",
+  "dual_2tx_win_rate_bps",
+  "max_dual_2tx_gain_vs_best_single_wei",
+  "min_dual_2tx_gain_vs_best_single_wei",
+  "max_counterfactual_1tx_gas_savings_wei",
+  "combined_gas_min",
+  "combined_gas_max",
+];
+const dualDeepMbSummaryKeys = [
+  "blocks_evaluated_count",
+  "block_number_min",
+  "block_number_max",
+  "block_span",
+  "surge_count",
+  "base_fee_count",
+  "total_cells_evaluated",
+  "dual_2tx_wins_total",
+  "dual_2tx_win_rate_bps",
+  "ekubo_1tx_wins_total",
+  "wsteth_1tx_wins_total",
+  "none_profitable_total",
+  "all_blocks_invariants_passed",
+  "combined_gas_min",
+  "combined_gas_median",
+  "combined_gas_max",
+  "worst_case_dual_2tx_gain_wei",
+  "best_case_dual_2tx_gain_wei",
+  "counterfactual_only",
+  "counterfactual_1tx_gas_estimate",
+  "max_counterfactual_1tx_gas_savings_wei",
+  "recommend_1tx_savings_threshold_wei",
+  "recommend_new_1tx_contract_entrypoint",
+  "architectural_verdict",
+  "architectural_verdict_rationale",
+];
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -6551,6 +6638,224 @@ function isValidSaturnUnlockCalendar(section) {
   return tr.countdown_drift_detected === (tr.countdown_drifts.length > 0);
 }
 
+function isValidOrderedTriplet(lo, med, hi, n) {
+  if (!(lo <= med && med <= hi)) return false;
+  if (n === 1 && !(lo === med && med === hi)) return false;
+  if (n === 2 && BigInt(med) !== floorDivBigInt(BigInt(lo) + BigInt(hi), 2n)) return false;
+  return true;
+}
+
+function isValidDualDeepMultiblock(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.real_state_only == null &&
+      section.shadow_only == null &&
+      section.raw_signed_tx_redacted == null &&
+      section.provenance == null &&
+      section.per_block_summaries == null &&
+      section.summary == null;
+  }
+  if (
+    !hasExactKeys(section, dualDeepMbSectionKeys) ||
+    section.schema !== "oasis.reth-dual-deep-multiblock-replay.v1" ||
+    !isSha256(section.report_sha256) ||
+    section.real_state_only !== false ||
+    section.shadow_only !== true ||
+    section.raw_signed_tx_redacted !== true
+  ) {
+    return false;
+  }
+
+  const prov = section.provenance;
+  if (
+    !hasExactKeys(prov, dualDeepMbProvenanceKeys) ||
+    prov.chain_id !== 1 ||
+    prov.source_drill_schema !== "oasis.reth-dual-deep-2tx-osaka-drill.v1" ||
+    !isPosSafeInt(prov.source_drill_count) ||
+    prov.source_drill_count < dualDeepMbMinBlocks ||
+    prov.source_drill_count > dualDeepMbMaxBlocks ||
+    !Array.isArray(prov.source_drill_sha256s) ||
+    prov.source_drill_sha256s.length !== prov.source_drill_count ||
+    !prov.source_drill_sha256s.every(isSha256) ||
+    new Set(prov.source_drill_sha256s).size !== prov.source_drill_count ||
+    (prov.source_drill_file_sha256s !== null &&
+      (!Array.isArray(prov.source_drill_file_sha256s) ||
+        prov.source_drill_file_sha256s.length !== prov.source_drill_count ||
+        !prov.source_drill_file_sha256s.every(isSha256))) ||
+    !isSha256(prov.source_drills_digest_sha256) ||
+    !isStrictlyAscendingBigIntList(prov.surge_deposits_eth_wei, posUintStrPattern) ||
+    prov.surge_deposits_eth_wei.length > dualDeepMbMaxSurges ||
+    !isStrictlyAscendingBigIntList(prov.base_fees_wei, posUintStrPattern) ||
+    !isNonNegSafeInt(prov.counterfactual_1tx_gas_estimate) ||
+    prov.counterfactual_1tx_gas_estimate < whaleOsakaDrillMinTxGas ||
+    prov.counterfactual_only !== true ||
+    prov.median_formula !== dualDeepMbMedianFormula ||
+    prov.win_rate_bps_formula !== dualDeepMbWinRateFormula
+  ) {
+    return false;
+  }
+
+  const nBlocks = prov.source_drill_count;
+  const surgeCount = prov.surge_deposits_eth_wei.length;
+  const bfCount = prov.base_fees_wei.length;
+  const cellsPerBlock = surgeCount * bfCount;
+  const totalCellsExpected = nBlocks * cellsPerBlock;
+  const cfGas = prov.counterfactual_1tx_gas_estimate;
+  const maxBf = BigInt(prov.base_fees_wei[bfCount - 1]);
+
+  const blocks = section.per_block_summaries;
+  if (!Array.isArray(blocks) || blocks.length !== nBlocks) return false;
+
+  let prevBlk = null;
+  let blkDualSum = 0;
+  let blkEkSum = 0;
+  let blkWsSum = 0;
+  let blkNoneSum = 0;
+  let blkExecSplitsSum = 0;
+  let minGainAll = null;
+  let maxGainAll = null;
+  let maxCfAll = 0n;
+  let minGasAll = null;
+  let maxGasAll = null;
+
+  for (let i = 0; i < nBlocks; i += 1) {
+    const row = blocks[i];
+    const expFsha =
+      prov.source_drill_file_sha256s === null ? null : prov.source_drill_file_sha256s[i];
+    if (
+      !hasExactKeys(row, dualDeepMbBlockSummaryKeys) ||
+      !isPosSafeInt(row.fork_block_number) ||
+      (prevBlk !== null && row.fork_block_number <= prevBlk) ||
+      typeof row.fork_block_hash !== "string" ||
+      !lowerHash32Pattern.test(row.fork_block_hash) ||
+      row.fork_block_hash === depositProbeZeroHash32 ||
+      row.source_drill_sha256 !== prov.source_drill_sha256s[i] ||
+      row.source_drill_file_sha256 !== expFsha ||
+      typeof row.hardfork !== "string" ||
+      !whaleOsakaDrillHardforks.has(row.hardfork) ||
+      typeof row.anvil_backend !== "string" ||
+      !whaleOsakaDrillBackends.has(row.anvil_backend) ||
+      typeof row.exchange_rate_wad !== "string" ||
+      !posUintStrPattern.test(row.exchange_rate_wad) ||
+      row.surges_passed_count !== surgeCount ||
+      !isPosSafeInt(row.dual_splits_executed_count) ||
+      row.dual_splits_executed_count > surgeCount ||
+      !isNonNegSafeInt(row.dual_2tx_wins_count) ||
+      !isNonNegSafeInt(row.ekubo_1tx_wins_count) ||
+      !isNonNegSafeInt(row.wsteth_1tx_wins_count) ||
+      !isNonNegSafeInt(row.none_profitable_count) ||
+      row.total_cells_count !== cellsPerBlock ||
+      row.dual_2tx_wins_count +
+        row.ekubo_1tx_wins_count +
+        row.wsteth_1tx_wins_count +
+        row.none_profitable_count !==
+        cellsPerBlock ||
+      !isBpsInt(row.dual_2tx_win_rate_bps) ||
+      BigInt(row.dual_2tx_win_rate_bps) !==
+        (BigInt(row.dual_2tx_wins_count) * 10_000n) / BigInt(cellsPerBlock) ||
+      !isSignedIntStr(row.min_dual_2tx_gain_vs_best_single_wei) ||
+      !isSignedIntStr(row.max_dual_2tx_gain_vs_best_single_wei) ||
+      !isUintStr(row.max_counterfactual_1tx_gas_savings_wei) ||
+      !isNonNegSafeInt(row.combined_gas_min) ||
+      !isNonNegSafeInt(row.combined_gas_max) ||
+      row.combined_gas_min < 2 * whaleOsakaDrillMinTxGas ||
+      row.combined_gas_min > row.combined_gas_max ||
+      (row.dual_splits_executed_count === 1 && row.combined_gas_min !== row.combined_gas_max)
+    ) {
+      return false;
+    }
+    const bGmin = BigInt(row.min_dual_2tx_gain_vs_best_single_wei);
+    const bGmax = BigInt(row.max_dual_2tx_gain_vs_best_single_wei);
+    const bCf = BigInt(row.max_counterfactual_1tx_gas_savings_wei);
+    const gasDiff = BigInt(row.combined_gas_max - cfGas);
+    const expBlkCf = gasDiff > 0n ? gasDiff * maxBf : 0n;
+    if (bGmin > bGmax || bCf !== expBlkCf) return false;
+
+    prevBlk = row.fork_block_number;
+    blkDualSum += row.dual_2tx_wins_count;
+    blkEkSum += row.ekubo_1tx_wins_count;
+    blkWsSum += row.wsteth_1tx_wins_count;
+    blkNoneSum += row.none_profitable_count;
+    blkExecSplitsSum += row.dual_splits_executed_count;
+    if (minGainAll === null || bGmin < minGainAll) minGainAll = bGmin;
+    if (maxGainAll === null || bGmax > maxGainAll) maxGainAll = bGmax;
+    if (bCf > maxCfAll) maxCfAll = bCf;
+    if (minGasAll === null || row.combined_gas_min < minGasAll) minGasAll = row.combined_gas_min;
+    if (maxGasAll === null || row.combined_gas_max > maxGasAll) maxGasAll = row.combined_gas_max;
+  }
+
+  const s = section.summary;
+  const expBmin = blocks[0].fork_block_number;
+  const expBmax = blocks[nBlocks - 1].fork_block_number;
+  if (
+    !hasExactKeys(s, dualDeepMbSummaryKeys) ||
+    s.all_blocks_invariants_passed !== true ||
+    s.counterfactual_only !== true ||
+    s.blocks_evaluated_count !== nBlocks ||
+    s.block_number_min !== expBmin ||
+    s.block_number_max !== expBmax ||
+    s.block_span !== expBmax - expBmin ||
+    s.surge_count !== surgeCount ||
+    s.base_fee_count !== bfCount ||
+    s.total_cells_evaluated !== totalCellsExpected ||
+    s.dual_2tx_wins_total !== blkDualSum ||
+    s.ekubo_1tx_wins_total !== blkEkSum ||
+    s.wsteth_1tx_wins_total !== blkWsSum ||
+    s.none_profitable_total !== blkNoneSum ||
+    s.dual_2tx_wins_total +
+      s.ekubo_1tx_wins_total +
+      s.wsteth_1tx_wins_total +
+      s.none_profitable_total !==
+      s.total_cells_evaluated ||
+    !isBpsInt(s.dual_2tx_win_rate_bps) ||
+    BigInt(s.dual_2tx_win_rate_bps) !==
+      (BigInt(s.dual_2tx_wins_total) * 10_000n) / BigInt(s.total_cells_evaluated) ||
+    s.combined_gas_min !== minGasAll ||
+    s.combined_gas_max !== maxGasAll ||
+    !isNonNegSafeInt(s.combined_gas_median) ||
+    !isValidOrderedTriplet(
+      s.combined_gas_min,
+      s.combined_gas_median,
+      s.combined_gas_max,
+      blkExecSplitsSum,
+    ) ||
+    !isSignedIntStr(s.worst_case_dual_2tx_gain_wei) ||
+    !isSignedIntStr(s.best_case_dual_2tx_gain_wei) ||
+    s.counterfactual_1tx_gas_estimate !== cfGas ||
+    !isUintStr(s.max_counterfactual_1tx_gas_savings_wei) ||
+    typeof s.recommend_1tx_savings_threshold_wei !== "string" ||
+    !posUintStrPattern.test(s.recommend_1tx_savings_threshold_wei) ||
+    typeof s.recommend_new_1tx_contract_entrypoint !== "boolean" ||
+    typeof s.architectural_verdict !== "string" ||
+    !dualDeepMbValidVerdicts.has(s.architectural_verdict) ||
+    typeof s.architectural_verdict_rationale !== "string" ||
+    s.architectural_verdict_rationale.trim() === ""
+  ) {
+    return false;
+  }
+
+  const worstWei = BigInt(s.worst_case_dual_2tx_gain_wei);
+  const bestWei = BigInt(s.best_case_dual_2tx_gain_wei);
+  const maxCfWei = BigInt(s.max_counterfactual_1tx_gas_savings_wei);
+  const threshWei = BigInt(s.recommend_1tx_savings_threshold_wei);
+  if (
+    worstWei > bestWei ||
+    worstWei !== minGainAll ||
+    bestWei !== maxGainAll ||
+    maxCfWei !== maxCfAll
+  ) {
+    return false;
+  }
+  const expRec = maxCfWei >= threshWei;
+  const expVerdict = expRec ? "review_1tx_entrypoint" : "preserve_eip170_use_2tx";
+  return (
+    s.recommend_new_1tx_contract_entrypoint === expRec &&
+    s.architectural_verdict === expVerdict
+  );
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -6573,6 +6878,7 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_dual_deep_2tx_drill", isValidDualDeep2txDrill],
     ["reth_wsteth_pools_snapshot", isValidWstethPoolsSnapshot],
     ["reth_saturn_unlock_calendar", isValidSaturnUnlockCalendar],
+    ["reth_dual_deep_multiblock", isValidDualDeepMultiblock],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -6986,6 +7292,7 @@ function renderRethBurn(rethBurn) {
   const dd2 = rethBurn.reth_dual_deep_2tx_drill ?? null;
   const wps = rethBurn.reth_wsteth_pools_snapshot ?? null;
   const suc = rethBurn.reth_saturn_unlock_calendar ?? null;
+  const ddmb = rethBurn.reth_dual_deep_multiblock ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -7006,7 +7313,8 @@ function renderRethBurn(rethBurn) {
     ddw?.available ||
     dd2?.available ||
     wps?.available ||
-    suc?.available
+    suc?.available ||
+    ddmb?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -7511,6 +7819,19 @@ function renderRethBurn(rethBurn) {
       {
         label: "Saturn-1 Unlock Calendar (Transitions)",
         value: transitionText,
+      },
+    );
+  }
+  if (ddmb?.available) {
+    const s = ddmb.summary;
+    statsCards.push(
+      {
+        label: "Dual-Deep 2-tx Multi-Block (Blocks / Win Rate)",
+        value: `${fmtInt(s.blocks_evaluated_count)} blks (span ${fmtInt(s.block_span)}: ${fmtInt(s.block_number_min)}..${fmtInt(s.block_number_max)}) · 2-tx ${fmtInt(s.dual_2tx_wins_total)}/${fmtInt(s.total_cells_evaluated)} (${formatBpsPct(s.dual_2tx_win_rate_bps)}) · verdict=${s.architectural_verdict}`,
+      },
+      {
+        label: "Dual-Deep 2-tx Multi-Block (Tail Gain / Gas / CF 1-tx)",
+        value: `tail ${formatSignedWeiToEth6(s.worst_case_dual_2tx_gain_wei)}..${formatSignedWeiToEth6(s.best_case_dual_2tx_gain_wei)} ETH · gas ${fmtInt(s.combined_gas_min)}/${fmtInt(s.combined_gas_median)}/${fmtInt(s.combined_gas_max)} · cf_1tx_max=${formatWeiToEth6(s.max_counterfactual_1tx_gas_savings_wei)} ETH (counterfactual_only=${s.counterfactual_only})`,
       },
     );
   }
@@ -8767,6 +9088,56 @@ function renderRethBurn(rethBurn) {
     } else if (suc !== null) {
       detailLines.push("Saturn-1 Unlock Calendar: Not loaded");
       tableRows.push([esc("Saturn-1 Unlock Calendar"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (ddmb?.available) {
+      const s = ddmb.summary;
+      const ddmbSummary = [
+        `blocks=${fmtInt(s.blocks_evaluated_count)} (${fmtInt(s.block_number_min)}..${fmtInt(s.block_number_max)}, span=${fmtInt(s.block_span)})`,
+        `grid=${fmtInt(s.surge_count)}x${fmtInt(s.base_fee_count)}=${fmtInt(s.total_cells_evaluated)} cells`,
+        `2tx_wins=${fmtInt(s.dual_2tx_wins_total)}/${fmtInt(s.total_cells_evaluated)} (${formatBpsPct(s.dual_2tx_win_rate_bps)})`,
+        `ekubo=${fmtInt(s.ekubo_1tx_wins_total)}, wsteth=${fmtInt(s.wsteth_1tx_wins_total)}, none=${fmtInt(s.none_profitable_total)}`,
+        `verdict=${s.architectural_verdict} (recommend_1tx=${s.recommend_new_1tx_contract_entrypoint})`,
+        `real_state_only=${ddmb.real_state_only}`,
+      ].join(" · ");
+      const ddmbEcon = [
+        `worst_2tx_gain=${formatSignedWeiToEth6(s.worst_case_dual_2tx_gain_wei)} ETH`,
+        `best_2tx_gain=${formatSignedWeiToEth6(s.best_case_dual_2tx_gain_wei)} ETH`,
+        `combined_gas_min_med_max=${fmtInt(s.combined_gas_min)}/${fmtInt(s.combined_gas_median)}/${fmtInt(s.combined_gas_max)}`,
+        `cf_1tx_save_max=${formatWeiToEth6(s.max_counterfactual_1tx_gas_savings_wei)} ETH (threshold=${formatWeiToEth6(s.recommend_1tx_savings_threshold_wei)} ETH, counterfactual_only=${s.counterfactual_only})`,
+      ].join(" · ");
+      detailLines.push(
+        `Dual-Deep 2-tx Multi-Block Replay [${shadowNonDirectBadge}] · ${ddmbSummary} · sha256=${short(ddmb.report_sha256, 12)}`
+      );
+      detailLines.push(`Dual-Deep 2-tx Multi-Block Tail, Gas & EIP-170 Verdict: ${ddmbEcon}`);
+      tableRows.push(
+        [
+          esc("Dual-Deep 2-tx Multi-Block Replay (Synthetic)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`blocks=${fmtInt(s.blocks_evaluated_count)}`),
+            badgeHtml(`2tx=${fmtInt(s.dual_2tx_wins_total)}/${fmtInt(s.total_cells_evaluated)}`),
+            badgeHtml(s.architectural_verdict),
+          ].join(" "),
+          `${esc(ddmbSummary)} · ${digestHtml(ddmb.report_sha256)}`,
+        ],
+        [
+          esc("Dual-Deep 2-tx Multi-Block Tail Gain, Gas & CF 1-tx"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`counterfactual_only=${s.counterfactual_only}`),
+            badgeHtml(`real_state_only=${ddmb.real_state_only}`),
+          ].join(" "),
+          esc(ddmbEcon),
+        ],
+      );
+    } else if (ddmb !== null) {
+      detailLines.push("Dual-Deep 2-tx Multi-Block Replay: Not loaded");
+      tableRows.push([
+        esc("Dual-Deep 2-tx Multi-Block Replay"),
+        badgeHtml("Not loaded"),
+        esc("Not loaded"),
+      ]);
     }
   }
   $("radar-reth-detail").textContent = detailLines.join("\n");

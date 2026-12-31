@@ -42,6 +42,7 @@ from .test_server_radar_api import (
     _valid_reth_campaign_closeout,
     _valid_reth_deposit_probe,
     _valid_reth_dual_deep_2tx_drill,
+    _valid_reth_dual_deep_multiblock,
     _valid_reth_dual_deep_whale,
     _valid_reth_eip4895_probe,
     _valid_reth_inflow_backtest,
@@ -5094,6 +5095,238 @@ for (const bad of badBundles) {
         cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
         text=True,
         input=json.dumps({"w52": w52_bundle, "w52Init": w52_init_bundle, "w51": w51_bundle}),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave53_dual_deep_multiblock_renders_pure_dom_and_clears_on_tamper(
+    tmp_path: Path,
+) -> None:
+    """Wave 53 24th artifact renders pure DOM (0 innerHTML) & wipes stale DOM on tamper."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    # 1. Wave 53 bundle with 24th artifact (preserve_eip170_use_2tx) alongside Wave 52 artifacts.
+    w53_report = _v2_report()
+    w53_report["reth_wsteth_pools_snapshot"] = _valid_reth_wsteth_pools_snapshot()
+    w53_report["reth_saturn_unlock_calendar"] = _valid_reth_saturn_unlock_calendar(
+        with_transitions=True
+    )
+    w53_report["reth_dual_deep_multiblock"] = _valid_reth_dual_deep_multiblock(review_verdict=False)
+    w53_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w53-preserve",
+        w53_report,
+        manifest_overrides={
+            "reth_wsteth_pools_snapshot_sha256": w53_report["reth_wsteth_pools_snapshot"][
+                "report_sha256"
+            ],
+            "reth_saturn_unlock_calendar_sha256": w53_report["reth_saturn_unlock_calendar"][
+                "report_sha256"
+            ],
+            "reth_dual_deep_multiblock_sha256": w53_report["reth_dual_deep_multiblock"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w53_dir) as client:
+        w53_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Wave 53 bundle with review_1tx_entrypoint verdict (source_drill_file_sha256s=None).
+    w53_rev_report = _v2_report()
+    w53_rev_report["reth_dual_deep_multiblock"] = _valid_reth_dual_deep_multiblock(
+        review_verdict=True
+    )
+    w53_rev_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w53-review",
+        w53_rev_report,
+        manifest_overrides={
+            "reth_dual_deep_multiblock_sha256": w53_rev_report["reth_dual_deep_multiblock"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w53_rev_dir) as client:
+        w53_rev_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Legacy Wave 52 bundle omitting the 24th artifact.
+    w52_legacy_report = _v2_report()
+    w52_legacy_report["reth_saturn_unlock_calendar"] = _valid_reth_saturn_unlock_calendar(
+        with_transitions=True
+    )
+    w52_legacy_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w53-legacy-w52",
+        w52_legacy_report,
+        manifest_overrides={
+            "reth_saturn_unlock_calendar_sha256": w52_legacy_report["reth_saturn_unlock_calendar"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w52_legacy_dir) as client:
+        w52_legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {loadRadar} from './radar.js';
+
+const {w53, w53Rev, w52Legacy} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = JSON.parse(w53['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalysts', 'portfolio', 'engines', 'catalyst-status',
+].map(text).join(' ');
+
+let bundle = w53;
+globalThis.fetch = async (path, opts) => {
+  assert.equal(opts.method || 'GET', 'GET');
+  const body = await bundle[path];
+  if (body === false) return new Response('{}', {status: 503});
+  return body == null ? new Response('{}', {status: 404}) : new Response(body);
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = JSON.parse(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = JSON.parse(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w53Pattern = new RegExp([
+  'Dual-Deep 2-tx Multi-Block \\(Blocks / Win Rate\\)',
+  'Dual-Deep 2-tx Multi-Block \\(Tail Gain / Gas / CF 1-tx\\)',
+  'Dual-Deep 2-tx Multi-Block Replay',
+].join('|'));
+
+// 1. Valid Wave 53 bundle renders KPI cards, detail lines, and table rows.
+await loadRadar();
+const stats = text('reth-stats');
+assert.match(stats, /Dual-Deep 2-tx Multi-Block \(Blocks \/ Win Rate\)/);
+assert.match(stats, /4 blks \(span 40: 24,700,000\.\.24,700,040\)/);
+assert.match(stats, /2-tx 60\/60 \(100\.00%\)/);
+assert.match(stats, /verdict=preserve_eip170_use_2tx/);
+assert.match(stats, /Dual-Deep 2-tx Multi-Block \(Tail Gain \/ Gas \/ CF 1-tx\)/);
+assert.match(stats, /counterfactual_only=true/);
+assert.match(
+  text('reth-detail'),
+  /Dual-Deep 2-tx Multi-Block Replay \[shadow_only \/ non-direct-gate\]/,
+);
+assert.match(
+  text('reth-detail'),
+  /Dual-Deep 2-tx Multi-Block Tail, Gas & EIP-170 Verdict:/,
+);
+assert.match(text('reth-gates'), /Dual-Deep 2-tx Multi-Block Replay \(Synthetic\)/);
+assert.match(text('reth-gates'), /Dual-Deep 2-tx Multi-Block Tail Gain, Gas &amp; CF 1-tx/);
+assert.match(text('reth-gates'), /preserve_eip170_use_2tx/);
+
+// 2. review_1tx_entrypoint variant renders cleanly.
+bundle = w53Rev;
+await loadRadar();
+assert.match(text('reth-stats'), /verdict=review_1tx_entrypoint/);
+assert.match(text('reth-stats'), /2 blks \(span 10: 24,700,000\.\.24,700,010\)/);
+
+// 3. Legacy Wave 52 bundle omits all Wave 53 multiblock labels.
+bundle = w52Legacy;
+await loadRadar();
+assert.doesNotMatch(details(), w53Pattern);
+
+// 4. Fail-closed tamper matrix wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => {
+    m.schema = 'oasis.reth-dual-deep-multiblock-replay.v99';
+  }),
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => { m.execution_eligible = true; }),
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => { m.release_permitted = true; }),
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => { m.promotion_evaluated = true; }),
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => {
+    m.counts_toward_direct_5bps_gate = true;
+  }),
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => { m.shadow_only = false; }),
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => { m.real_state_only = true; }),
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => { m.raw_signed_tx_redacted = false; }),
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => {
+    m.summary.dual_2tx_wins_total = 0;
+  }),
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => {
+    m.summary.architectural_verdict = 'review_1tx_entrypoint';
+  }),
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => {
+    m.summary.worst_case_dual_2tx_gain_wei = '9999999999999999999999';
+  }),
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => {
+    m.summary.combined_gas_median = m.summary.combined_gas_max + 1;
+  }),
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => {
+    m.summary.combined_gas_median = m.summary.combined_gas_median + 0.5;
+  }),
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => {
+    m.summary.counterfactual_only = false;
+  }),
+  mutateAllThree(w53, 'reth_dual_deep_multiblock', m => {
+    m.summary.all_blocks_invariants_passed = false;
+  }),
+  mutateOne(w53, 'summary', 'reth_dual_deep_multiblock', m => {
+    m.summary.architectural_verdict = 'review_1tx_entrypoint';
+  }),
+  {...w53, [rethBurnPath]: false},
+];
+for (const bad of badBundles) {
+  bundle = w53;
+  await loadRadar();
+  assert.match(text('reth-stats'), /Dual-Deep 2-tx Multi-Block \(Blocks \/ Win Rate\)/);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w53Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {"w53": w53_bundle, "w53Rev": w53_rev_bundle, "w52Legacy": w52_legacy_bundle}
+        ),
         capture_output=True,
         timeout=10,
         check=False,
