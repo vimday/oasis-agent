@@ -105,6 +105,12 @@ from oasis_agent.fastpath.reth_dual_deep_shadow import (
 from oasis_agent.fastpath.reth_dual_deep_shadow import (
     verify_dual_deep_2tx_shadow_bundle_report,
 )
+from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
+    SHADOW_MONITOR_SCHEMA as _DUAL_DEEP_SHADOW_MONITOR_SCHEMA,
+)
+from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
+    verify_dual_deep_2tx_shadow_monitor_report,
+)
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     REPORT_SCHEMA as _DUAL_DEEP_WHALE_SCHEMA,
 )
@@ -131,6 +137,12 @@ from oasis_agent.fastpath.reth_saturn_unlock_calendar import (
 )
 from oasis_agent.fastpath.reth_saturn_unlock_calendar import (
     verify_saturn_unlock_calendar_report,
+)
+from oasis_agent.fastpath.reth_saturn_unlock_watcher import (
+    WATCHER_SCHEMA as _SATURN_UNLOCK_WATCHER_SCHEMA,
+)
+from oasis_agent.fastpath.reth_saturn_unlock_watcher import (
+    verify_saturn_unlock_watcher_report,
 )
 from oasis_agent.fastpath.reth_whale_exit_split import (
     REPORT_SCHEMA as _WHALE_EXIT_SPLIT_SCHEMA,
@@ -11174,6 +11186,265 @@ def _ingest_reth_dual_deep_shadow_bundle(path: Path) -> dict[str, Any]:
     }
 
 
+def _verify_dual_deep_shadow_monitor_strict_types(doc: Mapping[str, Any], label: str) -> None:
+    """Enforce strict Python ``int`` (never ``bool``) on window/parity counters."""
+    ws = doc["window_summary"]
+    ws_int_keys = (
+        "sample_count",
+        "min_block_number",
+        "max_block_number",
+        "block_span",
+        "surge_deposit_eth_wei",
+        "bundle_capture_requests_used",
+        "head_query_requests_used",
+        "total_capture_requests_used",
+        "rpc_cost_usd_micros",
+        "dual_2tx_selected_count",
+        "ekubo_only_selected_count",
+        "wsteth_only_selected_count",
+        "other_or_none_selected_count",
+        "dual_2tx_win_rate_bps",
+    )
+    if any(type(ws[key]) is not int for key in ws_int_keys):
+        raise ValueError(f"{label}.window_summary counters must be strict ints")
+    prov = doc["provenance"]
+    if (
+        type(prov["chain_id"]) is not int
+        or type(prov["source_bundle_count"]) is not int
+        or type(prov["source_osaka_drill_count"]) is not int
+    ):
+        raise ValueError(f"{label}.provenance counters must be strict ints")
+    parity = doc["osaka_anvil_parity"]
+    for key in (
+        "supplied_drill_count",
+        "matched_block_count",
+        "unmatched_drill_count",
+        "max_anvil_parity_drift_bps",
+    ):
+        if type(parity[key]) is not int:
+            raise ValueError(f"{label}.osaka_anvil_parity.{key} must be a strict int")
+    for opt_key in (
+        "max_observed_abs_diff_wei",
+        "max_observed_abs_diff_bps_of_surge",
+        "max_observed_abs_diff_bps_of_evm_profit",
+    ):
+        val = parity[opt_key]
+        if val is not None and type(val) is not int:
+            raise ValueError(f"{label}.osaka_anvil_parity.{opt_key} must be strict int or null")
+    lt = doc["latency_telemetry"]
+    for bucket_key in ("all_samples", "hotpath_only_samples"):
+        if type(lt[bucket_key]["sample_count"]) is not int:
+            raise ValueError(f"{label}.latency_telemetry.{bucket_key}.sample_count must be int")
+
+
+def _build_dual_deep_shadow_monitor_summary(doc: Mapping[str, Any]) -> dict[str, Any]:
+    prov = doc["provenance"]
+    ws = doc["window_summary"]
+    dm = doc["drift_metrics"]
+    lt = doc["latency_telemetry"]
+    parity = doc["osaka_anvil_parity"]
+    all_lat = lt["all_samples"]
+    hp_lat = lt["hotpath_only_samples"]
+    hp_rust = hp_lat["rust_plan_us"]
+    hp_tot = hp_lat["total_compute_us"]
+    all_rust = all_lat["rust_plan_us"]
+    all_tot = all_lat["total_compute_us"]
+    return {
+        "chain_id": prov["chain_id"],
+        "monitor_capture_mode": prov["monitor_capture_mode"],
+        "sample_count": ws["sample_count"],
+        "min_block_number": ws["min_block_number"],
+        "max_block_number": ws["max_block_number"],
+        "block_span": ws["block_span"],
+        "surge_deposit_eth_wei": str(ws["surge_deposit_eth_wei"]),
+        "bundle_capture_requests_used": ws["bundle_capture_requests_used"],
+        "head_query_requests_used": ws["head_query_requests_used"],
+        "total_capture_requests_used": ws["total_capture_requests_used"],
+        "rpc_cost_usd_micros": 0,
+        "dual_2tx_selected_count": ws["dual_2tx_selected_count"],
+        "ekubo_only_selected_count": ws["ekubo_only_selected_count"],
+        "wsteth_only_selected_count": ws["wsteth_only_selected_count"],
+        "other_or_none_selected_count": ws["other_or_none_selected_count"],
+        "dual_2tx_win_rate_bps": ws["dual_2tx_win_rate_bps"],
+        "net_profit_min_wei": str(dm["net_profit_wei"]["min"]),
+        "net_profit_median_wei": str(dm["net_profit_wei"]["median"]),
+        "net_profit_max_wei": str(dm["net_profit_wei"]["max"]),
+        "net_profit_drift_range_wei": str(dm["net_profit_wei"]["drift_range_wei"]),
+        "net_profit_drift_bps": dm["net_profit_wei"]["drift_bps"],
+        "gain_vs_incumbent_min_wei": str(dm["gain_vs_incumbent_wei"]["min"]),
+        "gain_vs_incumbent_median_wei": str(dm["gain_vs_incumbent_wei"]["median"]),
+        "gain_vs_incumbent_max_wei": str(dm["gain_vs_incumbent_wei"]["max"]),
+        "ekubo_share_min_bps": dm["ekubo_share_bps"]["min"],
+        "ekubo_share_median_bps": dm["ekubo_share_bps"]["median"],
+        "ekubo_share_max_bps": dm["ekubo_share_bps"]["max"],
+        "ekubo_share_drift_bps": dm["ekubo_share_bps"]["drift_bps"],
+        "base_fee_min_wei": str(dm["base_fee_wei"]["min"]),
+        "base_fee_median_wei": str(dm["base_fee_wei"]["median"]),
+        "base_fee_max_wei": str(dm["base_fee_wei"]["max"]),
+        "exchange_rate_regime_count": dm["exchange_rate_wad"]["regime_count"],
+        "parity_verified_sample_count": lt["parity_verified_sample_count"],
+        "hotpath_sample_count": hp_lat["sample_count"],
+        "hotpath_rust_plan_p50_us": None if hp_rust is None else hp_rust["p50"],
+        "hotpath_rust_plan_p95_us": None if hp_rust is None else hp_rust["p95"],
+        "hotpath_total_compute_p50_us": None if hp_tot is None else hp_tot["p50"],
+        "hotpath_total_compute_p95_us": None if hp_tot is None else hp_tot["p95"],
+        "all_samples_rust_plan_p50_us": all_rust["p50"],
+        "all_samples_rust_plan_p95_us": all_rust["p95"],
+        "all_samples_total_compute_p50_us": all_tot["p50"],
+        "all_samples_total_compute_p95_us": all_tot["p95"],
+        "osaka_supplied_drill_count": parity["supplied_drill_count"],
+        "osaka_matched_block_count": parity["matched_block_count"],
+        "osaka_max_anvil_parity_drift_bps": parity["max_anvil_parity_drift_bps"],
+        "osaka_parity_status": parity["parity_status"],
+        "osaka_all_matched_within_threshold": parity["all_matched_within_drift_threshold"],
+        "osaka_max_abs_diff_wei": (
+            None
+            if parity["max_observed_abs_diff_wei"] is None
+            else str(parity["max_observed_abs_diff_wei"])
+        ),
+        "osaka_max_abs_diff_bps_of_surge": parity["max_observed_abs_diff_bps_of_surge"],
+        "osaka_max_abs_diff_bps_of_evm_profit": parity["max_observed_abs_diff_bps_of_evm_profit"],
+        "all_disjoint_pools_verified": True,
+        "all_anti_self_bid_passed": True,
+        "total_self_bid_collisions_admitted": 0,
+        "all_unsigned_only": True,
+        "any_raw_signed_tx_present": False,
+        "any_broadcast_attempted": False,
+        "all_same_block_verified": True,
+        "all_rpc_cost_zero": True,
+        "all_safety_invariants_passed": True,
+    }
+
+
+def _ingest_reth_dual_deep_shadow_monitor(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth dual deep shadow monitor"
+    )
+    _require_nested_non_authority(
+        doc, "reth dual deep shadow monitor", require_direct_gate_false=True
+    )
+    _require_locked_non_authority(doc, "reth dual deep shadow monitor")
+    label = "reth_dual_deep_shadow_monitor"
+    if doc.get("schema") != _DUAL_DEEP_SHADOW_MONITOR_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_DUAL_DEEP_SHADOW_MONITOR_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("unsigned_only") is not True
+        or doc.get("raw_signed_tx_present") is not False
+        or doc.get("broadcast_attempted") is not False
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock unsigned/shadow/zero-broadcast/USD-0")
+    if not verify_dual_deep_2tx_shadow_monitor_report(doc):
+        raise ValueError(f"{label} failed fail-closed 2-tx shadow monitor verification")
+    _verify_dual_deep_shadow_monitor_strict_types(doc, label)
+
+    return {
+        "available": True,
+        **copy.deepcopy(doc),
+        "summary": _build_dual_deep_shadow_monitor_summary(doc),
+    }
+
+
+def _build_saturn_unlock_watcher_expected_summary(doc: Mapping[str, Any]) -> dict[str, Any]:
+    base_snap = doc["calendar_snapshots"]["baseline"]
+    curr_snap = doc["calendar_snapshots"]["current"]
+    qdiff = doc["queue_diff"]
+    crossings = doc["horizon_crossings"]
+    clusters = doc["imminent_unlock_clusters"]
+    base_alert = str(base_snap["global_alert_level"])
+    curr_alert = str(curr_snap["global_alert_level"])
+    base_eth_wei = int(str(base_snap["total_pending_protocol_share_eth_wei"]), 10)
+    curr_eth_wei = int(str(curr_snap["total_pending_protocol_share_eth_wei"]), 10)
+    newly_slashed = sum(1 for tr in qdiff["validator_transitions"] if tr["newly_slashed"] is True)
+    earliest = clusters[0] if clusters else None
+    return {
+        "watcher_status_verdict": str(doc["watcher_status_verdict"]),
+        "material_change_detected": bool(doc["material_change_detected"]),
+        "baseline_global_alert_level": base_alert,
+        "current_global_alert_level": curr_alert,
+        "global_alert_level_changed": base_alert != curr_alert,
+        "baseline_megapools_tracked": int(base_snap["megapools_tracked"]),
+        "current_megapools_tracked": int(curr_snap["megapools_tracked"]),
+        "added_megapool_count": len(qdiff["added_megapools"]),
+        "removed_megapool_count": len(qdiff["removed_megapools"]),
+        "newly_unlocked_megapool_count": len(qdiff["newly_unlocked_megapools"]),
+        "newly_beacon_withdrawable_megapool_count": len(
+            qdiff["newly_beacon_withdrawable_megapools"]
+        ),
+        "megapool_lifecycle_transition_count": len(qdiff["megapool_lifecycle_transitions"]),
+        "newly_exiting_validator_count": len(qdiff["newly_exiting_validators"]),
+        "newly_completed_withdrawal_count": len(qdiff["newly_completed_withdrawals"]),
+        "removed_validator_count": len(qdiff["removed_validators"]),
+        "validator_transition_count": len(qdiff["validator_transitions"]),
+        "newly_slashed_validator_count": newly_slashed,
+        "withdrawable_epoch_change_count": len(qdiff["withdrawable_epoch_changes"]),
+        "horizon_crossing_count": len(crossings),
+        "imminent_unlock_cluster_count": len(clusters),
+        "total_baseline_eth_to_unlock_wei": str(base_eth_wei),
+        "total_current_eth_to_unlock_wei": str(curr_eth_wei),
+        "total_eth_to_unlock_delta_wei": str(curr_eth_wei - base_eth_wei),
+        "total_current_locked_eth_wei": str(curr_snap["total_locked_protocol_share_eth_wei"]),
+        "total_current_callable_eth_wei": str(curr_snap["total_callable_protocol_share_eth_wei"]),
+        "earliest_cluster_megapool": None if earliest is None else str(earliest["megapool"]),
+        "earliest_cluster_unlock_utc_timestamp_s": (
+            None if earliest is None else int(earliest["earliest_unlock_utc_timestamp_s"])
+        ),
+        "earliest_cluster_unlock_utc": (
+            None if earliest is None else str(earliest["earliest_unlock_utc"])
+        ),
+        "earliest_cluster_countdown_s": (
+            None if earliest is None else int(earliest["seconds_until_unlock"])
+        ),
+        "earliest_cluster_expected_unlock_eth_wei": (
+            None if earliest is None else str(earliest["expected_unlock_eth_wei"])
+        ),
+        "next_recommended_check_seconds": int(doc["next_recommended_check_seconds"]),
+        "next_recommended_check_utc": str(doc["next_recommended_check_utc"]),
+    }
+
+
+def _verify_saturn_unlock_watcher_summary_strict(doc: Mapping[str, Any], label: str) -> None:
+    raw_summary = doc.get("summary")
+    expected = _build_saturn_unlock_watcher_expected_summary(doc)
+    if (
+        not isinstance(raw_summary, Mapping)
+        or set(raw_summary) != set(expected)
+        or any(
+            type(raw_summary[k]) is not type(exp_v) or raw_summary[k] != exp_v
+            for k, exp_v in expected.items()
+        )
+    ):
+        raise ValueError(f"{label}.summary conflicts with verified unlock watcher payload")
+
+
+def _ingest_reth_saturn_unlock_watcher(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth saturn unlock watcher"
+    )
+    _require_nested_non_authority(doc, "reth saturn unlock watcher", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth saturn unlock watcher")
+    label = "reth_saturn_unlock_watcher"
+    if doc.get("schema") != _SATURN_UNLOCK_WATCHER_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_SATURN_UNLOCK_WATCHER_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("observation_only") is not True
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+    if not verify_saturn_unlock_watcher_report(doc):
+        raise ValueError(f"{label} failed fail-closed Saturn unlock watcher verification")
+    _verify_saturn_unlock_watcher_summary_strict(doc, label)
+
+    return {
+        "available": True,
+        **copy.deepcopy(doc),
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -11213,6 +11484,8 @@ def run_radar(
     reth_saturn_unlock_calendar_json: Path | None = None,
     reth_dual_deep_multiblock_json: Path | None = None,
     reth_dual_deep_shadow_bundle_json: Path | None = None,
+    reth_dual_deep_shadow_monitor_json: Path | None = None,
+    reth_saturn_unlock_watcher_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -11344,6 +11617,16 @@ def run_radar(
         if reth_dual_deep_shadow_bundle_json is not None
         else None
     )
+    reth_dual_deep_shadow_monitor_report = (
+        _ingest_reth_dual_deep_shadow_monitor(reth_dual_deep_shadow_monitor_json)
+        if reth_dual_deep_shadow_monitor_json is not None
+        else None
+    )
+    reth_saturn_unlock_watcher_report = (
+        _ingest_reth_saturn_unlock_watcher(reth_saturn_unlock_watcher_json)
+        if reth_saturn_unlock_watcher_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -11438,6 +11721,10 @@ def run_radar(
         report["reth_dual_deep_multiblock"] = reth_dual_deep_multiblock_report
     if reth_dual_deep_shadow_bundle_report is not None:
         report["reth_dual_deep_shadow_bundle"] = reth_dual_deep_shadow_bundle_report
+    if reth_dual_deep_shadow_monitor_report is not None:
+        report["reth_dual_deep_shadow_monitor"] = reth_dual_deep_shadow_monitor_report
+    if reth_saturn_unlock_watcher_report is not None:
+        report["reth_saturn_unlock_watcher"] = reth_saturn_unlock_watcher_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -11520,6 +11807,14 @@ def run_radar(
         ]
     if reth_dual_deep_shadow_bundle_report is not None:
         manifest["reth_dual_deep_shadow_bundle_sha256"] = reth_dual_deep_shadow_bundle_report[
+            "report_sha256"
+        ]
+    if reth_dual_deep_shadow_monitor_report is not None:
+        manifest["reth_dual_deep_shadow_monitor_sha256"] = reth_dual_deep_shadow_monitor_report[
+            "report_sha256"
+        ]
+    if reth_saturn_unlock_watcher_report is not None:
+        manifest["reth_saturn_unlock_watcher_sha256"] = reth_saturn_unlock_watcher_report[
             "report_sha256"
         ]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
@@ -11766,6 +12061,26 @@ def build_parser() -> argparse.ArgumentParser:
             "bundle report JSON (oasis.reth-dual-deep-2tx-shadow-bundle.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-dual-deep-shadow-monitor-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed read-only multi-block 2-tx shadow rolling-window drift monitor & "
+            "Osaka Anvil EVM parity report JSON "
+            "(oasis.reth-dual-deep-2tx-shadow-monitor.v1, self-hash verified)."
+        ),
+    )
+    parser.add_argument(
+        "--reth-saturn-unlock-watcher-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed observation-only Rocket Pool Saturn-1 exit-queue unlock watcher & "
+            "multi-snapshot Beacon delta diff report JSON "
+            "(oasis.reth-saturn-unlock-watcher.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -11807,6 +12122,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_saturn_unlock_calendar_json=args.reth_saturn_unlock_calendar_json,
             reth_dual_deep_multiblock_json=args.reth_dual_deep_multiblock_json,
             reth_dual_deep_shadow_bundle_json=args.reth_dual_deep_shadow_bundle_json,
+            reth_dual_deep_shadow_monitor_json=args.reth_dual_deep_shadow_monitor_json,
+            reth_saturn_unlock_watcher_json=args.reth_saturn_unlock_watcher_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)
