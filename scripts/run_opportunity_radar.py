@@ -88,6 +88,12 @@ from oasis_agent.fastpath.pool_graph import (
     PoolNode,
     TickLiquidity,
 )
+from oasis_agent.fastpath.reth_dual_deep_whale import (
+    REPORT_SCHEMA as _DUAL_DEEP_WHALE_SCHEMA,
+)
+from oasis_agent.fastpath.reth_dual_deep_whale import (
+    verify_dual_deep_whale_report,
+)
 from oasis_agent.fastpath.reth_whale_exit_split import (
     REPORT_SCHEMA as _WHALE_EXIT_SPLIT_SCHEMA,
 )
@@ -1152,6 +1158,27 @@ _BEACON_COUNTDOWN_VALIDATOR_KEYS = frozenset(
         "withdrawable_timestamp_s",
     }
 )
+_DUAL_DEEP_2TX_DRILL_SCHEMA = "oasis.reth-dual-deep-2tx-osaka-drill.v1"
+_DUAL_DEEP_2TX_SINGLE_STRATEGIES = (
+    "ekubo_direct_only_1tx",
+    "wsteth_two_hop_only_1tx",
+)
+_DUAL_DEEP_2TX_STRATEGY_NAMES = (
+    "ekubo_direct_only_1tx",
+    "wsteth_two_hop_only_1tx",
+    "dual_deep_sequential_2tx",
+)
+_DUAL_DEEP_2TX_STRATEGY_SET = frozenset(_DUAL_DEEP_2TX_STRATEGY_NAMES)
+_DUAL_DEEP_2TX_WINNERS = (*_DUAL_DEEP_2TX_STRATEGY_NAMES, "none_profitable")
+_DUAL_DEEP_2TX_WINNER_SET = frozenset(_DUAL_DEEP_2TX_WINNERS)
+_DUAL_DEEP_2TX_TIE_RANK: dict[str, int] = {
+    "ekubo_direct_only_1tx": 3,
+    "wsteth_two_hop_only_1tx": 2,
+    "dual_deep_sequential_2tx": 1,
+}
+_DUAL_DEEP_2TX_EKUBO_PACKED_BYTES = 100
+_DUAL_DEEP_2TX_WSTETH_PACKED_BYTES = 164
+_DUAL_DEEP_2TX_MAX_SURGES = 16
 _GWEI_DECIMAL_STR_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 _MINIPOOL_SHARE_SOURCES = frozenset(
     {"onchain_multicall_verified", "offline_protocol_formula_diagnostic", "mixed"}
@@ -9697,6 +9724,744 @@ def _ingest_reth_beacon_countdown(path: Path) -> dict[str, Any]:
     }
 
 
+def _ingest_reth_dual_deep_whale(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(path, hash_key="report_sha256", label="reth dual deep whale")
+    _require_nested_non_authority(doc, "reth dual deep whale", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth dual deep whale")
+    label = "reth_dual_deep_whale"
+    if doc.get("schema") != _DUAL_DEEP_WHALE_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_DUAL_DEEP_WHALE_SCHEMA!r}")
+    if not verify_dual_deep_whale_report(doc):
+        raise ValueError(f"{label} failed fail-closed dual-deep whale split verification")
+
+    prov = doc["provenance"]
+    params = doc["parameters"]
+    cap = doc["capacity_diagnostics"]
+    summary = doc["summary"]
+
+    return {
+        "available": True,
+        "schema": _DUAL_DEEP_WHALE_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "shadow_only": True,
+        "rpc_cost_usd_micros": 0,
+        "provenance": {
+            "chain_id": prov["chain_id"],
+            "cl_probe_block_number": prov["cl_probe_block_number"],
+            "cl_probe_block_hash": prov["cl_probe_block_hash"],
+            "cl_probe_report_sha256": prov["cl_probe_report_sha256"],
+            "effective_exchange_rate_wad": prov["effective_exchange_rate_wad"],
+            "ekubo_direct_pool_id": prov["ekubo_direct_pool_id"],
+            "wsteth_curve_source": prov["wsteth_curve_source"],
+            "wsteth_source_schema": prov["wsteth_source_schema"],
+            "wsteth_source_sha256": prov["wsteth_source_sha256"],
+            "osaka_whale_drill_report_sha256": prov["osaka_whale_drill_report_sha256"],
+        },
+        "parameters": {
+            "surge_deposits_eth_wei": list(params["surge_deposits_eth_wei"]),
+            "base_fees_wei": list(params["base_fees_wei"]),
+            "ekubo_0d_gas": params["ekubo_0d_gas"],
+            "wsteth_two_hop_0d_gas": params["wsteth_two_hop_0d_gas"],
+            "sequential_2tx_gas": params["sequential_2tx_gas"],
+            "atomic_1tx_counterfactual_gas": params["atomic_1tx_counterfactual_gas"],
+            "bribe_share_bps": params["bribe_share_bps"],
+            "split_grid_steps": params["split_grid_steps"],
+        },
+        "capacity_diagnostics": {
+            "max_surge_deposit_eth_wei": cap["max_surge_deposit_eth_wei"],
+            "max_surge_burnable_reth_wei": cap["max_surge_burnable_reth_wei"],
+            "ekubo_direct_max_fillable_reth_wei": cap["ekubo_direct_max_fillable_reth_wei"],
+            "wsteth_two_hop_max_fillable_reth_wei": cap["wsteth_two_hop_max_fillable_reth_wei"],
+            "combined_disjoint_max_fillable_reth_wei": cap[
+                "combined_disjoint_max_fillable_reth_wei"
+            ],
+        },
+        "summary": {
+            "wsteth_curve_source": summary["wsteth_curve_source"],
+            "surge_count": summary["surge_count"],
+            "base_fee_count": summary["base_fee_count"],
+            "total_cells": summary["total_cells"],
+            "winner_deployable_today_counts": dict(summary["winner_deployable_today_counts"]),
+            "winner_with_counterfactual_1tx_counts": dict(
+                summary["winner_with_counterfactual_1tx_counts"]
+            ),
+            "first_crossover_surge_eth_wei_by_base_fee": dict(
+                summary["first_crossover_surge_eth_wei_by_base_fee"]
+            ),
+            "first_counterfactual_1tx_crossover_surge_eth_wei_by_base_fee": dict(
+                summary["first_counterfactual_1tx_crossover_surge_eth_wei_by_base_fee"]
+            ),
+            "dual_2tx_wins_count": summary["dual_2tx_wins_count"],
+            "dual_1tx_wins_count": summary["dual_1tx_wins_count"],
+            "counterfactual_1tx_winner_flip_count": summary["counterfactual_1tx_winner_flip_count"],
+            "max_dual_2tx_gain_vs_single_wei": summary["max_dual_2tx_gain_vs_single_wei"],
+            "max_dual_1tx_gain_vs_single_wei": summary["max_dual_1tx_gain_vs_single_wei"],
+            "max_atomic_1tx_gas_savings_wei": summary["max_atomic_1tx_gas_savings_wei"],
+            "max_feasible_1tx_gas_savings_wei": summary["max_feasible_1tx_gas_savings_wei"],
+            "recommend_1tx_savings_threshold_wei": summary["recommend_1tx_savings_threshold_wei"],
+            "recommend_new_1tx_contract_entrypoint": summary[
+                "recommend_new_1tx_contract_entrypoint"
+            ],
+            "recommendation_rationale": summary["recommendation_rationale"],
+        },
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
+def _validate_dual_2tx_drill_single_rec(
+    rec: Any,
+    *,
+    expected_name: str,
+    expected_path: str,
+    expected_cd_bytes: int,
+    expected_ekubo_pid: str,
+    expected_univ4_pid: str | None,
+    max_burn: int,
+    label: str,
+) -> tuple[bool, bool, bool, int, int]:
+    if (
+        not isinstance(rec, dict)
+        or rec.get("strategy") != expected_name
+        or rec.get("tx_count") != 1
+        or rec.get("path") != expected_path
+    ):
+        raise ValueError(f"{label} invalid single-tx strategy header")
+    executed = _reth_req_bool(rec, "executed_on_fork", label)
+    passed = _reth_req_bool(rec, "passed", label)
+    zero_res = _reth_req_bool(rec, "zero_wei_residuals", label)
+    gas_u = _reth_req_nonneg_int(rec, "gas_used", label)
+    cd_b = _reth_req_nonneg_int(rec, "calldata_bytes", label)
+    _reth_req_nonneg_int(rec, "access_list_entries", label)
+    reth_b = int(_reth_req_uint_str(rec, "total_reth_burned_wei", label), 10)
+    eth_owed = int(_reth_req_uint_str(rec, "total_eth_owed_wei", label), 10)
+    eth_red = int(_reth_req_uint_str(rec, "total_eth_redeemed_wei", label), 10)
+    tx_fee = int(_reth_req_uint_str(rec, "tx_gas_fee_wei", label), 10)
+    _reth_req_uint_str(rec, "total_bribe_paid_wei", label)
+    gross_p = int(_reth_req_signed_int_str(rec, "total_gross_profit_wei", label), 10)
+    net_p = int(_reth_req_signed_int_str(rec, "net_profit_at_execution_wei", label), 10)
+
+    if not executed:
+        if passed or gas_u != 0 or cd_b != 0 or reth_b != 0 or gross_p != 0:
+            raise ValueError(f"{label} unexecuted strategy carries non-zero fields")
+        return False, False, False, 0, 0
+
+    tx_h = rec.get("tx_hash")
+    if (
+        type(tx_h) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(tx_h) is None
+        or tx_h == _DEPOSIT_PROBE_ZERO_HASH32
+    ):
+        raise ValueError(f"{label}.tx_hash invalid")
+    st = rec.get("status")
+    if type(st) is not int or st not in (0, 1):
+        raise ValueError(f"{label}.status invalid")
+    if gas_u < _WHALE_OSAKA_DRILL_MIN_TX_GAS or cd_b != expected_cd_bytes or reth_b > max_burn:
+        raise ValueError(f"{label} gas/calldata/burn bounds failed")
+    if passed:
+        res_map = rec.get("residuals_wei")
+        if (
+            st != 1
+            or not zero_res
+            or rec.get("single_burn_verified") is not True
+            or rec.get("tokens_burned_event_count") != 1
+            or rec.get("zero_inventory_start") is not True
+            or rec.get("executor_reth_after_wei") != "0"
+            or rec.get("executor_weth_after_wei") != "0"
+            or rec.get("executor_wsteth_after_wei") != "0"
+            or not isinstance(res_map, dict)
+            or not res_map
+            or any(v != "0" for v in res_map.values())
+            or rec.get("ekubo_pool_id") != expected_ekubo_pid
+            or gross_p <= 0
+            or gross_p != eth_red - eth_owed
+            or net_p != gross_p - tx_fee
+        ):
+            raise ValueError(f"{label} passed single-tx invariants failed")
+        if expected_univ4_pid is not None:
+            thc = rec.get("two_hop_conservation")
+            if (
+                rec.get("univ4_pool_id") != expected_univ4_pid
+                or not isinstance(thc, dict)
+                or thc.get("wsteth_conservation_verified") is not True
+            ):
+                raise ValueError(f"{label} wstETH two-hop conservation invariants failed")
+    return executed, passed, zero_res, gas_u, gross_p
+
+
+def _validate_dual_2tx_drill_dual_rec(
+    rec: Any,
+    *,
+    p_ek_direct: str,
+    p_ws_leg1: str,
+    p_ws_leg2: str,
+    max_burn: int,
+    cf_1tx_gas: int,
+    label: str,
+) -> dict[str, Any]:
+    if (
+        not isinstance(rec, dict)
+        or rec.get("strategy") != "dual_deep_sequential_2tx"
+        or rec.get("tx_count") != 2
+        or rec.get("paths")
+        != ["executeAtomicBurnEkuboPacked", "executeAtomicBurnWstethTwoHopPacked"]
+    ):
+        raise ValueError(f"{label} invalid dual 2-tx header")
+    executed = _reth_req_bool(rec, "executed_on_fork", label)
+    dual_exec = _reth_req_bool(rec, "dual_split_executed", label)
+    if executed is not dual_exec:
+        raise ValueError(f"{label}.dual_split_executed disagrees with executed_on_fork")
+    passed = _reth_req_bool(rec, "passed", label)
+    zero_res = _reth_req_bool(rec, "zero_wei_residuals", label)
+    same_blk = _reth_req_bool(rec, "same_block_verified", label)
+    consec_nonce = _reth_req_bool(rec, "consecutive_nonces_verified", label)
+    disjoint = _reth_req_bool(rec, "pool_disjointness_verified", label)
+    two_burns = _reth_req_bool(rec, "two_tokens_burned_verified", label)
+
+    g1 = _reth_req_nonneg_int(rec, "tx1_gas_used", label)
+    g2 = _reth_req_nonneg_int(rec, "tx2_gas_used", label)
+    comb_g = _reth_req_nonneg_int(rec, "combined_gas_used", label)
+    if comb_g != g1 + g2:
+        raise ValueError(f"{label}.combined_gas_used mismatch")
+    cd1 = _reth_req_nonneg_int(rec, "tx1_calldata_bytes", label)
+    cd2 = _reth_req_nonneg_int(rec, "tx2_calldata_bytes", label)
+    comb_cd = _reth_req_nonneg_int(rec, "combined_calldata_bytes", label)
+    if comb_cd != cd1 + cd2:
+        raise ValueError(f"{label}.combined_calldata_bytes mismatch")
+    ek_bps = _reth_req_bps_int(rec, "ekubo_share_bps", label)
+    ws_bps = _reth_req_bps_int(rec, "wsteth_share_bps", label)
+    burns_cnt = _reth_req_nonneg_int(rec, "tokens_burned_event_count", label)
+
+    cf_bound = rec.get("counterfactual_1tx_gas_bound")
+    exp_saved = comb_g - cf_1tx_gas if executed else 0
+    if (
+        not isinstance(cf_bound, dict)
+        or cf_bound.get("counterfactual_only") is not True
+        or cf_bound.get("counterfactual_1tx_gas_estimate") != cf_1tx_gas
+        or cf_bound.get("combined_2tx_gas_used") != comb_g
+        or type(cf_bound.get("gas_savings_vs_2tx")) is not int
+        or cf_bound["gas_savings_vs_2tx"] != exp_saved
+    ):
+        raise ValueError(f"{label}.counterfactual_1tx_gas_bound mismatch")
+
+    q1 = int(_reth_req_uint_str(rec, "tx1_reth_burned_wei", label), 10)
+    q2 = int(_reth_req_uint_str(rec, "tx2_reth_burned_wei", label), 10)
+    q_tot = int(_reth_req_uint_str(rec, "total_reth_burned_wei", label), 10)
+    tot_owed = int(_reth_req_uint_str(rec, "total_eth_owed_wei", label), 10)
+    tot_red = int(_reth_req_uint_str(rec, "total_eth_redeemed_wei", label), 10)
+    _reth_req_uint_str(rec, "total_bribe_paid_wei", label)
+    tot_fee = int(_reth_req_uint_str(rec, "total_tx_gas_fee_wei", label), 10)
+    tot_gross = int(_reth_req_signed_int_str(rec, "total_gross_profit_wei", label), 10)
+    net_p = int(_reth_req_signed_int_str(rec, "net_profit_at_execution_wei", label), 10)
+
+    if not executed:
+        skip_r = rec.get("skip_reason")
+        if (
+            passed
+            or type(skip_r) is not str
+            or not skip_r
+            or comb_g != 0
+            or comb_cd != 0
+            or q_tot != 0
+            or tot_gross != 0
+            or rec.get("tx1") is not None
+            or rec.get("tx2") is not None
+        ):
+            raise ValueError(f"{label} skipped dual 2-tx record invalid")
+        return {
+            "executed": False,
+            "passed": False,
+            "zero_res": False,
+            "disjoint": False,
+            "same_blk": False,
+            "two_burns": False,
+            "g1": 0,
+            "g2": 0,
+            "comb_g": 0,
+            "gross": 0,
+        }
+
+    if rec.get("skip_reason") is not None:
+        raise ValueError(f"{label} executed dual 2-tx must have null skip_reason")
+    if (
+        g1 < _WHALE_OSAKA_DRILL_MIN_TX_GAS
+        or g2 < _WHALE_OSAKA_DRILL_MIN_TX_GAS
+        or cd1 != _DUAL_DEEP_2TX_EKUBO_PACKED_BYTES
+        or cd2 != _DUAL_DEEP_2TX_WSTETH_PACKED_BYTES
+        or q_tot != q1 + q2
+        or q_tot > max_burn
+    ):
+        raise ValueError(f"{label} dual 2-tx gas/calldata/burn bounds failed")
+
+    tx1 = rec.get("tx1")
+    tx2 = rec.get("tx2")
+    if not isinstance(tx1, dict) or not isinstance(tx2, dict):
+        raise ValueError(f"{label} tx1/tx2 must be objects")
+    h1 = tx1.get("tx_hash")
+    h2 = tx2.get("tx_hash")
+    if (
+        type(h1) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(h1) is None
+        or h1 in (_DEPOSIT_PROBE_ZERO_HASH32, h2)
+        or type(h2) is not str
+        or _DEPOSIT_PROBE_HASH32_RE.fullmatch(h2) is None
+        or h2 == _DEPOSIT_PROBE_ZERO_HASH32
+        or tx1.get("gas_used") != g1
+        or tx2.get("gas_used") != g2
+        or tx1.get("calldata_bytes") != _DUAL_DEEP_2TX_EKUBO_PACKED_BYTES
+        or tx2.get("calldata_bytes") != _DUAL_DEEP_2TX_WSTETH_PACKED_BYTES
+    ):
+        raise ValueError(f"{label} tx1/tx2 metadata mismatch")
+
+    if passed:
+        if q1 <= 0 or q2 <= 0:
+            raise ValueError(f"{label} passed dual 2-tx requires strictly positive legs")
+        exp_ek_bps = (q1 * 10_000) // q_tot
+        if ek_bps != exp_ek_bps or ws_bps != 10_000 - exp_ek_bps:
+            raise ValueError(f"{label} share bps mismatch")
+        res_map = rec.get("residuals_wei")
+        thc = tx2.get("two_hop_conservation")
+        if (
+            tx1.get("status") != 1
+            or tx2.get("status") != 1
+            or type(tx1.get("block_number")) is not int
+            or type(tx2.get("block_number")) is not int
+            or tx1["block_number"] != tx2["block_number"]
+            or type(tx1.get("transaction_index")) is not int
+            or type(tx2.get("transaction_index")) is not int
+            or tx1["transaction_index"] >= tx2["transaction_index"]
+            or type(tx1.get("nonce")) is not int
+            or type(tx2.get("nonce")) is not int
+            or tx2["nonce"] != tx1["nonce"] + 1
+            or not same_blk
+            or not consec_nonce
+            or not disjoint
+            or not two_burns
+            or not zero_res
+            or burns_cnt != 2
+            or rec.get("tx1_ekubo_pool_id") != p_ek_direct
+            or rec.get("tx2_ekubo_pool_id") != p_ws_leg1
+            or rec.get("tx2_univ4_pool_id") != p_ws_leg2
+            or rec.get("zero_inventory_start") is not True
+            or rec.get("executor_reth_after_wei") != "0"
+            or rec.get("executor_weth_after_wei") != "0"
+            or rec.get("executor_wsteth_after_wei") != "0"
+            or not isinstance(res_map, dict)
+            or not res_map
+            or any(v != "0" for v in res_map.values())
+            or not isinstance(thc, dict)
+            or thc.get("wsteth_conservation_verified") is not True
+            or tot_gross <= 0
+            or tot_gross != tot_red - tot_owed
+            or net_p != tot_gross - tot_fee
+        ):
+            raise ValueError(f"{label} passed dual 2-tx invariants failed")
+
+    return {
+        "executed": True,
+        "passed": passed,
+        "zero_res": zero_res,
+        "disjoint": disjoint,
+        "same_blk": same_blk,
+        "two_burns": two_burns,
+        "g1": g1,
+        "g2": g2,
+        "comb_g": comb_g,
+        "gross": tot_gross,
+    }
+
+
+def _ingest_reth_dual_deep_2tx_drill(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth dual deep 2tx drill"
+    )
+    _require_nested_non_authority(doc, "reth dual deep 2tx drill", require_direct_gate_false=True)
+    _require_locked_non_authority(doc, "reth dual deep 2tx drill")
+    label = "reth_dual_deep_2tx_drill"
+    if doc.get("schema") != _DUAL_DEEP_2TX_DRILL_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_DUAL_DEEP_2TX_DRILL_SCHEMA!r}")
+    if doc.get("shadow_only") is not True:
+        raise ValueError(f"{label}.shadow_only must be true")
+    if doc.get("real_state_only") is not False:
+        raise ValueError(f"{label}.real_state_only must be false")
+    if doc.get("raw_signed_tx_redacted") is not True:
+        raise ValueError(f"{label}.raw_signed_tx_redacted must be true")
+
+    prov = doc.get("fork_provenance")
+    plabel = f"{label}.fork_provenance"
+    if not isinstance(prov, dict):
+        raise ValueError(f"{plabel} must be an object")
+    if _reth_req_nonneg_int(prov, "chain_id", plabel) != 1:
+        raise ValueError(f"{plabel}.chain_id must be 1")
+    hardfork = prov.get("hardfork")
+    if type(hardfork) is not str or hardfork not in _WHALE_OSAKA_DRILL_HARDFORKS:
+        raise ValueError(f"{plabel}.hardfork invalid")
+    anvil_backend = prov.get("anvil_backend")
+    if type(anvil_backend) is not str or anvil_backend not in _WHALE_OSAKA_DRILL_BACKENDS:
+        raise ValueError(f"{plabel}.anvil_backend invalid")
+    fork_block = _reth_req_nonneg_int(prov, "fork_block_number", plabel)
+    state_block = _reth_req_nonneg_int(prov, "state_block_number", plabel)
+    if fork_block < 1 or state_block < 1:
+        raise ValueError(f"{plabel} block numbers must be >= 1")
+    for h_k in (
+        "fork_block_hash",
+        "state_block_hash",
+        "ekubo_direct_pool_id",
+        "wsteth_leg1_pool_id",
+        "wsteth_leg2_pool_id",
+    ):
+        hv = prov.get(h_k)
+        if (
+            type(hv) is not str
+            or _DEPOSIT_PROBE_HASH32_RE.fullmatch(hv) is None
+            or hv == _DEPOSIT_PROBE_ZERO_HASH32
+        ):
+            raise ValueError(f"{plabel}.{h_k} must be non-zero lowercase 32-byte hex")
+    p_ek_direct = str(prov["ekubo_direct_pool_id"])
+    p_ws_leg1 = str(prov["wsteth_leg1_pool_id"])
+    p_ws_leg2 = str(prov["wsteth_leg2_pool_id"])
+    if (
+        prov.get("pool_disjointness_verified") is not True
+        or len({p_ek_direct, p_ws_leg1, p_ws_leg2}) != 3
+    ):
+        raise ValueError(f"{plabel} pool disjointness proof invalid")
+    for sha_k in (
+        "reth_code_sha256",
+        "ekubo_code_sha256",
+        "univ4_code_sha256",
+        "weth_code_sha256",
+        "wsteth_code_sha256",
+    ):
+        _reth_req_sha256(prov, sha_k, plabel)
+    for addr_k in (
+        "reth_address",
+        "ekubo_core_address",
+        "univ4_pool_manager_address",
+        "weth_address",
+        "wsteth_address",
+        "atomic_executor_address",
+    ):
+        aval = prov.get(addr_k)
+        if type(aval) is not str or _DEPOSIT_PROBE_ADDR_RE.fullmatch(aval) is None:
+            raise ValueError(f"{plabel}.{addr_k} must be a lowercase 20-byte hex address")
+
+    bal_before = int(_reth_req_uint_str(prov, "reth_eth_balance_before_injection_wei", plabel), 10)
+    rate_s = _reth_req_pos_uint_str(prov, "exchange_rate_wad", plabel)
+    rate_i = int(rate_s, 10)
+    exec_bf_s = _reth_req_pos_uint_str(prov, "execution_base_fee_wei", plabel)
+    _reth_req_pos_uint_str(prov, "min_dual_leg_reth_wei", plabel)
+    _reth_req_uint_str(prov, "bribe_wei", plabel)
+    bribe_share_bps = _reth_req_bps_int(prov, "bribe_share_bps", plabel)
+    cf_1tx_gas = _reth_req_nonneg_int(prov, "counterfactual_1tx_gas_estimate", plabel)
+    if cf_1tx_gas < _WHALE_OSAKA_DRILL_MIN_TX_GAS or prov.get("counterfactual_only") is not True:
+        raise ValueError(f"{plabel} counterfactual 1-tx gas settings invalid")
+
+    raw_surges = prov.get("surge_deposits_eth_wei")
+    raw_bfs = prov.get("base_fees_wei")
+    if (
+        not isinstance(raw_surges, list)
+        or not raw_surges
+        or len(raw_surges) > _DUAL_DEEP_2TX_MAX_SURGES
+        or not all(
+            type(x) is str and _CANONICAL_POS_UINT_STR_RE.fullmatch(x) is not None
+            for x in raw_surges
+        )
+    ):
+        raise ValueError(f"{plabel}.surge_deposits_eth_wei invalid")
+    if (
+        not isinstance(raw_bfs, list)
+        or not raw_bfs
+        or not all(
+            type(x) is str and _CANONICAL_POS_UINT_STR_RE.fullmatch(x) is not None for x in raw_bfs
+        )
+    ):
+        raise ValueError(f"{plabel}.base_fees_wei invalid")
+    surges_ints = [int(x, 10) for x in raw_surges]
+    bfs_ints = [int(x, 10) for x in raw_bfs]
+    if surges_ints != sorted(set(surges_ints)) or bfs_ints != sorted(set(bfs_ints)):
+        raise ValueError(f"{plabel} surges/base_fees must be strictly ascending")
+
+    per_surges = doc.get("per_surge_results")
+    if not isinstance(per_surges, list) or len(per_surges) != len(surges_ints):
+        raise ValueError(f"{label}.per_surge_results length mismatch")
+
+    winner_counts: dict[str, int] = dict.fromkeys(_DUAL_DEEP_2TX_WINNERS, 0)
+    first_crossover: dict[str, str | None] = dict.fromkeys(raw_bfs)
+    surges_passed = 0
+    dual_exec_cnt = 0
+    dual_pass_cnt = 0
+    all_zero_res = True
+    all_disjoint = True
+    all_same_blk = True
+    all_two_burns = True
+    dual_wins = 0
+    max_dual_gain = 0
+    max_cf_savings = 0
+    measured_gas_by_surge: list[dict[str, Any]] = []
+
+    for idx, (surge, exp_dep) in enumerate(zip(per_surges, surges_ints, strict=True), 1):
+        slabel = f"{label}.per_surge_results[{idx - 1}]"
+        if not isinstance(surge, dict) or surge.get("surge_id") != f"surge_{idx:02d}":
+            raise ValueError(f"{slabel} invalid surge_id")
+        dep_s = _reth_req_pos_uint_str(surge, "synthetic_surge_deposit_eth_wei", slabel)
+        after_s = _reth_req_pos_uint_str(surge, "reth_eth_balance_after_injection_wei", slabel)
+        max_b_s = _reth_req_pos_uint_str(surge, "max_burnable_reth_wei", slabel)
+        if int(dep_s, 10) != exp_dep or int(after_s, 10) != bal_before + exp_dep:
+            raise ValueError(f"{slabel} surge deposit/balance mismatch")
+        max_burn = int(max_b_s, 10)
+        if max_burn > (int(after_s, 10) * _DEPOSIT_PROBE_WAD) // rate_i:
+            raise ValueError(f"{slabel}.max_burnable_reth_wei exceeds collateral / exchange_rate")
+
+        strats = surge.get("strategies")
+        if not isinstance(strats, dict) or set(strats) != _DUAL_DEEP_2TX_STRATEGY_SET:
+            raise ValueError(f"{slabel}.strategies keys mismatch")
+
+        ek_exec, ek_pass, ek_zres, ek_gas, ek_gross = _validate_dual_2tx_drill_single_rec(
+            strats["ekubo_direct_only_1tx"],
+            expected_name="ekubo_direct_only_1tx",
+            expected_path="executeAtomicBurnEkuboPacked",
+            expected_cd_bytes=_DUAL_DEEP_2TX_EKUBO_PACKED_BYTES,
+            expected_ekubo_pid=p_ek_direct,
+            expected_univ4_pid=None,
+            max_burn=max_burn,
+            label=f"{slabel}.strategies.ekubo_direct_only_1tx",
+        )
+        ws_exec, ws_pass, ws_zres, ws_gas, ws_gross = _validate_dual_2tx_drill_single_rec(
+            strats["wsteth_two_hop_only_1tx"],
+            expected_name="wsteth_two_hop_only_1tx",
+            expected_path="executeAtomicBurnWstethTwoHopPacked",
+            expected_cd_bytes=_DUAL_DEEP_2TX_WSTETH_PACKED_BYTES,
+            expected_ekubo_pid=p_ws_leg1,
+            expected_univ4_pid=p_ws_leg2,
+            max_burn=max_burn,
+            label=f"{slabel}.strategies.wsteth_two_hop_only_1tx",
+        )
+        du = _validate_dual_2tx_drill_dual_rec(
+            strats["dual_deep_sequential_2tx"],
+            p_ek_direct=p_ek_direct,
+            p_ws_leg1=p_ws_leg1,
+            p_ws_leg2=p_ws_leg2,
+            max_burn=max_burn,
+            cf_1tx_gas=cf_1tx_gas,
+            label=f"{slabel}.strategies.dual_deep_sequential_2tx",
+        )
+
+        exec_flags = (
+            (ek_exec, ek_pass),
+            (ws_exec, ws_pass),
+            (du["executed"], du["passed"]),
+        )
+        exp_surge_passed = bool(
+            any(ex for ex, _ in exec_flags) and all(pa for ex, pa in exec_flags if ex)
+        )
+        if _reth_req_bool(surge, "surge_passed", slabel) is not exp_surge_passed:
+            raise ValueError(f"{slabel}.surge_passed conflicts with executed strategies")
+
+        if exp_surge_passed:
+            surges_passed += 1
+        if ek_exec:
+            all_zero_res = all_zero_res and ek_zres
+        if ws_exec:
+            all_zero_res = all_zero_res and ws_zres
+        if du["executed"]:
+            dual_exec_cnt += 1
+            if du["passed"]:
+                dual_pass_cnt += 1
+            all_zero_res = all_zero_res and du["zero_res"]
+            all_disjoint = all_disjoint and du["disjoint"]
+            all_same_blk = all_same_blk and du["same_blk"]
+            all_two_burns = all_two_burns and du["two_burns"]
+
+        measured_gas_by_surge.append(
+            {
+                "surge_id": f"surge_{idx:02d}",
+                "synthetic_surge_deposit_eth_wei": dep_s,
+                "ekubo_1tx_gas_used": ek_gas,
+                "wsteth_1tx_gas_used": ws_gas,
+                "dual_2tx_tx1_gas_used": du["g1"],
+                "dual_2tx_tx2_gas_used": du["g2"],
+                "dual_2tx_combined_gas_used": du["comb_g"],
+                "dual_split_executed": du["executed"],
+            }
+        )
+
+        table = surge.get("multi_base_fee_comparison")
+        if not isinstance(table, list) or len(table) != len(bfs_ints):
+            raise ValueError(f"{slabel}.multi_base_fee_comparison length mismatch")
+
+        usable_map = {
+            "ekubo_direct_only_1tx": (ek_exec and ek_pass, ek_gas, ek_gross),
+            "wsteth_two_hop_only_1tx": (ws_exec and ws_pass, ws_gas, ws_gross),
+            "dual_deep_sequential_2tx": (
+                du["executed"] and du["passed"],
+                du["comb_g"],
+                du["gross"],
+            ),
+        }
+        for row, exp_bf in zip(table, bfs_ints, strict=True):
+            rlabel = f"{slabel}.multi_base_fee_comparison"
+            if not isinstance(row, dict):
+                raise ValueError(f"{rlabel} row must be an object")
+            bf_s = _reth_req_pos_uint_str(row, "base_fee_wei", rlabel)
+            if int(bf_s, 10) != exp_bf:
+                raise ValueError(f"{rlabel}.base_fee_wei mismatch")
+            nets: dict[str, int] = {}
+            profs: dict[str, bool] = {}
+            row_strats = row.get("strategies")
+            if not isinstance(row_strats, dict) or set(row_strats) != _DUAL_DEEP_2TX_STRATEGY_SET:
+                raise ValueError(f"{rlabel}.strategies keys mismatch")
+            for sn in _DUAL_DEEP_2TX_STRATEGY_NAMES:
+                usable, g_u, gross_v = usable_map[sn]
+                g_cost = g_u * exp_bf if usable else 0
+                net_v = gross_v - g_cost if usable else 0
+                prof_v = bool(usable and net_v > 0)
+                bribe_v = (net_v * bribe_share_bps) // 10_000 if prof_v else 0
+                sc = row_strats[sn]
+                if (
+                    not isinstance(sc, dict)
+                    or sc.get("gas_used") != (g_u if usable else 0)
+                    or sc.get("gas_cost_wei") != str(g_cost)
+                    or sc.get("gross_profit_wei") != str(gross_v if usable else 0)
+                    or sc.get("net_profit_wei") != str(net_v)
+                    or sc.get("profitable") is not prof_v
+                    or sc.get("policy_max_bribe_wei") != str(bribe_v)
+                ):
+                    raise ValueError(f"{rlabel}.strategies.{sn} accounting mismatch")
+                nets[sn] = net_v
+                profs[sn] = prof_v
+
+            prof_s = [n for n in _DUAL_DEEP_2TX_SINGLE_STRATEGIES if profs[n]]
+            exp_bs = (
+                max(prof_s, key=lambda n: (nets[n], _DUAL_DEEP_2TX_TIE_RANK[n]))
+                if prof_s
+                else "none_profitable"
+            )
+            exp_bs_net = nets[exp_bs] if exp_bs != "none_profitable" else 0
+            prof_a = [n for n in _DUAL_DEEP_2TX_STRATEGY_NAMES if profs[n]]
+            exp_w = (
+                max(prof_a, key=lambda n: (nets[n], _DUAL_DEEP_2TX_TIE_RANK[n]))
+                if prof_a
+                else "none_profitable"
+            )
+            exp_w_net = nets[exp_w] if exp_w != "none_profitable" else 0
+            exp_gain = (
+                nets["dual_deep_sequential_2tx"] if profs["dual_deep_sequential_2tx"] else 0
+            ) - exp_bs_net
+            exp_gsaved = du["comb_g"] - cf_1tx_gas if du["executed"] else 0
+            exp_gsav_wei = exp_gsaved * exp_bf
+
+            cf_obj = row.get("counterfactual_1tx_gas_savings")
+            if (
+                row.get("winner_strategy") != exp_w
+                or row.get("best_single_strategy") != exp_bs
+                or row.get("best_single_net_profit_wei") != str(exp_bs_net)
+                or row.get("winner_net_profit_wei") != str(exp_w_net)
+                or row.get("dual_2tx_gain_vs_best_single_wei") != str(exp_gain)
+                or not isinstance(cf_obj, dict)
+                or cf_obj.get("counterfactual_only") is not True
+                or cf_obj.get("gas_saved_bound") != exp_gsaved
+                or cf_obj.get("gas_savings_wei") != str(exp_gsav_wei)
+            ):
+                raise ValueError(f"{rlabel} winner/gain/counterfactual mismatch")
+
+            winner_counts[exp_w] += 1
+            if exp_gain > max_dual_gain:
+                max_dual_gain = exp_gain
+            if exp_gsav_wei > max_cf_savings:
+                max_cf_savings = exp_gsav_wei
+            if exp_w == "dual_deep_sequential_2tx":
+                dual_wins += 1
+                if first_crossover[bf_s] is None:
+                    first_crossover[bf_s] = dep_s
+
+    all_surges_passed = surges_passed == len(surges_ints)
+    if dual_exec_cnt == 0:
+        all_same_blk = False
+        all_two_burns = False
+    all_inv = bool(
+        all_surges_passed and all_zero_res and all_disjoint and all_same_blk and all_two_burns
+    )
+    expected_summary_core = {
+        "all_surges_passed": all_surges_passed,
+        "all_invariants_passed": all_inv,
+        "surge_count": len(surges_ints),
+        "base_fee_count": len(bfs_ints),
+        "total_cells": len(surges_ints) * len(bfs_ints),
+        "surges_passed_count": surges_passed,
+        "dual_splits_executed_count": dual_exec_cnt,
+        "dual_splits_passed_count": dual_pass_cnt,
+        "all_zero_wei_residuals": all_zero_res,
+        "all_pool_disjointness_verified": all_disjoint,
+        "all_same_block_verified": all_same_blk,
+        "all_two_tokens_burned_verified": all_two_burns,
+        "dual_2tx_wins_count": dual_wins,
+        "winner_counts_by_strategy": winner_counts,
+        "first_2tx_crossover_surge_eth_wei_by_base_fee": first_crossover,
+        "max_dual_2tx_gain_vs_best_single_wei": str(max_dual_gain),
+        "counterfactual_1tx_gas_estimate": cf_1tx_gas,
+        "counterfactual_only": True,
+        "max_counterfactual_1tx_gas_savings_wei": str(max_cf_savings),
+        "measured_gas_by_surge": measured_gas_by_surge,
+    }
+    raw_summary = doc.get("summary")
+    sum_label = f"{label}.summary"
+    if not isinstance(raw_summary, dict):
+        raise ValueError(f"{sum_label} must be an object")
+    if raw_summary.get("shadow_only") is not True:
+        raise ValueError(f"{sum_label}.shadow_only must be true")
+    _require_locked_non_authority(raw_summary, sum_label)
+    expected_full_summary = {
+        "shadow_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+        **expected_summary_core,
+    }
+    if (
+        doc.get("all_surges_passed") is not all_surges_passed
+        or doc.get("all_invariants_passed") is not all_inv
+        or raw_summary != expected_full_summary
+    ):
+        raise ValueError(f"{sum_label} conflicts with per_surge_results")
+
+    return {
+        "available": True,
+        "schema": _DUAL_DEEP_2TX_DRILL_SCHEMA,
+        "report_sha256": doc["report_sha256"],
+        "real_state_only": False,
+        "shadow_only": True,
+        "raw_signed_tx_redacted": True,
+        "provenance": {
+            "chain_id": 1,
+            "hardfork": hardfork,
+            "anvil_backend": anvil_backend,
+            "fork_block_number": fork_block,
+            "fork_block_hash": str(prov["fork_block_hash"]),
+            "state_block_number": state_block,
+            "state_block_hash": str(prov["state_block_hash"]),
+            "execution_base_fee_wei": exec_bf_s,
+            "exchange_rate_wad": rate_s,
+            "ekubo_direct_pool_id": p_ek_direct,
+            "wsteth_leg1_pool_id": p_ws_leg1,
+            "wsteth_leg2_pool_id": p_ws_leg2,
+            "pool_disjointness_verified": True,
+            "surge_deposits_eth_wei": list(raw_surges),
+            "base_fees_wei": list(raw_bfs),
+            "bribe_share_bps": bribe_share_bps,
+            "counterfactual_1tx_gas_estimate": cf_1tx_gas,
+            "counterfactual_only": True,
+        },
+        "summary": expected_summary_core,
+        "counts_toward_direct_5bps_gate": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -9730,6 +10495,8 @@ def run_radar(
     reth_saturn_exit_unlocks_json: Path | None = None,
     reth_whale_osaka_drill_json: Path | None = None,
     reth_beacon_countdown_json: Path | None = None,
+    reth_dual_deep_whale_json: Path | None = None,
+    reth_dual_deep_2tx_drill_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -9831,6 +10598,16 @@ def run_radar(
         if reth_beacon_countdown_json is not None
         else None
     )
+    reth_dual_deep_whale_report = (
+        _ingest_reth_dual_deep_whale(reth_dual_deep_whale_json)
+        if reth_dual_deep_whale_json is not None
+        else None
+    )
+    reth_dual_deep_2tx_drill_report = (
+        _ingest_reth_dual_deep_2tx_drill(reth_dual_deep_2tx_drill_json)
+        if reth_dual_deep_2tx_drill_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -9913,6 +10690,10 @@ def run_radar(
         report["reth_whale_osaka_drill"] = reth_whale_osaka_drill_report
     if reth_beacon_countdown_report is not None:
         report["reth_beacon_countdown"] = reth_beacon_countdown_report
+    if reth_dual_deep_whale_report is not None:
+        report["reth_dual_deep_whale"] = reth_dual_deep_whale_report
+    if reth_dual_deep_2tx_drill_report is not None:
+        report["reth_dual_deep_2tx_drill"] = reth_dual_deep_2tx_drill_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -9975,6 +10756,12 @@ def run_radar(
         manifest["reth_whale_osaka_drill_sha256"] = reth_whale_osaka_drill_report["report_sha256"]
     if reth_beacon_countdown_report is not None:
         manifest["reth_beacon_countdown_sha256"] = reth_beacon_countdown_report["report_sha256"]
+    if reth_dual_deep_whale_report is not None:
+        manifest["reth_dual_deep_whale_sha256"] = reth_dual_deep_whale_report["report_sha256"]
+    if reth_dual_deep_2tx_drill_report is not None:
+        manifest["reth_dual_deep_2tx_drill_sha256"] = reth_dual_deep_2tx_drill_report[
+            "report_sha256"
+        ]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
     return manifest
 
@@ -10162,6 +10949,25 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-beacon-unlock-countdown.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-dual-deep-whale-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional zero-RPC pure-integer disjoint dual-deep-pool whale surge split analysis "
+            "report JSON (oasis.reth-dual-deep-whale-split.v1, self-hash verified)."
+        ),
+    )
+    parser.add_argument(
+        "--reth-dual-deep-2tx-drill-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional shadow synthetic Mainnet Osaka Anvil 2-tx sequential dual-deep whale "
+            "execution drill report JSON "
+            "(oasis.reth-dual-deep-2tx-osaka-drill.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -10197,6 +11003,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_saturn_exit_unlocks_json=args.reth_saturn_exit_unlocks_json,
             reth_whale_osaka_drill_json=args.reth_whale_osaka_drill_json,
             reth_beacon_countdown_json=args.reth_beacon_countdown_json,
+            reth_dual_deep_whale_json=args.reth_dual_deep_whale_json,
+            reth_dual_deep_2tx_drill_json=args.reth_dual_deep_2tx_drill_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)

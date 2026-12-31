@@ -944,6 +944,132 @@ const beaconCountdownMegapoolKeys = [
   "earliest_unlock_timestamp_s",
   "unlock_readiness",
 ];
+const dualDeepWhaleCurveSources = new Set([
+  "explicit_pool_snapshot",
+  "quote_table",
+  "osaka_drill_anchored_constant_product",
+]);
+const dualDeepWhaleDeployableWinners = [
+  "ekubo_direct_only",
+  "wsteth_two_hop_only",
+  "dual_deep_sequential_2tx",
+  "none_profitable",
+];
+const dualDeepWhaleCfWinners = [
+  "ekubo_direct_only",
+  "wsteth_two_hop_only",
+  "dual_deep_sequential_2tx",
+  "dual_deep_atomic_1tx_counterfactual",
+  "none_profitable",
+];
+const dualDeepWhaleProvenanceKeys = [
+  "chain_id",
+  "cl_probe_block_number",
+  "cl_probe_block_hash",
+  "cl_probe_report_sha256",
+  "effective_exchange_rate_wad",
+  "ekubo_direct_pool_id",
+  "wsteth_curve_source",
+  "wsteth_source_schema",
+  "wsteth_source_sha256",
+  "osaka_whale_drill_report_sha256",
+];
+const dualDeepWhaleParametersKeys = [
+  "surge_deposits_eth_wei",
+  "base_fees_wei",
+  "ekubo_0d_gas",
+  "wsteth_two_hop_0d_gas",
+  "sequential_2tx_gas",
+  "atomic_1tx_counterfactual_gas",
+  "bribe_share_bps",
+  "split_grid_steps",
+];
+const dualDeepWhaleCapacityKeys = [
+  "max_surge_deposit_eth_wei",
+  "max_surge_burnable_reth_wei",
+  "ekubo_direct_max_fillable_reth_wei",
+  "wsteth_two_hop_max_fillable_reth_wei",
+  "combined_disjoint_max_fillable_reth_wei",
+];
+const dualDeepWhaleSummaryKeys = [
+  "wsteth_curve_source",
+  "surge_count",
+  "base_fee_count",
+  "total_cells",
+  "winner_deployable_today_counts",
+  "winner_with_counterfactual_1tx_counts",
+  "first_crossover_surge_eth_wei_by_base_fee",
+  "first_counterfactual_1tx_crossover_surge_eth_wei_by_base_fee",
+  "dual_2tx_wins_count",
+  "dual_1tx_wins_count",
+  "counterfactual_1tx_winner_flip_count",
+  "max_dual_2tx_gain_vs_single_wei",
+  "max_dual_1tx_gain_vs_single_wei",
+  "max_atomic_1tx_gas_savings_wei",
+  "max_feasible_1tx_gas_savings_wei",
+  "recommend_1tx_savings_threshold_wei",
+  "recommend_new_1tx_contract_entrypoint",
+  "recommendation_rationale",
+];
+const dualDeep2txWinners = [
+  "ekubo_direct_only_1tx",
+  "wsteth_two_hop_only_1tx",
+  "dual_deep_sequential_2tx",
+  "none_profitable",
+];
+const dualDeep2txProvenanceKeys = [
+  "chain_id",
+  "hardfork",
+  "anvil_backend",
+  "fork_block_number",
+  "fork_block_hash",
+  "state_block_number",
+  "state_block_hash",
+  "execution_base_fee_wei",
+  "exchange_rate_wad",
+  "ekubo_direct_pool_id",
+  "wsteth_leg1_pool_id",
+  "wsteth_leg2_pool_id",
+  "pool_disjointness_verified",
+  "surge_deposits_eth_wei",
+  "base_fees_wei",
+  "bribe_share_bps",
+  "counterfactual_1tx_gas_estimate",
+  "counterfactual_only",
+];
+const dualDeep2txSummaryKeys = [
+  "all_surges_passed",
+  "all_invariants_passed",
+  "surge_count",
+  "base_fee_count",
+  "total_cells",
+  "surges_passed_count",
+  "dual_splits_executed_count",
+  "dual_splits_passed_count",
+  "all_zero_wei_residuals",
+  "all_pool_disjointness_verified",
+  "all_same_block_verified",
+  "all_two_tokens_burned_verified",
+  "dual_2tx_wins_count",
+  "winner_counts_by_strategy",
+  "first_2tx_crossover_surge_eth_wei_by_base_fee",
+  "max_dual_2tx_gain_vs_best_single_wei",
+  "counterfactual_1tx_gas_estimate",
+  "counterfactual_only",
+  "max_counterfactual_1tx_gas_savings_wei",
+  "measured_gas_by_surge",
+];
+const dualDeep2txMeasuredGasKeys = [
+  "surge_id",
+  "synthetic_surge_deposit_eth_wei",
+  "ekubo_1tx_gas_used",
+  "wsteth_1tx_gas_used",
+  "dual_2tx_tx1_gas_used",
+  "dual_2tx_tx2_gas_used",
+  "dual_2tx_combined_gas_used",
+  "dual_split_executed",
+];
+const dualDeep2txMaxSurges = 16;
 const read = path => apiGet(path, { fresh: true, quiet: true });
 let generation = 0;
 let expiryTimer;
@@ -4838,6 +4964,362 @@ function isValidBeaconCountdown(section) {
   return true;
 }
 
+function isStrictlyAscendingBigIntList(arr, pattern) {
+  if (!Array.isArray(arr) || arr.length === 0) return false;
+  let prev = null;
+  for (const item of arr) {
+    if (typeof item !== "string" || !pattern.test(item)) return false;
+    const v = BigInt(item);
+    if (prev !== null && v <= prev) return false;
+    prev = v;
+  }
+  return true;
+}
+
+function isValidDualDeepWhale(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.shadow_only == null &&
+      section.rpc_cost_usd_micros == null &&
+      section.provenance == null &&
+      section.parameters == null &&
+      section.capacity_diagnostics == null &&
+      section.summary == null;
+  }
+  if (
+    section.schema !== "oasis.reth-dual-deep-whale-split.v1" ||
+    !isSha256(section.report_sha256) ||
+    section.shadow_only !== true ||
+    section.rpc_cost_usd_micros !== 0
+  ) {
+    return false;
+  }
+
+  const prov = section.provenance;
+  if (
+    !hasExactKeys(prov, dualDeepWhaleProvenanceKeys) ||
+    prov.chain_id !== 1 ||
+    !isNonNegSafeInt(prov.cl_probe_block_number) ||
+    typeof prov.cl_probe_block_hash !== "string" ||
+    !lowerHash32Pattern.test(prov.cl_probe_block_hash) ||
+    prov.cl_probe_block_hash === depositProbeZeroHash32 ||
+    !isSha256(prov.cl_probe_report_sha256) ||
+    typeof prov.effective_exchange_rate_wad !== "string" ||
+    !posUintStrPattern.test(prov.effective_exchange_rate_wad) ||
+    typeof prov.ekubo_direct_pool_id !== "string" ||
+    !lowerHash32Pattern.test(prov.ekubo_direct_pool_id) ||
+    prov.ekubo_direct_pool_id === depositProbeZeroHash32 ||
+    typeof prov.wsteth_curve_source !== "string" ||
+    !dualDeepWhaleCurveSources.has(prov.wsteth_curve_source) ||
+    typeof prov.wsteth_source_schema !== "string" ||
+    prov.wsteth_source_schema.trim() === "" ||
+    !isSha256(prov.wsteth_source_sha256) ||
+    (prov.osaka_whale_drill_report_sha256 !== null &&
+      !isSha256(prov.osaka_whale_drill_report_sha256)) ||
+    (prov.wsteth_curve_source === "osaka_drill_anchored_constant_product" &&
+      prov.osaka_whale_drill_report_sha256 !== prov.wsteth_source_sha256)
+  ) {
+    return false;
+  }
+
+  const params = section.parameters;
+  if (
+    !hasExactKeys(params, dualDeepWhaleParametersKeys) ||
+    !isStrictlyAscendingBigIntList(params.surge_deposits_eth_wei, posUintStrPattern) ||
+    !isStrictlyAscendingBigIntList(params.base_fees_wei, uintStrPattern) ||
+    !isNonNegSafeInt(params.ekubo_0d_gas) ||
+    params.ekubo_0d_gas < whaleOsakaDrillMinTxGas ||
+    !isNonNegSafeInt(params.wsteth_two_hop_0d_gas) ||
+    params.wsteth_two_hop_0d_gas < whaleOsakaDrillMinTxGas ||
+    !isNonNegSafeInt(params.sequential_2tx_gas) ||
+    params.sequential_2tx_gas < 2 * whaleOsakaDrillMinTxGas ||
+    !isNonNegSafeInt(params.atomic_1tx_counterfactual_gas) ||
+    params.atomic_1tx_counterfactual_gas < whaleOsakaDrillMinTxGas ||
+    !isNonNegSafeInt(params.bribe_share_bps) ||
+    params.bribe_share_bps > 10_000 ||
+    !isNonNegSafeInt(params.split_grid_steps) ||
+    params.split_grid_steps < 4 ||
+    params.split_grid_steps > 100
+  ) {
+    return false;
+  }
+
+  const cap = section.capacity_diagnostics;
+  const maxSurge = BigInt(params.surge_deposits_eth_wei[params.surge_deposits_eth_wei.length - 1]);
+  const rate = BigInt(prov.effective_exchange_rate_wad);
+  if (
+    !hasExactKeys(cap, dualDeepWhaleCapacityKeys) ||
+    typeof cap.max_surge_deposit_eth_wei !== "string" ||
+    !posUintStrPattern.test(cap.max_surge_deposit_eth_wei) ||
+    typeof cap.max_surge_burnable_reth_wei !== "string" ||
+    !posUintStrPattern.test(cap.max_surge_burnable_reth_wei) ||
+    !isUintStr(cap.ekubo_direct_max_fillable_reth_wei) ||
+    !isUintStr(cap.wsteth_two_hop_max_fillable_reth_wei) ||
+    !isUintStr(cap.combined_disjoint_max_fillable_reth_wei) ||
+    BigInt(cap.max_surge_deposit_eth_wei) !== maxSurge ||
+    BigInt(cap.max_surge_burnable_reth_wei) !== (maxSurge * 10n ** 18n) / rate ||
+    BigInt(cap.combined_disjoint_max_fillable_reth_wei) !==
+      BigInt(cap.ekubo_direct_max_fillable_reth_wei) +
+        BigInt(cap.wsteth_two_hop_max_fillable_reth_wei)
+  ) {
+    return false;
+  }
+
+  const s = section.summary;
+  const surgeCount = params.surge_deposits_eth_wei.length;
+  const bfCount = params.base_fees_wei.length;
+  const totalCells = surgeCount * bfCount;
+  if (
+    !hasExactKeys(s, dualDeepWhaleSummaryKeys) ||
+    s.wsteth_curve_source !== prov.wsteth_curve_source ||
+    s.surge_count !== surgeCount ||
+    s.base_fee_count !== bfCount ||
+    s.total_cells !== totalCells ||
+    !hasExactKeys(s.winner_deployable_today_counts, dualDeepWhaleDeployableWinners) ||
+    !hasExactKeys(s.winner_with_counterfactual_1tx_counts, dualDeepWhaleCfWinners) ||
+    !isNonNegSafeInt(s.dual_2tx_wins_count) ||
+    !isNonNegSafeInt(s.dual_1tx_wins_count) ||
+    !isNonNegSafeInt(s.counterfactual_1tx_winner_flip_count) ||
+    !isUintStr(s.max_dual_2tx_gain_vs_single_wei) ||
+    !isUintStr(s.max_dual_1tx_gain_vs_single_wei) ||
+    !isUintStr(s.max_atomic_1tx_gas_savings_wei) ||
+    !isUintStr(s.max_feasible_1tx_gas_savings_wei) ||
+    typeof s.recommend_1tx_savings_threshold_wei !== "string" ||
+    !posUintStrPattern.test(s.recommend_1tx_savings_threshold_wei) ||
+    typeof s.recommend_new_1tx_contract_entrypoint !== "boolean" ||
+    typeof s.recommendation_rationale !== "string" ||
+    s.recommendation_rationale.trim() === ""
+  ) {
+    return false;
+  }
+
+  let depSum = 0;
+  for (const k of dualDeepWhaleDeployableWinners) {
+    const v = s.winner_deployable_today_counts[k];
+    if (!isNonNegSafeInt(v)) return false;
+    depSum += v;
+  }
+  let cfSum = 0;
+  for (const k of dualDeepWhaleCfWinners) {
+    const v = s.winner_with_counterfactual_1tx_counts[k];
+    if (!isNonNegSafeInt(v)) return false;
+    cfSum += v;
+  }
+  if (
+    depSum !== totalCells ||
+    cfSum !== totalCells ||
+    s.dual_2tx_wins_count !== s.winner_deployable_today_counts.dual_deep_sequential_2tx ||
+    s.dual_1tx_wins_count !==
+      s.winner_with_counterfactual_1tx_counts.dual_deep_atomic_1tx_counterfactual ||
+    s.counterfactual_1tx_winner_flip_count > s.dual_1tx_wins_count
+  ) {
+    return false;
+  }
+
+  const surgeSet = new Set(params.surge_deposits_eth_wei);
+  for (const [fmap, winCnt] of [
+    [s.first_crossover_surge_eth_wei_by_base_fee, s.dual_2tx_wins_count],
+    [s.first_counterfactual_1tx_crossover_surge_eth_wei_by_base_fee, s.dual_1tx_wins_count],
+  ]) {
+    if (!hasExactKeys(fmap, params.base_fees_wei)) return false;
+    let nonNull = 0;
+    for (const bf of params.base_fees_wei) {
+      const fv = fmap[bf];
+      if (fv !== null) {
+        if (typeof fv !== "string" || !surgeSet.has(fv)) return false;
+        nonNull += 1;
+      }
+    }
+    if ((winCnt === 0 && nonNull > 0) || (winCnt > 0 && nonNull === 0)) return false;
+  }
+
+  const maxWinSav = BigInt(s.max_atomic_1tx_gas_savings_wei);
+  const maxFeasSav = BigInt(s.max_feasible_1tx_gas_savings_wei);
+  const thresh = BigInt(s.recommend_1tx_savings_threshold_wei);
+  if (maxWinSav > maxFeasSav) return false;
+  const expRec =
+    maxWinSav > 0n && (s.counterfactual_1tx_winner_flip_count > 0 || maxWinSav >= thresh);
+  return s.recommend_new_1tx_contract_entrypoint === expRec;
+}
+
+function isValidDualDeep2txDrill(section) {
+  if (!isWaveNonAuthority(section) || hasNonIntegerNumber(section)) return false;
+  if (!section.available) {
+    return section.schema == null &&
+      section.report_sha256 == null &&
+      section.real_state_only == null &&
+      section.shadow_only == null &&
+      section.raw_signed_tx_redacted == null &&
+      section.provenance == null &&
+      section.summary == null;
+  }
+  if (
+    section.schema !== "oasis.reth-dual-deep-2tx-osaka-drill.v1" ||
+    !isSha256(section.report_sha256) ||
+    section.real_state_only !== false ||
+    section.shadow_only !== true ||
+    section.raw_signed_tx_redacted !== true
+  ) {
+    return false;
+  }
+
+  const prov = section.provenance;
+  if (
+    !hasExactKeys(prov, dualDeep2txProvenanceKeys) ||
+    prov.chain_id !== 1 ||
+    typeof prov.hardfork !== "string" ||
+    !whaleOsakaDrillHardforks.has(prov.hardfork) ||
+    typeof prov.anvil_backend !== "string" ||
+    !whaleOsakaDrillBackends.has(prov.anvil_backend) ||
+    !isPosSafeInt(prov.fork_block_number) ||
+    typeof prov.fork_block_hash !== "string" ||
+    !lowerHash32Pattern.test(prov.fork_block_hash) ||
+    prov.fork_block_hash === depositProbeZeroHash32 ||
+    !isPosSafeInt(prov.state_block_number) ||
+    typeof prov.state_block_hash !== "string" ||
+    !lowerHash32Pattern.test(prov.state_block_hash) ||
+    prov.state_block_hash === depositProbeZeroHash32 ||
+    typeof prov.execution_base_fee_wei !== "string" ||
+    !posUintStrPattern.test(prov.execution_base_fee_wei) ||
+    typeof prov.exchange_rate_wad !== "string" ||
+    !posUintStrPattern.test(prov.exchange_rate_wad) ||
+    typeof prov.ekubo_direct_pool_id !== "string" ||
+    !lowerHash32Pattern.test(prov.ekubo_direct_pool_id) ||
+    prov.ekubo_direct_pool_id === depositProbeZeroHash32 ||
+    typeof prov.wsteth_leg1_pool_id !== "string" ||
+    !lowerHash32Pattern.test(prov.wsteth_leg1_pool_id) ||
+    prov.wsteth_leg1_pool_id === depositProbeZeroHash32 ||
+    typeof prov.wsteth_leg2_pool_id !== "string" ||
+    !lowerHash32Pattern.test(prov.wsteth_leg2_pool_id) ||
+    prov.wsteth_leg2_pool_id === depositProbeZeroHash32 ||
+    prov.pool_disjointness_verified !== true ||
+    prov.ekubo_direct_pool_id === prov.wsteth_leg1_pool_id ||
+    prov.ekubo_direct_pool_id === prov.wsteth_leg2_pool_id ||
+    prov.wsteth_leg1_pool_id === prov.wsteth_leg2_pool_id ||
+    !isStrictlyAscendingBigIntList(prov.surge_deposits_eth_wei, posUintStrPattern) ||
+    prov.surge_deposits_eth_wei.length > dualDeep2txMaxSurges ||
+    !isStrictlyAscendingBigIntList(prov.base_fees_wei, posUintStrPattern) ||
+    !isNonNegSafeInt(prov.bribe_share_bps) ||
+    prov.bribe_share_bps > 10_000 ||
+    !isNonNegSafeInt(prov.counterfactual_1tx_gas_estimate) ||
+    prov.counterfactual_1tx_gas_estimate < whaleOsakaDrillMinTxGas ||
+    prov.counterfactual_only !== true
+  ) {
+    return false;
+  }
+
+  const s = section.summary;
+  const surgeCount = prov.surge_deposits_eth_wei.length;
+  const bfCount = prov.base_fees_wei.length;
+  const totalCells = surgeCount * bfCount;
+  if (
+    !hasExactKeys(s, dualDeep2txSummaryKeys) ||
+    typeof s.all_surges_passed !== "boolean" ||
+    typeof s.all_invariants_passed !== "boolean" ||
+    s.surge_count !== surgeCount ||
+    s.base_fee_count !== bfCount ||
+    s.total_cells !== totalCells ||
+    !isNonNegSafeInt(s.surges_passed_count) ||
+    s.surges_passed_count > surgeCount ||
+    !isNonNegSafeInt(s.dual_splits_executed_count) ||
+    s.dual_splits_executed_count > surgeCount ||
+    !isNonNegSafeInt(s.dual_splits_passed_count) ||
+    s.dual_splits_passed_count > s.dual_splits_executed_count ||
+    typeof s.all_zero_wei_residuals !== "boolean" ||
+    typeof s.all_pool_disjointness_verified !== "boolean" ||
+    typeof s.all_same_block_verified !== "boolean" ||
+    typeof s.all_two_tokens_burned_verified !== "boolean" ||
+    !isNonNegSafeInt(s.dual_2tx_wins_count) ||
+    !isUintStr(s.max_dual_2tx_gain_vs_best_single_wei) ||
+    s.counterfactual_1tx_gas_estimate !== prov.counterfactual_1tx_gas_estimate ||
+    s.counterfactual_only !== true ||
+    !isUintStr(s.max_counterfactual_1tx_gas_savings_wei) ||
+    s.all_surges_passed !== (s.surges_passed_count === surgeCount) ||
+    (s.dual_splits_executed_count === 0 &&
+      (s.all_same_block_verified || s.all_two_tokens_burned_verified)) ||
+    s.all_invariants_passed !==
+      (s.all_surges_passed &&
+        s.all_zero_wei_residuals &&
+        s.all_pool_disjointness_verified &&
+        s.all_same_block_verified &&
+        s.all_two_tokens_burned_verified)
+  ) {
+    return false;
+  }
+
+  if (!hasExactKeys(s.winner_counts_by_strategy, dualDeep2txWinners)) return false;
+  let wSum = 0;
+  for (const k of dualDeep2txWinners) {
+    const v = s.winner_counts_by_strategy[k];
+    if (!isNonNegSafeInt(v)) return false;
+    wSum += v;
+  }
+  if (
+    wSum !== totalCells ||
+    s.winner_counts_by_strategy.dual_deep_sequential_2tx !== s.dual_2tx_wins_count
+  ) {
+    return false;
+  }
+
+  const surgeSet = new Set(prov.surge_deposits_eth_wei);
+  if (!hasExactKeys(s.first_2tx_crossover_surge_eth_wei_by_base_fee, prov.base_fees_wei)) {
+    return false;
+  }
+  let fcNonNull = 0;
+  for (const bf of prov.base_fees_wei) {
+    const fv = s.first_2tx_crossover_surge_eth_wei_by_base_fee[bf];
+    if (fv !== null) {
+      if (typeof fv !== "string" || !surgeSet.has(fv)) return false;
+      fcNonNull += 1;
+    }
+  }
+  if ((s.dual_2tx_wins_count === 0 && fcNonNull > 0) ||
+      (s.dual_2tx_wins_count > 0 && fcNonNull === 0)) {
+    return false;
+  }
+
+  if (!Array.isArray(s.measured_gas_by_surge) || s.measured_gas_by_surge.length !== surgeCount) {
+    return false;
+  }
+  let countedDualExec = 0;
+  for (let i = 0; i < surgeCount; i++) {
+    const grow = s.measured_gas_by_surge[i];
+    const expId = `surge_${String(i + 1).padStart(2, "0")}`;
+    if (
+      !hasExactKeys(grow, dualDeep2txMeasuredGasKeys) ||
+      grow.surge_id !== expId ||
+      grow.synthetic_surge_deposit_eth_wei !== prov.surge_deposits_eth_wei[i] ||
+      !isNonNegSafeInt(grow.ekubo_1tx_gas_used) ||
+      !isNonNegSafeInt(grow.wsteth_1tx_gas_used) ||
+      !isNonNegSafeInt(grow.dual_2tx_tx1_gas_used) ||
+      !isNonNegSafeInt(grow.dual_2tx_tx2_gas_used) ||
+      !isNonNegSafeInt(grow.dual_2tx_combined_gas_used) ||
+      typeof grow.dual_split_executed !== "boolean" ||
+      grow.dual_2tx_combined_gas_used !== grow.dual_2tx_tx1_gas_used + grow.dual_2tx_tx2_gas_used
+    ) {
+      return false;
+    }
+    if (grow.dual_split_executed) {
+      countedDualExec += 1;
+      if (
+        grow.dual_2tx_tx1_gas_used < whaleOsakaDrillMinTxGas ||
+        grow.dual_2tx_tx2_gas_used < whaleOsakaDrillMinTxGas
+      ) {
+        return false;
+      }
+    } else if (
+      grow.dual_2tx_tx1_gas_used !== 0 ||
+      grow.dual_2tx_tx2_gas_used !== 0 ||
+      grow.dual_2tx_combined_gas_used !== 0
+    ) {
+      return false;
+    }
+  }
+  return countedDualExec === s.dual_splits_executed_count;
+}
+
 function waveSectionsAgree(summary, engines, rethBurn) {
   const specs = [
     ["reth_minipool_oracle", isValidMinipoolOracle],
@@ -4856,6 +5338,8 @@ function waveSectionsAgree(summary, engines, rethBurn) {
     ["reth_saturn_exit_unlocks", isValidSaturnExitUnlocks],
     ["reth_whale_osaka_drill", isValidWhaleOsakaDrill],
     ["reth_beacon_countdown", isValidBeaconCountdown],
+    ["reth_dual_deep_whale", isValidDualDeepWhale],
+    ["reth_dual_deep_2tx_drill", isValidDualDeep2txDrill],
   ];
   for (const [key, validate] of specs) {
     const inSummary = Object.hasOwn(summary, key);
@@ -5265,6 +5749,8 @@ function renderRethBurn(rethBurn) {
   const seu = rethBurn.reth_saturn_exit_unlocks ?? null;
   const wod = rethBurn.reth_whale_osaka_drill ?? null;
   const bcd = rethBurn.reth_beacon_countdown ?? null;
+  const ddw = rethBurn.reth_dual_deep_whale ?? null;
+  const dd2 = rethBurn.reth_dual_deep_2tx_drill ?? null;
   const hasWaveSections = Boolean(
     mp?.available ||
     wf?.available ||
@@ -5281,7 +5767,9 @@ function renderRethBurn(rethBurn) {
     wes?.available ||
     seu?.available ||
     wod?.available ||
-    bcd?.available
+    bcd?.available ||
+    ddw?.available ||
+    dd2?.available
   );
   if (!rethBurn.available && !hasWaveSections) {
     $("radar-reth-status").textContent = "当前快照未包含 rETH Burn 研究遥测（只读，无执行权限）。";
@@ -5714,6 +6202,34 @@ function renderRethBurn(rethBurn) {
       {
         label: "Beacon Next Megapool Unlock",
         value: nextText,
+      },
+    );
+  }
+  if (ddw?.available) {
+    const prov = ddw.provenance;
+    const s = ddw.summary;
+    statsCards.push(
+      {
+        label: "Dual-Deep Whale Split (2-tx / 1-tx Wins)",
+        value: `blk ${fmtInt(prov.cl_probe_block_number)} · 2-tx ${fmtInt(s.dual_2tx_wins_count)}/${fmtInt(s.total_cells)} · 1-tx CF ${fmtInt(s.dual_1tx_wins_count)}/${fmtInt(s.total_cells)} · flips=${fmtInt(s.counterfactual_1tx_winner_flip_count)}`,
+      },
+      {
+        label: "Dual-Deep Whale Gain & 1-tx Entrypoint",
+        value: `max_2tx_gain=+${formatWeiToEth6(s.max_dual_2tx_gain_vs_single_wei)} ETH · max_1tx_save=${formatWeiToEth6(s.max_atomic_1tx_gas_savings_wei)} ETH · recommend_1tx=${s.recommend_new_1tx_contract_entrypoint}`,
+      },
+    );
+  }
+  if (dd2?.available) {
+    const prov = dd2.provenance;
+    const s = dd2.summary;
+    statsCards.push(
+      {
+        label: "Dual-Deep 2-tx Osaka Drill (Surges / Disjoint)",
+        value: `blk ${fmtInt(prov.fork_block_number)} (${prov.hardfork}) · ${fmtInt(s.surges_passed_count)}/${fmtInt(s.surge_count)} surges · 2-tx exec=${fmtInt(s.dual_splits_executed_count)} · wins=${fmtInt(s.dual_2tx_wins_count)}/${fmtInt(s.total_cells)} · disjoint=${s.all_pool_disjointness_verified}`,
+      },
+      {
+        label: "Dual-Deep 2-tx Osaka Gain & CF 1-tx Bound",
+        value: `max_2tx_gain=+${formatWeiToEth6(s.max_dual_2tx_gain_vs_best_single_wei)} ETH · cf_1tx_save_max=${formatWeiToEth6(s.max_counterfactual_1tx_gas_savings_wei)} ETH (counterfactual_only=${s.counterfactual_only}) · real_state_only=${dd2.real_state_only}`,
       },
     );
   }
@@ -6761,6 +7277,102 @@ function renderRethBurn(rethBurn) {
     } else if (bcd !== null) {
       detailLines.push("Beacon Unlock Countdown: Not loaded");
       tableRows.push([esc("Beacon Unlock Countdown"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (ddw?.available) {
+      const prov = ddw.provenance;
+      const cap = ddw.capacity_diagnostics;
+      const s = ddw.summary;
+      const ddwSummary = [
+        `cl_blk=${fmtInt(prov.cl_probe_block_number)}`,
+        `curve=${prov.wsteth_curve_source}`,
+        `2tx_wins=${fmtInt(s.dual_2tx_wins_count)}/${fmtInt(s.total_cells)}`,
+        `1tx_cf_wins=${fmtInt(s.dual_1tx_wins_count)}/${fmtInt(s.total_cells)}`,
+        `flips=${fmtInt(s.counterfactual_1tx_winner_flip_count)}`,
+        `recommend_1tx=${s.recommend_new_1tx_contract_entrypoint}`,
+      ].join(" · ");
+      const ddwEcon = [
+        `max_fillable=${formatWeiToEth6(cap.combined_disjoint_max_fillable_reth_wei)} rETH`,
+        `max_2tx_gain=+${formatWeiToEth6(s.max_dual_2tx_gain_vs_single_wei)} ETH`,
+        `max_1tx_save=${formatWeiToEth6(s.max_atomic_1tx_gas_savings_wei)} ETH`,
+      ].join(" · ");
+      detailLines.push(
+        `Dual-Deep Whale Split Analysis [${shadowNonDirectBadge}] · ${ddwSummary} · sha256=${short(ddw.report_sha256, 12)}`
+      );
+      detailLines.push(`Dual-Deep Whale Split Economics: ${ddwEcon}`);
+      tableRows.push(
+        [
+          esc("Dual-Deep Whale Split (Zero-RPC)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`2tx_wins=${fmtInt(s.dual_2tx_wins_count)}/${fmtInt(s.total_cells)}`),
+            badgeHtml(`recommend_1tx=${s.recommend_new_1tx_contract_entrypoint}`),
+          ].join(" "),
+          `${esc(ddwSummary)} · ${digestHtml(ddw.report_sha256)}`,
+        ],
+        [
+          esc("Dual-Deep Whale Capacity & 1-tx Savings"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`flips=${fmtInt(s.counterfactual_1tx_winner_flip_count)}`),
+          ].join(" "),
+          esc(ddwEcon),
+        ],
+      );
+    } else if (ddw !== null) {
+      detailLines.push("Dual-Deep Whale Split Analysis: Not loaded");
+      tableRows.push([esc("Dual-Deep Whale Split Analysis"), badgeHtml("Not loaded"), esc("Not loaded")]);
+    }
+
+    if (dd2?.available) {
+      const prov = dd2.provenance;
+      const s = dd2.summary;
+      const dd2Summary = [
+        `fork_blk=${fmtInt(prov.fork_block_number)}`,
+        `hardfork=${prov.hardfork}`,
+        `surges=${fmtInt(s.surges_passed_count)}/${fmtInt(s.surge_count)}`,
+        `2tx_exec=${fmtInt(s.dual_splits_executed_count)}`,
+        `2tx_wins=${fmtInt(s.dual_2tx_wins_count)}/${fmtInt(s.total_cells)}`,
+        `same_blk=${s.all_same_block_verified}`,
+        `two_burns=${s.all_two_tokens_burned_verified}`,
+        `real_state_only=${dd2.real_state_only}`,
+      ].join(" · ");
+      const dd2Gas = s.measured_gas_by_surge
+        .map(g => `${g.surge_id}:${fmtInt(g.dual_2tx_combined_gas_used)}`)
+        .join(", ");
+      const dd2Econ = [
+        `max_2tx_gain=+${formatWeiToEth6(s.max_dual_2tx_gain_vs_best_single_wei)} ETH`,
+        `cf_1tx_save_max=${formatWeiToEth6(s.max_counterfactual_1tx_gas_savings_wei)} ETH`,
+        `gas_2tx=[${dd2Gas}]`,
+      ].join(" · ");
+      detailLines.push(
+        `Dual-Deep 2-tx Osaka Drill [${shadowNonDirectBadge}] · ${dd2Summary} · sha256=${short(dd2.report_sha256, 12)}`
+      );
+      detailLines.push(`Dual-Deep 2-tx Osaka Gas & Economics: ${dd2Econ}`);
+      tableRows.push(
+        [
+          esc("Dual-Deep 2-tx Osaka Drill (Synthetic)"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`real_state_only=${dd2.real_state_only}`),
+            badgeHtml(`surges=${fmtInt(s.surges_passed_count)}/${fmtInt(s.surge_count)}`),
+            badgeHtml(`disjoint=${s.all_pool_disjointness_verified}`),
+          ].join(" "),
+          `${esc(dd2Summary)} · ${digestHtml(dd2.report_sha256)}`,
+        ],
+        [
+          esc("Dual-Deep 2-tx Gas & Counterfactual 1-tx Bound"),
+          [
+            badgeHtml(shadowNonDirectBadge),
+            badgeHtml(`counterfactual_only=${s.counterfactual_only}`),
+            badgeHtml(`2tx_wins=${fmtInt(s.dual_2tx_wins_count)}/${fmtInt(s.total_cells)}`),
+          ].join(" "),
+          esc(dd2Econ),
+        ],
+      );
+    } else if (dd2 !== null) {
+      detailLines.push("Dual-Deep 2-tx Osaka Drill: Not loaded");
+      tableRows.push([esc("Dual-Deep 2-tx Osaka Drill"), badgeHtml("Not loaded"), esc("Not loaded")]);
     }
   }
   $("radar-reth-detail").textContent = detailLines.join("\n");

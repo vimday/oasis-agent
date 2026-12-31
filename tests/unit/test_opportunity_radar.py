@@ -2,6 +2,7 @@ import copy
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -14,6 +15,13 @@ from fastapi.testclient import TestClient
 from oasis_agent.fastpath.opportunity_lifecycle import (
     PoolBlockObservation,
     calibrate_pool_lifecycle,
+)
+from oasis_agent.fastpath.reth_dual_deep_whale import (
+    REPORT_SCHEMA as DUAL_DEEP_WHALE_SCHEMA,
+)
+from oasis_agent.fastpath.reth_dual_deep_whale import (
+    analyze_dual_deep_whale_splits,
+    verify_dual_deep_whale_report,
 )
 from oasis_agent.fastpath.reth_split_backtest import (
     PROBE_SCHEMA as CL_PROBE_SCHEMA,
@@ -82,6 +90,18 @@ from scripts.probe_reth_saturn_exit_unlocks import (
 )
 from scripts.run_opportunity_radar import main as radar_main
 from scripts.run_opportunity_radar import run_radar
+from scripts.run_reth_dual_deep_2tx_osaka_drill import (
+    DRILL_SCHEMA as DUAL_DEEP_2TX_DRILL_SCHEMA,
+)
+from scripts.run_reth_dual_deep_2tx_osaka_drill import (
+    compute_drill_summary as compute_dual_2tx_drill_summary,
+)
+from scripts.run_reth_dual_deep_2tx_osaka_drill import (
+    compute_surge_multi_base_fee_comparison as compute_dual_2tx_multi_bf,
+)
+from scripts.run_reth_dual_deep_2tx_osaka_drill import (
+    verify_dual_deep_2tx_osaka_drill_report,
+)
 from scripts.run_reth_whale_exit_osaka_drill import (
     DRILL_SCHEMA as WHALE_OSAKA_DRILL_SCHEMA,
 )
@@ -6348,13 +6368,14 @@ def test_opportunity_radar_wave45_dual_tier_inflow_gas_model_and_half_key_reject
     assert gm["additional_minipool_gas_increment_source"] == "pbs_drill"
 
     # Fail closed if only ONE dual-tier key is present or source is invalid.
-    for bad_name, mutator in (
+    mutators: tuple[tuple[str, Callable[[dict[str, Any]], Any]], ...] = (
         ("only_increment", lambda g: g.pop("additional_minipool_gas_increment_source")),
         ("only_source", lambda g: g.pop("additional_minipool_gas_increment")),
         ("bad_add_source", lambda g: g.update({"additional_minipool_gas_increment_source": "foo"})),
         ("neg_add_inc", lambda g: g.update({"additional_minipool_gas_increment": -1})),
         ("bool_add_inc", lambda g: g.update({"additional_minipool_gas_increment": True})),
-    ):
+    )
+    for bad_name, mutator in mutators:
         bad_body = copy.deepcopy(body)
         mutator(bad_body["gas_model"])
         bad_path = tmp_path / f"bad_dual_{bad_name}.json"
@@ -8780,6 +8801,641 @@ def test_opportunity_radar_refuses_tampered_wave50_beacon_countdown(
             "--bench-iters",
             "5",
             "--reth-beacon-countdown-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _sample_wave51_dual_deep_whale_report() -> dict[str, Any]:
+    """Build a real verified Wave 50 oasis.reth-dual-deep-whale-split.v1 report."""
+    cl_probe: dict[str, Any] = {
+        "schema": CL_PROBE_SCHEMA,
+        "chain_id": 1,
+        "shadow_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "fault": None,
+        "block": {
+            "block_number": 26_747_144,
+            "block_hash": "0x" + "ce" * 32,
+            "parent_hash": "0x" + "cd" * 32,
+            "base_fee_wei": "180903106",
+            "timestamp": 1_798_133_015,
+        },
+        "exchange_rate_wad": "1178845000000000000",
+        "pools": [
+            {
+                "address": "0x553e9c493678d8606d6a5ba284643db2110df823",
+                "effective_cost_wad": "1170225758251795544",
+                "fee_pips": 100,
+                "liquidity": "207231076146990996711",
+                "orientation": "reth_weth",
+                "spot_rate_wad": "1170108735675970363",
+                "sqrt_price_x96": "85702342881059841580779280873",
+                "status": "ok",
+                "tick": 1571,
+                "tick_spacing": 1,
+                "usable": True,
+                "venue": "univ3_100",
+            },
+            {
+                "address": "0x00000000000014aa86c5d3c41765bb24e11bd701",
+                "effective_cost_wad": "1171956018363864356",
+                "fee_u64": "9223372036854775",
+                "fixed_sqrt_ratio_x128": "314407131969620132676481290300135833600",
+                "liquidity": "2998579885061731080014",
+                "orientation": "eth_reth",
+                "pool_id": "0x964a1828ae0e55c939c302b3647a65d77f93f950f14723c0ddbc9e7479758116",
+                "spot_rate_wad": "1171370040354682423",
+                "sqrt_ratio_raw": "38107944355029531064202071734",
+                "status": "ok",
+                "tick": -158175,
+                "tick_spacing": 1000,
+                "usable": True,
+                "venue": "ekubo_eth_reth_964a1828",
+            },
+        ],
+        "tick_deltas_by_venue": {
+            "ekubo_eth_reth_964a1828": [
+                {"tick": -165000, "liquidity_net": "663471091074101103983"},
+                {"tick": -164000, "liquidity_net": "1231518171624183143352"},
+                {"tick": -162000, "liquidity_net": "107122770778636906343"},
+            ],
+            "univ3_100": [
+                {"tick": 1572, "liquidity_net": "-207230842049758324360"},
+            ],
+        },
+    }
+    cl_probe["report_sha256"] = compute_probe_report_sha256(cl_probe)
+    osaka_body = _sample_wave50_whale_osaka_drill_body()
+    osaka_sealed = json.loads(_seal_report(osaka_body))
+    eth = 10**18
+    report = analyze_dual_deep_whale_splits(
+        cl_probe=cl_probe,
+        osaka_whale_drill=osaka_sealed,
+        surge_deposits_eth_wei=(24 * eth, 48 * eth, 72 * eth),
+        base_fees_wei=(50_000_000, 200_000_000, 1_000_000_000),
+        split_grid_steps=10,
+    )
+    assert verify_dual_deep_whale_report(report)
+    return report
+
+
+def _sample_wave51_dual_deep_2tx_drill_body() -> dict[str, Any]:
+    """Build an unsealed Wave 51 oasis.reth-dual-deep-2tx-osaka-drill.v1 report body."""
+    eth = 10**18
+    wad = 10**18
+    rate = 1_178_845_000_000_000_000
+    bal_before = 2 * eth // 10
+    exec_bf = 200_000_000
+    base_fees = (50_000_000, 200_000_000, 1_000_000_000)
+    surges = (24 * eth, 48 * eth, 72 * eth)
+    bribe_share_bps = 9_000
+    cf_1tx_gas = 395_000
+    p_ek = "0x964a1828ae0e55c939c302b3647a65d77f93f950f14723c0ddbc9e7479758116"
+    p_ws1 = "0x" + "aa" * 32
+    p_ws2 = "0x" + "bb" * 32
+    exec_addr = "0x000000000000000000000000000000000000a001"
+    zero_res = {
+        "executor_eth": "0",
+        "executor_reth": "0",
+        "executor_weth": "0",
+        "executor_wsteth": "0",
+        "coinbase": "0",
+        "operator": "0",
+        "log_eth": "0",
+        "log_reth": "0",
+    }
+
+    per_surges: list[dict[str, Any]] = []
+    surge_specs = [
+        (24 * eth, 20 * eth, 18 * eth, 18 * eth, 2 * eth, 260 * 10**15, 210 * 10**15, 240 * 10**15),
+        (
+            48 * eth,
+            26 * eth,
+            24 * eth,
+            22 * eth,
+            18 * eth,
+            300 * 10**15,
+            260 * 10**15,
+            480 * 10**15,
+        ),
+        (
+            72 * eth,
+            26 * eth,
+            28 * eth,
+            26 * eth,
+            28 * eth,
+            300 * 10**15,
+            280 * 10**15,
+            560 * 10**15,
+        ),
+    ]
+    for idx, (dep, q_ek, q_ws, d_ek, d_ws, g_ek, g_ws, g_du) in enumerate(surge_specs, 1):
+        after = bal_before + dep
+        max_burn = (after * wad) // rate
+        red_ek = (q_ek * rate) // wad
+        red_ws = (q_ws * rate) // wad
+        red_d1 = (d_ek * rate) // wad
+        red_d2 = (d_ws * rate) // wad
+        g_d1 = (g_du * 55) // 100
+        g_d2 = g_du - g_d1
+        ek_gas = 225_950
+        ws_gas = 334_495
+        comb_gas = ek_gas + ws_gas
+        ek_bps = (d_ek * 10_000) // (d_ek + d_ws)
+        ws_bps = 10_000 - ek_bps
+
+        strats: dict[str, dict[str, Any]] = {
+            "ekubo_direct_only_1tx": {
+                "strategy": "ekubo_direct_only_1tx",
+                "tx_count": 1,
+                "path": "executeAtomicBurnEkuboPacked",
+                "executed_on_fork": True,
+                "execution_skipped_reason": None,
+                "passed": True,
+                "executor_address": exec_addr,
+                "tx_hash": "0x" + sha256_hex(f"w51-ek-{idx}".encode()),
+                "block_number": 26_747_150 + idx,
+                "nonce": 1,
+                "status": 1,
+                "gas_used": ek_gas,
+                "calldata_bytes": 100,
+                "access_list_entries": 2,
+                "access_list_storage_keys": 2,
+                "effective_gas_price_wei": str(exec_bf),
+                "block_base_fee_wei": str(exec_bf),
+                "tx_gas_fee_wei": str(ek_gas * exec_bf),
+                "expected_reth_burn_wei": str(q_ek),
+                "total_reth_burned_wei": str(q_ek),
+                "total_eth_owed_wei": str(red_ek - g_ek),
+                "total_eth_redeemed_wei": str(red_ek),
+                "total_gross_profit_wei": str(g_ek),
+                "total_bribe_paid_wei": "100000000000000",
+                "net_profit_at_execution_wei": str(g_ek - ek_gas * exec_bf),
+                "ekubo_pool_id": p_ek,
+                "univ4_pool_id": None,
+                "tokens_burned_event_count": 1,
+                "single_burn_verified": True,
+                "zero_inventory_start": True,
+                "zero_wei_residuals": True,
+                "executor_reth_after_wei": "0",
+                "executor_weth_after_wei": "0",
+                "executor_wsteth_after_wei": "0",
+                "residuals_wei": dict(zero_res),
+            },
+            "wsteth_two_hop_only_1tx": {
+                "strategy": "wsteth_two_hop_only_1tx",
+                "tx_count": 1,
+                "path": "executeAtomicBurnWstethTwoHopPacked",
+                "executed_on_fork": True,
+                "execution_skipped_reason": None,
+                "passed": True,
+                "executor_address": exec_addr,
+                "tx_hash": "0x" + sha256_hex(f"w51-ws-{idx}".encode()),
+                "block_number": 26_747_150 + idx,
+                "nonce": 1,
+                "status": 1,
+                "gas_used": ws_gas,
+                "calldata_bytes": 164,
+                "access_list_entries": 3,
+                "access_list_storage_keys": 3,
+                "effective_gas_price_wei": str(exec_bf),
+                "block_base_fee_wei": str(exec_bf),
+                "tx_gas_fee_wei": str(ws_gas * exec_bf),
+                "expected_reth_burn_wei": str(q_ws),
+                "total_reth_burned_wei": str(q_ws),
+                "total_eth_owed_wei": str(red_ws - g_ws),
+                "total_eth_redeemed_wei": str(red_ws),
+                "total_gross_profit_wei": str(g_ws),
+                "total_bribe_paid_wei": "100000000000000",
+                "net_profit_at_execution_wei": str(g_ws - ws_gas * exec_bf),
+                "ekubo_pool_id": p_ws1,
+                "univ4_pool_id": p_ws2,
+                "tokens_burned_event_count": 1,
+                "single_burn_verified": True,
+                "zero_inventory_start": True,
+                "zero_wei_residuals": True,
+                "executor_reth_after_wei": "0",
+                "executor_weth_after_wei": "0",
+                "executor_wsteth_after_wei": "0",
+                "residuals_wei": dict(zero_res),
+                "two_hop_conservation": {
+                    "wsteth_amount_unit": "wstETH_wei",
+                    "ekubo_wsteth_out_wei": str(q_ws),
+                    "wsteth_transfer_wei": str(q_ws),
+                    "univ4_wsteth_in_wei": str(q_ws),
+                    "wsteth_transfer_verified": True,
+                    "wsteth_conservation_verified": True,
+                },
+            },
+            "dual_deep_sequential_2tx": {
+                "strategy": "dual_deep_sequential_2tx",
+                "tx_count": 2,
+                "paths": [
+                    "executeAtomicBurnEkuboPacked",
+                    "executeAtomicBurnWstethTwoHopPacked",
+                ],
+                "executed_on_fork": True,
+                "dual_split_executed": True,
+                "skip_reason": None,
+                "passed": True,
+                "executor_address": exec_addr,
+                "same_block_verified": True,
+                "consecutive_nonces_verified": True,
+                "pool_disjointness_verified": True,
+                "tx1_ekubo_pool_id": p_ek,
+                "tx2_ekubo_pool_id": p_ws1,
+                "tx2_univ4_pool_id": p_ws2,
+                "tx1_gas_used": ek_gas,
+                "tx2_gas_used": ws_gas,
+                "combined_gas_used": comb_gas,
+                "tx1_calldata_bytes": 100,
+                "tx2_calldata_bytes": 164,
+                "combined_calldata_bytes": 264,
+                "tx1_reth_burned_wei": str(d_ek),
+                "tx2_reth_burned_wei": str(d_ws),
+                "total_reth_burned_wei": str(d_ek + d_ws),
+                "ekubo_share_bps": ek_bps,
+                "wsteth_share_bps": ws_bps,
+                "total_eth_owed_wei": str((red_d1 - g_d1) + (red_d2 - g_d2)),
+                "total_eth_redeemed_wei": str(red_d1 + red_d2),
+                "total_gross_profit_wei": str(g_du),
+                "total_bribe_paid_wei": "200000000000000",
+                "total_tx_gas_fee_wei": str(comb_gas * exec_bf),
+                "net_profit_at_execution_wei": str(g_du - comb_gas * exec_bf),
+                "tokens_burned_event_count": 2,
+                "two_tokens_burned_verified": True,
+                "zero_inventory_start": True,
+                "zero_wei_residuals": True,
+                "executor_reth_after_wei": "0",
+                "executor_weth_after_wei": "0",
+                "executor_wsteth_after_wei": "0",
+                "residuals_wei": dict(zero_res),
+                "counterfactual_1tx_gas_bound": {
+                    "counterfactual_only": True,
+                    "counterfactual_1tx_gas_estimate": cf_1tx_gas,
+                    "combined_2tx_gas_used": comb_gas,
+                    "gas_savings_vs_2tx": comb_gas - cf_1tx_gas,
+                },
+                "tx1": {
+                    "path": "executeAtomicBurnEkuboPacked",
+                    "tx_hash": "0x" + sha256_hex(f"w51-d1-{idx}".encode()),
+                    "block_number": 26_747_160 + idx,
+                    "transaction_index": 0,
+                    "nonce": 1,
+                    "status": 1,
+                    "gas_used": ek_gas,
+                    "calldata_bytes": 100,
+                    "access_list_entries": 2,
+                    "effective_gas_price_wei": str(exec_bf),
+                    "block_base_fee_wei": str(exec_bf),
+                    "tx_gas_fee_wei": str(ek_gas * exec_bf),
+                    "expected_reth_burn_wei": str(d_ek),
+                    "reth_burned_wei": str(d_ek),
+                    "eth_owed_wei": str(red_d1 - g_d1),
+                    "eth_redeemed_wei": str(red_d1),
+                    "gross_profit_wei": str(g_d1),
+                    "bribe_paid_wei": "100000000000000",
+                    "tokens_burned_event_count": 1,
+                    "single_burn_verified": True,
+                    "ekubo_pool_id": p_ek,
+                    "ekubo_swap_verified": True,
+                },
+                "tx2": {
+                    "path": "executeAtomicBurnWstethTwoHopPacked",
+                    "tx_hash": "0x" + sha256_hex(f"w51-d2-{idx}".encode()),
+                    "block_number": 26_747_160 + idx,
+                    "transaction_index": 1,
+                    "nonce": 2,
+                    "status": 1,
+                    "gas_used": ws_gas,
+                    "calldata_bytes": 164,
+                    "access_list_entries": 3,
+                    "effective_gas_price_wei": str(exec_bf),
+                    "block_base_fee_wei": str(exec_bf),
+                    "tx_gas_fee_wei": str(ws_gas * exec_bf),
+                    "expected_reth_burn_wei": str(d_ws),
+                    "reth_burned_wei": str(d_ws),
+                    "eth_owed_wei": str(red_d2 - g_d2),
+                    "eth_redeemed_wei": str(red_d2),
+                    "gross_profit_wei": str(g_d2),
+                    "bribe_paid_wei": "100000000000000",
+                    "tokens_burned_event_count": 1,
+                    "single_burn_verified": True,
+                    "ekubo_pool_id": p_ws1,
+                    "ekubo_swap_verified": True,
+                    "univ4_pool_id": p_ws2,
+                    "univ4_swap_verified": True,
+                    "two_hop_conservation": {
+                        "wsteth_amount_unit": "wstETH_wei",
+                        "ekubo_wsteth_out_wei": str(d_ws),
+                        "wsteth_transfer_wei": str(d_ws),
+                        "univ4_wsteth_in_wei": str(d_ws),
+                        "wsteth_transfer_verified": True,
+                        "wsteth_conservation_verified": True,
+                    },
+                },
+            },
+        }
+        multi_bf = compute_dual_2tx_multi_bf(
+            strategies=strats,
+            base_fees_wei=base_fees,
+            bribe_share_bps=bribe_share_bps,
+            counterfactual_1tx_gas_estimate=cf_1tx_gas,
+        )
+        per_surges.append(
+            {
+                "surge_id": f"surge_{idx:02d}",
+                "synthetic_surge_deposit_eth_wei": str(dep),
+                "reth_eth_balance_after_injection_wei": str(after),
+                "max_burnable_reth_wei": str(max_burn),
+                "sizing_quotes": {
+                    "ekubo_direct_only_1tx": {"feasible": True},
+                    "wsteth_two_hop_only_1tx": {"feasible": True},
+                    "dual_deep_sequential_2tx": {"feasible": True},
+                },
+                "strategies": strats,
+                "multi_base_fee_comparison": multi_bf,
+                "surge_passed": True,
+            }
+        )
+
+    summary = compute_dual_2tx_drill_summary(
+        per_surge_results=per_surges,
+        base_fees_wei=base_fees,
+        counterfactual_1tx_gas_estimate=cf_1tx_gas,
+    )
+    body: dict[str, Any] = {
+        "schema": DUAL_DEEP_2TX_DRILL_SCHEMA,
+        "generated_at_utc": "2026-12-31T05:30:00Z",
+        "disclaimer": "Synthetic loopback Osaka Anvil 2-tx drill (shadow-only, zero authority).",
+        "real_state_only": False,
+        "raw_signed_tx_redacted": True,
+        "all_surges_passed": summary["all_surges_passed"],
+        "all_invariants_passed": summary["all_invariants_passed"],
+        "shadow_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+        "fork_provenance": {
+            "anvil_backend": "docker",
+            "hardfork": "osaka",
+            "fork_url_redacted": "https://eth.drpc.org",
+            "chain_id": 1,
+            "fork_block_number": 26_747_144,
+            "fork_block_hash": "0x" + sha256_hex(b"w51-fork-blk"),
+            "fork_block_timestamp": 1_798_133_015,
+            "fork_base_fee_wei": str(exec_bf),
+            "state_block_number": 26_747_145,
+            "state_block_hash": "0x" + sha256_hex(b"w51-state-blk"),
+            "state_timestamp": 1_798_133_027,
+            "execution_base_fee_wei": str(exec_bf),
+            "reth_address": RETH_TOKEN_ADDRESS,
+            "reth_code_sha256": sha256_hex(b"w51-code-reth"),
+            "ekubo_core_address": "0x00000000000014aa86c5d3c41765bb24e11bd701",
+            "ekubo_code_sha256": sha256_hex(b"w51-code-ekubo"),
+            "univ4_pool_manager_address": "0x000000000004444c5dc75cb358380d2e3de08a90",
+            "univ4_code_sha256": sha256_hex(b"w51-code-univ4"),
+            "weth_address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+            "weth_code_sha256": sha256_hex(b"w51-code-weth"),
+            "wsteth_address": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0",
+            "wsteth_code_sha256": sha256_hex(b"w51-code-wsteth"),
+            "atomic_executor_address": exec_addr,
+            "ekubo_direct_pool_id": p_ek,
+            "wsteth_leg1_pool_id": p_ws1,
+            "wsteth_leg2_pool_id": p_ws2,
+            "pool_disjointness_verified": True,
+            "reth_eth_balance_before_injection_wei": str(bal_before),
+            "exchange_rate_wad": str(rate),
+            "exchange_rate_source": "reth_getExchangeRate",
+            "surge_deposits_eth_wei": [str(s) for s in surges],
+            "base_fees_wei": [str(b) for b in base_fees],
+            "bribe_wei": "100000000000000",
+            "bribe_share_bps": bribe_share_bps,
+            "sizing_grid_steps": 20,
+            "min_dual_leg_reth_wei": str(10**17),
+            "counterfactual_1tx_gas_estimate": cf_1tx_gas,
+            "counterfactual_only": True,
+        },
+        "per_surge_results": per_surges,
+        "summary": summary,
+    }
+    sealed_check = json.loads(_seal_report(body))
+    assert verify_dual_deep_2tx_osaka_drill_report(sealed_check)
+    return body
+
+
+def test_opportunity_radar_ingests_wave51_20th_and_21st_artifacts(tmp_path: Path) -> None:
+    whale_report = _sample_wave51_dual_deep_whale_report()
+    whale_path = tmp_path / "dual_deep_whale.json"
+    whale_path.write_bytes(canonical_json(whale_report))
+
+    drill_body = _sample_wave51_dual_deep_2tx_drill_body()
+    drill_bytes = _seal_report(drill_body)
+    drill_sha = json.loads(drill_bytes)["report_sha256"]
+    drill_path = tmp_path / "dual_deep_2tx_drill.json"
+    drill_path.write_bytes(drill_bytes)
+
+    out_dir = tmp_path / "radar-w51-both"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795600000000",
+            "--bench-iters",
+            "5",
+            "--reth-dual-deep-whale-json",
+            str(whale_path),
+            "--reth-dual-deep-2tx-drill-json",
+            str(drill_path),
+        ]
+    )
+    assert code == 0
+
+    manifest = json.loads((out_dir / "evidence_manifest.json").read_bytes())
+    report = json.loads((out_dir / "radar_report.json").read_bytes())
+    assert manifest["reth_dual_deep_whale_sha256"] == whale_report["report_sha256"]
+    assert manifest["reth_dual_deep_2tx_drill_sha256"] == drill_sha
+    assert report["reth_dual_deep_whale"]["schema"] == DUAL_DEEP_WHALE_SCHEMA
+    assert report["reth_dual_deep_whale"]["execution_eligible"] is False
+    assert report["reth_dual_deep_whale"]["counts_toward_direct_5bps_gate"] is False
+    assert report["reth_dual_deep_2tx_drill"]["schema"] == DUAL_DEEP_2TX_DRILL_SCHEMA
+    assert report["reth_dual_deep_2tx_drill"]["real_state_only"] is False
+    assert report["reth_dual_deep_2tx_drill"]["summary"]["dual_2tx_wins_count"] == 6
+    assert report["reth_dual_deep_2tx_drill"]["summary"]["counterfactual_only"] is True
+    assert report["reth_dual_deep_2tx_drill"]["execution_eligible"] is False
+    assert report["reth_dual_deep_2tx_drill"]["counts_toward_direct_5bps_gate"] is False
+
+    # Legacy omission: omitting both flags leaves both keys absent from report & manifest.
+    out_legacy = tmp_path / "radar-w51-legacy-omitted"
+    code_legacy = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_legacy),
+            "--now-ms",
+            "1795600000000",
+            "--bench-iters",
+            "5",
+        ]
+    )
+    assert code_legacy == 0
+    legacy_manifest = json.loads((out_legacy / "evidence_manifest.json").read_bytes())
+    legacy_report = json.loads((out_legacy / "radar_report.json").read_bytes())
+    assert "reth_dual_deep_whale_sha256" not in legacy_manifest
+    assert "reth_dual_deep_2tx_drill_sha256" not in legacy_manifest
+    assert "reth_dual_deep_whale" not in legacy_report
+    assert "reth_dual_deep_2tx_drill" not in legacy_report
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_direct_gate",
+        "float_gas",
+        "nonzero_rpc_cost",
+        "bad_capacity_sum",
+        "bad_win_count",
+        "bad_recommend_1tx",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave51_dual_deep_whale(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    report = copy.deepcopy(_sample_wave51_dual_deep_whale_report())
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    artifact_path = tmp_path / f"bad_w51_ddw_{tamper_case}.json"
+    if tamper_case == "bad_sha256":
+        report["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(report))
+    elif tamper_case == "float_gas":
+        raw = canonical_json(report)
+        artifact_path.write_bytes(raw.replace(b'"ekubo_0d_gas":175000', b'"ekubo_0d_gas":175000.5'))
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-dual-deep-whale-split.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "nonzero_rpc_cost":
+            body["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "bad_capacity_sum":
+            body["capacity_diagnostics"]["combined_disjoint_max_fillable_reth_wei"] = "0"
+        elif tamper_case == "bad_win_count":
+            body["summary"]["dual_2tx_wins_count"] = 999
+        elif tamper_case == "bad_recommend_1tx":
+            body["summary"]["recommend_new_1tx_contract_entrypoint"] = not body["summary"][
+                "recommend_new_1tx_contract_entrypoint"
+            ]
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w51_ddw_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795600000000",
+            "--bench-iters",
+            "5",
+            "--reth-dual-deep-whale-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "bad_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_direct_gate",
+        "real_state_true",
+        "float_gas",
+        "bad_pool_disjoint",
+        "cf_only_false",
+        "tx_block_mismatch",
+        "bad_burns_count",
+        "non_zero_residual",
+        "bad_summary_wins",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave51_dual_deep_2tx_drill(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    body = copy.deepcopy(_sample_wave51_dual_deep_2tx_drill_body())
+    artifact_path = tmp_path / f"bad_w51_dd2_{tamper_case}.json"
+    if tamper_case == "bad_sha256":
+        sealed = json.loads(_seal_report(body))
+        sealed["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(sealed))
+    elif tamper_case == "float_gas":
+        raw = _seal_report(body)
+        artifact_path.write_bytes(raw.replace(b'"tx1_gas_used":225950', b'"tx1_gas_used":225950.5'))
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-dual-deep-2tx-osaka-drill.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "real_state_true":
+            body["real_state_only"] = True
+        elif tamper_case == "bad_pool_disjoint":
+            body["fork_provenance"]["wsteth_leg1_pool_id"] = body["fork_provenance"][
+                "ekubo_direct_pool_id"
+            ]
+        elif tamper_case == "cf_only_false":
+            body["fork_provenance"]["counterfactual_only"] = False
+        elif tamper_case == "tx_block_mismatch":
+            body["per_surge_results"][0]["strategies"]["dual_deep_sequential_2tx"]["tx2"][
+                "block_number"
+            ] = 99_999_999
+        elif tamper_case == "bad_burns_count":
+            body["per_surge_results"][0]["strategies"]["dual_deep_sequential_2tx"][
+                "tokens_burned_event_count"
+            ] = 1
+        elif tamper_case == "non_zero_residual":
+            body["per_surge_results"][0]["strategies"]["dual_deep_sequential_2tx"]["residuals_wei"][
+                "executor_eth"
+            ] = "1"
+        elif tamper_case == "bad_summary_wins":
+            body["summary"]["dual_2tx_wins_count"] = 0
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w51_dd2_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795600000000",
+            "--bench-iters",
+            "5",
+            "--reth-dual-deep-2tx-drill-json",
             str(artifact_path),
         ]
     )
