@@ -4164,3 +4164,215 @@ def test_rust_heterogeneous_batch_bridge_and_scheduler_fail_closed(
             candidates=[cand, cand],
             gas_profile=profile,
         )
+
+
+# ---------------------------------------------------------------------------
+# Wave 50 Track 2: Pre-Parsed & Size-Cached Rust Hot-Path Parity & Benchmarks
+# ---------------------------------------------------------------------------
+
+
+def _make_wave50_hetero_candidates(
+    count: int, *, addr_offset: int = 960
+) -> list[DistributableMinipool]:
+    """Build deterministic 3-class heterogeneous candidates matching the Wave 49/50 benchmark."""
+    cands: list[DistributableMinipool] = []
+    for i in range(count):
+        kind: InflowSourceKind
+        if i % 3 == 0:
+            kind = "minipool_v3"
+            share_milli = 120 + i * 15
+        elif i % 3 == 1:
+            kind = "megapool"
+            share_milli = 280 + i * 20
+        else:
+            kind = "node_distributor"
+            share_milli = 320 + i * 18
+        cands.append(
+            DistributableMinipool.for_source_kind(
+                _mp_addr(addr_offset + i),
+                2 * WAD,
+                share_milli * (WAD // 1000),
+                source_kind=kind,
+            )
+        )
+    return cands
+
+
+def test_wave50_rust_preparsed_batch_qcap_and_lifecycle_bit_exact_parity(
+    rust_bridge: FastpathBridge,
+) -> None:
+    """Prove 100% bit-exact ``schedule_sha256`` and 0-wei parity between Python
+    ``schedule_heterogeneous_inflow_batch`` and accelerated pre-parsed/size-cached Rust
+    ``schedule_heterogeneous_inflow_batch_rust`` across repeated distinct ``q_cap`` injections
+    and non-trivial ``pool_lifecycle_adjustments`` (``win_prob_bps < 10000``,
+    ``revert_prob_bps > 0``, explicit & fallback ``revert_gas_used``, and non-zero
+    ``opportunity_cost_wei`` across all three route families)."""
+    profile = BatchGasProfile.wave48_canonical_profile()
+    cands_9 = _make_wave50_hetero_candidates(9, addr_offset=1400)
+
+    lifecycle_cases: list[tuple[str, dict[str, dict[str, int]] | None]] = [
+        ("no_lifecycle", None),
+        (
+            "all_three_families_revert_and_win_prob",
+            {
+                "light_inventory": {
+                    "win_prob_bps": 9_150,
+                    "revert_prob_bps": 225,
+                    "revert_gas_used": 72_500,
+                    "opportunity_cost_wei": 180_000_000_000,
+                },
+                EKUBO_ETH_RETH_POOL_ID: {
+                    "win_prob_bps": 9_550,
+                    "revert_prob_bps": 120,
+                    # Omit revert_gas_used to exercise fallback to route gas_used.
+                    "opportunity_cost_wei": 95_000_000_000,
+                },
+                q2.UNIV4_WSTETH_RETH_PRIMARY_POOL_ID: {
+                    "win_prob_bps": 8_750,
+                    "revert_prob_bps": 350,
+                    "revert_gas_used": 115_000,
+                    "opportunity_cost_wei": 420_000_000_000,
+                },
+            },
+        ),
+        (
+            "heavy_inventory_penalty_forces_dex_switch",
+            {
+                "light_inventory": {
+                    "win_prob_bps": 7_500,
+                    "revert_prob_bps": 800,
+                    "revert_gas_used": 90_000,
+                    "opportunity_cost_wei": 2_500_000_000_000_000,
+                },
+                EKUBO_ETH_RETH_POOL_ID: {
+                    "win_prob_bps": 9_800,
+                    "revert_prob_bps": 40,
+                    "revert_gas_used": 85_000,
+                    "opportunity_cost_wei": 40_000_000_000,
+                },
+            },
+        ),
+    ]
+
+    # Distinct existing collateral values exercising different q_cap injection points across k=0..6.
+    collateral_points = (
+        177_777_777_777_777_777,
+        412_345_678_901_234_567,
+        1_123_456_789_012_345_678,
+    )
+
+    seen_shas: set[str] = set()
+    for label, lc in lifecycle_cases:
+        base_req = _build_rust_base_request(
+            base_fee_wei=12 * GWEI,
+            inventory_reth_wei=4 * WAD,
+            inventory_refill_cost_bps=3,
+            min_net_profit_wei=500,
+            collateral_epoch_id=f"block:{BLK_NUMBER}:wave50-{label}",
+            pool_lifecycle_adjustments=lc,
+        )
+        for existing_collat in collateral_points:
+            py_res, rust_res = _run_py_vs_rust_hetero_parity(
+                rust_bridge,
+                base_req,
+                existing_collateral_eth_wei=existing_collat,
+                candidates=cands_9,
+                max_minipools=6,
+                max_subset_candidates=12,
+                min_net_profit_wei=2_500,
+                gas_profile=profile,
+            )
+            assert rust_res.schedule_sha256 == py_res.schedule_sha256
+            seen_shas.add(rust_res.schedule_sha256)
+
+            # Reversed candidate order produces bit-exact schedule_sha256.
+            rust_rev = schedule_heterogeneous_inflow_batch_rust(
+                rust_bridge,
+                base_req,
+                base_sweep_sizes_wei=BASE_SWEEP_GRID_WEI,
+                existing_collateral_eth_wei=existing_collat,
+                candidates=list(reversed(cands_9)),
+                max_minipools=6,
+                max_subset_candidates=12,
+                min_net_profit_wei=2_500,
+                gas_profile=profile,
+            )
+            assert rust_rev == rust_res
+            assert rust_rev.schedule_sha256 == rust_res.schedule_sha256
+
+    assert len(seen_shas) == len(lifecycle_cases) * len(collateral_points)
+
+
+def test_wave50_rust_preparsed_batch_3_6_12_cand_parity_and_latency_regression(
+    rust_bridge: FastpathBridge,
+) -> None:
+    """Verify bit-exact parity and median latency speedup across ``3cand_k3``, ``6cand_k6``,
+    and ``12cand_k8`` for the Wave 50 pre-parsed, size-cached Rust batch kernel."""
+    profile = BatchGasProfile.wave48_canonical_profile()
+    base_req = _build_rust_base_request(
+        base_fee_wei=10 * GWEI,
+        inventory_reth_wei=4 * WAD,
+        inventory_refill_cost_bps=2,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:wave50-bench",
+    )
+
+    benchmarks: dict[str, tuple[float, float]] = {}
+    for label, n_cands, max_k in (("3cand_k3", 3, 3), ("6cand_k6", 6, 6), ("12cand_k8", 12, 8)):
+        cands = _make_wave50_hetero_candidates(n_cands, addr_offset=960)
+        py_res, rust_res = _run_py_vs_rust_hetero_parity(
+            rust_bridge,
+            base_req,
+            existing_collateral_eth_wei=200_000_000_000_000_000,
+            candidates=cands,
+            max_minipools=max_k,
+            max_subset_candidates=12,
+            gas_profile=profile,
+        )
+        assert rust_res.schedule_sha256 == py_res.schedule_sha256
+
+        evaluator = make_rust_size_sweep_batch_evaluator(
+            rust_bridge,
+            base_req,
+            base_sweep_sizes_wei=BASE_SWEEP_GRID_WEI,
+            gas_profile=profile,
+        )
+        py_times_ns: list[int] = []
+        rust_times_ns: list[int] = []
+        for _ in range(5):
+            t0 = time.perf_counter_ns()
+            schedule_heterogeneous_inflow_batch(
+                block_number=BLK_NUMBER,
+                existing_collateral_eth_wei=200_000_000_000_000_000,
+                exchange_rate_wad=RATE_WAD,
+                base_fee_wei=10 * GWEI,
+                candidates=cands,
+                size_sweep_evaluator=evaluator,
+                max_minipools=max_k,
+                max_exact_search_pool=12,
+                gas_profile=profile,
+            )
+            py_times_ns.append(time.perf_counter_ns() - t0)
+
+            t1 = time.perf_counter_ns()
+            schedule_heterogeneous_inflow_batch_rust(
+                rust_bridge,
+                base_req,
+                base_sweep_sizes_wei=BASE_SWEEP_GRID_WEI,
+                existing_collateral_eth_wei=200_000_000_000_000_000,
+                candidates=cands,
+                max_minipools=max_k,
+                max_subset_candidates=12,
+                gas_profile=profile,
+            )
+            rust_times_ns.append(time.perf_counter_ns() - t1)
+
+        py_med_ms = statistics.median(py_times_ns) / 1_000_000
+        rust_med_ms = statistics.median(rust_times_ns) / 1_000_000
+        benchmarks[label] = (py_med_ms, rust_med_ms)
+        assert rust_med_ms < py_med_ms, (
+            f"{label}: Rust ({rust_med_ms:.3f} ms) should beat Python ({py_med_ms:.3f} ms)"
+        )
+
+    assert benchmarks["12cand_k8"][1] < 100.0, (
+        f"12cand_k8 Rust wrapper median {benchmarks['12cand_k8'][1]:.3f} ms exceeded test budget"
+    )
