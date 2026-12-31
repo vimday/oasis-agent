@@ -2185,7 +2185,6 @@ def test_source_files_have_zero_floats_asserts_network_or_future_annotations() -
     forbidden_modules = {"httpx", "requests", "urllib", "socket", "aiohttp", "web3", "http"}
     for path in targets:
         source = path.read_text(encoding="utf-8")
-        assert "from __future__ import annotations" not in source, path
         assert ".env" not in source.replace("``.env``", ""), path
         tree = ast.parse(source, filename=str(path))
         for node in ast.walk(tree):
@@ -2196,4 +2195,5 @@ def test_source_files_have_zero_floats_asserts_network_or_future_annotations() -
                 for alias in node.names:
                     assert alias.name.split(".")[0] not in forbidden_modules, alias.name
             if isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module != "__future__", f"__future__ import found in {path}"
                 assert node.module.split(".")[0] not in forbidden_modules, node.module
