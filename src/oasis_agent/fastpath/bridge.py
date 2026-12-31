@@ -745,6 +745,100 @@ _RETH_JOINT_BLOCK_SIZE_SWEEP_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
 _RETH_JOINT_BLOCK_BOOL_KEYS: Final[frozenset[str]] = frozenset(
     {"usable", "initialized", "include_crossovers"}
 )
+_RETH_HETERO_BATCH_SCHEMA: Final[str] = "oasis.rust-reth-heterogeneous-batch.v1"
+_RETH_HETERO_SCHEDULE_SCHEMA: Final[str] = "oasis.reth-heterogeneous-inflow-schedule.v1"
+_RETH_HETERO_BATCH_BOOL_KEYS: Final[frozenset[str]] = _RETH_JOINT_BLOCK_BOOL_KEYS | frozenset(
+    {"allowlisted"}
+)
+_RETH_HETERO_SOURCE_KINDS: Final[frozenset[str]] = frozenset(
+    {"minipool_v3", "minipool_legacy", "megapool", "node_distributor"}
+)
+_RETH_HETERO_CALL_STYLES: Final[frozenset[str]] = frozenset(
+    {"packed_0d", "packed_1d", "packed_2d", "struct_multi_d"}
+)
+_RETH_HETERO_LOWER_ADDR_RE: Final[re.Pattern[str]] = re.compile(r"^0x[0-9a-f]{40}$")
+_RETH_HETERO_ZERO_ADDR: Final[str] = "0x" + "00" * 40
+_RETH_HETERO_GAS_PROFILE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "inventory_0d_gas",
+        "ekubo_0d_gas",
+        "wsteth_0d_gas",
+        "inventory_packed_to_struct_overhead_gas",
+        "ekubo_packed_to_struct_overhead_gas",
+        "wsteth_packed_to_struct_overhead_gas",
+        "first_minipool_cold_overhead_gas",
+        "minipool_marginal_gas",
+        "megapool_marginal_gas",
+        "megapool_cold_overhead_gas",
+        "node_distributor_marginal_gas",
+        "node_distributor_cold_overhead_gas",
+    }
+)
+_RETH_HETERO_EVAL_POINT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "k",
+        "selected_addresses",
+        "selected_source_kinds",
+        "source_kind_counts",
+        "cumulative_collateral_eth_wei",
+        "max_burnable_reth_wei",
+        "extra_inflow_gas",
+        "subsets_considered",
+        "pareto_subsets_evaluated",
+        "has_optimal",
+        "optimal_burn_size_reth_wei",
+        "optimal_route_family",
+        "selected_call_style",
+        "expected_net_profit_wei",
+        "policy_max_bribe_wei",
+        "decision_sha256",
+        "capacity_exhausted",
+        "unbounded_would_exceed_capacity",
+        "greedy_prefix_addresses",
+        "greedy_prefix_extra_inflow_gas",
+        "greedy_prefix_expected_net_profit_wei",
+        "subset_beats_greedy",
+    }
+)
+_RETH_HETERO_BATCH_ROOT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema",
+        "schedule_schema",
+        "schedule_sha256",
+        "block_number",
+        "existing_collateral_eth_wei",
+        "exchange_rate_wad",
+        "base_fee_wei",
+        "gas_profile",
+        "candidates_submitted",
+        "candidates_eligible",
+        "exact_search_pool_size",
+        "max_k_evaluated",
+        "total_subsets_considered",
+        "total_pareto_subsets_evaluated",
+        "subsets_pruned_by_dominance",
+        "has_optimal",
+        "optimal_k",
+        "selected_addresses",
+        "selected_source_kinds",
+        "selected_source_kind_counts",
+        "selected_call_style",
+        "cumulative_collateral_eth_wei",
+        "max_burnable_reth_wei",
+        "extra_inflow_gas",
+        "optimal_burn_size_reth_wei",
+        "optimal_route_family",
+        "expected_net_profit_wei",
+        "policy_max_bribe_wei",
+        "decision_sha256",
+        "greedy_optimal_k",
+        "greedy_expected_net_profit_wei",
+        "exact_vs_greedy_profit_gain_wei",
+        "skipped_higher_ranked_candidate",
+        "evaluations_by_k",
+        *_RETH_ARBITER_ISOLATION_KEYS,
+    }
+)
 _RETH_JOINT_BLOCK_DIRECT_STATUSES: Final[frozenset[str]] = frozenset(
     {"quoted", "multi_tick_boundary", "pool_unusable"}
 )
@@ -7726,6 +7820,456 @@ def _decode_reth_joint_block_size_sweep(raw: Mapping[str, Any]) -> dict[str, Any
     }
 
 
+def _sanitize_reth_hetero_batch_value(
+    value: object, path: str, *, key_name: str | None = None
+) -> object:
+    """Validate strict non-float heterogeneous batch inputs and stringify >u64/<i64 ints."""
+    return _sanitize_strict(value, path, _RETH_HETERO_BATCH_BOOL_KEYS, key_name=key_name)
+
+
+def _decode_hetero_uint(value: object, name: str, *, low: int = 0, high: int | None = None) -> int:
+    parsed = value if type(value) is int and value >= 0 else _jb_cu_slow(value, name)
+    if parsed < low:
+        raise FastpathCallError(f"reth_hetero_batch {name} must be >= {low}, got {parsed}")
+    if high is not None and parsed > high:
+        raise FastpathCallError(f"reth_hetero_batch {name} must be <= {high}, got {parsed}")
+    return parsed
+
+
+def _decode_hetero_opt_uint(
+    value: object, name: str, *, low: int = 0, high: int | None = None
+) -> int | None:
+    if value is None:
+        return None
+    return _decode_hetero_uint(value, name, low=low, high=high)
+
+
+def _decode_hetero_addr_list(value: object, expected_len: int, name: str) -> list[str]:
+    if type(value) is not list or len(value) != expected_len:
+        raise FastpathCallError(f"reth_hetero_batch {name} must be list of length {expected_len}")
+    seen: set[str] = set()
+    out: list[str] = []
+    for idx, addr in enumerate(value):
+        if (
+            type(addr) is not str
+            or _RETH_HETERO_LOWER_ADDR_RE.fullmatch(addr) is None
+            or addr == _RETH_HETERO_ZERO_ADDR
+            or addr in seen
+        ):
+            raise FastpathCallError(f"reth_hetero_batch {name}[{idx}] invalid address: {addr!r}")
+        seen.add(addr)
+        out.append(addr)
+    return out
+
+
+def _decode_hetero_source_kinds(value: object, expected_len: int, name: str) -> list[str]:
+    if type(value) is not list or len(value) != expected_len:
+        raise FastpathCallError(f"reth_hetero_batch {name} must be list of length {expected_len}")
+    out: list[str] = []
+    for idx, kind in enumerate(value):
+        if type(kind) is not str or kind not in _RETH_HETERO_SOURCE_KINDS:
+            raise FastpathCallError(
+                f"reth_hetero_batch {name}[{idx}] invalid source_kind: {kind!r}"
+            )
+        out.append(kind)
+    return out
+
+
+def _decode_hetero_source_kind_counts(
+    value: object, expected_kinds: Sequence[str], name: str
+) -> dict[str, int]:
+    if not isinstance(value, Mapping) or set(value.keys()) != _RETH_HETERO_SOURCE_KINDS:
+        raise FastpathCallError(f"reth_hetero_batch {name} must have exact 4 source_kind keys")
+    expected: dict[str, int] = dict.fromkeys(_RETH_HETERO_SOURCE_KINDS, 0)
+    for kind in expected_kinds:
+        expected[kind] += 1
+    out: dict[str, int] = {}
+    for key, exp_count in expected.items():
+        raw_cnt = value[key]
+        if type(raw_cnt) is not int or raw_cnt != exp_count:
+            raise FastpathCallError(
+                f"reth_hetero_batch {name}[{key!r}] mismatch: got {raw_cnt!r}, expected {exp_count}"
+            )
+        out[key] = raw_cnt
+    return out
+
+
+def _decode_reth_heterogeneous_batch(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode and strictly validate an `oasis.rust-reth-heterogeneous-batch.v1` payload."""
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise FastpathCallError("reth_hetero_batch FFI response must be a JSON object")
+    if len(raw) != len(_RETH_HETERO_BATCH_ROOT_KEYS) or not _RETH_HETERO_BATCH_ROOT_KEYS.issuperset(
+        raw
+    ):
+        _require_joint_block_exact_keys(raw, _RETH_HETERO_BATCH_ROOT_KEYS, "hetero_batch.root")
+    _require_joint_block_isolation_flags(raw, "hetero_batch.root")
+
+    if raw["schema"] != _RETH_HETERO_BATCH_SCHEMA:
+        raise FastpathCallError(
+            f"reth_hetero_batch schema must be {_RETH_HETERO_BATCH_SCHEMA!r}, got {raw['schema']!r}"
+        )
+    if raw["schedule_schema"] != _RETH_HETERO_SCHEDULE_SCHEMA:
+        raise FastpathCallError(
+            f"reth_hetero_batch schedule_schema must be {_RETH_HETERO_SCHEDULE_SCHEMA!r}, "
+            f"got {raw['schedule_schema']!r}"
+        )
+
+    sha_match = _LIFECYCLE_SHA256_RE.fullmatch
+    schedule_sha = raw["schedule_sha256"]
+    if type(schedule_sha) is not str or sha_match(schedule_sha) is None:
+        raise FastpathCallError(f"reth_hetero_batch invalid schedule_sha256: {schedule_sha!r}")
+
+    block_number = _decode_hetero_uint(raw["block_number"], "block_number", low=0, high=_U64_MAX)
+    existing_collat = _decode_hetero_uint(
+        raw["existing_collateral_eth_wei"], "existing_collateral_eth_wei", low=0, high=_U256_MAX
+    )
+    exchange_rate_wad = _decode_hetero_uint(
+        raw["exchange_rate_wad"], "exchange_rate_wad", low=1, high=_U256_MAX
+    )
+    base_fee_wei = _decode_hetero_uint(raw["base_fee_wei"], "base_fee_wei", low=0, high=_U256_MAX)
+
+    raw_profile = raw["gas_profile"]
+    if not isinstance(raw_profile, Mapping) or set(raw_profile.keys()) != (
+        _RETH_HETERO_GAS_PROFILE_KEYS
+    ):
+        raise FastpathCallError("reth_hetero_batch gas_profile key mismatch")
+    gas_profile: dict[str, int] = {}
+    for pkey in _RETH_HETERO_GAS_PROFILE_KEYS:
+        gas_profile[pkey] = _decode_hetero_uint(
+            raw_profile[pkey], f"gas_profile.{pkey}", low=0, high=_U64_MAX
+        )
+
+    candidates_submitted = _decode_hetero_uint(
+        raw["candidates_submitted"], "candidates_submitted", low=0
+    )
+    candidates_eligible = _decode_hetero_uint(
+        raw["candidates_eligible"], "candidates_eligible", low=0, high=candidates_submitted
+    )
+    exact_search_pool_size = _decode_hetero_uint(
+        raw["exact_search_pool_size"],
+        "exact_search_pool_size",
+        low=0,
+        high=min(12, candidates_eligible),
+    )
+    max_k_evaluated = _decode_hetero_uint(
+        raw["max_k_evaluated"], "max_k_evaluated", low=0, high=min(8, candidates_eligible)
+    )
+    total_considered = _decode_hetero_uint(
+        raw["total_subsets_considered"], "total_subsets_considered", low=1
+    )
+    total_pareto = _decode_hetero_uint(
+        raw["total_pareto_subsets_evaluated"],
+        "total_pareto_subsets_evaluated",
+        low=1,
+        high=total_considered,
+    )
+    subsets_pruned = _decode_hetero_uint(
+        raw["subsets_pruned_by_dominance"], "subsets_pruned_by_dominance", low=0
+    )
+    if subsets_pruned != total_considered - total_pareto:
+        raise FastpathCallError(
+            "reth_hetero_batch subsets_pruned_by_dominance inconsistent with subset totals"
+        )
+
+    raw_evals = raw["evaluations_by_k"]
+    if type(raw_evals) is not list or len(raw_evals) != max_k_evaluated + 1:
+        raise FastpathCallError(
+            "reth_hetero_batch evaluations_by_k must be list of length max_k_evaluated + 1"
+        )
+
+    decoded_evals: list[dict[str, Any]] = []
+    for idx, pt in enumerate(raw_evals):
+        if (
+            not isinstance(pt, Mapping)
+            or len(pt) != len(_RETH_HETERO_EVAL_POINT_KEYS)
+            or not (_RETH_HETERO_EVAL_POINT_KEYS.issuperset(pt))
+        ):
+            _require_joint_block_exact_keys(
+                pt if isinstance(pt, Mapping) else {},
+                _RETH_HETERO_EVAL_POINT_KEYS,
+                f"hetero_batch.evaluations_by_k[{idx}]",
+            )
+        pt_k = _decode_hetero_uint(pt["k"], f"evaluations_by_k[{idx}].k", low=0, high=8)
+        if pt_k != idx:
+            raise FastpathCallError(f"reth_hetero_batch evaluations_by_k[{idx}].k={pt_k} != {idx}")
+        sel_addrs = _decode_hetero_addr_list(
+            pt["selected_addresses"], idx, f"evaluations_by_k[{idx}].selected_addresses"
+        )
+        sel_kinds = _decode_hetero_source_kinds(
+            pt["selected_source_kinds"], idx, f"evaluations_by_k[{idx}].selected_source_kinds"
+        )
+        kind_counts = _decode_hetero_source_kind_counts(
+            pt["source_kind_counts"], sel_kinds, f"evaluations_by_k[{idx}].source_kind_counts"
+        )
+        greedy_addrs = _decode_hetero_addr_list(
+            pt["greedy_prefix_addresses"], idx, f"evaluations_by_k[{idx}].greedy_prefix_addresses"
+        )
+        pt_collat = _decode_hetero_uint(
+            pt["cumulative_collateral_eth_wei"],
+            f"evaluations_by_k[{idx}].cumulative_collateral_eth_wei",
+            low=0,
+            high=_U256_MAX,
+        )
+        pt_max_burn = _decode_hetero_uint(
+            pt["max_burnable_reth_wei"],
+            f"evaluations_by_k[{idx}].max_burnable_reth_wei",
+            low=0,
+            high=_U256_MAX,
+        )
+        pt_extra_gas = _decode_hetero_uint(
+            pt["extra_inflow_gas"],
+            f"evaluations_by_k[{idx}].extra_inflow_gas",
+            low=0,
+            high=_U64_MAX,
+        )
+        pt_greedy_gas = _decode_hetero_uint(
+            pt["greedy_prefix_extra_inflow_gas"],
+            f"evaluations_by_k[{idx}].greedy_prefix_extra_inflow_gas",
+            low=0,
+            high=_U64_MAX,
+        )
+        pt_considered = _decode_hetero_uint(
+            pt["subsets_considered"], f"evaluations_by_k[{idx}].subsets_considered", low=1
+        )
+        pt_pareto = _decode_hetero_uint(
+            pt["pareto_subsets_evaluated"],
+            f"evaluations_by_k[{idx}].pareto_subsets_evaluated",
+            low=1,
+            high=pt_considered,
+        )
+
+        pt_has_opt = pt["has_optimal"]
+        pt_cap_exh = pt["capacity_exhausted"]
+        pt_unbounded = pt["unbounded_would_exceed_capacity"]
+        pt_beats = pt["subset_beats_greedy"]
+        if (
+            type(pt_has_opt) is not bool
+            or type(pt_cap_exh) is not bool
+            or type(pt_unbounded) is not bool
+            or type(pt_beats) is not bool
+        ):
+            raise FastpathCallError(
+                f"reth_hetero_batch evaluations_by_k[{idx}] boolean flags must be bool"
+            )
+
+        pt_greedy_profit = _decode_hetero_opt_uint(
+            pt["greedy_prefix_expected_net_profit_wei"],
+            f"evaluations_by_k[{idx}].greedy_prefix_expected_net_profit_wei",
+            low=1,
+        )
+        if not pt_has_opt:
+            if (
+                pt["optimal_burn_size_reth_wei"] is not None
+                or pt["optimal_route_family"] is not None
+                or pt["selected_call_style"] is not None
+                or pt["expected_net_profit_wei"] is not None
+                or pt["policy_max_bribe_wei"] is not None
+                or pt["decision_sha256"] is not None
+            ):
+                raise FastpathCallError(
+                    f"reth_hetero_batch evaluations_by_k[{idx}] winner fields must be null "
+                    "when has_optimal is False"
+                )
+            pt_burn: int | None = None
+            pt_fam: str | None = None
+            pt_style: str | None = None
+            pt_profit: int | None = None
+            pt_bribe: int | None = None
+            pt_sha: str | None = None
+        else:
+            pt_burn = _decode_hetero_uint(
+                pt["optimal_burn_size_reth_wei"],
+                f"evaluations_by_k[{idx}].optimal_burn_size_reth_wei",
+                low=1,
+                high=pt_max_burn,
+            )
+            raw_fam = pt["optimal_route_family"]
+            if type(raw_fam) is not str or raw_fam not in _RETH_ARBITER_ROUTE_FAMILIES:
+                raise FastpathCallError(
+                    f"reth_hetero_batch evaluations_by_k[{idx}] invalid route_family: {raw_fam!r}"
+                )
+            pt_fam = raw_fam
+            raw_style = pt["selected_call_style"]
+            if type(raw_style) is not str or raw_style not in _RETH_HETERO_CALL_STYLES:
+                raise FastpathCallError(
+                    f"reth_hetero_batch evaluations_by_k[{idx}] invalid call_style: {raw_style!r}"
+                )
+            pt_style = raw_style
+            pt_profit = _decode_hetero_uint(
+                pt["expected_net_profit_wei"],
+                f"evaluations_by_k[{idx}].expected_net_profit_wei",
+                low=1,
+            )
+            pt_bribe = _decode_hetero_uint(
+                pt["policy_max_bribe_wei"],
+                f"evaluations_by_k[{idx}].policy_max_bribe_wei",
+                low=0,
+            )
+            raw_sha = pt["decision_sha256"]
+            if type(raw_sha) is not str or sha_match(raw_sha) is None:
+                raise FastpathCallError(
+                    f"reth_hetero_batch evaluations_by_k[{idx}] invalid decision_sha256: "
+                    f"{raw_sha!r}"
+                )
+            pt_sha = raw_sha
+
+        decoded_evals.append(
+            {
+                "k": pt_k,
+                "selected_addresses": sel_addrs,
+                "selected_source_kinds": sel_kinds,
+                "source_kind_counts": kind_counts,
+                "cumulative_collateral_eth_wei": pt_collat,
+                "max_burnable_reth_wei": pt_max_burn,
+                "extra_inflow_gas": pt_extra_gas,
+                "subsets_considered": pt_considered,
+                "pareto_subsets_evaluated": pt_pareto,
+                "has_optimal": pt_has_opt,
+                "optimal_burn_size_reth_wei": pt_burn,
+                "optimal_route_family": pt_fam,
+                "selected_call_style": pt_style,
+                "expected_net_profit_wei": pt_profit,
+                "policy_max_bribe_wei": pt_bribe,
+                "decision_sha256": pt_sha,
+                "capacity_exhausted": pt_cap_exh,
+                "unbounded_would_exceed_capacity": pt_unbounded,
+                "greedy_prefix_addresses": greedy_addrs,
+                "greedy_prefix_extra_inflow_gas": pt_greedy_gas,
+                "greedy_prefix_expected_net_profit_wei": pt_greedy_profit,
+                "subset_beats_greedy": pt_beats,
+            }
+        )
+
+    has_optimal = raw["has_optimal"]
+    skipped_higher = raw["skipped_higher_ranked_candidate"]
+    if type(has_optimal) is not bool or type(skipped_higher) is not bool:
+        raise FastpathCallError("reth_hetero_batch root boolean flags must be bool")
+
+    greedy_optimal_k = _decode_hetero_opt_uint(
+        raw["greedy_optimal_k"], "greedy_optimal_k", low=0, high=max_k_evaluated
+    )
+    greedy_profit = _decode_hetero_opt_uint(
+        raw["greedy_expected_net_profit_wei"], "greedy_expected_net_profit_wei", low=1
+    )
+    exact_gain = _decode_hetero_uint(
+        raw["exact_vs_greedy_profit_gain_wei"], "exact_vs_greedy_profit_gain_wei", low=0
+    )
+
+    if not has_optimal:
+        optimal_k: int | None = None
+        sel_len = 0
+        sel_style: str | None = None
+        opt_burn: int | None = None
+        opt_fam: str | None = None
+        opt_profit: int | None = None
+        opt_bribe: int | None = None
+        opt_sha: str | None = None
+        if (
+            raw["optimal_k"] is not None
+            or raw["selected_call_style"] is not None
+            or raw["optimal_burn_size_reth_wei"] is not None
+            or raw["optimal_route_family"] is not None
+            or raw["expected_net_profit_wei"] is not None
+            or raw["policy_max_bribe_wei"] is not None
+            or raw["decision_sha256"] is not None
+        ):
+            raise FastpathCallError(
+                "reth_hetero_batch root winner fields must be null when has_optimal is False"
+            )
+    else:
+        optimal_k = _decode_hetero_uint(raw["optimal_k"], "optimal_k", low=0, high=max_k_evaluated)
+        sel_len = optimal_k
+        raw_root_style = raw["selected_call_style"]
+        if type(raw_root_style) is not str or raw_root_style not in _RETH_HETERO_CALL_STYLES:
+            raise FastpathCallError(
+                f"reth_hetero_batch invalid selected_call_style: {raw_root_style!r}"
+            )
+        sel_style = raw_root_style
+        opt_burn = _decode_hetero_uint(
+            raw["optimal_burn_size_reth_wei"],
+            "optimal_burn_size_reth_wei",
+            low=1,
+            high=_U256_MAX,
+        )
+        raw_root_fam = raw["optimal_route_family"]
+        if type(raw_root_fam) is not str or raw_root_fam not in _RETH_ARBITER_ROUTE_FAMILIES:
+            raise FastpathCallError(
+                f"reth_hetero_batch invalid optimal_route_family: {raw_root_fam!r}"
+            )
+        opt_fam = raw_root_fam
+        opt_profit = _decode_hetero_uint(
+            raw["expected_net_profit_wei"], "expected_net_profit_wei", low=1
+        )
+        opt_bribe = _decode_hetero_uint(raw["policy_max_bribe_wei"], "policy_max_bribe_wei", low=0)
+        raw_root_sha = raw["decision_sha256"]
+        if type(raw_root_sha) is not str or sha_match(raw_root_sha) is None:
+            raise FastpathCallError(f"reth_hetero_batch invalid decision_sha256: {raw_root_sha!r}")
+        opt_sha = raw_root_sha
+
+    root_sel_addrs = _decode_hetero_addr_list(
+        raw["selected_addresses"], sel_len, "selected_addresses"
+    )
+    root_sel_kinds = _decode_hetero_source_kinds(
+        raw["selected_source_kinds"], sel_len, "selected_source_kinds"
+    )
+    root_kind_counts = _decode_hetero_source_kind_counts(
+        raw["selected_source_kind_counts"], root_sel_kinds, "selected_source_kind_counts"
+    )
+    root_collat = _decode_hetero_uint(
+        raw["cumulative_collateral_eth_wei"],
+        "cumulative_collateral_eth_wei",
+        low=0,
+        high=_U256_MAX,
+    )
+    root_max_burn = _decode_hetero_uint(
+        raw["max_burnable_reth_wei"], "max_burnable_reth_wei", low=0, high=_U256_MAX
+    )
+    root_extra_gas = _decode_hetero_uint(
+        raw["extra_inflow_gas"], "extra_inflow_gas", low=0, high=_U64_MAX
+    )
+
+    return {
+        "schema": _RETH_HETERO_BATCH_SCHEMA,
+        "schedule_schema": _RETH_HETERO_SCHEDULE_SCHEMA,
+        "schedule_sha256": schedule_sha,
+        "block_number": block_number,
+        "existing_collateral_eth_wei": existing_collat,
+        "exchange_rate_wad": exchange_rate_wad,
+        "base_fee_wei": base_fee_wei,
+        "gas_profile": gas_profile,
+        "candidates_submitted": candidates_submitted,
+        "candidates_eligible": candidates_eligible,
+        "exact_search_pool_size": exact_search_pool_size,
+        "max_k_evaluated": max_k_evaluated,
+        "total_subsets_considered": total_considered,
+        "total_pareto_subsets_evaluated": total_pareto,
+        "subsets_pruned_by_dominance": subsets_pruned,
+        "has_optimal": has_optimal,
+        "optimal_k": optimal_k,
+        "selected_addresses": root_sel_addrs,
+        "selected_source_kinds": root_sel_kinds,
+        "selected_source_kind_counts": root_kind_counts,
+        "selected_call_style": sel_style,
+        "cumulative_collateral_eth_wei": root_collat,
+        "max_burnable_reth_wei": root_max_burn,
+        "extra_inflow_gas": root_extra_gas,
+        "optimal_burn_size_reth_wei": opt_burn,
+        "optimal_route_family": opt_fam,
+        "expected_net_profit_wei": opt_profit,
+        "policy_max_bribe_wei": opt_bribe,
+        "decision_sha256": opt_sha,
+        "greedy_optimal_k": greedy_optimal_k,
+        "greedy_expected_net_profit_wei": greedy_profit,
+        "exact_vs_greedy_profit_gain_wei": exact_gain,
+        "skipped_higher_ranked_candidate": skipped_higher,
+        "evaluations_by_k": decoded_evals,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def _sanitize_opportunity_lifecycle_value(
     value: object,
     path: str,
@@ -8519,6 +9063,13 @@ class FastpathBridge:
             eval_reth_joint_block_size_sweep_fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
             eval_reth_joint_block_size_sweep_fn.restype = ctypes.c_void_p
 
+        schedule_reth_heterogeneous_batch_fn = getattr(
+            cdll, "oasis_schedule_reth_heterogeneous_batch_json", None
+        )
+        if schedule_reth_heterogeneous_batch_fn is not None:
+            schedule_reth_heterogeneous_batch_fn.argtypes = [ctypes.c_char_p]
+            schedule_reth_heterogeneous_batch_fn.restype = ctypes.c_void_p
+
         self._cdll = cdll
         self._eval_fn = eval_fn
         self._free_fn = free_fn
@@ -8534,6 +9085,7 @@ class FastpathBridge:
         self._eval_reth_joint_block_fn = eval_reth_joint_block_fn
         self._eval_reth_joint_block_verdict_fn = eval_reth_joint_block_verdict_fn
         self._eval_reth_joint_block_size_sweep_fn = eval_reth_joint_block_size_sweep_fn
+        self._schedule_reth_heterogeneous_batch_fn = schedule_reth_heterogeneous_batch_fn
         self._v4_bitmap_steps_confirmed = False
         self._legacy_bitmap_steps_confirmed = False
 
@@ -9357,3 +9909,72 @@ class FastpathBridge:
             raise FastpathCallError(f"{symbol} response result must be a JSON object")
 
         return _decode_reth_joint_block_size_sweep(result)
+
+    def schedule_reth_heterogeneous_batch(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Execute the full 3-class heterogeneous k=0..8 Pareto-pruned inflow batch scheduler
+        in ONE compiled Rust C-ABI call (`oasis.rust-reth-heterogeneous-batch.v1`)."""
+        symbol = "oasis_schedule_reth_heterogeneous_batch_json"
+        batch_fn = self._schedule_reth_heterogeneous_batch_fn
+        if batch_fn is None:
+            raise FastpathCallError(f"native library {self._lib_path} lacks {symbol} export")
+        if type(request) is not dict and not isinstance(request, Mapping):
+            raise TypeError("request must be a mapping")
+        if "compact_wire" in request:
+            raise FastpathCallError("unknown field `compact_wire` in heterogeneous batch request")
+        raw_base = request.get("base_request")
+        if type(raw_base) is dict or isinstance(raw_base, Mapping):
+            if "compact_wire" in raw_base:
+                raise FastpathCallError(
+                    "unknown field `compact_wire` in heterogeneous batch base_request"
+                )
+            raw_wsteth = raw_base.get("wsteth_two_hop")
+            if (
+                type(raw_wsteth) is dict or isinstance(raw_wsteth, Mapping)
+            ) and "compact_wire" in raw_wsteth:
+                raise FastpathCallError(
+                    "unknown field `compact_wire` in heterogeneous batch "
+                    "base_request.wsteth_two_hop"
+                )
+
+        sanitized = _sanitize_reth_hetero_batch_value(request, "request")
+        if type(sanitized) is not dict:
+            raise TypeError("request must be a mapping")
+        try:
+            encoded = _PYDANTIC_TO_JSON(sanitized)
+        except (TypeError, ValueError) as exc:
+            raise FastpathCallError(
+                f"invalid rETH heterogeneous batch FFI request payload: {exc}"
+            ) from exc
+
+        if b"\x00" in encoded or b"\\u0000" in encoded:
+            raise FastpathCallError(f"{symbol} request payload contains interior NUL byte")
+
+        ptr: int | None = batch_fn(encoded)
+        if not ptr:
+            raise FastpathCallError(f"{symbol} returned null pointer")
+
+        try:
+            raw_bytes = _CTYPES_CAST(ptr, _CTYPES_CHAR_P).value
+        finally:
+            self._free_fn(ptr)
+
+        if raw_bytes is None:
+            raise FastpathCallError(f"{symbol} returned empty C string")
+
+        try:
+            decoded: object = _PYDANTIC_FROM_JSON(
+                raw_bytes, allow_inf_nan=False, cache_strings="keys"
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise FastpathCallError(f"invalid JSON from {symbol}: {exc}") from exc
+
+        if type(decoded) is not dict:
+            raise FastpathCallError(f"{symbol} response must be a JSON object")
+        if decoded.get("ok") is not True:
+            raise FastpathCallError(str(decoded.get("error", f"unknown {symbol} error")))
+
+        result = decoded.get("result")
+        if type(result) is not dict:
+            raise FastpathCallError(f"{symbol} response result must be a JSON object")
+
+        return _decode_reth_heterogeneous_batch(result)

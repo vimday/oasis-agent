@@ -11,7 +11,11 @@ from typing import Any
 import pytest
 
 from oasis_agent.fastpath import reth_wsteth_quoter as q2
-from oasis_agent.fastpath.bridge import FastpathBridge, FastpathUnavailableError
+from oasis_agent.fastpath.bridge import (
+    FastpathBridge,
+    FastpathCallError,
+    FastpathUnavailableError,
+)
 from oasis_agent.fastpath.burn_competition import RETH_TOKEN
 from oasis_agent.fastpath.cl_depth_quote import (
     DEFAULT_VENUE_TICK_SPACINGS,
@@ -63,6 +67,7 @@ from oasis_agent.fastpath.reth_minipool_scheduler import (
     MAX_TOTAL_MINIPOOL_BATCH_GAS,
     MINIPOOL_BATCH_SCHEDULE_SCHEMA,
     PBS_DRILL_SCHEMA,
+    RUST_HETEROGENEOUS_BATCH_SCHEMA,
     RUST_SIZE_SWEEP_SCHEMA,
     SATURN_INFLOW_SCAN_SCHEMA,
     WAVE47_EKUBO_0D_CANONICAL_GAS,
@@ -92,6 +97,7 @@ from oasis_agent.fastpath.reth_minipool_scheduler import (
     make_rust_size_sweep_batch_evaluator,
     rank_distributable_minipools,
     schedule_heterogeneous_inflow_batch,
+    schedule_heterogeneous_inflow_batch_rust,
     schedule_minipool_burn_batch,
     select_call_style_for_route_and_k,
     verify_heterogeneous_inflow_schedule,
@@ -382,6 +388,7 @@ def rust_bridge() -> FastpathBridge:
         except FastpathUnavailableError as exc:
             pytest.skip(f"liboasis_core shared library not built: {exc}")
     assert instance._eval_reth_joint_block_size_sweep_fn is not None
+    assert instance._schedule_reth_heterogeneous_batch_fn is not None
     return instance
 
 
@@ -3580,3 +3587,580 @@ def test_real_rust_bridge_heterogeneous_inflow_batch_skips_megapool_for_v3(
     assert res.exact_vs_greedy_profit_gain_wei > 0
     assert res.evaluations_by_k[1].subset_beats_greedy is True
     assert verify_heterogeneous_inflow_schedule(res.to_dict()) is True
+
+
+# ---------------------------------------------------------------------------
+# Wave 49 Track 2: Compiled Rust Single-FFI Heterogeneous Batch Kernel Parity
+# ---------------------------------------------------------------------------
+
+
+def _assert_hetero_schedule_bit_exact_parity(
+    py_res: HeterogeneousInflowScheduleResult,
+    rust_res: HeterogeneousInflowScheduleResult,
+) -> None:
+    """Assert 0-wei / bit-exact parity across every field and canonical ``schedule_sha256``."""
+    assert verify_heterogeneous_inflow_schedule(py_res.to_dict()) is True
+    assert verify_heterogeneous_inflow_schedule(rust_res.to_dict()) is True
+    _assert_no_floats(rust_res.to_dict())
+
+    assert rust_res.schedule_sha256 == py_res.schedule_sha256
+    assert rust_res.optimal_k == py_res.optimal_k
+    assert rust_res.selected_addresses == py_res.selected_addresses
+    assert rust_res.selected_source_kinds == py_res.selected_source_kinds
+    assert rust_res.expected_net_profit_wei == py_res.expected_net_profit_wei
+    assert rust_res.optimal_burn_size_reth_wei == py_res.optimal_burn_size_reth_wei
+    assert rust_res.optimal_route_family == py_res.optimal_route_family
+    assert rust_res.selected_call_style == py_res.selected_call_style
+    assert rust_res.policy_max_bribe_wei == py_res.policy_max_bribe_wei
+    assert rust_res.decision_sha256 == py_res.decision_sha256
+    assert rust_res.greedy_optimal_k == py_res.greedy_optimal_k
+    assert rust_res.greedy_expected_net_profit_wei == py_res.greedy_expected_net_profit_wei
+    assert rust_res.exact_vs_greedy_profit_gain_wei == py_res.exact_vs_greedy_profit_gain_wei
+    assert rust_res.skipped_higher_ranked_candidate is py_res.skipped_higher_ranked_candidate
+    assert rust_res.evaluations_by_k == py_res.evaluations_by_k
+    assert rust_res == py_res
+    assert rust_res.to_dict() == py_res.to_dict()
+
+    assert rust_res.execution_eligible is False
+    assert rust_res.release_permitted is False
+    assert rust_res.promotion_evaluated is False
+    assert rust_res.counts_toward_direct_5bps_gate is False
+
+
+def _run_py_vs_rust_hetero_parity(
+    rust_bridge: FastpathBridge,
+    base_req: Mapping[str, Any],
+    *,
+    base_sweep_sizes_wei: Sequence[int] = BASE_SWEEP_GRID_WEI,
+    existing_collateral_eth_wei: int,
+    candidates: Sequence[DistributableMinipool],
+    max_minipools: int = MAX_SCHEDULABLE_MINIPOOLS,
+    max_subset_candidates: int = MAX_HETEROGENEOUS_EXACT_SEARCH_POOL,
+    min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    gas_profile: BatchGasProfile | None = None,
+) -> tuple[HeterogeneousInflowScheduleResult, HeterogeneousInflowScheduleResult]:
+    profile = BatchGasProfile.wave48_canonical_profile() if gas_profile is None else gas_profile
+    evaluator = make_rust_size_sweep_batch_evaluator(
+        rust_bridge,
+        base_req,
+        base_sweep_sizes_wei=base_sweep_sizes_wei,
+        gas_profile=profile,
+    )
+    py_res = schedule_heterogeneous_inflow_batch(
+        block_number=base_req["block_number"],
+        existing_collateral_eth_wei=existing_collateral_eth_wei,
+        exchange_rate_wad=base_req["exchange_rate_wad"],
+        base_fee_wei=base_req["base_fee_wei"],
+        candidates=candidates,
+        size_sweep_evaluator=evaluator,
+        max_minipools=max_minipools,
+        max_exact_search_pool=max_subset_candidates,
+        min_net_profit_wei=min_net_profit_wei,
+        gas_profile=profile,
+    )
+    rust_res = schedule_heterogeneous_inflow_batch_rust(
+        rust_bridge,
+        base_req,
+        base_sweep_sizes_wei=base_sweep_sizes_wei,
+        existing_collateral_eth_wei=existing_collateral_eth_wei,
+        candidates=candidates,
+        max_minipools=max_minipools,
+        max_subset_candidates=max_subset_candidates,
+        min_net_profit_wei=min_net_profit_wei,
+        gas_profile=gas_profile,
+    )
+    _assert_hetero_schedule_bit_exact_parity(py_res, rust_res)
+    return py_res, rust_res
+
+
+def test_real_rust_single_ffi_heterogeneous_batch_bit_exact_parity_matrix(
+    rust_bridge: FastpathBridge,
+) -> None:
+    """Verify 0-wei and canonical ``schedule_sha256`` bit-exact parity between Python
+    ``schedule_heterogeneous_inflow_batch`` and single-FFI Rust
+    ``schedule_heterogeneous_inflow_batch_rust`` across homogeneous, 3-class heterogeneous,
+    greedy-beating, capacity-exhausted, >12-candidate pool selection, lifecycle-adjusted, and
+    edge-case fixtures."""
+    profile = BatchGasProfile.wave48_canonical_profile()
+
+    # 1. Homogeneous V3 + legacy minipools (k=0..5)
+    base_low = _build_rust_base_request(
+        base_fee_wei=OBS_BASE_FEE_WEI,
+        inventory_reth_wei=4 * WAD,
+        inventory_refill_cost_bps=2,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:parity-homogeneous",
+    )
+    homo_cands = [
+        DistributableMinipool.for_source_kind(
+            _mp_addr(901 + i),
+            WAD,
+            (120 + i * 35) * (WAD // 1000),
+            source_kind="minipool_v3" if i % 2 == 0 else "minipool_legacy",
+        )
+        for i in range(5)
+    ]
+    _, rust_homo = _run_py_vs_rust_hetero_parity(
+        rust_bridge,
+        base_low,
+        existing_collateral_eth_wei=150_000_000_000_000_000,
+        candidates=homo_cands,
+        gas_profile=profile,
+    )
+    assert rust_homo.has_optimal is True
+    assert rust_homo.candidates_eligible == 5
+
+    # 2. Greedy-beating 3-class (Megapool + NodeDistributor outrank V3 on marginal ETH/gas,
+    #    yet exact Rust subset skips both for V3 at 30 Gwei) + permutation invariance.
+    base_30g = _build_rust_base_request(
+        base_fee_wei=30 * GWEI,
+        inventory_reth_wei=2 * WAD,
+        inventory_refill_cost_bps=2,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:parity-greedy-beat",
+    )
+    cands_beat = [
+        DistributableMinipool.for_source_kind(
+            _mp_addr(911), WAD, 250_000_000_000_000_000, source_kind="megapool"
+        ),
+        DistributableMinipool.for_source_kind(
+            _mp_addr(912), WAD, 295_000_000_000_000_000, source_kind="node_distributor"
+        ),
+        DistributableMinipool.for_source_kind(
+            _mp_addr(913), WAD, 105_000_000_000_000_000, source_kind="minipool_v3"
+        ),
+    ]
+    _, rust_beat = _run_py_vs_rust_hetero_parity(
+        rust_bridge,
+        base_30g,
+        existing_collateral_eth_wei=600_000_000_000_000_000,
+        candidates=cands_beat,
+    )
+    assert rust_beat.has_optimal is True
+    assert rust_beat.optimal_k == 1
+    assert rust_beat.selected_addresses == (_mp_addr(913),)
+    assert rust_beat.selected_source_kinds == ("minipool_v3",)
+    assert rust_beat.skipped_higher_ranked_candidate is True
+    assert rust_beat.exact_vs_greedy_profit_gain_wei > 0
+
+    # Reversed candidate order produces identical schedule_sha256.
+    rust_beat_rev = schedule_heterogeneous_inflow_batch_rust(
+        rust_bridge,
+        base_30g,
+        base_sweep_sizes_wei=BASE_SWEEP_GRID_WEI,
+        existing_collateral_eth_wei=600_000_000_000_000_000,
+        candidates=list(reversed(cands_beat)),
+    )
+    assert rust_beat_rev == rust_beat
+    assert rust_beat_rev.schedule_sha256 == rust_beat.schedule_sha256
+
+    # 3. 3-class mixed with pool_lifecycle_adjustments + q_cap auto-injection +
+    #    base_request.min_net_profit_wei != scheduler min_net_profit_wei.
+    base_lc = _build_rust_base_request(
+        base_fee_wei=5 * GWEI,
+        inventory_reth_wei=3 * WAD,
+        inventory_refill_cost_bps=3,
+        min_net_profit_wei=100,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:parity-lifecycle",
+        pool_lifecycle_adjustments={
+            "light_inventory": {
+                "win_prob_bps": 9_400,
+                "revert_prob_bps": 150,
+                "revert_gas_used": 75_000,
+                "opportunity_cost_wei": 250_000_000_000,
+            },
+            EKUBO_ETH_RETH_POOL_ID: {
+                "win_prob_bps": 9_700,
+                "revert_prob_bps": 50,
+                "opportunity_cost_wei": 50_000_000_000,
+            },
+        },
+    )
+    mixed_6 = [
+        DistributableMinipool.for_source_kind(
+            _mp_addr(921), WAD, 160_000_000_000_000_000, source_kind="minipool_v3"
+        ),
+        DistributableMinipool.for_source_kind(
+            _mp_addr(922), WAD, 140_000_000_000_000_000, source_kind="minipool_legacy"
+        ),
+        DistributableMinipool.for_source_kind(
+            _mp_addr(923), 2 * WAD, 390_000_000_000_000_000, source_kind="megapool"
+        ),
+        DistributableMinipool.for_source_kind(
+            _mp_addr(924), 2 * WAD, 360_000_000_000_000_000, source_kind="megapool"
+        ),
+        DistributableMinipool.for_source_kind(
+            _mp_addr(925), 2 * WAD, 430_000_000_000_000_000, source_kind="node_distributor"
+        ),
+        DistributableMinipool.for_source_kind(
+            _mp_addr(926),
+            2 * WAD,
+            400_000_000_000_000_000,
+            source_kind="node_distributor",
+            allowlisted=False,
+        ),
+        DistributableMinipool.for_source_kind(
+            _mp_addr(927), WAD, 0, source_kind="minipool_v3", allowlisted=True
+        ),
+    ]
+    _, rust_mixed = _run_py_vs_rust_hetero_parity(
+        rust_bridge,
+        base_lc,
+        existing_collateral_eth_wei=333_333_333_333_333_333,
+        candidates=mixed_6,
+        min_net_profit_wei=10_000,
+        gas_profile=profile,
+    )
+    assert rust_mixed.candidates_submitted == 7
+    assert rust_mixed.candidates_eligible == 5
+
+    # 4. Capacity-exhausted (0 existing collateral + no eligible candidates) + empty candidates
+    _, rust_exh = _run_py_vs_rust_hetero_parity(
+        rust_bridge,
+        base_low,
+        existing_collateral_eth_wei=0,
+        candidates=[
+            DistributableMinipool.for_source_kind(_mp_addr(931), WAD, 0, source_kind="minipool_v3"),
+            DistributableMinipool.for_source_kind(
+                _mp_addr(932), WAD, WAD, source_kind="megapool", allowlisted=False
+            ),
+        ],
+    )
+    assert rust_exh.has_optimal is False
+    assert rust_exh.evaluations_by_k[0].capacity_exhausted is True
+
+    _, rust_empty = _run_py_vs_rust_hetero_parity(
+        rust_bridge,
+        base_low,
+        existing_collateral_eth_wei=500_000_000_000_000_000,
+        candidates=[],
+    )
+    assert rust_empty.candidates_submitted == 0
+    assert rust_empty.max_k_evaluated == 0
+
+    # 5. Edge cases: max_minipools=0, max_subset_candidates=0,
+    #    max_subset_candidates < max_minipools, >12 candidates (15 mixed -> effective
+    #    first-call ratio pool selection), and high min_net_profit_wei floor.
+    _run_py_vs_rust_hetero_parity(
+        rust_bridge,
+        base_low,
+        existing_collateral_eth_wei=500_000_000_000_000_000,
+        candidates=mixed_6,
+        max_minipools=0,
+    )
+    _run_py_vs_rust_hetero_parity(
+        rust_bridge,
+        base_30g,
+        existing_collateral_eth_wei=600_000_000_000_000_000,
+        candidates=cands_beat,
+        max_minipools=3,
+        max_subset_candidates=0,
+    )
+    _run_py_vs_rust_hetero_parity(
+        rust_bridge,
+        base_low,
+        existing_collateral_eth_wei=200_000_000_000_000_000,
+        candidates=mixed_6,
+        max_minipools=5,
+        max_subset_candidates=3,
+    )
+
+    cands_15: list[DistributableMinipool] = []
+    for idx in range(15):
+        kind: InflowSourceKind
+        if idx % 3 == 0:
+            kind = "megapool"
+            share_milli = 310 + idx * 10
+        elif idx % 3 == 1:
+            kind = "node_distributor"
+            share_milli = 360 + idx * 10
+        else:
+            kind = "minipool_v3"
+            share_milli = 115 + idx * 5
+        cands_15.append(
+            DistributableMinipool.for_source_kind(
+                _mp_addr(940 + idx),
+                2 * WAD,
+                share_milli * (WAD // 1000),
+                source_kind=kind,
+            )
+        )
+    _, rust_15 = _run_py_vs_rust_hetero_parity(
+        rust_bridge,
+        base_lc,
+        existing_collateral_eth_wei=100_000_000_000_000_000,
+        candidates=cands_15,
+        max_minipools=4,
+        max_subset_candidates=12,
+    )
+    assert rust_15.candidates_submitted == 15
+    assert rust_15.candidates_eligible == 15
+    assert rust_15.exact_search_pool_size == 12
+
+    _, rust_high_floor = _run_py_vs_rust_hetero_parity(
+        rust_bridge,
+        base_low,
+        existing_collateral_eth_wei=500_000_000_000_000_000,
+        candidates=cands_beat,
+        min_net_profit_wei=10 * WAD,
+    )
+    assert rust_high_floor.has_optimal is False
+    assert rust_high_floor.optimal_k is None
+
+
+def test_real_rust_single_ffi_heterogeneous_batch_12_candidate_k0_to_k8_parity_and_speedup(
+    rust_bridge: FastpathBridge,
+) -> None:
+    """Full 12-candidate 3-class ``k = 0..8`` (3,797 subsets, Pareto-pruned) bit-exact parity
+    and single-FFI Rust latency speedup benchmark vs multi-FFI Python loop."""
+    profile = BatchGasProfile.wave48_canonical_profile()
+    base_req = _build_rust_base_request(
+        base_fee_wei=10 * GWEI,
+        inventory_reth_wei=4 * WAD,
+        inventory_refill_cost_bps=2,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:parity-12cand-k0-k8",
+    )
+    cands_12: list[DistributableMinipool] = []
+    for i in range(12):
+        kind: InflowSourceKind
+        if i % 3 == 0:
+            kind = "minipool_v3"
+            share_milli = 120 + i * 15
+        elif i % 3 == 1:
+            kind = "megapool"
+            share_milli = 280 + i * 20
+        else:
+            kind = "node_distributor"
+            share_milli = 320 + i * 18
+        cands_12.append(
+            DistributableMinipool.for_source_kind(
+                _mp_addr(960 + i),
+                2 * WAD,
+                share_milli * (WAD // 1000),
+                source_kind=kind,
+            )
+        )
+
+    py_res, rust_res = _run_py_vs_rust_hetero_parity(
+        rust_bridge,
+        base_req,
+        existing_collateral_eth_wei=200_000_000_000_000_000,
+        candidates=cands_12,
+        max_minipools=8,
+        max_subset_candidates=12,
+        gas_profile=profile,
+    )
+    assert rust_res.total_subsets_considered == 3_797
+    assert rust_res.total_pareto_subsets_evaluated < 500
+    assert rust_res.schedule_sha256 == py_res.schedule_sha256
+
+    # Direct bridge wire check verifies schema, subsets_pruned_by_dominance, and locked flags.
+    direct_wire = rust_bridge.schedule_reth_heterogeneous_batch(
+        {
+            "base_request": base_req,
+            "base_sweep_sizes_reth_wei": list(BASE_SWEEP_GRID_WEI),
+            "existing_collateral_eth_wei": 200_000_000_000_000_000,
+            "candidates": [c.to_dict() for c in cands_12],
+            "gas_profile": profile.to_dict(),
+            "max_minipools": 8,
+            "max_subset_candidates": 12,
+            "min_net_profit_wei": DEFAULT_MIN_NET_PROFIT_WEI,
+        }
+    )
+    assert direct_wire["schema"] == RUST_HETEROGENEOUS_BATCH_SCHEMA
+    assert direct_wire["schedule_schema"] == HETEROGENEOUS_INFLOW_SCHEDULE_SCHEMA
+    assert direct_wire["schedule_sha256"] == rust_res.schedule_sha256
+    assert direct_wire["subsets_pruned_by_dominance"] == (
+        direct_wire["total_subsets_considered"] - direct_wire["total_pareto_subsets_evaluated"]
+    )
+    assert direct_wire["subsets_pruned_by_dominance"] > 3_000
+    assert direct_wire["execution_eligible"] is False
+    assert direct_wire["release_permitted"] is False
+    assert direct_wire["promotion_evaluated"] is False
+    assert direct_wire["counts_toward_direct_5bps_gate"] is False
+    _assert_no_floats(direct_wire)
+
+    # Latency benchmark: single-FFI Rust vs multi-FFI Python loop (5 measured runs).
+    evaluator = make_rust_size_sweep_batch_evaluator(
+        rust_bridge,
+        base_req,
+        base_sweep_sizes_wei=BASE_SWEEP_GRID_WEI,
+        gas_profile=profile,
+    )
+    py_times_ns: list[int] = []
+    rust_times_ns: list[int] = []
+    for _ in range(5):
+        t0 = time.perf_counter_ns()
+        schedule_heterogeneous_inflow_batch(
+            block_number=BLK_NUMBER,
+            existing_collateral_eth_wei=200_000_000_000_000_000,
+            exchange_rate_wad=RATE_WAD,
+            base_fee_wei=10 * GWEI,
+            candidates=cands_12,
+            size_sweep_evaluator=evaluator,
+            max_minipools=8,
+            max_exact_search_pool=12,
+            gas_profile=profile,
+        )
+        py_times_ns.append(time.perf_counter_ns() - t0)
+
+        t1 = time.perf_counter_ns()
+        schedule_heterogeneous_inflow_batch_rust(
+            rust_bridge,
+            base_req,
+            base_sweep_sizes_wei=BASE_SWEEP_GRID_WEI,
+            existing_collateral_eth_wei=200_000_000_000_000_000,
+            candidates=cands_12,
+            max_minipools=8,
+            max_subset_candidates=12,
+            gas_profile=profile,
+        )
+        rust_times_ns.append(time.perf_counter_ns() - t1)
+
+    py_med_ms = statistics.median(py_times_ns) / 1_000_000
+    rust_med_ms = statistics.median(rust_times_ns) / 1_000_000
+    assert rust_med_ms < py_med_ms, (
+        f"single-FFI Rust ({rust_med_ms:.3f} ms) should beat multi-FFI Python ({py_med_ms:.3f} ms)"
+    )
+    assert rust_med_ms < 250.0, f"12-cand k=0..8 Rust median {rust_med_ms:.3f} ms exceeded budget"
+
+
+def test_rust_heterogeneous_batch_bridge_and_scheduler_fail_closed(
+    rust_bridge: FastpathBridge,
+) -> None:
+    """Verify strict fail-closed validation on both FastpathBridge and
+    ``schedule_heterogeneous_inflow_batch_rust`` (floats, unknown fields, duplicates,
+    zero addresses, out-of-range caps, and tampered responses)."""
+    profile = BatchGasProfile.wave48_canonical_profile()
+    base_req = _build_rust_base_request(
+        base_fee_wei=OBS_BASE_FEE_WEI,
+        inventory_reth_wei=WAD,
+        collateral_epoch_id=f"block:{BLK_NUMBER}:fail-closed",
+    )
+    valid_wire: dict[str, Any] = {
+        "base_request": base_req,
+        "base_sweep_sizes_reth_wei": list(BASE_SWEEP_GRID_WEI),
+        "existing_collateral_eth_wei": 500_000_000_000_000_000,
+        "candidates": [
+            DistributableMinipool.for_source_kind(
+                _mp_addr(991), WAD, 200_000_000_000_000_000, source_kind="minipool_v3"
+            ).to_dict()
+        ],
+        "gas_profile": profile.to_dict(),
+        "max_minipools": 8,
+        "max_subset_candidates": 12,
+        "min_net_profit_wei": 1,
+    }
+
+    # Bridge-level rejections:
+    with pytest.raises(TypeError, match="mapping"):
+        rust_bridge.schedule_reth_heterogeneous_batch("bad")  # type: ignore[arg-type]
+
+    for bad_key in ("compact_wire", "rogue_field"):
+        bad_req = copy.deepcopy(valid_wire)
+        bad_req[bad_key] = True if bad_key == "compact_wire" else 1
+        with pytest.raises(FastpathCallError):
+            rust_bridge.schedule_reth_heterogeneous_batch(bad_req)
+
+    bad_base_cw = copy.deepcopy(valid_wire)
+    bad_base_cw["base_request"]["compact_wire"] = True
+    with pytest.raises(FastpathCallError, match="compact_wire"):
+        rust_bridge.schedule_reth_heterogeneous_batch(bad_base_cw)
+
+    bad_wst_cw = copy.deepcopy(valid_wire)
+    bad_wst_cw["base_request"]["wsteth_two_hop"]["compact_wire"] = True
+    with pytest.raises(FastpathCallError, match="compact_wire"):
+        rust_bridge.schedule_reth_heterogeneous_batch(bad_wst_cw)
+
+    bad_float = copy.deepcopy(valid_wire)
+    bad_float["existing_collateral_eth_wei"] = 1.5
+    with pytest.raises(TypeError, match="float"):
+        rust_bridge.schedule_reth_heterogeneous_batch(bad_float)
+
+    bad_zero = copy.deepcopy(valid_wire)
+    bad_zero["candidates"][0]["address"] = ZERO_ADDRESS
+    with pytest.raises(FastpathCallError, match="zero address"):
+        rust_bridge.schedule_reth_heterogeneous_batch(bad_zero)
+
+    bad_dup = copy.deepcopy(valid_wire)
+    bad_dup["candidates"].append(
+        {**valid_wire["candidates"][0], "address": _mp_addr(991).upper().replace("0X", "0x")}
+    )
+    with pytest.raises(FastpathCallError, match="duplicate"):
+        rust_bridge.schedule_reth_heterogeneous_batch(bad_dup)
+
+    bad_kind = copy.deepcopy(valid_wire)
+    bad_kind["candidates"][0]["source_kind"] = "smoothing_pool"
+    with pytest.raises(FastpathCallError):
+        rust_bridge.schedule_reth_heterogeneous_batch(bad_kind)
+
+    bad_k = copy.deepcopy(valid_wire)
+    bad_k["max_minipools"] = 9
+    with pytest.raises(FastpathCallError):
+        rust_bridge.schedule_reth_heterogeneous_batch(bad_k)
+
+    bad_m = copy.deepcopy(valid_wire)
+    bad_m["max_subset_candidates"] = 13
+    with pytest.raises(FastpathCallError):
+        rust_bridge.schedule_reth_heterogeneous_batch(bad_m)
+
+    # Scheduler wrapper fail-closed on tampered bridge responses:
+    good_resp = rust_bridge.schedule_reth_heterogeneous_batch(valid_wire)
+
+    class _TamperBridge:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def schedule_reth_heterogeneous_batch(self, request: Mapping[str, Any]) -> dict[str, Any]:
+            return copy.deepcopy(self._payload)
+
+    cand = DistributableMinipool.for_source_kind(
+        _mp_addr(991), WAD, 200_000_000_000_000_000, source_kind="minipool_v3"
+    )
+    # 1. Tampered schedule_sha256 rejected fail-closed
+    bad_sha_resp = copy.deepcopy(good_resp)
+    bad_sha_resp["schedule_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="schedule_sha256"):
+        schedule_heterogeneous_inflow_batch_rust(
+            _TamperBridge(bad_sha_resp),
+            base_req,
+            base_sweep_sizes_wei=BASE_SWEEP_GRID_WEI,
+            existing_collateral_eth_wei=500_000_000_000_000_000,
+            candidates=[cand],
+            gas_profile=profile,
+        )
+
+    # 2. Unlocked authority flag rejected fail-closed
+    bad_flag_resp = copy.deepcopy(good_resp)
+    bad_flag_resp["execution_eligible"] = True
+    with pytest.raises(ValueError, match="execution_eligible"):
+        schedule_heterogeneous_inflow_batch_rust(
+            _TamperBridge(bad_flag_resp),
+            base_req,
+            base_sweep_sizes_wei=BASE_SWEEP_GRID_WEI,
+            existing_collateral_eth_wei=500_000_000_000_000_000,
+            candidates=[cand],
+            gas_profile=profile,
+        )
+
+    # 3. Wrong schema rejected fail-closed
+    bad_schema_resp = copy.deepcopy(good_resp)
+    bad_schema_resp["schema"] = "oasis.rust-reth-heterogeneous-batch.v99"
+    with pytest.raises(ValueError, match="schema"):
+        schedule_heterogeneous_inflow_batch_rust(
+            _TamperBridge(bad_schema_resp),
+            base_req,
+            base_sweep_sizes_wei=BASE_SWEEP_GRID_WEI,
+            existing_collateral_eth_wei=500_000_000_000_000_000,
+            candidates=[cand],
+            gas_profile=profile,
+        )
+
+    # 4. Duplicate candidate rejected before FFI call
+    with pytest.raises(ValueError, match="duplicate"):
+        schedule_heterogeneous_inflow_batch_rust(
+            rust_bridge,
+            base_req,
+            base_sweep_sizes_wei=BASE_SWEEP_GRID_WEI,
+            existing_collateral_eth_wei=500_000_000_000_000_000,
+            candidates=[cand, cand],
+            gas_profile=profile,
+        )

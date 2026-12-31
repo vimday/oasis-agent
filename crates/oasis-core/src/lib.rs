@@ -11,5 +11,6 @@ pub mod reth_arbiter;
 pub mod reth_block;
 pub mod reth_burn;
 pub mod reth_joint_block;
+pub mod reth_minipool_batch;
 pub mod u256_math;
 pub mod wsteth_two_hop;

@@ -63,6 +63,7 @@ HETEROGENEOUS_INFLOW_SCHEDULE_SCHEMA: Final[
 ] = "oasis.reth-heterogeneous-inflow-schedule.v1"
 PBS_DRILL_SCHEMA: Final[str] = "oasis.reth-dynamic-pbs-drill.v1"
 RUST_SIZE_SWEEP_SCHEMA: Final[str] = "oasis.rust-reth-joint-block-size-sweep.v1"
+RUST_HETEROGENEOUS_BATCH_SCHEMA: Final[str] = "oasis.rust-reth-heterogeneous-batch.v1"
 SATURN_INFLOW_SCAN_SCHEMA: Final[str] = "oasis.reth-saturn-inflow-scan.v1"
 ACTIVE_MINIPOOL_SCAN_SCHEMA: Final[str] = "oasis.reth-active-minipool-scan.v1"
 
@@ -1594,6 +1595,13 @@ class RustSizeSweepBridge(Protocol):
     def evaluate_reth_joint_block_size_sweep(
         self, request: Mapping[str, Any]
     ) -> dict[str, Any]: ...
+
+
+class RustHeterogeneousBatchBridge(Protocol):
+    """Protocol satisfied by :class:`oasis_agent.fastpath.bridge.FastpathBridge` for single-FFI
+    3-class heterogeneous ``k = 0..8`` batch scheduling."""
+
+    def schedule_reth_heterogeneous_batch(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
 
 
 # ---------------------------------------------------------------------------
@@ -3864,6 +3872,381 @@ def verify_heterogeneous_inflow_schedule(payload: Mapping[str, Any]) -> bool:
 
     body = {key: value for key, value in payload.items() if key != "schedule_sha256"}
     return sha256_hex(canonical_json(body)) == digest
+
+
+def schedule_heterogeneous_inflow_batch_rust(
+    bridge: RustHeterogeneousBatchBridge,
+    base_request: Mapping[str, Any],
+    *,
+    base_sweep_sizes_wei: Sequence[int],
+    existing_collateral_eth_wei: int,
+    candidates: Sequence[DistributableMinipool],
+    max_minipools: int = MAX_SCHEDULABLE_MINIPOOLS,
+    max_subset_candidates: int = DEFAULT_HETEROGENEOUS_EXACT_SEARCH_POOL,
+    min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    gas_profile: BatchGasProfile | None = None,
+) -> HeterogeneousInflowScheduleResult:
+    """Execute the Wave 48 3-class heterogeneous ``k = 0..8`` batch subset optimizer in ONE
+    compiled Rust FFI call with 0-wei and canonical ``schedule_sha256`` parity against Python.
+
+    Sends the block snapshot, base sweep grid, candidates, and 12-field 3-class gas profile to
+    ``bridge.schedule_reth_heterogeneous_batch`` in a single FFI round-trip, reconstructs the
+    exact sealed :class:`HeterogeneousInflowScheduleResult`, and fail-closed verifies its
+    canonical SHA-256 seal via :func:`verify_heterogeneous_inflow_schedule`.
+    """
+    sched_fn = getattr(bridge, "schedule_reth_heterogeneous_batch", None)
+    if not callable(sched_fn):
+        raise TypeError("bridge must expose callable schedule_reth_heterogeneous_batch")
+    if not isinstance(base_request, Mapping):
+        raise TypeError("base_request must be a mapping")
+    _reject_floats(base_request, "base_request")
+    if "compact_wire" in base_request:
+        raise ValueError("base_request must not contain unknown field 'compact_wire'")
+
+    blk_num = _require_strict_int(
+        base_request.get("block_number"), "base_request.block_number", low=0, high=UINT64_MAX
+    )
+    _normalize_hash32(base_request.get("block_hash"), "base_request.block_hash")
+    _require_nonempty_str(
+        base_request.get("collateral_epoch_id"), "base_request.collateral_epoch_id"
+    )
+    exchange_rate_wad = _require_strict_int(
+        base_request.get("exchange_rate_wad"),
+        "base_request.exchange_rate_wad",
+        low=1,
+        high=UINT256_MAX,
+    )
+    base_fee_wei = _require_strict_int(
+        base_request.get("base_fee_wei"),
+        "base_request.base_fee_wei",
+        low=0,
+        high=UINT256_MAX,
+    )
+    _require_strict_int(
+        base_request.get("min_net_profit_wei", DEFAULT_MIN_NET_PROFIT_WEI),
+        "base_request.min_net_profit_wei",
+        low=0,
+        high=UINT256_MAX,
+    )
+    _require_strict_int(
+        base_request.get("max_bribe_share_bps", DEFAULT_MAX_BRIBE_SHARE_BPS),
+        "base_request.max_bribe_share_bps",
+        low=0,
+        high=BPS_DENOM,
+    )
+
+    direct_pool_keys = _extract_pool_ids(
+        base_request.get("direct_pools"), "base_request.direct_pools"
+    )
+    raw_wsteth = base_request.get("wsteth_two_hop")
+    if not isinstance(raw_wsteth, Mapping):
+        raise TypeError("base_request.wsteth_two_hop must be a mapping")
+    if "compact_wire" in raw_wsteth:
+        raise ValueError("base_request.wsteth_two_hop must not contain 'compact_wire'")
+    wsteth_pool_keys = _extract_pool_ids(
+        raw_wsteth.get("v4_pools"), "base_request.wsteth_two_hop.v4_pools"
+    )
+    overlap = set(direct_pool_keys).intersection(wsteth_pool_keys)
+    if overlap:
+        raise ValueError(
+            f"direct_pools and wsteth_two_hop.v4_pools share pool_id(s): {sorted(overlap)}"
+        )
+    base_lifecycle = _copy_base_lifecycle_adjustments(
+        base_request.get("pool_lifecycle_adjustments")
+    )
+
+    sorted_base_sizes = _validate_base_sweep_sizes(base_sweep_sizes_wei)
+    existing_collat = _require_strict_int(
+        existing_collateral_eth_wei,
+        "existing_collateral_eth_wei",
+        low=0,
+        high=UINT256_MAX,
+    )
+    max_mp = _require_strict_int(
+        max_minipools, "max_minipools", low=0, high=MAX_SCHEDULABLE_MINIPOOLS
+    )
+    max_pool = _require_strict_int(
+        max_subset_candidates,
+        "max_subset_candidates",
+        low=0,
+        high=MAX_HETEROGENEOUS_EXACT_SEARCH_POOL,
+    )
+    min_profit = _require_strict_int(
+        min_net_profit_wei, "min_net_profit_wei", low=0, high=UINT256_MAX
+    )
+    profile = BatchGasProfile.wave48_canonical_profile() if gas_profile is None else gas_profile
+    if not isinstance(profile, BatchGasProfile):
+        raise TypeError(
+            f"gas_profile must be a BatchGasProfile or None, got {type(gas_profile).__name__}"
+        )
+
+    if isinstance(candidates, str | bytes | bytearray | Mapping) or not isinstance(
+        candidates, Sequence
+    ):
+        raise TypeError("candidates must be a sequence of DistributableMinipool")
+    seen_addrs: set[str] = set()
+    wire_candidates: list[dict[str, Any]] = []
+    for idx, item in enumerate(candidates):
+        if not isinstance(item, DistributableMinipool):
+            raise TypeError(
+                f"candidates[{idx}] must be DistributableMinipool, got {type(item).__name__}"
+            )
+        addr = item.address.lower()
+        if addr in seen_addrs:
+            raise ValueError(f"duplicate minipool address in candidates: {addr}")
+        seen_addrs.add(addr)
+        wire_candidates.append(item.to_dict())
+
+    wsteth_template = {k: v for k, v in raw_wsteth.items() if k != "reth_out_sizes_wei"}
+    clean_base_request: dict[str, Any] = {
+        k: v
+        for k, v in base_request.items()
+        if k
+        not in (
+            "sweep_sizes_reth_wei",
+            "max_collateral_eth_wei",
+            "pool_lifecycle_adjustments",
+            "wsteth_two_hop",
+        )
+    }
+    clean_base_request["wsteth_two_hop"] = wsteth_template
+    if base_lifecycle:
+        clean_base_request["pool_lifecycle_adjustments"] = base_lifecycle
+
+    wire_request: dict[str, Any] = {
+        "base_request": clean_base_request,
+        "base_sweep_sizes_reth_wei": list(sorted_base_sizes),
+        "existing_collateral_eth_wei": existing_collat,
+        "candidates": wire_candidates,
+        "gas_profile": profile.to_dict(),
+        "max_minipools": max_mp,
+        "max_subset_candidates": max_pool,
+        "min_net_profit_wei": min_profit,
+    }
+
+    raw_resp = bridge.schedule_reth_heterogeneous_batch(wire_request)
+    if not isinstance(raw_resp, Mapping):
+        raise TypeError("bridge.schedule_reth_heterogeneous_batch must return a mapping")
+    if _contains_float(raw_resp):
+        _reject_floats(raw_resp, "rust_hetero_batch")
+    if raw_resp.get("schema") != RUST_HETEROGENEOUS_BATCH_SCHEMA:
+        raise ValueError(
+            f"rust heterogeneous batch schema mismatch: got {raw_resp.get('schema')!r}"
+        )
+    if raw_resp.get("schedule_schema") != HETEROGENEOUS_INFLOW_SCHEDULE_SCHEMA:
+        raise ValueError(
+            f"rust heterogeneous batch schedule_schema mismatch: "
+            f"got {raw_resp.get('schedule_schema')!r}"
+        )
+    for flag in _AUTHORITY_FLAG_NAMES:
+        if raw_resp.get(flag) is not False:
+            raise ValueError(f"rust heterogeneous batch {flag} must be locked to False")
+
+    if (
+        raw_resp.get("block_number") != blk_num
+        or raw_resp.get("existing_collateral_eth_wei") != existing_collat
+        or raw_resp.get("exchange_rate_wad") != exchange_rate_wad
+        or raw_resp.get("base_fee_wei") != base_fee_wei
+        or raw_resp.get("candidates_submitted") != len(wire_candidates)
+    ):
+        raise ValueError("rust heterogeneous batch response context disagrees with request inputs")
+
+    resp_profile = _batch_gas_profile_from_dict(raw_resp.get("gas_profile"))
+    if resp_profile != profile:
+        raise ValueError("rust heterogeneous batch gas_profile disagrees with request gas_profile")
+
+    raw_evals = raw_resp.get("evaluations_by_k")
+    if type(raw_evals) is not list:
+        raise ValueError("rust heterogeneous batch evaluations_by_k must be a list")
+
+    eval_points: list[HeterogeneousBatchEvaluationPoint] = []
+    for idx, pt in enumerate(raw_evals):
+        if not isinstance(pt, Mapping):
+            raise ValueError(f"rust heterogeneous batch evaluations_by_k[{idx}] must be a mapping")
+        pt_has_opt = _require_strict_bool(
+            pt.get("has_optimal"), f"evaluations_by_k[{idx}].has_optimal"
+        )
+        raw_sel_addrs = pt.get("selected_addresses")
+        raw_sel_kinds = pt.get("selected_source_kinds")
+        raw_greedy_addrs = pt.get("greedy_prefix_addresses")
+        if (
+            type(raw_sel_addrs) is not list
+            or type(raw_sel_kinds) is not list
+            or type(raw_greedy_addrs) is not list
+        ):
+            raise ValueError(
+                f"rust heterogeneous batch evaluations_by_k[{idx}] address/kind arrays invalid"
+            )
+        eval_points.append(
+            HeterogeneousBatchEvaluationPoint(
+                k=_require_strict_int(pt.get("k"), f"evaluations_by_k[{idx}].k", low=0, high=8),
+                selected_addresses=tuple(raw_sel_addrs),
+                selected_source_kinds=tuple(
+                    _require_inflow_source_kind(
+                        kind, f"evaluations_by_k[{idx}].selected_source_kinds[{k_i}]"
+                    )
+                    for k_i, kind in enumerate(raw_sel_kinds)
+                ),
+                cumulative_collateral_eth_wei=_require_strict_int(
+                    pt.get("cumulative_collateral_eth_wei"),
+                    f"evaluations_by_k[{idx}].cumulative_collateral_eth_wei",
+                    low=0,
+                    high=UINT256_MAX,
+                ),
+                max_burnable_reth_wei=_require_strict_int(
+                    pt.get("max_burnable_reth_wei"),
+                    f"evaluations_by_k[{idx}].max_burnable_reth_wei",
+                    low=0,
+                    high=UINT256_MAX,
+                ),
+                extra_inflow_gas=_require_strict_int(
+                    pt.get("extra_inflow_gas"),
+                    f"evaluations_by_k[{idx}].extra_inflow_gas",
+                    low=0,
+                ),
+                subsets_considered=_require_strict_int(
+                    pt.get("subsets_considered"),
+                    f"evaluations_by_k[{idx}].subsets_considered",
+                    low=1,
+                ),
+                pareto_subsets_evaluated=_require_strict_int(
+                    pt.get("pareto_subsets_evaluated"),
+                    f"evaluations_by_k[{idx}].pareto_subsets_evaluated",
+                    low=1,
+                ),
+                has_optimal=pt_has_opt,
+                optimal_burn_size_reth_wei=pt.get("optimal_burn_size_reth_wei"),
+                optimal_route_family=(
+                    None
+                    if pt.get("optimal_route_family") is None
+                    else _require_route_family(
+                        pt.get("optimal_route_family"),
+                        f"evaluations_by_k[{idx}].optimal_route_family",
+                    )
+                ),
+                selected_call_style=(
+                    None
+                    if pt.get("selected_call_style") is None
+                    else _require_call_style(
+                        pt.get("selected_call_style"),
+                        f"evaluations_by_k[{idx}].selected_call_style",
+                    )
+                ),
+                expected_net_profit_wei=pt.get("expected_net_profit_wei"),
+                policy_max_bribe_wei=pt.get("policy_max_bribe_wei"),
+                decision_sha256=pt.get("decision_sha256"),
+                capacity_exhausted=_require_strict_bool(
+                    pt.get("capacity_exhausted"),
+                    f"evaluations_by_k[{idx}].capacity_exhausted",
+                ),
+                unbounded_would_exceed_capacity=_require_strict_bool(
+                    pt.get("unbounded_would_exceed_capacity"),
+                    f"evaluations_by_k[{idx}].unbounded_would_exceed_capacity",
+                ),
+                greedy_prefix_addresses=tuple(raw_greedy_addrs),
+                greedy_prefix_extra_inflow_gas=_require_strict_int(
+                    pt.get("greedy_prefix_extra_inflow_gas"),
+                    f"evaluations_by_k[{idx}].greedy_prefix_extra_inflow_gas",
+                    low=0,
+                ),
+                greedy_prefix_expected_net_profit_wei=pt.get(
+                    "greedy_prefix_expected_net_profit_wei"
+                ),
+                subset_beats_greedy=_require_strict_bool(
+                    pt.get("subset_beats_greedy"),
+                    f"evaluations_by_k[{idx}].subset_beats_greedy",
+                ),
+            )
+        )
+
+    raw_root_addrs = raw_resp.get("selected_addresses")
+    raw_root_kinds = raw_resp.get("selected_source_kinds")
+    if type(raw_root_addrs) is not list or type(raw_root_kinds) is not list:
+        raise ValueError("rust heterogeneous batch root selected_addresses/kinds must be lists")
+
+    result = HeterogeneousInflowScheduleResult(
+        schema=HETEROGENEOUS_INFLOW_SCHEDULE_SCHEMA,
+        schedule_sha256=_require_sha256_hex(
+            raw_resp.get("schedule_sha256"), "rust_hetero_batch.schedule_sha256"
+        ),
+        block_number=blk_num,
+        existing_collateral_eth_wei=existing_collat,
+        exchange_rate_wad=exchange_rate_wad,
+        base_fee_wei=base_fee_wei,
+        gas_profile=profile,
+        candidates_submitted=len(wire_candidates),
+        candidates_eligible=_require_strict_int(
+            raw_resp.get("candidates_eligible"), "candidates_eligible", low=0
+        ),
+        exact_search_pool_size=_require_strict_int(
+            raw_resp.get("exact_search_pool_size"), "exact_search_pool_size", low=0
+        ),
+        max_k_evaluated=_require_strict_int(
+            raw_resp.get("max_k_evaluated"), "max_k_evaluated", low=0
+        ),
+        total_subsets_considered=_require_strict_int(
+            raw_resp.get("total_subsets_considered"), "total_subsets_considered", low=1
+        ),
+        total_pareto_subsets_evaluated=_require_strict_int(
+            raw_resp.get("total_pareto_subsets_evaluated"),
+            "total_pareto_subsets_evaluated",
+            low=1,
+        ),
+        has_optimal=_require_strict_bool(raw_resp.get("has_optimal"), "has_optimal"),
+        optimal_k=raw_resp.get("optimal_k"),
+        selected_addresses=tuple(raw_root_addrs),
+        selected_source_kinds=tuple(
+            _require_inflow_source_kind(kind, f"selected_source_kinds[{idx}]")
+            for idx, kind in enumerate(raw_root_kinds)
+        ),
+        selected_call_style=(
+            None
+            if raw_resp.get("selected_call_style") is None
+            else _require_call_style(raw_resp.get("selected_call_style"), "selected_call_style")
+        ),
+        cumulative_collateral_eth_wei=_require_strict_int(
+            raw_resp.get("cumulative_collateral_eth_wei"),
+            "cumulative_collateral_eth_wei",
+            low=0,
+            high=UINT256_MAX,
+        ),
+        max_burnable_reth_wei=_require_strict_int(
+            raw_resp.get("max_burnable_reth_wei"),
+            "max_burnable_reth_wei",
+            low=0,
+            high=UINT256_MAX,
+        ),
+        extra_inflow_gas=_require_strict_int(
+            raw_resp.get("extra_inflow_gas"), "extra_inflow_gas", low=0
+        ),
+        optimal_burn_size_reth_wei=raw_resp.get("optimal_burn_size_reth_wei"),
+        optimal_route_family=(
+            None
+            if raw_resp.get("optimal_route_family") is None
+            else _require_route_family(raw_resp.get("optimal_route_family"), "optimal_route_family")
+        ),
+        expected_net_profit_wei=raw_resp.get("expected_net_profit_wei"),
+        policy_max_bribe_wei=raw_resp.get("policy_max_bribe_wei"),
+        decision_sha256=raw_resp.get("decision_sha256"),
+        greedy_optimal_k=raw_resp.get("greedy_optimal_k"),
+        greedy_expected_net_profit_wei=raw_resp.get("greedy_expected_net_profit_wei"),
+        exact_vs_greedy_profit_gain_wei=_require_strict_int(
+            raw_resp.get("exact_vs_greedy_profit_gain_wei"),
+            "exact_vs_greedy_profit_gain_wei",
+            low=0,
+        ),
+        skipped_higher_ranked_candidate=_require_strict_bool(
+            raw_resp.get("skipped_higher_ranked_candidate"),
+            "skipped_higher_ranked_candidate",
+        ),
+        evaluations_by_k=tuple(eval_points),
+    )
+
+    if not verify_heterogeneous_inflow_schedule(result.to_dict()):
+        raise ValueError(
+            "rust heterogeneous batch canonical schedule_sha256 / integrity verification failed"
+        )
+    return result
 
 
 def _verify_sealed_scan_envelope(
