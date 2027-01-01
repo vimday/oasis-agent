@@ -93,6 +93,12 @@ from oasis_agent.fastpath.pool_graph import (
     PoolNode,
     TickLiquidity,
 )
+from oasis_agent.fastpath.reth_burnable_collateral_regime import (
+    REPORT_SCHEMA as _BURNABLE_COLLATERAL_REGIME_SCHEMA,
+)
+from oasis_agent.fastpath.reth_burnable_collateral_regime import (
+    verify_burnable_collateral_regime_report,
+)
 from oasis_agent.fastpath.reth_dual_deep_multiblock import (
     MULTIBLOCK_REPLAY_SCHEMA as _DUAL_DEEP_MULTIBLOCK_SCHEMA,
 )
@@ -11829,6 +11835,158 @@ def _ingest_reth_live_deposit_regime(path: Path) -> dict[str, Any]:
     }
 
 
+def _ingest_reth_burnable_collateral_regime(path: Path) -> dict[str, Any]:
+    doc = _read_verified_reth_artifact(
+        path, hash_key="report_sha256", label="reth burnable collateral regime"
+    )
+    _require_nested_non_authority(
+        doc, "reth burnable collateral regime", require_direct_gate_false=True
+    )
+    _require_locked_non_authority(doc, "reth burnable collateral regime")
+    label = "reth_burnable_collateral_regime"
+    if doc.get("schema") != _BURNABLE_COLLATERAL_REGIME_SCHEMA:
+        raise ValueError(f"{label}.schema must be {_BURNABLE_COLLATERAL_REGIME_SCHEMA!r}")
+    if (
+        doc.get("shadow_only") is not True
+        or doc.get("observation_only") is not True
+        or type(doc.get("rpc_cost_usd_micros")) is not int
+        or doc.get("rpc_cost_usd_micros") != 0
+    ):
+        raise ValueError(f"{label} safety flags must lock shadow/observation-only/USD-0")
+    if not verify_burnable_collateral_regime_report(doc):
+        raise ValueError(f"{label} failed fail-closed burnable collateral regime verification")
+
+    prov = doc["provenance"]
+    blk = doc["block_binding"]
+    coll = doc["collateral_state"]
+    params = doc["parameters"]
+    gas = doc["gas_model"]
+    assess = doc["immediate_burnable_assessment"]
+    phantom = doc["phantom_deposit_pool_comparison"]
+    summary = doc["summary"]
+    tel = doc["telemetry"]
+
+    return {
+        "available": True,
+        "schema": _BURNABLE_COLLATERAL_REGIME_SCHEMA,
+        "report_sha256": str(doc["report_sha256"]),
+        "capture_mode": str(prov["capture_mode"]),
+        "compute_backend": str(prov["compute_backend"]),
+        "python_parity_verified": bool(prov["python_parity_verified"]),
+        "collateral_source": str(prov["collateral_source"]),
+        "capture_requests_used": int(prov["capture_requests_used"]),
+        "rpc_cost_usd_micros": 0,
+        "block_number": int(blk["block_number"]),
+        "block_hash": str(blk["block_hash"]),
+        "block_timestamp": (
+            None if blk["block_timestamp"] is None else int(blk["block_timestamp"])
+        ),
+        "effective_base_fee_wei": str(blk["effective_base_fee_wei"]),
+        "pinned_base_fee_wei": (
+            None if blk["pinned_base_fee_wei"] is None else str(blk["pinned_base_fee_wei"])
+        ),
+        "exchange_rate_wad": str(blk["exchange_rate_wad"]),
+        "same_block_verified": bool(blk["same_block_verified"]),
+        "dynamic_tick_gas_enabled": bool(params["dynamic_tick_gas_enabled"]),
+        "ekubo_per_crossed_tick_gas": int(gas["ekubo_per_crossed_tick_gas"]),
+        "wsteth_per_crossed_tick_gas": int(gas["wsteth_per_crossed_tick_gas"]),
+        "ekubo_0d_gas": int(gas["ekubo_0d_gas"]),
+        "wsteth_two_hop_0d_gas": int(gas["wsteth_two_hop_0d_gas"]),
+        "sequential_2tx_gas": int(gas["sequential_2tx_gas"]),
+        "rocket_storage_address": str(coll["rocket_storage_address"]),
+        "resolved_deposit_pool_address": str(coll["resolved_deposit_pool_address"]),
+        "legacy_deposit_pool_address": str(coll["legacy_deposit_pool_address"]),
+        "deposit_pool_upgraded_from_legacy": bool(coll["deposit_pool_upgraded_from_legacy"]),
+        "reth_token_address": str(coll["reth_token_address"]),
+        "reth_contract_eth_balance_wei": str(coll["reth_contract_eth_balance_wei"]),
+        "deposit_pool_balance_wei": str(coll["deposit_pool_balance_wei"]),
+        "deposit_pool_excess_balance_wei": str(coll["deposit_pool_excess_balance_wei"]),
+        "deposit_pool_node_balance_wei": (
+            None
+            if coll["deposit_pool_node_balance_wei"] is None
+            else str(coll["deposit_pool_node_balance_wei"])
+        ),
+        "reth_total_collateral_wei": str(coll["reth_total_collateral_wei"]),
+        "conservation_verified": bool(coll["conservation_verified"]),
+        "queue_locked_deposit_pool_wei": str(coll["queue_locked_deposit_pool_wei"]),
+        "immediately_burnable_eth_wei": str(coll["immediately_burnable_eth_wei"]),
+        "legacy_deposit_pool_excess_balance_wei": (
+            None
+            if coll["legacy_deposit_pool_excess_balance_wei"] is None
+            else str(coll["legacy_deposit_pool_excess_balance_wei"])
+        ),
+        "legacy_excess_phantom_wei": (
+            None
+            if coll["legacy_excess_phantom_wei"] is None
+            else str(coll["legacy_excess_phantom_wei"])
+        ),
+        "max_burnable_reth_wei": str(assess["max_burnable_reth_wei"]),
+        "immediate_actionability": str(assess["immediate_actionability"]),
+        "live_winner": str(assess["live_winner"]),
+        "live_net_profit_wei": str(assess["live_net_profit_wei"]),
+        "best_single_tx_route": str(assess["best_single_tx_route"]),
+        "best_single_tx_net_profit_wei": str(assess["best_single_tx_net_profit_wei"]),
+        "dual_2tx_net_profit_wei": str(assess["dual_2tx_net_profit_wei"]),
+        "dual_2tx_gain_vs_best_single_wei": str(assess["dual_2tx_gain_vs_best_single_wei"]),
+        "ekubo_breakeven_base_fee_wei": str(assess["ekubo_breakeven_base_fee_wei"]),
+        "wsteth_breakeven_base_fee_wei": str(assess["wsteth_breakeven_base_fee_wei"]),
+        "dual_2tx_breakeven_base_fee_wei": str(assess["dual_2tx_breakeven_base_fee_wei"]),
+        "breakeven_base_fee_wei": str(assess["breakeven_base_fee_wei"]),
+        "crossover_reference_single_route": (
+            None
+            if assess["crossover_reference_single_route"] is None
+            else str(assess["crossover_reference_single_route"])
+        ),
+        "dual_vs_single_crossover_base_fee_wei": (
+            None
+            if assess["dual_vs_single_crossover_base_fee_wei"] is None
+            else str(assess["dual_vs_single_crossover_base_fee_wei"])
+        ),
+        "smallest_profitable_megapool_inflow_wei": (
+            None
+            if assess["smallest_profitable_megapool_inflow_wei"] is None
+            else str(assess["smallest_profitable_megapool_inflow_wei"])
+        ),
+        "smallest_dual_2tx_winning_megapool_inflow_wei": (
+            None
+            if assess["smallest_dual_2tx_winning_megapool_inflow_wei"] is None
+            else str(assess["smallest_dual_2tx_winning_megapool_inflow_wei"])
+        ),
+        "phantom_liquidity_trap_detected": bool(phantom["phantom_liquidity_trap_detected"]),
+        "phantom_profit_overstatement_wei": str(phantom["phantom_profit_overstatement_wei"]),
+        "legacy_stale_address_phantom_detected": bool(
+            phantom["legacy_stale_address_phantom_detected"]
+        ),
+        "naive_deposit_pool_winner": str(phantom["naive_deposit_pool_winner"]),
+        "naive_deposit_pool_net_profit_wei": str(phantom["naive_deposit_pool_net_profit_wei"]),
+        "naive_deposit_pool_breakeven_base_fee_wei": str(
+            phantom["naive_deposit_pool_breakeven_base_fee_wei"]
+        ),
+        "naive_deposit_pool_dual_vs_single_crossover_base_fee_wei": (
+            None
+            if phantom["naive_deposit_pool_dual_vs_single_crossover_base_fee_wei"] is None
+            else str(phantom["naive_deposit_pool_dual_vs_single_crossover_base_fee_wei"])
+        ),
+        "size_count": int(summary["size_sweep_count"]),
+        "reference_megapool_inflow_count": int(summary["reference_megapool_inflow_count"]),
+        "base_fee_count": int(summary["base_fee_count"]),
+        "frontier_cell_count": int(summary["frontier_cell_count"]),
+        "dual_2tx_winning_frontier_cell_count": int(
+            summary["dual_2tx_winning_frontier_cell_count"]
+        ),
+        "ekubo_winning_frontier_cell_count": int(summary["ekubo_winning_frontier_cell_count"]),
+        "wsteth_winning_frontier_cell_count": int(summary["wsteth_winning_frontier_cell_count"]),
+        "unprofitable_frontier_cell_count": int(summary["unprofitable_frontier_cell_count"]),
+        "rust_eval_elapsed_us": int(tel["rust_eval_elapsed_us"]),
+        "shadow_only": True,
+        "observation_only": True,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+
+
 def run_radar(
     *,
     mode: str,
@@ -11873,6 +12031,7 @@ def run_radar(
     reth_saturn_el_balance_watch_json: Path | None = None,
     reth_saturn_joint_watch_json: Path | None = None,
     reth_live_deposit_regime_json: Path | None = None,
+    reth_burnable_collateral_regime_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run all Oasis-Agent subsystems into an immutable read-only/shadow directory."""
     if mode not in {"synthetic", "public-shadow"}:
@@ -12029,6 +12188,11 @@ def run_radar(
         if reth_live_deposit_regime_json is not None
         else None
     )
+    reth_burnable_collateral_regime_report = (
+        _ingest_reth_burnable_collateral_regime(reth_burnable_collateral_regime_json)
+        if reth_burnable_collateral_regime_json is not None
+        else None
+    )
 
     rust_report = _run_rust_and_executor_engine(
         bench_iters=bench_iters, now_ms=obs_ms, bridge=bridge
@@ -12133,6 +12297,8 @@ def run_radar(
         report["reth_saturn_joint_watch"] = reth_saturn_joint_watch_report
     if reth_live_deposit_regime_report is not None:
         report["reth_live_deposit_regime"] = reth_live_deposit_regime_report
+    if reth_burnable_collateral_regime_report is not None:
+        report["reth_burnable_collateral_regime"] = reth_burnable_collateral_regime_report
     report_bytes = canonical_json(report) + b"\n"
     report_sha256 = sha256_hex(report_bytes)
     _write_new(out_dir / "radar_report.json", report_bytes)
@@ -12233,6 +12399,10 @@ def run_radar(
         manifest["reth_saturn_joint_watch_sha256"] = reth_saturn_joint_watch_report["report_sha256"]
     if reth_live_deposit_regime_report is not None:
         manifest["reth_live_deposit_regime_sha256"] = reth_live_deposit_regime_report[
+            "report_sha256"
+        ]
+    if reth_burnable_collateral_regime_report is not None:
+        manifest["reth_burnable_collateral_regime_sha256"] = reth_burnable_collateral_regime_report[
             "report_sha256"
         ]
     _write_new(out_dir / "evidence_manifest.json", canonical_json(manifest) + b"\n")
@@ -12529,6 +12699,16 @@ def build_parser() -> argparse.ArgumentParser:
             "(oasis.reth-live-deposit-regime.v1, self-hash verified)."
         ),
     )
+    parser.add_argument(
+        "--reth-burnable-collateral-regime-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional sealed observation-only Rocket Pool Saturn-1 Burnable Collateral & "
+            "Queue-Lock Phantom Liquidity Regime report JSON "
+            "(oasis.reth-burnable-collateral-regime.v1, self-hash verified)."
+        ),
+    )
     return parser
 
 
@@ -12575,6 +12755,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reth_saturn_el_balance_watch_json=args.reth_saturn_el_balance_watch_json,
             reth_saturn_joint_watch_json=args.reth_saturn_joint_watch_json,
             reth_live_deposit_regime_json=args.reth_live_deposit_regime_json,
+            reth_burnable_collateral_regime_json=args.reth_burnable_collateral_regime_json,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError, EqnFetchError) as exc:
         print(f"opportunity radar failed: {exc}", file=sys.stderr)

@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from oasis_agent.fastpath import reth_wsteth_quoter as q2
+from oasis_agent.fastpath.bridge import FastpathBridge, FastpathCallError
 from oasis_agent.fastpath.burn_competition import RETH_TOKEN
 from oasis_agent.fastpath.cl_depth_quote import (
     calculate_univ4_swap_fee,
@@ -25,9 +26,12 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
     CURVE_SOURCE_QUOTE_TABLE,
     DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS,
     DEFAULT_EKUBO_0D_GAS,
+    DEFAULT_MIN_DUAL_LEG_RETH_WEI,
     DEFAULT_SEQUENTIAL_2TX_GAS,
     DEFAULT_WSTETH_TWO_HOP_0D_GAS,
+    MAX_MIN_DUAL_LEG_RETH_WEI,
     OSAKA_WHALE_DRILL_SCHEMA,
+    RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
     REPORT_SCHEMA,
     STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL,
     STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
@@ -38,6 +42,8 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
     WSTETH_POOLS_SNAPSHOT_SCHEMA,
     analyze_dual_deep_whale_splits,
     build_osaka_anchored_wsteth_oracle,
+    build_rust_dual_deep_2tx_request,
+    evaluate_dual_deep_whale_splits_rust,
     parse_osaka_whale_drill,
     parse_surge_deposits_eth,
     parse_wsteth_forward_source,
@@ -46,6 +52,7 @@ from oasis_agent.fastpath.reth_dual_deep_whale import (
     seal_dual_deep_whale_report,
     seal_wsteth_pools_snapshot,
     seal_wsteth_quote_table,
+    select_single_vs_dual_deep_2tx_plan,
     verify_dual_deep_whale_report,
 )
 from oasis_agent.fastpath.reth_split_backtest import (
@@ -64,6 +71,7 @@ from oasis_agent.fastpath.reth_wsteth_hop import (
     ZERO_ADDRESS,
 )
 from oasis_agent.models.common import canonical_json, sha256_hex
+from oasis_agent.uniswap_v4.liquidity_math import sqrt_price_at_tick
 from scripts import analyze_reth_dual_deep_whale as cli
 
 WAD = 10**18
@@ -269,6 +277,7 @@ def _make_wsteth_pools_snapshot(
     ekubo_tick: int = -216_750,
     ekubo_liq: int = 80_000 * WAD,
     v4_liq: int = 120_000 * WAD,
+    v4_tick: int = 654,
 ) -> dict[str, Any]:
     """Build a sealed ``oasis.reth-wsteth-pools-snapshot.v1`` with deep multi-tick liquidity."""
     ek_raw = _encode_ekubo_raw_mid(ekubo_tick)
@@ -320,8 +329,12 @@ def _make_wsteth_pools_snapshot(
         "protocol_fee": primary_proto,
         "swap_fee_pips": primary_swap_fee,
         "tick_spacing": q2.UNIV4_WSTETH_RETH_PRIMARY_TICK_SPACING,
-        "sqrt_price_x96": "81864668802076715727670314381",
-        "tick": 654,
+        "sqrt_price_x96": (
+            "81864668802076715727670314381"
+            if v4_tick == 654
+            else str((sqrt_price_at_tick(v4_tick) + sqrt_price_at_tick(v4_tick + 1)) // 2)
+        ),
+        "tick": v4_tick,
         "liquidity": str(v4_liq),
         "usable": True,
         "status": "ok",
@@ -330,10 +343,10 @@ def _make_wsteth_pools_snapshot(
     v4_l2 = (v4_liq * 3) // 5
     v4_l3 = (v4_liq * 2) // 5
     v4_primary_ticks = [
-        TickLiquidityDelta(tick=654, liquidity_net=v4_liq - v4_l1),
-        TickLiquidityDelta(tick=650, liquidity_net=v4_l1 - v4_l2),
-        TickLiquidityDelta(tick=640, liquidity_net=v4_l2 - v4_l3),
-        TickLiquidityDelta(tick=600, liquidity_net=v4_l3),
+        TickLiquidityDelta(tick=v4_tick, liquidity_net=v4_liq - v4_l1),
+        TickLiquidityDelta(tick=v4_tick - 4, liquidity_net=v4_l1 - v4_l2),
+        TickLiquidityDelta(tick=v4_tick - 14, liquidity_net=v4_l2 - v4_l3),
+        TickLiquidityDelta(tick=v4_tick - 54, liquidity_net=v4_l3),
     ]
 
     if not multi_v4:
@@ -1360,3 +1373,290 @@ def test_gas_and_exchange_rate_overrides_and_non_saving_counterfactual() -> None
     }
     assert report["summary"]["max_atomic_1tx_gas_savings_wei"] == "0"
     assert report["summary"]["recommend_new_1tx_contract_entrypoint"] is False
+
+
+def test_min_dual_leg_floor_constants_zero_compat_and_rust_python_0wei_parity() -> None:
+    """Default 0 is bit-identical; positive floor matches Rust == Python to 0 wei on 4 combos."""
+    assert DEFAULT_MIN_DUAL_LEG_RETH_WEI == 0
+    assert RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI == 10**17
+    assert MAX_MIN_DUAL_LEG_RETH_WEI == 100 * WAD
+
+    bridge = FastpathBridge()
+    assert bridge._eval_reth_dual_deep_2tx_fn is not None
+
+    probe = _make_cl_probe()
+    pools = _make_wsteth_pools_snapshot(multi_v4=True)
+    surges = (24 * WAD, 72 * WAD, 109 * WAD)
+    fees = (50_000_000, 200_000_000, 1_000_000_000)
+
+    # 1. Default omitted vs explicit 0: byte-for-byte identical JSON, SHA-256, and Markdown.
+    py_omitted = analyze_dual_deep_whale_splits(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=surges,
+        base_fees_wei=fees,
+    )
+    py_zero = analyze_dual_deep_whale_splits(
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=surges,
+        base_fees_wei=fees,
+        min_dual_leg_reth_wei=0,
+    )
+    assert "min_dual_leg_reth_wei" not in py_omitted["parameters"]
+    assert canonical_json(py_omitted) == canonical_json(py_zero)
+    assert py_omitted["report_sha256"] == py_zero["report_sha256"]
+    md_default = render_dual_deep_whale_markdown(py_omitted)
+    assert md_default == render_dual_deep_whale_markdown(py_zero)
+    assert "Min Dual-Leg Floor" not in md_default
+
+    # 2. All 4 combinations of (tick_gas == 0 vs 3305) x (min_dual_leg == 0 vs 0.1 rETH):
+    #    exact 0-wei Rust == Python parity, valid verification, and Markdown rendering.
+    for ek_tg, ws_tg in ((0, 0), (3_305, 3_305)):
+        for floor_wei in (0, RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI):
+            rust_eval = evaluate_dual_deep_whale_splits_rust(
+                bridge,
+                cl_probe=probe,
+                wsteth_pools=pools,
+                surge_deposits_eth_wei=surges,
+                base_fees_wei=fees,
+                ekubo_per_crossed_tick_gas=ek_tg,
+                wsteth_per_crossed_tick_gas=ws_tg,
+                min_dual_leg_reth_wei=floor_wei,
+                verify_python_parity=True,
+            )
+            py_rep = analyze_dual_deep_whale_splits(
+                cl_probe=probe,
+                wsteth_pools=pools,
+                surge_deposits_eth_wei=surges,
+                base_fees_wei=fees,
+                ekubo_per_crossed_tick_gas=ek_tg,
+                wsteth_per_crossed_tick_gas=ws_tg,
+                min_dual_leg_reth_wei=floor_wei,
+            )
+            _assert_no_floats(rust_eval)
+            _assert_no_floats(py_rep)
+            assert verify_dual_deep_whale_report(py_rep) is True
+            if floor_wei == 0:
+                assert "min_dual_leg_reth_wei" not in rust_eval["parameters"]
+                assert "min_dual_leg_reth_wei" not in py_rep["parameters"]
+            else:
+                assert rust_eval["parameters"]["min_dual_leg_reth_wei"] == str(floor_wei)
+                assert py_rep["parameters"]["min_dual_leg_reth_wei"] == str(floor_wei)
+                md_floor = render_dual_deep_whale_markdown(py_rep)
+                assert "Min Dual-Leg Floor" in md_floor
+                assert "0.1000 rETH" in md_floor
+                for surge_rec in rust_eval["per_surge_results"]:
+                    for reg in surge_rec["regimes"]:
+                        d2 = reg["strategies"][STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]
+                        if d2["feasible"]:
+                            assert int(d2["ekubo_reth_burned_wei"], 10) >= floor_wei
+                            assert int(d2["wsteth_reth_burned_wei"], 10) >= floor_wei
+
+    # 3. Edge cases: max_burnable < 2*floor, exact max_burnable == 2*floor (surplus == 0),
+    #    and venue_fillable < floor all match Rust == Python to 0 wei.
+    exact_two_floor_dep = (
+        (2 * RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI) * WAVE49_EXCHANGE_RATE_WAD
+    ) // WAD + 1
+    assert (
+        exact_two_floor_dep * WAD
+    ) // WAVE49_EXCHANGE_RATE_WAD == 2 * RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+    edge_eval = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=probe,
+        wsteth_pools=pools,
+        surge_deposits_eth_wei=(WAD // 5, exact_two_floor_dep),
+        base_fees_wei=(50_000_000,),
+        min_dual_leg_reth_wei=RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
+        verify_python_parity=True,
+    )
+    small_s2 = edge_eval["per_surge_results"][0]["regimes"][0]["strategies"][
+        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    ]
+    assert small_s2["feasible"] is False
+    assert small_s2["profitable"] is False
+    assert small_s2["infeasible_reason"] == "max_burnable_below_min_dual_leg_floor"
+    assert small_s2["ekubo_reth_burned_wei"] == "0"
+    assert small_s2["wsteth_reth_burned_wei"] == "0"
+    assert (
+        edge_eval["per_surge_results"][0]["regimes"][0]["winner_deployable_today"]
+        == STRATEGY_EKUBO_DIRECT_ONLY
+    )
+
+    exact_s2 = edge_eval["per_surge_results"][1]["regimes"][0]["strategies"][
+        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    ]
+    assert exact_s2["feasible"] is True
+    assert exact_s2["ekubo_reth_burned_wei"] == str(RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI)
+    assert exact_s2["wsteth_reth_burned_wei"] == str(RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI)
+
+    # 4. Discrete quote-table path respects min_dual_leg_reth_wei cleanly.
+    qtable = _make_wsteth_forward_replay(
+        [
+            (5 * 10**16, 57 * 10**15, 47 * 10**15),  # 0.05 rETH (< 0.1 floor!)
+            (2 * WAD, 2_310_000_000_000_000_000, 1_900_000_000_000_000_000),
+        ]
+    )
+    disc_rep = analyze_dual_deep_whale_splits(
+        cl_probe=probe,
+        wsteth_forward=qtable,
+        surge_deposits_eth_wei=(24 * WAD,),
+        base_fees_wei=(200_000_000,),
+        min_dual_leg_reth_wei=RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
+    )
+    assert verify_dual_deep_whale_report(disc_rep) is True
+    disc_d2 = disc_rep["per_surge_results"][0]["regimes"][0]["strategies"][
+        STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    ]
+    assert disc_d2["feasible"] is True
+    assert int(disc_d2["wsteth_reth_burned_wei"], 10) == 2 * WAD
+    assert int(disc_d2["ekubo_reth_burned_wei"], 10) >= RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+
+
+def test_min_dual_leg_floor_wave58_7eth_dust_leg_regression_and_tamper_matrix() -> None:
+    """Reproduce Wave 58 7 ETH / 0.0765 Gwei dust-leg edge case and verify fail-closed checks."""
+    bridge = FastpathBridge()
+    assert bridge._eval_reth_dual_deep_2tx_fn is not None
+
+    probe_7 = _make_cl_probe(ekubo_liquidity=60_000 * WAD, ekubo_tick=-145_500)
+    pools_dust = _make_wsteth_pools_snapshot(multi_v4=False, v4_tick=720, v4_liq=120 * WAD)
+    pools_shallow = _make_wsteth_pools_snapshot(multi_v4=False, v4_tick=740, v4_liq=30 * WAD)
+
+    # 1a. Dust leg with feasible >=0.1 rETH depth: floor=0 picks degenerate dual_2tx (<0.1 rETH),
+    #     whereas floor=0.1 rETH cleanly picks ekubo_direct_only (both static and +3,305 tick gas).
+    for ek_tg, ws_tg in ((0, 0), (3_305, 3_305)):
+        plan_0 = select_single_vs_dual_deep_2tx_plan(
+            bridge,
+            cl_probe=probe_7,
+            wsteth_pools=pools_dust,
+            surge_deposit_eth_wei=7 * WAD,
+            base_fee_wei=76_500_000,
+            ekubo_per_crossed_tick_gas=ek_tg,
+            wsteth_per_crossed_tick_gas=ws_tg,
+            min_dual_leg_reth_wei=0,
+            verify_python_parity=True,
+        )
+        assert plan_0["selected_plan"] == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+        assert plan_0["wsteth_reth_wei"] < RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+        assert plan_0["ekubo_share_bps"] > 9_900
+
+        plan_floor = select_single_vs_dual_deep_2tx_plan(
+            bridge,
+            cl_probe=probe_7,
+            wsteth_pools=pools_dust,
+            surge_deposit_eth_wei=7 * WAD,
+            base_fee_wei=76_500_000,
+            ekubo_per_crossed_tick_gas=ek_tg,
+            wsteth_per_crossed_tick_gas=ws_tg,
+            min_dual_leg_reth_wei=RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
+            verify_python_parity=True,
+        )
+        assert plan_floor["selected_plan"] == STRATEGY_EKUBO_DIRECT_ONLY
+        assert plan_floor["tx_count"] == 1
+        assert plan_floor["dual_2tx_feasible"] is True
+        assert plan_floor["dual_2tx_wsteth_reth_wei"] >= RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+        assert plan_floor["dual_2tx_gain_vs_incumbent_wei"] < 0
+
+    # 1b. Shallow wstETH venue (< 0.1 rETH fillable): floor=0 picks dust dual_2tx,
+    #     floor=0.1 rETH marks dual infeasible (venue_fillable_depth_below_min_dual_leg_floor).
+    plan_sh_0 = select_single_vs_dual_deep_2tx_plan(
+        bridge,
+        cl_probe=probe_7,
+        wsteth_pools=pools_shallow,
+        surge_deposit_eth_wei=7 * WAD,
+        base_fee_wei=76_500_000,
+        min_dual_leg_reth_wei=0,
+        verify_python_parity=True,
+    )
+    assert plan_sh_0["selected_plan"] == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+    assert plan_sh_0["wsteth_reth_wei"] < RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+
+    eval_sh_floor = evaluate_dual_deep_whale_splits_rust(
+        bridge,
+        cl_probe=probe_7,
+        wsteth_pools=pools_shallow,
+        surge_deposits_eth_wei=(7 * WAD,),
+        base_fees_wei=(76_500_000,),
+        min_dual_leg_reth_wei=RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
+        verify_python_parity=True,
+    )
+    sh_reg = eval_sh_floor["per_surge_results"][0]["regimes"][0]
+    assert sh_reg["winner_deployable_today"] == STRATEGY_EKUBO_DIRECT_ONLY
+    assert sh_reg["strategies"][STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]["feasible"] is False
+    assert (
+        sh_reg["strategies"][STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX]["infeasible_reason"]
+        == "venue_fillable_depth_below_min_dual_leg_floor"
+    )
+
+    # 2. Fail-closed validation across Python entrypoints & FastpathBridge.
+    for bad_val in (-1, MAX_MIN_DUAL_LEG_RETH_WEI + 1, True, 1.5, "100"):
+        with pytest.raises((TypeError, ValueError)):
+            analyze_dual_deep_whale_splits(
+                cl_probe=probe_7,
+                wsteth_pools=pools_dust,
+                surge_deposits_eth_wei=(7 * WAD,),
+                base_fees_wei=(76_500_000,),
+                min_dual_leg_reth_wei=bad_val,  # type: ignore[arg-type]
+            )
+        with pytest.raises((TypeError, ValueError)):
+            build_rust_dual_deep_2tx_request(
+                cl_probe=probe_7,
+                wsteth_pools=pools_dust,
+                surge_deposits_eth_wei=(7 * WAD,),
+                base_fees_wei=(76_500_000,),
+                min_dual_leg_reth_wei=bad_val,  # type: ignore[arg-type]
+            )
+    base_wire = build_rust_dual_deep_2tx_request(
+        cl_probe=probe_7,
+        wsteth_pools=pools_dust,
+        surge_deposits_eth_wei=(7 * WAD,),
+        base_fees_wei=(76_500_000,),
+    )
+    for bad_wire_val in (
+        -1,
+        MAX_MIN_DUAL_LEG_RETH_WEI + 1,
+        str(MAX_MIN_DUAL_LEG_RETH_WEI + 1),
+        True,
+        1.5,
+        "01",
+    ):
+        bad_req = {**base_wire, "min_dual_leg_reth_wei": bad_wire_val}
+        with pytest.raises((FastpathCallError, TypeError, ValueError)):
+            bridge.evaluate_reth_dual_deep_2tx(bad_req)
+
+    # 3. Fail-closed report verifier tamper matrix for min_dual_leg_reth_wei.
+    clean_floor = analyze_dual_deep_whale_splits(
+        cl_probe=_make_cl_probe(),
+        wsteth_pools=_make_wsteth_pools_snapshot(multi_v4=True),
+        surge_deposits_eth_wei=(72 * WAD,),
+        base_fees_wei=(200_000_000,),
+        ekubo_per_crossed_tick_gas=3_305,
+        wsteth_per_crossed_tick_gas=3_305,
+        min_dual_leg_reth_wei=RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
+    )
+    assert verify_dual_deep_whale_report(clean_floor) is True
+
+    def _reseal_whale(doc: dict[str, Any]) -> dict[str, Any]:
+        body = {k: v for k, v in doc.items() if k != "report_sha256"}
+        return {**body, "report_sha256": sha256_hex(canonical_json(body))}
+
+    for bad_param in ("0", "-1", str(MAX_MIN_DUAL_LEG_RETH_WEI + 1), 10**17, True, 100.0):
+        mut = copy.deepcopy(clean_floor)
+        mut["parameters"]["min_dual_leg_reth_wei"] = bad_param
+        assert verify_dual_deep_whale_report(_reseal_whale(mut)) is False
+
+    # Partial tick-gas + min_dual_leg rejected.
+    mut_partial = copy.deepcopy(clean_floor)
+    del mut_partial["parameters"]["wsteth_per_crossed_tick_gas"]
+    assert verify_dual_deep_whale_report(_reseal_whale(mut_partial)) is False
+
+    # Forged floor higher than realized dual_2tx leg rejected even when resealed.
+    mut_violate = copy.deepcopy(clean_floor)
+    d2_ek = int(
+        mut_violate["per_surge_results"][0]["regimes"][0]["strategies"][
+            STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+        ]["ekubo_reth_burned_wei"],
+        10,
+    )
+    mut_violate["parameters"]["min_dual_leg_reth_wei"] = str(d2_ek + 1)
+    assert verify_dual_deep_whale_report(_reseal_whale(mut_violate)) is False

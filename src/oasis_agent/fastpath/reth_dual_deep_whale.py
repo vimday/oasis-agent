@@ -114,6 +114,9 @@ DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS: Final[int] = 395_000
 DEFAULT_EKUBO_PER_CROSSED_TICK_GAS: Final[int] = 0
 DEFAULT_WSTETH_PER_CROSSED_TICK_GAS: Final[int] = 0
 MAX_PER_CROSSED_TICK_GAS: Final[int] = 200_000
+DEFAULT_MIN_DUAL_LEG_RETH_WEI: Final[int] = 0
+RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI: Final[int] = 100_000_000_000_000_000
+MAX_MIN_DUAL_LEG_RETH_WEI: Final[int] = 100 * WAD
 
 DEFAULT_SURGE_DEPOSITS_ETH_STR: Final[str] = "24,48,72,96,109,120"
 DEFAULT_SURGE_DEPOSITS_ETH_WEI: Final[tuple[int, ...]] = (
@@ -289,6 +292,18 @@ _PARAMETERS_KEYS_DYNAMIC_TICK_GAS: Final[frozenset[str]] = _PARAMETERS_KEYS | {
     "ekubo_per_crossed_tick_gas",
     "wsteth_per_crossed_tick_gas",
 }
+_PARAMETERS_KEYS_MIN_DUAL_LEG: Final[frozenset[str]] = _PARAMETERS_KEYS | {
+    "min_dual_leg_reth_wei",
+}
+_PARAMETERS_KEYS_DYNAMIC_TICK_GAS_AND_MIN_DUAL_LEG: Final[frozenset[str]] = (
+    _PARAMETERS_KEYS_DYNAMIC_TICK_GAS | {"min_dual_leg_reth_wei"}
+)
+_VALID_PARAMETERS_KEY_SETS: Final[tuple[frozenset[str], ...]] = (
+    _PARAMETERS_KEYS,
+    _PARAMETERS_KEYS_DYNAMIC_TICK_GAS,
+    _PARAMETERS_KEYS_MIN_DUAL_LEG,
+    _PARAMETERS_KEYS_DYNAMIC_TICK_GAS_AND_MIN_DUAL_LEG,
+)
 _GAS_CAL_SRC_KEYS: Final[frozenset[str]] = frozenset(
     {
         "ekubo_0d_gas",
@@ -1598,17 +1613,33 @@ def _optimize_dual_disjoint_split(
     ekubo_per_crossed_tick_gas: int = 0,
     wsteth_per_crossed_tick_gas: int = 0,
     base_fee_wei: int = 0,
+    min_dual_leg_reth_wei: int = DEFAULT_MIN_DUAL_LEG_RETH_WEI,
 ) -> _RawAllocation:
-    """Exact pure-integer optimization over disjoint ``(q_e > 0, q_w > 0, q_e + q_w <= max)``."""
-    if max_burnable_reth_wei < 2:
-        return _infeasible_allocation("max_burnable_too_small_for_dual_split")
-    cap_e = min(max_burnable_reth_wei - 1, ekubo_max_fillable_wei)
-    cap_w = min(max_burnable_reth_wei - 1, wsteth_max_fillable_wei)
-    if cap_e < 1 or cap_w < 1:
+    """Exact pure-integer optimization over disjoint ``(q_e, q_w >= floor, q_e + q_w <= max)``."""
+    has_floor = min_dual_leg_reth_wei > 0
+    min_leg = min_dual_leg_reth_wei if has_floor else 1
+    two_min_leg = 2 * min_leg
+    if max_burnable_reth_wei < two_min_leg:
+        return _infeasible_allocation(
+            "max_burnable_below_min_dual_leg_floor"
+            if has_floor
+            else "max_burnable_too_small_for_dual_split"
+        )
+    if ekubo_max_fillable_wei < 1 or wsteth_max_fillable_wei < 1:
         return _infeasible_allocation("one_or_both_venues_zero_fillable_depth")
+    cap_e = min(max_burnable_reth_wei - min_leg, ekubo_max_fillable_wei)
+    cap_w = min(max_burnable_reth_wei - min_leg, wsteth_max_fillable_wei)
+    if cap_e < min_leg or cap_w < min_leg:
+        return _infeasible_allocation("venue_fillable_depth_below_min_dual_leg_floor")
 
     def _eval_pair(q_e: int, q_w: int) -> _RawAllocation | None:
-        if q_e < 1 or q_w < 1 or q_e > cap_e or q_w > cap_w or q_e + q_w > max_burnable_reth_wei:
+        if (
+            q_e < min_leg
+            or q_w < min_leg
+            or q_e > cap_e
+            or q_w > cap_w
+            or q_e + q_w > max_burnable_reth_wei
+        ):
             return None
         eq = ekubo.quote_filled(q_e)
         if eq is None:
@@ -1649,12 +1680,12 @@ def _optimize_dual_disjoint_split(
 
     # Discrete wstETH quote-table path: zero interpolation on wstETH; exact Ekubo partner search.
     if not wsteth.is_continuous:
-        ws_sizes = wsteth.discrete_sizes_up_to(cap_w)
+        ws_sizes = [q_w for q_w in wsteth.discrete_sizes_up_to(cap_w) if q_w >= min_leg]
         if not ws_sizes:
             return _infeasible_allocation("wsteth_two_hop_no_verified_quote_within_split_capacity")
         for q_w in ws_sizes:
             rem_e = min(cap_e, max_burnable_reth_wei - q_w)
-            if rem_e < 1:
+            if rem_e < min_leg:
                 continue
             ek_partner = _optimize_ekubo_single(
                 ekubo,
@@ -1667,9 +1698,208 @@ def _optimize_dual_disjoint_split(
             )
             if ek_partner.feasible:
                 _consider(_eval_pair(ek_partner.ekubo_reth_burned_wei, q_w))
+            if has_floor:
+                _consider(_eval_pair(min_leg, q_w))
             _consider(_eval_pair(rem_e, q_w))
         if best is None:
             return _infeasible_allocation("dual_split_no_feasible_pair")
+        return best
+
+    if has_floor:
+        surplus = max_burnable_reth_wei - two_min_leg
+        if surplus == 0:
+            only_cand = _eval_pair(min_leg, min_leg)
+            if only_cand is None:
+                return _infeasible_allocation("dual_split_no_feasible_pair")
+            return only_cand
+
+        step = max(1, surplus // grid_steps)
+        max_k = min(grid_steps, surplus // step)
+
+        q_by_k: list[int] = []
+        tot_by_k: list[int] = []
+        redeemed_by_k: list[int] = []
+        floor_ek_grid: dict[int, ClMultiTickQuote] = {}
+        floor_ws_grid: dict[int, tuple[WstethQuotePoint, int]] = {}
+        for k in range(max_k + 1):
+            offset = k * step
+            q = min_leg + offset
+            tot = two_min_leg + offset
+            q_by_k.append(q)
+            tot_by_k.append(tot)
+            redeemed_by_k.append(
+                (tot * exchange_rate_wad) // WAD if tot <= max_burnable_reth_wei else 0
+            )
+            if q <= cap_e:
+                eq = ekubo.quote_filled(q)
+                if eq is not None:
+                    floor_ek_grid[k] = eq
+            if q <= cap_w:
+                wq_pair = wsteth.quote_exact_out_with_ticks(q)
+                if wq_pair is not None:
+                    floor_ws_grid[k] = wq_pair
+
+        # 1a. Exact 2D grid scan over `0 <= k_e, k_w, k_e + k_w <= max_k`.
+        floor_best_grid_pair: tuple[int, int] | None = None
+        floor_best_grid_rank: tuple[int, int, int] | None = None
+        for k_e, eq in floor_ek_grid.items():
+            q_e = q_by_k[k_e]
+            max_kw = max_k - k_e
+            for k_w, (wq, ws_ticks) in floor_ws_grid.items():
+                if k_w > max_kw:
+                    break
+                k_tot = k_e + k_w
+                total_q = tot_by_k[k_tot]
+                if total_q > max_burnable_reth_wei:
+                    break
+                redeemed = redeemed_by_k[k_tot]
+                gross = redeemed - eq.eth_in_wei - wq.eth_in_wei
+                extra_tick_gas = (
+                    eq.ticks_crossed * ekubo_per_crossed_tick_gas
+                    + ws_ticks * wsteth_per_crossed_tick_gas
+                )
+                objective = gross - extra_tick_gas * base_fee_wei
+                rank = (objective, -total_q, q_e)
+                if floor_best_grid_rank is None or rank > floor_best_grid_rank:
+                    floor_best_grid_rank = rank
+                    floor_best_grid_pair = (q_e, q_by_k[k_w])
+
+        if floor_best_grid_pair is not None:
+            _consider(_eval_pair(floor_best_grid_pair[0], floor_best_grid_pair[1]))
+
+        # 1b. Exact discrete marginal-cost water-fill starting at `(min_leg, min_leg)`.
+        if 0 in floor_ek_grid and 0 in floor_ws_grid:
+            k_e = 0
+            k_w = 0
+            _consider(_eval_pair(q_by_k[0], q_by_k[0]))
+            while k_e + k_w < max_k:
+                cand_e = (k_e + 1) in floor_ek_grid
+                cand_w = (k_w + 1) in floor_ws_grid
+                if not cand_e and not cand_w:
+                    break
+                if cand_e:
+                    e_next = floor_ek_grid[k_e + 1]
+                    e_cur = floor_ek_grid[k_e]
+                    floor_mc_e: int | None = (
+                        e_next.eth_in_wei
+                        + e_next.ticks_crossed * ekubo_per_crossed_tick_gas * base_fee_wei
+                    ) - (
+                        e_cur.eth_in_wei
+                        + e_cur.ticks_crossed * ekubo_per_crossed_tick_gas * base_fee_wei
+                    )
+                else:
+                    floor_mc_e = None
+                if cand_w:
+                    w_next_pt, w_next_ticks = floor_ws_grid[k_w + 1]
+                    w_cur_pt, w_cur_ticks = floor_ws_grid[k_w]
+                    floor_mc_w: int | None = (
+                        w_next_pt.eth_in_wei
+                        + w_next_ticks * wsteth_per_crossed_tick_gas * base_fee_wei
+                    ) - (
+                        w_cur_pt.eth_in_wei
+                        + w_cur_ticks * wsteth_per_crossed_tick_gas * base_fee_wei
+                    )
+                else:
+                    floor_mc_w = None
+                k_tot = k_e + k_w
+                next_tot = tot_by_k[k_tot + 1]
+                if next_tot > max_burnable_reth_wei:
+                    break
+                mv = redeemed_by_k[k_tot + 1] - redeemed_by_k[k_tot]
+                if floor_mc_e is not None and (floor_mc_w is None or floor_mc_e <= floor_mc_w):
+                    if floor_mc_e >= mv:
+                        break
+                    k_e += 1
+                elif floor_mc_w is not None:
+                    if floor_mc_w >= mv:
+                        break
+                    k_w += 1
+                else:
+                    break
+                _consider(_eval_pair(q_by_k[k_e], q_by_k[k_w]))
+            rem = max_burnable_reth_wei - tot_by_k[k_e + k_w]
+            if rem > 0:
+                _consider(_eval_pair(q_by_k[k_e] + rem, q_by_k[k_w]))
+                _consider(_eval_pair(q_by_k[k_e], q_by_k[k_w] + rem))
+
+        # 1c. Floor boundary, capacity-wall, and single-venue peak seed pairs.
+        floor_boundary_candidates: list[tuple[int, int]] = [
+            (min_leg, min_leg),
+            (cap_e, min_leg),
+            (min_leg, cap_w),
+            (cap_e, min(cap_w, max_burnable_reth_wei - cap_e)),
+            (min(cap_e, max_burnable_reth_wei - cap_w), cap_w),
+        ]
+        for k_w in floor_ws_grid:
+            q_w = q_by_k[k_w]
+            if cap_e + q_w <= max_burnable_reth_wei:
+                floor_boundary_candidates.append((cap_e, q_w))
+        for k_e in floor_ek_grid:
+            q_e = q_by_k[k_e]
+            if q_e + cap_w <= max_burnable_reth_wei:
+                floor_boundary_candidates.append((q_e, cap_w))
+
+        if ekubo_single_opt.feasible and wsteth_single_opt.feasible:
+            pe = max(min_leg, min(cap_e, ekubo_single_opt.ekubo_reth_burned_wei))
+            pw = max(min_leg, min(cap_w, wsteth_single_opt.wsteth_reth_burned_wei))
+            floor_boundary_candidates.append((pe, min_leg))
+            floor_boundary_candidates.append((min_leg, pw))
+            if pe + pw <= max_burnable_reth_wei:
+                floor_boundary_candidates.append((pe, pw))
+            else:
+                floor_boundary_candidates.append((pe, min(cap_w, max_burnable_reth_wei - pe)))
+                floor_boundary_candidates.append((min(cap_e, max_burnable_reth_wei - pw), pw))
+        elif ekubo_single_opt.feasible:
+            pe = max(min_leg, min(cap_e, ekubo_single_opt.ekubo_reth_burned_wei))
+            floor_boundary_candidates.append((pe, min_leg))
+            floor_boundary_candidates.append((pe, min(cap_w, max_burnable_reth_wei - pe)))
+        elif wsteth_single_opt.feasible:
+            pw = max(min_leg, min(cap_w, wsteth_single_opt.wsteth_reth_burned_wei))
+            floor_boundary_candidates.append((min_leg, pw))
+            floor_boundary_candidates.append((min(cap_e, max_burnable_reth_wei - pw), pw))
+
+        for b_e, b_w in floor_boundary_candidates:
+            _consider(_eval_pair(b_e, b_w))
+
+        if best is None:
+            return _infeasible_allocation("dual_split_no_feasible_pair")
+
+        # Stage 2: Exact pure-integer 2D coordinate & transfer refinement with floor clamping.
+        delta = max(1, step // 2)
+        min_delta = max(1, surplus // BPS_SCALE)
+        refine_iters = 0
+        max_refine_iters = 128
+        while refine_iters < max_refine_iters:
+            refine_iters += 1
+            cur_e = best.ekubo_reth_burned_wei
+            cur_w = best.wsteth_reth_burned_wei
+            shift_e = min(delta, cur_e - min_leg) if cur_e > min_leg else 0
+            shift_w = min(delta, cur_w - min_leg) if cur_w > min_leg else 0
+            floor_neighbors: list[tuple[int, int]] = [(cur_e + delta, cur_w)]
+            if shift_e > 0:
+                floor_neighbors.append((cur_e - shift_e, cur_w))
+            floor_neighbors.append((cur_e, cur_w + delta))
+            if shift_w > 0:
+                floor_neighbors.append((cur_e, cur_w - shift_w))
+                floor_neighbors.append((cur_e + shift_w, cur_w - shift_w))
+            if shift_e > 0:
+                floor_neighbors.append((cur_e - shift_e, cur_w + shift_e))
+            floor_neighbors.append((cur_e, min(cap_w, max_burnable_reth_wei - cur_e)))
+            floor_neighbors.append((min(cap_e, max_burnable_reth_wei - cur_w), cur_w))
+            improved = False
+            for n_e, n_w in floor_neighbors:
+                if n_e == cur_e and n_w == cur_w:
+                    continue
+                cand = _eval_pair(n_e, n_w)
+                if cand is not None and _alloc_rank(cand) > _alloc_rank(best):
+                    best = cand
+                    improved = True
+            if improved:
+                continue
+            if delta <= min_delta:
+                break
+            delta = max(min_delta, delta // 2)
+
         return best
 
     # Continuous path: Stage 1 precomputes O(N) Ekubo & wstETH arrays + exact marginal-cost
@@ -2136,6 +2366,7 @@ def analyze_dual_deep_whale_splits(
     bribe_share_bps: int = DEFAULT_BRIBE_SHARE_BPS,
     split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    min_dual_leg_reth_wei: int = DEFAULT_MIN_DUAL_LEG_RETH_WEI,
     osaka_anchor_impact_bps: int = DEFAULT_OSAKA_ANCHOR_IMPACT_BPS,
     recommend_1tx_savings_threshold_wei: int = DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI,
     verify_input_sha256: bool = True,
@@ -2163,6 +2394,12 @@ def analyze_dual_deep_whale_splits(
     )
     checked_min_profit = _strict_int(
         min_net_profit_wei, "min_net_profit_wei", low=0, high=UINT256_MAX
+    )
+    checked_min_dual_leg = _strict_int(
+        min_dual_leg_reth_wei,
+        "min_dual_leg_reth_wei",
+        low=0,
+        high=MAX_MIN_DUAL_LEG_RETH_WEI,
     )
     checked_rec_thresh = _strict_int(
         recommend_1tx_savings_threshold_wei,
@@ -2345,6 +2582,7 @@ def analyze_dual_deep_whale_splits(
                 wsteth_single_opt=ws_s,
                 exchange_rate_wad=effective_rate,
                 grid_steps=checked_grid_steps,
+                min_dual_leg_reth_wei=checked_min_dual_leg,
             )
             static_allocs = (ek_s, ws_s, dual_s)
         else:
@@ -2413,6 +2651,7 @@ def analyze_dual_deep_whale_splits(
                     ekubo_per_crossed_tick_gas=checked_ek_tick_gas,
                     wsteth_per_crossed_tick_gas=checked_ws_tick_gas,
                     base_fee_wei=fee,
+                    min_dual_leg_reth_wei=checked_min_dual_leg,
                 )
                 ek_eff_gas = ekubo_gas + ek_opt.ekubo_ticks_crossed * checked_ek_tick_gas
                 ws_eff_gas = wsteth_gas + ws_opt.wsteth_ticks_crossed * checked_ws_tick_gas
@@ -2553,6 +2792,8 @@ def analyze_dual_deep_whale_splits(
         )
         params_doc["ekubo_per_crossed_tick_gas"] = checked_ek_tick_gas
         params_doc["wsteth_per_crossed_tick_gas"] = checked_ws_tick_gas
+    if checked_min_dual_leg > 0:
+        params_doc["min_dual_leg_reth_wei"] = str(checked_min_dual_leg)
 
     body: dict[str, Any] = {
         "schema": REPORT_SCHEMA,
@@ -2638,6 +2879,7 @@ def _verify_strategy_entry(
     ekubo_per_crossed_tick_gas: int = 0,
     wsteth_per_crossed_tick_gas: int = 0,
     expect_dynamic_tick_gas: bool = False,
+    min_dual_leg_reth_wei: int = 0,
 ) -> bool:
     expected_keys = _STRATEGY_KEYS_DYNAMIC_TICK_GAS if expect_dynamic_tick_gas else _STRATEGY_KEYS
     if not isinstance(entry, Mapping) or set(entry) != expected_keys:
@@ -2765,7 +3007,16 @@ def _verify_strategy_entry(
         if expected_strategy in (
             STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
             STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL,
-        ) and (q_e <= 0 or q_w <= 0 or e_e <= 0 or e_w <= 0):
+        ) and (
+            q_e <= 0
+            or q_w <= 0
+            or e_e <= 0
+            or e_w <= 0
+            or (
+                min_dual_leg_reth_wei > 0
+                and (q_e < min_dual_leg_reth_wei or q_w < min_dual_leg_reth_wei)
+            )
+        ):
             return False
         if redeemed != (q_tot * exchange_rate_wad) // WAD:
             return False
@@ -2846,12 +3097,13 @@ def verify_dual_deep_whale_report(payload: object) -> bool:
         or not isinstance(scope, Mapping)
         or set(scope) != _EVAL_SCOPE_KEYS
         or not isinstance(params, Mapping)
-        or set(params) not in (_PARAMETERS_KEYS, _PARAMETERS_KEYS_DYNAMIC_TICK_GAS)
+        or set(params) not in _VALID_PARAMETERS_KEY_SETS
         or not isinstance(cap_diag, Mapping)
         or set(cap_diag) != _CAPACITY_DIAG_KEYS
     ):
         return False
-    dynamic_tick_gas = set(params) == _PARAMETERS_KEYS_DYNAMIC_TICK_GAS
+    dynamic_tick_gas = "ekubo_per_crossed_tick_gas" in params
+    has_min_dual_leg = "min_dual_leg_reth_wei" in params
 
     curve_source = prov["wsteth_curve_source"]
     if (
@@ -2955,6 +3207,15 @@ def verify_dual_deep_whale_report(payload: object) -> bool:
             return False
         ek_tick_gas = raw_ek_tg
         ws_tick_gas = raw_ws_tg
+
+    min_dual_leg = 0
+    if has_min_dual_leg:
+        raw_min_leg = params["min_dual_leg_reth_wei"]
+        if not _is_pos_dec_str(raw_min_leg):
+            return False
+        min_dual_leg = int(raw_min_leg, 10)
+        if not 1 <= min_dual_leg <= MAX_MIN_DUAL_LEG_RETH_WEI:
+            return False
 
     effective_rate = int(prov["effective_exchange_rate_wad"], 10)
 
@@ -3104,6 +3365,7 @@ def verify_dual_deep_whale_report(payload: object) -> bool:
                     ekubo_per_crossed_tick_gas=ek_tick_gas,
                     wsteth_per_crossed_tick_gas=ws_tick_gas,
                     expect_dynamic_tick_gas=dynamic_tick_gas,
+                    min_dual_leg_reth_wei=min_dual_leg,
                 ):
                     return False
 
@@ -3245,6 +3507,13 @@ def render_dual_deep_whale_markdown(report: Mapping[str, Any]) -> str:
                 f" | Per-Crossed-Tick Gas: Ekubo `+{params['ekubo_per_crossed_tick_gas']:,}`, "
                 f"wstETH `+{params['wsteth_per_crossed_tick_gas']:,}`"
                 if "ekubo_per_crossed_tick_gas" in params
+                else ""
+            )
+            + (
+                f" | Min Dual-Leg Floor: "
+                f"`{_fmt_wei_eth(params['min_dual_leg_reth_wei'], decimals=4)} rETH` "
+                f"(`{params['min_dual_leg_reth_wei']}` wei)"
+                if "min_dual_leg_reth_wei" in params
                 else ""
             )
         ),
@@ -3474,6 +3743,7 @@ def build_rust_dual_deep_2tx_request(
     bribe_share_bps: int = DEFAULT_BRIBE_SHARE_BPS,
     split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    min_dual_leg_reth_wei: int = DEFAULT_MIN_DUAL_LEG_RETH_WEI,
     recommend_1tx_savings_threshold_wei: int = DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI,
     verify_input_sha256: bool = True,
 ) -> dict[str, Any]:
@@ -3490,6 +3760,12 @@ def build_rust_dual_deep_2tx_request(
     )
     checked_min_profit = _strict_int(
         min_net_profit_wei, "min_net_profit_wei", low=0, high=UINT256_MAX
+    )
+    checked_min_dual_leg = _strict_int(
+        min_dual_leg_reth_wei,
+        "min_dual_leg_reth_wei",
+        low=0,
+        high=MAX_MIN_DUAL_LEG_RETH_WEI,
     )
     checked_rec_thresh = _strict_int(
         recommend_1tx_savings_threshold_wei,
@@ -3624,6 +3900,8 @@ def build_rust_dual_deep_2tx_request(
     if checked_ek_tick_gas > 0 or checked_ws_tick_gas > 0:
         wire["ekubo_per_crossed_tick_gas"] = checked_ek_tick_gas
         wire["wsteth_per_crossed_tick_gas"] = checked_ws_tick_gas
+    if checked_min_dual_leg > 0:
+        wire["min_dual_leg_reth_wei"] = str(checked_min_dual_leg)
     return wire
 
 
@@ -3667,7 +3945,14 @@ def _verify_rust_dual_deep_2tx_result(
         low=0,
         high=MAX_PER_CROSSED_TICK_GAS,
     )
+    min_dual_leg = _decimal_int(
+        wire_request.get("min_dual_leg_reth_wei", "0"),
+        "wire_request.min_dual_leg_reth_wei",
+        low=0,
+        high=MAX_MIN_DUAL_LEG_RETH_WEI,
+    )
     dynamic_tick_gas = ek_tick_gas > 0 or ws_tick_gas > 0
+    has_min_dual_leg = min_dual_leg > 0
     expected_param_keys: frozenset[str] = frozenset(
         {
             "exchange_rate_wad",
@@ -3687,6 +3972,7 @@ def _verify_rust_dual_deep_2tx_result(
                 if dynamic_tick_gas
                 else ()
             ),
+            *(("min_dual_leg_reth_wei",) if has_min_dual_leg else ()),
         }
     )
     if set(params) != expected_param_keys:
@@ -3713,6 +3999,10 @@ def _verify_rust_dual_deep_2tx_result(
     ):
         raise ValueError(
             "rust dual-deep 2-tx parameters per-crossed-tick gas disagrees with request"
+        )
+    if has_min_dual_leg and params.get("min_dual_leg_reth_wei") != str(min_dual_leg):
+        raise ValueError(
+            "rust dual-deep 2-tx parameters.min_dual_leg_reth_wei disagrees with request"
         )
 
     effective_rate = int(wire_request["exchange_rate_wad"], 10)
@@ -3784,6 +4074,7 @@ def _verify_rust_dual_deep_2tx_result(
                     ekubo_per_crossed_tick_gas=ek_tick_gas,
                     wsteth_per_crossed_tick_gas=ws_tick_gas,
                     expect_dynamic_tick_gas=dynamic_tick_gas,
+                    min_dual_leg_reth_wei=min_dual_leg,
                 ):
                     raise ValueError(
                         f"rust dual-deep 2-tx strategy {s_name!r} failed accounting check"
@@ -3864,6 +4155,7 @@ def evaluate_dual_deep_whale_splits_rust(
     bribe_share_bps: int = DEFAULT_BRIBE_SHARE_BPS,
     split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    min_dual_leg_reth_wei: int = DEFAULT_MIN_DUAL_LEG_RETH_WEI,
     recommend_1tx_savings_threshold_wei: int = DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI,
     verify_input_sha256: bool = True,
     verify_python_parity: bool = False,
@@ -3897,6 +4189,7 @@ def evaluate_dual_deep_whale_splits_rust(
         bribe_share_bps=bribe_share_bps,
         split_grid_steps=split_grid_steps,
         min_net_profit_wei=min_net_profit_wei,
+        min_dual_leg_reth_wei=min_dual_leg_reth_wei,
         recommend_1tx_savings_threshold_wei=recommend_1tx_savings_threshold_wei,
         verify_input_sha256=verify_input_sha256,
     )
@@ -3920,6 +4213,7 @@ def evaluate_dual_deep_whale_splits_rust(
             bribe_share_bps=bribe_share_bps,
             split_grid_steps=split_grid_steps,
             min_net_profit_wei=min_net_profit_wei,
+            min_dual_leg_reth_wei=min_dual_leg_reth_wei,
             recommend_1tx_savings_threshold_wei=recommend_1tx_savings_threshold_wei,
             verify_input_sha256=verify_input_sha256,
         )
@@ -3951,6 +4245,7 @@ def select_single_vs_dual_deep_2tx_plan(
     bribe_share_bps: int = DEFAULT_BRIBE_SHARE_BPS,
     split_grid_steps: int = DEFAULT_SPLIT_GRID_STEPS,
     min_net_profit_wei: int = DEFAULT_MIN_NET_PROFIT_WEI,
+    min_dual_leg_reth_wei: int = DEFAULT_MIN_DUAL_LEG_RETH_WEI,
     recommend_1tx_savings_threshold_wei: int = DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI,
     verify_input_sha256: bool = True,
     verify_python_parity: bool = False,
@@ -3967,6 +4262,12 @@ def select_single_vs_dual_deep_2tx_plan(
     checked_bribe_bps = _strict_int(bribe_share_bps, "bribe_share_bps", low=0, high=BPS_SCALE)
     checked_min_profit = _strict_int(
         min_net_profit_wei, "min_net_profit_wei", low=0, high=UINT256_MAX
+    )
+    checked_min_dual_leg = _strict_int(
+        min_dual_leg_reth_wei,
+        "min_dual_leg_reth_wei",
+        low=0,
+        high=MAX_MIN_DUAL_LEG_RETH_WEI,
     )
     checked_ek_tick_gas = _strict_int(
         ekubo_per_crossed_tick_gas,
@@ -4015,6 +4316,7 @@ def select_single_vs_dual_deep_2tx_plan(
         bribe_share_bps=checked_bribe_bps,
         split_grid_steps=split_grid_steps,
         min_net_profit_wei=checked_min_profit,
+        min_dual_leg_reth_wei=checked_min_dual_leg,
         recommend_1tx_savings_threshold_wei=recommend_1tx_savings_threshold_wei,
         verify_input_sha256=verify_input_sha256,
         verify_python_parity=verify_python_parity,
@@ -4156,6 +4458,7 @@ __all__ = [
     "DEFAULT_BRIBE_SHARE_BPS",
     "DEFAULT_EKUBO_0D_GAS",
     "DEFAULT_EKUBO_PER_CROSSED_TICK_GAS",
+    "DEFAULT_MIN_DUAL_LEG_RETH_WEI",
     "DEFAULT_MIN_NET_PROFIT_WEI",
     "DEFAULT_OSAKA_ANCHOR_IMPACT_BPS",
     "DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI",
@@ -4168,6 +4471,7 @@ __all__ = [
     "DEPLOYABLE_STRATEGIES",
     "DUAL_DEEP_2TX_PLAN_SCHEMA",
     "EXTERNAL_SINGLE_TX_INCUMBENT",
+    "MAX_MIN_DUAL_LEG_RETH_WEI",
     "MAX_OSAKA_ANCHOR_IMPACT_BPS",
     "MAX_PER_CROSSED_TICK_GAS",
     "MAX_RUST_DUAL_DEEP_BASE_FEES",
@@ -4176,6 +4480,7 @@ __all__ = [
     "MIN_OSAKA_ANCHOR_IMPACT_BPS",
     "MIN_SPLIT_GRID_STEPS",
     "OSAKA_WHALE_DRILL_SCHEMA",
+    "RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI",
     "REPORT_SCHEMA",
     "RUST_DUAL_DEEP_2TX_SCHEMA",
     "STRATEGY_DUAL_DEEP_ATOMIC_1TX_COUNTERFACTUAL",

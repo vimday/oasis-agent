@@ -870,12 +870,25 @@ _RETH_DUAL_DEEP_2TX_PARAM_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 _RETH_DUAL_DEEP_2TX_MAX_PER_CROSSED_TICK_GAS: Final[int] = 200_000
+_RETH_DUAL_DEEP_2TX_MAX_MIN_DUAL_LEG_RETH_WEI: Final[int] = 100 * 10**18
 _RETH_DUAL_DEEP_2TX_PARAM_KEYS_DYNAMIC_TICK_GAS: Final[frozenset[str]] = (
     _RETH_DUAL_DEEP_2TX_PARAM_KEYS
     | {
         "ekubo_per_crossed_tick_gas",
         "wsteth_per_crossed_tick_gas",
     }
+)
+_RETH_DUAL_DEEP_2TX_PARAM_KEYS_MIN_DUAL_LEG: Final[frozenset[str]] = (
+    _RETH_DUAL_DEEP_2TX_PARAM_KEYS | {"min_dual_leg_reth_wei"}
+)
+_RETH_DUAL_DEEP_2TX_PARAM_KEYS_DYNAMIC_TICK_GAS_AND_MIN_DUAL_LEG: Final[frozenset[str]] = (
+    _RETH_DUAL_DEEP_2TX_PARAM_KEYS_DYNAMIC_TICK_GAS | {"min_dual_leg_reth_wei"}
+)
+_RETH_DUAL_DEEP_2TX_VALID_PARAM_KEY_SETS: Final[tuple[frozenset[str], ...]] = (
+    _RETH_DUAL_DEEP_2TX_PARAM_KEYS,
+    _RETH_DUAL_DEEP_2TX_PARAM_KEYS_DYNAMIC_TICK_GAS,
+    _RETH_DUAL_DEEP_2TX_PARAM_KEYS_MIN_DUAL_LEG,
+    _RETH_DUAL_DEEP_2TX_PARAM_KEYS_DYNAMIC_TICK_GAS_AND_MIN_DUAL_LEG,
 )
 _RETH_DUAL_DEEP_2TX_CAP_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -8478,6 +8491,7 @@ def _decode_reth_dual_deep_2tx_strategy(
     prefix: str,
     *,
     expect_dynamic_tick_gas: bool = False,
+    min_dual_leg_reth_wei: int = 0,
 ) -> dict[str, Any]:
     if type(raw) is not dict and not isinstance(raw, Mapping):
         raise FastpathCallError(f"reth_dual_deep_2tx {prefix} must be a JSON object")
@@ -8598,6 +8612,18 @@ def _decode_reth_dual_deep_2tx_strategy(
         decoded["wsteth_ticks_crossed"] = _dual_deep_require_strict_int(
             raw["wsteth_ticks_crossed"], f"{prefix}.wsteth_ticks_crossed", low=0
         )
+    if (
+        min_dual_leg_reth_wei > 0
+        and feasible
+        and expected_name in ("dual_deep_sequential_2tx", "dual_deep_atomic_1tx_counterfactual")
+    ):
+        ek_reth_val = int(decoded["ekubo_reth_burned_wei"], 10)
+        ws_reth_val = int(decoded["wsteth_reth_burned_wei"], 10)
+        if ek_reth_val < min_dual_leg_reth_wei or ws_reth_val < min_dual_leg_reth_wei:
+            raise FastpathCallError(
+                f"reth_dual_deep_2tx {prefix} dual leg below min_dual_leg_reth_wei "
+                f"({ek_reth_val}, {ws_reth_val} < {min_dual_leg_reth_wei})"
+            )
     return decoded
 
 
@@ -8627,21 +8653,19 @@ def _decode_reth_dual_deep_2tx_result(raw: Mapping[str, Any]) -> dict[str, Any]:
         _require_joint_block_exact_keys(
             {}, _RETH_DUAL_DEEP_2TX_PARAM_KEYS, "dual_deep_2tx.parameters"
         )
-    if len(raw_params) == len(_RETH_DUAL_DEEP_2TX_PARAM_KEYS) and (
-        _RETH_DUAL_DEEP_2TX_PARAM_KEYS.issuperset(raw_params)
-    ):
-        dynamic_tick_gas = False
-    elif len(raw_params) == len(_RETH_DUAL_DEEP_2TX_PARAM_KEYS_DYNAMIC_TICK_GAS) and (
-        _RETH_DUAL_DEEP_2TX_PARAM_KEYS_DYNAMIC_TICK_GAS.issuperset(raw_params)
-    ):
-        dynamic_tick_gas = True
-    else:
+    matched_param_set: frozenset[str] | None = None
+    for candidate_keys in _RETH_DUAL_DEEP_2TX_VALID_PARAM_KEY_SETS:
+        if len(raw_params) == len(candidate_keys) and candidate_keys.issuperset(raw_params):
+            matched_param_set = candidate_keys
+            break
+    if matched_param_set is None:
         _require_joint_block_exact_keys(
             raw_params,
             _RETH_DUAL_DEEP_2TX_PARAM_KEYS,
             "dual_deep_2tx.parameters",
         )
-        dynamic_tick_gas = False
+    dynamic_tick_gas = "ekubo_per_crossed_tick_gas" in raw_params
+    has_min_dual_leg = "min_dual_leg_reth_wei" in raw_params
     raw_surges_p = raw_params["surge_deposits_eth_wei"]
     raw_fees_p = raw_params["base_fees_wei"]
     if type(raw_surges_p) is not list or not (1 <= len(raw_surges_p) <= 32):
@@ -8688,6 +8712,20 @@ def _decode_reth_dual_deep_2tx_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     parameters["max_ticks_per_pool"] = _dual_deep_require_strict_int(
         raw_params["max_ticks_per_pool"], "parameters.max_ticks_per_pool", low=1, high=64
     )
+    min_dual_leg_val = 0
+    if has_min_dual_leg:
+        min_dual_leg_str = _dual_deep_require_dec_str(
+            raw_params["min_dual_leg_reth_wei"],
+            "parameters.min_dual_leg_reth_wei",
+            positive=True,
+        )
+        min_dual_leg_val = int(min_dual_leg_str, 10)
+        if min_dual_leg_val > _RETH_DUAL_DEEP_2TX_MAX_MIN_DUAL_LEG_RETH_WEI:
+            raise FastpathCallError(
+                f"reth_dual_deep_2tx parameters.min_dual_leg_reth_wei exceeds maximum "
+                f"{_RETH_DUAL_DEEP_2TX_MAX_MIN_DUAL_LEG_RETH_WEI}, got {min_dual_leg_val}"
+            )
+        parameters["min_dual_leg_reth_wei"] = min_dual_leg_str
     parameters["min_net_profit_wei"] = _dual_deep_require_dec_str(
         raw_params["min_net_profit_wei"], "parameters.min_net_profit_wei"
     )
@@ -8827,6 +8865,7 @@ def _decode_reth_dual_deep_2tx_result(raw: Mapping[str, Any]) -> dict[str, Any]:
                     s_name,
                     f"{r_pref}.strategies.{s_name}",
                     expect_dynamic_tick_gas=dynamic_tick_gas,
+                    min_dual_leg_reth_wei=min_dual_leg_val,
                 )
                 for s_name in (
                     "dual_deep_atomic_1tx_counterfactual",
@@ -10827,6 +10866,33 @@ class FastpathBridge:
         sanitized = _sanitize_reth_dual_deep_2tx_value(request, "request")
         if type(sanitized) is not dict:
             raise TypeError("request must be a mapping")
+        if "min_dual_leg_reth_wei" in sanitized:
+            raw_min_leg = sanitized["min_dual_leg_reth_wei"]
+            if type(raw_min_leg) is int:
+                if raw_min_leg < 0:
+                    raise FastpathCallError(
+                        f"reth_dual_deep_2tx request.min_dual_leg_reth_wei must be >= 0, "
+                        f"got {raw_min_leg}"
+                    )
+                min_leg_parsed = raw_min_leg
+            elif type(raw_min_leg) is str:
+                min_leg_parsed = _parse_canonical_dec_str(
+                    raw_min_leg, "request.min_dual_leg_reth_wei", non_negative=True
+                )
+            else:
+                raise FastpathCallError(
+                    "reth_dual_deep_2tx request.min_dual_leg_reth_wei must be int or "
+                    f"canonical decimal string, got {type(raw_min_leg).__name__}"
+                )
+            if min_leg_parsed > _RETH_DUAL_DEEP_2TX_MAX_MIN_DUAL_LEG_RETH_WEI:
+                raise FastpathCallError(
+                    "reth_dual_deep_2tx request.min_dual_leg_reth_wei must be <= "
+                    f"{_RETH_DUAL_DEEP_2TX_MAX_MIN_DUAL_LEG_RETH_WEI}, got {min_leg_parsed}"
+                )
+            if min_leg_parsed == 0:
+                del sanitized["min_dual_leg_reth_wei"]
+            else:
+                sanitized["min_dual_leg_reth_wei"] = str(min_leg_parsed)
         try:
             encoded = _PYDANTIC_TO_JSON(sanitized)
         except (TypeError, ValueError) as exc:

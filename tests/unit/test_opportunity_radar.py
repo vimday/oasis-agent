@@ -16,6 +16,43 @@ from oasis_agent.fastpath.opportunity_lifecycle import (
     PoolBlockObservation,
     calibrate_pool_lifecycle,
 )
+from oasis_agent.fastpath.reth_burnable_collateral_regime import (
+    ACTIONABILITY_PROFITABLE_DUAL_DEEP_2TX as BURNABLE_COLLATERAL_ACT_DUAL_2TX,
+)
+from oasis_agent.fastpath.reth_burnable_collateral_regime import (
+    ACTIONABILITY_PROFITABLE_SINGLE_TX_EKUBO as BURNABLE_COLLATERAL_ACT_SINGLE_EKUBO,
+)
+from oasis_agent.fastpath.reth_burnable_collateral_regime import (
+    ACTIONABILITY_UNPROFITABLE_AT_LIVE_BASE_FEE as BURNABLE_COLLATERAL_ACT_UNPROFITABLE,
+)
+from oasis_agent.fastpath.reth_burnable_collateral_regime import (
+    ACTIONABILITY_ZERO_BURNABLE_COLLATERAL as BURNABLE_COLLATERAL_ACT_ZERO,
+)
+from oasis_agent.fastpath.reth_burnable_collateral_regime import (
+    CAPTURE_MODE_LIVE_MULTICALL3 as BURNABLE_COLLATERAL_CAPTURE_LIVE,
+)
+from oasis_agent.fastpath.reth_burnable_collateral_regime import (
+    CAPTURE_MODE_OFFLINE as BURNABLE_COLLATERAL_CAPTURE_OFFLINE,
+)
+from oasis_agent.fastpath.reth_burnable_collateral_regime import (
+    COLLATERAL_SOURCE_LIVE_MULTICALL3 as BURNABLE_COLLATERAL_SRC_LIVE,
+)
+from oasis_agent.fastpath.reth_burnable_collateral_regime import (
+    LEGACY_ROCKET_DEPOSIT_POOL_ADDRESS as BURNABLE_COLLATERAL_LEGACY_DP,
+)
+from oasis_agent.fastpath.reth_burnable_collateral_regime import (
+    REPORT_SCHEMA as BURNABLE_COLLATERAL_REGIME_SCHEMA,
+)
+from oasis_agent.fastpath.reth_burnable_collateral_regime import (
+    RETH_TOKEN_ADDRESS as BURNABLE_COLLATERAL_RETH_TOKEN,
+)
+from oasis_agent.fastpath.reth_burnable_collateral_regime import (
+    ROCKET_STORAGE_ADDRESS as BURNABLE_COLLATERAL_ROCKET_STORAGE,
+)
+from oasis_agent.fastpath.reth_burnable_collateral_regime import (
+    analyze_burnable_collateral_regime,
+    verify_burnable_collateral_regime_report,
+)
 from oasis_agent.fastpath.reth_dual_deep_multiblock import (
     MULTIBLOCK_REPLAY_SCHEMA as DUAL_DEEP_MULTIBLOCK_SCHEMA,
 )
@@ -292,6 +329,39 @@ from .test_probe_reth_wsteth_pools_snapshot import (
 )
 from .test_probe_reth_wsteth_pools_snapshot import (
     _MockMainnetRpc as _MockWstethMainnetRpc,
+)
+from .test_reth_burnable_collateral_regime import (
+    BLOCK_26758015 as _W59_BURNABLE_BLOCK,
+)
+from .test_reth_burnable_collateral_regime import (
+    BLOCK_26758015_DP_BALANCE_WEI as _W59_BURNABLE_DP_BAL_WEI,
+)
+from .test_reth_burnable_collateral_regime import (
+    BLOCK_26758015_DP_NODE_BALANCE_WEI as _W59_BURNABLE_DP_NODE_WEI,
+)
+from .test_reth_burnable_collateral_regime import (
+    BLOCK_26758015_LEGACY_EXCESS_WEI as _W59_BURNABLE_LEGACY_EXCESS_WEI,
+)
+from .test_reth_burnable_collateral_regime import (
+    BLOCK_26758015_RETH_ETH_WEI as _W59_BURNABLE_RETH_ETH_WEI,
+)
+from .test_reth_burnable_collateral_regime import (
+    CALIBRATED_TICK_GAS as _W59_BURNABLE_CALIBRATED_TICK_GAS,
+)
+from .test_reth_burnable_collateral_regime import (
+    SATURN1_RESOLVED_DP as _W59_BURNABLE_SATURN1_DP,
+)
+from .test_reth_burnable_collateral_regime import (
+    _make_cl_probe as _make_w59_burnable_cl_probe,
+)
+from .test_reth_burnable_collateral_regime import (
+    _make_osaka_whale_drill as _make_w59_burnable_osaka_drill,
+)
+from .test_reth_burnable_collateral_regime import (
+    _make_sealed_collateral_snapshot as _make_w59_burnable_snapshot,
+)
+from .test_reth_burnable_collateral_regime import (
+    _make_wsteth_pools_snapshot as _make_w59_burnable_wsteth_pools,
 )
 from .test_reth_dual_deep_multiblock import (
     _build_verified_drill_report as _build_w53_verified_drill,
@@ -12165,7 +12235,7 @@ def test_opportunity_radar_ingests_wave58_30th_live_deposit_regime(tmp_path: Pat
         for opt in action.option_strings
         if opt.endswith("-json")
     ]
-    assert len(parser_flags) == 30
+    assert len(parser_flags) >= 30
     assert "--reth-live-deposit-regime-json" in parser_flags
 
     # 2. Ingest 30th alongside 29th and verify manifest expands cleanly by +1 key (38 -> 39 max).
@@ -12409,6 +12479,438 @@ def test_opportunity_radar_refuses_tampered_wave58_live_deposit_regime(
             "--bench-iters",
             "5",
             "--reth-live-deposit-regime-json",
+            str(artifact_path),
+        ]
+    )
+    assert code == 2
+    assert not (out_dir / "radar_report.json").exists()
+    assert not (out_dir / "evidence_manifest.json").exists()
+
+
+def _w59_fixed_perf_counter(elapsed_us: int) -> Callable[[], int]:
+    ticks = iter((2_000_000, 2_000_000 + elapsed_us * 1_000))
+    return lambda: next(ticks)
+
+
+def _sample_wave59_burnable_collateral_regime_reports() -> dict[str, dict[str, Any]]:
+    """Build genuine sealed Wave 59 31st Saturn-1 burnable collateral regime reports."""
+    split_probe = _make_w59_burnable_cl_probe(ekubo_liquidity=6_000 * LIVE_DEPOSIT_REGIME_WAD)
+    deep_probe = _make_w59_burnable_cl_probe(ekubo_liquidity=60_000 * LIVE_DEPOSIT_REGIME_WAD)
+    base_pools = _make_w59_burnable_wsteth_pools(multi_v4=True)
+    drill = _make_w59_burnable_osaka_drill()
+
+    saturn1_snap = _make_w59_burnable_snapshot()
+    saturn1_phantom_trap_live = analyze_burnable_collateral_regime(
+        split_probe,
+        base_pools,
+        collateral_snapshot=saturn1_snap,
+        osaka_whale_drill=drill,
+        ekubo_per_crossed_tick_gas=_W59_BURNABLE_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W59_BURNABLE_CALIBRATED_TICK_GAS,
+        allow_python_fallback=True,
+        capture_mode=BURNABLE_COLLATERAL_CAPTURE_LIVE,
+        capture_requests_used=10,
+        capture_rpc_url_redacted="https://ethereum-rpc.publicnode.com",
+        collateral_source_override=BURNABLE_COLLATERAL_SRC_LIVE,
+        perf_counter_ns=_w59_fixed_perf_counter(142),
+    )
+    assert verify_burnable_collateral_regime_report(saturn1_phantom_trap_live) is True
+    assert (
+        saturn1_phantom_trap_live["immediate_burnable_assessment"]["immediate_actionability"]
+        == BURNABLE_COLLATERAL_ACT_UNPROFITABLE
+    )
+    assert (
+        saturn1_phantom_trap_live["phantom_deposit_pool_comparison"][
+            "phantom_liquidity_trap_detected"
+        ]
+        is True
+    )
+    assert (
+        saturn1_phantom_trap_live["phantom_deposit_pool_comparison"][
+            "legacy_stale_address_phantom_detected"
+        ]
+        is True
+    )
+
+    dual_2tx_snap = _make_w59_burnable_snapshot(
+        resolved_dp=_W59_BURNABLE_SATURN1_DP,
+        reth_eth_wei=2 * LIVE_DEPOSIT_REGIME_WAD,
+        dp_balance_wei=70 * LIVE_DEPOSIT_REGIME_WAD,
+        dp_excess_wei=70 * LIVE_DEPOSIT_REGIME_WAD,
+        dp_node_balance_wei=0,
+        legacy_excess_wei=None,
+    )
+    dual_2tx_excess_unlocked = analyze_burnable_collateral_regime(
+        split_probe,
+        base_pools,
+        collateral_snapshot=dual_2tx_snap,
+        osaka_whale_drill=drill,
+        ekubo_per_crossed_tick_gas=_W59_BURNABLE_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W59_BURNABLE_CALIBRATED_TICK_GAS,
+        allow_python_fallback=True,
+        capture_mode=BURNABLE_COLLATERAL_CAPTURE_OFFLINE,
+        capture_requests_used=0,
+        perf_counter_ns=_w59_fixed_perf_counter(118),
+    )
+    assert verify_burnable_collateral_regime_report(dual_2tx_excess_unlocked) is True
+    assert (
+        dual_2tx_excess_unlocked["immediate_burnable_assessment"]["immediate_actionability"]
+        == BURNABLE_COLLATERAL_ACT_DUAL_2TX
+    )
+    assert (
+        dual_2tx_excess_unlocked["phantom_deposit_pool_comparison"][
+            "phantom_liquidity_trap_detected"
+        ]
+        is False
+    )
+
+    ekubo_single_legacy_not_upgraded = analyze_burnable_collateral_regime(
+        deep_probe,
+        base_pools,
+        resolved_deposit_pool_address=BURNABLE_COLLATERAL_LEGACY_DP,
+        reth_contract_eth_balance_wei=1 * LIVE_DEPOSIT_REGIME_WAD,
+        deposit_pool_balance_wei=15 * LIVE_DEPOSIT_REGIME_WAD,
+        deposit_pool_excess_balance_wei=15 * LIVE_DEPOSIT_REGIME_WAD,
+        reth_total_collateral_wei=16 * LIVE_DEPOSIT_REGIME_WAD,
+        deposit_pool_node_balance_wei=None,
+        legacy_deposit_pool_excess_balance_wei=15 * LIVE_DEPOSIT_REGIME_WAD,
+        osaka_whale_drill=drill,
+        ekubo_per_crossed_tick_gas=_W59_BURNABLE_CALIBRATED_TICK_GAS,
+        wsteth_per_crossed_tick_gas=_W59_BURNABLE_CALIBRATED_TICK_GAS,
+        allow_python_fallback=True,
+        perf_counter_ns=_w59_fixed_perf_counter(95),
+    )
+    assert verify_burnable_collateral_regime_report(ekubo_single_legacy_not_upgraded) is True
+    assert (
+        ekubo_single_legacy_not_upgraded["immediate_burnable_assessment"]["immediate_actionability"]
+        == BURNABLE_COLLATERAL_ACT_SINGLE_EKUBO
+    )
+    assert (
+        ekubo_single_legacy_not_upgraded["collateral_state"]["deposit_pool_upgraded_from_legacy"]
+        is False
+    )
+
+    zero_burnable_static_tick_gas = analyze_burnable_collateral_regime(
+        split_probe,
+        base_pools,
+        resolved_deposit_pool_address=_W59_BURNABLE_SATURN1_DP,
+        reth_contract_eth_balance_wei=0,
+        deposit_pool_balance_wei=_W59_BURNABLE_DP_BAL_WEI,
+        deposit_pool_excess_balance_wei=0,
+        reth_total_collateral_wei=0,
+        deposit_pool_node_balance_wei=_W59_BURNABLE_DP_NODE_WEI,
+        legacy_deposit_pool_excess_balance_wei=_W59_BURNABLE_LEGACY_EXCESS_WEI,
+        ekubo_per_crossed_tick_gas=0,
+        wsteth_per_crossed_tick_gas=0,
+        allow_python_fallback=True,
+        perf_counter_ns=_w59_fixed_perf_counter(81),
+    )
+    assert verify_burnable_collateral_regime_report(zero_burnable_static_tick_gas) is True
+    assert (
+        zero_burnable_static_tick_gas["immediate_burnable_assessment"]["immediate_actionability"]
+        == BURNABLE_COLLATERAL_ACT_ZERO
+    )
+
+    return {
+        "saturn1_phantom_trap_live": saturn1_phantom_trap_live,
+        "dual_2tx_excess_unlocked": dual_2tx_excess_unlocked,
+        "ekubo_single_legacy_not_upgraded": ekubo_single_legacy_not_upgraded,
+        "zero_burnable_static_tick_gas": zero_burnable_static_tick_gas,
+    }
+
+
+def test_opportunity_radar_ingests_wave59_31st_burnable_collateral_regime(
+    tmp_path: Path,
+) -> None:
+    """Wave 59 expands parser flags 30 -> 31 & manifest keys 39 -> 40 with full verification."""
+    burnable_samples = _sample_wave59_burnable_collateral_regime_reports()
+    regime_samples = _sample_wave58_live_deposit_regime_reports()
+
+    # 1. Verify parser exposes all 31 optional artifact flags (9 base + 31 = 40 manifest keys max).
+    parser_flags = [
+        opt
+        for action in radar_mod.build_parser()._actions
+        for opt in action.option_strings
+        if opt.endswith("-json")
+    ]
+    assert len(parser_flags) == 31
+    assert "--reth-burnable-collateral-regime-json" in parser_flags
+
+    # 2. Ingest 31st alongside 30th and verify manifest expands cleanly by +1 key (39 -> 40 max).
+    regime_path = tmp_path / "live_deposit_regime_30.json"
+    regime_path.write_bytes(canonical_json(regime_samples["dual_2tx_live_calibrated"]))
+    burnable_path = tmp_path / "burnable_collateral_regime_31.json"
+    burnable_path.write_bytes(canonical_json(burnable_samples["saturn1_phantom_trap_live"]))
+
+    out_30 = tmp_path / "radar-w59-with-30th-only"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_30),
+                "--now-ms",
+                "1795900000000",
+                "--bench-iters",
+                "5",
+                "--reth-live-deposit-regime-json",
+                str(regime_path),
+            ]
+        )
+        == 0
+    )
+    manifest_30 = json.loads((out_30 / "evidence_manifest.json").read_bytes())
+
+    out_31 = tmp_path / "radar-w59-with-30th-and-31st"
+    assert (
+        radar_main(
+            [
+                "--mode",
+                "synthetic",
+                "--out",
+                str(out_31),
+                "--now-ms",
+                "1795900000000",
+                "--bench-iters",
+                "5",
+                "--reth-live-deposit-regime-json",
+                str(regime_path),
+                "--reth-burnable-collateral-regime-json",
+                str(burnable_path),
+            ]
+        )
+        == 0
+    )
+    manifest_31 = json.loads((out_31 / "evidence_manifest.json").read_bytes())
+    report_31 = json.loads((out_31 / "radar_report.json").read_bytes())
+    assert len(manifest_31) == len(manifest_30) + 1
+    assert (
+        manifest_31["reth_burnable_collateral_regime_sha256"]
+        == burnable_samples["saturn1_phantom_trap_live"]["report_sha256"]
+    )
+
+    # Verify all 75 fields in the extracted 31st summary section, zero floats, locked flags.
+    sec = report_31["reth_burnable_collateral_regime"]
+    src = burnable_samples["saturn1_phantom_trap_live"]
+    assert len(sec) == 75
+    assert sec["available"] is True
+    assert sec["schema"] == BURNABLE_COLLATERAL_REGIME_SCHEMA
+    assert sec["report_sha256"] == src["report_sha256"]
+    assert sec["capture_mode"] == BURNABLE_COLLATERAL_CAPTURE_LIVE
+    assert sec["compute_backend"] == src["provenance"]["compute_backend"]
+    assert sec["python_parity_verified"] is False
+    assert sec["collateral_source"] == BURNABLE_COLLATERAL_SRC_LIVE
+    assert sec["capture_requests_used"] == 10
+    assert sec["rpc_cost_usd_micros"] == 0
+    assert sec["block_number"] == _W59_BURNABLE_BLOCK
+    assert sec["same_block_verified"] is True
+    assert sec["dynamic_tick_gas_enabled"] is True
+    assert sec["ekubo_per_crossed_tick_gas"] == _W59_BURNABLE_CALIBRATED_TICK_GAS
+    assert sec["wsteth_per_crossed_tick_gas"] == _W59_BURNABLE_CALIBRATED_TICK_GAS
+    assert sec["ekubo_0d_gas"] == src["gas_model"]["ekubo_0d_gas"]
+    assert sec["wsteth_two_hop_0d_gas"] == src["gas_model"]["wsteth_two_hop_0d_gas"]
+    assert sec["sequential_2tx_gas"] == src["gas_model"]["sequential_2tx_gas"]
+    assert sec["rocket_storage_address"] == BURNABLE_COLLATERAL_ROCKET_STORAGE
+    assert sec["resolved_deposit_pool_address"] == _W59_BURNABLE_SATURN1_DP
+    assert sec["legacy_deposit_pool_address"] == BURNABLE_COLLATERAL_LEGACY_DP
+    assert sec["deposit_pool_upgraded_from_legacy"] is True
+    assert sec["reth_token_address"] == BURNABLE_COLLATERAL_RETH_TOKEN
+    assert sec["reth_contract_eth_balance_wei"] == str(_W59_BURNABLE_RETH_ETH_WEI)
+    assert sec["deposit_pool_balance_wei"] == str(_W59_BURNABLE_DP_BAL_WEI)
+    assert sec["deposit_pool_excess_balance_wei"] == "0"
+    assert sec["deposit_pool_node_balance_wei"] == str(_W59_BURNABLE_DP_NODE_WEI)
+    assert sec["reth_total_collateral_wei"] == str(_W59_BURNABLE_RETH_ETH_WEI)
+    assert sec["conservation_verified"] is True
+    assert sec["queue_locked_deposit_pool_wei"] == str(_W59_BURNABLE_DP_BAL_WEI)
+    assert sec["immediately_burnable_eth_wei"] == str(_W59_BURNABLE_RETH_ETH_WEI)
+    assert sec["legacy_deposit_pool_excess_balance_wei"] == str(_W59_BURNABLE_LEGACY_EXCESS_WEI)
+    assert sec["legacy_excess_phantom_wei"] == str(_W59_BURNABLE_LEGACY_EXCESS_WEI)
+    assert sec["immediate_actionability"] == BURNABLE_COLLATERAL_ACT_UNPROFITABLE
+    assert sec["live_winner"] == "none_profitable"
+    assert sec["live_net_profit_wei"] == "0"
+    assert sec["phantom_liquidity_trap_detected"] is True
+    assert int(sec["phantom_profit_overstatement_wei"], 10) > 0
+    assert sec["phantom_profit_overstatement_wei"] == sec["naive_deposit_pool_net_profit_wei"]
+    assert sec["legacy_stale_address_phantom_detected"] is True
+    assert sec["naive_deposit_pool_winner"] != "none_profitable"
+    assert sec["smallest_profitable_megapool_inflow_wei"] is not None
+    assert sec["smallest_dual_2tx_winning_megapool_inflow_wei"] is not None
+    assert sec["frontier_cell_count"] == sec["size_count"] * sec["base_fee_count"]
+    assert (
+        sec["dual_2tx_winning_frontier_cell_count"]
+        + sec["ekubo_winning_frontier_cell_count"]
+        + sec["wsteth_winning_frontier_cell_count"]
+        + sec["unprofitable_frontier_cell_count"]
+        == sec["frontier_cell_count"]
+    )
+    assert sec["rust_eval_elapsed_us"] == 142
+    assert sec["shadow_only"] is True
+    assert sec["observation_only"] is True
+    assert sec["execution_eligible"] is False
+    assert sec["release_permitted"] is False
+    assert sec["promotion_evaluated"] is False
+    assert sec["counts_toward_direct_5bps_gate"] is False
+    assert all(type(v) is not float for v in sec.values())
+
+    # 3. Alternate variants ingest cleanly.
+    for variant_name, expected_act in (
+        ("dual_2tx_excess_unlocked", BURNABLE_COLLATERAL_ACT_DUAL_2TX),
+        ("ekubo_single_legacy_not_upgraded", BURNABLE_COLLATERAL_ACT_SINGLE_EKUBO),
+        ("zero_burnable_static_tick_gas", BURNABLE_COLLATERAL_ACT_ZERO),
+    ):
+        bp = tmp_path / f"burnable_collateral_regime_{variant_name}.json"
+        bp.write_bytes(canonical_json(burnable_samples[variant_name]))
+        out_var = tmp_path / f"radar-w59-{variant_name}"
+        assert (
+            radar_main(
+                [
+                    "--mode",
+                    "synthetic",
+                    "--out",
+                    str(out_var),
+                    "--now-ms",
+                    "1795900000000",
+                    "--bench-iters",
+                    "5",
+                    "--reth-burnable-collateral-regime-json",
+                    str(bp),
+                ]
+            )
+            == 0
+        )
+        rep_var = json.loads((out_var / "radar_report.json").read_bytes())
+        assert rep_var["reth_burnable_collateral_regime"]["immediate_actionability"] == expected_act
+
+    # 4. Legacy Wave 58 omission: omitting 31st flag keeps keys cleanly absent.
+    assert "reth_burnable_collateral_regime_sha256" not in manifest_30
+    report_30 = json.loads((out_30 / "radar_report.json").read_bytes())
+    assert "reth_burnable_collateral_regime" not in report_30
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "missing_file",
+        "bad_sha256",
+        "missing_report_sha256",
+        "bad_schema",
+        "unlock_execution_eligible",
+        "unlock_release_permitted",
+        "unlock_promotion_evaluated",
+        "unlock_direct_gate",
+        "shadow_false",
+        "observation_only_false",
+        "nonzero_rpc_cost",
+        "float_rust_eval_elapsed_us",
+        "float_ekubo_0d_gas",
+        "resealed_conservation_total_mismatch",
+        "resealed_queue_lock_mismatch",
+        "resealed_phantom_overstatement_mismatch",
+        "resealed_phantom_trap_flag_mismatch",
+        "resealed_legacy_stale_flag_mismatch",
+        "resealed_upgraded_flag_mismatch",
+        "resealed_immediate_actionability_mismatch",
+        "resealed_frontier_cell_count_mismatch",
+        "resealed_dynamic_tick_gas_flag_mismatch",
+    ],
+)
+def test_opportunity_radar_refuses_tampered_wave59_burnable_collateral_regime(
+    tmp_path: Path,
+    tamper_case: str,
+) -> None:
+    samples = _sample_wave59_burnable_collateral_regime_reports()
+    report = copy.deepcopy(samples["saturn1_phantom_trap_live"])
+    body = {k: v for k, v in report.items() if k != "report_sha256"}
+    artifact_path = tmp_path / f"bad_w59_burnable_{tamper_case}.json"
+
+    if tamper_case == "missing_file":
+        pass
+    elif tamper_case == "bad_sha256":
+        report["report_sha256"] = "0" * 64
+        artifact_path.write_bytes(canonical_json(report))
+    elif tamper_case == "missing_report_sha256":
+        artifact_path.write_bytes(canonical_json(body))
+    elif tamper_case == "float_rust_eval_elapsed_us":
+        raw = canonical_json(report)
+        artifact_path.write_bytes(
+            raw.replace(b'"rust_eval_elapsed_us":142', b'"rust_eval_elapsed_us":142.5', 1)
+        )
+    elif tamper_case == "float_ekubo_0d_gas":
+        raw = canonical_json(report)
+        ek_gas = report["gas_model"]["ekubo_0d_gas"]
+        artifact_path.write_bytes(
+            raw.replace(
+                f'"ekubo_0d_gas":{ek_gas}'.encode(),
+                f'"ekubo_0d_gas":{ek_gas}.5'.encode(),
+                1,
+            )
+        )
+    else:
+        if tamper_case == "bad_schema":
+            body["schema"] = "oasis.reth-burnable-collateral-regime.v99"
+        elif tamper_case == "unlock_execution_eligible":
+            body["execution_eligible"] = True
+        elif tamper_case == "unlock_release_permitted":
+            body["release_permitted"] = True
+        elif tamper_case == "unlock_promotion_evaluated":
+            body["promotion_evaluated"] = True
+        elif tamper_case == "unlock_direct_gate":
+            body["counts_toward_direct_5bps_gate"] = True
+        elif tamper_case == "shadow_false":
+            body["shadow_only"] = False
+        elif tamper_case == "observation_only_false":
+            body["observation_only"] = False
+        elif tamper_case == "nonzero_rpc_cost":
+            body["rpc_cost_usd_micros"] = 1
+        elif tamper_case == "resealed_conservation_total_mismatch":
+            body["collateral_state"]["reth_total_collateral_wei"] = str(
+                int(body["collateral_state"]["reth_total_collateral_wei"], 10) + 1
+            )
+        elif tamper_case == "resealed_queue_lock_mismatch":
+            body["collateral_state"]["queue_locked_deposit_pool_wei"] = str(
+                int(body["collateral_state"]["queue_locked_deposit_pool_wei"], 10) - 1
+            )
+        elif tamper_case == "resealed_phantom_overstatement_mismatch":
+            body["phantom_deposit_pool_comparison"]["phantom_profit_overstatement_wei"] = str(
+                int(
+                    body["phantom_deposit_pool_comparison"]["phantom_profit_overstatement_wei"],
+                    10,
+                )
+                + 1
+            )
+        elif tamper_case == "resealed_phantom_trap_flag_mismatch":
+            body["phantom_deposit_pool_comparison"]["phantom_liquidity_trap_detected"] = False
+            body["summary"]["phantom_liquidity_trap_detected"] = False
+        elif tamper_case == "resealed_legacy_stale_flag_mismatch":
+            body["phantom_deposit_pool_comparison"]["legacy_stale_address_phantom_detected"] = False
+            body["summary"]["legacy_stale_address_phantom_detected"] = False
+        elif tamper_case == "resealed_upgraded_flag_mismatch":
+            body["collateral_state"]["deposit_pool_upgraded_from_legacy"] = False
+            body["summary"]["deposit_pool_upgraded_from_legacy"] = False
+        elif tamper_case == "resealed_immediate_actionability_mismatch":
+            body["immediate_burnable_assessment"]["immediate_actionability"] = (
+                BURNABLE_COLLATERAL_ACT_SINGLE_EKUBO
+            )
+            body["summary"]["immediate_actionability"] = BURNABLE_COLLATERAL_ACT_SINGLE_EKUBO
+        elif tamper_case == "resealed_frontier_cell_count_mismatch":
+            body["summary"]["frontier_cell_count"] += 1
+        elif tamper_case == "resealed_dynamic_tick_gas_flag_mismatch":
+            body["parameters"]["dynamic_tick_gas_enabled"] = False
+        artifact_path.write_bytes(_seal_report(body))
+
+    out_dir = tmp_path / f"refused_w59_burnable_{tamper_case}"
+    code = radar_main(
+        [
+            "--mode",
+            "synthetic",
+            "--out",
+            str(out_dir),
+            "--now-ms",
+            "1795900000000",
+            "--bench-iters",
+            "5",
+            "--reth-burnable-collateral-regime-json",
             str(artifact_path),
         ]
     )

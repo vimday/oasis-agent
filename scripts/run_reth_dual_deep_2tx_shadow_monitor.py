@@ -83,13 +83,16 @@ from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
 from oasis_agent.fastpath.reth_dual_deep_whale import (
     DEFAULT_BRIBE_SHARE_BPS,
     DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
+    DEFAULT_MIN_DUAL_LEG_RETH_WEI,
     DEFAULT_MIN_NET_PROFIT_WEI,
     DEFAULT_SPLIT_GRID_STEPS,
     DEFAULT_WSTETH_PER_CROSSED_TICK_GAS,
     EXTERNAL_SINGLE_TX_INCUMBENT,
+    MAX_MIN_DUAL_LEG_RETH_WEI,
     MAX_PER_CROSSED_TICK_GAS,
     MAX_SPLIT_GRID_STEPS,
     MIN_SPLIT_GRID_STEPS,
+    RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
     RustDualDeep2TxBridge,
     parse_decimal_scaled_int,
     parse_osaka_whale_drill,
@@ -243,12 +246,16 @@ def _default_live_osaka_drill_runner(
     timeout_s: int,
     output_json: Path,
     output_md: Path,
+    min_dual_leg_reth_wei: int = DEFAULT_MIN_DUAL_LEG_RETH_WEI,
 ) -> Mapping[str, Any]:
     """Execute unmodified-bytecode Osaka Anvil 2-tx drill via ``run_dual_deep_2tx_osaka_drill``."""
     if not surges_eth_wei:
         raise ValueError("surges_eth_wei must be non-empty")
     surge_deposits_eth = ",".join(_format_wei_as_decimal_eth(wei) for wei in surges_eth_wei)
     anvil_backend = resolve_live_osaka_anvil_backend(anvil_mode)
+    extra_kwargs: dict[str, Any] = {}
+    if min_dual_leg_reth_wei > 0:
+        extra_kwargs["min_dual_leg_reth_wei"] = min_dual_leg_reth_wei
     try:
         return run_dual_deep_2tx_osaka_drill(
             out_path=output_json,
@@ -261,6 +268,7 @@ def _default_live_osaka_drill_runner(
             surge_deposits_eth=surge_deposits_eth,
             base_fees_gwei=base_fees_gwei,
             startup_timeout_s=timeout_s,
+            **extra_kwargs,
         )
     except (ContractLogicError, Web3Exception) as exc:
         raise RuntimeError(
@@ -324,6 +332,15 @@ def _per_crossed_tick_gas_arg(text: str) -> int:
     if value > MAX_PER_CROSSED_TICK_GAS:
         raise argparse.ArgumentTypeError(
             f"expected integer in 0..{MAX_PER_CROSSED_TICK_GAS}, got {text!r}"
+        )
+    return value
+
+
+def _min_dual_leg_reth_wei_arg(text: str) -> int:
+    value = _nonneg_int_arg(text)
+    if value > MAX_MIN_DUAL_LEG_RETH_WEI:
+        raise argparse.ArgumentTypeError(
+            f"expected integer in 0..{MAX_MIN_DUAL_LEG_RETH_WEI}, got {text!r}"
         )
     return value
 
@@ -875,6 +892,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Minimum net profit floor in wei (default: {DEFAULT_MIN_NET_PROFIT_WEI}).",
     )
     parser.add_argument(
+        "--min-dual-leg-reth-wei",
+        type=_min_dual_leg_reth_wei_arg,
+        default=DEFAULT_MIN_DUAL_LEG_RETH_WEI,
+        help=(
+            "Optional minimum per-leg rETH floor in wei for live dual_deep_sequential_2tx "
+            f"shadow bundles (0..{MAX_MIN_DUAL_LEG_RETH_WEI}, "
+            f"default: {DEFAULT_MIN_DUAL_LEG_RETH_WEI}, "
+            f"recommended Osaka: {RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI})."
+        ),
+    )
+    parser.add_argument(
         "--ekubo-per-crossed-tick-gas",
         type=_per_crossed_tick_gas_arg,
         default=DEFAULT_EKUBO_PER_CROSSED_TICK_GAS,
@@ -1010,6 +1038,7 @@ def _capture_and_build_live_bundle(
         ),
         split_grid_steps=args.split_grid_steps,
         min_net_profit_wei=args.min_net_profit_wei,
+        min_dual_leg_reth_wei=getattr(args, "min_dual_leg_reth_wei", DEFAULT_MIN_DUAL_LEG_RETH_WEI),
         verify_input_sha256=True,
         verify_python_parity=args.verify_python_parity,
         cl_probe_file_sha256=cl_probe_file_sha,
@@ -1072,6 +1101,7 @@ def _run_and_verify_live_osaka_drill(
     input_resolved: set[Path],
     osaka_drill_runner: LiveOsakaDrillRunner | None,
     parity_scope: str = DEFAULT_PARITY_SCOPE,
+    min_dual_leg_reth_wei: int = DEFAULT_MIN_DUAL_LEG_RETH_WEI,
 ) -> tuple[Mapping[str, Any], str, Path]:
     """Run, exclusively store, and fail-closed verify live Osaka Anvil drill on head block."""
     if latest_live_block in seen_drill_blocks:
@@ -1089,20 +1119,31 @@ def _run_and_verify_live_osaka_drill(
         input_resolved=input_resolved,
     )
 
-    runner: LiveOsakaDrillRunner = (
-        _default_live_osaka_drill_runner if osaka_drill_runner is None else osaka_drill_runner
-    )
-    live_drill_raw = runner(
-        fork_block_number=latest_live_block,
-        rpc_url=rpc_url,
-        surges_eth_wei=(surge_deposit_eth_wei,),
-        anvil_mode=anvil_mode,
-        docker_image=docker_image,
-        base_fees_gwei=base_fees_gwei,
-        timeout_s=timeout_s,
-        output_json=live_drill_json_path,
-        output_md=live_drill_md_path,
-    )
+    if osaka_drill_runner is None:
+        live_drill_raw = _default_live_osaka_drill_runner(
+            fork_block_number=latest_live_block,
+            rpc_url=rpc_url,
+            surges_eth_wei=(surge_deposit_eth_wei,),
+            anvil_mode=anvil_mode,
+            docker_image=docker_image,
+            base_fees_gwei=base_fees_gwei,
+            timeout_s=timeout_s,
+            output_json=live_drill_json_path,
+            output_md=live_drill_md_path,
+            min_dual_leg_reth_wei=min_dual_leg_reth_wei,
+        )
+    else:
+        live_drill_raw = osaka_drill_runner(
+            fork_block_number=latest_live_block,
+            rpc_url=rpc_url,
+            surges_eth_wei=(surge_deposit_eth_wei,),
+            anvil_mode=anvil_mode,
+            docker_image=docker_image,
+            base_fees_gwei=base_fees_gwei,
+            timeout_s=timeout_s,
+            output_json=live_drill_json_path,
+            output_md=live_drill_md_path,
+        )
     if not isinstance(live_drill_raw, Mapping):
         raise RuntimeError(
             f"live Osaka drill runner at block {latest_live_block} did not return a JSON object"
@@ -1248,6 +1289,14 @@ def _execute_cli_with_metadata(
         raise ValueError(
             f"--wsteth-per-crossed-tick-gas must be an integer in "
             f"0..{MAX_PER_CROSSED_TICK_GAS}, got {wsteth_per_crossed_tick_gas!r}"
+        )
+    min_dual_leg_reth_wei = getattr(args, "min_dual_leg_reth_wei", DEFAULT_MIN_DUAL_LEG_RETH_WEI)
+    if type(min_dual_leg_reth_wei) is not int or not (
+        0 <= min_dual_leg_reth_wei <= MAX_MIN_DUAL_LEG_RETH_WEI
+    ):
+        raise ValueError(
+            f"--min-dual-leg-reth-wei must be an integer in "
+            f"0..{MAX_MIN_DUAL_LEG_RETH_WEI}, got {min_dual_leg_reth_wei!r}"
         )
 
     surge_deposit_eth_wei = parse_decimal_scaled_int(
@@ -1626,6 +1675,7 @@ def _execute_cli_with_metadata(
                     input_resolved=input_resolved,
                     osaka_drill_runner=osaka_drill_runner,
                     parity_scope=parity_scope,
+                    min_dual_leg_reth_wei=min_dual_leg_reth_wei,
                 )
             )
             seen_drill_blocks.add(latest_live_block)

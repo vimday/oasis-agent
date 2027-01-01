@@ -38,6 +38,7 @@ from .test_server_radar_api import (
     _valid_opportunity_lifecycle,
     _valid_penta_rust_parity,
     _valid_reth_beacon_countdown,
+    _valid_reth_burnable_collateral_regime,
     _valid_reth_campaign_attribution,
     _valid_reth_campaign_closeout,
     _valid_reth_deposit_probe,
@@ -6795,6 +6796,335 @@ for (const bad of badBundles) {
                 "w58Zero": w58_zero_bundle,
                 "w57Legacy": w57_legacy_bundle,
                 "w58Unavail": w58_unavail_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave59_burnable_collateral_regime_pure_dom_and_tamper_wipe(
+    tmp_path: Path,
+) -> None:
+    """Wave 59 31st card passes node --check, 0 innerHTML, pure-DOM renders & wipes stale DOM."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    radar_js_path = Path(__file__).parents[2] / "src/oasis_agent/server/static/radar.js"
+    syntax = subprocess.run(
+        [node, "--check", str(radar_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 1. Full Wave 59 bundle (30th + 31st Saturn-1 queue-lock phantom liquidity trap live).
+    w59_full_report = _v2_report()
+    w59_full_report["reth_live_deposit_regime"] = _valid_reth_live_deposit_regime(
+        variant="dual_2tx_live_calibrated"
+    )
+    w59_full_report["reth_burnable_collateral_regime"] = _valid_reth_burnable_collateral_regime(
+        variant="saturn1_phantom_trap_live"
+    )
+    w59_full_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w59-full",
+        w59_full_report,
+        manifest_overrides={
+            "reth_live_deposit_regime_sha256": w59_full_report["reth_live_deposit_regime"][
+                "report_sha256"
+            ],
+            "reth_burnable_collateral_regime_sha256": w59_full_report[
+                "reth_burnable_collateral_regime"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w59_full_dir) as client:
+        w59_full_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Dual-2tx excess unlocked variant (no phantom trap, upgraded DP).
+    w59_dual_report = _v2_report()
+    w59_dual_report["reth_burnable_collateral_regime"] = _valid_reth_burnable_collateral_regime(
+        variant="dual_2tx_excess_unlocked"
+    )
+    w59_dual_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w59-dual",
+        w59_dual_report,
+        manifest_overrides={
+            "reth_burnable_collateral_regime_sha256": w59_dual_report[
+                "reth_burnable_collateral_regime"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w59_dual_dir) as client:
+        w59_dual_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Zero burnable collateral static tick-gas variant (still catches phantom trap).
+    w59_zero_report = _v2_report()
+    w59_zero_report["reth_burnable_collateral_regime"] = _valid_reth_burnable_collateral_regime(
+        variant="zero_burnable_static_tick_gas"
+    )
+    w59_zero_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w59-zero",
+        w59_zero_report,
+        manifest_overrides={
+            "reth_burnable_collateral_regime_sha256": w59_zero_report[
+                "reth_burnable_collateral_regime"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w59_zero_dir) as client:
+        w59_zero_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 4. Legacy Wave 58 bundle omitting 31st artifact.
+    w58_legacy_report = _v2_report()
+    w58_legacy_report["reth_live_deposit_regime"] = _valid_reth_live_deposit_regime(
+        variant="dual_2tx_live_calibrated"
+    )
+    w58_legacy_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w59-legacy-w58",
+        w58_legacy_report,
+        manifest_overrides={
+            "reth_live_deposit_regime_sha256": w58_legacy_report["reth_live_deposit_regime"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w58_legacy_dir) as client:
+        w58_legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 5. Explicit unavailable sentinel section (available: false).
+    w59_unavail_report = _v2_report()
+    w59_unavail_report["reth_live_deposit_regime"] = _valid_reth_live_deposit_regime(
+        variant="dual_2tx_live_calibrated"
+    )
+    w59_unavail_report["reth_burnable_collateral_regime"] = {
+        "available": False,
+        "execution_eligible": False,
+        "release_permitted": False,
+        "promotion_evaluated": False,
+        "counts_toward_direct_5bps_gate": False,
+    }
+    w59_unavail_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w59-unavail",
+        w59_unavail_report,
+        manifest_overrides={
+            "reth_live_deposit_regime_sha256": w59_unavail_report["reth_live_deposit_regime"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w59_unavail_dir) as client:
+        w59_unavail_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {parseJsonExact} from './core.js';
+import {loadRadar} from './radar.js';
+
+const {w59Full, w59Dual, w59Zero, w58Legacy, w59Unavail} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = parseJsonExact(w59Full['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalyst-status', 'catalysts', 'portfolio', 'engines',
+].map(text).join('\n');
+
+let bundle = w59Full;
+globalThis.fetch = async path => {
+  const payload = bundle[path];
+  if (payload === 503) {
+    return new Response(
+      JSON.stringify({detail: 'opportunity radar bundle unavailable or corrupt'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}},
+    );
+  }
+  return new Response(payload, {status: 200, headers: {'Content-Type': 'application/json'}});
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = parseJsonExact(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = parseJsonExact(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w59Pattern = /(?:Saturn-1 )?Burnable Collateral Regime/;
+
+// 1. Valid Wave 59 Saturn-1 phantom-trap bundle renders pure-DOM cards, details, and badges.
+await loadRadar();
+const stats = text('reth-stats');
+const detail = text('reth-detail');
+const gates = text('reth-gates');
+
+assert.match(
+  stats,
+  /Burnable Collateral Regime \(RocketStorage \/ 0-Wei Conservation \/ Queue-Lock\)/,
+);
+assert.match(stats, /RocketStorage dp=0xce152942… vs legacy=0xdd3f50f8… \(upgraded=true\)/);
+assert.match(stats, /getTotalCollateral=0\.000001 ETH .*0-wei conservation=true/);
+assert.match(
+  stats,
+  /queue_locked=24\.336320\/24\.336320 ETH \(excess=0\.000000 ETH, node_queue=2808\.000000 ETH\)/,
+);
+assert.match(
+  stats,
+  /Burnable Collateral Regime \(Phantom Liquidity Trap \/ Legacy Stale \/ Actionability\)/,
+);
+assert.match(stats, /phantom_trap=true \(overstatement=\+\d+\.\d{6} ETH,/);
+assert.match(stats, /legacy_stale_phantom=true \(24\.336320 ETH\)/);
+assert.match(stats, /blk 26,758,015 @ 0\.200 Gwei/);
+assert.match(stats, /actionability=unprofitable_at_live_base_fee/);
+assert.match(
+  stats,
+  /Burnable Collateral Regime \(Breakevens \/ Crossover \/ Megapool Inflow Floors\)/,
+);
+assert.match(stats, /min_prof_mp=\d+\.\d{6} ETH · min_2tx_mp=\d+\.\d{6} ETH/);
+assert.match(stats, /Burnable Collateral Regime \(Tick-Gas \/ Frontier \/ Rust \/ Safety\)/);
+assert.match(stats, /tick_gas=ON \(3,305\/3,305 gas\/tick\)/);
+assert.match(stats, /142 µs/);
+assert.match(stats, /USD 0 · observation_only=true/);
+assert.match(detail, /Saturn-1 Burnable Collateral Regime \[shadow_only \/ non-direct-gate\]/);
+assert.match(gates, /Burnable Collateral Regime \(RocketStorage \/ 0-Wei Conservation\)/);
+assert.match(gates, /0-wei conservation=true/);
+assert.match(gates, /dp_upgraded=true/);
+assert.match(gates, /Burnable Collateral Regime \(Phantom Liquidity \/ Legacy Stale Trap\)/);
+assert.match(gates, /WARN: phantom_liquidity_trap/);
+assert.match(gates, /WARN: legacy_stale_phantom/);
+assert.match(gates, /Burnable Collateral Regime \(Megapool Inflow Frontier \/ Tick-Gas\)/);
+
+// 2. Dual-2tx excess unlocked variant renders without phantom warnings.
+bundle = w59Dual;
+await loadRadar();
+assert.match(text('reth-stats'), /getTotalCollateral=72\.000000 ETH/);
+assert.match(text('reth-stats'), /phantom_trap=false \(overstatement=\+0\.000000 ETH,/);
+assert.match(text('reth-stats'), /actionability=profitable_dual_deep_2tx/);
+assert.match(text('reth-gates'), /phantom_trap=false/);
+assert.match(text('reth-gates'), /legacy_stale_phantom=false/);
+
+// 3. Zero burnable collateral static tick-gas variant renders cleanly.
+bundle = w59Zero;
+await loadRadar();
+assert.match(text('reth-stats'), /getTotalCollateral=0\.000000 ETH/);
+assert.match(text('reth-stats'), /actionability=zero_burnable_collateral/);
+assert.match(text('reth-stats'), /tick_gas=OFF \(0\/0 gas\/tick\)/);
+assert.match(text('reth-stats'), /crossover=n\/a/);
+assert.match(text('reth-gates'), /WARN: phantom_liquidity_trap/);
+
+// 4. Legacy Wave 58 bundle omits 31st cleanly (no stale DOM), preserving 30th.
+bundle = w58Legacy;
+await loadRadar();
+assert.doesNotMatch(details(), w59Pattern);
+assert.match(
+  text('reth-stats'),
+  /Live DepositPool Regime \(Block \/ Balance \/ Actionability\)/,
+);
+
+// 5. Unavailable 31st sentinel renders Not loaded gracefully without error.
+bundle = w59Unavail;
+await loadRadar();
+assert.match(text('reth-detail'), /Saturn-1 Burnable Collateral Regime: Not loaded/);
+
+// 6. Fail-closed tamper & 503 matrix on 31st wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w59Full, 'reth_burnable_collateral_regime', m => {
+    m.schema = 'oasis.reth-burnable-collateral-regime.v99';
+  }),
+  mutateAllThree(w59Full, 'reth_burnable_collateral_regime', m => { m.execution_eligible = true; }),
+  mutateAllThree(w59Full, 'reth_burnable_collateral_regime', m => { m.observation_only = false; }),
+  mutateAllThree(w59Full, 'reth_burnable_collateral_regime', m => {
+    m.conservation_verified = false;
+  }),
+  mutateAllThree(w59Full, 'reth_burnable_collateral_regime', m => {
+    const bumped = BigInt(m.reth_total_collateral_wei) + 1n;
+    m.reth_total_collateral_wei = bumped.toString();
+  }),
+  mutateAllThree(w59Full, 'reth_burnable_collateral_regime', m => {
+    const bumped = BigInt(m.queue_locked_deposit_pool_wei) - 1n;
+    m.queue_locked_deposit_pool_wei = bumped.toString();
+  }),
+  mutateAllThree(w59Full, 'reth_burnable_collateral_regime', m => {
+    m.phantom_liquidity_trap_detected = false;
+  }),
+  mutateAllThree(w59Full, 'reth_burnable_collateral_regime', m => {
+    const bumped = BigInt(m.phantom_profit_overstatement_wei) + 1n;
+    m.phantom_profit_overstatement_wei = bumped.toString();
+  }),
+  mutateAllThree(w59Full, 'reth_burnable_collateral_regime', m => {
+    m.deposit_pool_upgraded_from_legacy = false;
+  }),
+  mutateAllThree(w59Full, 'reth_burnable_collateral_regime', m => {
+    m.unprofitable_frontier_cell_count += 1;
+  }),
+  mutateAllThree(w59Full, 'reth_burnable_collateral_regime', m => {
+    m.rust_eval_elapsed_us = 142.5;
+  }),
+  mutateOne(w59Full, 'summary', 'reth_burnable_collateral_regime', m => {
+    m.phantom_liquidity_trap_detected = false;
+  }),
+  {...w59Full, [rethBurnPath]: 503},
+];
+for (const bad of badBundles) {
+  bundle = w59Full;
+  await loadRadar();
+  assert.match(text('reth-stats'), w59Pattern);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w59Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w59Full": w59_full_bundle,
+                "w59Dual": w59_dual_bundle,
+                "w59Zero": w59_zero_bundle,
+                "w58Legacy": w58_legacy_bundle,
+                "w59Unavail": w59_unavail_bundle,
             }
         ),
         capture_output=True,

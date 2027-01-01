@@ -70,6 +70,9 @@ pub const DEFAULT_ATOMIC_1TX_COUNTERFACTUAL_GAS: u64 = 395_000;
 pub const DEFAULT_EKUBO_PER_CROSSED_TICK_GAS: u64 = 0;
 pub const DEFAULT_WSTETH_PER_CROSSED_TICK_GAS: u64 = 0;
 pub const MAX_PER_CROSSED_TICK_GAS: u64 = 200_000;
+pub const DEFAULT_MIN_DUAL_LEG_RETH_WEI: U256 = U256::ZERO;
+pub const RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI: U256 = U256::from_u128(100_000_000_000_000_000);
+pub const MAX_MIN_DUAL_LEG_RETH_WEI: U256 = U256::from_u128(100 * WAD);
 pub const DEFAULT_MIN_NET_PROFIT_WEI: u64 = 1;
 pub const DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI: u64 = 1_000_000_000_000_000;
 
@@ -378,6 +381,10 @@ const fn default_min_net_profit_wei() -> U256 {
     U256::from_u64(DEFAULT_MIN_NET_PROFIT_WEI)
 }
 
+const fn default_min_dual_leg_reth_wei() -> U256 {
+    DEFAULT_MIN_DUAL_LEG_RETH_WEI
+}
+
 const fn default_recommend_1tx_savings_threshold_wei() -> U256 {
     U256::from_u64(DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI)
 }
@@ -445,6 +452,11 @@ pub struct RethDualDeep2TxRequest {
     )]
     pub min_net_profit_wei: U256,
     #[serde(
+        default = "default_min_dual_leg_reth_wei",
+        deserialize_with = "serde_strict_u256::deserialize"
+    )]
+    pub min_dual_leg_reth_wei: U256,
+    #[serde(
         default = "default_recommend_1tx_savings_threshold_wei",
         deserialize_with = "serde_strict_u256::deserialize"
     )]
@@ -463,6 +475,8 @@ pub struct DualDeep2TxParameters {
     pub ekubo_per_crossed_tick_gas: Option<u64>,
     pub exchange_rate_wad: String,
     pub max_ticks_per_pool: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_dual_leg_reth_wei: Option<String>,
     pub min_net_profit_wei: String,
     pub recommend_1tx_savings_threshold_wei: String,
     pub sequential_2tx_gas: u64,
@@ -2515,6 +2529,7 @@ fn eval_dual_pair(
     wsteth: &mut WstethTwoHopOracle,
     q_e: U256,
     q_w: U256,
+    min_leg: U256,
     cap_e: U256,
     cap_w: U256,
     max_burnable_reth_wei: U256,
@@ -2523,7 +2538,7 @@ fn eval_dual_pair(
     wsteth_per_crossed_tick_gas: u64,
     base_fee_wei: U256,
 ) -> Result<Option<RawAllocation>, RethDualDeep2TxError> {
-    if q_e.is_zero() || q_w.is_zero() || q_e > cap_e || q_w > cap_w {
+    if q_e < min_leg || q_w < min_leg || q_e > cap_e || q_w > cap_w {
         return Ok(None);
     }
     let Some(total_reth) = q_e.checked_add(q_w) else {
@@ -2576,6 +2591,7 @@ fn collect_dual_neighbors_stack(
     cur_e: U256,
     cur_w: U256,
     delta: U256,
+    min_dual_leg_reth_wei: U256,
     cap_e: U256,
     cap_w: U256,
     max_burnable: U256,
@@ -2588,31 +2604,67 @@ fn collect_dual_neighbors_stack(
             len += 1;
         }
     };
-    if let Some(ep) = cur_e.checked_add(delta) {
-        push((ep, cur_w));
-    }
-    if let Some(em) = cur_e.checked_sub(delta)
-        && !em.is_zero()
-    {
-        push((em, cur_w));
-    }
-    if let Some(wp) = cur_w.checked_add(delta) {
-        push((cur_e, wp));
-    }
-    if let Some(wm) = cur_w.checked_sub(delta)
-        && !wm.is_zero()
-    {
-        push((cur_e, wm));
-    }
-    if let (Some(ep), Some(wm)) = (cur_e.checked_add(delta), cur_w.checked_sub(delta))
-        && !wm.is_zero()
-    {
-        push((ep, wm));
-    }
-    if let (Some(em), Some(wp)) = (cur_e.checked_sub(delta), cur_w.checked_add(delta))
-        && !em.is_zero()
-    {
-        push((em, wp));
+    if min_dual_leg_reth_wei.is_zero() {
+        if let Some(ep) = cur_e.checked_add(delta) {
+            push((ep, cur_w));
+        }
+        if let Some(em) = cur_e.checked_sub(delta)
+            && !em.is_zero()
+        {
+            push((em, cur_w));
+        }
+        if let Some(wp) = cur_w.checked_add(delta) {
+            push((cur_e, wp));
+        }
+        if let Some(wm) = cur_w.checked_sub(delta)
+            && !wm.is_zero()
+        {
+            push((cur_e, wm));
+        }
+        if let (Some(ep), Some(wm)) = (cur_e.checked_add(delta), cur_w.checked_sub(delta))
+            && !wm.is_zero()
+        {
+            push((ep, wm));
+        }
+        if let (Some(em), Some(wp)) = (cur_e.checked_sub(delta), cur_w.checked_add(delta))
+            && !em.is_zero()
+        {
+            push((em, wp));
+        }
+    } else {
+        let min_leg = min_dual_leg_reth_wei;
+        let shift_e = cur_e
+            .checked_sub(min_leg)
+            .map_or(U256::ZERO, |avail| delta.min(avail));
+        let shift_w = cur_w
+            .checked_sub(min_leg)
+            .map_or(U256::ZERO, |avail| delta.min(avail));
+        if let Some(ep) = cur_e.checked_add(delta) {
+            push((ep, cur_w));
+        }
+        if !shift_e.is_zero()
+            && let Some(em) = cur_e.checked_sub(shift_e)
+        {
+            push((em, cur_w));
+        }
+        if let Some(wp) = cur_w.checked_add(delta) {
+            push((cur_e, wp));
+        }
+        if !shift_w.is_zero()
+            && let Some(wm) = cur_w.checked_sub(shift_w)
+        {
+            push((cur_e, wm));
+        }
+        if !shift_w.is_zero()
+            && let (Some(ep), Some(wm)) = (cur_e.checked_add(shift_w), cur_w.checked_sub(shift_w))
+        {
+            push((ep, wm));
+        }
+        if !shift_e.is_zero()
+            && let (Some(em), Some(wp)) = (cur_e.checked_sub(shift_e), cur_w.checked_add(shift_e))
+        {
+            push((em, wp));
+        }
     }
     if let Some(rem_e) = max_burnable.checked_sub(cur_e) {
         push((cur_e, cap_w.min(rem_e)));
@@ -2637,25 +2689,486 @@ fn optimize_dual_disjoint_split(
     ekubo_per_crossed_tick_gas: u64,
     wsteth_per_crossed_tick_gas: u64,
     base_fee_wei: U256,
+    min_dual_leg_reth_wei: U256,
 ) -> Result<RawAllocation, RethDualDeep2TxError> {
-    if max_burnable_reth_wei < U256::from_u64(2) {
-        return Ok(RawAllocation::infeasible(
-            "max_burnable_too_small_for_dual_split",
-        ));
+    let has_floor = !min_dual_leg_reth_wei.is_zero();
+    let min_leg = if has_floor {
+        min_dual_leg_reth_wei
+    } else {
+        U256::ONE
+    };
+    let two_min_leg = min_leg
+        .checked_add(min_leg)
+        .ok_or(RethDualDeep2TxError::Overflow("two_min_leg"))?;
+    if max_burnable_reth_wei < two_min_leg {
+        return Ok(RawAllocation::infeasible(if has_floor {
+            "max_burnable_below_min_dual_leg_floor"
+        } else {
+            "max_burnable_too_small_for_dual_split"
+        }));
     }
-    let max_minus_1 = max_burnable_reth_wei
-        .checked_sub(U256::ONE)
-        .ok_or(RethDualDeep2TxError::Overflow("max_burn_minus_1"))?;
-    let cap_e = max_minus_1.min(ekubo_max_fillable_wei);
-    let cap_w = max_minus_1.min(wsteth_max_fillable_wei);
-    if cap_e.is_zero() || cap_w.is_zero() {
+    if ekubo_max_fillable_wei.is_zero() || wsteth_max_fillable_wei.is_zero() {
         return Ok(RawAllocation::infeasible(
             "one_or_both_venues_zero_fillable_depth",
+        ));
+    }
+    let max_single_leg = max_burnable_reth_wei
+        .checked_sub(min_leg)
+        .ok_or(RethDualDeep2TxError::Overflow("max_single_leg"))?;
+    let cap_e = max_single_leg.min(ekubo_max_fillable_wei);
+    let cap_w = max_single_leg.min(wsteth_max_fillable_wei);
+    if cap_e < min_leg || cap_w < min_leg {
+        return Ok(RawAllocation::infeasible(
+            "venue_fillable_depth_below_min_dual_leg_floor",
         ));
     }
 
     let grid_steps_u64 =
         u64::try_from(grid_steps).map_err(|_| RethDualDeep2TxError::Overflow("grid_steps_u64"))?;
+
+    if has_floor {
+        let surplus = max_burnable_reth_wei
+            .checked_sub(two_min_leg)
+            .ok_or(RethDualDeep2TxError::Overflow("dual_floor_surplus"))?;
+        if surplus.is_zero() {
+            return match eval_dual_pair(
+                ekubo,
+                wsteth,
+                min_leg,
+                min_leg,
+                min_leg,
+                cap_e,
+                cap_w,
+                max_burnable_reth_wei,
+                exchange_rate_wad,
+                ekubo_per_crossed_tick_gas,
+                wsteth_per_crossed_tick_gas,
+                base_fee_wei,
+            )? {
+                Some(alloc) => Ok(alloc),
+                None => Ok(RawAllocation::infeasible("dual_split_no_feasible_pair")),
+            };
+        }
+
+        let step = div_u256_by_u64(surplus, grid_steps_u64)?.max(U256::ONE);
+        let (quot_steps, _) =
+            div_rem_u256(surplus, step).ok_or(RethDualDeep2TxError::Overflow("floor_max_k_div"))?;
+        let max_k: usize = match quot_steps.to_u64() {
+            Some(v) => usize::try_from(v).unwrap_or(grid_steps).min(grid_steps),
+            None => grid_steps,
+        };
+
+        let mut q_by_k = [U256::ZERO; MAX_SPLIT_GRID_STEPS + 1];
+        let mut tot_by_k = [U256::ZERO; MAX_SPLIT_GRID_STEPS + 1];
+        let mut redeemed_by_k = [U256::ZERO; MAX_SPLIT_GRID_STEPS + 1];
+        let mut ek_grid: [Option<EkuboFilledQuote>; MAX_SPLIT_GRID_STEPS + 1] =
+            [None; MAX_SPLIT_GRID_STEPS + 1];
+        let mut ws_grid: [Option<WstethQuotedPoint>; MAX_SPLIT_GRID_STEPS + 1] =
+            [None; MAX_SPLIT_GRID_STEPS + 1];
+
+        let mut offset = U256::ZERO;
+        for k in 0..=max_k {
+            let cur_q = min_leg
+                .checked_add(offset)
+                .ok_or(RethDualDeep2TxError::Overflow("floor_grid_q"))?;
+            let cur_tot = two_min_leg
+                .checked_add(offset)
+                .ok_or(RethDualDeep2TxError::Overflow("floor_grid_tot"))?;
+            q_by_k[k] = cur_q;
+            tot_by_k[k] = cur_tot;
+            if cur_tot <= max_burnable_reth_wei {
+                redeemed_by_k[k] = eth_redeemed_for_reth(cur_tot, exchange_rate_wad)?;
+            }
+            if cur_q <= cap_e {
+                ek_grid[k] = ekubo.quote_filled(cur_q)?;
+            }
+            if cur_q <= cap_w {
+                ws_grid[k] = wsteth.quote_exact_out(cur_q)?;
+            }
+            if k < max_k {
+                offset = offset
+                    .checked_add(step)
+                    .ok_or(RethDualDeep2TxError::Overflow("floor_grid_step_acc"))?;
+            }
+        }
+
+        let mut best: Option<(RawAllocation, AllocRank)> = None;
+        let mut consider = |cand: Option<RawAllocation>| -> Result<(), RethDualDeep2TxError> {
+            if let Some(alloc) = cand {
+                let rank = alloc_rank(alloc)?;
+                if best.is_none_or(|(_, br)| rank > br) {
+                    best = Some((alloc, rank));
+                }
+            }
+            Ok(())
+        };
+
+        // 1a. Exact 2D grid scan over `0 <= k_e, k_w, k_e + k_w <= max_k`.
+        let mut best_grid_pair: Option<(U256, U256)> = None;
+        let mut best_grid_rank: Option<AllocRank> = None;
+        for k_e in 0..=max_k {
+            let Some(eq) = ek_grid[k_e] else {
+                continue;
+            };
+            let q_e = q_by_k[k_e];
+            let max_kw = max_k - k_e;
+            for k_w in 0..=max_kw {
+                let Some(wq) = ws_grid[k_w] else {
+                    continue;
+                };
+                let k_tot = k_e + k_w;
+                let total_q = tot_by_k[k_tot];
+                if total_q > max_burnable_reth_wei {
+                    break;
+                }
+                let redeemed = redeemed_by_k[k_tot];
+                let total_in = eq
+                    .eth_in_wei
+                    .checked_add(wq.eth_in_wei)
+                    .ok_or(RethDualDeep2TxError::Overflow("floor_grid_total_in"))?;
+                let gross = SignedU512::from_u256_diff(redeemed, total_in);
+                let objective = checked_objective_wei(
+                    gross,
+                    eq.ticks_crossed,
+                    ekubo_per_crossed_tick_gas,
+                    wq.total_ticks_crossed,
+                    wsteth_per_crossed_tick_gas,
+                    base_fee_wei,
+                )?;
+                let rank = AllocRank {
+                    objective_wei: objective,
+                    total_reth_burned_wei: total_q,
+                    ekubo_reth_burned_wei: q_e,
+                };
+                if best_grid_rank.is_none_or(|br| rank > br) {
+                    best_grid_rank = Some(rank);
+                    best_grid_pair = Some((q_e, q_by_k[k_w]));
+                }
+            }
+        }
+        if let Some((q_e, q_w)) = best_grid_pair {
+            let cand = eval_dual_pair(
+                ekubo,
+                wsteth,
+                q_e,
+                q_w,
+                min_leg,
+                cap_e,
+                cap_w,
+                max_burnable_reth_wei,
+                exchange_rate_wad,
+                ekubo_per_crossed_tick_gas,
+                wsteth_per_crossed_tick_gas,
+                base_fee_wei,
+            )?;
+            consider(cand)?;
+        }
+
+        // 1b. Exact greedy marginal water-fill starting at `(min_leg, min_leg)`.
+        if ek_grid[0].is_some() && ws_grid[0].is_some() {
+            let mut k_e: usize = 0;
+            let mut k_w: usize = 0;
+            let init_cand = eval_dual_pair(
+                ekubo,
+                wsteth,
+                q_by_k[0],
+                q_by_k[0],
+                min_leg,
+                cap_e,
+                cap_w,
+                max_burnable_reth_wei,
+                exchange_rate_wad,
+                ekubo_per_crossed_tick_gas,
+                wsteth_per_crossed_tick_gas,
+                base_fee_wei,
+            )?;
+            consider(init_cand)?;
+
+            while k_e + k_w < max_k {
+                let next_e = ek_grid[k_e + 1];
+                let next_w = ws_grid[k_w + 1];
+                if next_e.is_none() && next_w.is_none() {
+                    break;
+                }
+                let mc_e = match (next_e, ek_grid[k_e]) {
+                    (Some(nv), Some(cv)) => {
+                        let c_next = checked_effective_leg_cost_u512(
+                            nv.eth_in_wei,
+                            nv.ticks_crossed,
+                            ekubo_per_crossed_tick_gas,
+                            base_fee_wei,
+                        )?;
+                        let c_cur = checked_effective_leg_cost_u512(
+                            cv.eth_in_wei,
+                            cv.ticks_crossed,
+                            ekubo_per_crossed_tick_gas,
+                            base_fee_wei,
+                        )?;
+                        Some(SignedU512::from_u512_diff(c_next, c_cur))
+                    }
+                    _ => None,
+                };
+                let mc_w = match (next_w, ws_grid[k_w]) {
+                    (Some(nv), Some(cv)) => {
+                        let c_next = checked_effective_leg_cost_u512(
+                            nv.eth_in_wei,
+                            nv.total_ticks_crossed,
+                            wsteth_per_crossed_tick_gas,
+                            base_fee_wei,
+                        )?;
+                        let c_cur = checked_effective_leg_cost_u512(
+                            cv.eth_in_wei,
+                            cv.total_ticks_crossed,
+                            wsteth_per_crossed_tick_gas,
+                            base_fee_wei,
+                        )?;
+                        Some(SignedU512::from_u512_diff(c_next, c_cur))
+                    }
+                    _ => None,
+                };
+                let k_tot = k_e + k_w;
+                let next_tot = tot_by_k[k_tot + 1];
+                if next_tot > max_burnable_reth_wei {
+                    break;
+                }
+                let mv = SignedU512::from_u256_diff(redeemed_by_k[k_tot + 1], redeemed_by_k[k_tot]);
+
+                match (mc_e, mc_w) {
+                    (Some(me), None) => {
+                        if me >= mv {
+                            break;
+                        }
+                        k_e += 1;
+                    }
+                    (Some(me), Some(mw)) if me <= mw => {
+                        if me >= mv {
+                            break;
+                        }
+                        k_e += 1;
+                    }
+                    (_, Some(mw)) => {
+                        if mw >= mv {
+                            break;
+                        }
+                        k_w += 1;
+                    }
+                    (None, None) => break,
+                }
+                let cand = eval_dual_pair(
+                    ekubo,
+                    wsteth,
+                    q_by_k[k_e],
+                    q_by_k[k_w],
+                    min_leg,
+                    cap_e,
+                    cap_w,
+                    max_burnable_reth_wei,
+                    exchange_rate_wad,
+                    ekubo_per_crossed_tick_gas,
+                    wsteth_per_crossed_tick_gas,
+                    base_fee_wei,
+                )?;
+                consider(cand)?;
+            }
+
+            let tot_wf = tot_by_k[k_e + k_w];
+            if let Some(rem) = max_burnable_reth_wei.checked_sub(tot_wf)
+                && !rem.is_zero()
+            {
+                let base_e = q_by_k[k_e];
+                let base_w = q_by_k[k_w];
+                if let Some(e_plus) = base_e.checked_add(rem) {
+                    let c = eval_dual_pair(
+                        ekubo,
+                        wsteth,
+                        e_plus,
+                        base_w,
+                        min_leg,
+                        cap_e,
+                        cap_w,
+                        max_burnable_reth_wei,
+                        exchange_rate_wad,
+                        ekubo_per_crossed_tick_gas,
+                        wsteth_per_crossed_tick_gas,
+                        base_fee_wei,
+                    )?;
+                    consider(c)?;
+                }
+                if let Some(w_plus) = base_w.checked_add(rem) {
+                    let c = eval_dual_pair(
+                        ekubo,
+                        wsteth,
+                        base_e,
+                        w_plus,
+                        min_leg,
+                        cap_e,
+                        cap_w,
+                        max_burnable_reth_wei,
+                        exchange_rate_wad,
+                        ekubo_per_crossed_tick_gas,
+                        wsteth_per_crossed_tick_gas,
+                        base_fee_wei,
+                    )?;
+                    consider(c)?;
+                }
+            }
+        }
+
+        // 1c. Floor boundary, capacity-wall, and single-venue peak seed pairs.
+        let mut eval_extra = |b_e: U256,
+                              b_w: U256,
+                              ekubo: &mut EkuboDirectOracle,
+                              wsteth: &mut WstethTwoHopOracle|
+         -> Result<(), RethDualDeep2TxError> {
+            let c = eval_dual_pair(
+                ekubo,
+                wsteth,
+                b_e,
+                b_w,
+                min_leg,
+                cap_e,
+                cap_w,
+                max_burnable_reth_wei,
+                exchange_rate_wad,
+                ekubo_per_crossed_tick_gas,
+                wsteth_per_crossed_tick_gas,
+                base_fee_wei,
+            )?;
+            consider(c)
+        };
+
+        eval_extra(min_leg, min_leg, ekubo, wsteth)?;
+        eval_extra(cap_e, min_leg, ekubo, wsteth)?;
+        eval_extra(min_leg, cap_w, ekubo, wsteth)?;
+        if let Some(rem_from_e) = max_burnable_reth_wei.checked_sub(cap_e) {
+            eval_extra(cap_e, cap_w.min(rem_from_e), ekubo, wsteth)?;
+        }
+        if let Some(rem_from_w) = max_burnable_reth_wei.checked_sub(cap_w) {
+            eval_extra(cap_e.min(rem_from_w), cap_w, ekubo, wsteth)?;
+        }
+        for k_w in 0..=max_k {
+            if ws_grid[k_w].is_some() {
+                let q_w = q_by_k[k_w];
+                if cap_e
+                    .checked_add(q_w)
+                    .is_some_and(|t| t <= max_burnable_reth_wei)
+                {
+                    eval_extra(cap_e, q_w, ekubo, wsteth)?;
+                }
+            }
+        }
+        for k_e in 0..=max_k {
+            if ek_grid[k_e].is_some() {
+                let q_e = q_by_k[k_e];
+                if q_e
+                    .checked_add(cap_w)
+                    .is_some_and(|t| t <= max_burnable_reth_wei)
+                {
+                    eval_extra(q_e, cap_w, ekubo, wsteth)?;
+                }
+            }
+        }
+        if ekubo_single_opt.feasible && wsteth_single_opt.feasible {
+            let pe = ekubo_single_opt.ekubo_reth_burned_wei.clamp(min_leg, cap_e);
+            let pw = wsteth_single_opt
+                .wsteth_reth_burned_wei
+                .clamp(min_leg, cap_w);
+            eval_extra(pe, min_leg, ekubo, wsteth)?;
+            eval_extra(min_leg, pw, ekubo, wsteth)?;
+            if pe
+                .checked_add(pw)
+                .is_some_and(|t| t <= max_burnable_reth_wei)
+            {
+                eval_extra(pe, pw, ekubo, wsteth)?;
+            } else {
+                if let Some(rem_e) = max_burnable_reth_wei.checked_sub(pe) {
+                    eval_extra(pe, cap_w.min(rem_e), ekubo, wsteth)?;
+                }
+                if let Some(rem_w) = max_burnable_reth_wei.checked_sub(pw) {
+                    eval_extra(cap_e.min(rem_w), pw, ekubo, wsteth)?;
+                }
+            }
+        } else if ekubo_single_opt.feasible {
+            let pe = ekubo_single_opt.ekubo_reth_burned_wei.clamp(min_leg, cap_e);
+            eval_extra(pe, min_leg, ekubo, wsteth)?;
+            if let Some(rem_e) = max_burnable_reth_wei.checked_sub(pe) {
+                eval_extra(pe, cap_w.min(rem_e), ekubo, wsteth)?;
+            }
+        } else if wsteth_single_opt.feasible {
+            let pw = wsteth_single_opt
+                .wsteth_reth_burned_wei
+                .clamp(min_leg, cap_w);
+            eval_extra(min_leg, pw, ekubo, wsteth)?;
+            if let Some(rem_w) = max_burnable_reth_wei.checked_sub(pw) {
+                eval_extra(cap_e.min(rem_w), pw, ekubo, wsteth)?;
+            }
+        }
+
+        let Some((mut best_alloc, mut best_rank)) = best else {
+            return Ok(RawAllocation::infeasible("dual_split_no_feasible_pair"));
+        };
+
+        // 2. Stage 2: 2D coordinate & transfer refinement with exact floor boundary clamping.
+        let mut delta = step
+            .checked_shr(1)
+            .ok_or(RethDualDeep2TxError::Overflow("floor_delta_init"))?
+            .max(U256::ONE);
+        let min_delta = div_u256_by_u64(surplus, BPS_SCALE)?.max(U256::ONE);
+
+        for _ in 0..MAX_REFINE_ITERS {
+            let cur_e = best_alloc.ekubo_reth_burned_wei;
+            let cur_w = best_alloc.wsteth_reth_burned_wei;
+            let (neighbors, n_len) = collect_dual_neighbors_stack(
+                cur_e,
+                cur_w,
+                delta,
+                min_dual_leg_reth_wei,
+                cap_e,
+                cap_w,
+                max_burnable_reth_wei,
+            );
+            let mut improved = false;
+            for &(n_e, n_w) in &neighbors[..n_len] {
+                if n_e == cur_e && n_w == cur_w {
+                    continue;
+                }
+                if let Some(cand) = eval_dual_pair(
+                    ekubo,
+                    wsteth,
+                    n_e,
+                    n_w,
+                    min_leg,
+                    cap_e,
+                    cap_w,
+                    max_burnable_reth_wei,
+                    exchange_rate_wad,
+                    ekubo_per_crossed_tick_gas,
+                    wsteth_per_crossed_tick_gas,
+                    base_fee_wei,
+                )? {
+                    let rank = alloc_rank(cand)?;
+                    if rank > best_rank {
+                        best_alloc = cand;
+                        best_rank = rank;
+                        improved = true;
+                    }
+                }
+            }
+            if improved {
+                continue;
+            }
+            if delta <= min_delta {
+                break;
+            }
+            let half = delta
+                .checked_shr(1)
+                .ok_or(RethDualDeep2TxError::Overflow("floor_delta_half"))?;
+            delta = half.max(min_delta);
+        }
+
+        return Ok(best_alloc);
+    }
+
     let step = div_u256_by_u64(max_burnable_reth_wei, grid_steps_u64)?.max(U256::ONE);
     let (quot_steps, _) = div_rem_u256(max_burnable_reth_wei, step)
         .ok_or(RethDualDeep2TxError::Overflow("max_k_div"))?;
@@ -2752,6 +3265,7 @@ fn optimize_dual_disjoint_split(
             wsteth,
             q_e,
             q_w,
+            min_leg,
             cap_e,
             cap_w,
             max_burnable_reth_wei,
@@ -2775,6 +3289,7 @@ fn optimize_dual_disjoint_split(
             wsteth,
             step,
             step,
+            min_leg,
             cap_e,
             cap_w,
             max_burnable_reth_wei,
@@ -2860,6 +3375,7 @@ fn optimize_dual_disjoint_split(
                 wsteth,
                 q_by_k[k_e],
                 q_by_k[k_w],
+                min_leg,
                 cap_e,
                 cap_w,
                 max_burnable_reth_wei,
@@ -2883,6 +3399,7 @@ fn optimize_dual_disjoint_split(
                     wsteth,
                     e_plus,
                     base_w,
+                    min_leg,
                     cap_e,
                     cap_w,
                     max_burnable_reth_wei,
@@ -2899,6 +3416,7 @@ fn optimize_dual_disjoint_split(
                     wsteth,
                     base_e,
                     w_plus,
+                    min_leg,
                     cap_e,
                     cap_w,
                     max_burnable_reth_wei,
@@ -2923,6 +3441,7 @@ fn optimize_dual_disjoint_split(
             wsteth,
             b_e,
             b_w,
+            min_leg,
             cap_e,
             cap_w,
             max_burnable_reth_wei,
@@ -3004,8 +3523,15 @@ fn optimize_dual_disjoint_split(
     for _ in 0..MAX_REFINE_ITERS {
         let cur_e = best_alloc.ekubo_reth_burned_wei;
         let cur_w = best_alloc.wsteth_reth_burned_wei;
-        let (neighbors, n_len) =
-            collect_dual_neighbors_stack(cur_e, cur_w, delta, cap_e, cap_w, max_burnable_reth_wei);
+        let (neighbors, n_len) = collect_dual_neighbors_stack(
+            cur_e,
+            cur_w,
+            delta,
+            U256::ZERO,
+            cap_e,
+            cap_w,
+            max_burnable_reth_wei,
+        );
         let mut improved = false;
         for &(n_e, n_w) in &neighbors[..n_len] {
             if n_e == cur_e && n_w == cur_w {
@@ -3016,6 +3542,7 @@ fn optimize_dual_disjoint_split(
                 wsteth,
                 n_e,
                 n_w,
+                min_leg,
                 cap_e,
                 cap_w,
                 max_burnable_reth_wei,
@@ -3388,6 +3915,13 @@ fn compute_reth_dual_deep_2tx(
             req.wsteth_per_crossed_tick_gas
         )));
     }
+    if req.min_dual_leg_reth_wei > MAX_MIN_DUAL_LEG_RETH_WEI {
+        return Err(RethDualDeep2TxError::InvalidInput(format!(
+            "min_dual_leg_reth_wei must be in 0..={}, got {}",
+            u256_to_dec_string_fast(MAX_MIN_DUAL_LEG_RETH_WEI),
+            u256_to_dec_string_fast(req.min_dual_leg_reth_wei)
+        )));
+    }
     let dynamic_tick_gas =
         req.ekubo_per_crossed_tick_gas > 0 || req.wsteth_per_crossed_tick_gas > 0;
     if !(MIN_TICKS_PER_POOL..=MAX_TICKS_PER_POOL).contains(&req.max_ticks_per_pool) {
@@ -3560,6 +4094,7 @@ fn compute_reth_dual_deep_2tx(
                 0,
                 0,
                 U256::ZERO,
+                req.min_dual_leg_reth_wei,
             )?;
             Some((
                 StrategyBaseTemplate::new(
@@ -3680,6 +4215,7 @@ fn compute_reth_dual_deep_2tx(
                         req.ekubo_per_crossed_tick_gas,
                         req.wsteth_per_crossed_tick_gas,
                         fee,
+                        req.min_dual_leg_reth_wei,
                     )?;
                     let ek_eff_gas = checked_effective_gas(
                         req.ekubo_0d_gas,
@@ -3890,6 +4426,8 @@ fn compute_reth_dual_deep_2tx(
         ekubo_per_crossed_tick_gas: dynamic_tick_gas.then_some(req.ekubo_per_crossed_tick_gas),
         exchange_rate_wad: u256_to_dec_string_fast(req.exchange_rate_wad),
         max_ticks_per_pool: req.max_ticks_per_pool,
+        min_dual_leg_reth_wei: (!req.min_dual_leg_reth_wei.is_zero())
+            .then(|| u256_to_dec_string_fast(req.min_dual_leg_reth_wei)),
         min_net_profit_wei: u256_to_dec_string_fast(req.min_net_profit_wei),
         recommend_1tx_savings_threshold_wei: u256_to_dec_string_fast(
             req.recommend_1tx_savings_threshold_wei,
@@ -4287,6 +4825,7 @@ mod tests {
             bribe_share_bps: DEFAULT_BRIBE_SHARE_BPS,
             split_grid_steps: DEFAULT_SPLIT_GRID_STEPS,
             min_net_profit_wei: U256::from_u64(DEFAULT_MIN_NET_PROFIT_WEI),
+            min_dual_leg_reth_wei: DEFAULT_MIN_DUAL_LEG_RETH_WEI,
             recommend_1tx_savings_threshold_wei: U256::from_u64(
                 DEFAULT_RECOMMEND_1TX_SAVINGS_THRESHOLD_WEI,
             ),
@@ -4760,6 +5299,217 @@ mod tests {
         assert!(
             evaluate_reth_dual_deep_2tx_wire_json(r#"{"wsteth_per_crossed_tick_gas":true}"#)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn min_dual_leg_reth_wei_floor_canonical_dust_rejection_infeasible_and_bounds() {
+        // 1. Default 0 omits min_dual_leg_reth_wei completely and matches explicit 0 wire JSON.
+        let req0 = sample_request(true);
+        let resp0 = evaluate_reth_dual_deep_2tx(req0.clone()).unwrap();
+        assert_eq!(resp0.parameters.min_dual_leg_reth_wei, None);
+        let val0 = serde_json::to_value(&resp0).unwrap();
+        assert!(val0["parameters"].get("min_dual_leg_reth_wei").is_none());
+
+        let wire_zero =
+            evaluate_reth_dual_deep_2tx_wire_json(&serde_json::to_string(&serde_json::json!({
+                "ekubo_direct_pool": req0.ekubo_direct_pool,
+                "ekubo_direct_ticks": req0.ekubo_direct_ticks,
+                "ekubo_eth_wsteth_pool": req0.ekubo_eth_wsteth_pool,
+                "ekubo_eth_wsteth_ticks": req0.ekubo_eth_wsteth_ticks,
+                "univ4_wsteth_reth_pools": req0.univ4_wsteth_reth_pools,
+                "univ4_wsteth_reth_ticks_by_pool": req0.univ4_wsteth_reth_ticks_by_pool,
+                "max_ticks_per_pool": req0.max_ticks_per_pool,
+                "exchange_rate_wad": req0.exchange_rate_wad.to_dec_string(),
+                "surge_deposits_eth_wei": req0.surge_deposits_eth_wei.iter().map(|v| v.to_dec_string()).collect::<Vec<_>>(),
+                "base_fees_wei": req0.base_fees_wei.iter().map(|v| v.to_dec_string()).collect::<Vec<_>>(),
+                "ekubo_0d_gas": req0.ekubo_0d_gas,
+                "wsteth_two_hop_0d_gas": req0.wsteth_two_hop_0d_gas,
+                "sequential_2tx_gas": req0.sequential_2tx_gas,
+                "atomic_1tx_counterfactual_gas": req0.atomic_1tx_counterfactual_gas,
+                "bribe_share_bps": req0.bribe_share_bps,
+                "split_grid_steps": req0.split_grid_steps,
+                "min_net_profit_wei": req0.min_net_profit_wei.to_dec_string(),
+                "min_dual_leg_reth_wei": "0",
+                "recommend_1tx_savings_threshold_wei": req0.recommend_1tx_savings_threshold_wei.to_dec_string(),
+            })).unwrap())
+            .unwrap();
+        let parsed_zero: Value = serde_json::from_str(&wire_zero).unwrap();
+        assert_eq!(
+            parsed_zero["result"]["result_sha256"].as_str(),
+            Some(resp0.result_sha256.as_str())
+        );
+        assert!(
+            parsed_zero["result"]["parameters"]
+                .get("min_dual_leg_reth_wei")
+                .is_none()
+        );
+
+        // 2. Positive floor alone and combined with dynamic cross-tick gas preserves exact
+        //    sorted-key canonical JSON SHA-256 and enforces q_ek >= floor && q_ws >= floor.
+        for (ek_tg, ws_tg) in [(0u64, 0u64), (3_305u64, 3_305u64)] {
+            let mut req_f = req0.clone();
+            req_f.ekubo_per_crossed_tick_gas = ek_tg;
+            req_f.wsteth_per_crossed_tick_gas = ws_tg;
+            req_f.min_dual_leg_reth_wei = RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI;
+            let resp_f = evaluate_reth_dual_deep_2tx(req_f).unwrap();
+            assert_eq!(
+                resp_f.parameters.min_dual_leg_reth_wei.as_deref(),
+                Some("100000000000000000")
+            );
+            let mut val_f = serde_json::to_value(&resp_f).unwrap();
+            let obj = val_f.as_object_mut().unwrap();
+            let reported_sha = obj.remove("result_sha256").unwrap();
+            let canonical_str = serde_json::to_string(&sort_json_value(&val_f)).unwrap();
+            let expected_sha = hex::encode(Sha256::digest(canonical_str.as_bytes()));
+            assert_eq!(reported_sha.as_str(), Some(expected_sha.as_str()));
+
+            for surge in &resp_f.per_surge_results {
+                for reg in &surge.regimes {
+                    let s2 = &reg.strategies.dual_deep_sequential_2tx;
+                    if s2.feasible {
+                        let q_e = U256::from_dec_str(&s2.ekubo_reth_burned_wei).unwrap();
+                        let q_w = U256::from_dec_str(&s2.wsteth_reth_burned_wei).unwrap();
+                        assert!(q_e >= RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI);
+                        assert!(q_w >= RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI);
+                    }
+                }
+            }
+        }
+
+        // 3. Wave 58 7 ETH / 0.0765 Gwei dust-leg regression:
+        //    Without floor, dual_deep_sequential_2tx takes a <0.1 rETH wstETH dust leg;
+        //    with 0.1 rETH floor, ekubo_direct_only cleanly wins.
+        let mut req_dust = sample_request(false);
+        let ek_liq: u128 = 60_000 * WAD;
+        let ek_lower = -146_000;
+        req_dust.ekubo_direct_pool.liquidity = Some(ek_liq);
+        req_dust.ekubo_direct_ticks = vec![
+            TickLiquidityDelta::new(ek_lower - 4_000, (ek_liq / 8) as i128),
+            TickLiquidityDelta::new(ek_lower - 3_000, (ek_liq / 4 - ek_liq / 8) as i128),
+            TickLiquidityDelta::new(ek_lower - 2_000, (ek_liq / 2 - ek_liq / 4) as i128),
+            TickLiquidityDelta::new(ek_lower - 1_000, ((ek_liq * 3) / 4 - ek_liq / 2) as i128),
+            TickLiquidityDelta::new(ek_lower, (ek_liq - (ek_liq * 3) / 4) as i128),
+        ];
+        let v4_tick = 720i32;
+        let v4_liq: u128 = 120 * WAD;
+        let v4_sqrt = crate::cl_depth::uniswap_tick_to_sqrt_price_x96(v4_tick)
+            .unwrap()
+            .checked_add(crate::cl_depth::uniswap_tick_to_sqrt_price_x96(v4_tick + 1).unwrap())
+            .unwrap()
+            .checked_shr(1)
+            .unwrap();
+        req_dust.univ4_wsteth_reth_pools[0].tick = v4_tick;
+        req_dust.univ4_wsteth_reth_pools[0].sqrt_price_x96 = v4_sqrt;
+        req_dust.univ4_wsteth_reth_pools[0].liquidity = v4_liq;
+        req_dust.univ4_wsteth_reth_ticks_by_pool.insert(
+            String::from(UNIV4_WSTETH_RETH_PRIMARY_POOL_ID),
+            vec![
+                WstethTickInput {
+                    tick: v4_tick,
+                    liquidity_net: (v4_liq - (v4_liq * 4) / 5) as i128,
+                    initialized: true,
+                    liquidity_gross: None,
+                },
+                WstethTickInput {
+                    tick: v4_tick - 4,
+                    liquidity_net: ((v4_liq * 4) / 5 - (v4_liq * 3) / 5) as i128,
+                    initialized: true,
+                    liquidity_gross: None,
+                },
+                WstethTickInput {
+                    tick: v4_tick - 14,
+                    liquidity_net: ((v4_liq * 3) / 5 - (v4_liq * 2) / 5) as i128,
+                    initialized: true,
+                    liquidity_gross: None,
+                },
+                WstethTickInput {
+                    tick: v4_tick - 54,
+                    liquidity_net: ((v4_liq * 2) / 5) as i128,
+                    initialized: true,
+                    liquidity_gross: None,
+                },
+            ],
+        );
+        req_dust.surge_deposits_eth_wei = vec![U256::from_u128(7 * WAD)];
+        req_dust.base_fees_wei = vec![U256::from_u64(76_500_000)];
+
+        let resp_dust_0 = evaluate_reth_dual_deep_2tx(req_dust.clone()).unwrap();
+        let reg_dust_0 = &resp_dust_0.per_surge_results[0].regimes[0];
+        assert_eq!(
+            reg_dust_0.winner_deployable_today,
+            STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+        );
+        let dust_ws = U256::from_dec_str(
+            &reg_dust_0
+                .strategies
+                .dual_deep_sequential_2tx
+                .wsteth_reth_burned_wei,
+        )
+        .unwrap();
+        assert!(dust_ws < RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI);
+
+        let mut req_dust_floor = req_dust;
+        req_dust_floor.min_dual_leg_reth_wei = RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI;
+        let resp_dust_floor = evaluate_reth_dual_deep_2tx(req_dust_floor).unwrap();
+        let reg_dust_floor = &resp_dust_floor.per_surge_results[0].regimes[0];
+        assert_eq!(
+            reg_dust_floor.winner_deployable_today,
+            STRATEGY_EKUBO_DIRECT_ONLY
+        );
+        let s2_floor = &reg_dust_floor.strategies.dual_deep_sequential_2tx;
+        assert!(s2_floor.feasible);
+        assert!(
+            U256::from_dec_str(&s2_floor.wsteth_reth_burned_wei).unwrap()
+                >= RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+        );
+
+        // 4. Surge with max_burnable < 2 * floor marks dual infeasible cleanly; single-tx wins.
+        let mut req_small = req0.clone();
+        req_small.surge_deposits_eth_wei = vec![U256::from_u128(WAD / 5)]; // ~0.169 rETH < 0.2 rETH
+        req_small.min_dual_leg_reth_wei = RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI;
+        let resp_small = evaluate_reth_dual_deep_2tx(req_small).unwrap();
+        let reg_small = &resp_small.per_surge_results[0].regimes[0];
+        assert!(!reg_small.strategies.dual_deep_sequential_2tx.feasible);
+        assert!(!reg_small.strategies.dual_deep_sequential_2tx.profitable);
+        assert_eq!(
+            reg_small
+                .strategies
+                .dual_deep_sequential_2tx
+                .infeasible_reason,
+            Some("max_burnable_below_min_dual_leg_floor")
+        );
+        assert_eq!(
+            reg_small
+                .strategies
+                .dual_deep_sequential_2tx
+                .ekubo_reth_burned_wei,
+            "0"
+        );
+        assert_eq!(
+            reg_small
+                .strategies
+                .dual_deep_sequential_2tx
+                .wsteth_reth_burned_wei,
+            "0"
+        );
+        assert_eq!(
+            reg_small.winner_deployable_today,
+            STRATEGY_EKUBO_DIRECT_ONLY
+        );
+
+        // 5. Fail-closed on > MAX_MIN_DUAL_LEG_RETH_WEI, negative, float, bool, and non-canonical.
+        let mut over_floor = req0;
+        over_floor.min_dual_leg_reth_wei =
+            MAX_MIN_DUAL_LEG_RETH_WEI.checked_add(U256::ONE).unwrap();
+        assert!(evaluate_reth_dual_deep_2tx(over_floor).is_err());
+        assert!(evaluate_reth_dual_deep_2tx_wire_json(r#"{"min_dual_leg_reth_wei":-1}"#).is_err());
+        assert!(evaluate_reth_dual_deep_2tx_wire_json(r#"{"min_dual_leg_reth_wei":1.5}"#).is_err());
+        assert!(
+            evaluate_reth_dual_deep_2tx_wire_json(r#"{"min_dual_leg_reth_wei":true}"#).is_err()
+        );
+        assert!(
+            evaluate_reth_dual_deep_2tx_wire_json(r#"{"min_dual_leg_reth_wei":"01"}"#).is_err()
         );
     }
 }

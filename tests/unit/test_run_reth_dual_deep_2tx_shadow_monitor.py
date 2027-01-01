@@ -24,6 +24,8 @@ from oasis_agent.fastpath.reth_dual_deep_shadow_monitor import (
     verify_dual_deep_2tx_shadow_monitor_report,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import (
+    MAX_MIN_DUAL_LEG_RETH_WEI,
+    RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
     STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
     STRATEGY_EKUBO_DIRECT_ONLY,
     STRATEGY_WSTETH_TWO_HOP_ONLY,
@@ -546,3 +548,150 @@ def test_cli_invalid_parity_scope_and_failed_live_drill_rejected_fail_closed(
     )
     assert rc_fail == 2
     assert not out_fail.exists()
+
+
+def test_cli_min_dual_leg_reth_wei_live_capture_osaka_forward_and_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI wires --min-dual-leg-reth-wei into live bundles, Osaka runner, and fail-closed checks."""
+    whale_drill_path = tmp_path / "whale_drill.json"
+    whale_drill_path.write_bytes(canonical_json(_make_osaka_whale_drill()))
+
+    # 1. Live capture with --min-dual-leg-reth-wei=0.1 rETH + --ekubo/wsteth-per-crossed-tick-gas.
+    head = BASE_BLOCK + 1260
+    ev_dir = tmp_path / "ev_floor"
+    out_json = tmp_path / "mon_floor.json"
+    out_md = tmp_path / "mon_floor.md"
+    rpc = _MultiBlockMainnetRpc(head_sequence=[head], base_fee_by_block={head: 100_000_000})
+
+    rc = monitor_cli.main(
+        [
+            "--live-sample-offsets",
+            "0",
+            "--surge-eth",
+            "72",
+            "--ekubo-per-crossed-tick-gas",
+            "3305",
+            "--wsteth-per-crossed-tick-gas",
+            "3305",
+            "--min-dual-leg-reth-wei",
+            str(RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI),
+            "--osaka-whale-drill-json",
+            str(whale_drill_path),
+            "--ledger-path",
+            str(tmp_path / "led_floor.sqlite3"),
+            "--evidence-dir",
+            str(ev_dir),
+            "--max-requests",
+            "16",
+            "--min-interval-ms",
+            "0",
+            "--allow-python-fallback",
+            "--output-json",
+            str(out_json),
+            "--output-md",
+            str(out_md),
+        ],
+        http_post=rpc.http_post,
+        clock=_make_ms_clock(),
+        sleep_ms=lambda _: None,
+        perf_counter_ns=_make_perf_clock(),
+    )
+    assert rc == 0
+    capsys.readouterr()
+    doc = strict_json_loads(out_json.read_bytes())
+    assert isinstance(doc, Mapping)
+    assert verify_dual_deep_2tx_shadow_monitor_report(doc) is True
+    sample = doc["per_block_samples"][0]
+    assert sample["min_dual_leg_reth_wei"] == RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+    assert sample["ekubo_per_crossed_tick_gas"] == 3_305
+    assert sample["wsteth_per_crossed_tick_gas"] == 3_305
+    assert sample["ekubo_reth_wei"] >= RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+    assert sample["wsteth_reth_wei"] >= RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+    assert "Min Dual-Leg Floor" in out_md.read_text(encoding="utf-8")
+
+    # 2. _default_live_osaka_drill_runner forwards positive min_dual_leg_reth_wei and omits 0.
+    captured_kwargs: list[dict[str, Any]] = []
+
+    def _fake_drill(**kwargs: Any) -> dict[str, Any]:
+        captured_kwargs.append(kwargs)
+        return {"stub": True}
+
+    monkeypatch.setattr(monitor_cli, "run_dual_deep_2tx_osaka_drill", _fake_drill)
+    monkeypatch.setattr(
+        monitor_cli.shutil,
+        "which",
+        lambda name: "/usr/bin/anvil" if name == "anvil" else None,
+    )
+    monitor_cli._default_live_osaka_drill_runner(
+        fork_block_number=head,
+        rpc_url="https://ethereum-rpc.publicnode.com",
+        surges_eth_wei=(7 * WAD,),
+        anvil_mode="auto",
+        docker_image="ghcr.io/foundry-rs/foundry:latest",
+        base_fees_gwei="0.05,0.2",
+        timeout_s=120,
+        output_json=tmp_path / "d0.json",
+        output_md=tmp_path / "d0.md",
+        min_dual_leg_reth_wei=0,
+    )
+    assert "min_dual_leg_reth_wei" not in captured_kwargs[0]
+    monitor_cli._default_live_osaka_drill_runner(
+        fork_block_number=head,
+        rpc_url="https://ethereum-rpc.publicnode.com",
+        surges_eth_wei=(7 * WAD,),
+        anvil_mode="auto",
+        docker_image="ghcr.io/foundry-rs/foundry:latest",
+        base_fees_gwei="0.05,0.2",
+        timeout_s=120,
+        output_json=tmp_path / "d1.json",
+        output_md=tmp_path / "d1.md",
+        min_dual_leg_reth_wei=RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI,
+    )
+    assert captured_kwargs[1]["min_dual_leg_reth_wei"] == RECOMMENDED_OSAKA_MIN_DUAL_LEG_RETH_WEI
+
+    # 3. Invalid CLI & crafted Namespace --min-dual-leg-reth-wei refused BEFORE RPC I/O.
+    for bad_cli in ("-1", str(MAX_MIN_DUAL_LEG_RETH_WEI + 1), "1.5"):
+        with pytest.raises(SystemExit) as exc_info:
+            monitor_cli.main(
+                [
+                    "--live-sample-offsets",
+                    "0",
+                    "--min-dual-leg-reth-wei",
+                    bad_cli,
+                    "--output-json",
+                    str(tmp_path / f"bad_cli_{bad_cli}.json"),
+                ]
+            )
+        assert exc_info.value.code == 2
+        capsys.readouterr()
+
+    rpc_calls = 0
+
+    def _counting_http(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal rpc_calls
+        rpc_calls += 1
+        raise AssertionError("RPC must not be called on invalid min_dual_leg_reth_wei")
+
+    parser = monitor_cli.build_arg_parser()
+    for bad_ns in (-1, MAX_MIN_DUAL_LEG_RETH_WEI + 1, True, 1.5, "100"):
+        ns = parser.parse_args(
+            [
+                "--live-sample-offsets",
+                "0",
+                "--osaka-whale-drill-json",
+                str(whale_drill_path),
+                "--ledger-path",
+                str(tmp_path / f"led_{type(bad_ns).__name__}_{bad_ns}.sqlite3"),
+                "--evidence-dir",
+                str(tmp_path / f"ev_{type(bad_ns).__name__}_{bad_ns}"),
+                "--output-json",
+                str(tmp_path / f"out_{type(bad_ns).__name__}_{bad_ns}.json"),
+            ]
+        )
+        ns.min_dual_leg_reth_wei = bad_ns
+        with pytest.raises(ValueError, match="--min-dual-leg-reth-wei"):
+            monitor_cli.execute_cli(ns, http_post=_counting_http)
+    assert rpc_calls == 0
