@@ -60,6 +60,7 @@ from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
     DEFAULT_DEPOSIT_POOL_SURGE_THRESHOLD_WEI,
     DEFAULT_EARLY_UNLOCK_TRIGGER_THRESHOLD_WEI,
     LIVE_EL_EXPECTED_REQUESTS,
+    LIVE_EL_ROCKET_STORAGE_EXPECTED_REQUESTS,
     MAX_CL_APPROACHING_WINDOW_S,
     MAX_LIVE_EL_REQUESTS,
     MAX_THRESHOLD_WEI,
@@ -67,13 +68,20 @@ from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
     MULTICALL3_ADDRESS,
     RETH_TOKEN_ADDRESS,
     ROCKET_DEPOSIT_POOL_ADDRESS,
+    ROCKET_DEPOSIT_POOL_KEY_BYTES32,
+    ROCKET_DEPOSIT_POOL_KEY_HEX,
+    ROCKET_STORAGE_ADDRESS,
     ElMulticallDecodeError,
     StrictJsonError,
     build_el_watch_multicall3_calls,
     build_saturn_el_balance_watch_report,
     decode_aggregate3_return,
     decode_el_watch_multicall3_results,
+    decode_live_el_watch_multicall3_with_burnable_collateral,
+    decode_rocket_storage_get_address_return,
     encode_aggregate3_calldata,
+    encode_live_el_watch_multicall3_with_burnable_collateral,
+    encode_rocket_storage_get_address_calldata,
     render_saturn_el_balance_watch_markdown,
     strict_json_loads,
     verify_saturn_el_balance_watch_report,
@@ -507,8 +515,11 @@ def probe_live_el_snapshot(
     http_post: HttpPost | None = None,
     clock: Callable[[], int] | None = None,
     sleep_ms: Callable[[int], None] | None = None,
+    resolve_rocket_storage: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
-    """Capture a pinned Mainnet EL snapshot in strictly 2 free JSON-RPC calls (USD 0)."""
+    """Capture a pinned Mainnet EL snapshot in 2 calls (legacy) or 3 calls (RocketStorage)."""
+    if type(resolve_rocket_storage) is not bool:
+        raise TypeError("resolve_rocket_storage must be a strict bool")
     redacted_url = redact_rpc_url(rpc_url)
     if not (MIN_LIVE_EL_REQUESTS <= max_requests <= MAX_LIVE_EL_REQUESTS):
         raise ValueError(
@@ -521,6 +532,11 @@ def probe_live_el_snapshot(
         raise ValueError(f"http_timeout_s must be in {MIN_HTTP_TIMEOUT_S}..{MAX_HTTP_TIMEOUT_S}")
 
     sorted_addrs, subcalls = build_el_watch_multicall3_calls(megapool_addresses)
+    needed_requests = (
+        LIVE_EL_ROCKET_STORAGE_EXPECTED_REQUESTS
+        if resolve_rocket_storage
+        else LIVE_EL_EXPECTED_REQUESTS
+    )
     policy = BudgetPolicy(
         source=SOURCE_ALIAS,
         max_requests=max_requests,
@@ -544,8 +560,8 @@ def probe_live_el_snapshot(
             clock=effective_clock,
             sleep_ms=effective_sleep,
         )
-        # Preflight check before any network I/O: require headroom for both calls.
-        rpc.require_headroom("preflight", LIVE_EL_EXPECTED_REQUESTS)
+        # Preflight check before any network I/O: require headroom for all calls.
+        rpc.require_headroom("preflight", needed_requests)
 
         # Request 1: pin latest block header.
         raw_header = rpc.call("header", "eth_getBlockByNumber", ["latest", False])
@@ -562,9 +578,102 @@ def probe_live_el_snapshot(
 
         block_number = int(header["block_number"])
         block_hex = hex(block_number)
+
+        if resolve_rocket_storage:
+            # Request 2: resolve active rocketDepositPool via RocketStorage at exact block_hex.
+            rs_calldata = encode_rocket_storage_get_address_calldata(
+                ROCKET_DEPOSIT_POOL_KEY_BYTES32
+            )
+            raw_dp_addr = rpc.call(
+                "rocket_storage_deposit_pool",
+                "eth_call",
+                [{"to": ROCKET_STORAGE_ADDRESS, "data": rs_calldata}, block_hex],
+            )
+            try:
+                resolved_dp = decode_rocket_storage_get_address_return(
+                    raw_dp_addr, "RocketStorage.getAddress(rocketDepositPool)"
+                )
+            except ElMulticallDecodeError as exc:
+                raise LiveElWatchFault(
+                    "rocket_storage_deposit_pool",
+                    "RocketStorageDecodeError",
+                    str(exc),
+                    requests_used=rpc.count,
+                    evidence=rpc.evidence,
+                ) from exc
+
+            # Request 3: single pinned Multicall3.aggregate3 call with burnable collateral audit.
+            mc_calldata = encode_live_el_watch_multicall3_with_burnable_collateral(
+                sorted_addrs,
+                resolved_deposit_pool_address=resolved_dp,
+            )
+            raw_mc = rpc.call(
+                "multicall3_el_state",
+                "eth_call",
+                [{"to": MULTICALL3_ADDRESS, "data": mc_calldata}, block_hex],
+            )
+            try:
+                decoded_audit = decode_live_el_watch_multicall3_with_burnable_collateral(
+                    raw_mc,
+                    megapool_addresses=sorted_addrs,
+                    resolved_deposit_pool_address=resolved_dp,
+                    expected_block_number=block_number,
+                    expected_parent_hash=str(header["parent_hash"]),
+                )
+            except ElMulticallDecodeError as exc:
+                raise LiveElWatchFault(
+                    "multicall3_el_state",
+                    "MulticallDecodeError",
+                    str(exc),
+                    requests_used=rpc.count,
+                    evidence=rpc.evidence,
+                ) from exc
+
+            audit_node_bal = decoded_audit["deposit_pool_node_balance_wei"]
+            audit_legacy_exc = decoded_audit["legacy_deposit_pool_excess_balance_wei"]
+            snapshot_enriched: dict[str, Any] = {
+                "chain_id": CHAIN_ID,
+                "block_number": block_number,
+                "block_hash": str(header["block_hash"]),
+                "parent_hash": str(header["parent_hash"]),
+                "block_timestamp": int(header["block_timestamp"]),
+                "base_fee_wei": str(header["base_fee_wei"]),
+                "deposit_pool_address": resolved_dp,
+                "reth_token_address": RETH_TOKEN_ADDRESS,
+                "multicall3_address": MULTICALL3_ADDRESS,
+                "deposit_pool_balance_wei": str(decoded_audit["deposit_pool_balance_wei"]),
+                "deposit_pool_excess_wei": str(decoded_audit["deposit_pool_excess_balance_wei"]),
+                "reth_exchange_rate_wad": str(decoded_audit["reth_exchange_rate_wad"]),
+                "megapool_balances_wei": {
+                    addr: str(bal) for addr, bal in decoded_audit["megapool_balances_wei"].items()
+                },
+                "burnable_collateral_audit": {
+                    "rocket_storage_address": ROCKET_STORAGE_ADDRESS,
+                    "rocket_deposit_pool_key_bytes32": ROCKET_DEPOSIT_POOL_KEY_HEX,
+                    "resolved_deposit_pool_address": resolved_dp,
+                    "legacy_deposit_pool_address": ROCKET_DEPOSIT_POOL_ADDRESS,
+                    "reth_token_address": RETH_TOKEN_ADDRESS,
+                    "deposit_pool_balance_wei": str(decoded_audit["deposit_pool_balance_wei"]),
+                    "deposit_pool_excess_balance_wei": str(
+                        decoded_audit["deposit_pool_excess_balance_wei"]
+                    ),
+                    "deposit_pool_node_balance_wei": (
+                        None if audit_node_bal is None else str(audit_node_bal)
+                    ),
+                    "reth_contract_eth_balance_wei": str(
+                        decoded_audit["reth_contract_eth_balance_wei"]
+                    ),
+                    "reth_total_collateral_wei": str(decoded_audit["reth_total_collateral_wei"]),
+                    "legacy_deposit_pool_excess_balance_wei": (
+                        None if audit_legacy_exc is None else str(audit_legacy_exc)
+                    ),
+                },
+            }
+            return snapshot_enriched, rpc.evidence, redacted_url
+
         calldata = encode_aggregate3_calldata(subcalls)
 
-        # Request 2: single pinned Multicall3.aggregate3 call at exact hex(block_number).
+        # Request 2 (legacy default): single pinned Multicall3.aggregate3 call at hex(block_number).
         raw_mc = rpc.call(
             "multicall3_el_state",
             "eth_call",
@@ -647,6 +756,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Live 2-call USD 0 Mainnet EL probe mode: eth_getBlockByNumber('latest', false) + "
             "single pinned Multicall3.aggregate3 call via original SQLite RpcBudget ledger."
+        ),
+    )
+    parser.add_argument(
+        "--resolve-rocket-storage",
+        action="store_true",
+        default=False,
+        help=(
+            "Live mode opt-in (3 free RPC calls): dynamically resolve active rocketDepositPool "
+            "via RocketStorage and include burnable_collateral_audit in the snapshot & report."
         ),
     )
     parser.add_argument(
@@ -849,9 +967,14 @@ def _validate_mode_and_paths(args: argparse.Namespace) -> bool:
         if args.output_snapshot_json is not None:
             output_paths.append((args.output_snapshot_json, "--output-snapshot-json"))
     else:
-        if args.ledger_path is not None or args.output_snapshot_json is not None:
+        if (
+            args.ledger_path is not None
+            or args.output_snapshot_json is not None
+            or bool(args.resolve_rocket_storage)
+        ):
             raise ValueError(
-                "--ledger-path and --output-snapshot-json are only valid with --live-el"
+                "--ledger-path, --output-snapshot-json, and --resolve-rocket-storage are only "
+                "valid with --live-el"
             )
         input_paths.add(args.current_el_snapshot_json.resolve(strict=False))
 
@@ -926,6 +1049,7 @@ def execute_cli(
             http_post=http_post,
             clock=clock,
             sleep_ms=sleep_ms,
+            resolve_rocket_storage=bool(args.resolve_rocket_storage),
         )
         if args.output_snapshot_json is not None:
             snap_bytes = canonical_json(snapshot_doc) + b"\n"
@@ -1046,6 +1170,19 @@ def main(
         "promotion_evaluated": report["promotion_evaluated"],
         "counts_toward_direct_5bps_gate": report["counts_toward_direct_5bps_gate"],
     }
+    if "burnable_collateral_audit" in report:
+        audit = report["burnable_collateral_audit"]
+        stdout_summary.update(
+            {
+                "resolved_deposit_pool_address": audit["resolved_deposit_pool_address"],
+                "immediately_burnable_eth_wei": audit["immediately_burnable_eth_wei"],
+                "deposit_pool_surge_is_queue_locked": audit["deposit_pool_surge_is_queue_locked"],
+                "immediate_burnable_surge_detected": audit["immediate_burnable_surge_detected"],
+                "legacy_stale_address_phantom_detected": (
+                    audit["legacy_stale_address_phantom_detected"]
+                ),
+            }
+        )
     print(canonical_json(stdout_summary).decode("utf-8"))
     return 0
 

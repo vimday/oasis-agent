@@ -1559,3 +1559,1163 @@ def test_tamper_matrix_fail_closed(
 
 def test_tamper_matrix_has_at_least_35_cases() -> None:
     assert len(_tamper_cases()) >= 35
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 59: Dynamic RocketStorage resolution & burnable collateral audit
+# ---------------------------------------------------------------------------
+
+SATURN1_RESOLVED_DP = "0xce15294273cfb9d9b628f4d61636623decdf4fdc"
+BLOCK_26758123 = 26_758_123
+BLOCK_26758123_TS = BASE_TS + 131_748
+BLOCK_26758123_BASE_FEE = 68_979_057
+BLOCK_26758123_RATE_WAD = 1_178_985_000_000_000_000
+BLOCK_26758123_DP_BAL_WEI = 24_336_320_000_000_000_000
+BLOCK_26758123_DP_NODE_WEI = 2_808_000_000_000_000_000_000
+BLOCK_26758123_RETH_ETH_WEI = 730_182_629_195
+
+
+def _addr_word(address: str, *, upper_prefix: bytes = b"\x00" * 12) -> str:
+    return "0x" + (upper_prefix + bytes.fromhex(address[2:])).hex()
+
+
+def _make_mock_rocket_storage_el_http(
+    *,
+    block_number: int,
+    block_hash: str,
+    parent_hash: str,
+    block_timestamp: int,
+    base_fee_wei: int,
+    resolved_deposit_pool_address: str,
+    deposit_pool_balance_wei: int,
+    deposit_pool_excess_balance_wei: int,
+    deposit_pool_node_balance_wei: int | None,
+    reth_contract_eth_balance_wei: int,
+    reth_total_collateral_wei: int,
+    reth_exchange_rate_wad: int,
+    legacy_deposit_pool_excess_balance_wei: int | None,
+    megapool_balances_wei: dict[str, int],
+    rocket_storage_return_override: str | None = None,
+    chain_id_override: int = 1,
+    mc_block_override: int | None = None,
+    mc_parent_override: str | None = None,
+    http_status_on_call: dict[int, int] | None = None,
+    call_log: list[dict[str, Any]] | None = None,
+) -> cli.HttpPost:
+    sorted_addrs = sorted(megapool_balances_wei)
+    expected_rs_data = el_watch.encode_rocket_storage_get_address_calldata(
+        el_watch.ROCKET_DEPOSIT_POOL_KEY_BYTES32
+    )
+    call_counter = [0]
+
+    def http_post(url: str, body: bytes) -> tuple[int, bytes]:
+        call_counter[0] += 1
+        idx = call_counter[0]
+        req = json.loads(body.decode("utf-8"))
+        if call_log is not None:
+            call_log.append({"call_idx": idx, "url": url, "request": req})
+        if http_status_on_call and idx in http_status_on_call:
+            code = http_status_on_call[idx]
+            return code, f'{{"error":"http-{code}"}}'.encode()
+
+        method = req["method"]
+        if method == "eth_getBlockByNumber":
+            assert req["params"] == ["latest", False]
+            return 200, canonical_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "number": hex(block_number),
+                        "hash": block_hash,
+                        "parentHash": parent_hash,
+                        "timestamp": hex(block_timestamp),
+                        "baseFeePerGas": hex(base_fee_wei),
+                    },
+                }
+            )
+        if method == "eth_call":
+            call_obj, block_tag = req["params"]
+            assert block_tag == hex(block_number)
+            target = str(call_obj["to"]).lower()
+            if target == el_watch.ROCKET_STORAGE_ADDRESS:
+                assert call_obj["data"] == expected_rs_data
+                ret = (
+                    rocket_storage_return_override
+                    if rocket_storage_return_override is not None
+                    else _addr_word(resolved_deposit_pool_address)
+                )
+                return 200, canonical_json({"jsonrpc": "2.0", "id": req["id"], "result": ret})
+            if target == el_watch.MULTICALL3_ADDRESS:
+                node_item: tuple[bool, bytes] = (
+                    (False, b"")
+                    if deposit_pool_node_balance_wei is None
+                    else (True, _u256_word(deposit_pool_node_balance_wei))
+                )
+                legacy_item: tuple[bool, bytes] = (
+                    (False, b"")
+                    if legacy_deposit_pool_excess_balance_wei is None
+                    else (True, _u256_word(legacy_deposit_pool_excess_balance_wei))
+                )
+                results: list[tuple[bool, bytes]] = [
+                    (True, _u256_word(chain_id_override)),
+                    (
+                        True,
+                        _u256_word(
+                            block_number if mc_block_override is None else mc_block_override
+                        ),
+                    ),
+                    (
+                        True,
+                        _hash_word(
+                            parent_hash if mc_parent_override is None else mc_parent_override
+                        ),
+                    ),
+                    (True, _u256_word(deposit_pool_balance_wei)),
+                    (True, _u256_word(deposit_pool_excess_balance_wei)),
+                    node_item,
+                    (True, _u256_word(reth_total_collateral_wei)),
+                    (True, _u256_word(reth_exchange_rate_wad)),
+                    (True, _u256_word(reth_contract_eth_balance_wei)),
+                    legacy_item,
+                ]
+                results.extend(
+                    (True, _u256_word(megapool_balances_wei[addr])) for addr in sorted_addrs
+                )
+                encoded_hex = "0x" + abi_encode(["(bool,bytes)[]"], [results]).hex()
+                return 200, canonical_json(
+                    {"jsonrpc": "2.0", "id": req["id"], "result": encoded_hex}
+                )
+        return 400, b'{"error":"unexpected"}'
+
+    return http_post
+
+
+def test_rocket_storage_selectors_and_multicall3_burnable_roundtrip_and_rejections() -> None:
+    assert el_watch.ROCKET_STORAGE_ADDRESS == "0x1d8f8f00cfa6758d7be78336684788fb0ee0fa46"
+    assert el_watch.ROCKET_DEPOSIT_POOL_ADDRESS == "0xdd3f50f8a6cafbe9b31a427582963f465e745af8"
+    expected_key = keccak(b"contract.addressrocketDepositPool")
+    assert expected_key == el_watch.ROCKET_DEPOSIT_POOL_KEY_BYTES32
+    assert "0x" + expected_key.hex() == el_watch.ROCKET_DEPOSIT_POOL_KEY_HEX
+    assert keccak(b"getAddress(bytes32)")[:4] == el_watch.SEL_GET_ADDRESS
+    assert keccak(b"getExcessBalance()")[:4] == el_watch.SEL_GET_EXCESS_BALANCE
+    assert keccak(b"getNodeBalance()")[:4] == el_watch.SEL_GET_NODE_BALANCE
+    assert keccak(b"getTotalCollateral()")[:4] == el_watch.SEL_GET_TOTAL_COLLATERAL
+    assert el_watch.LIVE_EL_EXPECTED_REQUESTS == 2
+    assert el_watch.LIVE_EL_ROCKET_STORAGE_EXPECTED_REQUESTS == 3
+
+    rs_calldata = el_watch.encode_rocket_storage_get_address_calldata()
+    assert rs_calldata == "0x" + (el_watch.SEL_GET_ADDRESS + expected_key).hex()
+    assert len(rs_calldata) == 74
+    with pytest.raises(ValueError, match="32 bytes"):
+        el_watch.encode_rocket_storage_get_address_calldata(b"\x01" * 31)
+
+    # decode_address_word: valid, non-32B, dirty upper 12 bytes, zero address.
+    valid_word = (b"\x00" * 12) + bytes.fromhex(SATURN1_RESOLVED_DP[2:])
+    assert el_watch.decode_address_word(valid_word, "dp") == SATURN1_RESOLVED_DP
+    assert (
+        el_watch.decode_rocket_storage_get_address_return("0x" + valid_word.hex(), "dp")
+        == SATURN1_RESOLVED_DP
+    )
+    with pytest.raises(el_watch.ElMulticallDecodeError, match="32 bytes"):
+        el_watch.decode_address_word(b"\x00" * 20, "dp")
+    with pytest.raises(el_watch.ElMulticallDecodeError, match="32 bytes"):
+        el_watch.decode_address_word(b"\x00" * 33, "dp")
+    with pytest.raises(el_watch.ElMulticallDecodeError, match="upper 12"):
+        dirty_word = (b"\x00" * 11) + b"\x01" + bytes.fromhex(SATURN1_RESOLVED_DP[2:])
+        el_watch.decode_address_word(dirty_word, "dp")
+    with pytest.raises(el_watch.ElMulticallDecodeError, match="zero address"):
+        el_watch.decode_address_word(b"\x00" * 32, "dp")
+    with pytest.raises(el_watch.ElMulticallDecodeError, match="0x-prefixed"):
+        el_watch.decode_rocket_storage_get_address_return("0x123", "dp")
+
+    # Multicall3 burnable collateral subcall layout & allowFailure flags.
+    sorted_addrs, calls = el_watch.build_el_watch_multicall3_with_burnable_collateral_calls(
+        [MP_SLASHED, MP_JAN12, MP_JAN14],
+        resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+    )
+    assert sorted_addrs == [MP_JAN14, MP_JAN12, MP_SLASHED]
+    assert len(calls) == 13
+    assert calls[0] == (el_watch.MULTICALL3_ADDRESS, False, el_watch.SEL_GET_CHAIN_ID)
+    assert calls[1] == (el_watch.MULTICALL3_ADDRESS, False, el_watch.SEL_GET_BLOCK_NUMBER)
+    assert calls[2] == (el_watch.MULTICALL3_ADDRESS, False, el_watch.SEL_GET_LAST_BLOCK_HASH)
+    assert calls[3] == (SATURN1_RESOLVED_DP, False, el_watch.SEL_GET_BALANCE)
+    assert calls[4] == (SATURN1_RESOLVED_DP, False, el_watch.SEL_GET_EXCESS_BALANCE)
+    assert calls[5] == (SATURN1_RESOLVED_DP, True, el_watch.SEL_GET_NODE_BALANCE)
+    assert calls[6] == (el_watch.RETH_TOKEN_ADDRESS, False, el_watch.SEL_GET_TOTAL_COLLATERAL)
+    assert calls[7] == (el_watch.RETH_TOKEN_ADDRESS, False, el_watch.SEL_GET_EXCHANGE_RATE)
+    assert calls[8] == (
+        el_watch.MULTICALL3_ADDRESS,
+        False,
+        el_watch.encode_get_eth_balance_calldata(el_watch.RETH_TOKEN_ADDRESS),
+    )
+    assert calls[9] == (el_watch.ROCKET_DEPOSIT_POOL_ADDRESS, True, el_watch.SEL_GET_EXCESS_BALANCE)
+    assert calls[10] == (
+        el_watch.MULTICALL3_ADDRESS,
+        False,
+        el_watch.encode_get_eth_balance_calldata(MP_JAN14),
+    )
+
+    encoded_mc = el_watch.encode_live_el_watch_multicall3_with_burnable_collateral(
+        [MP_SLASHED, MP_JAN12, MP_JAN14],
+        resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+    )
+    assert encoded_mc == el_watch.encode_aggregate3_calldata(calls)
+
+    parent_hash = _hash32("burnable-roundtrip-parent")
+    full_items: list[tuple[bool, bytes]] = [
+        (True, _u256_word(1)),
+        (True, _u256_word(BLOCK_26758123)),
+        (True, _hash_word(parent_hash)),
+        (True, _u256_word(BLOCK_26758123_DP_BAL_WEI)),
+        (True, _u256_word(0)),
+        (True, _u256_word(BLOCK_26758123_DP_NODE_WEI)),
+        (True, _u256_word(BLOCK_26758123_RETH_ETH_WEI)),
+        (True, _u256_word(BLOCK_26758123_RATE_WAD)),
+        (True, _u256_word(BLOCK_26758123_RETH_ETH_WEI)),
+        (True, _u256_word(BLOCK_26758123_DP_BAL_WEI)),
+        (True, _u256_word(7 * ETH)),
+        (True, _u256_word(4 * ETH)),
+        (True, _u256_word(25 * 10**16)),
+    ]
+    full_hex = "0x" + abi_encode(["(bool,bytes)[]"], [full_items]).hex()
+    decoded = el_watch.decode_live_el_watch_multicall3_with_burnable_collateral(
+        full_hex,
+        megapool_addresses=[MP_SLASHED, MP_JAN12, MP_JAN14],
+        resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+        expected_block_number=BLOCK_26758123,
+        expected_parent_hash=parent_hash,
+    )
+    assert decoded["deposit_pool_balance_wei"] == BLOCK_26758123_DP_BAL_WEI
+    assert decoded["deposit_pool_excess_balance_wei"] == 0
+    assert decoded["deposit_pool_node_balance_wei"] == BLOCK_26758123_DP_NODE_WEI
+    assert decoded["reth_contract_eth_balance_wei"] == BLOCK_26758123_RETH_ETH_WEI
+    assert decoded["reth_total_collateral_wei"] == BLOCK_26758123_RETH_ETH_WEI
+    assert decoded["legacy_deposit_pool_excess_balance_wei"] == BLOCK_26758123_DP_BAL_WEI
+    assert decoded["megapool_balances_wei"] == {
+        MP_JAN14: 7 * ETH,
+        MP_JAN12: 4 * ETH,
+        MP_SLASHED: 25 * 10**16,
+    }
+
+    # Optional allowFailure subcalls ([5] getNodeBalance, [9] legacy getExcessBalance) may revert.
+    optional_revert_items = list(full_items)
+    optional_revert_items[5] = (False, b"")
+    optional_revert_items[9] = (False, b"")
+    decoded_opt = el_watch.decode_live_el_watch_multicall3_with_burnable_collateral(
+        "0x" + abi_encode(["(bool,bytes)[]"], [optional_revert_items]).hex(),
+        megapool_addresses=sorted_addrs,
+        resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+        expected_block_number=BLOCK_26758123,
+        expected_parent_hash=parent_hash,
+    )
+    assert decoded_opt["deposit_pool_node_balance_wei"] is None
+    assert decoded_opt["legacy_deposit_pool_excess_balance_wei"] is None
+
+    # Conservation violation (totalCollateral != rethEth + excess) MUST fail closed.
+    bad_conservation = list(full_items)
+    bad_conservation[6] = (True, _u256_word(BLOCK_26758123_RETH_ETH_WEI + 1))
+    with pytest.raises(el_watch.ElMulticallDecodeError, match="conservation"):
+        el_watch.decode_live_el_watch_multicall3_with_burnable_collateral(
+            "0x" + abi_encode(["(bool,bytes)[]"], [bad_conservation]).hex(),
+            megapool_addresses=sorted_addrs,
+            resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+            expected_block_number=BLOCK_26758123,
+            expected_parent_hash=parent_hash,
+        )
+
+    # Excess > balance MUST fail closed.
+    bad_excess_gt_bal = list(full_items)
+    bad_excess_gt_bal[4] = (True, _u256_word(BLOCK_26758123_DP_BAL_WEI + 1))
+    bad_excess_gt_bal[6] = (
+        True,
+        _u256_word(BLOCK_26758123_RETH_ETH_WEI + BLOCK_26758123_DP_BAL_WEI + 1),
+    )
+    with pytest.raises(el_watch.ElMulticallDecodeError, match="conservation"):
+        el_watch.decode_live_el_watch_multicall3_with_burnable_collateral(
+            "0x" + abi_encode(["(bool,bytes)[]"], [bad_excess_gt_bal]).hex(),
+            megapool_addresses=sorted_addrs,
+            resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+            expected_block_number=BLOCK_26758123,
+            expected_parent_hash=parent_hash,
+        )
+
+    # Non-upgraded (resolved == legacy) where legacy_excess disagrees with excess MUST fail closed.
+    with pytest.raises(el_watch.ElMulticallDecodeError, match="disagrees"):
+        el_watch.decode_live_el_watch_multicall3_with_burnable_collateral(
+            full_hex,
+            megapool_addresses=sorted_addrs,
+            resolved_deposit_pool_address=el_watch.ROCKET_DEPOSIT_POOL_ADDRESS,
+            expected_block_number=BLOCK_26758123,
+            expected_parent_hash=parent_hash,
+        )
+
+
+def test_legacy_2_call_bit_exact_backward_compatibility(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    exit_report, _, watcher_t1 = _build_baseline_and_cl_artifacts(tmp_path, tag="legacy_compat")
+    exit_path = tmp_path.joinpath("baseline_exit.json")
+    watcher_path = tmp_path.joinpath("cl_watcher.json")
+    ledger_path = tmp_path.joinpath("legacy_2call.sqlite3")
+    out_json = tmp_path.joinpath("legacy_report.json")
+    out_snap = tmp_path.joinpath("legacy_snap.json")
+    out_md = tmp_path.joinpath("legacy_report.md")
+
+    exit_path.write_bytes(canonical_json(exit_report) + b"\n")
+    watcher_path.write_bytes(canonical_json(watcher_t1) + b"\n")
+
+    live_blk = BASE_BLOCK + 300
+    live_hash = _hash32("legacy-compat-blk-300")
+    live_parent = _hash32("legacy-compat-parent-300")
+    live_balances = {
+        MP_JAN12: 4_500_000_000_000_000_000,
+        MP_JAN14: 7_200_000_000_000_000_000,
+        MP_SLASHED: 250_000_000_000_000_000,
+    }
+    call_log: list[dict[str, Any]] = []
+    clock = _FakeClock()
+
+    rc = cli.main(
+        [
+            "--live-el",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--unlock-watcher-json",
+            str(watcher_path),
+            "--ledger-path",
+            str(ledger_path),
+            "--output-snapshot-json",
+            str(out_snap),
+            "--output-json",
+            str(out_json),
+            "--output-md",
+            str(out_md),
+        ],
+        http_post=_make_mock_el_http(
+            block_number=live_blk,
+            block_hash=live_hash,
+            parent_hash=live_parent,
+            block_timestamp=BASE_TS + 3_600,
+            base_fee_wei=100_000_000,
+            deposit_pool_balance_wei=BLOCK_26758123_DP_BAL_WEI,
+            reth_exchange_rate_wad=BLOCK_26758123_RATE_WAD,
+            megapool_balances_wei=live_balances,
+            call_log=call_log,
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    assert rc == 0
+    assert len(call_log) == 2
+    assert call_log[0]["request"]["method"] == "eth_getBlockByNumber"
+    assert call_log[1]["request"]["method"] == "eth_call"
+    assert call_log[1]["request"]["params"][0]["to"] == el_watch.MULTICALL3_ADDRESS
+
+    stdout_doc = el_watch.strict_json_loads(capsys.readouterr().out.encode("utf-8"))
+    assert isinstance(stdout_doc, dict)
+    assert "resolved_deposit_pool_address" not in stdout_doc
+    assert "immediately_burnable_eth_wei" not in stdout_doc
+    assert stdout_doc["el_requests_used"] == 2
+
+    written = el_watch.strict_json_loads(out_json.read_bytes())
+    assert isinstance(written, dict)
+    assert set(written) == el_watch._REPORT_KEYS
+    assert "burnable_collateral_audit" not in written
+    assert written["provenance"]["deposit_pool_address"] == el_watch.ROCKET_DEPOSIT_POOL_ADDRESS
+    assert written["current_el"]["deposit_pool_excess_wei"] is None
+    assert el_watch.verify_saturn_el_balance_watch_report(written)
+
+    # Bit-exact match against direct offline-style builder call with same inputs & evidence.
+    rebuilt = el_watch.build_saturn_el_balance_watch_report(
+        baseline_exit_unlocks=exit_report,
+        current_el_snapshot=el_watch.strict_json_loads(out_snap.read_bytes()),
+        optional_unlock_watcher=watcher_t1,
+        capture_mode=el_watch.CAPTURE_MODE_LIVE_EL_PROBE,
+        el_requests_used=2,
+        rpc_url_redacted=cli.DEFAULT_RPC_URL,
+        rpc_evidence=written["provenance"]["rpc_evidence"],
+        baseline_exit_unlocks_file_sha256=sha256_hex(exit_path.read_bytes()),
+        current_el_snapshot_file_sha256=sha256_hex(out_snap.read_bytes()),
+        cl_source_file_sha256=sha256_hex(watcher_path.read_bytes()),
+    )
+    assert canonical_json(written) == canonical_json(rebuilt)
+    assert written["report_sha256"] == rebuilt["report_sha256"]
+    assert "Burnable Collateral" not in out_md.read_text(encoding="utf-8")
+
+
+def test_cli_live_3_call_rocket_storage_block_26758123_saturn1_queue_locked_trap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    exit_report, _, watcher_t1 = _build_baseline_and_cl_artifacts(tmp_path, tag="b26758123")
+    exit_path = tmp_path.joinpath("baseline_exit.json")
+    watcher_path = tmp_path.joinpath("cl_watcher.json")
+    ledger_path = tmp_path.joinpath("b26758123_3call.sqlite3")
+    out_json = tmp_path.joinpath("b26758123_watch.json")
+    out_snap = tmp_path.joinpath("b26758123_snap.json")
+    out_md = tmp_path.joinpath("b26758123_watch.md")
+
+    exit_path.write_bytes(canonical_json(exit_report) + b"\n")
+    watcher_path.write_bytes(canonical_json(watcher_t1) + b"\n")
+
+    blk_hash = _hash32("mainnet-26758123")
+    parent_hash = _hash32("mainnet-26758122")
+    live_balances = {
+        MP_JAN12: 4_500_000_000_000_000_000,
+        MP_JAN14: 7_200_000_000_000_000_000,
+        MP_SLASHED: 250_000_000_000_000_000,
+    }
+    call_log: list[dict[str, Any]] = []
+    clock = _FakeClock()
+
+    rc = cli.main(
+        [
+            "--live-el",
+            "--resolve-rocket-storage",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--unlock-watcher-json",
+            str(watcher_path),
+            "--ledger-path",
+            str(ledger_path),
+            "--max-requests",
+            "4",
+            "--output-snapshot-json",
+            str(out_snap),
+            "--output-json",
+            str(out_json),
+            "--output-md",
+            str(out_md),
+        ],
+        http_post=_make_mock_rocket_storage_el_http(
+            block_number=BLOCK_26758123,
+            block_hash=blk_hash,
+            parent_hash=parent_hash,
+            block_timestamp=BLOCK_26758123_TS,
+            base_fee_wei=BLOCK_26758123_BASE_FEE,
+            resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+            deposit_pool_balance_wei=BLOCK_26758123_DP_BAL_WEI,
+            deposit_pool_excess_balance_wei=0,
+            deposit_pool_node_balance_wei=BLOCK_26758123_DP_NODE_WEI,
+            reth_contract_eth_balance_wei=BLOCK_26758123_RETH_ETH_WEI,
+            reth_total_collateral_wei=BLOCK_26758123_RETH_ETH_WEI,
+            reth_exchange_rate_wad=BLOCK_26758123_RATE_WAD,
+            legacy_deposit_pool_excess_balance_wei=BLOCK_26758123_DP_BAL_WEI,
+            megapool_balances_wei=live_balances,
+            call_log=call_log,
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    assert rc == 0
+    assert len(call_log) == 3
+    assert call_log[0]["request"]["method"] == "eth_getBlockByNumber"
+    assert call_log[1]["request"]["method"] == "eth_call"
+    assert call_log[1]["request"]["params"][0]["to"] == el_watch.ROCKET_STORAGE_ADDRESS
+    assert call_log[1]["request"]["params"][1] == hex(BLOCK_26758123)
+    assert call_log[2]["request"]["method"] == "eth_call"
+    assert call_log[2]["request"]["params"][0]["to"] == el_watch.MULTICALL3_ADDRESS
+    assert call_log[2]["request"]["params"][1] == hex(BLOCK_26758123)
+
+    policy = BudgetPolicy(source=cli.SOURCE_ALIAS, max_requests=4, min_interval_ms=100)
+    with RpcBudget(ledger_path, (policy,), read_only=True) as budget:
+        assert budget.counts()[cli.SOURCE_ALIAS] == 3
+
+    stdout_doc = el_watch.strict_json_loads(capsys.readouterr().out.encode("utf-8"))
+    assert isinstance(stdout_doc, dict)
+    assert stdout_doc["el_requests_used"] == 3
+    assert stdout_doc["rpc_cost_usd_micros"] == 0
+    assert stdout_doc["resolved_deposit_pool_address"] == SATURN1_RESOLVED_DP
+    assert stdout_doc["immediately_burnable_eth_wei"] == str(BLOCK_26758123_RETH_ETH_WEI)
+    assert stdout_doc["deposit_pool_surge_is_queue_locked"] is True
+    assert stdout_doc["immediate_burnable_surge_detected"] is False
+    assert stdout_doc["legacy_stale_address_phantom_detected"] is True
+
+    written = el_watch.strict_json_loads(out_json.read_bytes())
+    assert isinstance(written, dict)
+    assert el_watch.verify_saturn_el_balance_watch_report(written)
+    assert set(written) == el_watch._REPORT_KEYS | {"burnable_collateral_audit"}
+    assert written["provenance"]["deposit_pool_address"] == SATURN1_RESOLVED_DP
+    assert written["provenance"]["el_requests_used"] == 3
+    assert written["current_el"]["deposit_pool_balance_wei"] == str(BLOCK_26758123_DP_BAL_WEI)
+    assert written["current_el"]["deposit_pool_excess_wei"] == "0"
+    assert written["summary"]["deposit_pool_surge_detected"] is True
+    assert written["el_watch_verdict"] == el_watch.VERDICT_DEPOSIT_POOL_SURGE_OBSERVED
+
+    audit = written["burnable_collateral_audit"]
+    assert audit["rocket_storage_address"] == el_watch.ROCKET_STORAGE_ADDRESS
+    assert audit["rocket_deposit_pool_key_bytes32"] == el_watch.ROCKET_DEPOSIT_POOL_KEY_HEX
+    assert audit["resolved_deposit_pool_address"] == SATURN1_RESOLVED_DP
+    assert audit["legacy_deposit_pool_address"] == el_watch.ROCKET_DEPOSIT_POOL_ADDRESS
+    assert audit["deposit_pool_upgraded_from_legacy"] is True
+    assert audit["reth_token_address"] == el_watch.RETH_TOKEN_ADDRESS
+    assert audit["deposit_pool_balance_wei"] == str(BLOCK_26758123_DP_BAL_WEI)
+    assert audit["deposit_pool_excess_balance_wei"] == "0"
+    assert audit["deposit_pool_node_balance_wei"] == str(BLOCK_26758123_DP_NODE_WEI)
+    assert audit["queue_locked_deposit_pool_wei"] == str(BLOCK_26758123_DP_BAL_WEI)
+    assert audit["reth_contract_eth_balance_wei"] == str(BLOCK_26758123_RETH_ETH_WEI)
+    assert audit["reth_total_collateral_wei"] == str(BLOCK_26758123_RETH_ETH_WEI)
+    assert audit["immediately_burnable_eth_wei"] == str(BLOCK_26758123_RETH_ETH_WEI)
+    assert audit["conservation_verified"] is True
+    assert audit["legacy_deposit_pool_excess_balance_wei"] == str(BLOCK_26758123_DP_BAL_WEI)
+    assert audit["legacy_excess_phantom_wei"] == str(BLOCK_26758123_DP_BAL_WEI)
+    assert audit["legacy_stale_address_phantom_detected"] is True
+    assert audit["deposit_pool_surge_is_queue_locked"] is True
+    assert audit["immediate_burnable_surge_detected"] is False
+
+    md_text = out_md.read_text(encoding="utf-8")
+    assert "## Burnable Collateral & Queue-Lock Audit" in md_text
+    assert SATURN1_RESOLVED_DP in md_text
+    assert "2,808.000000 ETH" in md_text
+    assert str(BLOCK_26758123_RETH_ETH_WEI) in md_text
+    assert "DepositPool Surge Is Queue-Locked | **`True`**" in md_text
+    assert "Immediate Burnable Surge Detected | **`False`**" in md_text
+
+    # Offline round-trip (0 RPC!) from the saved --output-snapshot-json preserves the full audit!
+    offline_out = tmp_path.joinpath("b26758123_offline.json")
+    rc_off = cli.main(
+        [
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--current-el-snapshot-json",
+            str(out_snap),
+            "--unlock-watcher-json",
+            str(watcher_path),
+            "--output-json",
+            str(offline_out),
+        ]
+    )
+    assert rc_off == 0
+    offline_doc = el_watch.strict_json_loads(offline_out.read_bytes())
+    assert isinstance(offline_doc, dict)
+    assert el_watch.verify_saturn_el_balance_watch_report(offline_doc)
+    assert offline_doc["provenance"]["capture_mode"] == el_watch.CAPTURE_MODE_OFFLINE_SNAPSHOT
+    assert offline_doc["provenance"]["el_requests_used"] == 0
+    assert offline_doc["provenance"]["deposit_pool_address"] == SATURN1_RESOLVED_DP
+    assert offline_doc["burnable_collateral_audit"] == audit
+
+    # --resolve-rocket-storage without --live-el is refused (exit code 2).
+    rc_bad_flag = cli.main(
+        [
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--current-el-snapshot-json",
+            str(out_snap),
+            "--resolve-rocket-storage",
+            "--output-json",
+            str(tmp_path.joinpath("bad_flag.json")),
+        ]
+    )
+    assert rc_bad_flag == 2
+
+
+def test_real_burnable_surge_and_rocket_storage_live_faults(tmp_path: Path) -> None:
+    exit_report, _, watcher_t1 = _build_baseline_and_cl_artifacts(tmp_path, tag="real_surge")
+    exit_path = tmp_path.joinpath("baseline_exit.json")
+    exit_path.write_bytes(canonical_json(exit_report) + b"\n")
+    clock = _FakeClock()
+
+    # 1. Real burnable surge: 8 ETH immediately burnable (>= 5 ETH surge threshold).
+    out_surge = tmp_path.joinpath("real_burnable_surge.json")
+    ledger_surge = tmp_path.joinpath("real_burnable_surge.sqlite3")
+    rc_surge = cli.main(
+        [
+            "--live-el",
+            "--resolve-rocket-storage",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--ledger-path",
+            str(ledger_surge),
+            "--output-json",
+            str(out_surge),
+        ],
+        http_post=_make_mock_rocket_storage_el_http(
+            block_number=BLOCK_26758123 + 10,
+            block_hash=_hash32("surge-blk-8eth"),
+            parent_hash=_hash32("surge-parent-8eth"),
+            block_timestamp=BLOCK_26758123_TS + 120,
+            base_fee_wei=BLOCK_26758123_BASE_FEE,
+            resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+            deposit_pool_balance_wei=8 * ETH,
+            deposit_pool_excess_balance_wei=8 * ETH,
+            deposit_pool_node_balance_wei=0,
+            reth_contract_eth_balance_wei=0,
+            reth_total_collateral_wei=8 * ETH,
+            reth_exchange_rate_wad=BLOCK_26758123_RATE_WAD,
+            legacy_deposit_pool_excess_balance_wei=0,
+            megapool_balances_wei={
+                MP_JAN12: 4_500_000_000_000_000_000,
+                MP_JAN14: 7_200_000_000_000_000_000,
+                MP_SLASHED: 250_000_000_000_000_000,
+            },
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    assert rc_surge == 0
+    surge_doc = el_watch.strict_json_loads(out_surge.read_bytes())
+    assert isinstance(surge_doc, dict)
+    assert el_watch.verify_saturn_el_balance_watch_report(surge_doc)
+    surge_audit = surge_doc["burnable_collateral_audit"]
+    assert surge_audit["immediately_burnable_eth_wei"] == str(8 * ETH)
+    assert surge_audit["queue_locked_deposit_pool_wei"] == "0"
+    assert surge_audit["immediate_burnable_surge_detected"] is True
+    assert surge_audit["deposit_pool_surge_is_queue_locked"] is False
+    assert surge_audit["legacy_stale_address_phantom_detected"] is False
+    assert surge_audit["conservation_verified"] is True
+
+    # 2. Direct Megapool inflow to rETH (0 DepositPool balance, 8 ETH on RocketTokenRETH).
+    direct_snap = _make_el_snapshot(
+        exit_report,
+        block_offset=400,
+        ts_offset=4_800,
+        deposit_pool_balance_wei=0,
+    )
+    direct_rep = el_watch.build_saturn_el_balance_watch_report(
+        baseline_exit_unlocks=exit_report,
+        current_el_snapshot=direct_snap,
+        optional_unlock_watcher=watcher_t1,
+        burnable_collateral_audit={
+            "resolved_deposit_pool_address": SATURN1_RESOLVED_DP,
+            "deposit_pool_excess_balance_wei": 0,
+            "reth_contract_eth_balance_wei": 8 * ETH,
+            "reth_total_collateral_wei": 8 * ETH,
+        },
+    )
+    assert el_watch.verify_saturn_el_balance_watch_report(direct_rep)
+    assert direct_rep["burnable_collateral_audit"]["immediate_burnable_surge_detected"] is True
+    assert direct_rep["burnable_collateral_audit"]["deposit_pool_surge_is_queue_locked"] is False
+    assert direct_rep["burnable_collateral_audit"]["deposit_pool_node_balance_wei"] is None
+    assert direct_rep["burnable_collateral_audit"]["legacy_deposit_pool_excess_balance_wei"] is None
+    assert direct_rep["burnable_collateral_audit"]["legacy_excess_phantom_wei"] is None
+    assert direct_rep["burnable_collateral_audit"]["legacy_stale_address_phantom_detected"] is False
+
+    # 3. Preflight rejects 3-call RocketStorage probe when only 2 calls remain on ledger (0 HTTP!).
+    low_ledger = tmp_path.joinpath("low_2_remaining.sqlite3")
+    policy = BudgetPolicy(
+        source=cli.SOURCE_ALIAS,
+        max_requests=4,
+        min_interval_ms=cli.DEFAULT_MIN_INTERVAL_MS,
+    )
+    with RpcBudget(low_ledger, (policy,)) as budget:
+        for _ in range(2):
+            wait = budget.reserve_now(cli.SOURCE_ALIAS, clock=clock)
+            if wait:
+                clock.sleep(wait)
+                assert budget.reserve_now(cli.SOURCE_ALIAS, clock=clock) == 0
+    low_calls: list[dict[str, Any]] = []
+    rc_low = cli.main(
+        [
+            "--live-el",
+            "--resolve-rocket-storage",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--ledger-path",
+            str(low_ledger),
+            "--max-requests",
+            "4",
+            "--output-json",
+            str(tmp_path.joinpath("low_out.json")),
+        ],
+        http_post=_make_mock_rocket_storage_el_http(
+            block_number=BLOCK_26758123 + 11,
+            block_hash=_hash32("low-blk"),
+            parent_hash=_hash32("low-parent"),
+            block_timestamp=BLOCK_26758123_TS + 132,
+            base_fee_wei=BLOCK_26758123_BASE_FEE,
+            resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+            deposit_pool_balance_wei=0,
+            deposit_pool_excess_balance_wei=0,
+            deposit_pool_node_balance_wei=0,
+            reth_contract_eth_balance_wei=0,
+            reth_total_collateral_wei=0,
+            reth_exchange_rate_wad=BLOCK_26758123_RATE_WAD,
+            legacy_deposit_pool_excess_balance_wei=0,
+            megapool_balances_wei={MP_JAN12: 0, MP_JAN14: 0, MP_SLASHED: 0},
+            call_log=low_calls,
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    assert rc_low == 1
+    assert len(low_calls) == 0
+
+    # 4. RocketStorage returning zero address or dirty upper bytes stops at call 2 (no call 3!).
+    for tag, bad_word in (
+        ("zero_addr", "0x" + "00" * 32),
+        ("dirty_word", _addr_word(SATURN1_RESOLVED_DP, upper_prefix=b"\x00" * 11 + b"\xff")),
+    ):
+        rs_calls: list[dict[str, Any]] = []
+        rs_ledger = tmp_path.joinpath(f"rs_{tag}.sqlite3")
+        rs_out = tmp_path.joinpath(f"rs_{tag}.json")
+        rc_rs = cli.main(
+            [
+                "--live-el",
+                "--resolve-rocket-storage",
+                "--baseline-exit-unlocks-json",
+                str(exit_path),
+                "--ledger-path",
+                str(rs_ledger),
+                "--output-json",
+                str(rs_out),
+            ],
+            http_post=_make_mock_rocket_storage_el_http(
+                block_number=BLOCK_26758123 + 12,
+                block_hash=_hash32(f"rs-{tag}"),
+                parent_hash=_hash32(f"rs-p-{tag}"),
+                block_timestamp=BLOCK_26758123_TS + 144,
+                base_fee_wei=BLOCK_26758123_BASE_FEE,
+                resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+                deposit_pool_balance_wei=0,
+                deposit_pool_excess_balance_wei=0,
+                deposit_pool_node_balance_wei=0,
+                reth_contract_eth_balance_wei=0,
+                reth_total_collateral_wei=0,
+                reth_exchange_rate_wad=BLOCK_26758123_RATE_WAD,
+                legacy_deposit_pool_excess_balance_wei=0,
+                megapool_balances_wei={MP_JAN12: 0, MP_JAN14: 0, MP_SLASHED: 0},
+                rocket_storage_return_override=bad_word,
+                call_log=rs_calls,
+            ),
+            clock=clock,
+            sleep_ms=clock.sleep,
+        )
+        assert rc_rs == 1
+        assert len(rs_calls) == 2
+        assert not rs_out.exists()
+        with RpcBudget(rs_ledger, (policy,), read_only=True) as budget:
+            assert budget.counts()[cli.SOURCE_ALIAS] == 2
+
+    # 5. Live Multicall3 conservation violation fails closed with exit code 1 and writes no file.
+    cons_out = tmp_path.joinpath("cons_fail.json")
+    rc_cons = cli.main(
+        [
+            "--live-el",
+            "--resolve-rocket-storage",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--ledger-path",
+            str(tmp_path.joinpath("cons_fail.sqlite3")),
+            "--output-json",
+            str(cons_out),
+        ],
+        http_post=_make_mock_rocket_storage_el_http(
+            block_number=BLOCK_26758123 + 13,
+            block_hash=_hash32("cons-blk"),
+            parent_hash=_hash32("cons-parent"),
+            block_timestamp=BLOCK_26758123_TS + 156,
+            base_fee_wei=BLOCK_26758123_BASE_FEE,
+            resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+            deposit_pool_balance_wei=BLOCK_26758123_DP_BAL_WEI,
+            deposit_pool_excess_balance_wei=0,
+            deposit_pool_node_balance_wei=BLOCK_26758123_DP_NODE_WEI,
+            reth_contract_eth_balance_wei=BLOCK_26758123_RETH_ETH_WEI,
+            reth_total_collateral_wei=BLOCK_26758123_RETH_ETH_WEI + 123,
+            reth_exchange_rate_wad=BLOCK_26758123_RATE_WAD,
+            legacy_deposit_pool_excess_balance_wei=BLOCK_26758123_DP_BAL_WEI,
+            megapool_balances_wei={MP_JAN12: 0, MP_JAN14: 0, MP_SLASHED: 0},
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    assert rc_cons == 1
+    assert not cons_out.exists()
+
+    # 6. HTTP 429 on RocketStorage call 2 stops immediately with zero retry.
+    calls_429: list[dict[str, Any]] = []
+    ledger_429 = tmp_path.joinpath("rs_429.sqlite3")
+    rc_429 = cli.main(
+        [
+            "--live-el",
+            "--resolve-rocket-storage",
+            "--baseline-exit-unlocks-json",
+            str(exit_path),
+            "--ledger-path",
+            str(ledger_429),
+            "--output-json",
+            str(tmp_path.joinpath("rs_429.json")),
+        ],
+        http_post=_make_mock_rocket_storage_el_http(
+            block_number=BLOCK_26758123 + 14,
+            block_hash=_hash32("rs-429"),
+            parent_hash=_hash32("rs-p-429"),
+            block_timestamp=BLOCK_26758123_TS + 168,
+            base_fee_wei=BLOCK_26758123_BASE_FEE,
+            resolved_deposit_pool_address=SATURN1_RESOLVED_DP,
+            deposit_pool_balance_wei=0,
+            deposit_pool_excess_balance_wei=0,
+            deposit_pool_node_balance_wei=0,
+            reth_contract_eth_balance_wei=0,
+            reth_total_collateral_wei=0,
+            reth_exchange_rate_wad=BLOCK_26758123_RATE_WAD,
+            legacy_deposit_pool_excess_balance_wei=0,
+            megapool_balances_wei={MP_JAN12: 0, MP_JAN14: 0, MP_SLASHED: 0},
+            http_status_on_call={2: 429},
+            call_log=calls_429,
+        ),
+        clock=clock,
+        sleep_ms=clock.sleep,
+    )
+    assert rc_429 == 1
+    assert len(calls_429) == 2
+    with RpcBudget(ledger_429, (policy,), read_only=True) as budget:
+        assert budget.counts()[cli.SOURCE_ALIAS] == 2
+
+
+# ---------------------------------------------------------------------------
+# 8. >=25-case fail-closed tamper matrix on burnable_collateral_audit
+# ---------------------------------------------------------------------------
+
+
+def _build_verified_burnable_audit_report(tmp_path: Path) -> dict[str, Any]:
+    exit_report, _, watcher_t1 = _build_baseline_and_cl_artifacts(tmp_path, tag="audit_tamper")
+    snap = _make_el_snapshot(
+        exit_report,
+        block_offset=10_979,
+        ts_offset=131_748,
+        base_fee_wei=BLOCK_26758123_BASE_FEE,
+        deposit_pool_balance_wei=BLOCK_26758123_DP_BAL_WEI,
+        reth_exchange_rate_wad=BLOCK_26758123_RATE_WAD,
+        include_parent_hash=True,
+    )
+    snap["deposit_pool_address"] = SATURN1_RESOLVED_DP
+    snap["deposit_pool_excess_wei"] = "0"
+    evidence = [
+        {
+            "id": 1,
+            "stage": "header",
+            "method": "eth_getBlockByNumber",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"rs-req-1"),
+            "response_sha256": sha256_hex(b"rs-resp-1"),
+        },
+        {
+            "id": 2,
+            "stage": "rocket_storage_deposit_pool",
+            "method": "eth_call",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"rs-req-2"),
+            "response_sha256": sha256_hex(b"rs-resp-2"),
+        },
+        {
+            "id": 3,
+            "stage": "multicall3_el_state",
+            "method": "eth_call",
+            "status_code": 200,
+            "request_sha256": sha256_hex(b"rs-req-3"),
+            "response_sha256": sha256_hex(b"rs-resp-3"),
+        },
+    ]
+    report = el_watch.build_saturn_el_balance_watch_report(
+        baseline_exit_unlocks=exit_report,
+        current_el_snapshot=snap,
+        optional_unlock_watcher=watcher_t1,
+        capture_mode=el_watch.CAPTURE_MODE_LIVE_EL_PROBE,
+        el_requests_used=3,
+        rpc_url_redacted=cli.DEFAULT_RPC_URL,
+        rpc_evidence=evidence,
+        burnable_collateral_audit={
+            "resolved_deposit_pool_address": SATURN1_RESOLVED_DP,
+            "deposit_pool_balance_wei": BLOCK_26758123_DP_BAL_WEI,
+            "deposit_pool_excess_balance_wei": 0,
+            "deposit_pool_node_balance_wei": BLOCK_26758123_DP_NODE_WEI,
+            "reth_contract_eth_balance_wei": BLOCK_26758123_RETH_ETH_WEI,
+            "reth_total_collateral_wei": BLOCK_26758123_RETH_ETH_WEI,
+            "legacy_deposit_pool_excess_balance_wei": BLOCK_26758123_DP_BAL_WEI,
+        },
+    )
+    assert el_watch.verify_saturn_el_balance_watch_report(report)
+    return report
+
+
+def _burnable_audit_tamper_cases() -> list[tuple[str, Callable[[dict[str, Any]], None], bool]]:
+    """Return 32 distinct fail-closed tamper cases on burnable_collateral_audit."""
+
+    def _mut_audit_none(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"] = None
+
+    def _mut_audit_extra_key(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["extra_audit_field"] = "x"
+
+    def _mut_audit_missing_key(r: dict[str, Any]) -> None:
+        del r["burnable_collateral_audit"]["conservation_verified"]
+
+    def _mut_audit_float(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["deposit_pool_excess_balance_wei"] = 0.0
+
+    def _mut_audit_nested_auth(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["execution_eligible"] = True
+
+    def _mut_wrong_rocket_storage(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["rocket_storage_address"] = _addr(0x1111)
+
+    def _mut_wrong_storage_key(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["rocket_deposit_pool_key_bytes32"] = "0x" + "aa" * 32
+
+    def _mut_zero_resolved_dp(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["resolved_deposit_pool_address"] = el_watch.ZERO_ADDRESS
+        r["provenance"]["deposit_pool_address"] = el_watch.ZERO_ADDRESS
+
+    def _mut_upper_resolved_dp(r: dict[str, Any]) -> None:
+        upper_dp = "0x" + SATURN1_RESOLVED_DP[2:].upper()
+        r["burnable_collateral_audit"]["resolved_deposit_pool_address"] = upper_dp
+        r["provenance"]["deposit_pool_address"] = upper_dp
+
+    def _mut_wrong_legacy_dp(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["legacy_deposit_pool_address"] = SATURN1_RESOLVED_DP
+
+    def _mut_upgraded_flipped(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["deposit_pool_upgraded_from_legacy"] = False
+
+    def _mut_wrong_reth_addr(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["reth_token_address"] = _addr(0x2222)
+
+    def _mut_provenance_dp_mismatch(r: dict[str, Any]) -> None:
+        r["provenance"]["deposit_pool_address"] = el_watch.ROCKET_DEPOSIT_POOL_ADDRESS
+
+    def _mut_dp_bal_mismatch_current_el(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["deposit_pool_balance_wei"] = str(
+            BLOCK_26758123_DP_BAL_WEI + 1
+        )
+        r["burnable_collateral_audit"]["queue_locked_deposit_pool_wei"] = str(
+            BLOCK_26758123_DP_BAL_WEI + 1
+        )
+
+    def _mut_current_el_excess_mismatch(r: dict[str, Any]) -> None:
+        r["current_el"]["deposit_pool_excess_wei"] = "1"
+
+    def _mut_current_el_excess_none(r: dict[str, Any]) -> None:
+        r["current_el"]["deposit_pool_excess_wei"] = None
+
+    def _mut_excess_gt_balance(r: dict[str, Any]) -> None:
+        too_big = BLOCK_26758123_DP_BAL_WEI + 1
+        r["burnable_collateral_audit"]["deposit_pool_excess_balance_wei"] = str(too_big)
+        r["current_el"]["deposit_pool_excess_wei"] = str(too_big)
+        r["burnable_collateral_audit"]["queue_locked_deposit_pool_wei"] = "0"
+        r["burnable_collateral_audit"]["reth_total_collateral_wei"] = str(
+            BLOCK_26758123_RETH_ETH_WEI + too_big
+        )
+        r["burnable_collateral_audit"]["immediately_burnable_eth_wei"] = str(
+            BLOCK_26758123_RETH_ETH_WEI + too_big
+        )
+
+    def _mut_queue_locked_wrong(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["queue_locked_deposit_pool_wei"] = "0"
+
+    def _mut_conservation_broken(r: dict[str, Any]) -> None:
+        broken = str(BLOCK_26758123_RETH_ETH_WEI + 1)
+        r["burnable_collateral_audit"]["reth_total_collateral_wei"] = broken
+        r["burnable_collateral_audit"]["immediately_burnable_eth_wei"] = broken
+
+    def _mut_conservation_verified_false(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["conservation_verified"] = False
+
+    def _mut_conservation_verified_int(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["conservation_verified"] = 1
+
+    def _mut_immediately_burnable_mismatch(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["immediately_burnable_eth_wei"] = str(
+            BLOCK_26758123_RETH_ETH_WEI + 1
+        )
+
+    def _mut_reth_contract_eth_tampered(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["reth_contract_eth_balance_wei"] = "0"
+
+    def _mut_node_bal_leading_zero(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["deposit_pool_node_balance_wei"] = "01"
+
+    def _mut_node_bal_uint256_overflow(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["deposit_pool_node_balance_wei"] = str(
+            el_watch.UINT256_MAX + 1
+        )
+
+    def _mut_legacy_none_but_phantom_set(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["legacy_deposit_pool_excess_balance_wei"] = None
+
+    def _mut_legacy_set_but_phantom_none(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["legacy_excess_phantom_wei"] = None
+
+    def _mut_legacy_phantom_wrong(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["legacy_excess_phantom_wei"] = "1"
+
+    def _mut_legacy_stale_flag_flipped(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["legacy_stale_address_phantom_detected"] = False
+
+    def _mut_surge_queue_locked_flipped(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["deposit_pool_surge_is_queue_locked"] = False
+
+    def _mut_immediate_surge_flipped(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["immediate_burnable_surge_detected"] = True
+
+    def _mut_live_reqs_dropped_to_2(r: dict[str, Any]) -> None:
+        r["provenance"]["el_requests_used"] = 2
+        r["provenance"]["evidence_count"] = 2
+        r["provenance"]["rpc_evidence"] = r["provenance"]["rpc_evidence"][:2]
+        r["provenance"]["evidence_digest_sha256"] = sha256_hex(
+            canonical_json(r["provenance"]["rpc_evidence"])
+        )
+
+    def _mut_non_upgraded_legacy_disagrees(r: dict[str, Any]) -> None:
+        r["burnable_collateral_audit"]["resolved_deposit_pool_address"] = (
+            el_watch.ROCKET_DEPOSIT_POOL_ADDRESS
+        )
+        r["provenance"]["deposit_pool_address"] = el_watch.ROCKET_DEPOSIT_POOL_ADDRESS
+        r["burnable_collateral_audit"]["deposit_pool_upgraded_from_legacy"] = False
+        r["burnable_collateral_audit"]["legacy_stale_address_phantom_detected"] = False
+
+    return [
+        ("audit_is_none", _mut_audit_none, True),
+        ("audit_extra_key", _mut_audit_extra_key, True),
+        ("audit_missing_key", _mut_audit_missing_key, True),
+        ("audit_float_value", _mut_audit_float, False),
+        ("audit_nested_authority", _mut_audit_nested_auth, True),
+        ("wrong_rocket_storage_addr", _mut_wrong_rocket_storage, True),
+        ("wrong_storage_key_bytes32", _mut_wrong_storage_key, True),
+        ("zero_resolved_dp_addr", _mut_zero_resolved_dp, True),
+        ("upper_resolved_dp_addr", _mut_upper_resolved_dp, True),
+        ("wrong_legacy_dp_addr", _mut_wrong_legacy_dp, True),
+        ("upgraded_flag_flipped", _mut_upgraded_flipped, True),
+        ("wrong_reth_token_addr", _mut_wrong_reth_addr, True),
+        ("provenance_dp_mismatch", _mut_provenance_dp_mismatch, True),
+        ("dp_balance_mismatch_current_el", _mut_dp_bal_mismatch_current_el, True),
+        ("current_el_excess_mismatch", _mut_current_el_excess_mismatch, True),
+        ("current_el_excess_none", _mut_current_el_excess_none, True),
+        ("excess_gt_balance", _mut_excess_gt_balance, True),
+        ("queue_locked_wrong", _mut_queue_locked_wrong, True),
+        ("conservation_broken", _mut_conservation_broken, True),
+        ("conservation_verified_false", _mut_conservation_verified_false, True),
+        ("conservation_verified_int", _mut_conservation_verified_int, True),
+        ("immediately_burnable_mismatch", _mut_immediately_burnable_mismatch, True),
+        ("reth_contract_eth_tampered", _mut_reth_contract_eth_tampered, True),
+        ("node_balance_leading_zero", _mut_node_bal_leading_zero, True),
+        ("node_balance_uint256_overflow", _mut_node_bal_uint256_overflow, True),
+        ("legacy_none_but_phantom_set", _mut_legacy_none_but_phantom_set, True),
+        ("legacy_set_but_phantom_none", _mut_legacy_set_but_phantom_none, True),
+        ("legacy_phantom_arithmetic_wrong", _mut_legacy_phantom_wrong, True),
+        ("legacy_stale_flag_flipped", _mut_legacy_stale_flag_flipped, True),
+        ("surge_queue_locked_flipped", _mut_surge_queue_locked_flipped, True),
+        ("immediate_burnable_surge_flipped", _mut_immediate_surge_flipped, True),
+        ("live_audit_reqs_dropped_to_2", _mut_live_reqs_dropped_to_2, True),
+        ("non_upgraded_legacy_disagrees", _mut_non_upgraded_legacy_disagrees, True),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("case_name", "mutator", "reseal"),
+    _burnable_audit_tamper_cases(),
+    ids=[case[0] for case in _burnable_audit_tamper_cases()],
+)
+def test_burnable_collateral_audit_tamper_matrix_fail_closed(
+    tmp_path: Path,
+    case_name: str,
+    mutator: Callable[[dict[str, Any]], None],
+    reseal: bool,
+) -> None:
+    report = _build_verified_burnable_audit_report(tmp_path)
+    mutated = copy.deepcopy(report)
+    mutator(mutated)
+    if reseal:
+        mutated = el_watch.seal_saturn_el_balance_watch_report(mutated)
+    assert el_watch.verify_saturn_el_balance_watch_report(mutated) is False, (
+        f"burnable_collateral_audit tamper case {case_name!r} unexpectedly passed verification"
+    )
+    with pytest.raises(ValueError, match="unverified"):
+        el_watch.render_saturn_el_balance_watch_markdown(mutated)
+
+
+def test_burnable_audit_tamper_matrix_has_at_least_25_cases() -> None:
+    assert len(_burnable_audit_tamper_cases()) >= 25
+
+
+def test_burnable_collateral_audit_builder_input_rejections(tmp_path: Path) -> None:
+    exit_report, _, watcher_t1 = _build_baseline_and_cl_artifacts(tmp_path, tag="audit_rej")
+    base_snap = _make_el_snapshot(
+        exit_report,
+        block_offset=500,
+        ts_offset=6_000,
+        deposit_pool_balance_wei=BLOCK_26758123_DP_BAL_WEI,
+    )
+    valid_audit = {
+        "resolved_deposit_pool_address": SATURN1_RESOLVED_DP,
+        "deposit_pool_balance_wei": BLOCK_26758123_DP_BAL_WEI,
+        "deposit_pool_excess_balance_wei": 0,
+        "deposit_pool_node_balance_wei": BLOCK_26758123_DP_NODE_WEI,
+        "reth_contract_eth_balance_wei": BLOCK_26758123_RETH_ETH_WEI,
+        "reth_total_collateral_wei": BLOCK_26758123_RETH_ETH_WEI,
+        "legacy_deposit_pool_excess_balance_wei": BLOCK_26758123_DP_BAL_WEI,
+    }
+
+    # 1. Legacy snapshot (no burnable audit) rejects upgraded deposit_pool_address.
+    legacy_bad_dp = {**base_snap, "deposit_pool_address": SATURN1_RESOLVED_DP}
+    with pytest.raises(ValueError, match="canonical RocketDepositPool"):
+        el_watch.build_saturn_el_balance_watch_report(
+            baseline_exit_unlocks=exit_report,
+            current_el_snapshot=legacy_bad_dp,
+        )
+
+    # 2. Snapshot deposit_pool_address conflict with burnable_collateral_audit.
+    snap_dp_conflict = {**base_snap, "deposit_pool_address": el_watch.ROCKET_DEPOSIT_POOL_ADDRESS}
+    with pytest.raises(ValueError, match="conflicts with burnable_collateral_audit"):
+        el_watch.build_saturn_el_balance_watch_report(
+            baseline_exit_unlocks=exit_report,
+            current_el_snapshot=snap_dp_conflict,
+            burnable_collateral_audit=valid_audit,
+        )
+
+    # 3. Snapshot deposit_pool_excess_wei conflict with burnable_collateral_audit.
+    snap_exc_conflict = {**base_snap, "deposit_pool_excess_wei": "1"}
+    with pytest.raises(ValueError, match="deposit_pool_excess_wei"):
+        el_watch.build_saturn_el_balance_watch_report(
+            baseline_exit_unlocks=exit_report,
+            current_el_snapshot=snap_exc_conflict,
+            burnable_collateral_audit=valid_audit,
+        )
+
+    # 4. Conservation violation in burnable_collateral_audit rejected fail-closed.
+    bad_cons = {**valid_audit, "reth_total_collateral_wei": BLOCK_26758123_RETH_ETH_WEI + 1}
+    with pytest.raises(ValueError, match="conservation"):
+        el_watch.build_saturn_el_balance_watch_report(
+            baseline_exit_unlocks=exit_report,
+            current_el_snapshot=base_snap,
+            burnable_collateral_audit=bad_cons,
+        )
+
+    # 5. Conflicting pre-derived boolean in burnable_collateral_audit rejected fail-closed.
+    bad_derived = {**valid_audit, "deposit_pool_surge_is_queue_locked": False}
+    with pytest.raises(ValueError, match="deposit_pool_surge_is_queue_locked"):
+        el_watch.build_saturn_el_balance_watch_report(
+            baseline_exit_unlocks=exit_report,
+            current_el_snapshot=base_snap,
+            burnable_collateral_audit=bad_derived,
+        )
+
+    # 6. Conflicting snapshot audit vs kwarg audit rejected fail-closed.
+    snap_with_audit = {**base_snap, "burnable_collateral_audit": valid_audit}
+    alt_audit = {**valid_audit, "deposit_pool_node_balance_wei": 0}
+    with pytest.raises(ValueError, match="conflicts"):
+        el_watch.build_saturn_el_balance_watch_report(
+            baseline_exit_unlocks=exit_report,
+            current_el_snapshot=snap_with_audit,
+            burnable_collateral_audit=alt_audit,
+        )
+
+    # 7. Same-block prior EL watch with conflicting burnable_collateral_audit rejected fail-closed.
+    prior_rep = el_watch.build_saturn_el_balance_watch_report(
+        baseline_exit_unlocks=exit_report,
+        current_el_snapshot=base_snap,
+        optional_unlock_watcher=watcher_t1,
+        burnable_collateral_audit=valid_audit,
+    )
+    different_same_block_audit = {
+        **valid_audit,
+        "reth_contract_eth_balance_wei": BLOCK_26758123_RETH_ETH_WEI + 100,
+        "reth_total_collateral_wei": BLOCK_26758123_RETH_ETH_WEI + 100,
+    }
+    with pytest.raises(ValueError, match="conflicting burnable_collateral_audit"):
+        el_watch.build_saturn_el_balance_watch_report(
+            baseline_exit_unlocks=exit_report,
+            current_el_snapshot=base_snap,
+            optional_unlock_watcher=watcher_t1,
+            optional_prior_el_watch=prior_rep,
+            burnable_collateral_audit=different_same_block_audit,
+        )
