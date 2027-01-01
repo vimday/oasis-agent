@@ -62,6 +62,8 @@ from oasis_agent.fastpath.reth_dual_deep_shadow import (
     verify_dual_deep_2tx_shadow_bundle_report,
 )
 from oasis_agent.fastpath.reth_dual_deep_whale import (
+    MAX_PER_CROSSED_TICK_GAS,
+    MIN_TX_GAS,
     STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX,
     STRATEGY_EKUBO_DIRECT_ONLY,
     STRATEGY_WSTETH_TWO_HOP_ONLY,
@@ -349,6 +351,13 @@ _SAMPLE_KEYS: Final[frozenset[str]] = frozenset(
         "telemetry",
     }
 )
+_SAMPLE_KEYS_DYNAMIC_TICK_GAS: Final[frozenset[str]] = frozenset(
+    {
+        *_SAMPLE_KEYS,
+        "ekubo_per_crossed_tick_gas",
+        "wsteth_per_crossed_tick_gas",
+    }
+)
 
 
 class StrictJsonError(ValueError):
@@ -548,8 +557,14 @@ def _extract_sample_record(
     txs = sb["transactions"]
     tx_calldata_shas = [str(tx["calldata_sha256"]) for tx in txs]
     selected_plan = str(plan["selected_plan"])
+    dynamic_tick_gas = "ekubo_per_crossed_tick_gas" in params
+    effective_sequential_2tx_gas = (
+        int(sb["total_estimated_gas"])
+        if selected_plan == STRATEGY_DUAL_DEEP_SEQUENTIAL_2TX
+        else int(params["sequential_2tx_gas"])
+    )
 
-    return {
+    sample: dict[str, Any] = {
         "block_number": int(blk["block_number"]),
         "block_hash": str(blk["block_hash"]),
         "block_timestamp": (
@@ -587,7 +602,7 @@ def _extract_sample_record(
         "total_bribe_wei": int(sb["total_bribe_wei"]),
         "bribe_allocation_policy": str(sb["bribe_allocation_policy"]),
         "total_estimated_gas": int(sb["total_estimated_gas"]),
-        "sequential_2tx_gas": int(params["sequential_2tx_gas"]),
+        "sequential_2tx_gas": effective_sequential_2tx_gas,
         "total_calldata_bytes": int(sb["total_calldata_bytes"]),
         "tx_calldata_sha256s": tx_calldata_shas,
         "bundle_calldata_sha256": (
@@ -608,6 +623,10 @@ def _extract_sample_record(
             "total_compute_us": int(tel["total_compute_us"]),
         },
     }
+    if dynamic_tick_gas:
+        sample["ekubo_per_crossed_tick_gas"] = int(params["ekubo_per_crossed_tick_gas"])
+        sample["wsteth_per_crossed_tick_gas"] = int(params["wsteth_per_crossed_tick_gas"])
+    return sample
 
 
 def _evaluate_osaka_parity_checks(
@@ -1146,8 +1165,26 @@ def aggregate_dual_deep_2tx_shadow_bundles(
 
 
 def _verify_sample_record(sample: object, *, expected_surge_wei: int) -> bool:
-    if not isinstance(sample, Mapping) or set(sample.keys()) != _SAMPLE_KEYS:
+    if not isinstance(sample, Mapping):
         return False
+    sample_keys = set(sample.keys())
+    if sample_keys == _SAMPLE_KEYS:
+        dynamic_tick_gas = False
+    elif sample_keys == _SAMPLE_KEYS_DYNAMIC_TICK_GAS:
+        dynamic_tick_gas = True
+    else:
+        return False
+    if dynamic_tick_gas:
+        ek_tick_gas = sample["ekubo_per_crossed_tick_gas"]
+        ws_tick_gas = sample["wsteth_per_crossed_tick_gas"]
+        if (
+            type(ek_tick_gas) is not int
+            or not (0 <= ek_tick_gas <= MAX_PER_CROSSED_TICK_GAS)
+            or type(ws_tick_gas) is not int
+            or not (0 <= ws_tick_gas <= MAX_PER_CROSSED_TICK_GAS)
+            or (ek_tick_gas == 0 and ws_tick_gas == 0)
+        ):
+            return False
     if (
         not _is_pos_int(sample["block_number"])
         or not _is_nonzero_hash32(sample["block_hash"])
@@ -1197,6 +1234,7 @@ def _verify_sample_record(sample: object, *, expected_surge_wei: int) -> bool:
         or sample["bribe_allocation_policy"] not in VALID_BRIBE_POLICIES
         or not _is_nonneg_int(sample["total_estimated_gas"])
         or not _is_pos_int(sample["sequential_2tx_gas"])
+        or sample["sequential_2tx_gas"] < 2 * MIN_TX_GAS
         or not _is_nonneg_int(sample["total_calldata_bytes"])
         or sample["same_block_verified"] is not True
         or sample["disjoint_pools_verified"] is not True
@@ -1227,6 +1265,7 @@ def _verify_sample_record(sample: object, *, expected_surge_wei: int) -> bool:
             or sample["bribe_allocation_policy"]
             not in (BRIBE_POLICY_TX2_FULL, BRIBE_POLICY_TX2_SOLVENT_SPLIT)
             or sample["total_bribe_wei"] != sample["policy_max_bribe_wei"]
+            or sample["total_estimated_gas"] != sample["sequential_2tx_gas"]
             or sample["selected_net_profit_wei"] != sample["dual_2tx_net_profit_wei"]
             or sample["ekubo_share_bps"] + sample["wsteth_share_bps"] != BPS_DENOM
         ):
@@ -1237,6 +1276,7 @@ def _verify_sample_record(sample: object, *, expected_surge_wei: int) -> bool:
             or sample["total_calldata_bytes"] != ATOMIC_EKUBO_PACKED_CALLDATA_BYTES
             or sample["bribe_allocation_policy"] != BRIBE_POLICY_SINGLE_TX
             or sample["total_bribe_wei"] != sample["policy_max_bribe_wei"]
+            or sample["total_estimated_gas"] < MIN_TX_GAS
             or sample["selected_net_profit_wei"] != sample["incumbent_single_tx_net_profit_wei"]
         ):
             return False
@@ -1246,6 +1286,7 @@ def _verify_sample_record(sample: object, *, expected_surge_wei: int) -> bool:
             or sample["total_calldata_bytes"] != ATOMIC_WSTETH_TWO_HOP_PACKED_CALLDATA_BYTES
             or sample["bribe_allocation_policy"] != BRIBE_POLICY_SINGLE_TX
             or sample["total_bribe_wei"] != sample["policy_max_bribe_wei"]
+            or sample["total_estimated_gas"] < MIN_TX_GAS
             or sample["selected_net_profit_wei"] != sample["incumbent_single_tx_net_profit_wei"]
         ):
             return False
@@ -1771,6 +1812,26 @@ def render_dual_deep_2tx_shadow_monitor_markdown(report: Mapping[str, Any]) -> s
     bf_doc = dm["base_fee_wei"]
     er_doc = dm["exchange_rate_wad"]
 
+    distinct_tick_cal = sorted(
+        {
+            (
+                int(s.get("ekubo_per_crossed_tick_gas", 0)),
+                int(s.get("wsteth_per_crossed_tick_gas", 0)),
+            )
+            for s in samples
+        }
+    )
+    has_dynamic_tick_cal = any(ek > 0 or ws > 0 for ek, ws in distinct_tick_cal)
+    tick_cal_line: tuple[str, ...] = (
+        (
+            "- Cross-Tick Gas Calibration: `"
+            + ", ".join(f"Ekubo +{ek:,} / wstETH +{ws:,} gas/tick" for ek, ws in distinct_tick_cal)
+            + "`",
+        )
+        if has_dynamic_tick_cal
+        else ()
+    )
+
     lines: list[str] = [
         "# Multi-Block Live 2-tx Shadow Rolling-Window Drift Monitor",
         "",
@@ -1782,6 +1843,7 @@ def render_dual_deep_2tx_shadow_monitor_markdown(report: Mapping[str, Any]) -> s
             f"(`{ws['min_block_number']}..{ws['max_block_number']}`, span `{ws['block_span']}`)"
         ),
         f"- Surge Size: `{_fmt_eth(ws['surge_deposit_eth_wei'], frac_digits=4)} ETH`",
+        *tick_cal_line,
         (
             f"- RPC Usage & Cost: `{ws['total_capture_requests_used']}` requests "
             f"(`{ws['bundle_capture_requests_used']}` bundle + "

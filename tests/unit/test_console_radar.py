@@ -54,6 +54,7 @@ from .test_server_radar_api import (
     _valid_reth_route_arbiter,
     _valid_reth_saturn_el_balance_watch,
     _valid_reth_saturn_exit_unlocks,
+    _valid_reth_saturn_joint_watch,
     _valid_reth_saturn_scan,
     _valid_reth_saturn_unlock_calendar,
     _valid_reth_saturn_unlock_watcher,
@@ -6192,6 +6193,310 @@ for (const bad of badBundles) {
                 "w56Surge": w56_surge_bundle,
                 "w56Quiet": w56_quiet_bundle,
                 "w55Legacy": w55_legacy_bundle,
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_wave57_saturn_joint_watch_pure_dom_and_tamper_wipe(
+    tmp_path: Path,
+) -> None:
+    """Wave 57 29th card passes node --check, 0 innerHTML, pure-DOM renders & wipes stale DOM."""
+    node = shutil.which("node")
+    assert node is not None, "Node.js is required for dashboard UI tests"
+    sources = dashboard_sources()
+    assert "innerHTML" not in sources["radar.js"]
+
+    radar_js_path = Path(__file__).parents[2] / "src/oasis_agent/server/static/radar.js"
+    syntax = subprocess.run(
+        [node, "--check", str(radar_js_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    # 1. Full Wave 57 bundle (28th + 29th live 6-call chained tick #2 megapool_balance_activity).
+    w57_full_report = _v2_report()
+    w57_full_report["reth_saturn_el_balance_watch"] = _valid_reth_saturn_el_balance_watch(
+        variant="credited_pre_window"
+    )
+    w57_full_report["reth_saturn_joint_watch"] = _valid_reth_saturn_joint_watch(
+        variant="live_activity_t2"
+    )
+    w57_full_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w57-full",
+        w57_full_report,
+        manifest_overrides={
+            "reth_saturn_el_balance_watch_sha256": w57_full_report["reth_saturn_el_balance_watch"][
+                "report_sha256"
+            ],
+            "reth_saturn_joint_watch_sha256": w57_full_report["reth_saturn_joint_watch"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w57_full_dir) as client:
+        w57_full_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 2. Live 6-call DepositPool surge tick #2 variant (deposit_pool_surge_observed).
+    w57_surge_report = _v2_report()
+    w57_surge_report["reth_saturn_joint_watch"] = _valid_reth_saturn_joint_watch(
+        variant="live_dp_surge_t2"
+    )
+    w57_surge_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w57-surge",
+        w57_surge_report,
+        manifest_overrides={
+            "reth_saturn_joint_watch_sha256": w57_surge_report["reth_saturn_joint_watch"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w57_surge_dir) as client:
+        w57_surge_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 3. Quiet offline tick #1 variant (quiet_countdown, 0 calls).
+    w57_quiet_report = _v2_report()
+    w57_quiet_report["reth_saturn_joint_watch"] = _valid_reth_saturn_joint_watch(
+        variant="quiet_offline_t1"
+    )
+    w57_quiet_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w57-quiet",
+        w57_quiet_report,
+        manifest_overrides={
+            "reth_saturn_joint_watch_sha256": w57_quiet_report["reth_saturn_joint_watch"][
+                "report_sha256"
+            ],
+        },
+    )
+    with _radar_client(tmp_path, w57_quiet_dir) as client:
+        w57_quiet_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    # 4. Legacy Wave 56 bundle omitting 29th artifact.
+    w56_legacy_report = _v2_report()
+    w56_legacy_report["reth_saturn_el_balance_watch"] = _valid_reth_saturn_el_balance_watch(
+        variant="dp_surge_live"
+    )
+    w56_legacy_dir, _ = _write_radar_bundle(
+        tmp_path / "radar-ui-w57-legacy-w56",
+        w56_legacy_report,
+        manifest_overrides={
+            "reth_saturn_el_balance_watch_sha256": w56_legacy_report[
+                "reth_saturn_el_balance_watch"
+            ]["report_sha256"],
+        },
+    )
+    with _radar_client(tmp_path, w56_legacy_dir) as client:
+        w56_legacy_bundle = {path: client.get(path).text for path in RADAR_ROUTES}
+
+    program = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {parseJsonExact} from './core.js';
+import {loadRadar} from './radar.js';
+
+const {w57Full, w57Surge, w57Quiet, w56Legacy} = JSON.parse(readFileSync(0, 'utf8'));
+const rethBurnPath = '/api/v1/radar/reth-burn';
+const capacity = parseJsonExact(w57Full['/api/v1/radar/capacity']);
+Date.now = () => capacity.observed_at_ms + 1000;
+
+class Node {
+  children = [];
+  textContent = '';
+  innerHTML = '';
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { this.append(item); }
+  replaceChildren(...items) { this.children = items; }
+  text() { return this.textContent + this.innerHTML + this.children.map(n => n.text()).join(''); }
+}
+const nodes = new Map();
+globalThis.document = {
+  createElement: () => new Node(),
+  createDocumentFragment: () => new Node(),
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  },
+};
+const text = id => document.getElementById('radar-' + id).text();
+const details = () => [
+  'stats', 'capacity', 'reth-status', 'reth-stats', 'reth-detail', 'reth-gates',
+  'catalyst-status', 'catalysts', 'portfolio', 'engines',
+].map(text).join('\n');
+
+let bundle = w57Full;
+globalThis.fetch = async path => {
+  const payload = bundle[path];
+  if (payload === 503) {
+    return new Response(
+      JSON.stringify({detail: 'opportunity radar bundle unavailable or corrupt'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}},
+    );
+  }
+  return new Response(payload, {status: 200, headers: {'Content-Type': 'application/json'}});
+};
+
+const mutateAllThree = (src, key, fn) => {
+  const out = {...src};
+  for (const routeName of ['summary', 'engines', 'reth-burn']) {
+    const path = '/api/v1/radar/' + routeName;
+    const parsed = parseJsonExact(out[path]);
+    const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+    fn(target);
+    out[path] = JSON.stringify(parsed);
+  }
+  return out;
+};
+
+const mutateOne = (src, routeName, key, fn) => {
+  const path = '/api/v1/radar/' + routeName;
+  const parsed = parseJsonExact(src[path]);
+  const target = routeName === 'engines' ? parsed.engines[key] : parsed[key];
+  fn(target);
+  return {...src, [path]: JSON.stringify(parsed)};
+};
+
+const w57Pattern = /Saturn-1 CL\+EL Joint Rolling Watch/;
+
+// 1. Valid Wave 57 live_activity_t2 bundle renders pure-DOM cards, details, and gate rows.
+await loadRadar();
+const stats = text('reth-stats');
+const detail = text('reth-detail');
+const gates = text('reth-gates');
+
+assert.match(stats, /Saturn-1 CL\+EL Joint Rolling Watch \(Tick \/ CL\+EL \/ Verdict\)/);
+assert.match(
+  stats,
+  /tick #2 \(history 2\/64\) · slot 15,990,016 \(\+640\) · blk 26,747,314 \(\+120\)/,
+);
+assert.match(stats, /verdict=megapool_balance_activity · material_activity_detected=true/);
+assert.match(stats, /Saturn-1 CL\+EL Joint Rolling Watch \(DepositPool & Megapools\)/);
+assert.match(
+  stats,
+  /RocketDepositPool 6\.000000 ETH \(tick=\+5\.000000 ETH, cum=\+5\.000000 ETH, surge=true\)/,
+);
+assert.match(
+  stats,
+  /MPs \(4\) 15\.250000 ETH \(base_delta=\+0\.200000 ETH, tick=\+0\.200000 ETH, cum=\+0\.200000/,
+);
+assert.match(stats, /credited=1, distributed=0, pre_window=1\)/);
+assert.match(
+  stats,
+  /Saturn-1 CL\+EL Joint Rolling Watch \(Earliest Unlock \/ Budget \/ Safety\)/,
+);
+assert.match(stats, /earliest 0x3fe49eae00… @ 2027-01-12T23:44:23Z/);
+assert.match(
+  stats,
+  /total_requests_used=6 \(4 CL \+ 2 EL, live_joint_refresh\) · USD 0 · observation_only=true/,
+);
+assert.match(detail, /Saturn-1 CL\+EL Joint Rolling Watch \[shadow_only \/ non-direct-gate\]/);
+assert.match(detail, /base_delta=200000000000000000 \/ \+0\.200000 ETH/);
+assert.match(gates, /Saturn-1 CL\+EL Joint Rolling Watch \(Tick \/ CL\+EL \/ Verdict\)/);
+assert.match(gates, /Saturn-1 CL\+EL Joint Rolling Watch \(DepositPool \/ Megapools \/ Unlock\)/);
+
+// 2. DepositPool surge variant renders deposit_pool_surge_observed cleanly.
+bundle = w57Surge;
+await loadRadar();
+assert.match(
+  text('reth-stats'),
+  /verdict=deposit_pool_surge_observed · material_activity_detected=true/,
+);
+assert.match(
+  text('reth-stats'),
+  /RocketDepositPool 6\.000000 ETH \(tick=\+5\.000000 ETH, cum=\+5\.000000 ETH, surge=true\)/,
+);
+assert.match(text('reth-stats'), /credited=0, distributed=0, pre_window=0/);
+
+// 3. Quiet offline tick #1 variant renders quiet_countdown & 0 calls cleanly.
+bundle = w57Quiet;
+await loadRadar();
+assert.match(
+  text('reth-stats'),
+  /tick #1 \(history 1\/64\) · slot 15,989,376 \(\+0\) · blk 26,747,194 \(\+0\)/,
+);
+assert.match(text('reth-stats'), /verdict=quiet_countdown · material_activity_detected=false/);
+assert.match(
+  text('reth-stats'),
+  /RocketDepositPool 0\.500000 ETH \(tick=n\/a, cum=0\.000000 ETH, surge=false\)/,
+);
+assert.match(
+  text('reth-stats'),
+  /total_requests_used=0 \(0 CL \+ 0 EL, offline_composition\) · USD 0 · observation_only=true/,
+);
+
+// 4. Legacy Wave 56 bundle omits 29th cleanly (no stale DOM), preserving 28th.
+bundle = w56Legacy;
+await loadRadar();
+assert.doesNotMatch(details(), w57Pattern);
+assert.match(text('reth-stats'), /Saturn-1 EL Balance & DepositPool Watch \(EL Block \/ Verdict\)/);
+
+// 5. Fail-closed tamper & 503 matrix on 29th wipes ALL stale DOM!
+const badBundles = [
+  mutateAllThree(w57Full, 'reth_saturn_joint_watch', m => {
+    m.schema = 'oasis.reth-saturn-joint-watch.v99';
+  }),
+  mutateAllThree(w57Full, 'reth_saturn_joint_watch', m => { m.execution_eligible = true; }),
+  mutateAllThree(w57Full, 'reth_saturn_joint_watch', m => { m.observation_only = false; }),
+  mutateAllThree(w57Full, 'reth_saturn_joint_watch', m => {
+    m.joint_verdict = 'quiet_countdown';
+    m.summary.joint_verdict = 'quiet_countdown';
+  }),
+  mutateAllThree(w57Full, 'reth_saturn_joint_watch', m => {
+    m.sequence_index = 3;
+    m.summary.sequence_index = 3;
+  }),
+  mutateAllThree(w57Full, 'reth_saturn_joint_watch', m => {
+    m.summary.rolling_history_count = 1;
+  }),
+  mutateAllThree(w57Full, 'reth_saturn_joint_watch', m => {
+    m.summary.cumulative_head_slot_delta += 1;
+  }),
+  mutateAllThree(w57Full, 'reth_saturn_joint_watch', m => {
+    m.summary.cumulative_el_block_delta += 1;
+  }),
+  mutateAllThree(w57Full, 'reth_saturn_joint_watch', m => {
+    m.summary.deposit_pool_balance_wei = '7000000000000000000';
+  }),
+  mutateAllThree(w57Full, 'reth_saturn_joint_watch', m => {
+    m.summary.earliest_countdown_s = 0;
+  }),
+  mutateAllThree(w57Full, 'reth_saturn_joint_watch', m => {
+    m.provenance.total_requests_used = 7;
+  }),
+  mutateAllThree(w57Full, 'reth_saturn_joint_watch', m => {
+    m.rolling_deltas.cumulative_el_block_delta = 120.5;
+  }),
+  mutateOne(w57Full, 'summary', 'reth_saturn_joint_watch', m => {
+    m.joint_verdict = 'quiet_countdown';
+  }),
+  {...w57Full, [rethBurnPath]: 503},
+];
+for (const bad of badBundles) {
+  bundle = w57Full;
+  await loadRadar();
+  assert.match(text('reth-stats'), w57Pattern);
+  bundle = bad;
+  await loadRadar();
+  assert.match(text('status'), /校验/);
+  assert.doesNotMatch(details(), w57Pattern);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", program],
+        cwd=Path(__file__).parents[2] / "src/oasis_agent/server/static",
+        text=True,
+        input=json.dumps(
+            {
+                "w57Full": w57_full_bundle,
+                "w57Surge": w57_surge_bundle,
+                "w57Quiet": w57_quiet_bundle,
+                "w56Legacy": w56_legacy_bundle,
             }
         ),
         capture_output=True,
