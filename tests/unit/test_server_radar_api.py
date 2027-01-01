@@ -125,6 +125,7 @@ from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
     VERDICT_QUIET_LOCKED as SATURN_EL_WATCH_VERDICT_QUIET,
 )
 from oasis_agent.fastpath.reth_saturn_el_balance_watch import (
+    build_burnable_collateral_audit,
     build_saturn_el_balance_watch_report,
     verify_saturn_el_balance_watch_report,
 )
@@ -14155,4 +14156,80 @@ def test_wave59_raw_and_manifest_digest_tamper_fail_closed_all_six_routes(
         for route in RADAR_ROUTES:
             resp = client.get(route)
             assert resp.status_code == 503
+            assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}
+
+
+def test_wave59_28th_saturn_el_balance_watch_rocket_storage_audit_e2e_and_tamper(
+    tmp_path: Path,
+) -> None:
+    """E2E: 28th RocketStorage burnable audit returns 6/6 200 and 503 on tamper."""
+    exit_report, _, watcher_t1 = _build_w56_el_baseline_and_cl(tmp_path, tag="w59_el_audit")
+    dp_bal = 24_336_320_333_442_741_935
+    resolved_dp = "0xce15294273cfb9d9b628f4d61636623decdf4fdc"
+    snap = _make_w56_el_snapshot(
+        exit_report,
+        block_offset=120,
+        ts_offset=1_440,
+        deposit_pool_balance_wei=dp_bal,
+        reth_exchange_rate_wad=_W56_EL_BASE_RATE_WAD + 2 * 10**12,
+        include_parent_hash=False,
+    )
+    snap["deposit_pool_excess_wei"] = "0"
+    audit = build_burnable_collateral_audit(
+        resolved_deposit_pool_address=resolved_dp,
+        deposit_pool_balance_wei=dp_bal,
+        deposit_pool_excess_balance_wei=0,
+        reth_contract_eth_balance_wei=1,
+        reth_total_collateral_wei=1,
+        deposit_pool_surge_detected=True,
+        deposit_pool_surge_threshold_wei=5 * _W56_EL_ETH,
+        deposit_pool_node_balance_wei=2_808 * _W56_EL_ETH,
+        legacy_deposit_pool_excess_balance_wei=dp_bal,
+    )
+
+    enriched = build_saturn_el_balance_watch_report(
+        baseline_exit_unlocks=exit_report,
+        current_el_snapshot=snap,
+        optional_unlock_watcher=watcher_t1,
+        burnable_collateral_audit=audit,
+    )
+    assert verify_saturn_el_balance_watch_report(enriched) is True
+    el_path = tmp_path / "saturn_el_watch_28_audit.json"
+    el_path.write_bytes(canonical_json(enriched))
+
+    run_dir = tmp_path / "radar-w59-el-audit-e2e"
+    manifest = radar_cli.run_radar(
+        mode="synthetic",
+        out_dir=run_dir,
+        now_ms=NOW_MS,
+        bench_iters=5,
+        reth_saturn_el_balance_watch_json=el_path,
+    )
+    assert manifest["reth_saturn_el_balance_watch_sha256"] == enriched["report_sha256"]
+
+    with _radar_client(tmp_path, run_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 200, route
+        reth_j = client.get("/api/v1/radar/reth-burn").json()
+        sec = reth_j["reth_saturn_el_balance_watch"]
+        assert sec["provenance"]["deposit_pool_address"] == resolved_dp
+        assert sec["burnable_collateral_audit"]["deposit_pool_surge_is_queue_locked"] is True
+
+    # Resealed conservation tamper inside burnable_collateral_audit must fail closed 6/6 HTTP 503.
+    bad_dir = tmp_path / "radar-w59-el-audit-bad"
+    bad_report = json.loads((run_dir / "radar_report.json").read_text())
+    bad_report["reth_saturn_el_balance_watch"]["burnable_collateral_audit"][
+        "reth_total_collateral_wei"
+    ] = "999"
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    raw_bad = canonical_json(bad_report)
+    (bad_dir / "radar_report.json").write_bytes(raw_bad)
+    bad_manifest = json.loads((run_dir / "evidence_manifest.json").read_text())
+    bad_manifest["radar_report_sha256"] = sha256_hex(raw_bad)
+    (bad_dir / "evidence_manifest.json").write_bytes(canonical_json(bad_manifest))
+    with _radar_client(tmp_path, bad_dir) as client:
+        for route in RADAR_ROUTES:
+            resp = client.get(route)
+            assert resp.status_code == 503, route
             assert resp.json() == {"detail": "opportunity radar bundle unavailable or corrupt"}

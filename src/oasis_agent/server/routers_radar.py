@@ -2027,6 +2027,9 @@ _SATURN_EL_BALANCE_WATCH_REPORT_KEYS = frozenset(
 _SATURN_EL_BALANCE_WATCH_SECTION_KEYS = (
     frozenset({"available"}) | _SATURN_EL_BALANCE_WATCH_REPORT_KEYS
 )
+_SATURN_EL_BALANCE_WATCH_SECTION_KEYS_WITH_AUDIT = (
+    _SATURN_EL_BALANCE_WATCH_SECTION_KEYS | frozenset({"burnable_collateral_audit"})
+)
 _SATURN_EL_BALANCE_WATCH_EMPTY_NON_AUTH_FIELDS = (
     "schema",
     "disclaimer",
@@ -12378,7 +12381,10 @@ def _build_reth_saturn_el_balance_watch(raw: dict[str, Any]) -> dict[str, Any]:
         return _empty_reth_saturn_el_balance_watch()
     if available is not True:
         raise ValueError(f"{label}.available must be a boolean")
-    if set(raw) != _SATURN_EL_BALANCE_WATCH_SECTION_KEYS:
+    if set(raw) not in (
+        _SATURN_EL_BALANCE_WATCH_SECTION_KEYS,
+        _SATURN_EL_BALANCE_WATCH_SECTION_KEYS_WITH_AUDIT,
+    ):
         raise ValueError(f"{label} must carry exact section keys")
 
     if raw.get("schema") != _SATURN_EL_BALANCE_WATCH_SCHEMA:

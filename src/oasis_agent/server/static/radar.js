@@ -1801,6 +1801,31 @@ const saturnElWatchSectionKeys = [
   "counts_toward_direct_5bps_gate",
   "report_sha256",
 ];
+const saturnElWatchSectionKeysWithAudit = [
+  ...saturnElWatchSectionKeys,
+  "burnable_collateral_audit",
+];
+const saturnElWatchBurnableAuditKeys = [
+  "rocket_storage_address",
+  "rocket_deposit_pool_key_bytes32",
+  "resolved_deposit_pool_address",
+  "legacy_deposit_pool_address",
+  "deposit_pool_upgraded_from_legacy",
+  "reth_token_address",
+  "deposit_pool_balance_wei",
+  "deposit_pool_excess_balance_wei",
+  "deposit_pool_node_balance_wei",
+  "queue_locked_deposit_pool_wei",
+  "reth_contract_eth_balance_wei",
+  "reth_total_collateral_wei",
+  "immediately_burnable_eth_wei",
+  "conservation_verified",
+  "legacy_deposit_pool_excess_balance_wei",
+  "legacy_excess_phantom_wei",
+  "legacy_stale_address_phantom_detected",
+  "deposit_pool_surge_is_queue_locked",
+  "immediate_burnable_surge_detected",
+];
 const saturnElWatchProvenanceKeys = [
   "chain_id",
   "rpc_cost_usd_micros",
@@ -8736,8 +8761,11 @@ function isValidSaturnElBalanceWatch(section) {
       section.summary == null &&
       section.megapools == null;
   }
+  const hasBurnableAudit = Object.hasOwn(section, "burnable_collateral_audit");
   if (
-    !hasExactKeys(section, saturnElWatchSectionKeys) ||
+    !(hasBurnableAudit
+      ? hasExactKeys(section, saturnElWatchSectionKeysWithAudit)
+      : hasExactKeys(section, saturnElWatchSectionKeys)) ||
     section.schema !== "oasis.reth-saturn-el-balance-watch.v1" ||
     typeof section.disclaimer !== "string" ||
     section.disclaimer.trim() === "" ||
@@ -8774,7 +8802,11 @@ function isValidSaturnElBalanceWatch(section) {
     !saturnElWatchCaptureModes.has(prov.capture_mode) ||
     !isNonNegSafeInt(prov.el_requests_used) ||
     prov.multicall3_address !== "0xca11bde05977b3631167028862be2a173976ca11" ||
-    prov.deposit_pool_address !== "0xdd3f50f8a6cafbe9b31a427582963f465e745af8" ||
+    (hasBurnableAudit
+      ? typeof prov.deposit_pool_address !== "string" ||
+        !lowerAddrPattern.test(prov.deposit_pool_address) ||
+        prov.deposit_pool_address === "0x0000000000000000000000000000000000000000"
+      : prov.deposit_pool_address !== "0xdd3f50f8a6cafbe9b31a427582963f465e745af8") ||
     prov.reth_token_address !== "0xae78736cd615f374d3085123a210448e74fc6393" ||
     prov.baseline_exit_unlocks_schema !== "oasis.reth-saturn-exit-unlock-probe.v1" ||
     !isSha256(prov.baseline_exit_unlocks_sha256) ||
@@ -9160,6 +9192,56 @@ function isValidSaturnElBalanceWatch(section) {
   }
   const expectedMaterial = expectedVerdict !== "quiet_locked";
   const totalDelta = totalCurr - totalBase;
+
+  if (hasBurnableAudit) {
+    const audit = section.burnable_collateral_audit;
+    if (
+      !hasExactKeys(audit, saturnElWatchBurnableAuditKeys) ||
+      audit.rocket_storage_address !== "0x1d8f8f00cfa6758d7be78336684788fb0ee0fa46" ||
+      typeof audit.rocket_deposit_pool_key_bytes32 !== "string" ||
+      !lowerHash32Pattern.test(audit.rocket_deposit_pool_key_bytes32) ||
+      audit.resolved_deposit_pool_address !== prov.deposit_pool_address ||
+      audit.legacy_deposit_pool_address !== "0xdd3f50f8a6cafbe9b31a427582963f465e745af8" ||
+      audit.deposit_pool_upgraded_from_legacy !==
+        (audit.resolved_deposit_pool_address !== audit.legacy_deposit_pool_address) ||
+      audit.reth_token_address !== "0xae78736cd615f374d3085123a210448e74fc6393" ||
+      !isUintStr(audit.deposit_pool_balance_wei) ||
+      !isUintStr(audit.deposit_pool_excess_balance_wei) ||
+      (audit.deposit_pool_node_balance_wei !== null &&
+        !isUintStr(audit.deposit_pool_node_balance_wei)) ||
+      !isUintStr(audit.queue_locked_deposit_pool_wei) ||
+      !isUintStr(audit.reth_contract_eth_balance_wei) ||
+      !isUintStr(audit.reth_total_collateral_wei) ||
+      !isUintStr(audit.immediately_burnable_eth_wei) ||
+      audit.conservation_verified !== true ||
+      (audit.legacy_deposit_pool_excess_balance_wei !== null &&
+        !isUintStr(audit.legacy_deposit_pool_excess_balance_wei)) ||
+      (audit.legacy_excess_phantom_wei !== null && !isUintStr(audit.legacy_excess_phantom_wei)) ||
+      typeof audit.legacy_stale_address_phantom_detected !== "boolean" ||
+      typeof audit.deposit_pool_surge_is_queue_locked !== "boolean" ||
+      typeof audit.immediate_burnable_surge_detected !== "boolean"
+    ) {
+      return false;
+    }
+    const auditDp = BigInt(audit.deposit_pool_balance_wei);
+    const auditExcess = BigInt(audit.deposit_pool_excess_balance_wei);
+    const auditLocked = BigInt(audit.queue_locked_deposit_pool_wei);
+    const auditRethBal = BigInt(audit.reth_contract_eth_balance_wei);
+    const auditTotalColl = BigInt(audit.reth_total_collateral_wei);
+    const auditImm = BigInt(audit.immediately_burnable_eth_wei);
+    if (
+      auditDp !== currDp ||
+      auditExcess > auditDp ||
+      auditLocked !== auditDp - auditExcess ||
+      auditTotalColl !== auditRethBal + auditExcess ||
+      auditImm !== auditTotalColl ||
+      audit.deposit_pool_surge_is_queue_locked !==
+        (expectedSurge && auditImm < surgeThresh && auditLocked > 0n) ||
+      audit.immediate_burnable_surge_detected !== (auditImm >= surgeThresh)
+    ) {
+      return false;
+    }
+  }
 
   if (
     section.el_watch_verdict !== expectedVerdict ||
